@@ -10,13 +10,13 @@
  * 如果未安装依赖，此测试将仅输出提示信息
  */
 
-#include <mylib/message/print.hpp>
+#include "message/print.hpp"
 #include <iostream>
 
 // 检查依赖是否可用
 #if __has_include(<nlohmann/json.hpp>) && __has_include(<httplib.h>)
 #define MYLIB_ARIA2_DEPS_AVAILABLE
-#include <mylib/aria2/aria2_rpc.hpp>
+#include "aria2/aria2_rpc.hpp"
 #include <thread>
 #include <chrono>
 #endif

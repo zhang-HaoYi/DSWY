@@ -1,5 +1,5 @@
-#include "mylib/communication/process_pipe.hpp"
-#include <mylib/message/print.hpp>
+﻿#include "communication/process_pipe.hpp"
+#include "message/print.hpp"
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <Windows.h>

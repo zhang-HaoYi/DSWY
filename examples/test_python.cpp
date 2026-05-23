@@ -4,11 +4,11 @@
  * @details 测试 Python 环境管理和虚拟环境功能
  */
 
-#include <mylib/python/python.hpp>
-#include <mylib/python/venv.hpp>
-#include <mylib/python/uv.hpp>
-#include <mylib/python/script_manager.hpp>
-#include <mylib/message/print.hpp>
+#include "python/python.hpp"
+#include "python/venv.hpp"
+#include "python/uv.hpp"
+#include "python/script_manager.hpp"
+#include "message/print.hpp"
 #include <iostream>
 
 /**

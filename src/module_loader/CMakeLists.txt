@@ -1,4 +1,4 @@
-# module_loader 模块构建配置
+﻿# module_loader 模块构建配置
 # 模块生命周期管理（依赖 message）
 
 add_library(mylib_module_loader STATIC
@@ -8,7 +8,7 @@ add_library(mylib_module_loader STATIC
 target_include_directories(mylib_module_loader
     PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
-        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
 

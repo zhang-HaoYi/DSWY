@@ -1,12 +1,12 @@
-/**
+﻿/**
  * @file venv.cpp
  * @brief Python 虚拟环境管理实现
  */
 
-#include "mylib/python/venv.hpp"
-#include "mylib/python/uv.hpp"
-#include "mylib/message/print.hpp"
-#include "mylib/communication/shell.hpp"
+#include "python/venv.hpp"
+#include "python/uv.hpp"
+#include "message/print.hpp"
+#include "communication/shell.hpp"
 
 namespace python {
 

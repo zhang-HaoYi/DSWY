@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file tcp_client.cpp
  * @brief TCP 客户端实现
  * 
@@ -9,8 +9,8 @@
  * - 连接状态回调
  */
 
-#include "mylib/network/tcp_client.hpp"
-#include "mylib/network/platform.hpp"
+#include "network/tcp_client.hpp"
+#include "network/platform.hpp"
 #include <cstring>
 
 namespace network {

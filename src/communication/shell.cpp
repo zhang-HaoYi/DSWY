@@ -1,5 +1,5 @@
-#include "mylib/communication/shell.hpp"
-#include <mylib/message/print.hpp>
+﻿#include "communication/shell.hpp"
+#include "message/print.hpp"
 #include <cstdio>
 #include <array>
 #include <stdexcept>

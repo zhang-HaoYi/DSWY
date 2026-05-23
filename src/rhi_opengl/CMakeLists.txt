@@ -1,4 +1,4 @@
-# OpenGL 后端模块构建配置
+﻿# OpenGL 后端模块构建配置
 # 提供 OpenGL 渲染后端实现
 # 跨平台支持
 
@@ -26,6 +26,7 @@ add_library(mylib_rhi_opengl STATIC
 
 target_include_directories(mylib_rhi_opengl
     PUBLIC
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
         $<INSTALL_INTERFACE:include>
 )

@@ -1,11 +1,11 @@
-# AI 模块构建配置
+﻿# AI 模块构建配置
 # AI 功能模块（依赖 message, config, file, network）
 # 包含 LLM 客户端和神经网络模块
 
 add_library(mylib_AI INTERFACE)
 
 target_include_directories(mylib_AI INTERFACE
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
 

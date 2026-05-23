@@ -1,10 +1,10 @@
-# office 模块构建配置
+﻿# office 模块构建配置
 # 办公文档模块（依赖 message, config, file）
 
 add_library(mylib_office INTERFACE)
 
 target_include_directories(mylib_office INTERFACE
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
 

@@ -1,4 +1,4 @@
-# RHI 后端模块构建配置
+﻿# RHI 后端模块构建配置
 # 提供 RHI 渲染后端实现
 # 依赖 mylib_rhi 模块
 
@@ -23,7 +23,7 @@ add_library(mylib_ui_rhi STATIC
 
 target_include_directories(mylib_ui_rhi
     PUBLIC
-        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
 )
 
 target_link_libraries(mylib_ui_rhi

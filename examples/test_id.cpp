@@ -14,8 +14,8 @@
 #include <thread>
 #include <chrono>
 
-#include "mylib/id/uid.hpp"
-#include "mylib/message/print.hpp"
+#include "id/uid.hpp"
+#include "message/print.hpp"
 
 using namespace uid;
 

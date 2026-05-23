@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file network.cpp
  * @brief 网络模块核心实现
  * 
@@ -8,9 +8,9 @@
  * - 单例模式的初始化器
  */
 
-#include "mylib/network/network.hpp"
-#include "mylib/network/platform.hpp"
-#include <mylib/message/print.hpp>
+#include "network/network.hpp"
+#include "network/platform.hpp"
+#include "message/print.hpp"
 #include <thread>
 #include <chrono>
 #include <stdexcept>

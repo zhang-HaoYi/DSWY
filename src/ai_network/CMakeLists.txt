@@ -1,4 +1,4 @@
-# ai_network 模块构建配置
+﻿# ai_network 模块构建配置
 # AI 神经网络编译库（分离实现）
 # 
 # 包含：
@@ -17,6 +17,7 @@ add_library(mylib_ai_network STATIC
 
 target_include_directories(mylib_ai_network
     PUBLIC
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
         $<INSTALL_INTERFACE:include>
 )

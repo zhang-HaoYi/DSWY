@@ -1,5 +1,5 @@
-#include "mylib/network/socket.hpp"
-#include "mylib/network/platform.hpp"
+﻿#include "network/socket.hpp"
+#include "network/platform.hpp"
 #include <cstring>
 
 namespace network {

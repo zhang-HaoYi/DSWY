@@ -1,11 +1,11 @@
-# CV_frame 模块构建配置
+﻿# CV_frame 模块构建配置
 # 计算机视觉模块（依赖 message, config, file, network）
 # 包含图像处理、相机、YOLO 目标检测等功能
 
 add_library(mylib_CV_frame INTERFACE)
 
 target_include_directories(mylib_CV_frame INTERFACE
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
 

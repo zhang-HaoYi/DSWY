@@ -1,11 +1,11 @@
-/**
+﻿/**
  * @file adb_device.cpp
  * @brief ADB 设备管理类实现
  */
 
-#include "mylib/adb/adb_device.hpp"
-#include "mylib/message/print.hpp"
-#include "mylib/communication/shell.hpp"
+#include "adb/adb_device.hpp"
+#include "message/print.hpp"
+#include "communication/shell.hpp"
 
 namespace adb {
 

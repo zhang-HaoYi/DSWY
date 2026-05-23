@@ -1,11 +1,11 @@
-/**
+﻿/**
  * @file file.cpp
  * @brief 文件操作模块实现
  * 
  * 提供文件读取、编码转换等功能
  */
 
-#include "mylib/file/file.hpp"
+#include "file/file.hpp"
 
 #include <vector>
 #include <cstdio>

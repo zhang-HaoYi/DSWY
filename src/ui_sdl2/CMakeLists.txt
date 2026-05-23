@@ -1,4 +1,4 @@
-# SDL2 后端模块构建配置
+﻿# SDL2 后端模块构建配置
 # 提供 SDL2 渲染后端实现
 # 跨平台支持
 
@@ -23,6 +23,7 @@ add_library(mylib_ui_sdl2 STATIC
 
 target_include_directories(mylib_ui_sdl2
     PUBLIC
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
 )
 

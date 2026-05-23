@@ -8,8 +8,8 @@
  * - 结果获取
  */
 
-#include <mylib/thread/thread.hpp>
-#include <mylib/message/print.hpp>
+#include "thread/thread.hpp"
+#include "message/print.hpp"
 #include <iostream>
 #include <chrono>
 

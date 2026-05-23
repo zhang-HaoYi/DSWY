@@ -1,4 +1,4 @@
-#include "mylib/network/types.hpp"
+﻿#include "network/types.hpp"
 #include <algorithm>
 #include <sstream>
 #include <iomanip>

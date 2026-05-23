@@ -1,13 +1,13 @@
-/**
+﻿/**
  * @file screencap.cpp
  * @brief ADB 屏幕截图功能实现
  */
 
-#include "mylib/adb/screencap.hpp"
+#include "adb/screencap.hpp"
 
 #ifdef MYLIB_ADB_WITH_OPENCV
 
-#include "mylib/message/print.hpp"
+#include "message/print.hpp"
 #include <chrono>
 
 namespace adb {

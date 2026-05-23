@@ -1,4 +1,4 @@
-# CV_frame GPU 后端模块构建配置
+﻿# CV_frame GPU 后端模块构建配置
 # 提供 GPU 加速的图像处理功能
 # 依赖: mylib_CV_frame (核心接口), mylib_rhi (渲染硬件接口), mylib_rhi_dx12 (DirectX12 后端), mylib_rhi_opengl (OpenGL 后端)
 
@@ -9,7 +9,7 @@ add_library(mylib_cv_frame_gpu STATIC
 
 target_include_directories(mylib_cv_frame_gpu
     PUBLIC
-        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
 

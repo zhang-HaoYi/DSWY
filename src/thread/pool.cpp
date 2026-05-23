@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file pool.cpp
  * @brief 线程池实现
  * 
@@ -9,7 +9,7 @@
  * - 优雅关闭
  */
 
-#include "mylib/thread/pool.hpp"
+#include "thread/pool.hpp"
 
 namespace thread {
 

@@ -1,10 +1,10 @@
-/**
+﻿/**
  * @file aria2_rpc.cpp
  * @brief aria2 JSON-RPC 客户端库实现
  */
 
-#include "mylib/aria2/aria2_rpc.hpp"
-#include "mylib/message/print.hpp"
+#include "aria2/aria2_rpc.hpp"
+#include "message/print.hpp"
 
 #include <httplib.h>
 

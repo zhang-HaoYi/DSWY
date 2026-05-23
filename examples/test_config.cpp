@@ -7,8 +7,8 @@
  * - 配置读取
  */
 
-#include <mylib/config/config.hpp>
-#include <mylib/message/print.hpp>
+#include "config/config.hpp"
+#include "message/print.hpp"
 #include <iostream>
 #include <fstream>
 

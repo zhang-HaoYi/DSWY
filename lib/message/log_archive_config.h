@@ -7,4 +7,4 @@
  * 此文件为兼容层，转发到新的 log_archive_config.hpp 头文件
  */
 
-#include "mylib/message/log_archive_config.hpp"
+#include "message/log_archive_config.hpp"

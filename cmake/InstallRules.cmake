@@ -10,14 +10,7 @@ install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/
     FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h"
 )
 
-# 安装 lib 目录下的头文件
-install(DIRECTORY ${PROJECT_SOURCE_DIR}/lib/
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-    FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
-)
-
 # 定义所有可能需要安装的库目标
-# 注意：某些目标可能因依赖缺失而不存在
 set(MYLIB_ALL_TARGETS
     mylib_message
     mylib_id

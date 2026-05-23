@@ -1,4 +1,4 @@
-# DirectX12 后端模块构建配置
+﻿# DirectX12 后端模块构建配置
 # 提供 DirectX12 渲染后端实现
 # Windows 平台专用
 
@@ -14,6 +14,7 @@ add_library(mylib_rhi_dx12 STATIC
 
 target_include_directories(mylib_rhi_dx12
     PUBLIC
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
         $<INSTALL_INTERFACE:include>
 )

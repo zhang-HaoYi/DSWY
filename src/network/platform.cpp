@@ -1,4 +1,4 @@
-#include "mylib/network/platform.hpp"
+﻿#include "network/platform.hpp"
 #include <cstring>
 
 namespace network {

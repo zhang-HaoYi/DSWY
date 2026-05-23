@@ -1,11 +1,11 @@
-/**
+﻿/**
  * @file module_loader.cpp
  * @brief 模块加载器实现
  * 
  * 提供模块注册、依赖解析、生命周期管理等功能
  */
 
-#include "mylib/module_loader/module_loader.hpp"
+#include "module_loader/module_loader.hpp"
 
 #include <algorithm>
 

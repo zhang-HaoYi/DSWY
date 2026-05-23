@@ -7,4 +7,4 @@
  * 此文件保留用于向后兼容，新代码应使用 mylib/file/path.hpp
  */
 
-#include "mylib/file/path.hpp"
+#include "file/path.hpp"

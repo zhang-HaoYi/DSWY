@@ -1,7 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <iostream>
 
-#include "mylib/message/print.hpp"
+#include "message/print.hpp"
 
 int main() {
     print(MES::_inf, "<test_AI> AI 模块测试");

@@ -13,9 +13,9 @@
 #include <fstream>
 #include <filesystem>
 
-#include "mylib/file/file.hpp"
-#include "mylib/file/path.hpp"
-#include "mylib/message/print.hpp"
+#include "file/file.hpp"
+#include "file/path.hpp"
+#include "message/print.hpp"
 
 namespace sf = std::filesystem;
 

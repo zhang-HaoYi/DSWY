@@ -1,9 +1,9 @@
-/**
+﻿/**
  * @file console.cpp
  * @brief 控制台管理类实现
  */
 
-#include "mylib/message/console.hpp"
+#include "message/console.hpp"
 #include <locale.h>
 
 namespace MES {

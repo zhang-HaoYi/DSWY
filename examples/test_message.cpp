@@ -1,5 +1,5 @@
-#include <mylib/message/print.hpp>
-#include <mylib/message/progress_bar.hpp>
+#include "message/print.hpp"
+#include "message/progress_bar.hpp"
 #include <iostream>
 #include <thread>
 #include <chrono>

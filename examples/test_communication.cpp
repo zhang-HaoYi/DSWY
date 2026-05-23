@@ -7,8 +7,8 @@
  * - 进程管道通信
  */
 
-#include <mylib/communication/communication_module.hpp>
-#include <mylib/message/print.hpp>
+#include "communication/communication_module.hpp"
+#include "message/print.hpp"
 #include <iostream>
 #include <chrono>
 

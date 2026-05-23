@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file communication.cpp
  * @brief 进程通信模块实现
  * 
@@ -11,8 +11,8 @@
  * Linux 平台暂未实现
  */
 
-#include "mylib/communication/communication.hpp"
-#include <mylib/message/print.hpp>
+#include "communication/communication.hpp"
+#include "message/print.hpp"
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <Windows.h>

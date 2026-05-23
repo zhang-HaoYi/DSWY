@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file uid.cpp
  * @brief UID 管理器实现文件
  * 
@@ -9,8 +9,8 @@
  * - UID 值复用机制
  */
 
-#include "mylib/id/uid.hpp"
-#include "mylib/message/print.hpp"
+#include "id/uid.hpp"
+#include "message/print.hpp"
 #include <chrono>
 
 namespace uid {

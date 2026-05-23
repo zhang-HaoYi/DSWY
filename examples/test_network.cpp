@@ -8,8 +8,8 @@
  * - UDP通信
  */
 
-#include <mylib/network/network.hpp>
-#include <mylib/message/print.hpp>
+#include "network/network.hpp"
+#include "message/print.hpp"
 #include <iostream>
 #include <thread>
 #include <chrono>

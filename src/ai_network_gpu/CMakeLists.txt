@@ -1,4 +1,4 @@
-# ai_network_gpu 模块构建配置
+﻿# ai_network_gpu 模块构建配置
 # AI 神经网络 GPU 计算后端（分离实现）
 # 
 # 功能：
@@ -25,6 +25,7 @@ add_library(mylib_ai_network_gpu STATIC
 
 target_include_directories(mylib_ai_network_gpu
     PUBLIC
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
         $<INSTALL_INTERFACE:include>
 )

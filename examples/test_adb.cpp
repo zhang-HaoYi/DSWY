@@ -4,8 +4,8 @@
  * @details 测试 ADB 设备管理功能
  */
 
-#include <mylib/adb/adb_device.hpp>
-#include <mylib/message/print.hpp>
+#include "adb/adb_device.hpp"
+#include "message/print.hpp"
 #include <iostream>
 
 /**

@@ -1,4 +1,4 @@
-# file 模块构建配置
+﻿# file 模块构建配置
 # 文件操作模块（依赖 message）
 # 提供文件读取、编码转换等功能
 
@@ -9,7 +9,7 @@ add_library(mylib_file STATIC
 target_include_directories(mylib_file
     PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
-        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
 
