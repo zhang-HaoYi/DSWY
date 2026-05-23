@@ -1,0 +1,13 @@
+{
+    "app_name": "MyLib Test",
+    "version": "1.0.0",
+    "debug": true,
+    "max_connections": 100,
+    "timeout_ms": 5000,
+    "database": {
+        "host": "localhost",
+        "port": 3306,
+        "name": "test_db"
+    },
+    "servers": ["server1", "server2", "server3"]
+}

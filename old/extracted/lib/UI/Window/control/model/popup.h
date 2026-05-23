@@ -1,0 +1,444 @@
+#pragma once
+
+#include "../base.h"
+#include "../../core/ui_renderer.h"
+#include "../../core/ui_event.h"
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace ui {
+namespace control {
+
+struct popup_button {
+    std::string text;
+    std::function<void()> callback;
+    color bg_color = color(58, 62, 72);
+    color text_color = color(220, 222, 230);
+    int width = 80;
+};
+
+class popup : public control_base {
+public:
+    enum class popup_type {
+        none,
+        info,
+        confirm,
+        input,
+        select,
+        custom
+    };
+
+    popup() {
+        visible_ = false;
+        bounds_ = rect(0, 0, 400, 300);
+    }
+
+    control_type get_type() const override {
+        return control_type::custom;
+    }
+
+    void set_popup_type(popup_type type) { popup_type_ = type; }
+    popup_type get_popup_type() const { return popup_type_; }
+
+    void set_title(const std::string& title) { title_ = title; }
+    const std::string& get_title() const { return title_; }
+
+    void set_message(const std::string& msg) { message_ = msg; }
+    const std::string& get_message() const { return message_; }
+
+    void set_input_text(const std::string& text) { input_text_ = text; }
+    const std::string& get_input_text() const { return input_text_; }
+
+    void add_button(const popup_button& btn) { buttons_.push_back(btn); }
+    void clear_buttons() { buttons_.clear(); }
+    const std::vector<popup_button>& get_buttons() const { return buttons_; }
+
+    void add_select_item(const std::string& item) { select_items_.push_back(item); }
+    void clear_select_items() { select_items_.clear(); }
+    const std::vector<std::string>& get_select_items() const { return select_items_; }
+    int get_selected_index() const { return selected_index_; }
+
+    void set_on_confirm(std::function<void(bool)> cb) { on_confirm_ = cb; }
+    void set_on_input(std::function<void(const std::string&)> cb) { on_input_ = cb; }
+    void set_on_select(std::function<void(int)> cb) { on_select_ = cb; }
+
+    void show() {
+        visible_ = true;
+        input_focused_ = true;
+    }
+
+    void hide() {
+        visible_ = false;
+        input_text_.clear();
+        selected_index_ = -1;
+    }
+
+    bool is_visible() const { return visible_; }
+
+    void set_window_size(int width, int height) {
+        window_width_ = width;
+        window_height_ = height;
+        update_position();
+    }
+
+    void render(ui_renderer* renderer) override {
+        if (!visible_ || !renderer) return;
+
+        int overlay_w = window_width_ > 0 ? window_width_ : 800;
+        int overlay_h = window_height_ > 0 ? window_height_ : 600;
+
+        renderer->set_blend_mode(blend_mode::alpha);
+        renderer->draw_rect(rect(0, 0, overlay_w, overlay_h), color(0, 0, 0, 150), color::transparent(), 0);
+
+        update_position();
+        renderer->draw_rect(bounds_, color(48, 52, 62), color(80, 84, 95), 2);
+
+        int tx = bounds_.x + 16;
+        int ty = bounds_.y + 16;
+
+        if (!title_.empty()) {
+            renderer->draw_text(title_, point(tx, ty), font_, color(255, 255, 255));
+            ty += 28;
+        }
+
+        if (!message_.empty()) {
+            renderer->draw_text(message_, point(tx, ty), font_, color(160, 162, 170));
+            ty += 24;
+        }
+
+        if (popup_type_ == popup_type::input) {
+            render_input_box(renderer, tx, ty);
+            ty += 36;
+        }
+
+        if (popup_type_ == popup_type::select && !select_items_.empty()) {
+            render_select_list(renderer, tx, ty);
+            ty += static_cast<int>(select_items_.size()) * 26 + 10;
+        }
+
+        render_buttons(renderer, ty);
+    }
+
+    bool handle_event(ui_event& e) override {
+        if (!visible_) return false;
+
+        if (e.type == ui_event_type::key_down) {
+            auto key = static_cast<ui_key_code>(e.key.key_code);
+            if (key == ui_key_code::escape) {
+                hide();
+                if (on_confirm_) on_confirm_(false);
+                return true;
+            }
+            if (key == ui_key_code::enter) {
+                confirm();
+                return true;
+            }
+            if (key == ui_key_code::backspace && input_focused_) {
+                if (!input_text_.empty()) input_text_.pop_back();
+                return true;
+            }
+            if (popup_type_ == popup_type::select) {
+                if (key == ui_key_code::up) {
+                    if (selected_index_ > 0) selected_index_--;
+                    return true;
+                }
+                if (key == ui_key_code::down) {
+                    if (selected_index_ < static_cast<int>(select_items_.size()) - 1) selected_index_++;
+                    return true;
+                }
+            }
+        }
+
+        if (e.type == ui_event_type::text_input && input_focused_) {
+            if (!e.text_input.text.empty()) {
+                input_text_ += e.text_input.text;
+            }
+            return true;
+        }
+
+        if (e.type == ui_event_type::mouse_button_down) {
+            return handle_mouse_click(e.mouse.x, e.mouse.y);
+        }
+
+        return true;
+    }
+
+    void set_font(ui_font* font) { font_ = font; }
+
+private:
+    popup_type popup_type_ = popup_type::none;
+    std::string title_;
+    std::string message_;
+    std::string input_text_;
+    std::vector<popup_button> buttons_;
+    std::vector<std::string> select_items_;
+    int selected_index_ = -1;
+    bool input_focused_ = false;
+    int window_width_ = 0;
+    int window_height_ = 0;
+    ui_font* font_ = nullptr;
+
+    std::function<void(bool)> on_confirm_;
+    std::function<void(const std::string&)> on_input_;
+    std::function<void(int)> on_select_;
+
+    void update_position() {
+        int popup_w = 400;
+        int popup_h = calculate_height();
+        int px = (window_width_ - popup_w) / 2;
+        int py = (window_height_ - popup_h) / 2;
+        if (px < 0) px = 0;
+        if (py < 0) py = 0;
+        bounds_ = rect(px, py, popup_w, popup_h);
+    }
+
+    int calculate_height() const {
+        int h = 32;
+        if (!title_.empty()) h += 28;
+        if (!message_.empty()) h += 24;
+        if (popup_type_ == popup_type::input) h += 36;
+        if (popup_type_ == popup_type::select) h += static_cast<int>(select_items_.size()) * 26 + 10;
+        h += 50;
+        return h;
+    }
+
+    void render_input_box(ui_renderer* renderer, int x, int y) {
+        rect input_rect(x, y, bounds_.width - 32, 28);
+        renderer->draw_rect(input_rect, color(30, 32, 38), color(80, 84, 95), 1);
+        std::string display = input_text_ + (input_focused_ ? "|" : "");
+        renderer->draw_text(display, point(x + 6, y + 5), font_, color(255, 255, 255));
+    }
+
+    void render_select_list(ui_renderer* renderer, int x, int y) {
+        for (int i = 0; i < static_cast<int>(select_items_.size()); ++i) {
+            rect item_rect(x - 4, y + i * 26, bounds_.width - 24, 24);
+            bool is_selected = (i == selected_index_);
+            if (is_selected) {
+                renderer->draw_rect(item_rect, color(60, 64, 75), color::transparent(), 0);
+            }
+            color text_color = is_selected ? color(46, 204, 113) : color(200, 202, 210);
+            renderer->draw_text(select_items_[i], point(x, y + i * 26 + 3), font_, text_color);
+        }
+    }
+
+    void render_buttons(ui_renderer* renderer, int /*y*/) {
+        int btn_y = bounds_.y + bounds_.height - 46;
+        int total_width = 0;
+        for (const auto& btn : buttons_) {
+            total_width += btn.width + 10;
+        }
+        total_width -= 10;
+
+        int btn_x = bounds_.x + (bounds_.width - total_width) / 2;
+        if (btn_x < bounds_.x + 16) btn_x = bounds_.x + 16;
+
+        button_rects_.clear();
+        for (const auto& btn : buttons_) {
+            rect btn_rect(btn_x, btn_y, btn.width, 30);
+            button_rects_.push_back(btn_rect);
+            renderer->draw_rect(btn_rect, btn.bg_color, btn.bg_color.lighter(0.2f), 1);
+            int text_x = btn_x + (btn.width - static_cast<int>(btn.text.size() * 9)) / 2;
+            renderer->draw_text(btn.text, point(text_x, btn_y + 6), font_, btn.text_color);
+            btn_x += btn.width + 10;
+        }
+    }
+
+    bool handle_mouse_click(int mx, int my) {
+        if (popup_type_ == popup_type::select && !select_items_.empty()) {
+            int list_y = bounds_.y + 16;
+            if (!title_.empty()) list_y += 28;
+            if (!message_.empty()) list_y += 24;
+
+            for (int i = 0; i < static_cast<int>(select_items_.size()); ++i) {
+                rect item_rect(bounds_.x + 12, list_y + i * 26, bounds_.width - 24, 24);
+                if (item_rect.contains(mx, my)) {
+                    selected_index_ = i;
+                    if (on_select_) on_select_(i);
+                    hide();
+                    return true;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < button_rects_.size() && i < buttons_.size(); ++i) {
+            if (button_rects_[i].contains(mx, my)) {
+                if (buttons_[i].callback) {
+                    buttons_[i].callback();
+                }
+                hide();
+                return true;
+            }
+        }
+
+        rect input_rect(bounds_.x + 16, bounds_.y + calculate_height() - 82, bounds_.width - 32, 28);
+        if (popup_type_ == popup_type::input && input_rect.contains(mx, my)) {
+            input_focused_ = true;
+            return true;
+        }
+
+        if (!bounds_.contains(mx, my)) {
+            hide();
+            if (on_confirm_) on_confirm_(false);
+            return true;
+        }
+
+        return true;
+    }
+
+    void confirm() {
+        switch (popup_type_) {
+            case popup_type::confirm:
+                if (on_confirm_) on_confirm_(true);
+                break;
+            case popup_type::input:
+                if (on_input_) on_input_(input_text_);
+                break;
+            case popup_type::select:
+                if (selected_index_ >= 0 && on_select_) on_select_(selected_index_);
+                break;
+            default:
+                break;
+        }
+        hide();
+    }
+
+    std::vector<rect> button_rects_;
+};
+
+class popup_manager {
+public:
+    static popup_manager& instance() {
+        static popup_manager mgr;
+        return mgr;
+    }
+
+    void show_info(const std::string& title, const std::string& message, std::function<void()> on_close = nullptr) {
+        current_popup_ = std::make_unique<popup>();
+        current_popup_->set_popup_type(popup::popup_type::info);
+        current_popup_->set_title(title);
+        current_popup_->set_message(message);
+
+        popup_button ok_btn;
+        ok_btn.text = "确定";
+        ok_btn.bg_color = color(70, 130, 220);
+        ok_btn.callback = on_close;
+        current_popup_->add_button(ok_btn);
+
+        current_popup_->show();
+    }
+
+    void show_confirm(const std::string& title, const std::string& message, std::function<void(bool)> on_result) {
+        current_popup_ = std::make_unique<popup>();
+        current_popup_->set_popup_type(popup::popup_type::confirm);
+        current_popup_->set_title(title);
+        current_popup_->set_message(message);
+        current_popup_->set_on_confirm(on_result);
+
+        popup_button yes_btn;
+        yes_btn.text = "是";
+        yes_btn.bg_color = color(46, 204, 113);
+        yes_btn.width = 80;
+        yes_btn.callback = [this, on_result]() { if (on_result) on_result(true); };
+        current_popup_->add_button(yes_btn);
+
+        popup_button no_btn;
+        no_btn.text = "否";
+        no_btn.bg_color = color(231, 76, 60);
+        no_btn.width = 80;
+        no_btn.callback = [this, on_result]() { if (on_result) on_result(false); };
+        current_popup_->add_button(no_btn);
+
+        current_popup_->show();
+    }
+
+    void show_input(const std::string& title, const std::string& placeholder, std::function<void(const std::string&)> on_submit) {
+        current_popup_ = std::make_unique<popup>();
+        current_popup_->set_popup_type(popup::popup_type::input);
+        current_popup_->set_title(title);
+        current_popup_->set_message(placeholder);
+        current_popup_->set_on_input(on_submit);
+
+        popup_button ok_btn;
+        ok_btn.text = "确定";
+        ok_btn.bg_color = color(70, 130, 220);
+        ok_btn.callback = [this, on_submit]() {
+            if (on_submit && current_popup_) {
+                on_submit(current_popup_->get_input_text());
+            }
+        };
+        current_popup_->add_button(ok_btn);
+
+        popup_button cancel_btn;
+        cancel_btn.text = "取消";
+        cancel_btn.callback = []() {};
+        current_popup_->add_button(cancel_btn);
+
+        current_popup_->show();
+    }
+
+    void show_select(const std::string& title, const std::vector<std::string>& items, std::function<void(int)> on_select) {
+        current_popup_ = std::make_unique<popup>();
+        current_popup_->set_popup_type(popup::popup_type::select);
+        current_popup_->set_title(title);
+        current_popup_->set_on_select(on_select);
+
+        for (const auto& item : items) {
+            current_popup_->add_select_item(item);
+        }
+
+        popup_button cancel_btn;
+        cancel_btn.text = "取消";
+        cancel_btn.callback = []() {};
+        current_popup_->add_button(cancel_btn);
+
+        current_popup_->show();
+    }
+
+    popup* get_current_popup() { return current_popup_.get(); }
+    bool has_popup() const { return current_popup_ && current_popup_->is_visible(); }
+
+    void set_window_size(int w, int h) {
+        if (current_popup_) {
+            current_popup_->set_window_size(w, h);
+        }
+        window_width_ = w;
+        window_height_ = h;
+    }
+
+    void set_font(ui_font* font) {
+        if (current_popup_) {
+            current_popup_->set_font(font);
+        }
+        default_font_ = font;
+    }
+
+    void render(ui_renderer* renderer) {
+        if (current_popup_ && current_popup_->is_visible()) {
+            current_popup_->render(renderer);
+        }
+    }
+
+    bool handle_event(ui_event& e) {
+        if (current_popup_ && current_popup_->is_visible()) {
+            return current_popup_->handle_event(e);
+        }
+        return false;
+    }
+
+    void close() {
+        if (current_popup_) {
+            current_popup_->hide();
+        }
+    }
+
+private:
+    popup_manager() = default;
+    std::unique_ptr<popup> current_popup_;
+    int window_width_ = 0;
+    int window_height_ = 0;
+    ui_font* default_font_ = nullptr;
+};
+
+}
+}
