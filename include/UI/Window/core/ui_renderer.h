@@ -123,6 +123,9 @@ namespace ui {
 
         // 获取下降距离
         virtual int get_descent() const = 0;
+
+        // 获取原生句柄（平台相关）
+        virtual void* get_native_handle() const = 0;
     };
 
     // 纹理抽象接口

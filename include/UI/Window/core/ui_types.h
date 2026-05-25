@@ -80,6 +80,7 @@ namespace ui {
         scroll_view,
         list_view,
         dropdown,
+        text_display,  // 文本显示控件（打字机效果）
         custom
     };
 

@@ -8,7 +8,10 @@
   "dependencies": [
     "fmt",
     "nlohmann-json",
-    "cpp-httplib",
+    {
+      "name": "cpp-httplib",
+      "features": ["openssl"]
+    },
     "glew",
     "glfw3",
     "sdl2",

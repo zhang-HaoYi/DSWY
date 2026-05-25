@@ -16,7 +16,8 @@ enum class llm_role {
     system,
     user,
     assistant,
-    tool
+    tool,
+    developer
 };
 
 inline std::string to_string(llm_role role) {
@@ -25,6 +26,7 @@ inline std::string to_string(llm_role role) {
     case llm_role::user:      return "user";
     case llm_role::assistant: return "assistant";
     case llm_role::tool:      return "tool";
+    case llm_role::developer: return "developer";
     default:                  return "user";
     }
 }
@@ -34,6 +36,7 @@ inline llm_role role_from_string(const std::string& str) {
     if (str == "user")      return llm_role::user;
     if (str == "assistant") return llm_role::assistant;
     if (str == "tool")      return llm_role::tool;
+    if (str == "developer") return llm_role::developer;
     return llm_role::user;
 }
 
@@ -181,9 +184,13 @@ struct llm_stream_chunk {
     std::string id;
     std::string model;
     std::string delta_content;
+    std::string delta_reasoning_content;
     std::vector<llm_tool_call> delta_tool_calls;
     std::string finish_reason;
     bool done = false;
+    std::string audio_data;
+    std::string audio_id;
+    std::string final_text_preview;
 };
 
 // ========== SSE 解析辅助 ==========
@@ -195,6 +202,114 @@ inline std::string parse_sse_data_line(const std::string& line) {
     }
     return "";
 }
+
+// ========== MiMo 特有类型 ==========
+
+namespace mimo {
+
+enum class audio_format {
+    wav,
+    mp3,
+    pcm,
+    pcm16
+};
+
+inline std::string to_string(audio_format fmt) {
+    switch (fmt) {
+    case audio_format::wav:   return "wav";
+    case audio_format::mp3:   return "mp3";
+    case audio_format::pcm:   return "pcm";
+    case audio_format::pcm16: return "pcm16";
+    default:                  return "wav";
+    }
+}
+
+inline audio_format audio_format_from_string(const std::string& str) {
+    if (str == "wav")   return audio_format::wav;
+    if (str == "mp3")   return audio_format::mp3;
+    if (str == "pcm")   return audio_format::pcm;
+    if (str == "pcm16") return audio_format::pcm16;
+    return audio_format::wav;
+}
+
+enum class thinking_type {
+    enabled,
+    disabled
+};
+
+inline std::string to_string(thinking_type t) {
+    return t == thinking_type::enabled ? "enabled" : "disabled";
+}
+
+struct audio_config {
+    audio_format format = audio_format::wav;
+    std::string voice;
+    bool optimize_text_preview = false;
+};
+
+struct web_search_annotation {
+    std::string url;
+    std::string title;
+    std::string summary;
+    std::string site_name;
+    std::string logo_url;
+    std::string publish_time;
+    std::string type;
+
+    static web_search_annotation from_json(const json& j) {
+        web_search_annotation a;
+        a.url = j.value("url", "");
+        a.title = j.value("title", "");
+        a.summary = j.value("summary", "");
+        a.site_name = j.value("site_name", "");
+        a.logo_url = j.value("logo_url", "");
+        a.publish_time = j.value("publish_time", "");
+        a.type = j.value("type", "");
+        return a;
+    }
+};
+
+struct audio_response {
+    std::string id;
+    std::string data;
+    std::string transcript;
+    double expires_at = 0.0;
+};
+
+struct usage_details {
+    int prompt_tokens = 0;
+    int completion_tokens = 0;
+    int total_tokens = 0;
+    int reasoning_tokens = 0;
+    int cached_tokens = 0;
+    int audio_tokens = 0;
+    int image_tokens = 0;
+    int video_tokens = 0;
+    int web_search_tool_usage = 0;
+    int web_search_page_usage = 0;
+};
+
+} // namespace mimo
+
+// ========== MiMo 扩展选项 ==========
+
+struct mimo_options {
+    mimo::thinking_type thinking = mimo::thinking_type::enabled;
+    mimo::audio_config audio;
+    bool enable_web_search = false;
+    int max_completion_tokens = 0;
+};
+
+// ========== MiMo 扩展响应 ==========
+
+struct mimo_response {
+    std::string reasoning_content;
+    mimo::audio_response audio;
+    std::string final_text_preview;
+    std::vector<mimo::web_search_annotation> annotations;
+    std::string error_message;
+    mimo::usage_details usage_details;
+};
 
 } // namespace llm
 } // namespace AI

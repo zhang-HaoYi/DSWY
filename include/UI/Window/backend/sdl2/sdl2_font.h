@@ -68,6 +68,11 @@ namespace ui {
             return TTF_FontDescent(m_font);
         }
 
+        // 获取原生句柄
+        void* get_native_handle() const override {
+            return static_cast<void*>(m_font);
+        }
+
         // 获取真实字形度量信息（使用 TTF_GlyphMetrics）
         bool get_glyph(char32_t codepoint, ui_glyph& glyph) override {
             if (!m_font) {

@@ -29,6 +29,9 @@ cmake-build-*/
 .DS_Store
 Thumbs.db
 
+# LLM config (contains API keys)
+res/llm_config.json
+
 # CMake generated
 CMakeCache.txt
 CMakeFiles/

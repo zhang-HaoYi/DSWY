@@ -242,7 +242,7 @@ private:
                 break;
             case llm_content_part::type_t::tool_result:
                 p["type"] = "text";
-                p.text = "[tool result: " + part.tool_call_id + "] " + part.text;
+                p["text"] = "[tool result: " + part.tool_call_id + "] " + part.text;
                 break;
             }
             arr.push_back(p);
