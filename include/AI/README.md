@@ -6,9 +6,8 @@ AI 模块提供完整的人工智能基础设施，包括大语言模型（LLM�
 
 本模块整合了以下核心能力：
 
-- **LLM 客户端**：统一的 API 接口，支持 OpenAI、Anthropic 等多种 AI 服务提供商
+- **LLM 客户端**：统一的 API 接口，支持 OpenAI、Anthropic、Ollama 等多种 AI 服务提供商
 - **神经网络**：完整的深度学习基础设施，支持 GPU 加速
-- **本地推理**：Ollama C++ 客户端，支持本地大模型部署
 
 ## 目录结构
 
@@ -19,23 +18,24 @@ AI/
 │   ├── factory.h        # 工厂类
 │   ├── types.h          # 类型定义
 │   ├── openai_backend.h
-│   └── anthropic_backend.h
+│   ├── anthropic_backend.h
+│   └── ollama_backend.h
 ├── network/             # 神经网络模块
 │   ├── core/            # 核心组件（激活函数、损失函数、优化器）
 │   ├── gpu/             # GPU 加速
 │   ├── layers/          # 网络层
 │   ├── models/          # 网络模型
 │   └── rl/              # 强化学习
-└── OllamaCpp.hpp        # Ollama C++ 客户端
+└── OllamaCpp.hpp        # Ollama 独立客户端（保留向后兼容）
 ```
 
 ## 子模块说明
 
 | 子模块 | 功能 | 主要特性 |
 |--------|------|----------|
-| [client 模块](./client/README.md) | LLM 客户端接口 | OpenAI/Anthropic 支持、流式输出、工具调用、多模态 |
+| [client 模块](./client/README.md) | LLM 客户端接口 | OpenAI/Anthropic/Ollama 支持、流式输出、工具调用、多模态 |
 | [network 模块](./network/README.md) | 神经网络计算 | 网络层、优化器、GPU 加速、强化学习 |
-| OllamaCpp.hpp | Ollama 本地客户端 | 本地模型部署、流式生成、模型管理 |
+| OllamaCpp.hpp | Ollama 独立客户端（保留） | 本地模型部署、流式生成、模型管理 |
 
 ## 快速开始
 
@@ -87,31 +87,38 @@ auto output = net.forward(input, 1);
 ### 使用 Ollama 客户端
 
 ```cpp
-#include <AI/OllamaCpp.hpp>
+#include <AI/client/client.h>
 
-using namespace AI::ollama;
+using namespace AI::llm;
 
-// 创建客户端
-Client client("localhost", 11434);
+// 创建 Ollama 客户端
+llm_config config;
+config.type = llm_backend_type::_OLLAMA;
+config.host = "localhost";
+config.port = 11434;
 
-// 检查服务可用性
-if (client.is_available()) {
-    // 列出可用模型
-    auto models = client.list();
-    
-    // 生成文本
-    GenerateOptions options;
-    options.temperature = 0.7;
-    
-    auto response = client.generate("llama3", "你好，请介绍一下自己", options);
-    std::cout << response.response << std::endl;
-}
+auto client = create_llm_client(config);
+
+// 发送对话请求
+std::vector<llm_message> messages;
+messages.push_back(llm_message::user("你好，请介绍一下自己"));
+
+llm_options options;
+options.model = "llama3";
+options.temperature = 0.7;
+
+auto response = client->chat(messages, options);
+std::cout << response.content << std::endl;
+
+// 使用 Ollama 特有方法
+auto ollama = std::dynamic_pointer_cast<ollama_client>(client);
+auto models = ollama->list();  // 列出可用模型
 ```
 
 ### 流式输出示例
 
 ```cpp
-// LLM 客户端流式输出
+// LLM 客户端流式输出（OpenAI/Anthropic/Ollama 通用）
 client->chat_stream(messages, [](const llm_stream_chunk& chunk) {
     if (chunk.done) {
         std::cout << "\n[完成]" << std::endl;
@@ -121,10 +128,11 @@ client->chat_stream(messages, [](const llm_stream_chunk& chunk) {
     return true;
 }, options);
 
-// Ollama 流式生成
-client.generate_stream("llama3", "讲一个故事", [](const GenerateResponse& resp) {
-    std::cout << resp.response << std::flush;
-    return !resp.done;
+// Ollama 原始 generate 流式（保留）
+auto ollama = std::dynamic_pointer_cast<ollama_client>(client);
+ollama->generate_stream("llama3", "讲一个故事", [](const llm_stream_chunk& chunk) {
+    std::cout << chunk.delta_content << std::flush;
+    return !chunk.done;
 }, options);
 ```
 
@@ -142,27 +150,31 @@ client.generate_stream("llama3", "讲一个故事", [](const GenerateResponse& r
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                         AI 模块                              │
-├─────────────────┬───────────────────┬───────────────────────┤
-│    client/      │     network/      │    OllamaCpp.hpp      │
-│  (LLM 客户端)   │   (神经网络)       │   (本地推理)          │
-├─────────────────┼───────────────────┼───────────────────────┤
-│ - nlohmann/json │ - nlohmann/json   │ - nlohmann/json       │
-│ - cpp-httplib   │ - RHI (GPU 加速)  │ - cpp-httplib         │
-│                 │ - message/print   │                       │
-└─────────────────┴───────────────────┴───────────────────────┘
+├─────────────────────────┬───────────────────────────────────┤
+│       client/           │            network/               │
+│     (LLM 客户端)         │          (神经网络)                │
+├─────────────────────────┼───────────────────────────────────┤
+│  OpenAI / Anthropic     │  - nlohmann/json                  │
+│  / Ollama 后端           │  - RHI (GPU 加速)                 │
+│  - nlohmann/json        │  - message/print                  │
+│  - cpp-httplib          │                                   │
+└─────────────────────────┴───────────────────────────────────┘
 ```
 
 ### 内部依赖
 
-- **client 模块**：独立模块，无内部依赖
+- **client 模块**：独立模块，无内部依赖，包含 OpenAI、Anthropic、Ollama 三个后端
 - **network 模块**：依赖 `message/print.hpp`（日志输出）和 `rhi/rhi.h`（GPU 加速，可选）
-- **OllamaCpp.hpp**：独立模块，无内部依赖
+- **OllamaCpp.hpp**：保留的独立 Ollama 客户端，无内部依赖（建议迁移到 client 模块）
 
 ## 命名空间
 
 ```cpp
-AI::llm              // LLM 客户端
-AI::ollama           // Ollama 客户端
+AI::llm              // LLM 客户端（含 OpenAI/Anthropic/Ollama 后端）
+AI::llm::openai      // OpenAI 后端特有类型
+AI::llm::anthropic   // Anthropic 后端特有类型
+AI::llm::ollama      // Ollama 后端特有类型
+AI::ollama           // 独立 Ollama 客户端（保留向后兼容）
 AI::network          // 神经网络主命名空间
 AI::network::core    // 核心组件（激活函数、损失函数、优化器）
 AI::network::gpu     // GPU 加速
@@ -175,5 +187,6 @@ AI::network::rl      // 强化学习
 
 1. **API Key 安全**：请勿将 API Key 硬编码到代码中，建议使用环境变量或配置文件
 2. **GPU 支持**：network 模块的 GPU 加速依赖 RHI 模块，不可用时自动回退到 CPU
-3. **线程安全**：`AI::ollama::Client` 是线程安全的，但网络层实例不应跨线程共享
-4. **Anthropic 限制**：Anthropic 不支持 Embedding API
+3. **线程安全**：所有客户端实例是线程安全的（每个请求创建独立 HTTP 连接）
+4. **Ollama 限制**：Ollama 不支持 Embedding API 和 Function Calling
+5. **Ollama 迁移**：建议从 `AI::ollama` 迁移到 `AI::llm::ollama_client` 以获得统一接口

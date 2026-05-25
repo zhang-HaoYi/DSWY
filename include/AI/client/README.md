@@ -18,6 +18,7 @@
 |--------|----------|----------|----------|----------|--------|--------|
 | OpenAI | `llm_backend_type::_OPENAI` | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Anthropic | `llm_backend_type::_ANTHROPIC` | ✅ | ✅ | ✅ | ❌ | ✅ |
+| Ollama | `llm_backend_type::_OLLAMA` | ✅ | ✅ | ❌ | ❌ | ❌ |
 
 ## 文件结构
 
@@ -28,7 +29,8 @@ client/
 ├── factory.h           # 工厂类与统一配置
 ├── types.h             # 核心类型定义
 ├── openai_backend.h    # OpenAI 后端实现
-└── anthropic_backend.h # Anthropic 后端实现
+├── anthropic_backend.h # Anthropic 后端实现
+└── ollama_backend.h    # Ollama 后端实现
 ```
 
 ## 快速开始
@@ -174,6 +176,40 @@ options.max_tokens = 1024;
 auto response = client->chat(messages, options);
 ```
 
+### 9. 创建 Ollama 客户端
+
+```cpp
+llm_config config;
+config.type = llm_backend_type::_OLLAMA;
+config.host = "localhost";   // 可选，默认值
+config.port = 11434;         // 可选，默认值
+
+auto client = create_llm_client(config);
+
+llm_options options;
+options.model = "llama3";
+options.temperature = 0.7;
+
+auto response = client->chat(messages, options);
+std::cout << response.content << std::endl;
+
+// 使用 Ollama 特有方法（需要向下转型）
+auto ollama = std::dynamic_pointer_cast<ollama_client>(client);
+
+// 列出可用模型
+auto models = ollama->list();
+for (const auto& m : models) {
+    std::cout << m.name << " (" << m.size << " bytes)" << std::endl;
+}
+
+// 拉取模型
+ollama->pull("llama3");
+
+// 原始 generate API
+auto resp = ollama->generate("llama3", "讲一个笑话");
+std::cout << resp.content << std::endl;
+```
+
 ## 核心类型说明
 
 ### llm_message
@@ -246,11 +282,11 @@ struct llm_response {
     │ factory  │    │ types.h  │    │client_base │
     └──────────┘    └──────────┘    └────────────┘
            │                               │
-           │                               │
-           ▼                               ▼
-    ┌──────────────┐              ┌────────────────┐
-    │openai_backend│              │anthropic_backend│
-    └──────────────┘              └────────────────┘
+           │          ┌────────────────────┤
+           ▼          ▼                    ▼
+    ┌──────────────┐ ┌────────────────┐ ┌────────────────┐
+    │openai_backend│ │anthropic_backend│ │ ollama_backend │
+    └──────────────┘ └────────────────┘ └────────────────┘
 ```
 
 ### 外部依赖
@@ -283,5 +319,7 @@ try {
 
 1. **API Key 安全**：请勿将 API Key 硬编码到代码中，建议使用环境变量或配置文件
 2. **Anthropic 限制**：Anthropic 不支持 Embedding API，调用将抛出异常
-3. **System 消息处理**：Anthropic API 将 system 消息单独处理，模块已自动适配
-4. **流式输出**：回调函数返回 `false` 可中断流式输出
+3. **Ollama 限制**：Ollama 不支持 Embedding API 和 Function Calling
+4. **System 消息处理**：Anthropic API 将 system 消息单独处理，模块已自动适配
+5. **流式输出**：回调函数返回 `false` 可中断流式输出
+6. **Ollama 特有方法**：`list()`、`pull()`、`generate()` 等方法需要将 `llm_client` 向下转型为 `ollama_client`
