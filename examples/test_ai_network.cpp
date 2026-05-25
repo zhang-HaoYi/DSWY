@@ -11,7 +11,7 @@
 #include "AI/network/layers/layer.h"
 #include "AI/network/layers/dense_layer.h"
 #include "AI/network/models/ann_network.h"
-#include "message/print.h"
+#include "message/print.hpp"
 
 using namespace AI::network;
 

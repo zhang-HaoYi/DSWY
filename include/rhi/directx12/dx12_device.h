@@ -1,0 +1,483 @@
+#pragma once
+
+#include "../device.h"
+#include "../descriptor_set.h"
+#include "../types.h"
+#include "dx12_context.h"
+#include "dx12_resources.h"
+#include "dx12_shader.h"
+#include "dx12_pipeline.h"
+#include "dx12_command.h"
+#include "dx12_descriptor_set.h"
+#include "dx12_staging_buffer.h"
+#include "../../message/print.hpp"
+#include <memory>
+#include <string>
+
+namespace rhi {
+namespace directx12 {
+
+    class dx12_fence : public fence {
+    public:
+        dx12_fence(ID3D12Device* device, bool signaled = false) 
+            : m_fence_value(signaled ? 1 : 0) {
+            
+            HRESULT hr = device->CreateFence(m_fence_value, D3D12_FENCE_FLAG_NONE, 
+                                            IID_PPV_ARGS(&m_fence));
+            dx12_utils::check_hresult(hr, "创建栅栏");
+
+            m_fence_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+            if (!m_fence_event) {
+                throw rhi_error("创建栅栏事件失败");
+            }
+
+            print(MES::_inf, "<DX12_Fence> 创建栅栏");
+        }
+
+        ~dx12_fence() override {
+            if (m_fence_event) {
+                CloseHandle(m_fence_event);
+            }
+            print(MES::_inf, "<DX12_Fence> 销毁栅栏");
+        }
+
+        void wait() override {
+            wait_for(INFINITE);
+        }
+
+        void wait_for(DWORD timeout_ms) {
+            if (m_fence->GetCompletedValue() < m_fence_value) {
+                m_fence->SetEventOnCompletion(m_fence_value, m_fence_event);
+                DWORD ret = WaitForSingleObject(m_fence_event, timeout_ms);
+                if (ret != WAIT_OBJECT_0) {
+                    print(MES::_err, "<DX12_Fence> 等待栅栏超时(" + std::to_string(timeout_ms) + "ms)");
+                }
+            }
+        }
+
+        void reset() override {
+            m_fence_value++;
+        }
+
+        bool is_signaled() override {
+            return m_fence->GetCompletedValue() >= m_fence_value;
+        }
+
+        ID3D12Fence* get_fence() const {
+            return m_fence.Get();
+        }
+
+        UINT64 get_value() const {
+            return m_fence_value;
+        }
+
+    private:
+        ComPtr<ID3D12Fence> m_fence;
+        UINT64 m_fence_value;
+        HANDLE m_fence_event;
+    };
+
+    class dx12_semaphore : public semaphore {
+    public:
+        dx12_semaphore() {
+            print(MES::_inf, "<DX12_Semaphore> 创建信号量");
+        }
+
+        ~dx12_semaphore() override {
+            print(MES::_inf, "<DX12_Semaphore> 销毁信号量");
+        }
+    };
+
+    class dx12_render_pass : public render_pass {
+    public:
+        dx12_render_pass(const render_pass_create_info& create_info = render_pass_create_info())
+            : m_create_info(create_info) {
+            print(MES::_inf, "<DX12_Render_Pass> 创建渲染通道");
+        }
+
+        ~dx12_render_pass() override {
+            print(MES::_inf, "<DX12_Render_Pass> 销毁渲染通道");
+        }
+
+        const render_pass_create_info& get_create_info() const {
+            return m_create_info;
+        }
+
+    private:
+        render_pass_create_info m_create_info;
+    };
+
+    class dx12_framebuffer : public framebuffer {
+    public:
+        dx12_framebuffer([[maybe_unused]] const std::unique_ptr<render_pass>& render_pass, extents2d extents)
+            : m_extents(extents) {
+            print(MES::_inf, "<DX12_Framebuffer> 创建帧缓冲区: 大小=" + 
+                            std::to_string(extents.width) + "x" + std::to_string(extents.height));
+        }
+
+        ~dx12_framebuffer() override {
+            print(MES::_inf, "<DX12_Framebuffer> 销毁帧缓冲区");
+        }
+
+        extents2d get_extents() const override {
+            return m_extents;
+        }
+
+    private:
+        extents2d m_extents;
+    };
+
+    class dx12_swapchain : public swapchain {
+    public:
+        dx12_swapchain(dx12_context* context, void* window_handle, extents2d extents)
+            : m_context(context), m_window_handle(window_handle), m_extents(extents) {
+            
+            print(MES::_inf, "<DX12_Swapchain> 创建交换链: 大小=" + 
+                            std::to_string(extents.width) + "x" + std::to_string(extents.height));
+        }
+
+        ~dx12_swapchain() override {
+            print(MES::_inf, "<DX12_Swapchain> 销毁交换链");
+        }
+
+        uint32_t acquire_next_image() override {
+            return m_context->get_current_frame_index();
+        }
+
+        void present([[maybe_unused]] uint32_t image_index) override {
+            m_context->present();
+        }
+
+        extents2d get_extents() const override {
+            return m_extents;
+        }
+
+        uint32_t get_image_count() const override {
+            return 2;
+        }
+
+        std::unique_ptr<texture> get_image(uint32_t index) override {
+            class dx12_swapchain_texture : public texture {
+            public:
+                dx12_swapchain_texture(extents3d extents, uint32_t image_index)
+                    : m_extents(extents), m_format(texture_format::b8g8r8a8_unorm), 
+                      m_image_index(image_index) {
+                    print(MES::_inf, "<DX12_Swapchain_Texture> 创建交换链纹理代理: index=" + 
+                                    std::to_string(image_index));
+                }
+
+                ~dx12_swapchain_texture() override {
+                    print(MES::_inf, "<DX12_Swapchain_Texture> 销毁交换链纹理代理");
+                }
+
+                texture_type get_type() const override { return texture_type::texture_2d; }
+                texture_format get_format() const override { return m_format; }
+                extents3d get_extents() const override { return m_extents; }
+                uint32_t get_mip_levels() const override { return 1; }
+                uint32_t get_array_layers() const override { return 1; }
+
+                uint32_t get_image_index() const { return m_image_index; }
+                bool is_swapchain_texture() const { return true; }
+
+            private:
+                extents3d m_extents;
+                texture_format m_format;
+                uint32_t m_image_index;
+            };
+
+            return std::make_unique<dx12_swapchain_texture>(
+                extents3d{m_extents.width, m_extents.height, 1},
+                index
+            );
+        }
+
+    private:
+        dx12_context* m_context;
+        void* m_window_handle;
+        extents2d m_extents;
+    };
+
+    class dx12_device : public device {
+    public:
+        dx12_device(dx12_context* context) : m_context(context) {
+            print(MES::_inf, "<DX12_Device> 创建设备");
+        }
+
+        ~dx12_device() override {
+            print(MES::_inf, "<DX12_Device> 销毁设备");
+        }
+
+        std::unique_ptr<buffer> create_buffer(
+            size_t size,
+            buffer_type type,
+            buffer_usage usage,
+            memory_property properties
+        ) override {
+            return std::make_unique<dx12_buffer>(m_context->get_dx12_device(), size, type, usage, properties);
+        }
+
+        std::unique_ptr<texture> create_texture(
+            texture_type type,
+            texture_format format,
+            extents3d extents,
+            uint32_t mip_levels,
+            uint32_t array_layers,
+            texture_usage usage
+        ) override {
+            return std::make_unique<dx12_texture>(m_context->get_dx12_device(), type, format, 
+                                                  extents, mip_levels, array_layers, usage);
+        }
+
+        std::unique_ptr<sampler> create_sampler(
+            filter_mode mag_filter,
+            filter_mode min_filter,
+            address_mode address_u,
+            address_mode address_v,
+            address_mode address_w,
+            compare_op compare_op = compare_op::never
+        ) override {
+            return std::make_unique<dx12_sampler>(m_context->get_dx12_device(), mag_filter, min_filter,
+                                                  address_u, address_v, address_w, compare_op);
+        }
+
+        std::unique_ptr<shader> create_shader(
+            const std::string& shader_code,
+            const std::string& entry_point
+        ) override {
+            return std::make_unique<dx12_shader>(shader_code, entry_point);
+        }
+
+        std::unique_ptr<pipeline_layout> create_pipeline_layout() override {
+            return std::make_unique<dx12_pipeline_layout>(m_context->get_dx12_device());
+        }
+
+        std::unique_ptr<graphics_pipeline> create_graphics_pipeline(
+            const graphics_pipeline_create_info& create_info,
+            shader* vertex_shader,
+            shader* fragment_shader,
+            const std::unique_ptr<pipeline_layout>& layout,
+            const std::unique_ptr<render_pass>& render_pass
+        ) override {
+            auto* dx12_vert = dynamic_cast<dx12_shader*>(vertex_shader);
+            auto* dx12_frag = dynamic_cast<dx12_shader*>(fragment_shader);
+            return std::make_unique<dx12_graphics_pipeline>(m_context->get_dx12_device(), 
+                                                            layout, render_pass, create_info, dx12_vert, dx12_frag);
+        }
+
+        std::unique_ptr<compute_pipeline> create_compute_pipeline(
+            shader* compute_shader,
+            const std::unique_ptr<pipeline_layout>& layout
+        ) override {
+            auto* dx12_comp = dynamic_cast<dx12_shader*>(compute_shader);
+            return std::make_unique<dx12_compute_pipeline>(m_context->get_dx12_device(), layout, dx12_comp);
+        }
+
+        std::unique_ptr<command_pool> create_command_pool() override {
+            return std::make_unique<dx12_command_pool>(m_context->get_dx12_device(), m_context);
+        }
+
+        std::unique_ptr<descriptor_pool> create_descriptor_pool(
+            const descriptor_pool_create_info& create_info
+        ) override {
+            return std::make_unique<dx12_descriptor_pool>(m_context->get_dx12_device(), create_info);
+        }
+
+        std::unique_ptr<fence> create_fence(bool signaled = false) override {
+            return std::make_unique<dx12_fence>(m_context->get_dx12_device(), signaled);
+        }
+
+        std::unique_ptr<semaphore> create_semaphore() override {
+            return std::make_unique<dx12_semaphore>();
+        }
+
+        std::unique_ptr<swapchain> create_swapchain(
+            void* window_handle,
+            extents2d extents
+        ) override {
+            return std::make_unique<dx12_swapchain>(m_context, window_handle, extents);
+        }
+
+        std::unique_ptr<render_pass> create_render_pass(
+            const render_pass_create_info& create_info
+        ) override {
+            return std::make_unique<dx12_render_pass>(create_info);
+        }
+
+        std::unique_ptr<framebuffer> create_framebuffer(
+            const std::unique_ptr<render_pass>& render_pass,
+            extents2d extents
+        ) override {
+            return std::make_unique<dx12_framebuffer>(render_pass, extents);
+        }
+
+        backend_type get_backend_type() const override {
+            return backend_type::directx12;
+        }
+
+        bool supports_feature(const std::string& feature) const override {
+            if (feature == "compute_shader") {
+                return true;
+            }
+            if (feature == "tessellation") {
+                return true;
+            }
+            if (feature == "geometry_shader") {
+                return true;
+            }
+            if (feature == "raytracing") {
+                return true;
+            }
+            if (feature == "mesh_shader") {
+                return true;
+            }
+            if (feature == "variable_rate_shading") {
+                return true;
+            }
+            if (feature == "sampler_feedback") {
+                return true;
+            }
+            return false;
+        }
+
+        // ===== 新增：设备信息查询 =====
+        device_info get_device_info() const override {
+            device_info info;
+            
+            if (m_context && m_context->get_dx12_device()) {
+                ComPtr<ID3D12Device> device = m_context->get_dx12_device();
+                
+                D3D12_FEATURE_DATA_ARCHITECTURE arch = {};
+                if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch)))) {
+                    info.device_name = "DirectX 12 Device";
+                }
+            }
+            
+            info.max_compute_work_group_size = 1024;
+            
+            return info;
+        }
+
+        // ===== 新增：纹理格式支持查询 =====
+        bool supports_texture_format(texture_format format) const override {
+            if (!m_context || !m_context->get_dx12_device()) return false;
+            
+            DXGI_FORMAT dxgi_format = dx12_utils::to_dxgi_format(format);
+            if (dxgi_format == DXGI_FORMAT_UNKNOWN) return false;
+            
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
+            support.Format = dxgi_format;
+            
+            if (SUCCEEDED(m_context->get_dx12_device()->CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)))) {
+                return (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0;
+            }
+            
+            return false;
+        }
+
+        // ===== 新增：暂存缓冲区创建 =====
+        std::unique_ptr<buffer> create_staging_buffer(
+            size_t size,
+            buffer_type type = buffer_type::storage,
+            staging_direction direction = staging_direction::bidirectional
+        ) override {
+            staging_buffer_desc desc;
+            desc.size = size;
+            desc.type = type;
+            desc.staging_type = static_cast<staging_buffer_type>(direction);
+            
+            auto staging = std::make_unique<dx12_staging_buffer>(m_context->get_dx12_device(), desc);
+            return staging;
+        }
+
+        // ===== 新增：上传数据到 GPU =====
+        bool upload_buffer_to_gpu(
+            buffer* staging,
+            const void* data,
+            size_t size
+        ) override {
+            if (!staging || !data || !m_context) return false;
+            
+            auto* dx12_staging = dynamic_cast<dx12_staging_buffer*>(staging);
+            if (!dx12_staging) return false;
+            
+            void* mapped = dx12_staging->map();
+            if (!mapped) return false;
+            
+            std::memcpy(mapped, data, size);
+            dx12_staging->unmap();
+            
+            auto cmd_pool = create_command_pool();
+            auto cmd_buf = cmd_pool->create_command_buffer();
+            auto* dx12_cmd = dynamic_cast<dx12_command_buffer*>(cmd_buf.get());
+            
+            if (!dx12_cmd) return false;
+            
+            dx12_cmd->begin();
+            dx12_staging->upload_to_gpu(dx12_cmd->get_command_list());
+            dx12_cmd->end();
+            
+            ID3D12CommandList* cmd_lists[] = { dx12_cmd->get_command_list() };
+            m_context->get_command_queue()->ExecuteCommandLists(1, cmd_lists);
+            
+            return m_context->wait_for_gpu(5000);
+        }
+
+        // ===== 新增：从 GPU 读回数据 =====
+        bool download_buffer_from_gpu(
+            buffer* staging,
+            void* out_data,
+            size_t size
+        ) override {
+            if (!staging || !out_data || !m_context) return false;
+            
+            auto* dx12_staging = dynamic_cast<dx12_staging_buffer*>(staging);
+            if (!dx12_staging) return false;
+            
+            auto cmd_pool = create_command_pool();
+            auto cmd_buf = cmd_pool->create_command_buffer();
+            auto* dx12_cmd = dynamic_cast<dx12_command_buffer*>(cmd_buf.get());
+            
+            if (!dx12_cmd) return false;
+            
+            dx12_cmd->begin();
+            dx12_staging->download_from_gpu(dx12_cmd->get_command_list());
+            dx12_cmd->end();
+            
+            ID3D12CommandList* cmd_lists[] = { dx12_cmd->get_command_list() };
+            m_context->get_command_queue()->ExecuteCommandLists(1, cmd_lists);
+            
+            if (!m_context->wait_for_gpu(5000)) return false;
+            
+            const void* mapped = dx12_staging->map();
+            if (!mapped) return false;
+            
+            std::memcpy(out_data, mapped, size);
+            dx12_staging->unmap();
+            
+            return true;
+        }
+
+        dx12_context* get_context() const {
+            return m_context;
+        }
+
+        ID3D12Device* get_d3d12_device() const {
+            return m_context ? m_context->get_dx12_device() : nullptr;
+        }
+
+    private:
+        dx12_context* m_context;
+    };
+
+    inline std::unique_ptr<device> dx12_context::get_device() {
+        if (!m_initialized) {
+            throw rhi_error("DirectX 12上下文未初始化");
+        }
+        auto dev = std::make_unique<dx12_device>(this);
+        device* raw = dev.release();
+        return std::unique_ptr<device>(raw);
+    }
+
+}
+}

@@ -1,0 +1,491 @@
+#pragma once
+
+#include "types.h"
+#include "device.h"
+#include "resources.h"
+#include "descriptor_set.h"
+#include "../message/print.hpp"
+#include <string>
+#include <memory>
+#include <vector>
+#include <functional>
+#include <glm/glm.hpp>
+#include <unordered_map>
+
+namespace rhi {
+
+    // 计算着色器调度维度
+    struct compute_dispatch_dims {
+        uint32_t group_count_x = 1;
+        uint32_t group_count_y = 1;
+        uint32_t group_count_z = 1;
+
+        static compute_dispatch_dims from_global(uint32_t global_x, uint32_t local_size_x,
+                                                  uint32_t global_y = 1, uint32_t local_size_y = 1,
+                                                  uint32_t global_z = 1, uint32_t local_size_z = 1) {
+            compute_dispatch_dims dims;
+            dims.group_count_x = (global_x + local_size_x - 1) / local_size_x;
+            dims.group_count_y = (global_y + local_size_y - 1) / local_size_y;
+            dims.group_count_z = (global_z + local_size_z - 1) / local_size_z;
+            return dims;
+        }
+
+        uint32_t total_groups() const {
+            return group_count_x * group_count_y * group_count_z;
+        }
+    };
+
+    // 计算着色器配置
+    struct compute_shader_config {
+        std::string shader_source;              // 着色器源代码
+        std::string entry_point = "main";       // 入口点
+        uint32_t local_size_x = 256;            // 本地工作组大小X
+        uint32_t local_size_y = 1;              // 本地工作组大小Y
+        uint32_t local_size_z = 1;              // 本地工作组大小Z
+        std::string name;                       // 可选的着色器名称
+        std::vector<uint32_t> push_constants;   // 推送常量（根常量，替代cbuffer）
+    };
+
+    // 计算着色器执行结果
+    struct compute_result {
+        bool success = false;
+        std::string error_message;
+        uint64_t elapsed_us = 0;                // 执行耗时（微秒）
+
+        bool is_valid() const { return success; }
+    };
+
+    // 计算着色器辅助类
+    // 封装计算着色器的创建、参数设置、调度和结果读取
+    // 使用现有的 device/command_pool/command_buffer 基础设施
+    class compute_shader_dispatcher {
+    public:
+        compute_shader_dispatcher() = default;
+
+        ~compute_shader_dispatcher() {
+            shutdown();
+        }
+
+        // 初始化调度器
+        bool initialize(std::shared_ptr<device> dev) {
+            if (!dev) {
+                print(MES::_err, "<ComputeDispatcher> 设备为空");
+                return false;
+            }
+
+            device_ = dev;
+            command_pool_ = device_->create_command_pool();
+
+            if (!command_pool_) {
+                print(MES::_err, "<ComputeDispatcher> 创建命令池失败");
+                return false;
+            }
+
+            descriptor_pool_create_info pool_info;
+            pool_info.max_sets = 16;
+            pool_info.pool_sizes = {
+                {descriptor_type::uniform_buffer, 16},
+                {descriptor_type::storage_buffer, 16},
+                {descriptor_type::combined_image_sampler, 16},
+                {descriptor_type::storage_image, 16}
+            };
+            descriptor_pool_ = device_->create_descriptor_pool(pool_info);
+
+            if (!descriptor_pool_) {
+                print(MES::_war, "<ComputeDispatcher> 创建描述符池失败，资源绑定功能受限");
+            }
+
+            initialized_ = true;
+            return true;
+        }
+
+        // 关闭
+        void shutdown() {
+            descriptor_set_.reset();
+            descriptor_pool_.reset();
+            pipeline_.reset();
+            layout_.reset();
+            command_pool_.reset();
+            device_.reset();
+            initialized_ = false;
+        }
+
+        // 是否已初始化
+        bool is_initialized() const { return initialized_; }
+
+        // 设置计算着色器源码
+        bool set_shader(const compute_shader_config& config) {
+            if (!device_) {
+                print(MES::_err, "<ComputeDispatcher> 设备未初始化");
+                return false;
+            }
+
+            shader_config_ = config;
+            push_constant_data_ = config.push_constants;
+
+            // 创建着色器
+            shader_ = device_->create_shader(config.shader_source, config.entry_point);
+            if (!shader_) {
+                print(MES::_err, "<ComputeDispatcher> 创建计算着色器失败");
+                return false;
+            }
+
+            // 创建管线布局
+            layout_ = device_->create_pipeline_layout();
+            if (!layout_) {
+                print(MES::_err, "<ComputeDispatcher> 创建管线布局失败");
+                return false;
+            }
+
+            // 创建计算管线
+            pipeline_ = device_->create_compute_pipeline(shader_.get(), layout_);
+            if (!pipeline_) {
+                print(MES::_err, "<ComputeDispatcher> 创建计算管线失败");
+                return false;
+            }
+
+            return true;
+        }
+
+        // 设置计算着色器源码（便捷版本 - 字符串）
+        bool set_shader_source(const std::string& source,
+                                const std::string& entry_point = "main") {
+            compute_shader_config config;
+            config.shader_source = source;
+            config.entry_point = entry_point;
+            return set_shader(config);
+        }
+
+        // 绑定描述符集
+        void bind_descriptor_set(descriptor_set* set, uint32_t set_index = 0) {
+            if (layout_) {
+                layout_->bind_descriptor_set(set, set_index);
+                print(MES::_log, "<ComputeDispatcher> 绑定描述符集: index=" + std::to_string(set_index));
+            }
+        }
+
+        // 创建并绑定描述符集
+        bool create_and_bind_descriptor_set(const std::vector<descriptor_binding>& bindings) {
+            if (!descriptor_pool_ || !layout_) {
+                print(MES::_err, "<ComputeDispatcher> 描述符池或管线布局未就绪");
+                return false;
+            }
+
+            descriptor_set_layout_create_info layout_info;
+            layout_info.set_index = 0;
+            layout_info.bindings = bindings;
+
+            auto layout = std::make_unique<descriptor_set_layout_impl>(layout_info);
+            descriptor_set_ = descriptor_pool_->allocate(layout.get());
+
+            if (!descriptor_set_) {
+                print(MES::_err, "<ComputeDispatcher> 分配描述符集失败");
+                return false;
+            }
+
+            bind_descriptor_set(descriptor_set_.get(), 0);
+            return true;
+        }
+
+        // 绑定缓冲区到指定绑定点
+        void bind_buffer(uint32_t binding, std::unique_ptr<buffer>* buffer, 
+                        descriptor_type type = descriptor_type::storage_buffer) {
+            if (!descriptor_set_) {
+                print(MES::_war, "<ComputeDispatcher> 描述符集未创建，无法绑定缓冲区");
+                return;
+            }
+
+            descriptor_write write;
+            write.type = type;
+            write.binding = binding;
+            write.array_element = 0;
+            write.resource = buffer;
+
+            descriptor_set_->write({write});
+            print(MES::_log, "<ComputeDispatcher> 绑定缓冲区: binding=" + std::to_string(binding));
+        }
+
+        // 绑定纹理到指定绑定点
+        void bind_texture(uint32_t binding, std::unique_ptr<texture>* texture,
+                         std::unique_ptr<sampler>* sampler = nullptr,
+                         descriptor_type type = descriptor_type::combined_image_sampler) {
+            if (!descriptor_set_) {
+                print(MES::_war, "<ComputeDispatcher> 描述符集未创建，无法绑定纹理");
+                return;
+            }
+
+            descriptor_write write;
+            write.type = type;
+            write.binding = binding;
+            write.array_element = 0;
+            write.resource = texture;
+
+            descriptor_set_->write({write});
+
+            if (sampler && type == descriptor_type::combined_image_sampler) {
+                descriptor_write sampler_write;
+                sampler_write.type = descriptor_type::combined_image_sampler;
+                sampler_write.binding = binding;
+                sampler_write.array_element = 0;
+                sampler_write.resource = sampler;
+                descriptor_set_->write({sampler_write});
+            }
+
+            print(MES::_log, "<ComputeDispatcher> 绑定纹理: binding=" + std::to_string(binding));
+        }
+
+        // 绑定存储图像
+        void bind_storage_image(uint32_t binding, std::unique_ptr<texture>* texture) {
+            bind_texture(binding, texture, nullptr, descriptor_type::storage_image);
+        }
+
+        // 获取当前描述符集
+        descriptor_set* get_descriptor_set() const {
+            return descriptor_set_.get();
+        }
+
+        // 设置 uniform 整数（用于 push constant 或直接设置到着色器）
+        void set_uniform_int(const std::string& name, int value) {
+            uniform_ints_[name] = value;
+        }
+
+        // 设置 uniform 浮点数
+        void set_uniform_float(const std::string& name, float value) {
+            uniform_floats_[name] = value;
+        }
+
+        // 设置 push constants（直接设置数据）
+        void set_push_constants(const std::vector<uint32_t>& data) {
+            push_constant_data_ = data;
+        }
+
+        // 调度计算着色器
+        compute_result dispatch(const compute_dispatch_dims& dims) {
+            compute_result result;
+
+            if (!initialized_ || !pipeline_) {
+                result.error_message = "调度器未就绪";
+                return result;
+            }
+
+            try {
+                auto cmd_buffer = command_pool_->create_command_buffer();
+                if (!cmd_buffer) {
+                    result.error_message = "创建命令缓冲区失败";
+                    return result;
+                }
+
+                cmd_buffer->begin();
+
+                // 统一路径：通过基类虚方法绑定
+                cmd_buffer->bind_compute_pipeline(pipeline_.get(), layout_.get());
+                cmd_buffer->bind_compute_descriptor_set(descriptor_set_.get(), 0);
+
+                if (!push_constant_data_.empty()) {
+                    cmd_buffer->set_compute_root_constants(
+                        1,
+                        static_cast<uint32_t>(push_constant_data_.size()),
+                        push_constant_data_.data());
+                }
+
+                cmd_buffer->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
+                cmd_buffer->end();
+
+                result.success = cmd_buffer->submit_and_wait();
+                if (!result.success) {
+                    result.error_message = "GPU提交并等待失败";
+                }
+
+            } catch (const std::exception& e) {
+                result.error_message = std::string("调度异常: ") + e.what();
+                print(MES::_err, "<ComputeDispatcher> " + result.error_message);
+            }
+
+            return result;
+        }
+
+        // 便捷调度（指定全局尺寸和本地工作组大小）
+        compute_result dispatch_global(uint32_t global_x, uint32_t global_y = 1, uint32_t global_z = 1) {
+            auto dims = compute_dispatch_dims::from_global(
+                global_x, shader_config_.local_size_x,
+                global_y, shader_config_.local_size_y,
+                global_z, shader_config_.local_size_z
+            );
+            return dispatch(dims);
+        }
+
+        // 创建缓冲区（辅助方法）
+        std::unique_ptr<buffer> create_buffer(size_t size, buffer_type type,
+                                                buffer_usage usage, memory_property props) {
+            if (!device_) return nullptr;
+            return device_->create_buffer(size, type, usage, props);
+        }
+
+        // 创建纹理（辅助方法）
+        std::unique_ptr<texture> create_texture(texture_type type, texture_format format,
+                                                  extents3d extents, uint32_t mips = 1,
+                                                  uint32_t layers = 1, texture_usage usage = texture_usage::storage) {
+            if (!device_) return nullptr;
+            return device_->create_texture(type, format, extents, mips, layers, usage);
+        }
+
+        // 获取设备
+        std::shared_ptr<device> get_device() const { return device_; }
+
+        // 获取计算管线
+        std::unique_ptr<compute_pipeline>& get_pipeline() { return pipeline_; }
+
+        // 获取管线布局
+        std::unique_ptr<pipeline_layout>& get_layout() { return layout_; }
+
+    private:
+        class descriptor_set_layout_impl : public descriptor_set_layout {
+        public:
+            descriptor_set_layout_impl(const descriptor_set_layout_create_info& info)
+                : m_info(info) {}
+            const descriptor_set_layout_create_info& get_create_info() const override {
+                return m_info;
+            }
+        private:
+            descriptor_set_layout_create_info m_info;
+        };
+
+        bool initialized_ = false;
+        std::shared_ptr<device> device_;
+        std::unique_ptr<command_pool> command_pool_;
+        std::unique_ptr<descriptor_pool> descriptor_pool_;
+        std::unique_ptr<descriptor_set> descriptor_set_;
+        std::shared_ptr<shader> shader_;
+        std::unique_ptr<pipeline_layout> layout_;
+        std::unique_ptr<compute_pipeline> pipeline_;
+        compute_shader_config shader_config_;
+        std::vector<uint32_t> push_constant_data_;
+        std::unordered_map<std::string, int> uniform_ints_;
+        std::unordered_map<std::string, float> uniform_floats_;
+    };
+
+    // 内置计算着色器代码模板
+
+    // 简单的数组加法计算着色器
+    inline const char* compute_add_template = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer InputA { float data_a[]; };
+layout(std430, binding = 1) buffer InputB { float data_b[]; };
+layout(std430, binding = 2) buffer Output { float data_out[]; };
+
+uniform uint element_count;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx < element_count) {
+        data_out[idx] = data_a[idx] + data_b[idx];
+    }
+}
+)";
+
+    // 简单的数组乘法（逐元素）计算着色器
+    inline const char* compute_multiply_template = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer InputA { float data_a[]; };
+layout(std430, binding = 1) buffer InputB { float data_b[]; };
+layout(std430, binding = 2) buffer Output { float data_out[]; };
+
+uniform uint element_count;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx < element_count) {
+        data_out[idx] = data_a[idx] * data_b[idx];
+    }
+}
+)";
+
+    // 图像处理：灰度转换计算着色器
+    inline const char* compute_grayscale_template = R"(
+#version 430
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(rgba8, binding = 0) uniform readonly image2D input_image;
+layout(rgba8, binding = 1) uniform writeonly image2D output_image;
+
+void main() {
+    ivec2 pixel_coord = ivec2(gl_GlobalInvocationID.xy);
+    vec4 color = imageLoad(input_image, pixel_coord);
+    float gray = dot(color.rgb, vec3(0.299, 0.587, 0.114));
+    imageStore(output_image, pixel_coord, vec4(vec3(gray), color.a));
+}
+)";
+
+    // 粒子系统更新计算着色器模板
+    inline const char* compute_particle_update_template = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+struct particle {
+    vec3 position;
+    vec3 velocity;
+    float lifetime;
+    float age;
+};
+
+layout(std430, binding = 0) buffer ParticleBuffer { particle particles[]; };
+
+uniform float delta_time;
+uniform uint particle_count;
+uniform vec3 gravity;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= particle_count) return;
+
+    particle p = particles[idx];
+
+    if (p.age >= p.lifetime) {
+        // 重置粒子
+        p.position = vec3(0.0);
+        p.velocity = vec3(
+            sin(float(idx) * 1.7) * 2.0,
+            cos(float(idx) * 2.3) * 3.0 + 5.0,
+            cos(float(idx) * 0.7) * 2.0
+        );
+        p.age = 0.0;
+    } else {
+        p.velocity += gravity * delta_time;
+        p.position += p.velocity * delta_time;
+        p.age += delta_time;
+    }
+
+    particles[idx] = p;
+}
+)";
+
+    // 后处理：亮度提取（用于Bloom效果）
+    inline const char* compute_brightness_extract_template = R"(
+#version 430
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(rgba16f, binding = 0) uniform readonly image2D input_image;
+layout(rgba16f, binding = 1) uniform writeonly image2D output_image;
+
+uniform float threshold;
+uniform float intensity;
+
+void main() {
+    ivec2 pixel_coord = ivec2(gl_GlobalInvocationID.xy);
+    vec4 color = imageLoad(input_image, pixel_coord);
+
+    float brightness = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
+
+    if (brightness > threshold) {
+        imageStore(output_image, pixel_coord, color * intensity);
+    } else {
+        imageStore(output_image, pixel_coord, vec4(0.0));
+    }
+}
+)";
+
+} // namespace rhi

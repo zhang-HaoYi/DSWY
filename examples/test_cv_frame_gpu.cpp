@@ -12,7 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <iostream>
 
-#include "message/print.h"
+#include "message/print.hpp"
 
 #ifdef CV_FRAME_GPU_ENABLED
 #include <opencv2/opencv.hpp>

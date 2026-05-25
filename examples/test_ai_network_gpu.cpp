@@ -6,7 +6,7 @@
 #include <cmath>
 
 #include "AI/network/gpu/gpu_backend.h"
-#include "message/print.h"
+#include "message/print.hpp"
 
 using namespace AI::network::gpu;
 

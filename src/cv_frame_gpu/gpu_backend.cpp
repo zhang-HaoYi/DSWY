@@ -14,18 +14,18 @@
 #define CV_FRAME_GPU_COMPILATION
 
 #include "CV_frame/gpu/gpu_backend_decl.h"
-#include "../../lib/rhi/rhi.h"
-#include "../../lib/rhi/compute_shader.h"
-#include "../../lib/message/print.h"
+#include <rhi/rhi.h>
+#include <rhi/compute_shader.h>
+#include <message/print.hpp>
 
 #ifdef _WIN32
-#include "../../lib/rhi/directx12/dx12_device.h"
-#include "../../lib/rhi/directx12/dx12_command.h"
-#include "../../lib/rhi/directx12/dx12_texture_staging.h"
+#include <rhi/directx12/dx12_device.h>
+#include <rhi/directx12/dx12_command.h>
+#include <rhi/directx12/dx12_texture_staging.h>
 #include <d3d12.h>
 #endif
 
-#include "../../lib/rhi/opengl/gl_context.h"
+#include <rhi/opengl/gl_context.h>
 #include <algorithm>
 #include <cmath>
 

@@ -12,7 +12,7 @@
 #define CV_FRAME_GPU_COMPILATION
 
 #include "CV_frame/screen_capture_decl.h"
-#include "../../lib/message/print.h"
+#include <message/print.hpp>
 #include <windows.h>
 #include <algorithm>
 
