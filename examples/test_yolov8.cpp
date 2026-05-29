@@ -593,6 +593,21 @@ int main() {
     std::cout << "CV_FRAME_ENABLED: 未启用 (OpenCV不可用)\n";
 #endif
     
+    // 初始化GPU后端
+#ifdef AI_NETWORK_ENABLED
+    std::cout << "\n=== 初始化GPU后端 ===" << std::endl;
+    bool gpu_initialized = compatible::yolov8::initialize_gpu();
+    std::cout << "GPU初始化结果: " << (gpu_initialized ? "成功" : "失败") << "\n";
+    std::cout << "GPU可用: " << (compatible::yolov8::is_gpu_available() ? "是" : "否") << "\n";
+    
+    if (compatible::yolov8::is_gpu_available()) {
+        std::cout << compatible::yolov8::get_gpu_status() << "\n";
+        
+        // GPU性能测试
+        std::cout << compatible::yolov8::benchmark_gpu() << "\n";
+    }
+#endif
+    
     // 基础测试
     test_compatible_base();
     test_operator_evaluator();
@@ -612,6 +627,12 @@ int main() {
 #ifdef CV_FRAME_ENABLED
     test_image_preprocess();
     test_inference_pipeline();
+#endif
+    
+#ifdef AI_NETWORK_ENABLED
+    // 关闭GPU后端
+    compatible::yolov8::shutdown_gpu();
+    std::cout << "\n=== GPU后端已关闭 ===" << std::endl;
 #endif
     
     print(MES::_inf, "YOLOv8 兼容层测试完成!");

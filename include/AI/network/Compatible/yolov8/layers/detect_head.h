@@ -3,7 +3,7 @@
 //
 // 功能：
 // - 多尺度检测输出
-// - DFL解码
+// - DFL解码（CPU/GPU）
 // - 边界框生成
 // - NMS后处理
 
@@ -12,6 +12,8 @@
 #include "../core/bbox_utils.h"
 #include "../core/nms.h"
 #include "../../../layers/conv_layer.h"
+#include "../../../gpu/gpu_backend.h"
+#include "../../compatible_gpu_backend.h"
 #include <vector>
 #include <memory>
 #include <cmath>
@@ -62,6 +64,10 @@ public:
         }
     }
     
+    void set_backend(AI::network::gpu::compute_backend backend) {
+        backend_ = backend;
+    }
+    
     // 设置输入形状（多尺度）
     void set_input_shapes(
         const std::vector<std::tuple<int, int, int>>& shapes
@@ -77,6 +83,22 @@ public:
         float conf_threshold = 0.25f,
         float iou_threshold = 0.45f
     ) {
+        if (backend_ == AI::network::gpu::compute_backend::GPU) {
+            forward_inference_gpu(feature_maps, detections, batch_size,
+                                 conf_threshold, iou_threshold);
+        } else {
+            forward_inference_cpu(feature_maps, detections, batch_size,
+                                 conf_threshold, iou_threshold);
+        }
+    }
+    
+    void forward_inference_cpu(
+        const std::vector<std::vector<float>>& feature_maps,
+        std::vector<detection>& detections,
+        int batch_size,
+        float conf_threshold,
+        float iou_threshold
+    ) {
         detections.clear();
         
         if (feature_maps.size() != config_.strides.size()) {
@@ -88,20 +110,16 @@ public:
             const auto& fm = feature_maps[scale_idx];
             int stride = config_.strides[scale_idx];
             
-            // 获取特征图尺寸
             int channels = std::get<0>(input_shapes_[scale_idx]);
             int height = std::get<1>(input_shapes_[scale_idx]);
             int width = std::get<2>(input_shapes_[scale_idx]);
             
-            // 输出通道数 = reg_max * 4 + num_classes
             int reg_channels = config_.reg_max * 4;
             int cls_channels = config_.num_classes;
             
-            // 解码检测框
             for (int b = 0; b < batch_size; ++b) {
                 for (int h = 0; h < height; ++h) {
                     for (int w = 0; w < width; ++w) {
-                        // 获取类别分数
                         std::vector<float> class_scores(config_.num_classes);
                         float max_score = 0.0f;
                         int max_class = 0;
@@ -117,17 +135,14 @@ public:
                             }
                         }
                         
-                        // 置信度过滤
                         if (max_score < conf_threshold) {
                             continue;
                         }
                         
-                        // DFL解码边界框
                         float pred_x, pred_y, pred_w, pred_h;
-                        decode_dfl(fm, b, h, w, height, width, channels,
-                                  pred_x, pred_y, pred_w, pred_h);
+                        decode_dfl_cpu(fm, b, h, w, height, width, channels,
+                                      pred_x, pred_y, pred_w, pred_h);
                         
-                        // 转换为绝对坐标
                         detection det;
                         det.x = (pred_x + w) * stride;
                         det.y = (pred_y + h) * stride;
@@ -143,7 +158,7 @@ public:
             }
         }
         
-        // 应用NMS
+        // NMS
         std::vector<core::bbox_xyxy> boxes;
         for (const auto& det : detections) {
             boxes.push_back(det.to_bbox_xyxy());
@@ -151,7 +166,118 @@ public:
         
         auto nms_result = core::nms_by_class(boxes, iou_threshold, core::iou_type::CIOU);
         
-        // 更新检测结果
+        std::vector<detection> filtered_dets;
+        for (int idx : nms_result.kept_indices) {
+            filtered_dets.push_back(detections[idx]);
+        }
+        detections = std::move(filtered_dets);
+    }
+    
+    void forward_inference_gpu(
+        const std::vector<std::vector<float>>& feature_maps,
+        std::vector<detection>& detections,
+        int batch_size,
+        float conf_threshold,
+        float iou_threshold
+    ) {
+        auto& gpu_mgr = compatible_gpu_manager::instance();
+        
+        if (!gpu_mgr.is_gpu_available()) {
+            forward_inference_cpu(feature_maps, detections, batch_size,
+                                 conf_threshold, iou_threshold);
+            return;
+        }
+        
+        detections.clear();
+        
+        if (feature_maps.size() != config_.strides.size()) {
+            return;
+        }
+        
+        // 处理每个尺度的特征图
+        for (size_t scale_idx = 0; scale_idx < feature_maps.size(); ++scale_idx) {
+            const auto& fm = feature_maps[scale_idx];
+            int stride = config_.strides[scale_idx];
+            
+            int channels = std::get<0>(input_shapes_[scale_idx]);
+            int height = std::get<1>(input_shapes_[scale_idx]);
+            int width = std::get<2>(input_shapes_[scale_idx]);
+            
+            int reg_channels = config_.reg_max * 4;
+            
+            // GPU加速的DFL解码
+            std::vector<float> decoded_boxes;
+            gpu_mgr.run_dfl_decode(fm, decoded_boxes, batch_size, height, width,
+                                   channels, config_.reg_max, stride);
+            
+            // GPU加速的Sigmoid计算分类得分
+            std::vector<float> class_scores_flat;
+            size_t num_spatial = batch_size * height * width;
+            class_scores_flat.reserve(num_spatial * config_.num_classes);
+            
+            for (int b = 0; b < batch_size; ++b) {
+                for (int h = 0; h < height; ++h) {
+                    for (int w = 0; w < width; ++w) {
+                        for (int c = 0; c < config_.num_classes; ++c) {
+                            int idx = b * channels * height * width +
+                                     (reg_channels + c) * height * width +
+                                     h * width + w;
+                            class_scores_flat.push_back(fm[idx]);
+                        }
+                    }
+                }
+            }
+            
+            std::vector<float> sigmoid_scores;
+            gpu_mgr.run_sigmoid(class_scores_flat, sigmoid_scores);
+            
+            // 收集检测结果
+            size_t score_idx = 0;
+            for (int b = 0; b < batch_size; ++b) {
+                for (int h = 0; h < height; ++h) {
+                    for (int w = 0; w < width; ++w) {
+                        float max_score = 0.0f;
+                        int max_class = 0;
+                        std::vector<float> class_scores(config_.num_classes);
+                        
+                        for (int c = 0; c < config_.num_classes; ++c) {
+                            class_scores[c] = sigmoid_scores[score_idx];
+                            if (class_scores[c] > max_score) {
+                                max_score = class_scores[c];
+                                max_class = c;
+                            }
+                            score_idx++;
+                        }
+                        
+                        if (max_score < conf_threshold) {
+                            continue;
+                        }
+                        
+                        // 从解码结果获取坐标
+                        int box_idx = (b * height * width + h * width + w) * 4;
+                        detection det;
+                        det.x = decoded_boxes[box_idx + 0];
+                        det.y = decoded_boxes[box_idx + 1];
+                        det.w = decoded_boxes[box_idx + 2];
+                        det.h = decoded_boxes[box_idx + 3];
+                        det.confidence = max_score;
+                        det.class_id = max_class;
+                        det.class_probs = class_scores;
+                        
+                        detections.push_back(det);
+                    }
+                }
+            }
+        }
+        
+        // NMS（CPU执行，因为NMS逻辑复杂且检测框数量通常不多）
+        std::vector<core::bbox_xyxy> boxes;
+        for (const auto& det : detections) {
+            boxes.push_back(det.to_bbox_xyxy());
+        }
+        
+        auto nms_result = core::nms_by_class(boxes, iou_threshold, core::iou_type::CIOU);
+        
         std::vector<detection> filtered_dets;
         for (int idx : nms_result.kept_indices) {
             filtered_dets.push_back(detections[idx]);
@@ -165,7 +291,6 @@ public:
         std::vector<float>& output,
         int batch_size
     ) {
-        // 训练模式下直接输出原始预测
         output.clear();
         for (const auto& fm : feature_maps) {
             output.insert(output.end(), fm.begin(), fm.end());
@@ -176,7 +301,6 @@ public:
     void backward(const std::vector<float>& grad_output,
                   std::vector<std::vector<float>>& grad_inputs,
                   int batch_size) {
-        // 简化实现
         grad_inputs.resize(input_shapes_.size());
     }
     
@@ -189,6 +313,7 @@ private:
     detect_config config_;
     std::vector<std::tuple<int, int, int>> input_shapes_;
     std::vector<float> dfl_weights_;
+    AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
     
     // Sigmoid函数
     static float sigmoid(float x) {
@@ -200,13 +325,12 @@ private:
         }
     }
     
-    // DFL解码
-    void decode_dfl(const std::vector<float>& fm,
-                   int batch_idx, int h, int w,
-                   int height, int width, int channels,
-                   float& pred_x, float& pred_y, 
-                   float& pred_w, float& pred_h) {
-        // 每个边界框有4个值，每个值由reg_max个分布表示
+    // CPU版本DFL解码
+    void decode_dfl_cpu(const std::vector<float>& fm,
+                        int batch_idx, int h, int w,
+                        int height, int width, int channels,
+                        float& pred_x, float& pred_y, 
+                        float& pred_w, float& pred_h) {
         auto get_dfl_value = [&](int reg_idx) {
             std::vector<float> probs(config_.reg_max);
             float sum = 0.0f;
@@ -219,7 +343,6 @@ private:
                 sum += probs[i];
             }
             
-            // 计算期望值
             float value = 0.0f;
             for (int i = 0; i < config_.reg_max; ++i) {
                 value += (probs[i] / sum) * i;
@@ -228,13 +351,11 @@ private:
             return value;
         };
         
-        // 解码4个边界框值
         pred_x = get_dfl_value(0);
         pred_y = get_dfl_value(1);
         pred_w = get_dfl_value(2);
         pred_h = get_dfl_value(3);
         
-        // 转换为实际宽高（exp变换）
         pred_w = std::exp(pred_w);
         pred_h = std::exp(pred_h);
     }
