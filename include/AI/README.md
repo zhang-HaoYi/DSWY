@@ -25,6 +25,8 @@ AI/
 │   ├── gpu/             # GPU 加速
 │   ├── layers/          # 网络层
 │   ├── models/          # 网络模型
+│   ├── api/             # 统一API接口（仿PyTorch/Keras）
+│   ├── Compatible/      # 兼容层（YOLOv8等）
 │   └── rl/              # 强化学习
 └── OllamaCpp.hpp        # Ollama 独立客户端（保留向后兼容）
 ```
@@ -181,6 +183,9 @@ AI::network::gpu     // GPU 加速
 AI::network::layers  // 网络层
 AI::network::models  // 网络模型
 AI::network::rl      // 强化学习
+AI::network::api     // 统一API接口（仿PyTorch/Keras）
+AI::network::compatible      // 兼容层基础
+AI::network::compatible::yolov8  // YOLOv8兼容层
 ```
 
 ## 注意事项

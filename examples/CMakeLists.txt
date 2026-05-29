@@ -172,3 +172,23 @@ add_executable(example_ui_rhi test_ui_rhi.cpp)
 target_link_libraries(example_ui_rhi PRIVATE 
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
 )
+
+# 测试 YOLOv8 兼容层
+if(nlohmann_json_FOUND)
+    add_executable(example_yolov8 test_yolov8.cpp)
+    target_link_libraries(example_yolov8 PRIVATE 
+        mylib_ai_network
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ai_network_gpu>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    )
+    target_compile_definitions(example_yolov8 PRIVATE AI_NETWORK_ENABLED YOLOV8_COMPATIBLE_ENABLED)
+    # 如果 OpenCV 可用，添加图像处理支持
+    if(OpenCV_FOUND)
+        target_link_libraries(example_yolov8 PRIVATE mylib_CV_frame ${OpenCV_LIBS})
+        target_compile_definitions(example_yolov8 PRIVATE CV_FRAME_ENABLED)
+    endif()
+else()
+    add_executable(example_yolov8 test_yolov8.cpp)
+    target_link_libraries(example_yolov8 PRIVATE mylib_message)
+endif()

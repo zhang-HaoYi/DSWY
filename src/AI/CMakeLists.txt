@@ -1,4 +1,4 @@
-﻿﻿# AI 模块构建配置
+# AI 模块构建配置
 # AI 功能模块（依赖 message, config, file, network）
 # 包含 LLM 客户端和神经网络模块
 

@@ -28,7 +28,7 @@ cmake --build build
 | [aria2](include/aria2/README.md) | aria2 JSON-RPC 客户端封装，下载任务管理 |
 | [id](include/id/README.md) | 唯一标识符（UID）生成与管理 |
 | [module_loader](include/module_loader/README.md) | 动态模块加载、依赖解析、生命周期管理 |
-| [AI](include/AI/README.md) | LLM 客户端（OpenAI/Anthropic）、神经网络框架、Ollama 本地推理 |
+| [AI](include/AI/README.md) | LLM 客户端（OpenAI/Anthropic）、神经网络框架、Ollama 本地推理、YOLOv8兼容层 |
 | [CV_frame](include/CV_frame/README.md) | 计算机视觉框架：相机采集、YOLO 检测、GPU 加速、屏幕捕获 |
 | [rhi](include/rhi/README.md) | 渲染硬件接口抽象层，支持 OpenGL 4.6 / DirectX 12 |
 | [UI](include/UI/README.md) | 用户界面框架：终端 UI 和窗口 UI 两种方案 |

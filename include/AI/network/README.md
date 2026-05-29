@@ -1,6 +1,6 @@
 # AI Network 模块
 
-神经网络计算模块，提供完整的深度学习基础设施，包括网络层、激活函数、损失函数、优化器、GPU 加速和强化学习支持。
+神经网络计算模块，提供完整的深度学习基础设施，包括网络层、激活函数、损失函数、优化器、GPU 加速、强化学习支持、YOLOv8 兼容层和统一 API。
 
 ## 目录结构
 
@@ -8,7 +8,7 @@
 network/
 ├── network.h              # 模块统一入口头文件
 ├── core/                  # 核心组件
-│   ├── activate.h         # 激活函数（ReLU、Sigmoid、Tanh）
+│   ├── activate.h         # 激活函数（ReLU、Sigmoid、Tanh、LeakyReLU、SiLU等）
 │   ├── loss.h             # 损失函数（MSE、交叉熵、Huber 等）
 │   ├── optimizer.h        # 优化器（SGD、Adam、AdamW）及学习率调度器
 │   └── parallel.h         # 并行计算（线程池、并行算法）
@@ -22,8 +22,27 @@ network/
 │   └── norm_layer.h       # 归一化层（BatchNorm、Dropout）
 ├── models/                # 网络模型
 │   └── ann_network.h      # 人工神经网络（MLP）
-└── rl/                    # 强化学习
-    └── q_learning.h       # Q-Learning 算法
+├── rl/                    # 强化学习
+│   └── q_learning.h       # Q-Learning 算法
+├── Compatible/            # 兼容层（v1.0 新增）
+│   ├── compatible_base.h  # 基类接口（integration_result, integration_candidate）
+│   ├── operator_evaluator.h # 算子评估器
+│   ├── component_merger.h # 组件合并器
+│   ├── third_party_review.h # 第三方库评审
+│   └── yolov8/           # YOLOv8 专用兼容层
+│       ├── yolov8.h      # 统一入口（模型变体、缩放参数）
+│       ├── core/         # 核心组件（SiLU、边界框工具、NMS）
+│       ├── layers/       # YOLOv8 特有层（C2f、SPPF、检测头）
+│       └── parser/       # 自有 YAML 解析器
+└── api/                   # 统一 API（PyTorch/Keras 风格）
+    ├── network_base.h    # 抽象基类 + 工厂模式
+    ├── network.h         # AI::network::network 统一网络类
+    ├── trainer.h         # 训练器与训练配置
+    ├── inference.h       # 推理器与推理配置
+    ├── data_loader.h     # 数据加载器（仿 PyTorch DataLoader）
+    ├── model_io.h        # 模型序列化
+    ├── metrics.h         # 性能指标
+    └── network_test.h    # 单元测试框架
 ```
 
 ## 核心组件说明
@@ -323,21 +342,96 @@ network.h (统一入口)
     ├── models/
     │   └── ann_network.h → core/activate.h, layers/layer.h
     │
-    └── rl/
-        └── q_learning.h  → nlohmann/json.hpp
+    ├── rl/
+    │   └── q_learning.h  → nlohmann/json.hpp
+    │
+    ├── Compatible/       # v1.0 新增
+    │   ├── compatible_base.h → message/print.hpp
+    │   ├── operator_evaluator.h → compatible_base.h
+    │   ├── component_merger.h → compatible_base.h
+    │   ├── third_party_review.h → message/print.hpp
+    │   └── yolov8/
+    │       ├── yolov8.h → 以上全部 + core/* + layers/*
+    │       ├── core/silu.h (无外部依赖)
+    │       ├── core/bbox_utils.h (无外部依赖)
+    │       ├── core/nms.h → bbox_utils.h
+    │       ├── layers/*.h → core/* + layers/conv_layer.h
+    │       └── parser/yaml_parser.h (无外部依赖)
+    │
+    └── api/               # v1.0 新增
+        ├── network_base.h → message/print.hpp (需 #undef ERROR for Windows)
+        ├── network.h → network_base.h + trainer.h + inference.h
+        ├── trainer.h → message/print.hpp
+        ├── inference.h → message/print.hpp
+        ├── data_loader.h → message/print.hpp
+        ├── model_io.h → nlohmann/json.hpp
+        ├── metrics.h (无外部依赖)
+        └── network_test.h → network.h
 ```
 
 ## 命名空间
 
 ```cpp
-AI::network::core          // 核心组件
-AI::network::core::loss    // 损失函数
-AI::network::core::parallel // 并行计算
-AI::network::gpu           // GPU 加速
-AI::network::gpu::shaders  // 计算着色器
-AI::network::layers        // 网络层
-AI::network::models        // 网络模型
-AI::network::rl            // 强化学习
+AI::network::core              // 核心组件
+AI::network::core::loss        // 损失函数
+AI::network::core::parallel    // 并行计算
+AI::network::gpu               // GPU 加速
+AI::network::gpu::shaders      // 计算着色器
+AI::network::layers            // 网络层
+AI::network::models            // 网络模型
+AI::network::rl                // 强化学习
+AI::network::compatible        // 兼容层（v1.0）
+AI::network::compatible::yolov8  // YOLOv8 兼容层
+AI::network::api               // 统一 API（v1.0）
+```
+
+## YOLOv8 兼容层使用
+
+```cpp
+#include "AI/network/Compatible/yolov8/yolov8.h"
+
+using namespace AI::network::compatible::yolov8;
+
+// 初始化模块
+initialize();
+
+// 从 YAML 加载配置
+auto config = load_config_from_yaml("yolov8n.yaml");
+
+// 核心组件
+float val = core::silu(1.0f);           // SiLU 激活
+float iou_val = core::iou(box1, box2);   // IoU 计算
+auto nms_result = core::nms_by_class(boxes, 0.5f, core::iou_type::CIOU);
+
+// 获取模块信息
+std::cout << get_module_info() << std::endl;
+```
+
+## 统一 API 使用
+
+```cpp
+#include "AI/network/api/api.h"
+
+using namespace AI::network;
+
+// 链式 API 创建网络
+auto model = network::mlp({784, 256, 128, 10})
+    .activate(activate_type::_RELU)
+    .optimizer(optimizer_type::_ADAM, 0.001f)
+    .build();
+
+// 训练
+auto result = model.fit(train_data, labels, epochs=100, batch_size=32);
+
+// 推理
+auto output = model.predict(input_data);
+
+// 评估
+auto metrics = model.evaluate(test_data, test_labels);
+
+// 保存/加载
+model.save("my_model.json");
+model.load("my_model.json");
 ```
 
 ## 快速开始

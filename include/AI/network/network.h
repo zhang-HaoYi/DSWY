@@ -23,3 +23,9 @@
 
 // 强化学习
 #include "rl/q_learning.h"
+
+// 统一API接口（仿PyTorch/Keras风格）
+#include "api/api.h"
+
+// 兼容层
+#include "Compatible/compatible_base.h"
