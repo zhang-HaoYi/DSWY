@@ -13,6 +13,22 @@ namespace ui {
 
     using rhi_ui_font = rhi_ui_font_impl;
 
+    /**
+     * @class rhi_ui_context
+     * @brief RHI（渲染硬件接口）UI 上下文实现
+     * 
+     * 继承自 ui_context，基于 OpenGL 实现 UI 渲染的后端上下文。
+     * 管理渲染器（rhi_ui_renderer）、设备（rhi_ui_device）的生命周期，
+     * 提供帧循环（begin_frame / end_frame / present）、事件分发、
+     * 窗口属性管理等核心功能。
+     * 
+     * 支持两种初始化方式：
+     * - 自建窗口：initialize()
+     * - 接入外部原生窗口：initialize_from_native()
+     * 
+     * @note Phase 4 完成前使用 OpenGL 直接渲染，present() 仅调用 glFlush()
+     *       确保命令提交到 GPU，实际的 swap 操作由外部窗口管理。
+     */
     class rhi_ui_context : public ui_context {
     public:
         rhi_ui_context() 
@@ -121,6 +137,16 @@ namespace ui {
             m_renderer->end_frame();
         }
 
+        /**
+         * @brief 提交当前帧到 GPU
+         * 
+         * 当前 Phase 4 完成前，UI 渲染器直接使用 OpenGL 进行绘制。
+         * 调用 glFlush() 确保所有待处理的 OpenGL 命令被提交到 GPU 执行，
+         * 从而保证在后续 swap 或组合时画面内容已就绪。
+         * 
+         * @note 若接入外部窗口，实际的缓冲区交换 (SwapBuffers) 由外部管理，
+         *       本方法仅负责提交渲染命令，不执行 swap 操作。
+         */
         void present() override {
             // 确保 OpenGL 命令被提交到 GPU，避免 swap 时画面未就绪
             glFlush();
@@ -187,7 +213,9 @@ namespace ui {
         color m_clear_color;
         ui_config m_config;
 
+        /** @brief 外部窗口句柄，由 initialize_from_native() 传入 */
         void* m_external_window;
+        /** @brief 外部设备/上下文句柄，由 initialize_from_native() 传入，可为 nullptr */
         void* m_external_context;
 
         std::unique_ptr<rhi_ui_renderer> m_renderer;
