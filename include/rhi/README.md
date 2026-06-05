@@ -55,7 +55,9 @@ rhi/
 ├── sdl2/                   # SDL2 窗口
 ├── webui/                  # Web UI
 ├── window/                 # 窗口管理
-├── rhi.h                   # 主接口（聚合头文件）
+├── utils/                  # 工具函数
+│   └── utf8.h              # UTF-8 编解码工具
+├── rhi.h                   # 主接口（聚合头文件 + 架构注释 + 已知限制）
 ├── types.h                 # 类型定义
 ├── context.h               # 上下文抽象
 ├── device.h                # 设备抽象
@@ -392,3 +394,37 @@ try {
 - [材质系统](./material/README.md)
 - [场景管理](./scene/README.md)
 - [后处理效果](./postprocess/README.md)
+
+---
+
+## 更新日志
+
+### v1.0.0 — RHI 架构优化 (2026-06-05)
+
+**Phase 1 - 稳定性修复：**
+- 修复 `shader_loader.h` 数据竞争（`load_shader_sync` 读锁下修改数据）
+- 修复 `reload_all_shaders()` 读锁+写锁死锁问题
+- 修复 LRU 缓存使用 `unordered_set` 导致的随机淘汰问题，改用 `list`+`unordered_map` 实现真正 LRU
+- 修复 `window.h` 缺少虚析构函数导致的 UB
+- 修复 `window.h` 成员变量未初始化
+- 修复 `rhi_ui_device.h` 纹理/字体计数统计失效
+
+**Phase 2 - API 简化：**
+- `command_buffer` 接口：`std::unique_ptr<T>&` → 裸引用 (`texture&`, `buffer&` 等)
+- `device` 接口：`create_graphics_pipeline` 等方法的 `unique_ptr` 参数 → 裸指针
+- GLFW 解耦：抽取 `context_manager` 抽象接口，GLFW 实现移至 `glfw/` 子目录
+
+**Phase 3 - 冗余清理：**
+- 合并 `rhi_ui_texture` 和 `rhi_ui_texture_impl` 为统一纹理类，消除 `dynamic_cast` RTTI 依赖
+- 移除死代码（`g_fallback_bitmap_font` 数组、未使用成员变量）
+- 消除 `flush_batch()` 中重复的 GL 状态设置
+- 字体发现逻辑去重：抽取共享的 `get_system_font_directories()`
+- UTF-8 解码函数提取到独立工具头文件 `utils/utf8.h`
+
+**Phase 5 - 注释完善：**
+- `rhi.h`：添加模块级架构说明和已知限制文档
+- `context.h`：添加所有权链文档和使用示例
+- `device.h`：所有 create 方法添加完整的 doxygen 注释
+- `backend_registry.h`：添加自动注册机制说明和 `clear()` 危险性警告
+- `rhi_backend.h`：从零注释到完整文档（注册机制、用途说明）
+- `rhi_ui_font_impl.h`：字体加载流程和已知限制文档

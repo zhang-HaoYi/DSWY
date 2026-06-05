@@ -39,13 +39,21 @@ namespace rhi {
         bidirectional
     };
 
-    // 设备接口
+    // 设备接口 — 用于创建所有 GPU 资源和同步对象
+    // 生命周期：device → resources（device 必须比其创建的所有资源存活更久）
     class device {
     public:
         device() = default;
         virtual ~device() = default;
 
-        // 创建缓冲区
+        /**
+         * @brief 创建缓冲区
+         * @param size 缓冲区大小（字节）
+         * @param type 缓冲区类型（vertex、index、uniform、storage 等）
+         * @param usage 使用方式（static、dynamic、stream）
+         * @param properties 内存属性（host_visible、device_local 等）
+         * @return 缓冲区对象，失败返回 nullptr
+         */
         virtual std::unique_ptr<buffer> create_buffer(
             size_t size,
             buffer_type type,
@@ -53,7 +61,16 @@ namespace rhi {
             memory_property properties
         ) = 0;
 
-        // 创建纹理
+        /**
+         * @brief 创建纹理
+         * @param type 纹理类型（1D、2D、3D、cube）
+         * @param format 纹理格式（rgba8、rgba16f、depth24_stencil8 等）
+         * @param extents 纹理尺寸
+         * @param mip_levels mipmap 层级数（1 = 无 mipmap）
+         * @param array_layers 纹理数组层数（1 = 非数组纹理）
+         * @param usage 纹理用途（sampled、storage、render_target 等）
+         * @return 纹理对象，失败返回 nullptr
+         */
         virtual std::unique_ptr<texture> create_texture(
             texture_type type,
             texture_format format,
@@ -63,7 +80,16 @@ namespace rhi {
             texture_usage usage
         ) = 0;
 
-        // 创建采样器
+        /**
+         * @brief 创建采样器
+         * @param mag_filter 放大过滤器
+         * @param min_filter 缩小过滤器
+         * @param address_u U 方向寻址模式
+         * @param address_v V 方向寻址模式
+         * @param address_w W 方向寻址模式
+         * @param compare_op 深度比较操作（仅阴影采样器有效）
+         * @return 采样器对象，失败返回 nullptr
+         */
         virtual std::unique_ptr<sampler> create_sampler(
             filter_mode mag_filter,
             filter_mode min_filter,
@@ -73,56 +99,81 @@ namespace rhi {
             compare_op compare_op = compare_op::never
         ) = 0;
 
-        // 创建着色器
+        /**
+         * @brief 创建着色器
+         * @param shader_code 着色器源码（GLSL 或 HLSL 字符串）
+         * @param entry_point 入口函数名（DX12 需要，OpenGL 可空）
+         * @return 着色器对象，失败返回 nullptr
+         */
         virtual std::unique_ptr<shader> create_shader(
             const std::string& shader_code,
             const std::string& entry_point
         ) = 0;
 
-        // 创建管线布局
+        /// 创建管线布局
         virtual std::unique_ptr<pipeline_layout> create_pipeline_layout() = 0;
 
-        // 创建图形管线（基类接口，支持跨后端）
+        /**
+         * @brief 创建图形管线
+         * @param create_info 管线创建参数（顶点布局、光栅化状态、混合状态等）
+         * @param vertex_shader 顶点着色器（可空，需在 create_info 中指定）
+         * @param fragment_shader 片段着色器（可空，需在 create_info 中指定）
+         * @param layout 管线布局（可空）
+         * @param render_pass 渲染通道（指定输出格式，不可空）
+         * @return 图形管线对象，失败返回 nullptr
+         */
         virtual std::unique_ptr<graphics_pipeline> create_graphics_pipeline(
             const graphics_pipeline_create_info& create_info,
             shader* vertex_shader,
             shader* fragment_shader,
-            const std::unique_ptr<pipeline_layout>& layout,
-            const std::unique_ptr<render_pass>& render_pass
+            pipeline_layout* layout,
+            render_pass* render_pass
         ) = 0;
 
-        // 创建计算管线（基类接口，支持跨后端）
+        /**
+         * @brief 创建计算管线
+         * @param compute_shader 计算着色器
+         * @param layout 管线布局（可空）
+         * @return 计算管线对象，失败返回 nullptr
+         */
         virtual std::unique_ptr<compute_pipeline> create_compute_pipeline(
             shader* compute_shader,
-            const std::unique_ptr<pipeline_layout>& layout
+            pipeline_layout* layout
         ) = 0;
 
-        // 创建命令池
+        /// 创建命令池
         virtual std::unique_ptr<command_pool> create_command_pool() = 0;
 
-        // 创建描述符池
+        /// 创建描述符池
         virtual std::unique_ptr<descriptor_pool> create_descriptor_pool(
             const descriptor_pool_create_info& create_info
         ) = 0;
 
-        // 创建同步对象
+        /// 创建同步 fence（用于 CPU-GPU 同步）
         virtual std::unique_ptr<fence> create_fence(bool signaled = false) = 0;
+        /// 创建信号量（用于 GPU-GPU 同步）
         virtual std::unique_ptr<semaphore> create_semaphore() = 0;
 
-        // 创建交换链
+        /// 创建交换链
         virtual std::unique_ptr<swapchain> create_swapchain(
             void* window_handle,
             extents2d extents
         ) = 0;
 
-        // 创建渲染通道（基类接口，支持跨后端）
+        /// 创建渲染通道（指定颜色/深度/模板附件的加载和存储行为）
         virtual std::unique_ptr<render_pass> create_render_pass(
             const render_pass_create_info& create_info
         ) = 0;
 
-        // 创建帧缓冲区
+        /**
+         * @brief 创建帧缓冲区
+         * @param render_pass 关联的渲染通道（用于匹配附件格式）
+         * @param extents 帧缓冲区尺寸
+         * @return 帧缓冲区对象，失败返回 nullptr
+         * @note 颜色附件通过 framebuffer_create_info 的 attachments 字段设置
+         */
         virtual std::unique_ptr<framebuffer> create_framebuffer(
-            const std::unique_ptr<render_pass>& render_pass,
+            render_pass* render_pass,
             extents2d extents
         ) = 0;
 

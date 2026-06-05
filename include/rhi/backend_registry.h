@@ -7,9 +7,18 @@
 
 namespace rhi {
 
-    // 前向声明
-    class context;
+    class context; // 前向声明
 
+    /**
+     * @brief 后端注册中心（单例）
+     * 
+     * 管理渲染后端的自动注册和创建。各后端（OpenGL、DX12 等）通过
+     * backend_auto_register 的静态全局实例自动注册到此类中。
+     * 
+     * @warning clear() 方法会移除所有已注册的后端工厂，通常在进程退出
+     * 时由静态析构调用。在运行时调用 clear() 将导致所有后端创建失败，
+     * 除非重新注册。
+     */
     class backend_registry {
     public:
         using context_creator = std::function<std::unique_ptr<context>()>;
@@ -59,6 +68,18 @@ namespace rhi {
         std::unordered_map<backend_type, context_creator> m_creators;
     };
 
+    /**
+     * @brief 后端自动注册辅助类
+     * 
+     * 使用静态全局实例实现后端的自动注册。在对应后端的源文件中定义
+     * 全局实例即可在程序启动时完成注册：
+     * 
+     * @code
+     * // gl_context.cpp
+     * static backend_auto_register gl_reg(backend_type::opengl, 
+     *     []() -> std::unique_ptr<context> { return std::make_unique<gl_context>(); });
+     * @endcode
+     */
     class backend_auto_register {
     public:
         backend_auto_register(backend_type type, backend_registry::context_creator creator) {

@@ -3,6 +3,7 @@
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_types.h"
 #include "rhi_ui_texture_impl.h"
+#include "../../../../rhi/utils/utf8.h"
 #include <GL/glew.h>
 #include <memory>
 #include <vector>
@@ -12,54 +13,7 @@
 
 namespace ui {
     class rhi_ui_font_impl;
-    
-    // UTF-8 解码辅助函数：从字符串中获取下一个 Unicode 码点
-    // 返回：解码后的码点，同时更新索引位置
-    inline char32_t utf8_decode_next(const std::string& str, size_t& index) {
-        if (index >= str.size()) return 0;
-        
-        unsigned char c1 = static_cast<unsigned char>(str[index]);
-        
-        // 单字节字符 (0xxxxxxx)
-        if ((c1 & 0x80) == 0) {
-            index++;
-            return static_cast<char32_t>(c1);
-        }
-        
-        // 双字节字符 (110xxxxx 10xxxxxx)
-        if ((c1 & 0xE0) == 0xC0 && index + 1 < str.size()) {
-            unsigned char c2 = static_cast<unsigned char>(str[index + 1]);
-            if ((c2 & 0xC0) == 0x80) {
-                index += 2;
-                return static_cast<char32_t>(((c1 & 0x1F) << 6) | (c2 & 0x3F));
-            }
-        }
-        
-        // 三字节字符 (1110xxxx 10xxxxxx 10xxxxxx)
-        if ((c1 & 0xF0) == 0xE0 && index + 2 < str.size()) {
-            unsigned char c2 = static_cast<unsigned char>(str[index + 1]);
-            unsigned char c3 = static_cast<unsigned char>(str[index + 2]);
-            if ((c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
-                index += 3;
-                return static_cast<char32_t>(((c1 & 0x0F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F));
-            }
-        }
-        
-        // 四字节字符 (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx)
-        if ((c1 & 0xF8) == 0xF0 && index + 3 < str.size()) {
-            unsigned char c2 = static_cast<unsigned char>(str[index + 1]);
-            unsigned char c3 = static_cast<unsigned char>(str[index + 2]);
-            unsigned char c4 = static_cast<unsigned char>(str[index + 3]);
-            if ((c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80 && (c4 & 0xC0) == 0x80) {
-                index += 4;
-                return static_cast<char32_t>(((c1 & 0x07) << 18) | ((c2 & 0x3F) << 12) | ((c3 & 0x3F) << 6) | (c4 & 0x3F));
-            }
-        }
-        
-        // 无效的 UTF-8 序列，跳过当前字节
-        index++;
-        return 0xFFFD; // Unicode 替换字符
-    }
+    using rhi::utf8_decode_next; // 从独立工具头文件引入 UTF-8 解码函数
 }
 
 namespace ui {
@@ -68,49 +22,6 @@ namespace ui {
         float x, y;
         float u, v;
         uint8_t r, g, b, a;
-    };
-
-    class rhi_ui_texture : public ui_texture {
-    public:
-        rhi_ui_texture(GLuint texture_id, int width, int height)
-            : m_texture_id(texture_id), m_width(width), m_height(height), m_format(texture_format::rgba8) {}
-
-        ~rhi_ui_texture() override {
-            if (m_texture_id != 0 && m_owns_texture) {
-                glDeleteTextures(1, &m_texture_id);
-            }
-        }
-
-        int get_width() const override { return m_width; }
-        int get_height() const override { return m_height; }
-        texture_format get_format() const override { return m_format; }
-        
-        bool update_data(const void* data, int width, int height, texture_format format) override {
-            if (m_texture_id == 0) return false;
-            glBindTexture(GL_TEXTURE_2D, m_texture_id);
-            GLenum gl_format = (format == texture_format::r8) ? GL_RED : 
-                              (format == texture_format::rgb8) ? GL_RGB : GL_RGBA;
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, gl_format, GL_UNSIGNED_BYTE, data);
-            glBindTexture(GL_TEXTURE_2D, 0);
-            m_width = width;
-            m_height = height;
-            m_format = format;
-            return true;
-        }
-        
-        void* get_native_handle() const override {
-            return reinterpret_cast<void*>(static_cast<intptr_t>(m_texture_id));
-        }
-
-        GLuint get_gl_texture() const { return m_texture_id; }
-        void set_owns_texture(bool owns) { m_owns_texture = owns; }
-
-    private:
-        GLuint m_texture_id;
-        int m_width;
-        int m_height;
-        texture_format m_format;
-        bool m_owns_texture = true;
     };
 
     class rhi_ui_renderer : public ui_renderer {
@@ -237,22 +148,6 @@ namespace ui {
             glClear(GL_COLOR_BUFFER_BIT);
         }
 
-        void set_clip_rect(const rect* r) override {
-            if (r) {
-                glEnable(GL_SCISSOR_TEST);
-                glScissor(static_cast<GLint>(r->x), 
-                         static_cast<GLint>(m_current_height - r->y - r->height),
-                         static_cast<GLsizei>(r->width), 
-                         static_cast<GLsizei>(r->height));
-            } else {
-                reset_clip_rect();
-            }
-        }
-
-        void reset_clip_rect() override {
-            glDisable(GL_SCISSOR_TEST);
-        }
-
         void set_blend_mode(blend_mode mode) override {
             switch (mode) {
                 case blend_mode::none:
@@ -338,11 +233,50 @@ namespace ui {
             add_textured_quad(dest, tex_id, tint);
         }
 
-        void draw_image(ui_texture* tex, const rect& dest, ui_scale_mode mode = ui_scale_mode::fit, const color& tint = color::white()) override {
+        void draw_image(ui_texture* tex, const rect& dest, ui_scale_mode mode = ui_scale_mode::fit, float angle = 0.0f, const color& tint = color::white()) override {
             if (!tex) return;
 
             GLuint tex_id = get_gl_texture_id(tex);
             if (tex_id == 0) return;
+
+            if (angle != 0.0f) {
+                // 旋转绘制
+                float cx = dest.x + dest.width / 2.0f;
+                float cy = dest.y + dest.height / 2.0f;
+                float rad = angle * 3.14159265f / 180.0f;
+                float cos_a = std::cos(rad);
+                float sin_a = std::sin(rad);
+
+                float hw = dest.width / 2.0f;
+                float hh = dest.height / 2.0f;
+
+                float corners[4][2] = {
+                    {-hw, -hh}, {hw, -hh}, {hw, hh}, {-hw, hh}
+                };
+
+                float uvs[4][2] = {
+                    {0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}
+                };
+
+                uint32_t base_index = static_cast<uint32_t>(m_vertices.size());
+
+                for (int i = 0; i < 4; ++i) {
+                    float rx = corners[i][0] * cos_a - corners[i][1] * sin_a;
+                    float ry = corners[i][0] * sin_a + corners[i][1] * cos_a;
+                    m_vertices.push_back({cx + rx, cy + ry, uvs[i][0], uvs[i][1],
+                                         tint.r, tint.g, tint.b, tint.a});
+                }
+
+                m_indices.push_back(base_index);
+                m_indices.push_back(base_index + 1);
+                m_indices.push_back(base_index + 2);
+                m_indices.push_back(base_index);
+                m_indices.push_back(base_index + 2);
+                m_indices.push_back(base_index + 3);
+
+                m_current_texture = tex_id;
+                return;
+            }
 
             rect actual_dest = dest;
             if (mode != ui_scale_mode::stretch && tex->get_width() > 0 && tex->get_height() > 0) {
@@ -380,48 +314,6 @@ namespace ui {
             }
 
             add_textured_quad(actual_dest, tex_id, tint);
-        }
-
-        void draw_image_rotated(ui_texture* tex, const rect& dest, float angle, const color& tint = color::white()) override {
-            if (!tex) return;
-
-            GLuint tex_id = get_gl_texture_id(tex);
-            if (tex_id == 0) return;
-
-            float cx = dest.x + dest.width / 2.0f;
-            float cy = dest.y + dest.height / 2.0f;
-            float rad = angle * 3.14159265f / 180.0f;
-            float cos_a = std::cos(rad);
-            float sin_a = std::sin(rad);
-
-            float hw = dest.width / 2.0f;
-            float hh = dest.height / 2.0f;
-
-            float corners[4][2] = {
-                {-hw, -hh}, {hw, -hh}, {hw, hh}, {-hw, hh}
-            };
-
-            float uvs[4][2] = {
-                {0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}
-            };
-
-            uint32_t base_index = static_cast<uint32_t>(m_vertices.size());
-
-            for (int i = 0; i < 4; ++i) {
-                float rx = corners[i][0] * cos_a - corners[i][1] * sin_a;
-                float ry = corners[i][0] * sin_a + corners[i][1] * cos_a;
-                m_vertices.push_back({cx + rx, cy + ry, uvs[i][0], uvs[i][1],
-                                     tint.r, tint.g, tint.b, tint.a});
-            }
-
-            m_indices.push_back(base_index);
-            m_indices.push_back(base_index + 1);
-            m_indices.push_back(base_index + 2);
-            m_indices.push_back(base_index);
-            m_indices.push_back(base_index + 2);
-            m_indices.push_back(base_index + 3);
-
-            m_current_texture = tex_id;
         }
 
         void draw_line(const point& p1, const point& p2, const color& c, int width = 1) override {
@@ -565,19 +457,8 @@ namespace ui {
         bool m_in_batch;
 
         GLuint get_gl_texture_id(ui_texture* tex) {
-            if (!tex) return 0;
-
-            auto* rhi_tex = dynamic_cast<rhi_ui_texture*>(tex);
-            if (rhi_tex) {
-                return rhi_tex->get_gl_texture();
-            }
-
-            auto* impl_tex = dynamic_cast<rhi_ui_texture_impl*>(tex);
-            if (impl_tex) {
-                return impl_tex->get_gl_texture_id();
-            }
-
-            return 0;
+            // 直接通过虚方法获取，消除 dynamic_cast RTTI 依赖
+            return tex ? static_cast<GLuint>(tex->get_gl_texture_id()) : 0;
         }
 
         bool create_shader_program() {
@@ -764,12 +645,6 @@ void main() {
         // 刷新当前批次到 GPU
         void flush_batch() {
             if (m_vertices.empty()) return;
-            
-            // 确保 OpenGL 状态正确
-            glDisable(GL_DEPTH_TEST);
-            glDisable(GL_CULL_FACE);
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             
             glUseProgram(m_shader_program);
             glUniformMatrix4fv(m_projection_location, 1, GL_FALSE, m_projection);

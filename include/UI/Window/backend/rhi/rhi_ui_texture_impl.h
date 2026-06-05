@@ -19,47 +19,53 @@
 
 namespace ui {
 
-    // RHI 后端纹理实现 - 基于 OpenGL 的 ui_texture 实现
-    // 支持从文件、内存、原始像素数据创建纹理
-    class rhi_ui_texture_impl : public ui_texture {
+    // RHI 后端纹理实现 - 合并后的统一 ui_texture 实现
+    // 支持：从文件加载、从原始像素数据创建、包装已有 OpenGL 纹理对象
+    class rhi_ui_texture : public ui_texture {
     public:
         // 从文件路径加载纹理
-        rhi_ui_texture_impl(const std::string& path)
+        rhi_ui_texture(const std::string& path)
             : m_texture_id(0), m_width(0), m_height(0), m_format(texture_format::rgba8),
-              m_path(path), m_valid(false) {
+              m_path(path), m_owns_texture(true), m_valid(false) {
             load_from_file(path);
         }
 
         // 从原始像素数据创建纹理
-        rhi_ui_texture_impl(int width, int height, const uint8_t* pixels, texture_format format = texture_format::rgba8)
+        rhi_ui_texture(int width, int height, const uint8_t* pixels, texture_format format = texture_format::rgba8)
             : m_texture_id(0), m_width(width), m_height(height), m_format(format),
-              m_valid(false) {
+              m_owns_texture(true), m_valid(false) {
             create_from_pixels(pixels, width, height, format);
         }
 
         // 空纹理构造（用于占位）
-        rhi_ui_texture_impl(int width, int height, texture_format format = texture_format::rgba8)
+        rhi_ui_texture(int width, int height, texture_format format = texture_format::rgba8)
             : m_texture_id(0), m_width(width), m_height(height), m_format(format),
-              m_valid(false) {
+              m_owns_texture(true), m_valid(false) {
             create_from_pixels(nullptr, width, height, format);
         }
 
-        ~rhi_ui_texture_impl() override {
+        // 包装已有 OpenGL 纹理对象（用于字体字形纹理等外部管理的纹理）
+        rhi_ui_texture(GLuint texture_id, int width, int height, bool owns = false)
+            : m_texture_id(texture_id), m_width(width), m_height(height),
+              m_format(texture_format::rgba8), m_owns_texture(owns), m_valid(true) {}
+
+        ~rhi_ui_texture() override {
             destroy();
         }
 
-        rhi_ui_texture_impl(const rhi_ui_texture_impl&) = delete;
-        rhi_ui_texture_impl& operator=(const rhi_ui_texture_impl&) = delete;
+        rhi_ui_texture(const rhi_ui_texture&) = delete;
+        rhi_ui_texture& operator=(const rhi_ui_texture&) = delete;
 
-        rhi_ui_texture_impl(rhi_ui_texture_impl&& other) noexcept
+        rhi_ui_texture(rhi_ui_texture&& other) noexcept
             : m_texture_id(other.m_texture_id), m_width(other.m_width),
               m_height(other.m_height), m_format(other.m_format),
-              m_path(std::move(other.m_path)), m_valid(other.m_valid) {
+              m_path(std::move(other.m_path)), m_owns_texture(other.m_owns_texture),
+              m_valid(other.m_valid) {
             other.m_texture_id = 0;
             other.m_valid = false;
         }
 
-        rhi_ui_texture_impl& operator=(rhi_ui_texture_impl&& other) noexcept {
+        rhi_ui_texture& operator=(rhi_ui_texture&& other) noexcept {
             if (this != &other) {
                 destroy();
                 m_texture_id = other.m_texture_id;
@@ -67,6 +73,7 @@ namespace ui {
                 m_height = other.m_height;
                 m_format = other.m_format;
                 m_path = std::move(other.m_path);
+                m_owns_texture = other.m_owns_texture;
                 m_valid = other.m_valid;
                 other.m_texture_id = 0;
                 other.m_valid = false;
@@ -78,23 +85,23 @@ namespace ui {
 
         int get_width() const override { return m_width; }
         int get_height() const override { return m_height; }
-
         texture_format get_format() const override { return m_format; }
 
         bool update_data(const void* data, int width, int height, texture_format format) override {
-            if (!m_valid || m_texture_id == 0 || !data) return false;
+            if (m_texture_id == 0 || !data) return false;
 
             GLenum gl_format = to_gl_format(format);
             GLenum gl_type = GL_UNSIGNED_BYTE;
 
             glBindTexture(GL_TEXTURE_2D, m_texture_id);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height,
-                           gl_format, gl_type, data);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0,
+                        gl_format, gl_type, data);
             glBindTexture(GL_TEXTURE_2D, 0);
 
             m_width = width;
             m_height = height;
             m_format = format;
+            m_valid = true;
             return true;
         }
 
@@ -102,11 +109,15 @@ namespace ui {
             return reinterpret_cast<void*>(static_cast<intptr_t>(m_texture_id));
         }
 
+        unsigned int get_gl_texture_id() const override {
+            return static_cast<unsigned int>(m_texture_id);
+        }
+
         // ===== 扩展方法 =====
 
         bool is_valid() const { return m_valid; }
-
-        GLuint get_gl_texture_id() const { return m_texture_id; }
+        
+        void set_owns_texture(bool owns) { m_owns_texture = owns; }
 
         const std::string& get_path() const { return m_path; }
 
@@ -137,10 +148,10 @@ namespace ui {
 
     private:
         void destroy() {
-            if (m_texture_id != 0) {
+            if (m_texture_id != 0 && m_owns_texture) {
                 glDeleteTextures(1, &m_texture_id);
-                m_texture_id = 0;
             }
+            m_texture_id = 0;
             m_valid = false;
         }
 
@@ -229,16 +240,17 @@ namespace ui {
         int m_height;
         texture_format m_format;
         std::string m_path;
-        bool m_valid;
+        bool m_owns_texture = true;
+        bool m_valid = false;
     };
 
-    inline std::unique_ptr<rhi_ui_texture_impl> create_rhi_texture(const std::string& path) {
-        auto tex = std::make_unique<rhi_ui_texture_impl>(path);
+    inline std::unique_ptr<rhi_ui_texture> create_rhi_texture(const std::string& path) {
+        auto tex = std::make_unique<rhi_ui_texture>(path);
         return tex->is_valid() ? std::move(tex) : nullptr;
     }
 
-    inline std::unique_ptr<rhi_ui_texture_impl> create_rhi_texture_blank(int width, int height) {
-        auto tex = std::make_unique<rhi_ui_texture_impl>(width, height);
+    inline std::unique_ptr<rhi_ui_texture> create_rhi_texture_blank(int width, int height) {
+        auto tex = std::make_unique<rhi_ui_texture>(width, height);
         return tex->is_valid() ? std::move(tex) : nullptr;
     }
 

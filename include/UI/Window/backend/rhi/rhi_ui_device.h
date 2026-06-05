@@ -28,19 +28,21 @@ namespace ui {
                 return nullptr;
             }
 
-            auto tex = std::make_unique<rhi_ui_texture_impl>(width, height, format);
+            auto tex = std::make_unique<rhi_ui_texture>(width, height, format);
             if (!tex->is_valid()) return nullptr;
 
             std::lock_guard lock(m_texture_mutex);
+            m_texture_count++;
             m_total_memory += tex->get_memory_size();
             return std::move(tex);
         }
 
         std::unique_ptr<ui_texture> load_texture(const std::string& path) override {
-            auto tex = std::make_unique<rhi_ui_texture_impl>(path);
+            auto tex = std::make_unique<rhi_ui_texture>(path);
             if (!tex->is_valid()) return nullptr;
 
             std::lock_guard lock(m_texture_mutex);
+            m_texture_count++;
             m_total_memory += tex->get_memory_size();
             return std::move(tex);
         }
@@ -50,12 +52,16 @@ namespace ui {
             if (!font->load(path, size)) {
                 return nullptr;
             }
+            std::lock_guard lock(m_font_mutex);
+            m_font_count++;
             return font;
         }
 
         std::unique_ptr<ui_font> create_default_font(int size) override {
             auto font = std::make_unique<rhi_ui_font_impl>();
             font->load("", size);
+            std::lock_guard lock(m_font_mutex);
+            m_font_count++;
             return std::move(font);
         }
 
@@ -78,7 +84,7 @@ namespace ui {
 
         size_t get_font_count() const override {
             std::lock_guard lock(m_font_mutex);
-            return m_font_objects.size();
+            return m_font_count;
         }
 
         size_t get_memory_usage() const override {
@@ -122,8 +128,7 @@ namespace ui {
         size_t m_total_memory = 0;
 
         mutable std::mutex m_font_mutex;
-        std::vector<std::unique_ptr<ui_font>> m_font_objects;
-        std::unordered_map<std::string, ui_font*> m_fonts;
+        size_t m_font_count = 0;
     };
 
 }

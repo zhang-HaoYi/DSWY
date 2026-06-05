@@ -18,12 +18,6 @@ namespace ui {
 
         // ===== 渲染状态管理 =====
 
-        // 设置裁剪矩形
-        virtual void set_clip_rect(const rect* r) = 0;
-
-        // 重置裁剪矩形
-        virtual void reset_clip_rect() = 0;
-
         // 设置混合模式
         virtual void set_blend_mode(blend_mode mode) = 0;
 
@@ -35,14 +29,13 @@ namespace ui {
         // 绘制文本
         virtual void draw_text(const std::string& text, const point& p, ui_font* font, const color& c) = 0;
 
-        // 绘制纹理
+        // 绘制纹理（低层 API，直接指定源区域）
         virtual void draw_texture(ui_texture* tex, const rect& dest, const rect* src = nullptr, const color& tint = color::white()) = 0;
 
-        // 绘制图片（支持缩放模式：stretch/fit/fill/center）
-        virtual void draw_image(ui_texture* tex, const rect& dest, ui_scale_mode mode = ui_scale_mode::fit, const color& tint = color::white()) = 0;
-
-        // 绘制旋转图片
-        virtual void draw_image_rotated(ui_texture* tex, const rect& dest, float angle, const color& tint = color::white()) = 0;
+        // 绘制图片（支持缩放模式和旋转，统一高层 API）
+        // mode: 缩放模式（stretch/fit/fill/center）
+        // angle: 旋转角度（度，0=不旋转）
+        virtual void draw_image(ui_texture* tex, const rect& dest, ui_scale_mode mode = ui_scale_mode::fit, float angle = 0.0f, const color& tint = color::white()) = 0;
 
         // 绘制线条
         virtual void draw_line(const point& p1, const point& p2, const color& c, int width = 1) = 0;
@@ -147,6 +140,9 @@ namespace ui {
 
         // 获取原生纹理句柄
         virtual void* get_native_handle() const = 0;
+
+        // 获取 OpenGL 纹理 ID（后端无关接口提供默认实现返回 0）
+        virtual unsigned int get_gl_texture_id() const { return 0; }
     };
 
     // 绘制命令结构（用于批处理）

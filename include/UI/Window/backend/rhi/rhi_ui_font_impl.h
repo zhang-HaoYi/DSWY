@@ -27,85 +27,64 @@
 
 namespace ui {
 
-    // 内联的内置 fallback 字体数据（基础 ASCII 位图字体，仅用于无法加载任何系统字体时的回退显示）
-    // 提供最基本的 ASCII 字符渲染能力
-    static const unsigned char g_fallback_bitmap_font[] = {
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00,
-        0x6C, 0x6C, 0x6C, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x6C, 0x6C, 0xFE, 0x6C, 0xFE, 0x6C, 0x6C, 0x00,
-        0x18, 0x3E, 0x60, 0x3C, 0x06, 0x7C, 0x18, 0x00,
-        0x00, 0xC6, 0xCC, 0x18, 0x30, 0x66, 0xC6, 0x00,
-        0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76, 0x00,
-        0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x0C, 0x18, 0x30, 0x30, 0x30, 0x18, 0x0C, 0x00,
-        0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x18, 0x30, 0x00,
-        0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00,
-        0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30,
-        0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00,
-        0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0x80, 0x00,
-        0x7C, 0xC6, 0xCE, 0xDE, 0xF6, 0xE6, 0x7C, 0x00,
-        0x18, 0x38, 0x78, 0x18, 0x18, 0x18, 0x7E, 0x00,
-        0x7C, 0xC6, 0x06, 0x1C, 0x30, 0x60, 0xFE, 0x00,
-        0x7C, 0xC6, 0x06, 0x3C, 0x06, 0xC6, 0x7C, 0x00,
-        0x1C, 0x3C, 0x6C, 0xCC, 0xFE, 0x0C, 0x1E, 0x00,
-        0xFE, 0xC0, 0xFC, 0x06, 0x06, 0xC6, 0x7C, 0x00,
-        0x38, 0x60, 0xC0, 0xFC, 0xC6, 0xC6, 0x7C, 0x00,
-        0xFE, 0xC6, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x00,
-        0x7C, 0xC6, 0xC6, 0x7C, 0xC6, 0xC6, 0x7C, 0x00,
-        0x7C, 0xC6, 0xC6, 0x7E, 0x06, 0x0C, 0x78, 0x00,
-        0x00, 0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x00,
-        0x00, 0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x30,
-        0x0C, 0x18, 0x30, 0x60, 0x30, 0x18, 0x0C, 0x00,
-        0x00, 0x00, 0x7E, 0x00, 0x7E, 0x00, 0x00, 0x00,
-        0x60, 0x30, 0x18, 0x0C, 0x18, 0x30, 0x60, 0x00,
-        0x7C, 0xC6, 0x0C, 0x18, 0x18, 0x00, 0x18, 0x00
-    };
-    static const int g_fallback_glyph_w = 8;
-    static const int g_fallback_glyph_h = 8;
+    // 共享的系统字体目录列表（跨平台）
+    inline std::vector<std::string> get_system_font_directories() {
+        std::vector<std::string> dirs;
+#ifdef _WIN32
+        char fonts_dir[MAX_PATH];
+        if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_FONTS, NULL, 0, fonts_dir))) {
+            dirs.push_back(fonts_dir);
+        }
+        dirs.push_back("C:\\Windows\\Fonts");
+#elif defined(__APPLE__)
+        dirs.push_back("/System/Library/Fonts");
+        dirs.push_back("/System/Library/Fonts/Supplemental");
+        dirs.push_back("/Library/Fonts");
+        {
+            const char* home = getenv("HOME");
+            if (home) {
+                dirs.push_back(std::string(home) + "/Library/Fonts");
+            }
+        }
+#else
+        dirs.push_back("/usr/share/fonts");
+        dirs.push_back("/usr/local/share/fonts");
+        {
+            const char* home = getenv("HOME");
+            if (home) {
+                dirs.push_back(std::string(home) + "/.fonts");
+            }
+        }
+#endif
+        return dirs;
+    }
 
     // 查找系统默认字体路径（跨平台）
     // 优先选择支持中文的字体
     inline bool find_system_default_font(std::string& out_path) {
 #ifdef _WIN32
-        // 使用 SHGetFolderPath 获取 Windows 字体目录
-        char fonts_dir[MAX_PATH];
-        if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_FONTS, NULL, 0, fonts_dir))) {
-            // 优先使用支持中文的字体：微软雅黑 > 宋体 > 其他
-            const char* win_fonts[] = {
-                "msyh.ttc",      // 微软雅黑 - 支持中文
-                "simhei.ttf",    // 黑体 - 支持中文
-                "simsun.ttc",    // 宋体 - 支持中文
-                "segoeui.ttf",   // Segoe UI - 仅英文
-                "arial.ttf",     // Arial - 仅英文
-                "consola.ttf",   // Consolas - 仅英文
-                "times.ttf",     // Times New Roman - 仅英文
-                "tahoma.ttf"     // Tahoma - 仅英文
-            };
-            for (const char* name : win_fonts) {
-                std::string path = std::string(fonts_dir) + "\\" + name;
+        // 优先使用支持中文的字体：微软雅黑 > 黑体 > 宋体 > 其他
+        const char* preferred_win_fonts[] = {
+            "msyh.ttc",      // 微软雅黑 - 支持中文
+            "msyhbd.ttc",    // 微软雅黑粗体
+            "simhei.ttf",    // 黑体 - 支持中文
+            "simsun.ttc",    // 宋体 - 支持中文
+            "segoeui.ttf",   // Segoe UI - 仅英文
+            "arial.ttf",     // Arial - 仅英文
+            "consola.ttf",   // Consolas - 仅英文
+            "times.ttf",     // Times New Roman - 仅英文
+            "tahoma.ttf"     // Tahoma - 仅英文
+        };
+        // 在所有系统字体目录中查找
+        auto dirs = get_system_font_directories();
+        for (const auto& dir : dirs) {
+            for (const char* name : preferred_win_fonts) {
+                std::string path = dir + "\\" + name;
                 std::ifstream test(path, std::ios::binary);
                 if (test.is_open()) {
                     out_path = path;
                     return true;
                 }
-            }
-        }
-        // 回退到硬编码路径
-        const char* fallback_paths[] = {
-            "C:\\Windows\\Fonts\\msyh.ttc",
-            "C:\\Windows\\Fonts\\simhei.ttf",
-            "C:\\Windows\\Fonts\\simsun.ttc",
-            "C:\\Windows\\Fonts\\segoeui.ttf",
-            "C:\\Windows\\Fonts\\arial.ttf"
-        };
-        for (const char* p : fallback_paths) {
-            std::ifstream test(p, std::ios::binary);
-            if (test.is_open()) {
-                out_path = p;
-                return true;
             }
         }
 #elif defined(__APPLE__)
@@ -222,19 +201,12 @@ namespace ui {
             return name;
         }
 
-#ifdef _WIN32
+        // 统一的字体目录获取（平台无关，共享给 find_system_default_font）
         std::vector<std::string> get_font_directories() {
-            std::vector<std::string> dirs;
-
-            char fonts_dir[MAX_PATH];
-            if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_FONTS, NULL, 0, fonts_dir))) {
-                dirs.push_back(fonts_dir);
-            }
-
-            dirs.push_back("C:\\Windows\\Fonts");
-            return dirs;
+            return get_system_font_directories();
         }
 
+#ifdef _WIN32
         void scan_directory(const std::string& dir) {
             WIN32_FIND_DATAA find_data;
             std::string pattern = dir + "\\*";
@@ -263,18 +235,6 @@ namespace ui {
             FindClose(h_find);
         }
 #else
-        std::vector<std::string> get_font_directories() {
-            std::vector<std::string> dirs = {
-                "/usr/share/fonts",
-                "/usr/local/share/fonts",
-                "/System/Library/Fonts",
-                "/System/Library/Fonts/Supplemental",
-                "/Library/Fonts",
-                std::string(getenv("HOME") ? getenv("HOME") : "") + "/.fonts"
-            };
-            return dirs;
-        }
-
         void scan_directory(const std::string& dir) {
             DIR* d = opendir(dir.c_str());
             if (!d) return;
@@ -320,6 +280,21 @@ namespace ui {
         return system_font_scanner::instance().find_font(name, result);
     }
 
+    /**
+     * @brief RHI 字体实现类（基于 stb_truetype）
+     * 
+     * 字体加载流程：
+     * 1. load() → 读取 .ttf 字体文件到内存缓冲
+     * 2. 使用 stb_truetype 解析字体元信息（度量、字形映射）
+     * 3. get_glyph() → 按需栅格化字形为 OpenGL 纹理
+     * 4. 字形纹理由图元对象管理生命周期（set_owns_texture(false)）
+     * 
+     * @note 已知限制：
+     * - 不支持 .ttc 字体集合（TrueType Collection）
+     * - 不支持 WOFF/WOFF2 压缩字体格式
+     * - 不支持彩色字体（如 Apple Color Emoji）
+     * - 不支持可变字体（OpenType Variable Fonts）
+     */
     class rhi_ui_font_impl : public ui_font {
     public:
         struct glyph_data {
@@ -334,7 +309,7 @@ namespace ui {
 
         rhi_ui_font_impl() 
             : m_font_size(16), m_font_info(nullptr), m_font_buffer(nullptr), 
-              m_initialized(false), m_atlas_width(512), m_atlas_height(512) {}
+              m_initialized(false) {}
 
         ~rhi_ui_font_impl() override {
             cleanup();
@@ -490,15 +465,16 @@ namespace ui {
             return static_cast<int>(descent * scale);
         }
 
+        void* get_native_handle() const override {
+            return static_cast<void*>(m_font_info);
+        }
+
     private:
         std::string m_font_path;
         int m_font_size;
         stbtt_fontinfo* m_font_info;
         unsigned char* m_font_buffer;
         bool m_initialized;
-        
-        int m_atlas_width;
-        int m_atlas_height;
         
         std::unordered_map<char32_t, glyph_data> m_glyphs;
         mutable std::mutex m_mutex;
