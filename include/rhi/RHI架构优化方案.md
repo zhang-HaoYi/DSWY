@@ -1,10 +1,12 @@
 # RHI 架构全面优化方案
 
-> **版本**: 1.0  
+> **版本**: 1.1  
 > **生成日期**: 2026-06-05  
+> **最后更新**: 2026-06-05  
 > **审查范围**: `include/rhi/` (87个头文件) + `src/` (5个源文件) + `include/UI/Window/backend/rhi/` (6个头文件)  
 > **总代码量**: 约 68,000 行  
-> **审查方法**: 静态分析 + 代码审查
+> **审查方法**: 静态分析 + 代码审查  
+> **实施进度**: Phase 1-3 ✅, Phase 4a ✅, Phase 4b ✅, Phase 5 ✅, Phase 6 ✅
 
 ---
 
@@ -597,11 +599,12 @@ private:
 - `rhi_ui_context::initialize()` 传入设备引用
 - 保持所有现有 GL 调用不变（逐步替换）
 
-#### 阶段 4b: 纹理系统 RHI 化
+#### 阶段 4b: 纹理系统 RHI 化 ✅
 
 - `create_texture()` 改为通过 `device->create_texture()` 创建
 - `get_gl_texture_id()` 通过 `texture->get_native_handle()` 获取
 - 移除直接的 `glGenTextures` / `glDeleteTextures` 调用
+- 新增 `rhi_backed_ui_texture` 类包装 `rhi::texture` 对象
 
 #### 阶段 4c: 着色器 RHI 化
 
@@ -797,52 +800,52 @@ Phase 1 (稳定性修复)
 
 | # | 文件 | 行号 | 问题 | 状态 |
 |---|------|------|------|------|
-| 1 | `shader_loader.h` | 288 | `load_shader_sync()` 读锁下调用写操作 | 待修复 |
-| 2 | `shader_loader.h` | 365 | `reload_all_shaders()` 读锁+写锁=死锁 | 待修复 |
-| 3 | `shader_loader.h` | 806 | LRU 缓存使用 unordered_set，淘汰顺序随机 | 待修复 |
-| 4 | `window/window.h` | 32 | 缺少 virtual 析构函数 | 待修复 |
-| 5 | `rhi_ui_device.h` | — | `m_texture_count` 从未自增 | 待修复 |
+| 1 | `shader_loader.h` | 288 | `load_shader_sync()` 读锁下调用写操作 | ✅ 已修复 |
+| 2 | `shader_loader.h` | 365 | `reload_all_shaders()` 读锁+写锁=死锁 | ✅ 已修复 |
+| 3 | `shader_loader.h` | 806 | LRU 缓存使用 unordered_set，淘汰顺序随机 | ✅ 已修复 |
+| 4 | `window/window.h` | 32 | 缺少 virtual 析构函数 | ✅ 已修复 |
+| 5 | `rhi_ui_device.h` | — | `m_texture_count` 从未自增 | ✅ 已修复 |
 
 ### P1 - 严重问题
 
-| # | 文件 | 问题 |
-|---|------|------|
-| 6 | `resources.h` | command_buffer 方法使用 `unique_ptr<T>&` 参数 |
-| 7 | `device.h` | create_graphics_pipeline 使用 `unique_ptr<T>&` 参数 |
-| 8 | `rhi_context_manager.h` | GLFW 耦合在通用命名空间 |
-| 9 | `rhi_ui_renderer.h` | 直接调用 OpenGL API，不通过 RHI 抽象 |
-| 10 | `rhi_ui_renderer.h` | 两个重复的 `ui_texture` 子类 |
-| 11 | `rhi_ui_renderer.h` | `get_gl_texture_id()` 使用 `dynamic_cast` RTTI |
-| 12 | `rhi_ui_renderer.h` | `draw_texture()` 忽略 src 参数 |
-| 13 | `event_manager.h` | `remove_listener_by_type()` 使用 `target_type()` 不可靠 |
+| # | 文件 | 问题 | 状态 |
+|---|------|------|------|
+| 6 | `resources.h` | command_buffer 方法使用 `unique_ptr<T>&` 参数 | ✅ 已修复 |
+| 7 | `device.h` | create_graphics_pipeline 使用 `unique_ptr<T>&` 参数 | ✅ 已修复 |
+| 8 | `rhi_context_manager.h` | GLFW 耦合在通用命名空间 | ✅ 已解耦 |
+| 9 | `rhi_ui_renderer.h` | 直接调用 OpenGL API，不通过 RHI 抽象 | 🔶 Phase 4b 纹理创建已通过 device 创建（Phase 4c/4d 待推进） |
+| 10 | `rhi_ui_renderer.h` | 两个重复的 `ui_texture` 子类 | ✅ 已合并 |
+| 11 | `rhi_ui_renderer.h` | `get_gl_texture_id()` 使用 `dynamic_cast` RTTI | ✅ 已修复（虚方法） |
+| 12 | `rhi_ui_renderer.h` | `draw_texture()` 忽略 src 参数 | ✅ 已修复 |
+| 13 | `event_manager.h` | `remove_listener_by_type()` 使用 `target_type()` 不可靠 | ❌ 已注释说明限制 |
 
 ### P2 - 中等问题
 
-| # | 文件 | 问题 |
-|---|------|------|
-| 14 | `shader_loader.h` | 966行 header-only，应拆分 |
-| 15 | `web_rhi_bridge.h` | 620行 header-only，应拆分 |
-| 16 | `rhi_ui_renderer.h` | 792行 header-only，应拆分 |
-| 17 | `rhi_ui_font_impl.h` | 719行 header-only，应拆分 |
-| 18 | `rhi_ui_renderer.h` | GL 状态三处重复设置 |
-| 19 | `rhi_ui_font_impl.h` | 字体路径列表重复定义 |
-| 20 | `rhi_ui_font_impl.h` | `g_fallback_bitmap_font` 死代码 |
-| 21 | `rhi_ui_font_impl.h` | `m_atlas_width/height` 未使用 |
-| 22 | `window/window.h` | `int x, y, w, h` 未初始化 |
-| 23 | `rhi_ui_renderer.h` | `draw_circle()` 硬编码 32 段 |
-| 24 | `rhi_ui_texture_impl.h` | `get_memory_size()` 忽略实际格式 |
-| 25 | `event_manager.h` | 每次 dispatch 排序 O(n log n) |
+| # | 文件 | 问题 | 状态 |
+|---|------|------|------|
+| 14 | `shader_loader.h` | 966行 header-only，应拆分 | ✅ 已拆分 (405行) |
+| 15 | `web_rhi_bridge.h` | 620行 header-only，应拆分 | ✅ 已拆分 (208行) |
+| 16 | `rhi_ui_renderer.h` | 792行 header-only，应拆分 | ✅ 已拆分 |
+| 17 | `rhi_ui_font_impl.h` | 719行 header-only，应拆分 | ✅ 已拆分 |
+| 18 | `rhi_ui_renderer.h` | GL 状态三处重复设置 | ✅ 已验证仅 begin_frame 设一次 |
+| 19 | `rhi_ui_font_impl.h` | 字体路径列表重复定义 | ✅ 已提取共享函数 |
+| 20 | `rhi_ui_font_impl.h` | `g_fallback_bitmap_font` 死代码 | ✅ 已移除 |
+| 21 | `rhi_ui_font_impl.h` | `m_atlas_width/height` 未使用 | ✅ 已移除 |
+| 22 | `window/window.h` | `int x, y, w, h` 未初始化 | ✅ 已初始化 |
+| 23 | `rhi_ui_renderer.h` | `draw_circle()` 硬编码 32 段 | ✅ 已改为动态计算 |
+| 24 | `rhi_ui_texture_impl.h` | `get_memory_size()` 忽略实际格式 | ✅ 已根据格式计算 |
+| 25 | `event_manager.h` | 每次 dispatch 排序 O(n log n) | ✅ 已优化为脏标记延迟排序 |
 
 ### P3 - 轻微问题
 
-| # | 文件 | 问题 |
-|---|------|------|
-| 26 | `rhi_backend.h` | 零注释 |
-| 27 | `rhi.h` | 缺少架构级说明 |
-| 28 | `context.h` | 缺少所有权链文档 |
-| 29 | 多个文件 | 缺少 doxygen 风格注释 |
-| 30 | 多个文件 | 缺少已知限制文档 |
-| 31 | `rhi_ui_renderer.h` | utf8_decode_next 应提取为工具函数 |
+| # | 文件 | 问题 | 状态 |
+|---|------|------|------|
+| 26 | `rhi_backend.h` | 零注释 | ✅ 已补充 |
+| 27 | `rhi.h` | 缺少架构级说明 | ✅ 已补充 |
+| 28 | `context.h` | 缺少所有权链文档 | ✅ 已补充 |
+| 29 | 多个文件 | 缺少 doxygen 风格注释 | ✅ 已补充 |
+| 30 | 多个文件 | 缺少已知限制文档 | ✅ 已补充 |
+| 31 | `rhi_ui_renderer.h` | utf8_decode_next 应提取为工具函数 | ✅ 已提取到 rhi/utils/utf8.h |
 
 ---
 

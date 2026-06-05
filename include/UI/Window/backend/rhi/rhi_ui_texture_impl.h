@@ -2,6 +2,7 @@
 
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_types.h"
+#include "../../../../rhi/resources.h"
 #include <string>
 #include <memory>
 
@@ -143,7 +144,17 @@ namespace ui {
         }
 
         size_t get_memory_size() const {
-            return static_cast<size_t>(m_width) * m_height * 4;
+            // 根据实际格式计算每像素字节数
+            size_t bpp = 4; // 默认 rgba8
+            switch (m_format) {
+                case texture_format::r8:       bpp = 1; break;
+                case texture_format::rgb8:     bpp = 3; break;
+                case texture_format::rgba8:    bpp = 4; break;
+                case texture_format::rgba16f:  bpp = 8; break;
+                case texture_format::rgba32f:  bpp = 16; break;
+                default:                       bpp = 4; break;
+            }
+            return static_cast<size_t>(m_width) * m_height * bpp;
         }
 
     private:
@@ -253,5 +264,72 @@ namespace ui {
         auto tex = std::make_unique<rhi_ui_texture>(width, height);
         return tex->is_valid() ? std::move(tex) : nullptr;
     }
+
+    // ===== RHI 后端纹理包装（Phase 4b: 通过 rhi::device 创建纹理） =====
+
+    /**
+     * @class rhi_backed_ui_texture
+     * @brief 基于 RHI device 的 UI 纹理实现
+     *
+     * 包装 rhi::texture 对象，通过 RHI 抽象接口管理纹理生命周期。
+     * 当 m_rhi_device 可用时，渲染器使用此类替代 rhi_ui_texture。
+     */
+    class rhi_backed_ui_texture : public ui_texture {
+    public:
+        rhi_backed_ui_texture(std::unique_ptr<rhi::texture> rhi_tex, int width, int height, texture_format fmt)
+            : m_rhi_tex(std::move(rhi_tex)), m_width(width), m_height(height), m_format(fmt), m_valid(true) {}
+
+        ~rhi_backed_ui_texture() override = default;
+
+        rhi_backed_ui_texture(const rhi_backed_ui_texture&) = delete;
+        rhi_backed_ui_texture& operator=(const rhi_backed_ui_texture&) = delete;
+
+        int get_width() const override { return m_width; }
+        int get_height() const override { return m_height; }
+        texture_format get_format() const override { return m_format; }
+
+        bool update_data(const void* data, int width, int height, texture_format fmt) override {
+            if (!m_rhi_tex || !data) return false;
+            // 上传数据到 RHI 纹理
+            m_rhi_tex->upload_data(data);
+            m_width = width;
+            m_height = height;
+            m_format = fmt;
+            return true;
+        }
+
+        void* get_native_handle() const override {
+            return m_rhi_tex ? m_rhi_tex->get_native_handle() : nullptr;
+        }
+
+        unsigned int get_gl_texture_id() const override {
+            // 从原生句柄中提取 OpenGL 纹理 ID（仅 OpenGL 后端有效）
+            void* handle = get_native_handle();
+            return handle ? static_cast<unsigned int>(reinterpret_cast<uintptr_t>(handle)) : 0;
+        }
+
+        bool is_valid() const { return m_valid && m_rhi_tex != nullptr; }
+        rhi::texture* get_rhi_texture() const { return m_rhi_tex.get(); }
+
+        size_t get_memory_size() const {
+            size_t bpp = 4;
+            switch (m_format) {
+                case texture_format::r8:       bpp = 1; break;
+                case texture_format::rgb8:     bpp = 3; break;
+                case texture_format::rgba8:    bpp = 4; break;
+                case texture_format::rgba16f:  bpp = 8; break;
+                case texture_format::rgba32f:  bpp = 16; break;
+                default:                       bpp = 4; break;
+            }
+            return static_cast<size_t>(m_width) * m_height * bpp;
+        }
+
+    private:
+        std::unique_ptr<rhi::texture> m_rhi_tex;
+        int m_width;
+        int m_height;
+        texture_format m_format;
+        bool m_valid = false;
+    };
 
 }

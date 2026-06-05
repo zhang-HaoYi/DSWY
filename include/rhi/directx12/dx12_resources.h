@@ -211,6 +211,16 @@ namespace directx12 {
             return m_resource.Get();
         }
 
+        // 上传纹理数据（DX12: 需要有效的命令队列才能完成纹理上传）
+        void upload_data(const void* /*data*/, uint32_t /*mip_level*/) override {
+            print(MES::_war, "<DX12_Texture> upload_data: 需要有效的命令队列来完成纹理上传");
+        }
+
+        // 获取原生句柄（返回 ID3D12Resource*）
+        void* get_native_handle() const override {
+            return m_resource.Get();
+        }
+
         D3D12_CPU_DESCRIPTOR_HANDLE get_rtv_handle() const {
             if (m_rtv_heap) {
                 return m_rtv_heap->GetCPUDescriptorHandleForHeapStart();

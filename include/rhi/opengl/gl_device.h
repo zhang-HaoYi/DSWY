@@ -88,7 +88,7 @@ namespace opengl {
     // OpenGL帧缓冲区实现
     class gl_framebuffer : public framebuffer {
     public:
-        gl_framebuffer([[maybe_unused]] const std::unique_ptr<render_pass>& render_pass, extents2d extents)
+        gl_framebuffer([[maybe_unused]] render_pass* render_pass, extents2d extents)
             : m_extents(extents), m_fbo_id(0) {
             
             glGenFramebuffers(1, &m_fbo_id);
@@ -184,6 +184,10 @@ namespace opengl {
                 uint32_t get_mip_levels() const override { return 1; }
                 uint32_t get_array_layers() const override { return 1; }
 
+                // 交换链纹理代理不支持数据上传和原生句柄获取
+                void upload_data(const void* /*data*/, uint32_t /*mip_level*/) override {}
+                void* get_native_handle() const override { return nullptr; }
+
                 bool is_swapchain_texture() const { return true; }
 
             private:
@@ -259,8 +263,8 @@ namespace opengl {
             const graphics_pipeline_create_info& create_info,
             shader* vertex_shader,
             shader* fragment_shader,
-            const std::unique_ptr<pipeline_layout>& layout,
-            const std::unique_ptr<render_pass>& render_pass
+            pipeline_layout* layout,
+            render_pass* render_pass
         ) override {
             auto* gl_vert = dynamic_cast<gl_shader*>(vertex_shader);
             auto* gl_frag = dynamic_cast<gl_shader*>(fragment_shader);
@@ -269,7 +273,7 @@ namespace opengl {
 
         std::unique_ptr<compute_pipeline> create_compute_pipeline(
             shader* compute_shader,
-            const std::unique_ptr<pipeline_layout>& layout
+            pipeline_layout* layout
         ) override {
             auto* gl_comp = dynamic_cast<gl_shader*>(compute_shader);
             return std::make_unique<gl_compute_pipeline>(layout, gl_comp);
@@ -307,7 +311,7 @@ namespace opengl {
         }
 
         std::unique_ptr<framebuffer> create_framebuffer(
-            const std::unique_ptr<render_pass>& render_pass,
+            render_pass* render_pass,
             extents2d extents
         ) override {
             return std::make_unique<gl_framebuffer>(render_pass, extents);

@@ -211,6 +211,14 @@ public:
         return inner->get_array_layers();
     }
 
+    void upload_data(const void* data, uint32_t mip_level) override {
+        inner->upload_data(data, mip_level);
+    }
+
+    void* get_native_handle() const override {
+        return inner->get_native_handle();
+    }
+
     texture* get_inner() const { return inner.get(); }
 
 private:
@@ -371,27 +379,27 @@ public:
         inner->dispatch(group_count_x, group_count_y, group_count_z);
     }
 
-    void copy_buffer(const std::unique_ptr<buffer>& src, const std::unique_ptr<buffer>& dst, size_t size) override {
+    void copy_buffer(const buffer& src, const buffer& dst, size_t size) override {
         RHI_DEBUG_API_CALL("command_buffer::copy_buffer");
         inner->copy_buffer(src, dst, size);
     }
 
-    void copy_buffer_to_texture(const std::unique_ptr<buffer>& src, const std::unique_ptr<texture>& dst) override {
+    void copy_buffer_to_texture(const buffer& src, texture& dst) override {
         RHI_DEBUG_API_CALL("command_buffer::copy_buffer_to_texture");
         inner->copy_buffer_to_texture(src, dst);
     }
 
-    void clear_color(const std::unique_ptr<texture>& texture, const clear_value& value) override {
+    void clear_color(texture& texture, const clear_value& value) override {
         RHI_DEBUG_API_CALL("command_buffer::clear_color");
         inner->clear_color(texture, value);
     }
 
-    void clear_depth_stencil(const std::unique_ptr<texture>& texture, float depth, uint32_t stencil) override {
+    void clear_depth_stencil(texture& texture, float depth, uint32_t stencil) override {
         RHI_DEBUG_API_CALL("command_buffer::clear_depth_stencil");
         inner->clear_depth_stencil(texture, depth, stencil);
     }
 
-    void begin_render_pass(const std::unique_ptr<render_pass>& render_pass, const std::unique_ptr<framebuffer>& framebuffer) override {
+    void begin_render_pass(const render_pass& render_pass, const framebuffer& framebuffer) override {
         RHI_DEBUG_API_CALL("command_buffer::begin_render_pass");
         inner->begin_render_pass(render_pass, framebuffer);
     }
@@ -402,7 +410,7 @@ public:
     }
 
     void transition_resource(
-        const std::unique_ptr<texture>& tex,
+        texture& tex,
         resource_state old_state,
         resource_state new_state
     ) override {
@@ -411,7 +419,7 @@ public:
     }
 
     void transition_resource(
-        const std::unique_ptr<buffer>& buf,
+        buffer& buf,
         resource_state old_state,
         resource_state new_state
     ) override {

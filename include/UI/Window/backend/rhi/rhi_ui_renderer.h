@@ -113,6 +113,9 @@ namespace ui {
         void apply_scissor(const rect& r);
         void add_rect_quad(const rect& r, const color& c);
         void add_textured_quad(const rect& r, GLuint texture_id, const color& tint);
+        // 支持自定义 UV 坐标的纹理四边形
+        void add_textured_quad(const rect& r, GLuint texture_id, const color& tint,
+                               float u0, float v0, float u1, float v1);
         void flush_batch();
     };
 

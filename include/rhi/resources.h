@@ -39,6 +39,14 @@ namespace rhi {
         virtual extents3d get_extents() const = 0;
         virtual uint32_t get_mip_levels() const = 0;
         virtual uint32_t get_array_layers() const = 0;
+
+        // 上传纹理数据（跨后端统一接口）
+        virtual void upload_data(const void* data, uint32_t mip_level = 0) = 0;
+
+        // 获取原生句柄（用于后端间桥接）
+        // OpenGL: 返回 GLuint 纹理ID
+        // DX12:   返回 ID3D12Resource*
+        virtual void* get_native_handle() const = 0;
     };
 
     // 采样器接口
@@ -106,13 +114,13 @@ namespace rhi {
 
         // 资源状态转换（跨后端统一接口）
         virtual void transition_resource(
-            const std::unique_ptr<texture>& tex,
+            texture& tex,
             resource_state old_state,
             resource_state new_state
         ) = 0;
 
         virtual void transition_resource(
-            const std::unique_ptr<buffer>& buf,
+            buffer& buf,
             resource_state old_state,
             resource_state new_state
         ) = 0;
@@ -157,15 +165,15 @@ namespace rhi {
         virtual bool submit_and_wait() = 0;
 
         // 复制命令
-        virtual void copy_buffer(const std::unique_ptr<buffer>& src, const std::unique_ptr<buffer>& dst, size_t size) = 0;
-        virtual void copy_buffer_to_texture(const std::unique_ptr<buffer>& src, const std::unique_ptr<texture>& dst) = 0;
+        virtual void copy_buffer(const buffer& src, const buffer& dst, size_t size) = 0;
+        virtual void copy_buffer_to_texture(const buffer& src, texture& dst) = 0;
 
         // 清除命令
-        virtual void clear_color(const std::unique_ptr<texture>& texture, const clear_value& value) = 0;
-        virtual void clear_depth_stencil(const std::unique_ptr<texture>& texture, float depth, uint32_t stencil) = 0;
+        virtual void clear_color(texture& texture, const clear_value& value) = 0;
+        virtual void clear_depth_stencil(texture& texture, float depth, uint32_t stencil) = 0;
 
         // 渲染命令
-        virtual void begin_render_pass(const std::unique_ptr<render_pass>& render_pass, const std::unique_ptr<framebuffer>& framebuffer) = 0;
+        virtual void begin_render_pass(const render_pass& render_pass, const framebuffer& framebuffer) = 0;
         virtual void end_render_pass() = 0;
     };
 

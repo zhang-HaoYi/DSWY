@@ -108,6 +108,15 @@ public:
         return array_layers_;
     }
 
+    // webui 纹理通过 JSON 协议上传，本地直接操作为空实现
+    void upload_data(const void* /*data*/, uint32_t /*mip_level*/) override {
+        print(MES::_war, "<WebUI_Texture> upload_data: webui 纹理需通过桥接协议上传数据");
+    }
+
+    void* get_native_handle() const override {
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(id_));
+    }
+
     uint32_t get_id() const {
         return id_;
     }
@@ -286,13 +295,13 @@ public:
         if (!recording_ || !bridge_) return;
     }
 
-    void copy_buffer([[maybe_unused]] const std::unique_ptr<buffer>& src, [[maybe_unused]] const std::unique_ptr<buffer>& dst, [[maybe_unused]] size_t size) override {
+    void copy_buffer([[maybe_unused]] const buffer& src, [[maybe_unused]] const buffer& dst, [[maybe_unused]] size_t size) override {
     }
 
-    void copy_buffer_to_texture([[maybe_unused]] const std::unique_ptr<buffer>& src, [[maybe_unused]] const std::unique_ptr<texture>& dst) override {
+    void copy_buffer_to_texture([[maybe_unused]] const buffer& src, [[maybe_unused]] texture& dst) override {
     }
 
-    void clear_color([[maybe_unused]] const std::unique_ptr<texture>& texture, const clear_value& value) override {
+    void clear_color([[maybe_unused]] texture& texture, const clear_value& value) override {
         if (!bridge_) return;
         
         auto cmd = bridge_->clear_color_command(
@@ -304,10 +313,10 @@ public:
         bridge_->send_command(cmd);
     }
 
-    void clear_depth_stencil([[maybe_unused]] const std::unique_ptr<texture>& texture, [[maybe_unused]] float depth, [[maybe_unused]] uint32_t stencil) override {
+    void clear_depth_stencil([[maybe_unused]] texture& texture, [[maybe_unused]] float depth, [[maybe_unused]] uint32_t stencil) override {
     }
 
-    void begin_render_pass([[maybe_unused]] const std::unique_ptr<render_pass>& render_pass, [[maybe_unused]] const std::unique_ptr<framebuffer>& framebuffer) override {
+    void begin_render_pass([[maybe_unused]] const render_pass& render_pass, [[maybe_unused]] const framebuffer& framebuffer) override {
     }
 
     void end_render_pass() override {

@@ -1,6 +1,9 @@
 #include "../../include/UI/Window/backend/rhi/rhi_ui_renderer.h"
+#include "../../include/rhi/device.h"
+#include "../../include/rhi/resources.h"
 
 #include <cmath>
+#include <algorithm>
 
 namespace ui {
 
@@ -218,7 +221,20 @@ namespace ui {
         GLuint tex_id = get_gl_texture_id(tex);
         if (tex_id == 0) return;
 
-        (void)src;
+        if (src) {
+            // 根据 src 区域计算 UV 坐标
+            float tex_w = static_cast<float>(tex->get_width());
+            float tex_h = static_cast<float>(tex->get_height());
+            if (tex_w > 0.0f && tex_h > 0.0f) {
+                float u0 = static_cast<float>(src->x) / tex_w;
+                float v0 = static_cast<float>(src->y) / tex_h;
+                float u1 = static_cast<float>(src->x + src->width) / tex_w;
+                float v1 = static_cast<float>(src->y + src->height) / tex_h;
+                add_textured_quad(dest, tex_id, tint, u0, v0, u1, v1);
+                return;
+            }
+        }
+
         add_textured_quad(dest, tex_id, tint);
     }
 
@@ -331,7 +347,8 @@ namespace ui {
     }
 
     void rhi_ui_renderer::draw_circle(const point& center, int radius, const color& fill, const color& /*border*/) {
-        int segments = 32;
+        // 根据半径动态计算分段数，保证视觉平滑度的同时控制性能
+        int segments = (std::max)(8, (std::min)(64, radius * 2));
         if (segments < 3) segments = 3;
 
         uint32_t center_index = static_cast<uint32_t>(m_vertices.size());
@@ -403,6 +420,25 @@ namespace ui {
     // ============================================================
 
     ui_texture* rhi_ui_renderer::create_texture(int width, int height, const void* data) {
+        // Phase 4b: 当 RHI 设备可用时，通过 device 创建纹理
+        if (m_rhi_device) {
+            rhi::extents3d ext = { static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1 };
+            auto tex_type = rhi::texture_type::texture_2d;
+            auto tex_fmt = rhi::texture_format::r8g8b8a8_unorm;
+            auto tex_usage = rhi::texture_usage::sampled;
+            auto rhi_tex = m_rhi_device->create_texture(
+                tex_type, tex_fmt, ext, 1, 1, tex_usage
+            );
+            if (rhi_tex) {
+                if (data) {
+                    rhi_tex->upload_data(data);
+                }
+                auto* ui_tex = new rhi_backed_ui_texture(std::move(rhi_tex), width, height, texture_format::rgba8);
+                return ui_tex;
+            }
+            // RHI 创建失败时降级到传统 GL 路径
+        }
+
         GLuint texture_id;
         glGenTextures(1, &texture_id);
         glBindTexture(GL_TEXTURE_2D, texture_id);
@@ -610,6 +646,30 @@ void main() {
         m_indices.push_back(base_index + 3);
     }
     
+    void rhi_ui_renderer::add_textured_quad(const rect& r, GLuint texture_id, const color& tint,
+                                              float u0, float v0, float u1, float v1) {
+        // 纹理变化时刷新批次
+        if (m_current_texture != texture_id && !m_vertices.empty()) {
+            flush_batch();
+        }
+
+        m_current_texture = texture_id;
+
+        uint32_t base_index = static_cast<uint32_t>(m_vertices.size());
+
+        m_vertices.push_back({static_cast<float>(r.x), static_cast<float>(r.y), u0, v0, tint.r, tint.g, tint.b, tint.a});
+        m_vertices.push_back({static_cast<float>(r.x + r.width), static_cast<float>(r.y), u1, v0, tint.r, tint.g, tint.b, tint.a});
+        m_vertices.push_back({static_cast<float>(r.x + r.width), static_cast<float>(r.y + r.height), u1, v1, tint.r, tint.g, tint.b, tint.a});
+        m_vertices.push_back({static_cast<float>(r.x), static_cast<float>(r.y + r.height), u0, v1, tint.r, tint.g, tint.b, tint.a});
+
+        m_indices.push_back(base_index);
+        m_indices.push_back(base_index + 1);
+        m_indices.push_back(base_index + 2);
+        m_indices.push_back(base_index);
+        m_indices.push_back(base_index + 2);
+        m_indices.push_back(base_index + 3);
+    }
+
     // 刷新当前批次到 GPU
     void rhi_ui_renderer::flush_batch() {
         if (m_vertices.empty()) return;
