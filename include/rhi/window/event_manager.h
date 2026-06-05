@@ -1,5 +1,13 @@
 #pragma once
 
+/**
+ * @file event_manager.h
+ * @brief 事件管理系统 - 单例模式
+ *
+ * 提供事件的分发、监听和移除功能。采用单例模式全局唯一管理，
+ * 支持基于事件类型的监听器注册、优先级排序、以及鼠标/键盘状态追踪。
+ */
+
 #include "event.h"
 #include <unordered_map>
 #include <vector>
@@ -100,6 +108,15 @@ namespace win {
             return false;
         }
 
+        /**
+         * @brief 按事件类型和回调函数移除监听器
+         * @note 该方法使用 std::function::target_type() 来比较函数对象，
+         *       存在以下局限性：
+         *       - 只能移除通过相同类型（type-id）注册的回调
+         *       - 不同编译单元或动态库中的相同函数可能返回不同的 type_id
+         *       - lambda 表达式每次实例化都有不同的类型，因此无法通过本方法移除
+         *       推荐优先使用 remove_listener() 按照 listener_id 移除。
+         */
         void remove_listener_by_type(event_type type, event_callback callback) {
             auto it = m_listeners.find(type);
             if (it == m_listeners.end()) return;

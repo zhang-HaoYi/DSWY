@@ -1,5 +1,14 @@
 #pragma once
 
+/**
+ * @file multi_gpu.h
+ * @brief 多GPU适配器管理及计算着色器高级调度
+ *
+ * 提供多GPU环境下的适配器枚举、GPU选择策略（默认/手动/最佳性能/最大显存等）、
+ * 多GPU负载均衡与任务调度（AFR交替帧渲染、负载均衡、优先级调度）。
+ * 同时包含 compute_shader_advanced 类用于多GPU场景下的计算着色器调度。
+ */
+
 #include "types.h"
 #include "device.h"
 #include "../message/print.hpp"
@@ -719,7 +728,7 @@ namespace rhi {
                 return false;
             }
 
-            m_pipeline = m_device->create_compute_pipeline(m_shader.get(), m_layout);
+            m_pipeline = m_device->create_compute_pipeline(m_shader.get(), m_layout.get());
             if (!m_pipeline) {
                 print(MES::_err, "<ComputeShaderAdvanced> 创建计算管线失败");
                 return false;

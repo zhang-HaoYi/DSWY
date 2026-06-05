@@ -60,22 +60,59 @@ namespace rhi {
         context() = default;
         virtual ~context() = default;
 
-        /// 初始化渲染上下文（创建 GPU 设备、加载后端）
+        /**
+         * @brief 初始化渲染上下文
+         * @return true  初始化成功，GPU 设备已创建
+         * @return false 初始化失败（如后端加载失败、驱动不支持等）
+         *
+         * 创建底层 GPU 设备并加载对应后端的渲染接口。
+         * 必须在调用 get_device() 之前调用此方法。
+         */
         virtual bool initialize() = 0;
 
-        /// 关闭渲染上下文（释放 GPU 资源）
+        /**
+         * @brief 关闭渲染上下文，释放 GPU 资源
+         *
+         * 析构 GPU 设备并释放所有后端资源。
+         * 调用后 get_device() 将返回空指针，is_valid() 返回 false。
+         * 调用此方法前必须确保所有由 device 创建的资源已被销毁。
+         */
         virtual void shutdown() = 0;
 
-        /// 获取 GPU 设备（用于创建所有 GPU 资源）
+        /**
+         * @brief 获取 GPU 设备对象
+         * @return 指向 device 的 unique_ptr，用于创建所有 GPU 资源
+         *         （缓冲区、纹理、着色器、管线等）
+         *
+         * 仅在 initialize() 成功后方可调用。
+         * device 必须比其创建的所有资源存活更久。
+         */
         virtual std::unique_ptr<device> get_device() = 0;
 
-        /// 获取后端类型
+        /**
+         * @brief 获取当前上下文的后端类型
+         * @return 后端类型枚举值（opengl、dx12、vulkan 等）
+         */
         virtual backend_type get_backend_type() const = 0;
 
-        /// 检查上下文是否已初始化且有效
+        /**
+         * @brief 检查上下文是否已初始化且有效
+         * @return true  上下文已初始化，可正常使用
+         * @return false 上下文未初始化或已 shutdown
+         */
         virtual bool is_valid() const = 0;
 
-        /// 将上下文关联到原生窗口（用于交换链输出）
+        /**
+         * @brief 将上下文关联到原生窗口
+         * @param native_window_handle 原生窗口句柄（HWND、NSWindow* 等）
+         * @param width                窗口宽度（像素）
+         * @param height               窗口高度（像素）
+         * @return true  关联成功
+         * @return false 不支持窗口关联或关联失败
+         *
+         * 用于实现交换链输出到指定窗口。
+         * 默认实现返回 false，表示不支持窗口关联。
+         */
         virtual bool attach_to_window(void* native_window_handle, uint32_t width, uint32_t height) {
             return false;
         }
@@ -90,7 +127,15 @@ namespace rhi {
      */
     class context_factory {
     public:
-        /// 创建指定类型的渲染上下文
+        /**
+         * @brief 创建指定类型的渲染上下文
+         * @param type 后端类型（opengl、dx12、vulkan 等）
+         * @return 新创建的 context 实例
+         * @throws rhi_error 若指定后端尚未注册
+         *
+         * 使用 backend_registry 查找已注册的后端工厂并创建实例。
+         * 所有后端通过 backend_auto_register 自动注册，无需手动管理。
+         */
         static std::unique_ptr<context> create(backend_type type) {
             if (!backend_registry::instance().is_backend_registered(type)) {
                 throw rhi_error("后端未注册，请确保链接了对应后端的注册代码");

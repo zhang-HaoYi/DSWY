@@ -1,5 +1,14 @@
 #pragma once
 
+/**
+ * @file compute_shader.h
+ * @brief 计算着色器调度器及模板代码
+ *
+ * 封装计算着色器的完整生命周期管理，包括着色器创建、描述符集绑定、
+ * 参数设置、调度执行和结果获取。同时提供多个内置计算着色器模板
+ * （数组运算、图像处理、粒子系统、后处理等）。
+ */
+
 #include "types.h"
 #include "device.h"
 #include "resources.h"
@@ -138,7 +147,7 @@ namespace rhi {
             }
 
             // 创建计算管线
-            pipeline_ = device_->create_compute_pipeline(shader_.get(), layout_);
+            pipeline_ = device_->create_compute_pipeline(shader_.get(), layout_.get());
             if (!pipeline_) {
                 print(MES::_err, "<ComputeDispatcher> 创建计算管线失败");
                 return false;

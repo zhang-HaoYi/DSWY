@@ -1,5 +1,14 @@
 #pragma once
 
+/**
+ * @file error_recovery.h
+ * @brief RHI层错误恢复管理器
+ *
+ * 集中管理RHI层运行时的错误处理与恢复策略，定义错误级别（信息/警告/错误/致命）、
+ * 恢复操作类型（使用默认值/备用资源/重试/跳过/重新创建/禁用功能），
+ * 并提供默认回退资源和安全创建资源的辅助函数。
+ */
+
 #include "types.h"
 #include "device.h"
 #include "resources.h"
@@ -329,8 +338,8 @@ namespace rhi {
         // 安全创建管线（失败时返回nullptr并记录）
         inline std::unique_ptr<graphics_pipeline> safe_create_graphics_pipeline(
             device* dev,
-            const std::unique_ptr<pipeline_layout>& layout,
-            const std::unique_ptr<render_pass>& render_pass) {
+            pipeline_layout* layout,
+            render_pass* render_pass) {
 
             if (!dev) {
                 error_recovery_manager::instance().try_recover(

@@ -1,5 +1,13 @@
 #pragma once
 
+/**
+ * @file descriptor_set.h
+ * @brief 描述符集抽象层
+ *
+ * 定义描述符集（Descriptor Set）的抽象接口，包括描述符类型、绑定信息、
+ * 描述符集布局、描述符池等核心概念，是着色器资源绑定的基础抽象层。
+ */
+
 #include "types.h"
 #include "resources.h"
 #include "shader_reflection.h"
