@@ -1,4 +1,4 @@
-﻿# RHI 后端模块构建配置
+# RHI 后端模块构建配置
 # 提供 RHI 渲染后端实现
 # 依赖 mylib_rhi 模块
 
@@ -18,6 +18,8 @@ endif()
 
 add_library(mylib_ui_rhi STATIC
     rhi_backend_register.cpp
+    rhi_ui_font_impl.cpp
+    rhi_ui_renderer.cpp
     stb_impl.cpp
 )
 
