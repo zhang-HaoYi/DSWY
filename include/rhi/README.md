@@ -17,8 +17,9 @@ RHI（Render Hardware Interface）模块是 My_lib 的渲染抽象层，提供�
 
 ### 版本信息
 
-- 版本：1.0.0
-- C++ 标准：C++17
+- 版本：1.1.0
+- C++ 标准：C++20
+- 最后更新：2026-06-05
 
 ---
 
@@ -387,6 +388,17 @@ try {
 
 ---
 
+## 已知限制
+
+- **字体格式**：不支持 `.ttc` 字体集合（stb_truetype 限制）、WOFF/WOFF2 格式
+- **UI 渲染器**：Phase 4 完成前，着色器和绘制命令仍直接使用 OpenGL API
+- **窗口管理**：`rhi_context_manager` 仅支持 GLFW 窗口框架
+- **HiDPI**：`get_scale_factor()` 始终返回 1.0，不支持高 DPI 缩放
+- **纹理格式**：`rhi::texture_format` 枚举值与 UI 的 `texture_format` 命名不同（如 `r8g8b8a8_unorm` vs `rgba8`）
+- **事件系统**：`remove_listener_by_type()` 使用 `target_type()` 可能不可靠，已注释说明限制
+
+---
+
 ## 相关文档
 
 - [DirectX 12 后端](./directx12/README.md)
@@ -399,7 +411,7 @@ try {
 
 ## 更新日志
 
-### v1.0.0 — RHI 架构优化 (2026-06-05)
+### v1.1.0 — RHI 架构优化 Phase 4b (2026-06-05)
 
 **Phase 1 - 稳定性修复：**
 - 修复 `shader_loader.h` 数据竞争（`load_shader_sync` 读锁下修改数据）
@@ -420,6 +432,15 @@ try {
 - 消除 `flush_batch()` 中重复的 GL 状态设置
 - 字体发现逻辑去重：抽取共享的 `get_system_font_directories()`
 - UTF-8 解码函数提取到独立工具头文件 `utils/utf8.h`
+
+**Phase 4 - UI 渲染器 RHI 抽象化：**
+- **Phase 4a**：`rhi_ui_renderer` 新增 `initialize(width, height, rhi::device*)` 重载，存储设备引用
+- **Phase 4b**：纹理系统 RHI 化
+  - `create_texture()` 改为通过 `device->create_texture()` 创建
+  - 新增 `rhi_backed_ui_texture` 类包装 `rhi::texture` 对象
+  - `get_gl_texture_id()` 通过 `texture->get_native_handle()` 获取
+  - 所有 `texture` 子类补全 `upload_data()` / `get_native_handle()` 虚方法
+- **Phase 4c/4d**：着色器与绘制命令 RHI 化（待推进）
 
 **Phase 5 - 注释完善：**
 - `rhi.h`：添加模块级架构说明和已知限制文档
