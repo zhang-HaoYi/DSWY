@@ -1,9 +1,13 @@
 #include "../../include/UI/Window/backend/rhi/rhi_ui_renderer.h"
 #include "../../include/rhi/device.h"
 #include "../../include/rhi/resources.h"
+#include "../../include/rhi/opengl/gl_pipeline.h"
+#include "../../include/rhi/opengl/gl_shader.h"
+#include "../../include/rhi/opengl/gl_resources.h"
 
 #include <cmath>
 #include <algorithm>
+#include <cstring>
 
 namespace ui {
 
@@ -53,10 +57,190 @@ namespace ui {
     // Phase 4a: RHI 设备感知初始化（存储设备引用，后续逐步替代直接 GL 调用）
     bool rhi_ui_renderer::initialize(int width, int height, rhi::device* device) {
         m_rhi_device = device;
+        // Phase 4c: 尝试初始化 RHI 资源
+        if (device) {
+            initialize_rhi_resources();
+        }
         return initialize(width, height);
     }
 
+    // Phase 4c: 初始化 RHI 资源（着色器、管线、缓冲区、命令池）
+    bool rhi_ui_renderer::initialize_rhi_resources() {
+        if (!m_rhi_device) return false;
+
+        // 使用与 GL 路径相同的着色器源码，通过 RHI device 编译
+        // gl_shader 会从源码中解析 vertex/fragment 阶段并链接为一个程序
+        const std::string shader_code = R"(
+#version 460 core
+layout(location = 0) in vec2 a_position;
+layout(location = 1) in vec2 a_tex_coord;
+layout(location = 2) in vec4 a_color;
+
+uniform mat4 u_projection;
+uniform sampler2D u_texture;
+
+out vec2 v_tex_coord;
+out vec4 v_color;
+
+void main() {
+    gl_Position = u_projection * vec4(a_position, 0.0, 1.0);
+    v_tex_coord = a_tex_coord;
+    v_color = a_color;
+}
+
+#ifdef GL_core_profile
+#endif
+
+/* fragment stage - parsed by gl_shader */
+#ifdef _FRAGMENT
+in vec2 v_tex_coord;
+in vec4 v_color;
+
+uniform sampler2D u_texture;
+
+out vec4 frag_color;
+
+void main() {
+    vec4 tex_color = texture(u_texture, v_tex_coord);
+    frag_color = v_color * tex_color;
+}
+#endif
+)";
+
+        try {
+            // 1. 创建着色器
+            // gl_shader::parse_shader_code() 会从组合源码中检测各着色器阶段
+            m_rhi_res.vertex_shader = m_rhi_device->create_shader(shader_code, "main");
+
+            // 2. 创建渲染通道（UI 渲染输出为 RGBA8）
+            rhi::render_pass_create_info rp_info;
+            rp_info.attachments.push_back({});
+            rp_info.attachments[0].format = rhi::texture_format::r8g8b8a8_unorm;
+            rp_info.attachments[0].color_load_op = rhi::load_op::load;
+            rp_info.attachments[0].color_store_op = rhi::store_op::store;
+            m_rhi_res.render_pass = m_rhi_device->create_render_pass(rp_info);
+
+            // 3. 创建管线布局
+            m_rhi_res.pipeline_layout = m_rhi_device->create_pipeline_layout();
+
+            // 4. 创建图形管线
+            rhi::graphics_pipeline_create_info pipeline_info;
+            pipeline_info.name = "ui_shader";
+
+            // 顶点输入状态
+            pipeline_info.vertex_input.bindings.push_back({0, sizeof(rhi_ui_vertex), false});
+            pipeline_info.vertex_input.attributes.push_back({0, 0, rhi::vertex_format::float32x2, offsetof(rhi_ui_vertex, x)});
+            pipeline_info.vertex_input.attributes.push_back({1, 0, rhi::vertex_format::float32x2, offsetof(rhi_ui_vertex, u)});
+            pipeline_info.vertex_input.attributes.push_back({2, 0, rhi::vertex_format::float32x4, offsetof(rhi_ui_vertex, r)});
+
+            // 输入装配（三角形列表）
+            pipeline_info.input_assembly.topology = rhi::primitive_topology::triangle_list;
+
+            // 视口（在绘制时动态设置）
+            pipeline_info.viewport_state = {0, 0, 800, 600, 0, 1};
+
+            // 光栅化状态（无背面剔除、无深度测试）
+            pipeline_info.rasterization.cull_mode_ = rhi::cull_mode::none;
+            pipeline_info.rasterization.front_face_ = rhi::front_face::counter_clockwise;
+            pipeline_info.rasterization.polygon_mode_ = rhi::polygon_mode::fill;
+            pipeline_info.rasterization.line_width = 1.0f;
+
+            // 多重采样（关闭）
+            pipeline_info.multisample.rasterization_samples = 1;
+
+            // 深度模板（深度测试和写入关闭）
+            pipeline_info.depth_stencil.depth_test_enable = false;
+            pipeline_info.depth_stencil.depth_write_enable = false;
+
+            // 混合状态（alpha 混合）
+            rhi::color_blend_attachment_state blend_attachment;
+            blend_attachment.blend_enable = true;
+            blend_attachment.src_color_blend_factor = rhi::blend_factor::src_alpha;
+            blend_attachment.dst_color_blend_factor = rhi::blend_factor::one_minus_src_alpha;
+            blend_attachment.color_blend_op = rhi::blend_op::add;
+            blend_attachment.src_alpha_blend_factor = rhi::blend_factor::one;
+            blend_attachment.dst_alpha_blend_factor = rhi::blend_factor::one_minus_src_alpha;
+            blend_attachment.alpha_blend_op = rhi::blend_op::add;
+            blend_attachment.color_write_mask = static_cast<uint8_t>(rhi::color_component_flag::r) |
+                                               static_cast<uint8_t>(rhi::color_component_flag::g) |
+                                               static_cast<uint8_t>(rhi::color_component_flag::b) |
+                                               static_cast<uint8_t>(rhi::color_component_flag::a);
+            pipeline_info.color_blend.attachments.push_back(blend_attachment);
+
+            // 渲染目标格式
+            pipeline_info.rendering.color_attachment_formats.push_back(rhi::texture_format::r8g8b8a8_unorm);
+
+            m_rhi_res.pipeline = m_rhi_device->create_graphics_pipeline(
+                pipeline_info,
+                m_rhi_res.vertex_shader.get(),
+                nullptr,  // fragment_shader (gl_shader 已包含在 vertex_shader 中)
+                m_rhi_res.pipeline_layout.get(),
+                m_rhi_res.render_pass.get()
+            );
+
+            if (!m_rhi_res.pipeline) {
+                print(MES::_err, "<RHI_Renderer> 创建图形管线失败");
+                return false;
+            }
+
+            // 配置 VAO 顶点属性（当前仅 OpenGL 后端支持，通过 concrete 类型操作）
+            // 当 RHI 后端切换为非 OpenGL 时，vertex_input_state 会由 create_graphics_pipeline 处理
+            auto* gl_pipe = dynamic_cast<rhi::opengl::gl_graphics_pipeline*>(m_rhi_res.pipeline.get());
+            if (gl_pipe) {
+                gl_pipe->create_internal_vao();
+                const size_t stride = sizeof(rhi_ui_vertex);
+                gl_pipe->add_vertex_attribute(0, 2, stride, offsetof(rhi_ui_vertex, x), GL_FLOAT);
+                gl_pipe->add_vertex_attribute(1, 2, stride, offsetof(rhi_ui_vertex, u), GL_FLOAT);
+                gl_pipe->add_vertex_attribute(2, 4, stride, offsetof(rhi_ui_vertex, r), GL_UNSIGNED_BYTE);
+            }
+
+            // 5. 创建顶点/索引缓冲区
+            const size_t vertex_buf_size = 65536 * sizeof(rhi_ui_vertex);
+            const size_t index_buf_size = 196608 * sizeof(uint32_t);
+
+            m_rhi_res.vertex_buffer = m_rhi_device->create_buffer(
+                vertex_buf_size,
+                rhi::buffer_type::vertex,
+                rhi::buffer_usage::vertex_buffer,
+                rhi::memory_property::host_visible
+            );
+
+            m_rhi_res.index_buffer = m_rhi_device->create_buffer(
+                index_buf_size,
+                rhi::buffer_type::index,
+                rhi::buffer_usage::index_buffer,
+                rhi::memory_property::host_visible
+            );
+
+            if (!m_rhi_res.vertex_buffer || !m_rhi_res.index_buffer) {
+                print(MES::_err, "<RHI_Renderer> 创建缓冲区失败");
+                return false;
+            }
+
+            // 6. 创建命令池和命令缓冲区
+            m_rhi_res.command_pool = m_rhi_device->create_command_pool();
+            if (m_rhi_res.command_pool) {
+                m_rhi_res.command_buffer = m_rhi_res.command_pool->create_command_buffer();
+            }
+
+            if (!m_rhi_res.command_buffer) {
+                print(MES::_err, "<RHI_Renderer> 创建命令缓冲区失败");
+                return false;
+            }
+
+            m_rhi_res.valid = true;
+            print(MES::_inf, "<RHI_Renderer> RHI 资源初始化成功");
+            return true;
+
+        } catch (const std::exception& e) {
+            print(MES::_err, std::string("<RHI_Renderer> RHI 资源初始化异常: ") + e.what());
+            m_rhi_res = rhi_rendering_resources{};  // 重置
+            return false;
+        }
+    }
+
     void rhi_ui_renderer::shutdown() {
+        // 清理 OpenGL 传统资源
         if (m_vao != 0) {
             glDeleteVertexArrays(1, &m_vao);
             m_vao = 0;
@@ -77,6 +261,19 @@ namespace ui {
             glDeleteTextures(1, &m_white_texture);
             m_white_texture = 0;
         }
+
+        // Phase 4c: 清理 RHI 资源（按依赖顺序逆序清理）
+        m_rhi_res.command_buffer.reset();
+        m_rhi_res.command_pool.reset();
+        m_rhi_res.index_buffer.reset();
+        m_rhi_res.vertex_buffer.reset();
+        m_rhi_res.pipeline.reset();
+        m_rhi_res.pipeline_layout.reset();
+        m_rhi_res.render_pass.reset();
+        m_rhi_res.fragment_shader.reset();
+        m_rhi_res.vertex_shader.reset();
+        m_rhi_res.valid = false;
+        m_rhi_device = nullptr;
     }
 
     void rhi_ui_renderer::resize(int width, int height) {
@@ -113,6 +310,11 @@ namespace ui {
 
         // 刷新最后一批
         flush_batch();
+
+        if (m_rhi_res.valid) {
+            // Phase 4d: RHI 路径不需要 OpenGL 状态清理
+            return;
+        }
 
         // 检查 OpenGL 错误
         GLenum gl_err = glGetError();
@@ -673,7 +875,13 @@ void main() {
     // 刷新当前批次到 GPU
     void rhi_ui_renderer::flush_batch() {
         if (m_vertices.empty()) return;
-        
+
+        if (m_rhi_res.valid) {
+            flush_batch_rhi();
+            return;
+        }
+
+        // ===== 传统 OpenGL 路径 =====
         glUseProgram(m_shader_program);
         glUniformMatrix4fv(m_projection_location, 1, GL_FALSE, m_projection);
         glUniform1i(m_texture_location, 0);  // 设置纹理单元 0
@@ -710,4 +918,79 @@ void main() {
         glBindTexture(GL_TEXTURE_2D, 0);
     }
 
-}
+    // Phase 4d: 通过 RHI command_buffer 刷新批次
+    void rhi_ui_renderer::flush_batch_rhi() {
+        if (m_vertices.empty() || !m_rhi_res.valid) return;
+
+        auto& cmdbuf = m_rhi_res.command_buffer;
+        auto& vbuf = m_rhi_res.vertex_buffer;
+        auto& ibuf = m_rhi_res.index_buffer;
+
+        // 1. 上传顶点/索引数据到缓冲区
+        {
+            size_t vertex_bytes = m_vertices.size() * sizeof(rhi_ui_vertex);
+            size_t index_bytes = m_indices.size() * sizeof(uint32_t);
+
+            void* vdata = vbuf->map();
+            if (vdata) {
+                std::memcpy(vdata, m_vertices.data(), vertex_bytes);
+                vbuf->unmap();
+            }
+
+            void* idata = ibuf->map();
+            if (idata) {
+                std::memcpy(idata, m_indices.data(), index_bytes);
+                ibuf->unmap();
+            }
+        }
+
+        // 2. 录制命令缓冲区
+        cmdbuf->begin();
+
+        // 3. 设置视口
+        cmdbuf->set_viewport(0, 0,
+                             static_cast<float>(m_current_width),
+                             static_cast<float>(m_current_height));
+
+        // 4. 绑定图形管线（激活着色器程序）
+        cmdbuf->bind_graphics_pipeline(m_rhi_res.pipeline.get(),
+                                       m_rhi_res.pipeline_layout.get());
+
+        // 5. 设置着色器 uniform（通过 OpenGL 后端直接设置，因 command_buffer 未抽象 uniform）
+        //    从管线中获取 GL 着色器程序句柄
+        auto* gl_pipe = dynamic_cast<rhi::opengl::gl_graphics_pipeline*>(m_rhi_res.pipeline.get());
+        if (gl_pipe && gl_pipe->get_vertex_shader()) {
+            GLuint program = gl_pipe->get_vertex_shader()->get_gl_program();
+            GLint proj_loc = glGetUniformLocation(program, "u_projection");
+            GLint tex_loc = glGetUniformLocation(program, "u_texture");
+            if (proj_loc >= 0) glUniformMatrix4fv(proj_loc, 1, GL_FALSE, m_projection);
+            if (tex_loc >= 0) glUniform1i(tex_loc, 0);
+        }
+
+        // 6. 绑定纹理
+        glActiveTexture(GL_TEXTURE0);
+        if (m_current_texture != 0) {
+            glBindTexture(GL_TEXTURE_2D, m_current_texture);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, m_white_texture);
+        }
+
+        // 7. 绑定顶点/索引缓冲区
+        cmdbuf->bind_vertex_buffer(0, *vbuf, 0, sizeof(rhi_ui_vertex));
+        cmdbuf->bind_index_buffer(*ibuf, 0, rhi::index_type::uint32);
+
+        // 8. 执行绘制
+        cmdbuf->draw_indexed(static_cast<uint32_t>(m_indices.size()));
+
+        // 9. 结束录制并提交
+        cmdbuf->end();
+        cmdbuf->submit_and_wait();
+
+        m_draw_call_count++;
+        m_vertex_count += m_vertices.size();
+
+        m_vertices.clear();
+        m_indices.clear();
+    }
+
+} // namespace ui

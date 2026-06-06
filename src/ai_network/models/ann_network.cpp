@@ -10,10 +10,6 @@ namespace models {
 
 ann_network::ann_network() : optimizer(_SGD) {}
 
-void ann_network::add_layer(int in_size, int out_size, core::activate_type act) {
-    layers.emplace_back(in_size, out_size, act);
-}
-
 std::vector<float> ann_network::forward(const std::vector<float>& input, int batch_size) {
     if (layers.empty()) {
         return input;
@@ -22,8 +18,8 @@ std::vector<float> ann_network::forward(const std::vector<float>& input, int bat
     std::vector<float> current = input;
 
     for (size_t i = 0; i < layers.size(); ++i) {
-        layers[i].forward(current, batch_size);
-        current = layers[i].output;
+        layers[i]->forward(current, batch_size);
+        current = layers[i]->output;
     }
 
     return current;
@@ -37,10 +33,10 @@ void ann_network::backward(const std::vector<float>& loss_grad, int batch_size) 
     for (int i = static_cast<int>(layers.size()) - 1; i >= 0; --i) {
         if (i > 0) {
             std::vector<float> din;
-            layers[i].backward(current_grad, &din, batch_size, true);
+            layers[i]->backward(current_grad, &din, batch_size, true);
             current_grad = din;
         } else {
-            layers[i].backward(current_grad, nullptr, batch_size, true);
+            layers[i]->backward(current_grad, nullptr, batch_size, true);
         }
     }
 }
@@ -51,11 +47,11 @@ void ann_network::update_weights(float learning_rate, float momentum, float beta
     switch (optimizer) {
     case _SGD:
         for (auto& l : layers) {
-            for (size_t j = 0; j < l.weights.size(); ++j) {
-                l.weights[j] -= learning_rate * l.dw[j];
+            for (size_t j = 0; j < l->weights.size(); ++j) {
+                l->weights[j] -= learning_rate * l->dw[j];
             }
-            for (size_t j = 0; j < l.bias.size(); ++j) {
-                l.bias[j] -= learning_rate * l.db[j];
+            for (size_t j = 0; j < l->bias.size(); ++j) {
+                l->bias[j] -= learning_rate * l->db[j];
             }
         }
         break;
@@ -65,16 +61,16 @@ void ann_network::update_weights(float learning_rate, float momentum, float beta
             momentum_w.resize(layers.size());
             momentum_b.resize(layers.size());
             for (size_t i = 0; i < layers.size(); ++i) {
-                momentum_w[i].resize(layers[i].weights.size(), 0.0f);
-                momentum_b[i].resize(layers[i].bias.size(), 0.0f);
+                momentum_w[i].resize(layers[i]->weights.size(), 0.0f);
+                momentum_b[i].resize(layers[i]->bias.size(), 0.0f);
             }
         }
 
         for (size_t i = 0; i < layers.size(); ++i) {
-            auto& w = layers[i].weights;
-            auto& b = layers[i].bias;
-            auto& dw = layers[i].dw;
-            auto& db = layers[i].db;
+            auto& w = layers[i]->weights;
+            auto& b = layers[i]->bias;
+            auto& dw = layers[i]->dw;
+            auto& db = layers[i]->db;
             auto& mw = momentum_w[i];
             auto& mb = momentum_b[i];
 
@@ -94,10 +90,14 @@ void ann_network::update_weights(float learning_rate, float momentum, float beta
         if (adam_w.empty()) {
             adam_w.resize(layers.size());
             adam_b.resize(layers.size());
+            adam_v_w.resize(layers.size());
+            adam_v_b.resize(layers.size());
             adam_t.resize(layers.size(), 0);
             for (size_t i = 0; i < layers.size(); ++i) {
-                adam_w[i].resize(layers[i].weights.size(), 0.0f);
-                adam_b[i].resize(layers[i].bias.size(), 0.0f);
+                adam_w[i].resize(layers[i]->weights.size(), 0.0f);
+                adam_b[i].resize(layers[i]->bias.size(), 0.0f);
+                adam_v_w[i].resize(layers[i]->weights.size(), 0.0f);
+                adam_v_b[i].resize(layers[i]->bias.size(), 0.0f);
             }
         }
 
@@ -106,20 +106,24 @@ void ann_network::update_weights(float learning_rate, float momentum, float beta
             float lr_t = learning_rate * static_cast<float>(std::sqrt(1.0 - std::pow(static_cast<double>(beta2), adam_t[i])) /
                 (1.0 - std::pow(static_cast<double>(beta1), adam_t[i])));
 
-            auto& w = layers[i].weights;
-            auto& b = layers[i].bias;
-            auto& dw = layers[i].dw;
-            auto& db = layers[i].db;
+            auto& w = layers[i]->weights;
+            auto& b = layers[i]->bias;
+            auto& dw = layers[i]->dw;
+            auto& db = layers[i]->db;
             auto& mw = adam_w[i];
             auto& mb = adam_b[i];
+            auto& vw = adam_v_w[i];  // 二阶矩（权重）
+            auto& vb = adam_v_b[i];  // 二阶矩（偏置）
 
             for (size_t j = 0; j < w.size(); ++j) {
                 mw[j] = beta1 * mw[j] + (1.0f - beta1) * dw[j];
-                w[j] -= lr_t * mw[j] / (std::sqrt(mw[j] + epsilon));
+                vw[j] = beta2 * vw[j] + (1.0f - beta2) * dw[j] * dw[j];  // 修复：使用正确的二阶矩更新
+                w[j] -= lr_t * mw[j] / (std::sqrt(vw[j]) + epsilon);      // 修复：分母使用二阶矩 vw 而非一阶矩 mw
             }
             for (size_t j = 0; j < b.size(); ++j) {
                 mb[j] = beta1 * mb[j] + (1.0f - beta1) * db[j];
-                b[j] -= lr_t * mb[j] / (std::sqrt(mb[j] + epsilon));
+                vb[j] = beta2 * vb[j] + (1.0f - beta2) * db[j] * db[j];  // 修复：使用正确的二阶矩更新
+                b[j] -= lr_t * mb[j] / (std::sqrt(vb[j]) + epsilon);      // 修复：分母使用二阶矩 vb 而非一阶矩 mb
             }
         }
         break;
@@ -129,6 +133,29 @@ void ann_network::update_weights(float learning_rate, float momentum, float beta
 
 void ann_network::set_optimizer(optimizer_type opt) {
     optimizer = opt;
+}
+
+// 设置core优化器对象
+void ann_network::set_optimizer(std::unique_ptr<core::optimizer_base> opt) {
+    core_optimizer_ = std::move(opt);
+}
+
+// 使用core优化器系统更新权重
+void ann_network::update_weights_core(float learning_rate) {
+    if (!core_optimizer_) {
+        // 如果未设置core优化器，回退到旧式更新
+        update_weights(learning_rate);
+        return;
+    }
+
+    for (auto& l : layers) {
+        core::param_group group;
+        group.params = &l->weights;
+        group.grads = &l->dw;
+        group.lr = learning_rate;
+        core_optimizer_->update(group);
+        core_optimizer_->step();
+    }
 }
 
 void ann_network::init_weights(std::function<float(int, int)> initializer) {
@@ -143,11 +170,11 @@ void ann_network::init_weights(std::function<float(int, int)> initializer) {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
 
     for (auto& l : layers) {
-        float scale = initializer(l.in_size, l.out_size);
-        for (auto& w : l.weights) {
+        float scale = initializer(l->in_size, l->out_size);
+        for (auto& w : l->weights) {
             w = dist(gen) * scale;
         }
-        for (auto& b : l.bias) {
+        for (auto& b : l->bias) {
             b = 0.0f;
         }
     }
@@ -156,7 +183,7 @@ void ann_network::init_weights(std::function<float(int, int)> initializer) {
 int ann_network::get_total_params() const {
     int total = 0;
     for (const auto& l : layers) {
-        total += l.in_size * l.out_size + l.out_size;
+        total += l->in_size * l->out_size + l->out_size;
     }
     return total;
 }
@@ -165,9 +192,9 @@ void ann_network::print_structure() const {
     print(MES::_inf, "<AI_NET_ANN> 网络结构:");
     for (size_t i = 0; i < layers.size(); ++i) {
         print(MES::_inf, "  Layer " + std::to_string(i) + ": " +
-            std::to_string(layers[i].in_size) + " -> " +
-            std::to_string(layers[i].out_size) + ", 激活函数: " +
-            std::to_string(static_cast<int>(layers[i].act_type)));
+            std::to_string(layers[i]->in_size) + " -> " +
+            std::to_string(layers[i]->out_size) + ", 激活函数: " +
+            std::to_string(static_cast<int>(layers[i]->act_type)));
     }
     print(MES::_inf, "  总参数数量: " + std::to_string(get_total_params()));
 }
@@ -217,7 +244,7 @@ bool ann_network::save_model(const std::string& filename) const {
         j["metadata"]["optimizer"] = static_cast<int>(optimizer);
 
         for (size_t i = 0; i < layers.size(); ++i) {
-            nlohmann::json layer_json = nlohmann::json::parse(layers[i].to_json());
+            nlohmann::json layer_json = nlohmann::json::parse(layers[i]->to_json());
             j["layers"].push_back(layer_json);
         }
 
@@ -295,6 +322,8 @@ bool ann_network::load_model(const std::string& filename) {
         momentum_b.clear();
         adam_w.clear();
         adam_b.clear();
+        adam_v_w.clear();
+        adam_v_b.clear();
         adam_t.clear();
 
         layers.clear();
@@ -304,10 +333,10 @@ bool ann_network::load_model(const std::string& filename) {
             int out_size = layer_json["out_size"];
             core::activate_type act_type = static_cast<core::activate_type>(layer_json["act_type"]);
 
-            layers::layer new_layer(in_size, out_size, act_type);
-            new_layer.from_json(layer_json.dump());
+            auto new_layer = std::make_unique<layers::layer>(in_size, out_size, act_type);
+            new_layer->from_json(layer_json.dump());
 
-            layers.push_back(new_layer);
+            layers.push_back(std::move(new_layer));
         }
 
         print(MES::_inf, "<AI_NET_ANN> 模型已从 " + load_path + " 加载");

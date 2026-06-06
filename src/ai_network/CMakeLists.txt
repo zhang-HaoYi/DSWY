@@ -12,6 +12,8 @@ add_library(mylib_ai_network STATIC
     core/optimizer.cpp
     layers/layer.cpp
     layers/dense_layer.cpp
+    layers/conv_layer.cpp      # 卷积层（从header-only拆分）
+    layers/norm_layer.cpp      # 归一化层（从header-only拆分）
     models/ann_network.cpp
 )
 

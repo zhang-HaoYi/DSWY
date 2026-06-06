@@ -27,10 +27,12 @@ void layer::forward(const std::vector<float>& batch_input, int batch_size) {
     // 保存输入供反向传播使用
     input = batch_input;
     output.resize(batch_size * out_size);
+    pre_activation.resize(batch_size * out_size);
 
     // 对于每个样本
     for (int b = 0; b < batch_size; ++b) {
         const float* x = &batch_input[b * in_size];
+        float* pre = &pre_activation[b * out_size];
         float* y = &output[b * out_size];
 
         // 计算线性部分 y = x * W + b
@@ -39,6 +41,7 @@ void layer::forward(const std::vector<float>& batch_input, int batch_size) {
             for (int i = 0; i < in_size; ++i) {
                 sum += x[i] * weights[i * out_size + j];
             }
+            pre[j] = sum;
             y[j] = sum;
         }
 
