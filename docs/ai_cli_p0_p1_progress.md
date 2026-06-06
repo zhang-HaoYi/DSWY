@@ -59,3 +59,4 @@
 - 遵循设计原则：日志委托给 message 模块，ai_cli 不维护日志系统
 - 模型优先级：YOLO 推理优先使用 AI 模块，回退到 CV 模块
 - 阻断点记录：见 docs/ai_cli_blocking_阻断性问题.md
+- **P2/P3 进度**：见 docs/ai_cli_p2_p3_progress.md

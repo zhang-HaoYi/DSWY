@@ -15,6 +15,11 @@
 #include "yolov8_mode.h"
 #include "chat_mode.h"
 #include "commands/test_cmd.h"
+#include "commands/train_cmd.h"
+#include "commands/infer_cmd.h"
+#include "commands/model_cmd.h"
+#include "commands/image_cmd.h"
+#include "commands/camera_cmd.h"
 
 #include <iostream>
 #include <string>
@@ -31,10 +36,14 @@ void print_help(const char* program_name) {
     ::print(MES::_inf, "子命令:");
     ::print(MES::_inf, "  test        运行测试（bench/gpu/yolov8/all）");
     ::print(MES::_inf, "  bench       性能基准测试（前向/反向传播吞吐量）");
-    ::print(MES::_inf, "  train       神经网络训练演示（XOR/螺旋等数据集）");
+    ::print(MES::_inf, "  train       神经网络训练（原生/YOLOv8/配置文件）");
     ::print(MES::_inf, "  gpu         GPU 后端测试（缓冲区/矩阵乘法/激活函数）");
     ::print(MES::_inf, "  yolov8      YOLOv8 兼容层测试（算子评估/层测试/NMS）");
     ::print(MES::_inf, "  chat        LLM 客户端对话（流式/非流式）");
+    ::print(MES::_inf, "  infer       模型推理（原生网络/YOLOv8）");
+    ::print(MES::_inf, "  model       模型管理（list/info/export/convert）");
+    ::print(MES::_inf, "  image       图像处理（upscale/interpolate）");
+    ::print(MES::_inf, "  camera      相机操作（list/capture/stream）");
     ::print(MES::_inf, "");
     ::print(MES::_inf, "全局选项:");
     ::print(MES::_inf, "  --help              显示帮助信息");
@@ -48,9 +57,14 @@ void print_help(const char* program_name) {
     ::print(MES::_inf, std::string("  ") + program_name + " test all");
     ::print(MES::_inf, std::string("  ") + program_name + " bench --layers 784,256,10 --iterations 1000");
     ::print(MES::_inf, std::string("  ") + program_name + " train --dataset xor --epochs 1000 --lr 0.01");
+    ::print(MES::_inf, std::string("  ") + program_name + " train --type yolov8 --data ./coco.yaml --epochs 100");
     ::print(MES::_inf, std::string("  ") + program_name + " gpu --backend opengl --test all");
     ::print(MES::_inf, std::string("  ") + program_name + " yolov8 --test-layers --test-nms");
     ::print(MES::_inf, std::string("  ") + program_name + " chat --backend ollama --model llama3 --stream");
+    ::print(MES::_inf, std::string("  ") + program_name + " infer --type yolov8 --input ./image.jpg");
+    ::print(MES::_inf, std::string("  ") + program_name + " model list");
+    ::print(MES::_inf, std::string("  ") + program_name + " image upscale --input ./img.jpg --output ./out.jpg --scale 2.0");
+    ::print(MES::_inf, std::string("  ") + program_name + " camera capture --device 0 --output ./capture.jpg");
     ::print(MES::_inf, "");
 }
 
@@ -104,6 +118,35 @@ void print_command_help(const std::string& cmd) {
         ::print(MES::_inf, "  --system <prompt>     系统提示词");
         ::print(MES::_inf, "  --temperature <f>     温度 (默认: 0.7)");
         ::print(MES::_inf, "  --max-tokens <n>      最大token数 (默认: 2048)");
+    } else if (cmd == "infer") {
+        ::print(MES::_inf, "用法: ai_cli infer [options]");
+        ::print(MES::_inf, "推理选项:");
+        ::print(MES::_inf, "  --type <name>         推理类型: native, yolov8 (默认: yolov8)");
+        ::print(MES::_inf, "  --model <path>        模型路径");
+        ::print(MES::_inf, "  --input <path>        输入路径");
+        ::print(MES::_inf, "  --output <path>       输出路径");
+        ::print(MES::_inf, "  --conf-threshold <f>  置信度阈值 (默认: 0.5)");
+        ::print(MES::_inf, "  --backend <name>      推理后端: auto, onnx");
+        ::print(MES::_inf, "  --batch               批量模式");
+    } else if (cmd == "model") {
+        ::print(MES::_inf, "用法: ai_cli model <sub-command> [options]");
+        ::print(MES::_inf, "模型管理:");
+        ::print(MES::_inf, "  list                  列出模型");
+        ::print(MES::_inf, "  info <path>           查看模型信息");
+        ::print(MES::_inf, "  export <path> --format <fmt>  导出模型");
+        ::print(MES::_inf, "  convert <src> <dst>   格式转换");
+        ::print(MES::_inf, "  rm <path>             删除模型");
+    } else if (cmd == "image") {
+        ::print(MES::_inf, "用法: ai_cli image <sub-command> [options]");
+        ::print(MES::_inf, "图像处理:");
+        ::print(MES::_inf, "  upscale --input <path> --output <path> [--scale 2.0]  图像放大");
+        ::print(MES::_inf, "  interpolate --input <f1> <f2> --output <dir> [--factor 2]  帧插值");
+    } else if (cmd == "camera") {
+        ::print(MES::_inf, "用法: ai_cli camera <sub-command> [options]");
+        ::print(MES::_inf, "相机操作:");
+        ::print(MES::_inf, "  list                  列出相机设备");
+        ::print(MES::_inf, "  capture --device 0 --output ./img.jpg  采集图像");
+        ::print(MES::_inf, "  stream --device 0 --model yolov8n [--show]  实时推理流");
     }
 }
 
@@ -131,7 +174,8 @@ int main(int argc, char* argv[]) {
         command = argv[2];
         // 检查子命令帮助
         if (command == "test" || command == "bench" || command == "train" || command == "gpu" ||
-            command == "yolov8" || command == "chat") {
+            command == "yolov8" || command == "chat" ||
+            command == "infer" || command == "model" || command == "image" || command == "camera") {
             // 检查 --help
             for (int i = 3; i < argc; ++i) {
                 if (std::string(argv[i]) == "--help") {
@@ -152,7 +196,8 @@ int main(int argc, char* argv[]) {
 
     // 子命令帮助检查
     if (command == "test" || command == "bench" || command == "train" || command == "gpu" ||
-        command == "yolov8" || command == "chat") {
+        command == "yolov8" || command == "chat" ||
+        command == "infer" || command == "model" || command == "image" || command == "camera") {
         for (int i = 2; i < argc; ++i) {
             if (std::string(argv[i]) == "--help") {
                 print_command_help(command);
@@ -167,9 +212,9 @@ int main(int argc, char* argv[]) {
         if (quiet) args.verbose = false;
         return run_bench(args);
     } else if (command == "train") {
-        auto args = parse_train_args(argv_to_vector(argc, argv, 2));
+        auto args = parse_train_args_v2(argv_to_vector(argc, argv, 2));
         if (quiet) args.verbose = false;
-        return run_train(args);
+        return run_train_v2(args);
     } else if (command == "gpu") {
         auto args = parse_gpu_args(argv_to_vector(argc, argv, 2));
         if (quiet) args.verbose = false;
@@ -184,6 +229,18 @@ int main(int argc, char* argv[]) {
     } else if (command == "test") {
         auto args = parse_test_args(argc, argv, 2);
         return run_test(args);
+    } else if (command == "infer") {
+        auto args = parse_infer_args(argv_to_vector(argc, argv, 2));
+        return run_infer(args);
+    } else if (command == "model") {
+        auto args = parse_model_args(argv_to_vector(argc, argv, 2));
+        return run_model(args);
+    } else if (command == "image") {
+        auto args = parse_image_args(argv_to_vector(argc, argv, 2));
+        return run_image(args);
+    } else if (command == "camera") {
+        auto args = parse_camera_args(argv_to_vector(argc, argv, 2));
+        return run_camera(args);
     } else {
         print_error("未知子命令: " + command);
         ::print(MES::_inf, std::string("运行 '") + argv[0] + " --help' 查看帮助信息。");

@@ -1,5 +1,15 @@
 # 示例程序构建配置
 
+# 查找所有可能需要的包（提前查找，供后续条件判断使用）
+find_package(nlohmann_json QUIET)
+find_package(httplib QUIET)
+find_package(OpenCV QUIET)
+find_package(OpenGL QUIET)
+find_package(glfw3 QUIET)
+find_package(SDL2 QUIET)
+find_package(SDL2_image QUIET)
+find_package(SDL2_ttf QUIET)
+
 # 测试消息模块
 add_executable(example_message test_message.cpp)
 target_link_libraries(example_message PRIVATE mylib_message)
@@ -37,8 +47,6 @@ add_executable(example_python test_python.cpp)
 target_link_libraries(example_python PRIVATE mylib_python)
 
 # 测试 aria2 模块（仅当依赖可用时编译）
-find_package(nlohmann_json QUIET)
-find_package(httplib QUIET)
 
 if(nlohmann_json_FOUND AND httplib_FOUND)
     add_executable(example_aria2 test_aria2.cpp)
@@ -62,8 +70,24 @@ if(WIN32)
     target_compile_definitions(ai_cli PRIVATE WIN32_LEAN_AND_MEAN)
 endif()
 
+# 启用 GPU 后端（如果依赖可用）
+if(OpenGL_FOUND AND glfw3_FOUND)
+    target_link_libraries(ai_cli PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ai_network_gpu>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    )
+    target_compile_definitions(ai_cli PRIVATE AI_GPU_ENABLED USE_GLFW)
+    if(WIN32)
+        target_link_libraries(ai_cli PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>)
+    endif()
+endif()
+
 # 最简 network.h 编译测试
 add_executable(test_net_minimal test_network_minimal.cpp)
+
+# 训练调试测试
+add_executable(test_train_debug test_train_debug.cpp)
+target_link_libraries(test_train_debug PRIVATE mylib_ai_network mylib_message)
 target_link_libraries(test_net_minimal PRIVATE mylib_ai_network mylib_message)
 if(nlohmann_json_FOUND)
     target_compile_definitions(ai_cli PRIVATE AI_NETWORK_ENABLED)
@@ -73,9 +97,6 @@ if(httplib_FOUND)
 endif()
 
 # 测试 CV_frame 模块
-find_package(OpenCV QUIET)
-find_package(OpenGL QUIET)
-find_package(glfw3 QUIET)
 
 if(OpenCV_FOUND)
     add_executable(example_CV_frame test_CV_frame.cpp)
@@ -133,9 +154,6 @@ add_executable(example_editor test_editor.cpp)
 target_link_libraries(example_editor PRIVATE mylib_UI mylib_message)
 
 # 测试 VSCode 风格文本编辑器窗口（完整窗口示例，支持多后端）
-find_package(SDL2 QUIET)
-find_package(SDL2_image QUIET)
-find_package(SDL2_ttf QUIET)
 
 message(STATUS "SDL2_FOUND=${SDL2_FOUND}, SDL2_image_FOUND=${SDL2_image_FOUND}, SDL2_ttf_FOUND=${SDL2_ttf_FOUND}")
 
@@ -164,7 +182,6 @@ else()
 endif()
 
 # 测试 UI SDL2 后端
-find_package(SDL2 QUIET)
 
 if(SDL2_FOUND)
     add_executable(example_ui_sdl2 test_ui_sdl2.cpp)
