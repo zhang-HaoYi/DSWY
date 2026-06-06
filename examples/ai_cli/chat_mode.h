@@ -65,10 +65,7 @@ inline void chat_non_streaming(AI::llm::llm_client* client,
         }
 
         // 输出回复
-        set_style(term_style::ST_CYAN);
-        std::cout << response.content;
-        reset_style();
-        std::cout << std::endl;
+        std::cout << ansi::cyan << response.content << ansi::reset << std::endl;
 
         // 显示Token用量
         if (response.total_tokens > 0) {
@@ -90,7 +87,7 @@ inline void chat_streaming(AI::llm::llm_client* client,
         std::string full_content;
         bool has_output = false;
 
-        set_style(term_style::ST_CYAN);
+        std::cout << ansi::cyan;
 
         client->chat_stream(messages,
             [&full_content, &has_output](const AI::llm::llm_stream_chunk& chunk) -> bool {
@@ -107,10 +104,7 @@ inline void chat_streaming(AI::llm::llm_client* client,
 
                 // 输出推理内容（如果支持）
                 if (!chunk.delta_reasoning_content.empty()) {
-                    set_style(term_style::ST_DIM);
-                    std::cout << chunk.delta_reasoning_content;
-                    reset_style();
-                    set_style(term_style::ST_CYAN);
+                    std::cout << ansi::dim << chunk.delta_reasoning_content << ansi::cyan;
                 }
 
                 return true;
@@ -118,14 +112,13 @@ inline void chat_streaming(AI::llm::llm_client* client,
             options
         );
 
-        reset_style();
-        std::cout << std::endl;
+        std::cout << ansi::reset << std::endl;
 
         if (!has_output) {
             print_warn("未收到回复内容");
         }
     } catch (const std::exception& e) {
-        reset_style();
+        std::cout << ansi::reset;
         print_error("流式请求失败: " + std::string(e.what()));
     }
 }
@@ -135,18 +128,15 @@ inline void print_message(const AI::llm::llm_message& msg) {
     std::string role_str = AI::llm::to_string(msg.role);
 
     if (role_str == "user") {
-        set_style(term_style::ST_GREEN);
-        std::cout << "\n[用户] ";
+        std::cout << ansi::green << "\n[用户] ";
     } else if (role_str == "assistant") {
-        set_style(term_style::ST_CYAN);
-        std::cout << "\n[助手] ";
+        std::cout << ansi::cyan << "\n[助手] ";
     } else if (role_str == "system") {
-        set_style(term_style::ST_YELLOW);
-        std::cout << "\n[系统] ";
+        std::cout << ansi::yellow << "\n[系统] ";
     } else {
         std::cout << "\n[" << role_str << "] ";
     }
-    reset_style();
+    std::cout << ansi::reset;
     std::cout << msg.content << std::endl;
 }
 
@@ -227,9 +217,7 @@ inline int run_chat(chat_args args) {
 
     while (true) {
         // 显示提示符
-        set_style(term_style::ST_GREEN);
-        std::cout << "\n> " << std::flush;
-        reset_style();
+        std::cout << ansi::green << "\n> " << ansi::reset << std::flush;
 
         // 读取用户输入
         if (!std::getline(std::cin, user_input)) {

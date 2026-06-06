@@ -45,6 +45,48 @@ struct gpu_device_info {
     bool is_initialized = false;
 };
 
+// ========== P1 扩展：后端选择工具函数 ==========
+
+// 获取当前平台的后端优先级列表
+inline std::vector<gpu_backend_type> get_platform_priority() {
+#if defined(_WIN32) || defined(_WIN64)
+    return {gpu_backend_type::directx12, gpu_backend_type::opengl};
+#elif defined(__APPLE__)
+    return {gpu_backend_type::metal, gpu_backend_type::opengl};
+#else
+    return {gpu_backend_type::vulkan, gpu_backend_type::opengl};
+#endif
+}
+
+// 检查指定后端类型是否可用
+inline bool is_backend_available(gpu_backend_type type) {
+    switch (type) {
+        case gpu_backend_type::directx12:
+#if defined(_WIN32) || defined(_WIN64)
+            return true;  // Windows 始终可用
+#else
+            return false;
+#endif
+        case gpu_backend_type::opengl:
+            return true;  // 兼容性最广，始终可用
+        case gpu_backend_type::vulkan:
+        case gpu_backend_type::metal:
+        default:
+            return false;  // 需要额外运行时检测
+    }
+}
+
+// 选择当前平台最佳的可用后端
+inline gpu_backend_type select_best_backend() {
+    auto priority = get_platform_priority();
+    for (auto backend : priority) {
+        if (is_backend_available(backend)) {
+            return backend;
+        }
+    }
+    return gpu_backend_type::none;
+}
+
 // GPU 缓冲区
 class gpu_buffer {
 public:

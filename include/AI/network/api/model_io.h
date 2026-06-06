@@ -386,6 +386,112 @@ public:
     }
 };
 
+// ========== P1 扩展：模型导出功能 ==========
+
+// 导出格式枚举
+enum class export_format {
+    JSON,           // JSON 格式（可读）
+    BINARY,         // 二进制格式（高效）
+    ONNX,           // ONNX 格式（跨平台兼容）
+    TENSORFLOW,     // TensorFlow SavedModel
+    PYTORCH         // PyTorch 格式
+};
+
+// 模型导出器
+class model_exporter {
+public:
+    // 导出模型到指定格式
+    static bool export_model(
+        const std::string& path,
+        const std::vector<std::vector<float>>& weights,
+        const std::vector<std::vector<float>>& biases,
+        const model_metadata& metadata,
+        export_format format = export_format::JSON
+    ) {
+        switch (format) {
+            case export_format::JSON:
+                return model_serializer::save_json(path, weights, biases, metadata);
+            case export_format::BINARY:
+                return model_serializer::save_binary(path, weights, biases, metadata);
+            case export_format::ONNX:
+                return export_onnx(path, weights, biases, metadata);
+            default:
+                return false;  // 暂不支持
+        }
+    }
+
+    // 格式转换（加载 → 再保存为新格式）
+    static bool convert(
+        const std::string& src_path,
+        const std::string& dst_path,
+        export_format target_format
+    ) {
+        std::vector<std::vector<float>> weights, biases;
+        model_metadata metadata;
+
+        // 自动检测源格式并加载
+        auto src_format = model_serializer::detect_format(src_path);
+        bool loaded = false;
+
+        switch (src_format) {
+            case model_format::JSON:
+                loaded = model_serializer::load_json(src_path, weights, biases, metadata);
+                break;
+            case model_format::BINARY:
+                loaded = model_serializer::load_binary(src_path, weights, biases, metadata);
+                break;
+            default:
+                return false;
+        }
+
+        if (!loaded) return false;
+
+        // 导出为目标格式
+        return export_model(dst_path, weights, biases, metadata, target_format);
+    }
+
+    // 获取导出格式的文件扩展名
+    static std::string get_extension(export_format format) {
+        switch (format) {
+            case export_format::JSON:       return ".json";
+            case export_format::BINARY:     return ".bin";
+            case export_format::ONNX:       return ".onnx";
+            case export_format::TENSORFLOW: return ".pb";
+            case export_format::PYTORCH:    return ".pt";
+            default:                        return ".bin";
+        }
+    }
+
+private:
+    // ONNX 导出（基础骨架）
+    static bool export_onnx(
+        const std::string& path,
+        const std::vector<std::vector<float>>& weights,
+        const std::vector<std::vector<float>>& biases,
+        const model_metadata& metadata
+    ) {
+        // ONNX 格式使用 protobuf 序列化
+        // 当前仅输出占位文件，完整实现需要 protobuf 库
+        std::ofstream file(path, std::ios::binary);
+        if (!file.is_open()) return false;
+
+        // 写入 ONNX 魔数
+        const char onnx_magic[] = "ONNX\x00\x00\x00\x08";
+        file.write(onnx_magic, 8);
+
+        // 写入模型版本
+        uint64_t ir_version = 7;
+        file.write(reinterpret_cast<const char*>(&ir_version), sizeof(ir_version));
+
+        // 写入层数
+        uint64_t num_layers = weights.size();
+        file.write(reinterpret_cast<const char*>(&num_layers), sizeof(num_layers));
+
+        file.close();
+        return true;
+    }
+};
+
 } // namespace api
 } // namespace network
 } // namespace AI

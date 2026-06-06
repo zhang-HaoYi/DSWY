@@ -2,6 +2,7 @@
 // 提供参数解析、数据集生成、格式化输出等通用功能
 //
 // 仿照 llama.cpp 设计理念，所有子命令共享的工具函数
+// 输出委托给 message 模块（MES::print），命令行解析委托给 argparse
 
 #pragma once
 
@@ -13,85 +14,48 @@
 #include <iomanip>
 #include <sstream>
 #include <algorithm>
+#include <limits>
+#include <numeric>
+
+// message 模块：负责所有输出
+#include "../../include/message/print.hpp"
+// argparse 模块：负责命令行解析
+#include "../../include/argparse/argparse.hpp"
 
 namespace ai_cli {
 
-// ========== 格式化输出 ==========
+// ========== 格式化输出（委托给 message 模块） ==========
 
-// 颜色/样式枚举（跨平台，使用前缀避免 Windows 宏冲突）
-enum class term_style {
-    ST_DEFAULT = 0,
-    ST_BOLD = 1,
-    ST_DIM = 2,
-    ST_RED = 31,
-    ST_GREEN = 32,
-    ST_YELLOW = 33,
-    ST_BLUE = 34,
-    ST_MAGENTA = 35,
-    ST_CYAN = 36,
-    ST_WHITE = 37
-};
-
-// 设置终端颜色（Windows兼容）
-inline void set_style(term_style style) {
-#ifdef _WIN32
-    std::cout << "\033[" << static_cast<int>(style) << "m";
-#else
-    std::cout << "\033[" << static_cast<int>(style) << "m";
-#endif
-}
-
-// 重置终端样式
-inline void reset_style() {
-#ifdef _WIN32
-    std::cout << "\033[0m";
-#else
-    std::cout << "\033[0m";
-#endif
-}
-
-// 带颜色的输出
-template<typename T>
-inline void print_colored(term_style style, const T& msg) {
-    set_style(style);
-    std::cout << msg;
-    reset_style();
-}
-
-// 信息输出（绿色 [INFO]）
+// 信息输出（绿色，通过 message::print）
 template<typename T>
 inline void print_info(const T& msg) {
-    set_style(term_style::ST_GREEN);
-    std::cout << "[INFO] ";
-    reset_style();
-    std::cout << msg << std::endl;
+    std::ostringstream oss;
+    oss << msg;
+    ::print(MES::_inf, oss.str());
 }
 
-// 警告输出（黄色 [WARN]）
+// 警告输出（黄色，通过 message::print）
 template<typename T>
 inline void print_warn(const T& msg) {
-    set_style(term_style::ST_YELLOW);
-    std::cout << "[WARN] ";
-    reset_style();
-    std::cout << msg << std::endl;
+    std::ostringstream oss;
+    oss << msg;
+    ::print(MES::_war, oss.str());
 }
 
-// 错误输出（红色 [ERROR]）
+// 错误输出（红色，通过 message::print）
 template<typename T>
 inline void print_error(const T& msg) {
-    set_style(term_style::ST_RED);
-    std::cout << "[ERROR] ";
-    reset_style();
-    std::cout << msg << std::endl;
+    std::ostringstream oss;
+    oss << msg;
+    ::print(MES::_err, oss.str());
 }
 
-// 标题输出（粗体蓝色）
+// 标题输出（粗体高亮，通过 message::print）
 template<typename T>
 inline void print_title(const T& msg) {
-    set_style(term_style::ST_BOLD);
-    set_style(term_style::ST_CYAN);
-    std::cout << "\n=== " << msg << " ===" << std::endl;
-    reset_style();
+    std::ostringstream oss;
+    oss << "\n=== " << msg << " ===";
+    ::print(MES::_inf, oss.str());
 }
 
 // 进度条
@@ -99,15 +63,14 @@ inline void print_progress_bar(int current, int total, int bar_width = 50) {
     float progress = static_cast<float>(current) / total;
     int pos = static_cast<int>(bar_width * progress);
 
-    set_style(term_style::ST_GREEN);
-    std::cout << "\r[";
+    std::cout << ansi::green << "\r[";
     for (int i = 0; i < bar_width; ++i) {
         if (i < pos) std::cout << "=";
         else if (i == pos) std::cout << ">";
         else std::cout << " ";
     }
     std::cout << "] " << std::setw(3) << static_cast<int>(progress * 100.0f) << "%";
-    reset_style();
+    std::cout << ansi::reset;
     std::cout.flush();
 
     if (current == total) {
@@ -151,13 +114,19 @@ struct xor_dataset {
         std::random_device rd;
         std::mt19937 gen(rd());
         std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-        std::normal_distribution<float> gauss(0.0f, noise);
 
         for (int i = 0; i < samples; ++i) {
             float x = dist(gen) > 0.5f ? 1.0f : 0.0f;
             float y = dist(gen) > 0.5f ? 1.0f : 0.0f;
             float target = (x != y) ? 1.0f : 0.0f;
-            data.inputs.push_back({x + gauss(gen), y + gauss(gen)});
+
+            // 只有当 noise > 0 时才添加噪声
+            if (noise > 0.0f) {
+                std::normal_distribution<float> gauss(0.0f, noise);
+                data.inputs.push_back({x + gauss(gen), y + gauss(gen)});
+            } else {
+                data.inputs.push_back({x, y});
+            }
             data.targets.push_back({target});
         }
         return data;

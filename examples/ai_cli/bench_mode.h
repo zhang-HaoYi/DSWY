@@ -123,8 +123,12 @@ inline int run_bench(const bench_args& args) {
 
     auto forward_stats = perf_stats::compute(forward_times);
     print_perf_stats("前向传播 (" + std::to_string(args.batch_size) + " 样本/批)", forward_stats);
-    std::cout << "  吞吐量: " << std::fixed << std::setprecision(2)
-              << (args.batch_size * 1000.0 / forward_stats.avg) << " 样本/秒" << std::endl;
+    {
+        std::ostringstream oss;
+        oss << "  吞吐量: " << std::fixed << std::setprecision(2)
+            << (args.batch_size * 1000.0 / forward_stats.avg) << " 样本/秒";
+        ::print(MES::_log, oss.str());
+    }
 
     // ========== 训练（前向+反向）基准 ==========
     print_title("训练基准（前向+反向传播）");
@@ -143,8 +147,12 @@ inline int run_bench(const bench_args& args) {
         train_times.push_back(ms);
 
         if (args.verbose) {
-            std::cout << "  迭代 " << (i + 1) << "/" << args.iterations
-                      << " - loss: " << result.final_loss << std::endl;
+            {
+                std::ostringstream oss;
+                oss << "  迭代 " << (i + 1) << "/" << args.iterations
+                    << " - loss: " << result.final_loss;
+                ::print(MES::_log, oss.str());
+            }
         }
     }
 
@@ -153,8 +161,8 @@ inline int run_bench(const bench_args& args) {
 
     // ========== 总参数统计 ==========
     print_title("模型统计");
-    std::cout << "  总参数: " << model.get_parameter_count() << std::endl;
-    std::cout << "  估算内存: " << format_memory(model.get_parameter_count() * sizeof(float) * 2) << " (权重+梯度)" << std::endl;
+    ::print(MES::_log, "  总参数: " + std::to_string(model.get_parameter_count()));
+    ::print(MES::_log, "  估算内存: " + format_memory(model.get_parameter_count() * sizeof(float) * 2) + " (权重+梯度)");
 
     print_info("基准测试完成！");
     return 0;

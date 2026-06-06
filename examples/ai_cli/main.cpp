@@ -14,6 +14,7 @@
 #include "gpu_mode.h"
 #include "yolov8_mode.h"
 #include "chat_mode.h"
+#include "commands/test_cmd.h"
 
 #include <iostream>
 #include <string>
@@ -27,11 +28,9 @@ void print_help(const char* program_name) {
     std::cout << "用法: " << program_name << " <command> [options]\n";
     std::cout << std::endl;
 
-    set_style(term_style::ST_BOLD);
-    std::cout << "子命令:";
-    reset_style();
-    std::cout << std::endl;
+    std::cout << ansi::bold << "子命令:" << ansi::reset << std::endl;
 
+    std::cout << "  test        运行测试（bench/gpu/yolov8/all）" << std::endl;
     std::cout << "  bench       性能基准测试（前向/反向传播吞吐量）" << std::endl;
     std::cout << "  train       神经网络训练演示（XOR/螺旋等数据集）" << std::endl;
     std::cout << "  gpu         GPU 后端测试（缓冲区/矩阵乘法/激活函数）" << std::endl;
@@ -39,31 +38,26 @@ void print_help(const char* program_name) {
     std::cout << "  chat        LLM 客户端对话（流式/非流式）" << std::endl;
     std::cout << std::endl;
 
-    set_style(term_style::ST_BOLD);
-    std::cout << "全局选项:";
-    reset_style();
-    std::cout << std::endl;
+    std::cout << ansi::bold << "全局选项:" << ansi::reset << std::endl;
 
     std::cout << "  --help              显示帮助信息" << std::endl;
     std::cout << "  --verbose           详细输出" << std::endl;
     std::cout << "  --quiet             最小输出" << std::endl;
     std::cout << std::endl;
 
-    set_style(term_style::ST_BOLD);
-    std::cout << "运行 '" << program_name << " <command> --help' 查看命令特定帮助。";
-    reset_style();
-    std::cout << std::endl;
+    std::cout << ansi::bold << "运行 '" << program_name << " <command> --help' 查看命令特定帮助。";
+    std::cout << ansi::reset << std::endl;
 
     std::cout << std::endl;
-    set_style(term_style::ST_DIM);
-    std::cout << "示例:" << std::endl;
+    std::cout << ansi::dim << "示例:" << ansi::reset << std::endl;
+    std::cout << "  " << program_name << " test bench --layers 784,256,10 --iterations 1000" << std::endl;
+    std::cout << "  " << program_name << " test all" << std::endl;
     std::cout << "  " << program_name << " bench --layers 784,256,10 --iterations 1000" << std::endl;
     std::cout << "  " << program_name << " train --dataset xor --epochs 1000 --lr 0.01" << std::endl;
     std::cout << "  " << program_name << " gpu --backend opengl --test all" << std::endl;
     std::cout << "  " << program_name << " yolov8 --test-layers --test-nms" << std::endl;
     std::cout << "  " << program_name << " chat --backend ollama --model llama3 --stream" << std::endl;
-    reset_style();
-    std::cout << std::endl;
+    std::cout << ansi::reset << std::endl;
 }
 
 // 打印子命令帮助
@@ -140,7 +134,7 @@ int main(int argc, char* argv[]) {
         }
         command = argv[2];
         // 检查子命令帮助
-        if (command == "bench" || command == "train" || command == "gpu" ||
+        if (command == "test" || command == "bench" || command == "train" || command == "gpu" ||
             command == "yolov8" || command == "chat") {
             // 检查 --help
             for (int i = 3; i < argc; ++i) {
@@ -161,7 +155,7 @@ int main(int argc, char* argv[]) {
     }
 
     // 子命令帮助检查
-    if (command == "bench" || command == "train" || command == "gpu" ||
+    if (command == "test" || command == "bench" || command == "train" || command == "gpu" ||
         command == "yolov8" || command == "chat") {
         for (int i = 2; i < argc; ++i) {
             if (std::string(argv[i]) == "--help") {

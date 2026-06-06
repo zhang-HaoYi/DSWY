@@ -19,6 +19,8 @@
 #include <mutex>
 #include <queue>
 #include <condition_variable>
+#include <fstream>
+#include <sstream>
 
 namespace AI {
 namespace network {
@@ -399,6 +401,168 @@ inline void shuffle_data(
 }
 
 } // namespace dataset_utils
+
+// ========== P1 扩展：数据集格式枚举与统一加载器 ==========
+
+// 数据集格式枚举
+enum class dataset_format {
+    CSV,        // CSV 文件
+    YOLO,       // YOLO 格式（图像 + 标注）
+    COCO,       // COCO JSON 格式
+    MNIST,      // MNIST 二进制格式
+    MEMORY      // 内存生成（xor/spiral/sin/circle）
+};
+
+// 数据集配置
+struct dataset_config {
+    std::string path;
+    dataset_format format = dataset_format::MEMORY;
+    std::string dataset_type = "xor";    // xor, spiral, sin, circle（MEMORY 时有效）
+    bool shuffle = true;
+    float val_ratio = 0.0f;              // 验证集比例，0 表示不划分
+    std::vector<int> target_classes;     // 目标类别（YOLO/COCO 时有效）
+    std::string annotation_file;         // 标注文件路径（COCO 时有效）
+    std::string image_dir;               // 图像目录（YOLO/COCO 时有效）
+    int batch_size = 32;
+    unsigned int seed = 42;
+};
+
+// 图像数据集（用于 CNN/YOLO）
+struct image_dataset {
+    std::vector<std::string> image_paths;
+    std::vector<std::vector<float>> labels;   // 边界框/类别
+    std::vector<std::string> class_names;
+    
+    size_t size() const { return image_paths.size(); }
+    bool empty() const { return image_paths.empty(); }
+};
+
+// 数据集加载器（统一入口，支持多种格式）
+class dataset_loader {
+public:
+    // 从文件加载数据集
+    static std::shared_ptr<dataset_base> load(
+        const std::string& path,
+        dataset_format format,
+        const dataset_config& config = {}
+    ) {
+        switch (format) {
+            case dataset_format::CSV:
+                return load_csv(path, config);
+            case dataset_format::YOLO:
+                // YOLO 格式返回 image_dataset，需通过适配器转换
+                return nullptr;
+            case dataset_format::COCO:
+                return nullptr;
+            case dataset_format::MNIST:
+                return load_mnist(path, config);
+            default:
+                return nullptr;
+        }
+    }
+
+    // 生成内置数据集
+    static std::shared_ptr<dataset_base> generate(
+        const std::string& type,  // xor, spiral, sin, circle
+        const dataset_config& config = {}
+    ) {
+        auto ds = std::make_shared<memory_dataset>();
+        std::mt19937 rng(config.seed);
+        const int samples = 1000;
+
+        if (type == "xor") {
+            // XOR 数据集：两个二进制输入，输出异或结果
+            std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+            for (int i = 0; i < samples; ++i) {
+                float x = dist(rng) > 0.5f ? 1.0f : 0.0f;
+                float y = dist(rng) > 0.5f ? 1.0f : 0.0f;
+                float target = (x != y) ? 1.0f : 0.0f;
+                ds->add_sample({x, y}, {target});
+            }
+        } else if (type == "spiral") {
+            // 螺旋数据集：多类螺旋分布
+            std::normal_distribution<float> noise(0.0f, 0.1f);
+            int num_classes = 3;
+            int per_class = 200;
+            for (int c = 0; c < num_classes; ++c) {
+                for (int i = 0; i < per_class; ++i) {
+                    float t = static_cast<float>(i) / per_class;
+                    float angle = t * 4.0f * 3.14159f + c * 2.0f * 3.14159f / num_classes;
+                    float r = t + 0.1f;
+                    float x = r * std::sin(angle) + noise(rng);
+                    float y = r * std::cos(angle) + noise(rng);
+                    std::vector<float> target(num_classes, 0.0f);
+                    target[c] = 1.0f;
+                    ds->add_sample({x, y}, target);
+                }
+            }
+        } else if (type == "sin") {
+            // 正弦数据集：回归
+            std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+            for (int i = 0; i < samples; ++i) {
+                float x = dist(rng);
+                ds->add_sample({x}, {std::sin(x)});
+            }
+        } else if (type == "circle") {
+            // 圆形数据集：点在圆内/外二分类
+            std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+            for (int i = 0; i < samples; ++i) {
+                float x = dist(rng);
+                float y = dist(rng);
+                bool inside = (x * x + y * y) < 1.0f;
+                ds->add_sample({x, y}, {inside ? 1.0f : 0.0f});
+            }
+        }
+
+        return ds;
+    }
+
+    // 加载图像数据集
+    static image_dataset load_image_dataset(
+        const std::string& path,
+        dataset_format format  // YOLO, COCO
+    ) {
+        image_dataset ds;
+        // TODO: 实现 YOLO/COCO 格式加载
+        return ds;
+    }
+
+private:
+    // CSV 格式加载
+    static std::shared_ptr<dataset_base> load_csv(
+        const std::string& path,
+        const dataset_config& config
+    ) {
+        auto ds = std::make_shared<memory_dataset>();
+        std::ifstream file(path);
+        if (!file.is_open()) return ds;
+
+        std::string line;
+        while (std::getline(file, line)) {
+            std::stringstream ss(line);
+            std::vector<float> values;
+            std::string token;
+            while (std::getline(ss, token, ',')) {
+                values.push_back(std::stof(token));
+            }
+            if (values.size() >= 2) {
+                std::vector<float> input(values.begin(), values.end() - 1);
+                std::vector<float> target = {values.back()};
+                ds->add_sample(input, target);
+            }
+        }
+        return ds;
+    }
+
+    // MNIST 格式加载
+    static std::shared_ptr<dataset_base> load_mnist(
+        const std::string& path,
+        const dataset_config& config
+    ) {
+        // TODO: 实现 MNIST 二进制格式加载
+        return nullptr;
+    }
+};
 
 } // namespace api
 } // namespace network
