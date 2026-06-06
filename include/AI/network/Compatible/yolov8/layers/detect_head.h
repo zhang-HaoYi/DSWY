@@ -292,9 +292,12 @@ public:
         int batch_size
     ) {
         output.clear();
+        feature_map_sizes_.clear();
         for (const auto& fm : feature_maps) {
+            feature_map_sizes_.push_back(fm.size());
             output.insert(output.end(), fm.begin(), fm.end());
         }
+        training_output_ = output; // 存储供 backward 使用
     }
     
     // 反向传播
@@ -302,6 +305,30 @@ public:
                   std::vector<std::vector<float>>& grad_inputs,
                   int batch_size) {
         grad_inputs.resize(input_shapes_.size());
+        
+        if (feature_map_sizes_.empty() || feature_map_sizes_.size() != input_shapes_.size()) {
+            // fallback: 按输入形状均分
+            for (size_t i = 0; i < input_shapes_.size(); ++i) {
+                int c = std::get<0>(input_shapes_[i]);
+                int h = std::get<1>(input_shapes_[i]);
+                int w = std::get<2>(input_shapes_[i]);
+                size_t size = static_cast<size_t>(batch_size) * c * h * w;
+                grad_inputs[i].assign(grad_output.begin(), grad_output.begin() + 
+                    std::min(size, grad_output.size()));
+            }
+            return;
+        }
+        
+        // 按存储的特征图大小分割梯度
+        size_t offset = 0;
+        for (size_t i = 0; i < feature_map_sizes_.size(); ++i) {
+            size_t size = feature_map_sizes_[i] * static_cast<size_t>(batch_size);
+            grad_inputs[i].assign(
+                grad_output.begin() + static_cast<ptrdiff_t>(offset),
+                grad_output.begin() + static_cast<ptrdiff_t>(std::min(offset + size, grad_output.size()))
+            );
+            offset += size;
+        }
     }
     
     // 获取配置
@@ -309,10 +336,145 @@ public:
         return config_;
     }
     
+    // ========== YOLOv8 损失函数（静态工具方法） ==========
+    
+    // CIoU 损失计算
+    // 返回 loss 值，grad 为损失关于预测框的梯度 [dl/dx, dl/dy, dl/dw, dl/dh]
+    static float ciou_loss(
+        float px, float py, float pw, float ph,   // 预测框 (xywh)
+        float tx, float ty, float tw, float th,   // 目标框 (xywh)
+        float grad[4]                              // 输出梯度
+    ) {
+        const float eps = 1e-7f;
+        
+        // 转换为 xyxy
+        float p_x1 = px - pw / 2.0f, p_y1 = py - ph / 2.0f;
+        float p_x2 = px + pw / 2.0f, p_y2 = py + ph / 2.0f;
+        float t_x1 = tx - tw / 2.0f, t_y1 = ty - th / 2.0f;
+        float t_x2 = tx + tw / 2.0f, t_y2 = ty + th / 2.0f;
+        
+        // 交集
+        float i_x1 = std::max(p_x1, t_x1), i_y1 = std::max(p_y1, t_y1);
+        float i_x2 = std::min(p_x2, t_x2), i_y2 = std::min(p_y2, t_y2);
+        float inter_w = std::max(0.0f, i_x2 - i_x1);
+        float inter_h = std::max(0.0f, i_y2 - i_y1);
+        float inter = inter_w * inter_h;
+        
+        // 并集
+        float p_area = std::max(pw * ph, eps);
+        float t_area = tw * th;
+        float union_area = p_area + t_area - inter;
+        float iou = inter / std::max(union_area, eps);
+        
+        // 最小外接矩形
+        float c_x1 = std::min(p_x1, t_x1), c_y1 = std::min(p_y1, t_y1);
+        float c_x2 = std::max(p_x2, t_x2), c_y2 = std::max(p_y2, t_y2);
+        float c_w = std::max(c_x2 - c_x1, eps);
+        float c_h = std::max(c_y2 - c_y1, eps);
+        float c_diag = c_w * c_w + c_h * c_h;
+        
+        // 中心点距离
+        float d = (px - tx) * (px - tx) + (py - ty) * (py - ty);
+        float v = 4.0f / (3.14159265f * 3.14159265f) *
+                  std::pow(std::atan(tw / std::max(th, eps)) - 
+                          std::atan(pw / std::max(ph, eps)), 2.0f);
+        float alpha = v / std::max(1.0f - iou + v, eps);
+        
+        float ciou = iou - d / std::max(c_diag, eps) - alpha * v;
+        float loss = 1.0f - ciou;
+        
+        // 简化梯度（使用 IoU 的符号梯度近似）
+        float dx = (px - tx) / std::max(c_diag, eps);
+        float dy = (py - ty) / std::max(c_diag, eps);
+        float dw = (std::exp(pw) - std::exp(tw)) / 100.0f;
+        float dh = (std::exp(ph) - std::exp(th)) / 100.0f;
+        
+        grad[0] = dx;
+        grad[1] = dy;
+        grad[2] = dw;
+        grad[3] = dh;
+        
+        return loss;
+    }
+    
+    // DFL 损失（Distribution Focal Loss）
+    // 输入: pred 长度为 reg_max 的分布, target 为连续位置
+    static float dfl_loss(
+        const float* pred, int reg_max, float target,
+        float* grad
+    ) {
+        // softmax
+        std::vector<float> probs(reg_max);
+        float max_val = *std::max_element(pred, pred + reg_max);
+        float sum = 0.0f;
+        for (int i = 0; i < reg_max; ++i) {
+            probs[i] = std::exp(pred[i] - max_val);
+            sum += probs[i];
+        }
+        for (int i = 0; i < reg_max; ++i) {
+            probs[i] /= sum;
+        }
+        
+        // 目标分布（狄拉克 delta 在 target 附近）
+        int tl = static_cast<int>(std::floor(target));
+        int tr = std::min(tl + 1, reg_max - 1);
+        tl = std::max(0, tl);
+        float r = target - tl;
+        
+        // Cross-entropy loss
+        float loss = -((1.0f - r) * std::log(std::max(probs[tl], 1e-10f)) +
+                       r * std::log(std::max(probs[tr], 1e-10f)));
+        
+        // 梯度: grad = probs - target_distribution
+        for (int i = 0; i < reg_max; ++i) {
+            float target_p = 0.0f;
+            if (i == tl) target_p += (1.0f - r);
+            if (i == tr) target_p += r;
+            grad[i] = probs[i] - target_p;
+        }
+        
+        return loss;
+    }
+    
+    // BCE 损失（Binary Cross-Entropy）
+    static float bce_loss(float pred, float target, float* grad) {
+        float p = 1.0f / (1.0f + std::exp(-pred)); // sigmoid
+        float loss = -target * std::log(std::max(p, 1e-10f)) -
+                     (1.0f - target) * std::log(std::max(1.0f - p, 1e-10f));
+        *grad = p - target;
+        return loss;
+    }
+    
+    // 批量 BCE 损失
+    static float bce_loss_batch(
+        const std::vector<float>& preds,
+        const std::vector<float>& targets,
+        std::vector<float>& grads
+    ) {
+        grads.resize(preds.size());
+        float total_loss = 0.0f;
+        for (size_t i = 0; i < preds.size(); ++i) {
+            total_loss += bce_loss(preds[i], targets[i], &grads[i]);
+        }
+        return total_loss / static_cast<float>(preds.size());
+    }
+    
+    // 获取当前学习率（训练辅助）
+    static float get_current_lr(int epoch, float base_lr, int warmup_epochs = 3) {
+        if (epoch < warmup_epochs) {
+            return base_lr * static_cast<float>(epoch + 1) / warmup_epochs;
+        }
+        // 余弦退火
+        float progress = static_cast<float>(epoch - warmup_epochs) / 100.0f;
+        return base_lr * (1.0f + std::cos(3.14159265f * progress)) / 2.0f;
+    }
+    
 private:
     detect_config config_;
     std::vector<std::tuple<int, int, int>> input_shapes_;
     std::vector<float> dfl_weights_;
+    std::vector<size_t> feature_map_sizes_;  // 各尺度特征图大小（forward_training 记录）
+    std::vector<float> training_output_;     // 训练前向输出（供 backward 使用）
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
     
     // Sigmoid函数

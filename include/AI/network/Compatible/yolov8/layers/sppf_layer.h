@@ -86,6 +86,11 @@ public:
         max_pool_same(pool1, pool2, batch_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
         
+        // 存储中间结果供 backward 使用
+        cv1_output_ = cv1_->output;
+        pool1_output_ = pool1;
+        pool2_output_ = pool2;
+        
         // 拼接: [cv1_output, pool1, pool2, pool1]
         std::vector<float> concat_out(batch_size * hidden_channels_ * 4 * spatial_size);
         
@@ -144,6 +149,11 @@ public:
             max_pool_same(pool1, pool2, batch_size, hidden_channels_,
                          input_height_, input_width_, kernel_size_);
         }
+        
+        // 存储中间结果供 backward 使用
+        cv1_output_ = cv1_->output;
+        pool1_output_ = pool1;
+        pool2_output_ = pool2;
         
         // GPU加速的4路拼接
         std::vector<float> concat_out;
@@ -212,7 +222,61 @@ public:
     
     void backward(const std::vector<float>& grad_output,
                   std::vector<float>& grad_input, int batch_size) {
-        grad_input.resize(batch_size * in_channels_ * input_height_ * input_width_);
+        if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
+        
+        int spatial_size = input_height_ * input_width_;
+        
+        // 1. cv2 反向传播: grad_output → grad_concat
+        std::vector<float> grad_concat;
+        cv2_->backward(grad_output, &grad_concat, batch_size);
+        // grad_concat: [batch * 4*hidden * H * W]
+        
+        // 2. 分割 grad_concat 为 4 份（通道维）
+        //    顺序: [cv1_out(0:hidden), pool1(hidden:2h), pool2(2h:3h), pool1(3h:4h)]
+        std::vector<float> grad_cv1_out(batch_size * hidden_channels_ * spatial_size);
+        std::vector<float> grad_pool1_a(batch_size * hidden_channels_ * spatial_size);
+        std::vector<float> grad_pool2(batch_size * hidden_channels_ * spatial_size);
+        std::vector<float> grad_pool1_b(batch_size * hidden_channels_ * spatial_size);
+        
+        for (int b = 0; b < batch_size; ++b) {
+            for (int c = 0; c < hidden_channels_; ++c) {
+                for (int s = 0; s < spatial_size; ++s) {
+                    int base = b * 4 * hidden_channels_ * spatial_size + c * spatial_size + s;
+                    int out = b * hidden_channels_ * spatial_size + c * spatial_size + s;
+                    grad_cv1_out[out] = grad_concat[base];                                  // 第0份
+                    grad_pool1_a[out] = grad_concat[base + hidden_channels_ * spatial_size]; // 第1份
+                    grad_pool2[out]   = grad_concat[base + 2 * hidden_channels_ * spatial_size]; // 第2份
+                    grad_pool1_b[out] = grad_concat[base + 3 * hidden_channels_ * spatial_size]; // 第3份
+                }
+            }
+        }
+        
+        // 3. 累加 pool1 的两路梯度
+        std::vector<float> grad_pool1_total(batch_size * hidden_channels_ * spatial_size);
+        for (size_t i = 0; i < grad_pool1_total.size(); ++i) {
+            grad_pool1_total[i] = grad_pool1_a[i] + grad_pool1_b[i];
+        }
+        
+        // 4. MaxPool backward: pool2 → pool1_grad_from_pool2
+        std::vector<float> grad_pool1_from_pool2;
+        max_pool_same_backward(pool2_output_, pool1_output_, grad_pool2,
+                              grad_pool1_from_pool2, batch_size, hidden_channels_,
+                              input_height_, input_width_, kernel_size_);
+        for (size_t i = 0; i < grad_pool1_total.size(); ++i) {
+            grad_pool1_total[i] += grad_pool1_from_pool2[i];
+        }
+        
+        // 5. MaxPool backward: pool1 → cv1_grad_from_pool1
+        std::vector<float> grad_cv1_from_pool;
+        max_pool_same_backward(pool1_output_, cv1_output_, grad_pool1_total,
+                              grad_cv1_from_pool, batch_size, hidden_channels_,
+                              input_height_, input_width_, kernel_size_);
+        for (size_t i = 0; i < grad_cv1_out.size(); ++i) {
+            grad_cv1_out[i] += grad_cv1_from_pool[i];
+        }
+        
+        // 6. cv1 反向传播
+        cv1_->backward(grad_cv1_out, &grad_input, batch_size);
     }
     
     void update_weights(float learning_rate) {
@@ -243,6 +307,9 @@ private:
     int input_width_ = 0;
     
     std::vector<float> input_;
+    std::vector<float> cv1_output_;   // cv1 输出（供 backward 使用）
+    std::vector<float> pool1_output_; // 第一次 max_pool 输出
+    std::vector<float> pool2_output_; // 第二次 max_pool 输出
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
     
     // CPU版本：Same padding的最大池化
@@ -280,6 +347,55 @@ private:
                                      c * height * width +
                                      h * width + w;
                         output[out_idx] = max_val;
+                    }
+                }
+            }
+        }
+    }
+    
+    // MaxPool 反向传播（Same padding）
+    // grad_output 是池化输出的梯度, output 是池化输出, input 是池化输入
+    // 将梯度路由回前向中取最大值的那个输入位置
+    void max_pool_same_backward(
+        const std::vector<float>& output,     // 池化输出（前向结果）
+        const std::vector<float>& input,      // 池化输入
+        const std::vector<float>& grad_output,// 输出梯度
+        std::vector<float>& grad_input,       // 输入梯度（输出）
+        int batch_size, int channels,
+        int height, int width, int kernel) {
+        grad_input.assign(batch_size * channels * height * width, 0.0f);
+        
+        int pad = kernel / 2;
+        
+        for (int b = 0; b < batch_size; ++b) {
+            for (int c = 0; c < channels; ++c) {
+                for (int h = 0; h < height; ++h) {
+                    for (int w = 0; w < width; ++w) {
+                        int out_idx = b * channels * height * width +
+                                     c * height * width +
+                                     h * width + w;
+                        float out_val = output[out_idx];
+                        float grad = grad_output[out_idx];
+                        
+                        // 找到前向中取最大值的那个输入位置
+                        for (int kh = 0; kh < kernel; ++kh) {
+                            for (int kw = 0; kw < kernel; ++kw) {
+                                int ih = h + kh - pad;
+                                int iw = w + kw - pad;
+                                
+                                ih = std::max(0, std::min(ih, height - 1));
+                                iw = std::max(0, std::min(iw, width - 1));
+                                
+                                int in_idx = b * channels * height * width +
+                                            c * height * width +
+                                            ih * width + iw;
+                                
+                                if (input[in_idx] == out_val) {
+                                    grad_input[in_idx] += grad;
+                                    break; // 只对第一个最大值位置传播梯度
+                                }
+                            }
+                        }
                     }
                 }
             }

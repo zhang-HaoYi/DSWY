@@ -396,7 +396,75 @@ public:
     
     void backward(const std::vector<float>& grad_output,
                   std::vector<float>& grad_input, int batch_size) {
-        grad_input.resize(batch_size * in_channels_ * input_height_ * input_width_);
+        if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
+        
+        int hidden_channels = static_cast<int>(out_channels_ * expansion_);
+        int spatial_size = input_height_ * input_width_;
+        int concat_channels = (n_blocks_ + 2) * hidden_channels;
+        
+        // 1. cv2 反向传播: grad_output → grad_concat
+        std::vector<float> grad_concat;
+        cv2_->backward(grad_output, &grad_concat, batch_size);
+        // grad_concat: [batch * concat_channels * H * W]
+        
+        // 2. 将 grad_concat 分割成 (n_blocks_ + 2) 份，每份 hidden_channels
+        //    顺序: [split_a, split_b, block0_out, block1_out, ...]
+        std::vector<float> grad_split_a(batch_size * hidden_channels * spatial_size);
+        std::vector<float> grad_split_b(batch_size * hidden_channels * spatial_size);
+        std::vector<std::vector<float>> grad_blocks(
+            n_blocks_, std::vector<float>(batch_size * hidden_channels * spatial_size));
+        
+        for (int b = 0; b < batch_size; ++b) {
+            for (int c = 0; c < hidden_channels; ++c) {
+                for (int s = 0; s < spatial_size; ++s) {
+                    int src_base = b * concat_channels * spatial_size + c * spatial_size + s;
+                    
+                    // split_a (第0份)
+                    grad_split_a[b * hidden_channels * spatial_size + c * spatial_size + s] =
+                        grad_concat[src_base];
+                    
+                    // split_b (第1份)
+                    grad_split_b[b * hidden_channels * spatial_size + c * spatial_size + s] =
+                        grad_concat[src_base + hidden_channels * spatial_size];
+                    
+                    // block 输出 (第2份起)
+                    for (int bi = 0; bi < n_blocks_; ++bi) {
+                        int block_offset = (bi + 2) * hidden_channels * spatial_size;
+                        grad_blocks[bi][b * hidden_channels * spatial_size + c * spatial_size + s] =
+                            grad_concat[src_base + block_offset];
+                    }
+                }
+            }
+        }
+        
+        // 3. Bottleneck 逐级反向传播（逆序）
+        //    每级输入来自上一级输出，梯度累加到 grad_split_b
+        for (int bi = n_blocks_ - 1; bi >= 0; --bi) {
+            std::vector<float> block_grad_input;
+            blocks_[bi].backward(grad_blocks[bi], block_grad_input, batch_size);
+            // 累加梯度到 grad_split_b
+            for (size_t i = 0; i < grad_split_b.size(); ++i) {
+                grad_split_b[i] += block_grad_input[i];
+            }
+        }
+        
+        // 4. 合并 grad_split_a 和 grad_split_b → grad_cv1_output
+        std::vector<float> grad_cv1_output(batch_size * 2 * hidden_channels * spatial_size);
+        for (int b = 0; b < batch_size; ++b) {
+            for (int c = 0; c < hidden_channels; ++c) {
+                for (int s = 0; s < spatial_size; ++s) {
+                    int src_idx = b * hidden_channels * spatial_size + c * spatial_size + s;
+                    int dst_a = b * 2 * hidden_channels * spatial_size + c * spatial_size + s;
+                    int dst_b = b * 2 * hidden_channels * spatial_size + 
+                               (hidden_channels + c) * spatial_size + s;
+                    grad_cv1_output[dst_a] = grad_split_a[src_idx];
+                    grad_cv1_output[dst_b] = grad_split_b[src_idx];
+                }
+            }
+        }
+        
+        // 5. cv1 反向传播
+        cv1_->backward(grad_cv1_output, &grad_input, batch_size);
     }
     
     void update_weights(float learning_rate) {
