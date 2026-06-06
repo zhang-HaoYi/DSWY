@@ -7,6 +7,10 @@
 
 #include "cli_utils.h"
 
+#ifdef AI_GPU_ENABLED
+#include "AI/network/gpu/gpu_backend.h"
+#endif
+
 #include <iostream>
 #include <vector>
 #include <string>
@@ -26,23 +30,28 @@ struct gpu_args {
     bool verbose = false;
 };
 
-// 解析gpu参数
-inline gpu_args parse_gpu_args(int argc, char* argv[], int start_idx) {
-    gpu_args args;
-    for (int i = start_idx; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--backend" && i + 1 < argc)
-            args.backend = argv[++i];
-        else if (arg == "--test" && i + 1 < argc)
-            args.test = argv[++i];
-        else if (arg == "--size" && i + 1 < argc)
-            args.size = std::stoi(argv[++i]);
-        else if (arg == "--iterations" && i + 1 < argc)
-            args.iterations = std::stoi(argv[++i]);
-        else if (arg == "--verbose")
-            args.verbose = true;
+// 解析gpu参数（使用 argparse）
+inline gpu_args parse_gpu_args(const std::vector<std::string>& args_vec) {
+    gpu_args ga;
+    argparse::ArgumentParser parser("ai_cli gpu");
+    parser.set_description("GPU 后端测试 - 测试缓冲区/矩阵乘法/激活函数等");
+    parser.add_argument("--backend", "-b").set_type<std::string>().set_default(std::string("auto")).set_help("GPU后端: opengl, dx12, auto");
+    parser.add_argument("--test", "-t").set_type<std::string>().set_default(std::string("all")).set_help("测试项: all, init, buffer, matmul, activation, benchmark");
+    parser.add_argument("--size", "-s").set_type<int>().set_default(512).set_help("矩阵大小");
+    parser.add_argument("--iterations", "-i").set_type<int>().set_default(10).set_help("基准迭代次数");
+    parser.add_argument("--verbose", "-v").set_boolean();
+
+    try {
+        auto parsed = parser.parse_args(args_vec);
+        ga.backend = parsed.get<std::string>("backend");
+        ga.test = parsed.get<std::string>("test");
+        ga.size = parsed.get<int>("size");
+        ga.iterations = parsed.get<int>("iterations");
+        ga.verbose = parsed.has("verbose");
+    } catch (const std::exception& e) {
+        print_error(std::string("gpu 参数解析错误: ") + e.what());
     }
-    return args;
+    return ga;
 }
 
 // CPU矩阵乘法（参考实现）
@@ -107,8 +116,10 @@ inline void run_cpu_benchmark(int size, int iterations) {
 
     auto stats = perf_stats::compute(times);
     print_perf_stats("CPU 矩阵乘法 (" + std::to_string(size) + "x" + std::to_string(size) + ")", stats);
-    std::cout << "  估算 GFLOPS: " << std::fixed << std::setprecision(2)
-              << compute_gflops(M, N, K, stats.avg) << std::endl;
+    std::ostringstream _gflops_ss;
+    _gflops_ss << "  估算 GFLOPS: " << std::fixed << std::setprecision(2)
+              << compute_gflops(M, N, K, stats.avg);
+    ::print(MES::_inf, _gflops_ss.str());
 }
 
 // GPU检测（仅检测是否支持，不实际运行GPU代码）
@@ -138,8 +149,8 @@ inline int run_gpu(const gpu_args& args) {
 
     // GPU信息
     print_title("GPU设备信息");
-    std::cout << "  后端: " << args.backend << std::endl;
-    std::cout << "  矩阵大小: " << args.size << "x" << args.size << std::endl;
+    ::print(MES::_inf, "  后端: " + args.backend);
+    ::print(MES::_inf, "  矩阵大小: " + std::to_string(args.size) + "x" + std::to_string(args.size));
 
     // 检测可用的RHI后端
     std::vector<std::string> available_backends;
@@ -148,12 +159,13 @@ inline int run_gpu(const gpu_args& args) {
 #endif
     available_backends.push_back("opengl");
 
-    std::cout << "  可用后端: ";
+    std::ostringstream _backends_ss;
+    _backends_ss << "  可用后端: ";
     for (size_t i = 0; i < available_backends.size(); ++i) {
-        std::cout << available_backends[i];
-        if (i + 1 < available_backends.size()) std::cout << ", ";
+        _backends_ss << available_backends[i];
+        if (i + 1 < available_backends.size()) _backends_ss << ", ";
     }
-    std::cout << std::endl;
+    ::print(MES::_inf, _backends_ss.str());
 
     // 运行测试
     bool all_passed = true;
@@ -161,7 +173,7 @@ inline int run_gpu(const gpu_args& args) {
     if (args.test == "all" || args.test == "init") {
         print_title("测试: 后端初始化");
         print_info("GPU后端初始化测试 - 需要链接GPU库后生效");
-        std::cout << "  状态: 检测中..." << std::endl;
+        ::print(MES::_log, "  状态: 检测中...");
         if (check_gpu_availability()) {
             print_info("  GPU后端初始化成功 ✓");
         } else {
@@ -172,9 +184,63 @@ inline int run_gpu(const gpu_args& args) {
     if (args.test == "all" || args.test == "buffer") {
         print_title("测试: 缓冲区操作");
         print_info("缓冲区创建/上传/下载测试");
-        std::cout << "  缓冲区大小: " << args.size << " 个float ("
-                  << format_memory(args.size * sizeof(float)) << ")" << std::endl;
+        ::print(MES::_inf, "  缓冲区大小: " + std::to_string(args.size) + " 个float (" +
+                  format_memory(args.size * sizeof(float)) + ")");
+
+#ifdef AI_GPU_ENABLED
+        try {
+            AI::network::gpu::gpu_backend backend;
+            if (backend.initialize()) {
+                // 创建缓冲区
+                auto buffer = backend.create_buffer(args.size);
+
+                // 填充测试数据
+                std::random_device rd;
+                std::mt19937 gen(rd());
+                std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+                for (auto& v : buffer.host_data) {
+                    v = dist(gen);
+                }
+
+                // 上传到 GPU
+                auto start = std::chrono::high_resolution_clock::now();
+                if (backend.upload_to_gpu(buffer)) {
+                    auto end = std::chrono::high_resolution_clock::now();
+                    auto upload_time = std::chrono::duration<float, std::milli>(end - start).count();
+                    std::ostringstream _ut_ss;
+                    _ut_ss << "  上传时间: " << upload_time << " ms";
+                    ::print(MES::_log, _ut_ss.str());
+
+                    // 下载到 CPU
+                    start = std::chrono::high_resolution_clock::now();
+                    if (backend.download_from_gpu(buffer)) {
+                        end = std::chrono::high_resolution_clock::now();
+                        auto download_time = std::chrono::duration<float, std::milli>(end - start).count();
+                        std::ostringstream _dt_ss;
+                        _dt_ss << "  下载时间: " << download_time << " ms";
+                        ::print(MES::_log, _dt_ss.str());
+                        print_info("  缓冲区测试通过 ✓");
+                    } else {
+                        print_error("  下载失败");
+                        all_passed = false;
+                    }
+                } else {
+                    print_error("  上传失败");
+                    all_passed = false;
+                }
+
+                backend.shutdown();
+            } else {
+                print_error("  GPU 后端初始化失败");
+                all_passed = false;
+            }
+        } catch (const std::exception& e) {
+            print_error(std::string("  缓冲区测试异常: ") + e.what());
+            all_passed = false;
+        }
+#else
         print_info("  缓冲区测试需要在GPU支持下运行 (跳过)");
+#endif
     }
 
     if (args.test == "all" || args.test == "matmul") {
@@ -182,25 +248,62 @@ inline int run_gpu(const gpu_args& args) {
         run_cpu_benchmark(args.size, args.iterations);
 
         print_info("矩阵乘法正确性验证 (CPU vs GPU参考)");
-        std::cout << "  矩阵尺寸: " << args.size << "x" << args.size << std::endl;
-        std::cout << "  CPU参考结果可用 ✓" << std::endl;
+        ::print(MES::_inf, "  矩阵尺寸: " + std::to_string(args.size) + "x" + std::to_string(args.size));
+        ::print(MES::_inf, "  CPU参考结果可用 ✓");
     }
 
     if (args.test == "all" || args.test == "activation") {
         print_title("测试: 激活函数");
         print_info("ReLU / Sigmoid / Tanh 验证");
-        std::cout << "  ReLU(0) = " << std::max(0.0f, 0.0f) << " (正确)" << std::endl;
-        std::cout << "  ReLU(1) = " << std::max(0.0f, 1.0f) << " (正确)" << std::endl;
-        std::cout << "  ReLU(-1) = " << std::max(0.0f, -1.0f) << " (正确)" << std::endl;
+        ::print(MES::_inf, "  ReLU(0) = " + std::to_string(std::max(0.0f, 0.0f)) + " (正确)");
+        ::print(MES::_inf, "  ReLU(1) = " + std::to_string(std::max(0.0f, 1.0f)) + " (正确)");
+        ::print(MES::_inf, "  ReLU(-1) = " + std::to_string(std::max(0.0f, -1.0f)) + " (正确)");
     }
 
     if (args.test == "all" || args.test == "benchmark") {
         print_title("测试: 性能基准");
         run_cpu_benchmark(args.size, args.iterations);
 
-        if (check_gpu_availability()) {
-            print_info("GPU基准测试需要链接GPU运行时 (跳过)");
+#ifdef AI_GPU_ENABLED
+        try {
+            AI::network::gpu::gpu_backend backend;
+            if (backend.initialize()) {
+                print_info("GPU 基准测试 (" + backend.get_backend_summary() + ")");
+
+                // 运行 GPU 矩阵乘法基准测试
+                float gpu_time = backend.benchmark_matmul(args.size, args.iterations);
+
+                if (gpu_time > 0) {
+                    double gpu_gflops = compute_gflops(args.size, args.size, args.size, gpu_time);
+                    {
+                        std::ostringstream _gpu_ss;
+                        _gpu_ss << "  GPU 矩阵乘法 (" << args.size << "x" << args.size << "):"
+                                << " 平均时间: " << gpu_time << " ms";
+                        ::print(MES::_inf, _gpu_ss.str());
+                    }
+                    {
+                        std::ostringstream _gpu_ss;
+                        _gpu_ss << "    吞吐量: " << gpu_gflops << " GFLOPS";
+                        ::print(MES::_inf, _gpu_ss.str());
+                    }
+                    print_info("  GPU 基准测试通过 ✓");
+                } else {
+                    print_error("  GPU 基准测试失败");
+                    all_passed = false;
+                }
+
+                backend.shutdown();
+            } else {
+                print_error("  GPU 后端初始化失败");
+                all_passed = false;
+            }
+        } catch (const std::exception& e) {
+            print_error(std::string("  GPU 基准测试异常: ") + e.what());
+            all_passed = false;
         }
+#else
+        print_info("GPU基准测试需要链接GPU运行时 (跳过)");
+#endif
     }
 
     // 总结

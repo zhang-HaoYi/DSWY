@@ -19,95 +19,91 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <sstream>
 
 using namespace ai_cli;
 
 // 打印帮助信息
 void print_help(const char* program_name) {
     print_title("ai_cli - AI 统一命令行工具");
-    std::cout << "用法: " << program_name << " <command> [options]\n";
-    std::cout << std::endl;
-
-    std::cout << ansi::bold << "子命令:" << ansi::reset << std::endl;
-
-    std::cout << "  test        运行测试（bench/gpu/yolov8/all）" << std::endl;
-    std::cout << "  bench       性能基准测试（前向/反向传播吞吐量）" << std::endl;
-    std::cout << "  train       神经网络训练演示（XOR/螺旋等数据集）" << std::endl;
-    std::cout << "  gpu         GPU 后端测试（缓冲区/矩阵乘法/激活函数）" << std::endl;
-    std::cout << "  yolov8      YOLOv8 兼容层测试（算子评估/层测试/NMS）" << std::endl;
-    std::cout << "  chat        LLM 客户端对话（流式/非流式）" << std::endl;
-    std::cout << std::endl;
-
-    std::cout << ansi::bold << "全局选项:" << ansi::reset << std::endl;
-
-    std::cout << "  --help              显示帮助信息" << std::endl;
-    std::cout << "  --verbose           详细输出" << std::endl;
-    std::cout << "  --quiet             最小输出" << std::endl;
-    std::cout << std::endl;
-
-    std::cout << ansi::bold << "运行 '" << program_name << " <command> --help' 查看命令特定帮助。";
-    std::cout << ansi::reset << std::endl;
-
-    std::cout << std::endl;
-    std::cout << ansi::dim << "示例:" << ansi::reset << std::endl;
-    std::cout << "  " << program_name << " test bench --layers 784,256,10 --iterations 1000" << std::endl;
-    std::cout << "  " << program_name << " test all" << std::endl;
-    std::cout << "  " << program_name << " bench --layers 784,256,10 --iterations 1000" << std::endl;
-    std::cout << "  " << program_name << " train --dataset xor --epochs 1000 --lr 0.01" << std::endl;
-    std::cout << "  " << program_name << " gpu --backend opengl --test all" << std::endl;
-    std::cout << "  " << program_name << " yolov8 --test-layers --test-nms" << std::endl;
-    std::cout << "  " << program_name << " chat --backend ollama --model llama3 --stream" << std::endl;
-    std::cout << ansi::reset << std::endl;
+    ::print(MES::_inf, std::string("用法: ") + program_name + " <command> [options]");
+    ::print(MES::_inf, "");
+    ::print(MES::_inf, "子命令:");
+    ::print(MES::_inf, "  test        运行测试（bench/gpu/yolov8/all）");
+    ::print(MES::_inf, "  bench       性能基准测试（前向/反向传播吞吐量）");
+    ::print(MES::_inf, "  train       神经网络训练演示（XOR/螺旋等数据集）");
+    ::print(MES::_inf, "  gpu         GPU 后端测试（缓冲区/矩阵乘法/激活函数）");
+    ::print(MES::_inf, "  yolov8      YOLOv8 兼容层测试（算子评估/层测试/NMS）");
+    ::print(MES::_inf, "  chat        LLM 客户端对话（流式/非流式）");
+    ::print(MES::_inf, "");
+    ::print(MES::_inf, "全局选项:");
+    ::print(MES::_inf, "  --help              显示帮助信息");
+    ::print(MES::_inf, "  --verbose           详细输出");
+    ::print(MES::_inf, "  --quiet             最小输出");
+    ::print(MES::_inf, "");
+    ::print(MES::_inf, std::string("运行 '") + program_name + " <command> --help' 查看命令特定帮助。");
+    ::print(MES::_inf, "");
+    ::print(MES::_inf, "示例:");
+    ::print(MES::_inf, std::string("  ") + program_name + " test bench --layers 784,256,10 --iterations 1000");
+    ::print(MES::_inf, std::string("  ") + program_name + " test all");
+    ::print(MES::_inf, std::string("  ") + program_name + " bench --layers 784,256,10 --iterations 1000");
+    ::print(MES::_inf, std::string("  ") + program_name + " train --dataset xor --epochs 1000 --lr 0.01");
+    ::print(MES::_inf, std::string("  ") + program_name + " gpu --backend opengl --test all");
+    ::print(MES::_inf, std::string("  ") + program_name + " yolov8 --test-layers --test-nms");
+    ::print(MES::_inf, std::string("  ") + program_name + " chat --backend ollama --model llama3 --stream");
+    ::print(MES::_inf, "");
 }
 
 // 打印子命令帮助
 void print_command_help(const std::string& cmd) {
-    if (cmd == "bench") {
-        std::cout << "用法: ai_cli bench [options]\n";
-        std::cout << "\n性能基准测试选项:\n";
-        std::cout << "  --layers <sizes>      层结构，逗号分隔 (默认: 784,256,10)\n";
-        std::cout << "  --iterations <n>      迭代次数 (默认: 100)\n";
-        std::cout << "  --backend <cpu|gpu>   计算后端 (默认: cpu)\n";
-        std::cout << "  --batch-size <n>      批大小 (默认: 32)\n";
-        std::cout << "  --warmup <n>          预热次数 (默认: 10)\n";
-        std::cout << "  --verbose             详细输出\n";
+    if (cmd == "test") {
+        ai_cli::print_test_help();
+    } else if (cmd == "bench") {
+        ::print(MES::_inf, "用法: ai_cli bench [options]");
+        ::print(MES::_inf, "性能基准测试选项:");
+        ::print(MES::_inf, "  --layers <sizes>      层结构，逗号分隔 (默认: 784,256,10)");
+        ::print(MES::_inf, "  --iterations <n>      迭代次数 (默认: 100)");
+        ::print(MES::_inf, "  --backend <cpu|gpu>   计算后端 (默认: cpu)");
+        ::print(MES::_inf, "  --batch-size <n>      批大小 (默认: 32)");
+        ::print(MES::_inf, "  --warmup <n>          预热次数 (默认: 10)");
+        ::print(MES::_inf, "  --verbose             详细输出");
     } else if (cmd == "train") {
-        std::cout << "用法: ai_cli train [options]\n";
-        std::cout << "\n训练演示选项:\n";
-        std::cout << "  --dataset <name>      数据集: xor, spiral, sin, circle (默认: xor)\n";
-        std::cout << "  --layers <sizes>      层结构 (默认: 2,8,4,1)\n";
-        std::cout << "  --epochs <n>          训练轮数 (默认: 1000)\n";
-        std::cout << "  --lr <float>          学习率 (默认: 0.01)\n";
-        std::cout << "  --optimizer <name>    优化器: sgd, momentum, adam (默认: adam)\n";
-        std::cout << "  --batch-size <n>      批大小 (默认: 4)\n";
-        std::cout << "  --save <path>         保存模型到文件\n";
-        std::cout << "  --load <path>         从文件加载模型\n";
-        std::cout << "  --log-interval <n>    日志输出间隔 (默认: 100)\n";
+        ::print(MES::_inf, "用法: ai_cli train [options]");
+        ::print(MES::_inf, "训练演示选项:");
+        ::print(MES::_inf, "  --dataset <name>      数据集: xor, spiral, sin, circle (默认: xor)");
+        ::print(MES::_inf, "  --layers <sizes>      层结构 (默认: 2,8,4,1)");
+        ::print(MES::_inf, "  --epochs <n>          训练轮数 (默认: 1000)");
+        ::print(MES::_inf, "  --lr <float>          学习率 (默认: 0.01)");
+        ::print(MES::_inf, "  --optimizer <name>    优化器: sgd, momentum, adam (默认: adam)");
+        ::print(MES::_inf, "  --batch-size <n>      批大小 (默认: 4)");
+        ::print(MES::_inf, "  --save <path>         保存模型到文件");
+        ::print(MES::_inf, "  --load <path>         从文件加载模型");
+        ::print(MES::_inf, "  --log-interval <n>    日志输出间隔 (默认: 100)");
     } else if (cmd == "gpu") {
-        std::cout << "用法: ai_cli gpu [options]\n";
-        std::cout << "\nGPU测试选项:\n";
-        std::cout << "  --backend <name>      GPU后端: opengl, dx12, auto (默认: auto)\n";
-        std::cout << "  --test <name>         测试项: all, init, buffer, matmul, activation, benchmark\n";
-        std::cout << "  --size <n>            矩阵大小 (默认: 512)\n";
-        std::cout << "  --iterations <n>      基准迭代次数 (默认: 10)\n";
+        ::print(MES::_inf, "用法: ai_cli gpu [options]");
+        ::print(MES::_inf, "GPU测试选项:");
+        ::print(MES::_inf, "  --backend <name>      GPU后端: opengl, dx12, auto (默认: auto)");
+        ::print(MES::_inf, "  --test <name>         测试项: all, init, buffer, matmul, activation, benchmark");
+        ::print(MES::_inf, "  --size <n>            矩阵大小 (默认: 512)");
+        ::print(MES::_inf, "  --iterations <n>      基准迭代次数 (默认: 10)");
     } else if (cmd == "yolov8") {
-        std::cout << "用法: ai_cli yolov8 [options]\n";
-        std::cout << "\nYOLOv8测试选项:\n";
-        std::cout << "  --model <path>        YAML配置文件路径\n";
-        std::cout << "  --eval-only           仅评估算子兼容性\n";
-        std::cout << "  --test-layers         测试YOLOv8层\n";
-        std::cout << "  --test-nms            测试NMS算法\n";
-        std::cout << "  --test-silu           测试SiLU激活函数\n";
-        std::cout << "  --benchmark           运行GPU基准测试\n";
+        ::print(MES::_inf, "用法: ai_cli yolov8 [options]");
+        ::print(MES::_inf, "YOLOv8测试选项:");
+        ::print(MES::_inf, "  --model <path>        YAML配置文件路径");
+        ::print(MES::_inf, "  --eval-only           仅评估算子兼容性");
+        ::print(MES::_inf, "  --test-layers         测试YOLOv8层");
+        ::print(MES::_inf, "  --test-nms            测试NMS算法");
+        ::print(MES::_inf, "  --test-silu           测试SiLU激活函数");
+        ::print(MES::_inf, "  --benchmark           运行GPU基准测试");
     } else if (cmd == "chat") {
-        std::cout << "用法: ai_cli chat [options]\n";
-        std::cout << "\n对话选项:\n";
-        std::cout << "  --backend <name>      后端: openai, anthropic, ollama, mimo\n";
-        std::cout << "  --model <name>        模型名称 (如: gpt-4o, llama3)\n";
-        std::cout << "  --stream              启用流式输出\n";
-        std::cout << "  --system <prompt>     系统提示词\n";
-        std::cout << "  --temperature <f>     温度 (默认: 0.7)\n";
-        std::cout << "  --max-tokens <n>      最大token数 (默认: 2048)\n";
+        ::print(MES::_inf, "用法: ai_cli chat [options]");
+        ::print(MES::_inf, "对话选项:");
+        ::print(MES::_inf, "  --backend <name>      后端: openai, anthropic, ollama, mimo");
+        ::print(MES::_inf, "  --model <name>        模型名称 (如: gpt-4o, llama3)");
+        ::print(MES::_inf, "  --stream              启用流式输出");
+        ::print(MES::_inf, "  --system <prompt>     系统提示词");
+        ::print(MES::_inf, "  --temperature <f>     温度 (默认: 0.7)");
+        ::print(MES::_inf, "  --max-tokens <n>      最大token数 (默认: 2048)");
     }
 }
 
@@ -167,27 +163,30 @@ int main(int argc, char* argv[]) {
 
     // 分派子命令
     if (command == "bench") {
-        auto args = parse_bench_args(argc, argv, 2);
+        auto args = parse_bench_args(argv_to_vector(argc, argv, 2));
         if (quiet) args.verbose = false;
         return run_bench(args);
     } else if (command == "train") {
-        auto args = parse_train_args(argc, argv, 2);
+        auto args = parse_train_args(argv_to_vector(argc, argv, 2));
         if (quiet) args.verbose = false;
         return run_train(args);
     } else if (command == "gpu") {
-        auto args = parse_gpu_args(argc, argv, 2);
+        auto args = parse_gpu_args(argv_to_vector(argc, argv, 2));
         if (quiet) args.verbose = false;
         return run_gpu(args);
     } else if (command == "yolov8") {
-        auto args = parse_yolov8_args(argc, argv, 2);
+        auto args = parse_yolov8_args(argv_to_vector(argc, argv, 2));
         if (quiet) args.verbose = false;
         return run_yolov8(args);
     } else if (command == "chat") {
-        auto args = parse_chat_args(argc, argv, 2);
+        auto args = parse_chat_args(argv_to_vector(argc, argv, 2));
         return run_chat(args);
+    } else if (command == "test") {
+        auto args = parse_test_args(argc, argv, 2);
+        return run_test(args);
     } else {
         print_error("未知子命令: " + command);
-        std::cout << "运行 '" << argv[0] << " --help' 查看帮助信息。" << std::endl;
+        ::print(MES::_inf, std::string("运行 '") + argv[0] + " --help' 查看帮助信息。");
         return 1;
     }
 }

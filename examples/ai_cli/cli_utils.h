@@ -206,6 +206,15 @@ struct circle_dataset {
 
 // ========== 参数解析辅助 ==========
 
+// 将 argv 子集转换为 vector（用于 argparse 解析）
+inline std::vector<std::string> argv_to_vector(int argc, char* argv[], int start_idx) {
+    std::vector<std::string> args;
+    for (int i = start_idx; i < argc; ++i) {
+        args.push_back(argv[i]);
+    }
+    return args;
+}
+
 inline std::vector<int> parse_layer_sizes(const std::string& str) {
     std::vector<int> sizes;
     std::stringstream ss(str);
@@ -256,14 +265,15 @@ struct perf_stats {
 
 inline void print_perf_stats(const std::string& label, const perf_stats& stats) {
     print_info(label + ":");
-    std::cout << "  次数: " << stats.count
-              << " | 最小: " << std::fixed << std::setprecision(3) << stats.min << "ms"
-              << " | 最大: " << stats.max << "ms"
-              << " | 平均: " << stats.avg << "ms"
-              << " | 中位数: " << stats.median << "ms"
-              << " | P95: " << stats.p95 << "ms"
-              << " | 标准差: " << stats.stddev << "ms"
-              << std::endl;
+    std::ostringstream oss;
+    oss << "  次数: " << stats.count
+        << " | 最小: " << std::fixed << std::setprecision(3) << stats.min << "ms"
+        << " | 最大: " << stats.max << "ms"
+        << " | 平均: " << stats.avg << "ms"
+        << " | 中位数: " << stats.median << "ms"
+        << " | P95: " << stats.p95 << "ms"
+        << " | 标准差: " << stats.stddev << "ms";
+    ::print(MES::_log, oss.str());
 }
 
 } // namespace ai_cli

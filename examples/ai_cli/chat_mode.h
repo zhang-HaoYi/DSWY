@@ -29,27 +29,32 @@ struct chat_args {
     bool interactive = true;
 };
 
-// 解析chat参数
-inline chat_args parse_chat_args(int argc, char* argv[], int start_idx) {
-    chat_args args;
-    for (int i = start_idx; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--backend" && i + 1 < argc)
-            args.backend = argv[++i];
-        else if (arg == "--model" && i + 1 < argc)
-            args.model = argv[++i];
-        else if (arg == "--stream")
-            args.stream = true;
-        else if (arg == "--system" && i + 1 < argc)
-            args.system_prompt = argv[++i];
-        else if (arg == "--temperature" && i + 1 < argc)
-            args.temperature = std::stof(argv[++i]);
-        else if (arg == "--max-tokens" && i + 1 < argc)
-            args.max_tokens = std::stoi(argv[++i]);
-        else if (arg == "--non-interactive")
-            args.interactive = false;
+// 解析chat参数（使用 argparse）
+inline chat_args parse_chat_args(const std::vector<std::string>& args_vec) {
+    chat_args ca;
+    argparse::ArgumentParser parser("ai_cli chat");
+    parser.set_description("LLM 客户端对话 - 支持多后端流式与非流式对话");
+    parser.add_argument("--backend", "-b").set_type<std::string>().set_default(std::string("ollama")).set_help("后端: openai, anthropic, ollama, mimo");
+    parser.add_argument("--model", "-m").set_type<std::string>().set_default(std::string("")).set_help("模型名称 (如: gpt-4o, llama3)");
+    parser.add_argument("--stream", "-s").set_boolean();
+    parser.add_argument("--system").set_type<std::string>().set_default(std::string("你是一个有用的助手")).set_help("系统提示词");
+    parser.add_argument("--temperature", "-t").set_type<double>().set_default(0.7).set_help("温度参数");
+    parser.add_argument("--max-tokens").set_type<int>().set_default(2048).set_help("最大 token 数");
+    parser.add_argument("--non-interactive").set_boolean();
+
+    try {
+        auto parsed = parser.parse_args(args_vec);
+        ca.backend = parsed.get<std::string>("backend");
+        ca.model = parsed.get<std::string>("model");
+        ca.stream = parsed.has("stream");
+        ca.system_prompt = parsed.get<std::string>("system");
+        ca.temperature = static_cast<float>(parsed.get<double>("temperature"));
+        ca.max_tokens = parsed.get<int>("max-tokens");
+        ca.interactive = !parsed.has("non-interactive");
+    } catch (const std::exception& e) {
+        print_error(std::string("chat 参数解析错误: ") + e.what());
     }
-    return args;
+    return ca;
 }
 
 // 非流式聊天
@@ -64,12 +69,13 @@ inline void chat_non_streaming(AI::llm::llm_client* client,
             return;
         }
 
-        // 输出回复
-        std::cout << ansi::cyan << response.content << ansi::reset << std::endl;
+        // 输出内容（去除传入时带的样式，由::print统一管理）
+        ::print(MES::_inf, response.content);
 
         // 显示Token用量
         if (response.total_tokens > 0) {
-            std::cout << "\n";
+            // 输出空行
+    std::cout << "\n";
             print_info("Token: " + std::to_string(response.prompt_tokens) + "↑ + "
                        + std::to_string(response.completion_tokens) + "↓ = "
                        + std::to_string(response.total_tokens) + " 总计");
@@ -87,8 +93,7 @@ inline void chat_streaming(AI::llm::llm_client* client,
         std::string full_content;
         bool has_output = false;
 
-        std::cout << ansi::cyan;
-
+        // 开始流式输出前不需要手动设置样式
         client->chat_stream(messages,
             [&full_content, &has_output](const AI::llm::llm_stream_chunk& chunk) -> bool {
                 if (chunk.done) {
@@ -104,7 +109,7 @@ inline void chat_streaming(AI::llm::llm_client* client,
 
                 // 输出推理内容（如果支持）
                 if (!chunk.delta_reasoning_content.empty()) {
-                    std::cout << ansi::dim << chunk.delta_reasoning_content << ansi::cyan;
+                    std::cout << chunk.delta_reasoning_content << std::flush;
                 }
 
                 return true;
@@ -112,13 +117,12 @@ inline void chat_streaming(AI::llm::llm_client* client,
             options
         );
 
-        std::cout << ansi::reset << std::endl;
+        std::cout << std::endl;
 
         if (!has_output) {
             print_warn("未收到回复内容");
         }
     } catch (const std::exception& e) {
-        std::cout << ansi::reset;
         print_error("流式请求失败: " + std::string(e.what()));
     }
 }
@@ -126,18 +130,18 @@ inline void chat_streaming(AI::llm::llm_client* client,
 // 显示聊天历史
 inline void print_message(const AI::llm::llm_message& msg) {
     std::string role_str = AI::llm::to_string(msg.role);
+    std::string prefix;
 
     if (role_str == "user") {
-        std::cout << ansi::green << "\n[用户] ";
+        prefix = "\n[用户] ";
     } else if (role_str == "assistant") {
-        std::cout << ansi::cyan << "\n[助手] ";
+        prefix = "\n[助手] ";
     } else if (role_str == "system") {
-        std::cout << ansi::yellow << "\n[系统] ";
+        prefix = "\n[系统] ";
     } else {
-        std::cout << "\n[" << role_str << "] ";
+        prefix = "\n[" + role_str + "] ";
     }
-    std::cout << ansi::reset;
-    std::cout << msg.content << std::endl;
+    ::print(MES::_inf, prefix + msg.content);
 }
 
 // chat 子命令入口
@@ -240,11 +244,11 @@ inline int run_chat(chat_args args) {
 
         if (user_input == "/help") {
             print_title("帮助");
-            std::cout << "  /quit   退出对话" << std::endl;
-            std::cout << "  /exit   退出对话" << std::endl;
-            std::cout << "  /clear  清空对话历史" << std::endl;
-            std::cout << "  /help   显示此帮助" << std::endl;
-            std::cout << "  /stream 切换流式模式" << std::endl;
+            ::print(MES::_inf, "  /quit   退出对话");
+            ::print(MES::_inf, "  /exit   退出对话");
+            ::print(MES::_inf, "  /clear  清空对话历史");
+            ::print(MES::_inf, "  /help   显示此帮助");
+            ::print(MES::_inf, "  /stream 切换流式模式");
             continue;
         }
 

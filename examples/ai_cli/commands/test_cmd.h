@@ -39,13 +39,13 @@ inline test_args parse_test_args(int argc, char* argv[], int start_idx) {
     args.sub_command = argv[start_idx];
 
     // 收集剩余参数，分别传递给各子命令解析
+    auto sub_args = argv_to_vector(argc, argv, start_idx + 1);
     if (args.sub_command == "bench") {
-        // 收集 --layers, --iterations, --backend, --batch-size, --warmup, --verbose
-        args.bench_opt = parse_bench_args(argc, argv, start_idx + 1);
+        args.bench_opt = parse_bench_args(sub_args);
     } else if (args.sub_command == "gpu") {
-        args.gpu_opt = parse_gpu_args(argc, argv, start_idx + 1);
+        args.gpu_opt = parse_gpu_args(sub_args);
     } else if (args.sub_command == "yolov8") {
-        args.yolov8_opt = parse_yolov8_args(argc, argv, start_idx + 1);
+        args.yolov8_opt = parse_yolov8_args(sub_args);
     }
     // "all" 不需要额外参数
 
@@ -54,13 +54,13 @@ inline test_args parse_test_args(int argc, char* argv[], int start_idx) {
 
 // 打印 test 帮助
 inline void print_test_help() {
-    std::cout << "用法: ai_cli test <sub-command> [options]\n";
-    std::cout << "\n测试子命令:\n";
-    std::cout << "  bench       性能基准测试（前向/反向传播吞吐量）\n";
-    std::cout << "  gpu         GPU 后端测试（缓冲区/矩阵乘法/激活函数）\n";
-    std::cout << "  yolov8      YOLOv8 兼容层测试（算子评估/层测试/NMS）\n";
-    std::cout << "  all         运行所有测试\n";
-    std::cout << "\n运行 'ai_cli test <sub-command> --help' 查看子命令特定帮助。\n";
+    ::print(MES::_inf, "用法: ai_cli test <sub-command> [options]");
+    ::print(MES::_inf, "测试子命令:");
+    ::print(MES::_inf, "  bench       性能基准测试（前向/反向传播吞吐量）");
+    ::print(MES::_inf, "  gpu         GPU 后端测试（缓冲区/矩阵乘法/激活函数）");
+    ::print(MES::_inf, "  yolov8      YOLOv8 兼容层测试（算子评估/层测试/NMS）");
+    ::print(MES::_inf, "  all         运行所有测试");
+    ::print(MES::_inf, "运行 'ai_cli test <sub-command> --help' 查看子命令特定帮助。");
 }
 
 // test 子命令入口

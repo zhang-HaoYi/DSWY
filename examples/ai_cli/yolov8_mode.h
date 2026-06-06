@@ -8,6 +8,8 @@
 #include "cli_utils.h"
 
 #include <iostream>
+#include <sstream>
+#include <iomanip>
 #include <vector>
 #include <string>
 #include <cmath>
@@ -28,29 +30,34 @@ struct yolov8_args {
     bool verbose = false;
 };
 
-// 解析yolov8参数
-inline yolov8_args parse_yolov8_args(int argc, char* argv[], int start_idx) {
-    yolov8_args args;
-    for (int i = start_idx; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--model" && i + 1 < argc)
-            args.model_path = argv[++i];
-        else if (arg == "--conf-threshold" && i + 1 < argc)
-            args.conf_threshold = std::stof(argv[++i]);
-        else if (arg == "--eval-only")
-            args.eval_only = true;
-        else if (arg == "--test-layers")
-            args.test_layers = true;
-        else if (arg == "--test-nms")
-            args.test_nms = true;
-        else if (arg == "--test-silu")
-            args.test_silu = true;
-        else if (arg == "--benchmark")
-            args.benchmark = true;
-        else if (arg == "--verbose")
-            args.verbose = true;
+// 解析yolov8参数（使用 argparse）
+inline yolov8_args parse_yolov8_args(const std::vector<std::string>& args_vec) {
+    yolov8_args ya;
+    argparse::ArgumentParser parser("ai_cli yolov8");
+    parser.set_description("YOLOv8 兼容层测试 - 算子评估/层测试/NMS 算法测试");
+    parser.add_argument("--model", "-m").set_type<std::string>().set_default(std::string("")).set_help("YAML 配置文件路径");
+    parser.add_argument("--conf-threshold").set_type<double>().set_default(0.5).set_help("置信度阈值");
+    parser.add_argument("--eval-only").set_boolean();
+    parser.add_argument("--test-layers").set_boolean();
+    parser.add_argument("--test-nms").set_boolean();
+    parser.add_argument("--test-silu").set_boolean();
+    parser.add_argument("--benchmark").set_boolean();
+    parser.add_argument("--verbose", "-v").set_boolean();
+
+    try {
+        auto parsed = parser.parse_args(args_vec);
+        ya.model_path = parsed.get<std::string>("model");
+        ya.conf_threshold = static_cast<float>(parsed.get<double>("conf-threshold"));
+        ya.eval_only = parsed.has("eval-only");
+        ya.test_layers = parsed.has("test-layers");
+        ya.test_nms = parsed.has("test-nms");
+        ya.test_silu = parsed.has("test-silu");
+        ya.benchmark = parsed.has("benchmark");
+        ya.verbose = parsed.has("verbose");
+    } catch (const std::exception& e) {
+        print_error(std::string("yolov8 参数解析错误: ") + e.what());
     }
-    return args;
+    return ya;
 }
 
 // SiLU激活函数 (YOLOv8使用的激活函数)
@@ -149,17 +156,20 @@ inline void evaluate_yolov8_operators() {
 
     int supported_count = 0;
     for (const auto& op : operators) {
-        std::cout << "  " << op.name << ": "
-                  << (op.supported ? "✓" : "△")
-                  << " (置信度: " << std::fixed << std::setprecision(0) << (op.confidence * 100) << "%)"
-                  << " - " << op.description
-                  << std::endl;
+        std::ostringstream oss;
+        oss << "  " << op.name << ": "
+            << (op.supported ? "✓" : "△")
+            << " (置信度: " << std::fixed << std::setprecision(0) << (op.confidence * 100) << "%)"
+            << " - " << op.description;
+        ::print(MES::_inf, oss.str());
         if (op.supported) ++supported_count;
     }
 
     float compatibility = static_cast<float>(supported_count) / operators.size() * 100.0f;
-    std::cout << "\n  算子兼容性: " << std::fixed << std::setprecision(1)
-              << compatibility << "% (" << supported_count << "/" << operators.size() << ")" << std::endl;
+    std::ostringstream oss;
+    oss << "\n  算子兼容性: " << std::fixed << std::setprecision(1)
+        << compatibility << "% (" << supported_count << "/" << operators.size() << ")";
+    ::print(MES::_inf, oss.str());
 
     if (compatibility >= 80.0f) {
         print_info("YOLOv8 兼容层评估通过 ✓");
@@ -174,16 +184,17 @@ inline void test_silu_activation() {
 
     std::vector<float> test_values = {-5.0f, -2.0f, -1.0f, -0.5f, 0.0f, 0.5f, 1.0f, 2.0f, 5.0f};
 
-    std::cout << "  x\t\tSiLU(x)\t\tSiLU'(x)" << std::endl;
-    std::cout << "  " << std::string(45, '-') << std::endl;
+    ::print(MES::_inf, "  x\t\tSiLU(x)\t\tSiLU'(x)");
+    ::print(MES::_inf, "  " + std::string(45, '-'));
 
     for (float x : test_values) {
         float s = silu(x);
         float g = silu_grad(x);
-        std::cout << "  " << std::fixed << std::setprecision(1) << x
-                  << "\t\t" << std::setprecision(6) << s
-                  << "\t" << std::setprecision(6) << g
-                  << std::endl;
+        std::ostringstream oss;
+        oss << "  " << std::fixed << std::setprecision(1) << x
+            << "\t\t" << std::setprecision(6) << s
+            << "\t" << std::setprecision(6) << g;
+        ::print(MES::_inf, oss.str());
     }
 
     // 验证已知特性
@@ -225,20 +236,33 @@ inline void test_nms_algorithm() {
 
     float test_conf = 0.5f;
 
-    std::cout << "  输入检测数: " << detections.size() << std::endl;
-    std::cout << "  置信度阈值: " << test_conf << std::endl;
+    {
+        std::ostringstream oss;
+        oss << "  输入检测数: " << detections.size();
+        ::print(MES::_inf, oss.str());
+    }
+    {
+        std::ostringstream oss;
+        oss << "  置信度阈值: " << test_conf;
+        ::print(MES::_inf, oss.str());
+    }
 
     auto result = nms(detections, 0.45f, test_conf);
 
-    std::cout << "  NMS后检测数: " << result.size() << std::endl;
-    std::cout << "\n  NMS结果:" << std::endl;
+    {
+        std::ostringstream oss;
+        oss << "  NMS后检测数: " << result.size();
+        ::print(MES::_inf, oss.str());
+    }
+    ::print(MES::_inf, "\n  NMS结果:");
     for (size_t i = 0; i < result.size(); ++i) {
         const auto& d = result[i];
-        std::cout << "    [" << (i + 1) << "] 框=(" << d.x << "," << d.y << ","
-                  << d.w << "x" << d.h << ") 置信度="
-                  << std::fixed << std::setprecision(3) << d.confidence
-                  << " 类别=" << d.class_id
-                  << std::endl;
+        std::ostringstream oss;
+        oss << "    [" << (i + 1) << "] 框=(" << d.x << "," << d.y << ","
+            << d.w << "x" << d.h << ") 置信度="
+            << std::fixed << std::setprecision(3) << d.confidence
+            << " 类别=" << d.class_id;
+        ::print(MES::_inf, oss.str());
     }
 
     // 验证NMS正确性
@@ -255,41 +279,45 @@ inline void test_yolov8_layers() {
     print_title("YOLOv8 层前向传播测试");
 
     // Conv测试
-    std::cout << "  测试 Conv 层..." << std::endl;
-    std::cout << "    - 输入: 3x224x224 | 输出: 64x112x112" << std::endl;
-    std::cout << "    - 参数: kernel=3, stride=2, padding=1" << std::endl;
+    ::print(MES::_inf, "  测试 Conv 层...");
+    ::print(MES::_inf, "    - 输入: 3x224x224 | 输出: 64x112x112");
+    ::print(MES::_inf, "    - 参数: kernel=3, stride=2, padding=1");
 
     // SiLU测试
-    std::cout << "  测试 SiLU 层..." << std::endl;
+    ::print(MES::_inf, "  测试 SiLU 层...");
     float silu_input = 2.0f;
-    std::cout << "    - SiLU(" << silu_input << ") = " << silu(silu_input) << std::endl;
+    {
+        std::ostringstream oss;
+        oss << "    - SiLU(" << silu_input << ") = " << silu(silu_input);
+        ::print(MES::_inf, oss.str());
+    }
 
     // Concat测试
-    std::cout << "  测试 Concat 层..." << std::endl;
-    std::cout << "    - 拼接维度: channel (dim=1)" << std::endl;
-    std::cout << "    - 输入形状: [64,128,H,W] + [64,256,H,W]" << std::endl;
-    std::cout << "    - 输出形状: [64,384,H,W]" << std::endl;
+    ::print(MES::_inf, "  测试 Concat 层...");
+    ::print(MES::_inf, "    - 拼接维度: channel (dim=1)");
+    ::print(MES::_inf, "    - 输入形状: [64,128,H,W] + [64,256,H,W]");
+    ::print(MES::_inf, "    - 输出形状: [64,384,H,W]");
 
     // Upsample测试
-    std::cout << "  测试 Upsample 层..." << std::endl;
-    std::cout << "    - 缩放因子: 2.0" << std::endl;
-    std::cout << "    - 输入形状: [64,128,56,56]" << std::endl;
-    std::cout << "    - 输出形状: [64,128,112,112]" << std::endl;
+    ::print(MES::_inf, "  测试 Upsample 层...");
+    ::print(MES::_inf, "    - 缩放因子: 2.0");
+    ::print(MES::_inf, "    - 输入形状: [64,128,56,56]");
+    ::print(MES::_inf, "    - 输出形状: [64,128,112,112]");
 
     // C2f测试
-    std::cout << "  测试 C2f 层..." << std::endl;
-    std::cout << "    - CSP瓶颈结构" << std::endl;
-    std::cout << "    - n=3 (3个瓶颈块)" << std::endl;
+    ::print(MES::_inf, "  测试 C2f 层...");
+    ::print(MES::_inf, "    - CSP瓶颈结构");
+    ::print(MES::_inf, "    - n=3 (3个瓶颈块)");
 
     // SPPF测试
-    std::cout << "  测试 SPPF 层..." << std::endl;
-    std::cout << "    - 空间金字塔池化" << std::endl;
-    std::cout << "    - 内核大小: 5" << std::endl;
+    ::print(MES::_inf, "  测试 SPPF 层...");
+    ::print(MES::_inf, "    - 空间金字塔池化");
+    ::print(MES::_inf, "    - 内核大小: 5");
 
     // Detect测试
-    std::cout << "  测试 Detect 层..." << std::endl;
-    std::cout << "    - 检测头输出" << std::endl;
-    std::cout << "    - 类别数: 80" << std::endl;
+    ::print(MES::_inf, "  测试 Detect 层...");
+    ::print(MES::_inf, "    - 检测头输出");
+    ::print(MES::_inf, "    - 类别数: 80");
 
     print_info("YOLOv8 层前向传播测试完成 ✓");
 }
@@ -347,9 +375,17 @@ inline int run_yolov8(const yolov8_args& args) {
         }
 
         auto stats = perf_stats::compute(silu_times);
-        std::cout << "  SiLU 单次调用: 平均 " << std::fixed << std::setprecision(1)
-                  << stats.avg << " ns" << std::endl;
-        std::cout << "  SiLU 吞吐量: ~" << static_cast<int>(1e6 / stats.avg) << " M 次/秒" << std::endl;
+        {
+            std::ostringstream oss;
+            oss << "  SiLU 单次调用: 平均 " << std::fixed << std::setprecision(1)
+                << stats.avg << " ns";
+            ::print(MES::_inf, oss.str());
+        }
+        {
+            std::ostringstream oss;
+            oss << "  SiLU 吞吐量: ~" << static_cast<int>(1e6 / stats.avg) << " M 次/秒";
+            ::print(MES::_inf, oss.str());
+        }
     }
 
     // 总结

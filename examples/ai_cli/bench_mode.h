@@ -29,25 +29,30 @@ struct bench_args {
     bool verbose = false;
 };
 
-// 解析bench参数
-inline bench_args parse_bench_args(int argc, char* argv[], int start_idx) {
-    bench_args args;
-    for (int i = start_idx; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--layers" && i + 1 < argc)
-            args.layers = parse_layer_sizes(argv[++i]);
-        else if (arg == "--iterations" && i + 1 < argc)
-            args.iterations = std::stoi(argv[++i]);
-        else if (arg == "--batch-size" && i + 1 < argc)
-            args.batch_size = std::stoi(argv[++i]);
-        else if (arg == "--warmup" && i + 1 < argc)
-            args.warmup = std::stoi(argv[++i]);
-        else if (arg == "--backend" && i + 1 < argc)
-            args.backend = argv[++i];
-        else if (arg == "--verbose")
-            args.verbose = true;
+// 解析bench参数（使用 argparse）
+inline bench_args parse_bench_args(const std::vector<std::string>& args_vec) {
+    bench_args ba;
+    argparse::ArgumentParser parser("ai_cli bench");
+    parser.set_description("性能基准测试 - 测量前向/反向传播吞吐量");
+    parser.add_argument("--layers", "-l").set_type<std::string>().set_default(std::string("784,256,10")).set_help("层结构，逗号分隔");
+    parser.add_argument("--iterations", "-i").set_type<int>().set_default(100).set_help("迭代次数");
+    parser.add_argument("--batch-size", "-b").set_type<int>().set_default(32).set_help("批大小");
+    parser.add_argument("--warmup", "-w").set_type<int>().set_default(10).set_help("预热次数");
+    parser.add_argument("--backend").set_type<std::string>().set_default(std::string("cpu")).set_help("计算后端 (cpu/gpu)");
+    parser.add_argument("--verbose", "-v").set_boolean();
+
+    try {
+        auto parsed = parser.parse_args(args_vec);
+        try { ba.layers = parse_layer_sizes(parsed.get<std::string>("layers")); } catch (...) {}
+        ba.iterations = parsed.get<int>("iterations");
+        ba.batch_size = parsed.get<int>("batch-size");
+        ba.warmup = parsed.get<int>("warmup");
+        ba.backend = parsed.get<std::string>("backend");
+        ba.verbose = parsed.has("verbose");
+    } catch (const std::exception& e) {
+        print_error(std::string("bench 参数解析错误: ") + e.what());
     }
-    return args;
+    return ba;
 }
 
 // 生成随机输入数据
