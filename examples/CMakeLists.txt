@@ -49,51 +49,27 @@ else()
     target_link_libraries(example_aria2 PRIVATE mylib_message)
 endif()
 
-# 测试 AI 模块
-find_package(httplib QUIET)
+# 统一AI测试程序（多模块结构，替换旧 ai_cli.cpp）
+# 子命令: bench / train / gpu / yolov8 / chat
+add_executable(ai_cli
+    ai_cli/main.cpp
+)
+target_include_directories(ai_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ai_cli)
+target_link_libraries(ai_cli PRIVATE mylib_AI mylib_ai_network mylib_argparse)
 
-if(nlohmann_json_FOUND)
-    add_executable(example_AI test_AI.cpp)
-    target_link_libraries(example_AI PRIVATE mylib_AI)
-    target_compile_definitions(example_AI PRIVATE AI_NETWORK_ENABLED)
-    if(httplib_FOUND)
-        target_compile_definitions(example_AI PRIVATE AI_CLIENT_ENABLED)
-    endif()
-else()
-    add_executable(example_AI test_AI.cpp)
-    target_link_libraries(example_AI PRIVATE mylib_message)
+# Windows平台：避免 winsock.h/winsock2.h 冲突
+if(WIN32)
+    target_compile_definitions(ai_cli PRIVATE WIN32_LEAN_AND_MEAN)
 endif()
 
-# 测试 AI 网络模块（编译库）
+# 最简 network.h 编译测试
+add_executable(test_net_minimal test_network_minimal.cpp)
+target_link_libraries(test_net_minimal PRIVATE mylib_ai_network mylib_message)
 if(nlohmann_json_FOUND)
-    add_executable(example_ai_network test_ai_network.cpp)
-    target_link_libraries(example_ai_network PRIVATE 
-        mylib_ai_network
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ai_network_gpu>
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
-    )
-    target_compile_definitions(example_ai_network PRIVATE AI_NETWORK_ENABLED AI_GPU_ENABLED)
-else()
-    add_executable(example_ai_network test_ai_network.cpp)
-    target_link_libraries(example_ai_network PRIVATE mylib_message)
+    target_compile_definitions(ai_cli PRIVATE AI_NETWORK_ENABLED)
 endif()
-
-# 测试 AI 网络 GPU 后端
-find_package(OpenGL QUIET)
-find_package(GLEW QUIET)
-
-if(OpenGL_FOUND AND GLEW_FOUND AND nlohmann_json_FOUND)
-    add_executable(example_ai_network_gpu test_ai_network_gpu.cpp)
-    target_link_libraries(example_ai_network_gpu PRIVATE 
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ai_network_gpu>
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
-    )
-    target_compile_definitions(example_ai_network_gpu PRIVATE AI_GPU_ENABLED)
-else()
-    add_executable(example_ai_network_gpu test_ai_network_gpu.cpp)
-    target_link_libraries(example_ai_network_gpu PRIVATE mylib_message)
+if(httplib_FOUND)
+    target_compile_definitions(ai_cli PRIVATE AI_CLIENT_ENABLED)
 endif()
 
 # 测试 CV_frame 模块
@@ -152,6 +128,41 @@ endif()
 add_executable(example_ui test_ui.cpp)
 target_link_libraries(example_ui PRIVATE mylib_UI mylib_message)
 
+# 测试 VSCode 风格文本编辑器
+add_executable(example_editor test_editor.cpp)
+target_link_libraries(example_editor PRIVATE mylib_UI mylib_message)
+
+# 测试 VSCode 风格文本编辑器窗口（完整窗口示例，支持多后端）
+find_package(SDL2 QUIET)
+find_package(SDL2_image QUIET)
+find_package(SDL2_ttf QUIET)
+
+message(STATUS "SDL2_FOUND=${SDL2_FOUND}, SDL2_image_FOUND=${SDL2_image_FOUND}, SDL2_ttf_FOUND=${SDL2_ttf_FOUND}")
+
+if(SDL2_FOUND AND SDL2_image_FOUND AND SDL2_ttf_FOUND)
+    add_executable(example_editor_window test_editor_window.cpp)
+    # 获取SDL2包含路径
+    get_target_property(SDL2_INC SDL2::SDL2 INTERFACE_INCLUDE_DIRECTORIES)
+    message(STATUS "SDL2包含路径: ${SDL2_INC}")
+    if(SDL2_INC)
+        target_include_directories(example_editor_window PRIVATE ${SDL2_INC})
+    endif()
+    target_link_libraries(example_editor_window PRIVATE 
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+        mylib_UI
+        mylib_message
+        mylib_rhi
+        SDL2::SDL2
+        SDL2::SDL2main
+        SDL2_image::SDL2_image
+        SDL2_ttf::SDL2_ttf
+    )
+    target_compile_definitions(example_editor_window PRIVATE SDL2_BACKEND_ENABLED)
+else()
+    add_executable(example_editor_window test_editor_window.cpp)
+    target_link_libraries(example_editor_window PRIVATE mylib_message)
+endif()
+
 # 测试 UI SDL2 后端
 find_package(SDL2 QUIET)
 
@@ -173,22 +184,4 @@ target_link_libraries(example_ui_rhi PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
 )
 
-# 测试 YOLOv8 兼容层
-if(nlohmann_json_FOUND)
-    add_executable(example_yolov8 test_yolov8.cpp)
-    target_link_libraries(example_yolov8 PRIVATE 
-        mylib_ai_network
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ai_network_gpu>
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
-    )
-    target_compile_definitions(example_yolov8 PRIVATE AI_NETWORK_ENABLED YOLOV8_COMPATIBLE_ENABLED)
-    # 如果 OpenCV 可用，添加图像处理支持
-    if(OpenCV_FOUND)
-        target_link_libraries(example_yolov8 PRIVATE mylib_CV_frame ${OpenCV_LIBS})
-        target_compile_definitions(example_yolov8 PRIVATE CV_FRAME_ENABLED)
-    endif()
-else()
-    add_executable(example_yolov8 test_yolov8.cpp)
-    target_link_libraries(example_yolov8 PRIVATE mylib_message)
-endif()
+# YOLOv8 测试已合并到 ai_cli （旧文件 test_yolov8.cpp 已删除）

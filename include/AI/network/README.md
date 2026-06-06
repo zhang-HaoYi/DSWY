@@ -1,6 +1,6 @@
 # AI Network 模块
 
-神经网络计算模块，提供完整的深度学习基础设施，包括网络层、激活函数、损失函数、优化器、GPU 加速、强化学习支持、YOLOv8 兼容层和统一 API。
+神经网络计算模块，提供完整的深度学习基础设施，包括网络层、激活函数、损失函数、优化器、GPU 加速、强化学习支持、YOLOv8 兼容层、HTTP连接池和统一 API（PyTorch/Keras 风格）。
 
 ## 目录结构
 
@@ -8,41 +8,45 @@
 network/
 ├── network.h              # 模块统一入口头文件
 ├── core/                  # 核心组件
+│   ├── error.h            # 统一错误处理 (result<T> + network_error) [新增]
 │   ├── activate.h         # 激活函数（ReLU、Sigmoid、Tanh、LeakyReLU、SiLU等）
-│   ├── loss.h             # 损失函数（MSE、交叉熵、Huber 等）
-│   ├── optimizer.h        # 优化器（SGD、Adam、AdamW）及学习率调度器
+│   ├── loss.h/.cpp        # 损失函数（MSE、交叉熵、Huber 等）
+│   ├── optimizer.h/.cpp   # 优化器（SGD、Adam、AdamW）及学习率调度器
 │   └── parallel.h         # 并行计算（线程池、并行算法）
+├── client/                # HTTP客户端工具 [新增]
+│   └── http_connection_pool.h  # HTTP连接池（线程安全、健康检查、自动重连）
 ├── gpu/                   # GPU 加速
 │   ├── gpu_backend.h      # GPU 计算后端（DX12/OpenGL）
 │   └── compute_shaders.h  # 计算着色器（矩阵乘法、卷积、激活函数）
 ├── layers/                # 网络层
-│   ├── layer.h            # 全连接层基类
-│   ├── dense_layer.h      # 全连接层（支持 GPU）
-│   ├── conv_layer.h       # 卷积层、池化层、展平层
-│   └── norm_layer.h       # 归一化层（BatchNorm、Dropout）
+│   ├── layer.h/.cpp       # 全连接层基类
+│   ├── dense_layer.h/.cpp # 全连接层（支持 GPU）
+│   ├── conv_layer.h/.cpp  # 卷积层、池化层、展平层 [拆分为.h+.cpp]
+│   └── norm_layer.h/.cpp  # 归一化层（BatchNorm、Dropout）[拆分为.h+.cpp]
 ├── models/                # 网络模型
-│   └── ann_network.h      # 人工神经网络（MLP）
+│   └── ann_network.h/.cpp # 人工神经网络（MLP, Adam bug已修复）
 ├── rl/                    # 强化学习
 │   └── q_learning.h       # Q-Learning 算法
-├── Compatible/            # 兼容层（v1.0 新增）
-│   ├── compatible_base.h  # 基类接口（integration_result, integration_candidate）
+├── Compatible/            # 兼容层（v1.0）
+│   ├── compatible_base.h  # 基类接口
 │   ├── operator_evaluator.h # 算子评估器
 │   ├── component_merger.h # 组件合并器
 │   ├── third_party_review.h # 第三方库评审
+│   ├── compatible_gpu_backend.h
 │   └── yolov8/           # YOLOv8 专用兼容层
-│       ├── yolov8.h      # 统一入口（模型变体、缩放参数）
+│       ├── yolov8.h      # 统一入口
 │       ├── core/         # 核心组件（SiLU、边界框工具、NMS）
 │       ├── layers/       # YOLOv8 特有层（C2f、SPPF、检测头）
 │       └── parser/       # 自有 YAML 解析器
 └── api/                   # 统一 API（PyTorch/Keras 风格）
     ├── network_base.h    # 抽象基类 + 工厂模式
-    ├── network.h         # AI::network::network 统一网络类
-    ├── trainer.h         # 训练器与训练配置
+    ├── network.h         # 继承 network_base 的统一网络类 [重构]
+    ├── native_network.h  # 原生网络适配器（ann_network -> network_base）[新增]
+    ├── trainer.h         # 训练器与训练配置（复用 core/optimizer 调度器）
     ├── inference.h       # 推理器与推理配置
     ├── data_loader.h     # 数据加载器（仿 PyTorch DataLoader）
     ├── model_io.h        # 模型序列化
-    ├── metrics.h         # 性能指标
-    └── network_test.h    # 单元测试框架
+    └── metrics.h         # 性能指标（复用 core/loss 函数）
 ```
 
 ## 核心组件说明
@@ -309,6 +313,81 @@ float sum = parallel_reduce(data, 0.0f, [](float a, float b) {
 });
 ```
 
+### 统一错误处理 (core/error.h) [新增]
+
+使用 `result<T>` 模式替代异常，提供统一的错误处理机制：
+
+```cpp
+#include "AI/network/core/error.h"
+
+using namespace AI::network;
+
+// 函数返回 result<T>
+result<float> safe_divide(float a, float b) {
+    if (b == 0.0f) {
+        return result<float>::failure(
+            network_error::invalid_argument,
+            "除数不能为零");
+    }
+    return result<float>::success(a / b);
+}
+
+// 使用 result
+auto r = safe_divide(10.0f, 2.0f);
+if (r.ok()) {
+    std::cout << "结果: " << r.value() << std::endl;
+} else {
+    std::cerr << "错误: " << r.message << std::endl;
+}
+```
+
+### HTTP 连接池 (client/http_connection_pool.h) [新增]
+
+线程安全的 HTTP 连接池管理器，支持健康检查和自动重连：
+
+```cpp
+#include "AI/network/client/http_connection_pool.h"
+
+using namespace AI::network::client;
+
+// 创建连接池
+auto pool = create_connection_pool("localhost", 11434, 4);
+
+// RAII 方式获取/归还连接
+{
+    pooled_connection conn(pool);
+    if (conn.valid()) {
+        auto res = conn->Get("/api/tags");
+        // 自动归还到连接池
+    }
+}
+
+// 查看更多状态
+auto status = pool->get_status();
+std::cout << "可用连接: " << status.available << std::endl;
+```
+
+### ai_cli 统一CLI工具 [新增]
+
+仿照 llama.cpp 设计的统一命令行工具，位于 `examples/ai_cli/`：
+
+```bash
+# 性能基准测试
+ai_cli bench --layers 784,256,10 --iterations 1000
+
+# 神经网络训练演示
+ai_cli train --dataset xor --epochs 1000 --lr 0.01
+
+# GPU后端测试
+ai_cli gpu --backend opengl --test all
+
+# YOLOv8兼容层测试
+ai_cli yolov8 --test-layers --test-nms --test-silu
+
+# LLM客户端对话
+ai_cli chat --backend ollama --model llama3 --stream
+```
+
 ## 依赖关系
 
 ### 外部依赖
@@ -316,6 +395,7 @@ float sum = parallel_reduce(data, 0.0f, [](float a, float b) {
 | 库 | 用途 | 头文件 |
 |----|------|--------|
 | nlohmann/json | JSON 序列化 | `<nlohmann/json.hpp>` |
+| httplib | HTTP 客户端 | `<httplib.h>` |
 | C++ 标准库 | 线程、算法等 | `<vector>`, `<thread>`, `<cmath>` 等 |
 
 ### 内部依赖
@@ -324,28 +404,32 @@ float sum = parallel_reduce(data, 0.0f, [](float a, float b) {
 network.h (统一入口)
     │
     ├── core/
+    │   ├── error.h        (无外部依赖)
     │   ├── activate.h    (无依赖)
     │   ├── loss.h        → message/print.hpp
     │   ├── optimizer.h   → message/print.hpp
     │   └── parallel.h    → message/print.hpp
+    │
+    ├── client/             [新增]
+    │   └── http_connection_pool.h → httplib.h
     │
     ├── gpu/
     │   ├── gpu_backend.h → rhi/rhi.h, core/parallel.h, message/print.hpp
     │   └── compute_shaders.h (无依赖)
     │
     ├── layers/
-    │   ├── layer.h       → core/activate.h, message/print.hpp
-    │   ├── dense_layer.h → core/activate.h, gpu/gpu_backend.h, message/print.hpp
-    │   ├── conv_layer.h  → core/activate.h, gpu/gpu_backend.h, message/print.hpp
-    │   └── norm_layer.h  → message/print.hpp
+    │   ├── layer.h/.cpp   → core/activate.h, message/print.hpp
+    │   ├── dense_layer.h/.cpp → core/activate.h, gpu/gpu_backend.h, message/print.hpp
+    │   ├── conv_layer.h/.cpp → core/activate.h, gpu/gpu_backend.h, message/print.hpp
+    │   └── norm_layer.h/.cpp → message/print.hpp
     │
     ├── models/
-    │   └── ann_network.h → core/activate.h, layers/layer.h
+    │   └── ann_network.h/.cpp → core/activate.h, layers/layer.h
     │
     ├── rl/
     │   └── q_learning.h  → nlohmann/json.hpp
     │
-    ├── Compatible/       # v1.0 新增
+    ├── Compatible/         # v1.0
     │   ├── compatible_base.h → message/print.hpp
     │   ├── operator_evaluator.h → compatible_base.h
     │   ├── component_merger.h → compatible_base.h
@@ -358,32 +442,45 @@ network.h (统一入口)
     │       ├── layers/*.h → core/* + layers/conv_layer.h
     │       └── parser/yaml_parser.h (无外部依赖)
     │
-    └── api/               # v1.0 新增
+    └── api/                # v1.0 [重构]
         ├── network_base.h → message/print.hpp (需 #undef ERROR for Windows)
-        ├── network.h → network_base.h + trainer.h + inference.h
-        ├── trainer.h → message/print.hpp
+        ├── native_network.h → network_base.h, models/ann_network.h [新增]
+        ├── network.h → network_base.h + native_network.h + trainer.h + inference.h
+        ├── trainer.h → core/optimizer.h (复用调度器)
         ├── inference.h → message/print.hpp
         ├── data_loader.h → message/print.hpp
         ├── model_io.h → nlohmann/json.hpp
-        ├── metrics.h (无外部依赖)
-        └── network_test.h → network.h
+        └── metrics.h → core/loss.h (复用损失函数)
 ```
 
 ## 命名空间
 
 ```cpp
-AI::network::core              // 核心组件
+AI::network::core              // 核心组件（+ error.h）
 AI::network::core::loss        // 损失函数
 AI::network::core::parallel    // 并行计算
+AI::network::client            // HTTP客户端工具 [新增]
 AI::network::gpu               // GPU 加速
 AI::network::gpu::shaders      // 计算着色器
 AI::network::layers            // 网络层
 AI::network::models            // 网络模型
 AI::network::rl                // 强化学习
-AI::network::compatible        // 兼容层（v1.0）
+AI::network::compatible        // 兼容层
 AI::network::compatible::yolov8  // YOLOv8 兼容层
-AI::network::api               // 统一 API（v1.0）
+AI::network::api               // 统一 API [重构]
 ```
+
+## 重构变更记录 (v2.0)
+
+| 变更项 | 说明 |
+|--------|------|
+| Adam 优化器 Bug 修复 | 分母使用二阶矩 `v` 而非一阶矩 `mw` |
+| network 继承 network_base | 支持 NATIVE/BLACKBOX/HYBRID 网络 |
+| 统一错误处理 | `result<T>` + `network_error` 替代异常 |
+| 重复代码消除 | layer 合并、复用 core 优化器/损失函数 |
+| 模块化拆分 | conv_layer/norm_layer 等拆分为 .h + .cpp |
+| HTTP 连接池 | 线程安全、健康检查、自动重连 |
+| ai_cli 统一CLI | 仿 llama.cpp 的子命令设计 |
 
 ## YOLOv8 兼容层使用
 

@@ -74,11 +74,55 @@ public:
         json body = build_chat_body(messages, options);
         body["stream"] = true;
 
-        auto client = get_client();
+        auto* client = get_client_cached();
         httplib::Headers headers = build_headers();
 
         std::string body_str = body.dump();
-        auto res = client->Post("/api/chat", headers, body_str, "application/json");
+
+        // 真正流式：使用 httplib ContentReceiver 逐 chunk 处理
+        auto buffer = std::make_shared<std::string>(); // 用于累积跨 chunk 的 NDJSON 行
+        auto done = std::make_shared<bool>(false);
+
+        auto res = client->Post("/api/chat", headers, body_str, "application/json",
+            [this, callback, buffer, done](const char* data, size_t data_length) -> bool {
+                if (*done) return false;
+                buffer->append(data, data_length);
+
+                // 处理 buffer 中完整的行
+                size_t pos = 0;
+                while (true) {
+                    size_t newline_pos = buffer->find('\n', pos);
+                    if (newline_pos == std::string::npos) break;
+
+                    std::string line = buffer->substr(pos, newline_pos - pos);
+                    pos = newline_pos + 1;
+
+                    // 移除行尾可能残存的 \r
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (line.empty()) continue;
+
+                    try {
+                        json j = json::parse(line);
+                        llm_stream_chunk chunk = parse_stream_chunk(j);
+                        if (!callback(chunk)) {
+                            *done = true;
+                            return false;
+                        }
+                        if (chunk.done) {
+                            *done = true;
+                            return false;
+                        }
+                    } catch (const json::parse_error&) {
+                        continue;
+                    }
+                }
+
+                // 保留未完成的部分行
+                buffer->erase(0, pos);
+                return true;
+            },
+            nullptr // 不关心上传进度
+        );
 
         if (!res) {
             throw std::runtime_error("Cannot connect to Ollama: " + base_url_);
@@ -87,7 +131,23 @@ public:
             throw std::runtime_error("HTTP " + std::to_string(res->status) + ": " + res->body);
         }
 
-        parse_ndjson_stream(res->body, callback);
+        // 处理 buffer 中剩余的数据（最后一行可能没有换行）
+        if (!buffer->empty() && !*done) {
+            try {
+                json j = json::parse(*buffer);
+                llm_stream_chunk chunk = parse_stream_chunk(j);
+                callback(chunk);
+            } catch (const json::parse_error&) {
+                // 忽略不完整的最后一行
+            }
+        }
+
+        // 确保发送结束信号
+        if (!*done) {
+            llm_stream_chunk done_chunk;
+            done_chunk.done = true;
+            callback(done_chunk);
+        }
     }
 
     // ----- Embedding（Ollama 不在本后端实现） -----
@@ -105,7 +165,7 @@ public:
 
     bool is_available() const override {
         try {
-            auto client = get_client();
+            auto* client = get_client_cached();
             httplib::Headers headers = build_headers();
             auto res = client->Get("/api/tags", headers);
             return res && res->status == 200;
@@ -135,7 +195,7 @@ public:
         body["name"] = model_name;
         body["stream"] = (stream_callback != nullptr);
 
-        auto client = get_client();
+        auto* client = get_client_cached();
         httplib::Headers headers = build_headers();
 
         std::string body_str = body.dump();
@@ -200,7 +260,7 @@ public:
             body["options"] = ollama_options;
         }
 
-        auto client = get_client();
+        auto* client = get_client_cached();
         httplib::Headers headers = build_headers();
 
         std::string body_str = body.dump();
@@ -219,15 +279,20 @@ public:
 private:
     ollama_config config_;
     std::string base_url_;
+    mutable std::unique_ptr<httplib::Client> client_; // 连接池：复用 HTTP 连接
 
-    // ----- HTTP 辅助 -----
+    // ----- HTTP 辅助（连接池版本） -----
 
-    std::unique_ptr<httplib::Client> get_client() const {
-        auto client = std::make_unique<httplib::Client>(config_.host.c_str(), config_.port);
-        client->set_connection_timeout(config_.timeout);
-        client->set_read_timeout(config_.timeout);
-        client->set_write_timeout(config_.timeout);
-        return client;
+    // 获取缓存的 HTTP 客户端
+    httplib::Client* get_client_cached() const {
+        if (!client_) {
+            auto cli = std::make_unique<httplib::Client>(config_.host.c_str(), config_.port);
+            cli->set_connection_timeout(config_.timeout);
+            cli->set_read_timeout(config_.timeout);
+            cli->set_write_timeout(config_.timeout);
+            client_ = std::move(cli);
+        }
+        return client_.get();
     }
 
     httplib::Headers build_headers() const {
@@ -240,7 +305,7 @@ private:
     }
 
     json post(const std::string& endpoint, const json& body) {
-        auto client = get_client();
+        auto* client = get_client_cached();
         httplib::Headers headers = build_headers();
 
         std::string body_str = body.dump();
@@ -261,7 +326,7 @@ private:
     }
 
     json get(const std::string& endpoint) {
-        auto client = get_client();
+        auto* client = get_client_cached();
         httplib::Headers headers = build_headers();
 
         auto res = client->Get(endpoint.c_str(), headers);
@@ -319,7 +384,7 @@ private:
         if (options.presence_penalty != 0.0f)
             opts["presence_penalty"] = options.presence_penalty;
         if (!options.stop.empty()) {
-            opts["stop"] = options.stop[0];
+            opts["stop"] = options.stop;  // 修复：传递完整数组而非只取第一个
         }
 
         return opts;

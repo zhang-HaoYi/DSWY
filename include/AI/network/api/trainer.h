@@ -4,7 +4,7 @@
 // 功能：
 // - 训练参数配置
 // - 训练循环管理
-// - 学习率调度
+// - 学习率调度（复用core::lr_scheduler）
 // - 早停机制
 // - 训练监控与回调
 
@@ -36,7 +36,7 @@ enum class optimizer_type {
     ADAGRAD         // Adagrad优化器
 };
 
-// 学习率调度器类型
+// 学习率调度器类型（复用core中的调度器实现）
 enum class lr_scheduler_type {
     CONSTANT,       // 固定学习率
     STEP,           // 阶梯式衰减
@@ -173,67 +173,27 @@ struct training_history {
     }
 };
 
-// 学习率调度器
-class lr_scheduler {
-public:
-    explicit lr_scheduler(const lr_scheduler_config& config)
-        : config_(config), current_lr_(config.initial_lr), step_count_(0) {}
-    
-    // 获取当前学习率
-    float get_lr() const { return current_lr_; }
-    
-    // 更新学习率（每轮调用）
-    float step(int epoch, float metric = 0.0f) {
-        ++step_count_;
-        
-        switch (config_.type) {
-            case lr_scheduler_type::CONSTANT:
-                current_lr_ = config_.initial_lr;
-                break;
-                
-            case lr_scheduler_type::STEP:
-                current_lr_ = config_.initial_lr * 
-                    std::pow(config_.gamma, epoch / config_.step_size);
-                break;
-                
-            case lr_scheduler_type::EXPONENTIAL:
-                current_lr_ = config_.initial_lr * 
-                    std::pow(config_.gamma, epoch);
-                break;
-                
-            case lr_scheduler_type::COSINE:
-                current_lr_ = config_.final_lr + 
-                    0.5f * (config_.initial_lr - config_.final_lr) * 
-                    (1.0f + std::cos(3.14159265358979323846f * epoch / config_.total_epochs));
-                break;
-                
-            case lr_scheduler_type::LINEAR_WARMUP:
-                if (epoch < config_.warmup_epochs) {
-                    current_lr_ = config_.initial_lr * 
-                        static_cast<float>(epoch + 1) / config_.warmup_epochs;
-                } else {
-                    current_lr_ = config_.initial_lr;
-                }
-                break;
-                
-            default:
-                break;
-        }
-        
-        return current_lr_;
+// ========== 创建core LR调度器的工厂函数 ==========
+
+// 从配置创建core学习率调度器
+inline std::shared_ptr<core::lr_scheduler> create_core_scheduler(
+    const lr_scheduler_config& config) {
+    switch (config.type) {
+        case lr_scheduler_type::CONSTANT:
+            return std::make_shared<core::constant_lr>(config.initial_lr);
+        case lr_scheduler_type::STEP:
+            return std::make_shared<core::step_lr>(config.initial_lr, config.step_size, config.gamma);
+        case lr_scheduler_type::EXPONENTIAL:
+            return std::make_shared<core::exponential_lr>(config.initial_lr, config.gamma);
+        case lr_scheduler_type::COSINE:
+        case lr_scheduler_type::COSINE_RESTART:
+            return std::make_shared<core::cosine_annealing_lr>(config.initial_lr, config.total_epochs, config.final_lr);
+        case lr_scheduler_type::LINEAR_WARMUP:
+            return std::make_shared<core::warmup_cosine_lr>(config.initial_lr, config.warmup_epochs, config.total_epochs, config.final_lr);
+        default:
+            return std::make_shared<core::constant_lr>(config.initial_lr);
     }
-    
-    // 重置
-    void reset() {
-        current_lr_ = config_.initial_lr;
-        step_count_ = 0;
-    }
-    
-private:
-    lr_scheduler_config config_;
-    float current_lr_;
-    int step_count_;
-};
+}
 
 // 早停器
 class early_stopping {
@@ -295,7 +255,7 @@ class trainer {
 public:
     explicit trainer(const training_config& config)
         : config_(config),
-          lr_scheduler_(config.lr_scheduler),
+          core_scheduler_(create_core_scheduler(config.lr_scheduler)),
           early_stopping_(config.early_stopping) {}
     
     // 获取配置
@@ -305,12 +265,15 @@ public:
     const training_history& get_history() const { return history_; }
     
     // 获取当前学习率
-    float get_current_lr() const { return lr_scheduler_.get_lr(); }
+    float get_current_lr() const { return current_lr_; }
     
     // 训练前准备
     void on_train_begin() {
         history_ = training_history();
-        lr_scheduler_.reset();
+        if (core_scheduler_) {
+            current_lr_ = config_.lr_scheduler.initial_lr;
+        }
+        step_count_ = 0;
         early_stopping_.reset();
         start_time_ = std::chrono::high_resolution_clock::now();
     }
@@ -318,7 +281,11 @@ public:
     // 轮次开始
     void on_epoch_begin(int epoch) {
         epoch_start_time_ = std::chrono::high_resolution_clock::now();
-        current_lr_ = lr_scheduler_.step(epoch);
+        // 使用core调度器计算当前学习率
+        if (core_scheduler_) {
+            current_lr_ = core_scheduler_->get_lr(epoch, step_count_);
+        }
+        ++step_count_;
     }
     
     // 轮次结束
@@ -372,10 +339,11 @@ public:
 private:
     training_config config_;
     training_history history_;
-    lr_scheduler lr_scheduler_;
+    std::shared_ptr<core::lr_scheduler> core_scheduler_; // 复用core的调度器
     early_stopping early_stopping_;
     
     float current_lr_ = 0.001f;
+    int step_count_ = 0;
     bool should_stop_ = false;
     
     std::chrono::high_resolution_clock::time_point start_time_;

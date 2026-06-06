@@ -32,8 +32,8 @@
 // 评估指标
 #include "metrics.h"
 
-// 测试框架
-#include "network_test.h"
+// 测试框架（已迁移到 ai_cli）
+// #include "network_test.h"  // 已删除，旧测试程序请使用 ai_cli
 
 namespace AI {
 namespace network {
@@ -70,9 +70,9 @@ inline void initialize() {
     print(MES::_inf, get_api_info());
 }
 
-// 运行测试
+// 运行测试（已迁移到 ai_cli）
 inline void run_tests() {
-    test::run_all_tests();
+    print(MES::_war, "测试框架已迁移到 ai_cli，请使用: ai_cli test");
 }
 
 } // namespace api

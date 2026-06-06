@@ -55,7 +55,7 @@ public:
         json body = build_chat_body(messages, options);
         body["stream"] = true;
 
-        auto client = get_client();
+        auto* client = get_client_cached();
         httplib::Headers headers = build_headers();
 
         std::string body_str = body.dump();
@@ -106,7 +106,7 @@ public:
 
     bool is_available() const override {
         try {
-            auto client = get_client();
+            auto* client = get_client_cached();
             httplib::Headers headers = build_headers();
             auto res = client->Get("/v1/models", headers);
             return res && res->status == 200;
@@ -117,16 +117,24 @@ public:
 
 private:
     openai_config config_;
+    mutable std::unique_ptr<httplib::Client> client_; // 连接池：复用 HTTP 连接
 
-    // ----- HTTP 辅助 -----
+    // ----- HTTP 辅助（连接池版本） -----
 
-    std::unique_ptr<httplib::Client> get_client() const {
-        auto url = parse_url(config_.base_url);
-        auto client = std::make_unique<httplib::Client>(url.host.c_str(), url.port);
-        client->set_connection_timeout(config_.timeout);
-        client->set_read_timeout(config_.timeout);
-        client->set_write_timeout(config_.timeout);
-        return client;
+    // 获取缓存的 HTTP 客户端（连接池复用）
+    httplib::Client* get_client_cached() const {
+        if (!client_) {
+            auto url = parse_url(config_.base_url);
+            auto cli = std::make_unique<httplib::Client>(url.host.c_str(), url.port);
+            cli->set_connection_timeout(config_.timeout);
+            cli->set_read_timeout(config_.timeout);
+            cli->set_write_timeout(config_.timeout);
+            if (config_.base_url.find("https://") == 0) {
+                cli->enable_server_certificate_verification(false);
+            }
+            client_ = std::move(cli);
+        }
+        return client_.get();
     }
 
     httplib::Headers build_headers() const {
@@ -140,7 +148,7 @@ private:
     }
 
     json post(const std::string& endpoint, const json& body) {
-        auto client = get_client();
+        auto* client = get_client_cached();
         httplib::Headers headers = build_headers();
 
         std::string body_str = body.dump();
