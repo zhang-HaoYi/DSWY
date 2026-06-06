@@ -68,7 +68,36 @@
 ## 编译验证
 - [x] `ai_cli` 编译通过（集成旧 mode 文件 + 新 commands 文件）
 - [x] MSVC Debug 模式编译成功
-- [ ] 运行时功能测试
+- [x] 运行时功能测试完成（详见下方测试结果）
+
+## 全量测试结果
+
+| 测试项 | 状态 | 说明 |
+|--------|------|------|
+| `--help` 全局帮助 | ✅ | 所有子命令正确显示 |
+| `train --help` | ⚠️ Bug | 显示旧版 v1 帮助，缺少 P2 选项 |
+| `train --dataset xor` | ⚠️ 部分阻断 | 训练管道正常，tanh 输出层导致二分类不收敛 |
+| `train --type yolov8` | ✅ 阻断正确 | 正确提示 YOLOv8 训练未实现 |
+| `test all` (bench) | ✅ | CPU 前向/反向传播通过 |
+| `test all` (gpu) | ✅ | DX12 后端 (RTX 5060)，buffer/matmul/activation/benchmark 通过 |
+| `test all` (yolov8) | ✅ | 算子兼容性 66.7% (6/9) |
+| `infer --type native` | ✅ | 模型加载→CSV输入→推理→CSV输出 全链路正常 |
+| `infer --type yolov8` | ⚠️ 部分阻断 | AI模块阻断提示正确，CV模块未编译 |
+| `model list` | ✅ | 正确扫描模型目录 |
+| `model info` | ✅ | 显示文件信息+参数数量 |
+| `model export` | ⚠️ Bug | `--format`/`--output` 参数解析异常，回退默认值 |
+| `model convert` | ✅ | bin→json 通过加载-保存方式转换成功 |
+| `model rm` | ✅ | 删除成功 |
+| `image upscale` | ⚠️ 阻断 | CV_frame 模块未集成 (需 OpenCV) |
+| `image interpolate` | ⚠️ 阻断 | 同上 |
+| `camera list/capture/stream` | ⚠️ 阻断 | 同上 |
+
+### 阻断点速览
+- **P3 阻断**: YOLOv8 训练（缺反向传播）、GGUF、Vulkan
+- **P2 部分阻断**: AI 模块 YOLOv8 推理、CV_frame 模块集成、训练收敛
+- **P2 Bugs**: model export 参数解析、train --help 未同步
+
+> 详细阻断点分析见 [ai_cli_blocking_阻断性问题.md](ai_cli_blocking_阻断性问题.md)
 
 ## 备注
 - 所有新命令遵循库优先原则，通用功能委托给库层
