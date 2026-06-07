@@ -19,11 +19,11 @@ namespace opengl {
     class gl_command_buffer : public command_buffer {
     public:
         gl_command_buffer() : m_is_recording(false), m_current_pipeline(nullptr), m_current_shader(nullptr) {
-            print(MES::_inf, "<OpenGL_Command_Buffer> 创建命令缓冲区");
+            print(MES::_log, "<OpenGL_Command_Buffer> 创建命令缓冲区");
         }
 
         ~gl_command_buffer() override {
-            print(MES::_inf, "<OpenGL_Command_Buffer> 销毁命令缓冲区");
+            print(MES::_log, "<OpenGL_Command_Buffer> 销毁命令缓冲区");
         }
 
         void begin() override {
@@ -48,7 +48,7 @@ namespace opengl {
         }
 
         void transition_resource(
-            [[maybe_unused]] const std::unique_ptr<texture>& tex,
+            [[maybe_unused]] texture& tex,
             [[maybe_unused]] resource_state old_state,
             [[maybe_unused]] resource_state new_state
         ) override {
@@ -81,7 +81,7 @@ namespace opengl {
         }
 
         void transition_resource(
-            [[maybe_unused]] const std::unique_ptr<buffer>& buf,
+            [[maybe_unused]] buffer& buf,
             [[maybe_unused]] resource_state old_state,
             [[maybe_unused]] resource_state new_state
         ) override {
@@ -135,9 +135,9 @@ namespace opengl {
             glDispatchCompute(group_count_x, group_count_y, group_count_z);
         }
 
-        void copy_buffer(const std::unique_ptr<buffer>& src, const std::unique_ptr<buffer>& dst, size_t size) override {
-            auto* gl_src = dynamic_cast<gl_buffer*>(src.get());
-            auto* gl_dst = dynamic_cast<gl_buffer*>(dst.get());
+        void copy_buffer(const buffer& src, const buffer& dst, size_t size) override {
+            auto* gl_src = dynamic_cast<const gl_buffer*>(&src);
+            auto* gl_dst = dynamic_cast<const gl_buffer*>(&dst);
 
             if (!gl_src || !gl_dst) {
                 throw rhi_error("无效的缓冲区对象");
@@ -150,9 +150,9 @@ namespace opengl {
             glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
         }
 
-        void copy_buffer_to_texture(const std::unique_ptr<buffer>& src, const std::unique_ptr<texture>& dst) override {
-            auto* gl_src = dynamic_cast<gl_buffer*>(src.get());
-            auto* gl_dst = dynamic_cast<gl_texture*>(dst.get());
+        void copy_buffer_to_texture(const buffer& src, texture& dst) override {
+            auto* gl_src = dynamic_cast<const gl_buffer*>(&src);
+            auto* gl_dst = dynamic_cast<gl_texture*>(&dst);
 
             if (!gl_src || !gl_dst) {
                 throw rhi_error("无效的缓冲区或纹理对象");
@@ -179,8 +179,8 @@ namespace opengl {
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
         }
 
-        void clear_color(const std::unique_ptr<texture>& texture, const clear_value& value) override {
-            auto* gl_tex = dynamic_cast<gl_texture*>(texture.get());
+        void clear_color(texture& texture, const clear_value& value) override {
+            auto* gl_tex = dynamic_cast<gl_texture*>(&texture);
             if (!gl_tex) {
                 throw rhi_error("无效的纹理对象");
             }
@@ -201,8 +201,8 @@ namespace opengl {
             glDeleteFramebuffers(1, &fbo);
         }
 
-        void clear_depth_stencil(const std::unique_ptr<texture>& texture, float depth, uint32_t stencil) override {
-            auto* gl_tex = dynamic_cast<gl_texture*>(texture.get());
+        void clear_depth_stencil(texture& texture, float depth, uint32_t stencil) override {
+            auto* gl_tex = dynamic_cast<gl_texture*>(&texture);
             if (!gl_tex) {
                 throw rhi_error("无效的纹理对象");
             }
@@ -217,8 +217,8 @@ namespace opengl {
             glDeleteFramebuffers(1, &fbo);
         }
 
-        void begin_render_pass([[maybe_unused]] const std::unique_ptr<render_pass>& render_pass, 
-                              [[maybe_unused]] const std::unique_ptr<framebuffer>& framebuffer) override {
+        void begin_render_pass([[maybe_unused]] const render_pass& render_pass, 
+                              [[maybe_unused]] const framebuffer& framebuffer) override {
             // OpenGL中，渲染通道的开始通常意味着绑定帧缓冲区
             // 这里我们简化实现，实际使用时需要更完整的帧缓冲区管理
             print(MES::_log, "<OpenGL_Command_Buffer> 开始渲染通道");
@@ -346,6 +346,56 @@ namespace opengl {
             }
         }
 
+        // ===== Phase 4c/d: 图形管线与缓冲区绑定抽象接口实现 =====
+
+        void bind_graphics_pipeline(
+            graphics_pipeline* pipeline,
+            pipeline_layout* layout
+        ) override {
+            auto* gl_pipeline = dynamic_cast<gl_graphics_pipeline*>(pipeline);
+            auto* gl_layout = dynamic_cast<gl_pipeline_layout*>(layout);
+            m_current_pipeline = gl_pipeline;
+            if (gl_pipeline) {
+                gl_pipeline->bind();
+                // 激活着色器程序
+                auto* vert_shader = gl_pipeline->get_vertex_shader();
+                if (vert_shader) {
+                    m_current_shader = vert_shader;
+                    vert_shader->use();
+                }
+            }
+        }
+
+        void bind_vertex_buffer(uint32_t binding, buffer& buf, size_t offset, size_t stride) override {
+            auto* gl_buf = dynamic_cast<gl_buffer*>(&buf);
+            if (gl_buf) {
+                if (m_current_pipeline) {
+                    glBindVertexArray(m_current_pipeline->get_vao());
+                    glBindBuffer(GL_ARRAY_BUFFER, gl_buf->get_gl_buffer());
+                }
+            }
+        }
+
+        void bind_index_buffer(buffer& buf, size_t offset, index_type type) override {
+            auto* gl_buf = dynamic_cast<gl_buffer*>(&buf);
+            if (gl_buf) {
+                if (m_current_pipeline) {
+                    glBindVertexArray(m_current_pipeline->get_vao());
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gl_buf->get_gl_buffer());
+                }
+            }
+        }
+
+        void set_viewport(float x, float y, float width, float height, float min_depth, float max_depth) override {
+            glViewport(static_cast<GLint>(x), static_cast<GLint>(y),
+                      static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+            glDepthRangef(min_depth, max_depth);
+        }
+
+        void set_scissor(int32_t x, int32_t y, uint32_t width, uint32_t height) override {
+            glScissor(x, y, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+        }
+
         // ===== 新增：计算管线绑定接口实现 =====
 
         void bind_compute_pipeline(
@@ -408,11 +458,11 @@ namespace opengl {
     class gl_command_pool : public command_pool {
     public:
         gl_command_pool() {
-            print(MES::_inf, "<OpenGL_Command_Pool> 创建命令池");
+            print(MES::_log, "<OpenGL_Command_Pool> 创建命令池");
         }
 
         ~gl_command_pool() override {
-            print(MES::_inf, "<OpenGL_Command_Pool> 销毁命令池");
+            print(MES::_log, "<OpenGL_Command_Pool> 销毁命令池");
         }
 
         std::unique_ptr<command_buffer> create_command_buffer() override {

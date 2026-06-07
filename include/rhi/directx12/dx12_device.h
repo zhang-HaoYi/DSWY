@@ -31,14 +31,14 @@ namespace directx12 {
                 throw rhi_error("创建栅栏事件失败");
             }
 
-            print(MES::_inf, "<DX12_Fence> 创建栅栏");
+            print(MES::_log, "<DX12_Fence> 创建栅栏");
         }
 
         ~dx12_fence() override {
             if (m_fence_event) {
                 CloseHandle(m_fence_event);
             }
-            print(MES::_inf, "<DX12_Fence> 销毁栅栏");
+            print(MES::_log, "<DX12_Fence> 销毁栅栏");
         }
 
         void wait() override {
@@ -80,11 +80,11 @@ namespace directx12 {
     class dx12_semaphore : public semaphore {
     public:
         dx12_semaphore() {
-            print(MES::_inf, "<DX12_Semaphore> 创建信号量");
+            print(MES::_log, "<DX12_Semaphore> 创建信号量");
         }
 
         ~dx12_semaphore() override {
-            print(MES::_inf, "<DX12_Semaphore> 销毁信号量");
+            print(MES::_log, "<DX12_Semaphore> 销毁信号量");
         }
     };
 
@@ -92,11 +92,11 @@ namespace directx12 {
     public:
         dx12_render_pass(const render_pass_create_info& create_info = render_pass_create_info())
             : m_create_info(create_info) {
-            print(MES::_inf, "<DX12_Render_Pass> 创建渲染通道");
+            print(MES::_log, "<DX12_Render_Pass> 创建渲染通道");
         }
 
         ~dx12_render_pass() override {
-            print(MES::_inf, "<DX12_Render_Pass> 销毁渲染通道");
+            print(MES::_log, "<DX12_Render_Pass> 销毁渲染通道");
         }
 
         const render_pass_create_info& get_create_info() const {
@@ -109,14 +109,14 @@ namespace directx12 {
 
     class dx12_framebuffer : public framebuffer {
     public:
-        dx12_framebuffer([[maybe_unused]] const std::unique_ptr<render_pass>& render_pass, extents2d extents)
+        dx12_framebuffer([[maybe_unused]] render_pass* render_pass, extents2d extents)
             : m_extents(extents) {
-            print(MES::_inf, "<DX12_Framebuffer> 创建帧缓冲区: 大小=" + 
+            print(MES::_log, "<DX12_Framebuffer> 创建帧缓冲区: 大小=" + 
                             std::to_string(extents.width) + "x" + std::to_string(extents.height));
         }
 
         ~dx12_framebuffer() override {
-            print(MES::_inf, "<DX12_Framebuffer> 销毁帧缓冲区");
+            print(MES::_log, "<DX12_Framebuffer> 销毁帧缓冲区");
         }
 
         extents2d get_extents() const override {
@@ -132,12 +132,12 @@ namespace directx12 {
         dx12_swapchain(dx12_context* context, void* window_handle, extents2d extents)
             : m_context(context), m_window_handle(window_handle), m_extents(extents) {
             
-            print(MES::_inf, "<DX12_Swapchain> 创建交换链: 大小=" + 
+            print(MES::_log, "<DX12_Swapchain> 创建交换链: 大小=" + 
                             std::to_string(extents.width) + "x" + std::to_string(extents.height));
         }
 
         ~dx12_swapchain() override {
-            print(MES::_inf, "<DX12_Swapchain> 销毁交换链");
+            print(MES::_log, "<DX12_Swapchain> 销毁交换链");
         }
 
         uint32_t acquire_next_image() override {
@@ -162,12 +162,12 @@ namespace directx12 {
                 dx12_swapchain_texture(extents3d extents, uint32_t image_index)
                     : m_extents(extents), m_format(texture_format::b8g8r8a8_unorm), 
                       m_image_index(image_index) {
-                    print(MES::_inf, "<DX12_Swapchain_Texture> 创建交换链纹理代理: index=" + 
+                    print(MES::_log, "<DX12_Swapchain_Texture> 创建交换链纹理代理: index=" + 
                                     std::to_string(image_index));
                 }
 
                 ~dx12_swapchain_texture() override {
-                    print(MES::_inf, "<DX12_Swapchain_Texture> 销毁交换链纹理代理");
+                    print(MES::_log, "<DX12_Swapchain_Texture> 销毁交换链纹理代理");
                 }
 
                 texture_type get_type() const override { return texture_type::texture_2d; }
@@ -175,6 +175,10 @@ namespace directx12 {
                 extents3d get_extents() const override { return m_extents; }
                 uint32_t get_mip_levels() const override { return 1; }
                 uint32_t get_array_layers() const override { return 1; }
+
+                // 交换链纹理代理不支持数据上传和原生句柄获取
+                void upload_data(const void* /*data*/, uint32_t /*mip_level*/) override {}
+                void* get_native_handle() const override { return nullptr; }
 
                 uint32_t get_image_index() const { return m_image_index; }
                 bool is_swapchain_texture() const { return true; }
@@ -200,11 +204,11 @@ namespace directx12 {
     class dx12_device : public device {
     public:
         dx12_device(dx12_context* context) : m_context(context) {
-            print(MES::_inf, "<DX12_Device> 创建设备");
+            print(MES::_log, "<DX12_Device> 创建设备");
         }
 
         ~dx12_device() override {
-            print(MES::_inf, "<DX12_Device> 销毁设备");
+            print(MES::_log, "<DX12_Device> 销毁设备");
         }
 
         std::unique_ptr<buffer> create_buffer(
@@ -255,8 +259,8 @@ namespace directx12 {
             const graphics_pipeline_create_info& create_info,
             shader* vertex_shader,
             shader* fragment_shader,
-            const std::unique_ptr<pipeline_layout>& layout,
-            const std::unique_ptr<render_pass>& render_pass
+            pipeline_layout* layout,
+            render_pass* render_pass
         ) override {
             auto* dx12_vert = dynamic_cast<dx12_shader*>(vertex_shader);
             auto* dx12_frag = dynamic_cast<dx12_shader*>(fragment_shader);
@@ -266,7 +270,7 @@ namespace directx12 {
 
         std::unique_ptr<compute_pipeline> create_compute_pipeline(
             shader* compute_shader,
-            const std::unique_ptr<pipeline_layout>& layout
+            pipeline_layout* layout
         ) override {
             auto* dx12_comp = dynamic_cast<dx12_shader*>(compute_shader);
             return std::make_unique<dx12_compute_pipeline>(m_context->get_dx12_device(), layout, dx12_comp);
@@ -304,7 +308,7 @@ namespace directx12 {
         }
 
         std::unique_ptr<framebuffer> create_framebuffer(
-            const std::unique_ptr<render_pass>& render_pass,
+            render_pass* render_pass,
             extents2d extents
         ) override {
             return std::make_unique<dx12_framebuffer>(render_pass, extents);

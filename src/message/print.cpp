@@ -42,8 +42,9 @@ namespace MES {
         }
     }
 
+    // 默认关闭 LOG 级别日志，需用户显式开启
     bool& get_log_enable() {
-        static bool g_log_enable = true;
+        static bool g_log_enable = false;
         return g_log_enable;
     }
 

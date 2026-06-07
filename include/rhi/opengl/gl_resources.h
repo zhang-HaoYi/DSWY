@@ -37,7 +37,7 @@ namespace opengl {
             glBufferData(m_gl_target, size, nullptr, get_gl_usage());
             glBindBuffer(m_gl_target, 0);
 
-            print(MES::_inf, "<OpenGL_Buffer> 创建缓冲区: 大小=" + std::to_string(size) + 
+            print(MES::_log, "<OpenGL_Buffer> 创建缓冲区: 大小=" + std::to_string(size) + 
                             ", ID=" + std::to_string(m_buffer_id));
         }
 
@@ -47,7 +47,7 @@ namespace opengl {
             }
             if (m_buffer_id != 0) {
                 glDeleteBuffers(1, &m_buffer_id);
-                print(MES::_inf, "<OpenGL_Buffer> 销毁缓冲区: ID=" + std::to_string(m_buffer_id));
+                print(MES::_log, "<OpenGL_Buffer> 销毁缓冲区: ID=" + std::to_string(m_buffer_id));
             }
         }
 
@@ -180,7 +180,7 @@ namespace opengl {
 
             glBindTexture(m_gl_target, 0);
 
-            print(MES::_inf, "<OpenGL_Texture> 创建纹理: ID=" + std::to_string(m_texture_id) +
+            print(MES::_log, "<OpenGL_Texture> 创建纹理: ID=" + std::to_string(m_texture_id) +
                             ", 大小=" + std::to_string(extents.width) + "x" + 
                             std::to_string(extents.height) + "x" + std::to_string(extents.depth));
         }
@@ -188,7 +188,7 @@ namespace opengl {
         ~gl_texture() override {
             if (m_texture_id != 0) {
                 glDeleteTextures(1, &m_texture_id);
-                print(MES::_inf, "<OpenGL_Texture> 销毁纹理: ID=" + std::to_string(m_texture_id));
+                print(MES::_log, "<OpenGL_Texture> 销毁纹理: ID=" + std::to_string(m_texture_id));
             }
         }
 
@@ -213,7 +213,7 @@ namespace opengl {
         }
 
         // 上传纹理数据
-        void upload_data(const void* data, uint32_t mip_level = 0) {
+        void upload_data(const void* data, uint32_t mip_level = 0) override {
             glBindTexture(m_gl_target, m_texture_id);
             
             if (m_type == texture_type::texture_2d) {
@@ -225,6 +225,11 @@ namespace opengl {
             }
 
             glBindTexture(m_gl_target, 0);
+        }
+
+        // 获取原生句柄（返回 OpenGL 纹理 ID）
+        void* get_native_handle() const override {
+            return reinterpret_cast<void*>(static_cast<uintptr_t>(m_texture_id));
         }
 
         // 生成Mipmap
@@ -295,13 +300,13 @@ namespace opengl {
                 glSamplerParameteri(m_sampler_id, GL_TEXTURE_COMPARE_FUNC, gl_utils::to_gl_compare_op(compare_op));
             }
 
-            print(MES::_inf, "<OpenGL_Sampler> 创建采样器: ID=" + std::to_string(m_sampler_id));
+            print(MES::_log, "<OpenGL_Sampler> 创建采样器: ID=" + std::to_string(m_sampler_id));
         }
 
         ~gl_sampler() override {
             if (m_sampler_id != 0) {
                 glDeleteSamplers(1, &m_sampler_id);
-                print(MES::_inf, "<OpenGL_Sampler> 销毁采样器: ID=" + std::to_string(m_sampler_id));
+                print(MES::_log, "<OpenGL_Sampler> 销毁采样器: ID=" + std::to_string(m_sampler_id));
             }
         }
 

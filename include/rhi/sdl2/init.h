@@ -8,6 +8,7 @@
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
+#include <SDL2/SDL_ttf.h>
 #include <stdexcept>
 #include "../../message/print.hpp"
 
@@ -34,10 +35,16 @@ namespace sdl2 {
                 print(MES::_war, "<SDL2> SDL_image 初始化不完整: " + std::string(IMG_GetError()));
             }
 
+            // 初始化 SDL_ttf
+            if (TTF_Init() != 0) {
+                print(MES::_war, "<SDL2> SDL_ttf 初始化失败: " + std::string(TTF_GetError()));
+            }
+
             print(MES::_inf, "<SDL2> SDL2 初始化成功");
         }
 
         ~sdl2_init() {
+            TTF_Quit();
             IMG_Quit();
             SDL_Quit();
             print(MES::_inf, "<SDL2> SDL2 析构");

@@ -136,6 +136,32 @@ namespace sdl2 {
 			});
 		}
 
+		// 析构函数 - 清理资源
+		~window() {
+			// 1. 清理事件分发器
+			m_event_dispatcher.reset();
+			
+			// 2. 清理OpenGL上下文
+			if (m_gl_context) {
+				SDL_GL_DeleteContext(m_gl_context);
+				m_gl_context = nullptr;
+			}
+			
+			// 3. 清理渲染器
+			if (m_renderer) {
+				SDL_DestroyRenderer(m_renderer);
+				m_renderer = nullptr;
+			}
+			
+			// 4. 销毁窗口
+			if (m_window) {
+				SDL_DestroyWindow(m_window);
+				m_window = nullptr;
+			}
+			
+			print(MES::_inf, "<SDL2_Window> 窗口资源已释放");
+		}
+
 		// 处理事件
 		void process_events() {
 			if (m_event_dispatcher) {

@@ -82,7 +82,7 @@ namespace opengl {
         ~gl_shader() override {
             if (m_program_id != 0) {
                 glDeleteProgram(m_program_id);
-                print(MES::_inf, "<OpenGL_Shader> 销毁着色器程序: ID=" + std::to_string(m_program_id));
+                print(MES::_log, "<OpenGL_Shader> 销毁着色器程序: ID=" + std::to_string(m_program_id));
             }
         }
 

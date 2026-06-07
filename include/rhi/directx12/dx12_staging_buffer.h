@@ -34,7 +34,7 @@ namespace directx12 {
             : m_device(device), m_size(desc.size), m_type(desc.type), 
               m_staging_type(desc.staging_type), m_mapped_data(nullptr) {
             
-            print(MES::_inf, "<DX12_Staging_Buffer> 创建暂存缓冲区: 大小=" + std::to_string(desc.size));
+            print(MES::_log, "<DX12_Staging_Buffer> 创建暂存缓冲区: 大小=" + std::to_string(desc.size));
 
             create_resources();
         }
@@ -43,7 +43,7 @@ namespace directx12 {
             if (m_mapped_data) {
                 unmap();
             }
-            print(MES::_inf, "<DX12_Staging_Buffer> 销毁暂存缓冲区");
+            print(MES::_log, "<DX12_Staging_Buffer> 销毁暂存缓冲区");
         }
 
         void* map() override {
@@ -319,11 +319,11 @@ namespace directx12 {
     public:
         dx12_staging_buffer_pool(ID3D12Device* device, size_t default_size = 1024 * 1024)
             : m_device(device), m_default_size(default_size) {
-            print(MES::_inf, "<DX12_Staging_Buffer_Pool> 创建暂存缓冲区池");
+            print(MES::_log, "<DX12_Staging_Buffer_Pool> 创建暂存缓冲区池");
         }
 
         ~dx12_staging_buffer_pool() {
-            print(MES::_inf, "<DX12_Staging_Buffer_Pool> 销毁暂存缓冲区池");
+            print(MES::_log, "<DX12_Staging_Buffer_Pool> 销毁暂存缓冲区池");
         }
 
         std::shared_ptr<dx12_staging_buffer> allocate(size_t size, 

@@ -20,7 +20,7 @@ namespace opengl {
     class gl_fence : public fence {
     public:
         gl_fence([[maybe_unused]] bool signaled = false) : m_fence(glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)) {
-            print(MES::_inf, "<OpenGL_Fence> 创建栅栏");
+            print(MES::_log, "<OpenGL_Fence> 创建栅栏");
         }
 
         ~gl_fence() override {
@@ -57,11 +57,11 @@ namespace opengl {
     class gl_semaphore : public semaphore {
     public:
         gl_semaphore() {
-            print(MES::_inf, "<OpenGL_Semaphore> 创建信号量");
+            print(MES::_log, "<OpenGL_Semaphore> 创建信号量");
         }
 
         ~gl_semaphore() override {
-            print(MES::_inf, "<OpenGL_Semaphore> 销毁信号量");
+            print(MES::_log, "<OpenGL_Semaphore> 销毁信号量");
         }
     };
 
@@ -70,11 +70,11 @@ namespace opengl {
     public:
         gl_render_pass(const render_pass_create_info& create_info = render_pass_create_info())
             : m_create_info(create_info) {
-            print(MES::_inf, "<OpenGL_Render_Pass> 创建渲染通道");
+            print(MES::_log, "<OpenGL_Render_Pass> 创建渲染通道");
         }
 
         ~gl_render_pass() override {
-            print(MES::_inf, "<OpenGL_Render_Pass> 销毁渲染通道");
+            print(MES::_log, "<OpenGL_Render_Pass> 销毁渲染通道");
         }
 
         const render_pass_create_info& get_create_info() const {
@@ -96,14 +96,14 @@ namespace opengl {
                 throw rhi_error("创建OpenGL帧缓冲区失败");
             }
 
-            print(MES::_inf, "<OpenGL_Framebuffer> 创建帧缓冲区: ID=" + std::to_string(m_fbo_id) +
+            print(MES::_log, "<OpenGL_Framebuffer> 创建帧缓冲区: ID=" + std::to_string(m_fbo_id) +
                             ", 大小=" + std::to_string(extents.width) + "x" + std::to_string(extents.height));
         }
 
         ~gl_framebuffer() override {
             if (m_fbo_id != 0) {
                 glDeleteFramebuffers(1, &m_fbo_id);
-                print(MES::_inf, "<OpenGL_Framebuffer> 销毁帧缓冲区: ID=" + std::to_string(m_fbo_id));
+                print(MES::_log, "<OpenGL_Framebuffer> 销毁帧缓冲区: ID=" + std::to_string(m_fbo_id));
             }
         }
 
@@ -140,12 +140,12 @@ namespace opengl {
     public:
         gl_swapchain(void* window_handle, extents2d extents)
             : m_window_handle(window_handle), m_extents(extents), m_current_image(0) {
-            print(MES::_inf, "<OpenGL_Swapchain> 创建交换链: 大小=" + 
+            print(MES::_log, "<OpenGL_Swapchain> 创建交换链: 大小=" + 
                             std::to_string(extents.width) + "x" + std::to_string(extents.height));
         }
 
         ~gl_swapchain() override {
-            print(MES::_inf, "<OpenGL_Swapchain> 销毁交换链");
+            print(MES::_log, "<OpenGL_Swapchain> 销毁交换链");
         }
 
         uint32_t acquire_next_image() override {
@@ -171,11 +171,11 @@ namespace opengl {
             public:
                 gl_swapchain_texture(extents3d extents) 
                     : m_extents(extents), m_format(texture_format::b8g8r8a8_unorm) {
-                    print(MES::_inf, "<OpenGL_Swapchain_Texture> 创建交换链纹理代理");
+                    print(MES::_log, "<OpenGL_Swapchain_Texture> 创建交换链纹理代理");
                 }
 
                 ~gl_swapchain_texture() override {
-                    print(MES::_inf, "<OpenGL_Swapchain_Texture> 销毁交换链纹理代理");
+                    print(MES::_log, "<OpenGL_Swapchain_Texture> 销毁交换链纹理代理");
                 }
 
                 texture_type get_type() const override { return texture_type::texture_2d; }
@@ -210,11 +210,11 @@ namespace opengl {
     class gl_device : public device {
     public:
         gl_device(gl_context* context) : m_context(context) {
-            print(MES::_inf, "<OpenGL_Device> 创建设备");
+            print(MES::_log, "<OpenGL_Device> 创建设备");
         }
 
         ~gl_device() override {
-            print(MES::_inf, "<OpenGL_Device> 销毁设备");
+            print(MES::_log, "<OpenGL_Device> 销毁设备");
         }
 
         std::unique_ptr<buffer> create_buffer(

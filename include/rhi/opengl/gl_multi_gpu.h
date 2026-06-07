@@ -12,7 +12,7 @@ namespace opengl {
     class gl_gpu_adapter : public gpu_adapter {
     public:
         gl_gpu_adapter(const gpu_adapter_info& info) : m_info(info) {
-            print(MES::_inf, "<GL_GPU_Adapter> 创建OpenGL适配器: " + info.name);
+            print(MES::_log, "<GL_GPU_Adapter> 创建OpenGL适配器: " + info.name);
         }
 
         const gpu_adapter_info& get_info() const override {

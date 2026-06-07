@@ -18,7 +18,7 @@ namespace directx12 {
         dx12_buffer(ID3D12Device* device, size_t size, buffer_type type, buffer_usage usage, memory_property properties)
             : m_size(size), m_type(type), m_usage(usage), m_properties(properties), m_mapped_data(nullptr) {
             
-            print(MES::_inf, "<DX12_Buffer> 创建缓冲区: 大小=" + std::to_string(size));
+            print(MES::_log, "<DX12_Buffer> 创建缓冲区: 大小=" + std::to_string(size));
 
             D3D12_HEAP_PROPERTIES heap_props = {};
             heap_props.Type = dx12_utils::to_dx12_heap_type(properties);
@@ -63,7 +63,7 @@ namespace directx12 {
             if (m_mapped_data) {
                 unmap();
             }
-            print(MES::_inf, "<DX12_Buffer> 销毁缓冲区");
+            print(MES::_log, "<DX12_Buffer> 销毁缓冲区");
         }
 
         void* map() override {
@@ -127,7 +127,7 @@ namespace directx12 {
               m_mip_levels(mip_levels), m_array_layers(array_layers), m_usage(usage),
               m_device(device), m_rtv_heap(nullptr), m_dsv_heap(nullptr) {
             
-            print(MES::_inf, "<DX12_Texture> 创建纹理: 大小=" + 
+            print(MES::_log, "<DX12_Texture> 创建纹理: 大小=" + 
                             std::to_string(extents.width) + "x" + std::to_string(extents.height));
 
             D3D12_HEAP_PROPERTIES heap_props = {};
@@ -184,7 +184,7 @@ namespace directx12 {
         }
 
         ~dx12_texture() override {
-            print(MES::_inf, "<DX12_Texture> 销毁纹理");
+            print(MES::_log, "<DX12_Texture> 销毁纹理");
         }
 
         texture_type get_type() const override {
@@ -286,7 +286,7 @@ namespace directx12 {
               m_address_u(address_u), m_address_v(address_v), m_address_w(address_w),
               m_compare_op(compare_op) {
             
-            print(MES::_inf, "<DX12_Sampler> 创建采样器");
+            print(MES::_log, "<DX12_Sampler> 创建采样器");
 
             m_desc.Filter = dx12_utils::to_dx12_filter(mag_filter, min_filter, compare_op != compare_op::never);
             m_desc.AddressU = dx12_utils::to_dx12_address_mode(address_u);
@@ -304,7 +304,7 @@ namespace directx12 {
         }
 
         ~dx12_sampler() override {
-            print(MES::_inf, "<DX12_Sampler> 销毁采样器");
+            print(MES::_log, "<DX12_Sampler> 销毁采样器");
         }
 
         const D3D12_SAMPLER_DESC& get_desc() const {

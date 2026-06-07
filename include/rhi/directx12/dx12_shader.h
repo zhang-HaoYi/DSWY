@@ -40,7 +40,7 @@ namespace directx12 {
         }
 
         ~dx12_shader() override {
-            print(MES::_inf, "<DX12_Shader> 销毁着色器");
+            print(MES::_log, "<DX12_Shader> 销毁着色器");
         }
 
         D3D12_SHADER_BYTECODE get_vertex_bytecode() const {

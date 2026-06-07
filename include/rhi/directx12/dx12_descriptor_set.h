@@ -23,13 +23,13 @@ namespace directx12 {
         dx12_descriptor_set_layout(ID3D12Device* device, const descriptor_set_layout_create_info& create_info)
             : m_device(device), m_create_info(create_info) {
             
-            print(MES::_inf, "<DX12_Descriptor_Set_Layout> 创建描述符集布局");
+            print(MES::_log, "<DX12_Descriptor_Set_Layout> 创建描述符集布局");
 
             count_descriptor_types();
         }
 
         ~dx12_descriptor_set_layout() override {
-            print(MES::_inf, "<DX12_Descriptor_Set_Layout> 销毁描述符集布局");
+            print(MES::_log, "<DX12_Descriptor_Set_Layout> 销毁描述符集布局");
         }
 
         const descriptor_set_layout_create_info& get_create_info() const override {
@@ -76,7 +76,7 @@ namespace directx12 {
         dx12_descriptor_set(ID3D12Device* device, descriptor_set_layout* layout)
             : m_device(device), m_layout(layout) {
             
-            print(MES::_inf, "<DX12_Descriptor_Set> 创建描述符集");
+            print(MES::_log, "<DX12_Descriptor_Set> 创建描述符集");
 
             auto* dx12_layout = dynamic_cast<dx12_descriptor_set_layout*>(layout);
             if (dx12_layout) {
@@ -87,7 +87,7 @@ namespace directx12 {
         }
 
         ~dx12_descriptor_set() override {
-            print(MES::_inf, "<DX12_Descriptor_Set> 销毁描述符集");
+            print(MES::_log, "<DX12_Descriptor_Set> 销毁描述符集");
         }
 
         void write(const std::vector<descriptor_write>& writes) override {
@@ -453,11 +453,11 @@ namespace directx12 {
         dx12_descriptor_pool(ID3D12Device* device, const descriptor_pool_create_info& create_info)
             : m_device(device), m_create_info(create_info) {
             
-            print(MES::_inf, "<DX12_Descriptor_Pool> 创建描述符池");
+            print(MES::_log, "<DX12_Descriptor_Pool> 创建描述符池");
         }
 
         ~dx12_descriptor_pool() override {
-            print(MES::_inf, "<DX12_Descriptor_Pool> 销毁描述符池");
+            print(MES::_log, "<DX12_Descriptor_Pool> 销毁描述符池");
         }
 
         std::unique_ptr<descriptor_set> allocate(descriptor_set_layout* layout) override {

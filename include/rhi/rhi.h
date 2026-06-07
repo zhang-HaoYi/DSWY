@@ -22,7 +22,7 @@
  * - UI 渲染器在 Phase 4 完成前仅支持 OpenGL 后端
  * - rhi_context_manager 仅支持 GLFW 窗口框架
  * - get_scale_factor() 始终返回 1.0（不支持 HiDPI）
- * - draw_texture() 的 src 参数当前未实现
+ * - draw_texture() 的 src 参数当前已实现
  * - draw_circle() 的 border 参数当前未实现
  */
 

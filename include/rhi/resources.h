@@ -175,6 +175,23 @@ namespace rhi {
         // 渲染命令
         virtual void begin_render_pass(const render_pass& render_pass, const framebuffer& framebuffer) = 0;
         virtual void end_render_pass() = 0;
+
+        // ===== Phase 4c/d: 图形管线与缓冲区绑定（跨后端统一接口） =====
+
+        /// 绑定图形管线
+        virtual void bind_graphics_pipeline(graphics_pipeline* pipeline, pipeline_layout* layout = nullptr) = 0;
+
+        /// 绑定顶点缓冲区
+        virtual void bind_vertex_buffer(uint32_t binding, buffer& buf, size_t offset = 0, size_t stride = 0) = 0;
+
+        /// 绑定索引缓冲区
+        virtual void bind_index_buffer(buffer& buf, size_t offset = 0, index_type type = index_type::uint32) = 0;
+
+        /// 设置视口
+        virtual void set_viewport(float x, float y, float width, float height, float min_depth = 0.0f, float max_depth = 1.0f) = 0;
+
+        /// 设置裁剪矩形
+        virtual void set_scissor(int32_t x, int32_t y, uint32_t width, uint32_t height) = 0;
     };
 
     // 同步对象接口

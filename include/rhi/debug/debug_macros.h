@@ -63,7 +63,7 @@ inline debug_level current_debug_level =
     #define RHI_DEBUG_INFO(message) \
         do { \
             if (::rhi::debug::should_log(::rhi::debug::debug_level::info)) { \
-                print(MES::_inf, "[RHI_DEBUG_INFO] " + std::string(message)); \
+                print(MES::_log, "[RHI_DEBUG_INFO] " + std::string(message)); \
             } \
         } while(0)
 
@@ -88,7 +88,7 @@ inline debug_level current_debug_level =
             if (::rhi::debug::should_log(::rhi::debug::debug_level::info)) { \
                 std::ostringstream oss; \
                 oss << "[RHI_RESOURCE] 创建 " << resource_type << ": " << resource_ptr; \
-                print(MES::_inf, oss.str()); \
+                print(MES::_log, oss.str()); \
             } \
         } while(0)
 
@@ -98,7 +98,7 @@ inline debug_level current_debug_level =
             if (::rhi::debug::should_log(::rhi::debug::debug_level::info)) { \
                 std::ostringstream oss; \
                 oss << "[RHI_RESOURCE] 销毁 " << resource_type << ": " << resource_ptr; \
-                print(MES::_inf, oss.str()); \
+                print(MES::_log, oss.str()); \
             } \
         } while(0)
 #else
@@ -120,7 +120,7 @@ inline bool should_log(debug_level level) {
 // 设置调试级别
 inline void set_debug_level(debug_level level) {
     current_debug_level = level;
-    print(MES::_inf, "[RHI_DEBUG] 调试级别设置为: " + std::to_string(static_cast<int>(level)));
+    print(MES::_log, "[RHI_DEBUG] 调试级别设置为: " + std::to_string(static_cast<int>(level)));
 }
 
 // 获取当前调试级别

@@ -16,11 +16,11 @@ namespace opengl {
     public:
         gl_descriptor_set_layout(const descriptor_set_layout_create_info& create_info)
             : m_create_info(create_info) {
-            print(MES::_inf, "<OpenGL_Descriptor_Set_Layout> 创建描述符集布局");
+            print(MES::_log, "<OpenGL_Descriptor_Set_Layout> 创建描述符集布局");
         }
         
         ~gl_descriptor_set_layout() override {
-            print(MES::_inf, "<OpenGL_Descriptor_Set_Layout> 销毁描述符集布局");
+            print(MES::_log, "<OpenGL_Descriptor_Set_Layout> 销毁描述符集布局");
         }
         
         const descriptor_set_layout_create_info& get_create_info() const override {
@@ -35,11 +35,11 @@ namespace opengl {
     public:
         gl_descriptor_set(descriptor_set_layout* layout) 
             : m_layout(layout) {
-            print(MES::_inf, "<OpenGL_Descriptor_Set> 创建描述符集");
+            print(MES::_log, "<OpenGL_Descriptor_Set> 创建描述符集");
         }
         
         ~gl_descriptor_set() override {
-            print(MES::_inf, "<OpenGL_Descriptor_Set> 销毁描述符集");
+            print(MES::_log, "<OpenGL_Descriptor_Set> 销毁描述符集");
         }
         
         void write(const std::vector<descriptor_write>& writes) override {
@@ -174,11 +174,11 @@ namespace opengl {
     class gl_descriptor_pool : public descriptor_pool {
     public:
         gl_descriptor_pool([[maybe_unused]] const descriptor_pool_create_info& create_info) {
-            print(MES::_inf, "<OpenGL_Descriptor_Pool> 创建描述符池");
+            print(MES::_log, "<OpenGL_Descriptor_Pool> 创建描述符池");
         }
         
         ~gl_descriptor_pool() override {
-            print(MES::_inf, "<OpenGL_Descriptor_Pool> 销毁描述符池");
+            print(MES::_log, "<OpenGL_Descriptor_Pool> 销毁描述符池");
         }
         
         std::unique_ptr<descriptor_set> allocate(descriptor_set_layout* layout) override {

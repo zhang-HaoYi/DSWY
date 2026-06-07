@@ -19,11 +19,11 @@ namespace opengl {
     class gl_pipeline_layout : public pipeline_layout {
     public:
         gl_pipeline_layout() {
-            print(MES::_inf, "<OpenGL_Pipeline_Layout> 创建管线布局");
+            print(MES::_log, "<OpenGL_Pipeline_Layout> 创建管线布局");
         }
 
         ~gl_pipeline_layout() override {
-            print(MES::_inf, "<OpenGL_Pipeline_Layout> 销毁管线布局");
+            print(MES::_log, "<OpenGL_Pipeline_Layout> 销毁管线布局");
         }
 
         void bind_descriptor_set(descriptor_set* set, uint32_t set_index = 0) override {
@@ -55,8 +55,8 @@ namespace opengl {
     // OpenGL图形管线实现
     class gl_graphics_pipeline : public graphics_pipeline {
     public:
-        gl_graphics_pipeline([[maybe_unused]] const std::unique_ptr<pipeline_layout>& layout,
-                            [[maybe_unused]] const std::unique_ptr<render_pass>& render_pass,
+        gl_graphics_pipeline([[maybe_unused]] pipeline_layout* layout,
+                            [[maybe_unused]] render_pass* render_pass,
                             const graphics_pipeline_create_info& create_info,
                             gl_shader* vertex_shader = nullptr,
                             gl_shader* fragment_shader = nullptr)
@@ -72,13 +72,13 @@ namespace opengl {
                 print(MES::_log, "<OpenGL_Graphics_Pipeline> 关联片段着色器");
             }
 
-            print(MES::_inf, "<OpenGL_Graphics_Pipeline> 图形管线创建成功（不创建内部VAO）");
+            print(MES::_log, "<OpenGL_Graphics_Pipeline> 图形管线创建成功（不创建内部VAO）");
         }
 
         ~gl_graphics_pipeline() override {
             if (m_vao_id != 0 && m_use_internal_vao) {
                 glDeleteVertexArrays(1, &m_vao_id);
-                print(MES::_inf, "<OpenGL_Graphics_Pipeline> 销毁图形管线: VAO ID=" + std::to_string(m_vao_id));
+                print(MES::_log, "<OpenGL_Graphics_Pipeline> 销毁图形管线: VAO ID=" + std::to_string(m_vao_id));
             }
         }
 
@@ -90,7 +90,7 @@ namespace opengl {
                     throw rhi_error("创建OpenGL VAO失败");
                 }
                 m_use_internal_vao = true;
-                print(MES::_inf, "<OpenGL_Graphics_Pipeline> 创建内部VAO: ID=" + std::to_string(m_vao_id));
+                print(MES::_log, "<OpenGL_Graphics_Pipeline> 创建内部VAO: ID=" + std::to_string(m_vao_id));
             }
         }
 
@@ -121,6 +121,10 @@ namespace opengl {
         GLuint get_vao() const {
             return m_vao_id;
         }
+
+        // 获取着色器
+        gl_shader* get_vertex_shader() const { return m_vertex_shader; }
+        gl_shader* get_fragment_shader() const { return m_fragment_shader; }
 
         // 手动添加顶点属性（需要先创建内部VAO）
         void add_vertex_attribute(uint32_t location, int size, size_t stride, size_t offset, GLenum type = GL_FLOAT) {
@@ -336,6 +340,8 @@ namespace opengl {
         graphics_pipeline_create_info m_create_info;
         GLuint m_vao_id;
         bool m_use_internal_vao;
+
+    private:
         gl_shader* m_vertex_shader;
         gl_shader* m_fragment_shader;
     };
@@ -343,17 +349,17 @@ namespace opengl {
     // OpenGL计算管线实现
     class gl_compute_pipeline : public compute_pipeline {
     public:
-        gl_compute_pipeline([[maybe_unused]] const std::unique_ptr<pipeline_layout>& layout,
+        gl_compute_pipeline([[maybe_unused]] pipeline_layout* layout,
                             gl_shader* compute_shader = nullptr)
-            : m_pipeline_layout(layout.get()), m_compute_shader(compute_shader) {
-            print(MES::_inf, "<OpenGL_Compute_Pipeline> 创建计算管线");
+            : m_pipeline_layout(layout), m_compute_shader(compute_shader) {
+            print(MES::_log, "<OpenGL_Compute_Pipeline> 创建计算管线");
             if (m_compute_shader) {
                 print(MES::_log, "<OpenGL_Compute_Pipeline> 关联计算着色器");
             }
         }
 
         ~gl_compute_pipeline() override {
-            print(MES::_inf, "<OpenGL_Compute_Pipeline> 销毁计算管线");
+            print(MES::_log, "<OpenGL_Compute_Pipeline> 销毁计算管线");
         }
 
         gl_shader* get_compute_shader() const {

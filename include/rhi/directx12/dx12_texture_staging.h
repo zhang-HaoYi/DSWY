@@ -58,6 +58,14 @@ namespace directx12 {
         uint32_t get_mip_levels() const override { return 1; }
         uint32_t get_array_layers() const override { return 1; }
 
+        void upload_data(const void* /*data*/, uint32_t /*mip_level*/) override {
+            print(MES::_war, "<DX12_Texture_View> upload_data: 纹理视图不直接支持数据上传，请使用 staging 机制");
+        }
+
+        void* get_native_handle() const override {
+            return m_resource;
+        }
+
         ID3D12Resource* get_resource() const { return m_resource; }
 
     private:
@@ -72,7 +80,7 @@ namespace directx12 {
         dx12_texture_staging(ID3D12Device* device, const texture_staging_desc& desc)
             : m_device(device), m_desc(desc), m_mapped_upload(nullptr), m_mapped_readback(nullptr) {
             
-            print(MES::_inf, "<DX12_Texture_Staging> 创建纹理暂存: " + 
+            print(MES::_log, "<DX12_Texture_Staging> 创建纹理暂存: " + 
                   std::to_string(desc.width) + "x" + std::to_string(desc.height));
 
             calculate_row_pitches();
@@ -82,7 +90,7 @@ namespace directx12 {
         ~dx12_texture_staging() {
             if (m_mapped_upload) unmap_upload_buffer();
             if (m_mapped_readback) unmap_readback_buffer();
-            print(MES::_inf, "<DX12_Texture_Staging> 销毁纹理暂存");
+            print(MES::_log, "<DX12_Texture_Staging> 销毁纹理暂存");
         }
 
         ID3D12Resource* get_gpu_texture() const {
@@ -433,11 +441,11 @@ namespace directx12 {
     public:
         dx12_texture_staging_pool(ID3D12Device* device)
             : m_device(device) {
-            print(MES::_inf, "<DX12_Texture_Staging_Pool> 创建纹理暂存池");
+            print(MES::_log, "<DX12_Texture_Staging_Pool> 创建纹理暂存池");
         }
 
         ~dx12_texture_staging_pool() {
-            print(MES::_inf, "<DX12_Texture_Staging_Pool> 销毁纹理暂存池");
+            print(MES::_log, "<DX12_Texture_Staging_Pool> 销毁纹理暂存池");
         }
 
         std::shared_ptr<dx12_texture_staging> allocate(

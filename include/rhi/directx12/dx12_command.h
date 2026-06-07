@@ -26,7 +26,7 @@ namespace directx12 {
               m_is_recording(false),
               m_current_pipeline(nullptr), m_current_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
             
-            print(MES::_inf, "<DX12_Command_Buffer> 创建命令缓冲区");
+            print(MES::_log, "<DX12_Command_Buffer> 创建命令缓冲区");
 
             HRESULT hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, 
                                                    allocator, nullptr, 
@@ -37,7 +37,7 @@ namespace directx12 {
         }
 
         ~dx12_command_buffer() override {
-            print(MES::_inf, "<DX12_Command_Buffer> 销毁命令缓冲区");
+            print(MES::_log, "<DX12_Command_Buffer> 销毁命令缓冲区");
         }
 
         void begin() override {
@@ -74,11 +74,11 @@ namespace directx12 {
         }
 
         void transition_resource(
-            const std::unique_ptr<texture>& tex,
+            texture& tex,
             resource_state old_state,
             resource_state new_state
         ) override {
-            auto* dx12_tex = dynamic_cast<dx12_texture*>(tex.get());
+            auto* dx12_tex = dynamic_cast<dx12_texture*>(&tex);
             if (!dx12_tex) {
                 throw rhi_error("无效的纹理对象");
             }
@@ -95,11 +95,11 @@ namespace directx12 {
         }
 
         void transition_resource(
-            const std::unique_ptr<buffer>& buf,
+            buffer& buf,
             resource_state old_state,
             resource_state new_state
         ) override {
-            auto* dx12_buf = dynamic_cast<dx12_buffer*>(buf.get());
+            auto* dx12_buf = dynamic_cast<dx12_buffer*>(&buf);
             if (!dx12_buf) {
                 throw rhi_error("无效的缓冲区对象");
             }
@@ -170,9 +170,9 @@ namespace directx12 {
             m_command_list->Dispatch(group_count_x, group_count_y, group_count_z);
         }
 
-        void copy_buffer(const std::unique_ptr<buffer>& src, const std::unique_ptr<buffer>& dst, size_t size) override {
-            auto* dx12_src = dynamic_cast<dx12_buffer*>(src.get());
-            auto* dx12_dst = dynamic_cast<dx12_buffer*>(dst.get());
+        void copy_buffer(const buffer& src, const buffer& dst, size_t size) override {
+            auto* dx12_src = dynamic_cast<const dx12_buffer*>(&src);
+            auto* dx12_dst = dynamic_cast<const dx12_buffer*>(&dst);
 
             if (!dx12_src || !dx12_dst) {
                 throw rhi_error("无效的缓冲区对象");
@@ -182,9 +182,9 @@ namespace directx12 {
                                             dx12_src->get_resource(), 0, size);
         }
 
-        void copy_buffer_to_texture(const std::unique_ptr<buffer>& src, const std::unique_ptr<texture>& dst) override {
-            auto* dx12_src = dynamic_cast<dx12_buffer*>(src.get());
-            auto* dx12_dst = dynamic_cast<dx12_texture*>(dst.get());
+        void copy_buffer_to_texture(const buffer& src, texture& dst) override {
+            auto* dx12_src = dynamic_cast<const dx12_buffer*>(&src);
+            auto* dx12_dst = dynamic_cast<dx12_texture*>(&dst);
 
             if (!dx12_src || !dx12_dst) {
                 throw rhi_error("无效的缓冲区或纹理对象");
@@ -221,8 +221,8 @@ namespace directx12 {
             m_command_list->ResourceBarrier(1, &barrier);
         }
 
-        void clear_color(const std::unique_ptr<texture>& texture, const clear_value& value) override {
-            auto* dx12_tex = dynamic_cast<dx12_texture*>(texture.get());
+        void clear_color(texture& texture, const clear_value& value) override {
+            auto* dx12_tex = dynamic_cast<dx12_texture*>(&texture);
             if (!dx12_tex) {
                 throw rhi_error("无效的纹理对象");
             }
@@ -237,8 +237,8 @@ namespace directx12 {
             m_command_list->ClearRenderTargetView(rtv_handle, color, 0, nullptr);
         }
 
-        void clear_depth_stencil(const std::unique_ptr<texture>& texture, float depth, uint32_t stencil) override {
-            auto* dx12_tex = dynamic_cast<dx12_texture*>(texture.get());
+        void clear_depth_stencil(texture& texture, float depth, uint32_t stencil) override {
+            auto* dx12_tex = dynamic_cast<dx12_texture*>(&texture);
             if (!dx12_tex) {
                 throw rhi_error("无效的纹理对象");
             }
@@ -253,8 +253,8 @@ namespace directx12 {
                                                   depth, static_cast<UINT8>(stencil), 0, nullptr);
         }
 
-        void begin_render_pass([[maybe_unused]] const std::unique_ptr<render_pass>& render_pass, 
-                              [[maybe_unused]] const std::unique_ptr<framebuffer>& framebuffer) override {
+        void begin_render_pass([[maybe_unused]] const render_pass& render_pass, 
+                              [[maybe_unused]] const framebuffer& framebuffer) override {
             print(MES::_log, "<DX12_Command_Buffer> 开始渲染通道");
         }
 
@@ -333,28 +333,6 @@ namespace directx12 {
             view.Format = dx12_utils::to_dxgi_index_format(type);
 
             m_command_list->IASetIndexBuffer(&view);
-        }
-
-        void set_viewport(float x, float y, float width, float height, float min_depth = 0.0f, float max_depth = 1.0f) {
-            D3D12_VIEWPORT viewport = {};
-            viewport.TopLeftX = x;
-            viewport.TopLeftY = y;
-            viewport.Width = width;
-            viewport.Height = height;
-            viewport.MinDepth = min_depth;
-            viewport.MaxDepth = max_depth;
-
-            m_command_list->RSSetViewports(1, &viewport);
-        }
-
-        void set_scissor(int32_t x, int32_t y, uint32_t width, uint32_t height) {
-            D3D12_RECT rect = {};
-            rect.left = x;
-            rect.top = y;
-            rect.right = x + width;
-            rect.bottom = y + height;
-
-            m_command_list->RSSetScissorRects(1, &rect);
         }
 
         void clear_render_target_view(D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle, const float color[4]) {
@@ -510,6 +488,68 @@ namespace directx12 {
             return submit_and_wait_with_timeout(5000);
         }
 
+        // ===== Phase 4c/d: 图形管线与缓冲区绑定抽象接口实现 =====
+
+        void bind_graphics_pipeline(
+            graphics_pipeline* pipeline,
+            pipeline_layout* layout
+        ) override {
+            auto* dx12_pipeline = dynamic_cast<dx12_graphics_pipeline*>(pipeline);
+            auto* dx12_layout = dynamic_cast<dx12_pipeline_layout*>(layout);
+            m_current_pipeline = dx12_pipeline;
+            if (dx12_pipeline) {
+                m_command_list->SetPipelineState(dx12_pipeline->get_pipeline_state());
+                if (dx12_layout && dx12_layout->get_root_signature()) {
+                    m_command_list->SetGraphicsRootSignature(dx12_layout->get_root_signature());
+                }
+                D3D12_PRIMITIVE_TOPOLOGY topology = dx12_utils::to_dx12_primitive(
+                    dx12_pipeline->get_create_info().input_assembly.topology);
+                m_command_list->IASetPrimitiveTopology(topology);
+            }
+        }
+
+        void bind_vertex_buffer(uint32_t binding, buffer& buf, size_t offset, size_t stride) override {
+            auto* dx12_buf = dynamic_cast<dx12_buffer*>(&buf);
+            if (dx12_buf) {
+                D3D12_VERTEX_BUFFER_VIEW view = {};
+                view.BufferLocation = dx12_buf->get_gpu_address() + offset;
+                view.SizeInBytes = static_cast<UINT>(dx12_buf->get_size() - offset);
+                view.StrideInBytes = static_cast<UINT>(stride > 0 ? stride : sizeof(float) * 8);
+                m_command_list->IASetVertexBuffers(binding, 1, &view);
+            }
+        }
+
+        void bind_index_buffer(buffer& buf, size_t offset, index_type type) override {
+            auto* dx12_buf = dynamic_cast<dx12_buffer*>(&buf);
+            if (dx12_buf) {
+                D3D12_INDEX_BUFFER_VIEW view = {};
+                view.BufferLocation = dx12_buf->get_gpu_address() + offset;
+                view.SizeInBytes = static_cast<UINT>(dx12_buf->get_size() - offset);
+                view.Format = dx12_utils::to_dxgi_index_format(type);
+                m_command_list->IASetIndexBuffer(&view);
+            }
+        }
+
+        void set_viewport(float x, float y, float width, float height, float min_depth, float max_depth) override {
+            D3D12_VIEWPORT viewport = {};
+            viewport.TopLeftX = x;
+            viewport.TopLeftY = y;
+            viewport.Width = width;
+            viewport.Height = height;
+            viewport.MinDepth = min_depth;
+            viewport.MaxDepth = max_depth;
+            m_command_list->RSSetViewports(1, &viewport);
+        }
+
+        void set_scissor(int32_t x, int32_t y, uint32_t width, uint32_t height) override {
+            D3D12_RECT rect = {};
+            rect.left = x;
+            rect.top = y;
+            rect.right = x + static_cast<LONG>(width);
+            rect.bottom = y + static_cast<LONG>(height);
+            m_command_list->RSSetScissorRects(1, &rect);
+        }
+
     private:
         ID3D12Device* m_device;
         ComPtr<ID3D12CommandAllocator> m_allocator;
@@ -524,7 +564,7 @@ namespace directx12 {
     public:
         dx12_command_pool(ID3D12Device* device, dx12_context* context = nullptr) 
             : m_device(device), m_context(context) {
-            print(MES::_inf, "<DX12_Command_Pool> 创建命令池");
+            print(MES::_log, "<DX12_Command_Pool> 创建命令池");
 
             HRESULT hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                                                         IID_PPV_ARGS(&m_allocator));
@@ -532,7 +572,7 @@ namespace directx12 {
         }
 
         ~dx12_command_pool() override {
-            print(MES::_inf, "<DX12_Command_Pool> 销毁命令池");
+            print(MES::_log, "<DX12_Command_Pool> 销毁命令池");
         }
 
         std::unique_ptr<command_buffer> create_command_buffer() override {

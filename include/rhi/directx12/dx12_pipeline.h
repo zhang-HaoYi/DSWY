@@ -23,11 +23,11 @@ namespace directx12 {
     class dx12_pipeline_layout : public pipeline_layout {
     public:
         dx12_pipeline_layout(ID3D12Device* device) : m_device(device) {
-            print(MES::_inf, "<DX12_Pipeline_Layout> 创建管线布局");
+            print(MES::_log, "<DX12_Pipeline_Layout> 创建管线布局");
         }
 
         ~dx12_pipeline_layout() override {
-            print(MES::_inf, "<DX12_Pipeline_Layout> 销毁管线布局");
+            print(MES::_log, "<DX12_Pipeline_Layout> 销毁管线布局");
         }
 
         void bind_descriptor_set(descriptor_set* set, uint32_t set_index = 0) override {
@@ -91,8 +91,8 @@ namespace directx12 {
     class dx12_graphics_pipeline : public graphics_pipeline {
     public:
         dx12_graphics_pipeline(ID3D12Device* device, 
-                              const std::unique_ptr<pipeline_layout>& layout,
-                              const std::unique_ptr<render_pass>& render_pass,
+                              pipeline_layout* layout,
+                              render_pass* render_pass,
                               const graphics_pipeline_create_info& create_info,
                               dx12_shader* vertex_shader = nullptr,
                               dx12_shader* fragment_shader = nullptr)
@@ -112,7 +112,7 @@ namespace directx12 {
         }
 
         ~dx12_graphics_pipeline() override {
-            print(MES::_inf, "<DX12_Graphics_Pipeline> 销毁图形管线");
+            print(MES::_log, "<DX12_Graphics_Pipeline> 销毁图形管线");
         }
 
         ID3D12PipelineState* get_pipeline_state() const {
@@ -124,11 +124,11 @@ namespace directx12 {
         }
 
     private:
-        void create_pipeline_state(const std::unique_ptr<pipeline_layout>& layout,
-                                  [[maybe_unused]] const std::unique_ptr<render_pass>& render_pass) {
+        void create_pipeline_state(pipeline_layout* layout,
+                                  [[maybe_unused]] render_pass* render_pass) {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc = {};
 
-            auto* dx12_layout = dynamic_cast<dx12_pipeline_layout*>(layout.get());
+            auto* dx12_layout = dynamic_cast<dx12_pipeline_layout*>(layout);
             if (dx12_layout) {
                 dx12_layout->create_root_signature();
                 pso_desc.pRootSignature = dx12_layout->get_root_signature();
@@ -295,17 +295,17 @@ namespace directx12 {
     class dx12_compute_pipeline : public compute_pipeline {
     public:
         dx12_compute_pipeline(ID3D12Device* device, 
-                             const std::unique_ptr<pipeline_layout>& layout,
+                             pipeline_layout* layout,
                              dx12_shader* shader)
             : m_device(device), m_shader(shader) {
             
-            print(MES::_inf, "<DX12_Compute_Pipeline> 创建计算管线");
+            print(MES::_log, "<DX12_Compute_Pipeline> 创建计算管线");
 
             create_pipeline_state(layout);
         }
 
         ~dx12_compute_pipeline() override {
-            print(MES::_inf, "<DX12_Compute_Pipeline> 销毁计算管线");
+            print(MES::_log, "<DX12_Compute_Pipeline> 销毁计算管线");
         }
 
         ID3D12PipelineState* get_pipeline_state() const {
@@ -317,10 +317,10 @@ namespace directx12 {
         }
 
     private:
-        void create_pipeline_state(const std::unique_ptr<pipeline_layout>& layout) {
+        void create_pipeline_state(pipeline_layout* layout) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc = {};
 
-            auto* dx12_layout = dynamic_cast<dx12_pipeline_layout*>(layout.get());
+            auto* dx12_layout = dynamic_cast<dx12_pipeline_layout*>(layout);
 
             if (m_shader && m_shader->has_compute_shader()) {
                 pso_desc.CS = m_shader->get_compute_bytecode();

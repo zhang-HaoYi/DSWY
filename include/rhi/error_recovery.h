@@ -88,7 +88,7 @@ namespace rhi {
             if (global_handler_) {
                 auto result = global_handler_(ctx);
                 if (result.success) {
-                    print(MES::_inf, "<ErrorRecovery> 已恢复: " + result.message);
+                    print(MES::_log, "<ErrorRecovery> 已恢复: " + result.message);
                     return result;
                 }
             }
@@ -217,7 +217,7 @@ namespace rhi {
                     print(MES::_war, "<ErrorRecovery:WARN> " + ctx.operation + " - " + ctx.detail);
                     break;
                 default:
-                    print(MES::_inf, "<ErrorRecovery:INFO> " + ctx.operation + " - " + ctx.detail);
+                    print(MES::_log, "<ErrorRecovery:INFO> " + ctx.operation + " - " + ctx.detail);
                     break;
             }
         }

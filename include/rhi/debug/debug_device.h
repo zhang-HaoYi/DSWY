@@ -283,7 +283,7 @@ public:
 
     // 创建帧缓冲区
     std::unique_ptr<framebuffer> create_framebuffer(
-        const std::unique_ptr<render_pass>& render_pass,
+        render_pass* render_pass,
         extents2d extents
     ) override {
         RHI_DEBUG_API_CALL("device::create_framebuffer");
