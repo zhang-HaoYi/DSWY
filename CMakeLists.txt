@@ -1,53 +1,117 @@
-# mylib 构建配置
-# 编译库模式
+# ==============================================================================
+# Mylib 主构建配置
+# 采用变量解构方式统一管理项目配置
+# ==============================================================================
 
 cmake_minimum_required(VERSION 3.20)
 
-project(mylib
-    VERSION 1.0.0
-    LANGUAGES CXX
-    DESCRIPTION "A comprehensive C++ utility library"
+# ==============================================================================
+# 加载核心模块
+# ==============================================================================
+# 变量管理
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Variables.cmake)
+
+# 日志系统
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Logging.cmake)
+
+# 平台配置
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Platform.cmake)
+
+# 依赖管理
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/DependencyManager.cmake)
+
+# 模块辅助函数
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ModuleHelpers.cmake)
+
+# ==============================================================================
+# 项目定义
+# ==============================================================================
+project(${MYLIB_PROJECT_NAME}
+    VERSION ${MYLIB_VERSION}
+    LANGUAGES ${MYLIB_LANGUAGES}
+    DESCRIPTION "${MYLIB_DESCRIPTION}"
 )
 
-# C++20 标准
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+# ==============================================================================
+# 输出项目配置信息
+# ==============================================================================
+mylib_log_header("项目初始化")
+mylib_log_config("项目名称" "${MYLIB_PROJECT_NAME}")
+mylib_log_config("版本" "${MYLIB_VERSION}")
+mylib_log_config("C++标准" "C++${MYLIB_CXX_STANDARD}")
+mylib_log_config("构建类型" "${CMAKE_BUILD_TYPE}")
 
-# MSVC 编译选项：UTF-8 编码支持
+# 检测平台特性
+mylib_check_platform_features()
+mylib_log_platform_info()
+
+# ==============================================================================
+# C++ 标准设置
+# ==============================================================================
+set(CMAKE_CXX_STANDARD ${MYLIB_CXX_STANDARD})
+set(CMAKE_CXX_STANDARD_REQUIRED ${MYLIB_CXX_STANDARD_REQUIRED})
+set(CMAKE_CXX_EXTENSIONS ${MYLIB_CXX_EXTENSIONS})
+
+# ==============================================================================
+# 全局编译配置
+# ==============================================================================
+# 导出宏定义
+add_compile_definitions(MYLIB_EXPORTS)
+
+# MSVC UTF-8 编码支持
 if(MSVC)
     add_compile_options("/utf-8")
 endif()
 
-# 构建选项
-option(MYLIB_BUILD_SHARED "构建动态库" OFF)
-option(MYLIB_BUILD_TESTS "构建测试" OFF)
-option(MYLIB_BUILD_EXAMPLES "构建示例" OFF)
-option(MYLIB_INSTALL "安装目标" ON)
-
-# 编译库模式
+# ==============================================================================
+# 构建选项处理
+# ==============================================================================
 if(MYLIB_BUILD_SHARED)
     set(BUILD_SHARED_LIBS ON)
+    mylib_log_config("库类型" "动态库")
+else()
+    mylib_log_config("库类型" "静态库")
 endif()
 
-# 设置导出宏
-add_compile_definitions(MYLIB_EXPORTS)
+# ==============================================================================
+# 查找常用依赖
+# ==============================================================================
+mylib_find_common_deps()
 
+# 输出vcpkg模式信息
+mylib_log_config("vcpkg模式" "${MYLIB_VCPKG_EFFECTIVE_MODE}")
+
+# ==============================================================================
 # 添加源码目录
+# ==============================================================================
 add_subdirectory(src)
 
+# ==============================================================================
 # 测试
+# ==============================================================================
 if(MYLIB_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+    mylib_log_config("测试" "已启用")
 endif()
 
+# ==============================================================================
 # 示例
+# ==============================================================================
 if(MYLIB_BUILD_EXAMPLES)
     add_subdirectory(examples)
+    mylib_log_config("示例" "已启用")
 endif()
 
+# ==============================================================================
 # 安装规则
+# ==============================================================================
 if(MYLIB_INSTALL)
     include(cmake/InstallRules.cmake)
+    mylib_log_config("安装" "已启用")
 endif()
+
+# ==============================================================================
+# 输出最终构建报告
+# ==============================================================================
+mylib_log_final_report()

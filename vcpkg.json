@@ -1,0 +1,37 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "mylib",
+  "version-string": "1.0.0",
+  "description": "A comprehensive C++ utility library",
+  "dependencies": [
+    "nlohmann-json",
+    "cpp-httplib",
+    "openssl",
+    "opengl",
+    "glew",
+    "glfw3",
+    {
+      "name": "sdl2",
+      "default-features": false
+    },
+    {
+      "name": "sdl2-image",
+      "default-features": false,
+      "features": ["libjpeg-turbo"]
+    },
+    {
+      "name": "sdl2-ttf",
+      "default-features": false
+    },
+    {
+      "name": "opencv",
+      "default-features": false,
+      "features": ["core", "imgproc", "imgcodecs", "highgui"]
+    },
+    "opencl",
+    {
+      "name": "directx-headers",
+      "platform": "windows"
+    }
+  ]
+}

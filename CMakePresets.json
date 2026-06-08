@@ -5,8 +5,15 @@
       "name": "vcpkg-base",
       "hidden": true,
       "cacheVariables": {
-        "CMAKE_TOOLCHAIN_FILE": "E:/Environment/c++/vcpkg/scripts/buildsystems/vcpkg.cmake",
-        "VCPKG_MANIFEST_MODE": "OFF"
+        "MYLIB_VCPKG_ROOT": "E:/Environment/c++/vcpkg"
+      }
+    },
+    {
+      "name": "vcpkg-manifest",
+      "hidden": true,
+      "inherits": "vcpkg-base",
+      "cacheVariables": {
+        "MYLIB_VCPKG_MANIFEST_MODE": "ON"
       }
     },
     {
@@ -19,6 +26,11 @@
         "MYLIB_BUILD_EXAMPLES": "ON",
         "MYLIB_BUILD_TESTS": "OFF"
       }
+    },
+    {
+      "name": "windows-manifest",
+      "hidden": true,
+      "inherits": ["windows-base", "vcpkg-manifest"]
     },
     {
       "name": "x64-debug",
@@ -43,6 +55,30 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
       }
+    },
+    {
+      "name": "x64-debug-manifest",
+      "displayName": "x64 Debug (vcpkg清单)",
+      "inherits": "windows-manifest",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "x64-release-manifest",
+      "displayName": "x64 Release (vcpkg清单)",
+      "inherits": "windows-manifest",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
     }
   ],
   "buildPresets": [
@@ -54,6 +90,16 @@
     {
       "name": "x64-release",
       "configurePreset": "x64-release",
+      "configuration": "Release"
+    },
+    {
+      "name": "x64-debug-manifest",
+      "configurePreset": "x64-debug-manifest",
+      "configuration": "Debug"
+    },
+    {
+      "name": "x64-release-manifest",
+      "configurePreset": "x64-release-manifest",
       "configuration": "Release"
     }
   ]
