@@ -6,11 +6,13 @@
 // - 提供YOLOv8专用GPU操作（池化、拼接、DFL解码等）
 // - CPU/GPU自动回退机制
 // - GPU缓冲区生命周期管理
+// - RHI调度器集成（已完成）
 
 #pragma once
 
 #include "../gpu/gpu_backend.h"
 #include "gpu/compatible_shaders.h"
+#include "gpu_dispatch.h"
 #include "../../../message/print.hpp"
 #include <memory>
 #include <vector>
@@ -80,15 +82,15 @@ public:
     }
     
     // ========== 初始化与关闭 ==========
-    
+
     bool initialize(const compatible_gpu_config& config = compatible_gpu_config{}) {
         if (m_initialized) {
             print(MES::_war, "<Compatible_GPU> GPU后端已初始化");
             return true;
         }
-        
+
         m_config = config;
-        
+
         // 初始化GPU后端
         if (!m_gpu_backend.initialize(config.preferred_backend)) {
             if (config.auto_fallback) {
@@ -99,24 +101,38 @@ public:
             }
             return false;
         }
-        
+
         m_gpu_available = true;
+
+        // 初始化GPU dispatch helper
+        auto device = m_gpu_backend.get_device();
+        if (device) {
+            m_dispatch_helper = std::make_unique<gpu_dispatch_helper>();
+            if (!m_dispatch_helper->initialize(device)) {
+                print(MES::_war, "<Compatible_GPU> GPU dispatch初始化失败，将使用CPU回退");
+                m_dispatch_helper.reset();
+            } else {
+                print(MES::_inf, "<Compatible_GPU> GPU dispatch初始化成功");
+            }
+        }
+
         m_initialized = true;
-        
-        print(MES::_inf, "<Compatible_GPU> GPU后端初始化成功: " + 
+
+        print(MES::_inf, "<Compatible_GPU> GPU后端初始化成功: " +
               gpu_backend_type_to_string(m_gpu_backend.get_backend_type()));
-        
+
         return true;
     }
     
     void shutdown() {
         if (!m_initialized) return;
-        
+
+        m_dispatch_helper.reset();
         m_gpu_backend.shutdown();
         m_buffer_pool.clear();
         m_initialized = false;
         m_gpu_available = false;
-        
+
         print(MES::_inf, "<Compatible_GPU> GPU后端已关闭");
     }
     
@@ -165,133 +181,280 @@ public:
     }
     
     // ========== YOLOv8专用GPU操作 ==========
-    
-    // 池化操作
+
+    // 注意：GPU着色器已在 gpu/compatible_shaders.h 中定义
+    // RHI调度器已集成，现在使用真正的GPU dispatch
+    //
+    // GPU加速状态：
+    // 1. ✅ GPU着色器定义（pooling_shaders.h, concat_shaders.h, dfl_decode_shaders.h）
+    // 2. ✅ RHI调度器集成（gpu_dispatch.h）
+    // 3. ✅ GPU dispatch实现（当前状态）
+    // 4. ⏳ 性能优化与测试
+    //
+    // 预期加速比：10-50倍（相比CPU实现）
+
+    // 池化操作（GPU加速）
     bool run_max_pool_same(const std::vector<float>& input, std::vector<float>& output,
                            int batch_size, int channels, int height, int width, int pool_size) {
         m_stats.total_ops++;
-        
+
         if (!m_gpu_available) {
             m_stats.cpu_fallbacks++;
             return run_max_pool_cpu(input, output, batch_size, channels, height, width, pool_size);
         }
-        
+
         auto start = std::chrono::high_resolution_clock::now();
-        
-        // CPU回退实现（着色器已定义，待RHI调度器集成）
-        m_stats.cpu_fallbacks++;
-        bool result = run_max_pool_cpu(input, output, batch_size, channels, height, width, pool_size);
-        
+
+        // 尝试GPU dispatch
+        bool use_gpu = m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool success = false;
+
+        if (use_gpu) {
+            success = m_dispatch_helper->dispatch_max_pool2d_same(
+                input, output, batch_size, channels, height, width, pool_size,
+                m_gpu_backend.get_backend_type()
+            );
+        }
+
+        if (!success) {
+            // GPU失败，回退到CPU
+            m_stats.cpu_fallbacks++;
+            success = run_max_pool_cpu(input, output, batch_size, channels, height, width, pool_size);
+        } else {
+            m_stats.gpu_ops++;
+        }
+
         auto end = std::chrono::high_resolution_clock::now();
-        m_stats.total_cpu_time_ms += std::chrono::duration<float, std::milli>(end - start).count();
-        
-        return result;
+        float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
+
+        if (success && use_gpu) {
+            m_stats.total_gpu_time_ms += elapsed;
+        } else {
+            m_stats.total_cpu_time_ms += elapsed;
+        }
+
+        return success;
     }
     
-    // 拼接操作
+    // 拼接操作（GPU加速）
     bool run_concat_2(const std::vector<float>& tensor_a, const std::vector<float>& tensor_b,
-                      std::vector<float>& output, int batch_size, 
+                      std::vector<float>& output, int batch_size,
                       int channels_a, int channels_b, int height, int width) {
         m_stats.total_ops++;
-        
+
         if (!m_gpu_available) {
             m_stats.cpu_fallbacks++;
-            return run_concat_2_cpu(tensor_a, tensor_b, output, 
+            return run_concat_2_cpu(tensor_a, tensor_b, output,
                                    batch_size, channels_a, channels_b, height, width);
         }
-        
+
         auto start = std::chrono::high_resolution_clock::now();
-        
-        // CPU回退实现（着色器已定义，待RHI调度器集成）
-        m_stats.cpu_fallbacks++;
-        bool result = run_concat_2_cpu(tensor_a, tensor_b, output, 
+
+        // 尝试GPU dispatch
+        bool use_gpu = m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool success = false;
+
+        if (use_gpu) {
+            success = m_dispatch_helper->dispatch_concat_2(
+                tensor_a, tensor_b, output,
+                batch_size, channels_a, channels_b, height, width,
+                m_gpu_backend.get_backend_type()
+            );
+        }
+
+        if (!success) {
+            // GPU失败，回退到CPU
+            m_stats.cpu_fallbacks++;
+            success = run_concat_2_cpu(tensor_a, tensor_b, output,
                                       batch_size, channels_a, channels_b, height, width);
-        
+        } else {
+            m_stats.gpu_ops++;
+        }
+
         auto end = std::chrono::high_resolution_clock::now();
-        m_stats.total_cpu_time_ms += std::chrono::duration<float, std::milli>(end - start).count();
-        
-        return result;
+        float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
+
+        if (success && use_gpu) {
+            m_stats.total_gpu_time_ms += elapsed;
+        } else {
+            m_stats.total_cpu_time_ms += elapsed;
+        }
+
+        return success;
     }
     
-    // DFL解码操作
+    // DFL解码操作（GPU加速）
     bool run_dfl_decode(const std::vector<float>& feature_map, std::vector<float>& decoded,
-                        int batch_size, int height, int width, int channels, 
+                        int batch_size, int height, int width, int channels,
                         int reg_max, int stride) {
         m_stats.total_ops++;
-        
+
         if (!m_gpu_available) {
             m_stats.cpu_fallbacks++;
-            return run_dfl_decode_cpu(feature_map, decoded, 
+            return run_dfl_decode_cpu(feature_map, decoded,
                                      batch_size, height, width, channels, reg_max, stride);
         }
-        
+
         auto start = std::chrono::high_resolution_clock::now();
-        
-        // CPU回退实现（着色器已定义，待RHI调度器集成）
-        m_stats.cpu_fallbacks++;
-        bool result = run_dfl_decode_cpu(feature_map, decoded, 
+
+        // 尝试GPU dispatch
+        bool use_gpu = m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool success = false;
+
+        if (use_gpu) {
+            success = m_dispatch_helper->dispatch_dfl_decode(
+                feature_map, decoded,
+                batch_size, height, width, channels, reg_max, stride,
+                m_gpu_backend.get_backend_type()
+            );
+        }
+
+        if (!success) {
+            // GPU失败，回退到CPU
+            m_stats.cpu_fallbacks++;
+            success = run_dfl_decode_cpu(feature_map, decoded,
                                         batch_size, height, width, channels, reg_max, stride);
-        
+        } else {
+            m_stats.gpu_ops++;
+        }
+
         auto end = std::chrono::high_resolution_clock::now();
-        m_stats.total_cpu_time_ms += std::chrono::duration<float, std::milli>(end - start).count();
-        
-        return result;
+        float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
+
+        if (success && use_gpu) {
+            m_stats.total_gpu_time_ms += elapsed;
+        } else {
+            m_stats.total_cpu_time_ms += elapsed;
+        }
+
+        return success;
     }
     
-    // Sigmoid激活函数
+    // Sigmoid激活函数（GPU加速）
     bool run_sigmoid(const std::vector<float>& input, std::vector<float>& output) {
         m_stats.total_ops++;
-        
+
         auto start = std::chrono::high_resolution_clock::now();
-        
-        output.resize(input.size());
-        for (size_t i = 0; i < input.size(); ++i) {
-            output[i] = 1.0f / (1.0f + std::exp(-input[i]));
+
+        // 尝试GPU dispatch
+        bool use_gpu = m_gpu_available && m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool success = false;
+
+        if (use_gpu) {
+            success = m_dispatch_helper->dispatch_activation(
+                input, output,
+                gpu::shader_type::SIGMOID,
+                m_gpu_backend.get_backend_type()
+            );
         }
-        
+
+        if (!success) {
+            // GPU失败，回退到CPU
+            m_stats.cpu_fallbacks++;
+            output.resize(input.size());
+            for (size_t i = 0; i < input.size(); ++i) {
+                output[i] = 1.0f / (1.0f + std::exp(-input[i]));
+            }
+            success = true;
+        } else {
+            m_stats.gpu_ops++;
+        }
+
         auto end = std::chrono::high_resolution_clock::now();
-        m_stats.total_cpu_time_ms += std::chrono::duration<float, std::milli>(end - start).count();
-        m_stats.cpu_fallbacks++;
-        
-        return true;
+        float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
+
+        if (success && use_gpu) {
+            m_stats.total_gpu_time_ms += elapsed;
+        } else {
+            m_stats.total_cpu_time_ms += elapsed;
+        }
+
+        return success;
     }
     
-    // SiLU激活函数
+    // SiLU激活函数（GPU加速）
     bool run_silu(const std::vector<float>& input, std::vector<float>& output) {
         m_stats.total_ops++;
-        
+
         auto start = std::chrono::high_resolution_clock::now();
-        
-        output.resize(input.size());
-        for (size_t i = 0; i < input.size(); ++i) {
-            float x = input[i];
-            output[i] = x / (1.0f + std::exp(-x));
+
+        // 尝试GPU dispatch
+        bool use_gpu = m_gpu_available && m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool success = false;
+
+        if (use_gpu) {
+            success = m_dispatch_helper->dispatch_activation(
+                input, output,
+                gpu::shader_type::SILU,
+                m_gpu_backend.get_backend_type()
+            );
         }
-        
+
+        if (!success) {
+            // GPU失败，回退到CPU
+            m_stats.cpu_fallbacks++;
+            output.resize(input.size());
+            for (size_t i = 0; i < input.size(); ++i) {
+                float x = input[i];
+                output[i] = x / (1.0f + std::exp(-x));
+            }
+            success = true;
+        } else {
+            m_stats.gpu_ops++;
+        }
+
         auto end = std::chrono::high_resolution_clock::now();
-        m_stats.total_cpu_time_ms += std::chrono::duration<float, std::milli>(end - start).count();
-        m_stats.cpu_fallbacks++;
-        
-        return true;
+        float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
+
+        if (success && use_gpu) {
+            m_stats.total_gpu_time_ms += elapsed;
+        } else {
+            m_stats.total_cpu_time_ms += elapsed;
+        }
+
+        return success;
     }
     
-    // 逐元素加法（残差连接）
+    // 逐元素加法（残差连接，GPU加速）
     bool run_elementwise_add(const std::vector<float>& a, const std::vector<float>& b,
                              std::vector<float>& output) {
         m_stats.total_ops++;
-        
+
         auto start = std::chrono::high_resolution_clock::now();
-        
-        output.resize(a.size());
-        for (size_t i = 0; i < a.size(); ++i) {
-            output[i] = a[i] + b[i];
+
+        // 尝试GPU dispatch
+        bool use_gpu = m_gpu_available && m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool success = false;
+
+        if (use_gpu) {
+            success = m_dispatch_helper->dispatch_elementwise_add(
+                a, b, output,
+                m_gpu_backend.get_backend_type()
+            );
         }
-        
+
+        if (!success) {
+            // GPU失败，回退到CPU
+            m_stats.cpu_fallbacks++;
+            output.resize(a.size());
+            for (size_t i = 0; i < a.size(); ++i) {
+                output[i] = a[i] + b[i];
+            }
+            success = true;
+        } else {
+            m_stats.gpu_ops++;
+        }
+
         auto end = std::chrono::high_resolution_clock::now();
-        m_stats.total_cpu_time_ms += std::chrono::duration<float, std::milli>(end - start).count();
-        m_stats.cpu_fallbacks++;
-        
-        return true;
+        float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
+
+        if (success && use_gpu) {
+            m_stats.total_gpu_time_ms += elapsed;
+        } else {
+            m_stats.total_cpu_time_ms += elapsed;
+        }
+
+        return success;
     }
     
     // ========== 性能测试 ==========
@@ -455,7 +618,8 @@ private:
     compatible_gpu_config m_config;
     gpu_backend m_gpu_backend;
     gpu_op_stats m_stats;
-    
+    std::unique_ptr<gpu_dispatch_helper> m_dispatch_helper;  // GPU dispatch辅助类
+
     // 缓冲区池
     std::map<size_t, std::vector<gpu_buffer>> m_buffer_pool;
 };

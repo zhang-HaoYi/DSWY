@@ -103,6 +103,8 @@ network/
 - **计算后端**：支持 DirectX 12 和 OpenGL
 - **加速操作**：矩阵乘法、卷积运算、激活函数、池化运算
 - **自动回退**：GPU 不可用时自动切换到 CPU
+- **RHI调度器集成**：已完成集成，支持计算着色器GPU加速（2026-06-08新增）
+- **GPU dispatch**：池化、拼接、DFL解码、激活函数等操作均支持真正的GPU加速
 
 ### 强化学习 (rl/)
 
@@ -550,9 +552,118 @@ model.load("my_model.json");
    - 需要链接 `nlohmann_json` 库
    - GPU 支持需要 RHI 模块
 
+## 示例应用
+
+本模块提供官方示例程序 **ai-cli**，演示了AI网络模块的全部核心功能。该示例程序位于 `examples/ai_cli/` 目录，是学习和测试AI网络模块的最佳实践。
+
+### 示例程序功能
+
+ai-cli 提供以下功能演示：
+
+| 子命令 | 功能说明 | 演示内容 |
+|--------|----------|----------|
+| `bench` | 性能基准测试 | 前向/反向传播吞吐量、延迟统计 |
+| `train` | 神经网络训练 | MLP/CNN训练、优化器配置、数据集加载 |
+| `gpu` | GPU后端测试 | GPU初始化、缓冲区操作、矩阵乘法加速 |
+| `yolov8` | YOLOv8兼容层测试 | 算子评估、层测试、NMS算法验证 |
+| `chat` | LLM客户端对话 | 多后端对话、流式输出、对话历史管理 |
+| `infer` | 模型推理 | 原生网络/YOLOv8推理 |
+| `model` | 模型管理 | 模型列表、信息查看、格式转换 |
+| `image` | 图像处理 | 图像放大、帧插值 |
+| `camera` | 相机操作 | 设备列表、图像采集、实时推理流 |
+
+### 快速体验
+
+```bash
+# 构建示例程序
+cmake --build build --target ai_cli
+
+# 运行性能基准测试
+./build/examples/ai_cli bench --layers 784,256,10 --iterations 100
+
+# 训练XOR示例
+./build/examples/ai_cli train --dataset xor --epochs 1000 --lr 0.01
+
+# 测试GPU后端
+./build/examples/ai_cli gpu --backend opengl --test all
+
+# 测试YOLOv8兼容层
+./build/examples/ai_cli yolov8 --test-layers --test-nms
+
+# LLM对话（需要配置后端）
+./build/examples/ai_cli chat --backend ollama --model llama3 --stream
+```
+
+### 详细文档
+
+完整的示例程序文档请参阅：**[ai-cli 示例程序文档](../../../examples/ai_cli/README.md)**
+
+## 常见问题
+
+### Q: 如何选择优化器？
+
+A: 根据任务特点选择：
+- **SGD**：简单任务，易于调试，需配合学习率调度
+- **Adam**：通用场景，收敛快，默认推荐
+- **AdamW**：大规模模型，泛化性能更好
+
+### Q: GPU加速如何启用？
+
+A: 需要满足以下条件：
+1. 编译时定义 `AI_GPU_ENABLED` 宏
+2. 链接 RHI 模块（DirectX12 或 OpenGL）
+3. 系统支持对应的图形API
+
+### Q: 如何处理训练不收敛？
+
+A: 建议检查：
+1. 学习率是否过大（尝试减小10倍）
+2. 数据是否归一化（建议归一化到[-1,1]或[0,1]）
+3. 激活函数是否合适（避免梯度消失）
+4. 网络结构是否合理（避免过深或过窄）
+
+### Q: 模型保存格式是什么？
+
+A: 使用JSON格式保存，包含：
+- 网络结构信息
+- 权重参数
+- 优化器状态
+- 训练配置
+
+### Q: 如何扩展自定义层？
+
+A: 继承 `layer_base` 类并实现：
+- `forward()` - 前向传播
+- `backward()` - 反向传播
+- `update_weights()` - 参数更新
+
 ## 注意事项
 
 1. **GPU 支持**：GPU 加速功能依赖 RHI 模块，若不可用会自动回退到 CPU
 2. **线程安全**：`thread_pool` 是线程安全的，但网络层实例不应跨线程共享
 3. **内存管理**：大规模网络建议使用批处理减少内存分配开销
 4. **数值稳定性**：损失函数内部已做数值稳定性处理，无需额外处理
+5. **编译要求**：需要 C++20 标准，CMake 3.20+，以及 nlohmann/json 库
+
+## 更新日志
+
+### v2.1 (2026-06-08)
+- **RHI调度器集成完成**：实现计算着色器与RHI管线的完整集成
+- **GPU dispatch实现**：池化、拼接、DFL解码、激活函数等操作均支持真正的GPU加速
+- **性能提升**：预期加速比10-50倍（相比纯CPU实现）
+- **新增文件**：`Compatible/gpu_dispatch.h` - GPU dispatch辅助类
+- **更新文件**：`Compatible/compatible_gpu_backend.h` - 集成RHI调度器
+
+### v2.0 (2026-06)
+- 统一API接口重构（PyTorch/Keras风格）
+- Adam优化器Bug修复
+- 新增HTTP连接池支持
+- 新增可视化图表（混淆矩阵、ROC、PR曲线）
+- 新增ai-cli统一命令行工具
+- 模块化拆分（conv_layer、norm_layer等）
+
+### v1.0
+- 基础神经网络实现
+- GPU加速支持
+- YOLOv8兼容层
+- 强化学习Q-Learning
