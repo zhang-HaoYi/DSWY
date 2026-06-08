@@ -3,7 +3,7 @@
  * @brief uv 包管理器封装实现
  */
 
-#include "python/uv.hpp"
+#include "communication/python/uv.hpp"
 #include "message/print.hpp"
 #include "communication/shell.hpp"
 

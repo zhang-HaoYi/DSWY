@@ -1,5 +1,6 @@
-# aria2 模块构建配置
-# 下载工具模块（依赖 message, nlohmann_json, cpp-httplib）
+# aria2 子模块构建配置
+# aria2 RPC客户端（communication 模块的子功能）
+# 依赖：message, nlohmann_json, cpp-httplib
 #
 # vcpkg 依赖：
 #   vcpkg install nlohmann-json

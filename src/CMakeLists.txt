@@ -13,13 +13,11 @@ add_subdirectory(argparse)
 # 第二批：系统模块
 add_subdirectory(thread)
 add_subdirectory(network)
-add_subdirectory(communication)
+add_subdirectory(communication)  # 包含 python, aria2 子模块
 
 # 第三批：业务模块
-add_subdirectory(python)
 add_subdirectory(adb)
 add_subdirectory(office)
-add_subdirectory(aria2)
 
 # 第四批：大型模块
 add_subdirectory(AI)

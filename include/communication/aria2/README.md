@@ -1,4 +1,6 @@
-# aria2 模块
+# aria2 子模块
+
+> **所属模块**：communication 模块的子功能
 
 ## 模块概述
 
@@ -44,7 +46,7 @@ aria2/
 ### 基础用法
 
 ```cpp
-#include <mylib/aria2/aria2_rpc.hpp>
+#include <communication/aria2/aria2_rpc.hpp>
 
 using namespace aria2_rpc;
 

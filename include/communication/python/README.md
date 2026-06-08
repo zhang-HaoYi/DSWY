@@ -1,4 +1,6 @@
-# Python 模块
+# Python 子模块
+
+> **所属模块**：communication 模块的子功能
 
 ## 概述
 
@@ -54,8 +56,8 @@ if (python::check_python()) {
 
 ```cpp
 #include <mylib/python/python.hpp>
-#include <mylib/python/venv.hpp>
-#include <mylib/python/uv.hpp>
+#include <communication/python/venv.hpp>
+#include <communication/python/uv.hpp>
 
 // 设置 uv 路径
 python::set_uv_path("uv");
@@ -76,7 +78,7 @@ std::string output = python::python_run("main.py");
 ### 3. 脚本管理器
 
 ```cpp
-#include <mylib/python/script_manager.hpp>
+#include <communication/python/script_manager.hpp>
 
 python::ScriptManager manager;
 manager.initialize("scripts");
@@ -94,8 +96,8 @@ const auto& all_scripts = manager.get_all_scripts();
 ### 4. 虚拟环境生命周期管理
 
 ```cpp
-#include <mylib/python/venv.hpp>
-#include <mylib/python/uv.hpp>
+#include <communication/python/venv.hpp>
+#include <communication/python/uv.hpp>
 
 python::set_uv_path("uv");
 

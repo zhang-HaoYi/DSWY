@@ -31,7 +31,7 @@
  * @endcode
  */
 
-#include "../config.hpp"
+#include "../../config.hpp"
 #include <string>
 #include <filesystem>
 

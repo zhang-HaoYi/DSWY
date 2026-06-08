@@ -2,13 +2,69 @@
 
 ## 概述
 
-`communication` 模块提供进程间通信（IPC）和 Shell 命令执行功能。该模块封装了 Windows 平台的进程创建、管道通信等底层 API，提供简洁易用的 C++ 接口。
+`communication` 模块提供进程间通信（IPC）和 Shell 命令执行功能，并包含 Python 集成和 aria2 下载管理两个子模块。该模块封装了 Windows 平台的进程创建、管道通信等底层 API，提供简洁易用的 C++ 接口。
 
 ### 主要功能
 
 - **进程通信**：创建子进程并通过管道进行双向数据通信
 - **高级管道**：支持异步 IO、回调机制、多路复用的高级进程管道
 - **Shell 执行**：便捷的 Shell 命令执行接口
+- **Python 集成**：Python 环境管理、虚拟环境、脚本执行（子模块）
+- **aria2 下载**：多协议下载任务管理（子模块）
+
+---
+
+## 模块结构
+
+```
+communication/
+├── core/                      # 核心通信功能
+│   ├── communication.hpp      # 基础进程通信类
+│   ├── process_pipe.hpp       # 高级进程管道类
+│   └── shell.hpp              # Shell 命令执行
+├── python/                    # Python 集成子模块
+│   ├── python.hpp             # Python 环境管理
+│   ├── venv.hpp               # 虚拟环境管理
+│   ├── uv.hpp                 # uv 包管理器封装
+│   ├── script_manager.hpp     # 脚本管理器
+│   └── types.hpp              # 类型定义
+├── aria2/                     # aria2 下载子模块
+│   └── aria2_rpc.hpp          # aria2 RPC 客户端
+└── communication_module.hpp   # 模块主入口
+```
+
+---
+
+## 子模块说明
+
+### Python 子模块
+
+提供 Python 脚本执行和虚拟环境管理功能。详见 [python/README.md](python/README.md)。
+
+```cpp
+#include <communication/python/python.hpp>
+#include <communication/python/venv.hpp>
+
+// 设置 Python 环境
+python::set_python("python3");
+
+// 创建虚拟环境
+python::set_venv(".venv");
+```
+
+### aria2 子模块
+
+提供 aria2 JSON-RPC 客户端封装，实现下载任务管理。详见 [aria2/README.md](aria2/README.md)。
+
+```cpp
+#include <communication/aria2/aria2_rpc.hpp>
+
+// 创建客户端
+aria2_rpc::aria2_client client("http://localhost:6800/jsonrpc");
+
+// 添加下载任务
+std::string gid = client.add_uri({"https://example.com/file.zip"});
+```
 
 ---
 

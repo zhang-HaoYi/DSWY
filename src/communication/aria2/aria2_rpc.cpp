@@ -3,7 +3,7 @@
  * @brief aria2 JSON-RPC 客户端库实现
  */
 
-#include "aria2/aria2_rpc.hpp"
+#include "communication/aria2/aria2_rpc.hpp"
 #include "message/print.hpp"
 
 #include <httplib.h>

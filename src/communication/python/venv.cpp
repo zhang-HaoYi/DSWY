@@ -3,8 +3,8 @@
  * @brief Python 虚拟环境管理实现
  */
 
-#include "python/venv.hpp"
-#include "python/uv.hpp"
+#include "communication/python/venv.hpp"
+#include "communication/python/uv.hpp"
 #include "message/print.hpp"
 #include "communication/shell.hpp"
 

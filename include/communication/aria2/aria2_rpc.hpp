@@ -42,7 +42,7 @@
  * @endcode
  */
 
-#include "../config.hpp"
+#include "../../config.hpp"
 #include <string>
 #include <vector>
 #include <map>

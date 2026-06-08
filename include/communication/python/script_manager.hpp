@@ -28,7 +28,7 @@
  * @endcode
  */
 
-#include "../config.hpp"
+#include "../../config.hpp"
 #include <filesystem>
 #include <string>
 #include <unordered_map>

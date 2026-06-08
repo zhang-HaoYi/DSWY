@@ -1,5 +1,6 @@
-# python 模块构建配置
-# Python集成模块（依赖 message, communication）
+# python 子模块构建配置
+# Python集成模块（communication 模块的子功能）
+# 依赖：message, communication
 
 add_library(mylib_python
     python.cpp
