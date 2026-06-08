@@ -62,6 +62,10 @@ bool gpu_backend::initialize(gpu_backend_type preferred) {
 void gpu_backend::shutdown() {
     if (!m_initialized) return;
 
+    // 清理着色器缓存
+    m_shader_cache.clear();
+    m_current_pipeline_key.clear();
+
     m_dispatcher.reset();
     m_device.reset();
     m_context.reset();
@@ -564,6 +568,88 @@ std::string gpu_compute_manager::get_info() const {
 
 float gpu_compute_manager::benchmark(int matmul_size, int iterations) {
     return m_backend.benchmark_matmul(matmul_size, iterations);
+}
+
+// ========== 着色器管线缓存实现 ==========
+
+std::string gpu_backend::make_shader_cache_key(const std::string& name,
+                                                 const std::vector<uint32_t>& push_constants) const {
+    // 使用着色器名称作为主键（push_constants 通常不影响管线本身）
+    return name;
+}
+
+bool gpu_backend::get_or_create_shader_pipeline(const std::string& cache_key,
+                                                  const rhi::compute_shader_config& config,
+                                                  const std::vector<rhi::descriptor_binding>& bindings) {
+    // 检查缓存
+    auto it = m_shader_cache.find(cache_key);
+    if (it != m_shader_cache.end() && it->second.is_valid) {
+        // 缓存命中，直接使用
+        m_current_pipeline_key = cache_key;
+        return true;
+    }
+
+    // 缓存未命中，创建新管线
+    print(MES::_log, "<AI_GPU_Backend> 编译着色器管线: " + cache_key);
+
+    // 创建着色器
+    auto shader = m_device->create_shader(config.shader_source, config.entry_point);
+    if (!shader) {
+        print(MES::_err, "<AI_GPU_Backend> 创建着色器失败: " + cache_key);
+        return false;
+    }
+
+    // 创建管线布局
+    auto layout = m_device->create_pipeline_layout();
+    if (!layout) {
+        print(MES::_err, "<AI_GPU_Backend> 创建管线布局失败: " + cache_key);
+        return false;
+    }
+
+    // 创建计算管线
+    auto pipeline = m_device->create_compute_pipeline(shader.get(), layout.get());
+    if (!pipeline) {
+        print(MES::_err, "<AI_GPU_Backend> 创建计算管线失败: " + cache_key);
+        return false;
+    }
+
+    // 存入缓存
+    shader_pipeline_cache_entry entry;
+    entry.shader = std::move(shader);
+    entry.layout = std::move(layout);
+    entry.pipeline = std::move(pipeline);
+    entry.bindings = bindings;
+    entry.is_valid = true;
+
+    m_shader_cache[cache_key] = std::move(entry);
+    m_current_pipeline_key = cache_key;
+
+    return true;
+}
+
+bool gpu_backend::ensure_shader_pipeline_ready(const std::string& cache_key) {
+    auto it = m_shader_cache.find(cache_key);
+    if (it == m_shader_cache.end() || !it->second.is_valid) {
+        print(MES::_err, "<AI_GPU_Backend> 着色器管线未就绪: " + cache_key);
+        return false;
+    }
+
+    // 设置 dispatcher 使用缓存的管线
+    m_dispatcher->get_pipeline() = std::move(it->second.pipeline);
+    m_dispatcher->get_layout() = std::move(it->second.layout);
+
+    // 将管线移回缓存（dispatcher 只是借用）
+    it->second.pipeline = std::move(m_dispatcher->get_pipeline());
+    it->second.layout = std::move(m_dispatcher->get_layout());
+
+    m_current_pipeline_key = cache_key;
+    return true;
+}
+
+void gpu_backend::clear_shader_cache() {
+    m_shader_cache.clear();
+    m_current_pipeline_key.clear();
+    print(MES::_inf, "<AI_GPU_Backend> 着色器缓存已清空");
 }
 
 }

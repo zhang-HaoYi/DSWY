@@ -121,6 +121,15 @@ public:
     size_t size_bytes() const { return element_count * sizeof(float); }
 };
 
+// 着色器管线缓存条目
+struct shader_pipeline_cache_entry {
+    std::unique_ptr<rhi::shader> shader;
+    std::unique_ptr<rhi::pipeline_layout> layout;
+    std::unique_ptr<rhi::compute_pipeline> pipeline;
+    std::vector<rhi::descriptor_binding> bindings;
+    bool is_valid = false;
+};
+
 // GPU 后端
 class gpu_backend {
 public:
@@ -171,7 +180,19 @@ public:
     // 获取后端摘要
     std::string get_backend_summary() const;
 
+    // 着色器缓存管理
+    void clear_shader_cache();
+    size_t get_shader_cache_size() const { return m_shader_cache.size(); }
+
 private:
+    // 着色器管线缓存相关
+    std::string make_shader_cache_key(const std::string& name, 
+                                       const std::vector<uint32_t>& push_constants = {}) const;
+    bool get_or_create_shader_pipeline(const std::string& cache_key,
+                                        const rhi::compute_shader_config& config,
+                                        const std::vector<rhi::descriptor_binding>& bindings);
+    bool ensure_shader_pipeline_ready(const std::string& cache_key);
+
     gpu_backend_type select_backend(gpu_backend_type preferred);
     bool is_dx12_available();
     bool is_opengl_available();
@@ -185,6 +206,10 @@ private:
     std::shared_ptr<rhi::device> m_device;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_dispatcher;
     gpu_device_info m_device_info;
+
+    // 着色器管线缓存（按名称索引）
+    std::unordered_map<std::string, shader_pipeline_cache_entry> m_shader_cache;
+    std::string m_current_pipeline_key;  // 当前激活的管线
 };
 
 // GPU 层数据

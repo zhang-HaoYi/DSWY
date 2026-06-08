@@ -110,6 +110,7 @@ namespace rhi {
 
         // 关闭
         void shutdown() {
+            shader_cache_.clear();
             descriptor_set_.reset();
             descriptor_pool_.reset();
             pipeline_.reset();
@@ -132,12 +133,29 @@ namespace rhi {
             shader_config_ = config;
             push_constant_data_ = config.push_constants;
 
-            // 创建着色器
-            shader_ = device_->create_shader(config.shader_source, config.entry_point);
-            if (!shader_) {
+            // ========== 着色器缓存检查 ==========
+            std::string cache_key = config.name.empty() ? config.shader_source.substr(0, 32) : config.name;
+            auto it = shader_cache_.find(cache_key);
+            if (it != shader_cache_.end() && it->second.is_valid) {
+                // 缓存命中，直接使用缓存的管线（不移动所有权）
+                shader_ = it->second.shader;
+                // 临时借用指针用于后续操作
+                layout_ptr_ = it->second.layout.get();
+                pipeline_ptr_ = it->second.pipeline.get();
+                print(MES::_log, "<ComputeDispatcher> 着色器缓存命中: " + cache_key);
+                return true;
+            }
+
+            // 缓存未命中，创建新管线
+            print(MES::_log, "<ComputeDispatcher> 编译计算着色器: " + cache_key);
+
+            // 创建着色器（unique_ptr -> shared_ptr）
+            auto shader_unique = device_->create_shader(config.shader_source, config.entry_point);
+            if (!shader_unique) {
                 print(MES::_err, "<ComputeDispatcher> 创建计算着色器失败");
                 return false;
             }
+            shader_ = unique_to_shared(std::move(shader_unique));
 
             // 创建管线布局
             layout_ = device_->create_pipeline_layout();
@@ -152,6 +170,18 @@ namespace rhi {
                 print(MES::_err, "<ComputeDispatcher> 创建计算管线失败");
                 return false;
             }
+
+            // 存入缓存
+            shader_cache_entry entry;
+            entry.shader = shader_;
+            entry.layout = std::move(layout_);
+            entry.pipeline = std::move(pipeline_);
+            entry.is_valid = true;
+            shader_cache_[cache_key] = std::move(entry);
+
+            // 设置指针（缓存已保存，这里用缓存的指针）
+            layout_ptr_ = shader_cache_[cache_key].layout.get();
+            pipeline_ptr_ = shader_cache_[cache_key].pipeline.get();
 
             return true;
         }
@@ -175,8 +205,15 @@ namespace rhi {
 
         // 创建并绑定描述符集
         bool create_and_bind_descriptor_set(const std::vector<descriptor_binding>& bindings) {
-            if (!descriptor_pool_ || !layout_) {
-                print(MES::_err, "<ComputeDispatcher> 描述符池或管线布局未就绪");
+            if (!descriptor_pool_) {
+                print(MES::_err, "<ComputeDispatcher> 描述符池未就绪");
+                return false;
+            }
+
+            // 使用缓存的指针或当前的 layout_
+            pipeline_layout* layout_to_use = layout_ptr_ ? layout_ptr_ : layout_.get();
+            if (!layout_to_use) {
+                print(MES::_err, "<ComputeDispatcher> 管线布局未就绪");
                 return false;
             }
 
@@ -272,7 +309,11 @@ namespace rhi {
         compute_result dispatch(const compute_dispatch_dims& dims) {
             compute_result result;
 
-            if (!initialized_ || !pipeline_) {
+            // 使用缓存的指针或当前的 pipeline_/layout_
+            compute_pipeline* pipeline_to_use = pipeline_ptr_ ? pipeline_ptr_ : pipeline_.get();
+            pipeline_layout* layout_to_use = layout_ptr_ ? layout_ptr_ : layout_.get();
+
+            if (!initialized_ || !pipeline_to_use) {
                 result.error_message = "调度器未就绪";
                 return result;
             }
@@ -287,7 +328,7 @@ namespace rhi {
                 cmd_buffer->begin();
 
                 // 统一路径：通过基类虚方法绑定
-                cmd_buffer->bind_compute_pipeline(pipeline_.get(), layout_.get());
+                cmd_buffer->bind_compute_pipeline(pipeline_to_use, layout_to_use);
                 cmd_buffer->bind_compute_descriptor_set(descriptor_set_.get(), 0);
 
                 if (!push_constant_data_.empty()) {
@@ -347,7 +388,29 @@ namespace rhi {
         // 获取管线布局
         std::unique_ptr<pipeline_layout>& get_layout() { return layout_; }
 
+        // 清理着色器缓存
+        void clear_shader_cache() {
+            shader_cache_.clear();
+        }
+
+        // 获取缓存大小
+        size_t get_shader_cache_size() const { return shader_cache_.size(); }
+
     private:
+        // 着色器缓存条目
+        struct shader_cache_entry {
+            std::shared_ptr<shader> shader;
+            std::unique_ptr<pipeline_layout> layout;
+            std::unique_ptr<compute_pipeline> pipeline;
+            bool is_valid = false;
+        };
+
+        // 将 unique_ptr 转换为 shared_ptr 的辅助函数
+        template<typename T>
+        std::shared_ptr<T> unique_to_shared(std::unique_ptr<T>&& ptr) {
+            return std::shared_ptr<T>(ptr.release());
+        }
+
         class descriptor_set_layout_impl : public descriptor_set_layout {
         public:
             descriptor_set_layout_impl(const descriptor_set_layout_create_info& info)
@@ -371,6 +434,13 @@ namespace rhi {
         std::vector<uint32_t> push_constant_data_;
         std::unordered_map<std::string, int> uniform_ints_;
         std::unordered_map<std::string, float> uniform_floats_;
+
+        // 着色器管线缓存
+        std::unordered_map<std::string, shader_cache_entry> shader_cache_;
+
+        // 缓存命中时的临时指针（不拥有所有权）
+        pipeline_layout* layout_ptr_ = nullptr;
+        compute_pipeline* pipeline_ptr_ = nullptr;
     };
 
     // 内置计算着色器代码模板
