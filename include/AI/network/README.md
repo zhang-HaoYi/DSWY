@@ -1,6 +1,20 @@
 # AI Network 模块
 
-神经网络计算模块，提供完整的深度学习基础设施，包括网络层、激活函数、损失函数、优化器、GPU 加速、强化学习支持、YOLOv8 兼容层、HTTP连接池和统一 API（PyTorch/Keras 风格）。
+神经网络计算模块，提供完整的深度学习基础设施，包括网络层、激活函数、损失函数、优化器、GPU 加速、强化学习支持、YOLOv8 兼容层、GGUF 模型支持、HTTP 连接池和统一 API（PyTorch/Keras 风格）。
+
+## 模块概述
+
+本模块提供以下核心能力：
+
+- **网络层**：全连接层、卷积层、池化层、归一化层
+- **激活函数**：ReLU、Sigmoid、Tanh、LeakyReLU、SiLU
+- **损失函数**：MSE、交叉熵、Huber、MAE
+- **优化器**：SGD、Momentum、Adam、AdamW
+- **学习率调度器**：固定、阶梯衰减、指数衰减、余弦退火、预热+余弦退火
+- **GPU 加速**：DirectX 12 / OpenGL 计算着色器
+- **强化学习**：Q-Learning 算法
+- **兼容层**：YOLOv8、GGUF 模型格式
+- **统一 API**：PyTorch/Keras 风格的链式接口
 
 ## 目录结构
 
@@ -8,58 +22,102 @@
 network/
 ├── network.h              # 模块统一入口头文件
 ├── core/                  # 核心组件
-│   ├── error.h            # 统一错误处理 (result<T> + network_error) [新增]
-│   ├── activate.h         # 激活函数（ReLU、Sigmoid、Tanh、LeakyReLU、SiLU等）
-│   ├── loss.h/.cpp        # 损失函数（MSE、交叉熵、Huber 等）
-│   ├── optimizer.h/.cpp   # 优化器（SGD、Adam、AdamW）及学习率调度器
-│   └── parallel.h         # 并行计算（线程池、并行算法）
-├── client/                # HTTP客户端工具 [新增]
+│   ├── error.h            # 统一错误处理 (result<T> + network_error)
+│   ├── activate.h         # 激活函数（ReLU、Sigmoid、Tanh、LeakyReLU）
+│   ├── loss.h             # 损失函数（MSE、交叉熵、Huber 等）
+│   ├── optimizer.h        # 优化器（SGD、Adam、AdamW）及学习率调度器
+│   ├── tensor.h           # 张量数据结构与操作
+│   ├── quantization.h     # 量化类型定义
+│   ├── parallel.h         # 并行计算（线程池、并行算法）
+│   ├── binary_parser.h    # 二进制模型解析
+│   └── model_metadata.h   # 模型元数据
+├── client/                # HTTP客户端工具
 │   └── http_connection_pool.h  # HTTP连接池（线程安全、健康检查、自动重连）
 ├── gpu/                   # GPU 加速
 │   ├── gpu_backend.h      # GPU 计算后端（DX12/OpenGL）
 │   └── compute_shaders.h  # 计算着色器（矩阵乘法、卷积、激活函数）
 ├── layers/                # 网络层
-│   ├── layer.h/.cpp       # 全连接层基类
-│   ├── dense_layer.h/.cpp # 全连接层（支持 GPU）
-│   ├── conv_layer.h/.cpp  # 卷积层、池化层、展平层 [拆分为.h+.cpp]
-│   └── norm_layer.h/.cpp  # 归一化层（BatchNorm、Dropout）[拆分为.h+.cpp]
+│   ├── dense_layer.h      # 全连接层（支持 GPU）
+│   ├── conv_layer.h       # 卷积层、池化层、展平层
+│   └── norm_layer.h       # 归一化层（BatchNorm、Dropout）
 ├── models/                # 网络模型
-│   └── ann_network.h/.cpp # 人工神经网络（MLP, Adam bug已修复）
+│   └── ann_network.h      # 人工神经网络（MLP）
 ├── rl/                    # 强化学习
 │   └── q_learning.h       # Q-Learning 算法
-├── Compatible/            # 兼容层（v1.0）
+├── Compatible/            # 兼容层
 │   ├── compatible_base.h  # 基类接口
 │   ├── operator_evaluator.h # 算子评估器
 │   ├── component_merger.h # 组件合并器
-│   ├── third_party_review.h # 第三方库评审
-│   ├── compatible_gpu_backend.h
-│   └── yolov8/           # YOLOv8 专用兼容层
-│       ├── yolov8.h      # 统一入口
-│       ├── core/         # 核心组件（SiLU、边界框工具、NMS）
-│       ├── layers/       # YOLOv8 特有层（C2f、SPPF、检测头）
-│       └── parser/       # 自有 YAML 解析器
+│   ├── compatible_gpu_backend.h # GPU 后端管理器
+│   ├── gpu_dispatch.h     # GPU dispatcher 封装
+│   ├── gguf/              # GGUF 模型格式支持
+│   │   ├── gguf_parser.h  # GGUF 解析器
+│   │   ├── gguf_inference.h # GGUF 推理
+│   │   ├── gguf_gpu_backend.h # GGUF GPU 后端
+│   │   └── gguf_quant.h   # GGUF 量化
+│   ├── gpu/               # GPU 着色器
+│   │   ├── activation_shaders.h  # 激活函数着色器
+│   │   ├── elementwise_shaders.h # 逐元素运算着色器
+│   │   ├── pooling_shaders.h     # 池化着色器
+│   │   └── ...            # 其他着色器
+│   └── yolov8/            # YOLOv8 专用兼容层
+│       ├── yolov8.h       # 统一入口
+│       ├── core/          # 核心组件（SiLU、边界框工具、NMS）
+│       ├── layers/        # YOLOv8 特有层（C2f、SPPF、检测头）
+│       └── parser/        # YAML 解析器
 └── api/                   # 统一 API（PyTorch/Keras 风格）
-    ├── network_base.h    # 抽象基类 + 工厂模式
-    ├── network.h         # 继承 network_base 的统一网络类 [重构]
-    ├── native_network.h  # 原生网络适配器（ann_network -> network_base）[新增]
-    ├── trainer.h         # 训练器与训练配置（复用 core/optimizer 调度器）
-    ├── inference.h       # 推理器与推理配置
-    ├── data_loader.h     # 数据加载器（仿 PyTorch DataLoader）
-    ├── model_io.h        # 模型序列化
-    └── metrics.h         # 性能指标（复用 core/loss 函数）
+    ├── api.h              # API 统一入口
+    ├── network_base.h     # 抽象基类 + 工厂模式
+    ├── network.h          # 继承 network_base 的统一网络类
+    ├── native_network.h   # 原生网络适配器
+    ├── trainer.h          # 训练器与训练配置
+    ├── inference.h        # 推理器与推理配置
+    ├── data_loader.h      # 数据加载器（仿 PyTorch DataLoader）
+    ├── model_io.h         # 模型序列化
+    ├── metrics.h          # 性能指标
+    ├── training_visualizer.h # 训练可视化
+    ├── visualization_charts.h # 可视化图表（混淆矩阵、ROC、PR曲线）
+    └── yolo_dataset.h     # YOLO 数据集适配器
 ```
 
 ## 核心组件说明
 
 ### 激活函数 (core/activate.h)
 
-支持三种基础激活函数：
+支持五种基础激活函数：
 
 | 类型 | 枚举值 | 输出范围 | 适用场景 |
 |------|--------|----------|----------|
 | ReLU | `_RELU` | [0, +∞) | 卷积神经网络、隐藏层 |
 | Sigmoid | `_SIGMOID` | (0, 1) | 二分类输出层 |
 | Tanh | `_TANH` | (-1, 1) | RNN、隐藏层 |
+| LeakyReLU | `_LEAKY_RELU` | (-∞, +∞) | 避免神经元死亡 |
+| Linear | `_LINEAR` | (-∞, +∞) | 无激活（恒等映射） |
+
+### 张量 (core/tensor.h)
+
+张量数据结构，支持多维数据操作：
+
+```cpp
+// 创建张量
+tensor_data t(tensor_shape({2, 3, 4}));  // 2x3x4 张量
+t.zeros();  // 零填充
+t.random(rng, -1.0f, 1.0f);  // 随机填充
+
+// 数据访问
+float val = t.at({0, 1, 2});  // 多维索引
+t.at({0, 1, 2}) = 3.14f;      // 赋值
+
+// 张量操作
+auto reshaped = t.reshape(tensor_shape({6, 4}));  // 重塑
+auto transposed = t.transpose();  // 转置（2D）
+auto slice = t.slice(0, 1);  // 切片
+
+// 数学运算
+auto sum = t1 + t2;  // 逐元素加法
+auto scaled = t * 2.0f;  // 标量乘法
+auto result = t1.matmul(t2);  // 矩阵乘法
+```
 
 ### 损失函数 (core/loss.h)
 
@@ -80,17 +138,20 @@ network/
 | AdamW | `adamw_optimizer` | 解耦权重衰减，泛化性好 |
 
 **学习率调度器**：
-- `constant_lr` - 固定学习率
-- `step_lr` - 阶梯衰减
-- `exponential_lr` - 指数衰减
-- `cosine_annealing_lr` - 余弦退火
-- `warmup_cosine_lr` - 预热 + 余弦退火
+
+| 调度器 | 类名 | 说明 |
+|--------|------|------|
+| 固定学习率 | `constant_lr` | 无调度 |
+| 阶梯衰减 | `step_lr` | 每隔 N 个 epoch 衰减 |
+| 指数衰减 | `exponential_lr` | lr = base_lr * gamma^epoch |
+| 余弦退火 | `cosine_annealing_lr` | 余弦曲线衰减 |
+| 预热+余弦退火 | `warmup_cosine_lr` | 先预热再余弦衰减 |
 
 ### 网络层 (layers/)
 
 | 层类型 | 类名 | 功能 |
 |--------|------|------|
-| 全连接层 | `layer` / `dense_layer` | 基础线性变换 |
+| 全连接层 | `dense_layer` | 基础线性变换，支持 GPU |
 | 卷积层 | `conv2d_layer` | 2D 卷积运算 |
 | 最大池化 | `max_pool2d_layer` | 下采样 |
 | 平均池化 | `avg_pool2d_layer` | 下采样 |
@@ -103,16 +164,73 @@ network/
 - **计算后端**：支持 DirectX 12 和 OpenGL
 - **加速操作**：矩阵乘法、卷积运算、激活函数、池化运算
 - **自动回退**：GPU 不可用时自动切换到 CPU
-- **RHI调度器集成**：已完成集成，支持计算着色器GPU加速（2026-06-08新增）
-- **GPU dispatch**：池化、拼接、DFL解码、激活函数等操作均支持真正的GPU加速
+- **RHI 调度器集成**：支持计算着色器 GPU 加速
+- **GPU dispatch**：
+  - 池化操作（MaxPool2d Same）
+  - 拼接操作（Concat2）
+  - DFL 解码（YOLOv8 检测头）
+  - 激活函数（Sigmoid、SiLU）
+  - 逐元素运算（ElementwiseAdd）
+- **性能**：GPU 加速比约 4.1 倍（8.89 GFLOPS vs 2.15 GFLOPS）
+
+### 兼容层 (Compatible/)
+
+#### YOLOv8 兼容层
+
+支持 YOLOv8 模型的加载和推理：
+
+- **核心组件**：SiLU 激活函数、边界框工具、NMS（非极大值抑制）
+- **特有层**：C2f 层、SPPF 层、检测头
+- **解析器**：YAML 配置解析
+- **支持 IoU 类型**：IoU、GIoU、DIoU、CIoU
+
+#### GGUF 模型支持
+
+支持 GGUF 格式模型的加载和推理：
+
+- **解析器**：GGUF 文件格式解析
+- **量化支持**：Q4_0、Q4_1、Q5_0、Q5_1、Q8_0 等
+- **GPU 推理**：支持 GPU 加速推理
 
 ### 强化学习 (rl/)
 
 `q_learning_agent` 模板类提供：
+
 - Q 表管理
 - ε-贪心策略
 - Q 值更新
 - 模型保存/加载
+
+## 核心类/函数
+
+### 网络模型
+
+| 类 | 说明 |
+|----|------|
+| `ann_network` | 人工神经网络（MLP） |
+| `dense_layer` | 全连接层 |
+| `conv2d_layer` | 卷积层 |
+| `tensor_data` | 张量数据容器 |
+
+### 优化器
+
+| 类 | 说明 |
+|----|------|
+| `optimizer_base` | 优化器基类 |
+| `sgd_optimizer` | SGD 优化器 |
+| `adam_optimizer` | Adam 优化器 |
+| `adamw_optimizer` | AdamW 优化器 |
+| `lr_scheduler` | 学习率调度器基类 |
+
+### API 接口
+
+| 类 | 说明 |
+|----|------|
+| `network` | 统一网络类（PyTorch/Keras 风格） |
+| `network_base` | 网络抽象基类 |
+| `trainer` | 训练器 |
+| `inference` | 推理器 |
+| `data_loader` | 数据加载器 |
 
 ## 使用示例
 
@@ -647,23 +765,28 @@ A: 继承 `layer_base` 类并实现：
 
 ## 更新日志
 
+### v2.2 (2026-06-08)
+- **GGUF 模型支持**：新增 GGUF 格式模型解析和推理
+- **量化支持**：支持 Q4_0、Q4_1、Q5_0、Q5_1、Q8_0 等量化格式
+- **张量模块完善**：tensor_data 支持多维索引、切片、转置等操作
+
 ### v2.1 (2026-06-08)
-- **RHI调度器集成完成**：实现计算着色器与RHI管线的完整集成
-- **GPU dispatch实现**：池化、拼接、DFL解码、激活函数等操作均支持真正的GPU加速
-- **性能提升**：预期加速比10-50倍（相比纯CPU实现）
-- **新增文件**：`Compatible/gpu_dispatch.h` - GPU dispatch辅助类
-- **更新文件**：`Compatible/compatible_gpu_backend.h` - 集成RHI调度器
+- **RHI 调度器集成完成**：实现计算着色器与 RHI 管线的完整集成
+- **GPU dispatch 实现**：池化、拼接、DFL 解码、激活函数等操作均支持真正的 GPU 加速
+- **性能提升**：GPU 加速比约 4.1 倍
+- **新增文件**：`Compatible/gpu_dispatch.h` - GPU dispatch 辅助类
+- **更新文件**：`Compatible/compatible_gpu_backend.h` - 集成 RHI 调度器
 
 ### v2.0 (2026-06)
-- 统一API接口重构（PyTorch/Keras风格）
-- Adam优化器Bug修复
-- 新增HTTP连接池支持
-- 新增可视化图表（混淆矩阵、ROC、PR曲线）
-- 新增ai-cli统一命令行工具
-- 模块化拆分（conv_layer、norm_layer等）
+- 统一 API 接口重构（PyTorch/Keras 风格）
+- Adam 优化器 Bug 修复
+- 新增 HTTP 连接池支持
+- 新增可视化图表（混淆矩阵、ROC、PR 曲线）
+- 新增 ai-cli 统一命令行工具
+- 模块化拆分（conv_layer、norm_layer 等）
 
 ### v1.0
 - 基础神经网络实现
-- GPU加速支持
-- YOLOv8兼容层
-- 强化学习Q-Learning
+- GPU 加速支持
+- YOLOv8 兼容层
+- 强化学习 Q-Learning

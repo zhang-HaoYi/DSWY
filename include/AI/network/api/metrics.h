@@ -4,7 +4,7 @@
 // 功能：
 // - 分类指标（准确率、精确率、召回率、F1）
 // - 回归指标（MSE、MAE、R2）
-// - 损失函数值计算
+// - 损失函数值计算（委托给core::loss）
 // - 指标聚合与报告
 
 #pragma once
@@ -15,6 +15,8 @@
 #include <map>
 #include <sstream>
 #include <iomanip>
+
+#include "../core/loss.h"  // 委托给core::loss实现
 
 namespace AI {
 namespace network {
@@ -291,62 +293,48 @@ public:
     }
 };
 
-// 损失函数计算器
+// 损失函数计算器（委托给core::loss实现）
 class loss_metrics {
 public:
-    // 均方误差损失
+    // 均方误差损失（委托给core::loss::mse）
     static float mse_loss(
         const std::vector<float>& predictions,
         const std::vector<float>& targets
     ) {
-        if (predictions.size() != targets.size() || predictions.empty()) {
-            return 0.0f;
-        }
-        
-        float sum = 0.0f;
-        for (size_t i = 0; i < predictions.size(); ++i) {
-            float diff = predictions[i] - targets[i];
-            sum += diff * diff;
-        }
-        
-        return sum / predictions.size();
+        return core::loss::mse(predictions, targets);
     }
     
-    // 交叉熵损失
+    // 交叉熵损失（委托给core::loss::cross_entropy）
     static float cross_entropy_loss(
         const std::vector<float>& predictions,
         const std::vector<float>& targets
     ) {
-        if (predictions.size() != targets.size() || predictions.empty()) {
-            return 0.0f;
-        }
-        
-        float sum = 0.0f;
-        for (size_t i = 0; i < predictions.size(); ++i) {
-            float p = std::max(1e-7f, std::min(1.0f - 1e-7f, predictions[i]));
-            sum -= targets[i] * std::log(p);
-        }
-        
-        return sum;
+        return core::loss::cross_entropy(predictions, targets);
     }
     
-    // 二元交叉熵损失
+    // 二元交叉熵损失（委托给core::loss::binary_cross_entropy）
     static float binary_cross_entropy_loss(
         const std::vector<float>& predictions,
         const std::vector<float>& targets
     ) {
-        if (predictions.size() != targets.size() || predictions.empty()) {
-            return 0.0f;
-        }
-        
-        float sum = 0.0f;
-        for (size_t i = 0; i < predictions.size(); ++i) {
-            float p = std::max(1e-7f, std::min(1.0f - 1e-7f, predictions[i]));
-            float t = targets[i];
-            sum -= t * std::log(p) + (1.0f - t) * std::log(1.0f - p);
-        }
-        
-        return sum / predictions.size();
+        return core::loss::binary_cross_entropy(predictions, targets);
+    }
+    
+    // MAE损失（委托给core::loss::mae）
+    static float mae_loss(
+        const std::vector<float>& predictions,
+        const std::vector<float>& targets
+    ) {
+        return core::loss::mae(predictions, targets);
+    }
+    
+    // Huber损失（委托给core::loss::huber_loss）
+    static float huber_loss(
+        const std::vector<float>& predictions,
+        const std::vector<float>& targets,
+        float delta = 1.0f
+    ) {
+        return core::loss::huber_loss(predictions, targets, delta);
     }
 };
 

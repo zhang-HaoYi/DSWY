@@ -3,6 +3,7 @@
 #include "ui_types.h"
 #include <string>
 #include <functional>
+#include <variant>
 
 namespace ui {
 
@@ -99,128 +100,109 @@ namespace ui {
         int height = 0;
     };
 
-    // UI 事件结构
+    // 事件数据 variant（S12: 替代联合体式结构，每个事件只携带相关数据）
+    using ui_event_data = std::variant<
+        std::monostate,
+        ui_mouse_data,
+        ui_key_data,
+        ui_text_input_data,
+        ui_window_data
+    >;
+
+    // UI 事件结构（S12: 使用 variant 替代联合体式存储）
     struct ui_event {
         ui_event_type type = ui_event_type::none;
-
-        // 鼠标数据
-        ui_mouse_data mouse;
-
-        // 键盘数据
-        ui_key_data key;
-
-        // 文本输入
-        ui_text_input_data text_input;
-
-        // 窗口数据
-        ui_window_data window;
+        ui_event_data data;
 
         // 自定义数据
         void* user_data = nullptr;
 
         ui_event() = default;
-
         explicit ui_event(ui_event_type t) : type(t) {}
 
-        // 工厂方法：创建鼠标按下事件
-        static ui_event create_mouse_down(int x, int y, int button) {
+        // ===== 类型安全访问器（S12: 替代直接字段访问）=====
+        const ui_mouse_data* mouse() const { return std::get_if<ui_mouse_data>(&data); }
+        ui_mouse_data* mouse() { return std::get_if<ui_mouse_data>(&data); }
+
+        const ui_key_data* key() const { return std::get_if<ui_key_data>(&data); }
+        ui_key_data* key() { return std::get_if<ui_key_data>(&data); }
+
+        const ui_text_input_data* text() const { return std::get_if<ui_text_input_data>(&data); }
+        ui_text_input_data* text() { return std::get_if<ui_text_input_data>(&data); }
+
+        const ui_window_data* window() const { return std::get_if<ui_window_data>(&data); }
+        ui_window_data* window() { return std::get_if<ui_window_data>(&data); }
+
+        // ===== 工厂方法（S12: 简化，使用 variant）=====
+
+        // 鼠标按下事件
+        static ui_event mouse_down(int x, int y, int button) {
             ui_event e(ui_event_type::mouse_button_down);
-            e.mouse.x = x;
-            e.mouse.y = y;
-            e.mouse.button = button;
-            e.mouse.pressed = true;
+            e.data = ui_mouse_data{x, y, button, 0, 0, true};
             return e;
         }
 
-        // 工厂方法：创建鼠标释放事件
-        static ui_event create_mouse_up(int x, int y, int button) {
+        // 鼠标释放事件
+        static ui_event mouse_up(int x, int y, int button) {
             ui_event e(ui_event_type::mouse_button_up);
-            e.mouse.x = x;
-            e.mouse.y = y;
-            e.mouse.button = button;
-            e.mouse.pressed = false;
+            e.data = ui_mouse_data{x, y, button, 0, 0, false};
             return e;
         }
 
-        // 工厂方法：创建鼠标移动事件
-        static ui_event create_mouse_move(int x, int y) {
+        // 鼠标移动事件
+        static ui_event mouse_move(int x, int y) {
             ui_event e(ui_event_type::mouse_motion);
-            e.mouse.x = x;
-            e.mouse.y = y;
+            e.data = ui_mouse_data{x, y, 0, 0, 0, false};
             return e;
         }
 
-        // 工厂方法：创建鼠标滚轮事件
-        static ui_event create_mouse_wheel(int x, int y, int wheel_x, int wheel_y) {
+        // 鼠标滚轮事件
+        static ui_event mouse_wheel(int x, int y, int wheel_x, int wheel_y) {
             ui_event e(ui_event_type::mouse_wheel);
-            e.mouse.x = x;
-            e.mouse.y = y;
-            e.mouse.wheel_x = wheel_x;
-            e.mouse.wheel_y = wheel_y;
+            e.data = ui_mouse_data{x, y, 0, wheel_x, wheel_y, false};
             return e;
         }
 
-        // 工厂方法：创建键盘按下事件（完整参数）
-        static ui_event create_key_down(int key_code, int scan_code, int modifiers, bool repeat) {
+        // 键盘按下事件（简化版，使用 ui_key_code）
+        static ui_event key_down(ui_key_code key, bool repeat = false) {
             ui_event e(ui_event_type::key_down);
-            e.key.key_code = key_code;
-            e.key.scan_code = scan_code;
-            e.key.modifiers = modifiers;
-            e.key.repeat = repeat;
+            e.data = ui_key_data{static_cast<int>(key), 0, 0, repeat};
             return e;
         }
 
-        // 工厂方法：创建键盘按下事件（简化参数）
-        static ui_event create_key_down(ui_key_code key, bool repeat = false) {
-            ui_event e(ui_event_type::key_down);
-            e.key.key_code = static_cast<int>(key);
-            e.key.repeat = repeat;
-            return e;
-        }
-
-        // 工厂方法：创建键盘释放事件（完整参数）
-        static ui_event create_key_up(int key_code, int scan_code, int modifiers) {
+        // 键盘释放事件（简化版，使用 ui_key_code）
+        static ui_event key_up(ui_key_code key) {
             ui_event e(ui_event_type::key_up);
-            e.key.key_code = key_code;
-            e.key.scan_code = scan_code;
-            e.key.modifiers = modifiers;
+            e.data = ui_key_data{static_cast<int>(key), 0, 0, false};
             return e;
         }
 
-        // 工厂方法：创建键盘释放事件（简化参数）
-        static ui_event create_key_up(ui_key_code key) {
-            ui_event e(ui_event_type::key_up);
-            e.key.key_code = static_cast<int>(key);
-            return e;
-        }
-
-        // 工厂方法：创建文本输入事件
-        static ui_event create_text_input(const std::string& text) {
+        // 文本输入事件
+        static ui_event text_input(const std::string& text) {
             ui_event e(ui_event_type::text_input);
-            e.text_input.text = text;
+            e.data = ui_text_input_data{text};
             return e;
         }
 
-        // 工厂方法：创建窗口大小改变事件
-        static ui_event create_window_resize(int width, int height) {
+        // 窗口大小改变事件
+        static ui_event window_resize(int width, int height) {
             ui_event e(ui_event_type::window_resize);
-            e.window.width = width;
-            e.window.height = height;
+            e.data = ui_window_data{width, height};
             return e;
         }
 
-        // 工厂方法：创建焦点获得事件
-        static ui_event create_focus_gain() {
+        // 焦点获得事件
+        static ui_event focus_gain() {
             return ui_event(ui_event_type::focus_gain);
         }
 
-        // 工厂方法：创建焦点失去事件
-        static ui_event create_focus_loss() {
+        // 焦点失去事件
+        static ui_event focus_loss() {
             return ui_event(ui_event_type::focus_loss);
         }
 
-        // 工厂方法：创建窗口关闭事件
-        static ui_event create_window_close() {
+        // 窗口关闭事件
+        static ui_event window_close() {
             return ui_event(ui_event_type::window_close);
         }
     };

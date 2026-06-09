@@ -3,6 +3,7 @@
 #include "../base.h"
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
+#include "../../core/font_manager.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -25,12 +26,18 @@ struct toolbar_item {
 
 class toolbar : public control_base {
 public:
+    static constexpr control_type get_static_type() {
+        return control_type::toolbar;
+    }
+    
+    static control_base* create() { return new toolbar(); }
+
     toolbar() {
         bounds_ = rect(0, 0, 800, 40);
     }
 
     control_type get_type() const override {
-        return control_type::custom;
+        return control_type::toolbar;
     }
 
     void add_item(const toolbar_item& item) {
@@ -104,21 +111,24 @@ public:
             renderer->draw_rect(rect, bg, border, 1);
 
             int text_x = rect.x + (rect.width - static_cast<int>(item.text.size() * 9)) / 2;
-            renderer->draw_text(item.text, point(text_x, rect.y + 6), font_, text_clr);
+            renderer->draw_text(item.text, point(text_x, rect.y + 6), font_manager::instance().get_default_font(), text_clr);
         }
     }
 
     bool handle_event(ui_event& e) override {
         if (!enabled_ || !visible_) return false;
 
+        auto* m = e.mouse();
+        if (!m) return false;
+
         if (e.type == ui_event_type::mouse_button_down) {
-            if (!bounds_.contains(e.mouse.x, e.mouse.y)) return false;
+            if (!bounds_.contains(m->x, m->y)) return false;
 
             for (size_t i = 0; i < items_.size() && i < item_rects_.size(); ++i) {
                 const auto& item = items_[i];
                 const auto& rect = item_rects_[i];
 
-                if (rect.contains(e.mouse.x, e.mouse.y) && item.enabled && item.callback) {
+                if (rect.contains(m->x, m->y) && item.enabled && item.callback) {
                     item.callback();
                     return true;
                 }
@@ -128,7 +138,7 @@ public:
         if (e.type == ui_event_type::mouse_motion) {
             hovered_index_ = -1;
             for (size_t i = 0; i < items_.size() && i < item_rects_.size(); ++i) {
-                if (item_rects_[i].contains(e.mouse.x, e.mouse.y)) {
+                if (item_rects_[i].contains(m->x, m->y)) {
                     hovered_index_ = static_cast<int>(i);
                     break;
                 }
@@ -138,13 +148,15 @@ public:
         return false;
     }
 
-    void set_font(ui_font* font) { font_ = font; }
+    void set_font(ui_font* font) {
+        if (font) font_manager::instance().register_font("default", 16, font);
+    }
+    ui_font* get_font() const { return font_manager::instance().get_default_font(); }
 
 private:
     std::vector<toolbar_item> items_;
     std::vector<rect> item_rects_;
     int hovered_index_ = -1;
-    ui_font* font_ = nullptr;
 
     void update_layout() {
         item_rects_.clear();
@@ -169,12 +181,18 @@ struct status_section {
 
 class status_bar : public control_base {
 public:
+    static constexpr control_type get_static_type() {
+        return control_type::status_bar;
+    }
+    
+    static control_base* create() { return new status_bar(); }
+
     status_bar() {
         bounds_ = rect(0, 0, 800, 28);
     }
 
     control_type get_type() const override {
-        return control_type::custom;
+        return control_type::status_bar;
     }
 
     void add_section(const status_section& section) {
@@ -212,21 +230,24 @@ public:
                 renderer->draw_rect(rect, section.bg_color, color::transparent(), 0);
             }
 
-            renderer->draw_text(section.text, point(rect.x + 8, rect.y + 5), font_, section.text_color);
+            renderer->draw_text(section.text, point(rect.x + 8, rect.y + 5), font_manager::instance().get_default_font(), section.text_color);
         }
     }
 
     bool handle_event(ui_event& e) override {
         if (!enabled_ || !visible_) return false;
-        return bounds_.contains(e.mouse.x, e.mouse.y);
+        auto* m = e.mouse();
+        return m && bounds_.contains(m->x, m->y);
     }
 
-    void set_font(ui_font* font) { font_ = font; }
+    void set_font(ui_font* font) {
+        if (font) font_manager::instance().register_font("default", 16, font);
+    }
+    ui_font* get_font() const { return font_manager::instance().get_default_font(); }
 
 private:
     std::vector<status_section> sections_;
     std::vector<rect> section_rects_;
-    ui_font* font_ = nullptr;
 
     void update_layout() {
         section_rects_.clear();

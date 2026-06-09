@@ -58,7 +58,7 @@ namespace win {
     protected:
         window_framework_type framework_type_= window_framework_type::none;  // 窗口框架类型
         backend_rendering rendering_backend_= backend_rendering::none;  // 后端渲染接口
-        int x, y, w, h;// 窗口位置与宽高
+        int x = 0, y = 0, w = 0, h = 0;// 窗口位置与宽高
         float m_scale_factor_x = 1.0f;  // X轴缩放因子
         float m_scale_factor_y = 1.0f;  // Y轴缩放因子
         std::string title;  // 窗口标题

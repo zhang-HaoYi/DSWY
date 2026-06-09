@@ -5,7 +5,7 @@
 // - 添加层
 // - 前向传播
 // - 反向传播
-// - 权重更新（SGD/Momentum/Adam）
+// - 权重更新（统一使用core::optimizer）
 // - 模型保存/加载
 
 #pragma once
@@ -23,8 +23,7 @@
 #include <nlohmann/json.hpp>
 #include "../core/activate.h"
 #include "../core/optimizer.h"
-#include "../layers/layer.h"
-#include "../layers/dense_layer.h"
+#include "../layers/dense_layer.h"  // 统一使用dense_layer（layer是别名）
 
 namespace AI {
 namespace network {
@@ -32,7 +31,7 @@ namespace models {
 
 class ann_network {
 public:
-    // 优化器类型
+    // 优化器类型（向后兼容）
     enum optimizer_type {
         _SGD,          // 随机梯度下降
         _MOMENTUM,     // 带动量的 SGD
@@ -43,7 +42,7 @@ public:
 
     // 添加层（通过 unique_ptr 支持多态）
     void add_layer(int in_size, int out_size, core::activate_type act = core::_RELU) {
-        layers.push_back(std::make_unique<layers::layer>(in_size, out_size, act));
+        layers.push_back(std::make_unique<layers::dense_layer>(in_size, out_size, act));
     }
 
     // 添加 dense_layer（GPU 加速）
@@ -57,13 +56,13 @@ public:
     // 反向传播
     void backward(const std::vector<float>& loss_grad, int batch_size);
 
-    // 更新权重
+    // 更新权重（统一使用core::optimizer系统）
     void update_weights(float learning_rate, float momentum = 0.9f, float beta1 = 0.9f, float beta2 = 0.999f, float epsilon = 1e-8f);
 
-    // 设置优化器
+    // 设置优化器类型（向后兼容）
     void set_optimizer(optimizer_type opt);
     
-    // 设置优化的优化器对象（使用core优化器系统）
+    // 设置core优化器对象（推荐方式）
     void set_optimizer(std::unique_ptr<core::optimizer_base> opt);
     
     // 使用core优化器系统更新权重
@@ -88,18 +87,9 @@ public:
     bool load_model(const std::string& filename = "");
 
 private:
-    std::vector<std::unique_ptr<layers::layer>> layers;
-    optimizer_type optimizer;
-    std::unique_ptr<core::optimizer_base> core_optimizer_; // core优化器对象
-
-    // 优化器状态
-    std::vector<std::vector<float>> momentum_w;
-    std::vector<std::vector<float>> momentum_b;
-    std::vector<std::vector<float>> adam_w;      // 一阶矩（权重）
-    std::vector<std::vector<float>> adam_b;      // 一阶矩（偏置）
-    std::vector<std::vector<float>> adam_v_w;    // 二阶矩（权重）— 修复Adam bug使用
-    std::vector<std::vector<float>> adam_v_b;    // 二阶矩（偏置）— 修复Adam bug使用
-    std::vector<int> adam_t;
+    std::vector<std::unique_ptr<layers::dense_layer>> layers;  // 使用dense_layer（layer是别名）
+    optimizer_type optimizer;                                  // 优化器类型（向后兼容）
+    std::unique_ptr<core::optimizer_base> core_optimizer_;     // core优化器对象
 
     // 权重初始化器
     float he_initializer(int fan_in, [[maybe_unused]] int fan_out) {

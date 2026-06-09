@@ -24,6 +24,11 @@
       "default-features": false
     },
     {
+      "name": "sdl2-mixer",
+      "default-features": false,
+      "features": ["libogg", "mpg123", "flac"]
+    },
+    {
       "name": "opencv",
       "default-features": false,
       "features": ["core", "imgproc", "imgcodecs", "highgui"]

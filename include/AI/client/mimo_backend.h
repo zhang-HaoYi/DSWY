@@ -5,12 +5,19 @@
 #include <sstream>
 #include <stdexcept>
 
-// 确保httplib启用OpenSSL支持
-#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
-#define CPPHTTPLIB_OPENSSL_SUPPORT
+// httplib条件编译 - 检测httplib是否真正可用
+#undef CPPHTTPLIB_OPENSSL_SUPPORT  // 先清除可能的外部定义
+
+#ifdef __has_include
+#if __has_include(<httplib.h>)
+#define MYLIB_HTTPLIB_AVAILABLE
+#include <httplib.h>
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+#define MYLIB_HTTPLIB_SSL
+#endif
+#endif
 #endif
 
-#include <httplib.h>
 #include <nlohmann/json.hpp>
 #include "client_base.h"
 
@@ -94,6 +101,8 @@ inline int default_max_tokens(const std::string& model) {
 
 // ========== MiMo 后端实现 ==========
 
+#ifdef MYLIB_HTTPLIB_AVAILABLE
+// httplib可用时的完整实现
 class mimo_client : public llm_client {
 public:
     explicit mimo_client(const mimo_config& config) : config_(config) {
@@ -125,7 +134,7 @@ public:
         json body = build_chat_body(messages, options);
         body["stream"] = true;
 
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+#ifdef MYLIB_HTTPLIB_SSL
         auto client = get_ssl_client();
 #else
         auto client = get_client();
@@ -218,7 +227,7 @@ public:
         body["stream"] = true;
         body["thinking"] = {{"type", to_string(thinking)}};
 
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+#ifdef MYLIB_HTTPLIB_SSL
         auto client = get_ssl_client();
 #else
         auto client = get_client();
@@ -294,7 +303,7 @@ public:
 
         body["messages"] = build_messages_json(messages);
 
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+#ifdef MYLIB_HTTPLIB_SSL
         auto client = get_ssl_client();
 #else
         auto client = get_client();
@@ -379,7 +388,7 @@ public:
         json body = build_chat_body_mimo(messages, options, mimo_opts);
         body["stream"] = true;
 
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+#ifdef MYLIB_HTTPLIB_SSL
         auto client = get_ssl_client();
 #else
         auto client = get_client();
@@ -437,7 +446,7 @@ private:
 
     // ----- HTTP 辅助 -----
 
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+#ifdef MYLIB_HTTPLIB_SSL
     std::unique_ptr<httplib::SSLClient> get_ssl_client() const {
         std::string host_port = config_.base_url;
         
@@ -498,7 +507,7 @@ private:
     }
 
     json post(const std::string& endpoint, const json& body) {
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+#ifdef MYLIB_HTTPLIB_SSL
         auto client = get_ssl_client();
 #else
         auto client = get_client();
@@ -905,3 +914,38 @@ private:
 
 } // namespace llm
 } // namespace AI
+
+#else
+// httplib不可用时的占位实现
+namespace AI {
+namespace llm {
+
+class mimo_client : public llm_client {
+public:
+    explicit mimo_client(const mimo_config& config) : config_(config) {
+        throw std::runtime_error("MiMo客户端不可用：httplib未安装");
+    }
+    
+    llm_response chat(
+        const std::vector<llm_message>&,
+        const llm_options&) override { return {}; }
+    
+    void chat_stream(
+        const std::vector<llm_message>&,
+        std::function<bool(const llm_stream_chunk&)>,
+        const llm_options&) override {}
+    
+    std::vector<std::vector<float>> embedding(
+        const std::string&,
+        const std::vector<std::string>&) override { return {}; }
+    
+    std::string name() const override { return "MiMo (不可用)"; }
+    bool is_available() const override { return false; }
+
+private:
+    mimo_config config_;
+};
+
+} // namespace llm
+} // namespace AI
+#endif

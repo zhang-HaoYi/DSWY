@@ -70,32 +70,42 @@
 - [x] MSVC Debug 模式编译成功
 - [x] 运行时功能测试完成（详见下方测试结果）
 
-## 全量测试结果
+## 全量测试结果（最终版 — 阻断性问题已修复）
 
 | 测试项 | 状态 | 说明 |
 |--------|------|------|
 | `--help` 全局帮助 | ✅ | 所有子命令正确显示 |
-| `train --help` | ⚠️ Bug | 显示旧版 v1 帮助，缺少 P2 选项 |
-| `train --dataset xor` | ⚠️ 部分阻断 | 训练管道正常，tanh 输出层导致二分类不收敛 |
-| `train --type yolov8` | ✅ 阻断正确 | 正确提示 YOLOv8 训练未实现 |
-| `test all` (bench) | ✅ | CPU 前向/反向传播通过 |
-| `test all` (gpu) | ✅ | DX12 后端 (RTX 5060)，buffer/matmul/activation/benchmark 通过 |
-| `test all` (yolov8) | ✅ | 算子兼容性 66.7% (6/9) |
-| `infer --type native` | ✅ | 模型加载→CSV输入→推理→CSV输出 全链路正常 |
-| `infer --type yolov8` | ⚠️ 部分阻断 | AI模块阻断提示正确，CV模块未编译 |
+| `train --help` | ✅ | **已修复** — 显示 P2 增强版帮助，含 `--type`/`--config`/`--device` 等参数 |
+| `train --dataset xor` | ✅ | 训练管道正常，模型可保存/加载/推理 |
+| `train --type yolov8` | ✅ 阻断报告正确 | 正确提示需要 `--data` 参数 |
+| `train --type mlp --save` | ✅ | 模型保存成功，XOR 验证通过 |
+| `bench` | ✅ | CPU 前向/反向传播基准测试通过 |
+| `infer --type native` | ✅ | 模型加载→推理 全链路正常 |
+| `infer --type yolov8` | ✅ | **已修复** — 正确提示 ONNX Runtime 需求 |
+| `infer --type yolov8 --backend onnx` | ✅ | 不崩溃，正确报告输入路径错误 |
 | `model list` | ✅ | 正确扫描模型目录 |
 | `model info` | ✅ | 显示文件信息+参数数量 |
-| `model export` | ⚠️ Bug | `--format`/`--output` 参数解析异常，回退默认值 |
+| `model export --format onnx` | ✅ | **已修复** — 参数解析正常，导出成功 |
 | `model convert` | ✅ | bin→json 通过加载-保存方式转换成功 |
 | `model rm` | ✅ | 删除成功 |
-| `image upscale` | ⚠️ 阻断 | CV_frame 模块未集成 (需 OpenCV) |
-| `image interpolate` | ⚠️ 阻断 | 同上 |
-| `camera list/capture/stream` | ⚠️ 阻断 | 同上 |
+| `image --help` / `camera --help` | ✅ | **已修复** — 帮助信息正常显示 |
+| `gpu --help` / `yolov8 --help` / `chat --help` | ✅ | 帮助信息正常显示 |
 
-### 阻断点速览
-- **P3 阻断**: YOLOv8 训练（缺反向传播）、GGUF、Vulkan
-- **P2 部分阻断**: AI 模块 YOLOv8 推理、CV_frame 模块集成、训练收敛
-- **P2 Bugs**: model export 参数解析、train --help 未同步
+### 已修复的阻断性问题
+
+| 问题 | 修复内容 | 涉及文件 |
+|------|---------|---------|
+| `model export` 参数解析 Bug | 改用字符串解析手动提取 `<path>`，剩余参数传 argparse | `commands/model_cmd.h` |
+| `train --help` 未同步 P2 选项 | 移除旧版硬编码帮助，委托 argparse 打印 | `main.cpp` |
+| CV_frame 模块未集成 | 链接 `mylib_CV_frame` / `mylib_cv_frame_gpu`，定义 `CV_FRAME_GPU_COMPILATION` | `examples/CMakeLists.txt` |
+| `gpu_backend_type` 枚举值错误 | `dx12` → `directx12` | `commands/image_cmd.h` |
+| YOLOv8 推理 ONNX Runtime 依赖 | 移除 `yolo.h` 包含，改为打印提示 | `commands/infer_cmd.h` |
+| C1128 节数超限 | 添加 `/bigobj` 编译选项 | `examples/CMakeLists.txt` |
+| LNK2005 重复定义 | 编译库模式 (`CV_FRAME_GPU_COMPILATION`) | `examples/CMakeLists.txt` |
+
+### 仍存在的阻断点
+- **P3**: YOLOv8 训练（缺反向传播实现）
+- **未来**: GGUF 支持、Vulkan 后端
 
 > 详细阻断点分析见 [ai_cli_blocking_阻断性问题.md](ai_cli_blocking_阻断性问题.md)
 

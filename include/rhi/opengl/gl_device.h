@@ -154,8 +154,10 @@ namespace opengl {
 
         void present([[maybe_unused]] uint32_t image_index) override {
             // OpenGL的呈现由GLFW处理
+#ifdef USE_GLFW
             GLFWwindow* window = static_cast<GLFWwindow*>(m_window_handle);
             glfwSwapBuffers(window);
+#endif
         }
 
         extents2d get_extents() const override {

@@ -21,7 +21,9 @@ endif()
 
 # 查找依赖
 find_package(nlohmann_json REQUIRED)
-find_package(httplib QUIET)
+find_package(SDL2 REQUIRED)
+find_package(SDL2_image REQUIRED)
+find_package(SDL2_ttf REQUIRED)
 
 # 定义可执行文件
 add_executable(av_toolbox
@@ -38,17 +40,23 @@ target_link_libraries(av_toolbox PRIVATE
     mylib_ffmpeg          # FFmpeg 封装
     mylib_aria2           # aria2 封装
     mylib_network         # 网络库
+    mylib_UI              # Window UI 库
+    mylib_rhi             # RHI 渲染抽象
 )
 
 # 添加编译定义
 target_compile_definitions(av_toolbox PRIVATE
     AV_TOOLBOX_VERSION="${PROJECT_VERSION}"
+    UI_BACKEND_SDL2      # 使用 SDL2 后端
 )
 
-# 如果 httplib 可用，添加定义
-if(httplib_FOUND)
-    target_compile_definitions(av_toolbox PRIVATE HTTPLIB_AVAILABLE)
-endif()
+# SDL2 依赖
+target_link_libraries(av_toolbox PRIVATE
+    SDL2::SDL2
+    SDL2::SDL2main
+    SDL2_image::SDL2_image
+    SDL2_ttf::SDL2_ttf
+)
 
 # 复制资源文件到输出目录
 if(WIN32)
@@ -65,8 +73,7 @@ message(STATUS "音视频工具箱 构建配置:")
 message(STATUS "  版本: ${PROJECT_VERSION}")
 message(STATUS "  C++ 标准: C++${CMAKE_CXX_STANDARD}")
 message(STATUS "  nlohmann_json: 已找到")
-if(httplib_FOUND)
-    message(STATUS "  httplib: 已找到")
-else()
-    message(STATUS "  httplib: 未找到 (aria2 功能受限)")
-endif()
+message(STATUS "  SDL2: 已找到")
+message(STATUS "  SDL2_image: 已找到")
+message(STATUS "  SDL2_ttf: 已找到")
+message(STATUS "  UI 后端: SDL2")

@@ -10,7 +10,8 @@
 
 #pragma once
 
-#include "../../../rhi/rhi.h"
+// RHI 精确依赖（仅计算着色器相关核心，避免拉入整个渲染管线）
+#include "../../../rhi/context.h"
 #include "../../../rhi/compute_shader.h"
 #include "../../../rhi/descriptor_set.h"
 #include "../core/parallel.h"

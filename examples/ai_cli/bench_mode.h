@@ -7,8 +7,6 @@
 
 #include "cli_utils.h"
 #include "AI/network/api/network.h"
-#include "AI/network/core/activate.h"
-#include "AI/network/core/loss.h"
 
 #include <iostream>
 #include <vector>

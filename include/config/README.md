@@ -1,10 +1,10 @@
-# Config 模块
+# Config 配置管理模块
 
-## 概述
+## 模块概述
 
 Config 模块提供配置文件的加载、解析和缓存功能。基于 JSON 格式，支持嵌套键名查询，采用单例模式设计，线程安全。
 
-### 主要特性
+### 主要功能
 
 - **JSON 配置支持**：基于 nlohmann/json 库，支持标准 JSON 格式
 - **嵌套键名查询**：使用点号分隔的键名访问嵌套配置项（如 `"database.host"`）
@@ -12,6 +12,30 @@ Config 模块提供配置文件的加载、解析和缓存功能。基于 JSON �
 - **线程安全**：使用读写锁保护配置数据，支持多线程环境
 - **单例模式**：全局唯一实例，统一管理配置
 - **便捷函数**：提供全局函数简化调用
+
+---
+
+## 核心类/函数
+
+### 核心类
+
+| 类名 | 说明 |
+|------|------|
+| `ConfigManager` | 配置管理器类（单例模式），提供配置加载、解析、缓存功能 |
+
+### 核心函数
+
+| 函数 | 说明 |
+|------|------|
+| `get_config()` | 获取 ConfigManager 单例引用 |
+| `load_config(path)` | 加载配置文件 |
+| `config_has(key)` | 检查配置项是否存在 |
+| `config_get_string(key, default)` | 获取字符串配置 |
+| `config_get_int(key, default)` | 获取整数配置 |
+| `config_get_double(key, default)` | 获取浮点数配置 |
+| `config_get_bool(key, default)` | 获取布尔值配置 |
+
+---
 
 ## 文件结构
 
@@ -21,12 +45,15 @@ config/
 └── README.md     # 本文档
 ```
 
+---
+
 ## 使用示例
 
 ### 基本用法
 
 ```cpp
 #include "config/config.hpp"
+#include <iostream>
 
 int main() {
     // 加载配置文件（默认路径：res/config.json）
@@ -38,6 +65,8 @@ int main() {
     bool debug = config::config_get_bool("debug", false);
     double timeout = config::config_get_double("server.timeout", 30.0);
     
+    std::cout << "服务器: " << host << ":" << port << std::endl;
+    
     return 0;
 }
 ```
@@ -46,6 +75,7 @@ int main() {
 
 ```cpp
 #include "config/config.hpp"
+#include <iostream>
 
 void example() {
     auto& cfg = config::ConfigManager::get_instance();
@@ -91,6 +121,7 @@ void example() {
 
 ```cpp
 #include "config/config.hpp"
+#include <iostream>
 
 void load_from_string() {
     std::string json_str = R"({
@@ -105,6 +136,7 @@ void load_from_string() {
     if (cfg.load_from_string(json_str)) {
         std::string name = cfg.get_string("app.name");
         bool debug = cfg.get_bool("debug");
+        std::cout << "应用名: " << name << std::endl;
     }
 }
 ```
@@ -129,43 +161,17 @@ void load_from_string() {
 }
 ```
 
-## API 参考
-
-### 全局函数
-
-| 函数 | 说明 |
-|------|------|
-| `get_config()` | 获取 ConfigManager 单例引用 |
-| `load_config(path)` | 加载配置文件 |
-| `config_has(key)` | 检查配置项是否存在 |
-| `config_get_string(key, default)` | 获取字符串配置 |
-| `config_get_int(key, default)` | 获取整数配置 |
-| `config_get_double(key, default)` | 获取浮点数配置 |
-| `config_get_bool(key, default)` | 获取布尔值配置 |
-
-### ConfigManager 类方法
-
-| 方法 | 说明 |
-|------|------|
-| `get_instance()` | 获取单例实例 |
-| `load(path)` | 从文件加载配置 |
-| `load_from_string(json_str)` | 从字符串加载配置 |
-| `is_loaded()` | 检查是否已加载 |
-| `has(key)` | 检查配置项是否存在 |
-| `get_string(key, default)` | 获取字符串 |
-| `get_int(key, default)` | 获取整数 |
-| `get_int64(key, default)` | 获取 64 位整数 |
-| `get_double(key, default)` | 获取浮点数 |
-| `get_bool(key, default)` | 获取布尔值 |
-| `get_string_array(key)` | 获取字符串数组 |
-| `get_int_array(key)` | 获取整数数组 |
-| `get_json(key)` | 获取 JSON 对象 |
-| `get_all()` | 获取全部配置 |
-| `get_config_path()` | 获取配置文件路径 |
-| `reload()` | 重新加载配置 |
-| `clear()` | 清除配置 |
+---
 
 ## 依赖关系
+
+### 外部依赖
+
+| 依赖 | 说明 |
+|------|------|
+| **nlohmann/json** | JSON 解析库，需提前安装 |
+
+### 内部依赖
 
 ```
 config.hpp
@@ -174,14 +180,7 @@ config.hpp
     └── config.hpp (根目录)   # 库配置头文件
 ```
 
-### 外部依赖
-
-- **nlohmann/json**：JSON 解析库，需提前安装
-
-### 内部依赖
-
-- **message/print.hpp**：日志输出功能
-- **config.hpp（根目录）**：库导出宏定义（MYLIB_API）
+---
 
 ## 注意事项
 

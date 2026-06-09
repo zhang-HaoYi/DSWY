@@ -4,6 +4,8 @@
 #include "../../core/ui_types.h"
 #include "rhi_ui_texture_impl.h"
 #include "../../../../rhi/utils/utf8.h"
+#include "../../../../rhi/device.h"
+#include "../../../../rhi/resources.h"
 #include <GL/glew.h>
 #include <memory>
 #include <vector>
@@ -16,17 +18,27 @@ namespace ui {
     using rhi::utf8_decode_next; // 从独立工具头文件引入 UTF-8 解码函数
 }
 
-// 前向声明 RHI 设备类型
-namespace rhi {
-    class device;
-}
-
 namespace ui {
 
     struct rhi_ui_vertex {
         float x, y;
         float u, v;
         uint8_t r, g, b, a;
+    };
+
+    // Phase 4c/4d: RHI 渲染资源集合
+    // 当 m_rhi_device 可用时，使用这些 RHI 抽象资源替代直接 GL 调用
+    struct rhi_rendering_resources {
+        std::unique_ptr<rhi::shader> vertex_shader;
+        std::unique_ptr<rhi::shader> fragment_shader;
+        std::unique_ptr<rhi::graphics_pipeline> pipeline;
+        std::unique_ptr<rhi::pipeline_layout> pipeline_layout;
+        std::unique_ptr<rhi::render_pass> render_pass;
+        std::unique_ptr<rhi::buffer> vertex_buffer;
+        std::unique_ptr<rhi::buffer> index_buffer;
+        std::unique_ptr<rhi::command_pool> command_pool;
+        std::unique_ptr<rhi::command_buffer> command_buffer;
+        bool valid = false;  // RHI 资源是否已初始化成功
     };
 
     class rhi_ui_renderer : public ui_renderer {
@@ -84,6 +96,7 @@ namespace ui {
         void destroy_texture(ui_texture* texture);
 
     private:
+        // ===== OpenGL 传统路径成员 =====
         GLuint m_vao;
         GLuint m_vbo;
         GLuint m_ibo;
@@ -105,8 +118,11 @@ namespace ui {
         size_t m_vertex_count;
         bool m_in_batch;
 
+        // ===== RHI 抽象路径成员 =====
         rhi::device* m_rhi_device = nullptr; // Phase 4a: RHI 设备引用（可选，nullptr 时降级为直接 GL 调用）
+        rhi_rendering_resources m_rhi_res;   // Phase 4c/4d: RHI 渲染资源
 
+        // ===== 辅助方法 =====
         GLuint get_gl_texture_id(ui_texture* tex);
         bool create_shader_program();
         void create_buffers();
@@ -117,6 +133,11 @@ namespace ui {
         void add_textured_quad(const rect& r, GLuint texture_id, const color& tint,
                                float u0, float v0, float u1, float v1);
         void flush_batch();
+
+        // Phase 4c: 初始化 RHI 资源（着色器、管线、缓冲区）
+        bool initialize_rhi_resources();
+        // Phase 4d: RHI 路径刷新批次
+        void flush_batch_rhi();
     };
 
 }

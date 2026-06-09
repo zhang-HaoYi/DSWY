@@ -9,7 +9,6 @@
 #include "../../../message/print.hpp"
 #include <functional>
 #include <string>
-#include <unordered_map>
 
 namespace ui {
 namespace control {
@@ -66,7 +65,8 @@ public:
 
     // 具体事件处理方法（可被子类重写）
     virtual bool on_mouse_down(ui_event& e) { 
-        if (hit_test(e.mouse.x, e.mouse.y)) {
+        auto* m = e.mouse();
+        if (m && hit_test(m->x, m->y)) {
             return true;
         }
         return false; 
@@ -107,16 +107,6 @@ public:
         border_color_ = border;
     }
 
-    // ===== 数据存储 =====
-    virtual void set_data(const std::string& key, const std::string& value) {
-        custom_data_[key] = value;
-    }
-
-    virtual std::string get_data(const std::string& key) const {
-        auto it = custom_data_.find(key);
-        return (it != custom_data_.end()) ? it->second : "";
-    }
-
 protected:
     std::string text_;
     std::string name_;
@@ -130,9 +120,6 @@ protected:
     color text_color_ = color::white();
     color border_color_ = color::transparent();
     int border_width_ = 0;
-
-    // 自定义数据
-    std::unordered_map<std::string, std::string> custom_data_;
 };
 
 } // namespace control

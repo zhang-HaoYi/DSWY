@@ -12,10 +12,9 @@
 #include "gpu/gpu_backend.h"
 #include "gpu/compute_shaders.h"
 
-// 网络层
-#include "layers/layer.h"
-#include "layers/conv_layer.h"
+// 网络层（统一使用dense_layer，layer是兼容别名）
 #include "layers/dense_layer.h"
+#include "layers/conv_layer.h"
 #include "layers/norm_layer.h"
 
 // 网络模型

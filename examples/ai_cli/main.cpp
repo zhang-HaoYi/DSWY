@@ -83,16 +83,28 @@ void print_command_help(const std::string& cmd) {
         ::print(MES::_inf, "  --verbose             详细输出");
     } else if (cmd == "train") {
         ::print(MES::_inf, "用法: ai_cli train [options]");
-        ::print(MES::_inf, "训练演示选项:");
-        ::print(MES::_inf, "  --dataset <name>      数据集: xor, spiral, sin, circle (默认: xor)");
-        ::print(MES::_inf, "  --layers <sizes>      层结构 (默认: 2,8,4,1)");
-        ::print(MES::_inf, "  --epochs <n>          训练轮数 (默认: 1000)");
+        ::print(MES::_inf, "训练选项（P2 增强版）:");
+        ::print(MES::_inf, "训练类型:");
+        ::print(MES::_inf, "  --type, -t <name>     训练类型: mlp, cnn, yolov8, blackbox (默认: mlp)");
+        ::print(MES::_inf, "  --config, -c <path>   训练配置文件路径 (JSON)");
+        ::print(MES::_inf, "");
+        ::print(MES::_inf, "原生网络参数:");
+        ::print(MES::_inf, "  --dataset, -d <name>  数据集: xor, spiral, sin, circle (默认: xor)");
+        ::print(MES::_inf, "  --activation <name>   激活函数: tanh, sigmoid, relu (默认: tanh)");
+        ::print(MES::_inf, "  --layers, -l <sizes>  层结构 (默认: 2,8,4,1)");
+        ::print(MES::_inf, "  --epochs, -e <n>      训练轮数 (默认: 1000)");
         ::print(MES::_inf, "  --lr <float>          学习率 (默认: 0.01)");
-        ::print(MES::_inf, "  --optimizer <name>    优化器: sgd, momentum, adam (默认: adam)");
-        ::print(MES::_inf, "  --batch-size <n>      批大小 (默认: 4)");
+        ::print(MES::_inf, "  --optimizer, -o <name> 优化器: sgd, momentum, adam (默认: adam)");
+        ::print(MES::_inf, "  --batch-size, -b <n>  批大小 (默认: 4)");
         ::print(MES::_inf, "  --save <path>         保存模型到文件");
-        ::print(MES::_inf, "  --load <path>         从文件加载模型");
         ::print(MES::_inf, "  --log-interval <n>    日志输出间隔 (默认: 100)");
+        ::print(MES::_inf, "");
+        ::print(MES::_inf, "YOLOv8 参数:");
+        ::print(MES::_inf, "  --data <path>         YOLOv8 数据配置文件路径");
+        ::print(MES::_inf, "  --model-name <name>   YOLOv8 模型名称 (默认: yolov8n)");
+        ::print(MES::_inf, "");
+        ::print(MES::_inf, "通用参数:");
+        ::print(MES::_inf, "  --device <name>       计算设备: auto, cpu, gpu:dx12, gpu:opengl (默认: auto)");
     } else if (cmd == "gpu") {
         ::print(MES::_inf, "用法: ai_cli gpu [options]");
         ::print(MES::_inf, "GPU测试选项:");

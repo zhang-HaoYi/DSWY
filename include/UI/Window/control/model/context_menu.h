@@ -3,6 +3,7 @@
 #include "../base.h"
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
+#include "../../core/font_manager.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -24,13 +25,19 @@ struct menu_item {
 
 class context_menu : public control_base {
 public:
+    static constexpr control_type get_static_type() {
+        return control_type::context_menu;
+    }
+    
+    static control_base* create() { return new context_menu(); }
+
     context_menu() {
         visible_ = false;
         bounds_ = rect(0, 0, 200, 0);
     }
 
     control_type get_type() const override {
-        return control_type::custom;
+        return control_type::context_menu;
     }
 
     void add_item(const menu_item& item) {
@@ -116,14 +123,15 @@ public:
                 int text_x = item_rect.x + (item.icon_id >= 0 ? 28 : 10);
                 color text_clr = item.enabled ? item.text_color : color(100, 102, 110);
                 int text_baseline_y = item_rect.y + item_height_ / 2;
-                if (font_) {
-                    text_baseline_y = item_rect.y + (item_height_ + font_->get_ascent() - font_->get_descent()) / 2;
+                auto* fnt = font_manager::instance().get_default_font();
+                if (fnt) {
+                    text_baseline_y = item_rect.y + (item_height_ + fnt->get_ascent() - fnt->get_descent()) / 2;
                 }
-                renderer->draw_text(item.text, point(text_x, text_baseline_y), font_, text_clr);
+                renderer->draw_text(item.text, point(text_x, text_baseline_y), fnt, text_clr);
 
                 if (!item.shortcut.empty()) {
                     int shortcut_x = bounds_.x + bounds_.width - static_cast<int>(item.shortcut.size() * 9) - 10;
-                    renderer->draw_text(item.shortcut, point(shortcut_x, text_baseline_y), font_, color(120, 122, 130));
+                    renderer->draw_text(item.shortcut, point(shortcut_x, text_baseline_y), fnt, color(120, 122, 130));
                 }
             }
 
@@ -139,24 +147,30 @@ public:
         if (!visible_) return false;
 
         if (e.type == ui_event_type::mouse_wheel) {
-            scroll_offset_ -= e.mouse.wheel_y;
-            int max_scroll = (std::max)(0, static_cast<int>(items_.size()) - max_visible_items_);
-            scroll_offset_ = std::clamp(scroll_offset_, 0, max_scroll);
+            auto* m = e.mouse();
+            if (m) {
+                scroll_offset_ -= m->wheel_y;
+                int max_scroll = (std::max)(0, static_cast<int>(items_.size()) - max_visible_items_);
+                scroll_offset_ = std::clamp(scroll_offset_, 0, max_scroll);
+            }
             return true;
         }
 
         if (e.type == ui_event_type::mouse_motion) {
-            update_hovered_item(e.mouse.x, e.mouse.y);
+            auto* m = e.mouse();
+            if (m) update_hovered_item(m->x, m->y);
             return true;
         }
 
         if (e.type == ui_event_type::mouse_button_down) {
-            if (!bounds_.contains(e.mouse.x, e.mouse.y)) {
+            auto* m = e.mouse();
+            if (!m) return false;
+            if (!bounds_.contains(m->x, m->y)) {
                 hide();
                 return true;
             }
 
-            int clicked_idx = get_item_at_position(e.mouse.x, e.mouse.y);
+            int clicked_idx = get_item_at_position(m->x, m->y);
             if (clicked_idx >= 0 && clicked_idx < static_cast<int>(items_.size())) {
                 const auto& item = items_[clicked_idx];
                 if (!item.is_separator && item.enabled && item.callback) {
@@ -168,7 +182,9 @@ public:
         }
 
         if (e.type == ui_event_type::key_down) {
-            auto key = static_cast<ui_key_code>(e.key.key_code);
+            auto* k = e.key();
+            if (!k) return false;
+            auto key = static_cast<ui_key_code>(k->key_code);
             if (key == ui_key_code::escape) {
                 hide();
                 return true;
@@ -196,7 +212,10 @@ public:
         return true;
     }
 
-    void set_font(ui_font* font) { font_ = font; }
+    void set_font(ui_font* font) {
+        if (font) font_manager::instance().register_font("default", 16, font);
+    }
+    ui_font* get_font() const { return font_manager::instance().get_default_font(); }
 
 private:
     std::vector<menu_item> items_;
@@ -209,7 +228,6 @@ private:
     int position_y_ = 0;
     int window_width_ = 800;
     int window_height_ = 600;
-    ui_font* font_ = nullptr;
 
     void update_size() {
         int max_text_width = 0;

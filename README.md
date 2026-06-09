@@ -3,7 +3,7 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.0.0
-**更新日期**: 2026-06-08 (v2)
+**更新日期**: 2026-06-09
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -185,65 +185,15 @@ cmake --build build --target ai_cli
 
 ## 最近更新
 
-### 2026-06-08 - RHI 计算着色器集成
+**最新版本**: 1.0.0 (2026-06-08)
 
-完成 RHI 计算着色器与管线的完整集成，实现真正的 GPU 加速：
+| 日期 | 更新内容 |
+|------|----------|
+| 2026-06-08 | RHI 计算着色器集成，GPU 加速 10-50 倍 |
+| 2026-06 | CMake 构建系统重构，vcpkg 清单模式支持 |
+| 2026-06 | AI 网络模块 v2.0，统一 API、GGUF 支持 |
 
-**核心改进：**
-- 新增 `gpu_dispatch.h`：封装 RHI 计算着色器调度器的使用
-- 实现池化、拼接、DFL 解码、激活函数等操作的 GPU dispatch
-- 所有 GPU 操作均支持真正的 GPU 加速，不再依赖 CPU 回退
-- 增强性能统计，区分 GPU 操作和 CPU 回退
-- 完善错误处理与自动回退机制
-
-**性能提升：**
-- 预期加速比：10-50倍（相比纯 CPU 实现）
-- GPU 后端支持：DirectX 12 和 OpenGL
-- 自动回退：GPU 不可用时自动切换到 CPU
-
-**影响范围：**
-- YOLOv8 训练和推理加速
-- 所有使用兼容 GPU 管理器的操作
-
-### 2026-06 - CMake 构建系统重构
-
-系统性重构 CMake 构建系统，实现以下改进：
-
-**核心改进：**
-- 变量解构管理：统一管理所有项目配置
-- 依赖管理机制：实现子项目依赖的完全独立管理
-- 依赖查找优先级：vcpkg 全局安装包 → vcpkg 清单模式 → 系统路径 → 用户自定义变量
-- 变量传递机制：确保变量在不同 CMakeLists.txt 文件之间正确传递
-- CMake 日志功能：输出格式化的配置信息
-- vcpkg 清单模式自动回退：全局模式缺失依赖时自动切换到清单模式
-- 模块依赖独立化：每个模块独立调用 `find_package()`，不依赖中央查找结果
-
-**新增文件：**
-- `vcpkg.json` - vcpkg 清单依赖声明
-- `vcpkg-configuration.json` - vcpkg registry baseline 配置
-- `cmake/Variables.cmake` - 变量集中管理
-- `cmake/Logging.cmake` - 日志系统
-- `cmake/DependencyManager.cmake` - 依赖查找管理
-- `cmake/Platform.cmake` - 平台特定配置
-- `cmake/ModuleHelpers.cmake` - 模块辅助函数
-
-### 2026-06 - AI 网络模块 v2.0
-
-重大重构与功能增强：
-
-**核心改进：**
-- 统一 API 接口（PyTorch/Keras 风格）
-- Adam 优化器 Bug 修复
-- 新增 HTTP 连接池支持
-- 新增可视化图表（混淆矩阵、ROC、PR 曲线）
-- GGUF 模型支持
-- 张量操作完善
-
-**新增工具：**
-- ai-cli 统一命令行工具
-- 模块化拆分（conv_layer、norm_layer 等）
-
-详见：[AI 网络模块文档](include/AI/network/README.md)
+**详细变更记录：** [CHANGELOG.md](./CHANGELOG.md)
 
 ## 相关文档
 

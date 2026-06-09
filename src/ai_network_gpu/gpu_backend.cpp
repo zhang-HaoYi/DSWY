@@ -511,10 +511,10 @@ std::unique_ptr<rhi::context> gpu_backend::create_context(gpu_backend_type type)
     switch (type) {
 #ifdef _WIN32
         case gpu_backend_type::directx12:
-            return rhi::create_context(rhi::backend_type::directx12);
+            return rhi::context_factory::create(rhi::backend_type::directx12);
 #endif
         case gpu_backend_type::opengl:
-            return rhi::create_context(rhi::backend_type::opengl);
+            return rhi::context_factory::create(rhi::backend_type::opengl);
         default:
             print(MES::_err, "<AI_GPU_Backend> 不支持的后端类型");
             return nullptr;

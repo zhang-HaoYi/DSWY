@@ -12,24 +12,41 @@
 - **线程安全**：使用互斥锁和原子变量保护共享数据
 - **预览窗口**：可选的实时预览功能
 
+## 文件结构
+
+```
+camera/
+├── camera_base.h        # 相机基类，定义统一接口
+├── rgb_camera.h         # RGB 相机实现（基于 OpenCV VideoCapture）
+├── realsense_camera.h   # RealSense 深度相机实现（基于 librealsense2）
+└── camera.h             # 旧版相机类（兼容旧代码）
+```
+
 ## 支持的相机类型
 
 | 相机类型 | 类名 | 头文件 | 说明 |
 |---------|------|--------|------|
 | RGB 相机 | `RGB_Camera` | `rgb_camera.h` | 基于 OpenCV VideoCapture，支持普通 USB 摄像头 |
 | RealSense 深度相机 | `RealSense_Camera` | `realsense_camera.h` | 基于 Intel RealSense SDK，支持 RGB-D 深度相机 |
+| 旧版相机 | `camera` | `camera.h` | 兼容旧代码，等同于 `RGB_Camera` |
 
 ### RGB_Camera
 
 普通 RGB 相机实现，适用于：
 - USB 摄像头
 - 笔记本内置摄像头
-- 网络摄像头
+- 网络摄像头（RTSP 流）
 
-**功能**：
+**核心功能**：
 - 彩色图像采集
 - 可配置帧率
 - 预览窗口
+- 线程安全图像获取
+
+**实现原理**：
+- 使用 `cv::VideoCapture` 打开设备
+- 独立采集线程持续读取帧
+- 双缓冲机制减少拷贝开销
 
 ### RealSense_Camera
 
@@ -37,48 +54,99 @@ Intel RealSense 深度相机实现，适用于：
 - RealSense D400 系列（D415, D435, D455 等）
 - RealSense L500 系列（L515 等）
 
-**功能**：
-- 彩色图像采集
-- 深度图像采集
+**核心功能**：
+- 彩色图像采集（1280x720, BGR8）
+- 深度图像采集（1280x720, Z16）
 - 深度与彩色图像对齐
 - 深度单位转换（毫米→米）
 - 相机内参获取
 
-## 依赖关系
+**实现原理**：
+- 使用 `rs2::pipeline` 管理数据流
+- `rs2::align` 实现深度与彩色对齐
+- 深度缩放因子从传感器获取
 
-### 公共依赖
+## 核心类
 
-| 依赖库 | 版本要求 | 说明 |
-|--------|---------|------|
-| OpenCV | >= 4.0 | 图像处理核心库 |
+### camera_base（基类）
 
-### 模块内部依赖
+相机操作的抽象基类，定义统一接口：
 
-| 依赖模块 | 头文件路径 | 说明 |
-|----------|-----------|------|
-| message | `../../message/print.hpp` | 日志输出模块 |
-| thread | `../../thread/pool.hpp` | 线程池模块 |
-
-### RealSense 相机额外依赖
-
-| 依赖库 | 版本要求 | 说明 |
-|--------|---------|------|
-| librealsense2 | >= 2.50 | Intel RealSense SDK |
-
-**安装 RealSense SDK**：
-```bash
-# Ubuntu
-sudo apt-get install librealsense2-dev librealsense2-utils
-
-# Windows
-# 从 Intel 官网下载安装包：https://github.com/IntelRealSense/librealsense/releases
+```cpp
+class camera_base {
+public:
+    virtual ~camera_base();
+    
+    // 初始化相机（派生类实现）
+    virtual bool init(int device_id, int fps = 30, bool show = false) = 0;
+    
+    // 启动采集线程
+    bool start();
+    
+    // 停止采集线程
+    void stop();
+    
+    // 获取彩色图像
+    bool get_color_image(cv::Mat& output);
+    
+    // 获取深度图像（派生类可重写）
+    virtual bool get_depth_image(cv::Mat& output);
+    
+    // 状态查询
+    bool is_running() const;
+    bool is_show() const;
+    void set_show(bool show);
+    
+protected:
+    // 采集一帧（派生类实现）
+    virtual bool cap_ture_frame(cv::Mat& color, cv::Mat& depth) = 0;
+    
+    // 采集线程主循环
+    void cap_ture_loop();
+};
 ```
 
-**编译配置**：
-需要在 CMake 中定义 `REALSENSE2_FOUND` 宏以启用 RealSense 支持：
-```cmake
-find_package(realsense2 REQUIRED)
-add_definitions(-DREALSENSE2_FOUND)
+### RGB_Camera
+
+```cpp
+class RGB_Camera : public camera_base {
+public:
+    bool init(int device_id, int fps = 30, bool show = false) override;
+    
+protected:
+    bool cap_ture_frame(cv::Mat& color, cv::Mat& depth) override;
+    
+private:
+    int device_id_ = 0;
+    std::unique_ptr<cv::VideoCapture> cap_;
+};
+```
+
+### RealSense_Camera
+
+```cpp
+class RealSense_Camera : public camera_base {
+public:
+    bool init(int device_id, int fps = 30, bool show = false) override;
+    
+    // 扩展接口
+    bool get_depth_image(cv::Mat& output) override;
+    bool get_aligned_depth_image(cv::Mat& output);
+    bool get_depth_in_meters(cv::Mat& output);
+    float get_depth_scale() const;
+    bool get_intrinsics(rs2_intrinsics& color, rs2_intrinsics& depth);
+    void set_align_enabled(bool enable);
+    
+protected:
+    bool cap_ture_frame(cv::Mat& color, cv::Mat& depth) override;
+    
+private:
+    rs2::context ctx_;
+    rs2::pipeline pipeline_;
+    rs2::pipeline_profile pipeline_profile_;
+    std::unique_ptr<rs2::align> align_;
+    float depth_scale_ = 0.001f;
+};
 ```
 
 ## 使用示例
@@ -237,19 +305,55 @@ cam.set_show(false);  // 关闭预览
 | `get_intrinsics(color, depth)` | 获取相机内参 |
 | `set_align_enabled(enable)` | 设置是否启用深度对齐 |
 
+## 依赖关系
+
+### 公共依赖
+
+| 依赖库 | 版本要求 | 说明 |
+|--------|---------|------|
+| OpenCV | >= 4.0 | 图像处理核心库 |
+
+### 模块内部依赖
+
+| 依赖模块 | 头文件路径 | 说明 |
+|----------|-----------|------|
+| message | `../../message/print.hpp` | 日志输出模块 |
+| thread | `../../thread/pool.hpp` | 线程池模块 |
+
+### RealSense 相机额外依赖
+
+| 依赖库 | 版本要求 | 说明 |
+|--------|---------|------|
+| librealsense2 | >= 2.50 | Intel RealSense SDK |
+
+**安装 RealSense SDK**：
+```bash
+# Ubuntu
+sudo apt-get install librealsense2-dev librealsense2-utils
+
+# Windows
+# 从 Intel 官网下载安装包：https://github.com/IntelRealSense/librealsense/releases
+```
+
+**编译配置**：
+需要在 CMake 中定义 `REALSENSE2_FOUND` 宏以启用 RealSense 支持：
+```cmake
+find_package(realsense2 REQUIRED)
+add_definitions(-DREALSENSE2_FOUND)
+```
+
 ## 注意事项
 
 1. **线程池初始化**：使用 `camera_base` 派生类前，必须先初始化线程池 `thread::pool.init()`
 2. **RealSense SDK**：使用 `RealSense_Camera` 需要安装 librealsense2 并定义 `REALSENSE2_FOUND` 宏
 3. **资源释放**：相机对象析构时会自动停止采集，无需手动调用 `stop()`
 4. **线程安全**：`get_*_image()` 方法是线程安全的，可在多线程环境中调用
+5. **双缓冲机制**：使用 `std::swap` 交换图像，减少拷贝开销
+6. **帧率控制**：使用 `std::chrono::steady_clock` 实现精确帧率控制
 
-## 文件结构
+## 性能优化
 
-```
-camera/
-├── camera_base.h       # 相机基类
-├── rgb_camera.h        # RGB 相机实现
-├── realsense_camera.h  # RealSense 深度相机实现
-└── camera.h            # 旧版相机类（已废弃，建议使用 RGB_Camera）
-```
+1. **双缓冲**：采集线程与主线程使用双缓冲，避免锁竞争
+2. **原子变量**：运行状态使用 `std::atomic`，减少锁开销
+3. **交换而非拷贝**：使用 `std::swap` 更新图像缓存
+4. **帧率控制**：精确的帧间隔计算，避免忙等待

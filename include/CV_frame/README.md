@@ -9,229 +9,261 @@ CV_frame 是一个模块化的计算机视觉框架，整合了图像采集、�
 - **多源图像采集**：支持 RGB 相机、RealSense 深度相机、屏幕捕获
 - **目标检测**：基于 ONNX Runtime 的 YOLOv8 检测，支持 CPU/CUDA 加速
 - **GPU 加速**：DirectX 12 / OpenGL 后端，支持图像放大、帧插值等高性能处理
-- **图像处理**：图像缩放、帧插值、图像分割等算法
-- **窗口管理**：Windows 窗口枚举与操作
+- **图像处理**：图像缩放（Lanczos、CAS 锐化）、帧插值（光流法）、亮度保持
+- **屏幕捕获**：基于 DXGI Desktop Duplication 的高性能屏幕捕获
+- **窗口管理**：Windows 窗口枚举、查找、管理工具
 
-## 子模块
+## 目录结构
 
-| 子模块 | 说明 | 详细文档 |
-|--------|------|----------|
-| [camera](./camera/README.md) | 相机模块，支持 RGB 相机和 RealSense 深度相机 | [camera 模块](./camera/README.md) |
-| [yolo](./yolo/README.md) | YOLO 目标检测模块，支持 YOLOv8 模型推理 | [yolo 模块](./yolo/README.md) |
-| [gpu](./gpu/README.md) | GPU 加速模块，提供图像放大、帧插值等功能 | [gpu 模块](./gpu/README.md) |
-
-## 核心组件
-
-| 组件 | 头文件 | 说明 |
-|------|--------|------|
-| 主接口 | `cv_frame.h` | 模块主入口，包含全局配置 |
-| 屏幕捕获 | `screen_capture.h` | 基于 DXGI Desktop Duplication 的高性能屏幕捕获（仅 Windows） |
-| 窗口管理 | `window_manager.h` | Windows 窗口枚举与操作工具 |
-| 图像缩放 | `image_scaling.h` | CPU 图像缩放算法 |
-| 帧插值 | `frame_interpolation.h` | CPU 帧插值算法 |
-| 图像分割 | `Felzenszwalb.h` | Felzenszwalb 图像分割算法 |
-| 图像加载 | `stb_image_frame/image.h` | 基于 stb_image 的图像加载 |
-
-## 快速开始
-
-### 相机采集
-
-```cpp
-#include "CV_frame/camera/rgb_camera.h"
-#include "thread/pool.hpp"
-
-int main() {
-    thread::pool.init(4);
-    
-    CV::RGB_Camera cam;
-    cam.init(0, 30, false);
-    cam.start();
-    
-    cv::Mat frame;
-    while (true) {
-        if (cam.get_color_image(frame)) {
-            cv::imshow("Camera", frame);
-            if (cv::waitKey(1) == 27) break;
-        }
-    }
-    
-    cam.stop();
-    return 0;
-}
+```
+CV_frame/
+├── camera/                  # 相机采集模块
+│   ├── camera_base.h        # 相机基类
+│   ├── rgb_camera.h         # RGB 相机实现
+│   ├── realsense_camera.h   # RealSense 深度相机实现
+│   └── camera.h             # 旧版相机类（兼容）
+├── gpu/                     # GPU 加速模块
+│   ├── gpu.h                # GPU 主接口
+│   ├── gpu_backend.h        # GPU 后端实现
+│   ├── gpu_backend_decl.h   # GPU 后端声明
+│   └── compute_shaders.h    # 计算着色器源码
+├── yolo/                    # YOLO 目标检测模块
+│   ├── yolo.h               # YOLO 主接口
+│   ├── yolo_types.h         # 类型定义
+│   ├── COCO_80.h            # COCO 80 类别定义
+│   ├── analysis/            # 结果分析
+│   └── utils/               # 工具函数
+├── stb_image_frame/         # STB 图像加载
+├── cv_frame.h               # 模块主入口
+├── screen_capture.h         # 屏幕捕获
+├── window_manager.h         # 窗口管理器
+├── frame_interpolation.h    # 帧插值
+├── image_scaling.h          # 图像缩放
+└── Felzenszwalb.h           # 图像分割算法
 ```
 
-### YOLO 目标检测
+## 核心功能
+
+### 1. 图像缩放（image_scaling.h）
+
+高质量图像缩放，支持多种算法：
+
+- **Lanczos 重采样**：高质量上采样算法，支持可配置窗口大小（默认 3）
+- **CAS 锐化**：对比度自适应锐化，增强图像细节
+- **亮度保持**：自动保持输入输出图像亮度一致性
 
 ```cpp
-#include "CV_frame/yolo/yolo.h"
+#include "CV_frame/image_scaling.h"
 
-int main() {
-    CV::yolo::yolo_task_token token;
-    token.init("yolo_env", "res/yolo/models/yolov8n.onnx", 1, true);
-    
-    cv::Mat img = cv::imread("test.jpg");
-    token.img_rgb = std::make_shared<cv::Mat>(img);
-    
-    auto outputs = CV::yolo::inference(token);
-    auto results = CV::yolo::analysis_v8(token, outputs, CV::yolo::COCO_80, true);
-    
-    for (const auto& det : results) {
-        std::cout << "检测到: " << det.id 
-                  << " 置信度: " << det.confidence << std::endl;
-    }
-    
-    return 0;
-}
+cv::Mat input = cv::imread("input.png");
+
+// 按比例放大（使用 Lanczos + CAS）
+cv::Mat output = CV::upscale_image(input, 2.0f, 0.5f);
+
+// 指定目标尺寸
+cv::Mat output2 = CV::scale_image(input, 1920, 1080);
+
+// 按比例缩小
+cv::Mat small = CV::downscale_image(input, 0.5f);
 ```
 
-### 屏幕捕获
+### 2. 帧插值（frame_interpolation.h）
+
+基于光流的帧插值，用于视频帧率提升：
+
+- **光流计算**：Farneback 算法计算帧间运动
+- **运动补偿**：根据光流场扭曲帧
+- **双向插值**：前后向光流结合，提高插值质量
+- **自适应插值**：根据运动幅度自动调整插值帧数
+
+```cpp
+#include "CV_frame/frame_interpolation.h"
+
+cv::Mat prev = cv::imread("frame1.png");
+cv::Mat curr = cv::imread("frame2.png");
+
+// 生成中间帧（2x 插帧）
+cv::Mat mid = CV::interpolate_2x(prev, curr);
+
+// 固定倍率插帧
+std::vector<cv::Mat> frames = CV::interpolate_frames_fixed(prev, curr, 4);
+
+// 自适应插帧（根据运动幅度调整）
+auto [frames, ratios] = CV::interpolate_adaptive(prev, curr);
+```
+
+### 3. 屏幕捕获（screen_capture.h）
+
+基于 DXGI Desktop Duplication 的高性能屏幕捕获：
+
+- **多显示器支持**：自动枚举所有显示器，支持动态切换
+- **高性能捕获**：直接获取 GPU 纹理，避免 CPU 拷贝
+- **帧率控制**：精确的帧率控制
+- **线程安全**：独立捕获线程，不阻塞主线程
 
 ```cpp
 #include "CV_frame/screen_capture.h"
 
-int main() {
-    CV::screen_capture capture;
-    capture.init(0, 30, false);
-    capture.start();
-    
-    cv::Mat screen;
-    while (true) {
-        screen = capture.get_image();
-        if (!screen.empty()) {
-            cv::imshow("Screen", screen);
-            if (cv::waitKey(1) == 27) break;
-        }
+CV::screen_capture cap;
+
+// 初始化（显示器索引=0, 帧率=60, 不显示预览）
+cap.init(0, 60, false);
+
+// 启动捕获
+cap.start();
+
+// 获取屏幕截图
+cv::Mat screen;
+while (true) {
+    screen = cap.get_image();
+    if (!screen.empty()) {
+        cv::imshow("Screen", screen);
+        if (cv::waitKey(1) == 27) break;
     }
-    
-    capture.stop();
-    return 0;
 }
+
+cap.stop();
 ```
 
-### GPU 图像放大
+### 4. 窗口管理器（window_manager.h）
 
-```cpp
-#include "CV_frame/gpu/gpu.h"
-
-int main() {
-    CV::gpu::initialize();
-    
-    cv::Mat input = cv::imread("input.png");
-    
-    CV::gpu::scaling_config config;
-    config.use_lanczos = true;
-    config.use_cas = true;
-    
-    cv::Mat output = CV::gpu::upscale(input, 1920, 1080, config);
-    
-    CV::gpu::shutdown();
-    return 0;
-}
-```
-
-### 窗口管理
+Windows 窗口枚举与管理工具：
 
 ```cpp
 #include "CV_frame/window_manager.h"
 
-int main() {
-    auto windows = CV::window_manager::enum_visible_windows();
-    
-    for (const auto& win : windows) {
-        std::cout << "窗口: " << win.title << std::endl;
-        std::cout << "  大小: " << (win.rect.right - win.rect.left) 
-                  << "x" << (win.rect.bottom - win.rect.top) << std::endl;
-    }
-    
-    auto results = CV::window_manager::search_windows("Chrome");
-    if (!results.empty()) {
-        CV::window_manager::bring_to_front(results[0].hwnd);
-    }
-    
-    return 0;
-}
+// 枚举所有可见窗口
+auto windows = CV::window_manager::enum_visible_windows();
+
+// 按标题搜索窗口
+auto results = CV::window_manager::search_windows("Chrome");
+
+// 按窗口标题查找
+HWND hwnd = CV::window_manager::find_window_by_title("Notepad");
+
+// 打印所有窗口信息
+CV::window_manager::print_all_windows();
 ```
+
+### 5. 模块初始化（cv_frame.h）
+
+```cpp
+#include "CV_frame/cv_frame.h"
+
+// 查询 CUDA 设备数量
+int cuda_count = CV::cuda_devices;
+
+// 设置 OpenCV 线程数
+CV::set_num_threads(4);  // 使用 4 个线程
+CV::set_num_threads(-1); // 使用所有 CPU 核心
+```
+
+## 子模块
+
+| 子模块 | 说明 | 文档 |
+|--------|------|------|
+| [camera](camera/README.md) | 相机采集模块，支持 RGB 相机、RealSense 深度相机 | [README](camera/README.md) |
+| [gpu](gpu/README.md) | GPU 加速模块，支持 DirectX 12 / OpenGL 后端 | [README](gpu/README.md) |
+| [yolo](yolo/README.md) | YOLO 目标检测模块，支持 YOLOv8 | [README](yolo/README.md) |
 
 ## 依赖关系
 
 ### 外部依赖
 
 | 依赖库 | 版本要求 | 说明 |
-|--------|----------|------|
+|--------|---------|------|
 | OpenCV | >= 4.0 | 图像处理核心库 |
-| ONNX Runtime | >= 1.0 | YOLO 模块推理引擎（可选） |
-| librealsense2 | >= 2.50 | RealSense 相机支持（可选） |
-| DirectX 11 | - | 屏幕捕获、GPU 模块（仅 Windows） |
-| OpenGL | - | GPU 模块备选后端（可选） |
+| CUDA | 可选 | GPU 加速（OpenCV CUDA 模块） |
 
 ### 内部依赖
 
-| 模块 | 路径 | 说明 |
-|------|------|------|
-| message | `message/print.hpp` | 日志输出 |
-| thread | `thread/pool.hpp` | 线程池（相机模块必需） |
-| file | `file/path.hpp` | 路径处理 |
-| rhi | `rhi/rhi.h` | 渲染硬件接口（GPU 模块） |
+| 依赖模块 | 路径 | 说明 |
+|----------|------|------|
+| message | `../message/print.hpp` | 日志输出模块 |
+| rhi | `../rhi/rhi.h` | 渲染硬件接口（GPU 模块） |
+| thread | `../thread/pool.hpp` | 线程池（相机模块） |
 
-## 文件结构
+## 使用示例
 
-```
-CV_frame/
-├── camera/                    # 相机模块
-│   ├── camera_base.h          # 相机基类
-│   ├── rgb_camera.h           # RGB 相机
-│   └── realsense_camera.h     # RealSense 深度相机
-├── gpu/                       # GPU 加速模块
-│   ├── gpu.h                  # GPU 主接口
-│   ├── gpu_backend.h          # GPU 后端实现
-│   └── compute_shaders.h      # 计算着色器
-├── yolo/                      # YOLO 目标检测模块
-│   ├── yolo.h                 # YOLO 主接口
-│   ├── yolo_types.h           # 类型定义
-│   ├── COCO_80.h              # COCO 类别标签
-│   ├── analysis/              # 后处理分析
-│   └── utils/                 # 工具函数
-├── stb_image_frame/           # 图像加载
-│   └── image.h
-├── cv_frame.h                 # 模块主入口
-├── screen_capture.h           # 屏幕捕获
-├── screen_capture_decl.h      # 屏幕捕获声明
-├── window_manager.h           # 窗口管理
-├── image_scaling.h            # 图像缩放
-├── frame_interpolation.h      # 帧插值
-└── Felzenszwalb.h             # 图像分割
-```
-
-## 编译配置
-
-### Header-only 模式（默认）
-
-直接包含头文件即可使用：
+### 完整工作流示例
 
 ```cpp
 #include "CV_frame/cv_frame.h"
+#include "CV_frame/camera/rgb_camera.h"
+#include "CV_frame/yolo/yolo.h"
+#include "CV_frame/gpu/gpu.h"
+
+int main() {
+    // 1. 初始化线程池
+    thread::pool.init(4);
+    
+    // 2. 初始化 GPU 后端
+    CV::gpu::initialize();
+    
+    // 3. 初始化 YOLO 模型
+    CV::yolo::yolo_task_token token;
+    token.init("yolo", "res/yolo/models/yolov8n.onnx", 4, true);
+    
+    // 4. 初始化相机
+    CV::RGB_Camera cam;
+    cam.init(0, 30, false);
+    cam.start();
+    
+    // 5. 主循环
+    cv::Mat frame;
+    while (true) {
+        if (cam.get_color_image(frame)) {
+            // YOLO 检测
+            token.img_rgb = std::make_shared<cv::Mat>(frame);
+            auto outputs = CV::yolo::inference(token);
+            auto results = CV::yolo::analysis_v8(token, outputs, CV::yolo::COCO_80, true);
+            
+            cv::imshow("Detection", frame);
+            if (cv::waitKey(1) == 27) break;
+        }
+    }
+    
+    // 6. 清理资源
+    cam.stop();
+    CV::gpu::shutdown();
+    
+    return 0;
+}
 ```
-
-### 编译库模式
-
-定义 `CV_FRAME_GPU_COMPILATION` 宏，仅包含声明：
-
-```cpp
-#define CV_FRAME_GPU_COMPILATION
-#include "CV_frame/cv_frame.h"
-```
-
-### 可选功能宏
-
-| 宏定义 | 说明 |
-|--------|------|
-| `REALSENSE2_FOUND` | 启用 RealSense 相机支持 |
-| `USE_CUDA` | 启用 ONNX Runtime CUDA 加速 |
-| `CV_FRAME_GPU_COMPILATION` | 编译库模式 |
 
 ## 注意事项
 
-1. **线程池初始化**：使用相机模块前必须初始化线程池 `thread::pool.init()`
-2. **Windows 平台**：屏幕捕获和窗口管理功能仅支持 Windows
-3. **GPU 后端选择**：Windows 推荐 DirectX 12，跨平台使用 OpenGL
-4. **资源释放**：各模块在析构时自动释放资源，无需手动调用 `stop()`
+1. **线程安全**：所有模块的获取图像方法都是线程安全的
+2. **资源管理**：使用 RAII 模式，析构时自动释放资源
+3. **GPU 回退**：GPU 处理失败时自动回退到 CPU 实现
+4. **平台限制**：屏幕捕获和窗口管理器仅支持 Windows 平台
+
+## 编译配置
+
+### CMake 配置示例
+
+```cmake
+find_package(OpenCV REQUIRED)
+find_package(CUDA QUIET)
+
+target_include_directories(your_target PRIVATE
+    ${OpenCV_INCLUDE_DIRS}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(your_target PRIVATE
+    ${OpenCV_LIBS}
+)
+
+# 启用 CUDA 支持
+if(CUDA_FOUND)
+    target_compile_definitions(your_target PRIVATE USE_CUDA)
+endif()
+
+# 启用 RealSense 支持
+find_package(realsense2 QUIET)
+if(realsense2_FOUND)
+    target_compile_definitions(your_target PRIVATE REALSENSE2_FOUND)
+    target_link_libraries(your_target PRIVATE ${realsense2_LIBRARIES})
+endif()
+```

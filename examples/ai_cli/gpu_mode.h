@@ -28,6 +28,7 @@ struct gpu_args {
     int size = 512;
     int iterations = 10;
     bool verbose = false;
+    int device_index = -1;  // GPU设备索引，-1表示自动选择
 };
 
 // 解析gpu参数（使用 argparse）
@@ -39,6 +40,7 @@ inline gpu_args parse_gpu_args(const std::vector<std::string>& args_vec) {
     parser.add_argument("--test", "-t").set_type<std::string>().set_default(std::string("all")).set_help("测试项: all, init, buffer, matmul, activation, benchmark");
     parser.add_argument("--size", "-s").set_type<int>().set_default(512).set_help("矩阵大小");
     parser.add_argument("--iterations", "-i").set_type<int>().set_default(10).set_help("基准迭代次数");
+    parser.add_argument("--device", "-d").set_type<int>().set_default(-1).set_help("GPU设备索引（-1为自动选择）");
     parser.add_argument("--verbose", "-v").set_boolean();
 
     try {
@@ -47,6 +49,7 @@ inline gpu_args parse_gpu_args(const std::vector<std::string>& args_vec) {
         ga.test = parsed.get<std::string>("test");
         ga.size = parsed.get<int>("size");
         ga.iterations = parsed.get<int>("iterations");
+        ga.device_index = parsed.get<int>("device");
         ga.verbose = parsed.has("verbose");
     } catch (const std::exception& e) {
         print_error(std::string("gpu 参数解析错误: ") + e.what());
@@ -147,6 +150,34 @@ inline int run_gpu(const gpu_args& args) {
         print_info("GPU支持已启用");
     }
 
+#ifdef AI_GPU_ENABLED
+    // ========== GPU设备选择 ==========
+    print_title("GPU设备选择");
+
+    // 枚举可用GPU适配器
+    std::vector<rhi::gpu_adapter_info> adapters;
+
+    // 使用RHI的GPU选择器
+    auto& selector = rhi::gpu_selector::instance();
+    rhi::gpu_selection_config config;
+
+    if (args.device_index >= 0) {
+        // 手动选择模式
+        config.mode = rhi::gpu_selection_mode::manual;
+        config.selected_gpu_index = static_cast<uint32_t>(args.device_index);
+        print_info("选择模式: 手动选择（索引 " + std::to_string(args.device_index) + "）");
+    } else {
+        // 智能选择模式（最佳性能）
+        config.mode = rhi::gpu_selection_mode::best_performance;
+        print_info("选择模式: 智能选择（最佳性能）");
+    }
+
+    selector.set_config(config);
+
+    // 注意：实际的GPU适配器枚举需要在后端初始化时进行
+    // 这里我们只是设置选择策略，真正的选择在gpu_backend.initialize()时发生
+#endif
+
     // GPU信息
     print_title("GPU设备信息");
     ::print(MES::_inf, "  后端: " + args.backend);
@@ -190,7 +221,22 @@ inline int run_gpu(const gpu_args& args) {
 #ifdef AI_GPU_ENABLED
         try {
             AI::network::gpu::gpu_backend backend;
+
+            // 设置GPU选择配置
+            if (args.device_index >= 0) {
+                // 手动选择：通过环境变量或其他方式传递给后端
+                // 注意：当前gpu_backend接口不支持直接指定设备索引
+                // 这里我们只是记录选择，实际选择在initialize时发生
+                print_info("  指定GPU设备索引: " + std::to_string(args.device_index));
+            }
+
             if (backend.initialize()) {
+                // 显示实际选择的GPU
+                auto device_info = backend.get_device_info();
+                print_info("  实际使用GPU: " + device_info.device_name);
+                print_info("  显存大小: " + std::to_string(device_info.vram_mb) + " MB");
+                print_info("  计算单元: " + std::to_string(device_info.compute_units));
+
                 // 创建缓冲区
                 auto buffer = backend.create_buffer(args.size);
 
@@ -267,8 +313,17 @@ inline int run_gpu(const gpu_args& args) {
 #ifdef AI_GPU_ENABLED
         try {
             AI::network::gpu::gpu_backend backend;
+
+            // 设置GPU选择配置
+            if (args.device_index >= 0) {
+                print_info("  指定GPU设备索引: " + std::to_string(args.device_index));
+            }
+
             if (backend.initialize()) {
+                // 显示实际选择的GPU
+                auto device_info = backend.get_device_info();
                 print_info("GPU 基准测试 (" + backend.get_backend_summary() + ")");
+                print_info("  使用GPU: " + device_info.device_name);
 
                 // 运行 GPU 矩阵乘法基准测试
                 float gpu_time = backend.benchmark_matmul(args.size, args.iterations);

@@ -3,6 +3,7 @@
 #include "../base.h"
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
+#include "../../core/font_manager.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -24,6 +25,12 @@ struct list_item {
 
 class scroll_list : public control_base {
 public:
+    static constexpr control_type get_static_type() {
+        return control_type::list_view;
+    }
+    
+    static control_base* create() { return new scroll_list(); }
+
     scroll_list() {
         bounds_ = rect(0, 0, 200, 300);
     }
@@ -122,7 +129,7 @@ public:
         int start_idx = scroll_offset_ / item_height_;
         int pixel_offset = scroll_offset_ % item_height_;
 
-        renderer->set_clip_rect(&bounds_);
+        renderer->push_scissor(bounds_);
 
         for (int vi = 0; vi < visible_items; ++vi) {
             int idx = start_idx + vi;
@@ -153,17 +160,18 @@ public:
             int text_x = item_rect.x + (item.icon_id >= 0 ? item_height_ - 2 : 8);
             color text_clr = item.enabled ? item.text_color : color(100, 102, 110);
             int text_baseline_y = item_rect.y + (item_height_ - 2) / 2;
-            if (font_) {
-                text_baseline_y = item_rect.y + (item_height_ - 2 + font_->get_ascent() - font_->get_descent()) / 2;
+            auto* fnt = font_manager::instance().get_default_font();
+            if (fnt) {
+                text_baseline_y = item_rect.y + (item_height_ - 2 + fnt->get_ascent() - fnt->get_descent()) / 2;
             }
-            renderer->draw_text(item.text, point(text_x, text_baseline_y), font_, text_clr);
+            renderer->draw_text(item.text, point(text_x, text_baseline_y), fnt, text_clr);
 
             if (!item.subtitle.empty()) {
-                renderer->draw_text(item.subtitle, point(text_x, item_rect.y + item_height_ / 2 + 2), font_, color(120, 122, 130));
+                renderer->draw_text(item.subtitle, point(text_x, item_rect.y + item_height_ / 2 + 2), fnt, color(120, 122, 130));
             }
         }
 
-        renderer->reset_clip_rect();
+        renderer->pop_scissor();
 
         render_scrollbar(renderer);
     }
@@ -171,32 +179,35 @@ public:
     bool handle_event(ui_event& e) override {
         if (!enabled_ || !visible_) return false;
 
-        if (!bounds_.contains(e.mouse.x, e.mouse.y)) {
+        auto* m = e.mouse();
+        if (!m) return false;
+
+        if (!bounds_.contains(m->x, m->y)) {
             hovered_index_ = -1;
             return false;
         }
 
         if (e.type == ui_event_type::mouse_wheel) {
-            int delta = e.mouse.wheel_y * item_height_;
+            int delta = m->wheel_y * item_height_;
             int max_scroll = (std::max)(0, static_cast<int>(items_.size()) * item_height_ - bounds_.height);
             scroll_offset_ = std::clamp(scroll_offset_ - delta, 0, max_scroll);
             return true;
         }
 
         if (e.type == ui_event_type::mouse_motion) {
-            update_hovered_item(e.mouse.y);
+            update_hovered_item(m->y);
             return true;
         }
 
         if (e.type == ui_event_type::mouse_button_down) {
-            if (is_scrollbar_area(e.mouse.x)) {
+            if (is_scrollbar_area(m->x)) {
                 is_dragging_scrollbar_ = true;
-                scrollbar_drag_start_y_ = e.mouse.y;
+                scrollbar_drag_start_y_ = m->y;
                 scrollbar_drag_start_offset_ = scroll_offset_;
                 return true;
             }
 
-            int clicked_idx = get_item_at_y(e.mouse.y);
+            int clicked_idx = get_item_at_y(m->y);
             if (clicked_idx >= 0 && clicked_idx < static_cast<int>(items_.size())) {
                 if (items_[clicked_idx].enabled) {
                     select_item(clicked_idx);
@@ -214,7 +225,10 @@ public:
         return false;
     }
 
-    void set_font(ui_font* font) { font_ = font; }
+    void set_font(ui_font* font) {
+        if (font) font_manager::instance().register_font("default", 16, font);
+    }
+    ui_font* get_font() const { return font_manager::instance().get_default_font(); }
     void set_icon_color(const color& c) { icon_color_ = c; }
 
 private:
@@ -226,7 +240,6 @@ private:
     bool is_dragging_scrollbar_ = false;
     int scrollbar_drag_start_y_ = 0;
     int scrollbar_drag_start_offset_ = 0;
-    ui_font* font_ = nullptr;
     color icon_color_ = color::transparent();
 
     std::function<void(int)> on_select_;

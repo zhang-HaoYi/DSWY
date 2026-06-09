@@ -1,7 +1,7 @@
 #pragma once
 
 #include "label.h"
-#include "../../../../config/language.h"
+#include "../../../config/language.h"
 
 namespace ui {
 namespace control {

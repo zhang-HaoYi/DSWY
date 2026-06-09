@@ -21,19 +21,6 @@ namespace ui {
 
         ~sdl2_renderer() override = default;
 
-        void set_clip_rect(const rect* r) override {
-            if (r) {
-                SDL_Rect sdl_rect = {r->x, r->y, r->width, r->height};
-                SDL_RenderSetClipRect(m_renderer, &sdl_rect);
-            } else {
-                SDL_RenderSetClipRect(m_renderer, nullptr);
-            }
-        }
-
-        void reset_clip_rect() override {
-            SDL_RenderSetClipRect(m_renderer, nullptr);
-        }
-
         void set_blend_mode(blend_mode mode) override {
             SDL_BlendMode sdl_mode = to_sdl_blend_mode(mode);
             SDL_SetRenderDrawBlendMode(m_renderer, sdl_mode);
@@ -129,14 +116,70 @@ namespace ui {
             m_vertices += 4;
         }
 
-        void draw_image(ui_texture* tex, const rect& dest, ui_scale_mode mode = ui_scale_mode::fit, const color& tint = color::white()) override {
-            (void)mode;
-            draw_texture(tex, dest, nullptr, tint);
-        }
+        void draw_image(ui_texture* tex, const rect& dest, ui_scale_mode mode = ui_scale_mode::fit, float angle = 0.0f, const color& tint = color::white()) override {
+            if (!tex) return;
 
-        void draw_image_rotated(ui_texture* tex, const rect& dest, float angle, const color& tint = color::white()) override {
-            (void)angle;
-            draw_texture(tex, dest, nullptr, tint);
+            sdl2_texture* sdl_tex = dynamic_cast<sdl2_texture*>(tex);
+            if (!sdl_tex || !sdl_tex->is_valid()) return;
+
+            SDL_Texture* texture = sdl_tex->get_sdl_texture();
+
+            // 计算实际绘制区域（支持缩放模式）
+            rect actual_dest = dest;
+            if (mode != ui_scale_mode::stretch && tex->get_width() > 0 && tex->get_height() > 0) {
+                float tex_aspect = static_cast<float>(tex->get_width()) / tex->get_height();
+                float dest_aspect = static_cast<float>(dest.width) / dest.height;
+
+                if (mode == ui_scale_mode::fit) {
+                    if (tex_aspect > dest_aspect) {
+                        int new_height = static_cast<int>(dest.width / tex_aspect);
+                        actual_dest.y += (dest.height - new_height) / 2;
+                        actual_dest.height = new_height;
+                    } else {
+                        int new_width = static_cast<int>(dest.height * tex_aspect);
+                        actual_dest.x += (dest.width - new_width) / 2;
+                        actual_dest.width = new_width;
+                    }
+                } else if (mode == ui_scale_mode::fill) {
+                    if (tex_aspect < dest_aspect) {
+                        int new_height = static_cast<int>(dest.width / tex_aspect);
+                        actual_dest.y += (dest.height - new_height) / 2;
+                        actual_dest.height = new_height;
+                    } else {
+                        int new_width = static_cast<int>(dest.height * tex_aspect);
+                        actual_dest.x += (dest.width - new_width) / 2;
+                        actual_dest.width = new_width;
+                    }
+                } else if (mode == ui_scale_mode::center) {
+                    actual_dest.x = dest.x + (dest.width - tex->get_width()) / 2;
+                    actual_dest.y = dest.y + (dest.height - tex->get_height()) / 2;
+                    actual_dest.width = tex->get_width();
+                    actual_dest.height = tex->get_height();
+                }
+            }
+
+            if (tint != color::white()) {
+                SDL_SetTextureColorMod(texture, tint.r, tint.g, tint.b);
+                SDL_SetTextureAlphaMod(texture, tint.a);
+            }
+
+            SDL_Rect dest_rect = {actual_dest.x, actual_dest.y, actual_dest.width, actual_dest.height};
+
+            if (angle != 0.0f) {
+                // 旋转绘制
+                SDL_RenderCopyEx(m_renderer, texture, nullptr, &dest_rect,
+                    static_cast<double>(angle), nullptr, SDL_FLIP_NONE);
+            } else {
+                SDL_RenderCopy(m_renderer, texture, nullptr, &dest_rect);
+            }
+
+            if (tint != color::white()) {
+                SDL_SetTextureColorMod(texture, 255, 255, 255);
+                SDL_SetTextureAlphaMod(texture, 255);
+            }
+
+            m_draw_calls++;
+            m_vertices += 4;
         }
 
         void draw_line(const point& p1, const point& p2, const color& c, int width) override {
@@ -224,7 +267,8 @@ namespace ui {
 
         void push_scissor(const rect& r) override {
             m_scissor_stack.push(r);
-            set_clip_rect(&r);
+            SDL_Rect sdl_rect = {r.x, r.y, r.width, r.height};
+            SDL_RenderSetClipRect(m_renderer, &sdl_rect);
         }
 
         void pop_scissor() override {
@@ -235,10 +279,11 @@ namespace ui {
             m_scissor_stack.pop();
 
             if (m_scissor_stack.empty()) {
-                reset_clip_rect();
+                SDL_RenderSetClipRect(m_renderer, nullptr);
             } else {
                 rect top = m_scissor_stack.top();
-                set_clip_rect(&top);
+                SDL_Rect sdl_rect = {top.x, top.y, top.width, top.height};
+                SDL_RenderSetClipRect(m_renderer, &sdl_rect);
             }
         }
 

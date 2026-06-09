@@ -4,14 +4,19 @@
 // 用法:
 //   ai_cli model list
 //   ai_cli model list --type native
-//   ai_cli model info ./model.bin
-//   ai_cli model export ./model.bin --format onnx --output ./exported/
-//   ai_cli model convert ./input.bin ./output.json
-//   ai_cli model rm ./model.bin
+//   ai_cli model info <模型名称>
+//   ai_cli model export <模型名称> --format onnx
+//   ai_cli model convert <输入> <输出>
+//   ai_cli model rm <模型名称>
+//
+// 路径规范化（阻断点 10 修复）:
+//   model list 扫描 res/models/ 目录下的所有模型
+//   model info/info/rm 使用模型名称而非路径
 
 #pragma once
 
 #include "../cli_utils.h"
+#include "../model_path_manager.h"
 #include "AI/network/api/model_io.h"
 #include "AI/network/api/network.h"
 
@@ -112,27 +117,33 @@ inline model_args parse_model_args(const std::vector<std::string>& args_vec) {
             break;
 
         case model_subcmd::EXPORT:
+        {
+            // 先手动提取位置参数 <path>，避免与 --format/--output 混用
+            std::vector<std::string> export_args;
+            bool path_found = false;
+            for (const auto& arg : remaining) {
+                if (!path_found && arg.find("--") != 0) {
+                    ma.export_input = arg;
+                    path_found = true;
+                } else {
+                    export_args.push_back(arg);
+                }
+            }
+
             parser.add_argument("--format", "-f").set_type<std::string>().set_default(std::string("native"))
                 .set_help("导出格式: native, onnx, json");
             parser.add_argument("--output", "-o").set_type<std::string>().set_default(std::string(""))
                 .set_help("输出路径");
             try {
-                auto parsed = parser.parse_args(remaining);
+                auto parsed = parser.parse_args(export_args);
                 ma.export_format_str = parsed.get<std::string>("format");
                 ma.export_output = parsed.get<std::string>("output");
-
-                // 第一个位置参数作为输入路径
-                // argparse 不直接支持位置参数，从 remaining 中提取
-            } catch (...) {}
-
-            // 从 remaining 中提取位置参数（输入路径）
-            for (const auto& arg : remaining) {
-                if (arg.find("--") != 0) {
-                    ma.export_input = arg;
-                    break;
-                }
+            } catch (const std::exception& e) {
+                print_warn(std::string("export 参数解析警告: ") + e.what());
+                // 不阻断流程，使用默认值
             }
             break;
+        }
 
         case model_subcmd::CONVERT:
             if (remaining.size() >= 2) {
@@ -166,15 +177,20 @@ inline void print_model_help() {
     ::print(MES::_inf, "用法: ai_cli model <sub-command> [options]");
     ::print(MES::_inf, "");
     ::print(MES::_inf, "模型管理子命令:");
-    ::print(MES::_inf, "  list                     列出模型");
+    ::print(MES::_inf, "  list                     列出所有模型（扫描 res/models/）");
     ::print(MES::_inf, "  list --type native       列出原生模型");
     ::print(MES::_inf, "  list --type compatible   列出兼容模型");
-    ::print(MES::_inf, "  info <path>              查看模型信息");
-    ::print(MES::_inf, "  export <path> --format <fmt> [--output <dir>]  导出模型");
+    ::print(MES::_inf, "  info <模型名称>          查看模型信息");
+    ::print(MES::_inf, "  export <模型名称> --format <fmt>  导出模型");
     ::print(MES::_inf, "  convert <src> <dst>      格式转换");
-    ::print(MES::_inf, "  rm <path>                删除模型");
+    ::print(MES::_inf, "  rm <模型名称>            删除模型");
     ::print(MES::_inf, "");
     ::print(MES::_inf, "导出格式: native, onnx, json");
+    ::print(MES::_inf, "");
+    ::print(MES::_inf, "示例:");
+    ::print(MES::_inf, "  ai_cli model list");
+    ::print(MES::_inf, "  ai_cli model info fruits_detector");
+    ::print(MES::_inf, "  ai_cli model rm old_model");
 }
 
 // 获取默认模型目录
@@ -198,115 +214,187 @@ inline std::string get_default_model_dir() {
     return "./res/models/";
 }
 
-// 模型列表
+// 模型列表（使用路径管理器）
 inline int run_model_list(const model_args& args) {
     print_title("模型列表");
-
-    std::string model_dir = args.model_dir.empty() ? get_default_model_dir() : args.model_dir;
-    print_info("模型目录: " + model_dir);
-
+    
+    // 使用路径管理器
+    model_path_manager path_mgr;
+    
+    std::filesystem::path model_dir = path_mgr.get_base_dir();
+    print_info("模型目录: " + model_dir.string());
+    
     if (!std::filesystem::exists(model_dir)) {
-        print_warn("目录不存在: " + model_dir);
+        print_warn("模型目录不存在");
+        print_info("提示: 使用 'ai_cli train --save <模型名称>' 训练并保存模型");
         return 0;
     }
-
-    // 支持的模型扩展名
-    std::vector<std::string> valid_exts = {".json", ".bin", ".dat", ".h5", ".onnx", ".pt"};
-
-    // 收集模型文件
-    std::vector<std::filesystem::path> model_files;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(model_dir,
-            std::filesystem::directory_options::skip_permission_denied)) {
-        if (entry.is_regular_file()) {
-            std::string ext = entry.path().extension().string();
-            if (std::find(valid_exts.begin(), valid_exts.end(), ext) != valid_exts.end()) {
-                model_files.push_back(entry.path());
+    
+    // 获取所有模型
+    std::vector<std::string> models = path_mgr.list_models();
+    
+    if (models.empty()) {
+        print_info("未找到模型");
+        print_info("提示: 使用 'ai_cli train --save <模型名称>' 训练并保存模型");
+        return 0;
+    }
+    
+    // 按类型过滤
+    std::vector<std::string> filtered_models;
+    for (const auto& model_name : models) {
+        // 获取模型文件
+        auto files = path_mgr.get_model_files(model_name);
+        
+        bool is_native = false;
+        bool is_compatible = false;
+        
+        for (const auto& file : files) {
+            std::string ext = file.extension().string();
+            if (ext == ".json" || ext == ".bin" || ext == ".dat") {
+                is_native = true;
+            }
+            if (ext == ".onnx" || ext == ".pt") {
+                is_compatible = true;
             }
         }
-    }
-
-    if (model_files.empty()) {
-        print_info("未找到模型文件");
-        return 0;
-    }
-
-    // 按类型过滤
-    std::vector<std::filesystem::path> filtered;
-    for (const auto& path : model_files) {
-        std::string ext = path.extension().string();
-        bool is_native = (ext == ".json" || ext == ".bin" || ext == ".dat");
-        bool is_compatible = (ext == ".onnx" || ext == ".pt");
-
+        
         if (args.list_type == "all" ||
             (args.list_type == "native" && is_native) ||
             (args.list_type == "compatible" && is_compatible)) {
-            filtered.push_back(path);
+            filtered_models.push_back(model_name);
         }
     }
-
-    print_info(std::string("找到 ") + std::to_string(static_cast<int>(filtered.size())) + " 个模型:");
-
-    for (size_t i = 0; i < filtered.size(); ++i) {
-        const auto& path = filtered[i];
-        auto ftime = std::filesystem::last_write_time(path);
-        auto ftime_sys = std::chrono::clock_cast<std::chrono::system_clock>(ftime);
-        auto time_t = std::chrono::system_clock::to_time_t(ftime_sys);
-        std::string time_str = std::ctime(&time_t);
-        time_str.pop_back(); // 去掉换行
-
-        auto size = std::filesystem::file_size(path);
-        std::string type_str = (path.extension() == ".onnx" || path.extension() == ".pt")
-            ? "兼容模型" : "原生模型";
-
+    
+    print_info(std::string("找到 ") + std::to_string(filtered_models.size()) + " 个模型:\n");
+    
+    for (size_t i = 0; i < filtered_models.size(); ++i) {
+        const auto& model_name = filtered_models[i];
+        auto files = path_mgr.get_model_files(model_name);
+        
+        // 尝试加载模型信息
+        model_path_manager::model_info info;
+        bool has_info = path_mgr.load_model_info(model_name, info);
+        
         std::ostringstream ss;
-        ss << "  [" << (i + 1) << "] "
-           << path.filename().string()
-           << " (" << format_memory(size) << ", " << type_str << ")";
+        ss << "  [" << (i + 1) << "] " << model_name;
+        
+        if (has_info && !info.model_type.empty()) {
+            ss << " (" << info.model_type << ")";
+        }
+        
+        ss << "\n      文件数: " << files.size();
+        
+        // 计算总大小
+        uintmax_t total_size = 0;
+        for (const auto& file : files) {
+            if (std::filesystem::exists(file)) {
+                total_size += std::filesystem::file_size(file);
+            }
+        }
+        ss << " | 大小: " << format_memory(total_size);
+        
+        // 显示文件列表
+        ss << "\n      文件: ";
+        for (size_t j = 0; j < files.size() && j < 5; ++j) {
+            ss << files[j].filename().string();
+            if (j + 1 < files.size() && j + 1 < 5) ss << ", ";
+        }
+        if (files.size() > 5) {
+            ss << " ... (共 " << files.size() << " 个)";
+        }
+        
         ::print(MES::_inf, ss.str());
     }
-
+    
     return 0;
 }
 
-// 模型信息
+// 模型信息（支持模型名称或路径）
 inline int run_model_info(const model_args& args) {
     print_title("模型信息");
-
+    
     if (args.model_path.empty()) {
-        print_error("需要指定模型路径");
+        print_error("需要指定模型名称或路径");
         return 1;
     }
-
-    std::string path = args.model_path;
-    if (!std::filesystem::exists(path)) {
-        print_error("文件不存在: " + path);
+    
+    // 使用路径管理器
+    model_path_manager path_mgr;
+    
+    std::filesystem::path model_path;
+    std::string model_name = args.model_path;
+    
+    // 判断是模型名称还是路径
+    if (args.model_path.find('/') != std::string::npos || 
+        args.model_path.find('\\') != std::string::npos) {
+        // 是路径
+        model_path = args.model_path;
+    } else {
+        // 是模型名称
+        model_path = path_mgr.get_model_dir(args.model_path);
+    }
+    
+    if (!std::filesystem::exists(model_path)) {
+        print_error("模型不存在: " + model_path.string());
         return 1;
     }
-
-    auto size = std::filesystem::file_size(path);
-    auto ftime = std::filesystem::last_write_time(path);
-    auto ftime_sys = std::chrono::clock_cast<std::chrono::system_clock>(ftime);
+    
+    // 如果是目录，查找主模型文件
+    if (std::filesystem::is_directory(model_path)) {
+        // 尝试加载模型信息
+        model_path_manager::model_info info;
+        if (path_mgr.load_model_info(model_name, info)) {
+            ::print(MES::_inf, std::string("  模型名称: ") + info.name);
+            ::print(MES::_inf, std::string("  模型类型: ") + info.model_type);
+            ::print(MES::_inf, std::string("  版本: ") + info.version);
+            ::print(MES::_inf, std::string("  描述: ") + info.description);
+            ::print(MES::_inf, std::string("  总参数数: ") + std::to_string(info.total_params));
+            ::print(MES::_inf, std::string("  类别数: ") + std::to_string(info.num_classes));
+            ::print(MES::_inf, "");
+            ::print(MES::_inf, "训练配置:");
+            ::print(MES::_inf, std::string("  训练轮数: ") + std::to_string(info.epochs));
+            ::print(MES::_inf, std::string("  学习率: ") + std::to_string(info.learning_rate));
+            ::print(MES::_inf, std::string("  样本数: ") + std::to_string(info.num_samples));
+            ::print(MES::_inf, std::string("  使用真实数据: ") + (info.use_real_data ? "是" : "否"));
+            ::print(MES::_inf, "");
+        }
+        
+        // 列出所有文件
+        auto files = path_mgr.get_model_files(model_name);
+        ::print(MES::_inf, std::string("模型文件 (") + std::to_string(files.size()) + " 个):");
+        
+        for (const auto& file : files) {
+            auto size = std::filesystem::file_size(file);
+            ::print(MES::_inf, std::string("  - ") + file.filename().string() + 
+                   " (" + format_memory(size) + ")");
+        }
+    } else {
+        // 是文件，显示文件信息
+        auto size = std::filesystem::file_size(model_path);
+        auto ftime = std::filesystem::last_write_time(model_path);
+        auto ftime_sys = std::chrono::clock_cast<std::chrono::system_clock>(ftime);
         auto time_t = std::chrono::system_clock::to_time_t(ftime_sys);
-        std::string ext = std::filesystem::path(path).extension().string();
-
-    ::print(MES::_inf, std::string("  文件名: ") + std::filesystem::path(path).filename().string());
-    ::print(MES::_inf, std::string("  路径: ") + std::filesystem::absolute(path).string());
-    ::print(MES::_inf, std::string("  大小: ") + format_memory(size));
-    ::print(MES::_inf, std::string("  格式: ") + ext);
-    ::print(MES::_inf, std::string("  修改时间: ") + std::ctime(&time_t));
-
-    // 尝试加载原生模型获取详细信息
-    if (ext == ".json" || ext == ".bin") {
-        try {
-            AI::network::network model;
-            if (model.load(path)) {
-                ::print(MES::_inf, std::string("  参数数量: ") + std::to_string(model.get_parameter_count()));
+        std::string ext = model_path.extension().string();
+        
+        ::print(MES::_inf, std::string("  文件名: ") + model_path.filename().string());
+        ::print(MES::_inf, std::string("  路径: ") + std::filesystem::absolute(model_path).string());
+        ::print(MES::_inf, std::string("  大小: ") + format_memory(size));
+        ::print(MES::_inf, std::string("  格式: ") + ext);
+        ::print(MES::_inf, std::string("  修改时间: ") + std::ctime(&time_t));
+        
+        // 尝试加载原生模型获取详细信息
+        if (ext == ".json" || ext == ".bin") {
+            try {
+                AI::network::network model;
+                if (model.load(model_path.string())) {
+                    ::print(MES::_inf, std::string("  参数数量: ") + std::to_string(model.get_parameter_count()));
+                }
+            } catch (...) {
+                // 不是原生模型格式，跳过
             }
-        } catch (...) {
-            // 不是原生模型格式，跳过
         }
     }
-
+    
     return 0;
 }
 
@@ -433,38 +521,78 @@ inline int run_model_convert(const model_args& args) {
     return converted ? 0 : 1;
 }
 
-// 删除模型
+// 删除模型（支持模型名称或路径）
 inline int run_model_rm(const model_args& args) {
     print_title("删除模型");
-
+    
     if (args.model_path.empty()) {
-        print_error("需要指定模型路径");
+        print_error("需要指定模型名称或路径");
         return 1;
     }
-
-    if (!std::filesystem::exists(args.model_path)) {
-        print_error("文件不存在: " + args.model_path);
+    
+    // 使用路径管理器
+    model_path_manager path_mgr;
+    
+    std::filesystem::path target_path;
+    bool is_model_name = false;
+    
+    // 判断是模型名称还是路径
+    if (args.model_path.find('/') != std::string::npos || 
+        args.model_path.find('\\') != std::string::npos) {
+        // 是路径
+        target_path = args.model_path;
+    } else {
+        // 是模型名称
+        target_path = path_mgr.get_model_dir(args.model_path);
+        is_model_name = true;
+    }
+    
+    if (!std::filesystem::exists(target_path)) {
+        print_error("模型不存在: " + target_path.string());
         return 1;
     }
-
-    auto size = std::filesystem::file_size(args.model_path);
-    std::string filename = std::filesystem::path(args.model_path).filename().string();
-
-    // 确认删除
-    print_warn("即将删除模型: " + filename + " (" + format_memory(size) + ")");
-
-    try {
-        if (std::filesystem::remove(args.model_path)) {
+    
+    // 如果是目录（模型名称），删除整个模型目录
+    if (std::filesystem::is_directory(target_path) && is_model_name) {
+        auto files = path_mgr.get_model_files(args.model_path);
+        uintmax_t total_size = 0;
+        for (const auto& file : files) {
+            total_size += std::filesystem::file_size(file);
+        }
+        
+        print_warn("即将删除模型: " + args.model_path);
+        print_warn(std::string("  文件数: ") + std::to_string(files.size()));
+        print_warn(std::string("  总大小: ") + format_memory(total_size));
+        
+        try {
+            // 删除整个目录
+            std::uintmax_t removed_count = std::filesystem::remove_all(target_path);
             print_info("模型已删除 ✓");
-        } else {
-            print_error("删除失败");
+            print_info(std::string("  删除了 ") + std::to_string(removed_count) + " 个文件/目录");
+        } catch (const std::exception& e) {
+            print_error(std::string("删除失败: ") + e.what());
             return 1;
         }
-    } catch (const std::exception& e) {
-        print_error(std::string("删除失败: ") + e.what());
-        return 1;
+    } else {
+        // 是文件，删除单个文件
+        auto size = std::filesystem::file_size(target_path);
+        std::string filename = target_path.filename().string();
+        
+        print_warn("即将删除模型文件: " + filename + " (" + format_memory(size) + ")");
+        
+        try {
+            if (std::filesystem::remove(target_path)) {
+                print_info("模型文件已删除 ✓");
+            } else {
+                print_error("删除失败");
+                return 1;
+            }
+        } catch (const std::exception& e) {
+            print_error(std::string("删除失败: ") + e.what());
+            return 1;
+        }
     }
-
+    
     return 0;
 }
 

@@ -53,6 +53,9 @@ namespace ui {
                 throw ui_error("Failed to create texture from surface: " + std::string(SDL_GetError()));
             }
 
+            // 显式设置混合模式，确保透明度效果正常工作
+            SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
+
             m_texture_count++;
             m_memory_usage += static_cast<size_t>(width) * height * 4;
 

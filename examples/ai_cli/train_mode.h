@@ -100,6 +100,15 @@ inline int run_train(const train_args& args) {
         .learning_rate(args.learning_rate)
         .build();
 
+    // 设置训练器（启用进度条和可视化）
+    AI::network::api::training_config train_config;
+    train_config.epochs = args.epochs;
+    train_config.learning_rate = args.learning_rate;
+    train_config.batch_size = args.batch_size;
+    train_config.verbose = args.verbose;
+    auto trainer = std::make_unique<AI::network::api::trainer>(train_config);
+    model.set_trainer(std::move(trainer));
+
     // 生成数据集
     print_info("正在生成数据集...");
     std::vector<std::vector<float>> inputs, targets;

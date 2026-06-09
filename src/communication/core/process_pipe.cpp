@@ -1,4 +1,4 @@
-﻿#include "communication/process_pipe.hpp"
+#include "communication/process_pipe.hpp"
 #include "message/print.hpp"
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -181,6 +181,46 @@ bool ProcessPipe::start() {
         std::vector<char> buffer(impl_->read_buffer_size);
 
         while (impl_->is_running) {
+            // 首先检查进程是否结束
+            if (impl_->process_handle && WaitForSingleObject(impl_->process_handle, 0) == WAIT_OBJECT_0) {
+                // 进程已结束，读取剩余数据
+                for (int i = 0; i < 2; ++i) {
+                    HANDLE hPipe = (i == 0) ? impl_->hChildStd_OUT_Rd : impl_->hChildStd_ERR_Rd;
+                    DWORD bytes_avail = 0;
+                    while (PeekNamedPipe(hPipe, nullptr, 0, nullptr, &bytes_avail, nullptr) && bytes_avail > 0) {
+                        if (bytes_avail > impl_->max_read_size) {
+                            bytes_avail = static_cast<DWORD>(impl_->max_read_size);
+                        }
+                        if (buffer.size() < bytes_avail) {
+                            buffer.resize(bytes_avail);
+                        }
+                        DWORD bytes_read = 0;
+                        if (ReadFile(hPipe, buffer.data(), bytes_avail, &bytes_read, nullptr) && bytes_read > 0) {
+                            std::string data(buffer.data(), bytes_read);
+                            if (i == 0) {
+                                std::lock_guard<std::mutex> lock(impl_->output_mutex);
+                                impl_->output_buffer += data;
+                                impl_->output_condition.notify_one();
+                                if (impl_->output_callback) {
+                                    impl_->output_callback(data);
+                                }
+                            } else {
+                                std::lock_guard<std::mutex> lock(impl_->error_mutex);
+                                impl_->error_buffer += data;
+                                impl_->error_condition.notify_one();
+                                if (impl_->error_callback) {
+                                    impl_->error_callback(data);
+                                }
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                impl_->is_running = false;
+                break;
+            }
+
             unsigned long result = WaitForMultipleObjects(2, handles, FALSE, 100);
 
             if (result == WAIT_OBJECT_0) {
@@ -240,10 +280,6 @@ bool ProcessPipe::start() {
                     }
                 }
             } else if (result == WAIT_TIMEOUT) {
-                if (impl_->process_handle && WaitForSingleObject(impl_->process_handle, 0) == WAIT_OBJECT_0) {
-                    impl_->is_running = false;
-                    break;
-                }
                 continue;
             } else {
                 break;
@@ -267,6 +303,10 @@ void ProcessPipe::stop() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
 
     if (!impl_->is_running) {
+        // 即使进程已停止，也要确保线程被join
+        if (impl_->read_thread.joinable()) {
+            impl_->read_thread.join();
+        }
         return;
     }
 

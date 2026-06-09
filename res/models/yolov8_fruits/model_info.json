@@ -1,0 +1,24 @@
+{
+  "name": "yolov8_fruits",
+  "version": "1.0.0",
+  "created_time": "2026-06-07 22:17:08",
+  "description": "YOLOv8 compatible model trained with real data",
+  "model_type": "yolov8_compatible",
+  "total_params": 11952,
+  "num_classes": 5,
+  "training_config": {
+    "epochs": 3,
+    "learning_rate": 0.01,
+    "num_samples": 1306,
+    "use_real_data": true
+  },
+  "files": [
+    "yolov8_fruits.bin",
+    "yolov8_fruits.json",
+    "yolov8_fruits.pt"
+  ],
+  "custom_fields": {
+    "c2f_params": "9344",
+    "sppf_params": "2608"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "metadata": {
+    "name": "test_model",
+    "version": "1.0.0",
+    "framework": "my-lib",
+    "created_time": "2026-06-08 10:15:24",
+    "description": "YOLOv8 compatible model trained with synthetic data",
+    "total_params": 11952
+  },
+  "model_config": {
+    "type": "yolov8_compatible",
+    "num_classes": 2,
+    "c2f_params": 9344,
+    "sppf_params": 2608
+  },
+  "training_config": {
+    "epochs": 2,
+    "learning_rate": 0.01,
+    "num_samples": 1,
+    "use_real_data": false
+  }
+}

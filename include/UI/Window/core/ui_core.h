@@ -8,12 +8,14 @@
 #include "ui_renderer.h"
 #include "ui_device.h"
 #include "ui_context.h"
+#include "font_manager.h"
+#include "style.h"
 
 namespace ui {
 
     // WindowUI 版本信息
     static constexpr int version_major = 2;
-    static constexpr int version_minor = 0;
+    static constexpr int version_minor = 3;
     static constexpr int version_patch = 0;
 
     // 版本字符串

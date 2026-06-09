@@ -6,7 +6,7 @@
  * - 音视频格式转换
  * - 音视频资源下载
  * - 任务链支持
- * - 极简风格界面
+ * - 基于 Window UI 库的图形界面
  */
 
 #include <iostream>
@@ -19,12 +19,14 @@
 #include "convert_cmd.h"
 #include "download_cmd.h"
 #include "task_chain.h"
-#include "ui_renderer.h"
+#include "main_window.h"
 
 #include "../include/message/print.hpp"
 #include "../include/message/progress_bar.hpp"
 #include "../include/communication/ffmpeg/ffmpeg_wrapper.hpp"
 #include "../include/communication/aria2/aria2_rpc.hpp"
+#include "../include/UI/Window/core/ui_core.h"
+#include "../include/UI/Window/backend/sdl2/sdl2_backend.h"
 
 namespace av {
 
@@ -91,12 +93,10 @@ ConvertTask::ConvertTask(
 void ConvertTask::start() {
     set_status(TaskStatus::RUNNING);
     
-    // 提交到线程池执行
     auto& pool = thread::get_pool();
     pool.submit([this]() {
         ffmpeg::FFmpegWrapper ffmpeg;
         
-        // 设置进度回调
         ffmpeg.set_progress_callback([this](const ffmpeg::ProgressInfo& info) {
             TaskProgress progress;
             progress.percent = info.progress_percent;
@@ -107,7 +107,6 @@ void ConvertTask::start() {
             update_progress(progress);
         });
         
-        // 执行转换
         auto result = ffmpeg.convert_video(input_path_, output_path_, options_);
         
         if (result.success) {
@@ -144,7 +143,6 @@ void DownloadTask::start() {
             
             gid_ = client.add_uri({url_}, options);
             
-            // 轮询状态
             while (true) {
                 auto status = client.tell_status(gid_);
                 
@@ -357,19 +355,16 @@ ConfigManager& ConfigManager::instance() {
 }
 
 ConfigManager::ConfigManager() {
-    // 获取程序所在目录
     base_dir_ = std::filesystem::current_path().string();
 }
 
 bool ConfigManager::init(const std::string& config_path) {
     config_path_ = config_path.empty() ? get_default_config_path() : config_path;
     
-    // 尝试加载配置文件
     if (std::filesystem::exists(config_path_)) {
         try {
             auto& cfg = config::get_config();
             if (cfg.load(config_path_)) {
-                // 从配置文件读取设置
                 output_dir_ = cfg.get_string("output_dir", output_dir_);
                 audio_dir_ = cfg.get_string("audio_dir", audio_dir_);
                 video_dir_ = cfg.get_string("video_dir", video_dir_);
@@ -525,7 +520,6 @@ uid::UID ConvertCommand::extract_audio(
     const std::string& bitrate
 ) {
     auto task = std::make_shared<ConvertTask>(input, output);
-    // 这里需要特殊处理音频提取
     task->start();
     return TaskManager::instance().add_task(task);
 }
@@ -616,7 +610,6 @@ void DownloadCommand::stop_service() {
 std::shared_ptr<DownloadTask> DownloadCommand::create_download_task(const DownloadOptions& options) {
     std::string filename = options.filename;
     if (filename.empty() && !options.urls.empty()) {
-        // 从 URL 提取文件名
         auto pos = options.urls[0].find_last_of("/\\");
         if (pos != std::string::npos) {
             filename = options.urls[0].substr(pos + 1);
@@ -643,7 +636,6 @@ uid::UID DownloadCommand::download_torrent(
     const std::string& torrent_path,
     const std::string& output_dir
 ) {
-    // TODO: 实现 torrent 下载
     print(MES::_err, "<DownloadCommand> Torrent 下载尚未实现");
     return uid::UID();
 }
@@ -695,218 +687,393 @@ nlohmann::json DownloadCommand::get_global_stat() {
 }
 
 // ==============================================================================
-// UI 渲染器实现
+// 主窗口实现
 // ==============================================================================
 
-UIRenderer::UIRenderer() = default;
-
-void UIRenderer::init() {
-    print(MES::_inf, "<UIRenderer> 初始化界面...");
+TaskItemControl::TaskItemControl(std::shared_ptr<Task> task)
+    : task_(task) {
+    bounds_ = ui::rect(0, 0, 300, 60);
 }
 
-void UIRenderer::render() {
-    clear_screen();
-    render_header();
-    render_menu();
-    render_task_list();
-    render_status_bar();
-}
-
-void UIRenderer::render_header() {
-    std::cout << ansi::cyan << "╔══════════════════════════════════════════════════════════════╗\n";
-    std::cout << "║           音视频工具箱 v" AV_TOOLBOX_VERSION "                          ║\n";
-    std::cout << "╚══════════════════════════════════════════════════════════════╝" << ansi::reset << "\n\n";
-}
-
-void UIRenderer::render_menu() {
-    std::cout << ansi::yellow << "【操作菜单】\n" << ansi::reset;
-    std::cout << "─────────────────────────────────────────\n";
+void TaskItemControl::render(ui::ui_renderer* renderer) {
+    if (!visible_ || !renderer || !task_) return;
     
-    for (size_t i = 0; i < menu_items_.size(); ++i) {
-        const auto& item = menu_items_[i];
-        std::string prefix = (i == static_cast<size_t>(selected_menu_index_)) ? "→ " : "  ";
-        std::string color = item.enabled ? std::string(ansi::cyan) : std::string(ansi::reset);
-        
-        std::cout << prefix << color << item.key << ansi::reset << " - " << item.label;
-        if (!item.description.empty()) {
-            std::cout << " (" << item.description << ")";
-        }
-        std::cout << "\n";
-    }
-    std::cout << "\n";
-}
-
-void UIRenderer::render_task_list() {
-    auto tasks = TaskManager::instance().get_all_tasks();
+    // 背景
+    renderer->draw_rect(bounds_, bg_color_);
     
-    std::cout << ansi::yellow << "【任务列表】" << ansi::reset;
-    std::cout << " (共 " << tasks.size() << " 个任务)\n";
-    std::cout << "─────────────────────────────────────────\n";
-    
-    if (tasks.empty()) {
-        std::cout << "  暂无任务\n\n";
-        return;
-    }
-    
-    size_t visible_count = std::min(tasks.size(), static_cast<size_t>(max_visible_tasks_));
-    for (size_t i = 0; i < visible_count; ++i) {
-        draw_task_item(tasks[i], static_cast<int>(i));
-    }
-    
-    if (tasks.size() > static_cast<size_t>(max_visible_tasks_)) {
-        std::cout << "  ... 还有 " << (tasks.size() - max_visible_tasks_) << " 个任务\n";
-    }
-    std::cout << "\n";
-}
-
-void UIRenderer::render_status_bar() {
-    auto& tm = TaskManager::instance();
-    std::cout << "─────────────────────────────────────────\n";
-    std::cout << ansi::green << "运行: " << tm.running_count() << ansi::reset << " | ";
-    std::cout << ansi::yellow << "等待: " << tm.pending_count() << ansi::reset << " | ";
-    std::cout << ansi::cyan << "完成: " << tm.completed_count() << ansi::reset << "\n";
-    
-    if (!message_.empty()) {
-        std::string color = message_is_error_ ? std::string(ansi::red) : std::string(ansi::green);
-        std::cout << color << message_ << ansi::reset << "\n";
-    }
-}
-
-void UIRenderer::draw_task_item(const std::shared_ptr<Task>& task, int y) {
-    auto progress = task->get_progress();
-    auto status = task->get_status();
-    
-    std::string status_str = format_task_status(status);
-    std::string type_str = format_task_type(task->get_type());
-    
-    // 任务名称
-    std::cout << "  " << type_str << " " << task->get_name() << "\n";
+    // 进度条背景
+    ui::rect progress_bg(bounds_.x + 10, bounds_.y + 35, bounds_.width - 20, 8);
+    renderer->draw_rect(progress_bg, ui::color::from_hex(0x1E1E1E));
     
     // 进度条
-    std::cout << "    ";
-    draw_progress_bar(0, 0, 30, progress.percent, status_str);
-    std::cout << "\n";
-}
-
-void UIRenderer::draw_progress_bar(int x, int y, int width, double percent, const std::string& label) {
-    int filled = static_cast<int>(percent / 100.0 * width);
+    auto progress = task_->get_progress();
+    int progress_width = static_cast<int>((bounds_.width - 20) * progress.percent / 100.0);
+    ui::rect progress_fill(bounds_.x + 10, bounds_.y + 35, progress_width, 8);
+    renderer->draw_rect(progress_fill, progress_color_);
     
-    std::cout << "[";
-    for (int i = 0; i < width; ++i) {
-        if (i < filled) std::cout << "=";
-        else std::cout << "-";
+    // 任务名称
+    ui::point text_pos(bounds_.x + 10, bounds_.y + 8);
+    renderer->draw_text(task_->get_name(), text_pos, nullptr, ui::color::white());
+    
+    // 状态文本
+    std::string status_text;
+    switch (task_->get_status()) {
+        case TaskStatus::PENDING: status_text = "等待中"; break;
+        case TaskStatus::RUNNING: status_text = std::to_string(static_cast<int>(progress.percent)) + "%"; break;
+        case TaskStatus::PAUSED: status_text = "已暂停"; break;
+        case TaskStatus::COMPLETED: status_text = "已完成"; break;
+        case TaskStatus::FAILED: status_text = "失败"; break;
+        case TaskStatus::CANCELLED: status_text = "已取消"; break;
     }
-    std::cout << "] " << static_cast<int>(percent) << "% " << label;
+    ui::point status_pos(bounds_.x + bounds_.width - 60, bounds_.y + 8);
+    renderer->draw_text(status_text, status_pos, nullptr, ui::color::from_hex(0x888888));
 }
 
-std::string UIRenderer::format_task_status(TaskStatus status) {
-    switch (status) {
-        case TaskStatus::PENDING:   return std::string(ansi::yellow) + "等待" + std::string(ansi::reset);
-        case TaskStatus::RUNNING:   return std::string(ansi::cyan) + "运行" + std::string(ansi::reset);
-        case TaskStatus::PAUSED:    return std::string(ansi::yellow) + "暂停" + std::string(ansi::reset);
-        case TaskStatus::COMPLETED: return std::string(ansi::green) + "完成" + std::string(ansi::reset);
-        case TaskStatus::FAILED:    return std::string(ansi::red) + "失败" + std::string(ansi::reset);
-        case TaskStatus::CANCELLED: return std::string(ansi::reset) + "取消" + std::string(ansi::reset);
-        default: return "未知";
+void TaskItemControl::update_from_task() {
+    // 可以在这里更新控件状态
+}
+
+MainWindow::MainWindow() = default;
+
+MainWindow::~MainWindow() {
+    shutdown();
+}
+
+bool MainWindow::initialize() {
+    // 创建 SDL2 后端上下文
+    context_ = ui::create_sdl2_context();
+    if (!context_) {
+        print(MES::_err, "<MainWindow> 无法创建 UI 上下文");
+        return false;
+    }
+    
+    // 配置窗口
+    ui::ui_config config;
+    config.title = "音视频工具箱 v" AV_TOOLBOX_VERSION;
+    config.width = WINDOW_WIDTH;
+    config.height = WINDOW_HEIGHT;
+    config.vsync = true;
+    config.clear_color = ui::color::from_hex(0x1E1E1E);
+    
+    if (!context_->initialize(config)) {
+        print(MES::_err, "<MainWindow> UI 初始化失败");
+        return false;
+    }
+    
+    renderer_ = context_->get_renderer();
+    
+    // 创建 UI 组件
+    create_layout();
+    setup_event_handlers();
+    
+    running_ = true;
+    print(MES::_inf, "<MainWindow> 窗口初始化成功");
+    return true;
+}
+
+void MainWindow::create_layout() {
+    // 主面板
+    main_panel_ = std::make_unique<ui::control::panel>();
+    main_panel_->set_bounds(ui::rect(0, 0, WINDOW_WIDTH, WINDOW_HEIGHT));
+    
+    // 工具栏
+    toolbar_ = std::make_unique<ui::control::toolbar>();
+    toolbar_->set_bounds(ui::rect(0, 0, WINDOW_WIDTH, TOOLBAR_HEIGHT));
+    
+    // 左侧面板（任务入口）
+    left_panel_ = std::make_unique<ui::control::panel>();
+    left_panel_->set_bounds(ui::rect(0, TOOLBAR_HEIGHT, LEFT_PANEL_WIDTH, WINDOW_HEIGHT - TOOLBAR_HEIGHT - STATUS_BAR_HEIGHT));
+    
+    // 右侧面板（任务列表）
+    right_panel_ = std::make_unique<ui::control::panel>();
+    right_panel_->set_bounds(ui::rect(LEFT_PANEL_WIDTH, TOOLBAR_HEIGHT, WINDOW_WIDTH - LEFT_PANEL_WIDTH, WINDOW_HEIGHT - TOOLBAR_HEIGHT - STATUS_BAR_HEIGHT));
+    
+    // 状态栏
+    status_bar_ = std::make_unique<ui::control::panel>();
+    status_bar_->set_bounds(ui::rect(0, WINDOW_HEIGHT - STATUS_BAR_HEIGHT, WINDOW_WIDTH, STATUS_BAR_HEIGHT));
+    
+    // 标题标签
+    lbl_title_ = std::make_unique<ui::control::label>();
+    lbl_title_->set_text("音视频工具箱");
+    lbl_title_->set_position(10, 8);
+    
+    // 状态标签
+    lbl_status_ = std::make_unique<ui::control::label>();
+    lbl_status_->set_text("就绪");
+    lbl_status_->set_position(10, WINDOW_HEIGHT - STATUS_BAR_HEIGHT + 8);
+    
+    // 创建按钮
+    int btn_y = TOOLBAR_HEIGHT + 20;
+    int btn_height = 40;
+    int btn_spacing = 50;
+    
+    btn_convert_ = std::make_unique<ui::control::button>();
+    btn_convert_->set_bounds(ui::rect(20, btn_y, LEFT_PANEL_WIDTH - 40, btn_height));
+    btn_convert_->set_text("视频转换");
+    btn_convert_->set_colors(
+        ui::color::from_hex(0x2196F3),
+        ui::color::from_hex(0x1976D2),
+        ui::color::from_hex(0x0D47A1)
+    );
+    btn_y += btn_spacing;
+    
+    btn_extract_ = std::make_unique<ui::control::button>();
+    btn_extract_->set_bounds(ui::rect(20, btn_y, LEFT_PANEL_WIDTH - 40, btn_height));
+    btn_extract_->set_text("音频提取");
+    btn_extract_->set_colors(
+        ui::color::from_hex(0x4CAF50),
+        ui::color::from_hex(0x388E3C),
+        ui::color::from_hex(0x1B5E20)
+    );
+    btn_y += btn_spacing;
+    
+    btn_compress_ = std::make_unique<ui::control::button>();
+    btn_compress_->set_bounds(ui::rect(20, btn_y, LEFT_PANEL_WIDTH - 40, btn_height));
+    btn_compress_->set_text("视频压缩");
+    btn_compress_->set_colors(
+        ui::color::from_hex(0xFF9800),
+        ui::color::from_hex(0xF57C00),
+        ui::color::from_hex(0xE65100)
+    );
+    btn_y += btn_spacing;
+    
+    btn_download_ = std::make_unique<ui::control::button>();
+    btn_download_->set_bounds(ui::rect(20, btn_y, LEFT_PANEL_WIDTH - 40, btn_height));
+    btn_download_->set_text("下载资源");
+    btn_download_->set_colors(
+        ui::color::from_hex(0x9C27B0),
+        ui::color::from_hex(0x7B1FA2),
+        ui::color::from_hex(0x4A148C)
+    );
+    btn_y += btn_spacing + 20;
+    
+    btn_pause_all_ = std::make_unique<ui::control::button>();
+    btn_pause_all_->set_bounds(ui::rect(20, btn_y, LEFT_PANEL_WIDTH - 40, btn_height));
+    btn_pause_all_->set_text("暂停全部");
+    btn_pause_all_->set_colors(
+        ui::color::from_hex(0x607D8B),
+        ui::color::from_hex(0x546E7A),
+        ui::color::from_hex(0x37474F)
+    );
+    btn_y += btn_spacing;
+    
+    btn_resume_all_ = std::make_unique<ui::control::button>();
+    btn_resume_all_->set_bounds(ui::rect(20, btn_y, LEFT_PANEL_WIDTH - 40, btn_height));
+    btn_resume_all_->set_text("恢复全部");
+    btn_resume_all_->set_colors(
+        ui::color::from_hex(0x607D8B),
+        ui::color::from_hex(0x546E7A),
+        ui::color::from_hex(0x37474F)
+    );
+    btn_y += btn_spacing;
+    
+    btn_clear_ = std::make_unique<ui::control::button>();
+    btn_clear_->set_bounds(ui::rect(20, btn_y, LEFT_PANEL_WIDTH - 40, btn_height));
+    btn_clear_->set_text("清空已完成");
+    btn_clear_->set_colors(
+        ui::color::from_hex(0xF44336),
+        ui::color::from_hex(0xD32F2F),
+        ui::color::from_hex(0xB71C1C)
+    );
+    
+    // 设置按钮回调
+    btn_convert_->on_click([this]() { on_convert_click(); });
+    btn_extract_->on_click([this]() { on_extract_click(); });
+    btn_compress_->on_click([this]() { on_compress_click(); });
+    btn_download_->on_click([this]() { on_download_click(); });
+    btn_pause_all_->on_click([this]() { on_pause_all_click(); });
+    btn_resume_all_->on_click([this]() { on_resume_all_click(); });
+    btn_clear_->on_click([this]() { on_clear_completed_click(); });
+}
+
+void MainWindow::setup_event_handlers() {
+    // 鼠标事件
+    context_->add_event_listener(ui::ui_event_type::mouse_button_down,
+        [this](const ui::ui_event& e) {
+            auto* m = e.mouse();
+            if (!m) return false;
+            
+            // 分发到按钮
+            if (btn_convert_ && btn_convert_->hit_test(m->x, m->y)) {
+                ui::ui_event btn_e = e;
+                btn_convert_->on_mouse_down(btn_e);
+                return true;
+            }
+            if (btn_extract_ && btn_extract_->hit_test(m->x, m->y)) {
+                ui::ui_event btn_e = e;
+                btn_extract_->on_mouse_down(btn_e);
+                return true;
+            }
+            if (btn_compress_ && btn_compress_->hit_test(m->x, m->y)) {
+                ui::ui_event btn_e = e;
+                btn_compress_->on_mouse_down(btn_e);
+                return true;
+            }
+            if (btn_download_ && btn_download_->hit_test(m->x, m->y)) {
+                ui::ui_event btn_e = e;
+                btn_download_->on_mouse_down(btn_e);
+                return true;
+            }
+            if (btn_pause_all_ && btn_pause_all_->hit_test(m->x, m->y)) {
+                ui::ui_event btn_e = e;
+                btn_pause_all_->on_mouse_down(btn_e);
+                return true;
+            }
+            if (btn_resume_all_ && btn_resume_all_->hit_test(m->x, m->y)) {
+                ui::ui_event btn_e = e;
+                btn_resume_all_->on_mouse_down(btn_e);
+                return true;
+            }
+            if (btn_clear_ && btn_clear_->hit_test(m->x, m->y)) {
+                ui::ui_event btn_e = e;
+                btn_clear_->on_mouse_down(btn_e);
+                return true;
+            }
+            return false;
+        });
+    
+    context_->add_event_listener(ui::ui_event_type::mouse_button_up,
+        [this](const ui::ui_event& e) {
+            auto* m = e.mouse();
+            if (!m) return false;
+            
+            if (btn_convert_) { ui::ui_event btn_e = e; btn_convert_->on_mouse_up(btn_e); }
+            if (btn_extract_) { ui::ui_event btn_e = e; btn_extract_->on_mouse_up(btn_e); }
+            if (btn_compress_) { ui::ui_event btn_e = e; btn_compress_->on_mouse_up(btn_e); }
+            if (btn_download_) { ui::ui_event btn_e = e; btn_download_->on_mouse_up(btn_e); }
+            if (btn_pause_all_) { ui::ui_event btn_e = e; btn_pause_all_->on_mouse_up(btn_e); }
+            if (btn_resume_all_) { ui::ui_event btn_e = e; btn_resume_all_->on_mouse_up(btn_e); }
+            if (btn_clear_) { ui::ui_event btn_e = e; btn_clear_->on_mouse_up(btn_e); }
+            return false;
+        });
+}
+
+void MainWindow::on_convert_click() {
+    print(MES::_inf, "点击：视频转换");
+    // TODO: 打开文件选择对话框
+}
+
+void MainWindow::on_extract_click() {
+    print(MES::_inf, "点击：音频提取");
+}
+
+void MainWindow::on_compress_click() {
+    print(MES::_inf, "点击：视频压缩");
+}
+
+void MainWindow::on_download_click() {
+    print(MES::_inf, "点击：下载资源");
+}
+
+void MainWindow::on_pause_all_click() {
+    TaskManager::instance().pause_all();
+    update_status("已暂停所有任务");
+}
+
+void MainWindow::on_resume_all_click() {
+    TaskManager::instance().resume_all();
+    update_status("已恢复所有任务");
+}
+
+void MainWindow::on_clear_completed_click() {
+    TaskManager::instance().clear_completed();
+    refresh_task_list();
+    update_status("已清空完成任务");
+}
+
+void MainWindow::refresh_task_list() {
+    auto tasks = TaskManager::instance().get_all_tasks();
+    task_items_.clear();
+    
+    int y = TOOLBAR_HEIGHT + 10;
+    for (const auto& task : tasks) {
+        auto item = std::make_unique<TaskItemControl>(task);
+        item->set_position(LEFT_PANEL_WIDTH + 10, y);
+        task_items_.push_back(std::move(item));
+        y += 70;
     }
 }
 
-std::string UIRenderer::format_task_type(TaskType type) {
-    switch (type) {
-        case TaskType::CONVERT:  return std::string(ansi::magenta) + "[转换]" + std::string(ansi::reset);
-        case TaskType::DOWNLOAD: return std::string(ansi::cyan) + "[下载]" + std::string(ansi::reset);
-        case TaskType::EXTRACT:  return std::string(ansi::yellow) + "[提取]" + std::string(ansi::reset);
-        case TaskType::CHAIN:    return std::string(ansi::green) + "[链]" + std::string(ansi::reset);
-        default: return "[?]";
-    }
-}
-
-void UIRenderer::add_menu_item(const MenuItem& item) {
-    menu_items_.push_back(item);
-}
-
-void UIRenderer::set_menu_items(const std::vector<MenuItem>& items) {
-    menu_items_ = items;
-}
-
-void UIRenderer::set_status(const std::string& status) {
+void MainWindow::update_status(const std::string& status) {
     current_status_ = status;
+    if (lbl_status_) {
+        lbl_status_->set_text(status);
+    }
 }
 
-void UIRenderer::show_message(const std::string& message, bool is_error) {
+void MainWindow::show_message(const std::string& message, bool is_error) {
     message_ = message;
     message_is_error_ = is_error;
 }
 
-void UIRenderer::refresh() {
-    render();
-}
-
-void UIRenderer::clear_screen() {
-    std::cout << ansi::clear_screen << ansi::cursor_home;
-}
-
-std::string UIRenderer::prompt(const std::string& label) {
-    std::cout << ansi::cyan << label << ": " << ansi::reset;
-    std::string result;
-    std::getline(std::cin, result);
-    return result;
-}
-
-int UIRenderer::select(const std::string& label, const std::vector<std::string>& options) {
-    std::cout << ansi::yellow << label << "\n" << ansi::reset;
-    for (size_t i = 0; i < options.size(); ++i) {
-        std::cout << "  " << (i + 1) << ". " << options[i] << "\n";
+void MainWindow::render() {
+    if (!renderer_) return;
+    
+    // 渲染面板背景
+    if (left_panel_) {
+        renderer_->draw_rect(left_panel_->get_bounds(), ui::color::from_hex(0x252526));
     }
-    std::cout << ansi::cyan << "选择: " << ansi::reset;
+    if (right_panel_) {
+        renderer_->draw_rect(right_panel_->get_bounds(), ui::color::from_hex(0x1E1E1E));
+    }
+    if (status_bar_) {
+        renderer_->draw_rect(status_bar_->get_bounds(), ui::color::from_hex(0x007ACC));
+    }
     
-    int choice;
-    std::cin >> choice;
-    return choice - 1;
+    // 渲染标题
+    if (lbl_title_) {
+        lbl_title_->render(renderer_);
+    }
+    
+    // 渲染状态
+    if (lbl_status_) {
+        lbl_status_->render(renderer_);
+    }
+    
+    // 渲染按钮
+    if (btn_convert_) btn_convert_->render(renderer_);
+    if (btn_extract_) btn_extract_->render(renderer_);
+    if (btn_compress_) btn_compress_->render(renderer_);
+    if (btn_download_) btn_download_->render(renderer_);
+    if (btn_pause_all_) btn_pause_all_->render(renderer_);
+    if (btn_resume_all_) btn_resume_all_->render(renderer_);
+    if (btn_clear_) btn_clear_->render(renderer_);
+    
+    // 渲染任务列表
+    for (const auto& item : task_items_) {
+        item->render(renderer_);
+    }
+    
+    // 渲染右侧标题
+    ui::point list_title_pos(LEFT_PANEL_WIDTH + 10, TOOLBAR_HEIGHT + 10);
+    renderer_->draw_text("任务列表 (" + std::to_string(TaskManager::instance().total_count()) + ")", 
+                         list_title_pos, nullptr, ui::color::white());
 }
 
-void UIRenderer::handle_input() {
-    std::string input;
-    std::cout << ansi::cyan << "> " << ansi::reset;
-    std::getline(std::cin, input);
-    
-    if (input.empty()) return;
-    
-    // 查找匹配的菜单项
-    for (const auto& item : menu_items_) {
-        if (input == item.key && item.enabled && item.action) {
-            item.action();
-            return;
+void MainWindow::run() {
+    while (running_ && !context_->should_close()) {
+        context_->process_events();
+        context_->begin_frame();
+        
+        // 更新任务列表
+        static int frame_count = 0;
+        if (++frame_count % 30 == 0) {  // 每 30 帧刷新一次
+            refresh_task_list();
         }
-    }
-    
-    show_message("未知命令: " + input, true);
-}
-
-void UIRenderer::run_interactive() {
-    running_ = true;
-    
-    while (running_) {
+        
         render();
-        handle_input();
+        
+        context_->end_frame();
+        context_->present();
     }
 }
 
-std::vector<MenuItem> create_main_menu() {
-    return {
-        {"1", "视频转换", "转换视频格式", nullptr, true},
-        {"2", "音频提取", "从视频中提取音频", nullptr, true},
-        {"3", "视频压缩", "压缩视频文件", nullptr, true},
-        {"4", "视频裁剪", "裁剪视频片段", nullptr, true},
-        {"5", "视频缩放", "调整视频分辨率", nullptr, true},
-        {"6", "下载资源", "下载音视频资源", nullptr, true},
-        {"7", "任务链", "执行批量操作", nullptr, true},
-        {"p", "暂停全部", "暂停所有任务", nullptr, true},
-        {"r", "恢复全部", "恢复所有任务", nullptr, true},
-        {"c", "清空完成", "清除已完成任务", nullptr, true},
-        {"h", "帮助", "显示帮助信息", nullptr, true},
-        {"q", "退出", "退出程序", nullptr, true}
-    };
+void MainWindow::shutdown() {
+    if (context_) {
+        context_->shutdown();
+        context_.reset();
+    }
+    running_ = false;
 }
 
 } // namespace av
@@ -927,7 +1094,6 @@ void print_banner() {
 void check_dependencies() {
     print(MES::_inf, "【依赖检测】");
     
-    // 检测 FFmpeg
     ffmpeg::FFmpegWrapper ffmpeg;
     if (ffmpeg.is_available()) {
         print(MES::_inf, "  FFmpeg: " + std::string(ansi::green) + "可用" + std::string(ansi::reset));
@@ -937,7 +1103,6 @@ void check_dependencies() {
         print(MES::_war, "    请安装 FFmpeg 并添加到 PATH 环境变量");
     }
     
-    // 检测 aria2
     if (aria2_rpc::aria2_client::is_aria2c_available()) {
         print(MES::_inf, "  aria2: " + std::string(ansi::green) + "可用" + std::string(ansi::reset));
     } else {
@@ -952,97 +1117,17 @@ void print_help(const char* program_name) {
     print(MES::_inf, std::string("用法: ") + program_name + " [命令] [选项]");
     print(MES::_inf, "");
     print(MES::_inf, "命令:");
+    print(MES::_inf, "  gui                       启动图形界面（默认）");
     print(MES::_inf, "  convert <输入> <输出>    转换视频格式");
     print(MES::_inf, "  extract <输入> <输出>    提取音频");
     print(MES::_inf, "  compress <输入> <输出>   压缩视频");
     print(MES::_inf, "  download <URL> [输出]    下载资源");
     print(MES::_inf, "  info <文件>              查看媒体信息");
-    print(MES::_inf, "  interactive              进入交互模式");
     print(MES::_inf, "");
     print(MES::_inf, "选项:");
     print(MES::_inf, "  --help, -h               显示帮助信息");
     print(MES::_inf, "  --version, -v            显示版本信息");
     print(MES::_inf, "");
-    print(MES::_inf, "示例:");
-    print(MES::_inf, std::string("  ") + program_name + " convert input.mp4 output.avi");
-    print(MES::_inf, std::string("  ") + program_name + " extract video.mp4 audio.mp3");
-    print(MES::_inf, std::string("  ") + program_name + " download https://example.com/video.mp4");
-    print(MES::_inf, "");
-}
-
-int run_interactive_mode() {
-    av::UIRenderer ui;
-    ui.init();
-    
-    auto menu = av::create_main_menu();
-    
-    // 设置菜单动作
-    av::ConvertCommand convert_cmd;
-    av::DownloadCommand download_cmd;
-    
-    menu[0].action = [&convert_cmd, &ui]() {
-        std::string input = ui.prompt("输入文件路径");
-        std::string output = ui.prompt("输出文件路径");
-        if (!input.empty() && !output.empty()) {
-            convert_cmd.convert_video(input, output);
-            ui.show_message("已添加转换任务", false);
-        }
-    };
-    
-    menu[1].action = [&convert_cmd, &ui]() {
-        std::string input = ui.prompt("输入视频路径");
-        std::string output = ui.prompt("输出音频路径");
-        if (!input.empty() && !output.empty()) {
-            convert_cmd.extract_audio(input, output);
-            ui.show_message("已添加音频提取任务", false);
-        }
-    };
-    
-    menu[2].action = [&convert_cmd, &ui]() {
-        std::string input = ui.prompt("输入视频路径");
-        std::string output = ui.prompt("输出视频路径");
-        if (!input.empty() && !output.empty()) {
-            convert_cmd.compress_video(input, output);
-            ui.show_message("已添加压缩任务", false);
-        }
-    };
-    
-    menu[5].action = [&download_cmd, &ui]() {
-        std::string url = ui.prompt("下载链接");
-        std::string dir = ui.prompt("保存目录 (留空使用默认)");
-        if (!url.empty()) {
-            download_cmd.download(url, dir);
-            ui.show_message("已添加下载任务", false);
-        }
-    };
-    
-    menu[8].action = []() {
-        av::TaskManager::instance().clear_completed();
-    };
-    
-    menu[10].action = [&ui]() {
-        ui.render();
-        print(MES::_inf, "");
-        print(MES::_inf, "【帮助信息】");
-        print(MES::_inf, "本工具提供音视频格式转换和下载功能。");
-        print(MES::_inf, "");
-        print(MES::_inf, "支持的格式:");
-        print(MES::_inf, "  视频: MP4, AVI, MKV, MOV, WebM 等");
-        print(MES::_inf, "  音频: MP3, AAC, FLAC, WAV, OGG 等");
-        print(MES::_inf, "");
-        print(MES::_inf, "按任意键继续...");
-        std::cin.get();
-    };
-    
-    menu[11].action = [&ui]() {
-        print(MES::_inf, "正在退出...");
-        av::TaskManager::instance().shutdown();
-    };
-    
-    ui.set_menu_items(menu);
-    ui.run_interactive();
-    
-    return 0;
 }
 
 int main(int argc, char* argv[]) {
@@ -1054,158 +1139,137 @@ int main(int argc, char* argv[]) {
     check_dependencies();
     
     // 解析命令行参数
-    if (argc < 2) {
-        return run_interactive_mode();
-    }
-    
-    std::string command = argv[1];
-    
-    // 帮助和版本
-    if (command == "--help" || command == "-h") {
-        print_help(argv[0]);
-        return 0;
-    }
-    
-    if (command == "--version" || command == "-v") {
-        print(MES::_inf, "音视频工具箱 v" AV_TOOLBOX_VERSION);
-        return 0;
-    }
-    
-    // 命令处理
-    av::ConvertCommand convert_cmd;
-    av::DownloadCommand download_cmd;
-    
-    if (command == "convert" && argc >= 4) {
-        std::string input = argv[2];
-        std::string output = argv[3];
+    if (argc >= 2) {
+        std::string command = argv[1];
         
-        print(MES::_inf, "转换: " + input + " -> " + output);
-        
-        ffmpeg::FFmpegWrapper ffmpeg;
-        ffmpeg.set_progress_callback([](const ffmpeg::ProgressInfo& info) {
-            print(MES::_log, "进度: " + std::to_string(static_cast<int>(info.progress_percent)) + "%");
-        });
-        
-        auto result = ffmpeg.convert_video(input, output);
-        
-        if (result.success) {
-            print(MES::_inf, std::string(ansi::green) + "转换成功" + std::string(ansi::reset));
-        } else {
-            print(MES::_err, "转换失败: " + result.error_message);
-            return 1;
+        if (command == "--help" || command == "-h") {
+            print_help(argv[0]);
+            return 0;
         }
-    }
-    else if (command == "extract" && argc >= 4) {
-        std::string input = argv[2];
-        std::string output = argv[3];
         
-        print(MES::_inf, "提取音频: " + input + " -> " + output);
-        
-        ffmpeg::FFmpegWrapper ffmpeg;
-        auto result = ffmpeg.extract_audio(input, output);
-        
-        if (result.success) {
-            print(MES::_inf, std::string(ansi::green) + "提取成功" + std::string(ansi::reset));
-        } else {
-            print(MES::_err, "提取失败: " + result.error_message);
-            return 1;
+        if (command == "--version" || command == "-v") {
+            print(MES::_inf, "音视频工具箱 v" AV_TOOLBOX_VERSION);
+            return 0;
         }
-    }
-    else if (command == "compress" && argc >= 4) {
-        std::string input = argv[2];
-        std::string output = argv[3];
-        int crf = (argc >= 5) ? std::stoi(argv[4]) : 28;
         
-        print(MES::_inf, "压缩: " + input + " -> " + output + " (CRF: " + std::to_string(crf) + ")");
+        // 命令行模式
+        av::ConvertCommand convert_cmd;
         
-        ffmpeg::FFmpegWrapper ffmpeg;
-        auto result = ffmpeg.compress_video(input, output, crf);
-        
-        if (result.success) {
-            print(MES::_inf, std::string(ansi::green) + "压缩成功" + std::string(ansi::reset));
-        } else {
-            print(MES::_err, "压缩失败: " + result.error_message);
-            return 1;
-        }
-    }
-    else if (command == "download" && argc >= 3) {
-        std::string url = argv[2];
-        std::string output_dir = (argc >= 4) ? argv[3] : av::ConfigManager::instance().get_output_dir();
-        
-        print(MES::_inf, "下载: " + url);
-        print(MES::_inf, "保存到: " + output_dir);
-        
-        try {
-            aria2_rpc::aria2_client client;
-            std::string gid = client.add_uri({url}, {{"dir", output_dir}});
+        if (command == "convert" && argc >= 4) {
+            std::string input = argv[2];
+            std::string output = argv[3];
             
-            print(MES::_inf, "任务 ID: " + gid);
+            print(MES::_inf, "转换: " + input + " -> " + output);
             
-            // 等待下载完成
-            while (true) {
-                auto status = client.tell_status(gid);
-                double percent = (status.total_length > 0) 
-                    ? static_cast<double>(status.completed_length) / status.total_length * 100 
-                    : 0;
+            ffmpeg::FFmpegWrapper ffmpeg;
+            auto result = ffmpeg.convert_video(input, output);
+            
+            if (result.success) {
+                print(MES::_inf, std::string(ansi::green) + "转换成功" + std::string(ansi::reset));
+            } else {
+                print(MES::_err, "转换失败: " + result.error_message);
+                return 1;
+            }
+        }
+        else if (command == "extract" && argc >= 4) {
+            std::string input = argv[2];
+            std::string output = argv[3];
+            
+            print(MES::_inf, "提取音频: " + input + " -> " + output);
+            
+            ffmpeg::FFmpegWrapper ffmpeg;
+            auto result = ffmpeg.extract_audio(input, output);
+            
+            if (result.success) {
+                print(MES::_inf, std::string(ansi::green) + "提取成功" + std::string(ansi::reset));
+            } else {
+                print(MES::_err, "提取失败: " + result.error_message);
+                return 1;
+            }
+        }
+        else if (command == "download" && argc >= 3) {
+            std::string url = argv[2];
+            std::string output_dir = (argc >= 4) ? argv[3] : av::ConfigManager::instance().get_output_dir();
+            
+            print(MES::_inf, "下载: " + url);
+            print(MES::_inf, "保存到: " + output_dir);
+            
+            try {
+                aria2_rpc::aria2_client client;
+                std::string gid = client.add_uri({url}, {{"dir", output_dir}});
                 
-                print(MES::_log, "进度: " + std::to_string(static_cast<int>(percent)) + "%");
+                print(MES::_inf, "任务 ID: " + gid);
                 
-                if (status.status == "complete") {
-                    print(MES::_inf, std::string(ansi::green) + "下载完成" + std::string(ansi::reset));
-                    break;
-                } else if (status.status == "error") {
-                    print(MES::_err, "下载失败: " + status.error_message);
-                    return 1;
+                while (true) {
+                    auto status = client.tell_status(gid);
+                    double percent = (status.total_length > 0) 
+                        ? static_cast<double>(status.completed_length) / status.total_length * 100 
+                        : 0;
+                    
+                    print(MES::_log, "进度: " + std::to_string(static_cast<int>(percent)) + "%");
+                    
+                    if (status.status == "complete") {
+                        print(MES::_inf, std::string(ansi::green) + "下载完成" + std::string(ansi::reset));
+                        break;
+                    } else if (status.status == "error") {
+                        print(MES::_err, "下载失败: " + status.error_message);
+                        return 1;
+                    }
+                    
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                }
+            } catch (const std::exception& e) {
+                print(MES::_err, std::string("下载失败: ") + e.what());
+                return 1;
+            }
+        }
+        else if (command == "info" && argc >= 3) {
+            std::string file = argv[2];
+            
+            ffmpeg::FFmpegWrapper ffmpeg;
+            auto info = ffmpeg.get_media_info(file);
+            
+            if (info) {
+                print(MES::_inf, "【媒体信息】");
+                print(MES::_inf, "  文件: " + info->filename);
+                print(MES::_inf, "  格式: " + info->format);
+                print(MES::_inf, "  时长: " + std::to_string(info->duration) + " 秒");
+                
+                if (info->has_video) {
+                    print(MES::_inf, "  视频:");
+                    print(MES::_inf, "    编码: " + info->video_codec);
+                    print(MES::_inf, "    分辨率: " + std::to_string(info->video_width) + "x" + std::to_string(info->video_height));
                 }
                 
-                std::this_thread::sleep_for(std::chrono::seconds(1));
+                if (info->has_audio) {
+                    print(MES::_inf, "  音频:");
+                    print(MES::_inf, "    编码: " + info->audio_codec);
+                }
+            } else {
+                print(MES::_err, "无法获取媒体信息");
+                return 1;
             }
-        } catch (const std::exception& e) {
-            print(MES::_err, std::string("下载失败: ") + e.what());
+        }
+        else if (command != "gui") {
+            print(MES::_err, "未知命令: " + command);
+            print_help(argv[0]);
             return 1;
         }
-    }
-    else if (command == "info" && argc >= 3) {
-        std::string file = argv[2];
         
-        ffmpeg::FFmpegWrapper ffmpeg;
-        auto info = ffmpeg.get_media_info(file);
-        
-        if (info) {
-            print(MES::_inf, "【媒体信息】");
-            print(MES::_inf, "  文件: " + info->filename);
-            print(MES::_inf, "  格式: " + info->format);
-            print(MES::_inf, "  时长: " + std::to_string(info->duration) + " 秒");
-            
-            if (info->has_video) {
-                print(MES::_inf, "  视频:");
-                print(MES::_inf, "    编码: " + info->video_codec);
-                print(MES::_inf, "    分辨率: " + std::to_string(info->video_width) + "x" + std::to_string(info->video_height));
-                print(MES::_inf, "    帧率: " + std::to_string(info->video_fps));
-            }
-            
-            if (info->has_audio) {
-                print(MES::_inf, "  音频:");
-                print(MES::_inf, "    编码: " + info->audio_codec);
-                print(MES::_inf, "    采样率: " + std::to_string(info->audio_sample_rate));
-                print(MES::_inf, "    声道: " + std::to_string(info->audio_channels));
-            }
-        } else {
-            print(MES::_err, "无法获取媒体信息");
-            return 1;
+        if (command != "gui") {
+            av::TaskManager::instance().shutdown();
+            return 0;
         }
-    }
-    else if (command == "interactive") {
-        return run_interactive_mode();
-    }
-    else {
-        print(MES::_err, "未知命令: " + command);
-        print_help(argv[0]);
-        return 1;
     }
     
-    // 清理
+    // 启动图形界面
+    print(MES::_inf, "启动图形界面...");
+    
+    av::MainWindow window;
+    if (window.initialize()) {
+        window.run();
+    }
+    
     av::TaskManager::instance().shutdown();
-    
     return 0;
 }

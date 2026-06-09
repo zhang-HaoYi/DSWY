@@ -4,7 +4,15 @@
 #include <vector>
 #include <sstream>
 #include <stdexcept>
+
+// httplib条件编译
+#ifdef __has_include
+#if __has_include(<httplib.h>)
+#define MYLIB_HTTPLIB_AVAILABLE
 #include <httplib.h>
+#endif
+#endif
+
 #include <nlohmann/json.hpp>
 #include "client_base.h"
 
@@ -24,6 +32,8 @@ struct openai_config {
 
 // ========== OpenAI 后端实现 ==========
 
+#ifdef MYLIB_HTTPLIB_AVAILABLE
+// httplib可用时的完整实现
 class openai_client : public llm_client {
 public:
     explicit openai_client(const openai_config& config) : config_(config) {
@@ -129,9 +139,7 @@ private:
             cli->set_connection_timeout(config_.timeout);
             cli->set_read_timeout(config_.timeout);
             cli->set_write_timeout(config_.timeout);
-            if (config_.base_url.find("https://") == 0) {
-                cli->enable_server_certificate_verification(false);
-            }
+            // 注意：httplib::Client不支持禁用证书验证，仅SSLClient支持
             client_ = std::move(cli);
         }
         return client_.get();
@@ -393,3 +401,38 @@ private:
 
 } // namespace llm
 } // namespace AI
+
+#else
+// httplib不可用时的占位实现
+namespace AI {
+namespace llm {
+
+class openai_client : public llm_client {
+public:
+    explicit openai_client(const openai_config& config) : config_(config) {
+        throw std::runtime_error("OpenAI客户端不可用：httplib未安装");
+    }
+    
+    llm_response chat(
+        const std::vector<llm_message>&,
+        const llm_options&) override { return {}; }
+    
+    void chat_stream(
+        const std::vector<llm_message>&,
+        std::function<bool(const llm_stream_chunk&)>,
+        const llm_options&) override {}
+    
+    std::vector<std::vector<float>> embedding(
+        const std::string&,
+        const std::vector<std::string>&) override { return {}; }
+    
+    std::string name() const override { return "OpenAI (不可用)"; }
+    bool is_available() const override { return false; }
+
+private:
+    openai_config config_;
+};
+
+} // namespace llm
+} // namespace AI
+#endif

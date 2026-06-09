@@ -3,6 +3,7 @@
 #include "../base.h"
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
+#include "../../core/font_manager.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -29,13 +30,19 @@ public:
         custom
     };
 
+    static constexpr control_type get_static_type() {
+        return control_type::popup_menu;
+    }
+    
+    static control_base* create() { return new popup(); }
+
     popup() {
         visible_ = false;
         bounds_ = rect(0, 0, 400, 300);
     }
 
     control_type get_type() const override {
-        return control_type::custom;
+        return control_type::popup_menu;
     }
 
     void set_popup_type(popup_type type) { popup_type_ = type; }
@@ -98,12 +105,12 @@ public:
         int ty = bounds_.y + 16;
 
         if (!title_.empty()) {
-            renderer->draw_text(title_, point(tx, ty), font_, color(255, 255, 255));
+            renderer->draw_text(title_, point(tx, ty), font_manager::instance().get_default_font(), color(255, 255, 255));
             ty += 28;
         }
 
         if (!message_.empty()) {
-            renderer->draw_text(message_, point(tx, ty), font_, color(160, 162, 170));
+            renderer->draw_text(message_, point(tx, ty), font_manager::instance().get_default_font(), color(160, 162, 170));
             ty += 24;
         }
 
@@ -124,47 +131,55 @@ public:
         if (!visible_) return false;
 
         if (e.type == ui_event_type::key_down) {
-            auto key = static_cast<ui_key_code>(e.key.key_code);
-            if (key == ui_key_code::escape) {
-                hide();
-                if (on_confirm_) on_confirm_(false);
-                return true;
-            }
-            if (key == ui_key_code::enter) {
-                confirm();
-                return true;
-            }
-            if (key == ui_key_code::backspace && input_focused_) {
-                if (!input_text_.empty()) input_text_.pop_back();
-                return true;
-            }
-            if (popup_type_ == popup_type::select) {
-                if (key == ui_key_code::up) {
-                    if (selected_index_ > 0) selected_index_--;
+            auto* k = e.key();
+            if (k) {
+                auto key = static_cast<ui_key_code>(k->key_code);
+                if (key == ui_key_code::escape) {
+                    hide();
+                    if (on_confirm_) on_confirm_(false);
                     return true;
                 }
-                if (key == ui_key_code::down) {
-                    if (selected_index_ < static_cast<int>(select_items_.size()) - 1) selected_index_++;
+                if (key == ui_key_code::enter) {
+                    confirm();
                     return true;
+                }
+                if (key == ui_key_code::backspace && input_focused_) {
+                    if (!input_text_.empty()) input_text_.pop_back();
+                    return true;
+                }
+                if (popup_type_ == popup_type::select) {
+                    if (key == ui_key_code::up) {
+                        if (selected_index_ > 0) selected_index_--;
+                        return true;
+                    }
+                    if (key == ui_key_code::down) {
+                        if (selected_index_ < static_cast<int>(select_items_.size()) - 1) selected_index_++;
+                        return true;
+                    }
                 }
             }
         }
 
         if (e.type == ui_event_type::text_input && input_focused_) {
-            if (!e.text_input.text.empty()) {
-                input_text_ += e.text_input.text;
+            auto* t = e.text();
+            if (t && !t->text.empty()) {
+                input_text_ += t->text;
             }
             return true;
         }
 
         if (e.type == ui_event_type::mouse_button_down) {
-            return handle_mouse_click(e.mouse.x, e.mouse.y);
+            auto* m = e.mouse();
+            if (m) return handle_mouse_click(m->x, m->y);
         }
 
         return true;
     }
 
-    void set_font(ui_font* font) { font_ = font; }
+    void set_font(ui_font* font) {
+        if (font) font_manager::instance().register_font("default", 16, font);
+    }
+    ui_font* get_font() const { return font_manager::instance().get_default_font(); }
 
 private:
     popup_type popup_type_ = popup_type::none;
@@ -177,7 +192,6 @@ private:
     bool input_focused_ = false;
     int window_width_ = 0;
     int window_height_ = 0;
-    ui_font* font_ = nullptr;
 
     std::function<void(bool)> on_confirm_;
     std::function<void(const std::string&)> on_input_;
@@ -207,7 +221,7 @@ private:
         rect input_rect(x, y, bounds_.width - 32, 28);
         renderer->draw_rect(input_rect, color(30, 32, 38), color(80, 84, 95), 1);
         std::string display = input_text_ + (input_focused_ ? "|" : "");
-        renderer->draw_text(display, point(x + 6, y + 5), font_, color(255, 255, 255));
+        renderer->draw_text(display, point(x + 6, y + 5), font_manager::instance().get_default_font(), color(255, 255, 255));
     }
 
     void render_select_list(ui_renderer* renderer, int x, int y) {
@@ -218,7 +232,7 @@ private:
                 renderer->draw_rect(item_rect, color(60, 64, 75), color::transparent(), 0);
             }
             color text_color = is_selected ? color(46, 204, 113) : color(200, 202, 210);
-            renderer->draw_text(select_items_[i], point(x, y + i * 26 + 3), font_, text_color);
+            renderer->draw_text(select_items_[i], point(x, y + i * 26 + 3), font_manager::instance().get_default_font(), text_color);
         }
     }
 
@@ -239,7 +253,7 @@ private:
             button_rects_.push_back(btn_rect);
             renderer->draw_rect(btn_rect, btn.bg_color, btn.bg_color.lighter(0.2f), 1);
             int text_x = btn_x + (btn.width - static_cast<int>(btn.text.size() * 9)) / 2;
-            renderer->draw_text(btn.text, point(text_x, btn_y + 6), font_, btn.text_color);
+            renderer->draw_text(btn.text, point(text_x, btn_y + 6), font_manager::instance().get_default_font(), btn.text_color);
             btn_x += btn.width + 10;
         }
     }
@@ -410,7 +424,7 @@ public:
         if (current_popup_) {
             current_popup_->set_font(font);
         }
-        default_font_ = font;
+        if (font) font_manager::instance().register_font("default", 16, font);
     }
 
     void render(ui_renderer* renderer) {
@@ -437,7 +451,6 @@ private:
     std::unique_ptr<popup> current_popup_;
     int window_width_ = 0;
     int window_height_ = 0;
-    ui_font* default_font_ = nullptr;
 };
 
 }

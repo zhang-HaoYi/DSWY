@@ -32,6 +32,9 @@
 // 评估指标
 #include "metrics.h"
 
+// 可视化图表（混淆矩阵、ROC、PR曲线等）
+#include "visualization_charts.h"
+
 // 测试框架（已迁移到 ai_cli）
 // #include "network_test.h"  // 已删除，旧测试程序请使用 ai_cli
 

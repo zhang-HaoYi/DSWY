@@ -492,41 +492,20 @@ inline train_result network::fit(
         auto history = trainer_->get_history();
         result.loss_history = history.train_loss;
     } else {
-        // 无trainer时，使用简化训练循环
-        for (int epoch = 0; epoch < config.epochs; ++epoch) {
-            loader.reset();
-            float epoch_loss = 0.0f;
-            int batch_count = 0;
-            
-            for (const auto& batch : loader) {
-                auto flat_inputs = batch.flatten_inputs();
-                auto flat_targets = batch.flatten_targets();
-                int current_bs = static_cast<int>(batch.size());
-                
-                state_ = network_state::INFERRING;
-                auto output = predict(flat_inputs).output;
-                state_ = network_state::TRAINING;
-                
-                // 使用core::loss计算梯度（默认MSE，未来可配置为config中的loss函数）
-                auto loss_grad = core::loss::mse_grad(output, flat_targets);
-                float batch_loss = core::loss::mse(output, flat_targets);
-                epoch_loss += batch_loss;
-                
-                if (auto* native = dynamic_cast<native_network*>(impl_.get())) {
-                    native->get_model()->backward(loss_grad, current_bs);
-                    native->get_model()->update_weights(config.learning_rate);
-                }
-                ++batch_count;
-            }
-            
-            epoch_loss /= batch_count;
-            result.loss_history.push_back(epoch_loss);
-            
-            if (config.verbose && (epoch + 1) % config.log_freq == 0) {
-                print(MES::_inf, "Epoch " + std::to_string(epoch + 1) + "/" + std::to_string(config.epochs)
-                         + " - loss: " + std::to_string(epoch_loss));
-            }
-            result.epochs_completed = epoch + 1;
+        // 无trainer时，直接委托给底层native_network::train()（已正确处理批次逻辑）
+        auto train_result = impl_->train(inputs, targets, {}, {}, 
+                                        config.epochs, config.learning_rate, 
+                                        config.batch_size, nullptr, nullptr);
+        result.loss_history = train_result.loss_history;
+        result.epochs_completed = train_result.epochs_completed;
+        result.final_loss = train_result.final_loss;
+        result.success = train_result.success;
+        result.total_time_seconds = train_result.total_time_seconds;
+        result.error_message = train_result.error_message;
+        
+        if (config.verbose && train_result.success) {
+            float final_loss = train_result.loss_history.empty() ? 0.0f : train_result.loss_history.back();
+            print(MES::_inf, "训练完成 - final loss: " + std::to_string(final_loss));
         }
     }
     
@@ -534,7 +513,17 @@ inline train_result network::fit(
     result.total_time_seconds = std::chrono::duration<float>(end_time - start_time).count();
     result.final_loss = result.loss_history.empty() ? 0.0f : result.loss_history.back();
     result.success = true;
-    
+
+    // 生成训练可视化图表
+    if (trainer_ && config.verbose) {
+        std::string model_name = "Network";
+        if (impl_) {
+            auto info = impl_->get_info();
+            model_name = info.name.empty() ? "Network" : info.name;
+        }
+        trainer_->generate_visualization(model_name);
+    }
+
     state_ = network_state::TRAINED;
     return result;
 }

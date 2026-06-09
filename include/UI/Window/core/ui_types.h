@@ -80,7 +80,12 @@ namespace ui {
         scroll_view,
         list_view,
         dropdown,
-        text_display,  // 文本显示控件（打字机效果）
+        text_display,    // 文本显示控件（打字机效果）
+        popup_menu,      // 弹出菜单/弹窗
+        toolbar,         // 工具栏
+        context_menu,    // 右键菜单
+        split_panel,     // 分割面板
+        status_bar,      // 状态栏
         custom
     };
 

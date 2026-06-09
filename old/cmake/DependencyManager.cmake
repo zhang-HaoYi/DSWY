@@ -1,0 +1,303 @@
+# ==============================================================================
+# Mylib 依赖管理模块
+# 统一管理第三方依赖查找，实现优先级查找机制
+# ==============================================================================
+
+# ==============================================================================
+# 依赖查找优先级：
+# 1. 用户自定义路径（MYLIB_DEP_*_ROOT）
+# 2. vcpkg清单模式（vcpkg.json）
+# 3. vcpkg全局模式（VCPKG_ROOT）
+# 4. 系统默认路径（find_package默认行为）
+# ==============================================================================
+
+# ==============================================================================
+# 依赖查找结果缓存
+# ==============================================================================
+set(MYLIB_DEP_CACHE "" CACHE INTERNAL "依赖查找结果缓存")
+set(MYLIB_FOUND_DEPS_COUNT 0 CACHE INTERNAL "已找到依赖计数")
+
+# ==============================================================================
+# 核心依赖查找函数
+# ==============================================================================
+
+# mylib_find_dependency: 统一依赖查找函数
+# 参数:
+#   PACKAGE - 包名（必需）
+#   TARGETS - 导入目标列表（可选，用于现代CMake）
+#   COMPONENTS - 组件列表（可选）
+#   REQUIRED - 是否必需（可选，默认为可选）
+#   QUIET - 静默模式（可选）
+# 返回:
+#   设置 MYLIB_DEP_<PACKAGE>_FOUND 变量
+#   设置 MYLIB_DEP_<PACKAGE>_VERSION 变量
+#   设置 MYLIB_DEP_<PACKAGE>_TARGETS 变量
+function(mylib_find_dependency)
+    # 解析参数
+    set(options REQUIRED QUIET)
+    set(oneValueArgs PACKAGE)
+    set(multiValueArgs TARGETS COMPONENTS)
+    cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+    if(NOT ARG_PACKAGE)
+        message(FATAL_ERROR "mylib_find_dependency: 必须指定PACKAGE参数")
+    endif()
+
+    # 转换为大写用于变量命名
+    string(TOUPPER ${ARG_PACKAGE} PACKAGE_UPPER)
+
+    # 检查是否已查找过
+    if(DEFINED MYLIB_DEP_${PACKAGE_UPPER}_FOUND)
+        return()
+    endif()
+
+    # 构建find_package参数
+    set(find_args ${ARG_PACKAGE})
+
+    # 添加组件
+    if(ARG_COMPONENTS)
+        list(APPEND find_args COMPONENTS ${ARG_COMPONENTS})
+    endif()
+
+    # 添加QUIET或REQUIRED
+    if(ARG_QUIET)
+        list(APPEND find_args QUIET)
+    elseif(ARG_REQUIRED)
+        list(APPEND find_args REQUIRED)
+    else()
+        list(APPEND find_args QUIET)
+    endif()
+
+    # 执行查找
+    find_package(${find_args})
+
+    # 设置结果变量
+    set(found_var "${ARG_PACKAGE}_FOUND")
+    if(${found_var})
+        set(MYLIB_DEP_${PACKAGE_UPPER}_FOUND TRUE CACHE INTERNAL "")
+        set(MYLIB_DEP_${PACKAGE_UPPER}_VERSION "${${ARG_PACKAGE}_VERSION}" CACHE INTERNAL "")
+
+        # 确定导入目标
+        if(ARG_TARGETS)
+            set(MYLIB_DEP_${PACKAGE_UPPER}_TARGETS "${ARG_TARGETS}" CACHE INTERNAL "")
+        else()
+            # 尝试常见的目标命名模式
+            set(target_name "${ARG_PACKAGE}::${ARG_PACKAGE}")
+            if(TARGET ${target_name})
+                set(MYLIB_DEP_${PACKAGE_UPPER}_TARGETS "${target_name}" CACHE INTERNAL "")
+            else()
+                set(MYLIB_DEP_${PACKAGE_UPPER}_TARGETS "${ARG_PACKAGE}" CACHE INTERNAL "")
+            endif()
+        endif()
+
+        # 更新计数
+        math(EXPR MYLIB_FOUND_DEPS_COUNT "${MYLIB_FOUND_DEPS_COUNT} + 1")
+        set(MYLIB_FOUND_DEPS_COUNT "${MYLIB_FOUND_DEPS_COUNT}" CACHE INTERNAL "")
+
+        # 输出日志
+        if(NOT ARG_QUIET)
+            mylib_log_dependency_detail("${ARG_PACKAGE}" TRUE "${${ARG_PACKAGE}_VERSION}" "${${ARG_PACKAGE}_DIR}")
+        endif()
+    else()
+        set(MYLIB_DEP_${PACKAGE_UPPER}_FOUND FALSE CACHE INTERNAL "")
+        set(MYLIB_DEP_${PACKAGE_UPPER}_VERSION "" CACHE INTERNAL "")
+        set(MYLIB_DEP_${PACKAGE_UPPER}_TARGETS "" CACHE INTERNAL "")
+
+        if(NOT ARG_QUIET)
+            mylib_log_dependency_detail("${ARG_PACKAGE}" FALSE "" "")
+        endif()
+
+        if(ARG_REQUIRED)
+            message(FATAL_ERROR "必需依赖 ${ARG_PACKAGE} 未找到")
+        endif()
+    endif()
+
+    # 添加到缓存
+    set(MYLIB_DEP_CACHE "${MYLIB_DEP_CACHE};${ARG_PACKAGE}" CACHE INTERNAL "")
+endfunction()
+
+# ==============================================================================
+# 批量依赖查找函数
+# ==============================================================================
+
+# mylib_find_dependencies: 批量查找依赖
+# 参数:
+#   DEPS - 依赖列表（格式：package1;package2;...）
+function(mylib_find_dependencies)
+    set(multiValueArgs DEPS)
+    cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+    foreach(dep ${ARG_DEPS})
+        mylib_find_dependency(PACKAGE ${dep})
+    endforeach()
+endfunction()
+
+# ==============================================================================
+# 依赖链接辅助函数
+# ==============================================================================
+
+# mylib_link_dependency: 链接依赖到目标
+# 参数:
+#   TARGET - 目标名称
+#   DEPS - 依赖列表
+#   SCOPE - 链接作用域（PUBLIC/PRIVATE/INTERFACE，默认PUBLIC）
+function(mylib_link_dependency)
+    set(oneValueArgs TARGET SCOPE)
+    set(multiValueArgs DEPS)
+    cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+    if(NOT ARG_TARGET)
+        message(FATAL_ERROR "mylib_link_dependency: 必须指定TARGET参数")
+    endif()
+
+    if(NOT ARG_SCOPE)
+        set(ARG_SCOPE PUBLIC)
+    endif()
+
+    foreach(dep ${ARG_DEPS})
+        string(TOUPPER ${dep} DEP_UPPER)
+
+        if(MYLIB_DEP_${DEP_UPPER}_FOUND)
+            set(targets "${MYLIB_DEP_${DEP_UPPER}_TARGETS}")
+            if(targets)
+                target_link_libraries(${ARG_TARGET} ${ARG_SCOPE} ${targets})
+            endif()
+        endif()
+    endforeach()
+endfunction()
+
+# ==============================================================================
+# 常用依赖查找集合
+# ==============================================================================
+
+# mylib_find_common_deps: 查找常用依赖
+function(mylib_find_common_deps)
+    mylib_log_header("查找常用依赖")
+
+    # JSON库
+    find_package(nlohmann_json QUIET)
+    if(nlohmann_json_FOUND)
+        set(MYLIB_DEP_NLOHMANN_JSON_FOUND TRUE CACHE INTERNAL "")
+        set(MYLIB_DEP_NLOHMANN_JSON_TARGETS "nlohmann_json::nlohmann_json" CACHE INTERNAL "")
+        mylib_log_dependency_detail("nlohmann_json" TRUE "${nlohmann_json_VERSION}" "${nlohmann_json_DIR}")
+    else()
+        mylib_log_dependency_detail("nlohmann_json" FALSE "" "")
+    endif()
+
+    # HTTP库
+    find_package(httplib QUIET)
+    if(httplib_FOUND)
+        set(MYLIB_DEP_HTTPLIB_FOUND TRUE CACHE INTERNAL "")
+        set(MYLIB_DEP_HTTPLIB_TARGETS "httplib::httplib" CACHE INTERNAL "")
+        mylib_log_dependency_detail("httplib" TRUE "${httplib_VERSION}" "${httplib_DIR}")
+    else()
+        mylib_log_dependency_detail("httplib" FALSE "" "")
+    endif()
+
+    # 加密库
+    find_package(OpenSSL QUIET)
+    if(OpenSSL_FOUND)
+        set(MYLIB_DEP_OPENSSL_FOUND TRUE CACHE INTERNAL "")
+        set(MYLIB_DEP_OPENSSL_TARGETS "OpenSSL::SSL;OpenSSL::Crypto" CACHE INTERNAL "")
+        mylib_log_dependency_detail("OpenSSL" TRUE "${OpenSSL_VERSION}" "")
+    else()
+        mylib_log_dependency_detail("OpenSSL" FALSE "" "")
+    endif()
+
+    # 图形库
+    find_package(OpenGL QUIET)
+    if(OpenGL_FOUND)
+        set(MYLIB_DEP_OPENGL_FOUND TRUE CACHE INTERNAL "")
+        mylib_log_dependency_detail("OpenGL" TRUE "" "")
+    else()
+        mylib_log_dependency_detail("OpenGL" FALSE "" "")
+    endif()
+
+    find_package(glfw3 QUIET)
+    if(glfw3_FOUND)
+        set(MYLIB_DEP_GLFW3_FOUND TRUE CACHE INTERNAL "")
+        set(MYLIB_DEP_GLFW3_TARGETS "glfw" CACHE INTERNAL "")
+        mylib_log_dependency_detail("glfw3" TRUE "${glfw3_VERSION}" "${glfw3_DIR}")
+    else()
+        mylib_log_dependency_detail("glfw3" FALSE "" "")
+    endif()
+
+    find_package(SDL2 QUIET)
+    if(SDL2_FOUND)
+        set(MYLIB_DEP_SDL2_FOUND TRUE CACHE INTERNAL "")
+        set(MYLIB_DEP_SDL2_TARGETS "SDL2::SDL2;SDL2::SDL2main" CACHE INTERNAL "")
+        mylib_log_dependency_detail("SDL2" TRUE "${SDL2_VERSION}" "${SDL2_DIR}")
+    else()
+        mylib_log_dependency_detail("SDL2" FALSE "" "")
+    endif()
+
+    find_package(SDL2_image QUIET)
+    if(SDL2_image_FOUND)
+        set(MYLIB_DEP_SDL2_IMAGE_FOUND TRUE CACHE INTERNAL "")
+        set(MYLIB_DEP_SDL2_IMAGE_TARGETS "SDL2_image::SDL2_image" CACHE INTERNAL "")
+        mylib_log_dependency_detail("SDL2_image" TRUE "${SDL2_image_VERSION}" "${SDL2_image_DIR}")
+    else()
+        mylib_log_dependency_detail("SDL2_image" FALSE "" "")
+    endif()
+
+    find_package(SDL2_ttf QUIET)
+    if(SDL2_ttf_FOUND)
+        set(MYLIB_DEP_SDL2_TTF_FOUND TRUE CACHE INTERNAL "")
+        set(MYLIB_DEP_SDL2_TTF_TARGETS "SDL2_ttf::SDL2_ttf" CACHE INTERNAL "")
+        mylib_log_dependency_detail("SDL2_ttf" TRUE "${SDL2_ttf_VERSION}" "${SDL2_ttf_DIR}")
+    else()
+        mylib_log_dependency_detail("SDL2_ttf" FALSE "" "")
+    endif()
+
+    # 计算机视觉库
+    find_package(OpenCV QUIET)
+    if(OpenCV_FOUND)
+        set(MYLIB_DEP_OPENCV_FOUND TRUE CACHE INTERNAL "")
+        set(MYLIB_DEP_OPENCV_TARGETS "${OpenCV_LIBS}" CACHE INTERNAL "")
+        mylib_log_dependency_detail("OpenCV" TRUE "${OpenCV_VERSION}" "${OpenCV_DIR}")
+    else()
+        mylib_log_dependency_detail("OpenCV" FALSE "" "")
+    endif()
+
+    # 并行计算库
+    find_package(OpenCL QUIET)
+    if(OpenCL_FOUND)
+        set(MYLIB_DEP_OPENCL_FOUND TRUE CACHE INTERNAL "")
+        mylib_log_dependency_detail("OpenCL" TRUE "${OpenCL_VERSION}" "")
+    else()
+        mylib_log_dependency_detail("OpenCL" FALSE "" "")
+    endif()
+
+    message(STATUS "")
+endfunction()
+
+# ==============================================================================
+# 依赖状态检查函数
+# ==============================================================================
+
+# mylib_check_dependency: 检查依赖是否可用
+# 参数:
+#   PACKAGE - 包名
+# 返回:
+#   在父作用域设置 result_var 为 TRUE/FALSE
+function(mylib_check_dependency PACKAGE result_var)
+    string(TOUPPER ${PACKAGE} PACKAGE_UPPER)
+
+    if(MYLIB_DEP_${PACKAGE_UPPER}_FOUND)
+        set(${result_var} TRUE PARENT_SCOPE)
+    else()
+        # 如果缓存中没有，尝试查找
+        mylib_find_dependency(PACKAGE ${PACKAGE} QUIET)
+        set(${result_var} ${MYLIB_DEP_${PACKAGE_UPPER}_FOUND} PARENT_SCOPE)
+    endif()
+endfunction()
+
+# mylib_dep_is_found: 简化的依赖检查宏
+macro(mylib_dep_is_found PACKAGE)
+    string(TOUPPER ${PACKAGE} PACKAGE_UPPER)
+    if(MYLIB_DEP_${PACKAGE_UPPER}_FOUND)
+        set(${PACKAGE}_AVAILABLE TRUE)
+    else()
+        set(${PACKAGE}_AVAILABLE FALSE)
+    endif()
+endmacro()

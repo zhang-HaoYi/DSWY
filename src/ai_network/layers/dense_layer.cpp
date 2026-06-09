@@ -1,5 +1,9 @@
 // dense_layer.cpp - 全连接层实现
 // 实现前向传播、反向传播、GPU 加速和序列化
+//
+// GPU后端条件编译说明：
+// MYLIB_GPU_BACKEND_AVAILABLE 宏由 CMake 传递（检测 GLEW + OpenGL）
+// 与 ai_network_gpu 模块的编译条件保持一致
 
 #include "AI/network/layers/dense_layer.h"
 #include <algorithm>
@@ -15,11 +19,16 @@ void dense_layer::forward(const std::vector<float>& batch_input, int batch_size)
         return;
     }
 
+#ifdef MYLIB_GPU_BACKEND_AVAILABLE
     if (backend == gpu::compute_backend::GPU) {
         forward_gpu(batch_input, batch_size);
     } else {
         forward_cpu(batch_input, batch_size);
     }
+#else
+    // 无GPU后端时总是使用CPU
+    forward_cpu(batch_input, batch_size);
+#endif
 }
 
 void dense_layer::forward_cpu(const std::vector<float>& batch_input, int batch_size) {
@@ -43,6 +52,7 @@ void dense_layer::forward_cpu(const std::vector<float>& batch_input, int batch_s
     }
 }
 
+#ifdef MYLIB_GPU_BACKEND_AVAILABLE
 void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_size) {
     input = batch_input;
     pre_activation.resize(batch_size * out_size);
@@ -103,6 +113,12 @@ void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_s
                  pre_activation.begin() + b * out_size);
     }
 }
+#else
+// 无GPU后端时的占位实现
+void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_size) {
+    forward_cpu(batch_input, batch_size);
+}
+#endif
 
 void dense_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size, bool accumulated_gradient) {
     // 清除或保留梯度

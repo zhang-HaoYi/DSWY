@@ -23,7 +23,6 @@
 
 #ifdef CV_FRAME_ENABLED
 #include "CV_frame/camera/camera.h"
-#include "CV_frame/camera/realsense_camera.h"
 #include <opencv2/opencv.hpp>
 #endif
 

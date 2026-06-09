@@ -1,14 +1,37 @@
-# Message 模块
+# Message 消息输出模块
 
 ## 模块概述
 
-`message` 模块提供完整的消息输出解决方案，包含日志管理、控制台操作和进度条显示三大核心功能。模块设计遵循线程安全原则，支持异步日志写入和灵活的归档策略。
+message 模块提供完整的消息输出解决方案，包含日志管理、控制台操作和进度条显示三大核心功能。模块设计遵循线程安全原则，支持异步日志写入和灵活的归档策略。
 
-### 核心功能
+### 主要功能
 
 - **日志系统**：支持多级别日志输出（INFO/LOG/WARN/ERROR），异步文件写入，自动归档和压缩
 - **控制台管理**：UTF-8 编码支持，ANSI 颜色输出，光标位置控制，TTY 检测
-- **进度条组件**：线程安全的进度显示，支持自定义刷新频率和自动完成
+- **进度条组件**：线程安全的进度显示，支持 ETA、速度显示、自定义刷新频率
+- **ANSI 颜色**：支持 16 色、256 色、RGB True Color 模式
+
+---
+
+## 核心类/函数
+
+### 核心类
+
+| 类名 | 说明 |
+|------|------|
+| `console_manager` | 控制台管理类（单例模式），提供 UTF-8 设置、光标控制、TTY 检测 |
+| `LogFileManager` | 日志文件管理器，支持异步写入、自动归档、压缩 |
+| `ProgressBar` | 进度条组件，支持 ETA、速度显示、多线程环境 |
+
+### 核心函数
+
+| 函数 | 说明 |
+|------|------|
+| `print(type, str)` | 格式化输出日志 |
+| `print_at(row, type, str)` | 指定行号输出 |
+| `input(prompt)` | 获取用户输入 |
+| `init_log_manager(config)` | 初始化日志管理器 |
+| `get_console()` | 获取控制台管理器实例 |
 
 ---
 
@@ -21,29 +44,6 @@
 | `log_archive_config.hpp` | 日志归档配置，定义归档触发条件、压缩方式、保留策略等 |
 | `print.hpp` | 核心日志功能，提供格式化输出、异步日志文件管理、全局回调机制 |
 | `progress_bar.hpp` | 进度条组件，支持多线程环境，可自定义刷新频率 |
-
----
-
-## 依赖关系
-
-```
-config.hpp (外部依赖)
-    │
-    ├──→ console.hpp ──→ print.hpp ──→ progress_bar.hpp
-    │        │              │
-    │        ↓              ↓
-    │    ansi.hpp    log_archive_config.hpp
-    │
-    └─────────────────────────────────────────
-```
-
-### 依赖说明
-
-- `ansi.hpp`：无依赖，独立模块
-- `console.hpp`：依赖 `ansi.hpp`、`config.hpp`
-- `log_archive_config.hpp`：无依赖，独立配置模块
-- `print.hpp`：依赖 `console.hpp`、`log_archive_config.hpp`、`config.hpp`
-- `progress_bar.hpp`：依赖 `print.hpp`
 
 ---
 
@@ -74,31 +74,7 @@ int main() {
 }
 ```
 
-### 2. 自定义日志配置
-
-```cpp
-#include <message/print.hpp>
-
-int main() {
-    // 创建高性能配置
-    MES::log_archive_config config = MES::log_archive_config::high_performance();
-    
-    // 自定义配置
-    config.log_dir = "logs";
-    config.max_file_size = 20 * 1024 * 1024;  // 20MB
-    config.retention_days = 14;
-    config.compression = MES::compression_type::gzip;
-    
-    // 使用自定义配置初始化
-    MES::init_log_manager(config);
-    
-    print(MES::_inf, "日志将写入 logs 目录");
-    
-    return 0;
-}
-```
-
-### 3. 进度条使用
+### 2. 进度条使用
 
 ```cpp
 #include <message/progress_bar.hpp>
@@ -119,7 +95,7 @@ int main() {
 }
 ```
 
-### 4. ANSI 颜色输出
+### 3. ANSI 颜色输出
 
 ```cpp
 #include <message/ansi.hpp>
@@ -147,10 +123,11 @@ int main() {
 }
 ```
 
-### 5. 控制台操作
+### 4. 控制台操作
 
 ```cpp
 #include <message/console.hpp>
+#include <iostream>
 
 int main() {
     auto& console = MES::get_console();
@@ -177,16 +154,26 @@ int main() {
 
 ---
 
-## 配置预设
+## 依赖关系
 
-`log_archive_config` 提供四种预设配置：
+```
+config.hpp (外部依赖)
+    │
+    ├──→ console.hpp ──→ print.hpp ──→ progress_bar.hpp
+    │        │              │
+    │        ↓              ↓
+    │    ansi.hpp    log_archive_config.hpp
+    │
+    └─────────────────────────────────────────
+```
 
-| 预设方法 | 说明 | 适用场景 |
-|----------|------|----------|
-| `default_config()` | 默认配置，10MB 文件大小，保留 30 天 | 一般应用 |
-| `high_performance()` | 高性能配置，50MB 文件，减少刷新频率 | 高吞吐量场景 |
-| `minimal()` | 最小配置，5MB 文件，保留 7 天 | 资源受限环境 |
-| `debug_mode()` | 调试配置，100MB 文件，不自动删除 | 开发调试 |
+### 依赖说明
+
+- `ansi.hpp`：无依赖，独立模块
+- `console.hpp`：依赖 `ansi.hpp`、`config.hpp`
+- `log_archive_config.hpp`：无依赖，独立配置模块
+- `print.hpp`：依赖 `console.hpp`、`log_archive_config.hpp`、`config.hpp`
+- `progress_bar.hpp`：依赖 `print.hpp`
 
 ---
 

@@ -1,0 +1,24 @@
+{
+  "name": "test_model_v2",
+  "version": "1.0.0",
+  "created_time": "2026-06-08 10:16:30",
+  "description": "YOLOv8 compatible model trained with synthetic data",
+  "model_type": "yolov8_compatible",
+  "total_params": 11952,
+  "num_classes": 2,
+  "training_config": {
+    "epochs": 1,
+    "learning_rate": 0.01,
+    "num_samples": 1,
+    "use_real_data": false
+  },
+  "files": [
+    "test_model_v2.bin",
+    "test_model_v2.json",
+    "test_model_v2.pt"
+  ],
+  "custom_fields": {
+    "c2f_params": "9344",
+    "sppf_params": "2608"
+  }
+}

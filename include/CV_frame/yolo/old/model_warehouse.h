@@ -5,8 +5,8 @@
 #include<string>
 #include<filesystem>
 
-#include"../../message/print.h"
-#include"../../id/uid.h"
+#include"../../message/print.hpp"
+#include"../../id/uid.hpp"
 
 namespace CV {
 	namespace yolo {

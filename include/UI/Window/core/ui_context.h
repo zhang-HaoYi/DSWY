@@ -119,50 +119,7 @@ namespace ui {
         virtual color get_clear_color() const = 0;
     };
 
-    // 上下文创建器类型
+    // 上下文创建器类型（保留用于向后兼容）
     using ui_context_creator = std::function<std::unique_ptr<ui_context>()>;
-
-    // UI 上下文工厂
-    class ui_context_factory {
-    public:
-        // 注册上下文创建器
-        static void register_context(ui_backend_type type, ui_context_creator creator) {
-            get_creators()[type] = std::move(creator);
-        }
-
-        // 创建上下文
-        static std::unique_ptr<ui_context> create_context(ui_backend_type type) {
-            auto it = get_creators().find(type);
-            if (it != get_creators().end()) {
-                return it->second();
-            }
-            throw ui_error("未注册的 UI 上下文类型: " + std::to_string(static_cast<int>(type)));
-        }
-
-        // 检查上下文是否已注册
-        static bool is_context_registered(ui_backend_type type) {
-            return get_creators().find(type) != get_creators().end();
-        }
-
-        // 获取所有已注册的后端类型
-        static std::vector<ui_backend_type> get_registered_types() {
-            std::vector<ui_backend_type> types;
-            for (const auto& [type, _] : get_creators()) {
-                types.push_back(type);
-            }
-            return types;
-        }
-
-    private:
-        static std::unordered_map<ui_backend_type, ui_context_creator>& get_creators() {
-            static std::unordered_map<ui_backend_type, ui_context_creator> creators;
-            return creators;
-        }
-    };
-
-    // 快速创建 UI 上下文的辅助函数
-    inline std::unique_ptr<ui_context> create_ui_context(ui_backend_type type) {
-        return ui_context_factory::create_context(type);
-    }
 
 }

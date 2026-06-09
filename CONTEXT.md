@@ -4,23 +4,31 @@
 
 ## 项目概述
 
-**My_lib** 是一个C++工具库，提供AI网络、RHI渲染、计算机视觉等功能模块。
+**My_lib** 是一个C++工具库，提供AI网络、RHI渲染、计算机视觉、音频系统等功能模块。
 
 ### 核心模块
 - **AI/network**：神经网络计算模块，支持训练、推理、GPU加速
 - **RHI**：渲染硬件接口，支持DirectX 12和OpenGL后端
+- **Audio**：音频系统模块，基于工厂模式，支持SDL2后端
 - **CV_frame**：计算机视觉模块
 - **Compatible**：兼容层，支持YOLOv8等模型
 
 ## 当前状态 (2026-06-08)
 
 ### 最近完成
-1. **RHI计算着色器集成** ✅
+1. **音频模块实现** ✅
+   - 基于工厂模式的音频系统
+   - SDL2音频后端实现（SDL_mixer）
+   - 与SDL2和GLFW窗口框架兼容
+   - 黑盒调用接口
+   - 支持多轨道混音
+
+2. **RHI计算着色器集成** ✅
    - 新增 `gpu_dispatch.h`
    - 实现池化、拼接、DFL解码GPU加速
    - 预期性能提升10-50倍
 
-2. **YOLOv8功能完善** ✅
+3. **YOLOv8功能完善** ✅
    - 训练接入真实数据集
    - 推理接口实现
    - GPU后端支持
@@ -36,6 +44,20 @@
 
 ## 技术架构
 
+### 音频模块架构
+```
+audio_manager (全局管理器)
+    ↓ 创建
+audio_factory (工厂)
+    ↓ 查询
+audio_backend_registry (后端注册中心)
+    ↓ 创建
+audio_system (音频系统)
+    ├── audio_device (音频设备)
+    ├── audio_mixer (混音器)
+    └── audio_clip (音频片段)
+```
+
 ### GPU加速架构
 ```
 兼容GPU管理器 (compatible_gpu_manager)
@@ -50,6 +72,10 @@ GPU后端 (DX12/OpenGL)
 ```
 
 ### 关键文件
+- `include/audio/audio_types.h` - 音频类型定义
+- `include/audio/audio_interface.h` - 音频抽象接口
+- `include/audio/audio_factory.h` - 音频工厂与注册中心
+- `include/audio/sdl2/sdl2_audio.h` - SDL2音频后端实现
 - `include/AI/network/Compatible/gpu_dispatch.h` - GPU dispatch实现
 - `include/AI/network/Compatible/compatible_gpu_backend.h` - 兼容GPU管理器
 - `include/rhi/compute_shader.h` - RHI计算着色器调度器
@@ -132,3 +158,4 @@ GPU后端 (DX12/OpenGL)
 - [阻断性问题记录](./docs/ai_cli_blocking_阻断性问题.md)
 - [AI network模块文档](./include/AI/network/README.md)
 - [RHI模块文档](./include/rhi/README.md)
+- [Audio模块文档](./include/audio/README.md)

@@ -2,30 +2,107 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-## 2026-06-08 - RHI计算着色器集成
+**最新版本**: 1.0.0
+**更新日期**: 2026-06-09
+
+---
+
+## [2026-06-09] - 依赖链优化与冗余清理
+
+### 优化内容
+
+#### 1. RHI 胖入口依赖修复（高严重度）
+- **文件**: `include/AI/network/gpu/gpu_backend.h`
+- **问题**: GPU 计算后端直接 include `rhi/rhi.h`，拉入了整个渲染管线（材质、后处理、着色器加载、多 GPU 等）
+- **修复**: 改为精确依赖 `context.h`、`compute_shader.h`、`descriptor_set.h`
+- **影响**: 减少编译依赖，提高模块隔离性
+
+#### 2. 重复 include 清理（低严重度）
+| 文件 | 删除的冗余 include |
+|------|-------------------|
+| `examples/ai_cli/bench_mode.h` | `activate.h`, `loss.h` |
+| `examples/ai_cli/commands/train_cmd.h` | `data_loader.h`, `model_io.h` |
+| `examples/ai_cli/commands/infer_cmd.h` | `inference.h` |
+| `include/AI/network/network.h` | `visualization_charts.h` |
+
+### 代码修改
+- `gpu_backend.cpp`: 使用 `rhi::context_factory::create()` 替代 `rhi::create_context()`
+
+### 编译验证
+- `mylib_ai_network` 编译通过
+- `mylib_ai_network_gpu` 编译通过
+
+---
+
+## [2026-06-08] - 音频模块实现
 
 ### 新增功能
-- **GPU dispatch实现**：新增 `AI/network/Compatible/gpu_dispatch.h`
-  - 封装RHI计算着色器调度器的使用
-  - 实现池化、拼接、DFL解码、激活函数等操作的GPU dispatch
-  - 支持自动CPU/GPU切换机制
+- **音频模块**：基于工厂模式的音频系统
+  - `audio_types.h` - 音频类型定义（枚举、结构体、异常类）
+  - `audio_interface.h` - 音频抽象接口（设备、片段、混音器）
+  - `audio_factory.h` - 音频工厂与注册中心
+  - `sdl2/sdl2_audio.h` - SDL2 音频后端实现
+
+### 核心特性
+- **黑盒调用**：用户无需了解具体实现细节
+- **工厂模式**：通过工厂创建具体实现实例
+- **自动注册**：后端通过静态全局对象自动注册
+- **多轨道混音**：支持独立控制每个轨道的音量和播放状态
+- **窗口框架兼容**：
+  - SDL2 窗口：原生支持
+  - GLFW 窗口：单独初始化 SDL 音频子系统
+  - 无窗口：独立运行
+
+### 依赖更新
+- 新增 `sdl2-mixer` 依赖（支持 OGG、MP3、FLAC 格式）
+
+### 技术架构
+```
+audio_manager (全局管理器)
+    ↓
+audio_factory (工厂)
+    ↓
+audio_backend_registry (后端注册中心)
+    ↓
+audio_system (音频系统)
+    ├── audio_device (音频设备)
+    ├── audio_mixer (混音器)
+    └── audio_clip (音频片段)
+```
+
+### 使用示例
+```cpp
+// 使用全局管理器
+audio::audio_manager::instance().initialize_default();
+audio::audio_manager::instance().play_sound("sound.wav");
+
+// 使用工厂创建
+auto system = audio::audio_factory::create_for_sdl2_window();
+system->play_sound("sound.wav");
+```
+
+---
+
+## [2026-06-08] - RHI 计算着色器集成
+
+### 新增功能
+- **GPU dispatch 实现**：新增 `AI/network/Compatible/gpu_dispatch.h`
+  - 封装 RHI 计算着色器调度器的使用
+  - 实现池化、拼接、DFL 解码、激活函数等操作的 GPU dispatch
+  - 支持自动 CPU/GPU 切换机制
   - 利用着色器缓存优化性能
 
 ### 核心改进
-- **RHI调度器集成完成**：修改 `AI/network/Compatible/compatible_gpu_backend.h`
+- **RHI 调度器集成完成**：修改 `AI/network/Compatible/compatible_gpu_backend.h`
   - 集成 `gpu_dispatch_helper` 类
-  - 所有GPU操作均支持真正的GPU加速
-  - 增强性能统计，区分GPU操作和CPU回退
+  - 所有 GPU 操作均支持真正的 GPU 加速
+  - 增强性能统计，区分 GPU 操作和 CPU 回退
   - 完善错误处理与自动回退机制
 
 ### 性能提升
-- **预期加速比**：10-50倍（相比纯CPU实现）
-- **GPU后端支持**：DirectX 12 和 OpenGL
-- **自动回退**：GPU不可用时自动切换到CPU
-
-### 文档更新
-- 更新 `docs/ai_cli_blocking_阻断性问题.md`：标记阻断点12为已修复 ✅
-- 更新 `include/AI/network/README.md`：记录RHI调度器集成完成
+- **预期加速比**：10-50倍（相比纯 CPU 实现）
+- **GPU 后端支持**：DirectX 12 和 OpenGL
+- **自动回退**：GPU 不可用时自动切换到 CPU
 
 ### 技术架构
 ```
@@ -39,19 +116,59 @@ GPU后端 (DX12/OpenGL)
 ```
 
 ### 影响范围
-- YOLOv8训练加速
-- YOLOv8推理加速
-- 所有使用兼容GPU管理器的操作
+- YOLOv8 训练加速
+- YOLOv8 推理加速
+- 所有使用兼容 GPU 管理器的操作
 
 ---
 
-## 2026-06-07 - YOLOv8训练与推理完善
+## [2026-06] - CMake 构建系统重构
+
+### 核心改进
+- **变量解构管理**：统一管理所有项目配置
+- **依赖管理机制**：实现子项目依赖的完全独立管理
+- **依赖查找优先级**：vcpkg 全局安装包 → vcpkg 清单模式 → 系统路径 → 用户自定义变量
+- **变量传递机制**：确保变量在不同 CMakeLists.txt 文件之间正确传递
+- **CMake 日志功能**：输出格式化的配置信息
+- **vcpkg 清单模式自动回退**：全局模式缺失依赖时自动切换到清单模式
+- **模块依赖独立化**：每个模块独立调用 `find_package()`，不依赖中央查找结果
+
+### 新增文件
+- `vcpkg.json` - vcpkg 清单依赖声明
+- `vcpkg-configuration.json` - vcpkg registry baseline 配置
+- `cmake/Variables.cmake` - 变量集中管理
+- `cmake/Logging.cmake` - 日志系统
+- `cmake/DependencyManager.cmake` - 依赖查找管理
+- `cmake/Platform.cmake` - 平台特定配置
+- `cmake/ModuleHelpers.cmake` - 模块辅助函数
+
+---
+
+## [2026-06] - AI 网络模块 v2.0
+
+### 核心改进
+- **统一 API 接口**：PyTorch/Keras 风格
+- **Adam 优化器 Bug 修复**
+- **HTTP 连接池支持**
+- **可视化图表**：混淆矩阵、ROC、PR 曲线
+- **GGUF 模型支持**
+- **张量操作完善**
+
+### 新增工具
+- ai-cli 统一命令行工具
+- 模块化拆分（conv_layer、norm_layer 等）
+
+详见：[AI 网络模块文档](include/AI/network/README.md)
+
+---
+
+## [2026-06-07] - YOLOv8 训练与推理完善
 
 ### 已完成功能
-- YOLOv8训练接入真实数据集
+- YOLOv8 训练接入真实数据集
 - 模型保存路径规范化
-- YOLOv8推理接口实现
-- GPU后端初始化与设置
+- YOLOv8 推理接口实现
+- GPU 后端初始化与设置
 
 ### 修复问题
 - 训练速度异常问题
@@ -60,37 +177,37 @@ GPU后端 (DX12/OpenGL)
 
 ---
 
-## 2026-06-06 - ai_cli基础功能完善
+## [2026-06-06] - ai_cli 基础功能完善
 
 ### 已完成功能
-- ai_cli子命令构建
-- YOLOv8兼容层反向传播
-- GGUF兼容层核心功能
+- ai_cli 子命令构建
+- YOLOv8 兼容层反向传播
+- GGUF 兼容层核心功能
 - 编译与链接问题修复
 
 ### 修复问题
-- CV_frame模块集成
+- CV_frame 模块集成
 - 原生网络训练收敛
 - 模型导出参数解析
-- train帮助信息同步
+- train 帮助信息同步
 
 ---
 
 ## 项目里程碑
 
 ### Phase 1 - 基础架构 (已完成 ✅)
-- RHI模块设计与实现
-- AI network模块基础功能
-- GPU后端支持
+- RHI 模块设计与实现
+- AI network 模块基础功能
+- GPU 后端支持
 
 ### Phase 2 - 功能完善 (已完成 ✅)
-- YOLOv8兼容层
+- YOLOv8 兼容层
 - 训练与推理管线
 - 数据集加载
 
 ### Phase 3 - 性能优化 (进行中 ⏳)
-- RHI调度器集成 ✅
-- GPU加速实现 ✅
+- RHI 调度器集成 ✅
+- GPU 加速实现 ✅
 - 性能测试与优化 (待完成)
 
 ### Phase 4 - 生产就绪 (规划中 🔜)

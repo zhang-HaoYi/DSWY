@@ -56,35 +56,7 @@ namespace ui {
         virtual bool is_feature_supported(const std::string& feature) const = 0;
     };
 
-    // 设备创建器
-    class ui_device_factory {
-    public:
-        using device_creator = std::function<std::unique_ptr<ui_device>()>;
-
-        // 注册设备创建器
-        static void register_device(ui_backend_type type, device_creator creator) {
-            get_creators()[type] = std::move(creator);
-        }
-
-        // 创建设备
-        static std::unique_ptr<ui_device> create_device(ui_backend_type type) {
-            auto it = get_creators().find(type);
-            if (it != get_creators().end()) {
-                return it->second();
-            }
-            throw ui_error("未注册的 UI 设备类型: " + std::to_string(static_cast<int>(type)));
-        }
-
-        // 检查设备是否已注册
-        static bool is_device_registered(ui_backend_type type) {
-            return get_creators().find(type) != get_creators().end();
-        }
-
-    private:
-        static std::unordered_map<ui_backend_type, device_creator>& get_creators() {
-            static std::unordered_map<ui_backend_type, device_creator> creators;
-            return creators;
-        }
-    };
+    // 设备创建器类型（保留用于向后兼容）
+    using ui_device_creator = std::function<std::unique_ptr<ui_device>()>;
 
 }

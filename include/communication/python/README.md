@@ -2,17 +2,42 @@
 
 > **所属模块**：communication 模块的子功能
 
-## 概述
+## 模块概述
 
-Python 模块提供 Python 脚本执行和虚拟环境管理功能。该模块封装了 Python 环境检测、脚本执行、虚拟环境生命周期管理等核心能力，并集成了 uv 包管理器以实现高效的依赖管理。
+Python 子模块提供 Python 脚本执行和虚拟环境管理功能。封装了 Python 环境检测、脚本执行、虚拟环境生命周期管理等核心能力，并集成了 uv 包管理器以实现高效的依赖管理。
 
-### 核心功能
+### 主要功能
 
 - **环境管理**：检测和设置 Python 环境，支持系统 Python 和虚拟环境
 - **脚本执行**：执行 Python 脚本并获取输出
 - **虚拟环境**：创建、检测、删除 Python 虚拟环境
 - **包管理**：通过 uv 工具管理 Python 包和依赖
 - **脚本扫描**：递归扫描目录，建立脚本索引并提供查找功能
+
+---
+
+## 核心类/函数
+
+### 核心类
+
+| 类名 | 说明 |
+|------|------|
+| `ScriptManager` | 脚本管理器，递归扫描目录中的 Python 脚本，支持按名称查找 |
+
+### 核心函数
+
+| 函数 | 说明 |
+|------|------|
+| `set_python(python_path)` | 设置 Python 环境 |
+| `check_python()` | 检测 Python 环境 |
+| `python_run(py_path)` | 执行 Python 脚本 |
+| `set_venv(venv_path, python_path)` | 创建虚拟环境 |
+| `venv_exist(path)` | 检测虚拟环境是否存在 |
+| `delete_venv()` | 删除虚拟环境 |
+| `set_venv_python()` | 切换到虚拟环境中的 Python |
+| `uv(command)` | 执行 uv 包管理器命令 |
+
+---
 
 ## 文件结构
 
@@ -25,72 +50,79 @@ python/
 └── venv.hpp           # 虚拟环境管理
 ```
 
-### 文件说明
-
-| 文件 | 功能 |
-|------|------|
-| `python.hpp` | 环境检测、设置、脚本执行的主接口 |
-| `script_manager.hpp` | 递归扫描目录中的 Python 脚本，支持按名称查找 |
-| `types.hpp` | 定义服务状态、脚本状态、消息类型等枚举 |
-| `uv.hpp` | 封装 uv 包管理器命令行操作 |
-| `venv.hpp` | 虚拟环境的创建、检测、删除 |
+---
 
 ## 使用示例
 
 ### 1. 基本环境设置与脚本执行
 
 ```cpp
-#include <mylib/python/python.hpp>
+#include <communication/python/python.hpp>
+#include <iostream>
 
-// 设置 Python 路径
-python::set_python("python3");
-
-// 检测环境
-if (python::check_python()) {
-    // 执行脚本
-    std::string output = python::python_run("script.py");
+int main() {
+    // 设置 Python 路径
+    python::set_python("python3");
+    
+    // 检测环境
+    if (python::check_python()) {
+        // 执行脚本
+        std::string output = python::python_run("script.py");
+        std::cout << "输出: " << output << std::endl;
+    }
+    
+    return 0;
 }
 ```
 
 ### 2. 使用虚拟环境
 
 ```cpp
-#include <mylib/python/python.hpp>
+#include <communication/python/python.hpp>
 #include <communication/python/venv.hpp>
 #include <communication/python/uv.hpp>
 
-// 设置 uv 路径
-python::set_uv_path("uv");
-
-// 创建虚拟环境
-python::set_venv(".venv");
-
-// 切换到虚拟环境
-python::set_venv_python();
-
-// 安装依赖
-python::uv("pip install numpy pandas");
-
-// 执行脚本
-std::string output = python::python_run("main.py");
+int main() {
+    // 设置 uv 路径
+    python::set_uv_path("uv");
+    
+    // 创建虚拟环境
+    python::set_venv(".venv");
+    
+    // 切换到虚拟环境
+    python::set_venv_python();
+    
+    // 安装依赖
+    python::uv("pip install numpy pandas");
+    
+    // 执行脚本
+    std::string output = python::python_run("main.py");
+    
+    return 0;
+}
 ```
 
 ### 3. 脚本管理器
 
 ```cpp
 #include <communication/python/script_manager.hpp>
+#include <iostream>
 
-python::ScriptManager manager;
-manager.initialize("scripts");
-
-// 查找脚本
-auto paths = manager.find_script("main");
-for (const auto& path : paths) {
-    std::cout << "找到脚本: " << path << std::endl;
+int main() {
+    python::ScriptManager manager;
+    manager.initialize("scripts");
+    
+    // 查找脚本
+    auto paths = manager.find_script("main");
+    for (const auto& path : paths) {
+        std::cout << "找到脚本: " << path << std::endl;
+    }
+    
+    // 获取所有脚本
+    const auto& all_scripts = manager.get_all_scripts();
+    
+    return 0;
 }
-
-// 获取所有脚本
-const auto& all_scripts = manager.get_all_scripts();
 ```
 
 ### 4. 虚拟环境生命周期管理
@@ -98,43 +130,31 @@ const auto& all_scripts = manager.get_all_scripts();
 ```cpp
 #include <communication/python/venv.hpp>
 #include <communication/python/uv.hpp>
+#include <iostream>
 
-python::set_uv_path("uv");
-
-// 创建虚拟环境（指定 Python 版本）
-python::set_venv(".venv", "python3.11");
-
-// 检测虚拟环境
-if (python::venv_exist(".venv")) {
-    std::cout << "虚拟环境有效" << std::endl;
+int main() {
+    python::set_uv_path("uv");
+    
+    // 创建虚拟环境（指定 Python 版本）
+    python::set_venv(".venv", "python3.11");
+    
+    // 检测虚拟环境
+    if (python::venv_exist(".venv")) {
+        std::cout << "虚拟环境有效" << std::endl;
+    }
+    
+    // 获取虚拟环境中的 Python 路径
+    auto py_path = python::get_venv_python_path();
+    std::cout << "Python 路径: " << py_path << std::endl;
+    
+    // 删除虚拟环境
+    python::delete_venv();
+    
+    return 0;
 }
-
-// 获取虚拟环境中的 Python 路径
-auto py_path = python::get_venv_python_path();
-
-// 删除虚拟环境
-python::delete_venv();
 ```
 
-### 5. uv 包管理器操作
-
-```cpp
-#include <mylib/python/uv.hpp>
-
-python::set_uv_path("uv");
-
-// 创建虚拟环境
-python::uv("venv .venv --python 3.11");
-
-// 安装包
-python::uv("pip install numpy pandas");
-
-// 列出已安装包
-std::string list = python::uv("pip list");
-
-// 卸载包
-python::uv("pip uninstall numpy");
-```
+---
 
 ## 依赖关系
 
@@ -142,22 +162,10 @@ python::uv("pip uninstall numpy");
 
 | 依赖 | 说明 |
 |------|------|
-| Python | Python 解释器（需要 Python.h 头文件支持） |
-| uv | 极速 Python 包管理器（可选，用于虚拟环境和包管理） |
+| **Python** | Python 解释器 |
+| **uv** | 极速 Python 包管理器（可选，用于虚拟环境和包管理） |
 
-### 安装 uv
-
-**Windows:**
-```bash
-pip install uv
-```
-
-**Linux:**
-```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://astral.sh/uv/install.sh | sh
-```
-
-### 模块内部依赖
+### 内部依赖
 
 ```
 python.hpp ──────┬──> config.hpp
@@ -171,44 +179,7 @@ script_manager.hpp ─> config.hpp
 types.hpp ───────┘ (无外部依赖)
 ```
 
-## 类型定义
-
-模块在 `types.hpp` 中定义了以下类型：
-
-### 服务状态
-
-```cpp
-enum ServiceStatus {
-    STOPPED,      // 已停止
-    STARTING,     // 启动中
-    RUNNING,      // 运行中
-    STOPPING,     // 停止中
-    SERVICE_ERROR // 错误状态
-};
-```
-
-### 脚本状态
-
-```cpp
-enum ScriptStatus {
-    SCRIPT_STOPPED,  // 已停止
-    SCRIPT_STARTING, // 启动中
-    SCRIPT_RUNNING,  // 运行中
-    SCRIPT_STOPPING, // 停止中
-    SCRIPT_ERROR     // 错误状态
-};
-```
-
-### 资源使用情况
-
-```cpp
-struct ResourceUsage {
-    float cpu_usage;     // CPU 使用率（0-100）
-    float memory_usage;  // 内存使用率（0-100）
-    float disk_usage;    // 磁盘使用率（0-100）
-    float network_usage; // 网络使用率（0-100）
-};
-```
+---
 
 ## 注意事项
 

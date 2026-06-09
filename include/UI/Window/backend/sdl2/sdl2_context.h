@@ -432,7 +432,7 @@ namespace ui {
 
                 case SDL_WINDOWEVENT:
                     if (sdl_event.window.event == SDL_WINDOWEVENT_RESIZED) {
-                        ui_evt = ui_event::create_window_resize(
+                        ui_evt = ui_event::window_resize(
                             sdl_event.window.data1,
                             sdl_event.window.data2
                         );
@@ -443,7 +443,7 @@ namespace ui {
                     break;
 
                 case SDL_MOUSEBUTTONDOWN:
-                    ui_evt = ui_event::create_mouse_down(
+                    ui_evt = ui_event::mouse_down(
                         sdl_event.button.x,
                         sdl_event.button.y,
                         sdl_event.button.button
@@ -451,7 +451,7 @@ namespace ui {
                     break;
 
                 case SDL_MOUSEBUTTONUP:
-                    ui_evt = ui_event::create_mouse_up(
+                    ui_evt = ui_event::mouse_up(
                         sdl_event.button.x,
                         sdl_event.button.y,
                         sdl_event.button.button
@@ -459,7 +459,7 @@ namespace ui {
                     break;
 
                 case SDL_MOUSEMOTION:
-                    ui_evt = ui_event::create_mouse_move(
+                    ui_evt = ui_event::mouse_move(
                         sdl_event.motion.x,
                         sdl_event.motion.y
                     );
@@ -469,7 +469,7 @@ namespace ui {
                     {
                         int mx = 0, my = 0;
                         SDL_GetMouseState(&mx, &my);
-                        ui_evt = ui_event::create_mouse_wheel(
+                        ui_evt = ui_event::mouse_wheel(
                             mx, my,
                             sdl_event.wheel.x,
                             sdl_event.wheel.y
@@ -480,23 +480,29 @@ namespace ui {
                 case SDL_KEYDOWN:
                     {
                         ui_key_code key = convert_sdl_keycode(sdl_event.key.keysym.sym);
-                        ui_evt = ui_event::create_key_down(key, sdl_event.key.repeat != 0);
-                        ui_evt.key.scan_code = sdl_event.key.keysym.scancode;
-                        ui_evt.key.modifiers = convert_sdl_modifiers(sdl_event.key.keysym.mod);
+                        ui_evt = ui_event::key_down(key, sdl_event.key.repeat != 0);
+                        auto* kd = ui_evt.key();
+                        if (kd) {
+                            kd->scan_code = sdl_event.key.keysym.scancode;
+                            kd->modifiers = convert_sdl_modifiers(sdl_event.key.keysym.mod);
+                        }
                     }
                     break;
 
                 case SDL_KEYUP:
                     {
                         ui_key_code key = convert_sdl_keycode(sdl_event.key.keysym.sym);
-                        ui_evt = ui_event::create_key_up(key);
-                        ui_evt.key.scan_code = sdl_event.key.keysym.scancode;
-                        ui_evt.key.modifiers = convert_sdl_modifiers(sdl_event.key.keysym.mod);
+                        ui_evt = ui_event::key_up(key);
+                        auto* ku = ui_evt.key();
+                        if (ku) {
+                            ku->scan_code = sdl_event.key.keysym.scancode;
+                            ku->modifiers = convert_sdl_modifiers(sdl_event.key.keysym.mod);
+                        }
                     }
                     break;
 
                 case SDL_TEXTINPUT:
-                    ui_evt = ui_event::create_text_input(sdl_event.text.text);
+                    ui_evt = ui_event::text_input(sdl_event.text.text);
                     break;
 
                 default:

@@ -4,7 +4,7 @@ WindowUI 是一个跨平台的窗口 UI 框架，提供抽象的 UI 渲染接口
 
 ## 模块概述
 
-WindowUI 模块采用分层架构设计，核心层与具体后端实现解耦，通过工厂模式和注册机制实现后端的灵活切换。模块版本：`2.0.0`。
+WindowUI 模块采用分层架构设计，核心层与具体后端实现解耦，通过工厂模式和注册机制实现后端的灵活切换。模块版本：`2.3.0`。
 
 ### 设计理念
 
@@ -12,6 +12,28 @@ WindowUI 模块采用分层架构设计，核心层与具体后端实现解耦�
 - **工厂注册**：通过 `ui_backend_registry` 实现后端的动态注册与创建
 - **事件驱动**：统一的 `ui_event` 事件系统，支持鼠标、键盘、窗口等事件
 - **控件复用**：基于 `control_base` 的控件继承体系，易于扩展
+- **样式系统**：CSS-like 样式系统，支持样式继承和组合
+- **字体管理**：统一的字体管理器，支持多种字体格式
+
+### 更新记录
+
+- **v2.3.0 (2026-06-04)**：新增 `text_editor` 控件
+  - VSCode Dark+ 主题配色方案
+  - C++ 语法高亮（关键字、字符串、注释、数字、预处理器指令）
+  - 行号显示与光标定位
+  - 滚动支持与多行文本处理
+- **v2.2.0 (2026-06-04)**：完成阶段二 控件重构
+  - 引入 `button_style` / `label_style` 样式结构体，统一颜色/字体/边框属性
+  - 移除 `control_base` 中类型不安全的 `set_data`/`get_data` 键值存储
+  - 按钮内边距支持 `layout_margin` 类型，替代 4 参数 `set_padding`
+  - 简化 `control::model` 为纯代理，移除冗余 `position_`/`dimensions_`/`state_` 字段
+  - 完善控件工厂注册，新增 `popup_menu`/`toolbar`/`context_menu`/`split_panel`/`status_bar` 类型
+- **v2.1.0 (2026-06-04)**：完成阶段一 API 简化
+  - 移除冗余工厂 `ui_context_factory` / `ui_device_factory`，统一到 `ui_backend_registry`
+  - 移除 `set_clip_rect` / `reset_clip_rect`，统一为 `push_scissor` / `pop_scissor`
+  - 移除 `label::set_align(int)`，统一使用 `set_text_align(text_align_mode)`
+  - 修正文件名 `scence.h` → `scene.h`
+  - 合并 `draw_image` / `draw_image_rotated` 为带 `angle` 参数的统一接口
 
 ## 目录结构
 
@@ -44,6 +66,7 @@ Window/
 │   └── model/                  # 控件实现
 │       ├── button.h            # 按钮
 │       ├── label.h             # 标签
+│       ├── text_editor.h       # VSCode风格文本编辑器
 │       ├── panel.h             # 面板/分割面板
 │       ├── popup.h             # 弹出窗口
 │       ├── toolbar.h           # 工具栏
@@ -63,89 +86,227 @@ Window/
 │   ├── geometry.h              # 几何计算
 │   └── event_converter.h       # 事件转换器
 ├── control.h                   # 控件入口
-└── scence.h                    # 场景管理
+└── scene.h                     # 场景管理
 ```
 
 ## 核心组件
+
+### ui_core.h - 核心入口
+
+WindowUI 核心层统一入口，包含所有核心接口和类型定义。
+
+```cpp
+namespace ui {
+    // 版本信息
+    static constexpr int version_major = 2;
+    static constexpr int version_minor = 3;
+    static constexpr int version_patch = 0;
+    
+    // 版本字符串
+    std::string get_version_string();  // "2.3.0"
+}
+```
+
+### ui_types.h - 类型定义
+
+定义 UI 系统的基础类型和枚举。
+
+**枚举类型：**
+
+| 枚举 | 说明 |
+|------|------|
+| `ui_backend_type` | 后端类型（sdl2, opengl, vulkan, webui） |
+| `primitive_type` | 渲染原语类型（rect, text, texture, line, circle） |
+| `blend_mode` | 混合模式（none, alpha, additive, multiply） |
+| `text_align` | 文本对齐（left, center, right, justify） |
+| `layout_direction` | 布局方向（horizontal, vertical, grid） |
+| `texture_format` | 纹理格式（rgba8, rgb8, rgba16f, rgba32f, r8） |
+| `ui_scale_mode` | 图片缩放模式（stretch, fit, fill, center） |
+| `control_type` | 控件类型（button, label, text_input, panel 等） |
+| `control_state` | 控件状态（normal, hovered, pressed, focused, disabled） |
+
+**基础结构：**
+
+```cpp
+struct point { int x, y; };
+struct size { int width, height; };
+struct rect { int x, y, width, height; };
+struct color { uint8_t r, g, b, a; };
+
+// 颜色工厂方法
+color::from_hex(0xFF0000);      // 从十六进制创建
+color::from_rgb(255, 0, 0);     // 从 RGB 创建
+color::from_rgba(255, 0, 0, 128); // 从 RGBA 创建
+color::from_float(1.0f, 0.0f, 0.0f); // 从浮点创建
+color::white(), color::black(); // 预定义颜色
+color.transparent();            // 透明色
+color.lighter(0.3f);            // 变亮
+color.darker(0.3f);             // 变暗
+```
+
+**UI 配置结构：**
+
+```cpp
+struct ui_config {
+    std::string title = "WindowUI Application";
+    int width = 800;
+    int height = 600;
+    bool resizable = true;
+    bool vsync = true;
+    bool high_dpi = true;
+    int target_fps = 60;
+    color clear_color = color::from_hex(0x1E1E1E);
+};
+```
 
 ### ui_context - UI 上下文
 
 UI 上下文是 WindowUI 的核心管理类，负责窗口生命周期、帧控制和事件处理。
 
-```cpp
-namespace ui {
-    class ui_context {
-        // 初始化与关闭
-        virtual bool initialize(const ui_config& config) = 0;
-        virtual bool initialize_from_native(void* window_handle, void* context_handle = nullptr) = 0;
-        virtual void shutdown() = 0;
+**核心方法：**
 
-        // 帧控制
-        virtual void begin_frame() = 0;
-        virtual void end_frame() = 0;
-        virtual void present() = 0;
-
-        // 窗口信息
-        virtual int get_width() const = 0;
-        virtual int get_height() const = 0;
-        virtual float get_scale_factor() const = 0;
-
-        // 事件处理
-        virtual void process_events() = 0;
-        virtual void add_event_listener(ui_event_type type, ui_event_handler handler) = 0;
-    };
-}
-```
+| 方法 | 说明 |
+|------|------|
+| `initialize(config)` | 初始化上下文（创建新窗口） |
+| `initialize_from_native(window, context)` | 从原生窗口句柄初始化 |
+| `shutdown()` | 关闭上下文 |
+| `begin_frame()` | 开始新帧 |
+| `end_frame()` | 结束当前帧 |
+| `present()` | 呈现到屏幕 |
+| `process_events()` | 处理事件 |
+| `get_device()` | 获取设备 |
+| `get_renderer()` | 获取渲染器 |
+| `get_width()`, `get_height()` | 获取窗口尺寸 |
+| `get_scale_factor()` | 获取缩放因子 |
+| `should_close()` | 检查是否应该关闭 |
+| `add_event_listener(type, handler)` | 添加事件监听器 |
+| `get_frame_time()`, `get_fps()` | 获取帧时间和 FPS |
 
 ### ui_renderer - 渲染器接口
 
 渲染器提供统一的绘制 API，支持矩形、文本、纹理、线条等基本图元。
 
-```cpp
-namespace ui {
-    class ui_renderer {
-        // 基础绘制
-        virtual void draw_rect(const rect& r, const color& fill, const color& border, int border_width) = 0;
-        virtual void draw_text(const std::string& text, const point& p, ui_font* font, const color& c) = 0;
-        virtual void draw_texture(ui_texture* tex, const rect& dest, const rect* src, const color& tint) = 0;
-        virtual void draw_image(ui_texture* tex, const rect& dest, ui_scale_mode mode, const color& tint) = 0;
-        virtual void draw_line(const point& p1, const point& p2, const color& c, int width) = 0;
-        virtual void draw_circle(const point& center, int radius, const color& fill, const color& border) = 0;
+**基础绘制：**
 
-        // 批处理优化
-        virtual void begin_batch() = 0;
-        virtual void end_batch() = 0;
-        virtual void flush() = 0;
-    };
-}
+```cpp
+// 绘制矩形
+renderer->draw_rect(rect, fill_color, border_color, border_width);
+
+// 绘制文本
+renderer->draw_text(text, position, font, color);
+
+// 绘制纹理（低层 API）
+renderer->draw_texture(texture, dest_rect, src_rect, tint_color);
+
+// 绘制图片（高层 API，支持缩放和旋转）
+renderer->draw_image(texture, dest_rect, scale_mode, angle, tint_color);
+
+// 绘制线条
+renderer->draw_line(point1, point2, color, width);
+
+// 绘制圆形
+renderer->draw_circle(center, radius, fill_color, border_color);
+
+// 绘制路径
+renderer->draw_path(points, color, width);
+```
+
+**批处理优化：**
+
+```cpp
+renderer->begin_batch();  // 开始批处理
+// ... 多次绘制调用 ...
+renderer->end_batch();    // 结束批处理
+renderer->flush();        // 刷新渲染命令
+```
+
+**裁剪区域：**
+
+```cpp
+renderer->push_scissor(rect);  // 推入裁剪区域
+// ... 绘制（会被裁剪） ...
+renderer->pop_scissor();       // 弹出裁剪区域
+```
+
+**性能统计：**
+
+```cpp
+size_t draw_calls = renderer->get_draw_call_count();
+size_t vertices = renderer->get_vertex_count();
+renderer->reset_stats();
 ```
 
 ### ui_event - 事件系统
 
 统一的事件结构，支持鼠标、键盘、窗口等多种事件类型。
 
+**事件类型：**
+
 ```cpp
-namespace ui {
-    enum class ui_event_type {
-        mouse_button_down, mouse_button_up, mouse_motion, mouse_wheel,
-        key_down, key_up, text_input,
-        window_resize, window_close,
-        focus_gain, focus_loss
-    };
+enum class ui_event_type {
+    mouse_button_down, mouse_button_up, mouse_motion, mouse_wheel,
+    mouse_enter, mouse_leave,
+    key_down, key_up, text_input,
+    focus_gain, focus_loss,
+    window_resize, window_close,
+    custom
+};
+```
 
-    struct ui_event {
-        ui_event_type type;
-        ui_mouse_data mouse;
-        ui_key_data key;
-        ui_text_input_data text_input;
-        ui_window_data window;
+**事件工厂方法：**
 
-        // 工厂方法
-        static ui_event create_mouse_down(int x, int y, int button);
-        static ui_event create_key_down(ui_key_code key, bool repeat = false);
-        static ui_event create_window_resize(int width, int height);
-    };
+```cpp
+// 鼠标事件
+ui_event::mouse_down(x, y, button);
+ui_event::mouse_up(x, y, button);
+ui_event::mouse_move(x, y);
+ui_event::mouse_wheel(x, y, wheel_x, wheel_y);
+
+// 键盘事件
+ui_event::key_down(key_code, repeat);
+ui_event::key_up(key_code);
+ui_event::text_input(text);
+
+// 窗口事件
+ui_event::window_resize(width, height);
+ui_event::window_close();
+ui_event::focus_gain();
+ui_event::focus_loss();
+```
+
+**事件数据访问（类型安全）：**
+
+```cpp
+// 使用 variant 存储事件数据
+ui_event e = ui_event::mouse_down(100, 200, 1);
+
+// 类型安全访问器
+const ui_mouse_data* m = e.mouse();
+if (m) {
+    int x = m->x;
+    int y = m->y;
+    int button = m->button;
 }
+
+const ui_key_data* k = e.key();
+if (k) {
+    int key_code = k->key_code;
+    bool repeat = k->repeat;
+}
+```
+
+**事件处理器：**
+
+```cpp
+using ui_event_handler = std::function<bool(const ui_event&)>;
+
+// 添加事件监听器
+context->add_event_listener(ui_event_type::mouse_button_down,
+    [](const ui_event& e) {
+        auto* m = e.mouse();
+        printf("鼠标点击: (%d, %d)\n", m->x, m->y);
+        return true;  // 事件已消费
+    });
 ```
 
 ## 支持的后端
@@ -191,20 +352,38 @@ ui_backend_registry::instance().register_backend(
 namespace ui::control {
     class control_base {
     public:
+        // 类型信息
         virtual control_type get_type() const = 0;
-        virtual void render(ui_renderer* renderer) = 0;
-        virtual bool handle_event(ui_event& e);
-
-        // 位置与尺寸
+        
+        // 文本属性
+        virtual void set_text(const std::string& text);
+        virtual const std::string& get_text() const;
+        
+        // 位置和尺寸
+        virtual void set_position(int x, int y);
+        virtual void set_size(int w, int h);
         virtual void set_bounds(const rect& r);
         virtual rect get_bounds() const;
-
-        // 状态管理
+        
+        // 渲染（核心方法）
+        virtual void render(ui_renderer* renderer) = 0;
+        
+        // 事件处理
+        virtual bool handle_event(ui_event& e);
+        virtual bool on_mouse_down(ui_event& e);
+        virtual bool on_mouse_up(ui_event& e);
+        virtual bool on_mouse_move(ui_event& e);
+        virtual bool on_key_down(ui_event& e);
+        
+        // 碰撞检测
+        virtual bool hit_test(int x, int y) const;
+        
+        // 可见性和启用状态
         virtual void set_visible(bool visible);
         virtual void set_enabled(bool enabled);
         virtual control_state get_state() const;
-
-        // 样式
+        
+        // 样式应用
         virtual void apply_style(const color& bg, const color& text, const color& border);
     };
 }
@@ -214,8 +393,9 @@ namespace ui::control {
 
 | 控件 | 文件 | 说明 |
 |------|------|------|
-| `button` | button.h | 按钮控件，支持点击回调、状态样式 |
-| `label` | label.h | 文本标签 |
+| `button` | button.h | 按钮控件，支持点击回调、状态样式、内边距 |
+| `label` | label.h | 文本标签，支持对齐、阴影、换行 |
+| `text_editor` | text_editor.h | VSCode 风格文本编辑器，Dark+ 主题，C++ 语法高亮 |
 | `panel` | panel.h | 面板容器，支持标题栏 |
 | `split_panel` | panel.h | 分割面板，支持拖拽调整 |
 | `scroll_list` | scroll_list.h | 滚动列表 |
@@ -223,6 +403,107 @@ namespace ui::control {
 | `popup` | popup.h | 弹出窗口 |
 | `context_menu` | context_menu.h | 右键菜单 |
 | `i18n_label` | i18n_label.h | 国际化标签 |
+| `text_display` | text_display.h | 文本显示控件（打字机效果） |
+| `layout` | layout.h | 布局管理 |
+
+### 样式系统
+
+WindowUI 使用 CSS-like 样式系统，支持样式继承和组合。
+
+**基础样式结构：**
+
+```cpp
+struct style {
+    // 颜色
+    color bg_color = color::transparent();
+    color text_color = color::white();
+    color border_color = color::transparent();
+    
+    // 边框
+    int border_width = 0;
+    int border_radius = 0;
+    
+    // 字体
+    std::string font_family = "default";
+    int font_size = 16;
+    
+    // 内边距
+    layout_margin padding;
+    
+    // 获取有效字体（从 font_manager 查询）
+    ui_font* get_effective_font() const;
+};
+```
+
+**按钮样式：**
+
+```cpp
+struct button_style : public style {
+    color normal_bg = color::from_hex(0x404040);
+    color hover_bg = color::from_hex(0x606060);
+    color press_bg = color::from_hex(0x303030);
+};
+
+// 使用示例
+button btn;
+button_style style;
+style.normal_bg = color::from_hex(0x2196F3);
+style.hover_bg = color::from_hex(0x1976D2);
+style.press_bg = color::from_hex(0x0D47A1);
+style.text_color = color::white();
+style.border_radius = 4;
+btn.set_style(style);
+```
+
+**标签样式：**
+
+```cpp
+struct label_style : public style {
+    color shadow_color = color::transparent();
+    bool font_bold = false;
+    bool font_italic = false;
+    bool font_underline = false;
+    text_align_mode text_align = text_align_mode::left;
+    bool word_wrap = false;
+    bool text_ellipsis = false;
+    int shadow_offset_x = 0;
+    int shadow_offset_y = 0;
+};
+
+// 使用示例
+label lbl;
+label_style style;
+style.text_color = color::from_hex(0xFF5722);
+style.font_size = 24;
+style.font_bold = true;
+style.text_align = text_align_mode::center;
+lbl.set_style(style);
+```
+
+### 字体管理器
+
+统一的字体管理器，支持多种字体格式。
+
+```cpp
+namespace ui {
+    class font_manager {
+    public:
+        static font_manager& instance();
+        
+        // 注册字体
+        void register_font(const std::string& family, int size, ui_font* font);
+        
+        // 查询字体
+        ui_font* get_font(const std::string& family, int size);
+        
+        // 加载字体文件
+        ui_font* load_font(const std::string& path, int size);
+        
+        // 设置默认字体
+        void set_default_font(const std::string& family);
+    };
+}
+```
 
 ## 使用示例
 
@@ -419,8 +700,8 @@ public:
 
 ## 版本信息
 
-- **版本**: 2.0.0
-- **更新日期**: 2025-05
+- **版本**: 2.3.0
+- **更新日期**: 2026-06
 
 ## 注意事项
 
@@ -428,3 +709,5 @@ public:
 2. 控件渲染需在 `begin_frame()` 和 `end_frame()` 之间调用
 3. 事件处理返回 `true` 表示事件已消费，阻止继续传播
 4. 后端选择应在编译时通过宏定义控制（如 `UI_BACKEND_SDL2`）
+5. 样式系统支持继承，子样式会继承父样式的所有属性
+6. 字体管理器是单例，建议在应用启动时初始化

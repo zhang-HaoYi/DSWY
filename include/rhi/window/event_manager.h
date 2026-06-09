@@ -28,6 +28,8 @@ namespace win {
         };
 
         std::unordered_map<event_type, std::vector<listener_info>> m_listeners;
+        // 每个事件类型的监听器是否需要重新排序（添加/移除后置脏标记）
+        std::unordered_map<event_type, bool> m_listeners_dirty;
         std::vector<std::shared_ptr<event_listener>> m_event_objects;
 
         bool m_enabled = true;
@@ -65,10 +67,16 @@ namespace win {
             auto it = m_listeners.find(event.get_type());
             if (it != m_listeners.end()) {
                 std::vector<listener_info>& listeners = it->second;
-                std::sort(listeners.begin(), listeners.end(),
-                          [](const listener_info& a, const listener_info& b) {
-                              return a.priority > b.priority;
-                          });
+
+                // 仅在监听器列表发生变化时排序（延迟排序优化）
+                bool& dirty = m_listeners_dirty[event.get_type()];
+                if (dirty) {
+                    std::sort(listeners.begin(), listeners.end(),
+                              [](const listener_info& a, const listener_info& b) {
+                                  return a.priority > b.priority;
+                              });
+                    dirty = false;
+                }
 
                 for (auto& listener : listeners) {
                     if (listener.callback(event)) {
@@ -91,6 +99,7 @@ namespace win {
         listener_id add_listener(event_type type, event_callback callback, int priority = 0) {
             listener_id id = m_next_listener_id++;
             m_listeners[type].push_back({ callback, priority, id });
+            m_listeners_dirty[type] = true; // 标记需要重新排序
             return id;
         }
 
@@ -102,6 +111,7 @@ namespace win {
                     });
                 if (it != listeners.end()) {
                     listeners.erase(it, listeners.end());
+                    m_listeners_dirty[type] = true; // 标记需要重新排序
                     return true;
                 }
             }

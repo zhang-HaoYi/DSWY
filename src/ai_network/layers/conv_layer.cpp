@@ -1,5 +1,9 @@
 // conv_layer.cpp - 卷积层实现
 // 分离自 conv_layer.h（header-only → 独立编译单元）
+//
+// GPU后端条件编译说明：
+// MYLIB_GPU_BACKEND_AVAILABLE 宏由 CMake 传递（检测 GLEW + OpenGL）
+// 与 ai_network_gpu 模块的编译条件保持一致
 
 #include "AI/network/layers/conv_layer.h"
 #include <random>
@@ -76,11 +80,16 @@ void conv2d_layer::forward(const std::vector<float>& batch_input, int batch_size
         return;
     }
 
+#ifdef MYLIB_GPU_BACKEND_AVAILABLE
     if (backend == gpu::compute_backend::GPU) {
         forward_gpu(batch_input, batch_size);
     } else {
         forward_cpu(batch_input, batch_size);
     }
+#else
+    // 无GPU后端时总是使用CPU
+    forward_cpu(batch_input, batch_size);
+#endif
 }
 
 void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_size) {
@@ -128,6 +137,7 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
     }
 }
 
+#ifdef MYLIB_GPU_BACKEND_AVAILABLE
 void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_size) {
     input = batch_input;
     output.resize(batch_size * out_channels * output_height * output_width);
@@ -167,6 +177,12 @@ void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_
                  output.begin() + b * out_channels * output_height * output_width);
     }
 }
+#else
+// 无GPU后端时的占位实现
+void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_size) {
+    forward_cpu(batch_input, batch_size);
+}
+#endif
 
 void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size) {
     std::fill(dw.begin(), dw.end(), 0.0f);

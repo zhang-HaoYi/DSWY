@@ -156,6 +156,23 @@ namespace modules {
 }
 }
 
+// ==================== Audio 模块 ====================
+
+// Audio 模块 - 音频系统，依赖 message, rhi
+// 支持与 SDL2 和 GLFW 窗口框架兼容
+namespace mylib {
+namespace modules {
+    inline void register_audio_module() {
+        module_meta meta;
+        meta.name = "audio";
+        meta.version = "1.0.0";
+        meta.priority = 550;
+        meta.deps = {"message", "rhi"};
+        module_loader::instance().register_module(meta);
+    }
+}
+}
+
 // ==================== UI 模块 ====================
 
 // UI 模块 - 用户界面，依赖 message, config, rhi
@@ -285,6 +302,9 @@ inline void register_all_modules() {
     
     // RHI 模块
     register_rhi_module();
+    
+    // Audio 模块
+    register_audio_module();
     
     // UI 模块
     register_ui_module();

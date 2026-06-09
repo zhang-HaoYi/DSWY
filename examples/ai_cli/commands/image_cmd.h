@@ -186,7 +186,7 @@ inline int run_image_upscale(const image_args& args) {
     // 初始化 GPU（如果启用了 GPU 后端）
     if (args.gpu_backend != "cpu") {
         CV::gpu::gpu_backend_type preferred = CV::gpu::gpu_backend_type::none;
-        if (args.gpu_backend == "dx12") preferred = CV::gpu::gpu_backend_type::dx12;
+        if (args.gpu_backend == "dx12") preferred = CV::gpu::gpu_backend_type::directx12;
         else if (args.gpu_backend == "opengl") preferred = CV::gpu::gpu_backend_type::opengl;
 
         if (CV::gpu::initialize(preferred)) {

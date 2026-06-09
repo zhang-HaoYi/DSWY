@@ -3,6 +3,7 @@
 #include "../base.h"
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
+#include "../../core/font_manager.h"
 #include <string>
 
 namespace ui {
@@ -10,6 +11,12 @@ namespace control {
 
 class panel : public control_base {
 public:
+    static constexpr control_type get_static_type() {
+        return control_type::panel;
+    }
+    
+    static control_base* create() { return new panel(); }
+
     panel() {
         bounds_ = rect(0, 0, 200, 300);
     }
@@ -46,16 +53,20 @@ public:
         if (show_header_ && !title_.empty()) {
             rect header_rect(bounds_.x, bounds_.y, bounds_.width, header_height_);
             renderer->draw_rect(header_rect, header_color_, color::transparent(), 0);
-            renderer->draw_text(title_, point(bounds_.x + 10, bounds_.y + 6), font_, color(200, 200, 210));
+            renderer->draw_text(title_, point(bounds_.x + 10, bounds_.y + 6), font_manager::instance().get_default_font(), color(200, 200, 210));
         }
     }
 
     bool handle_event(ui_event& e) override {
         if (!enabled_ || !visible_) return false;
-        return bounds_.contains(e.mouse.x, e.mouse.y);
+        auto* m = e.mouse();
+        return m && bounds_.contains(m->x, m->y);
     }
 
-    void set_font(ui_font* font) { font_ = font; }
+    void set_font(ui_font* font) {
+        if (font) font_manager::instance().register_font("default", 16, font);
+    }
+    ui_font* get_font() const { return font_manager::instance().get_default_font(); }
 
 private:
     std::string title_;
@@ -64,7 +75,6 @@ private:
     color bg_color_ = color(38, 40, 46);
     color border_color_ = color(55, 58, 65);
     color header_color_ = color(45, 48, 55);
-    ui_font* font_ = nullptr;
 };
 
 class split_panel : public control_base {
@@ -74,12 +84,18 @@ public:
         vertical
     };
 
+    static constexpr control_type get_static_type() {
+        return control_type::split_panel;
+    }
+    
+    static control_base* create() { return new split_panel(); }
+
     split_panel() {
         bounds_ = rect(0, 0, 400, 300);
     }
 
     control_type get_type() const override {
-        return control_type::panel;
+        return control_type::split_panel;
     }
 
     void set_orientation(orientation o) { orientation_ = o; }
@@ -128,11 +144,14 @@ public:
     bool handle_event(ui_event& e) override {
         if (!enabled_ || !visible_) return false;
 
+        auto* m = e.mouse();
+        if (!m) return false;
+
         if (e.type == ui_event_type::mouse_button_down) {
             rect splitter_rect = get_splitter_rect();
-            if (splitter_rect.contains(e.mouse.x, e.mouse.y)) {
+            if (splitter_rect.contains(m->x, m->y)) {
                 is_dragging_ = true;
-                drag_start_pos_ = orientation_ == orientation::horizontal ? e.mouse.x : e.mouse.y;
+                drag_start_pos_ = orientation_ == orientation::horizontal ? m->x : m->y;
                 drag_start_split_ = split_position_;
                 return true;
             }
@@ -143,13 +162,13 @@ public:
         }
 
         if (e.type == ui_event_type::mouse_motion && is_dragging_) {
-            int current_pos = orientation_ == orientation::horizontal ? e.mouse.x : e.mouse.y;
+            int current_pos = orientation_ == orientation::horizontal ? m->x : m->y;
             int delta = current_pos - drag_start_pos_;
             split_position_ = std::clamp(drag_start_split_ + delta, min_split_, max_split_);
             return true;
         }
 
-        return bounds_.contains(e.mouse.x, e.mouse.y);
+        return bounds_.contains(m->x, m->y);
     }
 
 private:

@@ -7,6 +7,8 @@
 #include "../../../rhi/sdl2/window.h"
 #include "../../../rhi/sdl2/event.h"
 #include <SDL2/SDL.h>
+#include <SDL2/SDL_image.h>
+#include <SDL2/SDL_ttf.h>
 #include <memory>
 #include <functional>
 
@@ -55,6 +57,14 @@ namespace ui {
                 m_owns_renderer = false;
             }
 
+            // 初始化 SDL_image 和 SDL_ttf
+            if (IMG_Init(IMG_INIT_PNG | IMG_INIT_JPG) == 0) {
+                // SDL_image 初始化失败，但继续运行
+            }
+            if (TTF_Init() != 0) {
+                // SDL_ttf 初始化失败，但继续运行
+            }
+
             m_ui_context = std::make_unique<sdl2_context>();
 
             if (!m_ui_context->initialize_from_native(sdl_window, m_sdl_renderer)) {
@@ -77,12 +87,18 @@ namespace ui {
                 return;
             }
 
+            // 1. 先销毁UI上下文（释放所有UI资源）
             m_ui_context.reset();
 
+            // 2. 销毁渲染器
             if (m_owns_renderer && m_sdl_renderer) {
                 SDL_DestroyRenderer(m_sdl_renderer);
                 m_sdl_renderer = nullptr;
             }
+
+            // 注意：不在这里调用 TTF_Quit 和 IMG_Quit
+            // 因为SDL2窗口可能还需要它们
+            // 由 sdl2::window 的析构函数负责清理
 
             m_initialized = false;
         }
@@ -148,12 +164,12 @@ namespace ui {
 
             dispatcher->on_window_resize([this](win::window_resize_event& event) {
                 this->on_resize(event.get_width(), event.get_height());
-                ui_event ui_evt = ui_event::create_window_resize(event.get_width(), event.get_height());
+                ui_event ui_evt = ui_event::window_resize(event.get_width(), event.get_height());
                 this->notify_event(ui_evt);
             });
 
             dispatcher->on_mouse_motion([this](win::mouse_motion_event& event) {
-                ui_event ui_evt = ui_event::create_mouse_move(
+                ui_event ui_evt = ui_event::mouse_move(
                     static_cast<int>(event.get_x()),
                     static_cast<int>(event.get_y())
                 );
@@ -162,7 +178,7 @@ namespace ui {
 
             dispatcher->on_mouse_button_down([this](win::mouse_button_down_event& event) {
                 ui_mouse_button btn = convert_mouse_button(event.get_button());
-                ui_event ui_evt = ui_event::create_mouse_down(
+                ui_event ui_evt = ui_event::mouse_down(
                     static_cast<int>(event.get_x()),
                     static_cast<int>(event.get_y()),
                     static_cast<int>(btn)
@@ -172,7 +188,7 @@ namespace ui {
 
             dispatcher->on_mouse_button_up([this](win::mouse_button_up_event& event) {
                 ui_mouse_button btn = convert_mouse_button(event.get_button());
-                ui_event ui_evt = ui_event::create_mouse_up(
+                ui_event ui_evt = ui_event::mouse_up(
                     static_cast<int>(event.get_x()),
                     static_cast<int>(event.get_y()),
                     static_cast<int>(btn)
@@ -181,7 +197,7 @@ namespace ui {
             });
 
             dispatcher->on_mouse_wheel([this](win::mouse_wheel_event& event) {
-                ui_event ui_evt = ui_event::create_mouse_wheel(
+                ui_event ui_evt = ui_event::mouse_wheel(
                     0, 0,
                     static_cast<int>(event.get_wheel_x()),
                     static_cast<int>(event.get_wheel_y())
@@ -191,23 +207,23 @@ namespace ui {
 
             dispatcher->on_key_down([this](win::key_down_event& event) {
                 ui_key_code key = convert_key_code(event.get_keycode());
-                ui_event ui_evt = ui_event::create_key_down(key, event.is_repeat());
+                ui_event ui_evt = ui_event::key_down(key, event.is_repeat());
                 this->notify_event(ui_evt);
             });
 
             dispatcher->on_key_up([this](win::key_up_event& event) {
                 ui_key_code key = convert_key_code(event.get_keycode());
-                ui_event ui_evt = ui_event::create_key_up(key);
+                ui_event ui_evt = ui_event::key_up(key);
                 this->notify_event(ui_evt);
             });
 
             dispatcher->on_text_input([this](win::text_input_event& event) {
-                ui_event ui_evt = ui_event::create_text_input(event.get_text());
+                ui_event ui_evt = ui_event::text_input(event.get_text());
                 this->notify_event(ui_evt);
             });
 
             dispatcher->on_window_close([this]([[maybe_unused]] win::window_close_event& event) {
-                ui_event ui_evt = ui_event::create_window_close();
+                ui_event ui_evt = ui_event::window_close();
                 this->notify_event(ui_evt);
             });
         }

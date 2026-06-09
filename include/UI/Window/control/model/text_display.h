@@ -4,6 +4,7 @@
 // 提供逐字显示、暂停/恢复、跳过等功能
 
 #include "../base.h"
+#include "../../core/font_manager.h"
 #include <functional>
 #include <memory>
 #include <algorithm>
@@ -52,9 +53,11 @@ public:
         m_started = false;
     }
     
-    // 设置字体
-    void set_font(ui_font* font) { m_font = font; }
-    ui_font* get_font() const { return m_font; }
+    // 设置字体（S11: 通过 font_manager 管理）
+    void set_font(ui_font* font) {
+        if (font) font_manager::instance().register_font(m_style.font_family, m_style.font_size, font);
+    }
+    ui_font* get_font() const { return font_manager::instance().get_default_font(m_style.font_size); }
     
     // 设置样式
     void set_style(const text_style& style) { m_style = style; }
@@ -169,12 +172,12 @@ public:
                 text_x + m_style.shadow_offset.x,
                 text_y + m_style.shadow_offset.y
             );
-            renderer->draw_text(m_displayed_text, shadow_pos, m_font, m_style.shadow_color);
+            renderer->draw_text(m_displayed_text, shadow_pos, font_manager::instance().get_default_font(m_style.font_size), m_style.shadow_color);
         }
 
         // 绘制文本
         point text_pos(text_x, text_y);
-        renderer->draw_text(m_displayed_text, text_pos, m_font, m_style.text_color);
+        renderer->draw_text(m_displayed_text, text_pos, font_manager::instance().get_default_font(m_style.font_size), m_style.text_color);
     }
 
     // 状态查询
@@ -209,7 +212,7 @@ private:
     std::string m_full_text;
     std::string m_displayed_text;
     text_style m_style;
-    ui_font* m_font = nullptr;
+};
 
     float m_speed = 30.0f;
     float m_elapsed = 0.0f;

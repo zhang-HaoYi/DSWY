@@ -8,6 +8,7 @@ DirectX 12 RHI（Render Hardware Interface）模块是 My_lib 渲染抽象层的
 
 - 主版本：1.0.0
 - 目标平台：Windows（仅限 `_WIN32`）
+- 最后更新：2026-06-08
 
 ### 支持的功能特性
 

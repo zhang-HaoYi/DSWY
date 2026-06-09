@@ -7,8 +7,12 @@
 #include "gl_utils.h"
 #include "../../message/print.hpp"
 
+// GLFW支持条件编译
 #ifdef USE_GLFW
 #include <GLFW/glfw3.h>
+#else
+// 无GLFW时的前向声明
+struct GLFWwindow;
 #endif
 
 #include <memory>
@@ -37,6 +41,7 @@ namespace opengl {
                 return true;
             }
 
+#ifdef USE_GLFW
             print(MES::_inf, "<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...");
 
             // 初始化GLFW
@@ -65,6 +70,10 @@ namespace opengl {
             m_owns_window = true;
 
             return finish_initialization();
+#else
+            print(MES::_err, "<OpenGL_Context> GLFW未启用，无法初始化无窗口模式");
+            return false;
+#endif
         }
 
         // 使用已有窗口初始化上下文
@@ -81,11 +90,13 @@ namespace opengl {
 
             print(MES::_inf, "<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...");
 
+#ifdef USE_GLFW
             // 确保GLFW已初始化（不额外输出日志，避免重复）
             if (!glfwInit()) {
                 print(MES::_err, "<OpenGL_Context> GLFW初始化失败");
                 return false;
             }
+#endif
 
             // 使用外部窗口的上下文
             m_attachment = attachment;
@@ -108,12 +119,14 @@ namespace opengl {
 
             print(MES::_inf, "<OpenGL_Context> 关闭OpenGL上下文...");
 
+#ifdef USE_GLFW
             // 如果拥有窗口，销毁它
             if (m_owns_window && m_window) {
                 glfwDestroyWindow(m_window);
                 m_window = nullptr;
                 glfwTerminate();
             }
+#endif
 
             m_attachment = window_attachment();
             m_initialized = false;
@@ -125,10 +138,12 @@ namespace opengl {
             if (m_attachment.is_valid()) {
                 return m_attachment.make_current();
             }
+#ifdef USE_GLFW
             if (m_window) {
                 glfwMakeContextCurrent(m_window);
                 return true;
             }
+#endif
             return false;
         }
 
@@ -137,7 +152,9 @@ namespace opengl {
             if (m_attachment.is_valid()) {
                 return m_attachment.done_current();
             }
+#ifdef USE_GLFW
             glfwMakeContextCurrent(nullptr);
+#endif
             return true;
         }
 
@@ -167,9 +184,12 @@ namespace opengl {
         void set_vsync(bool enabled) {
             if (m_attachment.is_valid()) {
                 m_attachment.window->set_vsync(enabled);
-            } else if (m_window) {
+            }
+#ifdef USE_GLFW
+            else if (m_window) {
                 glfwSwapInterval(enabled ? 1 : 0);
             }
+#endif
         }
 
         // 检查扩展支持
@@ -191,10 +211,12 @@ namespace opengl {
             auto& glew_mgr = glew_manager::get_instance();
             if (!glew_mgr.initialize()) {
                 print(MES::_err, "<OpenGL_Context> GLEW初始化失败: " + glew_mgr.get_last_error());
+#ifdef USE_GLFW
                 if (m_owns_window && m_window) {
                     glfwDestroyWindow(m_window);
                     glfwTerminate();
                 }
+#endif
                 m_window = nullptr;
                 return false;
             }
@@ -225,5 +247,3 @@ namespace opengl {
 
 } // namespace opengl
 } // namespace rhi
-
-

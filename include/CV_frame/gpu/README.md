@@ -6,7 +6,14 @@ GPU 加速图像处理模块，提供高性能的图像放大、帧插值等功�
 
 本模块利用 GPU 计算着色器加速图像处理任务，支持 DirectX 12 和 OpenGL 后端。通过 RHI（渲染硬件接口）抽象层实现跨平台兼容。
 
-### 文件结构
+### 主要特性
+
+- **多后端支持**：DirectX 12（Windows）、OpenGL（跨平台）
+- **自动后端选择**：根据平台自动选择最优后端
+- **CPU 回退**：GPU 处理失败时自动回退到 CPU 实现
+- **计算着色器**：Lanczos 放大、CAS 锐化、光流计算、帧插值
+
+## 文件结构
 
 | 文件 | 说明 |
 |------|------|
@@ -15,27 +22,160 @@ GPU 加速图像处理模块，提供高性能的图像放大、帧插值等功�
 | `gpu_backend_decl.h` | GPU 后端声明，用于编译库模式 |
 | `compute_shaders.h` | 计算着色器源码（GLSL/HLSL） |
 
+## 核心类
+
+### gpu_backend_type（后端类型枚举）
+
+```cpp
+enum class gpu_backend_type {
+    none,        // 未初始化
+    directx12,   // DirectX 12（仅 Windows）
+    opengl,      // OpenGL
+    vulkan,      // Vulkan（预留）
+    cpu          // CPU 回退
+};
+```
+
+### scaling_config（放大配置）
+
+```cpp
+struct scaling_config {
+    float sharpness = 0.0f;      // 锐化强度（0.0 ~ 2.0）
+    float contrast = 0.0f;       // 对比度增强（0.0 ~ 1.0）
+    bool use_lanczos = true;     // 使用 Lanczos 算法
+    bool use_cas = true;         // 启用 CAS 锐化
+    int lanczos_window = 3;      // Lanczos 窗口大小（通常 2-5）
+};
+```
+
+### interpolation_config（插值配置）
+
+```cpp
+struct interpolation_config {
+    int interpolation_factor = 2;    // 插值倍数
+    bool use_adaptive = false;       // 自适应插值
+    float motion_threshold = 5.0f;   // 运动检测阈值
+    bool use_temporal_filter = false;// 时域滤波
+    bool use_bidirectional = true;   // 双向光流
+    
+    // Farneback 光流参数
+    float pyr_scale = 0.5f;          // 金字塔缩放比例
+    int levels = 2;                  // 金字塔层数
+    int winsize = 15;                // 窗口大小
+    int iterations = 2;              // 迭代次数
+    int poly_n = 5;                  // 多项式展开阶数
+    double poly_sigma = 1.1;         // 高斯标准差
+};
+```
+
+### gpu_device_info（设备信息）
+
+```cpp
+struct gpu_device_info {
+    gpu_backend_type backend = gpu_backend_type::none;
+    std::string device_name;              // 设备名称
+    size_t vram_mb = 0;                   // 显存大小（MB）
+    uint32_t max_work_group_size = 0;     // 最大工作组大小
+    bool is_initialized = false;          // 是否已初始化
+};
+```
+
+### gpu_backend（GPU 后端类）
+
+```cpp
+class gpu_backend {
+public:
+    bool initialize(gpu_backend_type preferred = gpu_backend_type::none);
+    void shutdown();
+    
+    bool is_initialized() const;
+    gpu_backend_type get_backend_type() const;
+    const gpu_device_info& get_device_info() const;
+    
+    // 核心操作
+    cv::Mat upscale(const cv::Mat& input, int dst_width, int dst_height,
+                    const scaling_config& config = {});
+    cv::Mat compute_optical_flow(const cv::Mat& prev, const cv::Mat& curr,
+                                  const interpolation_config& config = {});
+    cv::Mat motion_compensate(const cv::Mat& frame, const cv::Mat& flow, float time_ratio);
+    cv::Mat blend_frames(const cv::Mat& frame1, const cv::Mat& frame2, float time_ratio);
+    cv::Mat generate_interpolated_frame(const cv::Mat& prev, const cv::Mat& curr,
+                                         float time_ratio, const interpolation_config& config = {});
+    
+    std::string get_backend_summary() const;
+};
+```
+
+### gpu_compute_manager（GPU 计算管理器）
+
+单例模式，管理 GPU 后端生命周期：
+
+```cpp
+class gpu_compute_manager {
+public:
+    static gpu_compute_manager& instance();
+    
+    bool initialize(gpu_backend_type preferred = gpu_backend_type::none);
+    void shutdown();
+    
+    gpu_backend& get_backend();
+    bool is_initialized() const;
+    std::string get_info() const;
+    
+    cv::Mat upscale(const cv::Mat& input, int dst_width, int dst_height,
+                    const scaling_config& config = {});
+    cv::Mat upscale_by_ratio(const cv::Mat& input, float scale,
+                             const scaling_config& config = {});
+    cv::Mat generate_interpolated_frame(const cv::Mat& prev, const cv::Mat& curr,
+                                         float time_ratio, const interpolation_config& config = {});
+};
+```
+
 ## 主要功能
 
 ### 1. 图像放大（Lanczos 算法）
 
 使用 Lanczos 重采样算法进行高质量图像放大，支持可配置的窗口大小。
 
+**算法原理**：
+- Lanczos 核函数：`L(x) = sinc(x) * sinc(x/a)`，其中 `a` 为窗口大小
+- 分离式 2D 卷积：先水平后垂直，减少计算量
+- 边界处理：使用镜像边界扩展
+
 ### 2. CAS 锐化
 
 对比度自适应锐化（Contrast Adaptive Sharpening），增强图像细节。
+
+**算法原理**：
+- 计算局部平均值（3x3 邻域）
+- 差值增强：`output = center + sharpness * (center - avg)`
+- 对比度调整：`output = mid + (output - mid) * (1 + contrast * 0.5)`
 
 ### 3. 光流计算
 
 基于块匹配的光流估计算法，用于运动检测。
 
+**算法原理**：
+- 在搜索范围内寻找最小 SAD（绝对差之和）的位移
+- 支持可配置的块大小和搜索范围
+
 ### 4. 运动补偿
 
 根据光流场进行帧扭曲，实现运动补偿。
 
+**算法原理**：
+- 根据光流和时间比例计算目标位置
+- 双线性插值获取扭曲后的像素值
+
 ### 5. 帧插值
 
 基于双向光流的帧插值，生成中间帧。
+
+**算法原理**：
+- 计算前向光流：`prev → curr`
+- 计算后向光流：`curr → prev`
+- 扭曲两帧到中间时刻
+- 混合扭曲后的帧
 
 ## 使用示例
 
@@ -160,31 +300,29 @@ void upscale_video_fps(const std::string& input_path, const std::string& output_
 }
 ```
 
-## 配置参数说明
+## 计算着色器
 
-### scaling_config（放大配置）
+### 支持的着色器
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `sharpness` | float | 0.0f | 锐化强度 |
-| `contrast` | float | 0.0f | 对比度增强 |
-| `use_lanczos` | bool | true | 使用 Lanczos 算法 |
-| `use_cas` | bool | true | 启用 CAS 锐化 |
-| `lanczos_window` | int | 3 | Lanczos 窗口大小（通常 2-5） |
+| 着色器 | GLSL | HLSL | 说明 |
+|--------|------|------|------|
+| Lanczos 放大 | ✅ | ✅ | 高质量图像放大 |
+| CAS 锐化 | ✅ | ✅ | 对比度自适应锐化 |
+| 光流计算 | ✅ | ✅ | 块匹配光流估计 |
+| 运动补偿 | ✅ | ✅ | 帧扭曲 |
+| 帧混合 | ✅ | ✅ | 线性混合 |
 
-### interpolation_config（插值配置）
+### 着色器获取函数
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `interpolation_factor` | int | 2 | 插值倍数 |
-| `use_adaptive` | bool | false | 自适应插值 |
-| `motion_threshold` | float | 5.0f | 运动检测阈值 |
-| `use_temporal_filter` | bool | false | 时域滤波 |
-| `use_bidirectional` | bool | true | 双向光流 |
-| `pyr_scale` | float | 0.5f | 金字塔缩放比例 |
-| `levels` | int | 2 | 金字塔层数 |
-| `winsize` | int | 15 | 窗口大小 |
-| `iterations` | int | 2 | 迭代次数 |
+```cpp
+namespace CV::gpu::shaders {
+    const char* get_lanczos_shader(gpu_backend_type backend);
+    const char* get_cas_shader(gpu_backend_type backend);
+    const char* get_optical_flow_shader(gpu_backend_type backend);
+    const char* get_motion_compensate_shader(gpu_backend_type backend);
+    const char* get_frame_blend_shader(gpu_backend_type backend);
+}
+```
 
 ## 依赖关系
 
@@ -200,12 +338,12 @@ void upscale_video_fps(const std::string& input_path, const std::string& output_
 
 | 模块 | 路径 | 说明 |
 |------|------|------|
-| RHI | `rhi/rhi.h` | 渲染硬件接口抽象层 |
-| Compute Shader | `rhi/compute_shader.h` | 计算着色器调度器 |
-| OpenGL Context | `rhi/opengl/gl_context.h` | OpenGL 上下文管理 |
-| DX12 Device | `rhi/directx12/dx12_device.h` | DirectX 12 设备管理 |
-| Image Scaling | `CV_frame/image_scaling.h` | CPU 图像缩放（回退用） |
-| Message | `message/print.hpp` | 日志输出 |
+| RHI | `../../rhi/rhi.h` | 渲染硬件接口抽象层 |
+| Compute Shader | `../../rhi/compute_shader.h` | 计算着色器调度器 |
+| OpenGL Context | `../../rhi/opengl/gl_context.h` | OpenGL 上下文管理 |
+| DX12 Device | `../../rhi/directx12/dx12_device.h` | DirectX 12 设备管理 |
+| Image Scaling | `../image_scaling.h` | CPU 图像缩放（回退用） |
+| Message | `../../message/print.hpp` | 日志输出 |
 
 ## 后端选择策略
 
@@ -240,15 +378,11 @@ void upscale_video_fps(const std::string& input_path, const std::string& output_
 2. **内存管理**：GPU 资源在 `shutdown()` 时自动释放
 3. **错误处理**：GPU 处理失败时会自动回退到 CPU 实现
 4. **性能建议**：批量处理图像时保持 GPU 初始化状态，避免频繁初始化/关闭
+5. **纹理尺寸限制**：DirectX 12 后端支持最大 16384x16384 纹理
 
-## 支持的后端类型
+## 性能优化建议
 
-```cpp
-enum class gpu_backend_type {
-    none,        // 未初始化
-    directx12,   // DirectX 12（仅 Windows）
-    opengl,      // OpenGL
-    vulkan,      // Vulkan（预留）
-    cpu          // CPU 回退
-};
-```
+1. **批量处理**：一次初始化后处理多张图像，避免重复初始化开销
+2. **合适的窗口大小**：Lanczos 窗口大小 3 通常足够，更大的窗口增加计算量但效果提升有限
+3. **锐化强度**：锐化强度 0.5 左右效果较好，过大会引入 artifacts
+4. **光流参数**：对于快速运动场景，增大搜索范围；对于慢速运动，减小搜索范围提高速度

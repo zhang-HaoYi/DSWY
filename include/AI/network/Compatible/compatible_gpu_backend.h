@@ -104,15 +104,15 @@ public:
 
         m_gpu_available = true;
 
-        // 初始化GPU dispatch helper
+        // 初始化GPU dispatcher
         auto device = m_gpu_backend.get_device();
         if (device) {
-            m_dispatch_helper = std::make_unique<gpu_dispatch_helper>();
-            if (!m_dispatch_helper->initialize(device)) {
-                print(MES::_war, "<Compatible_GPU> GPU dispatch初始化失败，将使用CPU回退");
-                m_dispatch_helper.reset();
+            m_dispatcher = std::make_unique<gpu_dispatcher>();
+            if (!m_dispatcher->initialize(m_gpu_backend)) {
+                print(MES::_war, "<Compatible_GPU> GPU dispatcher初始化失败，将使用CPU回退");
+                m_dispatcher.reset();
             } else {
-                print(MES::_inf, "<Compatible_GPU> GPU dispatch初始化成功");
+                print(MES::_inf, "<Compatible_GPU> GPU dispatcher初始化成功");
             }
         }
 
@@ -127,7 +127,7 @@ public:
     void shutdown() {
         if (!m_initialized) return;
 
-        m_dispatch_helper.reset();
+        m_dispatcher.reset();
         m_gpu_backend.shutdown();
         m_buffer_pool.clear();
         m_initialized = false;
@@ -206,13 +206,12 @@ public:
         auto start = std::chrono::high_resolution_clock::now();
 
         // 尝试GPU dispatch
-        bool use_gpu = m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool use_gpu = m_dispatcher && m_dispatcher->is_ready();
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatch_helper->dispatch_max_pool2d_same(
-                input, output, batch_size, channels, height, width, pool_size,
-                m_gpu_backend.get_backend_type()
+            success = m_dispatcher->dispatch_max_pool2d_same(
+                input, output, batch_size, channels, height, width, pool_size
             );
         }
 
@@ -251,14 +250,13 @@ public:
         auto start = std::chrono::high_resolution_clock::now();
 
         // 尝试GPU dispatch
-        bool use_gpu = m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool use_gpu = m_dispatcher && m_dispatcher->is_ready();
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatch_helper->dispatch_concat_2(
+            success = m_dispatcher->dispatch_concat_2(
                 tensor_a, tensor_b, output,
-                batch_size, channels_a, channels_b, height, width,
-                m_gpu_backend.get_backend_type()
+                batch_size, channels_a, channels_b, height, width
             );
         }
 
@@ -298,14 +296,13 @@ public:
         auto start = std::chrono::high_resolution_clock::now();
 
         // 尝试GPU dispatch
-        bool use_gpu = m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool use_gpu = m_dispatcher && m_dispatcher->is_ready();
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatch_helper->dispatch_dfl_decode(
+            success = m_dispatcher->dispatch_dfl_decode(
                 feature_map, decoded,
-                batch_size, height, width, channels, reg_max, stride,
-                m_gpu_backend.get_backend_type()
+                batch_size, height, width, channels, reg_max, stride
             );
         }
 
@@ -337,15 +334,11 @@ public:
         auto start = std::chrono::high_resolution_clock::now();
 
         // 尝试GPU dispatch
-        bool use_gpu = m_gpu_available && m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool use_gpu = m_gpu_available && m_dispatcher && m_dispatcher->is_ready();
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatch_helper->dispatch_activation(
-                input, output,
-                gpu::shader_type::SIGMOID,
-                m_gpu_backend.get_backend_type()
-            );
+            success = m_dispatcher->dispatch_sigmoid(input, output);
         }
 
         if (!success) {
@@ -379,15 +372,11 @@ public:
         auto start = std::chrono::high_resolution_clock::now();
 
         // 尝试GPU dispatch
-        bool use_gpu = m_gpu_available && m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool use_gpu = m_gpu_available && m_dispatcher && m_dispatcher->is_ready();
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatch_helper->dispatch_activation(
-                input, output,
-                gpu::shader_type::SILU,
-                m_gpu_backend.get_backend_type()
-            );
+            success = m_dispatcher->dispatch_silu(input, output);
         }
 
         if (!success) {
@@ -423,14 +412,11 @@ public:
         auto start = std::chrono::high_resolution_clock::now();
 
         // 尝试GPU dispatch
-        bool use_gpu = m_gpu_available && m_dispatch_helper && m_dispatch_helper->is_initialized();
+        bool use_gpu = m_gpu_available && m_dispatcher && m_dispatcher->is_ready();
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatch_helper->dispatch_elementwise_add(
-                a, b, output,
-                m_gpu_backend.get_backend_type()
-            );
+            success = m_dispatcher->dispatch_elementwise_add(a, b, output);
         }
 
         if (!success) {
@@ -618,7 +604,7 @@ private:
     compatible_gpu_config m_config;
     gpu_backend m_gpu_backend;
     gpu_op_stats m_stats;
-    std::unique_ptr<gpu_dispatch_helper> m_dispatch_helper;  // GPU dispatch辅助类
+    std::unique_ptr<gpu_dispatcher> m_dispatcher;  // GPU dispatcher辅助类
 
     // 缓冲区池
     std::map<size_t, std::vector<gpu_buffer>> m_buffer_pool;

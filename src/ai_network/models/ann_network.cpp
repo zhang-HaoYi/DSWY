@@ -1,5 +1,7 @@
 // ann_network.cpp - 人工神经网络实现
 // 实现多层感知机的训练、推理和模型持久化
+//
+// 优化器统一：使用core::optimizer系统，删除内联实现
 
 #include "AI/network/models/ann_network.h"
 #include <random>
@@ -41,101 +43,54 @@ void ann_network::backward(const std::vector<float>& loss_grad, int batch_size) 
     }
 }
 
+// 统一权重更新：使用core::optimizer系统
 void ann_network::update_weights(float learning_rate, float momentum, float beta1, float beta2, float epsilon) {
     if (layers.empty()) return;
 
-    switch (optimizer) {
-    case _SGD:
-        for (auto& l : layers) {
-            for (size_t j = 0; j < l->weights.size(); ++j) {
-                l->weights[j] -= learning_rate * l->dw[j];
-            }
-            for (size_t j = 0; j < l->bias.size(); ++j) {
-                l->bias[j] -= learning_rate * l->db[j];
-            }
+    // 如果未设置core优化器，根据optimizer类型自动创建
+    if (!core_optimizer_) {
+        switch (optimizer) {
+        case _SGD:
+            core_optimizer_ = core::create_optimizer(core::optimizer_type::_SGD, learning_rate);
+            break;
+        case _MOMENTUM:
+            core_optimizer_ = core::create_optimizer(core::optimizer_type::_MOMENTUM, learning_rate, momentum);
+            break;
+        case _ADAM:
+            core_optimizer_ = std::make_unique<core::adam_optimizer>(learning_rate, beta1, beta2, epsilon);
+            break;
         }
-        break;
-
-    case _MOMENTUM: {
-        if (momentum_w.empty()) {
-            momentum_w.resize(layers.size());
-            momentum_b.resize(layers.size());
-            for (size_t i = 0; i < layers.size(); ++i) {
-                momentum_w[i].resize(layers[i]->weights.size(), 0.0f);
-                momentum_b[i].resize(layers[i]->bias.size(), 0.0f);
-            }
-        }
-
-        for (size_t i = 0; i < layers.size(); ++i) {
-            auto& w = layers[i]->weights;
-            auto& b = layers[i]->bias;
-            auto& dw = layers[i]->dw;
-            auto& db = layers[i]->db;
-            auto& mw = momentum_w[i];
-            auto& mb = momentum_b[i];
-
-            for (size_t j = 0; j < w.size(); ++j) {
-                mw[j] = momentum * mw[j] + learning_rate * dw[j];
-                w[j] -= mw[j];
-            }
-            for (size_t j = 0; j < b.size(); ++j) {
-                mb[j] = momentum * mb[j] + learning_rate * db[j];
-                b[j] -= mb[j];
-            }
-        }
-        break;
     }
 
-    case _ADAM: {
-        if (adam_w.empty()) {
-            adam_w.resize(layers.size());
-            adam_b.resize(layers.size());
-            adam_v_w.resize(layers.size());
-            adam_v_b.resize(layers.size());
-            adam_t.resize(layers.size(), 0);
-            for (size_t i = 0; i < layers.size(); ++i) {
-                adam_w[i].resize(layers[i]->weights.size(), 0.0f);
-                adam_b[i].resize(layers[i]->bias.size(), 0.0f);
-                adam_v_w[i].resize(layers[i]->weights.size(), 0.0f);
-                adam_v_b[i].resize(layers[i]->bias.size(), 0.0f);
-            }
-        }
+    // 使用core优化器更新所有层的权重和偏置
+    for (auto& l : layers) {
+        // 更新权重
+        core::param_group weight_group;
+        weight_group.params = &l->weights;
+        weight_group.grads = &l->dw;
+        weight_group.lr = learning_rate;
+        core_optimizer_->update(weight_group);
 
-        for (size_t i = 0; i < layers.size(); ++i) {
-            adam_t[i]++;
-            float lr_t = learning_rate * static_cast<float>(std::sqrt(1.0 - std::pow(static_cast<double>(beta2), adam_t[i])) /
-                (1.0 - std::pow(static_cast<double>(beta1), adam_t[i])));
-
-            auto& w = layers[i]->weights;
-            auto& b = layers[i]->bias;
-            auto& dw = layers[i]->dw;
-            auto& db = layers[i]->db;
-            auto& mw = adam_w[i];
-            auto& mb = adam_b[i];
-            auto& vw = adam_v_w[i];  // 二阶矩（权重）
-            auto& vb = adam_v_b[i];  // 二阶矩（偏置）
-
-            for (size_t j = 0; j < w.size(); ++j) {
-                mw[j] = beta1 * mw[j] + (1.0f - beta1) * dw[j];
-                vw[j] = beta2 * vw[j] + (1.0f - beta2) * dw[j] * dw[j];  // 修复：使用正确的二阶矩更新
-                w[j] -= lr_t * mw[j] / (std::sqrt(vw[j]) + epsilon);      // 修复：分母使用二阶矩 vw 而非一阶矩 mw
-            }
-            for (size_t j = 0; j < b.size(); ++j) {
-                mb[j] = beta1 * mb[j] + (1.0f - beta1) * db[j];
-                vb[j] = beta2 * vb[j] + (1.0f - beta2) * db[j] * db[j];  // 修复：使用正确的二阶矩更新
-                b[j] -= lr_t * mb[j] / (std::sqrt(vb[j]) + epsilon);      // 修复：分母使用二阶矩 vb 而非一阶矩 mb
-            }
-        }
-        break;
+        // 更新偏置
+        core::param_group bias_group;
+        bias_group.params = &l->bias;
+        bias_group.grads = &l->db;
+        bias_group.lr = learning_rate;
+        core_optimizer_->update(bias_group);
     }
-    }
+
+    // 步进优化器状态
+    core_optimizer_->step();
 }
 
+// 设置优化器类型（向后兼容）
 void ann_network::set_optimizer(optimizer_type opt) {
     optimizer = opt;
+    // 清除现有core优化器，下次update_weights时自动创建
+    core_optimizer_.reset();
 }
 
-// 设置core优化器对象
+// 设置core优化器对象（推荐方式）
 void ann_network::set_optimizer(std::unique_ptr<core::optimizer_base> opt) {
     core_optimizer_ = std::move(opt);
 }
@@ -143,19 +98,28 @@ void ann_network::set_optimizer(std::unique_ptr<core::optimizer_base> opt) {
 // 使用core优化器系统更新权重
 void ann_network::update_weights_core(float learning_rate) {
     if (!core_optimizer_) {
-        // 如果未设置core优化器，回退到旧式更新
+        // 如果未设置core优化器，回退到统一更新
         update_weights(learning_rate);
         return;
     }
 
     for (auto& l : layers) {
-        core::param_group group;
-        group.params = &l->weights;
-        group.grads = &l->dw;
-        group.lr = learning_rate;
-        core_optimizer_->update(group);
-        core_optimizer_->step();
+        // 更新权重
+        core::param_group weight_group;
+        weight_group.params = &l->weights;
+        weight_group.grads = &l->dw;
+        weight_group.lr = learning_rate;
+        core_optimizer_->update(weight_group);
+
+        // 更新偏置
+        core::param_group bias_group;
+        bias_group.params = &l->bias;
+        bias_group.grads = &l->db;
+        bias_group.lr = learning_rate;
+        core_optimizer_->update(bias_group);
     }
+
+    core_optimizer_->step();
 }
 
 void ann_network::init_weights(std::function<float(int, int)> initializer) {
@@ -318,13 +282,8 @@ bool ann_network::load_model(const std::string& filename) {
             optimizer = static_cast<optimizer_type>(j["metadata"]["optimizer"]);
         }
 
-        momentum_w.clear();
-        momentum_b.clear();
-        adam_w.clear();
-        adam_b.clear();
-        adam_v_w.clear();
-        adam_v_b.clear();
-        adam_t.clear();
+        // 清除优化器状态
+        core_optimizer_.reset();
 
         layers.clear();
         for (size_t i = 0; i < layer_count; ++i) {
@@ -333,7 +292,8 @@ bool ann_network::load_model(const std::string& filename) {
             int out_size = layer_json["out_size"];
             core::activate_type act_type = static_cast<core::activate_type>(layer_json["act_type"]);
 
-            auto new_layer = std::make_unique<layers::layer>(in_size, out_size, act_type);
+            // 使用dense_layer（layer是别名）
+            auto new_layer = std::make_unique<layers::dense_layer>(in_size, out_size, act_type);
             new_layer->from_json(layer_json.dump());
 
             layers.push_back(std::move(new_layer));

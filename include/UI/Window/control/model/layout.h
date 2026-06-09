@@ -259,7 +259,7 @@ private:
     std::unordered_map<region, rect> region_bounds_;
 };
 
-class anchor_layout {
+class anchor_layout : public layout_base {
 public:
     enum class anchor {
         none = 0,
@@ -276,6 +276,21 @@ public:
 
     void set_anchor(int flags) { anchor_flags_ = flags; }
     void set_offset(const layout_margin& offset) { offset_ = offset; }
+    void set_preferred_size(const size& s) { preferred_size_ = s; }
+
+    // 实现 layout_base 接口（S14: 统一到 layout_base 体系）
+    void apply(rect& bounds) override {
+        result_ = calculate(bounds, preferred_size_);
+    }
+
+    void reset() override {
+        anchor_flags_ = 0;
+        offset_ = layout_margin();
+        preferred_size_ = size();
+        result_ = rect();
+    }
+
+    rect get_result() const { return result_; }
 
     rect calculate(const rect& container, const size& preferred_size) const {
         rect result;
@@ -316,6 +331,8 @@ public:
 private:
     int anchor_flags_ = 0;
     layout_margin offset_;
+    size preferred_size_;
+    rect result_;
 };
 
 }

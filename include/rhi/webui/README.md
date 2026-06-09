@@ -266,7 +266,7 @@ webui_test::run_webui_test_menu();
 
 ## 更新日志
 
-### v1.0.0 (2026-04-28)
+### v1.0.0 (2026-06-08)
 - 初始版本发布
 - 实现WebSocket和HTTP服务器
 - 实现WebGL 2.0渲染器

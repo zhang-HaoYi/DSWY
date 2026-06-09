@@ -10,7 +10,7 @@
 
 //#include<message/message.h>
 #include"../../message/print.hpp"
-#include"../../id/uid.h"
+#include"../../id/uid.hpp"
 namespace stb{
 	// 图片基本数据
 	struct image_data {

@@ -1,10 +1,10 @@
-# module_loader 模块
+# Module_Loader 动态模块加载模块
 
-## 概述
+## 模块概述
 
-`module_loader` 模块提供了一套完整的动态模块加载与生命周期管理机制。该模块采用单例模式设计，支持模块注册、依赖解析、按需加载、循环依赖检测以及线程安全操作。
+module_loader 模块提供动态模块加载与生命周期管理机制。采用单例模式设计，支持模块注册、依赖解析、按需加载、循环依赖检测以及线程安全操作。
 
-### 核心功能
+### 主要功能
 
 - **模块注册**：将模块元数据注册到加载器中
 - **依赖解析**：自动解析模块依赖关系，确定正确的加载顺序
@@ -14,18 +14,44 @@
 
 ---
 
-## 文件结构
+## 核心类/函数
 
-| 文件 | 说明 |
+### 核心类
+
+| 类名 | 说明 |
 |------|------|
-| `module_state.hpp` | 模块运行时状态枚举定义 |
-| `module_meta.hpp` | 模块元数据结构，包含名称、版本、依赖、回调等 |
-| `module_exception.hpp` | 模块异常类，用于报告各类错误 |
-| `module_loader.hpp` | 模块加载器单例，核心管理类 |
+| `module_loader` | 模块加载器（单例），提供模块注册、加载、卸载等功能 |
+| `module_meta` | 模块元数据结构，包含名称、版本、依赖、回调等 |
+| `module_exception` | 模块异常类，用于报告各类错误 |
+
+### 核心函数
+
+| 函数 | 说明 |
+|------|------|
+| `instance()` | 获取单例实例 |
+| `register_module(meta)` | 注册模块 |
+| `load(name)` | 加载单个模块（含依赖解析） |
+| `load_all()` | 加载所有已注册模块 |
+| `unload(name)` | 卸载单个模块 |
+| `unload_all()` | 卸载所有已加载模块 |
+| `is_loaded(name)` | 检查模块是否已加载 |
+| `get_dependency_order(name)` | 获取模块的加载顺序（含依赖） |
 
 ---
 
-## 快速开始
+## 文件结构
+
+```
+module_loader/
+├── module_state.hpp      # 模块运行时状态枚举定义
+├── module_meta.hpp       # 模块元数据结构
+├── module_exception.hpp  # 模块异常类
+└── module_loader.hpp     # 模块加载器单例，核心管理类
+```
+
+---
+
+## 使用示例
 
 ### 1. 注册模块
 
@@ -67,8 +93,10 @@ void register_modules() {
 ### 2. 加载模块
 
 ```cpp
+#include <module_loader/module_loader.hpp>
+
 void load_modules() {
-    module_loader& loader = module_loader::instance();
+    mylib::module_loader& loader = mylib::module_loader::instance();
 
     // 加载单个模块（自动加载依赖）
     loader.load("app");
@@ -81,16 +109,18 @@ void load_modules() {
 ### 3. 获取模块信息
 
 ```cpp
+#include <module_loader/module_loader.hpp>
+#include <iostream>
+
 void query_module_info() {
-    module_loader& loader = module_loader::instance();
+    mylib::module_loader& loader = mylib::module_loader::instance();
 
     // 检查模块状态
     if (loader.is_loaded("app")) {
         // 获取模块元数据
-        const module_meta& meta = loader.get_meta("app");
+        const mylib::module_meta& meta = loader.get_meta("app");
         std::cout << "模块名: " << meta.name << std::endl;
         std::cout << "版本: " << meta.version << std::endl;
-        std::cout << "状态: " << static_cast<int>(meta.state) << std::endl;
     }
 
     // 获取加载顺序（含依赖）
@@ -108,8 +138,10 @@ void query_module_info() {
 ### 4. 卸载模块
 
 ```cpp
+#include <module_loader/module_loader.hpp>
+
 void unload_modules() {
-    module_loader& loader = module_loader::instance();
+    mylib::module_loader& loader = mylib::module_loader::instance();
 
     // 卸载单个模块（同时卸载依赖它的模块）
     loader.unload("base");
@@ -122,28 +154,17 @@ void unload_modules() {
 ### 5. 异常处理
 
 ```cpp
+#include <module_loader/module_loader.hpp>
+#include <iostream>
+
 void safe_load() {
-    module_loader& loader = module_loader::instance();
+    mylib::module_loader& loader = mylib::module_loader::instance();
 
     try {
         loader.load("unknown_module");
-    } catch (const module_exception& e) {
-        std::cerr << "错误类型: " << module_exception::type_name(e.get_error_type()) << std::endl;
+    } catch (const mylib::module_exception& e) {
+        std::cerr << "错误类型: " << mylib::module_exception::type_name(e.get_error_type()) << std::endl;
         std::cerr << "错误信息: " << e.what() << std::endl;
-
-        switch (e.get_error_type()) {
-            case module_exception::type::not_registered:
-                // 处理未注册错误
-                break;
-            case module_exception::type::circular_dependency:
-                // 处理循环依赖
-                break;
-            case module_exception::type::init_failed:
-                // 处理初始化失败
-                break;
-            default:
-                break;
-        }
     }
 }
 ```
@@ -152,7 +173,7 @@ void safe_load() {
 
 ## 依赖关系
 
-### 模块内部依赖
+### 内部依赖
 
 ```
 module_loader.hpp
@@ -198,3 +219,12 @@ unregistered ──注册──> registered ──初始化──> initializing 
 | `init_failed` | 模块初始化失败 |
 | `dependency_failed` | 依赖模块初始化失败 |
 | `shutdown_failed` | 模块关闭失败 |
+
+---
+
+## 注意事项
+
+1. **单例模式**：`module_loader` 禁止拷贝和移动，只能通过 `instance()` 访问
+2. **线程安全**：所有操作均使用互斥锁保护，支持多线程并发访问
+3. **依赖顺序**：加载模块时会自动解析依赖关系，按正确顺序加载
+4. **循环依赖**：检测到循环依赖时会抛出异常，需修改模块依赖关系

@@ -1,8 +1,41 @@
-# argparse 模块
+# Argparse 命令行参数解析模块
 
 ## 模块概述
 
 argparse 是一个轻量级的命令行参数解析库，提供类似 Python argparse 的 API 风格。支持位置参数、选项参数（长选项/短选项）、默认值设置、必选参数检查、布尔标志以及自动生成帮助信息等功能。
+
+### 主要功能
+
+- **位置参数**：支持必选的位置参数
+- **命名选项**：支持长选项（`--option`）和短选项（`-o`）
+- **类型转换**：自动类型转换（int、double、bool、string）
+- **默认值**：支持设置参数默认值
+- **必选检查**：自动检查必选参数是否存在
+- **布尔标志**：支持无参数值的布尔标志
+- **帮助信息**：自动生成 `-h/--help` 帮助信息
+- **长选项缩写**：支持长选项的缩写匹配
+
+---
+
+## 核心类/函数
+
+### 核心类
+
+| 类名 | 说明 |
+|------|------|
+| `ArgumentParser` | 参数解析器类，提供参数定义和解析功能 |
+| `Argument` | 参数类，支持链式调用设置参数属性 |
+| `Args` | 解析结果类，提供参数值获取功能 |
+
+### 核心函数
+
+| 函数 | 说明 |
+|------|------|
+| `add_argument(name, short_name)` | 添加参数定义 |
+| `parse_args(argc, argv)` | 解析命令行参数 |
+| `print_help()` | 打印帮助信息 |
+
+---
 
 ## 文件结构
 
@@ -12,12 +45,15 @@ argparse/
 └── README.md       # 本文档
 ```
 
+---
+
 ## 使用示例
 
 ### 基本用法
 
 ```cpp
-#include "argparse.hpp"
+#include "argparse/argparse.hpp"
+#include <iostream>
 
 int main(int argc, char* argv[]) {
     argparse::ArgumentParser parser("MyProgram");
@@ -49,42 +85,30 @@ int main(int argc, char* argv[]) {
 ### 定义参数
 
 ```cpp
-argparse::ArgumentParser parser("app");
+#include "argparse/argparse.hpp"
 
-parser.add_argument("input")                        // 位置参数
-    .set_required(true)
-    .set_help("输入文件");
+void define_arguments() {
+    argparse::ArgumentParser parser("app");
 
-parser.add_argument("--output", "-o")               // 长选项 + 短选项
-    .set_default(std::string("out.txt"))
-    .set_help("输出文件路径");
+    parser.add_argument("input")                        // 位置参数
+        .set_required(true)
+        .set_help("输入文件");
 
-parser.add_argument("--threads", "-t")              // 整数类型
-    .set_type<int>()
-    .set_default(4);
+    parser.add_argument("--output", "-o")               // 长选项 + 短选项
+        .set_default(std::string("out.txt"))
+        .set_help("输出文件路径");
 
-parser.add_argument("--ratio")                      // 浮点类型
-    .set_type<double>()
-    .set_default(0.5);
+    parser.add_argument("--threads", "-t")              // 整数类型
+        .set_type<int>()
+        .set_default(4);
 
-parser.add_argument("--verbose", "-v")              // 布尔标志
-    .set_boolean();
-```
+    parser.add_argument("--ratio")                      // 浮点类型
+        .set_type<double>()
+        .set_default(0.5);
 
-### 解析命令行
-
-```cpp
-auto args = parser.parse_args(argc, argv);
-```
-
-### 获取参数值
-
-```cpp
-std::string input = args.get<std::string>("input");
-std::string output = args.get<std::string>("output");
-int threads = args.get<int>("threads");
-double ratio = args.get<double>("ratio");
-bool verbose = args.has("verbose");
+    parser.add_argument("--verbose", "-v")              // 布尔标志
+        .set_boolean();
+}
 ```
 
 ### 命令行调用示例
@@ -95,36 +119,11 @@ bool verbose = args.has("verbose");
 ./app --help
 ```
 
-## API 参考
-
-### ArgumentParser 类
-
-| 方法 | 说明 |
-|------|------|
-| `ArgumentParser(prog_name)` | 构造函数，指定程序名称 |
-| `add_argument(name, short_name)` | 添加参数，返回 Argument 引用 |
-| `set_description(desc)` | 设置程序描述 |
-| `parse_args(argc, argv)` | 解析命令行参数，返回 Args 对象 |
-| `print_help()` | 打印帮助信息 |
-
-### Argument 类
-
-| 方法 | 说明 |
-|------|------|
-| `set_required(bool)` | 设置是否必选 |
-| `set_help(text)` | 设置帮助文本 |
-| `set_type<T>()` | 设置参数类型（int/double/bool/string） |
-| `set_default<T>(value)` | 设置默认值 |
-| `set_boolean()` | 标记为布尔标志（无需参数值） |
-
-### Args 类
-
-| 方法 | 说明 |
-|------|------|
-| `get<T>(name)` | 获取参数值 |
-| `has(name)` | 检查参数是否存在（用于布尔标志） |
+---
 
 ## 依赖关系
+
+### 外部依赖
 
 - **C++ 标准**: C++17 或更高版本
 - **标准库依赖**:
@@ -138,13 +137,11 @@ bool verbose = args.has("verbose");
   - `<stdexcept>` - 异常类
   - `<algorithm>` - 算法
 
-## 特性
+---
 
-- 支持位置参数和命名选项
-- 支持长选项（`--option`）和短选项（`-o`）
-- 支持长选项缩写匹配
-- 自动类型转换（int、double、bool、string）
-- 必选参数检查
-- 默认值支持
-- 布尔标志支持
-- 自动生成 `-h/--help` 帮助信息
+## 注意事项
+
+1. **参数类型**：支持 int、double、bool、string 四种类型
+2. **布尔标志**：布尔标志不需要参数值，出现即为 true
+3. **长选项缩写**：支持长选项的前缀匹配，如 `--count` 可缩写为 `--cou`
+4. **异常处理**：参数解析失败时会抛出 `std::runtime_error` 异常

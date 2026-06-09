@@ -4,14 +4,37 @@
 
 Network 模块提供跨平台的网络通信功能，支持 Windows 和 Linux 系统。模块采用面向对象设计，封装了底层套接字操作，提供简洁易用的 API。
 
-### 核心特性
+### 主要功能
 
 - **跨平台支持**：统一封装 Windows 和 Linux 的网络 API
-- **TCP 通信**：完整的 TCP 客户端和服务器实现
-- **UDP 通信**：支持无连接数据报传输
+- **TCP 客户端**：完整的 TCP 客户端实现，支持连接管理、数据收发、回调机制
+- **TCP 服务器**：支持多客户端管理、数据广播、连接回调
+- **UDP 通信**：支持无连接数据报传输、广播和多播
 - **异步回调**：基于回调机制的事件处理
 - **RAII 管理**：自动管理资源生命周期
 - **异常处理**：完善的网络异常类型体系
+
+---
+
+## 核心类/函数
+
+### 核心类
+
+| 类名 | 说明 |
+|------|------|
+| `network_init` | 网络初始化类，RAII 方式管理网络子系统的初始化和清理 |
+| `scoped_connection` | 作用域连接管理，RAII 方式管理连接的生命周期 |
+| `socket` | 套接字基类，提供基础套接字操作 |
+| `tcp_client` | TCP 客户端类，支持连接、收发、回调 |
+| `tcp_server` | TCP 服务器类，支持监听、多客户端管理、广播 |
+| `udp_socket` | UDP 套接字类，支持无连接数据报传输 |
+
+### 核心函数
+
+| 函数 | 说明 |
+|------|------|
+| `init()` | 初始化网络子系统 |
+| `get_instance()` | 获取单例实例 |
 
 ---
 
@@ -30,7 +53,7 @@ Network 模块提供跨平台的网络通信功能，支持 Windows 和 Linux �
 
 ---
 
-## 快速开始
+## 使用示例
 
 ### 初始化网络模块
 
@@ -50,10 +73,6 @@ int main() {
     return 0;
 }
 ```
-
----
-
-## 使用示例
 
 ### TCP 客户端
 
@@ -111,7 +130,6 @@ void tcp_client_example() {
 ```cpp
 #include "network/network.hpp"
 #include <iostream>
-#include <unordered_map>
 
 void tcp_server_example() {
     network::network_init init;
@@ -121,11 +139,6 @@ void tcp_server_example() {
     // 设置客户端连接回调
     server.set_on_client_connected([](network::handle_type handle, const network::address& addr) {
         std::cout << "客户端连接: " << addr.to_string() << std::endl;
-    });
-    
-    // 设置客户端断开回调
-    server.set_on_client_disconnected([](network::handle_type handle) {
-        std::cout << "客户端断开: " << handle << std::endl;
     });
     
     // 设置数据接收回调
@@ -146,10 +159,6 @@ void tcp_server_example() {
     }
     
     std::cout << "服务器启动，监听端口: " << server.get_port() << std::endl;
-    std::cout << "活跃连接数: " << server.get_active_connections() << std::endl;
-    
-    // 运行中...
-    // server.stop(); // 停止服务器
 }
 ```
 
@@ -173,14 +182,6 @@ void udp_example() {
     
     std::cout << "UDP 套接字已绑定端口: " << udp.get_bound_port() << std::endl;
     
-    // 设置数据接收回调
-    udp.set_on_data_received([](const network::address& sender, 
-                                 const uint8_t* data, 
-                                 size_t length) {
-        std::cout << "收到来自 " << sender.to_string() 
-                  << " 的数据，长度: " << length << std::endl;
-    });
-    
     // 发送数据到指定地址
     network::address dest("127.0.0.1", 9999);
     const char* message = "Hello, UDP!";
@@ -200,62 +201,6 @@ void udp_example() {
                   << " 的数据: " 
                   << std::string(reinterpret_cast<char*>(buffer), bytes_received) 
                   << std::endl;
-    }
-    
-    // 解除绑定
-    udp.unbind();
-}
-```
-
-### 套接字配置
-
-```cpp
-#include "network/network.hpp"
-
-void socket_config_example() {
-    network::network_init init;
-    
-    // 创建自定义配置
-    network::socket_config config;
-    config.non_blocking = true;      // 非阻塞模式
-    config.reuse_address = true;     // 地址重用
-    config.reuse_port = true;        // 端口重用
-    config.keep_alive = true;        // 启用保活
-    config.send_buffer_size = 65536; // 发送缓冲区大小
-    config.recv_buffer_size = 65536; // 接收缓冲区大小
-    config.timeout_ms = 5000;        // 超时时间 5 秒
-    
-    // 使用配置创建套接字
-    network::tcp_client client(network::protocol_type::tcp, config);
-}
-```
-
-### 异常处理
-
-```cpp
-#include "network/network.hpp"
-#include <iostream>
-
-void exception_example() {
-    network::network_init init;
-    
-    network::tcp_client client;
-    
-    try {
-        client.connect("invalid.host.example", 8080);
-    } 
-    catch (const network::connection_refused_exception& e) {
-        std::cerr << "连接被拒绝: " << e.what() << std::endl;
-    }
-    catch (const network::connection_timeout_exception& e) {
-        std::cerr << "连接超时: " << e.what() << std::endl;
-    }
-    catch (const network::socket_exception& e) {
-        std::cerr << "套接字错误: " << e.what() 
-                  << ", 错误码: " << e.error_code() << std::endl;
-    }
-    catch (const network::network_exception& e) {
-        std::cerr << "网络错误: " << e.what() << std::endl;
     }
 }
 ```
@@ -304,60 +249,6 @@ network.hpp
 
 **Linux:**
 - POSIX socket API
-
----
-
-## API 参考
-
-### 类型定义 (types.hpp)
-
-```cpp
-// 协议类型
-enum class protocol_type : uint8_t {
-    tcp,    // TCP 协议
-    udp     // UDP 协议
-};
-
-// 地址族
-enum class address_family : uint8_t {
-    ipv4,       // IPv4
-    ipv6,       // IPv6
-    unspecified // 未指定
-};
-
-// 套接字状态
-enum class socket_state : uint8_t {
-    closed,     // 已关闭
-    opening,    // 正在打开
-    opened,     // 已打开
-    listening,  // 正在监听
-    connected,  // 已连接
-    error       // 错误
-};
-
-// 套接字配置
-struct socket_config {
-    bool non_blocking = false;      // 非阻塞模式
-    bool reuse_address = true;      // 地址重用
-    bool reuse_port = false;        // 端口重用
-    bool keep_alive = false;        // 保活机制
-    uint32_t send_buffer_size = 0;  // 发送缓冲区大小
-    uint32_t recv_buffer_size = 0;  // 接收缓冲区大小
-    uint32_t timeout_ms = 0;        // 超时时间
-};
-```
-
-### 异常类型 (network_error.hpp)
-
-| 异常类型 | 说明 |
-|----------|------|
-| `network_exception` | 网络异常基类 |
-| `socket_exception` | 套接字异常 |
-| `connection_refused_exception` | 连接被拒绝 |
-| `connection_timeout_exception` | 连接超时 |
-| `connection_reset_exception` | 连接重置 |
-| `would_block_exception` | 操作将阻塞 |
-| `invalid_socket_exception` | 无效套接字 |
 
 ---
 

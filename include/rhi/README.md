@@ -19,7 +19,7 @@ RHI（Render Hardware Interface）模块是 My_lib 的渲染抽象层，提供�
 
 - 版本：1.1.0
 - C++ 标准：C++20
-- 最后更新：2026-06-05
+- 最后更新：2026-06-08
 
 ---
 
@@ -36,7 +36,7 @@ RHI（Render Hardware Interface）模块是 My_lib 的渲染抽象层，提供�
 | **debug** | 调试工具，性能分析、资源检查、统计信息 | 无独立文档 |
 | **glfw** | GLFW 窗口集成 | 无独立文档 |
 | **sdl2** | SDL2 窗口集成 | 无独立文档 |
-| **webui** | Web UI 界面集成 | 无独立文档 |
+| **webui** | Web UI 集成，HTTP/WebSocket 服务器，浏览器端渲染 | [webui 模块](./webui/README.md) |
 | **window** | 窗口管理，事件系统、输入处理 | 无独立文档 |
 
 ---

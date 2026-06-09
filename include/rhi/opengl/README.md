@@ -346,3 +346,4 @@ try {
 - 版本：1.0.0
 - 要求 OpenGL 版本：4.6 Core Profile
 - GLSL 版本：450 core
+- 最后更新：2026-06-08
