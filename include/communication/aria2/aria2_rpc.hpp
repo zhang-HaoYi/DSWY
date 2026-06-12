@@ -43,13 +43,14 @@
  */
 
 #include "../../config.hpp"
+#include "../shared_detail.hpp"
+#include "detail/aria2_rpc_transport.hpp"
+#include "detail/aria2_daemon.hpp"
 #include <string>
 #include <vector>
 #include <map>
 #include <optional>
-#include <mutex>
 #include <memory>
-#include <atomic>
 #include <stdexcept>
 #include <cstdint>
 
@@ -265,56 +266,33 @@ public:
     static std::string version() { return "1.0.0"; }
 
 private:
-    /// 发送 RPC 请求
+    /// 发送 RPC 请求（委托给 transport_）
     rpc_response send_request(const std::string& method, 
                              const nlohmann::json& params = nlohmann::json::array());
-    /// 检测并启动 aria2c
-    void detect_and_start_aria2c();
-    /// 启动 aria2c 进程
-    void start_aria2c(const std::string& aria2c_path);
-    /// 停止 aria2c 进程
-    void stop_aria2c();
-    /// 检查进程是否运行
-    bool is_process_running() const;
-    /// 解析 URL
-    static std::pair<std::string, int> parse_url(const std::string& url);
     
-    std::string rpc_url_;       ///< RPC URL
-    std::string host_;          ///< 主机地址
-    int port_;                  ///< 端口号
-    bool auto_started_ = false; ///< 是否由客户端启动
-    std::mutex mutex_;          ///< 互斥锁
-    
-#ifdef _WIN32
-    void* process_handle_ = nullptr;  ///< 进程句柄（Windows）
-    uint32_t process_id_ = 0;         ///< 进程 ID
-#else
-    int process_id_ = 0;              ///< 进程 ID（Linux）
-#endif
-    
-    std::atomic<bool> stopping_{false}; ///< 停止标志
+    std::unique_ptr<detail::rpc_transport> transport_;  ///< RPC 传输层
+    std::unique_ptr<detail::daemon_manager> daemon_;    ///< aria2c 进程管理器
+    std::string rpc_url_;                               ///< RPC URL
 };
 
 namespace detail {
 
 /// 生成随机 ID
 std::string generate_id();
-/// 抛出错误
-[[noreturn]] void throw_error(const std::string& message);
-/// 获取路径分隔符
-char get_path_separator();
-/// 获取文件分隔符
-char get_file_separator();
-/// 检查可执行文件是否存在
-bool is_executable_exists(const std::filesystem::path& path);
 /// 在 PATH 中查找 aria2c
 std::string find_aria2c_in_path();
+/// 获取文件分隔符
+char get_file_separator();
 /// 检查端口是否监听
 bool is_port_listening(const std::string& host, int port, int timeout_sec = 2);
-/// Base64 编码
-std::string base64_encode(const std::string& data);
 /// 读取文件内容
 std::string read_file_content(const std::string& file_path);
+
+// 公共工具函数委托到 comm::detail（保持向后兼容）
+using comm::detail::throw_error;
+using comm::detail::get_path_separator;
+using comm::detail::is_executable_exists;
+using comm::detail::base64_encode;
 
 } // namespace detail
 

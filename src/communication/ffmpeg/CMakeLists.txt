@@ -13,6 +13,9 @@ if(MYLIB_ENABLE_FFMPEG)
     
     add_library(mylib_ffmpeg
         ffmpeg_wrapper.cpp
+        detail/ffmpeg_path_manager.cpp
+        detail/ffmpeg_encoder.cpp
+        detail/ffmpeg_probe.cpp
     )
 
     target_include_directories(mylib_ffmpeg

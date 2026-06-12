@@ -15,6 +15,8 @@ if(nlohmann_json_FOUND AND httplib_FOUND)
     
     add_library(mylib_aria2
         aria2_rpc.cpp
+        detail/aria2_rpc_transport.cpp
+        detail/aria2_daemon.cpp
     )
 
     target_include_directories(mylib_aria2

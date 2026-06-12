@@ -1,155 +1,99 @@
 /**
  * @file ffmpeg_wrapper.cpp
- * @brief FFmpeg C++ 封装库实现
+ * @brief FFmpeg C++ 封装库外观模式实现
+ * @details 委托给 detail::path_manager / detail::encoder / detail::probe
  */
 
 #include "communication/ffmpeg/ffmpeg_wrapper.hpp"
+#include "communication/shared_detail.hpp"
 #include "message/print.hpp"
 
-#include <iostream>
-#include <sstream>
-#include <fstream>
+#include <nlohmann/json.hpp>
 #include <cstdlib>
+#include <array>
+#include <sstream>
+#include <iomanip>
+#include <regex>
+#include <thread>
 #include <chrono>
 #include <filesystem>
+#include <cstdio>
+#include <fstream>
 #include <algorithm>
-#include <thread>
+#include <cmath>
 
 #ifdef _WIN32
     #include <windows.h>
 #else
     #include <unistd.h>
-    #include <sys/types.h>
     #include <sys/wait.h>
     #include <signal.h>
 #endif
 
 namespace ffmpeg {
 
+// ==================== detail 命名空间（向后兼容） ====================
+
 namespace detail {
 
-char get_path_separator() {
-#ifdef _WIN32
-    return ';';
-#else
-    return ':';
-#endif
-}
-
-bool is_executable_exists(const std::filesystem::path& path) {
-    std::error_code ec;
-    return std::filesystem::exists(path, ec) && std::filesystem::is_regular_file(path, ec);
-}
-
 std::string format_time(double seconds) {
-    int hours = static_cast<int>(seconds / 3600);
-    int minutes = static_cast<int>((seconds - hours * 3600) / 60);
+    if (seconds < 0) seconds = 0;
+
+    int hours = static_cast<int>(seconds) / 3600;
+    int minutes = (static_cast<int>(seconds) % 3600) / 60;
     double secs = seconds - hours * 3600 - minutes * 60;
-    
+
     std::ostringstream oss;
     oss << std::setfill('0') << std::setw(2) << hours << ":"
         << std::setfill('0') << std::setw(2) << minutes << ":"
-        << std::setfill('0') << std::setw(2) << static_cast<int>(secs) << "."
-        << std::setfill('0') << std::setw(2) << static_cast<int>((secs - static_cast<int>(secs)) * 100);
+        << std::setfill('0') << std::setw(2) << std::fixed << std::setprecision(2) << secs;
+
     return oss.str();
 }
 
 std::string escape_path(const std::string& path) {
-    // 检查是否包含空格或特殊字符
-    if (path.find(' ') != std::string::npos ||
-        path.find('"') != std::string::npos) {
-        return "\"" + path + "\"";
-    }
-    return path;
+    return detail::path_manager::escape_path(path);
 }
 
 } // namespace detail
 
-// ==================== 构造函数和析构函数 ====================
+// ==================== FFmpegWrapper (facade) ====================
 
-FFmpegWrapper::FFmpegWrapper(const std::string& ffmpeg_path) {
-    ffmpeg_path_ = find_ffmpeg(ffmpeg_path);
-    ffprobe_path_ = find_ffprobe();
-    
-    if (!ffmpeg_path_.empty()) {
-        print(MES::_inf, "<FFmpeg> 初始化成功，路径: " + ffmpeg_path_);
-    } else {
-        print(MES::_war, "<FFmpeg> 未找到 FFmpeg 可执行文件");
-    }
-    
-    if (!ffprobe_path_.empty()) {
-        print(MES::_err, "<FFmpeg> FFprobe 路径: " + ffprobe_path_);
+FFmpegWrapper::FFmpegWrapper(const std::string& ffmpeg_path)
+    : paths_(std::make_unique<detail::path_manager>(ffmpeg_path))
+    , encoder_(std::make_unique<detail::encoder>())
+    , probe_(std::make_unique<detail::probe>()) {
+
+    if (!ffmpeg_path.empty()) {
+        print(MES::_log, "FFmpegWrapper 初始化, 用户路径: " + ffmpeg_path);
     }
 }
 
 FFmpegWrapper::~FFmpegWrapper() = default;
 
-FFmpegWrapper::FFmpegWrapper(FFmpegWrapper&& other) noexcept
-    : ffmpeg_path_(std::move(other.ffmpeg_path_))
-    , ffprobe_path_(std::move(other.ffprobe_path_))
-    , progress_callback_(std::move(other.progress_callback_))
-    , output_callback_(std::move(other.output_callback_))
-    , error_callback_(std::move(other.error_callback_)) {
-}
-
-FFmpegWrapper& FFmpegWrapper::operator=(FFmpegWrapper&& other) noexcept {
-    if (this != &other) {
-        ffmpeg_path_ = std::move(other.ffmpeg_path_);
-        ffprobe_path_ = std::move(other.ffprobe_path_);
-        progress_callback_ = std::move(other.progress_callback_);
-        output_callback_ = std::move(other.output_callback_);
-        error_callback_ = std::move(other.error_callback_);
-    }
-    return *this;
-}
+FFmpegWrapper::FFmpegWrapper(FFmpegWrapper&&) noexcept = default;
+FFmpegWrapper& FFmpegWrapper::operator=(FFmpegWrapper&&) noexcept = default;
 
 // ==================== 路径管理 ====================
 
 bool FFmpegWrapper::is_available() const {
-    return !ffmpeg_path_.empty() && detail::is_executable_exists(ffmpeg_path_);
+    return paths_->is_available();
 }
 
 std::string FFmpegWrapper::get_ffmpeg_path() const {
-    return ffmpeg_path_;
+    return paths_->get_ffmpeg_path();
 }
 
 void FFmpegWrapper::set_ffmpeg_path(const std::string& path) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    if (detail::is_executable_exists(path)) {
-        ffmpeg_path_ = path;
-        print(MES::_inf, "<FFmpeg> 设置路径: " + path);
-    } else {
-        print(MES::_err, "<FFmpeg> 无效的路径: " + path);
-    }
+    paths_->set_ffmpeg_path(path);
 }
 
 std::string FFmpegWrapper::get_ffprobe_path() const {
-    return ffprobe_path_;
+    return paths_->get_ffprobe_path();
 }
 
 std::string FFmpegWrapper::get_version() {
-    if (!is_available()) {
-        return "FFmpeg 不可用";
-    }
-    
-    comm::ProcessPipe pipe;
-    pipe.init(ffmpeg_path_, {"-version"});
-    
-    if (!pipe.start()) {
-        return "无法获取版本信息";
-    }
-    
-    std::string output = pipe.read_output(5000);
-    
-    // 提取版本号
-    std::regex version_regex("ffmpeg version ([^\\s]+)");
-    std::smatch match;
-    if (std::regex_search(output, match, version_regex)) {
-        return "FFmpeg " + match[1].str();
-    }
-    
-    return "未知版本";
+    return paths_->get_version();
 }
 
 // ==================== 回调设置 ====================
@@ -174,24 +118,83 @@ void FFmpegWrapper::set_error_callback(OutputCallback callback) {
 TaskResult FFmpegWrapper::convert_video(
     const std::string& input,
     const std::string& output,
-    const std::vector<std::string>& options) {
-    
-    print(MES::_inf, "<FFmpeg> 视频转换: " + input + " -> " + output);
-    
-    std::vector<std::string> args;
-    args.push_back("-i");
-    args.push_back(input);
-    
-    // 添加用户选项
-    for (const auto& opt : options) {
-        args.push_back(opt);
+    const std::vector<std::string>& options_vec) {
+
+    if (!is_available()) {
+        return {false, -1, "", "FFmpeg 不可用，请先检查 FFmpeg 路径", ""};
     }
-    
-    // 覆盖输出文件
-    args.push_back("-y");
-    args.push_back(output);
-    
-    return execute_with_progress(args, input);
+
+    print(MES::_log, "视频转换: " + input + " -> " + output);
+
+    // 解析 vector 格式选项为 map
+    std::map<std::string, std::string> options;
+    for (size_t i = 0; i + 1 < options_vec.size(); i += 2) {
+        std::string key = options_vec[i];
+        std::string val = options_vec[i + 1];
+        if (key.size() > 1 && key[0] == '-') {
+            key = key.substr(1);
+        }
+        options[key] = val;
+    }
+    if (options_vec.size() % 2 == 1 && options_vec.back().size() > 1 && options_vec.back()[0] == '-') {
+        options[options_vec.back().substr(1)] = "";
+    }
+
+    // 处理特殊字符路径
+    std::string actual_input = input;
+    std::string actual_output = output;
+    std::string temp_dir;
+    bool needs_cleanup = false;
+
+    if (detail::path_manager::has_problematic_chars(input)) {
+        temp_dir = std::filesystem::temp_directory_path().string();
+        std::string temp_input = (std::filesystem::path(temp_dir) /
+            "ffmpeg_temp_input" + std::filesystem::path(input).extension().string()).string();
+        try {
+            std::filesystem::copy(input, temp_input,
+                std::filesystem::copy_options::overwrite_existing);
+            actual_input = temp_input;
+            needs_cleanup = true;
+            print(MES::_log, "输入路径含特殊字符，已复制到临时文件: " + temp_input);
+        } catch (const std::filesystem::filesystem_error& e) {
+            print(MES::_err, "无法创建临时文件: " + std::string(e.what()));
+        }
+    }
+
+    if (detail::path_manager::has_problematic_chars(output)) {
+        if (!temp_dir.empty()) {
+            actual_output = (std::filesystem::path(temp_dir) /
+                "ffmpeg_temp_output" + std::filesystem::path(output).extension().string()).string();
+            needs_cleanup = true;
+        }
+    }
+
+    auto args = encoder_->build_convert_args(actual_input, actual_output, options);
+    TaskResult result = execute_with_progress(args, actual_input);
+
+    if (result.success && actual_output != output) {
+        try {
+            std::filesystem::copy(actual_output, output,
+                std::filesystem::copy_options::overwrite_existing);
+            print(MES::_log, "临时文件已复制到目标路径: " + output);
+        } catch (const std::filesystem::filesystem_error& e) {
+            result.success = false;
+            result.error_message = "无法复制临时文件到目标路径: " + std::string(e.what());
+        }
+    }
+
+    // 清理临时文件
+    if (needs_cleanup) {
+        try {
+            if (actual_input != input)
+                std::filesystem::remove(actual_input);
+            if (actual_output != output)
+                std::filesystem::remove(actual_output);
+        } catch (...) {}
+    }
+
+    result.output_file = output;
+    return result;
 }
 
 TaskResult FFmpegWrapper::extract_audio(
@@ -199,28 +202,21 @@ TaskResult FFmpegWrapper::extract_audio(
     const std::string& output,
     const std::string& codec,
     const std::string& bitrate) {
-    
-    print(MES::_inf, "<FFmpeg> 音频提取: " + input + " -> " + output);
-    
-    std::vector<std::string> args;
-    args.push_back("-i");
-    args.push_back(input);
-    args.push_back("-vn");  // 不包含视频
-    
-    if (!codec.empty()) {
-        args.push_back("-acodec");
-        args.push_back(codec);
+
+    if (!is_available()) {
+        return {false, -1, "", "FFmpeg 不可用，请先检查 FFmpeg 路径", ""};
     }
-    
-    if (!bitrate.empty()) {
-        args.push_back("-ab");
-        args.push_back(bitrate);
-    }
-    
-    args.push_back("-y");
-    args.push_back(output);
-    
-    return execute_with_progress(args, input);
+
+    print(MES::_log, "音频提取: " + input + " -> " + output);
+
+    std::map<std::string, std::string> options;
+    if (!codec.empty()) options["codec:a"] = codec;
+    if (!bitrate.empty()) options["bitrate:a"] = bitrate;
+
+    auto args = encoder_->build_extract_audio_args(input, output, options);
+    TaskResult result = execute_with_progress(args, input);
+    result.output_file = output;
+    return result;
 }
 
 TaskResult FFmpegWrapper::compress_video(
@@ -228,25 +224,21 @@ TaskResult FFmpegWrapper::compress_video(
     const std::string& output,
     int crf,
     const std::string& preset) {
-    
-    print(MES::_inf, "<FFmpeg> 视频压缩: " + input + " -> " + output);
-    print(MES::_inf, "<FFmpeg> CRF: " + std::to_string(crf) + ", Preset: " + preset);
-    
-    std::vector<std::string> args;
-    args.push_back("-i");
-    args.push_back(input);
-    args.push_back("-c:v");
-    args.push_back("libx264");
-    args.push_back("-crf");
-    args.push_back(std::to_string(crf));
-    args.push_back("-preset");
-    args.push_back(preset);
-    args.push_back("-c:a");
-    args.push_back("copy");  // 音频直接复制
-    args.push_back("-y");
-    args.push_back(output);
-    
-    return execute_with_progress(args, input);
+
+    if (!is_available()) {
+        return {false, -1, "", "FFmpeg 不可用，请先检查 FFmpeg 路径", ""};
+    }
+
+    print(MES::_log, "视频压缩: " + input + " -> " + output);
+
+    std::map<std::string, std::string> options;
+    options["crf"] = std::to_string(crf);
+    options["preset"] = preset;
+
+    auto args = encoder_->build_compress_args(input, output, options);
+    TaskResult result = execute_with_progress(args, input);
+    result.output_file = output;
+    return result;
 }
 
 TaskResult FFmpegWrapper::trim_video(
@@ -254,23 +246,20 @@ TaskResult FFmpegWrapper::trim_video(
     const std::string& output,
     double start_time,
     double duration) {
-    
-    print(MES::_inf, "<FFmpeg> 视频裁剪: " + input + " -> " + output);
-    print(MES::_inf, "<FFmpeg> 开始时间: " + std::to_string(start_time) + "s, 时长: " + std::to_string(duration) + "s");
-    
-    std::vector<std::string> args;
-    args.push_back("-ss");
-    args.push_back(std::to_string(start_time));
-    args.push_back("-i");
-    args.push_back(input);
-    args.push_back("-t");
-    args.push_back(std::to_string(duration));
-    args.push_back("-c");
-    args.push_back("copy");  // 直接复制，不重新编码
-    args.push_back("-y");
-    args.push_back(output);
-    
-    return execute_with_progress(args, input);
+
+    if (!is_available()) {
+        return {false, -1, "", "FFmpeg 不可用，请先检查 FFmpeg 路径", ""};
+    }
+
+    print(MES::_log, "视频裁剪: " + input + " -> " + output +
+          " (从 " + std::to_string(start_time) + " 秒开始, 持续 " +
+          std::to_string(duration) + " 秒)");
+
+    std::map<std::string, std::string> options;
+    auto args = encoder_->build_trim_args(input, output, start_time, duration, options);
+    TaskResult result = execute_with_progress(args, input);
+    result.output_file = output;
+    return result;
 }
 
 TaskResult FFmpegWrapper::scale_video(
@@ -278,514 +267,367 @@ TaskResult FFmpegWrapper::scale_video(
     const std::string& output,
     int width,
     int height) {
-    
-    print(MES::_inf, "<FFmpeg> 视频缩放: " + input + " -> " + output);
-    print(MES::_inf, "<FFmpeg> 目标尺寸: " + std::to_string(width) + "x" + std::to_string(height));
-    
-    std::string scale_filter = std::to_string(width) + ":" + std::to_string(height);
-    
-    std::vector<std::string> args;
-    args.push_back("-i");
-    args.push_back(input);
-    args.push_back("-vf");
-    args.push_back("scale=" + scale_filter);
-    args.push_back("-c:a");
-    args.push_back("copy");  // 音频直接复制
-    args.push_back("-y");
-    args.push_back(output);
-    
-    return execute_with_progress(args, input);
+
+    if (!is_available()) {
+        return {false, -1, "", "FFmpeg 不可用，请先检查 FFmpeg 路径", ""};
+    }
+
+    print(MES::_log, "视频缩放: " + input + " -> " + output +
+          " (尺寸: " + std::to_string(width) + "x" + std::to_string(height) + ")");
+
+    std::map<std::string, std::string> options;
+    auto args = encoder_->build_scale_args(input, output, width, height, options);
+    TaskResult result = execute_with_progress(args, input);
+    result.output_file = output;
+    return result;
 }
 
 TaskResult FFmpegWrapper::take_screenshot(
     const std::string& input,
     const std::string& output,
     double time) {
-    
-    print(MES::_inf, "<FFmpeg> 截图: " + input + " @ " + std::to_string(time) + "s -> " + output);
-    
-    std::vector<std::string> args;
-    args.push_back("-ss");
-    args.push_back(std::to_string(time));
-    args.push_back("-i");
-    args.push_back(input);
-    args.push_back("-vframes");
-    args.push_back("1");
-    args.push_back("-y");
-    args.push_back(output);
-    
-    return execute_with_progress(args, input);
+
+    if (!is_available()) {
+        return {false, -1, "", "FFmpeg 不可用，请先检查 FFmpeg 路径", ""};
+    }
+
+    print(MES::_log, "截图: " + input + " -> " + output +
+          " (时间点: " + std::to_string(time) + " 秒)");
+
+    std::map<std::string, std::string> options;
+    auto args = encoder_->build_screenshot_args(input, output, time, options);
+    TaskResult result = execute_with_progress(args, input);
+    result.output_file = output;
+    return result;
 }
 
 TaskResult FFmpegWrapper::merge_audio_video(
     const std::string& video,
     const std::string& audio,
     const std::string& output) {
-    
-    print(MES::_inf, "<FFmpeg> 合并音视频: " + video + " + " + audio + " -> " + output);    
-    
-    std::vector<std::string> args;
-    args.push_back("-i");
-    args.push_back(video);
-    args.push_back("-i");
-    args.push_back(audio);
-    args.push_back("-c:v");
-    args.push_back("copy");  // 视频直接复制
-    args.push_back("-c:a");
-    args.push_back("aac");   // 音频编码为 AAC
-    args.push_back("-map");
-    args.push_back("0:v:0"); // 使用第一个输入的视频
-    args.push_back("-map");
-    args.push_back("1:a:0"); // 使用第二个输入的音频
-    args.push_back("-y");
-    args.push_back(output);
-    
-    return execute_with_progress(args, video);
+
+    if (!is_available()) {
+        return {false, -1, "", "FFmpeg 不可用，请先检查 FFmpeg 路径", ""};
+    }
+
+    print(MES::_log, "音视频合并: " + video + " + " + audio + " -> " + output);
+
+    std::map<std::string, std::string> options;
+    // 使用视频输入的视频流和音频输入的音频流
+    options["map"] = "0:v:0";
+    options["map"] = "1:a:0";
+
+    auto args = encoder_->build_merge_args(video, audio, output, options);
+
+    // 修正 merge_args 中的 -map 选项
+    // 因为 build_merge_args 不支持 map 选项，手动添加
+    std::vector<std::string> full_args;
+    full_args.push_back("-i");
+    full_args.push_back(detail::path_manager::escape_path(video));
+    full_args.push_back("-i");
+    full_args.push_back(detail::path_manager::escape_path(audio));
+    full_args.push_back("-map");
+    full_args.push_back("0:v:0");
+    full_args.push_back("-map");
+    full_args.push_back("1:a:0");
+    full_args.push_back("-c:v");
+    full_args.push_back("copy");
+    full_args.push_back("-c:a");
+    full_args.push_back("aac");
+    full_args.push_back("-shortest");
+    full_args.push_back("-y");
+    full_args.push_back(detail::path_manager::escape_path(output));
+
+    TaskResult result = execute_with_progress(full_args, video);
+    result.output_file = output;
+    return result;
 }
 
 TaskResult FFmpegWrapper::execute(const std::vector<std::string>& args) {
-    return execute_with_progress(args, "");
+    if (!is_available()) {
+        return {false, -1, "", "FFmpeg 不可用，请先检查 FFmpeg 路径", ""};
+    }
+
+    print(MES::_log, "执行自定义 ffmpeg 命令");
+
+    // 查找 -i 参数后的输入文件
+    std::string input_file;
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == "-i") {
+            input_file = args[i + 1];
+            break;
+        }
+    }
+
+    // 去掉引号
+    for (auto& arg : args) {
+        if (!arg.empty() && arg.front() == '"' && arg.back() == '"') {
+            input_file = arg.substr(1, arg.size() - 2);
+            break;
+        }
+    }
+
+    TaskResult result = execute_with_progress(args, input_file);
+    // 尝试从参数中提取输出文件（最后一个不是以 - 开头的参数）
+    for (auto it = args.rbegin(); it != args.rend(); ++it) {
+        if (!it->empty() && (*it)[0] != '-') {
+            result.output_file = *it;
+            break;
+        }
+    }
+
+    return result;
 }
 
 // ==================== 媒体信息 ====================
 
 std::optional<MediaInfo> FFmpegWrapper::get_media_info(const std::string& file_path) {
-    if (ffprobe_path_.empty()) {
-        print(MES::_err, "<FFmpeg> FFprobe 不可用");
+    if (!is_available()) return std::nullopt;
+
+    try {
+        auto detail_info = probe_->get_media_info(paths_->get_ffprobe_path(), file_path);
+
+        MediaInfo info;
+        info.filename = file_path;
+        info.format = detail_info.format_name;
+        info.duration = detail_info.duration;
+        info.bitrate = static_cast<double>(detail_info.bitrate);
+
+        auto video = detail_info.get_video_stream();
+        if (video) {
+            info.has_video = true;
+            info.video_codec = video->codec_name;
+            info.video_width = video->width;
+            info.video_height = video->height;
+        }
+
+        auto audio = detail_info.get_audio_stream();
+        if (audio) {
+            info.has_audio = true;
+            info.audio_codec = audio->codec_name;
+            info.audio_sample_rate = audio->sample_rate;
+            info.audio_channels = audio->channels;
+            info.audio_channel_layout = audio->channel_layout;
+        }
+
+        return info;
+    } catch (const std::exception& e) {
+        print(MES::_err, "获取媒体信息失败: " + std::string(e.what()));
         return std::nullopt;
     }
-    
-    print(MES::_inf, "<FFmpeg> 获取媒体信息: " + file_path);
-    
-    // 使用 ffprobe 获取 JSON 格式的信息
-    std::string output = execute_ffprobe({
-        "-v", "quiet",
-        "-print_format", "json",
-        "-show_format",
-        "-show_streams",
-        file_path
-    });
-    
-    if (output.empty()) {
-        print(MES::_err, "<FFmpeg> 无法获取媒体信息");
-        return std::nullopt;
-    }
-    
-    MediaInfo info;
-    info.filename = file_path;
-    
-    // 解析 JSON（简化解析，不使用外部 JSON 库）
-    // 提取时长
-    std::regex duration_regex("\"duration\"\\s*:\\s*\"([^\"]+)\"");
-    std::smatch match;
-    if (std::regex_search(output, match, duration_regex)) {
-        info.duration = std::stod(match[1].str());
-    }
-    
-    // 提取比特率
-    std::regex bitrate_regex("\"bit_rate\"\\s*:\\s*\"([^\"]+)\"");
-    if (std::regex_search(output, match, bitrate_regex)) {
-        info.bitrate = std::stod(match[1].str());
-    }
-    
-    // 提取格式
-    std::regex format_regex("\"format_name\"\\s*:\\s*\"([^\"]+)\"");
-    if (std::regex_search(output, match, format_regex)) {
-        info.format = match[1].str();
-    }
-    
-    // 解析视频流
-    std::regex video_codec_regex("\"codec_name\"\\s*:\\s*\"([^\"]+)\"[\\s\\S]*?\"codec_type\"\\s*:\\s*\"video\"");
-    if (std::regex_search(output, match, video_codec_regex)) {
-        info.has_video = true;
-        info.video_codec = match[1].str();
-    }
-    
-    // 提取视频宽度
-    std::regex width_regex("\"width\"\\s*:\\s*(\\d+)");
-    if (std::regex_search(output, match, width_regex)) {
-        info.video_width = std::stoi(match[1].str());
-    }
-    
-    // 提取视频高度
-    std::regex height_regex("\"height\"\\s*:\\s*(\\d+)");
-    if (std::regex_search(output, match, height_regex)) {
-        info.video_height = std::stoi(match[1].str());
-    }
-    
-    // 解析音频流
-    std::regex audio_codec_regex("\"codec_name\"\\s*:\\s*\"([^\"]+)\"[\\s\\S]*?\"codec_type\"\\s*:\\s*\"audio\"");
-    std::string::const_iterator search_start(output.cbegin());
-    if (std::regex_search(search_start, output.cend(), match, audio_codec_regex)) {
-        info.has_audio = true;
-        info.audio_codec = match[1].str();
-    }
-    
-    // 提取音频采样率
-    std::regex sample_rate_regex("\"sample_rate\"\\s*:\\s*\"([^\"]+)\"");
-    if (std::regex_search(output, match, sample_rate_regex)) {
-        info.audio_sample_rate = std::stoi(match[1].str());
-    }
-    
-    // 提取声道数
-    std::regex channels_regex("\"channels\"\\s*:\\s*(\\d+)");
-    if (std::regex_search(output, match, channels_regex)) {
-        info.audio_channels = std::stoi(match[1].str());
-    }
-    
-    return info;
 }
 
 double FFmpegWrapper::get_duration(const std::string& file_path) {
-    auto info = get_media_info(file_path);
-    return info.has_value() ? info->duration : 0.0;
+    return probe_->get_duration(paths_->get_ffprobe_path(), file_path);
 }
 
-// ==================== 工具函数 ====================
-
 bool FFmpegWrapper::is_video_file(const std::string& file_path) {
-    auto info = get_media_info(file_path);
-    return info.has_value() && info->has_video;
+    return probe_->is_video_file(paths_->get_ffprobe_path(), file_path);
 }
 
 bool FFmpegWrapper::is_audio_file(const std::string& file_path) {
-    auto info = get_media_info(file_path);
-    return info.has_value() && info->has_audio && !info->has_video;
+    return probe_->is_audio_file(paths_->get_ffprobe_path(), file_path);
 }
 
-// ==================== 私有方法 ====================
-
-std::string FFmpegWrapper::find_ffmpeg(const std::string& user_path) {
-    // 优先级 1：用户提供的路径
-    if (!user_path.empty()) {
-        if (detail::is_executable_exists(user_path)) {
-            print(MES::_log, "<FFmpeg> 使用用户指定路径: " + user_path);
-            return user_path;
-        }
-        print(MES::_war, "<FFmpeg> 用户指定路径无效: " + user_path);
-    }
-    
-    // 优先级 2：系统环境变量 PATH
-    std::string path_in_env = find_in_path("ffmpeg");
-    if (!path_in_env.empty()) {
-        print(MES::_log, "<FFmpeg> 在 PATH 中找到: " + path_in_env);
-        return path_in_env;
-    }
-    
-    // 优先级 3：程序所在目录/bin/FFMPEG/
-    std::string path_in_dir = find_in_program_dir("ffmpeg");
-    if (!path_in_dir.empty()) {
-        print(MES::_log, "<FFmpeg> 在程序目录中找到: " + path_in_dir);
-        return path_in_dir;
-    }
-    
-    print(MES::_err, "<FFmpeg> 未找到 FFmpeg 可执行文件");
-    return "";
-}
-
-std::string FFmpegWrapper::find_ffprobe() {
-    // 在 PATH 中查找
-    std::string path = find_in_path("ffprobe");
-    if (!path.empty()) {
-        return path;
-    }
-    
-    // 在程序目录中查找
-    path = find_in_program_dir("ffprobe");
-    if (!path.empty()) {
-        return path;
-    }
-    
-    // 根据 ffmpeg 路径推断 ffprobe 路径
-    if (!ffmpeg_path_.empty()) {
-        std::filesystem::path ffmpeg_dir = std::filesystem::path(ffmpeg_path_).parent_path();
-        std::string ffprobe_name =
-#ifdef _WIN32
-            "ffprobe.exe";
-#else
-            "ffprobe";
-#endif
-        std::filesystem::path ffprobe_path = ffmpeg_dir / ffprobe_name;
-        if (detail::is_executable_exists(ffprobe_path)) {
-            return ffprobe_path.string();
-        }
-    }
-    
-    return "";
-}
-
-std::string FFmpegWrapper::find_in_path(const std::string& exe_name) {
-    const char* path_env = std::getenv("PATH");
-    if (!path_env) return "";
-    
-    std::string path_str(path_env);
-    std::istringstream iss(path_str);
-    std::string path_dir;
-    char sep = detail::get_path_separator();
-    
-    std::string exe_name_with_ext = exe_name;
-#ifdef _WIN32
-    if (exe_name_with_ext.find(".exe") == std::string::npos) {
-        exe_name_with_ext += ".exe";
-    }
-#endif
-    
-    while (std::getline(iss, path_dir, sep)) {
-        if (path_dir.empty()) continue;
-        
-        std::filesystem::path full_path = std::filesystem::path(path_dir) / exe_name_with_ext;
-        if (detail::is_executable_exists(full_path)) {
-            return full_path.string();
-        }
-    }
-    
-    return "";
-}
-
-std::string FFmpegWrapper::find_in_program_dir(const std::string& exe_name) {
-    // 获取程序所在目录
-    std::filesystem::path exe_path = file::get_executable_path();
-    if (exe_path.empty()) return "";
-    
-    std::filesystem::path program_dir = exe_path.parent_path();
-    
-    std::string exe_name_with_ext = exe_name;
-#ifdef _WIN32
-    if (exe_name_with_ext.find(".exe") == std::string::npos) {
-        exe_name_with_ext += ".exe";
-    }
-#endif
-    
-    // 在 bin/FFMPEG/ 目录下查找
-    std::filesystem::path ffmpeg_path = program_dir / "bin" / "FFMPEG" / exe_name_with_ext;
-    if (detail::is_executable_exists(ffmpeg_path)) {
-        return ffmpeg_path.string();
-    }
-    
-    // 在 bin/ 目录下查找
-    ffmpeg_path = program_dir / "bin" / exe_name_with_ext;
-    if (detail::is_executable_exists(ffmpeg_path)) {
-        return ffmpeg_path.string();
-    }
-    
-    // 在程序目录下查找
-    ffmpeg_path = program_dir / exe_name_with_ext;
-    if (detail::is_executable_exists(ffmpeg_path)) {
-        return ffmpeg_path.string();
-    }
-    
-    return "";
-}
-
-std::optional<ProgressInfo> FFmpegWrapper::parse_progress(
-    const std::string& line,
-    double total_duration) {
-    
-    // FFmpeg 进度输出格式示例：
-    // frame=  123 fps= 30 q=28.0 size=   12345kB time=00:00:04.10 bitrate=24680.0kbits/s speed=1.23x
-    
-    ProgressInfo info;
-    
-    // 解析帧数
-    std::regex frame_regex("frame=\\s*(\\d+)");
-    std::smatch match;
-    if (std::regex_search(line, match, frame_regex)) {
-        info.frame = std::stoull(match[1].str());
-    } else {
-        return std::nullopt;  // 没有帧数信息，不是进度行
-    }
-    
-    // 解析时间
-    std::regex time_regex("time=(\\d{2}:\\d{2}:\\d{2}\\.\\d{2})");
-    if (std::regex_search(line, match, time_regex)) {
-        info.current_time = parse_time(match[1].str());
-    }
-    
-    // 解析比特率
-    std::regex bitrate_regex("bitrate=\\s*([\\d.]+)kbits/s");
-    if (std::regex_search(line, match, bitrate_regex)) {
-        info.bitrate = std::stod(match[1].str());
-    }
-    
-    // 解析速度
-    std::regex speed_regex("speed=\\s*([\\d.]+)x");
-    if (std::regex_search(line, match, speed_regex)) {
-        info.speed = std::stod(match[1].str());
-    }
-    
-    // 计算进度百分比
-    info.total_time = total_duration;
-    if (total_duration > 0 && info.current_time > 0) {
-        info.progress_percent = (info.current_time / total_duration) * 100.0;
-        if (info.progress_percent > 100.0) {
-            info.progress_percent = 100.0;
-        }
-    }
-    
-    // 估算总帧数
-    if (total_duration > 0 && info.speed > 0) {
-        // 假设帧率约为 30fps（粗略估算）
-        info.total_frames = static_cast<uint64_t>(total_duration * 30);
-    }
-    
-    info.status = "处理中";
-    return info;
-}
-
-double FFmpegWrapper::parse_time(const std::string& time_str) {
-    // 解析 HH:MM:SS.ms 格式
-    std::regex time_regex("(\\d{2}):(\\d{2}):(\\d{2})\\.(\\d{2})");
-    std::smatch match;
-    
-    if (std::regex_match(time_str, match, time_regex)) {
-        int hours = std::stoi(match[1].str());
-        int minutes = std::stoi(match[2].str());
-        int seconds = std::stoi(match[3].str());
-        int centiseconds = std::stoi(match[4].str());
-        
-        return hours * 3600.0 + minutes * 60.0 + seconds + centiseconds / 100.0;
-    }
-    
-    return 0.0;
-}
-
-std::string FFmpegWrapper::execute_ffprobe(const std::vector<std::string>& args) {
-    if (ffprobe_path_.empty()) {
-        print(MES::_err, "<FFmpeg> FFprobe 不可用");
-        return "";
-    }
-    
-    comm::ProcessPipe pipe;
-    pipe.init(ffprobe_path_, args);
-    
-    if (!pipe.start()) {
-        print(MES::_err, "<FFmpeg> 启动 FFprobe 失败");
-        return "";
-    }
-    
-    // 等待执行完成
-    while (pipe.is_running()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    
-    return pipe.read_output(1000);
-}
+// ==================== 内部执行（进程管理 + 进度监控） ====================
 
 TaskResult FFmpegWrapper::execute_with_progress(
     const std::vector<std::string>& args,
     const std::string& input_file) {
-    
+
     TaskResult result;
-    
-    if (!is_available()) {
-        result.error_message = "FFmpeg 不可用";
-        print(MES::_err, "<FFmpeg> " + result.error_message);
+    const std::string& ffmpeg_path = paths_->get_ffmpeg_path();
+
+    // 获取总时长
+    double total_duration = 0.0;
+    if (!input_file.empty() && paths_->is_available()) {
+        try {
+            total_duration = probe_->get_duration(paths_->get_ffprobe_path(), input_file);
+        } catch (...) {}
+    }
+
+    // 构建命令行
+    std::string cmd_line = "\"" + ffmpeg_path + "\"";
+    for (const auto& arg : args) {
+        cmd_line += " " + arg;
+    }
+    result.command_line = cmd_line;
+
+    print(MES::_log, "执行: " + cmd_line);
+
+    auto start_time = std::chrono::steady_clock::now();
+    unsigned int last_percent = 0;
+
+#ifdef _WIN32
+    // Windows 使用匿名管道读取输出
+    std::string full_cmd = cmd_line;
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = nullptr;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE h_read, h_write;
+    if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
+        result.error_message = "创建管道失败";
         return result;
     }
-    
-    // 获取总时长（用于计算进度百分比）
-    double total_duration = 0.0;
-    if (!input_file.empty() && !ffprobe_path_.empty()) {
-        total_duration = get_duration(input_file);
+    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.hStdOutput = h_write;
+    si.hStdError = h_write;
+    si.dwFlags |= STARTF_USESTDHANDLES;
+    ZeroMemory(&pi, sizeof(pi));
+
+    std::vector<char> cmd_buf(full_cmd.begin(), full_cmd.end());
+    cmd_buf.push_back('\0');
+
+    if (!CreateProcessA(nullptr, cmd_buf.data(), nullptr, nullptr,
+                         TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(h_read);
+        CloseHandle(h_write);
+        result.error_message = "创建 ffmpeg 进程失败，错误码: " + std::to_string(GetLastError());
+        print(MES::_err, result.error_message);
+        return result;
     }
-    
-    // 创建进程管道
-    comm::ProcessPipe pipe;
-    
-    // 构建参数：添加 -progress pipe:1 以输出进度信息
-    std::vector<std::string> full_args = args;
-    
-    // 设置输出回调
-    std::string output_buffer;
-    std::string error_buffer;
-    
-    pipe.set_output_callback([this, &output_buffer, total_duration](const std::string& data) {
-        output_buffer += data;
-        
-        // 逐行解析进度
-        std::istringstream iss(data);
-        std::string line;
-        while (std::getline(iss, line)) {
-            auto progress = parse_progress(line, total_duration);
-            if (progress.has_value()) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (progress_callback_) {
-                    progress_callback_(progress.value());
+    CloseHandle(h_write);
+
+    // 读取管道输出
+    std::string output_buf;
+    std::array<char, 4096> buffer;
+    DWORD bytes_read;
+
+    while (ReadFile(h_read, buffer.data(), static_cast<DWORD>(buffer.size() - 1),
+                    &bytes_read, nullptr) && bytes_read > 0) {
+        buffer[bytes_read] = '\0';
+        output_buf += buffer.data();
+
+        // 逐行处理
+        size_t pos = 0;
+        while ((pos = output_buf.find('\n')) != std::string::npos) {
+            std::string line = output_buf.substr(0, pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            output_buf.erase(0, pos + 1);
+
+            if (output_callback_) output_callback_(line);
+
+            if (progress_callback_ && total_duration > 0) {
+                auto progress = encoder_->parse_progress(line, total_duration);
+                if (progress && progress->percent != static_cast<int>(last_percent)) {
+                    last_percent = progress->percent;
+                    ProgressInfo fp;
+                    fp.progress_percent = static_cast<double>(progress->percent);
+                    fp.current_time = progress->processed_duration;
+                    fp.total_time = total_duration;
+                    if (!progress->bitrate.empty()) {
+                        try { fp.bitrate = std::stod(progress->bitrate); } catch (...) {}
+                    }
+                    fp.speed = progress->speed;
+                    if (!progress->frame.empty()) {
+                        try { fp.frame = std::stoull(progress->frame); } catch (...) {}
+                    }
+                    fp.status = "处理中";
+                    progress_callback_(fp);
                 }
             }
         }
-        
-        // 调用用户输出回调
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (output_callback_) {
-            output_callback_(data);
+
+        if (cancel_flag_.load()) {
+            TerminateProcess(pi.hProcess, 1);
+            print(MES::_log, "用户取消了 ffmpeg 任务");
+            break;
         }
-    });
-    
-    pipe.set_error_callback([this, &error_buffer](const std::string& data) {
-        error_buffer += data;
-        
-        // FFmpeg 的进度信息通常输出到 stderr
-        std::istringstream iss(data);
-        std::string line;
-        while (std::getline(iss, line)) {
-            // 检查是否是进度行
-            if (line.find("frame=") != std::string::npos) {
-                // 进度信息在 error 回调中处理
-            }
-        }
-        
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (error_callback_) {
-            error_callback_(data);
-        }
-    });
-    
-    // 初始化并启动进程
-    pipe.init(ffmpeg_path_, full_args);
-    
-    auto start_time = std::chrono::high_resolution_clock::now();
-    
-    if (!pipe.start()) {
-        result.error_message = "启动 FFmpeg 进程失败";
-        print(MES::_err, "<FFmpeg> " + result.error_message);
+    }
+
+    DWORD exit_code;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    result.exit_code = static_cast<int>(exit_code);
+    result.success = (exit_code == 0);
+
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(h_read);
+
+#else
+    // POSIX 使用 popen
+    FILE* pipe = popen(cmd_line.c_str(), "r");
+    if (!pipe) {
+        result.error_message = "创建 ffmpeg 进程失败";
+        print(MES::_err, result.error_message);
         return result;
     }
-    
-    print(MES::_inf, "<FFmpeg> 任务开始执行");
-    
-    // 等待进程完成
-    while (pipe.is_running()) {
+
+    std::array<char, 4096> buffer;
+    std::string line_buf;
+
+    while (fgets(buffer.data(), buffer.size(), pipe) != nullptr) {
+        std::string chunk(buffer.data());
+        line_buf += chunk;
+
+        size_t pos = 0;
+        std::string remaining = line_buf;
+        while ((pos = remaining.find('\n')) != std::string::npos) {
+            std::string line = remaining.substr(0, pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            remaining.erase(0, pos + 1);
+
+            if (output_callback_) output_callback_(line);
+
+            if (progress_callback_ && total_duration > 0) {
+                auto progress = encoder_->parse_progress(line, total_duration);
+                if (progress && progress->percent != static_cast<int>(last_percent)) {
+                    last_percent = progress->percent;
+                    ProgressInfo fp;
+                    fp.progress_percent = static_cast<double>(progress->percent);
+                    fp.current_time = progress->processed_duration;
+                    fp.total_time = total_duration;
+                    if (!progress->bitrate.empty()) {
+                        try { fp.bitrate = std::stod(progress->bitrate); } catch (...) {}
+                    }
+                    fp.speed = progress->speed;
+                    if (!progress->frame.empty()) {
+                        try { fp.frame = std::stoull(progress->frame); } catch (...) {}
+                    }
+                    fp.status = "处理中";
+                    progress_callback_(fp);
+                }
+            }
+        }
+        line_buf = remaining;
+
         if (cancel_flag_.load()) {
-            pipe.stop();
-            result.error_message = "任务已取消";
-            print(MES::_war, "<FFmpeg> " + result.error_message);
+            pclose(pipe);
+#ifdef __linux__
+            kill(0, SIGTERM);
+#endif
+            result.exit_code = -1;
+            result.success = false;
+            result.error_message = "用户取消";
+            print(MES::_log, "用户取消了 ffmpeg 任务");
             return result;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    
-    auto end_time = std::chrono::high_resolution_clock::now();
-    result.elapsed_time = std::chrono::duration<double>(end_time - start_time).count();
-    
-    // 获取退出码
-    result.exit_code = static_cast<int>(pipe.get_exit_code());
+
+    result.exit_code = pclose(pipe);
     result.success = (result.exit_code == 0);
-    
-    // 获取输出（已经在回调中收集，不再阻塞读取）
-    result.output = output_buffer;
-    result.error_output = error_buffer;
-    
+#endif
+
+    auto end_time = std::chrono::steady_clock::now();
+    result.elapsed_time = std::chrono::duration<double>(end_time - start_time).count();
+
     if (result.success) {
-        print(MES::_inf, "<FFmpeg> 任务完成，耗时: " + std::to_string(result.elapsed_time) + " 秒");
+        print(MES::_inf, "ffmpeg 任务执行成功, 耗时: " +
+              std::to_string(result.elapsed_time) + " 秒");
     } else {
-        result.error_message = "FFmpeg 执行失败，退出码: " + std::to_string(result.exit_code);
-        print(MES::_err, "<FFmpeg> " + result.error_message);
-        if (!result.error_output.empty()) {
-            print(MES::_err, "<FFmpeg> 错误输出: " + result.error_output.substr(0, 500));
-        }
+        result.error_message = "ffmpeg 进程退出，退出码: " + std::to_string(result.exit_code);
+        print(MES::_err, result.error_message);
     }
-    
+
     return result;
 }
 

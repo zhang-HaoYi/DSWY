@@ -5,6 +5,7 @@ add_library(mylib_communication
     communication.cpp
     process_pipe.cpp
     shell.cpp
+    ../shared_detail.cpp
 )
 
 target_include_directories(mylib_communication PUBLIC

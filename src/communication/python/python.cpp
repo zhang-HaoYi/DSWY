@@ -13,18 +13,8 @@ namespace python {
 
 static std::filesystem::path g_python_path;
 
-std::filesystem::path& get_python_path() {
+std::filesystem::path get_python_path() {
     return g_python_path;
-}
-
-bool set_venv_python() {
-    if (!venv_exist()) {
-        print(MES::_err, "<Python> 虚拟环境不存在");
-        return false;
-    }
-
-    g_python_path = get_venv_python_path();
-    return true;
 }
 
 bool check_python() {

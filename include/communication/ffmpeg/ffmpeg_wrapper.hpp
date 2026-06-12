@@ -44,6 +44,10 @@
 #include "../../config.hpp"
 #include "../../file/path.hpp"
 #include "../process_pipe.hpp"
+#include "../shared_detail.hpp"
+#include "detail/ffmpeg_path_manager.hpp"
+#include "detail/ffmpeg_encoder.hpp"
+#include "detail/ffmpeg_probe.hpp"
 
 #include <string>
 #include <vector>
@@ -424,93 +428,25 @@ public:
     static std::string version() { return "1.0.0"; }
 
 private:
-    /**
-     * @brief 查找 FFmpeg 可执行文件
-     * @param user_path 用户提供的路径
-     * @return FFmpeg 路径，未找到返回空
-     */
-    std::string find_ffmpeg(const std::string& user_path = "");
-    
-    /**
-     * @brief 查找 FFprobe 可执行文件
-     * @return FFprobe 路径，未找到返回空
-     */
-    std::string find_ffprobe();
-    
-    /**
-     * @brief 在 PATH 环境变量中查找可执行文件
-     * @param exe_name 可执行文件名
-     * @return 找到的路径，未找到返回空
-     */
-    std::string find_in_path(const std::string& exe_name);
-    
-    /**
-     * @brief 在程序目录中查找可执行文件
-     * @param exe_name 可执行文件名
-     * @return 找到的路径，未找到返回空
-     */
-    std::string find_in_program_dir(const std::string& exe_name);
-    
-    /**
-     * @brief 解析进度信息
-     * @param line FFmpeg 输出行
-     * @param total_duration 总时长（用于计算百分比）
-     * @return 解析出的进度信息
-     */
-    std::optional<ProgressInfo> parse_progress(
-        const std::string& line,
-        double total_duration = 0.0
-    );
-    
-    /**
-     * @brief 解析时间字符串（HH:MM:SS.ms）
-     * @param time_str 时间字符串
-     * @return 时间（秒）
-     */
-    double parse_time(const std::string& time_str);
-    
-    /**
-     * @brief 执行 FFprobe 命令
-     * @param args FFprobe 参数
-     * @return 输出结果
-     */
-    std::string execute_ffprobe(const std::vector<std::string>& args);
-    
-    /**
-     * @brief 执行任务并监控进度
-     * @param args FFmpeg 参数
-     * @param input_file 输入文件（用于获取时长）
-     * @return 任务结果
-     */
+    /// 内部执行任务（委托给 encoder_）
     TaskResult execute_with_progress(
         const std::vector<std::string>& args,
         const std::string& input_file = ""
     );
-    
-    std::string ffmpeg_path_;            ///< FFmpeg 可执行文件路径
-    std::string ffprobe_path_;           ///< FFprobe 可执行文件路径
-    std::mutex mutex_;                   ///< 互斥锁
+
+    std::unique_ptr<detail::path_manager> paths_;  ///< 路径管理器
+    std::unique_ptr<detail::encoder> encoder_;      ///< 编码器
+    std::unique_ptr<detail::probe> probe_;          ///< 媒体探针
+
+    std::mutex mutex_;                     ///< 互斥锁
     std::atomic<bool> cancel_flag_{false}; ///< 取消标志
-    
-    ProgressCallback progress_callback_; ///< 进度回调
-    OutputCallback output_callback_;     ///< 输出回调
-    OutputCallback error_callback_;      ///< 错误回调
+
+    ProgressCallback progress_callback_;   ///< 进度回调
+    OutputCallback output_callback_;       ///< 输出回调
+    OutputCallback error_callback_;        ///< 错误回调
 };
 
 namespace detail {
-
-/**
- * @brief 获取路径分隔符
- * @return 路径分隔符
- */
-char get_path_separator();
-
-/**
- * @brief 检查可执行文件是否存在
- * @param path 文件路径
- * @return 是否存在
- */
-bool is_executable_exists(const std::filesystem::path& path);
 
 /**
  * @brief 格式化时间字符串
@@ -525,6 +461,10 @@ std::string format_time(double seconds);
  * @return 转义后的路径
  */
 std::string escape_path(const std::string& path);
+
+// 公共工具函数委托到 comm::detail（保持向后兼容）
+using comm::detail::get_path_separator;
+using comm::detail::is_executable_exists;
 
 } // namespace detail
 

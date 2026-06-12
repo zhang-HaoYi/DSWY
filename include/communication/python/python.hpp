@@ -13,13 +13,8 @@
  * 使用示例：
  * @code
  * #include <mylib/python/python.hpp>
- * #include <mylib/python/venv.hpp>
  * 
- * // 使用虚拟环境
- * python::set_venv(".venv");
- * python::set_venv_python();
- * 
- * // 或直接设置 Python 路径
+ * // 设置 Python 路径
  * python::set_python("python3");
  * 
  * // 执行脚本
@@ -35,25 +30,11 @@ namespace python {
 
 /**
  * @brief 获取 Python 路径
- * @return Python 可执行文件路径的引用
+ * @return Python 可执行文件路径
  * 
  * 可用于检查当前设置的 Python 路径
  */
-MYLIB_API std::filesystem::path& get_python_path();
-
-/**
- * @brief 使用虚拟环境
- * @return 是否成功
- * 
- * 将 Python 路径设置为当前虚拟环境中的 Python
- * 需要先通过 set_venv() 创建或设置虚拟环境
- * 
- * @code
- * python::set_venv(".venv");
- * python::set_venv_python();  // 切换到虚拟环境
- * @endcode
- */
-MYLIB_API bool set_venv_python();
+MYLIB_API std::filesystem::path get_python_path();
 
 /**
  * @brief 检测 Python 环境
