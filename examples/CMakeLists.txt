@@ -223,11 +223,4 @@ target_link_libraries(ai_cli PRIVATE
 #     target_link_libraries(example_yolov8 PRIVATE mylib_message)
 # endif()
 
-# ==============================================================================
-# 音视频工具箱
-# ==============================================================================
-if(nlohmann_json_FOUND)
-    add_subdirectory(音视频工具箱)
-else()
-    message(STATUS "音视频工具箱: 跳过 (缺少 nlohmann_json)")
-endif()
+
