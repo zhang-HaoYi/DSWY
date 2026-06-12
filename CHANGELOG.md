@@ -2,8 +2,33 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.0.0
-**更新日期**: 2026-06-09
+**最新版本**: 1.1.0
+**更新日期**: 2026-06-12
+
+---
+
+## [2026-06-12] - 终端 UI 重构
+
+### 重构
+- **terminal_ui.h**: 移除 25 个免费函数包装器，统一原始模式 / 按键读取管理
+- **canvas.h**: 单缓冲差异渲染，修复双缓冲不一致 Bug，新增全局背景色机制
+- **color.h**: 更新 OpenCode 主题为 Catppuccin 衍生配色，新增 `minimal`/`light` 主题
+- **primitives.h**: 合并进度条函数，默认使用 OpenCode 配色，移除内联 UTF-8 解析
+- **types.h**: 移除 `text_width` 命名空间（迁移至 `text_utils.h`）
+- **text_input.h**: 从 923 行精简至 ~320 行，复用终端管理器 / text_utils
+- **interactive_menu.h**: 从 539 行精简至 ~310 行，复用终端管理器
+- **新增 `text_utils.h`**: 集中 UTF-8 编解码 / 宽度计算 / 截断，消除 6 处重复
+- **ansi.hpp**: `reset` 改为可运行时修改的 `inline std::string`
+- **总代码量**: ~3700 行 → ~1750 行 (-53%)
+
+### 测试与示例
+- **新增 `test_terminal_ui.cpp`**: 8 组逻辑单元测试（types/color/text_utils/canvas/primitives/manager/text_input/menu）
+- **新增 `demo_terminal_ui.cpp`**: 可视化终端 UI 展示（配色/边框/进度条动画/控件/表格/阴影）
+
+### 文档
+- 更新 `include/UI/Terminal/README.md`：完整 API 文档、架构说明、使用示例
+- 更新 `include/UI/README.md`：终端 UI 模块概述
+- 更新 `CHANGELOG.md`、`README.md`、`CONTEXT.md`
 
 ---
 

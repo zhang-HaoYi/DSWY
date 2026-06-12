@@ -12,16 +12,18 @@
 - **Audio**：音频系统模块，基于工厂模式，支持SDL2后端
 - **CV_frame**：计算机视觉模块
 - **Compatible**：兼容层，支持YOLOv8等模型
+- **UI/Terminal**：终端用户界面模块
 
-## 当前状态 (2026-06-08)
+## 当前状态 (2026-06-12)
 
 ### 最近完成
-1. **音频模块实现** ✅
-   - 基于工厂模式的音频系统
-   - SDL2音频后端实现（SDL_mixer）
-   - 与SDL2和GLFW窗口框架兼容
-   - 黑盒调用接口
-   - 支持多轨道混音
+1. **终端 UI 重构** ✅
+   - API 简化：移除 25 个免费函数包装器
+   - 代码量 -53%（~3700 行 → ~1750 行）
+   - Canvas 单缓冲差异渲染 + 全局背景色
+   - OpenCode 风格主题（Catppuccin 配色）
+   - 统一原始模式管理，消除 6 处 UTF-8 重复
+   - 可视化展示 demo + 8 组逻辑单元测试
 
 2. **RHI计算着色器集成** ✅
    - 新增 `gpu_dispatch.h`
@@ -38,9 +40,9 @@
 - GPU反向传播实现
 
 ### 待完成
-- 完整测试覆盖
+- GPU反向传播测试
 - 性能基准测试
-- 文档完善
+- 更多终端 UI 控件（进度条动画自动刷新等）
 
 ## 技术架构
 
@@ -71,6 +73,26 @@ GPU后端 (DX12/OpenGL)
 计算着色器 (GLSL/HLSL)
 ```
 
+### 终端 UI 架构
+```
+terminal_ui_manager (全局管理器)
+    ↓ 管理
+canvas (画布引擎)
+    ├── 单缓冲差异渲染
+    ├── 全局背景色 (ansi::reset 重定向)
+    └── dirty_rect 脏区域追踪
+        ↓
+primitives (绘制原语)
+    ├── 文本对齐 / 多行文本
+    ├── 进度条 / 表格
+    ├── 边框 / 阴影 / 按钮
+    └── 复选框 / 单选框
+        ↓
+control (交互控件)
+    ├── text_input (文本输入)
+    └── interactive_menu (菜单)
+```
+
 ### 关键文件
 - `include/audio/audio_types.h` - 音频类型定义
 - `include/audio/audio_interface.h` - 音频抽象接口
@@ -80,6 +102,15 @@ GPU后端 (DX12/OpenGL)
 - `include/AI/network/Compatible/compatible_gpu_backend.h` - 兼容GPU管理器
 - `include/rhi/compute_shader.h` - RHI计算着色器调度器
 - `include/AI/network/gpu/gpu_backend.h` - GPU后端
+- `include/UI/Terminal/terminal_ui.h` - 终端UI管理器
+- `include/UI/Terminal/canvas.h` - 画布核心
+- `include/UI/Terminal/primitives.h` - 绘制原语
+- `include/UI/Terminal/color.h` - 颜色系统与多主题
+- `include/UI/Terminal/text_utils.h` - UTF-8工具
+- `include/UI/Terminal/control/text_input.h` - 文本输入控件
+- `include/UI/Terminal/control/interactive_menu.h` - 菜单控件
+- `examples/test_terminal_ui.cpp` - 单元测试
+- `examples/demo_terminal_ui.cpp` - 可视化展示
 
 ## 开发环境
 
@@ -147,10 +178,11 @@ GPU后端 (DX12/OpenGL)
    - 完善测试覆盖
    - 优化内存管理
 
-3. **文档完善**
-   - 补充API文档
-   - 添加使用示例
-   - 完善架构说明
+3. **终端 UI 完善**
+   - 进度条动画自动刷新（spinner 组件）
+   - 列表/树形视图控件
+   - 终端尺寸变化监听
+   - POSIX 兼容原始模式
 
 ## 相关文档
 

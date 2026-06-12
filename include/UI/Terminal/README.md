@@ -1,495 +1,249 @@
-# Terminal UI 模块
+# Terminal UI — 终端用户界面模块
 
-基于画布的终端用户界面库，提供双缓冲渲染、丰富的颜色支持和交互控件。
-
-## 模块概述
-
-Terminal UI 模块是一个轻量级的终端界面库，以画布（Canvas）为核心设计，支持：
-
-- **双缓冲渲染**：消除闪烁，流畅显示
-- **多颜色模式**：16色、256色、RGB真彩色
-- **中英文支持**：自动处理 CJK 字符宽度
-- **国际化**：集成语言通配功能
-- **跨平台**：Windows / Linux / macOS
-- **交互控件**：交互式菜单、文本输入框
-
-> 注意：本库不支持鼠标输入功能。
-
-## 版本信息
-
-- **版本**: 1.0.0
-- **更新日期**: 2026-06
+提供基于 Canvas 的终端用户界面系统，支持字符/颜色/样式的精确绘制，
+支持 UTF-8/CJK 字符、差异渲染、交互式控件。
 
 ## 文件结构
 
 ```
-Terminal/
-├── control/                 # 交互控件
-│   ├── control.h           # 控件聚合头文件
-│   ├── interactive_menu.h  # 交互式菜单
-│   └── text_input.h        # 文本输入框
-├── canvas.h                # 画布核心
-├── color.h                 # 颜色系统
-├── i18n.h                  # 国际化支持
-├── primitives.h            # 图形绘制原语
-├── terminal_ui.h           # 主入口
-└── types.h                 # 基础类型定义
-```
-
-## 快速开始
-
-### 基础初始化
-
-```cpp
-#include "UI/Terminal/terminal_ui.h"
-
-int main() {
-    // 初始化终端 UI 库
-    ui::terminal::terminal_config config;
-    config.enable_utf8 = true;
-    config.enable_ansi_colors = true;
-    config.clear_screen_on_init = true;
-    
-    ui::terminal::initialize(config);
-    
-    // ... 你的代码 ...
-    
-    ui::terminal::shutdown();
-    return 0;
-}
-```
-
-### 创建画布并绘制
-
-```cpp
-#include "UI/Terminal/terminal_ui.h"
-
-using namespace ui::terminal;
-
-void draw_example() {
-    // 创建全屏画布
-    canvas cvs = create_full_screen_canvas();
-    cvs.clear();
-    
-    // 绘制边框
-    cvs.draw_border(cvs.bounds(), border_style::rounded, colors::cyan);
-    
-    // 绘制标题
-    rect title_area{2, 0, cvs.width() - 4, 1};
-    primitives::draw_aligned_text(cvs, title_area, "欢迎使用终端 UI",
-                                  horizontal_align::center, vertical_align::top,
-                                  colors::cyan, colors::default_color,
-                                  cell_flags::bold);
-    
-    // 绘制文本
-    cvs.draw_text(5, 5, "Hello, 世界!", colors::green);
-    
-    // 绘制进度条
-    rect progress_area{5, 10, 30, 1};
-    primitives::draw_progress_bar(cvs, progress_area, 0.75f,
-                                  colors::cyan, colors::default_color,
-                                  colors::bright_black, colors::default_color);
-    
-    // 渲染到终端
-    cvs.render();
-}
-```
-
-### 使用交互菜单
-
-```cpp
-#include "UI/Terminal/control/control.h"
-
-int main() {
-    ui::interactive_menu menu;
-    
-    menu.set_title("主菜单");
-    menu.set_subtitle("请选择操作");
-    
-    menu.add_item({1, "新建文件", "创建一个新文件"});
-    menu.add_item({2, "打开文件", "打开现有文件"});
-    menu.add_item({3, "设置", "配置程序选项"});
-    menu.add_item({4, "退出", "退出程序"});
-    
-    auto result = menu.run();
-    
-    if (result.action == ui::menu_action::selected) {
-        switch (result.selected_id) {
-            case 1: /* 新建文件 */ break;
-            case 2: /* 打开文件 */ break;
-            case 3: /* 设置 */ break;
-            case 4: /* 退出 */ break;
-        }
-    }
-    
-    return 0;
-}
-```
-
-### 使用文本输入
-
-```cpp
-#include "UI/Terminal/control/control.h"
-
-using namespace ui::terminal;
-
-void input_example() {
-    // 简单文本输入
-    std::string name = input_text("请输入用户名:", "默认值");
-    
-    // 密码输入
-    std::string password = input_password("请输入密码:");
-    
-    // 自定义输入框
-    rect input_area{10, 5, 40, 3};
-    text_input_config config;
-    config.placeholder = "在此输入...";
-    config.max_length = 100;
-    config.border = border_style::rounded;
-    config.border_fg = colors::cyan;
-    
-    text_input input(input_area, config);
-    auto result = input.run(10, 5);
-    
-    if (result.confirmed) {
-        std::cout << "输入内容: " << result.text << std::endl;
-    }
-}
-```
-
-## 核心组件说明
-
-### terminal_ui.h - 终端UI库标准入口
-
-提供统一的终端UI库入口点，包含初始化、工具函数和便捷接口。
-
-**核心类：`terminal_ui_manager`**
-
-| 方法 | 说明 |
-|------|------|
-| `initialize(config)` | 初始化终端UI库 |
-| `shutdown()` | 关闭终端UI库 |
-| `clear_screen()` | 清屏 |
-| `hide_cursor()` / `show_cursor()` | 隐藏/显示光标 |
-| `set_cursor_position(x, y)` | 设置光标位置 |
-| `set_color(fg, bg)` | 设置颜色 |
-| `print_at(x, y, text)` | 在指定位置打印文本 |
-| `create_canvas(width, height)` | 创建画布 |
-| `create_full_screen_canvas()` | 创建全屏画布 |
-
-**配置结构：`terminal_config`**
-
-```cpp
-struct terminal_config {
-    bool enable_utf8 = true;                    // 启用 UTF-8
-    bool enable_ansi_colors = true;             // 启用 ANSI 颜色
-    bool hide_cursor_during_render = true;      // 渲染时隐藏光标
-    bool clear_screen_on_init = false;          // 初始化时清屏
-    terminal_color default_background;          // 默认背景色
-    terminal_color default_foreground;          // 默认前景色
-};
-```
-
-### types.h - 基础类型
-
-| 类型 | 说明 |
-|------|------|
-| `point` | 二维坐标点 (x, y) |
-| `size` | 尺寸结构 (width, height) |
-| `rect` | 矩形区域 (x, y, width, height) |
-| `cell` | 画布单元格（字符 + 颜色 + 样式） |
-| `cell_flags` | 单元格属性（粗体、斜体、下划线等） |
-| `horizontal_align` | 水平对齐（左/中/右） |
-| `vertical_align` | 垂直对齐（上/中/下） |
-| `border_style` | 边框样式（单线/双线/圆角等） |
-| `fill_mode` | 填充模式（轮廓/填充） |
-| `direction` | 线条方向（水平/垂直） |
-
-**文本宽度计算工具：`text_width`**
-
-```cpp
-// 判断字符是否为宽字符（CJK字符等）
-bool is_wide_char(char32_t c);
-
-// 获取字符的显示宽度（1或2）
-int char_width(char32_t c);
-
-// 计算UTF-8字符串的显示宽度
-int calculate_width(std::string_view text);
-
-// 在指定宽度内截断UTF-8字符串
-std::string truncate_by_width(std::string_view text, int max_width);
-```
-
-### color.h - 颜色系统
-
-支持多种颜色模式：16色标准色、256色索引、RGB真彩色。
-
-**颜色类：`terminal_color`**
-
-```cpp
-// 16 色标准色
-auto red = terminal_color::from_standard(color::red);
-
-// 256 色索引
-auto orange = terminal_color::from_256(215);
-
-// RGB 真彩色
-auto pink = terminal_color::from_rgb(255, 192, 203);
-auto purple = terminal_color::from_hex(0x800080);
-
-// 默认颜色
-auto default_col = terminal_color::default_color();
-auto transparent = terminal_color::transparent();
-
-// 转换为 ANSI 转义序列
-std::string fg_ansi = color.to_foreground_ansi();
-std::string bg_ansi = color.to_background_ansi();
-```
-
-**预定义颜色（`colors` 命名空间）**
-
-```cpp
-colors::cyan          // 青色
-colors::bright_black  // 亮黑（深灰）
-colors::orange        // 橙色 (RGB)
-colors::pink          // 粉色 (RGB)
-colors::opencode::bg  // 主题背景色
-colors::opencode::fg  // 主题前景色
-colors::opencode::accent  // 主题强调色
-```
-
-**样式转义序列：`style_escape`**
-
-```cpp
-style_escape::bold();         // 粗体
-style_escape::dim();          // 暗淡
-style_escape::italic();       // 斜体
-style_escape::underline();    // 下划线
-style_escape::blink();        // 闪烁
-style_escape::reverse();      // 反色
-style_escape::hidden();       // 隐藏
-style_escape::strikethrough(); // 删除线
-```
-
-### canvas.h - 画布核心
-
-核心画布实现，提供双缓冲机制和各种绘制操作。
-
-**核心类：`canvas`**
-
-| 方法 | 说明 |
-|------|------|
-| `clear()` | 清空画布 |
-| `fill(cell)` | 填充单元格 |
-| `set_cell(x, y, cell)` | 设置单元格 |
-| `get_cell(x, y)` | 获取单元格 |
-| `draw_text(x, y, text)` | 绘制文本 |
-| `draw_line(x1, y1, x2, y2)` | 绘制线条 |
-| `draw_rect(x, y, w, h)` | 绘制矩形 |
-| `draw_border(x, y, w, h, style)` | 绘制边框 |
-| `render()` | 渲染到终端 |
-| `render_at(x, y)` | 在指定位置渲染 |
-| `copy_from(source, pos)` | 从其他画布复制 |
-
-**双缓冲机制**
-
-画布使用前后两个缓冲区，绘制操作在后台缓冲区进行，渲染时交换缓冲区，避免闪烁。
-
-### primitives.h - 图形绘制原语
-
-提供高级绘图功能，包括文本对齐、圆形、进度条等。
-
-| 函数 | 说明 |
-|------|------|
-| `draw_aligned_text()` | 对齐文本绘制 |
-| `draw_multiline_text()` | 多行文本（自动换行） |
-| `draw_circle()` | 绘制圆形 |
-| `draw_progress_bar()` | 绘制进度条 |
-| `draw_progress_bar_with_text()` | 带文本的进度条 |
-| `draw_table()` | 绘制表格 |
-| `draw_button()` | 绘制按钮样式 |
-| `draw_titled_border()` | 带标题的边框 |
-| `draw_shadow()` | 绘制阴影效果 |
-| `draw_separator()` | 绘制分隔线 |
-| `draw_checkbox()` | 绘制复选框 |
-| `draw_radio()` | 绘制单选按钮 |
-
-### i18n.h - 国际化支持
-
-模块自动集成语言通配功能，支持通过 `[中文文本]` 格式获取翻译：
-
-```cpp
-// 自动翻译（需配置语言文件）
-std::string text = tr("菜单");  // 根据当前语言返回对应翻译
-std::string formatted = tr_format("格式化文本");  // 带格式化的翻译
-
-// 默认状态（未配置时自动回退到原文）
-// 无需初始化即可使用
+include/UI/Terminal/
+├── types.h           # 基础类型: point, size, rect, cell_flags, 枚举定义
+├── text_utils.h      # UTF-8/32 编解码、宽度计算、截断工具（集中管理）
+├── color.h           # 颜色系统: 16/256/RGB/Hex, 多主题, ANSI转义
+├── canvas.h          # 画布核心: 单缓冲差异渲染, 全局背景色
+├── primitives.h      # 高级绘制原语: 进度条/对齐/表格/按钮/阴影
+├── i18n.h            # 国际化：tr()/tr_format() 文本翻译
+├── terminal_ui.h     # 终端UI管理器: 初始化/原始模式/统一按键读取
+└── control/
+    ├── control.h           # 控件入口（include both）
+    ├── text_input.h        # 文本输入控件（支持密码/验证器/光标）
+    └── interactive_menu.h  # 交互式菜单（方向键导航/快捷键）
 ```
 
 ## 依赖关系
 
 ```
-Terminal UI 模块
-├── message/print.hpp      // 日志输出
-├── message/ansi.hpp       // ANSI 转义序列
-├── message/console.hpp    // 控制台操作
-└── config/language.h      // 国际化支持（可选）
+terminal_ui.h ───┬── types.h
+                  ├── text_utils.h     ← UTF-8 工具
+                  ├── color.h          ← 颜色系统
+                  ├── canvas.h         ← 画布核心
+                  ├── primitives.h     ← 绘制原语（依赖 canvas.h）
+                  ├── i18n.h           ← 国际化
+                  ├── ansi.hpp         ← ANSI 转义常量（外部）
+                  └── console.hpp      ← 控制台模式（外部）
 ```
 
-## 控件列表
+**注意**：本模块为**纯头文件库**，无需额外链接 `.lib`，仅示例程序需要链接 `mylib_message`。
 
-### interactive_menu - 交互式菜单
-
-基于画布的交互式菜单控件，支持键盘导航和快速选择。
-
-**核心功能：**
-- 方向键导航（上/下）
-- 数字键快速选择（1-9, 0=10）
-- PageUp/PageDown 翻页
-- Home/End 跳转
-- Esc 取消
-- 自动滚动支持
-- 降级文本模式（终端不可用时）
-
-**使用示例：**
+## 快速开始
 
 ```cpp
-#include "UI/Terminal/control/control.h"
-
-ui::interactive_menu menu;
-menu.set_title("主菜单");
-menu.set_subtitle("请选择操作");
-menu.set_footer("Up/Down: Navigate  Enter: Select  Esc: Back");
-
-menu.add_item({1, "新建文件", "创建一个新文件"});
-menu.add_item({2, "打开文件", "打开现有文件"});
-menu.add_item({3, "设置", "配置程序选项", false});  // 禁用项
-menu.add_item({4, "退出", "退出程序"});
-
-auto result = menu.run();
-
-if (result.action == ui::menu_action::selected) {
-    switch (result.selected_id) {
-        case 1: /* 新建文件 */ break;
-        case 2: /* 打开文件 */ break;
-        case 4: /* 退出 */ break;
-    }
-}
-```
-
-**菜单项结构：**
-
-```cpp
-struct menu_item {
-    int id;              // 菜单项ID
-    std::string label;   // 显示标签
-    std::string description;  // 描述文本（显示在底部）
-    bool enabled;        // 是否启用
-};
-```
-
-### text_input - 文本输入框
-
-支持光标编辑、密码模式、输入验证的文本输入控件。
-
-**核心功能：**
-- 光标移动与编辑（左/右、Home/End）
-- 删除操作（Backspace、Delete）
-- 密码模式（显示为 * 或自定义字符）
-- 输入验证（自定义验证器）
-- 最大长度限制
-- 占位符显示
-- UTF-8 中文支持
-- 光标闪烁
-
-**使用示例：**
-
-```cpp
-#include "UI/Terminal/control/control.h"
+#include "UI/Terminal/terminal_ui.h"
 
 using namespace ui::terminal;
 
-// 简单文本输入
-std::string name = input_text("请输入用户名:", "默认值");
+int main() {
+    auto& ui = terminal_ui_manager::instance();
+    ui.initialize({});
 
-// 密码输入
-std::string password = input_password("请输入密码:");
+    // 创建画布（带 OpenCode 深色背景）
+    canvas cvs(80, 24, colors::opencode::bg);
+    cvs.clear();
 
-// 自定义输入框
-rect input_area{10, 5, 40, 3};
-text_input_config config;
-config.initial_value = "初始值";
-config.max_length = 100;
-config.placeholder = "在此输入...";
-config.password_mode = false;
-config.border = border_style::rounded;
-config.border_fg = colors::cyan;
-config.cursor_blink_interval_ms = 500;
+    // 绘制
+    cvs.draw_border({0, 0, 80, 24}, border_style::rounded,
+                    colors::opencode::border);
+    cvs.draw_text(2, 1, "Hello, Terminal UI!",
+                  colors::opencode::accent, colors::opencode::bg,
+                  cell_flags::bold);
 
-// 输入验证器（只允许数字）
-config.validator = [](char32_t ch) {
-    return ch >= U'0' && ch <= U'9';
-};
+    // 渲染到终端
+    cvs.render();
 
-// 输入变化回调
-config.on_change = [](const std::string& text) {
-    std::cout << "当前输入: " << text << std::endl;
-};
-
-// 输入完成回调
-config.on_complete = [](const std::string& text) {
-    std::cout << "输入完成: " << text << std::endl;
-};
-
-text_input input(input_area, config);
-auto result = input.run(10, 5);
-
-if (result.confirmed) {
-    std::cout << "输入内容: " << result.text << std::endl;
-} else if (result.cancelled) {
-    std::cout << "输入已取消" << std::endl;
+    // 等待输入后退出
+    std::cin.get();
+    return 0;
 }
 ```
 
-**配置结构：**
+## canvas 核心 API
 
-```cpp
-struct text_input_config {
-    std::string initial_value;              // 初始值
-    size_t max_length = 256;                // 最大长度
-    bool password_mode = false;             // 密码模式
-    char32_t password_char = U'*';          // 密码字符
-    std::string placeholder;                // 占位符
-    std::function<bool(char32_t)> validator; // 输入验证器
-    std::function<void(const std::string&)> on_complete; // 完成回调
-    std::function<void(const std::string&)> on_change;   // 变化回调
-    
-    terminal_color foreground;              // 前景色
-    terminal_color background;              // 背景色
-    terminal_color cursor_fg;               // 光标前景色
-    terminal_color cursor_bg;               // 光标背景色
-    terminal_color placeholder_fg;          // 占位符前景色
-    terminal_color border_fg;               // 边框前景色
-    
-    border_style border;                    // 边框样式
-    bool show_border = true;                // 显示边框
-    int cursor_blink_interval_ms = 500;     // 光标闪烁间隔
-};
+### 构造与属性
+
+| 方法 | 说明 |
+|------|------|
+| `canvas(int w, int h, terminal_color bg)` | 构造画布，指定尺寸和全局背景色 |
+| `width()` / `height()` / `dimensions()` | 画布尺寸 |
+| `bounds()` | 画布边界（rect） |
+| `resize(w, h)` | 重新设置尺寸 |
+| `is_valid(x, y)` | 坐标是否在画布内 |
+| `clear()` / `clear(bg)` | 清空画布（使用默认背景色或指定） |
+| `fill(cell)` | 填充整个画布 |
+| `default_background()` / `set_default_background(bg)` | 全局背景色读写 |
+
+### 单元格操作
+
+| 方法 | 说明 |
+|------|------|
+| `set_cell(x, y, cell)` / `get_cell(x, y)` | 读写单元格 |
+| `set_char(x, y, ch)` | 设置字符 |
+| `set_foreground(x, y, color)` / `set_background(x, y, color)` | 设置颜色 |
+| `set_flags(x, y, flags)` / `add_flags(x, y, flags)` | 设置样式 |
+
+### 文本绘制
+
+| 方法 | 说明 |
+|------|------|
+| `draw_text(x, y, text, fg, bg, flags)` | 绘制 UTF-8 / UTF-32 文本 |
+| `draw_text_bounded(x, y, max_width, text, ...)` | 宽度受限的文本 |
+| `draw_text_in_rect(rect, text, ...)` | 在矩形区域内绘制 |
+
+### 图形绘制
+
+| 方法 | 说明 |
+|------|------|
+| `draw_point(x, y, ch, fg, bg)` | 绘制点 |
+| `draw_line(x1,y1, x2,y2, ch, fg, bg)` | 绘制线（Bresenham） |
+| `draw_line_bounded(rect, ...)` | 带裁剪的线 |
+| `draw_horizontal_line(x, y, len, ch, ...)` | 水平线 |
+| `draw_vertical_line(x, y, len, ch, ...)` | 垂直线 |
+| `draw_rect(x, y, w, h, ch, fg, bg, mode)` | 绘制矩形（轮廓/填充） |
+| `draw_rect_bounded(rect, ...)` | 带裁剪的矩形 |
+| `draw_border(x, y, w, h, style, fg, bg)` | 绘制边框（5种风格） |
+
+边框风格：`single`, `double_line`, `rounded`, `thick`, `ascii`
+
+### 渲染
+
+| 方法 | 说明 |
+|------|------|
+| `render()` | 差异渲染：仅输出变化区域 |
+| `render_at(screen_x, screen_y)` | 渲染到屏幕指定位置 |
+| `render_region(rect)` | 渲染特定区域 |
+| `mark_all_dirty()` | 标记全部为脏区域 |
+
+采用**单缓冲差异渲染**：仅输出自上次 `render()` 后发生变化的部分，降低终端 I/O。
+
+### 全局背景色机制
+
+canvas 支持统一的全局背景色（`clear()` / 构造函数参数），通过 `ansi::reset` 同步：
+
+- 设置背景色时（`set_default_background` / `clear(bg)`），自动修改全局 `ansi::reset` 为 `"\033[0m" + bg.to_background_ansi()`
+- 后续任何 `ansi::reset` 输出都会在重置属性后立即恢复画布底色
+- canvas 析构时自动还原 `ansi::reset = "\033[0m"`
+
+## primitives 高级绘制原语
+
+| 函数 | 说明 |
+|------|------|
+| `draw_aligned_text(cvs, rect, text, h_align, v_align, ...)` | 对齐文本（左/中/右 + 上/中/下） |
+| `draw_multiline_text(cvs, rect, text, ...)` | 自动换行的多行文本 |
+| `draw_circle(cvs, cx, cy, radius, ...)` | 近似圆形 |
+| `draw_progress_bar(cvs, rect, progress, fill, empty, text_color, show_text)` | 进度条（合并版本） |
+| `draw_progress_bar_with_text(cvs, rect, progress, text, ...)` | 带自定义文本的进度条 |
+| `draw_table(cvs, pos, col_widths, row_count, ...)` | 表格 |
+| `draw_shadow(cvs, rect, size, color)` | 阴影效果 |
+| `draw_titled_border(cvs, rect, title, style, ...)` | 带标题的边框 |
+| `draw_button(cvs, rect, text, fg, bg, pressed)` | 按钮 |
+| `draw_separator(cvs, x, y, length, dir, ...)` | 分隔线 |
+| `draw_checkbox(cvs, x, y, checked, focused, ...)` | 复选框 |
+| `draw_radio(cvs, x, y, selected, focused, ...)` | 单选框 |
+
+## color 颜色系统
+
+支持四种颜色模式：
+
+| 构造方法 | 示例 | 说明 |
+|----------|------|------|
+| `terminal_color::from_standard(color::red)` | `\033[31m` | 16 种标准色 |
+| `terminal_color::from_256(196)` | `\033[38;5;196m` | 256 色索引 |
+| `terminal_color::from_rgb(r, g, b)` | `\033[38;2;R;G;Bm` | 真彩色 |
+| `terminal_color::from_hex(0x1e1e2e)` | `\033[38;2;30;30;46m` | 十六进制 |
+
+### 内置主题
+
+**opencode**（默认，Catppuccin Mocha 衍生）：
+
+| 名称 | 色值 | 用途 |
+|------|------|------|
+| `colors::opencode::bg` | `#1e1e2e` | 深蓝黑背景 |
+| `colors::opencode::fg` | `#cdd6f4` | 暖白前景 |
+| `colors::opencode::accent` | `#89b4fa` | 淡蓝强调 |
+| `colors::opencode::success` | `#a6e3a1` | 淡绿成功 |
+| `colors::opencode::warning` | `#f9e2af` | 淡黄警告 |
+| `colors::opencode::error` | `#f38ba8` | 淡红错误 |
+| `colors::opencode::title` | `#cba6f7` | 淡紫标题 |
+| `colors::opencode::dim` | `#6c7086` | 灰色暗淡 |
+| `colors::opencode::border` | `#45475a` | 面板边框 |
+
+另有 `colors::minimal`（简洁 16 色）和 `colors::light`（浅色主题）。
+
+## text_utils UTF-8 工具
+
+所有 UTF-8 相关操作集中管理，消除代码重复：
+
+| 函数 | 说明 |
+|------|------|
+| `is_wide_char(c)` | 是否为 CJK 宽字符 |
+| `char_width(c)` | 字符显示宽度（1 或 2） |
+| `string_width(utf8)` | 字符串显示宽度 |
+| `decode_utf8(str, i)` | 解码单字符，推进索引 |
+| `encode_utf8(cp)` | 码点编码为 UTF-8 |
+| `to_utf32(utf8)` / `to_utf8(utf32)` | 编码转换 |
+| `truncate_utf8(str, max_width)` | 按宽度截断 |
+| `utf8_char_length(lead)` | 首字节猜测字符长度 |
+
+## terminal_ui_manager 终端管理器
+
+单例类，统一管理终端环境：
+
+| 方法 | 说明 |
+|------|------|
+| `instance()` | 获取单例 |
+| `initialize(config)` | 初始化终端 |
+| `shutdown()` | 关闭终端（恢复原始模式） |
+| `create_canvas(w, h)` / `create_canvas(size)` | 创建画布 |
+| `create_full_screen_canvas()` | 全屏画布 |
+| `enable_raw_mode()` / `disable_raw_mode()` | 终端原始模式 |
+| `read_key()` / `kbhit()` | 按键读取 |
+| `get_terminal_width()` / `get_terminal_height()` | 终端尺寸 |
+
+## control 交互控件
+
+### text_input — 文本输入
+
+| 功能 | 说明 |
+|------|------|
+| 文本编辑 | 插入/删除/光标移动/Home/End |
+| 密码模式 | `password_mode=true`，字符替换为 `*` |
+| 验证器 | `validator` 回调过滤输入 |
+| 最大长度 | `max_length` 限制 |
+| 占位符 | `placeholder` 空态提示 |
+| 回调 | `on_change` / `on_complete` |
+
+### interactive_menu — 交互式菜单
+
+| 功能 | 说明 |
+|------|------|
+| 方向键导航 | 上/下/PageUp/PageDown/Home/End |
+| 禁用项 | 自动跳过 `enabled=false` 的项 |
+| 数字快捷键 | `1`-`9` 直接选中 |
+| 滚动 | 超出可视区自动滚屏 |
+| 标题/副标题/页脚 | 自定义文本 |
+
+## 示例程序
+
+```bash
+# 逻辑单元测试（8 组断言）
+build/examples/Debug/example_terminal_ui.exe
+
+# 可视化展示（渲染到终端）
+build/examples/Debug/example_terminal_demo.exe
 ```
 
-## 注意事项
+## 设计说明
 
-1. **终端模式**：交互控件会自动设置/恢复终端原始模式
-2. **RAII 保护**：控件析构时自动恢复终端状态
-3. **降级处理**：终端不可用时自动降级为文本模式
-4. **线程安全**：单例管理器非线程安全，请在主线程使用
-
-## 平台兼容
-
-| 平台 | 状态 |
-|------|------|
-| Windows | 完全支持 |
-| Linux | 完全支持 |
-| macOS | 完全支持 |
+1. **纯头文件**：所有模板/内联函数，无需编译链接
+2. **差异渲染**：仅输出变化区域，减少终端闪烁
+3. **全局背景色**：通过 `ansi::reset` 重定向实现统一底色，无需逐个细胞设置
+4. **无 `print.hpp` 依赖**：终端 UI 不依赖项目重日志系统
