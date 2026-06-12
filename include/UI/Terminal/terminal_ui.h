@@ -25,6 +25,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <conio.h>
 #endif
 
 namespace ui {
@@ -199,42 +200,24 @@ public:
      */
     int read_key() {
 #ifdef _WIN32
-        if (h_stdin_ == INVALID_HANDLE_VALUE) return -1;
-
-        INPUT_RECORD ir;
-        DWORD read_count = 0;
-
-        while (true) {
-            if (!ReadConsoleInputW(h_stdin_, &ir, 1, &read_count)) return -1;
-            if (read_count == 0) return -1;
-            if (ir.EventType == KEY_EVENT && ir.Event.KeyEvent.bKeyDown) {
-                KEY_EVENT_RECORD& key = ir.Event.KeyEvent;
-
-                // 处理特殊键（方向键等）
-                if (key.wVirtualKeyCode) {
-                    switch (key.wVirtualKeyCode) {
-                        case VK_UP:    return 0x0100; // 自定义：上方向
-                        case VK_DOWN:  return 0x0101; // 自定义：下方向
-                        case VK_LEFT:  return 0x0102; // 自定义：左方向
-                        case VK_RIGHT: return 0x0103; // 自定义：右方向
-                        case VK_RETURN: return '\r';
-                        case VK_BACK:  return '\b';
-                        case VK_ESCAPE: return '\x1b';
-                        case VK_TAB:   return '\t';
-                        case VK_DELETE: return 0x0104;
-                        case VK_HOME:  return 0x0105;
-                        case VK_END:   return 0x0106;
-                        case VK_PRIOR: return 0x0107; // Page Up
-                        case VK_NEXT:  return 0x0108; // Page Down
-                    }
-                }
-
-                // 正常字符输入
-                if (key.uChar.UnicodeChar != 0) {
-                    return key.uChar.UnicodeChar;
-                }
+        // 使用 _getch() 替代 ReadConsoleInputW，避免方向键读取异常
+        int ch = _getch();
+        if (ch == 0 || ch == 0xE0) {
+            int ext = _getch();
+            switch (ext) {
+                case 72: return 0x0100;  // ↑
+                case 80: return 0x0101;  // ↓
+                case 75: return 0x0102;  // ←
+                case 77: return 0x0103;  // →
+                case 83: return 0x0104;  // Delete
+                case 71: return 0x0105;  // Home
+                case 79: return 0x0106;  // End
+                case 73: return 0x0107;  // Page Up
+                case 81: return 0x0108;  // Page Down
+                default: return 0;
             }
         }
+        return ch;
 #else
         return std::cin.get();
 #endif

@@ -20,6 +20,7 @@
 #include "commands/model_cmd.h"
 #include "commands/image_cmd.h"
 #include "commands/camera_cmd.h"
+#include "ui_mode.h"
 
 #include <iostream>
 #include <string>
@@ -164,8 +165,8 @@ void print_command_help(const std::string& cmd) {
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
-        print_help(argv[0]);
-        return 1;
+        // 无参数 → 终端 UI 模式
+        return run_ui(argc, argv);
     }
 
     std::string command = argv[1];

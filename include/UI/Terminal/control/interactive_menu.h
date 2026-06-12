@@ -126,6 +126,8 @@ public:
         return process_key(key);
     }
 
+    void set_background_color(const terminal::terminal_color& bg) { bg_color_ = bg; }
+
 private:
     std::string title_ = "Menu";
     std::string subtitle_;
@@ -134,6 +136,7 @@ private:
     int selected_index_ = 0;
     int scroll_offset_ = 0;
     bool restored_ = false;
+    terminal::terminal_color bg_color_;
 
     static constexpr int HEADER_LINES = 3;
     static constexpr int BOTTOM_LINES = 3;
@@ -153,26 +156,31 @@ private:
         switch (key) {
             case KEY_UP:       move_selection(-1); return menu_action::none;
             case KEY_DOWN:     move_selection(1);  return menu_action::none;
+            case KEY_LEFT:     move_selection(-1); return menu_action::none;
+            case KEY_RIGHT:    move_selection(1);  return menu_action::none;
             case KEY_PAGE_UP:  move_selection(-5); return menu_action::none;
             case KEY_PAGE_DOWN:move_selection(5);  return menu_action::none;
             case KEY_HOME:     move_to_first();     return menu_action::none;
             case KEY_END:      move_to_last();      return menu_action::none;
-            case KEY_ENTER:
+    case KEY_ENTER:
+        if (items_[selected_index_].enabled)
+            return menu_action::selected;
+        return menu_action::none;
+    case KEY_ESC:
+        return menu_action::cancelled;
+    case 'q':
+    case 'Q':
+        return menu_action::cancelled;
+    default:
+        if (key >= '0' && key <= '9') {
+            int num = key - '0';
+            if (num <= static_cast<int>(items_.size())) {
+                selected_index_ = num - 1;
                 if (items_[selected_index_].enabled)
                     return menu_action::selected;
-                return menu_action::none;
-            case KEY_ESC:
-                return menu_action::cancelled;
-            default:
-                if (key >= '0' && key <= '9') {
-                    int num = key - '0';
-                    if (num <= static_cast<int>(items_.size())) {
-                        selected_index_ = num - 1;
-                        if (items_[selected_index_].enabled)
-                            return menu_action::selected;
-                    }
-                }
-                return menu_action::none;
+            }
+        }
+        return menu_action::none;
         }
     }
 
@@ -231,7 +239,7 @@ private:
         int term_width = ui_man.get_terminal_width();
         int term_height = ui_man.get_terminal_height();
 
-        terminal::canvas cvs(term_width, term_height);
+        terminal::canvas cvs(term_width, term_height, bg_color_);
         cvs.clear();
 
         using namespace terminal;

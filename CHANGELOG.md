@@ -28,7 +28,28 @@
 ### 文档
 - 更新 `include/UI/Terminal/README.md`：完整 API 文档、架构说明、使用示例
 - 更新 `include/UI/README.md`：终端 UI 模块概述
-- 更新 `CHANGELOG.md`、`README.md`、`CONTEXT.md`
+
+---
+
+## [2026-06-12] - ai_cli 终端 UI 模式
+
+### 新增
+- **新增 `ui_mode.h`** (~590 行)：交互式终端 UI 模式，包含 10 个命令的元数据表格、主菜单、参数表单、命令执行调度
+- **`main.cpp`**：无参数启动自动进入 UI 模式（`argc < 2 → run_ui()`）
+- **`interactive_menu.h`**：新增 `set_background_color()` API，支持调用者指定画布背景色
+- **`terminal_ui.h`**：`read_key()` 改为使用 `_getch()`，解决箭头键在某些 Windows 终端下不可靠的问题
+
+### 特性
+- 主菜单：方向键导航 + 数字快捷键 (0-9) + 实时命令描述
+- 参数表单：Tab/⇧Tab 切换焦点，所有参数可见，完整表单编辑
+- `q` / `Esc` 快速退出，Enter 确认执行
+- OpenCode 主题硬编码配色，与终端 UI 库配色一致
+
+### 构建
+- **`examples/CMakeLists.txt`**：新增 `ai_cli` 构建目标，启用 `/bigobj`，链接 `mylib_message / mylib_ai_network / mylib_ai_network_gpu / mylib_AI`
+
+### 文档
+- 更新 `examples/ai_cli/README.md`：新增 UI 模式说明、操作指南、架构图
 
 ---
 

@@ -189,6 +189,20 @@ target_link_libraries(example_ui_rhi PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
 )
 
+# ai_cli — AI 统一命令行工具（含终端 UI 模式）
+add_executable(ai_cli ai_cli/main.cpp)
+target_compile_options(ai_cli PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_include_directories(ai_cli PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(ai_cli PRIVATE
+    mylib_message
+    mylib_ai_network
+    mylib_ai_network_gpu
+    mylib_AI
+)
+
 # 测试 YOLOv8 兼容层（文件不存在，已禁用）
 # if(nlohmann_json_FOUND)
 #     add_executable(example_yolov8 test_yolov8.cpp)
