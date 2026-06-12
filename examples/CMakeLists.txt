@@ -160,6 +160,14 @@ endif()
 add_executable(example_ui test_ui.cpp)
 target_link_libraries(example_ui PRIVATE mylib_UI mylib_message)
 
+# 测试终端 UI（纯头文件库，仅需 mylib_message 用于日志）
+add_executable(example_terminal_ui test_terminal_ui.cpp)
+target_link_libraries(example_terminal_ui PRIVATE mylib_message)
+
+# 终端 UI 可视化展示
+add_executable(example_terminal_demo demo_terminal_ui.cpp)
+target_link_libraries(example_terminal_demo PRIVATE mylib_message)
+
 # 测试 UI SDL2 后端
 find_package(SDL2 QUIET)
 

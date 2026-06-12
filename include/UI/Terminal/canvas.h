@@ -3,14 +3,15 @@
 /**
  * @file canvas.h
  * @brief 画布核心实现
- * 
- * 提供双缓冲机制的终端画布，支持字符、颜色和样式的绘制
+ *
+ * 提供单缓冲机制的终端画布，支持字符、颜色和样式的绘制
  * 所有绘制操作通过 std::cout 输出到终端
+ * 使用差异渲染：仅输出自上次渲染后发生变化的区域
  */
 
 #include "types.h"
 #include "color.h"
-#include "../../message/print.hpp"
+#include "text_utils.h"
 #include <iostream>
 #include <vector>
 #include <string>
@@ -18,6 +19,11 @@
 #include <optional>
 #include <algorithm>
 #include <functional>
+
+// 轻量日志宏，不依赖 print.hpp
+#ifndef TERMINAL_LOG
+#define TERMINAL_LOG(...) ((void)0)
+#endif
 
 namespace ui {
 namespace terminal {
@@ -32,45 +38,60 @@ struct cell {
     cell_flags flags = cell_flags::none;
 
     constexpr cell() = default;
-    
-    constexpr cell(char32_t ch, 
+
+    constexpr cell(char32_t ch,
                    const terminal_color& fg = terminal_color::default_color(),
                    const terminal_color& bg = terminal_color::default_color(),
                    cell_flags f = cell_flags::none)
         : character(ch), foreground(fg), background(bg), flags(f) {}
 
-    constexpr bool is_default() const {
-        return character == U' ' && 
+    [[nodiscard]] constexpr bool is_default() const {
+        return character == U' ' &&
                foreground.mode() == color_mode::default_mode &&
                background.mode() == color_mode::default_mode &&
                flags == cell_flags::none;
     }
 
-    constexpr bool operator==(const cell& other) const {
+    [[nodiscard]] constexpr bool operator==(const cell& other) const {
         return character == other.character &&
                foreground == other.foreground &&
                background == other.background &&
                flags == other.flags;
     }
+
+    [[nodiscard]] constexpr bool operator!=(const cell& other) const {
+        return !(*this == other);
+    }
 };
 
 /**
+ * @brief 检查两个单元格是否仅在字符上不同（颜色/样式相同）
+ */
+[[nodiscard]] inline bool same_style(const cell& a, const cell& b) {
+    return a.foreground == b.foreground &&
+           a.background == b.background &&
+           a.flags == b.flags;
+}
+
+/**
  * @brief 画布类
- * 
- * 核心画布实现，提供双缓冲机制和各种绘制操作
+ *
+ * 单缓冲终端画布，支持差异渲染（仅输出变化区域）
  */
 class canvas {
 public:
     canvas() = default;
 
-    explicit canvas(int width, int height) 
-        : width_(width), height_(height) {
-        initialize_buffers();
-        log_init();
+    explicit canvas(int width, int height,
+                    const terminal_color& bg = terminal_color::default_color())
+        : width_(width), height_(height), default_bg_(bg) {
+        initialize_buffer();
+        sync_ansi_reset();
     }
 
-    explicit canvas(const size& sz) 
-        : canvas(sz.width, sz.height) {}
+    explicit canvas(const size& sz,
+                    const terminal_color& bg = terminal_color::default_color())
+        : canvas(sz.width, sz.height, bg) {}
 
     canvas(const canvas&) = delete;
     canvas& operator=(const canvas&) = delete;
@@ -78,55 +99,81 @@ public:
     canvas(canvas&& other) noexcept
         : width_(other.width_)
         , height_(other.height_)
-        , front_buffer_(std::move(other.front_buffer_))
-        , back_buffer_(std::move(other.back_buffer_))
+        , buffer_(std::move(other.buffer_))
         , origin_(other.origin_)
-        , cursor_pos_(other.cursor_pos_) {}
+        , dirty_(other.dirty_)
+        , default_bg_(other.default_bg_)
+        , reset_owned_(other.reset_owned_) {
+        other.reset_owned_ = false;  // 拥有权转移
+    }
 
     canvas& operator=(canvas&& other) noexcept {
         if (this != &other) {
+            if (reset_owned_) ansi::reset = "\033[0m";  // 释放旧拥有的 reset
             width_ = other.width_;
             height_ = other.height_;
-            front_buffer_ = std::move(other.front_buffer_);
-            back_buffer_ = std::move(other.back_buffer_);
+            buffer_ = std::move(other.buffer_);
             origin_ = other.origin_;
-            cursor_pos_ = other.cursor_pos_;
+            dirty_ = other.dirty_;
+            default_bg_ = other.default_bg_;
+            reset_owned_ = other.reset_owned_;
+            other.reset_owned_ = false;
         }
         return *this;
+    }
+
+    ~canvas() {
+        if (reset_owned_)
+            ansi::reset = "\033[0m";
     }
 
     void resize(int width, int height) {
         width_ = width;
         height_ = height;
-        initialize_buffers();
-        log(MES::_inf, "画布尺寸调整为 " + std::to_string(width) + "x" + std::to_string(height));
+        initialize_buffer();
+        dirty_ = true;
     }
 
-    void resize(const size& sz) {
-        resize(sz.width, sz.height);
-    }
+    void resize(const size& sz) { resize(sz.width, sz.height); }
 
     [[nodiscard]] constexpr int width() const { return width_; }
     [[nodiscard]] constexpr int height() const { return height_; }
     [[nodiscard]] constexpr size dimensions() const { return size{width_, height_}; }
     [[nodiscard]] constexpr rect bounds() const { return rect{0, 0, width_, height_}; }
     [[nodiscard]] constexpr point origin() const { return origin_; }
-    [[nodiscard]] constexpr point cursor_position() const { return cursor_pos_; }
 
-    void set_origin(const point& pos) { origin_ = pos; }
-    void set_cursor_position(const point& pos) { cursor_pos_ = pos; }
-
-    void clear() {
-        std::fill(back_buffer_.begin(), back_buffer_.end(), cell{});
+    void set_origin(const point& pos) {
+        origin_ = pos;
+        dirty_ = true;
     }
 
+    /** @brief 获取/设置全局背景色 */
+    [[nodiscard]] terminal_color default_background() const { return default_bg_; }
+
+    void set_default_background(const terminal_color& bg) {
+        default_bg_ = bg;
+        sync_ansi_reset();
+    }
+
+    /** @brief 清空画布（使用默认背景色） */
+    void clear() {
+        cell clear_cell{U' ', terminal_color::default_color(), default_bg_};
+        std::fill(buffer_.begin(), buffer_.end(), clear_cell);
+        dirty_ = true;
+    }
+
+    /** @brief 清空画布（指定背景色，同时设为默认背景） */
     void clear(const terminal_color& bg) {
+        default_bg_ = bg;
         cell clear_cell{U' ', terminal_color::default_color(), bg};
-        std::fill(back_buffer_.begin(), back_buffer_.end(), clear_cell);
+        std::fill(buffer_.begin(), buffer_.end(), clear_cell);
+        dirty_ = true;
+        sync_ansi_reset();
     }
 
     void fill(const cell& c) {
-        std::fill(back_buffer_.begin(), back_buffer_.end(), c);
+        std::fill(buffer_.begin(), buffer_.end(), c);
+        dirty_ = true;
     }
 
     [[nodiscard]] bool is_valid(int x, int y) const {
@@ -139,110 +186,76 @@ public:
 
     void set_cell(int x, int y, const cell& c) {
         if (is_valid(x, y)) {
-            back_buffer_[y * width_ + x] = c;
+            buffer_[y * width_ + x] = c;
+            mark_dirty(x, y);
         }
     }
 
-    void set_cell(const point& p, const cell& c) {
-        set_cell(p.x, p.y, c);
-    }
+    void set_cell(const point& p, const cell& c) { set_cell(p.x, p.y, c); }
 
     void set_char(int x, int y, char32_t ch) {
         if (is_valid(x, y)) {
-            back_buffer_[y * width_ + x].character = ch;
+            buffer_[y * width_ + x].character = ch;
+            mark_dirty(x, y);
         }
     }
 
-    void set_char(const point& p, char32_t ch) {
-        set_char(p.x, p.y, ch);
-    }
+    void set_char(const point& p, char32_t ch) { set_char(p.x, p.y, ch); }
 
     void set_foreground(int x, int y, const terminal_color& color) {
         if (is_valid(x, y)) {
-            back_buffer_[y * width_ + x].foreground = color;
+            buffer_[y * width_ + x].foreground = color;
+            mark_dirty(x, y);
         }
     }
 
     void set_background(int x, int y, const terminal_color& color) {
         if (is_valid(x, y)) {
-            back_buffer_[y * width_ + x].background = color;
+            buffer_[y * width_ + x].background = color;
+            mark_dirty(x, y);
         }
     }
 
     void set_flags(int x, int y, cell_flags flags) {
         if (is_valid(x, y)) {
-            back_buffer_[y * width_ + x].flags = flags;
+            buffer_[y * width_ + x].flags = flags;
+            mark_dirty(x, y);
         }
     }
 
     void add_flags(int x, int y, cell_flags flags) {
         if (is_valid(x, y)) {
-            back_buffer_[y * width_ + x].flags = 
-                back_buffer_[y * width_ + x].flags | flags;
+            buffer_[y * width_ + x].flags =
+                buffer_[y * width_ + x].flags | flags;
+            mark_dirty(x, y);
         }
     }
 
     [[nodiscard]] cell get_cell(int x, int y) const {
-        if (is_valid(x, y)) {
-            return back_buffer_[y * width_ + x];
-        }
+        if (is_valid(x, y))
+            return buffer_[y * width_ + x];
         return cell{};
     }
 
-    [[nodiscard]] cell get_cell(const point& p) const {
-        return get_cell(p.x, p.y);
-    }
+    [[nodiscard]] cell get_cell(const point& p) const { return get_cell(p.x, p.y); }
 
-    void draw_text(int x, int y, std::string_view text, 
+    // ---- 文本绘制 ----
+
+    void draw_text(int x, int y, std::string_view text,
                    const terminal_color& fg = terminal_color::default_color(),
                    const terminal_color& bg = terminal_color::default_color(),
                    cell_flags flags = cell_flags::none) {
         int cur_x = x;
         size_t i = 0;
-        
         while (i < text.length()) {
-            char32_t codepoint = 0;
-            size_t char_len = 1;
-            unsigned char c = static_cast<unsigned char>(text[i]);
-            
-            if (c < 0x80) {
-                codepoint = c;
-                char_len = 1;
-            } else if ((c & 0xE0) == 0xC0) {
-                if (i + 1 < text.length()) {
-                    codepoint = (static_cast<char32_t>(c & 0x1F) << 6) |
-                               (static_cast<char32_t>(text[i + 1]) & 0x3F);
-                    char_len = 2;
-                }
-            } else if ((c & 0xF0) == 0xE0) {
-                if (i + 2 < text.length()) {
-                    codepoint = (static_cast<char32_t>(c & 0x0F) << 12) |
-                               (static_cast<char32_t>(text[i + 1] & 0x3F) << 6) |
-                               (static_cast<char32_t>(text[i + 2] & 0x3F));
-                    char_len = 3;
-                }
-            } else if ((c & 0xF8) == 0xF0) {
-                if (i + 3 < text.length()) {
-                    codepoint = (static_cast<char32_t>(c & 0x07) << 18) |
-                               (static_cast<char32_t>(text[i + 1] & 0x3F) << 12) |
-                               (static_cast<char32_t>(text[i + 2] & 0x3F) << 6) |
-                               (static_cast<char32_t>(text[i + 3] & 0x3F));
-                    char_len = 4;
-                }
-            }
-            
-            int char_w = text_width::char_width(codepoint);
-            
+            char32_t codepoint = text_utils::decode_utf8(text, i);
+            int cw = text_utils::char_width(codepoint);
             if (is_valid(cur_x, y)) {
                 set_cell(cur_x, y, cell{codepoint, fg, bg, flags});
-                
-                if (char_w == 2 && is_valid(cur_x + 1, y)) {
+                if (cw == 2 && is_valid(cur_x + 1, y))
                     set_cell(cur_x + 1, y, cell{U'\0', fg, bg, flags});
-                }
             }
-            
-            cur_x += char_w;
-            i += char_len;
+            cur_x += cw;
         }
     }
 
@@ -259,138 +272,61 @@ public:
                    cell_flags flags = cell_flags::none) {
         int cur_x = x;
         for (char32_t c : text) {
-            int char_w = text_width::char_width(c);
-            
+            int cw = text_utils::char_width(c);
             if (is_valid(cur_x, y)) {
                 set_cell(cur_x, y, cell{c, fg, bg, flags});
-                
-                if (char_w == 2 && is_valid(cur_x + 1, y)) {
+                if (cw == 2 && is_valid(cur_x + 1, y))
                     set_cell(cur_x + 1, y, cell{U'\0', fg, bg, flags});
-                }
             }
-            
-            cur_x += char_w;
+            cur_x += cw;
         }
     }
 
     void draw_text_bounded(int x, int y, int max_width, std::string_view text,
-                          const terminal_color& fg = terminal_color::default_color(),
-                          const terminal_color& bg = terminal_color::default_color(),
-                          cell_flags flags = cell_flags::none) {
-        std::string truncated = text_width::truncate_by_width(text, max_width);
-        draw_text(x, y, truncated, fg, bg, flags);
+                           const terminal_color& fg = terminal_color::default_color(),
+                           const terminal_color& bg = terminal_color::default_color(),
+                           cell_flags flags = cell_flags::none) {
+        draw_text(x, y, text_utils::truncate_utf8(text, max_width), fg, bg, flags);
     }
 
     void draw_text_bounded(int x, int y, int max_width, std::u32string_view text,
-                          const terminal_color& fg = terminal_color::default_color(),
-                          const terminal_color& bg = terminal_color::default_color(),
-                          cell_flags flags = cell_flags::none) {
-        std::u32string truncated = text_width::truncate_by_width(text, max_width);
-        draw_text(x, y, truncated, fg, bg, flags);
+                           const terminal_color& fg = terminal_color::default_color(),
+                           const terminal_color& bg = terminal_color::default_color(),
+                           cell_flags flags = cell_flags::none) {
+        draw_text(x, y, text_utils::truncate_utf32(text, max_width), fg, bg, flags);
     }
 
     void draw_text_in_rect(const rect& area, std::string_view text,
-                          const terminal_color& fg = terminal_color::default_color(),
-                          const terminal_color& bg = terminal_color::default_color(),
-                          cell_flags flags = cell_flags::none) {
+                           const terminal_color& fg = terminal_color::default_color(),
+                           const terminal_color& bg = terminal_color::default_color(),
+                           cell_flags flags = cell_flags::none) {
         if (area.is_empty()) return;
         draw_text_bounded(area.x, area.y, area.width, text, fg, bg, flags);
     }
 
     void draw_text_in_rect(const rect& area, std::u32string_view text,
-                          const terminal_color& fg = terminal_color::default_color(),
-                          const terminal_color& bg = terminal_color::default_color(),
-                          cell_flags flags = cell_flags::none) {
+                           const terminal_color& fg = terminal_color::default_color(),
+                           const terminal_color& bg = terminal_color::default_color(),
+                           cell_flags flags = cell_flags::none) {
         if (area.is_empty()) return;
         draw_text_bounded(area.x, area.y, area.width, text, fg, bg, flags);
     }
 
-    void draw_rect_bounded(const rect& bounds, int x, int y, int w, int h, char32_t ch = U'█',
-                          const terminal_color& fg = terminal_color::default_color(),
-                          const terminal_color& bg = terminal_color::default_color(),
-                          fill_mode mode = fill_mode::outline) {
-        if (bounds.is_empty() || w <= 0 || h <= 0) return;
-        
-        rect draw_rect{x, y, w, h};
-        rect clipped = bounds.intersected(draw_rect);
-        
-        if (clipped.is_empty()) return;
-        
-        if (mode == fill_mode::filled) {
-            for (int row = clipped.y; row < clipped.y + clipped.height; ++row) {
-                for (int col = clipped.x; col < clipped.x + clipped.width; ++col) {
-                    set_cell(col, row, cell{ch, fg, bg});
-                }
-            }
-        } else {
-            if (clipped.y == y) {
-                for (int col = clipped.x; col < clipped.x + clipped.width; ++col) {
-                    set_cell(col, clipped.y, cell{ch, fg, bg});
-                }
-            }
-            if (clipped.y + clipped.height - 1 == y + h - 1) {
-                for (int col = clipped.x; col < clipped.x + clipped.width; ++col) {
-                    set_cell(col, clipped.y + clipped.height - 1, cell{ch, fg, bg});
-                }
-            }
-            if (clipped.x == x) {
-                for (int row = clipped.y; row < clipped.y + clipped.height; ++row) {
-                    set_cell(clipped.x, row, cell{ch, fg, bg});
-                }
-            }
-            if (clipped.x + clipped.width - 1 == x + w - 1) {
-                for (int row = clipped.y; row < clipped.y + clipped.height; ++row) {
-                    set_cell(clipped.x + clipped.width - 1, row, cell{ch, fg, bg});
-                }
-            }
-        }
-    }
+    // ---- 图形绘制 ----
 
-    void draw_line_bounded(const rect& bounds, int x1, int y1, int x2, int y2, char32_t ch = U'─',
-                          const terminal_color& fg = terminal_color::default_color(),
-                          const terminal_color& bg = terminal_color::default_color()) {
-        if (bounds.is_empty()) return;
-        
-        int dx = std::abs(x2 - x1);
-        int dy = std::abs(y2 - y1);
-        int sx = (x1 < x2) ? 1 : -1;
-        int sy = (y1 < y2) ? 1 : -1;
-        int err = dx - dy;
-
-        int x = x1, y = y1;
-
-        while (true) {
-            if (bounds.contains(x, y)) {
-                set_cell(x, y, cell{ch, fg, bg});
-            }
-
-            if (x == x2 && y == y2) break;
-
-            int e2 = 2 * err;
-            if (e2 > -dy) {
-                err -= dy;
-                x += sx;
-            }
-            if (e2 < dx) {
-                err += dx;
-                y += sy;
-            }
-        }
-    }
-
-    void draw_point(int x, int y, char32_t ch = U'█',
+    void draw_point(int x, int y, char32_t ch = U'\u2588',
                     const terminal_color& fg = terminal_color::default_color(),
                     const terminal_color& bg = terminal_color::default_color()) {
         set_cell(x, y, cell{ch, fg, bg});
     }
 
-    void draw_point(const point& p, char32_t ch = U'█',
+    void draw_point(const point& p, char32_t ch = U'\u2588',
                     const terminal_color& fg = terminal_color::default_color(),
                     const terminal_color& bg = terminal_color::default_color()) {
         draw_point(p.x, p.y, ch, fg, bg);
     }
 
-    void draw_line(int x1, int y1, int x2, int y2, char32_t ch = U'─',
+    void draw_line(int x1, int y1, int x2, int y2, char32_t ch = U'\u2500',
                    const terminal_color& fg = terminal_color::default_color(),
                    const terminal_color& bg = terminal_color::default_color()) {
         int dx = std::abs(x2 - x1);
@@ -398,60 +334,69 @@ public:
         int sx = (x1 < x2) ? 1 : -1;
         int sy = (y1 < y2) ? 1 : -1;
         int err = dx - dy;
-
         int x = x1, y = y1;
 
         while (true) {
             set_cell(x, y, cell{ch, fg, bg});
-
             if (x == x2 && y == y2) break;
-
             int e2 = 2 * err;
-            if (e2 > -dy) {
-                err -= dy;
-                x += sx;
-            }
-            if (e2 < dx) {
-                err += dx;
-                y += sy;
-            }
+            if (e2 > -dy) { err -= dy; x += sx; }
+            if (e2 < dx)  { err += dx; y += sy; }
         }
     }
 
-    void draw_line(const point& p1, const point& p2, char32_t ch = U'─',
+    void draw_line(const point& p1, const point& p2, char32_t ch = U'\u2500',
                    const terminal_color& fg = terminal_color::default_color(),
                    const terminal_color& bg = terminal_color::default_color()) {
         draw_line(p1.x, p1.y, p2.x, p2.y, ch, fg, bg);
     }
 
-    void draw_horizontal_line(int x, int y, int length, char32_t ch = U'─',
+    void draw_line_bounded(const rect& bounds, int x1, int y1, int x2, int y2,
+                           char32_t ch = U'\u2500',
+                           const terminal_color& fg = terminal_color::default_color(),
+                           const terminal_color& bg = terminal_color::default_color()) {
+        if (bounds.is_empty()) return;
+        int dx = std::abs(x2 - x1);
+        int dy = std::abs(y2 - y1);
+        int sx = (x1 < x2) ? 1 : -1;
+        int sy = (y1 < y2) ? 1 : -1;
+        int err = dx - dy;
+        int x = x1, y = y1;
+
+        while (true) {
+            if (bounds.contains(x, y))
+                set_cell(x, y, cell{ch, fg, bg});
+            if (x == x2 && y == y2) break;
+            int e2 = 2 * err;
+            if (e2 > -dy) { err -= dy; x += sx; }
+            if (e2 < dx)  { err += dx; y += sy; }
+        }
+    }
+
+    void draw_horizontal_line(int x, int y, int length, char32_t ch = U'\u2500',
                               const terminal_color& fg = terminal_color::default_color(),
                               const terminal_color& bg = terminal_color::default_color()) {
-        for (int i = 0; i < length; ++i) {
+        for (int i = 0; i < length; ++i)
             set_cell(x + i, y, cell{ch, fg, bg});
-        }
     }
 
-    void draw_vertical_line(int x, int y, int length, char32_t ch = U'│',
+    void draw_vertical_line(int x, int y, int length, char32_t ch = U'\u2502',
                             const terminal_color& fg = terminal_color::default_color(),
                             const terminal_color& bg = terminal_color::default_color()) {
-        for (int i = 0; i < length; ++i) {
+        for (int i = 0; i < length; ++i)
             set_cell(x, y + i, cell{ch, fg, bg});
-        }
     }
 
-    void draw_rect(int x, int y, int w, int h, char32_t ch = U'█',
+    void draw_rect(int x, int y, int w, int h, char32_t ch = U'\u2588',
                    const terminal_color& fg = terminal_color::default_color(),
                    const terminal_color& bg = terminal_color::default_color(),
                    fill_mode mode = fill_mode::outline) {
         if (w <= 0 || h <= 0) return;
 
         if (mode == fill_mode::filled) {
-            for (int row = y; row < y + h; ++row) {
-                for (int col = x; col < x + w; ++col) {
+            for (int row = y; row < y + h; ++row)
+                for (int col = x; col < x + w; ++col)
                     set_cell(col, row, cell{ch, fg, bg});
-                }
-            }
         } else {
             draw_horizontal_line(x, y, w, ch, fg, bg);
             draw_horizontal_line(x, y + h - 1, w, ch, fg, bg);
@@ -460,11 +405,25 @@ public:
         }
     }
 
-    void draw_rect(const rect& r, char32_t ch = U'█',
+    void draw_rect(const rect& r, char32_t ch = U'\u2588',
                    const terminal_color& fg = terminal_color::default_color(),
                    const terminal_color& bg = terminal_color::default_color(),
                    fill_mode mode = fill_mode::outline) {
         draw_rect(r.x, r.y, r.width, r.height, ch, fg, bg, mode);
+    }
+
+    void draw_rect_bounded(const rect& bounds, int x, int y, int w, int h,
+                           char32_t ch = U'\u2588',
+                           const terminal_color& fg = terminal_color::default_color(),
+                           const terminal_color& bg = terminal_color::default_color(),
+                           fill_mode mode = fill_mode::outline) {
+        if (bounds.is_empty() || w <= 0 || h <= 0) return;
+
+        rect dr{x, y, w, h};
+        rect clipped = bounds.intersected(dr);
+        if (clipped.is_empty()) return;
+
+        draw_rect(clipped.x, clipped.y, clipped.width, clipped.height, ch, fg, bg, mode);
     }
 
     void draw_border(int x, int y, int w, int h, border_style style = border_style::single,
@@ -473,30 +432,28 @@ public:
         if (w <= 0 || h <= 0) return;
 
         char32_t h_line, v_line, tl, tr, bl, br;
-
         switch (style) {
             case border_style::single:
-                h_line = U'─'; v_line = U'│';
-                tl = U'┌'; tr = U'┐'; bl = U'└'; br = U'┘';
+                h_line = U'\u2500'; v_line = U'\u2502';
+                tl = U'\u250C'; tr = U'\u2510'; bl = U'\u2514'; br = U'\u2518';
                 break;
             case border_style::double_line:
-                h_line = U'═'; v_line = U'║';
-                tl = U'╔'; tr = U'╗'; bl = U'╚'; br = U'╝';
+                h_line = U'\u2550'; v_line = U'\u2551';
+                tl = U'\u2554'; tr = U'\u2557'; bl = U'\u255A'; br = U'\u255D';
                 break;
             case border_style::rounded:
-                h_line = U'─'; v_line = U'│';
-                tl = U'╭'; tr = U'╮'; bl = U'╰'; br = U'╯';
+                h_line = U'\u2500'; v_line = U'\u2502';
+                tl = U'\u256D'; tr = U'\u256E'; bl = U'\u2570'; br = U'\u256F';
                 break;
             case border_style::thick:
-                h_line = U'━'; v_line = U'┃';
-                tl = U'┏'; tr = U'┓'; bl = U'┗'; br = U'┛';
+                h_line = U'\u2501'; v_line = U'\u2503';
+                tl = U'\u250F'; tr = U'\u2513'; bl = U'\u2517'; br = U'\u251B';
                 break;
             case border_style::ascii:
+            default:
                 h_line = U'-'; v_line = U'|';
                 tl = U'+'; tr = U'+'; bl = U'+'; br = U'+';
                 break;
-            default:
-                return;
         }
 
         set_cell(x, y, cell{tl, fg, bg});
@@ -508,7 +465,6 @@ public:
             set_cell(x + i, y, cell{h_line, fg, bg});
             set_cell(x + i, y + h - 1, cell{h_line, fg, bg});
         }
-
         for (int i = 1; i < h - 1; ++i) {
             set_cell(x, y + i, cell{v_line, fg, bg});
             set_cell(x + w - 1, y + i, cell{v_line, fg, bg});
@@ -521,15 +477,47 @@ public:
         draw_border(r.x, r.y, r.width, r.height, style, fg, bg);
     }
 
+    // ---- 渲染 ----
+
+    /**
+     * @brief 渲染整个画布到终端
+     *
+     * 使用差异渲染：只输出自上次渲染后发生变化的行列
+     * 首次渲染会输出全部内容
+     */
     void render() {
-        render_to_cout();
-        swap_buffers();
+        if (width_ <= 0 || height_ <= 0) return;
+
+        std::cout << ansi::cursor_hide;
+
+        if (dirty_full_) {
+            // 首次渲染：全部输出
+            for (int y = 0; y < height_; ++y)
+                render_line(y, 0, width_);
+            dirty_full_ = false;
+            dirty_rect_ = rect{};
+        } else if (dirty_) {
+            // 差异渲染：仅输出脏区域
+            int start_y = (std::max)(0, dirty_rect_.y);
+            int end_y = (std::min)(height_, dirty_rect_.y + dirty_rect_.height);
+            int start_x = (std::max)(0, dirty_rect_.x);
+            int end_x = (std::min)(width_, dirty_rect_.x + dirty_rect_.width);
+
+            for (int y = start_y; y < end_y; ++y)
+                render_line(y, start_x, end_x);
+
+            dirty_ = false;
+            dirty_rect_ = rect{};
+        }
+
+        std::cout << ansi::cursor_show << std::flush;
     }
 
     void render_at(int screen_x, int screen_y) {
         origin_ = point{screen_x, screen_y};
-        render_to_cout();
-        swap_buffers();
+        dirty_ = true;
+        dirty_full_ = true;
+        render();
     }
 
     void render_at(const point& screen_pos) {
@@ -542,157 +530,134 @@ public:
         int start_x = (std::max)(0, region.x);
         int end_x = (std::min)(width_, region.x + region.width);
 
-        for (int y = start_y; y < end_y; ++y) {
-            std::cout << ansi::cursor_position(origin_.y + y + 1, origin_.x + 1);
-            
-            std::string line_output;
-            std::optional<terminal_color> current_fg;
-            std::optional<terminal_color> current_bg;
-            cell_flags current_flags = cell_flags::none;
+        if (start_y >= end_y || start_x >= end_x) return;
 
-            for (int x = start_x; x < end_x; ++x) {
-                const cell& c = front_buffer_[y * width_ + x];
-
-                if (c.foreground != current_fg) {
-                    line_output += c.foreground.to_foreground_ansi();
-                    current_fg = c.foreground;
-                }
-                if (c.background != current_bg) {
-                    line_output += c.background.to_background_ansi();
-                    current_bg = c.background;
-                }
-                if (c.flags != current_flags) {
-                    line_output += style_escape::from_flags(c.flags);
-                    current_flags = c.flags;
-                }
-
-                if (c.character < 128) {
-                    line_output += static_cast<char>(c.character);
-                } else {
-                    line_output += encode_utf8(c.character);
-                }
-            }
-
-            line_output += ansi::reset;
-            std::cout << line_output;
-        }
+        std::cout << ansi::cursor_hide;
+        for (int y = start_y; y < end_y; ++y)
+            render_line(y, start_x, end_x);
+        std::cout << ansi::cursor_show << std::flush;
     }
 
+    // ---- 画布间拷贝 ----
+
     void copy_from(const canvas& source, const point& dest_pos = point{0, 0}) {
-        for (int y = 0; y < source.height_; ++y) {
-            for (int x = 0; x < source.width_; ++x) {
-                int dest_x = dest_pos.x + x;
-                int dest_y = dest_pos.y + y;
-                if (is_valid(dest_x, dest_y)) {
-                    set_cell(dest_x, dest_y, source.get_cell(x, y));
-                }
-            }
-        }
+        for (int y = 0; y < source.height_; ++y)
+            for (int x = 0; x < source.width_; ++x)
+                set_cell(dest_pos.x + x, dest_pos.y + y, source.get_cell(x, y));
     }
 
     void copy_region_from(const canvas& source, const rect& src_rect, const point& dest_pos) {
-        for (int y = 0; y < src_rect.height; ++y) {
-            for (int x = 0; x < src_rect.width; ++x) {
-                int src_x = src_rect.x + x;
-                int src_y = src_rect.y + y;
-                int dest_x = dest_pos.x + x;
-                int dest_y = dest_pos.y + y;
-                if (source.is_valid(src_x, src_y) && is_valid(dest_x, dest_y)) {
-                    set_cell(dest_x, dest_y, source.get_cell(src_x, src_y));
-                }
-            }
-        }
+        for (int y = 0; y < src_rect.height; ++y)
+            for (int x = 0; x < src_rect.width; ++x)
+                set_cell(dest_pos.x + x, dest_pos.y + y,
+                         source.get_cell(src_rect.x + x, src_rect.y + y));
+    }
+
+    void mark_all_dirty() {
+        dirty_ = true;
+        dirty_full_ = true;
+        dirty_rect_ = rect{0, 0, width_, height_};
     }
 
 private:
     int width_ = 0;
     int height_ = 0;
-    std::vector<cell> front_buffer_;
-    std::vector<cell> back_buffer_;
+    std::vector<cell> buffer_;
     point origin_{0, 0};
-    point cursor_pos_{0, 0};
+    terminal_color default_bg_;  // 全局背景色，为 default_color() 时表示透明
+    bool reset_owned_ = false;  // 是否拥有 ansi::reset 修改权
 
-    void initialize_buffers() {
+    // 脏区域追踪
+    bool dirty_ = false;
+    bool dirty_full_ = true;
+    rect dirty_rect_{0, 0, 0, 0};
+
+    void initialize_buffer() {
         size_t size = static_cast<size_t>(width_) * height_;
-        front_buffer_.resize(size);
-        back_buffer_.resize(size);
-        std::fill(front_buffer_.begin(), front_buffer_.end(), cell{});
-        std::fill(back_buffer_.begin(), back_buffer_.end(), cell{});
+        cell bg_cell{U' ', terminal_color::default_color(), default_bg_};
+        buffer_.resize(size, bg_cell);
+        dirty_ = true;
+        dirty_full_ = true;
+        dirty_rect_ = rect{0, 0, width_, height_};
     }
 
-    void swap_buffers() {
-        std::swap(front_buffer_, back_buffer_);
+    void mark_dirty(int x, int y) {
+        dirty_ = true;
+        if (dirty_full_) return;
+        if (dirty_rect_.is_empty()) {
+            dirty_rect_ = rect{x, y, 1, 1};
+        } else {
+            int end_x = (std::max)(dirty_rect_.x + dirty_rect_.width, x + 1);
+            int end_y = (std::max)(dirty_rect_.y + dirty_rect_.height, y + 1);
+            dirty_rect_.x = (std::min)(dirty_rect_.x, x);
+            dirty_rect_.y = (std::min)(dirty_rect_.y, y);
+            dirty_rect_.width = end_x - dirty_rect_.x;
+            dirty_rect_.height = end_y - dirty_rect_.y;
+        }
     }
 
-    void render_to_cout() {
-        std::cout << ansi::cursor_hide;
+    /**
+     * @brief 同步全局 ansi::reset 到画布底色
+     *
+     * 使 ansi::reset 在重置终端属性的同时恢复画布背景色，
+     * 避免绘制过程中因 ansi::reset 导致背景闪烁到终端默认色。
+     */
+    void sync_ansi_reset() {
+        if (default_bg_.mode() != color_mode::default_mode && !default_bg_.is_transparent()) {
+            ansi::reset = std::string("\033[0m") + default_bg_.to_background_ansi();
+            reset_owned_ = true;
+        } else {
+            if (reset_owned_) ansi::reset = "\033[0m";
+            reset_owned_ = false;
+        }
+    }
 
-        for (int y = 0; y < height_; ++y) {
-            std::cout << ansi::cursor_position(origin_.y + y + 1, origin_.x + 1);
-            
-            std::string line_output;
-            std::optional<terminal_color> current_fg;
-            std::optional<terminal_color> current_bg;
-            cell_flags current_flags = cell_flags::none;
+    /**
+     * @brief 渲染单行中指定列范围的内容
+     */
+    void render_line(int y, int start_x, int end_x) {
+        std::cout << ansi::cursor_position(origin_.y + y + 1, origin_.x + start_x + 1);
 
-            for (int x = 0; x < width_; ++x) {
-                const cell& c = back_buffer_[y * width_ + x];
+        std::string line_output;
+        std::optional<terminal_color> current_fg;
+        std::optional<terminal_color> current_bg;
+        cell_flags current_flags = cell_flags::none;
 
-                if (c.foreground != current_fg) {
-                    line_output += c.foreground.to_foreground_ansi();
-                    current_fg = c.foreground;
-                }
-                if (c.background != current_bg) {
-                    line_output += c.background.to_background_ansi();
-                    current_bg = c.background;
-                }
-                if (c.flags != current_flags) {
-                    line_output += style_escape::from_flags(c.flags);
-                    current_flags = c.flags;
-                }
+        // 行起始先输出 canvas 全局背景色，作为该行底色
+        if (default_bg_.mode() != color_mode::default_mode && !default_bg_.is_transparent()) {
+            line_output += default_bg_.to_background_ansi();
+            current_bg = default_bg_;
+        }
 
-                if (c.character < 128) {
-                    line_output += static_cast<char>(c.character);
-                } else {
-                    line_output += encode_utf8(c.character);
-                }
+        for (int x = start_x; x < end_x; ++x) {
+            const cell& c = buffer_[y * width_ + x];
+
+            if (c.foreground != current_fg) {
+                line_output += c.foreground.to_foreground_ansi();
+                current_fg = c.foreground;
+            }
+            // 仅当单元格有明确非透明背景色时才输出背景转义
+            if (c.background.mode() != color_mode::default_mode && !c.background.is_transparent()
+                && c.background != current_bg) {
+                line_output += c.background.to_background_ansi();
+                current_bg = c.background;
+            }
+            if (c.flags != current_flags) {
+                line_output += style_escape::from_flags(c.flags);
+                current_flags = c.flags;
             }
 
-            line_output += ansi::reset;
-            std::cout << line_output;
+            if (c.character < 128) {
+                line_output += static_cast<char>(c.character);
+            } else {
+                line_output += text_utils::encode_utf8(c.character);
+            }
         }
 
-        std::cout << ansi::cursor_show;
-    }
-
-    static std::string encode_utf8(char32_t codepoint) {
-        std::string result;
-        if (codepoint <= 0x7F) {
-            result += static_cast<char>(codepoint);
-        } else if (codepoint <= 0x7FF) {
-            result += static_cast<char>(0xC0 | ((codepoint >> 6) & 0x1F));
-            result += static_cast<char>(0x80 | (codepoint & 0x3F));
-        } else if (codepoint <= 0xFFFF) {
-            result += static_cast<char>(0xE0 | ((codepoint >> 12) & 0x0F));
-            result += static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
-            result += static_cast<char>(0x80 | (codepoint & 0x3F));
-        } else if (codepoint <= 0x10FFFF) {
-            result += static_cast<char>(0xF0 | ((codepoint >> 18) & 0x07));
-            result += static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F));
-            result += static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
-            result += static_cast<char>(0x80 | (codepoint & 0x3F));
-        }
-        return result;
-    }
-
-    void log_init() {
-        //log(MES::_inf, "画布初始化完成，尺寸: " + std::to_string(width_) + "x" + std::to_string(height_));
-    }
-
-    void log(MES::print_type type, const std::string& message) {
-        print(type, "[Canvas] " + message);
+        line_output += ansi::reset;
+        std::cout << line_output;
     }
 };
 
-}
-}
+} // namespace terminal
+} // namespace ui

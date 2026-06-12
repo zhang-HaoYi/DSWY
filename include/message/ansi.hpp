@@ -13,9 +13,12 @@
 
 namespace ansi {
 
-    // ==================== 基础颜色定义（前景色）====================
+    // ==================== 可变变量定义====================
     
-    inline constexpr std::string_view reset = "\033[0m";
+    // 重置 颜色 == 
+    inline std::string reset = "\033[0m";
+
+    // ==================== 基础颜色定义（前景色）====================
     inline constexpr std::string_view black = "\033[30m";
     inline constexpr std::string_view red = "\033[31m";
     inline constexpr std::string_view green = "\033[32m";

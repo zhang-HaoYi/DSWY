@@ -3,9 +3,10 @@
 /**
  * @file color.h
  * @brief 终端颜色系统
- * 
- * 基于 message 模块的 ASNI_Escape_code 实现颜色管理
- * 支持16色、256色和RGB真彩色模式
+ *
+ * 基于 ansi.hpp 实现颜色管理
+ * 支持 16 色、256 色和 RGB 真彩色模式
+ * 提供 OpenCode 风格的多主题配色方案
  */
 
 #include "../../message/ansi.hpp"
@@ -272,17 +273,43 @@ namespace colors {
     constexpr auto silver = terminal_color::from_rgb(192, 192, 192);
     constexpr auto fuchsia = terminal_color::from_rgb(255, 0, 255);
 
+    // OpenCode 风格主题（Catppuccin Mocha 衍生配色）
     namespace opencode {
-        constexpr auto bg = terminal_color::from_256(235);
-        constexpr auto fg = terminal_color::from_256(253);
-        constexpr auto accent = terminal_color::from_256(215);
-        constexpr auto success = terminal_color::from_256(150);
-        constexpr auto warning = terminal_color::from_256(216);
-        constexpr auto error = terminal_color::from_256(210);
-        constexpr auto info = terminal_color::from_256(117);
-        constexpr auto dim = terminal_color::from_256(246);
-        constexpr auto border = terminal_color::from_256(60);
-        constexpr auto input_bg = terminal_color::from_256(237);
+        constexpr auto bg         = terminal_color::from_hex(0x1e1e2e); // 深蓝黑背景
+        constexpr auto fg         = terminal_color::from_hex(0xcdd6f4); // 暖白前景
+        constexpr auto accent     = terminal_color::from_hex(0x89b4fa); // 淡蓝强调
+        constexpr auto success    = terminal_color::from_hex(0xa6e3a1); // 淡绿成功
+        constexpr auto warning    = terminal_color::from_hex(0xf9e2af); // 淡黄警告
+        constexpr auto error      = terminal_color::from_hex(0xf38ba8); // 淡红错误
+        constexpr auto info       = terminal_color::from_hex(0x89dceb); // 淡青信息
+        constexpr auto dim        = terminal_color::from_hex(0x6c7086); // 灰色暗淡
+        constexpr auto border     = terminal_color::from_hex(0x45475a); // 面板边框
+        constexpr auto input_bg   = terminal_color::from_hex(0x313244); // 输入框背景
+        constexpr auto title      = terminal_color::from_hex(0xcba6f7); // 淡紫标题
+        constexpr auto link       = terminal_color::from_hex(0x94e2d5); // 青绿链接
+        constexpr auto highlight  = terminal_color::from_hex(0xf5c2e7); // 粉红高亮
+    }
+
+    // 备用简洁主题
+    namespace minimal {
+        constexpr auto bg         = terminal_color::from_256(0);
+        constexpr auto fg         = terminal_color::from_256(15);
+        constexpr auto accent     = terminal_color::from_256(4);
+        constexpr auto success    = terminal_color::from_256(2);
+        constexpr auto warning    = terminal_color::from_256(3);
+        constexpr auto error      = terminal_color::from_256(1);
+        constexpr auto dim        = terminal_color::from_256(8);
+    }
+
+    // 浅色主题
+    namespace light {
+        constexpr auto bg         = terminal_color::from_hex(0xffffff);
+        constexpr auto fg         = terminal_color::from_hex(0x1e1e2e);
+        constexpr auto accent     = terminal_color::from_hex(0x1e66f5);
+        constexpr auto success    = terminal_color::from_hex(0x40a02b);
+        constexpr auto warning    = terminal_color::from_hex(0xdf8e1d);
+        constexpr auto error      = terminal_color::from_hex(0xd20f39);
+        constexpr auto dim        = terminal_color::from_hex(0x9ca0b0);
     }
 }
 

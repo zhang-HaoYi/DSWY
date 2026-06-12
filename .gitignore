@@ -32,6 +32,9 @@ Thumbs.db
 # LLM config (contains API keys)
 res/llm_config.json
 
+# Agent workspace
+.mimocode/
+
 # CMake generated
 CMakeCache.txt
 CMakeFiles/
