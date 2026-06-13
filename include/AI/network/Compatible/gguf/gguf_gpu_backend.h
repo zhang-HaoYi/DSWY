@@ -231,6 +231,11 @@ public:
         return m_parser->summary();
     }
 
+    // 获取解析器（只读访问）
+    const gguf_parser* get_parser() const {
+        return m_parser.get();
+    }
+
     // 获取状态报告
     std::string get_status() const {
         std::ostringstream oss;

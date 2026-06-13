@@ -17,7 +17,7 @@ include/UI/Terminal/
 └── control/
     ├── control.h           # 控件入口（include both）
     ├── text_input.h        # 文本输入控件（支持密码/验证器/光标）
-    └── interactive_menu.h  # 交互式菜单（方向键导航/快捷键）
+    └── interactive_menu.h  # 交互式菜单（方向键/快捷键/Tab 导航）
 ```
 
 ## 依赖关系
@@ -204,8 +204,8 @@ canvas 支持统一的全局背景色（`clear()` / 构造函数参数），通�
 | `shutdown()` | 关闭终端（恢复原始模式） |
 | `create_canvas(w, h)` / `create_canvas(size)` | 创建画布 |
 | `create_full_screen_canvas()` | 全屏画布 |
-| `enable_raw_mode()` / `disable_raw_mode()` | 终端原始模式 |
-| `read_key()` / `kbhit()` | 按键读取 |
+| `enable_raw_mode()` / `disable_raw_mode()` | 终端原始模式管理（消除 6 处重复） |
+| `read_key()` / `kbhit()` | 按键读取（方向键/功能键统一映射） |
 | `get_terminal_width()` / `get_terminal_height()` | 终端尺寸 |
 
 ## control 交互控件
@@ -221,24 +221,31 @@ canvas 支持统一的全局背景色（`clear()` / 构造函数参数），通�
 | 占位符 | `placeholder` 空态提示 |
 | 回调 | `on_change` / `on_complete` |
 
+> **与 Window UI API 对齐**：终端 `text_input` 也实现了 `get_text()` / `set_text()` 接口，
+> 与 Window UI v3.0 的 `control_base` 虚函数签名保持一致，便于跨平台控件迁移。
+
 ### interactive_menu — 交互式菜单
 
 | 功能 | 说明 |
 |------|------|
 | 方向键导航 | 上/下/PageUp/PageDown/Home/End |
+| Tab 焦点切换 | 表单控件间 Tab 键切换输入焦点 |
 | 禁用项 | 自动跳过 `enabled=false` 的项 |
-| 数字快捷键 | `1`-`9` 直接选中 |
+| 数字快捷键 | `1`-`9` 直接选中选项 |
 | 滚动 | 超出可视区自动滚屏 |
+| 背景色自定义 | `set_background_color(bg)` 方法 |
 | 标题/副标题/页脚 | 自定义文本 |
 
 ## 示例程序
 
 ```bash
 # 逻辑单元测试（8 组断言）
-build/examples/Debug/example_terminal_ui.exe
+# 源文件: examples/test_terminal_ui.cpp
+build/examples/Debug/test_terminal_ui.exe
 
-# 可视化展示（渲染到终端）
-build/examples/Debug/example_terminal_demo.exe
+# 可视化展示（渲染到终端，演示所有绘制原语）
+# 源文件: examples/demo_terminal_ui.cpp
+build/examples/Debug/demo_terminal_ui.exe
 ```
 
 ## 设计说明
@@ -247,3 +254,7 @@ build/examples/Debug/example_terminal_demo.exe
 2. **差异渲染**：仅输出变化区域，减少终端闪烁
 3. **全局背景色**：通过 `ansi::reset` 重定向实现统一底色，无需逐个细胞设置
 4. **无 `print.hpp` 依赖**：终端 UI 不依赖项目重日志系统
+5. **ai_cli 集成**：`ui_mode.h`（位于 `include/AI/network/Compatible/`）利用 Terminal UI 实现了
+   10 个命令的交互式主菜单 + 参数表单，无参数启动 `ai_cli` 自动进入 UI 模式，
+   支持方向键导航、Tab 切换表单焦点、数字快捷键快速选择。
+   详见 `include/AI/network/Compatible/ui_mode.h`。

@@ -149,7 +149,10 @@ public:
     // 状态查询
     bool is_initialized() const { return m_initialized; }
     gpu_backend_type get_backend_type() const { return m_backend_type; }
+    // 获取设备指针
     rhi::device* get_device() const { return m_device.get(); }
+    // 获取设备共享指针（供compute_shader_dispatcher使用）
+    std::shared_ptr<rhi::device> get_device_shared() const { return m_device; }
     const gpu_device_info& get_device_info() const { return m_device_info; }
 
     // 创建缓冲区

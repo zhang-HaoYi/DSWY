@@ -244,6 +244,72 @@ void main() {
 }
 )";
 
+// ========== DFL Complete Decode (HLSL) ==========
+// 完整DFL解码：Softmax + 期望值计算 + 坐标转换
+inline const char* dfl_complete_decode_shader_hlsl = R"(
+RWByteAddressBuffer fm : register(u0);
+RWByteAddressBuffer decoded : register(u1);
+
+cbuffer DFLParams : register(b0) {
+    int batch_size;
+    int height;
+    int width;
+    int channels;
+    int reg_max;
+    int stride;
+    int padding0;
+    int padding1;
+};
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int idx = DTid.x;
+    int num_boxes = batch_size * height * width;
+    if (idx >= num_boxes * 4) return;
+    
+    int box_idx = idx % 4;
+    int spatial_idx = idx / 4;
+    
+    int w_idx = spatial_idx % width;
+    int h_idx = (spatial_idx / width) % height;
+    int b_idx = spatial_idx / (width * height);
+    
+    int spatial_size = height * width;
+    
+    // 计算最大值（数值稳定性）
+    float max_val = -1e30;
+    for (int i = 0; i < reg_max; i++) {
+        int fm_idx = b_idx * channels * spatial_size +
+                    (box_idx * reg_max + i) * spatial_size +
+                    h_idx * width + w_idx;
+        max_val = max(max_val, asfloat(fm.Load(fm_idx * 4)));
+    }
+    
+    // Softmax + 期望值计算
+    float sum_exp = 0.0;
+    float weighted_sum = 0.0;
+    for (int i = 0; i < reg_max; i++) {
+        int fm_idx = b_idx * channels * spatial_size +
+                    (box_idx * reg_max + i) * spatial_size +
+                    h_idx * width + w_idx;
+        float exp_val = exp(asfloat(fm.Load(fm_idx * 4)) - max_val);
+        sum_exp += exp_val;
+        weighted_sum += exp_val * float(i);
+    }
+    
+    float value = weighted_sum / sum_exp;
+    
+    // 对w和h应用exp变换并乘以stride
+    if (box_idx >= 2) {
+        value = exp(value) * float(stride);
+    } else {
+        value = (value + float(box_idx == 0 ? w_idx : h_idx)) * float(stride);
+    }
+    
+    decoded.Store(idx * 4, asuint(value));
+}
+)";
+
 } // namespace shaders
 } // namespace gpu
 } // namespace compatible

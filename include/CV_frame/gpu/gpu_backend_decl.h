@@ -34,10 +34,6 @@ struct scaling_config {
 
 // 帧插值配置
 struct interpolation_config {
-    int interpolation_factor = 2;
-    bool use_adaptive = false;
-    float motion_threshold = 5.0f;
-    bool use_temporal_filter = false;
     bool use_bidirectional = true;
     float pyr_scale = 0.5f;
     int levels = 2;

@@ -11,6 +11,7 @@
 
 #include "compatible_base.h"
 #include <ctime>
+#include <mutex>
 
 namespace AI {
 namespace network {
@@ -98,6 +99,7 @@ public:
     
     // 提交评审申请
     void submit_request(const third_party_request& request) {
+        std::lock_guard<std::mutex> lock(mtx_);
         third_party_request req = request;
         req.submit_time = std::time(nullptr);
         req.status = review_status::PENDING;
@@ -145,6 +147,7 @@ public:
     
     // 检查是否可以使用
     bool can_use(const std::string& library_name) {
+        std::lock_guard<std::mutex> lock(mtx_);
         // 检查是否已集成
         if (is_integrated(library_name)) {
             return true;

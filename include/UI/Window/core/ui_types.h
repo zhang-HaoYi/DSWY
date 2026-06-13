@@ -18,11 +18,22 @@ namespace ui {
     // 渲染原语类型
     enum class primitive_type {
         rect,
+        rounded_rect,
         text,
         texture,
         line,
         circle,
-        path
+        path,
+        shadow,
+        gradient_rect
+    };
+
+    // 渐变方向
+    enum class gradient_direction {
+        vertical,
+        horizontal,
+        diagonal_tl_br,
+        diagonal_bl_tr
     };
 
     // 混合模式
@@ -199,12 +210,23 @@ namespace ui {
             : r(r), g(g), b(b), a(a) {}
 
         static color from_hex(uint32_t hex) {
-            return {
-                static_cast<uint8_t>((hex >> 16) & 0xFF),
-                static_cast<uint8_t>((hex >> 8) & 0xFF),
-                static_cast<uint8_t>(hex & 0xFF),
-                static_cast<uint8_t>((hex >> 24) & 0xFF)
-            };
+            // 6-digit (0xRRGGBB, ≤0xFFFFFF) → RRGGBB, A=0xFF
+            // 8-digit (0xRRGGBBAA, >0xFFFFFF) → RRGGBBAA
+            if (hex > 0xFFFFFF) {
+                return {
+                    static_cast<uint8_t>((hex >> 24) & 0xFF),
+                    static_cast<uint8_t>((hex >> 16) & 0xFF),
+                    static_cast<uint8_t>((hex >> 8) & 0xFF),
+                    static_cast<uint8_t>(hex & 0xFF)
+                };
+            } else {
+                return {
+                    static_cast<uint8_t>((hex >> 16) & 0xFF),
+                    static_cast<uint8_t>((hex >> 8) & 0xFF),
+                    static_cast<uint8_t>(hex & 0xFF),
+                    0xFF
+                };
+            }
         }
 
         static color from_rgb(uint8_t r, uint8_t g, uint8_t b) {

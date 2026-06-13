@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <fstream>
 #include <vector>
+#include <cstdio>
 
 #ifdef _WIN32
     #ifndef WIN32_LEAN_AND_MEAN
@@ -75,52 +76,62 @@ namespace ui {
         std::unique_ptr<ui_font> create_default_font(int size) override {
             // 收集候选字体路径（跨平台）
             // 优先选择支持中文的字体
-            std::vector<std::string> candidates;
+            std::vector<std::pair<std::string, int>> candidates;  // (path, face_index)
 
 #ifdef _WIN32
             char fonts_dir[MAX_PATH];
             if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_FONTS, NULL, 0, fonts_dir))) {
+                std::string dir(fonts_dir);
                 // 优先使用支持中文的字体：微软雅黑 > 黑体 > 宋体 > 其他
-                const char* win_font_names[] = {
-                    "msyh.ttc",      // 微软雅黑 - 支持中文
-                    "simhei.ttf",    // 黑体 - 支持中文
-                    "simsun.ttc",    // 宋体 - 支持中文
-                    "segoeui.ttf",   // Segoe UI - 仅英文
-                    "arial.ttf",     // Arial - 仅英文
-                    "consola.ttf",   // Consolas - 仅英文
-                    "times.ttf",     // Times New Roman - 仅英文
-                    "tahoma.ttf"     // Tahoma - 仅英文
-                };
-                for (const char* name : win_font_names) {
-                    candidates.push_back(std::string(fonts_dir) + "\\" + name);
-                }
+                // .ttc 文件是字体集合，需要指定 face index
+                candidates.push_back({dir + "\\msyh.ttc", 0});      // 微软雅黑 - 支持中文
+                candidates.push_back({dir + "\\msyh.ttc", 1});      // 微软雅黑粗体
+                candidates.push_back({dir + "\\simhei.ttf", 0});    // 黑体 - 支持中文
+                candidates.push_back({dir + "\\simsun.ttc", 0});    // 宋体 - 支持中文
+                candidates.push_back({dir + "\\simsun.ttc", 1});    // 宋体粗体
+                candidates.push_back({dir + "\\segoeui.ttf", 0});   // Segoe UI - 仅英文
+                candidates.push_back({dir + "\\arial.ttf", 0});     // Arial - 仅英文
             }
-            candidates.push_back("C:\\Windows\\Fonts\\msyh.ttc");
-            candidates.push_back("C:\\Windows\\Fonts\\simhei.ttf");
-            candidates.push_back("C:\\Windows\\Fonts\\simsun.ttc");
-            candidates.push_back("C:\\Windows\\Fonts\\segoeui.ttf");
-            candidates.push_back("C:\\Windows\\Fonts\\arial.ttf");
+            // 备用路径
+            candidates.push_back({"C:\\Windows\\Fonts\\msyh.ttc", 0});
+            candidates.push_back({"C:\\Windows\\Fonts\\simhei.ttf", 0});
+            candidates.push_back({"C:\\Windows\\Fonts\\simsun.ttc", 0});
+            candidates.push_back({"C:\\Windows\\Fonts\\segoeui.ttf", 0});
+            candidates.push_back({"C:\\Windows\\Fonts\\arial.ttf", 0});
 #elif defined(__APPLE__)
             // macOS: 优先使用支持中文的字体
-            candidates.push_back("/System/Library/Fonts/PingFang.ttc");
-            candidates.push_back("/System/Library/Fonts/STHeiti Light.ttc");
-            candidates.push_back("/System/Library/Fonts/Helvetica.ttc");
-            candidates.push_back("/System/Library/Fonts/Supplemental/Arial.ttf");
-            candidates.push_back("/Library/Fonts/Arial.ttf");
+            candidates.push_back({"/System/Library/Fonts/PingFang.ttc", 0});
+            candidates.push_back({"/System/Library/Fonts/STHeiti Light.ttc", 0});
+            candidates.push_back({"/System/Library/Fonts/Helvetica.ttc", 0});
+            candidates.push_back({"/System/Library/Fonts/Supplemental/Arial.ttf", 0});
+            candidates.push_back({"/Library/Fonts/Arial.ttf", 0});
 #else
             // Linux: 优先使用支持中文的字体
-            candidates.push_back("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc");
-            candidates.push_back("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc");
-            candidates.push_back("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc");
-            candidates.push_back("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
-            candidates.push_back("/usr/share/fonts/TTF/DejaVuSans.ttf");
-            candidates.push_back("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf");
-            candidates.push_back("/usr/share/fonts/noto/NotoSans-Regular.ttf");
-            candidates.push_back("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf");
+            candidates.push_back({"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0});
+            candidates.push_back({"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0});
+            candidates.push_back({"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0});
+            candidates.push_back({"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0});
+            candidates.push_back({"/usr/share/fonts/TTF/DejaVuSans.ttf", 0});
+            candidates.push_back({"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 0});
+            candidates.push_back({"/usr/share/fonts/noto/NotoSans-Regular.ttf", 0});
+            candidates.push_back({"/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf", 0});
 #endif
 
-            for (const auto& font_path : candidates) {
-                TTF_Font* font = TTF_OpenFont(font_path.c_str(), size);
+            for (const auto& [font_path, face_index] : candidates) {
+                TTF_Font* font = nullptr;
+                
+                // 检查文件是否存在
+                FILE* f = fopen(font_path.c_str(), "r");
+                if (!f) continue;
+                fclose(f);
+                
+                // 尝试加载字体
+                if (face_index > 0) {
+                    font = TTF_OpenFontIndex(font_path.c_str(), size, face_index);
+                } else {
+                    font = TTF_OpenFont(font_path.c_str(), size);
+                }
+                
                 if (font) {
                     m_font_count++;
                     return std::make_unique<sdl2_font>(font, font_path, size);

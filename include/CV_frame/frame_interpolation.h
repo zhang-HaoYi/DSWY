@@ -79,26 +79,10 @@ inline cv::Mat motion_compensate(
     return result;
 }
 
-inline cv::Mat compute_motion_mask(const cv::Mat& flow, float threshold) {
-    cv::Mat motion_mask(flow.size(), CV_8UC1);
-    
-    for (int y = 0; y < flow.rows; ++y) {
-        for (int x = 0; x < flow.cols; ++x) {
-            cv::Vec2f flow_vec = flow.at<cv::Vec2f>(y, x);
-            float magnitude = std::sqrt(flow_vec[0] * flow_vec[0] + 
-                                       flow_vec[1] * flow_vec[1]);
-            motion_mask.at<uchar>(y, x) = (magnitude > threshold) ? 255 : 0;
-        }
-    }
-    
-    return motion_mask;
-}
-
 inline cv::Mat blend_frames(
     const cv::Mat& frame1,
     const cv::Mat& frame2,
-    float time_ratio,
-    const cv::Mat& motion_mask = cv::Mat()
+    float time_ratio
 ) {
     if (frame1.empty() || frame2.empty() || frame1.size() != frame2.size()) {
         print(MES::_err, "<blend_frames> 输入帧无效或尺寸不匹配");
@@ -297,31 +281,6 @@ inline std::pair<std::vector<cv::Mat>, std::vector<float>> interpolate_frames_ad
         std::to_string(frames.size()) + " 帧");
 
     return {frames, time_ratios};
-}
-
-inline cv::Mat interpolate_2x(
-    const cv::Mat& prev_frame,
-    const cv::Mat& curr_frame,
-    const gpu::interpolation_config& config = gpu::interpolation_config()
-) {
-    auto frames = interpolate_frames_fixed(prev_frame, curr_frame, 2, config);
-    return frames.empty() ? cv::Mat() : frames[0];
-}
-
-inline std::vector<cv::Mat> interpolate_3x(
-    const cv::Mat& prev_frame,
-    const cv::Mat& curr_frame,
-    const gpu::interpolation_config& config = gpu::interpolation_config()
-) {
-    return interpolate_frames_fixed(prev_frame, curr_frame, 3, config);
-}
-
-inline std::pair<std::vector<cv::Mat>, std::vector<float>> interpolate_adaptive(
-    const cv::Mat& prev_frame,
-    const cv::Mat& curr_frame,
-    const gpu::interpolation_config& config = gpu::interpolation_config()
-) {
-    return interpolate_frames_adaptive(prev_frame, curr_frame, 2, 4, config);
 }
 
 }

@@ -21,6 +21,7 @@
 #include <chrono>
 #include <sstream>
 #include <algorithm>
+#include <mutex>
 
 namespace AI {
 namespace network {
@@ -125,6 +126,7 @@ public:
     }
     
     void shutdown() {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
         if (!m_initialized) return;
 
         m_dispatcher.reset();
@@ -173,10 +175,12 @@ public:
     }
     
     bool upload(gpu_buffer& buf) {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
         return m_gpu_backend.upload_to_gpu(buf);
     }
     
     bool download(gpu_buffer& buf) {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
         return m_gpu_backend.download_from_gpu(buf);
     }
     
@@ -196,6 +200,7 @@ public:
     // 池化操作（GPU加速）
     bool run_max_pool_same(const std::vector<float>& input, std::vector<float>& output,
                            int batch_size, int channels, int height, int width, int pool_size) {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
         m_stats.total_ops++;
 
         if (!m_gpu_available) {
@@ -285,9 +290,7 @@ public:
     bool run_dfl_decode(const std::vector<float>& feature_map, std::vector<float>& decoded,
                         int batch_size, int height, int width, int channels,
                         int reg_max, int stride) {
-        m_stats.total_ops++;
-
-        if (!m_gpu_available) {
+         (!m_gpu_available) {
             m_stats.cpu_fallbacks++;
             return run_dfl_decode_cpu(feature_map, decoded,
                                      batch_size, height, width, channels, reg_max, stride);
@@ -367,6 +370,9 @@ public:
     
     // SiLU激活函数（GPU加速）
     bool run_silu(const std::vector<float>& input, std::vector<float>& output) {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
         m_stats.total_ops++;
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -407,9 +413,7 @@ public:
     // 逐元素加法（残差连接，GPU加速）
     bool run_elementwise_add(const std::vector<float>& a, const std::vector<float>& b,
                              std::vector<float>& output) {
-        m_stats.total_ops++;
-
-        auto start = std::chrono::high_resolution_clock::now();
+       to start = std::chrono::high_resolution_clock::now();
 
         // 尝试GPU dispatch
         bool use_gpu = m_gpu_available && m_dispatcher && m_dispatcher->is_ready();
@@ -447,6 +451,7 @@ public:
     
     std::string benchmark() {
         std::ostringstream oss;
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
         oss << "=== 兼容模块GPU性能测试 ===\n";
         
         if (!m_gpu_available) {
@@ -463,6 +468,7 @@ public:
     
     // 获取状态报告
     std::string get_status() const {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
         std::ostringstream oss;
         oss << "=== 兼容模块GPU状态 ===\n";
         oss << "初始化: " << (m_initialized ? "是" : "否") << "\n";
@@ -608,6 +614,8 @@ private:
 
     // 缓冲区池
     std::map<size_t, std::vector<gpu_buffer>> m_buffer_pool;
+
+    mutable std::recursive_mutex mtx_;
 };
 
 // 便捷函数

@@ -10,6 +10,26 @@
 
 namespace comm {
 
+// UTF-8 转 UTF-16
+inline std::wstring utf8_to_wide(const std::string& str) {
+    if (str.empty()) return L"";
+    int size = MultiByteToWideChar(CP_UTF8, 0, str.c_str(), -1, nullptr, 0);
+    if (size <= 0) return L"";
+    std::wstring result(size - 1, 0);
+    MultiByteToWideChar(CP_UTF8, 0, str.c_str(), -1, &result[0], size);
+    return result;
+}
+
+// UTF-16 转 UTF-8
+inline std::string wide_to_utf8(const std::wstring& wstr) {
+    if (wstr.empty()) return "";
+    int size = WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return "";
+    std::string result(size - 1, 0);
+    WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), -1, &result[0], size, nullptr, nullptr);
+    return result;
+}
+
 struct ProcessPipe::Impl {
     std::string executable_path;
     std::vector<std::string> args;
@@ -19,6 +39,7 @@ struct ProcessPipe::Impl {
     size_t max_read_size = 20 * 1024 * 1024;
 
     std::atomic<bool> is_running{false};
+    std::atomic<unsigned long> exit_code{0};  // 存储退出码，防止句柄关闭后丢失
 
     HANDLE process_handle = nullptr;
     HANDLE thread_handle = nullptr;
@@ -126,14 +147,49 @@ bool ProcessPipe::start() {
         return false;
     }
 
-    std::string command_line = "\"" + impl_->executable_path + "\"";
+    // 构建命令行，正确处理引号转义
+    // Windows 命令行规则：
+    // - 参数用双引号包围
+    // - 参数中的双引号用 \" 转义
+    // - 反斜杠在引号前需要加倍
+    // 注：不使用短路径或 \\?\ 前缀，系统不支持
+    
+    auto escape_arg = [](const std::string& arg) -> std::string {
+        std::string result;
+        result.reserve(arg.size() * 2);
+        
+        for (size_t i = 0; i < arg.size(); ++i) {
+            char c = arg[i];
+            if (c == '"') {
+                result += "\\\"";
+            } else if (c == '\\') {
+                size_t j = i + 1;
+                while (j < arg.size() && arg[j] == '\\') ++j;
+                if (j < arg.size() && arg[j] == '"') {
+                    result += "\\\\";
+                } else {
+                    result += '\\';
+                }
+            } else {
+                result += c;
+            }
+        }
+        return result;
+    };
+    
+    // 直接使用原始路径，不做短路径转换
+    std::string command_line = "\"" + escape_arg(impl_->executable_path) + "\"";
     for (const auto& arg : impl_->args) {
-        command_line += " \"" + arg + "\"";
+        command_line += " \"" + escape_arg(arg) + "\"";
     }
 
     print(MES::_log, "<ProcessPipe> 命令行: " + command_line);
 
-    STARTUPINFOA si;
+    // 转换为宽字符
+    std::wstring wcommand_line = utf8_to_wide(command_line);
+    std::wstring wworking_dir = utf8_to_wide(impl_->working_dir);
+
+    STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
     si.hStdError = impl_->hChildStd_ERR_Wr;
@@ -144,17 +200,17 @@ bool ProcessPipe::start() {
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
 
-    const char* working_dir = impl_->working_dir.empty() ? nullptr : impl_->working_dir.c_str();
+    const wchar_t* working_dir_ptr = impl_->working_dir.empty() ? nullptr : wworking_dir.c_str();
 
-    if (!CreateProcessA(
+    if (!CreateProcessW(
         nullptr,
-        const_cast<char*>(command_line.c_str()),
+        const_cast<wchar_t*>(wcommand_line.c_str()),
         nullptr,
         nullptr,
         TRUE,
         CREATE_NO_WINDOW,
         nullptr,
-        working_dir,
+        working_dir_ptr,
         &si,
         &pi)) {
 
@@ -177,58 +233,17 @@ bool ProcessPipe::start() {
 
     impl_->is_running = true;
     impl_->read_thread = std::thread([this]() {
+        print(MES::_log, "<ProcessPipe> 读线程已启动, OUT_Rd=" + std::to_string(reinterpret_cast<uintptr_t>(impl_->hChildStd_OUT_Rd))
+            + " ERR_Rd=" + std::to_string(reinterpret_cast<uintptr_t>(impl_->hChildStd_ERR_Rd)));
         HANDLE handles[2] = { impl_->hChildStd_OUT_Rd, impl_->hChildStd_ERR_Rd };
         std::vector<char> buffer(impl_->read_buffer_size);
 
-        while (impl_->is_running) {
-            // 首先检查进程是否结束
-            if (impl_->process_handle && WaitForSingleObject(impl_->process_handle, 0) == WAIT_OBJECT_0) {
-                // 进程已结束，读取剩余数据
-                for (int i = 0; i < 2; ++i) {
-                    HANDLE hPipe = (i == 0) ? impl_->hChildStd_OUT_Rd : impl_->hChildStd_ERR_Rd;
-                    DWORD bytes_avail = 0;
-                    while (PeekNamedPipe(hPipe, nullptr, 0, nullptr, &bytes_avail, nullptr) && bytes_avail > 0) {
-                        if (bytes_avail > impl_->max_read_size) {
-                            bytes_avail = static_cast<DWORD>(impl_->max_read_size);
-                        }
-                        if (buffer.size() < bytes_avail) {
-                            buffer.resize(bytes_avail);
-                        }
-                        DWORD bytes_read = 0;
-                        if (ReadFile(hPipe, buffer.data(), bytes_avail, &bytes_read, nullptr) && bytes_read > 0) {
-                            std::string data(buffer.data(), bytes_read);
-                            if (i == 0) {
-                                std::lock_guard<std::mutex> lock(impl_->output_mutex);
-                                impl_->output_buffer += data;
-                                impl_->output_condition.notify_one();
-                                if (impl_->output_callback) {
-                                    impl_->output_callback(data);
-                                }
-                            } else {
-                                std::lock_guard<std::mutex> lock(impl_->error_mutex);
-                                impl_->error_buffer += data;
-                                impl_->error_condition.notify_one();
-                                if (impl_->error_callback) {
-                                    impl_->error_callback(data);
-                                }
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                impl_->is_running = false;
-                break;
-            }
-
-            unsigned long result = WaitForMultipleObjects(2, handles, FALSE, 100);
-
-            if (result == WAIT_OBJECT_0) {
+        // 刷新管道剩余数据的 lambda
+        auto flush_pipes = [&]() {
+            for (int i = 0; i < 2; ++i) {
+                HANDLE hPipe = (i == 0) ? impl_->hChildStd_OUT_Rd : impl_->hChildStd_ERR_Rd;
                 DWORD bytes_avail = 0;
-                if (!PeekNamedPipe(impl_->hChildStd_OUT_Rd, nullptr, 0, nullptr, &bytes_avail, nullptr)) {
-                    continue;
-                }
-                if (bytes_avail > 0) {
+                while (PeekNamedPipe(hPipe, nullptr, 0, nullptr, &bytes_avail, nullptr) && bytes_avail > 0) {
                     if (bytes_avail > impl_->max_read_size) {
                         bytes_avail = static_cast<DWORD>(impl_->max_read_size);
                     }
@@ -236,61 +251,164 @@ bool ProcessPipe::start() {
                         buffer.resize(bytes_avail);
                     }
                     DWORD bytes_read = 0;
-                    if (ReadFile(impl_->hChildStd_OUT_Rd, buffer.data(), bytes_avail, &bytes_read, nullptr) && bytes_read > 0) {
+                    if (ReadFile(hPipe, buffer.data(), bytes_avail, &bytes_read, nullptr) && bytes_read > 0) {
                         std::string data(buffer.data(), bytes_read);
-                        {
+                        if (i == 0) {
                             std::lock_guard<std::mutex> lock(impl_->output_mutex);
-                            if (impl_->output_buffer.size() + data.size() > impl_->max_buffer_size) {
-                                impl_->output_buffer.clear();
-                            }
                             impl_->output_buffer += data;
+                            impl_->output_condition.notify_one();
+                            if (impl_->output_callback) {
+                                impl_->output_callback(data);
+                            }
+                        } else {
+                            std::lock_guard<std::mutex> lock(impl_->error_mutex);
+                            impl_->error_buffer += data;
+                            impl_->error_condition.notify_one();
+                            if (impl_->error_callback) {
+                                impl_->error_callback(data);
+                            }
                         }
-                        impl_->output_condition.notify_one();
-                        if (impl_->output_callback) {
-                            impl_->output_callback(data);
-                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        };
+
+        // 辅助函数：检查进程是否已退出
+        auto check_process_exited = [&]() -> bool {
+            if (!impl_->process_handle) return true;
+            return WaitForSingleObject(impl_->process_handle, 0) == WAIT_OBJECT_0;
+        };
+
+        // 辅助函数：处理管道数据读取
+        auto read_pipe_data = [&](HANDLE hPipe, bool is_stdout) -> bool {
+            DWORD bytes_avail = 0;
+            // PeekNamedPipe 失败意味着管道已断开（进程退出关闭了管道）
+            if (!PeekNamedPipe(hPipe, nullptr, 0, nullptr, &bytes_avail, nullptr)) {
+                DWORD err = GetLastError();
+                print(MES::_log, "<ProcessPipe> [DBG] PeekNamedPipe 失败, is_stdout=" + std::to_string(is_stdout) + " 错误码=" + std::to_string(err));
+                return false;  // 管道已断开
+            }
+            if (bytes_avail == 0) {
+                // 管道被 signaled 但无数据 → 写端已关闭（EOF）
+                // stdout EOF（常见，可能是 ffmpeg 关闭了 stdout 句柄）：
+                //   用进程句柄替换，WFMO 变为等待 {进程退出, stderr数据}
+                // stderr EOF（进程即将退出，触发正常退出路径）
+                print(MES::_log, "<ProcessPipe> [DBG] 管道 EOF, is_stdout=" + std::to_string(is_stdout));
+                if (is_stdout) {
+                    CloseHandle(hPipe);
+                    handles[0] = impl_->process_handle;  // 进程退出时此句柄 signaled
+                    impl_->hChildStd_OUT_Rd = nullptr;
+                    return true;
+                } else {
+                    // stderr EOF → 进程即将退出，触发错误路径走退出检查
+                    return false;
+                }
+            }
+            
+            if (bytes_avail > impl_->max_read_size) {
+                bytes_avail = static_cast<DWORD>(impl_->max_read_size);
+            }
+            if (buffer.size() < bytes_avail) {
+                buffer.resize(bytes_avail);
+            }
+            DWORD bytes_read = 0;
+            if (ReadFile(hPipe, buffer.data(), bytes_avail, &bytes_read, nullptr) && bytes_read > 0) {
+                std::string data(buffer.data(), bytes_read);
+                if (is_stdout) {
+                    std::lock_guard<std::mutex> lock(impl_->output_mutex);
+                    if (impl_->output_buffer.size() + data.size() > impl_->max_buffer_size) {
+                        impl_->output_buffer.clear();
+                    }
+                    impl_->output_buffer += data;
+                    impl_->output_condition.notify_one();
+                    if (impl_->output_callback) {
+                        impl_->output_callback(data);
+                    }
+                } else {
+                    std::lock_guard<std::mutex> lock(impl_->error_mutex);
+                    if (impl_->error_buffer.size() + data.size() > impl_->max_buffer_size) {
+                        impl_->error_buffer.clear();
+                    }
+                    impl_->error_buffer += data;
+                    impl_->error_condition.notify_one();
+                    if (impl_->error_callback) {
+                        impl_->error_callback(data);
+                    }
+                }
+            }
+            return true;
+        };
+
+        bool process_exited = false;
+        int loop_count = 0;
+        while (impl_->is_running && !process_exited) {
+            unsigned long result = WaitForMultipleObjects(2, handles, FALSE, 100);
+            ++loop_count;
+
+            if (result == WAIT_OBJECT_0) {
+                // stdout 有数据或管道断开
+                print(MES::_log, "<ProcessPipe> [DBG] WFMO=WAIT_OBJECT_0 (stdout), 循环=" + std::to_string(loop_count));
+                if (!read_pipe_data(impl_->hChildStd_OUT_Rd, true)) {
+                    // PeekNamedPipe 失败，管道已断开，检查进程
+                    print(MES::_log, "<ProcessPipe> [DBG] stdout 管道断开，检查进程退出");
+                    if (check_process_exited()) {
+                        process_exited = true;
+                        break;
                     }
                 }
             } else if (result == WAIT_OBJECT_0 + 1) {
-                DWORD bytes_avail = 0;
-                if (!PeekNamedPipe(impl_->hChildStd_ERR_Rd, nullptr, 0, nullptr, &bytes_avail, nullptr)) {
-                    continue;
-                }
-                if (bytes_avail > 0) {
-                    if (bytes_avail > impl_->max_read_size) {
-                        bytes_avail = static_cast<DWORD>(impl_->max_read_size);
-                    }
-                    if (buffer.size() < bytes_avail) {
-                        buffer.resize(bytes_avail);
-                    }
-                    DWORD bytes_read = 0;
-                    if (ReadFile(impl_->hChildStd_ERR_Rd, buffer.data(), bytes_avail, &bytes_read, nullptr) && bytes_read > 0) {
-                        std::string data(buffer.data(), bytes_read);
-                        {
-                            std::lock_guard<std::mutex> lock(impl_->error_mutex);
-                            if (impl_->error_buffer.size() + data.size() > impl_->max_buffer_size) {
-                                impl_->error_buffer.clear();
-                            }
-                            impl_->error_buffer += data;
-                        }
-                        impl_->error_condition.notify_one();
-                        if (impl_->error_callback) {
-                            impl_->error_callback(data);
-                        }
+                // stderr 有数据或管道断开
+                print(MES::_log, "<ProcessPipe> [DBG] WFMO=WAIT_OBJECT_0+1 (stderr), 循环=" + std::to_string(loop_count));
+                if (!read_pipe_data(impl_->hChildStd_ERR_Rd, false)) {
+                    print(MES::_log, "<ProcessPipe> [DBG] stderr 管道断开，检查进程退出");
+                    if (check_process_exited()) {
+                        process_exited = true;
+                        break;
                     }
                 }
             } else if (result == WAIT_TIMEOUT) {
-                continue;
+                // 超时：检查进程是否已退出
+                if (loop_count % 50 == 0) {  // 约每5秒打印一次
+                    print(MES::_log, "<ProcessPipe> [DBG] WFMO=WAIT_TIMEOUT x" + std::to_string(loop_count));
+                }
+                if (check_process_exited()) {
+                    process_exited = true;
+                    break;
+                }
             } else {
+                print(MES::_err, "<ProcessPipe> [DBG] WFMO=错误代码: " + std::to_string(result) + ", GetLastError=" + std::to_string(GetLastError()));
                 break;
+            }
+
+            // 每次循环后检查进程状态
+            if (check_process_exited()) {
+                process_exited = true;
+                break;
+            }
+        }
+        
+        if (process_exited) {
+            print(MES::_log, "<ProcessPipe> [DBG] 读线程检测到进程退出，flush 剩余数据");
+            flush_pipes();
+            print(MES::_log, "<ProcessPipe> [DBG] 读线程设置 is_running=false (退出前)");
+            impl_->is_running = false;
+        } else {
+            print(MES::_log, "<ProcessPipe> [DBG] 读线程意外退出，process_exited=false, is_running=" + std::to_string(impl_->is_running.load()));
+            if (impl_->is_running) {
+                print(MES::_log, "<ProcessPipe> [DBG] 读线程强制设置 is_running=false");
+                flush_pipes();
+                impl_->is_running = false;
             }
         }
 
         if (impl_->process_handle) {
-            unsigned long exit_code = 0;
-            GetExitCodeProcess(impl_->process_handle, &exit_code);
+            unsigned long code = 0;
+            GetExitCodeProcess(impl_->process_handle, &code);
+            impl_->exit_code.store(code);
             if (impl_->exit_callback) {
-                impl_->exit_callback(exit_code);
+                impl_->exit_callback(code);
             }
         }
     });
@@ -353,11 +471,25 @@ bool ProcessPipe::is_process_alive() const {
     if (impl_->process_handle == INVALID_HANDLE_VALUE || impl_->process_handle == nullptr) {
         return false;
     }
-    unsigned long exit_code = 0;
-    if (GetExitCodeProcess(impl_->process_handle, &exit_code)) {
-        return exit_code == STILL_ACTIVE;
+    unsigned long code = 0;
+    if (GetExitCodeProcess(impl_->process_handle, &code)) {
+        return code == STILL_ACTIVE;
     }
     return false;
+}
+
+unsigned long ProcessPipe::get_exit_code() const {
+    // 优先从存储的退出码读取（句柄可能已被 close）
+    unsigned long stored = impl_->exit_code.load();
+    if (stored != 0 || impl_->process_handle == nullptr) {
+        return stored;
+    }
+    if (!impl_->process_handle) return 0;
+    unsigned long code = 0;
+    if (!GetExitCodeProcess(impl_->process_handle, &code)) {
+        return 0;
+    }
+    return code;
 }
 
 void ProcessPipe::set_max_buffer_size(size_t max_bytes) {
@@ -424,17 +556,6 @@ std::string ProcessPipe::read_error(int timeout_ms) {
 
 bool ProcessPipe::is_running() const {
     return impl_->is_running;
-}
-
-unsigned long ProcessPipe::get_exit_code() const {
-    if (!impl_->process_handle) {
-        return 0;
-    }
-    unsigned long exit_code = 0;
-    if (!GetExitCodeProcess(impl_->process_handle, &exit_code)) {
-        return 0;
-    }
-    return exit_code;
 }
 
 void ProcessPipe::set_output_callback(OutputCallback callback) {

@@ -1,0 +1,589 @@
+#pragma once
+
+#include "../resources.h"
+#include "../types.h"
+#include "dx12_utils.h"
+#include "../../message/print.hpp"
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+#include <string>
+#include <vector>
+#include <unordered_map>
+
+#pragma comment(lib, "d3dcompiler.lib")
+
+namespace rhi {
+namespace directx12 {
+
+    class dx12_shader : public shader {
+    public:
+        dx12_shader(const std::string& shader_code, [[maybe_unused]] const std::string& entry_point)
+            : m_vertex_shader(nullptr), m_pixel_shader(nullptr), m_geometry_shader(nullptr),
+              m_compute_shader(nullptr), m_is_valid(false) {
+            
+            print(MES::_inf, "<DX12_Shader> 开始编译着色器...");
+
+            std::vector<std::pair<shader_stage, std::string>> shader_sources = parse_shader_code(shader_code);
+
+            if (shader_sources.empty()) {
+                throw rhi_error("未找到有效的着色器代码");
+            }
+
+            for (const auto& [stage, source] : shader_sources) {
+                compile_shader(stage, source);
+            }
+
+            m_is_valid = true;
+            print(MES::_inf, "<DX12_Shader> 着色器编译成功");
+        }
+
+        ~dx12_shader() override {
+            print(MES::_log, "<DX12_Shader> 销毁着色器");
+        }
+
+        D3D12_SHADER_BYTECODE get_vertex_bytecode() const {
+            D3D12_SHADER_BYTECODE bytecode = {};
+            if (m_vertex_shader) {
+                bytecode.pShaderBytecode = m_vertex_shader->GetBufferPointer();
+                bytecode.BytecodeLength = m_vertex_shader->GetBufferSize();
+            }
+            return bytecode;
+        }
+
+        D3D12_SHADER_BYTECODE get_pixel_bytecode() const {
+            D3D12_SHADER_BYTECODE bytecode = {};
+            if (m_pixel_shader) {
+                bytecode.pShaderBytecode = m_pixel_shader->GetBufferPointer();
+                bytecode.BytecodeLength = m_pixel_shader->GetBufferSize();
+            }
+            return bytecode;
+        }
+
+        D3D12_SHADER_BYTECODE get_geometry_bytecode() const {
+            D3D12_SHADER_BYTECODE bytecode = {};
+            if (m_geometry_shader) {
+                bytecode.pShaderBytecode = m_geometry_shader->GetBufferPointer();
+                bytecode.BytecodeLength = m_geometry_shader->GetBufferSize();
+            }
+            return bytecode;
+        }
+
+        D3D12_SHADER_BYTECODE get_compute_bytecode() const {
+            D3D12_SHADER_BYTECODE bytecode = {};
+            if (m_compute_shader) {
+                bytecode.pShaderBytecode = m_compute_shader->GetBufferPointer();
+                bytecode.BytecodeLength = m_compute_shader->GetBufferSize();
+            }
+            return bytecode;
+        }
+
+        bool has_vertex_shader() const { return m_vertex_shader != nullptr; }
+        bool has_pixel_shader() const { return m_pixel_shader != nullptr; }
+        bool has_geometry_shader() const { return m_geometry_shader != nullptr; }
+        bool has_compute_shader() const { return m_compute_shader != nullptr; }
+
+    private:
+        std::vector<std::pair<shader_stage, std::string>> parse_shader_code(const std::string& code) {
+            std::vector<std::pair<shader_stage, std::string>> result;
+
+            bool is_hlsl = (code.find("#version") == std::string::npos) &&
+                          (code.find("register(") != std::string::npos ||
+                           code.find("cbuffer") != std::string::npos ||
+                           code.find("RWByteAddressBuffer") != std::string::npos ||
+                           code.find("RWStructuredBuffer") != std::string::npos ||
+                           code.find("[numthreads(") != std::string::npos ||
+                           code.find("SV_POSITION") != std::string::npos ||
+                           code.find("SV_DispatchThreadID") != std::string::npos);
+
+            if (is_hlsl) {
+                print(MES::_log, "<DX12_Shader> 检测到HLSL代码，直接编译");
+                
+                shader_stage stage = shader_stage::compute;
+                if (code.find("SV_POSITION") != std::string::npos) {
+                    stage = shader_stage::vertex;
+                } else if (code.find("SV_Target") != std::string::npos) {
+                    stage = shader_stage::fragment;
+                } else if (code.find("[numthreads(") != std::string::npos) {
+                    stage = shader_stage::compute;
+                }
+                
+                result.push_back({stage, code});
+                return result;
+            }
+
+            std::string version_directive;
+            size_t version_pos = code.find("#version");
+            if (version_pos != std::string::npos) {
+                size_t version_end = code.find('\n', version_pos);
+                if (version_end != std::string::npos) {
+                    version_directive = code.substr(version_pos, version_end - version_pos + 1);
+                }
+            }
+
+            size_t pos = 0;
+            shader_stage current_stage = shader_stage::vertex;
+            if (code.find("layout(local_size_x") != std::string::npos ||
+                code.find("gl_GlobalInvocationID") != std::string::npos) {
+                current_stage = shader_stage::compute;
+            }
+            std::string current_code;
+
+            if (!version_directive.empty()) {
+                pos = code.find('\n', version_pos) + 1;
+            }
+
+            while (pos < code.size()) {
+                size_t next_pragma = code.find("#pragma", pos);
+                size_t next_stage = std::string::npos;
+                
+                for (const auto& marker : {"#vertex", "#fragment", "#geometry", "#compute", "#pixel"}) {
+                    size_t found = code.find(marker, pos);
+                    if (found != std::string::npos && (next_stage == std::string::npos || found < next_stage)) {
+                        next_stage = found;
+                    }
+                }
+                
+                size_t next_marker = std::string::npos;
+                bool is_pragma = false;
+                if (next_pragma != std::string::npos && (next_stage == std::string::npos || next_pragma <= next_stage)) {
+                    next_marker = next_pragma;
+                    is_pragma = true;
+                } else if (next_stage != std::string::npos) {
+                    next_marker = next_stage;
+                    is_pragma = false;
+                }
+                
+                if (next_marker == std::string::npos) {
+                    current_code += code.substr(pos);
+                    break;
+                }
+
+                current_code += code.substr(pos, next_marker - pos);
+
+                size_t line_end = code.find('\n', next_marker);
+                if (line_end == std::string::npos) {
+                    line_end = code.size();
+                }
+
+                std::string marker_line = code.substr(next_marker, line_end - next_marker);
+
+                shader_stage detected_stage = current_stage;
+                if (marker_line.find("vertex") != std::string::npos) {
+                    detected_stage = shader_stage::vertex;
+                } else if (marker_line.find("fragment") != std::string::npos || 
+                          marker_line.find("pixel") != std::string::npos) {
+                    detected_stage = shader_stage::fragment;
+                } else if (marker_line.find("geometry") != std::string::npos) {
+                    detected_stage = shader_stage::geometry;
+                } else if (marker_line.find("compute") != std::string::npos) {
+                    detected_stage = shader_stage::compute;
+                }
+
+                if (!current_code.empty() && detected_stage != current_stage) {
+                    std::string converted = convert_glsl_to_hlsl(current_code, current_stage);
+                    result.push_back({current_stage, converted});
+                    current_code.clear();
+                }
+                current_stage = detected_stage;
+
+                pos = line_end + 1;
+            }
+
+            if (!current_code.empty()) {
+                std::string converted = convert_glsl_to_hlsl(current_code, current_stage);
+                result.push_back({current_stage, converted});
+            }
+
+            if (result.empty() && !code.empty()) {
+                std::string converted = convert_glsl_to_hlsl(code, shader_stage::vertex);
+                result.push_back({shader_stage::vertex, converted});
+            }
+
+            return result;
+        }
+
+        std::string convert_glsl_to_hlsl(const std::string& glsl_code, shader_stage stage) {
+            std::string hlsl = glsl_code;
+
+            size_t version_pos = hlsl.find("#version");
+            while (version_pos != std::string::npos) {
+                size_t line_end = hlsl.find('\n', version_pos);
+                if (line_end != std::string::npos) {
+                    hlsl.erase(version_pos, line_end - version_pos + 1);
+                } else {
+                    hlsl.erase(version_pos);
+                }
+                version_pos = hlsl.find("#version");
+            }
+
+            size_t pos;
+            while ((pos = hlsl.find("layout(location = ")) != std::string::npos) {
+                size_t end_paren = hlsl.find(')', pos);
+                size_t eq_pos = hlsl.find('=', pos);
+                if (end_paren != std::string::npos && eq_pos != std::string::npos) {
+                    std::string loc_num = hlsl.substr(eq_pos + 2, end_paren - eq_pos - 2);
+                    hlsl.replace(pos, end_paren - pos + 1, "");
+                }
+            }
+
+            while ((pos = hlsl.find("in vec")) != std::string::npos) {
+                hlsl.replace(pos, 6, "float");
+                size_t space_pos = hlsl.find(' ', pos + 6);
+                if (space_pos != std::string::npos) {
+                    std::string type = hlsl.substr(pos + 6, space_pos - pos - 6);
+                    if (type == "3") hlsl.replace(pos, 7, "float3");
+                    else if (type == "4") hlsl.replace(pos, 7, "float4");
+                    else if (type == "2") hlsl.replace(pos, 7, "float2");
+                }
+            }
+
+            while ((pos = hlsl.find("out vec")) != std::string::npos) {
+                hlsl.replace(pos, 6, "float");
+                size_t space_pos = hlsl.find(' ', pos + 6);
+                if (space_pos != std::string::npos) {
+                    std::string type = hlsl.substr(pos + 6, space_pos - pos - 6);
+                    if (type == "3") hlsl.replace(pos, 7, "float3");
+                    else if (type == "4") hlsl.replace(pos, 7, "float4");
+                    else if (type == "2") hlsl.replace(pos, 7, "float2");
+                }
+            }
+
+            while ((pos = hlsl.find("vec3 ")) != std::string::npos) {
+                hlsl.replace(pos, 5, "float3 ");
+            }
+            while ((pos = hlsl.find("vec4 ")) != std::string::npos) {
+                hlsl.replace(pos, 5, "float4 ");
+            }
+            while ((pos = hlsl.find("vec2 ")) != std::string::npos) {
+                hlsl.replace(pos, 5, "float2 ");
+            }
+            while ((pos = hlsl.find("ivec2 ")) != std::string::npos) {
+                hlsl.replace(pos, 6, "int2 ");
+            }
+            while ((pos = hlsl.find("ivec3 ")) != std::string::npos) {
+                hlsl.replace(pos, 6, "int3 ");
+            }
+            while ((pos = hlsl.find("ivec4 ")) != std::string::npos) {
+                hlsl.replace(pos, 6, "int4 ");
+            }
+            while ((pos = hlsl.find("uvec2 ")) != std::string::npos) {
+                hlsl.replace(pos, 6, "uint2 ");
+            }
+            while ((pos = hlsl.find("uvec3 ")) != std::string::npos) {
+                hlsl.replace(pos, 6, "uint3 ");
+            }
+            while ((pos = hlsl.find("uvec4 ")) != std::string::npos) {
+                hlsl.replace(pos, 6, "uint4 ");
+            }
+
+            while ((pos = hlsl.find("gl_GlobalInvocationID")) != std::string::npos) {
+                hlsl.replace(pos, 21, "DTid");
+            }
+            while ((pos = hlsl.find("gl_LocalInvocationID")) != std::string::npos) {
+                hlsl.replace(pos, 20, "GTid");
+            }
+            while ((pos = hlsl.find("gl_WorkGroupID")) != std::string::npos) {
+                hlsl.replace(pos, 14, "WGid");
+            }
+            while ((pos = hlsl.find("gl_LocalInvocationIndex")) != std::string::npos) {
+                hlsl.replace(pos, 23, "GIindex");
+            }
+
+            while ((pos = hlsl.find("layout(local_size_x = ")) != std::string::npos) {
+                size_t end_paren = hlsl.find(')', pos);
+                if (end_paren != std::string::npos) {
+                    hlsl.replace(pos, end_paren - pos + 1, "[numthreads(256, 1, 1)]");
+                    // 清除 GLSL 布局声明尾随的 " in;" 或 " in"
+                    size_t after = pos + 22;
+                    if (after + 3 < hlsl.size() && hlsl.substr(after, 4) == " in;") {
+                        hlsl.erase(after, 4);
+                    } else if (after + 2 < hlsl.size() && hlsl.substr(after, 3) == " in") {
+                        hlsl.erase(after, 3);
+                    }
+                }
+            }
+
+            while ((pos = hlsl.find("layout(std430, binding = ")) != std::string::npos) {
+                size_t end_brace = hlsl.find('}', pos);
+                size_t end_paren = hlsl.find(')', pos);
+                size_t eq_pos = hlsl.find('=', pos);
+                
+                if (end_paren != std::string::npos && eq_pos != std::string::npos) {
+                    std::string binding_num = hlsl.substr(eq_pos + 2, end_paren - eq_pos - 2);
+                    
+                    size_t buffer_pos = hlsl.find("buffer", end_paren);
+                    if (buffer_pos != std::string::npos && buffer_pos < end_brace) {
+                        size_t name_start = hlsl.find_first_not_of(" \t", buffer_pos + 6);
+                        size_t name_end = hlsl.find_first_of(" \t{", name_start);
+                        std::string buffer_name = hlsl.substr(name_start, name_end - name_start);
+                        
+                        size_t brace_start = hlsl.find('{', name_end);
+                        size_t brace_end = hlsl.find('}', brace_start);
+                        std::string content = hlsl.substr(brace_start + 1, brace_end - brace_start - 1);
+                        
+                        std::string replacement = "RWStructuredBuffer<float> " + buffer_name + " : register(u" + binding_num + ");";
+                        hlsl.replace(pos, brace_end - pos + 1, replacement);
+                    }
+                }
+            }
+
+            while ((pos = hlsl.find("layout(rgba8, binding = ")) != std::string::npos) {
+                size_t end_paren = hlsl.find(')', pos);
+                size_t eq_pos = hlsl.find('=', pos);
+                
+                if (end_paren != std::string::npos && eq_pos != std::string::npos) {
+                    std::string binding_num = hlsl.substr(eq_pos + 2, end_paren - eq_pos - 2);
+                    
+                    size_t uniform_pos = hlsl.find("uniform", end_paren);
+                    size_t semicolon_pos = hlsl.find(';', uniform_pos);
+                    
+                    if (uniform_pos != std::string::npos && semicolon_pos != std::string::npos) {
+                        size_t image_pos = hlsl.find("image2D", uniform_pos);
+                        if (image_pos != std::string::npos && image_pos < semicolon_pos) {
+                            size_t name_start = hlsl.find_first_not_of(" \t", image_pos + 7);
+                            size_t name_end = hlsl.find_first_of(" \t;", name_start);
+                            std::string image_name = hlsl.substr(name_start, name_end - name_start);
+                            
+                            std::string qualifier;
+                            if (hlsl.substr(uniform_pos, 15) == "uniform readonly") {
+                                qualifier = "Texture2D";
+                            } else if (hlsl.substr(uniform_pos, 16) == "uniform writeonly") {
+                                qualifier = "RWTexture2D<float4>";
+                            } else {
+                                qualifier = "RWTexture2D<float4>";
+                            }
+                            
+                            std::string replacement = qualifier + " " + image_name + " : register(t" + binding_num + ");";
+                            hlsl.replace(pos, semicolon_pos - pos + 1, replacement);
+                        }
+                    }
+                }
+            }
+
+            while ((pos = hlsl.find("layout(rgba16f, binding = ")) != std::string::npos) {
+                size_t end_paren = hlsl.find(')', pos);
+                size_t eq_pos = hlsl.find('=', pos);
+                
+                if (end_paren != std::string::npos && eq_pos != std::string::npos) {
+                    std::string binding_num = hlsl.substr(eq_pos + 2, end_paren - eq_pos - 2);
+                    
+                    size_t uniform_pos = hlsl.find("uniform", end_paren);
+                    size_t semicolon_pos = hlsl.find(';', uniform_pos);
+                    
+                    if (uniform_pos != std::string::npos && semicolon_pos != std::string::npos) {
+                        size_t image_pos = hlsl.find("image2D", uniform_pos);
+                        if (image_pos != std::string::npos && image_pos < semicolon_pos) {
+                            size_t name_start = hlsl.find_first_not_of(" \t", image_pos + 7);
+                            size_t name_end = hlsl.find_first_of(" \t;", name_start);
+                            std::string image_name = hlsl.substr(name_start, name_end - name_start);
+                            
+                            std::string qualifier;
+                            if (hlsl.substr(uniform_pos, 15) == "uniform readonly") {
+                                qualifier = "Texture2D<float4>";
+                            } else if (hlsl.substr(uniform_pos, 16) == "uniform writeonly") {
+                                qualifier = "RWTexture2D<float4>";
+                            } else {
+                                qualifier = "RWTexture2D<float4>";
+                            }
+                            
+                            std::string replacement = qualifier + " " + image_name + " : register(t" + binding_num + ");";
+                            hlsl.replace(pos, semicolon_pos - pos + 1, replacement);
+                        }
+                    }
+                }
+            }
+
+            {
+                // 收集所有 uniform 成员，合并为单个 cbuffer
+                std::vector<std::string> uniform_members;
+                std::vector<std::pair<size_t, size_t>> uniform_ranges;
+                pos = 0;
+                while ((pos = hlsl.find("uniform ", pos)) != std::string::npos) {
+                    size_t semicolon_pos = hlsl.find(';', pos);
+                    if (semicolon_pos == std::string::npos) break;
+                    std::string uniform_line = hlsl.substr(pos, semicolon_pos - pos + 1);
+                    if (uniform_line.find("image2D") != std::string::npos ||
+                        uniform_line.find("buffer") != std::string::npos ||
+                        uniform_line.find("readonly") != std::string::npos ||
+                        uniform_line.find("writeonly") != std::string::npos) {
+                        pos = semicolon_pos + 1;
+                        continue;
+                    }
+                    size_t type_start = pos + 8;
+                    size_t type_end = hlsl.find_first_of(" \t", type_start);
+                    std::string type = hlsl.substr(type_start, type_end - type_start);
+                    size_t name_start = hlsl.find_first_not_of(" \t", type_end);
+                    size_t name_end = hlsl.find_first_of(" \t;=", name_start);
+                    std::string name = hlsl.substr(name_start, name_end - name_start);
+                    std::string hlsl_type = type;
+                    if (type == "vec2") hlsl_type = "float2";
+                    else if (type == "vec3") hlsl_type = "float3";
+                    else if (type == "vec4") hlsl_type = "float4";
+                    else if (type == "mat4") hlsl_type = "float4x4";
+                    else if (type == "mat3") hlsl_type = "float3x3";
+                    else if (type == "uint") hlsl_type = "uint";
+                    else if (type == "int") hlsl_type = "int";
+                    else if (type == "float") hlsl_type = "float";
+                    uniform_members.push_back(hlsl_type + " " + name);
+                    uniform_ranges.push_back({pos, semicolon_pos - pos + 1});
+                    pos = semicolon_pos + 1;
+                }
+                // 从后往前删除 uniform 声明（避免位置偏移）
+                for (auto it = uniform_ranges.rbegin(); it != uniform_ranges.rend(); ++it) {
+                    hlsl.erase(it->first, it->second);
+                }
+                // 在文件末尾添加合并后的 cbuffer
+                if (!uniform_members.empty()) {
+                    std::string cbuffer_decl = "\ncbuffer Constants {\n";
+                    for (const auto& member : uniform_members) {
+                        cbuffer_decl += "    " + member + ";\n";
+                    }
+                    cbuffer_decl += "};\n";
+                    hlsl += cbuffer_decl;
+                }
+            }
+
+            while ((pos = hlsl.find("imageLoad(")) != std::string::npos) {
+                size_t paren_end = hlsl.find(')', pos);
+                if (paren_end != std::string::npos) {
+                    std::string args = hlsl.substr(pos + 10, paren_end - pos - 10);
+                    size_t comma_pos = args.find(',');
+                    if (comma_pos != std::string::npos) {
+                        std::string image_name = args.substr(0, comma_pos);
+                        std::string coord = args.substr(comma_pos + 1);
+                        std::string replacement = image_name + ".Load(" + coord + ")";
+                        hlsl.replace(pos, paren_end - pos + 1, replacement);
+                    }
+                }
+            }
+
+            while ((pos = hlsl.find("imageStore(")) != std::string::npos) {
+                size_t paren_end = hlsl.find(')', pos);
+                if (paren_end != std::string::npos) {
+                    std::string args = hlsl.substr(pos + 11, paren_end - pos - 11);
+                    size_t comma1 = args.find(',');
+                    if (comma1 != std::string::npos) {
+                        std::string image_name = args.substr(0, comma1);
+                        std::string rest = args.substr(comma1 + 1);
+                        size_t comma2 = rest.find(',');
+                        if (comma2 != std::string::npos) {
+                            std::string coord = rest.substr(0, comma2);
+                            std::string value = rest.substr(comma2 + 1);
+                            std::string replacement = image_name + "[" + coord + "] = " + value;
+                            hlsl.replace(pos, paren_end - pos + 1, replacement);
+                        }
+                    }
+                }
+            }
+
+            while ((pos = hlsl.find("gl_Position")) != std::string::npos) {
+                size_t assign_pos = hlsl.find('=', pos);
+                if (assign_pos != std::string::npos) {
+                    size_t semicolon_pos = hlsl.find(';', assign_pos);
+                    if (semicolon_pos != std::string::npos) {
+                        std::string value = hlsl.substr(assign_pos + 1, semicolon_pos - assign_pos - 1);
+                        std::string replacement = "VSOutput output; output.position = " + value + ";";
+                        hlsl.replace(pos, semicolon_pos - pos + 1, replacement);
+                    }
+                }
+            }
+
+            if (stage == shader_stage::vertex) {
+                if (hlsl.find("struct VSOutput") == std::string::npos) {
+                    hlsl = "struct VSOutput { float4 position : SV_POSITION; };\n" + hlsl;
+                }
+            }
+
+            if (stage == shader_stage::compute) {
+                if (hlsl.find("[numthreads(") == std::string::npos) {
+                    hlsl = "[numthreads(256, 1, 1)]\n" + hlsl;
+                }
+            }
+
+            return hlsl;
+        }
+
+        void compile_shader(shader_stage stage, const std::string& source) {
+            const char* target = nullptr;
+            const char* entry = "main";
+
+            switch (stage) {
+                case shader_stage::vertex:
+                    target = "vs_5_1";
+                    break;
+                case shader_stage::fragment:
+                    target = "ps_5_1";
+                    break;
+                case shader_stage::geometry:
+                    target = "gs_5_1";
+                    break;
+                case shader_stage::compute:
+                    target = "cs_5_1";
+                    break;
+                default:
+                    throw rhi_error("不支持的着色器阶段");
+            }
+
+            UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
+#ifdef _DEBUG
+            flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#endif
+
+            ComPtr<ID3DBlob> shader_blob;
+            ComPtr<ID3DBlob> error_blob;
+
+            HRESULT hr = D3DCompile(
+                source.c_str(),
+                source.size(),
+                nullptr,
+                nullptr,
+                nullptr,
+                entry,
+                target,
+                flags,
+                0,
+                &shader_blob,
+                &error_blob
+            );
+
+            if (FAILED(hr)) {
+                std::string error_msg;
+                if (error_blob) {
+                    error_msg = static_cast<const char*>(error_blob->GetBufferPointer());
+                }
+                throw rhi_error("着色器编译失败: " + error_msg);
+            }
+
+            switch (stage) {
+                case shader_stage::vertex:
+                    shader_blob.CopyTo(&m_vertex_shader);
+                    print(MES::_inf, "<DX12_Shader> 顶点着色器编译成功");
+                    break;
+                case shader_stage::fragment:
+                    shader_blob.CopyTo(&m_pixel_shader);
+                    print(MES::_inf, "<DX12_Shader> 像素着色器编译成功");
+                    break;
+                case shader_stage::geometry:
+                    shader_blob.CopyTo(&m_geometry_shader);
+                    print(MES::_inf, "<DX12_Shader> 几何着色器编译成功");
+                    break;
+                case shader_stage::compute:
+                    shader_blob.CopyTo(&m_compute_shader);
+                    print(MES::_inf, "<DX12_Shader> 计算着色器编译成功");
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        ComPtr<ID3DBlob> m_vertex_shader;
+        ComPtr<ID3DBlob> m_pixel_shader;
+        ComPtr<ID3DBlob> m_geometry_shader;
+        ComPtr<ID3DBlob> m_compute_shader;
+        bool m_is_valid;
+    };
+
+}
+}

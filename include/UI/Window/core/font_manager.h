@@ -4,6 +4,7 @@
 // 控件通过 family+size 标识符获取字体，不再直接持有 ui_font* 指针
 
 #include "ui_renderer.h"
+#include "ui_device.h"
 #include <string>
 #include <memory>
 #include <unordered_map>

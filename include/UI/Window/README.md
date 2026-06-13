@@ -13,7 +13,7 @@ WindowUI 是 My_lib 的跨平台窗口 GUI 子系统，采用三层架构：
     ↓
 核心抽象: ui_renderer / ui_context / ui_event / ui_types
     ↓
-控件体系: control_base → 11 种内置控件
+控件体系: control_base → 14 种内置控件
     ↓
 主题系统: theme_manager + theme_palette (Fluent / Material)
 ```
@@ -132,7 +132,33 @@ struct rect {
 
 当前实现的控件类型：`button`, `label`, `text_display`, `text_editor`, `text_input`, `panel`, `split_panel`, `popup_menu`, `toolbar`, `status_bar`, `scroll_view`, `list_view`, `context_menu`
 
-未实现（枚举已预留）：`checkbox`, `slider`, `progress_bar`, `image`, `dropdown`, `container`
+未实现（枚举已预留，计划后续版本）：`checkbox`, `slider`, `progress_bar`, `image`, `dropdown`, `container`
+
+完整枚举状态映射：
+
+| 枚举值 | 状态 | 实现文件 |
+|--------|------|---------|
+| `button` | ✅ 已实现 | `model/button.h` |
+| `label` | ✅ 已实现 | `model/label.h` |
+| `i18n_label` | ✅ 已实现 | `model/i18n_label.h` |
+| `text_display` | ✅ 已实现 | `model/text_display.h` |
+| `text_editor` | ✅ 已实现 | `model/text_editor.h` |
+| `text_input` | ✅ 已实现 | `text_input.h` |
+| `panel` | ✅ 已实现 | `model/panel.h` |
+| `split_panel` | ✅ 已实现 | `model/panel.h` |
+| `popup_menu` | ✅ 已实现 | `model/popup.h` |
+| `toolbar` | ✅ 已实现 | `model/toolbar.h` |
+| `status_bar` | ✅ 已实现 | `model/toolbar.h` |
+| `scroll_view` | ✅ 已实现 | `model/scroll_list.h` |
+| `list_view` | ✅ 已实现 | `model/scroll_list.h` |
+| `context_menu` | ✅ 已实现 | `model/context_menu.h` |
+| `layout` | ✅ 已实现 | `model/layout.h` |
+| `container` | ⬜ 未实现 | — |
+| `checkbox` | ⬜ 未实现 | — |
+| `slider` | ⬜ 未实现 | — |
+| `progress_bar` | ⬜ 未实现 | — |
+| `image` | ⬜ 未实现 | — |
+| `dropdown` | ⬜ 未实现 | — |
 
 ---
 
@@ -313,9 +339,24 @@ color surface = pal.surface;
 ```cpp
 auto scene = ui::control::scene();
 scene.init(sdl_adapter);
-// 或
-scene.init(dx12_adapter);
+    // 或
+    scene.init(dx12_adapter);
 ```
+
+### Scene 生命周期
+
+`scene` 提供状态机管理，支持四种过渡状态。场景可被 `scene_manager` 堆栈管理：
+
+| 方法 | 说明 |
+|------|------|
+| `init(adapter)` | 初始化场景（绑定窗口适配器） |
+| `on_enter()` | 进入场景时调用（启动动画 / 重置状态） |
+| `on_exit()` | 离开场景时调用（暂停 / 保存状态） |
+| `on_pause()` | 窗口失焦（暂停计时器 / 渲染） |
+| `on_resume()` | 重新获得焦点（恢复计时器） |
+| `update(delta_ms)` | 每帧更新所有控件（帧率独立） |
+| `render()` | 渲染所有控件到当前后端 |
+
 
 ---
 
@@ -325,7 +366,8 @@ scene.init(dx12_adapter);
 |------|------|---------|
 | `test_theme.cpp` | 主题 API 单元测试 (40 项，含 Group 10 API 一致性) | `test_theme.exe` |
 | `test_theme_window.cpp` | 可视化主题/控件演示 (SDL2 窗口) | `test_theme_window.exe` |
-| `test_editor.cpp` | 文本编辑器单元测试 (C++ 语法高亮等) | `test_editor.exe` |
+| `test_editor.cpp` | 文本编辑器单元测试 (C++ 语法高亮、行号、滚动) | `test_editor.exe` |
+| `test_editor_window.cpp` | 文本编辑器可视化演示 (SDL2 窗口) | `test_editor_window.exe` |
 
 **Group 10 (API 一致性)** 覆盖：
 - `text_input`：继承关系、set_text/get_text 往返、基类虚函数分发、占位符、max_length、clear、类型
@@ -336,6 +378,12 @@ scene.init(dx12_adapter);
 ---
 
 ## 更新记录
+
+- **v3.0.1 (2026-06-13)**：README 全量更新
+  - 补充 Scene 生命周期文档
+  - 完善 control_type 枚举状态映射表（14 已实现 / 6 未实现）
+  - 补全测试清单（新增 test_editor_window）
+  - 同步目录结构描述（14 控件）
 
 - **v3.0.0 (2026-06-13)**：API 一致性审查与重构
   - `text_input` 重写继承 `control_base`，`uint32_t`→`color` 颜色体系

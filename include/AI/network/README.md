@@ -765,10 +765,21 @@ A: 继承 `layer_base` 类并实现：
 
 ## 更新日志
 
-### v2.2 (2026-06-08)
-- **GGUF 模型支持**：新增 GGUF 格式模型解析和推理
-- **量化支持**：支持 Q4_0、Q4_1、Q5_0、Q5_1、Q8_0 等量化格式
-- **张量模块完善**：tensor_data 支持多维索引、切片、转置等操作
+### v2.3 (2026-06-12) — 兼容层全面优化
+- **GPU Dispatcher 修复**：修复 `gpu_dispatch.h` 中 `device_` 始终为空导致 GPU 加速永远回退 CPU 的关键问题，通过新增 `gpu_backend::get_device_shared()` 接口提供 `shared_ptr<device>` 给 `compute_shader_dispatcher`
+- **HLSL 着色器补充**：补齐 `concat_n_shader_hlsl` 和 `dfl_complete_decode_shader_hlsl` 缺失的 HLSL 版本，实现 GLSL/HLSL 双后端完全覆盖
+- **GGUF 推理引擎完成**：`gguf_inference.h` 从占位实现全面升级为完整的 Transformer 推理引擎，支持：
+  - 文本生成（`generate()`）与多轮对话（`chat()`）
+  - 完整的 RMS LayerNorm、SiLU 激活、因果多头注意力、FFN（Gate+Up+Down）前向传播
+  - Top-K 采样、温度控制、上下文管理
+  - 词嵌入提取（`get_embeddings()`）
+  - 模型信息解析（`parse_model_info()`）
+- **GGUF GPU 反量化**：`dequantize_gpu()` 实现 GPU 着色器反量化逻辑，支持 Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 格式
+- **线程安全**：`compatible_base`、`operator_evaluator`、`component_merger`、`third_party_review` 添加 `std::mutex` 保护，`compatible_gpu_manager` 使用 `std::recursive_mutex` 确保所有公共方法线程安全
+- **组件合并器**：`component_merger` 实现实际的文件操作、适配器代码生成、图形化 JSON 配置输出等合并逻辑
+- **YOLOv8 模型构建**：`yolov8.h` 添加 `run_inference()` 完整推理管线、模型缩放辅助函数、`inference_config/result` 结构体
+- **命名空间修复**：修复 `image_utils.h` 中错误的 `AI::network::yolov8::utils` 为 `AI::network::compatible::yolov8::utils`
+- **示例程序**：新增 `test_ai_network.cpp`（8 个测试模块覆盖兼容层全部接口）和 `test_yolov8.cpp`（8 个测试模块覆盖 YOLOv8 兼容层全部功能）
 
 ### v2.1 (2026-06-08)
 - **RHI 调度器集成完成**：实现计算着色器与 RHI 管线的完整集成

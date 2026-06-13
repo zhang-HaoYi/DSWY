@@ -18,12 +18,47 @@
 namespace ui {
 namespace control {
 
-// 按钮样式结构体（S13: 继承共享 style）
+// 按钮样式结构体（S13: 继承共享 style + 主题化）
 struct button_style : public style {
-    // 按钮特有颜色
-    color normal_bg = color::from_hex(0x404040);
-    color hover_bg = color::from_hex(0x606060);
-    color press_bg = color::from_hex(0x303030);
+    // 按钮特有颜色（跟随 style_variant，默认 filled/primary）
+    color normal_bg = color::transparent();   // 默认取 theme.palette.primary
+    color hover_bg = color::transparent();    // 默认 primary lighter
+    color press_bg = color::transparent();    // 默认 primary darker
+
+    // 应用主题默认值（按钮变体感知）
+    void apply_button_theme() {
+        auto& pal = theme_manager::get().palette();
+        switch (variant) {
+            case style_variant::filled:
+                if (normal_bg.a == 0) normal_bg = pal.primary;
+                if (hover_bg.a == 0)  hover_bg = pal.primary.lighter();
+                if (press_bg.a == 0)  press_bg = pal.primary.darker();
+                if (text_color.a == 0) text_color = pal.on_primary;
+                border_width = 0;
+                border_radius = theme_manager::get().metrics().border_radius_sm;
+                break;
+            case style_variant::outlined:
+                if (normal_bg.a == 0) normal_bg = color::transparent();
+                if (hover_bg.a == 0)  hover_bg = pal.surface_variant;
+                if (press_bg.a == 0)  press_bg = pal.primary_container;
+                if (text_color.a == 0) text_color = pal.primary;
+                if (border_color.a == 0) border_color = pal.outline;
+                if (border_width <= 0) border_width = 1;
+                border_radius = theme_manager::get().metrics().border_radius_sm;
+                break;
+            case style_variant::text:
+                if (normal_bg.a == 0) normal_bg = color::transparent();
+                if (hover_bg.a == 0)  hover_bg = pal.primary_container;
+                if (press_bg.a == 0)  press_bg = pal.primary.darker();
+                if (text_color.a == 0) text_color = pal.primary;
+                border_width = 0;
+                border_radius = 0;
+                break;
+            default:
+                apply_theme_defaults();
+                break;
+        }
+    }
 };
 
 class button : public control_base {
@@ -123,9 +158,12 @@ public:
     int get_padding_right() const { return style_.padding.right; }
     int get_padding_bottom() const { return style_.padding.bottom; }
 
-    // ===== 渲染（核心改动：使用抽象渲染器） =====
+    // ===== 渲染（主题化 + 圆角） =====
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
+
+        // 确保主题默认值
+        style_.apply_button_theme();
 
         // 根据状态选择背景颜色
         color bg;
@@ -135,10 +173,23 @@ public:
             default: bg = style_.normal_bg; break;
         }
 
-        // 绘制背景矩形
-        renderer->draw_rect(bounds_, bg, style_.border_color, style_.border_width);
+        // 根据变体决定绘制方式
+        if (style_.variant == style_variant::elevated) {
+            // 带阴影按钮
+            renderer->draw_shadow(bounds_, 1, theme_manager::get().palette().shadow);
+        }
 
-        // 绘制文本（使用渲染器的文本绘制功能）
+        // 绘制圆角背景
+        if (bg.a > 0) {
+            renderer->draw_rounded_rect(bounds_, style_.border_radius, bg,
+                style_.border_color, style_.border_width);
+        } else if (style_.border_width > 0 && style_.border_color.a > 0) {
+            // 只有边框（如 outlined 变体）
+            renderer->draw_rounded_rect(bounds_, style_.border_radius,
+                color::transparent(), style_.border_color, style_.border_width);
+        }
+
+        // 绘制文本
         if (!text_.empty()) {
             draw_text_centered(renderer);
         }

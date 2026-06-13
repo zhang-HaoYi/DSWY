@@ -12,6 +12,7 @@
 #include "compatible_base.h"
 #include <fstream>
 #include <sstream>
+#include <mutex>
 
 namespace AI {
 namespace network {
@@ -115,6 +116,7 @@ public:
     std::vector<integration_result> merge_batch(
         const std::vector<integration_candidate>& candidates
     ) {
+        std::lock_guard<std::mutex> lock(mtx_);
         std::vector<integration_result> results;
         results.reserve(candidates.size());
         

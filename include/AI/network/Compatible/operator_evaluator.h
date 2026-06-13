@@ -13,6 +13,7 @@
 #include <functional>
 #include <chrono>
 #include <cmath>
+#include <mutex>
 
 namespace AI {
 namespace network {
@@ -54,6 +55,7 @@ public:
     
     // 评估单个算子
     operator_eval_result evaluate(const std::string& op_name) {
+        std::lock_guard<std::mutex> lock(mtx_);
         // 检查缓存
         auto it = cache_.find(op_name);
         if (it != cache_.end()) {

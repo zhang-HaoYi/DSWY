@@ -251,6 +251,60 @@ void main() {
 }
 )";
 
+// ========== Concat N Tensors (Generic, HLSL) ==========
+// 使用动态偏移量，支持任意数量张量拼接
+inline const char* concat_n_shader_hlsl = R"(
+RWByteAddressBuffer all_data : register(u0);
+RWByteAddressBuffer data_out : register(u1);
+RWByteAddressBuffer tensor_offsets : register(u2);
+RWByteAddressBuffer tensor_channels : register(u3);
+
+cbuffer ConcatParams : register(b0) {
+    int num_tensors;
+    int batch_size;
+    int height;
+    int width;
+    int padding0;
+    int padding1;
+    int padding2;
+    int padding3;
+};
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int idx = DTid.x;
+    int spatial_size = height * width;
+    int total_channels = 0;
+    for (int i = 0; i < num_tensors; i++) {
+        total_channels += asint(tensor_channels.Load(i * 4));
+    }
+    int total = batch_size * total_channels * spatial_size;
+    if (idx >= total) return;
+    
+    int w_idx = idx % width;
+    int h_idx = (idx / width) % height;
+    int c_global = (idx / spatial_size) % total_channels;
+    int b_idx = idx / (total_channels * spatial_size);
+    
+    // 查找c_global属于哪个张量
+    int c_remaining = c_global;
+    int src_offset = 0;
+    for (int i = 0; i < num_tensors; i++) {
+        if (c_remaining < asint(tensor_channels.Load(i * 4))) {
+            src_offset = asint(tensor_offsets.Load(i * 4));
+            break;
+        }
+        c_remaining -= asint(tensor_channels.Load(i * 4));
+    }
+    
+    int src_idx = b_idx * asint(tensor_channels.Load(0 * 4)) * spatial_size +
+                 c_remaining * spatial_size +
+                 h_idx * width + w_idx;
+    
+    data_out.Store(idx * 4, all_data.Load((src_offset + src_idx) * 4));
+}
+)";
+
 // ========== Split Channel (GLSL 430) ==========
 // C2f中的分割操作：将张量沿通道维度分割为两半
 inline const char* split_channels_shader_glsl = R"(

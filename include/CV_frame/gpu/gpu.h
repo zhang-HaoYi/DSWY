@@ -2,6 +2,7 @@
 
 #include "gpu_backend.h"
 #include "../image_scaling.h"
+#include "../frame_interpolation.h"
 #include <opencv2/opencv.hpp>
 
 namespace CV {
@@ -60,19 +61,21 @@ inline cv::Mat interpolate_frame(const cv::Mat& prev, const cv::Mat& curr,
 inline std::vector<cv::Mat> interpolate_frames(const cv::Mat& prev, const cv::Mat& curr,
                                                int factor,
                                                const interpolation_config& config = {}) {
-    std::vector<cv::Mat> frames;
-    if (factor < 2 || prev.empty() || curr.empty()) return frames;
-    
-    int num_intermediate = factor - 1;
-    for (int i = 1; i <= num_intermediate; ++i) {
-        float time_ratio = static_cast<float>(i) / static_cast<float>(factor);
-        cv::Mat frame = interpolate_frame(prev, curr, time_ratio, config);
-        if (!frame.empty()) {
-            frames.push_back(frame);
+    // 优先尝试 GPU 路径
+    if (gpu_compute_manager::instance().is_initialized()) {
+        std::vector<cv::Mat> frames;
+        if (factor < 2 || prev.empty() || curr.empty()) return frames;
+        int num_intermediate = factor - 1;
+        for (int i = 1; i <= num_intermediate; ++i) {
+            float time_ratio = static_cast<float>(i) / static_cast<float>(factor);
+            cv::Mat frame = interpolate_frame(prev, curr, time_ratio, config);
+            if (!frame.empty()) frames.push_back(frame);
         }
+        if (!frames.empty()) return frames;
+        // GPU 全部失败，回退到 CPU
     }
-    
-    return frames;
+    // CPU 回退
+    return CV::interpolate_frames_fixed(prev, curr, factor, config);
 }
 
 }

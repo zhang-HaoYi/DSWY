@@ -1,0 +1,171 @@
+#pragma once
+
+// 标签控件 - 重构版本
+// 移除对 SDL2 的直接依赖，使用抽象渲染器接口
+// v2.1: 引入 label_style 样式结构体，统一颜色/字体/对齐属性
+// v2.2: S11 字体管理器集成，控件不再直接持有 ui_font*
+// v2.3: S13 CSS-like 样式系统，继承共享 style
+
+#include "../base.h"
+#include "../../utils/color.h"
+#include "../../core/font_manager.h"
+#include "../../core/style.h"
+#include <string>
+
+namespace ui {
+namespace control {
+
+// 文本对齐模式枚举（提前定义，供label_style使用）
+enum class text_align_mode {
+    left,
+    center,
+    right
+};
+
+// 标签样式结构体（S13: 继承共享 style）
+struct label_style : public style {
+    // 标签特有属性
+    color shadow_color = color::transparent();
+    bool font_bold = false;
+    bool font_italic = false;
+    bool font_underline = false;
+    text_align_mode text_align = text_align_mode::left;
+    bool word_wrap = false;
+    bool text_ellipsis = false;
+    int shadow_offset_x = 0;
+    int shadow_offset_y = 0;
+};
+
+class label : public control_base {
+public:
+
+    static constexpr control_type get_static_type() {
+        return control_type::label;
+    }
+    
+    static control_base* create() { return new label(); }
+
+    label() = default;
+
+    control_type get_type() const override {
+        return control_type::label;
+    }
+
+    // ===== 文本属性 =====
+    void set_text(const std::string& text) override {
+        text_ = text;
+    }
+
+    const std::string& get_text() const override {
+        return text_;
+    }
+
+    // ===== 样式设置（统一入口）=====
+    void set_style(const label_style& s) { style_ = s; }
+    const label_style& get_style() const { return style_; }
+    label_style& get_style() { return style_; }
+
+    // ===== 颜色设置（便捷方法，转发到 style_）=====
+    void set_color(const color& c) { style_.text_color = c; }
+    color get_color() const { return style_.text_color; }
+
+    void set_background_color(const color& c) { style_.bg_color = c; }
+    color get_background_color() const { return style_.bg_color; }
+
+    // ===== 字体设置（S11: 通过 font_manager 管理）=====
+    void set_font_size(int size) { style_.font_size = size; }
+    int get_font_size() const { return style_.font_size; }
+
+    void set_font(ui_font* font) {
+        if (font) font_manager::instance().register_font(style_.font_family, style_.font_size, font);
+    }
+    ui_font* get_font() const { return style_.get_effective_font(); }
+
+    void set_font_family(const std::string& family) { style_.font_family = family; }
+    const std::string& get_font_family() const { return style_.font_family; }
+
+    void set_font_bold(bool bold) { style_.font_bold = bold; }
+    bool get_font_bold() const { return style_.font_bold; }
+
+    void set_font_italic(bool italic) { style_.font_italic = italic; }
+    bool get_font_italic() const { return style_.font_italic; }
+
+    void set_font_underline(bool underline) { style_.font_underline = underline; }
+    bool get_font_underline() const { return style_.font_underline; }
+
+    // ===== 对齐设置 =====
+    void set_text_align(text_align_mode align) { style_.text_align = align; }
+    text_align_mode get_text_align() const { return style_.text_align; }
+
+    // ===== 文本换行和省略 =====
+    void set_word_wrap(bool wrap) { style_.word_wrap = wrap; }
+    bool get_word_wrap() const { return style_.word_wrap; }
+
+    void set_text_ellipsis(bool ellipsis) { style_.text_ellipsis = ellipsis; }
+    bool get_text_ellipsis() const { return style_.text_ellipsis; }
+
+    // ===== 阴影效果 =====
+    void set_shadow_color(const color& c) { style_.shadow_color = c; }
+    const color& get_shadow_color() const { return style_.shadow_color; }
+
+    void set_shadow_offset(int x, int y) {
+        style_.shadow_offset_x = x;
+        style_.shadow_offset_y = y;
+    }
+
+    int get_shadow_offset_x() const { return style_.shadow_offset_x; }
+    int get_shadow_offset_y() const { return style_.shadow_offset_y; }
+
+    // ===== 渲染（核心改动：使用抽象渲染器） =====
+    void render(ui_renderer* renderer) override {
+        if (!visible_ || !renderer) return;
+
+        // 绘制背景
+        if (style_.bg_color.a > 0) {
+            renderer->draw_rect(bounds_, style_.bg_color, color::transparent(), 0);
+        }
+
+        // 绘制文本
+        if (!text_.empty()) {
+            draw_text(renderer);
+        }
+    }
+
+protected:
+    label_style style_;
+
+    // 绘制文本
+    void draw_text(ui_renderer* renderer) {
+        if (!renderer) return;
+
+        // 计算文本位置
+        int text_width = static_cast<int>(text_.length() * 7);  // 估算宽度
+        int text_height = style_.font_size;
+        int text_x = bounds_.x + 4;
+        int text_y = bounds_.y + (bounds_.height - text_height) / 2;
+
+        // 根据对齐方式调整 x 坐标
+        if (style_.text_align == text_align_mode::center) {
+            text_x = bounds_.x + (bounds_.width - text_width) / 2;
+        } else if (style_.text_align == text_align_mode::right) {
+            text_x = bounds_.x + bounds_.width - text_width - 4;
+        }
+
+        // 确保文本在边界内
+        if (text_x < bounds_.x) text_x = bounds_.x + 2;
+        if (text_y < bounds_.y) text_y = bounds_.y + 2;
+
+        // 绘制阴影
+        if (style_.shadow_color.a > 0) {
+            point shadow_pos(text_x + style_.shadow_offset_x, text_y + style_.shadow_offset_y);
+            renderer->draw_text(text_, shadow_pos, style_.get_effective_font(), style_.shadow_color);
+        }
+
+        // 绘制文本
+        point text_pos(text_x, text_y);
+        renderer->draw_text(text_, text_pos, style_.get_effective_font(), style_.text_color);
+    }
+};
+
+} // namespace control
+} // namespace ui

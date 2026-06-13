@@ -144,7 +144,7 @@ namespace CV {
 				return;
 			}
 			{
-				std::lock_guard<std::mutex> lock(mtx_show);
+				std::lock_guard<std::mutex> lock(mtx_run);
 				running = false;
 			}
 			

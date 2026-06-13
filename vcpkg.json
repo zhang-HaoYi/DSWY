@@ -21,7 +21,8 @@
     },
     {
       "name": "sdl2-ttf",
-      "default-features": false
+      "default-features": false,
+      "features": ["harfbuzz"]
     },
     {
       "name": "sdl2-mixer",

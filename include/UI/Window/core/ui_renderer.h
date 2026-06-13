@@ -10,6 +10,7 @@ namespace ui {
     // 前向声明
     class ui_font;
     class ui_texture;
+    class ui_device;
 
     // 渲染器抽象接口
     class ui_renderer {
@@ -45,6 +46,34 @@ namespace ui {
 
         // 绘制路径
         virtual void draw_path(const std::vector<point>& points, const color& c, int width = 1) = 0;
+
+        // ===== 新样式绘制命令 =====
+
+        // 绘制圆角矩形（方案B: SDL2用几何组合/RHI用shader SDF）
+        // radius: 圆角半径（px）；fill: 填充色；border: 边框色（透明=无边框）
+        // border_width: 边框宽度（仅 border 非透明时有效）
+        virtual void draw_rounded_rect(const rect& r, int radius, const color& fill,
+            const color& border = color::transparent(), int border_width = 0) = 0;
+
+        // 绘制阴影层
+        // elevation: 阴影层级 (0-5, 越高阴影越大越深)
+        // shadow_color: 阴影基色; offset_x/y: 阴影偏移方向
+        virtual void draw_shadow(const rect& r, int elevation,
+            const color& shadow_color = color::from_hex(0x00000040),
+            int offset_x = 1, int offset_y = 2) = 0;
+
+        // 绘制渐变矩形（四角颜色插值）
+        virtual void draw_gradient_rect(const rect& r,
+            const color& top_left, const color& top_right,
+            const color& bottom_left, const color& bottom_right) = 0;
+
+        // 简便版本: 垂直/水平渐变
+        void draw_gradient_v(const rect& r, const color& top, const color& bottom) {
+            draw_gradient_rect(r, top, top, bottom, bottom);
+        }
+        void draw_gradient_h(const rect& r, const color& left, const color& right) {
+            draw_gradient_rect(r, left, right, left, right);
+        }
 
         // ===== 批处理优化 =====
 
@@ -152,6 +181,11 @@ namespace ui {
         color fill_color;
         color border_color;
         int border_width = 0;
+        int border_radius = 0;          // 圆角半径（px）
+        int elevation = 0;              // 阴影层级 (0-5)
+        int shadow_offset_x = 1;        // 阴影X偏移
+        int shadow_offset_y = 2;        // 阴影Y偏移
+        color gradient_colors[4] = {};  // 渐变四角色（tl, tr, bl, br）
         ui_texture* texture = nullptr;
         ui_font* font = nullptr;
         std::string text;

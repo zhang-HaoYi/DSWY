@@ -22,7 +22,7 @@ enum class text_align_mode {
     right
 };
 
-// 标签样式结构体（S13: 继承共享 style）
+// 标签样式结构体（S13: 继承共享 style + 主题排版支持）
 struct label_style : public style {
     // 标签特有属性
     color shadow_color = color::transparent();
@@ -34,6 +34,34 @@ struct label_style : public style {
     bool text_ellipsis = false;
     int shadow_offset_x = 0;
     int shadow_offset_y = 0;
+
+    // 排版层级设置（从主题获取字号/字重）
+    void set_typography_headline() {
+        auto& typo = theme_manager::get().typography();
+        font_size = typo.headline_size;
+        font_bold = typo.headline_weight >= 600;
+    }
+    void set_typography_subtitle() {
+        auto& typo = theme_manager::get().typography();
+        font_size = typo.subtitle_size;
+        font_bold = typo.subtitle_weight >= 600;
+    }
+    void set_typography_body() {
+        auto& typo = theme_manager::get().typography();
+        font_size = typo.body_size;
+        font_bold = typo.body_weight >= 600;
+    }
+    void set_typography_caption() {
+        auto& typo = theme_manager::get().typography();
+        font_size = typo.caption_size;
+        font_bold = false;
+    }
+
+    // 主题默认值
+    void apply_label_theme() {
+        apply_theme_defaults();
+        if (text_color.a == 0) text_color = theme_manager::get().palette().on_background;
+    }
 };
 
 class label : public control_base {
@@ -116,13 +144,20 @@ public:
     int get_shadow_offset_x() const { return style_.shadow_offset_x; }
     int get_shadow_offset_y() const { return style_.shadow_offset_y; }
 
-    // ===== 渲染（核心改动：使用抽象渲染器） =====
+    // ===== 渲染（主题化 + 圆角背景） =====
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
-        // 绘制背景
+        style_.apply_label_theme();
+
+        // 绘制背景（支持圆角）
         if (style_.bg_color.a > 0) {
-            renderer->draw_rect(bounds_, style_.bg_color, color::transparent(), 0);
+            if (style_.border_radius > 0) {
+                renderer->draw_rounded_rect(bounds_, style_.border_radius,
+                    style_.bg_color, color::transparent(), 0);
+            } else {
+                renderer->draw_rect(bounds_, style_.bg_color, color::transparent(), 0);
+            }
         }
 
         // 绘制文本

@@ -344,21 +344,6 @@ inline cv::Mat scale_image_by_ratio(
     return scale_image(src, dst_width, dst_height, config);
 }
 
-inline cv::Mat upscale_image(
-    const cv::Mat& src,
-    float scale,
-    float sharpness = 0.5f
-) {
-    gpu::scaling_config config;
-    config.sharpness = sharpness;
-    config.contrast = 0.1f;
-    config.use_lanczos = true;
-    config.use_cas = true;
-    config.lanczos_window = 3;
-
-    return scale_image_by_ratio(src, scale, config);
-}
-
 inline cv::Mat downscale_image(const cv::Mat& src, float scale) {
     if (src.empty()) {
         print(MES::_err, "<downscale_image> 输入图像为空！");

@@ -104,7 +104,7 @@ inline const char* get_shader(shader_type type, gpu_backend_type backend_type) {
                            : shaders::concat_4_shader_hlsl;
         case shader_type::CONCAT_N:
             return is_glsl ? shaders::concat_n_shader_glsl 
-                           : nullptr;  // HLSL版本待实现
+                           : shaders::concat_n_shader_hlsl;
         case shader_type::SPLIT_CHANNELS:
             return is_glsl ? shaders::split_channels_shader_glsl 
                            : shaders::split_channels_shader_hlsl;
@@ -118,7 +118,7 @@ inline const char* get_shader(shader_type type, gpu_backend_type backend_type) {
                            : shaders::dfl_decode_shader_hlsl;
         case shader_type::DFL_COMPLETE_DECODE:
             return is_glsl ? shaders::dfl_complete_decode_shader_glsl 
-                           : nullptr;  // HLSL版本待实现
+                           : shaders::dfl_complete_decode_shader_hlsl;
         
         // 激活函数
         case shader_type::SIGMOID:

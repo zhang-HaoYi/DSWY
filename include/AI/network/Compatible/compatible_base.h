@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <functional>
+#include <mutex>
 
 namespace AI {
 namespace network {
@@ -130,26 +131,31 @@ public:
     
     // 获取支持的算子列表
     virtual std::vector<std::string> get_supported_operators() const {
+        std::lock_guard<std::mutex> lock(mtx_);
         return supported_operators_;
     }
     
     // 获取不支持的算子列表
     virtual std::vector<std::string> get_unsupported_operators() const {
+        std::lock_guard<std::mutex> lock(mtx_);
         return unsupported_operators_;
     }
     
 protected:
+    mutable std::mutex mtx_;
     compatible_config config_;
     std::vector<std::string> supported_operators_;
     std::vector<std::string> unsupported_operators_;
     
     // 添加支持算子
     void add_supported_operator(const std::string& name) {
+        std::lock_guard<std::mutex> lock(mtx_);
         supported_operators_.push_back(name);
     }
     
     // 添加不支持算子
     void add_unsupported_operator(const std::string& name) {
+        std::lock_guard<std::mutex> lock(mtx_);
         unsupported_operators_.push_back(name);
     }
 };

@@ -4,6 +4,7 @@
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
 #include "../../core/font_manager.h"
+#include "../../theme.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -123,7 +124,8 @@ public:
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
-        renderer->draw_rect(bounds_, color(38, 40, 46), color(55, 58, 65), 1);
+        auto& pal = theme_manager::get().palette();
+        renderer->draw_rect(bounds_, pal.surface_variant, pal.outline_variant, 1);
 
         int visible_items = bounds_.height / item_height_ + 1;
         int start_idx = scroll_offset_ / item_height_;
@@ -143,9 +145,9 @@ public:
 
             color bg = item.bg_color;
             if (item.selected || idx == selected_index_) {
-                bg = color(60, 64, 75);
+                bg = pal.primary_container;
             } else if (idx == hovered_index_) {
-                bg = color(50, 52, 58);
+                bg = pal.surface_variant;
             }
 
             if (bg != color::transparent()) {
@@ -158,7 +160,7 @@ public:
             }
 
             int text_x = item_rect.x + (item.icon_id >= 0 ? item_height_ - 2 : 8);
-            color text_clr = item.enabled ? item.text_color : color(100, 102, 110);
+            color text_clr = item.enabled ? item.text_color : pal.on_surface_variant;
             int text_baseline_y = item_rect.y + (item_height_ - 2) / 2;
             auto* fnt = font_manager::instance().get_default_font();
             if (fnt) {
@@ -167,7 +169,7 @@ public:
             renderer->draw_text(item.text, point(text_x, text_baseline_y), fnt, text_clr);
 
             if (!item.subtitle.empty()) {
-                renderer->draw_text(item.subtitle, point(text_x, item_rect.y + item_height_ / 2 + 2), fnt, color(120, 122, 130));
+                renderer->draw_text(item.subtitle, point(text_x, item_rect.y + item_height_ / 2 + 2), fnt, pal.on_surface_variant);
             }
         }
 
@@ -274,6 +276,7 @@ private:
     }
 
     void render_scrollbar(ui_renderer* renderer) {
+        auto& pal = theme_manager::get().palette();
         int content_height = static_cast<int>(items_.size()) * item_height_;
         if (content_height <= bounds_.height) return;
 
@@ -283,10 +286,10 @@ private:
         int scrollbar_thumb_y = bounds_.y + (scrollbar_track_h - scrollbar_thumb_h) * scroll_offset_ / (std::max)(1, max_scroll);
 
         rect track_rect(bounds_.x + bounds_.width - 8, bounds_.y, 4, scrollbar_track_h);
-        renderer->draw_rect(track_rect, color(55, 58, 65), color::transparent(), 0);
+        renderer->draw_rect(track_rect, pal.outline_variant, color::transparent(), 0);
 
         rect thumb_rect(bounds_.x + bounds_.width - 8, scrollbar_thumb_y, 4, scrollbar_thumb_h);
-        renderer->draw_rect(thumb_rect, color(100, 102, 110), color::transparent(), 0);
+        renderer->draw_rect(thumb_rect, pal.outline, color::transparent(), 0);
     }
 };
 

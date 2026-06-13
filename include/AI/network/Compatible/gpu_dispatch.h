@@ -42,15 +42,29 @@ public:
     // 初始化dispatcher
     bool initialize(gpu_backend& backend) {
         backend_ = &backend;
-        device_.reset();  // 清空shared_ptr
-        dispatcher_ = std::make_unique<rhi::compute_shader_dispatcher>();
-
-        // 注意：compute_shader_dispatcher需要shared_ptr<device>，
-        // 但gpu_backend只提供裸指针。这里我们跳过GPU dispatcher初始化，
-        // 使用CPU回退。真正的GPU加速需要修改gpu_backend接口。
-        print(MES::_war, "<GPU_Dispatcher> GPU dispatcher需要shared_ptr<device>，当前使用CPU回退");
-
         backend_type_ = backend.get_backend_type();
+
+        if (backend_type_ == gpu_backend_type::none) {
+            print(MES::_war, "<GPU_Dispatcher> GPU后端为none，使用CPU回退");
+            return true;
+        }
+
+        // 获取设备的shared_ptr
+        device_ = backend.get_device_shared();
+        if (!device_) {
+            print(MES::_war, "<GPU_Dispatcher> 无法获取设备共享指针，使用CPU回退");
+            return true;
+        }
+
+        // 初始化compute_shader_dispatcher
+        dispatcher_ = std::make_unique<rhi::compute_shader_dispatcher>();
+        if (!dispatcher_->initialize(device_)) {
+            print(MES::_war, "<GPU_Dispatcher> compute_shader_dispatcher初始化失败，使用CPU回退");
+            dispatcher_.reset();
+            return true;
+        }
+
+        print(MES::_inf, "<GPU_Dispatcher> GPU dispatcher初始化成功");
         return true;
     }
 

@@ -52,10 +52,6 @@ struct scaling_config {
 
 ```cpp
 struct interpolation_config {
-    int interpolation_factor = 2;    // 插值倍数
-    bool use_adaptive = false;       // 自适应插值
-    float motion_threshold = 5.0f;   // 运动检测阈值
-    bool use_temporal_filter = false;// 时域滤波
     bool use_bidirectional = true;   // 双向光流
     
     // Farneback 光流参数
@@ -246,7 +242,6 @@ cv::Mat curr_frame = cv::imread("frame_002.png");
 // 配置插值参数
 CV::gpu::interpolation_config config;
 config.use_bidirectional = true;  // 双向光流
-config.motion_threshold = 5.0f;   // 运动阈值
 
 // 生成单个中间帧（time_ratio: 0.0 ~ 1.0）
 cv::Mat mid_frame = CV::gpu::interpolate_frame(prev_frame, curr_frame, 0.5f, config);

@@ -69,6 +69,9 @@ namespace ui {
         void draw_image(ui_texture* tex, const rect& dest, ui_scale_mode mode = ui_scale_mode::fit, float angle = 0.0f, const color& tint = color::white()) override;
         void draw_line(const point& p1, const point& p2, const color& c, int width = 1) override;
         void draw_circle(const point& center, int radius, const color& fill, const color& /*border*/ = color::transparent()) override;
+        void draw_rounded_rect(const rect& r, int radius, const color& fill, const color& border = color::transparent(), int border_width = 0) override;
+        void draw_shadow(const rect& r, int elevation, const color& shadow_color = color::from_hex(0x00000040), int offset_x = 1, int offset_y = 2) override;
+        void draw_gradient_rect(const rect& r, const color& top_left, const color& top_right, const color& bottom_left, const color& bottom_right) override;
         void draw_path(const std::vector<point>& points, const color& c, int width = 1) override;
         void begin_batch() override;
         void end_batch() override;
@@ -132,6 +135,13 @@ namespace ui {
         // 支持自定义 UV 坐标的纹理四边形
         void add_textured_quad(const rect& r, GLuint texture_id, const color& tint,
                                float u0, float v0, float u1, float v1);
+        // 圆角矩形三角化: 将圆角矩形分解为矩形+角弧（保持batch兼容）
+        void add_rounded_rect_vertices(const rect& r, int radius, const color& fill);
+        // 角弧三角扇辅助
+        void add_corner_arc(int cx, int cy, int radius, int start_deg, int end_deg, const color& fill);
+        // 渐变四边形（每顶点不同颜色，利用shader插值）
+        void add_gradient_quad(const rect& r, const color& tl, const color& tr,
+                               const color& bl, const color& br);
         void flush_batch();
 
         // Phase 4c: 初始化 RHI 资源（着色器、管线、缓冲区）

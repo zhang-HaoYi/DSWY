@@ -572,6 +572,81 @@ void main() {
         }
     }
 
+    void rhi_ui_renderer::draw_rounded_rect(const rect& r, int radius, const color& fill,
+        const color& border, int border_width) {
+        // 限制半径
+        int max_r = (std::min)(r.width, r.height) / 2;
+        if (radius > max_r) radius = (std::max)(0, max_r);
+        if (radius <= 0 || (fill.a == 0 && border.a == 0)) {
+            draw_rect(r, fill, border, border_width);
+            return;
+        }
+
+        // 确保 white texture 模式（回退到 0，同 add_rect_quad 逻辑）
+        if (m_current_texture != 0 && !m_vertices.empty()) {
+            flush_batch();
+        }
+        m_current_texture = 0;
+
+        // 方案B-RHI: 三角化圆角矩形（矩形+角弧三角扇，保持批次兼容）
+        if (border.a > 0 && border_width > 0) {
+            // 外框（边框色）
+            add_rounded_rect_vertices(r, radius, border);
+            // 内填（填充色，留出边框厚度）
+            rect inner = {r.x + border_width, r.y + border_width,
+                          r.width - 2 * border_width, r.height - 2 * border_width};
+            if (inner.width > 0 && inner.height > 0) {
+                int inner_r = (std::max)(0, radius - border_width);
+                add_rounded_rect_vertices(inner, inner_r, fill);
+            }
+        } else if (fill.a > 0) {
+            add_rounded_rect_vertices(r, radius, fill);
+        }
+    }
+
+    void rhi_ui_renderer::draw_shadow(const rect& r, int elevation,
+        const color& shadow_color, int offset_x, int offset_y) {
+        if (elevation <= 0 || shadow_color.a == 0) return;
+        if (elevation > 5) elevation = 5;
+
+        static const float alpha_table[6][3] = {
+            {0.00f, 0.00f, 0.00f}, {0.12f, 0.08f, 0.04f},
+            {0.16f, 0.12f, 0.08f}, {0.19f, 0.15f, 0.10f},
+            {0.22f, 0.18f, 0.12f}, {0.26f, 0.21f, 0.15f}
+        };
+
+        // 确保 white texture 模式
+        if (m_current_texture != 0 && !m_vertices.empty()) {
+            flush_batch();
+        }
+        m_current_texture = 0;
+
+        int blur_span = 1 + elevation;
+        for (int layer = 0; layer < 3; layer++) {
+            float af = alpha_table[elevation][layer];
+            if (af <= 0.0f) continue;
+            color lc = shadow_color.with_alpha(
+                static_cast<uint8_t>(shadow_color.a * af));
+            int spread = layer * blur_span / 2;
+            for (int d = -spread; d <= spread; d += 1 + layer) {
+                rect sr = {r.x + offset_x + d, r.y + offset_y + d, r.width, r.height};
+                add_rounded_rect_vertices(sr, 2, lc);
+            }
+        }
+    }
+
+    void rhi_ui_renderer::draw_gradient_rect(const rect& r,
+        const color& top_left, const color& top_right,
+        const color& bottom_left, const color& bottom_right) {
+        if (r.width <= 0 || r.height <= 0) return;
+        // 利用shader插值：四边形每顶点设不同颜色
+        if (m_current_texture != 0 && !m_vertices.empty()) {
+            flush_batch();
+        }
+        m_current_texture = 0;
+        add_gradient_quad(r, top_left, top_right, bottom_left, bottom_right);
+    }
+
     void rhi_ui_renderer::draw_path(const std::vector<point>& points, const color& c, int width) {
         if (points.size() < 2) return;
 
@@ -870,6 +945,89 @@ void main() {
         m_indices.push_back(base_index);
         m_indices.push_back(base_index + 2);
         m_indices.push_back(base_index + 3);
+    }
+
+    // ============================================================
+    // 圆角矩形 / 阴影 / 渐变 私有辅助
+    // ============================================================
+
+    void rhi_ui_renderer::add_rounded_rect_vertices(const rect& r, int radius, const color& fill) {
+        if (fill.a == 0) return;
+        int max_r = (std::min)(r.width, r.height) / 2;
+        if (radius > max_r) radius = (std::max)(0, max_r);
+        if (radius <= 0) {
+            add_rect_quad(r, fill);
+            return;
+        }
+
+        // 分解为 5 个矩形 + 4 个角弧三角扇（90°，各 8 段）
+        const int x = r.x, y = r.y, w = r.width, h = r.height, rad = radius;
+
+        // 1. 中心竖条
+        add_rect_quad({x + rad, y, w - 2 * rad, h}, fill);
+        // 2. 顶部横条
+        add_rect_quad({x + rad, y, w - 2 * rad, rad}, fill);
+        // 3. 底部横条
+        add_rect_quad({x + rad, y + h - rad, w - 2 * rad, rad}, fill);
+        // 4. 左侧竖条
+        add_rect_quad({x, y + rad, rad, h - 2 * rad}, fill);
+        // 5. 右侧竖条
+        add_rect_quad({x + w - rad, y + rad, rad, h - 2 * rad}, fill);
+
+        // 6. 四个角弧三角扇
+        add_corner_arc(x + rad, y + rad, rad, 180, 270, fill);  // 左上
+        add_corner_arc(x + w - rad, y + rad, rad, 270, 360, fill); // 右上
+        add_corner_arc(x + w - rad, y + h - rad, rad, 0, 90, fill);  // 右下
+        add_corner_arc(x + rad, y + h - rad, rad, 90, 180, fill); // 左下
+    }
+
+    void rhi_ui_renderer::add_corner_arc(int cx, int cy, int radius, int start_deg, int end_deg, const color& fill) {
+        if (radius <= 0) return;
+
+        static constexpr int kSegments = 8;
+        float start_rad = start_deg * 3.14159265f / 180.0f;
+        float end_rad = end_deg * 3.14159265f / 180.0f;
+        // 确保 end > start
+        if (end_rad <= start_rad) end_rad += 2.0f * 3.14159265f;
+        float step = (end_rad - start_rad) / kSegments;
+
+        uint32_t center_idx = static_cast<uint32_t>(m_vertices.size());
+        m_vertices.push_back({static_cast<float>(cx), static_cast<float>(cy),
+                              0.0f, 0.0f, fill.r, fill.g, fill.b, fill.a});
+
+        for (int i = 0; i <= kSegments; i++) {
+            float a = start_rad + step * i;
+            float x = static_cast<float>(cx) + static_cast<float>(radius) * std::cos(a);
+            float y = static_cast<float>(cy) + static_cast<float>(radius) * std::sin(a);
+            m_vertices.push_back({x, y, 0.0f, 0.0f, fill.r, fill.g, fill.b, fill.a});
+        }
+
+        for (int i = 0; i < kSegments; i++) {
+            m_indices.push_back(center_idx);
+            m_indices.push_back(center_idx + 1 + i);
+            m_indices.push_back(center_idx + 2 + i);
+        }
+    }
+
+    void rhi_ui_renderer::add_gradient_quad(const rect& r,
+        const color& tl, const color& tr, const color& bl, const color& br) {
+        uint32_t base_idx = static_cast<uint32_t>(m_vertices.size());
+
+        m_vertices.push_back({static_cast<float>(r.x), static_cast<float>(r.y),
+                              0.0f, 0.0f, tl.r, tl.g, tl.b, tl.a});
+        m_vertices.push_back({static_cast<float>(r.x + r.width), static_cast<float>(r.y),
+                              1.0f, 0.0f, tr.r, tr.g, tr.b, tr.a});
+        m_vertices.push_back({static_cast<float>(r.x + r.width), static_cast<float>(r.y + r.height),
+                              1.0f, 1.0f, br.r, br.g, br.b, br.a});
+        m_vertices.push_back({static_cast<float>(r.x), static_cast<float>(r.y + r.height),
+                              0.0f, 1.0f, bl.r, bl.g, bl.b, bl.a});
+
+        m_indices.push_back(base_idx);
+        m_indices.push_back(base_idx + 1);
+        m_indices.push_back(base_idx + 2);
+        m_indices.push_back(base_idx);
+        m_indices.push_back(base_idx + 2);
+        m_indices.push_back(base_idx + 3);
     }
 
     // 刷新当前批次到 GPU

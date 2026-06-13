@@ -1,0 +1,451 @@
+# RHI 渲染硬件接口模块
+
+## 模块概述
+
+RHI（Render Hardware Interface）模块是 My_lib 的渲染抽象层，提供跨平台的图形渲染接口。通过统一的抽象接口，应用程序可以在不修改渲染代码的情况下切换不同的图形后端（OpenGL、DirectX 12 等），实现"一次编写，多处运行"的渲染代码。
+
+### 核心特性
+
+- **后端抽象**：统一的渲染接口，支持 OpenGL 4.6 和 DirectX 12 后端
+- **资源管理**：缓冲区、纹理、采样器等 GPU 资源的跨平台管理
+- **管线状态**：图形管线和计算管线的统一配置
+- **材质系统**：完整的 PBR 材质工作流支持
+- **场景管理**：树形场景图、相机、光源系统
+- **后处理效果**：色调映射、泛光、色彩校正等效果链
+- **多 GPU 支持**：GPU 枚举与自动选择
+- **调试工具**：性能分析、资源检查、统计信息
+
+### 版本信息
+
+- 版本：1.1.0
+- C++ 标准：C++20
+- 最后更新：2026-06-08
+
+---
+
+## 子模块导航
+
+| 子模块 | 说明 | 文档链接 |
+|--------|------|----------|
+| **directx12** | DirectX 12 后端实现，Windows 平台高性能渲染 | [directx12 模块](./directx12/README.md) |
+| **opengl** | OpenGL 4.6 后端实现，跨平台渲染支持 | [opengl 模块](./opengl/README.md) |
+| **material** | PBR 材质系统，支持材质实例化和材质库管理 | [material 模块](./material/README.md) |
+| **scene** | 场景图管理，相机/光源/网格节点系统 | [scene 模块](./scene/README.md) |
+| **postprocess** | 后处理效果链，色调映射/泛光/色彩校正 | [postprocess 模块](./postprocess/README.md) |
+| **asset** | 资源管理，GLTF 模型加载、材质/网格数据 | 无独立文档 |
+| **debug** | 调试工具，性能分析、资源检查、统计信息 | 无独立文档 |
+| **glfw** | GLFW 窗口集成 | 无独立文档 |
+| **sdl2** | SDL2 窗口集成 | 无独立文档 |
+| **webui** | Web UI 集成，HTTP/WebSocket 服务器，浏览器端渲染 | [webui 模块](./webui/README.md) |
+| **window** | 窗口管理，事件系统、输入处理 | 无独立文档 |
+
+---
+
+## 文件结构
+
+```
+rhi/
+├── directx12/              # DirectX 12 后端
+├── opengl/                 # OpenGL 后端
+├── material/               # 材质系统
+├── scene/                  # 场景图
+├── postprocess/            # 后处理效果
+├── asset/                  # 资源管理
+├── debug/                  # 调试工具
+├── glfw/                   # GLFW 窗口
+├── sdl2/                   # SDL2 窗口
+├── webui/                  # Web UI
+├── window/                 # 窗口管理
+├── utils/                  # 工具函数
+│   └── utf8.h              # UTF-8 编解码工具
+├── rhi.h                   # 主接口（聚合头文件 + 架构注释 + 已知限制）
+├── types.h                 # 类型定义
+├── context.h               # 上下文抽象
+├── device.h                # 设备抽象
+├── resources.h             # 资源抽象
+├── backend_registry.h      # 后端注册中心
+├── command_queue.h         # 命令队列
+├── compute_shader.h        # 计算着色器
+├── descriptor_set.h        # 描述符集
+├── error_recovery.h        # 错误恢复
+├── multi_gpu.h             # 多 GPU 支持
+├── shader_loader.h         # 着色器加载
+├── shader_reflection.h     # 着色器反射
+├── shader_validator.h      # 着色器验证
+└── shader_variant.h        # 着色器变体
+```
+
+---
+
+## 快速开始
+
+### 1. 初始化 RHI 并选择后端
+
+```cpp
+#include <rhi/rhi.h>
+
+int main() {
+    // 方式一：通过工厂方法创建指定后端
+    auto ctx = rhi::create_context(rhi::backend_type::opengl);
+    if (!ctx->initialize()) {
+        std::cerr << "RHI 初始化失败" << std::endl;
+        return -1;
+    }
+
+    // 获取设备接口
+    auto device = ctx->get_device();
+
+    // 方式二：使用特定后端的便捷函数
+#ifdef _WIN32
+    auto dx12_ctx = rhi::create_context(rhi::backend_type::directx12);
+    dx12_ctx->initialize();
+#endif
+
+    return 0;
+}
+```
+
+### 2. 创建缓冲区和纹理
+
+```cpp
+// 创建顶点缓冲区
+auto vertex_buffer = device->create_buffer(
+    sizeof(Vertex) * vertex_count,
+    rhi::buffer_type::vertex,
+    rhi::buffer_usage::vertex_buffer,
+    rhi::memory_property::host_visible
+);
+
+// 上传数据
+void* mapped = vertex_buffer->map();
+std::memcpy(mapped, vertices.data(), sizeof(Vertex) * vertex_count);
+vertex_buffer->unmap();
+
+// 创建 2D 纹理
+auto texture = device->create_texture(
+    rhi::texture_type::texture_2d,
+    rhi::texture_format::r8g8b8a8_unorm,
+    rhi::extents3d{1024, 1024, 1},
+    1,  // mip_levels
+    1,  // array_layers
+    rhi::texture_usage::sampled | rhi::texture_usage::color_attachment
+);
+```
+
+### 3. 创建着色器和管线
+
+```cpp
+const char* shader_source = R"(
+#version 450 core
+
+#pragma vertex
+layout(location = 0) in vec3 a_position;
+out vec3 v_position;
+
+void main() {
+    gl_Position = vec4(a_position, 1.0);
+    v_position = a_position;
+}
+
+#pragma fragment
+in vec3 v_position;
+out vec4 frag_color;
+
+void main() {
+    frag_color = vec4(v_position * 0.5 + 0.5, 1.0);
+}
+)";
+
+auto shader = device->create_shader(shader_source, "main");
+
+rhi::graphics_pipeline_create_info pipeline_info;
+pipeline_info.name = "BasicPipeline";
+pipeline_info.rasterization.cull_mode_ = rhi::cull_mode::back;
+pipeline_info.depth_stencil.depth_test_enable = true;
+
+auto layout = device->create_pipeline_layout();
+auto render_pass = device->create_render_pass({});
+
+auto pipeline = device->create_graphics_pipeline(
+    pipeline_info,
+    shader.get(),
+    shader.get(),
+    layout,
+    render_pass
+);
+```
+
+### 4. 渲染循环
+
+```cpp
+auto cmd_pool = device->create_command_pool();
+auto cmd_buffer = cmd_pool->create_command_buffer();
+
+cmd_buffer->begin();
+cmd_buffer->set_viewport(0, 0, width, height);
+cmd_buffer->clear_color(0.1f, 0.2f, 0.3f, 1.0f);
+cmd_buffer->draw(3, 1);
+cmd_buffer->end();
+
+// 提交命令（具体方式取决于后端）
+```
+
+### 5. 使用后处理效果
+
+```cpp
+#include <rhi/postprocess/postprocess.h>
+
+using namespace rhi::postprocess;
+
+// 创建默认效果链
+auto chain = create_default_chain(1920, 1080);
+
+// 在渲染循环中应用
+void render_frame(GLuint scene_texture) {
+    chain->process(scene_texture, 0);
+}
+```
+
+### 6. 使用材质系统
+
+```cpp
+#include <rhi/material/material.h>
+
+using namespace rhi::material;
+
+// 创建 PBR 材质
+auto mat = pbr_material::create_metal(glm::vec3(0.95f), 0.3f);
+mat->set_texture_path(texture_slot::base_color, "textures/metal.png");
+
+// 使用材质库
+auto& library = material_library::instance();
+library.load_preset_materials();
+library.register_material(mat, "custom", "自定义金属材质");
+```
+
+### 7. 场景管理
+
+```cpp
+#include <rhi/scene/scene.h>
+#include <rhi/scene/camera_node.h>
+#include <rhi/scene/light_node.h>
+
+using namespace rhi::scene;
+
+auto my_scene = std::make_shared<scene>("main_scene");
+
+// 创建相机
+auto camera = camera_node::create("main_camera");
+camera->set_position(0.0f, 5.0f, 10.0f);
+camera->look_at_target(glm::vec3(0.0f));
+my_scene->add_node(camera);
+my_scene->set_active_camera(camera);
+
+// 创建平行光
+auto sun = directional_light_node::create("sun");
+sun->set_color(glm::vec3(1.0f));
+sun->set_intensity(1.5f);
+my_scene->add_node(sun);
+
+// 更新场景
+my_scene->update();
+```
+
+---
+
+## 后端注册机制
+
+RHI 使用注册中心模式管理渲染后端：
+
+```cpp
+#include <rhi/backend_registry.h>
+
+// 查询已注册的后端
+auto registered = rhi::backend_registry::instance().get_registered_types();
+
+// 检查特定后端是否可用
+bool has_opengl = rhi::backend_registry::instance().is_backend_registered(
+    rhi::backend_type::opengl
+);
+
+// 自定义后端注册（后端实现内部调用）
+rhi::backend_registry::instance().register_backend(
+    rhi::backend_type::opengl,
+    []() { return std::make_unique<rhi::opengl::gl_context>(); }
+);
+```
+
+---
+
+## 支持的后端类型
+
+| 后端 | 枚举值 | 平台 | 状态 |
+|------|--------|------|------|
+| OpenGL 4.6 | `backend_type::opengl` | 跨平台 | ✅ 完整支持 |
+| DirectX 12 | `backend_type::directx12` | Windows | ✅ 完整支持 |
+| Vulkan | `backend_type::vulkan` | 跨平台 | 🔧 规划中 |
+| Metal | `backend_type::metal` | macOS/iOS | 🔧 规划中 |
+
+---
+
+## 依赖关系
+
+### 外部依赖
+
+| 库 | 用途 |
+|----|------|
+| **GLM** | 数学库（向量、矩阵、四元数） |
+| **GLEW** | OpenGL 扩展加载（OpenGL 后端） |
+| **GLFW** | 窗口和输入管理（可选） |
+| **SDL2** | 窗口和输入管理（可选） |
+
+### 内部模块依赖
+
+```
+rhi.h（主入口）
+├── types.h（类型定义）
+├── context.h（上下文抽象）
+│   └── device.h（设备抽象）
+│       ├── resources.h（资源抽象）
+│       ├── descriptor_set.h（描述符集）
+│       └── shader_loader.h（着色器加载）
+├── backend_registry.h（后端注册）
+├── directx12/（DirectX 12 实现）
+│   └── 实现 context/device 虚接口
+├── opengl/（OpenGL 实现）
+│   └── 实现 context/device 虚接口
+├── material/（材质系统）
+│   └── 依赖 resources.h, asset/material_data.h
+├── scene/（场景图）
+│   └── 依赖 asset/mesh_data.h, asset/material_data.h
+├── postprocess/（后处理）
+│   └── 依赖 opengl/ 模块
+└── asset/（资源管理）
+    └── 依赖 resources.h
+```
+
+### 平台特定依赖
+
+**Windows 平台（DirectX 12）：**
+```cpp
+#pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+```
+
+---
+
+## 核心类型定义
+
+### 后端类型
+
+```cpp
+enum class backend_type {
+    none,
+    opengl,
+    vulkan,
+    directx12,
+    metal,
+    webui
+};
+```
+
+### 资源类型
+
+```cpp
+enum class buffer_type { vertex, index, uniform, storage, staging };
+enum class texture_type { texture_2d, texture_3d, texture_cube };
+enum class texture_format { r8g8b8a8_unorm, d32_float, ... };
+```
+
+### 管线状态
+
+```cpp
+struct graphics_pipeline_create_info {
+    std::string name;
+    vertex_input_state vertex_input;
+    rasterization_state rasterization;
+    depth_stencil_state depth_stencil;
+    color_blend_state color_blend;
+    // ...
+};
+```
+
+---
+
+## 错误处理
+
+RHI 使用 `rhi_error` 异常类报告错误：
+
+```cpp
+try {
+    auto ctx = rhi::create_context(rhi::backend_type::opengl);
+    ctx->initialize();
+} catch (const rhi::rhi_error& e) {
+    std::cerr << "RHI 错误: " << e.what() << std::endl;
+}
+```
+
+---
+
+## 已知限制
+
+- **字体格式**：不支持 `.ttc` 字体集合（stb_truetype 限制）、WOFF/WOFF2 格式
+- **UI 渲染器**：Phase 4 完成前，着色器和绘制命令仍直接使用 OpenGL API
+- **窗口管理**：`rhi_context_manager` 仅支持 GLFW 窗口框架
+- **HiDPI**：`get_scale_factor()` 始终返回 1.0，不支持高 DPI 缩放
+- **纹理格式**：`rhi::texture_format` 枚举值与 UI 的 `texture_format` 命名不同（如 `r8g8b8a8_unorm` vs `rgba8`）
+- **事件系统**：`remove_listener_by_type()` 使用 `target_type()` 可能不可靠，已注释说明限制
+
+---
+
+## 相关文档
+
+- [DirectX 12 后端](./directx12/README.md)
+- [OpenGL 后端](./opengl/README.md)
+- [材质系统](./material/README.md)
+- [场景管理](./scene/README.md)
+- [后处理效果](./postprocess/README.md)
+
+---
+
+## 更新日志
+
+### v1.1.0 — RHI 架构优化 Phase 4b (2026-06-05)
+
+**Phase 1 - 稳定性修复：**
+- 修复 `shader_loader.h` 数据竞争（`load_shader_sync` 读锁下修改数据）
+- 修复 `reload_all_shaders()` 读锁+写锁死锁问题
+- 修复 LRU 缓存使用 `unordered_set` 导致的随机淘汰问题，改用 `list`+`unordered_map` 实现真正 LRU
+- 修复 `window.h` 缺少虚析构函数导致的 UB
+- 修复 `window.h` 成员变量未初始化
+- 修复 `rhi_ui_device.h` 纹理/字体计数统计失效
+
+**Phase 2 - API 简化：**
+- `command_buffer` 接口：`std::unique_ptr<T>&` → 裸引用 (`texture&`, `buffer&` 等)
+- `device` 接口：`create_graphics_pipeline` 等方法的 `unique_ptr` 参数 → 裸指针
+- GLFW 解耦：抽取 `context_manager` 抽象接口，GLFW 实现移至 `glfw/` 子目录
+
+**Phase 3 - 冗余清理：**
+- 合并 `rhi_ui_texture` 和 `rhi_ui_texture_impl` 为统一纹理类，消除 `dynamic_cast` RTTI 依赖
+- 移除死代码（`g_fallback_bitmap_font` 数组、未使用成员变量）
+- 消除 `flush_batch()` 中重复的 GL 状态设置
+- 字体发现逻辑去重：抽取共享的 `get_system_font_directories()`
+- UTF-8 解码函数提取到独立工具头文件 `utils/utf8.h`
+
+**Phase 4 - UI 渲染器 RHI 抽象化：**
+- **Phase 4a**：`rhi_ui_renderer` 新增 `initialize(width, height, rhi::device*)` 重载，存储设备引用
+- **Phase 4b**：纹理系统 RHI 化
+  - `create_texture()` 改为通过 `device->create_texture()` 创建
+  - 新增 `rhi_backed_ui_texture` 类包装 `rhi::texture` 对象
+  - `get_gl_texture_id()` 通过 `texture->get_native_handle()` 获取
+  - 所有 `texture` 子类补全 `upload_data()` / `get_native_handle()` 虚方法
+- **Phase 4c/4d**：着色器与绘制命令 RHI 化（待推进）
+
+**Phase 5 - 注释完善：**
+- `rhi.h`：添加模块级架构说明和已知限制文档
+- `context.h`：添加所有权链文档和使用示例
+- `device.h`：所有 create 方法添加完整的 doxygen 注释
+- `backend_registry.h`：添加自动注册机制说明和 `clear()` 危险性警告
+- `rhi_backend.h`：从零注释到完整文档（注册机制、用途说明）
+- `rhi_ui_font_impl.h`：字体加载流程和已知限制文档

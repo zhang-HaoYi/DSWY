@@ -17,6 +17,8 @@ namespace ui {
             if (!m_renderer) {
                 throw ui_error("Cannot create sdl2_renderer from null SDL_Renderer");
             }
+            // 默认启用 alpha 混合（与 RHI 后端 begin_frame 行为一致）
+            SDL_SetRenderDrawBlendMode(m_renderer, SDL_BLENDMODE_BLEND);
         }
 
         ~sdl2_renderer() override = default;
@@ -223,6 +225,110 @@ namespace ui {
             m_draw_calls++;
         }
 
+        void draw_rounded_rect(const rect& r, int radius, const color& fill,
+            const color& border, int border_width) override {
+            // 限制半径不超过最短边的一半
+            int max_r = (std::min)(r.width, r.height) / 2;
+            if (radius > max_r) radius = (std::max)(0, max_r);
+            if (radius <= 0) {
+                draw_rect(r, fill, border, border_width);
+                return;
+            }
+
+            // 方案B: 用 scissor + 矩形 + 圆形组合实现圆角
+            // 先剪裁到目标区域，绘制超出边缘的部分会被裁掉
+            push_scissor(r);
+
+            if (border.a > 0 && border_width > 0) {
+                // 先画外圈（边框色）
+                fill_rounded_rect_core(r, radius, border);
+                // 再画内圈（填充色）留出边框厚度
+                rect inner = {r.x + border_width, r.y + border_width,
+                              r.width - border_width * 2, r.height - border_width * 2};
+                if (inner.width > 0 && inner.height > 0) {
+                    int inner_r = (std::max)(0, radius - border_width);
+                    fill_rounded_rect_core(inner, inner_r, fill);
+                }
+            } else if (fill.a > 0) {
+                fill_rounded_rect_core(r, radius, fill);
+            }
+
+            pop_scissor();
+
+            m_draw_calls++;
+            m_vertices += 12 + 4 * radius * 4;
+        }
+
+        void draw_shadow(const rect& r, int elevation,
+            const color& shadow_color, int offset_x, int offset_y) override {
+            if (elevation <= 0 || shadow_color.a == 0) return;
+            if (elevation > 5) elevation = 5;
+
+            // Material Design 风格阴影层级表
+            // 每层 x3 子层模拟模糊衰减
+            static const float alpha_table[6][3] = {
+                {0.00f, 0.00f, 0.00f}, {0.12f, 0.08f, 0.04f},
+                {0.16f, 0.12f, 0.08f}, {0.19f, 0.15f, 0.10f},
+                {0.22f, 0.18f, 0.12f}, {0.26f, 0.21f, 0.15f}
+            };
+
+            const int blur_span = 1 + elevation;  // 模糊扩散范围
+
+            for (int layer = 0; layer < 3; layer++) {
+                float af = alpha_table[elevation][layer];
+                if (af <= 0.0f) continue;
+                color lc = shadow_color.with_alpha(
+                    static_cast<uint8_t>(shadow_color.a * af));
+
+                int spread = layer * blur_span / 2;
+                for (int d = -spread; d <= spread; d += 1 + layer) {
+                    rect sr = {r.x + offset_x + d, r.y + offset_y + d,
+                               r.width, r.height};
+                    fill_rounded_rect_core(sr, 2, lc);
+                }
+            }
+            m_draw_calls += elevation * 3;
+        }
+
+        void draw_gradient_rect(const rect& r,
+            const color& top_left, const color& top_right,
+            const color& bottom_left, const color& bottom_right) override {
+            if (r.height <= 0 || r.width <= 0) return;
+
+            // 逐行插值绘制（每行再水平插值）
+            for (int y = 0; y < r.height; y++) {
+                float t = (r.height > 1) ? static_cast<float>(y) / (r.height - 1) : 0.0f;
+
+                auto lerp_ch = [t](uint8_t a, uint8_t b) -> uint8_t {
+                    return static_cast<uint8_t>(static_cast<float>(a) * (1.0f - t) +
+                                                static_cast<float>(b) * t);
+                };
+
+                uint8_t row_r_l = lerp_ch(top_left.r, bottom_left.r);
+                uint8_t row_g_l = lerp_ch(top_left.g, bottom_left.g);
+                uint8_t row_b_l = lerp_ch(top_left.b, bottom_left.b);
+                uint8_t row_a_l = lerp_ch(top_left.a, bottom_left.a);
+                uint8_t row_r_r = lerp_ch(top_right.r, bottom_right.r);
+                uint8_t row_g_r = lerp_ch(top_right.g, bottom_right.g);
+                uint8_t row_b_r = lerp_ch(top_right.b, bottom_right.b);
+                uint8_t row_a_r = lerp_ch(top_right.a, bottom_right.a);
+
+                for (int x = 0; x < r.width; x++) {
+                    float s = (r.width > 1) ? static_cast<float>(x) / (r.width - 1) : 0.0f;
+                    auto hlerp = [s](uint8_t a, uint8_t b) {
+                        return static_cast<uint8_t>(static_cast<float>(a) * (1.0f - s) +
+                                                    static_cast<float>(b) * s);
+                    };
+                    color pixel = {hlerp(row_r_l, row_r_r), hlerp(row_g_l, row_g_r),
+                                   hlerp(row_b_l, row_b_r), hlerp(row_a_l, row_a_r)};
+                    SDL_SetRenderDrawColor(m_renderer, pixel.r, pixel.g, pixel.b, pixel.a);
+                    SDL_RenderDrawPoint(m_renderer, r.x + x, r.y + y);
+                }
+            }
+            m_draw_calls++;
+            m_vertices += r.width * r.height;
+        }
+
         void draw_path(const std::vector<point>& points, const color& c, [[maybe_unused]] int width) override {
             if (points.size() < 2) {
                 return;
@@ -350,6 +456,40 @@ namespace ui {
                     err += 1 - 2 * x;
                 }
             }
+        }
+
+        // 内部: 直接画填充圆角矩形核心（不计数、不推拉scissor）
+        // 调用者需确保剪裁和颜色已设置
+        void fill_rounded_rect_core(const rect& r, int radius, const color& fill) {
+            if (fill.a == 0) return;
+            if (radius <= 0) {
+                SDL_SetRenderDrawColor(m_renderer, fill.r, fill.g, fill.b, fill.a);
+                SDL_Rect sr = {r.x, r.y, r.width, r.height};
+                SDL_RenderFillRect(m_renderer, &sr);
+                return;
+            }
+            // 三段矩形 + 四个角圆（在 scissor 保护下）
+            auto draw_rect_direct = [&](const rect& rr) {
+                if (rr.width <= 0 || rr.height <= 0) return;
+                SDL_SetRenderDrawColor(m_renderer, fill.r, fill.g, fill.b, fill.a);
+                SDL_Rect sr = {rr.x, rr.y, rr.width, rr.height};
+                SDL_RenderFillRect(m_renderer, &sr);
+            };
+            auto fill_circle_direct = [&](int cx, int cy, int r2) {
+                if (r2 <= 0) return;
+                SDL_SetRenderDrawColor(m_renderer, fill.r, fill.g, fill.b, fill.a);
+                for (int dy = -r2; dy <= r2; dy++)
+                    for (int dx = -r2; dx <= r2; dx++)
+                        if (dx * dx + dy * dy <= r2 * r2)
+                            SDL_RenderDrawPoint(m_renderer, cx + dx, cy + dy);
+            };
+            draw_rect_direct({r.x, r.y + radius, r.width, r.height - 2 * radius});
+            draw_rect_direct({r.x + radius, r.y, r.width - 2 * radius, radius});
+            draw_rect_direct({r.x + radius, r.y + r.height - radius, r.width - 2 * radius, radius});
+            fill_circle_direct(r.x + radius, r.y + radius, radius);
+            fill_circle_direct(r.x + r.width - radius, r.y + radius, radius);
+            fill_circle_direct(r.x + radius, r.y + r.height - radius, radius);
+            fill_circle_direct(r.x + r.width - radius, r.y + r.height - radius, radius);
         }
     };
 

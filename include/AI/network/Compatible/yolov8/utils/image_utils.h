@@ -20,6 +20,7 @@
 
 namespace AI {
 namespace network {
+namespace compatible {
 namespace yolov8 {
 namespace utils {
 
@@ -259,5 +260,6 @@ inline std::tuple<float, float, float, float> image_to_model_coords(
 
 } // namespace utils
 } // namespace yolov8
+} // namespace compatible
 } // namespace network
 } // namespace AI
