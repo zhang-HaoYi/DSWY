@@ -10,6 +10,7 @@ CV_frame 是一个模块化的计算机视觉框架，整合了图像采集、�
 - **目标检测**：基于 ONNX Runtime 的 YOLOv8 检测，支持 CPU/CUDA 加速
 - **GPU 加速**：DirectX 12 / OpenGL 后端，支持图像放大、帧插值等高性能处理
 - **图像处理**：图像缩放（Lanczos、CAS 锐化）、帧插值（光流法）、亮度保持
+- **图像哈希识别**：aHash/dHash/pHash/颜色直方图哈希，素材库管理，多线程加速
 - **屏幕捕获**：基于 DXGI Desktop Duplication 的高性能屏幕捕获
 - **窗口管理**：Windows 窗口枚举、查找、管理工具
 
@@ -57,8 +58,11 @@ CV_frame/
 
 cv::Mat input = cv::imread("input.png");
 
-// 按比例放大（使用 Lanczos + CAS）
-cv::Mat output = CV::upscale_image(input, 2.0f, 0.5f);
+// 按比例缩放（使用 Lanczos + CAS）
+CV::gpu::scaling_config config;
+config.sharpness = 0.5f;
+config.contrast = 0.1f;
+cv::Mat output = CV::scale_image_by_ratio(input, 2.0f, config);
 
 // 指定目标尺寸
 cv::Mat output2 = CV::scale_image(input, 1920, 1080);
@@ -82,14 +86,11 @@ cv::Mat small = CV::downscale_image(input, 0.5f);
 cv::Mat prev = cv::imread("frame1.png");
 cv::Mat curr = cv::imread("frame2.png");
 
-// 生成中间帧（2x 插帧）
-cv::Mat mid = CV::interpolate_2x(prev, curr);
-
 // 固定倍率插帧
 std::vector<cv::Mat> frames = CV::interpolate_frames_fixed(prev, curr, 4);
 
 // 自适应插帧（根据运动幅度调整）
-auto [frames, ratios] = CV::interpolate_adaptive(prev, curr);
+auto [frames, ratios] = CV::interpolate_frames_adaptive(prev, curr, 2, 4);
 ```
 
 ### 3. 屏幕捕获（screen_capture.h）
@@ -165,6 +166,7 @@ CV::set_num_threads(-1); // 使用所有 CPU 核心
 | [camera](camera/README.md) | 相机采集模块，支持 RGB 相机、RealSense 深度相机 | [README](camera/README.md) |
 | [gpu](gpu/README.md) | GPU 加速模块，支持 DirectX 12 / OpenGL 后端 | [README](gpu/README.md) |
 | [yolo](yolo/README.md) | YOLO 目标检测模块，支持 YOLOv8 | [README](yolo/README.md) |
+| [image_hash](image_hash/README.md) | 图像哈希识别模块，支持去重/相似搜索/素材库管理 | [README](image_hash/README.md) |
 
 ## 依赖关系
 
@@ -181,7 +183,10 @@ CV::set_num_threads(-1); // 使用所有 CPU 核心
 |----------|------|------|
 | message | `../message/print.hpp` | 日志输出模块 |
 | rhi | `../rhi/rhi.h` | 渲染硬件接口（GPU 模块） |
-| thread | `../thread/pool.hpp` | 线程池（相机模块） |
+| thread | `../thread/pool.hpp` | 线程池（相机模块、图像哈希） |
+| file | `../file/path.hpp` | 文件路径工具（素材库路径） |
+| id | `../id/uid.hpp` | 唯一标识（素材库条目标识） |
+| nlohmann/json | 外部 | 素材库元数据 JSON 读写 |
 
 ## 使用示例
 

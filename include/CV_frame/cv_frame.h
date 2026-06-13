@@ -5,6 +5,7 @@
 
 #include "image_scaling.h"
 #include "frame_interpolation.h"
+#include "image_hash/image_hash.h"
 #include "gpu/gpu.h"
 
 namespace CV {

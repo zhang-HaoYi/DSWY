@@ -55,6 +55,14 @@
    - 方向键 + 数字快捷键导航，Tab 切换表单焦点，q/Esc 退出
    - OpenCode 主题硬编码配色
 
+6. **CV_frame 图像哈希识别子模块** ✅
+   - 新增 `image_hash/` 子模块，4 种哈希算法：aHash / dHash / pHash / 颜色直方图
+   - `hash_database`：二进制持久化 + unordered_map 索引精确匹配 + 分块并行相似搜索
+   - `hash_library`：素材库管理，`library_info.json` 元数据（image_count / categories / viewport）
+   - 文件夹批量导入，线程池加速（compute_all 4路并行、find_similar/find_combined 分块扫描）
+   - `cv_frame.h` 升级为静态库（INTERFACE → STATIC），链接 mylib_thread / nlohmann_json
+   - 8 组单元测试覆盖算法正确性、鲁棒性、CRUD、持久化、素材库、多线程
+
 ### 进行中
 - Window UI 控件检查框/进度条/下拉菜单补全（3 种未实现）
 - GPU反向传播实现
@@ -148,10 +156,18 @@ control (交互控件)
 - `include/UI/Terminal/text_utils.h` - UTF-8工具
 - `include/UI/Terminal/control/text_input.h` - 文本输入控件
 - `include/UI/Terminal/control/interactive_menu.h` - 菜单控件
+- `include/CV_frame/image_hash/hash_algorithms.h` - 图像哈希算法
+- `include/CV_frame/image_hash/hash_database.h` - 哈希数据库索引
+- `include/CV_frame/image_hash/hash_library.h` - 素材库管理
+- `include/CV_frame/image_hash/image_hash.h` - 图像哈希主入口
+- `src/CV_frame/hash_algorithms.cpp` - 哈希算法实现
+- `src/CV_frame/hash_database.cpp` - 数据库实现
+- `src/CV_frame/hash_library.cpp` - 素材库实现
 - `examples/test_terminal_ui.cpp` - 单元测试
 - `examples/demo_terminal_ui.cpp` - 可视化展示
 - `examples/test_theme.cpp` - Window UI 主题与 API 一致性单元测试
 - `examples/test_theme_window.cpp` - Window UI 控件可视化测试
+- `examples/test_image_hash.cpp` - 图像哈希单元测试
 
 ## 开发环境
 
