@@ -9,6 +9,7 @@
 #include "../../core/ui_event.h"
 #include "../../core/font_manager.h"
 #include "../../utils/color.h"
+#include "../../theme.h"
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -17,31 +18,29 @@
 namespace ui {
 namespace control {
 
-// VSCode Dark+ 主题颜色
+// 主题化编辑器颜色（从 window theme 同步 UI 颜色，保留语法高亮独立）
 struct editor_theme {
-    color bg            = color::from_hex(0x1E1E1E);  // 编辑器背景
-    color gutter_bg     = color::from_hex(0x1E1E1E);  // 行号区域背景
+    // UI 颜色（透明 = 跟随 window theme）
+    color bg            = color::transparent();  // 编辑器背景
+    color gutter_bg     = color::transparent();  // 行号区域背景
     color gutter_fg     = color::from_hex(0x858585);  // 行号颜色
     color gutter_active = color::from_hex(0xC6C6C6);  // 当前行号颜色
-    color text          = color::from_hex(0xD4D4D4);  // 默认文本颜色
+    color text          = color::transparent();  // 默认文本颜色
     color cursor        = color::from_hex(0xAEAFAD);  // 光标颜色
-    color cursor_border = color::from_hex(0x1E1E1E);  // 光标边框
     color selection     = color::from_hex(0x264F78);  // 选中文本背景
     color active_line   = color::from_hex(0x2A2D2E);  // 当前行高亮
     color scrollbar     = color::from_hex(0x424242);  // 滚动条
     color scrollbar_bg  = color::from_hex(0x1E1E1E);  // 滚动条背景
-    color scrollbar_hover = color::from_hex(0x4F4F4F); // 滚动条悬停
     color ruler         = color::from_hex(0x333333);  // 行号右侧分隔线
-    color whitespace    = color::from_hex(0x404040);  // 空白字符
 
-    // 语法高亮颜色（VSCode Dark+）
-    color keyword       = color::from_hex(0x569CD6);  // 关键字
-    color string_literal= color::from_hex(0xCE9178);  // 字符串
-    color comment       = color::from_hex(0x6A9955);  // 注释
-    color number        = color::from_hex(0xB5CEA8);  // 数字
-    color type_name     = color::from_hex(0x4EC9B0);  // 类型名
-    color function_name = color::from_hex(0xDCDCAA);  // 函数名
-    color preprocessor  = color::from_hex(0x9B9B9B);  // 预处理指令
+    // 语法高亮颜色（语言相关，保持独立）
+    color keyword       = color::from_hex(0x569CD6);
+    color string_literal= color::from_hex(0xCE9178);
+    color comment       = color::from_hex(0x6A9955);
+    color number        = color::from_hex(0xB5CEA8);
+    color type_name     = color::from_hex(0x4EC9B0);
+    color function_name = color::from_hex(0xDCDCAA);
+    color preprocessor  = color::from_hex(0x9B9B9B);
     color operator_c    = color::from_hex(0xD4D4D4);  // 运算符
 
     int font_size = 14;
@@ -50,6 +49,15 @@ struct editor_theme {
     int scrollbar_width = 12;
     int cursor_width = 2;
     std::string font_family = "Consolas";
+
+    // 从 window theme 同步 UI 视觉色
+    void sync_from_theme() {
+        auto& pal = theme_manager::get().palette();
+        if (bg.a == 0)            bg            = pal.background;
+        if (gutter_bg.a == 0)     gutter_bg     = pal.surface_variant;
+        if (text.a == 0)          text          = pal.on_background;
+        if (active_line.a == 0)   active_line   = pal.surface_variant;
+    }
 };
 
 // 语法高亮 token 类型
@@ -243,6 +251,7 @@ public:
         bounds_ = rect(0, 0, 800, 600);
         lines_.push_back("");
         theme_.font_family = "Consolas";
+        theme_.sync_from_theme();
     }
 
     control_type get_type() const override { return control_type::custom; }
@@ -266,6 +275,15 @@ public:
         cursor_column_ = 0;
         scroll_offset_ = 0;
         selection_start_line_ = -1;
+    }
+
+    const std::string& get_text() const override {
+        cached_text_.clear();
+        for (size_t i = 0; i < lines_.size(); ++i) {
+            if (i > 0) cached_text_ += '\n';
+            cached_text_ += lines_[i];
+        }
+        return cached_text_;
     }
 
     std::string get_content() const {
@@ -302,6 +320,9 @@ public:
     // ===== 渲染 =====
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
+
+        // 同步主题颜色（透明色 → 当前主题色）
+        theme_.sync_from_theme();
 
         // 编辑器背景
         renderer->draw_rect(bounds_, theme_.bg, color::transparent(), 0);
@@ -491,6 +512,7 @@ public:
 private:
     editor_theme theme_;
     std::vector<std::string> lines_;
+    mutable std::string cached_text_;
     int scroll_offset_ = 0;
     int cursor_line_ = 0;
     int cursor_column_ = 0;

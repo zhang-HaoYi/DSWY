@@ -4,6 +4,7 @@
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
 #include "../../core/font_manager.h"
+#include "../../theme.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -17,10 +18,10 @@ struct toolbar_item {
     int width = 0;
     bool is_active = false;
     bool enabled = true;
-    color bg_color = color(58, 62, 72);
-    color active_color = color(70, 130, 220);
-    color text_color = color(220, 222, 230);
-    color disabled_color = color(100, 102, 110);
+    color bg_color = color::transparent();        // 从主题取 surface_variant
+    color active_color = color::transparent();    // 从主题取 primary
+    color text_color = color::transparent();      // 从主题取 on_surface
+    color disabled_color = color::transparent();  // 从主题取 on_surface_variant
     std::string tooltip;
 };
 
@@ -88,7 +89,8 @@ public:
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
-        renderer->draw_rect(bounds_, color(45, 48, 55), color(55, 58, 65), 1);
+        auto& pal = theme_manager::get().palette();
+        renderer->draw_rect(bounds_, pal.surface_variant, pal.outline_variant, 1);
 
         for (size_t i = 0; i < items_.size() && i < item_rects_.size(); ++i) {
             const auto& item = items_[i];
@@ -96,17 +98,23 @@ public:
 
             if (item.text.empty()) {
                 int sep_x = rect.x + rect.width / 2;
-                renderer->draw_line(point(sep_x, rect.y + 6), point(sep_x, rect.y + rect.height - 6), color(75, 78, 88), 1);
+                renderer->draw_line(point(sep_x, rect.y + 6), point(sep_x, rect.y + rect.height - 6), pal.outline, 1);
                 continue;
             }
 
-            color bg = item.is_active ? item.active_color : item.bg_color;
-            color border = item.is_active ? item.active_color.lighter(0.2f) : color(75, 78, 88);
-            color text_clr = item.enabled ? item.text_color : item.disabled_color;
+            // 颜色解析：用户显式设置则优先，否则从主题取
+            color bg;
+            if (item.is_active)
+                bg = item.active_color.a > 0 ? item.active_color : pal.primary;
+            else if (!item.enabled)
+                bg = pal.surface;
+            else
+                bg = item.bg_color.a > 0 ? item.bg_color : pal.surface_variant;
 
-            if (!item.enabled) {
-                bg = color(50, 52, 58);
-            }
+            color border = item.is_active ? pal.primary.lighter(0.3f) : pal.outline;
+            color text_clr = item.enabled
+                ? (item.text_color.a > 0 ? item.text_color : pal.on_surface)
+                : (item.disabled_color.a > 0 ? item.disabled_color : pal.on_surface_variant);
 
             renderer->draw_rect(rect, bg, border, 1);
 
@@ -174,8 +182,8 @@ private:
 struct status_section {
     std::string text;
     int width = 0;
-    color text_color = color(180, 182, 190);
-    color bg_color = color::transparent();
+    color text_color = color::transparent();  // 从主题取 on_surface_variant
+    color bg_color = color::transparent();    // 从主题取 surface_variant
     bool auto_size = true;
 };
 
@@ -220,17 +228,19 @@ public:
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
-        renderer->draw_rect(bounds_, color(30, 32, 38), color(55, 58, 65), 1);
+        auto& pal = theme_manager::get().palette();
+        renderer->draw_rect(bounds_, pal.surface_variant, pal.outline_variant, 1);
 
         for (size_t i = 0; i < sections_.size() && i < section_rects_.size(); ++i) {
             const auto& section = sections_[i];
             const auto& rect = section_rects_[i];
 
-            if (section.bg_color != color::transparent()) {
+            if (section.bg_color.a > 0) {
                 renderer->draw_rect(rect, section.bg_color, color::transparent(), 0);
             }
 
-            renderer->draw_text(section.text, point(rect.x + 8, rect.y + 5), font_manager::instance().get_default_font(), section.text_color);
+            color text_clr = section.text_color.a > 0 ? section.text_color : pal.on_surface_variant;
+            renderer->draw_text(section.text, point(rect.x + 8, rect.y + 5), font_manager::instance().get_default_font(), text_clr);
         }
     }
 

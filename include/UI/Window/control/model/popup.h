@@ -4,6 +4,7 @@
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
 #include "../../core/font_manager.h"
+#include "../../theme.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -14,8 +15,8 @@ namespace control {
 struct popup_button {
     std::string text;
     std::function<void()> callback;
-    color bg_color = color(58, 62, 72);
-    color text_color = color(220, 222, 230);
+    color bg_color = color::transparent();   // 从主题取 primary
+    color text_color = color::transparent(); // 从主题取 on_primary
     int width = 80;
 };
 
@@ -50,6 +51,10 @@ public:
 
     void set_title(const std::string& title) { title_ = title; }
     const std::string& get_title() const { return title_; }
+
+    // API 一致性：set_text/get_text 转发到 title
+    void set_text(const std::string& text) override { set_title(text); }
+    const std::string& get_text() const override { return get_title(); }
 
     void set_message(const std::string& msg) { message_ = msg; }
     const std::string& get_message() const { return message_; }
@@ -95,22 +100,23 @@ public:
         int overlay_w = window_width_ > 0 ? window_width_ : 800;
         int overlay_h = window_height_ > 0 ? window_height_ : 600;
 
+        auto& pal = theme_manager::get().palette();
         renderer->set_blend_mode(blend_mode::alpha);
-        renderer->draw_rect(rect(0, 0, overlay_w, overlay_h), color(0, 0, 0, 150), color::transparent(), 0);
+        renderer->draw_rect(rect(0, 0, overlay_w, overlay_h), pal.scrim, color::transparent(), 0);
 
         update_position();
-        renderer->draw_rect(bounds_, color(48, 52, 62), color(80, 84, 95), 2);
+        renderer->draw_rounded_rect(bounds_, 8, pal.surface, pal.outline, 1);
 
         int tx = bounds_.x + 16;
         int ty = bounds_.y + 16;
 
         if (!title_.empty()) {
-            renderer->draw_text(title_, point(tx, ty), font_manager::instance().get_default_font(), color(255, 255, 255));
+            renderer->draw_text(title_, point(tx, ty), font_manager::instance().get_default_font(), pal.on_surface);
             ty += 28;
         }
 
         if (!message_.empty()) {
-            renderer->draw_text(message_, point(tx, ty), font_manager::instance().get_default_font(), color(160, 162, 170));
+            renderer->draw_text(message_, point(tx, ty), font_manager::instance().get_default_font(), pal.on_surface_variant);
             ty += 24;
         }
 
@@ -218,25 +224,28 @@ private:
     }
 
     void render_input_box(ui_renderer* renderer, int x, int y) {
+        auto& pal = theme_manager::get().palette();
         rect input_rect(x, y, bounds_.width - 32, 28);
-        renderer->draw_rect(input_rect, color(30, 32, 38), color(80, 84, 95), 1);
+        renderer->draw_rounded_rect(input_rect, 4, pal.background, pal.outline, 1);
         std::string display = input_text_ + (input_focused_ ? "|" : "");
-        renderer->draw_text(display, point(x + 6, y + 5), font_manager::instance().get_default_font(), color(255, 255, 255));
+        renderer->draw_text(display, point(x + 6, y + 5), font_manager::instance().get_default_font(), pal.on_background);
     }
 
     void render_select_list(ui_renderer* renderer, int x, int y) {
+        auto& pal = theme_manager::get().palette();
         for (int i = 0; i < static_cast<int>(select_items_.size()); ++i) {
             rect item_rect(x - 4, y + i * 26, bounds_.width - 24, 24);
             bool is_selected = (i == selected_index_);
             if (is_selected) {
-                renderer->draw_rect(item_rect, color(60, 64, 75), color::transparent(), 0);
+                renderer->draw_rounded_rect(item_rect, 4, pal.primary_container, color::transparent(), 0);
             }
-            color text_color = is_selected ? color(46, 204, 113) : color(200, 202, 210);
+            color text_color = is_selected ? pal.primary : pal.on_surface;
             renderer->draw_text(select_items_[i], point(x, y + i * 26 + 3), font_manager::instance().get_default_font(), text_color);
         }
     }
 
     void render_buttons(ui_renderer* renderer, int /*y*/) {
+        auto& pal = theme_manager::get().palette();
         int btn_y = bounds_.y + bounds_.height - 46;
         int total_width = 0;
         for (const auto& btn : buttons_) {
@@ -251,9 +260,11 @@ private:
         for (const auto& btn : buttons_) {
             rect btn_rect(btn_x, btn_y, btn.width, 30);
             button_rects_.push_back(btn_rect);
-            renderer->draw_rect(btn_rect, btn.bg_color, btn.bg_color.lighter(0.2f), 1);
+            color btn_bg = btn.bg_color.a > 0 ? btn.bg_color : pal.primary;
+            color btn_text = btn.text_color.a > 0 ? btn.text_color : pal.on_primary;
+            renderer->draw_rounded_rect(btn_rect, 4, btn_bg, pal.outline, 1);
             int text_x = btn_x + (btn.width - static_cast<int>(btn.text.size() * 9)) / 2;
-            renderer->draw_text(btn.text, point(text_x, btn_y + 6), font_manager::instance().get_default_font(), btn.text_color);
+            renderer->draw_text(btn.text, point(text_x, btn_y + 6), font_manager::instance().get_default_font(), btn_text);
             btn_x += btn.width + 10;
         }
     }

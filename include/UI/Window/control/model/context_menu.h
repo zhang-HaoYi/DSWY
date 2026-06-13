@@ -4,6 +4,7 @@
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
 #include "../../core/font_manager.h"
+#include "../../theme.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -14,7 +15,7 @@ namespace control {
 struct menu_item {
     std::string text;
     std::function<void()> callback;
-    color text_color = color(200, 202, 210);
+    color text_color = color::transparent();  // 运行时取 theme.on_surface
     color icon_color = color::transparent();
     int icon_id = -1;
     int user_param = 0;
@@ -40,24 +41,31 @@ public:
         return control_type::context_menu;
     }
 
+    // 完整配置添加菜单项
     void add_item(const menu_item& item) {
         items_.push_back(item);
         update_size();
+    }
+
+    // 快捷模式：文本+回调+快捷键
+    void add_item(const std::string& text, std::function<void()> callback, const std::string& shortcut = "") {
+        menu_item item;
+        item.text = text;
+        item.callback = std::move(callback);
+        item.shortcut = shortcut;
+        items_.push_back(item);
+        update_size();
+    }
+
+    // 通用添加（快捷模式的别名，向后兼容）
+    void add_action(const std::string& text, std::function<void()> callback, const std::string& shortcut = "") {
+        add_item(text, std::move(callback), shortcut);
     }
 
     void add_separator() {
         menu_item sep;
         sep.is_separator = true;
         items_.push_back(sep);
-        update_size();
-    }
-
-    void add_action(const std::string& text, std::function<void()> callback, const std::string& shortcut = "") {
-        menu_item item;
-        item.text = text;
-        item.callback = callback;
-        item.shortcut = shortcut;
-        items_.push_back(item);
         update_size();
     }
 
@@ -92,8 +100,9 @@ public:
 
         update_position();
 
+        auto& pal = theme_manager::get().palette();
         renderer->set_blend_mode(blend_mode::alpha);
-        renderer->draw_rect(bounds_, color(50, 54, 64, 245), color(80, 84, 95), 1);
+        renderer->draw_rounded_rect(bounds_, 4, pal.surface, pal.outline, 1);
 
         int visible_count = (std::min)(static_cast<int>(items_.size()), max_visible_items_);
         int start_idx = scroll_offset_;
@@ -107,12 +116,12 @@ public:
             if (item.is_separator) {
                 renderer->draw_line(point(bounds_.x + 8, y + item_height_ / 2),
                                    point(bounds_.x + bounds_.width - 8, y + item_height_ / 2),
-                                   color(75, 78, 88), 1);
+                                   pal.outline, 1);
             } else {
                 bool is_hovered = (i == hovered_index_);
 
                 if (is_hovered && item.enabled) {
-                    renderer->draw_rect(item_rect, color(70, 74, 84), color::transparent(), 0);
+                    renderer->draw_rounded_rect(item_rect, 2, pal.surface_variant, color::transparent(), 0);
                 }
 
                 if (item.icon_id >= 0 && item.icon_color != color::transparent()) {
@@ -121,7 +130,7 @@ public:
                 }
 
                 int text_x = item_rect.x + (item.icon_id >= 0 ? 28 : 10);
-                color text_clr = item.enabled ? item.text_color : color(100, 102, 110);
+                color text_clr = item.enabled ? (item.text_color.a > 0 ? item.text_color : pal.on_surface) : pal.on_surface_variant;
                 int text_baseline_y = item_rect.y + item_height_ / 2;
                 auto* fnt = font_manager::instance().get_default_font();
                 if (fnt) {
@@ -131,7 +140,7 @@ public:
 
                 if (!item.shortcut.empty()) {
                     int shortcut_x = bounds_.x + bounds_.width - static_cast<int>(item.shortcut.size() * 9) - 10;
-                    renderer->draw_text(item.shortcut, point(shortcut_x, text_baseline_y), fnt, color(120, 122, 130));
+                    renderer->draw_text(item.shortcut, point(shortcut_x, text_baseline_y), fnt, pal.on_surface_variant);
                 }
             }
 
@@ -308,6 +317,7 @@ private:
     }
 
     void render_scrollbar(ui_renderer* renderer) {
+        auto& pal = theme_manager::get().palette();
         int total_items = static_cast<int>(items_.size());
         int track_h = bounds_.height - 4;
         int thumb_h = (std::max)(16, track_h * max_visible_items_ / total_items);
@@ -315,10 +325,10 @@ private:
         int thumb_y = bounds_.y + 2 + (track_h - thumb_h) * scroll_offset_ / (std::max)(1, max_scroll);
 
         rect track_rect(bounds_.x + bounds_.width - 6, bounds_.y + 2, 4, track_h);
-        renderer->draw_rect(track_rect, color(60, 63, 72), color::transparent(), 0);
+        renderer->draw_rect(track_rect, pal.outline_variant, color::transparent(), 0);
 
         rect thumb_rect(bounds_.x + bounds_.width - 6, thumb_y, 4, thumb_h);
-        renderer->draw_rect(thumb_rect, color(120, 123, 133), color::transparent(), 0);
+        renderer->draw_rect(thumb_rect, pal.outline, color::transparent(), 0);
     }
 };
 

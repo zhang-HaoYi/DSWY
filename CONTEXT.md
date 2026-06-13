@@ -14,10 +14,22 @@
 - **Compatible**：兼容层，支持YOLOv8等模型
 - **UI/Terminal**：终端用户界面模块
 
-## 当前状态 (2026-06-12)
+## 当前状态 (2026-06-13)
 
 ### 最近完成
-1. **终端 UI 重构** ✅
+1. **Window UI 控件 API 审查与重构** ✅
+   - 完成三阶段重构：架构统一 → API 对齐 → 透明度与样式统一
+   - `text_input` 重写继承 `control_base`，`uint32_t`→`color` 体系
+   - `control_base` 新增 `set_font`/`get_font` 虚方法，消除 7 处重复
+   - `panel`/`popup` 新增 `set_text`/`get_text`→`title` 转发
+   - `text_editor` 新增 `get_text()` 方法
+   - `context_menu` 新增 `add_item(text,callback)` 重载
+   - 消除 6 处硬编码 RGB 颜色，改为运行时从主题 `pal` 解析
+   - 修复 `context_menu::render_scrollbar()` 中 `pal` 未声明的预存 bug
+   - `test_theme.cpp` 新增 Group 10（14项 API 一致性测试）
+   - 40/40 测试全部通过
+
+2. **终端 UI 重构** ✅
    - API 简化：移除 25 个免费函数包装器
    - 代码量 -53%（~3700 行 → ~1750 行）
    - Canvas 单缓冲差异渲染 + 全局背景色
@@ -25,23 +37,33 @@
    - 统一原始模式管理，消除 6 处 UTF-8 重复
    - 可视化展示 demo + 8 组逻辑单元测试
 
-2. **RHI计算着色器集成** ✅
+3. **RHI计算着色器集成** ✅
    - 新增 `gpu_dispatch.h`
    - 实现池化、拼接、DFL解码GPU加速
    - 预期性能提升10-50倍
 
-3. **YOLOv8功能完善** ✅
+4. **YOLOv8功能完善** ✅
    - 训练接入真实数据集
    - 推理接口实现
    - GPU后端支持
 
+5. **ai_cli 终端 UI 模式** ✅
+   - 新增 `ui_mode.h`：10 个命令的交互式主菜单 + 参数表单
+   - `main.cpp`：无参数启动自动进入 UI 模式
+   - `interactive_menu.h`：新增 `set_background_color()` API
+   - `terminal_ui.h`：`read_key()` 改用 `_getch()`，修复箭头键可靠性
+   - 方向键 + 数字快捷键导航，Tab 切换表单焦点，q/Esc 退出
+   - OpenCode 主题硬编码配色
+
 ### 进行中
-- 性能测试与优化
+- Window UI 控件检查框/进度条/下拉菜单补全（3 种未实现）
 - GPU反向传播实现
 
 ### 待完成
 - GPU反向传播测试
 - 性能基准测试
+- Window UI 焦点管理 (tab 导航)
+- Window UI 子控件遍历接口
 - 更多终端 UI 控件（进度条动画自动刷新等）
 
 ## 技术架构
@@ -71,6 +93,23 @@ RHI计算着色器调度器 (compute_shader_dispatcher)
 GPU后端 (DX12/OpenGL)
     ↓ 执行
 计算着色器 (GLSL/HLSL)
+```
+
+### Window UI 架构
+```
+窗口适配器 (SDL2/GLFW/DX12)
+    ↓
+核心抽象 (ui_renderer / ui_context / ui_event)
+    ↓
+控件体系 (control_base)
+    ├── button / label / text_display / text_editor
+    ├── panel / split_panel / popup
+    ├── toolbar / status_bar / scroll_list
+    └── context_menu / text_input
+        ↓
+主题系统 (theme_manager + theme_palette)
+    ├── Fluent 主题
+    └── Material 主题
 ```
 
 ### 终端 UI 架构
@@ -111,6 +150,8 @@ control (交互控件)
 - `include/UI/Terminal/control/interactive_menu.h` - 菜单控件
 - `examples/test_terminal_ui.cpp` - 单元测试
 - `examples/demo_terminal_ui.cpp` - 可视化展示
+- `examples/test_theme.cpp` - Window UI 主题与 API 一致性单元测试
+- `examples/test_theme_window.cpp` - Window UI 控件可视化测试
 
 ## 开发环境
 
@@ -184,6 +225,11 @@ control (交互控件)
    - 终端尺寸变化监听
    - POSIX 兼容原始模式
 
+4. **Window UI 控件补全**
+   - 实现 checkbox / progress_bar / dropdown 控件
+   - 焦点管理（tab 导航）
+   - 子控件遍历接口（for_each_child / children()）
+
 ## 相关文档
 
 - [变更日志](./CHANGELOG.md)
@@ -191,3 +237,5 @@ control (交互控件)
 - [AI network模块文档](./include/AI/network/README.md)
 - [RHI模块文档](./include/rhi/README.md)
 - [Audio模块文档](./include/audio/README.md)
+- [Window UI模块文档](./include/UI/Window/README.md)
+- [Terminal UI模块文档](./include/UI/Terminal/README.md)

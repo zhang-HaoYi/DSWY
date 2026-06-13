@@ -2,10 +2,30 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.1.0
-**更新日期**: 2026-06-12
+**最新版本**: 1.2.0
+**更新日期**: 2026-06-13
 
 ---
+
+## [2026-06-13] - Window UI 控件 API 审查与重构
+
+### 重构
+- **text_input.h**: 重写继承 `control_base`，`uint32_t`→`color` 体系，事件系统对齐
+- **base.h**: 新增 `virtual set_font()/get_font()`，消除 7 处重复实现
+- **panel.h/popup.h**: 新增 `set_text()/get_text()`→`set_title()` 转发，对齐 control_base 接口
+- **text_editor.h**: 新增 `get_text()` 方法（全文拼接 + `cached_text_` 缓存）
+- **context_menu.h**: 新增 `add_item(text,callback)` 重载，`add_action` 委派
+- **toolbar.h**: `toolbar_item`/`status_section` 消除 4 处硬编码 RGB → 渲染时从 `pal` 解析
+- **panel.h**: `split_panel` 消除 3 处硬编码 RGB → `pal.surface/outline/primary`
+- **popup.h**: `popup_button` 消除 2 处硬编码 RGB → `pal.primary/on_primary` 主题解析
+- **context_menu.h**: 修复 `render_scrollbar()` 中 `pal` 未声明的预存 bug
+
+### 测试
+- **test_theme.cpp**: 新增 Group 10（14 项 API 一致性测试）
+  - text_input: 继承关系 / set_text/get_text / 虚函数分发 / placeholder / max_length / clear / 类型
+  - panel/popup: set_text 转发验证
+  - text_editor: get_text 往返验证
+  - context_menu: add_item 重载验证
 
 ## [2026-06-12] - 终端 UI 重构
 

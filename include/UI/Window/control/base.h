@@ -107,6 +107,10 @@ public:
         border_color_ = border;
     }
 
+    // ===== 字体管理（基类空实现，子类可重写）=====
+    virtual void set_font(ui_font* /*font*/) {}
+    virtual ui_font* get_font() const { return nullptr; }
+
 protected:
     std::string text_;
     std::string name_;
