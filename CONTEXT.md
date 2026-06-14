@@ -64,7 +64,7 @@
    - 8 组单元测试覆盖算法正确性、鲁棒性、CRUD、持久化、素材库、多线程
 
 ### 进行中
-- Window UI 控件检查框/进度条/下拉菜单补全（3 种未实现）
+- Window UI 控件测试覆盖补全（checkbox/progress_bar/dropdown 已实现，待添加单元测试）
 - GPU反向传播实现
 
 ### 待完成
@@ -241,10 +241,11 @@ control (交互控件)
    - 终端尺寸变化监听
    - POSIX 兼容原始模式
 
-4. **Window UI 控件补全**
-   - 实现 checkbox / progress_bar / dropdown 控件
+4. **Window UI 测试覆盖**
+   - checkbox / progress_bar / dropdown 单元测试
    - 焦点管理（tab 导航）
    - 子控件遍历接口（for_each_child / children()）
+   - 工厂注册完整性验证（text_input/text_display/text_editor/i18n_label/i18n_button 已注册）
 
 ## 相关文档
 

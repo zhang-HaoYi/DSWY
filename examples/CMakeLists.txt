@@ -227,6 +227,17 @@ target_link_libraries(ai_cli PRIVATE
 add_executable(test_theme test_theme.cpp)
 target_link_libraries(test_theme PRIVATE mylib_message)
 
+# Window UI Controls Unit Test（纯逻辑，无需 SDL2）
+# 测试 checkbox、progress_bar、dropdown、slider、scroll_list、layout 等控件
+find_package(nlohmann_json QUIET)
+if(nlohmann_json_FOUND)
+    add_executable(test_controls test_controls.cpp)
+    target_link_libraries(test_controls PRIVATE mylib_message nlohmann_json::nlohmann_json)
+else()
+    add_executable(test_controls test_controls.cpp)
+    target_link_libraries(test_controls PRIVATE mylib_message)
+endif()
+
 # Window UI Theme Demo（依赖 SDL2 后端）
 if(SDL2_FOUND OR TARGET SDL2::SDL2)
     add_executable(test_theme_window test_theme_window.cpp)

@@ -92,11 +92,16 @@ namespace ui {
         list_view,
         dropdown,
         text_display,    // 文本显示控件（打字机效果）
+        text_editor,     // 文本编辑器控件
+        scroll_list,     // 滚动列表控件
+        popup,           // 弹出控件
         popup_menu,      // 弹出菜单/弹窗
         toolbar,         // 工具栏
         context_menu,    // 右键菜单
         split_panel,     // 分割面板
         status_bar,      // 状态栏
+        i18n_label,      // 国际化标签
+        i18n_button,     // 国际化按钮
         custom
     };
 

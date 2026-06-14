@@ -1,0 +1,348 @@
+#pragma once
+
+// 下拉菜单控件（ComboBox 风格）
+// 点击显示下拉列表，选择后更新显示值
+// 依赖 popup.h 实现下拉面板
+
+#include "../base.h"
+#include "layout.h"
+#include "popup.h"
+#include "../../utils/color.h"
+#include "../../core/font_manager.h"
+#include "../../core/style.h"
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace ui {
+namespace control {
+
+// 下拉菜单样式结构体
+struct dropdown_style : public style {
+    color arrow_color = color::transparent();     // 默认取 theme.palette.on_surface
+    color hover_item_bg = color::transparent();   // 默认取 theme.palette.surface_variant
+    color selected_item_bg = color::transparent();// 默认取 theme.palette.primary_container
+    color selected_text_color = color::transparent();// 默认取 theme.palette.on_primary_container
+    color popup_bg = color::transparent();        // 默认取 theme.palette.surface
+    color popup_border = color::transparent();    // 默认取 theme.palette.outline
+    int item_height = 28;
+    int popup_max_height = 200;
+    int arrow_size = 12;
+    int padding_left = 8;
+
+    void apply_dropdown_theme() {
+        auto& pal = theme_manager::get().palette();
+        if (arrow_color.a == 0)      arrow_color = pal.on_surface;
+        if (hover_item_bg.a == 0)    hover_item_bg = pal.surface_variant;
+        if (selected_item_bg.a == 0) selected_item_bg = pal.primary_container;
+        if (selected_text_color.a == 0) selected_text_color = pal.on_primary_container;
+        if (popup_bg.a == 0)         popup_bg = pal.surface;
+        if (popup_border.a == 0)     popup_border = pal.outline;
+        if (text_color.a == 0)       text_color = pal.on_surface;
+        if (bg_color.a == 0)         bg_color = pal.surface;  // 使用 bg_color（继承自 style）
+        if (border_color.a == 0)     border_color = pal.outline;
+        border_radius = theme_manager::get().metrics().border_radius_sm;
+    }
+};
+
+class dropdown : public control_base {
+public:
+    static constexpr control_type get_static_type() {
+        return control_type::dropdown;
+    }
+
+    static control_base* create() { return new dropdown(); }
+
+    dropdown() = default;
+
+    ~dropdown() override {
+        // popup_ 由场景管理，不在此释放
+    }
+
+    control_type get_type() const override {
+        return control_type::dropdown;
+    }
+
+    // ===== 文本属性（显示文本） =====
+    void set_text(const std::string& text) override {
+        // 直接设置显示文本（不改变 items）
+        display_text_ = text;
+    }
+
+    const std::string& get_text() const override {
+        return display_text_;
+    }
+
+    // ===== 项目管理 =====
+    void add_item(const std::string& text) {
+        items_.push_back({text, false});
+    }
+
+    void add_separator() {
+        items_.push_back({"", true});
+    }
+
+    void clear_items() {
+        items_.clear();
+        selected_index_ = -1;
+        display_text_ = "";
+    }
+
+    size_t item_count() const { return items_.size(); }
+
+    const std::string& item_at(size_t idx) const {
+        static std::string empty;
+        if (idx >= items_.size()) return empty;
+        return items_[idx].text;
+    }
+
+    // ===== 选中项管理 =====
+    void set_selected_index(int idx) {
+        if (idx < -1 || idx >= static_cast<int>(items_.size())) return;
+        selected_index_ = idx;
+        if (idx >= 0 && !items_[idx].is_separator) {
+            display_text_ = items_[idx].text;
+        }
+        if (on_select_handler_) on_select_handler_(idx);
+    }
+
+    int selected_index() const { return selected_index_; }
+    const std::string& selected_text() const {
+        static std::string empty;
+        if (selected_index_ < 0 || selected_index_ >= static_cast<int>(items_.size())) return empty;
+        return items_[selected_index_].text;
+    }
+
+    void set_selected_text(const std::string& text) {
+        for (size_t i = 0; i < items_.size(); ++i) {
+            if (!items_[i].is_separator && items_[i].text == text) {
+                set_selected_index(static_cast<int>(i));
+                return;
+            }
+        }
+    }
+
+    // ===== 下拉展开/收起 =====
+    bool is_open() const { return is_open_; }
+
+    void open_popup() {
+        if (is_open_ || items_.empty()) return;  // 移除 parent_scene_ 检查（可选依赖）
+        is_open_ = true;
+
+        // 计算弹出列表位置
+        int popup_h = std::min(static_cast<int>(items_.size()) * style_.item_height, style_.popup_max_height);
+        int popup_w = bounds_.width;
+        int popup_x = bounds_.x;
+        int popup_y = bounds_.y + bounds_.height;
+
+        // 创建临时 popup 来显示列表
+        popup_rect_ = rect(popup_x, popup_y, popup_w, popup_h);
+
+        // 通知场景打开下拉
+        if (on_open_handler_) on_open_handler_(&popup_rect_, this);
+    }
+
+    void close_popup() {
+        if (!is_open_) return;
+        is_open_ = false;
+        hovered_index_ = -1;
+        if (on_close_handler_) on_close_handler_(this);
+    }
+
+    void toggle_popup() {
+        if (is_open_) close_popup();
+        else open_popup();
+    }
+
+    // ===== 回调 =====
+    using select_handler = std::function<void(int index)>;
+    using popup_handler = std::function<void(const rect* popup_rect, void* owner)>;
+
+    void on_select(select_handler handler) { on_select_handler_ = handler; }
+    void on_open(popup_handler handler) { on_open_handler_ = handler; }
+    void on_close(std::function<void(void* owner)> handler) { on_close_handler_ = handler; }
+
+    // 处理下拉列表中的点击（由外部场景协调）
+    bool handle_popup_click(int mx, int my) {
+        if (!is_open_) return false;
+        if (!popup_rect_.contains(mx, my)) {
+            close_popup();
+            return false;
+        }
+        int rel_y = my - popup_rect_.y;
+        int idx = rel_y / style_.item_height;
+        if (idx >= 0 && idx < static_cast<int>(items_.size()) && !items_[idx].is_separator) {
+            set_selected_index(idx);
+            close_popup();
+            return true;
+        }
+        return false;
+    }
+
+    // 处理下拉列表中的 hover
+    void handle_popup_hover(int mx, int my) {
+        if (!is_open_) return;
+        if (!popup_rect_.contains(mx, my)) {
+            hovered_index_ = -1;
+            return;
+        }
+        int rel_y = my - popup_rect_.y;
+        int idx = rel_y / style_.item_height;
+        if (idx >= 0 && idx < static_cast<int>(items_.size())) {
+            hovered_index_ = idx;
+        }
+    }
+
+    // ===== 样式设置 =====
+    void set_style(const dropdown_style& s) { style_ = s; }
+    const dropdown_style& get_style() const { return style_; }
+    dropdown_style& get_style() { return style_; }
+
+    void set_font_size(int size) { style_.font_size = size; }
+    int get_font_size() const { return style_.font_size; }
+
+    // ===== 事件处理 =====
+    bool on_mouse_down(ui_event& e) override {
+        if (!enabled_ || !visible_) return false;
+        auto* m = e.mouse();
+        if (!m) return false;
+
+        // 检查是否点击了下拉列表项目
+        if (is_open_ && popup_rect_.contains(m->x, m->y)) {
+            return handle_popup_click(m->x, m->y);
+        }
+
+        if (!hit_test(m->x, m->y)) {
+            if (is_open_) close_popup();
+            return false;
+        }
+
+        state_ = control_state::pressed;
+        toggle_popup();
+        return true;
+    }
+
+    bool on_mouse_move(ui_event& e) override {
+        if (!enabled_ || !visible_) return false;
+        auto* m = e.mouse();
+        if (!m) return false;
+
+        if (is_open_) {
+            handle_popup_hover(m->x, m->y);
+            return true;
+        }
+        return false;
+    }
+
+    bool on_mouse_enter() override {
+        if (!enabled_ || !visible_) return false;
+        if (state_ != control_state::pressed) state_ = control_state::hovered;
+        return true;
+    }
+
+    bool on_mouse_leave() override {
+        if (!enabled_ || !visible_) return false;
+        if (!is_open_ && state_ != control_state::pressed) state_ = control_state::normal;
+        return true;
+    }
+
+    // ===== 渲染 =====
+    void render(ui_renderer* renderer) override {
+        if (!visible_ || !renderer) return;
+
+        style_.apply_dropdown_theme();
+
+        // 绘制主按钮区域（使用 bg_color 继承自 style）
+        renderer->draw_rounded_rect(bounds_, style_.border_radius, style_.bg_color,
+                                    style_.border_color, is_open_ ? 2 : 1);
+
+        // 绘制选中/显示文本
+        if (!display_text_.empty()) {
+            int text_x = bounds_.x + style_.padding_left;
+            int text_y = bounds_.y + (bounds_.height - style_.font_size) / 2;
+            point text_pos(text_x, text_y);
+            renderer->draw_text(display_text_, text_pos, style_.get_effective_font(), style_.text_color);
+        }
+
+        // 绘制下拉箭头
+        int arrow_x = bounds_.x + bounds_.width - style_.arrow_size - 6;
+        int arrow_y = bounds_.y + (bounds_.height - style_.arrow_size) / 2;
+
+        // 绘制三角形箭头
+        point a1(arrow_x, arrow_y);
+        point a2(arrow_x + style_.arrow_size, arrow_y);
+        point a3(arrow_x + style_.arrow_size / 2, arrow_y + style_.arrow_size - 2);
+        renderer->draw_line(a1, a2, style_.arrow_color, 1);
+        renderer->draw_line(a2, a3, style_.arrow_color, 1);
+        renderer->draw_line(a3, a1, style_.arrow_color, 1);
+
+        // 绘制下拉列表框
+        if (is_open_) {
+            render_popup_list(renderer);
+        }
+    }
+
+protected:
+    void render_popup_list(ui_renderer* renderer) {
+        // 绘制下拉面板背景
+        renderer->draw_rounded_rect(popup_rect_, style_.border_radius, style_.popup_bg, style_.popup_border, 1);
+
+        // 绘制阴影效果
+        renderer->draw_shadow(popup_rect_, 4);
+
+        // 绘制每个项目
+        for (size_t i = 0; i < items_.size(); ++i) {
+            rect item_rect(
+                popup_rect_.x,
+                popup_rect_.y + static_cast<int>(i) * style_.item_height,
+                popup_rect_.width,
+                style_.item_height
+            );
+
+            if (items_[i].is_separator) {
+                // 分割线
+                int line_y = item_rect.y + item_rect.height / 2;
+                renderer->draw_line(
+                    point(item_rect.x + 4, line_y),
+                    point(item_rect.x + item_rect.width - 4, line_y),
+                    style_.popup_border, 1);
+                continue;
+            }
+
+            bool is_hovered = (static_cast<int>(i) == hovered_index_);
+            bool is_selected = (static_cast<int>(i) == selected_index_);
+
+            if (is_hovered) {
+                renderer->draw_rect(item_rect, style_.hover_item_bg, color::transparent(), 0);
+            } else if (is_selected) {
+                renderer->draw_rect(item_rect, style_.selected_item_bg, color::transparent(), 0);
+            }
+
+            color item_text_color = is_selected ? style_.selected_text_color : style_.text_color;
+
+            int text_x = item_rect.x + style_.padding_left;
+            int text_y = item_rect.y + (style_.item_height - style_.font_size) / 2;
+            renderer->draw_text(items_[i].text, point(text_x, text_y), style_.get_effective_font(), item_text_color);
+        }
+    }
+
+    struct dropdown_item {
+        std::string text;
+        bool is_separator = false;
+    };
+
+    std::vector<dropdown_item> items_;
+    std::string display_text_;
+    int selected_index_ = -1;
+    int hovered_index_ = -1;
+    bool is_open_ = false;
+    rect popup_rect_;
+    dropdown_style style_;
+
+    select_handler on_select_handler_;
+    popup_handler on_open_handler_;
+    std::function<void(void* owner)> on_close_handler_;
+};
+
+} // namespace control
+} // namespace ui

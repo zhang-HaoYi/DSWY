@@ -12,11 +12,21 @@
 #include "control/model.h"
 #include "control/model/button.h"
 #include "control/model/label.h"
+#include "control/model/i18n_label.h"
 #include "control/model/panel.h"
 #include "control/model/popup.h"
 #include "control/model/toolbar.h"
 #include "control/model/scroll_list.h"
 #include "control/model/context_menu.h"
+#include "control/model/checkbox.h"
+#include "control/model/progress_bar.h"
+#include "control/model/slider.h"
+#include "control/model/image.h"
+#include "control/model/dropdown.h"
+#include "control/model/container.h"
+#include "control/model/text_display.h"
+#include "control/model/text_editor.h"
+#include "control/text_input.h"
 #include "core/ui_event.h"
 #include "core/ui_renderer.h"
 #include "../../message/print.hpp"
@@ -38,6 +48,18 @@ namespace control {
         reg.register_factory(status_bar::get_static_type(), new factory_impl<status_bar>());
         reg.register_factory(scroll_list::get_static_type(), new factory_impl<scroll_list>());
         reg.register_factory(context_menu::get_static_type(), new factory_impl<context_menu>());
+        reg.register_factory(checkbox::get_static_type(), new factory_impl<checkbox>());
+        reg.register_factory(progress_bar::get_static_type(), new factory_impl<progress_bar>());
+        reg.register_factory(slider::get_static_type(), new factory_impl<slider>());
+        reg.register_factory(image::get_static_type(), new factory_impl<image>());
+        reg.register_factory(dropdown::get_static_type(), new factory_impl<dropdown>());
+        reg.register_factory(container::get_static_type(), new factory_impl<container>());
+        // 新增注册：text_input、text_display、text_editor、i18n_label、i18n_button
+        reg.register_factory(text_input::get_static_type(), new factory_impl<text_input>());
+        reg.register_factory(text_display::get_static_type(), new factory_impl<text_display>());
+        reg.register_factory(text_editor::get_static_type(), new factory_impl<text_editor>());
+        reg.register_factory(i18n_label::get_static_type(), new factory_impl<i18n_label>());
+        reg.register_factory(i18n_button::get_static_type(), new factory_impl<i18n_button>());
     }
 }
 }

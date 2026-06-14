@@ -212,8 +212,6 @@ private:
     std::string m_full_text;
     std::string m_displayed_text;
     text_style m_style;
-};
-
     float m_speed = 30.0f;
     float m_elapsed = 0.0f;
     size_t m_current_char = 0;

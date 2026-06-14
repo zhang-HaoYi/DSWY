@@ -9,8 +9,12 @@ namespace control {
 class i18n_label : public label {
 public:
     static constexpr control_type get_static_type() {
-        return control_type::label;
+        return control_type::i18n_label;
     }
+
+    static control_base* create() { return new i18n_label(); }
+
+    control_type get_type() const override { return control_type::i18n_label; }
 
     i18n_label() = default;
 
@@ -43,6 +47,16 @@ private:
 
 class i18n_button : public button {
 public:
+    static constexpr control_type get_static_type() {
+        return control_type::i18n_button;
+    }
+
+    static control_base* create() { return new i18n_button(); }
+
+    control_type get_type() const override { return control_type::i18n_button; }
+
+    i18n_button() = default;
+
     void set_source_text(const std::string& chinese_text) {
         source_text_ = chinese_text;
         update_translated_text();

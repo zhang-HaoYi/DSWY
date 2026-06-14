@@ -259,6 +259,7 @@ public:
     // ===== 控件类型 =====
     control_type get_type() const override { return control_type::text_input; }
     static constexpr control_type get_static_type() { return control_type::text_input; }
+    static control_base* create() { return new text_input(); }
 
 private:
     text_input_style style_;

@@ -1,10 +1,11 @@
-
 #pragma once
 
 // SDL2 库初始化
 // 负责整个 SDL2 库的生命周期管理（SDL_Init 和 SDL_Quit）
 
+#ifndef SDL_MAIN_HANDLED
 #define SDL_MAIN_HANDLED
+#endif
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>

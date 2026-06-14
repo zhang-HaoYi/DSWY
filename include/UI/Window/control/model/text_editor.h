@@ -242,7 +242,7 @@ inline color get_token_color(token_type type, const editor_theme& theme) {
 class text_editor : public control_base {
 public:
     static constexpr control_type get_static_type() {
-        return control_type::custom;
+        return control_type::text_editor;
     }
 
     static control_base* create() { return new text_editor(); }
@@ -254,7 +254,7 @@ public:
         theme_.sync_from_theme();
     }
 
-    control_type get_type() const override { return control_type::custom; }
+    control_type get_type() const override { return control_type::text_editor; }
 
     // ===== 文本操作 =====
     void set_text(const std::string& text) {
