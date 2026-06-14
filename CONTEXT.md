@@ -63,15 +63,43 @@
    - `cv_frame.h` 升级为静态库（INTERFACE → STATIC），链接 mylib_thread / nlohmann_json
    - 8 组单元测试覆盖算法正确性、鲁棒性、CRUD、持久化、素材库、多线程
 
+7. **Window UI 阶段1-3修复与功能补全** ✅ (commit ca5c332)
+   - **阶段1关键修复**：
+     - `text_input` 添加 `create()`/`get_static_type()`，注册到工厂
+     - 5 个控件注册工厂（text_display/text_editor/text_input/i18n_label/i18n_button）
+     - `font_manager.h` UAF 风险修复：`register_font()` 改为不接管所有权
+     - 新增 6 控件接口修复（checkbox/container/dropdown/image/progress_bar/slider）
+     - `SDL_MAIN_HANDLED` 安全定义（`#ifndef` 检查）
+     - `text_display.h` 语法修复（成员变量移入类内部）
+   - **阶段2测试覆盖**：
+     - 新增 `test_controls.cpp`（52 个单元测试）
+     - 8 组测试：Checkbox/Progress Bar/Dropdown/Slider/Scroll List/Layout/Text Display/Factory Registration
+     - 52/52 全部通过
+   - **阶段3功能补全**：
+     - `progress_bar` 不确定模式动画：`update(float dt)`、条纹循环移动、尾迹渐变
+     - `dropdown` 键盘导航：↑↓箭头/Enter/Esc/Home/End、跳过分隔符、自动上/下展开
+     - `text_display` 自动换行：`set_word_wrap()`、中/英文字符宽度区分、多行渲染
+
 ### 进行中
-- Window UI 控件测试覆盖补全（checkbox/progress_bar/dropdown 已实现，待添加单元测试）
+- Window UI 基础设施改进（统一测试运行器、焦点管理、子控件遍历）
 - GPU反向传播实现
 
 ### 待完成
 - GPU反向传播测试
 - 性能基准测试
-- Window UI 焦点管理 (tab 导航)
-- Window UI 子控件遍历接口
+- **Window UI 剩余问题**：
+  - RHI 文本渲染缩放失真 + 临时方案 FIXME
+  - RHI Phase 4d 命令抽象
+  - RHI 文本对齐/自动换行
+  - text_editor 6 功能缺失（查找替换、自动缩进、括号匹配、多光标、代码片段、代码小地图）
+  - 光标行标记可能不准确
+  - 主题动画代码被 HACK 禁用
+- **Window UI 基础设施**：
+  - 统一测试运行器（ctest 聚合）
+  - 焦点管理（TAB 导航）
+  - 子控件遍历接口 `for_each_child`/`children()`
+  - clipboard 移除 `system()` 调用
+  - Mock 渲染器测试架构
 - 更多终端 UI 控件（进度条动画自动刷新等）
 
 ## 技术架构
@@ -225,27 +253,47 @@ control (交互控件)
 
 ## 下一步计划
 
-1. **性能测试**
+1. **Window UI 阶段1b — 修复剩余关键问题**
+   - RHI 文本批处理缩放失真 FIXME
+   - 文本大小处理临时方案 FIXME
+   - 光标行标记可能不准确
+   - 主题动画代码被 HACK 禁用
+   - CONTEXT.md 同步最新状态 ✅
+
+2. **Window UI 阶段2b — 补全功能**
+   - RHI Phase 4d 命令抽象
+   - RHI 文本对齐/自动换行
+   - text_editor 6 功能（优先级：查找替换 > 自动缩进 > 括号匹配 > 多光标 > 代码片段 > 代码小地图）
+
+3. **Window UI 阶段3 — 基础设施改进**
+   - 统一测试运行器（ctest 聚合多个 exe）
+   - 焦点管理（TAB 导航）
+   - 子控件遍历接口 `for_each_child`/`children()`
+   - clipboard 移除 `system()`（使用 Win32 API / xclip 等）
+   - rhi_ui_renderer `fprintf` → 可选日志宏
+   - Mock 渲染器（无窗口控件单元测试）
+
+4. **Window UI 阶段4 — 长期优化**
+   - popup 多实例支持
+   - split_panel 独立实现
+   - DX12 窗口适配器完善
+   - SDF 圆角矩形着色器
+
+5. **性能测试**
    - 编写GPU加速性能基准测试
    - 对比CPU和GPU实现性能
    - 优化热点代码
 
-2. **功能完善**
+6. **功能完善**
    - 实现GPU反向传播
    - 完善测试覆盖
    - 优化内存管理
 
-3. **终端 UI 完善**
+7. **终端 UI 完善**
    - 进度条动画自动刷新（spinner 组件）
    - 列表/树形视图控件
    - 终端尺寸变化监听
    - POSIX 兼容原始模式
-
-4. **Window UI 测试覆盖**
-   - checkbox / progress_bar / dropdown 单元测试
-   - 焦点管理（tab 导航）
-   - 子控件遍历接口（for_each_child / children()）
-   - 工厂注册完整性验证（text_input/text_display/text_editor/i18n_label/i18n_button 已注册）
 
 ## 相关文档
 
