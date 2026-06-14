@@ -2,6 +2,7 @@
 
 // 进度条控件
 // 支持确定/不确定模式，主题化颜色，可选百分比文字显示
+// 不确定模式：条纹动画循环移动
 
 #include "../base.h"
 #include "layout.h"
@@ -9,6 +10,7 @@
 #include "../../core/font_manager.h"
 #include "../../core/style.h"
 #include <string>
+#include <cmath>
 
 namespace ui {
 namespace control {
@@ -22,6 +24,7 @@ struct progress_bar_style : public style {
     int track_height = 8;      // 进度条高度（非确定模式时用）
     bool show_text = false;    // 是否显示百分比文字
     int text_size = 12;        // 百分比文字大小
+    float indeterminate_speed = 200.0f;  // 不确定模式动画速度（像素/秒）
 
     // 应用主题默认值
     void apply_progress_bar_theme() {
@@ -77,6 +80,20 @@ public:
     void set_indeterminate(bool ind) { indeterminate_ = ind; }
     bool is_indeterminate() const { return indeterminate_; }
 
+    // 更新动画（每帧调用，传入 deltaTime 秒）
+    void update(float delta_time) {
+        if (!indeterminate_) return;
+        // 动画时间累加，循环周期为轨道宽度
+        animation_time_ += delta_time * style_.indeterminate_speed;
+        // 循环：当超过轨道宽度时重置
+        if (bounds_.width > 0) {
+            float cycle = static_cast<float>(bounds_.width);
+            while (animation_time_ > cycle) {
+                animation_time_ -= cycle;
+            }
+        }
+    }
+
     // ===== 文字显示 =====
     void set_show_text(bool show) { style_.show_text = show; }
     bool show_text() const { return style_.show_text; }
@@ -121,35 +138,50 @@ public:
                 renderer->draw_rounded_rect(fill_rect, style_.border_radius, style_.fill_color, color::transparent(), 0);
             }
         } else {
-            // 不确定模式：绘制简约的条纹动画（静态位置）
-            rect fill_rect = track_rect;
-            fill_rect.width = track_rect.width / 3;
-            fill_rect.x = track_rect.x + track_rect.width / 4;
-            renderer->draw_rounded_rect(fill_rect, style_.border_radius, style_.fill_color, color::transparent(), 0);
+            // 不确定模式：绘制移动的条纹动画
+            render_indeterminate(renderer, track_rect);
         }
 
         // 绘制百分比文字
-        if (style_.show_text) {
+        if (style_.show_text && !indeterminate_) {
             int pct = static_cast<int>(progress() * 100.0f + 0.5f);
-            if (indeterminate_) {
-                // 不确定模式显示 "--%"
-            } else {
-                std::string pct_text = std::to_string(pct) + "%";
-                int text_y = track_rect.y + track_rect.height + 2;
-                int text_x = bounds_.x + (bounds_.width - static_cast<int>(pct_text.length() * style_.text_size * 0.6f)) / 2;
-                point text_pos(text_x, text_y);
-                renderer->draw_text(pct_text, text_pos, style_.get_effective_font(), style_.text_color);
-            }
+            std::string pct_text = std::to_string(pct) + "%";
+            int text_y = track_rect.y + track_rect.height + 2;
+            int text_x = bounds_.x + (bounds_.width - static_cast<int>(pct_text.length() * style_.text_size * 0.6f)) / 2;
+            point text_pos(text_x, text_y);
+            renderer->draw_text(pct_text, text_pos, style_.get_effective_font(), style_.text_color);
         }
     }
 
-    // ===== 事件（进度条一般无交互，略过） =====
-
 protected:
+    // 绘制不确定模式动画条纹
+    void render_indeterminate(ui_renderer* renderer, const rect& track_rect) {
+        // 条纹宽度为轨道的 1/3
+        int stripe_width = track_rect.width / 3;
+        if (stripe_width < 10) stripe_width = 10;
+
+        // 计算条纹当前位置（从左到右移动）
+        int stripe_x = track_rect.x + static_cast<int>(animation_time_);
+
+        // 绘制主条纹
+        rect stripe_rect(stripe_x, track_rect.y, stripe_width, track_rect.height);
+        renderer->draw_rounded_rect(stripe_rect, style_.border_radius, style_.fill_color, color::transparent(), 0);
+
+        // 绘制尾部渐变效果（可选：绘制较淡的条纹）
+        int tail_width = stripe_width / 2;
+        if (tail_width > 5 && stripe_x > track_rect.x + tail_width) {
+            rect tail_rect(stripe_x - tail_width, track_rect.y, tail_width, track_rect.height);
+            color tail_color = style_.fill_color;
+            tail_color.a = static_cast<uint8_t>(tail_color.a * 0.5f);  // 半透明
+            renderer->draw_rounded_rect(tail_rect, style_.border_radius, tail_color, color::transparent(), 0);
+        }
+    }
+
     int min_ = 0;
     int max_ = 100;
     int value_ = 0;
     bool indeterminate_ = false;
+    float animation_time_ = 0.0f;  // 不确定模式动画时间
     progress_bar_style style_;
 };
 

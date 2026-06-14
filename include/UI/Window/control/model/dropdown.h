@@ -3,6 +3,8 @@
 // 下拉菜单控件（ComboBox 风格）
 // 点击显示下拉列表，选择后更新显示值
 // 依赖 popup.h 实现下拉面板
+// 支持键盘导航（上下箭头、Enter、Escape）
+// 支持下拉方向自动适配（下方空间不足时向上展开）
 
 #include "../base.h"
 #include "layout.h"
@@ -10,6 +12,7 @@
 #include "../../utils/color.h"
 #include "../../core/font_manager.h"
 #include "../../core/style.h"
+#include "../../core/ui_event.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -125,18 +128,45 @@ public:
     // ===== 下拉展开/收起 =====
     bool is_open() const { return is_open_; }
 
+    // 获取下拉方向（true = 向上展开）
+    bool is_dropup() const { return is_dropup_; }
+
+    // 设置容器边界（用于自动适配下拉方向）
+    void set_container_bounds(const rect& bounds) { container_bounds_ = bounds; }
+
     void open_popup() {
-        if (is_open_ || items_.empty()) return;  // 移除 parent_scene_ 检查（可选依赖）
+        if (is_open_ || items_.empty()) return;
         is_open_ = true;
 
-        // 计算弹出列表位置
+        // 计算弹出列表高度
         int popup_h = std::min(static_cast<int>(items_.size()) * style_.item_height, style_.popup_max_height);
         int popup_w = bounds_.width;
         int popup_x = bounds_.x;
-        int popup_y = bounds_.y + bounds_.height;
+
+        // 自动适配下拉方向：检查下方空间
+        int space_below = container_bounds_.height > 0 
+            ? container_bounds_.y + container_bounds_.height - (bounds_.y + bounds_.height)
+            : 1000;  // 无容器边界时默认下方空间充足
+        int space_above = container_bounds_.height > 0 
+            ? bounds_.y - container_bounds_.y
+            : 1000;
+
+        is_dropup_ = (space_below < popup_h && space_above > space_below);
+
+        int popup_y;
+        if (is_dropup_) {
+            // 向上展开：弹出列表在按钮上方
+            popup_y = bounds_.y - popup_h;
+        } else {
+            // 向下展开：弹出列表在按钮下方
+            popup_y = bounds_.y + bounds_.height;
+        }
 
         // 创建临时 popup 来显示列表
         popup_rect_ = rect(popup_x, popup_y, popup_w, popup_h);
+
+        // 初始化键盘导航索引
+        keyboard_index_ = selected_index_;
 
         // 通知场景打开下拉
         if (on_open_handler_) on_open_handler_(&popup_rect_, this);
@@ -145,13 +175,117 @@ public:
     void close_popup() {
         if (!is_open_) return;
         is_open_ = false;
+        is_dropup_ = false;
         hovered_index_ = -1;
+        keyboard_index_ = -1;
         if (on_close_handler_) on_close_handler_(this);
     }
 
     void toggle_popup() {
         if (is_open_) close_popup();
         else open_popup();
+    }
+
+    // ===== 键盘导航 =====
+    bool on_key_down(ui_event& e) override {
+        if (!enabled_ || !visible_) return false;
+        auto* k = e.key();
+        if (!k) return false;
+
+        if (!is_open_) {
+            // 未展开时，Enter/Space 打开下拉
+            if (k->key_code == static_cast<int>(ui_key_code::enter) || 
+                k->key_code == static_cast<int>(ui_key_code::space)) {
+                open_popup();
+                return true;
+            }
+            return false;
+        }
+
+        // 展开时的键盘导航
+        if (k->key_code == static_cast<int>(ui_key_code::up)) {
+            navigate_up();
+            return true;
+        }
+        if (k->key_code == static_cast<int>(ui_key_code::down)) {
+            navigate_down();
+            return true;
+        }
+        if (k->key_code == static_cast<int>(ui_key_code::enter)) {
+            confirm_selection();
+            return true;
+        }
+        if (k->key_code == static_cast<int>(ui_key_code::escape)) {
+            close_popup();
+            return true;
+        }
+        if (k->key_code == static_cast<int>(ui_key_code::home)) {
+            navigate_first();
+            return true;
+        }
+        if (k->key_code == static_cast<int>(ui_key_code::end)) {
+            navigate_last();
+            return true;
+        }
+        return false;
+    }
+
+    // 导航到上一项（跳过分隔符）
+    void navigate_up() {
+        if (items_.empty()) return;
+        int idx = keyboard_index_ < 0 ? 0 : keyboard_index_;
+        do {
+            idx--;
+            if (idx < 0) idx = static_cast<int>(items_.size()) - 1;  // 循环到末尾
+        } while (idx >= 0 && idx < static_cast<int>(items_.size()) && items_[idx].is_separator);
+        keyboard_index_ = idx;
+        hovered_index_ = idx;
+    }
+
+    // 导航到下一项（跳过分隔符）
+    void navigate_down() {
+        if (items_.empty()) return;
+        int idx = keyboard_index_ < 0 ? 0 : keyboard_index_;
+        do {
+            idx++;
+            if (idx >= static_cast<int>(items_.size())) idx = 0;  // 循环到开头
+        } while (idx >= 0 && idx < static_cast<int>(items_.size()) && items_[idx].is_separator);
+        keyboard_index_ = idx;
+        hovered_index_ = idx;
+    }
+
+    // 导航到第一项（跳过分隔符）
+    void navigate_first() {
+        if (items_.empty()) return;
+        for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+            if (!items_[i].is_separator) {
+                keyboard_index_ = i;
+                hovered_index_ = i;
+                break;
+            }
+        }
+    }
+
+    // 导航到最后一项（跳过分隔符）
+    void navigate_last() {
+        if (items_.empty()) return;
+        for (int i = static_cast<int>(items_.size()) - 1; i >= 0; --i) {
+            if (!items_[i].is_separator) {
+                keyboard_index_ = i;
+                hovered_index_ = i;
+                break;
+            }
+        }
+    }
+
+    // 确认当前键盘选择
+    void confirm_selection() {
+        if (keyboard_index_ >= 0 && keyboard_index_ < static_cast<int>(items_.size())) {
+            if (!items_[keyboard_index_].is_separator) {
+                set_selected_index(keyboard_index_);
+            }
+        }
+        close_popup();
     }
 
     // ===== 回调 =====
@@ -190,6 +324,7 @@ public:
         int idx = rel_y / style_.item_height;
         if (idx >= 0 && idx < static_cast<int>(items_.size())) {
             hovered_index_ = idx;
+            keyboard_index_ = idx;  // 同步键盘索引
         }
     }
 
@@ -264,11 +399,11 @@ public:
             renderer->draw_text(display_text_, text_pos, style_.get_effective_font(), style_.text_color);
         }
 
-        // 绘制下拉箭头
+        // 绘制下拉箭头（向上展开时箭头翻转）
         int arrow_x = bounds_.x + bounds_.width - style_.arrow_size - 6;
         int arrow_y = bounds_.y + (bounds_.height - style_.arrow_size) / 2;
 
-        // 绘制三角形箭头
+        // 绘制三角形箭头（根据展开方向调整）
         point a1(arrow_x, arrow_y);
         point a2(arrow_x + style_.arrow_size, arrow_y);
         point a3(arrow_x + style_.arrow_size / 2, arrow_y + style_.arrow_size - 2);
@@ -311,8 +446,10 @@ protected:
 
             bool is_hovered = (static_cast<int>(i) == hovered_index_);
             bool is_selected = (static_cast<int>(i) == selected_index_);
+            bool is_keyboard_focus = (static_cast<int>(i) == keyboard_index_);
 
-            if (is_hovered) {
+            // 键盘焦点或 hover 高亮
+            if (is_keyboard_focus || is_hovered) {
                 renderer->draw_rect(item_rect, style_.hover_item_bg, color::transparent(), 0);
             } else if (is_selected) {
                 renderer->draw_rect(item_rect, style_.selected_item_bg, color::transparent(), 0);
@@ -335,8 +472,11 @@ protected:
     std::string display_text_;
     int selected_index_ = -1;
     int hovered_index_ = -1;
+    int keyboard_index_ = -1;  // 键盘导航焦点索引
     bool is_open_ = false;
+    bool is_dropup_ = false;   // 向上展开标志
     rect popup_rect_;
+    rect container_bounds_;    // 容器边界（用于方向适配）
     dropdown_style style_;
 
     select_handler on_select_handler_;

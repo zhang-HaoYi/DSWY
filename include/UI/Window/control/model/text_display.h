@@ -1,13 +1,15 @@
 #pragma once
 
-// 文本显示控件 - 支持打字机效果
+// 文本显示控件 - 支持打字机效果和自动换行
 // 提供逐字显示、暂停/恢复、跳过等功能
+// 支持多行文本自动换行
 
 #include "../base.h"
 #include "../../core/font_manager.h"
 #include <functional>
 #include <memory>
 #include <algorithm>
+#include <vector>
 
 namespace ui {
 namespace control {
@@ -23,9 +25,10 @@ struct text_style {
     point shadow_offset = {2, 2};
     bool bold = false;
     bool italic = false;
+    int line_spacing = 4;  // 行间距（像素）
 };
 
-// 文本显示控件 - 支持打字机效果
+// 文本显示控件 - 支持打字机效果和自动换行
 class text_display : public control_base {
 public:
     using complete_callback = std::function<void()>;
@@ -51,6 +54,10 @@ public:
         m_elapsed = 0.0f;
         m_complete = false;
         m_started = false;
+        // 如果启用自动换行，重新计算行布局
+        if (m_word_wrap) {
+            recalculate_lines();
+        }
     }
     
     // 设置字体（S11: 通过 font_manager 管理）
@@ -60,7 +67,10 @@ public:
     ui_font* get_font() const { return font_manager::instance().get_default_font(m_style.font_size); }
     
     // 设置样式
-    void set_style(const text_style& style) { m_style = style; }
+    void set_style(const text_style& style) { 
+        m_style = style; 
+        if (m_word_wrap) recalculate_lines();
+    }
     const text_style& get_style() const { return m_style; }
     
     // 设置打字机速度（字符/秒）
@@ -68,6 +78,32 @@ public:
         m_speed = std::max(1.0f, chars_per_second);
     }
     float get_speed() const { return m_speed; }
+
+    // ===== 自动换行功能 =====
+    void set_word_wrap(bool wrap) {
+        m_word_wrap = wrap;
+        if (m_word_wrap && !m_full_text.empty()) {
+            recalculate_lines();
+        }
+    }
+    bool is_word_wrap() const { return m_word_wrap; }
+
+    // 设置内边距（用于换行计算）
+    void set_padding(int left, int right) {
+        m_padding_left = left;
+        m_padding_right = right;
+        if (m_word_wrap) recalculate_lines();
+    }
+
+    // 获取当前行数
+    int get_line_count() const { return static_cast<int>(m_lines.size()); }
+
+    // 获取当前显示的行数
+    int get_displayed_line_count() const {
+        if (!m_word_wrap) return 1;
+        // 计算已显示文本对应的行数
+        return calculate_displayed_lines();
+    }
 
     // 控制方法
     void start() {
@@ -162,22 +198,11 @@ public:
             return;
         }
 
-        // 计算文本位置
-        int text_x = bounds_.x + 4;
-        int text_y = bounds_.y + (bounds_.height - m_style.font_size) / 2;
-
-        // 绘制阴影
-        if (m_style.shadow_color.a > 0) {
-            point shadow_pos(
-                text_x + m_style.shadow_offset.x,
-                text_y + m_style.shadow_offset.y
-            );
-            renderer->draw_text(m_displayed_text, shadow_pos, font_manager::instance().get_default_font(m_style.font_size), m_style.shadow_color);
+        if (m_word_wrap) {
+            render_with_wrap(renderer);
+        } else {
+            render_single_line(renderer);
         }
-
-        // 绘制文本
-        point text_pos(text_x, text_y);
-        renderer->draw_text(m_displayed_text, text_pos, font_manager::instance().get_default_font(m_style.font_size), m_style.text_color);
     }
 
     // 状态查询
@@ -219,9 +244,192 @@ private:
     bool m_paused = false;
     bool m_instant_mode = false;
     bool m_started = false;
+    bool m_word_wrap = false;  // 自动换行开关
+    int m_padding_left = 4;
+    int m_padding_right = 4;
+    std::vector<std::string> m_lines;  // 换行后的文本行
 
     complete_callback m_on_complete;
     char_callback m_on_char;
+
+    // 单行渲染（无换行）
+    void render_single_line(ui_renderer* renderer) {
+        int text_x = bounds_.x + m_padding_left;
+        int text_y = bounds_.y + (bounds_.height - m_style.font_size) / 2;
+
+        // 绘制阴影
+        if (m_style.shadow_color.a > 0) {
+            point shadow_pos(
+                text_x + m_style.shadow_offset.x,
+                text_y + m_style.shadow_offset.y
+            );
+            renderer->draw_text(m_displayed_text, shadow_pos, 
+                font_manager::instance().get_default_font(m_style.font_size), m_style.shadow_color);
+        }
+
+        // 绘制文本
+        point text_pos(text_x, text_y);
+        renderer->draw_text(m_displayed_text, text_pos, 
+            font_manager::instance().get_default_font(m_style.font_size), m_style.text_color);
+    }
+
+    // 多行渲染（自动换行）
+    void render_with_wrap(ui_renderer* renderer) {
+        // 根据已显示文本计算当前显示的行
+        auto displayed_lines = split_displayed_text_to_lines();
+        
+        int line_height = m_style.font_size + m_style.line_spacing;
+        int text_x = bounds_.x + m_padding_left;
+        int text_y = bounds_.y;
+
+        for (size_t i = 0; i < displayed_lines.size(); ++i) {
+            const auto& line = displayed_lines[i];
+            if (line.empty()) continue;
+
+            int y = text_y + static_cast<int>(i) * line_height;
+            
+            // 绘制阴影
+            if (m_style.shadow_color.a > 0) {
+                point shadow_pos(
+                    text_x + m_style.shadow_offset.x,
+                    y + m_style.shadow_offset.y
+                );
+                renderer->draw_text(line, shadow_pos, 
+                    font_manager::instance().get_default_font(m_style.font_size), m_style.shadow_color);
+            }
+
+            // 绘制文本
+            point text_pos(text_x, y);
+            renderer->draw_text(line, text_pos, 
+                font_manager::instance().get_default_font(m_style.font_size), m_style.text_color);
+        }
+    }
+
+    // 重新计算行布局（基于完整文本）
+    void recalculate_lines() {
+        m_lines.clear();
+        if (m_full_text.empty() || bounds_.width <= 0) return;
+
+        int max_width = bounds_.width - m_padding_left - m_padding_right;
+        if (max_width <= 0) return;
+
+        // 估算字符宽度（简化：使用 font_size 作为平均宽度）
+        int char_width = m_style.font_size / 2;  // 中文字符宽度约为 font_size，英文约为 font_size/2
+        int max_chars_per_line = max_width / char_width;
+        if (max_chars_per_line < 1) max_chars_per_line = 1;
+
+        // 按宽度分割文本
+        size_t pos = 0;
+        while (pos < m_full_text.size()) {
+            // 找到当前行的结束位置
+            size_t line_end = find_line_end(pos, max_chars_per_line, max_width);
+            
+            std::string line = m_full_text.substr(pos, line_end - pos);
+            m_lines.push_back(line);
+            
+            pos = line_end;
+            // 跳过换行符
+            while (pos < m_full_text.size() && (m_full_text[pos] == '\n' || m_full_text[pos] == '\r')) {
+                pos++;
+            }
+        }
+    }
+
+    // 找到行结束位置（考虑单词边界）
+    size_t find_line_end(size_t start, int max_chars, int max_width) {
+        size_t end = start;
+        size_t last_word_boundary = start;
+        int current_width = 0;
+
+        while (end < m_full_text.size()) {
+            char c = m_full_text[end];
+            
+            // 遇到换行符，结束当前行
+            if (c == '\n' || c == '\r') {
+                return end;
+            }
+
+            // 计算字符宽度（简化估算）
+            int char_w = is_ascii(c) ? m_style.font_size / 2 : m_style.font_size;
+            current_width += char_w;
+
+            // 超出宽度限制
+            if (current_width > max_width) {
+                // 如果有单词边界，在边界处换行
+                if (last_word_boundary > start) {
+                    return last_word_boundary;
+                }
+                // 否则强制换行
+                return end;
+            }
+
+            // 记录单词边界（空格或标点）
+            if (c == ' ' || c == '\t' || is_punctuation(c)) {
+                last_word_boundary = end + 1;
+            }
+
+            end++;
+        }
+
+        return end;
+    }
+
+    // 将已显示文本分割成行
+    std::vector<std::string> split_displayed_text_to_lines() {
+        if (!m_word_wrap || m_displayed_text.empty()) {
+            return {m_displayed_text};
+        }
+
+        // 使用预先计算的行布局，截取已显示部分
+        std::vector<std::string> result;
+        size_t displayed_len = m_displayed_text.size();
+        size_t accumulated = 0;
+
+        for (const auto& line : m_lines) {
+            if (accumulated >= displayed_len) break;
+            
+            size_t line_len = line.size();
+            if (accumulated + line_len <= displayed_len) {
+                result.push_back(line);
+                accumulated += line_len;
+            } else {
+                // 部分行
+                result.push_back(m_displayed_text.substr(accumulated, displayed_len - accumulated));
+                break;
+            }
+        }
+
+        return result;
+    }
+
+    // 计算已显示的行数
+    int calculate_displayed_lines() const {
+        size_t displayed_len = m_displayed_text.size();
+        size_t accumulated = 0;
+        int count = 0;
+
+        for (const auto& line : m_lines) {
+            if (accumulated >= displayed_len) break;
+            accumulated += line.size();
+            count++;
+        }
+
+        return count;
+    }
+
+    // 辅助函数：判断是否为 ASCII 字符
+    static bool is_ascii(char c) {
+        return (static_cast<unsigned char>(c) & 0x80) == 0;
+    }
+
+    // 辅助函数：判断是否为标点符号
+    static bool is_punctuation(char c) {
+        static const char* puncts = ".,;:!?\"'()[]{}<>-/";
+        for (const char* p = puncts; *p; ++p) {
+            if (c == *p) return true;
+        }
+        return false;
+    }
 
     // UTF-8辅助方法：获取下一个Unicode字符
     char32_t get_next_char(size_t pos) const {
