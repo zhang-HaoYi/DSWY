@@ -810,47 +810,71 @@ static void render_scene_1() {
 }
 
 // ===== 场景 2: 窗口样式 =====
-static float g_current_opacity = 1.0f; // track for display
-
 static void render_scene_2() {
     g_ren->draw_rect({0, 0, 1000, 700}, style::default_bg());
     g_ren->draw_text("场景 2 / 6 — 窗口样式测试", {330, 20}, g_title_font, style::default_text());
 
     Uint32 flags = SDL_GetWindowFlags(g_sdl_win);
-    std::string mode;
-    if (flags & SDL_WINDOW_FULLSCREEN_DESKTOP)
-        mode = "全屏 (F11 切回)";
-    else if (flags & SDL_WINDOW_BORDERLESS)
-        mode = "无边框";
-    else
-        mode = "窗口模式 (有边框)";
-    g_ren->draw_text("当前模式: " + mode, {50, 80}, g_body_font, style::default_text());
-
-    // opacity 显示
     float op;
     SDL_GetWindowOpacity(g_sdl_win, &op);
-    g_current_opacity = op;
+
+    // ===== 左上角: 大号状态指示区 =====
+    // 模式指示块
+    bool is_fullscreen = (flags & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+    bool is_borderless = (flags & SDL_WINDOW_BORDERLESS) != 0;
+    color mode_clr = is_fullscreen ? color::from_hex(0xE74C3C)
+                   : is_borderless ? color::from_hex(0xF39C12)
+                   :                  color::from_hex(0x2ECC71);
+
+    g_ren->draw_rounded_rect({50, 60, 280, 80}, 8, mode_clr);
+    std::string mode_txt = is_fullscreen ? "全屏"
+                         : is_borderless ? "无边框"
+                         :                 "窗口化";
+    g_ren->draw_text(mode_txt, {100, 82}, g_title_font, color::white());
+
+    // 透明度指示块
+    color op_clr = (op > 0.6f) ? color::from_hex(0x3498DB) : color::from_hex(0x9B59B6);
+    g_ren->draw_rounded_rect({360, 60, 240, 80}, 8, op_clr);
     char opbuf[32];
-    snprintf(opbuf, sizeof(opbuf), "当前透明度: %.1f", op);
-    g_ren->draw_text(opbuf, {50, 110}, g_body_font, style::default_text());
+    snprintf(opbuf, sizeof(opbuf), "透明度 %.0f%%", op * 100);
+    g_ren->draw_text(opbuf, {380, 82}, g_title_font, color::white());
 
-    std::string theme_name = "当前主题: " + theme_manager::get().active().name;
-    g_ren->draw_text(theme_name, {450, 110}, g_body_font, style::default_text());
+    // 主题指示块
+    std::string tname = theme_manager::get().active().name;
+    color tclr = (tname.find("Dark") != std::string::npos || tname.find("dark") != std::string::npos)
+               ? color::from_hex(0x34495E) : color::from_hex(0xBDC3C7);
+    color ttxt = (tname.find("Dark") != std::string::npos || tname.find("dark") != std::string::npos)
+               ? color::white() : color::black();
+    g_ren->draw_rounded_rect({630, 60, 320, 80}, 8, tclr);
+    g_ren->draw_text(tname, {660, 82}, g_title_font, ttxt);
 
-    g_ren->draw_text("快捷键:", {50, 160}, g_body_font, style::default_text());
-    g_ren->draw_text("  B — 切换无边框模式", {50, 190}, g_body_font, style::default_text());
-    g_ren->draw_text("  F11 — 切换全屏",     {50, 215}, g_body_font, style::default_text());
-    g_ren->draw_text("  O — 切换透明度 (0.5 / 1.0)", {50, 240}, g_body_font, style::default_text());
-    g_ren->draw_text("  T — 切换主题 (亮/暗)",   {50, 265}, g_body_font, style::default_text());
+    // ===== 快捷键说明 =====
+    g_ren->draw_text("快捷键操作:", {50, 170}, g_body_font, style::default_text());
+    g_ren->draw_text("  [B]  切换无边框模式", {50, 200}, g_body_font, style::default_text());
+    g_ren->draw_text("  [F11] 切换全屏",      {50, 225}, g_body_font, style::default_text());
+    g_ren->draw_text("  [O]  切换透明度 0.5 / 1.0", {50, 250}, g_body_font, style::default_text());
+    g_ren->draw_text("  [T]  切换主题 (亮/暗)",    {50, 275}, g_body_font, style::default_text());
 
-    // 按效果分区域展示
-    g_ren->draw_rounded_rect({50, 320, 400, 220}, 6, style::default_bg(), style::default_text(), 1);
-    g_ren->draw_text("窗口边框区域", {180, 420}, g_body_font, style::default_text());
+    // ===== 窗口效果展示 =====
+    // 左侧: 有边框窗口模拟
+    color border_clr = is_fullscreen ? color::transparent()
+                      : is_borderless ? color::transparent()
+                      :                 style::default_text();
+    g_ren->draw_rounded_rect({50, 320, 400, 240}, 6, style::default_bg(), border_clr, is_borderless ? 0 : 2);
+    g_ren->draw_text("窗口边框 " + std::string(is_borderless ? "(无)" : "(有)"),
+                     {180, 430}, g_body_font, style::default_text());
 
-    auto semi = style::default_primary().with_alpha(static_cast<uint8_t>(128 * op));
-    g_ren->draw_rounded_rect({500, 320, 400, 220}, 6, semi, style::default_primary(), 2);
-    g_ren->draw_text("半透明叠加层 (透明度: " + std::to_string(static_cast<int>(op * 100)) + "%)",
-                     {570, 420}, g_body_font, color::white());
+    // 右侧: 半透明叠加层
+    auto semi = style::default_primary().with_alpha(static_cast<uint8_t>(255 * op));
+    g_ren->draw_rounded_rect({500, 320, 400, 240}, 6, style::default_bg());
+    g_ren->draw_rounded_rect({550, 360, 300, 160}, 6, semi, style::default_primary(), 2);
+    char op_lbl[48];
+    snprintf(op_lbl, sizeof(op_lbl), "透明度: %.0f%% (O键切换)", op * 100);
+    g_ren->draw_text(op_lbl, {560, 420}, g_body_font, color::white());
+
+    // ===== 底部: 状态栏文字 =====
+    std::string status = "状态: " + mode_txt + " | 透明度: " + std::to_string((int)(op*100)) + "% | 主题: " + tname;
+    g_ren->draw_text(status, {50, 600}, g_body_font, style::default_text().with_alpha(160));
 }
 
 // ===== 场景 3: 多窗口 =====
@@ -913,27 +937,51 @@ static void destroy_scene_3() {
 static void render_scene_4() {
     g_ren->draw_rect({0, 0, 1000, 700}, style::default_bg());
     g_ren->draw_text("场景 4 / 6 — 自绘标题栏", {350, 20}, g_title_font, style::default_text());
-    g_ren->draw_text("提示: 标题栏支持拖拽、双击最大化、按钮交互", {50, 70}, g_body_font, style::default_text());
-    g_ren->draw_text("下方模拟了自绘标题栏的渲染效果", {50, 95}, g_body_font, style::default_text());
+    g_ren->draw_text("下方手动绘制了一个完整的自绘标题栏效果", {50, 70}, g_body_font, style::default_text());
 
-    // 模拟窗口 + 标题栏
-    g_titlebar.set_bounds({100, 130, 800, 34});
-    g_titlebar.set_title("自绘标题栏 — My Window");
-    if (!g_titlebar.get_font())
-        g_titlebar.set_font(g_body_font);
-    g_titlebar.render(g_ren);
+    // 模拟窗口边界
+    rect win_rect(100, 110, 800, 490);
+    g_ren->draw_rounded_rect(win_rect, 8, style::default_bg(), style::default_text().with_alpha(80), 2);
 
-    // 窗口内容区
-    g_ren->draw_rounded_rect({100, 164, 800, 436}, 0, style::default_bg().darker(0.05f));
-    g_ren->draw_text("窗口内容区 (由自绘标题栏 + 内容区域组成)", {280, 360}, g_body_font, style::default_text());
+    // ===== 标题栏 =====
+    rect tb(100, 110, 800, 36);
+    // 背景：使用醒目的主色调（区别于窗口背景）
+    color tb_bg = style::default_primary().darker(0.2f);
+    g_ren->draw_rect(tb, tb_bg);
 
-    // 说明
-    int yy = 640;
-    g_ren->draw_text("标题栏按钮: ",
-                     {50, yy}, g_body_font, style::default_text());
-    g_ren->draw_text("  [X] 关闭 (Shift+Q)",  {250, yy}, g_body_font, style::default_text());
-    g_ren->draw_text("  [□] 最大化 (双击切换)", {250, yy+22}, g_body_font, style::default_text());
-    g_ren->draw_text("  [—] 最小化",        {250, yy+44}, g_body_font, style::default_text());
+    // 图标：左侧 16x16 方块
+    g_ren->draw_rounded_rect({110, 120, 16, 16}, 3, color::white());
+    g_ren->draw_text("UI", {112, 121}, g_body_font, tb_bg);
+
+    // 标题文字
+    g_ren->draw_text("自绘标题栏 — My Window", {136, 116}, g_body_font, color::white());
+
+    // 三个按钮 (关闭/最大化/最小化)
+    int btn_y = 110 + (36 - 24) / 2;  // 标题栏居中
+    // 关闭按钮 (红色)
+    rect close_btn(852, btn_y, 36, 24);
+    g_ren->draw_rounded_rect(close_btn, 4, color::from_hex(0xE81123));
+    g_ren->draw_text("X", {865, btn_y + 3}, g_body_font, color::white());
+
+    // 最大化按钮
+    rect max_btn(812, btn_y, 36, 24);
+    g_ren->draw_rounded_rect(max_btn, 4, color::from_hex(0x3D3D3D));
+    g_ren->draw_text("□", {822, btn_y + 3}, g_body_font, color::white());
+
+    // 最小化按钮
+    rect min_btn(772, btn_y, 36, 24);
+    g_ren->draw_rounded_rect(min_btn, 4, color::from_hex(0x3D3D3D));
+    g_ren->draw_text("—", {785, btn_y + 3}, g_body_font, color::white());
+
+    // ===== 内容区域 =====
+    rect content(100, 146, 800, 454);
+    g_ren->draw_rect(content, style::default_bg().lighter(0.08f));
+    g_ren->draw_text("窗口内容区域", {440, 340}, g_body_font, style::default_text().with_alpha(120));
+
+    // 说明文字
+    int yy = 630;
+    g_ren->draw_text("标题栏组成: 图标 + 标题文字 + 最小化 — 最大化 □ 关闭 X", {50, yy}, g_body_font, style::default_text());
+    g_ren->draw_text("勾选: custom_titlebar=true | 支持拖拽移动窗口、双击最大化", {50, yy+22}, g_body_font, style::default_text());
 }
 
 // ===== 场景 5: 控件展示 =====
