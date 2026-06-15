@@ -810,28 +810,47 @@ static void render_scene_1() {
 }
 
 // ===== 场景 2: 窗口样式 =====
+static float g_current_opacity = 1.0f; // track for display
+
 static void render_scene_2() {
     g_ren->draw_rect({0, 0, 1000, 700}, style::default_bg());
     g_ren->draw_text("场景 2 / 6 — 窗口样式测试", {330, 20}, g_title_font, style::default_text());
 
     Uint32 flags = SDL_GetWindowFlags(g_sdl_win);
-    std::string mode = (flags & SDL_WINDOW_FULLSCREEN_DESKTOP) ? "全屏 (F11切回)"
-                      : (flags & SDL_WINDOW_BORDERLESS) ? "无边框"
-                      : "窗口模式";
+    std::string mode;
+    if (flags & SDL_WINDOW_FULLSCREEN_DESKTOP)
+        mode = "全屏 (F11 切回)";
+    else if (flags & SDL_WINDOW_BORDERLESS)
+        mode = "无边框";
+    else
+        mode = "窗口模式 (有边框)";
     g_ren->draw_text("当前模式: " + mode, {50, 80}, g_body_font, style::default_text());
 
-    g_ren->draw_text("快捷键:", {50, 140}, g_body_font, style::default_text());
-    g_ren->draw_text("  B — 切换无边框模式", {50, 170}, g_body_font, style::default_text());
-    g_ren->draw_text("  F11 — 切换全屏", {50, 195}, g_body_font, style::default_text());
-    g_ren->draw_text("  O — 切换透明度 (0.5 / 1.0)", {50, 220}, g_body_font, style::default_text());
-    g_ren->draw_text("  T — 切换主题 (亮/暗)", {50, 245}, g_body_font, style::default_text());
+    // opacity 显示
+    float op;
+    SDL_GetWindowOpacity(g_sdl_win, &op);
+    g_current_opacity = op;
+    char opbuf[32];
+    snprintf(opbuf, sizeof(opbuf), "当前透明度: %.1f", op);
+    g_ren->draw_text(opbuf, {50, 110}, g_body_font, style::default_text());
+
+    std::string theme_name = "当前主题: " + theme_manager::get().active().name;
+    g_ren->draw_text(theme_name, {450, 110}, g_body_font, style::default_text());
+
+    g_ren->draw_text("快捷键:", {50, 160}, g_body_font, style::default_text());
+    g_ren->draw_text("  B — 切换无边框模式", {50, 190}, g_body_font, style::default_text());
+    g_ren->draw_text("  F11 — 切换全屏",     {50, 215}, g_body_font, style::default_text());
+    g_ren->draw_text("  O — 切换透明度 (0.5 / 1.0)", {50, 240}, g_body_font, style::default_text());
+    g_ren->draw_text("  T — 切换主题 (亮/暗)",   {50, 265}, g_body_font, style::default_text());
 
     // 按效果分区域展示
-    g_ren->draw_rounded_rect({50, 290, 400, 250}, 6, style::default_bg(), style::default_text(), 1);
-    g_ren->draw_text("窗口边框区域", {180, 400}, g_body_font, style::default_text());
+    g_ren->draw_rounded_rect({50, 320, 400, 220}, 6, style::default_bg(), style::default_text(), 1);
+    g_ren->draw_text("窗口边框区域", {180, 420}, g_body_font, style::default_text());
 
-    g_ren->draw_rounded_rect({500, 290, 400, 250}, 6, style::default_primary().with_alpha(128), style::default_primary(), 2);
-    g_ren->draw_text("半透明叠加层", {630, 400}, g_body_font, color::white());
+    auto semi = style::default_primary().with_alpha(static_cast<uint8_t>(128 * op));
+    g_ren->draw_rounded_rect({500, 320, 400, 220}, 6, semi, style::default_primary(), 2);
+    g_ren->draw_text("半透明叠加层 (透明度: " + std::to_string(static_cast<int>(op * 100)) + "%)",
+                     {570, 420}, g_body_font, color::white());
 }
 
 // ===== 场景 3: 多窗口 =====
@@ -900,6 +919,8 @@ static void render_scene_4() {
     // 模拟窗口 + 标题栏
     g_titlebar.set_bounds({100, 130, 800, 34});
     g_titlebar.set_title("自绘标题栏 — My Window");
+    if (!g_titlebar.get_font())
+        g_titlebar.set_font(g_body_font);
     g_titlebar.render(g_ren);
 
     // 窗口内容区
@@ -918,6 +939,7 @@ static void render_scene_4() {
 // ===== 场景 5: 控件展示 =====
 static void init_scene_5() {
     if (g_ctrl_inited) return;
+    if (!g_ctrl_scene) g_ctrl_scene = std::make_unique<scene>();
 
     const int x1 = 60, x2 = 320, x3 = 580;
 
@@ -1016,6 +1038,7 @@ static void render_scene_5() {
 // ===== 场景 6: 编辑器 =====
 static void init_scene_6() {
     if (g_edit_inited) return;
+    if (!g_edit_scene) g_edit_scene = std::make_unique<scene>();
 
     auto* ed = g_edit_scene->add_control_model<text_editor>();
     ed->set_text(
