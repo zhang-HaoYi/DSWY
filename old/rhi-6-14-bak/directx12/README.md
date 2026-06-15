@@ -1,0 +1,472 @@
+# DirectX 12 RHI 模块
+
+## 模块概述
+
+DirectX 12 RHI（Render Hardware Interface）模块是 My_lib 渲染抽象层的 Windows 平台实现，封装了 Direct3D 12 API，提供跨平台的图形渲染接口。该模块实现了完整的 GPU 资源管理、管线状态管理、命令提交等功能。
+
+### 版本信息
+
+- 主版本：1.0.0
+- 目标平台：Windows（仅限 `_WIN32`）
+- 最后更新：2026-06-08
+
+### 支持的功能特性
+
+| 特性 | 支持状态 |
+|------|----------|
+| 计算着色器 | ✅ 支持 |
+| 曲面细分 | ✅ 支持 |
+| 几何着色器 | ✅ 支持 |
+| 光线追踪 | 🔧 可选支持 |
+| 网格着色器 | 🔧 可选支持 |
+| 可变速率着色 | 🔧 可选支持 |
+| 采样器反馈 | 🔧 可选支持 |
+| 保守光栅化 | ✅ 支持 |
+| 平铺资源 | ✅ 支持 |
+| 根签名 1.1 | ✅ 支持 |
+
+---
+
+## 文件结构
+
+```
+directx12/
+├── dx12_backend.h          # 后端注册与版本管理
+├── dx12_context.h          # 设备上下文与初始化
+├── dx12_device.h           # 设备抽象与资源创建
+├── dx12_command.h          # 命令缓冲区与命令池
+├── dx12_resources.h        # 缓冲区、纹理、采样器
+├── dx12_pipeline.h         # 图形/计算管线
+├── dx12_shader.h           # 着色器编译与管理
+├── dx12_descriptor_set.h   # 描述符集与描述符池
+├── dx12_utils.h            # 工具函数与格式转换
+├── dx12_staging_buffer.h   # 暂存缓冲区（CPU-GPU 传输）
+├── dx12_texture_staging.h  # 纹理暂存
+├── dx12_multi_gpu.h        # 多 GPU 枚举与选择
+└── dx12_shader_variant.h   # 着色器变体编译缓存
+```
+
+---
+
+## 核心组件说明
+
+### 1. dx12_context - 设备上下文
+
+`dx12_context` 是 DirectX 12 渲染的核心入口，负责：
+- 创建和管理 `ID3D12Device`
+- 管理命令队列
+- 创建交换链
+- GPU 同步（Fence 机制）
+- 自动 GPU 选择
+
+```cpp
+class dx12_context : public context {
+    bool initialize();                          // 默认初始化
+    bool initialize_with_window(HWND, int, int); // 窗口绑定初始化
+    bool initialize_with_device(ComPtr<ID3D12Device>); // 外部设备初始化
+    bool initialize_with_adapter(ComPtr<IDXGIAdapter1>, D3D_FEATURE_LEVEL); // 指定适配器初始化
+    bool initialize_with_gpu_selection();       // GPU 自动选择初始化
+};
+```
+
+### 2. dx12_device - 设备抽象
+
+`dx12_device` 提供资源创建的统一接口：
+
+```cpp
+class dx12_device : public device {
+    std::unique_ptr<buffer> create_buffer(...);
+    std::unique_ptr<texture> create_texture(...);
+    std::unique_ptr<sampler> create_sampler(...);
+    std::unique_ptr<shader> create_shader(...);
+    std::unique_ptr<graphics_pipeline> create_graphics_pipeline(...);
+    std::unique_ptr<compute_pipeline> create_compute_pipeline(...);
+    std::unique_ptr<command_pool> create_command_pool();
+    std::unique_ptr<descriptor_pool> create_descriptor_pool(...);
+};
+```
+
+### 3. dx12_command_buffer - 命令缓冲区
+
+支持完整的渲染命令：
+
+```cpp
+class dx12_command_buffer : public command_buffer {
+    void begin();                              // 开始记录
+    void end();                                // 结束记录
+    void draw(uint32_t vertex_count, ...);     // 绘制
+    void draw_indexed(uint32_t index_count, ...); // 索引绘制
+    void dispatch(uint32_t x, uint32_t y, uint32_t z); // 计算分发
+    void transition_resource(...);             // 资源状态转换
+    void copy_buffer(...);                     // 缓冲区复制
+    void copy_buffer_to_texture(...);          // 缓冲区到纹理复制
+    void clear_color(...);                     // 清除颜色
+    void clear_depth_stencil(...);             // 清除深度模板
+};
+```
+
+### 4. dx12_shader - 着色器管理
+
+支持 HLSL 和 GLSL（自动转换）：
+
+```cpp
+class dx12_shader : public shader {
+    // 支持 GLSL 到 HLSL 的自动转换
+    // 支持顶点、像素、几何、计算着色器
+    D3D12_SHADER_BYTECODE get_vertex_bytecode() const;
+    D3D12_SHADER_BYTECODE get_pixel_bytecode() const;
+    D3D12_SHADER_BYTECODE get_compute_bytecode() const;
+};
+```
+
+### 5. dx12_staging_buffer - 暂存缓冲区
+
+用于 CPU 与 GPU 之间的数据传输：
+
+```cpp
+class dx12_staging_buffer : public buffer {
+    void* map();                               // 映射到 CPU 内存
+    void unmap();                              // 解除映射
+    void upload_to_gpu(ID3D12GraphicsCommandList*); // 上传到 GPU
+    void download_from_gpu(ID3D12GraphicsCommandList*); // 从 GPU 下载
+};
+```
+
+---
+
+## 使用示例
+
+### 示例 1：初始化 DirectX 12 设备
+
+```cpp
+#include "rhi/directx12/dx12_backend.h"
+
+int main() {
+    // 方式一：自动初始化（推荐）
+    auto context = rhi::create_dx12_context();
+    if (!context->initialize()) {
+        return -1;
+    }
+    auto device = context->get_device();
+
+    // 方式二：使用 GPU 选择器
+    auto context2 = rhi::create_dx12_context();
+    if (!context2->initialize_with_gpu_selection()) {
+        return -1;
+    }
+
+    // 方式三：注册后端到全局注册表
+    rhi::directx12::register_dx12_backend();
+
+    return 0;
+}
+```
+
+### 示例 2：创建缓冲区和纹理
+
+```cpp
+#include "rhi/directx12/dx12_device.h"
+#include "rhi/directx12/dx12_resources.h"
+
+void create_resources(rhi::device* device) {
+    // 创建顶点缓冲区
+    auto vertex_buffer = device->create_buffer(
+        sizeof(Vertex) * vertex_count,
+        rhi::buffer_type::vertex,
+        rhi::buffer_usage::vertex_buffer,
+        rhi::memory_property::device_local
+    );
+
+    // 创建 2D 纹理
+    auto texture = device->create_texture(
+        rhi::texture_type::texture_2d,
+        rhi::texture_format::r8g8b8a8_unorm,
+        rhi::extents3d{1024, 1024, 1},
+        1,  // mip_levels
+        1,  // array_layers
+        rhi::texture_usage::sampled | rhi::texture_usage::color_attachment
+    );
+
+    // 创建采样器
+    auto sampler = device->create_sampler(
+        rhi::filter_mode::linear,
+        rhi::filter_mode::linear,
+        rhi::address_mode::repeat,
+        rhi::address_mode::repeat,
+        rhi::address_mode::repeat
+    );
+}
+```
+
+### 示例 3：创建图形管线
+
+```cpp
+#include "rhi/directx12/dx12_pipeline.h"
+#include "rhi/directx12/dx12_shader.h"
+
+void create_pipeline(rhi::device* device) {
+    // HLSL 着色器代码
+    std::string hlsl_code = R"(
+        struct VSOutput {
+            float4 position : SV_POSITION;
+            float2 texcoord : TEXCOORD0;
+        };
+
+        VSOutput VSMain(float3 pos : ATTRIBUTE0, float2 uv : ATTRIBUTE1) {
+            VSOutput output;
+            output.position = float4(pos, 1.0);
+            output.texcoord = uv;
+            return output;
+        }
+
+        float4 PSMain(VSOutput input) : SV_TARGET {
+            return float4(1.0, 0.0, 0.0, 1.0);
+        }
+    )";
+
+    auto vertex_shader = device->create_shader(hlsl_code, "VSMain");
+    auto fragment_shader = device->create_shader(hlsl_code, "PSMain");
+
+    // 管线布局
+    auto pipeline_layout = device->create_pipeline_layout();
+
+    // 图形管线创建信息
+    rhi::graphics_pipeline_create_info create_info;
+    create_info.name = "BasicPipeline";
+    create_info.input_assembly.topology = rhi::primitive_topology::triangle_list;
+    create_info.rasterization.cull_mode_ = rhi::cull_mode::back;
+    create_info.depth_stencil.depth_test_enable = true;
+
+    auto pipeline = device->create_graphics_pipeline(
+        create_info,
+        vertex_shader.get(),
+        fragment_shader.get(),
+        pipeline_layout,
+        nullptr  // render_pass
+    );
+}
+```
+
+### 示例 4：命令录制与提交
+
+```cpp
+#include "rhi/directx12/dx12_command.h"
+
+void render_frame(rhi::device* device, rhi::context* ctx) {
+    auto cmd_pool = device->create_command_pool();
+    auto cmd_buffer = cmd_pool->create_command_buffer();
+
+    cmd_buffer->begin();
+
+    // 设置视口
+    auto* dx12_cmd = dynamic_cast<rhi::directx12::dx12_command_buffer*>(cmd_buffer.get());
+    dx12_cmd->set_viewport(0.0f, 0.0f, 800.0f, 600.0f);
+    dx12_cmd->set_scissor(0, 0, 800, 600);
+
+    // 清除渲染目标
+    float clear_color[4] = {0.1f, 0.2f, 0.3f, 1.0f};
+    // ... 清除操作
+
+    // 绘制
+    cmd_buffer->draw(3, 1);
+
+    cmd_buffer->end();
+
+    // 提交命令
+    dx12_cmd->submit_and_wait();
+}
+```
+
+### 示例 5：计算着色器
+
+```cpp
+#include "rhi/directx12/dx12_pipeline.h"
+
+void run_compute(rhi::device* device) {
+    std::string compute_shader = R"(
+        RWByteAddressBuffer outputBuffer : register(u0);
+
+        [numthreads(256, 1, 1)]
+        void main(uint3 DTid : SV_DispatchThreadID) {
+            outputBuffer.Store(DTid.x * 4, DTid.x);
+        }
+    )";
+
+    auto shader = device->create_shader(compute_shader, "main");
+    auto layout = device->create_pipeline_layout();
+    auto pipeline = device->create_compute_pipeline(shader.get(), layout);
+
+    auto cmd_pool = device->create_command_pool();
+    auto cmd_buffer = cmd_pool->create_command_buffer();
+
+    cmd_buffer->begin();
+    cmd_buffer->dispatch(4, 1, 1);  // 4 * 256 = 1024 线程
+    cmd_buffer->end();
+
+    auto* dx12_cmd = dynamic_cast<rhi::directx12::dx12_command_buffer*>(cmd_buffer.get());
+    dx12_cmd->submit_and_wait();
+}
+```
+
+### 示例 6：数据上传与下载
+
+```cpp
+#include "rhi/directx12/dx12_staging_buffer.h"
+
+void transfer_data(rhi::device* device) {
+    // 创建暂存缓冲区
+    auto staging = device->create_staging_buffer(
+        1024 * 1024,  // 1 MB
+        rhi::buffer_type::storage,
+        rhi::staging_direction::bidirectional
+    );
+
+    // 上传数据
+    std::vector<float> data(256 * 1024, 1.0f);
+    device->upload_buffer_to_gpu(staging.get(), data.data(), data.size() * sizeof(float));
+
+    // 下载数据
+    std::vector<float> result(256 * 1024);
+    device->download_buffer_from_gpu(staging.get(), result.data(), result.size() * sizeof(float));
+}
+```
+
+### 示例 7：多 GPU 选择
+
+```cpp
+#include "rhi/directx12/dx12_multi_gpu.h"
+
+void select_gpu() {
+    // 打印所有可用 GPU
+    rhi::directx12::dx12_gpu_selector::print_gpu_list();
+
+    // 获取所有 GPU 信息
+    auto gpu_infos = rhi::directx12::dx12_gpu_selector::get_all_gpu_info();
+    for (const auto& info : gpu_infos) {
+        std::cout << "GPU: " << info.name << std::endl;
+        std::cout << "VRAM: " << info.dedicated_video_memory / (1024 * 1024) << " MB" << std::endl;
+    }
+
+    // 初始化多 GPU 环境
+    rhi::directx12::initialize_dx12_multi_gpu();
+
+    // 或使用 GPU 选择初始化
+    rhi::directx12::initialize_dx12_with_gpu_selection();
+}
+```
+
+---
+
+## 依赖关系
+
+### 外部依赖
+
+| 库 | 说明 |
+|----|------|
+| `d3d12.h` | Direct3D 12 核心接口 |
+| `dxgi1_6.h` | DirectX 图形基础设施 |
+| `d3dcompiler.h` | HLSL 编译器 |
+| `d3d11shader.h` | 着色器反射 |
+
+### 内部依赖
+
+```
+dx12_backend.h
+    └── dx12_context.h
+    └── dx12_device.h
+    └── dx12_resources.h
+    └── dx12_shader.h
+    └── dx12_pipeline.h
+    └── dx12_command.h
+    └── dx12_utils.h
+    └── ../backend_registry.h
+
+dx12_context.h
+    └── ../context.h
+    └── ../types.h
+    └── ../multi_gpu.h
+    └── dx12_utils.h
+
+dx12_device.h
+    └── ../device.h
+    └── dx12_context.h
+    └── dx12_resources.h
+    └── dx12_shader.h
+    └── dx12_pipeline.h
+    └── dx12_command.h
+    └── dx12_descriptor_set.h
+    └── dx12_staging_buffer.h
+
+dx12_pipeline.h
+    └── dx12_shader.h
+    └── dx12_resources.h
+    └── dx12_descriptor_set.h
+
+dx12_command.h
+    └── dx12_resources.h
+    └── dx12_pipeline.h
+    └── dx12_staging_buffer.h
+    └── dx12_texture_staging.h
+```
+
+### 链接库
+
+```cpp
+#pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+```
+
+---
+
+## 平台兼容性
+
+### Windows 平台（`_WIN32` 定义时）
+
+- 完整功能支持
+- 自动启用调试层（Debug 模式）
+- 支持 WARP 软件渲染器回退
+
+### 非 Windows 平台
+
+- 提供空实现以保持编译兼容
+- 所有功能返回 `nullptr` 或 `false`
+- 版本号返回 `0.0.0`
+
+---
+
+## 调试支持
+
+在 Debug 构建模式下，模块会自动：
+
+1. 启用 D3D12 调试层
+2. 输出详细的日志信息（通过 `print` 宏）
+3. 着色器编译跳过优化
+
+```cpp
+#ifdef _DEBUG
+    // 自动启用调试层
+    ComPtr<ID3D12Debug> debug_controller;
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug_controller)))) {
+        debug_controller->EnableDebugLayer();
+    }
+#endif
+```
+
+---
+
+## 注意事项
+
+1. **资源状态管理**：DirectX 12 要求显式管理资源状态转换，使用 `transition_resource` 方法
+2. **描述符堆**：描述符集会自动创建和管理 CBV/SRV/UAV 和 Sampler 描述符堆
+3. **着色器编译**：支持 GLSL 到 HLSL 的自动转换，但建议直接使用 HLSL 以获得最佳兼容性
+4. **GPU 选择**：初始化时会自动选择性能最优的 GPU，可通过 `gpu_selector` 自定义选择策略
+5. **同步**：使用 Fence 机制进行 GPU 同步，`wait_for_gpu` 提供超时保护
+
+---
+
+## 相关文档
+
+- [RHI 抽象层文档](../README.md)
+- [多 GPU 支持](../multi_gpu.h)
+- [类型定义](../types.h)

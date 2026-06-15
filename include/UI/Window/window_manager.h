@@ -24,6 +24,7 @@ public:
 
     // === 窗口生命周期 ===
     window_id create_window(const ui_config& cfg);
+    window_id register_window(std::unique_ptr<ui_window_adapter> adapter, const std::string& name = "");
     void close_window(window_id id);
     bool is_valid(window_id id) const;
     window_context& get_window(window_id id);

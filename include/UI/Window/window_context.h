@@ -33,6 +33,14 @@ public:
     ui_window_adapter* adapter() { return m_adapter.get(); }
     const ui_window_adapter* adapter() const { return m_adapter.get(); }
 
+    /** @brief 延迟绑定适配器（用于后端无关窗口创建后设置实际后端） */
+    void set_adapter(std::unique_ptr<ui_window_adapter> adapter) {
+        m_adapter = std::move(adapter);
+        if (m_adapter) {
+            m_scene->set_size(m_adapter->get_width(), m_adapter->get_height());
+        }
+    }
+
     // === Scene ===
     scene& get_scene() { return *m_scene; }
     const scene& get_scene() const { return *m_scene; }

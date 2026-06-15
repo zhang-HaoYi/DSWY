@@ -2,7 +2,7 @@
 # 计算机视觉模块（依赖 message, config, file, network）
 # 包含图像处理、相机、YOLO 目标检测等功能
 
-﻿add_library(mylib_CV_frame
+add_library(mylib_CV_frame
     hash_algorithms.cpp
     hash_database.cpp
     hash_library.cpp

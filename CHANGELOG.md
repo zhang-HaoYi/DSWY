@@ -2,10 +2,33 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.2.0
-**更新日期**: 2026-06-13
+**最新版本**: 1.3.0
+**更新日期**: 2026-06-15
 
 ---
+
+## [2026-06-15] - 多窗口系统 + 窗口主题（Phase 1-4）
+
+### 新增
+- **`window_id.h`**: 窗口 ID 类型，薄封装 `uid::UID`，支持比较/哈希
+- **`window_context.h/cpp`**: 单窗口全状态容器（适配器+场景+事件队列+焦点隔离）
+- **`window_manager.h/cpp`**: 全局单例窗口管理器，多窗口生命周期、单事件泵路由
+- **`window_theme.h/cpp`**: 窗口壳主题体系（无边框、阴影、透明度、标题栏主题）
+- **`window_titlebar.h/cpp`**: 跨平台自绘标题栏控件（拖拽、最小化/最大化/关闭）
+- **`examples/test_multi_window.cpp`**: 多窗口演示示例
+
+### 扩展
+- **`ui_types.h`**: `ui_config` 扩展 8 个字段（位置、尺寸约束、无边框、全屏、置顶、透明度、自定义标题栏）
+- **`ui_context.h`**: 新增 9 个纯虚方法（set_position/get_position/set_min_size/set_max_size/set_fullscreen/set_opacity/get_opacity/set_always_on_top/set_borderless/get_native_window_id）
+- **`ui_event.h`**: 新增 `source_window_id` 字段 + 工厂方法 window_id 重载
+- **`sdl2_context.h`**: 完整实现窗口属性 API（位置、尺寸约束、透明度、无边框、全屏等）
+- **`scene.h`**: `bind_window()`、`set_size()`、`init_titlebar()`、标题栏优先渲染/事件
+- **`theme.h`**: `window_theme_manager` 集成，`set_active()` 自动选择窗口主题
+
+### 构建
+- **新增 `src/ui_core/CMakeLists.txt`**: `mylib_ui_core` 静态库（window_context + window_manager + window_titlebar + window_theme）
+- **`examples/CMakeLists.txt`**: 新增 `test_multi_window` 目标，链接 `mylib_ui_core`
+- **MSVC**: 全局 `/FS` 编译选项修复 PDB 竞争 C1041
 
 ## [2026-06-13] - Window UI 控件 API 审查与重构
 

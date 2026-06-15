@@ -1,6 +1,7 @@
 #include "ui/window/window_manager.h"
 #include "ui/window/window_id.h"
 #include "ui/window/adapter/ui_window_adapter.h"
+#include "ui/window/theme.h"
 #include "message/print.hpp"
 #include <algorithm>
 
@@ -97,12 +98,45 @@ window_id window_manager::create_window(const ui_config& cfg) {
     // 生成窗口 ID
     window_id id("window_" + std::to_string(m_windows.size()));
 
-    // 注意：实际适配器的创建需要由外部完成
-    // 此处仅为框架预留——适配器的具体创建在应用层根据后端类型选择
-    // 返回 ID 后，应用层通过 get_window(id) 获取上下文进行操作
+    // 创建窗口上下文（无适配器，后续可通过 register_window 或 set_adapter 绑定）
+    auto ctx = std::make_unique<window_context>(id, nullptr);
+
+    // 设置场景尺寸（使用配置的宽高）
+    ctx->get_scene().set_size(cfg.width, cfg.height);
+
+    // 如果启用了自定义标题栏，初始化标题栏主题
+    if (cfg.custom_titlebar) {
+        const auto& wtheme = theme_manager::get().active_window_theme();
+        ctx->get_scene().init_titlebar(wtheme, cfg.title);
+    }
+
+    uint64_t key = id.value();
+    m_windows[key] = std::move(ctx);
 
     print(MES::_log, "<WindowManager> 注册窗口 ID: " + id.name() +
           " (value=" + std::to_string(id.value()) + ")");
+
+    return id;
+}
+
+window_id window_manager::register_window(std::unique_ptr<ui_window_adapter> adapter, const std::string& name) {
+    if (!adapter || !adapter->get_ui_context()) {
+        print(MES::_err, "<WindowManager> register_window 失败：无效的适配器");
+        return window_id::invalid();
+    }
+
+    window_id id(name.empty() ? ("window_" + std::to_string(m_windows.size())) : name);
+    auto ctx = std::make_unique<window_context>(id, std::move(adapter));
+
+    uint64_t key = id.value();
+    m_windows[key] = std::move(ctx);
+
+    // 注册 native_id 映射
+    uint32_t native_id = m_windows[key]->adapter()->get_ui_context()->get_native_window_id();
+    m_native_id_map[native_id] = id;
+
+    print(MES::_log, "<WindowManager> 实际窗口注册 ID: " + id.name() +
+          " (native=" + std::to_string(native_id) + ")");
 
     return id;
 }

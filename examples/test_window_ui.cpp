@@ -738,107 +738,469 @@ static void run_phase_a() {
 
 #if defined(MYLIB_UI_SDL2_ENABLED)
 
-#include "UI/Window/adapter/sdl2_window_adapter.h"
+#include "UI/Window/backend/sdl2/sdl2_context.h"
+#include "UI/Window/core/font_manager.h"
+#include "UI/Window/scene.h"
+#include "UI/Window/window_titlebar.h"
+#include "UI/Window/control/model/label.h"
 #include <SDL2/SDL.h>
+#include <SDL2/SDL_ttf.h>
+#include <sstream>
 
-static SDL_Window*     g_win   = nullptr;
-static SDL_Renderer*   g_ren   = nullptr;
-static int             g_scene = 1;
-static bool            g_run   = true;
+// ===== 全局状态 =====
+static sdl2_context*  g_ctx      = nullptr;
+static ui_renderer*   g_ren      = nullptr;
+static int            g_scene    = 1;
+static bool           g_run      = true;
 
-static void draw_info(const std::string& title) {
-    std::string t = "场景 " + std::to_string(g_scene) + "/6 — "
-                  + title + " — [1-6]切换 [ESC]退出";
-    SDL_SetWindowTitle(g_win, t.c_str());
-    SDL_SetRenderDrawColor(g_ren, 40, 44, 52, 255);
-    SDL_RenderClear(g_ren);
+static ui_font* g_title_font = nullptr;
+static ui_font* g_body_font  = nullptr;
+static ui_font* g_mono_font  = nullptr;
+
+static window_titlebar g_titlebar;
+
+static std::unique_ptr<ui::scene> g_ctrl_scene;
+static bool  g_ctrl_inited = false;
+static std::unique_ptr<ui::scene> g_edit_scene;
+static bool  g_edit_inited = false;
+
+static SDL_Window*   g_sdl_win  = nullptr;
+static SDL_Renderer* g_sdl_ren  = nullptr;
+static SDL_Window*   g_win2     = nullptr;
+static SDL_Renderer* g_ren2     = nullptr;
+static float g_scene_time = 0.0f;
+
+// ===== 字体 =====
+static void init_fonts() {
+    if (!g_title_font)
+        g_title_font = font_manager::instance().get_default_font(24);
+    if (!g_body_font)
+        g_body_font = font_manager::instance().get_default_font(15);
+    if (!g_mono_font)
+        g_mono_font = font_manager::instance().get_default_font(14);
 }
 
-static void scene_1_props() {
-    draw_info("窗口属性");
-    SDL_SetRenderDrawColor(g_ren, 100, 150, 200, 255);
-    SDL_Rect r = {50, 50, 900, 600};
-    SDL_RenderDrawRect(g_ren, &r);
-    SDL_RenderPresent(g_ren);
-}
+// ===== 场景 1: 窗口属性 =====
+static void render_scene_1() {
+    int w, h;
+    SDL_GetWindowSize(g_sdl_win, &w, &h);
 
-static void scene_2_style() {
-    draw_info("窗口样式");
-    SDL_SetRenderDrawColor(g_ren, 200, 150, 50, 255);
-    SDL_Rect r = {50, 50, 900, 600};
-    SDL_RenderDrawRect(g_ren, &r);
-    SDL_RenderPresent(g_ren);
-}
+    g_ren->draw_rect({0, 0, 1000, 700}, style::default_bg());
+    g_ren->draw_text("场景 1 / 6 — 窗口属性测试", {330, 20}, g_title_font, style::default_text());
 
-static void scene_3_multi() {
-    draw_info("多窗口管理");
-    SDL_RenderPresent(g_ren);
-}
+    std::string info = "窗口尺寸: " + std::to_string(w) + " x " + std::to_string(h)
+                     + "px  |  后端: SDL2  | 主题: " + theme_manager::get().active().name;
+    g_ren->draw_text(info, {50, 70}, g_body_font, style::default_text());
 
-static void scene_4_titlebar() {
-    draw_info("自绘标题栏");
-    SDL_RenderPresent(g_ren);
-}
+    // 窗口示意图
+    g_ren->draw_rounded_rect({150, 130, 700, 450}, 8, style::default_bg(), style::default_primary(), 2);
+    g_ren->draw_text("窗口内容区域 (700x450)", {320, 350}, g_body_font, style::default_text());
 
-static void scene_5_controls() {
-    draw_info("控件展示");
-    SDL_SetRenderDrawColor(g_ren, 80, 120, 160, 255);
+    // 主题色块
+    g_ren->draw_text("主题色板:", {50, 620}, g_body_font, style::default_text());
+    color pal_colors[] = {
+        style::default_bg(), style::default_text(),
+        style::default_primary(), style::default_border()
+    };
+    const char* pal_labels[] = {"背景", "文字", "主色", "边框"};
     for (int i = 0; i < 4; i++) {
-        SDL_Rect area = {30 + i * 240, 60, 200, 250};
-        SDL_RenderDrawRect(g_ren, &area);
+        g_ren->draw_rect({170 + i * 140, 610, 50, 30}, pal_colors[i]);
+        g_ren->draw_text(pal_labels[i], {170 + i * 140, 645}, g_body_font, style::default_text());
     }
-    SDL_RenderPresent(g_ren);
 }
 
-static void scene_6_editor() {
-    draw_info("编辑器");
-    SDL_SetRenderDrawColor(g_ren, 80, 140, 80, 255);
-    SDL_Rect code = {40, 40, 720, 520};
-    SDL_RenderDrawRect(g_ren, &code);
-    SDL_SetRenderDrawColor(g_ren, 60, 64, 72, 255);
-    SDL_Rect ln = {40, 40, 40, 520};
-    SDL_RenderFillRect(g_ren, &ln);
-    SDL_RenderPresent(g_ren);
+// ===== 场景 2: 窗口样式 =====
+static void render_scene_2() {
+    g_ren->draw_rect({0, 0, 1000, 700}, style::default_bg());
+    g_ren->draw_text("场景 2 / 6 — 窗口样式测试", {330, 20}, g_title_font, style::default_text());
+
+    Uint32 flags = SDL_GetWindowFlags(g_sdl_win);
+    std::string mode = (flags & SDL_WINDOW_FULLSCREEN_DESKTOP) ? "全屏 (F11切回)"
+                      : (flags & SDL_WINDOW_BORDERLESS) ? "无边框"
+                      : "窗口模式";
+    g_ren->draw_text("当前模式: " + mode, {50, 80}, g_body_font, style::default_text());
+
+    g_ren->draw_text("快捷键:", {50, 140}, g_body_font, style::default_text());
+    g_ren->draw_text("  B — 切换无边框模式", {50, 170}, g_body_font, style::default_text());
+    g_ren->draw_text("  F11 — 切换全屏", {50, 195}, g_body_font, style::default_text());
+    g_ren->draw_text("  O — 切换透明度 (0.5 / 1.0)", {50, 220}, g_body_font, style::default_text());
+    g_ren->draw_text("  T — 切换主题 (亮/暗)", {50, 245}, g_body_font, style::default_text());
+
+    // 按效果分区域展示
+    g_ren->draw_rounded_rect({50, 290, 400, 250}, 6, style::default_bg(), style::default_text(), 1);
+    g_ren->draw_text("窗口边框区域", {180, 400}, g_body_font, style::default_text());
+
+    g_ren->draw_rounded_rect({500, 290, 400, 250}, 6, style::default_primary().with_alpha(128), style::default_primary(), 2);
+    g_ren->draw_text("半透明叠加层", {630, 400}, g_body_font, color::white());
 }
 
+// ===== 场景 3: 多窗口 =====
+static void init_scene_3() {
+    if (!g_win2) {
+        g_win2 = SDL_CreateWindow("第 2 窗口", SDL_WINDOWPOS_CENTERED,
+                                   SDL_WINDOWPOS_CENTERED, 400, 300, SDL_WINDOW_SHOWN);
+        g_ren2 = SDL_GetRenderer(g_win2);
+        if (!g_ren2) g_ren2 = SDL_CreateRenderer(g_win2, -1, SDL_RENDERER_SOFTWARE);
+    }
+}
+
+static void render_scene_3() {
+    init_scene_3();
+
+    // 主窗口
+    g_ren->draw_rect({0, 0, 1000, 700}, style::default_bg());
+    g_ren->draw_text("场景 3 / 6 — 多窗口管理", {350, 20}, g_title_font, style::default_text());
+    g_ren->draw_text("已创建两个窗口，分别显示独立内容", {50, 80}, g_body_font, style::default_text());
+    g_ren->draw_text("主窗口 (ID: 1)", {50, 130}, g_body_font, style::default_text());
+    g_ren->draw_text("子窗口 (ID: 2) — 位于右上角", {50, 160}, g_body_font, style::default_text());
+    g_ren->draw_rounded_rect({100, 220, 800, 350}, 8, style::default_bg(), style::default_primary(), 1);
+    g_ren->draw_text("主窗口工作区", {420, 380}, g_body_font, style::default_text());
+
+    // 第2窗口
+    if (g_win2 && g_ren2) {
+        SDL_SetRenderDrawColor(g_ren2, 45, 55, 70, 255);
+        SDL_RenderClear(g_ren2);
+        // 用 renderer2 绘制内容
+        SDL_SetRenderDrawColor(g_ren2, 100, 180, 120, 255);
+        SDL_Rect r2 = {30, 30, 340, 240};
+        SDL_RenderDrawRect(g_ren2, &r2);
+        // 文字通过 SDL_ttf 直接渲染
+        TTF_Font* ttf = TTF_OpenFont("C:\\Windows\\Fonts\\msyh.ttc", 20);
+        if (ttf) {
+            SDL_Color white = {220, 220, 220, 255};
+            SDL_Surface* surf = TTF_RenderUTF8_Blended(ttf, "子窗口内容", white);
+            if (surf) {
+                SDL_Texture* tex = SDL_CreateTextureFromSurface(g_ren2, surf);
+                SDL_Rect dst = {100, 120, surf->w, surf->h};
+                SDL_RenderCopy(g_ren2, tex, nullptr, &dst);
+                SDL_DestroyTexture(tex);
+                SDL_FreeSurface(surf);
+            }
+            TTF_CloseFont(ttf);
+        }
+        SDL_RenderPresent(g_ren2);
+    }
+}
+
+static void destroy_scene_3() {
+    if (g_win2) {
+        SDL_DestroyWindow(g_win2);
+        g_win2 = nullptr;
+        g_ren2 = nullptr;
+    }
+}
+
+// ===== 场景 4: 自绘标题栏 =====
+static void render_scene_4() {
+    g_ren->draw_rect({0, 0, 1000, 700}, style::default_bg());
+    g_ren->draw_text("场景 4 / 6 — 自绘标题栏", {350, 20}, g_title_font, style::default_text());
+    g_ren->draw_text("提示: 标题栏支持拖拽、双击最大化、按钮交互", {50, 70}, g_body_font, style::default_text());
+    g_ren->draw_text("下方模拟了自绘标题栏的渲染效果", {50, 95}, g_body_font, style::default_text());
+
+    // 模拟窗口 + 标题栏
+    g_titlebar.set_bounds({100, 130, 800, 34});
+    g_titlebar.set_title("自绘标题栏 — My Window");
+    g_titlebar.render(g_ren);
+
+    // 窗口内容区
+    g_ren->draw_rounded_rect({100, 164, 800, 436}, 0, style::default_bg().darker(0.05f));
+    g_ren->draw_text("窗口内容区 (由自绘标题栏 + 内容区域组成)", {280, 360}, g_body_font, style::default_text());
+
+    // 说明
+    int yy = 640;
+    g_ren->draw_text("标题栏按钮: ",
+                     {50, yy}, g_body_font, style::default_text());
+    g_ren->draw_text("  [X] 关闭 (Shift+Q)",  {250, yy}, g_body_font, style::default_text());
+    g_ren->draw_text("  [□] 最大化 (双击切换)", {250, yy+22}, g_body_font, style::default_text());
+    g_ren->draw_text("  [—] 最小化",        {250, yy+44}, g_body_font, style::default_text());
+}
+
+// ===== 场景 5: 控件展示 =====
+static void init_scene_5() {
+    if (g_ctrl_inited) return;
+
+    const int x1 = 60, x2 = 320, x3 = 580;
+
+    // 按钮
+    auto* btn1 = g_ctrl_scene->add_control_model<button>();
+    btn1->set_bounds({x1, 100, 180, 36});
+    btn1->set_text("填充按钮");
+    auto* btn2 = g_ctrl_scene->add_control_model<button>();
+    btn2->set_bounds({x1, 150, 180, 36});
+    btn2->set_text("悬停样式");
+    auto* btn3 = g_ctrl_scene->add_control_model<button>();
+    btn3->set_bounds({x1, 200, 180, 36});
+    btn3->set_text("点击响应");
+
+    // 复选框
+    auto* cb1 = g_ctrl_scene->add_control_model<checkbox>();
+    cb1->set_bounds({x1, 260, 180, 28});
+    cb1->set_text("选项 A");
+    auto* cb2 = g_ctrl_scene->add_control_model<checkbox>();
+    cb2->set_bounds({x1, 300, 180, 28});
+    cb2->set_text("选项 B");
+    cb2->set_checked(true);
+    auto* cb3 = g_ctrl_scene->add_control_model<checkbox>();
+    cb3->set_bounds({x1, 340, 180, 28});
+    cb3->set_text("选项 C");
+
+    // 滑块
+    auto* sl1 = g_ctrl_scene->add_control_model<slider>();
+    sl1->set_bounds({x2, 110, 200, 30});
+    sl1->set_range(0, 100);
+    sl1->set_value(35);
+    auto* sl2 = g_ctrl_scene->add_control_model<slider>();
+    sl2->set_bounds({x2, 160, 200, 30});
+    sl2->set_range(0, 100);
+    sl2->set_value(72);
+    auto* sl3 = g_ctrl_scene->add_control_model<slider>();
+    sl3->set_bounds({x2, 210, 200, 30});
+    sl3->set_range(-50, 50);
+    sl3->set_value(10);
+
+    // 进度条
+    auto* pb1 = g_ctrl_scene->add_control_model<progress_bar>();
+    pb1->set_bounds({x2, 280, 250, 24});
+    pb1->set_range(0, 100);
+    pb1->set_value(42);
+    auto* pb2 = g_ctrl_scene->add_control_model<progress_bar>();
+    pb2->set_bounds({x2, 320, 250, 24});
+    pb2->set_range(0, 100);
+    pb2->set_value(88);
+    auto* pb3 = g_ctrl_scene->add_control_model<progress_bar>();
+    pb3->set_bounds({x2, 360, 250, 24});
+    pb3->set_indeterminate(true);
+
+    // 下拉列表
+    auto* dd1 = g_ctrl_scene->add_control_model<dropdown>();
+    dd1->set_bounds({x3, 110, 200, 30});
+    dd1->add_item("选项 #1");
+    dd1->add_item("选项 #2");
+    dd1->add_item("选项 #3");
+    dd1->set_selected_index(0);
+    auto* dd2 = g_ctrl_scene->add_control_model<dropdown>();
+    dd2->set_bounds({x3, 180, 200, 30});
+    dd2->add_item("周一");
+    dd2->add_item("周二");
+    dd2->add_item("周三");
+
+    // 文本显示
+    auto* td = g_ctrl_scene->add_control_model<text_display>();
+    td->set_bounds({x3, 250, 300, 120});
+    td->set_text("这是一个文本显示控件的演示。文字会自动换行显示在指定区域内。");
+    td->set_speed(60.0f);
+    td->start();
+
+    // 滚动列表
+    auto* slist = g_ctrl_scene->add_control_model<scroll_list>();
+    slist->set_bounds({40, 460, 300, 200});
+    for (int i = 0; i < 20; i++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "列表项目 %d", i + 1);
+        slist->add_item({buf, "", color(180,182,190), color::transparent()});
+    }
+
+    g_ctrl_scene->on_enter();
+    g_ctrl_inited = true;
+}
+
+static void render_scene_5() {
+    g_ren->draw_rect({0, 0, 1000, 700}, style::default_bg());
+    g_ren->draw_text("场景 5 / 6 — 控件展示", {370, 20}, g_title_font, style::default_text());
+    g_ren->draw_text("按 T 切换主题 | 按 R 重置控件状态", {350, 55}, g_body_font, style::default_text());
+
+    g_ctrl_scene->update(0.016f);
+    g_ctrl_scene->render(g_ren);
+}
+
+// ===== 场景 6: 编辑器 =====
+static void init_scene_6() {
+    if (g_edit_inited) return;
+
+    auto* ed = g_edit_scene->add_control_model<text_editor>();
+    ed->set_text(
+        "#include <iostream>\n"
+        "#include <vector>\n"
+        "#include <string>\n"
+        "\n"
+        "int main() {\n"
+        "    // C++ 语法高亮示例\n"
+        "    std::vector<std::string> msg = {\n"
+        "        \"Hello\", \"Window UI\", \"World\"\n"
+        "    };\n"
+        "    \n"
+        "    for (const auto& s : msg) {\n"
+        "        if (!s.empty()) {\n"
+        "            std::cout << s << std::endl;\n"
+        "        }\n"
+        "    }\n"
+        "    \n"
+        "    auto lambda = [](int x) { return x * x; };\n"
+        "    int result = lambda(42);\n"
+        "    std::cout << \"result = \" << result << '\\n';\n"
+        "    \n"
+        "    return 0;\n"
+        "}"
+    );
+    ed->set_bounds({40, 40, 920, 620});
+    ed->set_cursor(0, 0);
+
+    g_edit_scene->on_enter();
+    g_edit_inited = true;
+}
+
+static void render_scene_6() {
+    g_ren->draw_rect({0, 0, 1000, 700}, style::default_bg());
+    g_ren->draw_text("场景 6 / 6 — 代码编辑器", {370, 20}, g_title_font, style::default_text());
+    g_ren->draw_text("C++ 语法高亮 · 行号 · 光标导航", {370, 52}, g_body_font, style::default_text());
+
+    g_edit_scene->update(0.016f);
+    g_edit_scene->render(g_ren);
+}
+
+// ===== 主循环 =====
 static void run_phase_b() {
     std::cout << "\n\033[1;36m"
               << "╔════════════════════════════════════════╗\n"
               << "║    Phase B: SDL2 可视化交互测试       ║\n"
               << "╚════════════════════════════════════════╝\n"
               << "\033[0m"
-              << "  数字键 1-6 切换场景, ESC 退出\n\n";
+              << "  数字键 1-6 切换场景, ESC 退出\n"
+              << "  场景2: B=borderless F11=fullscreen O=opacity T=theme\n"
+              << "  场景5: T=主题切换 R=重置\n\n";
 
-    if (SDL_Init(SDL_INIT_VIDEO) < 0) {
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) < 0) {
         std::cout << "  SDL_Init 失败: " << SDL_GetError() << "\n";
         return;
     }
-    g_win = SDL_CreateWindow("Window UI 流式测试", SDL_WINDOWPOS_CENTERED,
-                             SDL_WINDOWPOS_CENTERED, 1000, 700,
-                             SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
-    if (!g_win) { std::cout << " 窗口创建失败\n"; SDL_QUIT; return; }
-    g_ren = SDL_GetRenderer(g_win);
-    if (!g_ren) g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
 
-    g_run = true; g_scene = 1;
-    typedef void (*sfn)();
-    sfn scenes[] = { scene_1_props, scene_2_style, scene_3_multi,
-                     scene_4_titlebar, scene_5_controls, scene_6_editor };
+    g_sdl_win = SDL_CreateWindow("Window UI 流式测试 — Phase B",
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1000, 700,
+        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
+    if (!g_sdl_win) { std::cout << "  窗口创建失败\n"; SDL_Quit(); return; }
+
+    g_sdl_ren = SDL_GetRenderer(g_sdl_win);
+    if (!g_sdl_ren)
+        g_sdl_ren = SDL_CreateRenderer(g_sdl_win, -1, SDL_RENDERER_SOFTWARE);
+
+    // 初始化 SDL_ttf + sdl2_context
+    TTF_Init();
+    auto ctx_holder = std::make_unique<sdl2_context>();
+    if (!ctx_holder->initialize_from_native((void*)g_sdl_win, (void*)g_sdl_ren)) {
+        std::cout << "  sdl2_context 初始化失败\n";
+        SDL_DestroyWindow(g_sdl_win); SDL_Quit(); return;
+    }
+    g_ctx = ctx_holder.get();
+    g_ren = g_ctx->get_renderer();
+
+    // 设置字体管理器
+    auto* dev = g_ctx->get_device();
+    font_manager::instance().set_device(dev);
+    init_fonts();
+
+    // 标题栏初始化
+    g_titlebar.set_title("自绘标题栏测试");
+
+    g_run = true;
+    g_scene = 1;
+    g_scene_time = 0.0f;
 
     while (g_run) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) g_run = false;
-            else if (ev.type == SDL_KEYDOWN) {
+            if (ev.type == SDL_QUIT) { g_run = false; break; }
+
+            if (ev.type == SDL_KEYDOWN) {
                 int k = ev.key.keysym.sym;
-                if (k >= SDLK_1 && k <= SDLK_6) g_scene = k - SDLK_0;
-                else if (k == SDLK_ESCAPE) g_run = false;
+                // 场景切换
+                if (k >= SDLK_1 && k <= SDLK_6) {
+                    int new_scene = k - SDLK_0;
+                    if (new_scene != g_scene) {
+                        if (g_scene == 3) destroy_scene_3();
+                        g_scene = new_scene;
+                        g_scene_time = 0.0f;
+                    }
+                    continue;
+                }
+                if (k == SDLK_ESCAPE) { g_run = false; continue; }
+
+                // 场景2 快捷键
+                if (g_scene == 2) {
+                    if (k == SDLK_b) {
+                        Uint32 f = SDL_GetWindowFlags(g_sdl_win);
+                        bool bordered = (f & SDL_WINDOW_BORDERLESS) ? false : true;
+                        SDL_SetWindowBordered(g_sdl_win, bordered ? SDL_TRUE : SDL_FALSE);
+                    }
+                    if (k == SDLK_F11) {
+                        Uint32 f = SDL_GetWindowFlags(g_sdl_win);
+                        bool fs = (f & SDL_WINDOW_FULLSCREEN_DESKTOP) ? true : false;
+                        SDL_SetWindowFullscreen(g_sdl_win, fs ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+                    }
+                    if (k == SDLK_o) {
+                        static float op = 1.0f;
+                        op = (op > 0.6f) ? 0.5f : 1.0f;
+                        SDL_SetWindowOpacity(g_sdl_win, op);
+                    }
+                }
+                if (k == SDLK_t) {
+                    theme_manager::get().toggle_light_dark();
+                }
+                // 场景5 R重置
+                if (k == SDLK_r && g_scene == 5) {
+                    g_ctrl_scene = std::make_unique<scene>();
+                    g_ctrl_inited = false;
+                }
+            }
+
+            // 转发事件给场景5/6（控件交互）
+            if (g_scene == 5 && g_ctrl_inited) {
+                bool handled = false;
+                if (ev.type == SDL_MOUSEMOTION) {
+                    auto ue = ui_event::mouse_down(ev.motion.x, ev.motion.y, 0);
+                    g_ctrl_scene->handle_event(ue);
+                    handled = true;
+                }
+                if (ev.type == SDL_MOUSEBUTTONDOWN) {
+                    auto ue = ui_event::mouse_down(ev.button.x, ev.button.y, 1);
+                    g_ctrl_scene->handle_event(ue);
+                    handled = true;
+                }
+                (void)handled;
             }
         }
-        if (g_scene >= 1 && g_scene <= 6) scenes[g_scene - 1]();
+
+        // 场景3 强制创建
+        if (g_scene == 3) init_scene_3();
+
+        // 场景5/6 懒初始化
+        if (g_scene == 5 && !g_ctrl_inited) init_scene_5();
+        if (g_scene == 6 && !g_edit_inited) init_scene_6();
+
+        // 渲染
+        g_ctx->begin_frame();
+        g_scene_time += 0.016f;
+
+        switch (g_scene) {
+            case 1: render_scene_1(); break;
+            case 2: render_scene_2(); break;
+            case 3: render_scene_3(); break;
+            case 4: render_scene_4(); break;
+            case 5: render_scene_5(); break;
+            case 6: render_scene_6(); break;
+        }
+
+        g_ctx->end_frame();
+        g_ctx->present();
+
         SDL_Delay(16);
     }
-    SDL_DestroyWindow(g_win); SDL_Quit();
+
+    destroy_scene_3();
+    font_manager::instance().set_device(nullptr);
+    ctx_holder.reset();
+    SDL_DestroyWindow(g_sdl_win);
+    TTF_Quit();
+    SDL_Quit();
     std::cout << "  Phase B 完成 (用户退出)\n";
 }
 

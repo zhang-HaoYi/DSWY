@@ -1,0 +1,297 @@
+#pragma once
+
+#include "../base.h"
+#include "../../core/ui_renderer.h"
+#include "../../core/ui_event.h"
+#include "../../core/font_manager.h"
+#include "../../theme.h"
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace ui {
+namespace control {
+
+struct list_item {
+    std::string text;
+    std::string subtitle;
+    color text_color = color(180, 182, 190);
+    color bg_color = color::transparent();
+    color icon_color = color::transparent();
+    int icon_id = -1;
+    void* user_data = nullptr;
+    bool selected = false;
+    bool enabled = true;
+};
+
+class scroll_list : public control_base {
+public:
+    static constexpr control_type get_static_type() {
+        return control_type::list_view;
+    }
+    
+    static control_base* create() { return new scroll_list(); }
+
+    scroll_list() {
+        bounds_ = rect(0, 0, 200, 300);
+    }
+
+    control_type get_type() const override {
+        return control_type::list_view;
+    }
+
+    void add_item(const list_item& item) {
+        items_.push_back(item);
+    }
+
+    void insert_item(size_t index, const list_item& item) {
+        if (index <= items_.size()) {
+            items_.insert(items_.begin() + index, item);
+        }
+    }
+
+    void remove_item(size_t index) {
+        if (index < items_.size()) {
+            items_.erase(items_.begin() + index);
+            if (selected_index_ == static_cast<int>(index)) {
+                selected_index_ = -1;
+            } else if (selected_index_ > static_cast<int>(index)) {
+                selected_index_--;
+            }
+        }
+    }
+
+    void clear_items() {
+        items_.clear();
+        selected_index_ = -1;
+        scroll_offset_ = 0;
+    }
+
+    void set_item_text(size_t index, const std::string& text) {
+        if (index < items_.size()) {
+            items_[index].text = text;
+        }
+    }
+
+    void set_item_selected(size_t index, bool selected) {
+        if (index < items_.size()) {
+            items_[index].selected = selected;
+            if (selected) {
+                selected_index_ = static_cast<int>(index);
+            } else if (selected_index_ == static_cast<int>(index)) {
+                selected_index_ = -1;
+            }
+        }
+    }
+
+    int get_selected_index() const { return selected_index_; }
+    const list_item* get_selected_item() const {
+        if (selected_index_ >= 0 && selected_index_ < static_cast<int>(items_.size())) {
+            return &items_[selected_index_];
+        }
+        return nullptr;
+    }
+
+    size_t get_item_count() const { return items_.size(); }
+    const list_item& get_item(size_t index) const { return items_[index]; }
+
+    void set_item_height(int height) { item_height_ = height; }
+    int get_item_height() const { return item_height_; }
+
+    void set_scroll_offset(int offset) {
+        int max_scroll = (std::max)(0, static_cast<int>(items_.size()) * item_height_ - bounds_.height);
+        scroll_offset_ = std::clamp(offset, 0, max_scroll);
+    }
+
+    int get_scroll_offset() const { return scroll_offset_; }
+
+    void scroll_to_item(size_t index) {
+        if (index >= items_.size()) return;
+
+        int item_top = static_cast<int>(index) * item_height_;
+        int item_bottom = item_top + item_height_;
+
+        if (item_top < scroll_offset_) {
+            scroll_offset_ = item_top;
+        } else if (item_bottom > scroll_offset_ + bounds_.height) {
+            scroll_offset_ = item_bottom - bounds_.height;
+        }
+    }
+
+    void set_on_select(std::function<void(int)> callback) { on_select_ = callback; }
+    void set_on_double_click(std::function<void(int)> callback) { on_double_click_ = callback; }
+
+    void render(ui_renderer* renderer) override {
+        if (!visible_ || !renderer) return;
+
+        auto& pal = theme_manager::get().palette();
+        renderer->draw_rect(bounds_, pal.surface_variant, pal.outline_variant, 1);
+
+        int visible_items = bounds_.height / item_height_ + 1;
+        int start_idx = scroll_offset_ / item_height_;
+        int pixel_offset = scroll_offset_ % item_height_;
+
+        renderer->push_scissor(bounds_);
+
+        for (int vi = 0; vi < visible_items; ++vi) {
+            int idx = start_idx + vi;
+            if (idx < 0 || idx >= static_cast<int>(items_.size())) continue;
+
+            int item_y = bounds_.y + vi * item_height_ - pixel_offset;
+            if (item_y < bounds_.y - item_height_ || item_y > bounds_.y + bounds_.height) continue;
+
+            const auto& item = items_[idx];
+            rect item_rect(bounds_.x + 2, item_y, bounds_.width - 4, item_height_ - 2);
+
+            color bg = item.bg_color;
+            if (item.selected || idx == selected_index_) {
+                bg = pal.primary_container;
+            } else if (idx == hovered_index_) {
+                bg = pal.surface_variant;
+            }
+
+            if (bg != color::transparent()) {
+                renderer->draw_rect(item_rect, bg, color::transparent(), 0);
+            }
+
+            if (item.icon_id >= 0 && icon_color_ != color::transparent()) {
+                rect icon_rect(item_rect.x + 4, item_rect.y + 4, item_height_ - 10, item_height_ - 10);
+                renderer->draw_rect(icon_rect, item.icon_color != color::transparent() ? item.icon_color : icon_color_, color::transparent(), 0);
+            }
+
+            int text_x = item_rect.x + (item.icon_id >= 0 ? item_height_ - 2 : 8);
+            color text_clr = item.enabled ? item.text_color : pal.on_surface_variant;
+            int text_baseline_y = item_rect.y + (item_height_ - 2) / 2;
+            auto* fnt = font_manager::instance().get_default_font();
+            if (fnt) {
+                text_baseline_y = item_rect.y + (item_height_ - 2 + fnt->get_ascent() - fnt->get_descent()) / 2;
+            }
+            renderer->draw_text(item.text, point(text_x, text_baseline_y), fnt, text_clr);
+
+            if (!item.subtitle.empty()) {
+                renderer->draw_text(item.subtitle, point(text_x, item_rect.y + item_height_ / 2 + 2), fnt, pal.on_surface_variant);
+            }
+        }
+
+        renderer->pop_scissor();
+
+        render_scrollbar(renderer);
+    }
+
+    bool handle_event(ui_event& e) override {
+        if (!enabled_ || !visible_) return false;
+
+        auto* m = e.mouse();
+        if (!m) return false;
+
+        if (!bounds_.contains(m->x, m->y)) {
+            hovered_index_ = -1;
+            return false;
+        }
+
+        if (e.type == ui_event_type::mouse_wheel) {
+            int delta = m->wheel_y * item_height_;
+            int max_scroll = (std::max)(0, static_cast<int>(items_.size()) * item_height_ - bounds_.height);
+            scroll_offset_ = std::clamp(scroll_offset_ - delta, 0, max_scroll);
+            return true;
+        }
+
+        if (e.type == ui_event_type::mouse_motion) {
+            update_hovered_item(m->y);
+            return true;
+        }
+
+        if (e.type == ui_event_type::mouse_button_down) {
+            if (is_scrollbar_area(m->x)) {
+                is_dragging_scrollbar_ = true;
+                scrollbar_drag_start_y_ = m->y;
+                scrollbar_drag_start_offset_ = scroll_offset_;
+                return true;
+            }
+
+            int clicked_idx = get_item_at_y(m->y);
+            if (clicked_idx >= 0 && clicked_idx < static_cast<int>(items_.size())) {
+                if (items_[clicked_idx].enabled) {
+                    select_item(clicked_idx);
+                    if (on_select_) on_select_(clicked_idx);
+                }
+                return true;
+            }
+            return true;
+        }
+
+        if (e.type == ui_event_type::mouse_button_up) {
+            is_dragging_scrollbar_ = false;
+        }
+
+        return false;
+    }
+
+    void set_font(ui_font* font) {
+        if (font) font_manager::instance().register_font("default", 16, font);
+    }
+    ui_font* get_font() const { return font_manager::instance().get_default_font(); }
+    void set_icon_color(const color& c) { icon_color_ = c; }
+
+private:
+    std::vector<list_item> items_;
+    int item_height_ = 28;
+    int scroll_offset_ = 0;
+    int selected_index_ = -1;
+    int hovered_index_ = -1;
+    bool is_dragging_scrollbar_ = false;
+    int scrollbar_drag_start_y_ = 0;
+    int scrollbar_drag_start_offset_ = 0;
+    color icon_color_ = color::transparent();
+
+    std::function<void(int)> on_select_;
+    std::function<void(int)> on_double_click_;
+
+    void select_item(int index) {
+        if (selected_index_ >= 0 && selected_index_ < static_cast<int>(items_.size())) {
+            items_[selected_index_].selected = false;
+        }
+        selected_index_ = index;
+        if (index >= 0 && index < static_cast<int>(items_.size())) {
+            items_[index].selected = true;
+        }
+    }
+
+    void update_hovered_item(int mouse_y) {
+        hovered_index_ = get_item_at_y(mouse_y);
+    }
+
+    int get_item_at_y(int mouse_y) const {
+        int relative_y = mouse_y - bounds_.y + scroll_offset_;
+        int idx = relative_y / item_height_;
+        if (idx >= 0 && idx < static_cast<int>(items_.size())) {
+            return idx;
+        }
+        return -1;
+    }
+
+    bool is_scrollbar_area(int mouse_x) const {
+        int scrollbar_x = bounds_.x + bounds_.width - 12;
+        return mouse_x >= scrollbar_x && mouse_x <= bounds_.x + bounds_.width;
+    }
+
+    void render_scrollbar(ui_renderer* renderer) {
+        auto& pal = theme_manager::get().palette();
+        int content_height = static_cast<int>(items_.size()) * item_height_;
+        if (content_height <= bounds_.height) return;
+
+        int scrollbar_track_h = bounds_.height;
+        int scrollbar_thumb_h = (std::max)(20, scrollbar_track_h * bounds_.height / content_height);
+        int max_scroll = content_height - bounds_.height;
+        int scrollbar_thumb_y = bounds_.y + (scrollbar_track_h - scrollbar_thumb_h) * scroll_offset_ / (std::max)(1, max_scroll);
+
+        rect track_rect(bounds_.x + bounds_.width - 8, bounds_.y, 4, scrollbar_track_h);
+        renderer->draw_rect(track_rect, pal.outline_variant, color::transparent(), 0);
+
+        rect thumb_rect(bounds_.x + bounds_.width - 8, scrollbar_thumb_y, 4, scrollbar_thumb_h);
+        renderer->draw_rect(thumb_rect, pal.outline, color::transparent(), 0);
+    }
+};
+
+}
+}

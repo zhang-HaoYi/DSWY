@@ -1,0 +1,442 @@
+# My_lib WindowUI 模块文档
+
+**版本**: v3.1.0 · **最后更新**: 2026-06-14
+
+---
+
+## 概述
+
+WindowUI 是 My_lib 的跨平台窗口 GUI 子系统，采用三层架构：
+
+```
+适配器层: SDL2 / OpenGL / DirectX 12
+    ↓
+核心抽象: ui_renderer / ui_context / ui_event / ui_types
+    ↓
+控件体系: control_base → 20 种内置控件
+    ↓
+主题系统: theme_manager + theme_palette (Fluent / Material)
+```
+
+- **后端着色器无关**: 通过纯虚接口 `ui_renderer` 解耦绘制与后端
+- **控件组合**: 支持 `panel` 嵌套任意子控件
+- **双主题**: Fluent Design + Material Design 开箱即用
+- **事件统一**: `ui_event` 统一封装鼠标/键盘/窗口事件
+
+---
+
+## 目录结构
+
+```
+include/UI/Window/
+├── README.md                ← 本文档
+├── control.h                ← 控件系统统一入口 (包含 model 目录下所有控件)
+├── theme.h                  ← 主题系统 (theme_manager + theme_palette)
+├── scene.h                  ← 场景管理 + 内置控件注册
+│
+├── control/                 ← 控件系统
+│   ├── base.h               ← 控件基类 control_base
+│   ├── model.h              ← 控件模型 + 工厂注册表 factory_registry
+│   ├── text_input.h         ← 文本输入框控件 (v3.0 重写继承 control_base)
+│   ├── clipboard.h          ← 跨平台剪贴板操作
+│   ├── file_dialog.h        ← 跨平台文件对话框
+│   │
+│       └── model/               ← 内置控件实现 (16 种 + i18n_label)
+│       ├── button.h         ← 按钮 (filled / text / outlined 三种变体)
+│       ├── label.h          ← 标签
+│       ├── i18n_label.h     ← 国际化标签 (继承 label)
+│       ├── text_display.h   ← 文本展示 (可滚动)
+│       ├── text_editor.h    ← VSCode 风格文本编辑器 (C++ 语法高亮)
+│       ├── panel.h          ← 容器面板 + 分割面板
+│       ├── popup.h          ← 弹出窗口 / 弹出菜单
+│       ├── toolbar.h        ← 工具栏 + 状态栏
+│       ├── scroll_list.h    ← 可滚动列表
+│       ├── context_menu.h   ← 右键上下文菜单
+│       ├── checkbox.h       ← 复选框
+│       ├── progress_bar.h   ← 进度条
+│       ├── slider.h         ← 滑块
+│       ├── image.h          ← 图片控件
+│       ├── dropdown.h       ← 下拉菜单
+│       ├── container.h      ← 通用容器
+│       └── layout.h         ← 布局管理器
+│
+├── core/                    ← 核心抽象层
+│   ├── ui_core.h            ← 核心入口 / 版本字符串 (ui_get_version())
+│   ├── ui_types.h           ← 基础类型: color / rect / point / control_type 枚举
+│   ├── ui_context.h         ← UI 上下文抽象接口
+│   ├── ui_device.h          ← UI 设备抽象接口
+│   ├── ui_renderer.h        ← 渲染器抽象接口 (draw_rect / draw_text / draw_rounded_rect 等)
+│   ├── ui_event.h           ← 事件系统 (mouse_event / key_event / window_event)
+│   ├── style.h              ← CSS 风格样式系统 (style 基类)
+│   └── font_manager.h       ← 字体管理器 (单例, 统一字体查找)
+│
+├── adapter/                 ← 窗口适配器层
+│   ├── ui_window_adapter.h  ← 适配器基类
+│   ├── sdl2_window_adapter.h
+│   ├── opengl_window_adapter.h
+│   └── dx12_window_adapter.h
+│
+├── backend/                 ← 后端实现
+│   ├── backend_registry.h   ← 后端注册中心 (工厂模式)
+│   ├── sdl2/                ← SDL2 后端 (全功能)
+│   │   ├── sdl2_backend.h
+│   │   ├── sdl2_context.h
+│   │   ├── sdl2_renderer.h
+│   │   ├── sdl2_device.h
+│   │   ├── sdl2_font.h
+│   │   └── sdl2_texture.h
+│   └── rhi/                 ← RHI 后端 (基于渲染硬件接口)
+│       ├── rhi_backend.h
+│       ├── rhi_ui_context.h
+│       ├── rhi_ui_device.h
+│       ├── rhi_ui_renderer.h
+│       ├── rhi_ui_font_impl.h
+│       └── rhi_ui_texture_impl.h
+│
+└── utils/
+    ├── color.h              ← 颜色工具函数
+    ├── geometry.h           ← 几何工具
+    └── event_converter.h    ← 事件转换辅助
+```
+
+---
+
+## 核心类型
+
+### `color` (ui_types.h)
+
+统一 RGBA 8-bit 结构体，所有控件均使用 `color`（v3.0 已消除 `uint32_t` 遗留）：
+
+```cpp
+struct color {
+    uint8_t r, g, b, a;
+
+    static color transparent();         // {0,0,0,0}
+    static color white();               // {255,255,255,255}
+    static color from_hex(uint32_t);    // 0xRRGGBB 或 0xRRGGBBAA
+    color with_alpha(uint8_t a) const;  // 透明通道覆写
+    color lighter(float factor) const;  // 变亮
+};
+```
+
+透明度检查约定（控件渲染使用）：
+- `if (bg.a > 0)` 绘制背景
+- `if (border.a > 0)` 绘制边框
+- `color::transparent()` 作为"未设置/使用主题色"的默认值
+
+### `rect` 与 `point`
+
+```cpp
+struct point { int x, y; };
+struct rect {
+    int x, y, width, height;
+    bool contains(int px, int py) const;
+};
+```
+
+### `control_type` 枚举
+
+当前已全部实现的 20 种控件类型：
+
+完整枚举状态映射：
+
+| 枚举值 | 状态 | 实现文件 |
+|--------|------|---------|
+| `button` | ✅ 已实现 | `model/button.h` |
+| `label` | ✅ 已实现 | `model/label.h` |
+| `i18n_label` | ✅ 已实现 | `model/i18n_label.h` |
+| `text_display` | ✅ 已实现 | `model/text_display.h` |
+| `text_editor` | ✅ 已实现 | `model/text_editor.h` |
+| `text_input` | ✅ 已实现 | `text_input.h` |
+| `panel` | ✅ 已实现 | `model/panel.h` |
+| `split_panel` | ✅ 已实现 | `model/panel.h` |
+| `popup_menu` | ✅ 已实现 | `model/popup.h` |
+| `toolbar` | ✅ 已实现 | `model/toolbar.h` |
+| `status_bar` | ✅ 已实现 | `model/toolbar.h` |
+| `scroll_view` | ✅ 已实现 | `model/scroll_list.h` |
+| `list_view` | ✅ 已实现 | `model/scroll_list.h` |
+| `context_menu` | ✅ 已实现 | `model/context_menu.h` |
+| `layout` | ✅ 已实现 | `model/layout.h` |
+| `checkbox` | ✅ 已实现 | `model/checkbox.h` |
+| `slider` | ✅ 已实现 | `model/slider.h` |
+| `progress_bar` | ✅ 已实现 | `model/progress_bar.h` |
+| `image` | ✅ 已实现 | `model/image.h` |
+| `dropdown` | ✅ 已实现 | `model/dropdown.h` |
+| `container` | ✅ 已实现 | `model/container.h` |
+
+---
+
+## 控件体系
+
+### 基类 `control_base` (control/base.h)
+
+所有控件的统一基类，提供：
+
+```cpp
+// ===== 生命周期 =====
+virtual void render(ui_renderer* renderer);   // 绘制
+virtual void update(int delta_ms);             // 帧更新 (可选)
+
+// ===== 属性 =====
+virtual void set_text(const std::string& text);
+virtual const std::string& get_text() const;
+virtual void set_font(ui_font* font);          // v3.0 新增：基类空实现
+virtual ui_font* get_font() const;             // v3.0 新增：基类返回 nullptr
+void set_position(int x, int y);
+void set_size(int w, int h);
+int get_x() const; int get_y() const;
+int get_width() const; int get_height() const;
+void set_enabled(bool e);
+void set_visible(bool v);
+bool is_visible() const { return visible_; }
+bool is_enabled() const { return enabled_; }
+
+// ===== 事件 (虚方法, 控件重写) =====
+virtual bool on_mouse_down(ui_event& e);
+virtual bool on_mouse_up(ui_event& e);
+virtual bool on_mouse_move(ui_event& e);
+virtual bool on_mouse_enter();
+virtual bool on_mouse_leave();
+virtual bool on_key_down(ui_event& e);
+virtual bool on_key_up(ui_event& e);
+virtual bool on_text_input(ui_event& e);
+
+// ===== 命中检测 =====
+bool hit_test(int x, int y) const;
+bool hit_test(const point& p) const;
+```
+
+### 控件一览
+
+| 控件 | 文件 | 关键特性 |
+|------|------|---------|
+| **Button** | `model/button.h` | 3 种变体 (filled/text/outlined)，4 状态 (normal/hover/pressed/disabled) |
+| **Label** | `model/label.h` | 文本标签，阴影，主题色自动 |
+| **i18n Label** | `model/i18n_label.h` | Label 子类，自动翻译 text |
+| **Text Input** | `text_input.h` | 单行输入，占位文本，密码模式，验证器 (v3.0 继承 control_base) |
+| **Text Display** | `model/text_display.h` | 可滚动文本展示 |
+| **Text Editor** | `model/text_editor.h` | VSCode 风格，C++ 语法高亮，行号 |
+| **Panel** | `model/panel.h` | 容器面板 (可嵌套)，标题栏 |
+| **Split Panel** | `model/panel.h` | 双面板，可拖拽分割条 |
+| **Popup** | `model/popup.h` | 模态弹窗，自定义按钮 |
+| **Toolbar** | `model/toolbar.h` | 工具栏，项目/分隔符，激活状态 |
+| **Status Bar** | `model/toolbar.h` | 状态栏，多段布局 |
+| **Scroll List** | `model/scroll_list.h` | 可滚动项目列表，支持图标 |
+| **Context Menu** | `model/context_menu.h` | 右键菜单，键盘导航，滚动条 |
+| **Layout** | `model/layout.h` | 水平/垂直/网格布局 |
+| **Checkbox** | `model/checkbox.h` | 三态复选框（unchecked/checked/partial），on_change 回调 |
+| **Progress Bar** | `model/progress_bar.h` | 确定/不确定进度条，可选百分比文字 |
+| **Slider** | `model/slider.h` | 水平滑块，步长对齐，拖拽交互，on_change 回调 |
+| **Image** | `model/image.h` | 图片展示，文件加载/纹理指针，4 种缩放模式 |
+| **Dropdown** | `model/dropdown.h` | 下拉菜单（ComboBox），项目列表，选中回调 |
+| **Container** | `model/container.h` | 通用子控件容器，无标题栏，支持滚动裁剪 |
+
+### 用法示例
+
+#### Button
+
+```cpp
+#include "UI/Window/control/model/button.h"
+using namespace ui;
+
+control::button btn;
+btn.set_position(100, 50);
+btn.set_size(120, 36);
+btn.set_text("Click Me");
+btn.set_style_variant(control::button_style_variant::filled);
+btn.set_on_click([]() { /* 点击回调 */ });
+```
+
+#### Panel 嵌套控件
+
+```cpp
+control::panel pnl;
+pnl.set_position(10, 10);
+pnl.set_size(300, 200);
+pnl.set_text("Panel Title");  // 转发到 set_title，等价于 set_title()
+
+auto* btn = new control::button();
+btn->set_text("Nested Button");
+pnl.add_child(btn);
+```
+
+#### Text Input (v3.0 API)
+
+```cpp
+#include "UI/Window/control/text_input.h"
+
+control::text_input input;
+input.set_position(50, 50);
+input.set_size(200, 32);
+input.set_placeholder("Enter your name...");
+input.set_max_length(20);
+input.set_on_change([](const std::string& s) { /* 实时变化 */ });
+input.set_on_submit([](const std::string& s) { /* 回车提交 */ });
+input.set_text("default value");
+input.set_password_mode(true);        // 密码模式
+input.set_read_only(false);
+
+// 通过基类指针访问 (验证虚函数一致性)
+control::control_base* base = &input;
+base->set_text("via base");
+assert(base->get_text() == "via base");
+```
+
+#### Context Menu (v3.0 API)
+
+```cpp
+control::context_menu menu;
+menu.add_item("Open", [this]() { open_file(); }, "Ctrl+O");     // 新重载
+menu.add_action("Save", [this]() { save_file(); }, "Ctrl+S");   // 向后兼容
+menu.add_separator();
+menu.add_item(full_item);  // 完整菜单项
+```
+
+#### Text Editor
+
+```cpp
+control::text_editor editor;
+editor.set_text("int main() {\n    return 0;\n}");
+
+// 获取全文 (v3.0 新增)
+std::string code = editor.get_text();
+```
+
+---
+
+## 样式与主题
+
+所有控件颜色来自 `theme_manager` 单例，支持运行时的主题切换。
+
+**v3.0 颜色规范**：
+- 控件内部结构体（如 `toolbar_item`）的默认颜色改为 `color::transparent()`
+- 渲染时若 `a == 0`，则从当前主题 `pal` 自动解析：
+  - `bg_color.a > 0 ? bg_color : pal.surface_variant` 
+  - `text_color.a > 0 ? text_color : pal.on_surface`
+- 这消除了硬编码 RGB，支持动态主题切换
+
+```cpp
+// main() 中设置
+theme_manager::get().set_theme(theme_type::material_light);
+
+// 获取主题色板
+auto& pal = theme_manager::get().palette();
+color button_bg = pal.primary;
+color surface = pal.surface;
+```
+
+### 内置主题
+
+| 主题 | theme_type | 风格 |
+|------|-----------|------|
+| Fluent Dark | `fluent_dark` | 深色，蓝紫主色 |
+| Fluent Light | `fluent_light` | 浅色，蓝紫主色 |
+| Material Dark | `material_dark` | 深色，蓝绿主色 |
+| Material Light | `material_light` | 浅色，蓝绿主色 |
+
+---
+
+## 后端支持
+
+| 后端 | 适配器 | 状态 |
+|------|--------|------|
+| SDL2 | `sdl2_window_adapter`, `sdl2_backend` | ✅ 全功能 |
+| DirectX 12 | `dx12_window_adapter`, `rhi_backend` | ✅ 渲染+纹理 |
+| OpenGL | `opengl_window_adapter`, `rhi_backend` | ✅ 渲染+纹理 |
+
+后端通过 `backend_registry` 注册，`scene` 统一管理：
+
+```cpp
+auto scene = ui::control::scene();
+scene.init(sdl_adapter);
+    // 或
+    scene.init(dx12_adapter);
+```
+
+### Scene 生命周期
+
+`scene` 提供状态机管理，支持四种过渡状态。场景可被 `scene_manager` 堆栈管理：
+
+| 方法 | 说明 |
+|------|------|
+| `init(adapter)` | 初始化场景（绑定窗口适配器） |
+| `on_enter()` | 进入场景时调用（启动动画 / 重置状态） |
+| `on_exit()` | 离开场景时调用（暂停 / 保存状态） |
+| `on_pause()` | 窗口失焦（暂停计时器 / 渲染） |
+| `on_resume()` | 重新获得焦点（恢复计时器） |
+| `update(delta_ms)` | 每帧更新所有控件（帧率独立） |
+| `render()` | 渲染所有控件到当前后端 |
+
+
+---
+
+## 测试
+
+| 文件 | 内容 | 运行方式 |
+|------|------|---------|
+| `test_theme.cpp` | 主题 API 单元测试 (40 项，含 Group 10 API 一致性) | `test_theme.exe` |
+| `test_theme_window.cpp` | 可视化主题/控件演示 (SDL2 窗口) | `test_theme_window.exe` |
+| `test_editor.cpp` | 文本编辑器单元测试 (C++ 语法高亮、行号、滚动) | `test_editor.exe` |
+| `test_editor_window.cpp` | 文本编辑器可视化演示 (SDL2 窗口) | `test_editor_window.exe` |
+
+**Group 10 (API 一致性)** 覆盖：
+- `text_input`：继承关系、set_text/get_text 往返、基类虚函数分发、占位符、max_length、clear、类型
+- `panel` / `popup`：set_text 转发到 title 验证
+- `text_editor`：get_text 往返验证
+- `context_menu`：add_item(text,callback) 重载验证
+
+---
+
+## 更新记录
+
+- **v3.1.0 (2026-06-14)**：控件体系补全（6 种新控件）
+  - 新增 `checkbox`：三态复选框，主题化颜色，on_change 回调
+  - 新增 `progress_bar`：确定/不确定模式，可选百分比文字
+  - 新增 `slider`：水平拖拽滑块，步长对齐，on_change 回调
+  - 新增 `image`：文件加载与纹理指针，4 种缩放模式（fit/fill/stretch/center）
+  - 新增 `dropdown`：ComboBox 风格下拉列表，项目管理/选中回调
+  - 新增 `container`：无标题栏通用容器，子控件管理，滚动裁剪
+  - 6 种控件全部注册到 factory_registry，可工厂创建
+  - 20/20 内置控件完整覆盖所有预定义 control_type
+
+- **v3.0.1 (2026-06-13)**：README 全量更新
+  - 补充 Scene 生命周期文档
+  - 完善 control_type 枚举状态映射表（14 已实现 / 6 未实现）
+  - 补全测试清单（新增 test_editor_window）
+  - 同步目录结构描述（14 控件）
+
+- **v3.0.0 (2026-06-13)**：API 一致性审查与重构
+  - `text_input` 重写继承 `control_base`，`uint32_t`→`color` 颜色体系
+  - `control_base` 新增 `virtual set_font()/get_font()`，消除 7 处重复
+  - `panel`/`popup` 新增 `set_text()/get_text()`→`set_title()` 转发
+  - `text_editor` 新增 `get_text()` 全文拼接 + `cached_text_` 缓存
+  - `context_menu` 新增 `add_item(text,callback)` 重载，`add_action` 委派
+  - `toolbar`/`split_panel`/`popup_button` 消除 6 处硬编码 RGB → 运行时从主题 `pal` 解析
+  - 修复 `context_menu::render_scrollbar()` 中 `pal` 未声明的预存 bug
+  - `test_theme.cpp` 新增 14 项 API 一致性测试（Group 10）
+  - 40/40 测试全部通过
+
+- **v2.3.0 (2026-06-04)**：新增 `text_editor` 控件
+  - VSCode Dark+ 主题配色方案
+  - C++ 语法高亮（关键字、字符串、注释、数字、预处理器指令）
+  - 行号显示与光标定位
+  - 滚动支持与多行文本处理
+
+- **v2.2.0 (2026-06-04)**：完成阶段二 控件重构
+  - 引入 `control_base` 统一基类
+  - 完成 panel 子控件管理
+  - 新增 scene 场景管理与控件注册
+
+- **v2.1.0 (2026-06-03)**：主题系统
+  - Fluent / Material 设计语言主题
+  - 运行时可切换主题
+  - 全局调色板管理
+
+- **v2.0.0 (2026-06-01)**：基础 API 重构
+  - 引入 `ui_renderer` 抽象接口
+  - 统一的颜色、事件、样式系统
+
+- **v1.0.0 (2026-05-06)**：初始版本
+  - 基础窗口创建与事件处理
+  - 简单绘图与控件支持
+  - SDL2 后端实现
