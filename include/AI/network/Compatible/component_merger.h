@@ -200,6 +200,7 @@ public:
     }
     
 private:
+    std::mutex mtx_;
     std::map<std::string, interface_spec> interfaces_;
     std::vector<integration_result> merge_history_;
     

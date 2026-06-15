@@ -2,6 +2,7 @@
 # 渲染硬件接口模块（依赖 message, config, file）
 
 add_library(mylib_rhi STATIC
+    active_device.cpp
     event_manager.cpp
     shader_loader.cpp
     web_rhi_bridge.cpp

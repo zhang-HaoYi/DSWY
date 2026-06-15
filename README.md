@@ -189,6 +189,7 @@ cmake --build build --target ai_cli
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-06-15 | **RHI 对外抽象去后端特有词汇 (Step 9)** — CV_frame GPU 后端公有头去除 GL/DX12 依赖，实现完全隔离到编译单元 |
 | 2026-06-15 | **多窗口系统 + 窗口主题** — window_manager/window_context/window_theme/window_titlebar |
 | 2026-06-13 | **Window UI 控件 API 审查重构** — 6 种新控件，40 项测试全通过 |
 | 2026-06-12 | 终端 UI 重构 — 代码量减少 53%，API 简化，OpenCode 主题 |

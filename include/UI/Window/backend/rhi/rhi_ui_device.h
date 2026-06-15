@@ -125,7 +125,7 @@ namespace ui {
         }
 
         std::string get_device_name() const override {
-            return "RHI OpenGL UI Device";
+            return m_device_name;
         }
 
         ui_backend_type get_backend_type() const override {
@@ -162,6 +162,7 @@ namespace ui {
         ui_renderer* m_renderer;
         rhi_ui_font_impl m_default_font;
         bool m_default_font_loaded = false;
+        std::string m_device_name = "RHI UI Device";
 
         mutable std::mutex m_texture_mutex;
         size_t m_texture_count = 0;

@@ -243,6 +243,7 @@ public:
     }
     
 private:
+    std::mutex mtx_;
     std::map<std::string, third_party_request> requests_;
     std::vector<integrated_library> integrated_libraries_;
     

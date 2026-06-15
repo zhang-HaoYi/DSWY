@@ -5,6 +5,7 @@
 #include "rhi_ui_renderer.h"
 #include "rhi_ui_device.h"
 #include "rhi_ui_font_impl.h"
+#include "../../../../rhi/active_device.h"
 #include <memory>
 #include <functional>
 #include <chrono>
@@ -140,16 +141,21 @@ namespace ui {
         /**
          * @brief 提交当前帧到 GPU
          * 
-         * 当前 Phase 4 完成前，UI 渲染器直接使用 OpenGL 进行绘制。
-         * 调用 glFlush() 确保所有待处理的 OpenGL 命令被提交到 GPU 执行，
-         * 从而保证在后续 swap 或组合时画面内容已就绪。
+         * 优先通过 RHI 抽象接口提交（跨后端），无 RHI 设备时降级到 glFlush。
          * 
          * @note 若接入外部窗口，实际的缓冲区交换 (SwapBuffers) 由外部管理，
          *       本方法仅负责提交渲染命令，不执行 swap 操作。
          */
         void present() override {
-            // 确保 OpenGL 命令被提交到 GPU，避免 swap 时画面未就绪
-            glFlush();
+            auto* dev = rhi::get_active_device();
+            if (dev) {
+                // 通过 RHI command_buffer 统一提交流程
+                auto cmd = dev->create_command_pool()->create_command_buffer();
+                cmd->submit_and_wait();
+            } else {
+                // 降级到传统 OpenGL 提交
+                glFlush();
+            }
         }
 
         ui_device* get_device() override { return m_device.get(); }

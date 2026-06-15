@@ -71,7 +71,7 @@ hash_library::hash_library(const std::string& name, const library_info& info)
 
 bool hash_library::load_from_folder(const fs::path& folder_path, bool recursive) {
     if (!fs::exists(folder_path) || !fs::is_directory(folder_path)) {
-        print(MES::_err, "[image_hash] 无效文件夹: {}", folder_path.string());
+        print(MES::_err, "[image_hash] 无效文件夹: " + folder_path.string());
         return false;
     }
 
@@ -79,25 +79,37 @@ bool hash_library::load_from_folder(const fs::path& folder_path, bool recursive)
     std::vector<std::pair<fs::path, uid::UID>> image_files;
 
     auto options = fs::directory_options::skip_permission_denied;
-    auto flags = recursive
-        ? fs::directory_iterator::recursive | options
-        : fs::directory_iterator(options);
 
-    for (auto& entry : fs::directory_iterator(folder_path, flags)) {
-        if (!entry.is_regular_file()) continue;
-        if (!is_image_file(entry.path())) continue;
+    if (recursive) {
+        for (auto& entry : fs::recursive_directory_iterator(folder_path, options)) {
+            if (!entry.is_regular_file()) continue;
+            if (!is_image_file(entry.path())) continue;
 
-        cv::Mat img = cv::imread(entry.path().string(), cv::IMREAD_COLOR);
-        if (img.empty()) continue;
+            cv::Mat img = cv::imread(entry.path().string(), cv::IMREAD_COLOR);
+            if (img.empty()) continue;
 
-        uid::UID uid;
-        uid.generate();
-        images.push_back({img, uid});
-        image_files.push_back({entry.path(), uid});
+            uid::UID uid;
+            uid.generate();
+            images.push_back({img, uid});
+            image_files.push_back({entry.path(), uid});
+        }
+    } else {
+        for (auto& entry : fs::directory_iterator(folder_path, options)) {
+            if (!entry.is_regular_file()) continue;
+            if (!is_image_file(entry.path())) continue;
+
+            cv::Mat img = cv::imread(entry.path().string(), cv::IMREAD_COLOR);
+            if (img.empty()) continue;
+
+            uid::UID uid;
+            uid.generate();
+            images.push_back({img, uid});
+            image_files.push_back({entry.path(), uid});
+        }
     }
 
     if (images.empty()) {
-        print(MES::_err, "[image_hash] 文件夹中未找到图片: {}", folder_path.string());
+        print(MES::_err, "[image_hash] 文件夹中未找到图片: " + folder_path.string());
         return false;
     }
 
@@ -120,8 +132,8 @@ bool hash_library::load_from_folder(const fs::path& folder_path, bool recursive)
     info_.updated_at = current_time_string();
 
     save();
-    print(MES::_ok, "[image_hash] 从文件夹加载 {} 张图片到素材库 '{}'",
-          images.size(), name_);
+    print(MES::_inf, "[image_hash] 从文件夹加载 " + std::to_string(images.size()) +
+          " 张图片到素材库 '" + info_.name + "'");
     return true;
 }
 
@@ -164,27 +176,38 @@ uid::UID hash_library::add_image(const cv::Mat& image, uid::UID uid, const std::
 
 void hash_library::add_images_from_folder(const fs::path& folder_path, bool recursive) {
     if (!fs::exists(folder_path) || !fs::is_directory(folder_path)) {
-        print(MES::_err, "[image_hash] 无效文件夹: {}", folder_path.string());
+        print(MES::_err, "[image_hash] 无效文件夹: " + folder_path.string());
         return;
     }
 
     std::vector<std::pair<cv::Mat, uid::UID>> images;
 
     auto options = fs::directory_options::skip_permission_denied;
-    auto flags = recursive
-        ? fs::directory_iterator::recursive | options
-        : fs::directory_iterator(options);
 
-    for (auto& entry : fs::directory_iterator(folder_path, flags)) {
-        if (!entry.is_regular_file()) continue;
-        if (!is_image_file(entry.path())) continue;
+    if (recursive) {
+        for (auto& entry : fs::recursive_directory_iterator(folder_path, options)) {
+            if (!entry.is_regular_file()) continue;
+            if (!is_image_file(entry.path())) continue;
 
-        cv::Mat img = cv::imread(entry.path().string(), cv::IMREAD_COLOR);
-        if (img.empty()) continue;
+            cv::Mat img = cv::imread(entry.path().string(), cv::IMREAD_COLOR);
+            if (img.empty()) continue;
 
-        uid::UID uid;
-        uid.generate();
-        images.push_back({img, uid});
+            uid::UID uid;
+            uid.generate();
+            images.push_back({img, uid});
+        }
+    } else {
+        for (auto& entry : fs::directory_iterator(folder_path, options)) {
+            if (!entry.is_regular_file()) continue;
+            if (!is_image_file(entry.path())) continue;
+
+            cv::Mat img = cv::imread(entry.path().string(), cv::IMREAD_COLOR);
+            if (img.empty()) continue;
+
+            uid::UID uid;
+            uid.generate();
+            images.push_back({img, uid});
+        }
     }
 
     if (images.empty()) return;

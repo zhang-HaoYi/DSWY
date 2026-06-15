@@ -66,6 +66,16 @@ namespace directx12 {
             return m_resource;
         }
 
+        // 纹理视图不支持 readback，调用方应使用 staging 机制
+        bool readback_pixels(
+            void* /*dst*/, texture_format /*fmt*/,
+            uint32_t /*x*/, uint32_t /*y*/,
+            uint32_t /*w*/, uint32_t /*h*/,
+            [[maybe_unused]] uint32_t /*mip_level*/ = 0
+        ) override {
+            return false;
+        }
+
         ID3D12Resource* get_resource() const { return m_resource; }
 
     private:

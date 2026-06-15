@@ -14,10 +14,18 @@
 - **Compatible**：兼容层，支持YOLOv8等模型
 - **UI/Terminal**：终端用户界面模块
 
-## 当前状态 (2026-06-13)
+## 当前状态 (2026-06-15)
 
 ### 最近完成
-1. **Window UI 控件 API 审查与重构** ✅
+1. **RHI 对外抽象去后端特有词汇 — Step 9 (CV_frame GPU 后端重构)** ✅
+   - `gpu_backend.h` 公有头去除所有 GL/DX12 后端具体头文件
+   - 后端实现完全隔离到 `gpu_backend.cpp` 编译单元（匿名命名空间）
+   - `gpu_backend_decl.h` 保持与主头文件一致，删除旧的 `_opengl/_dx12` 私有方法声明
+   - 公有头仅依赖 RHI 抽象层（`rhi/rhi.h`, `rhi/compute_shader.h`, `rhi/active_device.h`）
+   - `mylib_cv_frame_gpu` 和 `example_cv_frame_gpu` 编译通过
+   - 同步修复 `hash_library.cpp` 中 2 处 `directory_iterator::recursive` API 误用及 `print` 格式化调用
+
+2. **Window UI 控件 API 审查与重构** ✅
    - 完成三阶段重构：架构统一 → API 对齐 → 透明度与样式统一
    - `text_input` 重写继承 `control_base`，`uint32_t`→`color` 体系
    - `control_base` 新增 `set_font`/`get_font` 虚方法，消除 7 处重复
@@ -81,6 +89,7 @@
      - `text_display` 自动换行：`set_word_wrap()`、中/英文字符宽度区分、多行渲染
 
 ### 进行中
+- **AI 模块 RHI 计算管线兼容** — `compatible_gpu_backend.h` 引用 RHI 计算管线时存在编译问题，需修复 `m_dispatcher` 等定义缺失
 - Window UI 基础设施改进（统一测试运行器、焦点管理、子控件遍历）
 - GPU反向传播实现
 

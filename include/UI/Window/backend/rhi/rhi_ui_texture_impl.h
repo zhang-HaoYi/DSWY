@@ -21,7 +21,7 @@
 namespace ui {
 
     // RHI 后端纹理实现 - 合并后的统一 ui_texture 实现
-    // 支持：从文件加载、从原始像素数据创建、包装已有 OpenGL 纹理对象
+    // 支持：从文件加载、从原始像素数据创建、包装已有纹理对象、RHI 设备纹理
     class rhi_ui_texture : public ui_texture {
     public:
         // 从文件路径加载纹理
@@ -49,6 +49,11 @@ namespace ui {
         rhi_ui_texture(GLuint texture_id, int width, int height, bool owns = false)
             : m_texture_id(texture_id), m_width(width), m_height(height),
               m_format(texture_format::rgba8), m_owns_texture(owns), m_valid(true) {}
+
+        // 从 RHI texture 构造（Step 8: 统一 RHI/GL 双路径）
+        rhi_ui_texture(std::unique_ptr<rhi::texture> rhi_tex, int width, int height, texture_format fmt = texture_format::rgba8)
+            : m_texture_id(0), m_width(width), m_height(height), m_format(fmt),
+              m_rhi_tex(std::move(rhi_tex)), m_owns_texture(true), m_valid(true) {}
 
         ~rhi_ui_texture() override {
             destroy();
@@ -107,10 +112,13 @@ namespace ui {
         }
 
         void* get_native_handle() const override {
+            // RHI 路径优先
+            if (m_rhi_tex) return m_rhi_tex->get_native_handle();
+            // Legacy GL 路径
             return reinterpret_cast<void*>(static_cast<intptr_t>(m_texture_id));
         }
 
-        unsigned int get_gl_texture_id() const override {
+        unsigned int get_gl_texture_id() const {
             return static_cast<unsigned int>(m_texture_id);
         }
 
@@ -159,6 +167,9 @@ namespace ui {
 
     private:
         void destroy() {
+            // RHI 纹理由 unique_ptr 自动管理
+            m_rhi_tex.reset();
+            // Legacy GL 纹理
             if (m_texture_id != 0 && m_owns_texture) {
                 glDeleteTextures(1, &m_texture_id);
             }
@@ -253,6 +264,8 @@ namespace ui {
         std::string m_path;
         bool m_owns_texture = true;
         bool m_valid = false;
+        // Step 8: RHI 纹理（优先路径，由 unique_ptr 管理生命周期）
+        std::unique_ptr<rhi::texture> m_rhi_tex;
     };
 
     inline std::unique_ptr<rhi_ui_texture> create_rhi_texture(const std::string& path) {
@@ -302,7 +315,7 @@ namespace ui {
             return m_rhi_tex ? m_rhi_tex->get_native_handle() : nullptr;
         }
 
-        unsigned int get_gl_texture_id() const override {
+        unsigned int get_gl_texture_id() const {
             // 从原生句柄中提取 OpenGL 纹理 ID（仅 OpenGL 后端有效）
             void* handle = get_native_handle();
             return handle ? static_cast<unsigned int>(reinterpret_cast<uintptr_t>(handle)) : 0;

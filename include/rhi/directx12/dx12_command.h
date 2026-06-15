@@ -162,8 +162,11 @@ namespace directx12 {
             m_command_list->DrawInstanced(vertex_count, instance_count, 0, 0);
         }
 
-        void draw_indexed(uint32_t index_count, uint32_t instance_count = 1) override {
-            m_command_list->DrawIndexedInstanced(index_count, instance_count, 0, 0, 0);
+        void draw_indexed(uint32_t index_count, uint32_t instance_count = 1,
+                         uint32_t first_index = 0, int32_t vertex_offset = 0,
+                         uint32_t first_instance = 0) override {
+            m_command_list->DrawIndexedInstanced(index_count, instance_count, 
+                                                  first_index, vertex_offset, first_instance);
         }
 
         void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) override {
@@ -550,6 +553,57 @@ namespace directx12 {
             m_command_list->RSSetScissorRects(1, &rect);
         }
 
+        // ===== UI 渲染所需方法（跨后端统一接口）=====
+
+        void set_graphics_uniform_matrix4f(
+            uint32_t location, const float* matrix
+        ) override {
+            // DX12: 通过根常量传递矩阵数据
+            m_command_list->SetGraphicsRoot32BitConstants(
+                location, 16, matrix, 0);
+        }
+
+        void set_graphics_uniform_int(
+            uint32_t location, int value
+        ) override {
+            // DX12: 通过根常量传递单个 int
+            m_command_list->SetGraphicsRoot32BitConstant(
+                location, static_cast<UINT>(value), 0);
+        }
+
+        void bind_graphics_texture(
+            uint32_t slot, texture* tex
+        ) override {
+            // DX12: 通过描述符表绑定纹理 SRV
+            // 需要从纹理中获取 SRV CPU 句柄，此处为存根实现
+            // 完整实现需要 dx12_texture 暴露其 SRV 描述符句柄
+            (void)slot;
+            (void)tex;
+        }
+
+        void set_blend_state(
+            bool enabled,
+            blend_factor src_color,
+            blend_factor dst_color,
+            blend_factor src_alpha,
+            blend_factor dst_alpha
+        ) override {
+            // DX12: 混合状态在 PSO 创建时预设
+            // 此方法记录混合状态供后续 PSO 切换时重建
+            m_blend_enabled = enabled;
+            m_blend_src_color = src_color;
+            m_blend_dst_color = dst_color;
+            m_blend_src_alpha = src_alpha;
+            m_blend_dst_alpha = dst_alpha;
+        }
+
+        void set_blend_color(
+            float r, float g, float b, float a
+        ) override {
+            const float blend_factor[4] = {r, g, b, a};
+            m_command_list->OMSetBlendFactor(blend_factor);
+        }
+
     private:
         ID3D12Device* m_device;
         ComPtr<ID3D12CommandAllocator> m_allocator;
@@ -558,6 +612,12 @@ namespace directx12 {
         bool m_is_recording;
         dx12_graphics_pipeline* m_current_pipeline;
         D3D12_PRIMITIVE_TOPOLOGY m_current_primitive_topology;
+        // 混合状态缓存（DX12 PSO 动态切换用）
+        bool m_blend_enabled = false;
+        blend_factor m_blend_src_color = blend_factor::src_alpha;
+        blend_factor m_blend_dst_color = blend_factor::one_minus_src_alpha;
+        blend_factor m_blend_src_alpha = blend_factor::one;
+        blend_factor m_blend_dst_alpha = blend_factor::one_minus_src_alpha;
     };
 
     class dx12_command_pool : public command_pool {

@@ -122,13 +122,18 @@ namespace opengl {
             glDrawArraysInstanced(primitive, 0, vertex_count, instance_count);
         }
 
-        void draw_indexed(uint32_t index_count, uint32_t instance_count = 1) override {
+        void draw_indexed(uint32_t index_count, uint32_t instance_count = 1,
+                         uint32_t first_index = 0, int32_t vertex_offset = 0,
+                         uint32_t first_instance = 0) override {
             if (!m_current_pipeline) {
                 throw rhi_error("未绑定图形管线");
             }
 
             GLenum primitive = gl_utils::to_gl_primitive(m_current_pipeline->get_create_info().input_assembly.topology);
-            glDrawElementsInstanced(primitive, index_count, GL_UNSIGNED_INT, nullptr, instance_count);
+            size_t offset = first_index * sizeof(uint32_t);
+            glDrawElementsInstancedBaseVertexBaseInstance(primitive, index_count, GL_UNSIGNED_INT,
+                                                         reinterpret_cast<void*>(offset),
+                                                         instance_count, vertex_offset, first_instance);
         }
 
         void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) override {
@@ -315,20 +320,6 @@ namespace opengl {
             }
         }
 
-        // 扩展功能：绘制索引（带所有参数）
-        void draw_indexed(uint32_t index_count, uint32_t instance_count, 
-                         uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) {
-            if (!m_current_pipeline) {
-                throw rhi_error("未绑定图形管线");
-            }
-
-            GLenum primitive = gl_utils::to_gl_primitive(m_current_pipeline->get_create_info().input_assembly.topology);
-            size_t offset = first_index * sizeof(uint32_t); // 假设使用uint32索引
-            glDrawElementsInstancedBaseVertexBaseInstance(primitive, index_count, GL_UNSIGNED_INT, 
-                                                         reinterpret_cast<void*>(offset), 
-                                                         instance_count, vertex_offset, first_instance);
-        }
-
         // 扩展功能：绑定纹理
         void bind_texture(uint32_t unit, gl_texture* texture, gl_sampler* sampler = nullptr) {
             if (texture) {
@@ -344,6 +335,63 @@ namespace opengl {
             if (buffer) {
                 glBindBufferBase(GL_UNIFORM_BUFFER, binding, buffer->get_gl_buffer());
             }
+        }
+
+        // ===== 新增：图形管线 uniform 与混合状态方法 =====
+
+        void set_graphics_uniform_matrix4f(
+            uint32_t location, const float* matrix
+        ) override {
+            if (m_current_shader) {
+                GLuint program = m_current_shader->get_gl_program();
+                glProgramUniformMatrix4fv(program, static_cast<GLint>(location),
+                                         1, GL_FALSE, matrix);
+            }
+        }
+
+        void set_graphics_uniform_int(
+            uint32_t location, int value
+        ) override {
+            if (m_current_shader) {
+                GLuint program = m_current_shader->get_gl_program();
+                glProgramUniform1i(program, static_cast<GLint>(location), value);
+            }
+        }
+
+        void bind_graphics_texture(
+            uint32_t slot, texture* tex
+        ) override {
+            auto* gl_tex = dynamic_cast<gl_texture*>(tex);
+            if (gl_tex) {
+                glActiveTexture(GL_TEXTURE0 + slot);
+                glBindTexture(gl_tex->get_gl_target(), gl_tex->get_gl_texture());
+            }
+        }
+
+        void set_blend_state(
+            bool enabled,
+            blend_factor src_color,
+            blend_factor dst_color,
+            blend_factor src_alpha,
+            blend_factor dst_alpha
+        ) override {
+            if (enabled) {
+                glEnable(GL_BLEND);
+                glBlendFuncSeparate(
+                    gl_utils::to_gl_blend_factor(src_color),
+                    gl_utils::to_gl_blend_factor(dst_color),
+                    gl_utils::to_gl_blend_factor(src_alpha),
+                    gl_utils::to_gl_blend_factor(dst_alpha)
+                );
+            } else {
+                glDisable(GL_BLEND);
+            }
+        }
+
+        void set_blend_color(
+            float r, float g, float b, float a
+        ) override {
+            glBlendColor(r, g, b, a);
         }
 
         // ===== Phase 4c/d: 图形管线与缓冲区绑定抽象接口实现 =====

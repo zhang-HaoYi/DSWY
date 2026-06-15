@@ -180,6 +180,16 @@ namespace directx12 {
                 void upload_data(const void* /*data*/, uint32_t /*mip_level*/) override {}
                 void* get_native_handle() const override { return nullptr; }
 
+                // 交换链纹理 readback 不支持（需通过 swapchain present 后读回）
+                bool readback_pixels(
+                    void* /*dst*/, texture_format /*fmt*/,
+                    uint32_t /*x*/, uint32_t /*y*/,
+                    uint32_t /*w*/, uint32_t /*h*/,
+                    [[maybe_unused]] uint32_t /*mip_level*/ = 0
+                ) override {
+                    return false;
+                }
+
                 uint32_t get_image_index() const { return m_image_index; }
                 bool is_swapchain_texture() const { return true; }
 

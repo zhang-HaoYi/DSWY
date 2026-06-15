@@ -190,6 +190,7 @@ public:
     
 private:
     eval_level level_;
+    std::mutex mtx_;
     std::map<std::string, operator_eval_result> cache_;
     std::map<std::string, performance_baseline> baselines_;
     std::function<void(const std::string&, const operator_eval_result&)> callback_;

@@ -110,6 +110,32 @@ namespace directx12 {
             return m_resource ? m_resource->GetGPUVirtualAddress() : 0;
         }
 
+        // readback: DX12 缓冲区读回（需要资源位于 CPU 可访问堆）
+        bool readback_data(void* dst, size_t size, size_t offset = 0) override {
+            if (!dst || size == 0) return false;
+            if (offset + size > m_size) return false;
+            if (!m_resource) return false;
+            
+            D3D12_HEAP_PROPERTIES heap_props = {};
+            m_resource->GetHeapProperties(&heap_props, nullptr);
+            if (heap_props.Type != D3D12_HEAP_TYPE_READBACK && 
+                heap_props.Type != D3D12_HEAP_TYPE_UPLOAD) {
+                print(MES::_war, "<DX12_Buffer> readback_data: 缓冲区不在 CPU 可访问堆上");
+                return false;
+            }
+            
+            D3D12_RANGE range = { offset, offset + size };
+            void* mapped = nullptr;
+            HRESULT hr = m_resource->Map(0, &range, &mapped);
+            if (FAILED(hr) || !mapped) return false;
+            
+            memcpy(dst, static_cast<uint8_t*>(mapped) + offset, size);
+            
+            D3D12_RANGE empty_range = { 0, 0 };
+            m_resource->Unmap(0, &empty_range);
+            return true;
+        }
+
     private:
         size_t m_size;
         buffer_type m_type;
@@ -219,6 +245,18 @@ namespace directx12 {
         // 获取原生句柄（返回 ID3D12Resource*）
         void* get_native_handle() const override {
             return m_resource.Get();
+        }
+
+        // readback: DX12 纹理读回需要 staging 缓冲区，此处返回 false
+        // 调用方应使用 dx12_texture_staging 进行读回操作
+        bool readback_pixels(
+            void* /*dst*/, texture_format /*fmt*/,
+            uint32_t /*x*/, uint32_t /*y*/,
+            uint32_t /*w*/, uint32_t /*h*/,
+            [[maybe_unused]] uint32_t /*mip_level*/ = 0
+        ) override {
+            print(MES::_war, "<DX12_Texture> readback_pixels: 请使用 dx12_texture_staging 进行读回");
+            return false;
         }
 
         D3D12_CPU_DESCRIPTOR_HANDLE get_rtv_handle() const {

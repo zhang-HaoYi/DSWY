@@ -7,6 +7,7 @@
 #include "glew_init.h"
 #include <memory>
 #include <vector>
+#include <cstring>
 
 namespace rhi {
 namespace opengl {
@@ -99,6 +100,22 @@ namespace opengl {
 
         buffer_type get_type() const override {
             return m_type;
+        }
+
+        // GPU→CPU 读回缓冲区数据
+        bool readback_data(void* dst, size_t size, size_t offset = 0) override {
+            if (!dst || size == 0 || offset + size > m_size) return false;
+            glBindBuffer(m_gl_target, m_buffer_id);
+            void* mapped = glMapBufferRange(m_gl_target, static_cast<GLintptr>(offset),
+                                            static_cast<GLsizeiptr>(size), GL_MAP_READ_BIT);
+            if (!mapped) {
+                glBindBuffer(m_gl_target, 0);
+                return false;
+            }
+            memcpy(dst, mapped, size);
+            glUnmapBuffer(m_gl_target);
+            glBindBuffer(m_gl_target, 0);
+            return true;
         }
 
         // 上传数据到缓冲区
@@ -225,6 +242,24 @@ namespace opengl {
             }
 
             glBindTexture(m_gl_target, 0);
+        }
+
+        // GPU→CPU 纹理像素读回
+        bool readback_pixels(
+            void* dst, texture_format fmt,
+            uint32_t x, uint32_t y,
+            uint32_t w, uint32_t h,
+            uint32_t mip_level = 0
+        ) override {
+            if (!dst) return false;
+            glBindTexture(m_gl_target, m_texture_id);
+            GLenum gl_format = gl_utils::to_gl_format(fmt);
+            GLenum gl_type = gl_utils::to_gl_type(fmt);
+            // 使用兼容性更好的 glGetTexImage（通过绑定纹理操作）
+            glGetTexImage(m_gl_target, static_cast<GLint>(mip_level),
+                         gl_format, gl_type, dst);
+            glBindTexture(m_gl_target, 0);
+            return true;
         }
 
         // 获取原生句柄（返回 OpenGL 纹理 ID）

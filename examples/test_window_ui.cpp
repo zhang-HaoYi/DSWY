@@ -249,13 +249,13 @@ void A2_set_active_unknown() {
 void A2_on_changed() {
     TEST("on_changed 回调触发");
     auto& tm = theme_manager::get();
-    int called = 0;
-    auto cb = [&](const theme&) { called++; };
+    auto called = std::make_shared<int>(0);
+    auto cb = [called](const theme&) { (*called)++; };
     tm.on_changed(cb);
     auto names = tm.themes();
     if (names.size() >= 2) {
         tm.set_active(names[1].first);
-        CHECK(called >= 1, "回调应被触发");
+        CHECK(*called >= 1, "回调应被触发");
         tm.set_active(names[0].first);
     }
     PASS();
@@ -741,7 +741,6 @@ static void run_phase_a() {
 #include "UI/Window/backend/sdl2/sdl2_context.h"
 #include "UI/Window/core/font_manager.h"
 #include "UI/Window/scene.h"
-#include "UI/Window/window_titlebar.h"
 #include "UI/Window/control/model/label.h"
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
@@ -757,8 +756,6 @@ static ui_font* g_title_font = nullptr;
 static ui_font* g_body_font  = nullptr;
 static ui_font* g_mono_font  = nullptr;
 
-static window_titlebar g_titlebar;
-
 static std::unique_ptr<ui::scene> g_ctrl_scene;
 static bool  g_ctrl_inited = false;
 static std::unique_ptr<ui::scene> g_edit_scene;
@@ -769,6 +766,11 @@ static SDL_Renderer* g_sdl_ren  = nullptr;
 static SDL_Window*   g_win2     = nullptr;
 static SDL_Renderer* g_ren2     = nullptr;
 static float g_scene_time = 0.0f;
+
+// 场景4 标题栏交互状态
+static rect g_s4_close_btn, g_s4_max_btn, g_s4_min_btn, g_s4_tb_rect;
+static bool g_s4_dragging = false;
+static int  g_s4_drag_off_x = 0, g_s4_drag_off_y = 0;
 
 // ===== 字体 =====
 static void init_fonts() {
@@ -944,10 +946,10 @@ static void render_scene_4() {
     g_ren->draw_rounded_rect(win_rect, 8, style::default_bg(), style::default_text().with_alpha(80), 2);
 
     // ===== 标题栏 =====
-    rect tb(100, 110, 800, 36);
+    g_s4_tb_rect = rect(100, 110, 800, 36);
     // 背景：使用醒目的主色调（区别于窗口背景）
     color tb_bg = style::default_primary().darker(0.2f);
-    g_ren->draw_rect(tb, tb_bg);
+    g_ren->draw_rect(g_s4_tb_rect, tb_bg);
 
     // 图标：左侧 16x16 方块
     g_ren->draw_rounded_rect({110, 120, 16, 16}, 3, color::white());
@@ -959,18 +961,18 @@ static void render_scene_4() {
     // 三个按钮 (关闭/最大化/最小化)
     int btn_y = 110 + (36 - 24) / 2;  // 标题栏居中
     // 关闭按钮 (红色)
-    rect close_btn(852, btn_y, 36, 24);
-    g_ren->draw_rounded_rect(close_btn, 4, color::from_hex(0xE81123));
+    g_s4_close_btn = rect(852, btn_y, 36, 24);
+    g_ren->draw_rounded_rect(g_s4_close_btn, 4, color::from_hex(0xE81123));
     g_ren->draw_text("X", {865, btn_y + 3}, g_body_font, color::white());
 
     // 最大化按钮
-    rect max_btn(812, btn_y, 36, 24);
-    g_ren->draw_rounded_rect(max_btn, 4, color::from_hex(0x3D3D3D));
+    g_s4_max_btn = rect(812, btn_y, 36, 24);
+    g_ren->draw_rounded_rect(g_s4_max_btn, 4, color::from_hex(0x3D3D3D));
     g_ren->draw_text("□", {822, btn_y + 3}, g_body_font, color::white());
 
     // 最小化按钮
-    rect min_btn(772, btn_y, 36, 24);
-    g_ren->draw_rounded_rect(min_btn, 4, color::from_hex(0x3D3D3D));
+    g_s4_min_btn = rect(772, btn_y, 36, 24);
+    g_ren->draw_rounded_rect(g_s4_min_btn, 4, color::from_hex(0x3D3D3D));
     g_ren->draw_text("—", {785, btn_y + 3}, g_body_font, color::white());
 
     // ===== 内容区域 =====
@@ -1169,9 +1171,6 @@ static void run_phase_b() {
     font_manager::instance().set_device(dev);
     init_fonts();
 
-    // 标题栏初始化
-    g_titlebar.set_title("自绘标题栏测试");
-
     g_run = true;
     g_scene = 1;
     g_scene_time = 0.0f;
@@ -1201,6 +1200,7 @@ static void run_phase_b() {
                         Uint32 f = SDL_GetWindowFlags(g_sdl_win);
                         bool bordered = (f & SDL_WINDOW_BORDERLESS) ? false : true;
                         SDL_SetWindowBordered(g_sdl_win, bordered ? SDL_TRUE : SDL_FALSE);
+                        std::cout << "  [场景2] 无边框 " << (bordered ? "OFF" : "ON") << "\n";
                     }
                     if (k == SDLK_F11) {
                         Uint32 f = SDL_GetWindowFlags(g_sdl_win);
@@ -1214,12 +1214,44 @@ static void run_phase_b() {
                     }
                 }
                 if (k == SDLK_t) {
-                    theme_manager::get().toggle_light_dark();
+                    auto& tm = theme_manager::get();
+                    std::string before = tm.active().name;
+                    tm.toggle_light_dark();
+                    std::cout << "  [场景2] 主题: " << before << " → " << tm.active().name << "\n";
                 }
                 // 场景5 R重置
                 if (k == SDLK_r && g_scene == 5) {
                     g_ctrl_scene = std::make_unique<scene>();
                     g_ctrl_inited = false;
+                }
+            }
+
+            // 场景4 标题栏交互（仅启停拖拽，不设窗口位置）
+            if (g_scene == 4) {
+                if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                    int mx = ev.button.x, my = ev.button.y;
+                    if (g_s4_close_btn.contains(mx, my)) {
+                        std::cout << "  [标题栏] 关闭按钮\n";
+                    } else if (g_s4_max_btn.contains(mx, my)) {
+                        std::cout << "  [标题栏] 最大化/还原\n";
+                    } else if (g_s4_min_btn.contains(mx, my)) {
+                        std::cout << "  [标题栏] 最小化\n";
+                    } else if (g_s4_tb_rect.contains(mx, my)) {
+                        g_s4_dragging = true;
+                        int gmx, gmy;
+                        SDL_GetGlobalMouseState(&gmx, &gmy);
+                        int wx, wy;
+                        SDL_GetWindowPosition(g_sdl_win, &wx, &wy);
+                        g_s4_drag_off_x = gmx - wx;
+                        g_s4_drag_off_y = gmy - wy;
+                        std::cout << "  [标题栏] 开始拖拽\n";
+                    }
+                }
+                if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {
+                    if (g_s4_dragging) {
+                        g_s4_dragging = false;
+                        std::cout << "  [标题栏] 释放拖拽\n";
+                    }
                 }
             }
 
@@ -1246,6 +1278,17 @@ static void run_phase_b() {
         // 场景5/6 懒初始化
         if (g_scene == 5 && !g_ctrl_inited) init_scene_5();
         if (g_scene == 6 && !g_edit_inited) init_scene_6();
+
+        // 渲染前：场景4标题栏拖拽（帧同步，使用绝对鼠标坐标）
+        if (g_s4_dragging) {
+            int gmx, gmy;
+            Uint32 btn = SDL_GetGlobalMouseState(&gmx, &gmy);
+            if (!(btn & SDL_BUTTON(SDL_BUTTON_LEFT))) {
+                g_s4_dragging = false; // 鼠标在窗口外释放
+            } else {
+                SDL_SetWindowPosition(g_sdl_win, gmx - g_s4_drag_off_x, gmy - g_s4_drag_off_y);
+            }
+        }
 
         // 渲染
         g_ctx->begin_frame();

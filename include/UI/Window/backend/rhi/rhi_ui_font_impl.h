@@ -3,6 +3,7 @@
 #include "../../core/ui_context.h"
 #include "../../core/ui_device.h"
 #include "rhi_ui_renderer.h"
+#include "../../../../rhi/active_device.h"
 #include <GL/glew.h>
 #include <memory>
 #include <vector>
@@ -298,7 +299,10 @@ namespace ui {
     class rhi_ui_font_impl : public ui_font {
     public:
         struct glyph_data {
-            GLuint texture_id = 0;
+            // RHI 纹理（优先路径，当 RHI 设备可用时使用）
+            std::unique_ptr<rhi::texture> rhi_texture;
+            // 遗留 GL 纹理 ID（降级路径，当无 RHI 设备时使用）
+            void* legacy_gl_texture_id = nullptr;
             int width = 0;
             int height = 0;
             int x_offset = 0;

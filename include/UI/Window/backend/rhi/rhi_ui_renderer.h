@@ -6,7 +6,6 @@
 #include "../../../../rhi/utils/utf8.h"
 #include "../../../../rhi/device.h"
 #include "../../../../rhi/resources.h"
-#include <GL/glew.h>
 #include <memory>
 #include <vector>
 #include <stack>
@@ -15,7 +14,10 @@
 
 namespace ui {
     class rhi_ui_font_impl;
-    using rhi::utf8_decode_next; // 从独立工具头文件引入 UTF-8 解码函数
+    using rhi::utf8_decode_next;
+
+    // 前向声明：OpenGL 状态 PIMPL（在 .cpp 中定义，避免公有头暴露 GL 类型）
+    struct ui_renderer_opengl_state;
 }
 
 namespace ui {
@@ -43,16 +45,8 @@ namespace ui {
 
     class rhi_ui_renderer : public ui_renderer {
     public:
-        rhi_ui_renderer() 
-            : m_vao(0), m_vbo(0), m_ibo(0), m_shader_program(0),
-              m_current_texture(0), m_white_texture(0),
-              m_current_width(0), m_current_height(0),
-              m_draw_call_count(0), m_vertex_count(0),
-              m_in_batch(false) {}
-
-        ~rhi_ui_renderer() override {
-            shutdown();
-        }
+        rhi_ui_renderer();
+        ~rhi_ui_renderer() override;
 
         bool initialize(int width, int height);
         // Phase 4a: RHI 设备感知初始化（后端无关，逐步替代直接 GL 调用）
@@ -99,15 +93,14 @@ namespace ui {
         void destroy_texture(ui_texture* texture);
 
     private:
-        // ===== OpenGL 传统路径成员 =====
-        GLuint m_vao;
-        GLuint m_vbo;
-        GLuint m_ibo;
-        GLuint m_shader_program;
-        GLint m_projection_location;
-        GLint m_texture_location;
-        GLuint m_current_texture;  // 当前绑定的纹理，用于批次刷新
-        GLuint m_white_texture;    // 1x1 白色纹理，用于无纹理绘制
+        // ===== OpenGL 状态 PIMPL（在 .cpp 中定义，避免公有头暴露 GL 类型）=====
+        std::unique_ptr<ui_renderer_opengl_state> m_gl_state;
+        // 纹理句柄（void*，GL 后端时为 GLuint cast）
+        void* m_current_texture_handle = nullptr;
+        void* m_white_texture_handle = nullptr;
+        // uniform 位置（uint32_t，跨后端兼容）
+        uint32_t m_projection_location = 0;
+        uint32_t m_texture_location = 0;
 
         int m_current_width;
         int m_current_height;
@@ -126,14 +119,14 @@ namespace ui {
         rhi_rendering_resources m_rhi_res;   // Phase 4c/4d: RHI 渲染资源
 
         // ===== 辅助方法 =====
-        GLuint get_gl_texture_id(ui_texture* tex);
+        void* get_texture_native_handle(ui_texture* tex);
         bool create_shader_program();
         void create_buffers();
         void apply_scissor(const rect& r);
         void add_rect_quad(const rect& r, const color& c);
-        void add_textured_quad(const rect& r, GLuint texture_id, const color& tint);
+        void add_textured_quad(const rect& r, void* texture_id, const color& tint);
         // 支持自定义 UV 坐标的纹理四边形
-        void add_textured_quad(const rect& r, GLuint texture_id, const color& tint,
+        void add_textured_quad(const rect& r, void* texture_id, const color& tint,
                                float u0, float v0, float u1, float v1);
         // 圆角矩形三角化: 将圆角矩形分解为矩形+角弧（保持batch兼容）
         void add_rounded_rect_vertices(const rect& r, int radius, const color& fill);

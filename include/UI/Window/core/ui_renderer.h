@@ -169,9 +169,6 @@ namespace ui {
 
         // 获取原生纹理句柄
         virtual void* get_native_handle() const = 0;
-
-        // 获取 OpenGL 纹理 ID（后端无关接口提供默认实现返回 0）
-        virtual unsigned int get_gl_texture_id() const { return 0; }
     };
 
     // 绘制命令结构（用于批处理）

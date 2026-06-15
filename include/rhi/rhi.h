@@ -30,6 +30,7 @@
 #include "context.h"
 #include "device.h"
 #include "resources.h"
+#include "active_device.h"
 #include "window/rhi_utils.h"
 #include "backend_registry.h"
 

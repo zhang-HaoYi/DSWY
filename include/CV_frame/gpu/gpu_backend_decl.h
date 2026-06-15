@@ -81,23 +81,47 @@ public:
     std::string get_backend_summary() const;
 
 private:
+    // 内部辅助（实现在 gpu_backend.cpp）
     bool create_pipelines();
     gpu_backend_type select_backend(gpu_backend_type preferred);
-    bool is_dx12_available();
-    bool is_opengl_available();
-    std::unique_ptr<rhi::context> create_context(gpu_backend_type type);
     void update_device_info();
-    static std::string backend_type_to_string(gpu_backend_type type);
 
-    cv::Mat upscale_opengl(const cv::Mat& input, int dst_width, int dst_height,
-                           const scaling_config& config);
-    cv::Mat upscale_dx12(const cv::Mat& input, int dst_width, int dst_height,
-                         const scaling_config& config);
-    cv::Mat compute_optical_flow_opengl(const cv::Mat& prev, const cv::Mat& curr,
-                                         const interpolation_config& config);
-    cv::Mat motion_compensate_opengl(const cv::Mat& frame, const cv::Mat& flow, float time_ratio);
-    cv::Mat blend_frames_opengl(const cv::Mat& frame1, const cv::Mat& frame2, float time_ratio);
+    // 简单工具方法（inline）
+    bool is_dx12_available() {
+#ifdef _WIN32
+        return rhi::backend_registry::instance().is_backend_registered(rhi::backend_type::directx12);
+#else
+        return false;
+#endif
+    }
 
+    bool is_opengl_available() {
+        return rhi::backend_registry::instance().is_backend_registered(rhi::backend_type::opengl);
+    }
+
+    std::unique_ptr<rhi::context> create_context(gpu_backend_type type) {
+        switch (type) {
+#ifdef _WIN32
+            case gpu_backend_type::directx12:
+                return rhi::create_context(rhi::backend_type::directx12);
+#endif
+            case gpu_backend_type::opengl:
+                return rhi::create_context(rhi::backend_type::opengl);
+            default:
+                return nullptr;
+        }
+    }
+
+    static std::string backend_type_to_string(gpu_backend_type type) {
+        switch (type) {
+            case gpu_backend_type::directx12: return "DirectX12";
+            case gpu_backend_type::opengl: return "OpenGL";
+            case gpu_backend_type::vulkan: return "Vulkan";
+            default: return "None";
+        }
+    }
+
+    // 成员变量
     bool m_initialized = false;
     gpu_backend_type m_backend_type = gpu_backend_type::none;
     std::unique_ptr<rhi::context> m_context;

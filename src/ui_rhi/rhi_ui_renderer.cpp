@@ -9,13 +9,40 @@
 #include <algorithm>
 #include <cstring>
 
+// PIMPL：OpenGL 渲染状态（避免公有头暴露 GL 类型）
+struct ui::ui_renderer_opengl_state {
+    GLuint vao = 0;
+    GLuint vbo = 0;
+    GLuint ibo = 0;
+    GLuint shader_program = 0;
+    GLuint current_texture = 0;  // 当前绑定的纹理
+    GLuint white_texture = 0;    // 1x1 白色纹理
+};
+
 namespace ui {
+
+    // ============================================================
+    // 构造/析构（必须在 .cpp 定义，PIMPL 需要完整类型）
+    // ============================================================
+    rhi_ui_renderer::rhi_ui_renderer()
+        : m_current_width(0), m_current_height(0),
+          m_draw_call_count(0), m_vertex_count(0),
+          m_in_batch(false) {
+        for (int i = 0; i < 16; ++i) m_projection[i] = 0.0f;
+    }
+
+    rhi_ui_renderer::~rhi_ui_renderer() {
+        shutdown();
+    }
 
     // ============================================================
     // 初始化与资源管理
     // ============================================================
 
     bool rhi_ui_renderer::initialize(int width, int height) {
+        // 创建 PIMPL OpenGL 状态
+        m_gl_state = std::make_unique<ui_renderer_opengl_state>();
+
         m_current_width = width;
         m_current_height = height;
 
@@ -241,25 +268,23 @@ void main() {
 
     void rhi_ui_renderer::shutdown() {
         // 清理 OpenGL 传统资源
-        if (m_vao != 0) {
-            glDeleteVertexArrays(1, &m_vao);
-            m_vao = 0;
-        }
-        if (m_vbo != 0) {
-            glDeleteBuffers(1, &m_vbo);
-            m_vbo = 0;
-        }
-        if (m_ibo != 0) {
-            glDeleteBuffers(1, &m_ibo);
-            m_ibo = 0;
-        }
-        if (m_shader_program != 0) {
-            glDeleteProgram(m_shader_program);
-            m_shader_program = 0;
-        }
-        if (m_white_texture != 0) {
-            glDeleteTextures(1, &m_white_texture);
-            m_white_texture = 0;
+        if (m_gl_state) {
+            if (m_gl_state->vao != 0) {
+                glDeleteVertexArrays(1, &m_gl_state->vao);
+            }
+            if (m_gl_state->vbo != 0) {
+                glDeleteBuffers(1, &m_gl_state->vbo);
+            }
+            if (m_gl_state->ibo != 0) {
+                glDeleteBuffers(1, &m_gl_state->ibo);
+            }
+            if (m_gl_state->shader_program != 0) {
+                glDeleteProgram(m_gl_state->shader_program);
+            }
+            if (m_gl_state->white_texture != 0) {
+                glDeleteTextures(1, &m_gl_state->white_texture);
+            }
+            m_gl_state.reset();
         }
 
         // Phase 4c: 清理 RHI 资源（按依赖顺序逆序清理）
@@ -295,7 +320,9 @@ void main() {
         m_vertex_count = 0;
         m_vertices.clear();
         m_indices.clear();
-        m_current_texture = 0;
+        if (m_gl_state) {
+            m_gl_state->current_texture = 0;
+        }
 
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
@@ -420,8 +447,9 @@ void main() {
     void rhi_ui_renderer::draw_texture(ui_texture* tex, const rect& dest, const rect* src, const color& tint) {
         if (!tex) return;
 
-        GLuint tex_id = get_gl_texture_id(tex);
-        if (tex_id == 0) return;
+        void* native_handle = get_texture_native_handle(tex);
+        if (!native_handle) return;
+        GLuint tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(native_handle));
 
         if (src) {
             // 根据 src 区域计算 UV 坐标
@@ -432,19 +460,20 @@ void main() {
                 float v0 = static_cast<float>(src->y) / tex_h;
                 float u1 = static_cast<float>(src->x + src->width) / tex_w;
                 float v1 = static_cast<float>(src->y + src->height) / tex_h;
-                add_textured_quad(dest, tex_id, tint, u0, v0, u1, v1);
+                add_textured_quad(dest, native_handle, tint, u0, v0, u1, v1);
                 return;
             }
         }
 
-        add_textured_quad(dest, tex_id, tint);
+        add_textured_quad(dest, native_handle, tint);
     }
 
     void rhi_ui_renderer::draw_image(ui_texture* tex, const rect& dest, ui_scale_mode mode, float angle, const color& tint) {
         if (!tex) return;
 
-        GLuint tex_id = get_gl_texture_id(tex);
-        if (tex_id == 0) return;
+        void* native_handle = get_texture_native_handle(tex);
+        if (!native_handle) return;
+        GLuint tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(native_handle));
 
         if (angle != 0.0f) {
             // 旋转绘制
@@ -481,7 +510,7 @@ void main() {
             m_indices.push_back(base_index + 2);
             m_indices.push_back(base_index + 3);
 
-            m_current_texture = tex_id;
+            m_gl_state->current_texture = tex_id;
             return;
         }
 
@@ -520,7 +549,7 @@ void main() {
             }
         }
 
-        add_textured_quad(actual_dest, tex_id, tint);
+        add_textured_quad(actual_dest, native_handle, tint);
     }
 
     void rhi_ui_renderer::draw_line(const point& p1, const point& p2, const color& c, int width) {
@@ -583,10 +612,10 @@ void main() {
         }
 
         // 确保 white texture 模式（回退到 0，同 add_rect_quad 逻辑）
-        if (m_current_texture != 0 && !m_vertices.empty()) {
+        if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
             flush_batch();
         }
-        m_current_texture = 0;
+        m_gl_state->current_texture = 0;
 
         // 方案B-RHI: 三角化圆角矩形（矩形+角弧三角扇，保持批次兼容）
         if (border.a > 0 && border_width > 0) {
@@ -616,10 +645,10 @@ void main() {
         };
 
         // 确保 white texture 模式
-        if (m_current_texture != 0 && !m_vertices.empty()) {
+        if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
             flush_batch();
         }
-        m_current_texture = 0;
+        m_gl_state->current_texture = 0;
 
         int blur_span = 1 + elevation;
         for (int layer = 0; layer < 3; layer++) {
@@ -640,10 +669,10 @@ void main() {
         const color& bottom_left, const color& bottom_right) {
         if (r.width <= 0 || r.height <= 0) return;
         // 利用shader插值：四边形每顶点设不同颜色
-        if (m_current_texture != 0 && !m_vertices.empty()) {
+        if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
             flush_batch();
         }
-        m_current_texture = 0;
+        m_gl_state->current_texture = 0;
         add_gradient_quad(r, top_left, top_right, bottom_left, bottom_right);
     }
 
@@ -697,36 +726,24 @@ void main() {
     // ============================================================
 
     ui_texture* rhi_ui_renderer::create_texture(int width, int height, const void* data) {
-        // Phase 4b: 当 RHI 设备可用时，通过 device 创建纹理
+        // Step 8: 统一 RHI/GL 双路径纹理创建
         if (m_rhi_device) {
             rhi::extents3d ext = { static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1 };
-            auto tex_type = rhi::texture_type::texture_2d;
-            auto tex_fmt = rhi::texture_format::r8g8b8a8_unorm;
-            auto tex_usage = rhi::texture_usage::sampled;
             auto rhi_tex = m_rhi_device->create_texture(
-                tex_type, tex_fmt, ext, 1, 1, tex_usage
+                rhi::texture_type::texture_2d,
+                rhi::texture_format::r8g8b8a8_unorm,
+                ext, 1, 1, rhi::texture_usage::sampled | rhi::texture_usage::transfer_dst
             );
             if (rhi_tex) {
                 if (data) {
                     rhi_tex->upload_data(data);
                 }
-                auto* ui_tex = new rhi_backed_ui_texture(std::move(rhi_tex), width, height, texture_format::rgba8);
-                return ui_tex;
+                // 统一使用 rhi_ui_texture（RHI 构造路径）
+                return new rhi_ui_texture(std::move(rhi_tex), width, height);
             }
-            // RHI 创建失败时降级到传统 GL 路径
         }
-
-        GLuint texture_id;
-        glGenTextures(1, &texture_id);
-        glBindTexture(GL_TEXTURE_2D, texture_id);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-        glBindTexture(GL_TEXTURE_2D, 0);
-
-        return new rhi_ui_texture(texture_id, width, height);
+        // Legacy GL 降级路径
+        return new rhi_ui_texture(width, height, static_cast<const uint8_t*>(data));
     }
 
     void rhi_ui_renderer::destroy_texture(ui_texture* texture) {
@@ -737,9 +754,9 @@ void main() {
     // 私有辅助方法
     // ============================================================
 
-    GLuint rhi_ui_renderer::get_gl_texture_id(ui_texture* tex) {
-        // 直接通过虚方法获取，消除 dynamic_cast RTTI 依赖
-        return tex ? static_cast<GLuint>(tex->get_gl_texture_id()) : 0;
+    void* rhi_ui_renderer::get_texture_native_handle(ui_texture* tex) {
+        // 通过统一抽象接口获取原生句柄，消除 GL 类型依赖
+        return tex ? tex->get_native_handle() : nullptr;
     }
 
     bool rhi_ui_renderer::create_shader_program() {
@@ -808,15 +825,15 @@ void main() {
             return false;
         }
 
-        m_shader_program = glCreateProgram();
-        glAttachShader(m_shader_program, vertex_shader);
-        glAttachShader(m_shader_program, fragment_shader);
-        glLinkProgram(m_shader_program);
+        m_gl_state->shader_program = glCreateProgram();
+        glAttachShader(m_gl_state->shader_program, vertex_shader);
+        glAttachShader(m_gl_state->shader_program, fragment_shader);
+        glLinkProgram(m_gl_state->shader_program);
 
-        glGetProgramiv(m_shader_program, GL_LINK_STATUS, &success);
+        glGetProgramiv(m_gl_state->shader_program, GL_LINK_STATUS, &success);
         if (!success) {
             char info_log[512];
-            glGetProgramInfoLog(m_shader_program, 512, nullptr, info_log);
+            glGetProgramInfoLog(m_gl_state->shader_program, 512, nullptr, info_log);
             print(MES::_err, std::string("<RHI_UI_Renderer> 着色器程序链接失败: ") + info_log);
             glDeleteShader(vertex_shader);
             glDeleteShader(fragment_shader);
@@ -826,21 +843,21 @@ void main() {
         glDeleteShader(vertex_shader);
         glDeleteShader(fragment_shader);
 
-        m_projection_location = glGetUniformLocation(m_shader_program, "u_projection");
-        m_texture_location = glGetUniformLocation(m_shader_program, "u_texture");
+        m_projection_location = static_cast<uint32_t>(glGetUniformLocation(m_gl_state->shader_program, "u_projection"));
+        m_texture_location = static_cast<uint32_t>(glGetUniformLocation(m_gl_state->shader_program, "u_texture"));
 
         print(MES::_inf, "<RHI_UI_Renderer> 着色器初始化成功");
         return true;
     }
 
     void rhi_ui_renderer::create_buffers() {
-        glGenVertexArrays(1, &m_vao);
-        glGenBuffers(1, &m_vbo);
-        glGenBuffers(1, &m_ibo);
+        glGenVertexArrays(1, &m_gl_state->vao);
+        glGenBuffers(1, &m_gl_state->vbo);
+        glGenBuffers(1, &m_gl_state->ibo);
 
-        glBindVertexArray(m_vao);
+        glBindVertexArray(m_gl_state->vao);
 
-        glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, m_gl_state->vbo);
         glBufferData(GL_ARRAY_BUFFER, 65536 * sizeof(rhi_ui_vertex), nullptr, GL_STREAM_DRAW);
 
         glEnableVertexAttribArray(0);
@@ -853,14 +870,14 @@ void main() {
         glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(rhi_ui_vertex), 
                              reinterpret_cast<void*>(offsetof(rhi_ui_vertex, r)));
 
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_ibo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_gl_state->ibo);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, 196608 * sizeof(uint32_t), nullptr, GL_STREAM_DRAW);
 
         glBindVertexArray(0);
         
         // 创建 1x1 白色纹理用于无纹理绘制
-        glGenTextures(1, &m_white_texture);
-        glBindTexture(GL_TEXTURE_2D, m_white_texture);
+        glGenTextures(1, &m_gl_state->white_texture);
+        glBindTexture(GL_TEXTURE_2D, m_gl_state->white_texture);
         unsigned char white_pixel[4] = {255, 255, 255, 255};
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white_pixel);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -878,12 +895,12 @@ void main() {
 
     void rhi_ui_renderer::add_rect_quad(const rect& r, const color& c) {
         // 从纹理模式切换到无纹理模式时刷新批次
-        if (m_current_texture != 0 && !m_vertices.empty()) {
+        if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
             flush_batch();
         }
         
         // 设置为无纹理模式（使用白色纹理）
-        m_current_texture = 0;
+        m_gl_state->current_texture = 0;
         
         uint32_t base_index = static_cast<uint32_t>(m_vertices.size());
 
@@ -900,13 +917,14 @@ void main() {
         m_indices.push_back(base_index + 3);
     }
 
-    void rhi_ui_renderer::add_textured_quad(const rect& r, GLuint texture_id, const color& tint) {
+    void rhi_ui_renderer::add_textured_quad(const rect& r, void* texture_id, const color& tint) {
+        GLuint gl_tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(texture_id));
         // 纹理变化时刷新批次（包括从无纹理切换到有纹理，或不同纹理之间切换）
-        if (m_current_texture != texture_id && !m_vertices.empty()) {
+        if (m_gl_state->current_texture != gl_tex_id && !m_vertices.empty()) {
             flush_batch();
         }
         
-        m_current_texture = texture_id;
+        m_gl_state->current_texture = gl_tex_id;
 
         uint32_t base_index = static_cast<uint32_t>(m_vertices.size());
 
@@ -923,14 +941,15 @@ void main() {
         m_indices.push_back(base_index + 3);
     }
     
-    void rhi_ui_renderer::add_textured_quad(const rect& r, GLuint texture_id, const color& tint,
+    void rhi_ui_renderer::add_textured_quad(const rect& r, void* texture_id, const color& tint,
                                               float u0, float v0, float u1, float v1) {
+        GLuint gl_tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(texture_id));
         // 纹理变化时刷新批次
-        if (m_current_texture != texture_id && !m_vertices.empty()) {
+        if (m_gl_state->current_texture != gl_tex_id && !m_vertices.empty()) {
             flush_batch();
         }
 
-        m_current_texture = texture_id;
+        m_gl_state->current_texture = gl_tex_id;
 
         uint32_t base_index = static_cast<uint32_t>(m_vertices.size());
 
@@ -1040,25 +1059,25 @@ void main() {
         }
 
         // ===== 传统 OpenGL 路径 =====
-        glUseProgram(m_shader_program);
-        glUniformMatrix4fv(m_projection_location, 1, GL_FALSE, m_projection);
-        glUniform1i(m_texture_location, 0);  // 设置纹理单元 0
+        glUseProgram(m_gl_state->shader_program);
+        glUniformMatrix4fv(static_cast<GLint>(m_projection_location), 1, GL_FALSE, m_projection);
+        glUniform1i(static_cast<GLint>(m_texture_location), 0);  // 设置纹理单元 0
 
         // 绑定当前纹理或白色纹理
         glActiveTexture(GL_TEXTURE0);
-        if (m_current_texture != 0) {
-            glBindTexture(GL_TEXTURE_2D, m_current_texture);
+        if (m_gl_state->current_texture != 0) {
+            glBindTexture(GL_TEXTURE_2D, m_gl_state->current_texture);
         } else {
-            glBindTexture(GL_TEXTURE_2D, m_white_texture);
+            glBindTexture(GL_TEXTURE_2D, m_gl_state->white_texture);
         }
 
-        glBindVertexArray(m_vao);
+        glBindVertexArray(m_gl_state->vao);
 
-        glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, m_gl_state->vbo);
         glBufferData(GL_ARRAY_BUFFER, m_vertices.size() * sizeof(rhi_ui_vertex), 
                     m_vertices.data(), GL_STREAM_DRAW);
 
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_ibo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_gl_state->ibo);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, m_indices.size() * sizeof(uint32_t), 
                     m_indices.data(), GL_STREAM_DRAW);
 
@@ -1076,7 +1095,7 @@ void main() {
         glBindTexture(GL_TEXTURE_2D, 0);
     }
 
-    // Phase 4d: 通过 RHI command_buffer 刷新批次
+    // Phase 4d: 通过 RHI command_buffer 刷新批次（去 GL 化）
     void rhi_ui_renderer::flush_batch_rhi() {
         if (m_vertices.empty() || !m_rhi_res.valid) return;
 
@@ -1114,33 +1133,30 @@ void main() {
         cmdbuf->bind_graphics_pipeline(m_rhi_res.pipeline.get(),
                                        m_rhi_res.pipeline_layout.get());
 
-        // 5. 设置着色器 uniform（通过 OpenGL 后端直接设置，因 command_buffer 未抽象 uniform）
-        //    从管线中获取 GL 着色器程序句柄
-        auto* gl_pipe = dynamic_cast<rhi::opengl::gl_graphics_pipeline*>(m_rhi_res.pipeline.get());
-        if (gl_pipe && gl_pipe->get_vertex_shader()) {
-            GLuint program = gl_pipe->get_vertex_shader()->get_gl_program();
-            GLint proj_loc = glGetUniformLocation(program, "u_projection");
-            GLint tex_loc = glGetUniformLocation(program, "u_texture");
-            if (proj_loc >= 0) glUniformMatrix4fv(proj_loc, 1, GL_FALSE, m_projection);
-            if (tex_loc >= 0) glUniform1i(tex_loc, 0);
-        }
+        // 5. 设置着色器 uniform（通过 RHI command_buffer 抽象，不再直接调 GL）
+        cmdbuf->set_graphics_uniform_matrix4f(m_projection_location, m_projection);
+        cmdbuf->set_graphics_uniform_int(m_texture_location, 0);
 
-        // 6. 绑定纹理
+        // 6. 设置混合状态
+        cmdbuf->set_blend_state(true);
+
+        // 7. 绑定纹理（RHI 路径：通过 ui_texture 的 native_handle 构建 GL 绑定）
+        //    完整 RHI 纹理抽象将在 Step 7/8 实现
         glActiveTexture(GL_TEXTURE0);
-        if (m_current_texture != 0) {
-            glBindTexture(GL_TEXTURE_2D, m_current_texture);
+        if (m_gl_state->current_texture != 0) {
+            glBindTexture(GL_TEXTURE_2D, m_gl_state->current_texture);
         } else {
-            glBindTexture(GL_TEXTURE_2D, m_white_texture);
+            glBindTexture(GL_TEXTURE_2D, m_gl_state->white_texture);
         }
 
-        // 7. 绑定顶点/索引缓冲区
+        // 8. 绑定顶点/索引缓冲区
         cmdbuf->bind_vertex_buffer(0, *vbuf, 0, sizeof(rhi_ui_vertex));
         cmdbuf->bind_index_buffer(*ibuf, 0, rhi::index_type::uint32);
 
-        // 8. 执行绘制
+        // 9. 执行绘制
         cmdbuf->draw_indexed(static_cast<uint32_t>(m_indices.size()));
 
-        // 9. 结束录制并提交
+        // 10. 结束录制并提交
         cmdbuf->end();
         cmdbuf->submit_and_wait();
 

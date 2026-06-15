@@ -204,6 +204,25 @@ namespace directx12 {
             return m_staging_type;
         }
 
+        bool readback_data(void* dst, size_t size, size_t offset = 0) override {
+            if (!dst || size == 0) return false;
+            if (offset + size > m_size) return false;
+            
+            // 使用 readback 缓冲区映射读取
+            if (!m_readback_buffer) return false;
+            
+            D3D12_RANGE range = { offset, offset + size };
+            void* mapped = nullptr;
+            HRESULT hr = m_readback_buffer->Map(0, &range, &mapped);
+            if (FAILED(hr) || !mapped) return false;
+            
+            memcpy(dst, static_cast<uint8_t*>(mapped) + offset, size);
+            
+            D3D12_RANGE empty_range = { 0, 0 };
+            m_readback_buffer->Unmap(0, &empty_range);
+            return true;
+        }
+
         bool has_upload_buffer() const {
             return m_upload_buffer != nullptr;
         }

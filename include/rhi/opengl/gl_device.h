@@ -190,6 +190,21 @@ namespace opengl {
                 void upload_data(const void* /*data*/, uint32_t /*mip_level*/) override {}
                 void* get_native_handle() const override { return nullptr; }
 
+                // 交换链纹理 readback：通过 glReadPixels 从当前帧缓冲读回
+                bool readback_pixels(
+                    void* dst, texture_format fmt,
+                    uint32_t x, uint32_t y,
+                    uint32_t w, uint32_t h,
+                    [[maybe_unused]] uint32_t mip_level = 0
+                ) override {
+                    if (!dst) return false;
+                    GLenum gl_fmt = (fmt == texture_format::r8g8b8a8_unorm || fmt == texture_format::b8g8r8a8_unorm) 
+                                    ? GL_RGBA : GL_RGBA;
+                    GLenum gl_type = GL_UNSIGNED_BYTE;
+                    glReadPixels(x, y, w, h, gl_fmt, gl_type, dst);
+                    return true;
+                }
+
                 bool is_swapchain_texture() const { return true; }
 
             private:

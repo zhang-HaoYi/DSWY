@@ -25,6 +25,15 @@ namespace rhi {
 
         // 获取缓冲区类型
         virtual buffer_type get_type() const = 0;
+
+        /// GPU→CPU 读回缓冲区内容
+        /// @param dst    目标内存指针（由调用方分配）
+        /// @param size   读回字节数
+        /// @param offset 读回起始偏移
+        /// @return true 成功
+        /// OpenGL: glGetNamedBufferSubData 或 glMapNamedBufferRange(GL_MAP_READ_BIT)
+        /// DX12:   Map READBACK heap → memcpy → Unmap
+        virtual bool readback_data(void* dst, size_t size, size_t offset = 0) = 0;
     };
 
     // 纹理接口
@@ -47,6 +56,21 @@ namespace rhi {
         // OpenGL: 返回 GLuint 纹理ID
         // DX12:   返回 ID3D12Resource*
         virtual void* get_native_handle() const = 0;
+
+        /// GPU→CPU 纹理像素读回
+        /// @param dst       目标内存（由调用方分配）
+        /// @param fmt       目标像素格式
+        /// @param x,y,w,h   读回区域（全范围传 0,0,extents.width,extents.height）
+        /// @param mip_level 多级渐进层级
+        /// @return true 成功
+        /// OpenGL: glGetTextureImage
+        /// DX12:   CopyTextureRegion → staging READBACK buffer → memcpy
+        virtual bool readback_pixels(
+            void* dst, texture_format fmt,
+            uint32_t x, uint32_t y,
+            uint32_t w, uint32_t h,
+            uint32_t mip_level = 0
+        ) = 0;
     };
 
     // 采样器接口
@@ -127,7 +151,9 @@ namespace rhi {
 
         // 绘制命令
         virtual void draw(uint32_t vertex_count, uint32_t instance_count = 1) = 0;
-        virtual void draw_indexed(uint32_t index_count, uint32_t instance_count = 1) = 0;
+        virtual void draw_indexed(uint32_t index_count, uint32_t instance_count = 1,
+                                  uint32_t first_index = 0, int32_t vertex_offset = 0,
+                                  uint32_t first_instance = 0) = 0;
 
         // 计算命令
         virtual void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) = 0;
@@ -192,6 +218,47 @@ namespace rhi {
 
         /// 设置裁剪矩形
         virtual void set_scissor(int32_t x, int32_t y, uint32_t width, uint32_t height) = 0;
+
+        // ===== UI 渲染所需方法（跨后端统一接口） =====
+
+        /// 设置图形管线 uniform 4x4 矩阵
+        /// OpenGL: glProgramUniformMatrix4fv
+        /// DX12:   SetGraphicsRoot32BitConstants
+        virtual void set_graphics_uniform_matrix4f(
+            uint32_t location, const float* matrix
+        ) = 0;
+
+        /// 设置图形管线 uniform int
+        /// OpenGL: glProgramUniform1i
+        /// DX12:   SetGraphicsRoot32BitConstant
+        virtual void set_graphics_uniform_int(
+            uint32_t location, int value
+        ) = 0;
+
+        /// 绑定纹理到指定槽位
+        /// OpenGL: glActiveTexture(GL_TEXTURE0 + slot) + glBindTexture
+        /// DX12:   SetGraphicsRootDescriptorTable
+        virtual void bind_graphics_texture(
+            uint32_t slot, texture* tex
+        ) = 0;
+
+        /// 启用/禁用混合，设置混合因子
+        /// OpenGL: glEnable(GL_BLEND) + glBlendFuncSeparate
+        /// DX12:   在 PSO 中预设，此处仅开关
+        virtual void set_blend_state(
+            bool enabled,
+            blend_factor src_color = blend_factor::src_alpha,
+            blend_factor dst_color = blend_factor::one_minus_src_alpha,
+            blend_factor src_alpha = blend_factor::one,
+            blend_factor dst_alpha = blend_factor::one_minus_src_alpha
+        ) = 0;
+
+        /// 设置混合常量色
+        /// OpenGL: glBlendColor
+        /// DX12:   OMSetBlendFactor
+        virtual void set_blend_color(
+            float r, float g, float b, float a
+        ) = 0;
     };
 
     // 同步对象接口

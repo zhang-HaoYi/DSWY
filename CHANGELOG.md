@@ -7,6 +7,23 @@
 
 ---
 
+## [2026-06-15] - RHI 对外抽象去后端特有词汇 Step 9（CV_frame GPU 后端重构）
+
+### 重构
+- **gpu_backend.h**: 公有头去除所有 GL/DX12 后端具体头文件（`gl_context.h`、`dx12_device.h`、`dx12_command.h`、`dx12_texture_staging.h`）
+- **gpu_backend.cpp**: 所有后端实现完全隔离到编译单元（匿名命名空间），公有头仅依赖 RHI 抽象层
+- **gpu_backend_decl.h**: 保持与主头文件一致，删除旧的 `_opengl`/`_dx12` 私有方法声明
+- **CMakeLists.txt**: `mylib_cv_frame_gpu` 改为 STATIC 库，链接 `mylib_rhi`、`mylib_rhi_opengl`、`mylib_rhi_dx12`
+
+### 修复
+- **hash_library.cpp**: 修复 2 处 `directory_iterator::recursive` API 误用及 `print` 格式化调用，解除编译阻塞
+
+### 构建验证
+- `mylib_cv_frame_gpu` 编译通过
+- `example_cv_frame_gpu` 编译通过
+
+---
+
 ## [2026-06-15] - 多窗口系统 + 窗口主题（Phase 1-4）
 
 ### 新增

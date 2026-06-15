@@ -290,7 +290,7 @@ public:
     bool run_dfl_decode(const std::vector<float>& feature_map, std::vector<float>& decoded,
                         int batch_size, int height, int width, int channels,
                         int reg_max, int stride) {
-         (!m_gpu_available) {
+         if (!m_gpu_available) {
             m_stats.cpu_fallbacks++;
             return run_dfl_decode_cpu(feature_map, decoded,
                                      batch_size, height, width, channels, reg_max, stride);
@@ -371,8 +371,6 @@ public:
     // SiLU激活函数（GPU加速）
     bool run_silu(const std::vector<float>& input, std::vector<float>& output) {
         std::lock_guard<std::recursive_mutex> lock(mtx_);
-        std::lock_guard<std::recursive_mutex> lock(mtx_);
-        std::lock_guard<std::recursive_mutex> lock(mtx_);
         m_stats.total_ops++;
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -413,7 +411,7 @@ public:
     // 逐元素加法（残差连接，GPU加速）
     bool run_elementwise_add(const std::vector<float>& a, const std::vector<float>& b,
                              std::vector<float>& output) {
-       to start = std::chrono::high_resolution_clock::now();
+       auto start = std::chrono::high_resolution_clock::now();
 
         // 尝试GPU dispatch
         bool use_gpu = m_gpu_available && m_dispatcher && m_dispatcher->is_ready();

@@ -1,4 +1,7 @@
 #include "../../include/UI/Window/backend/rhi/rhi_ui_font_impl.h"
+#include "../../include/rhi/active_device.h"
+#include "../../include/rhi/device.h"
+#include "../../include/rhi/resources.h"
 
 #include <cstring> // memcpy
 
@@ -90,8 +93,8 @@ bool rhi_ui_font_impl::get_glyph(char32_t codepoint, ui_glyph& glyph) {
 
     glyph_data gd;
     if (rasterize_glyph(codepoint, gd)) {
-        m_glyphs[codepoint] = gd;
-        fill_glyph_from_data(gd, glyph);
+        m_glyphs[codepoint] = std::move(gd);
+        fill_glyph_from_data(m_glyphs[codepoint], glyph);
         return true;
     }
 
@@ -156,8 +159,13 @@ int rhi_ui_font_impl::get_descent() const {
 
 void rhi_ui_font_impl::cleanup() {
     for (auto& [ch, glyph] : m_glyphs) {
-        if (glyph.texture_id != 0) {
-            glDeleteTextures(1, &glyph.texture_id);
+        // RHI 纹理通过 unique_ptr 自动释放
+        glyph.rhi_texture.reset();
+        // 遗留 GL 纹理需要手动删除
+        if (glyph.legacy_gl_texture_id != nullptr) {
+            GLuint tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(glyph.legacy_gl_texture_id));
+            glDeleteTextures(1, &tex_id);
+            glyph.legacy_gl_texture_id = nullptr;
         }
     }
     m_glyphs.clear();
@@ -290,9 +298,19 @@ void rhi_ui_font_impl::fill_glyph_from_data(const glyph_data& gd, ui_glyph& glyp
     glyph.y_offset = gd.y_offset;
     glyph.advance_x = static_cast<float>(gd.advance_x);
     glyph.advance_y = static_cast<float>(gd.advance_y);
-    if (gd.texture_id != 0) {
-        auto tex = std::make_shared<rhi_ui_texture>(gd.texture_id, gd.width, gd.height);
-        tex->set_owns_texture(false); // 字形纹理由字体对象管理生命周期，wrapper 不拥有所有权
+    
+    // 获取原生 GL 纹理句柄（RHI 路径或 legacy 路径均通过 native_handle 获取 GLuint）
+    GLuint tex_id = 0;
+    if (gd.rhi_texture) {
+        void* native_handle = gd.rhi_texture->get_native_handle();
+        tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(native_handle));
+    } else if (gd.legacy_gl_texture_id != nullptr) {
+        tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(gd.legacy_gl_texture_id));
+    }
+    
+    if (tex_id != 0) {
+        auto tex = std::make_shared<rhi_ui_texture>(tex_id, gd.width, gd.height);
+        tex->set_owns_texture(false); // 字形纹理由字体对象管理生命周期
         glyph.texture = tex;
     } else {
         glyph.texture = nullptr;
@@ -305,7 +323,7 @@ void rhi_ui_font_impl::preload_common_glyphs() {
     for (int ch = 32; ch < 127; ++ch) {
         glyph_data gd;
         if (rasterize_glyph(static_cast<char32_t>(ch), gd)) {
-            m_glyphs[static_cast<char32_t>(ch)] = gd;
+            m_glyphs[static_cast<char32_t>(ch)] = std::move(gd);
         }
     }
 }
@@ -329,6 +347,7 @@ bool rhi_ui_font_impl::rasterize_glyph(char32_t codepoint, glyph_data& gd) {
         return false;
     }
 
+    // 将单通道灰度数据转换为 RGBA（白字 + alpha 通道）
     std::vector<unsigned char> rgba_data(width * height * 4);
     for (int i = 0; i < width * height; ++i) {
         rgba_data[i * 4 + 0] = 255;
@@ -337,20 +356,40 @@ bool rhi_ui_font_impl::rasterize_glyph(char32_t codepoint, glyph_data& gd) {
         rgba_data[i * 4 + 3] = bitmap[i];
     }
 
-    GLuint texture_id;
-    glGenTextures(1, &texture_id);
-    glBindTexture(GL_TEXTURE_2D, texture_id);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba_data.data());
-    glBindTexture(GL_TEXTURE_2D, 0);
+    // 尝试通过 RHI 设备创建纹理（优先路径）
+    auto* dev = rhi::get_active_device();
+    if (dev) {
+        auto tex = dev->create_texture(
+            rhi::texture_type::texture_2d,
+            rhi::texture_format::r8g8b8a8_unorm,
+            rhi::extents3d{static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1},
+            1, 1, rhi::texture_usage::sampled | rhi::texture_usage::transfer_dst
+        );
+        if (tex) {
+            tex->upload_data(rgba_data.data());
+            gd.rhi_texture = std::move(tex);
+        } else {
+            // RHI 纹理创建失败，降级为 legacy GL 纹理
+            goto create_legacy;
+        }
+    } else {
+        // 无 RHI 设备，使用 legacy GL 纹理
+create_legacy:
+        GLuint texture_id;
+        glGenTextures(1, &texture_id);
+        glBindTexture(GL_TEXTURE_2D, texture_id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba_data.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+        gd.legacy_gl_texture_id = reinterpret_cast<void*>(static_cast<uintptr_t>(texture_id));
+    }
 
     int advance, lsb;
     stbtt_GetCodepointHMetrics(m_font_info, static_cast<int>(codepoint), &advance, &lsb);
 
-    gd.texture_id = texture_id;
     gd.width = width;
     gd.height = height;
     gd.x_offset = x_offset;
