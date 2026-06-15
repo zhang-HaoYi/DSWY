@@ -202,6 +202,18 @@ namespace ui {
         void set_clear_color(const color& c) override { m_clear_color = c; }
         color get_clear_color() const override { return m_clear_color; }
 
+        // ===== Phase 1 新增：窗口属性（RHI 存根）=====
+        void set_position(int x, int y) override { /* RHI 暂不支持 */ }
+        void get_position(int& x, int& y) const override { x = 0; y = 0; }
+        void set_min_size(int w, int h) override { /* RHI 暂不支持 */ }
+        void set_max_size(int w, int h) override { /* RHI 暂不支持 */ }
+        void set_fullscreen(bool enable) override { /* RHI 暂不支持 */ }
+        void set_opacity(float opacity) override { /* RHI 暂不支持 */ }
+        float get_opacity() const override { return 1.0f; }
+        void set_always_on_top(bool enable) override { /* RHI 暂不支持 */ }
+        void set_borderless(bool enable) override { /* RHI 暂不支持 */ }
+        uint32_t get_native_window_id() const override { return 0; }
+
     private:
         bool m_initialized;
         bool m_owns_context;

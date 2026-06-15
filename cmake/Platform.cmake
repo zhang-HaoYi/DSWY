@@ -120,6 +120,7 @@ function(mylib_set_platform_compile_options target)
             /utf-8              # UTF-8编码
             /W4                 # 警告等级4
             /MP                 # 多进程编译
+            /FS                 # 强制同步PDB写入（配合/MP防止C1041）
             $<$<CONFIG:Debug>:/Od /Zi>           # Debug模式
             $<$<CONFIG:Release>:/O2 /GL>         # Release优化
             $<$<CONFIG:Release>:/Gy>             # 函数级链接

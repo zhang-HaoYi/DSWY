@@ -6,6 +6,7 @@
 #include <functional>
 #include <algorithm>
 #include "utils/color.h"
+#include "window_theme.h"
 
 namespace ui {
 
@@ -283,17 +284,26 @@ namespace ui {
             m_themes.emplace_back(name, t);
         }
 
-        // 激活主题
+        // 激活主题（Phase 4 集成窗口主题）
         bool set_active(const std::string& name) {
             for (const auto& [n, t] : m_themes) {
                 if (n == name) {
                     m_active = &t;
+                    // 根据主题类型自动选择窗口主题
+                    if (t.type == theme_type::dark) {
+                        m_window_theme = window_theme_manager::fluent_dark();
+                    } else {
+                        m_window_theme = window_theme_manager::fluent_light();
+                    }
                     notify();
                     return true;
                 }
             }
             return false;
         }
+
+        const window_theme& active_window_theme() const { return m_window_theme; }
+        void set_window_theme(const window_theme& wt) { m_window_theme = wt; }
 
         const theme& active() const {
             return m_active ? *m_active : m_themes[0].second;
@@ -352,6 +362,7 @@ namespace ui {
         std::vector<std::pair<std::string, theme>> m_themes;
         const theme* m_active = nullptr;
         std::vector<change_callback> m_callbacks;
+        ui::window_theme m_window_theme;
     };
 
 } // namespace ui

@@ -58,9 +58,11 @@ set(CMAKE_CXX_EXTENSIONS ${MYLIB_CXX_EXTENSIONS})
 # 导出宏定义
 add_compile_definitions(MYLIB_EXPORTS)
 
-# MSVC UTF-8 编码支持
+# MSVC 编译选项
 if(MSVC)
     add_compile_options("/utf-8")
+    # /FS: 强制同步 PDB 写入，解决 /MP（多进程编译）+ /Zi（调试信息）的竞争问题
+    add_compile_options("/FS")
 endif()
 
 # ==============================================================================

@@ -164,14 +164,16 @@ namespace ui {
 
             dispatcher->on_window_resize([this](win::window_resize_event& event) {
                 this->on_resize(event.get_width(), event.get_height());
-                ui_event ui_evt = ui_event::window_resize(event.get_width(), event.get_height());
+                ui_event ui_evt = ui_event::window_resize(event.get_width(), event.get_height(),
+                    SDL_GetWindowID(m_window->get_window()));
                 this->notify_event(ui_evt);
             });
 
             dispatcher->on_mouse_motion([this](win::mouse_motion_event& event) {
                 ui_event ui_evt = ui_event::mouse_move(
                     static_cast<int>(event.get_x()),
-                    static_cast<int>(event.get_y())
+                    static_cast<int>(event.get_y()),
+                    SDL_GetWindowID(m_window->get_window())
                 );
                 this->notify_event(ui_evt);
             });
@@ -181,7 +183,8 @@ namespace ui {
                 ui_event ui_evt = ui_event::mouse_down(
                     static_cast<int>(event.get_x()),
                     static_cast<int>(event.get_y()),
-                    static_cast<int>(btn)
+                    static_cast<int>(btn),
+                    SDL_GetWindowID(m_window->get_window())
                 );
                 this->notify_event(ui_evt);
             });
@@ -191,7 +194,8 @@ namespace ui {
                 ui_event ui_evt = ui_event::mouse_up(
                     static_cast<int>(event.get_x()),
                     static_cast<int>(event.get_y()),
-                    static_cast<int>(btn)
+                    static_cast<int>(btn),
+                    SDL_GetWindowID(m_window->get_window())
                 );
                 this->notify_event(ui_evt);
             });
@@ -200,30 +204,35 @@ namespace ui {
                 ui_event ui_evt = ui_event::mouse_wheel(
                     0, 0,
                     static_cast<int>(event.get_wheel_x()),
-                    static_cast<int>(event.get_wheel_y())
+                    static_cast<int>(event.get_wheel_y()),
+                    SDL_GetWindowID(m_window->get_window())
                 );
                 this->notify_event(ui_evt);
             });
 
             dispatcher->on_key_down([this](win::key_down_event& event) {
                 ui_key_code key = convert_key_code(event.get_keycode());
-                ui_event ui_evt = ui_event::key_down(key, event.is_repeat());
+                ui_event ui_evt = ui_event::key_down(key, event.is_repeat(),
+                    SDL_GetWindowID(m_window->get_window()));
                 this->notify_event(ui_evt);
             });
 
             dispatcher->on_key_up([this](win::key_up_event& event) {
                 ui_key_code key = convert_key_code(event.get_keycode());
-                ui_event ui_evt = ui_event::key_up(key);
+                ui_event ui_evt = ui_event::key_up(key,
+                    SDL_GetWindowID(m_window->get_window()));
                 this->notify_event(ui_evt);
             });
 
             dispatcher->on_text_input([this](win::text_input_event& event) {
-                ui_event ui_evt = ui_event::text_input(event.get_text());
+                ui_event ui_evt = ui_event::text_input(event.get_text(),
+                    SDL_GetWindowID(m_window->get_window()));
                 this->notify_event(ui_evt);
             });
 
             dispatcher->on_window_close([this]([[maybe_unused]] win::window_close_event& event) {
-                ui_event ui_evt = ui_event::window_close();
+                ui_event ui_evt = ui_event::window_close(
+                    SDL_GetWindowID(m_window->get_window()));
                 this->notify_event(ui_evt);
             });
         }

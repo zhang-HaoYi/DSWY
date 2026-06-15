@@ -11,6 +11,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
 #include <SDL2/SDL_ttf.h>
+#include <algorithm>
 #include <chrono>
 #include <unordered_map>
 #include <vector>
@@ -54,11 +55,22 @@ namespace ui {
             if (config.high_dpi) {
                 flags |= SDL_WINDOW_ALLOW_HIGHDPI;
             }
+            if (config.borderless) {
+                flags |= SDL_WINDOW_BORDERLESS;
+            }
+            if (config.fullscreen) {
+                flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+            }
+            if (config.always_on_top) {
+                flags |= SDL_WINDOW_ALWAYS_ON_TOP;
+            }
+
+            int win_x = (config.x == -1) ? SDL_WINDOWPOS_CENTERED : config.x;
+            int win_y = (config.y == -1) ? SDL_WINDOWPOS_CENTERED : config.y;
 
             m_window = SDL_CreateWindow(
                 config.title.c_str(),
-                SDL_WINDOWPOS_CENTERED,
-                SDL_WINDOWPOS_CENTERED,
+                win_x, win_y,
                 config.width,
                 config.height,
                 flags
@@ -87,6 +99,21 @@ namespace ui {
             }
 
             m_device = std::make_unique<sdl2_device>(m_renderer);
+
+            // Phase 1: 应用额外窗口属性
+            if (config.min_width > 0 || config.min_height > 0) {
+                SDL_SetWindowMinimumSize(m_window,
+                    config.min_width > 0 ? config.min_width : 0,
+                    config.min_height > 0 ? config.min_height : 0);
+            }
+            if (config.max_width > 0 || config.max_height > 0) {
+                SDL_SetWindowMaximumSize(m_window,
+                    config.max_width > 0 ? config.max_width : 0,
+                    config.max_height > 0 ? config.max_height : 0);
+            }
+            if (config.opacity < 1.0f) {
+                SDL_SetWindowOpacity(m_window, config.opacity);
+            }
 
             m_start_time = std::chrono::high_resolution_clock::now();
             m_last_frame_time = m_start_time;
@@ -315,6 +342,67 @@ namespace ui {
             return m_clear_color;
         }
 
+        // ===== Phase 1 新增：窗口属性 =====
+        void set_position(int x, int y) override {
+            if (x == -1) x = SDL_WINDOWPOS_CENTERED;
+            if (y == -1) y = SDL_WINDOWPOS_CENTERED;
+            SDL_SetWindowPosition(m_window, x, y);
+        }
+
+        void get_position(int& x, int& y) const override {
+            SDL_GetWindowPosition(m_window, &x, &y);
+        }
+
+        void set_min_size(int w, int h) override {
+            SDL_SetWindowMinimumSize(m_window, w, h);
+        }
+
+        void set_max_size(int w, int h) override {
+            SDL_SetWindowMaximumSize(m_window, w, h);
+        }
+
+        void set_fullscreen(bool enable) override {
+            SDL_SetWindowFullscreen(m_window,
+                enable ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+        }
+
+        void set_opacity(float opacity) override {
+            SDL_SetWindowOpacity(m_window, std::clamp(opacity, 0.0f, 1.0f));
+        }
+
+        float get_opacity() const override {
+            float opacity = 1.0f;
+            SDL_GetWindowOpacity(m_window, &opacity);
+            return opacity;
+        }
+
+        void set_always_on_top(bool enable) override {
+            // SDL2 不支持运行时切换 always_on_top，需要重建窗口
+            // 此处仅记录状态
+            m_always_on_top = enable;
+        }
+
+        void set_borderless(bool enable) override {
+            // SDL2 不支持动态切换 borderless，重建窗口
+            std::string title = SDL_GetWindowTitle(m_window);
+            int x, y, w, h;
+            SDL_GetWindowPosition(m_window, &x, &y);
+            SDL_GetWindowSize(m_window, &w, &h);
+            Uint32 flags = SDL_GetWindowFlags(m_window);
+            if (enable)
+                flags |= SDL_WINDOW_BORDERLESS;
+            else
+                flags &= ~SDL_WINDOW_BORDERLESS;
+            SDL_DestroyRenderer(m_renderer);
+            SDL_DestroyWindow(m_window);
+            m_window = SDL_CreateWindow(title.c_str(), x, y, w, h, flags);
+            m_renderer = SDL_CreateRenderer(m_window, -1, SDL_RENDERER_ACCELERATED);
+        }
+
+        uint32_t get_native_window_id() const override {
+            return SDL_GetWindowID(m_window);
+        }
+
         SDL_Window* get_sdl_window() const { return m_window; }
         SDL_Renderer* get_sdl_renderer() const { return m_renderer; }
 
@@ -414,6 +502,7 @@ namespace ui {
         SDL_Window* m_window = nullptr;
         SDL_Renderer* m_renderer = nullptr;
         std::unique_ptr<sdl2_device> m_device;
+        bool m_always_on_top = false;
 
         std::unordered_map<ui_event_type, ui_event_handler> m_event_handlers;
 

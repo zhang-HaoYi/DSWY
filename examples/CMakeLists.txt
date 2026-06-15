@@ -156,38 +156,13 @@ else()
     target_link_libraries(example_rhi_opengl PRIVATE mylib_message)
 endif()
 
-# 测试 UI 核心接口
-add_executable(example_ui test_ui.cpp)
-target_link_libraries(example_ui PRIVATE mylib_UI mylib_message)
-
-# 测试终端 UI（纯头文件库，仅需 mylib_message 用于日志）
+# 终端 UI 测试（保持独立，非 Window UI）
 add_executable(example_terminal_ui test_terminal_ui.cpp)
 target_link_libraries(example_terminal_ui PRIVATE mylib_message)
 
 # 终端 UI 可视化展示
 add_executable(example_terminal_demo demo_terminal_ui.cpp)
 target_link_libraries(example_terminal_demo PRIVATE mylib_message)
-
-# 测试 UI SDL2 后端
-find_package(SDL2 QUIET)
-
-if(SDL2_FOUND)
-    add_executable(example_ui_sdl2 test_ui_sdl2.cpp)
-    # 使用 WHOLE_ARCHIVE 强制链接整个静态库，确保静态注册器被初始化
-    target_link_libraries(example_ui_sdl2 PRIVATE 
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
-    )
-else()
-    add_executable(example_ui_sdl2 test_ui_sdl2.cpp)
-    target_link_libraries(example_ui_sdl2 PRIVATE mylib_message)
-endif()
-
-# 测试 UI RHI 后端
-add_executable(example_ui_rhi test_ui_rhi.cpp)
-# 使用 WHOLE_ARCHIVE 强制链接整个静态库，确保静态注册器被初始化
-target_link_libraries(example_ui_rhi PRIVATE 
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
-)
 
 # ai_cli — AI 统一命令行工具（含终端 UI 模式）
 add_executable(ai_cli ai_cli/main.cpp)
@@ -223,30 +198,28 @@ target_link_libraries(ai_cli PRIVATE
 #     target_link_libraries(example_yolov8 PRIVATE mylib_message)
 # endif()
 
-# Window UI Theme Unit Test（纯逻辑，无需 SDL2）
-add_executable(test_theme test_theme.cpp)
-target_link_libraries(test_theme PRIVATE mylib_message)
+# ============================================================
+# Window UI 统一流式测试程序
+# 替代所有分散的 Window UI 测试（test_theme, test_controls,
+# test_theme_window, test_multi_window, test_editor, test_ui,
+# test_ui_sdl2, test_ui_rhi）
+# ============================================================
+find_package(SDL2 QUIET)
 
-# Window UI Controls Unit Test（纯逻辑，无需 SDL2）
-# 测试 checkbox、progress_bar、dropdown、slider、scroll_list、layout 等控件
-find_package(nlohmann_json QUIET)
-if(nlohmann_json_FOUND)
-    add_executable(test_controls test_controls.cpp)
-    target_link_libraries(test_controls PRIVATE mylib_message nlohmann_json::nlohmann_json)
-else()
-    add_executable(test_controls test_controls.cpp)
-    target_link_libraries(test_controls PRIVATE mylib_message)
-endif()
+add_executable(test_window_ui test_window_ui.cpp)
+target_link_libraries(test_window_ui PRIVATE mylib_ui_core mylib_message)
 
-# Window UI Theme Demo（依赖 SDL2 后端）
 if(SDL2_FOUND OR TARGET SDL2::SDL2)
-    add_executable(test_theme_window test_theme_window.cpp)
-    target_link_libraries(test_theme_window PRIVATE
+    # Phase B: SDL2 可视场景
+    target_link_libraries(test_window_ui PRIVATE
         $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
     )
-    target_compile_definitions(test_theme_window PRIVATE MYLIB_UI_SDL2_ENABLED)
-else()
-    add_executable(test_theme_window test_theme_window.cpp)
-    target_link_libraries(test_theme_window PRIVATE mylib_message)
+    target_compile_definitions(test_window_ui PRIVATE MYLIB_UI_SDL2_ENABLED)
+elseif(TARGET mylib_ui_rhi)
+    # Phase C: RHI 可视场景
+    target_link_libraries(test_window_ui PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+    )
+    target_compile_definitions(test_window_ui PRIVATE MYLIB_UI_RHI_ENABLED)
 endif()
 

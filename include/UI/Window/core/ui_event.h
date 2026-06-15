@@ -117,6 +117,9 @@ namespace ui {
         // 自定义数据
         void* user_data = nullptr;
 
+        /** @brief Phase 2: 事件来源窗口的原生 ID（SDL_GetWindowID），0 表示未知 */
+        uint32_t source_window_id = 0;
+
         ui_event() = default;
         explicit ui_event(ui_event_type t) : type(t) {}
 
@@ -136,74 +139,88 @@ namespace ui {
         // ===== 工厂方法（S12: 简化，使用 variant）=====
 
         // 鼠标按下事件
-        static ui_event mouse_down(int x, int y, int button) {
+        static ui_event mouse_down(int x, int y, int button, uint32_t win_id = 0) {
             ui_event e(ui_event_type::mouse_button_down);
             e.data = ui_mouse_data{x, y, button, 0, 0, true};
+            e.source_window_id = win_id;
             return e;
         }
 
         // 鼠标释放事件
-        static ui_event mouse_up(int x, int y, int button) {
+        static ui_event mouse_up(int x, int y, int button, uint32_t win_id = 0) {
             ui_event e(ui_event_type::mouse_button_up);
             e.data = ui_mouse_data{x, y, button, 0, 0, false};
+            e.source_window_id = win_id;
             return e;
         }
 
         // 鼠标移动事件
-        static ui_event mouse_move(int x, int y) {
+        static ui_event mouse_move(int x, int y, uint32_t win_id = 0) {
             ui_event e(ui_event_type::mouse_motion);
             e.data = ui_mouse_data{x, y, 0, 0, 0, false};
+            e.source_window_id = win_id;
             return e;
         }
 
         // 鼠标滚轮事件
-        static ui_event mouse_wheel(int x, int y, int wheel_x, int wheel_y) {
+        static ui_event mouse_wheel(int x, int y, int wheel_x, int wheel_y, uint32_t win_id = 0) {
             ui_event e(ui_event_type::mouse_wheel);
             e.data = ui_mouse_data{x, y, 0, wheel_x, wheel_y, false};
+            e.source_window_id = win_id;
             return e;
         }
 
         // 键盘按下事件（简化版，使用 ui_key_code）
-        static ui_event key_down(ui_key_code key, bool repeat = false) {
+        static ui_event key_down(ui_key_code key, bool repeat = false, uint32_t win_id = 0) {
             ui_event e(ui_event_type::key_down);
             e.data = ui_key_data{static_cast<int>(key), 0, 0, repeat};
+            e.source_window_id = win_id;
             return e;
         }
 
         // 键盘释放事件（简化版，使用 ui_key_code）
-        static ui_event key_up(ui_key_code key) {
+        static ui_event key_up(ui_key_code key, uint32_t win_id = 0) {
             ui_event e(ui_event_type::key_up);
             e.data = ui_key_data{static_cast<int>(key), 0, 0, false};
+            e.source_window_id = win_id;
             return e;
         }
 
         // 文本输入事件
-        static ui_event text_input(const std::string& text) {
+        static ui_event text_input(const std::string& text, uint32_t win_id = 0) {
             ui_event e(ui_event_type::text_input);
             e.data = ui_text_input_data{text};
+            e.source_window_id = win_id;
             return e;
         }
 
         // 窗口大小改变事件
-        static ui_event window_resize(int width, int height) {
+        static ui_event window_resize(int width, int height, uint32_t win_id = 0) {
             ui_event e(ui_event_type::window_resize);
             e.data = ui_window_data{width, height};
+            e.source_window_id = win_id;
             return e;
         }
 
         // 焦点获得事件
-        static ui_event focus_gain() {
-            return ui_event(ui_event_type::focus_gain);
+        static ui_event focus_gain(uint32_t win_id = 0) {
+            auto e = ui_event(ui_event_type::focus_gain);
+            e.source_window_id = win_id;
+            return e;
         }
 
         // 焦点失去事件
-        static ui_event focus_loss() {
-            return ui_event(ui_event_type::focus_loss);
+        static ui_event focus_loss(uint32_t win_id = 0) {
+            auto e = ui_event(ui_event_type::focus_loss);
+            e.source_window_id = win_id;
+            return e;
         }
 
         // 窗口关闭事件
-        static ui_event window_close() {
-            return ui_event(ui_event_type::window_close);
+        static ui_event window_close(uint32_t win_id = 0) {
+            auto e = ui_event(ui_event_type::window_close);
+            e.source_window_id = win_id;
+            return e;
         }
     };
 

@@ -312,6 +312,26 @@ namespace ui {
         bool high_dpi = true;
         int target_fps = 60;
         color clear_color = color::from_hex(0x1E1E1E);
+
+        // === Phase 1 新增：窗口位置 ===
+        int x = -1;         // -1 = 窗口系统居中
+        int y = -1;
+
+        // === Phase 1 新增：尺寸约束 ===
+        int min_width = 0;
+        int min_height = 0;
+        int max_width = 0;
+        int max_height = 0;
+
+        // === Phase 1 新增：窗口样式 ===
+        bool borderless = false;
+        bool fullscreen = false;
+        bool always_on_top = false;
+        float opacity = 1.0f;
+        bool transparent_bg = false;
+
+        // === Phase 1 新增：自绘标题栏 ===
+        bool custom_titlebar = false;
     };
 
 }

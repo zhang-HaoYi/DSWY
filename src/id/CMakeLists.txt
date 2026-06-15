@@ -3,6 +3,7 @@
 
 add_library(mylib_id
     uid.cpp
+    window_id.cpp
 )
 
 target_include_directories(mylib_id

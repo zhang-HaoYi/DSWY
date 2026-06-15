@@ -117,6 +117,38 @@ namespace ui {
 
         // 获取清除颜色
         virtual color get_clear_color() const = 0;
+
+        // ===== Phase 1 新增：窗口属性 =====
+
+        /** @brief 设置窗口位置（-1 表示居中） */
+        virtual void set_position(int x, int y) = 0;
+
+        /** @brief 获取窗口位置 */
+        virtual void get_position(int& x, int& y) const = 0;
+
+        /** @brief 设置最小尺寸 */
+        virtual void set_min_size(int w, int h) = 0;
+
+        /** @brief 设置最大尺寸 */
+        virtual void set_max_size(int w, int h) = 0;
+
+        /** @brief 切换全屏 */
+        virtual void set_fullscreen(bool enable) = 0;
+
+        /** @brief 设置窗口不透明度 */
+        virtual void set_opacity(float opacity) = 0;
+
+        /** @brief 获取窗口不透明度 */
+        virtual float get_opacity() const = 0;
+
+        /** @brief 置顶设置 */
+        virtual void set_always_on_top(bool enable) = 0;
+
+        /** @brief 切换无边框 */
+        virtual void set_borderless(bool enable) = 0;
+
+        /** @brief 获取原生窗口 ID（SDL_GetWindowID） */
+        virtual uint32_t get_native_window_id() const = 0;
     };
 
     // 上下文创建器类型（保留用于向后兼容）
