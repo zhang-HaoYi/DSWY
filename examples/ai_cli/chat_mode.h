@@ -152,7 +152,7 @@ inline int run_chat(chat_args args) {
     print_info("流式: " + std::string(args.stream ? "是" : "否"));
 
     // 从配置文件创建客户端
-    std::unique_ptr<AI::llm::llm_client> client;
+    std::shared_ptr<AI::llm::llm_client> client;
 
     try {
         auto config = AI::llm::llm_config::load(args.backend);

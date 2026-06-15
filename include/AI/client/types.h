@@ -47,6 +47,7 @@ struct llm_content_part {
         text,
         image_url,
         image_base64,
+        audio_input,
         tool_result
     };
 
@@ -54,8 +55,10 @@ struct llm_content_part {
     std::string text;
     std::string image_url;
     std::string image_base64;
-    std::string media_type;    // "image/jpeg" 等
-    std::string tool_call_id;  // tool_result 使用
+    std::string audio_data;       // base64 编码的音频
+    std::string audio_format;     // "wav"|"mp3"|"pcm16"
+    std::string media_type;       // "image/jpeg" 等
+    std::string tool_call_id;     // tool_result 使用
 
     static llm_content_part make_text(const std::string& t) {
         llm_content_part p;
@@ -76,6 +79,14 @@ struct llm_content_part {
         p.type = type_t::image_base64;
         p.image_base64 = data;
         p.media_type = mime;
+        return p;
+    }
+
+    static llm_content_part make_audio_input(const std::string& data, const std::string& fmt = "wav") {
+        llm_content_part p;
+        p.type = type_t::audio_input;
+        p.audio_data = data;
+        p.audio_format = fmt;
         return p;
     }
 
@@ -162,6 +173,11 @@ struct llm_options {
     float presence_penalty = 0.0f;
     std::string response_format;
     int top_k = 0;
+    // ⭐ 新增: 思考链 (reasoning/thinking)
+    int reasoning_budget = 0;        // 思考链 token 预算, 0=关闭
+    bool include_reasoning = false;  // 响应中包含思考内容
+    // ⭐ 新增: 多模态输出
+    std::vector<std::string> modalities; // ["text"] | ["text","audio"]
 };
 
 // ========== 统一响应 ==========
@@ -170,8 +186,11 @@ struct llm_response {
     std::string id;
     std::string model;
     std::string content;
+    std::string reasoning_content;          // 思考链内容
     std::vector<llm_tool_call> tool_calls;
     std::string finish_reason;
+    std::string error;                      // 错误消息 (非空表示出错)
+    bool done = false;                      // 是否完成
     int prompt_tokens = 0;
     int completion_tokens = 0;
     int total_tokens = 0;
@@ -185,9 +204,16 @@ struct llm_stream_chunk {
     std::string model;
     std::string delta_content;
     std::string delta_reasoning_content;
+    std::string delta_role;
     std::vector<llm_tool_call> delta_tool_calls;
     std::string finish_reason;
     bool done = false;
+    std::string error;
+    // 用法统计 (最后一条 chunk 填充)
+    int prompt_tokens = 0;
+    int completion_tokens = 0;
+    int total_tokens = 0;
+    // 音频相关
     std::string audio_data;
     std::string audio_id;
     std::string final_text_preview;
@@ -300,9 +326,9 @@ struct mimo_options {
     int max_completion_tokens = 0;
 };
 
-// ========== MiMo 扩展响应 ==========
+// ========== MiMo 扩展响应 (已弃用, 迁移到 llm_response + extended_call) ==========
 
-struct mimo_response {
+struct [[deprecated("Use llm_response + extended_call('tts',...) / extended_call('chat_thinking',...) instead")]] mimo_response {
     std::string reasoning_content;
     mimo::audio_response audio;
     std::string final_text_preview;
@@ -310,6 +336,30 @@ struct mimo_response {
     std::string error_message;
     mimo::usage_details usage_details;
 };
+
+// 兼容转换: mimo_response → 从 llm_response 提取
+inline void to_json(json& j, const llm_response& r) {
+    j = json{
+        {"id", r.id},
+        {"model", r.model},
+        {"content", r.content},
+        {"reasoning_content", r.reasoning_content},
+        {"finish_reason", r.finish_reason},
+        {"prompt_tokens", r.prompt_tokens},
+        {"completion_tokens", r.completion_tokens},
+        {"total_tokens", r.total_tokens}
+    };
+    if (!r.tool_calls.empty()) {
+        j["tool_calls"] = json::array();
+        for (const auto& tc : r.tool_calls) {
+            j["tool_calls"].push_back({
+                {"id", tc.id},
+                {"type", tc.type},
+                {"function", {{"name", tc.function.name}, {"arguments", tc.function.arguments}}}
+            });
+        }
+    }
+}
 
 } // namespace llm
 } // namespace AI

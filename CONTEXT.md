@@ -17,6 +17,23 @@
 ## 当前状态 (2026-06-15)
 
 ### 最近完成
+1. **AI 客户端框架重构 v2** ✅
+   - 新增 `llm_http_client` 统一 HTTPS 客户端（强制 `httplib::SSLClient`，编译时检查 OpenSSL）
+   - 新增 `llm_sse_parser` 统一 SSE 解析器（自动识别 OpenAI/Anthropic/Ollama/MiMo 格式）
+   - 新增 `llm_cache` 线程安全 LRU+TTL+磁盘持久化缓存
+   - 新增 `client_pool` 多后端并发池（按名路由/全部查询/竞速模式）
+   - 新增 `lmstudio_backend` LM Studio 后端（继承 openai_client + 模型管理）
+   - 基类 `llm_client` 新增能力声明系统（`capabilities()/has()`）+ `extended_call()` 消除 downcast
+   - `types.h` 增强：`reasoning_content`, `AUDIO_INPUT`, `reasoning_budget`, `error/done` 等
+   - `factory.h` 改造为注册式工厂（字符串注册替代枚举 switch）
+   - 混合模式：`include/AI/client/` 头文件 ~7 个，`src/AI/client/` 源文件 10 个
+   - 所有5个后端（openai/anthropic/ollama/mimo/lmstudio）使用 `llm_http_client` 统一 HTTPS
+   - 移除所有 `httplib::Client`（非 SSL）使用，只允许 `httplib::SSLClient`
+   - `llm_config` 增加 `extra` 扩展字段 map，支持任意后端自定义配置
+   - `chat_mode.h` 适配：`unique_ptr`→`shared_ptr`（工厂新返回类型）
+   - `mylib_AI` 从 INTERFACE 改为 STATIC 库，链接 httplib+OpenSSL 为硬性要求
+   - 零错误零警告编译通过
+
 1. **RHI 对外抽象去后端特有词汇 — Step 9 (CV_frame GPU 后端重构)** ✅
    - `gpu_backend.h` 公有头去除所有 GL/DX12 后端具体头文件
    - 后端实现完全隔离到 `gpu_backend.cpp` 编译单元（匿名命名空间）
