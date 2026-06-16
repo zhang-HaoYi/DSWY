@@ -6,6 +6,7 @@
 
 #include "../base.h"
 #include "../../core/font_manager.h"
+#include "../../core/text_metrics.h"
 #include <functional>
 #include <memory>
 #include <algorithm>
@@ -313,16 +314,14 @@ private:
         int max_width = bounds_.width - m_padding_left - m_padding_right;
         if (max_width <= 0) return;
 
-        // 估算字符宽度（简化：使用 font_size 作为平均宽度）
-        int char_width = m_style.font_size / 2;  // 中文字符宽度约为 font_size，英文约为 font_size/2
-        int max_chars_per_line = max_width / char_width;
-        if (max_chars_per_line < 1) max_chars_per_line = 1;
+        // 通过字体度量计算字符宽度
+        auto* fnt = font_manager::instance().get_default_font(m_style.font_size);
 
-        // 按宽度分割文本
+        // 按像素宽度分割文本
         size_t pos = 0;
         while (pos < m_full_text.size()) {
             // 找到当前行的结束位置
-            size_t line_end = find_line_end(pos, max_chars_per_line, max_width);
+            size_t line_end = find_line_end(pos, max_width, fnt);
             
             std::string line = m_full_text.substr(pos, line_end - pos);
             m_lines.push_back(line);
@@ -336,7 +335,7 @@ private:
     }
 
     // 找到行结束位置（考虑单词边界）
-    size_t find_line_end(size_t start, int max_chars, int max_width) {
+    size_t find_line_end(size_t start, int max_width, ui_font* fnt) {
         size_t end = start;
         size_t last_word_boundary = start;
         int current_width = 0;
@@ -349,8 +348,8 @@ private:
                 return end;
             }
 
-            // 计算字符宽度（简化估算）
-            int char_w = is_ascii(c) ? m_style.font_size / 2 : m_style.font_size;
+            // 通过字体度量计算字符宽度
+            int char_w = text_metrics::char_width(fnt, c, m_style.font_size);
             current_width += char_w;
 
             // 超出宽度限制

@@ -208,6 +208,16 @@ public:
         if (state_ != scene_state::active) return false;
         // Phase 4: 标题栏优先处理
         if (m_titlebar && m_titlebar->handle_event(e)) return true;
+
+        // P3-4: TAB 焦点导航
+        if (e.type == ui_event_type::key_down) {
+            if (auto* kd = e.key(); kd && kd->key_code == static_cast<int>(ui_key_code::tab)) {
+                bool shift = (kd->modifiers & static_cast<int>(ui_key_mod::shift)) != 0;
+                navigate_focus(shift);
+                return true;
+            }
+        }
+
         dispatch_to_controls(e);
         return true;
     }
@@ -229,6 +239,54 @@ public:
     // ===== 管理器关联 =====
     scene_manager* get_manager() const { return manager_; }
     void set_manager(scene_manager* manager) { manager_ = manager; }
+
+    /// P3-4: TAB 焦点导航 — 收集所有可聚焦控件，按树顺序切换焦点
+    void navigate_focus(bool backward) {
+        // 1. 收集所有可聚焦控件（深度优先遍历，按树顺序）
+        std::vector<control::control_base*> focusable;
+        for (auto& model : controls_) {
+            if (!model) continue;
+            auto* root = model->get_control();
+            if (!root) continue;
+            root->for_each_child([&](control::control_base* c, int) {
+                if (c->is_focusable()) {
+                    focusable.push_back(c);
+                }
+            });
+            // 根控件本身也可能可聚焦
+            if (root->is_focusable()) {
+                focusable.push_back(root);
+            }
+        }
+        if (focusable.empty()) return;
+
+        // 2. 找到当前焦点控件在列表中的位置
+        int current_idx = -1;
+        for (int i = 0; i < static_cast<int>(focusable.size()); ++i) {
+            if (focusable[i]->is_focused()) {
+                current_idx = i;
+                break;
+            }
+        }
+
+        // 3. 计算下一个焦点
+        int next_idx;
+        if (current_idx < 0) {
+            // 没有焦点控件 → 聚焦第一个
+            next_idx = 0;
+        } else {
+            // 取消当前焦点
+            focusable[current_idx]->set_focused(false);
+            if (backward) {
+                next_idx = (current_idx - 1 + static_cast<int>(focusable.size())) % static_cast<int>(focusable.size());
+            } else {
+                next_idx = (current_idx + 1) % static_cast<int>(focusable.size());
+            }
+        }
+
+        // 4. 设置新焦点
+        focusable[next_idx]->set_focused(true);
+    }
 
 protected:
     scene_state state_ = scene_state::inactive;

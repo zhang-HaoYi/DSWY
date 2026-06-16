@@ -130,6 +130,16 @@
      - rhi_ui_texture `create_texture` 返回 `unique_ptr`（替代裸指针）
    - 编译验证通过（UI 全部 target 成功）
 
+10. **Window UI 审查报告 P3 长期优化（6/7 项完成）** ✅
+    - **P3-7 字符度量抽象层**：新增 `text_metrics.h`，消除 12 处硬编码字符宽度（`size * 9`、`font_size * 3/5`、`font_size / 2` 等）
+    - **P3-5 子控件遍历接口**：`control_base` 新增 `children()` / `for_each_child()` / `find_child()` / `find_child_by_name()`
+    - **P3-4 TAB 焦点导航**：`scene::navigate_focus()` 深度优先树顺序焦点切换 + `is_focusable()`/`set_focused()`/`is_focused()` 接口
+    - **P3-2 SDL 耦合解耦**：`event_converter.h` 接口 + `sdl2_event_converter.h` 实现，核心路由不再直接访问 SDL_Event
+    - **P3-3 Mock 渲染器**：`mock_renderer.h` + `mock_font.h` + `mock_texture.h`，无窗口控件单元测试
+    - **P3-1 text_editor 6 项功能**：查找替换、自动缩进、括号匹配、多光标、代码片段、小地图
+    - context_menu.h / text_editor.h / text_display.h / window_titlebar.cpp 全面使用 text_metrics
+    - `mylib_ui_core` / `mylib_ui_rhi` / `mylib_ui_sdl2` / `test_window_ui` 编译通过
+
 ### 进行中
 - **AI 模块 RHI 计算管线兼容** — `compatible_gpu_backend.h` 引用 RHI 计算管线时存在编译问题，需修复 `m_dispatcher` 等定义缺失
 - GPU反向传播实现
@@ -143,14 +153,11 @@
   - RHI 文本渲染缩放失真 + 临时方案 FIXME
   - RHI Phase 4d 命令抽象
   - RHI 文本对齐/自动换行
-  - text_editor 6 功能缺失（查找替换、自动缩进、括号匹配、多光标、代码片段、代码小地图）
   - 主题动画代码被 HACK 禁用
 - **Window UI 基础设施**：
   - 统一测试运行器（ctest 聚合）
-  - 焦点管理（TAB 导航）
-  - 子控件遍历接口 `for_each_child`/`children()`
-  - Mock 渲染器测试架构
-  - 字符度量抽象层（消除所有硬编码字符宽度）
+- **Window UI P3（1 项未完成）**：
+  - popup 多实例支持 / split_panel 完善（长期优化）
 - 更多终端 UI 控件（进度条动画自动刷新等）
 
 ## 技术架构

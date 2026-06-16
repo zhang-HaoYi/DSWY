@@ -3,7 +3,7 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.3.0
-**更新日期**: 2026-06-15
+**更新日期**: 2026-06-16
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -185,10 +185,12 @@ cmake --build build --target ai_cli
 
 ## 最近更新
 
-**最新版本**: 1.3.0 (2026-06-15)
+**最新版本**: 1.3.0 (2026-06-16)
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-06-16 | **Window UI 审查报告 P3 长期优化** — 字符度量抽象层、事件转换器解耦、Mock 渲染器、TAB 焦点导航、子控件遍历、text_editor 6 项功能（查找替换/自动缩进/括号匹配/多光标/代码片段/小地图） |
+| 2026-06-15 | **Window UI 审查报告 P0+P1+P2 修复** — clipboard 注入修复、TEXTINPUT 路由、Unicode、borderless 悬垂修复、text_editor 渲染顺序、font_manager 析构安全 |
 | 2026-06-15 | **RHI 对外抽象去后端特有词汇 (Step 9)** — CV_frame GPU 后端公有头去除 GL/DX12 依赖，实现完全隔离到编译单元 |
 | 2026-06-15 | **多窗口系统 + 窗口主题** — window_manager/window_context/window_theme/window_titlebar |
 | 2026-06-13 | **Window UI 控件 API 审查重构** — 6 种新控件，40 项测试全通过 |
@@ -239,18 +241,18 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 ### UI — Window 模块 (`docs/ui/window_ui/`)
 
-窗口 UI 框架（SDL2 / OpenGL / DX12 后端、控件体系、主题系统）开发者手册。
+窗口 UI 框架（SDL2 / RHI 后端、控件体系、主题系统）开发者手册。
 
 | 文档 | 内容概要 |
 |------|----------|
 | [README](docs/ui/window_ui/README.md) | 文档索引、Quick Start、目录结构、构建配置 |
 | [01 — 架构与设计](docs/ui/window_ui/01_architecture_and_design.md) | 窗口适配器架构、核心抽象层、数据流向 |
 | [02 — 生命周期与状态](docs/ui/window_ui/02_lifecycle_and_state.md) | 窗口创建、事件循环、资源管理 |
-| [03 — 核心抽象](docs/ui/window_ui/03_api_core_abstractions.md) | `ui_renderer`、`ui_context`、`ui_event`、布局系统 |
-| [04 — 多窗口与控件](docs/ui/window_ui/04_api_multi_window_scene_controls.md) | `window_manager`、`panel`、`popup`、`split_panel` |
-| [05 — 内置控件](docs/ui/window_ui/05_api_builtin_controls.md) | `button`、`label`、`text_editor`、`dropdown`、`checkbox` |
+| [03 — 核心抽象](docs/ui/window_ui/03_api_core_abstractions.md) | `ui_renderer`、`ui_context`、`ui_event`、`text_metrics`、`mock_renderer` |
+| [04 — 多窗口与控件](docs/ui/window_ui/04_api_multi_window_scene_controls.md) | `window_manager`、`scene`、`control_base`（焦点/遍历）、`control::model` |
+| [05 — 内置控件](docs/ui/window_ui/05_api_builtin_controls.md) | `button`、`label`、`text_editor`（查找替换/括号匹配/小地图）、`dropdown`、`checkbox` 等 20+ 控件 |
 | [06 — 主题与后端](docs/ui/window_ui/06_api_theme_adapter_backend.md) | `theme_manager`、`theme_palette`、渲染后端适配 |
-| [07 — 高级指南](docs/ui/window_ui/07_advanced_guides.md) | 自定义控件、主题扩展、性能优化 |
+| [07 — 高级指南](docs/ui/window_ui/07_advanced_guides.md) | 自定义控件、Mock 渲染器测试、性能优化、i18n |
 | [08 — 反模式](docs/ui/window_ui/08_anti_patterns.md) | 常见错误用法与最佳实践 |
 
 ### 专题报告

@@ -4,92 +4,17 @@
 #include "ui/window/theme.h"
 #include "ui/window/core/font_manager.h"
 #include "ui/window/backend/sdl2/sdl2_font.h"
+#include "ui/window/backend/sdl2/sdl2_event_converter.h"
 #include "message/print.hpp"
 #include <algorithm>
 
-// SDL2 头文件（用于事件路由）
+// SDL2 头文件（仅用于 process_events 的事件泵，事件转换由 sdl2_event_converter 处理）
 #ifndef SDL_MAIN_HANDLED
 #define SDL_MAIN_HANDLED
 #endif
 #include <SDL2/SDL.h>
 
 namespace ui {
-
-// SDL 键码转 ui_key_code（本地实现，避免直接依赖 sdl2_context）
-static ui_key_code convert_sdl_keycode(int sdl_keycode) {
-    switch (sdl_keycode) {
-        case SDLK_RETURN: return ui_key_code::enter;
-        case SDLK_ESCAPE: return ui_key_code::escape;
-        case SDLK_BACKSPACE: return ui_key_code::backspace;
-        case SDLK_TAB: return ui_key_code::tab;
-        case SDLK_SPACE: return ui_key_code::space;
-        case SDLK_UP: return ui_key_code::up;
-        case SDLK_DOWN: return ui_key_code::down;
-        case SDLK_LEFT: return ui_key_code::left;
-        case SDLK_RIGHT: return ui_key_code::right;
-        case SDLK_INSERT: return ui_key_code::insert;
-        case SDLK_DELETE: return ui_key_code::delete_key;
-        case SDLK_HOME: return ui_key_code::home;
-        case SDLK_END: return ui_key_code::end;
-        case SDLK_PAGEUP: return ui_key_code::page_up;
-        case SDLK_PAGEDOWN: return ui_key_code::page_down;
-        case SDLK_a: return ui_key_code::a;
-        case SDLK_b: return ui_key_code::b;
-        case SDLK_c: return ui_key_code::c;
-        case SDLK_d: return ui_key_code::d;
-        case SDLK_e: return ui_key_code::e;
-        case SDLK_f: return ui_key_code::f;
-        case SDLK_g: return ui_key_code::g;
-        case SDLK_h: return ui_key_code::h;
-        case SDLK_i: return ui_key_code::i;
-        case SDLK_j: return ui_key_code::j;
-        case SDLK_k: return ui_key_code::k;
-        case SDLK_l: return ui_key_code::l;
-        case SDLK_m: return ui_key_code::m;
-        case SDLK_n: return ui_key_code::n;
-        case SDLK_o: return ui_key_code::o;
-        case SDLK_p: return ui_key_code::p;
-        case SDLK_q: return ui_key_code::q;
-        case SDLK_r: return ui_key_code::r;
-        case SDLK_s: return ui_key_code::s;
-        case SDLK_t: return ui_key_code::t;
-        case SDLK_u: return ui_key_code::u;
-        case SDLK_v: return ui_key_code::v;
-        case SDLK_w: return ui_key_code::w;
-        case SDLK_x: return ui_key_code::x;
-        case SDLK_y: return ui_key_code::y;
-        case SDLK_z: return ui_key_code::z;
-        case SDLK_0: return ui_key_code::num0;
-        case SDLK_1: return ui_key_code::num1;
-        case SDLK_2: return ui_key_code::num2;
-        case SDLK_3: return ui_key_code::num3;
-        case SDLK_4: return ui_key_code::num4;
-        case SDLK_5: return ui_key_code::num5;
-        case SDLK_6: return ui_key_code::num6;
-        case SDLK_7: return ui_key_code::num7;
-        case SDLK_8: return ui_key_code::num8;
-        case SDLK_9: return ui_key_code::num9;
-        case SDLK_F1: return ui_key_code::f1;
-        case SDLK_F2: return ui_key_code::f2;
-        case SDLK_F3: return ui_key_code::f3;
-        case SDLK_F4: return ui_key_code::f4;
-        case SDLK_F5: return ui_key_code::f5;
-        case SDLK_F6: return ui_key_code::f6;
-        case SDLK_F7: return ui_key_code::f7;
-        case SDLK_F8: return ui_key_code::f8;
-        case SDLK_F9: return ui_key_code::f9;
-        case SDLK_F10: return ui_key_code::f10;
-        case SDLK_F11: return ui_key_code::f11;
-        case SDLK_F12: return ui_key_code::f12;
-        case SDLK_LSHIFT: return ui_key_code::left_shift;
-        case SDLK_RSHIFT: return ui_key_code::right_shift;
-        case SDLK_LCTRL: return ui_key_code::left_control;
-        case SDLK_RCTRL: return ui_key_code::right_control;
-        case SDLK_LALT: return ui_key_code::left_alt;
-        case SDLK_RALT: return ui_key_code::right_alt;
-        default: return ui_key_code::unknown;
-    }
-}
 
 window_manager& window_manager::get() {
     static window_manager instance;
@@ -197,31 +122,38 @@ size_t window_manager::window_count() const {
 }
 
 void window_manager::process_events() {
+    // P3-2: 懒初始化事件转换器（首次调用时创建）
+    if (!m_event_converter) {
+        m_event_converter = std::make_unique<sdl2_event_converter>();
+    }
+
+    // SDL_PollEvent 仍是唯一的 SDL 直接调用（仅在 .cpp 实现中）
+    // 所有事件转换逻辑委托给 m_event_converter
     SDL_Event sdl_event;
     while (SDL_PollEvent(&sdl_event)) {
-        route_sdl_event(&sdl_event);
+        route_native_event(&sdl_event);
     }
 }
 
-void window_manager::route_sdl_event(const void* sdl_event_ptr) {
-    const SDL_Event& e = *static_cast<const SDL_Event*>(sdl_event_ptr);
-    // 1. 确定目标 native_id
-    uint32_t native_id = 0;
-    if (e.type == SDL_WINDOWEVENT) {
-        native_id = e.window.windowID;
-    } else if (e.type == SDL_QUIT) {
-        // 关闭所有窗口
+void window_manager::route_native_event(const void* native_event) {
+    if (!m_event_converter) return;
+
+    uint32_t event_type = m_event_converter->get_event_type(native_event);
+
+    // 退出事件：关闭所有窗口
+    if (m_event_converter->is_quit_event(event_type)) {
         for (auto& [id, ctx] : m_windows) {
             ctx->on_close();
         }
         return;
-    } else if (e.type >= SDL_KEYDOWN && e.type <= SDL_MOUSEWHEEL) {
-        native_id = e.key.windowID;
-    } else if (e.type == SDL_TEXTINPUT) {
-        // SDL_TEXTINPUT 不直接携带 windowID，使用当前焦点窗口直接路由
+    }
+
+    // 特殊路由事件（如 SDL_TEXTINPUT 无 windowID）
+    if (m_event_converter->needs_special_routing(event_type)) {
+        ui_event ui_e = m_event_converter->handle_special_event(native_event, m_focused);
+        if (ui_e.type == ui_event_type::none) return;
+
         if (!m_focused.is_valid()) return;
-        ui_event ui_e = ui_event::text_input(e.text.text, 0);
-        ui_e.source_window_id = m_focused.value();
 
         // 全局事件回调拦截
         for (auto& cb : m_global_listeners) {
@@ -235,71 +167,23 @@ void window_manager::route_sdl_event(const void* sdl_event_ptr) {
         return;
     }
 
+    // 常规事件：转换并路由
+    ui_event ui_e;
+    uint32_t native_id = 0;
+    if (!m_event_converter->convert(native_event, ui_e, native_id)) return;
+
+    // 查找目标窗口
     window_id target = find_window_by_native_id(native_id);
     if (!target.is_valid()) return;
 
-    // 2. 转换为 ui_event
-    ui_event ui_e;
-    bool has_event = true;
-
-    switch (e.type) {
-        case SDL_QUIT:
-            ui_e = ui_event(ui_event_type::window_close);
-            break;
-        case SDL_WINDOWEVENT:
-            if (e.window.event == SDL_WINDOWEVENT_RESIZED) {
-                ui_e = ui_event::window_resize(e.window.data1, e.window.data2, native_id);
-            } else if (e.window.event == SDL_WINDOWEVENT_CLOSE) {
-                ui_e = ui_event::window_close(native_id);
-            } else {
-                has_event = false;
-            }
-            break;
-        case SDL_MOUSEBUTTONDOWN:
-            ui_e = ui_event::mouse_down(e.button.x, e.button.y, e.button.button, native_id);
-            break;
-        case SDL_MOUSEBUTTONUP:
-            ui_e = ui_event::mouse_up(e.button.x, e.button.y, e.button.button, native_id);
-            break;
-        case SDL_MOUSEMOTION:
-            ui_e = ui_event::mouse_move(e.motion.x, e.motion.y, native_id);
-            break;
-        case SDL_MOUSEWHEEL:
-            {
-                int mx = 0, my = 0;
-                SDL_GetMouseState(&mx, &my);
-                ui_e = ui_event::mouse_wheel(mx, my, e.wheel.x, e.wheel.y, native_id);
-            }
-            break;
-        case SDL_KEYDOWN:
-            {
-                ui_key_code key = convert_sdl_keycode(e.key.keysym.sym);
-                ui_e = ui_event::key_down(key, e.key.repeat != 0, native_id);
-            }
-            break;
-        case SDL_KEYUP:
-            {
-                ui_key_code key = convert_sdl_keycode(e.key.keysym.sym);
-                ui_e = ui_event::key_up(key, native_id);
-            }
-            break;
-        case SDL_TEXTINPUT:
-            ui_e = ui_event::text_input(e.text.text, native_id);
-            break;
-        default:
-            has_event = false;
-            break;
-    }
-
-    if (!has_event) return;
     ui_e.source_window_id = native_id;
 
-    // 3. 全局事件回调拦截
+    // 全局事件回调拦截
     for (auto& cb : m_global_listeners) {
         if (cb(target, ui_e)) return;
     }
 
-    // 4. 投递到目标窗口
+    // 投递到目标窗口
     auto it = m_windows.find(target.value());
     if (it != m_windows.end()) {
         it->second->push_event(std::move(ui_e));

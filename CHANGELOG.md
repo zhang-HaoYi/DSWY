@@ -3,7 +3,49 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.3.0
-**更新日期**: 2026-06-15
+**更新日期**: 2026-06-16
+
+---
+
+## [2026-06-16] - Window UI 审查报告 P3 长期优化（6/7 项完成）
+
+### 新增
+- **`text_metrics.h`**: P3-7 字符度量抽象层 — 统一文本/字符宽度计算，消除 12 处硬编码（`size * 9`、`font_size * 3/5`、`font_size / 2` 等）
+  - `text_metrics::char_width()` / `text_width()` / `line_height()`
+  - `text_metrics::is_cjk()` / `decode_utf8()` / `utf8_char_len()` — CJK 感知工具
+- **`event_converter.h`**: P3-2 事件转换器接口 — 将后端原生事件转换为 `ui_event` 的抽象层
+- **`sdl2_event_converter.h`**: P3-2 SDL2 事件转换器实现 — 从 `window_manager.cpp` 提取所有 SDL 事件转换逻辑
+- **`mock_renderer.h`**: P3-3 Mock 渲染器 + Mock 字体 + Mock 纹理 — 无窗口控件单元测试
+  - `mock_renderer`: 所有绘制方法空操作 + 命令录制 + scissor 模拟
+  - `mock_font`: 返回固定度量值（等宽近似）
+- **`control_base` 新增接口**:
+  - P3-5 `children()` / `for_each_child()` / `find_child()` / `find_child_by_name()` — 子控件遍历
+  - P3-4 `is_focusable()` / `set_focused()` / `is_focused()` — 焦点管理
+- **`scene::navigate_focus()`**: P3-4 TAB/Shift+Tab 焦点导航，深度优先树顺序切换
+- **`text_editor` 6 项功能** (P3-1):
+  - 查找替换：`find_all()` / `find_next()` / `find_prev()` / `replace_current()` / `replace_all()`，支持大小写/整词匹配
+  - 自动缩进：Enter 键继承当前行缩进
+  - 括号匹配：`find_matching_bracket()` + 编辑器中括号高亮显示
+  - 多光标：`add_cursor_at_next_match()` (Ctrl+D 风格)
+  - 代码片段：`register_snippet()` / `try_expand_snippet()`，触发词 + Tab 展开
+  - 小地图：`draw_minimap()`，语法感知彩色概览
+
+### 重构
+- **`window_manager.cpp`**: 所有 SDL 事件转换逻辑委托给 `m_event_converter`（懒初始化），核心路由代码不再包含任何 `SDL_Event` 直接访问
+- **`context_menu.h`**: `update_size()` / `render()` 中 `size * 9` → `text_metrics::text_width()`
+- **`text_editor.h`**: `render()` 中所有字符宽度计算改用 `text_metrics`，光标/拖拽/选区/行号/Gutter 全面度量化
+- **`text_display.h`**: `recalculate_lines()` / `find_line_end()` 改用 `text_metrics::char_width()` 像素级换行
+- **`window_titlebar.cpp`**: 标题栏垂直居中使用 `text_metrics::line_height()` 替代硬编码 `14`
+
+### 焦点系统
+- `text_input` / `button` / `text_editor` 重写 `is_focusable()` / `set_focused()` / `is_focused()`
+
+### 构建验证
+- `mylib_ui_core` 编译通过
+- `mylib_ui_rhi` 编译通过
+- `mylib_ui_sdl2` 编译通过
+- `test_window_ui` 编译通过
+- 全量构建通信模块外零错误
 
 ---
 

@@ -9,6 +9,7 @@
 #include "../../../message/print.hpp"
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace ui {
 namespace control {
@@ -110,6 +111,48 @@ public:
     // ===== 字体管理（基类空实现，子类可重写）=====
     virtual void set_font(ui_font* /*font*/) {}
     virtual ui_font* get_font() const { return nullptr; }
+
+    // ===== P3-4: 焦点管理 =====
+    /// 控件是否可获得键盘焦点（button/text_input/text_editor/dropdown 等应重写返回 true）
+    virtual bool is_focusable() const { return false; }
+
+    /// 设置/取消键盘焦点
+    virtual void set_focused(bool /*focused*/) {}
+
+    /// 是否当前拥有键盘焦点
+    virtual bool is_focused() const { return false; }
+    // 默认返回空（叶节点控件），容器控件重写返回子控件列表
+    virtual const std::vector<control_base*>& children() const {
+        static const std::vector<control_base*> empty;
+        return empty;
+    }
+
+    /// 深度优先遍历所有子控件（递归）
+    /// callback 返回 true 继续遍历，false 中断遍历
+    virtual void for_each_child(std::function<void(control_base*, int depth)> callback, int depth = 0) {
+        for (auto* child : children()) {
+            if (!child) continue;
+            callback(child, depth);
+            child->for_each_child(callback, depth + 1);
+        }
+    }
+
+    /// 深度优先查找：返回第一个满足谓词的子控件（含自身）
+    virtual control_base* find_child(std::function<bool(control_base*)> predicate) {
+        if (predicate(this)) return this;
+        for (auto* child : children()) {
+            if (!child) continue;
+            if (auto* found = child->find_child(predicate)) return found;
+        }
+        return nullptr;
+    }
+
+    /// 按名称查找子控件
+    virtual control_base* find_child_by_name(const std::string& name) {
+        return find_child([&name](control_base* c) {
+            return c->get_name() == name;
+        });
+    }
 
 protected:
     std::string text_;

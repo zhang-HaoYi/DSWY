@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.3.0 · **最后更新**: 2026-06-16
+**版本**: v3.4.0 · **最后更新**: 2026-06-16
 
 ---
 
@@ -78,7 +78,10 @@ include/UI/Window/
 │   ├── ui_renderer.h        ← 渲染器抽象接口 (draw_rect / draw_text / draw_rounded_rect 等)
 │   ├── ui_event.h           ← 事件系统 (mouse_event / key_event / window_event)
 │   ├── style.h              ← CSS 风格样式系统 (style 基类)
-│   └── font_manager.h       ← 字体管理器 (单例, 统一字体查找)
+│   ├── font_manager.h       ← 字体管理器 (单例, 统一字体查找)
+│   ├── text_metrics.h       ← P3-7: 字符度量抽象层 (消除硬编码字符宽度)
+│   ├── event_converter.h    ← P3-2: 事件转换器接口 (后端事件 → ui_event)
+│   └── mock_renderer.h      ← P3-3: Mock 渲染器 (无窗口控件单元测试)
 │
 ├── adapter/                 ← 窗口适配器层
 │   ├── ui_window_adapter.h  ← 适配器基类
@@ -94,7 +97,8 @@ include/UI/Window/
 │   │   ├── sdl2_renderer.h
 │   │   ├── sdl2_device.h
 │   │   ├── sdl2_font.h
-│   │   └── sdl2_texture.h
+│   │   ├── sdl2_texture.h
+│   │   └── sdl2_event_converter.h  ← P3-2: SDL2 事件转换器
 │   └── rhi/                 ← RHI 后端 (基于渲染硬件接口)
 │       ├── rhi_backend.h
 │       ├── rhi_ui_context.h
@@ -214,6 +218,17 @@ virtual bool on_text_input(ui_event& e);
 // ===== 命中检测 =====
 bool hit_test(int x, int y) const;
 bool hit_test(const point& p) const;
+
+// ===== P3-4: 焦点管理 =====
+virtual bool is_focusable() const;    // 可获得键盘焦点
+virtual void set_focused(bool f);     // 设置/取消焦点
+virtual bool is_focused() const;      // 是否拥有焦点
+
+// ===== P3-5: 子控件遍历 =====
+virtual const std::vector<control_base*>& children() const;
+virtual void for_each_child(std::function<void(control_base*, int depth)> cb, int depth = 0);
+virtual control_base* find_child(std::function<bool(control_base*)> predicate);
+virtual control_base* find_child_by_name(const std::string& name);
 ```
 
 ### 控件一览
@@ -225,7 +240,7 @@ bool hit_test(const point& p) const;
 | **i18n Label** | `model/i18n_label.h` | Label 子类，自动翻译 text |
 | **Text Input** | `text_input.h` | 单行输入，占位文本，密码模式，验证器 (v3.0 继承 control_base) |
 | **Text Display** | `model/text_display.h` | 可滚动文本展示 |
-| **Text Editor** | `model/text_editor.h` | VSCode 风格，C++ 语法高亮，行号 |
+| **Text Editor** | `model/text_editor.h` | VSCode 风格，C++ 语法高亮，行号，查找替换，自动缩进，括号匹配，多光标，代码片段，小地图 |
 | **Panel** | `model/panel.h` | 容器面板 (可嵌套)，标题栏 |
 | **Split Panel** | `model/panel.h` | 双面板，可拖拽分割条 |
 | **Popup** | `model/popup.h` | 模态弹窗，自定义按钮 |
@@ -376,6 +391,7 @@ scene.init(sdl_adapter);
 | `on_resume()` | 重新获得焦点（恢复计时器） |
 | `update(delta_ms)` | 每帧更新所有控件（帧率独立） |
 | `render()` | 渲染所有控件到当前后端 |
+| `navigate_focus(backward)` | P3-4: TAB/Shift+Tab 焦点导航（深度优先树顺序） |
 
 
 ---
@@ -394,6 +410,15 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.4.0 (2026-06-16)**：审查报告 P3 长期优化（6/7 项完成）
+  - **P3-7 字符度量抽象层**：新增 `text_metrics.h`，消除 12 处硬编码字符宽度
+  - **P3-5 子控件遍历接口**：`control_base` 新增 `children()` / `for_each_child()` / `find_child()` / `find_child_by_name()`
+  - **P3-4 TAB 焦点导航**：`scene::navigate_focus()` 深度优先树顺序焦点切换 + `is_focusable()`/`set_focused()`/`is_focused()` 接口
+  - **P3-2 SDL 耦合解耦**：`event_converter.h` 接口 + `sdl2_event_converter.h` 实现，核心路由不再直接访问 SDL_Event
+  - **P3-3 Mock 渲染器**：`mock_renderer.h` + `mock_font.h` + `mock_texture.h`，无窗口控件单元测试
+  - **P3-1 text_editor 6 项功能**：查找替换、自动缩进、括号匹配、多光标、代码片段、小地图
+  - context_menu.h / text_editor.h / text_display.h / window_titlebar.cpp 全面使用 text_metrics
 
 - **v3.3.0 (2026-06-16)**：审查修复 — P0+P1+P2 全部完成
   - **P0 阻断性修复**：

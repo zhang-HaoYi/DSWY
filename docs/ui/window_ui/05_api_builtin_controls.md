@@ -344,7 +344,7 @@ output->set_text(accumulated);
 ## 16. `text_editor` — 代码编辑器控件
 
 ### `text_editor`
-> 💡 **核心语义**：VSCode 风格的代码编辑器，支持 C++ 语法高亮、行号显示和光标导航。
+> 💡 **核心语义**：VSCode 风格的代码编辑器，支持 C++ 语法高亮、行号显示、光标导航、查找替换、自动缩进、括号匹配、多光标、代码片段和小地图。
 
 **1. 签名与类型**
 ```cpp
@@ -374,6 +374,34 @@ public:
     // 只读
     void set_read_only(bool enabled);
 
+    // 焦点 (P3-4)
+    bool is_focusable() const override;
+    void set_focused(bool f) override;
+    bool is_focused() const override;
+
+    // === P3-1: 查找替换 ===
+    void set_search_text(const std::string& text);
+    void set_replace_text(const std::string& text);
+    void set_search_case_sensitive(bool v);
+    void set_search_whole_word(bool v);
+    int find_all();                   // 查找所有匹配，返回匹配总数
+    void find_next();                 // 跳转到下一个匹配
+    void find_prev();                 // 跳转到上一个匹配
+    void replace_current();           // 替换当前匹配
+    int replace_all();                // 替换所有匹配
+
+    // === P3-1: 代码片段 ===
+    void register_snippet(const std::string& trigger, const std::string& body);
+    bool try_expand_snippet();        // 在当前位置展开代码片段
+
+    // === P3-1: 多光标 ===
+    void add_cursor_at_next_match();  // Ctrl+D 风格添加下一个匹配光标
+    void clear_extra_cursors();
+
+    // === P3-1: 小地图 ===
+    void set_minimap_visible(bool v);
+    bool is_minimap_visible() const;
+
     // 回调
     std::function<void(const std::string& text)> on_text_changed;
 
@@ -392,14 +420,14 @@ public:
 | `read_only` | `bool` | `false` | 🟢 | 只读模式 |
 
 **3. 返回值与副作用**
-- **返回值**：`get_text()` 返回全文内容。
+- **返回值**：`get_text()` 返回全文内容；`find_all()` 返回匹配总数；`replace_all()` 返回替换计数。
 - **副作用**：文本修改时调用 `on_text_changed`；键盘事件修改光标和文本。
 - **异常抛出**：无。
 
 **4. 场景化代码示例**
 ```cpp
-// ✅ Good: 代码编辑器
-auto* editor = scene.add_control<ui::text_editor>(ui::rect{20, 20, 800, 500});
+// ✅ Good: 代码编辑器 + 查找替换
+auto* editor = scene.add_control<ui::control::text_editor>(ui::rect{20, 20, 800, 500});
 editor->set_language("cpp");
 editor->set_line_numbers_enabled(true);
 editor->set_text(R"(
@@ -410,9 +438,19 @@ int main() {
 }
 )");
 
-editor->on_text_changed = [](const std::string& text) {
-    // 实时语法检查、自动保存等
-};
+// 查找替换
+editor->set_search_text("cout");
+editor->find_all();           // → 1
+editor->replace_all();        // → 1
+
+// 代码片段
+editor->register_snippet("main", "int main() {\n    $0\n    return 0;\n}");
+
+// 括号匹配
+// 光标在 ( 或 ) 或 { 或 } 上时自动高亮匹配括号
+
+// 小地图
+editor->set_minimap_visible(true);
 ```
 
 **5. 🚫 反模式 (Anti-pattern)**

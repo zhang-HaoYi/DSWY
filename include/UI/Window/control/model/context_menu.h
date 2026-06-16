@@ -5,6 +5,7 @@
 #include "../../core/ui_event.h"
 #include "../../core/font_manager.h"
 #include "../../theme.h"
+#include "../../core/text_metrics.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -139,7 +140,7 @@ public:
                 renderer->draw_text(item.text, point(text_x, text_baseline_y), fnt, text_clr);
 
                 if (!item.shortcut.empty()) {
-                    int shortcut_x = bounds_.x + bounds_.width - static_cast<int>(item.shortcut.size() * 9) - 10;
+                    int shortcut_x = bounds_.x + bounds_.width - text_metrics::text_width(fnt, item.shortcut) - 10;
                     renderer->draw_text(item.shortcut, point(shortcut_x, text_baseline_y), fnt, pal.on_surface_variant);
                 }
             }
@@ -239,11 +240,12 @@ private:
     int window_height_ = 600;
 
     void update_size() {
+        auto* fnt = font_manager::instance().get_default_font();
         int max_text_width = 0;
         for (const auto& item : items_) {
-            int w = static_cast<int>(item.text.size() * 9 + 20);
+            int w = text_metrics::text_width(fnt, item.text) + 20;
             if (!item.shortcut.empty()) {
-                w += static_cast<int>(item.shortcut.size() * 9 + 20);
+                w += text_metrics::text_width(fnt, item.shortcut) + 20;
             }
             max_text_width = (std::max)(max_text_width, w);
         }

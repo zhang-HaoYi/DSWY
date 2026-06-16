@@ -245,8 +245,11 @@ void background_worker(ui::window_id win_id) {
 // ✅ Good: 焦点管理
 void handle_tab_navigation(ui::window_context& ctx) {
     auto& scene = ctx.get_scene();
-    auto* current = ctx.focused_control();
-    auto* next = scene.find_next_focusable(current);
+    // P3-4: TAB 导航已内置于 scene::handle_event()
+    // 按下 Tab 时自动调用 navigate_focus(false)
+    // 按下 Shift+Tab 时自动调用 navigate_focus(true)
+    // 控件需重写 is_focusable() 返回 true 以参与焦点导航
+}
 
     if (current) current->set_state(ui::control_state::normal);
     ctx.set_focused_control(next);
@@ -508,6 +511,17 @@ public:
     // 字体
     void set_font(ui_font* font);
     ui_font* get_font() const;
+
+    // P3-4: 焦点管理
+    virtual bool is_focusable() const;   // 默认 false
+    virtual void set_focused(bool f);     // 默认空操作
+    virtual bool is_focused() const;      // 默认 false
+
+    // P3-5: 子控件遍历
+    virtual const std::vector<control_base*>& children() const;  // 默认返回空
+    virtual void for_each_child(std::function<void(control_base*, int depth)> cb, int depth = 0);
+    virtual control_base* find_child(std::function<bool(control_base*)> predicate);
+    virtual control_base* find_child_by_name(const std::string& name);
 
 protected:
     std::string text_;

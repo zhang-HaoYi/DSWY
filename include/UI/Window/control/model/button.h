@@ -75,6 +75,11 @@ public:
         return control_type::button;
     }
 
+    // P3-4: 焦点接口
+    bool is_focusable() const override { return true; }
+    bool is_focused() const override { return focused_; }
+    void set_focused(bool f) override { focused_ = f; }
+
     // ===== 文本属性 =====
     void set_text(const std::string& text) override {
         text_ = text;
@@ -241,6 +246,7 @@ public:
 protected:
     click_handler on_click_handler_;
     bool is_mouse_down_ = false;
+    bool focused_ = false;
     button_style style_;
 
     // 绘制居中文本

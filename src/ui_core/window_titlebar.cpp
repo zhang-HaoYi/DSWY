@@ -1,5 +1,6 @@
 #include "ui/window/window_titlebar.h"
 #include "ui/window/window_manager.h"
+#include "ui/window/core/text_metrics.h"
 #include "message/print.hpp"
 
 namespace ui {
@@ -58,7 +59,7 @@ void window_titlebar::render_title(ui_renderer* r) {
     int text_x = m_theme.show_icon
         ? m_icon_rect.x + m_icon_rect.width + 8
         : bounds_.x + 8;
-    int text_y = bounds_.y + (bounds_.height - 14) / 2; // 假设字号14
+    int text_y = bounds_.y + (bounds_.height - text_metrics::line_height(get_font())) / 2;
 
     // 标题文字不超出按钮区域
     int max_text_width = m_minimize_rect.x - text_x - 8;

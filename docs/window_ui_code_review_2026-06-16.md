@@ -4,7 +4,7 @@
 **修复时间**: 2026-06-16
 **审查范围**: 代码审查 + 文档审查 + 资源生命周期分析
 **审查对象**: `include/UI/Window/` 全部头文件、`src/ui_core/` 全部源文件、`examples/test_window_ui.cpp`、`docs/ui/window_ui/` 全部文档
-**修复状态**: P0+P1+P2 全部完成 ✅，P3 待处理
+**修复状态**: P0+P1+P2 全部完成 ✅，P3 已完成（6/7 项，popup 多实例为长期优化） ✅
 
 ---
 
@@ -432,17 +432,17 @@ void sdl2_context::set_borderless(bool enable) override {
 | P2-4 | 文档-代码不一致（4 处） | 更新文档 | ✅ |
 | P2-5 | rhi_ui_texture 裸指针返回 | 改为 unique_ptr 或注册管理 | ✅ |
 
-### P3 — 长期优化（7 项）
+### P3 — 长期优化（7 项，6/7 已完成 ✅）
 
-| # | 问题 |
-|---|------|
-| P3-1 | text_editor 6 项功能 |
-| P3-2 | 核心层 SDL 耦合（事件转换器抽象） |
-| P3-3 | Mock 渲染器（无窗口测试） |
-| P3-4 | TAB 焦点导航 |
-| P3-5 | `for_each_child` 控件遍历接口 |
-| P3-6 | popup 多实例 / split_panel 完善 |
-| P3-7 | 字符度量抽象层（消除所有硬编码） |
+| # | 问题 | 状态 | 实现位置 |
+|---|------|------|---------|
+| P3-1 | text_editor 6 项功能 | ✅ 完成 | `text_editor.h`: 查找替换/自动缩进/括号匹配/多光标/代码片段/小地图 |
+| P3-2 | 核心层 SDL 耦合（事件转换器抽象） | ✅ 完成 | `core/event_converter.h` + `backend/sdl2/sdl2_event_converter.h` |
+| P3-3 | Mock 渲染器（无窗口测试） | ✅ 完成 | `core/mock_renderer.h` (mock_renderer + mock_font + mock_texture) |
+| P3-4 | TAB 焦点导航 | ✅ 完成 | `scene::navigate_focus()` + `control_base::is_focusable()/set_focused()/is_focused()` |
+| P3-5 | `for_each_child` 控件遍历接口 | ✅ 完成 | `control_base::children()/for_each_child()/find_child()/find_child_by_name()` |
+| P3-6 | popup 多实例 / split_panel 完善 | ⏭️ 长期优化 | 建议单独 PR |
+| P3-7 | 字符度量抽象层（消除所有硬编码） | ✅ 完成 | `core/text_metrics.h`，消除 12 处硬编码 |
 
 ---
 

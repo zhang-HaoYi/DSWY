@@ -90,9 +90,10 @@ public:
     void set_on_submit(submit_callback cb) { on_submit_ = std::move(cb); }
 
     // ===== 焦点 =====
-    void set_focused(bool focus) { focused_ = focus; }
-    bool is_focused() const { return focused_; }
-
+    // P3-4: 焦点接口（自动 override 基类虚方法）
+    bool is_focusable() const override { return true; }
+    void set_focused(bool focus) override { focused_ = focus; }
+    bool is_focused() const override { return focused_; }
     // ===== 样式 =====
     void set_style(const text_input_style& s) { style_ = s; }
     const text_input_style& get_style() const { return style_; }

@@ -4,6 +4,7 @@
 #include "window_id.h"
 #include "window_context.h"
 #include "core/ui_types.h"
+#include "core/event_converter.h"
 #include <unordered_map>
 #include <vector>
 #include <functional>
@@ -56,12 +57,14 @@ private:
     window_manager(const window_manager&) = delete;
     window_manager& operator=(const window_manager&) = delete;
 
-    void route_sdl_event(const void* sdl_event);
+    /// P3-2: 事件路由（通过 event_converter 抽象，不再直接依赖 SDL）
+    void route_native_event(const void* native_event);
 
     std::unordered_map<uint64_t, std::unique_ptr<window_context>> m_windows;
     window_id m_focused;
     std::vector<global_event_callback> m_global_listeners;
     std::unordered_map<uint32_t, window_id> m_native_id_map;
+    std::unique_ptr<event_converter> m_event_converter;  // P3-2: 事件转换器
 };
 
 } // namespace ui

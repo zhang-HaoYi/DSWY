@@ -1,6 +1,6 @@
 # Window UI 模块 — 旗舰级开发者手册
 
-> 版本：v3.2.0 | 最后更新：2026-06-15
+> 版本：v3.4.0 | 最后更新：2026-06-16
 
 ## 📖 文档导航
 
@@ -84,7 +84,10 @@ include/UI/Window/
 │   ├── ui_device.h                     # 设备接口
 │   ├── ui_event.h                      # 事件系统
 │   ├── style.h                         # 样式系统
-│   └── font_manager.h                  # 字体管理
+│   ├── font_manager.h                  # 字体管理
+│   ├── text_metrics.h                  # P3-7: 字符度量抽象层
+│   ├── event_converter.h               # P3-2: 事件转换器接口
+│   └── mock_renderer.h                 # P3-3: Mock 渲染器
 │
 ├── control/                            # 控件系统
 │   ├── base.h                          # 控件基类
@@ -175,6 +178,8 @@ endif()
 
 | 版本 | 日期 | 主要变更 |
 |---|---|---|
+| v3.4.0 | 2026-06-16 | 审查报告 P3 长期优化（6/7 项完成）：text_metrics、event_converter、mock_renderer、焦点导航、子控件遍历、text_editor 6 功能 |
+| v3.3.0 | 2026-06-16 | 审查修复 — P0+P1+P2 全部完成（clipboard、TEXTINPUT、borderless、Unicode、text_editor 渲染顺序、font_manager 析构） |
 | v3.2.0 | 2026-06-15 | Window UI 控件 API 审查与重构完成 |
 | v3.1.0 | 2026-06-14 | text_input 重写、control_base 新增 set_font/get_font |
 | v3.0.0 | 2026-06-13 | 三阶段重构：架构统一 → API 对齐 → 透明度与样式统一 |

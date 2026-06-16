@@ -63,7 +63,7 @@ public:
         children_.clear();
     }
 
-    const std::vector<control_base*>& children() const {
+    const std::vector<control_base*>& children() const override {
         return children_;
     }
 

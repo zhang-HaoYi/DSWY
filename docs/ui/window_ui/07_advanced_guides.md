@@ -379,6 +379,38 @@ TEST_CASE("Visual: Button Rendering") {
     EXPECT_TRUE(clicked);
     wm.close_window(win);
 }
+
+// P3-3: Mock 渲染器测试（无需创建窗口）
+#include "ui/window/core/mock_renderer.h"
+
+TEST_CASE("Mock Renderer: Button Rendering") {
+    ui::mock_renderer renderer;
+    ui::control::button btn;
+    btn.set_bounds({10, 10, 100, 30});
+    btn.set_text("Click Me");
+    btn.render(&renderer);  // 不崩溃 = 通过
+
+    // 验证绘制命令
+    EXPECT_EQ(renderer.draw_call_count(), 2);  // bg + text
+    auto& cmds = renderer.get_commands();
+    EXPECT_EQ(cmds[0].type, ui::primitive_type::rounded_rect);
+}
+
+TEST_CASE("Mock Renderer: Text Editor Search") {
+    ui::mock_renderer renderer;
+    ui::control::text_editor editor;
+    editor.set_bounds({0, 0, 800, 600});
+    editor.set_text("hello world\nfoo bar\nhello again");
+    editor.render(&renderer);
+
+    editor.set_search_text("hello");
+    int count = editor.find_all();
+    EXPECT_EQ(count, 2);
+    editor.find_next();
+    EXPECT_EQ(editor.get_current_match_index(), 1);
+    editor.replace_all();
+    EXPECT_EQ(editor.get_search_result_count(), 0);
+}
 ```
 
 #### 可视化调试技巧
