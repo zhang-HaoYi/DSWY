@@ -135,14 +135,21 @@ auto* btn = new ui::button();
 // ... 使用 ...
 delete btn;  // 必须手动释放
 
-// ✅ Good: 单例清理
+// ✅ Good: 单例清理（v3.3.0 增强）
 int main() {
     auto& wm = ui::window_manager::get();
     // ... 应用逻辑 ...
-    wm.shutdown_all();  // 显式清理
-    // theme_manager、font_manager 等在程序退出时自动析构
+    wm.shutdown_all();  // 内部自动执行：
+                        // 1. font_manager::instance().clear()   — 释放缓存字体
+                        // 2. sdl2_font_cache::instance().clear() — 释放 LRU 字体缓存
+                        // 3. 逆序关闭所有窗口
     return 0;
 }
+
+// ❌ Bad: 手动调用 TTF_Quit 但未清理 font_manager
+// → font_manager 析构时访问已释放资源 → 崩溃
+TTF_Quit();
+// font_manager 的 sdl2_font 析构时调用 TTF_CloseFont → 已经无效
 
 // ❌ Bad: 静态单例在 DLL 卸载时的析构顺序问题
 // 解决：使用 Meyer's Singleton（函数内 static）

@@ -102,23 +102,31 @@ while (!should_quit) {
 ### 1.4 关闭与销毁阶段
 
 ```cpp
-// 两种关闭方式：
-
-// 方式1：程序化关闭
+// 方式1：关闭单个窗口
 wm.close_window(win_id);        // 触发 adapter->shutdown()
 
-// 方式2：用户点击关闭按钮
+// 方式2：程序退出时的完整清理（推荐）
+wm.shutdown_all();               // 内部执行：
+                                 // 1. font_manager::instance().clear()
+                                 // 2. sdl2_font_cache::instance().clear()
+                                 // 3. 逆序关闭所有窗口
+
+// 方式3：用户点击关闭按钮
 // → SDL_QUIT 事件 → window_context::on_close()
 // → adapter->should_close() 返回 true
 // → 自动调用 close_window()
 ```
 
+> ⚠️ **v3.3.0 重要**：必须在 `TTF_Quit()` / `SDL_Quit()` 之前调用 `shutdown_all()`。`shutdown_all()` 会在关闭窗口之前显式释放 `font_manager` 和 `sdl2_font_cache` 的缓存资源，避免静态析构顺序导致的崩溃。
+
 **销毁顺序**（严格的逆序释放）：
-1. `scene` 中所有控件模型析构（`unique_ptr<model>` 自动释放）。
-2. `window_titlebar` 析构。
-3. `window_context` 析构（事件队列清空）。
-4. `ui_window_adapter::shutdown()` 释放原生资源。
-5. `window_id` 从管理器映射中移除。
+1. `font_manager::instance().clear()` — 释放所有缓存字体（调用 `TTF_CloseFont`）。
+2. `sdl2_font_cache::instance().clear()` — 释放 LRU 字体缓存。
+3. `scene` 中所有控件模型析构（`unique_ptr<model>` 自动释放）。
+4. `window_titlebar` 析构。
+5. `window_context` 析构（事件队列清空）。
+6. `ui_window_adapter::shutdown()` 释放原生资源。
+7. `window_id` 从管理器映射中移除。
 
 ## 2. 控件生命周期
 

@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.2.0 · **最后更新**: 2026-06-14
+**版本**: v3.3.0 · **最后更新**: 2026-06-16
 
 ---
 
@@ -237,7 +237,7 @@ bool hit_test(const point& p) const;
 | **Checkbox** | `model/checkbox.h` | 三态复选框（unchecked/checked/partial），on_change 回调 |
 | **Progress Bar** | `model/progress_bar.h` | 确定/不确定进度条，可选百分比文字 |
 | **Slider** | `model/slider.h` | 水平滑块，步长对齐，拖拽交互，on_change 回调 |
-| **Image** | `model/image.h` | 图片展示，文件加载/纹理指针，4 种缩放模式 |
+| **Image** | `model/image.h` | 图片展示，`shared_ptr<ui_texture>` 防悬垂，4 种缩放模式 |
 | **Dropdown** | `model/dropdown.h` | 下拉菜单（ComboBox），项目列表，选中回调 |
 | **Container** | `model/container.h` | 通用子控件容器，无标题栏，支持滚动裁剪 |
 
@@ -384,21 +384,33 @@ scene.init(sdl_adapter);
 
 | 文件 | 内容 | 运行方式 |
 |------|------|---------|
-| `test_theme.cpp` | 主题 API 单元测试 (40 项，含 Group 10 API 一致性) | `test_theme.exe` |
-| `test_theme_window.cpp` | 可视化主题/控件演示 (SDL2 窗口) | `test_theme_window.exe` |
-| `test_editor.cpp` | 文本编辑器单元测试 (C++ 语法高亮、行号、滚动) | `test_editor.exe` |
-| `test_editor_window.cpp` | 文本编辑器可视化演示 (SDL2 窗口) | `test_editor_window.exe` |
-| `test_multi_window.cpp` | 多窗口系统演示 (window_manager + window_theme) | `test_multi_window.exe` |
+| `test_window_ui.cpp` | 统一测试套件：主题 API、控件渲染、事件交互、API 一致性、多窗口、无边框切换 | `test_window_ui.exe` |
 
-**Group 10 (API 一致性)** 覆盖：
-- `text_input`：继承关系、set_text/get_text 往返、基类虚函数分发、占位符、max_length、clear、类型
-- `panel` / `popup`：set_text 转发到 title 验证
-- `text_editor`：get_text 往返验证
-- `context_menu`：add_item(text,callback) 重载验证
+**测试分组**：
+- **Phase A**：纯逻辑测试（颜色、类型、工厂注册、API 一致性）
+- **Phase B**：可视化测试（主题切换、控件交互、多窗口、无边框切换）
+- **Group 10 (API 一致性)**：text_input / panel / popup / text_editor / context_menu
 
 ---
 
 ## 更新记录
+
+- **v3.3.0 (2026-06-16)**：审查修复 — P0+P1+P2 全部完成
+  - **P0 阻断性修复**：
+    - Phase B 崩溃保护：`theme_manager::get().init()` 显式初始化
+    - Scene 5 事件类型修正：`mouse_down` → `mouse_move` + 新增 `mouse_wheel` 支持
+    - `clipboard.h` Shell 注入修复：Linux `system()` → `popen()` 安全管道
+    - `SDL_TEXTINPUT` 路由修复：基于 `m_focused` 直接路由到焦点窗口
+  - **P1 高优先修复**：
+    - `clipboard.h` Unicode 完整支持：Windows `CF_TEXT` → `CF_UNICODETEXT`（copy/paste/has_text）
+    - `text_editor` 渲染顺序修正：选区背景绘制提前到文本之前
+    - `font_manager` 静态析构安全：`shutdown_all()` 中显式 `clear()` + `sdl2_font_cache::clear()`
+    - `set_borderless` 渲染器悬垂修复：重建前 `m_device.reset()`，重建后重新创建 device
+  - **P2 改进**：
+    - `image` 控件裸指针 → `std::shared_ptr<ui_texture>`（兼容旧接口）
+    - `ui_device` 计数器递减回调（`sdl2_texture`/`sdl2_font` 析构回调递减计数器）
+    - `rhi_ui_renderer::create_texture()` 返回 `std::unique_ptr<ui_texture>`
+    - 文档-代码一致性修复（事件分发顺序、`ui_event` 签名 `win_id` 参数、`ui_backend_registry` API）
 
 - **v3.2.0 (2026-06-14)**：多窗口系统 + 窗口主题
   - 新增 `window_id`（封装 `uid::UID`），唯一标识每个窗口

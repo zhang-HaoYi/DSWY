@@ -181,6 +181,8 @@ public:
 | `opacity` | `float` | `1.0f` | 🟢 | 窗口不透明度，范围 `[0.0, 1.0]`。SDL2 需要 `SDL_WINDOW_ALWAYS_ON_TOP` 支持 |
 | `width/height` | `int` | — | 🟢 | 窗口尺寸（像素）。负值未定义行为 |
 
+> ⚠️ **v3.3.0 安全变更**：`set_borderless()` 在 SDL2 后端内部重建窗口。调用前设备会先重置 `m_device`，重建后重新创建 `sdl2_device`，避免旧 renderer 指针悬垂。
+
 **3. 返回值与副作用**
 - **返回值**：`initialize()` 返回初始化是否成功；`should_close()` 返回窗口是否应关闭。
 - **副作用**：`initialize()` 创建原生窗口；`shutdown()` 销毁原生窗口；`begin_frame()`/`end_frame()` 控制渲染帧。

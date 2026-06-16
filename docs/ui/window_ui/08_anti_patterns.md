@@ -277,7 +277,56 @@ void custom_control::render(ui_renderer* renderer) {
 
 ---
 
-## 反模式 5：跨窗口焦点管理错误 — 焦点丢失
+## 反模式 5：静态单例析构顺序 — TTF_Quit 崩溃
+
+### ❌ 错误写法
+
+```cpp
+// 反模式：在 font_manager 清理之前调用 TTF_Quit
+int main() {
+    // ... 应用逻辑 ...
+
+    // 错误：TTF_Quit 在 font_manager 析构之前
+    TTF_Quit();
+    SDL_Quit();
+
+    // font_manager 的 Meyer's singleton 在程序退出时析构
+    // sdl2_font 调用 TTF_CloseFont → 访问已释放资源 → 崩溃
+    return 0;
+}
+```
+
+### 问题分析
+
+1. `font_manager` 和 `sdl2_font_cache` 都是 Meyer's singleton，析构时机不确定。
+2. `sdl2_font` 析构调用 `TTF_CloseFont`，`sdl2_texture` 析构调用 `SDL_DestroyTexture`。
+3. 如果 `TTF_Quit()` / `SDL_Quit()` 在单例析构之前执行 → **访问已释放资源**。
+4. Windows 上是**确定性崩溃**，Linux 上可能静默损坏内存。
+
+### ✅ 正确重构
+
+```cpp
+// ✅ 正确：显式清理，确保顺序
+int main() {
+    auto& wm = ui::window_manager::get();
+    // ... 应用逻辑 ...
+
+    // shutdown_all 内部执行顺序：
+    // 1. font_manager::instance().clear()    — 释放缓存字体（TTF_CloseFont）
+    // 2. sdl2_font_cache::instance().clear()  — 释放 LRU 字体缓存
+    // 3. 逆序关闭所有窗口（触发 ui_renderer 析构）
+    wm.shutdown_all();
+
+    // 此时所有字体/纹理资源已释放，可以安全调用 Quit
+    TTF_Quit();
+    SDL_Quit();
+    return 0;
+}
+```
+
+---
+
+## 反模式 6：跨窗口焦点管理错误 — 焦点丢失
 
 ### ❌ 错误写法
 
@@ -365,4 +414,5 @@ void tab_navigation(ui::window_context& ctx) {
 | 2 | 主题切换时序 | 颜色不一致/竞态 | 在帧边界切换，渲染前快照 |
 | 3 | 事件处理阻塞 | UI 冻结 | 异步 + 防抖/节流 |
 | 4 | 渲染状态污染 | 渲染异常 | 仅通过 ui_renderer 接口 |
-| 5 | 焦点管理混乱 | 键盘输入混乱 | 统一通过 window_manager |
+| 5 | 静态单例析构顺序 | 析构时崩溃 | shutdown_all() 中显式 clear()，在 TTF_Quit() 之前 |
+| 6 | 焦点管理混乱 | 键盘输入混乱 | 统一通过 window_manager |

@@ -383,14 +383,17 @@ public:
 ## 38. `clipboard` — 剪贴板工具
 
 ### `clipboard`
-> 💡 **核心语义**：跨平台剪贴板操作静态类，封装 Win32 API / xclip 回退。
+> 💡 **核心语义**：跨平台剪贴板操作静态类。Windows 使用 `CF_UNICODETEXT` 保留完整 Unicode；Linux 使用 `popen` 安全管道避免 Shell 注入。
+
+**v3.3.0 安全修复**：
+- **P0-2**：Linux `system()` → `popen()` 安全管道写入，用户文本不再经过 Shell 解析
+- **P1-1**：Windows `CF_TEXT` → `CF_UNICODETEXT`，copy/paste/has_text 三个方法均支持完整 Unicode（UTF-8 ↔ UTF-16 自动转换）
 
 ```cpp
 class clipboard {
 public:
     // 操作
     static bool copy(const std::string& text);
-    static bool copy_wide(const std::wstring& text);
     static std::string paste();
     static bool has_text();
     static void clear();
@@ -477,7 +480,7 @@ save_btn->on_click = [&]() {
 ## 40. `font_manager` — 字体管理器
 
 ### `font_manager`
-> 💡 **核心语义**：全局字体缓存管理器，按字体族和大小索引字体实例，支持系统字体自动发现。
+> 💡 **核心语义**：全局字体缓存管理器（Meyer's singleton），按字体族和大小索引字体实例，支持系统字体自动发现。**v3.3.0 修复静态析构顺序风险**：`shutdown_all()` 中显式调用 `clear()`，确保在 `TTF_Quit()` 之前释放所有字体资源。
 
 ```cpp
 class font_manager {
@@ -498,6 +501,9 @@ public:
     // 默认字体
     void set_default_family(const std::string& family);
     std::string default_family() const;
+
+    // 缓存管理（v3.3.0 新增显式清理）
+    void clear();  // 释放所有缓存字体，必须在 TTF_Quit() 之前调用
 };
 ```
 

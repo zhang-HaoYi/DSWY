@@ -874,7 +874,7 @@ file_list->on_double_click = [&](int idx) {
 ## 24. `image` — 图像控件
 
 ### `image`
-> 💡 **核心语义**：图像显示控件，支持 4 种缩放模式和旋转。
+> 💡 **核心语义**：图像显示控件，支持 4 种缩放模式，使用 `shared_ptr<ui_texture>` 管理纹理生命周期，防止外部释放后悬垂。
 
 ```cpp
 class image : public control_base {
@@ -888,9 +888,13 @@ public:
     void render(ui_renderer* renderer) override;
     bool handle_event(ui_event& event) override;
 
-    // 图像源
-    void set_image(const std::string& path);
-    void set_texture(ui_texture* texture);
+    // 图像源管理（P2-1: shared_ptr 防悬垂）
+    void set_texture(std::shared_ptr<ui_texture> tex);       // 共享所有权（推荐）
+    void set_texture(ui_texture* tex);                        // 兼容旧接口（不拥有所有权）
+    ui_texture* get_texture() const;
+
+    // 文件加载
+    void load_from_file(const std::string& filepath);
 
     // 缩放与旋转
     void set_scale_mode(scale_mode mode);
@@ -908,10 +912,13 @@ public:
 | 参数 | 类型 | 默认值 | 必填 | 深度描述与约束 |
 |---|---|---|---|---|
 | `path` | `const std::string&` | — | 🟢 | 图像文件路径（PNG/JPG/BMP） |
-| `texture` | `ui_texture*` | — | 🟢 | 已加载的纹理指针 |
+| `tex` | `std::shared_ptr<ui_texture>` | — | 🟢 | 共享所有权的纹理指针，控件延长纹理生命周期 |
+| `tex` | `ui_texture*` | — | 🟢 | 兼容旧接口，不获取所有权，外部需保证纹理存活 |
 | `mode` | `scale_mode` | `fit` | 🟢 | `fit`=保持比例适配, `fill`=填充裁剪, `stretch`=拉伸, `center`=居中原始大小 |
 | `degrees` | `float` | `0.0f` | 🟢 | 旋转角度（顺时针，度） |
 | `tint` | `color` | `white()` | 🟢 | 着色/混合颜色 |
+
+> ⚠️ **v3.3.0 变更**：`texture_` 从裸指针改为 `std::shared_ptr<ui_texture>`，解决外部释放后悬垂问题。新增 `raw_texture_` 成员兼容旧的裸指针接口（不拥有所有权）。
 
 ---
 
