@@ -2,6 +2,8 @@
 #include "ui/window/window_id.h"
 #include "ui/window/adapter/ui_window_adapter.h"
 #include "ui/window/theme.h"
+#include "ui/window/core/font_manager.h"
+#include "ui/window/backend/sdl2/sdl2_font.h"
 #include "message/print.hpp"
 #include <algorithm>
 
@@ -216,9 +218,19 @@ void window_manager::route_sdl_event(const void* sdl_event_ptr) {
     } else if (e.type >= SDL_KEYDOWN && e.type <= SDL_MOUSEWHEEL) {
         native_id = e.key.windowID;
     } else if (e.type == SDL_TEXTINPUT) {
-        // SDL_TEXTINPUT 不直接携带 windowID，使用当前焦点窗口
-        if (m_focused.is_valid()) {
-            native_id = 0;  // 由 find_window 逻辑处理
+        // SDL_TEXTINPUT 不直接携带 windowID，使用当前焦点窗口直接路由
+        if (!m_focused.is_valid()) return;
+        ui_event ui_e = ui_event::text_input(e.text.text, 0);
+        ui_e.source_window_id = m_focused.value();
+
+        // 全局事件回调拦截
+        for (auto& cb : m_global_listeners) {
+            if (cb(m_focused, ui_e)) return;
+        }
+        // 投递到焦点窗口
+        auto it = m_windows.find(m_focused.value());
+        if (it != m_windows.end()) {
+            it->second->push_event(std::move(ui_e));
         }
         return;
     }
@@ -308,6 +320,13 @@ void window_manager::render_all() {
 }
 
 void window_manager::shutdown_all() {
+    // P1-3: 在关闭窗口前显式释放 font_manager 缓存
+    //       避免静态析构顺序问题（TTF_Quit 在 font_manager 析构之前被调用）
+    font_manager::instance().clear();
+
+    // 清除 SDL2 字体缓存（也是静态单例，需在 TTF_Quit 前释放）
+    sdl2_font_cache::instance().clear();
+
     std::vector<window_id> ids;
     ids.reserve(m_windows.size());
     for (const auto& [val, ctx] : m_windows) {

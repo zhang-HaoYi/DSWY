@@ -10,6 +10,7 @@
 #include <memory>
 #include <sstream>
 #include <mutex>
+#include <functional>
 
 namespace ui {
 
@@ -29,6 +30,15 @@ namespace ui {
                 TTF_CloseFont(m_font);
                 m_font = nullptr;
             }
+            // P2-2: 析构时回调通知 device 递减计数器
+            if (m_on_destroy) {
+                m_on_destroy();
+            }
+        }
+
+        // P2-2: 设置析构回调
+        void set_destroy_callback(std::function<void()> cb) {
+            m_on_destroy = std::move(cb);
         }
 
         size measure_text(const std::string& text) override {
@@ -137,6 +147,7 @@ namespace ui {
         TTF_Font* m_font = nullptr;
         std::string m_path;
         int m_size = 0;
+        std::function<void()> m_on_destroy;  // P2-2: 析构回调
     };
 
     // 字体缓存条目，包含最近访问时间戳用于 LRU 淘汰

@@ -336,13 +336,13 @@ public:
     window_id source_window;  // 事件来源窗口（多窗口路由用）
 
     // 工厂方法（推荐使用）
-    static ui_event mouse_down(int x, int y, int button);
-    static ui_event mouse_up(int x, int y, int button);
-    static ui_event mouse_move(int x, int y, int button = 0);
-    static ui_event mouse_wheel(int x, int y, int wx, int wy);
-    static ui_event key_down(int key_code, uint16_t modifiers);
-    static ui_event key_up(int key_code, uint16_t modifiers);
-    static ui_event text_input(const std::string& text);
+    static ui_event mouse_down(int x, int y, int button, uint32_t win_id = 0);
+    static ui_event mouse_up(int x, int y, int button, uint32_t win_id = 0);
+    static ui_event mouse_move(int x, int y, uint32_t win_id = 0);
+    static ui_event mouse_wheel(int x, int y, int wx, int wy, uint32_t win_id = 0);
+    static ui_event key_down(int key_code, bool repeat = false, uint32_t win_id = 0);
+    static ui_event key_up(int key_code, uint32_t win_id = 0);
+    static ui_event text_input(const std::string& text, uint32_t win_id = 0);
     static ui_event window_resize(int width, int height);
     static ui_event focus_gain();
     static ui_event focus_loss();
@@ -443,7 +443,7 @@ bool bad_control::handle_event(ui_event& e) {
 ## 5. `ui_backend_registry` — 后端注册表
 
 ### `ui_backend_registry`
-> 💡 **核心语义**：后端工厂的全局注册表，根据类型标识创建对应的 `ui_context` / `ui_device` / `ui_renderer` 实例。
+> 💡 **核心语义**：后端工厂的全局注册表，根据类型标识创建对应的 `ui_context` 和 `ui_device` 实例。
 
 **1. 签名与类型**
 ```cpp
@@ -453,17 +453,26 @@ enum class ui_backend_type {
 
 class ui_backend_registry {
 public:
-    static ui_backend_registry& get();  // 单例
+    static ui_backend_registry& instance();  // 单例
 
-    // 注册
-    using creator_fn = std::function<ui_context*(ui_window_adapter*)>;
-    void register_backend(ui_backend_type type, creator_fn creator);
+    // 注册（同时注册上下文和设备创建器）
+    using context_creator = std::function<std::unique_ptr<ui_context>()>;
+    using device_creator = std::function<std::unique_ptr<ui_device>()>;
+    void register_backend(ui_backend_type type,
+                         context_creator ctx_creator,
+                         device_creator dev_creator);
 
-    // 创建
-    ui_context* create_context(ui_backend_type type, ui_window_adapter* adapter);
+    // 仅注册上下文/设备
+    void register_context_creator(ui_backend_type type, context_creator creator);
+    void register_device_creator(ui_backend_type type, device_creator creator);
+
+    // 创建（不需要 adapter 参数，creator 内部已捕获）
+    std::unique_ptr<ui_context> create_context(ui_backend_type type);
+    std::unique_ptr<ui_device> create_device(ui_backend_type type);
 
     // 查询
-    bool is_registered(ui_backend_type type) const;
+    bool is_backend_registered(ui_backend_type type) const;
+    std::vector<ui_backend_type> get_registered_types() const;
 };
 ```
 
@@ -472,40 +481,34 @@ public:
 | 参数 | 类型 | 默认值 | 必填 | 深度描述与约束 |
 |---|---|---|---|---|
 | `type` | `ui_backend_type` | — | 🟢 | 后端类型枚举 |
-| `adapter` | `ui_window_adapter*` | — | 🟢 | 窗口适配器指针，后端实现通过适配器获取原生窗口句柄 |
+| `ctx_creator` | `context_creator` | — | 🟢 | 上下文创建器，lambda 内部捕获适配器 |
+| `dev_creator` | `device_creator` | — | 🟢 | 设备创建器 |
 
 **3. 返回值与副作用**
-- **返回值**：`create_context()` 返回 `ui_context*`，调用方接管所有权。
+- **返回值**：`create_context()` / `create_device()` 返回 `unique_ptr`，调用方接管所有权。
 - **副作用**：后端通过静态初始化自动注册（`ui_backend_auto_register`）。
-- **异常抛出**：未注册的后端类型返回 `nullptr`。
+- **异常抛出**：未注册的后端类型抛出 `ui_error`。
 
 **4. 场景化代码示例**
 ```cpp
 // ✅ Good: 后端自动注册（在源文件中）
-// sdl2_backend.h
-static inline bool _sdl2_registered = []() {
-    ui_backend_registry::get().register_backend(
-        ui_backend_type::sdl2,
-        [](ui_window_adapter* adapter) -> ui_context* {
-            return new sdl2_context(adapter);
-        }
-    );
-    return true;
-}();
+// sdl2_backend.cpp
+static ui_backend_auto_register sdl2_reg(
+    ui_backend_type::sdl2,
+    []() { return std::make_unique<sdl2_context>(); },
+    []() { return std::make_unique<sdl2_device>(); }
+);
 
 // ✅ Good: 运行时选择后端
-ui_backend_type select_backend() {
-    if (ui_backend_registry::get().is_registered(ui_backend_type::dx12))
-        return ui_backend_type::dx12;   // Windows 优先 DX12
-    return ui_backend_type::opengl;    // 回退到 OpenGL
-}
+auto ctx = ui_backend_registry::instance().create_context(ui_backend_type::sdl2);
+auto dev = ui_backend_registry::instance().create_device(ui_backend_type::sdl2);
 ```
 
 **5. 🚫 反模式 (Anti-pattern)**
 ```cpp
 // ❌ Bad: 使用未注册的后端
-auto* ctx = registry.create_context(ui_backend_type::dx12, adapter);
-// 如果 DX12 未编译/注册 → ctx == nullptr → 后续崩溃
+auto ctx = ui_backend_registry::instance().create_context(ui_backend_type::dx12);
+// 如果 DX12 未编译/注册 → 抛出 ui_error
 
 // ❌ Bad: 多次注册同一后端
 registry.register_backend(ui_backend_type::sdl2, creator1);

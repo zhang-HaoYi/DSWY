@@ -14,7 +14,7 @@
 - **Compatible**：兼容层，支持YOLOv8等模型
 - **UI/Terminal**：终端用户界面模块
 
-## 当前状态 (2026-06-15)
+## 当前状态 (2026-06-16)
 
 ### 最近完成
 1. **AI 客户端框架重构 v2** ✅
@@ -105,27 +105,52 @@
      - `dropdown` 键盘导航：↑↓箭头/Enter/Esc/Home/End、跳过分隔符、自动上/下展开
      - `text_display` 自动换行：`set_word_wrap()`、中/英文字符宽度区分、多行渲染
 
+8. **Window UI 全面审查（代码+文档+资源生命周期）** ✅
+   - 五维度审查：架构设计、功能完整性、代码质量、文档一致性、资源生命周期
+   - 发现 P0 阻断性 3 项（Phase B 崩溃、clipboard Shell 注入、TEXTINPUT 路由缺失）
+   - 发现资源生命周期 10 项问题（image 悬垂指针、font_manager 静态析构风险、set_borderless 渲染器悬垂等）
+   - 提出自动资源释放架构方案（RAII 链 + shared_ptr + 显式 clear 时序）
+   - 检查文档-代码一致性 4 处不一致（事件分发顺序、测试文件名、ui_event 签名、backend_registry API）
+   - 输出完整审查报告 `docs/ui/window_ui/09_code_review_2026-06-16.md`
+
+9. **Window UI 审查报告修复 — 全部完成** ✅
+   - **P0（3项阻断性）**：
+     - Phase B 崩溃：添加 `theme_manager::get().init()` 保护 + Scene 5 `mouse_down` → `mouse_move` 事件类型修正
+     - clipboard Shell 注入：`system()` 替换为 `popen()` 安全管道写入
+     - `SDL_TEXTINPUT` 路由：移除 early return，基于 `m_focused` 直接路由到焦点窗口
+   - **P1（4项高优先）**：
+     - clipboard Unicode：`CF_TEXT` → `CF_UNICODETEXT`，支持完整 Unicode（copy/paste/has_text 全改）
+     - text_editor 渲染顺序：选择区域背景绘制提前到文本绘制之前，解决选区遮盖文本问题
+     - font_manager 静态析构：`shutdown_all()` 中添加 `font_manager::instance().clear()` + `sdl2_font_cache::instance().clear()`
+     - set_borderless 渲染器悬垂：重建窗口前先 `m_device.reset()`，重建后重新创建 device
+   - **P2（5项）**：
+     - image 控件裸指针 → `shared_ptr<ui_texture>`，兼容旧接口（`raw_texture_` 不拥有所有权）
+     - device 计数器递减：sdl2_texture/sdl2_font 析构回调 `m_on_destroy` 递减 m_texture_count/m_font_count
+     - 文档-代码一致性 4 处修复（事件分发顺序、ui_event 签名 win_id 参数、backend_registry API 更新）
+     - rhi_ui_texture `create_texture` 返回 `unique_ptr`（替代裸指针）
+   - 编译验证通过（UI 全部 target 成功）
+
 ### 进行中
 - **AI 模块 RHI 计算管线兼容** — `compatible_gpu_backend.h` 引用 RHI 计算管线时存在编译问题，需修复 `m_dispatcher` 等定义缺失
-- Window UI 基础设施改进（统一测试运行器、焦点管理、子控件遍历）
 - GPU反向传播实现
 
 ### 待完成
 - GPU反向传播测试
 - 性能基准测试
-- **Window UI 剩余问题**：
+- **Window UI P2（1 项未完成）**：
+  - model/control_base 职责分裂（架构重构，建议单独 PR）
+- **Window UI RHI 后端**：
   - RHI 文本渲染缩放失真 + 临时方案 FIXME
   - RHI Phase 4d 命令抽象
   - RHI 文本对齐/自动换行
   - text_editor 6 功能缺失（查找替换、自动缩进、括号匹配、多光标、代码片段、代码小地图）
-  - 光标行标记可能不准确
   - 主题动画代码被 HACK 禁用
 - **Window UI 基础设施**：
   - 统一测试运行器（ctest 聚合）
   - 焦点管理（TAB 导航）
   - 子控件遍历接口 `for_each_child`/`children()`
-  - clipboard 移除 `system()` 调用
   - Mock 渲染器测试架构
+  - 字符度量抽象层（消除所有硬编码字符宽度）
 - 更多终端 UI 控件（进度条动画自动刷新等）
 
 ## 技术架构
@@ -279,43 +304,48 @@ control (交互控件)
 
 ## 下一步计划
 
-1. **Window UI 阶段1b — 修复剩余关键问题**
-   - RHI 文本批处理缩放失真 FIXME
-   - 文本大小处理临时方案 FIXME
-   - 光标行标记可能不准确
-   - 主题动画代码被 HACK 禁用
+1. **Window UI P0 修复 — 阻断性问题**
+   - 修复 Phase B 崩溃（theme_manager::init 保护 + set_borderless 安全重建 + Scene 5 事件修正）
+   - clipboard Shell 注入修复（popen/临时文件方案）
+   - SDL_TEXTINPUT 路由修复
    - CONTEXT.md 同步最新状态 ✅
 
-2. **Window UI 阶段2b — 补全功能**
+2. **Window UI P1 修复 — 资源生命周期与高优先**
+   - clipboard Unicode 修复（CF_UNICODETEXT）
+   - text_editor 渲染顺序修正
+   - font_manager 静态析构风险（shutdown_all 中显式 clear）
+   - set_borderless 渲染器悬垂修复
+
+3. **Window UI 阶段2b — 补全功能**
    - RHI Phase 4d 命令抽象
    - RHI 文本对齐/自动换行
    - text_editor 6 功能（优先级：查找替换 > 自动缩进 > 括号匹配 > 多光标 > 代码片段 > 代码小地图）
 
-3. **Window UI 阶段3 — 基础设施改进**
+4. **Window UI 阶段3 — 基础设施改进**
    - 统一测试运行器（ctest 聚合多个 exe）
    - 焦点管理（TAB 导航）
    - 子控件遍历接口 `for_each_child`/`children()`
-   - clipboard 移除 `system()`（使用 Win32 API / xclip 等）
-   - rhi_ui_renderer `fprintf` → 可选日志宏
    - Mock 渲染器（无窗口控件单元测试）
+   - 字符度量抽象层（消除所有硬编码字符宽度）
 
-4. **Window UI 阶段4 — 长期优化**
+5. **Window UI 阶段4 — 长期优化**
    - popup 多实例支持
    - split_panel 独立实现
    - DX12 窗口适配器完善
    - SDF 圆角矩形着色器
+   - 核心层 SDL 耦合解耦（事件转换器抽象）
 
-5. **性能测试**
+6. **性能测试**
    - 编写GPU加速性能基准测试
    - 对比CPU和GPU实现性能
    - 优化热点代码
 
-6. **功能完善**
+7. **功能完善**
    - 实现GPU反向传播
    - 完善测试覆盖
    - 优化内存管理
 
-7. **终端 UI 完善**
+8. **终端 UI 完善**
    - 进度条动画自动刷新（spinner 组件）
    - 列表/树形视图控件
    - 终端尺寸变化监听
@@ -329,4 +359,5 @@ control (交互控件)
 - [RHI模块文档](./include/rhi/README.md)
 - [Audio模块文档](./include/audio/README.md)
 - [Window UI模块文档](./include/UI/Window/README.md)
+- [Window UI全面审查报告](./docs/window_ui_code_review_2026-06-16.md)
 - [Terminal UI模块文档](./include/UI/Terminal/README.md)

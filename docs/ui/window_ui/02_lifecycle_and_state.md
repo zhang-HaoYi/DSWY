@@ -188,16 +188,13 @@ flowchart TD
 
 ### 2.4 控件事件分发
 
-事件按 **逆序** 分发（后添加的控件先收到事件，符合视觉堆叠顺序）：
+事件按 **正序** 分发（先添加的控件先收到事件）：
 
 ```cpp
-// ui_event_dispatcher::dispatch_to_controls 内部逻辑
-for (auto it = controls.rbegin(); it != controls.rend(); ++it) {
-    if ((*it)->handle_event(event)) {
-        return true;   // 事件被消费，停止传播
-    }
+// scene::dispatch_to_controls 内部逻辑
+for (auto& model : controls_) {
+    if (model->handle_event(event)) break;  // 事件被消费，停止传播
 }
-return false;  // 无控件消费，继续冒泡
 ```
 
 **事件传播规则**：

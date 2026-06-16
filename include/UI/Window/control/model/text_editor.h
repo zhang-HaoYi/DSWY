@@ -718,9 +718,7 @@ private:
                                    int text_x, int y, ui_font* font,
                                    int line_idx, int sel_start, int sel_end,
                                    int sel_start_col, int sel_end_col) {
-        // 简化实现：先绘制文本，再绘制选择区域
-        renderer->draw_text(line, point(text_x, y + 2), font, theme_.text);
-
+        // P1-2: 先绘制选择区域背景，再绘制文本（确保文本不被选区遮盖）
         if (line_idx >= sel_start && line_idx <= sel_end) {
             int s_col = (line_idx == sel_start) ? sel_start_col : 0;
             int e_col = (line_idx == sel_end) ? sel_end_col : static_cast<int>(line.size());
@@ -728,6 +726,8 @@ private:
             rect sel_rect(text_x + s_col * char_w, y + 2, (e_col - s_col) * char_w, theme_.line_height - 4);
             renderer->draw_rect(sel_rect, theme_.selection, color::transparent(), 0);
         }
+
+        renderer->draw_text(line, point(text_x, y + 2), font, theme_.text);
     }
 };
 

@@ -1166,6 +1166,9 @@ static void run_phase_b() {
     g_ctx = ctx_holder.get();
     g_ren = g_ctx->get_renderer();
 
+    // 初始化主题管理器（必须在访问 active() 之前）
+    theme_manager::get().init();
+
     // 设置字体管理器
     auto* dev = g_ctx->get_device();
     font_manager::instance().set_device(dev);
@@ -1259,7 +1262,14 @@ static void run_phase_b() {
             if (g_scene == 5 && g_ctrl_inited) {
                 bool handled = false;
                 if (ev.type == SDL_MOUSEMOTION) {
-                    auto ue = ui_event::mouse_down(ev.motion.x, ev.motion.y, 0);
+                    auto ue = ui_event::mouse_move(ev.motion.x, ev.motion.y, 0);
+                    g_ctrl_scene->handle_event(ue);
+                    handled = true;
+                }
+                if (ev.type == SDL_MOUSEWHEEL) {
+                    int mx, my;
+                    SDL_GetMouseState(&mx, &my);
+                    auto ue = ui_event::mouse_wheel(mx, my, 0, ev.wheel.y);
                     g_ctrl_scene->handle_event(ue);
                     handled = true;
                 }

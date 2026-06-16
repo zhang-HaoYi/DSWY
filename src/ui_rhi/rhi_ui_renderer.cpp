@@ -725,8 +725,9 @@ void main() {
     // 纹理管理
     // ============================================================
 
-    ui_texture* rhi_ui_renderer::create_texture(int width, int height, const void* data) {
+    std::unique_ptr<ui_texture> rhi_ui_renderer::create_texture(int width, int height, const void* data) {
         // Step 8: 统一 RHI/GL 双路径纹理创建
+        // P2-5: 返回 unique_ptr，调用方获取纹理所有权
         if (m_rhi_device) {
             rhi::extents3d ext = { static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1 };
             auto rhi_tex = m_rhi_device->create_texture(
@@ -738,12 +739,11 @@ void main() {
                 if (data) {
                     rhi_tex->upload_data(data);
                 }
-                // 统一使用 rhi_ui_texture（RHI 构造路径）
-                return new rhi_ui_texture(std::move(rhi_tex), width, height);
+                return std::make_unique<rhi_ui_texture>(std::move(rhi_tex), width, height);
             }
         }
         // Legacy GL 降级路径
-        return new rhi_ui_texture(width, height, static_cast<const uint8_t*>(data));
+        return std::make_unique<rhi_ui_texture>(width, height, static_cast<const uint8_t*>(data));
     }
 
     void rhi_ui_renderer::destroy_texture(ui_texture* texture) {

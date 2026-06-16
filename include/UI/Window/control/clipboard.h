@@ -41,21 +41,26 @@ public:
         
         EmptyClipboard();
         
-        // 分配全局内存
-        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
+        // P1-1: 使用 CF_UNICODETEXT 替代 CF_TEXT，保留完整 Unicode
+        // 先将 UTF-8 转换为 UTF-16
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0);
+        if (wlen <= 0) {
+            CloseClipboard();
+            return false;
+        }
+        size_t size = (static_cast<size_t>(wlen) + 1) * sizeof(wchar_t);
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, size);
         if (!hMem) {
             CloseClipboard();
             return false;
         }
         
-        // 复制数据
-        char* pMem = static_cast<char*>(GlobalLock(hMem));
+        wchar_t* pMem = static_cast<wchar_t*>(GlobalLock(hMem));
         if (pMem) {
-            memcpy(pMem, text.c_str(), text.size() + 1);
+            MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), pMem, wlen);
+            pMem[wlen] = L'\0';
             GlobalUnlock(hMem);
-            
-            // 设置剪贴板数据
-            SetClipboardData(CF_TEXT, hMem);
+            SetClipboardData(CF_UNICODETEXT, hMem);
         } else {
             GlobalFree(hMem);
         }
@@ -63,9 +68,12 @@ public:
         CloseClipboard();
         return true;
 #else
-        // Linux/macOS: 使用 xclip 或 pbcopy
-        std::string cmd = "echo -n '" + text + "' | xclip -selection clipboard 2>/dev/null";
-        return system(cmd.c_str()) == 0;
+        // P0-2: 使用 popen 写入管道，避免 Shell 注入（不拼接用户输入到命令行）
+        FILE* pipe = popen("xclip -selection clipboard", "w");
+        if (!pipe) return false;
+        fwrite(text.c_str(), 1, text.size(), pipe);
+        pclose(pipe);
+        return true;
 #endif
     }
     
@@ -79,16 +87,34 @@ public:
             return "";
         }
         
-        HANDLE hData = GetClipboardData(CF_TEXT);
+        // P1-1: 优先从 CF_UNICODETEXT 获取（支持完整 Unicode）
+        HANDLE hData = GetClipboardData(CF_UNICODETEXT);
         if (!hData) {
+            // 回退到 CF_TEXT
+            hData = GetClipboardData(CF_TEXT);
+            if (!hData) {
+                CloseClipboard();
+                return "";
+            }
+            char* pszText = static_cast<char*>(GlobalLock(hData));
+            std::string result;
+            if (pszText) {
+                result = pszText;
+                GlobalUnlock(hData);
+            }
             CloseClipboard();
-            return "";
+            return result;
         }
         
-        char* pszText = static_cast<char*>(GlobalLock(hData));
+        wchar_t* pszWide = static_cast<wchar_t*>(GlobalLock(hData));
         std::string result;
-        if (pszText) {
-            result = pszText;
+        if (pszWide) {
+            // 将 UTF-16 转换为 UTF-8
+            int utf8_len = WideCharToMultiByte(CP_UTF8, 0, pszWide, -1, nullptr, 0, nullptr, nullptr);
+            if (utf8_len > 0) {
+                result.resize(static_cast<size_t>(utf8_len) - 1);
+                WideCharToMultiByte(CP_UTF8, 0, pszWide, -1, result.data(), utf8_len, nullptr, nullptr);
+            }
             GlobalUnlock(hData);
         }
         
@@ -180,7 +206,9 @@ public:
             return false;
         }
         
-        bool result = IsClipboardFormatAvailable(CF_TEXT) != 0;
+        // P1-1: 检查 CF_UNICODETEXT 优先，回退 CF_TEXT
+        bool result = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
+                   || IsClipboardFormatAvailable(CF_TEXT) != 0;
         CloseClipboard();
         return result;
 #else

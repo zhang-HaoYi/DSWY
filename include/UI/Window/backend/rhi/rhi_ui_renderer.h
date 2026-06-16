@@ -89,7 +89,8 @@ namespace ui {
             return m_scissor_stack.top();
         }
 
-        ui_texture* create_texture(int width, int height, const void* data = nullptr);
+        // P2-5: 返回 unique_ptr，调用方获取纹理所有权
+        std::unique_ptr<ui_texture> create_texture(int width, int height, const void* data = nullptr);
         void destroy_texture(ui_texture* texture);
 
     private:

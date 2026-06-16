@@ -60,7 +60,13 @@ namespace ui {
             m_texture_count++;
             m_memory_usage += static_cast<size_t>(width) * height * 4;
 
-            return std::make_unique<sdl2_texture>(m_renderer, texture, width, height);
+            auto result = std::make_unique<sdl2_texture>(m_renderer, texture, width, height);
+            // P2-2: 注入析构回调，纹理销毁时递减计数器
+            result->set_destroy_callback([this, mem = static_cast<size_t>(width) * height * 4]() {
+                if (m_texture_count > 0) m_texture_count--;
+                if (m_memory_usage >= mem) m_memory_usage -= mem;
+            });
+            return result;
         }
 
         std::unique_ptr<ui_font> create_font(const std::string& path, int size) override {
@@ -70,7 +76,12 @@ namespace ui {
             }
 
             m_font_count++;
-            return std::make_unique<sdl2_font>(font, path, size);
+            auto result = std::make_unique<sdl2_font>(font, path, size);
+            // P2-2: 注入析构回调，字体销毁时递减计数器
+            result->set_destroy_callback([this]() {
+                if (m_font_count > 0) m_font_count--;
+            });
+            return result;
         }
 
         std::unique_ptr<ui_font> create_default_font(int size) override {
@@ -134,7 +145,12 @@ namespace ui {
                 
                 if (font) {
                     m_font_count++;
-                    return std::make_unique<sdl2_font>(font, font_path, size);
+                    auto result = std::make_unique<sdl2_font>(font, font_path, size);
+                    // P2-2: 注入析构回调
+                    result->set_destroy_callback([this]() {
+                        if (m_font_count > 0) m_font_count--;
+                    });
+                    return result;
                 }
             }
 

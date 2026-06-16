@@ -5,6 +5,7 @@
 #include <SDL2/SDL_image.h>
 #include <string>
 #include <stdexcept>
+#include <functional>
 
 namespace ui {
 
@@ -37,6 +38,15 @@ namespace ui {
                 SDL_DestroyTexture(m_texture);
                 m_texture = nullptr;
             }
+            // P2-2: 析构时回调通知 device 递减计数器
+            if (m_on_destroy) {
+                m_on_destroy();
+            }
+        }
+
+        // P2-2: 设置析构回调（由 device 在创建时注入）
+        void set_destroy_callback(std::function<void()> cb) {
+            m_on_destroy = std::move(cb);
         }
 
         int get_width() const override { return m_width; }
@@ -129,6 +139,7 @@ namespace ui {
         int m_width = 0;
         int m_height = 0;
         texture_format m_format = texture_format::rgba8;
+        std::function<void()> m_on_destroy;  // P2-2: 析构回调
     };
 
 }

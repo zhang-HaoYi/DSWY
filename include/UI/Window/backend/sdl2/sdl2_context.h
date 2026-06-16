@@ -393,10 +393,17 @@ namespace ui {
                 flags |= SDL_WINDOW_BORDERLESS;
             else
                 flags &= ~SDL_WINDOW_BORDERLESS;
+
+            // 先释放旧 device（内部持有旧 renderer 引用）
+            m_device.reset();
             SDL_DestroyRenderer(m_renderer);
             SDL_DestroyWindow(m_window);
+
             m_window = SDL_CreateWindow(title.c_str(), x, y, w, h, flags);
             m_renderer = SDL_CreateRenderer(m_window, -1, SDL_RENDERER_ACCELERATED);
+
+            // 重建 device 并绑定新 renderer
+            m_device = std::make_unique<sdl2_device>(m_renderer);
         }
 
         uint32_t get_native_window_id() const override {
