@@ -196,13 +196,68 @@ cmake --build build --target ai_cli
 
 **详细变更记录：** [CHANGELOG.md](./CHANGELOG.md)
 
-## 相关文档
+## 开发文档
+
+### 项目管理
 
 - [项目上下文](./CONTEXT.md) - 项目状态和开发上下文
 - [变更日志](./CHANGELOG.md) - 详细变更记录
 - [阻断性问题记录](./docs/ai_cli_blocking_阻断性问题.md) - 已知问题追踪
-- [AI network 模块文档](./include/AI/network/README.md) - AI 模块详细文档
-- [RHI 模块文档](./include/rhi/README.md) - 渲染模块详细文档
+
+### AI — Client 模块 (`docs/ai/client/`)
+
+LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者手册。
+
+| 文档 | 内容概要 |
+|------|----------|
+| [README](docs/ai/client/README.md) | 文档索引、Quick Start、目录结构、构建配置 |
+| [01 — 架构与设计](docs/ai/client/01_architecture_and_design.md) | 四层架构、设计模式、SSE 解析器、依赖图 |
+| [02 — 生命周期与状态](docs/ai/client/02_lifecycle_and_state.md) | 客户端创建、连接管理、重连策略 |
+| [03 — 核心类型](docs/ai/client/03_api_core_types.md) | `llm_config`、`llm_response`、`llm_error`、`capabilities` |
+| [04 — Client 与 Factory](docs/ai/client/04_api_client_factory.md) | 注册式工厂、后端创建、池化 |
+| [05 — 后端实现](docs/ai/client/05_api_backends.md) | OpenAI / Anthropic / Ollama / MiMo / LM Studio |
+| [06 — 基础设施](docs/ai/client/06_api_infrastructure.md) | `llm_http_client`、`llm_sse_parser`、`llm_cache`、`client_pool` |
+| [07 — 高级指南](docs/ai/client/07_advanced_guides.md) | 扩展新后端、缓存策略、多后端并发 |
+| [08 — 反模式](docs/ai/client/08_anti_patterns.md) | 常见错误用法与最佳实践 |
+
+### AI — Network 模块 (`docs/ai/network/`)
+
+神经网络计算模块（训练、推理、GPU 加速、兼容层、强化学习）开发者手册。
+
+| 文档 | 内容概要 |
+|------|----------|
+| [README](docs/ai/network/README.md) | 文档索引、Quick Start、目录结构、构建配置 |
+| [01 — 架构与设计](docs/ai/network/01_architecture_and_design.md) | 五层架构、CPU/GPU 双后端、`result<T>`、数据流向 |
+| [02 — 核心类型](docs/ai/network/02_core_types.md) | `tensor_data`、`result<T>`、量化类型、二进制解析器 |
+| [03 — 激活与损失](docs/ai/network/03_activate_and_loss.md) | 激活函数、MSE / CrossEntropy / MAE / Huber |
+| [04 — 优化器与调度](docs/ai/network/04_optimizer_and_scheduler.md) | SGD / Adam / AdamW、LR Scheduler、梯度裁剪 |
+| [05 — 网络层](docs/ai/network/05_layers.md) | 全连接、卷积、池化、批归一化、Dropout |
+| [06 — GPU 加速](docs/ai/network/06_gpu_acceleration.md) | GPU 后端、缓冲区、计算着色器、着色器缓存 |
+| [07 — 统一 API](docs/ai/network/07_api_layer.md) | `network` / `trainer` / `inference` / `data_loader` / `metrics` |
+| [08 — 兼容层](docs/ai/network/08_compatible_layer.md) | `compatible_base`、YOLOv8 / GGUF、GPU dispatch |
+| [09 — 强化学习](docs/ai/network/09_reinforcement_learning.md) | `q_learning_agent` 模板类、Q 表、JSON 持久化 |
+
+### UI — Window 模块 (`docs/ui/window_ui/`)
+
+窗口 UI 框架（SDL2 / OpenGL / DX12 后端、控件体系、主题系统）开发者手册。
+
+| 文档 | 内容概要 |
+|------|----------|
+| [README](docs/ui/window_ui/README.md) | 文档索引、Quick Start、目录结构、构建配置 |
+| [01 — 架构与设计](docs/ui/window_ui/01_architecture_and_design.md) | 窗口适配器架构、核心抽象层、数据流向 |
+| [02 — 生命周期与状态](docs/ui/window_ui/02_lifecycle_and_state.md) | 窗口创建、事件循环、资源管理 |
+| [03 — 核心抽象](docs/ui/window_ui/03_api_core_abstractions.md) | `ui_renderer`、`ui_context`、`ui_event`、布局系统 |
+| [04 — 多窗口与控件](docs/ui/window_ui/04_api_multi_window_scene_controls.md) | `window_manager`、`panel`、`popup`、`split_panel` |
+| [05 — 内置控件](docs/ui/window_ui/05_api_builtin_controls.md) | `button`、`label`、`text_editor`、`dropdown`、`checkbox` |
+| [06 — 主题与后端](docs/ui/window_ui/06_api_theme_adapter_backend.md) | `theme_manager`、`theme_palette`、渲染后端适配 |
+| [07 — 高级指南](docs/ui/window_ui/07_advanced_guides.md) | 自定义控件、主题扩展、性能优化 |
+| [08 — 反模式](docs/ui/window_ui/08_anti_patterns.md) | 常见错误用法与最佳实践 |
+
+### 专题报告
+
+- [训练流程优化报告](docs/训练流程优化报告.md) — 训练流程优化方案与效果分析
+- [训练收敛问题修复报告](docs/训练收敛问题修复报告.md) — 训练收敛问题排查与修复记录
+- [RHI 层审查报告](docs/rhi_layer_review.md) — RHI 层代码审查与改进建议
 
 ## 开发规范
 
