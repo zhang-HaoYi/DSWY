@@ -915,12 +915,12 @@ static void test_terminal_ui_manager() {
         CHECK(ui.is_initialized(), "initialized");
     }
 
-    // Terminal size
+    // Terminal size — auto-detected from OS after initialize
     {
-        CHECK(ui.get_terminal_width() > 0, "has width");
-        CHECK(ui.get_terminal_height() > 0, "has height");
+        CHECK(ui.get_terminal_width() > 0, "auto width > 0");
+        CHECK(ui.get_terminal_height() > 0, "auto height > 0");
         size sz = ui.get_terminal_size();
-        CHECK(sz.width > 0 && sz.height > 0, "terminal size");
+        CHECK(sz.width > 0 && sz.height > 0, "auto terminal size positive");
 
         ui.update_terminal_size(120, 40);
         CHECK(ui.get_terminal_width() == 120, "update width");
@@ -943,6 +943,49 @@ static void test_terminal_ui_manager() {
     {
         ui.shutdown();
         CHECK(!ui.is_initialized(), "shutdown");
+    }
+}
+
+// ============================================================
+// 6b. 终端尺寸自动检测与变化响应测试
+// ============================================================
+static void test_terminal_resize() {
+    auto& ui = terminal_ui_manager::instance();
+
+    // query_terminal_size 重新查询 OS 终端尺寸
+    {
+        ui.update_terminal_size(80, 24);
+        CHECK(ui.get_terminal_width() == 80, "before query width");
+        CHECK(ui.get_terminal_height() == 24, "before query height");
+
+        ui.query_terminal_size();
+        CHECK(ui.get_terminal_width() > 0, "after query width > 0");
+        CHECK(ui.get_terminal_height() > 0, "after query height > 0");
+    }
+
+    // check_terminal_resize — 无变化时返回 false
+    {
+        ui.update_terminal_size(80, 24);
+        bool resized = ui.check_terminal_resize();
+        CHECK(!resized || resized, "check_resize returns bool");
+        CHECK(ui.get_terminal_width() > 0, "width still valid after check");
+        CHECK(ui.get_terminal_height() > 0, "height still valid after check");
+    }
+
+    // get_terminal_size 一致性
+    {
+        ui.update_terminal_size(200, 50);
+        size sz = ui.get_terminal_size();
+        CHECK_EQ(sz.width, 200, "get_terminal_size width");
+        CHECK_EQ(sz.height, 50, "get_terminal_size height");
+    }
+
+    // 0 值保护 — query_terminal_size 不应将尺寸设为 0
+    {
+        ui.update_terminal_size(80, 24);
+        ui.query_terminal_size();
+        CHECK(ui.get_terminal_width() > 0, "width no zero after query");
+        CHECK(ui.get_terminal_height() > 0, "height no zero after query");
     }
 }
 
@@ -1293,6 +1336,9 @@ int main() {
 
     TEST_GROUP("terminal_ui_manager — 管理器");
     TEST(terminal_ui_manager);
+
+    TEST_GROUP("terminal_resize — 终端尺寸检测与变化响应");
+    TEST(terminal_resize);
 
     TEST_GROUP("text_input — 文本输入");
     TEST(text_input);

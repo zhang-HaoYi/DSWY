@@ -181,6 +181,14 @@ public:
         text_input_result result;
 
         while (true) {
+            if (ui.check_terminal_resize()) {
+                auto sz = ui.get_terminal_size();
+                area_.x = 0;
+                area_.y = area_.y;
+                area_.width = sz.width;
+                cvs = canvas(area_.width, area_.height);
+                adjust_scroll();
+            }
             auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_blink).count()
                 >= config_.cursor_blink_interval_ms) {

@@ -85,6 +85,7 @@ public:
 
         menu_result result;
         while (true) {
+            ui_man.check_terminal_resize();
             render();
 
             int key = ui_man.read_key();

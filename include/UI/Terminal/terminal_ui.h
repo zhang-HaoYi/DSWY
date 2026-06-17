@@ -26,6 +26,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <conio.h>
+#else
+#include <sys/ioctl.h>
+#include <unistd.h>
 #endif
 
 namespace ui {
@@ -62,6 +65,8 @@ public:
         if (config_.enable_utf8) {
             MES::get_console().set_console_utf8();
         }
+
+        query_terminal_size();
 
         if (config_.clear_screen_on_init) {
             clear_screen();
@@ -142,6 +147,30 @@ public:
     void update_terminal_size(int width, int height) {
         terminal_width_ = width;
         terminal_height_ = height;
+    }
+
+    void query_terminal_size() {
+#ifdef _WIN32
+        CONSOLE_SCREEN_BUFFER_INFO csbi;
+        HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (h_out != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h_out, &csbi)) {
+            terminal_width_ = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+            terminal_height_ = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+        }
+#else
+        struct winsize ws;
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+            terminal_width_ = ws.ws_col;
+            terminal_height_ = ws.ws_row;
+        }
+#endif
+    }
+
+    bool check_terminal_resize() {
+        int old_w = terminal_width_;
+        int old_h = terminal_height_;
+        query_terminal_size();
+        return terminal_width_ != old_w || terminal_height_ != old_h;
     }
 
     // ---- 终端原始模式（Win32） ----
