@@ -26,6 +26,7 @@
 #include "control/model/container.h"
 #include "control/model/text_display.h"
 #include "control/model/text_editor.h"
+#include "control/model/sidebar.h"
 #include "control/text_input.h"
 #include "core/ui_event.h"
 #include "core/ui_renderer.h"
@@ -63,6 +64,7 @@ namespace control {
         reg.register_factory(text_editor::get_static_type(), new factory_impl<text_editor>());
         reg.register_factory(i18n_label::get_static_type(), new factory_impl<i18n_label>());
         reg.register_factory(i18n_button::get_static_type(), new factory_impl<i18n_button>());
+        reg.register_factory(sidebar::get_static_type(), new factory_impl<sidebar>());
     }
 }
 }

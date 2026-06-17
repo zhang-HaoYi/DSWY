@@ -102,6 +102,7 @@ namespace ui {
         status_bar,      // 状态栏
         i18n_label,      // 国际化标签
         i18n_button,     // 国际化按钮
+        sidebar,         // 侧边栏（多级嵌套导航）
         custom
     };
 

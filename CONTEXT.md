@@ -14,7 +14,22 @@
 - **Compatible**：兼容层，支持YOLOv8等模型
 - **UI/Terminal**：终端用户界面模块
 
-## 当前状态 (2026-06-16)
+## 当前状态 (2026-06-17)
+
+### 最近完成
+11. **Window UI Sidebar 侧边栏控件 + Panel 扩展** ✅
+    - `panel.h` 扩展：新增 `add_child()` / `remove_child()` / `clear_children()` / `children()` 重写 — 实现文档承诺的子控件管理
+    - `panel.h` 扩展：新增 `set_collapsible()` / `set_collapsed()` / `toggle_collapsed()` — 实现文档承诺的折叠功能
+    - `panel.h` 扩展：折叠模式只渲染标题栏 + 折叠指示器（▶/▼），子控件事件转发遵循 container 逆序模式
+    - `sidebar.h` 新增：现代化侧边栏控件（~750行 header-only），支持多级嵌套导航
+    - `sidebar.h` 新增功能：`sidebar_section` 递归嵌套结构 + `sidebar_item` 导航项 + `sidebar_tab` Tab 页
+    - `sidebar.h` 新增功能：双边缘拖拽（左/右均可调整宽度）+ 滚动条 + 搜索过滤 + 键盘导航（↑↓←→Enter/Escape）
+    - `sidebar.h` 新增功能：折叠为图标模式（`collapse_to_icons()`）+ Tab 栏切换 + 单选激活回调
+    - `sidebar.h` 样式：`sidebar_style` 内嵌结构，20 个颜色字段，`apply_theme()` 从 `theme_palette` 解析
+    - `ui_types.h` 新增 `control_type::sidebar` 枚举值
+    - `scene.h` 新增 sidebar 工厂注册
+    - 设计文档：`docs/sidebar_dock_design.md`（含 4 阶段路线图 + 15 项 API 设计 + Dock 停靠系统预留）
+    - 零错误编译通过（mylib_ui_core）
 
 ### 最近完成
 1. **AI 客户端框架重构 v2** ✅

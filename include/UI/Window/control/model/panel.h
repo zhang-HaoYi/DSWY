@@ -46,10 +46,61 @@ public:
     void set_border_radius(int r) { border_radius_ = r; }
 
     rect get_content_rect() const {
-        if (show_header_) {
+        if (show_header_ && !collapsed_) {
             return rect(bounds_.x, bounds_.y + header_height_, bounds_.width, bounds_.height - header_height_);
         }
+        if (collapsed_) {
+            return rect(bounds_.x, bounds_.y, bounds_.width, header_height_);
+        }
         return bounds_;
+    }
+
+    // ===== 子控件管理 =====
+    void add_child(control_base* child) {
+        if (!child) return;
+        children_.push_back(child);
+    }
+
+    void remove_child(control_base* child) {
+        children_.erase(
+            std::remove(children_.begin(), children_.end(), child),
+            children_.end());
+    }
+
+    void clear_children() {
+        children_.clear();
+    }
+
+    const std::vector<control_base*>& children() const override {
+        return children_;
+    }
+
+    size_t child_count() const {
+        return children_.size();
+    }
+
+    // ===== 折叠功能 =====
+    void set_collapsible(bool enabled) { collapsible_ = enabled; }
+    bool is_collapsible() const { return collapsible_; }
+
+    void set_collapsed(bool collapsed) {
+        if (collapsible_ && collapsed_ != collapsed) {
+            collapsed_ = collapsed;
+            if (on_collapse_changed_) on_collapse_changed_(collapsed_);
+        }
+    }
+
+    bool is_collapsed() const { return collapsed_; }
+    bool is_expanded() const { return !collapsed_; }
+
+    void toggle_collapsed() {
+        if (collapsible_) {
+            set_collapsed(!collapsed_);
+        }
+    }
+
+    void set_on_collapse_changed(std::function<void(bool)> callback) {
+        on_collapse_changed_ = std::move(callback);
     }
 
     void render(ui_renderer* renderer) override {
@@ -65,7 +116,34 @@ public:
             renderer->draw_shadow(bounds_, elevation_, pal.shadow, 0, static_cast<int>(elevation_ * 0.5f));
         }
 
-        // 面板主体（圆角+背景+边框）
+        if (collapsed_) {
+            // 折叠模式：只渲染标题栏
+            rect collapsed_rect(bounds_.x, bounds_.y, bounds_.width, header_height_);
+            if (border_radius_ > 0) {
+                renderer->draw_rounded_rect(collapsed_rect, border_radius_, header_bg, border, 1);
+            } else {
+                renderer->draw_rect(collapsed_rect, header_bg, border, 1);
+            }
+
+            // 折叠指示器
+            if (collapsible_) {
+                std::string arrow = collapsed_ ? "\u25B6" : "\u25BC"; // ▶ / ▼
+                renderer->draw_text(arrow,
+                    point(bounds_.x + 6, bounds_.y + (header_height_ - 14) / 2),
+                    font_manager::instance().get_default_font(), pal.on_surface_variant);
+            }
+
+            // 标题文字
+            if (!title_.empty()) {
+                int text_x = bounds_.x + (collapsible_ ? 24 : 10);
+                renderer->draw_text(title_,
+                    point(text_x, bounds_.y + (header_height_ - 14) / 2),
+                    font_manager::instance().get_default_font(), pal.on_surface);
+            }
+            return;
+        }
+
+        // 正常模式：面板主体（圆角+背景+边框）
         if (border_radius_ > 0) {
             renderer->draw_rounded_rect(bounds_, border_radius_, bg, border, 1);
         } else {
@@ -80,15 +158,63 @@ public:
             } else {
                 renderer->draw_rect(header_rect, header_bg, color::transparent(), 0);
             }
-            renderer->draw_text(title_, point(bounds_.x + 10, bounds_.y + 6),
+
+            // 折叠指示器
+            int text_x = bounds_.x + 10;
+            if (collapsible_) {
+                std::string arrow = collapsed_ ? "\u25B6" : "\u25BC";
+                renderer->draw_text(arrow,
+                    point(bounds_.x + 6, bounds_.y + (header_height_ - 14) / 2),
+                    font_manager::instance().get_default_font(), pal.on_surface_variant);
+                text_x = bounds_.x + 24;
+            }
+
+            renderer->draw_text(title_,
+                point(text_x, bounds_.y + (header_height_ - 14) / 2),
                 font_manager::instance().get_default_font(), pal.on_surface);
+        }
+
+        // 渲染子控件
+        if (!collapsed_) {
+            rect content = get_content_rect();
+            renderer->push_scissor(content);
+            for (auto* child : children_) {
+                if (child) child->render(renderer);
+            }
+            renderer->pop_scissor();
         }
     }
 
     bool handle_event(ui_event& e) override {
         if (!enabled_ || !visible_) return false;
         auto* m = e.mouse();
-        return m && bounds_.contains(m->x, m->y);
+        if (!m) return false;
+
+        if (e.type == ui_event_type::mouse_button_down) {
+            // 折叠指示器/标题栏点击 → 切换折叠
+            if (collapsible_ && show_header_) {
+                rect header_rect(bounds_.x, bounds_.y, bounds_.width, header_height_);
+                if (header_rect.contains(m->x, m->y)) {
+                    toggle_collapsed();
+                    return true;
+                }
+            }
+        }
+
+        // 折叠状态不转发事件给子控件
+        if (collapsed_) {
+            return bounds_.contains(m->x, m->y);
+        }
+
+        // 展开状态：逆序分发给子控件（与 container 模式一致）
+        for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
+            if (*it && (*it)->hit_test(m->x, m->y)) {
+                (*it)->handle_event(e);
+                return true;
+            }
+        }
+
+        return bounds_.contains(m->x, m->y);
     }
 
     void set_font(ui_font* font) {
@@ -102,11 +228,18 @@ private:
     int header_height_ = 28;
     int elevation_ = 0;
     int border_radius_ = 4;
-    color bg_color_ = color::transparent();    // 运行时取 theme.surface
-    color border_color_ = color::transparent(); // 运行时取 theme.outline
-    color header_color_ = color::transparent(); // 运行时取 theme.surface_variant
+    color bg_color_ = color::transparent();
+    color border_color_ = color::transparent();
+    color header_color_ = color::transparent();
 
-    // 懒初始化获取主题色
+    // 子控件（非拥有，由 scene 管理生命周期）
+    std::vector<control_base*> children_;
+
+    // 折叠
+    bool collapsible_ = false;
+    bool collapsed_ = false;
+    std::function<void(bool)> on_collapse_changed_;
+
     color effective_bg() const {
         return bg_color_.a > 0 ? bg_color_ : theme_manager::get().palette().surface;
     }

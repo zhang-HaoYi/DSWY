@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.4.0 · **最后更新**: 2026-06-16
+**版本**: v3.5.0 · **最后更新**: 2026-06-17
 
 ---
 
@@ -15,7 +15,7 @@ WindowUI 是 My_lib 的跨平台窗口 GUI 子系统，采用四层架构：
     ↓
 核心抽象: ui_renderer / ui_context / ui_event / ui_types
     ↓
-控件体系: control_base → 20 种内置控件
+控件体系: control_base → 21 种内置控件
     ↓
 主题系统: theme_manager + theme_palette + window_theme (Fluent / Material)
 ```
@@ -57,7 +57,7 @@ include/UI/Window/
 │       ├── i18n_label.h     ← 国际化标签 (继承 label)
 │       ├── text_display.h   ← 文本展示 (可滚动)
 │       ├── text_editor.h    ← VSCode 风格文本编辑器 (C++ 语法高亮)
-│       ├── panel.h          ← 容器面板 + 分割面板
+│       ├── panel.h          ← 容器面板 (可嵌套+折叠) + 分割面板
 │       ├── popup.h          ← 弹出窗口 / 弹出菜单
 │       ├── toolbar.h        ← 工具栏 + 状态栏
 │       ├── scroll_list.h    ← 可滚动列表
@@ -68,6 +68,7 @@ include/UI/Window/
 │       ├── image.h          ← 图片控件
 │       ├── dropdown.h       ← 下拉菜单
 │       ├── container.h      ← 通用容器
+│       ├── sidebar.h        ← 现代化侧边栏 (多级嵌套导航 + Tab 栏 + 搜索 + 双边缘拖拽)
 │       └── layout.h         ← 布局管理器
 │
 ├── core/                    ← 核心抽象层
@@ -150,7 +151,7 @@ struct rect {
 
 ### `control_type` 枚举
 
-当前已全部实现的 20 种控件类型：
+当前已全部实现的 21 种控件类型：
 
 完整枚举状态映射：
 
@@ -177,6 +178,7 @@ struct rect {
 | `image` | ✅ 已实现 | `model/image.h` |
 | `dropdown` | ✅ 已实现 | `model/dropdown.h` |
 | `container` | ✅ 已实现 | `model/container.h` |
+| `sidebar` | ✅ 已实现 | `model/sidebar.h` |
 
 ---
 
@@ -241,7 +243,7 @@ virtual control_base* find_child_by_name(const std::string& name);
 | **Text Input** | `text_input.h` | 单行输入，占位文本，密码模式，验证器 (v3.0 继承 control_base) |
 | **Text Display** | `model/text_display.h` | 可滚动文本展示 |
 | **Text Editor** | `model/text_editor.h` | VSCode 风格，C++ 语法高亮，行号，查找替换，自动缩进，括号匹配，多光标，代码片段，小地图 |
-| **Panel** | `model/panel.h` | 容器面板 (可嵌套)，标题栏 |
+| **Panel** | `model/panel.h` | 容器面板 (可嵌套+可折叠)，标题栏，子控件管理 |
 | **Split Panel** | `model/panel.h` | 双面板，可拖拽分割条 |
 | **Popup** | `model/popup.h` | 模态弹窗，自定义按钮 |
 | **Toolbar** | `model/toolbar.h` | 工具栏，项目/分隔符，激活状态 |
@@ -255,6 +257,7 @@ virtual control_base* find_child_by_name(const std::string& name);
 | **Image** | `model/image.h` | 图片展示，`shared_ptr<ui_texture>` 防悬垂，4 种缩放模式 |
 | **Dropdown** | `model/dropdown.h` | 下拉菜单（ComboBox），项目列表，选中回调 |
 | **Container** | `model/container.h` | 通用子控件容器，无标题栏，支持滚动裁剪 |
+| **Sidebar** | `model/sidebar.h` | 现代化侧边栏，多级嵌套导航，Tab 栏，搜索过滤，双边缘拖拽，折叠为图标 |
 
 ### 用法示例
 
@@ -325,6 +328,49 @@ editor.set_text("int main() {\n    return 0;\n}");
 
 // 获取全文 (v3.0 新增)
 std::string code = editor.get_text();
+```
+
+#### Sidebar
+
+```cpp
+auto* sb = scene.add_control<ui::control::sidebar>(ui::rect{0, 0, 260, 600});
+sb->set_show_search(true);
+sb->set_show_tabs(true);
+
+// Tab 管理
+sb->add_tab({"资源管理器", 0});
+sb->add_tab({"搜索", 1});
+sb->select_tab(0);
+
+// 多级嵌套分区
+ui::control::sidebar_section project;
+project.title = "项目文件";
+project.id = 100;
+project.expanded = true;
+
+ui::control::sidebar_item item1;
+item1.text = "main.cpp";
+item1.id = 1;
+item1.on_click = [](int id) { /* 打开文件 */ };
+project.items.push_back(item1);
+
+// 子分区（无限嵌套）
+ui::control::sidebar_section src;
+src.title = "src";
+src.id = 200;
+src.expanded = true;
+ui::control::sidebar_item sub_item;
+sub_item.text = "engine.cpp";
+sub_item.id = 2;
+src.items.push_back(sub_item);
+project.children.push_back(src);
+
+sb->add_section(project);
+
+// 选择回调
+sb->set_on_item_select([](int id) {
+    std::cout << "选中: " << id << std::endl;
+});
 ```
 
 ---
@@ -410,6 +456,23 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.5.0 (2026-06-17)**：Sidebar 侧边栏控件 + Panel 子控件管理扩展
+  - **`sidebar` 控件**（新增）：现代化侧边栏，~750 行 header-only
+    - 多级嵌套导航：`sidebar_section` 递归嵌套结构 + `sidebar_item` 导航项
+    - Tab 栏：`sidebar_tab` 支持多页切换
+    - 搜索过滤：实时子串匹配，不区分大小写
+    - 双边缘拖拽：左右两侧均可调整宽度
+    - 折叠为图标模式：`collapse_to_icons()` 收缩为窄条
+    - 键盘导航：↑↓←→ / Enter / Escape / Home / End
+    - 滚动条：内容超出时自动滚动
+    - 20 色主题样式：`sidebar_style` 从 `theme_palette` 解析
+  - **`panel` 扩展**：实现文档承诺但代码未实现的功能
+    - 子控件管理：`add_child()` / `remove_child()` / `clear_children()` / `children()` 重写
+    - 折叠功能：`set_collapsible()` / `set_collapsed()` / `toggle_collapsed()`
+    - 折叠渲染：只渲染标题栏 + 折叠指示器（▶/▼），子控件事件转发
+  - 新增 `control_type::sidebar` 枚举值 + 工厂注册
+  - 设计文档：`docs/sidebar_dock_design.md`
 
 - **v3.4.0 (2026-06-16)**：审查报告 P3 长期优化（6/7 项完成）
   - **P3-7 字符度量抽象层**：新增 `text_metrics.h`，消除 12 处硬编码字符宽度
