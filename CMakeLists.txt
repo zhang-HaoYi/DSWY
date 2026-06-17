@@ -89,6 +89,30 @@ mylib_log_config("vcpkg模式" "${MYLIB_VCPKG_EFFECTIVE_MODE}")
 add_subdirectory(src)
 
 # ==============================================================================
+# 伞状目标：统一链接所有已构建的 mylib_ 模块
+# ==============================================================================
+set(_MYLIB_UMBRELLA_SUBTARGETS
+    mylib_message   mylib_id        mylib_config    mylib_file      mylib_argparse
+    mylib_thread    mylib_network   mylib_communication
+    mylib_adb       mylib_office
+    mylib_AI        mylib_ai_network    mylib_ai_network_gpu
+    mylib_CV_frame  mylib_cv_frame_gpu
+    mylib_rhi       mylib_rhi_dx12      mylib_rhi_opengl
+    mylib_UI        mylib_ui_sdl2       mylib_ui_rhi
+    mylib_module_loader
+    mylib_python    mylib_aria2        mylib_ffmpeg
+)
+set(_MYLIB_UMBRELLA_LIBS "")
+foreach(_t ${_MYLIB_UMBRELLA_SUBTARGETS})
+    if(TARGET ${_t})
+        list(APPEND _MYLIB_UMBRELLA_LIBS ${_t})
+    endif()
+endforeach()
+add_library(mylib INTERFACE)
+target_link_libraries(mylib INTERFACE ${_MYLIB_UMBRELLA_LIBS})
+mylib_log_config("伞状目标 mylib" "已创建，包含 ${_MYLIB_UMBRELLA_LIBS} 个模块")
+
+# ==============================================================================
 # 测试
 # ==============================================================================
 if(MYLIB_BUILD_TESTS)

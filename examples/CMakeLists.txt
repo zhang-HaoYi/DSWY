@@ -223,3 +223,11 @@ elseif(TARGET mylib_ui_rhi)
     target_compile_definitions(test_window_ui PRIVATE MYLIB_UI_RHI_ENABLED)
 endif()
 
+# ============================================================
+# message::node 节点通信测试
+# ============================================================
+if(TARGET mylib_message_node)
+    add_executable(test_message_node test_message_node.cpp)
+    target_link_libraries(test_message_node PRIVATE mylib_message_node)
+endif()
+

@@ -9,3 +9,5 @@ mylib_add_library(
         console.cpp
         print.cpp
 )
+
+add_subdirectory(node)
