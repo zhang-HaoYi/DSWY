@@ -12,17 +12,21 @@ install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/
 
 # 定义所有可能需要安装的库目标
 set(MYLIB_ALL_TARGETS
+    mylib_debug
     mylib_message
     mylib_id
     mylib_config
     mylib_file
+    mylib_argparse
     mylib_thread
     mylib_network
     mylib_communication
     mylib_module_loader
     mylib_python
     mylib_adb
+    mylib_office
     mylib_aria2
+    mylib_ffmpeg
     mylib_AI
     mylib_ai_network
     mylib_ai_network_gpu
@@ -34,6 +38,8 @@ set(MYLIB_ALL_TARGETS
     mylib_UI
     mylib_ui_sdl2
     mylib_ui_rhi
+    mylib_ui_core
+    mylib
 )
 
 # 过滤出实际存在的目标

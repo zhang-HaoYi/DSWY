@@ -22,6 +22,10 @@ cmake --build --preset x64-debug
 cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=<vcpkg_root>/scripts/buildsystems/vcpkg.cmake
 cmake --build build
 
+#如cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=E:\Environment\c++\vcpkg\scripts\buildsystems\vcpkg.cmake
+
+cmake --build build
+
 # 方式三：无vcpkg，仅使用系统路径
 cmake -B build -S .
 cmake --build build
@@ -84,6 +88,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 文档 |
 |------|------|------|
+| [debug](include/debug/README.md) | 调试工具集：断言钩子、栈回溯、符号解析、崩溃安全输出 | 基础模块 |
 | [message](include/message/README.md) | 日志系统、控制台操作、ANSI 颜色、进度条 | 基础模块 |
 | [config](include/config/README.md) | JSON 配置加载、解析、缓存（单例、线程安全） | 核心模块 |
 | [thread](include/thread/README.md) | 高性能线程池，支持动态扩展和任务令牌 | 核心模块 |

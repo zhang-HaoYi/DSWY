@@ -55,8 +55,12 @@ set(CMAKE_CXX_EXTENSIONS ${MYLIB_CXX_EXTENSIONS})
 # ==============================================================================
 # 全局编译配置
 # ==============================================================================
-# 导出宏定义
-add_compile_definitions(MYLIB_EXPORTS)
+# 导出宏定义：静态库使用 MYLIB_STATIC，动态库使用 MYLIB_EXPORTS
+if(MYLIB_BUILD_SHARED)
+    add_compile_definitions(MYLIB_EXPORTS)
+else()
+    add_compile_definitions(MYLIB_STATIC)
+endif()
 
 # MSVC 编译选项
 if(MSVC)
@@ -92,13 +96,13 @@ add_subdirectory(src)
 # 伞状目标：统一链接所有已构建的 mylib_ 模块
 # ==============================================================================
 set(_MYLIB_UMBRELLA_SUBTARGETS
-    mylib_message   mylib_id        mylib_config    mylib_file      mylib_argparse
+    mylib_debug     mylib_message   mylib_id        mylib_config    mylib_file      mylib_argparse
     mylib_thread    mylib_network   mylib_communication
     mylib_adb       mylib_office
     mylib_AI        mylib_ai_network    mylib_ai_network_gpu
     mylib_CV_frame  mylib_cv_frame_gpu
     mylib_rhi       mylib_rhi_dx12      mylib_rhi_opengl
-    mylib_UI        mylib_ui_sdl2       mylib_ui_rhi
+    mylib_UI        mylib_ui_sdl2       mylib_ui_rhi      mylib_ui_core
     mylib_module_loader
     mylib_python    mylib_aria2        mylib_ffmpeg
 )

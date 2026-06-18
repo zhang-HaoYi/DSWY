@@ -160,6 +160,7 @@ set(MYLIB_INSTALL_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/${MYLIB_PROJECT_NAME}
 # ==============================================================================
 # 第一层：基础模块（无外部依赖）
 set(MYLIB_MODULES_BASE
+    debug
     message
     id
     config
