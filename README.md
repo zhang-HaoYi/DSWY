@@ -2,8 +2,8 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.3.0
-**更新日期**: 2026-06-16
+**版本**: 1.4.0
+**更新日期**: 2026-06-17
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -20,10 +20,6 @@ cmake --build --preset x64-debug
 
 # 方式二：手动配置（有vcpkg时自动使用vcpkg）
 cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=<vcpkg_root>/scripts/buildsystems/vcpkg.cmake
-cmake --build build
-
-#如cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=E:\Environment\c++\vcpkg\scripts\buildsystems\vcpkg.cmake
-
 cmake --build build
 
 # 方式三：无vcpkg，仅使用系统路径
@@ -84,25 +80,103 @@ cmake --preset x64-debug-manifest
 | `MYLIB_BUILD_EXAMPLES` | `ON` | 是否构建示例程序 |
 | `MYLIB_BUILD_TESTS` | `OFF` | 是否构建测试 |
 
+### 构建目标
+
+通过 umbrella target `mylib` 可一次性构建所有模块：
+
+| 目标 | 说明 | 库类型 |
+|------|------|--------|
+| `mylib` | 总入口，链接所有子模块 | INTERFACE |
+| `mylib_debug` | 调试工具集 | STATIC |
+| `mylib_message` | 日志系统 | STATIC |
+| `mylib_id` | UID 生成 | HEADER_ONLY |
+| `mylib_config` | 配置管理 | STATIC |
+| `mylib_file` | 文件操作 | STATIC |
+| `mylib_argparse` | 命令行解析 | HEADER_ONLY |
+| `mylib_thread` | 线程池 | HEADER_ONLY |
+| `mylib_network` | 网络通信 | STATIC |
+| `mylib_communication` | IPC/Python/aria2/FFmpeg | STATIC |
+| `mylib_adb` | ADB 设备管理 | STATIC |
+| `mylib_office` | Office 文档处理 | STATIC |
+| `mylib_AI` | LLM 客户端 | STATIC |
+| `mylib_ai_network` | 神经网络框架 | STATIC |
+| `mylib_ai_network_gpu` | AI GPU 后端 | STATIC |
+| `mylib_CV_frame` | 计算机视觉 | STATIC |
+| `mylib_cv_frame_gpu` | CV GPU 加速 | STATIC |
+| `mylib_rhi` | 渲染硬件接口 | STATIC |
+| `mylib_rhi_dx12` | DX12 后端 | STATIC |
+| `mylib_rhi_opengl` | OpenGL 后端 | STATIC |
+| `mylib_UI` | 窗口 UI 核心 | STATIC |
+| `mylib_ui_sdl2` | SDL2 UI 适配 | STATIC |
+| `mylib_ui_rhi` | RHI UI 适配 | STATIC |
+| `mylib_ui_core` | UI 控件体系 | STATIC |
+| `mylib_module_loader` | 动态模块加载 | STATIC |
+| `mylib_python` | Python 集成 | STATIC |
+| `mylib_aria2` | aria2 下载 | STATIC |
+| `mylib_ffmpeg` | FFmpeg 处理 | STATIC |
+
 ## 模块列表
 
-| 模块 | 说明 | 文档 |
-|------|------|------|
-| [debug](include/debug/README.md) | 调试工具集：断言钩子、栈回溯、符号解析、崩溃安全输出 | 基础模块 |
-| [message](include/message/README.md) | 日志系统、控制台操作、ANSI 颜色、进度条 | 基础模块 |
-| [config](include/config/README.md) | JSON 配置加载、解析、缓存（单例、线程安全） | 核心模块 |
-| [thread](include/thread/README.md) | 高性能线程池，支持动态扩展和任务令牌 | 核心模块 |
-| [file](include/file/README.md) | 跨平台文件/路径操作，多编码读取、目录遍历、文件搜索 | 核心模块 |
-| [network](include/network/README.md) | 跨平台网络模块，TCP/UDP 客户端与服务器 | 通信模块 |
-| [communication](include/communication/README.md) | 进程间通信（IPC）、Shell 命令执行、Python 集成、aria2 下载 | 通信模块 |
-| [argparse](include/argparse/README.md) | 軽量级命令行参数解析器，类 Python argparse API | 工具模块 |
-| [adb](include/adb/README.md) | ADB 设备管理与屏幕截图（依赖 OpenCV） | 工具模块 |
-| [id](include/id/README.md) | 唯一标识符（UID）生成与管理 | 工具模块 |
-| [module_loader](include/module_loader/README.md) | 动态模块加载、依赖解析、生命周期管理 | 核心模块 |
-| [AI](include/AI/README.md) | LLM 客户端（OpenAI/Anthropic/Ollama/MiMo）、神经网络框架、GPU 加速 | AI 模块 |
-| [CV_frame](include/CV_frame/README.md) | 计算机视觉框架：相机采集、YOLO 检测、GPU 加速、屏幕捕获 | CV 模块 |
-| [rhi](include/rhi/README.md) | 渲染硬件接口抽象层，支持 OpenGL 4.6 / DirectX 12 | 图形模块 |
-| [UI](include/UI/README.md) | 用户界面框架：终端 UI 和窗口 UI 两种方案 | UI 模块 |
+### 基础模块
+
+| 模块 | 说明 | 库类型 | 文档 |
+|------|------|--------|------|
+| [debug](include/debug/README.md) | 调试工具集：断言钩子、栈回溯、符号解析、崩溃安全输出 | STATIC | [docs](docs/debug/) |
+| [message](include/message/README.md) | 日志系统：异步归档、控制台操作、ANSI 颜色、进度条、桌面通知、TensorBoard Logger | STATIC | [docs](docs/message/) |
+| [id](include/id/README.md) | 唯一标识符（UID）生成与管理，线程安全 | HEADER_ONLY | — |
+
+### 核心模块
+
+| 模块 | 说明 | 库类型 | 文档 |
+|------|------|--------|------|
+| [config](include/config/README.md) | JSON 配置管理：单例模式、嵌套键查询、线程安全读写锁 | STATIC | — |
+| [file](include/file/README.md) | 跨平台文件/路径操作，多编码读取（GBK/UTF-8/UTF-16）、目录遍历、文件搜索 | STATIC | — |
+| [thread](include/thread/README.md) | 高性能线程池，支持动态扩展和任务令牌 | HEADER_ONLY | [docs](docs/thread/) |
+| [module_loader](include/module_loader/README.md) | 动态模块加载、依赖拓扑排序、循环检测、生命周期管理 | STATIC | — |
+| [version](include/version.hpp) | 版本号定义 | HEADER_ONLY | — |
+| [mylib_modules](include/mylib_modules.h) | 模块列表枚举 | HEADER_ONLY | — |
+
+### 通信模块
+
+| 模块 | 说明 | 库类型 | 文档 |
+|------|------|--------|------|
+| [network](include/network/README.md) | 跨平台 TCP/UDP 网络通信，RAII、异步回调、多客户端广播 | STATIC | — |
+| [communication](include/communication/README.md) | 进程间通信（IPC）：Python 集成（venv/uv）、aria2 下载（RPC）、FFmpeg 视频音频处理 | STATIC | — |
+
+### 工具模块
+
+| 模块 | 说明 | 库类型 | 文档 |
+|------|------|--------|------|
+| [argparse](include/argparse/README.md) | 轻量级命令行参数解析器，类 Python argparse API | HEADER_ONLY | — |
+| [adb](include/adb/README.md) | ADB Android 设备管理与屏幕截图（依赖 OpenCV） | STATIC | — |
+
+### AI 模块
+
+| 模块 | 说明 | 库类型 | 文档 |
+|------|------|--------|------|
+| [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考 | STATIC | [docs](docs/ai/client/) |
+| [AI/network](include/AI/network/README.md) | 神经网络框架：训练/推理、GPU 加速、YOLOv8 兼容层、GGUF 解析、强化学习 | STATIC | [docs](docs/ai/network/) |
+| [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
+| [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端，多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
+
+### 计算机视觉模块
+
+| 模块 | 说明 | 库类型 | 文档 |
+|------|------|--------|------|
+| [CV_frame](include/CV_frame/README.md) | 计算机视觉框架：相机采集、YOLO 检测、GPU 加速、图像哈希、屏幕截图、帧插值、图像缩放 | STATIC | — |
+
+### 图形渲染模块
+
+| 模块 | 说明 | 库类型 | 文档 |
+|------|------|--------|------|
+| [rhi](include/rhi/README.md) | 渲染硬件接口抽象层：OpenGL 4.6 / DirectX 12、PBR 材质、场景图、后处理、WebUI、调试工具、资产加载 | STATIC | — |
+
+### 用户界面模块
+
+| 模块 | 说明 | 库类型 | 文档 |
+|------|------|--------|------|
+| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏 | STATIC | [docs](docs/ui/window_ui/) |
+| [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 差异渲染、UTF-8/CJK、交互控件、OpenCode 主题 | HEADER_ONLY | — |
 
 ## 外部依赖
 
@@ -113,93 +187,363 @@ cmake --preset x64-debug-manifest
 | fmt | 格式化输出 | 10.0+ |
 | nlohmann-json | JSON 解析 | 3.11+ |
 | cpp-httplib | HTTP 客户端/服务器 | 0.14+ |
+| OpenSSL | HTTPS 支持 | 3.0+ |
 
-### 可选依赖
+### 图形与渲染依赖
+
+| 依赖 | 用途 | 模块 |
+|------|------|------|
+| OpenGL | 图形渲染后端 | rhi/opengl |
+| GLEW | OpenGL 扩展加载 | rhi/opengl |
+| GLFW | 窗口管理（GLFW 后端） | rhi/glfw |
+| GLM | 数学库 | rhi, UI |
+| DirectX Headers | DX12 渲染后端 | rhi/directx12 (Windows) |
+| OpenCL | GPU 计算 | CV_frame/gpu |
+
+### UI 与媒体依赖
+
+| 依赖 | 用途 | 模块 |
+|------|------|------|
+| SDL2 | 窗口管理、渲染 | UI/Window, rhi/sdl2 |
+| SDL2_image | 图像加载 | UI/Window |
+| SDL2_ttf | 字体渲染 | UI/Window |
+| SDL2_mixer | 音频播放（OGG/MP3/FLAC） | audio |
+
+### AI 与视觉依赖
 
 | 依赖 | 用途 | 模块 |
 |------|------|------|
 | OpenCV | 图像处理 | CV_frame, adb |
-| ONNX Runtime | YOLO 推理 | CV_frame/yolo |
-| GLM | 数学库 | rhi, UI |
-| GLEW | OpenGL 扩展 | rhi/opengl |
-| GLFW | 窗口管理 | rhi |
-| SDL2 | 窗口管理、渲染 | UI, rhi |
-| OpenSSL | HTTPS 支持 | network, AI/client |
 
 ## 项目结构
 
 ```
 My_lib/
-├── include/           # 头文件（仅头文件库）
-│   ├── AI/           # AI 模块（LLM 客户端、神经网络）
-│   ├── CV_frame/     # 计算机视觉模块
-│   ├── UI/           # 用户界面模块
-│   ├── rhi/          # 渲染硬件接口
-│   ├── network/      # 网络通信
-│   ├── thread/       # 线程池
-│   ├── file/         # 文件操作
-│   ├── config/       # 配置管理
-│   ├── message/      # 日志系统
-│   └── ...
-├── src/              # 源文件（模块实现）
-├── examples/         # 示例程序
-│   └── ai_cli/      # AI 统一命令行工具
-├── docs/            # 项目文档
-├── cmake/           # CMake 模块
-├── res/             # 资源文件
-├── old/             # 旧代码/备份归档
-├── vcpkg.json       # vcpkg 清单（依赖声明）
-├── vcpkg-configuration.json  # vcpkg 配置（registry baseline）
-├── CMakeLists.txt   # 主 CMake 文件
-├── CMakePresets.json # CMake Preset 配置
-├── README.md        # 本文件
-├── CONTEXT.md       # 项目上下文
-└── CHANGELOG.md     # 变更日志
+├── include/                    # 头文件（混合库：大部分 header-only，部分编译单元）
+│   ├── AI/                    # AI 模块
+│   │   ├── client/            # LLM 客户端框架
+│   │   │   ├── llm_client.h           # 基类（能力声明系统）
+│   │   │   ├── llm_types.h            # 核心类型（llm_config/llm_response/llm_error）
+│   │   │   ├── llm_http_client.h      # 统一 HTTPS 客户端（SSLClient）
+│   │   │   ├── llm_sse_parser.h       # 统一 SSE 解析器（OpenAI/Anthropic/Ollama/MiMo）
+│   │   │   ├── llm_cache.h            # 线程安全 LRU+TTL+磁盘持久化缓存
+│   │   │   ├── client_pool.h          # 多后端并发池（按名路由/竞速/全查）
+│   │   │   ├── factory.h              # 注册式工厂
+│   │   │   ├── openai_client.h        # OpenAI 后端
+│   │   │   ├── anthropic_client.h     # Anthropic 后端
+│   │   │   ├── ollama_client.h        # Ollama 后端
+│   │   │   ├── mimo_client.h          # MiMo 后端
+│   │   │   └── lmstudio_backend.h     # LM Studio 后端
+│   │   ├── network/           # 神经网络框架
+│   │   │   ├── core/          # 核心类型（tensor, activate, loss, optimizer, error, quantization, binary_parser）
+│   │   │   ├── layers/        # 网络层（dense_layer, conv_layer, norm_layer）
+│   │   │   ├── api/           # 统一 API（network, trainer, inference, data_loader, metrics, model_io, training_visualizer, yolo_dataset）
+│   │   │   ├── models/        # 预定义模型（ann_network）
+│   │   │   ├── gpu/           # GPU 后端（gpu_backend, compute_shaders）
+│   │   │   ├── rl/            # 强化学习（q_learning）
+│   │   │   ├── client/        # HTTP 连接池（http_connection_pool）
+│   │   │   └── Compatible/    # 兼容层
+│   │   │       ├── compatible_base.h         # 兼容基类
+│   │   │       ├── compatible_gpu_backend.h  # 兼容 GPU 管理器
+│   │   │       ├── gpu_dispatch.h            # GPU dispatch 辅助类
+│   │   │       ├── component_merger.h        # 组件合并器
+│   │   │       ├── operator_evaluator.h      # 算子评估器
+│   │   │       ├── gguf/         # GGUF 模型解析（parser, inference, quantization, gpu_backend）
+│   │   │       ├── gpu/          # GPU 计算着色器（7 个 .h 着色器头文件）
+│   │   │       └── yolov8/       # YOLOv8 兼容（core, layers, parser, utils）
+│   │   └── tts/               # 语音合成接口（tts_interface）
+│   ├── CV_frame/              # 计算机视觉
+│   │   ├── cv_frame.h         # CV 主入口
+│   │   ├── Felzenszwalb.h     # Felzenszwalb 分割算法
+│   │   ├── frame_interpolation.h  # 帧插值
+│   │   ├── image_scaling.h    # 图像缩放
+│   │   ├── screen_capture.h   # 屏幕截图
+│   │   ├── screen_capture_decl.h
+│   │   ├── window_manager.h   # 窗口管理
+│   │   ├── camera/            # 相机采集（camera_base, rgb_camera, realsense_camera）
+│   │   ├── gpu/               # GPU 加速后端（gpu_backend, compute_shaders）
+│   │   ├── yolo/              # YOLO 检测（yolo, yolo_types, COCO_80, analysis/, utils/）
+│   │   ├── image_hash/        # 图像哈希识别（aHash/dHash/pHash/颜色直方图, hash_database, hash_library）
+│   │   └── stb_image_frame/   # STB 图像帧
+│   ├── UI/                    # 用户界面
+│   │   ├── Window/            # 窗口 UI 框架
+│   │   │   ├── adapter/       # 窗口适配器（ui_window_adapter, sdl2_window_adapter, opengl_window_adapter, dx12_window_adapter）
+│   │   │   ├── core/          # 核心抽象（ui_renderer, ui_context, ui_event, ui_types, ui_device, font_manager, text_metrics, event_converter, mock_renderer, style, ui_core）
+│   │   │   ├── backend/       # 渲染后端（backend_registry, sdl2/, rhi/）
+│   │   │   ├── utils/         # 工具（color, geometry, event_converter）
+│   │   │   └── control/       # 控件体系
+│   │   │       ├── base.h             # 控件基类（control_base, control::model）
+│   │   │       ├── clipboard.h        # 剪贴板
+│   │   │       ├── file_dialog.h      # 文件对话框
+│   │   │       ├── text_input.h       # 文本输入
+│   │   │       └── model/             # 内置控件（20 个）
+│   │   │           ├── button.h       # 按钮
+│   │   │           ├── checkbox.h     # 复选框
+│   │   │           ├── container.h    # 容器
+│   │   │           ├── context_menu.h # 右键菜单
+│   │   │           ├── dropdown.h     # 下拉框
+│   │   │           ├── i18n_label.h   # 国际化标签
+│   │   │           ├── image.h        # 图像控件
+│   │   │           ├── label.h        # 标签
+│   │   │           ├── layout.h       # 布局
+│   │   │           ├── panel.h        # 面板（可折叠）
+│   │   │           ├── popup.h        # 弹出窗口
+│   │   │           ├── progress_bar.h # 进度条（含不确定动画）
+│   │   │           ├── scroll_list.h  # 滚动列表
+│   │   │           ├── sidebar.h      # 侧边栏（多级嵌套导航）
+│   │   │           ├── slider.h       # 滑块
+│   │   │           ├── text_display.h # 文本显示（自动换行）
+│   │   │           ├── text_editor.h  # 文本编辑器（查找替换/括号匹配/小地图）
+│   │   │           ├── toolbar.h      # 工具栏
+│   │   │           ├── markdown_renderer.h  # Markdown 渲染
+│   │   │           └── code_renderer.h      # 代码渲染
+│   │   └── Terminal/          # 终端 UI
+│   │       ├── terminal_ui.h  # 终端 UI 管理器
+│   │       ├── canvas.h       # 画布引擎（单缓冲差异渲染）
+│   │       ├── primitives.h   # 绘制原语
+│   │       ├── color.h        # 颜色系统与多主题
+│   │       ├── text_utils.h   # UTF-8 工具
+│   │       └── control/       # 终端控件
+│   │           ├── text_input.h        # 文本输入
+│   │           └── interactive_menu.h  # 交互菜单
+│   ├── rhi/                   # 渲染硬件接口
+│   │   ├── rhi.h              # RHI 主入口
+│   │   ├── compute_shader.h   # 计算着色器调度器
+│   │   ├── active_device.h    # 活跃设备管理
+│   │   ├── opengl/            # OpenGL 4.6 后端（14 个文件：gl_device, gl_pipeline, gl_shader, gl_resources, gl_multi_gpu, glew_init 等）
+│   │   ├── directx12/         # DirectX 12 后端（14 个文件：dx12_device, dx12_pipeline, dx12_shader, dx12_resources, dx12_multi_gpu 等）
+│   │   ├── glfw/              # GLFW 窗口后端（glfw_context_manager, window, event, init）
+│   │   ├── sdl2/              # SDL2 窗口后端（window, event, init）
+│   │   ├── window/            # 窗口抽象（window, context_manager, event_handler, event_manager, event, input, rhi_utils）
+│   │   ├── scene/             # 场景图（scene, scene_node, camera_node, light_node, mesh_node, transform_node）
+│   │   ├── material/          # PBR 材质系统（material, pbr_material, material_base, material_instance, material_library, material_variant）
+│   │   ├── postprocess/       # 后处理（tone_mapping, bloom, color_correction, effect_chain, fullscreen_quad, post_effect, render_target）
+│   │   ├── asset/             # 资产加载（asset_manager, gltf_loader, material_data, mesh_data）
+│   │   ├── debug/             # 调试工具（profiler, gpu_timer, debug_layer, debug_device, buffer_inspector, resource_viewer, texture_preview, frame_history, statistics）
+│   │   ├── webui/             # WebUI 集成（http_server, websocket_server, web_rhi_bridge, webui_context, webui_resources）
+│   │   └── utils/             # 工具（utf8）
+│   ├── audio/                 # 音频系统
+│   │   ├── audio_interface.h  # 音频抽象接口
+│   │   ├── audio_types.h      # 音频类型定义
+│   │   ├── audio_factory.h    # 音频工厂与注册中心
+│   │   └── sdl2/              # SDL2 音频后端
+│   ├── network/               # TCP/UDP 网络通信
+│   ├── communication/         # IPC 集成
+│   │   ├── python/            # Python 集成（venv/uv 管理）
+│   │   ├── aria2/             # aria2 下载（RPC 接口）
+│   │   └── ffmpeg/            # FFmpeg 视频音频处理
+│   ├── thread/                # 高性能线程池
+│   ├── file/                  # 跨平台文件操作
+│   ├── config/                # JSON 配置管理
+│   ├── message/               # 日志/通知/进度条
+│   │   ├── message.h          # 消息系统主入口
+│   │   ├── node/              # 节点子系统
+│   │   └── tensorboard_logger.h  # TensorBoard Logger
+│   ├── module_loader/         # 动态模块加载
+│   ├── debug/                 # 调试工具集
+│   ├── id/                    # 唯一标识符
+│   ├── argparse/              # 命令行参数解析
+│   ├── adb/                   # ADB 设备管理
+│   ├── version.hpp            # 版本号
+│   ├── mylib_modules.h        # 模块枚举
+│   ├── stb_image.h            # STB 图像加载（第三方）
+│   └── stb_truetype.h         # STB TrueType（第三方）
+├── src/                       # 源文件实现
+│   ├── AI/                    # AI 客户端实现
+│   ├── ai_network/            # AI 网络实现
+│   ├── ai_network_gpu/        # AI GPU 后端实现
+│   ├── CV_frame/              # CV 主模块实现
+│   ├── cv_frame_gpu/          # CV GPU 实现
+│   ├── rhi/                   # RHI 核心实现
+│   ├── rhi_opengl/            # OpenGL 后端实现
+│   ├── rhi_dx12/              # DX12 后端实现
+│   ├── ui_core/               # UI 核心实现
+│   ├── ui_sdl2/               # SDL2 UI 适配实现
+│   ├── ui_rhi/                # RHI UI 适配实现
+│   ├── UI/                    # 其他 UI 实现
+│   ├── message/               # 消息系统实现
+│   ├── thread/                # 线程池实现
+│   ├── file/                  # 文件操作实现
+│   ├── config/                # 配置管理实现
+│   ├── debug/                 # 调试工具实现
+│   ├── id/                    # UID 实现
+│   ├── network/               # 网络通信实现
+│   ├── communication/         # IPC 实现
+│   ├── module_loader/         # 模块加载器实现
+│   ├── adb/                   # ADB 实现
+│   ├── argparse/              # 参数解析实现
+│   └── office/                # Office 文档处理实现
+├── examples/                  # 示例程序与测试（29 个文件）
+│   ├── ai_cli/               # AI 统一命令行工具
+│   │   ├── main.cpp           # 入口
+│   │   ├── train_mode.h       # 训练模式
+│   │   ├── chat_mode.h        # LLM 对话模式
+│   │   ├── gpu_mode.h         # GPU 测试模式
+│   │   ├── yolov8_mode.h      # YOLOv8 模式
+│   │   ├── bench_mode.h       # 性能基准模式
+│   │   ├── ui_mode.h          # 交互式终端 UI 模式
+│   │   ├── cli_utils.h        # CLI 工具函数
+│   │   ├── model_path_manager.h  # 模型路径管理
+│   │   └── commands/          # 命令实现
+│   ├── test_ai_network.cpp   # AI 网络测试
+│   ├── test_yolov8.cpp       # YOLOv8 测试
+│   ├── test_CV_frame.cpp     # CV 主模块测试
+│   ├── test_cv_frame_gpu.cpp # CV GPU 后端测试
+│   ├── test_image_hash.cpp   # 图像哈希测试
+│   ├── test_rhi.cpp          # RHI 核心测试
+│   ├── test_rhi_opengl.cpp   # OpenGL 后端测试
+│   ├── test_rhi_dx12.cpp     # DX12 后端测试
+│   ├── test_terminal_ui.cpp  # 终端 UI 单元测试（40 项）
+│   ├── test_window_ui.cpp    # 窗口 UI 单元测试（52 项）
+│   ├── test_theme.cpp        # 主题与 API 一致性测试（40 项）
+│   ├── test_thread.cpp       # 线程池测试
+│   ├── test_config.cpp       # 配置管理测试
+│   ├── test_file.cpp         # 文件操作测试
+│   ├── test_id.cpp           # UID 测试
+│   ├── test_message.cpp      # 消息系统测试
+│   ├── test_message_node.cpp # 消息节点测试
+│   ├── test_network.cpp      # 网络通信测试
+│   ├── test_network_minimal.cpp  # 网络最小化测试
+│   ├── test_communication.cpp    # IPC 测试
+│   ├── test_python.cpp       # Python 集成测试
+│   ├── test_aria2.cpp        # aria2 下载测试
+│   ├── test_ffmpeg.cpp       # FFmpeg 测试
+│   ├── test_ffmpeg_error.cpp # FFmpeg 错误处理测试
+│   ├── test_adb.cpp          # ADB 测试
+│   ├── test_simple.cpp       # 简单功能测试
+│   ├── test_train_debug.cpp  # 训练调试测试
+│   └── demo_terminal_ui.cpp  # 终端 UI 可视化演示
+├── tests/                     # 测试目录
+│   ├── unit/                  # 单元测试
+│   └── integration/           # 集成测试
+├── docs/                      # 项目文档（10 个文件/目录）
+│   ├── 开发手册/              # 开发手册目录
+│   ├── ai/                    # AI 模块文档
+│   │   ├── client/            # LLM 客户端文档（9 篇）
+│   │   └── network/           # 神经网络文档（9 篇）
+│   ├── ui/                    # UI 模块文档
+│   │   └── window_ui/         # 窗口 UI 文档（9 篇）
+│   ├── debug/                 # 调试工具文档（4 篇）
+│   ├── message/               # 消息系统文档（7 篇）
+│   ├── thread/                # 线程池文档（6 篇）
+│   ├── 项目开发统合文档.md     # 全局开发规划
+│   ├── window_ui_dev_log.md   # Window UI 开发记录（整合7个离散文件）
+│   ├── rhi_dev_log.md         # RHI 开发记录（整合4个离散文件）
+│   ├── ai_module_dev_log.md   # AI 模块开发记录（整合10个离散文件）
+│   └── message_node_design.md # 消息节点设计
+├── cmake/                     # CMake 模块
+│   ├── Variables.cmake        # 变量定义
+│   ├── Logging.cmake          # 日志
+│   ├── DependencyManager.cmake # 依赖管理
+│   ├── Platform.cmake         # 平台适配
+│   ├── InstallRules.cmake     # 安装规则
+│   ├── ModuleHelpers.cmake    # 模块辅助函数
+│   └── MylibUtils.cmake       # 工具函数
+├── res/                       # 资源文件
+├── old/                       # 旧代码/备份归档
+├── vcpkg.json                 # vcpkg 清单（依赖声明）
+├── vcpkg-configuration.json   # vcpkg 配置（registry baseline）
+├── CMakeLists.txt             # 主 CMake 文件
+├── CMakePresets.json          # CMake Preset 配置
+├── publish.ps1                # 发布脚本
+├── README.md                  # 本文件
+├── CONTEXT.md                 # 项目上下文
+├── CHANGELOG.md               # 变更日志
+└── LICENSE                    # MIT 许可证
 ```
 
 ## 示例程序
 
-### ai-cli - AI 统一命令行工具
+### ai-cli — AI 统一命令行工具
 
 **ai-cli** 是 AI 网络模块的官方示例程序，提供神经网络训练、推理、GPU加速、YOLOv8兼容层、LLM对话等功能的完整演示。
 
-**功能亮点：**
-- 🚀 **性能基准测试** - 测量前向/反向传播吞吐量
-- 🧠 **神经网络训练** - 支持 XOR、螺旋、正弦等多种数据集
-- ⚡ **GPU 加速测试** - DirectX12/OpenGL 后端测试
-- 🎯 **YOLOv8 兼容层** - 算子评估、层测试、NMS 验证
-- 💬 **LLM 对话** - 支持 OpenAI/Anthropic/Ollama/MiMo 多后端
-- 📷 **实时推理** - 相机采集与实时目标检测
+**模式一览：**
+
+| 模式 | 说明 | 入口文件 |
+|------|------|----------|
+| `train` | 神经网络训练（XOR/螺旋/正弦/自定义） | `train_mode.h` |
+| `chat` | LLM 对话（OpenAI/Anthropic/Ollama/MiMo/LMStudio） | `chat_mode.h` |
+| `gpu` | GPU 加速测试（DX12/OpenGL） | `gpu_mode.h` |
+| `yolov8` | YOLOv8 检测（算子评估/层测试/NMS） | `yolov8_mode.h` |
+| `bench` | 性能基准（前向/反向传播吞吐量） | `bench_mode.h` |
+| `ui` | 交互式终端 UI（菜单 + 参数表单） | `ui_mode.h` |
 
 **快速开始：**
 ```bash
-# 构建示例程序
 cmake --build build --target ai_cli
 
-# 运行训练演示
-./build/examples/ai_cli train --dataset xor --epochs 1000
+# 训练演示
+./build/examples/ai_cli.exe train --dataset xor --epochs 1000
 
-# 测试 GPU 加速
-./build/examples/ai_cli gpu --backend opengl --test all
+# GPU 加速测试
+./build/examples/ai_cli.exe gpu --backend opengl --test all
 
-# LLM 对话（需配置后端）
-./build/examples/ai_cli chat --backend ollama --model llama3 --stream
+# LLM 对话
+./build/examples/ai_cli.exe chat --backend ollama --model llama3 --stream
+
+# 交互式终端 UI（无参数启动）
+./build/examples/ai_cli.exe
 ```
 
 **详细文档：** [ai-cli 示例程序文档](examples/ai_cli/README.md)
 
+### 其他测试与演示程序
+
+| 文件 | 用途 |
+|------|------|
+| `test_ai_network.cpp` | AI 网络模块测试 |
+| `test_yolov8.cpp` | YOLOv8 检测测试 |
+| `test_CV_frame.cpp` | CV 主模块测试 |
+| `test_cv_frame_gpu.cpp` | CV GPU 后端测试 |
+| `test_image_hash.cpp` | 图像哈希算法测试（8 组） |
+| `test_rhi.cpp` | RHI 核心测试 |
+| `test_rhi_opengl.cpp` | OpenGL 后端测试 |
+| `test_rhi_dx12.cpp` | DX12 后端测试 |
+| `test_terminal_ui.cpp` | 终端 UI 单元测试（40 项） |
+| `test_window_ui.cpp` | 窗口 UI 单元测试（52 项） |
+| `test_theme.cpp` | 主题与 API 一致性测试（40 项） |
+| `test_thread.cpp` | 线程池测试 |
+| `test_config.cpp` | 配置管理测试 |
+| `test_file.cpp` | 文件操作测试 |
+| `test_id.cpp` | UID 测试 |
+| `test_message.cpp` | 消息系统测试 |
+| `test_message_node.cpp` | 消息节点测试 |
+| `test_network.cpp` | 网络通信测试 |
+| `test_network_minimal.cpp` | 网络最小化测试 |
+| `test_communication.cpp` | IPC 通信测试 |
+| `test_python.cpp` | Python 集成测试 |
+| `test_aria2.cpp` | aria2 下载测试 |
+| `test_ffmpeg.cpp` | FFmpeg 处理测试 |
+| `test_ffmpeg_error.cpp` | FFmpeg 错误处理测试 |
+| `test_adb.cpp` | ADB 设备测试 |
+| `test_simple.cpp` | 简单功能测试 |
+| `test_train_debug.cpp` | 训练调试测试 |
+| `demo_terminal_ui.cpp` | 终端 UI 可视化演示 |
+
 ## 最近更新
 
-**最新版本**: 1.3.0 (2026-06-16)
+**最新版本**: 1.4.0 (2026-06-17)
 
 | 日期 | 更新内容 |
 |------|----------|
-| 2026-06-16 | **Window UI 审查报告 P3 长期优化** — 字符度量抽象层、事件转换器解耦、Mock 渲染器、TAB 焦点导航、子控件遍历、text_editor 6 项功能（查找替换/自动缩进/括号匹配/多光标/代码片段/小地图） |
-| 2026-06-15 | **Window UI 审查报告 P0+P1+P2 修复** — clipboard 注入修复、TEXTINPUT 路由、Unicode、borderless 悬垂修复、text_editor 渲染顺序、font_manager 析构安全 |
-| 2026-06-15 | **RHI 对外抽象去后端特有词汇 (Step 9)** — CV_frame GPU 后端公有头去除 GL/DX12 依赖，实现完全隔离到编译单元 |
-| 2026-06-15 | **多窗口系统 + 窗口主题** — window_manager/window_context/window_theme/window_titlebar |
-| 2026-06-13 | **Window UI 控件 API 审查重构** — 6 种新控件，40 项测试全通过 |
-| 2026-06-12 | 终端 UI 重构 — 代码量减少 53%，API 简化，OpenCode 主题 |
+| 2026-06-17 | **Window UI Sidebar 侧边栏控件 + Panel 扩展** — sidebar 多级嵌套导航、双边缘拖拽、搜索过滤、键盘导航、折叠图标模式；Panel 新增子控件管理 + 折叠功能；sidebar_style 主题集成；零错误编译通过 |
+| 2026-06-16 | **Window UI 审查报告 P3 长期优化（6/7 项完成）** — 字符度量抽象层（消除 12 处硬编码）、事件转换器 SDL 解耦、Mock 渲染器、TAB 焦点导航、子控件遍历接口、text_editor 6 项功能（查找替换/自动缩进/括号匹配/多光标/代码片段/小地图） |
+| 2026-06-15 | **Window UI 审查报告 P0+P1+P2 修复** — Phase B 崩溃修复、clipboard Shell 注入修复（popen）、TEXTINPUT 路由修复、Unicode 支持（CF_UNICODETEXT）、text_editor 渲染顺序修正、font_manager 析构安全、borderless 悬垂修复 |
+| 2026-06-15 | **RHI 对外抽象去后端特有词汇 (Step 9)** — CV_frame GPU 后端公有头去除 GL/DX12 依赖，实现完全隔离到编译单元；同步修复 hash_library.cpp 2 处 API 误用 |
+| 2026-06-15 | **多窗口系统 + 窗口主题** — window_manager / window_context / window_theme / window_titlebar |
+| 2026-06-15 | **AI 客户端框架重构 v2** — llm_http_client（强制 SSLClient）/ llm_sse_parser（4 格式自动识别）/ llm_cache（LRU+TTL+磁盘）/ client_pool（按名路由/竞速/全查）/ lmstudio_backend；注册式工厂；能力声明系统；零错误零警告编译通过 |
+| 2026-06-13 | **Window UI 控件 API 审查重构** — text_input 重写、6 控件工厂注册、`control_base` 新增 `set_font`/`get_font`、消除 6 处硬编码颜色、40 项测试全通过 |
+| 2026-06-12 | **终端 UI 重构** — 代码量减少 53%（~3700 行 → ~1750 行），移除 25 个免费函数包装器，单缓冲差异渲染，OpenCode 主题（Catppuccin 配色） |
+| 2026-06-12 | **ai_cli 终端 UI 模式** — `ui_mode.h`：10 命令交互式主菜单 + 参数表单，无参数启动自动进入 |
+| 2026-06-12 | **CV_frame 图像哈希识别子模块** — 4 种哈希算法（aHash/dHash/pHash/颜色直方图），二进制持久化 + 索引精确匹配 + 分块并行相似搜索，素材库管理，8 组单元测试 |
+| 2026-06-09 | **依赖链优化** — RHI 胖入口修复，重复 include 清理 |
+| 2026-06-08 | **音频模块** — 工厂模式，SDL2 后端，多轨道混音，OGG/MP3/FLAC，audio_backend_registry |
+| 2026-06-08 | **RHI 计算着色器集成** — `gpu_dispatch.h`，池化/拼接/DFL 解码 GPU 加速 |
+| 2026-06-07 | **YOLOv8 训练与推理完善** — 真实数据集训练、推理接口、GPU 后端 |
+| 2026-06-07 | **Window UI 阶段 1-3 修复与功能补全** — text_input 创建/注册、5 控件工厂注册、font_manager UAF 修复、progress_bar 不确定动画、dropdown 键盘导航、text_display 自动换行、test_controls.cpp（52 项测试） |
+| 2026-06-06 | **Window UI 全面审查** — 五维度审查（架构/功能/代码质量/文档一致性/资源生命周期），发现 P0×3 + P1×4 + P2×5 + P3×7 |
+| 2026-06 | **CMake 构建系统重构** — vcpkg 清单模式自动回退、模块依赖独立化、Umbrella target `mylib` |
 
 **详细变更记录：** [CHANGELOG.md](./CHANGELOG.md)
 
@@ -207,9 +551,12 @@ cmake --build build --target ai_cli
 
 ### 项目管理
 
-- [项目上下文](./CONTEXT.md) - 项目状态和开发上下文
-- [变更日志](./CHANGELOG.md) - 详细变更记录
-- [阻断性问题记录](./docs/ai_cli_blocking_阻断性问题.md) - 已知问题追踪
+| 文档 | 说明 |
+|------|------|
+| [项目上下文](./CONTEXT.md) | 项目状态、开发上下文、当前进度 |
+| [变更日志](./CHANGELOG.md) | 详细变更记录（按日期倒序） |
+| [项目开发统合文档](./docs/项目开发统合文档.md) | 全局开发规划与技术决策 |
+| [AI 模块开发记录](./docs/ai_module_dev_log.md) | AI模块开发进度、阻断性问题、重构计划（整合10个离散文件） |
 
 ### AI — Client 模块 (`docs/ai/client/`)
 
@@ -242,7 +589,45 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | [06 — GPU 加速](docs/ai/network/06_gpu_acceleration.md) | GPU 后端、缓冲区、计算着色器、着色器缓存 |
 | [07 — 统一 API](docs/ai/network/07_api_layer.md) | `network` / `trainer` / `inference` / `data_loader` / `metrics` |
 | [08 — 兼容层](docs/ai/network/08_compatible_layer.md) | `compatible_base`、YOLOv8 / GGUF、GPU dispatch |
-| [09 — 强化学习](docs/ai/network/09_reinforcement_learning.md) | `q_learning_agent` 模板类、Q 表、JSON 持久化 |
+| [09 — 强化学习](docs/ai/network/09_reinforcement_learning.md) | `q_learning_agent` 模块类、Q 表、JSON 持久化 |
+
+### Message 模块 (`docs/message/`)
+
+消息系统（日志、通知、进度条、TensorBoard）开发者手册。
+
+| 文档 | 内容概要 |
+|------|----------|
+| [README](docs/message/README.md) | 文档索引、Quick Start、目录结构 |
+| [01 — 架构与设计](docs/message/01_architecture_and_design.md) | 消息系统架构设计 |
+| [02 — 生命周期与状态](docs/message/02_lifecycle_and_state.md) | 生命周期管理 |
+| [03 — 核心抽象](docs/message/03_api_core_abstractions.md) | 核心 API 抽象 |
+| [04 — 进度条与 TensorBoard](docs/message/04_api_progress_and_tensorboard.md) | 进度条与 TensorBoard Logger |
+| [05 — 节点子系统](docs/message/05_api_node_subsystem.md) | 节点子系统 |
+| [06 — 集成与最佳实践](docs/message/06_integration_and_best_practices.md) | 集成指南与最佳实践 |
+
+### Thread 模块 (`docs/thread/`)
+
+线程池（高性能、动态扩展、任务令牌）开发者手册。
+
+| 文档 | 内容概要 |
+|------|----------|
+| [README](docs/thread/README.md) | 文档索引、Quick Start、目录结构 |
+| [01 — 架构与设计](docs/thread/01_architecture_and_design.md) | 线程池架构 |
+| [02 — 核心类型](docs/thread/02_api_core_types.md) | 核心 API 类型 |
+| [03 — 线程池 API](docs/thread/03_api_thread_pool.md) | 线程池 API 详解 |
+| [04 — 高级指南](docs/thread/04_advanced_guides.md) | 高级用法与扩展 |
+| [05 — 反模式](docs/thread/05_anti_patterns.md) | 常见错误用法 |
+
+### Debug 模块 (`docs/debug/`)
+
+调试工具集（断言、栈回溯、崩溃安全）开发者手册。
+
+| 文档 | 内容概要 |
+|------|----------|
+| [README](docs/debug/README.md) | 文档索引、Quick Start、目录结构 |
+| [01 — 架构与设计](docs/debug/01_architecture_and_design.md) | 调试工具架构 |
+| [02 — API 参考](docs/debug/02_api_reference.md) | 完整 API 参考 |
+| [03 — 崩溃安全与 NDEBUG](docs/debug/03_crash_safety_and_ndebug.md) | 崩溃安全机制与 Release 行为 |
 
 ### UI — Window 模块 (`docs/ui/window_ui/`)
 
@@ -255,16 +640,19 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | [02 — 生命周期与状态](docs/ui/window_ui/02_lifecycle_and_state.md) | 窗口创建、事件循环、资源管理 |
 | [03 — 核心抽象](docs/ui/window_ui/03_api_core_abstractions.md) | `ui_renderer`、`ui_context`、`ui_event`、`text_metrics`、`mock_renderer` |
 | [04 — 多窗口与控件](docs/ui/window_ui/04_api_multi_window_scene_controls.md) | `window_manager`、`scene`、`control_base`（焦点/遍历）、`control::model` |
-| [05 — 内置控件](docs/ui/window_ui/05_api_builtin_controls.md) | `button`、`label`、`text_editor`（查找替换/括号匹配/小地图）、`dropdown`、`checkbox` 等 20+ 控件 |
+| [05 — 内置控件](docs/ui/window_ui/05_api_builtin_controls.md) | 23+ 控件：button、label、text_editor、dropdown、checkbox、sidebar、panel 等 |
 | [06 — 主题与后端](docs/ui/window_ui/06_api_theme_adapter_backend.md) | `theme_manager`、`theme_palette`、渲染后端适配 |
 | [07 — 高级指南](docs/ui/window_ui/07_advanced_guides.md) | 自定义控件、Mock 渲染器测试、性能优化、i18n |
 | [08 — 反模式](docs/ui/window_ui/08_anti_patterns.md) | 常见错误用法与最佳实践 |
 
-### 专题报告
+### 专题报告与设计文档
 
-- [训练流程优化报告](docs/训练流程优化报告.md) — 训练流程优化方案与效果分析
-- [训练收敛问题修复报告](docs/训练收敛问题修复报告.md) — 训练收敛问题排查与修复记录
-- [RHI 层审查报告](docs/rhi_layer_review.md) — RHI 层代码审查与改进建议
+| 文档 | 说明 |
+|------|------|
+| [Window UI 开发记录](docs/window_ui_dev_log.md) | 整合7个离散文件：审查报告、Phase B崩溃分析、多窗口设计、标题栏依赖、Sidebar/Dock设计、布局引擎、HTML UI Loader |
+| [RHI 开发记录](docs/rhi_dev_log.md) | 整合4个离散文件：架构优化（6阶段完成）、渲染层审查、后端整合方案、抽象去后端词汇（9-Step完成） |
+| [AI 模块开发记录](docs/ai_module_dev_log.md) | 整合10个离散文件：CLI阻断问题、CLI重构、客户端重构v2、网络重构、API简化、GGUF集成、训练优化、收敛修复 |
+| [消息节点设计](docs/message_node_design.md) | 消息节点子系统设计 |
 
 ## 开发规范
 
@@ -281,6 +669,15 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 ### Git 规范
 - 任务完成且无错误后自动提交
 - 提交信息清晰描述变更
+
+## 项目里程碑
+
+| 阶段 | 状态 | 说明 |
+|------|------|------|
+| Phase 1 — 基础架构 | ✅ 完成 | RHI 模块、AI network 基础、GPU 后端、模块化构建 |
+| Phase 2 — 功能完善 | ✅ 完成 | YOLOv8 兼容层、训练/推理管线、数据集加载、Window UI 控件体系 |
+| Phase 3 — 性能优化 | ⏳ 进行中 | RHI 调度器集成 ✅、GPU 加速实现 ✅、AI 客户端 v2 ✅、性能测试（待完成） |
+| Phase 4 — 生产就绪 | 🔜 规划中 | 完整测试覆盖、性能基准、RHI 后端完善、DX12 窗口适配器 |
 
 ## 许可证
 

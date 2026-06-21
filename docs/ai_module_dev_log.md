@@ -1,0 +1,236 @@
+# AI 模块开发记录
+
+> **整合日期**: 2026-06-21
+> **来源文件**: `ai_cli_blocking_阻断性问题.md`, `ai_cli_refactor_plan.md`, `ai_client_refactor_plan_v2.md`, `ai_network_refactor_plan.md`, `ai_network_api_simplification_plan.md`, `ai_cli_p0_p1_progress.md`, `ai_cli_p2_p3_progress.md`, `gguf_integration_plan.md`, `训练流程优化报告.md`, `训练收敛问题修复报告.md`
+
+---
+
+## 一、AI CLI 命令行工具（已完成 🟢）
+
+**来源**: `ai_cli_refactor_plan.md`, `ai_cli_p0_p1_progress.md`, `ai_cli_p2_p3_progress.md`
+
+### 核心定位
+ai_cli 是 AI network 模块的官方示例程序，作为 CLI 入口展示模块全部核心功能。
+
+### 设计原则
+- **库优先**: 通用功能扩展到库层，ai_cli 仅作为入口
+- **日志委托**: 所有输出使用 `message` 模块的 `print()` 函数
+- **GPU 自动选择**: 默认使用 `gpu::select_best_backend()`
+
+### 子命令架构
+```
+ai_cli <command> [options]
+Commands: bench, train, infer, model, image, camera, test, chat
+```
+
+### 实施进度
+- **P0/P1/P2** 全部完成 ✅
+- **P3** 大部分完成（UI 模式、测试扩展、交互式菜单等）
+
+---
+
+## 二、AI CLI 阻断性问题（大部分已修复 🟢）
+
+**来源**: `ai_cli_blocking_阻断性问题.md`
+
+### 已修复阻断点
+
+| # | 问题 | 优先级 | 状态 |
+|---|------|--------|------|
+| 1 | YOLOv8 训练反向传播 | P3 | ✅ 已修复 |
+| 2 | GGUF 支持 | P2 | ⚠️ 部分完成 |
+| 3 | Vulkan 后端 | P3 | 🔜 待开发 |
+| 4 | YOLOv8 推理接口 | P1 | ✅ 已修复 |
+| 5 | YOLOv8 GPU 后端 | P2 | ✅ 已修复 |
+| 6 | 模型保存路径规范化 | P2 | ✅ 已修复 |
+| 7 | GPU 后端选择策略 | P1 | ✅ 已修复 |
+| 8 | 数据集加载器扩展 | P1 | ✅ 已修复 |
+| 9 | LLM 客户端配置 | P1 | ✅ 已修复 |
+| 10 | 测试框架集成 | P2 | ✅ 已修复 |
+| 11 | CLI 参数验证 | P2 | ✅ 已修复 |
+| 12 | 错误处理统一 | P1 | ✅ 已修复 |
+| 13 | 性能基准测试 | P3 | ⏭️ 待完善 |
+| 14 | 文档生成 | P3 | ⏭️ 待完善 |
+
+### YOLOv8 训练修复详情
+**修复方案**:
+1. C2f backward: 完整梯度流 — cv2 backward → 梯度分割 → Bottleneck 逐级 backward → 梯度合并
+2. SPPF backward: 4路梯度分割 → 2次 MaxPool backward → cv1 backward
+3. Detect backward: 梯度反分割 — 将 concat 梯度按特征图大小切分
+4. 损失函数: 新增 CIoU、DFL、BCE 三类损失函数
+5. 训练管线: 完整前向→损失→反向→权重更新
+
+---
+
+## 三、AI Network 架构重构（已完成 🟢）
+
+**来源**: `ai_network_refactor_plan.md`, `ai_network_api_simplification_plan.md`
+
+### 重构范围
+AI模块 network 子模块 + client 子模块
+
+### 重构阶段
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| 阶段1 | 清理与去重 | ✅ 完成 |
+| 阶段2 | 统一错误处理机制 | ✅ 完成 |
+| 阶段3 | PyTorch风格API层重构 | ✅ 完成 |
+| 阶段4 | 模块化重构 | ✅ 完成 |
+| 阶段5 | 测试程序重构 | ✅ 完成 |
+| 阶段6 | Client模块优化 | ✅ 完成 |
+| 阶段7 | 文档与验证 | ✅ 完成 |
+
+### API 简化成果
+
+**统一网络接口**:
+- 删除 `network_base.h`、`network_factory.h` 中间层
+- 单一 `network` 类 + Pimpl 模式
+- 链式 Builder API: `network::mlp({784,256,10}).optimizer("adam").build()`
+- API 复杂度降低 67%
+
+**LLM 客户端简化**:
+- `client::from_config("backend")` 自动加载配置
+- 链式配置: `.model("llama3").temperature(0.7)`
+
+### 模块职责
+| 模块 | 职责 |
+|------|------|
+| `AI::network` | 原生网络训练/推理 |
+| `AI::network::compatible` | 兼容网络支持（YOLOv8 等） |
+| `AI::client` | LLM 客户端 |
+| `CV::yolo` | ONNX Runtime YOLO 推理回退 |
+| `CV::gpu` | 图像 GPU 处理 |
+
+---
+
+## 四、AI Client 客户端框架重构 v2（已完成 🟢）
+
+**来源**: `ai_client_refactor_plan_v2.md`
+
+### 重构目标
+1. API 简化 — 消除 downcast，能力声明 + `extended_call` 统一扩展
+2. 全 HTTPS — 移除 HTTP，统一 `httplib::SSLClient`
+3. 全模型覆盖 — 嵌入/TTS/思考链/视觉/音频输入/工具调用/模型管理
+4. 多后端并发 — 客户端池：按名路由 + 全部查询 + 竞速
+5. LM Studio 后端 — OpenAI 兼容 + 模型管理
+6. 缓存优化 — LRU + TTL + 磁盘持久化 + 跨后端共享
+7. 混合模式 — `.h` 声明 + `.cpp` 实现
+
+### 新增核心组件
+| 组件 | 文件 | 功能 |
+|------|------|------|
+| `llm_http_client` | `llm_http_client.h` | 统一 HTTPS 客户端 |
+| `llm_sse_parser` | `llm_sse_parser.h` | 统一 SSE 解析器 |
+| `llm_cache` | `llm_cache.h` | LRU + TTL + 磁盘持久化缓存 |
+| `client_pool` | `client_pool.h` | 多后端并发池 |
+| `lmstudio_backend` | `lmstudio_backend.h` | LM Studio 后端 |
+
+### 类型增强 (types.h)
+- `reasoning_content` — 思考链内容
+- `AUDIO_INPUT` — 音频输入支持
+- `reasoning_budget` — 思考链预算控制
+- `error/done` — 流式响应终止标记
+
+### 能力声明系统
+基类 `llm_client` 新增：
+- `capabilities()` / `has()` — 能力声明与查询
+- `extended_call()` — 统一扩展接口，消除 downcast
+
+### 实施进度
+- 所有5个后端使用 `llm_http_client` 统一 HTTPS ✅
+- 移除所有 `httplib::Client`（非 SSL）使用 ✅
+- `llm_config` 增加 `extra` 扩展字段 ✅
+- `chat_mode.h` 适配 `unique_ptr` → `shared_ptr` ✅
+- 零错误零警告编译通过 ✅
+
+---
+
+## 五、GGUF 模型格式兼容（部分完成 ⚠️）
+
+**来源**: `gguf_integration_plan.md`
+
+### 已完成部分 ✅
+
+| 组件 | 文件 | 状态 |
+|------|------|------|
+| 量化组件 | `core/quantization.h` | ✅ 完成 |
+| 张量基础结构 | `core/tensor.h` | ✅ 完成 |
+| 模型元数据 | `core/model_metadata.h` | ✅ 完成 |
+| 二进制解析工具 | `core/binary_parser.h` | ✅ 完成 |
+| GGUF 解析器 | `gguf_parser.h` | ✅ 完成 |
+| 量化类型支持 | F32, F16, Q4_0, Q4_1, Q8_0 | ✅ 完成 |
+| GPU 后端 | `gguf_gpu_backend.h` | ✅ 完成 |
+| 推理接口 | `gguf_inference.h` | ✅ 完成 |
+
+### 待实现部分 ❌
+
+| 组件 | 优先级 | 说明 |
+|------|--------|------|
+| GPU 反量化着色器 | P1 | Q4_0, Q4_1, Q8_0 着色器 |
+| Tokenizer | P1 | 分词器实现 |
+| Transformer 推理运行时 | P2 | 完整推理管线 |
+
+---
+
+## 六、训练流程优化（已完成 🟢）
+
+**来源**: `训练流程优化报告.md`
+
+### 优化内容
+
+| 优化项 | 状态 | 说明 |
+|--------|------|------|
+| 训练可视化模块 | ✅ | `training_visualizer.h` — 训练摘要生成 |
+| 进度条集成 | ✅ | 集成 `MES::ProgressBar` 实时展示 |
+| OpenCV 图表生成 | ✅ | 训练结束自动生成训练描述图 |
+| 训练器类优化 | ✅ | 集成可视化器 + 进度条 |
+
+### 新增 API
+```cpp
+// 生成训练可视化图表
+bool generate_visualization(const std::string& model_name = "Model",
+                           const std::string& output_path = "");
+```
+
+---
+
+## 七、训练收敛问题修复（已完成 🟢）
+
+**来源**: `训练收敛问题修复报告.md`
+
+### 问题描述
+原生网络训练使用 tanh 激活函数，输出层适合回归但二分类准确率低。
+
+### 根因
+`train_mode.h` 和 `train_cmd.h` 中固定使用 tanh 激活函数，tanh 输出范围 [-1, 1] 不适合二分类任务。
+
+### 修复方案
+`train_cmd.h` 已支持 `--activation` 参数：
+- tanh (默认，适合回归任务)
+- sigmoid (适合二分类任务)
+- relu (适合深层网络)
+
+### 验证结果
+- XOR 数据集 + sigmoid → 最终损失 0.275，3/4 正确
+- Sin 数据集 + tanh → 正弦拟合良好
+- Spiral 数据集 + relu → 分类正确
+
+---
+
+## 八、待完成项
+
+### P1 待完成
+1. **GGUF GPU 反量化着色器** — Q4_0/Q4_1/Q8_0
+2. **GGUF Tokenizer** — 分词器实现
+3. **GPU 反向传播完整测试** — 当前部分层未覆盖
+4. **性能基准测试** — CPU vs GPU 对比
+
+### P2 待完成
+1. **GGUF Transformer 推理运行时** — 完整推理管线
+2. **Vulkan 后端** — 新图形 API 支持
+3. **更多 LLM 后端** — 扩展客户端支持
+
+### P3 待完成
+1. **文档生成** — 自动生成 API 文档
+2. **示例程序完善** — 更多使用示例

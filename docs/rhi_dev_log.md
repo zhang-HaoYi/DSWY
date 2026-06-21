@@ -1,0 +1,187 @@
+# RHI 开发记录
+
+> **整合日期**: 2026-06-21
+> **来源文件**: `RHI架构优化方案.md`, `rhi_layer_review.md`, `rhi_layer_plan.md`, `rhi_backend_leak_plan.md`
+
+---
+
+## 一、架构全面优化（已完成 🟢）
+
+**来源**: `RHI架构优化方案.md`
+
+### 审查范围
+`include/rhi/` (87个头文件) + `src/` (5个源文件) + `include/UI/Window/backend/rhi/` (6个头文件)，总代码量约 68,000 行。
+
+### 模块评分
+| 模块 | 评分 | 主要问题 |
+|------|------|---------|
+| 核心接口 (types/context/device/resources) | 4/5 | unique_ptr参数设计不合理 |
+| OpenGL 后端 | 4/5 | 基本完整 |
+| DX12 后端 | 3/5 | supports_feature()虚报特性 |
+| 窗口/上下文 | 3/5 | GLFW耦合、虚析构缺失 |
+| 着色器加载 | 2/5 | 死锁、数据竞争、LRU失效 |
+| UI 集成层 | 2/5 | 直接调用GL、重复纹理类 |
+
+### Phase 完成状态
+
+| Phase | 内容 | 状态 |
+|-------|------|------|
+| Phase 1 | 紧急稳定性修复（P0：5项） | ✅ 完成 |
+| Phase 2 | API 简化 | ✅ 完成 |
+| Phase 3 | 冗余逻辑清理 | ✅ 完成 |
+| Phase 4a | 引入设备引用 | ✅ 完成 |
+| Phase 4b | 纹理系统 RHI 化 | ✅ 完成 |
+| Phase 4c | 着色器 RHI 化 | ✅ 完成 |
+| Phase 4d | 绘制命令 RHI 化 | ✅ 完成 |
+| Phase 5 | 代码注释完善 | ✅ 完成 |
+| Phase 6 | 向后兼容性验证 | ✅ 完成 |
+
+### 已完成修复摘要
+
+**P0 致命问题（5项 ✅）**：
+1. `shader_loader.h` 数据竞争 — `load_shader_sync()` 读锁→写锁
+2. `shader_loader.h` 死锁 — `reload_all_shaders()` 先收集再逐个重载
+3. `shader_loader.h` LRU 缓存失效 — `unordered_set` → `list + unordered_map`
+4. `window/window.h` 缺少虚析构函数 — 添加 `virtual ~window()`
+5. `rhi_ui_device.h` 统计Bug — `m_texture_count`/`m_font_objects` 修正
+
+**P1 严重问题（8项 ✅）**：
+1. command_buffer 方法 `unique_ptr<T>&` 参数 → 裸指针引用
+2. device 接口参数简化
+3. GLFW 耦合解耦 — 移至 `glfw/` 子目录
+4. `rhi_ui_renderer` 直接调用 GL → Phase 4c/4d 已完成
+5. 两个重复的 `ui_texture` 子类 → 已合并
+6. `get_gl_texture_id()` RTTI → 虚方法
+7. `draw_texture()` 忽略 src 参数 → 已修复
+8. `event_manager.h` 排序不可靠 → 已注释限制
+
+**P2 中等问题（12项 ✅）**：
+- header-only 文件拆分（shader_loader/web_rhi_bridge/rhi_ui_renderer/rhi_ui_font_impl）
+- GL 状态重复设置清理
+- 字体发现逻辑去重
+- UTF-8 解码函数提取
+- 等
+
+**P3 轻微问题（6项 ✅）**：
+- 注释完善（doxygen风格）
+- 已知限制文档
+
+---
+
+## 二、RHI 渲染层审查（已修复 🟢）
+
+**来源**: `rhi_layer_review.md`
+
+### 审查范围
+`rhi_ui_renderer` / `rhi_ui_context` / `rhi_ui_device` / `rhi_ui_font_impl` / `rhi_ui_texture_impl`
+
+### 缺陷汇总（13项）
+
+| 优先级 | 缺陷 | 组件 | 状态 |
+|--------|------|------|------|
+| **P0** | `flush_batch_rhi()` 调裸 GL | renderer | ✅ Phase 4d 已修复 |
+| **P0** | 白图纹理用裸 GL 创建 | renderer | ✅ 已修复 |
+| **P0** | `present()` 不交换缓冲 | context | ✅ Phase G 已修复 |
+| **P1** | 混合模式 RHI 未抽象 | renderer | ✅ 已修复 |
+| **P1** | 裁切 RHI 未抽象 | renderer | ✅ 已修复 |
+| **P1** | 无字形图集 | renderer/font | ⏭️ 优化项 |
+| **P1** | 文本缩放失真 | font | ⏭️ FIXME 临时方案 |
+| **P1** | 窗口属性存根 | context | ✅ Phase G 已修复 |
+| **P1** | 无事件处理 | context | ✅ Phase G 已修复 |
+| **P2** | 圆角矩形 9 drawcall | renderer | ⏭️ SDF 着色器优化 |
+| **P2** | 无文本对齐/换行 | renderer | ❌ 未实现 |
+| **P2** | 无字体回退 | font | ⏭️ 优化项 |
+| **P2** | DX12 纹理不兼容 | texture | ⏭️ DX12 后端完善时 |
+
+### 双路径模式
+`rhi_ui_renderer` 内部维护两条渲染路径：
+- 路径A：直接 OpenGL 调用（默认，稳定）
+- 路径B：通过 `rhi::device` 的 RHI 抽象（Phase 4 完成后）
+
+### RHI 后端当前状态
+| 功能 | 状态 |
+|------|------|
+| rhi_ui_context | ✅ 完成 |
+| rhi_ui_renderer | ✅ 基础完成 + Phase 4d 完成 |
+| Phase 4d 命令抽象 | ✅ 完成 |
+| 文本渲染缩放 | ⏭️ FIXME 临时方案 |
+| 文本对齐/自动换行 | ❌ 未实现 |
+| 测试覆盖 | ❌ Phase C 仅占位 |
+
+---
+
+## 三、RHI 后端渲染器整合方案（已完成 🟢）
+
+**来源**: `rhi_layer_plan.md`
+
+### 核心结论
+`rhi::opengl` 后端已有所有所需功能，但 `rhi_ui_renderer` 的 RHI 路径不接入它们。问题不是"RHI 模块缺功能"，而是 UI 层绕过了已有的抽象。
+
+### 7 阶段实施（全部完成 ✅）
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| A | command_buffer 抽象补齐 6 方法 | ✅ 完成 |
+| B | 渲染器头去 GL | ✅ 完成 |
+| C | flush_batch_rhi 重写 | ✅ 完成 |
+| D | 状态设置 RHI 化 | ✅ 完成 |
+| E | 字体纹理 RHI 化 | ✅ 完成 |
+| F | 字形图集 | ⏭️ 优化项 |
+| G | 上下文补齐 | ✅ 完成 |
+
+### 验收标准（通过 ✅）
+1. `rhi_ui_renderer.h` 无 `#include <GL/glew.h>`
+2. `flush_batch_rhi()` 零裸 GL 调用
+3. `get_gl_texture_id()` 被删除
+4. `set_blend_mode()` 调用 `cmd_buffer->set_blend_state()`
+5. `push_scissor()` 调用 `cmd_buffer->set_scissor()`
+6. `clear()` 调用 `cmd_buffer->clear_color()`
+
+---
+
+## 四、RHI 对外抽象去后端特有词汇（已完成 🟢）
+
+**来源**: `rhi_backend_leak_plan.md`
+
+### 9-Step 改造方案
+
+| Step | 内容 | 状态 |
+|------|------|------|
+| Step 1 | RHI 核心补齐（buffer::readback_data + texture::readback_pixels） | ✅ 完成 |
+| Step 2 | UI 核心去 GL（移除 get_gl_texture_id） | ✅ 完成 |
+| Step 3 | 全局活跃设备访问器 | ✅ 完成 |
+| Step 4 | command_buffer 补齐 6 方法 | ✅ 完成 |
+| Step 5 | UI RHI 头文件去 GL（4 个 .h 文件） | ✅ 完成 |
+| Step 6 | flush_batch_rhi 改造 | ✅ 完成 |
+| Step 7 | 字形纹理 RHI 化 | ✅ 完成 |
+| Step 8 | 纹理实现整合 | ✅ 完成 |
+| Step 9 | CV_frame GPU 后端重构 | ✅ 完成 |
+
+### 验收标准
+```bash
+# 公有头无 GL 泄漏
+grep -r "#include.*GL/glew.h" include/UI/Window/backend/rhi/ → 无输出
+grep -rn "GLuint" include/UI/Window/backend/rhi/ → 无输出
+
+# CV_frame 公有头无后端具体头
+grep -rn "gl_context.h\|dx12_" include/CV_frame/ → 无输出
+```
+
+### 双路径兼容策略
+所有修改保持一致策略：
+- **有 RHI 设备时**：走 RHI 抽象路径
+- **无 RHI 设备时**：走 GL 遗留降级
+
+---
+
+## 五、待完成项
+
+### P1 待完成
+1. **字形图集** — 消除每字符独立纹理，用单张图集 + UV 坐标替代
+2. **文本缩放失真** — stb_truetype 栅格化分辨率与目标不匹配（SDF/LCD 方案）
+3. **文本对齐/自动换行** — 调用者必须自行计算位置
+
+### P2 待完成
+1. **圆角矩形 9 drawcall** — 可改用 SDF 着色器一次完成
+2. **无字体回退** — 缺失字形时仅绘制 8×16 占位矩形
+3. **DX12 后端完整集成** — 当前仅 OpenGL 后端通过 RHI 抽象路径
