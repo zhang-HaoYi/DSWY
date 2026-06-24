@@ -42,7 +42,9 @@ namespace MES {
         _err
     };
 
-    MYLIB_API bool& get_log_enable();
+    // 仅对外暴露这两个接口，干净利落
+    MYLIB_API bool get_log_enable();
+    MYLIB_API void set_log_enable(bool enable);
     MYLIB_API bool& get_thread_id_enable();
     MYLIB_API bool& get_is_TTY();
     MYLIB_API uint64_t& get_count();
@@ -130,3 +132,9 @@ namespace MES {
 MYLIB_API unsigned int print(MES::print_type type, std::string str, bool is_internal = false);
 MYLIB_API unsigned int print_at(unsigned int row, MES::print_type type, std::string str, bool is_internal = false);
 MYLIB_API std::string input(std::string prompt = "");
+
+// ==================== 分层架构引入 ====================
+// fmt 层：{} 格式化引擎与内置占位符
+#include "fmt/message_fmt.h"
+// api 层：print 模板重载与便捷宏（LOG_INFO / LOG_LOG / LOG_WARN / LOG_ERROR）
+#include "api/message_api.h"

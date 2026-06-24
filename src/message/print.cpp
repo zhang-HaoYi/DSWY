@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file print.cpp
  * @brief 打印工具和日志管理实现
  */
@@ -43,11 +43,17 @@ namespace MES {
     }
 
     // 默认关闭 LOG 级别日志，需用户显式开启
-    bool& get_log_enable() {
-        static bool g_log_enable = false;
-        return g_log_enable;
+    // 使用 static 将其彻底隐藏在 DLL 内部，外部绝对无法访问
+    static std::atomic<bool> g_log_enable{false};
+    bool get_log_enable() {
+        // 读取：relaxed 内存序，无内存屏障开销
+        return g_log_enable.load(std::memory_order_relaxed);
     }
 
+    void set_log_enable(bool enable) {
+        // 写入：relaxed 内存序，无内存屏障开销
+        g_log_enable.store(enable, std::memory_order_relaxed);
+    }
     bool& get_thread_id_enable() {
         static bool g_thread_id_enable = true;
         return g_thread_id_enable;
@@ -590,6 +596,9 @@ namespace MES {
 unsigned int print(MES::print_type type, std::string str, bool is_internal) {
     if (!is_internal) std::lock_guard<std::mutex> lock(MES::get_console().get_mutex());
 
+    // 阶段1：替换内置占位符（{EXE_PATH}, {SYSTEM_TYPE}, {DATE}, {TIME}, {TIMESTAMP}, {PID}, {TID}）
+    str = MES::fmt::replace_placeholders(str);
+
     std::ostringstream oss;
     try {
         MES::make_print_string(type, str, oss);
@@ -668,6 +677,9 @@ unsigned int print(MES::print_type type, std::string str, bool is_internal) {
 
 unsigned int print_at(unsigned int row, MES::print_type type, std::string str, bool is_internal) {
     if (!is_internal) std::lock_guard<std::mutex> lock(MES::get_console().get_mutex());
+
+    // 阶段1：替换内置占位符
+    str = MES::fmt::replace_placeholders(str);
 
     if (row > MES::get_count()) {
         MES::get_console().move_cursor(static_cast<int>(MES::get_cursor_pos()), 0, true);

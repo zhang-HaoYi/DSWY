@@ -7,6 +7,8 @@ mylib_add_library(
     NAME message
     SOURCES
         console.cpp
+        format_engine.cpp
+        notification.cpp
         print.cpp
 )
 

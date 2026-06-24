@@ -4,6 +4,10 @@
 add_executable(example_message test_message.cpp)
 target_link_libraries(example_message PRIVATE mylib_message)
 
+# 测试 message {} 格式化与分层架构
+add_executable(test_message_fmt test_message_fmt.cpp)
+target_link_libraries(test_message_fmt PRIVATE mylib_message)
+
 # 测试 ID 模块
 add_executable(example_id test_id.cpp)
 target_link_libraries(example_id PRIVATE mylib_id)
