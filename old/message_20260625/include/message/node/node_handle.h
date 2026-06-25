@@ -1,0 +1,165 @@
+#pragma once
+
+/**
+ * @file node_handle.h
+ * @brief 节点句柄 — ROS 风格核心入口
+ */
+
+#include "message_base.h"
+#include "transport.h"
+#include "publisher.h"
+#include "subscriber.h"
+#include "service_server.h"
+#include "service_client.h"
+#include <string>
+#include <memory>
+#include <vector>
+#include <functional>
+
+namespace message::node {
+
+#pragma warning(push)
+#pragma warning(disable: 4251)
+
+/**
+ * @brief 节点句柄
+ * 
+ * 仿照 ROS 的 NodeHandle，是用户与通信系统交互的核心入口。
+ * 管理该节点的所有 publisher、subscriber、service。
+ * 
+ * 两种创建模式：
+ * - create(name)          — 同进程模式，不启动 HTTP 服务器
+ * - create(name, host, port) — 跨进程模式，启动 HTTP 服务器
+ * 
+ * @code
+ * // 同进程
+ * auto node = node_handle::create("my_node");
+ * auto pub = node->advertise<nlohmann::json>("/topic", 10);
+ * 
+ * // 跨进程
+ * auto node = node_handle::create("my_node", "0.0.0.0", 8080);
+ * node->connect_master("127.0.0.1", 11311);
+ * @endcode
+ */
+class MYLIB_API node_handle {
+public:
+    ~node_handle();
+
+    // ======================== 工厂方法 ========================
+
+    /**
+     * @brief 创建同进程节点（不启动 HTTP 服务器）
+     * @param name 节点名
+     */
+    static std::shared_ptr<node_handle> create(const std::string& name);
+
+    /**
+     * @brief 创建跨进程节点（启动 HTTP 服务器）
+     * @param name 节点名
+     * @param host 监听地址（"0.0.0.0" 或 "127.0.0.1"）
+     * @param port 监听端口（0 = 自动分配）
+     */
+    static std::shared_ptr<node_handle> create(
+        const std::string& name, const std::string& host, int port);
+
+    // ======================== Topic 操作 ========================
+
+    /**
+     * @brief 创建发布者
+     * @tparam MsgT 消息类型
+     * @param topic 主题名
+     * @param queue_size 队列大小
+     * @return 发布者对象
+     */
+    template<typename MsgT = nlohmann::json>
+    publisher<MsgT> advertise(const std::string& topic, size_t queue_size = 10) {
+        return publisher<MsgT>(topic, get_transport(), queue_size);
+    }
+
+    /**
+     * @brief 创建并激活订阅者
+     * @tparam MsgT 消息类型
+     * @param topic 主题名
+     * @param callback 消息回调
+     * @return 订阅者对象
+     */
+    template<typename MsgT = nlohmann::json>
+    subscriber<MsgT> subscribe(const std::string& topic,
+                               std::function<void(const MsgT&)> callback) {
+        subscriber<MsgT> sub(topic, get_transport());
+        sub.set_callback(std::move(callback));
+        sub.subscribe();
+        return sub;
+    }
+
+    // ======================== Service 操作 ========================
+
+    /**
+     * @brief 注册服务端
+     * @tparam ReqT 请求类型
+     * @tparam RespT 响应类型
+     * @param service_name 服务名
+     * @param handler 处理函数
+     * @return 服务端对象
+     */
+    template<typename ReqT = nlohmann::json, typename RespT = nlohmann::json>
+    service_server<ReqT, RespT> advertise_service(
+        const std::string& service_name,
+        std::function<RespT(const ReqT&)> handler) {
+        service_server<ReqT, RespT> svc(service_name, get_transport());
+        svc.set_handler(std::move(handler));
+        svc.advertise();
+        return svc;
+    }
+
+    /**
+     * @brief 创建服务客户端
+     * @tparam ReqT 请求类型
+     * @tparam RespT 响应类型
+     * @param service_name 服务名
+     * @param target_host 目标主机
+     * @param target_port 目标端口
+     * @return 服务客户端对象
+     */
+    template<typename ReqT = nlohmann::json, typename RespT = nlohmann::json>
+    service_client<ReqT, RespT> create_service_client(
+        const std::string& service_name,
+        const std::string& target_host, int target_port) {
+        return service_client<ReqT, RespT>(service_name, target_host, target_port, get_transport());
+    }
+
+    // ======================== Master ========================
+
+    /// 连接到 Master 注册中心
+    void connect_master(const std::string& host, int port);
+
+    // ======================== 生命周期 ========================
+
+    /// 阻塞事件循环（仅跨进程模式有效）
+    void spin();
+
+    /// 处理一轮事件（仅跨进程模式有效）
+    void spin_once();
+
+    /// 关闭节点
+    void shutdown();
+
+    // ======================== 查询 ========================
+
+    std::string get_name() const;
+    std::string get_host() const;
+    int get_port() const;
+    bool is_remote() const;
+
+private:
+    struct impl;
+    std::unique_ptr<impl> impl_;
+    explicit node_handle(std::unique_ptr<impl> p);
+
+    /// Pimpl 访问器（供模板方法使用）
+    std::shared_ptr<transport> get_transport();
+};
+
+#pragma warning(pop)
+
+} // namespace message::node

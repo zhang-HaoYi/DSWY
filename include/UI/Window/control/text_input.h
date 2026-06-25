@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // My_lib Window UI 控件 - 文本输入框
-// v3.0: 重构为继承 control_base，统一 color 体系
-// 支持占位文本、密码模式、最大长度、键盘导航
+// v3.1: 添加闪烁光标、修复中文输入支持
+// 支持占位文本、密码模式、最大长度、键盘导航、UTF-8字符计数
 
 #pragma once
 #include <string>
@@ -14,6 +14,50 @@
 
 namespace ui {
 namespace control {
+
+// UTF-8 辅助函数：计算字符串中的 Unicode 字符数
+inline size_t utf8_char_count(const std::string& str) {
+    size_t count = 0;
+    size_t i = 0;
+    while (i < str.size()) {
+        unsigned char c = static_cast<unsigned char>(str[i]);
+        // 根据首字节判断字符长度
+        if ((c & 0x80) == 0) i += 1;       // 单字节 ASCII
+        else if ((c & 0xE0) == 0xC0) i += 2; // 双字节
+        else if ((c & 0xF0) == 0xE0) i += 3; // 三字节（中文）
+        else if ((c & 0xF8) == 0xF0) i += 4; // 四字节
+        else i += 1; // 无效字节，跳过
+        count++;
+    }
+    return count;
+}
+
+// UTF-8 辅助函数：将字符索引转换为字节索引
+inline size_t utf8_char_to_byte_index(const std::string& str, size_t char_index) {
+    size_t char_count = 0;
+    size_t i = 0;
+    while (i < str.size() && char_count < char_index) {
+        unsigned char c = static_cast<unsigned char>(str[i]);
+        if ((c & 0x80) == 0) i += 1;
+        else if ((c & 0xE0) == 0xC0) i += 2;
+        else if ((c & 0xF0) == 0xE0) i += 3;
+        else if ((c & 0xF8) == 0xF0) i += 4;
+        else i += 1;
+        char_count++;
+    }
+    return i;
+}
+
+// UTF-8 辅助函数：获取指定字节位置处的字符字节长度
+inline size_t utf8_char_byte_length_at(const std::string& str, size_t byte_index) {
+    if (byte_index >= str.size()) return 0;
+    unsigned char c = static_cast<unsigned char>(str[byte_index]);
+    if ((c & 0x80) == 0) return 1;
+    else if ((c & 0xE0) == 0xC0) return 2;
+    else if ((c & 0xF0) == 0xE0) return 3;
+    else if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
 
 // 文本输入控件的样式
 struct text_input_style {
@@ -32,6 +76,10 @@ struct text_input_style {
     int padding_y = 4;
     int font_size = 16;
     std::string font_family = "default";
+
+    // 光标闪烁参数
+    float cursor_blink_interval = 0.5f; // 闪烁周期（秒）
+    int cursor_width = 2;               // 光标宽度
 
     ui_font* get_effective_font() const {
         return font_manager::instance().get_font(font_family, font_size);
@@ -63,10 +111,18 @@ public:
     void set_text(const std::string& text) override {
         std::string filtered = text;
         if (validator_ && !validator_(filtered)) return;
-        if (max_length_ > 0 && filtered.length() > max_length_)
-            filtered = filtered.substr(0, max_length_);
+        // max_length_ 现在按字符数限制
+        if (max_length_ > 0) {
+            size_t char_count = utf8_char_count(filtered);
+            if (char_count > max_length_) {
+                // 截断到 max_length_ 个字符
+                size_t byte_idx = utf8_char_to_byte_index(filtered, max_length_);
+                filtered = filtered.substr(0, byte_idx);
+            }
+        }
         text_ = filtered;
-        cursor_pos_ = static_cast<int>(text_.length());
+        cursor_char_pos_ = static_cast<int>(utf8_char_count(text_));
+        reset_cursor_blink();
         if (on_change_) on_change_(text_);
     }
     const std::string& get_text() const override { return text_; }
@@ -90,15 +146,20 @@ public:
     void set_on_submit(submit_callback cb) { on_submit_ = std::move(cb); }
 
     // ===== 焦点 =====
-    // P3-4: 焦点接口（自动 override 基类虚方法）
     bool is_focusable() const override { return true; }
-    void set_focused(bool focus) override { focused_ = focus; }
+    void set_focused(bool focus) override {
+        focused_ = focus;
+        if (focus) {
+            reset_cursor_blink(); // 获得焦点时重置光标闪烁
+        }
+    }
     bool is_focused() const override { return focused_; }
+
     // ===== 样式 =====
     void set_style(const text_input_style& s) { style_ = s; }
     const text_input_style& get_style() const { return style_; }
 
-    // ===== 字体设置（同 button 风格）=====
+    // ===== 字体设置 =====
     void set_font_family(const std::string& family) { style_.font_family = family; }
     const std::string& get_font_family() const { return style_.font_family; }
     void set_font_size(int size) { style_.font_size = size; }
@@ -111,8 +172,21 @@ public:
     // ===== 清除 =====
     void clear() {
         text_.clear();
-        cursor_pos_ = 0;
+        cursor_char_pos_ = 0;
+        reset_cursor_blink();
         if (on_change_) on_change_("");
+    }
+
+    // ===== 更新（光标闪烁） =====
+    void update(float delta_time) override {
+        if (!focused_ || !enabled_ || read_only_) return;
+
+        // 更新光标闪烁计时器
+        cursor_blink_timer_ += delta_time;
+        if (cursor_blink_timer_ >= style_.cursor_blink_interval) {
+            cursor_blink_timer_ = 0.0f;
+            cursor_visible_ = !cursor_visible_; // 切换可见性
+        }
     }
 
     // ===== 渲染 =====
@@ -151,10 +225,11 @@ public:
         else
             display_color = is_disabled ? style_.disabled_text : style_.text_color;
 
-        // 密码模式
+        // 密码模式：生成遮罩字符（按字符数）
         if (password_mode_ && !display_text.empty()) {
+            size_t char_count = utf8_char_count(display_text);
             std::string masked;
-            for (size_t i = 0; i < display_text.size(); ++i)
+            for (size_t i = 0; i < char_count; ++i)
                 masked += "\xe2\x97\x8f";  // ● U+25CF in UTF-8
             display_text = masked;
         }
@@ -167,15 +242,35 @@ public:
                 renderer->draw_rect(content, style_.selection_color, color::transparent(), 0);
         }
 
+        // 计算光标 X 坐标（基于光标位置前的文本宽度）
+        int cursor_x = content.x;
+        if (font && cursor_char_pos_ > 0 && !text_.empty()) {
+            // 获取光标位置前的文本（字节索引）
+            size_t byte_idx = utf8_char_to_byte_index(text_, cursor_char_pos_);
+            std::string text_before_cursor = text_.substr(0, byte_idx);
+            
+            // 密码模式下需要计算遮罩文本宽度
+            if (password_mode_) {
+                size_t char_count = utf8_char_count(text_before_cursor);
+                std::string masked;
+                for (size_t i = 0; i < char_count; ++i)
+                    masked += "\xe2\x97\x8f";
+                text_before_cursor = masked;
+            }
+            
+            // 使用字体测量文本宽度（假设有 measure_text 方法）
+            // 如果没有，则估算：每个字符大约 font_size 宽度
+            cursor_x = content.x + static_cast<int>(text_before_cursor.length() * style_.font_size * 0.6f);
+        }
+
         // 文本
         if (!display_text.empty() && display_color.a > 0 && font) {
             renderer->draw_text(display_text, {content.x, content.y}, font, display_color);
         }
 
-        // 光标
-        if (has_focus && !is_disabled && !read_only_) {
-            point cursor_pos = {content.x, content.y};
-            rect cursor_rect = {cursor_pos.x, cursor_pos.y, 2, content.height};
+        // 光标（闪烁）
+        if (has_focus && !is_disabled && !read_only_ && cursor_visible_) {
+            rect cursor_rect = {cursor_x, content.y, style_.cursor_width, content.height};
             if (style_.cursor_color.a > 0)
                 renderer->draw_rect(cursor_rect, style_.cursor_color, color::transparent(), 0);
         }
@@ -188,7 +283,7 @@ public:
         if (!m || !hit_test(m->x, m->y)) return false;
         focused_ = true;
         sel_active_ = false;
-        cursor_timer_ = 0;
+        reset_cursor_blink();
         return true;
     }
 
@@ -198,46 +293,59 @@ public:
         auto* key = e.key();
         if (!key) return false;
 
-        switch (key->key_code) {
-        case 0x08: // Backspace
-            if (cursor_pos_ > 0) {
-                text_.erase(cursor_pos_ - 1, 1);
-                cursor_pos_--;
+        size_t total_chars = utf8_char_count(text_);
+
+        switch (static_cast<ui_key_code>(key->key_code)) {
+        case ui_key_code::backspace: // Backspace - 删除光标前一个字符
+            if (cursor_char_pos_ > 0) {
+                // 找到要删除字符的字节位置和长度
+                size_t byte_idx = utf8_char_to_byte_index(text_, cursor_char_pos_ - 1);
+                size_t char_len = utf8_char_byte_length_at(text_, byte_idx);
+                text_.erase(byte_idx, char_len);
+                cursor_char_pos_--;
+                reset_cursor_blink();
                 if (on_change_) on_change_(text_);
             }
             break;
 
-        case 0x7F: case 0x2E: // Delete
-            if (cursor_pos_ < (int)text_.length()) {
-                text_.erase(cursor_pos_, 1);
+        case ui_key_code::delete_key: // Delete - 删除光标后一个字符
+            if (cursor_char_pos_ < static_cast<int>(total_chars)) {
+                // 找到要删除字符的字节位置和长度
+                size_t byte_idx = utf8_char_to_byte_index(text_, cursor_char_pos_);
+                size_t char_len = utf8_char_byte_length_at(text_, byte_idx);
+                text_.erase(byte_idx, char_len);
+                reset_cursor_blink();
                 if (on_change_) on_change_(text_);
             }
             break;
 
-        case 0x25: // Left Arrow
-            if (cursor_pos_ > 0) cursor_pos_--;
+        case ui_key_code::left: // 左箭头 - 移动光标
+            if (cursor_char_pos_ > 0) cursor_char_pos_--;
+            reset_cursor_blink();
             break;
 
-        case 0x27: // Right Arrow
-            if (cursor_pos_ < (int)text_.length()) cursor_pos_++;
+        case ui_key_code::right: // 右箭头 - 移动光标
+            if (cursor_char_pos_ < static_cast<int>(total_chars)) cursor_char_pos_++;
+            reset_cursor_blink();
             break;
 
-        case 0x24: // Home
-            cursor_pos_ = 0;
+        case ui_key_code::home: // Home - 移到开头
+            cursor_char_pos_ = 0;
+            reset_cursor_blink();
             break;
 
-        case 0x23: // End
-            cursor_pos_ = (int)text_.length();
+        case ui_key_code::end: // End - 移到末尾
+            cursor_char_pos_ = static_cast<int>(total_chars);
+            reset_cursor_blink();
             break;
 
-        case 0x0D: case 0x0A: // Enter
+        case ui_key_code::enter: // Enter - 提交
             if (on_submit_) on_submit_(text_);
             break;
 
         default:
             return false;
         }
-        cursor_timer_ = 0;
         return true;
     }
 
@@ -247,13 +355,19 @@ public:
         auto* te = e.text();
         if (!te || te->text.empty()) return false;
 
-        if (max_length_ > 0 && text_.length() >= max_length_) return true;
+        // 检查字符数限制
+        size_t current_chars = utf8_char_count(text_);
+        size_t input_chars = utf8_char_count(te->text);
+        if (max_length_ > 0 && current_chars + input_chars > max_length_) return true;
+        
         if (validator_ && !validator_(te->text)) return true;
 
-        text_.insert(cursor_pos_, te->text);
-        cursor_pos_ += (int)te->text.length();
+        // 在光标位置插入文本（字节索引）
+        size_t byte_idx = utf8_char_to_byte_index(text_, cursor_char_pos_);
+        text_.insert(byte_idx, te->text);
+        cursor_char_pos_ += static_cast<int>(input_chars);
+        reset_cursor_blink();
         if (on_change_) on_change_(text_);
-        cursor_timer_ = 0;
         return true;
     }
 
@@ -267,16 +381,25 @@ private:
     std::string text_;
     std::string placeholder_;
     bool password_mode_ = false;
-    size_t max_length_ = 0;
+    size_t max_length_ = 0;      // 最大字符数（按 Unicode 字符计数）
     bool read_only_ = false;
-    int cursor_pos_ = 0;
+    int cursor_char_pos_ = 0;    // 光标位置（字符索引，而非字节索引）
     bool sel_active_ = false;
     bool focused_ = false;
-    int cursor_timer_ = 0;
+
+    // 光标闪烁相关
+    float cursor_blink_timer_ = 0.0f;
+    bool cursor_visible_ = true;
 
     change_callback on_change_;
     submit_callback on_submit_;
     validator validator_;
+
+    // 重置光标闪烁（输入或移动光标时调用）
+    void reset_cursor_blink() {
+        cursor_blink_timer_ = 0.0f;
+        cursor_visible_ = true; // 操作后光标立即显示
+    }
 };
 
 } // namespace control

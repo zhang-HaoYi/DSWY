@@ -6,7 +6,7 @@
  * @details 负责 aria2c 进程的启动、停止、检测等生命周期管理
  */
 
-#include "../aria2_rpc.hpp"
+#include "aria2_types.hpp"
 #include "../../shared_detail.hpp"
 #include <string>
 #include <atomic>

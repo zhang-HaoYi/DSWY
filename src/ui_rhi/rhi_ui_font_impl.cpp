@@ -3,6 +3,7 @@
 #include "../../include/rhi/device.h"
 #include "../../include/rhi/resources.h"
 
+#include <GL/glew.h>
 #include <cstring> // memcpy
 
 namespace ui {
@@ -159,8 +160,6 @@ int rhi_ui_font_impl::get_descent() const {
 
 void rhi_ui_font_impl::cleanup() {
     for (auto& [ch, glyph] : m_glyphs) {
-        // RHI 纹理通过 unique_ptr 自动释放
-        glyph.rhi_texture.reset();
         // 遗留 GL 纹理需要手动删除
         if (glyph.legacy_gl_texture_id != nullptr) {
             GLuint tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(glyph.legacy_gl_texture_id));
@@ -169,6 +168,12 @@ void rhi_ui_font_impl::cleanup() {
         }
     }
     m_glyphs.clear();
+
+    // 清理图集
+    if (m_atlas) {
+        m_atlas->clear();
+    }
+    m_atlas_texture.reset();
 
     if (m_font_info) {
         delete m_font_info;
@@ -299,21 +304,31 @@ void rhi_ui_font_impl::fill_glyph_from_data(const glyph_data& gd, ui_glyph& glyp
     glyph.advance_x = static_cast<float>(gd.advance_x);
     glyph.advance_y = static_cast<float>(gd.advance_y);
     
-    // 获取原生 GL 纹理句柄（RHI 路径或 legacy 路径均通过 native_handle 获取 GLuint）
-    GLuint tex_id = 0;
-    if (gd.rhi_texture) {
-        void* native_handle = gd.rhi_texture->get_native_handle();
-        tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(native_handle));
+    // 优先使用图集纹理
+    if (gd.in_atlas && m_atlas && m_atlas_texture) {
+        // 确保图集纹理已上传到 GPU
+        m_atlas->flush_to_gpu();
+        
+        // 设置图集纹理
+        m_atlas_texture->set_texture(m_atlas->get_texture(), m_atlas->get_width(), m_atlas->get_height());
+        glyph.texture = m_atlas_texture;
+        
+        // 设置UV坐标
+        glyph.uv_u0 = gd.atlas_entry.uv.u0;
+        glyph.uv_v0 = gd.atlas_entry.uv.v0;
+        glyph.uv_u1 = gd.atlas_entry.uv.u1;
+        glyph.uv_v1 = gd.atlas_entry.uv.v1;
+        glyph.use_atlas_uv = true;
     } else if (gd.legacy_gl_texture_id != nullptr) {
-        tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(gd.legacy_gl_texture_id));
-    }
-    
-    if (tex_id != 0) {
+        // 降级路径：使用遗留 GL 纹理
+        GLuint tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(gd.legacy_gl_texture_id));
         auto tex = std::make_shared<rhi_ui_texture>(tex_id, gd.width, gd.height);
-        tex->set_owns_texture(false); // 字形纹理由字体对象管理生命周期
+        tex->set_owns_texture(false);
         glyph.texture = tex;
+        glyph.use_atlas_uv = false;
     } else {
         glyph.texture = nullptr;
+        glyph.use_atlas_uv = false;
     }
 }
 
@@ -356,25 +371,20 @@ bool rhi_ui_font_impl::rasterize_glyph(char32_t codepoint, glyph_data& gd) {
         rgba_data[i * 4 + 3] = bitmap[i];
     }
 
-    // 尝试通过 RHI 设备创建纹理（优先路径）
-    auto* dev = rhi::get_active_device();
-    if (dev) {
-        auto tex = dev->create_texture(
-            rhi::texture_type::texture_2d,
-            rhi::texture_format::r8g8b8a8_unorm,
-            rhi::extents3d{static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1},
-            1, 1, rhi::texture_usage::sampled | rhi::texture_usage::transfer_dst
-        );
-        if (tex) {
-            tex->upload_data(rgba_data.data());
-            gd.rhi_texture = std::move(tex);
-        } else {
-            // RHI 纹理创建失败，降级为 legacy GL 纹理
-            goto create_legacy;
-        }
+    // 获取字形度量
+    int advance, lsb;
+    stbtt_GetCodepointHMetrics(m_font_info, static_cast<int>(codepoint), &advance, &lsb);
+
+    // 尝试打包到图集（优先路径）
+    atlas_glyph_entry atlas_entry;
+    if (m_atlas && m_atlas->pack_glyph(codepoint, width, height, x_offset, y_offset,
+                                        static_cast<int>(advance * scale),
+                                        rgba_data.data(), atlas_entry)) {
+        gd.in_atlas = true;
+        gd.atlas_entry = atlas_entry;
     } else {
-        // 无 RHI 设备，使用 legacy GL 纹理
-create_legacy:
+        // 图集不可用或打包失败，降级为 legacy GL 纹理
+        gd.in_atlas = false;
         GLuint texture_id;
         glGenTextures(1, &texture_id);
         glBindTexture(GL_TEXTURE_2D, texture_id);
@@ -386,9 +396,6 @@ create_legacy:
         glBindTexture(GL_TEXTURE_2D, 0);
         gd.legacy_gl_texture_id = reinterpret_cast<void*>(static_cast<uintptr_t>(texture_id));
     }
-
-    int advance, lsb;
-    stbtt_GetCodepointHMetrics(m_font_info, static_cast<int>(codepoint), &advance, &lsb);
 
     gd.width = width;
     gd.height = height;

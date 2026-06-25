@@ -21,13 +21,19 @@
 #endif
 
 #ifdef _WIN32
+  #ifndef MYLIB_PLATFORM_WINDOWS
   #define MYLIB_PLATFORM_WINDOWS
+  #endif
   #define MYLIB_PATH_SEPARATOR '\\'
 #elif defined(__linux__)
+  #ifndef MYLIB_PLATFORM_LINUX
   #define MYLIB_PLATFORM_LINUX
+  #endif
   #define MYLIB_PATH_SEPARATOR '/'
 #elif defined(__APPLE__)
+  #ifndef MYLIB_PLATFORM_MACOS
   #define MYLIB_PLATFORM_MACOS
+  #endif
   #define MYLIB_PATH_SEPARATOR '/'
 #endif
 

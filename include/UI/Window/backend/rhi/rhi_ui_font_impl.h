@@ -3,8 +3,9 @@
 #include "../../core/ui_context.h"
 #include "../../core/ui_device.h"
 #include "rhi_ui_renderer.h"
+#include "glyph_atlas.h"
 #include "../../../../rhi/active_device.h"
-#include <GL/glew.h>
+#include "../../../../message/print.hpp"
 #include <memory>
 #include <vector>
 #include <unordered_map>
@@ -299,9 +300,10 @@ namespace ui {
     class rhi_ui_font_impl : public ui_font {
     public:
         struct glyph_data {
-            // RHI 纹理（优先路径，当 RHI 设备可用时使用）
-            std::unique_ptr<rhi::texture> rhi_texture;
-            // 遗留 GL 纹理 ID（降级路径，当无 RHI 设备时使用）
+            // 图集中的位置信息
+            atlas_glyph_entry atlas_entry;
+            bool in_atlas = false;
+            // 遗留 GL 纹理 ID（降级路径，当图集不可用时使用）
             void* legacy_gl_texture_id = nullptr;
             int width = 0;
             int height = 0;
@@ -313,7 +315,7 @@ namespace ui {
 
         rhi_ui_font_impl()
             : m_font_size(16), m_font_info(nullptr), m_font_buffer(nullptr),
-              m_initialized(false) {}
+              m_initialized(false), m_atlas(std::make_unique<glyph_atlas>()) {}
 
         ~rhi_ui_font_impl() override {
             cleanup();
@@ -333,6 +335,10 @@ namespace ui {
             return static_cast<void*>(m_font_info);
         }
 
+        // 获取字形图集（用于渲染器直接访问）
+        glyph_atlas* get_atlas() const { return m_atlas.get(); }
+        atlas_texture* get_atlas_texture() const { return m_atlas_texture.get(); }
+
     private:
         std::string m_font_path;
         int m_font_size;
@@ -342,6 +348,10 @@ namespace ui {
 
         std::unordered_map<char32_t, glyph_data> m_glyphs;
         mutable std::mutex m_mutex;
+
+        // 字形图集
+        std::unique_ptr<glyph_atlas> m_atlas;
+        std::shared_ptr<atlas_texture> m_atlas_texture;
 
         void cleanup();
         bool load_default_font();

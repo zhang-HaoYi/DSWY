@@ -1,0 +1,760 @@
+# 第五章 模型/训练/推理 API
+
+本章覆盖 `include/AI/network/api/` 下的统一 API 层。
+
+---
+
+## 5.1 网络抽象基类 (`network_base.h`)
+
+### 5.1.1 network_base
+
+```cpp
+class network_base {
+public:
+    virtual ~network_base() = default;
+    
+    // ── 网络结构 ──
+    virtual void add_layer(std::unique_ptr<layer_base> layer) = 0;
+    virtual size_t layer_count() const = 0;
+    virtual void clear() = 0;
+    
+    // ── 前向/反向 ──
+    virtual tensor_data& forward(const tensor_data& input) = 0;
+    virtual tensor_data& backward(const tensor_data& grad_output) = 0;
+    
+    // ── 训练 ──
+    virtual void train() = 0;      // 切换到训练模式（影响 BN/Dropout）
+    virtual void eval() = 0;       // 切换到推理模式
+    virtual void zero_grad() = 0;
+    virtual void update_weights(const std::vector<tensor_data*>& grads) = 0;
+    
+    // ── 参数管理 ──
+    virtual std::vector<tensor_data*> parameters() = 0;
+    virtual size_t param_count() const = 0;
+    virtual std::string name() const = 0;
+    
+    // ── 持久化 ──
+    virtual void save(const std::string& path) const = 0;
+    virtual bool load(const std::string& path) = 0;
+    virtual json to_json() const = 0;
+    virtual bool from_json(const json& j) = 0;
+};
+```
+
+**注意**: `network_base` 不管理优化器/损失函数——这些由上层 `trainer` 或 `network` 管理。这样可以保持基类简洁，允许不同的训练策略。
+
+### 5.1.2 network_factory
+
+```cpp
+class network_factory {
+public:
+    static network_factory& instance();
+    
+    bool register_network(const std::string& name, creator_fn creator);
+    std::unique_ptr<network_base> create(const std::string& name);
+    std::vector<std::string> available_networks() const;
+    bool exists(const std::string& name) const;
+};
+
+// 注册宏
+#define REGISTER_NETWORK(name, class_name) 
+```
+
+**当前注册的网络**:
+
+| 注册名 | 类 | 说明 |
+|--------|-----|------|
+| `"mlp"` | `native_network` | 多层感知器（默认） |
+
+### 5.1.3 layer_base
+
+```cpp
+class layer_base {
+public:
+    virtual ~layer_base() = default;
+    virtual tensor_data& forward(const tensor_data& input) = 0;
+    virtual tensor_data& backward(const tensor_data& grad_output, float lr) = 0;
+    virtual size_t param_count() const = 0;
+    virtual json to_json() const = 0;
+    virtual bool from_json(const json& j) = 0;
+    virtual std::string layer_type() const = 0;
+};
+```
+
+---
+
+## 5.2 native_network (`native_network.h`)
+
+`native_network` 是 `ann_network` 到 `network_base` 的 Adapter，也是目前唯一的注册实现。
+
+```cpp
+class native_network : public network_base {
+public:
+    native_network();
+    explicit native_network(const tensor_shape& input_shape);
+    
+    // ── 网络构建 ──
+    void add_dense_layer(size_t units, activation act, weight_init_type init = XAVIER);
+    void add_conv2d_layer(size_t out_channels, size_t kernel_size,
+                          size_t stride, size_t padding, activation act);
+    void add_max_pool2d_layer(size_t kernel_size, size_t stride = 0);
+    void add_avg_pool2d_layer(size_t kernel_size, size_t stride = 0);
+    void add_flatten_layer();
+    void add_batch_norm_layer(float momentum = 0.9f);
+    void add_dropout_layer(float rate = 0.5f);
+    void add_layer(std::unique_ptr<layer_base> layer) override;
+    
+    // ── 前向/反向 ──
+    tensor_data& forward(const tensor_data& input) override;
+    tensor_data& backward(const tensor_data& grad_output) override;
+    
+    // ── 损失与优化 ──
+    float compute_loss(const tensor_data& predicted, const tensor_data& target, loss loss_fn);
+    void set_optimizer(optimizer_type type, float lr);
+    
+    // ── 序列化 ──
+    void save(const std::string& path) const override;
+    bool load(const std::string& path) override;
+    json to_json() const override;
+    bool from_json(const json& j) override;
+    
+    // ── 元数据 ──
+    std::string name() const override { return "native_network"; }
+    size_t param_count() const override;
+    std::vector<tensor_data*> parameters() override;
+
+private:
+    ann_network m_impl;                      // 底层 MLP 实现
+    std::unique_ptr<optimizer_base> m_optimizer;
+    std::vector<tensor_data*> m_parameters;  // 参数指针缓存
+    loss m_loss_fn = loss::MSE;
+};
+```
+
+### 构建流程
+
+```
+native_network()
+    │
+    ├─ add_dense_layer(64, RELU)
+    │    └─ dense_layer(input_dim, 64, RELU) → init_weights(XAVIER)
+    │
+    ├─ add_dense_layer(32, RELU)
+    │    └─ dense_layer(64, 32, RELU) → init_weights(XAVIER)
+    │
+    ├─ add_dense_layer(10, SOFTMAX)  // 注意: native_network 内部使用 SIGMOID,
+    │                                 //       对外映射为 SOFTMAX
+    │
+    └─ set_optimizer(ADAM, 0.001)
+         └─ create adam_optimizer(0.001)
+```
+
+---
+
+## 5.3 统一 network 入口 (`network.h`)
+
+`network` 是最高层的用户 API，提供 Python Keras 风格的链式构建接口。
+
+```cpp
+namespace AI::network {
+
+class network {
+public:
+    // ── 构造 ──
+    network() = default;
+    explicit network(std::unique_ptr<network_base> impl);
+    
+    // ── 构建器（静态工厂）──
+    static network_builder build(size_t input_size, size_t output_size);
+    static network load(const std::string& path);
+    
+    // ── 训练 ──
+    training_history fit(tensor_data& X, tensor_data& Y, const training_config& cfg = {});
+    
+    // ── 推理 ──
+    tensor_data predict(const tensor_data& input);
+    
+    // ── 评估 ──
+    float evaluate(tensor_data& X, tensor_data& Y);
+    classification_metrics classify(tensor_data& X, tensor_data& Y, int num_classes);
+    regression_metrics regress(tensor_data& X, tensor_data& Y);
+    
+    // ── 持久化 ──
+    void save(const std::string& path);
+    bool load_model(const std::string& path);  // 从现有文件加载
+    
+    // ── 底层访问 ──
+    network_base* base() { return m_impl.get(); }
+    const network_base* base() const { return m_impl.get(); }
+    
+    // ── 内部 ──
+    void set_impl(std::unique_ptr<network_base> impl);
+    operator bool() const { return m_impl != nullptr; }
+
+private:
+    std::unique_ptr<network_base> m_impl;
+    std::unique_ptr<trainer> m_trainer;
+    std::unique_ptr<inference_engine> m_inference;
+};
+
+// ── 构建器 ──
+class network_builder {
+public:
+    network_builder& add_dense(size_t units, activation act,
+                               weight_init_type init = weight_init_type::XAVIER);
+    network_builder& add_conv2d(size_t out_channels, size_t kernel_size,
+                                 size_t stride = 1, size_t padding = 0,
+                                 activation act = activation::RELU);
+    network_builder& add_max_pool2d(size_t kernel_size, size_t stride = 0);
+    network_builder& add_avg_pool2d(size_t kernel_size, size_t stride = 0);
+    network_builder& add_flatten();
+    network_builder& add_batch_norm(float momentum = 0.9f);
+    network_builder& add_dropout(float rate = 0.5f);
+    
+    network_builder& configure(optimizer_type opt, loss loss_fn, float lr);
+    network operator()();  // 完成构建
+    operator network();    // 隐式转换
+};
+
+} // namespace AI::network
+```
+
+### 使用示例
+
+```cpp
+using namespace AI::network;
+
+// 回归模型
+network regressor = network::build(10, 1)
+    .add_dense(64, activation::RELU)
+    .add_dense(32, activation::RELU)
+    .add_dense(1, activation::LINEAR)
+    .configure(optimizer::ADAM, loss::MSE, 0.001);
+
+// 分类模型
+network classifier = network::build(784, 10)
+    .add_dense(256, activation::RELU)
+    .add_dropout(0.5)
+    .add_dense(128, activation::RELU)
+    .add_dense(10, activation::SIGMOID)
+    .configure(optimizer::ADAM, loss::CROSS_ENTROPY, 0.001);
+
+// CNN 模型
+network cnn = network::build(1, 10)  // 输入维度
+    .add_conv2d(32, 3, 1, 1, activation::RELU)
+    .add_max_pool2d(2)
+    .add_conv2d(64, 3, 1, 1, activation::RELU)
+    .add_max_pool2d(2)
+    .add_flatten()
+    .add_dense(128, activation::RELU)
+    .add_dense(10, activation::SIGMOID)
+    .configure(optimizer::ADAM, loss::CROSS_ENTROPY, 0.001);
+```
+
+---
+
+## 5.4 训练器 (`trainer.h`)
+
+```cpp
+class trainer {
+public:
+    training_history train(network_base& net,
+                           tensor_data& X, tensor_data& Y,
+                           const training_config& cfg);
+    
+    training_history train_with_loader(network_base& net,
+                                       data_loader& loader,
+                                       data_loader* val_loader,
+                                       const training_config& cfg);
+    
+    // 提前停止
+    void set_early_stopping(const early_stopping_config& cfg);
+    const early_stopping_config& get_early_stopping() const;
+    
+    // 回调
+    using epoch_callback = std::function<void(int epoch, const training_history&)>;
+    void set_epoch_callback(epoch_callback cb);
+    void set_batch_callback(std::function<void(int batch, float loss)> cb);
+
+private:
+    early_stopping_config m_early_stop;
+    lr_scheduler_config m_lr_sched_cfg;
+    std::unique_ptr<lr_scheduler> m_lr_scheduler;
+    epoch_callback m_epoch_cb;
+    std::function<void(int, float)> m_batch_cb;
+    
+    // 验证集评估
+    float evaluate_validation(network_base& net, data_loader& val_loader, loss loss_fn);
+};
+```
+
+### 训练循环细节
+
+```cpp
+training_history trainer::train(
+    network_base& net, tensor_data& X, tensor_data& Y,
+    const training_config& cfg)
+{
+    training_history hist;
+    auto dataset = std::make_shared<memory_dataset>(X, Y);
+    data_loader loader(dataset, cfg.batch_size, true);  // shuffle
+    
+    // LR 调度器
+    m_lr_scheduler = std::make_unique<lr_scheduler>(
+        cfg.lr_scheduler.type, cfg.learning_rate, cfg.lr_scheduler);
+    
+    auto start_time = std::chrono::steady_clock::now();
+    
+    for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
+        net.train();  // 训练模式
+        float epoch_loss = 0.0f;
+        int batch_count = 0;
+        
+        // 更新学习率
+        m_lr_scheduler->on_epoch_begin(epoch);
+        hist.learning_rates.push_back(m_lr_scheduler->get_current_lr());
+        
+        // 遍历 batch
+        for (auto& [batch_X, batch_Y] : loader) {
+            // 前向
+            tensor_data& output = net.forward(batch_X);
+            float loss_val = compute_loss(output, batch_Y, cfg.loss_fn);
+            epoch_loss += loss_val;
+            
+            // 反向
+            tensor_data grad = compute_loss_gradient(output, batch_Y, cfg.loss_fn);
+            net.zero_grad();
+            net.backward(grad);
+            
+            // 更新权重
+            net.update_weights(net.parameters());
+            
+            ++batch_count;
+        }
+        
+        hist.train_loss.push_back(epoch_loss / batch_count);
+        
+        // 验证集
+        if (cfg.validation_split > 0.0f && val_loader) {
+            net.eval();
+            float val_loss = evaluate_validation(net, *val_loader, cfg.loss_fn);
+            hist.val_loss.push_back(val_loss);
+            
+            // 早停检查
+            if (m_early_stop.enabled && m_early_stop.on_epoch_end(val_loss)) {
+                break;
+            }
+        }
+        
+        // 回调
+        if (m_epoch_cb) m_epoch_cb(epoch, hist);
+        
+        // 打印
+        if (cfg.verbosity > 0) {
+            // 终端进度条
+        }
+    }
+    
+    hist.training_time_sec = std::chrono::duration<float>(
+        std::chrono::steady_clock::now() - start_time).count();
+    
+    return hist;
+}
+```
+
+---
+
+## 5.5 推理引擎 (`inference.h`)
+
+```cpp
+class inference_engine {
+public:
+    inference_engine();
+    explicit inference_engine(std::shared_ptr<network_base> net);
+    
+    // 设置网络
+    void set_network(std::shared_ptr<network_base> net);
+    network_base* get_network() const;
+    
+    // 单样本推理
+    tensor_data predict(const tensor_data& input);
+    
+    // 批量推理
+    std::vector<tensor_data> predict_batch(const std::vector<tensor_data>& inputs);
+    
+    // 预处理/后处理
+    void set_preprocessor(std::function<tensor_data(const tensor_data&)> pre);
+    void set_postprocessor(std::function<tensor_data(const tensor_data&)> post);
+    
+    // 统计
+    const inference_stats& get_stats() const;
+    void reset_stats();
+
+private:
+    std::shared_ptr<network_base> m_network;
+    std::function<tensor_data(const tensor_data&)> m_preprocess;
+    std::function<tensor_data(const tensor_data&)> m_postprocess;
+    inference_stats m_stats;
+};
+
+// 批量推理管理器
+class batch_inference_manager {
+public:
+    batch_inference_manager(size_t max_batch_size = 32);
+    
+    void add_request(const tensor_data& input, int id);
+    std::vector<std::pair<int, tensor_data>> flush();
+    size_t pending_count() const;
+
+private:
+    size_t m_max_batch;
+    std::vector<std::pair<int, tensor_data>> m_pending;
+};
+
+struct inference_stats {
+    int total_inferences = 0;
+    double total_time_ms = 0.0;
+    double avg_time_ms = 0.0;
+    size_t total_bytes_processed = 0;
+};
+```
+
+---
+
+## 5.6 数据加载器 (`data_loader.h`)
+
+### 5.6.1 dataset_base
+
+```cpp
+class dataset_base {
+public:
+    virtual ~dataset_base() = default;
+    virtual size_t size() const = 0;
+    virtual std::pair<tensor_data, tensor_data> get_item(size_t index) = 0;
+    virtual tensor_shape input_shape() const = 0;
+    virtual tensor_shape output_shape() const = 0;
+};
+```
+
+### 5.6.2 memory_dataset
+
+```cpp
+class memory_dataset : public dataset_base {
+public:
+    memory_dataset(const tensor_data& X, const tensor_data& Y);
+    
+    size_t size() const override;
+    std::pair<tensor_data, tensor_data> get_item(size_t index) override;
+    tensor_shape input_shape() const override;
+    tensor_shape output_shape() const override;
+};
+```
+
+### 5.6.3 data_loader（PyTorch 风格迭代器）
+
+```cpp
+class data_loader {
+public:
+    data loader(std::shared_ptr<dataset_base> dataset,
+                size_t batch_size = 32, bool shuffle = true);
+    
+    // 支持范围 for 迭代
+    class iterator { ... };
+    iterator begin();
+    iterator end();
+    
+    size_t batch_count() const;
+    size_t size() const;
+
+private:
+    std::shared_ptr<dataset_base> m_dataset;
+    size_t m_batch_size;
+    bool m_shuffle;
+    std::vector<size_t> m_indices;  // 打乱后索引
+};
+```
+
+### 5.6.4 dataset_loader（数据生成工具）
+
+```cpp
+class dataset_loader {
+public:
+    // CSV 文件加载
+    static std::shared_ptr<memory_dataset> from_csv(
+        const std::string& path, int label_column, bool has_header = true);
+    
+    // MNIST 数据集（CSV 格式）
+    static std::shared_ptr<memory_dataset> load_mnist(
+        const std::string& images_path, const std::string& labels_path);
+    
+    // 合成数据生成（用于测试）
+    static std::shared_ptr<memory_dataset> make_xor(size_t samples = 1000);
+    static std::shared_ptr<memory_dataset> make_spiral(size_t samples = 1000, int classes = 3);
+    static std::shared_ptr<memory_dataset> make_regression(size_t samples = 1000, size_t features = 10);
+    
+    // 数据集切分
+    static std::pair<memory_dataset, memory_dataset> train_test_split(
+        const memory_dataset& dataset, float test_ratio = 0.2, bool shuffle = true);
+};
+```
+
+---
+
+## 5.7 指标模块 (`metrics.h`)
+
+### 5.7.1 分类指标
+
+```cpp
+struct classification_metrics {
+    float accuracy;
+    float precision;            // macro average
+    float recall;               // macro average
+    float f1_score;             // macro average
+    std::vector<float> per_class_precision;
+    std::vector<float> per_class_recall;
+    std::vector<float> per_class_f1;
+    std::vector<std::vector<int>> confusion_matrix;  // [真实][预测]
+    std::vector<float> top_k_accuracy;  // top-1, top-3, top-5
+    
+    static classification_metrics compute(
+        const tensor_data& predicted, const tensor_data& target, int num_classes);
+    
+    std::string to_string() const;
+};
+```
+
+### 5.7.2 回归指标
+
+```cpp
+struct regression_metrics {
+    float mse;       // 均方误差
+    float rmse;      // 均方根误差
+    float mae;       // 平均绝对误差
+    float r2;        // R² 决定系数
+    
+    static regression_metrics compute(
+        const tensor_data& predicted, const tensor_data& target);
+    
+    std::string to_string() const;
+};
+```
+
+### 5.7.3 metrics_aggregator
+
+```cpp
+class metrics_aggregator {
+public:
+    void update(const tensor_data& predicted, const tensor_data& target);
+    classification_metrics compute_classification(int num_classes) const;
+    regression_metrics compute_regression() const;
+    void reset();
+
+private:
+    std::vector<tensor_data> m_all_predicted;
+    std::vector<tensor_data> m_all_targets;
+};
+```
+
+---
+
+## 5.8 训练可视化 (`training_visualizer.h`)
+
+```cpp
+class training_visualizer {
+public:
+    // 折线图绘制（终端/控制台）
+    static void plot_loss(const training_history& hist, int width = 60, int height = 15);
+    static void plot_accuracy(const training_history& hist, int width = 60, int height = 15);
+    static void plot_learning_rate(const training_history& hist, int width = 60, int height = 10);
+    
+    // 图表导出
+    static std::string to_ascii_art(const std::vector<float>& data,
+                                    int width, int height,
+                                    const std::string& title = "",
+                                    const std::string& y_label = "");
+    
+    // 集成展示
+    static void show_summary(const training_history& hist);
+};
+```
+
+---
+
+## 5.9 训练配置类型 (`training_types.h`)
+
+```cpp
+enum class optimizer_type { SGD, ADAM, ADAMW };
+enum class lr_scheduler_type { CONSTANT, STEP, EXPONENTIAL, COSINE, WARMUP_COSINE };
+
+struct early_stopping_config {
+    bool enabled = false;
+    int patience = 10;
+    float min_delta = 0.001f;
+    bool restore_best_weights = true;
+    
+    bool on_epoch_end(float val_loss);
+};
+
+struct lr_scheduler_config {
+    lr_scheduler_type type = lr_scheduler_type::CONSTANT;
+    float gamma = 0.1f;           // STEP/EXPONENTIAL 衰减率
+    int step_size = 30;           // STEP 步长（epoch）
+    float eta_min = 0.0f;         // COSINE 最小 LR
+    int T_max = 100;              // COSINE 周期
+    int warmup_epochs = 5;        // WARMUP 预热 epoch 数
+    float warmup_start_lr = 0.0f; // WARMUP 初始 LR
+};
+
+struct training_config {
+    int epochs = 10;
+    int batch_size = 32;
+    float learning_rate = 0.001f;
+    float validation_split = 0.0f;
+    int verbosity = 1;
+    bool shuffle = true;
+    int num_workers = 1;                      // 数据加载线程数
+    unsigned int seed = 42;
+    
+    // 子配置
+    early_stopping_config early_stopping;
+    lr_scheduler_config lr_scheduler;
+    gradient_clipping grad_clip;
+    
+    // 扩展字段
+    std::unordered_map<std::string, std::string> extra;
+};
+
+struct training_history {
+    std::vector<float> train_loss;
+    std::vector<float> val_loss;
+    std::vector<float> train_accuracy;
+    std::vector<float> val_accuracy;
+    std::vector<float> learning_rates;
+    int best_epoch = -1;
+    float best_val_loss = std::numeric_limits<float>::max();
+    float training_time_sec = 0.0f;
+    training_config config;
+};
+```
+
+---
+
+## 5.10 模型序列化 (`model_io.h`)
+
+### 5.10.1 model_serializer
+
+```cpp
+class model_serializer {
+public:
+    // JSON 序列化
+    static bool save_json(const network_base& net, const std::string& path);
+    static bool load_json(network_base& net, const std::string& path);
+    static json to_json(const network_base& net);
+    static bool from_json(network_base& net, const json& j);
+    
+    // 二进制序列化
+    static bool save_binary(const network_base& net, const std::string& path);
+    static bool load_binary(network_base& net, const std::string& path);
+    
+    // 检查点（包含优化器状态）
+    static bool save_checkpoint(const network_base& net, const optimizer_base* opt,
+                                const training_history& hist, const std::string& path);
+    static bool load_checkpoint(network_base& net, optimizer_base* opt,
+                                training_history& hist, const std::string& path);
+    
+    // 版本检测
+    static bool is_compatible(const std::string& path);
+    static std::string get_format_version();
+};
+```
+
+### 5.10.2 model_exporter
+
+```cpp
+class model_exporter {
+public:
+    // JSON 导出（结构 + 权重）
+    static bool export_json(const network_base& net, const std::string& path);
+    
+    // 纯权重导出（不包含结构）
+    static bool export_weights(const network_base& net, const std::string& path);
+    static bool import_weights(network_base& net, const std::string& path);
+    
+    // ONNX 导出（预留）
+    static bool export_onnx(const network_base& net, const std::string& path);
+    
+    // 模型格式转换
+    static bool convert(const std::string& src_path, const std::string& dst_path,
+                        const std::string& format);
+};
+```
+
+### 5.10.3 model_manager
+
+```cpp
+class model_manager {
+public:
+    // 模型注册与版本控制
+    bool register_model(const std::string& name, const std::string& path);
+    bool load_latest(const std::string& name, network_base& net);
+    std::vector<std::string> list_versions(const std::string& name) const;
+    
+    // 模型比较
+    struct model_diff {
+        std::vector<std::string> added_layers;
+        std::vector<std::string> removed_layers;
+        std::vector<std::string> modified_layers;
+        double weight_change_norm;
+    };
+    model_diff compare(const network_base& a, const network_base& b);
+};
+```
+
+### JSON 格式规范
+
+```json
+{
+    "format_version": "1.0",
+    "model": {
+        "name": "mlp",
+        "metadata": {
+            "framework": "My_lib",
+            "version": "1.0.0",
+            "timestamp": "2026-06-18T10:00:00",
+            "description": "3-layer MLP for XOR"
+        },
+        "architecture": {
+            "input_shape": [3],
+            "output_shape": [2],
+            "layers": [
+                {
+                    "type": "dense",
+                    "fan_in": 3,
+                    "fan_out": 64,
+                    "activation": "RELU"
+                },
+                {
+                    "type": "dense",
+                    "fan_in": 64,
+                    "fan_out": 32,
+                    "activation": "RELU"
+                },
+                {
+                    "type": "dense",
+                    "fan_in": 32,
+                    "fan_out": 2,
+                    "activation": "SIGMOID"
+                }
+            ]
+        },
+        "weights": {
+            "layer_0_weight": [[...]],
+            "layer_0_bias": [...],
+            "layer_1_weight": [[...]],
+            "layer_1_bias": [...],
+            "layer_2_weight": [[...]],
+            "layer_2_bias": [...]
+        }
+    }
+}
+```

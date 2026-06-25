@@ -27,6 +27,8 @@
 #include "control/model/text_display.h"
 #include "control/model/text_editor.h"
 #include "control/model/sidebar.h"
+#include "control/model/markdown_renderer.h"
+#include "control/model/code_renderer.h"
 #include "control/text_input.h"
 #include "core/ui_event.h"
 #include "core/ui_renderer.h"
@@ -65,6 +67,8 @@ namespace control {
         reg.register_factory(i18n_label::get_static_type(), new factory_impl<i18n_label>());
         reg.register_factory(i18n_button::get_static_type(), new factory_impl<i18n_button>());
         reg.register_factory(sidebar::get_static_type(), new factory_impl<sidebar>());
+        reg.register_factory(markdown_renderer::get_static_type(), new factory_impl<markdown_renderer>());
+        reg.register_factory(code_renderer::get_static_type(), new factory_impl<code_renderer>());
     }
 }
 }
@@ -92,6 +96,13 @@ public:
     void set_size(int w, int h) { m_width = w; m_height = h; }
     int width() const { return m_width; }
     int height() const { return m_height; }
+
+    /// 窗口 resize 时触发：更新场景尺寸 + 传播布局给所有 stretch 控件
+    void on_resize(int w, int h) {
+        m_width = w;
+        m_height = h;
+        layout_all_controls();
+    }
 
     // ===== Phase 4 新增：标题栏集成 =====
     void init_titlebar(const window_theme& wtheme, const std::string& title) {
@@ -241,6 +252,22 @@ public:
     // ===== 管理器关联 =====
     scene_manager* get_manager() const { return manager_; }
     void set_manager(scene_manager* manager) { manager_ = manager; }
+
+    /// 窗口 resize 后遍历所有控件，对 stretch!=manual 的控件调用 on_parent_resize
+    void layout_all_controls() {
+        rect available(0, 0, m_width, m_height);
+        for (auto& model : controls_) {
+            if (!model) continue;
+            auto* root = model->get_control();
+            if (!root) continue;
+            root->on_parent_resize(available);
+            // 递归：如果根控件是容器，通知其子控件
+            if (root->get_type() == control_type::container) {
+                auto* ct = static_cast<control::container*>(root);
+                ct->layout_children();
+            }
+        }
+    }
 
     /// P3-4: TAB 焦点导航 — 收集所有可聚焦控件，按树顺序切换焦点
     void navigate_focus(bool backward) {

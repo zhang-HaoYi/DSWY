@@ -1,4 +1,4 @@
-﻿#include "network/socket.hpp"
+#include "network/socket.hpp"
 #include "network/platform.hpp"
 #include <cstring>
 

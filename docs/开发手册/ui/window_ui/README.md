@@ -1,0 +1,183 @@
+# Window UI 模块开发手册
+
+> **版本**: v4.2.0 | **最后更新**: 2026-06-23 | **状态**: 生产就绪
+
+## 概述
+
+Window UI 是一个**无外部GUI框架依赖**的纯C++窗口化UI系统，支持多窗口、多主题、多后端。通过RHI抽象层同时支持SDL2和DirectX 12渲染后端。完全由自定义控件体系和事件驱动架构构成。
+
+**核心特性**:
+- 多窗口支持，每个窗口独立Scene
+- 自定义控件体系，21个内置控件类（含Sidebar侧边栏）
+- **窗口自适应拉伸布局引擎**：5种 stretch_mode（manual/fill/fill_h/fill_v/anchor），resize时自动重排控件
+- 可插拔后端（SDL2 / DX12）
+- 内置Fluent主题 + Material主题 + Catppuccin主题 + Solarized主题
+- variant-based事件系统（type-safe，零union）
+- 字符度量抽象层（`text_metrics`），消除硬编码字符宽度
+- 事件转换器抽象（`event_converter`），解耦平台事件
+- Mock渲染器（`mock_renderer`），支持无窗口控件单元测试
+- P3-4 TAB焦点导航 + P3-5 子控件遍历接口
+
+**典型用途**: IDE、游戏编辑器、数据可视化面板、工具应用等。
+
+## 目录结构
+
+```
+include/UI/Window/
+├── core/                        # 核心抽象层 (11个头文件)
+│   ├── ui_types.h               # 类型定义: color, rect, ui_config, 27 control_types
+│   ├── ui_event.h               # variant-based事件系统: ui_event_data, ui_event
+│   ├── ui_renderer.h            # 渲染器抽象: ui_renderer
+│   ├── ui_context.h             # 上下文抽象: ui_context
+│   ├── ui_device.h              # 设备抽象: ui_device
+│   ├── ui_core.h                # 核心初始化
+│   ├── style.h                  # 样式定义: control_style
+│   ├── font_manager.h           # 字体管理器: 单例
+│   ├── text_metrics.h           # 字符度量抽象层: 消除硬编码宽度
+│   ├── event_converter.h        # 事件转换器接口: 解耦平台事件
+│   └── mock_renderer.h          # Mock渲染器: 无窗口单元测试
+│
+├── control/                     # 控件层 (6个头文件)
+│   ├── base.h                   # 控件基类: control_base
+│   ├── model.h                  # 控件模型: factory_registry, model代理
+│   ├── text_input.h             # 文本输入控件
+│   ├── clipboard.h              # 剪贴板操作
+│   └── file_dialog.h            # 文件对话框
+│
+├── control/model/               # 内置控件 (18个头文件，21个控件类)
+│   ├── button.h                 # 按钮
+│   ├── label.h                  # 标签
+│   ├── text_display.h           # 文本展示（支持自动换行）
+│   ├── text_editor.h            # 文本编辑器（查找替换/自动缩进/括号匹配/多光标/代码片段/小地图）
+│   ├── panel.h                  # 面板（支持折叠 + 子控件管理）+ split_panel 分隔面板
+│   ├── sidebar.h                # 现代侧边栏（多级嵌套导航/搜索/拖拽/折叠为图标）
+│   ├── context_menu.h           # 上下文菜单
+│   ├── popup.h                  # 弹出窗口
+│   ├── toolbar.h                # 工具栏 + status_bar 状态栏
+│   ├── checkbox.h               # 复选框
+│   ├── slider.h                 # 滑动条
+│   ├── progress_bar.h           # 进度条
+│   ├── dropdown.h               # 下拉菜单
+│   ├── image.h                  # 图片
+│   ├── scroll_list.h            # 滚动列表
+│   ├── container.h              # 容器
+│   ├── layout.h                 # 布局管理器
+│   └── i18n_label.h             # 国际化标签 + i18n_button 国际化按钮
+│
+├── adapter/                     # 窗口适配器层 (3个头文件)
+│   ├── ui_window_adapter.h      # 适配器接口
+│   ├── sdl2_window_adapter.h    # SDL2适配器
+│   └── dx12_window_adapter.h    # DX12适配器
+│
+├── backend/                     # 后端层
+│   ├── backend_registry.h       # 后端注册中心
+│   ├── sdl2/                    # SDL2后端 (8个头文件)
+│   └── rhi/                     # RHI后端 (5个头文件)
+│
+├── utils/                       # 工具类 (3个头文件)
+│   ├── color.h                  # 颜色工具
+│   ├── geometry.h               # 几何工具
+│   └── event_converter.h        # 工具级事件转换器
+│
+├── theme.h                      # 主题系统
+├── scene.h                      # 场景管理
+├── window_manager.h             # 窗口管理器
+├── window_context.h             # 窗口上下文
+├── window_titlebar.h            # 自定义标题栏
+└── window_id.h                  # 窗口ID定义
+```
+
+**文件总计**: 62个头文件 | **控件类数**: 21个 | **control_type枚举**: 26个
+
+## 构建配置
+
+```cmake
+# 主库（不含渲染后端）
+add_library(mylib_ui STATIC)
+target_link_libraries(mylib_ui PUBLIC mylib_thread nlohmann_json SDL2)
+
+# RHI渲染后端（可选）
+option(MYLIB_ENABLE_RHI "Enable RHI rendering backend" OFF)
+if(MYLIB_ENABLE_RHI)
+    add_library(mylib_ui_rhi STATIC)
+    target_link_libraries(mylib_ui_rhi PUBLIC mylib_rhi mylib_ui)
+endif()
+```
+
+## 内置主题
+
+| 主题 | 配色风格 | 适用场景 |
+|------|----------|----------|
+| **Fluent** | Windows 11 Fluent Design | 桌面应用 |
+| **Material** | Google Material Design | 跨平台应用 |
+| **Catppuccin** | Catppuccin Mocha | 开发工具 |
+| **Solarized** | Solarized Dark/Light | 终端工具 |
+
+```cpp
+theme_manager::get().toggle_light_dark();   // 切换明暗主题
+theme_manager::get().set_active("Fluent");  // 切换到指定主题
+```
+
+## 快速开始
+
+```cpp
+#include <UI/Window/scene.h>
+#include <UI/Window/window_manager.h>
+#include <UI/Window/control/base.h>
+#include <UI/Window/control/model/button.h>
+#include <UI/Window/control/model/panel.h>
+
+// 创建窗口
+auto* wm = window_manager::instance();
+auto ctx = wm->create_window("My App", 1280, 720);
+
+// 获取scene并添加控件
+auto& scene = ctx->scene();
+auto btn = model::create<button>();
+btn->set_text("Click Me");
+btn->on_click([](){ /* ... */ });
+scene.add_control_model(btn);
+
+auto pnl = model::create<panel>();
+pnl->set_text("Settings");
+pnl->set_collapsible(true);
+pnl->add_child(model::create<label>());
+scene.add_control_model(pnl);
+
+// 主循环
+while (running) {
+    wm->process_events();
+    wm->update(dt);
+    wm->render_all();
+}
+```
+
+## 测试
+
+```bash
+# 运行Window UI单元测试（含Mock渲染器测试，无需窗口）
+./test_window_ui
+
+# 运行主题一致性测试
+./test_theme
+
+# 运行控件可视化测试（需要窗口）
+./test_theme_window
+```
+
+**测试覆盖**:
+- `test_window_ui` (Mock渲染器无窗口测试): 91/91 通过（含11项布局拉伸引擎测试）
+- `test_theme` (主题API一致性测试): 40/40 通过（含14项控件API一致性校验）
+- `test_theme_window` (控件可视化渲染测试): 多场景
+
+## 版本历史
+
+| 版本 | 日期 | 主要变更 |
+|------|------|----------|
+| **v4.2.0** | 2026-06-23 | **窗口自适应拉伸布局引擎**: stretch_mode枚举(maunual/fill/fill_h/fill_v/anchor), control_base::on_parent_resize虚方法, container::layout_children递归传播, scene::on_resize触发布局, window_context resize事件拦截, panel子控件布局通知, split_panel比例模式(比例保持+向后兼容), 11项A10测试 |
+| **v4.1.0** | 2026-06-18 | **文档全量同步**: 控件API文档匹配实际代码, 主题调色板更新为MD3体系, 修正控件映射表(radio_button移除, status_bar/i18n_button合并说明), text_editor API全量重写, 全篇交叉引用一致性修复 |
+| **v4.0** | 2026-06-17 | **架构升级**: text_metrics字符度量抽象层, event_converter事件转换器, mock_renderer无窗口测试, P3-4焦点导航, P3-5子控件遍历, P3-1 text_editor 6项功能, sidebar侧边栏控件, panel折叠+子控件管理 |
+| **v3.4** | 2026-06-16 | P0-P3审查修复: Phase B崩溃/clipboard安全/SDL_TEXTINPUT路由/Unicode/渲染顺序/静态析构/边框重建 |
+| **v3.0** | 2026-06-15 | 统一架构: ui_control→control_base, 主题系统, 后端注册, model/control_base重构 |
+| **v2.0** | 2026-06-14 | 重写: 消除SDL耦合, 自定义控件体系, 事件驱动架构 |
+| **v1.0** | 2026-06-13 | 初始版本: 基于SDL2_ttf的简单UI |

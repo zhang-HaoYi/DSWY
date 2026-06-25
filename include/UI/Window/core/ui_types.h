@@ -76,6 +76,15 @@ namespace ui {
         center      // 居中显示（不缩放）
     };
 
+    // 布局拉伸模式 — 窗口 resize 时控件如何响应可用空间变化
+    enum class stretch_mode : uint8_t {
+        manual,     // 手动定位（默认，resize 时不变）
+        fill,       // 填满可用区域（宽高均拉伸）
+        fill_h,     // 仅水平填充（宽度拉伸，高度不变）
+        fill_v,     // 仅垂直填充（高度拉伸，宽度不变）
+        anchor      // 锚点定位（保持相对偏移，不改变尺寸）
+    };
+
     // 控件类型
     enum class control_type {
         none,
@@ -103,6 +112,8 @@ namespace ui {
         i18n_label,      // 国际化标签
         i18n_button,     // 国际化按钮
         sidebar,         // 侧边栏（多级嵌套导航）
+        markdown_renderer,   // Markdown 渲染控件
+        code_renderer,       // 代码语法高亮控件
         custom
     };
 

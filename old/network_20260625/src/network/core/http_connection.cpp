@@ -1,0 +1,321 @@
+/**
+ * @file http_connection.cpp
+ * @brief HTTP 连接管理实现
+ */
+
+#include "network/core/http_connection.hpp"
+#include "network/core/http_exception.hpp"
+#include "message/print.hpp"
+
+namespace network::http {
+
+// ========== http_connection ==========
+
+http_connection::http_connection(const http_connection_config& config)
+    : config_(config) {}
+
+http_connection::~http_connection() {
+    close();
+}
+
+http_connection::http_connection(http_connection&& other) noexcept
+    : config_(other.config_)
+    , client_(std::move(other.client_)) {}
+
+http_connection& http_connection::operator=(http_connection&& other) noexcept {
+    if (this != &other) {
+        close();
+        config_ = other.config_;
+        client_ = std::move(other.client_);
+    }
+    return *this;
+}
+
+bool http_connection::connect() {
+    client_ = std::make_unique<network::tcp_client>();
+
+    socket_config sock_config;
+    sock_config.timeout_ms = config_.connect_timeout_ms;
+    sock_config.keep_alive = config_.keep_alive;
+
+    auto result = client_->connect(config_.host, config_.port);
+    if (!result.success) {
+        print(MES::_err, "<HTTP_Conn> Connection failed: " + result.error_message);
+        client_.reset();
+        return false;
+    }
+
+    print(MES::_log, "<HTTP_Conn> Connected to " + config_.host + ":" + std::to_string(config_.port));
+    return true;
+}
+
+void http_connection::close() {
+    if (client_) {
+        client_->disconnect();
+        client_.reset();
+    }
+}
+
+response http_connection::send(const request& req) {
+    if (!client_ || !client_->is_connected()) {
+        if (!connect()) {
+            throw http_connection_failed(config_.host, config_.port, "Cannot establish connection");
+        }
+    }
+
+    send_request_head(req);
+
+    // 发送请求体
+    if (req.body_type_ == body_type::text && !req.body.empty()) {
+        auto send_result = client_->send_data(
+            reinterpret_cast<const uint8_t*>(req.body.data()), req.body.size());
+        if (!send_result.success) {
+            throw http_exception("Failed to send request body: " + send_result.error_message);
+        }
+    } else if (req.body_type_ == body_type::binary && !req.body_binary.empty()) {
+        auto send_result = client_->send_data(req.body_binary.data(), req.body_binary.size());
+        if (!send_result.success) {
+            throw http_exception("Failed to send request body: " + send_result.error_message);
+        }
+    }
+
+    // 接收响应
+    std::string raw_response;
+    uint8_t buffer[4096];
+    size_t bytes_received = 0;
+
+    auto recv_result = client_->receive_data(buffer, sizeof(buffer), bytes_received);
+    if (!recv_result.success || bytes_received == 0) {
+        throw http_exception("Failed to receive response");
+    }
+
+    raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
+
+    // 检查是否收到完整头部
+    while (raw_response.find("\r\n\r\n") == std::string::npos) {
+        recv_result = client_->receive_data(buffer, sizeof(buffer), bytes_received);
+        if (!recv_result.success || bytes_received == 0) break;
+        raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
+    }
+
+    // 解析响应
+    auto resp = http_parser::parse_response(raw_response);
+
+    // 读取剩余的 body
+    auto cl = resp.content_length();
+    if (cl > 0) {
+        size_t body_so_far = resp.body.size();
+        if (body_so_far < static_cast<size_t>(cl)) {
+            size_t remaining = static_cast<size_t>(cl) - body_so_far;
+            while (remaining > 0) {
+                recv_result = client_->receive_data(buffer, sizeof(buffer), bytes_received);
+                if (!recv_result.success || bytes_received == 0) break;
+                size_t to_append = std::min(bytes_received, remaining);
+                resp.body.append(reinterpret_cast<char*>(buffer), to_append);
+                resp.body_binary.insert(resp.body_binary.end(), buffer, buffer + to_append);
+                remaining -= to_append;
+            }
+        }
+    } else if (resp.is_chunked()) {
+        // 简单的 chunked 处理（已包含在 raw_response 中的部分）
+        // 完整的 chunked 处理需要更多逻辑
+    }
+
+    return resp;
+}
+
+response http_connection::send_head(const request& req) {
+    request head_req = req;
+    head_req.set_method(method::head);
+    return send(head_req);
+}
+
+response http_connection::send_raw(const std::string& raw_data) {
+    if (!client_ || !client_->is_connected()) {
+        if (!connect()) {
+            throw http_connection_failed(config_.host, config_.port, "Cannot establish connection");
+        }
+    }
+
+    auto send_result = client_->send_data(
+        reinterpret_cast<const uint8_t*>(raw_data.data()), raw_data.size());
+    if (!send_result.success) {
+        throw http_exception("Failed to send raw data: " + send_result.error_message);
+    }
+
+    std::string raw_response;
+    uint8_t buffer[4096];
+    size_t bytes_received = 0;
+
+    auto recv_result = client_->receive_data(buffer, sizeof(buffer), bytes_received);
+    if (!recv_result.success || bytes_received == 0) {
+        throw http_exception("Failed to receive response");
+    }
+
+    raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
+
+    while (raw_response.find("\r\n\r\n") == std::string::npos) {
+        recv_result = client_->receive_data(buffer, sizeof(buffer), bytes_received);
+        if (!recv_result.success || bytes_received == 0) break;
+        raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
+    }
+
+    return http_parser::parse_response(raw_response);
+}
+
+bool http_connection::is_connected() const {
+    return client_ && client_->is_connected();
+}
+
+const http_connection_config& http_connection::config() const {
+    return config_;
+}
+
+void http_connection::send_body_chunk(const uint8_t* data, size_t length) {
+    if (!client_ || !client_->is_connected()) {
+        throw http_exception("Not connected");
+    }
+    auto send_result = client_->send_data(data, length);
+    if (!send_result.success) {
+        throw http_exception("Failed to send body chunk: " + send_result.error_message);
+    }
+}
+
+network::tcp_client& http_connection::raw_client() {
+    return *client_;
+}
+
+void http_connection::send_request_head(const request& req) {
+    std::string raw = req.serialize_head();
+    auto send_result = client_->send_data(
+        reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+    if (!send_result.success) {
+        throw http_exception("Failed to send request head: " + send_result.error_message);
+    }
+}
+
+// ========== http_connection_pool ==========
+
+http_connection_pool::http_connection_pool(const http_connection_config& config, size_t max_size)
+    : config_(config), max_size_(max_size) {}
+
+http_connection_pool::~http_connection_pool() {
+    shutdown();
+}
+
+std::shared_ptr<http_connection> http_connection_pool::acquire() {
+    std::unique_lock<std::mutex> lock(mutex_);
+
+    if (is_shutdown_) {
+        throw http_exception("Connection pool is shut down");
+    }
+
+    // 尝试从空闲池获取
+    if (!pool_.empty()) {
+        auto conn = pool_.back();
+        pool_.pop_back();
+        in_use_.push_back(conn);
+        return conn;
+    }
+
+    // 创建新连接
+    if (in_use_.size() < max_size_) {
+        auto conn = std::make_shared<http_connection>(config_);
+        if (conn->connect()) {
+            in_use_.push_back(conn);
+            return conn;
+        }
+        throw http_connection_failed(config_.host, config_.port, "Pool connection failed");
+    }
+
+    // 等待可用连接
+    cv_.wait(lock, [this] {
+        return !pool_.empty() || is_shutdown_;
+    });
+
+    if (is_shutdown_ || pool_.empty()) {
+        throw http_exception("Connection pool shut down while waiting");
+    }
+
+    auto conn = pool_.back();
+    pool_.pop_back();
+    in_use_.push_back(conn);
+    return conn;
+}
+
+std::shared_ptr<http_connection> http_connection_pool::try_acquire() {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (is_shutdown_) return nullptr;
+
+    if (!pool_.empty()) {
+        auto conn = pool_.back();
+        pool_.pop_back();
+        in_use_.push_back(conn);
+        return conn;
+    }
+
+    if (in_use_.size() < max_size_) {
+        auto conn = std::make_shared<http_connection>(config_);
+        if (conn->connect()) {
+            in_use_.push_back(conn);
+            return conn;
+        }
+    }
+
+    return nullptr;
+}
+
+void http_connection_pool::release(std::shared_ptr<http_connection> conn) {
+    if (!conn) return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    // 从 in_use 中移除
+    auto it = std::find(in_use_.begin(), in_use_.end(), conn);
+    if (it != in_use_.end()) {
+        in_use_.erase(it);
+    }
+
+    if (is_shutdown_) {
+        conn->close();
+        return;
+    }
+
+    // 检查连接是否仍然有效
+    if (conn->is_connected()) {
+        pool_.push_back(conn);
+    }
+    cv_.notify_one();
+}
+
+void http_connection_pool::shutdown() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        is_shutdown_ = true;
+    }
+
+    cv_.notify_all();
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& conn : pool_) {
+        conn->close();
+    }
+    for (auto& conn : in_use_) {
+        conn->close();
+    }
+    pool_.clear();
+    in_use_.clear();
+}
+
+http_connection_pool::pool_status http_connection_pool::status() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {
+        pool_.size(),
+        max_size_,
+        in_use_.size(),
+        is_shutdown_.load()
+    };
+}
+
+}

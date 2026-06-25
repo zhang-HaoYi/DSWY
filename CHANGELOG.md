@@ -7,6 +7,24 @@
 
 ---
 
+## [2026-06-25] - 日志并发写入修复
+
+### 修复
+- **日志文件写入**: 消除高并发场景下日志行粘连问题。旧实现中 `write_log_to_file` 对每条
+  日志执行多次 `<<` 操作（5 次独立的系统级 write），且每日志打开/关闭一次文件句柄，导致
+  多条日志拼接在同一行。改为构建完整字符串后**单次 `file.write()` 写入**，保持原子性。
+- **持久文件句柄**: 引入 per-type 持久 `ofstream` 句柄（`err/inf/war/log` 各持一个打开
+  句柄），避免多次打开/关闭同一文件的句柄竞争。日期变更时自动关闭过期句柄。
+- **二进制模式**: 改为 `std::ios::binary` + 手动 `\r\n` 行尾，消除 CRT 文本模式 `\n→\r\n`
+  翻译带来的不确定性。
+- **归档操作加锁**: `archive_log_by_type`、`check_and_archive_by_size`、`clean_old_archives`
+  三个归档函数加上 `file_mutex_` 保护，防止归档时与文件写入发生竟态。
+- **`write_internal_log` 加锁**: 使用专用 `internal_log_mutex_` 保护内部日志
+  （`log_manager.txt`），消除与文件写入的递归死锁风险（`get_or_create_file` 在文件打开
+  失败时调用 `write_internal_log`）。
+- **控制台单次写入**: `print()` 和 `print_at()` 的 `std::cout` 输出改为单次
+  `std::cout.write()` + `flush()`，避免流操作交叠。
+
 ## [2026-06-25] - Network 字节序修复与全量测试
 
 ### 修复

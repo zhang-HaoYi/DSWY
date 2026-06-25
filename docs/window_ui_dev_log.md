@@ -179,7 +179,7 @@ window_manager (全局单例)
 
 ---
 
-## 六、窗口自适应拉伸布局引擎（设计阶段 🟡）
+## 六、窗口自适应拉伸布局引擎（已完成 🟢）
 
 **来源**: `ui_window_layout_stretch.md`
 
@@ -267,4 +267,15 @@ html_scene_loader
 ```
 
 ### 实施状态
-方案设计完成，待实施。
+方案设计 + 实现全部完成 ✅
+
+### 实施步骤（9步）— 已全部完成 ✅
+1. ✅ 基础类型 `stretch_mode` + control_base 扩展
+2. ✅ scene 事件修复（`on_resize` + `layout_all_controls`）
+3. ✅ window_context + window_manager 路由（`drain_events` 拦截 `window_resize`）
+4. ✅ container 布局传播（`get_content_rect` + `layout_children`）
+5. ✅ panel 适配（`on_parent_resize` 覆写）
+6. ✅ split_panel 比例化改造（`split_ratio_` + 向后兼容）
+7. ✅ sidebar/scroll_list/toolbar 适配（基类默认实现足够）
+8. ✅ 单元测试 (A10 组 — 11 项)
+9. ✅ 集成编译验证（mylib_ui_core + mylib_ui_rhi + test_window_ui）

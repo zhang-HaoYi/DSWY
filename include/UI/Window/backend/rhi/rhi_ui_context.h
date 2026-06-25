@@ -146,17 +146,7 @@ namespace ui {
          * @note 若接入外部窗口，实际的缓冲区交换 (SwapBuffers) 由外部管理，
          *       本方法仅负责提交渲染命令，不执行 swap 操作。
          */
-        void present() override {
-            auto* dev = rhi::get_active_device();
-            if (dev) {
-                // 通过 RHI command_buffer 统一提交流程
-                auto cmd = dev->create_command_pool()->create_command_buffer();
-                cmd->submit_and_wait();
-            } else {
-                // 降级到传统 OpenGL 提交
-                glFlush();
-            }
-        }
+        void present() override;
 
         ui_device* get_device() override { return m_device.get(); }
         ui_renderer* get_renderer() override { return m_renderer.get(); }

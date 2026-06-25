@@ -12,7 +12,7 @@
 
 #include <string>
 #include <functional>
-#include "config.hpp"
+#include "../config.hpp"
 
 namespace comm {
 

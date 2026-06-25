@@ -103,6 +103,17 @@ public:
         on_collapse_changed_ = std::move(callback);
     }
 
+    /// 面板 resize 后，将内容区变化传播给子控件
+    void on_parent_resize(const rect& available) override {
+        control_base::on_parent_resize(available);
+        // 面板自身被 resize 后，通知子控件使用新的内容区
+        rect content = get_content_rect();
+        for (auto* child : children_) {
+            if (!child) continue;
+            child->on_parent_resize(content);
+        }
+    }
+
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
@@ -187,34 +198,25 @@ public:
 
     bool handle_event(ui_event& e) override {
         if (!enabled_ || !visible_) return false;
-        auto* m = e.mouse();
-        if (!m) return false;
 
+        // 只处理标题栏点击（折叠/展开）
         if (e.type == ui_event_type::mouse_button_down) {
+            auto* m = e.mouse();
+            if (!m) return false;
+
             // 折叠指示器/标题栏点击 → 切换折叠
             if (collapsible_ && show_header_) {
                 rect header_rect(bounds_.x, bounds_.y, bounds_.width, header_height_);
                 if (header_rect.contains(m->x, m->y)) {
                     toggle_collapsed();
-                    return true;
+                    return true;  // 标题栏点击阻止事件传递
                 }
             }
         }
 
-        // 折叠状态不转发事件给子控件
-        if (collapsed_) {
-            return bounds_.contains(m->x, m->y);
-        }
-
-        // 展开状态：逆序分发给子控件（与 container 模式一致）
-        for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
-            if (*it && (*it)->hit_test(m->x, m->y)) {
-                (*it)->handle_event(e);
-                return true;
-            }
-        }
-
-        return bounds_.contains(m->x, m->y);
+        // 其他事件不阻止，让 scene 继续传递到其他控件
+        // 注意：panel 作为容器，其子控件应该通过 scene 的控件列表管理
+        return false;
     }
 
     void set_font(ui_font* font) {
@@ -273,27 +275,41 @@ public:
     }
 
     void set_orientation(orientation o) { orientation_ = o; }
-    void set_split_position(int pos) { split_position_ = pos; }
-    int get_split_position() const { return split_position_; }
+    void set_split_position(int pos) { 
+        split_position_ = pos; 
+        split_ratio_ = 0.0f;  // 手动设置时清除比例
+    }
+    int get_split_position() const { 
+        if (split_ratio_ > 0.0f) {
+            // 比例模式：根据当前尺寸计算
+            return static_cast<int>(bounds_.width * split_ratio_);
+        }
+        return split_position_; 
+    }
+
+    void set_split_ratio(float ratio) { split_ratio_ = std::clamp(ratio, 0.05f, 0.95f); }
+    float get_split_ratio() const { return split_ratio_; }
 
     void set_first_panel_size(int size) { first_panel_size_ = size; }
     void set_second_panel_size(int size) { second_panel_size_ = size; }
 
     rect get_first_panel_rect() const {
+        int pos = get_split_position();
         if (orientation_ == orientation::horizontal) {
-            return rect(bounds_.x, bounds_.y, split_position_ - splitter_width_ / 2, bounds_.height);
+            return rect(bounds_.x, bounds_.y, pos - splitter_width_ / 2, bounds_.height);
         } else {
-            return rect(bounds_.x, bounds_.y, bounds_.width, split_position_ - splitter_width_ / 2);
+            return rect(bounds_.x, bounds_.y, bounds_.width, pos - splitter_width_ / 2);
         }
     }
 
     rect get_second_panel_rect() const {
+        int pos = get_split_position();
         if (orientation_ == orientation::horizontal) {
-            return rect(bounds_.x + split_position_ + splitter_width_ / 2, bounds_.y,
-                       bounds_.width - split_position_ - splitter_width_ / 2, bounds_.height);
+            return rect(bounds_.x + pos + splitter_width_ / 2, bounds_.y,
+                       bounds_.width - pos - splitter_width_ / 2, bounds_.height);
         } else {
-            return rect(bounds_.x, bounds_.y + split_position_ + splitter_width_ / 2,
-                       bounds_.width, bounds_.height - split_position_ - splitter_width_ / 2);
+            return rect(bounds_.x, bounds_.y + pos + splitter_width_ / 2,
+                       bounds_.width, bounds_.height - pos - splitter_width_ / 2);
         }
     }
 
@@ -346,9 +362,19 @@ public:
         return bounds_.contains(m->x, m->y);
     }
 
+    /// 比例模式下 resize 时自动重算 split_position
+    void on_parent_resize(const rect& available) override {
+        control_base::on_parent_resize(available);
+        if (split_ratio_ > 0.0f) {
+            // 比例保持：split_position 由 get_split_position() 动态计算
+            // 无需显式更新，get_first/second_panel_rect 已使用 get_split_position()
+        }
+    }
+
 private:
     orientation orientation_ = orientation::horizontal;
     int split_position_ = 200;
+    float split_ratio_ = 0.0f;  // >0 时使用比例模式（resize 时自动重算）
     int splitter_width_ = 6;
     int min_split_ = 50;
     int max_split_ = 350;

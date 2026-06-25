@@ -123,12 +123,20 @@ std::string path_manager::get_version() const {
 
     // 使用 ffmpeg -version 获取
     std::string cmd = "\"" + ffmpeg_path_ + "\" -version";
+#ifdef _WIN32
+    FILE* pipe = _popen(cmd.c_str(), "r");
+#else
     FILE* pipe = popen(cmd.c_str(), "r");
+#endif
     if (pipe) {
         if (fgets(buffer.data(), buffer.size(), pipe) != nullptr) {
             result = buffer.data();
         }
+#ifdef _WIN32
+        _pclose(pipe);
+#else
         pclose(pipe);
+#endif
     }
 
     if (!result.empty()) {

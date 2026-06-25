@@ -53,7 +53,11 @@ std::string probe::execute_ffprobe(const std::string& ffprobe_path,
     std::string result;
     std::array<char, 8192> buffer;
 
+#ifdef _WIN32
+    FILE* pipe = _popen(cmd.c_str(), "r");
+#else
     FILE* pipe = popen(cmd.c_str(), "r");
+#endif
     if (!pipe) {
         comm::detail::throw_error("无法启动 ffprobe 进程");
     }
@@ -62,7 +66,11 @@ std::string probe::execute_ffprobe(const std::string& ffprobe_path,
         result += buffer.data();
     }
 
+#ifdef _WIN32
+    int exit_code = _pclose(pipe);
+#else
     int exit_code = pclose(pipe);
+#endif
     if (exit_code != 0) {
         comm::detail::throw_error("ffprobe 执行失败，退出码: " + std::to_string(exit_code) +
                            "\n输出: " + result);

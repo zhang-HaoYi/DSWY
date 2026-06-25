@@ -13,13 +13,13 @@
     ↓
 核心抽象: ui_renderer / ui_context / ui_event / ui_types
     ↓
-控件体系: control_base → 14 种内置控件
+控件体系: control_base → 16 种内置控件
     ↓
 主题系统: theme_manager + theme_palette (Fluent / Material)
 ```
 
 - **后端着色器无关**: 通过纯虚接口 `ui_renderer` 解耦绘制与后端
-- **14 种控件**: button / label / text_input / text_display / text_editor / panel / split_panel / popup / toolbar / status_bar / scroll_list / context_menu / i18n_label / layout
+- **16 种控件**: button / label / text_input / text_display / text_editor / panel / split_panel / popup / toolbar / status_bar / scroll_list / context_menu / i18n_label / layout / markdown_renderer / code_renderer / sidebar
 - **双主题**: Fluent Design + Material Design 开箱即用，运行时切换
 - **v3.0 API 一致性**: 所有控件统一继承 `control_base`，`color` 体系全局统一，6 处硬编码 RGB 已消除
 - **三种后端**: SDL2（全功能）/ DirectX 12 / OpenGL
@@ -41,7 +41,7 @@
 | `theme.h` | 主题管理器 + 调色板（Fluent/Material） |
 | `scene.h` | 场景管理 + 控件注册 |
 
-14 个控件的完整列表与用法见 [Window/README.md](./Window/README.md)。
+16 个控件的完整列表与用法见 [Window/README.md](./Window/README.md)。
 
 ### Terminal/
 **终端 UI 系统** — 纯头文件终端界面库。

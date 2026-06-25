@@ -42,6 +42,9 @@ public:
     // ===== 渲染（核心改动：接受渲染器参数） =====
     virtual void render(ui_renderer* renderer) = 0;
 
+    // ===== 更新（用于动画、闪烁等时间相关逻辑） =====
+    virtual void update(float delta_time) {}
+
     // ===== 事件处理（使用 UI 事件系统） =====
     virtual bool handle_event(ui_event& e) { 
         if (!enabled_ || !visible_) return false;
@@ -108,6 +111,45 @@ public:
         border_color_ = border;
     }
 
+    // ===== 布局拉伸（窗口 resize 时由父容器调用）=====
+    virtual void set_stretch_mode(stretch_mode mode) { stretch_mode_ = mode; }
+    virtual stretch_mode get_stretch_mode() const { return stretch_mode_; }
+
+    /// 父容器通知子控件可用空间已变化
+    /// 默认实现：根据 stretch_mode 自动调整 bounds
+    virtual void on_parent_resize(const rect& available) {
+        switch (stretch_mode_) {
+            case stretch_mode::fill:
+                bounds_.x = available.x;
+                bounds_.y = available.y;
+                bounds_.width = available.width;
+                bounds_.height = available.height;
+                break;
+            case stretch_mode::fill_h:
+                bounds_.x = available.x;
+                bounds_.width = available.width;
+                break;
+            case stretch_mode::fill_v:
+                bounds_.y = available.y;
+                bounds_.height = available.height;
+                break;
+            case stretch_mode::anchor: {
+                // 锚点模式：保持左上角相对偏移
+                int rel_x = anchor_x_ - available.x;
+                int rel_y = anchor_y_ - available.y;
+                bounds_.x = available.x + rel_x;
+                bounds_.y = available.y + rel_y;
+                break;
+            }
+            case stretch_mode::manual:
+            default:
+                break;
+        }
+    }
+
+    /// 锚点定位：记录参考原点（在 stretch_mode=anchor 时使用）
+    void set_anchor(int x, int y) { anchor_x_ = x; anchor_y_ = y; }
+
     // ===== 字体管理（基类空实现，子类可重写）=====
     virtual void set_font(ui_font* /*font*/) {}
     virtual ui_font* get_font() const { return nullptr; }
@@ -167,6 +209,11 @@ protected:
     color text_color_ = color::white();
     color border_color_ = color::transparent();
     int border_width_ = 0;
+
+    // 布局拉伸
+    stretch_mode stretch_mode_ = stretch_mode::manual;
+    int anchor_x_ = 0;  // 锚点参考原点 X（anchor 模式时使用）
+    int anchor_y_ = 0;  // 锚点参考原点 Y（anchor 模式时使用）
 };
 
 } // namespace control

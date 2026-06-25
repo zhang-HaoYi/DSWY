@@ -71,8 +71,28 @@ FFmpegWrapper::FFmpegWrapper(const std::string& ffmpeg_path)
 
 FFmpegWrapper::~FFmpegWrapper() = default;
 
-FFmpegWrapper::FFmpegWrapper(FFmpegWrapper&&) noexcept = default;
-FFmpegWrapper& FFmpegWrapper::operator=(FFmpegWrapper&&) noexcept = default;
+FFmpegWrapper::FFmpegWrapper(FFmpegWrapper&& other) noexcept
+    : paths_(std::move(other.paths_))
+    , encoder_(std::move(other.encoder_))
+    , probe_(std::move(other.probe_))
+    , cancel_flag_(other.cancel_flag_.load())
+    , progress_callback_(std::move(other.progress_callback_))
+    , output_callback_(std::move(other.output_callback_))
+    , error_callback_(std::move(other.error_callback_)) {
+}
+
+FFmpegWrapper& FFmpegWrapper::operator=(FFmpegWrapper&& other) noexcept {
+    if (this != &other) {
+        paths_ = std::move(other.paths_);
+        encoder_ = std::move(other.encoder_);
+        probe_ = std::move(other.probe_);
+        cancel_flag_ = other.cancel_flag_.load();
+        progress_callback_ = std::move(other.progress_callback_);
+        output_callback_ = std::move(other.output_callback_);
+        error_callback_ = std::move(other.error_callback_);
+    }
+    return *this;
+}
 
 // ==================== 路径管理 ====================
 
@@ -149,7 +169,7 @@ TaskResult FFmpegWrapper::convert_video(
     if (detail::path_manager::has_problematic_chars(input)) {
         temp_dir = std::filesystem::temp_directory_path().string();
         std::string temp_input = (std::filesystem::path(temp_dir) /
-            "ffmpeg_temp_input" + std::filesystem::path(input).extension().string()).string();
+            ("ffmpeg_temp_input" + std::filesystem::path(input).extension().string())).string();
         try {
             std::filesystem::copy(input, temp_input,
                 std::filesystem::copy_options::overwrite_existing);
@@ -164,7 +184,7 @@ TaskResult FFmpegWrapper::convert_video(
     if (detail::path_manager::has_problematic_chars(output)) {
         if (!temp_dir.empty()) {
             actual_output = (std::filesystem::path(temp_dir) /
-                "ffmpeg_temp_output" + std::filesystem::path(output).extension().string()).string();
+                ("ffmpeg_temp_output" + std::filesystem::path(output).extension().string())).string();
             needs_cleanup = true;
         }
     }

@@ -35,3 +35,6 @@ namespace ui {
 #include "control/model/image.h"
 #include "control/model/dropdown.h"
 #include "control/model/container.h"
+#include "control/model/sidebar.h"
+#include "control/model/markdown_renderer.h"
+#include "control/model/code_renderer.h"

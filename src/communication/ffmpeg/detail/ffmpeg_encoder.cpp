@@ -4,6 +4,7 @@
  */
 
 #include "communication/ffmpeg/detail/ffmpeg_encoder.hpp"
+#include "communication/ffmpeg/detail/ffmpeg_path_manager.hpp"
 #include "communication/ffmpeg/detail/ffmpeg_probe.hpp"
 #include "communication/shared_detail.hpp"
 #include "message/print.hpp"

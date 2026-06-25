@@ -1,0 +1,220 @@
+/**
+ * @file http_server.hpp
+ * @brief HTTP 服务器类
+ *
+ * 提供轻量级 HTTP 服务器功能：
+ * - 绑定地址和端口，启动/停止服务
+ * - 路径路由（精确匹配、前缀匹配）
+ * - 请求处理器注册
+ * - 错误处理（404、500）
+ * - 优雅关闭
+ */
+
+#pragma once
+
+#include "network/core/http_request.hpp"
+#include "network/core/http_response.hpp"
+#include "network/core/http_parser.hpp"
+#include "network/tcp_server.hpp"
+#include <string>
+#include <vector>
+#include <map>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <atomic>
+#include <regex>
+#include "config.hpp"
+
+namespace network::api {
+
+/**
+ * @brief HTTP 请求处理器类型
+ * @param req 原始 HTTP 请求
+ * @return HTTP 响应
+ */
+using http_handler_fn = std::function<network::http::response(const network::http::request& req)>;
+
+/**
+ * @brief 错误处理器类型
+ * @param req 原始 HTTP 请求
+ * @param status_code 错误状态码
+ * @param message 错误消息
+ * @return HTTP 响应
+ */
+using error_handler_fn = std::function<network::http::response(const network::http::request& req,
+                                                               int status_code,
+                                                               const std::string& message)>;
+
+/**
+ * @brief 路由匹配类型
+ */
+enum class route_match_type : uint8_t {
+    exact,      ///< 精确匹配
+    prefix,     ///< 前缀匹配
+    regex       ///< 正则匹配
+};
+
+/**
+ * @brief 路由条目
+ */
+struct route_entry {
+    std::string pattern;                    ///< 匹配模式
+    route_match_type match_type;            ///< 匹配类型
+    network::http::method method;           ///< HTTP 方法（get 表示任意方法）
+    http_handler_fn handler;                ///< 处理器
+};
+
+/**
+ * @brief HTTP 服务器配置
+ */
+struct MYLIB_API http_server_config {
+    std::string host = "0.0.0.0";   ///< 绑定地址
+    uint16_t port = 8080;           ///< 监听端口
+    int backlog = 128;              ///< 等待队列长度
+    uint32_t max_request_size = 10 * 1024 * 1024;  ///< 最大请求体大小（10MB）
+    std::string server_name = "MyLib-HTTP/1.0";    ///< Server 名称
+};
+
+/**
+ * @brief HTTP 服务器
+ */
+class MYLIB_API http_server {
+public:
+    /**
+     * @brief 构造函数
+     * @param config 服务器配置
+     */
+    explicit http_server(const http_server_config& config = {});
+
+    ~http_server();
+
+    http_server(const http_server&) = delete;
+    http_server& operator=(const http_server&) = delete;
+    http_server(http_server&&) = delete;
+    http_server& operator=(http_server&&) = delete;
+
+    // ==================== 路由注册 ====================
+
+    /**
+     * @brief 注册 GET 路由
+     * @param path 路径模式
+     * @param handler 处理器
+     * @param match_type 匹配类型
+     */
+    void get(const std::string& path, http_handler_fn handler,
+             route_match_type match_type = route_match_type::exact);
+
+    /**
+     * @brief 注册 POST 路由
+     */
+    void post(const std::string& path, http_handler_fn handler,
+              route_match_type match_type = route_match_type::exact);
+
+    /**
+     * @brief 注册 PUT 路由
+     */
+    void put(const std::string& path, http_handler_fn handler,
+             route_match_type match_type = route_match_type::exact);
+
+    /**
+     * @brief 注册 DELETE 路由
+     */
+    void del(const std::string& path, http_handler_fn handler,
+             route_match_type match_type = route_match_type::exact);
+
+    /**
+     * @brief 注册任意方法路由
+     */
+    void route(const std::string& path, network::http::method method,
+               http_handler_fn handler,
+               route_match_type match_type = route_match_type::exact);
+
+    /**
+     * @brief 注册中间件（所有路由前执行）
+     */
+    void use(http_handler_fn middleware);
+
+    // ==================== 错误处理 ====================
+
+    /**
+     * @brief 设置自定义错误处理器
+     */
+    void set_error_handler(error_handler_fn handler);
+
+    // ==================== 服务器控制 ====================
+
+    /**
+     * @brief 启动服务器（非阻塞）
+     * @return 是否成功
+     */
+    bool start();
+
+    /**
+     * @brief 停止服务器（优雅关闭）
+     */
+    void stop();
+
+    /**
+     * @brief 等待服务器停止
+     */
+    void wait();
+
+    /**
+     * @brief 检查服务器是否正在运行
+     */
+    bool is_running() const;
+
+    /**
+     * @brief 获取配置
+     */
+    const http_server_config& config() const;
+
+    /**
+     * @brief 获取活跃连接数
+     */
+    size_t active_connections() const;
+
+private:
+    /**
+     * @brief 处理原始 TCP 数据
+     */
+    void handle_raw_data(network::handle_type client, const uint8_t* data, size_t length);
+
+    /**
+     * @brief 解析并处理 HTTP 请求
+     */
+    network::http::response handle_request(const network::http::request& req);
+
+    /**
+     * @brief 路由匹配
+     */
+    http_handler_fn find_handler(const network::http::request& req) const;
+
+    /**
+     * @brief 构建 404 响应
+     */
+    network::http::response make_404(const network::http::request& req) const;
+
+    /**
+     * @brief 构建 500 响应
+     */
+    network::http::response make_500(const network::http::request& req, const std::string& error) const;
+
+    /**
+     * @brief 构建标准响应
+     */
+    network::http::response make_response(int status_code,
+                                           const std::string& body,
+                                           const std::string& content_type = "text/plain") const;
+
+    http_server_config config_;
+    std::unique_ptr<network::tcp_server> tcp_server_;
+    std::vector<route_entry> routes_;
+    std::vector<http_handler_fn> middlewares_;
+    error_handler_fn error_handler_;
+    std::atomic<bool> running_{ false };
+    std::mutex route_mutex_;
+};
+
+}

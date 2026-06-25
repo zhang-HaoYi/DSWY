@@ -11,7 +11,7 @@
 #include <optional>
 #include <memory>
 
-#include "../../config.hpp"
+#include "../../../config.hpp"
 
 namespace ffmpeg::detail {
 

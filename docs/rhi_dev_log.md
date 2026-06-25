@@ -156,6 +156,7 @@
 | Step 7 | 字形纹理 RHI 化 | ✅ 完成 |
 | Step 8 | 纹理实现整合 | ✅ 完成 |
 | Step 9 | CV_frame GPU 后端重构 | ✅ 完成 |
+| Step 10 | 字形图集 + 公有头 GL 泄漏修复 | ✅ 完成 |
 
 ### 验收标准
 ```bash
@@ -176,10 +177,14 @@ grep -rn "gl_context.h\|dx12_" include/CV_frame/ → 无输出
 
 ## 五、待完成项
 
+### P1 已完成
+1. ✅ **字形图集** — `glyph_atlas.h/cpp` 实现 shelf packing 算法，CPU端像素缓冲 + 脏时上传GPU，`ui_glyph` 新增 `use_atlas_uv` 字段，`draw_text` 支持子区域绘制
+2. ✅ **公有头 GL 泄漏修复** — `rhi_ui_font_impl.h` / `rhi_ui_texture_impl.h` 移除 `#include <GL/glew.h>` 和 `GLuint` 类型，GL 实现提取到 `.cpp`
+3. ✅ **rhi_ui_context present() 提取** — 内联 `glFlush()` 调用移至 `rhi_ui_context.cpp`
+
 ### P1 待完成
-1. **字形图集** — 消除每字符独立纹理，用单张图集 + UV 坐标替代
-2. **文本缩放失真** — stb_truetype 栅格化分辨率与目标不匹配（SDF/LCD 方案）
-3. **文本对齐/自动换行** — 调用者必须自行计算位置
+1. **文本缩放失真** — stb_truetype 栅格化分辨率与目标不匹配（SDF/LCD 方案）
+2. **文本对齐/自动换行** — 调用者必须自行计算位置
 
 ### P2 待完成
 1. **圆角矩形 9 drawcall** — 可改用 SDF 着色器一次完成

@@ -98,10 +98,11 @@ public:
     }
 
     // ===== 更新与渲染 =====
-    virtual void update([[maybe_unused]] float delta_time) {
+    virtual void update(float delta_time) {
         if (!control_) return;
         auto state = control_->get_state();
         if (state == control_state::disabled || state == control_state::hidden) return;
+        control_->update(delta_time);
     }
 
     // 核心改动：接受渲染器参数

@@ -113,6 +113,8 @@ struct MYLIB_API TaskResult {
     std::string error_message;          ///< 错误信息
     std::string output;                 ///< 标准输出
     std::string error_output;           ///< 标准错误输出
+    std::string output_file;            ///< 输出文件路径
+    std::string command_line;           ///< 执行的命令行
     double elapsed_time = 0.0;          ///< 执行耗时（秒）
 };
 

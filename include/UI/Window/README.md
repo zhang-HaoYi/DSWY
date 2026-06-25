@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.5.0 · **最后更新**: 2026-06-17
+**版本**: v3.6.0 · **最后更新**: 2026-06-21
 
 ---
 
@@ -15,7 +15,7 @@ WindowUI 是 My_lib 的跨平台窗口 GUI 子系统，采用四层架构：
     ↓
 核心抽象: ui_renderer / ui_context / ui_event / ui_types
     ↓
-控件体系: control_base → 21 种内置控件
+控件体系: control_base → 23 种内置控件
     ↓
 主题系统: theme_manager + theme_palette + window_theme (Fluent / Material)
 ```
@@ -51,7 +51,7 @@ include/UI/Window/
 │   ├── clipboard.h          ← 跨平台剪贴板操作
 │   ├── file_dialog.h        ← 跨平台文件对话框
 │   │
-│       └── model/               ← 内置控件实现 (16 种 + i18n_label)
+│       └── model/               ← 内置控件实现 (18 种 + i18n_label)
 │       ├── button.h         ← 按钮 (filled / text / outlined 三种变体)
 │       ├── label.h          ← 标签
 │       ├── i18n_label.h     ← 国际化标签 (继承 label)
@@ -69,6 +69,8 @@ include/UI/Window/
 │       ├── dropdown.h       ← 下拉菜单
 │       ├── container.h      ← 通用容器
 │       ├── sidebar.h        ← 现代化侧边栏 (多级嵌套导航 + Tab 栏 + 搜索 + 双边缘拖拽)
+│       ├── markdown_renderer.h ← Markdown 渲染控件 (打字机效果 + 代码块)
+│       ├── code_renderer.h  ← 代码语法高亮控件 (多语言支持)
 │       └── layout.h         ← 布局管理器
 │
 ├── core/                    ← 核心抽象层
@@ -106,7 +108,8 @@ include/UI/Window/
 │       ├── rhi_ui_device.h
 │       ├── rhi_ui_renderer.h
 │       ├── rhi_ui_font_impl.h
-│       └── rhi_ui_texture_impl.h
+│       ├── rhi_ui_texture_impl.h
+│       └── glyph_atlas.h    ← 字形图集 (shelf packing + UV 坐标)
 │
 └── utils/
     ├── color.h              ← 颜色工具函数
@@ -151,7 +154,7 @@ struct rect {
 
 ### `control_type` 枚举
 
-当前已全部实现的 21 种控件类型：
+当前已全部实现的 23 种控件类型：
 
 完整枚举状态映射：
 
@@ -179,6 +182,8 @@ struct rect {
 | `dropdown` | ✅ 已实现 | `model/dropdown.h` |
 | `container` | ✅ 已实现 | `model/container.h` |
 | `sidebar` | ✅ 已实现 | `model/sidebar.h` |
+| `markdown_renderer` | ✅ 已实现 | `model/markdown_renderer.h` |
+| `code_renderer` | ✅ 已实现 | `model/code_renderer.h` |
 
 ---
 
@@ -231,6 +236,12 @@ virtual const std::vector<control_base*>& children() const;
 virtual void for_each_child(std::function<void(control_base*, int depth)> cb, int depth = 0);
 virtual control_base* find_child(std::function<bool(control_base*)> predicate);
 virtual control_base* find_child_by_name(const std::string& name);
+
+// ===== 布局拉伸 (v3.6.0) =====
+void set_stretch_mode(stretch_mode mode);      // manual/fill/fill_h/fill_v/anchor
+stretch_mode get_stretch_mode() const;
+virtual void on_parent_resize(const rect& available);  // 父容器通知可用空间变化
+void set_anchor(int x, int y);                           // anchor 模式参考原点
 ```
 
 ### 控件一览
@@ -258,6 +269,8 @@ virtual control_base* find_child_by_name(const std::string& name);
 | **Dropdown** | `model/dropdown.h` | 下拉菜单（ComboBox），项目列表，选中回调 |
 | **Container** | `model/container.h` | 通用子控件容器，无标题栏，支持滚动裁剪 |
 | **Sidebar** | `model/sidebar.h` | 现代化侧边栏，多级嵌套导航，Tab 栏，搜索过滤，双边缘拖拽，折叠为图标 |
+| **Markdown Renderer** | `model/markdown_renderer.h` | Markdown 渲染控件，打字机效果，标题/粗体/代码块 |
+| **Code Renderer** | `model/code_renderer.h` | 代码语法高亮控件，多语言支持（C++/JS/Python） |
 
 ### 用法示例
 
@@ -449,13 +462,24 @@ scene.init(sdl_adapter);
 | `test_window_ui.cpp` | 统一测试套件：主题 API、控件渲染、事件交互、API 一致性、多窗口、无边框切换 | `test_window_ui.exe` |
 
 **测试分组**：
-- **Phase A**：纯逻辑测试（颜色、类型、工厂注册、API 一致性）
+- **Phase A**：纯逻辑测试（颜色、类型、工厂注册、API 一致性、布局拉伸）
 - **Phase B**：可视化测试（主题切换、控件交互、多窗口、无边框切换）
 - **Group 10 (API 一致性)**：text_input / panel / popup / text_editor / context_menu
+- **A10 (布局拉伸引擎)**：stretch_mode 5 种模式 / split_panel 比例 / scene resize / container 递归
 
 ---
 
 ## 更新记录
+
+- **v3.6.0 (2026-06-21)**：窗口自适应拉伸布局引擎
+  - **`stretch_mode` 枚举**（新增）：manual / fill / fill_h / fill_v / anchor
+  - **`control_base` 布局 API**：`set_stretch_mode()` + `on_parent_resize(rect)` + `set_anchor()`
+  - **`container` 布局传播**：`get_content_rect()` 虚方法 + `layout_children(depth)` 递归
+  - **`scene` 布局触发**：`on_resize(w, h)` + `layout_all_controls()`
+  - **`window_context` resize 事件**：`drain_events()` 拦截 `window_resize` → 触发布局
+  - **`panel` 布局适配**：`on_parent_resize()` 覆写，通知子控件使用新内容区
+  - **`split_panel` 比例模式**：`set_split_ratio(float)` / `get_split_ratio()`，resize 时自动保持比例
+  - 11 项 A10 单元测试，91/91 全部通过
 
 - **v3.5.0 (2026-06-17)**：Sidebar 侧边栏控件 + Panel 子控件管理扩展
   - **`sidebar` 控件**（新增）：现代化侧边栏，~750 行 header-only

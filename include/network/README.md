@@ -10,6 +10,8 @@ Network 模块提供跨平台的网络通信功能，支持 Windows 和 Linux �
 - **TCP 客户端**：完整的 TCP 客户端实现，支持连接管理、数据收发、回调机制
 - **TCP 服务器**：支持多客户端管理、数据广播、连接回调
 - **UDP 通信**：支持无连接数据报传输、广播和多播
+- **HTTP 客户端**：支持 GET/POST/PUT/DELETE/HEAD/OPTIONS/PATCH，异步调用、重定向、文件上传下载
+- **HTTP 服务器**：路径路由（精确/前缀/正则）、中间件、错误处理、优雅关闭
 - **异步回调**：基于回调机制的事件处理
 - **RAII 管理**：自动管理资源生命周期
 - **异常处理**：完善的网络异常类型体系
@@ -28,6 +30,14 @@ Network 模块提供跨平台的网络通信功能，支持 Windows 和 Linux �
 | `tcp_client` | TCP 客户端类，支持连接、收发、回调 |
 | `tcp_server` | TCP 服务器类，支持监听、多客户端管理、广播 |
 | `udp_socket` | UDP 套接字类，支持无连接数据报传输 |
+| `http_client` | HTTP 客户端，支持 7 种方法、异步、重定向、文件上传下载 |
+| `http_server` | HTTP 服务器，支持路由、中间件、错误处理 |
+| `http_connection` | HTTP 连接封装，支持 Keep-Alive |
+| `http_connection_pool` | HTTP 连接池，线程安全 |
+| `http_parser` | HTTP 协议解析器 |
+| `multipart_encoder` | Multipart/form-data 编码器 |
+| `redirect_handler` | 重定向链路跟踪 |
+| `basic_auth` / `bearer_auth` | 鉴权处理器 |
 
 ### 核心函数
 
@@ -50,6 +60,19 @@ Network 模块提供跨平台的网络通信功能，支持 Windows 和 Linux �
 | `tcp_server.hpp` | TCP 服务器实现，支持多客户端管理 |
 | `udp_socket.hpp` | UDP 套接字实现 |
 | `network_error.hpp` | 网络异常类型定义 |
+| `http_api.hpp` | HTTP API 统一入口 |
+| `core/http_types.hpp` | HTTP 方法、状态码、MIME 类型 |
+| `core/url_parser.hpp` | URL 解析与编码 |
+| `core/http_request.hpp` | HTTP 请求模型 |
+| `core/http_response.hpp` | HTTP 响应模型 |
+| `core/http_parser.hpp` | HTTP 协议解析器 |
+| `core/multipart.hpp` | Multipart/form-data 编码 |
+| `core/redirect_handler.hpp` | 重定向链路跟踪 |
+| `core/auth_handler.hpp` | 鉴权处理器 |
+| `core/http_exception.hpp` | HTTP 异常类型 |
+| `core/http_connection.hpp` | HTTP 连接封装与连接池 |
+| `api/http_client.hpp` | HTTP 客户端（7 方法、异步、上传下载） |
+| `api/http_server.hpp` | HTTP 服务器（路由、中间件、错误处理） |
 
 ---
 
@@ -202,6 +225,107 @@ void udp_example() {
                   << std::string(reinterpret_cast<char*>(buffer), bytes_received) 
                   << std::endl;
     }
+}
+```
+
+### HTTP 客户端
+
+```cpp
+#include "network/http_api.hpp"
+#include <iostream>
+
+void http_client_example() {
+    network::network_init init;
+
+    // 创建客户端
+    network::api::http_client_config config;
+    config.base_url = "http://httpbin.org";
+    config.follow_redirects = true;
+    config.max_redirects = 5;
+
+    network::api::http_client client(config);
+
+    // GET 请求
+    auto resp = client.get("/get");
+    std::cout << "GET 响应: " << resp.status_code << std::endl;
+
+    // POST JSON
+    auto post_resp = client.post("/post", R"({"name":"test"})", "application/json");
+    std::cout << "POST 响应: " << post_resp.status_code << std::endl;
+
+    // 异步请求
+    auto future = client.get_async("/get");
+    auto async_resp = future.get();
+    std::cout << "异步响应: " << async_resp.status_code << std::endl;
+
+    // 文件上传
+    auto upload_resp = client.upload("/upload", "/path/to/file.txt");
+    std::cout << "上传响应: " << upload_resp.status_code << std::endl;
+
+    // 文件下载
+    auto dl_result = client.download("/file.zip", "./download.zip");
+    std::cout << "下载大小: " << dl_result.file_size << " 字节" << std::endl;
+}
+```
+
+### HTTP 服务器
+
+```cpp
+#include "network/http_api.hpp"
+#include <iostream>
+
+void http_server_example() {
+    network::network_init init;
+
+    network::api::http_server_config config;
+    config.host = "0.0.0.0";
+    config.port = 8080;
+
+    network::api::http_server server(config);
+
+    // 注册路由
+    server.get("/hello", [](const network::http::request& req) {
+        network::http::response resp;
+        resp.status_code = 200;
+        resp.body = "Hello, World!";
+        return resp;
+    });
+
+    server.post("/echo", [](const network::http::request& req) {
+        network::http::response resp;
+        resp.status_code = 200;
+        resp.body = req.body;
+        return resp;
+    });
+
+    // 启动服务器
+    if (server.start()) {
+        std::cout << "服务器启动: http://0.0.0.0:8080" << std::endl;
+        server.wait(); // 阻塞等待
+    }
+}
+```
+
+### HTTP 鉴权
+
+```cpp
+#include "network/http_api.hpp"
+
+void auth_example() {
+    network::network_init init;
+
+    network::api::http_client_config config;
+    config.base_url = "http://api.example.com";
+
+    network::api::http_client client(config);
+
+    // Basic 鉴权
+    client.set_auth(std::make_unique<network::http::basic_auth>("user", "pass"));
+
+    // Bearer Token 鉴权
+    client.set_auth(std::make_unique<network::http::bearer_auth>("my-token"));
+
+    auto resp = client.get("/protected");
 }
 ```
 

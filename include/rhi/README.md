@@ -449,3 +449,13 @@ try {
 - `backend_registry.h`：添加自动注册机制说明和 `clear()` 危险性警告
 - `rhi_backend.h`：从零注释到完整文档（注册机制、用途说明）
 - `rhi_ui_font_impl.h`：字体加载流程和已知限制文档
+
+**Step 10 - 字形图集 + 公有头 GL 泄漏修复：**
+- 新增 `glyph_atlas.h/cpp`：shelf packing 算法，CPU 端像素缓冲 + 脏时上传 GPU
+- 新增 `atlas_texture` 包装器：封装图集纹理为 `ui_texture` 接口
+- `ui_glyph` 新增 `use_atlas_uv` / `uv_u0/v0/u1/v1` 字段
+- `rhi_ui_font_impl` 集成图集：`rasterize_glyph()` 优先打包到图集
+- `rhi_ui_renderer::draw_text()` 支持图集 UV 子区域绘制
+- 公有头 GL 泄漏修复：`rhi_ui_font_impl.h` / `rhi_ui_texture_impl.h` 移除 `GL/glew.h` 和 `GLuint`
+- `rhi_ui_texture_impl` 重构：GL 实现提取到 `.cpp`，头文件仅声明接口
+- `rhi_ui_context::present()` 内联 `glFlush()` 移至 `.cpp`

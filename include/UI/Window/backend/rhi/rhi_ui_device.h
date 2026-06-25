@@ -4,6 +4,7 @@
 #include "../../core/ui_renderer.h"
 #include "rhi_ui_texture_impl.h"
 #include "rhi_ui_font_impl.h"
+#include "../../../../message/print.hpp"
 #include <memory>
 #include <unordered_map>
 #include <string>

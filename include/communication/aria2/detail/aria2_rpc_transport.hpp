@@ -6,12 +6,11 @@
  * @details 封装 HTTP/JSON-RPC 协议通信，负责请求构建和响应解析
  */
 
-#include "../aria2_rpc.hpp"
+#include "aria2_types.hpp"
 #include "../../shared_detail.hpp"
 #include <httplib.h>
 #include <string>
 #include <mutex>
-#include <nlohmann/json.hpp>
 
 namespace aria2_rpc::detail {
 

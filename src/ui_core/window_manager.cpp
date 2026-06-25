@@ -1,10 +1,12 @@
 #include "ui/window/window_manager.h"
 #include "ui/window/window_id.h"
 #include "ui/window/adapter/ui_window_adapter.h"
+#include "ui/window/adapter/sdl2_window_adapter.h"
 #include "ui/window/theme.h"
 #include "ui/window/core/font_manager.h"
 #include "ui/window/backend/sdl2/sdl2_font.h"
 #include "ui/window/backend/sdl2/sdl2_event_converter.h"
+#include "rhi/sdl2/window.h"
 #include "message/print.hpp"
 #include <algorithm>
 
@@ -25,23 +27,77 @@ window_id window_manager::create_window(const ui_config& cfg) {
     // 生成窗口 ID
     window_id id("window_" + std::to_string(m_windows.size()));
 
-    // 创建窗口上下文（无适配器，后续可通过 register_window 或 set_adapter 绑定）
-    auto ctx = std::make_unique<window_context>(id, nullptr);
+    // ================================================================
+    // 步骤1：创建原生 SDL 窗口
+    // ================================================================
+    int pos_x = (cfg.x < 0) ? static_cast<int>(SDL_WINDOWPOS_CENTERED) : cfg.x;
+    int pos_y = (cfg.y < 0) ? static_cast<int>(SDL_WINDOWPOS_CENTERED) : cfg.y;
 
-    // 设置场景尺寸（使用配置的宽高）
+    uint32_t sdl_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI;
+    if (cfg.resizable)  sdl_flags |= SDL_WINDOW_RESIZABLE;
+    if (cfg.borderless) sdl_flags |= SDL_WINDOW_BORDERLESS;
+    if (cfg.fullscreen) sdl_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+
+    auto sdl_win = std::make_unique<sdl2::window>(
+        cfg.title, cfg.width, cfg.height,
+        pos_x, pos_y,
+        sdl_flags,
+        win::backend_rendering::sdl2
+    );
+
+    // ================================================================
+    // 步骤2：创建 SDL2 窗口适配器（接管窗口所有权）
+    // ================================================================
+    auto adapter = std::make_unique<sdl2_window_adapter>(
+        sdl_win.release(), true  // owns_window = true
+    );
+
+    // 初始化适配器（内部创建 sdl2_context、device、event_forwarding）
+    ui_window_adapter_config adapter_cfg;
+    adapter_cfg.enable_vsync = cfg.vsync;
+    if (cfg.clear_color.a > 0) {
+        adapter_cfg.clear_color = cfg.clear_color;
+    }
+    if (!adapter->initialize(adapter_cfg)) {
+        print(MES::_err, "<WindowManager> create_window 失败：适配器初始化出错");
+        return window_id::invalid();
+    }
+
+    // ================================================================
+    // 步骤3：创建窗口上下文并绑定适配器
+    // ================================================================
+    auto ctx = std::make_unique<window_context>(id, std::move(adapter));
     ctx->get_scene().set_size(cfg.width, cfg.height);
 
-    // 如果启用了自定义标题栏，初始化标题栏主题
+    // 窗口透明度（创建时设置）
+    if (cfg.opacity < 1.0f) {
+        ctx->set_opacity(cfg.opacity);
+    }
+
+    // 自定义标题栏（可选）
     if (cfg.custom_titlebar) {
         const auto& wtheme = theme_manager::get().active_window_theme();
         ctx->get_scene().init_titlebar(wtheme, cfg.title);
     }
 
+    // ================================================================
+    // 步骤4：注册窗口和事件映射
+    // ================================================================
     uint64_t key = id.value();
     m_windows[key] = std::move(ctx);
 
+    // 注册 native_id 映射（process_events 通过此映射将 SDL 事件路由到 window_context）
+    uint32_t native_id = m_windows[key]->adapter()->get_ui_context()->get_native_window_id();
+    m_native_id_map[native_id] = id;
+
+    // 第一个窗口自动设为焦点
+    if (m_windows.size() == 1) {
+        m_focused = id;
+    }
+
     print(MES::_log, "<WindowManager> 注册窗口 ID: " + id.name() +
-          " (value=" + std::to_string(id.value()) + ")");
+          " (value=" + std::to_string(id.value()) +
+          ", native_id=" + std::to_string(native_id) + ")");
 
     return id;
 }
@@ -141,9 +197,15 @@ void window_manager::route_native_event(const void* native_event) {
     uint32_t event_type = m_event_converter->get_event_type(native_event);
 
     // 退出事件：关闭所有窗口
+    // 注意：使用快照迭代（all_windows 复制所有 ID），
+    // 因为 on_close() 现在内部调用 close_window() 会修改 m_windows，
+    // 直接迭代 m_windows 会导致迭代器失效
     if (m_event_converter->is_quit_event(event_type)) {
-        for (auto& [id, ctx] : m_windows) {
-            ctx->on_close();
+        auto snapshot = all_windows();
+        for (auto id : snapshot) {
+            if (auto* ctx = get_window_ptr(id)) {
+                ctx->on_close();
+            }
         }
         return;
     }
@@ -181,6 +243,16 @@ void window_manager::route_native_event(const void* native_event) {
     // 全局事件回调拦截
     for (auto& cb : m_global_listeners) {
         if (cb(target, ui_e)) return;
+    }
+
+    // ★ 窗口关闭事件：特殊处理，直接触发关闭（不推送到事件队列）
+    //    on_close() 内部调用 scene->on_exit()（场景清理）+
+    //    close_window()（从 m_windows 移除，window_count--）
+    if (ui_e.type == ui_event_type::window_close) {
+        if (auto* ctx = get_window_ptr(target)) {
+            ctx->on_close();
+        }
+        return;
     }
 
     // 投递到目标窗口

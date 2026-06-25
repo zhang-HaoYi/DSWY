@@ -26,6 +26,7 @@
 #include "UI/Window/control/model/text_display.h"
 #include "UI/Window/control/model/text_editor.h"
 #include "UI/Window/control/model/panel.h"
+#include "UI/Window/control/model/container.h"
 #include "UI/Window/control/model/popup.h"
 #include "UI/Window/control/model/context_menu.h"
 #include "UI/Window/control/model/layout.h"
@@ -659,6 +660,153 @@ void A9_editor_basic() {
     PASS();
 }
 
+// ============================================================
+// A10: 布局拉伸引擎
+// ============================================================
+
+void A10_stretch_mode_default() {
+    TEST("control_base 默认 stretch_mode 为 manual");
+    button btn;
+    CHECK(btn.get_stretch_mode() == stretch_mode::manual, "默认应为 manual");
+    PASS();
+}
+
+void A10_stretch_mode_set() {
+    TEST("set_stretch_mode / get_stretch_mode 往返");
+    button btn;
+    btn.set_stretch_mode(stretch_mode::fill);
+    CHECK(btn.get_stretch_mode() == stretch_mode::fill, "fill 模式设置失败");
+    btn.set_stretch_mode(stretch_mode::fill_h);
+    CHECK(btn.get_stretch_mode() == stretch_mode::fill_h, "fill_h 模式设置失败");
+    btn.set_stretch_mode(stretch_mode::fill_v);
+    CHECK(btn.get_stretch_mode() == stretch_mode::fill_v, "fill_v 模式设置失败");
+    btn.set_stretch_mode(stretch_mode::anchor);
+    CHECK(btn.get_stretch_mode() == stretch_mode::anchor, "anchor 模式设置失败");
+    PASS();
+}
+
+void A10_stretch_fill() {
+    TEST("fill 模式 on_parent_resize 拉伸到可用区域");
+    button btn;
+    btn.set_stretch_mode(stretch_mode::fill);
+    btn.set_bounds(rect(10, 10, 100, 50));
+    rect available(0, 0, 800, 600);
+    btn.on_parent_resize(available);
+    CHECK(btn.get_x() == 0, "fill X 应为 0");
+    CHECK(btn.get_y() == 0, "fill Y 应为 0");
+    CHECK(btn.get_width() == 800, "fill 宽度应为 800");
+    CHECK(btn.get_height() == 600, "fill 高度应为 600");
+    PASS();
+}
+
+void A10_stretch_fill_h() {
+    TEST("fill_h 模式仅水平拉伸");
+    button btn;
+    btn.set_stretch_mode(stretch_mode::fill_h);
+    btn.set_bounds(rect(10, 10, 100, 50));
+    rect available(0, 0, 800, 600);
+    btn.on_parent_resize(available);
+    CHECK(btn.get_x() == 0, "fill_h X 应为 0");
+    CHECK(btn.get_y() == 10, "fill_h Y 不变");
+    CHECK(btn.get_width() == 800, "fill_h 宽度应为 800");
+    CHECK(btn.get_height() == 50, "fill_h 高度不变");
+    PASS();
+}
+
+void A10_stretch_fill_v() {
+    TEST("fill_v 模式仅垂直拉伸");
+    button btn;
+    btn.set_stretch_mode(stretch_mode::fill_v);
+    btn.set_bounds(rect(10, 10, 100, 50));
+    rect available(0, 0, 800, 600);
+    btn.on_parent_resize(available);
+    CHECK(btn.get_x() == 10, "fill_v X 不变");
+    CHECK(btn.get_y() == 0, "fill_v Y 应为 0");
+    CHECK(btn.get_width() == 100, "fill_v 宽度不变");
+    CHECK(btn.get_height() == 600, "fill_v 高度应为 600");
+    PASS();
+}
+
+void A10_stretch_manual() {
+    TEST("manual 模式不响应 resize");
+    button btn;
+    btn.set_stretch_mode(stretch_mode::manual);
+    btn.set_bounds(rect(10, 20, 100, 50));
+    rect available(0, 0, 800, 600);
+    btn.on_parent_resize(available);
+    CHECK(btn.get_x() == 10, "manual X 不变");
+    CHECK(btn.get_y() == 20, "manual Y 不变");
+    CHECK(btn.get_width() == 100, "manual 宽度不变");
+    CHECK(btn.get_height() == 50, "manual 高度不变");
+    PASS();
+}
+
+void A10_stretch_anchor() {
+    TEST("anchor 模式保持相对偏移");
+    button btn;
+    btn.set_stretch_mode(stretch_mode::anchor);
+    btn.set_bounds(rect(100, 200, 100, 50));
+    btn.set_anchor(100, 200);
+    rect available(0, 0, 800, 600);
+    btn.on_parent_resize(available);
+    CHECK(btn.get_x() == 100, "anchor X 保持");
+    CHECK(btn.get_y() == 200, "anchor Y 保持");
+    CHECK(btn.get_width() == 100, "anchor 宽度不变");
+    CHECK(btn.get_height() == 50, "anchor 高度不变");
+    PASS();
+}
+
+void A10_split_panel_ratio() {
+    TEST("split_panel 比例模式 resize 后比例保持");
+    split_panel sp;
+    sp.set_bounds(rect(0, 0, 400, 300));
+    sp.set_split_ratio(0.5f);
+    int pos1 = sp.get_split_position();
+    CHECK(pos1 == 200, "50% of 400 = 200");
+
+    sp.set_bounds(rect(0, 0, 800, 300));
+    int pos2 = sp.get_split_position();
+    CHECK(pos2 == 400, "50% of 800 = 400");
+    PASS();
+}
+
+void A10_split_panel_ratio_compat() {
+    TEST("split_panel 手动 set_split_position 清除比例");
+    split_panel sp;
+    sp.set_bounds(rect(0, 0, 400, 300));
+    sp.set_split_ratio(0.5f);
+    sp.set_split_position(150);
+    CHECK(sp.get_split_position() == 150, "手动设置后应为 150");
+    CHECK(sp.get_split_ratio() == 0.0f, "手动设置后 ratio 应清零");
+    PASS();
+}
+
+void A10_scene_on_resize() {
+    TEST("scene::on_resize 更新尺寸并触发布局");
+    ui::scene s;
+    s.set_size(800, 600);
+    CHECK(s.width() == 800, "初始宽度");
+    CHECK(s.height() == 600, "初始高度");
+    s.on_resize(1024, 768);
+    CHECK(s.width() == 1024, "resize 后宽度");
+    CHECK(s.height() == 768, "resize 后高度");
+    PASS();
+}
+
+void A10_container_layout_children() {
+    TEST("container::layout_children 递归传播");
+    container ct;
+    ct.set_bounds(rect(0, 0, 800, 600));
+    button btn;
+    btn.set_stretch_mode(stretch_mode::fill);
+    btn.set_bounds(rect(10, 10, 100, 50));
+    ct.add_child(&btn);
+    ct.layout_children();
+    CHECK(btn.get_width() == 800, "子 button 宽度应拉伸到 800");
+    CHECK(btn.get_height() == 600, "子 button 高度应拉伸到 600");
+    PASS();
+}
+
 // ---- Phase A 入口 ----
 static void run_phase_a() {
     std::cout << "\033[1;36m"
@@ -724,6 +872,19 @@ static void run_phase_a() {
     A9_window_manager();
     A9_backend();
     A9_editor_basic();
+
+    print_group("A10: 布局拉伸引擎");
+    A10_stretch_mode_default();
+    A10_stretch_mode_set();
+    A10_stretch_fill();
+    A10_stretch_fill_h();
+    A10_stretch_fill_v();
+    A10_stretch_manual();
+    A10_stretch_anchor();
+    A10_split_panel_ratio();
+    A10_split_panel_ratio_compat();
+    A10_scene_on_resize();
+    A10_container_layout_children();
 
     std::cout << "\n\033[1mPhase A 结果: " << g_pass_count << "/" << g_test_count
               << " 通过 (" << (g_test_count ? g_pass_count * 100 / g_test_count : 0) << "%)\033[0m\n";

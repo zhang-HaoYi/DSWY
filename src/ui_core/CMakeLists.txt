@@ -40,3 +40,5 @@ set_target_properties(mylib_ui_core PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
 )
+
+# 安装规则由 cmake/InstallRules.cmake 统一处理

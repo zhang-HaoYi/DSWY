@@ -28,6 +28,7 @@ if(MYLIB_ENABLE_FFMPEG)
         PUBLIC mylib_communication
         PUBLIC mylib_file
         PUBLIC mylib_message
+        PRIVATE nlohmann_json::nlohmann_json
     )
 
     target_compile_definitions(mylib_ffmpeg

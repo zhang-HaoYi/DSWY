@@ -1,0 +1,166 @@
+# AI/network 模块开发手册
+
+**版本**: 1.0.0  
+**最后更新**: 2026-06-18  
+**对应代码**: `include/AI/network/` + `src/AI/`
+
+---
+
+## 概述
+
+AI/network 是 My_lib 的神经网络计算核心模块，提供从张量运算、网络层、模型训练/推理到 GPU 加速的全链路支持。模块采用**四层架构 + 统一 API** 设计，支持 Python 风格（Keras/PyTorch）的链式 API 构建网络，同时内置工厂注册机制以支持扩展。
+
+### 功能特性
+
+- **四层架构**: 核心数学库 → 网络层 → 网络模型 → 统一 API
+- **双后端 (CPU/GPU)**: 每层内部实现 CPU fallback + RHI 计算着色器加速
+- **工厂注册**: `network_factory` 基于字符串注册，运行时动态创建
+- **统一 API**: `AI::network::network` 链式构建 + `fit()`/`predict()`/`save()`/`load()`
+- **GPU 加速**: 基于 RHI 计算管线的 matmul/conv2d/elementwise/activation
+- **兼容层**: YOLOv8、GGUF 模型格式支持
+- **强化学习**: Q-learning Agent 模板实现
+- **训练可视化**: 实时 loss 曲线 + 精度曲线图表
+- **模型持久化**: JSON/Binary/ONNX 三种导出格式
+
+### 目录结构
+
+```
+include/AI/network/           # 公有头文件（~68 个）
+├── network.h                 # 总入口（包含所有子模块）
+├── core/                     # 核心数学基础
+│   ├── tensor.h              # 张量数据结构与运算
+│   ├── activate.h            # 激活函数族
+│   ├── loss.h                # 损失函数族
+│   ├── optimizer.h           # 优化器 + LR 调度器
+│   ├── parallel.h            # 线程池 + 并行算法
+│   ├── quantization.h        # 量化工具
+│   ├── error.h               # 错误处理
+│   ├── binary_parser.h       # 二进制解析器
+│   └── model_metadata.h      # 模型元数据
+├── layers/                   # 网络层实现
+│   ├── dense_layer.h         # 全连接层（CPU/GPU 统一）
+│   ├── conv_layer.h          # 卷积/池化/展平层
+│   └── norm_layer.h          # 批归一化/Dropout
+├── models/                   # 网络模型
+│   └── ann_network.h         # MLP 实现（多层感知器）
+├── api/                      # 统一 API 层
+│   ├── network_base.h        # 网络抽象基类 + 工厂
+│   ├── network.h             # network 统一入口 + 构建器
+│   ├── native_network.h      # native_network（适配 ann_network）
+│   ├── trainer.h             # 训练器
+│   ├── inference.h           # 推理引擎
+│   ├── data_loader.h         # 数据集与数据加载器
+│   ├── model_io.h            # 模型序列化/导入导出
+│   ├── metrics.h             # 评估指标
+│   ├── training_types.h      # 训练配置类型
+│   └── training_visualizer.h # 训练可视化
+├── gpu/                      # GPU 计算后端
+│   ├── gpu_backend.h         # GPU 后端管理器
+│   ├── gpu_layer_data.h      # GPU 图层数据
+│   └── compute_shaders.h     # 计算着色器接口
+├── Compatible/               # 兼容层
+│   ├── compatible_base.h     # 兼容基类 + 工厂
+│   ├── gpu_dispatch.h        # GPU 调度器
+│   ├── yolo8_*.h             # YOLOv8 子模块
+│   ├── gguf_*.h              # GGUF 格式解析
+│   ├── operator_evaluator.h  # 算子评估器
+│   └── component_merger.h    # 组件合并器
+├── rl/                       # 强化学习
+│   └── q_learning.h          # Q-learning Agent 模板
+└── client/                   # LLM 客户端（网络模块的子模块）
+    ├── llm_client.h          # 客户端基类
+    ├── types.h               # 客户端类型
+    ├── factory.h             # 客户端工厂
+    └── ...
+src/AI/                       # 源文件
+├── CMakeLists.txt            # 构建配置（STATIC 库）
+└── client/                   # 客户端实现
+    ├── llm_http_client.cpp
+    ├── llm_sse_parser.cpp
+    ├── llm_cache.cpp
+    ├── client_pool.cpp
+    ├── openai_client.cpp
+    ├── anthropic_client.cpp
+    ├── ollama_client.cpp
+    ├── mimo_client.cpp
+    └── lmstudio_backend.cpp
+docs/ai/network/              # 本文档目录
+├── README.md                 # 总览（本文件）
+├── 01_architecture_and_design.md
+├── 02_lifecycle_and_state.md
+├── 03_api_core_abstractions.md
+├── 04_api_layer_system.md
+├── 05_api_model_train_infer.md
+├── 06_api_gpu_compatible_rl.md
+├── 07_advanced_guides.md
+└── 08_anti_patterns.md
+```
+
+### 构建配置
+
+| 属性 | 值 |
+|------|-----|
+| 库类型 | STATIC（`mylib_AI`） |
+| C++ 标准 | C++20 |
+| 硬依赖 | nlohmann_json, httplib, OpenSSL |
+| 可选依赖 | RHI 模块（GPU 加速） |
+| 入口头文件 | `#include <AI/network/network.h>` |
+
+CMake 集成：
+```cmake
+target_link_libraries(my_target PRIVATE mylib_AI)
+```
+
+### 快速开始
+
+```cpp
+#include <AI/network/network.h>
+using namespace AI::network;
+
+// 1. 链式 API 构建网络
+network net = network::build(3, 2)  // 3 输入, 2 输出
+    .add_dense(64, activation::RELU)
+    .add_dense(32, activation::RELU)
+    .add_dense(2, activation::SIGMOID)
+    .configure(optimizer::ADAM, loss::BCE, 0.001);
+
+// 2. 构造数据
+tensor_data X({100, 3});
+tensor_data Y({100, 2});
+// ... 填充数据 ...
+
+// 3. 训练
+training_config cfg;
+cfg.epochs = 50;
+cfg.batch_size = 16;
+training_history hist = net.fit(X, Y, cfg);
+
+// 4. 推理
+tensor_data input({1, 3});
+tensor_data output = net.predict(input);
+
+// 5. 保存/加载
+net.save("model.json");
+network net2 = network::load("model.json");
+```
+
+### 测试
+
+测试位于 `examples/` 目录下。使用以下命令运行：
+
+```bash
+# AI 模块测试
+cd build
+cmake --build . --target test_ai_network
+ctest -R ai_network -V
+```
+
+### 版本历史
+
+| 版本 | 日期 | 变更 |
+|------|------|------|
+| 1.0.0 | 2026-06-18 | 初始架构文档完成 |
+| 0.9.0 | 2026-06-10 | GPU 计算着色器集成 |
+| 0.8.0 | 2026-06-01 | 兼容层 YOLOv8+GGUF 集成 |
+| 0.7.0 | 2026-05-15 | 统一 API 层重构完成 |
+| 0.6.0 | 2026-04-20 | 初始核心库开发 |

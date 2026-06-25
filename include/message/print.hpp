@@ -70,6 +70,7 @@ namespace MES {
         size_t get_startup_count() const;
         void force_archive();
         void flush();
+        void close_all_files();
 
     private:
         struct LogEntry {
@@ -97,7 +98,9 @@ namespace MES {
         
         std::mutex init_mutex_;
         std::mutex file_mutex_;
+        std::mutex internal_log_mutex_;           // 内部日志专用锁（避免与 file_mutex_ 递归死锁）
         std::condition_variable size_condition_;
+        std::map<std::string, std::ofstream> log_files_;  // per-type 持久文件句柄
         
         size_t startup_count_;
         bool initialized_;
@@ -119,6 +122,9 @@ namespace MES {
         void clean_old_archives();
         void flush_queue();
         void write_internal_log(const std::string& message);
+        std::string current_log_filename(const std::string& type_str) const;
+        std::ofstream* get_or_create_file(const std::string& type_str);
+        void close_expired_handles();
     };
 
     MYLIB_API LogFileManager& get_log_file_manager();

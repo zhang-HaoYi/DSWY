@@ -41,6 +41,13 @@ void window_context::drain_events() {
         local.swap(m_event_queue);
     }
     for (auto& e : local) {
+        // 窗口 resize 事件：触发布局重算
+        if (e.type == ui_event_type::window_resize) {
+            if (auto* wd = e.window()) {
+                on_resize(wd->width, wd->height);
+            }
+            continue;
+        }
         m_scene->handle_event(e);
     }
 }
@@ -95,12 +102,14 @@ void window_context::render() {
 }
 
 void window_context::on_resize(int w, int h) {
-    m_scene->set_size(w, h);
-    m_scene->on_resume();  // 触发场景更新
+    m_scene->on_resize(w, h);
 }
 
 void window_context::on_close() {
     m_scene->on_exit();
+    // 实际关闭窗口：从 window_manager 注册表中移除
+    // 这会使 window_count() 减少，主循环可据此判断退出
+    window_manager::get().close_window(m_id);
 }
 
 } // namespace ui

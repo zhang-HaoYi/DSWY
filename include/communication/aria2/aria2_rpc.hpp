@@ -44,6 +44,7 @@
 
 #include "../../config.hpp"
 #include "../shared_detail.hpp"
+#include "detail/aria2_types.hpp"
 #include "detail/aria2_rpc_transport.hpp"
 #include "detail/aria2_daemon.hpp"
 #include <string>
@@ -54,60 +55,9 @@
 #include <stdexcept>
 #include <cstdint>
 
-#include <nlohmann/json.hpp>
-
 namespace aria2_rpc {
 
-/**
- * @brief 任务状态结构体
- * @details 包含下载任务的所有状态信息
- */
-struct MYLIB_API task_status {
-    std::string gid;                ///< 全局唯一标识符
-    std::string status;             ///< 任务状态（active/waiting/paused/error/complete/removed）
-    uint64_t total_length = 0;      ///< 总大小（字节）
-    uint64_t completed_length = 0;  ///< 已完成大小（字节）
-    uint64_t download_speed = 0;    ///< 下载速度（字节/秒）
-    uint64_t upload_speed = 0;      ///< 上传速度（仅 BT，字节/秒）
-    int connections = 0;            ///< 当前连接数
-    std::string error_code;         ///< 错误码
-    std::string error_message;      ///< 错误信息
-    
-    std::vector<std::string> files; ///< 文件列表
-    std::string dir;                ///< 保存目录
-    std::string info_hash;          ///< BT 信息哈希
-    
-    /**
-     * @brief 从 JSON 解析任务状态
-     * @param json JSON 对象
-     * @return 解析后的任务状态
-     */
-    static task_status parse_from_json(const nlohmann::json& json);
-};
-
-/**
- * @brief JSON-RPC 响应结构体
- * @details 封装 JSON-RPC 2.0 响应格式
- */
-struct MYLIB_API rpc_response {
-    std::string jsonrpc = "2.0";    ///< JSON-RPC 版本
-    std::optional<nlohmann::json> result;  ///< 结果数据
-    std::optional<nlohmann::json> error;   ///< 错误信息
-    std::optional<std::string> id;         ///< 请求 ID
-    
-    /**
-     * @brief 从 JSON 解析响应
-     * @param json JSON 对象
-     * @return 解析后的响应
-     */
-    static rpc_response parse_from_json(const nlohmann::json& json);
-    
-    /// 是否有错误
-    bool has_error() const;
-    
-    /// 获取错误消息
-    std::string get_error_message() const;
-};
+// task_status 和 rpc_response 已移至 detail/aria2_types.hpp
 
 /**
  * @brief aria2 JSON-RPC 客户端

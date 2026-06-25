@@ -6,7 +6,7 @@
  * @details 从 aria2_rpc 和 ffmpeg_wrapper 的 detail 命名空间中提取的跨模块共享工具
  */
 
-#include "../../config.hpp"
+#include "../config.hpp"
 #include <string>
 #include <filesystem>
 #include <stdexcept>

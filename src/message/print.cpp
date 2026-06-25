@@ -158,7 +158,14 @@ namespace MES {
             size_monitor_thread_.join();
         }
         
+        // 清空剩余队列
         flush_queue();
+        
+        // 关闭所有持久句柄
+        {
+            std::lock_guard<std::mutex> lock(file_mutex_);
+            close_all_files();
+        }
     }
 
     void LogFileManager::add_log(print_type type, const std::string& log_str) {
@@ -200,6 +207,11 @@ namespace MES {
 
     void LogFileManager::flush() {
         flush_queue();
+        
+        std::lock_guard<std::mutex> lock(file_mutex_);
+        for (auto& [type, file] : log_files_) {
+            if (file.is_open()) file.flush();
+        }
     }
 
     void LogFileManager::determine_log_directory() {
@@ -273,16 +285,7 @@ namespace MES {
     void LogFileManager::write_log_to_file(const LogEntry& entry) {
         std::lock_guard<std::mutex> lock(file_mutex_);
         
-        std::string type_str = get_type_string(entry.type);
-        std::string filename = generate_log_filename(type_str);
-        std::filesystem::path filepath = log_dir_path_ / filename;
-        
-        std::ofstream file(filepath, std::ios::app);
-        if (!file.is_open()) {
-            write_internal_log("无法打开日志文件: " + filepath.string());
-            return;
-        }
-        
+        // 格式化时间戳
         auto time = std::chrono::system_clock::to_time_t(entry.timestamp);
         std::tm tm{};
 #ifdef _WIN32
@@ -293,7 +296,80 @@ namespace MES {
         char time_str[64];
         std::strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &tm);
         
-        file << "[" << time_str << "] " << entry.content << std::endl;
+        // 构建完整行：单次 write() 写入，确保原子性
+        std::string full_line = "[";
+        full_line += time_str;
+        full_line += "] ";
+        full_line += entry.content;
+        full_line += "\r\n";
+        
+        // 使用持久句柄
+        close_expired_handles();
+        std::ofstream* file = get_or_create_file(get_type_string(entry.type));
+        if (!file) return;
+        
+        file->write(full_line.data(), full_line.size());
+        file->flush();
+    }
+
+    std::string LogFileManager::current_log_filename(const std::string& type_str) const {
+        if (config_.enable_timestamp_in_filename) {
+            auto now = std::chrono::system_clock::now();
+            auto time = std::chrono::system_clock::to_time_t(now);
+            std::tm tm{};
+#ifdef _WIN32
+            localtime_s(&tm, &time);
+#else
+            localtime_r(&time, &tm);
+#endif
+            std::ostringstream oss;
+            oss << type_str << "_"
+                << std::setfill('0') << std::setw(4) << (tm.tm_year + 1900) << "-"
+                << std::setfill('0') << std::setw(2) << (tm.tm_mon + 1) << "-"
+                << std::setfill('0') << std::setw(2) << tm.tm_mday
+                << ".txt";
+            return oss.str();
+        }
+        return type_str + ".txt";
+    }
+
+    std::ofstream* LogFileManager::get_or_create_file(const std::string& type_str) {
+        auto it = log_files_.find(type_str);
+        if (it != log_files_.end() && it->second.is_open()) {
+            return &it->second;
+        }
+
+        std::string filename = current_log_filename(type_str);
+        std::filesystem::path filepath = log_dir_path_ / filename;
+
+        std::ofstream file(filepath, std::ios::app | std::ios::binary);
+        if (!file.is_open()) {
+            write_internal_log("无法打开日志文件: " + filepath.string());
+            return nullptr;
+        }
+
+        auto result = log_files_.emplace(type_str, std::move(file));
+        return &result.first->second;
+    }
+
+    void LogFileManager::close_expired_handles() {
+        for (auto it = log_files_.begin(); it != log_files_.end(); ) {
+            std::string expected = current_log_filename(it->first);
+            std::filesystem::path expected_path = log_dir_path_ / expected;
+            if (!std::filesystem::exists(expected_path)) {
+                it->second.close();
+                it = log_files_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void LogFileManager::close_all_files() {
+        for (auto& [type, file] : log_files_) {
+            if (file.is_open()) file.close();
+        }
+        log_files_.clear();
     }
 
     std::string LogFileManager::generate_log_filename(const std::string& type_str) {
@@ -360,6 +436,15 @@ namespace MES {
     }
 
     void LogFileManager::archive_log_by_type(const std::string& type_str) {
+        std::lock_guard<std::mutex> lock(file_mutex_);
+
+        // 关闭该类型的持久句柄，避免归档时文件被占用
+        auto it = log_files_.find(type_str);
+        if (it != log_files_.end()) {
+            it->second.close();
+            log_files_.erase(it);
+        }
+
         std::vector<std::filesystem::path> log_files;
         
         for (const auto& entry : std::filesystem::directory_iterator(log_dir_path_)) {
@@ -404,6 +489,7 @@ namespace MES {
     }
 
     void LogFileManager::check_and_archive_by_size() {
+        std::lock_guard<std::mutex> lock(file_mutex_);
         std::vector<std::string> types = {"inf", "log", "war", "err"};
         
         for (const auto& type : types) {
@@ -439,6 +525,7 @@ namespace MES {
     }
 
     void LogFileManager::clean_old_archives() {
+        std::lock_guard<std::mutex> lock(file_mutex_);
         if (config_.max_archive_count == 0 && config_.retention_days == 0) {
             return;
         }
@@ -514,6 +601,8 @@ namespace MES {
     }
 
     void LogFileManager::flush_queue() {
+        // 注意：此函数在 stop() 中 writer 已 join 后调用，无竟态
+        // 在未被公开 flush() 调用时，与 async writer 通过 queue_mutex_ 竞争
         std::lock_guard<std::mutex> lock(queue_mutex_);
         while (!log_queue_.empty()) {
             auto entry = log_queue_.front();
@@ -523,6 +612,8 @@ namespace MES {
     }
 
     void LogFileManager::write_internal_log(const std::string& message) {
+        std::lock_guard<std::mutex> lock(internal_log_mutex_);
+
         auto now = std::chrono::system_clock::now();
         auto time = std::chrono::system_clock::to_time_t(now);
         std::tm tm{};
@@ -534,13 +625,14 @@ namespace MES {
         char time_str[64];
         std::strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &tm);
         
-        std::string log_line = "[" + std::string(time_str) + "] [LOG_MANAGER] " + message + "\n";
+        std::string log_line = "[" + std::string(time_str) + "] [LOG_MANAGER] " + message + "\r\n";
         
         try {
             std::filesystem::path internal_log = log_dir_path_ / "log_manager.txt";
-            std::ofstream file(internal_log, std::ios::app);
+            std::ofstream file(internal_log, std::ios::app | std::ios::binary);
             if (file.is_open()) {
-                file << log_line;
+                file.write(log_line.data(), log_line.size());
+                file.flush();
             }
         } catch (...) {
         }
@@ -613,7 +705,9 @@ unsigned int print(MES::print_type type, std::string str, bool is_internal) {
             MES::get_output_callback()(type, oss.str());
         }
 
-        std::cout << oss.str() << std::endl;
+        std::string console_line = oss.str() + "\n";
+        std::cout.write(console_line.data(), console_line.size());
+        std::cout.flush();
     }
 
     if (type == MES::_log || MES::get_log_enable()) {
@@ -707,7 +801,10 @@ unsigned int print_at(unsigned int row, MES::print_type type, std::string str, b
             MES::get_output_callback()(type, oss.str());
         }
 
-        std::cout << oss.str();
+        {
+            const std::string& print_at_str = oss.str();
+            std::cout.write(print_at_str.data(), print_at_str.size());
+        }
     }
 
     if (type == MES::_log || MES::get_log_enable()) {

@@ -419,7 +419,19 @@ void main() {
                 if (font->get_glyph(codepoint, glyph)) {
                     if (glyph.texture) {
                         rect glyph_rect = {x + glyph.x_offset, y + glyph.y_offset, glyph.width, glyph.height};
-                        draw_texture(glyph.texture.get(), glyph_rect, nullptr, c);
+                        
+                        if (glyph.use_atlas_uv) {
+                            // 使用图集UV坐标绘制子区域
+                            // 计算src rect（像素坐标）
+                            rect src_rect;
+                            src_rect.x = static_cast<int>(glyph.uv_u0 * glyph.texture->get_width());
+                            src_rect.y = static_cast<int>(glyph.uv_v0 * glyph.texture->get_height());
+                            src_rect.width = static_cast<int>((glyph.uv_u1 - glyph.uv_u0) * glyph.texture->get_width());
+                            src_rect.height = static_cast<int>((glyph.uv_v1 - glyph.uv_v0) * glyph.texture->get_height());
+                            draw_texture(glyph.texture.get(), glyph_rect, &src_rect, c);
+                        } else {
+                            draw_texture(glyph.texture.get(), glyph_rect, nullptr, c);
+                        }
                     }
                     x += static_cast<int>(glyph.advance_x);
                 }

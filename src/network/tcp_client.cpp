@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file tcp_client.cpp
  * @brief TCP 客户端实现
  * 
@@ -18,7 +18,7 @@ namespace network {
 /**
  * @brief 默认构造函数
  */
-tcp_client::tcp_client() : socket(protocol_type::tcp) {
+tcp_client::tcp_client() : socket(protocol_type::tcp, socket_config{false, false, false, false, 0, 0, 0}) {
     print(MES::_log, "<TCP_Client> TCP client created");
 }
 
@@ -105,33 +105,32 @@ socket_result tcp_client::connect(const address& addr) {
     sock_addr.sin_port = htons(addr.port);
     sock_addr.sin_addr.s_addr = htonl(addr.to_uint32());
 
-    // 临时禁用非阻塞模式进行连接
-    bool was_non_blocking = config_.non_blocking;
-    if (was_non_blocking) {
-        platform::detail::set_non_blocking(get_handle(), false);
-    }
+    print(MES::_inf, "<TCP_Client> 地址构造: sin_family=" + std::to_string(sock_addr.sin_family) +
+          " sin_port=" + std::to_string(ntohs(sock_addr.sin_port)) +
+          " sin_addr.s_addr=0x" + std::to_string(ntohl(sock_addr.sin_addr.s_addr)));
 
-    // 执行连接
-    auto result = platform::detail::connect_socket(get_handle(), &sock_addr, sizeof(sock_addr));
+    print(MES::_inf, "<TCP_Client> handle=" + std::to_string(get_handle()) +
+          " target=" + std::to_string(addr.octet[0]) + "." +
+          std::to_string(addr.octet[1]) + "." +
+          std::to_string(addr.octet[2]) + "." +
+          std::to_string(addr.octet[3]) + ":" + std::to_string(addr.port));
 
-    // 恢复非阻塞模式
-    if (was_non_blocking) {
-        platform::detail::set_non_blocking(get_handle(), true);
-    }
+    // 发起阻塞式连接（不设置超时）
+    auto connect_result = platform::detail::connect_socket(get_handle(), &sock_addr, sizeof(sock_addr));
 
-    // 处理连接结果
-    if (!result.success) {
+    print(MES::_inf, "<TCP_Client> connect_result.success=" + std::to_string(connect_result.success) +
+          " error_code=" + std::to_string(connect_result.error_code));
+
+    if (!connect_result.success) {
         set_state(socket_state::error);
-        print(MES::_err, "<TCP_Client> Connection failed: " + result.error_message);
-        return result;
+        print(MES::_err, "<TCP_Client> Connection failed: " + connect_result.error_message);
+        return connect_result;
     }
 
-    // 更新状态
     set_state(socket_state::connected);
     remote_address_ = addr;
     print(MES::_inf, "<TCP_Client> Connected to " + addr.to_string());
 
-    // 触发连接回调
     if (on_connected_) {
         on_connected_();
     }

@@ -118,6 +118,10 @@ namespace ui {
         float advance_x = 0.0f;
         float advance_y = 0.0f;
         std::shared_ptr<ui_texture> texture = nullptr;
+        // 图集UV坐标（非零时表示使用图集纹理的子区域）
+        float uv_u0 = 0.0f, uv_v0 = 0.0f;
+        float uv_u1 = 1.0f, uv_v1 = 1.0f;
+        bool use_atlas_uv = false;
     };
 
     // 字体抽象接口

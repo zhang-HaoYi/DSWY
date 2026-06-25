@@ -15,6 +15,7 @@
 #include "udp_socket.hpp"
 #include "network_error.hpp"
 #include "config.hpp"
+#include "http_api.hpp"
 #include <functional>
 
 namespace network {

@@ -1,0 +1,700 @@
+# Window UI 模块：内置控件 API 参考
+
+本文档详细记录 Window UI 所有内置控件的 API，包括 `text_editor`, `panel`, `sidebar`, `text_display`, `text_input`, `context_menu`, `dropdown`, `progress_bar`, `scroll_list` 等。
+
+## 1. 控件概览
+
+| 控件 | 文件 | 行数 | 焦点 | 容器 | 子控件 | 说明 |
+|------|------|------|------|------|--------|------|
+| button | `model/button.h` | ~120 | ✅ | - | - | 基础按钮 |
+| label | `model/label.h` | ~100 | - | - | - | 静态标签 |
+| text_display | `model/text_display.h` | ~300 | - | - | - | 只读文本+自动换行 |
+| text_editor | `model/text_editor.h` | ~1127 | ✅ | - | - | 多行编辑+6高级功能 |
+| text_input | `control/text_input.h` | ~283 | ✅ | - | - | 单行输入+验证+密码 |
+| panel | `model/panel.h` | ~350 | - | ✅ | ✅ | 面板+折叠+子控件管理 |
+| sidebar | `model/sidebar.h` | ~890 | ✅ | - | - | 侧边栏导航 |
+| context_menu | `model/context_menu.h` | ~280 | - | - | - | 右键菜单 |
+| popup | `model/popup.h` | ~250 | - | - | - | 弹出窗口 |
+| toolbar | `model/toolbar.h` | ~150 | - | ✅ | ✅ | 工具栏 |
+| status_bar ¹ | `model/toolbar.h` | ~120 | - | - | - | 状态栏（与toolbar同文件） |
+| checkbox | `model/checkbox.h` | ~130 | ✅ | - | - | 复选框 |
+| slider | `model/slider.h` | ~180 | ✅ | - | - | 滑动条 |
+| progress_bar | `model/progress_bar.h` | ~200 | - | - | - | 进度条+不确定模式 |
+| dropdown | `model/dropdown.h` | ~250 | ✅ | - | - | 下拉菜单+键盘导航 |
+| image | `model/image.h` | ~120 | - | - | - | 图片显示(shared_ptr纹理) |
+| scroll_list | `model/scroll_list.h` | ~200 | - | - | - | 滚动列表 |
+| container | `model/container.h` | ~150 | - | ✅ | ✅ | 容器 |
+| layout | `model/layout.h` | ~180 | - | ✅ | ✅ | 布局管理器 |
+| i18n_label | `model/i18n_label.h` | ~100 | - | - | - | 国际化标签 |
+| i18n_button ¹ | `model/i18n_label.h` | ~120 | ✅ | - | - | 国际化按钮（与i18n_label同文件） |
+| markdown_renderer | `model/markdown_renderer.h` | ~550 | - | - | - | Markdown 渲染控件 |
+| code_renderer | `model/code_renderer.h` | ~350 | - | - | - | 代码语法高亮控件 |
+
+> ¹ 标记的控件与上一行同文件：`status_bar` 定义于 `toolbar.h`，`i18n_button` 定义于 `i18n_label.h`。
+> 物理文件总数 20 个，控件类总数 23 个。
+
+## 2. text_editor（文本编辑器）
+
+### 基本 API（工厂创建，无公开构造函数）
+
+```cpp
+class text_editor : public control_base {
+public:
+    // 工厂注册标识
+    static constexpr control_type get_static_type();
+    static control_base* create();   // 工厂模式返回 control_base*（非 shared_ptr）
+    control_type get_type() const override;
+    
+    // 焦点管理
+    bool is_focusable() const override;
+    bool is_focused() const override;
+    void set_focused(bool f) override;
+    
+    // 文本管理
+    void set_text(const std::string& text);   // 自动按换行符拆分到 lines_ 向量
+    const std::string& get_text() const override;  // 返回缓存拼接文本 cached_text_
+    std::string get_content() const;          // 始终从 lines_ 实时拼接（含换行符）
+    void clear();
+    
+    // 光标（基于行/列坐标）
+    void set_cursor(int line, int col);
+    int get_cursor_line() const;
+    int get_cursor_column() const;
+    
+    // 主题
+    void set_theme(const editor_theme& theme);
+    const editor_theme& get_theme() const;
+    
+    // 事件处理
+    bool handle_event(ui_event& e) override;   //鼠标点击/拖拽/滚动/键盘导航/文本输入
+};
+```
+
+### 高级功能（P3-1 新增，6 功能）
+
+```cpp
+// === P3-1-1: 查找替换 ===
+class text_editor {
+public:
+    void set_search_text(const std::string& text);
+    void set_replace_text(const std::string& text);
+    void set_search_case_sensitive(bool v);
+    void set_search_whole_word(bool v);
+    
+    int find_all();                          // 执行搜索，返回匹配数量
+    void find_next();                        // 跳转到下一处匹配
+    void find_prev();                        // 跳转到上一处匹配
+    void replace_current();                  // 替换当前选中匹配
+    int replace_all();                       // 全部替换，返回替换次数
+    
+    int get_search_result_count() const;
+    int get_current_match_index() const;
+    const std::vector<std::pair<int,int>>& get_search_results() const;  // {行,列} 集合
+};
+
+// === P3-1-2: 自动缩进（硬编码，无用户开关） ===
+// Enter 键自动保持上一行缩进级别
+// 内部辅助: get_line_indent(int line_idx) -> std::string
+// 在 handle_key_event 中硬编码处理
+
+// === P3-1-3: 括号匹配 ===
+class text_editor {
+public:
+    std::pair<int,int> find_matching_bracket() const;  // 返回匹配括号的 {行,列}
+                                                       // 未匹配时返回 {-1, -1}
+    // 支持的括号: () {} [] <>
+    // 仅高亮显示，无自动跳转
+};
+
+// === P3-1-4: 多光标 ===
+class text_editor {
+public:
+    void add_cursor_at_next_match();    // Ctrl+D 添加下一处匹配为额外光标
+    void clear_extra_cursors();
+    const std::vector<std::pair<int,int>>& get_extra_cursors() const;  // {行,列} 集合
+    
+    // 所有额外光标在主光标同步操作时同时生效
+    // 当前仅在搜索匹配模式下支持多光标（Ctrl+D 风格）
+    // Alt+Click / Ctrl+Alt+↑↓ 尚未实现
+};
+
+// === P3-1-5: 代码片段 ===
+class text_editor {
+public:
+    void register_snippet(const std::string& trigger, const std::string& body);
+    bool try_expand_snippet();           // 在当前光标处尝试展开匹配的片段
+    
+    // 键入触发词后 Tab 展开
+    // 内置触发词: for, if, while, class, func
+    // 占位符: 暂不支持 ${1:placeholder} 跳转（仅简单文本替换）
+};
+
+// === P3-1-6: 小地图 ===
+class text_editor {
+public:
+    void set_minimap_visible(bool v);
+    bool is_minimap_visible() const;
+    
+    // 渲染：编辑区右侧缩小版代码视图像素行
+    // 点击小地图跳转到对应行
+    // 无高亮可视区域框，无宽度自定义
+};
+```
+
+### 渲染顺序（P1 修复后）
+
+```
+1. 编辑器背景 fill_rect
+2. 行号栏背景 + 分隔线
+3. 当前行高亮
+4. 行号文本
+5. 括号匹配高亮（匹配的括号背景+前景着色）
+6. 选择区域背景（文本之前绘制） ← P1 修复：选择区域在文本下方
+7. 文本行（语法着色）
+8. 主光标（闪烁）
+9. 额外多光标
+10. 滚动条
+11. 小地图（可选）
+```
+
+### 内部数据结构
+
+```cpp
+// lines_: std::vector<std::string>  // 每行文本独立存储，向量下标即为行号
+// cached_text_: std::string          // get_text() 返回的缓存拼接
+// cursor_line_: int                  // 光标行（0 基）
+// cursor_col_: int                   // 光标列（0 基）
+// selection_rect: 选择区域矩形
+// search_results_: std::vector<std::pair<int,int>>  // 搜索结果 {行,列} 集合
+// snippets_: std::unordered_map<std::string, std::string>  // 代码片段映射
+// extra_cursors_: std::vector<std::pair<int,int>>  // 额外光标集合
+```
+
+## 3. text_display（文本显示）
+
+### 自动换行（P3-3 新增）
+
+```cpp
+class text_display : public control_base {
+public:
+    // ...基础 API（get_text/set_text/aligment/font 等）...
+    
+    // 自动换行（v3.5 新增）
+    void set_word_wrap(bool wrap);
+    bool is_word_wrap() const;
+    
+    // 渲染控制
+    void set_text_aligment(text_aligment align);
+    text_aligment text_aligment() const;
+};
+```
+
+**自动换行行为**：
+- 超出控件宽度时自动折行
+- 中文字符宽度处理：通过 `text_metrics::is_cjk()` 判断，CJK 字符宽度 = 2 × 英文字符宽度
+- 按空格分词折行（英文），按字符折行（中文/日文）
+- 多行渲染支持最大行数限制
+
+## 4. text_input（文本输入）
+
+**文件**：`control/text_input.h`（283 行，继承 `control_base`）
+
+```cpp
+class text_input : public control_base {
+public:
+    // 工厂注册标识（无公开构造函数）
+    static constexpr control_type get_static_type();
+    static control_base* create();
+    control_type get_type() const override;
+    
+    // 文本管理
+    void set_text(const std::string& text) override;
+    std::string get_text() const override;
+    void clear();
+    
+    // 密码模式
+    void set_password_mode(bool password);
+    bool is_password_mode() const;
+    
+    // 限制
+    void set_max_length(size_t max_len);
+    size_t get_max_length() const;
+    
+    // 只读
+    void set_read_only(bool read_only);
+    bool is_read_only() const;
+    
+    // 验证器
+    using validator_fn = std::function<bool(const std::string&)>;
+    void set_validator(validator_fn validator);
+    
+    // 占位符
+    void set_placeholder(const std::string& text);
+    std::string get_placeholder() const;
+    
+    // 回调
+    using callback = std::function<void()>;
+    void set_on_change(callback fn);
+    void set_on_submit(callback fn);       // Enter 键
+    
+    // 焦点
+    bool is_focusable() const override;
+    void set_focused(bool focused) override;
+    bool is_focused() const override;
+    
+    // 样式（API 审查 v3 统一）
+    void set_style(const style_variant& s);
+    style_variant get_style() const;
+    void set_font_family(const std::string& family);
+    std::string get_font_family() const;
+    void set_font_size(float size);
+    float get_font_size() const;
+    void set_font(const font_spec& spec);
+    font_spec get_font() const override;
+};
+```
+
+## 5. context_menu（上下文菜单）
+
+```cpp
+class context_menu : public control_base {
+public:
+    // 工厂创建
+    static constexpr control_type get_static_type();
+    static control_base* create();
+    
+    // 添加菜单项
+    void add_item(const menu_item& item);                       // 完整配置项
+    void add_item(const std::string& text,
+                  std::function<void()> callback,
+                  const std::string& shortcut = "");             // 快速添加
+    void add_action(const std::string& text,
+                    std::function<void()> callback,
+                    const std::string& shortcut = "");            // 别名
+    void add_separator();
+    void clear_items();
+    
+    // 显示控制
+    void show_at(int x, int y);
+    void hide();
+    bool is_visible() const;
+    
+    // 滚动
+    void set_max_visible_items(int count);
+    int max_visible_items() const;
+    
+    // 自动定位边界
+    void set_window_bounds(int w, int h);
+    
+    // 字体
+    void set_font(ui_font* font);
+    ui_font* get_font() const;
+    
+    // 菜单项数据结构
+    struct menu_item {
+        std::string text;
+        bool is_separator = false;
+        bool enabled = true;
+        std::function<void()> callback;
+        std::string shortcut;
+        color text_color;
+        int icon_id = -1;           // 预留图标索引
+        color icon_color = color::transparent();
+    };
+};
+
+// 键盘导航: ↑↓ 遍历（跳过分隔符）, Enter 确认, Escape 取消
+// 自动位置调整：超出窗口边界自动偏移
+// 滚动条：项数超过 max_visible_items 时自动显示
+```
+
+## 6. dropdown（下拉菜单）
+
+```cpp
+class dropdown : public control_base {
+public:
+    // 工厂创建
+    static constexpr control_type get_static_type();
+    static control_base* create();
+    
+    // 菜单项管理
+    void add_item(const std::string& text);
+    void add_separator();
+    void clear_items();
+    int item_count() const;
+    const std::string& item_at(int idx) const;
+    
+    // 选择
+    int selected_index() const;
+    std::string selected_text() const;
+    void set_selected_index(int index);
+    void set_selected_text(const std::string& text);
+    
+    // 展开/收起
+    bool is_open() const;
+    bool is_dropup() const;              // 自动向上展开（窗口底部空间不足时）
+    void set_container_bounds(const rect& bounds);  // 父容器边界，用于自动定位
+    void open_popup();
+    void close_popup();
+    void toggle_popup();
+    
+    // 内部事件转发
+    bool handle_popup_click(int mx, int my);
+    void handle_popup_hover(int mx, int my);
+    
+    // 回调
+    using select_handler = std::function<void(int index)>;
+    void on_select(select_handler fn);
+    using popup_handler = std::function<void()>;
+    void on_open(popup_handler fn);
+    void on_close(std::function<void()> fn);
+    
+    // 样式
+    void set_style(const dropdown_style& s);
+    dropdown_style get_style() const;
+    void set_font_size(int size);
+    int get_font_size() const;
+};
+
+// dropdown_style 结构
+struct dropdown_style {
+    color arrow_color = color{180, 180, 180, 255};
+    color hover_item_bg = color{230, 230, 240, 255};
+    color selected_item_bg = color{200, 200, 220, 255};
+    color selected_text_color = color{50, 50, 80, 255};
+    color popup_bg = color{255, 255, 255, 255};
+    color popup_border = color{180, 180, 180, 255};
+    int item_height = 26;
+    int popup_max_height = 200;
+    int arrow_size = 8;
+    int padding_left = 10;
+};
+
+// 键盘导航: ↑↓ 跳过分隔符, Enter 确认, Escape 取消
+// Home → 第一项, End → 最后一项
+// 自动上展开: 弹出框底部超出容器边界时自动向上展开
+// 运行时间色: 通过 theme_manager MD3 palette 解析
+```
+
+## 7. progress_bar（进度条）
+
+### 不确定模式（P3-3 新增）
+
+```cpp
+class progress_bar : public control_base {
+public:
+    void set_value(float value);        // 0.0 ~ 1.0
+    float value() const;
+    
+    // 不确定模式（v3.5 新增）
+    void set_indeterminate(bool ind);
+    bool is_indeterminate() const;
+    void update(float dt) override;     // 条纹循环移动
+    
+    // 颜色
+    void set_bar_color(color c);
+    void set_bg_color(color c);
+    void set_trail_color(color c);      // 尾迹渐变
+    
+    // 文本
+    void set_show_text(bool show);
+    void set_format(const std::string& fmt);
+};
+```
+
+**不确定模式动画**：
+- `update(float dt)` 驱动条纹循环移动偏移量
+- 条纹从左到右持续循环，模拟「加载中」
+- 尾迹渐变效果：`set_trail_color()` 设置尾迹色
+
+## 8. scroll_list（滚动列表）
+
+### 滚动条
+
+```cpp
+class scroll_list : public control_base {
+public:
+    void add_item(const std::string& text);
+    void remove_item(int index);
+    void clear_items();
+    
+    // 滚动
+    void set_scroll_position(float pos);
+    float scroll_position() const;
+    void scroll_to(int index);
+    void scroll_to_bottom();
+    
+    // 选择
+    int selected_index() const;
+    void set_selected(int index);
+    
+    // 虚拟滚动（大量数据时）
+    void set_virtual_mode(bool virtual_mode);
+    void set_total_items(size_t count);
+};
+```
+
+## 9. image（图片控件）
+
+### 纹理生命周期
+
+```cpp
+class image : public control_base {
+public:
+    // 设置纹理（共享所有权，v4.0）
+    void set_texture(std::shared_ptr<ui_texture> tex);
+    void set_texture_from_file(const std::string& path);
+    
+    // 缩放模式
+    void set_fit_mode(fit_mode mode);    // fill, fit, stretch, none
+    fit_mode fit_mode() const;
+    
+    // 获取原始纹理
+    // 兼容旧接口：raw_texture() 返回裸指针（不拥有所有权）
+    ui_texture* raw_texture() const;
+};
+```
+
+**设计变更（P2 修复 → v4.0）**：
+- `set_texture()` 使用 `shared_ptr<ui_texture>`（替代裸指针）
+- `raw_texture()` 返回裸指针（兼容旧接口，不拥有所有权）
+- 资源生命周期由 `shared_ptr` 管理，无悬垂风险
+
+---
+
+## 10. markdown_renderer（Markdown 渲染控件）
+
+| 项目 | 值 |
+|------|----|
+| 类型枚举 | `control_type::markdown_renderer` |
+| 头文件 | `control/model/markdown_renderer.h` |
+| 继承 | `control_base` |
+| 功能 | 解析并渲染 Markdown 文本，支持标题/粗体/代码块 |
+
+### API
+
+```cpp
+class markdown_renderer : public control_base {
+public:
+    // 工厂注册标识
+    static constexpr control_type get_static_type();
+    static control_base* create();
+    control_type get_type() const override;
+
+    // 核心接口
+    void set_markdown(const std::string& md);   // 设置 markdown 内容
+    const std::string& get_markdown() const;
+
+    // 打字机模式（AI 流式输出）
+    void set_typewriter_mode(bool enable);     // 启用打字机流式输出
+    void set_typewriter_speed(float chars_per_sec); // 设置打字机速度（字符/秒）
+    void update(float dt);                     // 动画帧更新（打字机推进）
+    void skip_to_end();                        // 跳过打字机动画
+    bool is_complete() const;                  // 打字机是否完成
+
+    // 字体/排版配置
+    void set_font_size(int size);
+    void set_font_family(const std::string& family);
+    void set_headline_font_size(int h1, int h2, int h3);
+    void set_color(const color& text_color);
+
+    // 代码块主题
+    void set_code_theme(const code_theme& theme);
+
+    // 渲染
+    void render(ui_renderer* renderer) override;
+
+    // 焦点
+    bool is_focusable() const override;        // 返回 false
+
+    // 回调
+    void set_on_complete(std::function<void()> callback);
+};
+```
+
+### 支持的 Markdown 元素（一期）
+
+| 元素 | 语法 | 渲染方式 |
+|------|------|---------|
+| 标题 | `# H1` `## H2` `### H3` | 大号字体 + 加粗 + 上边距 |
+| 段落 | 普通文本 | 自动换行绘制 |
+| 粗体 | `**text**` | font_bold = true |
+| 斜体 | `*text*` | font_italic = true |
+| 行内代码 | `` `code` `` | 等宽字体 + 背景色块 |
+| 代码块 | ` ```lang ... ``` ` | 语法高亮 + 行号 + 圆角背景 |
+| 无序列表 | `- item` | 缩进 + 圆点标记 |
+| 分隔线 | `---` | 横线 |
+
+### 内部架构
+
+```
+markdown_renderer
+  ├── Markdown 解析器（内部 struct）
+  │   ├── parse(const string&) → Block 数组
+  │   └── Block 类型: h1/h2/h3, paragraph, code_block, list_item
+  │
+  ├── 渲染器
+  │   ├── 遍历 Block[]
+  │   ├── 普通文本: 绘制带格式文本（粗体/斜体/行内代码）
+  │   ├── 标题:    大号字体 + 加粗 + 上边距
+  │   └── 代码块:  调用 code_renderer 渲染逻辑
+  │
+  └── 打字机动画
+       ├── 逐字符推进 current_display_length
+       └── 控制每帧 reveal 速度
+```
+
+## 11. code_renderer（代码语法高亮控件）
+
+| 项目 | 值 |
+|------|----|
+| 类型枚举 | `control_type::code_renderer` |
+| 头文件 | `control/model/code_renderer.h` |
+| 继承 | `control_base` |
+| 功能 | 显示带语法高亮的代码片段，支持多语言 |
+
+### API
+
+```cpp
+class code_renderer : public control_base {
+public:
+    // 工厂注册标识
+    static constexpr control_type get_static_type();
+    static control_base* create();
+    control_type get_type() const override;
+
+    // 核心接口
+    void set_code(const std::string& code, const std::string& language = "");
+    const std::string& get_code() const;
+    const std::string& get_language() const;
+
+    // 配置
+    void set_show_line_numbers(bool show);     // 显示/隐藏行号
+    void set_font_size(int size);              // 设置字体大小
+    void set_word_wrap(bool wrap);             // 自动换行
+
+    // 主题
+    void set_theme(const code_theme& theme);
+    const code_theme& get_theme() const;
+
+    // 语言注册表
+    void set_language_registry(const std::string& lang, const language_registry& reg);
+
+    // 渲染
+    void render(ui_renderer* renderer) override;
+
+    // 焦点
+    bool is_focusable() const override;        // 返回 false
+};
+```
+
+### code_theme 结构
+
+```cpp
+struct code_theme {
+    color keyword_color;       // 关键字
+    color string_color;        // 字符串字面量
+    color comment_color;       // 注释
+    color number_color;        // 数字
+    color preprocessor_color;  // 预处理器
+    color operator_color;      // 操作符
+    color bg_color;            // 代码块背景
+    color text_color;          // 普通文本
+    color line_number_color;   // 行号颜色
+    color border_color;        // 边框颜色
+    int  border_radius;        // 圆角
+
+    int font_size;
+    int line_height;
+    int gutter_width;
+    std::string font_family;
+
+    void apply_theme();        // 从 theme_manager 同步
+};
+```
+
+### 初期支持语言
+
+| 语言 | 分词方式 |
+|------|---------|
+| cpp   | 复用 text_editor 现有 `highlight_cpp_line()` |
+| js    | 新写简易 tokenizer (关键字+字符串+注释+正则) |
+| python | 新写简易 tokenizer (关键字+字符串+注释+缩进) |
+
+---
+
+## 12. panel（面板 + 分割面板）
+
+**文件**：`model/panel.h` | **控件类**：`panel` + `split_panel`
+
+### panel — 容器面板
+
+```cpp
+class panel : public control_base {
+public:
+    void set_title(const std::string& title);
+    const std::string& get_title() const;
+
+    // 子控件管理
+    void add_child(control_base* child);
+    void remove_child(control_base* child);
+    void clear_children();
+    const std::vector<control_base*>& children() const override;
+
+    // 折叠功能
+    void set_collapsible(bool enabled);
+    void set_collapsed(bool collapsed);
+    void toggle_collapsed();
+
+    // 布局（v4.2.0 新增）
+    rect get_content_rect() const;          // 返回内容区（减去标题栏）
+    void on_parent_resize(const rect& available) override;  // 通知子控件新内容区
+};
+```
+
+### split_panel — 分割面板
+
+```cpp
+class split_panel : public control_base {
+public:
+    void set_orientation(orientation o);    // horizontal / vertical
+    void set_split_position(int pos);       // 手动设置分割位置（清除比例）
+    int get_split_position() const;         // 比例模式时动态计算
+
+    // 比例模式（v4.2.0 新增）：resize 时自动保持比例
+    void set_split_ratio(float ratio);      // 0.05 ~ 0.95
+    float get_split_ratio() const;
+
+    rect get_first_panel_rect() const;
+    rect get_second_panel_rect() const;
+};
+```
+
+---
+
+## 13. container（通用容器）
+
+**文件**：`model/container.h`
+
+```cpp
+class container : public control_base {
+public:
+    // 子控件管理
+    void add_child(control_base* child);
+    void remove_child(control_base* child);
+    void clear_children();
+    const std::vector<control_base*>& children() const override;
+
+    // 滚动
+    void set_scroll_offset(int x, int y);
+    void set_scrollable(bool s);
+
+    // 布局（v4.2.0 新增）
+    virtual rect get_content_rect() const;  // 返回内容区（默认= bounds）
+    void layout_children(int depth = 0);    // 递归通知子控件布局变化
+};
+```
+
+---
+
+**下一节**：[主题、窗口适配器、后端实现文档](06_api_theme_adapter_backend.md)。

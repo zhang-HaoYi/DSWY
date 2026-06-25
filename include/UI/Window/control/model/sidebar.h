@@ -441,8 +441,8 @@ private:
         renderer->draw_rect(search_rect, style_.search_bg);
         renderer->draw_rect(search_rect, color::transparent(), style_.search_border);
 
-        // 搜索图标
-        renderer->draw_text("\u{1F50D}",
+        // 搜索图标（使用普通字符，避免 emoji 渲染问题）
+        renderer->draw_text("[S]",
             point(search_rect.x + 8, search_rect.y + (search_rect.height - 14) / 2),
             font_manager::instance().get_default_font(), style_.search_text);
 

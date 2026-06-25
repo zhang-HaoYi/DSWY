@@ -93,6 +93,10 @@ namespace ui {
                 return;
             }
             m_ui_context.reset();
+            if (m_owns_window && m_window) {
+                delete m_window;
+                m_window = nullptr;
+            }
             m_initialized = false;
         }
 

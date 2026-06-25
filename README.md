@@ -3,7 +3,7 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.4.0
-**更新日期**: 2026-06-17
+**更新日期**: 2026-06-23
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -175,7 +175,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏 | STATIC | [docs](docs/ui/window_ui/) |
+| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎 | STATIC | [docs](docs/ui/window_ui/) |
 | [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 差异渲染、UTF-8/CJK、交互控件、OpenCode 主题 | HEADER_ONLY | — |
 
 ## 外部依赖
@@ -394,7 +394,7 @@ My_lib/
 │   ├── test_rhi_opengl.cpp   # OpenGL 后端测试
 │   ├── test_rhi_dx12.cpp     # DX12 后端测试
 │   ├── test_terminal_ui.cpp  # 终端 UI 单元测试（40 项）
-│   ├── test_window_ui.cpp    # 窗口 UI 单元测试（52 项）
+│   ├── test_window_ui.cpp    # 窗口 UI 单元测试（91 项）
 │   ├── test_theme.cpp        # 主题与 API 一致性测试（40 项）
 │   ├── test_thread.cpp       # 线程池测试
 │   ├── test_config.cpp       # 配置管理测试
@@ -501,7 +501,7 @@ cmake --build build --target ai_cli
 | `test_rhi_opengl.cpp` | OpenGL 后端测试 |
 | `test_rhi_dx12.cpp` | DX12 后端测试 |
 | `test_terminal_ui.cpp` | 终端 UI 单元测试（40 项） |
-| `test_window_ui.cpp` | 窗口 UI 单元测试（52 项） |
+| `test_window_ui.cpp` | 窗口 UI 单元测试（91 项） |
 | `test_theme.cpp` | 主题与 API 一致性测试（40 项） |
 | `test_thread.cpp` | 线程池测试 |
 | `test_config.cpp` | 配置管理测试 |
@@ -527,6 +527,7 @@ cmake --build build --target ai_cli
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-06-23 | **Window UI 窗口自适应拉伸布局引擎** — stretch_mode 5 种模式（manual/fill/fill_h/fill_v/anchor）、control_base::on_parent_resize、container::layout_children 递归传播、scene::on_resize 触发布局、window_context resize 事件拦截、split_panel 比例模式（resize 时自动保持比例）、11 项 A10 测试 91/91 通过 |
 | 2026-06-17 | **Window UI Sidebar 侧边栏控件 + Panel 扩展** — sidebar 多级嵌套导航、双边缘拖拽、搜索过滤、键盘导航、折叠图标模式；Panel 新增子控件管理 + 折叠功能；sidebar_style 主题集成；零错误编译通过 |
 | 2026-06-16 | **Window UI 审查报告 P3 长期优化（6/7 项完成）** — 字符度量抽象层（消除 12 处硬编码）、事件转换器 SDL 解耦、Mock 渲染器、TAB 焦点导航、子控件遍历接口、text_editor 6 项功能（查找替换/自动缩进/括号匹配/多光标/代码片段/小地图） |
 | 2026-06-15 | **Window UI 审查报告 P0+P1+P2 修复** — Phase B 崩溃修复、clipboard Shell 注入修复（popen）、TEXTINPUT 路由修复、Unicode 支持（CF_UNICODETEXT）、text_editor 渲染顺序修正、font_manager 析构安全、borderless 悬垂修复 |

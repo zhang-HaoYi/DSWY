@@ -18,8 +18,11 @@ endif()
 
 add_library(mylib_ui_rhi STATIC
     rhi_backend_register.cpp
+    rhi_ui_context.cpp
     rhi_ui_font_impl.cpp
     rhi_ui_renderer.cpp
+    rhi_ui_texture_impl.cpp
+    glyph_atlas.cpp
     stb_impl.cpp
 )
 

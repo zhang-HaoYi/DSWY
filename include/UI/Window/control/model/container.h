@@ -97,6 +97,26 @@ public:
         if (y) *y = (*y) - child->get_bounds().y + scroll_y_;
     }
 
+    // ===== 布局 =====
+    /// 返回内容区边界（子控件可用区域），默认等于 bounds_
+    virtual rect get_content_rect() const {
+        return bounds_;
+    }
+
+    /// 通知所有子控件可用空间变化，触发布局重算
+    void layout_children(int depth = 0) {
+        if (depth > 32) return;  // 防止无限递归
+        rect content = get_content_rect();
+        for (auto* child : children_) {
+            if (!child) continue;
+            child->on_parent_resize(content);
+            // 递归传播：如果子控件也是容器，继续向下传播
+            if (child->get_type() == control_type::container) {
+                static_cast<container*>(child)->layout_children(depth + 1);
+            }
+        }
+    }
+
     // ===== 子控件迭代（仅遍历，不修改事件处理） =====
     // 由场景负责将事件派发给子控件
 

@@ -24,6 +24,10 @@ target_link_libraries(example_thread PRIVATE mylib_thread)
 add_executable(example_network test_network.cpp)
 target_link_libraries(example_network PRIVATE mylib_network)
 
+# 测试 HTTP API 模块
+add_executable(test_http_api test_http_api.cpp)
+target_link_libraries(test_http_api PRIVATE mylib_network)
+
 # 测试进程通信模块
 add_executable(example_communication test_communication.cpp)
 target_link_libraries(example_communication PRIVATE mylib_communication)
@@ -234,4 +238,80 @@ if(TARGET mylib_message_node)
     add_executable(test_message_node test_message_node.cpp)
     target_link_libraries(test_message_node PRIVATE mylib_message_node)
 endif()
+
+# ============================================================
+# message模块全面自动化测试程序
+# ============================================================
+add_executable(test_message_comprehensive test_message_comprehensive.cpp)
+target_link_libraries(test_message_comprehensive PRIVATE mylib_message)
+target_compile_options(test_message_comprehensive PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+
+# 如果Node子系统可用，链接额外依赖
+if(TARGET mylib_message_node)
+    target_link_libraries(test_message_comprehensive PRIVATE mylib_message_node)
+    target_compile_definitions(test_message_comprehensive PRIVATE MYLIB_NODE_ENABLED)
+endif()
+
+# ============================================================
+# 非阻塞 connect + select 测试
+# ============================================================
+add_executable(test_nonblocking_connect test_nonblocking_connect.cpp)
+target_link_libraries(test_nonblocking_connect PRIVATE mylib_network)
+
+# ============================================================
+# tcp_client 连接测试
+# ============================================================
+add_executable(test_tcpclient_direct test_tcpclient_direct.cpp)
+target_link_libraries(test_tcpclient_direct PRIVATE mylib_network)
+
+add_executable(test_tcpclient_nothreadpool test_tcpclient_nothreadpool.cpp)
+target_link_libraries(test_tcpclient_nothreadpool PRIVATE mylib_network)
+
+add_executable(test_select_debug test_select_debug.cpp)
+target_link_libraries(test_select_debug PRIVATE mylib_network)
+
+add_executable(test_server_debug test_server_debug.cpp)
+target_link_libraries(test_server_debug PRIVATE mylib_network)
+
+add_executable(test_socket_creation test_socket_creation.cpp)
+target_link_libraries(test_socket_creation PRIVATE mylib_network)
+
+add_executable(test_tcpclient_flow test_tcpclient_flow.cpp)
+target_link_libraries(test_tcpclient_flow PRIVATE mylib_network)
+
+add_executable(test_server_thread test_server_thread.cpp)
+target_link_libraries(test_server_thread PRIVATE mylib_network)
+
+add_executable(test_platform_socket test_platform_socket.cpp)
+target_link_libraries(test_platform_socket PRIVATE mylib_network)
+
+add_executable(test_server_accept_debug test_server_accept_debug.cpp)
+target_link_libraries(test_server_accept_debug PRIVATE mylib_network)
+
+add_executable(test_two_clients test_two_clients.cpp)
+target_link_libraries(test_two_clients PRIVATE mylib_network)
+
+add_executable(test_socket_open_vs_create test_socket_open_vs_create.cpp)
+target_link_libraries(test_socket_open_vs_create PRIVATE mylib_network)
+
+add_executable(test_client_close_first test_client_close_first.cpp)
+target_link_libraries(test_client_close_first PRIVATE mylib_network)
+
+add_executable(test_server_state test_server_state.cpp)
+target_link_libraries(test_server_state PRIVATE mylib_network)
+
+add_executable(test_second_client_compare test_second_client_compare.cpp)
+target_link_libraries(test_second_client_compare PRIVATE mylib_network)
+
+add_executable(test_socket_open_after_first test_socket_open_after_first.cpp)
+target_link_libraries(test_socket_open_after_first PRIVATE mylib_network)
+
+add_executable(test_tcpclient_no_print test_tcpclient_no_print.cpp)
+target_link_libraries(test_tcpclient_no_print PRIVATE mylib_network)
+
+add_executable(test_network_full test_network_full.cpp)
+target_link_libraries(test_network_full PRIVATE mylib_network)
+
+add_executable(test_http_functional test_http_functional.cpp)
+target_link_libraries(test_http_functional PRIVATE mylib_network)
 

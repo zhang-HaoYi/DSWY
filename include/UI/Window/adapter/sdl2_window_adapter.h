@@ -4,6 +4,7 @@
 #include "../backend/sdl2/sdl2_context.h"
 #include "../backend/sdl2/sdl2_renderer.h"
 #include "../backend/sdl2/sdl2_device.h"
+#include "../core/font_manager.h"
 #include "../../../rhi/sdl2/window.h"
 #include "../../../rhi/sdl2/event.h"
 #include <SDL2/SDL.h>
@@ -78,6 +79,9 @@ namespace ui {
 
             setup_event_forwarding();
 
+            // 设置 font_manager 的 device，使控件能获取默认字体
+            font_manager::instance().set_device(m_ui_context->get_device());
+
             m_initialized = true;
             return true;
         }
@@ -96,9 +100,16 @@ namespace ui {
                 m_sdl_renderer = nullptr;
             }
 
-            // 注意：不在这里调用 TTF_Quit 和 IMG_Quit
-            // 因为SDL2窗口可能还需要它们
-            // 由 sdl2::window 的析构函数负责清理
+            // 3. 销毁窗口（如果由适配器拥有）
+            //    m_window 是 sdl2::window*，其析构函数负责：
+            //    - 销毁 event_dispatcher
+            //    - 销毁 SDL_Renderer（如果由 sdl2::window 创建）
+            //    - 销毁 SDL_Window
+            //    - 调用 TTF_Quit / IMG_Quit / SDL_Quit
+            if (m_owns_window && m_window) {
+                delete m_window;
+                m_window = nullptr;
+            }
 
             m_initialized = false;
         }
