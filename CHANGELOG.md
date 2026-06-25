@@ -2,8 +2,104 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.3.0
-**更新日期**: 2026-06-16
+**最新版本**: 1.5.1
+**更新日期**: 2026-06-25
+
+---
+
+## [2026-06-25] - Network 字节序修复与全量测试
+
+### 修复
+- `ipv4_address::to_uint32()`: octet 位移方向反了，导致返回小端序值而非主机序，
+  使 `htonl(to_uint32())` 计算出错误 IP 地址（1.0.0.127 而非 127.0.0.1），
+  引发 `tcp_client::connect()` 连接超时 (WSAETIMEDOUT 10060)。
+  同步修复 `ipv4_address(uint32_t, uint16_t)` 构造函数字节序。
+- `src/network/CMakeLists.txt`: 添加 `MYLIB_STATIC` 定义，确保静态库编译时
+  `MYLIB_API` 为空宏，避免 `__declspec(dllimport)` 错误标记。
+
+### 新增
+- `test_network_full.cpp`: 网络模块全量功能测试（ipv4_address、socket 打开/关闭、
+  tcp_client/tcp_server 回环、多客户端并发、UDP 收发）
+- `test_http_functional.cpp`: HTTP 客户端/服务器功能测试（GET/POST、路由匹配、
+  大请求体传输）
+
+## [2026-06-24] - Network HTTP API 子模块
+
+### 新增
+- **HTTP 核心层** (`network/core/`):
+  - `http_types.hpp`: HTTP 方法（GET/POST/PUT/DELETE/HEAD/OPTIONS/PATCH）、状态码、MIME 类型
+  - `url_parser.hpp`: URL 解析、编码/解码、查询参数构建
+  - `http_request.hpp`: HTTP 请求模型，Builder 模式构建
+  - `http_response.hpp`: HTTP 响应模型，状态码分类判断
+  - `http_parser.hpp`: HTTP 协议解析器（请求/响应、chunked 编码）
+  - `multipart.hpp`: Multipart/form-data 编码器，支持流式进度回调
+  - `redirect_handler.hpp`: 重定向链路跟踪（最多 20 次）
+  - `auth_handler.hpp`: 鉴权处理器（Basic/Bearer/自定义）
+  - `http_exception.hpp`: HTTP 异常层级（超时/TLS/重定向限制/协议错误）
+  - `http_connection.hpp`: HTTP 连接封装 + 线程安全连接池
+- **HTTP API 层** (`network/api/`):
+  - `http_client.hpp`: 7 种 HTTP 方法、同步/异步、文件上传/下载、可插拔鉴权
+  - `http_server.hpp`: 路径路由（精确/前缀/正则）、中间件、错误处理、优雅关闭
+- **统一入口**: `http_api.hpp` 统一包含所有 HTTP 相关头文件
+- **单元测试**: `test_http_api.cpp` 覆盖 URL 解析、请求构建、响应解析、Multipart 编码、重定向、鉴权、异常体系
+
+### 架构
+- 核心层 (`core/`) 不依赖传输层，可独立使用
+- API 层 (`api/`) 封装连接池和高层接口
+- 异常层级：`http_exception` → `http_connect_timeout` / `http_tls_error` / `http_redirect_limit_exceeded` / `http_protocol_error` / `http_connection_failed`
+
+---
+
+## [2026-06-23] - Window UI: 窗口自适应拉伸布局引擎
+
+### 新增
+- **`stretch_mode` 枚举** (`ui_types.h`): manual / fill / fill_h / fill_v / anchor — 5 种布局拉伸模式
+- **`control_base` 布局 API**:
+  - `set_stretch_mode()` / `get_stretch_mode()` — 设置/获取拉伸模式
+  - `on_parent_resize(rect)` — 父容器通知可用空间变化（虚方法，默认按 stretch_mode 自动调整 bounds）
+  - `set_anchor(x, y)` — anchor 模式参考原点
+- **`container` 布局传播**:
+  - `get_content_rect()` — 虚方法，返回子控件可用区域（默认等于 bounds）
+  - `layout_children(depth)` — 递归通知所有子控件布局变化（深度保护 32 层）
+- **`scene` 布局触发**:
+  - `on_resize(w, h)` — 更新场景尺寸 + 触发 `layout_all_controls()`
+  - `layout_all_controls()` — 遍历所有根控件调用 `on_parent_resize()`
+- **`window_context` resize 事件**: `drain_events()` 拦截 `window_resize` → 调用 `scene::on_resize()`
+- **`panel` 布局适配**: `on_parent_resize()` 覆写，通知子控件使用新内容区
+- **`split_panel` 比例模式**:
+  - `set_split_ratio(float)` / `get_split_ratio()` — resize 时自动保持比例
+  - 向后兼容：手动 `set_split_position(int)` 清除比例
+- **11 项 A10 单元测试**: stretch_mode 5 种模式 / split_panel 比例 / scene resize / container 递归
+
+### 测试
+- 91/91 测试全部通过（含 11 项新增 A10）
+
+---
+
+## [2026-06-23] - RHI Step 10: 字形图集 + 公有头 GL 泄漏修复
+
+### 新增
+- **`glyph_atlas.h/cpp`**: 字形图集管理器 — shelf packing 算法，CPU 端像素缓冲 + 脏时上传 GPU
+  - `atlas_glyph_entry`: 图集条目（UV 坐标 + 像素位置 + 字形度量）
+  - `pack_glyph()`: 将字形打包到图集，自动增长
+  - `flush_to_gpu()`: 脏时上传整个图集到 GPU
+  - `atlas_texture`: 图集纹理包装器，提供 `ui_texture` 接口
+- **`ui_glyph` 增强**: 新增 `use_atlas_uv` / `uv_u0/v0/u1/v1` 字段，支持子区域纹理坐标
+
+### 重构
+- **`rhi_ui_font_impl` 集成图集**:
+  - `rasterize_glyph()` 优先打包到图集，降级为 legacy GL 纹理
+  - `fill_glyph_from_data()` 设置 UV 坐标
+- **`rhi_ui_renderer::draw_text()`**: 支持图集 UV 子区域绘制
+- **公有头 GL 泄漏修复**:
+  - `rhi_ui_font_impl.h`: 移除 `#include <GL/glew.h>`
+  - `rhi_ui_texture_impl.h`: 移除 `#include <GL/glew.h>` 和 `GLuint` 类型
+  - GL 实现提取到 `rhi_ui_texture_impl.cpp`，头文件仅声明接口
+- **`rhi_ui_context::present()`**: 内联 `glFlush()` 移至 `rhi_ui_context.cpp`
+
+### 构建验证
+- `mylib_ui_rhi` 零错误编译通过
+- `mylib_ui_core` 零错误编译通过
 
 ---
 

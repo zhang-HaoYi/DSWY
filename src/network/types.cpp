@@ -69,10 +69,10 @@ ipv4_address::ipv4_address(const std::string& ip_string) : port(0) {
 }
 
 ipv4_address::ipv4_address(uint32_t ip, uint16_t p) : port(p) {
-    octet[0] = static_cast<uint8_t>((ip >> 0) & 0xFF);
-    octet[1] = static_cast<uint8_t>((ip >> 8) & 0xFF);
-    octet[2] = static_cast<uint8_t>((ip >> 16) & 0xFF);
-    octet[3] = static_cast<uint8_t>((ip >> 24) & 0xFF);
+    octet[0] = static_cast<uint8_t>((ip >> 24) & 0xFF);
+    octet[1] = static_cast<uint8_t>((ip >> 16) & 0xFF);
+    octet[2] = static_cast<uint8_t>((ip >> 8) & 0xFF);
+    octet[3] = static_cast<uint8_t>((ip >> 0) & 0xFF);
 }
 
 std::string ipv4_address::to_string() const {
@@ -86,10 +86,10 @@ std::string ipv4_address::to_string() const {
 }
 
 uint32_t ipv4_address::to_uint32() const {
-    return (static_cast<uint32_t>(octet[0]) |
-            (static_cast<uint32_t>(octet[1]) << 8) |
-            (static_cast<uint32_t>(octet[2]) << 16) |
-            (static_cast<uint32_t>(octet[3]) << 24));
+    return (static_cast<uint32_t>(octet[0]) << 24) |
+           (static_cast<uint32_t>(octet[1]) << 16) |
+           (static_cast<uint32_t>(octet[2]) << 8)  |
+           static_cast<uint32_t>(octet[3]);
 }
 
 bool ipv4_address::is_valid() const {
