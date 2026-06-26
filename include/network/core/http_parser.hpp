@@ -13,6 +13,7 @@
 #include <vector>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include "config.hpp"
 
@@ -37,6 +38,18 @@ public:
      * @return 解析后的请求对象
      */
     static request parse_request(const std::string& raw);
+
+    /**
+     * @brief 尝试从流式缓冲区解析一个完整的 HTTP 请求
+     *
+     * 用于服务器场景：TCP 数据可能分块到达，本方法判断缓冲区中是否包含
+     * 一个完整的请求（头部 + Content-Length 指定的 body）。
+     *
+     * @param buffer 累积的原始数据
+     * @param consumed 输出本请求消耗的字节数（含头部和 body）
+     * @return 完整请求对象；数据不足时返回 std::nullopt
+     */
+    static std::optional<request> try_parse_request(const std::string& buffer, size_t& consumed);
 
     /**
      * @brief 从原始文本解析 HTTP 响应

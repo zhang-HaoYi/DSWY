@@ -126,13 +126,125 @@ request http_parser::parse_request(const std::string& raw) {
     }
     req.headers = parse_headers(remaining_headers);
 
-    // 设置 body
+    // 解析 URL 中的 path 与 query string，填充 query_params
+    // 注意：请求行中的 URL 通常是相对路径（如 /echo?msg=test），
+    // url::parse 仅支持完整 URL，因此这里手动剥离 query string 后解析参数
+    {
+        std::string query_str;
+        auto qmark = req.url_.find('?');
+        if (qmark != std::string::npos) {
+            query_str = req.url_.substr(qmark + 1);
+            // 去掉 fragment（若有）
+            auto hash = query_str.find('#');
+            if (hash != std::string::npos) {
+                query_str = query_str.substr(0, hash);
+            }
+        }
+        if (!query_str.empty()) {
+            // 复用 url::parse_query 的逻辑：按 & 分割，按 = 拆 key/value，URL 解码
+            std::istringstream qiss(query_str);
+            std::string pair;
+            while (std::getline(qiss, pair, '&')) {
+                if (pair.empty()) continue;
+                auto eq = pair.find('=');
+                if (eq != std::string::npos) {
+                    req.query_params[url::decode(pair.substr(0, eq))] =
+                        url::decode(pair.substr(eq + 1));
+                } else {
+                    req.query_params[url::decode(pair)] = "";
+                }
+            }
+        }
+    }
+
+    // 设置 body：若声明了 Content-Length，则严格按长度截断
+    // （避免 pipelining 场景下后续请求数据污染当前 body）
     if (!body_part.empty()) {
-        req.body = body_part;
-        req.body_type_ = body_type::text;
+        auto cl_it = req.headers.find("Content-Length");
+        if (cl_it == req.headers.end()) {
+            cl_it = req.headers.find("content-length");
+        }
+        if (cl_it != req.headers.end()) {
+            size_t declared = 0;
+            try {
+                declared = static_cast<size_t>(std::stoull(cl_it->second));
+            } catch (...) {
+                declared = body_part.size();
+            }
+            size_t body_len = std::min(declared, body_part.size());
+            req.body.assign(body_part, 0, body_len);
+        } else {
+            req.body = body_part;
+        }
+        if (!req.body.empty()) {
+            req.body_type_ = body_type::text;
+        }
     }
 
     return req;
+}
+
+std::optional<request> http_parser::try_parse_request(const std::string& buffer, size_t& consumed) {
+    consumed = 0;
+
+    // 1. 等待完整头部结束标记
+    auto header_end = buffer.find("\r\n\r\n");
+    if (header_end == std::string::npos) {
+        return std::nullopt;
+    }
+
+    size_t header_total = header_end + 4;  // 含 \r\n\r\n
+
+    // 2. 先解析头部，取出 Content-Length
+    //    （仅解析头部，body 留待 parse_request 统一处理）
+    std::string header_block = buffer.substr(0, header_end);
+    std::istringstream iss(header_block);
+    std::string request_line;
+    std::getline(iss, request_line);
+    if (!request_line.empty() && request_line.back() == '\r') {
+        request_line.pop_back();
+    }
+
+    method m = method::get;
+    std::string url_str;
+    version v = version::http_1_1;
+    parse_request_line(request_line, m, url_str, v);
+
+    std::string remaining_headers;
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        remaining_headers += line + "\n";
+    }
+    auto headers = parse_headers(remaining_headers);
+
+    // 3. 判断 body 是否完整
+    size_t body_required = 0;
+    auto cl_it = headers.find("Content-Length");
+    if (cl_it == headers.end()) {
+        cl_it = headers.find("content-length");
+    }
+    if (cl_it != headers.end()) {
+        try {
+            body_required = static_cast<size_t>(std::stoull(cl_it->second));
+        } catch (...) {
+            body_required = 0;
+        }
+    } else {
+        // 不支持 chunked 请求体的流式解析；无 Content-Length 时按无 body 处理
+        body_required = 0;
+    }
+
+    if (buffer.size() < header_total + body_required) {
+        return std::nullopt;  // body 尚未到齐
+    }
+
+    // 4. 数据完整，截取当前请求范围交给 parse_request
+    std::string one_request = buffer.substr(0, header_total + body_required);
+    consumed = one_request.size();
+    return parse_request(one_request);
 }
 
 response http_parser::parse_response(const std::string& raw) {

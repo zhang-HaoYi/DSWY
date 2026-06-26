@@ -1,4 +1,4 @@
-﻿#include "network/tcp_server.hpp"
+﻿﻿#include "network/tcp_server.hpp"
 #include "network/platform.hpp"
 #include <cstring>
 
@@ -177,10 +177,15 @@ void tcp_server::handle_client(handle_type client_socket, address client_addr) {
         }
 
         if (on_data_received_) {
+            // 注册了数据回调时，由上层协议（如 HTTP）负责响应
+            // 不再自动 echo，避免污染上层协议数据
             on_data_received_(client_socket, buffer, static_cast<size_t>(received));
+        } else {
+            // 未注册回调时保持默认 echo 行为（兼容简单回显测试）
+            platform::detail::send_socket(client_socket,
+                reinterpret_cast<const char*>(buffer),
+                static_cast<size_t>(received));
         }
-
-        platform::detail::send_socket(client_socket, reinterpret_cast<const char*>(buffer), static_cast<size_t>(received));
     }
 
     platform::detail::close_socket(client_socket);

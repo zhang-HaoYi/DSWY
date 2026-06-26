@@ -182,12 +182,17 @@ private:
     void handle_raw_data(network::handle_type client, const uint8_t* data, size_t length);
 
     /**
+     * @brief 客户端断开时清理其缓冲区
+     */
+    void handle_client_disconnected(network::handle_type client);
+
+    /**
      * @brief 解析并处理 HTTP 请求
      */
     network::http::response handle_request(const network::http::request& req);
 
     /**
-     * @brief 路由匹配
+     * @brief 路由匹配（仅用 path 部分，剥离 query string）
      */
     http_handler_fn find_handler(const network::http::request& req) const;
 
@@ -208,6 +213,22 @@ private:
                                            const std::string& body,
                                            const std::string& content_type = "text/plain") const;
 
+    /**
+     * @brief 判断请求是否希望保持连接（Keep-Alive）
+     *
+     * HTTP/1.1 默认 keep-alive，除非显式 Connection: close；
+     * HTTP/1.0 默认 close，除非显式 Connection: keep-alive。
+     */
+    static bool should_keep_alive(const network::http::request& req);
+
+    /**
+     * @brief 序列化响应并通过 socket 发送
+     * @param keep_alive 是否在响应头中声明 keep-alive
+     */
+    void send_response(network::handle_type client,
+                       const network::http::response& resp,
+                       bool keep_alive) const;
+
     http_server_config config_;
     std::unique_ptr<network::tcp_server> tcp_server_;
     std::vector<route_entry> routes_;
@@ -215,6 +236,10 @@ private:
     error_handler_fn error_handler_;
     std::atomic<bool> running_{ false };
     std::mutex route_mutex_;
+
+    // 每个客户端的接收缓冲区，用于流式解析 HTTP 请求
+    std::map<network::handle_type, std::string> client_buffers_;
+    std::mutex buffers_mutex_;
 };
 
 }
