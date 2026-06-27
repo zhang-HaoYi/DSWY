@@ -209,7 +209,7 @@ cfg.borderless = true;
 cfg.custom_titlebar = true;          // 启用自定义标题栏
 window_id wid = wm.create_window(cfg);
 auto& ctx = wm.get_window(wid);
-ctx.get_scene().init_titlebar(wtheme, "App");  // 用 scene 的标题栏
+ctx.get_scene().init_titlebar(wtheme, "App", &ctx);  // 用 scene 的标题栏
 
 // 运行时可单独切换标题栏
 cfg.custom_titlebar = false;         // 使用系统标题栏
@@ -542,7 +542,8 @@ int main() {
     auto& ctx = wm.get_window(wid);
     ctx.get_scene().init_titlebar(
         theme_manager::get().active_window_theme(),
-        "My App"
+        "My App",
+        &ctx
     );
 
     // 3. 添加控件
@@ -788,7 +789,8 @@ scene.clear_controls();
 scene s;                        // 默认构造
 s.bind_window(wid);             // 绑定窗口
 s.set_size(1280, 720);          // 设置尺寸
-s.init_titlebar(wtheme, "App"); // 初始化标题栏（可选）
+s.init_titlebar(wtheme, "App", &ctx); // 初始化标题栏（可选）
+s.on_enter();                   // ⚠ 必须！否则 render() 不执行
 ```
 
 **初始化流程**:
@@ -796,6 +798,9 @@ s.init_titlebar(wtheme, "App"); // 初始化标题栏（可选）
 2. `bind_window(window_id)` 设置 `m_bound_window`
 3. `set_size(w, h)` 设置场景尺寸
 4. 控件通过 `scene.add_control<T>()` 逐个添加
+5. **`on_enter()` 设置 `state_ = active`** — `render()` 和 `update()` 均检查此状态
+
+> **⚠ 关键**：`scene::render()` 第一行检查 `if (state_ != scene_state::active) return;`。忘记调用 `on_enter()` 是窗口纯黑的最常见原因。`window_manager::create_window()` 不会自动调用 `on_enter()`。
 
 ### 3.2 更新循环
 

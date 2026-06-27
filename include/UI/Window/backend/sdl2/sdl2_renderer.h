@@ -186,7 +186,7 @@ namespace ui {
 
         void draw_line(const point& p1, const point& p2, const color& c, int width) override {
             SDL_SetRenderDrawColor(m_renderer, c.r, c.g, c.b, c.a);
-            
+
             if (width <= 1) {
                 SDL_RenderDrawLine(m_renderer, p1.x, p1.y, p2.x, p2.y);
             } else {
@@ -194,16 +194,16 @@ namespace ui {
                 int dy = p2.y - p1.y;
                 float length = std::sqrt(static_cast<float>(dx * dx + dy * dy));
                 if (length > 0) {
-                    float nx = -dy / length * width / 2.0f;
-                    float ny = dx / length * width / 2.0f;
-
-                    SDL_Point points[4] = {
-                        {static_cast<int>(p1.x + nx), static_cast<int>(p1.y + ny)},
-                        {static_cast<int>(p1.x - nx), static_cast<int>(p1.y - ny)},
-                        {static_cast<int>(p2.x - nx), static_cast<int>(p2.y - ny)},
-                        {static_cast<int>(p2.x + nx), static_cast<int>(p2.y + ny)}
-                    };
-                    SDL_RenderFillRect(m_renderer, nullptr);
+                    float nx = -dy / length;
+                    float ny = dx / length;
+                    int half = width / 2;
+                    for (int i = -half; i <= half; i++) {
+                        int ox = static_cast<int>(nx * i);
+                        int oy = static_cast<int>(ny * i);
+                        SDL_RenderDrawLine(m_renderer,
+                            p1.x + ox, p1.y + oy,
+                            p2.x + ox, p2.y + oy);
+                    }
                 }
             }
 
@@ -327,6 +327,20 @@ namespace ui {
             }
             m_draw_calls++;
             m_vertices += r.width * r.height;
+        }
+
+        void draw_icon(const rect& dest, void* icon_surface) override {
+            if (!icon_surface) return;
+            SDL_Surface* surface = static_cast<SDL_Surface*>(icon_surface);
+            SDL_Texture* texture = SDL_CreateTextureFromSurface(m_renderer, surface);
+            if (!texture) return;
+
+            SDL_Rect dest_rect = {dest.x, dest.y, dest.width, dest.height};
+            SDL_RenderCopy(m_renderer, texture, nullptr, &dest_rect);
+            SDL_DestroyTexture(texture);
+
+            m_draw_calls++;
+            m_vertices += 4;
         }
 
         void draw_path(const std::vector<point>& points, const color& c, [[maybe_unused]] int width) override {

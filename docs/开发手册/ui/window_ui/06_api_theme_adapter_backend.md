@@ -104,6 +104,7 @@ public:
 // 初始化（注册内置 Fluent Light/Dark + Material Light/Dark）
 auto& tm = theme_manager::get();
 tm.init();  // 安全初始化（多次调用 safe）
+             // 内部调用 set_active("Fluent Light") → 初始化 m_window_theme
 
 // 切换主题
 tm.set_active("Fluent Light");       // 全局激活 Fluent 亮色
@@ -121,6 +122,48 @@ void my_control::render(ui_renderer* r) {
     auto& pal = theme_manager::get().palette();
     r->draw_rect(pos_, size_, pal.background);
 }
+```
+
+### 主题继承规则（⚠ 重要）
+
+内置主题采用**继承派生**模式：`fluent_light()` 从 `fluent_dark()` 派生，未显式覆盖的字段继承暗色值。
+
+```cpp
+// fluent_light() 内部实现
+window_theme window_theme_manager::fluent_light() {
+    auto t = fluent_dark();     // ← 先复制暗色主题所有字段
+    t.titlebar.background = color::from_hex(0xF3F3F3);  // 覆盖
+    t.titlebar.text_color = color::from_hex(0x1B1B1B);  // 覆盖
+    t.titlebar.close_text = color::from_hex(0x1B1B1B);  // ⚠ 必须显式覆盖！
+    // ... 其他字段继承 dark 的值
+    return t;
+}
+```
+
+> **必须显式覆盖的字段**：
+> - `close_text`：暗色主题默认白色 `0xFFFFFF`，在浅色背景上几乎不可见
+> - `close_hover` / `close_pressed`：如果需要不同的悬停/按下颜色
+> - 任何与明暗语义相关的颜色字段
+
+### 初始化流程
+
+```
+theme_manager::init()
+  ├─ 注册 4 个内置主题（Fluent Light/Dark, Material Light/Dark）
+  └─ 调用 set_active("Fluent Light")  ← 关键：初始化 m_window_theme
+       └─ m_window_theme = window_theme_manager::fluent_light()
+
+window_manager::create_window(cfg)
+  ├─ 创建 sdl2::window（原生 SDL 窗口 + 渲染器）
+  ├─ 创建 sdl2_window_adapter（复用 sdl2::window 的渲染器）
+  ├─ 创建 window_context（绑定 adapter + scene）
+  └─ if (cfg.custom_titlebar)
+       ├─ theme_manager::get().init()     // 懒初始化保护
+       ├─ tm.active_window_theme()        // 获取当前窗口主题
+       └─ ctx.get_scene().init_titlebar(wtheme, cfg.title, &ctx)
+
+scene.on_enter()
+  └─ state_ = scene_state::active         // 必须！否则 render() 跳过
 ```
 
 ### 内置主题
@@ -205,8 +248,11 @@ public:
 
 **sdl2_renderer**：
 - `draw_rect`: `SDL_RenderFillRect()`
+- `draw_line`: `SDL_RenderDrawLine()`（单像素）或多条平行细线模拟粗线（`width > 1`）
 - `draw_rounded_rect`: 使用 SDL2 渲染到纹理模拟圆角
 - `draw_text`: 使用 `TTF_RenderUTF8_Blended()` 渲染文本到纹理
+
+> **⚠ `draw_line` 粗线实现**：SDL2 没有原生粗线 API，`width > 1` 时使用多条平行细线模拟。每条平行线偏移 `(nx * i, ny * i)` 其中 `(nx, ny)` 为单位法向量。**已修复旧实现中 `SDL_RenderFillRect(nullptr)` 填充整个渲染目标的 bug**。
 
 **sdl2_context**：
 - 窗口创建与销毁

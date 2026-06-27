@@ -2,15 +2,13 @@
 
 > **整合日期**: 2026-06-21
 > **来源文件**: `window_ui_code_review_2026-06-16.md`, `test_window_ui_阻断性问题.md`, `window_multi_window_plan.md`, `window_titlebar_deps.md`, `sidebar_dock_design.md`, `ui_window_layout_stretch.md`, `html_ui_loader_design.md`
+> **最后更新**: 2026-06-27 — 阶段A完成（标题栏渲染根因修复：draw_line bug + get_font null + 主题颜色）
 
 ---
 
 ## 一、审查报告（已完成 🟢）
 
 **来源**: `window_ui_code_review_2026-06-16.md`
-
-### 审查范围
-代码审查 + 文档审查 + 资源生命周期分析，覆盖 `include/UI/Window/` 全部头文件、`src/ui_core/` 全部源文件。
 
 ### 模块规模
 | 指标 | 数值 |
@@ -23,259 +21,228 @@
 
 ### 已完成修复
 
-**P0 阻断性（3项全部修复 ✅）**：
-1. **Phase B 崩溃** — `theme_manager::init()` 保护 + `set_borderless()` 安全重建 + Scene 5 事件类型修正
-2. **clipboard Shell 注入** — `system()` → `popen()` 安全管道写入
-3. **SDL_TEXTINPUT 路由缺失** — 移除 early return，基于 `m_focused` 直接路由
+**P0 阻断性（3项 ✅）**：Phase B 崩溃、clipboard Shell 注入、SDL_TEXTINPUT 路由缺失
 
-**P1 高优先（4项全部修复 ✅）**：
-1. clipboard Unicode — `CF_TEXT` → `CF_UNICODETEXT`
-2. text_editor 渲染顺序 — 选择区域背景绘制提前到文本绘制之前
-3. font_manager 静态析构 — `shutdown_all()` 中添加显式 `clear()`
-4. set_borderless 渲染器悬垂 — 重建前先 `m_device.reset()`
+**P1 高优先（4项 ✅）**：clipboard Unicode、text_editor 渲染顺序、font_manager 静态析构、set_borderless 渲染器悬垂
 
-**P2（4/5 修复，1项单独PR）**：
-1. image 控件裸指针 → `shared_ptr<ui_texture>`
-2. device 计数器递减 — 析构回调递减计数
-3. 文档-代码一致性 4 处修复
-4. rhi_ui_texture `create_texture` 返回 `unique_ptr`
+**P2（4/5 修复 ✅）**：image 裸指针→shared_ptr、device 计数、文档一致性 4 处、rhi_ui_texture 返回 unique_ptr
 
-**P3 长期优化（6/7 完成）**：
-1. ✅ P3-7: 字符度量抽象层 `text_metrics.h`（消除 12 处硬编码字符宽度）
-2. ✅ P3-5: 子控件遍历接口 `children()`/`for_each_child()`/`find_child()`
-3. ✅ P3-4: TAB 焦点导航 `scene::navigate_focus()`
-4. ✅ P3-2: SDL 耦合解耦 `event_converter.h` + `sdl2_event_converter.h`
-5. ✅ P3-3: Mock 渲染器 `mock_renderer.h`（无窗口控件单元测试）
-6. ✅ P3-1: text_editor 6 功能（查找替换/自动缩进/括号匹配/多光标/代码片段/小地图）
-7. ⏭️ P3-6: popup 多实例 / split_panel 完善（长期优化）
+**P3 长期优化（6/7 完成 ✅）**：text_metrics 抽象、children 遍历、TAB 焦点导航、event_converter 解耦、mock_renderer、text_editor 6 功能
 
-### 待完成项
+### 待完成项 🔴
 - **P2-3**: model/control_base 职责分裂（架构重构，建议单独 PR）
 - **RHI Phase 4d** 命令抽象
 - **RHI 文本渲染缩放失真** + 临时方案 FIXME
 - **RHI 文本对齐/自动换行**
 - **主题动画代码被 HACK 禁用**
-
-### 资源生命周期改进方案
-核心原则：资源所有者 = 唯一释放者，通过 RAII 链自动析构。
-- 方案 A: RAII 链自动释放（已实施）
-- 方案 B: `ui_texture`/`ui_font` 引用计数化（部分实施）
-- 方案 C: `font_manager` 生命周期绑定 `window_manager`（已实施）
-- 方案 D: `set_borderless()` 安全重建（已实施）
+- **P3-6**: popup 多实例 / split_panel 完善（长期优化）
 
 ---
 
 ## 二、Phase B 崩溃分析（已解决 🟢）
 
-**来源**: `test_window_ui_阻断性问题.md`
-
-### 症状
-`test_window_ui.exe` Phase B 场景 2 按 T 键（主题切换）或 B 键（无边框切换）崩溃。
-
-### 根因（已修复）
-1. `theme_manager::init()` 未在 Phase B 前调用 → `m_themes` 为空时越界
-2. `SDL_SetWindowBordered()` 重建渲染器后 `m_device`/`m_ui_renderer` 悬垂
-3. Scene 5 事件类型错误（`SDL_MOUSEMOTION` → `ui_event::mouse_down` 应为 `mouse_move`）
-
-### 修复方案
-- Phase B 开头加 `theme_manager::get().init()` 保护
-- `set_borderless()` 重建前先 `m_device.reset()`，重建后重新创建 device
-- 修正 Scene 5 事件类型
+**症状**: `test_window_ui.exe` Phase B 场景 2 按 T/B 键崩溃。
+**根因**: `theme_manager::init()` 未调用 + `SDL_SetWindowBordered()` 悬垂渲染器 + Scene 5 事件类型错误。
+**修复**: 三段保护均已实施。
 
 ---
 
 ## 三、多窗口系统设计（已完成 🟢）
 
-**来源**: `window_multi_window_plan.md`
-
-### 架构设计
-```
-window_manager (全局单例)
-    ├─ unordered_map<uint64_t, unique_ptr<window_context>>
-    ├─ process_events()     ← 单事件泵 SDL_PollEvent
-    ├─ update(dt)           ← 遍历 window_context drain_events
-    ├─ render_all()         ← 遍历 window_context render
-    └─ shutdown_all()       ← 逆序关闭
-```
-
-### 实施进度
-| Phase | 内容 | 状态 |
-|-------|------|------|
-| Phase 1 | 窗口 ID + 窗口属性扩展 | ✅ 完成 |
-| Phase 2 | window_context + 场景绑定 + 事件路由 | ✅ 完成 |
-| Phase 3 | window_manager 单例 + 单事件泵 | ✅ 完成 |
-| Phase 4 | 窗口主题 + 跨平台自绘标题栏 | ✅ 完成 |
-
-### 关键设计决策
-| 决策项 | 结论 |
-|--------|------|
-| Window ID | 复用 `uid::UID`，薄封装 |
-| 事件泵架构 | 单事件泵 + window_context 事件队列（逻辑独立） |
-| 自绘标题栏 | 不使用系统标题栏时，跨平台统一外观风格 |
-| 窗口主题 | 与 `theme_manager` 互补：theme_manager 管控件，window_theme 管窗口壳 |
-| 优先后端 | SDL2 优先，RHI 跟进 |
+**架构**: `window_manager` 单例 → `unordered_map<UID, unique_ptr<window_context>>`
+**Phase 1~4**: 全部完成 ✅（窗口 ID / context 绑定 / 单事件泵 / 主题+标题栏）
 
 ---
 
 ## 四、标题栏隐藏依赖（已修复 🟢）
 
-**来源**: `window_titlebar_deps.md`
-
-### 隐藏依赖清单（7项）
-
-| # | 依赖 | 严重度 | 状态 |
-|---|------|--------|------|
-| 1 | `get_font()` 返回 nullptr | 崩溃阻断 | ✅ 已修复 |
-| 2 | `bounds_` 未设置 | 功能失效 | ✅ 已修复 |
-| 3 | 默认主题色几乎不可见 | 可用性 | ✅ 已修复 |
-| 4 | `handle_event()` 依赖 window_manager + window_id | 崩溃阻断 | ✅ 已修复 |
-| 5 | is_dragging 与 hover 状态未重置 | 功能异常 | ✅ 已修复 |
-| 6 | 按钮图标用 draw_line 无法缩放 | 体验 | ⏭️ 临时方案 |
-| 7 | 字体大小硬编码 | 体验 | ✅ 已修复（text_metrics） |
-
-### 当前状态
-`test_window_ui.cpp` 场景4 已弃用 `window_titlebar` 类，改为手动 `draw_rect`/`draw_text` 绘制 + 手动事件处理（临时方案）。
+7 项隐藏依赖中 6 项已修复。剩余：
+- **按钮图标用 draw_line 无法缩放** — 临时方案（暂缓 ⏭️）
 
 ---
 
 ## 五、Sidebar 与 Dock 停靠系统设计（进行中 🟡）
 
-**来源**: `sidebar_dock_design.md`
+### 状态总结
 
-### 设计方向
-- 扩展 `panel`：实现文档承诺但代码未实现的功能（`set_collapsible()` / `add_child()`）
-- 多级嵌套：sidebar 支持多级分组，类似 VS Code 资源管理器
-- Dock/停靠支持：面板可停靠到窗口四边，支持拖拽脱离浮动
-- 双边缘拖拽：sidebar 左右两侧都可拖拽调整宽度
-
-### 四阶段路线图
-
-#### 阶段 1：Panel 基础能力完善 ✅ 已完成
-- `add_child()` / `remove_child()` / `clear_children()` / `children()` 重写
-- `set_collapsible()` / `set_collapsed()` / `toggle_collapsed()`
-- 折叠模式只渲染标题栏 + 折叠指示器
-
-#### 阶段 2：Sidebar 侧边栏控件 ✅ 已完成
-- `sidebar.h` 新增：现代化侧边栏控件（~750行 header-only）
-- `sidebar_section` 递归嵌套结构 + `sidebar_item` 导航项 + `sidebar_tab` Tab 页
-- 双边缘拖拽（左/右均可调整宽度）+ 滚动条 + 搜索过滤 + 键盘导航
-- 折叠为图标模式（`collapse_to_icons()`）+ Tab 栏切换 + 单选激活回调
-- `sidebar_style` 内嵌结构，20 个颜色字段，`apply_theme()` 从 `theme_palette` 解析
-
-#### 阶段 3：TreeView 树形控件 ⏳ 待实现
-- 通用树形视图控件，适用于文件树、大纲视图等场景
-- 独立于 sidebar，保持通用性
-
-#### 阶段 4：Dock 停靠系统 ⏳ 待实现
-- `dock_manager`（场景级管理器）
-- `dock_zone`（停靠区域检测）+ `dock_preview`（停靠预览渲染）
-- `floating_panel`（浮动面板）+ 布局保存/加载（JSON）
-
-### 测试计划
-- Panel 扩展：8 项单元测试
-- Sidebar 基础：20 项单元测试
-- TreeView：6 项单元测试
-- 可视化测试：场景 11-19
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| 1 | Panel 基础能力完善（add_child / collapsible） | ✅ 完成 |
+| 2 | Sidebar 侧边栏控件（~750行 header-only） | ✅ 完成 |
+| 3 | **TreeView 树形控件** | ⏳ 待实现 |
+| 4 | **Dock 停靠系统（dock_manager + dock_zone + floating_panel）** | ⏳ 待实现 |
 
 ---
 
 ## 六、窗口自适应拉伸布局引擎（已完成 🟢）
 
-**来源**: `ui_window_layout_stretch.md`
-
-### 问题
-当前窗口 resize 后事件被丢弃，所有控件保持绝对像素位置不变。
-
-### 方案选择
-- ❌ 放弃 Canvas 缩放方案（文字位图模糊，控件不重排）
-- ✅ 采用布局重算引擎方案（原生渲染质量，控件正确重排）
-
-### 核心设计
-
-#### 布局模式
-```cpp
-enum class stretch_mode : uint8_t {
-    manual,      // 手动定位（默认）
-    fill,        // 填满可用区域
-    fill_h,      // 水平填充
-    fill_v,      // 垂直填充
-    anchor,      // 锚点定位
-};
-```
-
-#### 新增 API
-- `control_base::on_parent_resize(rect)` — 父容器通知子控件可用空间变化
-- `container::layout_children(depth)` — 遍历 children 调用 `on_parent_resize`
-- `container::get_content_rect()` — 返回内容区边界（panel 重写减标题栏）
-- `scene::on_resize(w, h)` — 窗口 resize 时触发布局传播
-
-#### split_panel 比例化改造
-- 底层存储从 `int split_position_` 改为 `float split_ratio_`
-- 旧接口 `get_split_position()`/`set_split_position(int)` 透明转换，兼容旧代码
-
-### 文件变更清单
-| 文件 | 操作 | 预估代码量 |
-|------|------|-----------|
-| `control/base.h` | 修改 | ~40 行新增 |
-| `scene.h` | 修改 | ~18 行新增 |
-| `container.h` | 修改 | ~30 行新增 |
-| `panel.h` | 修改 | ~20 行新增 + ~15 行修改 |
-| `sidebar.h` | 修改 | ~12 行新增 |
-| `scroll_list.h` | 修改 | ~10 行新增 |
-| `toolbar.h` | 修改 | ~18 行新增 |
-| `window_context.cpp` | 修改 | ~2 行修改 |
-| `window_manager.cpp` | 修改 | ~5 行修改 |
-| `test_window_ui.cpp` | 修改 | ~70 行新增 |
-| **合计** | | **~220 行新增 + ~35 行修改** |
-
-### 测试计划（A7 组 — 11 项）
-验证 fill/manual/container递归/panel内容区/比例保持/API兼容/锚点/边距/深度保护等。
-
-### 实现步骤（9步）
-1. 基础类型 + control_base 扩展
-2. scene 事件修复
-3. window_context + window_manager 路由
-4. container 布局传播
-5. panel 适配
-6. split_panel 比例化改造
-7. sidebar/scroll_list/toolbar 适配
-8. 单元测试 (A7 组)
-9. 集成手动验证
+`stretch_mode` + `on_parent_resize` + `container::layout_children` + `split_ratio_`
+9 步实现全部完成，A7 组 11 项单元测试通过。
 
 ---
 
-## 七、HTML UI Loader 设计（设计阶段 🟡）
+## 七、HTML UI Loader 设计（已完成 🟢）
 
-**来源**: `html_ui_loader_design.md`
+`html_scene_loader`（load_from_file / reload / bind_event / get_form_data / set_variable）
+9 步实现全部完成，A10 组 11 项单元测试通过。
 
-### 目标
-为 Window UI 框架添加 HTML 文件解析功能，支持声明式 UI 布局。
+---
 
-### 核心价值
-- 声明式 UI：用 HTML 描述界面结构
-- 前后端分离：UI 结构在 HTML 中维护，逻辑在 C++ 中处理
-- 快速迭代：热重载支持开发时即时预览
+## 八、后续开发方案（计划中 🟡）
 
-### 架构
+> **制定日期**: 2026-06-27
+> **前提**: 基于现有 24 个控件类型的代码审查与讨论
+
+### 优先级总览
+
+| 阶段 | 优先级 | 内容 | 文档更新 |
+|------|--------|------|---------|
+| A | P0 | `window_titlebar` 完善（9 项问题修复）✅ | `04_api` titlebar 章节 |
+| B | P0 | 窗口创建默认无边框 + 自绘标题栏 ✅ | `02_lifecycle` + `04_api` |
+| C | P1 | 动画引擎（`core/animation.h`） | 新建 `06_animation_engine.md` |
+| D | P1 | `console_output` 新控件 | 新建 `07_console_output.md` |
+| E | P2 | `markdown_renderer` 优化 + 视觉效果 | 更新 `05_api` |
+| F | P2 | 其他控件动画增强（button/checkbox/slider/progress_bar/popup/text_editor） | 更新 `05_api` |
+
+---
+
+### 阶段 A：window_titlebar 完善（P0）✅ 已完成
+
+**文件**: `include/UI/Window/window_titlebar.h`, `src/ui_core/window_titlebar.cpp`
+
+修复以下 9 项问题 + 2 项渲染根因修复：
+
+| # | 问题 | 说明 | 状态 |
+|---|------|------|------|
+| A1 | **窗口操作与适配器交互不畅** | `on_minimize/maximize/close` 需要 `window_context*` 指针调用适配器 | ✅ |
+| A2 | **缺少鼠标双击最大化** | `handle_event` 未响应 `mouse_double_click` | ✅ |
+| A3 | **无右键系统菜单** | 右击标题栏无弹出菜单（还原/移动/大小/最小化/最大化/关闭） | ✅ |
+| A4 | **无应用图标渲染** | 标题栏左侧无图标区域 | ✅ |
+| A5 | **硬编码颜色** | 直接 RGB 字面量，不跟随主题 | ✅ 已满足 |
+| A6 | **无窗口缩放提示条** | borderless 模式缺少四边 resize handle | ✅ |
+| A7 | **标题溢出保护** | 窗口过小时标题与按钮重叠 | ✅ |
+| A8 | **未完全使用 `window_titlebar_theme`** | 部分硬编码未走主题配置 | ✅ 已满足 |
+| A9 | **按钮区域误触发拖动** | `hit_test` 未将关闭/最小化/最大化区域排除在拖动之外 | ✅ 已满足 |
+
+**渲染根因修复**（标题栏不可见问题）：
+
+| # | 问题 | 根因 | 修复 |
+|---|------|------|------|
+| R1 | **整个屏幕被填充纯色** | `sdl2_renderer::draw_line` 粗线实现 bug：`SDL_RenderFillRect(nullptr)` 填充整个渲染目标 | 改为多条平行细线模拟粗线 |
+| R2 | **标题文字不可见** | `window_titlebar::get_font()` 返回 `nullptr`（基类默认），`draw_text` 检测 null 直接跳过 | 覆盖 `get_font()` 使用 `font_manager::get_default_font()` |
+| R3 | **关闭按钮 X 符号不可见** | Fluent Light 主题 `close_text` 继承了 Fluent Dark 的白色 `0xFFFFFF`，浅色背景上不可见 | 在 `fluent_light()` 中显式设置 `close_text = 0x1B1B1B` |
+
+---
+
+### 阶段 B：窗口创建默认无边框 + 自绘标题栏（P0）✅ 已完成
+
+**涉及文件**: `include/UI/Window/core/ui_types.h`, `src/ui_core/window_manager.cpp`
+
+**改动**:
+- `ui_config` 默认值：`borderless = true`, `custom_titlebar = true`
+- `create_window()` 自动调用 `scene::init_titlebar(wtheme, cfg.title, ctx.get())`
+- 用户可通过 `cfg.borderless = false` opt-out
+
+---
+
+### 阶段 C：动画引擎（P1）
+
+**新建**: `include/UI/Window/core/animation.h`
+
 ```
-html_scene_loader
-  ├─ load_from_file / load_from_string
-  ├─ reload() → 重建控件树 + 自动重绑事件
-  ├─ bind_event → set_event_callback()
-  ├─ get_form_data()
-  └─ set_variable()
+namespace ui::animation {
+    enum class easing { linear, ease_in, ease_out, ease_in_out, bounce, back };
+    class tween;                // 补间：from→to, duration, easing, 回调
+    class animation_manager;    // 管理 active_tweens，由 scene/控件 update() 驱动
+}
 ```
 
-### 实施状态
-方案设计 + 实现全部完成 ✅
+`control_base` 可选持有 `animation_manager`，不增加无动画控件的开销。
 
-### 实施步骤（9步）— 已全部完成 ✅
-1. ✅ 基础类型 `stretch_mode` + control_base 扩展
-2. ✅ scene 事件修复（`on_resize` + `layout_all_controls`）
-3. ✅ window_context + window_manager 路由（`drain_events` 拦截 `window_resize`）
-4. ✅ container 布局传播（`get_content_rect` + `layout_children`）
-5. ✅ panel 适配（`on_parent_resize` 覆写）
-6. ✅ split_panel 比例化改造（`split_ratio_` + 向后兼容）
-7. ✅ sidebar/scroll_list/toolbar 适配（基类默认实现足够）
-8. ✅ 单元测试 (A10 组 — 11 项)
-9. ✅ 集成编译验证（mylib_ui_core + mylib_ui_rhi + test_window_ui）
+---
+
+### 阶段 D：console_output 新控件（P1）
+
+**新建**: `include/UI/Window/control/model/console_output.h` (~600 行)
+
+```cpp
+class console_output : public control_base {
+    void append(text, log_level = info);
+    void append_line(line, log_level = info);
+    void clear();
+    void set_max_lines(n);       // 默认 10000
+    void set_auto_scroll(bool);  // 默认 true
+    void show_timestamp(bool);
+    void show_line_numbers(bool);
+    void set_log_level_filter(level);
+    void search(query);
+};
+```
+
+**特性**: 环形缓冲区、ANSI 16 色解析、新行淡入/滑入动画、平滑自动滚动、搜索高亮、自定义滚动条自动隐藏、暗色终端风格。
+
+---
+
+### 阶段 E：markdown_renderer 优化（P2）
+
+**文件**: `markdown_renderer.h`, `code_renderer.h`
+
+- 代码块渲染：从"每次创建临时 `code_renderer` 对象"改为调用 `code_renderer::render_block()` 静态方法
+- 块展开动画：标题/代码块/列表出现时淡入+上滑
+- 视觉效果：标题装饰线、代码块阴影+圆角、行内代码浅灰背景、引用块左竖线
+
+---
+
+### 阶段 F：其他控件动画增强（P2）
+
+| 控件 | 效果 |
+|------|------|
+| **button** | hover 背景色过渡 0.15s、按下缩放到 0.97 |
+| **checkbox** | checked 勾号旋转 0→90° 出现 |
+| **slider** | drag 时 thumb 弹性缩放 1.0→1.2→1.0 |
+| **progress_bar** | 值变化时填充色从旧值渐变到新值 |
+| **popup** | 打开遮罩淡入+scale(0.9→1.0)，关闭逆动画 |
+| **text_editor** | 滚动条 2s 无操作自动半透明隐藏 |
+
+---
+
+### 各阶段文件变更清单
+
+| 阶段 | 新建文件 | 修改文件 |
+|------|---------|---------|
+| A | — | `window_titlebar.h` |
+| B | — | `window_manager.h`, `scene.h`, `sdl2_window_adapter.h`, `window_titlebar.h` |
+| C | `core/animation.h` | `control/base.h`（可选成员）、`scene.h`（update 驱动） |
+| D | `control/model/console_output.h` | `control.h`（统一入口注册） |
+| E | — | `markdown_renderer.h`, `code_renderer.h` |
+| F | — | `button.h`, `checkbox.h`, `slider.h`, `progress_bar.h`, `popup.h`, `text_editor.h` |
+
+---
+
+### 阶段依赖关系
+
+```
+阶段 A ──→ 阶段 B ──→ 阶段 C ──→ 阶段 D
+                                    │
+                                    └──→ 阶段 E ──→ 阶段 F
+```
+
+C 是 D/E/F 的基础（动画引擎），B 依赖 A（titlebar 完善后才能默认启用）。
+
+---
+
+### 未纳入本次方案的长期任务（保留追踪）
+
+- P2-3: model/control_base 职责分裂重构
+- RHI Phase 4d 命令抽象
+- RHI 文本渲染缩放失真修复
+- RHI 文本对齐/自动换行
+- 主题动画恢复
+- P3-6: popup 多实例 / split_panel 完善
+- TreeView 树形控件（Sidebar 阶段 3）
+- Dock 停靠系统（Sidebar 阶段 4）
+- ~~标题栏按钮图标 draw_line 替代方案~~ ✅ 已修复（粗线用多条平行细线实现）
+- DX12 窗口适配器完善
+- 控件序列化/反序列化
+- 无障碍支持
+- header-only → .cpp 拆分编译优化

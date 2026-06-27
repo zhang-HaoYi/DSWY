@@ -2,9 +2,9 @@
 
 本文档记录多窗口管理、场景系统和核心控件 API，包括 `window_manager`, `window_context`, `scene`, `control_base`, `panel`, `split_panel`, `sidebar`, `window_titlebar`, 子控件遍历, 焦点导航。
 
-> **文档版本**：v4.0.1 — 与实际代码 API 对齐。  
-> **上次更新**：2026-06-18  
-> **更新内容**：修正所有 API 签名（`create_window`、`scene` 构造、`control_base` 事件方法、`sidebar` 接口等），新增 `split_panel` 文档，补充 `register_window`、全局事件监听器等遗漏接口。
+> **文档版本**：v4.1.0 — 与实际代码 API 对齐。  
+> **上次更新**：2026-06-27  
+> **更新内容**：新增标题栏调用要求（初始化顺序、get_font 约定）、修正 API 签名。
 
 ---
 
@@ -262,7 +262,7 @@ set_borderless(true)
 cfg.borderless = true;
 cfg.custom_titlebar = true;
 window_id wid = wm.create_window(cfg);
-wm.get_window(wid).get_scene().init_titlebar(wtheme, "App");
+wm.get_window(wid).get_scene().init_titlebar(wtheme, "App", &wm.get_window(wid));
 ```
 
 ### set_opacity（窗口透明度）
@@ -320,7 +320,8 @@ public:
 
     // === 标题栏（可选） ===
     void init_titlebar(const window_theme& wtheme,
-                       const std::string& title);
+                       const std::string& title,
+                       window_context* ctx = nullptr);
     window_titlebar* get_titlebar();
 
     // === 生命周期 ===
@@ -387,7 +388,7 @@ public:
 scene s;
 s.bind_window(wid);                          // 绑定到已创建的窗口
 s.set_size(1280, 720);
-s.init_titlebar(wtheme, "App");             // 可选：自定义标题栏
+s.init_titlebar(wtheme, "App", &ctx);       // 可选：自定义标题栏
 scene.add_control<button>("Click");
 
 // 方式2：通过 window_context 获取已有场景
@@ -980,43 +981,107 @@ sb->set_on_item_select([](int item_id) {
 
 ## 7. window_titlebar（自定义标题栏）
 
-**文件**：`include/UI/Window/window_titlebar.h`
+**文件**：`include/UI/Window/window_titlebar.h`, `src/ui_core/window_titlebar.cpp`
 
-`window_titlebar` 是一个继承自 `control::control_base` 的控件，支持拖拽移动窗口、最小化/最大化/关闭按钮。
+`window_titlebar` 是一个继承自 `control::control_base` 的控件，支持拖拽移动窗口、双击最大化、右键系统菜单、应用图标渲染、窗口缩放等功能。
+
+### 7.1 初始化调用要求（重要）
+
+标题栏渲染依赖三个前提条件，**缺少任一都会导致渲染异常**：
+
+```cpp
+// ===== 正确的初始化顺序 =====
+
+// 1. 主题初始化（必须在 create_window 之前或之后尽早调用）
+//    init() 内部会调用 set_active("Fluent Light")，初始化 m_window_theme
+auto& tm = theme_manager::get();
+tm.init();
+
+// 2. 创建窗口（cfg.custom_titlebar=true 时自动调用 init_titlebar）
+ui_config cfg;
+cfg.title = "My App";
+cfg.width = 800;
+cfg.height = 600;
+cfg.borderless = true;          // 推荐：无边框 + 自绘标题栏
+cfg.custom_titlebar = true;     // 启用自绘标题栏
+window_id wid = wm.create_window(cfg);
+
+// 3. 激活场景（必须！否则 scene::render 检测到 state != active 直接跳过）
+auto& ctx = wm.get_window(wid);
+auto& scene = ctx.get_scene();
+scene.on_enter();               // ← 关键：设置 state_ = active
+```
+
+> **常见错误**：
+> - 忘记调用 `scene.on_enter()` → 场景处于 `inactive` 状态 → `render()` 不执行 → 窗口纯黑
+> - 忘记调用 `theme_manager::init()` → `m_window_theme.titlebar.enabled = false` → `init_titlebar()` 不创建标题栏
+> - 在 `create_window()` 之前调用 `init_titlebar()` → 无效（`create_window` 内部会重新初始化）
+
+### 7.2 get_font() 约定
+
+`window_titlebar` 覆盖了 `control_base::get_font()`，返回 `font_manager::instance().get_default_font()`：
+
+```cpp
+// control_base 基类默认实现
+virtual ui_font* get_font() const { return nullptr; }  // ← 返回 nullptr！
+
+// window_titlebar 覆盖实现
+ui_font* get_font() const override {
+    return font_manager::instance().get_default_font();  // ← 返回有效字体
+}
+```
+
+> **为什么基类返回 nullptr**：`control_base` 是抽象基类，不持有字体实例。具体控件（如 `label`、`button`）通过 `style_.get_effective_font()` 返回自有字体。`window_titlebar` 不使用 `style_` 体系，直接走 `font_manager` 全局字体。
+
+> **自定义控件继承 `control_base` 时**：如果需要渲染文字，**必须**覆盖 `get_font()` 返回有效字体，否则 `ui_renderer::draw_text()` 检测到 `font == nullptr` 会直接跳过渲染。
+
+### 7.3 标题栏主题结构
 
 ```cpp
 // 标题栏主题
 struct window_titlebar_theme {
+    bool enabled = false;
+    int height = 32;
+
+    // 背景
     color background = color::from_hex(0x2D2D2D);
-    color text_color = color::from_hex(0xE0E0E0);
-    color button_hover = color::from_hex(0x3C3C3C);
-    color button_close_hover = color::from_hex(0xE81123);
-    float height = 30.0f;
-    float button_width = 46.0f;
-};
+    color text_color = color::from_hex(0xFFFFFF);
 
-class window_titlebar : public control::control_base {
-public:
-    control_type get_type() const override;   // 返回 control_type::custom
+    // 按钮状态色
+    color hover_color = color::from_hex(0x3D3D3D);
+    color pressed_color = color::from_hex(0x4D4D4D);
 
-    // === 标题与主题 ===
-    void set_title(const std::string& title);
-    void set_theme(const window_titlebar_theme& theme);
-    void set_window_id(window_id id);
+    // 关闭按钮（Win 风格红）
+    color close_hover = color::from_hex(0xE81123);
+    color close_pressed = color::from_hex(0xC42B1C);
+    color close_text = color::from_hex(0xFFFFFF);    // ⚠ 浅色主题需显式覆盖！
 
-    // === 渲染与事件 ===
-    void render(ui_renderer* renderer) override;
-    bool handle_event(ui_event& e) override;
+    // 尺寸
+    int button_width = 46;
+    int icon_size = 16;
+
+    // 交互
+    bool show_icon = true;
+    bool draggable = true;
+    bool double_click_maximize = true;
 };
 ```
 
+> **⚠ 主题继承陷阱**：`fluent_light()` 从 `fluent_dark()` 派生（`auto t = fluent_dark()`），未显式覆盖的字段会继承暗色值。**必须显式覆盖所有与明暗相关的颜色字段**，尤其是 `close_text`（白色在浅色背景上不可见）。
+
 ### 功能
 
-- **拖拽移动窗口**：标题栏区域鼠标按下并拖动 → 调用原生窗口拖拽
-- **最小化/最大化/关闭**：标题栏右侧三个按钮，Windows 风格
-- **窗口控制按钮**：三个按钮硬编码，不支持按需隐藏（通过 `window_theme` 配置）
-- **主题可定制**：`window_titlebar_theme` 结构设置背景色、文字色、按钮悬停色
-- **圆角背景**：通过 `renderer->draw_rounded_rect()` 渲染四个角圆角
+| 功能 | 说明 | 状态 |
+|------|------|------|
+| **拖拽移动窗口** | 标题栏区域鼠标按下并拖动 → 调用原生窗口拖拽 | ✅ |
+| **双击最大化** | 双击标题栏切换最大化/还原（300ms 阈值） | ✅ A2 |
+| **最小化/最大化/关闭** | 标题栏右侧三个按钮，Windows 风格 | ✅ |
+| **右键系统菜单** | 右击标题栏弹出菜单（还原/移动/大小/最小化/最大化/关闭） | ✅ A3 |
+| **应用图标渲染** | 标题栏左侧显示 SDL_Surface 图标 | ✅ A4 |
+| **窗口缩放提示条** | borderless 模式支持四边 resize handle（6px 检测区域） | ✅ A6 |
+| **标题溢出保护** | 窗口过小时标题自动省略号截断 | ✅ A7 |
+| **主题可定制** | 所有颜色通过 `window_titlebar_theme` 配置 | ✅ A5/A8 |
+| **按钮区域排除** | hit_test 排除按钮区域，防止误触发拖动 | ✅ A9 |
 
 ### 通过 scene 初始化
 
@@ -1024,15 +1089,18 @@ public:
 // 在 scene 中启用自定义标题栏
 window_theme wtheme;
 wtheme.titlebar = window_titlebar_theme{/* 自定义颜色 */};
-scene.init_titlebar(wtheme, "My Application");
+scene.init_titlebar(wtheme, "My Application", ctx.get());
 
 // 随后可通过 get_titlebar() 获取指针
 if (auto* tb = scene.get_titlebar()) {
     tb->set_title("新标题");
+    tb->set_icon(sdl_surface_ptr);  // 设置图标
 }
 ```
 
-> **注意**：回调方法 `on_minimize()`、`on_maximize_toggle()`、`on_close()` 是 `window_titlebar` 的**私有成员**，通过 `window_context` 内部的事件路由触发，不对外开放公共设置接口。
+> **注意**：
+> - `on_minimize()`、`on_maximize_toggle()`、`on_close()` 是 `window_titlebar` 的**私有成员**，通过 `window_context` 内部的事件路由触发。
+> - 标题栏通过 `set_window_context()` 获取 `window_context*` 指针，直接调用适配器方法，无需通过 `window_manager` 单例查找。
 
 ---
 

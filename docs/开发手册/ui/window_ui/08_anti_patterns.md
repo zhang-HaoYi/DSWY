@@ -254,6 +254,56 @@ class control_base {
 // 所有控件继承基类实现，消除 7 处重复
 ```
 
+## 16. 自定义控件未覆盖 get_font() 导致文字不渲染 ❌（v4.1 已修复）
+
+```cpp
+// ❌ 反模式：继承 control_base 但未覆盖 get_font()
+class my_titlebar : public control_base {
+    void render(ui_renderer* r) override {
+        r->draw_text("标题", point(10, 10), get_font(), color::white());
+        // get_font() 返回 nullptr → draw_text 直接跳过 → 文字不可见
+    }
+};
+
+// ✅ 正确做法：覆盖 get_font() 返回有效字体
+class my_titlebar : public control_base {
+    ui_font* get_font() const override {
+        return font_manager::instance().get_default_font();
+    }
+    void render(ui_renderer* r) override {
+        r->draw_text("标题", point(10, 10), get_font(), color::white());
+        // get_font() 返回有效字体 → 文字正常渲染
+    }
+};
+```
+
+> **根因**：`control_base::get_font()` 默认返回 `nullptr`。`ui_renderer::draw_text()` 检测到 `font == nullptr` 时直接 `return`，不输出任何像素。
+
+## 17. 主题继承未显式覆盖颜色字段 ❌（v4.1 已修复）
+
+```cpp
+// ❌ 反模式：浅色主题从暗色派生，未覆盖文字颜色
+window_theme make_light_theme() {
+    auto t = make_dark_theme();            // 复制暗色所有字段
+    t.titlebar.background = 0xF3F3F3;     // 覆盖了背景
+    // close_text 未覆盖 → 继承 0xFFFFFF（白色）
+    // 白色文字在浅色背景上不可见！
+    return t;
+}
+
+// ✅ 正确做法：显式覆盖所有明暗相关字段
+window_theme make_light_theme() {
+    auto t = make_dark_theme();
+    t.titlebar.background = 0xF3F3F3;
+    t.titlebar.text_color = 0x1B1B1B;     // 显式覆盖
+    t.titlebar.close_text = 0x1B1B1B;     // 显式覆盖（白色→深色）
+    t.titlebar.close_hover = 0xE81123;    // 按需覆盖
+    return t;
+}
+```
+
+> **规则**：通过继承派生主题时，**每个与明暗语义相关的颜色字段都必须显式覆盖**，不能依赖"看起来差不多"的假设。
+
 ---
 
-**版本历史**：v4.1 更新 Pattern 5(factory API) / Pattern 14(shared_ptr→raw_ptr) | v4.0 新增 14-15 | v3.5 新增 13 | v3.4 新增 4-12 | v3.0 新增 1-3
+**版本历史**：v4.1 新增 16-17 | v4.1 更新 Pattern 5(factory API) / Pattern 14(shared_ptr→raw_ptr) | v4.0 新增 14-15 | v3.5 新增 13 | v3.4 新增 4-12 | v3.0 新增 1-3

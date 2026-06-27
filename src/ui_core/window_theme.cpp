@@ -23,7 +23,7 @@ window_theme window_theme_manager::fluent_dark() {
 
     t.titlebar.enabled = true;
     t.titlebar.height = 32;
-    t.titlebar.background = color::from_hex(0x2D2D2D);
+    t.titlebar.background = color::from_hex(0x3366CC);
     t.titlebar.text_color = color::from_hex(0xFFFFFF);
     t.titlebar.hover_color = color::from_hex(0x3D3D3D);
     t.titlebar.pressed_color = color::from_hex(0x4D4D4D);
@@ -46,6 +46,9 @@ window_theme window_theme_manager::fluent_light() {
     t.titlebar.text_color = color::from_hex(0x1B1B1B);
     t.titlebar.hover_color = color::from_hex(0xE0E0E0);
     t.titlebar.pressed_color = color::from_hex(0xD0D0D0);
+    t.titlebar.close_hover = color::from_hex(0xE81123);
+    t.titlebar.close_pressed = color::from_hex(0xC42B1C);
+    t.titlebar.close_text = color::from_hex(0x1B1B1B);
     return t;
 }
 

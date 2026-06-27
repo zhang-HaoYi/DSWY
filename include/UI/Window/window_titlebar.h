@@ -4,9 +4,12 @@
 #include "window_theme.h"
 #include "control/base.h"
 #include "core/ui_types.h"
+#include "core/font_manager.h"
 #include <string>
 
 namespace ui {
+
+class window_context;
 
 /**
  * @brief 跨平台自绘标题栏控件
@@ -19,10 +22,13 @@ public:
     control_type get_type() const override { return control_type::custom; }
     void render(ui_renderer* renderer) override;
     bool handle_event(ui_event& e) override;
+    ui_font* get_font() const override { return font_manager::instance().get_default_font(); }
 
     void set_theme(const window_titlebar_theme& theme);
     void set_title(const std::string& title);
     void set_window_id(window_id id);
+    void set_window_context(window_context* ctx) { m_window_context = ctx; }
+    void set_icon(void* surface) { m_icon_surface = surface; }
 
 private:
     window_titlebar_theme m_theme;
@@ -50,6 +56,16 @@ private:
     int m_drag_offset_x = 0;
     int m_drag_offset_y = 0;
 
+    // 缩放
+    bool m_resizing = false;
+    int m_resize_edge = 0;
+
+    // 图标 surface（SDL_Surface*，通过 void* 避免 SDL2 依赖）
+    void* m_icon_surface = nullptr;
+
+    // 窗口上下文指针
+    window_context* m_window_context = nullptr;
+
     // 渲染辅助
     void render_background(ui_renderer* r);
     void render_icon(ui_renderer* r);
@@ -64,6 +80,8 @@ private:
     void on_maximize_toggle();
     void on_close();
     void start_drag(int mouse_x, int mouse_y);
+    void show_system_menu(int x, int y);
+    int hit_test_resize(int mx, int my) const;
 };
 
 } // namespace ui
