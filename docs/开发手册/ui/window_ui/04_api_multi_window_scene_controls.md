@@ -2,9 +2,9 @@
 
 本文档记录多窗口管理、场景系统和核心控件 API，包括 `window_manager`, `window_context`, `scene`, `control_base`, `panel`, `split_panel`, `sidebar`, `window_titlebar`, 子控件遍历, 焦点导航。
 
-> **文档版本**：v4.1.0 — 与实际代码 API 对齐。  
+> **文档版本**：v4.1.1 — 与实际代码 API 对齐。  
 > **上次更新**：2026-06-27  
-> **更新内容**：新增标题栏调用要求（初始化顺序、get_font 约定）、修正 API 签名。
+> **更新内容**：新增 ui_context::minimize()、窗口缩放坐标系说明、边缘检测规则。
 
 ---
 
@@ -198,6 +198,7 @@ public:
     void set_opacity(float opacity);        // 0.0 ~ 1.0
     void set_borderless(bool enable);       // P1 修复：安全切换
     void set_fullscreen(bool enable);
+    void minimize();                        // 最小化窗口到任务栏
 
     // === 渲染 ===
     void render();                          // 触发 scene::render()
@@ -1101,6 +1102,42 @@ if (auto* tb = scene.get_titlebar()) {
 > **注意**：
 > - `on_minimize()`、`on_maximize_toggle()`、`on_close()` 是 `window_titlebar` 的**私有成员**，通过 `window_context` 内部的事件路由触发。
 > - 标题栏通过 `set_window_context()` 获取 `window_context*` 指针，直接调用适配器方法，无需通过 `window_manager` 单例查找。
+
+### 窗口缩放坐标系（⚠ 关键）
+
+SDL2 提供两种鼠标坐标，**混用会导致缩放果冻晃动**：
+
+| API | 坐标系 | 用途 |
+|-----|--------|------|
+| `event.mouse()->x/y` | **窗口相对**（客户区坐标） | 控件碰撞检测、悬停判断 |
+| `SDL_GetMouseState()` | **窗口相对**（同上） | ❌ 不可用于缩放计算 |
+| `SDL_GetGlobalMouseState()` | **屏幕绝对**（显示器坐标） | ✅ 缩放增量计算 |
+
+**为什么不能用窗口相对坐标做缩放**：
+```
+用户拖拽左边缘 → set_position() 移动窗口 →
+下次鼠标事件的窗口相对坐标自动偏移 →
+增量计算形成正反馈循环 → 窗口忽大忽小（果冻效应）
+```
+
+**正确做法**：
+```cpp
+// 缩放开始时：记录屏幕绝对坐标
+SDL_GetGlobalMouseState(&m_resize_mouse_x, &m_resize_mouse_y);
+
+// 缩放过程中：用屏幕绝对坐标计算增量
+int screen_mx, screen_my;
+SDL_GetGlobalMouseState(&screen_mx, &screen_my);
+int dx = screen_mx - m_resize_mouse_x;  // 屏幕坐标增量，不受窗口移动影响
+```
+
+### 边缘检测规则
+
+- **边缘检测**使用**窗口相对坐标**（`mx < hs` 而非 `mx < wx + hs`）
+- **缩放计算**使用**屏幕绝对坐标**（`SDL_GetGlobalMouseState`）
+- **仅 borderless 模式**启用自定义缩放（`uictx->get_config().borderless`）
+- **标题栏区域内**优先拖拽，不检测上边缘（避免冲突）
+- **检测区域**：10px（`hs = 10`）
 
 ---
 

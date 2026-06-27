@@ -257,6 +257,7 @@ public:
 **sdl2_context**：
 - 窗口创建与销毁
 - 窗口属性（标题、大小、无边框）
+- `minimize()` → `SDL_MinimizeWindow()` 最小化到任务栏
 - 帧缓冲区交换
 
 **sdl2_event_converter（P3-2 新增）**：

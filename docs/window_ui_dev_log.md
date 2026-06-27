@@ -2,7 +2,7 @@
 
 > **整合日期**: 2026-06-21
 > **来源文件**: `window_ui_code_review_2026-06-16.md`, `test_window_ui_阻断性问题.md`, `window_multi_window_plan.md`, `window_titlebar_deps.md`, `sidebar_dock_design.md`, `ui_window_layout_stretch.md`, `html_ui_loader_design.md`
-> **最后更新**: 2026-06-27 — 阶段C完成（动画引擎：easing函数 + tween补间 + animation_manager）
+> **最后更新**: 2026-06-27 — 标题栏功能完善（最小化、窗口缩放果冻效应修复、边缘检测重构）
 
 ---
 
@@ -131,6 +131,16 @@
 | R1 | **整个屏幕被填充纯色** | `sdl2_renderer::draw_line` 粗线实现 bug：`SDL_RenderFillRect(nullptr)` 填充整个渲染目标 | 改为多条平行细线模拟粗线 |
 | R2 | **标题文字不可见** | `window_titlebar::get_font()` 返回 `nullptr`（基类默认），`draw_text` 检测 null 直接跳过 | 覆盖 `get_font()` 使用 `font_manager::get_default_font()` |
 | R3 | **关闭按钮 X 符号不可见** | Fluent Light 主题 `close_text` 继承了 Fluent Dark 的白色 `0xFFFFFF`，浅色背景上不可见 | 在 `fluent_light()` 中显式设置 `close_text = 0x1B1B1B` |
+
+**功能修复**（标题栏交互问题）：
+
+| # | 问题 | 根因 | 修复 |
+|---|------|------|------|
+| F1 | **最小化按钮无效** | `on_minimize()` 发送 custom 事件但无人处理 | 新增 `ui_context::minimize()` 虚方法，sdl2_context 调用 `SDL_MinimizeWindow` |
+| F2 | **缩放果冻效应** | `SDL_GetMouseState` 返回窗口相对坐标，`set_position` 移动窗口后坐标自动偏移形成正反馈 | 改用 `SDL_GetGlobalMouseState` 屏幕绝对坐标 |
+| F3 | **右边缘无法缩放** | 边缘检测混用窗口相对坐标和屏幕坐标（`mx < wx + hs`） | 统一用窗口相对坐标检测边缘（`mx < hs`） |
+| F4 | **标题栏拖拽变缩放** | 边缘检测优先级高于拖拽，在标题栏区域内也触发缩放 | 标题栏区域内优先拖拽，不检测上边缘 |
+| F5 | **鼠标松开后缩放不停** | 鼠标在窗口外释放时 `mouse_button_up` 未送达 | 缩放状态在 `mouse_button_up` 时重置 |
 
 ---
 

@@ -304,6 +304,30 @@ window_theme make_light_theme() {
 
 > **规则**：通过继承派生主题时，**每个与明暗语义相关的颜色字段都必须显式覆盖**，不能依赖"看起来差不多"的假设。
 
+## 18. 窗口缩放使用窗口相对坐标导致果冻效应 ❌（v4.1 已修复）
+
+```cpp
+// ❌ 反模式：用事件中的窗口相对坐标计算缩放增量
+case ui_event_type::mouse_motion: {
+    int dx = mx - m_resize_last_x;   // mx 是窗口相对坐标
+    window->set_position(wx + dx, wy); // set_position 移动窗口
+    window->set_size(ww - dx, wh);
+    // 下次鼠标事件的 mx 自动偏移（窗口移动了）→ 正反馈循环 → 果冻效应
+}
+
+// ✅ 正确做法：用屏幕绝对坐标计算增量
+case ui_event_type::mouse_motion: {
+    int screen_mx, screen_my;
+    SDL_GetGlobalMouseState(&screen_mx, &screen_my);  // 屏幕绝对坐标
+    int dx = screen_mx - m_resize_origin_screen_x;    // 不受窗口移动影响
+    window->set_position(origin_x + dx, origin_y);
+    window->set_size(origin_w - dx, origin_h);
+}
+```
+
+> **根因**：`SDL_GetMouseState()` 和 `event.mouse()->x/y` 返回窗口客户区相对坐标。当 `set_position()` 移动窗口后，下次事件的鼠标坐标自动偏移，导致增量计算形成正反馈循环。
+> **规则**：窗口缩放/拖拽计算**必须**使用 `SDL_GetGlobalMouseState()` 获取屏幕绝对坐标。
+
 ---
 
-**版本历史**：v4.1 新增 16-17 | v4.1 更新 Pattern 5(factory API) / Pattern 14(shared_ptr→raw_ptr) | v4.0 新增 14-15 | v3.5 新增 13 | v3.4 新增 4-12 | v3.0 新增 1-3
+**版本历史**：v4.1 新增 18 | v4.1 新增 16-17 | v4.1 更新 Pattern 5(factory API) / Pattern 14(shared_ptr→raw_ptr) | v4.0 新增 14-15 | v3.5 新增 13 | v3.4 新增 4-12 | v3.0 新增 1-3
