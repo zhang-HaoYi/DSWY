@@ -480,31 +480,31 @@ private:
         return line_height;
     }
 
-    // 渲染代码块
-    int render_code_block(ui_renderer* renderer, const md_block& block, int x, int y, int max_width) {
-        // 创建临时 code_renderer 渲染代码块
+    // 渲染代码块（静态方法，可复用）
+    static int render_code_block_static(ui_renderer* renderer, const md_block& block, int x, int y, int max_width, const code_theme& theme) {
         code_renderer temp_renderer;
         temp_renderer.set_code(block.content, block.language);
-        temp_renderer.set_theme(code_theme_);
+        temp_renderer.set_theme(theme);
         temp_renderer.set_show_line_numbers(true);
 
-        // 计算代码块高度
         int line_count = 0;
         for (char c : block.content) {
             if (c == '\n') line_count++;
         }
         if (!block.content.empty() && block.content.back() != '\n') line_count++;
 
-        int code_height = line_count * code_theme_.line_height + code_padding_ * 2;
+        int code_height = line_count * theme.line_height + 12 * 2;
 
-        // 设置代码块边界
         rect code_bounds(x, y, max_width, code_height);
         temp_renderer.set_bounds(code_bounds);
-
-        // 渲染代码块
         temp_renderer.render(renderer);
 
-        return code_height + block_spacing_;
+        return code_height + 12;
+    }
+
+    // 渲染代码块
+    int render_code_block(ui_renderer* renderer, const md_block& block, int x, int y, int max_width) {
+        return render_code_block_static(renderer, block, x, y, max_width, code_theme_);
     }
 
     // 渲染列表项
