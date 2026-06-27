@@ -2,8 +2,8 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.4.0
-**更新日期**: 2026-06-23
+**版本**: 1.5.5
+**更新日期**: 2026-06-27
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -523,27 +523,29 @@ cmake --build build --target ai_cli
 
 ## 最近更新
 
-**最新版本**: 1.4.0 (2026-06-17)
+**最新版本**: 1.5.5 (2026-06-27)
 
 | 日期 | 更新内容 |
 |------|----------|
-| 2026-06-23 | **Window UI 窗口自适应拉伸布局引擎** — stretch_mode 5 种模式（manual/fill/fill_h/fill_v/anchor）、control_base::on_parent_resize、container::layout_children 递归传播、scene::on_resize 触发布局、window_context resize 事件拦截、split_panel 比例模式（resize 时自动保持比例）、11 项 A10 测试 91/91 通过 |
-| 2026-06-17 | **Window UI Sidebar 侧边栏控件 + Panel 扩展** — sidebar 多级嵌套导航、双边缘拖拽、搜索过滤、键盘导航、折叠图标模式；Panel 新增子控件管理 + 折叠功能；sidebar_style 主题集成；零错误编译通过 |
-| 2026-06-16 | **Window UI 审查报告 P3 长期优化（6/7 项完成）** — 字符度量抽象层（消除 12 处硬编码）、事件转换器 SDL 解耦、Mock 渲染器、TAB 焦点导航、子控件遍历接口、text_editor 6 项功能（查找替换/自动缩进/括号匹配/多光标/代码片段/小地图） |
-| 2026-06-15 | **Window UI 审查报告 P0+P1+P2 修复** — Phase B 崩溃修复、clipboard Shell 注入修复（popen）、TEXTINPUT 路由修复、Unicode 支持（CF_UNICODETEXT）、text_editor 渲染顺序修正、font_manager 析构安全、borderless 悬垂修复 |
-| 2026-06-15 | **RHI 对外抽象去后端特有词汇 (Step 9)** — CV_frame GPU 后端公有头去除 GL/DX12 依赖，实现完全隔离到编译单元；同步修复 hash_library.cpp 2 处 API 误用 |
+| 2026-06-27 | **Window UI TreeView 控件 + 测试流程优化** — tree_view 多级嵌套节点、展开/折叠、单选/多选、图标显示、树形连接线、键盘导航、搜索过滤、虚拟滚动、主题样式集成；Sidebar 折叠/展开点击修复；测试导航界面（数字键跳转）、跳过标记、30项验收测试 |
+| 2026-06-27 | **Window UI 阶段 E+F：Markdown 优化 + 控件动画增强** — 阶段E：代码块渲染优化、块展开动画（淡入+上滑）、标题装饰线、代码块阴影、引用块竖线；阶段F：button/checkbox/slider/progress_bar/popup/text_editor 动画集成（hover/缩放/旋转/弹性/淡入/自动隐藏） |
+| 2026-06-27 | **Window UI 控制台输出控件（阶段D）** — console_output 环形缓冲区（10000行）、ANSI SGR 16色解析、新行淡入+滑入动画、平滑自动滚动、精确搜索高亮（亮橙色 0xFF8C00）、滚动条自动淡出、日志级别过滤、暗色终端主题 |
+| 2026-06-27 | **Window UI 动画引擎（阶段C）** — 动画引擎 6种缓动函数、4种补间类型、链式配置、循环支持、animation_manager、control_base 动画集成；渲染管线修复（元素绘制顺序）、Space键检测修复；6项引导式测试 |
+| 2026-06-25 | **日志并发写入修复** — 消除高并发场景日志行粘连（单次 write 写入）、持久文件句柄（per-type ofstream）、二进制模式、归档操作加锁、控制台单次写入 |
+| 2026-06-25 | **Network 字节序修复与全量测试** — ipv4_address::to_uint32() 字节序修复（octet 位移方向）、MYLIB_STATIC 定义添加；新增 test_network_full.cpp（全量功能测试）、test_http_functional.cpp（HTTP 客户端/服务器测试） |
+| 2026-06-24 | **Network HTTP API 子模块** — HTTP 核心层（http_types/url_parser/http_request/http_response/http_parser/multipart/redirect_handler/auth_handler）、HTTP API 层（http_client/http_server）、统一入口 http_api.hpp、单元测试 test_http_api.cpp |
+| 2026-06-23 | **Window UI 窗口自适应拉伸布局引擎** — stretch_mode 5 种模式（manual/fill/fill_h/fill_v/anchor）、control_base::on_parent_resize、container::layout_children 递归传播、scene::on_resize 触发布局、window_context resize 事件拦截、split_panel 比例模式、11 项 A10 测试 91/91 通过 |
+| 2026-06-23 | **RHI Step 10：字形图集 + 公有头 GL 泄漏修复** — glyph_atlas.h shelf packing 算法、ui_glyph 图集支持、rhi_ui_font_impl 集成图集、公有头移除 GL/GLEW 依赖、GL 实现提取到编译单元 |
+| 2026-06-17 | **Window UI Sidebar 侧边栏控件 + Panel 扩展** — sidebar 多级嵌套导航、双边缘拖拽、搜索过滤、键盘导航、折叠图标模式；Panel 新增子控件管理 + 折叠功能；sidebar_style 主题集成 |
+| 2026-06-16 | **Window UI 审查报告 P3 长期优化（6/7 项完成）** — text_metrics 字符度量抽象层（消除 12 处硬编码）、event_converter SDL 解耦、mock_renderer、TAB 焦点导航、子控件遍历接口、text_editor 6 项功能（查找替换/自动缩进/括号匹配/多光标/代码片段/小地图） |
+| 2026-06-15 | **Window UI 审查报告 P0+P1+P2 修复** — Phase B 崩溃修复、clipboard Shell 注入修复、TEXTINPUT 路由修复、Unicode 支持、text_editor 渲染顺序修正、font_manager 析构安全、borderless 悬垂修复 |
+| 2026-06-15 | **RHI 对外抽象去后端特有词汇 (Step 9)** — CV_frame GPU 后端公有头去除 GL/DX12 依赖，完全隔离到编译单元；hash_library.cpp 2 处 API 误用修复 |
 | 2026-06-15 | **多窗口系统 + 窗口主题** — window_manager / window_context / window_theme / window_titlebar |
-| 2026-06-15 | **AI 客户端框架重构 v2** — llm_http_client（强制 SSLClient）/ llm_sse_parser（4 格式自动识别）/ llm_cache（LRU+TTL+磁盘）/ client_pool（按名路由/竞速/全查）/ lmstudio_backend；注册式工厂；能力声明系统；零错误零警告编译通过 |
-| 2026-06-13 | **Window UI 控件 API 审查重构** — text_input 重写、6 控件工厂注册、`control_base` 新增 `set_font`/`get_font`、消除 6 处硬编码颜色、40 项测试全通过 |
-| 2026-06-12 | **终端 UI 重构** — 代码量减少 53%（~3700 行 → ~1750 行），移除 25 个免费函数包装器，单缓冲差异渲染，OpenCode 主题（Catppuccin 配色） |
-| 2026-06-12 | **ai_cli 终端 UI 模式** — `ui_mode.h`：10 命令交互式主菜单 + 参数表单，无参数启动自动进入 |
-| 2026-06-12 | **CV_frame 图像哈希识别子模块** — 4 种哈希算法（aHash/dHash/pHash/颜色直方图），二进制持久化 + 索引精确匹配 + 分块并行相似搜索，素材库管理，8 组单元测试 |
-| 2026-06-09 | **依赖链优化** — RHI 胖入口修复，重复 include 清理 |
-| 2026-06-08 | **音频模块** — 工厂模式，SDL2 后端，多轨道混音，OGG/MP3/FLAC，audio_backend_registry |
-| 2026-06-08 | **RHI 计算着色器集成** — `gpu_dispatch.h`，池化/拼接/DFL 解码 GPU 加速 |
-| 2026-06-07 | **YOLOv8 训练与推理完善** — 真实数据集训练、推理接口、GPU 后端 |
-| 2026-06-07 | **Window UI 阶段 1-3 修复与功能补全** — text_input 创建/注册、5 控件工厂注册、font_manager UAF 修复、progress_bar 不确定动画、dropdown 键盘导航、text_display 自动换行、test_controls.cpp（52 项测试） |
-| 2026-06-06 | **Window UI 全面审查** — 五维度审查（架构/功能/代码质量/文档一致性/资源生命周期），发现 P0×3 + P1×4 + P2×5 + P3×7 |
+| 2026-06-15 | **AI 客户端框架重构 v2** — llm_http_client（强制 SSLClient）/ llm_sse_parser（4 格式自动识别）/ llm_cache（LRU+TTL+磁盘）/ client_pool（按名路由/竞速/全查）/ lmstudio_backend；注册式工厂；能力声明系统 |
+| 2026-06-13 | **Window UI 控件 API 审查重构** — text_input 重写、6 控件工厂注册、control_base 新增 set_font/get_font、消除 6 处硬编码颜色、40 项测试全通过 |
+| 2026-06-12 | **终端 UI 重构** — 代码量减少 53%，移除 25 个免费函数包装器，单缓冲差异渲染，OpenCode 主题 |
+| 2026-06-12 | **ai_cli 终端 UI 模式** — ui_mode.h：10 命令交互式主菜单 + 参数表单 |
+| 2026-06-12 | **CV_frame 图像哈希识别子模块** — 4 种哈希算法（aHash/dHash/pHash/颜色直方图），二进制持久化，并行搜索，素材库管理，8 组单元测试 |
 | 2026-06 | **CMake 构建系统重构** — vcpkg 清单模式自动回退、模块依赖独立化、Umbrella target `mylib` |
 
 **详细变更记录：** [CHANGELOG.md](./CHANGELOG.md)
