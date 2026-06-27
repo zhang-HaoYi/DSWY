@@ -76,8 +76,12 @@ window_id window_manager::create_window(const ui_config& cfg) {
 
     // 自定义标题栏（可选）
     if (cfg.custom_titlebar) {
-        const auto& wtheme = theme_manager::get().active_window_theme();
-        ctx->get_scene().init_titlebar(wtheme, cfg.title);
+        auto& tm = theme_manager::get();
+        if (tm.themes().empty()) {
+            tm.init();
+        }
+        const auto& wtheme = tm.active_window_theme();
+        ctx->get_scene().init_titlebar(wtheme, cfg.title, ctx.get());
     }
 
     // ================================================================
@@ -245,9 +249,7 @@ void window_manager::route_native_event(const void* native_event) {
         if (cb(target, ui_e)) return;
     }
 
-    // ★ 窗口关闭事件：特殊处理，直接触发关闭（不推送到事件队列）
-    //    on_close() 内部调用 scene->on_exit()（场景清理）+
-    //    close_window()（从 m_windows 移除，window_count--）
+    // ★ 窗口关闭事件：特殊处理
     if (ui_e.type == ui_event_type::window_close) {
         if (auto* ctx = get_window_ptr(target)) {
             ctx->on_close();

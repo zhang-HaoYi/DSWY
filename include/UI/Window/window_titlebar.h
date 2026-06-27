@@ -56,15 +56,24 @@ private:
     int m_drag_offset_x = 0;
     int m_drag_offset_y = 0;
 
-    // 缩放
-    bool m_resizing = false;
-    int m_resize_edge = 0;
-
     // 图标 surface（SDL_Surface*，通过 void* 避免 SDL2 依赖）
     void* m_icon_surface = nullptr;
 
     // 窗口上下文指针
     window_context* m_window_context = nullptr;
+
+    // 缩放状态
+    bool m_resizing = false;
+    int m_resize_edge = 0;
+    int m_resize_origin_x = 0;
+    int m_resize_origin_y = 0;
+    int m_resize_origin_w = 0;
+    int m_resize_origin_h = 0;
+    int m_resize_mouse_x = 0;
+    int m_resize_mouse_y = 0;
+
+    // 渲染辅助
+    int hit_test_resize(int mx, int my) const;
 
     // 渲染辅助
     void render_background(ui_renderer* r);
@@ -76,12 +85,11 @@ private:
 
     // 交互辅助
     void update_button_rects();
+    void start_drag(int mouse_x, int mouse_y);
     void on_minimize();
     void on_maximize_toggle();
     void on_close();
-    void start_drag(int mouse_x, int mouse_y);
     void show_system_menu(int x, int y);
-    int hit_test_resize(int mx, int my) const;
 };
 
 } // namespace ui

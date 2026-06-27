@@ -406,6 +406,12 @@ namespace ui {
             m_device = std::make_unique<sdl2_device>(m_renderer);
         }
 
+        void minimize() override {
+            if (m_window) {
+                SDL_MinimizeWindow(m_window);
+            }
+        }
+
         uint32_t get_native_window_id() const override {
             return SDL_GetWindowID(m_window);
         }

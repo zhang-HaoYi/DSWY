@@ -2,7 +2,7 @@
 
 > **整合日期**: 2026-06-21
 > **来源文件**: `window_ui_code_review_2026-06-16.md`, `test_window_ui_阻断性问题.md`, `window_multi_window_plan.md`, `window_titlebar_deps.md`, `sidebar_dock_design.md`, `ui_window_layout_stretch.md`, `html_ui_loader_design.md`
-> **最后更新**: 2026-06-27 — 阶段A完成（标题栏渲染根因修复：draw_line bug + get_font null + 主题颜色）
+> **最后更新**: 2026-06-27 — 阶段C完成（动画引擎：easing函数 + tween补间 + animation_manager）
 
 ---
 
@@ -99,7 +99,7 @@
 |------|--------|------|---------|
 | A | P0 | `window_titlebar` 完善（9 项问题修复）✅ | `04_api` titlebar 章节 |
 | B | P0 | 窗口创建默认无边框 + 自绘标题栏 ✅ | `02_lifecycle` + `04_api` |
-| C | P1 | 动画引擎（`core/animation.h`） | 新建 `06_animation_engine.md` |
+| C | P1 | 动画引擎（`core/animation.h`）✅ | 新建 `06_animation_engine.md` |
 | D | P1 | `console_output` 新控件 | 新建 `07_console_output.md` |
 | E | P2 | `markdown_renderer` 优化 + 视觉效果 | 更新 `05_api` |
 | F | P2 | 其他控件动画增强（button/checkbox/slider/progress_bar/popup/text_editor） | 更新 `05_api` |
@@ -145,9 +145,9 @@
 
 ---
 
-### 阶段 C：动画引擎（P1）
+### 阶段 C：动画引擎（P1）✅ 已完成
 
-**新建**: `include/UI/Window/core/animation.h`
+**新建**: `include/UI/Window/core/animation.h` (~300 行 header-only)
 
 ```
 namespace ui::animation {
@@ -157,7 +157,17 @@ namespace ui::animation {
 }
 ```
 
-`control_base` 可选持有 `animation_manager`，不增加无动画控件的开销。
+**特性**:
+- 6 种缓动函数（linear, ease_in, ease_out, ease_in_out, bounce, back）
+- 4 种补间类型（float, color, point, rect）
+- 链式配置（set_delay, set_loop, set_ping_pong, set_update_callback）
+- 循环支持（有限/无限循环、ping-pong 模式）
+- 延迟支持
+- animation_manager 管理多个补间，自动清理已完成项
+
+**集成**: `control_base` 可选持有 `animation_manager`，按需创建不增加无动画控件开销
+
+**测试**: 阶段 C 新增 6 项引导式测试（Float/Color/循环/按钮/延迟/暂停恢复）
 
 ---
 

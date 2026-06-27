@@ -147,6 +147,9 @@ namespace ui {
         /** @brief 切换无边框 */
         virtual void set_borderless(bool enable) = 0;
 
+        /** @brief 最小化窗口 */
+        virtual void minimize() = 0;
+
         /** @brief 获取原生窗口 ID（SDL_GetWindowID） */
         virtual uint32_t get_native_window_id() const = 0;
     };

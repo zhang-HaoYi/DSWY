@@ -89,6 +89,12 @@ void window_context::set_fullscreen(bool enable) {
     }
 }
 
+void window_context::minimize() {
+    if (m_adapter && m_adapter->get_ui_context()) {
+        m_adapter->get_ui_context()->minimize();
+    }
+}
+
 void window_context::render() {
     if (!m_adapter) return;
     auto* renderer = m_adapter->get_ui_context()

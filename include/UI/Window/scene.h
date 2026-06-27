@@ -105,14 +105,16 @@ public:
     }
 
     // ===== Phase 4 新增：标题栏集成 =====
-    void init_titlebar(const window_theme& wtheme, const std::string& title) {
+    void init_titlebar(const window_theme& wtheme, const std::string& title, window_context* ctx = nullptr) {
         if (wtheme.titlebar.enabled) {
             m_titlebar = std::make_unique<window_titlebar>();
             m_titlebar->set_theme(wtheme.titlebar);
             m_titlebar->set_title(title);
             m_titlebar->set_window_id(m_bound_window);
+            m_titlebar->set_window_context(ctx);
             m_titlebar->set_bounds(rect(0, 0, m_width, wtheme.titlebar.height));
         }
+        if (ctx) m_window_context = ctx;
     }
 
     window_titlebar* get_titlebar() { return m_titlebar.get(); }
@@ -147,7 +149,6 @@ public:
     // 核心改动：接受渲染器参数
     virtual void render(ui_renderer* renderer) {
         if (state_ != scene_state::active || !renderer) return;
-        // Phase 4: 标题栏优先渲染
         if (m_titlebar) m_titlebar->render(renderer);
         for (auto& model : controls_) {
             if (model->get_state() != control_state::hidden) {
@@ -219,7 +220,7 @@ public:
     // ===== 事件处理（使用 UI 事件系统） =====
     virtual bool handle_event(ui_event& e) {
         if (state_ != scene_state::active) return false;
-        // Phase 4: 标题栏优先处理
+        // Phase 4: 标题栏优先处理（含边缘缩放）
         if (m_titlebar && m_titlebar->handle_event(e)) return true;
 
         // P3-4: TAB 焦点导航
@@ -332,6 +333,7 @@ protected:
 
     // === Phase 4 新增 ===
     std::unique_ptr<window_titlebar> m_titlebar;
+    window_context* m_window_context = nullptr;
 };
 
 } // namespace ui
