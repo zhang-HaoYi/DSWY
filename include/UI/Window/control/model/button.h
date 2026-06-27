@@ -163,12 +163,15 @@ public:
     int get_padding_right() const { return style_.padding.right; }
     int get_padding_bottom() const { return style_.padding.bottom; }
 
-    // ===== 渲染（主题化 + 圆角） =====
+    // ===== 渲染（主题化 + 圆角 + 动画） =====
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
         // 确保主题默认值
         style_.apply_button_theme();
+
+        // 更新动画状态
+        update_animation();
 
         // 根据状态选择背景颜色
         color bg;
@@ -178,19 +181,26 @@ public:
             default: bg = style_.normal_bg; break;
         }
 
+        // 应用缩放动画
+        int width = static_cast<int>(bounds_.width * press_scale_);
+        int height = static_cast<int>(bounds_.height * press_scale_);
+        int x = bounds_.x + (bounds_.width - width) / 2;
+        int y = bounds_.y + (bounds_.height - height) / 2;
+        rect button_rect(x, y, width, height);
+
         // 根据变体决定绘制方式
         if (style_.variant == style_variant::elevated) {
             // 带阴影按钮
-            renderer->draw_shadow(bounds_, 1, theme_manager::get().palette().shadow);
+            renderer->draw_shadow(button_rect, 1, theme_manager::get().palette().shadow);
         }
 
         // 绘制圆角背景
         if (bg.a > 0) {
-            renderer->draw_rounded_rect(bounds_, style_.border_radius, bg,
+            renderer->draw_rounded_rect(button_rect, style_.border_radius, bg,
                 style_.border_color, style_.border_width);
         } else if (style_.border_width > 0 && style_.border_color.a > 0) {
             // 只有边框（如 outlined 变体）
-            renderer->draw_rounded_rect(bounds_, style_.border_radius,
+            renderer->draw_rounded_rect(button_rect, style_.border_radius,
                 color::transparent(), style_.border_color, style_.border_width);
         }
 
@@ -248,6 +258,22 @@ protected:
     bool is_mouse_down_ = false;
     bool focused_ = false;
     button_style style_;
+
+    // 动画相关
+    float hover_progress_ = 0.0f;        // hover 进度
+    float press_scale_ = 1.0f;           // 按下缩放
+    float animation_speed_ = 8.0f;       // 动画速度
+
+    // 更新动画状态
+    void update_animation() {
+        // 更新 hover 动画
+        float target_hover = (state_ == control_state::hovered || state_ == control_state::pressed) ? 1.0f : 0.0f;
+        hover_progress_ += (target_hover - hover_progress_) * animation_speed_ * 0.016f;
+        
+        // 更新 press 动画
+        float target_scale = (state_ == control_state::pressed) ? 0.97f : 1.0f;
+        press_scale_ += (target_scale - press_scale_) * animation_speed_ * 0.016f;
+    }
 
     // 绘制居中文本
     void draw_text_centered(ui_renderer* renderer) {

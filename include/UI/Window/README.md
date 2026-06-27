@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.6.0 · **最后更新**: 2026-06-21
+**版本**: v3.8.0 · **最后更新**: 2026-06-27
 
 ---
 
@@ -15,7 +15,7 @@ WindowUI 是 My_lib 的跨平台窗口 GUI 子系统，采用四层架构：
     ↓
 核心抽象: ui_renderer / ui_context / ui_event / ui_types
     ↓
-控件体系: control_base → 23 种内置控件
+控件体系: control_base → 24 种内置控件
     ↓
 主题系统: theme_manager + theme_palette + window_theme (Fluent / Material)
 ```
@@ -71,6 +71,7 @@ include/UI/Window/
 │       ├── sidebar.h        ← 现代化侧边栏 (多级嵌套导航 + Tab 栏 + 搜索 + 双边缘拖拽)
 │       ├── markdown_renderer.h ← Markdown 渲染控件 (打字机效果 + 代码块)
 │       ├── code_renderer.h  ← 代码语法高亮控件 (多语言支持)
+│       ├── console_output.h ← 控制台输出控件 (环形缓冲+ANSI色+搜索高亮)
 │       └── layout.h         ← 布局管理器
 │
 ├── core/                    ← 核心抽象层
@@ -184,6 +185,7 @@ struct rect {
 | `sidebar` | ✅ 已实现 | `model/sidebar.h` |
 | `markdown_renderer` | ✅ 已实现 | `model/markdown_renderer.h` |
 | `code_renderer` | ✅ 已实现 | `model/code_renderer.h` |
+| `console_output` | ✅ 已实现 | `model/console_output.h` |
 
 ---
 
@@ -271,6 +273,7 @@ void set_anchor(int x, int y);                           // anchor 模式参考�
 | **Sidebar** | `model/sidebar.h` | 现代化侧边栏，多级嵌套导航，Tab 栏，搜索过滤，双边缘拖拽，折叠为图标 |
 | **Markdown Renderer** | `model/markdown_renderer.h` | Markdown 渲染控件，打字机效果，标题/粗体/代码块 |
 | **Code Renderer** | `model/code_renderer.h` | 代码语法高亮控件，多语言支持（C++/JS/Python） |
+| **Console Output** | `model/console_output.h` | 控制台输出，环形缓冲区，ANSI 16色，搜索高亮，滚动条自动隐藏 |
 
 ### 用法示例
 
@@ -384,6 +387,25 @@ sb->add_section(project);
 sb->set_on_item_select([](int id) {
     std::cout << "选中: " << id << std::endl;
 });
+```
+
+#### Console Output
+
+```cpp
+auto* console = scene.add_control<ui::control::console_output>("");
+console->set_bounds(ui::rect{60, 370, 680, 200});
+console->set_search_query("error");
+console->set_show_line_numbers(true);
+console->set_auto_scroll(true);
+
+// 追加不同级别日志（支持 ANSI 转义色）
+console->append("[INFO] 服务启动成功", ui::control::log_level::info);
+console->append("[ERROR] 连接超时", ui::control::log_level::error);
+console->append("[WARN] 内存使用 92%", ui::control::log_level::warning);
+console->append("\x1b[32mANSI 绿色文本\x1b[0m", ui::control::log_level::info);
+
+// 清空日志
+console->clear();
 ```
 
 ---
@@ -567,6 +589,20 @@ scene.init(sdl_adapter);
   - 修复 `context_menu::render_scrollbar()` 中 `pal` 未声明的预存 bug
   - `test_theme.cpp` 新增 14 项 API 一致性测试（Group 10）
   - 40/40 测试全部通过
+
+- **v3.8.0 (2026-06-27)**：阶段 E+F 完成
+  - 阶段 E：Markdown 渲染器优化
+    - 代码块渲染优化（`code_renderer::render_block()` 静态方法）
+    - 块展开动画（淡入+上滑，ease_out_cubic 缓动）
+    - 视觉效果（标题装饰线、代码块阴影、引用块左竖线）
+  - 阶段 F：控件动画增强
+    - button：hover 背景色过渡、按下缩放 0.97
+    - checkbox：勾号旋转出现动画
+    - slider：拖拽时 thumb 弹性缩放 1.2
+    - progress_bar：值变化时平滑过渡
+    - popup：打开遮罩淡入+scale 缩放
+    - text_editor：滚动条 2s 无操作自动隐藏
+  - 验收测试：新增 3 项阶段E测试，总计 22/22 通过
 
 - **v2.3.0 (2026-06-04)**：新增 `text_editor` 控件
   - VSCode Dark+ 主题配色方案

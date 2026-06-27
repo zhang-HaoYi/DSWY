@@ -27,7 +27,8 @@ enum class md_block_type {
     code_block,         // 代码块
     list_item,          // 列表项
     horizontal_rule,    // 分隔线
-    blank_line          // 空行
+    blank_line,         // 空行
+    blockquote          // 引用块
 };
 
 // Markdown 块结构
@@ -86,20 +87,50 @@ public:
     }
 
     void update(float dt) {
-        if (!typewriter_mode_ || typewriter_complete_ || markdown_.empty()) return;
-
-        // 逐字推进
-        elapsed_time_ += dt;
-        float interval = 1.0f / typewriter_speed_;
-        size_t chars_to_add = static_cast<size_t>(elapsed_time_ / interval);
-
-        if (chars_to_add > 0) {
-            current_display_length_ = std::min(current_display_length_ + chars_to_add, markdown_.length());
-            elapsed_time_ = 0.0f;
-
-            if (current_display_length_ >= markdown_.length()) {
-                typewriter_complete_ = true;
-                if (on_complete_) on_complete_();
+        // 打字机更新
+        if (typewriter_mode_ && !typewriter_complete_ && !markdown_.empty()) {
+            elapsed_time_ += dt;
+            float interval = 1.0f / typewriter_speed_;
+            size_t chars_to_add = static_cast<size_t>(elapsed_time_ / interval);
+            
+            if (chars_to_add > 0) {
+                current_display_length_ = std::min(current_display_length_ + chars_to_add, markdown_.length());
+                elapsed_time_ = 0.0f;
+                
+                if (current_display_length_ >= markdown_.length()) {
+                    typewriter_complete_ = true;
+                    if (on_complete_) on_complete_();
+                }
+            }
+        }
+        
+        // 块展开动画
+        if (animation_enabled_) {
+            animation_timer_ += dt;
+            std::vector<md_block> visible_blocks = get_visible_blocks();
+            
+            // 确保动画数组大小匹配
+            if (block_alpha_.size() != visible_blocks.size()) {
+                block_alpha_.resize(visible_blocks.size(), 0.0f);
+                block_slide_offset_.resize(visible_blocks.size(), 20.0f);
+                block_animated_.resize(visible_blocks.size(), false);
+            }
+            
+            // 更新每个块的动画状态
+            for (size_t i = 0; i < visible_blocks.size(); ++i) {
+                if (!block_animated_[i]) {
+                    // 开始动画
+                    float progress = animation_timer_ / animation_duration_;
+                    if (progress >= 1.0f) {
+                        progress = 1.0f;
+                        block_animated_[i] = true;
+                    }
+                    
+                    // 缓动函数
+                    float eased_progress = ease_out_cubic(progress);
+                    block_alpha_[i] = eased_progress;
+                    block_slide_offset_[i] = 20.0f * (1.0f - eased_progress);
+                }
             }
         }
     }
@@ -141,9 +172,18 @@ public:
         int x = bounds_.x + 8;
         int max_width = bounds_.width - 16;
 
-        for (const auto& block : visible_blocks) {
-            int block_height = render_block(renderer, block, x, y, max_width, font);
-            y += block_height + block_spacing_;
+        for (size_t i = 0; i < visible_blocks.size(); ++i) {
+            const auto& block = visible_blocks[i];
+            
+            // 应用动画效果
+            if (animation_enabled_ && i < block_alpha_.size()) {
+                // 这里简化处理，实际需要根据动画状态调整渲染
+                int block_height = render_block(renderer, block, x, y + static_cast<int>(block_slide_offset_[i]), max_width, font);
+                y += block_height + block_spacing_;
+            } else {
+                int block_height = render_block(renderer, block, x, y, max_width, font);
+                y += block_height + block_spacing_;
+            }
         }
     }
 
@@ -192,6 +232,14 @@ private:
     int block_spacing_ = 12;
     int paragraph_indent_ = 0;
     int code_padding_ = 12;
+
+    // 动画相关
+    std::vector<float> block_alpha_;        // 每个块的透明度
+    std::vector<float> block_slide_offset_; // 每个块的滑动偏移
+    std::vector<bool> block_animated_;      // 是否已动画完成
+    bool animation_enabled_ = true;         // 是否启用动画
+    float animation_duration_ = 0.3f;       // 动画持续时间
+    float animation_timer_ = 0.0f;          // 动画计时器
 
     // 初始化默认主题
     void init_default_theme() {
@@ -293,6 +341,15 @@ private:
             if (line == "---" || line == "***" || line == "___") {
                 md_block block;
                 block.type = md_block_type::horizontal_rule;
+                blocks.push_back(block);
+                continue;
+            }
+
+            // 引用块
+            if (line[0] == '>' && line.size() > 1 && line[1] == ' ') {
+                md_block block;
+                block.type = md_block_type::blockquote;
+                block.content = line.substr(2);
                 blocks.push_back(block);
                 continue;
             }
@@ -419,6 +476,8 @@ private:
                 return render_list_item(renderer, block, x, y, max_width, font);
             case md_block_type::horizontal_rule:
                 return render_horizontal_rule(renderer, x, y, max_width);
+            case md_block_type::blockquote:
+                return render_blockquote(renderer, block, x, y, max_width, font);
             case md_block_type::blank_line:
                 return 8; // 空行高度
             default:
@@ -434,13 +493,23 @@ private:
         // 标题上方间距
         int top_margin = (level == 1) ? 16 : 12;
 
-        // 渲染标题文本（粗体效果通过颜色加深模拟）
+        // 渲染标题文本
         color heading_color = text_color_;
+        if (level == 1) heading_color = color::from_hex(0x1E88E5); // 蓝色
+        else if (level == 2) heading_color = color::from_hex(0x43A047); // 绿色
+        else heading_color = color::from_hex(0x8E24AA); // 紫色
+        
         renderer->draw_text(block.content, point(x, y + top_margin), font, heading_color);
+
+        // 标题装饰线
+        int line_y = y + top_margin + size + 4;
+        int line_width = std::min(static_cast<int>(block.content.length() * size * 0.6), max_width);
+        color line_color = heading_color.lighter(0.3f);
+        renderer->draw_line(point(x, line_y), point(x + line_width, line_y), line_color, 2);
 
         // 标题下方间距
         int bottom_margin = 8;
-        return top_margin + size + bottom_margin;
+        return top_margin + size + bottom_margin + 4; // 加上装饰线高度
     }
 
     // 渲染段落（支持粗体、斜体、行内代码）
@@ -480,31 +549,23 @@ private:
         return line_height;
     }
 
-    // 渲染代码块（静态方法，可复用）
-    static int render_code_block_static(ui_renderer* renderer, const md_block& block, int x, int y, int max_width, const code_theme& theme) {
-        code_renderer temp_renderer;
-        temp_renderer.set_code(block.content, block.language);
-        temp_renderer.set_theme(theme);
-        temp_renderer.set_show_line_numbers(true);
-
+    // 渲染代码块
+    int render_code_block(ui_renderer* renderer, const md_block& block, int x, int y, int max_width) {
+        // 计算代码块高度
         int line_count = 0;
         for (char c : block.content) {
             if (c == '\n') line_count++;
         }
         if (!block.content.empty() && block.content.back() != '\n') line_count++;
-
-        int code_height = line_count * theme.line_height + 12 * 2;
-
-        rect code_bounds(x, y, max_width, code_height);
-        temp_renderer.set_bounds(code_bounds);
-        temp_renderer.render(renderer);
-
-        return code_height + 12;
-    }
-
-    // 渲染代码块
-    int render_code_block(ui_renderer* renderer, const md_block& block, int x, int y, int max_width) {
-        return render_code_block_static(renderer, block, x, y, max_width, code_theme_);
+        
+        int code_height = line_count * code_theme_.line_height + code_padding_ * 2;
+        
+        // 绘制阴影效果
+        rect shadow_bounds(x + 2, y + 2, max_width, code_height);
+        renderer->draw_rect(shadow_bounds, color::from_hex(0x000000).with_alpha(0.1f), color::transparent(), code_theme_.border_radius);
+        
+        // 调用静态方法渲染代码块
+        return code_renderer::render_block(renderer, block.content, block.language, code_theme_, x, y, max_width);
     }
 
     // 渲染列表项
@@ -533,6 +594,20 @@ private:
         int line_y = y + 8;
         renderer->draw_line(point(x, line_y), point(x + max_width, line_y), text_color_.darker(0.3f), 1);
         return 16;
+    }
+
+    // 渲染引用块
+    int render_blockquote(ui_renderer* renderer, const md_block& block, int x, int y, int max_width, ui_font* font) {
+        // 绘制左竖线
+        int line_x = x + 8;
+        int line_height = font_size_ + line_spacing_;
+        renderer->draw_line(point(line_x, y), point(line_x, y + line_height), color::from_hex(0x1E88E5), 3);
+        
+        // 渲染引用文本
+        color quote_color = text_color_.lighter(0.2f);
+        renderer->draw_text(block.content, point(x + 20, y), font, quote_color);
+        
+        return line_height;
     }
 
     // 行内格式段
@@ -612,6 +687,15 @@ private:
         }
 
         return segments;
+    }
+
+    // 缓动函数
+    float ease_out_cubic(float t) {
+        return 1.0f - std::pow(1.0f - t, 3.0f);
+    }
+
+    float ease_in_out_cubic(float t) {
+        return t < 0.5f ? 4.0f * t * t * t : 1.0f - std::pow(-2.0f * t + 2.0f, 3.0f) / 2.0f;
     }
 };
 

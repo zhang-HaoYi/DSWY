@@ -66,6 +66,10 @@ public:
         value_ = val;
         if (value_ < min_) value_ = min_;
         if (value_ > max_) value_ = max_;
+        
+        if (!animation_enabled_) {
+            animated_value_ = static_cast<float>(value_);
+        }
     }
 
     int value() const { return value_; }
@@ -106,11 +110,14 @@ public:
     void set_font_size(int size) { style_.text_size = size; }
     int get_font_size() const { return style_.text_size; }
 
-    // ===== 渲染 =====
+    // ===== 渲染（带动画） =====
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
         style_.apply_progress_bar_theme();
+        
+        // 更新动画状态
+        update_value_animation();
 
         // 确定进度条轨道区域
         rect track_rect = bounds_;
@@ -128,9 +135,10 @@ public:
         // 绘制轨道背景
         renderer->draw_rounded_rect(track_rect, style_.border_radius, style_.track_color, color::transparent(), 0);
 
-        // 绘制填充部分
+        // 绘制填充部分（使用动画值）
         if (!indeterminate_) {
-            float p = progress();
+            float p = (max_ <= min_) ? 0.0f : animated_value_ / static_cast<float>(max_ - min_);
+            p = std::max(0.0f, std::min(1.0f, p));
             if (p > 0.0f) {
                 rect fill_rect = track_rect;
                 fill_rect.width = static_cast<int>(track_rect.width * p);
@@ -183,6 +191,19 @@ protected:
     bool indeterminate_ = false;
     float animation_time_ = 0.0f;  // 不确定模式动画时间
     progress_bar_style style_;
+
+    // 动画相关
+    float animated_value_ = 0.0f;        // 动画值
+    float animation_speed_ = 3.0f;       // 动画速度
+    bool animation_enabled_ = true;      // 是否启用动画
+
+    // 更新动画状态
+    void update_value_animation() {
+        if (!animation_enabled_) return;
+        
+        // 更新动画值
+        animated_value_ += (static_cast<float>(value_) - animated_value_) * animation_speed_ * 0.016f;
+    }
 };
 
 } // namespace control

@@ -183,6 +183,28 @@ public:
         }
     }
 
+    // === 静态渲染方法 ===
+    static int render_block(ui_renderer* renderer, const std::string& code, const std::string& language, const code_theme& theme, int x, int y, int max_width) {
+        code_renderer temp_renderer;
+        temp_renderer.set_code(code, language);
+        temp_renderer.set_theme(theme);
+        temp_renderer.set_show_line_numbers(true);
+
+        int line_count = 0;
+        for (char c : code) {
+            if (c == '\n') line_count++;
+        }
+        if (!code.empty() && code.back() != '\n') line_count++;
+
+        int code_height = line_count * theme.line_height + theme.font_size * 2;
+
+        rect code_bounds(x, y, max_width, code_height);
+        temp_renderer.set_bounds(code_bounds);
+        temp_renderer.render(renderer);
+
+        return code_height + theme.font_size;
+    }
+
     // === 焦点 ===
     bool is_focusable() const override { return false; }
 

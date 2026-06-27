@@ -727,6 +727,9 @@ public:
             }
         }
 
+        // 更新滚动条动画
+        update_scrollbar_animation(0.016f);
+
         // 绘制滚动条
         draw_scrollbar(renderer, total_lines, visible_lines);
 
@@ -756,6 +759,12 @@ public:
         if (e.type == ui_event_type::mouse_wheel) {
             scroll_offset_ = std::clamp(scroll_offset_ - m->wheel_y * 3, 0,
                 (std::max)(0, static_cast<int>(lines_.size()) - 1));
+            
+            // 重置滚动条隐藏计时器
+            scrollbar_timer_ = 0.0f;
+            scrollbar_visible_ = true;
+            scrollbar_opacity_ = 1.0f;
+            
             return true;
         }
 
@@ -801,6 +810,12 @@ public:
 
             cursor_line_ = drag_line;
             cursor_column_ = drag_col;
+            
+            // 重置滚动条隐藏计时器
+            scrollbar_timer_ = 0.0f;
+            scrollbar_visible_ = true;
+            scrollbar_opacity_ = 1.0f;
+            
             return true;
         }
 
@@ -861,14 +876,20 @@ private:
         renderer->draw_rect(rect(sb_x, bounds_.y, theme_.scrollbar_width, sb_height),
             theme_.scrollbar_bg, color::transparent(), 0);
 
-        // 滚动条滑块
-        float ratio = static_cast<float>(visible_lines) / total_lines;
-        int thumb_height = (std::max)(20, static_cast<int>(sb_height * ratio));
-        float scroll_ratio = static_cast<float>(scroll_offset_) / (std::max)(1, total_lines - visible_lines);
-        int thumb_y = bounds_.y + static_cast<int>((sb_height - thumb_height) * scroll_ratio);
+        // 滚动条滑块（带透明度动画）
+        if (scrollbar_opacity_ > 0.01f) {
+            float ratio = static_cast<float>(visible_lines) / total_lines;
+            int thumb_height = (std::max)(20, static_cast<int>(sb_height * ratio));
+            float scroll_ratio = static_cast<float>(scroll_offset_) / (std::max)(1, total_lines - visible_lines);
+            int thumb_y = bounds_.y + static_cast<int>((sb_height - thumb_height) * scroll_ratio);
 
-        renderer->draw_rect(rect(sb_x + 2, thumb_y, theme_.scrollbar_width - 4, thumb_height),
-            theme_.scrollbar, color::transparent(), 0);
+            // 应用透明度动画
+            color thumb_color = theme_.scrollbar;
+            thumb_color.a = static_cast<uint8_t>(thumb_color.a * scrollbar_opacity_);
+            
+            renderer->draw_rect(rect(sb_x + 2, thumb_y, theme_.scrollbar_width - 4, thumb_height),
+                thumb_color, color::transparent(), 0);
+        }
     }
 
     void handle_scrollbar_click(int mouse_y) {
@@ -1120,6 +1141,25 @@ private:
             rect dot_rect(mm_x + 5, dot_y, dot_width, 1);
             renderer->draw_rect(dot_rect, dot_color, color::transparent(), 0);
         }
+    }
+
+    // 滚动条动画相关
+    float scrollbar_opacity_ = 1.0f;     // 滚动条透明度
+    float scrollbar_timer_ = 0.0f;       // 滚动条计时器
+    float scrollbar_hide_delay_ = 2.0f;  // 滚动条隐藏延迟
+    bool scrollbar_visible_ = true;      // 滚动条是否可见
+    float animation_speed_ = 3.0f;       // 动画速度
+
+    // 更新滚动条动画
+    void update_scrollbar_animation(float dt) {
+        scrollbar_timer_ += dt;
+        if (scrollbar_timer_ >= scrollbar_hide_delay_ && scrollbar_visible_) {
+            scrollbar_visible_ = false;
+        }
+        
+        // 更新滚动条透明度动画
+        float target_opacity = scrollbar_visible_ ? 1.0f : 0.0f;
+        scrollbar_opacity_ += (target_opacity - scrollbar_opacity_) * animation_speed_ * dt;
     }
 };
 

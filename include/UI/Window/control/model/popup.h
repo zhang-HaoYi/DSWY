@@ -78,10 +78,15 @@ public:
     void show() {
         visible_ = true;
         input_focused_ = true;
+        is_opening_ = true;
+        is_closing_ = false;
+        open_progress_ = 0.0f;
+        open_scale_ = 0.9f;
     }
 
     void hide() {
-        visible_ = false;
+        is_opening_ = false;
+        is_closing_ = true;
         input_text_.clear();
         selected_index_ = -1;
     }
@@ -97,18 +102,35 @@ public:
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
+        // 更新动画状态
+        update_animation();
+
         int overlay_w = window_width_ > 0 ? window_width_ : 800;
         int overlay_h = window_height_ > 0 ? window_height_ : 600;
 
         auto& pal = theme_manager::get().palette();
         renderer->set_blend_mode(blend_mode::alpha);
-        renderer->draw_rect(rect(0, 0, overlay_w, overlay_h), pal.scrim, color::transparent(), 0);
+        
+        // 绘制遮罩层（淡入动画）
+        if (open_progress_ > 0.01f) {
+            color mask_color = pal.scrim;
+            mask_color.a = static_cast<uint8_t>(mask_color.a * open_progress_);
+            renderer->draw_rect(rect(0, 0, overlay_w, overlay_h), mask_color, color::transparent(), 0);
+        }
 
         update_position();
-        renderer->draw_rounded_rect(bounds_, 8, pal.surface, pal.outline, 1);
+        
+        // 应用缩放动画
+        int popup_w = static_cast<int>(bounds_.width * open_scale_);
+        int popup_h = static_cast<int>(bounds_.height * open_scale_);
+        int popup_x = bounds_.x + (bounds_.width - popup_w) / 2;
+        int popup_y = bounds_.y + (bounds_.height - popup_h) / 2;
+        rect popup_rect(popup_x, popup_y, popup_w, popup_h);
+        
+        renderer->draw_rounded_rect(popup_rect, 8, pal.surface, pal.outline, 1);
 
-        int tx = bounds_.x + 16;
-        int ty = bounds_.y + 16;
+        int tx = popup_x + 16;
+        int ty = popup_y + 16;
 
         if (!title_.empty()) {
             renderer->draw_text(title_, point(tx, ty), font_manager::instance().get_default_font(), pal.on_surface);
@@ -203,6 +225,13 @@ private:
     std::function<void(const std::string&)> on_input_;
     std::function<void(int)> on_select_;
 
+    // 动画相关
+    float open_progress_ = 0.0f;         // 打开进度
+    float open_scale_ = 0.9f;            // 打开缩放
+    bool is_opening_ = false;            // 是否正在打开
+    bool is_closing_ = false;            // 是否正在关闭
+    float animation_speed_ = 5.0f;       // 动画速度
+
     void update_position() {
         int popup_w = 400;
         int popup_h = calculate_height();
@@ -211,6 +240,26 @@ private:
         if (px < 0) px = 0;
         if (py < 0) py = 0;
         bounds_ = rect(px, py, popup_w, popup_h);
+    }
+
+    // 更新动画状态
+    void update_animation() {
+        if (is_opening_) {
+            open_progress_ += animation_speed_ * 0.016f;
+            if (open_progress_ >= 1.0f) {
+                open_progress_ = 1.0f;
+                is_opening_ = false;
+            }
+            open_scale_ = 0.9f + 0.1f * open_progress_;
+        } else if (is_closing_) {
+            open_progress_ -= animation_speed_ * 0.016f;
+            if (open_progress_ <= 0.0f) {
+                open_progress_ = 0.0f;
+                is_closing_ = false;
+                visible_ = false;
+            }
+            open_scale_ = 0.9f + 0.1f * open_progress_;
+        }
     }
 
     int calculate_height() const {

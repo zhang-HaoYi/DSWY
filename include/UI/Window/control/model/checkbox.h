@@ -70,6 +70,13 @@ public:
         if (is_checked_ != checked) {
             is_checked_ = checked;
             is_partial_ = false;
+            
+            if (animation_enabled_) {
+                // 重置动画状态
+                check_progress_ = 0.0f;
+                check_rotation_ = checked ? 0.0f : 90.0f;
+            }
+            
             if (on_change_handler_) on_change_handler_(is_checked_, is_partial_);
         }
     }
@@ -121,11 +128,14 @@ public:
     void set_font_family(const std::string& family) { style_.font_family = family; }
     const std::string& get_font_family() const { return style_.font_family; }
 
-    // ===== 渲染 =====
+    // ===== 渲染（带动画） =====
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
         style_.apply_checkbox_theme();
+        
+        // 更新动画状态
+        update_animation();
 
         // 计算复选框方框位置
         int box_x = bounds_.x + 4;
@@ -155,15 +165,45 @@ public:
         // 绘制方框（带圆角）
         renderer->draw_rounded_rect(box_rect, style_.border_radius, bg, border, 1);
 
-        // 绘制勾选标记
-        if (is_checked_) {
-            // 绘制一个简化的对勾路径（白色）
-            int m = style_.box_size / 4;
-            point p1(box_rect.x + m, box_rect.y + style_.box_size / 2);
-            point p2(box_rect.x + style_.box_size / 3, box_rect.y + style_.box_size - m);
-            point p3(box_rect.x + style_.box_size - m, box_rect.y + m);
-            renderer->draw_line(p1, p2, style_.check_mark_color, 2);
-            renderer->draw_line(p2, p3, style_.check_mark_color, 2);
+        // 绘制勾选标记（带旋转动画）
+        if (is_checked_ && check_progress_ > 0.01f) {
+            // 计算勾号位置和大小
+            int check_size = style_.box_size;
+            int check_x = box_rect.x;
+            int check_y = box_rect.y;
+            
+            // 应用旋转
+            float rotation = check_rotation_ * 3.14159f / 180.0f;
+            float cos_r = std::cos(rotation);
+            float sin_r = std::sin(rotation);
+            
+            // 绘制勾号线条
+            int m = check_size / 4;
+            float points[3][2] = {
+                {static_cast<float>(m), static_cast<float>(check_size / 2)},
+                {static_cast<float>(check_size / 3), static_cast<float>(check_size - m)},
+                {static_cast<float>(check_size - m), static_cast<float>(m)}
+            };
+            
+            // 绘制勾号线条
+            for (int i = 0; i < 2; ++i) {
+                float x1 = points[i][0] + check_x;
+                float y1 = points[i][1] + check_y;
+                float x2 = points[i + 1][0] + check_x;
+                float y2 = points[i + 1][1] + check_y;
+                
+                // 应用旋转
+                float center_x = check_x + check_size / 2.0f;
+                float center_y = check_y + check_size / 2.0f;
+                float rx1 = (x1 - center_x) * cos_r - (y1 - center_y) * sin_r + center_x;
+                float ry1 = (x1 - center_x) * sin_r + (y1 - center_y) * cos_r + center_y;
+                float rx2 = (x2 - center_x) * cos_r - (y2 - center_y) * sin_r + center_x;
+                float ry2 = (x2 - center_x) * sin_r + (y2 - center_y) * cos_r + center_y;
+                
+                renderer->draw_line(point(static_cast<int>(rx1), static_cast<int>(ry1)), 
+                                   point(static_cast<int>(rx2), static_cast<int>(ry2)), 
+                                   style_.check_mark_color, 2);
+            }
         } else if (is_partial_) {
             // 绘制横线表示部分选中
             int m = 3;
@@ -230,6 +270,25 @@ protected:
     bool is_mouse_down_ = false;
     checkbox_style style_;
     change_handler on_change_handler_;
+
+    // 动画相关
+    float check_progress_ = 0.0f;        // 勾号出现进度
+    float check_rotation_ = 0.0f;        // 勾号旋转角度
+    bool animation_enabled_ = true;      // 是否启用动画
+    float animation_speed_ = 6.0f;       // 动画速度
+
+    // 更新动画状态
+    void update_animation() {
+        if (!animation_enabled_) return;
+        
+        // 更新勾号动画
+        float target_progress = is_checked_ ? 1.0f : 0.0f;
+        check_progress_ += (target_progress - check_progress_) * animation_speed_ * 0.016f;
+        
+        // 更新旋转角度
+        float target_rotation = is_checked_ ? 0.0f : 90.0f;
+        check_rotation_ += (target_rotation - check_rotation_) * animation_speed_ * 0.016f;
+    }
 };
 
 } // namespace control

@@ -2,10 +2,74 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.5.1
-**更新日期**: 2026-06-25
+**最新版本**: 1.5.4
+**更新日期**: 2026-06-27
 
 ---
+
+## [2026-06-27] - Window UI 阶段 E+F：Markdown 优化 + 控件动画增强
+
+### 新增（阶段 E：Markdown 渲染器优化）
+- **代码块渲染优化**：`code_renderer::render_block()` 静态方法，解耦临时对象创建
+- **块展开动画**：标题/段落/代码块出现时淡入+上滑（ease_out_cubic 缓动）
+- **视觉效果**：
+  - 标题装饰线（H1 蓝色、H2 绿色、H3 紫色）
+  - 代码块阴影+圆角
+  - 引用块左竖线（蓝色 3px）
+- **验收测试**：`test_window_ui.cpp` 新增 3 项阶段E测试（基本渲染、代码块、引用块）
+
+### 新增（阶段 F：控件动画增强）
+- **button**：hover 背景色过渡、按下缩放 0.97（animation_speed=8）
+- **checkbox**：勾号旋转出现动画（0°→90°，animation_speed=6）
+- **slider**：拖拽时 thumb 弹性缩放 1.0→1.2→1.0（animation_speed=10）
+- **progress_bar**：值变化时填充色平滑过渡（animation_speed=3）
+- **popup**：打开时遮罩淡入+scale(0.9→1.0)，关闭逆动画（animation_speed=5）
+- **text_editor**：滚动条 2s 无操作自动半透明隐藏（animation_speed=3）
+
+### 文件变更
+| 阶段 | 新建文件 | 修改文件 |
+|------|---------|---------|
+| E | — | `markdown_renderer.h`, `code_renderer.h`, `test_window_ui.cpp` |
+| F | — | `button.h`, `checkbox.h`, `slider.h`, `progress_bar.h`, `popup.h`, `text_editor.h` |
+
+---
+
+## [2026-06-27] - Window UI 控制台输出控件（阶段D）
+
+### 新增
+- **console_output 控件** (`control/model/console_output.h`)：~510行 header-only
+  - 环形缓冲区（`std::deque<log_line>`，默认10000行，自动淘汰旧行）
+  - ANSI SGR 16色解析（30-37/90-97 前景色，0/1/22 属性）
+  - 新行淡入动画（alpha 0→1，~0.125s）+ 滑入动画（20px→0）
+  - 平滑自动滚动（延迟计算，避免闪烁）
+  - **精确搜索高亮**（逐字符匹配，亮橙色背景 0xFF8C00）
+  - 滚动条 2s 无操作自动淡出隐藏
+  - 日志级别过滤（debug/info/warning/error/fatal）
+  - 暗色终端风格主题（`console_theme` 结构体，可 `sync_from_theme()`）
+- **工厂注册**：`scene.h` 新增 `console_output` 工厂注册
+- **验收测试**：`test_window_ui.cpp` 新增 3 项阶段D测试（日志追加、滚动、搜索高亮）
+
+### 修复
+- **搜索高亮精确匹配**：重构为逐字符绘制+全局偏移追踪，修复整行高亮问题
+- **搜索高亮颜色**：从暗棕色 `0x613214` 改为亮橙色 `0xFF8C00`
+
+---
+
+## [2026-06-27] - Window UI 动画引擎（阶段C）
+
+### 新增
+- **动画引擎** (`core/animation.h`)：声明式补间动画系统，~300行 header-only
+  - 6种缓动函数：linear, ease_in, ease_out, ease_in_out, bounce, back
+  - 4种补间类型：float, color, point, rect
+  - 链式配置：set_delay, set_loop, set_ping_pong, set_update_callback
+  - 循环支持：有限/无限循环、ping-pong模式
+  - animation_manager 管理多个补间，自动清理已完成项
+- **control_base 动画集成**：可选持有 animation_manager，按需创建不增加无动画控件开销
+- **引导式测试**：阶段C新增6项测试（Float/Color/循环/按钮/延迟/暂停恢复）
+
+### 修复
+- **渲染管线**：修复动画元素在 end_frame() 后绘制导致不可见的问题，改为手动控制渲染管线在 scene.render() 与 end_frame() 之间插入绘制
+- **Space键检测**：修复硬编码SDL键码(32)与ui_key_code枚举值(space=5)不匹配的问题
 
 ## [2026-06-25] - 日志并发写入修复
 

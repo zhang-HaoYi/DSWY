@@ -94,11 +94,14 @@ public:
     const slider_style& get_style() const { return style_; }
     slider_style& get_style() { return style_; }
 
-    // ===== 渲染 =====
+    // ===== 渲染（带动画） =====
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
         style_.apply_slider_theme();
+        
+        // 更新动画状态
+        update_animation();
 
         int cx = bounds_.x + bounds_.width / 2;
         int cy = bounds_.y + bounds_.height / 2;
@@ -118,7 +121,12 @@ public:
         float norm = normalized_value();
         int thumb_x = track_x + static_cast<int>(track_width * norm);
         int thumb_y = cy;
-        int thumb_r = (state_ == control_state::hovered || is_dragging_) ? style_.thumb_hover_scale : style_.thumb_radius;
+        
+        // 应用缩放动画
+        int thumb_r = static_cast<int>(style_.thumb_radius * thumb_scale_);
+        if (state_ == control_state::hovered || is_dragging_) {
+            thumb_r = static_cast<int>(style_.thumb_hover_scale * thumb_scale_);
+        }
 
         // 绘制激活轨道
         if (norm > 0.0f) {
@@ -205,6 +213,17 @@ protected:
     bool is_dragging_ = false;
     slider_style style_;
     change_handler on_change_handler_;
+
+    // 动画相关
+    float thumb_scale_ = 1.0f;           // 滑块缩放
+    float animation_speed_ = 10.0f;      // 动画速度
+
+    // 更新动画状态
+    void update_animation() {
+        // 更新滑块缩放动画
+        float target_scale = is_dragging_ ? 1.2f : 1.0f;
+        thumb_scale_ += (target_scale - thumb_scale_) * animation_speed_ * 0.016f;
+    }
 };
 
 } // namespace control

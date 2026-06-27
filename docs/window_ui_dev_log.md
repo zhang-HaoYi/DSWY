@@ -2,7 +2,7 @@
 
 > **整合日期**: 2026-06-21
 > **来源文件**: `window_ui_code_review_2026-06-16.md`, `test_window_ui_阻断性问题.md`, `window_multi_window_plan.md`, `window_titlebar_deps.md`, `sidebar_dock_design.md`, `ui_window_layout_stretch.md`, `html_ui_loader_design.md`
-> **最后更新**: 2026-06-27 — 标题栏功能完善（最小化、窗口缩放果冻效应修复、边缘检测重构）
+> **最后更新**: 2026-06-27 — 阶段 E+F 完成（markdown_renderer 优化 + 控件动画增强）
 
 ---
 
@@ -100,9 +100,9 @@
 | A | P0 | `window_titlebar` 完善（9 项问题修复）✅ | `04_api` titlebar 章节 |
 | B | P0 | 窗口创建默认无边框 + 自绘标题栏 ✅ | `02_lifecycle` + `04_api` |
 | C | P1 | 动画引擎（`core/animation.h`）✅ | 新建 `06_animation_engine.md` |
-| D | P1 | `console_output` 新控件 | 新建 `07_console_output.md` |
-| E | P2 | `markdown_renderer` 优化 + 视觉效果 | 更新 `05_api` |
-| F | P2 | 其他控件动画增强（button/checkbox/slider/progress_bar/popup/text_editor） | 更新 `05_api` |
+| D | P1 | `console_output` 新控件 ✅ | 新建 `07_console_output.md` |
+| E | P2 | `markdown_renderer` 优化 + 视觉效果 ✅ | 更新 `05_api` |
+| F | P2 | 其他控件动画增强（button/checkbox/slider/progress_bar/popup/text_editor） ✅ | 更新 `05_api` |
 
 ---
 
@@ -181,48 +181,66 @@ namespace ui::animation {
 
 ---
 
-### 阶段 D：console_output 新控件（P1）
+### 阶段 D：console_output 新控件（P1）✅ 已完成
 
-**新建**: `include/UI/Window/control/model/console_output.h` (~600 行)
+**新建**: `include/UI/Window/control/model/console_output.h` (~510 行 header-only)
 
 ```cpp
 class console_output : public control_base {
-    void append(text, log_level = info);
+    void append(text, log_level = info);      // 追加日志（支持 ANSI 转义）
     void append_line(line, log_level = info);
     void clear();
-    void set_max_lines(n);       // 默认 10000
-    void set_auto_scroll(bool);  // 默认 true
-    void show_timestamp(bool);
-    void show_line_numbers(bool);
+    void set_max_lines(n);                    // 默认 10000（环形缓冲）
+    void set_auto_scroll(bool);               // 默认 true
+    void set_show_timestamp(bool);
+    void set_show_line_numbers(bool);         // 默认 true
     void set_log_level_filter(level);
-    void search(query);
+    void search(query);                       // 搜索高亮（亮橙色 0xFF8C00）
+    void set_search_query(query);
 };
 ```
 
-**特性**: 环形缓冲区、ANSI 16 色解析、新行淡入/滑入动画、平滑自动滚动、搜索高亮、自定义滚动条自动隐藏、暗色终端风格。
+**特性**:
+- 环形缓冲区（`std::deque<log_line>`，超出 `max_lines_` 自动淘汰旧行）
+- ANSI SGR 16 色解析（30-37/90-97 前景色，0/1/22 属性）
+- 新行淡入动画（alpha 0→1，0.125s）+ 滑入动画（slide_offset 20px→0）
+- 平滑自动滚动（`pending_scroll_` 延迟到渲染时计算）
+- **精确搜索高亮**（逐字符匹配，亮橙色背景 `0xFF8C00`）
+- 滚动条 2s 无操作自动淡出隐藏
+- 暗色终端风格主题（`console_theme` 结构体）
 
----
-
-### 阶段 E：markdown_renderer 优化（P2）
-
-**文件**: `markdown_renderer.h`, `code_renderer.h`
-
-- 代码块渲染：从"每次创建临时 `code_renderer` 对象"改为调用 `code_renderer::render_block()` 静态方法
-- 块展开动画：标题/代码块/列表出现时淡入+上滑
-- 视觉效果：标题装饰线、代码块阴影+圆角、行内代码浅灰背景、引用块左竖线
-
----
-
-### 阶段 F：其他控件动画增强（P2）
-
-| 控件 | 效果 |
+**文件变更**:
+| 文件 | 变更 |
 |------|------|
-| **button** | hover 背景色过渡 0.15s、按下缩放到 0.97 |
-| **checkbox** | checked 勾号旋转 0→90° 出现 |
-| **slider** | drag 时 thumb 弹性缩放 1.0→1.2→1.0 |
-| **progress_bar** | 值变化时填充色从旧值渐变到新值 |
-| **popup** | 打开遮罩淡入+scale(0.9→1.0)，关闭逆动画 |
-| **text_editor** | 滚动条 2s 无操作自动半透明隐藏 |
+| `core/ui_types.h` | 新增 `console_output` 枚举值 |
+| `control/model/console_output.h` | **新建** ~510 行 |
+| `control.h` | 注册 console_output 头文件 |
+| `scene.h:72` | 工厂注册 `console_output` |
+| `test_window_ui.cpp` | 新增 3 项阶段 D 验收测试（日志追加、滚动、搜索高亮） |
+
+---
+
+### 阶段 E：markdown_renderer 优化（P2）✅ 已完成
+
+**文件**: `markdown_renderer.h`, `code_renderer.h`, `test_window_ui.cpp`
+
+- 代码块渲染：从"每次创建临时 `code_renderer` 对象"改为调用 `code_renderer::render_block()` 静态方法 ✅
+- 块展开动画：标题/代码块/列表出现时淡入+上滑（ease_out_cubic 缓动）✅
+- 视觉效果：标题装饰线（H1 蓝色/H2 绿色/H3 紫色）、代码块阴影+圆角、引用块左竖线（蓝色 3px）✅
+- 验收测试：新增 3 项阶段E测试（基本渲染、代码块、引用块）✅
+
+---
+
+### 阶段 F：其他控件动画增强（P2）✅ 已完成
+
+| 控件 | 效果 | 状态 |
+|------|------|------|
+| **button** | hover 背景色过渡、按下缩放到 0.97（animation_speed=8） | ✅ |
+| **checkbox** | checked 勾号旋转 0→90° 出现（animation_speed=6） | ✅ |
+| **slider** | drag 时 thumb 弹性缩放 1.0→1.2→1.0（animation_speed=10） | ✅ |
+| **progress_bar** | 值变化时填充色平滑过渡（animation_speed=3） | ✅ |
+| **popup** | 打开遮罩淡入+scale(0.9→1.0)，关闭逆动画（animation_speed=5） | ✅ |
+| **text_editor** | 滚动条 2s 无操作自动半透明隐藏（animation_speed=3） | ✅ |
 
 ---
 
@@ -233,8 +251,8 @@ class console_output : public control_base {
 | A | — | `window_titlebar.h` |
 | B | — | `window_manager.h`, `scene.h`, `sdl2_window_adapter.h`, `window_titlebar.h` |
 | C | `core/animation.h` | `control/base.h`（可选成员）、`scene.h`（update 驱动） |
-| D | `control/model/console_output.h` | `control.h`（统一入口注册） |
-| E | — | `markdown_renderer.h`, `code_renderer.h` |
+| D | `control/model/console_output.h` | `control.h`（入口注册）、`scene.h`（工厂注册）、`ui_types.h`（枚举）、`test_window_ui.cpp`（3项测试） |
+| E | — | `markdown_renderer.h`, `code_renderer.h`, `test_window_ui.cpp`（3项测试） |
 | F | — | `button.h`, `checkbox.h`, `slider.h`, `progress_bar.h`, `popup.h`, `text_editor.h` |
 
 ---
