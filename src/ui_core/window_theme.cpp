@@ -23,13 +23,13 @@ window_theme window_theme_manager::fluent_dark() {
 
     t.titlebar.enabled = true;
     t.titlebar.height = 32;
-    t.titlebar.background = color::from_hex(0x3366CC);
-    t.titlebar.text_color = color::from_hex(0xFFFFFF);
-    t.titlebar.hover_color = color::from_hex(0x3D3D3D);
-    t.titlebar.pressed_color = color::from_hex(0x4D4D4D);
+    t.titlebar.background = color::from_hex(0x2D1B4E);
+    t.titlebar.text_color = color::from_hex(0xE8E0F0);
+    t.titlebar.hover_color = color::from_hex(0x3D2860);
+    t.titlebar.pressed_color = color::from_hex(0x4A3270);
     t.titlebar.close_hover = color::from_hex(0xE81123);
     t.titlebar.close_pressed = color::from_hex(0xC42B1C);
-    t.titlebar.close_text = color::from_hex(0xFFFFFF);
+    t.titlebar.close_text = color::from_hex(0xE8E0F0);
     t.titlebar.button_width = 46;
     t.titlebar.draggable = true;
     t.titlebar.double_click_maximize = true;
@@ -40,15 +40,15 @@ window_theme window_theme_manager::fluent_dark() {
 
 window_theme window_theme_manager::fluent_light() {
     auto t = fluent_dark();
-    t.border_color = color::from_hex(0xD1D1D1);
+    t.border_color = color::from_hex(0xB0C4DE);
     t.shadow_color = color(0, 0, 0, 30);
-    t.titlebar.background = color::from_hex(0xF3F3F3);
-    t.titlebar.text_color = color::from_hex(0x1B1B1B);
-    t.titlebar.hover_color = color::from_hex(0xE0E0E0);
-    t.titlebar.pressed_color = color::from_hex(0xD0D0D0);
+    t.titlebar.background = color::from_hex(0x2B88D8);
+    t.titlebar.text_color = color::from_hex(0xFFFFFF);
+    t.titlebar.hover_color = color::from_hex(0x3A96E8);
+    t.titlebar.pressed_color = color::from_hex(0x1E78C0);
     t.titlebar.close_hover = color::from_hex(0xE81123);
     t.titlebar.close_pressed = color::from_hex(0xC42B1C);
-    t.titlebar.close_text = color::from_hex(0x1B1B1B);
+    t.titlebar.close_text = color::from_hex(0xFFFFFF);
     return t;
 }
 
