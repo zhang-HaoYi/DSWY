@@ -20,54 +20,196 @@ int main() {
     system(("mkdir -p " + temp_dir).c_str());
     #endif
     
-    // Write HTML file
+    // Write HTML file with animated triangle
     std::ofstream html(temp_dir + "/index.html");
-    html << "<!DOCTYPE html>\n";
-    html << "<html>\n<head>\n";
-    html << "<meta charset=\"UTF-8\">\n";
-    html << "<title>RHI WebUI Test</title>\n";
-    html << "<style>\n";
-    html << "body { background: #1a1a2e; color: #eee; font-family: Arial; text-align: center; padding: 20px; }\n";
-    html << "h1 { color: #e94560; }\n";
-    html << "canvas { border: 2px solid #e94560; background: #0f0f23; }\n";
-    html << ".panel { background: #16213e; padding: 20px; border-radius: 10px; margin: 10px; display: inline-block; }\n";
-    html << "button { background: #e94560; color: white; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; margin: 5px; }\n";
-    html << "button:hover { background: #c73e54; }\n";
-    html << "#log { background: #0f3460; padding: 10px; border-radius: 5px; text-align: left; max-height: 200px; overflow-y: auto; margin-top: 20px; }\n";
-    html << ".info { color: #4ecca3; }\n";
-    html << ".warn { color: #f39c12; }\n";
-    html << "</style>\n";
-    html << "</head>\n<body>\n";
-    html << "<h1>RHI WebUI Backend Test</h1>\n";
-    html << "<div class=\"panel\">\n";
-    html << "<h3>WebGL Triangle</h3>\n";
-    html << "<canvas id=\"glCanvas\" width=\"400\" height=\"300\"></canvas><br>\n";
-    html << "<button onclick=\"drawTriangle()\">Draw</button>\n";
-    html << "<button onclick=\"clearCanvas()\">Clear</button>\n";
-    html << "<button onclick=\"changeColor()\">Random Color</button>\n";
-    html << "</div>\n";
-    html << "<div class=\"panel\">\n";
-    html << "<h3>WebSocket</h3>\n";
-    html << "<div id=\"wsStatus\" class=\"info\">Connecting...</div>\n";
-    html << "</div>\n";
-    html << "<div id=\"log\"><div class=\"info\">Waiting...</div></div>\n";
-    html << "<script>\n";
-    html << "var canvas = document.getElementById('glCanvas');\n";
-    html << "var gl = canvas.getContext('webgl2') || canvas.getContext('webgl');\n";
-    html << "var ws, color = [1,0,0,1];\n";
-    html << "function log(m,c){var d=document.createElement('div');d.className=c||'info';d.textContent=m;document.getElementById('log').appendChild(d);}\n";
-    html << "function connect(){ws=new WebSocket('ws://'+location.hostname+':8081');ws.onopen=function(){log('WS connected');};ws.onmessage=function(e){log('CMD: '+e.data);};ws.onclose=function(){setTimeout(connect,3000);};}\n";
-    html << "var vs=gl.createShader(gl.VERTEX_SHADER);gl.shaderSource(vs,'#version 300 es\\nin vec2 a;void main(){gl_Position=vec4(a,0,1);}');gl.compileShader(vs);\n";
-    html << "var fs=gl.createShader(gl.FRAGMENT_SHADER);gl.shaderSource(fs,'#version 300 es\\nprecision mediump float;uniform vec4 c;out vec4 o;void main(){o=c;}');gl.compileShader(fs);\n";
-    html << "var pg=gl.createProgram();gl.attachShader(pg,vs);gl.attachShader(pg,fs);gl.linkProgram(pg);gl.useProgram(pg);\n";
-    html << "var buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);\n";
-    html << "var loc=gl.getAttribLocation(pg,'a');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);\n";
-    html << "var ucolor=gl.getUniformLocation(pg,'c');\n";
-    html << "function drawTriangle(){gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([0,.5,-.5,-.5,.5,-.5]),gl.STATIC_DRAW);gl.uniform4fv(ucolor,color);gl.clearColor(.06,.06,.14,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.drawArrays(gl.TRIANGLES,0,3);log('Triangle drawn');}\n";
-    html << "function clearCanvas(){gl.clearColor(.06,.06,.14,1);gl.clear(gl.COLOR_BUFFER_BIT);log('Cleared');}\n";
-    html << "function changeColor(){color=[Math.random(),Math.random(),Math.random(),1];drawTriangle();}\n";
-    html << "connect(); drawTriangle();\n";
-    html << "</script>\n</body>\n</html>\n";
+    html << R"html(<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>RHI WebUI Test</title>
+<style>
+body { background: #1a1a2e; color: #eee; font-family: Arial; text-align: center; padding: 20px; margin: 0; }
+h1 { color: #e94560; margin-bottom: 10px; }
+canvas { border: 2px solid #e94560; background: #0f0f23; display: block; margin: 0 auto; }
+.panel { background: #16213e; padding: 15px; border-radius: 10px; margin: 10px; display: inline-block; }
+button { background: #e94560; color: white; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; margin: 5px; }
+button:hover { background: #c73e54; }
+#log { background: #0f3460; padding: 10px; border-radius: 5px; text-align: left; max-height: 150px; overflow-y: auto; margin-top: 15px; font-size: 12px; }
+.info { color: #4ecca3; }
+.warn { color: #f39c12; }
+.status { margin-top: 10px; color: #888; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>RHI WebUI Backend Test</h1>
+<canvas id="glCanvas" width="600" height="400"></canvas>
+<div class="panel" style="margin-top: 15px;">
+<button onclick="toggleAnimation()">Pause/Resume</button>
+<button onclick="changeColor()">Random Color</button>
+<button onclick="changeSpeed()">Change Speed</button>
+</div>
+<div class="status" id="status">FPS: 0 | Angle: 0</div>
+<div id="log"><div class="info">Initializing WebGL...</div></div>
+<script>
+var canvas = document.getElementById('glCanvas');
+var gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+var logDiv = document.getElementById('log');
+var statusDiv = document.getElementById('status');
+
+var angle = 0;
+var color = [1, 0.3, 0.2, 1];
+var animating = true;
+var speed = 0.02;
+var lastTime = 0;
+var frameCount = 0;
+var fps = 0;
+
+function log(m, c) {
+    var d = document.createElement('div');
+    d.className = c || 'info';
+    d.textContent = '[' + new Date().toLocaleTimeString() + '] ' + m;
+    logDiv.appendChild(d);
+    logDiv.scrollTop = logDiv.scrollHeight;
+    if (logDiv.children.length > 50) logDiv.removeChild(logDiv.firstChild);
+}
+
+// Vertex shader with rotation
+var vsSource = '#version 300 es\n' +
+    'in vec2 a_position;\n' +
+    'uniform float u_angle;\n' +
+    'void main() {\n' +
+    '    float c = cos(u_angle);\n' +
+    '    float s = sin(u_angle);\n' +
+    '    mat2 rot = mat2(c, s, -s, c);\n' +
+    '    gl_Position = vec4(rot * a_position, 0.0, 1.0);\n' +
+    '}';
+
+// Fragment shader with color
+var fsSource = '#version 300 es\n' +
+    'precision mediump float;\n' +
+    'uniform vec4 u_color;\n' +
+    'out vec4 fragColor;\n' +
+    'void main() {\n' +
+    '    fragColor = u_color;\n' +
+    '}';
+
+// Compile shaders
+var vs = gl.createShader(gl.VERTEX_SHADER);
+gl.shaderSource(vs, vsSource);
+gl.compileShader(vs);
+if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
+    log('Vertex shader error: ' + gl.getShaderInfoLog(vs), 'warn');
+}
+
+var fs = gl.createShader(gl.FRAGMENT_SHADER);
+gl.shaderSource(fs, fsSource);
+gl.compileShader(fs);
+if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
+    log('Fragment shader error: ' + gl.getShaderInfoLog(fs), 'warn');
+}
+
+// Link program
+var pg = gl.createProgram();
+gl.attachShader(pg, vs);
+gl.attachShader(pg, fs);
+gl.linkProgram(pg);
+if (!gl.getProgramParameter(pg, gl.LINK_STATUS)) {
+    log('Program link error: ' + gl.getProgramInfoLog(pg), 'warn');
+}
+gl.useProgram(pg);
+
+// Create buffer with triangle vertices
+var buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+     0.0,  0.5,
+    -0.5, -0.5,
+     0.5, -0.5
+]), gl.STATIC_DRAW);
+
+var posLoc = gl.getAttribLocation(pg, 'a_position');
+gl.enableVertexAttribArray(posLoc);
+gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+var uColor = gl.getUniformLocation(pg, 'u_color');
+var uAngle = gl.getUniformLocation(pg, 'u_angle');
+
+log('WebGL initialized: ' + gl.getParameter(gl.VERSION));
+log('Shader: ' + gl.getParameter(gl.SHADING_LANGUAGE_VERSION));
+
+// Animation loop
+function render(time) {
+    if (!animating) {
+        requestAnimationFrame(render);
+        return;
+    }
+
+    // Calculate FPS
+    frameCount++;
+    if (time - lastTime >= 1000) {
+        fps = frameCount;
+        frameCount = 0;
+        lastTime = time;
+    }
+
+    // Update angle
+    angle += speed;
+    if (angle > Math.PI * 2) angle -= Math.PI * 2;
+
+    // Rainbow color cycle
+    var r = Math.sin(angle * 2) * 0.5 + 0.5;
+    var g = Math.sin(angle * 2 + 2.094) * 0.5 + 0.5;
+    var b = Math.sin(angle * 2 + 4.189) * 0.5 + 0.5;
+    color = [r, g, b, 1.0];
+
+    // Clear and draw
+    gl.clearColor(0.06, 0.06, 0.14, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.uniform4fv(uColor, color);
+    gl.uniform1f(uAngle, angle);
+
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Update status
+    statusDiv.textContent = 'FPS: ' + fps + ' | Angle: ' + (angle * 180 / Math.PI).toFixed(1) + '° | Color: [' + color.map(function(v){return v.toFixed(2)}).join(', ') + ']';
+
+    requestAnimationFrame(render);
+}
+
+function toggleAnimation() {
+    animating = !animating;
+    log(animating ? 'Animation resumed' : 'Animation paused');
+}
+
+function changeColor() {
+    color = [Math.random(), Math.random(), Math.random(), 1.0];
+    log('Color forced: [' + color.map(function(v){return v.toFixed(2)}).join(', ') + ']');
+}
+
+function changeSpeed() {
+    speed = speed === 0.02 ? 0.05 : speed === 0.05 ? 0.1 : 0.02;
+    log('Speed: ' + speed.toFixed(3));
+}
+
+// WebSocket connection
+function connect() {
+    try {
+        var ws = new WebSocket('ws://' + location.hostname + ':8081');
+        ws.onopen = function() { log('WebSocket connected'); };
+        ws.onmessage = function(e) { log('CMD: ' + e.data); };
+        ws.onclose = function() { setTimeout(connect, 3000); };
+        ws.onerror = function() {};
+    } catch(e) {}
+}
+
+// Start
+requestAnimationFrame(render);
+connect();
+log('Animation started');
+</script>
+</body>
+</html>)html";
     html.close();
     
     print(MES::_inf, "<test_rhi_web> HTML page: " + temp_dir + "/index.html");

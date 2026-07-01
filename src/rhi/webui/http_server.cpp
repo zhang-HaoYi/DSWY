@@ -1,5 +1,6 @@
 #include "rhi/webui/protocol/http_server.h"
 #include "network/network.hpp"
+#include "thread/pool.hpp"
 #include "message/print.hpp"
 
 #include <fstream>
@@ -17,6 +18,11 @@ http_server::~http_server() {
 
 bool http_server::start() {
     if (server_ && server_->is_running()) return true;
+
+    // 初始化线程池
+    if (!thread::get_pool().is_initialized()) {
+        thread::get_pool().init();
+    }
 
     // 初始化网络
     net_init_ = std::make_unique<network::network_init>();
@@ -44,6 +50,7 @@ void http_server::stop() {
         server_.reset();
         print(MES::_inf, "<http_server> HTTP server stopped");
     }
+    // 注意：不在此处关闭线程池，因为可能被其他模块使用
 }
 
 bool http_server::is_running() const {
