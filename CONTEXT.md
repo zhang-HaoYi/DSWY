@@ -25,6 +25,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | RHI 描述符集修复 | ✅ | gpu_dispatch.h create_and_bind_descriptor_set，GPU dispatch不再回退CPU |
 | Message Node 第三方库剥离 | ✅ | httplib替换为自实现网络库、组播发现、跨进程通信、14项测试通过 |
 | RHI WebUI 后端重写 | ✅ | 分层架构(core/protocol/bridge/resources)、网络模块集成、WebGL 2.0命令翻译、可视化测试 |
+| my-cloud 私有云系统 | ✅ | 分离架构(客户端+服务器)、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
 
 ## 进行中
 
