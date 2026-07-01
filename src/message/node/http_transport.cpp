@@ -108,6 +108,9 @@ void http_transport::start() {
         return;
     }
 
+    // 获取实际端口（port=0 时自动分配）
+    port_ = server_->config().port;
+
     running_ = true;
 
     // 在独立线程中等待服务器
@@ -145,6 +148,10 @@ std::string http_transport::get_host() const {
 }
 
 int http_transport::get_port() const {
+    return port_;
+}
+
+int http_transport::get_actual_port() const {
     return port_;
 }
 

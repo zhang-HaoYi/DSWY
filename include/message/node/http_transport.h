@@ -95,6 +95,11 @@ public:
     std::string get_host() const;
     int get_port() const;
 
+    /**
+     * @brief 获取实际监听端口（port=0 时返回自动分配的端口）
+     */
+    int get_actual_port() const;
+
 private:
     std::string host_;
     int port_;
