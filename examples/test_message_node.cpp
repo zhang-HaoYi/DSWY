@@ -478,6 +478,48 @@ void test_full_cross_process() {
 }
 
 // ============================================================
+// Test 11: 组播发现
+// ============================================================
+
+void test_multicast_discovery() {
+    TEST("组播发现") {
+        // 创建两个节点
+        auto node_a = node_handle::create("node_a", "127.0.0.1", 0);
+        auto node_b = node_handle::create("node_b", "127.0.0.1", 0);
+
+        // 启用组播发现
+        node_a->enable_multicast_discovery();
+        node_b->enable_multicast_discovery();
+
+        // 发现对方
+        auto peers_a = node_a->discover_peers(1000);
+        auto peers_b = node_b->discover_peers(1000);
+
+        // 验证发现
+        ASSERT_TRUE(peers_a.size() >= 1);
+        ASSERT_TRUE(peers_b.size() >= 1);
+
+        // 验证发现的节点信息
+        bool found_b = false;
+        for (const auto& peer : peers_a) {
+            if (peer.name == "node_b") {
+                found_b = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(found_b);
+
+        // 清理
+        node_a->shutdown();
+        node_b->shutdown();
+
+        PASS();
+    } catch (const std::exception& e) {
+        FAIL(e.what());
+    }
+}
+
+// ============================================================
 // main
 // ============================================================
 
@@ -509,6 +551,9 @@ int main() {
 
     // 完整流程
     test_full_cross_process();
+
+    // 组播发现测试
+    test_multicast_discovery();
 
     std::cout << "========================================" << std::endl;
     std::cout << "  结果: " << g_passed << " 通过, " << g_failed << " 失败" << std::endl;
