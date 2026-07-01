@@ -11,6 +11,10 @@
 #include "network/network.hpp"
 #include <iostream>
 
+#ifdef MYLIB_HAS_HTTPLIB
+#include <httplib.h>
+#endif
+
 #pragma warning(disable: 4251)
 
 namespace message::node {
