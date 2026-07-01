@@ -26,6 +26,9 @@ struct node_handle::impl {
     std::shared_ptr<transport> transport;
     std::string master_host;
     int master_port = -1;
+#ifdef MYLIB_NODE_ENABLED
+    std::unique_ptr<network::discovery::multicast_discovery> discovery;
+#endif
 
     explicit impl(std::string n)
         : name(std::move(n))
@@ -164,5 +167,27 @@ bool node_handle::is_remote() const { return impl_->remote; }
 std::shared_ptr<transport> node_handle::get_transport() {
     return impl_->transport;
 }
+
+#ifdef MYLIB_NODE_ENABLED
+// ============================================================
+// 发现功能
+// ============================================================
+
+void node_handle::enable_multicast_discovery(const std::string& group, uint16_t port) {
+    network::discovery::multicast_config config;
+    config.multicast_group = group;
+    config.multicast_port = port;
+
+    impl_->discovery = std::make_unique<network::discovery::multicast_discovery>(config);
+    impl_->discovery->start(impl_->name, impl_->host, impl_->port);
+}
+
+std::vector<network::discovery::discovered_node> node_handle::discover_peers(int timeout_ms) {
+    if (!impl_->discovery) return {};
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+    return impl_->discovery->get_discovered_nodes();
+}
+#endif
 
 } // namespace message::node

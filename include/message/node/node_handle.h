@@ -5,6 +5,11 @@
  * @brief 节点句柄 — ROS 风格核心入口
  */
 
+#ifdef MYLIB_NODE_ENABLED
+// 网络模块必须在 windows.h 之前引入
+#include "network/core/multicast_discovery.hpp"
+#endif
+
 #include "message_base.h"
 #include "transport.h"
 #include "publisher.h"
@@ -150,6 +155,25 @@ public:
     std::string get_host() const;
     int get_port() const;
     bool is_remote() const;
+
+#ifdef MYLIB_NODE_ENABLED
+    // ======================== 发现功能 ========================
+
+    /**
+     * @brief 启用组播发现
+     * @param group 组播地址（默认 239.255.0.1）
+     * @param port 组播端口（默认 11312）
+     */
+    void enable_multicast_discovery(const std::string& group = "239.255.0.1",
+                                     uint16_t port = 11312);
+
+    /**
+     * @brief 发现局域网内的其他节点
+     * @param timeout_ms 发现超时（毫秒）
+     * @return 发现的节点列表
+     */
+    std::vector<network::discovery::discovered_node> discover_peers(int timeout_ms = 3000);
+#endif
 
 private:
     struct impl;
