@@ -1,6 +1,6 @@
 /**
  * @file http_transport.cpp
- * @brief 跨进程 HTTP 传输层实现
+ * @brief 跨进程 HTTP 传输层实现（使用自实现网络库）
  */
 
 #include "message/node/http_transport.h"
@@ -8,8 +8,7 @@
 #ifdef MYLIB_NODE_ENABLED
 
 #include "message/node/message_base.h"
-#include <httplib.h>
-#include <nlohmann/json.hpp>
+#include "network/network.hpp"
 #include <iostream>
 
 #pragma warning(disable: 4251)
@@ -23,8 +22,12 @@ namespace message::node {
 http_transport::http_transport(const std::string& host, int port)
     : host_(host)
     , port_(port)
-    , server_(std::make_unique<httplib::Server>())
-{}
+{
+    network::api::http_server_config config;
+    config.host = host;
+    config.port = static_cast<uint16_t>(port);
+    server_ = std::make_unique<network::api::http_server>(config);
+}
 
 http_transport::~http_transport() {
     shutdown();
@@ -96,25 +99,16 @@ void http_transport::start() {
 
     setup_routes();
 
-    // 绑定端口（port 0 = 自动分配）
-    if (port_ == 0) {
-        port_ = server_->bind_to_any_port(host_);
-        if (port_ < 0) {
-            running_ = false;
-            return;
-        }
-    } else {
-        if (!server_->bind_to_port(host_, port_)) {
-            running_ = false;
-            return;
-        }
+    if (!server_->start()) {
+        running_ = false;
+        return;
     }
 
     running_ = true;
 
-    // 在独立线程中启动监听
+    // 在独立线程中等待服务器
     server_thread_ = std::thread([this]() {
-        server_->listen_after_bind();
+        server_->wait();
     });
 
     // 等待服务器启动就绪
@@ -156,13 +150,21 @@ int http_transport::get_port() const {
 
 void http_transport::setup_routes() {
     // 健康检查
-    server_->Get("/health", [](const httplib::Request&, httplib::Response& res) {
-        res.set_content(R"({"status":"ok"})", "application/json");
+    server_->get("/health", [](const network::http::request&) {
+        network::http::response resp;
+        resp.status_code = 200;
+        resp.body = R"({"status":"ok"})";
+        resp.headers["Content-Type"] = "application/json";
+        return resp;
     });
 
     // 接收远程发布的消息 → 分发给本地订阅者
-    server_->Post("/msg/:topic", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string topic = req.path_params.at("topic");
+    server_->post("/msg/:topic", [this](const network::http::request& req) {
+        // 从 URL 路径提取 topic
+        std::string path = req.url_;
+        auto pos = path.find("/msg/");
+        std::string topic = (pos != std::string::npos) ? path.substr(pos + 5) : "";
+
         std::string body = req.body;
 
         // 复制回调列表（避免持锁时回调）
@@ -178,12 +180,18 @@ void http_transport::setup_routes() {
             if (cb) cb(body);
         }
 
-        res.set_content(R"({"ok":true})", "application/json");
+        network::http::response resp;
+        resp.status_code = 200;
+        resp.body = R"({"ok":true})";
+        resp.headers["Content-Type"] = "application/json";
+        return resp;
     });
 
     // 接收远程服务调用 → 调用本地 handler
-    server_->Post("/svc/:name", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string name = req.path_params.at("name");
+    server_->post("/svc/:name", [this](const network::http::request& req) {
+        std::string path = req.url_;
+        auto pos = path.find("/svc/");
+        std::string name = (pos != std::string::npos) ? path.substr(pos + 5) : "";
         std::string body = req.body;
 
         std::function<std::string(const std::string&)> handler;
@@ -191,26 +199,39 @@ void http_transport::setup_routes() {
             std::lock_guard lock(mtx_);
             auto it = services_.find(name);
             if (it == services_.end()) {
-                res.status = 404;
-                res.set_content(R"({"error":"service not found"})", "application/json");
-                return;
+                network::http::response resp;
+                resp.status_code = 404;
+                resp.body = R"({"error":"service not found"})";
+                resp.headers["Content-Type"] = "application/json";
+                return resp;
             }
             handler = it->second;
         }
         std::string response = handler(body);
-        res.set_content(response, "application/json");
+
+        network::http::response resp;
+        resp.status_code = 200;
+        resp.body = response;
+        resp.headers["Content-Type"] = "application/json";
+        return resp;
     });
 
     // 远程节点注册服务（确认端点）
-    server_->Post("/svc/:name/register", [](const httplib::Request& req, httplib::Response& res) {
-        (void)req;
-        res.set_content(R"({"ok":true})", "application/json");
+    server_->post("/svc/:name/register", [](const network::http::request&) {
+        network::http::response resp;
+        resp.status_code = 200;
+        resp.body = R"({"ok":true})";
+        resp.headers["Content-Type"] = "application/json";
+        return resp;
     });
 
     // 本地订阅者注册远程 topic
-    server_->Post("/subscribe/:topic", [](const httplib::Request& req, httplib::Response& res) {
-        (void)req;
-        res.set_content(R"({"ok":true})", "application/json");
+    server_->post("/subscribe/:topic", [](const network::http::request&) {
+        network::http::response resp;
+        resp.status_code = 200;
+        resp.body = R"({"ok":true})";
+        resp.headers["Content-Type"] = "application/json";
+        return resp;
     });
 }
 
@@ -264,13 +285,16 @@ std::string http_transport::http_post(const std::string& host, int port,
                                       int timeout_ms, int max_retries) {
     for (int attempt = 0; attempt <= max_retries; ++attempt) {
         try {
-            httplib::Client client(host, port);
-            client.set_connection_timeout(timeout_ms / 1000);
-            client.set_read_timeout(timeout_ms / 1000);
+            network::api::http_client_config config;
+            config.base_url = "http://" + host + ":" + std::to_string(port);
+            config.connect_timeout_ms = timeout_ms;
+            config.read_timeout_ms = timeout_ms;
 
-            auto res = client.Post(path.c_str(), body, "application/json");
-            if (res && res->status == 200) {
-                return res->body;
+            network::api::http_client client(config);
+            auto resp = client.post(path, body, "application/json");
+
+            if (resp.status_code == 200) {
+                return resp.body;
             }
         } catch (...) {
             // 连接失败，重试

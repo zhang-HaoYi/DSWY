@@ -2,12 +2,16 @@
 
 /**
  * @file http_transport.h
- * @brief 跨进程传输层 — 基于 cpp-httplib 的 HTTP 传输
+ * @brief 跨进程传输层 — 基于自实现网络库的 HTTP 传输
  */
 
-#include "transport.h"
-
 #ifdef MYLIB_NODE_ENABLED
+
+// 网络模块必须在 windows.h 之前引入（winsock2.h 要求）
+#include "network/api/http_server.hpp"
+#include "network/api/http_client.hpp"
+
+#include "transport.h"
 
 #include <string>
 #include <functional>
@@ -18,12 +22,6 @@
 #include <atomic>
 #include <memory>
 
-// 前向声明，避免在头文件中引入 httplib
-namespace httplib {
-    class Server;
-    class Client;
-}
-
 namespace message::node {
 
 #pragma warning(push)
@@ -31,10 +29,10 @@ namespace message::node {
 
 /**
  * @brief HTTP 传输层实现
- * 
- * 每个节点启动一个 httplib::Server 监听端口，
- * 通过 httplib::Client 向其他节点发送请求。
- * 
+ *
+ * 每个节点启动一个 network::api::http_server 监听端口，
+ * 通过 network::api::http_client 向其他节点发送请求。
+ *
  * HTTP 路由：
  * - POST /msg/{topic}        — 发布消息
  * - POST /svc/{name}         — 调用服务
@@ -100,7 +98,7 @@ public:
 private:
     std::string host_;
     int port_;
-    std::unique_ptr<httplib::Server> server_;
+    std::unique_ptr<network::api::http_server> server_;
     std::thread server_thread_;
     std::atomic<bool> running_{false};
 
