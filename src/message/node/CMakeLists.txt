@@ -3,10 +3,12 @@
 # 跨进程/线程节点通信，仿 ROS 架构
 # ==============================================================================
 
-find_package(httplib QUIET)
 find_package(nlohmann_json 3.11.2 QUIET)
 
-if(httplib_FOUND AND nlohmann_json_FOUND)
+# httplib 变为可选兜底
+find_package(httplib QUIET)
+
+if(nlohmann_json_FOUND)
     add_library(mylib_message_node STATIC
         transport.cpp
         http_transport.cpp
@@ -20,7 +22,7 @@ if(httplib_FOUND AND nlohmann_json_FOUND)
 
     target_link_libraries(mylib_message_node PUBLIC
         mylib_message
-        httplib::httplib
+        mylib_network
         nlohmann_json::nlohmann_json
     )
 
@@ -35,7 +37,14 @@ if(httplib_FOUND AND nlohmann_json_FOUND)
         target_compile_options(mylib_message_node PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    message(STATUS "[message::node] httplib + nlohmann_json found, building")
+    # httplib 兜底（可选）
+    if(httplib_FOUND)
+        target_link_libraries(mylib_message_node PRIVATE httplib::httplib)
+        target_compile_definitions(mylib_message_node PRIVATE MYLIB_HAS_HTTPLIB)
+        message(STATUS "[message::node] nlohmann_json + network found, httplib fallback enabled")
+    else()
+        message(STATUS "[message::node] nlohmann_json + network found, httplib not available")
+    endif()
 else()
-    message(STATUS "[message::node] httplib or nlohmann_json not found, skipping")
+    message(STATUS "[message::node] nlohmann_json not found, skipping")
 endif()
