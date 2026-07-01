@@ -5,9 +5,12 @@
  * @brief Master 注册中心 — 节点/主题/服务注册发现
  */
 
-#include "message_base.h"
-
 #ifdef MYLIB_NODE_ENABLED
+
+// 网络模块必须在 windows.h 之前引入
+#include "network/api/http_server.hpp"
+
+#include "message_base.h"
 
 #include <string>
 #include <vector>
@@ -18,10 +21,6 @@
 #include <thread>
 #include <functional>
 #include "../../config.hpp"
-
-namespace httplib {
-    class Server;
-}
 
 namespace message::node {
 

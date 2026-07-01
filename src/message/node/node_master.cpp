@@ -1,13 +1,13 @@
 /**
  * @file node_master.cpp
- * @brief Master 注册中心实现
+ * @brief Master 注册中心实现（使用自实现网络库）
  */
 
 #include "message/node/node_master.h"
 
 #ifdef MYLIB_NODE_ENABLED
 
-#include <httplib.h>
+#include "network/network.hpp"
 #include <nlohmann/json.hpp>
 #include <iostream>
 
@@ -19,7 +19,7 @@ namespace message::node {
 
 struct node_master::impl {
     int port;
-    httplib::Server server;
+    std::unique_ptr<network::api::http_server> server;
     std::atomic<bool> running{false};
     std::thread server_thread;
     mutable std::mutex mtx;
@@ -28,13 +28,17 @@ struct node_master::impl {
     std::vector<topic_info> topics;
     std::vector<service_info> services;
 
-    explicit impl(int p) : port(p) {}
+    explicit impl(int p) : port(p) {
+        network::api::http_server_config config;
+        config.port = static_cast<uint16_t>(port);
+        server = std::make_unique<network::api::http_server>(config);
+    }
 
     void setup_routes() {
         // ======================== 节点管理 ========================
 
         // POST /node/register — 节点注册
-        server.Post("/node/register", [this](const httplib::Request& req, httplib::Response& res) {
+        server->post("/node/register", [this](const network::http::request& req) {
             try {
                 auto body = nlohmann::json::parse(req.body);
                 node_info info;
@@ -48,25 +52,46 @@ struct node_master::impl {
                     if (n.name == info.name) {
                         n.host = info.host;
                         n.port = info.port;
-                        res.set_content(R"({"ok":true,"action":"updated"})", "application/json");
-                        return;
+                        network::http::response resp;
+                        resp.status_code = 200;
+                        resp.body = R"({"ok":true,"action":"updated"})";
+                        resp.headers["Content-Type"] = "application/json";
+                        return resp;
                     }
                 }
                 nodes.push_back(info);
-                res.set_content(R"({"ok":true,"action":"created"})", "application/json");
+                network::http::response resp;
+                resp.status_code = 200;
+                resp.body = R"({"ok":true,"action":"created"})";
+                resp.headers["Content-Type"] = "application/json";
+                return resp;
             } catch (...) {
-                res.status = 400;
-                res.set_content(R"({"error":"invalid json"})", "application/json");
+                network::http::response resp;
+                resp.status_code = 400;
+                resp.body = R"({"error":"invalid json"})";
+                resp.headers["Content-Type"] = "application/json";
+                return resp;
             }
         });
 
         // DELETE /node/unregister?name=xxx — 节点注销
-        server.Delete("/node/unregister", [this](const httplib::Request& req, httplib::Response& res) {
-            std::string name = req.get_param_value("name");
+        server->del("/node/unregister", [this](const network::http::request& req) {
+            // 从 URL 查询参数提取 name
+            std::string url = req.url_;
+            std::string name;
+            auto pos = url.find("name=");
+            if (pos != std::string::npos) {
+                name = url.substr(pos + 5);
+                auto amp = name.find('&');
+                if (amp != std::string::npos) name = name.substr(0, amp);
+            }
+
             if (name.empty()) {
-                res.status = 400;
-                res.set_content(R"({"error":"missing name"})", "application/json");
-                return;
+                network::http::response resp;
+                resp.status_code = 400;
+                resp.body = R"({"error":"missing name"})";
+                resp.headers["Content-Type"] = "application/json";
+                return resp;
             }
 
             std::lock_guard lock(mtx);
@@ -81,42 +106,67 @@ struct node_master::impl {
                 auto st = std::remove_if(services.begin(), services.end(),
                     [&name](const service_info& s) { return s.node_name == name; });
                 services.erase(st, services.end());
-                res.set_content(R"({"ok":true})", "application/json");
+                network::http::response resp;
+                resp.status_code = 200;
+                resp.body = R"({"ok":true})";
+                resp.headers["Content-Type"] = "application/json";
+                return resp;
             } else {
-                res.status = 404;
-                res.set_content(R"({"error":"node not found"})", "application/json");
+                network::http::response resp;
+                resp.status_code = 404;
+                resp.body = R"({"error":"node not found"})";
+                resp.headers["Content-Type"] = "application/json";
+                return resp;
             }
         });
 
         // GET /node/list — 节点列表
-        server.Get("/node/list", [this](const httplib::Request&, httplib::Response& res) {
+        server->get("/node/list", [this](const network::http::request&) {
             std::lock_guard lock(mtx);
             nlohmann::json arr = nlohmann::json::array();
             for (auto& n : nodes) {
                 arr.push_back({{"name", n.name}, {"host", n.host}, {"port", n.port}});
             }
-            res.set_content(arr.dump(), "application/json");
+            network::http::response resp;
+            resp.status_code = 200;
+            resp.body = arr.dump();
+            resp.headers["Content-Type"] = "application/json";
+            return resp;
         });
 
         // GET /node?name=xxx — 查询单个节点
-        server.Get("/node", [this](const httplib::Request& req, httplib::Response& res) {
-            std::string name = req.get_param_value("name");
+        server->get("/node", [this](const network::http::request& req) {
+            std::string url = req.url_;
+            std::string name;
+            auto pos = url.find("name=");
+            if (pos != std::string::npos) {
+                name = url.substr(pos + 5);
+                auto amp = name.find('&');
+                if (amp != std::string::npos) name = name.substr(0, amp);
+            }
+
             std::lock_guard lock(mtx);
             for (auto& n : nodes) {
                 if (n.name == name) {
                     nlohmann::json j = {{"name", n.name}, {"host", n.host}, {"port", n.port}};
-                    res.set_content(j.dump(), "application/json");
-                    return;
+                    network::http::response resp;
+                    resp.status_code = 200;
+                    resp.body = j.dump();
+                    resp.headers["Content-Type"] = "application/json";
+                    return resp;
                 }
             }
-            res.status = 404;
-            res.set_content(R"({"error":"node not found"})", "application/json");
+            network::http::response resp;
+            resp.status_code = 404;
+            resp.body = R"({"error":"node not found"})";
+            resp.headers["Content-Type"] = "application/json";
+            return resp;
         });
 
         // ======================== 主题管理 ========================
 
         // POST /topic/register — 主题注册（发布者注册到某个 topic）
-        server.Post("/topic/register", [this](const httplib::Request& req, httplib::Response& res) {
+        server->post("/topic/register", [this](const network::http::request& req) {
             try {
                 auto body = nlohmann::json::parse(req.body);
                 topic_info info;
@@ -126,22 +176,31 @@ struct node_master::impl {
                 info.node_port = body.value("port", 0);
 
                 if (info.topic.empty() || info.node_name.empty()) {
-                    res.status = 400;
-                    res.set_content(R"({"error":"missing topic or node"})", "application/json");
-                    return;
+                    network::http::response resp;
+                    resp.status_code = 400;
+                    resp.body = R"({"error":"missing topic or node"})";
+                    resp.headers["Content-Type"] = "application/json";
+                    return resp;
                 }
 
                 std::lock_guard lock(mtx);
                 topics.push_back(info);
-                res.set_content(R"({"ok":true})", "application/json");
+                network::http::response resp;
+                resp.status_code = 200;
+                resp.body = R"({"ok":true})";
+                resp.headers["Content-Type"] = "application/json";
+                return resp;
             } catch (...) {
-                res.status = 400;
-                res.set_content(R"({"error":"invalid json"})", "application/json");
+                network::http::response resp;
+                resp.status_code = 400;
+                resp.body = R"({"error":"invalid json"})";
+                resp.headers["Content-Type"] = "application/json";
+                return resp;
             }
         });
 
         // GET /topic/list — 主题列表
-        server.Get("/topic/list", [this](const httplib::Request&, httplib::Response& res) {
+        server->get("/topic/list", [this](const network::http::request&) {
             std::lock_guard lock(mtx);
             nlohmann::json arr = nlohmann::json::array();
             for (auto& t : topics) {
@@ -152,12 +211,24 @@ struct node_master::impl {
                     {"port", t.node_port}
                 });
             }
-            res.set_content(arr.dump(), "application/json");
+            network::http::response resp;
+            resp.status_code = 200;
+            resp.body = arr.dump();
+            resp.headers["Content-Type"] = "application/json";
+            return resp;
         });
 
         // GET /topic/nodes?topic=xxx — 查询主题的节点
-        server.Get("/topic/nodes", [this](const httplib::Request& req, httplib::Response& res) {
-            std::string topic = req.get_param_value("topic");
+        server->get("/topic/nodes", [this](const network::http::request& req) {
+            std::string url = req.url_;
+            std::string topic;
+            auto pos = url.find("topic=");
+            if (pos != std::string::npos) {
+                topic = url.substr(pos + 6);
+                auto amp = topic.find('&');
+                if (amp != std::string::npos) topic = topic.substr(0, amp);
+            }
+
             std::lock_guard lock(mtx);
             nlohmann::json arr = nlohmann::json::array();
             for (auto& t : topics) {
@@ -170,13 +241,17 @@ struct node_master::impl {
                     });
                 }
             }
-            res.set_content(arr.dump(), "application/json");
+            network::http::response resp;
+            resp.status_code = 200;
+            resp.body = arr.dump();
+            resp.headers["Content-Type"] = "application/json";
+            return resp;
         });
 
         // ======================== 服务管理 ========================
 
         // POST /service/register — 服务注册
-        server.Post("/service/register", [this](const httplib::Request& req, httplib::Response& res) {
+        server->post("/service/register", [this](const network::http::request& req) {
             try {
                 auto body = nlohmann::json::parse(req.body);
                 service_info info;
@@ -186,22 +261,31 @@ struct node_master::impl {
                 info.node_port = body.value("port", 0);
 
                 if (info.service.empty() || info.node_name.empty()) {
-                    res.status = 400;
-                    res.set_content(R"({"error":"missing service or node"})", "application/json");
-                    return;
+                    network::http::response resp;
+                    resp.status_code = 400;
+                    resp.body = R"({"error":"missing service or node"})";
+                    resp.headers["Content-Type"] = "application/json";
+                    return resp;
                 }
 
                 std::lock_guard lock(mtx);
                 services.push_back(info);
-                res.set_content(R"({"ok":true})", "application/json");
+                network::http::response resp;
+                resp.status_code = 200;
+                resp.body = R"({"ok":true})";
+                resp.headers["Content-Type"] = "application/json";
+                return resp;
             } catch (...) {
-                res.status = 400;
-                res.set_content(R"({"error":"invalid json"})", "application/json");
+                network::http::response resp;
+                resp.status_code = 400;
+                resp.body = R"({"error":"invalid json"})";
+                resp.headers["Content-Type"] = "application/json";
+                return resp;
             }
         });
 
         // GET /service/list — 服务列表
-        server.Get("/service/list", [this](const httplib::Request&, httplib::Response& res) {
+        server->get("/service/list", [this](const network::http::request&) {
             std::lock_guard lock(mtx);
             nlohmann::json arr = nlohmann::json::array();
             for (auto& s : services) {
@@ -212,12 +296,24 @@ struct node_master::impl {
                     {"port", s.node_port}
                 });
             }
-            res.set_content(arr.dump(), "application/json");
+            network::http::response resp;
+            resp.status_code = 200;
+            resp.body = arr.dump();
+            resp.headers["Content-Type"] = "application/json";
+            return resp;
         });
 
         // GET /service/nodes?service=xxx — 查询服务的提供节点
-        server.Get("/service/nodes", [this](const httplib::Request& req, httplib::Response& res) {
-            std::string service = req.get_param_value("service");
+        server->get("/service/nodes", [this](const network::http::request& req) {
+            std::string url = req.url_;
+            std::string service;
+            auto pos = url.find("service=");
+            if (pos != std::string::npos) {
+                service = url.substr(pos + 8);
+                auto amp = service.find('&');
+                if (amp != std::string::npos) service = service.substr(0, amp);
+            }
+
             std::lock_guard lock(mtx);
             nlohmann::json arr = nlohmann::json::array();
             for (auto& s : services) {
@@ -230,15 +326,33 @@ struct node_master::impl {
                     });
                 }
             }
-            res.set_content(arr.dump(), "application/json");
+            network::http::response resp;
+            resp.status_code = 200;
+            resp.body = arr.dump();
+            resp.headers["Content-Type"] = "application/json";
+            return resp;
         });
 
         // ======================== 地址解析 ========================
 
         // GET /resolve?target=xxx&type=topic|service|node — 综合解析
-        server.Get("/resolve", [this](const httplib::Request& req, httplib::Response& res) {
-            std::string target = req.get_param_value("target");
-            std::string type = req.get_param_value("type");
+        server->get("/resolve", [this](const network::http::request& req) {
+            std::string url = req.url_;
+            std::string target, type;
+
+            auto pos = url.find("target=");
+            if (pos != std::string::npos) {
+                target = url.substr(pos + 7);
+                auto amp = target.find('&');
+                if (amp != std::string::npos) target = target.substr(0, amp);
+            }
+
+            pos = url.find("type=");
+            if (pos != std::string::npos) {
+                type = url.substr(pos + 5);
+                auto amp = type.find('&');
+                if (amp != std::string::npos) type = type.substr(0, amp);
+            }
 
             std::lock_guard lock(mtx);
 
@@ -246,8 +360,11 @@ struct node_master::impl {
                 for (auto& n : nodes) {
                     if (n.name == target) {
                         nlohmann::json j = {{"name", n.name}, {"host", n.host}, {"port", n.port}};
-                        res.set_content(j.dump(), "application/json");
-                        return;
+                        network::http::response resp;
+                        resp.status_code = 200;
+                        resp.body = j.dump();
+                        resp.headers["Content-Type"] = "application/json";
+                        return resp;
                     }
                 }
             }
@@ -261,8 +378,11 @@ struct node_master::impl {
                             {"host", t.node_host},
                             {"port", t.node_port}
                         };
-                        res.set_content(j.dump(), "application/json");
-                        return;
+                        network::http::response resp;
+                        resp.status_code = 200;
+                        resp.body = j.dump();
+                        resp.headers["Content-Type"] = "application/json";
+                        return resp;
                     }
                 }
             }
@@ -276,20 +396,30 @@ struct node_master::impl {
                             {"host", s.node_host},
                             {"port", s.node_port}
                         };
-                        res.set_content(j.dump(), "application/json");
-                        return;
+                        network::http::response resp;
+                        resp.status_code = 200;
+                        resp.body = j.dump();
+                        resp.headers["Content-Type"] = "application/json";
+                        return resp;
                     }
                 }
             }
 
-            res.status = 404;
-            res.set_content(R"({"error":"not found"})", "application/json");
+            network::http::response resp;
+            resp.status_code = 404;
+            resp.body = R"({"error":"not found"})";
+            resp.headers["Content-Type"] = "application/json";
+            return resp;
         });
 
         // ======================== 健康检查 ========================
 
-        server.Get("/health", [](const httplib::Request&, httplib::Response& res) {
-            res.set_content(R"({"status":"ok","role":"master"})", "application/json");
+        server->get("/health", [](const network::http::request&) {
+            network::http::response resp;
+            resp.status_code = 200;
+            resp.body = R"({"status":"ok","role":"master"})";
+            resp.headers["Content-Type"] = "application/json";
+            return resp;
         });
     }
 };
@@ -319,8 +449,8 @@ void node_master::spin() {
 
     std::cout << "[Master] 启动在端口 " << impl_->port << std::endl;
 
-    // 阻塞监听
-    impl_->server.listen("0.0.0.0", impl_->port);
+    impl_->server->start();
+    impl_->server->wait();
     impl_->running = false;
 }
 
@@ -328,16 +458,11 @@ void node_master::spin_async() {
     if (impl_->running) return;
     impl_->running = true;
 
-    // 绑定端口（port 0 = 自动分配）
-    if (impl_->port == 0) {
-        impl_->port = impl_->server.bind_to_any_port("0.0.0.0");
-    } else {
-        impl_->server.bind_to_port("0.0.0.0", impl_->port);
-    }
+    impl_->server->start();
 
     impl_->server_thread = std::thread([this]() {
         std::cout << "[Master] 启动在端口 " << impl_->port << std::endl;
-        impl_->server.listen_after_bind();
+        impl_->server->wait();
         impl_->running = false;
     });
 
@@ -348,7 +473,7 @@ void node_master::spin_async() {
 void node_master::shutdown() {
     if (!impl_->running) return;
     impl_->running = false;
-    impl_->server.stop();
+    impl_->server->stop();
     if (impl_->server_thread.joinable()) {
         impl_->server_thread.join();
     }
