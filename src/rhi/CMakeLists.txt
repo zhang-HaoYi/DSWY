@@ -26,3 +26,37 @@ target_link_libraries(mylib_rhi PUBLIC
 if(WIN32)
     target_link_libraries(mylib_rhi PUBLIC d3d12 dxgi dxguid)
 endif()
+
+# WebUI 模块
+option(BUILD_WEBUI "Build WebUI module" ON)
+
+if(BUILD_WEBUI)
+    # WebUI 头文件
+    set(WEBUI_HEADERS
+        ${PROJECT_SOURCE_DIR}/include/rhi/webui/core/webui_types.h
+        ${PROJECT_SOURCE_DIR}/include/rhi/webui/core/resource_manager.h
+        ${PROJECT_SOURCE_DIR}/include/rhi/webui/core/webui_device.h
+        ${PROJECT_SOURCE_DIR}/include/rhi/webui/core/webui_context.h
+        ${PROJECT_SOURCE_DIR}/include/rhi/webui/protocol/message.h
+        ${PROJECT_SOURCE_DIR}/include/rhi/webui/protocol/http_server.h
+        ${PROJECT_SOURCE_DIR}/include/rhi/webui/protocol/websocket_server.h
+        ${PROJECT_SOURCE_DIR}/include/rhi/webui/bridge/command_bridge.h
+        ${PROJECT_SOURCE_DIR}/include/rhi/webui/bridge/command_queue.h
+        ${PROJECT_SOURCE_DIR}/include/rhi/webui/resources/webui_buffer.h
+        ${PROJECT_SOURCE_DIR}/include/rhi/webui/resources/webui_texture.h
+    )
+    
+    # 添加 WebUI 头文件到源文件列表
+    target_sources(mylib_rhi PRIVATE ${WEBUI_HEADERS})
+    
+    # 查找 nlohmann_json
+    find_package(nlohmann_json QUIET)
+    if(nlohmann_json_FOUND)
+        target_link_libraries(mylib_rhi PUBLIC nlohmann_json::nlohmann_json)
+        message(STATUS "[WebUI] nlohmann_json found")
+    else()
+        message(STATUS "[WebUI] nlohmann_json not found, some features may be disabled")
+    endif()
+    
+    message(STATUS "[WebUI] Module enabled")
+endif()
