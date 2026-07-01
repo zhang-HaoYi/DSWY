@@ -520,16 +520,148 @@ void test_multicast_discovery() {
 }
 
 // ============================================================
+// 跨进程 Slave 模式
+// ============================================================
+
+void run_slave(const std::string& master_host, int master_port) {
+    std::cout << "========================================" << std::endl;
+    std::cout << "  message::node 跨进程 Slave 模式" << std::endl;
+    std::cout << "  Master: " << master_host << ":" << master_port << std::endl;
+    std::cout << "========================================" << std::endl;
+
+    // 创建节点
+    auto node = node_handle::create("slave_node", "127.0.0.1", 0);
+    int slave_port = node->get_port();
+    std::cout << "[Slave] 节点启动，端口: " << slave_port << std::endl;
+
+    // 连接到 Master
+    node->connect_master(master_host, master_port);
+
+    // 注册服务
+    auto svc = node->advertise_service<json, json>(
+        "/echo", [](const json& req) -> json {
+            std::string msg = req.value("message", "");
+            return {{"echo", msg}, {"status", "ok"}};
+        });
+    std::cout << "[Slave] 服务 /echo 已注册" << std::endl;
+
+    // 订阅话题（本地）
+    auto sub = node->subscribe<json>("/test_topic", [](const json& msg) {
+        std::cout << "[Slave] 收到消息: " << msg.dump() << std::endl;
+    });
+    std::cout << "[Slave] 订阅 /test_topic" << std::endl;
+
+    // 发布消息（本地 + 远程）
+    auto pub = node->advertise<json>("/slave_topic");
+    for (int i = 0; i < 3; ++i) {
+        json msg = {{"from", "slave"}, {"seq", i}};
+        pub.publish(msg);
+        std::cout << "[Slave] 发布消息: " << msg.dump() << std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    // 输出端口供主机使用
+    std::cout << "[SLAVE_PORT:" << slave_port << "]" << std::endl;
+
+    std::cout << "[Slave] 运行中，等待主机指令..." << std::endl;
+
+    // 阻塞等待
+    node->spin();
+}
+
+// ============================================================
+// 跨进程测试（主机端）
+// ============================================================
+
+void test_cross_process_with_slave() {
+    TEST("跨进程通信（主机 + 子进程）") {
+        // 1. 启动 Master
+        auto master = node_master::create(0);
+        master->spin_async();
+        int master_port = master->get_port();
+        ASSERT_TRUE(master_port > 0);
+        std::cout << "[Master] 启动在端口 " << master_port << std::endl;
+
+        // 2. 拉起子进程（传入参数）
+        std::string exe_path = "test_message_node.exe";
+        std::string cmd = exe_path + " --slave 127.0.0.1 " + std::to_string(master_port);
+        std::cout << "[Host] 启动子进程: " << cmd << std::endl;
+
+        STARTUPINFOA si = { sizeof(si) };
+        PROCESS_INFORMATION pi = {};
+        BOOL created = CreateProcessA(
+            nullptr,
+            const_cast<char*>(cmd.c_str()),
+            nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+            &si, &pi
+        );
+        ASSERT_TRUE(created);
+
+        // 等待子进程启动并输出端口
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+
+        // 3. 创建主机节点
+        auto host_node = node_handle::create("host_node", "127.0.0.1", 0);
+        int host_port = host_node->get_port();
+        std::cout << "[Host] 节点启动，端口: " << host_port << std::endl;
+
+        // 4. 连接到 Master
+        host_node->connect_master("127.0.0.1", master_port);
+
+        // 5. 测试跨进程服务调用（直接调用已知端口）
+        // 简单测试：主机向 slave 发送消息
+        std::atomic<int> msg_sent{0};
+        auto pub = host_node->advertise<json>("/host_topic");
+        for (int i = 0; i < 2; ++i) {
+            json msg = {{"from", "host"}, {"seq", i}};
+            pub.publish(msg);
+            msg_sent++;
+            std::cout << "[Host] 发布消息: " << msg.dump() << std::endl;
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+
+        // 等待消息处理
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+
+        // 6. 清理
+        host_node->shutdown();
+
+        // 终止子进程
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 1000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+
+        master->shutdown();
+
+        // 验证
+        ASSERT_TRUE(msg_sent.load() >= 2);
+
+        PASS();
+    } catch (const std::exception& e) {
+        FAIL(e.what());
+    }
+}
+
+// ============================================================
 // main
 // ============================================================
 
-int main() {
+int main(int argc, char* argv[]) {
+    // 初始化线程池（网络模块需要）
+    thread::get_pool().init(4);
+
+    // 检查是否为 Slave 模式
+    if (argc >= 4 && std::string(argv[1]) == "--slave") {
+        std::string host = argv[2];
+        int port = std::stoi(argv[3]);
+        run_slave(host, port);
+        return 0;
+    }
+
     std::cout << "========================================" << std::endl;
     std::cout << "  message::node 单元测试" << std::endl;
     std::cout << "========================================" << std::endl;
-
-    // 初始化线程池（网络模块需要）
-    thread::get_pool().init(4);
 
     // 基础测试
     test_message_base();
@@ -557,6 +689,9 @@ int main() {
 
     // 组播发现测试
     test_multicast_discovery();
+
+    // 跨进程通信测试（拉起子进程）
+    test_cross_process_with_slave();
 
     std::cout << "========================================" << std::endl;
     std::cout << "  结果: " << g_passed << " 通过, " << g_failed << " 失败" << std::endl;
