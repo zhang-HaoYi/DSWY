@@ -1,4 +1,4 @@
-﻿﻿#include "network/tcp_server.hpp"
+#include "network/tcp_server.hpp"
 #include "network/platform.hpp"
 #include <cstring>
 
@@ -39,6 +39,15 @@ socket_result tcp_server::listen(uint16_t port, const std::string& host, int bac
     auto bind_result = base_socket_.bind(bind_addr);
     if (!bind_result.success) {
         return bind_result;
+    }
+
+    // 如果 port=0，获取实际绑定的端口
+    if (port == 0) {
+        struct sockaddr_in addr;
+        int addr_len = sizeof(addr);
+        if (getsockname(base_socket_.get_handle(), reinterpret_cast<struct sockaddr*>(&addr), &addr_len) == 0) {
+            port_ = ntohs(addr.sin_port);
+        }
     }
 
     auto listen_result = platform::detail::listen_socket(base_socket_.get_handle(), backlog);

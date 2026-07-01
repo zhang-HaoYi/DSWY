@@ -1,4 +1,4 @@
-﻿#include "network/udp_socket.hpp"
+#include "network/udp_socket.hpp"
 #include "network/platform.hpp"
 #include <cstring>
 
@@ -57,15 +57,30 @@ socket_result udp_socket::bind(uint16_t port, const std::string& host) {
         }
     }
 
+    // 设置端口复用（允许多个进程绑定同一端口）
+    platform::detail::set_reuse_address(handle_, true);
+
     ipv4_address bind_addr(host, port);
     auto bind_result = socket::bind(bind_addr);
     if (!bind_result.success) {
         return bind_result;
     }
 
+    // 如果 port=0，获取实际绑定的端口
+    if (port == 0) {
+        struct sockaddr_in addr;
+        int addr_len = sizeof(addr);
+        if (getsockname(handle_, reinterpret_cast<struct sockaddr*>(&addr), &addr_len) == 0) {
+            bound_port_ = ntohs(addr.sin_port);
+        } else {
+            bound_port_ = port;
+        }
+    } else {
+        bound_port_ = port;
+    }
+
     bound_ = true;
-    bound_port_ = port;
-    print(MES::_inf, "<UDP_Socket> Bound to " + bind_addr.to_string());
+    print(MES::_inf, "<UDP_Socket> Bound to " + host + ":" + std::to_string(bound_port_));
 
     return socket_result::ok();
 }

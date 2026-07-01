@@ -528,6 +528,9 @@ int main() {
     std::cout << "  message::node 单元测试" << std::endl;
     std::cout << "========================================" << std::endl;
 
+    // 初始化线程池（网络模块需要）
+    thread::get_pool().init(4);
+
     // 基础测试
     test_message_base();
     test_message_base_service();

@@ -460,6 +460,9 @@ void node_master::spin_async() {
 
     impl_->server->start();
 
+    // 更新实际端口（port=0 时自动分配）
+    impl_->port = impl_->server->config().port;
+
     impl_->server_thread = std::thread([this]() {
         std::cout << "[Master] 启动在端口 " << impl_->port << std::endl;
         impl_->server->wait();

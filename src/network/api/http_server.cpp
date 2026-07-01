@@ -99,6 +99,9 @@ bool http_server::start() {
         return false;
     }
 
+    // 更新实际端口（port=0 时自动分配）
+    config_.port = tcp_server_->get_port();
+
     running_ = true;
     print(MES::_inf, "<HTTP_Server> Server started on " +
           config_.host + ":" + std::to_string(config_.port));

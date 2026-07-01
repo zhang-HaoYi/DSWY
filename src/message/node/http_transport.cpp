@@ -170,7 +170,7 @@ void http_transport::setup_routes() {
     });
 
     // 接收远程发布的消息 → 分发给本地订阅者
-    server_->post("/msg/:topic", [this](const network::http::request& req) {
+    server_->post("/msg/", [this](const network::http::request& req) {
         // 从 URL 路径提取 topic
         std::string path = req.url_;
         auto pos = path.find("/msg/");
@@ -196,13 +196,18 @@ void http_transport::setup_routes() {
         resp.body = R"({"ok":true})";
         resp.headers["Content-Type"] = "application/json";
         return resp;
-    });
+    }, network::api::route_match_type::prefix);
 
     // 接收远程服务调用 → 调用本地 handler
-    server_->post("/svc/:name", [this](const network::http::request& req) {
+    server_->post("/svc/", [this](const network::http::request& req) {
         std::string path = req.url_;
         auto pos = path.find("/svc/");
         std::string name = (pos != std::string::npos) ? path.substr(pos + 5) : "";
+        // 如果是 /svc/xxx/register，去掉 /register 后缀
+        auto reg_pos = name.find("/register");
+        if (reg_pos != std::string::npos) {
+            name = name.substr(0, reg_pos);
+        }
         std::string body = req.body;
 
         std::function<std::string(const std::string&)> handler;
@@ -225,25 +230,16 @@ void http_transport::setup_routes() {
         resp.body = response;
         resp.headers["Content-Type"] = "application/json";
         return resp;
-    });
-
-    // 远程节点注册服务（确认端点）
-    server_->post("/svc/:name/register", [](const network::http::request&) {
-        network::http::response resp;
-        resp.status_code = 200;
-        resp.body = R"({"ok":true})";
-        resp.headers["Content-Type"] = "application/json";
-        return resp;
-    });
+    }, network::api::route_match_type::prefix);
 
     // 本地订阅者注册远程 topic
-    server_->post("/subscribe/:topic", [](const network::http::request&) {
+    server_->post("/subscribe/", [](const network::http::request&) {
         network::http::response resp;
         resp.status_code = 200;
         resp.body = R"({"ok":true})";
         resp.headers["Content-Type"] = "application/json";
         return resp;
-    });
+    }, network::api::route_match_type::prefix);
 }
 
 // ============================================================
@@ -304,11 +300,15 @@ std::string http_transport::http_post(const std::string& host, int port,
             network::api::http_client client(config);
             auto resp = client.post(path, body, "application/json");
 
+            std::cout << "[HTTP_POST] " << path << " -> " << resp.status_code << std::endl;
+
             if (resp.status_code == 200) {
                 return resp.body;
             }
+        } catch (const std::exception& e) {
+            std::cout << "[HTTP_POST] Exception: " << e.what() << std::endl;
         } catch (...) {
-            // 连接失败，重试
+            std::cout << "[HTTP_POST] Unknown exception" << std::endl;
         }
 
         if (attempt < max_retries) {

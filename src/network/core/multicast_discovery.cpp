@@ -4,9 +4,18 @@
  */
 
 #include "network/core/multicast_discovery.hpp"
+#include "network/platform.hpp"
 #include "message/print.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+
+#if NETWORK_PLATFORM_WINDOWS
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#endif
 
 namespace network::discovery {
 
@@ -33,6 +42,15 @@ void multicast_discovery::start(const std::string& node_name,
     if (!bind_result.success) {
         print(MES::_err, "<MulticastDiscovery> 绑定失败: " + bind_result.error_message);
         return;
+    }
+
+    // 加入组播组
+    struct ip_mreq mreq;
+    mreq.imr_multiaddr.s_addr = inet_addr(config_.multicast_group.c_str());
+    mreq.imr_interface.s_addr = INADDR_ANY;
+    if (setsockopt(socket_->get_handle(), IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                   reinterpret_cast<const char*>(&mreq), sizeof(mreq)) < 0) {
+        print(MES::_war, "<MulticastDiscovery> 加入组播组失败，可能仅支持本地测试");
     }
 
     running_ = true;
