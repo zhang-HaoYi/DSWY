@@ -210,8 +210,21 @@ if(TARGET mylib_message_node)
 endif()
 
 # ============================================================
+# 进程内消息基础设施测试
+# ============================================================
+if(TARGET mylib_message_node)
+    add_executable(test_message_bus test_message_bus.cpp)
+    target_link_libraries(test_message_bus PRIVATE mylib_message_node)
+endif()
+
+# ============================================================
 # GPU反向传播正确性测试
 # ============================================================
 add_executable(test_gpu_backward test_gpu_backward.cpp)
 target_link_libraries(test_gpu_backward PRIVATE mylib_ai_network mylib_ai_network_gpu mylib_rhi_opengl mylib_rhi)
 target_compile_options(test_gpu_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+
+# ============================================================
+# my-cloud 私有云系统
+# ============================================================
+add_subdirectory(my-cloud)
