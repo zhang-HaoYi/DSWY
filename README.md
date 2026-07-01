@@ -140,7 +140,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [network](include/network/README.md) | 跨平台 TCP/UDP/HTTP 网络通信，RAII、异步回调、路由匹配、组播发现 | STATIC | — |
+| [network](include/network/README.md) | 跨平台 TCP/UDP/HTTP 网络通信，RAII、异步回调、路由匹配、组播发现 | STATIC | [docs](docs/开发手册/network/) |
 | [communication](include/communication/README.md) | 进程间通信（IPC）：Python 集成（venv/uv）、aria2 下载（RPC）、FFmpeg 视频音频处理 | STATIC | — |
 
 ### 工具模块

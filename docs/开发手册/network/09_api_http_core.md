@@ -1,0 +1,246 @@
+# API 核心字典 — HTTP 核心组件
+
+## [S1] 概述
+
+HTTP 核心组件包括连接管理、协议解析、URL 解析等基础模块，为 HTTP 客户端和服务器提供底层支持。
+
+## [S2] HTTP 连接管理
+
+### http_connection
+
+```cpp
+class http_connection {
+public:
+    http_connection(const std::string& host, uint16_t port, bool keep_alive = true);
+    ~http_connection();
+
+    // 禁止拷贝
+    http_connection(const http_connection&) = delete;
+    http_connection& operator=(const http_connection&) = delete;
+
+    // 允许移动
+    http_connection(http_connection&&) noexcept;
+    http_connection& operator=(http_connection&&) noexcept;
+
+    bool is_connected() const;
+    bool is_keep_alive() const;
+};
+```
+
+### http_connection_pool
+
+```cpp
+class http_connection_pool {
+public:
+    http_connection_pool(size_t pool_size = 4);
+    ~http_connection_pool();
+
+    // 获取连接
+    std::shared_ptr<http_connection> get_connection(const std::string& host, uint16_t port);
+
+    // 返回连接
+    void return_connection(std::shared_ptr<http_connection> conn);
+
+    // 清理空闲连接
+    void cleanup();
+};
+```
+
+## [S3] HTTP 协议解析器
+
+### http_parser
+
+```cpp
+class http_parser {
+public:
+    http_parser();
+    ~http_parser();
+
+    // 解析请求
+    bool parse_request(const std::string& raw_request, http::request& req);
+
+    // 解析响应
+    bool parse_response(const std::string& raw_response, http::response& resp);
+
+    // 重置解析器
+    void reset();
+};
+```
+
+### 解析结果
+
+```cpp
+// 请求解析结果
+struct request {
+    std::string method;                    ///< HTTP 方法
+    std::string path;                      ///< 请求路径
+    std::string version;                   ///< HTTP 版本
+    http::headers_type headers;            ///< 请求头
+    http::query_params_type query_params;  ///< 查询参数
+    std::string body;                      ///< 请求体
+};
+
+// 响应解析结果
+struct response {
+    int status_code;                       ///< 状态码
+    std::string reason;                    ///< 状态描述
+    std::string version;                   ///< HTTP 版本
+    http::headers_type headers;            ///< 响应头
+    std::string body;                      ///< 响应体
+};
+```
+
+## [S4] URL 解析
+
+### url_parser
+
+```cpp
+class url_parser {
+public:
+    url_parser();
+    ~url_parser();
+
+    // 解析 URL
+    bool parse(const std::string& url);
+
+    // 获取各部分
+    std::string get_scheme() const;
+    std::string get_host() const;
+    uint16_t get_port() const;
+    std::string get_path() const;
+    std::string get_query() const;
+    std::string get_fragment() const;
+
+    // 获取查询参数
+    http::query_params_type get_query_params() const;
+};
+```
+
+### URL 编码/解码
+
+```cpp
+// URL 编码
+std::string url_encode(const std::string& str);
+
+// URL 解码
+std::string url_decode(const std::string& str);
+```
+
+### 使用示例
+
+```cpp
+#include "network/core/url_parser.hpp"
+#include <iostream>
+
+void url_example() {
+    network::http::url_parser parser;
+    
+    if (parser.parse("https://example.com:8443/path?key=value#section")) {
+        std::cout << "Scheme: " << parser.get_scheme() << std::endl;  // https
+        std::cout << "Host: " << parser.get_host() << std::endl;      // example.com
+        std::cout << "Port: " << parser.get_port() << std::endl;      // 8443
+        std::cout << "Path: " << parser.get_path() << std::endl;      // /path
+        std::cout << "Query: " << parser.get_query() << std::endl;    // key=value
+        
+        auto params = parser.get_query_params();
+        std::cout << "key: " << params["key"] << std::endl;           // value
+    }
+}
+
+// URL 编码/解码
+std::string encoded = network::http::url_encode("hello world");  // hello%20world
+std::string decoded = network::http::url_decode("hello%20world"); // hello world
+```
+
+## [S5] HTTP 类型定义
+
+### http::method
+
+```cpp
+enum class method : uint8_t {
+    get,
+    post,
+    put,
+    del,
+    head,
+    options,
+    patch
+};
+```
+
+### http::headers_type
+
+```cpp
+using headers_type = std::map<std::string, std::string>;
+```
+
+### http::query_params_type
+
+```cpp
+using query_params_type = std::map<std::string, std::string>;
+```
+
+### http::status_code
+
+```cpp
+// 常用状态码
+constexpr int OK = 200;
+constexpr int CREATED = 201;
+constexpr int NO_CONTENT = 204;
+constexpr int MOVED_PERMANENTLY = 301;
+constexpr int FOUND = 302;
+constexpr int NOT_MODIFIED = 304;
+constexpr int BAD_REQUEST = 400;
+constexpr int UNAUTHORIZED = 401;
+constexpr int FORBIDDEN = 403;
+constexpr int NOT_FOUND = 404;
+constexpr int INTERNAL_SERVER_ERROR = 500;
+```
+
+## [S6] 使用示例
+
+### 连接池
+
+```cpp
+#include "network/core/http_connection.hpp"
+
+// 创建连接池
+network::http::http_connection_pool pool(8);
+
+// 获取连接
+auto conn = pool.get_connection("example.com", 443);
+
+// 使用连接发送请求...
+
+// 返回连接到池
+pool.return_connection(conn);
+```
+
+### 解析 HTTP 请求
+
+```cpp
+#include "network/core/http_parser.hpp"
+
+network::http::http_parser parser;
+network::http::request req;
+
+std::string raw_request = 
+    "GET /api/users?page=1 HTTP/1.1\r\n"
+    "Host: example.com\r\n"
+    "Accept: application/json\r\n"
+    "\r\n";
+
+if (parser.parse_request(raw_request, req)) {
+    std::cout << "Method: " << req.method << std::endl;
+    std::cout << "Path: " << req.path << std::endl;
+    std::cout << "Host: " << req.headers["Host"] << std::endl;
+}
+```
+
+## [S7] 注意事项
+
+1. **连接池管理**：连接池会自动管理空闲连接，无需手动清理
+2. **Keep-Alive**：默认启用 Keep-Alive，提高连接复用效率
+3. **URL 编码**：特殊字符需要 URL 编码，如空格、中文等
+4. **解析器状态**：单个解析器实例不应多线程并发使用
+5. **内存管理**：连接池使用 `shared_ptr` 管理连接生命周期
