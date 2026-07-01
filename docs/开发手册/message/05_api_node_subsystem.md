@@ -177,49 +177,60 @@ subscriber::wait_receive 唤醒
 ### 2.2 http_transport
 
 **文件**: `include/message/node/http_transport.h`  
-**编译需求**: `MESSAGE_ENABLE_HTTP` 宏 + libcurl / cpp-httplib
+**编译需求**: `MYLIB_NODE_ENABLED` 宏 + `mylib_network`（自实现网络库）
 
-跨进程/跨机器传输，使用 HTTP POST + Server-Sent Events 或 WebSocket。
+跨进程/跨机器传输，基于自实现 HTTP 服务器/客户端。支持 httplib 兜底。
 
 ```cpp
 class http_transport : public transport {
 public:
-    bool connect(std::string_view endpoint) override;  // endpoint = "http://host:port"
-    void disconnect() override;
+    http_transport(const std::string& host, int port);  // port=0 自动分配
+    ~http_transport() override;
 
-    void send(std::string_view topic,
-              std::span<const std::byte> data) override;
+    // transport 接口
+    void publish(const std::string& topic, const std::string& data) override;
+    void subscribe(const std::string& topic,
+                   std::function<void(const std::string&)> callback) override;
+    void advertise_service(const std::string& name,
+                           std::function<std::string(const std::string&)> handler) override;
+    std::string call_service(const std::string& host, int port,
+                             const std::string& service_name,
+                             const std::string& request,
+                             int timeout_ms = 5000) override;
 
-    std::optional<std::vector<std::byte>>
-        try_receive(std::string_view topic) override;
+    void start() override;
+    void shutdown() override;
 
-    std::optional<std::vector<std::byte>>
-        wait_receive(std::string_view topic,
-                     std::chrono::milliseconds timeout) override;
+    // 远程操作
+    bool publish_remote(const std::string& host, int port,
+                        const std::string& topic, const std::string& data,
+                        int timeout_ms = 5000);
+    std::string call_service_remote(const std::string& host, int port,
+                                    const std::string& service_name,
+                                    const std::string& request,
+                                    int timeout_ms = 5000);
 
-    // HTTP 特有配置
-    void set_auth_token(std::string_view token);
-    void set_connect_timeout(std::chrono::milliseconds ms);
-    void set_max_retries(int count);
-
-private:
-    std::string base_url_;
-    // HTTP 客户端 (POST)
-    // HTTP 服务端 (GET /subscribe/{topic}) 使用 SSE 推送
+    std::string get_host() const;
+    int get_port() const;
 };
 ```
 
-**通信协议**：
+**HTTP 路由**：
 
 ```
-发布： POST /topic/{topic_name}
-       Content-Type: application/octet-stream
-       Body: <序列化字节流>
-       响应: 200 OK
+POST /msg/{topic}        — 发布消息到 topic
+POST /svc/{name}         — 调用服务
+POST /svc/{name}/register — 注册服务
+GET  /health             — 健康检查
+```
 
-订阅： GET /subscribe/{topic_name}
-       Accept: text/event-stream
-       响应: SSE 流，每条消息 data: <base64 编码字节流>
+**架构**：
+
+```
+http_transport
+    ├── network::api::http_server  (自实现)
+    ├── network::api::http_client  (自实现)
+    └── httplib (可选兜底)
 ```
 
 ---
@@ -567,91 +578,48 @@ void process_B() {
 ```cpp
 class node_master {
 public:
-    // 单例访问
-    static node_master& instance();
+    ~node_master();
 
-    // 初始化/关闭
-    void init();
+    // 创建 Master
+    static std::shared_ptr<node_master> create(int port = 11311);
+
+    // 生命周期
+    void spin();           // 阻塞运行
+    void spin_async();     // 异步运行
     void shutdown();
     bool is_running() const;
+    int get_port() const;
 
-    // --- 节点注册 ---
-    void register_node(std::string_view name);
-    void unregister_node(std::string_view name);
-    bool has_node(std::string_view name) const;
-    std::vector<std::string> list_nodes() const;
+    // 查询接口
+    std::vector<node_info> get_nodes() const;
+    std::vector<topic_info> get_topics() const;
+    std::vector<service_info> get_services() const;
 
-    // --- 主题注册 ---
-    void register_publisher(std::string_view topic,
-                            std::shared_ptr<transport> transport);
-    void register_subscriber(std::string_view topic,
-                             std::shared_ptr<transport> transport);
-    void unregister_publisher(std::string_view topic);
-    void unregister_subscriber(std::string_view topic);
-
-    // --- 路由 ---
-    // 发布消息到主题的所有订阅者
-    void route(std::string_view topic, std::span<const std::byte> data);
-
-    // --- 服务注册 ---
-    template <typename Req, typename Resp>
-    void register_service(std::string_view service_name,
-                          std::shared_ptr<service_server<Req, Resp>> server);
-
-    // --- 诊断 ---
-    struct stats {
-        int node_count;
-        int topic_count;
-        int publisher_count;
-        int subscriber_count;
-        int service_count;
-        uint64_t messages_routed;
-    };
-    stats get_stats() const;
-
-private:
-    node_master() = default;
-    ~node_master();
-    node_master(const node_master&) = delete;
-    node_master& operator=(const node_master&) = delete;
-
-    // 内部数据结构
-    struct topic_entry {
-        std::vector<std::weak_ptr<transport>> publishers;
-        std::vector<std::weak_ptr<transport>> subscribers;
-    };
-
-    std::map<std::string, topic_entry, std::less<>> topics_;
-    std::map<std::string, std::weak_ptr<service_server_base>,
-             std::less<>> services_;
-    std::set<std::string> nodes_;
-    std::atomic<uint64_t> messages_routed_{0};
-    mutable std::shared_mutex mutex_;
+    std::optional<node_info> find_topic_publisher(const std::string& topic) const;
+    std::optional<node_info> find_service_provider(const std::string& service) const;
+    std::optional<node_info> find_node(const std::string& name) const;
 };
 ```
 
-### 注册表内部结构
+**REST API**：
+
+```
+POST   /node/register       — 节点注册 {name, host, port}
+DELETE /node/unregister?name — 节点注销
+GET    /node/list            — 节点列表
+POST   /topic/register       — 主题注册
+GET    /topic/list           — 主题列表
+POST   /service/register     — 服务注册
+GET    /service/list         — 服务列表
+GET    /resolve?target&type  — 地址解析
+GET    /health               — 健康检查
+```
+
+**架构**：
 
 ```
 node_master
-  │
-  ├── nodes_: {"node_A", "node_B", ...}
-  │
-  ├── topics_: [                          ← map<topic, topic_entry>
-  │     "sensor/temp" → {
-  │         publishers:  [transport_A],
-  │         subscribers: [transport_B, transport_C]
-  │     },
-  │     "control/cmd" → {
-  │         publishers:  [transport_A],
-  │         subscribers: [transport_D]
-  │     },
-  │   ]
-  │
-  └── services_: [
-        "calc/add"  → service_server_ptr,
-        "robot/move" → service_server_ptr,
-      ]
+    └── network::api::http_server  (自实现)
 ```
 
 ---
@@ -681,6 +649,67 @@ public:
 
 ---
 
+## 8. multicast_discovery — 组播发现
+
+**文件**: `include/network/core/multicast_discovery.hpp`  
+**命名空间**: `network::discovery`
+
+### 概述
+
+UDP 组播发现模块，用于局域网内自动发现其他节点。每个节点定期广播自己的存在，同时监听其他节点的公告。
+
+### API
+
+```cpp
+struct discovered_node {
+    std::string name;
+    std::string host;
+    int port;
+    int64_t last_seen_ms;
+};
+
+struct multicast_config {
+    std::string multicast_group = "239.255.0.1";
+    uint16_t multicast_port = 11312;
+    int announcement_interval_ms = 1000;
+    int discovery_timeout_ms = 3000;
+};
+
+class multicast_discovery {
+public:
+    explicit multicast_discovery(const multicast_config& config = {});
+    ~multicast_discovery();
+
+    void start(const std::string& node_name,
+               const std::string& node_host,
+               int node_port);
+    void stop();
+
+    std::vector<discovered_node> get_discovered_nodes() const;
+
+    void set_on_node_discovered(std::function<void(const discovered_node&)> callback);
+    void set_on_node_lost(std::function<void(const std::string&)> callback);
+};
+```
+
+### 在 node_handle 中使用
+
+```cpp
+auto node = node_handle::create("my_node", "0.0.0.0", 0);
+
+// 启用组播发现
+node->enable_multicast_discovery("239.255.0.1", 11312);
+
+// 发现局域网内的其他节点
+auto peers = node->discover_peers(3000);  // 等待 3 秒
+for (const auto& peer : peers) {
+    std::cout << "发现节点: " << peer.name
+              << " @ " << peer.host << ":" << peer.port << std::endl;
+}
+```
+
+---
+
 ## 9. 测试策略
 
 `test_message_node.cpp` 覆盖以下场景：
@@ -694,11 +723,17 @@ public:
 | **RAII** | node_handle 析构正确取消注册 |
 | **并发** | 多发布者/多订阅者线程安全 |
 | **边界** | 空消息、大消息、无订阅者发布 |
-| **HTTP (可选)** | 跨进程传输基本功能 |
+| **HTTP** | 跨进程 pub/sub、service 调用 |
+| **Master** | 节点注册发现 |
+| **组播发现** | 局域网自动发现 |
+| **跨进程完整流程** | Master + 2 nodes 完整交互 |
+| **子进程测试** | 自动拉起子进程测试跨进程通信 |
 
 运行方式：
 ```bash
-ctest -R message_node
-# 或
+# 运行所有测试
 ./build/examples/Debug/test_message_node.exe
+
+# Slave 模式（被主机拉起）
+./build/examples/Debug/test_message_node.exe --slave <host> <port>
 ```

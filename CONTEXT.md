@@ -13,28 +13,30 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | Window UI 控制台输出 | ✅ | 阶段D：console_output控件、环形缓冲、ANSI色、精确搜索高亮 |
 | Window UI Markdown优化 | ✅ | 阶段E：代码块渲染优化、块展开动画、标题装饰线/阴影/引用块 |
 | Window UI 控件动画增强 | ✅ | 阶段F：button/checkbox/slider/progress_bar/popup/text_editor动画 |
+| Window UI TreeView 控件 | ✅ | Sidebar阶段3：tree_view控件、多级节点、键盘导航、搜索过滤 |
+| Window UI 测试优化 | ✅ | 30项验收测试、导航跳转界面、Sidebar/TreeView测试 |
 | 终端 UI 重构 | ✅ | 代码量-53%，Canvas差异渲染，8组单元测试 |
 | CV 图像哈希子模块 | ✅ | 4种哈希算法、二进制持久化、并行搜索、素材库管理 |
 | AI CLI 终端UI模式 | ✅ | 交互式主菜单+参数表单，方向键导航 |
 | YOLOv8 功能完善 | ✅ | 真实数据集训练、推理接口、GPU后端 |
+| RHI 文本渲染增强 | ✅ | text_metrics wrap_text/align_x、字体fallback链、SDF圆角矩形+文本渲染 |
+| GPU 反向传播完整实现 | ✅ | 7种backward着色器、dispatch调用、CPU/GPU基准测试、编译修复 |
+| GPU 后端链接修复 | ✅ | AI_GPU_ENABLED宏、RHI OpenGL链接、BOM修复 |
+| RHI 描述符集修复 | ✅ | gpu_dispatch.h create_and_bind_descriptor_set，GPU dispatch不再回退CPU |
+| Message Node 第三方库剥离 | ✅ | httplib替换为自实现网络库、组播发现、跨进程通信、14项测试通过 |
 
 ## 进行中
 
-- **AI 模块 RHI 计算管线兼容** — `compatible_gpu_backend.h` 编译问题，`m_dispatcher` 定义缺失
-- **GPU 反向传播实现**
+（无）
 
 ## 待完成
-
-### 高优先
-- GPU 反向传播测试 + 性能基准测试
-- RHI Phase 4d 命令抽象
-- RHI 文本渲染缩放失真修复 + 文本对齐/自动换行
-- 统一测试运行器（ctest 聚合）
 
 ### 中优先
 - text_editor 查找替换（最高优先功能）
 - 控件 `model/control_base` 职责分裂重构（建议单独 PR）
 - 终端 UI 控件扩展（spinner、列表/树形视图）
+- Dock 停靠系统（Sidebar 阶段 4）
+- Message 模块 input 函数优化（{} 格式化支持、性能提升、scanf 风格类型限定输入）
 
 ### 长期
 - popup 多实例支持 / split_panel 完善
@@ -56,12 +58,14 @@ Window UI: 窗口适配器 → 核心抽象 → 控件体系 → 主题系统 �
 |------|------|
 | AI客户端 | `include/AI/client/llm_client.h`, `src/AI/client/llm_http_client.cpp` |
 | GPU兼容层 | `include/AI/network/Compatible/gpu_dispatch.h`, `compatible_gpu_backend.h` |
-| RHI | `include/rhi/compute_shader.h`, `glyph_atlas.h` |
+| GPU backward | `include/AI/network/gpu/compute_shaders.h` (backward着色器) |
+| RHI | `include/rhi/compute_shader.h`, `glyph_atlas.h`, `include/UI/Window/core/text_metrics.h` |
 | 音频 | `include/audio/audio_factory.h`, `sdl2/sdl2_audio.h` |
-| Window UI | `include/UI/Window/core/animation.h`, `control/base.h`, `scene.h`, `control/model/console_output.h` |
+| Window UI | `include/UI/Window/core/animation.h`, `control/base.h`, `scene.h`, `control/model/console_output.h`, `control/model/tree_view.h` |
 | 终端UI | `include/UI/Terminal/terminal_ui.h`, `canvas.h`, `control/text_input.h` |
 | CV哈希 | `include/CV_frame/image_hash/image_hash.h`, `hash_database.h` |
-| 测试 | `examples/test_theme.cpp`, `test_controls.cpp`, `test_image_hash.cpp`, `test_window_ui.cpp` |
+| Message Node | `include/message/node/http_transport.h`, `src/message/node/http_transport.cpp`, `include/network/core/multicast_discovery.hpp` |
+| 测试 | `examples/test_theme.cpp`, `test_controls.cpp`, `test_image_hash.cpp`, `test_window_ui.cpp`, `test_gpu_backward.cpp` |
 
 ## 开发环境
 

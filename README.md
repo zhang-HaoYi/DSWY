@@ -2,8 +2,8 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.5.5
-**更新日期**: 2026-06-27
+**版本**: 1.5.9
+**更新日期**: 2026-07-01
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -20,6 +20,7 @@ cmake --build --preset x64-debug
 
 # 方式二：手动配置（有vcpkg时自动使用vcpkg）
 cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=<vcpkg_root>/scripts/buildsystems/vcpkg.cmake
+#如cmake -B build -S . E:/Environment/c++/vcpkg/scripts/buildsystems/vcpkg.cmake
 cmake --build build
 
 # 方式三：无vcpkg，仅使用系统路径
@@ -121,8 +122,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [debug](include/debug/README.md) | 调试工具集：断言钩子、栈回溯、符号解析、崩溃安全输出 | STATIC | [docs](docs/debug/) |
-| [message](include/message/README.md) | 日志系统：异步归档、控制台操作、ANSI 颜色、进度条、桌面通知、TensorBoard Logger | STATIC | [docs](docs/message/) |
+| [message](include/message/README.md) | 日志系统：异步归档、控制台操作、ANSI 颜色、进度条、桌面通知、TensorBoard Logger、{} 格式化输入、scanf 风格类型限定输入、ROS 风格 Node 子系统（发布/订阅、RPC 服务、组播发现） | STATIC | [docs](docs/message/) |
 | [id](include/id/README.md) | 唯一标识符（UID）生成与管理，线程安全 | HEADER_ONLY | — |
 
 ### 核心模块
@@ -140,7 +140,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [network](include/network/README.md) | 跨平台 TCP/UDP 网络通信，RAII、异步回调、多客户端广播 | STATIC | — |
+| [network](include/network/README.md) | 跨平台 TCP/UDP/HTTP 网络通信，RAII、异步回调、路由匹配、组播发现 | STATIC | — |
 | [communication](include/communication/README.md) | 进程间通信（IPC）：Python 集成（venv/uv）、aria2 下载（RPC）、FFmpeg 视频音频处理 | STATIC | — |
 
 ### 工具模块
@@ -523,10 +523,12 @@ cmake --build build --target ai_cli
 
 ## 最近更新
 
-**最新版本**: 1.5.5 (2026-06-27)
+**最新版本**: 1.5.8 (2026-06-30)
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-06-30 | **RHI 描述符集修复** — `gpu_dispatch.h` 补齐 `create_and_bind_descriptor_set()` 调用，修复兼容层 GPU dispatch 回退 CPU 的根本原因（所有 conv2d/maxpool/avgpool/activation/concat/dfl 操作恢复 GPU 加速） |
+| 2026-06-30 | **RHI 文本渲染增强** — text_metrics 新增 wrap_text/align_x 文本布局工具（CJK 感知换行、左/中/右对齐）；rhi_ui_font_impl 新增 fallback 字体链（缺失字形自动查找备用字体）；SDF 圆角矩形着色器（单 drawcall 替代 9 drawcall）；SDF 文本渲染（有符号距离场纹理 + smoothstep 抗锯齿，支持无损缩放） |
 | 2026-06-27 | **Window UI TreeView 控件 + 测试流程优化** — tree_view 多级嵌套节点、展开/折叠、单选/多选、图标显示、树形连接线、键盘导航、搜索过滤、虚拟滚动、主题样式集成；Sidebar 折叠/展开点击修复；测试导航界面（数字键跳转）、跳过标记、30项验收测试 |
 | 2026-06-27 | **Window UI 阶段 E+F：Markdown 优化 + 控件动画增强** — 阶段E：代码块渲染优化、块展开动画（淡入+上滑）、标题装饰线、代码块阴影、引用块竖线；阶段F：button/checkbox/slider/progress_bar/popup/text_editor 动画集成（hover/缩放/旋转/弹性/淡入/自动隐藏） |
 | 2026-06-27 | **Window UI 控制台输出控件（阶段D）** — console_output 环形缓冲区（10000行）、ANSI SGR 16色解析、新行淡入+滑入动画、平滑自动滚动、精确搜索高亮（亮橙色 0xFF8C00）、滚动条自动淡出、日志级别过滤、暗色终端主题 |
@@ -679,7 +681,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 |------|------|------|
 | Phase 1 — 基础架构 | ✅ 完成 | RHI 模块、AI network 基础、GPU 后端、模块化构建 |
 | Phase 2 — 功能完善 | ✅ 完成 | YOLOv8 兼容层、训练/推理管线、数据集加载、Window UI 控件体系 |
-| Phase 3 — 性能优化 | ⏳ 进行中 | RHI 调度器集成 ✅、GPU 加速实现 ✅、AI 客户端 v2 ✅、性能测试（待完成） |
+| Phase 3 — 性能优化 | ⏳ 进行中 | RHI 调度器集成 ✅、GPU 加速实现 ✅、AI 客户端 v2 ✅、GPU dispatch 描述符集修复 ✅、性能测试（待完成） |
 | Phase 4 — 生产就绪 | 🔜 规划中 | 完整测试覆盖、性能基准、RHI 后端完善、DX12 窗口适配器 |
 
 ## 许可证
