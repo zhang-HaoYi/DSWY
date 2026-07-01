@@ -24,6 +24,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | GPU 后端链接修复 | ✅ | AI_GPU_ENABLED宏、RHI OpenGL链接、BOM修复 |
 | RHI 描述符集修复 | ✅ | gpu_dispatch.h create_and_bind_descriptor_set，GPU dispatch不再回退CPU |
 | Message Node 第三方库剥离 | ✅ | httplib替换为自实现网络库、组播发现、跨进程通信、14项测试通过 |
+| RHI WebUI 后端重写 | ✅ | 分层架构(core/protocol/bridge/resources)、网络模块集成、WebGL 2.0命令翻译、可视化测试 |
 
 ## 进行中
 
@@ -48,6 +49,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 ```
 音频: audio_manager → audio_factory → audio_backend_registry → audio_system
 GPU:  compatible_gpu_manager → gpu_dispatch_helper → compute_shader_dispatcher → GPU后端
+RHI WebUI: webui_context → webui_device → command_bridge → network::tcp_server
 Window UI: 窗口适配器 → 核心抽象 → 控件体系 → 主题系统 → 动画引擎
 终端 UI: terminal_ui_manager → canvas → primitives → control
 ```
@@ -60,12 +62,13 @@ Window UI: 窗口适配器 → 核心抽象 → 控件体系 → 主题系统 �
 | GPU兼容层 | `include/AI/network/Compatible/gpu_dispatch.h`, `compatible_gpu_backend.h` |
 | GPU backward | `include/AI/network/gpu/compute_shaders.h` (backward着色器) |
 | RHI | `include/rhi/compute_shader.h`, `glyph_atlas.h`, `include/UI/Window/core/text_metrics.h` |
+| RHI WebUI | `include/rhi/webui/core/webui_context.h`, `webui_device.h`, `bridge/command_bridge.h`, `protocol/http_server.h` |
 | 音频 | `include/audio/audio_factory.h`, `sdl2/sdl2_audio.h` |
 | Window UI | `include/UI/Window/core/animation.h`, `control/base.h`, `scene.h`, `control/model/console_output.h`, `control/model/tree_view.h` |
 | 终端UI | `include/UI/Terminal/terminal_ui.h`, `canvas.h`, `control/text_input.h` |
 | CV哈希 | `include/CV_frame/image_hash/image_hash.h`, `hash_database.h` |
 | Message Node | `include/message/node/http_transport.h`, `src/message/node/http_transport.cpp`, `include/network/core/multicast_discovery.hpp` |
-| 测试 | `examples/test_theme.cpp`, `test_controls.cpp`, `test_image_hash.cpp`, `test_window_ui.cpp`, `test_gpu_backward.cpp` |
+| 测试 | `examples/test_theme.cpp`, `test_controls.cpp`, `test_image_hash.cpp`, `test_window_ui.cpp`, `test_gpu_backward.cpp`, `test_rhi_web.cpp` |
 
 ## 开发环境
 

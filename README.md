@@ -30,8 +30,9 @@ cmake --build build
 
 ## 构建要求
 
-- **编译器**: MSVC 19.50+ / GCC 11+ / Clang 14+
+- **编译器**: MSVC 14.44+ / GCC 11+ / Clang 14+
 - **CMake**: 3.20 或更高版本
+- **C++ 标准**: C++20
 - **包管理器**: vcpkg（可选，不传入工具链文件则跳过vcpkg）
 
 ## CMake 构建配置
@@ -96,7 +97,7 @@ cmake --preset x64-debug-manifest
 | `mylib_argparse` | 命令行解析 | HEADER_ONLY |
 | `mylib_thread` | 线程池 | HEADER_ONLY |
 | `mylib_network` | 网络通信 | STATIC |
-| `mylib_communication` | IPC/Python/aria2/FFmpeg | STATIC |
+| `mylib_communication` | IPC/Python/aria2/FFmpeg/Whisper | STATIC |
 | `mylib_adb` | ADB 设备管理 | STATIC |
 | `mylib_office` | Office 文档处理 | STATIC |
 | `mylib_AI` | LLM 客户端 | STATIC |
@@ -115,6 +116,7 @@ cmake --preset x64-debug-manifest
 | `mylib_python` | Python 集成 | STATIC |
 | `mylib_aria2` | aria2 下载 | STATIC |
 | `mylib_ffmpeg` | FFmpeg 处理 | STATIC |
+| `mylib_whisper` | Whisper 语音识别 | STATIC |
 
 ## 模块列表
 
@@ -122,7 +124,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [message](include/message/README.md) | 日志系统：异步归档、控制台操作、ANSI 颜色、进度条、桌面通知、TensorBoard Logger、{} 格式化输入、scanf 风格类型限定输入、ROS 风格 Node 子系统（发布/订阅、RPC 服务、组播发现） | STATIC | [docs](docs/message/) |
+| [message](include/message/README.md) | 日志系统：异步归档、控制台操作、ANSI 颜色、进度条、桌面通知、TensorBoard Logger、{} 格式化输入、scanf 风格类型限定输入、Node 子系统（发布/订阅、RPC 服务、组播发现，自实现网络库替代 httplib） | STATIC | [docs](docs/message/) |
 | [id](include/id/README.md) | 唯一标识符（UID）生成与管理，线程安全 | HEADER_ONLY | — |
 
 ### 核心模块
@@ -140,8 +142,8 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [network](include/network/README.md) | 跨平台 TCP/UDP/HTTP 网络通信，RAII、异步回调、路由匹配、组播发现 | STATIC | [docs](docs/开发手册/network/) |
-| [communication](include/communication/README.md) | 进程间通信（IPC）：Python 集成（venv/uv）、aria2 下载（RPC）、FFmpeg 视频音频处理 | STATIC | — |
+| [network](include/network/README.md) | 跨平台 TCP/UDP/HTTP 网络通信，RAII、异步回调、路由匹配、组播发现、HTTP API（客户端/服务器/解析器） | STATIC | [docs](docs/开发手册/network/) |
+| [communication](include/communication/README.md) | 进程间通信（IPC）：Python 集成（venv/uv）、aria2 下载（RPC）、FFmpeg 视频音频处理、Whisper 语音识别 | STATIC | — |
 
 ### 工具模块
 
@@ -154,8 +156,8 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考 | STATIC | [docs](docs/ai/client/) |
-| [AI/network](include/AI/network/README.md) | 神经网络框架：训练/推理、GPU 加速、YOLOv8 兼容层、GGUF 解析、强化学习 | STATIC | [docs](docs/ai/network/) |
+| [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考、SSE 解析器（4 格式自动识别）、LRU+TTL+磁盘持久化缓存、多后端并发池 | STATIC | [docs](docs/ai/client/) |
+| [AI/network](include/AI/network/README.md) | 神经网络框架：训练/推理、GPU 加速（7 种 backward 着色器）、YOLOv8 兼容层、GGUF 解析、强化学习 | STATIC | [docs](docs/ai/network/) |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
 | [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端，多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
 
@@ -163,20 +165,20 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [CV_frame](include/CV_frame/README.md) | 计算机视觉框架：相机采集、YOLO 检测、GPU 加速、图像哈希、屏幕截图、帧插值、图像缩放 | STATIC | — |
+| [CV_frame](include/CV_frame/README.md) | 计算机视觉框架：相机采集、YOLO 检测、GPU 加速、图像哈希（aHash/dHash/pHash/颜色直方图）、屏幕截图、帧插值、图像缩放 | STATIC | — |
 
 ### 图形渲染模块
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [rhi](include/rhi/README.md) | 渲染硬件接口抽象层：OpenGL 4.6 / DirectX 12、PBR 材质、场景图、后处理、WebUI、调试工具、资产加载 | STATIC | — |
+| [rhi](include/rhi/README.md) | 渲染硬件接口抽象层：OpenGL 4.6 / DirectX 12、PBR 材质、场景图、后处理、WebUI（HTTP/WebSocket服务器、WebGL 2.0命令翻译、资源管理）、调试工具、资产加载、字形图集（glyph_atlas）、SDF 圆角矩形/文本渲染、字体 fallback 链 | STATIC | — |
 
 ### 用户界面模块
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎 | STATIC | [docs](docs/ui/window_ui/) |
-| [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 差异渲染、UTF-8/CJK、交互控件、OpenCode 主题 | HEADER_ONLY | — |
+| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎、动画引擎（easing/tween/animation_manager）、console_output 控件（ANSI 色/环形缓冲）、TreeView 控件、Markdown 渲染器 | STATIC | [docs](docs/ui/window_ui/) |
+| [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 单缓冲差异渲染、UTF-8/CJK 支持、交互控件、OpenCode 主题 | HEADER_ONLY | — |
 
 ## 外部依赖
 
@@ -214,6 +216,7 @@ cmake --preset x64-debug-manifest
 | 依赖 | 用途 | 模块 |
 |------|------|------|
 | OpenCV | 图像处理 | CV_frame, adb |
+| whisper.cpp | 语音识别 | communication/whisper |
 
 ## 项目结构
 
@@ -320,7 +323,11 @@ My_lib/
 │   │   ├── postprocess/       # 后处理（tone_mapping, bloom, color_correction, effect_chain, fullscreen_quad, post_effect, render_target）
 │   │   ├── asset/             # 资产加载（asset_manager, gltf_loader, material_data, mesh_data）
 │   │   ├── debug/             # 调试工具（profiler, gpu_timer, debug_layer, debug_device, buffer_inspector, resource_viewer, texture_preview, frame_history, statistics）
-│   │   ├── webui/             # WebUI 集成（http_server, websocket_server, web_rhi_bridge, webui_context, webui_resources）
+│   │   ├── webui/             # WebUI 重写（基于项目网络模块）
+│   │   │   ├── core/          # 核心层（webui_types, resource_manager, webui_device, webui_context）
+│   │   │   ├── protocol/      # 协议层（message, http_server, websocket_server）
+│   │   │   ├── bridge/        # 桥接层（command_bridge, command_queue）
+│   │   │   └── resources/     # 资源层（webui_buffer, webui_texture）
 │   │   └── utils/             # 工具（utf8）
 │   ├── audio/                 # 音频系统
 │   │   ├── audio_interface.h  # 音频抽象接口
@@ -328,10 +335,14 @@ My_lib/
 │   │   ├── audio_factory.h    # 音频工厂与注册中心
 │   │   └── sdl2/              # SDL2 音频后端
 │   ├── network/               # TCP/UDP 网络通信
+│   │   ├── core/              # 核心模块（http_parser/url_parser/multipart/auth_handler/redirect_handler）
+│   │   ├── api/               # HTTP API（http_client/http_server）
+│   │   └── ...                # socket/platform/network_error
 │   ├── communication/         # IPC 集成
 │   │   ├── python/            # Python 集成（venv/uv 管理）
 │   │   ├── aria2/             # aria2 下载（RPC 接口）
-│   │   └── ffmpeg/            # FFmpeg 视频音频处理
+│   │   ├── ffmpeg/            # FFmpeg 视频音频处理
+│   │   └── whisper/           # Whisper 语音识别（wrapper/config/worker）
 │   ├── thread/                # 高性能线程池
 │   ├── file/                  # 跨平台文件操作
 │   ├── config/                # JSON 配置管理
@@ -368,12 +379,18 @@ My_lib/
 │   ├── debug/                 # 调试工具实现
 │   ├── id/                    # UID 实现
 │   ├── network/               # 网络通信实现
+│   │   ├── core/              # 核心模块实现
+│   │   └── api/               # HTTP API 实现
 │   ├── communication/         # IPC 实现
+│   │   ├── python/            # Python 集成实现
+│   │   ├── aria2/             # aria2 实现
+│   │   ├── ffmpeg/            # FFmpeg 实现
+│   │   └── whisper/           # Whisper 实现
 │   ├── module_loader/         # 模块加载器实现
 │   ├── adb/                   # ADB 实现
 │   ├── argparse/              # 参数解析实现
 │   └── office/                # Office 文档处理实现
-├── examples/                  # 示例程序与测试（29 个文件）
+├── examples/                  # 示例程序与测试（51 个文件）
 │   ├── ai_cli/               # AI 统一命令行工具
 │   │   ├── main.cpp           # 入口
 │   │   ├── train_mode.h       # 训练模式
@@ -385,7 +402,14 @@ My_lib/
 │   │   ├── cli_utils.h        # CLI 工具函数
 │   │   ├── model_path_manager.h  # 模型路径管理
 │   │   └── commands/          # 命令实现
+│   │       ├── train_cmd.h    # 训练命令
+│   │       ├── infer_cmd.h    # 推理命令
+│   │       ├── model_cmd.h    # 模型管理命令
+│   │       ├── image_cmd.h    # 图像处理命令
+│   │       ├── camera_cmd.h   # 相机采集命令
+│   │       └── test_cmd.h     # 测试命令
 │   ├── test_ai_network.cpp   # AI 网络测试
+│   ├── test_gpu_backward.cpp # GPU 反向传播测试
 │   ├── test_yolov8.cpp       # YOLOv8 测试
 │   ├── test_CV_frame.cpp     # CV 主模块测试
 │   ├── test_cv_frame_gpu.cpp # CV GPU 后端测试
@@ -395,28 +419,32 @@ My_lib/
 │   ├── test_rhi_dx12.cpp     # DX12 后端测试
 │   ├── test_terminal_ui.cpp  # 终端 UI 单元测试（40 项）
 │   ├── test_window_ui.cpp    # 窗口 UI 单元测试（91 项）
-│   ├── test_theme.cpp        # 主题与 API 一致性测试（40 项）
 │   ├── test_thread.cpp       # 线程池测试
 │   ├── test_config.cpp       # 配置管理测试
 │   ├── test_file.cpp         # 文件操作测试
 │   ├── test_id.cpp           # UID 测试
 │   ├── test_message.cpp      # 消息系统测试
-│   ├── test_message_node.cpp # 消息节点测试
+│   ├── test_message_comprehensive.cpp  # 消息系统综合测试
+│   ├── test_message_fmt.cpp  # 消息格式化测试
+│   ├── test_message_node.cpp # 消息节点测试（14 项）
 │   ├── test_network.cpp      # 网络通信测试
+│   ├── test_network_api.cpp  # 网络 HTTP API 测试
 │   ├── test_network_minimal.cpp  # 网络最小化测试
+│   ├── test_httplib_direct.cpp  # HTTP 客户端直连测试
 │   ├── test_communication.cpp    # IPC 测试
 │   ├── test_python.cpp       # Python 集成测试
 │   ├── test_aria2.cpp        # aria2 下载测试
 │   ├── test_ffmpeg.cpp       # FFmpeg 测试
 │   ├── test_ffmpeg_error.cpp # FFmpeg 错误处理测试
 │   ├── test_adb.cpp          # ADB 测试
+│   ├── test_whisper.cpp      # Whisper 语音识别测试
 │   ├── test_simple.cpp       # 简单功能测试
 │   ├── test_train_debug.cpp  # 训练调试测试
 │   └── demo_terminal_ui.cpp  # 终端 UI 可视化演示
 ├── tests/                     # 测试目录
 │   ├── unit/                  # 单元测试
 │   └── integration/           # 集成测试
-├── docs/                      # 项目文档（10 个文件/目录）
+├── docs/                      # 项目文档（12 个文件/目录）
 │   ├── 开发手册/              # 开发手册目录
 │   ├── ai/                    # AI 模块文档
 │   │   ├── client/            # LLM 客户端文档（9 篇）
@@ -430,7 +458,8 @@ My_lib/
 │   ├── window_ui_dev_log.md   # Window UI 开发记录（整合7个离散文件）
 │   ├── rhi_dev_log.md         # RHI 开发记录（整合4个离散文件）
 │   ├── ai_module_dev_log.md   # AI 模块开发记录（整合10个离散文件）
-│   └── message_node_design.md # 消息节点设计
+│   ├── message_node_design.md # 消息节点设计
+│   └── window_ui_code_review_2026-06-16.md  # Window UI 审查报告
 ├── cmake/                     # CMake 模块
 │   ├── Variables.cmake        # 变量定义
 │   ├── Logging.cmake          # 日志
@@ -469,6 +498,17 @@ My_lib/
 | `bench` | 性能基准（前向/反向传播吞吐量） | `bench_mode.h` |
 | `ui` | 交互式终端 UI（菜单 + 参数表单） | `ui_mode.h` |
 
+**命令子模块** (`commands/`)：
+
+| 文件 | 说明 |
+|------|------|
+| `train_cmd.h` | 训练命令实现 |
+| `infer_cmd.h` | 推理命令实现 |
+| `model_cmd.h` | 模型管理命令 |
+| `image_cmd.h` | 图像处理命令 |
+| `camera_cmd.h` | 相机采集命令 |
+| `test_cmd.h` | 测试命令 |
+
 **快速开始：**
 ```bash
 cmake --build build --target ai_cli
@@ -488,11 +528,12 @@ cmake --build build --target ai_cli
 
 **详细文档：** [ai-cli 示例程序文档](examples/ai_cli/README.md)
 
-### 其他测试与演示程序
+### 其他测试与演示程序（51 个文件）
 
 | 文件 | 用途 |
 |------|------|
 | `test_ai_network.cpp` | AI 网络模块测试 |
+| `test_gpu_backward.cpp` | GPU 反向传播正确性测试 |
 | `test_yolov8.cpp` | YOLOv8 检测测试 |
 | `test_CV_frame.cpp` | CV 主模块测试 |
 | `test_cv_frame_gpu.cpp` | CV GPU 后端测试 |
@@ -502,31 +543,37 @@ cmake --build build --target ai_cli
 | `test_rhi_dx12.cpp` | DX12 后端测试 |
 | `test_terminal_ui.cpp` | 终端 UI 单元测试（40 项） |
 | `test_window_ui.cpp` | 窗口 UI 单元测试（91 项） |
-| `test_theme.cpp` | 主题与 API 一致性测试（40 项） |
 | `test_thread.cpp` | 线程池测试 |
 | `test_config.cpp` | 配置管理测试 |
 | `test_file.cpp` | 文件操作测试 |
 | `test_id.cpp` | UID 测试 |
 | `test_message.cpp` | 消息系统测试 |
-| `test_message_node.cpp` | 消息节点测试 |
+| `test_message_comprehensive.cpp` | 消息系统综合测试 |
+| `test_message_fmt.cpp` | 消息格式化测试 |
+| `test_message_node.cpp` | 消息节点测试（14 项） |
 | `test_network.cpp` | 网络通信测试 |
+| `test_network_api.cpp` | 网络 HTTP API 测试 |
 | `test_network_minimal.cpp` | 网络最小化测试 |
+| `test_httplib_direct.cpp` | HTTP 客户端直连测试 |
 | `test_communication.cpp` | IPC 通信测试 |
 | `test_python.cpp` | Python 集成测试 |
 | `test_aria2.cpp` | aria2 下载测试 |
 | `test_ffmpeg.cpp` | FFmpeg 处理测试 |
 | `test_ffmpeg_error.cpp` | FFmpeg 错误处理测试 |
 | `test_adb.cpp` | ADB 设备测试 |
+| `test_whisper.cpp` | Whisper 语音识别测试 |
 | `test_simple.cpp` | 简单功能测试 |
 | `test_train_debug.cpp` | 训练调试测试 |
 | `demo_terminal_ui.cpp` | 终端 UI 可视化演示 |
 
 ## 最近更新
 
-**最新版本**: 1.5.8 (2026-06-30)
+**最新版本**: 1.5.9 (2026-07-01)
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-07-01 | **Message Node 第三方库剥离** — httplib 替换为自实现网络库、组播发现、跨进程通信、14 项测试通过 |
+| 2026-06-30 | **GPU 反向传播完整实现** — 7 种 backward 着色器（conv2d/maxpool/avgpool/batchnorm/layer_norm/concat/dfl）、SiLU/Swish/Mish/ELU/Softplus 反向传播、CPU/GPU 基准测试 |
 | 2026-06-30 | **RHI 描述符集修复** — `gpu_dispatch.h` 补齐 `create_and_bind_descriptor_set()` 调用，修复兼容层 GPU dispatch 回退 CPU 的根本原因（所有 conv2d/maxpool/avgpool/activation/concat/dfl 操作恢复 GPU 加速） |
 | 2026-06-30 | **RHI 文本渲染增强** — text_metrics 新增 wrap_text/align_x 文本布局工具（CJK 感知换行、左/中/右对齐）；rhi_ui_font_impl 新增 fallback 字体链（缺失字形自动查找备用字体）；SDF 圆角矩形着色器（单 drawcall 替代 9 drawcall）；SDF 文本渲染（有符号距离场纹理 + smoothstep 抗锯齿，支持无损缩放） |
 | 2026-06-27 | **Window UI TreeView 控件 + 测试流程优化** — tree_view 多级嵌套节点、展开/折叠、单选/多选、图标显示、树形连接线、键盘导航、搜索过滤、虚拟滚动、主题样式集成；Sidebar 折叠/展开点击修复；测试导航界面（数字键跳转）、跳过标记、30项验收测试 |
@@ -654,6 +701,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 | 文档 | 说明 |
 |------|------|
+| [Window UI 审查报告](docs/window_ui_code_review_2026-06-16.md) | Window UI 代码审查：P0-P3 共 20+ 项问题及修复方案 |
 | [Window UI 开发记录](docs/window_ui_dev_log.md) | 整合7个离散文件：审查报告、Phase B崩溃分析、多窗口设计、标题栏依赖、Sidebar/Dock设计、布局引擎、HTML UI Loader |
 | [RHI 开发记录](docs/rhi_dev_log.md) | 整合4个离散文件：架构优化（6阶段完成）、渲染层审查、后端整合方案、抽象去后端词汇（9-Step完成） |
 | [AI 模块开发记录](docs/ai_module_dev_log.md) | 整合10个离散文件：CLI阻断问题、CLI重构、客户端重构v2、网络重构、API简化、GGUF集成、训练优化、收敛修复 |
@@ -679,10 +727,24 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 | 阶段 | 状态 | 说明 |
 |------|------|------|
-| Phase 1 — 基础架构 | ✅ 完成 | RHI 模块、AI network 基础、GPU 后端、模块化构建 |
-| Phase 2 — 功能完善 | ✅ 完成 | YOLOv8 兼容层、训练/推理管线、数据集加载、Window UI 控件体系 |
-| Phase 3 — 性能优化 | ⏳ 进行中 | RHI 调度器集成 ✅、GPU 加速实现 ✅、AI 客户端 v2 ✅、GPU dispatch 描述符集修复 ✅、性能测试（待完成） |
-| Phase 4 — 生产就绪 | 🔜 规划中 | 完整测试覆盖、性能基准、RHI 后端完善、DX12 窗口适配器 |
+| AI 客户端框架 v2 | ✅ 完成 | 5 后端统一 HTTPS、SSE 解析器、LRU 缓存、并发池、注册式工厂 |
+| RHI 抽象去后端词汇 | ✅ 完成 | Step 9-10：GPU 后端隔离、字形图集、公有头 GL 泄漏修复 |
+| Window UI 审查修复 | ✅ 完成 | P0-P3 共 20+ 项：布局引擎、Sidebar、控件 API 重构、Mock 渲染器 |
+| Window UI 动画引擎 | ✅ 完成 | 阶段 C：easing 函数、tween 补间、animation_manager，6 项引导式测试 |
+| Window UI 控制台输出 | ✅ 完成 | 阶段 D：console_output 控件、环形缓冲、ANSI 色、精确搜索高亮 |
+| Window UI Markdown 优化 | ✅ 完成 | 阶段 E：代码块渲染优化、块展开动画、标题装饰线/阴影/引用块 |
+| Window UI 控件动画增强 | ✅ 完成 | 阶段 F：button/checkbox/slider/progress_bar/popup/text_editor 动画 |
+| Window UI TreeView 控件 | ✅ 完成 | Sidebar 阶段 3：tree_view 控件、多级节点、键盘导航、搜索过滤 |
+| Window UI 测试优化 | ✅ 完成 | 30 项验收测试、导航跳转界面、Sidebar/TreeView 测试 |
+| 终端 UI 重构 | ✅ 完成 | 代码量 -53%，Canvas 差异渲染，8 组单元测试 |
+| CV 图像哈希子模块 | ✅ 完成 | 4 种哈希算法、二进制持久化、并行搜索、素材库管理 |
+| AI CLI 终端 UI 模式 | ✅ 完成 | 交互式主菜单 + 参数表单，方向键导航 |
+| YOLOv8 功能完善 | ✅ 完成 | 真实数据集训练、推理接口、GPU 后端 |
+| RHI 文本渲染增强 | ✅ 完成 | text_metrics wrap_text/align_x、字体 fallback 链、SDF 圆角矩形 + 文本渲染 |
+| GPU 反向传播完整实现 | ✅ 完成 | 7 种 backward 着色器、dispatch 调用、CPU/GPU 基准测试、编译修复 |
+| GPU 后端链接修复 | ✅ 完成 | AI_GPU_ENABLED 宏、RHI OpenGL 链接、BOM 修复 |
+| RHI 描述符集修复 | ✅ 完成 | gpu_dispatch.h create_and_bind_descriptor_set，GPU dispatch 不再回退 CPU |
+| Message Node 第三方库剥离 | ✅ 完成 | httplib 替换为自实现网络库、组播发现、跨进程通信、14 项测试通过 |
 
 ## 许可证
 

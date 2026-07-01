@@ -2,8 +2,158 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.5.4
-**更新日期**: 2026-06-27
+**最新版本**: 1.5.9
+**更新日期**: 2026-07-01
+
+---
+
+## [2026-07-01] - RHI WebUI 后端完整重写
+
+### 重构
+- **WebUI 后端完全重写** — 基于项目自实现网络模块（tcp_server/tcp_client），移除旧的空实现框架
+- **分层架构** — core层（类型/资源/设备/上下文）→ protocol层（HTTP/WebSocket）→ bridge层（命令翻译/队列）→ resources层（缓冲区/纹理）
+
+### 新增（核心）
+- **webui_types.h** — 类型安全的 Handle 系统（buffer_handle, texture_handle 等），防止类型混淆
+- **resource_manager.h** — 线程安全的资源生命周期管理（shared_mutex 并发访问）
+- **webui_device.h** — 设备实现，管理资源创建和命令队列
+- **webui_context.h** — 顶层上下文，管理设备和服务器生命周期
+
+### 新增（协议）
+- **message.h** — 二进制消息协议（RHIW 魔数），支持 JSON 控制消息和二进制数据
+- **http_server.h/cpp** — HTTP 服务器，基于 network::tcp_server，支持静态文件服务
+- **websocket_server.h** — WebSocket 服务器框架
+
+### 新增（桥接）
+- **command_bridge.h** — WebGL 2.0 命令翻译器（完整的 drawArrays/drawElements/uniform/texture 等命令）
+- **command_queue.h** — 批量命令队列，支持帧提交优化
+
+### 新增（资源）
+- **webui_buffer.h** — 缓冲区资源（map/upload/download）
+- **webui_texture.h** — 纹理资源（像素数据管理）
+
+### 新增（测试）
+- **test_rhi_web.cpp** — 可视化测试，启动 HTTP/WebSocket 服务器，渲染旋转 WebGL 三角形
+- 10 个单元测试文件覆盖所有核心组件
+- 集成测试验证完整初始化流程
+
+### 修复
+- **线程池初始化** — HTTP 服务器启动前自动初始化 thread_pool
+- **网络模块集成** — 使用项目 network::tcp_server 替代手动 socket 实现
+
+---
+
+## [2026-06-30] - RHI 描述符集修复：GPU dispatch 不再回退 CPU
+
+### 修复
+- **gpu_dispatch.h 描述符集缺失** — `execute_compute_shader()` 接收 `bindings` 参数但从未调用 `create_and_bind_descriptor_set()`，导致 `descriptor_set_` 为 null，`bind_buffer()` 静默失败，所有兼容层 GPU 操作（conv2d/maxpool/avgpool/activation/concat/dfl 前向和反向传播）回退到 CPU
+
+### 根因
+`gpu_dispatch.h` 中的 `execute_compute_shader()` 遗漏了 `dispatcher_->create_and_bind_descriptor_set(bindings)` 调用。对比正确实现 `gpu_backend.cpp`，每处 dispatch 都包含此步骤。
+
+### 影响
+修复后兼容层所有 GPU 操作可正确绑定缓冲区到着色器，不再回退 CPU。
+
+---
+
+## [2026-07-01] - Message Node 第三方库剥离
+
+### 变更
+- **httplib 替换为自实现网络库** — 移除对 cpp-httplib 的依赖，使用自实现的 HTTP 传输层
+- **组播发现** — 跨进程通信的组播发现机制
+- **跨进程通信** — 完整的进程间通信支持
+
+### 新增（测试）
+- **test_message_node** — 14 项测试通过，覆盖消息节点核心功能（文件：`examples/test_message_node.cpp`）
+
+### 影响
+- 消息节点子系统不再依赖第三方 HTTP 库，减少外部依赖
+
+---
+
+## [2026-06-30] - GPU反向传播完整实现 + 性能基准测试
+
+### 新增（GPU反向传播着色器）
+- **conv2d_backward_shader** — 卷积反向传播，支持grad_input/grad_weights/grad_bias三模式
+- **maxpool_backward_shader** — 最大池化反向传播，索引回传
+- **avgpool_backward_shader** — 平均池化反向传播，等分梯度
+- **batch_norm_backward_shader** — 批归一化反向传播，γ/β梯度计算
+- **layer_norm_backward_shader** — 层归一化反向传播
+- **concat_backward_shader** — 张量拼接反向传播，通道维度梯度切分
+- **dfl_decode_backward_shader** — DFL解码反向传播，softmax梯度
+
+### 新增（激活函数扩展）
+- **activation_backward** 扩展 — 新增SiLU/Swish/Mish/ELU/Softplus反向传播
+
+### 新增（dispatch调用）
+- **gpu_dispatcher** — 添加conv2d/maxpool/avgpool/batchnorm/activation backward dispatch方法
+- **compatible_gpu_manager** — 添加backward操作的GPU/CPU回退模式
+
+### 新增（性能基准测试）
+- **bench --mode gpu-backward** — CPU vs GPU前向/反向传播吞吐量对比
+- 测试覆盖：Conv2d Forward/Backward、MaxPool2d Forward/Backward
+
+### 新增（测试）
+- **test_gpu_backward** — GPU 反向传播正确性测试，验证 GPU vs CPU 结果一致性（文件：`examples/test_gpu_backward.cpp`）
+
+### 修复
+- **tcp_server.cpp BOM 问题** — 修复多重 BOM 字符导致的编译错误
+
+---
+
+## [2026-06-30] - RHI 文本渲染增强
+
+### 新增（文本布局）
+- **text_metrics::wrap_text()** — 自动换行，CJK 感知像素级断行，支持显式 `\n` 换行
+- **text_metrics::align_x()** — 文本对齐（左/中/右），返回起始 x 坐标
+
+### 新增（字体回退）
+- **rhi_ui_font_impl::set_fallback_fonts()** — 备用字体链，`get_glyph()` miss 时依次尝试
+- **measure_text()** fallback 支持 — 未命中字形时从备用字体获取宽度
+
+### 新增（SDF 圆角矩形）
+- **SDF 着色器** — `sdRoundedBox` 距离场片段着色器，单 drawcall 渲染圆角矩形
+- **draw_rounded_rect()** 自动选择 SDF 路径（性能优先）或几何降级（兼容性）
+
+### 新增（SDF 文本渲染）
+- **rhi_ui_font_impl::set_sdf_mode()** — 启用 SDF 字形纹理模式
+- **generate_sdf()** — 从灰度位图生成有符号距离场（8-邻域距离传播）
+- **SDF 文本着色器** — `smoothstep` 抗锯齿，支持无损缩放
+
+---
+
+## [2026-06-27] - Window UI TreeView 控件 + 测试流程优化
+
+### 新增（TreeView 树形控件）
+- **tree_view 控件** (`control/model/tree_view.h`)：~870行 header-only
+  - 多级嵌套节点（扁平 `vector<tree_node>` + `parent_id` 层级关系）
+  - 展开/折叠（点击箭头或键盘 Left/Right）
+  - 单选/多选模式
+  - 图标显示（`[D]` 文件夹、`[f]` 文件）
+  - 树形连接线
+  - 键盘导航（Up/Down/Left/Right/Home/End/Space/Enter）
+  - 搜索过滤（子串匹配）
+  - 虚拟滚动（仅渲染可见区域）
+  - 主题样式集成
+- **工厂注册**：`scene.h` 新增 `tree_view` 工厂注册
+
+### 修复（Sidebar）
+- **折叠/展开点击**：`handle_item_click` 新增 section header 点击检测，点击标题区域切换展开状态
+- **键盘事件处理**：`handle_event` 中键盘事件处理移到鼠标检查之前，避免被 `if (!m) return false` 拦截
+
+### 优化（测试流程）
+- **导航界面**：开屏显示跳转菜单，数字键 `[1-7]` 跳转到对应阶段，`[0]` 从头开始
+- **跳过标记**：新增 `[N]` 键跳过当前测试（标记为 SKIP）
+- **测试数量**：从 22 项增加到 30 项
+- **控件可见性**：根据测试阶段自动切换 console/markdown/sidebar/treeview 显示
+
+### 文件变更
+| 类型 | 新建文件 | 修改文件 |
+|------|---------|---------|
+| TreeView | `control/model/tree_view.h` | `ui_types.h`, `control.h`, `scene.h` |
+| 修复 | — | `sidebar.h`（折叠/展开、键盘事件） |
+| 测试 | — | `test_window_ui.cpp`（+8项测试、导航界面） |
+| 文档 | — | `05_api_builtin_controls.md`, `window_ui_dev_log.md`, `CONTEXT.md` |
 
 ---
 
