@@ -146,7 +146,7 @@ void tcp_server::accept_loop() {
             }
 
             address addr(ntohl(client_addr.sin_addr.s_addr), ntohs(client_addr.sin_port));
-            print(MES::_inf, "<TCP_Server> Client connected from " + addr.to_string());
+            print(MES::_log, "<TCP_Server> Client connected from " + addr.to_string());
 
             ++active_connections_;
 
@@ -181,7 +181,7 @@ void tcp_server::handle_client(handle_type client_socket, address client_addr) {
         }
 
         if (received == 0) {
-            print(MES::_inf, "<TCP_Server> Client disconnected gracefully");
+            print(MES::_log, "<TCP_Server> Client disconnected gracefully");
             break;
         }
 
