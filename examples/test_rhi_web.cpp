@@ -7,6 +7,9 @@
 #include "rhi/webui/bridge/command_bridge.h"
 
 int main() {
+    // 启用日志输出
+    MES::set_log_enable(true);
+
     print(MES::_inf, "<test_rhi_web> RHI WebUI Backend Visual Test");
     
     // Create temp directory

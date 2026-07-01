@@ -6,6 +6,7 @@ add_library(mylib_rhi STATIC
     event_manager.cpp
     shader_loader.cpp
     web_rhi_bridge.cpp
+    webui/http_server.cpp
 )
 
 target_include_directories(mylib_rhi PUBLIC
@@ -20,6 +21,7 @@ target_link_libraries(mylib_rhi PUBLIC
     mylib_config 
     mylib_file
     mylib_thread
+    mylib_network
 )
 
 # Windows 平台 DirectX 12 依赖
