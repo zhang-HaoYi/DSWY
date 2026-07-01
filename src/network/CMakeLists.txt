@@ -24,10 +24,17 @@ mylib_add_library(
         core/auth_handler.cpp
         core/http_exception.cpp
         core/http_connection.cpp
+        core/multicast_discovery.cpp
         api/http_client.cpp
         api/http_server.cpp
     DEPENDS message thread
 )
+
+# multicast_discovery 需要 nlohmann_json
+find_package(nlohmann_json 3.11.2 QUIET)
+if(nlohmann_json_FOUND)
+    target_link_libraries(mylib_network PRIVATE nlohmann_json::nlohmann_json)
+endif()
 
 target_compile_definitions(mylib_network PUBLIC MYLIB_STATIC)
 

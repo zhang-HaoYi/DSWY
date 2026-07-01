@@ -1,0 +1,149 @@
+/**
+ * @file multicast_discovery.cpp
+ * @brief UDP 组播发现实现
+ */
+
+#include "network/core/multicast_discovery.hpp"
+#include "message/print.hpp"
+#include <nlohmann/json.hpp>
+#include <algorithm>
+
+namespace network::discovery {
+
+multicast_discovery::multicast_discovery(const multicast_config& config)
+    : config_(config)
+    , socket_(std::make_unique<udp_socket>())
+{}
+
+multicast_discovery::~multicast_discovery() {
+    stop();
+}
+
+void multicast_discovery::start(const std::string& node_name,
+                                 const std::string& node_host,
+                                 int node_port) {
+    if (running_) return;
+
+    node_name_ = node_name;
+    node_host_ = node_host;
+    node_port_ = node_port;
+
+    // 绑定组播端口
+    auto bind_result = socket_->bind(config_.multicast_port);
+    if (!bind_result.success) {
+        print(MES::_err, "<MulticastDiscovery> 绑定失败: " + bind_result.error_message);
+        return;
+    }
+
+    running_ = true;
+
+    // 启动公告线程
+    announcement_thread_ = std::thread([this]() {
+        announcement_loop();
+    });
+
+    // 启动监听线程
+    listening_thread_ = std::thread([this]() {
+        listening_loop();
+    });
+
+    print(MES::_inf, "<MulticastDiscovery> 启动，组播地址: " +
+          config_.multicast_group + ":" + std::to_string(config_.multicast_port));
+}
+
+void multicast_discovery::stop() {
+    if (!running_) return;
+    running_ = false;
+
+    if (socket_) {
+        socket_->close();
+    }
+
+    if (announcement_thread_.joinable()) {
+        announcement_thread_.join();
+    }
+
+    if (listening_thread_.joinable()) {
+        listening_thread_.join();
+    }
+}
+
+std::vector<discovered_node> multicast_discovery::get_discovered_nodes() const {
+    std::lock_guard lock(nodes_mutex_);
+    return discovered_nodes_;
+}
+
+void multicast_discovery::set_on_node_discovered(std::function<void(const discovered_node&)> callback) {
+    on_node_discovered_ = std::move(callback);
+}
+
+void multicast_discovery::set_on_node_lost(std::function<void(const std::string&)> callback) {
+    on_node_lost_ = std::move(callback);
+}
+
+void multicast_discovery::announcement_loop() {
+    while (running_) {
+        // 构建公告消息
+        nlohmann::json announcement;
+        announcement["name"] = node_name_;
+        announcement["host"] = node_host_;
+        announcement["port"] = node_port_;
+        announcement["timestamp"] = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+
+        std::string data = announcement.dump();
+        address dest(config_.multicast_group, config_.multicast_port);
+        socket_->send_to(dest,
+                        reinterpret_cast<const uint8_t*>(data.data()),
+                        data.size());
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(config_.announcement_interval_ms));
+    }
+}
+
+void multicast_discovery::listening_loop() {
+    address sender;
+    uint8_t buffer[4096];
+    size_t bytes_received = 0;
+
+    while (running_) {
+        auto recv_result = socket_->receive_from(sender, buffer, sizeof(buffer), bytes_received);
+        if (!recv_result.success || bytes_received == 0) {
+            continue;
+        }
+
+        std::string data(reinterpret_cast<char*>(buffer), bytes_received);
+        parse_announcement(data);
+    }
+}
+
+void multicast_discovery::parse_announcement(const std::string& data) {
+    try {
+        auto json = nlohmann::json::parse(data);
+        discovered_node node;
+        node.name = json.value("name", "");
+        node.host = json.value("host", "");
+        node.port = json.value("port", 0);
+        node.last_seen_ms = json.value("timestamp", 0);
+
+        // 忽略自己的公告
+        if (node.name == node_name_) return;
+
+        std::lock_guard lock(nodes_mutex_);
+        auto it = std::find_if(discovered_nodes_.begin(), discovered_nodes_.end(),
+                              [&node](const discovered_node& n) { return n.name == node.name; });
+
+        if (it != discovered_nodes_.end()) {
+            it->last_seen_ms = node.last_seen_ms;
+        } else {
+            discovered_nodes_.push_back(node);
+            if (on_node_discovered_) {
+                on_node_discovered_(node);
+            }
+        }
+    } catch (...) {
+        // 解析失败，忽略
+    }
+}
+
+} // namespace network::discovery
