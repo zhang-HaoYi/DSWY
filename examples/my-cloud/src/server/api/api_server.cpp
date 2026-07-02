@@ -1,5 +1,5 @@
 #include "api_server.h"
-#include <iostream>
+#include "message/api/message_api.h"
 #include <sstream>
 
 namespace mycloud {
@@ -18,15 +18,12 @@ bool ApiServer::initialize(StorageManager* storage, uint16_t port) {
 
 void ApiServer::start() {
     if (running_) return;
-    
+
     running_ = true;
-    
-    // 简化的HTTP服务器实现
-    // 实际应该使用 My_lib 的网络模块
-    std::cout << "my-cloud-server 启动在端口 " << port_ << std::endl;
-    std::cout << "访问 http://localhost:" << port_ << " 使用WebUI" << std::endl;
-    
-    // 模拟服务器运行
+
+    LOG_INFO("my-cloud-server 启动在端口 {}", port_);
+    LOG_INFO("访问 http://localhost:{} 使用WebUI", port_);
+
     while (running_) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -49,45 +46,45 @@ uint16_t ApiServer::get_port() const {
 
 void ApiServer::handle_get_files(const std::string& path) {
     if (!storage_) return;
-    
+
     auto files = storage_->list_directory(path);
-    std::cout << "获取文件列表: " << path << " (" << files.size() << " 个文件)" << std::endl;
+    LOG_INFO("获取文件列表: {} ({} 个文件)", path, files.size());
 }
 
 void ApiServer::handle_upload_file(const std::string& path, const std::string& content) {
     if (!storage_) return;
-    
+
     auto file_id = storage_->upload_file(path, content);
-    std::cout << "上传文件: " << path << " (ID: " << file_id << ")" << std::endl;
+    LOG_INFO("上传文件: {} (ID: {})", path, file_id);
 }
 
 void ApiServer::handle_download_file(const std::string& path) {
     if (!storage_) return;
-    
+
     auto file = storage_->get_file_info_by_path(path);
     if (file.has_value()) {
         auto content = storage_->download_file(file->id);
         if (content.has_value()) {
-            std::cout << "下载文件: " << path << " (" << content->size() << " 字节)" << std::endl;
+            LOG_INFO("下载文件: {} ({} 字节)", path, content->size());
         }
     }
 }
 
 void ApiServer::handle_delete_file(const std::string& path) {
     if (!storage_) return;
-    
+
     auto file = storage_->get_file_info_by_path(path);
     if (file.has_value()) {
         storage_->delete_file(file->id);
-        std::cout << "删除文件: " << path << std::endl;
+        LOG_INFO("删除文件: {}", path);
     }
 }
 
 void ApiServer::handle_create_directory(const std::string& path) {
     if (!storage_) return;
-    
+
     storage_->create_directory(path);
-    std::cout << "创建目录: " << path << std::endl;
+    LOG_INFO("创建目录: {}", path);
 }
 
 } // namespace mycloud

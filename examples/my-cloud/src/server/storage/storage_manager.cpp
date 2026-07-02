@@ -1,9 +1,11 @@
 #include "storage_manager.h"
+#include "file/path.hpp"
+#include "message/api/message_api.h"
 #include <fstream>
 #include <sstream>
 #include <iomanip>
 #include <functional>
-#include <direct.h>
+#include <cstdio>
 
 namespace mycloud {
 
@@ -13,26 +15,25 @@ StorageManager::~StorageManager() = default;
 
 bool StorageManager::initialize(const std::string& storage_path) {
     storage_path_ = storage_path;
-    
-    // 创建存储目录
-    _mkdir(storage_path.c_str());
-    _mkdir((storage_path + "/files").c_str());
-    _mkdir((storage_path + "/metadata").c_str());
-    
-    // 初始化数据库
+
+    file::mkdir(storage_path, true);
+    file::mkdir(storage_path + "/files", true);
+    file::mkdir(storage_path + "/metadata", true);
+
     database_ = std::make_unique<Database>();
     if (!database_->initialize(storage_path + "/metadata/mycloud.db")) {
+        LOG_ERROR("数据库初始化失败: {}/metadata/mycloud.db", storage_path);
         return false;
     }
-    
-    // 创建根目录
+
     FileMetadata root;
     root.name = "/";
     root.path = "/";
     root.type = FileType::DIRECTORY;
     root.parent_id = 0;
     database_->insert_file(root);
-    
+
+    LOG_INFO("存储管理器初始化完成: {}", storage_path);
     initialized_ = true;
     return true;
 }
@@ -142,10 +143,10 @@ bool StorageManager::delete_file(uint64_t file_id) {
         return false;
     }
     
-    // 删除实际文件
     if (file->type == FileType::FILE) {
         std::string storage_path = get_storage_path(file_id);
-        remove(storage_path.c_str());
+        std::remove(storage_path.c_str());
+        LOG_INFO("删除物理文件: {}", storage_path);
     }
     
     // 删除数据库记录

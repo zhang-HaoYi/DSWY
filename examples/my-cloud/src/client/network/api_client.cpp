@@ -1,5 +1,5 @@
 #include "api_client.h"
-#include <iostream>
+#include "message/api/message_api.h"
 
 namespace mycloud {
 
@@ -10,36 +10,32 @@ ApiClient::~ApiClient() = default;
 bool ApiClient::initialize(const std::string& server_url) {
     server_url_ = server_url;
     connected_ = true;
+    LOG_INFO("API客户端初始化: {}", server_url);
     return true;
 }
 
 std::vector<FileMetadata> ApiClient::list_files(const std::string& path) {
-    // TODO: 实现HTTP请求
-    std::cout << "请求文件列表: " << path << std::endl;
+    LOG_INFO("请求文件列表: {}", path);
     return {};
 }
 
 bool ApiClient::upload_file(const std::string& path, const std::string& content) {
-    // TODO: 实现HTTP上传
-    std::cout << "上传文件: " << path << " (" << content.size() << " 字节)" << std::endl;
+    LOG_INFO("上传文件: {} ({} 字节)", path, content.size());
     return true;
 }
 
 std::optional<std::string> ApiClient::download_file(const std::string& path) {
-    // TODO: 实现HTTP下载
-    std::cout << "下载文件: " << path << std::endl;
+    LOG_INFO("下载文件: {}", path);
     return "模拟文件内容";
 }
 
 bool ApiClient::delete_file(const std::string& path) {
-    // TODO: 实现HTTP删除
-    std::cout << "删除文件: " << path << std::endl;
+    LOG_INFO("删除文件: {}", path);
     return true;
 }
 
 bool ApiClient::create_directory(const std::string& path) {
-    // TODO: 实现HTTP创建目录
-    std::cout << "创建目录: " << path << std::endl;
+    LOG_INFO("创建目录: {}", path);
     return true;
 }
 

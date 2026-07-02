@@ -5,8 +5,9 @@ project(my-cloud VERSION 1.0.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 公共头文件目录
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+find_package(SDL2 QUIET)
 
 # 客户端源文件
 set(CLIENT_SOURCES
@@ -34,6 +35,18 @@ target_link_libraries(my-cloud PRIVATE
     mylib_config
     mylib_id
 )
+
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_link_libraries(my-cloud PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+    )
+    target_compile_definitions(my-cloud PRIVATE MYLIB_UI_SDL2_ENABLED)
+elseif(TARGET mylib_ui_rhi)
+    target_link_libraries(my-cloud PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+    )
+    target_compile_definitions(my-cloud PRIVATE MYLIB_UI_RHI_ENABLED)
+endif()
 
 # 服务器可执行文件
 add_executable(my-cloud-server ${SERVER_SOURCES})
@@ -63,3 +76,15 @@ target_link_libraries(test_integration PRIVATE
     mylib_config
     mylib_id
 )
+
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_link_libraries(test_integration PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+    )
+    target_compile_definitions(test_integration PRIVATE MYLIB_UI_SDL2_ENABLED)
+elseif(TARGET mylib_ui_rhi)
+    target_link_libraries(test_integration PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+    )
+    target_compile_definitions(test_integration PRIVATE MYLIB_UI_RHI_ENABLED)
+endif()

@@ -1,5 +1,5 @@
 #include "file_list_widget.h"
-#include <iostream>
+#include "message/api/message_api.h"
 #include <algorithm>
 
 namespace mycloud {
@@ -10,33 +10,29 @@ FileListWidget::~FileListWidget() = default;
 
 bool FileListWidget::initialize() {
     initialized_ = true;
-    std::cout << "文件列表组件初始化" << std::endl;
+    LOG_INFO("文件列表组件初始化");
     return true;
 }
 
 void FileListWidget::set_files(const std::vector<FileMetadata>& files) {
     files_ = files;
     selected_indices_.clear();
-    
-    std::cout << "更新文件列表 (" << files_.size() << " 个文件):" << std::endl;
+
+    LOG_INFO("更新文件列表 ({} 个文件)", files_.size());
     for (const auto& file : files_) {
         std::string type_str = (file.type == FileType::DIRECTORY) ? "目录" : "文件";
-        std::cout << "  [" << type_str << "] " << file.name;
-        if (file.type == FileType::FILE) {
-            std::cout << " (" << file.size << " 字节)";
-        }
-        std::cout << std::endl;
+        LOG_INFO("  [{}] {} ({} 字节)", type_str, file.name, file.size);
     }
 }
 
 void FileListWidget::clear() {
     files_.clear();
     selected_indices_.clear();
-    std::cout << "清空文件列表" << std::endl;
+    LOG_INFO("清空文件列表");
 }
 
 void FileListWidget::refresh() {
-    std::cout << "刷新文件列表" << std::endl;
+    LOG_INFO("刷新文件列表");
 }
 
 std::vector<FileMetadata> FileListWidget::get_selected_files() const {
@@ -54,17 +50,17 @@ void FileListWidget::select_all() {
     for (size_t i = 0; i < files_.size(); ++i) {
         selected_indices_.push_back(i);
     }
-    std::cout << "全选 " << selected_indices_.size() << " 个文件" << std::endl;
+    LOG_INFO("全选 {} 个文件", selected_indices_.size());
 }
 
 void FileListWidget::deselect_all() {
     selected_indices_.clear();
-    std::cout << "取消全选" << std::endl;
+    LOG_INFO("取消全选");
 }
 
 void FileListWidget::set_view_mode(bool grid_mode) {
     grid_mode_ = grid_mode;
-    std::cout << "切换视图模式: " << (grid_mode ? "网格" : "列表") << std::endl;
+    LOG_INFO("切换视图模式: {}", grid_mode ? "网格" : "列表");
 }
 
 bool FileListWidget::is_grid_mode() const {
