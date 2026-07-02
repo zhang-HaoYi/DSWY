@@ -9,6 +9,10 @@
 
 using namespace ui;
 
+static constexpr int TITLEBAR_H = 32;
+static constexpr int TOOLBAR_Y = TITLEBAR_H + 8;
+static constexpr int CONTENT_Y = TITLEBAR_H + 48;
+
 namespace mycloud {
 
 MainWindow::MainWindow() = default;
@@ -51,23 +55,23 @@ bool MainWindow::initialize(const std::string& title) {
 
 void MainWindow::init_scene_controls(scene& s) {
     lbl_title_ = s.add_control<control::label>("my-cloud 私有云");
-    lbl_title_->set_bounds(rect(20, 15, 300, 32));
+    lbl_title_->set_bounds(rect(20, TITLEBAR_H + 4, 300, 28));
     lbl_title_->set_font_bold(true);
 
     lbl_path_ = s.add_control<control::label>("/");
-    lbl_path_->set_bounds(rect(200, 55, 600, 24));
+    lbl_path_->set_bounds(rect(200, TOOLBAR_Y + 4, 600, 24));
 
     btn_back_ = s.add_control<control::button>("< 返回上级");
-    btn_back_->set_bounds(rect(20, 50, 100, 30));
+    btn_back_->set_bounds(rect(20, TOOLBAR_Y, 100, 28));
 
     btn_upload_ = s.add_control<control::button>("上传文件");
-    btn_upload_->set_bounds(rect(130, 50, 80, 30));
+    btn_upload_->set_bounds(rect(130, TOOLBAR_Y, 80, 28));
 
     btn_refresh_ = s.add_control<control::button>("刷新");
-    btn_refresh_->set_bounds(rect(820, 50, 60, 30));
+    btn_refresh_->set_bounds(rect(820, TOOLBAR_Y, 60, 28));
 
     sidebar_ = s.add_control<control::sidebar>("");
-    sidebar_->set_bounds(rect(10, 90, 180, 560));
+    sidebar_->set_bounds(rect(10, CONTENT_Y, 180, 540));
     sidebar_->set_show_tabs(false);
     sidebar_->set_show_search(false);
 

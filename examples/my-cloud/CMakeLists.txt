@@ -57,6 +57,8 @@ target_link_libraries(my-cloud-server PRIVATE
     mylib_message
     mylib_config
     mylib_id
+    mylib_rhi
+    mylib_rhi_opengl
 )
 
 # 集成测试
@@ -75,6 +77,8 @@ target_link_libraries(test_integration PRIVATE
     mylib_network
     mylib_config
     mylib_id
+    mylib_rhi
+    mylib_rhi_opengl
 )
 
 if(SDL2_FOUND OR TARGET SDL2::SDL2)

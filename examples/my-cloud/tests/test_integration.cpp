@@ -1,3 +1,4 @@
+#define WIN32_LEAN_AND_MEAN
 #include <cassert>
 #include <thread>
 #include <chrono>
@@ -21,10 +22,7 @@ void test_full_integration() {
     assert(server.initialize(&storage, 8081));
 
     LOG_INFO("2. 启动服务器...");
-    std::thread server_thread([&server]() {
-        server.start();
-    });
-
+    server.start();
     std::this_thread::sleep_for(std::chrono::seconds(1));
 
     LOG_INFO("3. 初始化客户端...");
@@ -58,7 +56,6 @@ void test_full_integration() {
 
     LOG_INFO("6. 清理...");
     server.stop();
-    server_thread.join();
 
     std::remove("temp_integration_test/metadata/mycloud.db");
     std::remove("temp_integration_test/metadata");
