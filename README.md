@@ -528,6 +528,31 @@ cmake --build build --target ai_cli
 
 **详细文档：** [ai-cli 示例程序文档](examples/ai_cli/README.md)
 
+### my-cloud — 私有云存储系统
+
+**my-cloud** 是私有云存储示例程序，提供文件管理、共享和预览功能。采用分离架构，包含桌面客户端（Window UI）和服务器（WebUI + REST API）。
+
+**功能：**
+- 文件上传、下载、删除、移动
+- 文件夹创建和导航
+- 仿百度网盘 Web 界面
+- 自定义 JSON 持久化数据库
+- 文件类型筛选
+
+**快速开始：**
+```bash
+# 构建
+cmake --build --preset x64-debug --target my-cloud my-cloud-server
+
+# 启动服务器
+./build/examples/my-cloud/Debug/my-cloud-server.exe --port 8080
+
+# 浏览器访问 WebUI
+# http://localhost:8080
+```
+
+**详细文档：** [my-cloud 示例程序文档](examples/my-cloud/README.md)
+
 ### 其他测试与演示程序（51 个文件）
 
 | 文件 | 用途 |
