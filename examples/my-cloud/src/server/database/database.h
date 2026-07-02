@@ -47,17 +47,20 @@ public:
     uint64_t get_total_size();
     
 private:
-    // 内存存储（简化实现）
+    void save_to_disk();
+    void load_from_disk();
+    void rebuild_indexes();
+
     std::unordered_map<uint64_t, FileMetadata> files_;
     std::unordered_map<uint64_t, User> users_;
     std::unordered_map<uint64_t, Share> shares_;
     std::unordered_map<std::string, uint64_t> file_path_index_;
     std::unordered_map<uint64_t, std::vector<uint64_t>> directory_index_;
-    
+
     uint64_t next_file_id_ = 1;
     uint64_t next_user_id_ = 1;
     uint64_t next_share_id_ = 1;
-    
+
     std::string db_path_;
     bool initialized_ = false;
 };

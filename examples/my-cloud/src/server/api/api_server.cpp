@@ -80,18 +80,21 @@ rhi::webui::http_response ApiServer::handle_request(const rhi::webui::http_reque
     }
 
     if (req.path.rfind("/api/download", 0) == 0) {
-        std::string sub = req.path.substr(12);
+        std::string sub = req.path.substr(13);
+        LOG_INFO("收到下载请求: {}", sub);
         if (req.method == "GET" && storage_) {
             auto file = storage_->get_file_info_by_path(sub);
             if (file.has_value() && file->type == FileType::FILE) {
                 auto content = storage_->download_file(file->id);
                 if (content.has_value()) {
+                    LOG_INFO("下载文件成功: {} ({} 字节)", sub, content->size());
                     auto resp = rhi::webui::http_response::ok("application/octet-stream");
                     resp.headers["Content-Disposition"] = "attachment; filename=\"" + file->name + "\"";
                     resp.body.assign(content->begin(), content->end());
                     return resp;
                 }
             }
+            LOG_ERROR("下载失败: {}", sub);
             return rhi::webui::http_response::not_found();
         }
     }
@@ -128,12 +131,12 @@ rhi::webui::http_response ApiServer::handle_api_list(const std::string& path) {
 rhi::webui::http_response ApiServer::handle_api_upload(const std::string& path, const std::string& body) {
     if (!storage_) return rhi::webui::http_response::internal_error();
 
-    std::string full_path = path;
+    LOG_INFO("收到上传请求: {} ({} 字节)", path, body.size());
 
-    auto file_id = storage_->upload_file(full_path, body);
+    auto file_id = storage_->upload_file(path, body);
     if (file_id > 0) {
         auto resp = rhi::webui::http_response::ok("application/json");
-        std::string json = R"({"ok":true,"id":)" + std::to_string(file_id) + "}";
+        std::string json = R"({"ok":true,"id":)" + std::to_string(file_id) + R"(,"size":)" + std::to_string(body.size()) + "}";
         resp.body.assign(json.begin(), json.end());
         return resp;
     }

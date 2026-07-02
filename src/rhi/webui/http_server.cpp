@@ -90,11 +90,10 @@ void http_server::handle_client(network::handle_type client_socket, const networ
     }
 
     std::string response_str = build_response(response);
-    client.send_data(reinterpret_cast<const uint8_t*>(response_str.c_str()), response_str.size());
-
     if (!response.body.empty()) {
-        client.send_data(response.body.data(), response.body.size());
+        response_str.append(reinterpret_cast<const char*>(response.body.data()), response.body.size());
     }
+    client.send_data(reinterpret_cast<const uint8_t*>(response_str.c_str()), response_str.size());
 }
 
 http_request http_server::parse_request(const std::string& raw_request) {
@@ -127,6 +126,11 @@ http_request http_server::parse_request(const std::string& raw_request) {
             request.headers[header.substr(0, colon)] = header.substr(colon + 2);
         }
         pos = next_line + 2;
+    }
+
+    size_t header_end = raw_request.find("\r\n\r\n");
+    if (header_end != std::string::npos) {
+        request.body = raw_request.substr(header_end + 4);
     }
 
     return request;
