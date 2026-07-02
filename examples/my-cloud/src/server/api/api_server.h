@@ -26,6 +26,7 @@ private:
     rhi::webui::http_response handle_api_upload(const std::string& path, const std::string& body);
     rhi::webui::http_response handle_api_delete(const std::string& path);
     rhi::webui::http_response handle_api_mkdir(const std::string& path);
+    rhi::webui::http_response handle_api_move(const std::string& source, const std::string& dest);
     rhi::webui::http_response handle_webui();
     std::string get_upload_path(const rhi::webui::http_request& req);
 

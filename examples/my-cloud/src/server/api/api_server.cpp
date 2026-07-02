@@ -3,6 +3,9 @@
 #include "file/path.hpp"
 #include <sstream>
 #include <fstream>
+#include <nlohmann/json.hpp>
+
+using json = nlohmann::json;
 
 namespace mycloud {
 
@@ -96,6 +99,20 @@ rhi::webui::http_response ApiServer::handle_request(const rhi::webui::http_reque
             }
             LOG_ERROR("下载失败: {}", sub);
             return rhi::webui::http_response::not_found();
+        }
+    }
+
+    if (req.path.rfind("/api/move", 0) == 0) {
+        if (req.method == "POST") {
+            try {
+                auto j = json::parse(req.body);
+                std::string source = j.value("source", "");
+                std::string dest = j.value("dest", "");
+                if (!source.empty() && !dest.empty()) {
+                    return handle_api_move(source, dest);
+                }
+            } catch (...) {}
+            return rhi::webui::http_response::internal_error();
         }
     }
 
@@ -264,6 +281,17 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
     </div>
   </div>
 </div>
+<div class="modal-overlay" id="moveModal">
+  <div class="modal">
+    <h3>移动文件</h3>
+    <p id="moveSourceName" style="margin-bottom:12px;color:#5f6368;"></p>
+    <input type="text" id="moveDestPath" placeholder="目标路径（如 /documents/）">
+    <div class="btn-group">
+      <button onclick="closeMoveModal()">取消</button>
+      <button class="primary" onclick="moveFile()">移动</button>
+    </div>
+  </div>
+</div>
 <div class="toast" id="toast" style="display:none"></div>
 <script>
 var currentPath = '/';
@@ -315,6 +343,7 @@ function renderFiles(files) {
       + '<td>' + (isDir ? '-' : formatSize(f.size)) + '</td>'
       + '<td>' + formatTime(f.modified) + '</td>'
       + '<td class="actions">'
+      + '<button onclick="showMoveModal(\'' + escapeJs(f.path) + '\', \'' + escapeJs(f.name) + '\')">移动</button> '
       + (isDir ? '' : '<button onclick="download(\'' + escapeJs(f.path) + '\')">下载</button> ')
       + '<button onclick="del(\'' + escapeJs(f.path) + '\', \'' + escapeJs(f.name) + '\')">删除</button></td>';
     tbody.appendChild(tr);
@@ -440,6 +469,49 @@ function createFolder() {
   });
 }
 
+var moveSourcePath = '';
+
+function showMoveModal(path, name) {
+  moveSourcePath = path;
+  document.getElementById('moveSourceName').textContent = '移动: ' + name;
+  var defaultDest = currentPath === '/' ? '/' : currentPath + '/';
+  document.getElementById('moveDestPath').value = defaultDest;
+  document.getElementById('moveModal').classList.add('active');
+  document.getElementById('moveDestPath').focus();
+}
+
+function closeMoveModal() {
+  document.getElementById('moveModal').classList.remove('active');
+}
+
+function moveFile() {
+  var dest = document.getElementById('moveDestPath').value.trim();
+  if (!dest) return;
+  if (!dest.startsWith('/')) dest = '/' + dest;
+  var name = moveSourcePath.split('/').pop();
+  if (!dest.endsWith('/')) dest = dest + '/';
+  dest = dest + name;
+
+  document.getElementById('statusText').textContent = '移动中...';
+  fetch('/api/move', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({source: moveSourcePath, dest: dest})
+  }).then(function(r) {
+    return r.json();
+  }).then(function(data) {
+    if (data.ok) {
+      showToast('已移动到: ' + dest, 'success');
+      closeMoveModal();
+      loadFiles();
+    } else {
+      showToast('移动失败', 'error');
+    }
+  }).catch(function(e) {
+    showToast('移动失败: ' + e.message, 'error');
+  });
+}
+
 function showToast(msg, type) {
   var toast = document.getElementById('toast');
   toast.textContent = msg;
@@ -453,6 +525,11 @@ document.getElementById('folderName').addEventListener('keydown', function(e) {
   if (e.key === 'Escape') closeMkdirModal();
 });
 
+document.getElementById('moveDestPath').addEventListener('keydown', function(e) {
+  if (e.key === 'Enter') moveFile();
+  if (e.key === 'Escape') closeMoveModal();
+});
+
 loadFiles();
 </script>
 </body>
@@ -461,6 +538,27 @@ loadFiles();
     auto resp = rhi::webui::http_response::ok("text/html; charset=utf-8");
     resp.body.assign(html.begin(), html.end());
     return resp;
+}
+
+rhi::webui::http_response ApiServer::handle_api_move(const std::string& source, const std::string& dest) {
+    if (!storage_) return rhi::webui::http_response::internal_error();
+
+    LOG_INFO("移动文件: {} -> {}", source, dest);
+
+    auto source_file = storage_->get_file_info_by_path(source);
+    if (!source_file.has_value()) {
+        LOG_ERROR("源文件不存在: {}", source);
+        return rhi::webui::http_response::not_found();
+    }
+
+    if (storage_->move_file(source_file->id, dest)) {
+        auto resp = rhi::webui::http_response::ok("application/json");
+        std::string json = R"({"ok":true})";
+        resp.body.assign(json.begin(), json.end());
+        return resp;
+    }
+
+    return rhi::webui::http_response::internal_error();
 }
 
 std::string ApiServer::get_upload_path(const rhi::webui::http_request& req) {

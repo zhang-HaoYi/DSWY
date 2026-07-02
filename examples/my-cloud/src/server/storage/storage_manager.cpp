@@ -149,20 +149,75 @@ std::optional<std::vector<uint8_t>> StorageManager::download_file_data(uint64_t 
 
 bool StorageManager::delete_file(uint64_t file_id) {
     if (!initialized_) return false;
-    
+
     auto file = database_->get_file(file_id);
     if (!file.has_value()) {
         return false;
     }
-    
+
     if (file->type == FileType::FILE) {
         std::string storage_path = get_storage_path(file_id);
         std::remove(storage_path.c_str());
         LOG_INFO("删除物理文件: {}", storage_path);
     }
-    
-    // 删除数据库记录
+
     return database_->delete_file(file_id);
+}
+
+bool StorageManager::move_file(uint64_t file_id, const std::string& new_path) {
+    if (!initialized_) return false;
+
+    auto file = database_->get_file(file_id);
+    if (!file.has_value()) {
+        LOG_ERROR("移动失败，文件不存在: {}", file_id);
+        return false;
+    }
+
+    auto existing = database_->get_file_by_path(new_path);
+    if (existing.has_value()) {
+        LOG_ERROR("移动失败，目标路径已存在: {}", new_path);
+        return false;
+    }
+
+    std::string new_name;
+    size_t pos = new_path.find_last_of("/\\");
+    if (pos != std::string::npos) {
+        new_name = new_path.substr(pos + 1);
+    } else {
+        new_name = new_path;
+    }
+
+    std::string old_parent_path;
+    pos = file->path.find_last_of("/\\");
+    if (pos != std::string::npos) {
+        old_parent_path = file->path.substr(0, pos);
+    }
+    if (old_parent_path.empty()) old_parent_path = "/";
+
+    std::string new_parent_path;
+    pos = new_path.find_last_of("/\\");
+    if (pos != std::string::npos) {
+        new_parent_path = new_path.substr(0, pos);
+    }
+    if (new_parent_path.empty()) new_parent_path = "/";
+
+    auto old_parent = database_->get_file_by_path(old_parent_path);
+    auto new_parent = database_->get_file_by_path(new_parent_path);
+
+    FileMetadata updated = *file;
+    updated.path = new_path;
+    updated.name = new_name;
+    updated.modified_time = std::time(nullptr);
+    if (new_parent.has_value()) {
+        updated.parent_id = new_parent->id;
+    }
+
+    if (database_->update_file(updated)) {
+        LOG_INFO("移动文件: {} -> {}", file->path, new_path);
+        return true;
+    }
+
+    return false;
 }
 
 bool StorageManager::create_directory(const std::string& path) {

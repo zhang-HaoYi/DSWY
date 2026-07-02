@@ -23,6 +23,7 @@ public:
     std::optional<std::string> download_file(uint64_t file_id);
     std::optional<std::vector<uint8_t>> download_file_data(uint64_t file_id);
     bool delete_file(uint64_t file_id);
+    bool move_file(uint64_t file_id, const std::string& new_path);
     
     // 目录操作
     bool create_directory(const std::string& path);
