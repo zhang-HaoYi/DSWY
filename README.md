@@ -2,8 +2,8 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.5.9
-**更新日期**: 2026-07-01
+**版本**: 1.6.0
+**更新日期**: 2026-07-02
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -597,6 +597,8 @@ cmake --build --preset x64-debug --target my-cloud my-cloud-server
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-07-01 | **my-cloud 私有云系统** — 分离架构（客户端+服务器）、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
+| 2026-07-01 | **RHI WebUI 后端重写** — 分层架构（core/protocol/bridge/resources）、网络模块集成、WebGL 2.0命令翻译、可视化测试 |
 | 2026-07-01 | **Message Node 第三方库剥离** — httplib 替换为自实现网络库、组播发现、跨进程通信、14 项测试通过 |
 | 2026-06-30 | **GPU 反向传播完整实现** — 7 种 backward 着色器（conv2d/maxpool/avgpool/batchnorm/layer_norm/concat/dfl）、SiLU/Swish/Mish/ELU/Softplus 反向传播、CPU/GPU 基准测试 |
 | 2026-06-30 | **RHI 描述符集修复** — `gpu_dispatch.h` 补齐 `create_and_bind_descriptor_set()` 调用，修复兼容层 GPU dispatch 回退 CPU 的根本原因（所有 conv2d/maxpool/avgpool/activation/concat/dfl 操作恢复 GPU 加速） |
@@ -607,7 +609,7 @@ cmake --build --preset x64-debug --target my-cloud my-cloud-server
 | 2026-06-27 | **Window UI 动画引擎（阶段C）** — 动画引擎 6种缓动函数、4种补间类型、链式配置、循环支持、animation_manager、control_base 动画集成；渲染管线修复（元素绘制顺序）、Space键检测修复；6项引导式测试 |
 | 2026-06-25 | **日志并发写入修复** — 消除高并发场景日志行粘连（单次 write 写入）、持久文件句柄（per-type ofstream）、二进制模式、归档操作加锁、控制台单次写入 |
 | 2026-06-25 | **Network 字节序修复与全量测试** — ipv4_address::to_uint32() 字节序修复（octet 位移方向）、MYLIB_STATIC 定义添加；新增 test_network_full.cpp（全量功能测试）、test_http_functional.cpp（HTTP 客户端/服务器测试） |
-| 2026-06-24 | **Network HTTP API 子模块** — HTTP 核心层（http_types/url_parser/http_request/http_response/http_parser/multipart/redirect_handler/auth_handler）、HTTP API 层（http_client/http_server）、统一入口 http_api.hpp、单元测试 test_http_api.cpp |
+| 2026-06-24 | **Message {} 格式化引擎 + Network HTTP API 子模块** — message 分层重构（core→fmt→api）、{} 模板替换、print/input 增强（printf 风格/{} 占位符/input_scanf 类型限定）；HTTP 核心层 + API 层、统一入口 http_api.hpp |
 | 2026-06-23 | **Window UI 窗口自适应拉伸布局引擎** — stretch_mode 5 种模式（manual/fill/fill_h/fill_v/anchor）、control_base::on_parent_resize、container::layout_children 递归传播、scene::on_resize 触发布局、window_context resize 事件拦截、split_panel 比例模式、11 项 A10 测试 91/91 通过 |
 | 2026-06-23 | **RHI Step 10：字形图集 + 公有头 GL 泄漏修复** — glyph_atlas.h shelf packing 算法、ui_glyph 图集支持、rhi_ui_font_impl 集成图集、公有头移除 GL/GLEW 依赖、GL 实现提取到编译单元 |
 | 2026-06-17 | **Window UI Sidebar 侧边栏控件 + Panel 扩展** — sidebar 多级嵌套导航、双边缘拖拽、搜索过滤、键盘导航、折叠图标模式；Panel 新增子控件管理 + 折叠功能；sidebar_style 主题集成 |
@@ -769,7 +771,9 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | GPU 反向传播完整实现 | ✅ 完成 | 7 种 backward 着色器、dispatch 调用、CPU/GPU 基准测试、编译修复 |
 | GPU 后端链接修复 | ✅ 完成 | AI_GPU_ENABLED 宏、RHI OpenGL 链接、BOM 修复 |
 | RHI 描述符集修复 | ✅ 完成 | gpu_dispatch.h create_and_bind_descriptor_set，GPU dispatch 不再回退 CPU |
+| RHI WebUI 后端重写 | ✅ 完成 | 分层架构(core/protocol/bridge/resources)、网络模块集成、WebGL 2.0命令翻译、可视化测试 |
 | Message Node 第三方库剥离 | ✅ 完成 | httplib 替换为自实现网络库、组播发现、跨进程通信、14 项测试通过 |
+| my-cloud 私有云系统 | ✅ 完成 | 分离架构(客户端+服务器)、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
 
 ## 许可证
 

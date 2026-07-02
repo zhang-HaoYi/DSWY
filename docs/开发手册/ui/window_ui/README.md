@@ -1,6 +1,6 @@
 # Window UI 模块开发手册
 
-> **版本**: v4.2.0 | **最后更新**: 2026-06-23 | **状态**: 生产就绪
+> **版本**: v4.4.0 | **最后更新**: 2026-07-02 | **状态**: 生产就绪
 
 ## 概述
 
@@ -17,6 +17,7 @@ Window UI 是一个**无外部GUI框架依赖**的纯C++窗口化UI系统，支�
 - 事件转换器抽象（`event_converter`），解耦平台事件
 - Mock渲染器（`mock_renderer`），支持无窗口控件单元测试
 - P3-4 TAB焦点导航 + P3-5 子控件遍历接口
+- **动画引擎**：easing缓动函数、tween补间对象、animation_manager，按需创建零开销
 
 **典型用途**: IDE、游戏编辑器、数据可视化面板、工具应用等。
 
@@ -35,10 +36,19 @@ include/UI/Window/
 │   ├── font_manager.h           # 字体管理器: 单例
 │   ├── text_metrics.h           # 字符度量抽象层: 消除硬编码宽度
 │   ├── event_converter.h        # 事件转换器接口: 解耦平台事件
+│   ├── animation.h              # 动画引擎: easing + tween + animation_manager
 │   └── mock_renderer.h          # Mock渲染器: 无窗口单元测试
 │
-├── control/                     # 控件层 (6个头文件)
-│   ├── base.h                   # 控件基类: control_base
+├── control/                     # 控件层 (核心重构 v3.0)
+│   ├── base.h                   # 控件基类: control_base (Mixin 组合模式)
+│   ├── mixin/                   # 职责拆分 Mixin (6个独立模块)
+│   │   ├── property_mixin.h     # 基础属性: text/name/bounds/visible/enabled/state
+│   │   ├── style_mixin.h        # 样式管理: color/border
+│   │   ├── layout_mixin.h       # 布局响应: stretch_mode/anchor/on_parent_resize
+│   │   ├── event_handler.h      # 事件处理: mouse/key/hit_test
+│   │   ├── hierarchy_mixin.h    # 层级结构: children
+│   │   ├── animation_mixin.h    # 动画系统: animation_manager (按需创建)
+│   │   └── mixin_entry.h        # Mixin 统一入口
 │   ├── model.h                  # 控件模型: factory_registry, model代理
 │   ├── text_input.h             # 文本输入控件
 │   ├── clipboard.h              # 剪贴板操作
@@ -87,7 +97,7 @@ include/UI/Window/
 └── window_id.h                  # 窗口ID定义
 ```
 
-**文件总计**: 62个头文件 | **控件类数**: 21个 | **control_type枚举**: 26个
+**文件总计**: 70个头文件 (+7 mixin) | **控件类数**: 21个 | **control_type枚举**: 26个
 
 ## 构建配置
 
@@ -174,6 +184,8 @@ while (running) {
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
+| **v4.4.0** | 2026-07-02 | **control_base 职责拆分**: Mixin 组合模式重构, 6个独立职责模块(property/style/layout/event/hierarchy/animation), 单一职责原则, 向后兼容, 编译测试通过 |
+| **v4.3.0** | 2026-06-27 | **动画引擎**: easing缓动函数(6种), tween补间(float/color/point/rect), animation_manager, control_base可选集成, 6项引导式测试 |
 | **v4.2.0** | 2026-06-23 | **窗口自适应拉伸布局引擎**: stretch_mode枚举(maunual/fill/fill_h/fill_v/anchor), control_base::on_parent_resize虚方法, container::layout_children递归传播, scene::on_resize触发布局, window_context resize事件拦截, panel子控件布局通知, split_panel比例模式(比例保持+向后兼容), 11项A10测试 |
 | **v4.1.0** | 2026-06-18 | **文档全量同步**: 控件API文档匹配实际代码, 主题调色板更新为MD3体系, 修正控件映射表(radio_button移除, status_bar/i18n_button合并说明), text_editor API全量重写, 全篇交叉引用一致性修复 |
 | **v4.0** | 2026-06-17 | **架构升级**: text_metrics字符度量抽象层, event_converter事件转换器, mock_renderer无窗口测试, P3-4焦点导航, P3-5子控件遍历, P3-1 text_editor 6项功能, sidebar侧边栏控件, panel折叠+子控件管理 |

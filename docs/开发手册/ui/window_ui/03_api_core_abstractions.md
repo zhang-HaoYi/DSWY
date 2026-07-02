@@ -340,24 +340,35 @@ public:
 
 ### 概述
 
-字符度量抽象层，消除 12 处硬编码字符宽度。零分配、降级安全、CJK 感知。
+字符度量抽象层，消除 12 处硬编码字符宽度。零分配、降级安全、CJK 感知。v4.0 新增文本布局工具（自动换行、文本对齐）。
 
 ```cpp
-struct text_metrics {
-    // 估计单字符宽度（非 CJK）
-    static float char_width(float font_size);
-    // 估计 UTF-8 字符宽度（含 CJK 判断）
-    static float char_width_utf8(const char* utf8, float font_size);
-    // 计算文本宽度
-    static float text_width(const std::string& text, float font_size);
-    // 行高
-    static float line_height(float font_size);
-    // 判断是否 CJK 字符
+class text_metrics {
+public:
+    // === 单字符度量 ===
+    static int char_width(ui_font* font, char ch, int font_size = 16);
+    static int char_width_utf8(ui_font* font, const char* utf8_char, int font_size = 16);
+
+    // === 文本度量 ===
+    static int text_width(ui_font* font, const std::string& text, int font_size = 16);
+    static int line_height(ui_font* font);
+
+    // === 字符分类 ===
     static bool is_cjk(uint32_t codepoint);
-    // UTF-8 解码
-    static uint32_t decode_utf8(const char*& ptr);
-    // UTF-8 字符字节数
-    static int utf8_char_len(uint8_t first_byte);
+    static bool is_cjk_utf8(const char* utf8_char);
+    static uint32_t decode_utf8(const char* s);
+    static int utf8_char_len(const char* s);
+
+    // === 文本布局（v4.0 新增）===
+    // 自动换行：CJK 感知像素级断行，支持显式 \n 换行
+    static std::vector<std::string> wrap_text(
+        ui_font* font, const std::string& text, int max_width, int font_size = 16);
+
+    // 文本对齐：返回行文本在容器中的起始 x 坐标
+    // align: 0=左对齐, 1=居中, 2=右对齐
+    static int align_x(
+        ui_font* font, const std::string& line, int container_width,
+        int font_size = 16, int align = 0);
 };
 ```
 
@@ -365,7 +376,16 @@ struct text_metrics {
 
 - 无法获取字体度量时，使用 `font_size * 3/5` 作为 fallback 字符宽度
 - `is_cjk()` 使用 Unicode 区间判断（CJK 统一表意文字 + Fullwidth + 假名）
-- 中文字符宽度 = 2 × 英文字符宽度（`char_width * 2`）
+- font 为 nullptr 时所有度量方法返回合理默认值
+
+### 自动换行算法
+
+`wrap_text()` 执行像素级换行：
+- 按字符遍历（UTF-8 解码），累计像素宽度
+- 超过 `max_width` 时在最近可断点处换行
+- 可断点：空格后、CJK 字符后
+- 无合适断点时强制在当前字符处断行
+- 支持显式 `\n` 换行符
 
 ## 8. event_converter（事件转换器抽象，v4.0 新增）
 

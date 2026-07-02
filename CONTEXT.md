@@ -26,6 +26,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | Message Node 第三方库剥离 | ✅ | httplib替换为自实现网络库、组播发现、跨进程通信、14项测试通过 |
 | RHI WebUI 后端重写 | ✅ | 分层架构(core/protocol/bridge/resources)、网络模块集成、WebGL 2.0命令翻译、可视化测试 |
 | my-cloud 私有云系统 | ✅ | 分离架构(客户端+服务器)、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
+| Window UI control_base 职责拆分 | ✅ | Mixin 组合模式重构、6个独立职责模块、单一职责原则、向后兼容、编译测试通过 |
 
 ## 进行中
 
@@ -34,11 +35,9 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 ## 待完成
 
 ### 中优先
-- text_editor 查找替换（最高优先功能）
-- 控件 `model/control_base` 职责分裂重构（建议单独 PR）
 - 终端 UI 控件扩展（spinner、列表/树形视图）
 - Dock 停靠系统（Sidebar 阶段 4）
-- Message 模块 input 函数优化（{} 格式化支持、性能提升、scanf 风格类型限定输入）
+- Message 模块 input 函数性能优化（{} 格式化、scanf 类型限定输入已支持）
 
 ### 长期
 - popup 多实例支持 / split_panel 完善
@@ -59,17 +58,17 @@ Window UI: 窗口适配器 → 核心抽象 → 控件体系 → 主题系统 �
 
 | 模块 | 文件 |
 |------|------|
-| AI客户端 | `include/AI/client/llm_client.h`, `src/AI/client/llm_http_client.cpp` |
-| GPU兼容层 | `include/AI/network/Compatible/gpu_dispatch.h`, `compatible_gpu_backend.h` |
+| AI客户端 | `include/AI/client/client.h`, `include/AI/client/llm_http_client.h`, `src/AI/client/llm_http_client.cpp` |
+| GPU兼容层 | `include/AI/network/Compatible/gpu_dispatch.h`, `include/AI/network/Compatible/compatible_gpu_backend.h` |
 | GPU backward | `include/AI/network/gpu/compute_shaders.h` (backward着色器) |
-| RHI | `include/rhi/compute_shader.h`, `glyph_atlas.h`, `include/UI/Window/core/text_metrics.h` |
-| RHI WebUI | `include/rhi/webui/core/webui_context.h`, `webui_device.h`, `bridge/command_bridge.h`, `protocol/http_server.h` |
-| 音频 | `include/audio/audio_factory.h`, `sdl2/sdl2_audio.h` |
-| Window UI | `include/UI/Window/core/animation.h`, `control/base.h`, `scene.h`, `control/model/console_output.h`, `control/model/tree_view.h` |
+| RHI | `include/rhi/compute_shader.h`, `include/UI/Window/backend/glyph_atlas.h`, `include/UI/Window/core/text_metrics.h` |
+| RHI WebUI | `include/rhi/webui/core/webui_context.h`, `include/rhi/webui/core/webui_device.h`, `include/rhi/webui/bridge/command_bridge.h`, `include/rhi/webui/protocol/http_server.h` |
+| 音频 | `include/audio/audio_factory.h`, `include/audio/sdl2/sdl2_audio.h` |
+| Window UI | `include/UI/Window/core/animation.h`, `control/base.h` (Mixin组合), `control/mixin/*.h` (6个职责模块), `scene.h`, `control/model/console_output.h`, `control/model/tree_view.h` |
 | 终端UI | `include/UI/Terminal/terminal_ui.h`, `canvas.h`, `control/text_input.h` |
 | CV哈希 | `include/CV_frame/image_hash/image_hash.h`, `hash_database.h` |
 | Message Node | `include/message/node/http_transport.h`, `src/message/node/http_transport.cpp`, `include/network/core/multicast_discovery.hpp` |
-| 测试 | `examples/test_theme.cpp`, `test_controls.cpp`, `test_image_hash.cpp`, `test_window_ui.cpp`, `test_gpu_backward.cpp`, `test_rhi_web.cpp` |
+| 测试 | `examples/test_image_hash.cpp`, `test_window_ui.cpp`, `test_gpu_backward.cpp`, `test_rhi_web.cpp` |
 
 ## 开发环境
 

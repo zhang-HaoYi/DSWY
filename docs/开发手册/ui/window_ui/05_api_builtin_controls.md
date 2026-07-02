@@ -1,6 +1,6 @@
 # Window UI 模块：内置控件 API 参考
 
-本文档详细记录 Window UI 所有内置控件的 API，包括 `text_editor`, `panel`, `sidebar`, `text_display`, `text_input`, `context_menu`, `dropdown`, `progress_bar`, `scroll_list` 等。
+本文档详细记录 Window UI 所有内置控件的 API，包括 `text_editor`, `panel`, `sidebar`, `tree_view`, `text_display`, `text_input`, `context_menu`, `dropdown`, `progress_bar`, `scroll_list`, `console_output` 等。
 
 ## 1. 控件概览
 
@@ -29,9 +29,11 @@
 | i18n_button ¹ | `model/i18n_label.h` | ~120 | ✅ | - | - | 国际化按钮（与i18n_label同文件） |
 | markdown_renderer | `model/markdown_renderer.h` | ~550 | - | - | - | Markdown 渲染控件 |
 | code_renderer | `model/code_renderer.h` | ~350 | - | - | - | 代码语法高亮控件 |
+| **console_output** | `model/console_output.h` | ~510 | ✅ | - | - | **控制台输出（环形缓冲+ANSI色+搜索高亮）** |
+| **tree_view** | `model/tree_view.h` | ~870 | ✅ | - | - | **树形视图（多级节点+展开折叠+键盘导航+搜索过滤）** |
 
 > ¹ 标记的控件与上一行同文件：`status_bar` 定义于 `toolbar.h`，`i18n_button` 定义于 `i18n_label.h`。
-> 物理文件总数 20 个，控件类总数 23 个。
+> 物理文件总数 22 个，控件类总数 25 个。
 
 ## 2. text_editor（文本编辑器）
 
@@ -697,4 +699,270 @@ public:
 
 ---
 
-**下一节**：[主题、窗口适配器、后端实现文档](06_api_theme_adapter_backend.md)。
+## 14. console_output（控制台输出）
+
+**文件**：`model/console_output.h`（~510 行 header-only）
+
+```cpp
+// 日志级别
+enum class log_level { debug, info, warning, error, fatal };
+
+// 日志行数据
+struct log_line {
+    std::string text;
+    log_level level;
+    float timestamp;
+    float alpha;         // 淡入动画 0→1
+    float slide_offset;  // 滑入偏移 20→0
+};
+
+// ANSI 16色解析（SGR 30-37/90-97 前景色）
+// 搜索匹配结构
+struct search_match { int line, start, length; };
+
+// 控制台主题
+struct console_theme {
+    color bg, text, error_text, warn_text, info_text, debug_text, fatal_text;
+    color line_number, scrollbar, scrollbar_bg, search_hl, gutter_bg, border;
+    int font_size, line_height, gutter_width, scrollbar_width;
+    void sync_from_theme();
+};
+
+class console_output : public control_base {
+public:
+    static constexpr control_type get_static_type();
+    static control_base* create();
+    control_type get_type() const override;
+
+    // 焦点
+    bool is_focusable() const override;   // true
+    bool is_focused() const override;
+    void set_focused(bool f) override;
+
+    // 文本接口（兼容 scene::add_control）
+    void set_text(const std::string& text) override;
+
+    // ===== 日志操作 =====
+    void append(const std::string& text, log_level level = log_level::info);
+    void append_line(const std::string& line, log_level level = log_level::info);
+    void clear();
+
+    // ===== 配置 =====
+    void set_max_lines(int n);           // 默认 10000（环形缓冲）
+    int get_max_lines() const;
+    void set_auto_scroll(bool v);        // 默认 true
+    bool is_auto_scroll() const;
+    void set_show_timestamp(bool v);
+    bool is_show_timestamp() const;
+    void set_show_line_numbers(bool v);  // 默认 true
+    bool is_show_line_numbers() const;
+    void set_log_level_filter(log_level level);  // 默认 debug（显示全部）
+    log_level get_log_level_filter() const;
+
+    // ===== 搜索 =====
+    void search(const std::string& query);
+    void set_search_query(const std::string& query);
+
+    // ===== 主题 =====
+    void set_theme(const console_theme& theme);
+    const console_theme& get_theme() const;
+
+    // ===== 动画更新 =====
+    void update(float delta_time) override;  // 驱动淡入/滑入/滚动条淡出
+
+    // ===== 渲染 =====
+    void render(ui_renderer* renderer) override;
+
+    // ===== 事件处理 =====
+    bool handle_event(ui_event& e) override;  // 滚轮滚动 + 滚动条交互
+
+    // ===== 查询 =====
+    size_t get_line_count() const;
+    const std::deque<log_line>& get_lines() const;
+};
+```
+
+### 特性说明
+
+| 特性 | 实现 |
+|------|------|
+| 环形缓冲区 | `std::deque<log_line>`，超出 `max_lines_` 自动 `pop_front()` 淘汰旧行 |
+| ANSI 16色 | SGR 30-37（标准色）、90-97（亮色）、0/1/22（属性），仅前景色 |
+| 新行淡入 | `alpha` 从 0→1，速率 8.0f/s（~0.125s 完成） |
+| 新行滑入 | `slide_offset` 从 20px→0，速率 200px/s |
+| 自动滚动 | `pending_scroll_` 标记延迟到渲染时计算 `scroll_offset_` |
+| 精确搜索高亮 | 逐字符匹配 `search_results_`，亮橙色背景 `0xFF8C00` |
+| 滚动条淡出 | 2s 无操作后 `scrollbar_alpha_` 从 1.0→0.0，速率 2.0f/s |
+| 日志级别过滤 | `filter_level_` 过滤低于指定级别的行 |
+
+### 使用示例
+
+```cpp
+auto* console = scene.add_control<control::console_output>("");
+console->set_bounds(rect(60, 370, 680, 200));
+console->set_search_query("error");
+
+// 追加不同级别日志（支持 ANSI 转义）
+console->append("[INFO] 服务启动", log_level::info);
+console->append("[ERROR] 连接失败", log_level::error);
+console->append("\x1b[32mANSI 绿色文本\x1b[0m", log_level::info);
+```
+
+---
+
+## 15. tree_view（树形视图）
+
+### 基本 API
+
+```cpp
+class tree_view : public control_base {
+public:
+    // 工厂注册
+    static constexpr control_type get_static_type();
+    static control_base* create();
+    control_type get_type() const override;
+
+    // 节点管理
+    void add_node(const tree_node& node);
+    void add_nodes(const std::vector<tree_node>& nodes);
+    void remove_node(int node_id);
+    void clear_nodes();
+    tree_node* find_node(int node_id);
+    size_t node_count() const;
+
+    // 展开/折叠
+    void expand_node(int node_id);
+    void collapse_node(int node_id);
+    void toggle_node(int node_id);
+    void expand_all();
+    void collapse_all();
+
+    // 选择管理
+    void select_node(int node_id);
+    void toggle_select(int node_id);
+    int get_selected_id() const;
+    void set_multi_select(bool multi);
+
+    // 搜索过滤
+    void set_show_search(bool show);
+    void set_search_placeholder(const std::string& text);
+    void set_on_search_changed(std::function<void(const std::string&)> cb);
+
+    // 外观配置
+    void set_item_height(int h);
+    void set_indent_size(int px);
+    void set_show_icons(bool show);
+    void set_show_lines(bool show);
+
+    // 回调
+    void set_on_node_select(std::function<void(int)> cb);
+    void set_on_node_toggle(std::function<void(int, bool)> cb);
+
+    // 焦点
+    bool is_focusable() const override;
+    void set_focused(bool focused) override;
+    bool is_focused() const override;
+};
+```
+
+### 节点数据结构
+
+```cpp
+struct tree_node {
+    std::string text;       // 显示文本
+    std::string icon;       // 图标文本（如 "[D]" 文件夹、"[f]" 文件）
+    int id = -1;            // 唯一标识
+    int parent_id = -1;     // 父节点 ID（-1 = 根节点）
+    bool enabled = true;
+    bool expanded = false;  // 展开/折叠状态
+    bool selected = false;  // 选中状态
+    void* user_data = nullptr;
+    int depth = 0;          // 层级深度（运行时计算）
+    int sort_order = 0;     // 排序序号
+};
+```
+
+### 特性说明
+
+| 特性 | 实现 |
+|------|------|
+| 多级嵌套 | 通过 `parent_id` 构建层级，自动计算 `depth` |
+| 展开/折叠 | 点击箭头或键盘 Left/Right 切换 |
+| 单选/多选 | `multi_select_` 控制模式 |
+| 图标 | `show_icons_` 启用，显示 `[D]`/`[f]` 等文本图标 |
+| 树形连接线 | `show_lines_` 启用，绘制竖线+横线 |
+| 键盘导航 | Up/Down 移动，Left/Right 折叠/展开，Space 切换展开 |
+| 搜索过滤 | `show_search_` 启用，子串匹配过滤节点 |
+| 虚拟滚动 | 仅渲染可见区域节点 |
+
+### 使用示例
+
+```cpp
+auto* tree = scene.add_control<control::tree_view>("");
+tree->set_bounds(rect(60, 100, 300, 400));
+tree->set_show_icons(true);
+tree->set_show_lines(true);
+
+// 添加节点
+tree->add_node({"项目根目录", "[D]", 1, -1, true, true, false, nullptr, 0, 0});
+tree->add_node({"src", "[D]", 2, 1, true, false, false, nullptr, 1, 0});
+tree->add_node({"main.cpp", "[f]", 3, 2, true, false, false, nullptr, 2, 0});
+
+// 展开根节点
+tree->expand_node(1);
+
+// 设置回调
+tree->set_on_node_select([](int id) {
+    std::cout << "选中节点: " << id << std::endl;
+});
+```
+
+### 键盘快捷键
+
+| 按键 | 功能 |
+|------|------|
+| Up/Down | 上/下移动选中 |
+| Left | 折叠当前节点 / 移动到父节点 |
+| Right | 展开当前节点 / 移动到第一个子节点 |
+| Home/End | 跳转到首/末节点 |
+| Space | 切换展开/折叠 |
+| Enter | 触发选中回调 |
+
+---
+
+## 26. 动画集成指南
+
+所有控件均可通过 `animations()` 方法使用动画引擎，无需额外头文件（已集成在 `control_base` 中）。
+
+### 基本模式
+
+```cpp
+class my_control : public control::control_base {
+    color bg_color_ = color::from_hex(0x333333);
+
+    void on_mouse_enter() override {
+        animations().animate(bg_color_, color::from_hex(0x555555), 0.15f,
+            animation::easing::ease_out);
+    }
+
+    void on_mouse_leave() override {
+        animations().animate(bg_color_, color::from_hex(0x333333), 0.15f,
+            animation::easing::ease_out);
+    }
+
+    void render(ui_renderer* r) override {
+        r->draw_rounded_rect(bounds_, 4, bg_color_);
+    }
+};
+```
+
+### 注意事项
+
+- `animations()` 首次调用自动创建 `animation_manager`，后续调用复用
+- 动画在 `update(delta_time)` 中自动驱动，无需手动调用
+- 不使用动画的控件不持有 `animation_manager`，零开销
+- 详见 [动画引擎 API 文档](06_animation_engine.md)
+
+---
+
+**下一节**：[动画引擎 API 文档](06_animation_engine.md) | [主题、窗口适配器、后端实现文档](06_api_theme_adapter_backend.md)。

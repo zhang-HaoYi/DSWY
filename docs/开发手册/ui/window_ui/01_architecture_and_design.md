@@ -29,7 +29,8 @@ graph TB
 
     subgraph "Layer 3: Scene + Controls + Theme"
         SC[scene<br/>控件容器 + 焦点导航]
-        CB[control_base<br/>控件基类 + 子控件遍历]
+        CB[control_base<br/>控件基类 (Mixin 组合模式)]
+        MIX[mixin模块<br/>property/style/layout<br/>event/hierarchy/animation]
         SID[sidebar<br/>侧边栏控件]
         TM[theme_manager<br/>主题管理]
         WT[window_theme<br/>窗口主题]
@@ -59,6 +60,7 @@ graph TB
     WM --> WC
     WC --> SC
     SC --> CB
+    CB --> MIX
     SC --> SID
     TM --> WT
     WC --> A
@@ -87,7 +89,8 @@ graph TB
 | | `window_id` | 窗口唯一标识（基于 `uid::UID`） |
 | | `event_converter` | **平台事件→ui_event 转换器接口**（P3-2，解耦核心层与 SDL） |
 | **Layer 3** | `scene` | 控件容器、生命周期钩子（enter/exit/pause/resume）、TAB 焦点导航 |
-| | `control_base` | 所有控件的抽象基类（位置、大小、事件处理、渲染、子控件遍历、焦点管理） |
+| | `control_base` | **控件基类（Mixin 组合模式 v3.0）**: 6个职责模块(property/style/layout/event/hierarchy/animation)，单一职责，灵活组合，向后兼容 |
+| | `mixin` | **职责拆分模块**: property_mixin(基础属性)、style_mixin(样式)、layout_mixin(布局)、event_handler(事件)、hierarchy_mixin(层级)、animation_mixin(动画，按需创建) |
 | | `sidebar` | 现代化侧边栏（多级嵌套导航、Tab 栏、搜索、双边缘拖拽、折叠图标） |
 | | `theme_manager` | 控件调色板（20+颜色令牌）、主题注册、`toggle_light_dark`、`init` 保护 |
 | | `window_theme` | 窗口外壳外观（边框、阴影、标题栏） |
@@ -101,9 +104,59 @@ graph TB
 | | `ui_event` | **类型安全事件系统**（`std::variant<monostate, ui_mouse_data, ui_key_data, ui_text_input_data, ui_window_data>`） |
 | | `ui_backend_registry` | 后端工厂注册表，`register_all_backends()` + `create_context()` |
 
-## 3. 核心设计模式（16 种）
+## 3. control_base 的 Mixin 组合模式（v3.0 重构）
 
-### 3.1 依赖倒置（Dependency Inversion）
+**设计原则**: 单一职责原则（SRP） + 按需组合 + 向后兼容
+
+**重构动机**: 原 `control_base` 承担过多职责（属性/样式/布局/事件/动画/层级），代码耦合度高，难以维护。
+
+**解决方案**: 采用 **Mixin 组合模式**，将职责拆分为 6 个独立模块：
+
+```cpp
+class control_base
+    : public mixin::property_mixin<control_base>,      // 基础属性
+      public mixin::style_mixin<control_base>,         // 样式管理
+      public mixin::layout_mixin<control_base>,        // 布局响应
+      public mixin::event_handler<control_base>,       // 事件处理
+      public mixin::hierarchy_mixin<control_base>,     // 层级结构
+      public mixin::animation_mixin<control_base> {    // 动画系统
+```
+
+**职责拆分清单**:
+
+| Mixin 模块 | 职责域 | 核心成员/方法 |
+|-----------|--------|--------------|
+| `property_mixin` | 基础属性 | `text_`, `name_`, `bounds_`, `visible_`, `enabled_`, `state_` |
+| `style_mixin` | 样式管理 | `background_color_`, `text_color_`, `border_color_`, `border_width_` |
+| `layout_mixin` | 布局响应 | `stretch_mode_`, `anchor_x_`, `anchor_y_`, `on_parent_resize()` |
+| `event_handler` | 事件处理 | `on_mouse_down/up/move()`, `on_key_down/up()`, `hit_test()` |
+| `hierarchy_mixin` | 层级结构 | `children()`, `for_each_child()`, `find_child()` |
+| `animation_mixin` | 动画系统 | `anim_manager_`（按需创建，无动画控件零开销） |
+
+**优势**:
+1. **单一职责**: 每个 Mixin 只负责一个职责域，代码边界清晰
+2. **灵活组合**: 控件可按需组合 Mixin（例如 `image` 不继承 `text` 属性）
+3. **向后兼容**: 保持原有 API 不变，所有现有控件无需修改
+4. **性能优化**: `animation_mixin` 按需创建，无动画控件零内存开销
+5. **易于维护**: 职责独立，修改一个模块不影响其他模块
+
+**文件结构**:
+```
+include/UI/Window/control/
+  ├─ base.h（核心基类：组合 6 个 Mixin）
+  └─ mixin/
+      ├─ property_mixin.h
+      ├─ style_mixin.h
+      ├─ layout_mixin.h
+      ├─ event_handler.h
+      ├─ hierarchy_mixin.h
+      ├─ animation_mixin.h
+      └─ mixin_entry.h
+```
+
+## 4. 核心设计模式（16 种）
+
+### 4.1 依赖倒置（Dependency Inversion）
 - **应用**：所有核心接口（`ui_renderer`, `ui_context`, `ui_device`）均为纯虚类。
 - **优势**：高层模块（控件、场景）不依赖低层模块（SDL2/RHI），均依赖抽象。
 - **示例**：`control_base::render(ui_renderer*)` 接受任何渲染器实现。

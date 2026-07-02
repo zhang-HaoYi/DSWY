@@ -2,8 +2,40 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.5.9
-**更新日期**: 2026-07-01
+**最新版本**: 1.6.0
+**更新日期**: 2026-07-02
+
+---
+
+## [2026-07-02] - Window UI control_base 职责拆分重构
+
+### 重构
+- **control_base Mixin 组合模式重构** — 采用单一职责原则，将原有 control_base 的 9 大职责拆分为 6 个独立 Mixin 模块
+- **向后兼容** — 所有现有控件无需修改，保持原有 API 不变
+- **性能优化** — animation_mixin 按需创建，无动画控件零内存开销
+
+### 新增（Mixin 模块）
+- **property_mixin.h** — 基础属性管理（text/name/bounds/visible/enabled/state）
+- **style_mixin.h** — 样式管理（background_color/text_color/border_color/border_width）
+- **layout_mixin.h** — 布局响应（stretch_mode/anchor/on_parent_resize）
+- **event_handler.h** — 事件处理（on_mouse_down/up/move, on_key_down/up, hit_test）
+- **hierarchy_mixin.h** — 层级结构（children, for_each_child, find_child）
+- **animation_mixin.h** — 动画系统（animation_manager 按需创建）
+- **mixin_entry.h** — Mixin 统一入口
+
+### 测试
+- **test_window_ui** — 编译通过，验证向后兼容性
+
+### 文件
+- `include/UI/Window/control/base.h` — 核心基类（Mixin 组合）
+- `include/UI/Window/control/mixin/` — 6 个独立职责模块
+- `docs/开发手册/ui/window_ui/README.md` — v4.4.0 版本历史
+- `docs/开发手册/ui/window_ui/01_architecture_and_design.md` — 架构图和 Mixin 说明
+
+### 架构优势
+- **单一职责** — 每个 Mixin 只负责一个职责域，代码边界清晰
+- **灵活组合** — 控件可按需组合 Mixin（例如 image 不继承 text 属性）
+- **易于维护** — 职责独立，修改一个模块不影响其他模块
 
 ---
 
@@ -83,19 +115,6 @@
 
 ---
 
-## [2026-06-30] - RHI 描述符集修复：GPU dispatch 不再回退 CPU
-
-### 修复
-- **gpu_dispatch.h 描述符集缺失** — `execute_compute_shader()` 接收 `bindings` 参数但从未调用 `create_and_bind_descriptor_set()`，导致 `descriptor_set_` 为 null，`bind_buffer()` 静默失败，所有兼容层 GPU 操作（conv2d/maxpool/avgpool/activation/concat/dfl 前向和反向传播）回退到 CPU
-
-### 根因
-`gpu_dispatch.h` 中的 `execute_compute_shader()` 遗漏了 `dispatcher_->create_and_bind_descriptor_set(bindings)` 调用。对比正确实现 `gpu_backend.cpp`，每处 dispatch 都包含此步骤。
-
-### 影响
-修复后兼容层所有 GPU 操作可正确绑定缓冲区到着色器，不再回退 CPU。
-
----
-
 ## [2026-07-01] - Message Node 第三方库剥离
 
 ### 变更
@@ -108,6 +127,19 @@
 
 ### 影响
 - 消息节点子系统不再依赖第三方 HTTP 库，减少外部依赖
+
+---
+
+## [2026-06-30] - RHI 描述符集修复：GPU dispatch 不再回退 CPU
+
+### 修复
+- **gpu_dispatch.h 描述符集缺失** — `execute_compute_shader()` 接收 `bindings` 参数但从未调用 `create_and_bind_descriptor_set()`，导致 `descriptor_set_` 为 null，`bind_buffer()` 静默失败，所有兼容层 GPU 操作（conv2d/maxpool/avgpool/activation/concat/dfl 前向和反向传播）回退到 CPU
+
+### 根因
+`gpu_dispatch.h` 中的 `execute_compute_shader()` 遗漏了 `dispatcher_->create_and_bind_descriptor_set(bindings)` 调用。对比正确实现 `gpu_backend.cpp`，每处 dispatch 都包含此步骤。
+
+### 影响
+修复后兼容层所有 GPU 操作可正确绑定缓冲区到着色器，不再回退 CPU。
 
 ---
 
@@ -295,9 +327,20 @@
 - `test_http_functional.cpp`: HTTP 客户端/服务器功能测试（GET/POST、路由匹配、
   大请求体传输）
 
-## [2026-06-24] - Network HTTP API 子模块
+## [2026-06-24] - Message {} 格式化引擎 + Network HTTP API 子模块
 
 ### 新增
+
+#### message 模块
+- **格式化引擎** (`fmt/message_fmt.h`): `{PLACEHOLDER_NAME}` 模板替换、嵌套替换支持、missing_key 静默跳过
+- **分层架构重构**: 模块拆分为 `core/` → `fmt/` → `api/` 三层，`message.h` 作为统一入口
+- **print/input 增强**:
+  - `print` 支持 printf 风格格式化输出（`fmt_str, args...`）
+  - `input` 支持 `{}` 占位符格式化（`input("name: {}", "Alice")`）
+  - `input_scanf` 类型限定输入（int/float/string 自动转换）
+- **单元测试**: `test_message_fmt.cpp` 覆盖格式化引擎核心功能
+
+#### Network HTTP
 - **HTTP 核心层** (`network/core/`):
   - `http_types.hpp`: HTTP 方法（GET/POST/PUT/DELETE/HEAD/OPTIONS/PATCH）、状态码、MIME 类型
   - `url_parser.hpp`: URL 解析、编码/解码、查询参数构建
@@ -709,25 +752,4 @@ GPU后端 (DX12/OpenGL)
 
 ---
 
-## 项目里程碑
-
-### Phase 1 - 基础架构 (已完成 ✅)
-- RHI 模块设计与实现
-- AI network 模块基础功能
-- GPU 后端支持
-
-### Phase 2 - 功能完善 (已完成 ✅)
-- YOLOv8 兼容层
-- 训练与推理管线
-- 数据集加载
-
-### Phase 3 - 性能优化 (进行中 ⏳)
-- RHI 调度器集成 ✅
-- GPU 加速实现 ✅
-- 性能测试与优化 (待完成)
-
-### Phase 4 - 生产就绪 (规划中 🔜)
-- 完整测试覆盖
-- 性能基准测试
-- 文档完善
-- 示例程序优化
+> **当前里程碑状态**：详见 [README.md 项目里程碑](./README.md#项目里程碑)

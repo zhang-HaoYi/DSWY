@@ -407,4 +407,112 @@ ctx->set_borderless(true);
 
 ---
 
+## 10. my-cloud 重构经验总结
+
+### 10.1 自定义控件工厂注册
+
+在 `scene.add_control<T>()` 之前，如果 `T` 不是内置控件类型，需要手动注册工厂：
+
+```cpp
+auto& reg = control::factory_registry::instance();
+reg.register_factory(FileListWidget::get_static_type(),
+                     new control::factory_impl<FileListWidget>());
+```
+
+注册必须在第一次 `add_control` 调用之前完成（因为 `register_builtin_controls()` 有静态守卫，只执行一次）。
+
+### 10.2 自定义控件与场景委托渲染的局限性
+
+**问题**：自定义控件（如 FileListWidget）继承自 `control_base`，通过 `scene.add_control<T>()` 添加后，在事件派发或首次渲染时崩溃（access violation 0xC0000005），即使 `render()` 函数体为空也崩溃。
+
+**根因**：`scene` 通过 `model` 包装层委托渲染和事件，该包装层对 `factory_registry` 注册的自定义控件存在兼容性问题。具体表现：
+- `model::handle_event()` 和 `model::render()` 在包装自定义控件时可能触发访问违例
+- 内置控件（label、button、sidebar 等）不受影响，因为它们通过 `register_builtin_controls()` 注册时有特殊的内部处理
+- 通过 `factory_impl<T>` 注册的自定义控件缺少某些内部元信息，导致 model 层在访问时出错
+
+**库委托渲染的局限性**：库的场景委托渲染适用于**所有内置控件**，但对于通过工厂注册的自定义控件，以下功能可能受限：
+- 自动事件派发（`scene::dispatch_to_controls`）
+- 自动渲染（`scene::render` 遍历 controls_）
+- 焦点导航（TAB 键遍历可聚焦控件）
+- 布局传播（`on_parent_resize`）
+
+**解决方案**：遇到此问题时，将自定义控件作为独立对象创建，手动管理渲染和事件：
+- 不通过 `scene.add_control<T>()`，直接 `new T()` 创建
+- 在主循环 `begin_frame()` 和 `end_frame()` 之间手动调用 `render()`
+- 通过 `wm.add_global_event_listener()` 获取事件并手动调用 `handle_event()`
+- 在 `shutdown()` 中手动 `delete`
+
+```cpp
+// 创建（不加入 scene）
+file_list_ = new FileListWidget();
+
+// 渲染
+adapter->begin_frame();
+ctx.get_scene().render(renderer);  // 场景渲染内置控件
+file_list_->render(renderer);      // 手动渲染自定义控件
+adapter->end_frame();
+
+// 事件转发
+wm.add_global_event_listener([&](window_id, const ui_event& e) -> bool {
+    if (file_list_->handle_event(e)) return true;
+    // ...
+});
+```
+
+### 10.3 font_manager::get_default_font() 可能返回 nullptr
+
+`font_manager::instance().get_default_font()` 在 `device_` 未设置时返回 `nullptr`。所有自定义控件的 `render()` 方法在使用 `draw_text` 前必须检查字体指针：
+
+```cpp
+auto* font = font_manager::instance().get_default_font();
+if (!font) return;  // 必须检查
+renderer->draw_text(text, pos, font, color);
+```
+
+内置控件（label、sidebar 等）也有此问题，测试文件 `test_window_ui.cpp` 中通过 `if (font)` 保护。
+ 
+### 10.4 http_client 连接池状态污染
+
+**问题**：`network::api::http_client` 使用连接池复用连接，但服务端可能在两次请求之间关闭空闲连接。客户端复用已关闭的连接时，`get()` 抛出 `"HTTP: Failed to receive response"` 异常，后续所有请求均失败。
+
+**根因**：`http_client` 的连接池在 `keep_alive = true`（默认）时保持连接打开。如果服务端设置了较短的 keep-alive 超时，连接被服务端关闭后，客户端仍认为连接有效，导致请求发送到已关闭的 socket 上。
+
+**解决方案**：每个 API 调用前重建 http_client（断开旧连接池）：
+
+```cpp
+void ApiClient::reset_http_client() {
+    network::api::http_client_config config;
+    config.base_url = server_url_;
+    config.connect_timeout_ms = 10000;
+    config.read_timeout_ms = 30000;
+    config.keep_alive = false;  // 关键：关闭连接池复用
+    http_client_ = std::make_unique<network::api::http_client>(config);
+}
+```
+
+或设置 `config.keep_alive = false` 让每次请求使用独立连接。
+
+### 10.5 主循环渲染模式
+
+推荐使用 `test_window_ui.cpp` 的渲染模式（手动 begin_frame/end_frame + scene.render），而非 `wm.render_all()`：
+
+```cpp
+auto* adapter = ctx.adapter();
+if (adapter && adapter->get_ui_context()) {
+    auto* renderer = adapter->get_ui_context()->get_renderer();
+    if (!renderer) { SDL_Delay(16); continue; }
+    adapter->begin_frame();
+    ctx.get_scene().render(renderer);
+    // 自定义渲染
+    adapter->end_frame();
+    adapter->render_ui();
+} else {
+    wm.render_all();
+}
+```
+
+`wm.render_all()` 适合纯场景渲染，但无法插入自定义绘制（如标题栏、自定义控件）。
+
+---
+
 **下一节**：[反模式与常见陷阱](08_anti_patterns.md)。

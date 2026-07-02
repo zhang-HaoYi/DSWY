@@ -330,4 +330,116 @@ case ui_event_type::mouse_motion: {
 
 ---
 
-**版本历史**：v4.1 新增 18 | v4.1 新增 16-17 | v4.1 更新 Pattern 5(factory API) / Pattern 14(shared_ptr→raw_ptr) | v4.0 新增 14-15 | v3.5 新增 13 | v3.4 新增 4-12 | v3.0 新增 1-3
+## 19. 全局事件监听器阻断 scene 事件管道 ❌
+
+```cpp
+// ❌ 反模式：全局监听器拦截所有事件
+wm.add_global_event_listener([&](window_id, const ui_event& e) -> bool {
+    my_handler(e);  // 处理事件
+    return true;    // 所有事件被消费，scene 收不到任何事件
+});
+
+// ✅ 正确做法：仅拦截需要的事件，其余放行
+wm.add_global_event_listener([&](window_id source, const ui_event& e) -> bool {
+    if (e.type == ui_event_type::key_down) {
+        // 仅拦截特定按键
+        return handle_key(e);
+    }
+    return false;  // 不处理的事件交给 scene
+});
+```
+
+> **根因**：`window_manager` 的全局监听器在事件进入 `window_context` 队列之前拦截。返回 `true` 表示事件已消费，不会进入队列。`drain_events()` 处理队列中的事件并调用 `scene.handle_event()`。全局监听器返回 `true` 后，`drain_events()` 的队列为空，scene 控件（标题栏、toolbar、scroll_list 等）收不到任何事件。
+> **规则**：全局监听器仅拦截特定事件（如 Escape 退出），其余返回 `false` 让事件流入 scene 管道。
+
+## 20. scene.handle_event() 无条件返回 true ❌
+
+```cpp
+// ❌ 当前实现（scene.h）
+virtual bool handle_event(ui_event& e) {
+    dispatch_to_controls(e);
+    return true;  // 无论控件是否处理，都返回 true
+}
+```
+
+> **根因**：`scene::handle_event()` 调用 `dispatch_to_controls(e)` 后无条件返回 `true`。这导致：1) 全局监听器无法判断 scene 是否处理了事件；2) 事件始终被 scene 消费，后续处理器无法介入。
+> **影响**：与 scene 控件交互的自定义逻辑（如 canvas 事件处理）必须绕过 scene 的事件管道，通过 SDL 轮询或其他机制实现。
+> **建议**：`dispatch_to_controls` 应返回 `bool`，仅在有控件处理事件时返回 `true`。
+
+## 21. 无边框窗口默认无标题栏 ❌
+
+```cpp
+// ✅ 正确做法：显式启用自绘标题栏
+ui_config cfg;
+cfg.borderless = true;      // 无系统边框
+cfg.custom_titlebar = true; // 启用自绘标题栏
+
+auto& ctx = wm.get_window(wid);
+auto& scene = ctx.get_scene();
+scene.on_enter();
+
+window_theme wtheme = window_theme_manager::active();
+wtheme.titlebar.enabled = true;
+wtheme.titlebar.height = 32;
+scene.init_titlebar(wtheme, title, &ctx);  // 必须传入 window_context*
+```
+
+> **根因**：`ui_config` 的 `borderless` 和 `custom_titlebar` 默认均为 `true`，但 `scene.init_titlebar()` 的 `window_context*` 参数默认为 `nullptr`。不传入 `window_context*` 时，标题栏按钮（最小化/最大化/关闭）无法调用窗口管理方法。
+> **规则**：使用自绘标题栏时，必须调用 `scene.init_titlebar(theme, title, &ctx)` 并传入有效的 `window_context*`。
+
+## 22. font_manager 未设置 device 导致文字不显示 ❌
+
+```cpp
+// ✅ 正确做法：窗口创建后初始化字体管理器
+auto& ctx = wm.get_window(wid);
+if (ctx.adapter() && ctx.adapter()->get_ui_context()) {
+    font_manager::instance().set_device(ctx.adapter()->get_ui_context()->get_device());
+}
+```
+
+> **根因**：`font_manager::get_default_font()` 依赖 `device_` 成员创建字体。如果 `device_` 为 `nullptr`，返回 `nullptr`，所有 `draw_text()` 调用静默失败，控件文字不显示。
+> **规则**：使用 `window_manager` 创建窗口后，必须手动调用 `font_manager::instance().set_device(device)` 初始化字体管理器。
+
+## 23. theme_manager 未初始化导致控件颜色异常 ❌
+
+```cpp
+// ✅ 正确做法：窗口创建后立即初始化主题
+theme_manager::get().init();
+theme_manager::get().set_fluent_dark();  // 或 set_fluent_light()
+```
+
+> **根因**：`theme_manager::init()` 注册内置主题并设置默认主题。未调用时，`palette()` 返回空值，控件使用默认颜色可能导致文字与背景同色。
+> **规则**：窗口创建后、控件创建前，必须调用 `theme_manager::get().init()` 并设置主题。
+
+## 24. add_control 无法添加自定义控件 ❌
+
+```cpp
+// ❌ 错误：add_control 是模板方法，仅支持注册的控件类型
+auto* my_ctrl = scene.add_control<MyCustomControl>();  // 编译失败
+
+// ✅ 正确做法：使用 add_control_model 添加已注册控件
+auto* toolbar = scene.add_control_model<ui::control::toolbar>();
+toolbar->set_bounds(rect(...));
+toolbar->add_item({"按钮", callback});
+```
+
+> **根因**：`scene::add_control<T>()` 通过 `factory_registry` 创建控件，仅支持已注册的类型（button、label、toolbar 等）。自定义控件需继承 `control_base` 并注册到工厂，或不作为 scene 控件管理。
+> **规则**：如需将自定义控件加入 scene，必须先通过 `factory_registry::instance().register_factory()` 注册。否则使用原始指针管理，不纳入 scene 的控件树。
+
+## 25. 关键 API 速查表
+
+| 场景 | API | 说明 |
+|------|-----|------|
+| 创建窗口 | `wm.create_window(cfg)` | 返回 `window_id` |
+| 获取场景 | `wm.get_window(wid).get_scene()` | 场景对象引用 |
+| 添加控件 | `scene.add_control_model<T>()` | 返回 `T*` 指针 |
+| 标题栏 | `scene.init_titlebar(theme, title, &ctx)` | 必须传 `window_context*` |
+| 字体初始化 | `font_manager::instance().set_device(device)` | 窗口创建后调用 |
+| 主题初始化 | `theme_manager::get().init()` + `set_fluent_dark()` | 控件创建前调用 |
+| 事件拦截 | 全局监听器返回 `false` 放行 | 仅拦截特定事件 |
+| 渲染管线 | `adapter->begin_frame() → scene.render() → adapter->end_frame() → adapter->render_ui()` | 标准渲染流程 |
+| 窗口关闭 | `wm.shutdown_all()` | 释放所有窗口资源 |
+
+---
+
+**版本历史**：v4.2 新增 19-25（yolo annotation app 开发经验）| v4.1 新增 18 | v4.1 新增 16-17 | v4.1 更新 Pattern 5(factory API) / Pattern 14(shared_ptr→raw_ptr) | v4.0 新增 14-15 | v3.5 新增 13 | v3.4 新增 4-12 | v3.0 新增 1-3
