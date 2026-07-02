@@ -15,7 +15,9 @@
 
 // 检查依赖是否可用
 #if __has_include(<nlohmann/json.hpp>) && __has_include(<httplib.h>)
+#ifndef MYLIB_ARIA2_DEPS_AVAILABLE
 #define MYLIB_ARIA2_DEPS_AVAILABLE
+#endif
 #include "communication/aria2/aria2_rpc.hpp"
 #include <thread>
 #include <chrono>

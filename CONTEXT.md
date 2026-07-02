@@ -27,6 +27,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | RHI WebUI 后端重写 | ✅ | 分层架构(core/protocol/bridge/resources)、网络模块集成、WebGL 2.0命令翻译、可视化测试 |
 | my-cloud 私有云系统 | ✅ | 分离架构(客户端+服务器)、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
 | Window UI control_base 职责拆分 | ✅ | Mixin 组合模式重构、6个独立职责模块、单一职责原则、向后兼容、编译测试通过 |
+| CMake 构建优化 | ✅ | 默认启用 MSVC /MP 多线程编译、警告等级降至 /W1、修复 winsock/链接错误 |
 
 ## 进行中
 

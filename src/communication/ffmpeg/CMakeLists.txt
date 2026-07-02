@@ -31,6 +31,11 @@ if(MYLIB_ENABLE_FFMPEG)
         PRIVATE nlohmann_json::nlohmann_json
     )
 
+    # Windows 版本信息 API 需要链接 version.lib
+    if(WIN32)
+        target_link_libraries(mylib_ffmpeg PRIVATE version)
+    endif()
+
     target_compile_definitions(mylib_ffmpeg
         PRIVATE MYLIB_EXPORTS
         PRIVATE WIN32_LEAN_AND_MEAN

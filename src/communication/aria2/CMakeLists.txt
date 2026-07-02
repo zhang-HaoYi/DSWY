@@ -26,6 +26,7 @@ if(nlohmann_json_FOUND AND httplib_FOUND)
     )
 
     target_link_libraries(mylib_aria2
+        PUBLIC mylib_communication
         PUBLIC mylib_message
         PUBLIC nlohmann_json::nlohmann_json
         PUBLIC httplib::httplib

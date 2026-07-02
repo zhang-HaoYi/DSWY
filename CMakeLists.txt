@@ -65,7 +65,9 @@ endif()
 # MSVC 编译选项
 if(MSVC)
     add_compile_options("/utf-8")
-    # /FS: 强制同步 PDB 写入，解决 /MP（多进程编译）+ /Zi（调试信息）的竞争问题
+    # /MP: 默认启用多进程（多线程）编译，加速构建
+    add_compile_options("/MP")
+    # /FS: 强制同步 PDB 写入，解决 /MP + /Zi 的 C1041 竞争问题
     add_compile_options("/FS")
 endif()
 

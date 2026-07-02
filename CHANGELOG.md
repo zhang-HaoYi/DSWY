@@ -2,8 +2,36 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.6.0
+**最新版本**: 1.6.1
 **更新日期**: 2026-07-02
+
+---
+
+## [2026-07-02] - CMake 构建优化与错误修复
+
+### 构建优化
+- **默认启用 MSVC /MP 多线程编译** — 根 `CMakeLists.txt` 全局添加 `/MP`，配合 `/FS` 避免 PDB 竞争，显著加速并行构建
+- **降低 MSVC 警告等级** — 将 `/W4` 调整为 `/W1`，减少普通警告输出，保持关键错误可见；同步更新 `cmake/Variables.cmake` 中的变量定义
+
+### 错误修复
+- **修复 winsock.h 与 winsock2.h 头文件冲突** — 在 `include/message/console.hpp` 与 `include/network/platform.hpp` 中包含 Windows 头前定义 `_WINSOCKAPI_`，避免 `test_message_comprehensive` 等目标出现 C2375/C2059 编译错误
+- **修复 ffmpeg 链接错误** — `mylib_ffmpeg` 补充链接 Windows `version.lib`，解决 `GetFileVersionInfoSizeA` / `GetFileVersionInfoA` / `VerQueryValueA` 未解析外部符号
+- **修复 aria2 链接错误** — `mylib_aria2` 补充 `PUBLIC mylib_communication` 依赖，解决 `comm::detail::throw_error` / `base64_encode` / `get_path_separator` / `is_executable_exists` 未解析外部符号
+- **消除 aria2 宏重定义警告** — `examples/test_aria2.cpp` 使用 `#ifndef` 保护 `MYLIB_ARIA2_DEPS_AVAILABLE` 宏定义
+
+### 验证
+- `cmake --preset x64-debug` 配置成功
+- `cmake --build build --config Debug` 全部目标编译链接通过，无错误无警告
+
+### 文件
+- `CMakeLists.txt` — 全局 `/MP` 多线程编译选项
+- `cmake/Platform.cmake` — `/W1` 警告等级、`/MP` 多线程编译
+- `cmake/Variables.cmake` — 同步 `/W1` 变量定义
+- `include/message/console.hpp` — `_WINSOCKAPI_` 头文件保护
+- `include/network/platform.hpp` — `_WINSOCKAPI_` 头文件保护
+- `src/communication/ffmpeg/CMakeLists.txt` — 链接 `version.lib`
+- `src/communication/aria2/CMakeLists.txt` — 链接 `mylib_communication`
+- `examples/test_aria2.cpp` — 宏重定义保护
 
 ---
 
