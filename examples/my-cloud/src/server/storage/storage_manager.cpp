@@ -16,9 +16,18 @@ StorageManager::~StorageManager() = default;
 bool StorageManager::initialize(const std::string& storage_path) {
     storage_path_ = storage_path;
 
-    file::mkdir(storage_path, true);
-    file::mkdir(storage_path + "/files", true);
-    file::mkdir(storage_path + "/metadata", true);
+    if (auto r = file::mkdir(storage_path, true); !r.ok()) {
+        LOG_ERROR("创建存储根目录失败: {}: {}", storage_path, r.error_string());
+        return false;
+    }
+    if (auto r = file::mkdir(storage_path + "/files", true); !r.ok()) {
+        LOG_ERROR("创建 files 目录失败: {}/files: {}", storage_path, r.error_string());
+        return false;
+    }
+    if (auto r = file::mkdir(storage_path + "/metadata", true); !r.ok()) {
+        LOG_ERROR("创建 metadata 目录失败: {}/metadata: {}", storage_path, r.error_string());
+        return false;
+    }
 
     database_ = std::make_unique<Database>();
     if (!database_->initialize(storage_path + "/metadata/mycloud.db")) {

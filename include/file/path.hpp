@@ -3,7 +3,7 @@
 /**
  * @file path.hpp
  * @brief 文件路径操作模块
- * 
+ *
  * 提供跨平台的文件路径操作，包括目录创建、文件搜索等
  */
 
@@ -18,6 +18,7 @@
 
 #include "../message/print.hpp"
 #include "../config.hpp"
+#include "mylib/result.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -57,7 +58,8 @@ namespace file {
         system_error
     };
 
-    inline std::string mkdir_error_to_string(mkdir_error error) {
+    // 供 mylib::result 的 error_string() 通过 ADL 调用
+    inline std::string error_message(mkdir_error error) {
         switch (error) {
             case mkdir_error::success: return "success";
             case mkdir_error::path_exists: return "path already exists";
@@ -68,7 +70,7 @@ namespace file {
         }
     }
 
-    inline std::string where_error_to_string(where_error error) {
+    inline std::string error_message(where_error error) {
         switch (error) {
             case where_error::success: return "success";
             case where_error::not_found: return "not found";
@@ -77,6 +79,16 @@ namespace file {
             case where_error::system_error: return "system error";
             default: return "unknown error";
         }
+    }
+
+    // 保留供旧代码兼容，建议改用 result.error_string()
+    inline std::string mkdir_error_to_string(mkdir_error error) {
+        return error_message(error);
+    }
+
+    // 保留供旧代码兼容，建议改用 result.error_string()
+    inline std::string where_error_to_string(where_error error) {
+        return error_message(error);
     }
 
     inline sf::path get_current_path() { return sf::current_path(); }
@@ -104,19 +116,19 @@ namespace file {
 #endif
     }
 
-    inline mkdir_error mkdir(const sf::path& path, bool create_parents = false) {
+    inline mylib::result<void, mkdir_error> mkdir(const sf::path& path, bool create_parents = false) {
         if (path.empty()) {
             print(MES::_err, "<FILE> mkdir: path is empty");
-            return mkdir_error::invalid_path;
+            return mylib::result<void, mkdir_error>::failure(mkdir_error::invalid_path);
         }
 
         try {
             if (sf::exists(path)) {
                 if (sf::is_directory(path)) {
-                    return mkdir_error::path_exists;
+                    return mylib::result<void, mkdir_error>::failure(mkdir_error::path_exists);
                 } else {
                     print(MES::_err, "<FILE> mkdir: path exists but is not a directory: " + path.string());
-                    return mkdir_error::path_exists;
+                    return mylib::result<void, mkdir_error>::failure(mkdir_error::path_exists);
                 }
             }
 
@@ -126,7 +138,7 @@ namespace file {
                 sf::create_directory(path);
             }
 
-            return mkdir_error::success;
+            return mylib::result<void, mkdir_error>::success();
         } catch (const sf::filesystem_error& e) {
 #ifdef _WIN32
             if (e.code().value() == ERROR_ACCESS_DENIED || e.code().value() == 5) {
@@ -134,13 +146,13 @@ namespace file {
             if (e.code().value() == EACCES) {
 #endif
                 print(MES::_err, "<FILE> mkdir: permission denied: " + path.string());
-                return mkdir_error::permission_denied;
+                return mylib::result<void, mkdir_error>::failure(mkdir_error::permission_denied);
             }
             print(MES::_err, "<FILE> mkdir: system error: " + std::string(e.what()));
-            return mkdir_error::system_error;
+            return mylib::result<void, mkdir_error>::failure(mkdir_error::system_error);
         } catch (const std::exception& e) {
             print(MES::_err, "<FILE> mkdir: system error: " + std::string(e.what()));
-            return mkdir_error::system_error;
+            return mylib::result<void, mkdir_error>::failure(mkdir_error::system_error);
         }
     }
 
@@ -221,7 +233,7 @@ namespace file {
         }
     };
 
-    inline std::pair<std::vector<sf::path>, where_error> where(
+    inline mylib::result<std::vector<sf::path>, where_error> where(
         const std::string& name_pattern,
         const sf::path& search_path,
         const where_options& options) {
@@ -229,18 +241,18 @@ namespace file {
 
         if (search_path.empty()) {
             print(MES::_err, "<FILE> where: search path is empty");
-            return {results, where_error::invalid_path};
+            return mylib::result<std::vector<sf::path>, where_error>::failure(where_error::invalid_path);
         }
 
         try {
             if (!sf::exists(search_path)) {
                 print(MES::_err, "<FILE> where: search path does not exist: " + search_path.string());
-                return {results, where_error::not_found};
+                return mylib::result<std::vector<sf::path>, where_error>::failure(where_error::not_found);
             }
 
             if (!sf::is_directory(search_path)) {
                 print(MES::_err, "<FILE> where: search path is not a directory: " + search_path.string());
-                return {results, where_error::invalid_path};
+                return mylib::result<std::vector<sf::path>, where_error>::failure(where_error::invalid_path);
             }
 
             std::vector<sf::path> paths;
@@ -326,7 +338,7 @@ namespace file {
                 }
             }
 
-            return {results, where_error::success};
+            return mylib::result<std::vector<sf::path>, where_error>::success(std::move(results));
         } catch (const sf::filesystem_error& e) {
 #ifdef _WIN32
             if (e.code().value() == ERROR_ACCESS_DENIED || e.code().value() == 5) {
@@ -334,13 +346,13 @@ namespace file {
             if (e.code().value() == EACCES) {
 #endif
                 print(MES::_err, "<FILE> where: permission denied: " + search_path.string());
-                return {results, where_error::permission_denied};
+                return mylib::result<std::vector<sf::path>, where_error>::failure(where_error::permission_denied);
             }
             print(MES::_err, "<FILE> where: system error: " + std::string(e.what()));
-            return {results, where_error::system_error};
+            return mylib::result<std::vector<sf::path>, where_error>::failure(where_error::system_error);
         } catch (const std::exception& e) {
             print(MES::_err, "<FILE> where: system error: " + std::string(e.what()));
-            return {results, where_error::system_error};
+            return mylib::result<std::vector<sf::path>, where_error>::failure(where_error::system_error);
         }
     }
 

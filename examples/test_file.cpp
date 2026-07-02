@@ -92,28 +92,28 @@ void test_mkdir() {
     
     // 测试创建单层目录
     auto result = file::mkdir(test_dir, false);
-    std::cout << "创建单层目录: " << file::mkdir_error_to_string(result) << std::endl;
-    
-    if (result == file::mkdir_error::success && sf::exists(test_dir)) {
+    std::cout << "创建单层目录: " << result.error_string() << std::endl;
+
+    if (result.ok() && sf::exists(test_dir)) {
         std::cout << "✓ 单层目录创建成功" << std::endl;
     } else {
         std::cout << "✗ 单层目录创建失败" << std::endl;
     }
-    
+
     // 测试重复创建
     result = file::mkdir(test_dir, false);
-    if (result == file::mkdir_error::path_exists) {
+    if (result.error() == file::mkdir_error::path_exists) {
         std::cout << "✓ 重复创建检测成功" << std::endl;
     } else {
-        std::cout << "! 重复创建检测结果: " << file::mkdir_error_to_string(result) << std::endl;
+        std::cout << "! 重复创建检测结果: " << result.error_string() << std::endl;
     }
-    
+
     // 测试创建多层目录
     sf::path nested_dir = test_dir / "level1" / "level2" / "level3";
     result = file::mkdir(nested_dir, true);
-    std::cout << "创建多层目录: " << file::mkdir_error_to_string(result) << std::endl;
-    
-    if (result == file::mkdir_error::success && sf::exists(nested_dir)) {
+    std::cout << "创建多层目录: " << result.error_string() << std::endl;
+
+    if (result.ok() && sf::exists(nested_dir)) {
         std::cout << "✓ 多层目录创建成功" << std::endl;
     } else {
         std::cout << "✗ 多层目录创建失败" << std::endl;
@@ -222,57 +222,61 @@ void test_where() {
     std::cout << "\n--- 精确匹配 'test.txt' ---" << std::endl;
     file::where_options opts;
     opts.recursive = true;
-    auto [results, err] = file::where("test.txt", test_dir, opts);
-    
+    auto result = file::where("test.txt", test_dir, opts);
+    auto& results = result.value();
+
     std::cout << "找到 " << results.size() << " 个匹配文件" << std::endl;
     for (const auto& p : results) {
         std::cout << "  " << p.string() << std::endl;
     }
-    
+
     if (results.size() == 1) {
         std::cout << "✓ 精确匹配成功" << std::endl;
     } else {
         std::cout << "! 精确匹配结果数量: " << results.size() << std::endl;
     }
-    
+
     // 测试通配符匹配
     std::cout << "\n--- 通配符匹配 'test.*' ---" << std::endl;
-    std::tie(results, err) = file::where("test.*", test_dir, opts);
-    
+    result = file::where("test.*", test_dir, opts);
+    results = result.value();
+
     std::cout << "找到 " << results.size() << " 个匹配文件" << std::endl;
     for (const auto& p : results) {
         std::cout << "  " << p.filename().string() << std::endl;
     }
-    
+
     if (results.size() == 3) {  // test.txt, test.cpp, test.h
         std::cout << "✓ 通配符匹配成功" << std::endl;
     } else {
         std::cout << "! 通配符匹配结果数量: " << results.size() << std::endl;
     }
-    
+
     // 测试扩展名过滤
     std::cout << "\n--- 扩展名过滤 '*.txt' ---" << std::endl;
     opts.name_pattern = "*";
     opts.extensions = {"txt"};
-    std::tie(results, err) = file::where("*", test_dir, opts);
-    
+    result = file::where("*", test_dir, opts);
+    results = result.value();
+
     std::cout << "找到 " << results.size() << " 个 .txt 文件" << std::endl;
     for (const auto& p : results) {
         std::cout << "  " << p.filename().string() << std::endl;
     }
-    
+
     if (results.size() == 3) {  // test.txt, other.txt, nested.txt
         std::cout << "✓ 扩展名过滤成功" << std::endl;
     } else {
         std::cout << "! 扩展名过滤结果数量: " << results.size() << std::endl;
     }
-    
+
     // 测试非递归搜索
     std::cout << "\n--- 非递归搜索 '*.txt' ---" << std::endl;
     opts.recursive = false;
     opts.name_pattern = "*.txt";
     opts.extensions.clear();
-    std::tie(results, err) = file::where("*.txt", test_dir, opts);
+    result = file::where("*.txt", test_dir, opts);
+    results = result.value();
     
     std::cout << "找到 " << results.size() << " 个 .txt 文件（非递归）" << std::endl;
     for (const auto& p : results) {
@@ -368,19 +372,19 @@ void test_error_handling() {
     
     // 测试无效路径创建目录
     auto result = file::mkdir("");
-    if (result == file::mkdir_error::invalid_path) {
+    if (result.error() == file::mkdir_error::invalid_path) {
         std::cout << "✓ 空路径检测成功" << std::endl;
     } else {
-        std::cout << "! 空路径检测结果: " << file::mkdir_error_to_string(result) << std::endl;
+        std::cout << "! 空路径检测结果: " << result.error_string() << std::endl;
     }
-    
+
     // 测试不存在的路径搜索
     file::where_options opts;
-    auto [results, err] = file::where("test.txt", "/nonexistent/path", opts);
-    if (err == file::where_error::not_found) {
+    auto search_result = file::where("test.txt", "/nonexistent/path", opts);
+    if (search_result.error() == file::where_error::not_found) {
         std::cout << "✓ 不存在的搜索路径检测成功" << std::endl;
     } else {
-        std::cout << "! 不存在的搜索路径检测结果: " << file::where_error_to_string(err) << std::endl;
+        std::cout << "! 不存在的搜索路径检测结果: " << search_result.error_string() << std::endl;
     }
     
     std::cout << "错误处理测试通过!" << std::endl;
