@@ -49,7 +49,9 @@ int main(int argc, char* argv[]) {
     LOG_INFO("服务器运行中...");
     LOG_INFO("访问 http://localhost:{} 使用WebUI", port);
     LOG_INFO("按 Enter 键停止服务器...");
-    std::cin.get();
+
+    std::string line;
+    std::getline(std::cin, line);
 
     server.stop();
     LOG_INFO("服务器已停止");

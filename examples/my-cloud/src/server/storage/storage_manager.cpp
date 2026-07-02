@@ -26,12 +26,18 @@ bool StorageManager::initialize(const std::string& storage_path) {
         return false;
     }
 
-    FileMetadata root;
-    root.name = "/";
-    root.path = "/";
-    root.type = FileType::DIRECTORY;
-    root.parent_id = 0;
-    database_->insert_file(root);
+    auto existing_root = database_->get_file_by_path("/");
+    if (!existing_root.has_value()) {
+        FileMetadata root;
+        root.name = "/";
+        root.path = "/";
+        root.type = FileType::DIRECTORY;
+        root.parent_id = 0;
+        database_->insert_file(root);
+        LOG_INFO("创建根目录");
+    } else {
+        LOG_INFO("加载已有数据库，文件数量: {}", database_->get_file_count());
+    }
 
     LOG_INFO("存储管理器初始化完成: {}", storage_path);
     initialized_ = true;

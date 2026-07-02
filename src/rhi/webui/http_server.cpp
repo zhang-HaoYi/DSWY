@@ -66,19 +66,52 @@ void http_server::set_static_directory(const std::string& dir) {
 }
 
 void http_server::handle_client(network::handle_type client_socket, const network::address& addr) {
-    // 创建客户端对象接收数据
     network::tcp_client client(client_socket, addr);
 
+    std::string raw_data;
     uint8_t buffer[8192];
-    size_t bytes_received = 0;
-    auto result = client.receive_data(buffer, sizeof(buffer), bytes_received);
+    size_t total_received = 0;
+    bool headers_complete = false;
+    size_t content_length = 0;
 
-    if (!result.success || bytes_received == 0) {
-        return;
+    while (true) {
+        size_t bytes_received = 0;
+        auto result = client.receive_data(buffer, sizeof(buffer), bytes_received);
+
+        if (!result.success || bytes_received == 0) {
+            break;
+        }
+
+        raw_data.append(reinterpret_cast<char*>(buffer), bytes_received);
+        total_received += bytes_received;
+
+        if (!headers_complete) {
+            size_t header_end = raw_data.find("\r\n\r\n");
+            if (header_end != std::string::npos) {
+                headers_complete = true;
+                std::string headers_str = raw_data.substr(0, header_end);
+                size_t cl_pos = headers_str.find("Content-Length:");
+                if (cl_pos == std::string::npos) cl_pos = headers_str.find("content-length:");
+                if (cl_pos != std::string::npos) {
+                    size_t val_start = cl_pos + 15;
+                    size_t val_end = headers_str.find("\r\n", val_start);
+                    content_length = std::stoull(headers_str.substr(val_start, val_end - val_start));
+                }
+            }
+        }
+
+        if (headers_complete) {
+            size_t header_end = raw_data.find("\r\n\r\n") + 4;
+            size_t body_received = raw_data.size() - header_end;
+            if (body_received >= content_length) {
+                break;
+            }
+        }
+
+        if (total_received > 10 * 1024 * 1024) break;
     }
 
-    std::string raw_request(reinterpret_cast<char*>(buffer), bytes_received);
-    http_request request = parse_request(raw_request);
+    http_request request = parse_request(raw_data);
 
     http_response response;
     if (handler_) {
