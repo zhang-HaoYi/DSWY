@@ -198,6 +198,12 @@ bool Database::update_file(const FileMetadata& file) {
         file_path_index_[file.path] = file.id;
     }
 
+    if (it->second.parent_id != file.parent_id) {
+        auto& old_children = directory_index_[it->second.parent_id];
+        old_children.erase(std::remove(old_children.begin(), old_children.end(), file.id), old_children.end());
+        directory_index_[file.parent_id].push_back(file.id);
+    }
+
     files_[file.id] = file;
     save_to_disk();
     return true;

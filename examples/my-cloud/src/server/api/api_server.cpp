@@ -553,7 +553,10 @@ rhi::webui::http_response ApiServer::handle_api_move(const std::string& source, 
     auto source_file = storage_->get_file_info_by_path(source);
     if (!source_file.has_value()) {
         LOG_ERROR("源文件不存在: {}", source);
-        return rhi::webui::http_response::not_found();
+        auto resp = rhi::webui::http_response::ok("application/json");
+        std::string json = R"({"ok":false,"error":"源文件不存在"})";
+        resp.body.assign(json.begin(), json.end());
+        return resp;
     }
 
     if (storage_->move_file(source_file->id, dest)) {
@@ -563,7 +566,10 @@ rhi::webui::http_response ApiServer::handle_api_move(const std::string& source, 
         return resp;
     }
 
-    return rhi::webui::http_response::internal_error();
+    auto resp = rhi::webui::http_response::ok("application/json");
+    std::string json = R"({"ok":false,"error":"目标文件夹不存在"})";
+    resp.body.assign(json.begin(), json.end());
+    return resp;
 }
 
 std::string ApiServer::get_upload_path(const rhi::webui::http_request& req) {
