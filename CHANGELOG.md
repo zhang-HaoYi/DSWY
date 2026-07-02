@@ -7,6 +7,63 @@
 
 ---
 
+## [2026-07-02] - 修复高优先级头文件循环依赖与 RHI shader_loader Pimpl 化
+
+### 修复
+- **消除 AI/network 循环依赖** — `include/AI/network/network.h` 作为外部聚合入口保持不变，`include/AI/network/api/api.h` 移除对 `network.h` 的反向 `#include`，改为仅聚合 api 子目录头文件；公有 API 语义不变
+- **消除 UI/Window control 循环依赖** — `include/UI/Window/control/model.h` 移除对 `../control.h` 的反向 `#include`；`include/UI/Window/control.h` 按项目记忆移除 `namespace ui` 别名定义块；`include/UI/Window/scene.h` 补充缺失的 `control/model/console_output.h` 包含；修正 `include/UI/Window/control/model/i18n_label.h` 错误的路径深度
+
+### 重构
+- **RHI shader_loader Pimpl 化** — `include/rhi/shader_loader.h` 仅保留公有接口与 `std::unique_ptr<impl>`，私有实现细节（STL 容器、线程、文件系统、缓存、监听器、互斥量等）全部迁入 `src/rhi/shader_loader.cpp` 中的 `shader_loader::impl`
+
+### 验证
+- `cmake --build build --target mylib_ai_network mylib_ui_core mylib_ui_sdl2 mylib_ui_rhi test_window_ui ai_cli example_rhi --config Debug -- /m` 全部编译链接通过
+- `cmake --build build --target mylib_rhi example_rhi --config Debug -- /m` 编译通过，确认 Pimpl 化后实现仍可正常构建
+
+### 文件
+- `include/AI/network/api/api.h`
+- `include/UI/Window/control.h`
+- `include/UI/Window/control/model.h`
+- `include/UI/Window/control/model/i18n_label.h`
+- `include/UI/Window/scene.h`
+- `include/rhi/shader_loader.h`
+- `src/rhi/shader_loader.cpp`
+
+---
+
+## [2026-07-02] - file 模块错误处理迁移到 mylib::result
+
+### 重构
+- **新增项目级统一错误处理类型 `include/mylib/result.hpp`** — 提供 `mylib::result<T, E>` 模板、`mylib::error_code` 通用错误码、`result<void, E>` 特化，兼容 C++20，替代模块内 bool/throw/自定义 *result 的混乱现状
+- **`include/AI/network/core/error.h` 复用 `mylib::result<T, E>`** — 模块级 `AI::network::result<T>` 统一到底层 `mylib::result<T, network_error>`
+- **`include/file/path.hpp` 接入统一 `mylib::result<T, E>`** — `mkdir` 返回 `mylib::result<void, mkdir_error>`，`where` 返回 `mylib::result<std::vector<std::filesystem::path>, where_error>`
+- **ADL 错误描述** — 在 `file` 命名空间提供 `error_message(mkdir_error)` 与 `error_message(where_error)` 重载，供 `result.error_string()` 自动调用
+- **旧 API 兼容** — 保留 `mkdir_error_to_string` / `where_error_to_string`，内部转调 `error_message`，建议新代码改用 `r.error_string()`
+- **`dir(...)` 保持不变** — 仍返回 `std::vector<dir_entry>`
+
+### 调用方更新
+- `examples/test_file.cpp` — 测试用例改用 `r.ok()` / `r.error_string()` / `r.error()` 判断结果
+- `src/communication/whisper/whisper_wrapper.cpp` — `file::mkdir` 失败时打印并返回错误
+- `src/communication/whisper/detail/whisper_config.cpp` — `file::where` 改用 `result.ok()` 与 `result.value()`
+- `examples/my-cloud/src/server/storage/storage_manager.cpp` — 初始化时检查三次 `file::mkdir` 结果，失败即返回
+
+### 验证
+- `cmake --build build --target example_file --config Debug` 编译链接通过
+- `cmake --build build --target mylib_whisper --config Debug` 编译链接通过
+- `cmake --build build --target my-cloud-server --config Debug` 编译链接通过
+- `example_file.exe` 运行通过，目录创建/遍历/错误处理路径行为正常
+
+### 文件
+- `include/mylib/result.hpp`（新增）
+- `include/AI/network/core/error.h`
+- `include/file/path.hpp`
+- `examples/test_file.cpp`
+- `src/communication/whisper/whisper_wrapper.cpp`
+- `src/communication/whisper/detail/whisper_config.cpp`
+- `examples/my-cloud/src/server/storage/storage_manager.cpp`
+
+---
+
 ## [2026-07-02] - CMake 构建优化与错误修复
 
 ### 构建优化

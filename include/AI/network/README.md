@@ -22,7 +22,7 @@
 network/
 ├── network.h              # 模块统一入口头文件
 ├── core/                  # 核心组件
-│   ├── error.h            # 统一错误处理 (result<T> + network_error)
+│   ├── error.h            # 统一错误处理 (mylib::result<T, network_error>)
 │   ├── activate.h         # 激活函数（ReLU、Sigmoid、Tanh、LeakyReLU）
 │   ├── loss.h             # 损失函数（MSE、交叉熵、Huber 等）
 │   ├── optimizer.h        # 优化器（SGD、Adam、AdamW）及学习率调度器
@@ -35,7 +35,7 @@ network/
 │   └── http_connection_pool.h  # HTTP连接池（线程安全、健康检查、自动重连）
 ├── gpu/                   # GPU 加速
 │   ├── gpu_backend.h      # GPU 计算后端（DX12/OpenGL）
-│   └── compute_shaders.h  # 计算着色器（矩阵乘法、卷积、激活函数）
+│   └── compute_shaders.h  # 计算着色器（矩阵乘法、卷积、激活函数、反向传播）
 ├── layers/                # 网络层
 │   ├── dense_layer.h      # 全连接层（支持 GPU）
 │   ├── conv_layer.h       # 卷积层、池化层、展平层
@@ -59,6 +59,7 @@ network/
 │   │   ├── activation_shaders.h  # 激活函数着色器
 │   │   ├── elementwise_shaders.h # 逐元素运算着色器
 │   │   ├── pooling_shaders.h     # 池化着色器
+│   │   ├── backward_shaders.h    # 反向传播着色器（conv2d/pool/norm/concat/dfl）
 │   │   └── ...            # 其他着色器
 │   └── yolov8/            # YOLOv8 专用兼容层
 │       ├── yolov8.h       # 统一入口
@@ -165,12 +166,19 @@ auto result = t1.matmul(t2);  // 矩阵乘法
 - **加速操作**：矩阵乘法、卷积运算、激活函数、池化运算
 - **自动回退**：GPU 不可用时自动切换到 CPU
 - **RHI 调度器集成**：支持计算着色器 GPU 加速
-- **GPU dispatch**：
+- **GPU dispatch 前向**：
   - 池化操作（MaxPool2d Same）
   - 拼接操作（Concat2）
   - DFL 解码（YOLOv8 检测头）
   - 激活函数（Sigmoid、SiLU）
   - 逐元素运算（ElementwiseAdd）
+- **GPU dispatch 反向传播**：
+  - Conv2d 反向传播（grad_input/grad_weights/grad_bias）
+  - MaxPool2d/AvgPool2d 反向传播
+  - BatchNorm/LayerNorm 反向传播
+  - Concat 反向传播
+  - DFL Decode 反向传播
+  - Activation 反向传播（ReLU/LeakyReLU/Sigmoid/Tanh/SiLU/Swish/Mish/ELU/Softplus）
 - **性能**：GPU 加速比约 4.1 倍（8.89 GFLOPS vs 2.15 GFLOPS）
 
 ### 兼容层 (Compatible/)

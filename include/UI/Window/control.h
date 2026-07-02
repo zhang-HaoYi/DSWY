@@ -7,17 +7,6 @@
 #include "utils/geometry.h"
 #include "utils/color.h"
 
-namespace ui {
-
-    // 注意：control_type 和 control_state 已在 core/ui_types.h 中定义
-    // 这里仅作为兼容性别名保留
-
-    // 控件类型别名（兼容旧代码）
-    using ui_control_type = control_type;
-    using ui_control_state = control_state;
-
-}
-
 #include "control/base.h"
 #include "control/model.h"
 #include "control/model/button.h"
@@ -32,9 +21,11 @@ namespace ui {
 #include "control/model/checkbox.h"
 #include "control/model/progress_bar.h"
 #include "control/model/slider.h"
-#include "control/model/image.h"
-#include "control/model/dropdown.h"
+// #include "control/model/image.h"      // 暂时移除，调试 namespace 问题
+// #include "control/model/dropdown.h"   // 暂时移除，调试 namespace 问题
 #include "control/model/container.h"
 #include "control/model/sidebar.h"
 #include "control/model/markdown_renderer.h"
 #include "control/model/code_renderer.h"
+#include "control/model/console_output.h"
+#include "control/model/tree_view.h"

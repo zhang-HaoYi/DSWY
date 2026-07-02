@@ -15,7 +15,6 @@
 // 核心接口
 #include "network_base.h"
 #include "message/print.hpp"
-#include "network.h"
 
 // 训练相关
 #include "trainer.h"

@@ -27,19 +27,8 @@
 #include <filesystem>
 #include <string>
 #include <vector>
-#include <unordered_map>
-#include <unordered_set>
 #include <memory>
-#include <list>
-#include <shared_mutex>
-#include <atomic>
 #include <functional>
-#include <chrono>
-#include <queue>
-#include <condition_variable>
-#include <thread>
-#include <fstream>
-#include <sstream>
 
 namespace rhi {
 
@@ -283,120 +272,9 @@ namespace rhi {
         shader_loader();
         ~shader_loader();
 
-        /**
-         * @brief 内部关闭实现
-         */
-        void shutdown_internal();
-
-        /**
-         * @brief 从配置文件加载参数
-         */
-        void load_config_from_file();
-
-        /**
-         * @brief 扫描着色器目录
-         */
-        bool scan_shader_directory();
-
-        /**
-         * @brief 检测着色器类型
-         */
-        shader_file_type detect_shader_type(const std::string& file_path) const;
-
-        /**
-         * @brief 文件类型转换为着色器阶段
-         */
-        shader_stage file_type_to_stage(shader_file_type file_type) const;
-
-        /**
-         * @brief 生成着色器名称
-         */
-        std::string generate_shader_name(const std::string& file_path) const;
-
-        /**
-         * @brief 读取着色器文件
-         */
-        bool read_shader_file(const std::string& shader_name);
-
-        /**
-         * @brief 内部加载着色器实现
-         */
-        bool load_shader_internal(const std::string& shader_name);
-
-        /**
-         * @brief 编译着色器
-         */
-        bool compile_shader_internal(const std::string& shader_name);
-
-        /**
-         * @brief 卸载着色器
-         */
-        void unload_shader_internal(const std::string& shader_name);
-
-        /**
-         * @brief 检查是否应该从缓存卸载
-         */
-        bool should_unload_from_cache() const;
-
-        // 从LRU缓存中移除辅助方法
-        void cache_remove(const std::string& shader_name);
-
-        /**
-         * @brief 更新缓存
-         */
-        void update_cache(const std::string& shader_name);
-
-        /**
-         * @brief 启动文件监视线程
-         */
-        void start_watch_thread();
-
-        /**
-         * @brief 文件监视线程函数
-         */
-        void watch_thread_func();
-
-        /**
-         * @brief 检查文件变化
-         */
-        void check_file_changes();
-
-        /**
-         * @brief 通知进度更新
-         */
-        void notify_progress(const std::string& shader_name, shader_load_state state,
-                           float progress, const std::string& message);
-
-        /**
-         * @brief 通知加载完成
-         */
-        void notify_complete(const std::string& shader_name, bool success, const std::string& message);
-
-        /**
-         * @brief 通知着色器重载
-         */
-        void notify_reloaded(const std::string& shader_name, bool success);
-
-        /**
-         * @brief 通知错误
-         */
-        void notify_error(const std::string& shader_name, const std::string& error);
-
-    private:
-        shader_loader_config config_;
-        std::shared_ptr<device> device_;
-        std::unordered_map<std::string, shader_info> shader_infos_;
-        std::list<std::string> cache_order_;                    // 前端=最近使用，后端=最久未用（真正LRU）
-        std::unordered_map<std::string, std::list<std::string>::iterator> cache_map_; // LRU哈希索引
-        std::unordered_set<shader_load_listener*> listeners_;
-
-        mutable std::shared_mutex mutex_;
-        std::atomic<bool> initialized_;
-        std::atomic<bool> stop_watch_;
-
-        std::thread watch_thread_;
-        std::mutex watch_mutex_;
-        std::condition_variable watch_cv_;
+        // Pimpl：私有实现细节全部移到 .cpp
+        struct impl;
+        std::unique_ptr<impl> pimpl_;
     };
 
     // 全局便捷访问

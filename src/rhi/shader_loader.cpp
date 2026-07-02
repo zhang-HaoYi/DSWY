@@ -5,91 +5,189 @@
 
 #include "rhi/shader_loader.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cctype>
+#include <fstream>
+#include <list>
+#include <mutex>
+#include <shared_mutex>
+#include <sstream>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
 namespace rhi {
 
     namespace sf = std::filesystem;
 
+    // ==================== Pimpl 私有实现 ====================
+
+    struct shader_loader::impl {
+        shader_loader* owner = nullptr;
+
+        shader_loader_config config_;
+        std::shared_ptr<device> device_;
+        std::unordered_map<std::string, shader_info> shader_infos_;
+        std::list<std::string> cache_order_;                    // 前端=最近使用，后端=最久未用（真正LRU）
+        std::unordered_map<std::string, std::list<std::string>::iterator> cache_map_; // LRU哈希索引
+        std::unordered_set<shader_load_listener*> listeners_;
+
+        mutable std::shared_mutex mutex_;
+        std::atomic<bool> initialized_{false};
+        std::atomic<bool> stop_watch_{false};
+
+        std::thread watch_thread_;
+        std::mutex watch_mutex_;
+        std::condition_variable watch_cv_;
+
+        // 内部关闭实现
+        void shutdown_internal();
+
+        // 从配置文件加载参数
+        void load_config_from_file();
+
+        // 扫描着色器目录
+        bool scan_shader_directory();
+
+        // 检测着色器类型
+        shader_file_type detect_shader_type(const std::string& file_path) const;
+
+        // 文件类型转换为着色器阶段
+        shader_stage file_type_to_stage(shader_file_type file_type) const;
+
+        // 生成着色器名称
+        std::string generate_shader_name(const std::string& file_path) const;
+
+        // 读取着色器文件
+        bool read_shader_file(const std::string& shader_name);
+
+        // 内部加载着色器实现
+        bool load_shader_internal(const std::string& shader_name);
+
+        // 编译着色器
+        bool compile_shader_internal(const std::string& shader_name);
+
+        // 卸载着色器
+        void unload_shader_internal(const std::string& shader_name);
+
+        // 检查是否应该从缓存卸载
+        bool should_unload_from_cache() const;
+
+        // 从LRU缓存中移除辅助方法
+        void cache_remove(const std::string& shader_name);
+
+        // 更新缓存
+        void update_cache(const std::string& shader_name);
+
+        // 启动文件监视线程
+        void start_watch_thread();
+
+        // 文件监视线程函数
+        void watch_thread_func();
+
+        // 检查文件变化
+        void check_file_changes();
+
+        // 通知进度更新
+        void notify_progress(const std::string& shader_name, shader_load_state state,
+                             float progress, const std::string& message);
+
+        // 通知加载完成
+        void notify_complete(const std::string& shader_name, bool success, const std::string& message);
+
+        // 通知着色器重载
+        void notify_reloaded(const std::string& shader_name, bool success);
+
+        // 通知错误
+        void notify_error(const std::string& shader_name, const std::string& error);
+    };
+
     // ==================== 构造/析构 ====================
 
-    shader_loader::shader_loader() : initialized_(false), stop_watch_(false) {}
+    shader_loader::shader_loader() : pimpl_(std::make_unique<impl>()) {
+        pimpl_->owner = this;
+    }
 
     shader_loader::~shader_loader() {
-        shutdown_internal();
+        pimpl_->shutdown_internal();
     }
 
     // ==================== 公共接口 ====================
 
     bool shader_loader::initialize(const shader_loader_config& config, std::shared_ptr<device> device) {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(pimpl_->mutex_);
 
-        if (initialized_) {
+        if (pimpl_->initialized_) {
             print(MES::_war, "<ShaderLoader> 已初始化，将重新初始化");
-            shutdown_internal();
+            pimpl_->shutdown_internal();
         }
 
-        config_ = config;
-        device_ = device;
+        pimpl_->config_ = config;
+        pimpl_->device_ = device;
 
         // 从配置文件读取参数
-        load_config_from_file();
+        pimpl_->load_config_from_file();
 
         // 检查着色器目录是否存在
-        if (!sf::exists(config_.shader_directory)) {
-            print(MES::_err, "<ShaderLoader> 着色器目录不存在: " + config_.shader_directory);
+        if (!sf::exists(pimpl_->config_.shader_directory)) {
+            print(MES::_err, "<ShaderLoader> 着色器目录不存在: " + pimpl_->config_.shader_directory);
             return false;
         }
 
         // 扫描着色器文件
-        if (!scan_shader_directory()) {
+        if (!pimpl_->scan_shader_directory()) {
             print(MES::_err, "<ShaderLoader> 扫描着色器目录失败");
             return false;
         }
 
         // 启动热重载监视线程
-        if (config_.enable_hot_reload) {
-            start_watch_thread();
+        if (pimpl_->config_.enable_hot_reload) {
+            pimpl_->start_watch_thread();
         }
 
-        initialized_ = true;
-        print(MES::_inf, "<ShaderLoader> 初始化成功，发现 " + std::to_string(shader_infos_.size()) + " 个着色器文件");
+        pimpl_->initialized_ = true;
+        print(MES::_inf, "<ShaderLoader> 初始化成功，发现 " + std::to_string(pimpl_->shader_infos_.size()) + " 个着色器文件");
         return true;
     }
 
     void shader_loader::shutdown() {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        shutdown_internal();
+        std::unique_lock<std::shared_mutex> lock(pimpl_->mutex_);
+        pimpl_->shutdown_internal();
     }
 
     bool shader_loader::is_initialized() const {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        return initialized_;
+        std::shared_lock<std::shared_mutex> lock(pimpl_->mutex_);
+        return pimpl_->initialized_;
     }
 
     bool shader_loader::load_shader_async(const std::string& shader_name,
                                           std::function<void(bool, const std::string&)> callback) {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(pimpl_->mutex_);
 
-        if (!initialized_) {
+        if (!pimpl_->initialized_) {
             print(MES::_err, "<ShaderLoader> 未初始化");
             return false;
         }
 
-        auto it = shader_infos_.find(shader_name);
-        if (it == shader_infos_.end()) {
+        auto it = pimpl_->shader_infos_.find(shader_name);
+        if (it == pimpl_->shader_infos_.end()) {
             print(MES::_err, "<ShaderLoader> 着色器不存在: " + shader_name);
             return false;
         }
 
         // 提交异步加载任务
-        if (config_.enable_async_load && thread::thread_pool::get_instance().is_initialized()) {
+        if (pimpl_->config_.enable_async_load && thread::thread_pool::get_instance().is_initialized()) {
             thread::thread_pool::get_instance().submit([this, shader_name, callback]() {
-                bool success = load_shader_internal(shader_name);
+                bool success = pimpl_->load_shader_internal(shader_name);
                 if (callback) {
                     callback(success, shader_name);
                 }
             });
         } else {
-            bool success = load_shader_internal(shader_name);
+            bool success = pimpl_->load_shader_internal(shader_name);
             if (callback) {
                 callback(success, shader_name);
             }
@@ -99,26 +197,26 @@ namespace rhi {
     }
 
     std::shared_ptr<shader> shader_loader::load_shader_sync(const std::string& shader_name) {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(pimpl_->mutex_);
 
-        if (!initialized_) {
+        if (!pimpl_->initialized_) {
             print(MES::_err, "<ShaderLoader> 未初始化");
             return nullptr;
         }
 
-        if (!load_shader_internal(shader_name)) {
+        if (!pimpl_->load_shader_internal(shader_name)) {
             return nullptr;
         }
 
-        auto it = shader_infos_.find(shader_name);
-        return it != shader_infos_.end() ? it->second.shader_ptr : nullptr;
+        auto it = pimpl_->shader_infos_.find(shader_name);
+        return it != pimpl_->shader_infos_.end() ? it->second.shader_ptr : nullptr;
     }
 
     std::shared_ptr<shader> shader_loader::get_shader(const std::string& shader_name) {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(pimpl_->mutex_);
 
-        auto it = shader_infos_.find(shader_name);
-        if (it != shader_infos_.end() && it->second.state == shader_load_state::success) {
+        auto it = pimpl_->shader_infos_.find(shader_name);
+        if (it != pimpl_->shader_infos_.end() && it->second.state == shader_load_state::success) {
             it->second.ref_count++;
             return it->second.shader_ptr;
         }
@@ -127,44 +225,44 @@ namespace rhi {
     }
 
     void shader_loader::release_shader(const std::string& shader_name) {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(pimpl_->mutex_);
 
-        auto it = shader_infos_.find(shader_name);
-        if (it != shader_infos_.end() && it->second.ref_count > 0) {
+        auto it = pimpl_->shader_infos_.find(shader_name);
+        if (it != pimpl_->shader_infos_.end() && it->second.ref_count > 0) {
             it->second.ref_count--;
 
             // 引用计数为0且缓存已满，卸载着色器
-            if (it->second.ref_count == 0 && should_unload_from_cache()) {
-                unload_shader_internal(shader_name);
+            if (it->second.ref_count == 0 && pimpl_->should_unload_from_cache()) {
+                pimpl_->unload_shader_internal(shader_name);
             }
         }
     }
 
     bool shader_loader::reload_shader(const std::string& shader_name) {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
+        std::unique_lock<std::shared_mutex> lock(pimpl_->mutex_);
 
-        auto it = shader_infos_.find(shader_name);
-        if (it == shader_infos_.end()) {
+        auto it = pimpl_->shader_infos_.find(shader_name);
+        if (it == pimpl_->shader_infos_.end()) {
             print(MES::_err, "<ShaderLoader> 着色器不存在: " + shader_name);
             return false;
         }
 
         // 重新读取文件
-        if (!read_shader_file(shader_name)) {
+        if (!pimpl_->read_shader_file(shader_name)) {
             return false;
         }
 
         // 重新编译
-        return compile_shader_internal(shader_name);
+        return pimpl_->compile_shader_internal(shader_name);
     }
 
     void shader_loader::reload_all_shaders() {
         // 先收集待重载列表（读锁）
         std::vector<std::string> to_reload;
         {
-            std::shared_lock<std::shared_mutex> lock(mutex_);
-            to_reload.reserve(shader_infos_.size());
-            for (const auto& [name, info] : shader_infos_) {
+            std::shared_lock<std::shared_mutex> lock(pimpl_->mutex_);
+            to_reload.reserve(pimpl_->shader_infos_.size());
+            for (const auto& [name, info] : pimpl_->shader_infos_) {
                 to_reload.push_back(name);
             }
         }
@@ -175,40 +273,40 @@ namespace rhi {
     }
 
     void shader_loader::add_listener(shader_load_listener* listener) {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        listeners_.insert(listener);
+        std::unique_lock<std::shared_mutex> lock(pimpl_->mutex_);
+        pimpl_->listeners_.insert(listener);
     }
 
     void shader_loader::remove_listener(shader_load_listener* listener) {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        listeners_.erase(listener);
+        std::unique_lock<std::shared_mutex> lock(pimpl_->mutex_);
+        pimpl_->listeners_.erase(listener);
     }
 
     std::vector<std::string> shader_loader::get_all_shader_names() const {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(pimpl_->mutex_);
 
         std::vector<std::string> names;
-        names.reserve(shader_infos_.size());
-        for (const auto& [name, info] : shader_infos_) {
+        names.reserve(pimpl_->shader_infos_.size());
+        for (const auto& [name, info] : pimpl_->shader_infos_) {
             names.push_back(name);
         }
         return names;
     }
 
     const shader_info* shader_loader::get_shader_info(const std::string& shader_name) const {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(pimpl_->mutex_);
 
-        auto it = shader_infos_.find(shader_name);
-        return it != shader_infos_.end() ? &it->second : nullptr;
+        auto it = pimpl_->shader_infos_.find(shader_name);
+        return it != pimpl_->shader_infos_.end() ? &it->second : nullptr;
     }
 
     shader_loader::load_statistics shader_loader::get_statistics() const {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(pimpl_->mutex_);
 
         load_statistics stats{};
-        stats.total_shaders = shader_infos_.size();
+        stats.total_shaders = pimpl_->shader_infos_.size();
 
-        for (const auto& [name, info] : shader_infos_) {
+        for (const auto& [name, info] : pimpl_->shader_infos_) {
             switch (info.state) {
                 case shader_load_state::success:
                     stats.loaded_shaders++;
@@ -224,13 +322,13 @@ namespace rhi {
             }
         }
 
-        stats.cache_size = cache_order_.size();
+        stats.cache_size = pimpl_->cache_order_.size();
         return stats;
     }
 
-    // ==================== 私有辅助方法 ====================
+    // ==================== 私有辅助方法（Pimpl） ====================
 
-    void shader_loader::shutdown_internal() {
+    void shader_loader::impl::shutdown_internal() {
         // 停止监视线程
         if (watch_thread_.joinable()) {
             stop_watch_ = true;
@@ -252,7 +350,7 @@ namespace rhi {
         print(MES::_inf, "<ShaderLoader> 已关闭");
     }
 
-    void shader_loader::load_config_from_file() {
+    void shader_loader::impl::load_config_from_file() {
         if (!config::get_config().is_loaded()) {
             return;
         }
@@ -284,7 +382,7 @@ namespace rhi {
         }
     }
 
-    bool shader_loader::scan_shader_directory() {
+    bool shader_loader::impl::scan_shader_directory() {
         try {
             for (const auto& entry : sf::recursive_directory_iterator(config_.shader_directory)) {
                 if (!entry.is_regular_file()) {
@@ -322,7 +420,7 @@ namespace rhi {
         }
     }
 
-    shader_file_type shader_loader::detect_shader_type(const std::string& file_path) const {
+    shader_file_type shader_loader::impl::detect_shader_type(const std::string& file_path) const {
         std::string ext = sf::path(file_path).extension().string();
 
         // 转换为小写
@@ -353,7 +451,7 @@ namespace rhi {
         return shader_file_type::unknown;
     }
 
-    shader_stage shader_loader::file_type_to_stage(shader_file_type file_type) const {
+    shader_stage shader_loader::impl::file_type_to_stage(shader_file_type file_type) const {
         switch (file_type) {
             case shader_file_type::vertex:
                 return shader_stage::vertex;
@@ -374,7 +472,7 @@ namespace rhi {
         }
     }
 
-    std::string shader_loader::generate_shader_name(const std::string& file_path) const {
+    std::string shader_loader::impl::generate_shader_name(const std::string& file_path) const {
         sf::path p(file_path);
         std::string name = p.stem().string();
 
@@ -386,7 +484,7 @@ namespace rhi {
         return name;
     }
 
-    bool shader_loader::read_shader_file(const std::string& shader_name) {
+    bool shader_loader::impl::read_shader_file(const std::string& shader_name) {
         auto it = shader_infos_.find(shader_name);
         if (it == shader_infos_.end()) {
             return false;
@@ -446,7 +544,7 @@ namespace rhi {
             it->second.last_modified = sf::last_write_time(it->second.file_path);
 
             print(MES::_log, "<ShaderLoader> 成功读取着色器文件: " + shader_name +
-                           " (" + std::to_string(it->second.source_code.size()) + " 字节)");
+                             " (" + std::to_string(it->second.source_code.size()) + " 字节)");
             return true;
         }
         catch (const std::exception& e) {
@@ -458,7 +556,7 @@ namespace rhi {
         }
     }
 
-    bool shader_loader::load_shader_internal(const std::string& shader_name) {
+    bool shader_loader::impl::load_shader_internal(const std::string& shader_name) {
         auto it = shader_infos_.find(shader_name);
         if (it == shader_infos_.end()) {
             return false;
@@ -490,7 +588,7 @@ namespace rhi {
         return true;
     }
 
-    bool shader_loader::compile_shader_internal(const std::string& shader_name) {
+    bool shader_loader::impl::compile_shader_internal(const std::string& shader_name) {
         auto it = shader_infos_.find(shader_name);
         if (it == shader_infos_.end() || !device_) {
             return false;
@@ -522,7 +620,7 @@ namespace rhi {
         }
     }
 
-    void shader_loader::unload_shader_internal(const std::string& shader_name) {
+    void shader_loader::impl::unload_shader_internal(const std::string& shader_name) {
         auto it = shader_infos_.find(shader_name);
         if (it == shader_infos_.end()) {
             return;
@@ -537,11 +635,11 @@ namespace rhi {
         print(MES::_log, "<ShaderLoader> 卸载着色器: " + shader_name);
     }
 
-    bool shader_loader::should_unload_from_cache() const {
+    bool shader_loader::impl::should_unload_from_cache() const {
         return config_.enable_cache && cache_order_.size() >= config_.max_cache_size;
     }
 
-    void shader_loader::cache_remove(const std::string& shader_name) {
+    void shader_loader::impl::cache_remove(const std::string& shader_name) {
         auto map_it = cache_map_.find(shader_name);
         if (map_it != cache_map_.end()) {
             cache_order_.erase(map_it->second);
@@ -549,7 +647,7 @@ namespace rhi {
         }
     }
 
-    void shader_loader::update_cache(const std::string& shader_name) {
+    void shader_loader::impl::update_cache(const std::string& shader_name) {
         if (!config_.enable_cache) {
             return;
         }
@@ -575,12 +673,12 @@ namespace rhi {
         }
     }
 
-    void shader_loader::start_watch_thread() {
-        watch_thread_ = std::thread(&shader_loader::watch_thread_func, this);
+    void shader_loader::impl::start_watch_thread() {
+        watch_thread_ = std::thread(&shader_loader::impl::watch_thread_func, this);
         print(MES::_inf, "<ShaderLoader> 热重载监视线程已启动");
     }
 
-    void shader_loader::watch_thread_func() {
+    void shader_loader::impl::watch_thread_func() {
         while (!stop_watch_) {
             std::unique_lock<std::mutex> lock(watch_mutex_);
             watch_cv_.wait_for(lock, std::chrono::milliseconds(config_.watch_interval_ms), [this] {
@@ -596,7 +694,7 @@ namespace rhi {
         }
     }
 
-    void shader_loader::check_file_changes() {
+    void shader_loader::impl::check_file_changes() {
         std::vector<std::pair<std::string, std::filesystem::file_time_type>> shaders_to_reload;
 
         {
@@ -630,14 +728,14 @@ namespace rhi {
                 }
             }
 
-            load_shader_async(name, [this, name](bool success, const std::string& shader_name) {
+            owner->load_shader_async(name, [this, name](bool success, const std::string& shader_name) {
                 notify_reloaded(shader_name, success);
             });
         }
     }
 
-    void shader_loader::notify_progress(const std::string& shader_name, shader_load_state state,
-                                       float progress, const std::string& message) {
+    void shader_loader::impl::notify_progress(const std::string& shader_name, shader_load_state state,
+                                              float progress, const std::string& message) {
         shader_load_progress prog;
         prog.shader_name = shader_name;
         prog.state = state;
@@ -654,19 +752,19 @@ namespace rhi {
         }
     }
 
-    void shader_loader::notify_complete(const std::string& shader_name, bool success, const std::string& message) {
+    void shader_loader::impl::notify_complete(const std::string& shader_name, bool success, const std::string& message) {
         for (auto* listener : listeners_) {
             listener->on_load_complete(shader_name, success, message);
         }
     }
 
-    void shader_loader::notify_reloaded(const std::string& shader_name, bool success) {
+    void shader_loader::impl::notify_reloaded(const std::string& shader_name, bool success) {
         for (auto* listener : listeners_) {
             listener->on_shader_reloaded(shader_name, success);
         }
     }
 
-    void shader_loader::notify_error(const std::string& shader_name, const std::string& error) {
+    void shader_loader::impl::notify_error(const std::string& shader_name, const std::string& error) {
         for (auto* listener : listeners_) {
             listener->on_error(shader_name, error);
         }

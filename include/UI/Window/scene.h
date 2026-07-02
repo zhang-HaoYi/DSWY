@@ -29,6 +29,8 @@
 #include "control/model/sidebar.h"
 #include "control/model/markdown_renderer.h"
 #include "control/model/code_renderer.h"
+#include "control/model/console_output.h"
+#include "control/model/tree_view.h"
 #include "control/text_input.h"
 #include "core/ui_event.h"
 #include "core/ui_renderer.h"
@@ -57,8 +59,8 @@ namespace control {
         reg.register_factory(checkbox::get_static_type(), new factory_impl<checkbox>());
         reg.register_factory(progress_bar::get_static_type(), new factory_impl<progress_bar>());
         reg.register_factory(slider::get_static_type(), new factory_impl<slider>());
-        reg.register_factory(image::get_static_type(), new factory_impl<image>());
-        reg.register_factory(dropdown::get_static_type(), new factory_impl<dropdown>());
+        // reg.register_factory(image::get_static_type(), new factory_impl<image>());      // 暂时移除
+        // reg.register_factory(dropdown::get_static_type(), new factory_impl<dropdown>()); // 暂时移除
         reg.register_factory(container::get_static_type(), new factory_impl<container>());
         // 新增注册：text_input、text_display、text_editor、i18n_label、i18n_button
         reg.register_factory(text_input::get_static_type(), new factory_impl<text_input>());
@@ -69,6 +71,8 @@ namespace control {
         reg.register_factory(sidebar::get_static_type(), new factory_impl<sidebar>());
         reg.register_factory(markdown_renderer::get_static_type(), new factory_impl<markdown_renderer>());
         reg.register_factory(code_renderer::get_static_type(), new factory_impl<code_renderer>());
+        reg.register_factory(console_output::get_static_type(), new factory_impl<console_output>());
+        reg.register_factory(tree_view::get_static_type(), new factory_impl<tree_view>());
     }
 }
 }
@@ -218,6 +222,7 @@ public:
     }
 
     // ===== 事件处理（使用 UI 事件系统） =====
+    // ===== 事件处理（使用 UI 事件系统） =====
     virtual bool handle_event(ui_event& e) {
         if (state_ != scene_state::active) return false;
         // Phase 4: 标题栏优先处理（含边缘缩放）
@@ -232,14 +237,14 @@ public:
             }
         }
 
-        dispatch_to_controls(e);
-        return true;
+        return dispatch_to_controls(e);
     }
 
-    void dispatch_to_controls(ui_event& e) {
+    bool dispatch_to_controls(ui_event& e) {
         for (auto& model : controls_) {
-            if (model->handle_event(e)) break;
+            if (model->handle_event(e)) return true;
         }
+        return false;
     }
 
     // ===== 状态管理 =====

@@ -28,6 +28,8 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | my-cloud 私有云系统 | ✅ | 分离架构(客户端+服务器)、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
 | Window UI control_base 职责拆分 | ✅ | Mixin 组合模式重构、6个独立职责模块、单一职责原则、向后兼容、编译测试通过 |
 | CMake 构建优化 | ✅ | 默认启用 MSVC /MP 多线程编译、警告等级降至 /W1、修复 winsock/链接错误 |
+| file 模块 result 化 | ✅ | `mkdir`/`where` 迁移到 `mylib::result<T, E>`，ADL 错误描述，旧 API 兼容 |
+| 头文件循环依赖清理 | ✅ | AI/network、UI/Window control 双向循环解除；RHI shader_loader Pimpl 化 |
 
 ## 进行中
 

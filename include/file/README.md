@@ -84,8 +84,10 @@ int main() {
 int main() {
     // 创建目录
     auto result = file::mkdir("output/logs", true);  // 递归创建
-    if (result == file::mkdir_error::success) {
+    if (result.ok()) {
         std::cout << "目录创建成功" << std::endl;
+    } else {
+        std::cout << "目录创建失败: " << result.error_string() << std::endl;
     }
     
     // 遍历目录
@@ -112,7 +114,11 @@ int main() {
 int main() {
     // 按名称搜索
     file::where_options opts("*.cpp");
-    auto [results, err] = file::where("*.cpp", "src", opts);
+    auto result = file::where("*.cpp", "src", opts);
+    if (!result.ok()) {
+        std::cout << "搜索失败: " << result.error_string() << std::endl;
+        return -1;
+    }
     
     // 高级搜索：指定扩展名和大小范围
     file::where_options adv_opts;
@@ -121,7 +127,7 @@ int main() {
     adv_opts.max_size = 10000;
     adv_opts.recursive = true;
     
-    auto [files, error] = file::where("*", "project", adv_opts);
+    auto files = file::where("*", "project", adv_opts).value();
     for (const auto& p : files) {
         std::cout << p.string() << std::endl;
     }
@@ -191,6 +197,14 @@ file 模块
 
 ## 错误处理
 
+file 模块已接入项目统一错误处理机制 `mylib::result<T, E>`。
+
+| 函数 | 返回类型 | 说明 |
+|------|----------|------|
+| `mkdir(...)` | `mylib::result<void, mkdir_error>` | 失败时通过 `error_string()` 获取描述 |
+| `where(...)` | `mylib::result<std::vector<path>, where_error>` | 成功时通过 `value()` 获取结果列表 |
+| `dir(...)` | `std::vector<dir_entry>` | 保持原接口，错误时返回空列表 |
+
 ### mkdir_error
 
 | 值 | 说明 |
@@ -218,4 +232,4 @@ file 模块
 1. **编码转换**：读取文件时需指定正确的编码类型，否则可能出现乱码
 2. **路径格式**：使用 `std::filesystem::path` 处理路径，自动适配平台分隔符
 3. **文件搜索**：支持通配符模式（`*` 和 `?`）和正则表达式
-4. **错误处理**：所有函数都有对应的错误枚举类型，便于排查问题
+4. **错误处理**：新代码优先使用 `result.ok()` / `result.error_string()`；旧 `*_error_to_string` 函数保留兼容

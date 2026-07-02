@@ -361,7 +361,9 @@ private:
 - ✅ 内存无泄漏
 
 **参考实现：**
-- `old/UI/Window/image.h` - 已有完整实现，可参考移植
+- ~~`old/UI/Window/image.h` - 已有完整实现，可参考移植~~
+  > 该参考实现已随 `old/` 目录移除；当前实现位于 `include/UI/Window/control/model/image.h`。
+  > 如需查阅旧备份，可通过 Git 标签 `archive/old-backups-2026-07-02` 恢复。
 
 **依赖模块：**
 - `SDL2_image` - SDL2 后端图片加载

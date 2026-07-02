@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.8.0 · **最后更新**: 2026-06-27
+**版本**: v3.9.0 · **最后更新**: 2026-06-30
 
 ---
 
@@ -492,6 +492,12 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.9.1 (2026-07-02)**：头文件循环依赖清理
+  - 解除 `control.h` ↔ `control/model.h` 循环 include
+  - 移除 `control.h` 中的 `namespace ui` 别名定义块
+  - 补充 `scene.h` 缺失的 `control/model/console_output.h` 包含
+  - 修正 `control/model/i18n_label.h` 路径深度错误
 
 - **v3.6.0 (2026-06-21)**：窗口自适应拉伸布局引擎
   - **`stretch_mode` 枚举**（新增）：manual / fill / fill_h / fill_v / anchor

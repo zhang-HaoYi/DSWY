@@ -14,7 +14,6 @@
 #include "../core/ui_event.h"
 #include "../../../message/print.hpp"
 #include "../utils/geometry.h"
-#include "../control.h"
 
 namespace ui {
 namespace control {

@@ -17,9 +17,9 @@ RHI（Render Hardware Interface）模块是 My_lib 的渲染抽象层，提供�
 
 ### 版本信息
 
-- 版本：1.1.0
+- 版本：1.1.1
 - C++ 标准：C++20
-- 最后更新：2026-06-08
+- 最后更新：2026-07-02
 
 ---
 
@@ -399,6 +399,13 @@ try {
 
 ---
 
+## 头文件依赖清理
+
+RHI 模块持续推进头文件依赖瘦身，减少编译时间与模块耦合：
+
+- **`shader_loader.h` Pimpl 化** — 私有实现（STL 容器、线程、文件系统、LRU 缓存、监视线程）已迁入 `src/rhi/shader_loader.cpp`，头文件仅保留公有接口
+- **后续计划**：对 `asset_manager`、`command_queue`、`directx12/` 与 `opengl/` 后端核心类逐步实施 Pimpl 或前置声明，进一步降低后端头文件蛛网耦合
+
 ## 相关文档
 
 - [DirectX 12 后端](./directx12/README.md)
@@ -459,3 +466,10 @@ try {
 - 公有头 GL 泄漏修复：`rhi_ui_font_impl.h` / `rhi_ui_texture_impl.h` 移除 `GL/glew.h` 和 `GLuint`
 - `rhi_ui_texture_impl` 重构：GL 实现提取到 `.cpp`，头文件仅声明接口
 - `rhi_ui_context::present()` 内联 `glFlush()` 移至 `.cpp`
+
+**RHI 文本渲染增强（2026-06-30）：**
+- **文本布局**：`text_metrics` 新增 `wrap_text()`（CJK 感知像素级换行）+ `align_x()`（左/中/右对齐）
+- **字体回退**：`rhi_ui_font_impl` 新增 `m_fallback_fonts` 链，`get_glyph()` / `measure_text()` miss 时依次尝试备用字体
+- **SDF 圆角矩形**：`rhi_ui_renderer` 新增 SDF 着色器（`sdRoundedBox` 距离场），`draw_rounded_rect()` 自动选择 SDF 路径（单 drawcall）或几何降级（9 drawcall）
+- **SDF 文本渲染**：`rhi_ui_font_impl::set_sdf_mode()` 启用 SDF 字形纹理模式；`generate_sdf()` 从灰度位图生成有符号距离场（8-邻域距离传播）；SDF 文本着色器使用 `smoothstep` 抗锯齿，支持无损缩放
+- **`rhi_ui_context`** 新增 `minimize()` 空实现（修复抽象类实例化）

@@ -2,7 +2,7 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.6.0
+**版本**: 1.6.1
 **更新日期**: 2026-07-02
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
@@ -469,7 +469,7 @@ My_lib/
 │   ├── ModuleHelpers.cmake    # 模块辅助函数
 │   └── MylibUtils.cmake       # 工具函数
 ├── res/                       # 资源文件
-├── old/                       # 旧代码/备份归档
+├── old/                       # 旧代码/备份归档（已通过 Git tag `archive/old-backups-2026-07-02` 归档，本地目录已移除）
 ├── vcpkg.json                 # vcpkg 清单（依赖声明）
 ├── vcpkg-configuration.json   # vcpkg 配置（registry baseline）
 ├── CMakeLists.txt             # 主 CMake 文件
@@ -593,10 +593,11 @@ cmake --build --preset x64-debug --target my-cloud my-cloud-server
 
 ## 最近更新
 
-**最新版本**: 1.5.9 (2026-07-01)
+**最新版本**: 1.6.1 (2026-07-02)
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-07-02 | **技术债务清理 v1.6.1** — 统一错误处理机制（`mylib::result<T, E>`），解除 AI/network 与 UI/Window 头文件循环依赖，RHI `shader_loader` Pimpl 化，`old/` 备份目录归档移除，CMake 变量 `MYLIB_*` 复核统一 |
 | 2026-07-01 | **my-cloud 私有云系统** — 分离架构（客户端+服务器）、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
 | 2026-07-01 | **RHI WebUI 后端重写** — 分层架构（core/protocol/bridge/resources）、网络模块集成、WebGL 2.0命令翻译、可视化测试 |
 | 2026-07-01 | **Message Node 第三方库剥离** — httplib 替换为自实现网络库、组播发现、跨进程通信、14 项测试通过 |
@@ -625,6 +626,35 @@ cmake --build --preset x64-debug --target my-cloud my-cloud-server
 | 2026-06 | **CMake 构建系统重构** — vcpkg 清单模式自动回退、模块依赖独立化、Umbrella target `mylib` |
 
 **详细变更记录：** [CHANGELOG.md](./CHANGELOG.md)
+
+## 技术债务与工程规范
+
+本项目持续进行技术债务清理，保持代码健康和构建效率。
+
+### 统一错误处理
+
+- 统一类型：`mylib::result<T, E>`（定义于 [`include/mylib/result.hpp`](include/mylib/result.hpp)）
+- 默认错误码：`mylib::error_code`
+- 模块可保留领域错误枚举（如 `AI::network::network_error`、`file::mkdir_error`），通过 `mylib::result<T, 模块错误枚举>` 返回
+- 已完成迁移：`file/path.hpp` 的 `mkdir` / `where`
+- 待迁移模块：`network/platform`、`config`、`ai_network`、`AI/client`、`communication` 子模块等（详见 [CHANGELOG.md](./CHANGELOG.md)）
+
+### 头文件依赖规范
+
+- 优先使用前置声明替代 `#include`
+- 大型类/管理器使用 Pimpl 模式隔离实现细节
+- 禁止头文件循环依赖
+- 已完成：AI/network `network.h` ↔ `api/api.h`、UI/Window `control.h` ↔ `control/model.h`、RHI `shader_loader` Pimpl 化
+
+### CMake 变量命名
+
+- 统一使用 `MYLIB_*` 前缀
+- 当前主构建已无 `MY_*` 混用
+
+### 旧代码归档
+
+- 废弃代码通过 Git tag 归档，不再保留于主分支工作树
+- 归档标签：`archive/old-backups-2026-07-02`
 
 ## 开发文档
 
