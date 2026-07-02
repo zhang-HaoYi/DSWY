@@ -503,9 +503,14 @@ function moveFile() {
     if (data.ok) {
       showToast('已移动到: ' + dest, 'success');
       closeMoveModal();
-      loadFiles();
+      var destDir = dest.substring(0, dest.lastIndexOf('/')) || '/';
+      if (destDir !== currentPath) {
+        navigate(destDir);
+      } else {
+        loadFiles();
+      }
     } else {
-      showToast('移动失败', 'error');
+      showToast('移动失败，目标文件夹不存在', 'error');
     }
   }).catch(function(e) {
     showToast('移动失败: ' + e.message, 'error');

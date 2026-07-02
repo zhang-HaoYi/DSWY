@@ -179,8 +179,21 @@ bool StorageManager::move_file(uint64_t file_id, const std::string& new_path) {
         return false;
     }
 
-    std::string new_name;
+    std::string new_parent_path;
     size_t pos = new_path.find_last_of("/\\");
+    if (pos != std::string::npos) {
+        new_parent_path = new_path.substr(0, pos);
+    }
+    if (new_parent_path.empty()) new_parent_path = "/";
+
+    auto new_parent = database_->get_file_by_path(new_parent_path);
+    if (!new_parent.has_value()) {
+        LOG_ERROR("移动失败，目标文件夹不存在: {}", new_parent_path);
+        return false;
+    }
+
+    std::string new_name;
+    pos = new_path.find_last_of("/\\");
     if (pos != std::string::npos) {
         new_name = new_path.substr(pos + 1);
     } else {
@@ -194,23 +207,11 @@ bool StorageManager::move_file(uint64_t file_id, const std::string& new_path) {
     }
     if (old_parent_path.empty()) old_parent_path = "/";
 
-    std::string new_parent_path;
-    pos = new_path.find_last_of("/\\");
-    if (pos != std::string::npos) {
-        new_parent_path = new_path.substr(0, pos);
-    }
-    if (new_parent_path.empty()) new_parent_path = "/";
-
-    auto old_parent = database_->get_file_by_path(old_parent_path);
-    auto new_parent = database_->get_file_by_path(new_parent_path);
-
     FileMetadata updated = *file;
     updated.path = new_path;
     updated.name = new_name;
     updated.modified_time = std::time(nullptr);
-    if (new_parent.has_value()) {
-        updated.parent_id = new_parent->id;
-    }
+    updated.parent_id = new_parent->id;
 
     if (database_->update_file(updated)) {
         LOG_INFO("移动文件: {} -> {}", file->path, new_path);
