@@ -61,7 +61,7 @@ rhi::webui::http_response ApiServer::handle_request(const rhi::webui::http_reque
 
     if (req.path.rfind("/api/files", 0) == 0) {
         std::string sub = req.path.substr(10);
-        if (sub.empty() || sub == "/") sub = "/";
+        if (sub.empty()) sub = "/";
 
         if (req.method == "GET") {
             return handle_api_list(sub);
@@ -87,6 +87,7 @@ rhi::webui::http_response ApiServer::handle_request(const rhi::webui::http_reque
                 auto content = storage_->download_file(file->id);
                 if (content.has_value()) {
                     auto resp = rhi::webui::http_response::ok("application/octet-stream");
+                    resp.headers["Content-Disposition"] = "attachment; filename=\"" + file->name + "\"";
                     resp.body.assign(content->begin(), content->end());
                     return resp;
                 }
@@ -128,7 +129,6 @@ rhi::webui::http_response ApiServer::handle_api_upload(const std::string& path, 
     if (!storage_) return rhi::webui::http_response::internal_error();
 
     std::string full_path = path;
-    if (full_path == "/") full_path = "/";
 
     auto file_id = storage_->upload_file(full_path, body);
     if (file_id > 0) {
@@ -184,6 +184,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 .toolbar button:hover { background:#e8f0fe; border-color:#1a73e8; color:#1a73e8; }
 .toolbar button.primary { background:#1a73e8; color:#fff; border-color:#1a73e8; }
 .toolbar button.primary:hover { background:#1557b0; }
+.toolbar button:disabled { opacity:0.5; cursor:not-allowed; }
 .content { display:flex; height:calc(100vh - 110px); }
 .sidebar { width:200px; background:#fff; border-right:1px solid #e0e0e0; padding:12px 0; }
 .sidebar .item { padding:10px 20px; cursor:pointer; font-size:14px; display:flex; align-items:center; gap:10px; }
@@ -195,14 +196,15 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 .file-table th { text-align:left; padding:10px 12px; font-size:12px; color:#5f6368; border-bottom:1px solid #e0e0e0; font-weight:500; }
 .file-table td { padding:10px 12px; border-bottom:1px solid #f0f0f0; font-size:14px; }
 .file-table tr:hover { background:#f8f9fa; }
-.file-table .name { display:flex; align-items:center; gap:10px; }
+.file-table .name { display:flex; align-items:center; gap:10px; cursor:pointer; }
+.file-table .name:hover { color:#1a73e8; }
 .file-table .icon { font-size:20px; }
 .file-table .icon.dir { color:#fbbc04; }
 .file-table .icon.file { color:#5f6368; }
 .file-table .actions button { padding:4px 8px; font-size:12px; border:1px solid #dadce0; border-radius:4px; background:#fff; cursor:pointer; }
 .file-table .actions button:hover { background:#fce8e6; color:#d93025; border-color:#d93025; }
 .empty { text-align:center; padding:60px 20px; color:#5f6368; }
-.status-bar { position:fixed; bottom:0; left:0; right:0; background:#fff; border-top:1px solid #e0e0e0; padding:8px 24px; font-size:12px; color:#5f6368; display:flex; justify-content:space-between; }
+.status-bar { position:fixed; bottom:0; left:0; right:0; background:#fff; border-top:1px solid #e0e0e0; padding:8px 24px; font-size:12px; color:#5f6368; display:flex; justify-content:space-between; z-index:50; }
 .modal-overlay { display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,.5); z-index:100; align-items:center; justify-content:center; }
 .modal-overlay.active { display:flex; }
 .modal { background:#fff; border-radius:12px; padding:24px; width:400px; box-shadow:0 8px 32px rgba(0,0,0,.2); }
@@ -211,6 +213,10 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 .modal .btn-group { display:flex; gap:8px; justify-content:flex-end; }
 .modal button { padding:8px 16px; border-radius:6px; border:1px solid #dadce0; cursor:pointer; font-size:13px; }
 .modal button.primary { background:#1a73e8; color:#fff; border-color:#1a73e8; }
+.toast { position:fixed; top:20px; right:20px; padding:12px 20px; border-radius:8px; color:#fff; font-size:14px; z-index:200; animation:fadeIn .3s; }
+.toast.success { background:#34a853; }
+.toast.error { background:#d93025; }
+@keyframes fadeIn { from{opacity:0;transform:translateY(-10px)} to{opacity:1;transform:translateY(0)} }
 </style>
 </head>
 <body>
@@ -223,15 +229,15 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
   <button onclick="showMkdirModal()">+ 新建文件夹</button>
   <button class="primary" onclick="document.getElementById('fileInput').click()">↑ 上传文件</button>
   <input type="file" id="fileInput" multiple style="display:none" onchange="uploadFiles(this.files)">
-  <button onclick="refresh()">↻ 刷新</button>
+  <button onclick="loadFiles()">↻ 刷新</button>
 </div>
 <div class="content">
   <div class="sidebar">
     <div class="item active" onclick="navigate('/')"><span class="icon">📁</span>全部文件</div>
-    <div class="item" onclick="navigate('/')"><span class="icon">🖼️</span>图片</div>
-    <div class="item" onclick="navigate('/')"><span class="icon">🎬</span>视频</div>
-    <div class="item" onclick="navigate('/')"><span class="icon">📄</span>文档</div>
-    <div class="item" onclick="navigate('/')"><span class="icon">🎵</span>音乐</div>
+    <div class="item" onclick="filterByType('image')"><span class="icon">🖼️</span>图片</div>
+    <div class="item" onclick="filterByType('video')"><span class="icon">🎬</span>视频</div>
+    <div class="item" onclick="filterByType('doc')"><span class="icon">📄</span>文档</div>
+    <div class="item" onclick="filterByType('music')"><span class="icon">🎵</span>音乐</div>
   </div>
   <div class="file-list">
     <table class="file-table">
@@ -255,71 +261,195 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
     </div>
   </div>
 </div>
+<div class="toast" id="toast" style="display:none"></div>
 <script>
 var currentPath = '/';
+var allFiles = [];
+
 function navigate(path) {
   currentPath = path;
   document.getElementById('currentPath').textContent = path;
   document.getElementById('btnBack').disabled = (path === '/');
   loadFiles();
 }
+
 function goBack() {
   if (currentPath === '/') return;
   var parts = currentPath.split('/').filter(Boolean);
   parts.pop();
-  navigate('/' + parts.join('/') || '/');
+  navigate('/' + parts.join('/'));
 }
+
 function loadFiles() {
-  fetch('/api/files' + encodeURIComponent(currentPath)).then(r=>r.json()).then(files => {
-    var tbody = document.getElementById('fileList');
-    var empty = document.getElementById('emptyMsg');
-    tbody.innerHTML = '';
-    if (files.length === 0) { empty.style.display='block'; return; }
-    empty.style.display='none';
-    files.sort((a,b) => (b.type==='dir')-(a.type==='dir') || a.name.localeCompare(b.name));
-    files.forEach(f => {
-      var tr = document.createElement('tr');
-      var isDir = f.type === 'dir';
-      tr.innerHTML = '<td><div class="name"><span class="icon '+(isDir?'dir':'file')+'">'+(isDir?'📁':'📄')+'</span>'
-        +'<a href="#" onclick="navigate(\''+f.path+'\');return false">'+f.name+'</a></div></td>'
-        +'<td>'+(isDir?'-':formatSize(f.size))+'</td>'
-        +'<td>'+formatTime(f.modified)+'</td>'
-        +'<td class="actions">'+(isDir?'':'<button onclick="download(\''+f.path+'\')">下载</button> ')
-        +'<button onclick="del(\''+f.path+'\')">删除</button></td>';
-      tbody.appendChild(tr);
-    });
-    document.getElementById('fileCount').textContent = files.length + ' 项';
+  document.getElementById('statusText').textContent = '加载中...';
+  fetch('/api/files' + currentPath).then(function(r) {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }).then(function(files) {
+    allFiles = files;
+    renderFiles(files);
     document.getElementById('statusText').textContent = '就绪';
-  }).catch(e => {
-    document.getElementById('statusText').textContent = '加载失败: ' + e;
+  }).catch(function(e) {
+    document.getElementById('statusText').textContent = '加载失败: ' + e.message;
+    showToast('加载失败: ' + e.message, 'error');
   });
 }
-function formatSize(b) { if(b<1024)return b+'B'; if(b<1048576)return (b/1024).toFixed(1)+'KB'; if(b<1073741824)return (b/1048576).toFixed(1)+'MB'; return (b/1073741824).toFixed(2)+'GB'; }
-function formatTime(t) { if(!t)return '-'; var d=new Date(t*1000); return d.toLocaleDateString()+' '+d.toLocaleTimeString(); }
-function download(path) { window.open('/api/download'+path); }
-function del(path) {
-  if (!confirm('确定删除 '+path.split('/').pop()+' ?')) return;
-  fetch('/api/files'+path, {method:'DELETE'}).then(()=>loadFiles());
+
+function renderFiles(files) {
+  var tbody = document.getElementById('fileList');
+  var empty = document.getElementById('emptyMsg');
+  tbody.innerHTML = '';
+  if (files.length === 0) { empty.style.display='block'; return; }
+  empty.style.display='none';
+  files.sort(function(a,b) { return (b.type==='dir')-(a.type==='dir') || a.name.localeCompare(b.name); });
+  files.forEach(function(f) {
+    var tr = document.createElement('tr');
+    var isDir = f.type === 'dir';
+    var nameHtml = isDir
+      ? '<div class="name" onclick="navigate(\'' + escapeJs(f.path) + '\')"><span class="icon dir">📁</span>' + escapeHtml(f.name) + '</div>'
+      : '<div class="name"><span class="icon file">📄</span>' + escapeHtml(f.name) + '</div>';
+    tr.innerHTML = '<td>' + nameHtml + '</td>'
+      + '<td>' + (isDir ? '-' : formatSize(f.size)) + '</td>'
+      + '<td>' + formatTime(f.modified) + '</td>'
+      + '<td class="actions">'
+      + (isDir ? '' : '<button onclick="download(\'' + escapeJs(f.path) + '\')">下载</button> ')
+      + '<button onclick="del(\'' + escapeJs(f.path) + '\', \'' + escapeJs(f.name) + '\')">删除</button></td>';
+    tbody.appendChild(tr);
+  });
+  document.getElementById('fileCount').textContent = files.length + ' 项';
 }
+
+function filterByType(type) {
+  var exts = {
+    image: ['jpg','jpeg','png','gif','bmp','webp','svg'],
+    video: ['mp4','avi','mkv','mov','wmv','flv','webm'],
+    doc: ['txt','doc','docx','pdf','xls','xlsx','ppt','pptx','md','json','xml','csv'],
+    music: ['mp3','wav','flac','aac','ogg','wma','m4a']
+  };
+  var filtered = allFiles.filter(function(f) {
+    if (f.type === 'dir') return true;
+    var ext = f.name.split('.').pop().toLowerCase();
+    return exts[type] && exts[type].indexOf(ext) >= 0;
+  });
+  renderFiles(filtered);
+}
+
+function formatSize(b) {
+  if (b < 1024) return b + 'B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + 'KB';
+  if (b < 1073741824) return (b / 1048576).toFixed(1) + 'MB';
+  return (b / 1073741824).toFixed(2) + 'GB';
+}
+
+function formatTime(t) {
+  if (!t) return '-';
+  var d = new Date(t * 1000);
+  return d.toLocaleDateString() + ' ' + d.toLocaleTimeString();
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function escapeJs(s) {
+  return s.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+}
+
+function download(path) {
+  window.open('/api/download' + path);
+}
+
+function del(path, name) {
+  if (!confirm('确定删除 ' + name + ' ?')) return;
+  document.getElementById('statusText').textContent = '删除中...';
+  fetch('/api/files' + path, {method: 'DELETE'}).then(function(r) {
+    return r.json();
+  }).then(function(data) {
+    if (data.ok) {
+      showToast('已删除: ' + name, 'success');
+      loadFiles();
+    } else {
+      showToast('删除失败', 'error');
+    }
+  }).catch(function(e) {
+    showToast('删除失败: ' + e.message, 'error');
+  });
+}
+
 function uploadFiles(files) {
-  for (var i=0;i<files.length;i++) {
-    var f=files[i];
-    var reader=new FileReader();
-    reader.onload=function(e) {
-      fetch('/api/files'+currentPath+'/'+f.name, {method:'POST',body:e.target.result}).then(()=>loadFiles());
-    };
-    reader.readAsText(f);
+  if (!files || files.length === 0) return;
+  document.getElementById('statusText').textContent = '上传中...';
+  var pending = files.length;
+  var done = 0;
+  for (var i = 0; i < files.length; i++) {
+    (function(f) {
+      var reader = new FileReader();
+      reader.onload = function(e) {
+        var uploadPath = currentPath === '/' ? '/' + f.name : currentPath + '/' + f.name;
+        fetch('/api/files' + uploadPath, {method: 'POST', body: e.target.result}).then(function(r) {
+          return r.json();
+        }).then(function(data) {
+          done++;
+          document.getElementById('statusText').textContent = '上传中... ' + done + '/' + pending;
+          if (done === pending) {
+            showToast('上传完成: ' + pending + ' 个文件', 'success');
+            loadFiles();
+          }
+        }).catch(function(err) {
+          done++;
+          showToast('上传失败: ' + f.name, 'error');
+          if (done === pending) loadFiles();
+        });
+      };
+      reader.readAsArrayBuffer(f);
+    })(files[i]);
   }
 }
-function refresh() { loadFiles(); }
-function showMkdirModal() { document.getElementById('mkdirModal').classList.add('active'); document.getElementById('folderName').focus(); }
-function closeMkdirModal() { document.getElementById('mkdirModal').classList.remove('active'); }
-function createFolder() {
-  var name=document.getElementById('folderName').value.trim();
-  if(!name)return;
-  fetch('/api/mkdir'+currentPath+'/'+name, {method:'POST'}).then(()=>{closeMkdirModal();document.getElementById('folderName').value='';loadFiles();});
+
+function showMkdirModal() {
+  document.getElementById('mkdirModal').classList.add('active');
+  var input = document.getElementById('folderName');
+  input.value = '';
+  input.focus();
 }
-document.getElementById('folderName').addEventListener('keydown',function(e){if(e.key==='Enter')createFolder();if(e.key==='Escape')closeMkdirModal();});
+
+function closeMkdirModal() {
+  document.getElementById('mkdirModal').classList.remove('active');
+}
+
+function createFolder() {
+  var name = document.getElementById('folderName').value.trim();
+  if (!name) return;
+  var newPath = currentPath === '/' ? '/' + name : currentPath + '/' + name;
+  document.getElementById('statusText').textContent = '创建中...';
+  fetch('/api/mkdir' + newPath, {method: 'POST'}).then(function(r) {
+    return r.json();
+  }).then(function(data) {
+    if (data.ok) {
+      showToast('文件夹已创建: ' + name, 'success');
+      closeMkdirModal();
+      loadFiles();
+    } else {
+      showToast('创建失败', 'error');
+    }
+  }).catch(function(e) {
+    showToast('创建失败: ' + e.message, 'error');
+  });
+}
+
+function showToast(msg, type) {
+  var toast = document.getElementById('toast');
+  toast.textContent = msg;
+  toast.className = 'toast ' + (type || 'success');
+  toast.style.display = 'block';
+  setTimeout(function() { toast.style.display = 'none'; }, 3000);
+}
+
+document.getElementById('folderName').addEventListener('keydown', function(e) {
+  if (e.key === 'Enter') createFolder();
+  if (e.key === 'Escape') closeMkdirModal();
+});
+
 loadFiles();
 </script>
 </body>
