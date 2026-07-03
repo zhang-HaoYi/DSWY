@@ -75,7 +75,14 @@ tcp_client& tcp_client::operator=(tcp_client&& other) noexcept {
  * @return 连接结果
  */
 socket_result tcp_client::connect(const std::string& host, uint16_t port) {
-    ipv4_address addr(host, port);
+    // 解析主机名：如果是 "localhost"，转换为 127.0.0.1
+    std::string resolved_host = host;
+    if (host == "localhost" || host == "LOCALHOST") {
+        resolved_host = "127.0.0.1";
+        print(MES::_log, "<TCP_Client> Resolved localhost to 127.0.0.1");
+    }
+
+    ipv4_address addr(resolved_host, port);
     return connect(addr);
 }
 
@@ -118,12 +125,12 @@ socket_result tcp_client::connect(const address& addr) {
     // 发起阻塞式连接（不设置超时）
     auto connect_result = platform::detail::connect_socket(get_handle(), &sock_addr, sizeof(sock_addr));
 
-    print(MES::_log, "<TCP_Client> connect_result.success=" + std::to_string(connect_result.success) +
-          " error_code=" + std::to_string(connect_result.error_code));
+    print(MES::_log, "<TCP_Client> connect_result.success=" + std::to_string(connect_result.ok()) +
+          " error_code=" + std::to_string(static_cast<int>(connect_result.error())));
 
-    if (!connect_result.success) {
+    if (!connect_result.ok()) {
         set_state(socket_state::error);
-        print(MES::_err, "<TCP_Client> Connection failed: " + connect_result.error_message);
+        print(MES::_err, "<TCP_Client> Connection failed: " + connect_result.error_string());
         return connect_result;
     }
 

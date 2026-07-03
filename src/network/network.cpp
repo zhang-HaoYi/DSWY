@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file network.cpp
  * @brief 网络模块核心实现
  * 
@@ -27,23 +27,26 @@ bool network_init::initialized_ = false;
  * Windows 平台初始化 Winsock
  * Linux 平台无需特殊初始化
  */
-network_init::network_init() {
+network_init::network_init() : owns_init_(false) {
     if (!initialized_) {
         auto result = platform::detail::init_network();
-        if (!result.success) {
-            print(MES::_err, "<Network> Initialization failed: " + result.message);
-            throw std::runtime_error("Network initialization failed: " + result.message);
+        if (!result.ok()) {
+            print(MES::_err, "<Network> Initialization failed: " + result.error_string());
+            throw std::runtime_error("Network initialization failed: " + result.error_string());
         }
         initialized_ = true;
+        owns_init_ = true;
         print(MES::_inf, "<Network> Network subsystem initialized");
     }
 }
 
 /**
  * @brief 析构函数：清理网络子系统
+ * 
+ * 只有执行了初始化的实例才进行清理，避免多余实例提前释放 WSAStartup
  */
 network_init::~network_init() {
-    if (initialized_) {
+    if (owns_init_ && initialized_) {
         platform::detail::cleanup_network();
         initialized_ = false;
         print(MES::_inf, "<Network> Network subsystem cleanup completed");

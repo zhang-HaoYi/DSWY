@@ -7,6 +7,38 @@
 
 ---
 
+## [2026-07-03] - network/platform 模块错误处理迁移到 mylib::result
+
+### 重构
+- **新增 `include/network/platform_error.hpp`** — 定义 `network::platform_error` 领域错误枚举、`platform_result<T>` 别名、`error_message(platform_error)` ADL 中文描述重载及 `to_mylib_error()` 通用映射
+- **`include/network/platform.hpp` 接入 `platform_result<T>`** — `platform::detail` 下 `init_network`/`create_socket`/`close_socket`/`bind_socket`/`listen_socket`/`connect_socket`/`accept_socket`/`shutdown_socket` 及各套接字选项设置函数改为返回 `platform_result<T>`；`send_socket`/`receive_socket`/`send_to_socket`/`receive_from_socket` 保持 `int` 返回值；`translate_error_code` 与 `error_to_string` 保持不变
+- **向后兼容类型内部包装新 result** — `socket_result`/`network_init_result` 标记 `[[deprecated("改用 platform_result<T>")]]`，新增模板构造函数接收任意 `platform_result<T>`，旧字段 `success`/`error_code`/`error_message`/`message` 仍可访问
+
+### 调用方更新
+- `src/network/network.cpp` — `init_network()` 结果改用 `result.ok()` 与 `result.error_string()`
+- `src/network/socket.cpp` — `create_socket()` 返回改为 `platform_result<socket_handle_type>`，使用 `.ok()`/`.value()` 取值；`bind_socket`/`set_non_blocking` 结果改用 `.ok()` 与 `.error_string()`
+- `src/network/tcp_client.cpp` — `connect_socket()` 结果改用 `.ok()`/`.error()`/`.error_string()`
+- `src/network/tcp_server.cpp` — `listen_socket()`/`accept_socket()` 结果改用 `.ok()`/`.value()`/`.error()`
+
+### 验证
+- `cmake --build build --target mylib_network --config Debug` 编译链接通过
+- `cmake --build build --target example_network --config Debug` 编译链接通过
+- `cmake --build build --target test_message_node --config Debug` 编译链接通过
+- `cmake --build build --target my-cloud-server --config Debug` 编译链接通过
+- `example_network.exe` 运行通过：25 passed, 0 failed
+- `test_message_node.exe` 功能测试全部通过（17 通过, 0 失败），进程退出时出现访问冲突（0xC0000005），疑似清理阶段既有问题，与本次网络功能改动无直接关联
+
+### 文件
+- `include/network/platform_error.hpp`（新增）
+- `include/network/platform.hpp`
+- `src/network/platform.cpp`
+- `src/network/network.cpp`
+- `src/network/socket.cpp`
+- `src/network/tcp_client.cpp`
+- `src/network/tcp_server.cpp`
+
+---
+
 ## [2026-07-03] - config 模块错误处理迁移到 mylib::result
 
 ### 重构

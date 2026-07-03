@@ -31,10 +31,11 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | file 模块 result 化 | ✅ | `mkdir`/`where` 迁移到 `mylib::result<T, E>`，ADL 错误描述，旧 API 兼容 |
 | 头文件循环依赖清理 | ✅ | AI/network、UI/Window control 双向循环解除；RHI shader_loader Pimpl 化 |
 | config 模块 result 化 | ✅ | `ConfigManager`/`LanguageManager` 接入 `mylib::result<T, config::error>`，调用方与文档同步更新 |
+| network/platform 模块 result 化 | ✅ | `platform::detail` 返回 `platform_result<T>`，`socket_result`/`network_init_result` 内部包装新 result，保持向后兼容 |
 
 ## 进行中
 
-- **全局 result 化迁移** — 按计划逐步迁移 network/platform、AI/client、communication、ai_network 模块的错误处理到 `mylib::result<T, E>`（config 已完成）
+- **全局 result 化迁移** — network/platform 已完成；继续迁移 AI/client、communication、ai_network 等模块的错误处理到 `mylib::result<T, E>`
 
 ## 待完成
 

@@ -51,7 +51,7 @@ socket_result tcp_server::listen(uint16_t port, const std::string& host, int bac
     }
 
     auto listen_result = platform::detail::listen_socket(base_socket_.get_handle(), backlog);
-    if (!listen_result.success) {
+    if (!listen_result.ok()) {
         return listen_result;
     }
 
@@ -127,23 +127,22 @@ void tcp_server::accept_loop() {
         size_t addr_len = sizeof(client_addr);
 
         try {
-            handle_type client_socket = platform::detail::accept_socket(base_socket_.get_handle(), &client_addr, &addr_len);
+            auto accept_result = platform::detail::accept_socket(base_socket_.get_handle(), &client_addr, &addr_len);
 
-            if (client_socket == SOCKET_INVALID) {
-#if NETWORK_PLATFORM_WINDOWS
-                int err = WSAGetLastError();
-                if (err == WSAEINTR || err == WSAEWOULDBLOCK) {
+            if (!accept_result.ok()) {
+                if (accept_result.error() == platform_error::would_block) {
                     if (running_) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     }
                     continue;
                 }
-#endif
                 if (running_) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 }
                 continue;
             }
+
+            handle_type client_socket = accept_result.value();
 
             address addr(ntohl(client_addr.sin_addr.s_addr), ntohs(client_addr.sin_port));
             print(MES::_log, "<TCP_Server> Client connected from " + addr.to_string());

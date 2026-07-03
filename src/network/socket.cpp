@@ -59,11 +59,12 @@ socket_result socket::open() {
     int type = (protocol_ == protocol_type::tcp) ? SOCK_STREAM : SOCK_DGRAM;
     int protocol = (protocol_ == protocol_type::tcp) ? IPPROTO_TCP : IPPROTO_UDP;
 
-    handle_ = platform::detail::create_socket(domain, type, protocol);
-    if (handle_ == SOCKET_INVALID) {
+    auto create_result = platform::detail::create_socket(domain, type, protocol);
+    if (!create_result.ok()) {
         state_ = socket_state::error;
-        return platform::detail::get_last_error();
+        return create_result;
     }
+    handle_ = create_result.value();
 
     owns_handle_ = true;
     state_ = socket_state::opened;
@@ -167,17 +168,17 @@ socket_result socket::bind(const address& addr) {
     print(MES::_log, "<Socket> Attempting to bind to " + std::string(addr_str));
 
     auto result = platform::detail::bind_socket(handle_, &sock_addr, sizeof(sock_addr));
-    if (!result.success) {
+    if (!result.ok()) {
         state_ = socket_state::error;
-        print(MES::_err, "<Socket> Bind failed: " + result.error_message + " (code=" + std::to_string(result.error_code) + ")");
-        handle_error("bind failed: " + result.error_message);
+        print(MES::_err, "<Socket> Bind failed: " + result.error_string() + " (code=" + std::to_string(static_cast<int>(result.error())) + ")");
+        handle_error("bind failed: " + result.error_string());
         return result;
     }
 
     if (config_.non_blocking) {
         auto nb_result = platform::detail::set_non_blocking(handle_, true);
-        if (!nb_result.success) {
-            print(MES::_war, "<Socket> Failed to set non-blocking mode: " + nb_result.error_message);
+        if (!nb_result.ok()) {
+            print(MES::_war, "<Socket> Failed to set non-blocking mode: " + nb_result.error_string());
         }
     }
 
