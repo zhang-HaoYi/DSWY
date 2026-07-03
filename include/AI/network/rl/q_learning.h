@@ -9,6 +9,7 @@
 #include <optional>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include "../core/error.h"
 
 namespace AI::network::rl {
 
@@ -248,24 +249,35 @@ public:
         }
     }
 
-    bool save(const std::string& filename) const {
+    AI::network::result<void> save(const std::string& filename) const {
         std::ofstream file(filename);
         if (!file.is_open()) {
-            return false;
+            return AI::network::result<void>::failure(
+                AI::network::network_error::file_write_error,
+                "无法打开文件进行写入: " + filename);
         }
         file << to_json().dump(2);
-        return true;
+        return AI::network::result<void>::success();
     }
 
-    bool load(const std::string& filename) {
+    AI::network::result<void> load(const std::string& filename) {
         std::ifstream file(filename);
         if (!file.is_open()) {
-            return false;
+            return AI::network::result<void>::failure(
+                AI::network::network_error::file_not_found,
+                "无法打开文件进行读取: " + filename);
         }
-        nlohmann::json j;
-        file >> j;
-        from_json(j);
-        return true;
+        try {
+            nlohmann::json j;
+            file >> j;
+            from_json(j);
+        }
+        catch (const std::exception& e) {
+            return AI::network::result<void>::failure(
+                AI::network::network_error::serialization_error,
+                std::string("加载失败: ") + e.what());
+        }
+        return AI::network::result<void>::success();
     }
 };
 

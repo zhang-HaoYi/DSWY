@@ -10,12 +10,14 @@
 #pragma once
 
 #include "quantization.h"
+#include "error.h"
 #include <vector>
 #include <string>
 #include <cstdint>
 #include <memory>
 #include <functional>
-#include <stdexcept>
+#include <algorithm>
+#include <random>
 
 namespace AI {
 namespace network {
@@ -124,6 +126,7 @@ public:
                 const std::vector<float>& data)
         : m_shape(shape), m_dtype(quantization_type::F32), m_data(data) {
         if (data.size() != shape.nelements()) {
+            // 构造函数无法返回 result，保留异常以提示致命错误
             throw std::runtime_error("数据大小与形状不匹配");
         }
     }
@@ -192,24 +195,30 @@ public:
     }
 
     // Reshape（不改变数据）
-    tensor_data reshape(const tensor_shape& new_shape) const {
+    result<tensor_data> reshape(const tensor_shape& new_shape) const {
         if (new_shape.nelements() != m_shape.nelements()) {
-            throw std::runtime_error("Reshape 大小不匹配");
+            return result<tensor_data>::failure(
+                network_error::dimension_mismatch,
+                "Reshape 大小不匹配");
         }
-        tensor_data result;
-        result.m_shape = new_shape;
-        result.m_dtype = m_dtype;
-        result.m_data = m_data;
-        return result;
+        tensor_data out;
+        out.m_shape = new_shape;
+        out.m_dtype = m_dtype;
+        out.m_data = m_data;
+        return result<tensor_data>::success(std::move(out));
     }
 
     // 切片（沿第 0 维）
-    tensor_data slice(size_t start, size_t end) const {
+    result<tensor_data> slice(size_t start, size_t end) const {
         if (m_shape.ndim() == 0) {
-            throw std::runtime_error("无法对 0 维张量切片");
+            return result<tensor_data>::failure(
+                network_error::invalid_dimension,
+                "无法对 0 维张量切片");
         }
         if (start >= end || end > m_shape[0]) {
-            throw std::runtime_error("切片范围无效");
+            return result<tensor_data>::failure(
+                network_error::out_of_range,
+                "切片范围无效");
         }
 
         size_t slice_size = m_shape.nelements() / m_shape[0];
@@ -218,67 +227,73 @@ public:
         tensor_shape new_shape = m_shape;
         new_shape.dims[0] = slice_count;
 
-        tensor_data result;
-        result.resize(new_shape, m_dtype);
+        tensor_data out;
+        out.resize(new_shape, m_dtype);
 
         size_t src_offset = start * slice_size;
         std::copy(m_data.begin() + src_offset,
                  m_data.begin() + src_offset + slice_count * slice_size,
-                 result.m_data.begin());
+                 out.m_data.begin());
 
-        return result;
+        return result<tensor_data>::success(std::move(out));
     }
 
     // 转置（仅支持 2D）
-    tensor_data transpose() const {
+    result<tensor_data> transpose() const {
         if (m_shape.ndim() != 2) {
-            throw std::runtime_error("转置仅支持 2D 张量");
+            return result<tensor_data>::failure(
+                network_error::invalid_dimension,
+                "转置仅支持 2D 张量");
         }
 
         size_t rows = m_shape[0];
         size_t cols = m_shape[1];
 
         tensor_shape new_shape({cols, rows});
-        tensor_data result;
-        result.resize(new_shape, m_dtype);
+        tensor_data out;
+        out.resize(new_shape, m_dtype);
 
         for (size_t i = 0; i < rows; ++i) {
             for (size_t j = 0; j < cols; ++j) {
-                result.at({j, i}) = this->at({i, j});
+                out.at({j, i}) = this->at({i, j});
             }
         }
 
-        return result;
+        return result<tensor_data>::success(std::move(out));
     }
 
     // ========== 数学运算 ==========
 
     // 逐元素加法
-    tensor_data operator+(const tensor_data& other) const {
+    result<tensor_data> operator+(const tensor_data& other) const {
         if (m_shape != other.m_shape) {
-            throw std::runtime_error("形状不匹配");
+            return result<tensor_data>::failure(
+                network_error::dimension_mismatch,
+                "形状不匹配");
         }
 
-        tensor_data result;
-        result.resize(m_shape, m_dtype);
+        tensor_data out;
+        out.resize(m_shape, m_dtype);
         for (size_t i = 0; i < m_data.size(); ++i) {
-            result.m_data[i] = m_data[i] + other.m_data[i];
+            out.m_data[i] = m_data[i] + other.m_data[i];
         }
-        return result;
+        return result<tensor_data>::success(std::move(out));
     }
 
     // 逐元素减法
-    tensor_data operator-(const tensor_data& other) const {
+    result<tensor_data> operator-(const tensor_data& other) const {
         if (m_shape != other.m_shape) {
-            throw std::runtime_error("形状不匹配");
+            return result<tensor_data>::failure(
+                network_error::dimension_mismatch,
+                "形状不匹配");
         }
 
-        tensor_data result;
-        result.resize(m_shape, m_dtype);
+        tensor_data out;
+        out.resize(m_shape, m_dtype);
         for (size_t i = 0; i < m_data.size(); ++i) {
-            result.m_data[i] = m_data[i] - other.m_data[i];
+            out.m_data[i] = m_data[i] - other.m_data[i];
         }
-        return result;
+        return result<tensor_data>::success(std::move(out));
     }
 
     // 标量乘法
@@ -292,28 +307,36 @@ public:
     }
 
     // 点积（1D 张量）
-    float dot(const tensor_data& other) const {
+    result<float> dot(const tensor_data& other) const {
         if (m_shape.ndim() != 1 || other.m_shape.ndim() != 1) {
-            throw std::runtime_error("点积仅支持 1D 张量");
+            return result<float>::failure(
+                network_error::invalid_dimension,
+                "点积仅支持 1D 张量");
         }
         if (m_shape != other.m_shape) {
-            throw std::runtime_error("形状不匹配");
+            return result<float>::failure(
+                network_error::dimension_mismatch,
+                "形状不匹配");
         }
 
         float sum = 0.0f;
         for (size_t i = 0; i < m_data.size(); ++i) {
             sum += m_data[i] * other.m_data[i];
         }
-        return sum;
+        return result<float>::success(sum);
     }
 
     // 矩阵乘法（2D 张量）
-    tensor_data matmul(const tensor_data& other) const {
+    result<tensor_data> matmul(const tensor_data& other) const {
         if (m_shape.ndim() != 2 || other.m_shape.ndim() != 2) {
-            throw std::runtime_error("矩阵乘法仅支持 2D 张量");
+            return result<tensor_data>::failure(
+                network_error::invalid_dimension,
+                "矩阵乘法仅支持 2D 张量");
         }
         if (m_shape[1] != other.m_shape[0]) {
-            throw std::runtime_error("矩阵维度不匹配");
+            return result<tensor_data>::failure(
+                network_error::dimension_mismatch,
+                "矩阵维度不匹配");
         }
 
         size_t M = m_shape[0];
@@ -321,8 +344,8 @@ public:
         size_t N = other.m_shape[1];
 
         tensor_shape result_shape({M, N});
-        tensor_data result;
-        result.resize(result_shape, m_dtype);
+        tensor_data out;
+        out.resize(result_shape, m_dtype);
 
         for (size_t i = 0; i < M; ++i) {
             for (size_t j = 0; j < N; ++j) {
@@ -330,11 +353,11 @@ public:
                 for (size_t k = 0; k < K; ++k) {
                     sum += this->at({i, k}) * other.at({k, j});
                 }
-                result.at({i, j}) = sum;
+                out.at({i, j}) = sum;
             }
         }
 
-        return result;
+        return result<tensor_data>::success(std::move(out));
     }
 
 private:

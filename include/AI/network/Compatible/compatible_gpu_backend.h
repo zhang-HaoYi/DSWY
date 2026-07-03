@@ -174,12 +174,12 @@ public:
         }
     }
     
-    bool upload(gpu_buffer& buf) {
+    result<void> upload(gpu_buffer& buf) {
         std::lock_guard<std::recursive_mutex> lock(mtx_);
         return m_gpu_backend.upload_to_gpu(buf);
     }
-    
-    bool download(gpu_buffer& buf) {
+
+    result<void> download(gpu_buffer& buf) {
         std::lock_guard<std::recursive_mutex> lock(mtx_);
         return m_gpu_backend.download_from_gpu(buf);
     }
@@ -198,14 +198,18 @@ public:
     // 预期加速比：10-50倍（相比CPU实现）
 
     // 池化操作（GPU加速）
-    bool run_max_pool_same(const std::vector<float>& input, std::vector<float>& output,
+    result<void> run_max_pool_same(const std::vector<float>& input, std::vector<float>& output,
                            int batch_size, int channels, int height, int width, int pool_size) {
         std::lock_guard<std::recursive_mutex> lock(mtx_);
         m_stats.total_ops++;
 
         if (!m_gpu_available) {
             m_stats.cpu_fallbacks++;
-            return run_max_pool_cpu(input, output, batch_size, channels, height, width, pool_size);
+            if (!run_max_pool_cpu(input, output, batch_size, channels, height, width, pool_size)) {
+                return result<void>::failure(
+                    network_error::gpu_error, "MaxPool CPU回退失败");
+            }
+            return result<void>::success();
         }
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -215,9 +219,13 @@ public:
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatcher->dispatch_max_pool2d_same(
+            auto r = m_dispatcher->dispatch_max_pool2d_same(
                 input, output, batch_size, channels, height, width, pool_size
             );
+            success = r.ok();
+            if (!success) {
+                print(MES::_war, "<Compatible_GPU> MaxPool GPU dispatch失败: " + r.error_string());
+            }
         }
 
         if (!success) {
@@ -237,19 +245,27 @@ public:
             m_stats.total_cpu_time_ms += elapsed;
         }
 
-        return success;
+        if (!success) {
+            return result<void>::failure(
+                network_error::gpu_error, "MaxPool执行失败（CPU回退也失败）");
+        }
+        return result<void>::success();
     }
     
     // 拼接操作（GPU加速）
-    bool run_concat_2(const std::vector<float>& tensor_a, const std::vector<float>& tensor_b,
+    result<void> run_concat_2(const std::vector<float>& tensor_a, const std::vector<float>& tensor_b,
                       std::vector<float>& output, int batch_size,
                       int channels_a, int channels_b, int height, int width) {
         m_stats.total_ops++;
 
         if (!m_gpu_available) {
             m_stats.cpu_fallbacks++;
-            return run_concat_2_cpu(tensor_a, tensor_b, output,
-                                   batch_size, channels_a, channels_b, height, width);
+            if (!run_concat_2_cpu(tensor_a, tensor_b, output,
+                                 batch_size, channels_a, channels_b, height, width)) {
+                return result<void>::failure(
+                    network_error::gpu_error, "Concat2 CPU回退失败");
+            }
+            return result<void>::success();
         }
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -259,10 +275,14 @@ public:
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatcher->dispatch_concat_2(
+            auto r = m_dispatcher->dispatch_concat_2(
                 tensor_a, tensor_b, output,
                 batch_size, channels_a, channels_b, height, width
             );
+            success = r.ok();
+            if (!success) {
+                print(MES::_war, "<Compatible_GPU> Concat2 GPU dispatch失败: " + r.error_string());
+            }
         }
 
         if (!success) {
@@ -283,17 +303,25 @@ public:
             m_stats.total_cpu_time_ms += elapsed;
         }
 
-        return success;
+        if (!success) {
+            return result<void>::failure(
+                network_error::gpu_error, "Concat2执行失败（CPU回退也失败）");
+        }
+        return result<void>::success();
     }
     
     // DFL解码操作（GPU加速）
-    bool run_dfl_decode(const std::vector<float>& feature_map, std::vector<float>& decoded,
+    result<void> run_dfl_decode(const std::vector<float>& feature_map, std::vector<float>& decoded,
                         int batch_size, int height, int width, int channels,
                         int reg_max, int stride) {
          if (!m_gpu_available) {
             m_stats.cpu_fallbacks++;
-            return run_dfl_decode_cpu(feature_map, decoded,
-                                     batch_size, height, width, channels, reg_max, stride);
+            if (!run_dfl_decode_cpu(feature_map, decoded,
+                                   batch_size, height, width, channels, reg_max, stride)) {
+                return result<void>::failure(
+                    network_error::gpu_error, "DFL解码 CPU回退失败");
+            }
+            return result<void>::success();
         }
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -303,10 +331,14 @@ public:
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatcher->dispatch_dfl_decode(
+            auto r = m_dispatcher->dispatch_dfl_decode(
                 feature_map, decoded,
                 batch_size, height, width, channels, reg_max, stride
             );
+            success = r.ok();
+            if (!success) {
+                print(MES::_war, "<Compatible_GPU> DFL解码 GPU dispatch失败: " + r.error_string());
+            }
         }
 
         if (!success) {
@@ -327,11 +359,15 @@ public:
             m_stats.total_cpu_time_ms += elapsed;
         }
 
-        return success;
+        if (!success) {
+            return result<void>::failure(
+                network_error::gpu_error, "DFL解码执行失败（CPU回退也失败）");
+        }
+        return result<void>::success();
     }
     
     // Sigmoid激活函数（GPU加速）
-    bool run_sigmoid(const std::vector<float>& input, std::vector<float>& output) {
+    result<void> run_sigmoid(const std::vector<float>& input, std::vector<float>& output) {
         m_stats.total_ops++;
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -341,7 +377,11 @@ public:
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatcher->dispatch_sigmoid(input, output);
+            auto r = m_dispatcher->dispatch_sigmoid(input, output);
+            success = r.ok();
+            if (!success) {
+                print(MES::_war, "<Compatible_GPU> Sigmoid GPU dispatch失败: " + r.error_string());
+            }
         }
 
         if (!success) {
@@ -365,11 +405,11 @@ public:
             m_stats.total_cpu_time_ms += elapsed;
         }
 
-        return success;
+        return result<void>::success();
     }
     
     // SiLU激活函数（GPU加速）
-    bool run_silu(const std::vector<float>& input, std::vector<float>& output) {
+    result<void> run_silu(const std::vector<float>& input, std::vector<float>& output) {
         std::lock_guard<std::recursive_mutex> lock(mtx_);
         m_stats.total_ops++;
 
@@ -380,7 +420,11 @@ public:
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatcher->dispatch_silu(input, output);
+            auto r = m_dispatcher->dispatch_silu(input, output);
+            success = r.ok();
+            if (!success) {
+                print(MES::_war, "<Compatible_GPU> SiLU GPU dispatch失败: " + r.error_string());
+            }
         }
 
         if (!success) {
@@ -405,11 +449,11 @@ public:
             m_stats.total_cpu_time_ms += elapsed;
         }
 
-        return success;
+        return result<void>::success();
     }
     
     // 逐元素加法（残差连接，GPU加速）
-    bool run_elementwise_add(const std::vector<float>& a, const std::vector<float>& b,
+    result<void> run_elementwise_add(const std::vector<float>& a, const std::vector<float>& b,
                              std::vector<float>& output) {
        auto start = std::chrono::high_resolution_clock::now();
 
@@ -418,7 +462,11 @@ public:
         bool success = false;
 
         if (use_gpu) {
-            success = m_dispatcher->dispatch_elementwise_add(a, b, output);
+            auto r = m_dispatcher->dispatch_elementwise_add(a, b, output);
+            success = r.ok();
+            if (!success) {
+                print(MES::_war, "<Compatible_GPU> ElementwiseAdd GPU dispatch失败: " + r.error_string());
+            }
         }
 
         if (!success) {
@@ -442,9 +490,213 @@ public:
             m_stats.total_cpu_time_ms += elapsed;
         }
 
-        return success;
+        return result<void>::success();
     }
-    
+
+    // ========== 反向传播操作 ==========
+
+    // Conv2d 反向传播
+    result<void> run_conv2d_backward(
+        const std::vector<float>& input,
+        const std::vector<float>& weights,
+        const std::vector<float>& grad_output,
+        std::vector<float>& grad_input,
+        std::vector<float>& grad_weights,
+        std::vector<float>& grad_bias,
+        int batch, int in_channels, int out_channels,
+        int height, int width, int kernel_size, int stride, int padding,
+        int out_height, int out_width
+    ) {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
+        m_stats.total_ops++;
+
+        auto start = std::chrono::high_resolution_clock::now();
+
+        bool use_gpu = m_gpu_available && m_dispatcher && m_dispatcher->is_ready();
+        bool success = false;
+
+        if (use_gpu) {
+            auto r = m_dispatcher->dispatch_conv2d_backward(
+                input, weights, grad_output,
+                grad_input, grad_weights, grad_bias,
+                batch, in_channels, out_channels, height, width,
+                kernel_size, stride, padding, out_height, out_width);
+            success = r.ok();
+            if (!success) {
+                print(MES::_war, "<Compatible_GPU> Conv2d backward GPU dispatch失败: " + r.error_string());
+            }
+        }
+
+        if (!success) {
+            // GPU失败，回退到CPU（仅计算grad_input）
+            m_stats.cpu_fallbacks++;
+            grad_input.assign(input.size(), 0.0f);
+            for (int b = 0; b < batch; b++) {
+                for (int oc = 0; oc < out_channels; oc++) {
+                    for (int oy = 0; oy < out_height; oy++) {
+                        for (int ox = 0; ox < out_width; ox++) {
+                            int go_idx = ((b * out_channels + oc) * out_height + oy) * out_width + ox;
+                            float g = grad_output[go_idx];
+                            for (int ic = 0; ic < in_channels; ic++) {
+                                for (int ky = 0; ky < kernel_size; ky++) {
+                                    for (int kx = 0; kx < kernel_size; kx++) {
+                                        int in_y = oy * stride + ky - padding;
+                                        int in_x = ox * stride + kx - padding;
+                                        if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+                                            int in_idx = ((b * in_channels + ic) * height + in_y) * width + in_x;
+                                            int w_idx = ((oc * in_channels + ic) * kernel_size + ky) * kernel_size + kx;
+                                            grad_input[in_idx] += g * weights[w_idx];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            success = true;
+        } else {
+            m_stats.gpu_ops++;
+        }
+
+        auto end = std::chrono::high_resolution_clock::now();
+        float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
+
+        if (success && use_gpu) {
+            m_stats.total_gpu_time_ms += elapsed;
+        } else {
+            m_stats.total_cpu_time_ms += elapsed;
+        }
+
+        return result<void>::success();
+    }
+
+    // MaxPool2d 反向传播
+    result<void> run_maxpool_backward(
+        const std::vector<float>& input,
+        const std::vector<float>& grad_output,
+        std::vector<float>& grad_input,
+        int channels, int height, int width,
+        int pool_size, int stride, int out_height, int out_width
+    ) {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
+        m_stats.total_ops++;
+
+        auto start = std::chrono::high_resolution_clock::now();
+
+        bool use_gpu = m_gpu_available && m_dispatcher && m_dispatcher->is_ready();
+        bool success = false;
+
+        if (use_gpu) {
+            auto r = m_dispatcher->dispatch_maxpool_backward(
+                input, grad_output, grad_input,
+                channels, height, width, pool_size, stride, out_height, out_width);
+            success = r.ok();
+            if (!success) {
+                print(MES::_war, "<Compatible_GPU> MaxPool backward GPU dispatch失败: " + r.error_string());
+            }
+        }
+
+        if (!success) {
+            // GPU失败，回退到CPU
+            m_stats.cpu_fallbacks++;
+            grad_input.assign(input.size(), 0.0f);
+            for (int c = 0; c < channels; c++) {
+                for (int oy = 0; oy < out_height; oy++) {
+                    for (int ox = 0; ox < out_width; ox++) {
+                        float max_val = -1e38f;
+                        int max_idx = -1;
+                        for (int py = 0; py < pool_size; py++) {
+                            for (int px = 0; px < pool_size; px++) {
+                                int in_y = oy * stride + py;
+                                int in_x = ox * stride + px;
+                                if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+                                    int in_idx = (c * height + in_y) * width + in_x;
+                                    if (input[in_idx] > max_val) {
+                                        max_val = input[in_idx];
+                                        max_idx = in_idx;
+                                    }
+                                }
+                            }
+                        }
+                        if (max_idx >= 0) {
+                            grad_input[max_idx] += grad_output[(c * out_height + oy) * out_width + ox];
+                        }
+                    }
+                }
+            }
+            success = true;
+        } else {
+            m_stats.gpu_ops++;
+        }
+
+        auto end = std::chrono::high_resolution_clock::now();
+        float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
+
+        if (success && use_gpu) {
+            m_stats.total_gpu_time_ms += elapsed;
+        } else {
+            m_stats.total_cpu_time_ms += elapsed;
+        }
+
+        return result<void>::success();
+    }
+
+    // Activation 反向传播
+    result<void> run_activation_backward(
+        const std::vector<float>& input,
+        const std::vector<float>& grad_output,
+        std::vector<float>& grad_input,
+        int element_count, int act_type, float alpha = 0.01f
+    ) {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
+        m_stats.total_ops++;
+
+        auto start = std::chrono::high_resolution_clock::now();
+
+        bool use_gpu = m_gpu_available && m_dispatcher && m_dispatcher->is_ready();
+        bool success = false;
+
+        if (use_gpu) {
+            auto r = m_dispatcher->dispatch_activation_backward(
+                input, grad_output, grad_input, element_count, act_type, alpha);
+            success = r.ok();
+            if (!success) {
+                print(MES::_war, "<Compatible_GPU> Activation backward GPU dispatch失败: " + r.error_string());
+            }
+        }
+
+        if (!success) {
+            // GPU失败，回退到CPU
+            m_stats.cpu_fallbacks++;
+            grad_input.resize(element_count);
+            for (int i = 0; i < element_count; i++) {
+                float x = input[i];
+                float g = grad_output[i];
+                float grad = g;
+                if (act_type == 0) grad = (x > 0) ? g : 0;
+                else if (act_type == 3) grad = (x > 0) ? g : alpha * g;
+                else if (act_type == 6) { float s = 1.0f/(1.0f+exp(-x)); grad = s*(1-s)*g; }
+                else if (act_type == 2) { float t = tanh(x); grad = (1-t*t)*g; }
+                grad_input[i] = grad;
+            }
+            success = true;
+        } else {
+            m_stats.gpu_ops++;
+        }
+
+        auto end = std::chrono::high_resolution_clock::now();
+        float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
+
+        if (success && use_gpu) {
+            m_stats.total_gpu_time_ms += elapsed;
+        } else {
+            m_stats.total_cpu_time_ms += elapsed;
+        }
+
+        return result<void>::success();
+    }
+
     // ========== 性能测试 ==========
     
     std::string benchmark() {

@@ -40,20 +40,20 @@ public:
     ~gpu_dispatcher() = default;
 
     // 初始化dispatcher
-    bool initialize(gpu_backend& backend) {
+    result<void> initialize(gpu_backend& backend) {
         backend_ = &backend;
         backend_type_ = backend.get_backend_type();
 
         if (backend_type_ == gpu_backend_type::none) {
             print(MES::_war, "<GPU_Dispatcher> GPU后端为none，使用CPU回退");
-            return true;
+            return result<void>::success();
         }
 
         // 获取设备的shared_ptr
         device_ = backend.get_device_shared();
         if (!device_) {
             print(MES::_war, "<GPU_Dispatcher> 无法获取设备共享指针，使用CPU回退");
-            return true;
+            return result<void>::success();
         }
 
         // 初始化compute_shader_dispatcher
@@ -61,17 +61,17 @@ public:
         if (!dispatcher_->initialize(device_)) {
             print(MES::_war, "<GPU_Dispatcher> compute_shader_dispatcher初始化失败，使用CPU回退");
             dispatcher_.reset();
-            return true;
+            return result<void>::success();
         }
 
         print(MES::_inf, "<GPU_Dispatcher> GPU dispatcher初始化成功");
-        return true;
+        return result<void>::success();
     }
 
     // ========== 池化操作 ==========
 
     // MaxPool2d Same Padding
-    bool dispatch_max_pool2d_same(
+    result<void> dispatch_max_pool2d_same(
         const std::vector<float>& input,
         std::vector<float>& output,
         int batch_size,
@@ -81,7 +81,8 @@ public:
         int pool_size
     ) {
         if (!is_ready()) {
-            return false;
+            return result<void>::failure(
+                network_error::gpu_unavailable, "GPU dispatcher未就绪");
         }
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -90,9 +91,9 @@ public:
         size_t input_size = input.size();
         gpu_buffer input_buf = backend_->create_buffer(input_size);
         input_buf.host_data = input;
-        if (!backend_->upload_to_gpu(input_buf)) {
+        if (auto r = backend_->upload_to_gpu(input_buf); !r.ok()) {
             print(MES::_err, "<GPU_Dispatcher> 上传输入数据失败");
-            return false;
+            return r;
         }
 
         // 创建输出缓冲区
@@ -127,7 +128,7 @@ public:
         };
 
         // 执行计算着色器
-        bool success = execute_compute_shader(
+        auto exec_result = execute_compute_shader(
             config,
             bindings,
             {&input_buf, &output_buf},
@@ -137,29 +138,29 @@ public:
             )
         );
 
-        if (success) {
+        if (exec_result.ok()) {
             // 下载结果
-            success = backend_->download_from_gpu(output_buf);
-            if (success) {
-                output = output_buf.host_data;
+            if (auto r = backend_->download_from_gpu(output_buf); !r.ok()) {
+                return r;
             }
+            output = output_buf.host_data;
         }
 
         auto end = std::chrono::high_resolution_clock::now();
         float elapsed_ms = std::chrono::duration<float, std::milli>(end - start).count();
 
-        if (success) {
+        if (exec_result.ok()) {
             print(MES::_inf, "<GPU_Dispatcher> MaxPool2d Same执行成功，耗时: " +
                   std::to_string(elapsed_ms) + " ms");
         }
 
-        return success;
+        return exec_result;
     }
 
     // ========== 拼接操作 ==========
 
     // Concat 2个张量
-    bool dispatch_concat_2(
+    result<void> dispatch_concat_2(
         const std::vector<float>& tensor_a,
         const std::vector<float>& tensor_b,
         std::vector<float>& output,
@@ -170,7 +171,8 @@ public:
         int width
     ) {
         if (!is_ready()) {
-            return false;
+            return result<void>::failure(
+                network_error::gpu_unavailable, "GPU dispatcher未就绪");
         }
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -178,14 +180,14 @@ public:
         // 创建输入缓冲区
         gpu_buffer buf_a = backend_->create_buffer(tensor_a.size());
         buf_a.host_data = tensor_a;
-        if (!backend_->upload_to_gpu(buf_a)) {
-            return false;
+        if (auto r = backend_->upload_to_gpu(buf_a); !r.ok()) {
+            return r;
         }
 
         gpu_buffer buf_b = backend_->create_buffer(tensor_b.size());
         buf_b.host_data = tensor_b;
-        if (!backend_->upload_to_gpu(buf_b)) {
-            return false;
+        if (auto r = backend_->upload_to_gpu(buf_b); !r.ok()) {
+            return r;
         }
 
         // 创建输出缓冲区
@@ -220,7 +222,7 @@ public:
         };
 
         // 执行计算着色器
-        bool success = execute_compute_shader(
+        auto exec_result = execute_compute_shader(
             config,
             bindings,
             {&buf_a, &buf_b, &output_buf},
@@ -230,28 +232,28 @@ public:
             )
         );
 
-        if (success) {
-            success = backend_->download_from_gpu(output_buf);
-            if (success) {
-                output = output_buf.host_data;
+        if (exec_result.ok()) {
+            if (auto r = backend_->download_from_gpu(output_buf); !r.ok()) {
+                return r;
             }
+            output = output_buf.host_data;
         }
 
         auto end = std::chrono::high_resolution_clock::now();
         float elapsed_ms = std::chrono::duration<float, std::milli>(end - start).count();
 
-        if (success) {
+        if (exec_result.ok()) {
             print(MES::_inf, "<GPU_Dispatcher> Concat2执行成功，耗时: " +
                   std::to_string(elapsed_ms) + " ms");
         }
 
-        return success;
+        return exec_result;
     }
 
     // ========== DFL解码 ==========
 
     // DFL解码
-    bool dispatch_dfl_decode(
+    result<void> dispatch_dfl_decode(
         const std::vector<float>& feature_map,
         std::vector<float>& decoded,
         int batch_size,
@@ -262,7 +264,8 @@ public:
         int stride
     ) {
         if (!is_ready()) {
-            return false;
+            return result<void>::failure(
+                network_error::gpu_unavailable, "GPU dispatcher未就绪");
         }
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -270,8 +273,8 @@ public:
         // 创建输入缓冲区
         gpu_buffer input_buf = backend_->create_buffer(feature_map.size());
         input_buf.host_data = feature_map;
-        if (!backend_->upload_to_gpu(input_buf)) {
-            return false;
+        if (auto r = backend_->upload_to_gpu(input_buf); !r.ok()) {
+            return r;
         }
 
         // 创建输出缓冲区
@@ -306,7 +309,7 @@ public:
         };
 
         // 执行计算着色器
-        bool success = execute_compute_shader(
+        auto exec_result = execute_compute_shader(
             config,
             bindings,
             {&input_buf, &output_buf},
@@ -316,33 +319,34 @@ public:
             )
         );
 
-        if (success) {
-            success = backend_->download_from_gpu(output_buf);
-            if (success) {
-                decoded = output_buf.host_data;
+        if (exec_result.ok()) {
+            if (auto r = backend_->download_from_gpu(output_buf); !r.ok()) {
+                return r;
             }
+            decoded = output_buf.host_data;
         }
 
         auto end = std::chrono::high_resolution_clock::now();
         float elapsed_ms = std::chrono::duration<float, std::milli>(end - start).count();
 
-        if (success) {
+        if (exec_result.ok()) {
             print(MES::_inf, "<GPU_Dispatcher> DFL解码执行成功，耗时: " +
                   std::to_string(elapsed_ms) + " ms");
         }
 
-        return success;
+        return exec_result;
     }
 
     // ========== 激活函数 ==========
 
     // Sigmoid激活函数
-    bool dispatch_sigmoid(
+    result<void> dispatch_sigmoid(
         const std::vector<float>& input,
         std::vector<float>& output
     ) {
         if (!is_ready()) {
-            return false;
+            return result<void>::failure(
+                network_error::gpu_unavailable, "GPU dispatcher未就绪");
         }
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -350,8 +354,8 @@ public:
         // 创建输入缓冲区
         gpu_buffer input_buf = backend_->create_buffer(input.size());
         input_buf.host_data = input;
-        if (!backend_->upload_to_gpu(input_buf)) {
-            return false;
+        if (auto r = backend_->upload_to_gpu(input_buf); !r.ok()) {
+            return r;
         }
 
         // 创建输出缓冲区
@@ -378,7 +382,7 @@ public:
         };
 
         // 执行计算着色器
-        bool success = execute_compute_shader(
+        auto exec_result = execute_compute_shader(
             config,
             bindings,
             {&input_buf, &output_buf},
@@ -388,31 +392,32 @@ public:
             )
         );
 
-        if (success) {
-            success = backend_->download_from_gpu(output_buf);
-            if (success) {
-                output = output_buf.host_data;
+        if (exec_result.ok()) {
+            if (auto r = backend_->download_from_gpu(output_buf); !r.ok()) {
+                return r;
             }
+            output = output_buf.host_data;
         }
 
         auto end = std::chrono::high_resolution_clock::now();
         float elapsed_ms = std::chrono::duration<float, std::milli>(end - start).count();
 
-        if (success) {
+        if (exec_result.ok()) {
             print(MES::_inf, "<GPU_Dispatcher> Sigmoid执行成功，耗时: " +
                   std::to_string(elapsed_ms) + " ms");
         }
 
-        return success;
+        return exec_result;
     }
 
     // SiLU激活函数
-    bool dispatch_silu(
+    result<void> dispatch_silu(
         const std::vector<float>& input,
         std::vector<float>& output
     ) {
         if (!is_ready()) {
-            return false;
+            return result<void>::failure(
+                network_error::gpu_unavailable, "GPU dispatcher未就绪");
         }
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -420,8 +425,8 @@ public:
         // 创建输入缓冲区
         gpu_buffer input_buf = backend_->create_buffer(input.size());
         input_buf.host_data = input;
-        if (!backend_->upload_to_gpu(input_buf)) {
-            return false;
+        if (auto r = backend_->upload_to_gpu(input_buf); !r.ok()) {
+            return r;
         }
 
         // 创建输出缓冲区
@@ -448,7 +453,7 @@ public:
         };
 
         // 执行计算着色器
-        bool success = execute_compute_shader(
+        auto exec_result = execute_compute_shader(
             config,
             bindings,
             {&input_buf, &output_buf},
@@ -458,34 +463,35 @@ public:
             )
         );
 
-        if (success) {
-            success = backend_->download_from_gpu(output_buf);
-            if (success) {
-                output = output_buf.host_data;
+        if (exec_result.ok()) {
+            if (auto r = backend_->download_from_gpu(output_buf); !r.ok()) {
+                return r;
             }
+            output = output_buf.host_data;
         }
 
         auto end = std::chrono::high_resolution_clock::now();
         float elapsed_ms = std::chrono::duration<float, std::milli>(end - start).count();
 
-        if (success) {
+        if (exec_result.ok()) {
             print(MES::_inf, "<GPU_Dispatcher> SiLU执行成功，耗时: " +
                   std::to_string(elapsed_ms) + " ms");
         }
 
-        return success;
+        return exec_result;
     }
 
     // ========== 逐元素运算 ==========
 
     // 逐元素加法
-    bool dispatch_elementwise_add(
+    result<void> dispatch_elementwise_add(
         const std::vector<float>& a,
         const std::vector<float>& b,
         std::vector<float>& output
     ) {
         if (!is_ready()) {
-            return false;
+            return result<void>::failure(
+                network_error::gpu_unavailable, "GPU dispatcher未就绪");
         }
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -493,14 +499,14 @@ public:
         // 创建输入缓冲区
         gpu_buffer buf_a = backend_->create_buffer(a.size());
         buf_a.host_data = a;
-        if (!backend_->upload_to_gpu(buf_a)) {
-            return false;
+        if (auto r = backend_->upload_to_gpu(buf_a); !r.ok()) {
+            return r;
         }
 
         gpu_buffer buf_b = backend_->create_buffer(b.size());
         buf_b.host_data = b;
-        if (!backend_->upload_to_gpu(buf_b)) {
-            return false;
+        if (auto r = backend_->upload_to_gpu(buf_b); !r.ok()) {
+            return r;
         }
 
         // 创建输出缓冲区
@@ -528,7 +534,7 @@ public:
         };
 
         // 执行计算着色器
-        bool success = execute_compute_shader(
+        auto exec_result = execute_compute_shader(
             config,
             bindings,
             {&buf_a, &buf_b, &output_buf},
@@ -538,22 +544,433 @@ public:
             )
         );
 
-        if (success) {
-            success = backend_->download_from_gpu(output_buf);
-            if (success) {
-                output = output_buf.host_data;
+        if (exec_result.ok()) {
+            if (auto r = backend_->download_from_gpu(output_buf); !r.ok()) {
+                return r;
             }
+            output = output_buf.host_data;
         }
 
         auto end = std::chrono::high_resolution_clock::now();
         float elapsed_ms = std::chrono::duration<float, std::milli>(end - start).count();
 
-        if (success) {
+        if (exec_result.ok()) {
             print(MES::_inf, "<GPU_Dispatcher> ElementwiseAdd执行成功，耗时: " +
                   std::to_string(elapsed_ms) + " ms");
         }
 
-        return success;
+        return exec_result;
+    }
+
+    // ========== 反向传播操作 ==========
+
+    // Conv2d 反向传播
+    result<void> dispatch_conv2d_backward(
+        const std::vector<float>& input,
+        const std::vector<float>& weights,
+        const std::vector<float>& grad_output,
+        std::vector<float>& grad_input,
+        std::vector<float>& grad_weights,
+        std::vector<float>& grad_bias,
+        int batch, int in_channels, int out_channels,
+        int height, int width, int kernel_size, int stride, int padding,
+        int out_height, int out_width
+    ) {
+        if (!is_ready()) {
+            return result<void>::failure(
+                network_error::gpu_unavailable, "GPU dispatcher未就绪");
+        }
+
+        // 上传输入数据
+        gpu_buffer input_buf = backend_->create_buffer(input.size());
+        input_buf.host_data = input;
+        if (auto r = backend_->upload_to_gpu(input_buf); !r.ok()) return r;
+
+        gpu_buffer weights_buf = backend_->create_buffer(weights.size());
+        weights_buf.host_data = weights;
+        if (auto r = backend_->upload_to_gpu(weights_buf); !r.ok()) return r;
+
+        gpu_buffer grad_out_buf = backend_->create_buffer(grad_output.size());
+        grad_out_buf.host_data = grad_output;
+        if (auto r = backend_->upload_to_gpu(grad_out_buf); !r.ok()) return r;
+
+        // 创建输出缓冲区
+        gpu_buffer grad_in_buf = backend_->create_buffer(grad_input.size());
+        gpu_buffer grad_w_buf = backend_->create_buffer(grad_weights.size());
+        gpu_buffer grad_b_buf = backend_->create_buffer(grad_bias.size());
+
+        const char* shader_code = AI::network::gpu::shaders::conv2d_backward_shader_glsl;
+
+        // grad_input (mode=0)
+        {
+            rhi::compute_shader_config config;
+            config.shader_source = shader_code;
+            config.entry_point = "main";
+            config.local_size_x = 16;
+            config.local_size_y = 16;
+            config.name = "conv2d_backward_input";
+            config.push_constants = {
+                static_cast<uint32_t>(batch), static_cast<uint32_t>(in_channels),
+                static_cast<uint32_t>(out_channels), static_cast<uint32_t>(height),
+                static_cast<uint32_t>(width), static_cast<uint32_t>(kernel_size),
+                static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+                static_cast<uint32_t>(out_height), static_cast<uint32_t>(out_width),
+                0u
+            };
+
+            std::vector<rhi::descriptor_binding> bindings = {
+                {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {4, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {5, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+            };
+
+            auto ok = execute_compute_shader(config, bindings,
+                {&input_buf, &weights_buf, &grad_out_buf, &grad_in_buf, &grad_w_buf, &grad_b_buf},
+                rhi::compute_dispatch_dims::from_global(
+                    static_cast<uint32_t>(width), config.local_size_x,
+                    static_cast<uint32_t>(height), config.local_size_y,
+                    static_cast<uint32_t>(in_channels), 1));
+
+            if (ok.ok()) {
+                if (auto r = backend_->download_from_gpu(grad_in_buf); !r.ok()) return r;
+                grad_input = grad_in_buf.host_data;
+            } else {
+                return ok;
+            }
+        }
+
+        // grad_weights (mode=1)
+        {
+            rhi::compute_shader_config config;
+            config.shader_source = shader_code;
+            config.entry_point = "main";
+            config.local_size_x = 16;
+            config.local_size_y = 16;
+            config.name = "conv2d_backward_weights";
+            config.push_constants = {
+                static_cast<uint32_t>(batch), static_cast<uint32_t>(in_channels),
+                static_cast<uint32_t>(out_channels), static_cast<uint32_t>(height),
+                static_cast<uint32_t>(width), static_cast<uint32_t>(kernel_size),
+                static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+                static_cast<uint32_t>(out_height), static_cast<uint32_t>(out_width),
+                1u
+            };
+
+            std::vector<rhi::descriptor_binding> bindings = {
+                {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {4, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {5, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+            };
+
+            auto ok = execute_compute_shader(config, bindings,
+                {&input_buf, &weights_buf, &grad_out_buf, &grad_in_buf, &grad_w_buf, &grad_b_buf},
+                rhi::compute_dispatch_dims::from_global(
+                    static_cast<uint32_t>(kernel_size * kernel_size * out_channels),
+                    config.local_size_x));
+
+            if (ok.ok()) {
+                if (auto r = backend_->download_from_gpu(grad_w_buf); !r.ok()) return r;
+                grad_weights = grad_w_buf.host_data;
+            } else {
+                return ok;
+            }
+        }
+
+        // grad_bias (mode=2)
+        {
+            rhi::compute_shader_config config;
+            config.shader_source = shader_code;
+            config.entry_point = "main";
+            config.local_size_x = 256;
+            config.name = "conv2d_backward_bias";
+            config.push_constants = {
+                static_cast<uint32_t>(batch), static_cast<uint32_t>(in_channels),
+                static_cast<uint32_t>(out_channels), static_cast<uint32_t>(height),
+                static_cast<uint32_t>(width), static_cast<uint32_t>(kernel_size),
+                static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+                static_cast<uint32_t>(out_height), static_cast<uint32_t>(out_width),
+                2u
+            };
+
+            std::vector<rhi::descriptor_binding> bindings = {
+                {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {4, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+                {5, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+            };
+
+            auto ok = execute_compute_shader(config, bindings,
+                {&input_buf, &weights_buf, &grad_out_buf, &grad_in_buf, &grad_w_buf, &grad_b_buf},
+                rhi::compute_dispatch_dims::from_global(
+                    static_cast<uint32_t>(out_channels),
+                    config.local_size_x));
+
+            if (ok.ok()) {
+                if (auto r = backend_->download_from_gpu(grad_b_buf); !r.ok()) return r;
+                grad_bias = grad_b_buf.host_data;
+            } else {
+                return ok;
+            }
+        }
+
+        return result<void>::success();
+    }
+
+    // MaxPool2d 反向传播
+    result<void> dispatch_maxpool_backward(
+        const std::vector<float>& input,
+        const std::vector<float>& grad_output,
+        std::vector<float>& grad_input,
+        int channels, int height, int width,
+        int pool_size, int stride, int out_height, int out_width
+    ) {
+        if (!is_ready()) {
+            return result<void>::failure(
+                network_error::gpu_unavailable, "GPU dispatcher未就绪");
+        }
+
+        gpu_buffer input_buf = backend_->create_buffer(input.size());
+        input_buf.host_data = input;
+        if (auto r = backend_->upload_to_gpu(input_buf); !r.ok()) return r;
+
+        gpu_buffer grad_out_buf = backend_->create_buffer(grad_output.size());
+        grad_out_buf.host_data = grad_output;
+        if (auto r = backend_->upload_to_gpu(grad_out_buf); !r.ok()) return r;
+
+        gpu_buffer grad_in_buf = backend_->create_buffer(grad_input.size());
+        std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
+        if (auto r = backend_->upload_to_gpu(grad_in_buf); !r.ok()) return r;
+
+        const char* shader_code = AI::network::gpu::shaders::maxpool_backward_shader_glsl;
+
+        rhi::compute_shader_config config;
+        config.shader_source = shader_code;
+        config.entry_point = "main";
+        config.local_size_x = 16;
+        config.local_size_y = 16;
+        config.name = "maxpool_backward";
+        config.push_constants = {
+            static_cast<uint32_t>(channels), static_cast<uint32_t>(height),
+            static_cast<uint32_t>(width), static_cast<uint32_t>(pool_size),
+            static_cast<uint32_t>(stride), static_cast<uint32_t>(out_height),
+            static_cast<uint32_t>(out_width)
+        };
+
+        std::vector<rhi::descriptor_binding> bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+
+        auto ok = execute_compute_shader(config, bindings,
+            {&input_buf, &grad_out_buf, &grad_in_buf},
+            rhi::compute_dispatch_dims::from_global(
+                static_cast<uint32_t>(out_width * out_height * channels),
+                config.local_size_x));
+
+        if (ok.ok()) {
+            if (auto r = backend_->download_from_gpu(grad_in_buf); !r.ok()) return r;
+            grad_input = grad_in_buf.host_data;
+        }
+        return ok;
+    }
+
+    // AvgPool2d 反向传播
+    result<void> dispatch_avgpool_backward(
+        const std::vector<float>& grad_output,
+        std::vector<float>& grad_input,
+        int channels, int height, int width,
+        int pool_size, int stride, int out_height, int out_width
+    ) {
+        if (!is_ready()) {
+            return result<void>::failure(
+                network_error::gpu_unavailable, "GPU dispatcher未就绪");
+        }
+
+        gpu_buffer grad_out_buf = backend_->create_buffer(grad_output.size());
+        grad_out_buf.host_data = grad_output;
+        if (auto r = backend_->upload_to_gpu(grad_out_buf); !r.ok()) return r;
+
+        gpu_buffer grad_in_buf = backend_->create_buffer(grad_input.size());
+        std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
+        if (auto r = backend_->upload_to_gpu(grad_in_buf); !r.ok()) return r;
+
+        const char* shader_code = AI::network::gpu::shaders::avgpool_backward_shader_glsl;
+
+        rhi::compute_shader_config config;
+        config.shader_source = shader_code;
+        config.entry_point = "main";
+        config.local_size_x = 16;
+        config.local_size_y = 16;
+        config.name = "avgpool_backward";
+        config.push_constants = {
+            static_cast<uint32_t>(channels), static_cast<uint32_t>(height),
+            static_cast<uint32_t>(width), static_cast<uint32_t>(pool_size),
+            static_cast<uint32_t>(stride), static_cast<uint32_t>(out_height),
+            static_cast<uint32_t>(out_width)
+        };
+
+        std::vector<rhi::descriptor_binding> bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+
+        auto ok = execute_compute_shader(config, bindings,
+            {&grad_out_buf, &grad_in_buf},
+            rhi::compute_dispatch_dims::from_global(
+                static_cast<uint32_t>(out_width * out_height * channels),
+                config.local_size_x));
+
+        if (ok.ok()) {
+            if (auto r = backend_->download_from_gpu(grad_in_buf); !r.ok()) return r;
+            grad_input = grad_in_buf.host_data;
+        }
+        return ok;
+    }
+
+    // BatchNorm 反向传播
+    result<void> dispatch_batchnorm_backward(
+        const std::vector<float>& input,
+        const std::vector<float>& grad_output,
+        const std::vector<float>& gamma,
+        const std::vector<float>& mean,
+        const std::vector<float>& variance,
+        std::vector<float>& grad_input,
+        std::vector<float>& grad_gamma,
+        std::vector<float>& grad_beta,
+        int num_features, int element_count
+    ) {
+        if (!is_ready()) {
+            return result<void>::failure(
+                network_error::gpu_unavailable, "GPU dispatcher未就绪");
+        }
+
+        gpu_buffer input_buf = backend_->create_buffer(input.size());
+        input_buf.host_data = input;
+        if (auto r = backend_->upload_to_gpu(input_buf); !r.ok()) return r;
+
+        gpu_buffer grad_out_buf = backend_->create_buffer(grad_output.size());
+        grad_out_buf.host_data = grad_output;
+        if (auto r = backend_->upload_to_gpu(grad_out_buf); !r.ok()) return r;
+
+        gpu_buffer gamma_buf = backend_->create_buffer(gamma.size());
+        gamma_buf.host_data = gamma;
+        if (auto r = backend_->upload_to_gpu(gamma_buf); !r.ok()) return r;
+
+        gpu_buffer mean_buf = backend_->create_buffer(mean.size());
+        mean_buf.host_data = mean;
+        if (auto r = backend_->upload_to_gpu(mean_buf); !r.ok()) return r;
+
+        gpu_buffer var_buf = backend_->create_buffer(variance.size());
+        var_buf.host_data = variance;
+        if (auto r = backend_->upload_to_gpu(var_buf); !r.ok()) return r;
+
+        gpu_buffer grad_in_buf = backend_->create_buffer(grad_input.size());
+        gpu_buffer grad_gamma_buf = backend_->create_buffer(grad_gamma.size());
+        gpu_buffer grad_beta_buf = backend_->create_buffer(grad_beta.size());
+
+        const char* shader_code = AI::network::gpu::shaders::batch_norm_backward_shader_glsl;
+
+        rhi::compute_shader_config config;
+        config.shader_source = shader_code;
+        config.entry_point = "main";
+        config.local_size_x = 256;
+        config.name = "batchnorm_backward";
+        config.push_constants = {
+            static_cast<uint32_t>(num_features),
+            static_cast<uint32_t>(element_count),
+            *reinterpret_cast<const uint32_t*>(&element_count)
+        };
+
+        std::vector<rhi::descriptor_binding> bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {4, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {5, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {6, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {7, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+
+        auto ok = execute_compute_shader(config, bindings,
+            {&input_buf, &grad_out_buf, &gamma_buf, &mean_buf, &var_buf,
+             &grad_in_buf, &grad_gamma_buf, &grad_beta_buf},
+            rhi::compute_dispatch_dims::from_global(
+                static_cast<uint32_t>(num_features),
+                config.local_size_x));
+
+        if (ok.ok()) {
+            if (auto r = backend_->download_from_gpu(grad_in_buf); !r.ok()) return r;
+            if (auto r = backend_->download_from_gpu(grad_gamma_buf); !r.ok()) return r;
+            if (auto r = backend_->download_from_gpu(grad_beta_buf); !r.ok()) return r;
+            grad_input = grad_in_buf.host_data;
+            grad_gamma = grad_gamma_buf.host_data;
+            grad_beta = grad_beta_buf.host_data;
+        }
+        return ok;
+    }
+
+    // Activation 反向传播
+    result<void> dispatch_activation_backward(
+        const std::vector<float>& input,
+        const std::vector<float>& grad_output,
+        std::vector<float>& grad_input,
+        int element_count, int act_type, float alpha = 0.01f
+    ) {
+        if (!is_ready()) {
+            return result<void>::failure(
+                network_error::gpu_unavailable, "GPU dispatcher未就绪");
+        }
+
+        gpu_buffer input_buf = backend_->create_buffer(input.size());
+        input_buf.host_data = input;
+        if (auto r = backend_->upload_to_gpu(input_buf); !r.ok()) return r;
+
+        gpu_buffer grad_out_buf = backend_->create_buffer(grad_output.size());
+        grad_out_buf.host_data = grad_output;
+        if (auto r = backend_->upload_to_gpu(grad_out_buf); !r.ok()) return r;
+
+        gpu_buffer grad_in_buf = backend_->create_buffer(grad_input.size());
+
+        const char* shader_code = AI::network::gpu::shaders::activation_backward_shader_glsl;
+
+        rhi::compute_shader_config config;
+        config.shader_source = shader_code;
+        config.entry_point = "main";
+        config.local_size_x = 256;
+        config.name = "activation_backward";
+        config.push_constants = {
+            static_cast<uint32_t>(element_count),
+            static_cast<uint32_t>(act_type),
+            *reinterpret_cast<const uint32_t*>(&alpha)
+        };
+
+        std::vector<rhi::descriptor_binding> bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+
+        auto ok = execute_compute_shader(config, bindings,
+            {&input_buf, &grad_out_buf, &grad_in_buf},
+            rhi::compute_dispatch_dims::from_global(
+                static_cast<uint32_t>(element_count),
+                config.local_size_x));
+
+        if (ok.ok()) {
+            if (auto r = backend_->download_from_gpu(grad_in_buf); !r.ok()) return r;
+            grad_input = grad_in_buf.host_data;
+        }
+        return ok;
     }
 
     // ========== 辅助函数 ==========
@@ -568,7 +985,7 @@ public:
 
 private:
     // 执行计算着色器
-    bool execute_compute_shader(
+    result<void> execute_compute_shader(
         const rhi::compute_shader_config& config,
         const std::vector<rhi::descriptor_binding>& bindings,
         const std::vector<gpu_buffer*>& buffers,
@@ -577,7 +994,15 @@ private:
         // 设置计算着色器
         if (!dispatcher_->set_shader(config)) {
             print(MES::_err, "<GPU_Dispatcher> 设置着色器失败: " + config.name);
-            return false;
+            return result<void>::failure(
+                network_error::gpu_error, "设置着色器失败: " + config.name);
+        }
+
+        // 创建并绑定描述符集（资源绑定的关键步骤）
+        if (!dispatcher_->create_and_bind_descriptor_set(bindings)) {
+            print(MES::_err, "<GPU_Dispatcher> 创建描述符集失败: " + config.name);
+            return result<void>::failure(
+                network_error::gpu_error, "创建描述符集失败: " + config.name);
         }
 
         // 绑定缓冲区
@@ -590,14 +1015,15 @@ private:
         }
 
         // 调度计算着色器
-        auto result = dispatcher_->dispatch(dispatch_dims);
+        auto dispatch_result = dispatcher_->dispatch(dispatch_dims);
 
-        if (!result.success) {
-            print(MES::_err, "<GPU_Dispatcher> 调度失败: " + result.error_message);
-            return false;
+        if (!dispatch_result.success) {
+            print(MES::_err, "<GPU_Dispatcher> 调度失败: " + dispatch_result.error_message);
+            return result<void>::failure(
+                network_error::gpu_error, "调度失败: " + dispatch_result.error_message);
         }
 
-        return true;
+        return result<void>::success();
     }
 
     // GPU后端类型转字符串

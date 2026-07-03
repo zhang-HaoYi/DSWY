@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "../core/error.h"
 #include <vector>
 #include <string>
 #include <memory>
@@ -120,7 +121,7 @@ public:
     // ========== 生命周期管理 ==========
     
     // 初始化网络
-    virtual bool initialize() = 0;
+    virtual result<void> initialize() = 0;
     
     // 重置网络状态
     virtual void reset() = 0;
@@ -181,10 +182,10 @@ public:
     // ========== 模型持久化 ==========
     
     // 保存模型
-    virtual bool save(const std::string& path) = 0;
+    virtual result<void> save(const std::string& path) = 0;
     
     // 加载模型
-    virtual bool load(const std::string& path) = 0;
+    virtual result<void> load(const std::string& path) = 0;
     
     // ========== 参数访问 ==========
     
@@ -203,7 +204,7 @@ public:
     virtual void summary() const = 0;
     
     // 验证输入数据
-    virtual bool validate_input(const std::vector<float>& input) const = 0;
+    virtual result<void> validate_input(const std::vector<float>& input) const = 0;
     
     // 获取层名称列表
     virtual std::vector<std::string> get_layer_names() const = 0;

@@ -137,8 +137,8 @@ inline int run_native_infer(const infer_args& args) {
     // 加载模型
     print_info("加载模型: " + args.model_path);
     AI::network::network model;
-    if (!model.load(args.model_path)) {
-        print_error("模型加载失败: " + args.model_path);
+    if (auto r = model.load(args.model_path); !r.ok()) {
+        print_error("模型加载失败: " + r.error_string());
         return 1;
     }
     print_info("模型加载成功");

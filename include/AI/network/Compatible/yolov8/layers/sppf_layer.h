@@ -137,11 +137,19 @@ public:
         
         if (gpu_mgr.is_gpu_available()) {
             // GPU加速的最大池化
-            gpu_mgr.run_max_pool_same(cv1_->output, pool1, batch_size, hidden_channels_,
-                                      input_height_, input_width_, kernel_size_);
-            
-            gpu_mgr.run_max_pool_same(pool1, pool2, batch_size, hidden_channels_,
-                                      input_height_, input_width_, kernel_size_);
+            if (auto r = gpu_mgr.run_max_pool_same(cv1_->output, pool1, batch_size, hidden_channels_,
+                                                   input_height_, input_width_, kernel_size_);
+                !r.ok()) {
+                print(MES::_war, "<SPPF> 第一次MaxPool失败: " + r.error_string());
+                return;
+            }
+
+            if (auto r = gpu_mgr.run_max_pool_same(pool1, pool2, batch_size, hidden_channels_,
+                                                   input_height_, input_width_, kernel_size_);
+                !r.ok()) {
+                print(MES::_war, "<SPPF> 第二次MaxPool失败: " + r.error_string());
+                return;
+            }
         } else {
             // CPU回退
             max_pool_same(cv1_->output, pool1, batch_size, hidden_channels_, 

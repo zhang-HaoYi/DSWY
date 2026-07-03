@@ -15,6 +15,7 @@
 #include "../../../rhi/compute_shader.h"
 #include "../../../rhi/descriptor_set.h"
 #include "../core/parallel.h"
+#include "../core/error.h"
 #include "../../../message/print.hpp"
 #include "compute_shaders.h"
 #include <memory>
@@ -141,12 +142,12 @@ public:
     gpu_backend& operator=(const gpu_backend&) = delete;
 
     // 初始化 GPU 后端
-    bool initialize(gpu_backend_type preferred = gpu_backend_type::none);
+    result<void> initialize(gpu_backend_type preferred = gpu_backend_type::none);
 
     // 关闭 GPU 后端
     void shutdown();
 
-    // 状态查询
+    // 状态查询（保持不变）
     bool is_initialized() const { return m_initialized; }
     gpu_backend_type get_backend_type() const { return m_backend_type; }
     // 获取设备指针
@@ -159,22 +160,22 @@ public:
     gpu_buffer create_buffer(size_t element_count);
 
     // 数据传输
-    bool upload_to_gpu(gpu_buffer& buf);
-    bool download_from_gpu(gpu_buffer& buf);
+    result<void> upload_to_gpu(gpu_buffer& buf);
+    result<void> download_from_gpu(gpu_buffer& buf);
 
     // 矩阵乘法
-    bool run_matmul(int M, int N, int K,
+    result<void> run_matmul(int M, int N, int K,
                    gpu_buffer& A, gpu_buffer& B, gpu_buffer& C);
 
     // 逐元素运算
-    bool run_elementwise_add(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C);
-    bool run_elementwise_mul(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C);
+    result<void> run_elementwise_add(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C);
+    result<void> run_elementwise_mul(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C);
 
     // 激活函数
-    bool run_activation(size_t count, gpu_buffer& input, gpu_buffer& output, int act_type);
+    result<void> run_activation(size_t count, gpu_buffer& input, gpu_buffer& output, int act_type);
 
     // 卷积运算
-    bool run_conv2d(int batch, int in_channels, int out_channels,
+    result<void> run_conv2d(int batch, int in_channels, int out_channels,
                    int height, int width, int kernel_size, int stride, int padding,
                    gpu_buffer& input, gpu_buffer& weights, gpu_buffer& bias, gpu_buffer& output);
 
@@ -192,10 +193,10 @@ private:
     // 着色器管线缓存相关
     std::string make_shader_cache_key(const std::string& name, 
                                        const std::vector<uint32_t>& push_constants = {}) const;
-    bool get_or_create_shader_pipeline(const std::string& cache_key,
+    result<void> get_or_create_shader_pipeline(const std::string& cache_key,
                                         const rhi::compute_shader_config& config,
                                         const std::vector<rhi::descriptor_binding>& bindings);
-    bool ensure_shader_pipeline_ready(const std::string& cache_key);
+    result<void> ensure_shader_pipeline_ready(const std::string& cache_key);
 
     gpu_backend_type select_backend(gpu_backend_type preferred);
     bool is_dx12_available();
@@ -258,7 +259,7 @@ public:
         return mgr;
     }
 
-    bool initialize(gpu_backend_type preferred = gpu_backend_type::none);
+    result<void> initialize(gpu_backend_type preferred = gpu_backend_type::none);
     void shutdown();
 
     gpu_backend& get_backend() { return m_backend; }

@@ -98,7 +98,13 @@ public:
         if (shortcut_ && in_channels_ == out_channels_) {
             auto& gpu_mgr = compatible_gpu_manager::instance();
             if (gpu_mgr.is_gpu_available()) {
-                gpu_mgr.run_elementwise_add(cv2_->output, input, output);
+                if (auto r = gpu_mgr.run_elementwise_add(cv2_->output, input, output); !r.ok()) {
+                    print(MES::_war, "<Bottleneck> 残差连接失败: " + r.error_string());
+                    output = cv2_->output;
+                    for (size_t i = 0; i < output.size(); ++i) {
+                        output[i] += input[i];
+                    }
+                }
             } else {
                 output = cv2_->output;
                 for (size_t i = 0; i < output.size(); ++i) {
@@ -363,10 +369,14 @@ public:
             for (size_t i = 1; i < block_outputs.size(); ++i) {
                 int channels_a = static_cast<int>(concat_out.size() / (batch_size * spatial_size));
                 int channels_b = hidden_channels;
-                
-                gpu_mgr.run_concat_2(concat_out, block_outputs[i], temp,
-                                     batch_size, channels_a, channels_b, 
-                                     input_height_, input_width_);
+
+                if (auto r = gpu_mgr.run_concat_2(concat_out, block_outputs[i], temp,
+                                                  batch_size, channels_a, channels_b,
+                                                  input_height_, input_width_);
+                    !r.ok()) {
+                    print(MES::_war, "<C2f> 拼接失败: " + r.error_string());
+                    return;
+                }
                 concat_out = std::move(temp);
             }
         } else {

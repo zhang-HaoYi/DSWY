@@ -154,28 +154,11 @@ inline int run_gpu(const gpu_args& args) {
     // ========== GPU设备选择 ==========
     print_title("GPU设备选择");
 
-    // 枚举可用GPU适配器
-    std::vector<rhi::gpu_adapter_info> adapters;
-
-    // 使用RHI的GPU选择器
-    auto& selector = rhi::gpu_selector::instance();
-    rhi::gpu_selection_config config;
-
     if (args.device_index >= 0) {
-        // 手动选择模式
-        config.mode = rhi::gpu_selection_mode::manual;
-        config.selected_gpu_index = static_cast<uint32_t>(args.device_index);
         print_info("选择模式: 手动选择（索引 " + std::to_string(args.device_index) + "）");
     } else {
-        // 智能选择模式（最佳性能）
-        config.mode = rhi::gpu_selection_mode::best_performance;
         print_info("选择模式: 智能选择（最佳性能）");
     }
-
-    selector.set_config(config);
-
-    // 注意：实际的GPU适配器枚举需要在后端初始化时进行
-    // 这里我们只是设置选择策略，真正的选择在gpu_backend.initialize()时发生
 #endif
 
     // GPU信息

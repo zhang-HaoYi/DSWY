@@ -153,25 +153,43 @@ void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_
     if (gpu_data.weights.host_data.empty()) {
         gpu_data.weights = backend_ref.create_buffer(weights.size());
         gpu_data.weights.host_data = weights;
-        backend_ref.upload_to_gpu(gpu_data.weights);
+        if (auto r = backend_ref.upload_to_gpu(gpu_data.weights); !r.ok()) {
+            print(MES::_war, "<AI_NET_CONV2D> 上传权重失败，回退到CPU: " + r.error_string());
+            forward_cpu(batch_input, batch_size);
+            return;
+        }
     }
 
     if (gpu_data.bias.host_data.empty()) {
         gpu_data.bias = backend_ref.create_buffer(bias.size());
         gpu_data.bias.host_data = bias;
-        backend_ref.upload_to_gpu(gpu_data.bias);
+        if (auto r = backend_ref.upload_to_gpu(gpu_data.bias); !r.ok()) {
+            print(MES::_war, "<AI_NET_CONV2D> 上传偏置失败，回退到CPU: " + r.error_string());
+            forward_cpu(batch_input, batch_size);
+            return;
+        }
     }
 
     for (int b = 0; b < batch_size; ++b) {
         gpu::gpu_buffer input_buf = backend_ref.create_buffer(in_channels * input_height * input_width);
         input_buf.host_data.assign(input.begin() + b * in_channels * input_height * input_width,
                                   input.begin() + (b + 1) * in_channels * input_height * input_width);
+        if (auto r = backend_ref.upload_to_gpu(input_buf); !r.ok()) {
+            print(MES::_war, "<AI_NET_CONV2D> 上传输入失败，回退到CPU: " + r.error_string());
+            forward_cpu(batch_input, batch_size);
+            return;
+        }
 
         gpu::gpu_buffer output_buf = backend_ref.create_buffer(out_channels * output_height * output_width);
 
-        backend_ref.run_conv2d(1, in_channels, out_channels, input_height, input_width,
-                              kernel_size, stride, padding,
-                              input_buf, gpu_data.weights, gpu_data.bias, output_buf);
+        if (auto r = backend_ref.run_conv2d(1, in_channels, out_channels, input_height, input_width,
+                                           kernel_size, stride, padding,
+                                           input_buf, gpu_data.weights, gpu_data.bias, output_buf);
+            !r.ok()) {
+            print(MES::_war, "<AI_NET_CONV2D> GPU卷积失败，回退到CPU: " + r.error_string());
+            forward_cpu(batch_input, batch_size);
+            return;
+        }
 
         std::copy(output_buf.host_data.begin(), output_buf.host_data.end(),
                  output.begin() + b * out_channels * output_height * output_width);

@@ -124,7 +124,7 @@ public:
     static network load_from_file(const std::string& path);
     
     // network_base 接口实现
-    bool initialize() override;
+    result<void> initialize() override;
     void reset() override;
     network_info get_info() const override;
     network_type get_type() const override;
@@ -154,13 +154,13 @@ public:
     
     inference_result predict(const std::vector<float>& input) override;
     batch_inference_result predict_batch(const std::vector<std::vector<float>>& inputs) override;
-    bool save(const std::string& path) override;
-    bool load(const std::string& path) override;
+    result<void> save(const std::string& path) override;
+    result<void> load(const std::string& path) override;
     std::vector<float> get_parameters() const override;
     void set_parameters(const std::vector<float>& params) override;
     size_t get_parameter_count() const override;
     void summary() const override;
-    bool validate_input(const std::vector<float>& input) const override;
+    result<void> validate_input(const std::vector<float>& input) const override;
     std::vector<std::string> get_layer_names() const override;
     
     // 训练接口（仿Keras fit）
@@ -266,7 +266,7 @@ inline network network::mlp(const std::vector<int>& layers,
 inline network network::load_from_file(const std::string& path) {
     auto native = std::make_unique<native_network>(
         std::make_unique<models::ann_network>());
-    if (native->load(path)) {
+    if (native->load(path).ok()) {
         return network(std::move(native));
     }
     return network();
@@ -274,9 +274,10 @@ inline network network::load_from_file(const std::string& path) {
 
 // network_base 接口实现
 
-inline bool network::initialize() {
+inline result<void> network::initialize() {
     if (impl_) return impl_->initialize();
-    return false;
+    return result<void>::failure(
+        network_error::not_initialized, "网络未初始化");
 }
 
 inline void network::reset() {
@@ -360,21 +361,22 @@ inline batch_inference_result network::predict_batch(
     return r;
 }
 
-inline bool network::save(const std::string& path) {
+inline result<void> network::save(const std::string& path) {
     if (impl_) return impl_->save(path);
-    return false;
+    return result<void>::failure(
+        network_error::not_initialized, "网络未初始化");
 }
 
-inline bool network::load(const std::string& path) {
+inline result<void> network::load(const std::string& path) {
     if (!impl_) {
         impl_ = std::make_unique<native_network>(
             std::make_unique<models::ann_network>());
     }
-    if (impl_->load(path)) {
+    auto res = impl_->load(path);
+    if (res.ok()) {
         state_ = network_state::INITIALIZED;
-        return true;
     }
-    return false;
+    return res;
 }
 
 inline std::vector<float> network::get_parameters() const {
@@ -395,9 +397,10 @@ inline void network::summary() const {
     if (impl_) impl_->summary();
 }
 
-inline bool network::validate_input(const std::vector<float>& input) const {
+inline result<void> network::validate_input(const std::vector<float>& input) const {
     if (impl_) return impl_->validate_input(input);
-    return false;
+    return result<void>::failure(
+        network_error::not_initialized, "网络未初始化");
 }
 
 inline std::vector<std::string> network::get_layer_names() const {

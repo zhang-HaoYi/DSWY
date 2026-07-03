@@ -943,6 +943,33 @@ float tanh_grad(float x, float g) {
     return (1.0 - t * t) * g;
 }
 
+float silu_grad(float x, float g) {
+    float s = 1.0 / (1.0 + exp(-x));
+    return g * (s + x * s * (1.0 - s));
+}
+
+float swish_grad(float x, float g) {
+    float s = 1.0 / (1.0 + exp(-x));
+    return g * (s + x * s * (1.0 - s));
+}
+
+float mish_grad(float x, float g) {
+    float sp = log(1.0 + exp(x));
+    float t = tanh(sp);
+    float s = 1.0 - t * t;
+    float cs = 1.0 / cosh(sp);
+    return g * t + x * s * cs * (1.0 + exp(x)) / (1.0 + exp(x));
+}
+
+float elu_grad(float x, float g) {
+    return (x > 0.0) ? g : (exp(x) * g);
+}
+
+float softplus_grad(float x, float g) {
+    float s = 1.0 / (1.0 + exp(-x));
+    return g * s;
+}
+
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= element_count) return;
@@ -959,6 +986,16 @@ void main() {
         grad = sigmoid_grad(x, g);
     } else if (act_type == 2) {
         grad = tanh_grad(x, g);
+    } else if (act_type == 7) {
+        grad = silu_grad(x, g);
+    } else if (act_type == 8) {
+        grad = swish_grad(x, g);
+    } else if (act_type == 9) {
+        grad = mish_grad(x, g);
+    } else if (act_type == 10) {
+        grad = elu_grad(x, g);
+    } else if (act_type == 11) {
+        grad = softplus_grad(x, g);
     } else {
         grad = g;
     }
@@ -966,6 +1003,292 @@ void main() {
     grad_in[idx] = grad;
 }
 )";
+
+// ==================== 反向传播着色器 ====================
+
+inline const char* conv2d_backward_shader_glsl = R"(
+#version 430
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) buffer Input { float data_in[]; };
+layout(std430, binding = 1) buffer Weights { float data_w[]; };
+layout(std430, binding = 2) buffer GradOutput { float grad_out[]; };
+layout(std430, binding = 3) buffer GradInput { float grad_in[]; };
+layout(std430, binding = 4) buffer GradWeights { float grad_w[]; };
+layout(std430, binding = 5) buffer GradBias { float grad_b[]; };
+
+uniform int batch;
+uniform int in_channels;
+uniform int out_channels;
+uniform int height;
+uniform int width;
+uniform int kernel_size;
+uniform int stride;
+uniform int padding;
+uniform int out_height;
+uniform int out_width;
+uniform int mode;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int c = int(gl_GlobalInvocationID.z);
+
+    if (mode == 0) {
+        if (x >= width || y >= height || c >= in_channels) return;
+        float sum = 0.0;
+        for (int oc = 0; oc < out_channels; oc++) {
+            for (int ky = 0; ky < kernel_size; ky++) {
+                for (int kx = 0; kx < kernel_size; kx++) {
+                    int out_y_pos = (y + padding - ky);
+                    int out_x_pos = (x + padding - kx);
+                    if (out_y_pos >= 0 && out_y_pos % stride == 0 && out_x_pos >= 0 && out_x_pos % stride == 0) {
+                        int oy = out_y_pos / stride;
+                        int ox = out_x_pos / stride;
+                        if (oy < out_height && ox < out_width) {
+                            int go_idx = ((0 * out_channels + oc) * out_height + oy) * out_width + ox;
+                            int w_idx = ((oc * in_channels + c) * kernel_size + ky) * kernel_size + kx;
+                            sum += grad_out[go_idx] * data_w[w_idx];
+                        }
+                    }
+                }
+            }
+        }
+        int in_idx = ((0 * in_channels + c) * height + y) * width + x;
+        grad_in[in_idx] = sum;
+    } else if (mode == 1) {
+        if (x >= kernel_size || y >= kernel_size || c >= out_channels) return;
+        for (int ic = 0; ic < in_channels; ic++) {
+            float sum = 0.0;
+            for (int oy = 0; oy < out_height; oy++) {
+                for (int ox = 0; ox < out_width; ox++) {
+                    int in_y = oy * stride + y - padding;
+                    int in_x = ox * stride + x - padding;
+                    if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+                        int in_idx = ((0 * in_channels + ic) * height + in_y) * width + in_x;
+                        int go_idx = ((0 * out_channels + c) * out_height + oy) * out_width + ox;
+                        sum += data_in[in_idx] * grad_out[go_idx];
+                    }
+                }
+            }
+            int w_idx = ((c * in_channels + ic) * kernel_size + y) * kernel_size + x;
+            grad_w[w_idx] = sum;
+        }
+    } else if (mode == 2) {
+        if (x >= out_channels) return;
+        float sum = 0.0;
+        for (int oy = 0; oy < out_height; oy++) {
+            for (int ox = 0; ox < out_width; ox++) {
+                int go_idx = ((0 * out_channels + x) * out_height + oy) * out_width + ox;
+                sum += grad_out[go_idx];
+            }
+        }
+        grad_b[x] = sum;
+    }
+}
+)";
+
+inline const char* maxpool_backward_shader_glsl = R"(
+#version 430
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) buffer Input { float data_in[]; };
+layout(std430, binding = 1) buffer GradOutput { float grad_out[]; };
+layout(std430, binding = 2) buffer GradInput { float grad_in[]; };
+
+uniform int channels;
+uniform int height;
+uniform int width;
+uniform int pool_size;
+uniform int stride;
+uniform int out_height;
+uniform int out_width;
+
+void main() {
+    int out_x = int(gl_GlobalInvocationID.x);
+    int out_y = int(gl_GlobalInvocationID.y);
+    int c = int(gl_GlobalInvocationID.z);
+
+    if (out_x >= out_width || out_y >= out_height || c >= channels) return;
+
+    float max_val = -1e38;
+    int max_idx = -1;
+
+    for (int py = 0; py < pool_size; py++) {
+        for (int px = 0; px < pool_size; px++) {
+            int in_y = out_y * stride + py;
+            int in_x = out_x * stride + px;
+            if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+                int in_idx = (c * height + in_y) * width + in_x;
+                if (data_in[in_idx] > max_val) {
+                    max_val = data_in[in_idx];
+                    max_idx = in_idx;
+                }
+            }
+        }
+    }
+
+    int go_idx = (c * out_height + out_y) * out_width + out_x;
+    if (max_idx >= 0) {
+        atomicAdd(grad_in[max_idx], grad_out[go_idx]);
+    }
+}
+)";
+
+inline const char* avgpool_backward_shader_glsl = R"(
+#version 430
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) buffer GradOutput { float grad_out[]; };
+layout(std430, binding = 1) buffer GradInput { float grad_in[]; };
+
+uniform int channels;
+uniform int height;
+uniform int width;
+uniform int pool_size;
+uniform int stride;
+uniform int out_height;
+uniform int out_width;
+
+void main() {
+    int out_x = int(gl_GlobalInvocationID.x);
+    int out_y = int(gl_GlobalInvocationID.y);
+    int c = int(gl_GlobalInvocationID.z);
+
+    if (out_x >= out_width || out_y >= out_height || c >= channels) return;
+
+    int count = 0;
+    for (int py = 0; py < pool_size; py++) {
+        for (int px = 0; px < pool_size; px++) {
+            int in_y = out_y * stride + py;
+            int in_x = out_x * stride + px;
+            if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+                count++;
+            }
+        }
+    }
+
+    if (count == 0) return;
+
+    float grad_val = grad_out[(c * out_height + out_y) * out_width + out_x] / float(count);
+
+    for (int py = 0; py < pool_size; py++) {
+        for (int px = 0; px < pool_size; px++) {
+            int in_y = out_y * stride + py;
+            int in_x = out_x * stride + px;
+            if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+                int in_idx = (c * height + in_y) * width + in_x;
+                atomicAdd(grad_in[in_idx], grad_val);
+            }
+        }
+    }
+}
+)";
+
+inline const char* batch_norm_backward_shader_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Input { float data_in[]; };
+layout(std430, binding = 1) buffer GradOutput { float grad_out[]; };
+layout(std430, binding = 2) buffer Gamma { float gamma[]; };
+layout(std430, binding = 3) buffer Mean { float mean[]; };
+layout(std430, binding = 4) buffer Variance { float variance[]; };
+layout(std430, binding = 5) buffer GradInput { float grad_in[]; };
+layout(std430, binding = 6) buffer GradGamma { float grad_gamma[]; };
+layout(std430, binding = 7) buffer GradBeta { float grad_beta[]; };
+
+uniform int num_features;
+uniform int element_count;
+uniform float epsilon = 1e-5;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(num_features)) return;
+
+    int f = int(idx);
+    int batch_elem = element_count / num_features;
+
+    float m = mean[f];
+    float v = variance[f];
+    float g = gamma[f];
+
+    float dg = 0.0;
+    float db = 0.0;
+    for (int i = 0; i < batch_elem; i++) {
+        int iidx = i * num_features + f;
+        float x_norm = (data_in[iidx] - m) / sqrt(v + epsilon);
+        dg += grad_out[iidx] * x_norm;
+        db += grad_out[iidx];
+    }
+    grad_gamma[f] = dg;
+    grad_beta[f] = db;
+
+    float sum_grad = 0.0;
+    float sum_grad_xhat = 0.0;
+    for (int i = 0; i < batch_elem; i++) {
+        int iidx = i * num_features + f;
+        sum_grad += grad_out[iidx];
+        sum_grad_xhat += grad_out[iidx] * (data_in[iidx] - m);
+    }
+
+    float inv_std = 1.0 / sqrt(v + epsilon);
+    for (int i = 0; i < batch_elem; i++) {
+        int iidx = i * num_features + f;
+        float x_hat = (data_in[iidx] - m) * inv_std;
+        grad_in[iidx] = g * inv_std * (grad_out[iidx] - sum_grad / float(batch_elem) - x_hat * sum_grad_xhat / (float(batch_elem) * (v + epsilon)));
+    }
+}
+)";
+
+inline const char* layer_norm_backward_shader_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Input { float data_in[]; };
+layout(std430, binding = 1) buffer GradOutput { float grad_out[]; };
+layout(std430, binding = 2) buffer Gamma { float gamma[]; };
+layout(std430, binding = 3) buffer Mean { float mean[]; };
+layout(std430, binding = 4) buffer Variance { float variance[]; };
+layout(std430, binding = 5) buffer GradInput { float grad_in[]; };
+layout(std430, binding = 6) buffer GradGamma { float grad_gamma[]; };
+layout(std430, binding = 7) buffer GradBeta { float grad_beta[]; };
+
+uniform int num_features;
+uniform int element_count;
+uniform float epsilon = 1e-5;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= element_count) return;
+
+    int sample_idx = int(idx) / num_features;
+    int f = int(idx) % num_features;
+    int base = sample_idx * num_features;
+
+    float m = mean[sample_idx];
+    float v = variance[sample_idx];
+    float g = gamma[f];
+    float inv_std = 1.0 / sqrt(v + epsilon);
+
+    float x_hat = (data_in[idx] - m) * inv_std;
+
+    atomicAdd(grad_gamma[f], grad_out[idx] * x_hat);
+    atomicAdd(grad_beta[f], grad_out[idx]);
+
+    float sum_grad = 0.0;
+    float sum_grad_xhat = 0.0;
+    for (int i = 0; i < num_features; i++) {
+        int iidx = base + i;
+        sum_grad += grad_out[iidx];
+        sum_grad_xhat += grad_out[iidx] * (data_in[iidx] - m) * inv_std;
+    }
+
+    grad_in[idx] = g * inv_std * (grad_out[idx] - sum_grad / float(num_features) - x_hat * sum_grad_xhat / float(num_features));
+}
+)";
+
+// ==================== 着色器获取函数 ====================
 
 inline std::string get_matmul_shader(gpu_backend_type backend) {
     switch (backend) {
@@ -1022,6 +1345,27 @@ inline std::string get_pooling_shader(bool is_max, [[maybe_unused]] gpu_backend_
 
 inline std::string get_norm_shader(bool is_batch_norm, [[maybe_unused]] gpu_backend_type backend) {
     return is_batch_norm ? batch_norm_compute_shader_glsl : layer_norm_compute_shader_glsl;
+}
+
+// 反向传播着色器获取函数
+inline std::string get_matmul_backward_shader([[maybe_unused]] gpu_backend_type backend) {
+    return matmul_backward_shader_glsl;
+}
+
+inline std::string get_conv2d_backward_shader([[maybe_unused]] gpu_backend_type backend) {
+    return conv2d_backward_shader_glsl;
+}
+
+inline std::string get_pool_backward_shader(bool is_max, [[maybe_unused]] gpu_backend_type backend) {
+    return is_max ? maxpool_backward_shader_glsl : avgpool_backward_shader_glsl;
+}
+
+inline std::string get_norm_backward_shader(bool is_batch, [[maybe_unused]] gpu_backend_type backend) {
+    return is_batch ? batch_norm_backward_shader_glsl : layer_norm_backward_shader_glsl;
+}
+
+inline std::string get_activation_backward_shader([[maybe_unused]] gpu_backend_type backend) {
+    return activation_backward_shader_glsl;
 }
 
 }

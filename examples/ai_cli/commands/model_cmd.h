@@ -386,7 +386,7 @@ inline int run_model_info(const model_args& args) {
         if (ext == ".json" || ext == ".bin") {
             try {
                 AI::network::network model;
-                if (model.load(model_path.string())) {
+                if (auto r = model.load(model_path.string()); r.ok()) {
                     ::print(MES::_inf, std::string("  参数数量: ") + std::to_string(model.get_parameter_count()));
                 }
             } catch (...) {
@@ -428,30 +428,22 @@ inline int run_model_export(const model_args& args) {
     // 加载模型
     try {
         AI::network::network model;
-        if (!model.load(args.export_input)) {
-            print_error("模型加载失败");
+        if (auto r = model.load(args.export_input); !r.ok()) {
+            print_error("模型加载失败: " + r.error_string());
             return 1;
         }
 
-        // 导出
-        bool success = false;
-        // 使用 model_serializer 导出权重
-        // 注意：简化导出流程，实际需提取权重和偏置
-
-        if (args.export_fmt == AI::network::api::export_format::JSON) {
-            // 模型已支持 JSON 序列化，直接 save
-            success = model.save(output_path);
-        } else if (args.export_fmt == AI::network::api::export_format::BINARY) {
-            success = model.save(output_path);
-        } else {
+        // 导出（JSON/Binary 均由 network::save 处理，其它格式提示未完整实现）
+        if (args.export_fmt != AI::network::api::export_format::JSON &&
+            args.export_fmt != AI::network::api::export_format::BINARY) {
             print_warn("格式 '" + args.export_format_str + "' 导出暂未完整实现");
-            success = model.save(output_path);
         }
 
-        if (success) {
+        auto save_result = model.save(output_path);
+        if (save_result.ok()) {
             print_info("模型导出成功 ✓");
         } else {
-            print_error("模型导出失败");
+            print_error("模型导出失败: " + save_result.error_string());
             return 1;
         }
 
@@ -495,10 +487,10 @@ inline int run_model_convert(const model_args& args) {
     if (dst_ext == ".bin") dst_fmt = AI::network::api::export_format::BINARY;
 
     // 尝试使用 model_exporter 转换
-    bool converted = AI::network::api::model_exporter::convert(
+    auto convert_result = AI::network::api::model_exporter::convert(
         args.convert_src, args.convert_dst, dst_fmt);
 
-    if (converted) {
+    if (convert_result.ok()) {
         print_info("格式转换成功 ✓");
         auto size = std::filesystem::file_size(args.convert_dst);
         ::print(MES::_inf, std::string("  输出大小: ") + format_memory(size));
@@ -507,18 +499,22 @@ inline int run_model_convert(const model_args& args) {
         print_warn("直接转换失败，尝试加载-保存方式...");
         try {
             AI::network::network model;
-            if (model.load(args.convert_src)) {
-                if (model.save(args.convert_dst)) {
+            if (auto r = model.load(args.convert_src); r.ok()) {
+                if (auto sr = model.save(args.convert_dst); sr.ok()) {
                     print_info("格式转换成功 ✓");
-                    converted = true;
+                    convert_result = AI::network::result<void>::success();
+                } else {
+                    print_error("模型保存失败: " + sr.error_string());
                 }
+            } else {
+                print_error("模型加载失败: " + r.error_string());
             }
         } catch (const std::exception& e) {
             print_error(std::string("转换失败: ") + e.what());
         }
     }
 
-    return converted ? 0 : 1;
+    return convert_result.ok() ? 0 : 1;
 }
 
 // 删除模型（支持模型名称或路径）

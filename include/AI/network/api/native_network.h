@@ -48,12 +48,18 @@ public:
 
     // ========== 生命周期管理 ==========
 
-    bool initialize() override {
-        if (!model_) return false;
-        if (model_->get_layer_count() == 0) return false;
+    result<void> initialize() override {
+        if (!model_) {
+            return result<void>::failure(
+                network_error::not_initialized, "网络未初始化");
+        }
+        if (model_->get_layer_count() == 0) {
+            return result<void>::failure(
+                network_error::invalid_dimension, "网络为空");
+        }
         model_->init_weights();
         state_ = network_state::INITIALIZED;
-        return true;
+        return result<void>::success();
     }
 
     void reset() override {
@@ -305,20 +311,23 @@ public:
 
     // ========== 模型持久化 ==========
 
-    bool save(const std::string& path) override {
-        if (!model_) return false;
+    result<void> save(const std::string& path) override {
+        if (!model_) {
+            return result<void>::failure(
+                network_error::not_initialized, "网络未初始化");
+        }
         return model_->save_model(path);
     }
 
-    bool load(const std::string& path) override {
+    result<void> load(const std::string& path) override {
         if (!model_) {
             model_ = std::make_unique<models::ann_network>();
         }
-        if (model_->load_model(path)) {
+        auto res = model_->load_model(path);
+        if (res.ok()) {
             state_ = network_state::INITIALIZED;
-            return true;
         }
-        return false;
+        return res;
     }
 
     // ========== 参数访问 ==========
@@ -344,9 +353,16 @@ public:
         }
     }
 
-    bool validate_input(const std::vector<float>& input) const override {
-        if (!model_ || model_->get_layer_count() == 0) return false;
-        return !input.empty();
+    result<void> validate_input(const std::vector<float>& input) const override {
+        if (!model_ || model_->get_layer_count() == 0) {
+            return result<void>::failure(
+                network_error::not_initialized, "网络未初始化");
+        }
+        if (input.empty()) {
+            return result<void>::failure(
+                network_error::invalid_argument, "输入为空");
+        }
+        return result<void>::success();
     }
 
     std::vector<std::string> get_layer_names() const override {

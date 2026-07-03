@@ -114,7 +114,7 @@ public:
     std::string to_json() const;
 
     // 从JSON反序列化
-    bool from_json(const std::string& json_str);
+    result<void> from_json(const std::string& json_str);
 };
 
 // ========== 兼容性别名 ==========

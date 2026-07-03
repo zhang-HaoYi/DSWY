@@ -29,6 +29,7 @@ enum class network_error {
     gpu_unavailable,
     gpu_error,
     numerical_error,    // NaN/Inf 检测
+    out_of_range,       // 索引/范围越界
     training_failed,
     inference_failed,
     unknown_error
@@ -48,6 +49,7 @@ inline std::string network_error_message(network_error err) {
         case network_error::gpu_unavailable:    return "GPU不可用";
         case network_error::gpu_error:          return "GPU错误";
         case network_error::numerical_error:    return "数值错误（NaN/Inf）";
+        case network_error::out_of_range:       return "索引越界";
         case network_error::training_failed:    return "训练失败";
         case network_error::inference_failed:   return "推理失败";
         case network_error::unknown_error:      return "未知错误";

@@ -172,10 +172,11 @@ std::string get_default_model_path(const std::string& filename) {
     return model_dir.string();
 }
 
-bool ann_network::save_model(const std::string& filename) const {
+result<void> ann_network::save_model(const std::string& filename) const {
     if (layers.empty()) {
         print(MES::_err, "<AI_NET_ANN> 保存失败: 网络为空");
-        return false;
+        return result<void>::failure(
+            network_error::not_initialized, "保存失败: 网络为空");
     }
 
     std::string save_path;
@@ -197,7 +198,8 @@ bool ann_network::save_model(const std::string& filename) const {
     }
     catch (const std::exception& e) {
         print(MES::_err, "<AI_NET_ANN> 创建目录失败: " + std::string(e.what()));
-        return false;
+        return result<void>::failure(
+            network_error::file_write_error, std::string("创建目录失败: ") + e.what());
     }
 
     try {
@@ -215,25 +217,28 @@ bool ann_network::save_model(const std::string& filename) const {
         std::ofstream file(save_path);
         if (!file.is_open()) {
             print(MES::_err, "<AI_NET_ANN> 保存失败: 无法打开文件 " + save_path);
-            return false;
+            return result<void>::failure(
+                network_error::file_write_error, "无法打开文件 " + save_path);
         }
         file << j.dump(4);
         file.close();
 
         print(MES::_inf, "<AI_NET_ANN> 模型已保存至: " + save_path);
-        return true;
+        return result<void>::success();
     }
     catch (const nlohmann::json::exception& e) {
         print(MES::_err, "<AI_NET_ANN> JSON序列化失败: " + std::string(e.what()));
-        return false;
+        return result<void>::failure(
+            network_error::serialization_error, std::string("JSON序列化失败: ") + e.what());
     }
     catch (const std::exception& e) {
         print(MES::_err, "<AI_NET_ANN> 保存失败: " + std::string(e.what()));
-        return false;
+        return result<void>::failure(
+            network_error::unknown_error, std::string("保存失败: ") + e.what());
     }
 }
 
-bool ann_network::load_model(const std::string& filename) {
+result<void> ann_network::load_model(const std::string& filename) {
     std::string load_path;
     if (filename.empty()) {
         load_path = get_default_model_path("model.json");
@@ -247,14 +252,16 @@ bool ann_network::load_model(const std::string& filename) {
 
     if (!std::filesystem::exists(load_path)) {
         print(MES::_err, "<AI_NET_ANN> 加载失败: 文件不存在 " + load_path);
-        return false;
+        return result<void>::failure(
+            network_error::file_not_found, "文件不存在 " + load_path);
     }
 
     try {
         std::ifstream file(load_path);
         if (!file.is_open()) {
             print(MES::_err, "<AI_NET_ANN> 加载失败: 无法打开文件 " + load_path);
-            return false;
+            return result<void>::failure(
+                network_error::file_write_error, "无法打开文件 " + load_path);
         }
 
         nlohmann::json j;
@@ -263,18 +270,21 @@ bool ann_network::load_model(const std::string& filename) {
 
         if (!j.contains("metadata") || !j["metadata"].contains("framework")) {
             print(MES::_err, "<AI_NET_ANN> 加载失败: 无效的模型文件格式，缺少框架标识");
-            return false;
+            return result<void>::failure(
+                network_error::serialization_error, "无效的模型文件格式，缺少框架标识");
         }
 
         std::string framework = j["metadata"]["framework"];
         if (framework != "mylib_ann") {
             print(MES::_err, "<AI_NET_ANN> 加载失败: 框架不匹配，期望 mylib_ann，实际 " + framework);
-            return false;
+            return result<void>::failure(
+                network_error::serialization_error, "框架不匹配，期望 mylib_ann，实际 " + framework);
         }
 
         if (!j.contains("layers") || !j["layers"].is_array()) {
             print(MES::_err, "<AI_NET_ANN> 加载失败: 无效的模型文件格式");
-            return false;
+            return result<void>::failure(
+                network_error::serialization_error, "无效的模型文件格式");
         }
 
         size_t layer_count = j["layers"].size();
@@ -294,21 +304,25 @@ bool ann_network::load_model(const std::string& filename) {
 
             // 使用dense_layer（layer是别名）
             auto new_layer = std::make_unique<layers::dense_layer>(in_size, out_size, act_type);
-            new_layer->from_json(layer_json.dump());
+            if (auto r = new_layer->from_json(layer_json.dump()); !r.ok()) {
+                return r;
+            }
 
             layers.push_back(std::move(new_layer));
         }
 
         print(MES::_inf, "<AI_NET_ANN> 模型已从 " + load_path + " 加载");
-        return true;
+        return result<void>::success();
     }
     catch (const nlohmann::json::exception& e) {
         print(MES::_err, "<AI_NET_ANN> JSON解析失败: " + std::string(e.what()));
-        return false;
+        return result<void>::failure(
+            network_error::serialization_error, std::string("JSON解析失败: ") + e.what());
     }
     catch (const std::exception& e) {
         print(MES::_err, "<AI_NET_ANN> 加载失败: " + std::string(e.what()));
-        return false;
+        return result<void>::failure(
+            network_error::unknown_error, std::string("加载失败: ") + e.what());
     }
 }
 

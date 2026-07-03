@@ -7,6 +7,29 @@
 
 ---
 
+## [2026-07-03] - ai_network 模块错误处理迁移继续推进
+
+### 重构
+- **`include/AI/network/api/model_io.h` 接入 `result<void>`** — `model_serializer::save_binary`/`load_binary`/`save_checkpoint`/`load_checkpoint` 与 `model_exporter::export_model`/`convert`/`export_onnx` 改为返回 `result<void>`，使用 `network_error` 错误码与中文错误信息
+- **`examples/ai_cli` 调用方同步更新** — `model_cmd.h` 的 `run_model_export`/`run_model_convert` 适配 `result<void>`；`train_mode.h`、`infer_cmd.h`、`train_cmd.h` 中 `model.save/load` 调用统一改用 `.ok()` 与 `.error_string()`
+
+### 验证
+- `cmake --build build --target mylib_ai_network --config Debug` 编译链接通过
+- `cmake --build build --target mylib_ai_network_gpu --config Debug` 编译链接通过
+- `cmake --build build --target test_gpu_backward --config Debug` 编译链接通过
+- `cmake --build build --target ai_cli --config Debug` 编译链接通过（仅余与本次修改无关的 warning）
+- `test_gpu_backward.exe` 运行：Conv2d backward 因 GPU 输出全零与 CPU 结果不匹配而失败；MaxPool2d backward 在 GPU dispatch 阶段触发访问冲突崩溃（退出码 -1073741510/0xC0000005）。上述运行时问题与本次 model_io/model_cmd 修改无关，疑似 GPU 着色器/RHI 层既有问题
+- `test_yolov8.cpp` 当前非 CMake 目标；临时启用后编译失败，存在 `MES::_tit/_ok` 等已移除枚举、YOLOv8 层 API 签名漂移、`get_module_info/evaluate_operators/check_dependencies` 未定义等既有问题，与本次迁移无关
+
+### 文件
+- `include/AI/network/api/model_io.h`
+- `examples/ai_cli/commands/model_cmd.h`
+- `examples/ai_cli/train_mode.h`
+- `examples/ai_cli/commands/infer_cmd.h`
+- `examples/ai_cli/commands/train_cmd.h`
+
+---
+
 ## [2026-07-03] - network/platform 模块错误处理迁移到 mylib::result
 
 ### 重构

@@ -69,18 +69,30 @@ void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_s
     if (gpu_data.weights.host_data.empty()) {
         gpu_data.weights = backend_ref.create_buffer(weights.size());
         gpu_data.weights.host_data = weights;
-        backend_ref.upload_to_gpu(gpu_data.weights);
+        if (auto r = backend_ref.upload_to_gpu(gpu_data.weights); !r.ok()) {
+            print(MES::_war, "<AI_NET_DENSE> 上传权重失败，回退到CPU: " + r.error_string());
+            forward_cpu(batch_input, batch_size);
+            return;
+        }
     }
 
     if (use_bias && gpu_data.bias.host_data.empty()) {
         gpu_data.bias = backend_ref.create_buffer(bias.size());
         gpu_data.bias.host_data = bias;
-        backend_ref.upload_to_gpu(gpu_data.bias);
+        if (auto r = backend_ref.upload_to_gpu(gpu_data.bias); !r.ok()) {
+            print(MES::_war, "<AI_NET_DENSE> 上传偏置失败，回退到CPU: " + r.error_string());
+            forward_cpu(batch_input, batch_size);
+            return;
+        }
     }
 
     gpu_data.input = backend_ref.create_buffer(batch_input.size());
     gpu_data.input.host_data = batch_input;
-    backend_ref.upload_to_gpu(gpu_data.input);
+    if (auto r = backend_ref.upload_to_gpu(gpu_data.input); !r.ok()) {
+        print(MES::_war, "<AI_NET_DENSE> 上传输入失败，回退到CPU: " + r.error_string());
+        forward_cpu(batch_input, batch_size);
+        return;
+    }
 
     gpu_data.output = backend_ref.create_buffer(batch_size * out_size);
 
@@ -88,22 +100,41 @@ void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_s
         gpu::gpu_buffer input_slice;
         input_slice = backend_ref.create_buffer(in_size);
         input_slice.host_data.assign(input.begin() + b * in_size, input.begin() + (b + 1) * in_size);
-        backend_ref.upload_to_gpu(input_slice);
+        if (auto r = backend_ref.upload_to_gpu(input_slice); !r.ok()) {
+            print(MES::_war, "<AI_NET_DENSE> 上传输入切片失败，回退到CPU: " + r.error_string());
+            forward_cpu(batch_input, batch_size);
+            return;
+        }
 
         gpu::gpu_buffer output_slice = backend_ref.create_buffer(out_size);
 
-        backend_ref.run_matmul(1, out_size, in_size,
-                              input_slice, gpu_data.weights, output_slice);
+        if (auto r = backend_ref.run_matmul(1, out_size, in_size,
+                                           input_slice, gpu_data.weights, output_slice);
+            !r.ok()) {
+            print(MES::_war, "<AI_NET_DENSE> GPU矩阵乘法失败，回退到CPU: " + r.error_string());
+            forward_cpu(batch_input, batch_size);
+            return;
+        }
 
         if (use_bias) {
             gpu::gpu_buffer bias_add_result = backend_ref.create_buffer(out_size);
-            backend_ref.run_elementwise_add(out_size, output_slice, gpu_data.bias, bias_add_result);
+            if (auto r = backend_ref.run_elementwise_add(out_size, output_slice, gpu_data.bias, bias_add_result);
+                !r.ok()) {
+                print(MES::_war, "<AI_NET_DENSE> GPU偏置相加失败，回退到CPU: " + r.error_string());
+                forward_cpu(batch_input, batch_size);
+                return;
+            }
             output_slice.host_data = bias_add_result.host_data;
         }
 
         if (apply_activation) {
             gpu::gpu_buffer activated = backend_ref.create_buffer(out_size);
-            backend_ref.run_activation(out_size, output_slice, activated, static_cast<int>(act_type));
+            if (auto r = backend_ref.run_activation(out_size, output_slice, activated, static_cast<int>(act_type));
+                !r.ok()) {
+                print(MES::_war, "<AI_NET_DENSE> GPU激活函数失败，回退到CPU: " + r.error_string());
+                forward_cpu(batch_input, batch_size);
+                return;
+            }
             output_slice.host_data = activated.host_data;
         }
 
@@ -194,7 +225,7 @@ std::string dense_layer::to_json() const {
     return j.dump(4);
 }
 
-bool dense_layer::from_json(const std::string& json_str) {
+result<void> dense_layer::from_json(const std::string& json_str) {
     try {
         nlohmann::json j = nlohmann::json::parse(json_str);
 
@@ -213,16 +244,18 @@ bool dense_layer::from_json(const std::string& json_str) {
 
         if (static_cast<int>(weights.size()) != in_size * out_size) {
             print(MES::_err, "<AI_NET_DENSE> 权重大小不匹配");
-            return false;
+            return result<void>::failure(
+                network_error::dimension_mismatch, "权重大小不匹配");
         }
 
         dw.resize(in_size * out_size, 0.0f);
         db.resize(out_size, 0.0f);
-        return true;
+        return result<void>::success();
     }
     catch (const std::exception& e) {
         print(MES::_err, "<AI_NET_DENSE> 反序列化失败: " + std::string(e.what()));
-        return false;
+        return result<void>::failure(
+            network_error::serialization_error, std::string("反序列化失败: ") + e.what());
     }
 }
 

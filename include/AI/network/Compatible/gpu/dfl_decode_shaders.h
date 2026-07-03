@@ -310,6 +310,40 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ========== DFL Decode Backward (GLSL 430) ==========
+// Softmax梯度反向传播
+inline const char* dfl_decode_backward_shader_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Input { float data_in[]; };
+layout(std430, binding = 1) buffer GradOutput { float grad_out[]; };
+layout(std430, binding = 2) buffer GradInput { float grad_in[]; };
+
+uniform int num_anchors;
+uniform int reg_max;
+uniform int element_count;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= element_count) return;
+
+    int anchor = int(idx) / reg_max;
+
+    float sum = 0.0;
+    for (int j = 0; j < reg_max; j++) {
+        sum += data_in[anchor * reg_max + j];
+    }
+
+    float s_i = data_in[idx];
+    float weighted = 0.0;
+    for (int j = 0; j < reg_max; j++) {
+        weighted += grad_out[anchor * reg_max + j] * data_in[anchor * reg_max + j];
+    }
+    grad_in[idx] = s_i * (grad_out[idx] - weighted);
+}
+)";
+
 } // namespace shaders
 } // namespace gpu
 } // namespace compatible

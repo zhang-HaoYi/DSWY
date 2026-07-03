@@ -380,6 +380,42 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ========== Concat Backward (GLSL 430) ==========
+// 将梯度沿通道维度切分回各输入张量
+inline const char* concat_backward_shader_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer GradOutput { float grad_out[]; };
+layout(std430, binding = 1) buffer GradSplit0 { float grad_s0[]; };
+layout(std430, binding = 2) buffer GradSplit1 { float grad_s1[]; };
+layout(std430, binding = 3) buffer GradSplit2 { float grad_s2[]; };
+layout(std430, binding = 4) buffer GradSplit3 { float grad_s3[]; };
+
+uniform int total_elements;
+uniform int split0_size;
+uniform int split1_size;
+uniform int split2_size;
+uniform int split3_size;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total_elements) return;
+
+    float val = grad_out[idx];
+
+    if (idx < uint(split0_size)) {
+        grad_s0[idx] = val;
+    } else if (idx < uint(split0_size + split1_size)) {
+        grad_s1[idx - split0_size] = val;
+    } else if (idx < uint(split0_size + split1_size + split2_size)) {
+        grad_s2[idx - split0_size - split1_size] = val;
+    } else {
+        grad_s3[idx - split0_size - split1_size - split2_size] = val;
+    }
+}
+)";
+
 } // namespace shaders
 } // namespace gpu
 } // namespace compatible

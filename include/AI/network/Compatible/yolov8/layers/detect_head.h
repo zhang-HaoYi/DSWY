@@ -207,9 +207,13 @@ public:
             
             // GPU加速的DFL解码
             std::vector<float> decoded_boxes;
-            gpu_mgr.run_dfl_decode(fm, decoded_boxes, batch_size, height, width,
-                                   channels, config_.reg_max, stride);
-            
+            if (auto r = gpu_mgr.run_dfl_decode(fm, decoded_boxes, batch_size, height, width,
+                                                channels, config_.reg_max, stride);
+                !r.ok()) {
+                print(MES::_war, "<DetectHead> DFL解码失败: " + r.error_string());
+                continue;
+            }
+
             // GPU加速的Sigmoid计算分类得分
             std::vector<float> class_scores_flat;
             size_t num_spatial = batch_size * height * width;
@@ -229,7 +233,10 @@ public:
             }
             
             std::vector<float> sigmoid_scores;
-            gpu_mgr.run_sigmoid(class_scores_flat, sigmoid_scores);
+            if (auto r = gpu_mgr.run_sigmoid(class_scores_flat, sigmoid_scores); !r.ok()) {
+                print(MES::_war, "<DetectHead> Sigmoid计算失败: " + r.error_string());
+                continue;
+            }
             
             // 收集检测结果
             size_t score_idx = 0;

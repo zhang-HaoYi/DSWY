@@ -9,12 +9,12 @@
 
 #pragma once
 
+#include "error.h"
 #include <fstream>
 #include <string>
 #include <vector>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
 
 namespace AI {
 namespace network {
@@ -28,15 +28,16 @@ public:
     binary_reader() = default;
 
     // 打开文件
-    bool open(const std::string& path) {
+    result<void> open(const std::string& path) {
         close();
         m_file.open(path, std::ios::binary);
         if (!m_file.is_open()) {
             m_error = "无法打开文件: " + path;
-            return false;
+            return result<void>::failure(
+                network_error::file_not_found, m_error);
         }
         m_path = path;
-        return true;
+        return result<void>::success();
     }
 
     // 关闭文件
@@ -51,62 +52,65 @@ public:
     // ========== 读取操作 ==========
 
     // 读取精确字节数
-    bool read_exact(void* buf, size_t size) {
+    result<void> read_exact(void* buf, size_t size) {
         if (!m_file.read(static_cast<char*>(buf), size)) {
             m_error = "读取失败: 期望 " + std::to_string(size) + " 字节";
-            return false;
+            return result<void>::failure(
+                network_error::serialization_error, m_error);
         }
-        return true;
+        return result<void>::success();
     }
 
     // 从指定偏移读取
-    bool read_at(int64_t offset, void* buf, size_t size) {
+    result<void> read_at(int64_t offset, void* buf, size_t size) {
         auto orig = m_file.tellg();
         m_file.seekg(offset, std::ios::beg);
         if (!m_file) {
             m_error = "定位失败: 偏移 " + std::to_string(offset);
-            return false;
+            return result<void>::failure(
+                network_error::serialization_error, m_error);
         }
 
-        bool ok = read_exact(buf, size);
+        auto res = read_exact(buf, size);
         m_file.seekg(orig);
-        return ok;
+        return res;
     }
 
     // 读取整数类型
     template<typename T>
-    bool read(T& value) {
+    result<void> read(T& value) {
         return read_exact(&value, sizeof(T));
     }
 
     // 读取数组
     template<typename T>
-    bool read_array(std::vector<T>& arr, size_t count) {
+    result<void> read_array(std::vector<T>& arr, size_t count) {
         arr.resize(count);
         return read_exact(arr.data(), count * sizeof(T));
     }
 
     // 读取字符串（长度前缀）
-    bool read_string(std::string& str, size_t length_prefix_size = sizeof(uint64_t)) {
+    result<void> read_string(std::string& str, size_t length_prefix_size = sizeof(uint64_t)) {
         uint64_t len = 0;
 
         if (length_prefix_size == sizeof(uint32_t)) {
             uint32_t len32;
-            if (!read(len32)) return false;
+            if (auto r = read(len32); !r.ok()) return r;
             len = len32;
         } else if (length_prefix_size == sizeof(uint64_t)) {
-            if (!read(len)) return false;
+            if (auto r = read(len); !r.ok()) return r;
         } else {
             m_error = "不支持的长度前缀大小";
-            return false;
+            return result<void>::failure(
+                network_error::invalid_argument, m_error);
         }
 
         str.resize(len);
-        if (len > 0 && !read_exact(&str[0], len)) {
-            return false;
+        if (len > 0) {
+            if (auto r = read_exact(&str[0], len); !r.ok()) return r;
         }
 
-        return true;
+        return result<void>::success();
     }
 
     // ========== 定位操作 ==========
@@ -117,30 +121,32 @@ public:
     }
 
     // 定位到偏移
-    bool seek(int64_t offset) {
+    result<void> seek(int64_t offset) {
         m_file.seekg(offset, std::ios::beg);
         if (!m_file) {
             m_error = "定位失败: 偏移 " + std::to_string(offset);
-            return false;
+            return result<void>::failure(
+                network_error::serialization_error, m_error);
         }
-        return true;
+        return result<void>::success();
     }
 
     // 跳过字节
-    bool skip(size_t size) {
+    result<void> skip(size_t size) {
         m_file.seekg(size, std::ios::cur);
         if (!m_file) {
             m_error = "跳过失败: " + std::to_string(size) + " 字节";
-            return false;
+            return result<void>::failure(
+                network_error::serialization_error, m_error);
         }
-        return true;
+        return result<void>::success();
     }
 
     // 对齐到指定边界
-    bool align(size_t alignment) {
+    result<void> align(size_t alignment) {
         int64_t pos = tell();
         size_t remainder = pos % alignment;
-        if (remainder == 0) return true;
+        if (remainder == 0) return result<void>::success();
 
         size_t padding = alignment - remainder;
         return skip(padding);
@@ -179,15 +185,16 @@ public:
     binary_writer() = default;
 
     // 打开文件
-    bool open(const std::string& path) {
+    result<void> open(const std::string& path) {
         close();
         m_file.open(path, std::ios::binary | std::ios::trunc);
         if (!m_file.is_open()) {
             m_error = "无法打开文件: " + path;
-            return false;
+            return result<void>::failure(
+                network_error::file_write_error, m_error);
         }
         m_path = path;
-        return true;
+        return result<void>::success();
     }
 
     // 关闭文件
@@ -202,45 +209,47 @@ public:
     // ========== 写入操作 ==========
 
     // 写入精确字节数
-    bool write_exact(const void* buf, size_t size) {
+    result<void> write_exact(const void* buf, size_t size) {
         if (!m_file.write(static_cast<const char*>(buf), size)) {
             m_error = "写入失败: " + std::to_string(size) + " 字节";
-            return false;
+            return result<void>::failure(
+                network_error::file_write_error, m_error);
         }
-        return true;
+        return result<void>::success();
     }
 
     // 写入整数类型
     template<typename T>
-    bool write(const T& value) {
+    result<void> write(const T& value) {
         return write_exact(&value, sizeof(T));
     }
 
     // 写入数组
     template<typename T>
-    bool write_array(const std::vector<T>& arr) {
+    result<void> write_array(const std::vector<T>& arr) {
         return write_exact(arr.data(), arr.size() * sizeof(T));
     }
 
     // 写入字符串（长度前缀）
-    bool write_string(const std::string& str, size_t length_prefix_size = sizeof(uint64_t)) {
+    result<void> write_string(const std::string& str, size_t length_prefix_size = sizeof(uint64_t)) {
         uint64_t len = str.size();
 
         if (length_prefix_size == sizeof(uint32_t)) {
             uint32_t len32 = static_cast<uint32_t>(len);
-            if (!write(len32)) return false;
+            if (auto r = write(len32); !r.ok()) return r;
         } else if (length_prefix_size == sizeof(uint64_t)) {
-            if (!write(len)) return false;
+            if (auto r = write(len); !r.ok()) return r;
         } else {
             m_error = "不支持的长度前缀大小";
-            return false;
+            return result<void>::failure(
+                network_error::invalid_argument, m_error);
         }
 
-        if (len > 0 && !write_exact(str.data(), len)) {
-            return false;
+        if (len > 0) {
+            if (auto r = write_exact(str.data(), len); !r.ok()) return r;
         }
 
-        return true;
+        return result<void>::success();
     }
 
     // ========== 定位操作 ==========
@@ -251,28 +260,29 @@ public:
     }
 
     // 定位到偏移
-    bool seek(int64_t offset) {
+    result<void> seek(int64_t offset) {
         m_file.seekp(offset, std::ios::beg);
         if (!m_file) {
             m_error = "定位失败: 偏移 " + std::to_string(offset);
-            return false;
+            return result<void>::failure(
+                network_error::file_write_error, m_error);
         }
-        return true;
+        return result<void>::success();
     }
 
     // 填充字节
-    bool pad(size_t size, uint8_t value = 0) {
+    result<void> pad(size_t size, uint8_t value = 0) {
         for (size_t i = 0; i < size; ++i) {
-            if (!write(value)) return false;
+            if (auto r = write(value); !r.ok()) return r;
         }
-        return true;
+        return result<void>::success();
     }
 
     // 对齐到指定边界
-    bool align(size_t alignment, uint8_t pad_value = 0) {
+    result<void> align(size_t alignment, uint8_t pad_value = 0) {
         int64_t pos = tell();
         size_t remainder = pos % alignment;
-        if (remainder == 0) return true;
+        if (remainder == 0) return result<void>::success();
 
         size_t padding = alignment - remainder;
         return pad(padding, pad_value);

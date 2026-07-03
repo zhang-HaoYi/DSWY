@@ -202,10 +202,10 @@ inline int run_train(const train_args& args) {
 
     // 保存模型
     if (!args.save_path.empty()) {
-        if (model.save(args.save_path)) {
+        if (auto r = model.save(args.save_path); r.ok()) {
             print_info("模型已保存到: " + args.save_path);
         } else {
-            print_error("模型保存失败: " + args.save_path);
+            print_error("模型保存失败: " + r.error_string());
         }
     }
 

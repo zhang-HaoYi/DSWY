@@ -81,10 +81,10 @@ public:
     void print_structure() const;
 
     // 保存模型
-    bool save_model(const std::string& filename = "") const;
+    result<void> save_model(const std::string& filename = "") const;
 
     // 加载模型
-    bool load_model(const std::string& filename = "");
+    result<void> load_model(const std::string& filename = "");
 
 private:
     std::vector<std::unique_ptr<layers::dense_layer>> layers;  // 使用dense_layer（layer是别名）

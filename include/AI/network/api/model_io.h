@@ -10,6 +10,7 @@
 #pragma once
 
 #include "network_base.h"
+#include "../core/error.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <sstream>
@@ -65,14 +66,14 @@ struct checkpoint {
 class model_serializer {
 public:
     // 保存为JSON
-    static bool save_json(
+    static result<void> save_json(
         const std::string& path,
         const std::vector<std::vector<float>>& weights,
         const std::vector<std::vector<float>>& biases,
         const model_metadata& metadata
     ) {
         nlohmann::json j;
-        
+
         // 元数据
         j["metadata"]["name"] = metadata.name;
         j["metadata"]["version"] = metadata.version;
@@ -81,31 +82,33 @@ public:
         j["metadata"]["description"] = metadata.description;
         j["metadata"]["total_params"] = metadata.total_params;
         j["metadata"]["layer_names"] = metadata.layer_names;
-        
+
         // 权重
         j["weights"] = nlohmann::json::array();
         for (const auto& w : weights) {
             j["weights"].push_back(w);
         }
-        
+
         // 偏置
         j["biases"] = nlohmann::json::array();
         for (const auto& b : biases) {
             j["biases"].push_back(b);
         }
-        
+
         // 写入文件
         std::ofstream file(path);
         if (!file.is_open()) {
-            return false;
+            return result<void>::failure(
+                network_error::file_write_error,
+                "无法打开文件: " + path);
         }
-        
+
         file << j.dump(2);
-        return true;
+        return result<void>::success();
     }
-    
+
     // 从JSON加载
-    static bool load_json(
+    static result<void> load_json(
         const std::string& path,
         std::vector<std::vector<float>>& weights,
         std::vector<std::vector<float>>& biases,
@@ -113,46 +116,54 @@ public:
     ) {
         std::ifstream file(path);
         if (!file.is_open()) {
-            return false;
+            return result<void>::failure(
+                network_error::file_not_found,
+                "无法打开文件: " + path);
         }
-        
-        nlohmann::json j;
-        file >> j;
-        
-        // 元数据
-        if (j.contains("metadata")) {
-            metadata.name = j["metadata"].value("name", "");
-            metadata.version = j["metadata"].value("version", "1.0.0");
-            metadata.framework = j["metadata"].value("framework", "my-lib");
-            metadata.created_time = j["metadata"].value("created_time", "");
-            metadata.description = j["metadata"].value("description", "");
-            metadata.total_params = j["metadata"].value("total_params", 0);
-            if (j["metadata"].contains("layer_names")) {
-                metadata.layer_names = j["metadata"]["layer_names"].get<std::vector<std::string>>();
+
+        try {
+            nlohmann::json j;
+            file >> j;
+
+            // 元数据
+            if (j.contains("metadata")) {
+                metadata.name = j["metadata"].value("name", "");
+                metadata.version = j["metadata"].value("version", "1.0.0");
+                metadata.framework = j["metadata"].value("framework", "my-lib");
+                metadata.created_time = j["metadata"].value("created_time", "");
+                metadata.description = j["metadata"].value("description", "");
+                metadata.total_params = j["metadata"].value("total_params", 0);
+                if (j["metadata"].contains("layer_names")) {
+                    metadata.layer_names = j["metadata"]["layer_names"].get<std::vector<std::string>>();
+                }
             }
-        }
-        
-        // 权重
-        weights.clear();
-        if (j.contains("weights")) {
-            for (const auto& w : j["weights"]) {
-                weights.push_back(w.get<std::vector<float>>());
+
+            // 权重
+            weights.clear();
+            if (j.contains("weights")) {
+                for (const auto& w : j["weights"]) {
+                    weights.push_back(w.get<std::vector<float>>());
+                }
             }
-        }
-        
-        // 偏置
-        biases.clear();
-        if (j.contains("biases")) {
-            for (const auto& b : j["biases"]) {
-                biases.push_back(b.get<std::vector<float>>());
+
+            // 偏置
+            biases.clear();
+            if (j.contains("biases")) {
+                for (const auto& b : j["biases"]) {
+                    biases.push_back(b.get<std::vector<float>>());
+                }
             }
+        } catch (const std::exception& e) {
+            return result<void>::failure(
+                network_error::serialization_error,
+                std::string("JSON解析失败: ") + e.what());
         }
-        
-        return true;
+
+        return result<void>::success();
     }
     
     // 保存为二进制
-    static bool save_binary(
+    static result<void> save_binary(
         const std::string& path,
         const std::vector<std::vector<float>>& weights,
         const std::vector<std::vector<float>>& biases,
@@ -160,39 +171,41 @@ public:
     ) {
         std::ofstream file(path, std::ios::binary);
         if (!file.is_open()) {
-            return false;
+            return result<void>::failure(
+                network_error::file_write_error,
+                "无法打开二进制文件: " + path);
         }
-        
+
         // 写入魔数
         uint32_t magic = 0x4D4C4E4B;  // "MLNK"
         file.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
-        
+
         // 写入版本
         uint32_t version = 1;
         file.write(reinterpret_cast<const char*>(&version), sizeof(version));
-        
+
         // 写入层数
         uint32_t num_layers = static_cast<uint32_t>(weights.size());
         file.write(reinterpret_cast<const char*>(&num_layers), sizeof(num_layers));
-        
+
         // 写入每层权重
         for (size_t i = 0; i < weights.size(); ++i) {
             uint32_t w_size = static_cast<uint32_t>(weights[i].size());
             file.write(reinterpret_cast<const char*>(&w_size), sizeof(w_size));
-            file.write(reinterpret_cast<const char*>(weights[i].data()), 
+            file.write(reinterpret_cast<const char*>(weights[i].data()),
                       w_size * sizeof(float));
-            
+
             uint32_t b_size = static_cast<uint32_t>(biases[i].size());
             file.write(reinterpret_cast<const char*>(&b_size), sizeof(b_size));
             file.write(reinterpret_cast<const char*>(biases[i].data()),
                       b_size * sizeof(float));
         }
-        
-        return true;
+
+        return result<void>::success();
     }
     
     // 从二进制加载
-    static bool load_binary(
+    static result<void> load_binary(
         const std::string& path,
         std::vector<std::vector<float>>& weights,
         std::vector<std::vector<float>>& biases,
@@ -200,102 +213,116 @@ public:
     ) {
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open()) {
-            return false;
+            return result<void>::failure(
+                network_error::file_not_found,
+                "无法打开二进制文件: " + path);
         }
-        
+
         // 读取魔数
         uint32_t magic;
         file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
         if (magic != 0x4D4C4E4B) {
-            return false;
+            return result<void>::failure(
+                network_error::serialization_error,
+                "二进制文件魔数不匹配");
         }
-        
+
         // 读取版本
         uint32_t version;
         file.read(reinterpret_cast<char*>(&version), sizeof(version));
-        
+
         // 读取层数
         uint32_t num_layers;
         file.read(reinterpret_cast<char*>(&num_layers), sizeof(num_layers));
-        
+
         weights.resize(num_layers);
         biases.resize(num_layers);
-        
+
         for (uint32_t i = 0; i < num_layers; ++i) {
             uint32_t w_size;
             file.read(reinterpret_cast<char*>(&w_size), sizeof(w_size));
             weights[i].resize(w_size);
-            file.read(reinterpret_cast<char*>(weights[i].data()), 
+            file.read(reinterpret_cast<char*>(weights[i].data()),
                      w_size * sizeof(float));
-            
+
             uint32_t b_size;
             file.read(reinterpret_cast<char*>(&b_size), sizeof(b_size));
             biases[i].resize(b_size);
             file.read(reinterpret_cast<char*>(biases[i].data()),
                      b_size * sizeof(float));
         }
-        
-        return true;
+
+        return result<void>::success();
     }
     
     // 保存检查点
-    static bool save_checkpoint(
+    static result<void> save_checkpoint(
         const std::string& path,
         const checkpoint& cp
     ) {
         nlohmann::json j;
-        
+
         j["epoch"] = cp.epoch;
         j["loss"] = cp.loss;
         j["accuracy"] = cp.accuracy;
         j["parameters"] = cp.parameters;
-        
+
         j["metadata"]["name"] = cp.metadata.name;
         j["metadata"]["version"] = cp.metadata.version;
-        
+
         for (const auto& [key, value] : cp.metrics) {
             j["metrics"][key] = value;
         }
-        
+
         std::ofstream file(path);
         if (!file.is_open()) {
-            return false;
+            return result<void>::failure(
+                network_error::file_write_error,
+                "无法打开检查点文件: " + path);
         }
-        
+
         file << j.dump(2);
-        return true;
+        return result<void>::success();
     }
     
     // 加载检查点
-    static bool load_checkpoint(
+    static result<void> load_checkpoint(
         const std::string& path,
         checkpoint& cp
     ) {
         std::ifstream file(path);
         if (!file.is_open()) {
-            return false;
+            return result<void>::failure(
+                network_error::file_not_found,
+                "无法打开检查点文件: " + path);
         }
-        
-        nlohmann::json j;
-        file >> j;
-        
-        cp.epoch = j.value("epoch", 0);
-        cp.loss = j.value("loss", 0.0f);
-        cp.accuracy = j.value("accuracy", 0.0f);
-        cp.parameters = j.value("parameters", std::vector<float>{});
-        
-        if (j.contains("metadata")) {
-            cp.metadata.name = j["metadata"].value("name", "");
-            cp.metadata.version = j["metadata"].value("version", "1.0.0");
-        }
-        
-        if (j.contains("metrics")) {
-            for (auto& [key, value] : j["metrics"].items()) {
-                cp.metrics[key] = value.get<float>();
+
+        try {
+            nlohmann::json j;
+            file >> j;
+
+            cp.epoch = j.value("epoch", 0);
+            cp.loss = j.value("loss", 0.0f);
+            cp.accuracy = j.value("accuracy", 0.0f);
+            cp.parameters = j.value("parameters", std::vector<float>{});
+
+            if (j.contains("metadata")) {
+                cp.metadata.name = j["metadata"].value("name", "");
+                cp.metadata.version = j["metadata"].value("version", "1.0.0");
             }
+
+            if (j.contains("metrics")) {
+                for (auto& [key, value] : j["metrics"].items()) {
+                    cp.metrics[key] = value.get<float>();
+                }
+            }
+        } catch (const std::exception& e) {
+            return result<void>::failure(
+                network_error::serialization_error,
+                std::string("检查点解析失败: ") + e.what());
         }
-        
-        return true;
+
+        return result<void>::success();
     }
     
     // 自动检测格式
@@ -401,7 +428,7 @@ enum class export_format {
 class model_exporter {
 public:
     // 导出模型到指定格式
-    static bool export_model(
+    static result<void> export_model(
         const std::string& path,
         const std::vector<std::vector<float>>& weights,
         const std::vector<std::vector<float>>& biases,
@@ -416,12 +443,14 @@ public:
             case export_format::ONNX:
                 return export_onnx(path, weights, biases, metadata);
             default:
-                return false;  // 暂不支持
+                return result<void>::failure(
+                    network_error::invalid_argument,
+                    "不支持的导出格式");
         }
     }
 
     // 格式转换（加载 → 再保存为新格式）
-    static bool convert(
+    static result<void> convert(
         const std::string& src_path,
         const std::string& dst_path,
         export_format target_format
@@ -431,20 +460,23 @@ public:
 
         // 自动检测源格式并加载
         auto src_format = model_serializer::detect_format(src_path);
-        bool loaded = false;
 
         switch (src_format) {
-            case model_format::JSON:
-                loaded = model_serializer::load_json(src_path, weights, biases, metadata);
+            case model_format::JSON: {
+                auto r = model_serializer::load_json(src_path, weights, biases, metadata);
+                if (!r.ok()) return r;
                 break;
-            case model_format::BINARY:
-                loaded = model_serializer::load_binary(src_path, weights, biases, metadata);
+            }
+            case model_format::BINARY: {
+                auto r = model_serializer::load_binary(src_path, weights, biases, metadata);
+                if (!r.ok()) return r;
                 break;
+            }
             default:
-                return false;
+                return result<void>::failure(
+                    network_error::invalid_argument,
+                    "不支持的源格式");
         }
-
-        if (!loaded) return false;
 
         // 导出为目标格式
         return export_model(dst_path, weights, biases, metadata, target_format);
@@ -464,7 +496,7 @@ public:
 
 private:
     // ONNX 导出（基础骨架）
-    static bool export_onnx(
+    static result<void> export_onnx(
         const std::string& path,
         const std::vector<std::vector<float>>& weights,
         const std::vector<std::vector<float>>& biases,
@@ -473,7 +505,11 @@ private:
         // ONNX 格式使用 protobuf 序列化
         // 当前仅输出占位文件，完整实现需要 protobuf 库
         std::ofstream file(path, std::ios::binary);
-        if (!file.is_open()) return false;
+        if (!file.is_open()) {
+            return result<void>::failure(
+                network_error::file_write_error,
+                "无法打开ONNX文件: " + path);
+        }
 
         // 写入 ONNX 魔数
         const char onnx_magic[] = "ONNX\x00\x00\x00\x08";
@@ -488,7 +524,7 @@ private:
         file.write(reinterpret_cast<const char*>(&num_layers), sizeof(num_layers));
 
         file.close();
-        return true;
+        return result<void>::success();
     }
 };
 

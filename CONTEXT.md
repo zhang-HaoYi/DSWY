@@ -35,7 +35,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 
 ## 进行中
 
-- **全局 result 化迁移** — network/platform 已完成；继续迁移 AI/client、communication、ai_network 等模块的错误处理到 `mylib::result<T, E>`
+- **全局 result 化迁移** — network/platform 已完成；ai_network 模块当前编译错误已修复（model_io/model_cmd 调用方同步更新），继续迁移剩余 API
 
 ## 待完成
 

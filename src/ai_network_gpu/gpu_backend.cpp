@@ -17,46 +17,51 @@ namespace gpu {
 
 // ========== gpu_backend 实现 ==========
 
-bool gpu_backend::initialize(gpu_backend_type preferred) {
+result<void> gpu_backend::initialize(gpu_backend_type preferred) {
     if (m_initialized) {
         print(MES::_war, "<AI_GPU_Backend> GPU后端已初始化");
-        return true;
+        return result<void>::success();
     }
 
     m_backend_type = select_backend(preferred);
     if (m_backend_type == gpu_backend_type::none) {
         print(MES::_err, "<AI_GPU_Backend> 没有可用的GPU后端");
-        return false;
+        return result<void>::failure(
+            network_error::gpu_unavailable, "没有可用的GPU后端");
     }
 
     m_context = create_context(m_backend_type);
     if (!m_context) {
         print(MES::_err, "<AI_GPU_Backend> 创建上下文失败");
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "创建GPU上下文失败");
     }
 
     if (!m_context->initialize()) {
         print(MES::_err, "<AI_GPU_Backend> 上下文初始化失败");
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "GPU上下文初始化失败");
     }
 
     m_device = m_context->get_device();
     if (!m_device) {
         print(MES::_err, "<AI_GPU_Backend> 创建设备失败");
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "创建GPU设备失败");
     }
 
     m_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
     if (!m_dispatcher->initialize(m_device)) {
         print(MES::_err, "<AI_GPU_Backend> 计算着色器调度器初始化失败");
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "计算着色器调度器初始化失败");
     }
 
     update_device_info();
     m_initialized = true;
 
     print(MES::_inf, "<AI_GPU_Backend> GPU后端初始化成功: " + backend_type_to_string(m_backend_type));
-    return true;
+    return result<void>::success();
 }
 
 void gpu_backend::shutdown() {
@@ -97,30 +102,43 @@ gpu_buffer gpu_backend::create_buffer(size_t element_count) {
     return buf;
 }
 
-bool gpu_backend::upload_to_gpu(gpu_buffer& buf) {
+result<void> gpu_backend::upload_to_gpu(gpu_buffer& buf) {
     if (!buf.buffer || buf.host_data.empty()) {
-        return false;
+        return result<void>::failure(
+            network_error::invalid_argument, "上传缓冲区无效或为空");
     }
 
-    return m_device->upload_buffer_to_gpu(
-        buf.buffer.get(), buf.host_data.data(), buf.size_bytes());
+    if (!m_device->upload_buffer_to_gpu(
+            buf.buffer.get(), buf.host_data.data(), buf.size_bytes())) {
+        return result<void>::failure(
+            network_error::gpu_error, "上传数据到GPU失败");
+    }
+    return result<void>::success();
 }
 
-bool gpu_backend::download_from_gpu(gpu_buffer& buf) {
+result<void> gpu_backend::download_from_gpu(gpu_buffer& buf) {
     if (!buf.buffer || buf.host_data.empty()) {
-        return false;
+        return result<void>::failure(
+            network_error::invalid_argument, "下载缓冲区无效或为空");
     }
 
-    return m_device->download_buffer_from_gpu(
-        buf.buffer.get(), buf.host_data.data(), buf.size_bytes());
+    if (!m_device->download_buffer_from_gpu(
+            buf.buffer.get(), buf.host_data.data(), buf.size_bytes())) {
+        return result<void>::failure(
+            network_error::gpu_error, "从GPU下载数据失败");
+    }
+    return result<void>::success();
 }
 
-bool gpu_backend::run_matmul(int M, int N, int K,
+result<void> gpu_backend::run_matmul(int M, int N, int K,
                gpu_buffer& A, gpu_buffer& B, gpu_buffer& C) {
-    if (!m_initialized) return false;
+    if (!m_initialized) {
+        return result<void>::failure(
+            network_error::gpu_unavailable, "GPU后端未初始化");
+    }
 
-    upload_to_gpu(A);
-    upload_to_gpu(B);
+    if (auto r = upload_to_gpu(A); !r.ok()) return r;
+    if (auto r = upload_to_gpu(B); !r.ok()) return r;
 
     rhi::compute_shader_config config;
     config.shader_source = shaders::get_matmul_shader(m_backend_type);
@@ -137,7 +155,8 @@ bool gpu_backend::run_matmul(int M, int N, int K,
 
     if (!m_dispatcher->set_shader(config)) {
         print(MES::_err, "<AI_GPU_Backend> 设置矩阵乘法着色器失败");
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "设置矩阵乘法着色器失败");
     }
 
     std::vector<rhi::descriptor_binding> bindings = {
@@ -148,31 +167,36 @@ bool gpu_backend::run_matmul(int M, int N, int K,
 
     if (!m_dispatcher->create_and_bind_descriptor_set(bindings)) {
         print(MES::_err, "<AI_GPU_Backend> 创建描述符集失败");
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "矩阵乘法创建描述符集失败");
     }
 
     m_dispatcher->bind_buffer(0, &A.buffer, rhi::descriptor_type::storage_buffer);
     m_dispatcher->bind_buffer(1, &B.buffer, rhi::descriptor_type::storage_buffer);
     m_dispatcher->bind_buffer(2, &C.buffer, rhi::descriptor_type::storage_buffer);
 
-    auto result = m_dispatcher->dispatch_global(M, N, 1);
-    if (!result.success) {
-        print(MES::_err, "<AI_GPU_Backend> 矩阵乘法调度失败: " + result.error_message);
-        return false;
+    auto dispatch_result = m_dispatcher->dispatch_global(M, N, 1);
+    if (!dispatch_result.success) {
+        print(MES::_err, "<AI_GPU_Backend> 矩阵乘法调度失败: " + dispatch_result.error_message);
+        return result<void>::failure(
+            network_error::gpu_error, "矩阵乘法调度失败: " + dispatch_result.error_message);
     }
 
-    if (!download_from_gpu(C)) {
+    if (auto r = download_from_gpu(C); !r.ok()) {
         print(MES::_err, "<AI_GPU_Backend> 矩阵乘法结果下载失败");
-        return false;
+        return r;
     }
-    return true;
+    return result<void>::success();
 }
 
-bool gpu_backend::run_elementwise_add(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C) {
-    if (!m_initialized) return false;
+result<void> gpu_backend::run_elementwise_add(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C) {
+    if (!m_initialized) {
+        return result<void>::failure(
+            network_error::gpu_unavailable, "GPU后端未初始化");
+    }
 
-    upload_to_gpu(A);
-    upload_to_gpu(B);
+    if (auto r = upload_to_gpu(A); !r.ok()) return r;
+    if (auto r = upload_to_gpu(B); !r.ok()) return r;
 
     rhi::compute_shader_config config;
     config.shader_source = shaders::get_elementwise_add_shader(m_backend_type);
@@ -182,7 +206,8 @@ bool gpu_backend::run_elementwise_add(size_t count, gpu_buffer& A, gpu_buffer& B
     config.push_constants = { static_cast<uint32_t>(count), 0, 0, 0 };
 
     if (!m_dispatcher->set_shader(config)) {
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "设置逐元素加法着色器失败");
     }
 
     std::vector<rhi::descriptor_binding> bindings = {
@@ -192,7 +217,8 @@ bool gpu_backend::run_elementwise_add(size_t count, gpu_buffer& A, gpu_buffer& B
     };
 
     if (!m_dispatcher->create_and_bind_descriptor_set(bindings)) {
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "逐元素加法创建描述符集失败");
     }
 
     m_dispatcher->bind_buffer(0, &A.buffer, rhi::descriptor_type::storage_buffer);
@@ -200,24 +226,28 @@ bool gpu_backend::run_elementwise_add(size_t count, gpu_buffer& A, gpu_buffer& B
     m_dispatcher->bind_buffer(2, &C.buffer, rhi::descriptor_type::storage_buffer);
 
     uint32_t groups = (static_cast<uint32_t>(count) + 255) / 256;
-    auto result = m_dispatcher->dispatch_global(groups, 1, 1);
+    auto dispatch_result = m_dispatcher->dispatch_global(groups, 1, 1);
 
-    if (!result.success) {
-        return false;
+    if (!dispatch_result.success) {
+        return result<void>::failure(
+            network_error::gpu_error, "逐元素加法调度失败: " + dispatch_result.error_message);
     }
 
-    if (!download_from_gpu(C)) {
+    if (auto r = download_from_gpu(C); !r.ok()) {
         print(MES::_err, "<AI_GPU_Backend> 逐元素加法结果下载失败");
-        return false;
+        return r;
     }
-    return true;
+    return result<void>::success();
 }
 
-bool gpu_backend::run_elementwise_mul(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C) {
-    if (!m_initialized) return false;
+result<void> gpu_backend::run_elementwise_mul(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C) {
+    if (!m_initialized) {
+        return result<void>::failure(
+            network_error::gpu_unavailable, "GPU后端未初始化");
+    }
 
-    upload_to_gpu(A);
-    upload_to_gpu(B);
+    if (auto r = upload_to_gpu(A); !r.ok()) return r;
+    if (auto r = upload_to_gpu(B); !r.ok()) return r;
 
     rhi::compute_shader_config config;
     config.shader_source = shaders::get_elementwise_mul_shader(m_backend_type);
@@ -227,7 +257,8 @@ bool gpu_backend::run_elementwise_mul(size_t count, gpu_buffer& A, gpu_buffer& B
     config.push_constants = { static_cast<uint32_t>(count), 0, 0, 0 };
 
     if (!m_dispatcher->set_shader(config)) {
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "设置逐元素乘法着色器失败");
     }
 
     std::vector<rhi::descriptor_binding> bindings = {
@@ -237,7 +268,8 @@ bool gpu_backend::run_elementwise_mul(size_t count, gpu_buffer& A, gpu_buffer& B
     };
 
     if (!m_dispatcher->create_and_bind_descriptor_set(bindings)) {
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "逐元素乘法创建描述符集失败");
     }
 
     m_dispatcher->bind_buffer(0, &A.buffer, rhi::descriptor_type::storage_buffer);
@@ -245,23 +277,27 @@ bool gpu_backend::run_elementwise_mul(size_t count, gpu_buffer& A, gpu_buffer& B
     m_dispatcher->bind_buffer(2, &C.buffer, rhi::descriptor_type::storage_buffer);
 
     uint32_t groups = (static_cast<uint32_t>(count) + 255) / 256;
-    auto result = m_dispatcher->dispatch_global(groups, 1, 1);
+    auto dispatch_result = m_dispatcher->dispatch_global(groups, 1, 1);
 
-    if (!result.success) {
-        return false;
+    if (!dispatch_result.success) {
+        return result<void>::failure(
+            network_error::gpu_error, "逐元素乘法调度失败: " + dispatch_result.error_message);
     }
 
-    if (!download_from_gpu(C)) {
+    if (auto r = download_from_gpu(C); !r.ok()) {
         print(MES::_err, "<AI_GPU_Backend> 逐元素乘法结果下载失败");
-        return false;
+        return r;
     }
-    return true;
+    return result<void>::success();
 }
 
-bool gpu_backend::run_activation(size_t count, gpu_buffer& input, gpu_buffer& output, int act_type) {
-    if (!m_initialized) return false;
+result<void> gpu_backend::run_activation(size_t count, gpu_buffer& input, gpu_buffer& output, int act_type) {
+    if (!m_initialized) {
+        return result<void>::failure(
+            network_error::gpu_unavailable, "GPU后端未初始化");
+    }
 
-    upload_to_gpu(input);
+    if (auto r = upload_to_gpu(input); !r.ok()) return r;
 
     rhi::compute_shader_config config;
     config.shader_source = shaders::get_activation_shader_by_type(act_type, m_backend_type);
@@ -287,7 +323,8 @@ bool gpu_backend::run_activation(size_t count, gpu_buffer& input, gpu_buffer& ou
 
     if (!m_dispatcher->set_shader(config)) {
         print(MES::_err, "<AI_GPU_Backend> 设置激活函数着色器失败");
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "设置激活函数着色器失败");
     }
 
     std::vector<rhi::descriptor_binding> bindings = {
@@ -297,36 +334,41 @@ bool gpu_backend::run_activation(size_t count, gpu_buffer& input, gpu_buffer& ou
 
     if (!m_dispatcher->create_and_bind_descriptor_set(bindings)) {
         print(MES::_err, "<AI_GPU_Backend> 创建描述符集失败");
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "激活函数创建描述符集失败");
     }
 
     m_dispatcher->bind_buffer(0, &input.buffer, rhi::descriptor_type::storage_buffer);
     m_dispatcher->bind_buffer(1, &output.buffer, rhi::descriptor_type::storage_buffer);
 
     uint32_t groups = (static_cast<uint32_t>(count) + 255) / 256;
-    auto result = m_dispatcher->dispatch_global(groups, 1, 1);
+    auto dispatch_result = m_dispatcher->dispatch_global(groups, 1, 1);
 
-    if (!result.success) {
-        print(MES::_err, "<AI_GPU_Backend> 激活函数调度失败: " + result.error_message);
-        return false;
+    if (!dispatch_result.success) {
+        print(MES::_err, "<AI_GPU_Backend> 激活函数调度失败: " + dispatch_result.error_message);
+        return result<void>::failure(
+            network_error::gpu_error, "激活函数调度失败: " + dispatch_result.error_message);
     }
 
-    if (!download_from_gpu(output)) {
+    if (auto r = download_from_gpu(output); !r.ok()) {
         print(MES::_err, "<AI_GPU_Backend> 激活函数结果下载失败");
-        return false;
+        return r;
     }
-    return true;
+    return result<void>::success();
 }
 
-bool gpu_backend::run_conv2d(int batch, int in_channels, int out_channels,
+result<void> gpu_backend::run_conv2d(int batch, int in_channels, int out_channels,
                int height, int width, int kernel_size, int stride, int padding,
                gpu_buffer& input, gpu_buffer& weights, gpu_buffer& bias, gpu_buffer& output) {
-    if (!m_initialized) return false;
+    if (!m_initialized) {
+        return result<void>::failure(
+            network_error::gpu_unavailable, "GPU后端未初始化");
+    }
 
-    upload_to_gpu(input);
-    upload_to_gpu(weights);
+    if (auto r = upload_to_gpu(input); !r.ok()) return r;
+    if (auto r = upload_to_gpu(weights); !r.ok()) return r;
     if (bias.buffer) {
-        upload_to_gpu(bias);
+        if (auto r = upload_to_gpu(bias); !r.ok()) return r;
     }
 
     int out_h = (height + 2 * padding - kernel_size) / stride + 1;
@@ -353,7 +395,8 @@ bool gpu_backend::run_conv2d(int batch, int in_channels, int out_channels,
     };
 
     if (!m_dispatcher->set_shader(config)) {
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "设置卷积着色器失败");
     }
 
     std::vector<rhi::descriptor_binding> bindings = {
@@ -364,7 +407,8 @@ bool gpu_backend::run_conv2d(int batch, int in_channels, int out_channels,
     };
 
     if (!m_dispatcher->create_and_bind_descriptor_set(bindings)) {
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "卷积创建描述符集失败");
     }
 
     m_dispatcher->bind_buffer(0, &input.buffer, rhi::descriptor_type::storage_buffer);
@@ -372,18 +416,21 @@ bool gpu_backend::run_conv2d(int batch, int in_channels, int out_channels,
     m_dispatcher->bind_buffer(2, &bias.buffer, rhi::descriptor_type::storage_buffer);
     m_dispatcher->bind_buffer(3, &output.buffer, rhi::descriptor_type::storage_buffer);
 
-    auto result = m_dispatcher->dispatch_global(
+    auto dispatch_result = m_dispatcher->dispatch_global(
         static_cast<uint32_t>(out_w),
         static_cast<uint32_t>(out_h),
         static_cast<uint32_t>(out_channels)
     );
 
-    if (!result.success) {
-        return false;
+    if (!dispatch_result.success) {
+        return result<void>::failure(
+            network_error::gpu_error, "卷积调度失败: " + dispatch_result.error_message);
     }
 
-    download_from_gpu(output);
-    return true;
+    if (auto r = download_from_gpu(output); !r.ok()) {
+        return r;
+    }
+    return result<void>::success();
 }
 
 float gpu_backend::benchmark_matmul(int size, int iterations) {
@@ -437,16 +484,20 @@ float gpu_backend::benchmark_matmul(int size, int iterations) {
     auto start = std::chrono::high_resolution_clock::now();
 
     for (int i = 0; i < iterations; ++i) {
-        upload_to_gpu(A);
-        upload_to_gpu(B);
-
-        auto result = m_dispatcher->dispatch_global(size, size, 1);
-        if (!result.success) {
-            print(MES::_err, "<AI_GPU_Backend> 基准测试调度失败: " + result.error_message);
+        auto upload_a = upload_to_gpu(A);
+        auto upload_b = upload_to_gpu(B);
+        if (!upload_a.ok() || !upload_b.ok()) {
+            print(MES::_err, "<AI_GPU_Backend> 基准测试上传失败");
             return 0.0f;
         }
 
-        if (!download_from_gpu(C)) {
+        auto dispatch_result = m_dispatcher->dispatch_global(size, size, 1);
+        if (!dispatch_result.success) {
+            print(MES::_err, "<AI_GPU_Backend> 基准测试调度失败: " + dispatch_result.error_message);
+            return 0.0f;
+        }
+
+        if (auto r = download_from_gpu(C); !r.ok()) {
             print(MES::_err, "<AI_GPU_Backend> 基准测试下载失败");
             return 0.0f;
         }
@@ -545,15 +596,16 @@ std::string gpu_backend::backend_type_to_string(gpu_backend_type type) {
 
 // ========== gpu_compute_manager 实现 ==========
 
-bool gpu_compute_manager::initialize(gpu_backend_type preferred) {
-    if (!m_backend.initialize(preferred)) {
+result<void> gpu_compute_manager::initialize(gpu_backend_type preferred) {
+    auto res = m_backend.initialize(preferred);
+    if (!res.ok()) {
         print(MES::_err, "<AI_GPU_Compute> GPU计算管理器初始化失败");
-        return false;
+        return res;
     }
 
     m_initialized = true;
     print(MES::_inf, "<AI_GPU_Compute> GPU计算管理器初始化成功");
-    return true;
+    return result<void>::success();
 }
 
 void gpu_compute_manager::shutdown() {
@@ -578,7 +630,7 @@ std::string gpu_backend::make_shader_cache_key(const std::string& name,
     return name;
 }
 
-bool gpu_backend::get_or_create_shader_pipeline(const std::string& cache_key,
+result<void> gpu_backend::get_or_create_shader_pipeline(const std::string& cache_key,
                                                   const rhi::compute_shader_config& config,
                                                   const std::vector<rhi::descriptor_binding>& bindings) {
     // 检查缓存
@@ -586,7 +638,7 @@ bool gpu_backend::get_or_create_shader_pipeline(const std::string& cache_key,
     if (it != m_shader_cache.end() && it->second.is_valid) {
         // 缓存命中，直接使用
         m_current_pipeline_key = cache_key;
-        return true;
+        return result<void>::success();
     }
 
     // 缓存未命中，创建新管线
@@ -596,21 +648,24 @@ bool gpu_backend::get_or_create_shader_pipeline(const std::string& cache_key,
     auto shader = m_device->create_shader(config.shader_source, config.entry_point);
     if (!shader) {
         print(MES::_err, "<AI_GPU_Backend> 创建着色器失败: " + cache_key);
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "创建着色器失败: " + cache_key);
     }
 
     // 创建管线布局
     auto layout = m_device->create_pipeline_layout();
     if (!layout) {
         print(MES::_err, "<AI_GPU_Backend> 创建管线布局失败: " + cache_key);
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "创建管线布局失败: " + cache_key);
     }
 
     // 创建计算管线
     auto pipeline = m_device->create_compute_pipeline(shader.get(), layout.get());
     if (!pipeline) {
         print(MES::_err, "<AI_GPU_Backend> 创建计算管线失败: " + cache_key);
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "创建计算管线失败: " + cache_key);
     }
 
     // 存入缓存
@@ -624,14 +679,15 @@ bool gpu_backend::get_or_create_shader_pipeline(const std::string& cache_key,
     m_shader_cache[cache_key] = std::move(entry);
     m_current_pipeline_key = cache_key;
 
-    return true;
+    return result<void>::success();
 }
 
-bool gpu_backend::ensure_shader_pipeline_ready(const std::string& cache_key) {
+result<void> gpu_backend::ensure_shader_pipeline_ready(const std::string& cache_key) {
     auto it = m_shader_cache.find(cache_key);
     if (it == m_shader_cache.end() || !it->second.is_valid) {
         print(MES::_err, "<AI_GPU_Backend> 着色器管线未就绪: " + cache_key);
-        return false;
+        return result<void>::failure(
+            network_error::gpu_error, "着色器管线未就绪: " + cache_key);
     }
 
     // 设置 dispatcher 使用缓存的管线
@@ -643,7 +699,7 @@ bool gpu_backend::ensure_shader_pipeline_ready(const std::string& cache_key) {
     it->second.layout = std::move(m_dispatcher->get_layout());
 
     m_current_pipeline_key = cache_key;
-    return true;
+    return result<void>::success();
 }
 
 void gpu_backend::clear_shader_cache() {

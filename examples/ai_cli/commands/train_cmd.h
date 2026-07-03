@@ -362,9 +362,9 @@ inline int run_native_train(const train_args_v2& args) {
         // 获取规范化路径
         std::filesystem::path model_path = path_mgr.get_model_file_path(args.save_path, ".json");
         
-        if (model.save(model_path.string())) {
+        if (auto r = model.save(model_path.string()); r.ok()) {
             print_info("模型已保存到: " + model_path.string());
-            
+
             // 保存模型元数据
             model_path_manager::model_info info;
             info.name = args.save_path;
@@ -375,12 +375,12 @@ inline int run_native_train(const train_args_v2& args) {
             info.learning_rate = args.learning_rate;
             info.num_samples = static_cast<int>(inputs.size());
             info.files.push_back(args.save_path + ".json");
-            
+
             if (path_mgr.save_model_info(args.save_path, info)) {
                 print_info("模型元数据已保存");
             }
         } else {
-            print_error("模型保存失败");
+            print_error("模型保存失败: " + r.error_string());
             return 6;
         }
     }
