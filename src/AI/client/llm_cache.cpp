@@ -40,7 +40,8 @@ llm_cache::~llm_cache()
         }
     }
     if (!m_persist_path.empty()) {
-        save_to_disk(m_persist_path);
+        // 析构时持久化失败不抛异常，静默忽略
+        (void)save_to_disk(m_persist_path);
     }
 }
 
@@ -241,7 +242,7 @@ void llm_cache::reset_stats()
 
 // ========== 磁盘持久化 ==========
 
-bool llm_cache::save_to_disk(const std::string& path)
+client_result<void> llm_cache::save_to_disk(const std::string& path)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     try {
@@ -278,24 +279,37 @@ bool llm_cache::save_to_disk(const std::string& path)
             j.push_back(item);
         }
         std::ofstream ofs(path);
-        if (!ofs) return false;
+        if (!ofs) {
+            return client_result<void>::failure(client_error::cache_save_error,
+                "无法打开缓存文件进行写入: " + path);
+        }
         ofs << j.dump(2);
-        return true;
-    } catch (const std::exception&) {
-        return false;
+        return client_result<void>::success();
+    } catch (const std::exception& e) {
+        return client_result<void>::failure(client_error::cache_save_error,
+            std::string("保存缓存失败: ") + e.what());
     }
 }
 
-bool llm_cache::load_from_disk(const std::string& path)
+client_result<void> llm_cache::load_from_disk(const std::string& path)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     try {
-        if (!fs::exists(path)) return false;
+        if (!fs::exists(path)) {
+            return client_result<void>::failure(client_error::cache_load_error,
+                "缓存文件不存在: " + path);
+        }
         std::ifstream ifs(path);
-        if (!ifs) return false;
+        if (!ifs) {
+            return client_result<void>::failure(client_error::cache_load_error,
+                "无法打开缓存文件: " + path);
+        }
         nlohmann::json j;
         ifs >> j;
-        if (!j.is_array()) return false;
+        if (!j.is_array()) {
+            return client_result<void>::failure(client_error::cache_load_error,
+                "缓存文件格式错误，期望 JSON 数组: " + path);
+        }
         for (auto& item : j) {
             if (!item.contains("key") || !item.contains("response")) continue;
             std::string key = item["key"].get<std::string>();
@@ -333,9 +347,13 @@ bool llm_cache::load_from_disk(const std::string& path)
             m_map[key] = std::move(e);
             m_lru_list.push_front(key);
         }
-        return true;
-    } catch (const std::exception&) {
-        return false;
+        return client_result<void>::success();
+    } catch (const nlohmann::json::exception& e) {
+        return client_result<void>::failure(client_error::cache_load_error,
+            std::string("解析缓存文件失败: ") + e.what());
+    } catch (const std::exception& e) {
+        return client_result<void>::failure(client_error::cache_load_error,
+            std::string("加载缓存失败: ") + e.what());
     }
 }
 
@@ -351,9 +369,11 @@ void llm_cache::set_auto_persist(const std::string& path,
             while (!st.stop_requested()) {
                 std::this_thread::sleep_for(interval);
                 if (st.stop_requested()) break;
-                try { save_to_disk(path); } catch (...) {}
+                // 自动保存失败不抛异常，静默忽略
+                (void)save_to_disk(path);
             }
-            try { save_to_disk(path); } catch (...) {}
+            // 线程退出前最后保存一次
+            (void)save_to_disk(path);
         });
 }
 

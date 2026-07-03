@@ -7,6 +7,32 @@
 
 ---
 
+## [2026-07-03] - AI/client 模块错误处理迁移到 mylib::result
+
+### 重构
+- **新增 `include/AI/client/client_error.h`** — 定义 `AI::llm::client_error` 领域错误枚举（success/config/cache/backend/network/parse/unsupported/internal 等），提供 `client_result<T>` 别名、ADL 中文 `error_message()` 重载及 `to_mylib_error()` 通用映射
+- **`include/AI/client/llm_cache.h` 接入 `client_result<void>`** — `load_from_disk()` / `save_to_disk()` 返回 `client_result<void>`，保留 `get()` 返回 `bool` 的缓存命中语义
+- **`include/AI/client/factory.h` 接入 `client_result<void>`** — `llm_config_manager::load()` / `load(config_path)` 返回 `client_result<void>`，细分 config_not_found / config_load_error / config_parse_error 等错误码；`has_backend()` 保持 `bool`
+- **`include/AI/client/client_base.h` 默认实现不再抛异常** — `llm_client::extended_call()` 默认实现改为返回带 `success=false` 与 `error` 字段的 JSON 对象，保持 nlohmann::json 返回类型与向后兼容
+
+### 调用方更新
+- `src/AI/client/llm_cache.cpp` — 实现改为返回 `client_result<void>::success()` / `failure(...)`；析构与自动保存线程中以 `(void)` 忽略失败结果，避免抛异常
+- `src/AI/client/factory.cpp` / `src/AI/client/client_pool.cpp` — 无需修改，继续通过头文件使用新接口
+
+### 验证
+- `cmake --build build --target mylib_AI --config Debug` 编译链接通过
+- `cmake --build build --target ai_cli --config Debug` 编译链接通过
+- `ai_cli.exe --help` 与 `ai_cli.exe chat --help` 运行正常
+
+### 文件
+- `include/AI/client/client_error.h`（新增）
+- `include/AI/client/llm_cache.h`
+- `include/AI/client/factory.h`
+- `include/AI/client/client_base.h`
+- `src/AI/client/llm_cache.cpp`
+
+---
+
 ## [2026-07-03] - ai_network 模块错误处理迁移继续推进
 
 ### 重构

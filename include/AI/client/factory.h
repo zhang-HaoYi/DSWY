@@ -29,6 +29,7 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include "client_base.h"
+#include "client_error.h"
 
 // 前端声明各后端 (factory.cpp 中 include)
 namespace AI { namespace llm {
@@ -246,17 +247,23 @@ public:
         return instance;
     }
 
-    bool load() {
+    client_result<void> load() {
         return load(llm_config::get_config_path());
     }
 
-    bool load(const std::string& config_path) {
+    client_result<void> load(const std::string& config_path) {
         configs_.clear();
         try {
             std::filesystem::path path = config_path;
-            if (!std::filesystem::exists(path)) return false;
+            if (!std::filesystem::exists(path)) {
+                return client_result<void>::failure(client_error::config_not_found,
+                    "配置文件不存在: " + config_path);
+            }
             std::ifstream file(path);
-            if (!file.is_open()) return false;
+            if (!file.is_open()) {
+                return client_result<void>::failure(client_error::config_load_error,
+                    "无法打开配置文件: " + config_path);
+            }
             json root = json::parse(file);
             default_backend_ = root.value("default_backend", "openai");
             default_model_   = root.value("default_model", "");
@@ -269,7 +276,13 @@ public:
                     configs_[name] = c;
                 }
             }
-        } catch (...) { return false; }
+        } catch (const nlohmann::json::exception& e) {
+            return client_result<void>::failure(client_error::config_parse_error,
+                std::string("配置文件解析失败: ") + e.what());
+        } catch (const std::exception& e) {
+            return client_result<void>::failure(client_error::config_load_error,
+                std::string("配置文件加载失败: ") + e.what());
+        }
 
         // 环境变量覆盖
         std::string env_backend = std::getenv("LLM_DEFAULT_BACKEND") ? std::getenv("LLM_DEFAULT_BACKEND") : "";
@@ -277,7 +290,7 @@ public:
         std::string env_model = std::getenv("LLM_DEFAULT_MODEL") ? std::getenv("LLM_DEFAULT_MODEL") : "";
         if (!env_model.empty()) default_model_ = env_model;
 
-        return true;
+        return client_result<void>::success();
     }
 
     llm_config get_config(const std::string& backend = "") const {

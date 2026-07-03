@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 #include "types.h"
 #include "llm_cache.h"
+#include "client_error.h"
 
 namespace AI {
 namespace llm {
@@ -124,7 +125,13 @@ inline nlohmann::json llm_client::extended_call(
     const nlohmann::json& params)
 {
     (void)params;
-    throw std::runtime_error(std::string("extended_call: '") + std::string(method) + "' not supported by " + name());
+    // 默认实现不再抛异常，返回带 error 字段的 JSON 对象以保持向后兼容
+    nlohmann::json err;
+    err["success"] = false;
+    err["error"] = std::string("extended_call: '") + std::string(method) +
+                   "' not supported by " + name();
+    err["method"] = method;
+    return err;
 }
 
 inline std::string llm_client::make_cache_key(

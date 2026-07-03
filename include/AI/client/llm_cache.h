@@ -24,6 +24,7 @@
 #include <optional>
 #include <nlohmann/json.hpp>
 #include "types.h"
+#include "client_error.h"
 
 namespace AI {
 namespace llm {
@@ -68,11 +69,11 @@ public:
 
     // —— 磁盘持久化 ——
 
-    // 从磁盘文件加载缓存
-    bool load_from_disk(const std::string& path);
+    // 从磁盘文件加载缓存，返回 client_result<void>
+    client_result<void> load_from_disk(const std::string& path);
 
-    // 保存缓存到磁盘文件
-    bool save_to_disk(const std::string& path);
+    // 保存缓存到磁盘文件，返回 client_result<void>
+    client_result<void> save_to_disk(const std::string& path);
 
     // 设置自动保存 (启动后台线程定时保存)
     // interval: 保存间隔, path: 保存路径
