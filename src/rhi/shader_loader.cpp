@@ -356,29 +356,28 @@ namespace rhi {
         }
 
         // 读取着色器目录
-        std::string dir = config::config_get_string("shader.directory", "");
-        if (!dir.empty()) {
-            config_.shader_directory = dir;
+        if (auto dir_result = config::config_get_string("shader.directory"); dir_result.ok() && !dir_result.value().empty()) {
+            config_.shader_directory = dir_result.value();
         }
 
         // 读取热重载开关
-        if (config::config_has("shader.enable_hot_reload")) {
-            config_.enable_hot_reload = config::config_get_bool("shader.enable_hot_reload", true);
+        if (auto hot_reload_result = config::config_get_bool("shader.enable_hot_reload"); hot_reload_result.ok()) {
+            config_.enable_hot_reload = hot_reload_result.value();
         }
 
         // 读取异步加载开关
-        if (config::config_has("shader.enable_async_load")) {
-            config_.enable_async_load = config::config_get_bool("shader.enable_async_load", true);
+        if (auto async_load_result = config::config_get_bool("shader.enable_async_load"); async_load_result.ok()) {
+            config_.enable_async_load = async_load_result.value();
         }
 
         // 读取监视间隔
-        if (config::config_has("shader.watch_interval_ms")) {
-            config_.watch_interval_ms = config::config_get_int("shader.watch_interval_ms", 1000);
+        if (auto watch_interval_result = config::config_get_int("shader.watch_interval_ms"); watch_interval_result.ok()) {
+            config_.watch_interval_ms = watch_interval_result.value();
         }
 
         // 读取最大缓存大小
-        if (config::config_has("shader.max_cache_size")) {
-            config_.max_cache_size = config::config_get_int("shader.max_cache_size", 100);
+        if (auto max_cache_result = config::config_get_int("shader.max_cache_size"); max_cache_result.ok()) {
+            config_.max_cache_size = max_cache_result.value();
         }
     }
 

@@ -20,6 +20,7 @@
 
 #include "../message/print.hpp"
 #include "../config.hpp"
+#include "config_error.hpp"
 
 namespace config {
 
@@ -35,23 +36,23 @@ namespace config {
 
         static ConfigManager& get_instance();
 
-        bool load(const std::string& config_path = "res/config.json");
-        bool load_from_string(const std::string& json_str);
+        config_result<void> load(const std::string& config_path = "res/config.json");
+        config_result<void> load_from_string(const std::string& json_str);
         bool is_loaded() const;
-        bool has(const std::string& key) const;
+        config_result<bool> has(const std::string& key) const;
 
-        std::string get_string(const std::string& key, const std::string& default_value = "") const;
-        int get_int(const std::string& key, int default_value = 0) const;
-        int64_t get_int64(const std::string& key, int64_t default_value = 0) const;
-        double get_double(const std::string& key, double default_value = 0.0) const;
-        bool get_bool(const std::string& key, bool default_value = false) const;
-        std::vector<std::string> get_string_array(const std::string& key) const;
-        std::vector<int> get_int_array(const std::string& key) const;
-        std::optional<json> get_json(const std::string& key) const;
-        std::optional<json> get_all() const;
+        config_result<std::string> get_string(const std::string& key) const;
+        config_result<int> get_int(const std::string& key) const;
+        config_result<int64_t> get_int64(const std::string& key) const;
+        config_result<double> get_double(const std::string& key) const;
+        config_result<bool> get_bool(const std::string& key) const;
+        config_result<std::vector<std::string>> get_string_array(const std::string& key) const;
+        config_result<std::vector<int>> get_int_array(const std::string& key) const;
+        config_result<json> get_json(const std::string& key) const;
+        config_result<json> get_all() const;
         std::string get_config_path() const;
 
-        bool reload();
+        config_result<void> reload();
         void clear();
 
     private:
@@ -68,11 +69,11 @@ namespace config {
 
     MYLIB_API ConfigManager& get_config();
 
-    MYLIB_API bool load_config(const std::string& config_path = "res/config.json");
-    MYLIB_API bool config_has(const std::string& key);
-    MYLIB_API std::string config_get_string(const std::string& key, const std::string& default_value = "");
-    MYLIB_API int config_get_int(const std::string& key, int default_value = 0);
-    MYLIB_API double config_get_double(const std::string& key, double default_value = 0.0);
-    MYLIB_API bool config_get_bool(const std::string& key, bool default_value = false);
+    MYLIB_API config_result<void> load_config(const std::string& config_path = "res/config.json");
+    MYLIB_API config_result<bool> config_has(const std::string& key);
+    MYLIB_API config_result<std::string> config_get_string(const std::string& key);
+    MYLIB_API config_result<int> config_get_int(const std::string& key);
+    MYLIB_API config_result<double> config_get_double(const std::string& key);
+    MYLIB_API config_result<bool> config_get_bool(const std::string& key);
 
 } // namespace config

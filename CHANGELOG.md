@@ -2,8 +2,41 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.6.1
-**更新日期**: 2026-07-02
+**最新版本**: 1.6.2
+**更新日期**: 2026-07-03
+
+---
+
+## [2026-07-03] - config 模块错误处理迁移到 mylib::result
+
+### 重构
+- **新增 `include/config/config_error.hpp`** — 定义 `config::error` 领域错误枚举、`config_result<T>` 别名、`error_message(config::error)` ADL 重载及 `to_mylib_error()` 通用映射
+- **`include/config/config.hpp` / `src/config/config.cpp` 接入 `mylib::result<T, config::error>`** — `load`/`load_from_string`/`reload` 返回 `config_result<void>`；`has` 返回 `config_result<bool>`；`get_string/get_int/get_int64/get_double/get_bool/get_string_array/get_int_array/get_json/get_all` 返回对应 `config_result<T>`；移除 `default_value` 参数，改用 `.value_or()`
+- **`include/config/language.h` 接入 `mylib::result<T, config::error>`** — `load_language`/`set_current_language`/`reload_language` 返回 `config_result<void>`；保留 `lang()`/`lang_format()`/`has_language()`/`has_translation()` 等回退语义函数
+- **便捷函数同步迁移** — `load_config`/`config_has`/`config_get_*` 改为返回 `config_result<T>`
+
+### 调用方更新
+- `examples/test_config.cpp` — 测试用例改用 `result.ok()` 与 `result.value_or()`
+- `src/rhi/shader_loader.cpp` — `load_config_from_file()` 改用新 result API 读取着色器配置
+
+### 文档
+- `include/config/README.md` — 更新使用示例，补充 `config_error.hpp` 文件结构说明与 result 使用注意事项
+
+### 验证
+- `cmake --build build --target example_config --config Debug` 编译链接通过
+- `cmake --build build --target mylib_rhi --config Debug` 编译链接通过
+- `cmake --build build --target example_terminal_ui --config Debug` 编译链接通过
+- `cmake --build build --target test_window_ui --config Debug` 编译链接通过
+- `example_config.exe` 运行通过，配置加载/读取/缺失键错误信息正常
+
+### 文件
+- `include/config/config_error.hpp`（新增）
+- `include/config/config.hpp`
+- `src/config/config.cpp`
+- `include/config/language.h`
+- `examples/test_config.cpp`
+- `src/rhi/shader_loader.cpp`
+- `include/config/README.md`
 
 ---
 

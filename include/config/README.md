@@ -41,8 +41,10 @@ Config 模块提供配置文件的加载、解析和缓存功能。基于 JSON �
 
 ```
 config/
-├── config.hpp    # 配置管理器实现
-└── README.md     # 本文档
+├── config.hpp        # 配置管理器实现
+├── config_error.hpp  # 统一错误类型（config::error、config_result<T>）
+├── language.h        # 语言管理器
+└── README.md         # 本文档
 ```
 
 ---
@@ -57,16 +59,19 @@ config/
 
 int main() {
     // 加载配置文件（默认路径：res/config.json）
-    config::load_config("res/config.json");
-    
-    // 读取配置项
-    std::string host = config::config_get_string("server.host", "localhost");
-    int port = config::config_get_int("server.port", 8080);
-    bool debug = config::config_get_bool("debug", false);
-    double timeout = config::config_get_double("server.timeout", 30.0);
-    
+    if (auto result = config::load_config("res/config.json"); !result.ok()) {
+        std::cerr << "配置加载失败: " << result.error_string() << std::endl;
+        return 1;
+    }
+
+    // 读取配置项（失败时使用 value_or 回退到默认值）
+    std::string host = config::config_get_string("server.host").value_or("localhost");
+    int port = config::config_get_int("server.port").value_or(8080);
+    bool debug = config::config_get_bool("debug").value_or(false);
+    double timeout = config::config_get_double("server.timeout").value_or(30.0);
+
     std::cout << "服务器: " << host << ":" << port << std::endl;
-    
+
     return 0;
 }
 ```
@@ -79,39 +84,39 @@ int main() {
 
 void example() {
     auto& cfg = config::ConfigManager::get_instance();
-    
+
     // 加载配置
-    if (!cfg.load("config.json")) {
-        std::cerr << "配置加载失败" << std::endl;
+    if (auto load_result = cfg.load("config.json"); !load_result.ok()) {
+        std::cerr << "配置加载失败: " << load_result.error_string() << std::endl;
         return;
     }
-    
-    // 检查配置项是否存在
-    if (cfg.has("database")) {
+
+    // 检查配置项是否存在（失败时表示配置未加载）
+    if (auto has_result = cfg.has("database"); has_result.ok() && has_result.value()) {
         // 获取嵌套配置
-        std::string db_host = cfg.get_string("database.host");
-        int db_port = cfg.get_int("database.port", 3306);
-        
+        std::string db_host = cfg.get_string("database.host").value_or("localhost");
+        int db_port = cfg.get_int("database.port").value_or(3306);
+
         // 获取数组配置
-        std::vector<std::string> servers = cfg.get_string_array("servers");
-        std::vector<int> ports = cfg.get_int_array("ports");
-        
+        std::vector<std::string> servers = cfg.get_string_array("servers").value_or(std::vector<std::string>{});
+        std::vector<int> ports = cfg.get_int_array("ports").value_or(std::vector<int>{});
+
         // 获取 JSON 对象
-        auto db_config = cfg.get_json("database");
-        if (db_config.has_value()) {
+        if (auto db_config = cfg.get_json("database"); db_config.ok()) {
             std::cout << "数据库配置: " << db_config.value().dump(2) << std::endl;
         }
     }
-    
+
     // 获取全部配置
-    auto all = cfg.get_all();
-    if (all.has_value()) {
+    if (auto all = cfg.get_all(); all.ok()) {
         std::cout << "完整配置: " << all.value().dump(2) << std::endl;
     }
-    
+
     // 重新加载配置
-    cfg.reload();
-    
+    if (auto reload_result = cfg.reload(); !reload_result.ok()) {
+        std::cerr << "配置重载失败: " << reload_result.error_string() << std::endl;
+    }
+
     // 清除配置
     cfg.clear();
 }
@@ -131,12 +136,14 @@ void load_from_string() {
         },
         "debug": true
     })";
-    
+
     auto& cfg = config::ConfigManager::get_instance();
-    if (cfg.load_from_string(json_str)) {
-        std::string name = cfg.get_string("app.name");
-        bool debug = cfg.get_bool("debug");
+    if (auto result = cfg.load_from_string(json_str); result.ok()) {
+        std::string name = cfg.get_string("app.name").value_or("");
+        bool debug = cfg.get_bool("debug").value_or(false);
         std::cout << "应用名: " << name << std::endl;
+    } else {
+        std::cerr << "配置加载失败: " << result.error_string() << std::endl;
     }
 }
 ```
@@ -186,5 +193,6 @@ config.hpp
 
 1. **键名格式**：嵌套键名使用点号分隔，如 `"database.host"`
 2. **线程安全**：ConfigManager 使用读写锁，支持多线程并发读取
-3. **默认值**：所有获取方法都支持默认值参数，避免配置缺失导致的错误
-4. **单例模式**：ConfigManager 禁止拷贝和移动，只能通过 `get_instance()` 访问
+3. **返回值**：所有可能失败的操作均返回 `config::config_result<T>`，调用方通过 `.ok()` 判断并使用 `.value_or(default)` 提供默认值
+4. **错误信息**：`config::error` 提供 ADL 可用的 `error_message` 重载，`result.error_string()` 可输出中文描述
+5. **单例模式**：ConfigManager 禁止拷贝和移动，只能通过 `get_instance()` 访问

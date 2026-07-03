@@ -1,6 +1,8 @@
-﻿/**
+/**
  * @file config.cpp
  * @brief 配置文件管理模块实现
+ *
+ * 使用 mylib::result<T, config::error> 统一返回操作结果。
  */
 
 #include "config/config.hpp"
@@ -14,7 +16,7 @@ namespace config {
 
     ConfigManager::ConfigManager() : loaded_(false) {}
 
-    bool ConfigManager::load(const std::string& config_path) {
+    config_result<void> ConfigManager::load(const std::string& config_path) {
         std::unique_lock<std::shared_mutex> lock(mutex_);
 
         if (loaded_) {
@@ -26,15 +28,17 @@ namespace config {
         config_path_ = config_path;
 
         if (!sf::exists(config_path)) {
-            print(MES::_err, "<Config> 配置文件不存在: " + config_path);
-            return false;
+            std::string msg = "<Config> 配置文件不存在: " + config_path;
+            print(MES::_err, msg);
+            return config_result<void>::failure(error::file_not_found, msg);
         }
 
         try {
             std::ifstream file(config_path);
             if (!file.is_open()) {
-                print(MES::_err, "<Config> 无法打开配置文件: " + config_path);
-                return false;
+                std::string msg = "<Config> 无法打开配置文件: " + config_path;
+                print(MES::_err, msg);
+                return config_result<void>::failure(error::cannot_open_file, msg);
             }
 
             std::stringstream buffer;
@@ -45,19 +49,21 @@ namespace config {
             loaded_ = true;
 
             print(MES::_inf, "<Config> 配置文件加载成功: " + config_path);
-            return true;
+            return config_result<void>::success();
         }
         catch (const json::parse_error& e) {
-            print(MES::_err, "<Config> JSON解析失败: " + std::string(e.what()));
-            return false;
+            std::string msg = "<Config> JSON解析失败: " + std::string(e.what());
+            print(MES::_err, msg);
+            return config_result<void>::failure(error::parse_error, msg);
         }
         catch (const std::exception& e) {
-            print(MES::_err, "<Config> 加载配置文件时发生异常: " + std::string(e.what()));
-            return false;
+            std::string msg = "<Config> 加载配置文件时发生异常: " + std::string(e.what());
+            print(MES::_err, msg);
+            return config_result<void>::failure(error::internal_error, msg);
         }
     }
 
-    bool ConfigManager::load_from_string(const std::string& json_str) {
+    config_result<void> ConfigManager::load_from_string(const std::string& json_str) {
         std::unique_lock<std::shared_mutex> lock(mutex_);
 
         try {
@@ -65,11 +71,12 @@ namespace config {
             loaded_ = true;
             config_path_ = "[string]";
             print(MES::_inf, "<Config> 从字符串加载配置成功");
-            return true;
+            return config_result<void>::success();
         }
         catch (const json::parse_error& e) {
-            print(MES::_err, "<Config> JSON解析失败: " + std::string(e.what()));
-            return false;
+            std::string msg = "<Config> JSON解析失败: " + std::string(e.what());
+            print(MES::_err, msg);
+            return config_result<void>::failure(error::parse_error, msg);
         }
     }
 
@@ -78,208 +85,236 @@ namespace config {
         return loaded_;
     }
 
-    bool ConfigManager::has(const std::string& key) const {
+    config_result<bool> ConfigManager::has(const std::string& key) const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
 
         if (!loaded_) {
-            print(MES::_war, "<Config> 配置尚未加载");
-            return false;
+            std::string msg = "<Config> 配置尚未加载";
+            print(MES::_war, msg);
+            return config_result<bool>::failure(error::not_loaded, msg);
         }
 
         try {
             json value = get_nested_value(key);
-            return !value.is_null();
+            return config_result<bool>::success(!value.is_null());
         }
-        catch (...) {
-            return false;
+        catch (const std::exception& e) {
+            std::string msg = "<Config> 检查配置项失败: " + key + " - " + e.what();
+            print(MES::_war, msg);
+            return config_result<bool>::failure(error::internal_error, msg);
         }
     }
 
-    std::string ConfigManager::get_string(const std::string& key, const std::string& default_value) const {
+    config_result<std::string> ConfigManager::get_string(const std::string& key) const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
 
         if (!loaded_) {
-            print(MES::_war, "<Config> 配置尚未加载，返回默认值");
-            return default_value;
+            std::string msg = "<Config> 配置尚未加载";
+            print(MES::_war, msg);
+            return config_result<std::string>::failure(error::not_loaded, msg);
         }
 
         try {
             json value = get_nested_value(key);
             if (value.is_null()) {
-                print(MES::_log, "<Config> 配置项不存在: " + key + "，返回默认值");
-                return default_value;
+                std::string msg = "<Config> 配置项不存在: " + key;
+                print(MES::_log, msg);
+                return config_result<std::string>::failure(error::key_not_found, msg);
             }
-            return value.get<std::string>();
+            return config_result<std::string>::success(value.get<std::string>());
         }
         catch (const std::exception& e) {
-            print(MES::_war, "<Config> 获取配置项失败: " + key + " - " + e.what());
-            return default_value;
+            std::string msg = "<Config> 获取配置项失败: " + key + " - " + e.what();
+            print(MES::_war, msg);
+            return config_result<std::string>::failure(error::type_mismatch, msg);
         }
     }
 
-    int ConfigManager::get_int(const std::string& key, int default_value) const {
+    config_result<int> ConfigManager::get_int(const std::string& key) const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
 
         if (!loaded_) {
-            print(MES::_war, "<Config> 配置尚未加载，返回默认值");
-            return default_value;
+            std::string msg = "<Config> 配置尚未加载";
+            print(MES::_war, msg);
+            return config_result<int>::failure(error::not_loaded, msg);
         }
 
         try {
             json value = get_nested_value(key);
             if (value.is_null()) {
-                print(MES::_log, "<Config> 配置项不存在: " + key + "，返回默认值");
-                return default_value;
+                std::string msg = "<Config> 配置项不存在: " + key;
+                print(MES::_log, msg);
+                return config_result<int>::failure(error::key_not_found, msg);
             }
-            return value.get<int>();
+            return config_result<int>::success(value.get<int>());
         }
         catch (const std::exception& e) {
-            print(MES::_war, "<Config> 获取配置项失败: " + key + " - " + e.what());
-            return default_value;
+            std::string msg = "<Config> 获取配置项失败: " + key + " - " + e.what();
+            print(MES::_war, msg);
+            return config_result<int>::failure(error::type_mismatch, msg);
         }
     }
 
-    int64_t ConfigManager::get_int64(const std::string& key, int64_t default_value) const {
+    config_result<int64_t> ConfigManager::get_int64(const std::string& key) const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
 
         if (!loaded_) {
-            print(MES::_war, "<Config> 配置尚未加载，返回默认值");
-            return default_value;
+            std::string msg = "<Config> 配置尚未加载";
+            print(MES::_war, msg);
+            return config_result<int64_t>::failure(error::not_loaded, msg);
         }
 
         try {
             json value = get_nested_value(key);
             if (value.is_null()) {
-                print(MES::_log, "<Config> 配置项不存在: " + key + "，返回默认值");
-                return default_value;
+                std::string msg = "<Config> 配置项不存在: " + key;
+                print(MES::_log, msg);
+                return config_result<int64_t>::failure(error::key_not_found, msg);
             }
-            return value.get<int64_t>();
+            return config_result<int64_t>::success(value.get<int64_t>());
         }
         catch (const std::exception& e) {
-            print(MES::_war, "<Config> 获取配置项失败: " + key + " - " + e.what());
-            return default_value;
+            std::string msg = "<Config> 获取配置项失败: " + key + " - " + e.what();
+            print(MES::_war, msg);
+            return config_result<int64_t>::failure(error::type_mismatch, msg);
         }
     }
 
-    double ConfigManager::get_double(const std::string& key, double default_value) const {
+    config_result<double> ConfigManager::get_double(const std::string& key) const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
 
         if (!loaded_) {
-            print(MES::_war, "<Config> 配置尚未加载，返回默认值");
-            return default_value;
+            std::string msg = "<Config> 配置尚未加载";
+            print(MES::_war, msg);
+            return config_result<double>::failure(error::not_loaded, msg);
         }
 
         try {
             json value = get_nested_value(key);
             if (value.is_null()) {
-                print(MES::_log, "<Config> 配置项不存在: " + key + "，返回默认值");
-                return default_value;
+                std::string msg = "<Config> 配置项不存在: " + key;
+                print(MES::_log, msg);
+                return config_result<double>::failure(error::key_not_found, msg);
             }
-            return value.get<double>();
+            return config_result<double>::success(value.get<double>());
         }
         catch (const std::exception& e) {
-            print(MES::_war, "<Config> 获取配置项失败: " + key + " - " + e.what());
-            return default_value;
+            std::string msg = "<Config> 获取配置项失败: " + key + " - " + e.what();
+            print(MES::_war, msg);
+            return config_result<double>::failure(error::type_mismatch, msg);
         }
     }
 
-    bool ConfigManager::get_bool(const std::string& key, bool default_value) const {
+    config_result<bool> ConfigManager::get_bool(const std::string& key) const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
 
         if (!loaded_) {
-            print(MES::_war, "<Config> 配置尚未加载，返回默认值");
-            return default_value;
+            std::string msg = "<Config> 配置尚未加载";
+            print(MES::_war, msg);
+            return config_result<bool>::failure(error::not_loaded, msg);
         }
 
         try {
             json value = get_nested_value(key);
             if (value.is_null()) {
-                print(MES::_log, "<Config> 配置项不存在: " + key + "，返回默认值");
-                return default_value;
+                std::string msg = "<Config> 配置项不存在: " + key;
+                print(MES::_log, msg);
+                return config_result<bool>::failure(error::key_not_found, msg);
             }
-            return value.get<bool>();
+            return config_result<bool>::success(value.get<bool>());
         }
         catch (const std::exception& e) {
-            print(MES::_war, "<Config> 获取配置项失败: " + key + " - " + e.what());
-            return default_value;
+            std::string msg = "<Config> 获取配置项失败: " + key + " - " + e.what();
+            print(MES::_war, msg);
+            return config_result<bool>::failure(error::type_mismatch, msg);
         }
     }
 
-    std::vector<std::string> ConfigManager::get_string_array(const std::string& key) const {
+    config_result<std::vector<std::string>> ConfigManager::get_string_array(const std::string& key) const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
 
         if (!loaded_) {
-            print(MES::_war, "<Config> 配置尚未加载，返回空数组");
-            return {};
+            std::string msg = "<Config> 配置尚未加载";
+            print(MES::_war, msg);
+            return config_result<std::vector<std::string>>::failure(error::not_loaded, msg);
         }
 
         try {
             json value = get_nested_value(key);
             if (value.is_null()) {
-                print(MES::_log, "<Config> 配置项不存在: " + key + "，返回空数组");
-                return {};
+                std::string msg = "<Config> 配置项不存在: " + key;
+                print(MES::_log, msg);
+                return config_result<std::vector<std::string>>::failure(error::key_not_found, msg);
             }
-            return value.get<std::vector<std::string>>();
+            return config_result<std::vector<std::string>>::success(value.get<std::vector<std::string>>());
         }
         catch (const std::exception& e) {
-            print(MES::_war, "<Config> 获取配置项失败: " + key + " - " + e.what());
-            return {};
+            std::string msg = "<Config> 获取配置项失败: " + key + " - " + e.what();
+            print(MES::_war, msg);
+            return config_result<std::vector<std::string>>::failure(error::type_mismatch, msg);
         }
     }
 
-    std::vector<int> ConfigManager::get_int_array(const std::string& key) const {
+    config_result<std::vector<int>> ConfigManager::get_int_array(const std::string& key) const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
 
         if (!loaded_) {
-            print(MES::_war, "<Config> 配置尚未加载，返回空数组");
-            return {};
+            std::string msg = "<Config> 配置尚未加载";
+            print(MES::_war, msg);
+            return config_result<std::vector<int>>::failure(error::not_loaded, msg);
         }
 
         try {
             json value = get_nested_value(key);
             if (value.is_null()) {
-                print(MES::_log, "<Config> 配置项不存在: " + key + "，返回空数组");
-                return {};
+                std::string msg = "<Config> 配置项不存在: " + key;
+                print(MES::_log, msg);
+                return config_result<std::vector<int>>::failure(error::key_not_found, msg);
             }
-            return value.get<std::vector<int>>();
+            return config_result<std::vector<int>>::success(value.get<std::vector<int>>());
         }
         catch (const std::exception& e) {
-            print(MES::_war, "<Config> 获取配置项失败: " + key + " - " + e.what());
-            return {};
+            std::string msg = "<Config> 获取配置项失败: " + key + " - " + e.what();
+            print(MES::_war, msg);
+            return config_result<std::vector<int>>::failure(error::type_mismatch, msg);
         }
     }
 
-    std::optional<json> ConfigManager::get_json(const std::string& key) const {
+    config_result<json> ConfigManager::get_json(const std::string& key) const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
 
         if (!loaded_) {
-            print(MES::_war, "<Config> 配置尚未加载");
-            return std::nullopt;
+            std::string msg = "<Config> 配置尚未加载";
+            print(MES::_war, msg);
+            return config_result<json>::failure(error::not_loaded, msg);
         }
 
         try {
             json value = get_nested_value(key);
             if (value.is_null()) {
-                print(MES::_log, "<Config> 配置项不存在: " + key);
-                return std::nullopt;
+                std::string msg = "<Config> 配置项不存在: " + key;
+                print(MES::_log, msg);
+                return config_result<json>::failure(error::key_not_found, msg);
             }
-            return value;
+            return config_result<json>::success(value);
         }
         catch (const std::exception& e) {
-            print(MES::_war, "<Config> 获取配置项失败: " + key + " - " + e.what());
-            return std::nullopt;
+            std::string msg = "<Config> 获取配置项失败: " + key + " - " + e.what();
+            print(MES::_war, msg);
+            return config_result<json>::failure(error::internal_error, msg);
         }
     }
 
-    std::optional<json> ConfigManager::get_all() const {
+    config_result<json> ConfigManager::get_all() const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
 
         if (!loaded_) {
-            print(MES::_war, "<Config> 配置尚未加载");
-            return std::nullopt;
+            std::string msg = "<Config> 配置尚未加载";
+            print(MES::_war, msg);
+            return config_result<json>::failure(error::not_loaded, msg);
         }
 
-        return std::optional<json>{config_data_};
+        return config_result<json>::success(config_data_);
     }
 
     std::string ConfigManager::get_config_path() const {
@@ -287,7 +322,7 @@ namespace config {
         return config_path_;
     }
 
-    bool ConfigManager::reload() {
+    config_result<void> ConfigManager::reload() {
         std::string path;
         {
             std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -295,8 +330,9 @@ namespace config {
         }
 
         if (path.empty() || path == "[string]") {
-            print(MES::_war, "<Config> 无法重载：配置是从字符串加载的或路径为空");
-            return false;
+            std::string msg = "<Config> 无法重载：配置是从字符串加载的或路径为空";
+            print(MES::_war, msg);
+            return config_result<void>::failure(error::unsupported_operation, msg);
         }
 
         return load(path);
@@ -311,7 +347,7 @@ namespace config {
 
     json ConfigManager::get_nested_value(const std::string& key) const {
         std::vector<std::string> keys = split_key(key);
-        
+
         json current = config_data_;
         for (const auto& k : keys) {
             if (current.is_object() && current.contains(k)) {
@@ -321,14 +357,14 @@ namespace config {
                 return json();
             }
         }
-        
+
         return current;
     }
 
     std::vector<std::string> ConfigManager::split_key(const std::string& key) const {
         std::vector<std::string> keys;
         std::string current;
-        
+
         for (char c : key) {
             if (c == '.') {
                 if (!current.empty()) {
@@ -340,11 +376,11 @@ namespace config {
                 current += c;
             }
         }
-        
+
         if (!current.empty()) {
             keys.push_back(current);
         }
-        
+
         return keys;
     }
 
@@ -352,28 +388,28 @@ namespace config {
         return ConfigManager::get_instance();
     }
 
-    bool load_config(const std::string& config_path) {
+    config_result<void> load_config(const std::string& config_path) {
         return ConfigManager::get_instance().load(config_path);
     }
 
-    bool config_has(const std::string& key) {
+    config_result<bool> config_has(const std::string& key) {
         return ConfigManager::get_instance().has(key);
     }
 
-    std::string config_get_string(const std::string& key, const std::string& default_value) {
-        return ConfigManager::get_instance().get_string(key, default_value);
+    config_result<std::string> config_get_string(const std::string& key) {
+        return ConfigManager::get_instance().get_string(key);
     }
 
-    int config_get_int(const std::string& key, int default_value) {
-        return ConfigManager::get_instance().get_int(key, default_value);
+    config_result<int> config_get_int(const std::string& key) {
+        return ConfigManager::get_instance().get_int(key);
     }
 
-    double config_get_double(const std::string& key, double default_value) {
-        return ConfigManager::get_instance().get_double(key, default_value);
+    config_result<double> config_get_double(const std::string& key) {
+        return ConfigManager::get_instance().get_double(key);
     }
 
-    bool config_get_bool(const std::string& key, bool default_value) {
-        return ConfigManager::get_instance().get_bool(key, default_value);
+    config_result<bool> config_get_bool(const std::string& key) {
+        return ConfigManager::get_instance().get_bool(key);
     }
 
 } // namespace config

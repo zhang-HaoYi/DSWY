@@ -20,6 +20,7 @@
 #include <nlohmann/json.hpp>
 #include "../message/print.hpp"
 #include "../file/path.hpp"
+#include "config_error.hpp"
 
 namespace config {
 
@@ -51,10 +52,9 @@ namespace config {
          * @brief 从默认路径加载语言文件
          * @param language_name 语言名称（如"zh_CN"、"en_US"）
          * @param file_path 语言文件路径（默认：res/language/{language_name}.json）
-         * @return true 加载成功
-         * @return false 加载失败
+         * @return config_result<void> 加载结果
          */
-        bool load_language(const std::string& language_name, const std::string& file_path = "") {
+        config_result<void> load_language(const std::string& language_name, const std::string& file_path = "") {
             std::unique_lock<std::shared_mutex> lock(mutex_);
 
             std::string actual_path = file_path;
@@ -65,15 +65,17 @@ namespace config {
             }
 
             if (!sf::exists(actual_path)) {
-                print(MES::_err, "<Language> 语言文件不存在: " + actual_path);
-                return false;
+                std::string msg = "<Language> 语言文件不存在: " + actual_path;
+                print(MES::_err, msg);
+                return config_result<void>::failure(error::file_not_found, msg);
             }
 
             try {
                 std::ifstream file(actual_path);
                 if (!file.is_open()) {
-                    print(MES::_err, "<Language> 无法打开语言文件: " + actual_path);
-                    return false;
+                    std::string msg = "<Language> 无法打开语言文件: " + actual_path;
+                    print(MES::_err, msg);
+                    return config_result<void>::failure(error::cannot_open_file, msg);
                 }
 
                 std::stringstream buffer;
@@ -81,16 +83,17 @@ namespace config {
                 std::string content = buffer.str();
 
                 json lang_data = json::parse(content);
-                
+
                 if (!lang_data.is_object()) {
-                    print(MES::_err, "<Language> 语言文件格式错误，根节点必须是JSON对象: " + actual_path);
-                    return false;
+                    std::string msg = "<Language> 语言文件格式错误，根节点必须是JSON对象: " + actual_path;
+                    print(MES::_err, msg);
+                    return config_result<void>::failure(error::parse_error, msg);
                 }
 
                 LanguageData data;
                 data.language_name = language_name;
                 data.file_path = actual_path;
-                
+
                 for (auto& [key, value] : lang_data.items()) {
                     if (value.is_string()) {
                         data.translations[key] = value.get<std::string>();
@@ -98,27 +101,28 @@ namespace config {
                 }
 
                 languages_[language_name] = std::move(data);
-                
+
                 print(MES::_inf, "<Language> 语言文件加载成功: " + language_name + " (" + actual_path + ")");
-                return true;
+                return config_result<void>::success();
             }
             catch (const json::parse_error& e) {
-                print(MES::_err, "<Language> JSON解析失败: " + std::string(e.what()));
-                return false;
+                std::string msg = "<Language> JSON解析失败: " + std::string(e.what());
+                print(MES::_err, msg);
+                return config_result<void>::failure(error::parse_error, msg);
             }
             catch (const std::exception& e) {
-                print(MES::_err, "<Language> 加载语言文件时发生异常: " + std::string(e.what()));
-                return false;
+                std::string msg = "<Language> 加载语言文件时发生异常: " + std::string(e.what());
+                print(MES::_err, msg);
+                return config_result<void>::failure(error::internal_error, msg);
             }
         }
 
         /**
          * @brief 设置当前语言
          * @param language_name 语言名称
-         * @return true 设置成功
-         * @return false 设置失败（语言未加载）
+         * @return config_result<void> 设置结果
          */
-        bool set_current_language(const std::string& language_name) {
+        config_result<void> set_current_language(const std::string& language_name) {
             std::unique_lock<std::shared_mutex> lock(mutex_);
 
             // 如果设置为中文（默认语言），直接设置并清空其他语言
@@ -126,18 +130,19 @@ namespace config {
                 current_language_ = "zh_CN";
                 languages_.clear();
                 print(MES::_inf, "<Language> 当前语言已切换为: zh_CN（默认语言），已清空其他语言文件");
-                return true;
+                return config_result<void>::success();
             }
 
             // 其他语言需要先加载
             if (languages_.find(language_name) == languages_.end()) {
-                print(MES::_war, "<Language> 语言未加载: " + language_name);
-                return false;
+                std::string msg = "<Language> 语言未加载: " + language_name;
+                print(MES::_war, msg);
+                return config_result<void>::failure(error::language_not_loaded, msg);
             }
 
             current_language_ = language_name;
             print(MES::_inf, "<Language> 当前语言已切换为: " + language_name);
-            return true;
+            return config_result<void>::success();
         }
 
         /**
@@ -280,16 +285,16 @@ namespace config {
         /**
          * @brief 重新加载指定语言文件
          * @param language_name 语言名称
-         * @return true 重载成功
-         * @return false 重载失败
+         * @return config_result<void> 重载结果
          */
-        bool reload_language(const std::string& language_name) {
+        config_result<void> reload_language(const std::string& language_name) {
             std::shared_lock<std::shared_mutex> lock(mutex_);
-            
+
             auto it = languages_.find(language_name);
             if (it == languages_.end()) {
-                print(MES::_war, "<Language> 语言未加载，无法重载: " + language_name);
-                return false;
+                std::string msg = "<Language> 语言未加载，无法重载: " + language_name;
+                print(MES::_war, msg);
+                return config_result<void>::failure(error::language_not_loaded, msg);
             }
 
             std::string file_path = it->second.file_path;
@@ -344,20 +349,18 @@ namespace config {
      * @brief 加载语言文件
      * @param language_name 语言名称
      * @param file_path 语言文件路径（可选）
-     * @return true 加载成功
-     * @return false 加载失败
+     * @return config_result<void> 加载结果
      */
-    inline bool load_language(const std::string& language_name, const std::string& file_path = "") {
+    inline config_result<void> load_language(const std::string& language_name, const std::string& file_path = "") {
         return LanguageManager::get_instance().load_language(language_name, file_path);
     }
 
     /**
      * @brief 设置当前语言
      * @param language_name 语言名称
-     * @return true 设置成功
-     * @return false 设置失败
+     * @return config_result<void> 设置结果
      */
-    inline bool set_language(const std::string& language_name) {
+    inline config_result<void> set_language(const std::string& language_name) {
         return LanguageManager::get_instance().set_current_language(language_name);
     }
 

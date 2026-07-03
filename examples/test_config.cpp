@@ -43,39 +43,40 @@ void test_config() {
     auto& config = config::get_config();
     
     // 加载配置
-    if (config.load("res/config.json")) {
+    if (auto load_result = config.load("res/config.json"); load_result.ok()) {
         print(MES::_inf, "配置加载成功");
-        
+
         // 读取字符串
-        std::string app_name = config.get_string("app_name", "Unknown");
+        std::string app_name = config.get_string("app_name").value_or("Unknown");
         print(MES::_inf, "应用名称: " + app_name);
-        
+
         // 读取整数
-        int max_conn = config.get_int("max_connections", 10);
+        int max_conn = config.get_int("max_connections").value_or(10);
         print(MES::_inf, "最大连接数: " + std::to_string(max_conn));
-        
+
         // 读取布尔值
-        bool debug = config.get_bool("debug", false);
+        bool debug = config.get_bool("debug").value_or(false);
         print(MES::_inf, "调试模式: " + std::string(debug ? "开启" : "关闭"));
-        
+
         // 读取嵌套配置
-        std::string db_host = config.get_string("database.host", "127.0.0.1");
-        int db_port = config.get_int("database.port", 3306);
+        std::string db_host = config.get_string("database.host").value_or("127.0.0.1");
+        int db_port = config.get_int("database.port").value_or(3306);
         print(MES::_inf, "数据库: " + db_host + ":" + std::to_string(db_port));
-        
+
         // 读取数组
-        auto servers = config.get_string_array("servers");
+        auto servers = config.get_string_array("servers").value_or(std::vector<std::string>{});
         print(MES::_inf, "服务器列表:");
         for (size_t i = 0; i < servers.size(); ++i) {
             print(MES::_log, "  - " + servers[i]);
         }
-        
-        // 测试默认值
-        std::string missing = config.get_string("missing_key", "default_value");
-        print(MES::_inf, "缺失键的默认值: " + missing);
-        
+
+        // 测试缺失键
+        auto missing_result = config.get_string("missing_key");
+        if (!missing_result.ok()) {
+            print(MES::_inf, "缺失键错误信息: " + missing_result.error_string());
+        }
     } else {
-        print(MES::_err, "配置加载失败");
+        print(MES::_err, "配置加载失败: " + load_result.error_string());
     }
 }
 
