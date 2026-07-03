@@ -201,20 +201,21 @@ void test_media_info() {
     // 尝试创建测试视频
     if (create_test_video("test_input.mp4", 3)) {
         // 获取媒体信息
-        auto info = ffmpeg.get_media_info("test_input.mp4");
-        
-        if (info) {
+        auto info_result = ffmpeg.get_media_info("test_input.mp4");
+
+        if (info_result.ok()) {
+            auto info = info_result.value();
             print(MES::_inf, "✓ 获取媒体信息成功");
-            print(MES::_inf, "  文件名: " + info->filename);
-            print(MES::_inf, "  时长: " + std::to_string(info->duration) + " 秒");
-            print(MES::_inf, "  格式: " + info->format);
-            
-            if (info->has_video) {
-                print(MES::_inf, "  视频编码: " + info->video_codec);
-                print(MES::_inf, "  分辨率: " + std::to_string(info->video_width) + "x" + std::to_string(info->video_height));
+            print(MES::_inf, "  文件名: " + info.filename);
+            print(MES::_inf, "  时长: " + std::to_string(info.duration) + " 秒");
+            print(MES::_inf, "  格式: " + info.format);
+
+            if (info.has_video) {
+                print(MES::_inf, "  视频编码: " + info.video_codec);
+                print(MES::_inf, "  分辨率: " + std::to_string(info.video_width) + "x" + std::to_string(info.video_height));
             }
         } else {
-            print(MES::_err, "✗ 获取媒体信息失败");
+            print(MES::_err, "✗ 获取媒体信息失败: " + info_result.error_string());
         }
     } else {
         print(MES::_war, "✗ 无法创建测试视频，跳过媒体信息测试");
@@ -327,11 +328,11 @@ void test_video_trimming() {
     
     if (result.success && file_exists("test_trimmed.mp4")) {
         print(MES::_inf, "✓ 视频裁剪成功");
-        
+
         // 验证时长
-        auto info = ffmpeg.get_media_info("test_trimmed.mp4");
-        if (info) {
-            print(MES::_inf, "  裁剪后时长: " + std::to_string(info->duration) + " 秒");
+        auto info_result = ffmpeg.get_media_info("test_trimmed.mp4");
+        if (info_result.ok()) {
+            print(MES::_inf, "  裁剪后时长: " + std::to_string(info_result.value().duration) + " 秒");
         }
     } else {
         print(MES::_err, "✗ 视频裁剪失败: " + result.error_message);
@@ -366,11 +367,11 @@ void test_video_scaling() {
     
     if (result.success && file_exists("test_scaled.mp4")) {
         print(MES::_inf, "✓ 视频缩放成功");
-        
+
         // 验证分辨率
-        auto info = ffmpeg.get_media_info("test_scaled.mp4");
-        if (info) {
-            print(MES::_inf, "  新分辨率: " + std::to_string(info->video_width) + "x" + std::to_string(info->video_height));
+        auto info_result = ffmpeg.get_media_info("test_scaled.mp4");
+        if (info_result.ok()) {
+            print(MES::_inf, "  新分辨率: " + std::to_string(info_result.value().video_width) + "x" + std::to_string(info_result.value().video_height));
         }
     } else {
         print(MES::_err, "✗ 视频缩放失败: " + result.error_message);

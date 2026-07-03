@@ -36,15 +36,16 @@ bool check_python() {
     return false;
 }
 
-bool set_python(std::filesystem::path python_path_) {
+python_result<void> set_python(std::filesystem::path python_path_) {
     g_python_path = python_path_;
     if (!check_python()) {
         print(MES::_err, "<Python> 环境设置失败");
         g_python_path = "";
-        return false;
+        return python_result<void>::failure(comm::communication_error::python_not_found,
+            "Python 环境不可用: " + python_path_.string());
     }
     print(MES::_inf, "<Python> 环境设置成功");
-    return true;
+    return python_result<void>::success();
 }
 
 std::string python_run(std::filesystem::path py_path) {

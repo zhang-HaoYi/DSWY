@@ -49,12 +49,14 @@ void test_process_pipe() {
     
     // 启动进程
     print(MES::_inf, "启动进程...");
-    if (pipe.start()) {
+    if (auto r = pipe.start(); r.ok()) {
         print(MES::_inf, "进程启动成功");
-        
+
         // 写入命令
         print(MES::_inf, "发送命令: echo Test from pipe");
-        pipe.write("echo Test from pipe\n");
+        if (pipe.write("echo Test from pipe\n") < 0) {
+            print(MES::_err, "写入失败");
+        }
         
         // 等待输出
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -67,16 +69,18 @@ void test_process_pipe() {
         
         // 发送退出命令
         print(MES::_inf, "发送退出命令");
-        pipe.write("exit\n");
-        
+        if (pipe.write("exit\n") < 0) {
+            print(MES::_err, "写入退出命令失败");
+        }
+
         // 等待进程结束
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        
+
         // 停止进程
         pipe.stop();
         print(MES::_inf, "进程已停止");
     } else {
-        print(MES::_err, "进程启动失败");
+        print(MES::_err, "进程启动失败: " + r.error_string());
     }
 }
 

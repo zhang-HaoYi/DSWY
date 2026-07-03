@@ -401,8 +401,11 @@ TaskResult FFmpegWrapper::execute(const std::vector<std::string>& args) {
 
 // ==================== 媒体信息 ====================
 
-std::optional<MediaInfo> FFmpegWrapper::get_media_info(const std::string& file_path) {
-    if (!is_available()) return std::nullopt;
+ffmpeg_result_t<MediaInfo> FFmpegWrapper::get_media_info(const std::string& file_path) {
+    if (!is_available()) {
+        return ffmpeg_result_t<MediaInfo>::failure(comm::communication_error::ffmpeg_not_found,
+            "FFmpeg 不可用，请先检查 FFmpeg 路径");
+    }
 
     try {
         auto detail_info = probe_->get_media_info(paths_->get_ffprobe_path(), file_path);
@@ -430,10 +433,11 @@ std::optional<MediaInfo> FFmpegWrapper::get_media_info(const std::string& file_p
             info.audio_channel_layout = audio->channel_layout;
         }
 
-        return info;
+        return ffmpeg_result_t<MediaInfo>::success(std::move(info));
     } catch (const std::exception& e) {
         print(MES::_err, "获取媒体信息失败: " + std::string(e.what()));
-        return std::nullopt;
+        return ffmpeg_result_t<MediaInfo>::failure(comm::communication_error::media_probe_failed,
+            "获取媒体信息失败: " + std::string(e.what()));
     }
 }
 

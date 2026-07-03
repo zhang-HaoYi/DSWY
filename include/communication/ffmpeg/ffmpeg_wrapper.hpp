@@ -45,6 +45,7 @@
 #include "../../file/path.hpp"
 #include "../process_pipe.hpp"
 #include "../shared_detail.hpp"
+#include "../communication_error.hpp"
 #include "detail/ffmpeg_path_manager.hpp"
 #include "detail/ffmpeg_encoder.hpp"
 #include "detail/ffmpeg_probe.hpp"
@@ -61,6 +62,12 @@
 #include <regex>
 
 namespace ffmpeg {
+
+/**
+ * @brief FFmpeg 模块统一返回值别名
+ */
+template<typename T>
+using ffmpeg_result_t = comm::comm_result<T>;
 
 /**
  * @brief 进度信息结构体
@@ -398,7 +405,7 @@ public:
      * }
      * @endcode
      */
-    std::optional<MediaInfo> get_media_info(const std::string& file_path);
+    ffmpeg_result_t<MediaInfo> get_media_info(const std::string& file_path);
     
     /**
      * @brief 获取视频时长

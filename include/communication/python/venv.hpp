@@ -32,10 +32,17 @@
  */
 
 #include "../../config.hpp"
+#include "../communication_error.hpp"
 #include <string>
 #include <filesystem>
 
 namespace python {
+
+/**
+ * @brief Python 模块统一返回值别名
+ */
+template<typename T>
+using python_result = comm::comm_result<T>;
 
 /**
  * @brief 获取虚拟环境路径
@@ -84,14 +91,14 @@ MYLIB_API bool venv_exist(std::filesystem::path path = "");
  * python::set_venv(".venv", "python3.11");
  * @endcode
  */
-MYLIB_API bool set_venv(std::filesystem::path venv_path, std::filesystem::path python_path = "");
+MYLIB_API python_result<void> set_venv(std::filesystem::path venv_path, std::filesystem::path python_path = "");
 
 /**
  * @brief 删除虚拟环境
- * @return 是否成功
+ * @return 删除结果
  * 
  * 删除虚拟环境目录及其所有内容
  */
-MYLIB_API bool delete_venv();
+MYLIB_API python_result<void> delete_venv();
 
 } // namespace python

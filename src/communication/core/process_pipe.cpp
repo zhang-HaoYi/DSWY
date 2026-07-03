@@ -110,12 +110,12 @@ void ProcessPipe::init(const std::string& executable_path,
     print(MES::_inf, "<ProcessPipe> 创建管道通信对象，程序路径: " + executable_path);
 }
 
-bool ProcessPipe::start() {
+comm_result<void> ProcessPipe::start() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
 
     if (impl_->is_running) {
         print(MES::_err, "<ProcessPipe> 进程已在运行中");
-        return false;
+        return comm_result<void>::failure(communication_error::process_start_failed, "进程已在运行中");
     }
 
     print(MES::_inf, "<ProcessPipe> 正在启动进程...");
@@ -127,24 +127,28 @@ bool ProcessPipe::start() {
 
     if (!CreatePipe(&impl_->hChildStd_IN_Rd, &impl_->hChildStd_IN_Wr, &sa_attr, 0)) {
         print(MES::_err, "<ProcessPipe> 创建标准输入管道失败");
-        return false;
+        return comm_result<void>::failure(communication_error::process_start_failed,
+            "创建标准输入管道失败，错误码: " + std::to_string(GetLastError()));
     }
 
     if (!CreatePipe(&impl_->hChildStd_OUT_Rd, &impl_->hChildStd_OUT_Wr, &sa_attr, 0)) {
         print(MES::_err, "<ProcessPipe> 创建标准输出管道失败");
-        return false;
+        return comm_result<void>::failure(communication_error::process_start_failed,
+            "创建标准输出管道失败，错误码: " + std::to_string(GetLastError()));
     }
 
     if (!CreatePipe(&impl_->hChildStd_ERR_Rd, &impl_->hChildStd_ERR_Wr, &sa_attr, 0)) {
         print(MES::_err, "<ProcessPipe> 创建标准错误管道失败");
-        return false;
+        return comm_result<void>::failure(communication_error::process_start_failed,
+            "创建标准错误管道失败，错误码: " + std::to_string(GetLastError()));
     }
 
     if (!SetHandleInformation(impl_->hChildStd_IN_Wr, HANDLE_FLAG_INHERIT, 0) ||
         !SetHandleInformation(impl_->hChildStd_OUT_Rd, HANDLE_FLAG_INHERIT, 0) ||
         !SetHandleInformation(impl_->hChildStd_ERR_Rd, HANDLE_FLAG_INHERIT, 0)) {
         print(MES::_err, "<ProcessPipe> 设置句柄继承属性失败");
-        return false;
+        return comm_result<void>::failure(communication_error::process_start_failed,
+            "设置句柄继承属性失败，错误码: " + std::to_string(GetLastError()));
     }
 
     // 构建命令行，正确处理引号转义
@@ -216,7 +220,8 @@ bool ProcessPipe::start() {
 
         unsigned long error = GetLastError();
         print(MES::_err, "<ProcessPipe> 创建进程失败，错误代码: " + std::to_string(error));
-        return false;
+        return comm_result<void>::failure(communication_error::process_start_failed,
+            "创建进程失败，错误代码: " + std::to_string(error));
     }
 
     impl_->process_handle = pi.hProcess;
@@ -414,7 +419,7 @@ bool ProcessPipe::start() {
     });
 
     print(MES::_inf, "<ProcessPipe> 进程启动成功，PID: " + std::to_string(GetProcessId(impl_->process_handle)));
-    return true;
+    return comm_result<void>::success();
 }
 
 void ProcessPipe::stop() {
@@ -601,7 +606,9 @@ ProcessPipe& ProcessPipe::operator=(ProcessPipe&& other) noexcept {
 }
 
 void ProcessPipe::init(const std::string&, const std::vector<std::string>&, const std::string&) {}
-bool ProcessPipe::start() { return false; }
+comm_result<void> ProcessPipe::start() {
+    return comm_result<void>::failure(communication_error::internal_error, "Linux 平台未实现");
+}
 void ProcessPipe::stop() {}
 bool ProcessPipe::is_process_alive() const { return false; }
 void ProcessPipe::set_max_buffer_size(size_t) {}

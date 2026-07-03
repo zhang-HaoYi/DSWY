@@ -19,11 +19,11 @@ void test_python_env() {
     
     // 检查系统 Python
     print(MES::_inf, "--- 检测系统 Python ---");
-    if (python::set_python("python")) {
+    if (auto r = python::set_python("python"); r.ok()) {
         print(MES::_inf, "系统 Python 可用");
         print(MES::_inf, "Python 路径: " + python::get_python_path().string());
     } else {
-        print(MES::_war, "系统 Python 不可用");
+        print(MES::_war, "系统 Python 不可用: " + r.error_string());
     }
     
     print(MES::_inf, "========== Python 环境测试完成 ==========");
@@ -38,7 +38,7 @@ void test_uv() {
     // 设置 uv 路径
     // 注意：需要将 uv 放在 PATH 中，或指定路径
     print(MES::_inf, "--- 设置 uv 路径 ---");
-    if (python::set_uv_path("uv")) {
+    if (auto r = python::set_uv_path("uv"); r.ok()) {
         print(MES::_inf, "uv 设置成功");
         
         // 执行 uv 命令
@@ -46,7 +46,7 @@ void test_uv() {
         std::string version = python::uv("--version");
         print(MES::_log, "版本信息:\n" + version);
     } else {
-        print(MES::_war, "uv 设置失败，请确保 uv 已安装");
+        print(MES::_war, "uv 设置失败，请确保 uv 已安装: " + r.error_string());
         print(MES::_inf, "安装方法:");
         print(MES::_inf, "  Windows: pip install uv");
         print(MES::_inf, "  Linux: curl -LsSf https://astral.sh/uv/install.sh | sh");

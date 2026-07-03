@@ -49,7 +49,7 @@ bool venv_exist(std::filesystem::path path) {
     return false;
 }
 
-bool set_venv(std::filesystem::path new_venv_path, std::filesystem::path python_path) {
+python_result<void> set_venv(std::filesystem::path new_venv_path, std::filesystem::path python_path) {
     if (new_venv_path.empty()) {
         new_venv_path = ".venv";
     }
@@ -57,9 +57,9 @@ bool set_venv(std::filesystem::path new_venv_path, std::filesystem::path python_
 
     if (venv_exist()) {
         print(MES::_war, "<Python> 虚拟化环境存在");
-        return true;
+        return python_result<void>::success();
     }
-    
+
     if (python_path.empty()) {
         uv(" venv " + g_venv_path.string());
     }
@@ -70,17 +70,18 @@ bool set_venv(std::filesystem::path new_venv_path, std::filesystem::path python_
     if (!venv_exist()) {
         print(MES::_err, "<Python> 虚拟化环境创建失败");
         g_venv_path = "";
-        return false;
+        return python_result<void>::failure(comm::communication_error::venv_creation_failed,
+            "虚拟环境创建失败: " + new_venv_path.string());
     }
     print(MES::_inf, "<Python> 虚拟化环境创建成功,位于" + g_venv_path.string());
-    return true;
+    return python_result<void>::success();
 }
 
-bool delete_venv() {
+python_result<void> delete_venv() {
     if (!venv_exist()) {
         print(MES::_war, "<Python> 虚拟化环境不存在");
         get_uv_path() = "";
-        return true;
+        return python_result<void>::success();
     }
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -88,20 +89,21 @@ bool delete_venv() {
 #else
     std::string delete_cmd = "rm -rf " + g_venv_path.string();
 #endif
-    
+
     std::string return_ = comm::shell(delete_cmd);
 
     print(MES::_log, "<Python> 删除命令返回:\n" + return_);
 
     if (venv_exist()) {
         print(MES::_err, "<Python> 虚拟化环境删除失败");
-        return false;
+        return python_result<void>::failure(comm::communication_error::venv_delete_failed,
+            "虚拟环境删除失败: " + g_venv_path.string());
     }
     print(MES::_inf, "<Python> 虚拟化环境删除成功");
 
     get_uv_path() = "";
 
-    return true;
+    return python_result<void>::success();
 }
 
 } // namespace python

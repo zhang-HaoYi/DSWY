@@ -28,10 +28,17 @@
  */
 
 #include "../../config.hpp"
+#include "../communication_error.hpp"
 #include <string>
 #include <filesystem>
 
 namespace python {
+
+/**
+ * @brief Python 模块统一返回值别名
+ */
+template<typename T>
+using python_result = comm::comm_result<T>;
 
 /**
  * @brief 获取 uv 路径
@@ -52,7 +59,7 @@ MYLIB_API std::filesystem::path& get_uv_path();
  * python::set_uv_path("C:/tools/uv.exe");  // 指定路径
  * @endcode
  */
-MYLIB_API bool set_uv_path(std::filesystem::path path);
+MYLIB_API python_result<void> set_uv_path(std::filesystem::path path);
 
 /**
  * @brief 执行 uv 命令

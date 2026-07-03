@@ -13,6 +13,7 @@
 #include <string>
 #include <functional>
 #include "../config.hpp"
+#include "communication_error.hpp"
 
 namespace comm {
 
@@ -47,9 +48,9 @@ public:
     /**
      * @brief 向子进程写入数据
      * @param data 要写入的数据
-     * @return 是否成功
+     * @return 写入结果
      */
-    bool write(const std::string& data);
+    comm_result<void> write(const std::string& data);
 
     /**
      * @brief 获取读取的数据

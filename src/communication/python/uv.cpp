@@ -15,7 +15,7 @@ std::filesystem::path& get_uv_path() {
     return g_uv_path;
 }
 
-bool set_uv_path(std::filesystem::path path) {
+python_result<void> set_uv_path(std::filesystem::path path) {
     g_uv_path = path;
     std::string str = "An extremely fast Python package manager.";
     std::string return_ = uv("help");
@@ -24,11 +24,12 @@ bool set_uv_path(std::filesystem::path path) {
 
     if (return_.find(str) != std::string::npos) {
         print(MES::_inf, "<Python_UV> uv路径设置成功" + g_uv_path.string());
-        return true;
+        return python_result<void>::success();
     }
     print(MES::_err, "<Python_UV> uv路径设置失败");
     g_uv_path = "";
-    return false;
+    return python_result<void>::failure(comm::communication_error::uv_not_found,
+        "uv 包管理器不可用: " + path.string());
 }
 
 std::string uv(std::string cmd) {

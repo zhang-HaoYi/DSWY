@@ -7,6 +7,67 @@
 
 ---
 
+## [2026-07-03] - communication 模块错误处理迁移到 mylib::result
+
+### 重构
+- **新增 `include/communication/communication_error.hpp`** — 定义 `comm::communication_error` 领域错误枚举（success/process_not_running/write_failed/read_failed/process_start_failed/executable_not_found/python_not_found/venv_creation_failed/venv_not_found/venv_delete_failed/uv_not_found/ffmpeg_not_found/media_probe_failed/download_failed/model_not_found/whisper_not_available/aria2_not_available/rpc_error/internal_error），提供 `comm_result<T>` 别名、ADL 中文 `error_message()` 重载及 `to_mylib_error()` 通用映射
+- **`include/communication/communication.hpp` 接入 `comm_result<void>`** — `Communication::write()` 返回 `comm_result<void>`，`is_process_running()` 保持 `bool`
+- **`include/communication/process_pipe.hpp` 接入 `comm_result<void>`** — `ProcessPipe::start()` 返回 `comm_result<void>`，`is_process_alive()`/`is_running()`/`write()` 保持原签名
+- **`include/communication/python/python.hpp` 接入 `python_result<void>`** — `set_python()` 返回 `python_result<void>`，`check_python()` 保持 `bool`
+- **`include/communication/python/venv.hpp` 接入 `python_result<void>`** — `set_venv()`/`delete_venv()` 返回 `python_result<void>`，`venv_exist()` 保持 `bool`
+- **`include/communication/python/uv.hpp` 接入 `python_result<void>`** — `set_uv_path()` 返回 `python_result<void>`
+- **`include/communication/whisper/whisper_wrapper.hpp` 接入 `whisper_result_t<void>`** — `download_model()` 返回 `whisper_result_t<void>`，`is_model_downloaded()`/`is_available()` 保持 `bool`
+- **`include/communication/ffmpeg/ffmpeg_wrapper.hpp` 接入 `ffmpeg_result_t<T>`** — `get_media_info()` 返回 `ffmpeg_result_t<MediaInfo>`，`is_video_file()`/`is_audio_file()`/`is_available()` 保持 `bool`
+
+### 调用方更新
+- `src/communication/core/communication.cpp` — `write()` 改为返回 `comm_result<void>::success()` / `failure(...)`
+- `src/communication/core/process_pipe.cpp` — `start()` 改为返回 `comm_result<void>::success()` / `failure(...)`
+- `src/communication/python/python.cpp` — `set_python()` 改为返回 `python_result<void>`
+- `src/communication/python/venv.cpp` — `set_venv()` / `delete_venv()` 改为返回 `python_result<void>`
+- `src/communication/python/uv.cpp` — `set_uv_path()` 改为返回 `python_result<void>`
+- `src/communication/whisper/whisper_wrapper.cpp` — `download_model()` 改为返回 `whisper_result_t<void>`
+- `src/communication/ffmpeg/ffmpeg_wrapper.cpp` — `get_media_info()` 改为返回 `ffmpeg_result_t<MediaInfo>`
+- `examples/test_communication.cpp` / `test_whisper.cpp` / `test_ffmpeg.cpp` / `test_python.cpp` — 调用方改用 `auto r = ...; r.ok()` / `r.error_string()` 模式
+
+### 未迁移范围
+- `include/communication/python/script_manager.hpp` 中的异常保持现状
+- aria2 RPC 内部类型（`aria2_types.hpp` 中的 result/error 字段）保持 `std::optional`
+
+### 验证
+- `cmake --build build --target mylib_communication --config Debug` 编译链接通过
+- `cmake --build build --target mylib_whisper --config Debug` 编译链接通过
+- `cmake --build build --target mylib_ffmpeg --config Debug` 编译链接通过
+- `cmake --build build --target mylib_python --config Debug` 编译链接通过
+- `cmake --build build --target example_communication --config Debug` 编译链接通过
+- `cmake --build build --target test_whisper --config Debug` 编译链接通过
+- `cmake --build build --target example_ffmpeg --config Debug` 编译链接通过
+- `cmake --build build --target example_ffmpeg_error --config Debug` 编译链接通过
+- `cmake --build build --target example_python --config Debug` 编译链接通过
+- `example_communication.exe` 运行通过
+
+### 文件
+- `include/communication/communication_error.hpp`（新增）
+- `include/communication/communication.hpp`
+- `include/communication/process_pipe.hpp`
+- `include/communication/python/python.hpp`
+- `include/communication/python/venv.hpp`
+- `include/communication/python/uv.hpp`
+- `include/communication/whisper/whisper_wrapper.hpp`
+- `include/communication/ffmpeg/ffmpeg_wrapper.hpp`
+- `src/communication/core/communication.cpp`
+- `src/communication/core/process_pipe.cpp`
+- `src/communication/python/python.cpp`
+- `src/communication/python/venv.cpp`
+- `src/communication/python/uv.cpp`
+- `src/communication/whisper/whisper_wrapper.cpp`
+- `src/communication/ffmpeg/ffmpeg_wrapper.cpp`
+- `examples/test_communication.cpp`
+- `examples/test_whisper.cpp`
+- `examples/test_ffmpeg.cpp`
+- `examples/test_python.cpp`
+
+---
+
 ## [2026-07-03] - AI/client 模块错误处理迁移到 mylib::result
 
 ### 重构

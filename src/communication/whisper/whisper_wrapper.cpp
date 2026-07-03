@@ -172,16 +172,17 @@ std::vector<model_entry> whisper_wrapper::list_models() {
     return models;
 }
 
-bool whisper_wrapper::download_model(const std::string& model_name) {
+whisper_result_t<void> whisper_wrapper::download_model(const std::string& model_name) {
     if (is_model_downloaded(model_name)) {
         print(MES::_inf, "whisper: model '{}' already exists", model_name);
-        return true;
+        return whisper_result_t<void>::success();
     }
 
     std::string worker = detail::whisper_config::resolve_worker();
     if (worker.empty()) {
         print(MES::_err, "whisper: runtime not found, cannot download model");
-        return false;
+        return whisper_result_t<void>::failure(comm::communication_error::whisper_not_available,
+            "Whisper 运行时不存在，无法下载模型");
     }
 
     print(MES::_inf, "whisper: downloading model '{}', this may take a while...", model_name);
@@ -200,10 +201,11 @@ bool whisper_wrapper::download_model(const std::string& model_name) {
     if (result.success) {
         std::string path = detail::whisper_config::resolve_model(model_name);
         print(MES::_inf, "whisper: model '{}' downloaded to {}", model_name, path);
-        return true;
+        return whisper_result_t<void>::success();
     } else {
         print(MES::_err, "whisper: failed to download model '{}': {}", model_name, result.error);
-        return false;
+        return whisper_result_t<void>::failure(comm::communication_error::download_failed,
+            "模型下载失败: " + result.error);
     }
 }
 

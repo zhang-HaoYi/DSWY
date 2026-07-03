@@ -18,6 +18,7 @@
 #include <memory>
 #include <functional>
 #include "config.hpp"
+#include "communication_error.hpp"
 
 namespace comm {
 
@@ -56,9 +57,9 @@ public:
 
     /**
      * @brief 启动进程
-     * @return 是否成功
+     * @return 启动结果
      */
-    bool start();
+    comm_result<void> start();
 
     /**
      * @brief 停止进程

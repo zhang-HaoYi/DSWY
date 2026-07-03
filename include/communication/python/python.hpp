@@ -23,10 +23,17 @@
  */
 
 #include "../../config.hpp"
+#include "../communication_error.hpp"
 #include <string>
 #include <filesystem>
 
 namespace python {
+
+/**
+ * @brief Python 模块统一返回值别名
+ */
+template<typename T>
+using python_result = comm::comm_result<T>;
 
 /**
  * @brief 获取 Python 路径
@@ -57,7 +64,7 @@ MYLIB_API bool check_python();
  * python::set_python("python3");  // 使用系统 PATH 中的 Python
  * @endcode
  */
-MYLIB_API bool set_python(std::filesystem::path python_path);
+MYLIB_API python_result<void> set_python(std::filesystem::path python_path);
 
 /**
  * @brief 执行 Python 脚本

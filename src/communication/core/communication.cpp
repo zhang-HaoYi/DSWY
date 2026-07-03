@@ -199,8 +199,10 @@ void Communication::read(unsigned long timeout_ms, unsigned long min_bytes) {
  * @param data 要写入的数据
  * @return 写入成功返回 true
  */
-bool Communication::write(const std::string& data) {
-    if (!impl_->hChildStd_IN_Wr) return false;
+comm_result<void> Communication::write(const std::string& data) {
+    if (!impl_->hChildStd_IN_Wr) {
+        return comm_result<void>::failure(communication_error::process_not_running, "输入管道未就绪");
+    }
 
     unsigned long bytes_written = 0;
     unsigned long remaining = static_cast<unsigned long>(data.size());
@@ -210,12 +212,13 @@ bool Communication::write(const std::string& data) {
     while (remaining > 0) {
         unsigned long to_write = (remaining > 4096) ? 4096 : remaining;
         if (!WriteFile(impl_->hChildStd_IN_Wr, ptr, to_write, &bytes_written, NULL) || bytes_written == 0) {
-            return false;
+            return comm_result<void>::failure(communication_error::write_failed,
+                "写入失败，错误码: " + std::to_string(GetLastError()));
         }
         ptr += bytes_written;
         remaining -= bytes_written;
     }
-    return true;
+    return comm_result<void>::success();
 }
 
 /**
@@ -299,7 +302,9 @@ Communication::~Communication() {
 }
 
 void Communication::read(unsigned long, unsigned long) {}
-bool Communication::write(const std::string&) { return false; }
+comm_result<void> Communication::write(const std::string&) {
+    return comm_result<void>::failure(communication_error::internal_error, "Linux 平台未实现");
+}
 std::string Communication::get_data() const { return ""; }
 bool Communication::is_process_running() const { return false; }
 void Communication::initialize_handles() {}
