@@ -15,7 +15,7 @@ struct window_titlebar_theme {
     int height = 32;
 
     // 背景
-    color background = color::from_hex(0x2D2D2D);
+    color background = color::from_hex(0x3366CC);
     color text_color = color::from_hex(0xFFFFFF);
 
     // 按钮状态色

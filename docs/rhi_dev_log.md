@@ -182,11 +182,13 @@ grep -rn "gl_context.h\|dx12_" include/CV_frame/ → 无输出
 2. ✅ **公有头 GL 泄漏修复** — `rhi_ui_font_impl.h` / `rhi_ui_texture_impl.h` 移除 `#include <GL/glew.h>` 和 `GLuint` 类型，GL 实现提取到 `.cpp`
 3. ✅ **rhi_ui_context present() 提取** — 内联 `glFlush()` 调用移至 `rhi_ui_context.cpp`
 
-### P1 待完成
-1. **文本缩放失真** — stb_truetype 栅格化分辨率与目标不匹配（SDF/LCD 方案）
-2. **文本对齐/自动换行** — 调用者必须自行计算位置
+### P1 已完成
+1. ✅ **文本缩放失真** — `rhi_ui_font_impl` 新增 SDF 模式，`generate_sdf()` 从灰度位图生成有符号距离场，`rhi_ui_renderer` 新增 SDF 文本着色器（`smoothstep` 抗锯齿），支持无损缩放
+2. ✅ **文本对齐/自动换行** — `text_metrics` 新增 `wrap_text()`（CJK 感知像素级换行）+ `align_x()`（左/中/右对齐）
+
+### P2 已完成
+1. ✅ **圆角矩形 SDF** — `rhi_ui_renderer` 新增 SDF 着色器（`sdRoundedBox` 距离场），`draw_rounded_rect()` 自动选择 SDF 路径（单 drawcall）或几何降级（9 drawcall）
+2. ✅ **无字体回退** — `rhi_ui_font_impl` 新增 `m_fallback_fonts` 链，`get_glyph()` / `measure_text()` miss 时依次尝试备用字体
 
 ### P2 待完成
-1. **圆角矩形 9 drawcall** — 可改用 SDF 着色器一次完成
-2. **无字体回退** — 缺失字形时仅绘制 8×16 占位矩形
-3. **DX12 后端完整集成** — 当前仅 OpenGL 后端通过 RHI 抽象路径
+1. **DX12 后端完整集成** — 当前仅 OpenGL 后端通过 RHI 抽象路径

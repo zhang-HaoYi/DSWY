@@ -273,7 +273,7 @@ inline void print_perf_stats(const std::string& label, const perf_stats& stats) 
         << " | 中位数: " << stats.median << "ms"
         << " | P95: " << stats.p95 << "ms"
         << " | 标准差: " << stats.stddev << "ms";
-    ::print(MES::_log, oss.str());
+    ::print(MES::_inf, oss.str());
 }
 
 } // namespace ai_cli

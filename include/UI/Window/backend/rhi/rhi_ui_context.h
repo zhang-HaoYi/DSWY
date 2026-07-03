@@ -208,6 +208,7 @@ namespace ui {
         float get_opacity() const override { return 1.0f; }
         void set_always_on_top(bool enable) override { /* RHI 暂不支持 */ }
         void set_borderless(bool enable) override { /* RHI 暂不支持 */ }
+        void minimize() override { /* RHI 暂不支持 */ }
         uint32_t get_native_window_id() const override { return 0; }
 
     private:

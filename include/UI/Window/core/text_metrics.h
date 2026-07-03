@@ -7,6 +7,8 @@
 #include "ui_renderer.h"
 #include <string>
 #include <cstdint>
+#include <vector>
+#include <cstring>
 
 namespace ui {
 
@@ -117,6 +119,120 @@ public:
         if ((u & 0xF0) == 0xE0) return 3;
         if ((u & 0xF8) == 0xF0) return 4;
         return 1;  // 非法字符按 1 字节处理
+    }
+
+    // ===== 文本布局 =====
+
+    /// 自动换行：将文本按 max_width 拆分为多行
+    /// 支持 CJK 感知（CJK 字符前可断行）
+    static std::vector<std::string> wrap_text(
+        ui_font* font, const std::string& text, int max_width, int font_size = 16)
+    {
+        std::vector<std::string> lines;
+        if (text.empty() || max_width <= 0) {
+            lines.push_back(text);
+            return lines;
+        }
+
+        // 按 '\n' 先拆分显式换行
+        std::string::size_type start = 0;
+        while (start <= text.size()) {
+            auto nl = text.find('\n', start);
+            std::string paragraph = (nl != std::string::npos)
+                ? text.substr(start, nl - start)
+                : text.substr(start);
+            start = (nl != std::string::npos) ? nl + 1 : text.size() + 1;
+
+            if (paragraph.empty()) {
+                lines.emplace_back();
+                continue;
+            }
+
+            // 对单段落执行像素级换行
+            std::string current_line;
+            int current_width = 0;
+            int last_break_pos = -1;     // 最近可断点的字符字节位置
+            int last_break_width = 0;    // 断点处的累计宽度
+            size_t idx = 0;
+
+            while (idx < paragraph.size()) {
+                size_t char_start = idx;
+                char32_t cp = decode_utf8(paragraph.c_str() + idx);
+                int char_len = utf8_char_len(paragraph.c_str() + idx);
+                idx += (char_len > 0) ? char_len : 1;
+                if (cp == 0) break;
+
+                int char_w = 0;
+                if (font) {
+                    char buf[8] = {};
+                    int len = static_cast<int>(idx - char_start);
+                    if (len > 0 && len < 8) {
+                        std::memcpy(buf, paragraph.c_str() + char_start, len);
+                    }
+                    auto sz = font->measure_text(buf);
+                    char_w = sz.width > 0 ? sz.width : fallback_char_width(font_size);
+                } else {
+                    char_w = fallback_char_width(font_size);
+                }
+
+                // 检查是否为可断点（空格后、CJK 字符后）
+                bool is_breakable = (cp == ' ') || is_cjk(cp);
+
+                if (current_width + char_w > max_width && !current_line.empty()) {
+                    // 需要换行
+                    if (last_break_pos >= 0) {
+                        // 在最近的断点处换行
+                        std::string line = current_line.substr(0, last_break_pos);
+                        lines.push_back(line);
+                        // 断点后的部分成为新行的开头
+                        current_line = current_line.substr(last_break_pos);
+                        // 去掉断点处的空格（如果是空格断点）
+                        if (!current_line.empty() && current_line[0] == ' ') {
+                            current_line = current_line.substr(1);
+                        }
+                        current_width = text_width(font, current_line, font_size);
+                        last_break_pos = -1;
+                        last_break_width = 0;
+                    } else {
+                        // 无合适断点，强制在当前字符前断行
+                        lines.push_back(current_line);
+                        current_line.clear();
+                        current_width = 0;
+                    }
+                }
+
+                current_line.append(paragraph, char_start, idx - char_start);
+                current_width += char_w;
+
+                if (is_breakable) {
+                    last_break_pos = static_cast<int>(current_line.size());
+                    last_break_width = current_width;
+                }
+            }
+
+            if (!current_line.empty()) {
+                lines.push_back(current_line);
+            }
+        }
+
+        return lines;
+    }
+
+    /// 文本对齐：返回行文本在容器中的起始 x 坐标
+    /// align: 0=左对齐, 1=居中, 2=右对齐
+    static int align_x(
+        ui_font* font, const std::string& line, int container_width,
+        int font_size = 16, int align = 0)
+    {
+        int line_w = text_width(font, line, font_size);
+        switch (align) {
+            case 1:  // 居中
+                return (container_width - line_w) / 2;
+            case 2:  // 右对齐
+                return container_width - line_w;
+            default: // 左对齐
+                return 0;
+        }
     }
 
 private:

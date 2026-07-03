@@ -62,8 +62,8 @@ public:
         step_ = std::max(1, (max_ - min_) / 100);
     }
 
-    int min() const { return min_; }
-    int max() const { return max_; }
+    int get_min() const { return min_; }
+    int get_max() const { return max_; }
 
     void set_value(int val) {
         int old = value_;

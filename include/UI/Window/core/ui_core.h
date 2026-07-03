@@ -3,6 +3,10 @@
 // WindowUI 核心层统一入口
 // 包含所有核心接口和类型定义
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include "ui_types.h"
 #include "ui_event.h"
 #include "ui_renderer.h"

@@ -114,6 +114,8 @@ namespace ui {
         sidebar,         // 侧边栏（多级嵌套导航）
         markdown_renderer,   // Markdown 渲染控件
         code_renderer,       // 代码语法高亮控件
+        console_output,      // 控制台输出控件
+        tree_view,           // 树形视图控件
         custom
     };
 
@@ -336,14 +338,14 @@ namespace ui {
         int max_height = 0;
 
         // === Phase 1 新增：窗口样式 ===
-        bool borderless = false;
+        bool borderless = true;      // 阶段B：默认无边框
         bool fullscreen = false;
         bool always_on_top = false;
         float opacity = 1.0f;
         bool transparent_bg = false;
 
         // === Phase 1 新增：自绘标题栏 ===
-        bool custom_titlebar = false;
+        bool custom_titlebar = true; // 阶段B：默认自绘标题栏
     };
 
 }

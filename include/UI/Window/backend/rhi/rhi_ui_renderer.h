@@ -119,6 +119,24 @@ namespace ui {
         rhi::device* m_rhi_device = nullptr; // Phase 4a: RHI 设备引用（可选，nullptr 时降级为直接 GL 调用）
         rhi_rendering_resources m_rhi_res;   // Phase 4c/4d: RHI 渲染资源
 
+        // ===== SDF 着色器 =====
+        uint32_t m_sdf_shader_program = 0;  // SDF 圆角矩形着色器程序
+        uint32_t m_sdf_projection_loc = 0;  // u_projection uniform 位置
+        uint32_t m_sdf_rect_loc = 0;        // u_rect uniform 位置 (x,y,w,h)
+        uint32_t m_sdf_radius_loc = 0;      // u_radius uniform 位置
+        uint32_t m_sdf_color_loc = 0;       // u_color uniform 位置
+        uint32_t m_sdf_border_width_loc = 0;// u_border_width uniform 位置
+        uint32_t m_sdf_border_color_loc = 0;// u_border_color uniform 位置
+        bool m_sdf_shader_valid = false;    // SDF 着色器是否可用
+
+        // ===== SDF 文本着色器 =====
+        uint32_t m_sdf_text_shader = 0;     // SDF 文本着色器程序
+        uint32_t m_sdf_text_projection_loc = 0;
+        uint32_t m_sdf_text_texture_loc = 0;
+        uint32_t m_sdf_text_color_loc = 0;
+        uint32_t m_sdf_text_scale_loc = 0;  // SDF 缩放因子
+        bool m_sdf_text_shader_valid = false;
+
         // ===== 辅助方法 =====
         void* get_texture_native_handle(ui_texture* tex);
         bool create_shader_program();
@@ -133,6 +151,9 @@ namespace ui {
         void add_rounded_rect_vertices(const rect& r, int radius, const color& fill);
         // 角弧三角扇辅助
         void add_corner_arc(int cx, int cy, int radius, int start_deg, int end_deg, const color& fill);
+        // SDF 圆角矩形（单 drawcall，着色器计算圆角）
+        void draw_sdf_rounded_rect(const rect& r, int radius, const color& fill,
+                                   const color& border = color::transparent(), int border_width = 0);
         // 渐变四边形（每顶点不同颜色，利用shader插值）
         void add_gradient_quad(const rect& r, const color& tl, const color& tr,
                                const color& bl, const color& br);
@@ -142,6 +163,8 @@ namespace ui {
         bool initialize_rhi_resources();
         // Phase 4d: RHI 路径刷新批次
         void flush_batch_rhi();
+        // SDF 着色器初始化
+        bool create_sdf_shader();
     };
 
 }

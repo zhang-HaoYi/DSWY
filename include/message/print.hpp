@@ -28,6 +28,7 @@
 #include "console.hpp"
 #include "log_archive_config.hpp"
 #include "../config.hpp"
+#include "fmt/message_fmt.h"
 
 namespace MES {
 
@@ -139,8 +140,150 @@ MYLIB_API unsigned int print(MES::print_type type, std::string str, bool is_inte
 MYLIB_API unsigned int print_at(unsigned int row, MES::print_type type, std::string str, bool is_internal = false);
 MYLIB_API std::string input(std::string prompt = "");
 
+// ==================== input 模板重载（支持 {} 格式化和类型转换） ====================
+
+/**
+ * @brief 格式化输入提示（支持 {} 占位符和内置占位符）
+ *
+ * 两阶段处理：
+ *   1. 替换内置占位符：{EXE_PATH}, {SYSTEM_TYPE}, {DATE}, {TIME}, {TIMESTAMP}, {PID}, {TID}
+ *   2. 按顺序替换 {} 为实际参数值
+ *
+ * @param fmt_str  格式字符串，包含 {} 或内置占位符
+ * @param args     要替换 {} 的参数（支持任意可流式输出的类型）
+ * @return 用户输入的字符串
+ */
+template<typename... Args,
+         typename = std::enable_if_t<(sizeof...(Args) > 0)>>
+std::string input(const std::string& fmt_str, const Args&... args) {
+    std::string prompt = MES::fmt::format_with_placeholders(fmt_str, args...);
+    return ::input(std::move(prompt));
+}
+
+/**
+ * @brief 格式化输入提示 — const char* 格式串版本（便捷重载）
+ */
+template<typename... Args,
+         typename = std::enable_if_t<(sizeof...(Args) > 0)>>
+std::string input(const char* fmt_str, const Args&... args) {
+    std::string prompt = MES::fmt::format_with_placeholders(std::string(fmt_str), args...);
+    return ::input(std::move(prompt));
+}
+
+// ==================== input 类型转换版本（scanf 风格） ====================
+
+/**
+ * @brief 类型转换输入（类似 scanf）
+ *
+ * 从标准输入读取一行，自动转换为指定类型 T。
+ * 支持所有支持 std::istream::operator>> 的类型。
+ *
+ * @tparam T      目标类型（int, float, double, std::string 等）
+ * @param prompt  提示符字符串（为空时不显示提示符）
+ * @return 转换后的值
+ *
+ * 使用示例：
+ *   int age = input<int>("请输入年龄: ");
+ *   float score = input<float>("请输入分数: ");
+ *   std::string name = input<std::string>("请输入姓名: ");
+ */
+template<typename T>
+T input(const std::string& prompt = "") {
+    std::string input_str = ::input(prompt);
+    std::istringstream iss(input_str);
+    T value{};
+    iss >> value;
+    return value;
+}
+
+/**
+ * @brief 类型转换输入 — const char* 提示符版本（便捷重载）
+ */
+template<typename T>
+T input(const char* prompt) {
+    return input<T>(std::string(prompt));
+}
+
+/**
+ * @brief 多变量输入（类似 scanf 的多参数模式）
+ *
+ * 从标准输入读取一行，按空格分隔并依次转换为多个变量。
+ * 支持任意数量和类型的变量。
+ *
+ * @param prompt  提示符字符串（为空时不显示提示符）
+ * @param args    要填充的变量引用（支持任意支持 std::istream::operator>> 的类型）
+ *
+ * 使用示例：
+ *   int a, b;
+ *   input("请输入两个整数: ", a, b);
+ *
+ *   int x; float y; std::string z;
+ *   input("请输入: ", x, y, z);
+ */
+template<typename... Args>
+void input(const std::string& prompt, Args&... args) {
+    std::string input_str = ::input(prompt);
+    std::istringstream iss(input_str);
+    (iss >> ... >> args);  // 折叠表达式，依次读取每个变量
+}
+
+/**
+ * @brief 多变量输入 — const char* 提示符版本（便捷重载）
+ */
+template<typename... Args,
+         typename = std::enable_if_t<(sizeof...(Args) > 0)>>
+void input(const char* prompt, Args&... args) {
+    input(std::string(prompt), args...);
+}
+
+/**
+ * @brief 格式化提示 + 类型转换输入
+ *
+ * 支持 {} 格式化的提示符，同时自动转换输入为指定类型。
+ *
+ * @tparam T      目标类型
+ * @tparam Args   格式化参数类型
+ * @param fmt_str 格式字符串，包含 {} 或内置占位符
+ * @param args    要替换 {} 的参数
+ * @return 转换后的值
+ *
+ * 使用示例：
+ *   int age = input<int>("请输入{}的年龄:", "用户");
+ *   float value = input<float>("值: {EXE_PATH}/data");
+ */
+template<typename T, typename... Args,
+         typename = std::enable_if_t<(sizeof...(Args) > 0)>>
+T input(const std::string& fmt_str, const Args&... args) {
+    std::string prompt = MES::fmt::format_with_placeholders(fmt_str, args...);
+    return input<T>(std::move(prompt));
+}
+
+/**
+ * @brief 格式化提示 + 多变量输入（支持类型限定占位符）
+ *
+ * 支持 {} 格式化的提示符，同时填充多个变量。
+ * 支持类型限定占位符：{int}, {float}, {double}, {string}, {char}, {bool} 等。
+ *
+ * @tparam Args   变量类型
+ * @param fmt_str 格式字符串，包含 {} 或内置占位符
+ * @param args    要填充的变量引用
+ *
+ * 使用示例：
+ *   int a, b;
+ *   input("请输入两个{}:", "整数", a, b);
+ *
+ *   // scanf 风格（类型限定占位符）
+ *   int age;
+ *   input("请输入年龄{int}", age);
+ *
+ *   float score;
+ *   input("请输入分数{float}", score);
+ *
+ *   int x; float y; std::string z;
+ *   input("请输入: {int} {float} {string}", x, y, z);
+ */
 // ==================== 分层架构引入 ====================
 // fmt 层：{} 格式化引擎与内置占位符
-#include "fmt/message_fmt.h"
+// （已移至文件顶部 include）
 // api 层：print 模板重载与便捷宏（LOG_INFO / LOG_LOG / LOG_WARN / LOG_ERROR）
 #include "api/message_api.h"

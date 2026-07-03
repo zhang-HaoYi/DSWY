@@ -35,6 +35,7 @@ public:
 
 private:
     static bool initialized_;
+    bool owns_init_ = false;
 };
 
 /**

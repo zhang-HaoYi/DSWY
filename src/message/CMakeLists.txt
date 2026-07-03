@@ -10,6 +10,8 @@ mylib_add_library(
         format_engine.cpp
         notification.cpp
         print.cpp
+        core/message_tree.cpp
+        core/message_bus.cpp
 )
 
 add_subdirectory(node)

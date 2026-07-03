@@ -210,12 +210,18 @@ std::shared_ptr<http_connection> http_connection_pool::acquire() {
         throw http_exception("Connection pool is shut down");
     }
 
-    // 尝试从空闲池获取
-    if (!pool_.empty()) {
+    // 尝试从空闲池获取有效连接
+    while (!pool_.empty()) {
         auto conn = pool_.back();
         pool_.pop_back();
-        in_use_.push_back(conn);
-        return conn;
+
+        // 检查连接是否仍然有效
+        if (conn->is_connected()) {
+            in_use_.push_back(conn);
+            return conn;
+        }
+        // 无效连接，丢弃并继续尝试
+        conn->close();
     }
 
     // 创建新连接
@@ -233,14 +239,32 @@ std::shared_ptr<http_connection> http_connection_pool::acquire() {
         return !pool_.empty() || is_shutdown_;
     });
 
-    if (is_shutdown_ || pool_.empty()) {
+    if (is_shutdown_) {
         throw http_exception("Connection pool shut down while waiting");
     }
 
-    auto conn = pool_.back();
-    pool_.pop_back();
-    in_use_.push_back(conn);
-    return conn;
+    // 再次尝试从池中获取有效连接
+    while (!pool_.empty()) {
+        auto conn = pool_.back();
+        pool_.pop_back();
+
+        if (conn->is_connected()) {
+            in_use_.push_back(conn);
+            return conn;
+        }
+        conn->close();
+    }
+
+    // 如果池中没有有效连接，创建新连接
+    if (in_use_.size() < max_size_) {
+        auto conn = std::make_shared<http_connection>(config_);
+        if (conn->connect()) {
+            in_use_.push_back(conn);
+            return conn;
+        }
+    }
+
+    throw http_exception("No available connection in pool");
 }
 
 std::shared_ptr<http_connection> http_connection_pool::try_acquire() {

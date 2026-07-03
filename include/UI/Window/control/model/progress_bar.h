@@ -59,8 +59,8 @@ public:
         if (value_ > max_) value_ = max_;
     }
 
-    int min() const { return min_; }
-    int max() const { return max_; }
+    int get_min() const { return min_; }
+    int get_max() const { return max_; }
 
     void set_value(int val) {
         value_ = val;

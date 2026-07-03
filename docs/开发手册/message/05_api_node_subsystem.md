@@ -233,6 +233,65 @@ http_transport
     └── httplib (可选兜底)
 ```
 
+### 2.3 queue_transport
+
+**文件**: `include/message/node/queue_transport.h`
+**依赖**: `message::core::message_bus`
+
+进程内异步传输层，基于 message_bus 实现。与 intra_process_transport 的区别：
+
+| 特性 | intra_process_transport | queue_transport |
+|------|------------------------|-----------------|
+| 模式 | 同步直调 | 异步队列 |
+| 发布者阻塞 | 是（等待所有订阅者处理完） | 否（立即返回） |
+| 消费驱动 | 无（直接回调） | spin_once() |
+| 溢出控制 | 无 | 可配置策略 |
+
+```cpp
+class queue_transport : public transport {
+public:
+    struct config {
+        size_t queue_capacity = 100;
+        message::core::overflow_policy overflow =
+            message::core::overflow_policy::drop_oldest;
+    };
+
+    explicit queue_transport(config cfg = {});
+
+    // transport 接口
+    void publish(const std::string& topic, const std::string& data) override;
+    void subscribe(const std::string& topic,
+                   std::function<void(const std::string&)> callback) override;
+    void advertise_service(const std::string& name,
+                           std::function<std::string(const std::string&)> handler) override;
+    std::string call_service(const std::string& host, int port,
+                             const std::string& service_name,
+                             const std::string& request,
+                             int timeout_ms = 5000) override;
+
+    void start() override;
+    void shutdown() override;
+
+    // 队列传输层专有
+    void spin_once();  // 驱动消费
+    message::core::message_bus& get_bus();
+};
+```
+
+**使用方式**：
+
+```cpp
+// 通过 node_handle async 模式创建
+auto node = node_handle::create("my_node", node_mode::async);
+
+// 发布（异步，立即返回）
+auto pub = node->advertise<json>("/topic");
+pub.publish({{"key", "value"}});
+
+// 消费驱动
+node->spin_once();  // 处理一轮队列消息
+```
+
 ---
 
 ## 3. publisher — 发布者
@@ -458,6 +517,15 @@ message::println("10 + 20 = {}", resp.sum);  // 10 + 20 = 30
 
 **文件**: `include/message/node/node_handle.h`
 
+### 节点模式
+
+```cpp
+enum class node_mode {
+    sync,  ///< 同步模式（使用 intra_process_transport）
+    async  ///< 异步模式（使用 queue_transport）
+};
+```
+
 ### API
 
 ```cpp
@@ -507,6 +575,9 @@ public:
     // 传输层配置
     void set_transport(std::shared_ptr<transport> transport);
 
+    // 处理一轮事件（async 模式下驱动队列消费）
+    void spin_once();
+
     // 关闭所有句柄
     void shutdown();
 
@@ -538,6 +609,25 @@ void example() {
 
     auto client = node.service_client<int, int>("square");
     int result = client.call(5);  // 结果: 25
+}
+```
+
+### 异步模式用法（queue_transport）
+
+```cpp
+void async_example() {
+    // 创建异步节点
+    auto node = message::node::node_handle::create("async_node",
+                                                    message::node::node_mode::async);
+
+    // 发布（异步，立即返回）
+    auto pub = node->advertise<std::string>("/data");
+    pub.publish("msg1");
+
+    // 需要手动驱动消费
+    node->spin_once();  // 处理一轮队列消息
+
+    node->shutdown();
 }
 ```
 

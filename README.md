@@ -180,6 +180,42 @@ cmake --preset x64-debug-manifest
 | [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎、动画引擎（easing/tween/animation_manager）、console_output 控件（ANSI 色/环形缓冲）、TreeView 控件、Markdown 渲染器 | STATIC | [docs](docs/ui/window_ui/) |
 | [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 单缓冲差异渲染、UTF-8/CJK 支持、交互控件、OpenCode 主题 | HEADER_ONLY | — |
 
+## 统一错误处理
+
+项目使用 `mylib::result<T, E>` 作为统一错误处理类型，逐步替换 `bool` 返回、异常抛出与自定义 result 结构。
+
+### 已迁移模块
+
+| 模块 | 领域错误类型 | 模块级 result 别名 |
+|------|--------------|-------------------|
+| [config](include/config/config_error.hpp) | `config::error` | `config_result<T>` |
+| [network/platform](include/network/platform_error.hpp) | `network::platform_error` | `platform_result<T>` |
+| [AI/network](include/AI/network/core/error.h) | `AI::network::network_error` | `AI::network::result<T>` |
+| [AI/client](include/AI/client/client_error.h) | `AI::llm::client_error` | `client_result<T>` |
+| [communication](include/communication/communication_error.hpp) | `comm::communication_error` | `comm_result<T>` |
+
+### 使用约定
+
+- 模块在自己的命名空间内定义错误枚举 `E`
+- 在同命名空间内重载 `std::string error_message(E)`，供 ADL 自动解析
+- 提供 `to_mylib_error(E)` 映射到项目级 `mylib::error_code`
+- 状态查询、缓存命中等语义合理的场景保留 `bool` 返回，保持向后兼容
+
+### 示例
+
+```cpp
+#include "config/config_error.hpp"
+#include "config/config.hpp"
+
+auto result = config::ConfigManager::get_instance().load("res/config.json");
+if (result.ok()) {
+    // 成功
+} else {
+    // result.error_string() 通过 ADL 返回中文错误描述
+    std::cerr << result.error_string() << "\n";
+}
+```
+
 ## 外部依赖
 
 ### 核心依赖

@@ -92,6 +92,13 @@ unsigned int print_at(unsigned int row, MES::print_type type, std::string str, b
 
 // 获取用户输入
 std::string input(std::string prompt = "");
+
+// 格式化输入提示（{} 占位符 + 内置占位符）
+template<typename... Args>
+std::string input(const std::string& fmt_str, const Args&... args);
+
+template<typename... Args>
+std::string input(const char* fmt_str, const Args&... args);
 ```
 
 ### 日志级别
@@ -119,6 +126,45 @@ unsigned int print(MES::print_type type, const std::string& fmt_str, const Args&
 template<typename... Args>
 unsigned int print(MES::print_type type, const char* fmt_str, const Args&... args);
 ```
+
+### 格式化 input 重载（{} 占位符）
+
+**文件**: `include/message/print.hpp`
+
+```cpp
+// 多参数版本（{} 占位符 + 内置占位符）
+template<typename... Args>
+std::string input(const std::string& fmt_str, const Args&... args);
+
+template<typename... Args>
+std::string input(const char* fmt_str, const Args&... args);
+```
+
+### scanf 风格 input（类型限定占位符）
+
+**文件**: `include/message/print.hpp` + `src/message/print.cpp`
+
+```cpp
+// scanf 风格输入（支持 {int}, {float}, {string} 等类型限定符）
+template<typename... Args>
+void input(const std::string& fmt_str, Args&... args);
+
+template<typename... Args>
+void input(const char* fmt_str, Args&... args);
+```
+
+支持的类型限定符：
+
+| 占位符 | 说明 | 对应类型 |
+|--------|------|----------|
+| `{int}` 或 `{d}` | 整数 | `int` |
+| `{float}` 或 `{f}` | 单精度浮点数 | `float` |
+| `{double}` 或 `{lf}` | 双精度浮点数 | `double` |
+| `{string}` 或 `{s}` | 字符串 | `std::string` |
+| `{char}` 或 `{c}` | 字符 | `char` |
+| `{bool}` | 布尔值（0/1） | `bool` |
+| `{hex}` 或 `{x}` | 十六进制整数 | `int`（以十六进制读取） |
+| `{oct}` 或 `{o}` | 八进制整数 | `int`（以八进制读取） |
 
 ### 内置占位符
 
@@ -161,6 +207,26 @@ print(MES::_inf, "系统:{SYSTEM_TYPE}, 值:{}", 42);
 // 便捷宏
 LOG_INFO("值: {}", 100);
 LOG_ERROR("文件不存在: {EXE_PATH}/data.txt");
+
+// 获取用户输入
+std::string name = input("请输入名称: ");
+
+// {} 格式化输入提示
+std::string path = input("请输入{}路径:", "配置文件");
+std::string value = input("值: {EXE_PATH}/data");
+
+// scanf 风格输入（类型限定占位符）
+int age;
+input("请输入年龄{int}", age);
+
+float score;
+input("请输入分数{float}", score);
+
+int x; float y; std::string z;
+input("请输入: {int} {float} {string}", x, y, z);
+
+bool flag;
+input("是否确认{bool}", flag);
 ```
 
 ### 安全降级

@@ -8,6 +8,7 @@
 #include "message_base.h"
 #include "transport.h"
 #include "intra_process_transport.h"
+#include "queue_transport.h"
 #include "publisher.h"
 #include "subscriber.h"
 #include "service_server.h"

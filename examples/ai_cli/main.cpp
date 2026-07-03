@@ -76,11 +76,16 @@ void print_command_help(const std::string& cmd) {
     } else if (cmd == "bench") {
         ::print(MES::_inf, "用法: ai_cli bench [options]");
         ::print(MES::_inf, "性能基准测试选项:");
+        ::print(MES::_inf, "  --mode <name>         测试模式: mlp, gpu-backward (默认: mlp)");
         ::print(MES::_inf, "  --layers <sizes>      层结构，逗号分隔 (默认: 784,256,10)");
         ::print(MES::_inf, "  --iterations <n>      迭代次数 (默认: 100)");
         ::print(MES::_inf, "  --backend <cpu|gpu>   计算后端 (默认: cpu)");
         ::print(MES::_inf, "  --batch-size <n>      批大小 (默认: 32)");
         ::print(MES::_inf, "  --warmup <n>          预热次数 (默认: 10)");
+        ::print(MES::_inf, "  --channels <n>        通道数，gpu-backward模式 (默认: 3)");
+        ::print(MES::_inf, "  --height <n>          高度，gpu-backward模式 (默认: 32)");
+        ::print(MES::_inf, "  --width <n>           宽度，gpu-backward模式 (默认: 32)");
+        ::print(MES::_inf, "  --kernel-size <n>     卷积核大小，gpu-backward模式 (默认: 3)");
         ::print(MES::_inf, "  --verbose             详细输出");
     } else if (cmd == "train") {
         ::print(MES::_inf, "用法: ai_cli train [options]");

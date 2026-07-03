@@ -47,6 +47,9 @@ namespace ui {
         // 绘制路径
         virtual void draw_path(const std::vector<point>& points, const color& c, int width = 1) = 0;
 
+        // 绘制图标（icon_surface 为 SDL_Surface* 等平台原生 surface）
+        virtual void draw_icon(const rect& dest, void* icon_surface) {}
+
         // ===== 新样式绘制命令 =====
 
         // 绘制圆角矩形（方案B: SDL2用几何组合/RHI用shader SDF）
@@ -203,4 +206,4 @@ namespace ui {
         float frame_time_ms = 0.0f;
     };
 
-}
+} // namespace ui

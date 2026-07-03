@@ -6,3 +6,4 @@ add_subdirectory(core)      # 核心通信功能
 add_subdirectory(python)    # Python集成
 add_subdirectory(aria2)     # aria2 RPC客户端
 add_subdirectory(ffmpeg)    # FFmpeg封装
+add_subdirectory(whisper)   # Whisper语音识别

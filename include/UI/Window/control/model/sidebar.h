@@ -285,6 +285,20 @@ public:
     bool handle_event(ui_event& e) override {
         if (!enabled_ || !visible_) return false;
 
+        // 键盘导航（不需要鼠标数据）
+        if (e.type == ui_event_type::key_down && has_focus_) {
+            return handle_keyboard_nav(e);
+        }
+
+        // 文本输入（搜索过滤）
+        if (e.type == ui_event_type::text_input && has_focus_ && show_search_) {
+            if (e.text()) {
+                search_text_ += e.text()->text;
+                if (on_search_changed_) on_search_changed_(search_text_);
+                return true;
+            }
+        }
+
         auto* m = e.mouse();
         if (!m) return false;
 
@@ -387,20 +401,6 @@ public:
             if (sidebar_rect.contains(m->x, m->y)) {
                 scroll_offset_ -= m->wheel_y * item_height_;
                 clamp_scroll();
-                return true;
-            }
-        }
-
-        // 键盘导航
-        if (e.type == ui_event_type::key_down && has_focus_) {
-            return handle_keyboard_nav(e);
-        }
-
-        // 文本输入（搜索过滤）
-        if (e.type == ui_event_type::text_input && has_focus_ && show_search_) {
-            if (e.text()) {
-                search_text_ += e.text()->text;
-                if (on_search_changed_) on_search_changed_(search_text_);
                 return true;
             }
         }
@@ -591,7 +591,14 @@ private:
         int y = content_area.y - scroll_offset_;
 
         for (auto& section : sections_) {
+            // 检查是否点击了 section header（折叠/展开）
+            rect header_rect(content_area.x, y, content_area.width, section_header_height_);
+            if (header_rect.contains(mx, my)) {
+                section.expanded = !section.expanded;
+                return true;
+            }
             y += section_header_height_;
+
             if (section.expanded) {
                 for (auto& item : section.items) {
                     if (y + item_height_ > content_area.y && y < content_area.get_bottom()) {
@@ -607,7 +614,14 @@ private:
                 }
 
                 for (auto& child : section.children) {
+                    // 检查子 section header
+                    rect child_header_rect(content_area.x, y, content_area.width, section_header_height_);
+                    if (child_header_rect.contains(mx, my)) {
+                        child.expanded = !child.expanded;
+                        return true;
+                    }
                     y += section_header_height_;
+
                     if (child.expanded) {
                         for (auto& item : child.items) {
                             if (y + item_height_ > content_area.y && y < content_area.get_bottom()) {

@@ -34,10 +34,11 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | network/platform 模块 result 化 | ✅ | `platform::detail` 返回 `platform_result<T>`，`socket_result`/`network_init_result` 内部包装新 result，保持向后兼容 |
 | AI/client 模块 result 化 | ✅ | `client_error`/`client_result<T>` 新增；`llm_cache` 持久化与 `llm_config_manager::load` 接入 result；`extended_call` 默认实现不再抛异常 |
 | communication 模块 result 化 | ✅ | `communication_error`/`comm_result<T>` 新增；核心 API（`Communication::write`、`ProcessPipe::start`、Python 环境设置、Whisper 模型下载、FFmpeg `get_media_info`）接入 result；状态查询函数保持 `bool` |
+| 全局 result 化迁移（5 模块） | ✅ | config / network/platform / ai_network / AI/client / communication 全部完成；ADL 中文错误描述；example_config / example_network / example_communication 集成测试通过 |
 
 ## 进行中
 
-- **全局 result 化迁移** — network/platform/AI/client/communication 已完成；ai_network 模块当前编译错误已修复（model_io/model_cmd 调用方同步更新），继续迁移剩余 API
+- 无
 
 ## 待完成
 

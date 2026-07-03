@@ -243,29 +243,27 @@ private:
         terminal::canvas cvs(term_width, term_height, bg_color_);
         cvs.clear();
 
-        using namespace terminal;
+        terminal::rect bounds{0, 0, term_width, term_height};
+        cvs.draw_border(bounds, terminal::border_style::rounded,
+                        terminal::colors::opencode::border, terminal::colors::opencode::bg);
 
-        rect bounds{0, 0, term_width, term_height};
-        cvs.draw_border(bounds, border_style::rounded,
-                        colors::opencode::border, colors::opencode::bg);
-
-        rect title_area{2, 0, term_width - 4, 1};
-        primitives::draw_aligned_text(
-            cvs, title_area, tr(title_),
-            horizontal_align::center, vertical_align::top,
-            colors::opencode::title, colors::opencode::bg,
-            cell_flags::bold);
+        terminal::rect title_area{2, 0, term_width - 4, 1};
+        terminal::primitives::draw_aligned_text(
+            cvs, title_area, terminal::tr(title_),
+            terminal::horizontal_align::center, terminal::vertical_align::top,
+            terminal::colors::opencode::title, terminal::colors::opencode::bg,
+            terminal::cell_flags::bold);
 
         if (!subtitle_.empty()) {
-            rect sub_area{2, 1, term_width - 4, 1};
-            primitives::draw_aligned_text(
-                cvs, sub_area, tr(subtitle_),
-                horizontal_align::center, vertical_align::top,
-                colors::opencode::dim, colors::opencode::bg);
+            terminal::rect sub_area{2, 1, term_width - 4, 1};
+            terminal::primitives::draw_aligned_text(
+                cvs, sub_area, terminal::tr(subtitle_),
+                terminal::horizontal_align::center, terminal::vertical_align::top,
+                terminal::colors::opencode::dim, terminal::colors::opencode::bg);
         }
 
         cvs.draw_horizontal_line(1, HEADER_LINES - 1, term_width - 2,
-                                 U'─', colors::opencode::dim);
+                                 U'─', terminal::colors::opencode::dim);
 
         int content_x = 3;
         int content_y = HEADER_LINES;
@@ -288,47 +286,47 @@ private:
             else
                 prefix = std::to_string(item_idx + 1) + ". ";
 
-            std::string display_text = prefix + tr(item.label);
-            display_text = text_utils::truncate_utf8(display_text, max_item_width);
+            std::string display_text = prefix + terminal::tr(item.label);
+            display_text = terminal::text_utils::truncate_utf8(display_text, max_item_width);
 
             if (item_idx == selected_index_) {
                 cvs.draw_text(content_x, y, display_text,
-                              colors::opencode::bg, colors::opencode::accent,
-                              cell_flags::bold);
+                              terminal::colors::opencode::bg, terminal::colors::opencode::accent,
+                              terminal::cell_flags::bold);
             } else if (!item.enabled) {
                 cvs.draw_text(content_x, y, display_text,
-                              colors::opencode::dim);
+                              terminal::colors::opencode::dim);
             } else {
                 cvs.draw_text(content_x, y, display_text,
-                              colors::opencode::fg);
+                              terminal::colors::opencode::fg);
             }
         }
 
         if (total > visible_lines) {
             float progress = (total > 0)
                 ? static_cast<float>(selected_index_) / (total - 1) : 0.0f;
-            rect bar_area{term_width - 3, HEADER_LINES, 1, visible_lines};
-            primitives::draw_progress_bar(cvs, bar_area, progress,
-                                          colors::opencode::accent,
-                                          colors::opencode::dim,
-                                          colors::opencode::fg,
+            terminal::rect bar_area{term_width - 3, HEADER_LINES, 1, visible_lines};
+            terminal::primitives::draw_progress_bar(cvs, bar_area, progress,
+                                          terminal::colors::opencode::accent,
+                                          terminal::colors::opencode::dim,
+                                          terminal::colors::opencode::fg,
                                           false);
         }
 
         cvs.draw_horizontal_line(1, term_height - 3, term_width - 2,
-                                 U'─', colors::opencode::dim);
+                                 U'─', terminal::colors::opencode::dim);
 
-        std::string footer_text = tr(footer_);
+        std::string footer_text = terminal::tr(footer_);
         if (selected_index_ >= 0 && selected_index_ < total) {
             const auto& desc = items_[selected_index_].description;
             if (!desc.empty())
-                footer_text = tr(desc);
+                footer_text = terminal::tr(desc);
         }
-        rect footer_area{2, term_height - 2, term_width - 4, 1};
-        primitives::draw_aligned_text(
+        terminal::rect footer_area{2, term_height - 2, term_width - 4, 1};
+        terminal::primitives::draw_aligned_text(
             cvs, footer_area, footer_text,
-            horizontal_align::center, vertical_align::top,
-            colors::opencode::dim);
+            terminal::horizontal_align::center, terminal::vertical_align::top,
+            terminal::colors::opencode::dim);
 
         cvs.render_at(0, 0);
         std::cout.flush();
@@ -336,9 +334,9 @@ private:
 
     menu_result fallback_run() {
         using namespace terminal;
-        std::cout << "\n===== " << tr(title_) << " =====\n";
+        std::cout << "\n===== " << terminal::tr(title_) << " =====\n";
         if (!subtitle_.empty())
-            std::cout << "  " << tr(subtitle_) << "\n";
+            std::cout << "  " << terminal::tr(subtitle_) << "\n";
         std::cout << "-------------------------------\n";
 
         for (size_t i = 0; i < items_.size(); ++i) {

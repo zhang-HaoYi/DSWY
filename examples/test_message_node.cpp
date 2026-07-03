@@ -161,7 +161,112 @@ void test_intra_process_multi_sub() {
 }
 
 // ============================================================
-// Test 3: intra_process 服务调用
+// Test 9: queue_transport pub/sub
+// ============================================================
+
+void test_queue_transport_pubsub() {
+    TEST("queue_transport pub/sub") {
+        auto transport = std::make_shared<queue_transport>();
+        transport->start();
+
+        std::atomic<int> received{0};
+        std::string last_data;
+
+        transport->subscribe("/queue/topic", [&](const std::string& data) {
+            received++;
+            last_data = data;
+        });
+
+        transport->publish("/queue/topic", "msg1");
+        transport->publish("/queue/topic", "msg2");
+
+        // 未 spin 前不消费
+        ASSERT_EQ(received.load(), 0);
+
+        // 每次 spin_once 只弹一条
+        transport->spin_once();
+        ASSERT_EQ(received.load(), 1);
+        ASSERT_EQ(last_data, std::string("msg1"));
+
+        transport->spin_once();
+        ASSERT_EQ(received.load(), 2);
+        ASSERT_EQ(last_data, std::string("msg2"));
+
+        transport->shutdown();
+        PASS();
+    } catch (const std::exception& e) {
+        FAIL(e.what());
+    }
+}
+
+void test_queue_transport_service() {
+    TEST("queue_transport 服务调用") {
+        auto transport = std::make_shared<queue_transport>();
+        transport->start();
+
+        transport->advertise_service("/calc", [](const std::string& req) -> std::string {
+            auto doc = json::parse(req);
+            int a = doc["a"];
+            int b = doc["b"];
+            json resp;
+            resp["result"] = a + b;
+            return resp.dump();
+        });
+
+        json req = {{"a", 10}, {"b", 20}};
+        std::string response = transport->call_service("", 0, "/calc", req.dump());
+
+        ASSERT_TRUE(!response.empty());
+        auto resp = json::parse(response);
+        ASSERT_EQ(resp["result"].get<int>(), 30);
+
+        // 不存在的服务
+        std::string bad = transport->call_service("", 0, "/nonexistent", "{}");
+        ASSERT_TRUE(bad.empty());
+
+        transport->shutdown();
+        PASS();
+    } catch (const std::exception& e) {
+        FAIL(e.what());
+    }
+}
+
+void test_queue_transport_overflow() {
+    TEST("queue_transport 溢出策略") {
+        queue_transport::config cfg;
+        cfg.queue_capacity = 3;
+        cfg.overflow = message::core::overflow_policy::drop_oldest;
+        auto transport = std::make_shared<queue_transport>(cfg);
+        transport->start();
+
+        std::string consumed;
+        transport->subscribe("/overflow", [&](const std::string& data) {
+            consumed += data;
+        });
+
+        transport->publish("/overflow", "a");
+        transport->publish("/overflow", "b");
+        transport->publish("/overflow", "c");
+        transport->publish("/overflow", "d"); // 丢弃 "a"
+
+        // 逐条消费
+        for (int i = 0; i < 3; ++i) transport->spin_once();
+        // 应只收到 bcd
+        ASSERT_EQ(consumed, std::string("bcd"));
+
+        // 队列已空
+        transport->spin_once();
+        ASSERT_EQ(consumed, std::string("bcd"));
+
+        transport->shutdown();
+        PASS();
+    } catch (const std::exception& e) {
+        FAIL(e.what());
+    }
+}
+
+// ============================================================
+// Test 10: 多 topic 并发
 // ============================================================
 
 void test_intra_process_service() {
@@ -680,6 +785,11 @@ int main(int argc, char* argv[]) {
     // http_transport 测试
     test_http_transport_pubsub();
     test_http_transport_service();
+
+    // queue_transport 测试
+    test_queue_transport_pubsub();
+    test_queue_transport_service();
+    test_queue_transport_overflow();
 
     // master 测试
     test_node_master();

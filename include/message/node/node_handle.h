@@ -23,6 +23,12 @@
 
 namespace message::node {
 
+/// 节点模式
+enum class node_mode {
+    sync,  ///< 同步模式（使用 intra_process_transport）
+    async  ///< 异步模式（使用 queue_transport）
+};
+
 #pragma warning(push)
 #pragma warning(disable: 4251)
 
@@ -57,6 +63,14 @@ public:
      * @param name 节点名
      */
     static std::shared_ptr<node_handle> create(const std::string& name);
+
+    /**
+     * @brief 创建节点（指定模式）
+     * @param name 节点名
+     * @param mode 节点模式
+     */
+    static std::shared_ptr<node_handle> create(const std::string& name,
+                                               node_mode mode);
 
     /**
      * @brief 创建跨进程节点（启动 HTTP 服务器）
@@ -143,7 +157,7 @@ public:
     /// 阻塞事件循环（仅跨进程模式有效）
     void spin();
 
-    /// 处理一轮事件（仅跨进程模式有效）
+    /// 处理一轮事件（async 模式下驱动队列消费）
     void spin_once();
 
     /// 关闭节点

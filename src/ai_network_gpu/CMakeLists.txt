@@ -1,4 +1,4 @@
-﻿# ai_network_gpu 模块构建配置
+# ai_network_gpu 模块构建配置
 # AI 神经网络 GPU 计算后端（分离实现）
 # 
 # 功能：
@@ -58,4 +58,5 @@ set_target_properties(mylib_ai_network_gpu PROPERTIES
 
 target_compile_definitions(mylib_ai_network_gpu
     PRIVATE MYLIB_EXPORTS
+    PUBLIC AI_GPU_ENABLED
 )

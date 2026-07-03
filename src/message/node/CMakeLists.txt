@@ -12,6 +12,7 @@ if(nlohmann_json_FOUND)
     add_library(mylib_message_node STATIC
         transport.cpp
         http_transport.cpp
+        queue_transport.cpp
         node_handle.cpp
         node_master.cpp
     )

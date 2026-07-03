@@ -100,6 +100,11 @@ public:
      */
     int get_actual_port() const;
 
+    /// 发送 HTTP POST 请求（带重试）
+    std::string http_post(const std::string& host, int port,
+                          const std::string& path, const std::string& body,
+                          int timeout_ms = 5000, int max_retries = 2);
+
 private:
     std::string host_;
     int port_;
@@ -117,11 +122,6 @@ private:
 
     /// 启动 HTTP 服务器，注册路由
     void setup_routes();
-
-    /// 发送 HTTP POST 请求（带重试）
-    std::string http_post(const std::string& host, int port,
-                          const std::string& path, const std::string& body,
-                          int timeout_ms, int max_retries = 2);
 };
 
 #pragma warning(pop)

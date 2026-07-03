@@ -836,23 +836,118 @@ unsigned int print_at(unsigned int row, MES::print_type type, std::string str, b
     return row;
 }
 
+/**
+ * @brief 从标准输入读取一行用户输入
+ *
+ * 性能优化：
+ *   - 直接使用 std::cout.write() 避免不必要的字符串流开销
+ *   - 使用 std::lock_guard 确保线程安全
+ *   - 使用 std::cout.flush() 确保提示符立即显示
+ *
+ * @param prompt 提示符字符串（为空时不显示提示符）
+ * @return 用户输入的字符串
+ */
 std::string input(std::string prompt) {
-    if (prompt != "") {
-        std::ostringstream oss;
-        try {
-            MES::make_print_string(MES::_inf, prompt, oss);
-        }
-        catch (const std::exception& e) {
-            print(MES::_err, "MES::print() 异常：" + std::string(e.what()), true);
-            return "";
-        }
-
-        if (!oss.str().empty()) {
-            std::cout << oss.str() << ">";
-        }
+    if (!prompt.empty()) {
+        std::lock_guard<std::mutex> lock(MES::get_console().get_mutex());
+        std::cout.write(prompt.data(), prompt.size());
+        std::cout << '>';
+        std::cout.flush();
     }
     std::string input_str;
-
     std::getline(std::cin, input_str);
     return input_str;
 }
+
+// ==================== input_scanf 实现 ====================
+
+namespace detail {
+
+    // 类型字符串到类型的映射
+    inline bool parse_type_placeholder(const std::string& type_str, std::istringstream& iss, void* arg, char type_char) {
+        if (type_str == "int" || type_str == "d") {
+            int* p = static_cast<int*>(arg);
+            iss >> *p;
+            return iss.good() || iss.eof();
+        } else if (type_str == "float" || type_str == "f") {
+            float* p = static_cast<float*>(arg);
+            iss >> *p;
+            return iss.good() || iss.eof();
+        } else if (type_str == "double" || type_str == "lf") {
+            double* p = static_cast<double*>(arg);
+            iss >> *p;
+            return iss.good() || iss.eof();
+        } else if (type_str == "string" || type_str == "s") {
+            std::string* p = static_cast<std::string*>(arg);
+            iss >> *p;
+            return iss.good() || iss.eof();
+        } else if (type_str == "char" || type_str == "c") {
+            char* p = static_cast<char*>(arg);
+            iss >> *p;
+            return iss.good() || iss.eof();
+        } else if (type_str == "bool") {
+            bool* p = static_cast<bool*>(arg);
+            int val;
+            iss >> val;
+            *p = (val != 0);
+            return iss.good() || iss.eof();
+        } else if (type_str == "hex" || type_str == "x") {
+            int* p = static_cast<int*>(arg);
+            iss >> std::hex >> *p >> std::dec;
+            return iss.good() || iss.eof();
+        } else if (type_str == "oct" || type_str == "o") {
+            int* p = static_cast<int*>(arg);
+            iss >> std::oct >> *p >> std::dec;
+            return iss.good() || iss.eof();
+        } else {
+            return false;
+        }
+    }
+
+    // 递归处理参数包的辅助函数
+    template<typename T>
+    void process_scanf_args(std::istringstream& iss, const std::vector<std::string>& type_placeholders, size_t& index, T& arg) {
+        if (index < type_placeholders.size()) {
+            const std::string& type_str = type_placeholders[index];
+            void* arg_ptr = static_cast<void*>(&arg);
+
+            // 根据类型字符串解析
+            if (type_str == "int" || type_str == "d") {
+                int* p = static_cast<int*>(arg_ptr);
+                iss >> *p;
+            } else if (type_str == "float" || type_str == "f") {
+                float* p = static_cast<float*>(arg_ptr);
+                iss >> *p;
+            } else if (type_str == "double" || type_str == "lf") {
+                double* p = static_cast<double*>(arg_ptr);
+                iss >> *p;
+            } else if (type_str == "string" || type_str == "s") {
+                std::string* p = static_cast<std::string*>(arg_ptr);
+                iss >> *p;
+            } else if (type_str == "char" || type_str == "c") {
+                char* p = static_cast<char*>(arg_ptr);
+                iss >> *p;
+            } else if (type_str == "bool") {
+                bool* p = static_cast<bool*>(arg_ptr);
+                int val;
+                iss >> val;
+                *p = (val != 0);
+            } else if (type_str == "hex" || type_str == "x") {
+                int* p = static_cast<int*>(arg_ptr);
+                iss >> std::hex >> *p >> std::dec;
+            } else if (type_str == "oct" || type_str == "o") {
+                int* p = static_cast<int*>(arg_ptr);
+                iss >> std::oct >> *p >> std::dec;
+            }
+            ++index;
+        }
+    }
+
+    // 递归处理多个参数
+    template<typename First, typename... Rest>
+    void process_scanf_args(std::istringstream& iss, const std::vector<std::string>& type_placeholders, size_t& index, First& first, Rest&... rest) {
+        process_scanf_args(iss, type_placeholders, index, first);
+        process_scanf_args(iss, type_placeholders, index, rest...);
+    }
+
+} // namespace detail

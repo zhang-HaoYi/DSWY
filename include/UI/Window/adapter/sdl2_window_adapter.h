@@ -44,7 +44,11 @@ namespace ui {
                 return false;
             }
 
-            m_sdl_renderer = SDL_GetRenderer(sdl_window);
+            // 复用 sdl2::window 已创建的渲染器，避免创建第二个
+            m_sdl_renderer = m_window->get_renderer();
+            if (!m_sdl_renderer) {
+                m_sdl_renderer = SDL_GetRenderer(sdl_window);
+            }
             if (!m_sdl_renderer) {
                 m_sdl_renderer = SDL_CreateRenderer(sdl_window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
                 if (!m_sdl_renderer) {

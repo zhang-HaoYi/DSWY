@@ -7,12 +7,11 @@
 // 支持下拉方向自动适配（下方空间不足时向上展开）
 
 #include "../base.h"
-#include "layout.h"
-#include "popup.h"
-#include "../../utils/color.h"
-#include "../../core/font_manager.h"
-#include "../../core/style.h"
+#include "../../core/ui_types.h"
+#include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
+#include "../../core/style.h"
+#include "../../theme.h"
 #include <functional>
 #include <string>
 #include <vector>

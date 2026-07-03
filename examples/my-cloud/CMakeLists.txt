@@ -92,3 +92,21 @@ elseif(TARGET mylib_ui_rhi)
     )
     target_compile_definitions(test_integration PRIVATE MYLIB_UI_RHI_ENABLED)
 endif()
+
+# UI 初始化测试（逐步定位崩溃）
+add_executable(test_ui_init tests/test_ui_init.cpp)
+target_link_libraries(test_ui_init PRIVATE
+    mylib_ui_core
+    mylib_message
+)
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_link_libraries(test_ui_init PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+    )
+    target_compile_definitions(test_ui_init PRIVATE MYLIB_UI_SDL2_ENABLED)
+elseif(TARGET mylib_ui_rhi)
+    target_link_libraries(test_ui_init PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+    )
+    target_compile_definitions(test_ui_init PRIVATE MYLIB_UI_RHI_ENABLED)
+endif()

@@ -218,13 +218,76 @@ bool generate_visualization(const std::string& model_name = "Model",
 
 ---
 
-## 八、待完成项
+## 八、GPU 反向传播完整实现（已完成 🟢）
+
+**日期**: 2026-06-30
+
+### 实施范围
+
+补齐所有缺失层的 GPU 反向传播着色器和 dispatch 调用，修复编译问题，新增 CPU vs GPU 前向/反向全覆盖基准测试。
+
+### 已完成内容
+
+| 类别 | 内容 | 文件 |
+|------|------|------|
+| 编译修复 | tcp_server.cpp BOM 修复、gpu_dispatch.h 命名空间修复 | `src/network/tcp_server.cpp`, `gpu_dispatch.h` |
+| backward 着色器 | conv2d_backward (3模式)、maxpool_backward、avgpool_backward、batchnorm_backward、layernorm_backward、concat_backward、dfl_decode_backward | `compute_shaders.h`, `concat_shaders.h`, `dfl_decode_shaders.h` |
+| activation 扩展 | SiLU/Swish/Mish/ELU/Softplus backward 导数 | `compute_shaders.h` |
+| dispatch 调用 | conv2d/maxpool/avgpool/batchnorm/activation backward dispatch | `gpu_dispatch.h` |
+| manager 操作 | run_conv2d_backward/run_maxpool_backward/run_activation_backward (含 CPU 回退) | `compatible_gpu_backend.h` |
+| 基准测试 | `bench --mode gpu-backward` CPU vs GPU 对比 | `bench_mode.h` |
+| 正确性测试 | test_gpu_backward (3项测试) | `test_gpu_backward.cpp` |
+| 链接修复 | ai_cli/test_gpu_backward 链接 mylib_rhi_opengl | `CMakeLists.txt` |
+| GPU 宏修复 | AI_GPU_ENABLED 编译标志定义 | `ai_network_gpu/CMakeLists.txt` |
+
+### 着色器清单
+
+| 着色器 | GLSL | 功能 |
+|--------|------|------|
+| conv2d_backward | ✅ | 卷积反向传播 (grad_input/grad_weights/grad_bias) |
+| maxpool_backward | ✅ | 最大池化反向传播 (索引回传) |
+| avgpool_backward | ✅ | 平均池化反向传播 (等分梯度) |
+| batchnorm_backward | ✅ | 批归一化反向传播 (γ/β梯度) |
+| layernorm_backward | ✅ | 层归一化反向传播 |
+| concat_backward | ✅ | 张量拼接反向传播 (通道维度切分) |
+| dfl_decode_backward | ✅ | DFL解码反向传播 (softmax梯度) |
+| activation_backward | ✅ | 扩展支持 SiLU/Swish/Mish/ELU/Softplus |
+
+### 已知问题
+
+- ~~RHI 层描述符集未创建，导致 GPU dispatch 失败回退到 CPU~~ ✅ 已修复（2026-06-30）
+
+---
+
+## 九、RHI 描述符集修复（已完成 🟢）
+
+**日期**: 2026-06-30
+
+### 根因分析
+
+`gpu_dispatch.h` 中的 `execute_compute_shader()` 接收了 `bindings` 参数但从未使用。调用流程：
+1. `set_shader(config)` — 编译着色器，创建 pipeline/layout
+2. ~~`create_and_bind_descriptor_set(bindings)`~~ — **缺失此步骤**
+3. `bind_buffer()` — 写入描述符集（此时 `descriptor_set_` 为 null，静默失败）
+4. `dispatch()` — 调度计算着色器（无资源绑定，GPU 无法执行）
+
+对比正确实现 `gpu_backend.cpp`：每处 dispatch 调用都包含 `create_and_bind_descriptor_set()` 步骤。
+
+### 修复内容
+
+在 `gpu_dispatch.h:execute_compute_shader()` 中 `set_shader()` 之后、`bind_buffer()` 循环之前插入 `dispatcher_->create_and_bind_descriptor_set(bindings)` 调用。
+
+### 影响范围
+
+修复后，兼容层所有 GPU 操作（conv2d/maxpool/avgpool/activation/concat/dfl 等前向和反向传播）均能正确绑定缓冲区到着色器，不再回退 CPU。
+
+---
+
+## 十、待完成项
 
 ### P1 待完成
 1. **GGUF GPU 反量化着色器** — Q4_0/Q4_1/Q8_0
 2. **GGUF Tokenizer** — 分词器实现
-3. **GPU 反向传播完整测试** — 当前部分层未覆盖
-4. **性能基准测试** — CPU vs GPU 对比
 
 ### P2 待完成
 1. **GGUF Transformer 推理运行时** — 完整推理管线

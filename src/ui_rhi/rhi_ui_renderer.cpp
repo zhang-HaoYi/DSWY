@@ -1,4 +1,5 @@
 #include "../../include/UI/Window/backend/rhi/rhi_ui_renderer.h"
+#include "../../include/UI/Window/backend/rhi/rhi_ui_font_impl.h"
 #include "../../include/rhi/device.h"
 #include "../../include/rhi/resources.h"
 #include "../../include/rhi/opengl/gl_pipeline.h"
@@ -77,6 +78,9 @@ namespace ui {
         glDisable(GL_DEPTH_TEST);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+        // 初始化 SDF 着色器（可选，失败不影响基础渲染）
+        create_sdf_shader();
 
         return true;
     }
@@ -299,6 +303,18 @@ void main() {
         m_rhi_res.vertex_shader.reset();
         m_rhi_res.valid = false;
         m_rhi_device = nullptr;
+
+        // 清理 SDF 着色器
+        if (m_sdf_shader_program != 0) {
+            glDeleteProgram(m_sdf_shader_program);
+            m_sdf_shader_program = 0;
+            m_sdf_shader_valid = false;
+        }
+        if (m_sdf_text_shader != 0) {
+            glDeleteProgram(m_sdf_text_shader);
+            m_sdf_text_shader = 0;
+            m_sdf_text_shader_valid = false;
+        }
     }
 
     void rhi_ui_renderer::resize(int width, int height) {
@@ -404,8 +420,107 @@ void main() {
 
     void rhi_ui_renderer::draw_text(const std::string& text, const point& p, ui_font* font, const color& c) {
         if (text.empty()) return;
-        
+
         if (font) {
+            // 检查是否为 SDF 字体（通过 rhi_ui_font_impl 的 SDF 模式判断）
+            auto* font_impl = dynamic_cast<class rhi_ui_font_impl*>(font);
+            bool use_sdf = (font_impl && font_impl->get_sdf_mode() && m_sdf_text_shader_valid);
+
+            if (use_sdf) {
+                // SDF 文本渲染路径
+                // 刷新当前批次
+                if (!m_vertices.empty()) {
+                    flush_batch();
+                }
+
+                glUseProgram(m_sdf_text_shader);
+                glUniformMatrix4fv(static_cast<GLint>(m_sdf_text_projection_loc), 1, GL_FALSE, m_projection);
+                glUniform1i(static_cast<GLint>(m_sdf_text_texture_loc), 0);
+                // SDF 缩放因子：控制文本粗细/清晰度
+                float sdf_scale = 0.15f;
+                glUniform1f(static_cast<GLint>(m_sdf_text_scale_loc), sdf_scale);
+
+                int x = p.x;
+                int y = p.y;
+
+                size_t index = 0;
+                while (index < text.length()) {
+                    char32_t codepoint = utf8_decode_next(text, index);
+                    if (codepoint == 0) break;
+
+                    ui_glyph glyph;
+                    if (font->get_glyph(codepoint, glyph)) {
+                        if (glyph.texture && glyph.use_atlas_uv) {
+                            rect glyph_rect = {x + glyph.x_offset, y + glyph.y_offset, glyph.width, glyph.height};
+
+                            // 绑定图集纹理
+                            void* native_handle = get_texture_native_handle(glyph.texture.get());
+                            if (native_handle) {
+                                GLuint tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(native_handle));
+                                glActiveTexture(GL_TEXTURE0);
+                                glBindTexture(GL_TEXTURE_2D, tex_id);
+                            }
+
+                            // 设置颜色 uniform
+                            glUniform4f(static_cast<GLint>(m_sdf_text_color_loc),
+                                        c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f);
+
+                            // 计算 src rect
+                            rect src_rect;
+                            src_rect.x = static_cast<int>(glyph.uv_u0 * glyph.texture->get_width());
+                            src_rect.y = static_cast<int>(glyph.uv_v0 * glyph.texture->get_height());
+                            src_rect.width = static_cast<int>((glyph.uv_u1 - glyph.uv_u0) * glyph.texture->get_width());
+                            src_rect.height = static_cast<int>((glyph.uv_v1 - glyph.uv_v0) * glyph.texture->get_height());
+
+                            // 构建四边形顶点（纹理坐标使用 src_rect 区域）
+                            float tex_w = static_cast<float>(glyph.texture->get_width());
+                            float tex_h = static_cast<float>(glyph.texture->get_height());
+                            float u0 = static_cast<float>(src_rect.x) / tex_w;
+                            float v0 = static_cast<float>(src_rect.y) / tex_h;
+                            float u1 = static_cast<float>(src_rect.x + src_rect.width) / tex_w;
+                            float v1 = static_cast<float>(src_rect.y + src_rect.height) / tex_h;
+
+                            struct sdf_text_vert { float x, y, u, v; uint8_t r, g, b, a; };
+                            sdf_text_vert verts[4] = {
+                                {static_cast<float>(glyph_rect.x), static_cast<float>(glyph_rect.y), u0, v0, 255, 255, 255, 255},
+                                {static_cast<float>(glyph_rect.x + glyph_rect.width), static_cast<float>(glyph_rect.y), u1, v0, 255, 255, 255, 255},
+                                {static_cast<float>(glyph_rect.x + glyph_rect.width), static_cast<float>(glyph_rect.y + glyph_rect.height), u1, v1, 255, 255, 255, 255},
+                                {static_cast<float>(glyph_rect.x), static_cast<float>(glyph_rect.y + glyph_rect.height), u0, v1, 255, 255, 255, 255}
+                            };
+                            uint32_t indices[6] = {0, 1, 2, 0, 2, 3};
+
+                            glBindVertexArray(m_gl_state->vao);
+                            glBindBuffer(GL_ARRAY_BUFFER, m_gl_state->vbo);
+                            glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+                            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_gl_state->ibo);
+                            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STREAM_DRAW);
+
+                            glEnableVertexAttribArray(0);
+                            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(sdf_text_vert),
+                                                 reinterpret_cast<void*>(offsetof(sdf_text_vert, x)));
+                            glEnableVertexAttribArray(1);
+                            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(sdf_text_vert),
+                                                 reinterpret_cast<void*>(offsetof(sdf_text_vert, u)));
+                            glEnableVertexAttribArray(2);
+                            glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(sdf_text_vert),
+                                                 reinterpret_cast<void*>(offsetof(sdf_text_vert, r)));
+
+                            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
+                            glBindVertexArray(0);
+
+                            m_draw_call_count++;
+                            m_vertex_count += 4;
+                        }
+                        x += static_cast<int>(glyph.advance_x);
+                    }
+                }
+
+                // 恢复标准着色器
+                glUseProgram(m_gl_state->shader_program);
+                return;
+            }
+
+            // 标准文本渲染路径
             int x = p.x;
             int y = p.y;
 
@@ -414,12 +529,12 @@ void main() {
             while (index < text.length()) {
                 char32_t codepoint = utf8_decode_next(text, index);
                 if (codepoint == 0) break;
-                
+
                 ui_glyph glyph;
                 if (font->get_glyph(codepoint, glyph)) {
                     if (glyph.texture) {
                         rect glyph_rect = {x + glyph.x_offset, y + glyph.y_offset, glyph.width, glyph.height};
-                        
+
                         if (glyph.use_atlas_uv) {
                             // 使用图集UV坐标绘制子区域
                             // 计算src rect（像素坐标）
@@ -623,6 +738,13 @@ void main() {
             return;
         }
 
+        // SDF 路径可用时使用 SDF 着色器（单 drawcall）
+        if (m_sdf_shader_valid) {
+            draw_sdf_rounded_rect(r, radius, fill, border, border_width);
+            return;
+        }
+
+        // 降级：几何方案（5 矩形 + 4 角弧三角扇）
         // 确保 white texture 模式（回退到 0，同 add_rect_quad 逻辑）
         if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
             flush_batch();
@@ -643,6 +765,86 @@ void main() {
         } else if (fill.a > 0) {
             add_rounded_rect_vertices(r, radius, fill);
         }
+    }
+
+    void rhi_ui_renderer::draw_sdf_rounded_rect(const rect& r, int radius, const color& fill,
+        const color& border, int border_width) {
+        if (!m_sdf_shader_valid || r.width <= 0 || r.height <= 0) {
+            // SDF 不可用，降级为几何方案
+            draw_rounded_rect(r, radius, fill, border, border_width);
+            return;
+        }
+
+        // 限制半径
+        int max_r = (std::min)(r.width, r.height) / 2;
+        if (radius > max_r) radius = (std::max)(0, max_r);
+        if (radius <= 0) {
+            draw_rect(r, fill, border, border_width);
+            return;
+        }
+
+        // 刷新当前批次（切换着色器需要）
+        if (!m_vertices.empty()) {
+            flush_batch();
+        }
+
+        // 使用 SDF 着色器绘制单个四边形
+        glUseProgram(m_sdf_shader_program);
+        glUniformMatrix4fv(static_cast<GLint>(m_sdf_projection_loc), 1, GL_FALSE, m_projection);
+        glUniform4f(static_cast<GLint>(m_sdf_rect_loc),
+                    static_cast<float>(r.x), static_cast<float>(r.y),
+                    static_cast<float>(r.width), static_cast<float>(r.height));
+        glUniform1f(static_cast<GLint>(m_sdf_radius_loc), static_cast<float>(radius));
+        glUniform4f(static_cast<GLint>(m_sdf_color_loc),
+                    fill.r / 255.0f, fill.g / 255.0f, fill.b / 255.0f, fill.a / 255.0f);
+        glUniform1f(static_cast<GLint>(m_sdf_border_width_loc), static_cast<float>(border_width));
+        glUniform4f(static_cast<GLint>(m_sdf_border_color_loc),
+                    border.r / 255.0f, border.g / 255.0f, border.b / 255.0f, border.a / 255.0f);
+
+        // 绑定白色纹理（SDF 不需要纹理采样）
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, m_gl_state->white_texture);
+
+        // 使用现有的 VAO/VBO 绘制一个四边形
+        // 构建临时顶点数据
+        struct sdf_vertex { float x, y, u, v; uint8_t r, g, b, a; };
+        sdf_vertex verts[4] = {
+            {static_cast<float>(r.x),          static_cast<float>(r.y),          0.0f, 0.0f, 255, 255, 255, 255},
+            {static_cast<float>(r.x + r.width), static_cast<float>(r.y),          1.0f, 0.0f, 255, 255, 255, 255},
+            {static_cast<float>(r.x + r.width), static_cast<float>(r.y + r.height), 1.0f, 1.0f, 255, 255, 255, 255},
+            {static_cast<float>(r.x),          static_cast<float>(r.y + r.height), 0.0f, 1.0f, 255, 255, 255, 255}
+        };
+        uint32_t indices[6] = {0, 1, 2, 0, 2, 3};
+
+        glBindVertexArray(m_gl_state->vao);
+
+        glBindBuffer(GL_ARRAY_BUFFER, m_gl_state->vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_gl_state->ibo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STREAM_DRAW);
+
+        // 重新设置顶点属性（SDF 顶点格式：pos + texcoord + color）
+        // 注意：SDF 顶点与标准顶点格式相同（rhi_ui_vertex），复用布局
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(sdf_vertex),
+                             reinterpret_cast<void*>(offsetof(sdf_vertex, x)));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(sdf_vertex),
+                             reinterpret_cast<void*>(offsetof(sdf_vertex, u)));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(sdf_vertex),
+                             reinterpret_cast<void*>(offsetof(sdf_vertex, r)));
+
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
+
+        glBindVertexArray(0);
+
+        m_draw_call_count++;
+        m_vertex_count += 4;
+
+        // 恢复标准着色器
+        glUseProgram(m_gl_state->shader_program);
     }
 
     void rhi_ui_renderer::draw_shadow(const rect& r, int elevation,
@@ -859,6 +1061,189 @@ void main() {
         m_texture_location = static_cast<uint32_t>(glGetUniformLocation(m_gl_state->shader_program, "u_texture"));
 
         print(MES::_inf, "<RHI_UI_Renderer> 着色器初始化成功");
+        return true;
+    }
+
+    bool rhi_ui_renderer::create_sdf_shader() {
+        const char* sdf_vertex = R"(
+#version 460 core
+layout(location = 0) in vec2 a_position;
+layout(location = 1) in vec2 a_tex_coord;
+layout(location = 2) in vec4 a_color;
+
+uniform mat4 u_projection;
+
+out vec2 v_tex_coord;
+out vec4 v_color;
+
+void main() {
+    gl_Position = u_projection * vec4(a_position, 0.0, 1.0);
+    v_tex_coord = a_tex_coord;
+    v_color = a_color;
+}
+)";
+
+        const char* sdf_fragment = R"(
+#version 460 core
+in vec2 v_tex_coord;
+in vec4 v_color;
+
+uniform vec4 u_rect;        // x, y, width, height
+uniform float u_radius;     // 圆角半径
+uniform vec4 u_color;       // 填充颜色
+uniform float u_border_width;
+uniform vec4 u_border_color;
+
+out vec4 frag_color;
+
+// 有符号距离场：圆角矩形
+float sdRoundedBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+void main() {
+    // 将纹理坐标映射到 [-1, 1] 范围（相对于矩形中心）
+    vec2 p = v_tex_coord * 2.0 - 1.0;
+    vec2 half_size = u_rect.zw * 0.5;
+
+    // 计算到圆角矩形边缘的距离
+    float dist = sdRoundedBox(p * half_size, half_size, u_radius);
+
+    if (u_border_width > 0.0) {
+        // 带边框模式：外部 = 边框色，内部 = 填充色
+        float inner_dist = dist + u_border_width;
+        float border_factor = smoothstep(-1.0, 0.0, dist);
+        float fill_factor = smoothstep(-1.0, 0.0, inner_dist);
+
+        vec4 final_color = mix(u_border_color, u_color, fill_factor);
+        final_color.a *= border_factor;
+        frag_color = final_color * v_color;
+    } else {
+        // 无边框模式：简单抗锯齿
+        float alpha = 1.0 - smoothstep(-1.0, 0.0, dist);
+        frag_color = vec4(u_color.rgb, u_color.a * alpha) * v_color;
+    }
+}
+)";
+
+        // 编译顶点着色器
+        GLuint vert = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(vert, 1, &sdf_vertex, nullptr);
+        glCompileShader(vert);
+
+        GLint success;
+        glGetShaderiv(vert, GL_COMPILE_STATUS, &success);
+        if (!success) {
+            char log[512];
+            glGetShaderInfoLog(vert, 512, nullptr, log);
+            print(MES::_err, std::string("<RHI_UI_Renderer> SDF 顶点着色器编译失败: ") + log);
+            glDeleteShader(vert);
+            return false;
+        }
+
+        // 编译片段着色器
+        GLuint frag = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(frag, 1, &sdf_fragment, nullptr);
+        glCompileShader(frag);
+
+        glGetShaderiv(frag, GL_COMPILE_STATUS, &success);
+        if (!success) {
+            char log[512];
+            glGetShaderInfoLog(frag, 512, nullptr, log);
+            print(MES::_err, std::string("<RHI_UI_Renderer> SDF 片段着色器编译失败: ") + log);
+            glDeleteShader(vert);
+            glDeleteShader(frag);
+            return false;
+        }
+
+        // 链接程序
+        m_sdf_shader_program = glCreateProgram();
+        glAttachShader(m_sdf_shader_program, vert);
+        glAttachShader(m_sdf_shader_program, frag);
+        glLinkProgram(m_sdf_shader_program);
+
+        glGetProgramiv(m_sdf_shader_program, GL_LINK_STATUS, &success);
+        if (!success) {
+            char log[512];
+            glGetProgramInfoLog(m_sdf_shader_program, 512, nullptr, log);
+            print(MES::_err, std::string("<RHI_UI_Renderer> SDF 着色器链接失败: ") + log);
+            glDeleteShader(vert);
+            glDeleteShader(frag);
+            glDeleteProgram(m_sdf_shader_program);
+            m_sdf_shader_program = 0;
+            return false;
+        }
+
+        glDeleteShader(vert);
+        glDeleteShader(frag);
+
+        // 缓存 uniform 位置
+        m_sdf_projection_loc = static_cast<uint32_t>(glGetUniformLocation(m_sdf_shader_program, "u_projection"));
+        m_sdf_rect_loc = static_cast<uint32_t>(glGetUniformLocation(m_sdf_shader_program, "u_rect"));
+        m_sdf_radius_loc = static_cast<uint32_t>(glGetUniformLocation(m_sdf_shader_program, "u_radius"));
+        m_sdf_color_loc = static_cast<uint32_t>(glGetUniformLocation(m_sdf_shader_program, "u_color"));
+        m_sdf_border_width_loc = static_cast<uint32_t>(glGetUniformLocation(m_sdf_shader_program, "u_border_width"));
+        m_sdf_border_color_loc = static_cast<uint32_t>(glGetUniformLocation(m_sdf_shader_program, "u_border_color"));
+
+        m_sdf_shader_valid = true;
+        print(MES::_inf, "<RHI_UI_Renderer> SDF 着色器初始化成功");
+
+        // ===== SDF 文本着色器 =====
+        const char* sdf_text_frag = R"(
+#version 460 core
+in vec2 v_tex_coord;
+in vec4 v_color;
+
+uniform sampler2D u_texture;
+uniform float u_sdf_scale;  // SDF 缩放因子（控制清晰度/粗细）
+
+out vec4 frag_color;
+
+void main() {
+    float dist = texture(u_texture, v_tex_coord).a;
+    // SDF 渲染：0.5 为边缘，通过 scale 控制粗细
+    float alpha = smoothstep(0.5 - u_sdf_scale, 0.5 + u_sdf_scale, dist);
+    frag_color = vec4(v_color.rgb, v_color.a * alpha);
+}
+)";
+
+        GLuint text_frag = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(text_frag, 1, &sdf_text_frag, nullptr);
+        glCompileShader(text_frag);
+
+        glGetShaderiv(text_frag, GL_COMPILE_STATUS, &success);
+        if (!success) {
+            char log[512];
+            glGetShaderInfoLog(text_frag, 512, nullptr, log);
+            print(MES::_err, std::string("<RHI_UI_Renderer> SDF 文本片段着色器编译失败: ") + log);
+            glDeleteShader(text_frag);
+            // SDF 文本着色器失败不影响其他功能
+        } else {
+            // 复用 SDF 圆角矩形的顶点着色器
+            GLuint text_prog = glCreateProgram();
+            glAttachShader(text_prog, vert);  // 复用顶点着色器
+            glAttachShader(text_prog, text_frag);
+            glLinkProgram(text_prog);
+
+            glGetProgramiv(text_prog, GL_LINK_STATUS, &success);
+            if (success) {
+                m_sdf_text_shader = text_prog;
+                m_sdf_text_projection_loc = static_cast<uint32_t>(glGetUniformLocation(text_prog, "u_projection"));
+                m_sdf_text_texture_loc = static_cast<uint32_t>(glGetUniformLocation(text_prog, "u_texture"));
+                m_sdf_text_color_loc = static_cast<uint32_t>(glGetUniformLocation(text_prog, "u_color"));
+                m_sdf_text_scale_loc = static_cast<uint32_t>(glGetUniformLocation(text_prog, "u_sdf_scale"));
+                m_sdf_text_shader_valid = true;
+                print(MES::_inf, "<RHI_UI_Renderer> SDF 文本着色器初始化成功");
+            } else {
+                char log[512];
+                glGetProgramInfoLog(text_prog, 512, nullptr, log);
+                print(MES::_err, std::string("<RHI_UI_Renderer> SDF 文本着色器链接失败: ") + log);
+                glDeleteProgram(text_prog);
+            }
+            glDeleteShader(text_frag);
+        }
+
         return true;
     }
 

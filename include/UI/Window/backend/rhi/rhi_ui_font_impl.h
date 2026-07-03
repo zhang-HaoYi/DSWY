@@ -18,6 +18,9 @@
     #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
     #endif
+    #ifndef NOMINMAX
+    #define NOMINMAX
+    #endif
     #include <Windows.h>
     #include <ShlObj.h>
 #else
@@ -339,6 +342,19 @@ namespace ui {
         glyph_atlas* get_atlas() const { return m_atlas.get(); }
         atlas_texture* get_atlas_texture() const { return m_atlas_texture.get(); }
 
+        // 设置备用字体链（按优先级排列，当前字体 miss 时依次尝试）
+        void set_fallback_fonts(std::vector<rhi_ui_font_impl*> fallbacks) {
+            m_fallback_fonts = std::move(fallbacks);
+        }
+
+        const std::vector<rhi_ui_font_impl*>& get_fallback_fonts() const {
+            return m_fallback_fonts;
+        }
+
+        // 启用/禁用 SDF 模式（字形纹理使用有符号距离场，支持无损缩放）
+        void set_sdf_mode(bool enabled) { m_sdf_mode = enabled; }
+        bool get_sdf_mode() const { return m_sdf_mode; }
+
     private:
         std::string m_font_path;
         int m_font_size;
@@ -353,6 +369,12 @@ namespace ui {
         std::unique_ptr<glyph_atlas> m_atlas;
         std::shared_ptr<atlas_texture> m_atlas_texture;
 
+        // 备用字体链
+        std::vector<rhi_ui_font_impl*> m_fallback_fonts;
+
+        // SDF 模式
+        bool m_sdf_mode = false;
+
         void cleanup();
         bool load_default_font();
         void find_all_system_fonts(std::vector<std::string>& out_fonts);
@@ -360,6 +382,11 @@ namespace ui {
         void fill_glyph_from_data(const glyph_data& gd, ui_glyph& glyph);
         void preload_common_glyphs();
         bool rasterize_glyph(char32_t codepoint, glyph_data& gd);
+
+        // 从灰度位图生成 SDF（有符号距离场）
+        // spread: 距离场传播范围（像素），越大缩放余量越大
+        static std::vector<uint8_t> generate_sdf(
+            const uint8_t* alpha_bitmap, int width, int height, int spread = 8);
     };
 
 }

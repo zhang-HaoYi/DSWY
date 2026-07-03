@@ -179,6 +179,11 @@ namespace sdl2 {
 			return m_window;
 		}
 
+		// 获取SDL2渲染器句柄
+		SDL_Renderer* get_renderer() const {
+			return m_renderer;
+		}
+
 		// 获取OpenGL上下文
 		SDL_GLContext get_gl_context() const {
 			return m_gl_context;

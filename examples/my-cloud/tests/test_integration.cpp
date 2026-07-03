@@ -26,12 +26,12 @@ void test_full_integration() {
     std::this_thread::sleep_for(std::chrono::seconds(1));
 
     LOG_INFO("3. 初始化客户端...");
-    mycloud::ApiClient client;
-    assert(client.initialize("http://localhost:8081"));
+    auto client = std::make_shared<mycloud::ApiClient>();
+    assert(client->initialize("http://localhost:8081"));
 
     mycloud::MainWindow window;
     assert(window.initialize("my-cloud 客户端 - 集成测试"));
-    window.set_api_client(std::make_shared<mycloud::ApiClient>(client));
+    window.set_api_client(client);
 
     LOG_INFO("4. 测试基本操作...");
 
@@ -50,7 +50,7 @@ void test_full_integration() {
 
     LOG_INFO("5. 集成测试结果:");
     LOG_INFO("  - 服务器运行中: {}", server.is_running() ? "是" : "否");
-    LOG_INFO("  - 客户端连接: {}", client.is_connected() ? "是" : "否");
+    LOG_INFO("  - 客户端连接: {}", client->is_connected() ? "是" : "否");
     LOG_INFO("  - 文件数量: {}", storage.get_file_count());
     LOG_INFO("  - 总大小: {} 字节", storage.get_total_size());
 

@@ -5,6 +5,7 @@
 
 #include "message/node/node_handle.h"
 #include "message/node/intra_process_transport.h"
+#include "message/node/queue_transport.h"
 
 #ifdef MYLIB_NODE_ENABLED
 #include "message/node/http_transport.h"
@@ -24,6 +25,7 @@ struct node_handle::impl {
     int port = 0;
     bool remote = false;
     std::shared_ptr<transport> transport;
+    std::shared_ptr<queue_transport> queue_transport_ptr;
     std::string master_host;
     int master_port = -1;
 #ifdef MYLIB_NODE_ENABLED
@@ -94,6 +96,21 @@ std::shared_ptr<node_handle> node_handle::create(
 #endif
 }
 
+std::shared_ptr<node_handle> node_handle::create(const std::string& name,
+                                                  node_mode mode) {
+    auto p = std::make_unique<impl>(name);
+
+    if (mode == node_mode::async) {
+        auto qt = std::make_shared<queue_transport>();
+        qt->start();
+        p->transport = qt;
+        p->queue_transport_ptr = qt;
+    }
+    // sync 模式使用 impl 构造函数中默认创建的 intra_process_transport
+
+    return std::shared_ptr<node_handle>(new node_handle(std::move(p)));
+}
+
 // ============================================================
 // Master
 // ============================================================
@@ -104,16 +121,14 @@ void node_handle::connect_master(const std::string& host, int port) {
 
 #ifdef MYLIB_NODE_ENABLED
     if (impl_->remote && impl_->transport) {
-        // 向 Master 注册本节点
         auto* http = dynamic_cast<http_transport*>(impl_->transport.get());
         if (http) {
-            http->register_service_remote(host, port, "__node_register");
             // 通过 Master REST API 注册节点
             nlohmann::json reg;
             reg["name"] = impl_->name;
             reg["host"] = http->get_host();
             reg["port"] = http->get_port();
-            http->call_service_remote(host, port, "__node_register", reg.dump());
+            http->http_post(host, port, "/node/register", reg.dump());
         }
     }
 #endif
@@ -145,8 +160,11 @@ void node_handle::spin() {
 }
 
 void node_handle::spin_once() {
-    // intra_process 无事件循环，直接返回
-    // http_transport 的事件循环在独立线程中运行
+    // async 模式：驱动队列消费
+    if (impl_->queue_transport_ptr) {
+        impl_->queue_transport_ptr->spin_once();
+    }
+    // intra_process/http_transport 无事件循环，直接返回
 }
 
 void node_handle::shutdown() {

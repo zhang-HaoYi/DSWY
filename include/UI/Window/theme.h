@@ -344,7 +344,7 @@ namespace ui {
             register_theme("Fluent Dark", builtin_themes::make_fluent_dark());
             register_theme("Material Light", builtin_themes::make_material_light());
             register_theme("Material Dark", builtin_themes::make_material_dark());
-            m_active = &m_themes[0].second; // 默认 Fluent Light
+            set_active("Fluent Light"); // 默认 Fluent Light（同时初始化 m_window_theme）
         }
 
     private:

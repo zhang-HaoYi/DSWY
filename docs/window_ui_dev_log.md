@@ -2,7 +2,7 @@
 
 > **整合日期**: 2026-06-21
 > **来源文件**: `window_ui_code_review_2026-06-16.md`, `test_window_ui_阻断性问题.md`, `window_multi_window_plan.md`, `window_titlebar_deps.md`, `sidebar_dock_design.md`, `ui_window_layout_stretch.md`, `html_ui_loader_design.md`
-> **最后更新**: 2026-06-27 — 阶段 E+F 完成（markdown_renderer 优化 + 控件动画增强）
+> **最后更新**: 2026-06-27 — 阶段 E+F 完成 + TreeView 树形控件 + 测试流程优化（导航跳转界面）
 
 ---
 
@@ -69,7 +69,7 @@
 |------|------|------|
 | 1 | Panel 基础能力完善（add_child / collapsible） | ✅ 完成 |
 | 2 | Sidebar 侧边栏控件（~750行 header-only） | ✅ 完成 |
-| 3 | **TreeView 树形控件** | ⏳ 待实现 |
+| 3 | **TreeView 树形控件** | ✅ 完成 |
 | 4 | **Dock 停靠系统（dock_manager + dock_zone + floating_panel）** | ⏳ 待实现 |
 
 ---
@@ -91,7 +91,7 @@
 ## 八、后续开发方案（计划中 🟡）
 
 > **制定日期**: 2026-06-27
-> **前提**: 基于现有 24 个控件类型的代码审查与讨论
+> **前提**: 基于现有 25 个控件类型的代码审查与讨论
 
 ### 优先级总览
 
@@ -254,6 +254,7 @@ class console_output : public control_base {
 | D | `control/model/console_output.h` | `control.h`（入口注册）、`scene.h`（工厂注册）、`ui_types.h`（枚举）、`test_window_ui.cpp`（3项测试） |
 | E | — | `markdown_renderer.h`, `code_renderer.h`, `test_window_ui.cpp`（3项测试） |
 | F | — | `button.h`, `checkbox.h`, `slider.h`, `progress_bar.h`, `popup.h`, `text_editor.h` |
+| TreeView | `control/model/tree_view.h` | `ui_types.h`（枚举）、`control.h`（入口注册）、`scene.h`（工厂注册）、`sidebar.h`（折叠/展开修复）、`test_window_ui.cpp`（+8项测试，导航界面） |
 
 ---
 
@@ -277,10 +278,54 @@ C 是 D/E/F 的基础（动画引擎），B 依赖 A（titlebar 完善后才能�
 - RHI 文本对齐/自动换行
 - 主题动画恢复
 - P3-6: popup 多实例 / split_panel 完善
-- TreeView 树形控件（Sidebar 阶段 3）
+- ~~TreeView 树形控件（Sidebar 阶段 3）~~ ✅ 已完成
 - Dock 停靠系统（Sidebar 阶段 4）
 - ~~标题栏按钮图标 draw_line 替代方案~~ ✅ 已修复（粗线用多条平行细线实现）
 - DX12 窗口适配器完善
 - 控件序列化/反序列化
 - 无障碍支持
 - header-only → .cpp 拆分编译优化
+
+---
+
+## 九、my-cloud 重构暴露的 Window UI 问题（2026-07-02）
+
+### 9.1 自定义控件无法通过 scene.add_control 添加
+
+**症状**：自定义 FileListWidget（继承 control_base）通过 `scene.add_control<T>()` 和 `factory_registry` 注册后，在事件派发或首次渲染时崩溃（0xC0000005）。即使 `render()` 函数体为空也崩溃。
+
+**根因**：`scene` 的 `model` 包装层对工厂注册的自定义控件存在兼容性问题。内置控件（label、button、sidebar）通过 `register_builtin_controls()` 注册，工作正常。但通过 `factory_impl<T>` 注册的自定义控件，在 `model::handle_event()` 或 `model::render()` 中触发访问违例。
+
+**临时方案**：自定义控件不加入 scene 控制列表，作为独立对象手动管理渲染和事件：
+```cpp
+file_list_ = new FileListWidget();  // 不通过 scene.add_control
+// 手动渲染：begin_frame() → scene.render() → file_list_->render() → end_frame()
+// 手动事件：add_global_event_listener 中转发
+```
+
+### 9.2 font_manager::get_default_font() 可能返回 nullptr
+
+**问题**：`font_manager::instance().get_default_font()` 在 `device_` 未设置时返回 `nullptr`。所有自定义控件的 `render()` 在使用 `draw_text` 前必须检查字体指针，否则访问违例。
+
+**影响范围**：sidebar、FileListWidget 等控件在首次渲染时若字体不存在则崩溃。`test_window_ui.cpp` 已通过 `if (font)` 保护，但其他使用 `get_default_font()` 的控件可能未加保护。
+
+### 9.3 http_client 连接池状态污染
+
+**问题**：`network::api::http_client` 默认启用连接池复用（`keep_alive = true`）。服务端可能在两次请求之间关闭空闲连接。客户端复用已关闭的连接时抛出 `"HTTP: Failed to receive response"`，后续所有 API 请求均失败。
+
+**修复**：每次 API 调用前重建 `http_client`（见 `reset_http_client()`），设置 `keep_alive = false`。
+
+### 9.4 自定义控件工厂注册时机
+
+`factory_registry` 的 `register_builtin_controls()` 有静态守卫（只执行一次）。自定义控件工厂必须在第一次 `add_control` 调用之前注册，否则在 `register_builtin_controls()` 已执行后注册无效。
+
+**影响**：`control_type::list_view` 在内置注册表中不存在，需要手动注册 `factory_impl<FileListWidget>`。但即使注册成功，仍存在 9.1 的兼容性问题。
+
+### 9.5 状态追踪
+
+| 问题 | 状态 | 优先级 |
+|------|------|--------|
+| 9.1 自定义控件 model 包装兼容性 | 🔴 待修复 | P1 |
+| 9.2 font_manager 返回 nullptr | 🟢 有临时保护 | P2 |
+| 9.3 http_client 连接池状态污染 | 🟢 已规避（reset_http_client） | P2 |
+| 9.4 自定义控件工厂注册时机 | 🟢 已记录 | P3 |

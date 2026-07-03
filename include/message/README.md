@@ -179,6 +179,10 @@ int main() {
 | `LogFileManager` | 日志文件管理器，支持异步写入、自动归档、压缩 |
 | `ProgressBar` | 进度条组件，支持 ETA、速度显示、多线程环境 |
 | `notification_manager` | 桌面通知管理类（单例模式），跨平台系统通知 |
+| `message_tree` | 层级路由 Trie 树，支持 + 和 * 通配符匹配 |
+| `message_queue` | 异步缓冲队列，支持单消费者/多消费者竞争/广播模式 |
+| `message_bus` | 进程内消息总线，串联 tree（路由）+ queue（缓冲） |
+| `queue_transport` | 队列传输层，node 层异步模式实现 |
 
 ### 核心函数
 
@@ -187,7 +191,11 @@ int main() {
 | `print(type, str)` | 输出日志（自动替换内置占位符） |
 | `print(type, fmt, args...)` | 格式化输出（{} 占位符 + 内置占位符） |
 | `print_at(row, type, str)` | 指定行号输出 |
-| `input(prompt)` | 获取用户输入 |
+| `input(prompt)` | 获取用户输入（支持 {} 格式化） |
+| `input(fmt, args...)` | 格式化输入提示（{} 占位符 + 内置占位符） |
+| `input<T>(prompt)` | 类型转换输入（类似 scanf） |
+| `input(prompt, var1, var2, ...)` | 多变量输入（类似 scanf 多参数模式） |
+| `input(fmt, var1, var2, ...)` | 格式化提示 + 多变量输入（支持 {int}, {float}, {string} 等类型限定符） |
 | `init_log_manager(config)` | 初始化日志管理器 |
 | `get_console()` | 获取控制台管理器实例 |
 | `MES::fmt::register_placeholder(name, fn)` | 注册自定义占位符 |
@@ -205,6 +213,9 @@ int main() {
 | `fmt/message_fmt.h` | fmt | 格式化引擎、内置占位符注册、`to_string_single` |
 | `api/message_api.h` | api | print 模板重载、LOG_INFO 等便捷宏 |
 | `core/message_core.h` | core | 核心层聚合头文件 |
+| `core/message_tree.h` | core | 层级路由 Trie 树，支持 + 和 * 通配符 |
+| `core/message_queue.h` | core | 异步缓冲队列（模板），可配置溢出策略和消费者模式 |
+| `core/message_bus.h` | core | 进程内消息总线，串联 tree + queue |
 | `message.h` | compat | 全模块兼容转发头文件 |
 | `notification.hpp` | — | 桌面通知管理 |
 | `progress_bar.hpp` | — | 进度条组件 |
@@ -242,6 +253,23 @@ int main() {
 
     // 获取用户输入
     std::string name = input("请输入名称: ");
+
+    // {} 格式化输入提示
+    std::string path = input("请输入{}路径:", "配置文件");
+    std::string value = input("值: {EXE_PATH}/data");
+
+    // scanf 风格输入（类型限定占位符）
+    int age;
+    input("请输入年龄{int}", age);
+
+    float score;
+    input("请输入分数{float}", score);
+
+    int x; float y; std::string z;
+    input("请输入: {int} {float} {string}", x, y, z);
+
+    bool flag;
+    input("是否确认{bool}", flag);
 
     return 0;
 }

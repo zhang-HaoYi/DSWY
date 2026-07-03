@@ -12,10 +12,11 @@
 ### 核心特性
 
 - **{} 格式化输出**：类似 fmt/format 的 `{}` 占位符，支持任意类型参数
+- **{} 格式化输入**：`input()` 函数支持 `{}` 占位符和内置系统占位符
 - **内置系统占位符**：`{EXE_PATH}`、`{SYSTEM_TYPE}`、`{DATE}`、`{TIME}`、`{TIMESTAMP}`、`{PID}`、`{TID}`
 - **便捷日志宏**：`LOG_INFO`、`LOG_LOG`、`LOG_WARN`、`LOG_ERROR`
 - **自定义占位符**：运行时注册自定义关键字占位符
-- **向后兼容**：原有 `print(type, str)` 接口完全不变
+- **向后兼容**：原有 `print(type, str)` 和 `input(prompt)` 接口完全不变
 
 ## 分层架构
 
@@ -92,6 +93,39 @@ int main() {
     // 便捷宏
     LOG_INFO("值: {}", 100);
     LOG_ERROR("错误: {EXE_PATH}/config.json");
+
+    return 0;
+}
+```
+
+### 用户输入
+
+```cpp
+#include "message/print.hpp"
+
+int main() {
+    // 基本输入
+    std::string name = input("请输入名称: ");
+
+    // {} 格式化输入提示
+    std::string path = input("请输入{}路径:", "配置文件");
+    std::string value = input("值: {EXE_PATH}/data");
+
+    // 内置占位符
+    std::string pid = input("PID: {PID}, 请输入: ");
+
+    // scanf 风格输入（类型限定占位符）
+    int age;
+    input("请输入年龄{int}", age);
+
+    float score;
+    input("请输入分数{float}", score);
+
+    int x; float y; std::string z;
+    input("请输入: {int} {float} {string}", x, y, z);
+
+    bool flag;
+    input("是否确认{bool}", flag);
 
     return 0;
 }

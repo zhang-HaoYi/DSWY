@@ -99,7 +99,18 @@ bool rhi_ui_font_impl::get_glyph(char32_t codepoint, ui_glyph& glyph) {
         return true;
     }
 
-    // 渲染失败，使用回退
+    // 渲染失败，尝试备用字体链
+    for (auto* fallback : m_fallback_fonts) {
+        if (fallback && fallback != this) {
+            ui_glyph fb_glyph;
+            if (fallback->get_glyph(codepoint, fb_glyph) && fb_glyph.texture) {
+                glyph = fb_glyph;
+                return true;
+            }
+        }
+    }
+
+    // 所有字体均无此字形，使用占位回退
     set_fallback_glyph(codepoint, glyph);
     return true;
 }
@@ -130,6 +141,19 @@ size rhi_ui_font_impl::measure_text(const std::string& text) {
         if (it != m_glyphs.end()) {
             width += it->second.advance_x;
         } else {
+            // 尝试备用字体获取宽度
+            bool found = false;
+            for (auto* fallback : m_fallback_fonts) {
+                if (fallback && fallback != this) {
+                    ui_glyph fb_glyph;
+                    if (fallback->get_glyph(codepoint, fb_glyph)) {
+                        width += static_cast<int>(fb_glyph.advance_x);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (found) continue;
             float scale = stbtt_ScaleForPixelHeight(m_font_info, static_cast<float>(m_font_size));
             int advance, lsb;
             stbtt_GetCodepointHMetrics(m_font_info, static_cast<int>(codepoint), &advance, &lsb);
@@ -362,13 +386,26 @@ bool rhi_ui_font_impl::rasterize_glyph(char32_t codepoint, glyph_data& gd) {
         return false;
     }
 
-    // 将单通道灰度数据转换为 RGBA（白字 + alpha 通道）
+    // SDF 模式：从灰度位图生成有符号距离场
     std::vector<unsigned char> rgba_data(width * height * 4);
-    for (int i = 0; i < width * height; ++i) {
-        rgba_data[i * 4 + 0] = 255;
-        rgba_data[i * 4 + 1] = 255;
-        rgba_data[i * 4 + 2] = 255;
-        rgba_data[i * 4 + 3] = bitmap[i];
+    if (m_sdf_mode) {
+        constexpr int kSpread = 8;
+        std::vector<uint8_t> sdf = generate_sdf(bitmap, width, height, kSpread);
+        // SDF 数据存入 alpha 通道，RGB 设为白色
+        for (int i = 0; i < width * height; ++i) {
+            rgba_data[i * 4 + 0] = 255;
+            rgba_data[i * 4 + 1] = 255;
+            rgba_data[i * 4 + 2] = 255;
+            rgba_data[i * 4 + 3] = sdf[i];
+        }
+    } else {
+        // 标准模式：将单通道灰度数据转换为 RGBA（白字 + alpha 通道）
+        for (int i = 0; i < width * height; ++i) {
+            rgba_data[i * 4 + 0] = 255;
+            rgba_data[i * 4 + 1] = 255;
+            rgba_data[i * 4 + 2] = 255;
+            rgba_data[i * 4 + 3] = bitmap[i];
+        }
     }
 
     // 获取字形度量
@@ -406,6 +443,93 @@ bool rhi_ui_font_impl::rasterize_glyph(char32_t codepoint, glyph_data& gd) {
 
     stbtt_FreeBitmap(bitmap, nullptr);
     return true;
+}
+
+// 从灰度 alpha 位图生成 SDF（有符号距离场）
+// 使用 8-邻域距离传播算法（简化版 Jump Flooding）
+// 返回值：每个像素的 SDF 值（0=边缘内部，255=远离边缘外部）
+std::vector<uint8_t> rhi_ui_font_impl::generate_sdf(
+    const uint8_t* alpha_bitmap, int width, int height, int spread)
+{
+    const int total = width * height;
+    std::vector<uint8_t> sdf(total);
+
+    // 初始化：边缘像素 = 0，内部 = 0，外部 = 255
+    // 先二值化 alpha（阈值 128）
+    std::vector<bool> inside(total);
+    for (int i = 0; i < total; ++i) {
+        inside[i] = (alpha_bitmap[i] > 128);
+    }
+
+    // 为每个像素找到最近的边缘像素（8-邻域 BFS 近似）
+    // 使用两遍扫描（前向+后向）近似距离场
+    constexpr int kMaxDist = 1000;
+    std::vector<int> dist_pos(total, kMaxDist); // 到最近正边缘的距离
+    std::vector<int> dist_neg(total, kMaxDist); // 到最近负边缘的距离
+
+    // 前向扫描（左上→右下）
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            int idx = y * width + x;
+            if (inside[idx]) {
+                dist_pos[idx] = 0;
+            } else {
+                dist_neg[idx] = 0;
+            }
+
+            // 检查 8 个邻居中已处理的（左、上、左上、右上）
+            int neighbors[4][2] = {{-1, 0}, {0, -1}, {-1, -1}, {1, -1}};
+            for (auto& [dx, dy] : neighbors) {
+                int nx = x + dx, ny = y + dy;
+                if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+                int nidx = ny * width + nx;
+                int d = (dx * dx + dy * dy == 2) ? 14 : 10; // 对角线≈1.414*10，直角=10
+                if (inside[idx]) {
+                    dist_pos[idx] = (std::min)(dist_pos[idx], dist_pos[nidx] + d);
+                } else {
+                    dist_neg[idx] = (std::min)(dist_neg[idx], dist_neg[nidx] + d);
+                }
+            }
+        }
+    }
+
+    // 后向扫描（右下→左上）
+    for (int y = height - 1; y >= 0; --y) {
+        for (int x = width - 1; x >= 0; --x) {
+            int idx = y * width + x;
+            int neighbors[4][2] = {{1, 0}, {0, 1}, {1, 1}, {-1, 1}};
+            for (auto& [dx, dy] : neighbors) {
+                int nx = x + dx, ny = y + dy;
+                if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+                int nidx = ny * width + nx;
+                int d = (dx * dx + dy * dy == 2) ? 14 : 10;
+                if (inside[idx]) {
+                    dist_pos[idx] = (std::min)(dist_pos[idx], dist_pos[nidx] + d);
+                } else {
+                    dist_neg[idx] = (std::min)(dist_neg[idx], dist_neg[nidx] + d);
+                }
+            }
+        }
+    }
+
+    // 合成 SDF：内部为正距离，外部为负距离
+    // 归一化到 [0, 255]，0.5 处为边缘
+    float max_dist = static_cast<float>(spread) * 10.0f; // 10 = 1.0 的整数表示
+    for (int i = 0; i < total; ++i) {
+        float dist;
+        if (inside[i]) {
+            // 内部：距离从边缘(0.5)到中心(1.0)
+            dist = 0.5f + static_cast<float>(dist_pos[i]) / max_dist * 0.5f;
+        } else {
+            // 外部：距离从边缘(0.5)到远处(0.0)
+            dist = 0.5f - static_cast<float>(dist_neg[i]) / max_dist * 0.5f;
+        }
+        // clamp 到 [0, 1]
+        dist = (std::max)(0.0f, (std::min)(1.0f, dist));
+        sdf[i] = static_cast<uint8_t>(dist * 255.0f + 0.5f);
+    }
+
+    return sdf;
 }
 
 } // namespace ui

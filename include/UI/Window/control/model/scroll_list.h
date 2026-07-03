@@ -145,22 +145,32 @@ public:
 
             color bg = item.bg_color;
             if (item.selected || idx == selected_index_) {
-                bg = pal.primary_container;
+                bg = pal.primary_container.with_alpha(120);
             } else if (idx == hovered_index_) {
-                bg = pal.surface_variant;
+                bg = pal.surface_variant.with_alpha(80);
             }
 
             if (bg != color::transparent()) {
                 renderer->draw_rect(item_rect, bg, color::transparent(), 0);
             }
 
-            if (item.icon_id >= 0 && icon_color_ != color::transparent()) {
-                rect icon_rect(item_rect.x + 4, item_rect.y + 4, item_height_ - 10, item_height_ - 10);
-                renderer->draw_rect(icon_rect, item.icon_color != color::transparent() ? item.icon_color : icon_color_, color::transparent(), 0);
+            bool has_icon = item.icon_color.a > 0;
+            if (has_icon) {
+                rect icon_rect(item_rect.x + 6, item_rect.y + 5, 14, 14);
+                renderer->draw_rect(icon_rect, item.icon_color, color::transparent(), 0);
             }
 
-            int text_x = item_rect.x + (item.icon_id >= 0 ? item_height_ - 2 : 8);
-            color text_clr = item.enabled ? item.text_color : pal.on_surface_variant;
+            int text_x = item_rect.x + (has_icon ? 26 : 8);
+            color text_clr;
+            if (!item.enabled) {
+                text_clr = pal.on_surface_variant;
+            } else if (item.selected || idx == selected_index_) {
+                text_clr = pal.on_primary_container;
+            } else if (idx == hovered_index_) {
+                text_clr = pal.on_surface;
+            } else {
+                text_clr = item.text_color;
+            }
             int text_baseline_y = item_rect.y + (item_height_ - 2) / 2;
             auto* fnt = font_manager::instance().get_default_font();
             if (fnt) {

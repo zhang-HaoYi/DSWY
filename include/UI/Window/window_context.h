@@ -64,6 +64,7 @@ public:
     void set_opacity(float opacity);
     void set_borderless(bool enable);
     void set_fullscreen(bool enable);
+    void minimize();
 
     // === 渲染 ===
     void render();
