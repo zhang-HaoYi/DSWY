@@ -21,11 +21,15 @@
 #include "../../rhi/rhi.h"
 #include "../../rhi/compute_shader.h"
 #include "../../message/print.hpp"
+#include "../concepts/image_concepts.h"
+#include "../image_scaling.h"
+#include "../frame_interpolation.h"
 #include <memory>
 #include <vector>
 #include <string>
 #include <chrono>
 #include <opencv2/opencv.hpp>
+#include <type_traits>
 
 // 后端具体头文件已移至 gpu_backend.cpp（编译单元隔离）
 
@@ -191,6 +195,73 @@ public:
                                          float time_ratio, const interpolation_config& config = {}) {
         if (!m_initialized || prev.empty() || curr.empty()) return cv::Mat();
         return m_backend.generate_interpolated_frame(prev, curr, time_ratio, config);
+    }
+
+    // ========== All-or-Nothing 模板化API ==========
+
+    // All-or-Nothing 超分 - GPU优先，自动回退CPU
+    template<typename Src, typename Dst = cv::Mat>
+    Dst upscale_auto(const Src& src, int dst_width, int dst_height,
+                     const scaling_config& config = scaling_config()) {
+        if (!m_initialized || src.rows() == 0 || src.cols() == 0) return Dst{};
+
+        // GPU路径
+        cv::Mat mat_src = interpolation_image_to_mat(src);
+        cv::Mat gpu_result = m_backend.upscale(mat_src, dst_width, dst_height, config);
+
+        if (!gpu_result.empty()) {
+            if constexpr (std::is_same_v<Dst, cv::Mat>) {
+                return gpu_result;
+            } else {
+                return Dst(gpu_result);
+            }
+        }
+
+        // CPU回退 - 全量重算
+        print(MES::_war, "<upscale_auto> GPU失败，回退CPU");
+        return scale_image_templated<Src, Dst>(src, dst_width, dst_height, config);
+    }
+
+    // All-or-Nothing 超分（按比例） - GPU优先，自动回退CPU
+    template<typename Src, typename Dst = cv::Mat>
+    Dst upscale_by_ratio_auto(const Src& src, float scale,
+                              const scaling_config& config = scaling_config()) {
+        if (!m_initialized || src.rows() == 0 || src.cols() == 0) return Dst{};
+
+        int dst_w = static_cast<int>(std::round(src.cols() * scale));
+        int dst_h = static_cast<int>(std::round(src.rows() * scale));
+        return upscale_auto<Src, Dst>(src, dst_w, dst_h, config);
+    }
+
+    // All-or-Nothing 插帧 - GPU优先，自动回退CPU
+    template<typename Img, typename Dst = cv::Mat>
+    std::vector<Dst> interpolate_auto(const Img& prev, const Img& curr,
+                                       float time_ratio,
+                                       const interpolation_config& config = interpolation_config()) {
+        if (!m_initialized || prev.rows() == 0 || curr.rows() == 0) {
+            return std::vector<Dst>{};
+        }
+
+        cv::Mat mat_prev = interpolation_image_to_mat(prev);
+        cv::Mat mat_curr = interpolation_image_to_mat(curr);
+
+        // GPU路径 - All-or-Nothing
+        cv::Mat gpu_result = m_backend.generate_interpolated_frame(
+            mat_prev, mat_curr, time_ratio, config);
+
+        if (!gpu_result.empty()) {
+            std::vector<Dst> result;
+            if constexpr (std::is_same_v<Dst, cv::Mat>) {
+                result.push_back(gpu_result);
+            } else {
+                result.push_back(Dst(gpu_result));
+            }
+            return result;
+        }
+
+        // CPU回退 - 全量重算，不使用GPU中间态
+        print(MES::_war, "<interpolate_auto> GPU失败，回退CPU");
+        return interpolate_frames_templated<Img, Dst>(prev, curr, 2, config);
     }
 
 private:

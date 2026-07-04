@@ -155,6 +155,24 @@ public:
     cv::Mat generate_interpolated_frame(const cv::Mat& prev, const cv::Mat& curr,
                                          float time_ratio, const interpolation_config& config = {});
 
+    // ========== All-or-Nothing 模板化API声明 ==========
+
+    // All-or-Nothing 超分 - GPU优先，自动回退CPU
+    template<typename Src, typename Dst = cv::Mat>
+    Dst upscale_auto(const Src& src, int dst_width, int dst_height,
+                     const scaling_config& config = scaling_config());
+
+    // All-or-Nothing 超分（按比例） - GPU优先，自动回退CPU
+    template<typename Src, typename Dst = cv::Mat>
+    Dst upscale_by_ratio_auto(const Src& src, float scale,
+                              const scaling_config& config = scaling_config());
+
+    // All-or-Nothing 插帧 - GPU优先，自动回退CPU
+    template<typename Img, typename Dst = cv::Mat>
+    std::vector<Dst> interpolate_auto(const Img& prev, const Img& curr,
+                                       float time_ratio,
+                                       const interpolation_config& config = interpolation_config());
+
 private:
     gpu_compute_manager() = default;
     ~gpu_compute_manager() = default;

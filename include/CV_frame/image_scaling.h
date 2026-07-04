@@ -7,6 +7,8 @@
 #include <array>
 #include "../message/print.hpp"
 #include "gpu/gpu_backend.h"
+#include "concepts/image_concepts.h"
+#include <type_traits>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -381,6 +383,106 @@ inline cv::Mat downscale_image(const cv::Mat& src, float scale) {
     }
     
     return result;
+}
+
+// ========== 模板化API ==========
+
+// 辅助函数：任意ReadableImage到cv::Mat转换
+template<ReadableImage Src>
+inline cv::Mat image_to_mat(const Src& src) {
+    cv::Mat mat(src.rows(), src.cols(), CV_8UC(src.channels()));
+    for (int r = 0; r < src.rows(); ++r) {
+        for (int c = 0; c < src.cols(); ++c) {
+            if constexpr (std::is_same_v<typename Src::value_type, cv::Vec3b>) {
+                mat.at<cv::Vec3b>(r, c) = src.template at<cv::Vec3b>(r, c);
+            } else if constexpr (std::is_same_v<typename Src::value_type, cv::Vec3f>) {
+                mat.at<cv::Vec3f>(r, c) = src.template at<cv::Vec3f>(r, c);
+            } else {
+                mat.at<cv::Vec3b>(r, c) = src.template at<cv::Vec3b>(r, c);
+            }
+        }
+    }
+    return mat;
+}
+
+// 辅助函数：cv::Mat到任意目标类型转换
+template<typename Dst>
+inline Dst mat_to_image(const cv::Mat& mat) {
+    if constexpr (std::is_same_v<Dst, cv::Mat>) {
+        return mat.clone();
+    } else {
+        // 需要目标类型有相应的构造函数
+        return Dst(mat);
+    }
+}
+
+// 模板化超分API - 支持任意ReadableImage
+template<typename Src, typename Dst = cv::Mat>
+    requires ReadableImage<Src, typename Src::value_type>
+inline Dst scale_image_templated(
+    const Src& src, int dst_width, int dst_height,
+    const gpu::scaling_config& config = gpu::scaling_config())
+{
+    if (src.rows() == 0 || src.cols() == 0) {
+        print(MES::_err, "<scale_image_templated> 输入图像为空！");
+        return Dst{};
+    }
+
+    if (dst_width <= 0 || dst_height <= 0) {
+        print(MES::_err, "<scale_image_templated> 目标尺寸无效！");
+        return Dst{};
+    }
+
+    // 转换为cv::Mat进行处理
+    cv::Mat mat_src = image_to_mat(src);
+    cv::Mat result;
+
+    if (src.rows() == dst_height && src.cols() == dst_width) {
+        if (config.sharpness <= 0.0f && config.contrast <= 0.0f) {
+            return mat_to_image<Dst>(mat_src);
+        }
+        result = cas_sharpen(mat_src, config.sharpness, config.contrast);
+        return mat_to_image<Dst>(result);
+    }
+
+    if (config.use_lanczos) {
+        print(MES::_log, "<scale_image_templated> 使用 Lanczos 上采样算法");
+        result = lanczos_upscale(mat_src, dst_width, dst_height, config.lanczos_window);
+    } else {
+        print(MES::_log, "<scale_image_templated> 使用双三次插值");
+        cv::resize(mat_src, result, cv::Size(dst_width, dst_height), 0, 0, cv::INTER_CUBIC);
+    }
+
+    if (config.use_cas && (config.sharpness > 0.0f || config.contrast > 0.0f)) {
+        print(MES::_log, "<scale_image_templated> 应用 CAS 锐化");
+        result = cas_sharpen(result, config.sharpness, config.contrast);
+    }
+
+    result = preserve_luminance(mat_src, result);
+    return mat_to_image<Dst>(result);
+}
+
+// 按比例缩放模板版本
+template<typename Src, typename Dst = cv::Mat>
+    requires ReadableImage<Src, typename Src::value_type>
+inline Dst scale_image_by_ratio_templated(
+    const Src& src, float scale,
+    const gpu::scaling_config& config = gpu::scaling_config())
+{
+    if (src.rows() == 0 || src.cols() == 0) {
+        print(MES::_err, "<scale_image_by_ratio_templated> 输入图像为空！");
+        return Dst{};
+    }
+
+    if (scale <= 0.0f) {
+        print(MES::_err, "<scale_image_by_ratio_templated> 缩放比例必须大于 0！");
+        return Dst{};
+    }
+
+    int dst_width = static_cast<int>(std::round(src.cols() * scale));
+    int dst_height = static_cast<int>(std::round(src.rows() * scale));
+
+    return scale_image_templated<Src, Dst>(src, dst_width, dst_height, config);
 }
 
 }

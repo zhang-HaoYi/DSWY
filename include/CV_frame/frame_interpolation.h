@@ -5,6 +5,9 @@
 #include <cmath>
 #include "../message/print.hpp"
 #include "gpu/gpu_backend.h"
+#include "concepts/image_concepts.h"
+#include "interpolation/scene_change_detect.h"
+#include <type_traits>
 
 namespace CV {
 
@@ -278,6 +281,152 @@ inline std::pair<std::vector<cv::Mat>, std::vector<float>> interpolate_frames_ad
     }
 
     print(MES::_inf, "<interpolate_frames_adaptive> 自适应插帧完成，生成 " + 
+        std::to_string(frames.size()) + " 帧");
+
+    return {frames, time_ratios};
+}
+
+// ========== 模板化API ==========
+
+// 辅助函数：任意ReadableImage到cv::Mat转换
+template<typename Src>
+inline cv::Mat interpolation_image_to_mat(const Src& src) {
+    cv::Mat mat(src.rows(), src.cols(), CV_8UC(src.channels()));
+    for (int r = 0; r < src.rows(); ++r) {
+        for (int c = 0; c < src.cols(); ++c) {
+            if constexpr (std::is_same_v<typename Src::value_type, cv::Vec3b>) {
+                mat.at<cv::Vec3b>(r, c) = src.template at<cv::Vec3b>(r, c);
+            } else if constexpr (std::is_same_v<typename Src::value_type, cv::Vec3f>) {
+                mat.at<cv::Vec3f>(r, c) = src.template at<cv::Vec3f>(r, c);
+            } else {
+                mat.at<cv::Vec3b>(r, c) = src.template at<cv::Vec3b>(r, c);
+            }
+        }
+    }
+    return mat;
+}
+
+// All-or-Nothing 插帧 - 模板化版本
+// GPU优先，自动回退CPU，不向上传递中间状态
+template<typename Img, typename Dst = cv::Mat>
+    requires ReadableImage<Img, typename Img::value_type>
+inline std::vector<Dst> interpolate_frames_templated(
+    const Img& prev, const Img& curr,
+    int factor,
+    const gpu::interpolation_config& config = gpu::interpolation_config())
+{
+    std::vector<Dst> frames;
+
+    if (factor < 2) {
+        print(MES::_err, "<interpolate_frames_templated> 插帧倍率必须 >= 2");
+        return frames;
+    }
+
+    // 场景切换检测 - 确定性纯函数，GPU/CPU共用
+    if (detect_scene_change(
+            interpolation_image_to_mat(prev), interpolation_image_to_mat(curr))) {
+        print(MES::_log, "<interpolate_frames_templated> 检测到场景切换，跳过插帧");
+        return frames;
+    }
+
+    int num_intermediate = factor - 1;
+    print(MES::_log, "<interpolate_frames_templated> 开始插帧，倍率: " +
+        std::to_string(factor));
+
+    for (int i = 1; i <= num_intermediate; ++i) {
+        float time_ratio = static_cast<float>(i) / static_cast<float>(factor);
+
+        cv::Mat interpolated = generate_intermediate_frame(
+            interpolation_image_to_mat(prev), interpolation_image_to_mat(curr),
+            time_ratio, config);
+
+        if (!interpolated.empty()) {
+            if constexpr (std::is_same_v<Dst, cv::Mat>) {
+                frames.push_back(interpolated);
+            } else {
+                frames.push_back(Dst(interpolated));
+            }
+        }
+    }
+
+    print(MES::_inf, "<interpolate_frames_templated> 插帧完成，生成 " +
+        std::to_string(frames.size()) + " 帧");
+
+    return frames;
+}
+
+// 自适应插帧 - 模板化版本
+template<typename Img, typename Dst = cv::Mat>
+    requires ReadableImage<Img, typename Img::value_type>
+inline std::pair<std::vector<Dst>, std::vector<float>>
+interpolate_frames_adaptive_templated(
+    const Img& prev, const Img& curr,
+    int min_factor, int max_factor,
+    const gpu::interpolation_config& config = gpu::interpolation_config())
+{
+    std::vector<Dst> frames;
+    std::vector<float> time_ratios;
+
+    if (min_factor < 2 || max_factor < min_factor) {
+        print(MES::_err, "<interpolate_frames_adaptive_templated> 倍率参数无效");
+        return {frames, time_ratios};
+    }
+
+    // 场景切换检测
+    if (detect_scene_change(
+            interpolation_image_to_mat(prev), interpolation_image_to_mat(curr))) {
+        print(MES::_log, "<interpolate_frames_adaptive_templated> 检测到场景切换");
+        return {frames, time_ratios};
+    }
+
+    cv::Mat flow;
+    if (!compute_optical_flow(interpolation_image_to_mat(prev),
+                              interpolation_image_to_mat(curr), flow, config)) {
+        print(MES::_err, "<interpolate_frames_adaptive_templated> 光流计算失败");
+        return {frames, time_ratios};
+    }
+
+    // 计算平均运动幅度
+    double total_magnitude = 0.0;
+    int count = 0;
+    for (int y = 0; y < flow.rows; ++y) {
+        for (int x = 0; x < flow.cols; ++x) {
+            cv::Vec2f flow_vec = flow.at<cv::Vec2f>(y, x);
+            float magnitude = std::sqrt(flow_vec[0] * flow_vec[0] +
+                                        flow_vec[1] * flow_vec[1]);
+            total_magnitude += magnitude;
+            count++;
+        }
+    }
+    float avg_magnitude = static_cast<float>(total_magnitude / count);
+
+    // 自适应倍率计算
+    float motion_ratio = std::min(1.0f, avg_magnitude / 50.0f);
+    int adaptive_factor = min_factor + static_cast<int>(
+        (max_factor - min_factor) * motion_ratio);
+
+    print(MES::_inf, "<interpolate_frames_adaptive_templated> 自适应倍率: " +
+        std::to_string(adaptive_factor));
+
+    int num_intermediate = adaptive_factor - 1;
+    for (int i = 1; i <= num_intermediate; ++i) {
+        float time_ratio = static_cast<float>(i) / static_cast<float>(adaptive_factor);
+
+        cv::Mat interpolated = generate_intermediate_frame(
+            interpolation_image_to_mat(prev), interpolation_image_to_mat(curr),
+            time_ratio, config);
+
+        if (!interpolated.empty()) {
+            if constexpr (std::is_same_v<Dst, cv::Mat>) {
+                frames.push_back(interpolated);
+            } else {
+                frames.push_back(Dst(interpolated));
+            }
+            time_ratios.push_back(time_ratio);
+        }
+    }
+
+    print(MES::_inf, "<interpolate_frames_adaptive_templated> 完成，生成 " +
         std::to_string(frames.size()) + " 帧");
 
     return {frames, time_ratios};
