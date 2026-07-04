@@ -11,6 +11,7 @@ CV_frame 是一个模块化的计算机视觉框架，整合了图像采集、�
 - **GPU 加速**：DirectX 12 / OpenGL 后端，支持图像放大、帧插值等高性能处理
 - **图像处理**：图像缩放（Lanczos、CAS 锐化）、帧插值（光流法）、亮度保持
 - **图像哈希识别**：aHash/dHash/pHash/颜色直方图哈希，素材库管理，多线程加速
+- **C++20 Concepts API**：ReadableImage/ContiguousImage concept，支持任意容器类型，GPU优先自动回退CPU
 - **屏幕捕获**：基于 DXGI Desktop Duplication 的高性能屏幕捕获
 - **窗口管理**：Windows 窗口枚举、查找、管理工具
 
@@ -23,6 +24,13 @@ CV_frame/
 │   ├── rgb_camera.h         # RGB 相机实现
 │   ├── realsense_camera.h   # RealSense 深度相机实现
 │   └── camera.h             # 旧版相机类（兼容）
+├── concepts/                # C++20 Concepts API
+│   ├── image_concepts.h     # ReadableImage/ContiguousImage concept定义
+│   ├── cv_mat_adapter.h     # cv::Mat适配器
+│   ├── gpu_image.h          # GpuImage容器（零拷贝RHI Buffer）
+│   └── rhi_allocator.h      # RHIBufferAllocator（cv::Mat绑定）
+├── interpolation/           # 插帧工具
+│   └── scene_change_detect.h # 场景切换检测确定性纯函数
 ├── gpu/                     # GPU 加速模块
 │   ├── gpu.h                # GPU 主接口
 │   ├── gpu_backend.h        # GPU 后端实现
@@ -71,7 +79,37 @@ cv::Mat output2 = CV::scale_image(input, 1920, 1080);
 cv::Mat small = CV::downscale_image(input, 0.5f);
 ```
 
-### 2. 帧插值（frame_interpolation.h）
+### 2. C++20 Concepts API（concepts/）
+
+使用C++20 concepts拓宽API，支持任意容器类型：
+
+```cpp
+#include "CV_frame/concepts/cv_mat_adapter.h"
+#include "CV_frame/image_scaling.h"
+
+// cv::Mat直接使用（向后兼容）
+cv::Mat result = CV::scale_image(mat, 200, 200);
+
+// 自定义帧类型
+struct MyFrame {
+    int rows() const;
+    int cols() const;
+    int channels() const;
+    template<typename P> P at(int r, int c) const;
+};
+
+MyFrame frame{...};
+auto result2 = CV::scale_image_templated<MyFrame>(frame, 200, 200);
+
+// 模板化插帧（All-or-Nothing GPU回退）
+auto frames = CV::interpolate_frames_templated<MyFrame>(frame1, frame2, 4);
+```
+
+**Concept层次**：
+- `ReadableImage<T, Pixel>` - 基础读取：rows(), cols(), channels(), at<P>()
+- `ContiguousImage<T, Pixel>` - 连续内存：data(), pitch(), is_continuous()
+
+### 3. 帧插值（frame_interpolation.h）
 
 基于光流的帧插值，用于视频帧率提升：
 
@@ -93,7 +131,7 @@ std::vector<cv::Mat> frames = CV::interpolate_frames_fixed(prev, curr, 4);
 auto [frames, ratios] = CV::interpolate_frames_adaptive(prev, curr, 2, 4);
 ```
 
-### 3. 屏幕捕获（screen_capture.h）
+### 4. 屏幕捕获（screen_capture.h）
 
 基于 DXGI Desktop Duplication 的高性能屏幕捕获：
 
@@ -126,7 +164,7 @@ while (true) {
 cap.stop();
 ```
 
-### 4. 窗口管理器（window_manager.h）
+### 5. 窗口管理器（window_manager.h）
 
 Windows 窗口枚举与管理工具：
 
@@ -146,7 +184,7 @@ HWND hwnd = CV::window_manager::find_window_by_title("Notepad");
 CV::window_manager::print_all_windows();
 ```
 
-### 5. 模块初始化（cv_frame.h）
+### 6. 模块初始化（cv_frame.h）
 
 ```cpp
 #include "CV_frame/cv_frame.h"

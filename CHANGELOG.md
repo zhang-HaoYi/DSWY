@@ -2,8 +2,34 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.6.2
-**更新日期**: 2026-07-03
+**最新版本**: 1.6.3
+**更新日期**: 2026-07-04
+
+---
+
+## [2026-07-04] - CV_frame C++20 Concepts API
+
+### 新增
+- **C++20 Concepts定义**：`ReadableImage<T, Pixel>` / `ContiguousImage<T, Pixel>` 两层concept约束
+- **cv::Mat适配器**：`CvMatAdapter` 统一函数调用语义，cv::Mat直接满足concept保持向后兼容
+- **GpuImage容器**：`GpuImage<Pixel>` 持有RHI Buffer shared_ptr，支持零拷贝数据传输
+- **RHIBufferAllocator**：cv::Mat自定义Allocator，绑定RHI Buffer实现零拷贝
+- **场景切换检测**：`detect_scene_change()` / `detect_scene_change_fast()` 确定性纯函数，GPU/CPU共用
+- **模板化超分API**：`scale_image_templated<Src, Dst>()` / `scale_image_by_ratio_templated<Src, Dst>()`
+- **模板化插帧API**：`interpolate_frames_templated<Img, Dst>()` / `interpolate_frames_adaptive_templated<Img, Dst>()`
+- **All-or-Nothing GPU回退**：`gpu_compute_manager::upscale_auto()` / `upscale_by_ratio_auto()` / `interpolate_auto()`
+- **集成测试**：10项测试覆盖concept验证、自定义类型、场景检测、模板函数
+
+### 架构
+- Concept两层分离：ReadableImage用于稀疏采样，ContiguousImage用于GPU上传/SIMD优化
+- All-or-Nothing策略：插帧pipeline要么整个在GPU完成，要么整个在CPU重算，避免中间态PCIe回读
+- 场景切换检测使用巴氏距离比较直方图，整数运算消除浮点不确定性
+
+### 文件
+- 新增：`include/CV_frame/concepts/image_concepts.h`, `cv_mat_adapter.h`, `gpu_image.h`, `rhi_allocator.h`
+- 新增：`include/CV_frame/interpolation/scene_change_detect.h`
+- 修改：`include/CV_frame/image_scaling.h`, `frame_interpolation.h`, `gpu/gpu_backend.h`, `gpu/gpu_backend_decl.h`
+- 新增：`examples/test_concept_api.cpp`, `docs/compose/reports/cv-frame-concept-api.md`
 
 ---
 

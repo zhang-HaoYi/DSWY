@@ -110,20 +110,34 @@ public:
 class gpu_compute_manager {
 public:
     static gpu_compute_manager& instance();
-    
+
     bool initialize(gpu_backend_type preferred = gpu_backend_type::none);
     void shutdown();
-    
+
     gpu_backend& get_backend();
     bool is_initialized() const;
     std::string get_info() const;
-    
+
     cv::Mat upscale(const cv::Mat& input, int dst_width, int dst_height,
                     const scaling_config& config = {});
     cv::Mat upscale_by_ratio(const cv::Mat& input, float scale,
                              const scaling_config& config = {});
     cv::Mat generate_interpolated_frame(const cv::Mat& prev, const cv::Mat& curr,
                                          float time_ratio, const interpolation_config& config = {});
+
+    // All-or-Nothing 模板化API
+    template<typename Src, typename Dst = cv::Mat>
+    Dst upscale_auto(const Src& src, int dst_width, int dst_height,
+                     const scaling_config& config = {});
+
+    template<typename Src, typename Dst = cv::Mat>
+    Dst upscale_by_ratio_auto(const Src& src, float scale,
+                              const scaling_config& config = {});
+
+    template<typename Img, typename Dst = cv::Mat>
+    std::vector<Dst> interpolate_auto(const Img& prev, const Img& curr,
+                                       float time_ratio,
+                                       const interpolation_config& config = {});
 };
 ```
 
