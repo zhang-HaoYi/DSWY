@@ -7,6 +7,8 @@
 
 当前GPU反向传播仅实现2个着色器（matmul_backward, activation_backward仅覆盖ReLU/LeakyReLU/Sigmoid/Tanh），且无C++ dispatch调用。Conv2d、MaxPool、AvgPool、BatchNorm、LayerNorm、Concat、DFL等核心层的backward全部运行在CPU上。性能基准测试仅覆盖dense层前向吞吐量，无CPU vs GPU backward对比。
 
+> **2026-07-07 更新**: 已修复 dispatch 维度错误（MaxPool/AvgPool/Conv2d grad_weights 从 1D→3D）、OpenGL push constants 类型/命名不匹配、NVIDIA atomicAdd(float) 驱动兼容问题。Conv2d backward 正确性测试通过。
+
 ## [S2] 方案概述
 
 自底向上5阶段实施：编译修复 → 补齐着色器 → dispatch调用 → 基准测试 → 正确性测试。

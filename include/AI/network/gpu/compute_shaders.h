@@ -921,8 +921,8 @@ layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer GradOutput { float grad_out[]; };
 layout(std430, binding = 2) buffer GradInput { float grad_in[]; };
 
-uniform uint element_count;
-uniform int act_type;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1; // act_type
 uniform float alpha = 0.01;
 
 float relu_grad(float x, float g) {
@@ -972,29 +972,29 @@ float softplus_grad(float x, float g) {
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx >= element_count) return;
+    if (idx >= uint(push_constant_1_0)) return;
 
     float x = data_in[idx];
     float g = grad_out[idx];
     float grad = 0.0;
 
-    if (act_type == 0) {
+    if (push_constant_1_1 == 0) {
         grad = relu_grad(x, g);
-    } else if (act_type == 3) {
+    } else if (push_constant_1_1 == 3) {
         grad = leaky_relu_grad(x, g);
-    } else if (act_type == 6) {
+    } else if (push_constant_1_1 == 6) {
         grad = sigmoid_grad(x, g);
-    } else if (act_type == 2) {
+    } else if (push_constant_1_1 == 2) {
         grad = tanh_grad(x, g);
-    } else if (act_type == 7) {
+    } else if (push_constant_1_1 == 7) {
         grad = silu_grad(x, g);
-    } else if (act_type == 8) {
+    } else if (push_constant_1_1 == 8) {
         grad = swish_grad(x, g);
-    } else if (act_type == 9) {
+    } else if (push_constant_1_1 == 9) {
         grad = mish_grad(x, g);
-    } else if (act_type == 10) {
+    } else if (push_constant_1_1 == 10) {
         grad = elu_grad(x, g);
-    } else if (act_type == 11) {
+    } else if (push_constant_1_1 == 11) {
         grad = softplus_grad(x, g);
     } else {
         grad = g;
@@ -1017,19 +1017,30 @@ layout(std430, binding = 3) buffer GradInput { float grad_in[]; };
 layout(std430, binding = 4) buffer GradWeights { float grad_w[]; };
 layout(std430, binding = 5) buffer GradBias { float grad_b[]; };
 
-uniform int batch;
-uniform int in_channels;
-uniform int out_channels;
-uniform int height;
-uniform int width;
-uniform int kernel_size;
-uniform int stride;
-uniform int padding;
-uniform int out_height;
-uniform int out_width;
-uniform int mode;
+uniform int push_constant_1_0;  // batch
+uniform int push_constant_1_1;  // in_channels
+uniform int push_constant_1_2;  // out_channels
+uniform int push_constant_1_3;  // height
+uniform int push_constant_1_4;  // width
+uniform int push_constant_1_5;  // kernel_size
+uniform int push_constant_1_6;  // stride
+uniform int push_constant_1_7;  // padding
+uniform int push_constant_1_8;  // out_height
+uniform int push_constant_1_9;  // out_width
+uniform int push_constant_1_10; // mode
 
 void main() {
+    int batch = push_constant_1_0;
+    int in_channels = push_constant_1_1;
+    int out_channels = push_constant_1_2;
+    int height = push_constant_1_3;
+    int width = push_constant_1_4;
+    int kernel_size = push_constant_1_5;
+    int stride = push_constant_1_6;
+    int padding = push_constant_1_7;
+    int out_height = push_constant_1_8;
+    int out_width = push_constant_1_9;
+    int mode = push_constant_1_10;
     int x = int(gl_GlobalInvocationID.x);
     int y = int(gl_GlobalInvocationID.y);
     int c = int(gl_GlobalInvocationID.z);
@@ -1096,15 +1107,22 @@ layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer GradOutput { float grad_out[]; };
 layout(std430, binding = 2) buffer GradInput { float grad_in[]; };
 
-uniform int channels;
-uniform int height;
-uniform int width;
-uniform int pool_size;
-uniform int stride;
-uniform int out_height;
-uniform int out_width;
+uniform int push_constant_1_0; // channels
+uniform int push_constant_1_1; // height
+uniform int push_constant_1_2; // width
+uniform int push_constant_1_3; // pool_size
+uniform int push_constant_1_4; // stride
+uniform int push_constant_1_5; // out_height
+uniform int push_constant_1_6; // out_width
 
 void main() {
+    int channels = push_constant_1_0;
+    int height = push_constant_1_1;
+    int width = push_constant_1_2;
+    int pool_size = push_constant_1_3;
+    int stride = push_constant_1_4;
+    int out_height = push_constant_1_5;
+    int out_width = push_constant_1_6;
     int out_x = int(gl_GlobalInvocationID.x);
     int out_y = int(gl_GlobalInvocationID.y);
     int c = int(gl_GlobalInvocationID.z);
@@ -1130,7 +1148,7 @@ void main() {
 
     int go_idx = (c * out_height + out_y) * out_width + out_x;
     if (max_idx >= 0) {
-        atomicAdd(grad_in[max_idx], grad_out[go_idx]);
+        grad_in[max_idx] += grad_out[go_idx];
     }
 }
 )";
@@ -1142,15 +1160,22 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 0) buffer GradOutput { float grad_out[]; };
 layout(std430, binding = 1) buffer GradInput { float grad_in[]; };
 
-uniform int channels;
-uniform int height;
-uniform int width;
-uniform int pool_size;
-uniform int stride;
-uniform int out_height;
-uniform int out_width;
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+uniform int push_constant_1_4;
+uniform int push_constant_1_5;
+uniform int push_constant_1_6;
 
 void main() {
+    int channels = push_constant_1_0;
+    int height = push_constant_1_1;
+    int width = push_constant_1_2;
+    int pool_size = push_constant_1_3;
+    int stride = push_constant_1_4;
+    int out_height = push_constant_1_5;
+    int out_width = push_constant_1_6;
     int out_x = int(gl_GlobalInvocationID.x);
     int out_y = int(gl_GlobalInvocationID.y);
     int c = int(gl_GlobalInvocationID.z);

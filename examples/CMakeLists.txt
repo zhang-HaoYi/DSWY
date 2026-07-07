@@ -36,6 +36,8 @@ find_package(httplib QUIET)
 if(httplib_FOUND)
     add_executable(test_httplib_direct test_httplib_direct.cpp)
     target_link_libraries(test_httplib_direct PRIVATE httplib::httplib)
+    # httplib::httplib 通过 INTERFACE 传递 /W1，此处覆盖为 /W3 以统一项目警告等级
+    target_compile_options(test_httplib_direct PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W3>)
 endif()
 
 # 测试进程通信模块
@@ -218,10 +220,17 @@ if(TARGET mylib_message_node)
 endif()
 
 # ============================================================
+# YOLOv8 测试
+# ============================================================
+add_executable(test_yolov8 test_yolov8.cpp)
+target_link_libraries(test_yolov8 PRIVATE mylib_ai_network mylib_ai_network_gpu)
+target_compile_options(test_yolov8 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+
+# ============================================================
 # GPU反向传播正确性测试
 # ============================================================
 add_executable(test_gpu_backward test_gpu_backward.cpp)
-target_link_libraries(test_gpu_backward PRIVATE mylib_ai_network mylib_ai_network_gpu mylib_rhi_opengl mylib_rhi)
+target_link_libraries(test_gpu_backward PRIVATE mylib_ai_network mylib_ai_network_gpu mylib_rhi_opengl mylib_rhi mylib_debug)
 target_compile_options(test_gpu_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 
 # ============================================================

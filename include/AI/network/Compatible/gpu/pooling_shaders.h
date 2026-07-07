@@ -25,13 +25,18 @@ layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 layout(std430, binding = 2) buffer MaxIndices { int max_indices[]; };
 
-uniform int batch_size;
-uniform int channels;
-uniform int height;
-uniform int width;
-uniform int pool_size;
+uniform int push_constant_1_0; // batch_size
+uniform int push_constant_1_1; // channels
+uniform int push_constant_1_2; // height
+uniform int push_constant_1_3; // width
+uniform int push_constant_1_4; // pool_size
 
 void main() {
+    int batch_size = push_constant_1_0;
+    int channels = push_constant_1_1;
+    int height = push_constant_1_2;
+    int width = push_constant_1_3;
+    int pool_size = push_constant_1_4;
     int col = int(gl_GlobalInvocationID.x);
     int row = int(gl_GlobalInvocationID.y);
     
@@ -146,13 +151,18 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform int batch_size;
-uniform int channels;
-uniform int height;
-uniform int width;
-uniform int pool_size;
+uniform int push_constant_1_0; // batch_size
+uniform int push_constant_1_1; // channels
+uniform int push_constant_1_2; // height
+uniform int push_constant_1_3; // width
+uniform int push_constant_1_4; // pool_size
 
 void main() {
+    int batch_size = push_constant_1_0;
+    int channels = push_constant_1_1;
+    int height = push_constant_1_2;
+    int width = push_constant_1_3;
+    int pool_size = push_constant_1_4;
     int col = int(gl_GlobalInvocationID.x);
     int row = int(gl_GlobalInvocationID.y);
     

@@ -26,7 +26,7 @@ layout(std430, binding = 0) buffer InputA { float data_a[]; };
 layout(std430, binding = 1) buffer InputB { float data_b[]; };
 layout(std430, binding = 2) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -70,7 +70,7 @@ layout(std430, binding = 0) buffer InputA { float data_a[]; };
 layout(std430, binding = 1) buffer InputB { float data_b[]; };
 layout(std430, binding = 2) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -114,7 +114,7 @@ layout(std430, binding = 0) buffer InputA { float data_a[]; };
 layout(std430, binding = 1) buffer InputB { float data_b[]; };
 layout(std430, binding = 2) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
 uniform float alpha;
 
 void main() {
@@ -158,7 +158,7 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
 uniform float scalar;
 
 void main() {

@@ -475,15 +475,15 @@ namespace opengl {
             const void* data
         ) override {
             if (!m_current_shader || !data) return;
-            
-            const float* float_data = static_cast<const float*>(data);
+
+            const uint32_t* int_data = static_cast<const uint32_t*>(data);
             GLuint program = m_current_shader->get_gl_program();
-            
+
             for (uint32_t i = 0; i < count; ++i) {
-                GLint location = glGetUniformLocation(program, 
+                GLint location = glGetUniformLocation(program,
                     ("push_constant_" + std::to_string(binding_index) + "_" + std::to_string(i)).c_str());
                 if (location >= 0) {
-                    glProgramUniform1f(program, location, float_data[i]);
+                    glProgramUniform1i(program, location, static_cast<GLint>(int_data[i]));
                 }
             }
         }

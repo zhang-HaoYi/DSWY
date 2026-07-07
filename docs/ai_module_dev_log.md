@@ -253,9 +253,21 @@ bool generate_visualization(const std::string& model_name = "Model",
 | dfl_decode_backward | ✅ | DFL解码反向传播 (softmax梯度) |
 | activation_backward | ✅ | 扩展支持 SiLU/Swish/Mish/ELU/Softplus |
 
-### 已知问题
+### 已知问题（2026-07-07 修复）
 
 - ~~RHI 层描述符集未创建，导致 GPU dispatch 失败回退到 CPU~~ ✅ 已修复（2026-06-30）
+- ~~dispatch 维度错误：MaxPool2d/AvgPool2d backward 使用 1D dispatch，实际只有 channel 0 被处理~~ ✅ 已修复（2026-07-07）
+- ~~OpenGL push constants 损坏：set_compute_root_constants 用 float* 强转 uint32_t* 数据 + glProgramUniform1f~~ ✅ 已修复（2026-07-07）
+- ~~NVIDIA 驱动 atomicAdd(float) SSBO 编译挂死~~ ✅ 已修复（2026-07-07，替换为 +=）
+- ~~activation_backward 着色器 uniform 重命名后残留 act_type 未同步~~ ✅ 已修复（2026-07-07）
+
+### 2026-07-07 稳定化修复
+
+**根因分析**：
+1. **dispatch 维度**：MaxPool2d/AvgPool2d backward 使用 `from_global(total_elements, local_x)` 1D dispatch，但着色器期望 x/y/z 分别对应 out_x/out_y/channel，导致只有 channel 0 的数据被正确计算
+2. **OpenGL push constants**：`gl_command.h` 用 `const float*` 强转 `uint32_t*` 数据 + `glProgramUniform1f` 设置 int uniform，NVIDIA 驱动静默丢弃；uniform 命名 `push_constant_1_N` 与着色器的 `uniform int batch;` 等不匹配
+3. **atomicAdd(float)**：GLSL `atomicAdd` 在 float SSBO 上导致 NVIDIA 596.49 驱动编译挂死
+4. **变量名残留**：activation_backward 着色器重命名 `act_type`→`push_constant_1_1` 后，else-if 链中 9 处未同步
 
 ---
 

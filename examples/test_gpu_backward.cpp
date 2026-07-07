@@ -3,6 +3,7 @@
 
 #include "AI/network/Compatible/compatible_gpu_backend.h"
 #include "rhi/backend_registry.h"
+#include "debug/debug.hpp"
 #include <iostream>
 #include <vector>
 #include <cmath>
@@ -18,12 +19,14 @@ namespace rhi { namespace opengl { void force_register(); } }
 bool compare_vectors(const std::vector<float>& a, const std::vector<float>& b, float threshold = 1e-3f) {
     if (a.size() != b.size()) {
         std::cerr << "  Size mismatch: " << a.size() << " vs " << b.size() << std::endl;
+        debug::print_stack_trace();
         return false;
     }
     for (size_t i = 0; i < a.size(); i++) {
         if (std::abs(a[i] - b[i]) > threshold) {
             std::cerr << "  Mismatch at index " << i << ": " << a[i] << " vs " << b[i]
                       << " (diff=" << std::abs(a[i] - b[i]) << ")" << std::endl;
+            debug::print_stack_trace();
             return false;
         }
     }
@@ -162,8 +165,12 @@ void test_maxpool_backward() {
     bool ok = r.ok();
 
     if (ok) {
-        assert(compare_vectors(cpu_grad_input, gpu_grad_input));
-        std::cout << "  PASS" << std::endl;
+        bool match = compare_vectors(cpu_grad_input, gpu_grad_input);
+        if (match) {
+            std::cout << "  PASS" << std::endl;
+        } else {
+            std::cout << "  FAIL - maxpool backward mismatch" << std::endl;
+        }
     } else {
         std::cout << "  SKIP (GPU not available)" << std::endl;
     }
@@ -199,15 +206,107 @@ void test_activation_backward() {
     bool ok = r.ok();
 
     if (ok) {
-        assert(compare_vectors(cpu_grad_input, gpu_grad_input));
-        std::cout << "  PASS" << std::endl;
+        bool match = compare_vectors(cpu_grad_input, gpu_grad_input);
+        if (match) {
+            std::cout << "  PASS" << std::endl;
+        } else {
+            std::cout << "  FAIL - activation backward mismatch" << std::endl;
+        }
+    } else {
+        std::cout << "  SKIP (GPU not available)" << std::endl;
+    }
+}
+
+void test_maxpool_forward() {
+    std::cout << "Testing MaxPool2d Forward (GPU vs CPU @1e-5)..." << std::endl;
+
+    int batch = 1, C = 2, H = 8, W = 8;
+    int pool_size = 2;
+
+    std::vector<float> input(batch * C * H * W);
+    std::mt19937 gen(42);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (auto& v : input) v = dist(gen);
+
+    // CPU forward (Same-padding MaxPool: output size = input size)
+    std::vector<float> cpu_output(batch * C * H * W);
+    for (int b = 0; b < batch; b++)
+        for (int c = 0; c < C; c++)
+            for (int h = 0; h < H; h++)
+                for (int w = 0; w < W; w++) {
+                    float max_val = -1e38f;
+                    int pad = pool_size / 2;
+                    for (int py = 0; py < pool_size; py++)
+                        for (int px = 0; px < pool_size; px++) {
+                            int ih = std::clamp(h + py - pad, 0, H - 1);
+                            int iw = std::clamp(w + px - pad, 0, W - 1);
+                            float v = input[((b * C + c) * H + ih) * W + iw];
+                            if (v > max_val) max_val = v;
+                        }
+                    cpu_output[((b * C + c) * H + h) * W + w] = max_val;
+                }
+
+#ifdef AI_GPU_ENABLED
+    rhi::opengl::force_register();
+#endif
+    AI::network::compatible::compatible_gpu_manager::instance().initialize();
+
+    std::vector<float> gpu_output(batch * C * H * W);
+    auto r = AI::network::compatible::compatible_gpu_manager::instance().run_max_pool_same(
+        input, gpu_output, batch, C, H, W, pool_size);
+    bool ok = r.ok();
+
+    if (ok) {
+        if (!compare_vectors(cpu_output, gpu_output, 1e-5f)) {
+            std::cout << "  FAIL - maxpool forward mismatch" << std::endl;
+        } else {
+            std::cout << "  PASS" << std::endl;
+        }
+    } else {
+        std::cout << "  SKIP (GPU not available)" << std::endl;
+    }
+}
+
+void test_sigmoid_forward() {
+    std::cout << "Testing Sigmoid Forward (GPU vs CPU @1e-5)..." << std::endl;
+
+    int N = 512;
+    std::vector<float> input(N);
+    std::mt19937 gen(42);
+    std::uniform_real_distribution<float> dist(-5.0f, 5.0f);
+    for (auto& v : input) v = dist(gen);
+
+    // CPU sigmoid
+    std::vector<float> cpu_output(N);
+    for (int i = 0; i < N; i++)
+        cpu_output[i] = 1.0f / (1.0f + std::exp(-input[i]));
+
+    // GPU sigmoid
+#ifdef AI_GPU_ENABLED
+    rhi::opengl::force_register();
+#endif
+    AI::network::compatible::compatible_gpu_manager::instance().initialize();
+
+    std::vector<float> gpu_output(N);
+    auto r = AI::network::compatible::compatible_gpu_manager::instance().run_sigmoid(input, gpu_output);
+    bool ok = r.ok();
+
+    if (ok) {
+        if (!compare_vectors(cpu_output, gpu_output, 1e-5f)) {
+            std::cout << "  FAIL - sigmoid forward mismatch" << std::endl;
+        } else {
+            std::cout << "  PASS" << std::endl;
+        }
     } else {
         std::cout << "  SKIP (GPU not available)" << std::endl;
     }
 }
 
 int main() {
-    std::cout << "=== GPU Backward Correctness Tests ===" << std::endl;
+    debug::install_default_assert_handler();
+    std::cout << "=== GPU Backward & Forward Correctness Tests ===" << std::endl;
+    test_maxpool_forward();
+    test_sigmoid_forward();
     test_conv2d_backward();
     test_maxpool_backward();
     test_activation_backward();

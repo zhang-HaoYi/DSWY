@@ -192,3 +192,19 @@ grep -rn "gl_context.h\|dx12_" include/CV_frame/ → 无输出
 
 ### P2 待完成
 1. **DX12 后端完整集成** — 当前仅 OpenGL 后端通过 RHI 抽象路径
+
+---
+
+## 七、OpenGL Push Constants 修复（2026-07-07）
+
+### 问题
+`gl_command.h::set_compute_root_constants` 存在两个致命缺陷：
+1. **类型错误**: `const float*` 强转 `const void*` 中的 `uint32_t` 数据，导致所有 push constant 值被重新解释为 IEEE 754 浮点数（如 `1024` → `1.435e-42`）
+2. **命名不匹配**: 查找 uniform 名 `push_constant_1_N`，但所有 GLSL 计算着色器使用描述性名称（如 `uniform int batch;`），`glGetUniformLocation` 返回 `-1` 导致静默丢弃
+
+### 后果
+所有依赖 push constants 的 compute shader dispatch 全部使用无效值（零），包括卷积、池化、激活函数等 forward/backward 运算。
+
+### 修复
+- OpenGL backend 侧：`float*→uint32_t*` + `glProgramUniform1f→glProgramUniform1i`
+- GLSL 着色器侧：uniform 重命名为 `push_constant_1_N` 匹配后端约定

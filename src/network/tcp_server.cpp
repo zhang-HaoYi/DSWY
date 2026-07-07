@@ -16,16 +16,16 @@ tcp_server::~tcp_server() {
     stop();
 }
 
-socket_result tcp_server::listen(uint16_t port, const std::string& host, int backlog) {
+platform_result<void> tcp_server::listen(uint16_t port, const std::string& host, int backlog) {
     if (running_) {
-        return socket_result::error(1, "Server is already running");
+        return platform_result<void>::failure(platform_error::unknown_error, "Server is already running");
     }
 
     port_ = port;
     host_ = host;
 
     auto open_result = base_socket_.open();
-    if (!open_result.success) {
+    if (!open_result.ok()) {
         return open_result;
     }
 
@@ -37,7 +37,7 @@ socket_result tcp_server::listen(uint16_t port, const std::string& host, int bac
     }
 
     auto bind_result = base_socket_.bind(bind_addr);
-    if (!bind_result.success) {
+    if (!bind_result.ok()) {
         return bind_result;
     }
 
@@ -62,20 +62,18 @@ socket_result tcp_server::listen(uint16_t port, const std::string& host, int bac
 
     accept_thread_ = std::thread(&tcp_server::accept_loop, this);
 
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
-socket_result tcp_server::stop() {
+platform_result<void> tcp_server::stop() {
     if (!running_) {
-        return socket_result::ok();
+        return platform_result<void>::success();
     }
 
     running_ = false;
 
     if (base_socket_.get_handle() != SOCKET_INVALID) {
-        platform::detail::shutdown_socket(base_socket_.get_handle());
-        platform::detail::close_socket(base_socket_.get_handle());
-        base_socket_.set_state(socket_state::closed);
+        base_socket_.close();
     }
 
     if (accept_thread_.joinable()) {
@@ -83,7 +81,7 @@ socket_result tcp_server::stop() {
     }
 
     print(MES::_inf, "<TCP_Server> Server stopped");
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
 bool tcp_server::is_running() const {

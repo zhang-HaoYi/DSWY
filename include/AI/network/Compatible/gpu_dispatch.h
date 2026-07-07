@@ -671,8 +671,9 @@ public:
             auto ok = execute_compute_shader(config, bindings,
                 {&input_buf, &weights_buf, &grad_out_buf, &grad_in_buf, &grad_w_buf, &grad_b_buf},
                 rhi::compute_dispatch_dims::from_global(
-                    static_cast<uint32_t>(kernel_size * kernel_size * out_channels),
-                    config.local_size_x));
+                    static_cast<uint32_t>(kernel_size), config.local_size_x,
+                    static_cast<uint32_t>(kernel_size), config.local_size_y,
+                    static_cast<uint32_t>(out_channels), 1));
 
             if (ok.ok()) {
                 if (auto r = backend_->download_from_gpu(grad_w_buf); !r.ok()) return r;
@@ -773,8 +774,9 @@ public:
         auto ok = execute_compute_shader(config, bindings,
             {&input_buf, &grad_out_buf, &grad_in_buf},
             rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(out_width * out_height * channels),
-                config.local_size_x));
+                static_cast<uint32_t>(out_width), config.local_size_x,
+                static_cast<uint32_t>(out_height), config.local_size_y,
+                static_cast<uint32_t>(channels), 1));
 
         if (ok.ok()) {
             if (auto r = backend_->download_from_gpu(grad_in_buf); !r.ok()) return r;
@@ -826,8 +828,9 @@ public:
         auto ok = execute_compute_shader(config, bindings,
             {&grad_out_buf, &grad_in_buf},
             rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(out_width * out_height * channels),
-                config.local_size_x));
+                static_cast<uint32_t>(out_width), config.local_size_x,
+                static_cast<uint32_t>(out_height), config.local_size_y,
+                static_cast<uint32_t>(channels), 1));
 
         if (ok.ok()) {
             if (auto r = backend_->download_from_gpu(grad_in_buf); !r.ok()) return r;

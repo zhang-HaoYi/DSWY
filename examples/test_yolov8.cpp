@@ -36,7 +36,7 @@
 // 1. 模型变体参数测试
 // ============================================================
 void test_model_variants() {
-    print(MES::_tit, "===== 1. 模型变体参数测试 =====");
+    print(MES::_inf, "===== 1. 模型变体参数测试 =====");
 
     using namespace AI::network::compatible::yolov8;
 
@@ -63,14 +63,14 @@ void test_model_variants() {
     print(MES::_inf, "YOLOv8n 深度缩放 3->" + std::to_string(depth));
     assert(depth >= 1);
 
-    print(MES::_ok, "模型变体参数测试通过");
+    print(MES::_inf, "模型变体参数测试通过");
 }
 
 // ============================================================
 // 2. SiLU激活函数测试
 // ============================================================
 void test_silu() {
-    print(MES::_tit, "===== 2. SiLU激活函数测试 =====");
+    print(MES::_inf, "===== 2. SiLU激活函数测试 =====");
 
     using namespace AI::network::compatible::yolov8::core;
 
@@ -101,14 +101,14 @@ void test_silu() {
     // 向量API测试
     auto vec_result = silu_vector(input);
     assert(vec_result.size() == input.size());
-    print(MES::_ok, "SiLU激活函数测试通过");
+    print(MES::_inf, "SiLU激活函数测试通过");
 }
 
 // ============================================================
 // 3. 边界框工具测试
 // ============================================================
 void test_bbox_utils() {
-    print(MES::_tit, "===== 3. 边界框工具测试 =====");
+    print(MES::_inf, "===== 3. 边界框工具测试 =====");
 
     using namespace AI::network::compatible::yolov8::core;
 
@@ -161,14 +161,14 @@ void test_bbox_utils() {
     print(MES::_inf, "DFL解码(峰值@7): " + std::to_string(decoded));
     assert(std::abs(decoded - 7.0f) < 1.0f);
 
-    print(MES::_ok, "边界框工具测试通过");
+    print(MES::_inf, "边界框工具测试通过");
 }
 
 // ============================================================
 // 4. NMS测试
 // ============================================================
 void test_nms() {
-    print(MES::_tit, "===== 4. NMS测试 =====");
+    print(MES::_inf, "===== 4. NMS测试 =====");
 
     using namespace AI::network::compatible::yolov8::core;
 
@@ -203,21 +203,21 @@ void test_nms() {
           std::to_string(filtered.size()) + " 保留");
     assert(filtered.size() > 0);
 
-    print(MES::_ok, "NMS测试通过");
+    print(MES::_inf, "NMS测试通过");
 }
 
 // ============================================================
 // 5. 各层前向传播测试
 // ============================================================
 void test_layers() {
-    print(MES::_tit, "===== 5. 各层前向传播测试 =====");
+    print(MES::_inf, "===== 5. 各层前向传播测试 =====");
 
     using namespace AI::network::compatible::yolov8::layers;
 
     // 5.1 C2f层测试
     {
         c2f_layer c2f(128, 128, 3, true);
-        c2f.set_input_shape(128, 40, 40);
+        c2f.set_input_shape(40, 40);
 
         std::vector<float> input(1 * 128 * 40 * 40, 1.0f);
         std::vector<float> output;
@@ -232,7 +232,7 @@ void test_layers() {
     // 5.2 SPPF层测试
     {
         sppf_layer sppf(256, 5);
-        sppf.set_input_shape(256, 20, 20);
+        sppf.set_input_shape(20, 20);
 
         std::vector<float> input(1 * 256 * 20 * 20, 1.0f);
         std::vector<float> output;
@@ -306,27 +306,27 @@ void test_layers() {
 
     // 5.5 检测头测试
     {
-        detect_head head(80, 16);
-        head.set_input_shapes({256, 80, 80}, {512, 40, 40}, {1024, 20, 20});
+        detect_head head(detect_config{80, {8, 16, 32}, 16, false});
+        head.set_input_shapes({{256, 80, 80}, {512, 40, 40}, {1024, 20, 20}});
 
         std::vector<float> p3(1 * 256 * 80 * 80, 0.1f);
         std::vector<float> p4(1 * 512 * 40 * 40, 0.1f);
         std::vector<float> p5(1 * 1024 * 20 * 20, 0.1f);
 
         std::vector<detection> detections;
-        head.forward({p3, p4, p5}, detections, 1);
+        head.forward_inference({p3, p4, p5}, detections, 1, 0.25f, 0.45f);
 
         print(MES::_inf, "检测头: 生成 " + std::to_string(detections.size()) + " 个检测");
     }
 
-    print(MES::_ok, "各层前向传播测试通过");
+    print(MES::_inf, "各层前向传播测试通过");
 }
 
 // ============================================================
 // 6. YAML解析器测试
 // ============================================================
 void test_yaml_parser() {
-    print(MES::_tit, "===== 6. YAML解析器测试 =====");
+    print(MES::_inf, "===== 6. YAML解析器测试 =====");
 
     using namespace AI::network::compatible::yolov8::parser;
 
@@ -374,14 +374,14 @@ backbone:
     // 文件不存在时应返回空配置
     assert(config.nc == 80);  // 默认值
 
-    print(MES::_ok, "YAML解析器测试通过");
+    print(MES::_inf, "YAML解析器测试通过");
 }
 
 // ============================================================
 // 7. 图像预处理测试（纯C++版本）
 // ============================================================
 void test_image_preprocessing() {
-    print(MES::_tit, "===== 7. 图像预处理测试 =====");
+    print(MES::_inf, "===== 7. 图像预处理测试 =====");
 
     // 模拟一个简单的图像数据 (RGB, 100x100)
     int orig_w = 100;
@@ -411,14 +411,14 @@ void test_image_preprocessing() {
           std::to_string(x1) + "," + std::to_string(y1) + "," +
           std::to_string(x2) + "," + std::to_string(y2) + ")");
 
-    print(MES::_ok, "图像预处理测试通过");
+    print(MES::_inf, "图像预处理测试通过");
 }
 
 // ============================================================
 // 8. 完整推理管线演示
 // ============================================================
 void test_full_pipeline() {
-    print(MES::_tit, "===== 8. 完整推理管线演示 =====");
+    print(MES::_inf, "===== 8. 完整推理管线演示 =====");
 
     using namespace AI::network::compatible::yolov8;
 
@@ -442,16 +442,18 @@ void test_full_pipeline() {
     assert(result.inference_ms >= 0.0f);
     assert(result.postprocess_ms >= 0.0f);
 
-    print(MES::_ok, "完整推理管线测试通过");
+    print(MES::_inf, "完整推理管线测试通过");
 }
 
 // ============================================================
 // 主函数
 // ============================================================
 int main() {
-    print(MES::_tit, "========================================");
-    print(MES::_tit, "  YOLOv8 兼容层全面测试套件");
-    print(MES::_tit, "========================================");
+    using namespace AI::network::compatible::yolov8;
+
+    print(MES::_inf, "========================================");
+    print(MES::_inf, "  YOLOv8 兼容层全面测试套件");
+    print(MES::_inf, "========================================");
 
     // 执行所有测试
     test_model_variants();
@@ -464,7 +466,7 @@ int main() {
     test_full_pipeline();
 
     // 打印模块信息
-    print(MES::_tit, "===== 模块信息 =====");
+    print(MES::_inf, "===== 模块信息 =====");
     print(MES::_inf, get_module_info());
 
     // 执行算子评估
@@ -473,9 +475,9 @@ int main() {
     // 检查依赖
     check_dependencies();
 
-    print(MES::_tit, "========================================");
-    print(MES::_tit, "  YOLOv8 所有测试通过！");
-    print(MES::_tit, "========================================");
+    print(MES::_inf, "========================================");
+    print(MES::_inf, "  YOLOv8 所有测试通过！");
+    print(MES::_inf, "========================================");
 
     return 0;
 }

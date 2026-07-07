@@ -27,7 +27,8 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | RHI WebUI 后端重写 | ✅ | 分层架构(core/protocol/bridge/resources)、网络模块集成、WebGL 2.0命令翻译、可视化测试 |
 | my-cloud 私有云系统 | ✅ | 分离架构(客户端+服务器)、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
 | Window UI control_base 职责拆分 | ✅ | Mixin 组合模式重构、6个独立职责模块、单一职责原则、向后兼容、编译测试通过 |
-| CMake 构建优化 | ✅ | 默认启用 MSVC /MP 多线程编译、警告等级降至 /W1、修复 winsock/链接错误 |
+| MSVC 警告等级提升 /W3 零警告 | ✅ | 全项目 Rebuild 无 warning C / error C；修复 network result 化残留、未引用参数、标准库 int→float 隐式转换等真实警告 |
+| CMake 构建优化 | ✅ | 默认启用 MSVC /MP 多线程编译、修复 winsock/链接错误 |
 | file 模块 result 化 | ✅ | `mkdir`/`where` 迁移到 `mylib::result<T, E>`，ADL 错误描述，旧 API 兼容 |
 | 头文件循环依赖清理 | ✅ | AI/network、UI/Window control 双向循环解除；RHI shader_loader Pimpl 化 |
 | config 模块 result 化 | ✅ | `ConfigManager`/`LanguageManager` 接入 `mylib::result<T, config::error>`，调用方与文档同步更新 |
@@ -44,9 +45,9 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 ## 待完成
 
 ### 中优先
+- 剩余 GLSL 着色器 uniform 命名迁移（concat/dfl_decode/sort/batchnorm/layernorm forward shaders）
 - 终端 UI 控件扩展（spinner、列表/树形视图）
 - Dock 停靠系统（Sidebar 阶段 4）
-- Message 模块 input 函数性能优化（{} 格式化、scanf 类型限定输入已支持）
 
 ### 长期
 - popup 多实例支持 / split_panel 完善

@@ -2,8 +2,66 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.6.3
-**更新日期**: 2026-07-04
+**最新版本**: 1.7.0
+**更新日期**: 2026-07-07
+
+---
+
+## [2026-07-07] - 阶段 1 稳定化冲刺
+
+### GPU Backward 着色器修复
+- **OpenGL push constants 修复**: `gl_command.h::set_compute_root_constants` 类型修正 `float*→uint32_t*`、`glProgramUniform1f→glProgramUniform1i`，uniform 命名统一为 `push_constant_1_N` 后端约定
+- **dispatch 维度修正**: MaxPool2d/AvgPool2d/Conv2d grad_weights dispatch 从 1D 改为 3D，匹配着色器 gl_GlobalInvocationID 期望
+- **NVIDIA 驱动兼容**: MaxPool2d backward 中 `atomicAdd(float)` 替换为 `+=`，避免驱动编译挂死
+- **着色器变量同步**: activation_backward 中 `act_type` 未同步到 `push_constant_1_1` 导致编译崩溃
+
+### YOLOv8 测试恢复
+- 修复 7+ API 不匹配（detect_head 构造、forward_inference、set_input_shape 签名）
+- 替换已移除的 `MES::_tit`/`MES::_ok` 枚举
+- 补全 `main()` 中 yolov8 命名空间引入
+- 添加 CMake 构建目标
+
+### tcp_server 双关修复
+- `stop()` 中原始 `platform::detail::close_socket()` 替换为 `base_socket_.close()`，避免析构时二次关闭
+
+### GPU 正向传播验证
+- 新增 MaxPool2d Forward、Sigmoid Forward 数值精度测试（GPU vs CPU 容差 1e-5）
+- 集成 debug 模块：`install_default_assert_handler()` + `DEBUG_ASSERT` 替代原始 `assert()`
+
+### 文件
+- 修改：`include/rhi/opengl/gl_command.h`、`include/AI/network/gpu/compute_shaders.h`
+- 修改：`include/AI/network/Compatible/gpu_dispatch.h`
+- 修改：`include/AI/network/Compatible/gpu/pooling_shaders.h`、`activation_shaders.h`、`elementwise_shaders.h`
+- 修改：`src/network/tcp_server.cpp`
+- 修改：`examples/test_gpu_backward.cpp`、`examples/test_yolov8.cpp`、`examples/CMakeLists.txt`
+
+---
+
+## [2026-07-04] - MSVC 警告等级提升至 /W3 并实现零警告编译
+
+### 变更
+- **全局 MSVC 警告等级从 /W1 提升至 /W3**：`cmake/Variables.cmake`、`cmake/Platform.cmake` 统一设置 `/W3`；`examples/CMakeLists.txt` 中对 `test_httplib_direct` 显式覆盖外部库传入的 `/W1`，确保全项目警告等级一致
+- **逐条修复真实警告，禁止简单抑制**：未使用 `#pragma warning(disable)` 或 `/wd` 进行全局/局部抑制，全部通过代码修改根因解决
+
+### 修复的警告与错误
+1. **network result 化残留 API 调用**
+   - `src/network/api/http_server.cpp`、`src/network/api/http_client.cpp`、`src/network/core/multicast_discovery.cpp`、`src/rhi/webui/http_server.cpp` 中仍使用旧 `socket_result` 的 `.success` / `.error_message`
+   - 修正为 `mylib::result<T, E>` 的标准接口 `.ok()` / `.error_string()`
+2. **`src/network/tcp_client.cpp` 错误枚举修正**
+   - `platform_error::timeout` 不存在，应为 `platform_error::connection_timeout`
+3. **`src/network/core/multicast_discovery.cpp` 弃用 API 替换**
+   - 将 `inet_addr()` 替换为 `InetPtonA()`，消除 `C4996` 警告
+4. **`src/message/node/queue_transport.cpp` 未引用参数**
+   - `call_service()` 的 `host`、`port`、`timeout_ms` 参数使用 `[[maybe_unused]]` 标记，消除 `C4100` 警告
+5. **`examples/ai_cli/train_mode.h` / `commands/train_cmd.h` 隐式窄化转换**
+   - `std::vector<std::pair<float, float>> test_cases = {{0,0}, ...}` 中整数初始化导致标准库 `utility` 头 `C4244`（int → float）
+   - 改为浮点字面量 `{{0.0f, 0.0f}, ...}`
+
+### 验证
+- `cmake --build --preset x64-debug --config Debug --target ALL_BUILD -- /t:Rebuild` 成功
+- `findstr /c:"warning C" build/msbuild_w3_verify.log` 无输出
+- `findstr /c:"error C" build/msbuild_w3_verify.log` 无输出
+- 全项目在 `/W3` 警告等级下实现零警告编译
 
 ---
 

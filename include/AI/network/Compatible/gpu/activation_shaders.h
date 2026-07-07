@@ -24,9 +24,10 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
 
 void main() {
+    uint element_count = uint(push_constant_1_0);
     uint idx = gl_GlobalInvocationID.x;
     if (idx < element_count) {
         float x = data_in[idx];
@@ -66,9 +67,10 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
 
 void main() {
+    uint element_count = uint(push_constant_1_0);
     uint idx = gl_GlobalInvocationID.x;
     if (idx < element_count) {
         float x = data_in[idx];
@@ -108,11 +110,14 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform int batch_size;
-uniform int num_classes;
-uniform int spatial_size;
+uniform int push_constant_1_0; // batch_size
+uniform int push_constant_1_1; // num_classes
+uniform int push_constant_1_2; // spatial_size
 
 void main() {
+    int batch_size = push_constant_1_0;
+    int num_classes = push_constant_1_1;
+    int spatial_size = push_constant_1_2;
     int idx = int(gl_GlobalInvocationID.x);
     int total = batch_size * spatial_size;
     if (idx >= total) return;
@@ -193,9 +198,10 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
 
 void main() {
+    uint element_count = uint(push_constant_1_0);
     uint idx = gl_GlobalInvocationID.x;
     if (idx < element_count) {
         float x = data_in[idx];
