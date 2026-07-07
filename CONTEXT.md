@@ -36,7 +36,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | AI/client 模块 result 化 | ✅ | `client_error`/`client_result<T>` 新增；`llm_cache` 持久化与 `llm_config_manager::load` 接入 result；`extended_call` 默认实现不再抛异常 |
 | communication 模块 result 化 | ✅ | `communication_error`/`comm_result<T>` 新增；核心 API（`Communication::write`、`ProcessPipe::start`、Python 环境设置、Whisper 模型下载、FFmpeg `get_media_info`）接入 result；状态查询函数保持 `bool` |
 | 全局 result 化迁移（5 模块） | ✅ | config / network/platform / ai_network / AI/client / communication 全部完成；ADL 中文错误描述；example_config / example_network / example_communication 集成测试通过 |
-| 日志归档逻辑修复 | ✅ | `src/message/print.cpp` 严格匹配 `type_str.txt` / `type_str_YYYY-MM-DD.txt`，排除 `log_manager.txt` 误归档；CMake 编译通过 |
+| 日志归档逻辑修复 | ✅ | `src/message/print.cpp` 严格匹配 `type_str.txt` / `type_str_YYYY-MM-DD.txt`，排除 `log_manager.txt` 误归档；启动时截断 `log_manager.txt`；CMake 编译通过 |
 | CV_frame C++20 Concepts API | ✅ | ReadableImage/ContiguousImage concept、cv::Mat适配器、GpuImage容器、All-or-Nothing GPU回退、场景切换检测纯函数、模板化超分/插帧API |
 
 ## 进行中

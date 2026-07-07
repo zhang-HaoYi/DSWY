@@ -122,7 +122,14 @@ namespace MES {
             if (!std::filesystem::exists(log_dir_path_)) {
                 std::filesystem::create_directories(log_dir_path_);
             }
-            
+
+            // 每次启动时清空内部管理日志，避免跨会话累积
+            try {
+                std::filesystem::path internal_log = log_dir_path_ / "log_manager.txt";
+                std::ofstream(internal_log, std::ios::trunc | std::ios::binary).close();
+            } catch (...) {
+            }
+
             load_startup_count();
             startup_count_++;
             save_startup_count();
