@@ -74,7 +74,7 @@ tcp_client& tcp_client::operator=(tcp_client&& other) noexcept {
  * @param port 端口号
  * @return 连接结果
  */
-socket_result tcp_client::connect(const std::string& host, uint16_t port) {
+platform_result<void> tcp_client::connect(const std::string& host, uint16_t port) {
     // 解析主机名：如果是 "localhost"，转换为 127.0.0.1
     std::string resolved_host = host;
     if (host == "localhost" || host == "LOCALHOST") {
@@ -91,16 +91,16 @@ socket_result tcp_client::connect(const std::string& host, uint16_t port) {
  * @param addr 服务器地址
  * @return 连接结果
  */
-socket_result tcp_client::connect(const address& addr) {
+platform_result<void> tcp_client::connect(const address& addr) {
     // 检查当前状态
     if (get_state() == socket_state::connected) {
-        return socket_result::error(1, "Already connected");
+        return platform_result<void>::failure(platform_error::unknown_error, "Already connected");
     }
 
     // 打开套接字（如果已关闭）
     if (get_state() == socket_state::closed) {
         auto open_result = open();
-        if (!open_result.success) {
+        if (!open_result.ok()) {
             return open_result;
         }
     }
@@ -142,16 +142,16 @@ socket_result tcp_client::connect(const address& addr) {
         on_connected_();
     }
 
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
 /**
  * @brief 断开连接
  * @return 断开结果
  */
-socket_result tcp_client::disconnect() {
+platform_result<void> tcp_client::disconnect() {
     if (get_state() != socket_state::connected && get_state() != socket_state::error) {
-        return socket_result::ok();
+        return platform_result<void>::success();
     }
 
     // 触发断开回调
@@ -171,9 +171,9 @@ socket_result tcp_client::disconnect() {
  * @param length 数据长度
  * @return 发送结果
  */
-socket_result tcp_client::send_data(const uint8_t* data, size_t length) {
+platform_result<void> tcp_client::send_data(const uint8_t* data, size_t length) {
     if (get_state() != socket_state::connected) {
-        return socket_result::error(1, "Not connected");
+        return platform_result<void>::failure(platform_error::unknown_error, "Not connected");
     }
 
     int sent = platform::detail::send_socket(get_handle(), reinterpret_cast<const char*>(data), length);
@@ -181,7 +181,7 @@ socket_result tcp_client::send_data(const uint8_t* data, size_t length) {
         return platform::detail::get_last_error();
     }
 
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
 /**
@@ -191,10 +191,10 @@ socket_result tcp_client::send_data(const uint8_t* data, size_t length) {
  * @param bytes_received 实际接收字节数
  * @return 接收结果
  */
-socket_result tcp_client::receive_data(uint8_t* buffer, size_t buffer_size, size_t& bytes_received) const {
+platform_result<void> tcp_client::receive_data(uint8_t* buffer, size_t buffer_size, size_t& bytes_received) const {
     if (get_state() != socket_state::connected) {
         bytes_received = 0;
-        return socket_result::error(1, "Not connected");
+        return platform_result<void>::failure(platform_error::unknown_error, "Not connected");
     }
 
     int received = platform::detail::receive_socket(get_handle(), reinterpret_cast<char*>(buffer), buffer_size);
@@ -204,7 +204,7 @@ socket_result tcp_client::receive_data(uint8_t* buffer, size_t buffer_size, size
     }
 
     bytes_received = static_cast<size_t>(received);
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
 /**
@@ -215,10 +215,10 @@ socket_result tcp_client::receive_data(uint8_t* buffer, size_t buffer_size, size
  * @param timeout_ms 超时时间（毫秒）
  * @return 接收结果
  */
-socket_result tcp_client::receive_all(uint8_t* buffer, size_t buffer_size, size_t& bytes_received, uint32_t timeout_ms) const {
+platform_result<void> tcp_client::receive_all(uint8_t* buffer, size_t buffer_size, size_t& bytes_received, uint32_t timeout_ms) const {
     if (get_state() != socket_state::connected) {
         bytes_received = 0;
-        return socket_result::error(1, "Not connected");
+        return platform_result<void>::failure(platform_error::unknown_error, "Not connected");
     }
 
     size_t total_received = 0;
@@ -230,7 +230,7 @@ socket_result tcp_client::receive_all(uint8_t* buffer, size_t buffer_size, size_
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
         if (timeout_ms > 0 && elapsed > timeout_ms) {
             bytes_received = total_received;
-            return socket_result::error(1, "Receive timeout");
+            return platform_result<void>::failure(platform_error::connection_timeout, "Receive timeout");
         }
 
         int received = platform::detail::receive_socket(get_handle(),
@@ -245,14 +245,14 @@ socket_result tcp_client::receive_all(uint8_t* buffer, size_t buffer_size, size_
         // 对端关闭连接
         if (received == 0) {
             bytes_received = total_received;
-            return socket_result::ok();
+            return platform_result<void>::success();
         }
 
         total_received += static_cast<size_t>(received);
     }
 
     bytes_received = total_received;
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
 /**

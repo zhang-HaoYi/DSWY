@@ -125,7 +125,7 @@ static void test_socket_basic(TestResult& tr) {
     network::socket sock(network::protocol_type::tcp, config);
 
     auto r_open = sock.open();
-    if (!r_open.success) { tr.fail("open()", r_open.error_message.c_str()); return; }
+    if (!r_open.ok()) { tr.fail("open()", r_open.error_string().c_str()); return; }
     tr.ok("open()");
 
     if (sock.get_state() == network::socket_state::opened)
@@ -135,14 +135,14 @@ static void test_socket_basic(TestResult& tr) {
 
     // 重复 open 应失败
     auto r_dup = sock.open();
-    if (!r_dup.success)
+    if (!r_dup.ok())
         tr.ok("double open rejected");
     else
         tr.fail("double open not rejected");
 
     auto r_close = sock.close();
-    if (r_close.success) tr.ok("close()");
-    else tr.fail("close()", r_close.error_message.c_str());
+    if (r_close.ok()) tr.ok("close()");
+    else tr.fail("close()", r_close.error_string().c_str());
 
     if (sock.get_state() == network::socket_state::closed)
         tr.ok("state = closed after close");
@@ -176,8 +176,8 @@ static void test_tcp_loopback(TestResult& tr) {
     });
 
     auto r_listen = server.listen(port, "127.0.0.1");
-    if (!r_listen.success) {
-        tr.fail("server listen", r_listen.error_message.c_str());
+    if (!r_listen.ok()) {
+        tr.fail("server listen", r_listen.error_string().c_str());
         return;
     }
     tr.ok("server listen");
@@ -186,8 +186,8 @@ static void test_tcp_loopback(TestResult& tr) {
 
     network::tcp_client client;
     auto r_conn = client.connect("127.0.0.1", port);
-    if (!r_conn.success) {
-        tr.fail("client connect", r_conn.error_message.c_str());
+    if (!r_conn.ok()) {
+        tr.fail("client connect", r_conn.error_string().c_str());
         server.stop();
         return;
     }
@@ -199,8 +199,8 @@ static void test_tcp_loopback(TestResult& tr) {
     auto r_send = client.send_data(
         reinterpret_cast<const uint8_t*>(send_msg.data()),
         send_msg.size());
-    if (r_send.success) tr.ok("client send");
-    else { tr.fail("client send", r_send.error_message.c_str()); server.stop(); return; }
+    if (r_send.ok()) tr.ok("client send");
+    else { tr.fail("client send", r_send.error_string().c_str()); server.stop(); return; }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     if (server_got_data.load() && received_data == send_msg)
@@ -227,15 +227,15 @@ static void test_tcp_multi_client(TestResult& tr) {
     });
 
     auto r_listen = server.listen(port, "127.0.0.1");
-    if (!r_listen.success) { tr.fail("server listen"); return; }
+    if (!r_listen.ok()) { tr.fail("server listen"); return; }
     tr.ok("server listen");
 
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
     network::tcp_client c1, c2, c3;
-    bool c1ok = c1.connect("127.0.0.1", port).success;
-    bool c2ok = c2.connect("127.0.0.1", port).success;
-    bool c3ok = c3.connect("127.0.0.1", port).success;
+    bool c1ok = c1.connect("127.0.0.1", port).ok();
+    bool c2ok = c2.connect("127.0.0.1", port).ok();
+    bool c3ok = c3.connect("127.0.0.1", port).ok();
 
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
@@ -273,12 +273,12 @@ static void test_tcp_large_transfer(TestResult& tr) {
     });
 
     auto r_listen = server.listen(port, "127.0.0.1");
-    if (!r_listen.success) { tr.fail("server listen"); return; }
+    if (!r_listen.ok()) { tr.fail("server listen"); return; }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
     network::tcp_client client;
-    if (!client.connect("127.0.0.1", port).success) {
+    if (!client.connect("127.0.0.1", port).ok()) {
         tr.fail("client connect"); server.stop(); return;
     }
 
@@ -289,8 +289,8 @@ static void test_tcp_large_transfer(TestResult& tr) {
 
     auto r_send = client.send_data(
         reinterpret_cast<const uint8_t*>(large_msg.data()), large_msg.size());
-    if (!r_send.success) {
-        tr.fail("send large data", r_send.error_message.c_str());
+    if (!r_send.ok()) {
+        tr.fail("send large data", r_send.error_string().c_str());
         client.disconnect(); server.stop(); return;
     }
 
@@ -320,9 +320,9 @@ static void test_udp_loopback(TestResult& tr) {
     network::udp_socket sock_a, sock_b;
 
     auto r_ba = sock_a.bind(port_a, "127.0.0.1");
-    if (!r_ba.success) { tr.fail("bind A", r_ba.error_message.c_str()); return; }
+    if (!r_ba.ok()) { tr.fail("bind A", r_ba.error_string().c_str()); return; }
     auto r_bb = sock_b.bind(port_b, "127.0.0.1");
-    if (!r_bb.success) { tr.fail("bind B", r_bb.error_message.c_str()); sock_a.unbind(); return; }
+    if (!r_bb.ok()) { tr.fail("bind B", r_bb.error_string().c_str()); sock_a.unbind(); return; }
     tr.ok("bind both");
 
     std::string msg = "Hello UDP!";
@@ -330,19 +330,19 @@ static void test_udp_loopback(TestResult& tr) {
     auto r_send = sock_a.send_to(dest_b,
                                   reinterpret_cast<const uint8_t*>(msg.data()),
                                   msg.size());
-    if (r_send.success) tr.ok("send A -> B");
-    else { tr.fail("send A -> B", r_send.error_message.c_str()); sock_a.unbind(); sock_b.unbind(); return; }
+    if (r_send.ok()) tr.ok("send A -> B");
+    else { tr.fail("send A -> B", r_send.error_string().c_str()); sock_a.unbind(); sock_b.unbind(); return; }
 
     uint8_t recv_buf[1024];
     size_t recv_len = 0;
     network::ipv4_address from_addr;
     auto r_recv = sock_b.receive_from(from_addr, recv_buf, sizeof(recv_buf), recv_len);
-    if (r_recv.success && recv_len > 0) {
+    if (r_recv.ok() && recv_len > 0) {
         std::string recv_msg(reinterpret_cast<char*>(recv_buf), recv_len);
         if (recv_msg == msg) tr.ok("receive at B");
         else tr.fail("receive mismatch", recv_msg.c_str());
     } else {
-        tr.fail("receive at B", r_recv.error_message.c_str());
+        tr.fail("receive at B", r_recv.error_string().c_str());
     }
 
     sock_a.unbind();
@@ -365,7 +365,7 @@ static void test_stress_tcp_concurrent(TestResult& tr) {
     });
 
     auto r_listen = server.listen(port, "127.0.0.1");
-    if (!r_listen.success) { tr.fail("server listen"); return; }
+    if (!r_listen.ok()) { tr.fail("server listen"); return; }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
@@ -375,7 +375,7 @@ static void test_stress_tcp_concurrent(TestResult& tr) {
     for (int i = 0; i < kClients; ++i) {
         auto c = std::make_unique<network::tcp_client>();
         auto r = c->connect("127.0.0.1", port);
-        if (r.success) success++;
+        if (r.ok()) success++;
         clients.push_back(std::move(c));
     }
 
@@ -430,7 +430,7 @@ static void test_stress_udp_throughput(TestResult& tr) {
     // 非阻塞读取已到达的数据
     for (int i = 0; i < kMessages; ++i) {
         auto r = sock_b.receive_from(from, buf, sizeof(buf), recv_len);
-        if (r.success && recv_len > 0) received++;
+        if (r.ok() && recv_len > 0) received++;
         else break;
     }
 

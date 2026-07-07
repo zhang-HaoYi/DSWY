@@ -37,13 +37,13 @@ public:
      * @param host 绑定地址
      * @return 操作结果
      */
-    socket_result bind(uint16_t port, const std::string& host = "0.0.0.0");
+    platform_result<void> bind(uint16_t port, const std::string& host = "0.0.0.0");
 
     /**
      * @brief 解除绑定
      * @return 操作结果
      */
-    socket_result unbind();
+    platform_result<void> unbind();
 
     /**
      * @brief 发送数据到指定地址
@@ -52,7 +52,7 @@ public:
      * @param length 数据长度
      * @return 操作结果
      */
-    socket_result send_to(const address& dest, const uint8_t* data, size_t length);
+    platform_result<void> send_to(const address& dest, const uint8_t* data, size_t length);
 
     /**
      * @brief 从指定地址接收数据
@@ -62,10 +62,10 @@ public:
      * @param bytes_received 实际接收字节数
      * @return 操作结果
      */
-    socket_result receive_from(address& sender, uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
+    platform_result<void> receive_from(address& sender, uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
 
-    socket_result send_data(const uint8_t* data, size_t length);
-    socket_result receive_data(uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
+    platform_result<void> send_data(const uint8_t* data, size_t length);
+    platform_result<void> receive_data(uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
 
     bool is_bound() const;
     uint16_t get_bound_port() const;

@@ -25,5 +25,10 @@ public:
 // 静态实例，程序启动时自动注册
 static dx12_backend_register s_dx12_register;
 
+// 强制链接函数，确保静态注册对象被包含
+void force_register() {
+    (void)s_dx12_register;
+}
+
 } // namespace directx12
 } // namespace rhi

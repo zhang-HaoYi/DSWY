@@ -186,7 +186,7 @@ inline int run_train(const train_args& args) {
     // 测试预测
     if (args.dataset == "xor") {
         print_title("XOR 验证");
-        std::vector<std::pair<float, float>> test_cases = {{0,0}, {0,1}, {1,0}, {1,1}};
+        std::vector<std::pair<float, float>> test_cases = {{0.0f,0.0f}, {0.0f,1.0f}, {1.0f,0.0f}, {1.0f,1.0f}};
         for (auto [x, y] : test_cases) {
             auto result = model.predict({x, y});
             float pred = result.output.empty() ? 0.0f : result.output[0];

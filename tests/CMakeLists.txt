@@ -1,0 +1,390 @@
+# ==============================================================================
+# Mylib 测试目录
+# 使用 debug::test 框架统一运行，同时包含各模块独立测试程序
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 依赖预查找（部分测试目标需要外部依赖才启用）
+# ------------------------------------------------------------------------------
+find_package(httplib QUIET)
+find_package(nlohmann_json QUIET)
+find_package(OpenCV QUIET)
+find_package(OpenGL QUIET)
+find_package(glfw3 QUIET)
+find_package(SDL2 QUIET)
+
+# ------------------------------------------------------------------------------
+# 便捷函数：创建链接 mylib_debug_test 的可执行测试并注册到 CTest
+# ------------------------------------------------------------------------------
+function(debug_add_test TARGET_NAME)
+    add_executable(${TARGET_NAME} ${ARGN})
+    target_link_libraries(${TARGET_NAME} PRIVATE mylib_debug_test)
+    add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
+endfunction()
+
+# ------------------------------------------------------------------------------
+# 框架自身示例测试
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_debug_test_sample
+    SOURCES test_debug_test_sample.cpp
+    DEPENDS debug_test
+)
+add_test(NAME test_debug_test_sample COMMAND test_debug_test_sample)
+
+# ------------------------------------------------------------------------------
+# 通用辅助：为简单模块测试创建目标并注册 CTest
+# ------------------------------------------------------------------------------
+function(mylib_add_simple_test TARGET_NAME)
+    mylib_add_executable(
+        NAME ${TARGET_NAME}
+        SOURCES ${TARGET_NAME}.cpp
+        DEPENDS ${ARGN}
+    )
+    add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
+endfunction()
+
+# ------------------------------------------------------------------------------
+# 基础模块测试
+# ------------------------------------------------------------------------------
+mylib_add_simple_test(test_message      message)
+mylib_add_simple_test(test_message_fmt  message)
+mylib_add_simple_test(test_id           id)
+mylib_add_simple_test(test_file         file)
+mylib_add_simple_test(test_thread       thread)
+mylib_add_simple_test(test_config       config)
+
+# ------------------------------------------------------------------------------
+# 通信/网络模块测试
+# ------------------------------------------------------------------------------
+mylib_add_simple_test(test_network        network)
+mylib_add_simple_test(test_network_api    network)
+mylib_add_simple_test(test_communication  communication)
+mylib_add_simple_test(test_adb            adb)
+mylib_add_simple_test(test_python         python)
+mylib_add_simple_test(test_ffmpeg         ffmpeg)
+mylib_add_simple_test(test_ffmpeg_error   ffmpeg)
+
+# httplib 对照测试（仅当依赖可用时编译）
+if(httplib_FOUND)
+    mylib_add_executable(
+        NAME test_httplib_direct
+        SOURCES test_httplib_direct.cpp
+        EXTERNAL_DEPS httplib
+    )
+    target_compile_options(test_httplib_direct PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W3>)
+    add_test(NAME test_httplib_direct COMMAND test_httplib_direct)
+endif()
+
+# aria2 测试（依赖可用时使用完整实现，否则使用降级实现）
+if(nlohmann_json_FOUND AND httplib_FOUND)
+    mylib_add_simple_test(test_aria2 aria2)
+    target_compile_definitions(test_aria2 PRIVATE MYLIB_ARIA2_DEPS_AVAILABLE)
+else()
+    mylib_add_simple_test(test_aria2 message)
+endif()
+
+# ------------------------------------------------------------------------------
+# AI / CV 模块测试
+# ------------------------------------------------------------------------------
+mylib_add_simple_test(test_ai_network     ai_network ai_network_gpu)
+mylib_add_simple_test(test_network_minimal ai_network ai_network_gpu)
+mylib_add_simple_test(test_train_debug    ai_network ai_network_gpu)
+mylib_add_simple_test(test_image_hash     CV_frame id)
+
+# YOLOv8 测试
+mylib_add_executable(
+    NAME test_yolov8
+    SOURCES test_yolov8.cpp
+    DEPENDS ai_network ai_network_gpu
+)
+target_compile_options(test_yolov8 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_yolov8 COMMAND test_yolov8)
+
+# GPU 反向传播正确性测试（RHI 多后端验证）
+mylib_add_executable(
+    NAME test_gpu_backward
+    SOURCES test_gpu_backward.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug
+)
+target_link_libraries(test_gpu_backward PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_backward PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_gpu_backward PRIVATE USE_GLFW)
+add_test(NAME test_gpu_backward COMMAND test_gpu_backward)
+
+# CV_frame 测试（OpenCV 可用时启用真实功能，否则降级）
+if(OpenCV_FOUND)
+    mylib_add_simple_test(test_CV_frame CV_frame)
+    target_compile_definitions(test_CV_frame PRIVATE CV_FRAME_ENABLED)
+else()
+    mylib_add_simple_test(test_CV_frame message)
+endif()
+
+# CV_frame GPU 后端测试
+if(OpenCV_FOUND AND OpenGL_FOUND AND glfw3_FOUND)
+    mylib_add_executable(
+        NAME test_cv_frame_gpu
+        SOURCES test_cv_frame_gpu.cpp
+        DEPENDS CV_frame
+    )
+    target_link_libraries(test_cv_frame_gpu PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_cv_frame_gpu>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+        ${OpenCV_LIBS}
+    )
+    target_compile_definitions(test_cv_frame_gpu PRIVATE
+        CV_FRAME_GPU_ENABLED
+        CV_FRAME_GPU_COMPILATION
+        USE_GLFW
+    )
+    add_test(NAME test_cv_frame_gpu COMMAND test_cv_frame_gpu)
+else()
+    mylib_add_simple_test(test_cv_frame_gpu message)
+endif()
+
+# ------------------------------------------------------------------------------
+# RHI / WebUI 模块测试
+# ------------------------------------------------------------------------------
+mylib_add_simple_test(test_rhi              rhi)
+mylib_add_simple_test(test_resource_manager rhi)
+mylib_add_simple_test(test_webui_types      rhi)
+mylib_add_simple_test(test_webui_buffer     rhi)
+mylib_add_simple_test(test_webui_texture    rhi)
+mylib_add_simple_test(test_webui_device     rhi)
+mylib_add_simple_test(test_http_server      rhi)
+mylib_add_simple_test(test_websocket_server rhi)
+mylib_add_simple_test(test_command_queue    rhi)
+mylib_add_simple_test(test_command_bridge   rhi)
+
+# RHI WebUI 后端可视化测试
+mylib_add_executable(
+    NAME test_rhi_web
+    SOURCES test_rhi_web.cpp
+    DEPENDS rhi message
+)
+target_include_directories(test_rhi_web PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_rhi_web COMMAND test_rhi_web)
+
+# RHI DirectX12 后端（Windows 专用）
+if(WIN32)
+    mylib_add_simple_test(test_rhi_dx12 rhi_dx12)
+endif()
+
+# RHI OpenGL 后端
+if(OpenGL_FOUND AND glfw3_FOUND)
+    mylib_add_simple_test(test_rhi_opengl rhi_opengl)
+else()
+    mylib_add_simple_test(test_rhi_opengl message)
+endif()
+
+# ------------------------------------------------------------------------------
+# UI 模块测试
+# ------------------------------------------------------------------------------
+# 终端 UI 测试
+mylib_add_simple_test(test_terminal_ui message)
+
+# Window UI 统一流式测试程序
+mylib_add_executable(
+    NAME test_window_ui
+    SOURCES test_window_ui.cpp
+    DEPENDS ui_core message
+)
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_link_libraries(test_window_ui PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+    )
+    target_compile_definitions(test_window_ui PRIVATE MYLIB_UI_SDL2_ENABLED)
+elseif(TARGET mylib_ui_rhi)
+    target_link_libraries(test_window_ui PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+    )
+    target_compile_definitions(test_window_ui PRIVATE MYLIB_UI_RHI_ENABLED)
+endif()
+add_test(NAME test_window_ui COMMAND test_window_ui)
+
+# ------------------------------------------------------------------------------
+# message 进阶测试
+# ------------------------------------------------------------------------------
+if(TARGET mylib_message_node)
+    mylib_add_simple_test(test_message_node message_node)
+
+    mylib_add_executable(
+        NAME test_message_bus
+        SOURCES test_message_bus.cpp
+        DEPENDS message_node
+    )
+    add_test(NAME test_message_bus COMMAND test_message_bus)
+endif()
+
+mylib_add_executable(
+    NAME test_message_comprehensive
+    SOURCES test_message_comprehensive.cpp
+    DEPENDS message
+)
+target_compile_options(test_message_comprehensive PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+if(TARGET mylib_message_node)
+    target_link_libraries(test_message_comprehensive PRIVATE mylib_message_node)
+    target_compile_definitions(test_message_comprehensive PRIVATE MYLIB_NODE_ENABLED)
+endif()
+add_test(NAME test_message_comprehensive COMMAND test_message_comprehensive)
+
+# ------------------------------------------------------------------------------
+# Whisper 测试（仅当 mylib_whisper 目标存在时构建，并复制运行时资源）
+# ------------------------------------------------------------------------------
+if(TARGET mylib_whisper)
+    mylib_add_executable(
+        NAME test_whisper
+        SOURCES test_whisper.cpp
+        DEPENDS whisper
+    )
+    add_custom_command(TARGET test_whisper POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:test_whisper>/res/bin/whisper-runtime"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/res/bin/whisper-runtime/whisper_worker.exe"
+            "$<TARGET_FILE_DIR:test_whisper>/res/bin/whisper-runtime/whisper_worker.exe"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:test_whisper>/res/models/whisper"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:test_whisper>/res/tmp"
+        COMMENT "whisper: 复制 res 目录到 test_whisper 输出目录"
+    )
+    add_test(NAME test_whisper COMMAND test_whisper)
+endif()
+
+# ------------------------------------------------------------------------------
+# 无特殊依赖的独立测试
+# ------------------------------------------------------------------------------
+mylib_add_executable(NAME test_simple SOURCES test_simple.cpp)
+add_test(NAME test_simple COMMAND test_simple)
+
+mylib_add_executable(NAME test_concept_api SOURCES test_concept_api.cpp)
+add_test(NAME test_concept_api COMMAND test_concept_api)
+
+# ------------------------------------------------------------------------------
+# my-cloud 私有云系统测试（源文件位于 examples/my-cloud/src）
+# ------------------------------------------------------------------------------
+set(MYCLOUD_DIR "${CMAKE_SOURCE_DIR}/examples/my-cloud")
+set(MYCLOUD_INCLUDE_DIRS
+    ${MYCLOUD_DIR}/include
+    ${MYCLOUD_DIR}/src
+)
+set(MYCLOUD_CLIENT_UI_SRC
+    ${MYCLOUD_DIR}/src/client/ui/main_window.cpp
+    ${MYCLOUD_DIR}/src/client/ui/file_list_widget.cpp
+)
+set(MYCLOUD_CLIENT_NETWORK_SRC
+    ${MYCLOUD_DIR}/src/client/network/api_client.cpp
+)
+set(MYCLOUD_SERVER_API_SRC
+    ${MYCLOUD_DIR}/src/server/api/api_server.cpp
+)
+set(MYCLOUD_SERVER_STORAGE_SRC
+    ${MYCLOUD_DIR}/src/server/storage/storage_manager.cpp
+)
+set(MYCLOUD_SERVER_DATABASE_SRC
+    ${MYCLOUD_DIR}/src/server/database/database.cpp
+)
+
+# my-cloud 通用 UI 后端链接辅助
+function(_mycloud_link_ui_backend TARGET_NAME)
+    if(SDL2_FOUND OR TARGET SDL2::SDL2)
+        target_link_libraries(${TARGET_NAME} PRIVATE
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+        )
+        target_compile_definitions(${TARGET_NAME} PRIVATE MYLIB_UI_SDL2_ENABLED)
+    elseif(TARGET mylib_ui_rhi)
+        target_link_libraries(${TARGET_NAME} PRIVATE
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+        )
+        target_compile_definitions(${TARGET_NAME} PRIVATE MYLIB_UI_RHI_ENABLED)
+    endif()
+endfunction()
+
+# 集成测试
+mylib_add_executable(
+    NAME test_integration
+    SOURCES test_integration.cpp
+        ${MYCLOUD_CLIENT_UI_SRC}
+        ${MYCLOUD_CLIENT_NETWORK_SRC}
+        ${MYCLOUD_SERVER_API_SRC}
+        ${MYCLOUD_SERVER_STORAGE_SRC}
+        ${MYCLOUD_SERVER_DATABASE_SRC}
+    DEPENDS ui_core message file network config id rhi rhi_opengl
+)
+target_include_directories(test_integration PRIVATE ${MYCLOUD_INCLUDE_DIRS})
+_mycloud_link_ui_backend(test_integration)
+add_test(NAME test_integration COMMAND test_integration)
+
+# UI 初始化测试
+mylib_add_executable(
+    NAME test_ui_init
+    SOURCES test_ui_init.cpp
+    DEPENDS ui_core message
+)
+target_include_directories(test_ui_init PRIVATE ${MYCLOUD_INCLUDE_DIRS})
+_mycloud_link_ui_backend(test_ui_init)
+add_test(NAME test_ui_init COMMAND test_ui_init)
+
+# API 服务器测试
+mylib_add_executable(
+    NAME test_api
+    SOURCES test_api.cpp
+        ${MYCLOUD_SERVER_API_SRC}
+        ${MYCLOUD_SERVER_STORAGE_SRC}
+        ${MYCLOUD_SERVER_DATABASE_SRC}
+    DEPENDS network file config message thread id rhi
+)
+target_include_directories(test_api PRIVATE ${MYCLOUD_INCLUDE_DIRS})
+add_test(NAME test_api COMMAND test_api)
+
+# 客户端网络测试
+mylib_add_executable(
+    NAME test_client_network
+    SOURCES test_client_network.cpp
+        ${MYCLOUD_CLIENT_NETWORK_SRC}
+    DEPENDS network message config
+)
+target_include_directories(test_client_network PRIVATE ${MYCLOUD_INCLUDE_DIRS})
+add_test(NAME test_client_network COMMAND test_client_network)
+
+# 客户端 UI 测试
+mylib_add_executable(
+    NAME test_client_ui
+    SOURCES test_client_ui.cpp
+        ${MYCLOUD_CLIENT_UI_SRC}
+        ${MYCLOUD_CLIENT_NETWORK_SRC}
+    DEPENDS ui_core message file config id
+)
+target_include_directories(test_client_ui PRIVATE ${MYCLOUD_INCLUDE_DIRS})
+_mycloud_link_ui_backend(test_client_ui)
+add_test(NAME test_client_ui COMMAND test_client_ui)
+
+# 数据库测试
+mylib_add_executable(
+    NAME test_database
+    SOURCES test_database.cpp
+        ${MYCLOUD_SERVER_DATABASE_SRC}
+    DEPENDS message thread
+)
+target_include_directories(test_database PRIVATE ${MYCLOUD_INCLUDE_DIRS})
+if(TARGET nlohmann_json::nlohmann_json)
+    target_link_libraries(test_database PRIVATE nlohmann_json::nlohmann_json)
+endif()
+add_test(NAME test_database COMMAND test_database)
+
+# 存储管理测试
+mylib_add_executable(
+    NAME test_storage
+    SOURCES test_storage.cpp
+        ${MYCLOUD_SERVER_STORAGE_SRC}
+        ${MYCLOUD_SERVER_DATABASE_SRC}
+    DEPENDS file message thread config
+)
+target_include_directories(test_storage PRIVATE ${MYCLOUD_INCLUDE_DIRS})
+add_test(NAME test_storage COMMAND test_storage)

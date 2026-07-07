@@ -35,8 +35,8 @@ bool http_server::start() {
         });
 
     auto result = server_->listen(port_);
-    if (!result.success) {
-        print(MES::_err, "<http_server> Listen failed: " + result.error_message);
+    if (!result.ok()) {
+        print(MES::_err, "<http_server> Listen failed: " + result.error_string());
         return false;
     }
 
@@ -78,7 +78,7 @@ void http_server::handle_client(network::handle_type client_socket, const networ
         size_t bytes_received = 0;
         auto result = client.receive_data(buffer, sizeof(buffer), bytes_received);
 
-        if (!result.success || bytes_received == 0) {
+        if (!result.ok() || bytes_received == 0) {
             break;
         }
 

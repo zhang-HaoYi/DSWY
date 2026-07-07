@@ -1,40 +1,55 @@
 // test_gpu_backward.cpp - GPU反向传播正确性测试
-// 验证GPU着色器结果与CPU实现一致，误差阈值1e-4
+// 验证GPU着色器结果与CPU实现一致，完全通过RHI抽象层调度
 
 #include "AI/network/Compatible/compatible_gpu_backend.h"
-#include "rhi/backend_registry.h"
+#include "rhi/force_register_all.h"
 #include "debug/debug.hpp"
 #include <iostream>
 #include <vector>
 #include <cmath>
 #include <cassert>
 #include <random>
+#include <iomanip>
 
-// 确保OpenGL后端注册对象被链接
-#ifdef AI_GPU_ENABLED
-// 前向声明OpenGL注册函数
-namespace rhi { namespace opengl { void force_register(); } }
-#endif
+static std::string g_backend_name = "none";
 
 bool compare_vectors(const std::vector<float>& a, const std::vector<float>& b, float threshold = 1e-3f) {
     if (a.size() != b.size()) {
         std::cerr << "  Size mismatch: " << a.size() << " vs " << b.size() << std::endl;
-        debug::print_stack_trace();
         return false;
     }
     for (size_t i = 0; i < a.size(); i++) {
         if (std::abs(a[i] - b[i]) > threshold) {
             std::cerr << "  Mismatch at index " << i << ": " << a[i] << " vs " << b[i]
                       << " (diff=" << std::abs(a[i] - b[i]) << ")" << std::endl;
-            debug::print_stack_trace();
             return false;
         }
     }
     return true;
 }
 
+void print_stats(const std::vector<float>& cpu, const std::vector<float>& gpu, const char* name) {
+    float max_diff = 0.0f;
+    size_t worst_idx = 0;
+    for (size_t i = 0; i < cpu.size(); i++) {
+        float d = std::abs(cpu[i] - gpu[i]);
+        if (d > max_diff) { max_diff = d; worst_idx = i; }
+    }
+    std::cout << "  [" << name << "]  elements=" << cpu.size()
+              << "  max_diff=" << std::scientific << std::setprecision(2) << max_diff
+              << std::fixed << std::setprecision(6)
+              << "  @idx=" << worst_idx
+              << "  cpu=" << cpu[worst_idx] << "  gpu=" << gpu[worst_idx] << std::endl;
+    std::cout << "  [" << name << "]  cpu[0..3]: ";
+    for (int i = 0; i < 4 && i < (int)cpu.size(); i++) std::cout << cpu[i] << " ";
+    std::cout << std::endl;
+    std::cout << "  [" << name << "]  gpu[0..3]: ";
+    for (int i = 0; i < 4 && i < (int)gpu.size(); i++) std::cout << gpu[i] << " ";
+    std::cout << std::endl;
+}
+
 void test_conv2d_backward() {
-    std::cout << "Testing Conv2d Backward..." << std::endl;
+    std::cout << "\n--- Conv2d Backward ---" << std::endl;
 
     int batch = 1, C = 3, K = 3;
     int H = 8, W = 8;
@@ -49,6 +64,10 @@ void test_conv2d_backward() {
     for (auto& v : input) v = dist(gen);
     for (auto& v : weights) v = dist(gen);
     for (auto& v : grad_output) v = dist(gen);
+
+    std::cout << "  backend=" << g_backend_name
+              << "  input=" << batch << "x" << C << "x" << H << "x" << W
+              << "  kernel=" << K << "x" << K << "  padding=SAME" << std::endl;
 
     // CPU backward
     std::vector<float> cpu_grad_input(batch * C * H * W, 0.0f);
@@ -75,10 +94,7 @@ void test_conv2d_backward() {
         }
     }
 
-    // GPU manager
-#ifdef AI_GPU_ENABLED
-    rhi::opengl::force_register();
-#endif
+    // GPU — 通过 RHI 抽象层，无后端特定词汇
     AI::network::compatible::compatible_gpu_manager::instance().initialize();
 
     std::vector<float> gpu_grad_input(batch * C * H * W, 0.0f);
@@ -89,31 +105,21 @@ void test_conv2d_backward() {
         input, weights, grad_output,
         gpu_grad_input, gpu_grad_weights, gpu_grad_bias,
         batch, C, C, H, W, K, 1, K/2, out_H, out_W);
-    bool ok = r.ok();
 
-    if (ok) {
-        // 诊断输出：显示前几个值的对比
-        std::cout << "  CPU grad_input[0..3]: ";
-        for (int i = 0; i < 4 && i < (int)cpu_grad_input.size(); i++)
-            std::cout << cpu_grad_input[i] << " ";
-        std::cout << std::endl;
-        std::cout << "  GPU grad_input[0..3]: ";
-        for (int i = 0; i < 4 && i < (int)gpu_grad_input.size(); i++)
-            std::cout << gpu_grad_input[i] << " ";
-        std::cout << std::endl;
-
+    if (r.ok()) {
+        print_stats(cpu_grad_input, gpu_grad_input, "grad_input");
         if (!compare_vectors(cpu_grad_input, gpu_grad_input)) {
-            std::cout << "  FAIL - values mismatch" << std::endl;
+            std::cout << "  >> FAIL (grad_input mismatch)" << std::endl;
         } else {
-            std::cout << "  PASS" << std::endl;
+            std::cout << "  >> PASS" << std::endl;
         }
     } else {
-        std::cout << "  SKIP (GPU not available)" << std::endl;
+        std::cout << "  >> SKIP (" << r.error_string() << ")" << std::endl;
     }
 }
 
 void test_maxpool_backward() {
-    std::cout << "Testing MaxPool2d Backward..." << std::endl;
+    std::cout << "\n--- MaxPool2d Backward ---" << std::endl;
 
     int batch = 1, C = 3, H = 8, W = 8;
     int pool_size = 2, pool_stride = 2;
@@ -126,6 +132,10 @@ void test_maxpool_backward() {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     for (auto& v : input) v = dist(gen);
     for (auto& v : grad_output) v = dist(gen);
+
+    std::cout << "  backend=" << g_backend_name
+              << "  input=" << batch << "x" << C << "x" << H << "x" << W
+              << "  pool=" << pool_size << "  stride=" << pool_stride << std::endl;
 
     // CPU backward
     std::vector<float> cpu_grad_input(batch * C * H * W, 0.0f);
@@ -152,32 +162,24 @@ void test_maxpool_backward() {
         }
     }
 
-    // GPU manager
-#ifdef AI_GPU_ENABLED
-    rhi::opengl::force_register();
-#endif
     AI::network::compatible::compatible_gpu_manager::instance().initialize();
 
     std::vector<float> gpu_grad_input(batch * C * H * W, 0.0f);
     auto r = AI::network::compatible::compatible_gpu_manager::instance().run_maxpool_backward(
         input, grad_output, gpu_grad_input,
         C, H, W, pool_size, pool_stride, out_H, out_W);
-    bool ok = r.ok();
 
-    if (ok) {
+    if (r.ok()) {
+        print_stats(cpu_grad_input, gpu_grad_input, "grad_input");
         bool match = compare_vectors(cpu_grad_input, gpu_grad_input);
-        if (match) {
-            std::cout << "  PASS" << std::endl;
-        } else {
-            std::cout << "  FAIL - maxpool backward mismatch" << std::endl;
-        }
+        std::cout << "  >> " << (match ? "PASS" : "FAIL") << std::endl;
     } else {
-        std::cout << "  SKIP (GPU not available)" << std::endl;
+        std::cout << "  >> SKIP (" << r.error_string() << ")" << std::endl;
     }
 }
 
 void test_activation_backward() {
-    std::cout << "Testing Activation Backward (ReLU)..." << std::endl;
+    std::cout << "\n--- Activation Backward (ReLU) ---" << std::endl;
 
     int N = 256;
     std::vector<float> input(N);
@@ -188,37 +190,31 @@ void test_activation_backward() {
     for (auto& v : input) v = dist(gen);
     for (auto& v : grad_output) v = dist(gen);
 
+    std::cout << "  backend=" << g_backend_name << "  N=" << N << "  act_type=ReLU(0)" << std::endl;
+
     // CPU backward (ReLU)
     std::vector<float> cpu_grad_input(N);
     for (int i = 0; i < N; i++) {
         cpu_grad_input[i] = (input[i] > 0) ? grad_output[i] : 0.0f;
     }
 
-    // GPU manager
-#ifdef AI_GPU_ENABLED
-    rhi::opengl::force_register();
-#endif
     AI::network::compatible::compatible_gpu_manager::instance().initialize();
 
     std::vector<float> gpu_grad_input(N);
     auto r = AI::network::compatible::compatible_gpu_manager::instance().run_activation_backward(
         input, grad_output, gpu_grad_input, N, 0);
-    bool ok = r.ok();
 
-    if (ok) {
+    if (r.ok()) {
+        print_stats(cpu_grad_input, gpu_grad_input, "grad_input");
         bool match = compare_vectors(cpu_grad_input, gpu_grad_input);
-        if (match) {
-            std::cout << "  PASS" << std::endl;
-        } else {
-            std::cout << "  FAIL - activation backward mismatch" << std::endl;
-        }
+        std::cout << "  >> " << (match ? "PASS" : "FAIL") << std::endl;
     } else {
-        std::cout << "  SKIP (GPU not available)" << std::endl;
+        std::cout << "  >> SKIP (" << r.error_string() << ")" << std::endl;
     }
 }
 
 void test_maxpool_forward() {
-    std::cout << "Testing MaxPool2d Forward (GPU vs CPU @1e-5)..." << std::endl;
+    std::cout << "\n--- MaxPool2d Forward ---" << std::endl;
 
     int batch = 1, C = 2, H = 8, W = 8;
     int pool_size = 2;
@@ -228,7 +224,11 @@ void test_maxpool_forward() {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     for (auto& v : input) v = dist(gen);
 
-    // CPU forward (Same-padding MaxPool: output size = input size)
+    std::cout << "  backend=" << g_backend_name
+              << "  input=" << batch << "x" << C << "x" << H << "x" << W
+              << "  pool=" << pool_size << "  padding=SAME" << std::endl;
+
+    // CPU forward
     std::vector<float> cpu_output(batch * C * H * W);
     for (int b = 0; b < batch; b++)
         for (int c = 0; c < C; c++)
@@ -246,29 +246,26 @@ void test_maxpool_forward() {
                     cpu_output[((b * C + c) * H + h) * W + w] = max_val;
                 }
 
-#ifdef AI_GPU_ENABLED
-    rhi::opengl::force_register();
-#endif
     AI::network::compatible::compatible_gpu_manager::instance().initialize();
 
     std::vector<float> gpu_output(batch * C * H * W);
     auto r = AI::network::compatible::compatible_gpu_manager::instance().run_max_pool_same(
         input, gpu_output, batch, C, H, W, pool_size);
-    bool ok = r.ok();
 
-    if (ok) {
+    if (r.ok()) {
+        print_stats(cpu_output, gpu_output, "output");
         if (!compare_vectors(cpu_output, gpu_output, 1e-5f)) {
-            std::cout << "  FAIL - maxpool forward mismatch" << std::endl;
+            std::cout << "  >> FAIL" << std::endl;
         } else {
-            std::cout << "  PASS" << std::endl;
+            std::cout << "  >> PASS" << std::endl;
         }
     } else {
-        std::cout << "  SKIP (GPU not available)" << std::endl;
+        std::cout << "  >> SKIP (" << r.error_string() << ")" << std::endl;
     }
 }
 
 void test_sigmoid_forward() {
-    std::cout << "Testing Sigmoid Forward (GPU vs CPU @1e-5)..." << std::endl;
+    std::cout << "\n--- Sigmoid Forward ---" << std::endl;
 
     int N = 512;
     std::vector<float> input(N);
@@ -276,40 +273,58 @@ void test_sigmoid_forward() {
     std::uniform_real_distribution<float> dist(-5.0f, 5.0f);
     for (auto& v : input) v = dist(gen);
 
+    std::cout << "  backend=" << g_backend_name << "  N=" << N << "  range=[-5,5]" << std::endl;
+
     // CPU sigmoid
     std::vector<float> cpu_output(N);
     for (int i = 0; i < N; i++)
         cpu_output[i] = 1.0f / (1.0f + std::exp(-input[i]));
 
-    // GPU sigmoid
-#ifdef AI_GPU_ENABLED
-    rhi::opengl::force_register();
-#endif
     AI::network::compatible::compatible_gpu_manager::instance().initialize();
 
     std::vector<float> gpu_output(N);
     auto r = AI::network::compatible::compatible_gpu_manager::instance().run_sigmoid(input, gpu_output);
-    bool ok = r.ok();
 
-    if (ok) {
+    if (r.ok()) {
+        print_stats(cpu_output, gpu_output, "output");
         if (!compare_vectors(cpu_output, gpu_output, 1e-5f)) {
-            std::cout << "  FAIL - sigmoid forward mismatch" << std::endl;
+            std::cout << "  >> FAIL" << std::endl;
         } else {
-            std::cout << "  PASS" << std::endl;
+            std::cout << "  >> PASS" << std::endl;
         }
     } else {
-        std::cout << "  SKIP (GPU not available)" << std::endl;
+        std::cout << "  >> SKIP (" << r.error_string() << ")" << std::endl;
     }
 }
 
 int main() {
     debug::install_default_assert_handler();
-    std::cout << "=== GPU Backward & Forward Correctness Tests ===" << std::endl;
+    std::cout << "=== GPU Backward & Forward Correctness Tests (RHI Multi-Backend) ===" << std::endl;
+
+    // 统一注册所有可用后端
+    int n = rhi::force_register_all();
+    std::cout << "Registered " << n << " backend(s)" << std::endl;
+
+    // 通过 RHI 自动选择最优后端
+    AI::network::compatible::compatible_gpu_manager::instance().initialize();
+    auto bt = AI::network::compatible::compatible_gpu_manager::instance().get_backend_type();
+    switch (bt) {
+        case AI::network::gpu::gpu_backend_type::opengl:    g_backend_name = "OpenGL"; break;
+        case AI::network::gpu::gpu_backend_type::directx12: g_backend_name = "DirectX12"; break;
+        default: g_backend_name = "none (CPU fallback)"; break;
+    }
+
+    std::cout << "Selected backend: " << g_backend_name << std::endl;
+    std::cout << "===========================================================" << std::endl;
+
+    // 每个测试独立 initialize（幂等），这样可以看到各测试精确的后端选择
     test_maxpool_forward();
     test_sigmoid_forward();
     test_conv2d_backward();
     test_maxpool_backward();
     test_activation_backward();
-    std::cout << "All tests passed!" << std::endl;
+
+    std::cout << "\n===========================================================" << std::endl;
+    std::cout << "All tests completed. Backend: " << g_backend_name << std::endl;
     return 0;
 }

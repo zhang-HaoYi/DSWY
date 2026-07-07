@@ -208,3 +208,48 @@ grep -rn "gl_context.h\|dx12_" include/CV_frame/ → 无输出
 ### 修复
 - OpenGL backend 侧：`float*→uint32_t*` + `glProgramUniform1f→glProgramUniform1i`
 - GLSL 着色器侧：uniform 重命名为 `push_constant_1_N` 匹配后端约定
+
+---
+
+## DX12 Compute 全零问题
+
+**发现日期**: 2026-07-07
+**状态**: 🔴 未修复
+
+### 现象
+通过 `rhi::context_factory::create(backend_type::directx12)` 创建 DX12 后端后，所有 compute shader dispatch 输出全零。OpenGL 后端通过同一 RHI 路径正常工作（5 项测试全部 PASS）。
+
+### 日志证据
+```
+[LOG] DX12_Staging_Buffer: 上传数据到GPU        ← upload 成功
+[LOG] DX12_Compute_Pipeline: 计算根签名创建成功   ← 编译成功
+[LOG] DX12_Command_Buffer: 提交命令并等待GPU完成   ← 无 timeout
+[LOG] DX12_Staging_Buffer: 从GPU下载数据          ← download 成功
+```
+D3D12 调试层无任何 validation error。
+
+### 测试环境
+- GPU: NVIDIA GeForce RTX 5060 Laptop GPU
+- 驱动: 596.49
+- D3D12 调试层: 已启用
+
+### 疑似根因
+
+#### 1. Descriptor heap 跨度 < 根签名 register 跨度
+- `compute_shader_dispatcher` 的 descriptor set layout 只包含 dispatcher 实际绑定的 buffer 数量（如 2 个 storage_buffer）
+- Shader 反射出的 UAV register 可能更多（如 max_pool2d_same HLSL 反射出 u0/u1/u2，但只绑定了 binding 0/1）
+- 根签名的 UAV descriptor table 覆盖 u0-u2，但 descriptor heap 只分配了 2 个 slot，heap[2] 越界访问
+
+#### 2. UAV 描述符排列顺序不确定
+- `dx12_descriptor_set::update_descriptor_heaps()` 遍历 `std::unordered_map<uint32_t, binding_data>` 按 binding index 顺序创建 UAV 描述符
+- 根签名的 register 映射（u0/u1/u2）依赖 heap 中固定偏移，但 `unordered_map` 迭代顺序无法保证与 binding index 一致
+
+#### 3. Root constant 数量不匹配
+- Shader 反射出 cbuffer `PoolParams` size=32（8 个 int），根签名设置为 `Num32BitValues=8`
+- Dispatcher 只传 5 个 push constants → `SetComputeRoot32BitConstants(1, 5, ...)`，剩余 3 个值为 undefined
+
+### 相关代码位置
+- `include/rhi/directx12/dx12_descriptor_set.h:313-345` — `update_descriptor_heaps()` storage_buffer UAV 创建
+- `include/rhi/directx12/dx12_pipeline.h:336-446` — `create_compute_root_signature()` 根签名创建
+- `include/rhi/directx12/dx12_command.h:414-488` — compute pipeline binding + dispatch
+- `include/rhi/compute_shader.h:309-355` — compute dispatcher dispatch() 流程

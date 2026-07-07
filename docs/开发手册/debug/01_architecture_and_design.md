@@ -115,3 +115,90 @@ mylib_debug
 ```
 
 `mylib_message` 是公开依赖，但 debug 模块的 crash-safe 路径**不依赖** `message::print()`，直接使用 raw `WriteFile` / `write(2)` 输出，确保崩溃时的可用性。
+
+## 7. debug::test 测试框架架构
+
+### 7.1 设计目标
+
+1. **轻量无依赖**：核心框架仅依赖标准 C++ 与 debug 模块栈回溯
+2. **自动注册**：测试用例通过宏在全局对象构造期自动注册，无需手动维护列表
+3. **断言失败带栈**：`EXPECT_*` / `ASSERT_*` 失败时自动捕获并打印调用栈，快速定位问题
+4. **崩溃拦截**：集成 SEH（Windows）/ 信号（POSIX），支持死亡测试与崩溃恢复
+5. **兼容既有测试**：可作为独立头文件使用，也可逐步迁移旧测试程序
+
+### 7.2 层次架构
+
+```
+用户测试代码
+        │
+        ▼
+┌─────────────────────────────┐
+│  DEBUG_TEST / EXPECT_*      │  ← include/debug/test/test_assertions.h
+│  / ASSERT_* / EXPECT_DEATH  │
+├─────────────────────────────┤
+│  test_case / test_registry  │  ← include/debug/test/test_case.h
+│                             │     include/debug/test/test_registry.h
+├─────────────────────────────┤
+│  test_runner                │  ← include/debug/test/test_runner.h
+├─────────────────────────────┤
+│  test_death / crash_handler │  ← include/debug/test/test_death.h
+│                             │     include/debug/test/test_crash_handler.h
+├─────────────────────────────┤
+│  debug::stack_trace         │  ← include/debug/stacktrace.hpp
+├─────────────────────────────┤
+│  stacktrace_win / _posix    │
+└─────────────────────────────┘
+```
+
+### 7.3 自动注册机制
+
+`DEBUG_TEST(套件, 用例)` 展开后生成一个静态匿名命名空间中的测试函数与一个全局 `test_case_register` 对象。该对象在程序启动时构造函数内将用例注册到全局 `test_registry`：
+
+```cpp
+#define DEBUG_TEST(suite, name) \
+    static void debug_test_##suite##_##name(); \
+    static const ::debug::test::test_case_register \
+        debug_test_reg_##suite##_##name( \
+            #suite, #name, &debug_test_##suite##_##name); \
+    static void debug_test_##suite##_##name()
+```
+
+运行器 `run_all_tests()` 遍历注册表，逐个执行测试函数并汇总结果。
+
+### 7.4 崩溃拦截与死亡测试
+
+- **Windows**：使用 `__try` / `__except(SEH)` 拦截访问违规、除零等结构化异常
+- **POSIX**：注册 `SIGSEGV`、`SIGABRT`、`SIGFPE`、`SIGILL` 信号处理器，通过 `siglongjmp` 恢复
+- **死亡测试**：在子线程（或受保护上下文）中执行被测语句，若发生崩溃则视为符合预期；崩溃信息通过正则匹配验证
+
+### 7.5 断言失败处理流程
+
+```
+EXPECT_EQ(a, b) 失败
+        │
+        ▼
+打印失败信息（表达式、实际值、源文件行号）
+        │
+        ▼
+捕获当前栈回溯
+        │
+        ▼
+调用 debug::stack_trace::to_string() 惰性解析符号
+        │
+        ▼
+输出到 stderr
+        │
+        ▼
+记录失败（非致命：继续执行；致命：抛出测试异常终止当前用例）
+```
+
+### 7.6 模块依赖
+
+```
+mylib_debug_test
+    │
+    ├── mylib_debug  (栈回溯 / 符号解析)
+    │
+    └── [Windows] dbghelp.lib  (外部)
+        [POSIX]   libdl        (外部)
+```

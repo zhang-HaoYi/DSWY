@@ -94,8 +94,8 @@ bool http_server::start() {
         });
 
     auto result = tcp_server_->listen(config_.port, config_.host, config_.backlog);
-    if (!result.success) {
-        print(MES::_err, "<HTTP_Server> Failed to start: " + result.error_message);
+    if (!result.ok()) {
+        print(MES::_err, "<HTTP_Server> Failed to start: " + result.error_string());
         return false;
     }
 

@@ -31,11 +31,12 @@ void queue_transport::advertise_service(const std::string& name,
     services_[name] = std::move(handler);
 }
 
-std::string queue_transport::call_service(const std::string& host, int port,
+std::string queue_transport::call_service([[maybe_unused]] const std::string& host,
+                                            [[maybe_unused]] int port,
                                             const std::string& service_name,
                                             const std::string& request,
-                                            int timeout_ms) {
-    // 同进程内直接调用 handler
+                                            [[maybe_unused]] int timeout_ms) {
+    // 同进程内直接调用 handler，host/port/timeout_ms 在当前实现中无需使用
     std::lock_guard lock(svc_mtx_);
     auto it = services_.find(service_name);
     if (it != services_.end()) {

@@ -42,13 +42,13 @@ public:
      * @param backlog 等待队列长度
      * @return 操作结果
      */
-    socket_result listen(uint16_t port, const std::string& host = "0.0.0.0", int backlog = 128);
+    platform_result<void> listen(uint16_t port, const std::string& host = "0.0.0.0", int backlog = 128);
 
     /**
      * @brief 停止服务器
      * @return 操作结果
      */
-    socket_result stop();
+    platform_result<void> stop();
 
     bool is_running() const;
     uint16_t get_port() const;

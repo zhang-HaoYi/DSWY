@@ -38,6 +38,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | 全局 result 化迁移（5 模块） | ✅ | config / network/platform / ai_network / AI/client / communication 全部完成；ADL 中文错误描述；example_config / example_network / example_communication 集成测试通过 |
 | 日志归档逻辑修复 | ✅ | `src/message/print.cpp` 严格匹配 `type_str.txt` / `type_str_YYYY-MM-DD.txt`，排除 `log_manager.txt` 误归档；启动时截断 `log_manager.txt`；CMake 编译通过 |
 | CV_frame C++20 Concepts API | ✅ | ReadableImage/ContiguousImage concept、cv::Mat适配器、GpuImage容器、All-or-Nothing GPU回退、场景切换检测纯函数、模板化超分/插帧API |
+| debug::test 单元测试框架 | ✅ | 复用 debug 模块 stacktrace/symbol 设施，自动注册、EXPECT_*/ASSERT_* 宏族、全局崩溃拦截、死亡测试；51 个测试程序从 examples 迁移到 tests/（示例程序保留） |
 
 ## 进行中
 
@@ -45,10 +46,16 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 
 ## 待完成
 
+### 高优先
+- 无
+
 ### 中优先
 - 剩余 GLSL 着色器 uniform 命名迁移（concat/dfl_decode/sort/batchnorm/layernorm forward shaders）
 - 终端 UI 控件扩展（spinner、列表/树形视图）
 - Dock 停靠系统（Sidebar 阶段 4）
+
+### 已知问题
+- **DX12 compute shader 输出全零**：DX12 后端能正常编译/调度 compute shader，upload/download 流程无 error，但 GPU 计算结果全部为零。D3D12 调试层无 validation error。疑似 descriptor heap 中 UAV 排列顺序与 root signature register 映射不一致，或 descriptor heap 大小与 shader 反射出的 register 跨度不匹配。见 `docs/rhi_dev_log.md` §DX12 Compute 全零问题。
 
 ### 长期
 - popup 多实例支持 / split_panel 完善
@@ -80,7 +87,7 @@ Window UI: 窗口适配器 → 核心抽象 → 控件体系 → 主题系统 �
 | CV哈希 | `include/CV_frame/image_hash/image_hash.h`, `hash_database.h` |
 | CV Concepts | `include/CV_frame/concepts/image_concepts.h`, `cv_mat_adapter.h`, `gpu_image.h` |
 | Message Node | `include/message/node/http_transport.h`, `src/message/node/http_transport.cpp`, `include/network/core/multicast_discovery.hpp` |
-| 测试 | `examples/test_image_hash.cpp`, `test_window_ui.cpp`, `test_gpu_backward.cpp`, `test_rhi_web.cpp` |
+| 测试 | `tests/test_*.cpp`（51 个测试程序）、`include/debug/test.hpp`（debug::test 框架入口）、`include/debug/test/test_assertions.h` |
 
 ## 开发环境
 
@@ -95,4 +102,4 @@ Window UI: 窗口适配器 → 核心抽象 → 控件体系 → 主题系统 �
 - [Window UI 审查报告](./docs/window_ui_code_review_2026-06-16.md)
 - [Window UI 开发日志](./docs/window_ui_dev_log.md)
 - [Sidebar 设计文档](./docs/sidebar_dock_design.md)
-- [AI network](./include/AI/network/README.md) | [RHI](./include/rhi/README.md) | [Audio](./include/audio/README.md) | [Window UI](./include/UI/Window/README.md) | [Terminal UI](./include/UI/Terminal/README.md)
+- [AI network](./include/AI/network/README.md) | [RHI](./include/rhi/README.md) | [Audio](./include/audio/README.md) | [Window UI](./include/UI/Window/README.md) | [Terminal UI](./include/UI/Terminal/README.md) | [Debug 测试框架](./docs/debug_dev_log.md)

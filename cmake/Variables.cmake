@@ -99,7 +99,7 @@ if(MSVC)
     # MSVC 编译选项
     set(MYLIB_MSVC_COMPILE_OPTIONS
         /utf-8           # UTF-8源码和执行字符集
-        /W1              # 降低警告等级，减少普通警告输出
+        /W3              # 提升警告等级，启用/W3严格检查
         $<$<CONFIG:Release>:/O2>  # Release优化
     )
     set(MYLIB_MSVC_DEFINITIONS

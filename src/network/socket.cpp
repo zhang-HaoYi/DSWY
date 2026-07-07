@@ -50,9 +50,9 @@ socket& socket::operator=(socket&& other) noexcept {
     return *this;
 }
 
-socket_result socket::open() {
+platform_result<void> socket::open() {
     if (state_ != socket_state::closed) {
-        return socket_result::error(1, "Socket already opened");
+        return platform_result<void>::failure(platform_error::unknown_error, "Socket already opened");
     }
 
     int domain = AF_INET;
@@ -62,7 +62,7 @@ socket_result socket::open() {
     auto create_result = platform::detail::create_socket(domain, type, protocol);
     if (!create_result.ok()) {
         state_ = socket_state::error;
-        return create_result;
+        return platform_result<void>::failure(create_result.error(), create_result.error_string());
     }
     handle_ = create_result.value();
 
@@ -91,12 +91,12 @@ socket_result socket::open() {
 
     print(MES::_log, "<Socket> Socket opened successfully, protocol: " +
           std::string(protocol_ == protocol_type::tcp ? "TCP" : "UDP"));
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
-socket_result socket::close() {
+platform_result<void> socket::close() {
     if (state_ == socket_state::closed) {
-        return socket_result::ok();
+        return platform_result<void>::success();
     }
 
     if (handle_ != SOCKET_INVALID) {
@@ -111,7 +111,7 @@ socket_result socket::close() {
     }
 
     state_ = socket_state::closed;
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
 socket_state socket::get_state() const {
@@ -148,10 +148,10 @@ int socket::receive(uint8_t* buffer, size_t buffer_size) const {
     return result;
 }
 
-socket_result socket::bind(const address& addr) {
+platform_result<void> socket::bind(const address& addr) {
     if (state_ == socket_state::closed) {
         auto open_result = open();
-        if (!open_result.success) {
+        if (!open_result.ok()) {
             return open_result;
         }
     }
@@ -183,14 +183,14 @@ socket_result socket::bind(const address& addr) {
     }
 
     print(MES::_log, "<Socket> Socket bound to " + addr.to_string());
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
-socket_result socket::set_config(const socket_config& config) {
+platform_result<void> socket::set_config(const socket_config& config) {
     config_ = config;
 
     if (handle_ == SOCKET_INVALID) {
-        return socket_result::ok();
+        return platform_result<void>::success();
     }
 
     if (config.non_blocking) {
@@ -210,7 +210,7 @@ socket_result socket::set_config(const socket_config& config) {
         platform::detail::set_recv_buffer_size(handle_, config.recv_buffer_size);
     }
 
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
 handle_type socket::get_handle() const {
@@ -268,27 +268,27 @@ void socket::handle_close() {
     }
 }
 
-socket_result send_data(const socket& sock, const uint8_t* data, size_t length) {
+platform_result<void> send_data(const socket& sock, const uint8_t* data, size_t length) {
     int sent = sock.send(data, length);
     if (sent < 0) {
         return platform::detail::get_last_error();
     }
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
-socket_result receive_data(const socket& sock, uint8_t* buffer, size_t buffer_size, size_t& bytes_received) {
+platform_result<void> receive_data(const socket& sock, uint8_t* buffer, size_t buffer_size, size_t& bytes_received) {
     int received = sock.receive(buffer, buffer_size);
     if (received < 0) {
         bytes_received = 0;
         return platform::detail::get_last_error();
     }
     bytes_received = static_cast<size_t>(received);
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
-socket_result send_to(const socket& sock, const address& dest, const uint8_t* data, size_t length) {
+platform_result<void> send_to(const socket& sock, const address& dest, const uint8_t* data, size_t length) {
     if (sock.get_protocol() != protocol_type::udp) {
-        return socket_result::error(1, "send_to is only supported for UDP sockets");
+        return platform_result<void>::failure(platform_error::operation_not_supported, "send_to is only supported for UDP sockets");
     }
 
     struct sockaddr_in sock_addr;
@@ -302,12 +302,12 @@ socket_result send_to(const socket& sock, const address& dest, const uint8_t* da
     if (sent < 0) {
         return platform::detail::get_last_error();
     }
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
-socket_result receive_from(const socket& sock, address& sender, uint8_t* buffer, size_t buffer_size, size_t& bytes_received) {
+platform_result<void> receive_from(const socket& sock, address& sender, uint8_t* buffer, size_t buffer_size, size_t& bytes_received) {
     if (sock.get_protocol() != protocol_type::udp) {
-        return socket_result::error(1, "receive_from is only supported for UDP sockets");
+        return platform_result<void>::failure(platform_error::operation_not_supported, "receive_from is only supported for UDP sockets");
     }
 
     struct sockaddr_in sender_addr;
@@ -323,7 +323,7 @@ socket_result receive_from(const socket& sock, address& sender, uint8_t* buffer,
 
     sender = ipv4_address(ntohl(sender_addr.sin_addr.s_addr), ntohs(sender_addr.sin_port));
     bytes_received = static_cast<size_t>(received);
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
 }

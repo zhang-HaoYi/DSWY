@@ -37,20 +37,20 @@ public:
      * @param port 端口号
      * @return 操作结果
      */
-    socket_result connect(const std::string& host, uint16_t port);
+    platform_result<void> connect(const std::string& host, uint16_t port);
 
     /**
      * @brief 连接服务器
      * @param addr 服务器地址
      * @return 操作结果
      */
-    socket_result connect(const address& addr);
+    platform_result<void> connect(const address& addr);
 
     /**
      * @brief 断开连接
      * @return 操作结果
      */
-    socket_result disconnect();
+    platform_result<void> disconnect();
 
     /**
      * @brief 发送数据
@@ -58,7 +58,7 @@ public:
      * @param length 数据长度
      * @return 操作结果
      */
-    socket_result send_data(const uint8_t* data, size_t length);
+    platform_result<void> send_data(const uint8_t* data, size_t length);
 
     /**
      * @brief 接收数据
@@ -67,7 +67,7 @@ public:
      * @param bytes_received 实际接收字节数
      * @return 操作结果
      */
-    socket_result receive_data(uint8_t* buffer, size_t buffer_size, size_t& bytes_received) const;
+    platform_result<void> receive_data(uint8_t* buffer, size_t buffer_size, size_t& bytes_received) const;
 
     /**
      * @brief 接收指定大小的数据
@@ -77,7 +77,7 @@ public:
      * @param timeout_ms 超时时间
      * @return 操作结果
      */
-    socket_result receive_all(uint8_t* buffer, size_t buffer_size, size_t& bytes_received, uint32_t timeout_ms = 3000) const;
+    platform_result<void> receive_all(uint8_t* buffer, size_t buffer_size, size_t& bytes_received, uint32_t timeout_ms = 3000) const;
 
     bool is_connected() const override;
     const address& get_remote_address() const;

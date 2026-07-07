@@ -45,14 +45,14 @@ udp_socket& udp_socket::operator=(udp_socket&& other) noexcept {
     return *this;
 }
 
-socket_result udp_socket::bind(uint16_t port, const std::string& host) {
+platform_result<void> udp_socket::bind(uint16_t port, const std::string& host) {
     if (bound_) {
-        return socket_result::error(1, "Socket already bound");
+        return platform_result<void>::failure(platform_error::unknown_error, "Socket already bound");
     }
 
     if (state_ == socket_state::closed) {
         auto open_result = open();
-        if (!open_result.success) {
+        if (!open_result.ok()) {
             return open_result;
         }
     }
@@ -62,7 +62,7 @@ socket_result udp_socket::bind(uint16_t port, const std::string& host) {
 
     ipv4_address bind_addr(host, port);
     auto bind_result = socket::bind(bind_addr);
-    if (!bind_result.success) {
+    if (!bind_result.ok()) {
         return bind_result;
     }
 
@@ -82,12 +82,12 @@ socket_result udp_socket::bind(uint16_t port, const std::string& host) {
     bound_ = true;
     print(MES::_inf, "<UDP_Socket> Bound to " + host + ":" + std::to_string(bound_port_));
 
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
-socket_result udp_socket::unbind() {
+platform_result<void> udp_socket::unbind() {
     if (!bound_) {
-        return socket_result::ok();
+        return platform_result<void>::success();
     }
 
     bound_ = false;
@@ -97,10 +97,10 @@ socket_result udp_socket::unbind() {
     return close();
 }
 
-socket_result udp_socket::send_to(const address& dest, const uint8_t* data, size_t length) {
+platform_result<void> udp_socket::send_to(const address& dest, const uint8_t* data, size_t length) {
     if (handle_ == SOCKET_INVALID) {
         auto open_result = open();
-        if (!open_result.success) {
+        if (!open_result.ok()) {
             return open_result;
         }
     }
@@ -118,13 +118,13 @@ socket_result udp_socket::send_to(const address& dest, const uint8_t* data, size
         return platform::detail::get_last_error();
     }
 
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
-socket_result udp_socket::receive_from(address& sender, uint8_t* buffer, size_t buffer_size, size_t& bytes_received) {
+platform_result<void> udp_socket::receive_from(address& sender, uint8_t* buffer, size_t buffer_size, size_t& bytes_received) {
     if (handle_ == SOCKET_INVALID) {
         bytes_received = 0;
-        return socket_result::error(1, "Socket not open");
+        return platform_result<void>::failure(platform_error::invalid_socket, "Socket not open");
     }
 
     struct sockaddr_in sender_addr;
@@ -146,22 +146,22 @@ socket_result udp_socket::receive_from(address& sender, uint8_t* buffer, size_t 
         on_data_received_(sender, buffer, bytes_received);
     }
 
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
-socket_result udp_socket::send_data([[maybe_unused]] const uint8_t* data, [[maybe_unused]] size_t length) {
+platform_result<void> udp_socket::send_data([[maybe_unused]] const uint8_t* data, [[maybe_unused]] size_t length) {
     if (!bound_) {
-        return socket_result::error(1, "Socket not bound");
+        return platform_result<void>::failure(platform_error::unknown_error, "Socket not bound");
     }
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
-socket_result udp_socket::receive_data([[maybe_unused]] uint8_t* buffer, [[maybe_unused]] size_t buffer_size, size_t& bytes_received) {
+platform_result<void> udp_socket::receive_data([[maybe_unused]] uint8_t* buffer, [[maybe_unused]] size_t buffer_size, size_t& bytes_received) {
     if (!bound_) {
         bytes_received = 0;
-        return socket_result::error(1, "Socket not bound");
+        return platform_result<void>::failure(platform_error::unknown_error, "Socket not bound");
     }
-    return socket_result::ok();
+    return platform_result<void>::success();
 }
 
 bool udp_socket::is_bound() const {

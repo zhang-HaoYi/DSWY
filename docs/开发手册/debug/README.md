@@ -1,10 +1,10 @@
 # Debug 模块开发手册
 
-> **版本**: v1.0.0 | **最后更新**: 2026-06-18 | **状态**: 生产就绪
+> **版本**: v1.1.0 | **最后更新**: 2026-07-07 | **状态**: 生产就绪
 
 ## 概述
 
-debug 模块提供跨编译器的调试工具集：断言钩子框架、栈回溯捕获、符号解析与崩溃安全输出。
+debug 模块提供跨编译器的调试工具集：断言钩子框架、栈回溯捕获、符号解析、崩溃安全输出，以及 **debug::test 单元测试框架**。
 
 **核心特性**：
 - 跨编译器统一 API（MSVC / MinGW / GCC / Clang）
@@ -13,25 +13,38 @@ debug 模块提供跨编译器的调试工具集：断言钩子框架、栈回�
 - `stack_trace` 惰性符号解析：只存地址，使用时按需解析
 - 崩溃安全输出：raw `WriteFile` / `write(2)`，无堆分配
 - 易用的 `crash_safe_print` / `crash_safe_vprintf` 工具
+- **debug::test 测试框架**：自动注册、`EXPECT_*` / `ASSERT_*` 宏族、断言失败自动附带调用栈、全局崩溃拦截、死亡测试
 
 ## 目录结构
 
 ```
 include/debug/
-├── debug.hpp          # 胖接口：include 全部
-├── assert.hpp         # 断言钩子框架
-├── stacktrace.hpp     # 栈回溯捕获 + crash-safe 输出
-└── symbol.hpp         # 符号解析
+├── debug.hpp                # 胖接口：include 全部
+├── assert.hpp               # 断言钩子框架
+├── stacktrace.hpp           # 栈回溯捕获 + crash-safe 输出
+├── symbol.hpp               # 符号解析
+└── test/                    # debug::test 单元测试框架
+    ├── test_assertions.h    # 断言宏与测试用例注册
+    ├── test_case.h          # 测试用例结构
+    ├── test_registry.h      # 全局测试注册表
+    ├── test_runner.h        # 运行器与结果汇总
+    ├── test_death.h         # 死亡测试支持
+    └── test_crash_handler.h # 崩溃拦截支持
 
 src/debug/
-├── CMakeLists.txt     # 模块构建配置
-├── assert.cpp         # 断言钩子（MSVC _CrtSetReportHook2）
-├── stacktrace.cpp     # 平台无关：stack_trace + crash_safe_write
-├── stacktrace_win.cpp # Win32: CaptureStackBackTrace
-├── stacktrace_posix.cpp # POSIX: backtrace()
-├── symbol.cpp         # 平台分发桩
-├── symbol_win.cpp     # Win32: SymFromAddr / SymGetLineFromAddr64 (dbghelp)
-└── symbol_posix.cpp   # POSIX: dladdr + __cxa_demangle
+├── CMakeLists.txt           # 模块构建配置
+├── assert.cpp               # 断言钩子（MSVC _CrtSetReportHook2）
+├── stacktrace.cpp           # 平台无关：stack_trace + crash_safe_write
+├── stacktrace_win.cpp       # Win32: CaptureStackBackTrace
+├── stacktrace_posix.cpp     # POSIX: backtrace()
+├── symbol.cpp               # 平台分发桩
+├── symbol_win.cpp           # Win32: SymFromAddr / SymGetLineFromAddr64 (dbghelp)
+├── symbol_posix.cpp         # POSIX: dladdr + __cxa_demangle
+└── test/
+    ├── test_macros.cpp      # 宏实现与断言失败输出
+    ├── test_registry.cpp    # 注册表实现
+    ├── test_runner.cpp      # 运行器实现
+    └── test_death.cpp       # 死亡测试实现
 
 docs/debug/
 ├── README.md                            # ← 本文件（完整开发手册）
@@ -85,6 +98,26 @@ int main() {
     DEBUG_ASSERT(ptr != nullptr, "null pointer");
 
     return 0;
+}
+```
+
+### debug::test 快速开始
+
+```cpp
+#include <debug/test.hpp>
+
+DEBUG_TEST(math, add) {
+    EXPECT_EQ(1 + 1, 2);
+    EXPECT_TRUE(true);
+}
+
+DEBUG_TEST(math, death) {
+    EXPECT_DEATH([] { int* p = nullptr; *p = 42; }, "");
+}
+
+int main(int argc, char* argv[]) {
+    debug::test::init(&argc, argv);
+    return debug::test::run_all_tests();
 }
 ```
 
@@ -145,6 +178,21 @@ struct stack_frame {
 | `detail::crash_safe_print(msg)` | raw 写 stderr，无堆分配 |
 | `detail::crash_safe_vprintf(fmt, ...)` | 格式化 + crash-safe 输出 |
 
+### debug::test 测试框架
+
+| 宏 / 函数 | 说明 |
+|-----------|------|
+| `DEBUG_TEST(套件, 用例)` | 自动注册测试用例 |
+| `EXPECT_EQ(a, b)` | 非致命相等断言 |
+| `EXPECT_TRUE(expr)` | 非致命真值断言 |
+| `EXPECT_FALSE(expr)` | 非致命假值断言 |
+| `EXPECT_NE(a, b)` / `EXPECT_LT` / `EXPECT_LE` / `EXPECT_GT` / `EXPECT_GE` | 比较断言 |
+| `ASSERT_EQ(a, b)` | 致命相等断言，失败立即终止当前用例 |
+| `ASSERT_TRUE(expr)` / `ASSERT_FALSE(expr)` | 致命真值/假值断言 |
+| `EXPECT_DEATH(stmt, regex)` | 死亡测试：期望语句以特定崩溃信息退出 |
+| `debug::test::init(&argc, argv)` | 初始化运行器，解析命令行参数 |
+| `debug::test::run_all_tests()` | 执行所有已注册测试 |
+
 ## 平台 / 编译器支持
 
 | 编译器 | 栈捕获 | 符号解析 | 断言钩子 |
@@ -190,6 +238,7 @@ struct stack_frame {
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
+| **v1.1** | 2026-07-07 | 新增 debug::test 单元测试框架：自动注册、`EXPECT_*` / `ASSERT_*` 宏族、断言失败自动附带调用栈、全局崩溃拦截、死亡测试 |
 | **v1.0** | 2026-06-18 | 初始版本：跨编译器栈回溯 / 符号解析 / 断言钩子 / 崩溃安全输出 / 惰性解析 / NDEBUG 条件编译 |
 
 ---

@@ -39,14 +39,16 @@ void multicast_discovery::start(const std::string& node_name,
 
     // 绑定组播端口
     auto bind_result = socket_->bind(config_.multicast_port);
-    if (!bind_result.success) {
-        print(MES::_err, "<MulticastDiscovery> 绑定失败: " + bind_result.error_message);
+    if (!bind_result.ok()) {
+        print(MES::_err, "<MulticastDiscovery> 绑定失败: " + bind_result.error_string());
         return;
     }
 
     // 加入组播组
     struct ip_mreq mreq;
-    mreq.imr_multiaddr.s_addr = inet_addr(config_.multicast_group.c_str());
+    if (InetPtonA(AF_INET, config_.multicast_group.c_str(), &mreq.imr_multiaddr) != 1) {
+        mreq.imr_multiaddr.s_addr = INADDR_ANY;
+    }
     mreq.imr_interface.s_addr = INADDR_ANY;
     if (setsockopt(socket_->get_handle(), IPPROTO_IP, IP_ADD_MEMBERSHIP,
                    reinterpret_cast<const char*>(&mreq), sizeof(mreq)) < 0) {
@@ -126,7 +128,7 @@ void multicast_discovery::listening_loop() {
 
     while (running_) {
         auto recv_result = socket_->receive_from(sender, buffer, sizeof(buffer), bytes_received);
-        if (!recv_result.success || bytes_received == 0) {
+        if (!recv_result.ok() || bytes_received == 0) {
             continue;
         }
 

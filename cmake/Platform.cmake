@@ -118,7 +118,7 @@ function(mylib_set_platform_compile_options target)
         # MSVC编译选项
         target_compile_options(${target} PRIVATE
             /utf-8              # UTF-8编码
-            /W1                 # 降低警告等级，减少普通警告输出
+            /W3                 # 提升警告等级，启用/W3严格检查
             /MP                 # 多进程编译
             /FS                 # 强制同步PDB写入（配合/MP防止C1041）
             $<$<CONFIG:Debug>:/Od /Zi>           # Debug模式

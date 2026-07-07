@@ -35,3 +35,12 @@ endif()
 if(UNIX)
     target_link_libraries(mylib_debug PRIVATE ${CMAKE_DL_LIBS})
 endif()
+
+# ==============================================================================
+# debug::test 单元测试框架（可选组件）
+# ==============================================================================
+option(DEBUG_BUILD_TESTING "Build the debug::test framework" OFF)
+
+if(DEBUG_BUILD_TESTING OR MYLIB_BUILD_TESTS)
+    add_subdirectory(test)
+endif()

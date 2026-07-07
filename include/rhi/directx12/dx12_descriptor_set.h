@@ -327,13 +327,14 @@ namespace directx12 {
                             }
                             
                             if (gpu_resource && gpu_address) {
+                                // RWStructuredBuffer<float> 匹配的 UAV 描述符
                                 D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
-                                uav_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                                uav_desc.Format = DXGI_FORMAT_UNKNOWN;
                                 uav_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
                                 uav_desc.Buffer.FirstElement = 0;
                                 uav_desc.Buffer.NumElements = static_cast<UINT>(buffer_size / 4);
-                                uav_desc.Buffer.StructureByteStride = 0;
-                                uav_desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                                uav_desc.Buffer.StructureByteStride = sizeof(float);
+                                uav_desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
 
                                 D3D12_CPU_DESCRIPTOR_HANDLE handle = m_cbv_srv_uav_heap->GetCPUDescriptorHandleForHeapStart();
                                 handle.ptr += cbv_srv_uav_index * m_cbv_srv_uav_increment;

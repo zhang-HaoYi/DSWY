@@ -4,51 +4,7 @@
 
 namespace network {
 
-socket_result::socket_result()
-    : success(true)
-    , error_code(0)
-    , error_message()
-    , result_(platform_result<void>::success()) {}
-
-socket_result::socket_result(bool ok, int code, const std::string& msg)
-    : success(ok)
-    , error_code(code)
-    , error_message(msg)
-    , result_(ok ? platform_result<void>::success()
-                 : platform_result<void>::failure(platform_error::unknown_error, msg)) {}
-
-socket_result socket_result::ok() { return socket_result(); }
-
-socket_result socket_result::error(int code, const std::string& msg) {
-    return socket_result(false, code, msg);
-}
-
 namespace platform {
-
-network_init_result::network_init_result()
-    : success(true)
-    , error_code(0)
-    , message()
-    , result_(platform_result<void>::success()) {}
-
-network_init_result::network_init_result(bool ok, int code, const std::string& msg)
-    : success(ok)
-    , error_code(code)
-    , message(msg)
-    , result_(ok ? platform_result<void>::success()
-                 : platform_result<void>::failure(platform_error::unknown_error, msg)) {}
-
-network_init_result::network_init_result(const platform_result<void>& result)
-    : success(result.ok())
-    , error_code(success ? 0 : static_cast<int>(result.error()))
-    , message(result.error_string())
-    , result_(result) {}
-
-network_init_result network_init_result::ok() { return network_init_result(); }
-
-network_init_result network_init_result::error(int code, const std::string& msg) {
-    return network_init_result(false, code, msg);
-}
 
 namespace detail {
 

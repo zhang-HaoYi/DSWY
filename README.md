@@ -2,8 +2,8 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.6.2
-**更新日期**: 2026-07-03
+**版本**: 1.7.0
+**更新日期**: 2026-07-07
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -426,7 +426,7 @@ My_lib/
 │   ├── adb/                   # ADB 实现
 │   ├── argparse/              # 参数解析实现
 │   └── office/                # Office 文档处理实现
-├── examples/                  # 示例程序与测试（51 个文件）
+├── examples/                  # 示例程序（ai_cli、my-cloud、终端 UI 演示）
 │   ├── ai_cli/               # AI 统一命令行工具
 │   │   ├── main.cpp           # 入口
 │   │   ├── train_mode.h       # 训练模式
@@ -477,9 +477,10 @@ My_lib/
 │   ├── test_simple.cpp       # 简单功能测试
 │   ├── test_train_debug.cpp  # 训练调试测试
 │   └── demo_terminal_ui.cpp  # 终端 UI 可视化演示
-├── tests/                     # 测试目录
-│   ├── unit/                  # 单元测试
-│   └── integration/           # 集成测试
+├── tests/                     # 测试目录（51 个测试程序 + debug::test 框架）
+│   ├── test_*.cpp             # 各模块独立测试程序（原 examples/test_*.cpp 迁移而来）
+│   ├── test_debug_test_sample.cpp  # debug::test 框架自身示例测试
+│   └── CMakeLists.txt         # 统一测试配置，注册到 CTest
 ├── docs/                      # 项目文档（12 个文件/目录）
 │   ├── 开发手册/              # 开发手册目录
 │   ├── ai/                    # AI 模块文档
@@ -589,50 +590,63 @@ cmake --build --preset x64-debug --target my-cloud my-cloud-server
 
 **详细文档：** [my-cloud 示例程序文档](examples/my-cloud/README.md)
 
-### 其他测试与演示程序（51 个文件）
+### 测试程序（已迁移到 `tests/`）
+
+原 `examples/` 中的 51 个测试程序已统一迁移到 `tests/` 目录，`examples/` 仅保留真正的示例程序。测试目标由 `tests/CMakeLists.txt` 统一配置并注册到 CTest。
+
+启用测试构建：
+
+```bash
+cmake -B build -S . -DMYLIB_BUILD_TESTS=ON
+cmake --build build --target ALL_BUILD
+ctest -C Debug --test-dir build --output-on-failure
+```
+
+主要测试程序：
 
 | 文件 | 用途 |
 |------|------|
-| `test_ai_network.cpp` | AI 网络模块测试 |
-| `test_gpu_backward.cpp` | GPU 反向传播正确性测试 |
-| `test_yolov8.cpp` | YOLOv8 检测测试 |
-| `test_CV_frame.cpp` | CV 主模块测试 |
-| `test_cv_frame_gpu.cpp` | CV GPU 后端测试 |
-| `test_image_hash.cpp` | 图像哈希算法测试（8 组） |
-| `test_rhi.cpp` | RHI 核心测试 |
-| `test_rhi_opengl.cpp` | OpenGL 后端测试 |
-| `test_rhi_dx12.cpp` | DX12 后端测试 |
-| `test_terminal_ui.cpp` | 终端 UI 单元测试（40 项） |
-| `test_window_ui.cpp` | 窗口 UI 单元测试（91 项） |
-| `test_thread.cpp` | 线程池测试 |
-| `test_config.cpp` | 配置管理测试 |
-| `test_file.cpp` | 文件操作测试 |
-| `test_id.cpp` | UID 测试 |
-| `test_message.cpp` | 消息系统测试 |
-| `test_message_comprehensive.cpp` | 消息系统综合测试 |
-| `test_message_fmt.cpp` | 消息格式化测试 |
-| `test_message_node.cpp` | 消息节点测试（14 项） |
-| `test_network.cpp` | 网络通信测试 |
-| `test_network_api.cpp` | 网络 HTTP API 测试 |
-| `test_network_minimal.cpp` | 网络最小化测试 |
-| `test_httplib_direct.cpp` | HTTP 客户端直连测试 |
-| `test_communication.cpp` | IPC 通信测试 |
-| `test_python.cpp` | Python 集成测试 |
-| `test_aria2.cpp` | aria2 下载测试 |
-| `test_ffmpeg.cpp` | FFmpeg 处理测试 |
-| `test_ffmpeg_error.cpp` | FFmpeg 错误处理测试 |
-| `test_adb.cpp` | ADB 设备测试 |
-| `test_whisper.cpp` | Whisper 语音识别测试 |
-| `test_simple.cpp` | 简单功能测试 |
-| `test_train_debug.cpp` | 训练调试测试 |
-| `demo_terminal_ui.cpp` | 终端 UI 可视化演示 |
+| `tests/test_ai_network.cpp` | AI 网络兼容层测试 |
+| `tests/test_gpu_backward.cpp` | GPU 反向传播正确性测试 |
+| `tests/test_yolov8.cpp` | YOLOv8 检测测试 |
+| `tests/test_CV_frame.cpp` | CV 主模块测试 |
+| `tests/test_cv_frame_gpu.cpp` | CV GPU 后端测试 |
+| `tests/test_image_hash.cpp` | 图像哈希算法测试（8 组） |
+| `tests/test_rhi.cpp` | RHI 核心测试 |
+| `tests/test_rhi_opengl.cpp` | OpenGL 后端测试 |
+| `tests/test_rhi_dx12.cpp` | DX12 后端测试 |
+| `tests/test_terminal_ui.cpp` | 终端 UI 单元测试（40 项） |
+| `tests/test_window_ui.cpp` | 窗口 UI 单元测试（91 项） |
+| `tests/test_thread.cpp` | 线程池测试 |
+| `tests/test_config.cpp` | 配置管理测试 |
+| `tests/test_file.cpp` | 文件操作测试 |
+| `tests/test_id.cpp` | UID 测试 |
+| `tests/test_message.cpp` | 消息系统测试 |
+| `tests/test_message_comprehensive.cpp` | 消息系统综合测试 |
+| `tests/test_message_fmt.cpp` | 消息格式化测试 |
+| `tests/test_message_node.cpp` | 消息节点测试（14 项） |
+| `tests/test_network.cpp` | 网络通信测试 |
+| `tests/test_network_api.cpp` | 网络 HTTP API 测试 |
+| `tests/test_network_minimal.cpp` | 网络最小化测试 |
+| `tests/test_httplib_direct.cpp` | HTTP 客户端直连测试 |
+| `tests/test_communication.cpp` | IPC 通信测试 |
+| `tests/test_python.cpp` | Python 集成测试 |
+| `tests/test_aria2.cpp` | aria2 下载测试 |
+| `tests/test_ffmpeg.cpp` | FFmpeg 处理测试 |
+| `tests/test_ffmpeg_error.cpp` | FFmpeg 错误处理测试 |
+| `tests/test_adb.cpp` | ADB 设备测试 |
+| `tests/test_whisper.cpp` | Whisper 语音识别测试 |
+| `tests/test_simple.cpp` | 简单功能测试 |
+| `tests/test_train_debug.cpp` | 训练调试测试 |
+| `examples/demo_terminal_ui.cpp` | 终端 UI 可视化演示（示例程序） |
 
 ## 最近更新
 
-**最新版本**: 1.6.1 (2026-07-02)
+**最新版本**: 1.7.0 (2026-07-07)
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-07-07 | **debug::test 单元测试框架** — 新增自动注册测试框架（`DEBUG_TEST` / `EXPECT_*` / `ASSERT_*`）、断言失败自动附带调用栈、全局崩溃拦截与死亡测试；51 个测试程序从 `examples/` 迁移到 `tests/`，`examples/` 仅保留真正示例程序 |
 | 2026-07-02 | **技术债务清理 v1.6.1** — 统一错误处理机制（`mylib::result<T, E>`），解除 AI/network 与 UI/Window 头文件循环依赖，RHI `shader_loader` Pimpl 化，`old/` 备份目录归档移除，CMake 变量 `MYLIB_*` 复核统一 |
 | 2026-07-01 | **my-cloud 私有云系统** — 分离架构（客户端+服务器）、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
 | 2026-07-01 | **RHI WebUI 后端重写** — 分层架构（core/protocol/bridge/resources）、网络模块集成、WebGL 2.0命令翻译、可视化测试 |
@@ -840,6 +854,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | RHI WebUI 后端重写 | ✅ 完成 | 分层架构(core/protocol/bridge/resources)、网络模块集成、WebGL 2.0命令翻译、可视化测试 |
 | Message Node 第三方库剥离 | ✅ 完成 | httplib 替换为自实现网络库、组播发现、跨进程通信、14 项测试通过 |
 | my-cloud 私有云系统 | ✅ 完成 | 分离架构(客户端+服务器)、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
+| debug::test 单元测试框架 | ✅ 完成 | 自动注册、EXPECT_*/ASSERT_* 宏族、断言失败附带调用栈、全局崩溃拦截、死亡测试；51 个测试程序迁移到 tests/ |
 
 ## 许可证
 

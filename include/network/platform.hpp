@@ -59,58 +59,7 @@ namespace network {
 /// 套接字句柄类型
 typedef socket_handle_type handle_type;
 
-/**
- * @brief 套接字操作结果（向后兼容类型）
- *
- * 内部包装 platform_result<void>，以兼容原有 socket_result.success / error_code /
- * error_message 接口。新代码应直接使用 platform_result<T>。
- */
-struct [[deprecated("改用 platform_result<T>")]] socket_result {
-    bool success;              ///< 是否成功
-    int error_code;            ///< 错误代码
-    std::string error_message; ///< 错误消息
-
-    socket_result();
-    socket_result(bool ok, int code, const std::string& msg);
-
-    template<typename T>
-    socket_result(const platform_result<T>& result)
-        : success(result.ok())
-        , error_code(success ? 0 : static_cast<int>(result.error()))
-        , error_message(result.error_string())
-        , result_(success ? platform_result<void>::success()
-                          : platform_result<void>::failure(result.error(), result.error_string())) {}
-
-    static socket_result ok();
-    static socket_result error(int code, const std::string& msg);
-
-private:
-    platform_result<void> result_; ///< 内部包装的统一结果对象
-};
-
 namespace platform {
-
-/**
- * @brief 网络初始化结果（向后兼容类型）
- *
- * 内部包装 platform_result<void>，以兼容原有 network_init_result.success /
- * error_code / message 接口。新代码应直接使用 platform_result<T>。
- */
-struct [[deprecated("改用 platform_result<T>")]] network_init_result {
-    bool success;
-    int error_code;
-    std::string message;
-
-    network_init_result();
-    network_init_result(bool ok, int code, const std::string& msg);
-    network_init_result(const platform_result<void>& result);
-
-    static network_init_result ok();
-    static network_init_result error(int code, const std::string& msg);
-
-private:
-    platform_result<void> result_; ///< 内部包装的统一结果对象
-};
 
 namespace detail {
 

@@ -39,8 +39,8 @@ bool http_connection::connect() {
     sock_config.keep_alive = config_.keep_alive;
 
     auto result = client_->connect(config_.host, config_.port);
-    if (!result.success) {
-        print(MES::_err, "<HTTP_Conn> Connection failed: " + result.error_message);
+    if (!result.ok()) {
+        print(MES::_err, "<HTTP_Conn> Connection failed: " + result.error_string());
         client_.reset();
         return false;
     }
@@ -69,13 +69,13 @@ response http_connection::send(const request& req) {
     if (req.body_type_ == body_type::text && !req.body.empty()) {
         auto send_result = client_->send_data(
             reinterpret_cast<const uint8_t*>(req.body.data()), req.body.size());
-        if (!send_result.success) {
-            throw http_exception("Failed to send request body: " + send_result.error_message);
+        if (!send_result.ok()) {
+            throw http_exception("Failed to send request body: " + send_result.error_string());
         }
     } else if (req.body_type_ == body_type::binary && !req.body_binary.empty()) {
         auto send_result = client_->send_data(req.body_binary.data(), req.body_binary.size());
-        if (!send_result.success) {
-            throw http_exception("Failed to send request body: " + send_result.error_message);
+        if (!send_result.ok()) {
+            throw http_exception("Failed to send request body: " + send_result.error_string());
         }
     }
 
@@ -85,7 +85,7 @@ response http_connection::send(const request& req) {
     size_t bytes_received = 0;
 
     auto recv_result = client_->receive_data(buffer, sizeof(buffer), bytes_received);
-    if (!recv_result.success || bytes_received == 0) {
+    if (!recv_result.ok() || bytes_received == 0) {
         throw http_exception("Failed to receive response");
     }
 
@@ -94,7 +94,7 @@ response http_connection::send(const request& req) {
     // 检查是否收到完整头部
     while (raw_response.find("\r\n\r\n") == std::string::npos) {
         recv_result = client_->receive_data(buffer, sizeof(buffer), bytes_received);
-        if (!recv_result.success || bytes_received == 0) break;
+        if (!recv_result.ok() || bytes_received == 0) break;
         raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
     }
 
@@ -109,7 +109,7 @@ response http_connection::send(const request& req) {
             size_t remaining = static_cast<size_t>(cl) - body_so_far;
             while (remaining > 0) {
                 recv_result = client_->receive_data(buffer, sizeof(buffer), bytes_received);
-                if (!recv_result.success || bytes_received == 0) break;
+                if (!recv_result.ok() || bytes_received == 0) break;
                 size_t to_append = std::min(bytes_received, remaining);
                 resp.body.append(reinterpret_cast<char*>(buffer), to_append);
                 resp.body_binary.insert(resp.body_binary.end(), buffer, buffer + to_append);
@@ -139,8 +139,8 @@ response http_connection::send_raw(const std::string& raw_data) {
 
     auto send_result = client_->send_data(
         reinterpret_cast<const uint8_t*>(raw_data.data()), raw_data.size());
-    if (!send_result.success) {
-        throw http_exception("Failed to send raw data: " + send_result.error_message);
+    if (!send_result.ok()) {
+        throw http_exception("Failed to send raw data: " + send_result.error_string());
     }
 
     std::string raw_response;
@@ -148,7 +148,7 @@ response http_connection::send_raw(const std::string& raw_data) {
     size_t bytes_received = 0;
 
     auto recv_result = client_->receive_data(buffer, sizeof(buffer), bytes_received);
-    if (!recv_result.success || bytes_received == 0) {
+    if (!recv_result.ok() || bytes_received == 0) {
         throw http_exception("Failed to receive response");
     }
 
@@ -156,7 +156,7 @@ response http_connection::send_raw(const std::string& raw_data) {
 
     while (raw_response.find("\r\n\r\n") == std::string::npos) {
         recv_result = client_->receive_data(buffer, sizeof(buffer), bytes_received);
-        if (!recv_result.success || bytes_received == 0) break;
+        if (!recv_result.ok() || bytes_received == 0) break;
         raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
     }
 
@@ -176,8 +176,8 @@ void http_connection::send_body_chunk(const uint8_t* data, size_t length) {
         throw http_exception("Not connected");
     }
     auto send_result = client_->send_data(data, length);
-    if (!send_result.success) {
-        throw http_exception("Failed to send body chunk: " + send_result.error_message);
+    if (!send_result.ok()) {
+        throw http_exception("Failed to send body chunk: " + send_result.error_string());
     }
 }
 
@@ -189,8 +189,8 @@ void http_connection::send_request_head(const request& req) {
     std::string raw = req.serialize_head();
     auto send_result = client_->send_data(
         reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
-    if (!send_result.success) {
-        throw http_exception("Failed to send request head: " + send_result.error_message);
+    if (!send_result.ok()) {
+        throw http_exception("Failed to send request head: " + send_result.error_string());
     }
 }
 

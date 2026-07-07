@@ -9,6 +9,16 @@
 
 ## [2026-07-07] - 阶段 1 稳定化冲刺
 
+### debug::test 单元测试框架
+- **新增框架核心**：`include/debug/test.hpp`、`include/debug/test/test_assertions.h`、`src/debug/test/test_macros.cpp`
+  - 自动注册测试用例：`DEBUG_TEST(套件名, 用例名)` 宏
+  - 断言宏族：`EXPECT_EQ` / `EXPECT_TRUE` / `EXPECT_FALSE` / `ASSERT_*`
+  - 断言失败自动附带调用栈：复用 debug 模块 `stacktrace` / `symbol` 设施
+  - 全局崩溃拦截与死亡测试：集成 SEH/信号处理，支持 `EXPECT_DEATH` 风格测试
+- **测试目录重构**：将 51 个测试程序从 `examples/` 迁移到 `tests/`，`examples/` 仅保留 `ai_cli`、`my-cloud`、`demo_terminal_ui` 等真正示例程序
+- **CMake 测试集成**：`tests/CMakeLists.txt` 统一配置所有测试目标，并注册到 CTest；`examples/CMakeLists.txt` 清理为仅示例程序配置
+- **编译修复**：替换 `test_ai_network.cpp` 中已移除的 `MES::_tit` / `MES::_ok` 枚举为 `MES::_inf`
+
 ### 日志归档逻辑修复
 - **修复 `log_manager.txt` 被误归档为日志文件**: `src/message/print.cpp::LogFileManager::archive_log_by_type` 原匹配逻辑仅检查 `type_str_` 前缀，导致内部管理日志 `log_manager.txt` 被 `log` 类型错误归档
 - **严格匹配日志文件名格式**: 仅归档 `type_str.txt` 或 `type_str_YYYY-MM-DD.txt`，排除 `log_manager.txt` 等内部管理日志；现在正确归档 `log_2026-07-07.txt -> log_2026-07-07_HH-MM-SS_xxxx.log`

@@ -45,13 +45,13 @@ public:
      * @brief 打开套接字
      * @return 操作结果
      */
-    virtual socket_result open();
+    virtual platform_result<void> open();
 
     /**
      * @brief 关闭套接字
      * @return 操作结果
      */
-    virtual socket_result close();
+    virtual platform_result<void> close();
 
     /**
      * @brief 获取套接字状态
@@ -80,14 +80,14 @@ public:
      * @param addr 地址
      * @return 操作结果
      */
-    virtual socket_result bind(const address& addr);
+    virtual platform_result<void> bind(const address& addr);
 
     /**
      * @brief 设置配置
      * @param config 新配置
      * @return 操作结果
      */
-    virtual socket_result set_config(const socket_config& config);
+    virtual platform_result<void> set_config(const socket_config& config);
 
     // 属性访问
     handle_type get_handle() const;
@@ -120,9 +120,9 @@ protected:
 };
 
 // 辅助函数
-MYLIB_API socket_result send_data(const socket& sock, const uint8_t* data, size_t length);
-MYLIB_API socket_result receive_data(const socket& sock, uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
-MYLIB_API socket_result send_to(const socket& sock, const address& dest, const uint8_t* data, size_t length);
-MYLIB_API socket_result receive_from(const socket& sock, address& sender, uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
+MYLIB_API platform_result<void> send_data(const socket& sock, const uint8_t* data, size_t length);
+MYLIB_API platform_result<void> receive_data(const socket& sock, uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
+MYLIB_API platform_result<void> send_to(const socket& sock, const address& dest, const uint8_t* data, size_t length);
+MYLIB_API platform_result<void> receive_from(const socket& sock, address& sender, uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
 
 }
