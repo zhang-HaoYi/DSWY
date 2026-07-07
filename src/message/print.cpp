@@ -5,6 +5,8 @@
 
 #include "message/print.hpp"
 
+#include <cctype>
+
 #ifdef _WIN32
 #include <windows.h>
 #elif __APPLE__
@@ -446,22 +448,49 @@ namespace MES {
         }
 
         std::vector<std::filesystem::path> log_files;
-        
+
+        // 判断文件是否为该类型的待归档日志文件：
+        // 格式1: type_str.txt（无时间戳）
+        // 格式2: type_str_YYYY-MM-DD.txt（有时间戳）
+        // 严格匹配可排除 log_manager.txt 等内部管理日志被误归档
+        auto is_archive_candidate = [&](const std::string& filename) -> bool {
+            // 无时间戳格式
+            if (filename == type_str + ".txt") {
+                return true;
+            }
+
+            // 有时间戳格式：type_str_YYYY-MM-DD.txt
+            const std::string prefix = type_str + "_";
+            const std::string suffix = ".txt";
+            if (filename.size() != prefix.size() + 10 + suffix.size()) {
+                return false;
+            }
+            if (filename.compare(0, prefix.size(), prefix) != 0 ||
+                filename.compare(filename.size() - suffix.size(), suffix.size(), suffix) != 0) {
+                return false;
+            }
+
+            std::string date_part = filename.substr(prefix.size(), 10);
+            if (date_part[4] != '-' || date_part[7] != '-') {
+                return false;
+            }
+            for (size_t i = 0; i < date_part.size(); ++i) {
+                if (i == 4 || i == 7) {
+                    continue;
+                }
+                if (!std::isdigit(static_cast<unsigned char>(date_part[i]))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         for (const auto& entry : std::filesystem::directory_iterator(log_dir_path_)) {
             if (entry.is_regular_file()) {
                 std::string filename = entry.path().filename().string();
-                if (filename.find(type_str + "_") == 0 && 
-                    filename.find(".txt") != std::string::npos &&
-                    filename.find(".log") == std::string::npos) {
+                if (is_archive_candidate(filename)) {
                     log_files.push_back(entry.path());
                 }
-            }
-        }
-        
-        if (log_files.empty()) {
-            std::string simple_file = (log_dir_path_ / (type_str + ".txt")).string();
-            if (std::filesystem::exists(simple_file)) {
-                log_files.push_back(simple_file);
             }
         }
         

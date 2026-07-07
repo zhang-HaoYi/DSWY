@@ -9,6 +9,10 @@
 
 ## [2026-07-07] - 阶段 1 稳定化冲刺
 
+### 日志归档逻辑修复
+- **修复 `log_manager.txt` 被误归档为日志文件**: `src/message/print.cpp::LogFileManager::archive_log_by_type` 原匹配逻辑仅检查 `type_str_` 前缀，导致内部管理日志 `log_manager.txt` 被 `log` 类型错误归档
+- **严格匹配日志文件名格式**: 仅归档 `type_str.txt` 或 `type_str_YYYY-MM-DD.txt`，排除 `log_manager.txt` 等内部管理日志；现在正确归档 `log_2026-07-07.txt -> log_2026-07-07_HH-MM-SS_xxxx.log`
+
 ### GPU Backward 着色器修复
 - **OpenGL push constants 修复**: `gl_command.h::set_compute_root_constants` 类型修正 `float*→uint32_t*`、`glProgramUniform1f→glProgramUniform1i`，uniform 命名统一为 `push_constant_1_N` 后端约定
 - **dispatch 维度修正**: MaxPool2d/AvgPool2d/Conv2d grad_weights dispatch 从 1D 改为 3D，匹配着色器 gl_GlobalInvocationID 期望
