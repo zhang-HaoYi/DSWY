@@ -66,7 +66,9 @@ struct spinner_config {
  */
 class spinner {
 public:
-    spinner() = default;
+    spinner() {
+        build_frames();
+    }
 
     explicit spinner(const spinner_config& config)
         : config_(config) {
