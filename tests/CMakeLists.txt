@@ -189,7 +189,28 @@ endif()
 # UI 模块测试
 # ------------------------------------------------------------------------------
 # 终端 UI 测试
-mylib_add_simple_test(test_terminal_ui message)
+mylib_add_simple_test(test_terminal_ui debug_test message)
+
+# 测试报告生成器测试
+mylib_add_executable(
+    NAME test_report_generator
+    SOURCES test_report_generator.cpp
+    DEPENDS debug_test
+)
+add_test(NAME test_report_generator COMMAND test_report_generator)
+
+# 终端 UI 控件测试
+mylib_add_simple_test(test_terminal_spinner  message)
+mylib_add_simple_test(test_terminal_list_view  message)
+mylib_add_simple_test(test_terminal_tree_view  message)
+
+# 主题切换与动画兼容性测试
+mylib_add_executable(
+    NAME test_theme_animation
+    SOURCES test_theme_animation.cpp
+    DEPENDS ui_core debug_test
+)
+add_test(NAME test_theme_animation COMMAND test_theme_animation)
 
 # Window UI 统一流式测试程序
 mylib_add_executable(
@@ -209,6 +230,14 @@ elseif(TARGET mylib_ui_rhi)
     target_compile_definitions(test_window_ui PRIVATE MYLIB_UI_RHI_ENABLED)
 endif()
 add_test(NAME test_window_ui COMMAND test_window_ui)
+
+# Dock 停靠系统测试
+mylib_add_executable(
+    NAME test_dock_system
+    SOURCES test_dock_system.cpp
+    DEPENDS ui_core message debug_test
+)
+add_test(NAME test_dock_system COMMAND test_dock_system)
 
 # ------------------------------------------------------------------------------
 # message 进阶测试

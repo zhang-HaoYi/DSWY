@@ -116,6 +116,8 @@ namespace ui {
         code_renderer,       // 代码语法高亮控件
         console_output,      // 控制台输出控件
         tree_view,           // 树形视图控件
+        dock_system,         // 停靠系统
+        dock_layout,         // 布局持久化
         custom
     };
 

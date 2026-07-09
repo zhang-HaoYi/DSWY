@@ -10,6 +10,7 @@
 #include "../../core/font_manager.h"
 #include "../../core/text_metrics.h"
 #include "../../theme.h"
+#include "dock_system.h"
 #include <string>
 #include <vector>
 #include <functional>
@@ -897,6 +898,42 @@ private:
             if (resize_hover.a == 0)    resize_hover = pal.primary;
         }
     } style_;
+
+    // ===== Dock 系统集成 =====
+public:
+    /// Dock 配置结构
+    struct dock_config {
+        std::string id = "sidebar";
+        std::string title = "侧边栏";
+        bool closable = true;
+        bool floatable = true;
+        int default_width = 260;
+        int default_height = 400;
+        std::string default_region = "left";
+    };
+
+    /// 创建 dock_panel_info 结构（需要包含 dock_system.h 才能使用）
+    template<typename DockPanelInfo>
+    static DockPanelInfo make_dock_panel_info(const std::string& id,
+                                               const std::string& title) {
+        DockPanelInfo info;
+        info.id = id;
+        info.title = title;
+        info.closable = true;
+        info.floatable = true;
+        info.default_width = 260;
+        info.default_height = 400;
+        info.default_region = dock_region::left;
+        info.factory = []() -> control_base* { return new sidebar(); };
+        return info;
+    }
+
+    /// 设置 dock 配置
+    void set_dock_config(const dock_config& config) { dock_config_ = config; }
+    const dock_config& get_dock_config() const { return dock_config_; }
+
+private:
+    dock_config dock_config_;
 };
 
 } // namespace control

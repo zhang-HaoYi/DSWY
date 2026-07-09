@@ -29,3 +29,5 @@
 #include "control/model/code_renderer.h"
 #include "control/model/console_output.h"
 #include "control/model/tree_view.h"
+#include "control/model/dock_system.h"
+#include "control/model/dock_layout.h"
