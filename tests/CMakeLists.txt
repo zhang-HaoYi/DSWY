@@ -199,10 +199,10 @@ mylib_add_executable(
 )
 add_test(NAME test_report_generator COMMAND test_report_generator)
 
-# 终端 UI 控件测试
-mylib_add_simple_test(test_terminal_spinner  message)
-mylib_add_simple_test(test_terminal_list_view  message)
-mylib_add_simple_test(test_terminal_tree_view  message)
+# 终端 UI 控件测试（重构后使用 debug::test 框架）
+mylib_add_simple_test(test_terminal_spinner  debug_test message)
+mylib_add_simple_test(test_terminal_list_view  debug_test message)
+mylib_add_simple_test(test_terminal_tree_view  debug_test message)
 
 # 主题切换与动画兼容性测试
 mylib_add_executable(
