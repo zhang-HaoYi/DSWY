@@ -29,8 +29,8 @@ cmake-build-*/
 .DS_Store
 Thumbs.db
 
-# LLM config (contains API keys)
-res/llm_config.json
+# Resource files (too large, self-configure)
+res/
 
 # Agent workspace
 .mimocode/
