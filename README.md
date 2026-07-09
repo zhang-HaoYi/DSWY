@@ -99,7 +99,6 @@ cmake --preset x64-debug-manifest
 | `mylib_network` | 网络通信 | STATIC |
 | `mylib_communication` | IPC/Python/aria2/FFmpeg/Whisper | STATIC |
 | `mylib_adb` | ADB 设备管理 | STATIC |
-| `mylib_office` | Office 文档处理 | STATIC |
 | `mylib_AI` | LLM 客户端 | STATIC |
 | `mylib_ai_network` | 神经网络框架 | STATIC |
 | `mylib_ai_network_gpu` | AI GPU 后端 | STATIC |
@@ -177,8 +176,8 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎、动画引擎（easing/tween/animation_manager）、console_output 控件（ANSI 色/环形缓冲）、TreeView 控件、Markdown 渲染器 | STATIC | [docs](docs/ui/window_ui/) |
-| [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 单缓冲差异渲染、UTF-8/CJK 支持、交互控件、OpenCode 主题 | HEADER_ONLY | — |
+| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎、动画引擎（easing/tween/animation_manager）、console_output 控件（ANSI 色/环形缓冲）、TreeView 控件、Markdown 渲染器、Dock 停靠系统 | STATIC | [docs](docs/ui/window_ui/) |
+| [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 单缓冲差异渲染、UTF-8/CJK 支持、交互控件（Spinner/ListView/TreeView）、OpenCode 主题 | HEADER_ONLY | — |
 
 ## 统一错误处理
 

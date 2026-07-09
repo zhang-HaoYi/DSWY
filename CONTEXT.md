@@ -39,7 +39,10 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | 日志归档逻辑修复 | ✅ | `src/message/print.cpp` 严格匹配 `type_str.txt` / `type_str_YYYY-MM-DD.txt`，排除 `log_manager.txt` 误归档；启动时截断 `log_manager.txt`；CMake 编译通过 |
 | CV_frame C++20 Concepts API | ✅ | ReadableImage/ContiguousImage concept、cv::Mat适配器、GpuImage容器、All-or-Nothing GPU回退、场景切换检测纯函数、模板化超分/插帧API |
 | debug::test 单元测试框架 | ✅ | 复用 debug 模块 stacktrace/symbol 设施，自动注册、EXPECT_*/ASSERT_* 宏族、全局崩溃拦截、死亡测试；51 个测试程序从 examples 迁移到 tests/（示例程序保留） |
-| 终端 UI 控件扩展（Spinner/ListView/TreeView） | ✅ | 新增 spinner 加载指示器、list_view 列表视图、tree_view_terminal 树形视图三个控件；18/18 TreeView 测试、17/17 ListView 测试通过 |
+| 终端 UI 控件扩展（Spinner/ListView/TreeView） | ✅ | 新增 spinner 加载指示器、list_view 列表视图、tree_view_terminal 树形视图三个控件；11/11 Spinner 测试、17/17 ListView 测试、18/18 TreeView 测试通过 |
+| Dock 停靠系统（Sidebar 阶段 4） | ✅ | 新增 dock_system 可拖拽停靠面板、dock_layout JSON 布局持久化；17/17 Dock 测试通过；集成现有 split_panel |
+| 主题动画恢复与兼容验证 | ✅ | 解除动画限制代码（项目中无残留 HACK），验证 animation_manager 与 theme_manager 切换兼容性；8/8 主题动画测试通过 |
+| 测试报告生成器 | ✅ | 新增 test_report_generator，支持文本/HTML 格式报告输出；6/6 报告生成器测试通过 |
 
 ## 进行中
 
@@ -52,16 +55,12 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 
 ### 中优先
 - 剩余 GLSL 着色器 uniform 命名迁移（concat/dfl_decode/sort/batchnorm/layernorm forward shaders）
-- 终端 UI 控件扩展（spinner、列表/树形视图）
-- Dock 停靠系统（Sidebar 阶段 4）
 
 ### 已知问题
 - **DX12 compute shader 输出全零**：DX12 后端能正常编译/调度 compute shader，upload/download 流程无 error，但 GPU 计算结果全部为零。D3D12 调试层无 validation error。疑似 descriptor heap 中 UAV 排列顺序与 root signature register 映射不一致，或 descriptor heap 大小与 shader 反射出的 register 跨度不匹配。见 `docs/rhi_dev_log.md` §DX12 Compute 全零问题。
 
 ### 长期
 - popup 多实例支持 / split_panel 完善
-- DX12 窗口适配器完善
-- 主题动画代码已恢复（动画引擎与主题系统兼容性已验证）
 
 ## 技术架构
 

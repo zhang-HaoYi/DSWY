@@ -7,20 +7,54 @@
 
 ---
 
-## [2026-07-09] - 终端 UI 控件测试修复
+## [2026-07-09] - 终端 UI 控件扩展 / Dock 停靠系统 / 主题动画恢复 / 测试重构
+
+### 新增
+- **终端 UI 控件扩展**
+  - `include/UI/Terminal/control/spinner.h`：加载指示器，支持旋转线条/点阵/盲文/圆弧/简单线条 5 种风格，可配置颜色、大小、动画速度
+  - `include/UI/Terminal/control/list_view.h`：列表视图，支持单选/多选、滚动、高亮、自定义渲染
+  - `include/UI/Terminal/control/tree_view_terminal.h`：树形视图，支持层级导航、展开/折叠、多级选择、键盘导航
+  - 演示更新：`examples/demo_terminal_ui.cpp` 新增 Spinner、ListView、TreeView 展示区域
+- **Dock 停靠系统（Sidebar 阶段 4）**
+  - `include/UI/Window/control/model/dock_system.h`：可拖拽停靠面板，支持左/右/上/下四个停靠区域和浮动窗口模式
+  - `include/UI/Window/control/model/dock_layout.h`：JSON 格式布局持久化，支持自动保存/手动保存/多布局方案
+  - 与现有 `split_panel` 组件集成，保证布局兼容性
+- **测试报告生成器**
+  - `tests/test_report_generator.h` / `tests/test_report_generator.cpp`：支持文本和 HTML 格式测试报告，包含测试名称、状态、耗时、失败原因
+
+### 主题动画恢复
+- 全局搜索确认项目中无禁用动画的 HACK 代码残留
+- 验证 `animation_manager` 与 `theme_manager` 切换兼容性
+- 新增 `tests/test_theme_animation.cpp` 覆盖主题切换场景：动画不中断、新动画使用新主题、快速切换、淡入淡出过渡、暂停恢复
+
+### 测试重构
+- `tests/test_terminal_spinner.cpp`、`tests/test_terminal_list_view.cpp`、`tests/test_terminal_tree_view.cpp` 统一迁移到 `debug::test` 框架
+- `tests/test_dock_system.cpp` 覆盖 Dock 系统和布局持久化
 
 ### 修复
-- **tree_view.remove_node 测试失败**：`test_terminal_tree_view.cpp` 中 `DEBUG_EXPECT_EQ(tv.find_node(2), nullptr)` 改为 `DEBUG_EXPECT_TRUE(tv.find_node(2) == nullptr)`
-  - 根因：测试框架 `DEBUG_EXPECT_EQ` 通过字符串比较实现，`nullptr` 指针的字符串表示（`"0000000000000000"`）与 `std::nullptr_t` 的字符串表示（`"nullptr"`）不匹配，导致误报
-  - `remove_node` 逻辑本身正确（`node_count()` 已正常返回 2）
+- **spinner 默认构造空帧问题**：`spinner()` 由 `= default` 改为调用 `build_frames()`，确保默认构造后帧列表已初始化
+- **tree_view.remove_node 测试误报**：`DEBUG_EXPECT_EQ(tv.find_node(2), nullptr)` 改为 `DEBUG_EXPECT_TRUE(tv.find_node(2) == nullptr)`，绕过测试框架对 `nullptr` 的字符串比较缺陷
+- **README 更新**：移除已删除的 `mylib_office` 模块，补充 Dock 停靠系统和终端 UI 新控件说明
 
 ### 验证
-- `test_terminal_tree_view`：18/18 全部通过
+- `test_terminal_spinner`：11/11 全部通过
 - `test_terminal_list_view`：17/17 全部通过
+- `test_terminal_tree_view`：18/18 全部通过
+- `test_dock_system`：17/17 全部通过
+- `test_theme_animation`：8/8 全部通过
+- `test_report_generator`：6/6 全部通过
+- `example_terminal_demo` 编译通过
 - `cmake --build build --config Debug --target ALL_BUILD` 全量编译通过
 
 ### 文件
-- 修改：`tests/test_terminal_tree_view.cpp`
+- 新增：`include/UI/Terminal/control/spinner.h`、`include/UI/Terminal/control/list_view.h`、`include/UI/Terminal/control/tree_view_terminal.h`
+- 新增：`include/UI/Window/control/model/dock_system.h`、`include/UI/Window/control/model/dock_layout.h`
+- 新增：`tests/test_terminal_spinner.cpp`、`tests/test_terminal_list_view.cpp`、`tests/test_terminal_tree_view.cpp`
+- 新增：`tests/test_dock_system.cpp`、`tests/test_theme_animation.cpp`、`tests/test_report_generator.h/cpp`
+- 修改：`include/UI/Terminal/control/control.h`、`include/UI/Window/control.h`、`include/UI/Window/control/model/sidebar.h`
+- 修改：`include/UI/Window/core/animation.h`、`include/UI/Window/core/ui_types.h`
+- 修改：`examples/demo_terminal_ui.cpp`、`examples/CMakeLists.txt`、`tests/CMakeLists.txt`
+- 修改：`README.md`、`CONTEXT.md`
 
 ---
 
