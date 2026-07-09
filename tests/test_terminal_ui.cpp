@@ -1,6 +1,6 @@
 /**
  * @file test_terminal_ui.cpp
- * @brief 终端 UI 全量测试
+ * @brief 终端 UI 全量测试（debug::test 框架重构版）
  *
  * 覆盖：types, color, text_utils, canvas, primitives,
  *       terminal_ui_manager, text_input, interactive_menu
@@ -9,58 +9,21 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 
+#include <debug/test.hpp>
 #include "../include/UI/Terminal/terminal_ui.h"
 #include "../include/UI/Terminal/control/text_input.h"
 #include "../include/UI/Terminal/control/interactive_menu.h"
 #include "../include/message/print.hpp"
-#include <cassert>
 #include <string>
 #include <sstream>
 #include <iostream>
 #include <stdexcept>
 
 // ============================================================
-// 测试辅助宏
+// 测试辅助：将旧 CHECK 宏映射到 debug::test 断言
 // ============================================================
-static int g_test_count = 0;
-static int g_pass_count = 0;
-static int g_fail_count = 0;
-
-#define TEST_GROUP(name) \
-    do { \
-        std::cout << "\n===== " << name << " =====\n"; \
-    } while(0)
-
-#define TEST(name) \
-    do { \
-        ++g_test_count; \
-        try { \
-            test_##name(); \
-            ++g_pass_count; \
-            std::cout << "  [PASS] " << #name << "\n"; \
-        } catch (const std::exception& e) { \
-            ++g_fail_count; \
-            std::cout << "  [FAIL] " << #name << " -> " << e.what() << "\n"; \
-        } \
-    } while(0)
-
-#define CHECK(expr, msg) \
-    do { \
-        if (!(expr)) { \
-            throw std::runtime_error(std::string(msg) + \
-                " (line " + std::to_string(__LINE__) + ")"); \
-        } \
-    } while(0)
-
-#define CHECK_EQ(a, b, msg) \
-    do { \
-        if ((a) != (b)) { \
-            std::ostringstream oss; \
-            oss << msg << " expected=[" << (b) << "] actual=[" << (a) << "]"; \
-            throw std::runtime_error(oss.str() + \
-                " (line " + std::to_string(__LINE__) + ")"); \
-        } \
-    } while(0)
+#define CHECK(expr, msg) DEBUG_EXPECT_TRUE(expr)
+#define CHECK_EQ(a, b, msg) DEBUG_EXPECT_EQ(a, b)
 
 // ============================================================
 // 辅助函数
@@ -86,7 +49,7 @@ static terminal_color cell_bg(canvas& c, int x, int y) {
 // ============================================================
 // 1. types.h 测试
 // ============================================================
-static void test_types() {
+DEBUG_TEST(terminal_ui, types) {
     // point
     {
         point p0;
@@ -177,7 +140,7 @@ static void test_types() {
 // ============================================================
 // 2. color.h 测试
 // ============================================================
-static void test_colors() {
+DEBUG_TEST(terminal_ui, colors) {
     // terminal_color construction
     {
         terminal_color def;
@@ -297,7 +260,7 @@ static void test_colors() {
 // ============================================================
 // 3. text_utils.h 测试
 // ============================================================
-static void test_text_utils() {
+DEBUG_TEST(terminal_ui, text_utils) {
     using namespace text_utils;
 
     // is_wide_char
@@ -422,7 +385,7 @@ static void test_text_utils() {
 // ============================================================
 // 4. canvas.h 测试
 // ============================================================
-static void test_canvas() {
+DEBUG_TEST(terminal_ui, canvas) {
     // Construction & properties
     {
         canvas c0;
@@ -783,7 +746,7 @@ static void test_canvas() {
 // ============================================================
 // 5. primitives.h 测试
 // ============================================================
-static void test_primitives() {
+DEBUG_TEST(terminal_ui, primitives) {
     // draw_aligned_text
     {
         canvas c(20, 5);
@@ -899,7 +862,7 @@ static void test_primitives() {
 // ============================================================
 // 6. terminal_ui_manager 测试
 // ============================================================
-static void test_terminal_ui_manager() {
+DEBUG_TEST(terminal_ui, terminal_ui_manager) {
     auto& ui = terminal_ui_manager::instance();
 
     // Singleton
@@ -949,7 +912,7 @@ static void test_terminal_ui_manager() {
 // ============================================================
 // 6b. 终端尺寸自动检测与变化响应测试
 // ============================================================
-static void test_terminal_resize() {
+DEBUG_TEST(terminal_ui, terminal_resize) {
     auto& ui = terminal_ui_manager::instance();
 
     // query_terminal_size 重新查询 OS 终端尺寸
@@ -1173,7 +1136,7 @@ static void test_text_input() {
 // ============================================================
 // 8. interactive_menu 逻辑测试
 // ============================================================
-static void test_interactive_menu() {
+DEBUG_TEST(terminal_ui, interactive_menu) {
     using ui::menu_item;
     using ui::interactive_menu;
 
@@ -1314,45 +1277,7 @@ static void test_interactive_menu() {
 // ============================================================
 // 主函数
 // ============================================================
-int main() {
-    std::cout << "═══════════════════════════════════════════\n";
-    std::cout << "  终端 UI 全量测试\n";
-    std::cout << "═══════════════════════════════════════════\n";
-
-    TEST_GROUP("types.h — 基础类型");
-    TEST(types);
-
-    TEST_GROUP("color.h — 颜色系统");
-    TEST(colors);
-
-    TEST_GROUP("text_utils.h — UTF-8 工具");
-    TEST(text_utils);
-
-    TEST_GROUP("canvas.h — 画布");
-    TEST(canvas);
-
-    TEST_GROUP("primitives.h — 绘制原语");
-    TEST(primitives);
-
-    TEST_GROUP("terminal_ui_manager — 管理器");
-    TEST(terminal_ui_manager);
-
-    TEST_GROUP("terminal_resize — 终端尺寸检测与变化响应");
-    TEST(terminal_resize);
-
-    TEST_GROUP("text_input — 文本输入");
-    TEST(text_input);
-
-    TEST_GROUP("interactive_menu — 菜单");
-    TEST(interactive_menu);
-
-    std::cout << "\n═══════════════════════════════════════════\n";
-    std::cout << "  测试统计\n";
-    std::cout << "═══════════════════════════════════════════\n";
-    std::cout << "  总计: " << g_test_count
-              << "  通过: " << g_pass_count
-              << "  失败: " << g_fail_count << "\n";
-    std::cout << "═══════════════════════════════════════════\n";
-
-    return g_fail_count > 0 ? 1 : 0;
+int main(int argc, char** argv) {
+    auto config = debug::test::init(&argc, argv);
+    return debug::test::run_all_tests(config);
 }

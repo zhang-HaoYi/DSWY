@@ -10,3 +10,6 @@
 
 #include "interactive_menu.h"
 #include "text_input.h"
+#include "spinner.h"
+#include "list_view.h"
+#include "tree_view_terminal.h"

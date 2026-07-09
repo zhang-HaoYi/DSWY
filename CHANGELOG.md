@@ -2,8 +2,25 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.7.0
-**更新日期**: 2026-07-07
+**最新版本**: 1.7.1
+**更新日期**: 2026-07-09
+
+---
+
+## [2026-07-09] - 终端 UI 控件测试修复
+
+### 修复
+- **tree_view.remove_node 测试失败**：`test_terminal_tree_view.cpp` 中 `DEBUG_EXPECT_EQ(tv.find_node(2), nullptr)` 改为 `DEBUG_EXPECT_TRUE(tv.find_node(2) == nullptr)`
+  - 根因：测试框架 `DEBUG_EXPECT_EQ` 通过字符串比较实现，`nullptr` 指针的字符串表示（`"0000000000000000"`）与 `std::nullptr_t` 的字符串表示（`"nullptr"`）不匹配，导致误报
+  - `remove_node` 逻辑本身正确（`node_count()` 已正常返回 2）
+
+### 验证
+- `test_terminal_tree_view`：18/18 全部通过
+- `test_terminal_list_view`：17/17 全部通过
+- `cmake --build build --config Debug --target ALL_BUILD` 全量编译通过
+
+### 文件
+- 修改：`tests/test_terminal_tree_view.cpp`
 
 ---
 

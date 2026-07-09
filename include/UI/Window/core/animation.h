@@ -317,6 +317,7 @@ public:
     }
 
     // 便捷方法：添加 float 补间
+    // 在动画过程中自动更新 target 引用
     tween* animate(float& target, float to, float duration,
                    easing ease = easing::linear,
                    tween_callback on_complete = nullptr) {
@@ -326,10 +327,15 @@ public:
                 target = to;
                 if (on) on();
             });
+        // 在动画过程中更新目标值
+        tw.set_update_callback([&target, from, to](float t) {
+            target = from + (to - from) * t;
+        });
         return add_tween(std::move(tw));
     }
 
     // 便捷方法：添加 color 补间
+    // 在动画过程中自动更新 target 引用
     tween* animate(color& target, color to, float duration,
                    easing ease = easing::linear,
                    tween_callback on_complete = nullptr) {
@@ -339,6 +345,15 @@ public:
                 target = to;
                 if (on) on();
             });
+        // 在动画过程中更新目标值
+        tw.set_update_callback([&target, from, to](float t) {
+            target = color(
+                static_cast<uint8_t>(from.r + (to.r - from.r) * t),
+                static_cast<uint8_t>(from.g + (to.g - from.g) * t),
+                static_cast<uint8_t>(from.b + (to.b - from.b) * t),
+                static_cast<uint8_t>(from.a + (to.a - from.a) * t)
+            );
+        });
         return add_tween(std::move(tw));
     }
 

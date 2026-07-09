@@ -79,7 +79,7 @@ DEBUG_TEST(tree_view, remove_node) {
 
     tv.remove_node(2);
     DEBUG_EXPECT_EQ(tv.node_count(), 2);
-    DEBUG_EXPECT_EQ(tv.find_node(2), nullptr);
+    DEBUG_EXPECT_TRUE(tv.find_node(2) == nullptr);
 }
 
 // 5. 清空

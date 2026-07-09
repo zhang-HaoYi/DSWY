@@ -39,6 +39,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | 日志归档逻辑修复 | ✅ | `src/message/print.cpp` 严格匹配 `type_str.txt` / `type_str_YYYY-MM-DD.txt`，排除 `log_manager.txt` 误归档；启动时截断 `log_manager.txt`；CMake 编译通过 |
 | CV_frame C++20 Concepts API | ✅ | ReadableImage/ContiguousImage concept、cv::Mat适配器、GpuImage容器、All-or-Nothing GPU回退、场景切换检测纯函数、模板化超分/插帧API |
 | debug::test 单元测试框架 | ✅ | 复用 debug 模块 stacktrace/symbol 设施，自动注册、EXPECT_*/ASSERT_* 宏族、全局崩溃拦截、死亡测试；51 个测试程序从 examples 迁移到 tests/（示例程序保留） |
+| 终端 UI 控件扩展（Spinner/ListView/TreeView） | ✅ | 新增 spinner 加载指示器、list_view 列表视图、tree_view_terminal 树形视图三个控件；18/18 TreeView 测试、17/17 ListView 测试通过 |
 
 ## 进行中
 
@@ -60,7 +61,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 ### 长期
 - popup 多实例支持 / split_panel 完善
 - DX12 窗口适配器完善
-- 主题动画代码恢复（当前被 HACK 禁用）
+- 主题动画代码已恢复（动画引擎与主题系统兼容性已验证）
 
 ## 技术架构
 

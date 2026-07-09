@@ -3,6 +3,7 @@
 
 # 终端 UI 可视化展示
 add_executable(example_terminal_demo demo_terminal_ui.cpp)
+target_include_directories(example_terminal_demo PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(example_terminal_demo PRIVATE mylib_message)
 
 # ai_cli — AI 统一命令行工具（含终端 UI 模式）

@@ -6,8 +6,10 @@
  * 运行方式：直接执行，Ctrl+C 退出。
  */
 
-#include "../include/UI/Terminal/terminal_ui.h"
-#include "../include/UI/Terminal/control/text_input.h"
+#include <UI/Terminal/terminal_ui.h>
+#include <UI/Terminal/control/spinner.h>
+#include <UI/Terminal/control/list_view.h>
+#include <UI/Terminal/control/tree_view_terminal.h>
 #include <iostream>
 #include <thread>
 #include <chrono>
@@ -403,7 +405,195 @@ static void section_table(canvas& cvs, int& y) {
 }
 
 // ============================================================
-// 第十部分：消息框 + 状态栏
+// 第十一部分：Spinner 加载指示器
+// ============================================================
+static void section_spinner(canvas& cvs, int& y) {
+    int x = 3;
+
+    cvs.draw_text(x, y, "加载指示器 (Spinner)", colors::opencode::title, colors::opencode::bg, cell_flags::bold);
+    y += 2;
+
+    // 不同风格展示
+    struct spinner_demo {
+        std::string name;
+        spinner_style style;
+    };
+
+    spinner_demo demos[] = {
+        {"Braille", spinner_style::braille},
+        {"Dots",   spinner_style::dots},
+        {"Line",   spinner_style::line},
+        {"Arc",    spinner_style::arc},
+        {"Simple", spinner_style::simple},
+    };
+
+    // 渲染所有风格的静态帧
+    for (size_t i = 0; i < 5; ++i) {
+        int dx = x + static_cast<int>(i) * 15;
+        spinner_config cfg;
+        cfg.style = demos[i].style;
+        cfg.size = spinner_size::medium;
+        cfg.color = colors::opencode::accent;
+        cfg.text = demos[i].name;
+        cfg.show_text = true;
+
+        spinner sp(cfg);
+        sp.render(cvs, dx, y);
+        y += 1;
+    }
+
+    y += 2;
+
+    // 展示不同颜色
+    cvs.draw_text(x, y, "颜色变体:", colors::opencode::fg, colors::opencode::bg);
+    y += 1;
+
+    terminal_color colors[] = {
+        colors::opencode::accent,
+        colors::opencode::success,
+        colors::opencode::warning,
+        colors::opencode::error,
+        colors::opencode::info,
+    };
+    const char* color_names[] = {"accent", "success", "warning", "error", "info"};
+
+    for (int i = 0; i < 5; ++i) {
+        spinner_config cfg;
+        cfg.style = spinner_style::dots;
+        cfg.color = colors[i];
+        cfg.text = color_names[i];
+        cfg.show_text = true;
+
+        spinner sp(cfg);
+        sp.render(cvs, x + i * 15, y);
+    }
+    y += 2;
+
+    cvs.render();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+}
+
+// ============================================================
+// 第十二部分：ListView 列表视图
+// ============================================================
+static void section_list_view(canvas& cvs, int& y) {
+    int x = 3;
+
+    cvs.draw_text(x, y, "列表视图 (ListView)", colors::opencode::title, colors::opencode::bg, cell_flags::bold);
+    y += 2;
+
+    // 创建列表视图
+    list_view_config lv_cfg;
+    lv_cfg.show_scrollbar = true;
+    lv_cfg.fg = colors::opencode::fg;
+    lv_cfg.bg = colors::opencode::bg;
+    lv_cfg.selected_fg = colors::opencode::bg;
+    lv_cfg.selected_bg = colors::opencode::accent;
+
+    list_view lv(lv_cfg);
+    lv.add_item(list_view_item(1, "打开文件", "📂"));
+    lv.add_item(list_view_item(2, "保存文件", "💾"));
+    lv.add_item(list_view_item(3, "导出数据", "📤"));
+    lv.add_item(list_view_item(4, "导入设置", "📥"));
+    lv.add_item(list_view_item(5, "打印文档", "🖨️"));
+    lv.add_item(list_view_item(6, "退出程序", "❌"));
+
+    // 选中第二项
+    lv.select_item(2);
+
+    // 渲染到画布
+    rect list_area{x, y, 30, 8};
+    cvs.draw_border(list_area, border_style::rounded,
+                    colors::opencode::border, colors::opencode::bg);
+    rect inner_area{x + 1, y + 1, 28, 6};
+    lv.render(cvs, inner_area);
+
+    y += 10;
+
+    // 展示带图标的版本
+    cvs.draw_text(x, y, "多选模式:", colors::opencode::fg, colors::opencode::bg);
+    y += 1;
+
+    list_view_config lv_cfg2;
+    lv_cfg2.multi_select = true;
+    lv_cfg2.show_icons = true;
+    lv_cfg2.show_scrollbar = false;
+    lv_cfg2.fg = colors::opencode::fg;
+    lv_cfg2.bg = colors::opencode::bg;
+    lv_cfg2.selected_fg = colors::opencode::bg;
+    lv_cfg2.selected_bg = colors::opencode::success;
+
+    list_view lv2(lv_cfg2);
+    lv2.add_item(list_view_item(1, "选项 A"));
+    lv2.add_item(list_view_item(2, "选项 B"));
+    lv2.add_item(list_view_item(3, "选项 C"));
+    lv2.add_item(list_view_item(4, "选项 D"));
+
+    lv2.select_item(1);
+    lv2.select_item(3);
+
+    rect list_area2{x, y, 25, 6};
+    cvs.draw_border(list_area2, border_style::rounded,
+                    colors::opencode::border, colors::opencode::bg);
+    rect inner_area2{x + 1, y + 1, 23, 4};
+    lv2.render(cvs, inner_area2);
+
+    y += 8;
+}
+
+// ============================================================
+// 第十三部分：TreeView 终端树形视图
+// ============================================================
+static void section_tree_view(canvas& cvs, int& y) {
+    int x = 3;
+
+    cvs.draw_text(x, y, "树形视图 (TreeView)", colors::opencode::title, colors::opencode::bg, cell_flags::bold);
+    y += 2;
+
+    // 构建树
+    tree_view_config tv_cfg;
+    tv_cfg.show_lines = true;
+    tv_cfg.show_icons = true;
+    tv_cfg.indent_size = 2;
+    tv_cfg.fg = colors::opencode::fg;
+    tv_cfg.bg = colors::opencode::bg;
+    tv_cfg.selected_fg = colors::opencode::bg;
+    tv_cfg.selected_bg = colors::opencode::accent;
+    tv_cfg.line_color = colors::opencode::dim;
+    tv_cfg.arrow_color = colors::opencode::dim;
+
+    tree_view_terminal tv(tv_cfg);
+
+    // 项目结构树
+    tv.add_node(tree_view_node{1, -1, "项目根目录", "📁", true, true, false});
+    tv.add_node(tree_view_node{2, 1,  "src", "📁", true, true, false});
+    tv.add_node(tree_view_node{3, 2,  "main.cpp", "📄", true, false, false});
+    tv.add_node(tree_view_node{4, 2,  "utils.cpp", "📄", true, false, false});
+    tv.add_node(tree_view_node{5, 1,  "include", "📁", true, true, false});
+    tv.add_node(tree_view_node{6, 5,  "header.h", "📄", true, false, false});
+    tv.add_node(tree_view_node{7, 1,  "CMakeLists.txt", "📄", true, false, false});
+    tv.add_node(tree_view_node{8, 1,  "README.md", "📄", true, false, false});
+
+    // 选中 src 目录
+    tv.select_node(2);
+
+    // 渲染到画布
+    rect tree_area{x, y, 35, 10};
+    cvs.draw_border(tree_area, border_style::rounded,
+                    colors::opencode::border, colors::opencode::bg);
+    rect inner_area{x + 1, y + 1, 33, 8};
+    tv.render(cvs, inner_area);
+
+    y += 12;
+
+    // 操作提示
+    cvs.draw_text(x, y, "↑↓ 导航  ← 折叠/父节点  → 展开/子节点  Enter 切换  Space 选中",
+                  colors::opencode::dim, colors::opencode::bg);
+    y += 2;
+}
+
+// ============================================================
+// 第十部分（原）：消息框 + 状态栏
 // ============================================================
 static void section_messages(canvas& cvs, int& y) {
     int x = 3;
@@ -512,6 +702,15 @@ int main() {
 
     // 消息框+状态栏
     section_messages(cvs, current_y);
+
+    // 第十一部分：Spinner 加载指示器
+    section_spinner(cvs, current_y);
+
+    // 第十二部分：ListView 列表视图
+    section_list_view(cvs, current_y);
+
+    // 第十三部分：TreeView 树形视图
+    section_tree_view(cvs, current_y);
 
     // 底部完成提示
     cvs.draw_text(3, th - 2, "  Demo 完成 | 按 Ctrl+C 退出",
