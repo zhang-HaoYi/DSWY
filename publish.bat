@@ -99,40 +99,55 @@ echo [4/4] Creating prebuilt package...
 
 mkdir "%STAGE_DIR%"
 
-REM Collect Release libs
-for /r "%BUILD_DIR%" %%f in (*.lib) do (
-    echo %%f | findstr /i "Release" >nul
+REM Get vcpkg path from CMakeCache
+set "VCPKG_ROOT="
+for /f "tokens=2 delims==" %%a in ('findstr /i "VCPKG_ROOT" "%BUILD_DIR%\CMakeCache.txt" 2^>nul') do set "VCPKG_ROOT=%%a"
+if "!VCPKG_ROOT!"=="" set "VCPKG_ROOT=E:\Environment\c++\vcpkg"
+set "VCPKG_LIB=!VCPKG_ROOT!\installed\x64-windows\lib"
+set "VCPKG_DBG_LIB=!VCPKG_ROOT!\installed\x64-windows\debug\lib"
+set "VCPKG_BIN=!VCPKG_ROOT!\installed\x64-windows\bin"
+set "VCPKG_DBG_BIN=!VCPKG_ROOT!\installed\x64-windows\debug\bin"
+
+REM Collect mylib Release libs
+for /r "%BUILD_DIR%\src" %%f in (*.lib) do (
+    echo %%f | findstr /i "\\Release\\" >nul
     if !errorlevel! equ 0 (
         if not exist "%STAGE_DIR%\lib\Release" mkdir "%STAGE_DIR%\lib\Release"
         copy "%%f" "%STAGE_DIR%\lib\Release\" >nul 2>&1
     )
 )
 
-REM Collect Release DLLs
-for /r "%BUILD_DIR%" %%f in (*.dll) do (
-    echo %%f | findstr /i "Release" >nul
-    if !errorlevel! equ 0 (
-        if not exist "%STAGE_DIR%\bin\Release" mkdir "%STAGE_DIR%\bin\Release"
-        copy "%%f" "%STAGE_DIR%\bin\Release\" >nul 2>&1
-    )
+REM Collect third-party Release libs from vcpkg
+if exist "!VCPKG_LIB!" (
+    if not exist "%STAGE_DIR%\lib\Release" mkdir "%STAGE_DIR%\lib\Release"
+    xcopy "!VCPKG_LIB!\*.lib" "%STAGE_DIR%\lib\Release\" /Y /Q >nul 2>&1
 )
 
-REM Collect Debug libs
-for /r "%BUILD_DIR%" %%f in (*.lib) do (
-    echo %%f | findstr /i "Debug" >nul
+REM Collect third-party Release DLLs from vcpkg
+if exist "!VCPKG_BIN!" (
+    if not exist "%STAGE_DIR%\bin\Release" mkdir "%STAGE_DIR%\bin\Release"
+    xcopy "!VCPKG_BIN!\*.dll" "%STAGE_DIR%\bin\Release\" /Y /Q >nul 2>&1
+)
+
+REM Collect mylib Debug libs
+for /r "%BUILD_DIR%\src" %%f in (*.lib) do (
+    echo %%f | findstr /i "\\Debug\\" >nul
     if !errorlevel! equ 0 (
         if not exist "%STAGE_DIR%\lib\Debug" mkdir "%STAGE_DIR%\lib\Debug"
         copy "%%f" "%STAGE_DIR%\lib\Debug\" >nul 2>&1
     )
 )
 
-REM Collect Debug DLLs
-for /r "%BUILD_DIR%" %%f in (*.dll) do (
-    echo %%f | findstr /i "Debug" >nul
-    if !errorlevel! equ 0 (
-        if not exist "%STAGE_DIR%\bin\Debug" mkdir "%STAGE_DIR%\bin\Debug"
-        copy "%%f" "%STAGE_DIR%\bin\Debug\" >nul 2>&1
-    )
+REM Collect third-party Debug libs from vcpkg
+if exist "!VCPKG_DBG_LIB!" (
+    if not exist "%STAGE_DIR%\lib\Debug" mkdir "%STAGE_DIR%\lib\Debug"
+    xcopy "!VCPKG_DBG_LIB!\*.lib" "%STAGE_DIR%\lib\Debug\" /Y /Q >nul 2>&1
+)
+
+REM Collect third-party Debug DLLs from vcpkg
+if exist "!VCPKG_DBG_BIN!" (
+    if not exist "%STAGE_DIR%\bin\Debug" mkdir "%STAGE_DIR%\bin\Debug"
+    xcopy "!VCPKG_DBG_BIN!\*.dll" "%STAGE_DIR%\bin\Debug\" /Y /Q >nul 2>&1
 )
 
 REM Copy headers

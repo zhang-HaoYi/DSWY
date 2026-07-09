@@ -10,6 +10,14 @@
     "opengl",
     "glew",
     "glfw3",
+    "zlib",
+    "bzip2",
+    "liblzma",
+    "libpng",
+    "libwebp",
+    "tiff",
+    "freetype",
+    "brotli",
     {
       "name": "sdl2",
       "default-features": false
@@ -17,7 +25,7 @@
     {
       "name": "sdl2-image",
       "default-features": false,
-      "features": ["libjpeg-turbo"]
+      "features": ["libjpeg-turbo", "libwebp"]
     },
     {
       "name": "sdl2-ttf",
