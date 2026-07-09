@@ -1,6 +1,6 @@
 # Debug 模块开发手册
 
-> **版本**: v1.1.0 | **最后更新**: 2026-07-07 | **状态**: 生产就绪
+> **版本**: v1.2.0 | **最后更新**: 2026-07-09 | **状态**: 生产就绪
 
 ## 概述
 
@@ -193,6 +193,39 @@ struct stack_frame {
 | `debug::test::init(&argc, argv)` | 初始化运行器，解析命令行参数 |
 | `debug::test::run_all_tests()` | 执行所有已注册测试 |
 
+### 测试报告生成（v1.2 新增）
+
+`test_report_generator` 位于 `tests/test_report_generator.h`，支持生成文本和 HTML 格式的测试报告：
+
+```cpp
+#include "test_report_generator.h"
+
+debug::test::report_generator rpt;
+
+// 添加测试结果
+report_entry e;
+e.suite_name = "math";
+e.test_name = "add";
+e.passed = true;
+e.elapsed_ms = 1.5;
+rpt.add_entry(e);
+
+// 生成报告
+std::string text = rpt.generate_text();  // 文本格式
+std::string html = rpt.generate_html();  // HTML 格式
+
+// 写入文件
+rpt.write_text("report.txt");
+rpt.write_html("report.html");
+
+// 打印到控制台
+rpt.print();
+
+// 统计信息
+auto stats = rpt.get_stats();
+// stats.total, stats.passed, stats.failed, stats.crashed
+```
+
 ## 平台 / 编译器支持
 
 | 编译器 | 栈捕获 | 符号解析 | 断言钩子 |
@@ -238,6 +271,7 @@ struct stack_frame {
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
+| **v1.2** | 2026-07-09 | 新增 test_report_generator（文本/HTML格式测试报告），补充 debug::test 断言宏说明 |
 | **v1.1** | 2026-07-07 | 新增 debug::test 单元测试框架：自动注册、`EXPECT_*` / `ASSERT_*` 宏族、断言失败自动附带调用栈、全局崩溃拦截、死亡测试 |
 | **v1.0** | 2026-06-18 | 初始版本：跨编译器栈回溯 / 符号解析 / 断言钩子 / 崩溃安全输出 / 惰性解析 / NDEBUG 条件编译 |
 

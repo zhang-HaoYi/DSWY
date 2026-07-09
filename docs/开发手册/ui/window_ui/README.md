@@ -1,6 +1,6 @@
 # Window UI 模块开发手册
 
-> **版本**: v4.4.0 | **最后更新**: 2026-07-02 | **状态**: 生产就绪
+> **版本**: v4.5.0 | **最后更新**: 2026-07-09 | **状态**: 生产就绪
 
 ## 概述
 
@@ -8,7 +8,7 @@ Window UI 是一个**无外部GUI框架依赖**的纯C++窗口化UI系统，支�
 
 **核心特性**:
 - 多窗口支持，每个窗口独立Scene
-- 自定义控件体系，21个内置控件类（含Sidebar侧边栏）
+- 自定义控件体系，23个内置控件类（含Sidebar侧边栏、Dock停靠系统）
 - **窗口自适应拉伸布局引擎**：5种 stretch_mode（manual/fill/fill_h/fill_v/anchor），resize时自动重排控件
 - 可插拔后端（SDL2 / DX12）
 - 内置Fluent主题 + Material主题 + Catppuccin主题 + Solarized主题
@@ -18,6 +18,7 @@ Window UI 是一个**无外部GUI框架依赖**的纯C++窗口化UI系统，支�
 - Mock渲染器（`mock_renderer`），支持无窗口控件单元测试
 - P3-4 TAB焦点导航 + P3-5 子控件遍历接口
 - **动画引擎**：easing缓动函数、tween补间对象、animation_manager，按需创建零开销
+- **Dock停靠系统**：可拖拽停靠面板、4方向停靠区域、浮动窗口、JSON布局持久化
 
 **典型用途**: IDE、游戏编辑器、数据可视化面板、工具应用等。
 
@@ -54,7 +55,7 @@ include/UI/Window/
 │   ├── clipboard.h              # 剪贴板操作
 │   └── file_dialog.h            # 文件对话框
 │
-├── control/model/               # 内置控件 (18个头文件，21个控件类)
+├── control/model/               # 内置控件 (20个头文件，23个控件类)
 │   ├── button.h                 # 按钮
 │   ├── label.h                  # 标签
 │   ├── text_display.h           # 文本展示（支持自动换行）
@@ -72,7 +73,9 @@ include/UI/Window/
 │   ├── scroll_list.h            # 滚动列表
 │   ├── container.h              # 容器
 │   ├── layout.h                 # 布局管理器
-│   └── i18n_label.h             # 国际化标签 + i18n_button 国际化按钮
+│   ├── i18n_label.h             # 国际化标签 + i18n_button 国际化按钮
+│   ├── dock_system.h            # Dock停靠系统（可拖拽面板/4方向停靠/浮动窗口）
+│   └── dock_layout.h            # 布局持久化（JSON格式存储/恢复/自动保存）
 │
 ├── adapter/                     # 窗口适配器层 (3个头文件)
 │   ├── ui_window_adapter.h      # 适配器接口
@@ -184,6 +187,7 @@ while (running) {
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
+| **v4.5.0** | 2026-07-09 | **Dock停靠系统**: dock_system可拖拽面板(4方向停靠+浮动窗口), dock_layout JSON布局持久化(自动保存/多方案); 23个内置控件类 |
 | **v4.4.0** | 2026-07-02 | **control_base 职责拆分**: Mixin 组合模式重构, 6个独立职责模块(property/style/layout/event/hierarchy/animation), 单一职责原则, 向后兼容, 编译测试通过 |
 | **v4.3.0** | 2026-06-27 | **动画引擎**: easing缓动函数(6种), tween补间(float/color/point/rect), animation_manager, control_base可选集成, 6项引导式测试 |
 | **v4.2.0** | 2026-06-23 | **窗口自适应拉伸布局引擎**: stretch_mode枚举(maunual/fill/fill_h/fill_v/anchor), control_base::on_parent_resize虚方法, container::layout_children递归传播, scene::on_resize触发布局, window_context resize事件拦截, panel子控件布局通知, split_panel比例模式(比例保持+向后兼容), 11项A10测试 |

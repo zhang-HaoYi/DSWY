@@ -31,9 +31,11 @@
 | code_renderer | `model/code_renderer.h` | ~350 | - | - | - | 代码语法高亮控件 |
 | **console_output** | `model/console_output.h` | ~510 | ✅ | - | - | **控制台输出（环形缓冲+ANSI色+搜索高亮）** |
 | **tree_view** | `model/tree_view.h` | ~870 | ✅ | - | - | **树形视图（多级节点+展开折叠+键盘导航+搜索过滤）** |
+| **dock_system** | `model/dock_system.h` | ~500 | ✅ | ✅ | ✅ | **Dock停靠系统（可拖拽面板/4方向停靠/浮动窗口）** |
+| **dock_layout** | `model/dock_layout.h` | ~300 | - | - | - | **布局持久化（JSON格式存储/恢复/自动保存/多方案）** |
 
 > ¹ 标记的控件与上一行同文件：`status_bar` 定义于 `toolbar.h`，`i18n_button` 定义于 `i18n_label.h`。
-> 物理文件总数 22 个，控件类总数 25 个。
+> 物理文件总数 24 个，控件类总数 27 个。
 
 ## 2. text_editor（文本编辑器）
 

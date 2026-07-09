@@ -515,4 +515,89 @@ if (adapter && adapter->get_ui_context()) {
 
 ---
 
+## 9. Dock 停靠系统指南（v4.5.0 新增）
+
+### 9.1 基本使用
+
+Dock 停靠系统提供与 IDE 类似的窗口停靠布局能力。
+
+```cpp
+#include <UI/Window/control/model/dock_system.h>
+#include <UI/Window/control/model/dock_layout.h>
+```
+
+### 9.2 创建 Dock 面板
+
+```cpp
+// 创建 Dock 系统
+dock_system dock;
+dock.set_bounds({0, 0, 800, 600});
+
+// 创建面板
+auto info_panel = std::make_shared<dock_panel>("info", "信息面板");
+info_panel->set_min_size(100, 50);
+
+// 停靠到指定区域
+dock.dock_panel(info_panel, dock_region::right);
+// 支持: left / right / top / bottom / center
+
+// 浮动面板
+auto float_panel = std::make_shared<dock_panel>("float", "浮动窗口");
+float_panel->set_floating(true);
+float_panel->set_float_bounds({100, 100, 300, 200});
+dock.add_float_panel(float_panel);
+
+// 显示/隐藏面板
+dock.show_panel("info");
+dock.hide_panel("info");
+bool visible = dock.is_panel_visible("info");
+```
+
+### 9.3 面板集成 Sidebar
+
+```cpp
+// 将 sidebar 作为 dock 面板使用
+auto sb = model::create<sidebar>();
+// ... 配置 sidebar
+
+auto sb_panel = std::make_shared<dock_panel>("sidebar", "导航");
+sb_panel->set_content(sb);  // 挂载 sidebar 控件
+dock.dock_panel(sb_panel, dock_region::left);
+```
+
+### 9.4 布局持久化
+
+```cpp
+// 手动保存布局
+dock_layout_scheme scheme;
+scheme.save_to_json("my_layout.json");
+
+// 自动保存（每 30 秒）
+dock_layout_config config;
+config.auto_save = true;
+config.auto_save_interval_sec = 30;
+config.auto_save_path = "auto_layout.json";
+
+dock_layout_manager layout_mgr(config);
+layout_mgr.add_scheme("default", scheme);
+
+// 加载布局
+scheme.load_from_json("my_layout.json");
+layout_mgr.load_scheme("default");
+```
+
+### 9.5 布局计算
+
+Dock 系统按左→右→上→下→中心的顺序分配区域：
+```cpp
+// 左区域：固定宽度
+// 右区域：剩余宽度右侧固定宽度
+// 上区域：剩余区域顶部固定高度
+// 下区域：剩余区域底部固定高度
+// 中心：填充剩余区域
+// 分隔条宽度：4px（可配置）
+```
+
+---
+
 **下一节**：[反模式与常见陷阱](08_anti_patterns.md)。
