@@ -95,6 +95,7 @@ cmake --preset x64-debug-manifest
 | `mylib_config` | 配置管理 | STATIC |
 | `mylib_file` | 文件操作 | STATIC |
 | `mylib_argparse` | 命令行解析 | HEADER_ONLY |
+| `mylib_parser` | 文本解析统一模块 | STATIC |
 | `mylib_thread` | 线程池 | HEADER_ONLY |
 | `mylib_network` | 网络通信 | STATIC |
 | `mylib_communication` | IPC/Python/aria2/FFmpeg/Whisper | STATIC |
@@ -131,6 +132,7 @@ cmake --preset x64-debug-manifest
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
 | [config](include/config/README.md) | JSON 配置管理：单例模式、嵌套键查询、线程安全读写锁 | STATIC | — |
+| [parser](include/parser/README.md) | 文本解析统一模块：HTML 解析/DOM 树/序列化、JS 桥接（QuickJS 条件编译）、命令行参数、JSON（预留）、通用文本流 | STATIC | [docs](docs/development/parser/) |
 | [file](include/file/README.md) | 跨平台文件/路径操作，多编码读取（GBK/UTF-8/UTF-16）、目录遍历、文件搜索 | STATIC | — |
 | [thread](include/thread/README.md) | 高性能线程池，支持动态扩展和任务令牌 | HEADER_ONLY | [docs](docs/thread/) |
 | [module_loader](include/module_loader/README.md) | 动态模块加载、依赖拓扑排序、循环检测、生命周期管理 | STATIC | — |

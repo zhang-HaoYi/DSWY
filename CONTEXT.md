@@ -43,6 +43,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | Dock 停靠系统（Sidebar 阶段 4） | ✅ | 新增 dock_system 可拖拽停靠面板、dock_layout JSON 布局持久化；17/17 Dock 测试通过；集成现有 split_panel |
 | 主题动画恢复与兼容验证 | ✅ | 解除动画限制代码（项目中无残留 HACK），验证 animation_manager 与 theme_manager 切换兼容性；8/8 主题动画测试通过 |
 | 测试报告生成器 | ✅ | 新增 test_report_generator，支持文本/HTML 格式报告输出；6/6 报告生成器测试通过 |
+| parser 文本解析模块 | ✅ | 统一解析层：HTML 宽容解析/DOM 树/序列化、JS 桥接（QuickJS 条件编译）、通用文本流、JSON 预留；31 项测试通过；开发手册 docs/development/parser/ |
 
 ## 进行中
 
@@ -70,6 +71,7 @@ GPU:  compatible_gpu_manager → gpu_dispatch_helper → compute_shader_dispatch
 RHI WebUI: webui_context → webui_device → command_bridge → network::tcp_server
 Window UI: 窗口适配器 → 核心抽象 → 控件体系 → 主题系统 → 动画引擎
 终端 UI: terminal_ui_manager → canvas → primitives → control
+Parser: text_stream → html_parser → dom_node → serializer
 ```
 
 ## 关键文件
@@ -87,7 +89,8 @@ Window UI: 窗口适配器 → 核心抽象 → 控件体系 → 主题系统 �
 | CV哈希 | `include/CV_frame/image_hash/image_hash.h`, `hash_database.h` |
 | CV Concepts | `include/CV_frame/concepts/image_concepts.h`, `cv_mat_adapter.h`, `gpu_image.h` |
 | Message Node | `include/message/node/http_transport.h`, `src/message/node/http_transport.cpp`, `include/network/core/multicast_discovery.hpp` |
-| 测试 | `tests/test_*.cpp`（51 个测试程序）、`include/debug/test.hpp`（debug::test 框架入口）、`include/debug/test/test_assertions.h` |
+| Parser | `include/parser/parser_error.hpp`、`include/parser/core/text_stream.h`、`include/parser/html/dom_node.h`、`html_parser.h`、`js_bridge.h`、`serializer.h` |
+| 测试 | `tests/test_*.cpp`（52 个测试程序）、`include/debug/test.hpp`（debug::test 框架入口）、`include/debug/test/test_assertions.h` |
 
 ## 开发环境
 

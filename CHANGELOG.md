@@ -2,8 +2,43 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.7.1
-**更新日期**: 2026-07-09
+**最新版本**: 1.7.2
+**更新日期**: 2026-07-13
+
+---
+
+## [2026-07-13] - parser 文本解析模块
+
+### 新增
+- **parser 顶层模块**：将文本解析相关功能整合到 `include/parser/` 下，形成统一解析层
+  - `parser_error.hpp`：统一错误类型 `parser::error` + `parser_result<T>` 返回值包装，支持 ADL 错误描述
+  - `core/text_stream.h`：通用文本流 / 词法分析辅助工具（peek/advance/match/read_until/save/restore）
+  - `html/dom_node.h`：DOM 节点抽象（树结构、属性、按标签/id/class 查询、序列化）
+  - `html/html_parser.h`：宽容模式 HTML 解析器，支持自定义标签、属性解析、嵌套结构、注释处理
+  - `html/serializer.h`：DOM 树序列化为 HTML 字符串（格式化/压缩两种模式）
+  - `html/js_bridge.h`：JS 接口抽象层（纯虚接口），通过 CMake `MYLIB_PARSER_ENABLE_JS` 条件编译 QuickJS/null 实现
+  - `json/json_value.h`：JSON 值类型（预留，未来替换 nlohmann-json）
+  - `json/json_parser.h`：JSON 解析器（预留接口）
+  - `argparse/argparse.h`：命令行参数解析转发头文件，保持向后兼容
+- **CMake 集成**
+  - `MYLIB_PARSER_ENABLE_JS` 选项：默认 OFF，启用时链接 QuickJS 引擎
+  - `mylib_parser` 目标注册到伞状目标和安装规则
+- **日志集成**：关键节点引入 `message/print.hpp`，默认 `_log` 级别（过滤不输出控制台，记录到文件，支持 `{}` 格式）
+- **31 项单元测试**：覆盖 parser_error、text_stream、dom_node、html_parser、serializer、js_bridge、json_value
+- **开发手册**：`docs/development/parser/`（README + adding-parser + best-practices），仿照 STM32 config 风格
+
+### 文件
+- 新增：`include/parser/parser_error.hpp`、`include/parser/core/text_stream.h`
+- 新增：`include/parser/html/dom_node.h`、`html_parser.h`、`js_bridge.h`、`serializer.h`
+- 新增：`include/parser/json/json_value.h`、`json_parser.h`
+- 新增：`include/parser/argparse/argparse.h`
+- 新增：`src/parser/CMakeLists.txt`、`dom_node.cpp`、`html_parser.cpp`、`serializer.cpp`、`js_bridge.cpp`、`json_value.cpp`
+- 新增：`tests/test_parser.cpp`
+- 新增：`docs/development/parser/README.md`、`adding-parser.md`、`best-practices.md`
+- 修改：`CMakeLists.txt`（伞状目标添加 mylib_parser）
+- 修改：`cmake/Variables.cmake`（MYLIB_PARSER_ENABLE_JS 选项）
+- 修改：`cmake/InstallRules.cmake`（安装规则添加 mylib_parser）
+- 修改：`tests/CMakeLists.txt`（添加 test_parser 目标）
 
 ---
 
