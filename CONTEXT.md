@@ -7,6 +7,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | 阶段 | 状态 | 要点 |
 |------|------|------|
 | AI 客户端框架 v2 | ✅ | 5后端统一HTTPS、SSE解析器、LRU缓存、并发池、注册式工厂 |
+| DX12 Compute Shader 全零诊断 | ✅ | fence同步修复、shader边界保护、诊断日志系统、确认问题在命令执行层 |
 | RHI 抽象去后端词汇 | ✅ | Step 9-10：GPU后端隔离、字形图集、公有头GL泄漏修复 |
 | Window UI 审查修复 | ✅ | P0-P3共20+项：布局引擎、Sidebar、控件API重构、Mock渲染器 |
 | Window UI 动画引擎 | ✅ | 阶段C：easing函数、tween补间、animation_manager，6项引导式测试 |
@@ -59,7 +60,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 - 剩余 GLSL 着色器 uniform 命名迁移（concat/dfl_decode/sort/batchnorm/layernorm forward shaders）
 
 ### 已知问题
-- **DX12 compute shader 输出全零**：DX12 后端能正常编译/调度 compute shader，upload/download 流程无 error，但 GPU 计算结果全部为零。D3D12 调试层无 validation error。疑似 descriptor heap 中 UAV 排列顺序与 root signature register 映射不一致，或 descriptor heap 大小与 shader 反射出的 register 跨度不匹配。见 `docs/rhi_dev_log.md` §DX12 Compute 全零问题。
+- **DX12 compute shader 输出全零**：DX12 后端（NVIDIA RTX 5060 Laptop GPU）能正常编译/调度 compute shader，upload/download 流程无 error，但 GPU 计算结果全部为零。D3D12 调试层无 validation error。经过系统诊断（commit 963880f），确认：①所有 UAV 描述符创建成功；②根签名反射与 push_constants 数量匹配；③即使 shader 直接写常量值 42.0f，输出仍然全零。问题已缩小到命令列表提交/GPU fence 同步的执行层，建议使用 PIX 或 NSight 进一步诊断。
 
 ### 长期
 - popup 多实例支持 / split_panel 完善

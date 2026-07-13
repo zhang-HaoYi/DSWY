@@ -2,8 +2,39 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.7.2
+**最新版本**: 1.7.3
 **更新日期**: 2026-07-13
+
+---
+
+## [2026-07-13] - DX12 Compute Shader 全零问题诊断与修复
+
+### 修复
+- **fence 同步竞争条件**：`dx12_context::wait_for_gpu` 使用 `fetch_add` 原子操作替代非线程安全的读值+自增模式；添加双重检查（`SetEventOnCompletion` 后重新查询 fence 值），避免信号丢失导致的 GPU 同步时序错误
+- **MaxPool/AvgPool backward shader 越界保护**：添加 `globallycoherent` 修饰符解决多线程 UAV 写入可见性问题；添加 `grad_in_size` 参数和边界检查防止 GPU 端越界写入 (`include/AI/network/gpu/compute_shaders.h`)
+- **推送常量对齐**：maxpool_backward/avgpool_backward 的 push_constants 增加 `grad_in_size` 字段，与 HLSL cbuffer 声明一致 (`include/AI/network/Compatible/gpu_dispatch.h`)
+
+### 新增
+- **GPU 诊断日志系统**：在 dispatch/管线创建/描述符绑定三层添加可观测的诊断输出，包括 push_constants 值、UAV 反射信息、描述符创建状态、缓冲区大小等 (`include/rhi/directx12/dx12_pipeline.h`, `dx12_descriptor_set.h`, `include/rhi/compute_shader.h`, `include/AI/network/Compatible/gpu_dispatch.h`)
+- **最小化 MatMul 验证测试**：`tests/test_gpu_backward.cpp` 新增 2x2 矩阵乘法测试，绕过 gpu_dispatcher 层直接使用 gpu_backend::run_matmul，用于快速区分问题范围
+
+### 诊断结论
+- DX12 后端（NVIDIA RTX 5060 Laptop GPU）检测正常，所有 HLSL 着色器编译成功
+- 根签名反射正确（UAV 数量和寄存器映射均匹配）
+- 描述符堆创建正确，所有 UAV 描述符创建成功（无跳过）
+- Dispatch 返回 success，无 D3D12 validation error
+- **经验证：即使 shader 直接写常量值（42.0f），GPU 输出仍然全零**
+- 问题已缩小到命令列表提交/GPU fence 同步的执行层，建议使用 PIX/NSight 进一步诊断
+
+### 文件
+- 修改：`include/AI/network/Compatible/gpu_dispatch.h`
+- 修改：`include/AI/network/gpu/compute_shaders.h`
+- 修改：`include/AI/network/Compatible/gpu/activation_shaders.h`
+- 修改：`include/rhi/compute_shader.h`
+- 修改：`include/rhi/directx12/dx12_context.h`
+- 修改：`include/rhi/directx12/dx12_descriptor_set.h`
+- 修改：`include/rhi/directx12/dx12_pipeline.h`
+- 修改：`tests/test_gpu_backward.cpp`
 
 ---
 

@@ -214,7 +214,8 @@ grep -rn "gl_context.h\|dx12_" include/CV_frame/ → 无输出
 ## DX12 Compute 全零问题
 
 **发现日期**: 2026-07-07
-**状态**: 🔴 未修复
+**最后诊断**: 2026-07-13 (commit 963880f)
+**状态**: 🟡 已定位到命令执行层，待 PIX/NSight 验证
 
 ### 现象
 通过 `rhi::context_factory::create(backend_type::directx12)` 创建 DX12 后端后，所有 compute shader dispatch 输出全零。OpenGL 后端通过同一 RHI 路径正常工作（5 项测试全部 PASS）。
@@ -233,20 +234,47 @@ D3D12 调试层无任何 validation error。
 - 驱动: 596.49
 - D3D12 调试层: 已启用
 
-### 疑似根因
+### 已实施的诊断与修复 (commit 963880f)
 
-#### 1. Descriptor heap 跨度 < 根签名 register 跨度
-- `compute_shader_dispatcher` 的 descriptor set layout 只包含 dispatcher 实际绑定的 buffer 数量（如 2 个 storage_buffer）
-- Shader 反射出的 UAV register 可能更多（如 max_pool2d_same HLSL 反射出 u0/u1/u2，但只绑定了 binding 0/1）
-- 根签名的 UAV descriptor table 覆盖 u0-u2，但 descriptor heap 只分配了 2 个 slot，heap[2] 越界访问
+| # | 措施 | 结果 |
+|---|------|------|
+| 1 | **fence 同步修复**：`wait_for_gpu` 使用 `fetch_add` + 双重检查 | fence 竞争条件已修复，但全零未解决 |
+| 2 | **诊断日志**：push_constants、UAV 反射、描述符创建状态全链路输出 | 确认所有参数正确 |
+| 3 | **UAV 跳过检测**：`update_descriptor_heaps` 添加 `storage_buf_skipped` 计数器 | **所有 UAV 创建成功，0 跳过** |
+| 4 | **shader 常量写测试**：sigmoid shader 改为直接写 `data_out[idx] = 42.0f` | **输出仍为 0** 排除了 push_constants/逻辑错误 |
+| 5 | **最小化 MatMul 测试**：绕过 gpu_dispatcher，直接使用 gpu_backend::run_matmul | **矩阵乘法同样全零** 排除 gpu_dispatch.h 层问题 |
 
-#### 2. UAV 描述符排列顺序不确定
-- `dx12_descriptor_set::update_descriptor_heaps()` 遍历 `std::unordered_map<uint32_t, binding_data>` 按 binding index 顺序创建 UAV 描述符
-- 根签名的 register 映射（u0/u1/u2）依赖 heap 中固定偏移，但 `unordered_map` 迭代顺序无法保证与 binding index 一致
+### 已排除的假说
 
-#### 3. Root constant 数量不匹配
-- Shader 反射出 cbuffer `PoolParams` size=32（8 个 int），根签名设置为 `Num32BitValues=8`
-- Dispatcher 只传 5 个 push constants → `SetComputeRoot32BitConstants(1, 5, ...)`，剩余 3 个值为 undefined
+#### ❌ 假说 1: Descriptor heap 跨度 < 根签名 register 跨度
+- 经诊断：根签名反射出 N 个 UAV，descriptor heap 也分配了 N 个 slot，**数量匹配**
+- 唯一例外：`max_pool2d_same` HLSL 有 3 个 UAV(u0,u1,u2) 但 dispatcher 只绑定了 2 个 buffer。**但这不影响其他所有操作**，且即使 max_pool2d_same 修复后其他操作仍然全零
+
+#### ❌ 假说 2: UAV 描述符排列顺序不确定
+- `m_bindings` 已从 `std::unordered_map` 改为 `std::map`（commit 7c8f80d），迭代顺序按 binding index 升序，**与 shader register 顺序一致**
+
+#### ❌ 假说 3: Root constant 数量不匹配
+- 已验证：即使 padding 字段值为 0（未传入），shader 使用的字段值均正确
+- 常量写测试（42.0f）也排除了 push_constants 的影响
+
+### 当前结论
+
+**问题不在 API 层，在 GPU 命令执行层**。所有证据指向：
+
+1. **命令列表提交后未实际执行**：`Dispatch` 被记录到 command list，`ExecuteCommandLists` 提交到队列，`wait_for_gpu` 返回 success（fence 信号到达），但 GPU 实际未执行 compute shader，或执行结果被丢弃
+2. **fence 信号不反映计算完成**：fence 信号可能只表示命令到达了 GPU，而非计算完成。需 PIX 捕获 GPU 命令列表确认 Dispatch 是否出现在 GPU 追踪中
+3. **NVIDIA 驱动特定行为**：RTX 5060 驱动 596.49 可能与 `D3D12_RESOURCE_STATE_UNORDERED_ACCESS` + `CopyBufferRegion` 的混合使用存在兼容性问题
+
+### 建议后续步骤
+
+1. **PIX on Windows** 抓取 frame capture，验证：
+   - Dispatch 是否实际出现在 GPU 命令列表中
+   - UAV 绑定是否正确指向预期的 GPU 资源
+   - Compute shader 是否实际执行了写操作
+2. **尝试在 Dispatch 后直接 readback**：在同一个 command list 中 dispatch → UAV barrier → CopyBufferRegion，跳过跨 command list 同步
+3. **尝试 D3D12_COMMAND_LIST_TYPE_COMPUTE**：使用专用计算命令列表类型
+4. **升级驱动**：596.49 → 最新版
+5. **WARP 验证**：使用 D3D12 WARP 软件渲染器验证是否为硬件特定问题
 
 ### 相关代码位置
 - `include/rhi/directx12/dx12_descriptor_set.h:313-345` — `update_descriptor_heaps()` storage_buffer UAV 创建
