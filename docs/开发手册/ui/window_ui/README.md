@@ -1,6 +1,6 @@
 # Window UI 模块开发手册
 
-> **版本**: v4.5.0 | **最后更新**: 2026-07-09 | **状态**: 生产就绪
+> **版本**: v4.6.0 | **最后更新**: 2026-07-13 | **状态**: 生产就绪
 
 ## 概述
 
@@ -19,6 +19,7 @@ Window UI 是一个**无外部GUI框架依赖**的纯C++窗口化UI系统，支�
 - P3-4 TAB焦点导航 + P3-5 子控件遍历接口
 - **动画引擎**：easing缓动函数、tween补间对象、animation_manager，按需创建零开销
 - **Dock停靠系统**：可拖拽停靠面板、4方向停靠区域、浮动窗口、JSON布局持久化
+- **HTML文本化布局保存/加载器**：控件树 ↔ HTML 双向转换，支持容器子控件嵌套序列化
 
 **典型用途**: IDE、游戏编辑器、数据可视化面板、工具应用等。
 
@@ -102,6 +103,21 @@ include/UI/Window/
 
 **文件总计**: 70个头文件 (+7 mixin) | **控件类数**: 21个 | **control_type枚举**: 26个
 
+## 手册目录
+
+| 章节 | 文件 | 内容 |
+|------|------|------|
+| 01 | [architecture_and_design.md](01_architecture_and_design.md) | 架构与设计原则 |
+| 02 | [lifecycle_and_state.md](02_lifecycle_and_state.md) | 生命周期与状态管理 |
+| 03 | [api_core_abstractions.md](03_api_core_abstractions.md) | 核心抽象 API |
+| 04 | [api_multi_window_scene_controls.md](04_api_multi_window_scene_controls.md) | 多窗口、Scene 与控件 API |
+| 05 | [api_builtin_controls.md](05_api_builtin_controls.md) | 内置控件 API |
+| 06 | [animation_engine.md](06_animation_engine.md) | 动画引擎 |
+| 06 | [api_theme_adapter_backend.md](06_api_theme_adapter_backend.md) | 主题、适配器与后端 |
+| 07 | [advanced_guides.md](07_advanced_guides.md) | 高级使用指南 |
+| 08 | [anti_patterns.md](08_anti_patterns.md) | 反模式与最佳实践 |
+| 09 | [html_layout.md](09_html_layout.md) | HTML 文本化布局保存/加载器 |
+
 ## 构建配置
 
 ```cmake
@@ -176,17 +192,26 @@ while (running) {
 
 # 运行控件可视化测试（需要窗口）
 ./test_theme_window
+
+# 运行 HTML 布局保存/加载单元测试
+./test_ui_html_layout
+
+# 运行 HTML 布局可视化测试（需要窗口）
+./test_ui_html_visual --visual
 ```
 
 **测试覆盖**:
 - `test_window_ui` (Mock渲染器无窗口测试): 91/91 通过（含11项布局拉伸引擎测试）
 - `test_theme` (主题API一致性测试): 40/40 通过（含14项控件API一致性校验）
 - `test_theme_window` (控件可视化渲染测试): 多场景
+- `test_ui_html_layout` (HTML 布局序列化/反序列化): 13/13 通过
+- `test_ui_html_visual` (HTML 布局可视化 + 自绘制标题栏): 1/1 通过
 
 ## 版本历史
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
+| **v4.6.0** | 2026-07-13 | **HTML 文本化布局保存/加载器**: `ui::html` 桥接层, 控件树 ↔ HTML 双向转换, 容器子控件嵌套序列化, 样式同步机制, 自绘制标题栏可视化测试, 13/13 单元测试通过 |
 | **v4.5.0** | 2026-07-09 | **Dock停靠系统**: dock_system可拖拽面板(4方向停靠+浮动窗口), dock_layout JSON布局持久化(自动保存/多方案); 23个内置控件类 |
 | **v4.4.0** | 2026-07-02 | **control_base 职责拆分**: Mixin 组合模式重构, 6个独立职责模块(property/style/layout/event/hierarchy/animation), 单一职责原则, 向后兼容, 编译测试通过 |
 | **v4.3.0** | 2026-06-27 | **动画引擎**: easing缓动函数(6种), tween补间(float/color/point/rect), animation_manager, control_base可选集成, 6项引导式测试 |
