@@ -2,7 +2,7 @@
 
 > **整合日期**: 2026-06-21
 > **来源文件**: `window_ui_code_review_2026-06-16.md`, `test_window_ui_阻断性问题.md`, `window_multi_window_plan.md`, `window_titlebar_deps.md`, `sidebar_dock_design.md`, `ui_window_layout_stretch.md`, `html_ui_loader_design.md`
-> **最后更新**: 2026-06-27 — 阶段 E+F 完成 + TreeView 树形控件 + 测试流程优化（导航跳转界面）
+> **最后更新**: 2026-07-13 — HTML 文本化布局保存/加载器完成，容器子控件嵌套序列化修复，自绘制标题栏可视化测试通过
 
 ---
 
@@ -81,10 +81,24 @@
 
 ---
 
-## 七、HTML UI Loader 设计（已完成 🟢）
+## 七、HTML 文本化布局保存/加载器（已完成 🟢）
 
-`html_scene_loader`（load_from_file / reload / bind_event / get_form_data / set_variable）
-9 步实现全部完成，A10 组 11 项单元测试通过。
+**设计文档**: `docs/windo ui html文本化.txt`
+
+实现 `ui::html` 命名空间下的双向桥接层：
+- `ui_html_mapping.h`：HTML 标签 ↔ `control_type` 映射、颜色/stretch/布尔值字符串转换、样式同步
+- `ui_html_serializer.h/.cpp`：控件树 → HTML 字符串/文件
+- `ui_html_loader.h/.cpp`：HTML 字符串/文件 → 控件树
+- `ui_html_error.hpp`：统一错误码 `ui::html::error` + `ui_html_result<T>`
+
+关键修复：
+- `save_scene` 仅序列化顶层控件，容器子控件正确嵌套在父标签内，避免重复导出
+- `sync_style_to_control` / `sync_style_from_control` 移除对 `panel` 的 `container*` 错误强转，消除未定义行为和加载崩溃
+- button / container / panel / label 的 `style_mixin` 样式属性函数设为虚函数并正确 override
+
+测试：
+- `tests/test_ui_html_layout.cpp`：13/13 单元测试通过
+- `tests/test_ui_html_visual.cpp`：`--visual` 模式启用自绘制标题栏（`custom_titlebar=true` + `borderless=true`），容器 `y="32"` 避开标题栏，运行时 `draw_calls=14`、控件正常渲染
 
 ---
 

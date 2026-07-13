@@ -10,9 +10,12 @@
 #include "../../core/style.h"
 #include <vector>
 #include <algorithm>
+#include <memory>
 
 namespace ui {
 namespace control {
+
+class model;  // 前向声明
 
 // 容器样式结构体
 struct container_style : public style {
@@ -50,6 +53,13 @@ public:
         if (!child) return;
         children_.push_back(child);
         // set_parent 方法暂未实现，子控件通过 children_ 列表管理
+    }
+
+    /// @brief 接管子控件 model 的所有权，确保子控件生命周期受容器管理
+    void adopt_child_model(std::unique_ptr<model> child_model) {
+        if (child_model && child_model->get_control()) {
+            child_models_.push_back(std::move(child_model));
+        }
     }
 
     void remove_child(control_base* child) {
@@ -90,6 +100,14 @@ public:
     void set_style(const container_style& s) { style_ = s; }
     const container_style& get_style() const { return style_; }
     container_style& get_style() { return style_; }
+
+    // HTML / Mixin 兼容：背景色映射到容器填充色
+    void set_background_color(const color& c) override { style_.fill_color = c; }
+    color get_background_color() const override { return style_.fill_color; }
+    void set_border_color(const color& c) override { style_.border_color = c; }
+    color get_border_color() const override { return style_.border_color; }
+    void set_border_width(int w) override { style_.border_width = w; }
+    int get_border_width() const override { return style_.border_width; }
 
     // ===== 子控件坐标转换 =====
     void to_child(control_base* child, int* x, int* y) const {
@@ -241,6 +259,7 @@ protected:
     }
 
     std::vector<control_base*> children_;
+    std::vector<std::unique_ptr<model>> child_models_;
     int scroll_x_ = 0;
     int scroll_y_ = 0;
     bool scrollable_ = false;

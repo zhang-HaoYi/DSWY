@@ -26,20 +26,20 @@ public:
     }
 
     // ===== 背景色 =====
-    void set_background_color(const color& c) { background_color_ = c; }
-    color get_background_color() const { return background_color_; }
+    virtual void set_background_color(const color& c) { background_color_ = c; }
+    virtual color get_background_color() const { return background_color_; }
 
     // ===== 文本色 =====
-    void set_text_color(const color& c) { text_color_ = c; }
-    color get_text_color() const { return text_color_; }
+    virtual void set_text_color(const color& c) { text_color_ = c; }
+    virtual color get_text_color() const { return text_color_; }
 
     // ===== 边框色 =====
-    void set_border_color(const color& c) { border_color_ = c; }
-    color get_border_color() const { return border_color_; }
+    virtual void set_border_color(const color& c) { border_color_ = c; }
+    virtual color get_border_color() const { return border_color_; }
 
     // ===== 边框宽度 =====
-    void set_border_width(int width) { border_width_ = width; }
-    int get_border_width() const { return border_width_; }
+    virtual void set_border_width(int width) { border_width_ = width; }
+    virtual int get_border_width() const { return border_width_; }
 
 protected:
     // 样式属性成员

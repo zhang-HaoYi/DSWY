@@ -8,6 +8,7 @@
 #include <debug/test.hpp>
 #include <UI/Window/window_manager.h>
 #include <UI/Window/scene.h>
+#include <UI/Window/theme.h>
 #include <UI/Window/html/ui_html_loader.h>
 #include <UI/Window/control/model/button.h>
 #include <UI/Window/control/model/label.h>
@@ -63,11 +64,18 @@ DEBUG_TEST(ui_html_visual, load_scene_has_expected_controls) {
 static int run_visual_demo() {
     auto& wm = ui::window_manager::get();
 
+    // 初始化主题管理器并启用浅色主题，确保标题栏和控件样式正确
+    ui::theme_manager::get().init();
+    ui::theme_manager::get().set_fluent_light();
+
     ui::ui_config cfg;
     cfg.title = "HTML 布局可视化";
     cfg.width = 900;
     cfg.height = 650;
     cfg.resizable = true;
+    cfg.vsync = true;
+    cfg.custom_titlebar = true;
+    cfg.borderless = true;
     cfg.clear_color = ui::color::from_hex(0xF5F5F5);
 
     auto win_id = wm.create_window(cfg);
@@ -78,10 +86,13 @@ static int run_visual_demo() {
 
     auto& ctx = wm.get_window(win_id);
     auto& sc = ctx.get_scene();
+    sc.on_enter();  // 必须激活场景，否则 render 不工作
 
+    // 标题栏默认高度 32，主容器应避开标题栏区域
+    constexpr int titlebar_h = 32;
     const char* html = R"(
         <window width="900" height="650">
-            <container id="root" x="0" y="0" width="900" height="650" bg-color="#F5F5F5">
+            <container id="root" x="0" y="32" width="900" height="618" bg-color="#F5F5F5">
                 <label id="title" text="HTML 布局可视化" x="30" y="30" width="300" height="40"
                        text-color="#333333"/>
                 <button id="ok_btn" text="确定" x="30" y="90" width="120" height="40"
@@ -114,10 +125,20 @@ static int run_visual_demo() {
         return false;
     });
 
+    int frame = 0;
     while (running && wm.window_count() > 0) {
         wm.process_events();
         wm.update(1.0f / 60.0f);
         wm.render_all();
+        ++frame;
+        if (frame == 60 || frame == 120) {
+            auto* renderer = ctx.adapter()->get_ui_context()->get_renderer();
+            std::cerr << "[visual] frame=" << frame
+                      << " controls=" << sc.get_controls().size()
+                      << " titlebar=" << (sc.get_titlebar() ? "yes" : "no")
+                      << " draw_calls=" << (renderer ? renderer->get_draw_call_count() : -1)
+                      << "\n";
+        }
     }
 
     wm.shutdown_all();

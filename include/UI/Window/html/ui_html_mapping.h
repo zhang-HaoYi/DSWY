@@ -201,11 +201,89 @@ inline ui_html_result<float> parse_float(const std::string& s, const std::string
 }
 
 // =============================================================================
+// 样式同步：Mixin 属性与各控件真实 style_ 结构双向映射
+// =============================================================================
+
+/// @brief 将 Mixin 样式同步到控件真实 style_，确保渲染可见
+inline void sync_style_to_control(control_base* ctrl, control_type type) {
+    if (!ctrl) return;
+    const color bg = ctrl->get_background_color();
+    const color tc = ctrl->get_text_color();
+    const color bc = ctrl->get_border_color();
+    const int bw = ctrl->get_border_width();
+
+    switch (type) {
+        case control_type::button: {
+            auto* b = static_cast<button*>(ctrl);
+            if (bg.a > 0) b->get_style().normal_bg = bg;
+            if (tc.a > 0) b->get_style().text_color = tc;
+            if (bc.a > 0) b->get_style().border_color = bc;
+            if (bw > 0)   b->get_style().border_width = bw;
+            break;
+        }
+        case control_type::label: {
+            auto* l = static_cast<label*>(ctrl);
+            if (bg.a > 0) l->get_style().bg_color = bg;
+            if (tc.a > 0) l->get_style().text_color = tc;
+            if (bc.a > 0) l->get_style().border_color = bc;
+            if (bw > 0)   l->get_style().border_width = bw;
+            break;
+        }
+        case control_type::container: {
+            auto* c = static_cast<container*>(ctrl);
+            if (bg.a > 0) c->get_style().fill_color = bg;
+            if (bc.a > 0) c->get_style().border_color = bc;
+            if (bw > 0)   c->get_style().border_width = bw;
+            break;
+        }
+        // panel 通过 override set_background_color 等直接映射到私有成员，
+        // 这里不再通过 container* 强转，避免未定义行为和内存损坏。
+        default:
+            break;
+    }
+}
+
+/// @brief 将控件真实 style_ 同步回 Mixin，确保序列化正确
+inline void sync_style_from_control(control_base* ctrl, control_type type) {
+    if (!ctrl) return;
+    switch (type) {
+        case control_type::button: {
+            auto* b = static_cast<const button*>(ctrl);
+            ctrl->set_background_color(b->get_style().normal_bg);
+            ctrl->set_text_color(b->get_style().text_color);
+            ctrl->set_border_color(b->get_style().border_color);
+            ctrl->set_border_width(b->get_style().border_width);
+            break;
+        }
+        case control_type::label: {
+            auto* l = static_cast<const label*>(ctrl);
+            ctrl->set_background_color(l->get_style().bg_color);
+            ctrl->set_text_color(l->get_style().text_color);
+            ctrl->set_border_color(l->get_style().border_color);
+            ctrl->set_border_width(l->get_style().border_width);
+            break;
+        }
+        case control_type::container: {
+            auto* c = static_cast<const container*>(ctrl);
+            ctrl->set_background_color(c->get_style().fill_color);
+            ctrl->set_border_color(c->get_style().border_color);
+            ctrl->set_border_width(c->get_style().border_width);
+            break;
+        }
+        // panel 的 get_background_color 等 override 已直接读取私有成员，
+        // 无需再反向同步；同时避免 panel 被错误强转为 container*。
+        default:
+            break;
+    }
+}
+
+// =============================================================================
 // 属性应用：通用 Mixin 属性
 // =============================================================================
 
 /// @brief 将通用属性应用到 control_base
 inline ui_html_result<void> apply_common_attributes(control_base* ctrl,
+                                                    control_type type,
                                                     const std::string& name,
                                                     const std::string& value) {
     if (!ctrl) {
@@ -269,13 +347,19 @@ inline ui_html_result<void> apply_common_attributes(control_base* ctrl,
         if (!r.ok()) return ui_html_result<void>::failure(r.error(), r.message());
         ctrl->set_border_width(r.value());
     }
+    // 同步到控件真实 style_，确保渲染可见
+    sync_style_to_control(ctrl, type);
     // 其他未知通用属性忽略（保持宽容）
     return ui_html_result<void>::success();
 }
 
 /// @brief 从控件提取通用属性到 DOM 节点
-inline void extract_common_attributes(const control_base* ctrl, parser::html::dom_ptr node) {
+inline void extract_common_attributes(const control_base* ctrl,
+                                      control_type type,
+                                      parser::html::dom_ptr node) {
     if (!ctrl || !node) return;
+    // 先从真实 style_ 同步回 Mixin，确保序列化读取正确
+    sync_style_from_control(const_cast<control_base*>(ctrl), type);
 
     if (!ctrl->get_name().empty()) {
         node->set_attribute("id", ctrl->get_name());

@@ -44,6 +44,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | 主题动画恢复与兼容验证 | ✅ | 解除动画限制代码（项目中无残留 HACK），验证 animation_manager 与 theme_manager 切换兼容性；8/8 主题动画测试通过 |
 | 测试报告生成器 | ✅ | 新增 test_report_generator，支持文本/HTML 格式报告输出；6/6 报告生成器测试通过 |
 | parser 文本解析模块 | ✅ | 统一解析层：HTML 宽容解析/DOM 树/序列化、JS 桥接（QuickJS 条件编译）、通用文本流、JSON 预留；31 项测试通过；开发手册 docs/development/parser/ |
+| Window UI HTML 布局保存/加载器 | ✅ | HTML 文本化布局桥接层、样式同步、容器子控件嵌套序列化、自绘制标题栏可视化测试；13/13 单元测试通过 |
 
 ## 进行中
 

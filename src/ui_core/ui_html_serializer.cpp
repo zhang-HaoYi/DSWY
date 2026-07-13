@@ -11,6 +11,7 @@
 #include <fstream>
 #include <sstream>
 #include <stack>
+#include <unordered_set>
 
 namespace ui::html {
 
@@ -29,7 +30,7 @@ static dom_ptr serialize_control(const control_base* ctrl) {
     dom_ptr node = dom_node::create_element(control_type_to_tag(type));
 
     // 通用 Mixin 属性
-    extract_common_attributes(ctrl, node);
+    extract_common_attributes(ctrl, type, node);
 
     // 特定控件属性
     if (type == control_type::split_panel) {
@@ -51,6 +52,23 @@ static dom_ptr serialize_control(const control_base* ctrl) {
 }
 
 // =============================================================================
+// 内部辅助：收集场景中所有作为子控件出现的 control_base 指针
+// =============================================================================
+
+static std::unordered_set<const control_base*> collect_child_controls(const scene& sc) {
+    std::unordered_set<const control_base*> child_set;
+    for (const auto& model : sc.get_controls()) {
+        if (!model) continue;
+        const control_base* ctrl = model->get_control();
+        if (!ctrl) continue;
+        for (const control_base* child : ctrl->children()) {
+            if (child) child_set.insert(child);
+        }
+    }
+    return child_set;
+}
+
+// =============================================================================
 // 公开接口
 // =============================================================================
 
@@ -60,10 +78,14 @@ ui_html_result<std::string> save_scene(const scene& sc) {
     root->set_attribute("width", std::to_string(sc.width()));
     root->set_attribute("height", std::to_string(sc.height()));
 
+    // 只序列化顶层控件：避免容器子控件在场景 controls_ 列表中被重复导出
+    auto child_set = collect_child_controls(sc);
     for (const auto& model : sc.get_controls()) {
         if (!model) continue;
         const control_base* ctrl = model->get_control();
         if (!ctrl) continue;
+        if (child_set.count(ctrl)) continue;  // 跳过已被其他控件持有的子控件
+
         dom_ptr node = serialize_control(ctrl);
         if (node) {
             root->append_child(node);

@@ -178,7 +178,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎、动画引擎（easing/tween/animation_manager）、console_output 控件（ANSI 色/环形缓冲）、TreeView 控件、Markdown 渲染器、Dock 停靠系统 | STATIC | [docs](docs/ui/window_ui/) |
+| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎、动画引擎（easing/tween/animation_manager）、console_output 控件（ANSI 色/环形缓冲）、TreeView 控件、Markdown 渲染器、Dock 停靠系统、HTML 文本化布局保存/加载器 | STATIC | [docs](docs/ui/window_ui/) |
 | [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 单缓冲差异渲染、UTF-8/CJK 支持、交互控件（Spinner/ListView/TreeView）、OpenCode 主题 | HEADER_ONLY | — |
 
 ## 统一错误处理
@@ -643,10 +643,11 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.7.0 (2026-07-07)
+**最新版本**: 1.7.2 (2026-07-13)
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-07-13 | **Window UI HTML 文本化布局保存/加载器** — 新增 `ui::html` 桥接层，实现控件树与 HTML 双向转换；panel/container 子控件正确嵌套序列化；修复 `panel` 错误强转 `container*` 导致的加载崩溃；`test_ui_html_layout` 13/13 通过，`test_ui_html_visual` 自绘制标题栏可视化测试可正常显示控件 |
 | 2026-07-07 | **debug::test 单元测试框架** — 新增自动注册测试框架（`DEBUG_TEST` / `EXPECT_*` / `ASSERT_*`）、断言失败自动附带调用栈、全局崩溃拦截与死亡测试；51 个测试程序从 `examples/` 迁移到 `tests/`，`examples/` 仅保留真正示例程序 |
 | 2026-07-02 | **技术债务清理 v1.6.1** — 统一错误处理机制（`mylib::result<T, E>`），解除 AI/network 与 UI/Window 头文件循环依赖，RHI `shader_loader` Pimpl 化，`old/` 备份目录归档移除，CMake 变量 `MYLIB_*` 复核统一 |
 | 2026-07-01 | **my-cloud 私有云系统** — 分离架构（客户端+服务器）、自定义轻量级数据库、文件系统存储、仿百度网盘UI |

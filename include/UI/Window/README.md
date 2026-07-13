@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.9.0 · **最后更新**: 2026-06-30
+**版本**: v3.10.0 · **最后更新**: 2026-07-13
 
 ---
 
@@ -410,6 +410,67 @@ console->clear();
 
 ---
 
+## HTML 文本化布局（v3.10.0）
+
+Window UI 支持将控件树保存为 HTML 文件，并从 HTML 文件加载还原布局。该机制用于：
+- 可视化设计器导出/导入界面
+- 运行时动态加载界面配置
+- 主题无关的布局持久化
+
+### 保存场景
+
+```cpp
+#include "UI/Window/html/ui_html_serializer.h"
+
+ui::scene sc;
+// ... 添加控件 ...
+
+auto result = ui::html::save_scene(sc);
+if (result.ok()) {
+    std::cout << result.value();
+}
+
+// 保存到文件
+ui::html::save_to_file(sc, "layout.html");
+```
+
+### 加载场景
+
+```cpp
+#include "UI/Window/html/ui_html_loader.h"
+
+ui::scene sc;
+auto result = ui::html::load_scene(sc, R"(
+    <window width="900" height="650">
+        <container id="root" x="0" y="32" width="900" height="618" bg-color="#F5F5F5">
+            <label id="title" text="HTML 布局" x="30" y="30" width="300" height="40"
+                   text-color="#333333"/>
+            <button id="ok" text="确定" x="30" y="90" width="120" height="40"
+                    bg-color="#4080FF" text-color="#FFFFFF"/>
+        </container>
+    </window>
+)");
+```
+
+### 支持的标签与属性
+
+| 标签 | 控件 | 说明 |
+|------|------|------|
+| `<window>` | 场景根 | `width`、`height` |
+| `<container>` | `container` | 通用容器，支持嵌套子控件 |
+| `<panel>` | `panel` | 可折叠面板，支持嵌套子控件 |
+| `<button>` | `button` | 按钮 |
+| `<label>` | `label` | 文本标签 |
+| `<split-panel>` | `split_panel` | 分割面板，`split-ratio` |
+
+通用属性：`id`、`text`、`x`、`y`、`width`、`height`、`visible`、`enabled`、`stretch`、`anchor-x`、`anchor-y`、`bg-color`、`text-color`、`border-color`、`border-width`。
+
+### 自绘制标题栏注意事项
+
+当 `ui_config.custom_titlebar = true` 且 `ui_config.borderless = true` 时，窗口使用自绘制标题栏，默认高度 32。顶层容器应设置 `y="32"`，避免控件被标题栏遮挡。
+
+---
+
 ## 样式与主题
 
 所有控件颜色来自 `theme_manager` 单例，支持运行时的主题切换。
@@ -492,6 +553,13 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.10.0 (2026-07-13)**：HTML 文本化布局保存/加载器
+  - 新增 `ui::html` 桥接层：`ui_html_mapping.h`、`ui_html_serializer.h/.cpp`、`ui_html_loader.h/.cpp`
+  - 支持控件树 ↔ HTML 双向转换，panel/container 子控件正确嵌套序列化
+  - 样式同步机制连接 Mixin 属性与控件真实 `style_`
+  - 新增 `test_ui_html_layout.cpp`（13 项单元测试）和 `test_ui_html_visual.cpp`（自绘制标题栏可视化测试）
+  - 修复 `panel` 被错误强转为 `container*` 导致的加载崩溃
 
 - **v3.9.1 (2026-07-02)**：头文件循环依赖清理
   - 解除 `control.h` ↔ `control/model.h` 循环 include

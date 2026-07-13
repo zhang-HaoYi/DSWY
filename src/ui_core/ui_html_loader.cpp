@@ -51,7 +51,7 @@ static ui_html_result<void> apply_attributes(control_base* ctrl,
                                               const dom_node::attr_map& attrs) {
     for (const auto& [name, value] : attrs) {
         // 通用属性
-        auto common_result = apply_common_attributes(ctrl, name, value);
+        auto common_result = apply_common_attributes(ctrl, type, name, value);
         if (!common_result.ok()) {
             return common_result;
         }

@@ -6,9 +6,12 @@
 #include "../../core/font_manager.h"
 #include "../../theme.h"
 #include <string>
+#include <memory>
 
 namespace ui {
 namespace control {
+
+class model;  // 前向声明
 
 class panel : public control_base {
 public:
@@ -39,11 +42,18 @@ public:
     void set_header_height(int height) { header_height_ = height; }
     int get_header_height() const { return header_height_; }
 
-    void set_bg_color(const color& c) { bg_color_ = c; }
-    void set_border_color(const color& c) { border_color_ = c; }
+    // HTML / Mixin 兼容：样式属性映射到面板私有成员
+    void set_background_color(const color& c) override { bg_color_ = c; }
+    color get_background_color() const override { return bg_color_; }
+    void set_border_color(const color& c) override { border_color_ = c; }
+    color get_border_color() const override { return border_color_; }
+    void set_border_width(int w) override { border_width_ = w; }
+    int get_border_width() const override { return border_width_; }
     void set_header_color(const color& c) { header_color_ = c; }
     void set_elevation(int e) { elevation_ = e; }
     void set_border_radius(int r) { border_radius_ = r; }
+    void set_text_color(const color& /*c*/) override { /* 面板无标题文字颜色覆盖 */ }
+    color get_text_color() const override { return color::transparent(); }
 
     rect get_content_rect() const {
         if (show_header_ && !collapsed_) {
@@ -59,6 +69,13 @@ public:
     void add_child(control_base* child) {
         if (!child) return;
         children_.push_back(child);
+    }
+
+    /// @brief 接管子控件 model 的所有权，确保子控件生命周期受面板管理
+    void adopt_child_model(std::unique_ptr<model> child_model) {
+        if (child_model && child_model->get_control()) {
+            child_models_.push_back(std::move(child_model));
+        }
     }
 
     void remove_child(control_base* child) {
@@ -131,9 +148,9 @@ public:
             // 折叠模式：只渲染标题栏
             rect collapsed_rect(bounds_.x, bounds_.y, bounds_.width, header_height_);
             if (border_radius_ > 0) {
-                renderer->draw_rounded_rect(collapsed_rect, border_radius_, header_bg, border, 1);
+                renderer->draw_rounded_rect(collapsed_rect, border_radius_, header_bg, border, border_width_);
             } else {
-                renderer->draw_rect(collapsed_rect, header_bg, border, 1);
+                renderer->draw_rect(collapsed_rect, header_bg, border, border_width_);
             }
 
             // 折叠指示器
@@ -156,9 +173,9 @@ public:
 
         // 正常模式：面板主体（圆角+背景+边框）
         if (border_radius_ > 0) {
-            renderer->draw_rounded_rect(bounds_, border_radius_, bg, border, 1);
+            renderer->draw_rounded_rect(bounds_, border_radius_, bg, border, border_width_);
         } else {
-            renderer->draw_rect(bounds_, bg, border, 1);
+            renderer->draw_rect(bounds_, bg, border, border_width_);
         }
 
         // 标题栏
@@ -230,12 +247,15 @@ private:
     int header_height_ = 28;
     int elevation_ = 0;
     int border_radius_ = 4;
+    int border_width_ = 1;
     color bg_color_ = color::transparent();
     color border_color_ = color::transparent();
     color header_color_ = color::transparent();
 
-    // 子控件（非拥有，由 scene 管理生命周期）
+    // 子控件（非拥有，control_base* 用于遍历）
     std::vector<control_base*> children_;
+    // 子控件 model 所有权（由面板接管，防止加载时子控件悬空）
+    std::vector<std::unique_ptr<model>> child_models_;
 
     // 折叠
     bool collapsible_ = false;

@@ -7,6 +7,34 @@
 
 ---
 
+## [2026-07-13] - Window UI HTML 布局保存/加载器
+
+### 新增
+- **HTML 文本化布局桥接层**：实现 Window UI 控件树与 HTML 的双向转换
+  - `include/UI/Window/html/ui_html_mapping.h`：标签/控件类型映射、颜色/stretch/布尔值转换、样式同步
+  - `include/UI/Window/html/ui_html_serializer.h/.cpp`：控件树序列化为 HTML 字符串/文件
+  - `include/UI/Window/html/ui_html_loader.h/.cpp`：从 HTML 字符串/文件加载控件树
+  - `include/UI/Window/html/ui_html_error.hpp`：统一错误码 `ui::html::error` + `ui_html_result<T>`
+- **样式同步机制**：`sync_style_to_control` / `sync_style_from_control` 连接 Mixin 属性与控件真实 `style_`
+- **控件工厂动态创建**：基于 `factory_registry` 的 HTML 标签到控件实例映射
+- **容器子控件嵌套序列化**：panel / container 的子控件正确嵌套导出，避免重复标签
+- **自绘制标题栏可视化测试**：`tests/test_ui_html_visual.cpp` 启用 `custom_titlebar` + `borderless`，容器 y 坐标避开标题栏
+
+### 修复
+- 修复 `save_scene` 将容器子控件重复导出为顶层标签的问题
+- 修复 `sync_style_*` 将 `panel` 错误强转为 `container*` 导致的未定义行为和加载崩溃
+- 修复 button / container / panel / label 的 `style_mixin` 虚函数返回类型不一致和重复定义问题
+- 修复 `test_ui_html_layout` 中对加载后场景控件数量的错误断言
+
+### 文件
+- 新增：`include/UI/Window/html/ui_html_mapping.h`、`ui_html_serializer.h`、`ui_html_loader.h`、`ui_html_error.hpp`
+- 新增：`src/ui_core/ui_html_serializer.cpp`、`ui_html_loader.cpp`
+- 新增：`tests/test_ui_html_layout.cpp`、`tests/test_ui_html_visual.cpp`
+- 修改：`include/UI/Window/control/mixin/style_mixin.h`（样式属性函数设为虚函数）
+- 修改：`include/UI/Window/control/model/button.h`、`container.h`、`panel.h`、`label.h`（样式属性 override）
+
+---
+
 ## [2026-07-13] - parser 文本解析模块
 
 ### 新增

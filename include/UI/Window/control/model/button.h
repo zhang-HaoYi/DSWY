@@ -119,21 +119,25 @@ public:
     void set_normal_bg(const color& c) { style_.normal_bg = c; }
     const color& get_normal_bg() const { return style_.normal_bg; }
 
+    // HTML / Mixin 兼容：背景色直接映射到 normal 背景
+    void set_background_color(const color& c) override { style_.normal_bg = c; }
+    color get_background_color() const override { return style_.normal_bg; }
+
     void set_hover_bg(const color& c) { style_.hover_bg = c; }
     const color& get_hover_bg() const { return style_.hover_bg; }
 
     void set_press_bg(const color& c) { style_.press_bg = c; }
     const color& get_press_bg() const { return style_.press_bg; }
 
-    void set_text_color(const color& c) { style_.text_color = c; }
-    const color& get_text_color() const { return style_.text_color; }
+    void set_text_color(const color& c) override { style_.text_color = c; }
+    color get_text_color() const override { return style_.text_color; }
 
     // ===== 边框设置 =====
-    void set_border_width(int width) { style_.border_width = width; }
-    int get_border_width() const { return style_.border_width; }
+    void set_border_width(int width) override { style_.border_width = width; }
+    int get_border_width() const override { return style_.border_width; }
 
-    void set_border_color(const color& c) { style_.border_color = c; }
-    const color& get_border_color() const { return style_.border_color; }
+    void set_border_color(const color& c) override { style_.border_color = c; }
+    color get_border_color() const override { return style_.border_color; }
 
     void set_border_radius(int radius) { style_.border_radius = radius; }
     int get_border_radius() const { return style_.border_radius; }

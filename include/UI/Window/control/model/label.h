@@ -97,8 +97,16 @@ public:
     void set_color(const color& c) { style_.text_color = c; }
     color get_color() const { return style_.text_color; }
 
-    void set_background_color(const color& c) { style_.bg_color = c; }
-    color get_background_color() const { return style_.bg_color; }
+    void set_text_color(const color& c) override { style_.text_color = c; }
+    color get_text_color() const override { return style_.text_color; }
+
+    void set_background_color(const color& c) override { style_.bg_color = c; }
+    color get_background_color() const override { return style_.bg_color; }
+
+    void set_border_color(const color& c) override { style_.border_color = c; }
+    color get_border_color() const override { return style_.border_color; }
+    void set_border_width(int w) override { style_.border_width = w; }
+    int get_border_width() const override { return style_.border_width; }
 
     // ===== 字体设置（S11: 通过 font_manager 管理）=====
     void set_font_size(int size) { style_.font_size = size; }
