@@ -40,7 +40,7 @@
     {
       "name": "opencv",
       "default-features": false,
-      "features": ["core", "imgproc", "imgcodecs", "highgui"]
+      "features": ["imgproc", "imgcodecs", "highgui"]
     },
     "opencl",
     {

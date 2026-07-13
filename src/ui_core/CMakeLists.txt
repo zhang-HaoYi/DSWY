@@ -8,6 +8,8 @@ add_library(mylib_ui_core STATIC
     window_manager.cpp
     window_titlebar.cpp
     window_theme.cpp
+    ui_html_serializer.cpp
+    ui_html_loader.cpp
 )
 
 target_include_directories(mylib_ui_core
@@ -18,7 +20,7 @@ target_include_directories(mylib_ui_core
 
 target_link_libraries(mylib_ui_core
     PUBLIC mylib_UI mylib_id
-    PRIVATE mylib_message
+    PRIVATE mylib_message mylib_parser
 )
 
 if(SDL2_FOUND)
