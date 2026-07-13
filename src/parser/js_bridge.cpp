@@ -6,6 +6,7 @@
 /// - 未启用时：提供 null 实现（所有操作返回 false）
 
 #include "parser/html/js_bridge.h"
+#include "message/print.hpp"
 
 #ifdef MYLIB_HAS_JS_ENGINE
     #include <quickjs.h>
@@ -18,6 +19,7 @@ public:
     quickjs_context() {
         rt_ = JS_NewRuntime();
         ctx_ = JS_NewContext(rt_);
+        print(MES::_log, "[parser::js] QuickJS 上下文已创建");
     }
 
     ~quickjs_context() override {
@@ -29,9 +31,13 @@ public:
     quickjs_context& operator=(const quickjs_context&) = delete;
 
     bool evaluate_script(const std::string& code) override {
+        print(MES::_log, "[parser::js] 执行脚本, 长度={}", code.size());
         JSValue result = JS_Eval(ctx_, code.c_str(), code.size(),
                                  "<input>", JS_EVAL_TYPE_GLOBAL);
         bool ok = !JS_IsException(result);
+        if (!ok) {
+            print(MES::_war, "[parser::js] 脚本执行失败");
+        }
         JS_FreeValue(ctx_, result);
         return ok;
     }
@@ -70,6 +76,7 @@ private:
 };
 
 std::unique_ptr<js_context> create_js_context() {
+    print(MES::_log, "[parser::js] 创建 QuickJS 上下文");
     return std::make_unique<quickjs_context>();
 }
 
@@ -89,6 +96,7 @@ public:
 };
 
 std::unique_ptr<js_context> create_js_context() {
+    print(MES::_log, "[parser::js] JS 引擎未启用, 返回 null 上下文");
     return std::make_unique<null_js_context>();
 }
 

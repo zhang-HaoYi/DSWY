@@ -2,6 +2,7 @@
 /// @brief DOM 树序列化实现
 
 #include "parser/html/serializer.h"
+#include "message/print.hpp"
 
 namespace parser::html {
 
@@ -12,8 +13,10 @@ serializer::serializer(const serialize_options& options)
 
 std::string serializer::serialize(const dom_ptr& root) const {
     if (!root) return "";
+    print(MES::_log, "[parser::serializer] 序列化 DOM 树");
     std::string output;
     serialize_node_impl(root, output, 0);
+    print(MES::_log, "[parser::serializer] 序列化完成, 输出长度={}", output.size());
     return output;
 }
 

@@ -2,6 +2,7 @@
 /// @brief DOM 节点实现
 
 #include "parser/html/dom_node.h"
+#include "message/print.hpp"
 #include <sstream>
 
 namespace parser::html {
@@ -52,6 +53,7 @@ void dom_node::remove_attribute(const std::string& name) {
 
 void dom_node::append_child(ptr child) {
     if (child) {
+        print(MES::_log, "[parser::dom] 追加子节点: {}", child->tag_name());
         child->parent_ = shared_from_this();
         children_.push_back(std::move(child));
     }

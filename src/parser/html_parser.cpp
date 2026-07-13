@@ -2,6 +2,7 @@
 /// @brief HTML 解析器实现
 
 #include "parser/html/html_parser.h"
+#include "message/print.hpp"
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -19,6 +20,8 @@ void html_parser::set_custom_tag_handler(const std::string& tag,
 }
 
 parser_result<dom_ptr> html_parser::parse(std::string_view html) {
+    print(MES::_log, "[parser::html] 开始解析, 输入长度={}", html.size());
+
     input_ = html;
     pos_ = 0;
     last_error_.clear();
@@ -35,15 +38,25 @@ parser_result<dom_ptr> html_parser::parse(std::string_view html) {
     parse_document();
 
     if (!last_error_.empty() && !options_.tolerant) {
+        print(MES::_war, "[parser::html] 解析失败: {}", last_error_);
         return parser_result<dom_ptr>::failure(error::syntax_error, last_error_);
+    }
+
+    if (!last_error_.empty()) {
+        print(MES::_log, "[parser::html] 解析完成（宽容模式，存在警告: {}）", last_error_);
+    } else {
+        print(MES::_log, "[parser::html] 解析完成, 子节点数={}", document_->child_count());
     }
 
     return parser_result<dom_ptr>::success(std::move(document_));
 }
 
 parser_result<dom_ptr> html_parser::parse_file(const std::string& file_path) {
+    print(MES::_log, "[parser::html] 解析文件: {}", file_path);
+
     std::ifstream file(file_path);
     if (!file.is_open()) {
+        print(MES::_war, "[parser::html] 无法打开文件: {}", file_path);
         return parser_result<dom_ptr>::failure(error::io_error, "无法打开文件: " + file_path);
     }
     std::ostringstream ss;
