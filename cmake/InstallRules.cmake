@@ -18,6 +18,7 @@ set(MYLIB_ALL_TARGETS
     mylib_config
     mylib_file
     mylib_argparse
+    mylib_parser
     mylib_thread
     mylib_network
     mylib_communication

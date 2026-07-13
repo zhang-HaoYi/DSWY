@@ -30,6 +30,7 @@ option(MYLIB_BUILD_EXAMPLES "构建示例" OFF)
 option(MYLIB_INSTALL "安装目标" ON)
 option(MYLIB_ENABLE_GPU "启用GPU支持" ON)
 option(MYLIB_ENABLE_PYTHON "启用Python绑定" ON)
+option(MYLIB_PARSER_ENABLE_JS "启用HTML解析器JS引擎集成" OFF)
 
 # ==============================================================================
 # vcpkg 配置
@@ -166,6 +167,7 @@ set(MYLIB_MODULES_BASE
     config
     file
     argparse
+    parser
 )
 
 # 第二层：系统模块（依赖基础模块）
