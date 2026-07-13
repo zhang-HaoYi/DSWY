@@ -599,7 +599,7 @@ public:
         gpu_buffer grad_w_buf = backend_->create_buffer(grad_weights.size());
         gpu_buffer grad_b_buf = backend_->create_buffer(grad_bias.size());
 
-        const char* shader_code = AI::network::gpu::shaders::conv2d_backward_shader_glsl;
+        std::string shader_code = AI::network::gpu::shaders::get_conv2d_backward_shader(backend_type_);
 
         // grad_input (mode=0)
         {
@@ -750,7 +750,7 @@ public:
         std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
         if (auto r = backend_->upload_to_gpu(grad_in_buf); !r.ok()) return r;
 
-        const char* shader_code = AI::network::gpu::shaders::maxpool_backward_shader_glsl;
+        std::string shader_code = AI::network::gpu::shaders::get_pool_backward_shader(true, backend_type_);
 
         rhi::compute_shader_config config;
         config.shader_source = shader_code;
@@ -762,7 +762,8 @@ public:
             static_cast<uint32_t>(channels), static_cast<uint32_t>(height),
             static_cast<uint32_t>(width), static_cast<uint32_t>(pool_size),
             static_cast<uint32_t>(stride), static_cast<uint32_t>(out_height),
-            static_cast<uint32_t>(out_width)
+            static_cast<uint32_t>(out_width),
+            static_cast<uint32_t>(grad_input.size())  // grad_in_size: 越界保护
         };
 
         std::vector<rhi::descriptor_binding> bindings = {
@@ -805,7 +806,7 @@ public:
         std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
         if (auto r = backend_->upload_to_gpu(grad_in_buf); !r.ok()) return r;
 
-        const char* shader_code = AI::network::gpu::shaders::avgpool_backward_shader_glsl;
+        std::string shader_code = AI::network::gpu::shaders::get_pool_backward_shader(false, backend_type_);
 
         rhi::compute_shader_config config;
         config.shader_source = shader_code;
@@ -817,7 +818,8 @@ public:
             static_cast<uint32_t>(channels), static_cast<uint32_t>(height),
             static_cast<uint32_t>(width), static_cast<uint32_t>(pool_size),
             static_cast<uint32_t>(stride), static_cast<uint32_t>(out_height),
-            static_cast<uint32_t>(out_width)
+            static_cast<uint32_t>(out_width),
+            static_cast<uint32_t>(grad_input.size())  // grad_in_size: 越界保护
         };
 
         std::vector<rhi::descriptor_binding> bindings = {
@@ -880,7 +882,7 @@ public:
         gpu_buffer grad_gamma_buf = backend_->create_buffer(grad_gamma.size());
         gpu_buffer grad_beta_buf = backend_->create_buffer(grad_beta.size());
 
-        const char* shader_code = AI::network::gpu::shaders::batch_norm_backward_shader_glsl;
+        std::string shader_code = AI::network::gpu::shaders::get_norm_backward_shader(true, backend_type_);
 
         rhi::compute_shader_config config;
         config.shader_source = shader_code;
@@ -944,7 +946,7 @@ public:
 
         gpu_buffer grad_in_buf = backend_->create_buffer(grad_input.size());
 
-        const char* shader_code = AI::network::gpu::shaders::activation_backward_shader_glsl;
+        std::string shader_code = AI::network::gpu::shaders::get_activation_backward_shader(backend_type_);
 
         rhi::compute_shader_config config;
         config.shader_source = shader_code;
@@ -1001,6 +1003,22 @@ private:
                 network_error::gpu_error, "设置着色器失败: " + config.name);
         }
 
+        // 诊断：打印 push constants 和调度信息
+        {
+            std::string push_info;
+            for (size_t i = 0; i < config.push_constants.size(); ++i) {
+                push_info += std::to_string(config.push_constants[i]);
+                if (i + 1 < config.push_constants.size()) push_info += ",";
+            }
+            print(MES::_inf, "<GPU_Dispatcher> [" + config.name +
+                  "] buf=" + std::to_string(buffers.size()) +
+                  " grp=" + std::to_string(dispatch_dims.group_count_x) + "x" +
+                  std::to_string(dispatch_dims.group_count_y) + "x" +
+                  std::to_string(dispatch_dims.group_count_z) +
+                  " pc=[" + push_info + "](" +
+                  std::to_string(config.push_constants.size()) + ")");
+        }
+
         // 创建并绑定描述符集（资源绑定的关键步骤）
         if (!dispatcher_->create_and_bind_descriptor_set(bindings)) {
             print(MES::_err, "<GPU_Dispatcher> 创建描述符集失败: " + config.name);
@@ -1015,6 +1033,14 @@ private:
                 &buffers[i]->buffer,
                 rhi::descriptor_type::storage_buffer
             );
+
+            // 诊断：打印每个缓冲区的大小信息
+            if (buffers[i] && buffers[i]->buffer) {
+                print(MES::_inf, "<GPU_Dispatcher> [" + config.name +
+                      "] buf[" + std::to_string(i) + "] sz=" +
+                      std::to_string(buffers[i]->buffer->get_size()) +
+                      " el=" + std::to_string(buffers[i]->element_count));
+            }
         }
 
         // 调度计算着色器

@@ -350,6 +350,7 @@ namespace directx12 {
             uint32_t cbv_register = 0;
             uint32_t cbv_size = 0;
             uint32_t max_uav_binding = 0;
+            uint32_t total_uav_count = 0;
 
             for (UINT i = 0; i < shader_desc.BoundResources; i++) {
                 D3D11_SHADER_INPUT_BIND_DESC bind_desc;
@@ -365,9 +366,10 @@ namespace directx12 {
                             cb->GetDesc(&buf_desc);
                             cbv_size = buf_desc.Size;
                         }
-                        print(MES::_log, "<DX12_Compute_Pipeline> 反射CBV: b" +
+                        print(MES::_inf, "<DX12_RS> CBV: b" +
                               std::to_string(bind_desc.BindPoint) + " " + bind_desc.Name +
-                              " size=" + std::to_string(cbv_size));
+                              " size=" + std::to_string(cbv_size) +
+                              " (= " + std::to_string(cbv_size/4) + " x32)");
                         break;
                     }
                     case D3D_SIT_UAV_RWBYTEADDRESS:
@@ -377,8 +379,11 @@ namespace directx12 {
                         if (bind_desc.BindPoint + bind_desc.BindCount > max_uav_binding) {
                             max_uav_binding = bind_desc.BindPoint + bind_desc.BindCount;
                         }
-                        print(MES::_log, "<DX12_Compute_Pipeline> 反射UAV: u" +
-                              std::to_string(bind_desc.BindPoint) + " " + bind_desc.Name);
+                        total_uav_count += bind_desc.BindCount;
+                        print(MES::_inf, "<DX12_RS> UAV: u" +
+                              std::to_string(bind_desc.BindPoint) + " (" +
+                              bind_desc.Name + ") cnt=" +
+                              std::to_string(bind_desc.BindCount));
                         break;
                     default:
                         print(MES::_log, "<DX12_Compute_Pipeline> 反射其他资源: type=" +
@@ -416,9 +421,15 @@ namespace directx12 {
                 param.Constants.Num32BitValues = cbv_size / 4;
                 param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
                 root_params.push_back(param);
-                print(MES::_log, "<DX12_Compute_Pipeline> CBV→根常量: 寄存器=b" +
-                      std::to_string(cbv_register) + " 值数=" + std::to_string(cbv_size / 4));
+                print(MES::_inf, "<DX12_RS> RootConst: reg=b" +
+                      std::to_string(cbv_register) + " vals=" + std::to_string(cbv_size / 4));
             }
+
+            print(MES::_inf, "<DX12_RS> 最终根签名: params=" +
+                  std::to_string(root_params.size()) +
+                  " UAV_table(u0-u" + std::to_string(max_uav_binding > 0 ? max_uav_binding - 1 : 0) +
+                  ",cnt=" + std::to_string(max_uav_binding) + ")" +
+                  (has_cbv ? " + RootConst(b0," + std::to_string(cbv_size/4) + "vals)" : ""));
 
             D3D12_ROOT_SIGNATURE_DESC root_desc = {};
             root_desc.NumParameters = static_cast<UINT>(root_params.size());
@@ -442,7 +453,7 @@ namespace directx12 {
                 layout->set_root_signature(m_root_signature.Get());
             }
 
-            print(MES::_inf, "<DX12_Compute_Pipeline> 计算根签名创建成功");
+            print(MES::_inf, "<DX12_RS> 根签名创建成功");
         }
 
         ID3D12Device* m_device;

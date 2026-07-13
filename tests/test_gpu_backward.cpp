@@ -297,15 +297,46 @@ void test_sigmoid_forward() {
     }
 }
 
+// 最小化验证：直接使用 gpu_backend 测试基础矩阵乘法
+void test_matmul_minimal() {
+    std::cout << "\n--- [Minimal] MatMul 2x2 ---" << std::endl;
+
+    auto& backend = AI::network::compatible::compatible_gpu_manager::instance().get_backend();
+    int M=2, N=2, K=2;
+
+    AI::network::gpu::gpu_buffer A = backend.create_buffer(M*K);
+    AI::network::gpu::gpu_buffer B = backend.create_buffer(K*N);
+    AI::network::gpu::gpu_buffer C = backend.create_buffer(M*N);
+
+    A.host_data = {1,2,3,4};
+    B.host_data = {5,6,7,8};
+
+    auto r = backend.run_matmul(M, N, K, A, B, C);
+    if (r.ok()) {
+        std::cout << "  C[0..3]: ";
+        for (int i = 0; i < 4; i++) std::cout << C.host_data[i] << " ";
+        std::cout << std::endl;
+        // Expected: [19, 22, 43, 50]
+        if (std::abs(C.host_data[0] - 19) < 0.001f && 
+            std::abs(C.host_data[3] - 50) < 0.001f) {
+            std::cout << "  >> PASS (matmul)" << std::endl;
+        } else {
+            std::cout << "  >> FAIL (matmul)" << std::endl;
+        }
+    } else {
+        std::cout << "  >> SKIP (" << r.error_string() << ")" << std::endl;
+    }
+}
+
 int main() {
     debug::install_default_assert_handler();
-    std::cout << "=== GPU Backward & Forward Correctness Tests (RHI Multi-Backend) ===" << std::endl;
+    std::cout << "=== GPU Minimal Sanity Tests ===" << std::endl;
 
     // 统一注册所有可用后端
     int n = rhi::force_register_all();
     std::cout << "Registered " << n << " backend(s)" << std::endl;
 
-    // 通过 RHI 自动选择最优后端
+    // 初始化兼容 GPU 管理器
     AI::network::compatible::compatible_gpu_manager::instance().initialize();
     auto bt = AI::network::compatible::compatible_gpu_manager::instance().get_backend_type();
     switch (bt) {
@@ -313,11 +344,12 @@ int main() {
         case AI::network::gpu::gpu_backend_type::directx12: g_backend_name = "DirectX12"; break;
         default: g_backend_name = "none (CPU fallback)"; break;
     }
-
     std::cout << "Selected backend: " << g_backend_name << std::endl;
-    std::cout << "===========================================================" << std::endl;
 
-    // 每个测试独立 initialize（幂等），这样可以看到各测试精确的后端选择
+    // 先跑最小验证，再跑全套测试
+    test_matmul_minimal();
+
+    std::cout << "\n--- Full Test Suite ---" << std::endl;
     test_maxpool_forward();
     test_sigmoid_forward();
     test_conv2d_backward();

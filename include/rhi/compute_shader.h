@@ -229,6 +229,7 @@ namespace rhi {
                 return false;
             }
 
+            bound_storage_buffers_.clear();
             bind_descriptor_set(descriptor_set_.get(), 0);
             return true;
         }
@@ -248,6 +249,12 @@ namespace rhi {
             write.resource = buffer;
 
             descriptor_set_->write({write});
+
+            // 记录 storage buffer，dispatch 后需要 UAV barrier 保证写可见
+            if (type == descriptor_type::storage_buffer && buffer && *buffer) {
+                bound_storage_buffers_.push_back(buffer->get());
+            }
+
             print(MES::_log, "<ComputeDispatcher> 绑定缓冲区: binding=" + std::to_string(binding));
         }
 
@@ -318,6 +325,18 @@ namespace rhi {
                 return result;
             }
 
+            // 诊断：检查 push constants 数量与根签名声明是否一致
+            if (!push_constant_data_.empty()) {
+                print(MES::_log, "<ComputeDispatcher> [" + shader_config_.name +
+                      "] 推常量数=" + std::to_string(push_constant_data_.size()) +
+                      " 本地组=(" + std::to_string(shader_config_.local_size_x) + "," +
+                      std::to_string(shader_config_.local_size_y) + "," +
+                      std::to_string(shader_config_.local_size_z) + ")" +
+                      " 调度组=(" + std::to_string(dims.group_count_x) + "," +
+                      std::to_string(dims.group_count_y) + "," +
+                      std::to_string(dims.group_count_z) + ")");
+            }
+
             try {
                 auto cmd_buffer = command_pool_->create_command_buffer();
                 if (!cmd_buffer) {
@@ -339,6 +358,14 @@ namespace rhi {
                 }
 
                 cmd_buffer->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
+
+                // 对 storage buffer 插入 UAV barrier，确保后续读回能看到写入结果
+                for (auto* buf : bound_storage_buffers_) {
+                    if (buf) {
+                        cmd_buffer->uav_barrier(*buf);
+                    }
+                }
+
                 cmd_buffer->end();
 
                 result.success = cmd_buffer->submit_and_wait();
@@ -434,6 +461,9 @@ namespace rhi {
         std::vector<uint32_t> push_constant_data_;
         std::unordered_map<std::string, int> uniform_ints_;
         std::unordered_map<std::string, float> uniform_floats_;
+
+        // 当前描述符集绑定的 storage buffer，用于 dispatch 后插入 UAV barrier
+        std::vector<buffer*> bound_storage_buffers_;
 
         // 着色器管线缓存
         std::unordered_map<std::string, shader_cache_entry> shader_cache_;

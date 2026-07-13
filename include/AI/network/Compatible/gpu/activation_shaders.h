@@ -38,8 +38,8 @@ void main() {
 
 // ========== Sigmoid (HLSL) ==========
 inline const char* sigmoid_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -52,8 +52,8 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(1.0 / (1.0 + exp(-x))));
+        float x = data_in[idx];
+        data_out[idx] = 1.0 / (1.0 + exp(-x));
     }
 }
 )";
@@ -81,8 +81,8 @@ void main() {
 
 // ========== SiLU / Swish (HLSL) ==========
 inline const char* silu_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -95,8 +95,8 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(x / (1.0 + exp(-x))));
+        float x = data_in[idx];
+        data_out[idx] = x / (1.0 + exp(-x));
     }
 }
 )";
@@ -150,8 +150,8 @@ void main() {
 
 // ========== Softmax (HLSL) ==========
 inline const char* softmax_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer SoftmaxParams : register(b0) {
     int batch_size;
@@ -173,18 +173,18 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     
     float max_val = -1e30;
     for (int c = 0; c < num_classes; c++) {
-        max_val = max(max_val, asfloat(data_in.Load((base_idx + c * spatial_size) * 4)));
+        max_val = max(max_val, data_in[base_idx + c * spatial_size]);
     }
     
     float sum_exp = 0.0;
     for (int c = 0; c < num_classes; c++) {
-        float exp_val = exp(asfloat(data_in.Load((base_idx + c * spatial_size) * 4)) - max_val);
+        float exp_val = exp(data_in[base_idx + c * spatial_size] - max_val);
         sum_exp += exp_val;
     }
     
     for (int c = 0; c < num_classes; c++) {
-        float exp_val = exp(asfloat(data_in.Load((base_idx + c * spatial_size) * 4)) - max_val);
-        data_out.Store((base_idx + c * spatial_size) * 4, asuint(exp_val / sum_exp));
+        float exp_val = exp(data_in[base_idx + c * spatial_size] - max_val);
+        data_out[base_idx + c * spatial_size] = exp_val / sum_exp;
     }
 }
 )";
@@ -213,8 +213,8 @@ void main() {
 
 // ========== Hard-Swish (HLSL) ==========
 inline const char* hardswish_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -227,9 +227,9 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
+        float x = data_in[idx];
         float relu6 = clamp(x + 3.0, 0.0, 6.0);
-        data_out.Store(idx * 4, asuint(x * relu6 / 6.0));
+        data_out[idx] = x * relu6 / 6.0;
     }
 }
 )";

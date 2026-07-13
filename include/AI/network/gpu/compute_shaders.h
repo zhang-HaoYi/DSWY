@@ -75,9 +75,9 @@ void main() {
 )";
 
 inline const char* matmul_compute_shader_hlsl = R"(
-RWByteAddressBuffer data_a : register(u0);
-RWByteAddressBuffer data_b : register(u1);
-RWByteAddressBuffer data_c : register(u2);
+RWStructuredBuffer<float> data_a : register(u0);
+RWStructuredBuffer<float> data_b : register(u1);
+RWStructuredBuffer<float> data_c : register(u2);
 
 cbuffer MatmulParams : register(b0) {
     int M;
@@ -99,14 +99,14 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid :
     for (int t = 0; t < num_tiles; t++) {
         int tile_col = t * 16 + int(GTid.y);
         if (row < M && tile_col < K) {
-            tile_a[GTid.x][GTid.y] = asfloat(data_a.Load((row * K + tile_col) * 4));
+            tile_a[GTid.x][GTid.y] = data_a[row * K + tile_col];
         } else {
             tile_a[GTid.x][GTid.y] = 0.0;
         }
 
         int tile_row = t * 16 + int(GTid.x);
         if (tile_row < K && col < N) {
-            tile_b[GTid.x][GTid.y] = asfloat(data_b.Load((tile_row * N + col) * 4));
+            tile_b[GTid.x][GTid.y] = data_b[tile_row * N + col];
         } else {
             tile_b[GTid.x][GTid.y] = 0.0;
         }
@@ -121,7 +121,7 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid :
     }
 
     if (row < M && col < N) {
-        data_c.Store((row * N + col) * 4, asuint(sum));
+        data_c[row * N + col] = sum;
     }
 }
 )";
@@ -145,9 +145,9 @@ void main() {
 )";
 
 inline const char* elementwise_add_shader_hlsl = R"(
-RWByteAddressBuffer data_a : register(u0);
-RWByteAddressBuffer data_b : register(u1);
-RWByteAddressBuffer data_out : register(u2);
+RWStructuredBuffer<float> data_a : register(u0);
+RWStructuredBuffer<float> data_b : register(u1);
+RWStructuredBuffer<float> data_out : register(u2);
 
 cbuffer ElementwiseParams : register(b0) {
     uint element_count;
@@ -157,9 +157,9 @@ cbuffer ElementwiseParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float a = asfloat(data_a.Load(idx * 4));
-        float b = asfloat(data_b.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(a + b));
+        float a = data_a[idx];
+        float b = data_b[idx];
+        data_out[idx] = a + b;
     }
 }
 )";
@@ -183,9 +183,9 @@ void main() {
 )";
 
 inline const char* elementwise_mul_shader_hlsl = R"(
-RWByteAddressBuffer data_a : register(u0);
-RWByteAddressBuffer data_b : register(u1);
-RWByteAddressBuffer data_out : register(u2);
+RWStructuredBuffer<float> data_a : register(u0);
+RWStructuredBuffer<float> data_b : register(u1);
+RWStructuredBuffer<float> data_out : register(u2);
 
 cbuffer ElementwiseParams : register(b0) {
     uint element_count;
@@ -195,9 +195,9 @@ cbuffer ElementwiseParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float a = asfloat(data_a.Load(idx * 4));
-        float b = asfloat(data_b.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(a * b));
+        float a = data_a[idx];
+        float b = data_b[idx];
+        data_out[idx] = a * b;
     }
 }
 )";
@@ -220,8 +220,8 @@ void main() {
 )";
 
 inline const char* relu_activation_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -231,15 +231,15 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(max(x, 0.0)));
+        float x = data_in[idx];
+        data_out[idx] = max(x, 0.0);
     }
 }
 )";
 
 inline const char* leaky_relu_activation_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -252,16 +252,16 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
+        float x = data_in[idx];
         float result = (x > 0.0) ? x : (alpha * x);
-        data_out.Store(idx * 4, asuint(result));
+        data_out[idx] = result;
     }
 }
 )";
 
 inline const char* sigmoid_activation_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -274,15 +274,14 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(1.0 / (1.0 + exp(-x))));
+        data_out[idx] = 1.0 / (1.0 + exp(-data_in[idx]));
     }
 }
 )";
 
 inline const char* tanh_activation_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -295,15 +294,15 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(tanh(x)));
+        float x = data_in[idx];
+        data_out[idx] = tanh(x);
     }
 }
 )";
 
 inline const char* elu_activation_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -316,16 +315,16 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
+        float x = data_in[idx];
         float result = (x > 0.0) ? x : (alpha * (exp(x) - 1.0));
-        data_out.Store(idx * 4, asuint(result));
+        data_out[idx] = result;
     }
 }
 )";
 
 inline const char* selu_activation_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -338,16 +337,16 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
+        float x = data_in[idx];
         float val = (x > 0.0) ? x : (alpha * (exp(x) - 1.0));
-        data_out.Store(idx * 4, asuint(scale * val));
+        data_out[idx] = scale * val;
     }
 }
 )";
 
 inline const char* swish_activation_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -360,15 +359,15 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(x / (1.0 + exp(-x))));
+        float x = data_in[idx];
+        data_out[idx] = x / (1.0 + exp(-x));
     }
 }
 )";
 
 inline const char* mish_activation_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -381,17 +380,17 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
+        float x = data_in[idx];
         float softplus = log(1.0 + exp(x));
         float tanh_soft = tanh(softplus);
-        data_out.Store(idx * 4, asuint(x * tanh_soft));
+        data_out[idx] = x * tanh_soft;
     }
 }
 )";
 
 inline const char* softplus_activation_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ActivationParams : register(b0) {
     uint element_count;
@@ -404,8 +403,8 @@ cbuffer ActivationParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(log(1.0 + exp(x))));
+        float x = data_in[idx];
+        data_out[idx] = log(1.0 + exp(x));
     }
 }
 )";
@@ -665,10 +664,10 @@ void main() {
 )";
 
 inline const char* conv2d_compute_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_w : register(u1);
-RWByteAddressBuffer data_b : register(u2);
-RWByteAddressBuffer data_out : register(u3);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_w : register(u1);
+RWStructuredBuffer<float> data_b : register(u2);
+RWStructuredBuffer<float> data_out : register(u3);
 
 cbuffer Conv2dParams : register(b0) {
     int batch;
@@ -703,16 +702,16 @@ void main(uint3 DTid : SV_DispatchThreadID) {
                 if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
                     int in_idx = ((batch * in_channels + ic) * height + in_y) * width + in_x;
                     int w_idx = ((out_c * in_channels + ic) * kernel_size + ky) * kernel_size + kx;
-                    float a = asfloat(data_in.Load(in_idx * 4));
-                    float w = asfloat(data_w.Load(w_idx * 4));
+                    float a = data_in[in_idx];
+                    float w = data_w[w_idx];
                     sum += a * w;
                 }
             }
         }
     }
     int out_idx = ((batch * out_channels + out_c) * out_height + out_y) * out_width + out_x;
-    float b = asfloat(data_b.Load(out_c * 4));
-    data_out.Store(out_idx * 4, asuint(sum + b));
+    float b = data_b[out_c];
+    data_out[out_idx] = sum + b;
 }
 )";
 
@@ -1210,6 +1209,284 @@ void main() {
 }
 )";
 
+inline const char* conv2d_backward_shader_hlsl = R"(
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_w : register(u1);
+RWStructuredBuffer<float> grad_out : register(u2);
+RWStructuredBuffer<float> grad_in : register(u3);
+RWStructuredBuffer<float> grad_w : register(u4);
+RWStructuredBuffer<float> grad_b : register(u5);
+
+cbuffer Conv2dBackwardParams : register(b0) {
+    int batch;
+    int in_channels;
+    int out_channels;
+    int height;
+    int width;
+    int kernel_size;
+    int stride;
+    int padding;
+    int out_height;
+    int out_width;
+    int mode;
+    int padding1;
+    int padding2;
+};
+
+[numthreads(16, 16, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int x = int(DTid.x);
+    int y = int(DTid.y);
+    int c = int(DTid.z);
+
+    if (mode == 0) {
+        if (x >= width || y >= height || c >= in_channels) return;
+        float sum = 0.0;
+        for (int oc = 0; oc < out_channels; oc++) {
+            for (int ky = 0; ky < kernel_size; ky++) {
+                for (int kx = 0; kx < kernel_size; kx++) {
+                    int out_y_pos = (y + padding - ky);
+                    int out_x_pos = (x + padding - kx);
+                    if (out_y_pos >= 0 && out_y_pos % stride == 0 && out_x_pos >= 0 && out_x_pos % stride == 0) {
+                        int oy = out_y_pos / stride;
+                        int ox = out_x_pos / stride;
+                        if (oy < out_height && ox < out_width) {
+                            int go_idx = ((0 * out_channels + oc) * out_height + oy) * out_width + ox;
+                            int w_idx = ((oc * in_channels + c) * kernel_size + ky) * kernel_size + kx;
+                            sum += grad_out[go_idx] * data_w[w_idx];
+                        }
+                    }
+                }
+            }
+        }
+        int in_idx = ((0 * in_channels + c) * height + y) * width + x;
+        grad_in[in_idx] = sum;
+    } else if (mode == 1) {
+        if (x >= kernel_size || y >= kernel_size || c >= out_channels) return;
+        for (int ic = 0; ic < in_channels; ic++) {
+            float sum = 0.0;
+            for (int oy = 0; oy < out_height; oy++) {
+                for (int ox = 0; ox < out_width; ox++) {
+                    int in_y = oy * stride + y - padding;
+                    int in_x = ox * stride + x - padding;
+                    if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+                        int in_idx = ((0 * in_channels + ic) * height + in_y) * width + in_x;
+                        int go_idx = ((0 * out_channels + c) * out_height + oy) * out_width + ox;
+                        sum += data_in[in_idx] * grad_out[go_idx];
+                    }
+                }
+            }
+            int w_idx = ((c * in_channels + ic) * kernel_size + y) * kernel_size + x;
+            grad_w[w_idx] = sum;
+        }
+    } else if (mode == 2) {
+        if (x >= out_channels) return;
+        float sum = 0.0;
+        for (int oy = 0; oy < out_height; oy++) {
+            for (int ox = 0; ox < out_width; ox++) {
+                int go_idx = ((0 * out_channels + x) * out_height + oy) * out_width + ox;
+                sum += grad_out[go_idx];
+            }
+        }
+        grad_b[x] = sum;
+    }
+}
+)";
+
+inline const char* maxpool_backward_shader_hlsl = R"(
+globallycoherent RWStructuredBuffer<float> data_in : register(u0);
+globallycoherent RWStructuredBuffer<float> grad_out : register(u1);
+globallycoherent RWStructuredBuffer<float> grad_in : register(u2);
+
+cbuffer PoolBackwardParams : register(b0) {
+    int channels;
+    int height;
+    int width;
+    int pool_size;
+    int stride;
+    int out_height;
+    int out_width;
+    int grad_in_size;
+};
+
+[numthreads(16, 16, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int out_x = int(DTid.x);
+    int out_y = int(DTid.y);
+    int c = int(DTid.z);
+
+    if (out_x >= out_width || out_y >= out_height || c >= channels) return;
+
+    float max_val = -1e38;
+    int max_idx = -1;
+
+    for (int py = 0; py < pool_size; py++) {
+        for (int px = 0; px < pool_size; px++) {
+            int in_y = out_y * stride + py;
+            int in_x = out_x * stride + px;
+            if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+                int in_idx = (c * height + in_y) * width + in_x;
+                if (data_in[in_idx] > max_val) {
+                    max_val = data_in[in_idx];
+                    max_idx = in_idx;
+                }
+            }
+        }
+    }
+
+    int go_idx = (c * out_height + out_y) * out_width + out_x;
+    // 双重越界保护：max_idx < 0 表示无有效输入，>= grad_in_size 表示索引溢出
+    if (max_idx >= 0 && max_idx < grad_in_size) {
+        grad_in[max_idx] += grad_out[go_idx];
+    }
+}
+)";
+
+inline const char* avgpool_backward_shader_hlsl = R"(
+globallycoherent RWStructuredBuffer<float> grad_out : register(u0);
+globallycoherent RWStructuredBuffer<float> grad_in : register(u1);
+
+cbuffer PoolBackwardParams : register(b0) {
+    int channels;
+    int height;
+    int width;
+    int pool_size;
+    int stride;
+    int out_height;
+    int out_width;
+    int grad_in_size;
+};
+
+[numthreads(16, 16, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int out_x = int(DTid.x);
+    int out_y = int(DTid.y);
+    int c = int(DTid.z);
+
+    if (out_x >= out_width || out_y >= out_height || c >= channels) return;
+
+    int count = 0;
+    for (int py = 0; py < pool_size; py++) {
+        for (int px = 0; px < pool_size; px++) {
+            int in_y = out_y * stride + py;
+            int in_x = out_x * stride + px;
+            if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+                count++;
+            }
+        }
+    }
+
+    if (count == 0) return;
+
+    float grad_val = grad_out[(c * out_height + out_y) * out_width + out_x] / float(count);
+
+    for (int py = 0; py < pool_size; py++) {
+        for (int px = 0; px < pool_size; px++) {
+            int in_y = out_y * stride + py;
+            int in_x = out_x * stride + px;
+            if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+                int in_idx = (c * height + in_y) * width + in_x;
+                if (in_idx >= 0 && in_idx < grad_in_size) {
+                    grad_in[in_idx] += grad_val;
+                }
+            }
+        }
+    }
+}
+)";
+
+inline const char* activation_backward_shader_hlsl = R"(
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> grad_out : register(u1);
+RWStructuredBuffer<float> grad_in : register(u2);
+
+cbuffer ActivationBackwardParams : register(b0) {
+    uint element_count;
+    int act_type;
+    float alpha;
+    uint padding;
+};
+
+float relu_grad(float x, float g) {
+    return (x > 0.0) ? g : 0.0;
+}
+
+float leaky_relu_grad(float x, float g, float alpha) {
+    return (x > 0.0) ? g : (alpha * g);
+}
+
+float sigmoid_grad(float x, float g) {
+    float s = 1.0 / (1.0 + exp(-x));
+    return s * (1.0 - s) * g;
+}
+
+float tanh_grad(float x, float g) {
+    float t = tanh(x);
+    return (1.0 - t * t) * g;
+}
+
+float silu_grad(float x, float g) {
+    float s = 1.0 / (1.0 + exp(-x));
+    return g * (s + x * s * (1.0 - s));
+}
+
+float swish_grad(float x, float g) {
+    float s = 1.0 / (1.0 + exp(-x));
+    return g * (s + x * s * (1.0 - s));
+}
+
+float mish_grad(float x, float g) {
+    float sp = log(1.0 + exp(x));
+    float t = tanh(sp);
+    float s = 1.0 - t * t;
+    float cs = 1.0 / cosh(sp);
+    return g * t + x * s * cs * (1.0 + exp(x)) / (1.0 + exp(x));
+}
+
+float elu_grad(float x, float g, float alpha) {
+    return (x > 0.0) ? g : (exp(x) * g);
+}
+
+float softplus_grad(float x, float g) {
+    float s = 1.0 / (1.0 + exp(-x));
+    return g * s;
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    if (idx >= element_count) return;
+
+    float x = data_in[idx];
+    float g = grad_out[idx];
+    float grad = 0.0;
+
+    if (act_type == 0) {
+        grad = relu_grad(x, g);
+    } else if (act_type == 3) {
+        grad = leaky_relu_grad(x, g, alpha);
+    } else if (act_type == 6) {
+        grad = sigmoid_grad(x, g);
+    } else if (act_type == 2) {
+        grad = tanh_grad(x, g);
+    } else if (act_type == 7) {
+        grad = silu_grad(x, g);
+    } else if (act_type == 8) {
+        grad = swish_grad(x, g);
+    } else if (act_type == 9) {
+        grad = mish_grad(x, g);
+    } else if (act_type == 10) {
+        grad = elu_grad(x, g, alpha);
+    } else if (act_type == 11) {
+        grad = softplus_grad(x, g);
+    } else {
+        grad = g;
+    }
+
+    grad_in[idx] = grad;
+}
+)";
+
 inline const char* batch_norm_backward_shader_glsl = R"(
 #version 430
 layout(local_size_x = 256) in;
@@ -1377,11 +1654,15 @@ inline std::string get_matmul_backward_shader([[maybe_unused]] gpu_backend_type 
     return matmul_backward_shader_glsl;
 }
 
-inline std::string get_conv2d_backward_shader([[maybe_unused]] gpu_backend_type backend) {
-    return conv2d_backward_shader_glsl;
+inline std::string get_conv2d_backward_shader(gpu_backend_type backend) {
+    return (backend == gpu_backend_type::directx12)
+        ? conv2d_backward_shader_hlsl : conv2d_backward_shader_glsl;
 }
 
-inline std::string get_pool_backward_shader(bool is_max, [[maybe_unused]] gpu_backend_type backend) {
+inline std::string get_pool_backward_shader(bool is_max, gpu_backend_type backend) {
+    if (backend == gpu_backend_type::directx12) {
+        return is_max ? maxpool_backward_shader_hlsl : avgpool_backward_shader_hlsl;
+    }
     return is_max ? maxpool_backward_shader_glsl : avgpool_backward_shader_glsl;
 }
 
@@ -1389,8 +1670,9 @@ inline std::string get_norm_backward_shader(bool is_batch, [[maybe_unused]] gpu_
     return is_batch ? batch_norm_backward_shader_glsl : layer_norm_backward_shader_glsl;
 }
 
-inline std::string get_activation_backward_shader([[maybe_unused]] gpu_backend_type backend) {
-    return activation_backward_shader_glsl;
+inline std::string get_activation_backward_shader(gpu_backend_type backend) {
+    return (backend == gpu_backend_type::directx12)
+        ? activation_backward_shader_hlsl : activation_backward_shader_glsl;
 }
 
 }

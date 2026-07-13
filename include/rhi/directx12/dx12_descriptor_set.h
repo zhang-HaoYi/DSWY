@@ -11,7 +11,7 @@
 #include <wrl/client.h>
 #include <memory>
 #include <vector>
-#include <unordered_map>
+#include <map>
 
 namespace rhi {
 namespace directx12 {
@@ -293,6 +293,8 @@ namespace directx12 {
         void update_descriptor_heaps() {
             uint32_t cbv_srv_uav_index = 0;
             uint32_t sampler_index = 0;
+            uint32_t storage_buf_created = 0;
+            uint32_t storage_buf_skipped = 0;
 
             for (const auto& [binding, data] : m_bindings) {
                 switch (data.type) {
@@ -341,6 +343,13 @@ namespace directx12 {
 
                                 m_device->CreateUnorderedAccessView(gpu_resource, nullptr, &uav_desc, handle);
                                 cbv_srv_uav_index++;
+                                storage_buf_created++;
+                            } else {
+                                storage_buf_skipped++;
+                                print(MES::_err, "<DX12_DS> UAV跳过! binding=" +
+                                      std::to_string(binding) + " res=" +
+                                      (gpu_resource ? "valid" : "NULL") +
+                                      " addr=" + (gpu_address ? "valid" : "ZERO"));
                             }
                         }
                         break;
@@ -402,6 +411,12 @@ namespace directx12 {
                         break;
                 }
             }
+
+            if (storage_buf_skipped > 0) {
+                print(MES::_err, "<DX12_DS> UAV跳过统计: 创建=" +
+                      std::to_string(storage_buf_created) + " 跳过=" +
+                      std::to_string(storage_buf_skipped));
+            }
         }
 
         D3D12_SRV_DIMENSION get_srv_dimension(texture_type type) {
@@ -441,7 +456,7 @@ namespace directx12 {
 
         ID3D12Device* m_device;
         descriptor_set_layout* m_layout;
-        std::unordered_map<uint32_t, binding_data> m_bindings;
+        std::map<uint32_t, binding_data> m_bindings; // 使用有序容器保证描述符按绑定序号写入堆，匹配 shader register 顺序
 
         ComPtr<ID3D12DescriptorHeap> m_cbv_srv_uav_heap;
         ComPtr<ID3D12DescriptorHeap> m_sampler_heap;
