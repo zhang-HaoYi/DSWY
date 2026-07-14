@@ -136,6 +136,9 @@ namespace rhi {
         // 资源屏障（基类接口，支持跨后端）
         virtual void resource_barrier() = 0;
 
+        // UAV 写后内存可见性屏障（DX12 需要，其他后端默认空操作）
+        virtual void uav_barrier(buffer& /*buf*/) {}
+
         // 资源状态转换（跨后端统一接口）
         virtual void transition_resource(
             texture& tex,

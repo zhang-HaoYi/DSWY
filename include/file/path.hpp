@@ -289,7 +289,7 @@ namespace file {
 
                 if (!name_matches && !options.name_pattern.empty()) {
                     std::string regex_pattern;
-                    for (char c : name_pattern) {
+                    for (char c : options.name_pattern) {
                         switch (c) {
                             case '.': regex_pattern += "\\."; break;
                             case '*': regex_pattern += ".*"; break;

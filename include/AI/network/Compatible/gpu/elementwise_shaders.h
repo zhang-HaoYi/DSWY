@@ -38,9 +38,9 @@ void main() {
 
 // ========== Elementwise Add (HLSL) ==========
 inline const char* elementwise_add_shader_hlsl = R"(
-RWByteAddressBuffer data_a : register(u0);
-RWByteAddressBuffer data_b : register(u1);
-RWByteAddressBuffer data_out : register(u2);
+RWStructuredBuffer<float> data_a : register(u0);
+RWStructuredBuffer<float> data_b : register(u1);
+RWStructuredBuffer<float> data_out : register(u2);
 
 cbuffer ElementwiseParams : register(b0) {
     uint element_count;
@@ -53,9 +53,9 @@ cbuffer ElementwiseParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float a = asfloat(data_a.Load(idx * 4));
-        float b = asfloat(data_b.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(a + b));
+        float a = data_a[idx];
+        float b = data_b[idx];
+        data_out[idx] = a + b;
     }
 }
 )";
@@ -82,9 +82,9 @@ void main() {
 
 // ========== Elementwise Multiply (HLSL) ==========
 inline const char* elementwise_mul_shader_hlsl = R"(
-RWByteAddressBuffer data_a : register(u0);
-RWByteAddressBuffer data_b : register(u1);
-RWByteAddressBuffer data_out : register(u2);
+RWStructuredBuffer<float> data_a : register(u0);
+RWStructuredBuffer<float> data_b : register(u1);
+RWStructuredBuffer<float> data_out : register(u2);
 
 cbuffer ElementwiseParams : register(b0) {
     uint element_count;
@@ -97,9 +97,9 @@ cbuffer ElementwiseParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float a = asfloat(data_a.Load(idx * 4));
-        float b = asfloat(data_b.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(a * b));
+        float a = data_a[idx];
+        float b = data_b[idx];
+        data_out[idx] = a * b;
     }
 }
 )";
@@ -127,9 +127,9 @@ void main() {
 
 // ========== Elementwise Add with Scale (HLSL) ==========
 inline const char* elementwise_add_scale_shader_hlsl = R"(
-RWByteAddressBuffer data_a : register(u0);
-RWByteAddressBuffer data_b : register(u1);
-RWByteAddressBuffer data_out : register(u2);
+RWStructuredBuffer<float> data_a : register(u0);
+RWStructuredBuffer<float> data_b : register(u1);
+RWStructuredBuffer<float> data_out : register(u2);
 
 cbuffer ElementwiseParams : register(b0) {
     uint element_count;
@@ -142,9 +142,9 @@ cbuffer ElementwiseParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float a = asfloat(data_a.Load(idx * 4));
-        float b = asfloat(data_b.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(a + alpha * b));
+        float a = data_a[idx];
+        float b = data_b[idx];
+        data_out[idx] = a + alpha * b;
     }
 }
 )";
@@ -171,8 +171,8 @@ void main() {
 
 // ========== Scalar Multiply (HLSL) ==========
 inline const char* scalar_mul_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer ScalarParams : register(b0) {
     uint element_count;
@@ -185,8 +185,8 @@ cbuffer ScalarParams : register(b0) {
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint idx = DTid.x;
     if (idx < element_count) {
-        float x = asfloat(data_in.Load(idx * 4));
-        data_out.Store(idx * 4, asuint(scalar * x));
+        float x = data_in[idx];
+        data_out[idx] = scalar * x;
     }
 }
 )";

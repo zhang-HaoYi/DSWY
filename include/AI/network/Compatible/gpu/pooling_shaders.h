@@ -82,9 +82,9 @@ void main() {
 
 // ========== MaxPool2D Same Padding (HLSL) ==========
 inline const char* max_pool2d_same_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
-RWByteAddressBuffer max_indices : register(u2);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
+RWStructuredBuffer<float> max_indices : register(u2);
 
 cbuffer PoolParams : register(b0) {
     int batch_size;
@@ -126,7 +126,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
                         c * height * width +
                         ih * width + iw;
             
-            float val = asfloat(data_in.Load(in_idx * 4));
+            float val = data_in[in_idx];
             if (val > max_val) {
                 max_val = val;
                 max_pos = in_idx;
@@ -138,8 +138,8 @@ void main(uint3 DTid : SV_DispatchThreadID) {
                  c * height * width +
                  h * width + w;
     
-    data_out.Store(out_idx * 4, asuint(max_val));
-    max_indices.Store(out_idx * 4, asuint(max_pos));
+    data_out[out_idx] = max_val;
+    max_indices[out_idx] = asfloat(max_pos);
 }
 )";
 
@@ -205,8 +205,8 @@ void main() {
 
 // ========== AvgPool2D Same Padding (HLSL) ==========
 inline const char* avg_pool2d_same_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer PoolParams : register(b0) {
     int batch_size;
@@ -248,7 +248,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
                         c * height * width +
                         ih * width + iw;
             
-            sum += asfloat(data_in.Load(in_idx * 4));
+            sum += data_in[in_idx];
             count++;
         }
     }
@@ -257,7 +257,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
                  c * height * width +
                  h * width + w;
     
-    data_out.Store(out_idx * 4, asuint(sum / float(count)));
+    data_out[out_idx] = sum / float(count);
 }
 )";
 

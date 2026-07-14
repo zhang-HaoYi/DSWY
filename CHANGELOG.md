@@ -2,8 +2,63 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.7.3
-**更新日期**: 2026-07-13
+**最新版本**: 1.7.5
+**更新日期**: 2026-07-14
+
+---
+
+## [2026-07-14] - argparse 模块完整迁移至 parser 模块
+
+### 重构
+- **argparse 完整实现**：在 `parser::argparse` 命名空间下实现完整的命令行参数解析器
+  - 支持位置参数和命名选项（长选项 `--option` 和短选项 `-o`）
+  - 类型转换（int、double、bool、string）
+  - 默认值和必选参数检查
+  - 布尔标志（无参数值的标志）
+  - 自动生成帮助信息
+  - 长选项缩写匹配
+  - `--` 分隔符支持（后续参数强制作为位置参数）
+- **向后兼容**：保留 `include/argparse/argparse.hpp` 转发头文件，支持旧代码使用 `argparse::` 命名空间
+
+### 测试
+- **完整测试覆盖**：新增 `tests/test_argparse.cpp`，包含 30 个测试用例
+  - 基础功能测试（位置参数、选项解析）
+  - 类型转换测试（整数、浮点、布尔、字符串）
+  - 默认值和必选参数测试
+  - 边界条件测试（空参数、缺少值、负数、`--` 分隔符）
+  - 异常处理测试（类型转换失败、参数不存在）
+  - 参数组合测试（混合参数、部分覆盖）
+  - 帮助信息测试
+  - 向后兼容性测试
+  - 性能测试（100个参数、大整数解析）
+
+### 文件
+- 新增：`include/parser/argparse/argparse.hpp`（完整实现）
+- 修改：`include/argparse/argparse.hpp`（转发头文件）
+- 删除：`include/parser/argparse/argparse.h`（旧的循环依赖文件）
+- 新增：`tests/test_argparse.cpp`（测试文件）
+
+---
+
+## [2026-07-14] - Python script_manager result 化迁移
+
+### 重构
+- **script_manager.hpp 异常迁移到 result**：移除 `ScriptManagerException` 异常类，使用 `script_manager_error` 错误枚举 + `mylib::result<T, script_manager_error>` 返回值
+  - `initialize()` 返回 `result<void, script_manager_error>`
+  - `find_script()` 返回 `result<PathList, script_manager_error>`
+  - `scan_directory()` 返回 `result<void, script_manager_error>`
+- **异常安全优化**：使用 `std::error_code` 版本的文件系统 API 避免异常抛出
+- **测试更新**：`tests/test_python.cpp` 适配新 API，移除 try-catch 块
+
+### 分析结论
+- **aria2_types.hpp 无需迁移**：`rpc_response` 是 JSON-RPC 2.0 协议层数据结构，`std::optional` 符合协议规范（result/error 互斥），保持现状
+- **边缘模块迁移优先级**：
+  - 高优先级：`thread/pool.hpp`、`module_loader/module_exception.hpp`、`parser/parser_error.hpp`
+  - 中优先级：`audio/audio_types.h`、`rhi/types.h`、`UI/Window/core/ui_types.h`、`network/network_error.hpp`
+
+### 文件
+- 修改：`include/communication/python/script_manager.hpp`
+- 修改：`tests/test_python.cpp`
 
 ---
 

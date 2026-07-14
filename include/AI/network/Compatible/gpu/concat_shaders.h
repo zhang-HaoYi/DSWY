@@ -61,9 +61,9 @@ void main() {
 
 // ========== Concat 2 Tensors Along Channels (HLSL) ==========
 inline const char* concat_2_shader_hlsl = R"(
-RWByteAddressBuffer data_a : register(u0);
-RWByteAddressBuffer data_b : register(u1);
-RWByteAddressBuffer data_out : register(u2);
+RWStructuredBuffer<float> data_a : register(u0);
+RWStructuredBuffer<float> data_b : register(u1);
+RWStructuredBuffer<float> data_out : register(u2);
 
 cbuffer ConcatParams : register(b0) {
     int batch_size;
@@ -91,15 +91,15 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         int src_idx = b_idx * channels_a * spatial_size +
                      c_idx * spatial_size +
                      h_idx * width + w_idx;
-        value = asfloat(data_a.Load(src_idx * 4));
+        value = data_a[src_idx];
     } else {
         int src_idx = b_idx * channels_b * spatial_size +
                      (c_idx - channels_a) * spatial_size +
                      h_idx * width + w_idx;
-        value = asfloat(data_b.Load(src_idx * 4));
+        value = data_b[src_idx];
     }
     
-    data_out.Store(idx * 4, asuint(value));
+    data_out[idx] = value;
 }
 )";
 
@@ -152,11 +152,11 @@ void main() {
 
 // ========== Concat 4 Tensors Along Channels (HLSL) ==========
 inline const char* concat_4_shader_hlsl = R"(
-RWByteAddressBuffer data_0 : register(u0);
-RWByteAddressBuffer data_1 : register(u1);
-RWByteAddressBuffer data_2 : register(u2);
-RWByteAddressBuffer data_3 : register(u3);
-RWByteAddressBuffer data_out : register(u4);
+RWStructuredBuffer<float> data_0 : register(u0);
+RWStructuredBuffer<float> data_1 : register(u1);
+RWStructuredBuffer<float> data_2 : register(u2);
+RWStructuredBuffer<float> data_3 : register(u3);
+RWStructuredBuffer<float> data_out : register(u4);
 
 cbuffer ConcatParams : register(b0) {
     int batch_size;
@@ -186,16 +186,16 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     float value;
     
     if (tensor_id == 0) {
-        value = asfloat(data_0.Load(src_idx * 4));
+        value = data_0[src_idx];
     } else if (tensor_id == 1) {
-        value = asfloat(data_1.Load(src_idx * 4));
+        value = data_1[src_idx];
     } else if (tensor_id == 2) {
-        value = asfloat(data_2.Load(src_idx * 4));
+        value = data_2[src_idx];
     } else {
-        value = asfloat(data_3.Load(src_idx * 4));
+        value = data_3[src_idx];
     }
     
-    data_out.Store(idx * 4, asuint(value));
+    data_out[idx] = value;
 }
 )";
 
@@ -254,10 +254,10 @@ void main() {
 // ========== Concat N Tensors (Generic, HLSL) ==========
 // 使用动态偏移量，支持任意数量张量拼接
 inline const char* concat_n_shader_hlsl = R"(
-RWByteAddressBuffer all_data : register(u0);
-RWByteAddressBuffer data_out : register(u1);
-RWByteAddressBuffer tensor_offsets : register(u2);
-RWByteAddressBuffer tensor_channels : register(u3);
+RWStructuredBuffer<float> all_data : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
+RWStructuredBuffer<float> tensor_offsets : register(u2);
+RWStructuredBuffer<float> tensor_channels : register(u3);
 
 cbuffer ConcatParams : register(b0) {
     int num_tensors;
@@ -276,7 +276,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     int spatial_size = height * width;
     int total_channels = 0;
     for (int i = 0; i < num_tensors; i++) {
-        total_channels += asint(tensor_channels.Load(i * 4));
+        total_channels += asint(tensor_channels[i]);
     }
     int total = batch_size * total_channels * spatial_size;
     if (idx >= total) return;
@@ -290,18 +290,18 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     int c_remaining = c_global;
     int src_offset = 0;
     for (int i = 0; i < num_tensors; i++) {
-        if (c_remaining < asint(tensor_channels.Load(i * 4))) {
-            src_offset = asint(tensor_offsets.Load(i * 4));
+        if (c_remaining < asint(tensor_channels[i])) {
+            src_offset = asint(tensor_offsets[i]);
             break;
         }
-        c_remaining -= asint(tensor_channels.Load(i * 4));
+        c_remaining -= asint(tensor_channels[i]);
     }
     
-    int src_idx = b_idx * asint(tensor_channels.Load(0 * 4)) * spatial_size +
+    int src_idx = b_idx * asint(tensor_channels[0]) * spatial_size +
                  c_remaining * spatial_size +
                  h_idx * width + w_idx;
     
-    data_out.Store(idx * 4, all_data.Load((src_offset + src_idx) * 4));
+    data_out[idx] = all_data[src_offset + src_idx];
 }
 )";
 
@@ -346,9 +346,9 @@ void main() {
 
 // ========== Split Channel (HLSL) ==========
 inline const char* split_channels_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_a : register(u1);
-RWByteAddressBuffer data_b : register(u2);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_a : register(u1);
+RWStructuredBuffer<float> data_b : register(u2);
 
 cbuffer SplitParams : register(b0) {
     int batch_size;
@@ -373,10 +373,10 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     int src_idx_a = b_idx * channels * spatial_size +
                    c_idx * spatial_size +
                    h_idx * width + w_idx;
-    data_a.Store(idx * 4, data_in.Load(src_idx_a * 4));
+    data_a[idx] = data_in[src_idx_a];
     
     int src_idx_b = src_idx_a + half_channels * spatial_size;
-    data_b.Store(idx * 4, data_in.Load(src_idx_b * 4));
+    data_b[idx] = data_in[src_idx_b];
 }
 )";
 

@@ -61,8 +61,8 @@ void main() {
 
 // ========== Bitonic Sort (HLSL) ==========
 inline const char* bitonic_compare_swap_hlsl = R"(
-RWByteAddressBuffer scores : register(u0);
-RWByteAddressBuffer indices : register(u1);
+RWStructuredBuffer<float> scores : register(u0);
+RWStructuredBuffer<float> indices : register(u1);
 
 cbuffer SortParams : register(b0) {
     int stage;
@@ -84,13 +84,12 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     uint right = left + pair_distance;
     
     uint num_elements;
-    uint stride;
-    indices.GetDimensions(num_elements, stride);
+    indices.GetDimensions(num_elements);
     
     if (right >= num_elements) return;
     
-    float left_score = asfloat(scores.Load(indices.Load(left * 4) * 4));
-    float right_score = asfloat(scores.Load(indices.Load(right * 4) * 4));
+    float left_score = scores[asint(indices[left])];
+    float right_score = scores[asint(indices[right])];
     
     bool should_swap;
     if (direction == 0) {
@@ -100,9 +99,9 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     }
     
     if (should_swap) {
-        int temp_idx = indices.Load(left * 4);
-        indices.Store(left * 4, indices.Load(right * 4));
-        indices.Store(right * 4, asuint(temp_idx));
+        int temp_idx = asint(indices[left]);
+        indices[left] = indices[right];
+        indices[right] = asfloat(temp_idx);
     }
 }
 )";
@@ -156,8 +155,8 @@ void main() {
 
 // ========== Simple Selection Sort (HLSL) ==========
 inline const char* selection_sort_shader_hlsl = R"(
-RWByteAddressBuffer scores : register(u0);
-RWByteAddressBuffer indices : register(u1);
+RWStructuredBuffer<float> scores : register(u0);
+RWStructuredBuffer<float> indices : register(u1);
 
 cbuffer SortParams : register(b0) {
     int num_elements;
@@ -176,7 +175,7 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID) {
     
     if (gid >= num_elements) return;
     
-    shared_scores[tid] = asfloat(scores.Load(gid * 4));
+    shared_scores[tid] = scores[gid];
     shared_indices[tid] = gid;
     GroupMemoryBarrierWithGroupSync();
     
@@ -195,8 +194,8 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID) {
     }
     GroupMemoryBarrierWithGroupSync();
     
-    scores.Store(gid * 4, asuint(shared_scores[tid]));
-    indices.Store(gid * 4, asuint(shared_indices[tid]));
+    scores[gid] = shared_scores[tid];
+    indices[gid] = asfloat(shared_indices[tid]);
 }
 )";
 

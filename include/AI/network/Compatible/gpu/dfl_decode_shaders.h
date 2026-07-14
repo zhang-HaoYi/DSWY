@@ -67,8 +67,8 @@ void main() {
 
 // ========== DFL Softmax (HLSL) ==========
 inline const char* dfl_softmax_shader_hlsl = R"(
-RWByteAddressBuffer data_in : register(u0);
-RWByteAddressBuffer data_out : register(u1);
+RWStructuredBuffer<float> data_in : register(u0);
+RWStructuredBuffer<float> data_out : register(u1);
 
 cbuffer DFLParams : register(b0) {
     int batch_size;
@@ -92,20 +92,20 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     float max_val = -1e30;
     for (int i = 0; i < reg_max; i++) {
         int in_idx = spatial_idx * (4 * reg_max) + box_idx * reg_max + i;
-        max_val = max(max_val, asfloat(data_in.Load(in_idx * 4)));
+        max_val = max(max_val, data_in[in_idx]);
     }
     
     float sum_exp = 0.0;
     for (int i = 0; i < reg_max; i++) {
         int in_idx = spatial_idx * (4 * reg_max) + box_idx * reg_max + i;
-        float exp_val = exp(asfloat(data_in.Load(in_idx * 4)) - max_val);
+        float exp_val = exp(data_in[in_idx] - max_val);
         sum_exp += exp_val;
     }
     
     for (int i = 0; i < reg_max; i++) {
         int in_idx = spatial_idx * (4 * reg_max) + box_idx * reg_max + i;
-        float exp_val = exp(asfloat(data_in.Load(in_idx * 4)) - max_val);
-        data_out.Store(in_idx * 4, asuint(exp_val / sum_exp));
+        float exp_val = exp(data_in[in_idx] - max_val);
+        data_out[in_idx] = exp_val / sum_exp;
     }
 }
 )";
@@ -148,8 +148,8 @@ void main() {
 
 // ========== DFL Decode (HLSL) ==========
 inline const char* dfl_decode_shader_hlsl = R"(
-RWByteAddressBuffer probs : register(u0);
-RWByteAddressBuffer decoded : register(u1);
+RWStructuredBuffer<float> probs : register(u0);
+RWStructuredBuffer<float> decoded : register(u1);
 
 cbuffer DFLParams : register(b0) {
     int num_boxes;
@@ -169,14 +169,14 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     float expected = 0.0;
     for (int i = 0; i < reg_max; i++) {
         int prob_idx = spatial_idx * (4 * reg_max) + box_idx * reg_max + i;
-        expected += asfloat(probs.Load(prob_idx * 4)) * float(i);
+        expected += probs[prob_idx] * float(i);
     }
     
     if (apply_exp == 1 && box_idx >= 2) {
         expected = exp(expected);
     }
     
-    decoded.Store(idx * 4, asuint(expected));
+    decoded[idx] = expected;
 }
 )";
 
@@ -247,8 +247,8 @@ void main() {
 // ========== DFL Complete Decode (HLSL) ==========
 // 完整DFL解码：Softmax + 期望值计算 + 坐标转换
 inline const char* dfl_complete_decode_shader_hlsl = R"(
-RWByteAddressBuffer fm : register(u0);
-RWByteAddressBuffer decoded : register(u1);
+RWStructuredBuffer<float> fm : register(u0);
+RWStructuredBuffer<float> decoded : register(u1);
 
 cbuffer DFLParams : register(b0) {
     int batch_size;
@@ -282,7 +282,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         int fm_idx = b_idx * channels * spatial_size +
                     (box_idx * reg_max + i) * spatial_size +
                     h_idx * width + w_idx;
-        max_val = max(max_val, asfloat(fm.Load(fm_idx * 4)));
+        max_val = max(max_val, fm[fm_idx]);
     }
     
     // Softmax + 期望值计算
@@ -292,7 +292,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         int fm_idx = b_idx * channels * spatial_size +
                     (box_idx * reg_max + i) * spatial_size +
                     h_idx * width + w_idx;
-        float exp_val = exp(asfloat(fm.Load(fm_idx * 4)) - max_val);
+        float exp_val = exp(fm[fm_idx] - max_val);
         sum_exp += exp_val;
         weighted_sum += exp_val * float(i);
     }
@@ -306,7 +306,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         value = (value + float(box_idx == 0 ? w_idx : h_idx)) * float(stride);
     }
     
-    decoded.Store(idx * 4, asuint(value));
+    decoded[idx] = value;
 }
 )";
 

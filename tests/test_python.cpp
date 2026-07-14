@@ -93,32 +93,32 @@ void test_venv() {
 void test_script_manager() {
     print(MES::_inf, "========== 脚本管理器测试 ==========");
     
-    try {
-        python::ScriptManager manager;
-        
-        // 初始化（扫描 scripts 目录）
-        print(MES::_inf, "--- 初始化脚本管理器 ---");
-        manager.initialize("scripts");
-        
-        // 获取所有脚本
-        const auto& scripts = manager.get_all_scripts();
-        print(MES::_inf, "找到 " + std::to_string(scripts.size()) + " 个脚本");
-        
-        for (const auto& [name, paths] : scripts) {
-            print(MES::_log, "脚本: " + name);
-            for (const auto& path : paths) {
-                print(MES::_log, "  路径: " + path.string());
-            }
+    python::ScriptManager manager;
+    
+    // 初始化（扫描 scripts 目录）
+    print(MES::_inf, "--- 初始化脚本管理器 ---");
+    auto init_result = manager.initialize("scripts");
+    if (!init_result.ok()) {
+        print(MES::_err, "初始化失败: " + init_result.error_string());
+        print(MES::_inf, "========== 脚本管理器测试完成 ==========");
+        return;
+    }
+    
+    // 获取所有脚本
+    const auto& scripts = manager.get_all_scripts();
+    print(MES::_inf, "找到 " + std::to_string(scripts.size()) + " 个脚本");
+    
+    for (const auto& [name, paths] : scripts) {
+        print(MES::_log, "脚本: " + name);
+        for (const auto& path : paths) {
+            print(MES::_log, "  路径: " + path.string());
         }
-        
-        // 查找特定脚本
-        // auto paths = manager.find_script("main");
-        // if (!paths.empty()) {
-        //     print(MES::_inf, "找到 main.py: " + paths[0].string());
-        // }
-        
-    } catch (const python::ScriptManagerException& e) {
-        print(MES::_err, "脚本管理器错误: " + std::string(e.what()));
+    }
+    
+    // 查找特定脚本
+    auto find_result = manager.find_script("main");
+    if (find_result.ok() && !find_result.value().empty()) {
+        print(MES::_inf, "找到 main.py: " + find_result.value()[0].string());
     }
     
     print(MES::_inf, "========== 脚本管理器测试完成 ==========");

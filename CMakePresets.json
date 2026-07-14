@@ -5,7 +5,9 @@
       "name": "vcpkg-base",
       "hidden": true,
       "cacheVariables": {
-        "MYLIB_VCPKG_ROOT": "E:/Environment/c++/vcpkg"
+        "MYLIB_VCPKG_ROOT": "E:/Environment/c++/vcpkg",
+        "CMAKE_TOOLCHAIN_FILE": "E:/Environment/c++/vcpkg/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_MANIFEST_MODE": "OFF"
       }
     },
     {

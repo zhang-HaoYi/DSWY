@@ -406,6 +406,14 @@ namespace directx12 {
             m_command_list->ResourceBarrier(1, &barrier);
         }
 
+        void uav_barrier(buffer& buf) override {
+            if (auto* dx12_buf = dynamic_cast<dx12_buffer*>(&buf)) {
+                uav_barrier(dx12_buf);
+            } else if (auto* staging = dynamic_cast<dx12_staging_buffer*>(&buf)) {
+                uav_barrier(staging->get_gpu_buffer());
+            }
+        }
+
         void copy_buffer_region(ID3D12Resource* dst, UINT64 dst_offset,
                                 ID3D12Resource* src, UINT64 src_offset, UINT64 size) {
             m_command_list->CopyBufferRegion(dst, dst_offset, src, src_offset, size);

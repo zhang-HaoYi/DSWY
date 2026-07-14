@@ -54,6 +54,7 @@ mylib_add_simple_test(test_file         file debug_test)
 mylib_add_simple_test(test_thread       thread)
 mylib_add_simple_test(test_config       config)
 mylib_add_simple_test(test_parser       parser debug_test)
+mylib_add_simple_test(test_argparse     argparse debug_test)
 
 # ------------------------------------------------------------------------------
 # 通信/网络模块测试

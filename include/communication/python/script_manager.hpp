@@ -13,56 +13,68 @@
  * 使用示例：
  * @code
  * #include <mylib/python/script_manager.hpp>
- * 
+ *
  * python::ScriptManager manager;
- * manager.initialize("scripts");
- * 
- * // 查找脚本
- * auto paths = manager.find_script("main");
- * for (const auto& path : paths) {
- *     print(MES::_inf, "找到脚本: " + path.string());
+ * auto init_result = manager.initialize("scripts");
+ * if (!init_result.ok()) {
+ *     // 处理错误：init_result.error_string()
  * }
- * 
+ *
+ * // 查找脚本
+ * auto find_result = manager.find_script("main");
+ * if (find_result.ok()) {
+ *     for (const auto& path : find_result.value()) {
+ *         // 处理脚本路径
+ *     }
+ * }
+ *
  * // 获取所有脚本
  * const auto& all_scripts = manager.get_all_scripts();
  * @endcode
  */
 
 #include "../../config.hpp"
+#include "../../mylib/result.hpp"
 #include <filesystem>
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include <stdexcept>
 #include <algorithm>
 #include <cctype>
 
 namespace python {
 
 /**
- * @brief 脚本管理器异常类
+ * @brief 脚本管理器错误码枚举
  * @details 用于报告脚本管理过程中的错误
  */
-class ScriptManagerException : public std::exception {
-public:
-    /**
-     * @brief 构造函数
-     * @param message 错误消息
-     */
-    explicit ScriptManagerException(const std::string& message)
-        : message_(message) {}
-
-    /**
-     * @brief 获取错误消息
-     * @return 错误消息字符串
-     */
-    const char* what() const noexcept override {
-        return message_.c_str();
-    }
-
-private:
-    std::string message_; ///< 错误消息
+enum class script_manager_error {
+    success = 0,              ///< 成功
+    directory_not_found,      ///< 目录不存在
+    create_directory_failed,  ///< 创建目录失败
+    not_a_directory,          ///< 路径不是目录
+    scan_failed,              ///< 扫描目录失败
+    invalid_script_name,      ///< 无效的脚本名称
+    internal_error            ///< 内部错误
 };
+
+/**
+ * @brief 获取错误消息
+ * @param e 错误码
+ * @return 错误消息字符串
+ */
+inline std::string error_message(script_manager_error e) {
+    switch (e) {
+        case script_manager_error::success: return "成功";
+        case script_manager_error::directory_not_found: return "目录不存在";
+        case script_manager_error::create_directory_failed: return "创建目录失败";
+        case script_manager_error::not_a_directory: return "路径不是目录";
+        case script_manager_error::scan_failed: return "扫描目录失败";
+        case script_manager_error::invalid_script_name: return "无效的脚本名称";
+        case script_manager_error::internal_error: return "内部错误";
+        default: return "未知错误";
+    }
+}
 
 /**
  * @brief Python 脚本管理器
@@ -84,57 +96,69 @@ public:
     /**
      * @brief 初始化脚本管理器
      * @param directory 脚本目录路径
-     * @throws ScriptManagerException 如果目录不存在或无法访问
+     * @return 成功或错误码
      * 
      * 扫描目录并建立脚本索引
      * 
      * @code
-     * manager.initialize("scripts");
+     * auto result = manager.initialize("scripts");
+     * if (!result.ok()) {
+     *     // 处理错误
+     * }
      * @endcode
      */
-    void initialize(const std::filesystem::path& directory) noexcept(false) {
-        try {
-            base_dir_ = directory;
-            script_map_.clear();
+    mylib::result<void, script_manager_error> initialize(const std::filesystem::path& directory) {
+        base_dir_ = directory;
+        script_map_.clear();
 
-            if (!std::filesystem::exists(directory)) {
-                if (!std::filesystem::create_directories(directory)) {
-                    throw ScriptManagerException("Failed to create directory: " + directory.string());
-                }
-            } else if (!std::filesystem::is_directory(directory)) {
-                throw ScriptManagerException("Path is not a directory: " + directory.string());
+        // 检查目录是否存在
+        if (!std::filesystem::exists(directory)) {
+            // 尝试创建目录
+            std::error_code ec;
+            if (!std::filesystem::create_directories(directory, ec)) {
+                return mylib::result<void, script_manager_error>::failure(
+                    script_manager_error::create_directory_failed,
+                    "创建目录失败: " + directory.string() + " (" + ec.message() + ")"
+                );
             }
-
-            scan_directory(directory);
-        } catch (const std::filesystem::filesystem_error& e) {
-            throw ScriptManagerException("Filesystem error: " + std::string(e.what()));
-        } catch (const ScriptManagerException&) {
-            throw;
-        } catch (const std::exception& e) {
-            throw ScriptManagerException("Unexpected error: " + std::string(e.what()));
+        } else if (!std::filesystem::is_directory(directory)) {
+            return mylib::result<void, script_manager_error>::failure(
+                script_manager_error::not_a_directory,
+                "路径不是目录: " + directory.string()
+            );
         }
+
+        // 扫描目录
+        auto scan_result = scan_directory(directory);
+        if (!scan_result.ok()) {
+            return scan_result;
+        }
+
+        return mylib::result<void, script_manager_error>::success();
     }
 
     /**
      * @brief 查找脚本
      * @param script_name 脚本名称（不含扩展名，忽略大小写）
-     * @return 匹配的脚本路径列表
+     * @return 匹配的脚本路径列表或错误码
      * 
      * @code
-     * auto paths = manager.find_script("main");
+     * auto result = manager.find_script("main");
+     * if (result.ok()) {
+     *     for (const auto& path : result.value()) {
+     *         // 处理脚本路径
+     *     }
+     * }
      * @endcode
      */
-    PathList find_script(const std::string& script_name) const noexcept(false) {
-        try {
-            std::string normalized_name = normalize_script_name(script_name);
-            auto it = script_map_.find(normalized_name);
-            if (it == script_map_.end()) {
-                return PathList();
-            }
-            return it->second;
-        } catch (const std::exception& e) {
-            throw ScriptManagerException("Error finding script: " + std::string(e.what()));
+    mylib::result<PathList, script_manager_error> find_script(const std::string& script_name) const {
+        std::string normalized_name = normalize_script_name(script_name);
+        auto it = script_map_.find(normalized_name);
+        if (it == script_map_.end()) {
+            // 未找到脚本时返回空列表
+            return mylib::result<PathList, script_manager_error>::success(PathList());
         }
+        return mylib::result<PathList, script_manager_error>::success(it->second);
     }
 
     /**
@@ -147,19 +171,30 @@ public:
 
 private:
     /// 递归扫描目录
-    void scan_directory(const std::filesystem::path& directory) noexcept(false) {
-        try {
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) {
-                if (entry.is_regular_file() && entry.path().extension() == ".py") {
-                    std::string filename = entry.path().filename().string();
-                    std::string normalized_name = normalize_script_name(filename);
-                    std::filesystem::path relative_path = std::filesystem::relative(entry.path(), base_dir_);
-                    script_map_[normalized_name].push_back(relative_path);
-                }
-            }
-        } catch (const std::filesystem::filesystem_error& e) {
-            throw ScriptManagerException("Error scanning directory: " + std::string(e.what()));
+    mylib::result<void, script_manager_error> scan_directory(const std::filesystem::path& directory) {
+        std::error_code ec;
+        auto it = std::filesystem::recursive_directory_iterator(directory, ec);
+        if (ec) {
+            return mylib::result<void, script_manager_error>::failure(
+                script_manager_error::scan_failed,
+                "扫描目录失败: " + directory.string() + " (" + ec.message() + ")"
+            );
         }
+
+        for (const auto& entry : it) {
+            if (entry.is_regular_file() && entry.path().extension() == ".py") {
+                std::string filename = entry.path().filename().string();
+                std::string normalized_name = normalize_script_name(filename);
+                std::filesystem::path relative_path = std::filesystem::relative(entry.path(), base_dir_, ec);
+                if (ec) {
+                    // 相对路径计算失败，使用绝对路径
+                    relative_path = entry.path();
+                }
+                script_map_[normalized_name].push_back(relative_path);
+            }
+        }
+
+        return mylib::result<void, script_manager_error>::success();
     }
 
     /// 规范化脚本名称（去除扩展名，转小写）
