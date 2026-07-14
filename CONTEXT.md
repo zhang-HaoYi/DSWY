@@ -46,6 +46,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | 测试报告生成器 | ✅ | 新增 test_report_generator，支持文本/HTML 格式报告输出；6/6 报告生成器测试通过 |
 | parser 文本解析模块 | ✅ | 统一解析层：HTML 宽容解析/DOM 树/序列化、JS 桥接（QuickJS 条件编译）、通用文本流、JSON 预留；31 项测试通过；开发手册 docs/development/parser/ |
 | Window UI HTML 布局保存/加载器 | ✅ | HTML 文本化布局桥接层、样式同步、容器子控件嵌套序列化、自绘制标题栏可视化测试；13/13 单元测试通过 |
+| argparse 模块完整迁移 | ✅ | 在 `parser::argparse` 下实现完整命令行解析器、支持位置参数/选项/类型转换/默认值/必选检查/布尔标志/帮助信息、30项测试通过、向后兼容、ai_cli验证通过 |
 
 ## 进行中
 

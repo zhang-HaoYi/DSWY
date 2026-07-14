@@ -1,5 +1,14 @@
 # Argparse 命令行参数解析模块
 
+> **已迁移至 `parser::argparse` 命名空间**  
+> 本模块已完整迁移至 `include/parser/argparse/argparse.hpp`。推荐新代码使用：
+> ```cpp
+> #include "parser/argparse/argparse.hpp"
+> parser::argparse::ArgumentParser parser("my_program");
+> ```
+>
+> 旧代码可继续使用 `#include "argparse/argparse.hpp"`（转发头文件）。
+
 ## 模块概述
 
 argparse 是一个轻量级的命令行参数解析库，提供类似 Python argparse 的 API 风格。支持位置参数、选项参数（长选项/短选项）、默认值设置、必选参数检查、布尔标志以及自动生成帮助信息等功能。
