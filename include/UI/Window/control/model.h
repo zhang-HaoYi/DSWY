@@ -213,6 +213,17 @@ public:
         return control_ ? control_->get_bounds() : rect{0, 0, 100, 30};
     }
 
+    // ===== 样式代理 =====
+    void set_background_color(const color& c) {
+        if (control_) control_->set_background_color(c);
+    }
+    color get_background_color() const {
+        return control_ ? control_->get_background_color() : color::white();
+    }
+    void set_text_color(const color& c) {
+        if (control_) control_->set_text_color(c);
+    }
+
     // ===== 名称 =====
     void set_name(const std::string& name) { 
         name_ = name;

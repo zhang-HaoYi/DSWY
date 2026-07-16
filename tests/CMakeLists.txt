@@ -465,6 +465,11 @@ if(MYLIB_PARSER_ENABLE_JS)
         SOURCES test_ui_html_js_animation.cpp
         DEPENDS parser ui_core debug_test
     )
+    if(TARGET mylib_ui_sdl2)
+        target_link_libraries(test_ui_html_js_animation PRIVATE
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+        )
+    endif()
     target_link_directories(test_ui_html_js_animation PRIVATE "E:/Environment/c++/vcpkg/installed/x64-windows/debug/lib")
     target_link_libraries(test_ui_html_js_animation PRIVATE qjs)
     add_test(NAME test_ui_html_js_animation COMMAND test_ui_html_js_animation)
