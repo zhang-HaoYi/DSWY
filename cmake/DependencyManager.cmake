@@ -304,6 +304,93 @@ function(mylib_find_common_deps)
 endfunction()
 
 # ==============================================================================
+# QuickJS-ng 依赖查找
+# ==============================================================================
+
+# mylib_find_quickjs_ng: 查找 QuickJS-ng JS 引擎
+# 查找优先级：
+#   1. vcpkg 全局安装包
+#   2. vcpkg 清单模式回退
+#   3. 系统路径
+#   4. 用户自定义变量 QUICKJS_NG_ROOT
+function(mylib_find_quickjs_ng)
+    if(DEFINED MYLIB_DEP_QUICKJS_NG_FOUND)
+        return()
+    endif()
+
+    set(_found FALSE)
+    set(_targets "")
+    set(_version "")
+
+    # 尝试查找 quickjs-ng 包
+    find_package(quickjs-ng CONFIG QUIET)
+    if(quickjs-ng_FOUND)
+        set(_found TRUE)
+        set(_version "${quickjs-ng_VERSION}")
+        if(TARGET quickjs-ng::quickjs-ng)
+            set(_targets "quickjs-ng::quickjs-ng")
+        endif()
+    endif()
+
+    # 回退查找 quickjs 包（兼容旧版）
+    if(NOT _found)
+        find_package(quickjs CONFIG QUIET)
+        if(quickjs_FOUND)
+            set(_found TRUE)
+            set(_version "${quickjs_VERSION}")
+            if(TARGET quickjs::quickjs)
+                set(_targets "quickjs::quickjs")
+            endif()
+        endif()
+    endif()
+
+    # 尝试用户自定义路径
+    if(NOT _found AND DEFINED QUICKJS_NG_ROOT)
+        find_path(QUICKJS_NG_INCLUDE_DIR
+            NAMES quickjs.h
+            PATHS "${QUICKJS_NG_ROOT}/include"
+            NO_DEFAULT_PATH
+        )
+        find_library(QUICKJS_NG_LIBRARY
+            NAMES quickjs-ng quickjs
+            PATHS "${QUICKJS_NG_ROOT}/lib"
+            NO_DEFAULT_PATH
+        )
+        if(QUICKJS_NG_INCLUDE_DIR AND QUICKJS_NG_LIBRARY)
+            set(_found TRUE)
+            set(_targets "${QUICKJS_NG_LIBRARY}")
+            # 创建导入目标
+            if(NOT TARGET quickjs-ng::quickjs-ng)
+                add_library(quickjs-ng::quickjs-ng UNKNOWN IMPORTED)
+                set_target_properties(quickjs-ng::quickjs-ng PROPERTIES
+                    IMPORTED_LOCATION "${QUICKJS_NG_LIBRARY}"
+                    INTERFACE_INCLUDE_DIRECTORIES "${QUICKJS_NG_INCLUDE_DIR}"
+                )
+                set(_targets "quickjs-ng::quickjs-ng")
+            endif()
+        endif()
+    endif()
+
+    # 设置结果
+    if(_found)
+        set(MYLIB_DEP_QUICKJS_NG_FOUND TRUE CACHE INTERNAL "")
+        set(MYLIB_DEP_QUICKJS_NG_VERSION "${_version}" CACHE INTERNAL "")
+        set(MYLIB_DEP_QUICKJS_NG_TARGETS "${_targets}" CACHE INTERNAL "")
+        math(EXPR MYLIB_FOUND_DEPS_COUNT "${MYLIB_FOUND_DEPS_COUNT} + 1")
+        set(MYLIB_FOUND_DEPS_COUNT "${MYLIB_FOUND_DEPS_COUNT}" CACHE INTERNAL "")
+        mylib_log_dependency_detail("QuickJS-ng" TRUE "${_version}" "")
+    else()
+        set(MYLIB_DEP_QUICKJS_NG_FOUND FALSE CACHE INTERNAL "")
+        set(MYLIB_DEP_QUICKJS_NG_VERSION "" CACHE INTERNAL "")
+        set(MYLIB_DEP_QUICKJS_NG_TARGETS "" CACHE INTERNAL "")
+        mylib_log_dependency_detail("QuickJS-ng" FALSE "" "")
+    endif()
+
+    # 添加到缓存
+    set(MYLIB_DEP_CACHE "${MYLIB_DEP_CACHE};quickjs-ng" CACHE INTERNAL "")
+endfunction()
+
+# ==============================================================================
 # 依赖状态检查函数
 # ==============================================================================
 

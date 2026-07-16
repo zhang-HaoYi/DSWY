@@ -1,12 +1,12 @@
 #pragma once
 
 /// @file json_value.h
-/// @brief 自研 JSON 值类型（预留，未来替换 nlohmann-json）
+/// @brief 自研 JSON 值类型与解析/序列化
 ///
-/// 目前仅定义基本类型枚举和值类框架，不实现完整功能。
-/// 后续可在此基础上实现完整的 JSON 解析器。
+/// 使用 std::variant 存储 JSON 六种基本类型，提供解析和序列化功能。
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <variant>
@@ -25,20 +25,25 @@ enum class value_type {
 };
 
 /// JSON 值（使用 std::variant 存储）
-/// 当前为占位实现，后续将完善解析和序列化功能
 class json_value {
 public:
     using array_type = std::vector<json_value>;
     using object_type = std::unordered_map<std::string, json_value>;
 
     json_value() : data_(nullptr) {}
-    explicit json_value(bool val) : data_(val) {}
-    explicit json_value(double val) : data_(val) {}
-    explicit json_value(int val) : data_(static_cast<double>(val)) {}
-    explicit json_value(const std::string& val) : data_(val) {}
-    explicit json_value(const char* val) : data_(std::string(val)) {}
-    explicit json_value(array_type val) : data_(std::move(val)) {}
-    explicit json_value(object_type val) : data_(std::move(val)) {}
+    json_value(bool val) : data_(val) {}
+    json_value(double val) : data_(val) {}
+    json_value(int val) : data_(static_cast<double>(val)) {}
+    json_value(const std::string& val) : data_(val) {}
+    json_value(const char* val) : data_(std::string(val)) {}
+    json_value(array_type val) : data_(std::move(val)) {}
+    json_value(object_type val) : data_(std::move(val)) {}
+
+    /// 从 JSON 字符串解析，失败返回 nullptr
+    static json_value parse(std::string_view json);
+
+    /// 序列化为 JSON 字符串
+    std::string serialize() const;
 
     /// 获取值类型
     value_type type() const;
@@ -51,7 +56,7 @@ public:
     bool is_array() const { return type() == value_type::array; }
     bool is_object() const { return type() == value_type::object; }
 
-    /// 值获取（失败返回 nullopt）
+    /// 值获取（类型不匹配抛出 std::runtime_error）
     bool as_bool() const;
     double as_number() const;
     int as_int() const;
@@ -59,18 +64,44 @@ public:
     const array_type& as_array() const;
     const object_type& as_object() const;
 
-    /// 对象键访问
+    /// 对象键访问（const 版本：键不存在返回静态 null）
     const json_value& operator[](const std::string& key) const;
+    /// 对象键访问（非 const 版本：键不存在自动插入 null）
     json_value& operator[](const std::string& key);
 
-    /// 数组下标访问
+    /// 数组下标访问（const 版本：越界抛出 std::out_of_range）
     const json_value& operator[](std::size_t index) const;
+    /// 数组下标访问（非 const 版本：越界自动扩展）
     json_value& operator[](std::size_t index);
 
-    /// 数组大小
+    /// 数组/对象大小；null 返回 0；其他类型返回 1
     std::size_t size() const;
 
+    /// 相等比较
+    bool operator==(const json_value& other) const;
+    bool operator!=(const json_value& other) const { return !(*this == other); }
+
 private:
+    /// 内部解析器状态
+    struct parser_state {
+        std::string_view input;
+        std::size_t pos = 0;
+
+        void skip_whitespace();
+        char peek() const;
+        char advance();
+        bool match(char c);
+        bool match_string(std::string_view s);
+        json_value parse_value();
+        json_value parse_null();
+        json_value parse_bool();
+        json_value parse_number();
+        json_value parse_string_value();
+        json_value parse_array();
+        json_value parse_object();
+        std::string parse_string_raw();
+    };
+
     using storage_type = std::variant<
         std::nullptr_t,
         bool,

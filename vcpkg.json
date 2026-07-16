@@ -46,6 +46,11 @@
     {
       "name": "directx-headers",
       "platform": "windows"
+    },
+    {
+      "name": "quickjs-ng",
+      "default-features": false,
+      "features": ["libc"]
     }
   ]
 }

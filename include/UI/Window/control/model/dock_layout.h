@@ -7,6 +7,7 @@
 // 多布局方案支持
 
 #include "dock_system.h"
+#include <parser/json/json_value.h>
 #include <string>
 #include <vector>
 #include <functional>
@@ -31,36 +32,35 @@ struct dock_panel_layout_data {
     int order = 0;                  // 在区域中的排序
 
     std::string to_json() const {
-        std::ostringstream oss;
-        oss << "{"
-            << "\"id\":\"" << escape_json(id) << "\","
-            << "\"title\":\"" << escape_json(title) << "\","
-            << "\"region\":" << static_cast<int>(region) << ","
-            << "\"x\":" << panel_rect.x << ","
-            << "\"y\":" << panel_rect.y << ","
-            << "\"w\":" << panel_rect.width << ","
-            << "\"h\":" << panel_rect.height << ","
-            << "\"visible\":" << (visible ? "true" : "false") << ","
-            << "\"floating\":" << (floating ? "true" : "false") << ","
-            << "\"collapsed\":" << (collapsed ? "true" : "false") << ","
-            << "\"order\":" << order
-            << "}";
-        return oss.str();
+        parser::json::json_value obj;
+        obj["id"] = id;
+        obj["title"] = title;
+        obj["region"] = static_cast<int>(region);
+        obj["x"] = panel_rect.x;
+        obj["y"] = panel_rect.y;
+        obj["w"] = panel_rect.width;
+        obj["h"] = panel_rect.height;
+        obj["visible"] = visible;
+        obj["floating"] = floating;
+        obj["collapsed"] = collapsed;
+        obj["order"] = order;
+        return obj.serialize();
     }
 
     static dock_panel_layout_data from_json(const std::string& json) {
+        auto parsed = parser::json::json_value::parse(json);
         dock_panel_layout_data data;
-        data.id = extract_json_string(json, "id");
-        data.title = extract_json_string(json, "title");
-        data.region = static_cast<dock_region>(extract_json_int(json, "region"));
-        data.panel_rect.x = extract_json_int(json, "x");
-        data.panel_rect.y = extract_json_int(json, "y");
-        data.panel_rect.width = extract_json_int(json, "w");
-        data.panel_rect.height = extract_json_int(json, "h");
-        data.visible = extract_json_bool(json, "visible");
-        data.floating = extract_json_bool(json, "floating");
-        data.collapsed = extract_json_bool(json, "collapsed");
-        data.order = extract_json_int(json, "order");
+        data.id = parsed["id"].as_string();
+        data.title = parsed["title"].as_string();
+        data.region = static_cast<dock_region>(parsed["region"].as_int());
+        data.panel_rect.x = parsed["x"].as_int();
+        data.panel_rect.y = parsed["y"].as_int();
+        data.panel_rect.width = parsed["w"].as_int();
+        data.panel_rect.height = parsed["h"].as_int();
+        data.visible = parsed["visible"].as_bool();
+        data.floating = parsed["floating"].as_bool();
+        data.collapsed = parsed["collapsed"].as_bool();
+        data.order = parsed["order"].as_int();
         return data;
     }
 
@@ -145,27 +145,29 @@ struct dock_region_layout_data {
     std::vector<dock_panel_layout_data> panels;  // 区域中的面板
 
     std::string to_json() const {
-        std::ostringstream oss;
-        oss << "{"
-            << "\"region\":" << static_cast<int>(region) << ","
-            << "\"size\":" << size << ","
-            << "\"visible\":" << (visible ? "true" : "false") << ","
-            << "\"panels\":[";
-        for (size_t i = 0; i < panels.size(); ++i) {
-            if (i > 0) oss << ",";
-            oss << panels[i].to_json();
+        parser::json::json_value obj;
+        obj["region"] = static_cast<int>(region);
+        obj["size"] = size;
+        obj["visible"] = visible;
+        parser::json::json_value::array_type panels_arr;
+        for (const auto& panel : panels) {
+            panels_arr.push_back(parser::json::json_value::parse(panel.to_json()));
         }
-        oss << "]}";
-        return oss.str();
+        obj["panels"] = panels_arr;
+        return obj.serialize();
     }
 
     static dock_region_layout_data from_json(const std::string& json) {
+        auto parsed = parser::json::json_value::parse(json);
         dock_region_layout_data data;
-        data.region = static_cast<dock_region>(dock_panel_layout_data::extract_json_int(json, "region"));
-        data.size = dock_panel_layout_data::extract_json_int(json, "size");
-        data.visible = dock_panel_layout_data::extract_json_bool(json, "visible");
+        data.region = static_cast<dock_region>(parsed["region"].as_int());
+        data.size = parsed["size"].as_int();
+        data.visible = parsed["visible"].as_bool();
         // 解析面板数组
-        data.panels = parse_panels_array(json);
+        const auto& panels_arr = parsed["panels"].as_array();
+        for (const auto& panel_val : panels_arr) {
+            data.panels.push_back(dock_panel_layout_data::from_json(panel_val.serialize()));
+        }
         return data;
     }
 
@@ -225,34 +227,45 @@ struct dock_layout_scheme {
     int active_panel_count = 0;         // 活跃面板数
 
     std::string to_json() const {
-        std::ostringstream oss;
-        oss << "{"
-            << "\"name\":\"" << escape_json(name) << "\","
-            << "\"description\":\"" << escape_json(description) << "\","
-            << "\"splitter_width\":" << splitter_width << ","
-            << "\"regions\":[";
-        for (size_t i = 0; i < regions.size(); ++i) {
-            if (i > 0) oss << ",";
-            oss << regions[i].to_json();
+        parser::json::json_value obj;
+        obj["name"] = name;
+        obj["description"] = description;
+        obj["splitter_width"] = splitter_width;
+        
+        parser::json::json_value::array_type regions_arr;
+        for (const auto& region : regions) {
+            regions_arr.push_back(parser::json::json_value::parse(region.to_json()));
         }
-        oss << "],\"floating_panels\":[";
-        for (size_t i = 0; i < floating_panels.size(); ++i) {
-            if (i > 0) oss << ",";
-            oss << floating_panels[i].to_json();
+        obj["regions"] = regions_arr;
+        
+        parser::json::json_value::array_type floating_arr;
+        for (const auto& panel : floating_panels) {
+            floating_arr.push_back(parser::json::json_value::parse(panel.to_json()));
         }
-        oss << "]}";
-        return oss.str();
+        obj["floating_panels"] = floating_arr;
+        
+        return obj.serialize();
     }
 
     static dock_layout_scheme from_json(const std::string& json) {
+        auto parsed = parser::json::json_value::parse(json);
         dock_layout_scheme scheme;
-        scheme.name = dock_panel_layout_data::extract_json_string(json, "name");
-        scheme.description = dock_panel_layout_data::extract_json_string(json, "description");
-        scheme.splitter_width = dock_panel_layout_data::extract_json_int(json, "splitter_width");
+        scheme.name = parsed["name"].as_string();
+        scheme.description = parsed["description"].as_string();
+        scheme.splitter_width = parsed["splitter_width"].as_int();
+        
         // 解析区域数组
-        scheme.regions = parse_regions_array(json);
+        const auto& regions_arr = parsed["regions"].as_array();
+        for (const auto& region_val : regions_arr) {
+            scheme.regions.push_back(dock_region_layout_data::from_json(region_val.serialize()));
+        }
+        
         // 解析浮动面板数组
-        scheme.floating_panels = parse_panels_array(json, "floating_panels");
+        const auto& floating_arr = parsed["floating_panels"].as_array();
+        for (const auto& panel_val : floating_arr) {
+            scheme.floating_panels.push_back(dock_panel_layout_data::from_json(panel_val.serialize()));
+        }
+        
         return scheme;
     }
 
@@ -264,91 +277,6 @@ struct dock_layout_scheme {
 private:
     static std::string escape_json(const std::string& s) {
         return dock_panel_layout_data::escape_json(s);
-    }
-
-    static std::vector<dock_region_layout_data> parse_regions_array(const std::string& json) {
-        std::vector<dock_region_layout_data> regions;
-        auto pos = json.find("\"regions\":[");
-        if (pos == std::string::npos) return regions;
-        pos += 11; // skip "regions":[
-
-        int brace_depth = 0;
-        std::string current;
-        bool in_string = false;
-        for (; pos < json.size(); ++pos) {
-            char c = json[pos];
-            if (in_string) {
-                current += c;
-                if (c == '\\' && pos + 1 < json.size()) {
-                    current += json[++pos];
-                } else if (c == '"') {
-                    in_string = false;
-                }
-            } else {
-                if (c == '"') {
-                    in_string = true;
-                    current += c;
-                } else if (c == '{') {
-                    if (brace_depth > 0) current += c;
-                    brace_depth++;
-                } else if (c == '}') {
-                    brace_depth--;
-                    if (brace_depth > 0) current += c;
-                    else if (brace_depth == 0 && !current.empty()) {
-                        regions.push_back(dock_region_layout_data::from_json("{" + current + "}"));
-                        current.clear();
-                    }
-                } else if (brace_depth > 0) {
-                    current += c;
-                } else if (c == ']') {
-                    break;
-                }
-            }
-        }
-        return regions;
-    }
-
-    static std::vector<dock_panel_layout_data> parse_panels_array(const std::string& json, const std::string& key) {
-        std::vector<dock_panel_layout_data> panels;
-        std::string search = "\"" + key + "\":[";
-        auto pos = json.find(search);
-        if (pos == std::string::npos) return panels;
-        pos += search.size();
-
-        int brace_depth = 0;
-        std::string current;
-        bool in_string = false;
-        for (; pos < json.size(); ++pos) {
-            char c = json[pos];
-            if (in_string) {
-                current += c;
-                if (c == '\\' && pos + 1 < json.size()) {
-                    current += json[++pos];
-                } else if (c == '"') {
-                    in_string = false;
-                }
-            } else {
-                if (c == '"') {
-                    in_string = true;
-                    current += c;
-                } else if (c == '{') {
-                    if (brace_depth > 0) current += c;
-                    brace_depth++;
-                } else if (c == '}') {
-                    brace_depth--;
-                    if (brace_depth > 0) current += c;
-                    else if (brace_depth == 0 && !current.empty()) {
-                        panels.push_back(dock_panel_layout_data::from_json("{" + current + "}"));
-                        current.clear();
-                    }
-                } else if (brace_depth > 0) {
-                    current += c;
-                } else if (c == ']') {
-                    break;
-                }
-            }
-        }
-        return panels;
     }
 };
 

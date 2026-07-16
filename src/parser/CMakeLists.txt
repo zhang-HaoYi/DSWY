@@ -27,13 +27,15 @@ set(MYLIB_PARSER_HEADERS
 
 # ── JS 引擎条件编译 ──
 if(MYLIB_PARSER_ENABLE_JS)
-    find_package(quickjs CONFIG QUIET)
-    if(quickjs_FOUND)
-        set(_MYLIB_PARSER_JS_DEPS quickjs::quickjs)
+    # 查找 QuickJS-ng 依赖
+    mylib_find_quickjs_ng()
+
+    if(MYLIB_DEP_QUICKJS_NG_FOUND)
+        set(_MYLIB_PARSER_JS_DEPS ${MYLIB_DEP_QUICKJS_NG_TARGETS})
         set(_MYLIB_PARSER_JS_DEFS MYLIB_HAS_JS_ENGINE=1)
-        mylib_log_config("parser JS引擎" "已启用 (QuickJS)")
+        mylib_log_config("parser JS引擎" "已启用 (${MYLIB_JS_ENGINE})")
     else()
-        message(WARNING "[parser] MYLIB_PARSER_ENABLE_JS=ON 但未找到 quickjs，JS 引擎禁用")
+        message(WARNING "[parser] MYLIB_PARSER_ENABLE_JS=ON 但未找到 quickjs-ng，JS 引擎禁用")
         set(_MYLIB_PARSER_JS_DEPS "")
         set(_MYLIB_PARSER_JS_DEFS "")
     endif()

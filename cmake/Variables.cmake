@@ -32,6 +32,13 @@ option(MYLIB_ENABLE_GPU "启用GPU支持" ON)
 option(MYLIB_ENABLE_PYTHON "启用Python绑定" ON)
 option(MYLIB_PARSER_ENABLE_JS "启用HTML解析器JS引擎集成" OFF)
 
+# JS 引擎选择（仅在 MYLIB_PARSER_ENABLE_JS=ON 时生效）
+# 默认使用 quickjs-ng，支持 quickjs / quickjs-ng 两种后端
+if(MYLIB_PARSER_ENABLE_JS)
+    set(MYLIB_JS_ENGINE "quickjs-ng" CACHE STRING "JS引擎后端 (quickjs / quickjs-ng)")
+    set_property(CACHE MYLIB_JS_ENGINE PROPERTY STRINGS "quickjs" "quickjs-ng")
+endif()
+
 # ==============================================================================
 # vcpkg 配置
 # 优先级：用户传入 CMAKE_TOOLCHAIN_FILE > MYLIB_VCPKG_ROOT > 跳过vcpkg
