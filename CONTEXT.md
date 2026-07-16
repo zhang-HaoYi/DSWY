@@ -64,6 +64,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 ### 已知问题
 - **DX12 compute shader 输出全零**：DX12 后端（NVIDIA RTX 5060 Laptop GPU）能正常编译/调度 compute shader，upload/download 流程无 error，但 GPU 计算结果全部为零。D3D12 调试层无 validation error。经过系统诊断（commit 963880f），确认：①所有 UAV 描述符创建成功；②根签名反射与 push_constants 数量匹配；③即使 shader 直接写常量值 42.0f，输出仍然全零。问题已缩小到命令列表提交/GPU fence 同步的执行层，建议使用 PIX 或 NSight 进一步诊断。
 - **quickjs-ng 静态库链接**：vcpkg 安装的 quickjs-ng 包名是 `qjs`（非 `quickjs-ng`），Debug 库路径为 `debug/lib/qjs.lib`。CMake 需显式 `target_link_libraries` + `target_link_directories`，且必须用 PUBLIC 链接以传递给所有 parser 消费者。`JS_NewClassID` 参数顺序为 `(JSRuntime*, JSClassID*)`。`JS_NewCFunction` 回调中 `this_val` 是全局对象，需用 `JSClassDef.call` handler 实现回调绑定。
+- **JS 动画桥接待完善**：on_click 绑定未生效（bridge 能通过 find_control 找到子控件，但点击回调未触发）；QuickJS-ng 无内置 setTimeout/setInterval；container 坐标转换导致子控件 hit_test 偏移（偏下一个控件高度）；set_style 动画效果未完全验证。
 
 ### 长期
 - popup 多实例支持 / split_panel 完善

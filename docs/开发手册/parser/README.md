@@ -164,3 +164,89 @@ auto val = ctx->get_global_string("x");
 
 - [新增解析器类型](adding-parser.md) — 如何添加新的解析器
 - [最佳实践](best-practices.md) — 使用规范与常见场景
+
+---
+
+## JSON 子模块
+
+### 功能特性
+
+`parser::json` 提供完整的 JSON 解析与序列化功能，替代 nlohmann-json：
+
+- **json_value**：完整的 JSON 值类型，支持 null/boolean/number/string/array/object
+- **json_parser**：递归下降解析器，支持 UTF-8、转义字符、宽容模式
+- **序列化**：`json_value::serialize()` 输出标准 JSON 字符串
+- **便捷访问**：`operator[]`、`get<T>()`、`is_*()` 等接口
+
+### 使用示例
+
+```cpp
+#include <parser/json/json_value.h>
+
+// 解析 JSON
+auto value = parser::json::json_value::parse(R"({"name": "test", "count": 42})");
+
+// 访问数据
+std::string name = value["name"].as_string();
+int count = value["count"].as_int();
+
+// 序列化
+std::string json = value.serialize();
+
+// 创建 JSON 对象
+parser::json::json_value obj;
+obj["key"] = parser::json::json_value("value");
+```
+
+---
+
+## JS 引擎集成（QuickJS-ng）
+
+### 启用条件
+
+通过 CMake 选项启用：
+
+```bash
+cmake -DMYLIB_PARSER_ENABLE_JS=ON ..
+```
+
+### 架构
+
+```
+js_bridge.h (纯虚接口)
+    └── quickjs_ng_context (QuickJS-ng 实现)
+            ├── evaluate_script()   执行 JS 脚本
+            ├── bind_function()     绑定 C++ 函数到 JS
+            ├── get_global_string() 获取全局变量
+            └── execute_pending_jobs() 执行微任务
+```
+
+### 使用示例
+
+```cpp
+#include <parser/html/js_bridge.h>
+
+// 创建 JS 上下文
+auto ctx = parser::html::create_js_context();
+
+// 执行脚本
+ctx->evaluate_script("var x = 42;");
+
+// 绑定 C++ 函数
+ctx->bind_function("log", []() {
+    std::cout << "Hello from C++!" << std::endl;
+});
+
+// 获取全局变量
+auto val = ctx->get_global_string("x");
+
+// 执行微任务（每帧调用）
+ctx->execute_pending_jobs();
+```
+
+### 注意事项
+
+- QuickJS-ng 包名在 vcpkg 中为 `qjs`（非 `quickjs-ng`）
+- Debug 库路径：`debug/lib/qjs.lib`
+- CMake 需显式链接：`target_link_libraries(... qjs)`
+- `JS_NewClassID` 参数顺序：`(JSRuntime*, JSClassID*)`

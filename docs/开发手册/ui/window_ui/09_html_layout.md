@@ -152,7 +152,82 @@ auto win_id = wm.create_window(cfg);
 
 ---
 
-## 9. 生命周期与所有权
+## 9. JS 动画桥接器
+
+### 概述
+
+`js_animation_bridge` 将 JavaScript 动画指令转换为 Window UI 补间动画，实现 JS 脚本驱动 UI 动画。
+
+### 核心组件
+
+| 文件 | 说明 |
+|------|------|
+| `include/UI/Window/html/js_animation_bridge.h` | JS 动画桥接器接口 |
+| `src/ui_core/js_animation_bridge.cpp` | 桥接器实现 |
+
+### JS API
+
+```javascript
+// 设置控件样式
+set_style(selector, property, value)
+// selector: CSS选择器（如 "#btn1", ".panel"）
+// property: "background_color", "text_color", "x", "y"
+// value: 颜色值（"#FF0000"）或坐标值
+
+// 创建补间动画
+animate(selector, target_x, target_y, duration_ms)
+// duration_ms: 动画持续时间（毫秒）
+
+// 绑定按钮点击到JS函数
+on_click(selector, js_func_name)
+```
+
+### C++ 使用示例
+
+```cpp
+#include <UI/Window/html/js_animation_bridge.h>
+#include <parser/html/js_bridge.h>
+
+// 创建JS上下文和动画桥接器
+auto js_ctx = parser::html::create_js_context();
+ui::html::js_animation_bridge bridge(scene, *js_ctx);
+bridge.register_animation_api();
+
+// 注册JS函数
+js_ctx->evaluate_script(R"(
+    function change_color() {
+        __set_style_selector = '#btn1';
+        __set_style_property = 'background_color';
+        __set_style_value = '#FF0000';
+        set_style();
+    }
+)");
+
+// 绑定按钮点击
+js_ctx->evaluate_script(R"(
+    __on_click_selector = '#btn1';
+    __on_click_func = 'change_color';
+    on_click();
+)");
+
+// 在渲染循环中推进动画
+while (running) {
+    wm.process_events();
+    wm.update(dt);
+    js_ctx->evaluate_script("update_animations()");
+    wm.render_all();
+}
+```
+
+### 已知限制
+
+- QuickJS-ng 无内置 `setTimeout`/`setInterval`，需自行实现
+- `on_click` 绑定可能与 JSClassDef 注册有关，待排查
+- 补间动画使用 ease_out 缓动曲线
+
+---
+
+## 10. 生命周期与所有权
 
 - 加载后，**场景只持有顶层控件**的 `model`。
 - 容器/面板的子控件 `model` 通过 `adopt_child_model()` 转移给父容器持有。
