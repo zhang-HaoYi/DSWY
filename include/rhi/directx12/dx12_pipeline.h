@@ -322,11 +322,27 @@ namespace directx12 {
 
             auto* dx12_layout = dynamic_cast<dx12_pipeline_layout*>(layout);
 
-            if (m_shader && m_shader->has_compute_shader()) {
-                pso_desc.CS = m_shader->get_compute_bytecode();
+            print(MES::_log, "<DX12_Compute_Pipeline> [DEBUG] 检查着色器: m_shader=" + 
+                  std::to_string(reinterpret_cast<uintptr_t>(m_shader)));
+            
+            if (m_shader) {
+                bool has_cs = m_shader->has_compute_shader();
+                print(MES::_log, "<DX12_Compute_Pipeline> [DEBUG] has_compute_shader=" + 
+                      std::to_string(has_cs));
+                
+                if (has_cs) {
+                    pso_desc.CS = m_shader->get_compute_bytecode();
+                    print(MES::_log, "<DX12_Compute_Pipeline> [DEBUG] 计算着色器字节码设置成功");
 
-                create_compute_root_signature(dx12_layout);
-                pso_desc.pRootSignature = dx12_layout->get_root_signature();
+                    print(MES::_log, "<DX12_Compute_Pipeline> [DEBUG] 开始创建根签名");
+                    create_compute_root_signature(dx12_layout);
+                    pso_desc.pRootSignature = dx12_layout->get_root_signature();
+                    print(MES::_log, "<DX12_Compute_Pipeline> [DEBUG] 根签名设置成功");
+                } else {
+                    print(MES::_war, "<DX12_Compute_Pipeline> [DEBUG] 着色器没有计算着色器阶段!");
+                }
+            } else {
+                print(MES::_err, "<DX12_Compute_Pipeline> [DEBUG] m_shader 为空!");
             }
 
             HRESULT hr = m_device->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&m_pipeline_state));
@@ -334,17 +350,40 @@ namespace directx12 {
         }
 
         void create_compute_root_signature(dx12_pipeline_layout* layout) {
-            if (!m_shader || !m_shader->has_compute_shader()) return;
+            print(MES::_log, "<DX12_RS> [DEBUG] 进入 create_compute_root_signature");
+            print(MES::_log, "<DX12_RS> [DEBUG] m_shader=" + 
+                  std::to_string(reinterpret_cast<uintptr_t>(m_shader)));
+            
+            if (!m_shader) {
+                print(MES::_err, "<DX12_RS> [DEBUG] m_shader 为空，返回");
+                return;
+            }
+            
+            bool has_cs = m_shader->has_compute_shader();
+            print(MES::_log, "<DX12_RS> [DEBUG] has_compute_shader=" + std::to_string(has_cs));
+            
+            if (!has_cs) {
+                print(MES::_war, "<DX12_RS> [DEBUG] 没有计算着色器，返回");
+                return;
+            }
 
+            print(MES::_log, "<DX12_RS> [DEBUG] 获取计算着色器字节码");
             auto bytecode = m_shader->get_compute_bytecode();
+            print(MES::_log, "<DX12_RS> [DEBUG] 字节码大小=" + std::to_string(bytecode.BytecodeLength));
 
             ComPtr<ID3D11ShaderReflection> reflector;
+            print(MES::_log, "<DX12_RS> [DEBUG] 调用 D3DReflect");
             HRESULT hr = D3DReflect(bytecode.pShaderBytecode, bytecode.BytecodeLength,
                                     IID_PPV_ARGS(&reflector));
+            print(MES::_log, "<DX12_RS> [DEBUG] D3DReflect 返回 hr=0x" + 
+                  std::to_string(static_cast<unsigned long>(hr)));
             dx12_utils::check_hresult(hr, "反射计算着色器");
 
+            print(MES::_log, "<DX12_RS> [DEBUG] 调用 GetDesc");
             D3D11_SHADER_DESC shader_desc;
             reflector->GetDesc(&shader_desc);
+            print(MES::_log, "<DX12_RS> [DEBUG] BoundResources=" + 
+                  std::to_string(shader_desc.BoundResources));
 
             bool has_cbv = false;
             uint32_t cbv_register = 0;
@@ -352,9 +391,18 @@ namespace directx12 {
             uint32_t max_uav_binding = 0;
             uint32_t total_uav_count = 0;
 
+            print(MES::_log, "<DX12_RS> [DEBUG] 开始反射循环, BoundResources=" + 
+                  std::to_string(shader_desc.BoundResources));
+            
             for (UINT i = 0; i < shader_desc.BoundResources; i++) {
+                print(MES::_log, "<DX12_RS> [DEBUG] 处理资源 " + std::to_string(i));
                 D3D11_SHADER_INPUT_BIND_DESC bind_desc;
                 reflector->GetResourceBindingDesc(i, &bind_desc);
+                
+                print(MES::_log, "<DX12_RS> [DEBUG]   Name=" + std::string(bind_desc.Name) +
+                      " Type=" + std::to_string(bind_desc.Type) +
+                      " BindPoint=" + std::to_string(bind_desc.BindPoint) +
+                      " BindCount=" + std::to_string(bind_desc.BindCount));
 
                 switch (bind_desc.Type) {
                     case D3D_SIT_CBUFFER: {
@@ -392,8 +440,14 @@ namespace directx12 {
                 }
             }
 
+            print(MES::_log, "<DX12_RS> [DEBUG] 反射完成: max_uav_binding=" + 
+                  std::to_string(max_uav_binding) + " has_cbv=" + std::to_string(has_cbv) +
+                  " cbv_size=" + std::to_string(cbv_size));
+
             std::vector<D3D12_DESCRIPTOR_RANGE> ranges;
             if (max_uav_binding > 0) {
+                print(MES::_log, "<DX12_RS> [DEBUG] 创建UAV描述符范围, NumDescriptors=" + 
+                      std::to_string(max_uav_binding));
                 D3D12_DESCRIPTOR_RANGE range = {};
                 range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 range.NumDescriptors = max_uav_binding;
@@ -401,10 +455,13 @@ namespace directx12 {
                 range.RegisterSpace = 0;
                 range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
                 ranges.push_back(range);
+            } else {
+                print(MES::_war, "<DX12_RS> [DEBUG] max_uav_binding=0, 不创建UAV描述符范围");
             }
 
             std::vector<D3D12_ROOT_PARAMETER> root_params;
             if (!ranges.empty()) {
+                print(MES::_log, "<DX12_RS> [DEBUG] 添加UAV描述符表到根参数");
                 D3D12_ROOT_PARAMETER param = {};
                 param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
                 param.DescriptorTable.NumDescriptorRanges = static_cast<UINT>(ranges.size());
@@ -414,6 +471,8 @@ namespace directx12 {
             }
 
             if (has_cbv && cbv_size > 0) {
+                print(MES::_log, "<DX12_RS> [DEBUG] 添加根常量到根参数, register=b" + 
+                      std::to_string(cbv_register) + " Num32BitValues=" + std::to_string(cbv_size / 4));
                 D3D12_ROOT_PARAMETER param = {};
                 param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
                 param.Constants.ShaderRegister = cbv_register;
@@ -425,6 +484,7 @@ namespace directx12 {
                       std::to_string(cbv_register) + " vals=" + std::to_string(cbv_size / 4));
             }
 
+            print(MES::_log, "<DX12_RS> [DEBUG] 最终根参数数量=" + std::to_string(root_params.size()));
             print(MES::_inf, "<DX12_RS> 最终根签名: params=" +
                   std::to_string(root_params.size()) +
                   " UAV_table(u0-u" + std::to_string(max_uav_binding > 0 ? max_uav_binding - 1 : 0) +

@@ -257,24 +257,34 @@ D3D12 调试层无任何 validation error。
 - 已验证：即使 padding 字段值为 0（未传入），shader 使用的字段值均正确
 - 常量写测试（42.0f）也排除了 push_constants 的影响
 
-### 当前结论
+### 最终根因（2026-07-15 已修复 ✅）
 
-**问题不在 API 层，在 GPU 命令执行层**。所有证据指向：
+**问题不在 API 层或 GPU 执行层，而是 readback 数据流错误：**
 
-1. **命令列表提交后未实际执行**：`Dispatch` 被记录到 command list，`ExecuteCommandLists` 提交到队列，`wait_for_gpu` 返回 success（fence 信号到达），但 GPU 实际未执行 compute shader，或执行结果被丢弃
-2. **fence 信号不反映计算完成**：fence 信号可能只表示命令到达了 GPU，而非计算完成。需 PIX 捕获 GPU 命令列表确认 Dispatch 是否出现在 GPU 追踪中
-3. **NVIDIA 驱动特定行为**：RTX 5060 驱动 596.49 可能与 `D3D12_RESOURCE_STATE_UNORDERED_ACCESS` + `CopyBufferRegion` 的混合使用存在兼容性问题
+1. **根本原因：`download_buffer_from_gpu` 从 upload buffer 而非 readback buffer 读取**
+   - `bidirectional` 类型 staging buffer 的 `map()` 方法映射 upload buffer（`D3D12_HEAP_TYPE_UPLOAD`），而非 readback buffer（`D3D12_HEAP_TYPE_READBACK`）
+   - `download_from_gpu()` 正确执行了：`transition(UA→COPY_SOURCE) → CopyBufferRegion(gpu→readback) → transition(COPY_SOURCE→UA)`
+   - 但后续 `map()` + `memcpy()` 从 upload buffer 读回，upload buffer 始终保存的是上次上传的原始数据
+   - **`upload_download_roundtrip` 测试通过**正是因为这个假象：upload 写入 upload buffer → copy 到 gpu buffer → download 从 upload buffer 读回，数据匹配但不代表 gpu buffer 被正确读取
+   - **所有 compute shader 写入效果均被忽略**：shader 正确写入 gpu buffer，readback buffer 也有正确数据，但读回时取了错误的缓冲区
+   - **常值写测试（42.0f）也显示为零**：shader 确实执行了 `Output[idx]=42.0f`，gpu buffer 和 readback buffer 中均有 42.0f，但读回的是 upload buffer（仍为初始化时的零值）
+   - 修复：将 `map()+memcpy` 替换为 `readback_data()`，后者直接映射 readback buffer
+
+2. **次要问题：根常量数量不匹配**
+   - HLSL `cbuffer Constants { uint element_count; }` 反射大小为 16 字节（4 个 32-bit 值），但 `set_push_constants({count})` 只传 1 个
+   - 当 `Num32BitValues=4` 时 `SetComputeRoot32BitConstants` 只设置 1 个值，剩余 3 个未定义
+   - 无 cbuffer 的 shader 也不应调用 `SetComputeRoot32BitConstants(1, ...)` 访问不存在的 Param 1
+
+### 经验教训
+- **`map()` 对 `bidirectional` 类型返回 upload buffer 指针** — 这是语义问题：`map()` 设计用于 CPU→GPU 上传，`readback_data()` 才是 GPU→CPU 读取的正确接口
+- **`upload_download_roundtrip` 通过不代表下载路径正确** — 它只验证了 upload→gpu→readback→memcpy 链中 upload→gpu 方向和 readback←memcpy 方向的独立性，未发现 map() 返回错误缓冲区的问题
+- **跨后端抽象层的 bug 最难定位** — 根本问题在抽象层（`buffer::map()` 语义不区分上传/下载方向），但表现为 GPU 输出异常，导致大量时间浪费在 GPU 执行层排查
 
 ### 建议后续步骤
 
-1. **PIX on Windows** 抓取 frame capture，验证：
-   - Dispatch 是否实际出现在 GPU 命令列表中
-   - UAV 绑定是否正确指向预期的 GPU 资源
-   - Compute shader 是否实际执行了写操作
-2. **尝试在 Dispatch 后直接 readback**：在同一个 command list 中 dispatch → UAV barrier → CopyBufferRegion，跳过跨 command list 同步
-3. **尝试 D3D12_COMMAND_LIST_TYPE_COMPUTE**：使用专用计算命令列表类型
-4. **升级驱动**：596.49 → 最新版
-5. **WARP 验证**：使用 D3D12 WARP 软件渲染器验证是否为硬件特定问题
+1. **审查所有 `download_buffer_from_gpu` 调用点**：确保所有读回操作使用 `readback_data()` 而非 `map()+memcpy`
+2. **考虑 API 层面修复**：`buffer::map()` 对 `bidirectional` 类型应返回 readback buffer 或提供明确的方向参数
+3. **GLSL→HLSL 转换修复**：当前 `vector_add` / `grayscale_conversion` 测试因转换 bug 无法编译
 
 ### 相关代码位置
 - `include/rhi/directx12/dx12_descriptor_set.h:313-345` — `update_descriptor_heaps()` storage_buffer UAV 创建

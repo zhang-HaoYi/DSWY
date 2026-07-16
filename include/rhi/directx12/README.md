@@ -6,9 +6,9 @@ DirectX 12 RHI（Render Hardware Interface）模块是 My_lib 渲染抽象层的
 
 ### 版本信息
 
-- 主版本：1.0.0
+- 主版本：1.1.0
 - 目标平台：Windows（仅限 `_WIN32`）
-- 最后更新：2026-06-08
+- 最后更新：2026-07-15
 
 ### 支持的功能特性
 
@@ -462,6 +462,8 @@ dx12_command.h
 3. **着色器编译**：支持 GLSL 到 HLSL 的自动转换，但建议直接使用 HLSL 以获得最佳兼容性
 4. **GPU 选择**：初始化时会自动选择性能最优的 GPU，可通过 `gpu_selector` 自定义选择策略
 5. **同步**：使用 Fence 机制进行 GPU 同步，`wait_for_gpu` 提供超时保护
+6. **staging buffer 读写方向**：`bidirectional` 类型 staging buffer 的 `map()` 返回 upload buffer 指针，仅适用于 CPU→GPU 上传。GPU→CPU 读回必须使用 `readback_data()` 方法。`download_buffer_from_gpu()` 内部已使用 `readback_data()`（见 `dx12_device.h`）。
+7. **根常量对齐**：HLSL `cbuffer` 按 16 字节对齐（4 × 32-bit），`SetComputeRoot32BitConstants` 必须传入完整 4 个值。无 cbuffer 的着色器不应调用 `SetComputeRoot32BitConstants`。
 
 ---
 

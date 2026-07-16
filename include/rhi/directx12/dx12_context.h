@@ -391,37 +391,34 @@ namespace directx12 {
                 return false;
             }
 
-            // 检查 fence 是否已达到目标值
-            if (m_fence->GetCompletedValue() < fence_value) {
-                // 设置事件回调 - 先 SetEventOnCompletion 再检查值，避免竞争
-                hr = m_fence->SetEventOnCompletion(fence_value, m_fence_event);
-                if (FAILED(hr)) {
-                    print(MES::_err, "<DX12_Context> wait_for_gpu: SetEventOnCompletion失败");
-                    // 重试：直接检查 fence 值
-                    if (m_fence->GetCompletedValue() >= fence_value)
-                        return true;
-                    return false;
-                }
+            // 检查 fence 是否已完成（快速路径：无需等待）
+            if (m_fence->GetCompletedValue() >= fence_value) {
+                return true;
+            }
 
-                // 再次检查，防止 SetEventOnCompletion 和 Wait 之间的 race
-                if (m_fence->GetCompletedValue() >= fence_value)
-                    return true;
+            // 重置事件状态，然后设置 fence 完成回调
+            // 手动重置事件不会在 Wait 成功后自动清除，必须显式 Reset
+            ResetEvent(m_fence_event);
+            hr = m_fence->SetEventOnCompletion(fence_value, m_fence_event);
+            if (FAILED(hr)) {
+                print(MES::_err, "<DX12_Context> wait_for_gpu: SetEventOnCompletion失败");
+                return false;
+            }
 
-                DWORD ret = WaitForSingleObject(m_fence_event, timeout_ms);
-                if (ret != WAIT_OBJECT_0) {
-                    if (FAILED(m_device->GetDeviceRemovedReason())) {
-                        print(MES::_err, "<DX12_Context> GPU设备已被移除(TDR)，等待GPU超时");
-                    } else if (ret == WAIT_TIMEOUT) {
-                        print(MES::_err, "<DX12_Context> 等待GPU fence超时(" +
-                              std::to_string(timeout_ms) + "ms), fence_value=" +
-                              std::to_string(fence_value) + ", completed=" +
-                              std::to_string(m_fence->GetCompletedValue()));
-                    } else {
-                        print(MES::_err, "<DX12_Context> WaitForSingleObject失败, ret=" +
-                              std::to_string(static_cast<unsigned long>(ret)));
-                    }
-                    return false;
+            DWORD ret = WaitForSingleObject(m_fence_event, timeout_ms);
+            if (ret != WAIT_OBJECT_0) {
+                if (FAILED(m_device->GetDeviceRemovedReason())) {
+                    print(MES::_err, "<DX12_Context> GPU设备已被移除(TDR)，等待GPU超时");
+                } else if (ret == WAIT_TIMEOUT) {
+                    print(MES::_err, "<DX12_Context> 等待GPU fence超时(" +
+                          std::to_string(timeout_ms) + "ms), fence_value=" +
+                          std::to_string(fence_value) + ", completed=" +
+                          std::to_string(m_fence->GetCompletedValue()));
+                } else {
+                    print(MES::_err, "<DX12_Context> WaitForSingleObject失败, ret=" +
+                          std::to_string(static_cast<unsigned long>(ret)));
                 }
+                return false;
             }
             return true;
         }
@@ -555,7 +552,8 @@ namespace directx12 {
             }
             m_fence_value = 1;
 
-            m_fence_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+            // 使用手动重置事件（TRUE），避免 wait_for_gpu 中 SetEventOnCompletion 与 WaitForSingleObject 之间的竞态
+            m_fence_event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
             if (!m_fence_event) {
                 return false;
             }

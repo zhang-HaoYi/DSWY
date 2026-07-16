@@ -463,13 +463,7 @@ namespace directx12 {
             
             if (!m_context->wait_for_gpu(5000)) return false;
             
-            const void* mapped = dx12_staging->map();
-            if (!mapped) return false;
-            
-            std::memcpy(out_data, mapped, size);
-            dx12_staging->unmap();
-            
-            return true;
+            return dx12_staging->readback_data(out_data, size, 0);
         }
 
         dx12_context* get_context() const {

@@ -1,0 +1,629 @@
+# JSON 本地化完善与 QuickJS-ng JS 引擎集成方案
+
+> **版本**: 1.0 | **日期**: 2026-07-16 | **状态**: 方案设计
+
+
+## 一、项目背景与现状分析
+
+### 1.1 现有基础设施
+
+根据项目文档（README.md、CHANGELOG.md、CONTEXT.md）梳理，当前已具备以下基础：
+
+| 模块 | 现状 | 关键文件 |
+|------|------|----------|
+| **Parser** | 已有 HTML 解析器、DOM 树、JS 桥接抽象层（纯虚接口），支持条件编译 | `include/parser/html/js_bridge.h` |
+| **JSON** | 预留了 `json_value.h` / `json_parser.h` 接口，尚未实现 | `include/parser/json/` |
+| **Window UI 动画** | 已有 `animation.h` 补间系统（6种缓动函数、4种补间类型）+ `animation_manager` | `include/UI/Window/core/animation.h` |
+| **Window UI HTML** | 已有 HTML 布局保存/加载器（`ui_html_serializer` / `ui_html_loader`） | `include/UI/Window/html/` |
+| **CMake 构建** | 全局 → 回退清单 → 回退系统路径；`MYLIB_PARSER_ENABLE_JS` 选项已存在 | `cmake/DependencyManager.cmake`, `cmake/Variables.cmake` |
+| **vcpkg** | `vcpkg.json` 清单存在但有问题；当前优先全局模式 | `vcpkg.json` |
+
+### 1.2 核心约束（红线）
+
+> ⚠️ **CMake 依赖查找链路（全局 → 回退清单 → 回退系统路径）绝对不能改动。** vcpkg 清单虽然需要同步更新，但构建系统仍以全局模式为优先。
+
+### 1.3 任务目标
+
+1. 完成 JSON 的本地化完善与替换（分阶段，优先 Window UI）
+2. 添加独立通用 JS 引擎（桥接 quickjs-ng[libc]）
+3. 更新 CMake 包查找与 vcpkg 清单（保持现有链路不变）
+4. 在解析 JS 的同时运行解释为 Window UI 的动画
+5. 在测试 HTML 文件构建 Window UI 实例的程序中添加 JS 动画绑定测试
+6. 完成后修改根目录下的相关 MD 文件与 docs 下的对应开发手册
+
+
+## 二、阶段划分总览
+
+| 阶段 | 名称 | 核心目标 | 预计产出 |
+|------|------|----------|----------|
+| **P1** | JSON 本地化完善（Window UI 优先） | 实现 `json_parser`，替换 Window UI 中的 nlohmann-json 硬依赖 | `json_parser` 完整实现 + Window UI 迁移 |
+| **P2** | QuickJS-ng 引擎集成 | 桥接 quickjs-ng[libc]，完善 `js_bridge` 实现 | CMake/vcpkg 配置 + `quickjs_ng_context` |
+| **P3** | JS → Window UI 动画解释器 | JS 脚本驱动 Window UI 动画 | `js_animation_bridge` + 事件循环集成 |
+| **P4** | 测试与文档更新 | HTML 构建 Window UI 实例 + JS 动画绑定测试 | 测试用例 + MD 文档更新 |
+
+
+## 三、P1：JSON 本地化完善与替换（优先 Window UI）
+
+### 3.1 目标
+
+完善 `include/parser/json/json_value.h` 和 `json_parser.h` 的完整实现，分阶段替换项目中对 nlohmann-json 的依赖，优先处理 Window UI 模块。
+
+### 3.2 实施步骤
+
+#### Step 1: JSON 值类型完善
+
+**文件**: `include/parser/json/json_value.h`
+
+实现完整的 JSON 值类型：
+- `null` / `boolean` / `number`（int64 + double）/ `string` / `array` / `object`
+- 提供 `json_value::parse(string_view)` 和 `json_value::serialize()` 方法
+- 支持 `operator[]`、`get()`、`contains()`、`is_*()` 等便捷访问接口
+- 返回类型统一使用 `parser_result`
+
+#### Step 2: JSON 解析器实现
+
+**文件**: `include/parser/json/json_parser.h` + `src/parser/json_parser.cpp`
+
+- 基于 `parser::core::text_stream` 实现递归下降解析器
+- 支持 UTF-8 字符串、转义字符、嵌套结构
+- 宽容模式选项（允许尾逗号、注释等）
+- 错误定位（行号+列号）
+
+#### Step 3: Window UI 本地化替换（优先）
+
+**影响范围**：
+
+| 文件 | 当前依赖 | 迁移优先级 | 迁移方式 |
+|------|----------|------------|----------|
+| `dock_layout.h` | nlohmann-json | **P0（最高）** | 直接使用 `json_value` |
+| `config.hpp` | nlohmann-json | P1 | `get_json()` 返回 `json_value` |
+| `llm_cache.cpp` | nlohmann-json | P2 | 后续阶段处理 |
+
+优先替换 `dock_layout`：将 JSON 序列化/反序列化从 nlohmann-json 迁移到 `parser::json`。
+
+#### Step 4: 向后兼容层
+
+**文件**: `include/parser/json/nlohmann_compat.h`（新增）
+
+提供 `nlohmann::json` → `parser::json::json_value` 的薄适配层，旧代码可通过宏 `MYLIB_USE_NLOHMANN_JSON_COMPAT` 平滑过渡。
+
+
+## 四、P2：独立通用 JS 引擎集成（QuickJS-ng）
+
+### 4.1 目标
+
+桥接 quickjs-ng（libc 变体），实现 `js_bridge.h` 的具体后端，更新 CMake 包查找与 vcpkg 清单，**严格保持现有依赖查找链路不变**。
+
+### 4.2 CMake 与 vcpkg 配置修改
+
+#### 4.2.1 vcpkg 清单同步更新
+
+**文件**: `vcpkg.json`
+
+```json
+{
+  "dependencies": [
+    // ... 现有依赖 ...
+    {
+      "name": "quickjs-ng",
+      "features": ["libc"]
+    }
+  ]
+}
+```
+
+> ⚠️ vcpkg 清单当前存在问题，此处仅做同步声明。实际构建时 CMake 优先走全局模式查找，清单仅作为回退。
+
+#### 4.2.2 CMake 包查找配置
+
+**文件**: `cmake/DependencyManager.cmake`
+
+在现有依赖查找框架中新增 QuickJS-ng 的查找逻辑，严格遵循现有链路：
+
+```cmake
+# === QuickJS-ng 依赖查找 ===
+# 查找优先级（与现有模式完全一致）:
+# 1. vcpkg 全局安装包 (CMAKE_PREFIX_PATH)
+# 2. vcpkg 清单模式回退
+# 3. 系统路径 (PATH / 标准系统目录)
+# 4. 用户自定义变量 (QUICKJS_NG_ROOT)
+
+mylib_find_dependency(quickjs-ng
+  GLOBAL_PACKAGE quickjs-ng
+  MANIFEST_NAME quickjs-ng
+  SYSTEM_NAMES quickjs quickjs-ng
+  CUSTOM_VAR QUICKJS_NG_ROOT
+  HEADERS quickjs/quickjs.h
+  LIBRARIES quickjs-ng
+)
+```
+
+#### 4.2.3 CMake 变量配置
+
+**文件**: `cmake/Variables.cmake`
+
+保持现有 `MYLIB_PARSER_ENABLE_JS` 选项不变，新增 QuickJS-ng 特定选项：
+
+```cmake
+option(MYLIB_PARSER_ENABLE_JS "Enable JavaScript engine (QuickJS-ng) for parser module" OFF)
+
+if(MYLIB_PARSER_ENABLE_JS)
+  set(MYLIB_JS_ENGINE "quickjs-ng" CACHE STRING "JS engine backend (quickjs-ng)")
+  set_property(CACHE MYLIB_JS_ENGINE PROPERTY STRINGS "quickjs-ng")
+endif()
+```
+
+#### 4.2.4 Parser 模块 CMakeLists
+
+**文件**: `src/parser/CMakeLists.txt`
+
+```cmake
+if(MYLIB_PARSER_ENABLE_JS)
+  target_compile_definitions(mylib_parser PRIVATE MYLIB_PARSER_JS_ENABLED=1)
+
+  # 链接 QuickJS-ng（通过 DependencyManager 查找到的目标）
+  if(TARGET quickjs-ng::quickjs-ng)
+    target_link_libraries(mylib_parser PRIVATE quickjs-ng::quickjs-ng)
+  elseif(QUICKJS_NG_FOUND)
+    target_include_directories(mylib_parser PRIVATE ${QUICKJS_NG_INCLUDE_DIRS})
+    target_link_libraries(mylib_parser PRIVATE ${QUICKJS_NG_LIBRARIES})
+  endif()
+endif()
+```
+
+
+
+### 4.3 JS Bridge 实现
+
+#### 4.3.1 QuickJS-ng 上下文实现
+
+**文件**: `include/parser/html/quickjs_ng_context.h`（新增）+ `src/parser/quickjs_ng_context.cpp`（新增）
+
+核心设计：
+
+```
+parser::html::js_context (纯虚接口)
+ └── quickjs_ng_context (具体实现)
+      ├── JSRuntime* runtime_   // QuickJS 运行时
+      ├── JSContext* context_   // QuickJS 上下文
+      ├── evaluate_script()     // 执行 JS 脚本
+      ├── register_native_func()// 注册 C++ 原生函数
+      ├── get_global_*()        // 获取全局变量
+      └── call_function()       // 调用 JS 函数
+```
+
+关键接口映射：
+
+| `js_bridge.h` 纯虚接口 | QuickJS-ng 实现 |
+|------------------------|-----------------|
+| `evaluate_script(string)` | `JS_Eval()` |
+| `get_global_string(name)` | `JS_GetPropertyStr()` + `JS_ToCStringLen()` |
+| `get_global_number(name)` | `JS_GetPropertyStr()` + `JS_ToFloat64()` |
+| `register_native(name, fn)` | `JS_NewCFunction()` + `JS_SetPropertyStr()` |
+| `call_function(name, args)` | `JS_Call()` |
+
+#### 4.3.2 工厂函数更新
+
+**文件**: `src/parser/js_bridge.cpp`
+
+条件编译：`MYLIB_PARSER_JS_ENABLED` 时使用 QuickJS-ng，否则返回 null 实现。
+
+```cpp
+std::unique_ptr<js_context> create_js_context() {
+#if defined(MYLIB_PARSER_JS_ENABLED)
+  return std::make_unique<quickjs_ng_context>();
+#else
+  return std::make_unique<null_js_context>();  // 空实现
+#endif
+}
+```
+
+### 4.4 QuickJS-ng libc 变体注意事项
+
+- libc 变体意味着 QuickJS-ng 使用标准 C 库而非自定义内存分配器
+- 链接时确保 `quickjs-ng[libc]` feature 被正确传递
+- 全局模式安装命令参考：`vcpkg install quickjs-ng[libc]:x64-windows`
+
+
+## 五、P3：JS → Window UI 动画解释器
+
+### 5.1 目标
+
+在解析 JS 脚本的同时，将 JS 中的动画指令解释为 Window UI 的 `animation_manager` 补间动画，实现 JS 脚本驱动 UI 动画的完整链路。
+
+### 5.2 架构设计
+
+```
+┌─────────────────────────────────────────────────┐
+│ JS 脚本层                                       │
+│ animate("#btn1", { x: 100, opacity: 0.5 })     │
+│ tween(".panel", { duration: 300, easing: ... }) │
+└───────────────────┬─────────────────────────────┘
+                    │ JS 函数调用
+┌───────────────────▼─────────────────────────────┐
+│ JS Animation Bridge                             │
+│ quickjs_ng_context                              │
+│ ├── 注册原生函数: animate / tween / set_style  │
+│ ├── JS → C++ 参数转换                          │
+│ └── 控件查找 (通过 HTML DOM id/class)           │
+└───────────────────┬─────────────────────────────┘
+                    │ C++ API 调用
+┌───────────────────▼─────────────────────────────┐
+│ Window UI 动画引擎                              │
+│ animation_manager                               │
+│ ├── tween (opacity, scale)                     │
+│ ├── tween (background_color)                   │
+│ ├── tween (position x/y)                       │
+│ └── tween (bounds)                             │
+└─────────────────────────────────────────────────┘
+```
+
+
+
+### 5.3 核心实现
+
+#### 5.3.1 JS 动画桥接器
+
+**文件**: `include/UI/Window/html/js_animation_bridge.h`（新增）+ `src/ui_core/js_animation_bridge.cpp`（新增）
+
+```cpp
+namespace ui::html {
+
+class js_animation_bridge {
+public:
+  js_animation_bridge(scene& scn, parser::html::js_context& js_ctx);
+
+  // 注册所有动画相关的 JS 原生函数
+  void register_animation_api();
+
+private:
+  // JS 原生函数实现
+  static JSValue js_animate(JSContext* ctx, JSValueConst this_val,
+                            int argc, JSValueConst* argv);
+  static JSValue js_tween(JSContext* ctx, JSValueConst this_val,
+                          int argc, JSValueConst* argv);
+  static JSValue js_set_style(JSContext* ctx, JSValueConst this_val,
+                              int argc, JSValueConst* argv);
+
+  // 工具：JS 选择器 → Window UI 控件
+  control_base* resolve_selector(const std::string& selector);
+
+  scene& scene_;
+  parser::html::js_context& js_ctx_;
+};
+
+} // namespace ui::html
+```
+
+
+
+#### 5.3.2 JS API 设计
+
+在 JS 环境中暴露以下函数：
+
+```javascript
+// 1. 基础动画：animate(selector, properties, options)
+animate("#my_button", {
+  x: 200,        // 目标 x 坐标
+  y: 150,        // 目标 y 坐标
+  opacity: 0.8,  // 目标透明度
+  scale: 1.2     // 缩放
+}, {
+  duration: 500,     // 毫秒
+  easing: "ease_in_out",
+  loop: false,
+  ping_pong: false,
+  delay: 0
+});
+
+// 2. 样式设置：set_style(selector, property, value)
+set_style(".panel", "background_color", "#FF5500");
+set_style("#label1", "text_color", "white");
+
+// 3. 事件绑定：on(selector, event, callback)
+on("#btn1", "click", function() {
+  animate("#panel1", { x: 0 }, { duration: 300 });
+});
+
+// 4. 定时器（与动画帧同步）
+setInterval(function() {
+  // 每 1000ms 执行
+}, 1000);
+```
+
+#### 5.3.3 事件循环集成（修订方案）
+
+> **设计决策**：采纳将 JS 事件泵整合进现有事件泵的方案，移除独立的 `pump_js_events()` 接口。
+
+**单帧事件管线（Pipeline）** ：
+
+```
+┌─ 阶段 1: 系统事件采集 ──────────────────────────┐
+│ OS 消息 → 转换为 input_event / window_event    │
+│ 推入 event_queue                               │
+└──────────────────────────────────────────────────┘
+                      ▼
+┌─ 阶段 2: 事件分发（现有 event_router）──────────┐
+│ drain event_queue → 路由到目标 control         │
+│ ┌─ 若 control 绑定了 JS listener ─┐           │
+│ │ 自动调用 JS_Call() 执行回调      │ ← 新增    │
+│ └─────────────────────────────────┘           │
+└──────────────────────────────────────────────────┘
+                      ▼
+┌─ 阶段 3: 动画更新 ──────────────────────────────┐
+│ animation_manager::update(dt)                  │
+│ （JS animate() 产生的补间在此推进）             │
+└──────────────────────────────────────────────────┘
+                      ▼
+┌─ 阶段 4: JS Pending Jobs 执行 ─────────────────┐ ← 新增
+│ while (JS_ExecutePendingJob(rt, &ctx) > 0) {} │
+│ （处理 Promise 链、async/await 微任务）         │
+└──────────────────────────────────────────────────┘
+                      ▼
+┌─ 阶段 5: 渲染 ──────────────────────────────────┐
+│ scene::render()                                │
+└──────────────────────────────────────────────────┘
+```
+
+**关键设计点**：
+
+1. **JS 微任务/Promise**：在每帧渲染前（阶段 4）自动调用 `JS_ExecutePendingJob`，无任务时立即返回，开销可忽略。
+
+2. **JS 定时器映射**：`setTimeout`/`setInterval` 不再由 JS Bridge 自行维护时间轮，而是直接投递到现有的 `event_queue`：
+   - 分配唯一 `timer_id`，保存 JS callback 引用
+   - 向现有 `event_queue` 投递 `timer_event`
+   - 事件路由器分发到 `timer_event` 时查表执行对应的 JS callback
+   - `setTimeout` 执行后释放引用，`setInterval` 保留引用并自动重新调度
+
+3. **UI 事件 → JS 回调自动触发**：在现有控件的事件处理链中增加 JS 监听器支持：
+   - 现有：`control_base::on_event(event)` → 纯 C++ handler
+   - 新增：检查 `js_listener_map`，若存在该事件类型的 JS 回调则自动调用 `JS_Call()`
+
+**window_context 事件循环修改**：
+
+```cpp
+void window_context::frame_tick() {
+  // 阶段 1+2: 采集 + 分发（现有逻辑，不变）
+  drain_and_dispatch_events();
+
+  // 阶段 3: 动画更新（现有逻辑，不变）
+  update_animations(delta_time_);
+
+  // 阶段 4: JS Pending Jobs（新增，内部调用）
+  if (js_bridge_) {
+    js_bridge_->execute_pending_jobs();  // 无任务时 ~0 开销
+  }
+
+  // 阶段 5: 渲染（现有逻辑，不变）
+  scene_.render();
+}
+```
+
+### 5.4 选择器解析
+
+复用现有 HTML 桥接层的选择器机制：
+- `#id` → `scene.find_control_by_name(id)`
+- `.class` → 遍历控件树匹配 `style_class`
+- 标签名 → `factory_registry` 类型匹配
+
+
+## 六、P4：测试与文档更新
+
+### 6.1 测试用例
+
+#### 6.1.1 JSON 解析器测试
+
+**文件**: `tests/test_json_parser.cpp`（新增）
+
+- 基础类型解析（null / bool / number / string）
+- 嵌套结构（array / object）
+- 转义字符（`\"`, `\\`, `\n`, `\uXXXX`）
+- 错误处理（格式错误、截断输入）
+- 性能基准（大 JSON 文件解析速度 vs nlohmann-json）
+
+#### 6.1.2 JS 引擎测试
+
+**文件**: `tests/test_js_engine.cpp`（新增）
+
+- 基础脚本执行（变量声明、算术运算）
+- 全局变量读写
+- 原生函数注册与调用
+- 错误处理（语法错误、运行时异常）
+- 内存管理（GC 触发、上下文销毁）
+
+#### 6.1.3 HTML 构建 Window UI + JS 动画绑定测试（核心）
+
+**文件**: `tests/test_ui_html_js_animation.cpp`（新增）
+
+**测试场景**：
+
+1. **HTML 构建 Window UI 实例**：从 HTML 字符串构建控件树，验证控件正确创建
+2. **JS 位置动画**：JS 调用 `animate()` 驱动控件位置变化
+3. **JS 透明度动画**：JS 调用 `animate()` 驱动控件透明度变化
+4. **JS 事件绑定**：点击事件触发 JS 动画
+5. **JS 动态样式**：JS 调用 `set_style()` 修改控件样式
+6. **多动画并行**：多个动画独立推进
+
+**测试代码示例**（修订后，无 `pump_js_events()`）：
+
+```cpp
+// 测试: JS 定时器（自动随帧推进）
+DEBUG_TEST(ui_html_js, js_setTimeout_triggers) {
+  auto ctx = setup_test_context();
+  ctx->evaluate_script(R"(
+    var fired = false;
+    setTimeout(function() { fired = true; }, 100);
+  )");
+
+  // 推进足够帧（100ms ≈ 6帧@60fps）
+  // 无需调用 pump_js_events()，帧循环自动处理
+  for (int i = 0; i < 10; ++i) {
+    ctx->frame_tick();  // 内部自动执行 pending jobs + 处理 timer_event
+  }
+
+  auto result = ctx->evaluate_script("fired");
+  EXPECT_TRUE(result.as_bool());
+}
+
+// 测试: Promise 微任务（帧尾部自动执行）
+DEBUG_TEST(ui_html_js, js_promise_resolves_in_frame) {
+  auto ctx = setup_test_context();
+  ctx->evaluate_script(R"(
+    var resolved = false;
+    Promise.resolve().then(() => { resolved = true; });
+  )");
+
+  // 单帧即可：Promise 微任务在当前帧阶段 4 执行
+  ctx->frame_tick();
+
+  auto result = ctx->evaluate_script("resolved");
+  EXPECT_TRUE(result.as_bool());
+}
+
+// 测试: UI 事件触发 JS 回调（事件路由器自动分发）
+DEBUG_TEST(ui_html_js, js_click_handler_auto_dispatch) {
+  auto ctx = setup_test_context();
+  ctx->evaluate_script(R"(
+    var clicked = false;
+    on("#btn1", "click", function() { clicked = true; });
+  )");
+
+  // 模拟点击事件推入队列
+  ctx->inject_event(mouse_click_event{"btn1"});
+
+  // 单帧处理：阶段 2 自动路由到 JS 回调
+  ctx->frame_tick();
+
+  auto result = ctx->evaluate_script("clicked");
+  EXPECT_TRUE(result.as_bool());
+}
+```
+
+
+
+#### 6.1.4 CMake 测试目标注册
+
+**文件**: `tests/CMakeLists.txt`
+
+```cmake
+# JSON 解析器测试
+add_test_executable(test_json_parser test_json_parser.cpp)
+target_link_libraries(test_json_parser PRIVATE mylib_parser)
+
+# JS 引擎测试（条件编译）
+if(MYLIB_PARSER_ENABLE_JS)
+  add_test_executable(test_js_engine test_js_engine.cpp)
+  target_link_libraries(test_js_engine PRIVATE mylib_parser)
+
+  # HTML + JS 动画绑定测试
+  add_test_executable(test_ui_html_js_animation test_ui_html_js_animation.cpp)
+  target_link_libraries(test_ui_html_js_animation PRIVATE
+    mylib_parser mylib_ui_core)
+endif()
+```
+
+### 6.2 文档更新
+
+#### 6.2.1 根目录文件更新
+
+**README.md** 更新内容：
+- 里程碑表格新增一行：`JS 引擎集成 + JSON 本地化 | ✅ | QuickJS-ng 桥接、JSON 解析器、JS 驱动 Window UI 动画`
+- 技术架构部分新增：`Parser JS Bridge: js_bridge → quickjs_ng_context → [事件管线内置] → animation_manager`
+- 关键文件表格新增 `js_animation_bridge.h` 和 `quickjs_ng_context.h`
+
+**CHANGELOG.md** 新增条目：
+
+```markdown
+[2026-07-XX] - JSON 本地化 + QuickJS-ng JS 引擎集成 + JS 驱动 Window UI 动画
+
+新增
+- parser::json 完整实现：json_value 值类型 + json_parser 递归下降解析器
+- QuickJS-ng[libc] 桥接：quickjs_ng_context 实现 js_bridge 纯虚接口
+- JS 动画桥接器：js_animation_bridge 将 JS 动画指令转换为 Window UI 补间动画
+- JS API：animate() / set_style() / on() / setTimeout() / setInterval() 原生函数
+- JS 事件管线整合：Promise 微任务与定时器融入现有事件泵，无独立泵接口
+- HTML → Window UI → JS 动画完整链路测试（6 项测试用例）
+
+构建
+- CMake 新增 quickjs-ng 依赖查找（保持全局→清单→系统路径链路不变）
+- vcpkg.json 同步添加 quickjs-ng[libc] 依赖声明
+- MYLIB_PARSER_ENABLE_JS 选项启用时链接 QuickJS-ng
+
+Window UI 迁移
+- dock_layout JSON 持久化迁移至 parser::json
+- 向后兼容层 nlohmann_compat.h 支持平滑过渡
+
+文件
+- 新增：include/parser/json/json_value.h（完善）、json_parser.h（完善）
+- 新增：include/parser/html/quickjs_ng_context.h
+- 新增：include/UI/Window/html/js_animation_bridge.h
+- 新增：tests/test_json_parser.cpp、test_js_engine.cpp、test_ui_html_js_animation.cpp
+- 修改：vcpkg.json、cmake/DependencyManager.cmake、cmake/Variables.cmake
+- 修改：src/parser/CMakeLists.txt、tests/CMakeLists.txt
+```
+
+**CONTEXT.md** 更新内容：
+- 里程碑表格新增 `JSON 本地化 + JS 引擎集成` 行
+- 技术架构新增 `Parser JS: js_bridge → quickjs_ng_context → js_animation_bridge → animation_manager`
+- 关键文件表格新增对应文件
+
+#### 6.2.2 docs 开发手册更新
+
+**`docs/development/parser/README.md`** 更新：
+- 新增 JSON 子模块完整文档（API 参考、使用示例）
+- 新增 JS 引擎集成说明（CMake 选项、QuickJS-ng 安装指南）
+- 架构图更新：添加 `json_parser` 和 `quickjs_ng_context` 节点
+
+**`docs/development/parser/adding-parser.md`** 更新：
+- 新增「添加 JS 原生函数」章节
+- 新增「JS → Window UI 动画绑定」教程
+
+**`docs/development/parser/best-practices.md`** 更新：
+- JSON 解析性能优化建议
+- JS 脚本安全沙箱配置
+- 动画帧率与 JS 事件循环同步的最佳实践
+
+**新增文档**: `docs/development/parser/js-animation-guide.md`
+- JS 动画 API 完整参考（`animate` / `set_style` / `on` / `setTimeout` / `setInterval`）
+- 选择器语法说明
+- 缓动函数对照表
+- HTML → UI → JS 动画完整示例
+- 调试技巧（JS 控制台输出 → `console_output` 控件）
+- **事件模型说明**：强调 JS 引擎的任务调度完全融入 Window UI 主事件循环，无独立泵接口
+
+
+## 七、实施顺序与依赖关系
+
+```
+P1.1 json_value 完善
+  └── P1.2 json_parser 实现
+      └── P1.3 Window UI dock_layout 迁移
+          └── P1.4 向后兼容层
+
+P2.1 vcpkg.json 更新 + CMake 查找配置（不动现有链路）
+  └── P2.2 quickjs_ng_context 实现
+      └── P2.3 js_bridge 工厂函数更新
+
+P3.1 js_animation_bridge 实现（依赖 P2.2 + 现有 animation.h）
+  └── P3.2 事件循环集成（依赖 P3.1）
+      └── P3.3 选择器解析（复用 ui_html_loader）
+
+P4.1 测试用例编写（依赖 P1 + P2 + P3）
+  └── P4.2 文档更新（依赖 P4.1 验证通过）
+```
+
+
+
+
+## 八、风险与缓解
+
+| 风险 | 影响 | 缓解措施 |
+|------|------|----------|
+| QuickJS-ng 全局模式未安装 | 构建失败 | CMake 回退到清单模式；提供安装脚本 `vcpkg install quickjs-ng[libc]:x64-windows` |
+| JS 脚本阻塞主线程 | UI 卡顿 | `JS_ExecutePendingJob` 每帧执行，无长时间任务；定时器通过事件队列调度 |
+| JSON 替换导致回归 Bug | 功能异常 | 保留 `nlohmann_compat.h` 兼容层；逐模块灰度替换 |
+| vcpkg 清单问题导致回退失败 | 构建警告 | 清单仅做声明，不依赖清单模式成功；确保全局模式可用 |
+
+---
+
+> **方案总结**：本方案严格遵循项目现有的 CMake 构建链路（全局 → 回退清单 → 回退系统路径），不修改 `DependencyManager.cmake` 的核心查找逻辑，仅在现有框架内新增 QuickJS-ng 的查找条目。JS 引擎作为 Window UI 事件系统的透明扩展融入现有事件管线，不引入独立的泵接口。所有实现均以项目已有的 parser、animation、ui_html 基础设施为出发点，确保最小侵入性集成。

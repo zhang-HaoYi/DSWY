@@ -10,6 +10,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <memory>
+#include <algorithm>
 #include <vector>
 #include <map>
 
@@ -91,6 +92,7 @@ namespace directx12 {
         }
 
         void write(const std::vector<descriptor_write>& writes) override {
+            print(MES::_log, "<DX12_DS> write 被调用, 写入数量=" + std::to_string(writes.size()));
             for (const auto& write : writes) {
                 binding_data data;
                 data.type = write.type;
@@ -103,6 +105,9 @@ namespace directx12 {
                         data.buffer = dynamic_cast<dx12_buffer*>(buf_ptr->get());
                         if (!data.buffer) {
                             data.staging_buffer = dynamic_cast<dx12_staging_buffer*>(buf_ptr->get());
+                            print(MES::_log, "<DX12_DS> 绑定 staging_buffer 到 binding=" + std::to_string(write.binding));
+                        } else {
+                            print(MES::_log, "<DX12_DS> 绑定 dx12_buffer 到 binding=" + std::to_string(write.binding));
                         }
                     }
                 }
@@ -296,7 +301,12 @@ namespace directx12 {
             uint32_t storage_buf_created = 0;
             uint32_t storage_buf_skipped = 0;
 
-            for (const auto& [binding, data] : m_bindings) {
+            // 按 binding 排序后遍历，确保描述符在堆中的位置与着色器绑定顺序一致
+            std::vector<std::pair<uint32_t, binding_data>> sorted_bindings(m_bindings.begin(), m_bindings.end());
+            std::sort(sorted_bindings.begin(), sorted_bindings.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+
+            for (const auto& [binding, data] : sorted_bindings) {
                 switch (data.type) {
                     case descriptor_type::uniform_buffer:
                         if (data.buffer && m_cbv_srv_uav_heap) {
@@ -322,10 +332,17 @@ namespace directx12 {
                                 gpu_resource = data.buffer->get_resource();
                                 gpu_address = data.buffer->get_gpu_address();
                                 buffer_size = data.buffer->get_size();
+                                print(MES::_log, "<DX12_DS> storage_buffer from dx12_buffer: binding=" +
+                                      std::to_string(binding) + " size=" + std::to_string(buffer_size));
                             } else if (data.staging_buffer) {
                                 gpu_resource = data.staging_buffer->get_gpu_buffer();
                                 gpu_address = data.staging_buffer->get_gpu_address();
                                 buffer_size = data.staging_buffer->get_size();
+                                print(MES::_log, "<DX12_DS> storage_buffer from staging_buffer: binding=" +
+                                      std::to_string(binding) + " size=" + std::to_string(buffer_size));
+                            } else {
+                                print(MES::_err, "<DX12_DS> storage_buffer 无效: binding=" +
+                                      std::to_string(binding) + " buffer=nullptr staging=nullptr");
                             }
                             
                             if (gpu_resource && gpu_address) {
@@ -344,6 +361,9 @@ namespace directx12 {
                                 m_device->CreateUnorderedAccessView(gpu_resource, nullptr, &uav_desc, handle);
                                 cbv_srv_uav_index++;
                                 storage_buf_created++;
+                                print(MES::_log, "<DX12_DS> UAV创建成功: binding=" +
+                                      std::to_string(binding) + " index=" + std::to_string(cbv_srv_uav_index - 1) +
+                                      " NumElements=" + std::to_string(uav_desc.Buffer.NumElements));
                             } else {
                                 storage_buf_skipped++;
                                 print(MES::_err, "<DX12_DS> UAV跳过! binding=" +

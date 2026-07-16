@@ -7,12 +7,15 @@
 #include <iostream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace parser::html {
 
 static std::unordered_map<std::string, std::function<void()>> g_void_cbs;
 static std::unordered_map<std::string, std::function<std::string()>> g_str_cbs;
 
+/// 每个 runtime 注册一次 class
+static std::unordered_set<JSRuntime*> g_registered_runtimes;
 static JSClassID g_callback_class_id = 0;
 
 static JSValue js_class_call(JSContext* ctx, JSValueConst func_obj,
@@ -23,27 +26,22 @@ static JSValue js_class_call(JSContext* ctx, JSValueConst func_obj,
         return JS_UNDEFINED;
     }
     const char* name = JS_ToCString(ctx, name_val);
-    if (!name) {
-        JS_FreeValue(ctx, name_val);
-        return JS_UNDEFINED;
-    }
+    if (!name) { JS_FreeValue(ctx, name_val); return JS_UNDEFINED; }
     std::string func_name(name);
     JS_FreeCString(ctx, name);
     JS_FreeValue(ctx, name_val);
 
     auto it1 = g_void_cbs.find(func_name);
-    if (it1 != g_void_cbs.end()) {
-        it1->second();
-        return JS_UNDEFINED;
-    }
+    if (it1 != g_void_cbs.end()) { it1->second(); return JS_UNDEFINED; }
     auto it2 = g_str_cbs.find(func_name);
-    if (it2 != g_str_cbs.end()) {
-        return JS_NewString(ctx, it2->second().c_str());
-    }
+    if (it2 != g_str_cbs.end()) { return JS_NewString(ctx, it2->second().c_str()); }
     return JS_UNDEFINED;
 }
 
-static JSValue create_bound_function(JSContext* ctx, JSRuntime* rt, const std::string& name) {
+static void ensure_class_registered(JSRuntime* rt) {
+    if (g_registered_runtimes.count(rt)) return;
+    g_registered_runtimes.insert(rt);
+
     if (g_callback_class_id == 0) {
         JSClassDef def;
         memset(&def, 0, sizeof(def));
@@ -51,7 +49,18 @@ static JSValue create_bound_function(JSContext* ctx, JSRuntime* rt, const std::s
         def.call = js_class_call;
         JS_NewClassID(rt, &g_callback_class_id);
         JS_NewClass(rt, g_callback_class_id, &def);
+    } else {
+        // 已有 class ID，只需在新 runtime 中注册
+        JSClassDef def;
+        memset(&def, 0, sizeof(def));
+        def.class_name = "CppCallback";
+        def.call = js_class_call;
+        JS_NewClass(rt, g_callback_class_id, &def);
     }
+}
+
+static JSValue create_bound_function(JSContext* ctx, JSRuntime* rt, const std::string& name) {
+    ensure_class_registered(rt);
 
     JSValue proto = JS_NewObjectClass(ctx, g_callback_class_id);
     JS_SetClassProto(ctx, g_callback_class_id, proto);

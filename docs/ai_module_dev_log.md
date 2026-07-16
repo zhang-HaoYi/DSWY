@@ -309,3 +309,16 @@ bool generate_visualization(const std::string& model_name = "Model",
 ### P3 待完成
 1. **文档生成** — 自动生成 API 文档
 2. **示例程序完善** — 更多使用示例
+
+---
+
+### DX12 后端 compute shader 全零修复（2026-07-15）
+
+**影响范围**：AI GPU 计算在 DX12 后端上可正确执行
+
+**修复内容**：
+1. **`download_buffer_from_gpu` 读回错误缓冲区** — `bidirectional` staging buffer 的 `map()` 返回 upload buffer 而非 readback buffer，导致 shader 写入 GPU 的数据从未被读取。
+2. **根常量数量不匹配** — HLSL `cbuffer` 按 16 字节对齐（4×32-bit），`set_push_constants` 需传 4 个值。
+3. **无 cbuffer 时不应传根常量** — 根签名无根常量参数时调用 `SetComputeRoot32BitConstants` 越界，GPU 静默忽略 dispatch。
+
+**详情**：见 `docs/rhi_dev_log.md` §DX12 诊断与修复 及 `CHANGELOG.md` 2026-07-15 条目。

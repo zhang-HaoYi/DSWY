@@ -47,6 +47,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | parser 文本解析模块 | ✅ | 统一解析层：HTML 宽容解析/DOM 树/序列化、JS 桥接（QuickJS 条件编译）、通用文本流、JSON 预留；31 项测试通过；开发手册 docs/development/parser/ |
 | Window UI HTML 布局保存/加载器 | ✅ | HTML 文本化布局桥接层、样式同步、容器子控件嵌套序列化、自绘制标题栏可视化测试；13/13 单元测试通过 |
 | argparse 模块完整迁移 | ✅ | 在 `parser::argparse` 下实现完整命令行解析器、支持位置参数/选项/类型转换/默认值/必选检查/布尔标志/帮助信息、30项测试通过、向后兼容、ai_cli验证通过 |
+| JSON 本地化 + QuickJS-ng 引擎集成 | ✅ | parser::json 完整实现（json_value + 递归下降解析器 + 50项测试）、QuickJS-ng[libc] 桥接（quickjs_ng_context + JSClass 回调机制）、JS 动画桥接器（js_animation_bridge）、事件循环集成（execute_pending_jobs）、dock_layout 迁移至 parser::json、nlohmann_compat.h 兼容层；71项测试通过 |
 
 ## 进行中
 
@@ -62,6 +63,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 
 ### 已知问题
 - **DX12 compute shader 输出全零**：DX12 后端（NVIDIA RTX 5060 Laptop GPU）能正常编译/调度 compute shader，upload/download 流程无 error，但 GPU 计算结果全部为零。D3D12 调试层无 validation error。经过系统诊断（commit 963880f），确认：①所有 UAV 描述符创建成功；②根签名反射与 push_constants 数量匹配；③即使 shader 直接写常量值 42.0f，输出仍然全零。问题已缩小到命令列表提交/GPU fence 同步的执行层，建议使用 PIX 或 NSight 进一步诊断。
+- **quickjs-ng 静态库链接**：vcpkg 安装的 quickjs-ng 包名是 `qjs`（非 `quickjs-ng`），Debug 库路径为 `debug/lib/qjs.lib`。CMake 需显式 `target_link_libraries` + `target_link_directories`，且必须用 PUBLIC 链接以传递给所有 parser 消费者。`JS_NewClassID` 参数顺序为 `(JSRuntime*, JSClassID*)`。`JS_NewCFunction` 回调中 `this_val` 是全局对象，需用 `JSClassDef.call` handler 实现回调绑定。
 
 ### 长期
 - popup 多实例支持 / split_panel 完善
@@ -75,6 +77,7 @@ RHI WebUI: webui_context → webui_device → command_bridge → network::tcp_se
 Window UI: 窗口适配器 → 核心抽象 → 控件体系 → 主题系统 → 动画引擎
 终端 UI: terminal_ui_manager → canvas → primitives → control
 Parser: text_stream → html_parser → dom_node → serializer
+Parser JS: js_bridge → quickjs_ng_context → js_animation_bridge → animation_manager
 ```
 
 ## 关键文件
@@ -93,6 +96,7 @@ Parser: text_stream → html_parser → dom_node → serializer
 | CV Concepts | `include/CV_frame/concepts/image_concepts.h`, `cv_mat_adapter.h`, `gpu_image.h` |
 | Message Node | `include/message/node/http_transport.h`, `src/message/node/http_transport.cpp`, `include/network/core/multicast_discovery.hpp` |
 | Parser | `include/parser/parser_error.hpp`、`include/parser/core/text_stream.h`、`include/parser/html/dom_node.h`、`html_parser.h`、`js_bridge.h`、`serializer.h` |
+| Parser JS | `include/parser/html/js_bridge.h`、`include/parser/html/quickjs_ng_context.h`、`include/UI/Window/html/js_animation_bridge.h` |
 | 测试 | `tests/test_*.cpp`（52 个测试程序）、`include/debug/test.hpp`（debug::test 框架入口）、`include/debug/test/test_assertions.h` |
 
 ## 开发环境

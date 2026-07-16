@@ -346,20 +346,41 @@ namespace rhi {
 
                 cmd_buffer->begin();
 
+                // 诊断：检查关键对象是否有效
+                print(MES::_log, "<ComputeDispatcher> [DEBUG] 开始记录命令");
+                print(MES::_log, "<ComputeDispatcher> [DEBUG] pipeline_to_use=" + 
+                      std::to_string(reinterpret_cast<uintptr_t>(pipeline_to_use)));
+                print(MES::_log, "<ComputeDispatcher> [DEBUG] layout_to_use=" + 
+                      std::to_string(reinterpret_cast<uintptr_t>(layout_to_use)));
+                print(MES::_log, "<ComputeDispatcher> [DEBUG] descriptor_set_=" + 
+                      std::to_string(reinterpret_cast<uintptr_t>(descriptor_set_.get())));
+
                 // 统一路径：通过基类虚方法绑定
+                print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_pipeline");
                 cmd_buffer->bind_compute_pipeline(pipeline_to_use, layout_to_use);
+                
+                print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_descriptor_set");
                 cmd_buffer->bind_compute_descriptor_set(descriptor_set_.get(), 0);
 
                 if (!push_constant_data_.empty()) {
+                    print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 set_compute_root_constants, 索引=1, 数量=" + 
+                          std::to_string(push_constant_data_.size()));
                     cmd_buffer->set_compute_root_constants(
                         1,
                         static_cast<uint32_t>(push_constant_data_.size()),
                         push_constant_data_.data());
+                } else {
+                    print(MES::_war, "<ComputeDispatcher> [DEBUG] push_constant_data_ 为空!");
                 }
 
+                print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 dispatch, 组数=(" + 
+                      std::to_string(dims.group_count_x) + "," + 
+                      std::to_string(dims.group_count_y) + "," + 
+                      std::to_string(dims.group_count_z) + ")");
                 cmd_buffer->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
 
                 // 对 storage buffer 插入 UAV barrier，确保后续读回能看到写入结果
+                // 注意：必须在 end() 之前添加，否则 barrier 不会被录制到命令列表
                 for (auto* buf : bound_storage_buffers_) {
                     if (buf) {
                         cmd_buffer->uav_barrier(*buf);

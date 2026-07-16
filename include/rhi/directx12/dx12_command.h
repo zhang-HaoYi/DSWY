@@ -45,14 +45,22 @@ namespace directx12 {
                 throw rhi_error("命令缓冲区已经在记录中");
             }
 
+            // 重置命令分配器（上一次提交的命令必须已完成）
             HRESULT hr = m_allocator->Reset();
             if (FAILED(hr)) {
-                throw rhi_error("重置命令分配器失败");
+                print(MES::_err, "<DX12_Command_Buffer> 重置命令分配器失败, HR=0x" +
+                      std::to_string(static_cast<unsigned long>(hr)));
+                throw rhi_error("重置命令分配器失败: HR=0x" + 
+                                std::to_string(static_cast<unsigned long>(hr)));
             }
 
+            // 重置命令列表（绑定到分配器，初始 PSO 为 nullptr）
             hr = m_command_list->Reset(m_allocator.Get(), nullptr);
             if (FAILED(hr)) {
-                throw rhi_error("重置命令列表失败");
+                print(MES::_err, "<DX12_Command_Buffer> 重置命令列表失败, HR=0x" +
+                      std::to_string(static_cast<unsigned long>(hr)));
+                throw rhi_error("重置命令列表失败: HR=0x" +
+                                std::to_string(static_cast<unsigned long>(hr)));
             }
 
             m_is_recording = true;
@@ -170,6 +178,10 @@ namespace directx12 {
         }
 
         void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) override {
+            print(MES::_log, "<DX12_Command_Buffer> [DEBUG] 执行 Dispatch: (" + 
+                  std::to_string(group_count_x) + "," + 
+                  std::to_string(group_count_y) + "," + 
+                  std::to_string(group_count_z) + ")");
             m_command_list->Dispatch(group_count_x, group_count_y, group_count_z);
         }
 
@@ -447,10 +459,15 @@ namespace directx12 {
         }
 
         bool submit_and_wait_with_timeout(DWORD timeout_ms = 5000) {
-            if (m_is_recording || !m_context) return false;
+            if (m_is_recording || !m_context) {
+                print(MES::_err, "<DX12_Command_Buffer> 提交失败: 命令正在记录或上下文无效");
+                return false;
+            }
 
             ID3D12CommandList* cmd_lists[] = { m_command_list.Get() };
             m_context->get_command_queue()->ExecuteCommandLists(1, cmd_lists);
+
+            // 等待 GPU 完成所有已提交的命令
             if (!m_context->wait_for_gpu(timeout_ms)) {
                 print(MES::_err, "<DX12_Command_Buffer> 提交命令并等待GPU完成失败");
                 return false;
@@ -479,10 +496,21 @@ namespace directx12 {
             if (dx12_set) {
                 ID3D12DescriptorHeap* heaps[] = { dx12_set->get_cbv_srv_uav_heap() };
                 if (heaps[0]) {
+                    print(MES::_log, "<DX12_Command_Buffer> [DEBUG] 设置描述符堆, set_index=" + 
+                          std::to_string(set_index));
+                    print(MES::_log, "<DX12_Command_Buffer> [DEBUG] 描述符堆句柄=" + 
+                          std::to_string(reinterpret_cast<uintptr_t>(heaps[0])));
                     m_command_list->SetDescriptorHeaps(1, heaps);
-                    m_command_list->SetComputeRootDescriptorTable(set_index,
-                        dx12_set->get_cbv_srv_uav_gpu_handle());
+                    
+                    D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle = dx12_set->get_cbv_srv_uav_gpu_handle();
+                    print(MES::_log, "<DX12_Command_Buffer> [DEBUG] GPU句柄偏移=" + 
+                          std::to_string(gpu_handle.ptr));
+                    m_command_list->SetComputeRootDescriptorTable(set_index, gpu_handle);
+                } else {
+                    print(MES::_err, "<DX12_Command_Buffer> [DEBUG] 描述符堆为空!");
                 }
+            } else {
+                print(MES::_err, "<DX12_Command_Buffer> [DEBUG] 描述符集动态转换失败!");
             }
         }
 
@@ -491,6 +519,15 @@ namespace directx12 {
             uint32_t count,
             const void* data
         ) override {
+            print(MES::_log, "<DX12_Command_Buffer> [DEBUG] 设置根常量: binding_index=" + 
+                  std::to_string(binding_index) + " count=" + std::to_string(count));
+            if (data && count > 0) {
+                const uint32_t* values = static_cast<const uint32_t*>(data);
+                for (uint32_t i = 0; i < count; ++i) {
+                    print(MES::_log, "<DX12_Command_Buffer> [DEBUG]   常量[" + 
+                          std::to_string(i) + "] = " + std::to_string(values[i]));
+                }
+            }
             m_command_list->SetComputeRoot32BitConstants(
                 binding_index, count, data, 0);
         }

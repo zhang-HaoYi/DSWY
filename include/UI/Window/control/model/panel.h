@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../base.h"
+#include "../model.h"   // 完整定义，unique_ptr 析构需要
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
 #include "../../core/font_manager.h"
@@ -11,7 +12,7 @@
 namespace ui {
 namespace control {
 
-class model;  // 前向声明
+// class model;  // 已通过 model.h 完整定义
 
 class panel : public control_base {
 public:

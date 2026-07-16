@@ -79,10 +79,26 @@ namespace directx12 {
             return bytecode;
         }
 
-        bool has_vertex_shader() const { return m_vertex_shader != nullptr; }
-        bool has_pixel_shader() const { return m_pixel_shader != nullptr; }
-        bool has_geometry_shader() const { return m_geometry_shader != nullptr; }
-        bool has_compute_shader() const { return m_compute_shader != nullptr; }
+        bool has_vertex_shader() const { 
+            print(MES::_log, "<DX12_Shader> [DEBUG] has_vertex_shader=" + 
+                  std::to_string(m_vertex_shader != nullptr));
+            return m_vertex_shader != nullptr; 
+        }
+        bool has_pixel_shader() const { 
+            print(MES::_log, "<DX12_Shader> [DEBUG] has_pixel_shader=" + 
+                  std::to_string(m_pixel_shader != nullptr));
+            return m_pixel_shader != nullptr; 
+        }
+        bool has_geometry_shader() const { 
+            print(MES::_log, "<DX12_Shader> [DEBUG] has_geometry_shader=" + 
+                  std::to_string(m_geometry_shader != nullptr));
+            return m_geometry_shader != nullptr; 
+        }
+        bool has_compute_shader() const { 
+            print(MES::_log, "<DX12_Shader> [DEBUG] has_compute_shader=" + 
+                  std::to_string(m_compute_shader != nullptr));
+            return m_compute_shader != nullptr; 
+        }
 
     private:
         std::vector<std::pair<shader_stage, std::string>> parse_shader_code(const std::string& code) {
@@ -292,15 +308,43 @@ namespace directx12 {
             }
 
             while ((pos = hlsl.find("layout(local_size_x = ")) != std::string::npos) {
+                // 解析 local_size_x, local_size_y, local_size_z
+                uint32_t lx = 256, ly = 1, lz = 1;
+                size_t eq_pos = pos + 21; // "layout(local_size_x = " 的长度
+                lx = static_cast<uint32_t>(std::stoul(hlsl.substr(eq_pos)));
+                
+                size_t comma_pos = hlsl.find(',', pos);
+                if (comma_pos != std::string::npos && comma_pos < hlsl.find(')', pos)) {
+                    size_t ly_start = hlsl.find("local_size_y", comma_pos);
+                    if (ly_start != std::string::npos && ly_start < hlsl.find(')', pos)) {
+                        size_t ly_eq = hlsl.find('=', ly_start);
+                        ly = static_cast<uint32_t>(std::stoul(hlsl.substr(ly_eq + 1)));
+                    }
+                    size_t lz_comma = hlsl.find(',', ly_start != std::string::npos ? ly_start : comma_pos);
+                    if (lz_comma != std::string::npos && lz_comma < hlsl.find(')', pos)) {
+                        size_t lz_start = hlsl.find("local_size_z", lz_comma);
+                        if (lz_start != std::string::npos && lz_start < hlsl.find(')', pos)) {
+                            size_t lz_eq = hlsl.find('=', lz_start);
+                            lz = static_cast<uint32_t>(std::stoul(hlsl.substr(lz_eq + 1)));
+                        }
+                    }
+                }
+
                 size_t end_paren = hlsl.find(')', pos);
                 if (end_paren != std::string::npos) {
-                    hlsl.replace(pos, end_paren - pos + 1, "[numthreads(256, 1, 1)]");
+                    std::string numthreads = "[numthreads(" + std::to_string(lx) + ", " + 
+                                             std::to_string(ly) + ", " + std::to_string(lz) + ")]";
+                    hlsl.replace(pos, end_paren - pos + 1, numthreads);
                     // 清除 GLSL 布局声明尾随的 " in;" 或 " in"
-                    size_t after = pos + 22;
-                    if (after + 3 < hlsl.size() && hlsl.substr(after, 4) == " in;") {
-                        hlsl.erase(after, 4);
-                    } else if (after + 2 < hlsl.size() && hlsl.substr(after, 3) == " in") {
-                        hlsl.erase(after, 3);
+                    // 可能有换行符、空格等空白字符在 numthreads 和 in 之间
+                    size_t after = pos + numthreads.size();
+                    // 跳过所有空白字符（空格、\t、\n、\r）
+                    size_t ws_end = hlsl.find_first_not_of(" \t\n\r", after);
+                    if (ws_end != std::string::npos && hlsl.compare(ws_end, 3, "in;") == 0) {
+                        hlsl.erase(after, ws_end - after + 3);
+                    } else if (ws_end != std::string::npos && hlsl.compare(ws_end, 2, "in") == 0 &&
+                               (ws_end + 2 >= hlsl.size() || !std::isalnum(hlsl[ws_end + 2]))) {
+                        hlsl.erase(after, ws_end - after + 2);
                     }
                 }
             }
@@ -324,7 +368,9 @@ namespace directx12 {
                         std::string content = hlsl.substr(brace_start + 1, brace_end - brace_start - 1);
                         
                         std::string replacement = "RWStructuredBuffer<float> " + buffer_name + " : register(u" + binding_num + ");";
-                        hlsl.replace(pos, brace_end - pos + 1, replacement);
+                        // brace_end 指向 '}'，其后还有一个 ';' 需要一起移除
+                        // replacement 已包含 ';'，所以替换到 brace_end + 1（含 ';'）
+                        hlsl.replace(pos, brace_end - pos + 2, replacement);
                     }
                 }
             }
@@ -434,14 +480,20 @@ namespace directx12 {
                 for (auto it = uniform_ranges.rbegin(); it != uniform_ranges.rend(); ++it) {
                     hlsl.erase(it->first, it->second);
                 }
-                // 在文件末尾添加合并后的 cbuffer
+                // 在 void main() 之前插入 cbuffer（HLSL 要求声明在使用前）
                 if (!uniform_members.empty()) {
                     std::string cbuffer_decl = "\ncbuffer Constants {\n";
                     for (const auto& member : uniform_members) {
                         cbuffer_decl += "    " + member + ";\n";
                     }
-                    cbuffer_decl += "};\n";
-                    hlsl += cbuffer_decl;
+                    cbuffer_decl += "}\n\n";
+
+                    size_t main_pos = hlsl.find("void main");
+                    if (main_pos != std::string::npos) {
+                        hlsl.insert(main_pos, cbuffer_decl);
+                    } else {
+                        hlsl += cbuffer_decl;
+                    }
                 }
             }
 
@@ -526,13 +578,15 @@ namespace directx12 {
                     throw rhi_error("不支持的着色器阶段");
             }
 
-            UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
+            UINT flags = 0;
 #ifdef _DEBUG
             flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
 #endif
 
             ComPtr<ID3DBlob> shader_blob;
             ComPtr<ID3DBlob> error_blob;
+
+            print(MES::_log, "<DX12_Shader> HLSL 源码:\n" + source);
 
             HRESULT hr = D3DCompile(
                 source.c_str(),

@@ -2,8 +2,20 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.7.5
-**更新日期**: 2026-07-14
+**最新版本**: 1.7.6
+**更新日期**: 2026-07-15
+
+---
+
+## [2026-07-15] - DX12 Compute Shader 全零输出根因修复
+
+### 修复
+- **`download_buffer_from_gpu` 读取错误缓冲区**：`dx12_device.h:466` 中 `download_buffer_from_gpu` 使用 `map()` 返回 upload buffer 指针，但 `bidirectional` 类型 staging buffer 的 `map()` 映射的是 upload buffer（而非 readback buffer）。`download_from_gpu()` 已正确将数据复制到 readback buffer，但后续 `map()` + `memcpy` 从 upload buffer 读取（仍为上次上传的原始数据），导致 shader 写入 GPU 的结果被忽略。修复：改用 `readback_data()` 直接从 readback buffer 读取。
+- **根常量数量与根签名声明不匹配**：HLSL `cbuffer Constants { uint element_count; }` 编译后为 16 字节（4 个 32-bit 值），但 `set_push_constants({count})` 只传入 1 个值。根签名声明 `Num32BitValues=4` 但 `SetComputeRoot32BitConstants` 只设置 1 个。当 shader 无 cbuffer 时 dispatcher 也会尝试设置不存在的根常量参数（索引 1）。修复：调用方补齐 4 个值、无 cbuffer 的 shader 不传根常量。
+
+### 文件
+- 修改：`include/rhi/directx12/dx12_device.h`
+- 修改：`tests/test_rhi_dx12.cpp`
 
 ---
 
