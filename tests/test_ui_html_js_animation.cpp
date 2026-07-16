@@ -143,8 +143,9 @@ static int run_visual_demo() {
             __animate_selector = '#btn_target';
             __animate_x = '300';
             __animate_y = '160';
-            __animate_duration = '500';
+            __animate_duration = '2000';
             animate();
+            __move_clicked = true;
         }
     )");
 
@@ -179,6 +180,12 @@ static int run_visual_demo() {
         wm.update(1.0f / 60.0f);
         // 推进JS动画
         js_ctx->evaluate_script("update_animations()");
+        // 检查动画状态
+        if (frame % 60 == 0) {
+            auto clicked = js_ctx->get_global_string("__move_clicked");
+            auto tween_count = js_ctx->evaluate_script("typeof __tween_count !== 'undefined' ? __tween_count : -1");
+            std::cerr << "[js_visual] frame=" << frame << " clicked=" << (clicked ? *clicked : "null") << "\n";
+        }
         wm.render_all();
         ++frame;
         if (frame == 1 || frame == 60) {
