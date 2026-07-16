@@ -2,6 +2,7 @@
 /// @brief JS 动画桥接器实现
 
 #include <UI/Window/html/js_animation_bridge.h>
+#include <UI/Window/control/model/button.h>
 #include <iostream>
 #include <cstdlib>
 
@@ -41,6 +42,21 @@ void js_animation_bridge::register_animation_api() {
         auto* m = resolve_selector(*sel);
         if (!m) return;
         m->set_position(std::stoi(*x_str), std::stoi(*y_str));
+    });
+
+    // on_click(selector, js_func_name) - 绑定按钮点击到JS函数
+    js_ctx_.bind_function("on_click", [this]() {
+        auto sel = js_ctx_.get_global_string("__on_click_selector");
+        auto fn = js_ctx_.get_global_string("__on_click_func");
+        if (!sel || !fn) return;
+        auto* m = resolve_selector(*sel);
+        if (!m) return;
+        auto* btn = dynamic_cast<control::button*>(m->get_control());
+        if (!btn) return;
+        std::string func_name = *fn;
+        btn->on_click([this, func_name]() {
+            js_ctx_.evaluate_script(func_name + "()");
+        });
     });
 }
 

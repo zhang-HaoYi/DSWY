@@ -148,6 +148,19 @@ static int run_visual_demo() {
         }
     )");
 
+    // 绑定按钮点击到JS函数
+    js_ctx->evaluate_script(R"(
+        __on_click_selector = '#btn_color';
+        __on_click_func = 'click_color';
+        on_click();
+        __on_click_selector = '#btn_reset';
+        __on_click_func = 'click_reset';
+        on_click();
+        __on_click_selector = '#btn_move';
+        __on_click_func = 'click_move';
+        on_click();
+    )");
+
     // 将 JS 上下文绑定到窗口
     ctx.set_js_context(js_ctx);
 
