@@ -10,6 +10,7 @@ set(MYLIB_PARSER_SOURCES
     serializer.cpp
     js_bridge.cpp
     json_value.cpp
+    quickjs_ng_context.cpp
 )
 
 set(MYLIB_PARSER_HEADERS
@@ -19,6 +20,7 @@ set(MYLIB_PARSER_HEADERS
     ${PROJECT_SOURCE_DIR}/include/parser/html/dom_node.h
     ${PROJECT_SOURCE_DIR}/include/parser/html/html_parser.h
     ${PROJECT_SOURCE_DIR}/include/parser/html/js_bridge.h
+    ${PROJECT_SOURCE_DIR}/include/parser/html/quickjs_ng_context.h
     ${PROJECT_SOURCE_DIR}/include/parser/html/serializer.h
     ${PROJECT_SOURCE_DIR}/include/parser/json/json_value.h
     ${PROJECT_SOURCE_DIR}/include/parser/json/json_parser.h
@@ -32,7 +34,7 @@ if(MYLIB_PARSER_ENABLE_JS)
 
     if(MYLIB_DEP_QUICKJS_NG_FOUND)
         set(_MYLIB_PARSER_JS_DEPS ${MYLIB_DEP_QUICKJS_NG_TARGETS})
-        set(_MYLIB_PARSER_JS_DEFS MYLIB_HAS_JS_ENGINE=1)
+        set(_MYLIB_PARSER_JS_DEFS MYLIB_PARSER_JS_ENABLED=1)
         mylib_log_config("parser JS引擎" "已启用 (${MYLIB_JS_ENGINE})")
     else()
         message(WARNING "[parser] MYLIB_PARSER_ENABLE_JS=ON 但未找到 quickjs-ng，JS 引擎禁用")
@@ -53,3 +55,11 @@ mylib_add_library(
     EXTERNAL_DEPS ${_MYLIB_PARSER_JS_DEPS}
     COMPILE_DEFS ${_MYLIB_PARSER_JS_DEFS}
 )
+
+# JS 引擎 include 路径和链接（qjs 目标可能未正确传递）
+if(MYLIB_PARSER_ENABLE_JS AND MYLIB_DEP_QUICKJS_NG_FOUND)
+    target_include_directories(mylib_parser PRIVATE
+        "E:/Environment/c++/vcpkg/installed/x64-windows/include"
+    )
+    target_link_libraries(mylib_parser PRIVATE qjs)
+endif()

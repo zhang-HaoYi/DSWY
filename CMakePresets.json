@@ -43,7 +43,8 @@
         "strategy": "set"
       },
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "MYLIB_PARSER_ENABLE_JS": "ON"
       }
     },
     {

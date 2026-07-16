@@ -322,13 +322,47 @@ function(mylib_find_quickjs_ng)
     set(_targets "")
     set(_version "")
 
-    # 尝试查找 quickjs-ng 包
-    find_package(quickjs-ng CONFIG QUIET)
-    if(quickjs-ng_FOUND)
+    # 尝试查找 qjs 包（vcpkg 安装的 quickjs-ng 使用此名称）
+    find_package(qjs CONFIG QUIET)
+    if(qjs_FOUND)
         set(_found TRUE)
-        set(_version "${quickjs-ng_VERSION}")
-        if(TARGET quickjs-ng::quickjs-ng)
+        set(_version "${qjs_VERSION}")
+        if(TARGET qjs)
+            set(_targets "qjs")
+        endif()
+    endif()
+
+    # 直接通过 find_path / find_library 回退查找
+    if(NOT _found)
+        find_path(_QUICKJS_INCLUDE_DIR NAMES quickjs.h
+            PATHS "E:/Environment/c++/vcpkg/installed/x64-windows/include"
+            NO_DEFAULT_PATH)
+        find_library(_QUICKJS_LIBRARY NAMES quickjs
+            PATHS "E:/Environment/c++/vcpkg/installed/x64-windows/lib"
+            NO_DEFAULT_PATH)
+        message(STATUS "[QuickJS] include_dir=${_QUICKJS_INCLUDE_DIR} library=${_QUICKJS_LIBRARY}")
+        if(_QUICKJS_INCLUDE_DIR AND _QUICKJS_LIBRARY)
+            set(_found TRUE)
+            if(NOT TARGET quickjs-ng::quickjs-ng)
+                add_library(quickjs-ng::quickjs-ng UNKNOWN IMPORTED)
+                set_target_properties(quickjs-ng::quickjs-ng PROPERTIES
+                    IMPORTED_LOCATION "${_QUICKJS_LIBRARY}"
+                    INTERFACE_INCLUDE_DIRECTORIES "${_QUICKJS_INCLUDE_DIR}"
+                )
+            endif()
             set(_targets "quickjs-ng::quickjs-ng")
+        endif()
+    endif()
+
+    # 回退查找 quickjs-ng 包
+    if(NOT _found)
+        find_package(quickjs-ng CONFIG QUIET)
+        if(quickjs-ng_FOUND)
+            set(_found TRUE)
+            set(_version "${quickjs-ng_VERSION}")
+            if(TARGET quickjs-ng::quickjs-ng)
+                set(_targets "quickjs-ng::quickjs-ng")
+            endif()
         endif()
     endif()
 

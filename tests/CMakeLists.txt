@@ -54,6 +54,7 @@ mylib_add_simple_test(test_file         file debug_test)
 mylib_add_simple_test(test_thread       thread)
 mylib_add_simple_test(test_config       config)
 mylib_add_simple_test(test_parser       parser debug_test)
+mylib_add_simple_test(test_json_parser  parser debug_test)
 mylib_add_simple_test(test_argparse     argparse debug_test)
 
 # ------------------------------------------------------------------------------
@@ -177,7 +178,7 @@ add_test(NAME test_rhi_web COMMAND test_rhi_web)
 
 # RHI DirectX12 后端（Windows 专用）
 if(WIN32)
-    mylib_add_simple_test(test_rhi_dx12 rhi_dx12)
+    mylib_add_simple_test(test_rhi_dx12 rhi_dx12 debug_test)
 endif()
 
 # RHI OpenGL 后端
@@ -440,3 +441,25 @@ mylib_add_executable(
 )
 target_include_directories(test_storage PRIVATE ${MYCLOUD_INCLUDE_DIRS})
 add_test(NAME test_storage COMMAND test_storage)
+
+# JS 引擎测试（条件编译）
+if(MYLIB_PARSER_ENABLE_JS)
+    mylib_add_executable(
+        NAME test_js_engine
+        SOURCES test_js_engine.cpp
+        DEPENDS parser debug_test
+    )
+    target_link_directories(test_js_engine PRIVATE "E:/Environment/c++/vcpkg/installed/x64-windows/debug/lib")
+    target_link_libraries(test_js_engine PRIVATE qjs)
+    add_test(NAME test_js_engine COMMAND test_js_engine)
+
+    # HTML + JS 动画绑定测试
+    mylib_add_executable(
+        NAME test_ui_html_js_animation
+        SOURCES test_ui_html_js_animation.cpp
+        DEPENDS parser ui_core debug_test
+    )
+    target_link_directories(test_ui_html_js_animation PRIVATE "E:/Environment/c++/vcpkg/installed/x64-windows/debug/lib")
+    target_link_libraries(test_ui_html_js_animation PRIVATE qjs)
+    add_test(NAME test_ui_html_js_animation COMMAND test_ui_html_js_animation)
+endif()
