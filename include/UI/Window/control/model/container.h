@@ -184,20 +184,21 @@ public:
         if (!m) return false;
         if (!hit_test(m->x, m->y)) return false;
 
-        // 将鼠标坐标转换到子控件空间（减去container自身偏移）
-        int local_x = m->x - bounds_.x;
-        int local_y = m->y - bounds_.y;
+        // 将鼠标坐标转换到container本地空间，再传递给子控件
+        int saved_x = m->x, saved_y = m->y;
+        m->x -= bounds_.x;
+        m->y -= bounds_.y;
 
         for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
             auto* child = *it;
             if (!child || !child->is_enabled() || !child->is_visible()) continue;
-            rect cb = child->get_bounds();
-            if (local_x >= cb.x && local_x <= cb.x + cb.width &&
-                local_y >= cb.y && local_y <= cb.y + cb.height) {
-                if (child->on_mouse_down(e)) return true;
+            if (child->on_mouse_down(e)) {
+                m->x = saved_x; m->y = saved_y;
+                return true;
             }
         }
 
+        m->x = saved_x; m->y = saved_y;
         state_ = control_state::pressed;
         return true;
     }
@@ -207,19 +208,20 @@ public:
         auto* m = e.mouse();
         if (!m) return false;
 
-        int local_x = m->x - bounds_.x;
-        int local_y = m->y - bounds_.y;
+        int saved_x = m->x, saved_y = m->y;
+        m->x -= bounds_.x;
+        m->y -= bounds_.y;
 
         for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
             auto* child = *it;
             if (!child || !child->is_enabled() || !child->is_visible()) continue;
-            rect cb = child->get_bounds();
-            if (local_x >= cb.x && local_x <= cb.x + cb.width &&
-                local_y >= cb.y && local_y <= cb.y + cb.height) {
-                if (child->on_mouse_up(e)) return true;
+            if (child->on_mouse_up(e)) {
+                m->x = saved_x; m->y = saved_y;
+                return true;
             }
         }
 
+        m->x = saved_x; m->y = saved_y;
         if (state_ == control_state::pressed) {
             state_ = control_state::hovered;
             return true;
@@ -232,18 +234,20 @@ public:
         auto* m = e.mouse();
         if (!m) return false;
 
-        int local_x = m->x - bounds_.x;
-        int local_y = m->y - bounds_.y;
+        int saved_x = m->x, saved_y = m->y;
+        m->x -= bounds_.x;
+        m->y -= bounds_.y;
 
         for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
             auto* child = *it;
             if (!child || !child->is_enabled() || !child->is_visible()) continue;
-            rect cb = child->get_bounds();
-            if (local_x >= cb.x && local_x <= cb.x + cb.width &&
-                local_y >= cb.y && local_y <= cb.y + cb.height) {
-                if (child->on_mouse_move(e)) return true;
+            if (child->on_mouse_move(e)) {
+                m->x = saved_x; m->y = saved_y;
+                return true;
             }
         }
+
+        m->x = saved_x; m->y = saved_y;
         return false;
     }
 
