@@ -184,14 +184,16 @@ public:
         if (!m) return false;
         if (!hit_test(m->x, m->y)) return false;
 
-        // 先尝试派发给子控件
+        // 将鼠标坐标转换到子控件空间（减去container自身偏移）
+        int local_x = m->x - bounds_.x;
+        int local_y = m->y - bounds_.y;
+
         for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
             auto* child = *it;
             if (!child || !child->is_enabled() || !child->is_visible()) continue;
-            // 调整事件坐标到子控件空间
             rect cb = child->get_bounds();
-            if (m->x >= cb.x && m->x <= cb.x + cb.width &&
-                m->y >= cb.y && m->y <= cb.y + cb.height) {
+            if (local_x >= cb.x && local_x <= cb.x + cb.width &&
+                local_y >= cb.y && local_y <= cb.y + cb.height) {
                 if (child->on_mouse_down(e)) return true;
             }
         }
@@ -205,13 +207,15 @@ public:
         auto* m = e.mouse();
         if (!m) return false;
 
-        // 先尝试派发给子控件
+        int local_x = m->x - bounds_.x;
+        int local_y = m->y - bounds_.y;
+
         for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
             auto* child = *it;
             if (!child || !child->is_enabled() || !child->is_visible()) continue;
             rect cb = child->get_bounds();
-            if (m->x >= cb.x && m->x <= cb.x + cb.width &&
-                m->y >= cb.y && m->y <= cb.y + cb.height) {
+            if (local_x >= cb.x && local_x <= cb.x + cb.width &&
+                local_y >= cb.y && local_y <= cb.y + cb.height) {
                 if (child->on_mouse_up(e)) return true;
             }
         }
@@ -228,12 +232,15 @@ public:
         auto* m = e.mouse();
         if (!m) return false;
 
+        int local_x = m->x - bounds_.x;
+        int local_y = m->y - bounds_.y;
+
         for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
             auto* child = *it;
             if (!child || !child->is_enabled() || !child->is_visible()) continue;
             rect cb = child->get_bounds();
-            if (m->x >= cb.x && m->x <= cb.x + cb.width &&
-                m->y >= cb.y && m->y <= cb.y + cb.height) {
+            if (local_x >= cb.x && local_x <= cb.x + cb.width &&
+                local_y >= cb.y && local_y <= cb.y + cb.height) {
                 if (child->on_mouse_move(e)) return true;
             }
         }
