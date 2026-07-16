@@ -8,6 +8,7 @@
 #include "ui/window/backend/sdl2/sdl2_event_converter.h"
 #include "rhi/sdl2/window.h"
 #include "message/print.hpp"
+#include <parser/html/js_bridge.h>
 #include <algorithm>
 
 // SDL2 头文件（仅用于 process_events 的事件泵，事件转换由 sdl2_event_converter 处理）
@@ -268,6 +269,10 @@ void window_manager::update(float dt) {
     for (auto& [id, ctx] : m_windows) {
         ctx->drain_events();
         ctx->get_scene().update(dt);
+        // 执行 JS 待处理任务（Promise 微任务等），无任务时 ~0 开销
+        if (auto* js_ctx = ctx->js_context()) {
+            js_ctx->execute_pending_jobs();
+        }
     }
 }
 

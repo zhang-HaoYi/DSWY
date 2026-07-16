@@ -8,6 +8,8 @@
 #include <mutex>
 #include <memory>
 
+namespace parser::html { class js_context; }
+
 namespace ui {
 
 /**
@@ -46,6 +48,10 @@ public:
     const scene& get_scene() const { return *m_scene; }
     scene* scene_ptr() { return m_scene.get(); }
 
+    // === JS 引擎 ===
+    void set_js_context(std::shared_ptr<parser::html::js_context> ctx) { m_js_context = std::move(ctx); }
+    parser::html::js_context* js_context() const { return m_js_context.get(); }
+
     // === 独立事件队列（线程安全）===
     void push_event(const ui_event& e);
     void push_event(ui_event&& e);
@@ -77,6 +83,7 @@ private:
     window_id m_id;
     std::unique_ptr<ui_window_adapter> m_adapter;
     std::unique_ptr<scene> m_scene;
+    std::shared_ptr<parser::html::js_context> m_js_context;
 
     std::mutex m_event_mutex;
     std::deque<ui_event> m_event_queue;

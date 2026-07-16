@@ -55,6 +55,13 @@ public:
      * @return 变量值，不存在返回 std::nullopt
      */
     virtual std::optional<std::string> get_global_string(const std::string& name) = 0;
+
+    /**
+     * @brief 执行待处理的 JS 任务（Promise 微任务等）
+     *
+     * 无任务时开销可忽略，应每帧调用一次。
+     */
+    virtual void execute_pending_jobs() {}
 };
 
 /**
