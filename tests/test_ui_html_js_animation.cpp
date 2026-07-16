@@ -177,6 +177,8 @@ static int run_visual_demo() {
     while (running && wm.window_count() > 0) {
         wm.process_events();
         wm.update(1.0f / 60.0f);
+        // 推进JS动画
+        js_ctx->evaluate_script("update_animations()");
         wm.render_all();
         ++frame;
         if (frame == 1 || frame == 60) {
