@@ -55,6 +55,12 @@ mylib_add_simple_test(test_thread       thread)
 mylib_add_simple_test(test_config       config)
 mylib_add_simple_test(test_parser       parser debug_test)
 mylib_add_simple_test(test_json_parser  parser debug_test)
+if(MYLIB_PARSER_ENABLE_JS)
+    target_link_libraries(test_parser PRIVATE qjs)
+    target_link_directories(test_parser PRIVATE "E:/Environment/c++/vcpkg/installed/x64-windows/debug/lib")
+    target_link_libraries(test_json_parser PRIVATE qjs)
+    target_link_directories(test_json_parser PRIVATE "E:/Environment/c++/vcpkg/installed/x64-windows/debug/lib")
+endif()
 mylib_add_simple_test(test_argparse     argparse debug_test)
 
 # ------------------------------------------------------------------------------

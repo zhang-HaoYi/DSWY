@@ -61,5 +61,9 @@ if(MYLIB_PARSER_ENABLE_JS AND MYLIB_DEP_QUICKJS_NG_FOUND)
     target_include_directories(mylib_parser PRIVATE
         "E:/Environment/c++/vcpkg/installed/x64-windows/include"
     )
-    target_link_libraries(mylib_parser PRIVATE qjs)
+    target_link_directories(mylib_parser PUBLIC
+        "E:/Environment/c++/vcpkg/installed/x64-windows/debug/lib"
+        "E:/Environment/c++/vcpkg/installed/x64-windows/lib"
+    )
+    target_link_libraries(mylib_parser PUBLIC qjs)
 endif()
