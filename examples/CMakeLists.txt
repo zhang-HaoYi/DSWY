@@ -21,5 +21,8 @@ target_link_libraries(ai_cli PRIVATE
     mylib_rhi_opengl
 )
 
+# docker-helper — Docker 容器管理平台（前端+后端架构）
+add_subdirectory(docker-helper)
+
 # my-cloud 私有云系统（客户端/服务器示例，测试已迁出）
 add_subdirectory(my-cloud)

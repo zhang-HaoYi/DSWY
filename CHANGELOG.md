@@ -3,7 +3,32 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.7.6
-**更新日期**: 2026-07-15
+**更新日期**: 2026-07-17
+
+---
+
+## [2026-07-17] - docker-helper 跨平台兼容性审查与 Linux 适配
+
+### 跨平台改进
+- **Linux 进程管道实现**：`src/communication/core/process_pipe.cpp` 中替换原 Linux 分支的“未实现”桩代码，使用 `fork()` + `execvp()` + `poll()` 实现完整的进程创建、标准 IO 重定向、读线程、停止、脱离、退出码获取等功能；子进程忽略 `SIGPIPE` 并恢复默认 `SIGINT`/`SIGTERM` 处理。
+- **Linux 系统库链接修复**：`cmake/ModuleHelpers.cmake` 调用 `mylib_link_platform_libs`；`cmake/Platform.cmake` 将 Linux 下 `pthread`/`dl`/`rt` 链接作用域改为 `PUBLIC`，确保静态库消费者正确继承。
+- **信号处理可靠性**：`examples/docker-helper/main.cpp` 在 Linux 分支改用 `sigaction` 注册 `SIGINT`/`SIGTERM`，替代 `signal()`。
+- **头文件完整性**：`main.cpp` 显式包含 `<cstdlib>` 和 `<cstring>`，保证 `std::system` 与 `std::memset` 的声明。
+
+### 缺陷修复
+- **`--port` 参数解析失效**：`args.get_or("port", 8080)` 未匹配 argparse 存储的 `--port` 键，已修正为 `args.get_or("--port", 8080)`。
+- **前端未向后端传递端口**：启动后端时参数列表仅含 `"server"`，导致后端始终使用默认端口；已修正为 `"server"`、`"--port"`、`std::to_string(port)`。
+- **浏览器访问 `localhost` 被拒绝**：后端原绑定 `127.0.0.1`，在 `localhost` 优先解析为 IPv6（`::1`）的系统上浏览器会显示“拒绝连接”。已改为绑定 `0.0.0.0`，并推荐直接使用 `127.0.0.1` 访问。
+
+### 文档
+- 新增 `examples/docker-helper/README.md`，包含项目说明、依赖、Windows/Linux 构建指南、运行方式及跨平台兼容性说明。
+
+### 文件
+- 修改：`examples/docker-helper/main.cpp`
+- 修改：`src/communication/core/process_pipe.cpp`
+- 修改：`cmake/ModuleHelpers.cmake`
+- 修改：`cmake/Platform.cmake`
+- 新增：`examples/docker-helper/README.md`
 
 ---
 

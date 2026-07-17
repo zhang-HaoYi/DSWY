@@ -90,7 +90,8 @@ function(mylib_link_platform_libs target)
             advapi32  # Advanced Windows API
         )
     elseif(MYLIB_PLATFORM_LINUX)
-        target_link_libraries(${target} PRIVATE
+        # 静态库消费者需要继承系统库，确保最终链接成功
+        target_link_libraries(${target} PUBLIC
             pthread   # POSIX线程
             dl        # 动态链接
             rt        # 实时扩展

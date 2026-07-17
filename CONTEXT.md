@@ -6,6 +6,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| docker-helper Linux 兼容 | ✅ | ProcessPipe Linux 实现、系统库链接修复、信号处理 sigaction、端口参数修复、Windows 构建与功能测试通过 |
 | AI 客户端框架 v2 | ✅ | 5后端统一HTTPS、SSE解析器、LRU缓存、并发池、注册式工厂 |
 | DX12 Compute Shader 全零诊断 | ✅ | fence同步修复、shader边界保护、诊断日志系统、确认问题在命令执行层 |
 | RHI 抽象去后端词汇 | ✅ | Step 9-10：GPU后端隔离、字形图集、公有头GL泄漏修复 |

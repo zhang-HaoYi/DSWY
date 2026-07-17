@@ -105,6 +105,7 @@ function(mylib_add_library)
     # 应用平台配置
     mylib_set_platform_definitions(${target_name})
     mylib_set_platform_compile_options(${target_name})
+    mylib_link_platform_libs(${target_name})
 
     # 更新模块计数
     math(EXPR MYLIB_CONFIGURED_MODULES_COUNT "${MYLIB_CONFIGURED_MODULES_COUNT} + 1")
