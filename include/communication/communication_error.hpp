@@ -32,6 +32,8 @@ enum class communication_error {
     model_not_found,        ///< 模型未找到
     whisper_not_available,  ///< Whisper 不可用
     aria2_not_available,    ///< aria2 不可用
+    docker_not_available,   ///< Docker 不可用
+    docker_command_failed,  ///< Docker 命令执行失败
     rpc_error,              ///< RPC 调用错误
     internal_error          ///< 内部错误
 };
@@ -64,6 +66,8 @@ inline std::string error_message(communication_error e) {
         case communication_error::model_not_found: return "模型未找到";
         case communication_error::whisper_not_available: return "Whisper 不可用";
         case communication_error::aria2_not_available: return "aria2 不可用";
+        case communication_error::docker_not_available: return "Docker 不可用";
+        case communication_error::docker_command_failed: return "Docker 命令执行失败";
         case communication_error::rpc_error: return "RPC 调用错误";
         case communication_error::internal_error: return "内部错误";
         default: return "未知通信错误";
@@ -84,12 +88,14 @@ inline mylib::error_code to_mylib_error(communication_error e) {
         case communication_error::model_not_found:
         case communication_error::whisper_not_available:
         case communication_error::aria2_not_available:
+        case communication_error::docker_not_available:
             return mylib::error_code::not_found;
         case communication_error::process_start_failed:
         case communication_error::venv_creation_failed:
         case communication_error::venv_delete_failed:
         case communication_error::download_failed:
         case communication_error::media_probe_failed:
+        case communication_error::docker_command_failed:
         case communication_error::rpc_error:
             return mylib::error_code::io_error;
         case communication_error::process_not_running:

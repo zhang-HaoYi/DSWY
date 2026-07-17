@@ -28,6 +28,7 @@ set(MYLIB_ALL_TARGETS
     mylib_office
     mylib_aria2
     mylib_ffmpeg
+    mylib_docker
     mylib_AI
     mylib_ai_network
     mylib_ai_network_gpu

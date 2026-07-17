@@ -73,6 +73,7 @@ mylib_add_simple_test(test_adb            adb)
 mylib_add_simple_test(test_python         python)
 mylib_add_simple_test(test_ffmpeg         ffmpeg)
 mylib_add_simple_test(test_ffmpeg_error   ffmpeg)
+mylib_add_simple_test(test_docker_ipc     docker debug_test)
 
 # httplib 对照测试（仅当依赖可用时编译）
 if(httplib_FOUND)

@@ -2,7 +2,7 @@
 
 ## 模块概述
 
-communication 模块提供进程间通信（IPC）和 Shell 命令执行功能，并包含 Python 集成、aria2 下载管理和 FFmpeg 封装三个子模块。封装了 Windows 平台的进程创建、管道通信等底层 API，提供简洁易用的 C++ 接口。
+communication 模块提供进程间通信（IPC）和 Shell 命令执行功能，并包含 Python 集成、aria2 下载管理、FFmpeg 封装和 Docker IPC 四个子模块。封装了 Windows 平台的进程创建、管道通信等底层 API，提供简洁易用的 C++ 接口。
 
 ### 主要功能
 
@@ -12,6 +12,7 @@ communication 模块提供进程间通信（IPC）和 Shell 命令执行功能�
 - **Python 集成**：Python 环境管理、虚拟环境、脚本执行（子模块）
 - **aria2 下载**：多协议下载任务管理（子模块）
 - **FFmpeg 封装**：视频/音频处理与转换（子模块）
+- **Docker IPC**：Docker 命令透传与常用命令封装，Linux 完整实现、Windows 空桩（子模块）
 
 ---
 
@@ -48,8 +49,10 @@ communication/
 │   └── types.hpp             # 类型定义
 ├── aria2/                    # aria2 下载子模块
 │   └── aria2_rpc.hpp         # aria2 RPC 客户端
-└── ffmpeg/                   # FFmpeg 封装子模块
-    └── ffmpeg_wrapper.hpp    # FFmpeg 封装器
+├── ffmpeg/                   # FFmpeg 封装子模块
+│   └── ffmpeg_wrapper.hpp    # FFmpeg 封装器
+└── docker/                   # Docker IPC 子模块
+    └── docker_ipc.hpp        # Docker IPC 客户端
 ```
 
 ---
@@ -183,6 +186,10 @@ communication_module.hpp
 ### FFmpeg 子模块
 
 提供 FFmpeg C++ 封装，实现视频/音频处理和转换功能。详见 [ffmpeg/README.md](ffmpeg/README.md)。
+
+### Docker IPC 子模块
+
+提供 Docker 命令透传与容器、镜像、网络等常用命令封装。Linux 平台完整实现，Windows 平台保留一致 API 但内部为空桩。所有接口返回 `mylib::result<T, docker_error>`，并通过单一 `docker` 字段校验、危险模式过滤、`sudo` 提权白名单等机制保障命令安全。详见 [docker/README.md](docker/README.md)。
 
 ---
 

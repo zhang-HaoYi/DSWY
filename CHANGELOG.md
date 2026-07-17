@@ -2,8 +2,45 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.7.6
+**最新版本**: 1.7.7
 **更新日期**: 2026-07-17
+
+---
+
+## [2026-07-17] - 新增 Docker IPC 子模块
+
+### 新增功能
+- **Docker 进程间通信子模块**：在 `communication` 模块下新增 `docker` 子模块，仿 aria2c 进程间通信架构实现。
+  - 支持接收字符串格式 Docker 命令并透传到 Docker 环境执行；
+  - 封装容器管理（`run`/`ps`/`start`/`stop`/`rm`/`exec`/`logs`/`inspect`）、镜像操作（`pull`/`build`/`rm`/`list`）、网络配置（`create`/`rm`/`list`/`inspect`）等常用命令；
+  - 所有公共 API 统一返回 `mylib::result<T, docker_error>`，提供 ADL 中文错误描述；
+  - Linux 平台通过 `popen` 真实执行 Docker CLI；Windows 平台保留完全一致 API，内部为空桩，返回 `unsupported_platform`。
+
+### 安全机制
+- **单一 `docker` 字段校验**：`execute_raw` 强制要求命令中 whole-word 的 `docker` 仅出现一次，防止多命令拼接注入；
+- **危险模式过滤**：拦截包含 `rm -rf /`、`dd if=`、`mkfs`、`fdisk`、`fork` 炸弹、关机等高破坏性模式的命令；
+- **`sudo` 提权白名单**：`sudo docker ...` 场景下仅允许执行安全的子命令（如 `run`、`ps`、`images`、`pull`、`network` 等），默认禁止 `exec` 等高风险子命令。
+
+### 测试
+- 新增 `tests/test_docker_ipc.cpp`，使用 `debug::test` 框架覆盖 Windows 空桩、命令安全校验、Linux 真实执行等场景。
+
+### 文档
+- 新增 `include/communication/docker/README.md`；
+- 更新 `include/communication/README.md`、`README.md`、`CONTEXT.md`。
+
+### 文件
+- 新增：`include/communication/docker/*.hpp`
+- 新增：`include/communication/docker/detail/*.hpp`
+- 新增：`src/communication/docker/*.cpp`
+- 新增：`src/communication/docker/CMakeLists.txt`
+- 新增：`tests/test_docker_ipc.cpp`
+- 修改：`src/communication/CMakeLists.txt`
+- 修改：`include/communication/communication_module.hpp`
+- 修改：`include/communication/communication_error.hpp`
+- 修改：`tests/CMakeLists.txt`
+- 修改：`CMakeLists.txt`
+- 修改：`README.md`
+- 修改：`CONTEXT.md`
 
 ---
 

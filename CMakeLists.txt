@@ -107,7 +107,7 @@ set(_MYLIB_UMBRELLA_SUBTARGETS
     mylib_rhi       mylib_rhi_dx12      mylib_rhi_opengl
     mylib_UI        mylib_ui_sdl2       mylib_ui_rhi      mylib_ui_core
     mylib_module_loader
-    mylib_python    mylib_aria2        mylib_ffmpeg
+    mylib_python    mylib_aria2        mylib_ffmpeg    mylib_docker
 )
 set(_MYLIB_UMBRELLA_LIBS "")
 foreach(_t ${_MYLIB_UMBRELLA_SUBTARGETS})

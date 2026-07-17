@@ -11,6 +11,7 @@
 #include "process_pipe.hpp"
 #include "shell.hpp"
 #include "whisper/whisper_wrapper.hpp"
+#include "docker/docker_ipc.hpp"
 
 namespace comm {
 

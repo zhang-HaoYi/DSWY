@@ -98,7 +98,7 @@ cmake --preset x64-debug-manifest
 | `mylib_parser` | 文本解析统一模块 | STATIC |
 | `mylib_thread` | 线程池 | HEADER_ONLY |
 | `mylib_network` | 网络通信 | STATIC |
-| `mylib_communication` | IPC/Python/aria2/FFmpeg/Whisper | STATIC |
+| `mylib_communication` | IPC/Python/aria2/FFmpeg/Whisper/Docker | STATIC |
 | `mylib_adb` | ADB 设备管理 | STATIC |
 | `mylib_AI` | LLM 客户端 | STATIC |
 | `mylib_ai_network` | 神经网络框架 | STATIC |
@@ -117,6 +117,7 @@ cmake --preset x64-debug-manifest
 | `mylib_aria2` | aria2 下载 | STATIC |
 | `mylib_ffmpeg` | FFmpeg 处理 | STATIC |
 | `mylib_whisper` | Whisper 语音识别 | STATIC |
+| `mylib_docker` | Docker IPC：命令透传与容器/镜像/网络封装 | STATIC |
 
 ## 模块列表
 

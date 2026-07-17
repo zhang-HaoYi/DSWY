@@ -47,6 +47,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | 测试报告生成器 | ✅ | 新增 test_report_generator，支持文本/HTML 格式报告输出；6/6 报告生成器测试通过 |
 | parser 文本解析模块 | ✅ | 统一解析层：HTML 宽容解析/DOM 树/序列化、JS 桥接（QuickJS 条件编译）、通用文本流、JSON 预留；31 项测试通过；开发手册 docs/development/parser/ |
 | Window UI HTML 布局保存/加载器 | ✅ | HTML 文本化布局桥接层、样式同步、容器子控件嵌套序列化、自绘制标题栏可视化测试；13/13 单元测试通过 |
+| Docker IPC 子模块 | ✅ | 仿 aria2c 架构 Docker 进程间通信，字符串命令透传 + 容器/镜像/网络封装；Linux 完整实现、Windows 空桩；单一 docker 字段、危险模式过滤、sudo 白名单；统一 `mylib::result<T, docker_error>` |
 | argparse 模块完整迁移 | ✅ | 在 `parser::argparse` 下实现完整命令行解析器、支持位置参数/选项/类型转换/默认值/必选检查/布尔标志/帮助信息、30项测试通过、向后兼容、ai_cli验证通过 |
 | JSON 本地化 + QuickJS-ng 引擎集成 | ✅ | parser::json 完整实现（json_value + 递归下降解析器 + 50项测试）、QuickJS-ng[libc] 桥接（quickjs_ng_context + JSClass 回调机制）、JS 动画桥接器（js_animation_bridge）、事件循环集成（execute_pending_jobs）、dock_layout 迁移至 parser::json、nlohmann_compat.h 兼容层；71项测试通过 |
 
@@ -100,6 +101,7 @@ Parser JS: js_bridge → quickjs_ng_context → js_animation_bridge → animatio
 | Parser | `include/parser/parser_error.hpp`、`include/parser/core/text_stream.h`、`include/parser/html/dom_node.h`、`html_parser.h`、`js_bridge.h`、`serializer.h` |
 | Parser JS | `include/parser/html/js_bridge.h`、`include/parser/html/quickjs_ng_context.h`、`include/UI/Window/html/js_animation_bridge.h` |
 | 测试 | `tests/test_*.cpp`（52 个测试程序）、`include/debug/test.hpp`（debug::test 框架入口）、`include/debug/test/test_assertions.h` |
+| Docker IPC | `include/communication/docker/docker_ipc.hpp`、`include/communication/docker/docker_error.hpp`、`include/communication/docker/detail/docker_transport.hpp`、`src/communication/docker/docker_ipc.cpp` |
 
 ## 开发环境
 
