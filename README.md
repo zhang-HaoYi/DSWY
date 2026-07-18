@@ -929,6 +929,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | Message Node 第三方库剥离 | ✅ 完成 | httplib 替换为自实现网络库、组播发现、跨进程通信、14 项测试通过 |
 | my-cloud 私有云系统 | ✅ 完成 | 分离架构(客户端+服务器)、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
 | debug::test 单元测试框架 | ✅ 完成 | 自动注册、EXPECT_*/ASSERT_* 宏族、断言失败附带调用栈、全局崩溃拦截、死亡测试；51 个测试程序迁移到 tests/ |
+| Windows 编译修复 | ✅ 完成 | platform.hpp 添加 Windows socklen_t typedef，result.hpp/parser_error.hpp 添加 MSVC 警告抑制；docker-helper Windows 构建零 error 零 warning |
 
 ## 许可证
 

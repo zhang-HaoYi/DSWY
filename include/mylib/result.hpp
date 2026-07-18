@@ -88,6 +88,10 @@ constexpr bool is_success(E e) noexcept {
 // ==============================================================================
 // result<T, E> - 统一返回值包装
 // ==============================================================================
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4068) // 未知的杂注"GCC"
+#endif
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wchanges-meaning"
 template<typename T, typename E = error_code>
@@ -189,5 +193,8 @@ private:
     std::string message_;
 };
 #pragma GCC diagnostic pop
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 } // namespace mylib

@@ -41,6 +41,7 @@
 #if NETWORK_PLATFORM_WINDOWS
     #include <winsock2.h>
     #pragma comment(lib, "ws2_32.lib")
+    typedef int socklen_t;
     typedef UINT_PTR socket_handle_type;
     #define SOCKET_INVALID static_cast<socket_handle_type>(~0)
 #else

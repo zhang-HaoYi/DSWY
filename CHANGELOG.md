@@ -7,6 +7,19 @@
 
 ---
 
+## [2026-07-18] - Windows 编译修复与跨平台兼容性提升
+
+### 缺陷修复
+- **Windows `socklen_t` 类型缺失**：`include/network/platform.hpp` 中为 Windows 平台添加 `typedef int socklen_t`，修复 `udp_socket.cpp` 与 `tcp_server.cpp` 中 `getsockname` 调用的编译错误。
+- **MSVC GCC pragma 警告噪音**：`include/mylib/result.hpp` 与 `include/parser/parser_error.hpp` 中使用 `#pragma warning(disable: 4068)` 包裹 `#pragma GCC diagnostic`，消除 MSVC 下「未知的杂注"GCC"」警告输出。
+
+### 文件
+- 修改：`include/network/platform.hpp`
+- 修改：`include/mylib/result.hpp`
+- 修改：`include/parser/parser_error.hpp`
+
+---
+
 ## [2026-07-18] - docker-helper Linux 编译修复与跨平台稳定性提升
 
 ### 缺陷修复

@@ -93,10 +93,17 @@ public:
         return value_.has_value() ? *value_ : default_val;
     }
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4068)
+#endif
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wchanges-meaning"
     error error() const noexcept { return error_; }
 #pragma GCC diagnostic pop
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
     const std::string& message() const noexcept { return message_; }
 
     std::string error_string() const {

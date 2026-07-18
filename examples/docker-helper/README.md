@@ -124,6 +124,8 @@ cmake --build build --target docker-helper
 4. **Linux 系统库未链接**：`cmake/ModuleHelpers.cmake` 未调用 `mylib_link_platform_libs`，导致 Linux 下 `pthread`/`dl`/`rt` 缺失；已修复并将 Linux 系统库链接作用域设为 `PUBLIC`，确保静态库消费者正确继承。
 5. **信号处理可靠性**：Linux 下改用 `sigaction` 替代 `signal` 注册 `SIGINT`/`SIGTERM`。
 6. **显式包含 `<cstdlib>` 与 `<cstring>`**：为 `std::system` 和 `std::memset` 提供标准头文件保证。
+7. **Windows `socklen_t` 类型缺失**：Linux 编译修复引入的 POSIX 类型 `socklen_t` 在 Windows 上未定义；已在 `include/network/platform.hpp` 中为 Windows 平台添加 `typedef int socklen_t`，修复 `udp_socket.cpp` 与 `tcp_server.cpp` 编译错误。
+8. **MSVC GCC pragma 警告噪音**：`#pragma GCC diagnostic` 在 MSVC 下产生大量「未知的杂注"GCC"」警告；已在 `result.hpp` 与 `parser_error.hpp` 中使用 `#pragma warning(disable: 4068)` 包裹，消除警告输出。
 
 ### 大小写敏感路径检查
 

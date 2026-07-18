@@ -50,6 +50,7 @@ C++ 工具库，含 AI网络、RHI渲染、Audio音频、CV视觉、兼容层、
 | Docker IPC 子模块 | ✅ | 仿 aria2c 架构 Docker 进程间通信，字符串命令透传 + 容器/镜像/网络封装；Linux 完整实现、Windows 空桩；单一 docker 字段、危险模式过滤、sudo 白名单；统一 `mylib::result<T, docker_error>` |
 | argparse 模块完整迁移 | ✅ | 在 `parser::argparse` 下实现完整命令行解析器、支持位置参数/选项/类型转换/默认值/必选检查/布尔标志/帮助信息、30项测试通过、向后兼容、ai_cli验证通过 |
 | JSON 本地化 + QuickJS-ng 引擎集成 | ✅ | parser::json 完整实现（json_value + 递归下降解析器 + 50项测试）、QuickJS-ng[libc] 桥接（quickjs_ng_context + JSClass 回调机制）、JS 动画桥接器（js_animation_bridge）、事件循环集成（execute_pending_jobs）、dock_layout 迁移至 parser::json、nlohmann_compat.h 兼容层；71项测试通过 |
+| Windows 编译修复 | ✅ | platform.hpp 添加 Windows socklen_t typedef，result.hpp/parser_error.hpp 添加 MSVC 警告抑制；docker-helper Windows 构建零 error 零 warning |
 
 ## 进行中
 
