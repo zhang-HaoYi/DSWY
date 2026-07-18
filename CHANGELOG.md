@@ -3,7 +3,39 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.7.7
-**更新日期**: 2026-07-17
+**更新日期**: 2026-07-18
+
+---
+
+## [2026-07-18] - docker-helper Linux 编译修复与跨平台稳定性提升
+
+### 缺陷修复
+- **message_bus 默认构造函数 GCC 编译失败**：`include/message/core/message_bus.h` 中将 `explicit message_bus(config cfg = {})` 拆分为默认构造函数与显式带参构造函数，并在 `src/message/core/message_bus.cpp` 中实现，解决 GCC 对默认参数列表初始化的兼容性问题。
+- **parser/result 中 `error()` 与 `error` 类型命名冲突**：`include/parser/parser_error.hpp` 与 `include/mylib/result.hpp` 使用 GCC 诊断指令消除 `-Wchanges-meaning` 错误，保持 API 不变，确保 Windows 与 Linux 行为一致。
+- **Linux 网络层类型不匹配**：
+  - `src/network/platform.cpp` 中将 `size_t*` 到 `socklen_t*` 的非法 `static_cast` 改为使用局部 `socklen_t` 变量中转；
+  - `src/network/tcp_server.cpp` 与 `src/network/udp_socket.cpp` 中 `getsockname` 的 `addr_len` 参数改为 `socklen_t` 类型。
+- **`EOPNOTSUPP`/`ENOTSUP` 重复 case 值**：`src/network/platform.cpp` 在 Linux 分支中通过 `#if EOPNOTSUPP != ENOTSUP` 避免重复 case 导致的编译错误。
+- **url_parser 缺失 `<cstdint>`**：`include/network/core/url_parser.hpp` 与 `src/network/core/url_parser.cpp` 显式包含 `<cstdint>`，修复 GCC 下 `uint16_t` 未定义的问题。
+- **multicast_discovery Windows 专属 API**：`src/network/core/multicast_discovery.cpp` 在 Linux 分支使用 POSIX `inet_pton` 替代 Windows `InetPtonA`。
+
+### 构建与版本控制
+- `.gitignore` 新增 `build-linux/` 与 `.trae/`，确保 Linux 构建产物与 IDE 元数据不进入版本控制。
+- `README.md` 更新版本号与发布日期，并新增「示例程序」章节。
+
+### 文件
+- 修改：`include/message/core/message_bus.h`
+- 修改：`src/message/core/message_bus.cpp`
+- 修改：`include/parser/parser_error.hpp`
+- 修改：`include/mylib/result.hpp`
+- 修改：`src/network/platform.cpp`
+- 修改：`src/network/tcp_server.cpp`
+- 修改：`src/network/udp_socket.cpp`
+- 修改：`include/network/core/url_parser.hpp`
+- 修改：`src/network/core/url_parser.cpp`
+- 修改：`src/network/core/multicast_discovery.cpp`
+- 修改：`.gitignore`
+- 修改：`README.md`
 
 ---
 

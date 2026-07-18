@@ -32,6 +32,11 @@ Thumbs.db
 
 # Resource files (too large, self-configure)
 res/
+!examples/docker-helper/res/
+!examples/docker-helper/res/docker-web.html
+
+# Backup files
+*.bak
 
 # Agent workspace
 .mimocode/

@@ -2,8 +2,8 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.7.6
-**更新日期**: 2026-07-15
+**版本**: 1.7.7
+**更新日期**: 2026-07-18
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -181,6 +181,14 @@ cmake --preset x64-debug-manifest
 | `mylib_ffmpeg` | FFmpeg 处理 | STATIC |
 | `mylib_whisper` | Whisper 语音识别 | STATIC |
 | `mylib_docker` | Docker IPC：命令透传与容器/镜像/网络封装 | STATIC |
+
+## 示例程序
+
+| 示例 | 说明 | 路径 |
+|------|------|------|
+| [docker-helper](examples/docker-helper/README.md) | Docker 容器管理平台：前端+后端分离架构，HTTP 服务托管 Web 管理界面 | `examples/docker-helper/` |
+| [ai_cli](examples/ai_cli/README.md) | AI 统一命令行工具：聊天、训练、推理、模型管理 | `examples/ai_cli/` |
+| [my-cloud](examples/my-cloud/README.md) | 私有云系统客户端/服务器示例 | `examples/my-cloud/` |
 
 ## 模块列表
 

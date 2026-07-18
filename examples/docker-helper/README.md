@@ -85,6 +85,30 @@ cmake --build build --target docker-helper
 - `status`：查看后端运行状态。
 - `help`：显示帮助信息。
 
+## Web 前端 API 约定
+
+`docker-web.html` 已重构为**API 优先、本地演示数据兜底**的架构。页面加载时会依次尝试调用以下 REST API，若后端尚未实现或请求失败，则自动使用 `FALLBACK_DATA` 中的本地数据，保证页面始终可渲染。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/containers` | 获取容器列表 |
+| GET | `/api/images` | 获取镜像列表 |
+| GET | `/api/volumes` | 获取数据卷列表 |
+| GET | `/api/networks` | 获取网络列表 |
+| GET | `/api/metrics` | 获取 CPU/内存历史指标 |
+| GET | `/api/logs/{container}` | 获取指定容器日志 |
+| POST | `/api/containers/{id}/start` | 启动容器 |
+| POST | `/api/containers/{id}/stop` | 停止容器 |
+| POST | `/api/containers/{id}/restart` | 重启容器 |
+| POST | `/api/containers/{id}/pause` | 暂停容器 |
+| POST | `/api/containers/{id}/unpause` | 恢复容器 |
+| DELETE | `/api/containers/{id}` | 删除容器 |
+| POST | `/api/containers` | 创建容器（请求体：`{name, image}`） |
+| POST | `/api/images/pull` | 拉取镜像（请求体：`{name, tag}`） |
+| POST | `/api/terminal` | 执行容器命令（请求体：`{container, cmd}`） |
+
+> **注意**：当前阶段后端仅提供 `/health`、`/docker-web`、`/shutdown` 等基础接口，上述 `/api/*` 端点由后续开发实现。前端已预留好数据交互逻辑，后端实现后页面会自动切换到真实数据。
+
 ## 跨平台兼容性说明
 
 | 平台 | 状态 | 说明 |
