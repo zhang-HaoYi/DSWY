@@ -30,7 +30,8 @@ public:
         consumer_mode mode = consumer_mode::single;                         ///< 消费者模式
     };
 
-    explicit message_bus(config cfg = {});
+    message_bus();
+    explicit message_bus(config cfg);
     ~message_bus();
 
     // ======================== 发布/订阅 ========================

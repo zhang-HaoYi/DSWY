@@ -2,6 +2,10 @@
 
 namespace message::core {
 
+message_bus::message_bus()
+    : message_bus(config{})
+{}
+
 message_bus::message_bus(config cfg)
     : cfg_(cfg)
 {}

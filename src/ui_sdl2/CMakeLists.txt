@@ -35,12 +35,24 @@ endif()
 
 target_link_libraries(mylib_ui_sdl2
     PUBLIC mylib_UI
-    PRIVATE mylib_message 
+    PRIVATE mylib_message
     SDL2::SDL2
     SDL2::SDL2main
-    SDL2_image::SDL2_image
-    SDL2_ttf::SDL2_ttf
 )
+
+# SDL2_image 目标名兼容（vcpkg 静态库使用 -static 后缀）
+if(TARGET SDL2_image::SDL2_image)
+    target_link_libraries(mylib_ui_sdl2 PRIVATE SDL2_image::SDL2_image)
+elseif(TARGET SDL2_image::SDL2_image-static)
+    target_link_libraries(mylib_ui_sdl2 PRIVATE SDL2_image::SDL2_image-static)
+endif()
+
+# SDL2_ttf 目标名兼容
+if(TARGET SDL2_ttf::SDL2_ttf)
+    target_link_libraries(mylib_ui_sdl2 PRIVATE SDL2_ttf::SDL2_ttf)
+elseif(TARGET SDL2_ttf::SDL2_ttf-static)
+    target_link_libraries(mylib_ui_sdl2 PRIVATE SDL2_ttf::SDL2_ttf-static)
+endif()
 
 set_target_properties(mylib_ui_sdl2 PROPERTIES
     POSITION_INDEPENDENT_CODE ON

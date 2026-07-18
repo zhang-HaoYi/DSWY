@@ -8,6 +8,7 @@
 #include <sstream>
 #include <cctype>
 #include <iomanip>
+#include <cstdint>
 
 namespace network::http {
 

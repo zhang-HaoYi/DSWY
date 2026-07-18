@@ -214,7 +214,6 @@ public:
         }
     }
 
-    // ===== 事件处理 =====
     bool on_mouse_down(ui_event& e) override {
         if (!enabled_ || !visible_) return false;
         auto* m = e.mouse();
@@ -231,15 +230,14 @@ public:
         if (!m) return false;
         if (is_mouse_down_) {
             is_mouse_down_ = false;
-            if (hit_test(m->x, m->y)) {
-                state_ = control_state::hovered;
-                do_click();
-                return true;
-            }
-            state_ = control_state::normal;
+            bool inside = hit_test(m->x, m->y);
+            state_ = inside ? control_state::hovered : control_state::normal;
+            if (inside) do_click();
+            return true;
         }
         return false;
     }
+
 
     bool on_mouse_enter() override {
         if (!enabled_ || !visible_) return false;

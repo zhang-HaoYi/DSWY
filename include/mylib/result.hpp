@@ -88,6 +88,8 @@ constexpr bool is_success(E e) noexcept {
 // ==============================================================================
 // result<T, E> - 统一返回值包装
 // ==============================================================================
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wchanges-meaning"
 template<typename T, typename E = error_code>
 class result {
 public:
@@ -186,5 +188,6 @@ private:
     E error_;
     std::string message_;
 };
+#pragma GCC diagnostic pop
 
 } // namespace mylib

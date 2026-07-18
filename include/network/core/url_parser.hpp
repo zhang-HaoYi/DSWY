@@ -9,6 +9,7 @@
 
 #include <string>
 #include <map>
+#include <cstdint>
 #include "config.hpp"
 
 namespace network::http {

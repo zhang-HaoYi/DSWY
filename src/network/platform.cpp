@@ -45,7 +45,10 @@ platform_error map_last_error(int err = -1) {
 #endif
             return platform_error::would_block;
         case EOPNOTSUPP:
-        case ENOTSUP:           return platform_error::operation_not_supported;
+#if EOPNOTSUPP != ENOTSUP
+        case ENOTSUP:
+#endif
+            return platform_error::operation_not_supported;
         default:                return platform_error::unknown_error;
     }
 #endif
@@ -397,8 +400,9 @@ platform_result<socket_handle_type> accept_socket(socket_handle_type sock, void*
     return platform_result<socket_handle_type>::success(
         static_cast<socket_handle_type>(client));
 #else
-    int client = accept(static_cast<int>(sock), static_cast<sockaddr*>(addr),
-                        static_cast<socklen_t*>(addr_len));
+    socklen_t len = static_cast<socklen_t>(*addr_len);
+    int client = accept(static_cast<int>(sock), static_cast<sockaddr*>(addr), &len);
+    *addr_len = static_cast<size_t>(len);
     if (client < 0) {
         return platform_result<socket_handle_type>::failure(
             map_last_error(),
@@ -445,8 +449,11 @@ int receive_from_socket(socket_handle_type sock, void* sender, size_t* sender_le
     *sender_len = static_cast<size_t>(len);
     return result;
 #else
-    return recvfrom(static_cast<int>(sock), buffer, buffer_size, 0,
-                    static_cast<sockaddr*>(sender), static_cast<socklen_t*>(sender_len));
+    socklen_t len = static_cast<socklen_t>(*sender_len);
+    int result = recvfrom(static_cast<int>(sock), buffer, buffer_size, 0,
+                          static_cast<sockaddr*>(sender), &len);
+    *sender_len = static_cast<size_t>(len);
+    return result;
 #endif
 }
 

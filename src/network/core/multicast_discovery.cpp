@@ -46,7 +46,11 @@ void multicast_discovery::start(const std::string& node_name,
 
     // 加入组播组
     struct ip_mreq mreq;
+#if NETWORK_PLATFORM_WINDOWS
     if (InetPtonA(AF_INET, config_.multicast_group.c_str(), &mreq.imr_multiaddr) != 1) {
+#else
+    if (inet_pton(AF_INET, config_.multicast_group.c_str(), &mreq.imr_multiaddr) != 1) {
+#endif
         mreq.imr_multiaddr.s_addr = INADDR_ANY;
     }
     mreq.imr_interface.s_addr = INADDR_ANY;

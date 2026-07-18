@@ -69,7 +69,7 @@ platform_result<void> udp_socket::bind(uint16_t port, const std::string& host) {
     // 如果 port=0，获取实际绑定的端口
     if (port == 0) {
         struct sockaddr_in addr;
-        int addr_len = sizeof(addr);
+        socklen_t addr_len = sizeof(addr);
         if (getsockname(handle_, reinterpret_cast<struct sockaddr*>(&addr), &addr_len) == 0) {
             bound_port_ = ntohs(addr.sin_port);
         } else {

@@ -6,43 +6,116 @@
   "dependencies": [
     "nlohmann-json",
     "cpp-httplib",
-    "openssl",
-    "opengl",
-    "glew",
-    "glfw3",
-    "zlib",
-    "bzip2",
-    "liblzma",
-    "libpng",
-    "libwebp",
-    "tiff",
-    "freetype",
-    "brotli",
+    {
+      "name": "openssl",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "opengl",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "glew",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "glfw3",
+      "default-features": false,
+      "features": ["wayland"],
+      "platform": "linux"
+    },
+    {
+      "name": "glfw3",
+      "platform": "windows"
+    },
+    {
+      "name": "zlib",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "bzip2",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "liblzma",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "libpng",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "libwebp",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "tiff",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "freetype",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "brotli",
+      "platform": "linux | windows"
+    },
     {
       "name": "sdl2",
-      "default-features": false
+      "default-features": false,
+      "features": ["x11", "wayland"],
+      "platform": "linux"
+    },
+    {
+      "name": "sdl2",
+      "default-features": false,
+      "platform": "windows"
     },
     {
       "name": "sdl2-image",
       "default-features": false,
-      "features": ["libjpeg-turbo", "libwebp"]
+      "features": ["libjpeg-turbo", "libwebp", "tiff"],
+      "platform": "linux"
+    },
+    {
+      "name": "sdl2-image",
+      "default-features": false,
+      "features": ["libjpeg-turbo", "libwebp", "tiff"],
+      "platform": "windows"
     },
     {
       "name": "sdl2-ttf",
       "default-features": false,
-      "features": ["harfbuzz"]
+      "features": ["harfbuzz"],
+      "platform": "linux"
+    },
+    {
+      "name": "sdl2-ttf",
+      "default-features": false,
+      "features": ["harfbuzz"],
+      "platform": "windows"
     },
     {
       "name": "sdl2-mixer",
       "default-features": false,
-      "features": ["libogg", "mpg123", "flac"]
+      "features": ["mpg123", "libflac"]
     },
     {
-      "name": "opencv",
+      "name": "opencv4",
       "default-features": false,
-      "features": ["imgproc", "imgcodecs", "highgui"]
+      "features": ["highgui", "gtk"],
+      "platform": "linux"
     },
-    "opencl",
+    {
+      "name": "opencv4",
+      "default-features": false,
+      "features": ["highgui"],
+      "platform": "windows"
+    },
+    {
+      "name": "opencl",
+      "platform": "linux | windows"
+    },
     {
       "name": "directx-headers",
       "platform": "windows"
@@ -51,6 +124,12 @@
       "name": "quickjs-ng",
       "default-features": false,
       "features": ["libc"]
+    }
+  ],
+  "overrides": [
+    {
+      "name": "quickjs-ng",
+      "version": "0.15.1"
     }
   ]
 }

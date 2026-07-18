@@ -42,29 +42,23 @@ static void ensure_class_registered(JSRuntime* rt) {
     if (g_registered_runtimes.count(rt)) return;
     g_registered_runtimes.insert(rt);
 
+    JSClassDef def;
+    memset(&def, 0, sizeof(def));
+    def.class_name = "CppCallback";
+    def.call = js_class_call;
+
     if (g_callback_class_id == 0) {
-        JSClassDef def;
-        memset(&def, 0, sizeof(def));
-        def.class_name = "CppCallback";
-        def.call = js_class_call;
         JS_NewClassID(rt, &g_callback_class_id);
         JS_NewClass(rt, g_callback_class_id, &def);
     } else {
-        // 已有 class ID，只需在新 runtime 中注册
-        JSClassDef def;
-        memset(&def, 0, sizeof(def));
-        def.class_name = "CppCallback";
-        def.call = js_class_call;
         JS_NewClass(rt, g_callback_class_id, &def);
     }
 }
 
 static JSValue create_bound_function(JSContext* ctx, JSRuntime* rt, const std::string& name) {
     ensure_class_registered(rt);
-
     JSValue proto = JS_NewObjectClass(ctx, g_callback_class_id);
     JS_SetClassProto(ctx, g_callback_class_id, proto);
-
     JSValue obj = JS_NewObjectClass(ctx, g_callback_class_id);
     JS_SetPropertyStr(ctx, obj, "funcName", JS_NewString(ctx, name.c_str()));
     return obj;

@@ -35,6 +35,69 @@ cmake --build build
 - **C++ 标准**: C++20
 - **包管理器**: vcpkg（可选，不传入工具链文件则跳过vcpkg）
 
+### Linux 系统依赖
+
+在 Ubuntu/Debian 上构建前，需安装以下系统开发库：
+
+```bash
+# 基础构建工具
+sudo apt-get install -y build-essential cmake pkg-config
+
+# OpenGL / GLEW / GLFW 依赖
+sudo apt-get install -y libgl-dev libglx-dev libegl-dev libgles-dev libglu1-mesa-dev
+
+# X11 开发库（SDL2、GLFW、OpenCV GTK 后端需要）
+sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+    libxi-dev libxinerama-dev libxft-dev libxtst-dev
+
+# Wayland 开发库（SDL2/GLFW Wayland 后端需要）
+sudo apt-get install -y libwayland-dev libxkbcommon-dev
+
+# GTK3 开发库（OpenCV highgui 后端需要）
+sudo apt-get install -y libgtk-3-dev
+
+# 构建工具（vcpkg 依赖的 autotools）
+sudo apt-get install -y autoconf autoconf-archive automake libtool
+
+# Python venv（vcpkg 构建 libsystemd 需要）
+sudo apt-get install -y python3-venv python3-dev
+```
+
+或使用一键安装命令：
+
+```bash
+sudo apt-get install -y build-essential cmake pkg-config \
+    libgl-dev libglx-dev libegl-dev libgles-dev libglu1-mesa-dev \
+    libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+    libxi-dev libxinerama-dev libxft-dev libxtst-dev \
+    libwayland-dev libxkbcommon-dev \
+    libgtk-3-dev \
+    autoconf autoconf-archive automake libtool \
+    python3-venv python3-dev
+```
+
+### Linux 构建命令
+
+```bash
+# 设置代理（如需要）
+export HTTP_PROXY="http://127.0.0.1:26561"
+export HTTPS_PROXY="http://127.0.0.1:26561"
+
+# 配置（清单模式 + 测试 + 示例）
+cmake -B build-linux -G "Unix Makefiles" \
+    -DCMAKE_TOOLCHAIN_FILE=~/git/vcpkg/scripts/buildsystems/vcpkg.cmake \
+    -DVCPKG_INSTALLED_DIR=/tmp/mylib-vcpkg-installed \
+    -DMYLIB_VCPKG_MANIFEST_MODE=ON \
+    -DMYLIB_BUILD_TESTS=ON \
+    -DMYLIB_BUILD_EXAMPLES=ON \
+    -DCMAKE_BUILD_TYPE=Debug
+
+# 编译
+cmake --build build-linux -j$(nproc)
+```
+
+> **注意**：项目路径包含中文字符时，需设置 `-DVCPKG_INSTALLED_DIR` 指向纯 ASCII 路径，避免 meson (Python) 编码错误。
+
 ## CMake 构建配置
 
 ### vcpkg 集成

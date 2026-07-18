@@ -1,5 +1,6 @@
 # Build directories
 build/
+build-linux/
 out/
 cmake-build-*/
 
@@ -34,6 +35,7 @@ res/
 
 # Agent workspace
 .mimocode/
+.trae/
 
 # CMake generated
 CMakeCache.txt
