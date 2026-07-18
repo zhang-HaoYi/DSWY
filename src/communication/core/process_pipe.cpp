@@ -500,45 +500,57 @@ void ProcessPipe::stop() {
 }
 
 void ProcessPipe::detach() {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::thread read_thread;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
 
-    if (!impl_->is_running) {
-        return;
-    }
+        if (!impl_->is_running) {
+            return;
+        }
 
-    print(MES::_inf, "<ProcessPipe> 正在脱离进程...");
+        print(MES::_inf, "<ProcessPipe> 正在脱离进程...");
 
-    impl_->detached = true;
-    impl_->is_running = false;
+        impl_->detached = true;
+        impl_->is_running = false;
 
-    // 关闭管道写端（不再需要写入）
-    if (impl_->hChildStd_IN_Wr) {
-        CloseHandle(impl_->hChildStd_IN_Wr);
-        impl_->hChildStd_IN_Wr = nullptr;
+        // 关闭管道写端（不再需要写入）
+        if (impl_->hChildStd_IN_Wr) {
+            CloseHandle(impl_->hChildStd_IN_Wr);
+            impl_->hChildStd_IN_Wr = nullptr;
+        }
+
+        // 转移线程所有权，避免在持有锁时 join 导致死锁
+        if (impl_->read_thread.joinable()) {
+            read_thread = std::move(impl_->read_thread);
+        }
     }
 
     // 等待读线程退出（管道关闭后读线程会自然结束）
-    if (impl_->read_thread.joinable()) {
-        impl_->read_thread.join();
+    if (read_thread.joinable()) {
+        read_thread.join();
     }
 
-    // 关闭读端管道句柄
-    auto close_handle = [](HANDLE& h) {
-        if (h && h != INVALID_HANDLE_VALUE) {
-            CloseHandle(h);
-            h = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+
+        // 关闭读端管道句柄
+        auto close_handle = [](HANDLE& h) {
+            if (h && h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+                h = nullptr;
+            }
+        };
+
+        close_handle(impl_->hChildStd_IN_Rd);
+        close_handle(impl_->hChildStd_OUT_Rd);
+        close_handle(impl_->hChildStd_ERR_Rd);
+        close_handle(impl_->hChildStd_ERR_Wr);
+
+        // 释放进程句柄（不杀进程）
+        if (impl_->process_handle) {
+            CloseHandle(impl_->process_handle);
+            impl_->process_handle = nullptr;
         }
-    };
-
-    close_handle(impl_->hChildStd_IN_Rd);
-    close_handle(impl_->hChildStd_OUT_Rd);
-    close_handle(impl_->hChildStd_ERR_Rd);
-    close_handle(impl_->hChildStd_ERR_Wr);
-
-    // 释放进程句柄（不杀进程）
-    if (impl_->process_handle) {
-        CloseHandle(impl_->process_handle);
-        impl_->process_handle = nullptr;
     }
 
     print(MES::_inf, "<ProcessPipe> 进程已脱离，进程将继续在后台运行");
@@ -1076,27 +1088,35 @@ void ProcessPipe::stop() {
 }
 
 void ProcessPipe::detach() {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::thread read_thread;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
 
-    if (!impl_->is_running || impl_->child_pid <= 0) {
-        return;
+        if (!impl_->is_running || impl_->child_pid <= 0) {
+            return;
+        }
+
+        print(MES::_inf, "<ProcessPipe> 正在脱离进程...");
+
+        impl_->detached = true;
+        impl_->is_running = false;
+
+        // 关闭所有管道，让子进程独立运行
+        close_fd(impl_->stdin_write_fd);
+        close_fd(impl_->stdout_read_fd);
+        close_fd(impl_->stderr_read_fd);
+
+        // 转移线程所有权，避免在持有锁时 join 导致死锁
+        if (impl_->read_thread.joinable()) {
+            read_thread = std::move(impl_->read_thread);
+        }
+
+        impl_->child_pid = -1;
     }
 
-    print(MES::_inf, "<ProcessPipe> 正在脱离进程...");
-
-    impl_->detached = true;
-    impl_->is_running = false;
-
-    // 关闭所有管道，让子进程独立运行
-    close_fd(impl_->stdin_write_fd);
-    close_fd(impl_->stdout_read_fd);
-    close_fd(impl_->stderr_read_fd);
-
-    if (impl_->read_thread.joinable()) {
-        impl_->read_thread.join();
+    if (read_thread.joinable()) {
+        read_thread.join();
     }
-
-    impl_->child_pid = -1;
 
     print(MES::_inf, "<ProcessPipe> 进程已脱离，进程将继续在后台运行");
 }

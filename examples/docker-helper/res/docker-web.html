@@ -1471,6 +1471,28 @@ body {
   z-index: 1000;
   font-weight: 500;
 }
+
+/* ===================== API STATUS BANNER ===================== */
+.api-status-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 18px;
+  margin: 16px 24px 0 24px;
+  background: var(--warning-light, #fef3c7);
+  color: var(--warning, #d97706);
+  border: 1px solid var(--warning, #d97706);
+  border-radius: 10px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  animation: bannerIn 0.3s ease;
+}
+.api-status-icon { font-size: 1rem; }
+.api-status-text { flex: 1; }
+@keyframes bannerIn {
+  from { opacity: 0; transform: translateY(-10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 </style>
 </head>
 <body>
@@ -1543,6 +1565,12 @@ body {
 
   <!-- ===================== MAIN CONTENT ===================== -->
   <main class="main-content">
+    <!-- API STATUS BANNER -->
+    <div id="apiStatusBanner" class="api-status-banner" style="display:none;">
+      <span class="api-status-icon">⚠️</span>
+      <span class="api-status-text">后端 API 尚未就绪，当前显示离线演示数据</span>
+    </div>
+
     <!-- TOP BAR -->
     <header class="topbar">
       <span class="topbar-title" id="pageTitle">仪表盘</span>
@@ -2343,12 +2371,18 @@ let metrics = { hours: [], cpuData: [], memData: [] };
 let logs = [];
 
 // ===================== DATA LOADING =====================
+function showApiStatusBanner(visible) {
+  const banner = document.getElementById('apiStatusBanner');
+  if (banner) banner.style.display = visible ? 'flex' : 'none';
+}
+
 async function loadFromApi(key, fetcher, fallback) {
   try {
     const data = await fetcher();
     return data;
   } catch (err) {
     console.warn(`[docker-helper] /api/${key} 不可用，使用本地演示数据`, err);
+    showApiStatusBanner(true);
     return fallback;
   }
 }

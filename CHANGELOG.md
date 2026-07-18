@@ -19,8 +19,16 @@
 - **url_parser 缺失 `<cstdint>`**：`include/network/core/url_parser.hpp` 与 `src/network/core/url_parser.cpp` 显式包含 `<cstdint>`，修复 GCC 下 `uint16_t` 未定义的问题。
 - **multicast_discovery Windows 专属 API**：`src/network/core/multicast_discovery.cpp` 在 Linux 分支使用 POSIX `inet_pton` 替代 Windows `InetPtonA`。
 
+### docker-helper 运行时修复
+- **前端模式启动后无提示**：`examples/docker-helper/main.cpp` 在输出访问地址与命令列表后添加 `std::flush`，并将 `status`、`help` 命令也列入提示，避免用户不知道网页地址和退出方式。
+- **`ProcessPipe::detach()` 死锁**：`src/communication/core/process_pipe.cpp` 中 Windows 与 Linux 的 `detach()` 均改为：先关闭管道、转移读线程所有权、释放 `impl_->mutex`，再执行 `join`，消除读线程在退出前获取同一把锁导致的死锁。
+
+### Web 前端 API 化
+- **硬编码数据改为 API 优先**：`examples/docker-helper/res/docker-web.html` 将容器、镜像、卷、网络、指标、日志、终端等数据从全局硬编码数组重构为 `FALLBACK_DATA`；页面初始化及各类操作优先调用 `/api/*` 端点，失败时回退到本地演示数据。
+- **离线数据提示条**：新增顶部横幅，当后端 API 不可用时显示「后端 API 尚未就绪，当前显示离线演示数据」，避免用户误解为仍是硬编码。
+
 ### 构建与版本控制
-- `.gitignore` 新增 `build-linux/` 与 `.trae/`，确保 Linux 构建产物与 IDE 元数据不进入版本控制。
+- `.gitignore` 新增 `build-linux/`、`.trae/`、`*.bak`，并添加例外纳入 `examples/docker-helper/res/docker-web.html`。
 - `README.md` 更新版本号与发布日期，并新增「示例程序」章节。
 
 ### 文件
@@ -34,8 +42,13 @@
 - 修改：`include/network/core/url_parser.hpp`
 - 修改：`src/network/core/url_parser.cpp`
 - 修改：`src/network/core/multicast_discovery.cpp`
+- 修改：`src/communication/core/process_pipe.cpp`
+- 修改：`examples/docker-helper/main.cpp`
+- 修改：`examples/docker-helper/res/docker-web.html`
+- 新增：`examples/docker-helper/res/docker-web.html.bak`
 - 修改：`.gitignore`
 - 修改：`README.md`
+- 修改：`CHANGELOG.md`
 
 ---
 

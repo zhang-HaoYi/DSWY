@@ -227,7 +227,7 @@ static int run_frontend(uint16_t port) {
         LOG_INFO("后端进程已脱离，可独立运行");
     }
 
-    // 3. 输出访问地址
+    // 3. 输出访问地址与命令提示
     std::cout << "\n";
     std::cout << "==============================\n";
     std::cout << "  DockerHelper 前端已就绪\n";
@@ -236,9 +236,13 @@ static int run_frontend(uint16_t port) {
     std::cout << "  浏览器访问:\n";
     std::cout << "  http://127.0.0.1:" << port << "/docker-web\n";
     std::cout << "\n";
-    std::cout << "  输入 'quit' 关闭后端并退出\n";
-    std::cout << "  输入 'open' 在浏览器中打开页面\n";
+    std::cout << "  可用命令:\n";
+    std::cout << "    quit / exit / q  - 关闭后端并退出\n";
+    std::cout << "    open             - 在浏览器中打开页面\n";
+    std::cout << "    status           - 查看后端运行状态\n";
+    std::cout << "    help             - 显示帮助\n";
     std::cout << "\n";
+    std::cout << std::flush;
 
     // 4. 简单控制台交互
     while (g_running) {
