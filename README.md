@@ -614,7 +614,7 @@ cmake --build --preset x64-debug --target my-cloud my-cloud-server
 
 **当前阶段：** 守护进程（server 模式）用于全面验证网络模块与 IPC 通信，可有效缓解因这两方缺陷受阻的 `ai_cli` 示例程序的技术债。当前后端逻辑尚未完全闭环——仅验证了网络通信的正常，IPC 通信尚未真正落地。待守护进程逻辑闭环后，开发重心将迁回主线的 AI、RHI、CV 方向。
 
-**未来规划：** docker-helper 的前端逻辑考虑引入当前主线之一的 Window UI 框架做验证与示例，替代当前的 Web 界面方案。
+**未来规划：** 守护进程继续使用 Web 界面，供内网不同计算机远程访问；前端的桌面端考虑引入当前主线之一的 Window UI 框架做验证与示例，提供本地原生操作体验。Web 与 Window UI 互补共存。
 
 **核心功能：**
 - 前后端分离架构（server / frontend 双模式）
