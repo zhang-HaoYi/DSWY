@@ -76,6 +76,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - **DX12 compute shader 输出全零（待 07-15 修复验证）**：CHANGELOG 2026-07-15 记录已修复 `download_buffer_from_gpu` 错误读取 upload buffer 及 push constants 对齐问题，代码层面 `include/rhi/directx12/dx12_device.h:466` 已改用 `readback_data()`。但 CONTEXT 原诊断记录（07-13）仍描述「即使 shader 直接写常量 42.0f，输出仍然全零」。当前 README/CONTEXT/CHANGELOG 对该问题的状态描述存在冲突，需通过 `tests/test_rhi_dx12.cpp` 与 `tests/test_gpu_backward.cpp` 在 DX12 后端下完成全量回归验证后统一口径。
 - **quickjs-ng 静态库链接**：vcpkg 安装的 quickjs-ng 包名是 `qjs`（非 `quickjs-ng`），Debug 库路径为 `debug/lib/qjs.lib`。CMake 需显式 `target_link_libraries` + `target_link_directories`，且必须用 PUBLIC 链接以传递给所有 parser 消费者。`JS_NewClassID` 参数顺序为 `(JSRuntime*, JSClassID*)`。`JS_NewCFunction` 回调中 `this_val` 是全局对象，需用 `JSClassDef.call` handler 实现回调绑定。
 - **JS 动画桥接待完善**：on_click 绑定未生效（bridge 能通过 find_control 找到子控件，但点击回调未触发）；QuickJS-ng 无内置 setTimeout/setInterval；container 坐标转换导致子控件 hit_test 偏移（偏下一个控件高度）；set_style 动画效果未完全验证。
+- **docker-helper 侧边栏导航无响应**：`docker-web.html` 重构后，`querySelectorAll('.nav-item')` 能选中 8 个导航项，事件监听器正常注册，但点击后页面切换失效。改用 `style.display` 直接操作仍无效。待排查方向：CSS 层叠上下文 / flex 布局对 `display` 切换的干扰，或 HTML 某处未闭合标签导致 DOM 树异常。不影响后端 API 功能（14 个 API 端点均通过测试）。
 
 ### 长期
 - popup 多实例支持 / split_panel 完善

@@ -16,6 +16,9 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <iomanip>
+#include <sstream>
 
 #include "parser/argparse/argparse.hpp"
 #include "file/path.hpp"
@@ -25,6 +28,7 @@
 #include "network/api/http_client.hpp"
 #include "message/print.hpp"
 #include "communication/process_pipe.hpp"
+#include "parser/json/json_value.h"
 
 namespace fs = std::filesystem;
 
@@ -86,11 +90,114 @@ static bool check_backend_alive(uint16_t port) {
     }
 }
 
+// ==================== 内存日志环 ====================
+
+/// 日志条目结构（匹配前端期望的格式）
+struct LogEntry {
+    std::string time;
+    std::string level;
+    std::string msg;
+};
+
+/// 线程安全环形日志缓冲区，最多保留 1000 条
+class LogRing {
+    static constexpr size_t MAX_ENTRIES = 1000;
+    std::vector<LogEntry> entries_;
+    mutable std::mutex mtx_;
+    size_t next_ = 0;
+    bool full_ = false;
+
+public:
+    void add(const std::string& level, const std::string& msg) {
+        auto now = std::chrono::system_clock::now();
+        auto tt = std::chrono::system_clock::to_time_t(now);
+        std::ostringstream ts;
+        ts << std::put_time(std::localtime(&tt), "%Y-%m-%d %H:%M:%S");
+
+        LogEntry entry{ts.str(), level, msg};
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (entries_.size() < MAX_ENTRIES) {
+            entries_.push_back(std::move(entry));
+        } else {
+            entries_[next_] = std::move(entry);
+            next_ = (next_ + 1) % MAX_ENTRIES;
+            full_ = true;
+        }
+    }
+
+    std::vector<LogEntry> all() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!full_) return entries_;
+        std::vector<LogEntry> result;
+        result.reserve(MAX_ENTRIES);
+        for (size_t i = next_; i < MAX_ENTRIES; ++i)
+            result.push_back(entries_[i]);
+        for (size_t i = 0; i < next_; ++i)
+            result.push_back(entries_[i]);
+        return result;
+    }
+
+    /// 用于后端输出回调的类型映射
+    static const char* level_str(MES::print_type t) {
+        switch (t) {
+            case MES::_inf: return "info";
+            case MES::_log: return "debug";
+            case MES::_war: return "warn";
+            case MES::_err: return "error";
+            default: return "info";
+        }
+    }
+};
+
+/// 全局日志环实例
+static LogRing g_log_ring;
+
+/// 构建 JSON 响应的辅助函数
+static network::http::response json_response(int code, parser::json::json_value value) {
+    network::http::response resp;
+    resp.status_code = code;
+    resp.reason_phrase = code == 200 ? "OK" : (code == 404 ? "Not Found" : "Error");
+    resp.headers["Content-Type"] = network::http::mime::application_json;
+    resp.headers["Access-Control-Allow-Origin"] = "*";
+    resp.body = value.serialize();
+    return resp;
+}
+
+/// 解析请求路径，提取路径段（用于动态路由）
+static std::vector<std::string> split_path(const std::string& path) {
+    std::vector<std::string> segs;
+    std::istringstream iss(path);
+    std::string seg;
+    while (std::getline(iss, seg, '/')) {
+        if (!seg.empty()) segs.push_back(seg);
+    }
+    return segs;
+}
+
+/// 将 LogEntry 向量序列化为 JSON 数组
+static parser::json::json_value logs_to_json(const std::vector<LogEntry>& logs) {
+    auto arr = parser::json::json_value(parser::json::json_value::array_type{});
+    for (size_t i = 0; i < logs.size(); ++i) {
+        auto item = parser::json::json_value(parser::json::json_value::object_type{});
+        item["time"] = logs[i].time;
+        item["level"] = logs[i].level;
+        item["msg"] = logs[i].msg;
+        arr[static_cast<int>(i)] = std::move(item);
+    }
+    return arr;
+}
+
 // ==================== 后端模式 ====================
 
 /// 后端主函数：启动 HTTP 服务器
 static int run_server(uint16_t port) {
     LOG_INFO("后端模式启动，监听端口: {}", port);
+
+    // 安装日志输出回调，捕获所有 LOG_* 到日志环
+    MES::set_output_callback([](MES::print_type type, const std::string& msg) {
+        g_log_ring.add(LogRing::level_str(type), msg);
+    });
+    g_log_ring.add("info", "日志系统就绪，开始记录后端运行事件");
 
     // 初始化线程池
     thread::get_pool().init(4, false, 8);
@@ -122,7 +229,9 @@ static int run_server(uint16_t port) {
 
     network::api::http_server server(srv_config);
 
-    // 注册路由：返回 HTML 页面
+    // ======================== 静态资源路由 ========================
+
+    // 返回 Web 页面（已有路由，保持不变）
     server.get("/docker-web", [&html_content](const network::http::request&) -> network::http::response {
         network::http::response resp;
         resp.status_code = 200;
@@ -133,27 +242,132 @@ static int run_server(uint16_t port) {
         return resp;
     });
 
-    // 注册健康检查路由
+    // 健康检查路由（已有）
     server.get("/health", [](const network::http::request&) -> network::http::response {
         network::http::response resp;
         resp.status_code = 200;
         resp.reason_phrase = "OK";
         resp.headers["Content-Type"] = "text/plain";
+        resp.headers["Access-Control-Allow-Origin"] = "*";
         resp.body = "ok";
         return resp;
     });
 
-    // 注册关闭路由
+    // 关闭路由（已有）
     server.post("/shutdown", [&server](const network::http::request&) -> network::http::response {
         LOG_INFO("收到关闭指令，正在停止服务器...");
         g_running = false;
-
         network::http::response resp;
         resp.status_code = 200;
         resp.reason_phrase = "OK";
         resp.headers["Content-Type"] = "text/plain";
         resp.body = "shutdown";
         return resp;
+    });
+
+    // ======================== API 路由 ========================
+    // 所有 API 返回 JSON；当前阶段无真实 Docker，返回占位空数据。
+    // 日志 API 例外——返回后端运行时记录的真实事件。
+
+    // 所有动态 API 路由使用 req.url_ 而非 parsed_url().path，
+    // 因为 url::parse 只支持完整 URL，HTTP 请求行中的是纯路径。
+
+    // GET /api/containers — 获取容器列表（占位）
+    server.get("/api/containers", [](const network::http::request&) -> network::http::response {
+        g_log_ring.add("info", "API: GET /api/containers — 返回空列表（占位）");
+        auto arr = parser::json::json_value(parser::json::json_value::array_type{});
+        return json_response(200, arr);
+    });
+
+    // POST /api/containers — 创建（2 段）或操作（4 段）
+    server.post("/api/containers", [](const network::http::request& req) -> network::http::response {
+        auto segs = split_path(req.url_);
+        if (segs.size() == 2) {
+            g_log_ring.add("info", "API: POST /api/containers — 模拟创建容器");
+            auto obj = parser::json::json_value(parser::json::json_value::object_type{});
+            obj["status"] = "ok";
+            obj["id"] = "sim-" + std::to_string(std::rand());
+            return json_response(200, obj);
+        }
+        if (segs.size() == 4) {
+            std::string cid = segs[2];
+            std::string action = segs[3];
+            g_log_ring.add("info", "API: POST /api/containers/" + cid + "/" + action + " — 模拟操作");
+            auto obj = parser::json::json_value(parser::json::json_value::object_type{});
+            obj["status"] = "ok";
+            obj["action"] = action;
+            return json_response(200, obj);
+        }
+        auto obj = parser::json::json_value(parser::json::json_value::object_type{});
+        obj["error"] = "invalid path";
+        return json_response(400, obj);
+    }, network::api::route_match_type::prefix);
+
+    // DELETE /api/containers/:id — 删除容器（模拟）
+    server.del("/api/containers", [](const network::http::request& req) -> network::http::response {
+        auto segs = split_path(req.url_);
+        std::string cid = (segs.size() >= 3) ? segs[2] : "unknown";
+        g_log_ring.add("info", "API: DELETE /api/containers/" + cid + " — 模拟删除");
+        auto obj = parser::json::json_value(parser::json::json_value::object_type{});
+        obj["status"] = "ok";
+        obj["id"] = cid;
+        return json_response(200, obj);
+    }, network::api::route_match_type::prefix);
+
+    // GET /api/images — 镜像列表（占位）
+    server.get("/api/images", [](const network::http::request&) -> network::http::response {
+        g_log_ring.add("info", "API: GET /api/images — 返回空列表（占位）");
+        auto arr = parser::json::json_value(parser::json::json_value::array_type{});
+        return json_response(200, arr);
+    });
+
+    // POST /api/images/pull — 拉取镜像（模拟）
+    server.post("/api/images/pull", [](const network::http::request&) -> network::http::response {
+        g_log_ring.add("info", "API: POST /api/images/pull — 模拟拉取");
+        auto obj = parser::json::json_value(parser::json::json_value::object_type{});
+        obj["status"] = "ok";
+        return json_response(200, obj);
+    });
+
+    // GET /api/volumes — 数据卷列表（占位）
+    server.get("/api/volumes", [](const network::http::request&) -> network::http::response {
+        g_log_ring.add("info", "API: GET /api/volumes — 返回空列表（占位）");
+        auto arr = parser::json::json_value(parser::json::json_value::array_type{});
+        return json_response(200, arr);
+    });
+
+    // GET /api/networks — 网络列表（占位）
+    server.get("/api/networks", [](const network::http::request&) -> network::http::response {
+        g_log_ring.add("info", "API: GET /api/networks — 返回空列表（占位）");
+        auto arr = parser::json::json_value(parser::json::json_value::array_type{});
+        return json_response(200, arr);
+    });
+
+    // GET /api/metrics — 系统指标（占位）
+    server.get("/api/metrics", [](const network::http::request&) -> network::http::response {
+        g_log_ring.add("info", "API: GET /api/metrics — 返回空指标（占位）");
+        auto obj = parser::json::json_value(parser::json::json_value::object_type{});
+        obj["hours"] = parser::json::json_value(parser::json::json_value::array_type{});
+        obj["cpuData"] = parser::json::json_value(parser::json::json_value::array_type{});
+        obj["memData"] = parser::json::json_value(parser::json::json_value::array_type{});
+        return json_response(200, obj);
+    });
+
+    // GET /api/logs/:name — 获取后端运行日志（完整实现）
+    server.get("/api/logs/", [](const network::http::request& req) -> network::http::response {
+        auto segs = split_path(req.url_);
+        std::string container = (segs.size() >= 3) ? segs[2] : "server";
+        g_log_ring.add("info", "API: GET /api/logs/" + container + " — 返回后端日志");
+        auto all = g_log_ring.all();
+        return json_response(200, logs_to_json(all));
+    }, network::api::route_match_type::prefix);
+
+    // POST /api/terminal — 执行命令（模拟）
+    server.post("/api/terminal", [](const network::http::request&) -> network::http::response {
+        g_log_ring.add("info", "API: POST /api/terminal — 模拟终端命令");
+        auto obj = parser::json::json_value(parser::json::json_value::object_type{});
+        obj["output"] = "[模拟终端] 后端未接入 Docker，命令未实际执行。";
+        return json_response(200, obj);
     });
 
     // 启动服务器

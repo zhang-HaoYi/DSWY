@@ -7,6 +7,24 @@
 
 ---
 
+## [2026-07-18] - docker-helper 前后端分离重构
+
+### 重构内容
+- **后端 API 路由**：`main.cpp` 新增 14 个 REST API 路由（/api/containers、/api/images、/api/volumes、/api/networks、/api/metrics、/api/logs/:name、/api/terminal 等），使用自有库 `parser::json::json_value` 序列化 JSON 响应
+- **日志环系统**：基于 `MES::set_output_callback()` 实现线程安全环形日志缓冲区（1000 条上限），`/api/logs/:name` 返回后端运行时真实事件
+- **前端硬编码清除**：`docker-web.html` 删除 ~140 行 FALLBACK_DATA、所有 try/catch 本地模拟回退、6 处 HTML 硬编码数据（仪表盘统计、活动列表、容器资源表、侧边栏徽标、日志选择器、终端标题）
+- **API 超时机制**：前端 `fetch()` 全部加 5 秒 AbortController 超时，移除 Google Fonts 外部 CSS 依赖
+
+### 已知问题
+- **侧边栏导航无响应**：`querySelectorAll('.nav-item')` 能选中 8 个导航项，事件监听器正常注册，但点击后页面切换不生效。`showPage()` 改用 `style.display` 直操作后仍无效。待排查方向：CSS 层叠上下文 / flex 布局对 `display: none/block` 的干扰，或 HTML 解析中某处未闭合标签导致 DOM 树异常。
+
+### 文件
+- 修改：`examples/docker-helper/main.cpp`
+- 修改：`examples/docker-helper/res/docker-web.html`
+- 修改：`CHANGELOG.md`
+
+---
+
 ## [2026-07-18] - README 项目结构更新
 
 ### 文档维护

@@ -4,8 +4,6 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>DockerFlow - 容器管理平台</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
 /* ===================== CSS VARIABLES ===================== */
 :root {
@@ -1519,12 +1517,12 @@ body {
       <div class="nav-item" data-page="containers">
         <span class="nav-icon">📦</span>
         <span>容器</span>
-        <span class="nav-badge">12</span>
+        <span class="nav-badge" id="containerBadge">0</span>
       </div>
       <div class="nav-item" data-page="images">
         <span class="nav-icon">💿</span>
         <span>镜像</span>
-        <span class="nav-badge">24</span>
+        <span class="nav-badge" id="imageBadge">0</span>
       </div>
       <div class="nav-item" data-page="volumes">
         <span class="nav-icon">🗄️</span>
@@ -1568,7 +1566,7 @@ body {
     <!-- API STATUS BANNER -->
     <div id="apiStatusBanner" class="api-status-banner" style="display:none;">
       <span class="api-status-icon">⚠️</span>
-      <span class="api-status-text">后端 API 尚未就绪，当前显示离线演示数据</span>
+      <span class="api-status-text">后端 API 不可用，部分数据可能为空</span>
     </div>
 
     <!-- TOP BAR -->
@@ -1598,33 +1596,33 @@ body {
           <div class="stat-card">
             <div class="stat-header">
               <div class="stat-icon">📦</div>
-              <span class="stat-trend up">↑ 12%</span>
+              <span class="stat-trend up" id="statTrend0">—</span>
             </div>
-            <div class="stat-value">12</div>
+            <div class="stat-value" id="statVal0">—</div>
             <div class="stat-label">运行中容器</div>
           </div>
           <div class="stat-card">
             <div class="stat-header">
               <div class="stat-icon">💿</div>
-              <span class="stat-trend up">↑ 3</span>
+              <span class="stat-trend up" id="statTrend1">—</span>
             </div>
-            <div class="stat-value">24</div>
+            <div class="stat-value" id="statVal1">—</div>
             <div class="stat-label">本地镜像</div>
           </div>
           <div class="stat-card">
             <div class="stat-header">
               <div class="stat-icon">🗄️</div>
-              <span class="stat-trend down">2.4 GB</span>
+              <span class="stat-trend down" id="statTrend2">—</span>
             </div>
-            <div class="stat-value">8</div>
+            <div class="stat-value" id="statVal2">—</div>
             <div class="stat-label">数据卷</div>
           </div>
           <div class="stat-card">
             <div class="stat-header">
               <div class="stat-icon">🌐</div>
-              <span class="stat-trend up">稳定</span>
+              <span class="stat-trend up" id="statTrend3">—</span>
             </div>
-            <div class="stat-value">5</div>
+            <div class="stat-value" id="statVal3">—</div>
             <div class="stat-label">自定义网络</div>
           </div>
         </div>
@@ -1656,43 +1654,7 @@ body {
               <span class="card-action">全部日志 →</span>
             </div>
             <div class="card-body">
-              <div class="activity-list">
-                <div class="activity-item">
-                  <div class="activity-dot start"></div>
-                  <div class="activity-text"><strong>nginx-web</strong> 容器已启动</div>
-                  <div class="activity-time">2 分钟前</div>
-                </div>
-                <div class="activity-item">
-                  <div class="activity-dot pull"></div>
-                  <div class="activity-text"><strong>redis:7-alpine</strong> 镜像拉取完成</div>
-                  <div class="activity-time">15 分钟前</div>
-                </div>
-                <div class="activity-item">
-                  <div class="activity-dot create"></div>
-                  <div class="activity-text"><strong>postgres-db</strong> 容器创建成功</div>
-                  <div class="activity-time">32 分钟前</div>
-                </div>
-                <div class="activity-item">
-                  <div class="activity-dot stop"></div>
-                  <div class="activity-text"><strong>temp-worker</strong> 容器已停止</div>
-                  <div class="activity-time">1 小时前</div>
-                </div>
-                <div class="activity-item">
-                  <div class="activity-dot start"></div>
-                  <div class="activity-text"><strong>app-backend</strong> 容器重启成功</div>
-                  <div class="activity-time">2 小时前</div>
-                </div>
-                <div class="activity-item">
-                  <div class="activity-dot pull"></div>
-                  <div class="activity-text"><strong>node:20-slim</strong> 镜像更新完成</div>
-                  <div class="activity-time">3 小时前</div>
-                </div>
-                <div class="activity-item">
-                  <div class="activity-dot create"></div>
-                  <div class="activity-text">创建网络 <strong>app-network</strong></div>
-                  <div class="activity-time">5 小时前</div>
-                </div>
-              </div>
+              <div class="activity-list" id="activityList"></div>
             </div>
           </div>
         </div>
@@ -1705,51 +1667,17 @@ body {
             </div>
             <div class="card-body" style="padding: 0;">
               <div class="table-scroll">
-                <table class="data-table">
+                <table class="data-table" id="dashContainerTable">
                   <thead>
                     <tr>
                       <th>容器名称</th>
                       <th>状态</th>
                       <th>CPU</th>
                       <th>内存</th>
-                      <th>网络 I/O</th>
                       <th>运行时间</th>
                     </tr>
                   </thead>
-                  <tbody>
-                    <tr>
-                      <td><div class="container-name">nginx-web</div></td>
-                      <td><span class="status-badge running">运行中</span></td>
-                      <td><div style="display:flex;align-items:center;gap:8px;"><div class="resource-bar"><div class="resource-bar-fill low" style="width:12%"></div></div> 12%</div></td>
-                      <td><div style="display:flex;align-items:center;gap:8px;"><div class="resource-bar"><div class="resource-bar-fill low" style="width:28%"></div></div> 28%</div></td>
-                      <td>↑ 2.4MB / ↓ 15.8MB</td>
-                      <td>3天 12小时</td>
-                    </tr>
-                    <tr>
-                      <td><div class="container-name">postgres-db</div></td>
-                      <td><span class="status-badge running">运行中</span></td>
-                      <td><div style="display:flex;align-items:center;gap:8px;"><div class="resource-bar"><div class="resource-bar-fill medium" style="width:45%"></div></div> 45%</div></td>
-                      <td><div style="display:flex;align-items:center;gap:8px;"><div class="resource-bar"><div class="resource-bar-fill medium" style="width:62%"></div></div> 62%</div></td>
-                      <td>↑ 18MB / ↓ 42MB</td>
-                      <td>7天 4小时</td>
-                    </tr>
-                    <tr>
-                      <td><div class="container-name">redis-cache</div></td>
-                      <td><span class="status-badge running">运行中</span></td>
-                      <td><div style="display:flex;align-items:center;gap:8px;"><div class="resource-bar"><div class="resource-bar-fill low" style="width:5%"></div></div> 5%</div></td>
-                      <td><div style="display:flex;align-items:center;gap:8px;"><div class="resource-bar"><div class="resource-bar-fill low" style="width:18%"></div></div> 18%</div></td>
-                      <td>↑ 800KB / ↓ 1.2MB</td>
-                      <td>7天 4小时</td>
-                    </tr>
-                    <tr>
-                      <td><div class="container-name">app-backend</div></td>
-                      <td><span class="status-badge running">运行中</span></td>
-                      <td><div style="display:flex;align-items:center;gap:8px;"><div class="resource-bar"><div class="resource-bar-fill high" style="width:78%"></div></div> 78%</div></td>
-                      <td><div style="display:flex;align-items:center;gap:8px;"><div class="resource-bar"><div class="resource-bar-fill high" style="width:81%"></div></div> 81%</div></td>
-                      <td>↑ 124MB / ↓ 89MB</td>
-                      <td>2天 18小时</td>
-                    </tr>
-                  </tbody>
+                  <tbody id="dashContainerBody"></tbody>
                 </table>
               </div>
             </div>
@@ -1881,12 +1809,7 @@ body {
         <div class="logs-container">
           <div class="logs-header">
             <span style="font-weight:600;font-size:0.9rem;">容器日志</span>
-            <select>
-              <option>nginx-web</option>
-              <option>postgres-db</option>
-              <option>redis-cache</option>
-              <option>app-backend</option>
-            </select>
+            <select id="logContainerSelect"></select>
             <div style="flex:1;"></div>
             <label style="display:flex;align-items:center;gap:6px;font-size:0.82rem;color:var(--text-secondary);cursor:pointer;">
               <input type="checkbox" checked style="accent-color:var(--accent);" /> 自动滚动
@@ -1910,12 +1833,10 @@ body {
               <div class="terminal-dot"></div>
               <div class="terminal-dot"></div>
             </div>
-            <span class="terminal-title">root@nginx-web:/# — bash</span>
+            <span class="terminal-title" id="terminalTitle">root@server:/# — bash</span>
           </div>
           <div class="terminal-body" id="terminalBody">
-            <div class="terminal-line"><span class="terminal-output">DockerFlow Terminal v3.2 — 连接至容器 nginx-web</span></div>
-            <div class="terminal-line"><span class="terminal-output">输入 'help' 查看可用命令</span></div>
-            <div class="terminal-line" style="margin-top:8px;"></div>
+            <div class="terminal-line"><span class="terminal-output">DockerFlow Terminal — 等待输入命令</span></div>
           </div>
         </div>
         <div style="margin-top:12px;display:flex;gap:8px;">
@@ -2090,12 +2011,12 @@ body {
 
       <div class="form-group">
         <label class="form-label">容器名称 <span>可选</span></label>
-        <input type="text" class="form-input" placeholder="my-container" />
+        <input type="text" class="form-input" id="createContainerName" placeholder="my-container" />
       </div>
 
       <div class="form-group">
         <label class="form-label">镜像 <span>必填</span></label>
-        <input type="text" class="form-input" placeholder="nginx:latest" />
+        <input type="text" class="form-input" id="createContainerImage" placeholder="nginx:latest" />
         <div class="form-hint">支持格式: image:tag 或 image@sha256:...</div>
       </div>
 
@@ -2129,7 +2050,7 @@ body {
 
       <div class="form-group">
         <label class="form-label">环境变量 <span>每行一个 KEY=VALUE</span></label>
-        <textarea class="form-textarea" placeholder="NODE_ENV=production&#10;PORT=3000&#10;DB_HOST=postgres-db" rows="4"></textarea>
+        <textarea class="form-textarea" placeholder="NODE_ENV=production&#10;PORT=3000&#10;DB_HOST=localhost" rows="4"></textarea>
       </div>
 
       <div class="form-group">
@@ -2174,12 +2095,22 @@ body {
 // ===================== API CLIENT =====================
 // 后端 API 前缀；docker-helper 与页面同源，因此使用空路径。
 const API_BASE = '';
+console.log('[dh] script starting');
+window.onerror = function(msg, src, line, col, err) {
+  console.error('[dh] GLOBAL ERROR:', msg, 'at', src, line, col, err);
+};
 
 const API = {
   async request(url, options = {}) {
-    const resp = await fetch(`${API_BASE}${url}`, options);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    return resp.json();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const resp = await fetch(`${API_BASE}${url}`, { ...options, signal: controller.signal });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return resp.json();
+    } finally {
+      clearTimeout(timer);
+    }
   },
 
   getContainers()  { return this.request('/api/containers'); },
@@ -2190,10 +2121,14 @@ const API = {
   getLogs(container) { return this.request(`/api/logs/${encodeURIComponent(container)}`); },
 
   containerAction(id, action) {
-    return fetch(`${API_BASE}/api/containers/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
+    const c = new AbortController();
+    setTimeout(() => c.abort(), 5000);
+    return fetch(`${API_BASE}/api/containers/${encodeURIComponent(id)}/${action}`, { method: 'POST', signal: c.signal });
   },
   deleteContainer(id) {
-    return fetch(`${API_BASE}/api/containers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const c = new AbortController();
+    setTimeout(() => c.abort(), 5000);
+    return fetch(`${API_BASE}/api/containers/${encodeURIComponent(id)}`, { method: 'DELETE', signal: c.signal });
   },
   createContainer(spec) {
     return this.request('/api/containers', {
@@ -2218,150 +2153,6 @@ const API = {
   }
 };
 
-// ===================== FALLBACK DATA =====================
-// 当后端 API 尚未实现或不可用时，使用以下本地演示数据保证页面可运行。
-const FALLBACK_DATA = {
-  containers: [
-    { name: 'nginx-web', id: 'a3f8c1d2e5b9', image: 'nginx:1.25-alpine', status: 'running', ports: '80:80, 443:443', created: '2025-07-10 14:23' },
-    { name: 'postgres-db', id: 'b7d2e4f6a1c3', image: 'postgres:16-alpine', status: 'running', ports: '5432:5432', created: '2025-07-09 09:15' },
-    { name: 'redis-cache', id: 'c9a1b3d5e7f2', image: 'redis:7-alpine', status: 'running', ports: '6379:6379', created: '2025-07-09 09:15' },
-    { name: 'app-backend', id: 'd4e6f8a2b5c7', image: 'node:20-slim', status: 'running', ports: '3000:3000', created: '2025-07-11 08:30' },
-    { name: 'app-frontend', id: 'e8f2a4b6c8d1', image: 'node:20-slim', status: 'running', ports: '8080:3000', created: '2025-07-11 08:30' },
-    { name: 'mongo-store', id: 'f1a3b5c7d9e2', image: 'mongo:7', status: 'running', ports: '27017:27017', created: '2025-07-08 16:42' },
-    { name: 'elasticsearch', id: 'a2b4c6d8e1f3', image: 'elasticsearch:8.12', status: 'running', ports: '9200:9200', created: '2025-07-07 11:20' },
-    { name: 'kibana-dashboard', id: 'b3c5d7e9f2a4', image: 'kibana:8.12', status: 'running', ports: '5601:5601', created: '2025-07-07 11:25' },
-    { name: 'rabbitmq', id: 'c4d6e8f1a3b5', image: 'rabbitmq:3-management', status: 'running', ports: '5672:5672, 15672:15672', created: '2025-07-06 09:10' },
-    { name: 'minio-s3', id: 'd5e7f9a2b4c6', image: 'minio/minio:latest', status: 'running', ports: '9000:9000, 9001:9001', created: '2025-07-05 14:50' },
-    { name: 'temp-worker', id: 'e6f8a1b3c5d7', image: 'python:3.12-slim', status: 'stopped', ports: '-', created: '2025-07-12 10:00' },
-    { name: 'dev-tools', id: 'f7a9b2c4d6e8', image: 'ubuntu:24.04', status: 'stopped', ports: '-', created: '2025-07-04 16:30' },
-    { name: 'test-runner', id: 'a8b1c3d5e7f9', image: 'node:20-slim', status: 'paused', ports: '-', created: '2025-07-13 09:45' },
-    { name: 'log-collector', id: 'b9c2d4e6f8a1', image: 'fluentd:v1.16', status: 'running', ports: '24224:24224', created: '2025-07-03 08:00' },
-    { name: 'certbot', id: 'c1d3e5f7a9b2', image: 'certbot/certbot:latest', status: 'stopped', ports: '-', created: '2025-07-01 12:00' },
-  ],
-  images: [
-    { name: 'nginx', tag: '1.25-alpine', id: 'sha256:a1b2c3', size: '42.3 MB', created: '2025-06-28' },
-    { name: 'postgres', tag: '16-alpine', id: 'sha256:d4e5f6', size: '87.1 MB', created: '2025-06-25' },
-    { name: 'redis', tag: '7-alpine', id: 'sha256:g7h8i9', size: '32.8 MB', created: '2025-06-20' },
-    { name: 'node', tag: '20-slim', id: 'sha256:j1k2l3', size: '178 MB', created: '2025-07-01' },
-    { name: 'mongo', tag: '7', id: 'sha256:m4n5o6', size: '692 MB', created: '2025-06-15' },
-    { name: 'elasticsearch', tag: '8.12', id: 'sha256:p7q8r9', size: '1.2 GB', created: '2025-06-10' },
-    { name: 'kibana', tag: '8.12', id: 'sha256:s1t2u3', size: '890 MB', created: '2025-06-10' },
-    { name: 'rabbitmq', tag: '3-management', id: 'sha256:v4w5x6', size: '218 MB', created: '2025-06-05' },
-    { name: 'minio/minio', tag: 'latest', id: 'sha256:y7z8a1', size: '142 MB', created: '2025-07-02' },
-    { name: 'python', tag: '3.12-slim', id: 'sha256:b2c3d4', size: '101 MB', created: '2025-06-30' },
-    { name: 'ubuntu', tag: '24.04', id: 'sha256:e5f6g7', size: '78.4 MB', created: '2025-06-22' },
-    { name: 'fluentd', tag: 'v1.16', id: 'sha256:h8i9j1', size: '237 MB', created: '2025-05-18' },
-    { name: 'certbot/certbot', tag: 'latest', id: 'sha256:k2l3m4', size: '156 MB', created: '2025-06-08' },
-    { name: 'traefik', tag: 'v3.0', id: 'sha256:n5o6p7', size: '92.1 MB', created: '2025-07-05' },
-    { name: 'portainer', tag: 'latest', id: 'sha256:q8r9s1', size: '268 MB', created: '2025-06-18' },
-  ],
-  volumes: [
-    { name: 'postgres-data', driver: 'local', mount: '/var/lib/postgresql/data', size: '1.2 GB', containers: 1 },
-    { name: 'redis-data', driver: 'local', mount: '/data', size: '48 MB', containers: 1 },
-    { name: 'mongo-data', driver: 'local', mount: '/data/db', size: '820 MB', containers: 1 },
-    { name: 'app-uploads', driver: 'local', mount: '/app/uploads', size: '156 MB', containers: 2 },
-    { name: 'nginx-conf', driver: 'local', mount: '/etc/nginx', size: '12 KB', containers: 1 },
-    { name: 'elastic-data', driver: 'local', mount: '/usr/share/elasticsearch/data', size: '2.4 GB', containers: 1 },
-    { name: 'cert-data', driver: 'local', mount: '/etc/letsencrypt', size: '8 KB', containers: 0 },
-    { name: 'minio-data', driver: 'local', mount: '/data', size: '340 MB', containers: 1 },
-  ],
-  networks: [
-    { name: 'bridge', id: 'a1b2c3d4', driver: 'bridge', subnet: '172.17.0.0/16', gateway: '172.17.0.1', containers: 8 },
-    { name: 'host', id: 'e5f6g7h8', driver: 'host', subnet: '-', gateway: '-', containers: 0 },
-    { name: 'none', id: 'i9j1k2l3', driver: 'null', subnet: '-', gateway: '-', containers: 0 },
-    { name: 'app-network', id: 'm4n5o6p7', driver: 'bridge', subnet: '172.20.0.0/16', gateway: '172.20.0.1', containers: 5 },
-    { name: 'db-network', id: 'q8r9s1t2', driver: 'bridge', subnet: '172.21.0.0/16', gateway: '172.21.0.1', containers: 3 },
-    { name: 'monitoring', id: 'u3v4w5x6', driver: 'bridge', subnet: '172.22.0.0/16', gateway: '172.22.0.1', containers: 2 },
-  ],
-  metrics: {
-    hours: ['00:00','02:00','04:00','06:00','08:00','10:00','12:00','14:00','16:00','18:00','20:00','22:00'],
-    cpuData: [22, 18, 15, 14, 35, 52, 68, 72, 65, 58, 48, 38],
-    memData: [45, 44, 43, 42, 48, 55, 62, 68, 65, 60, 55, 50]
-  },
-  logs: [
-    { time: '2025-07-15 14:23:01', level: 'info', msg: 'Starting nginx/1.25.3' },
-    { time: '2025-07-15 14:23:01', level: 'info', msg: 'nginx.pid start, process id: 1' },
-    { time: '2025-07-15 14:23:02', level: 'info', msg: 'Using configuration file /etc/nginx/nginx.conf' },
-    { time: '2025-07-15 14:23:02', level: 'info', msg: 'server { listen 80; server_name localhost; }' },
-    { time: '2025-07-15 14:23:02', level: 'info', msg: 'ssl_certificate /etc/nginx/ssl/cert.pem' },
-    { time: '2025-07-15 14:23:03', level: 'info', msg: 'Event module: epoll, connections: 1024' },
-    { time: '2025-07-15 14:23:10', level: 'info', msg: '192.168.1.100 - - "GET / HTTP/1.1" 200 615' },
-    { time: '2025-07-15 14:23:11', level: 'info', msg: '192.168.1.100 - - "GET /assets/style.css HTTP/1.1" 200 1234' },
-    { time: '2025-07-15 14:23:11', level: 'info', msg: '192.168.1.100 - - "GET /assets/app.js HTTP/1.1" 200 45678' },
-    { time: '2025-07-15 14:24:15', level: 'warn', msg: 'upstream server temporarily disabled, retrying...' },
-    { time: '2025-07-15 14:24:16', level: 'info', msg: 'upstream server recovered' },
-    { time: '2025-07-15 14:25:00', level: 'info', msg: '10.0.0.5 - - "POST /api/v1/users HTTP/1.1" 201 89' },
-    { time: '2025-07-15 14:25:30', level: 'info', msg: '10.0.0.5 - - "GET /api/v1/users/123 HTTP/1.1" 200 456' },
-    { time: '2025-07-15 14:26:00', level: 'debug', msg: 'Worker process 27 handling request from 10.0.0.5' },
-    { time: '2025-07-15 14:26:01', level: 'debug', msg: 'Cache HIT for key: users:123, TTL: 3600s' },
-    { time: '2025-07-15 14:27:00', level: 'warn', msg: 'client intended to send too large body: 10485760 bytes' },
-    { time: '2025-07-15 14:27:00', level: 'info', msg: '10.0.0.8 - - "POST /api/v1/upload HTTP/1.1" 413 176' },
-    { time: '2025-07-15 14:28:15', level: 'error', msg: 'connect() failed (111: Connection refused) while connecting to upstream' },
-    { time: '2025-07-15 14:28:15', level: 'error', msg: 'upstream: "http://127.0.0.1:3000/api/health" while reading response header' },
-    { time: '2025-07-15 14:28:20', level: 'info', msg: 'upstream connection restored to 127.0.0.1:3000' },
-    { time: '2025-07-15 14:30:00', level: 'info', msg: 'Graceful shutdown signal received, finishing requests...' },
-    { time: '2025-07-15 14:30:01', level: 'info', msg: 'Restarting nginx worker processes' },
-    { time: '2025-07-15 14:30:02', level: 'info', msg: 'nginx restarted successfully, 4 workers active' },
-    { time: '2025-07-15 14:31:00', level: 'info', msg: '192.168.1.50 - - "GET /api/status HTTP/1.1" 200 234' },
-    { time: '2025-07-15 14:32:00', level: 'info', msg: 'Health check passed: all upstream servers healthy' },
-    { time: '2025-07-15 14:33:00', level: 'warn', msg: 'SSL certificate expires in 7 days, auto-renewal scheduled' },
-    { time: '2025-07-15 14:34:00', level: 'info', msg: 'Rate limiter: 127 requests from 10.0.0.15 in last 60s (limit: 200)' },
-  ],
-  terminal: {
-    'ls -la': `total 68
-drwxr-xr-x   1 root root 4096 Jul 15 14:00 .
-drwxr-xr-x   1 root root 4096 Jul 15 14:00 ..
--rw-r--r--   1 root root    0 Jul 15 14:00 .dockerenv
-drwxr-xr-x   2 root root 4096 Jul 10 08:00 conf.d
-drwxr-xr-x   2 root root 4096 Jul  9 09:00 html
--rw-r--r--   1 root root 1007 Jul 10 08:00 nginx.conf
-drwxr-xr-x   2 root root 4096 Jul 15 14:00 ssl`,
-    'ps aux': `USER       PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
-root         1  0.0  0.1  10628  5120 ?        Ss   Jul10   0:02 nginx: master process
-nginx       27  0.0  0.0  11200  2840 ?        S    Jul10   0:15 nginx: worker process
-nginx       28  0.0  0.0  11200  2840 ?        S    Jul10   0:14 nginx: worker process
-nginx       29  0.0  0.0  11200  2840 ?        S    Jul10   0:13 nginx: worker process
-nginx       30  0.0  0.0  11200  2840 ?        S    Jul10   0:12 nginx: worker process
-root        42  0.0  0.0   7640  2744 pts/0    Rs+  14:30   0:00 ps aux`,
-    'df -h': `Filesystem      Size  Used Avail Use% Mounted on
-overlay          64G   18G   46G  28% /
-tmpfs            64M     0   64M   0% /dev
-tmpfs           3.9G     0  3.9G   0% /sys/fs/cgroup
-/dev/sda1        64G   18G   46G  28% /etc/nginx
-shm              64M     0   64M   0% /dev/shm`,
-    'cat /etc/os-release': `PRETTY_NAME="Alpine Linux v3.19"
-NAME="Alpine Linux"
-VERSION_ID=3.19
-ID=alpine
-HOME_URL="https://alpinelinux.org/"
-BUG_REPORT_URL="https://gitlab.alpinelinux.org/alpine/aports/-/issues"`,
-    'netstat -tlnp': `Active Internet connections (only servers)
-Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program
-tcp        0      0 0.0.0.0:80              0.0.0.0:*               LISTEN      1/nginx
-tcp        0      0 0.0.0.0:443             0.0.0.0:*               LISTEN      1/nginx`,
-    'env': `NGINX_VERSION=1.25.3
-NJS_VERSION=0.8.2
-PKG_RELEASE=1
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-HOSTNAME=a3f8c1d2e5b9
-HOME=/root`,
-    'help': `DockerFlow Terminal 可用命令:
-  ls [路径]      - 列出目录内容
-  ps aux         - 查看进程列表
-  df -h          - 查看磁盘使用
-  cat [文件]     - 查看文件内容
-  netstat -tlnp  - 查看网络端口
-  env            - 查看环境变量
-  uptime         - 查看运行时间
-  uname -a       - 查看系统信息
-  clear          - 清空终端
-  help           - 显示帮助`,
-    'uptime': ` 14:30:05 up 5 days, 22:07,  0 users,  load average: 0.08, 0.12, 0.10`,
-    'uname -a': `Linux a3f8c1d2e5b9 6.5.0-41-generic #41-Ubuntu SMP x86_64 Linux`,
-    'clear': '__CLEAR__',
-  }
-};
-
 // ===================== STATE =====================
 let containers = [];
 let images = [];
@@ -2376,42 +2167,43 @@ function showApiStatusBanner(visible) {
   if (banner) banner.style.display = visible ? 'flex' : 'none';
 }
 
-async function loadFromApi(key, fetcher, fallback) {
-  try {
-    const data = await fetcher();
-    return data;
-  } catch (err) {
-    console.warn(`[docker-helper] /api/${key} 不可用，使用本地演示数据`, err);
-    showApiStatusBanner(true);
-    return fallback;
-  }
-}
-
 async function refreshAll() {
-  const results = await Promise.all([
-    loadFromApi('containers', () => API.getContainers(), FALLBACK_DATA.containers),
-    loadFromApi('images',     () => API.getImages(),     FALLBACK_DATA.images),
-    loadFromApi('volumes',    () => API.getVolumes(),    FALLBACK_DATA.volumes),
-    loadFromApi('networks',   () => API.getNetworks(),   FALLBACK_DATA.networks),
-    loadFromApi('metrics',    () => API.getMetrics(),    FALLBACK_DATA.metrics),
-  ]);
-  containers = results[0];
-  images     = results[1];
-  volumes    = results[2];
-  networks   = results[3];
-  metrics    = results[4];
+  try {
+    const results = await Promise.all([
+      API.getContainers().catch(() => []),
+      API.getImages().catch(() => []),
+      API.getVolumes().catch(() => []),
+      API.getNetworks().catch(() => []),
+      API.getMetrics().catch(() => ({ hours: [], cpuData: [], memData: [] })),
+    ]);
+    containers = results[0];
+    images     = results[1];
+    volumes    = results[2];
+    networks   = results[3];
+    metrics    = results[4];
+  } catch (e) {
+    showApiStatusBanner(true);
+  }
 
   renderContainers();
   renderImages();
   renderVolumes();
   renderNetworks();
   renderChart();
+  renderDashStats();
+  renderDashTable();
+  renderActivityList();
+  populateLogSelector();
   updateNavBadge();
-  document.querySelector('.nav-item[data-page="images"] .nav-badge').textContent = images.length;
+  document.getElementById('imageBadge').textContent = images.length;
 }
 
 async function refreshLogs(containerName) {
-  logs = await loadFromApi(`logs/${containerName}`, () => API.getLogs(containerName), FALLBACK_DATA.logs);
+  try {
+    logs = await API.getLogs(containerName);
+  } catch {
+    logs = [];
+  }
   renderLogs();
 }
 
@@ -2421,19 +2213,23 @@ const settingsDarkMode = document.getElementById('settingsDarkMode');
 
 function setTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
-  themeToggle.textContent = theme === 'dark' ? '☀️' : '🌙';
+  if (themeToggle) themeToggle.textContent = theme === 'dark' ? '☀️' : '🌙';
   if (settingsDarkMode) settingsDarkMode.checked = theme === 'dark';
-  localStorage.setItem('theme', theme);
+  try { localStorage.setItem('theme', theme); } catch {}
 }
 
-themeToggle.addEventListener('click', () => {
-  const current = document.documentElement.getAttribute('data-theme');
-  setTheme(current === 'dark' ? 'light' : 'dark');
-});
+if (themeToggle) {
+  themeToggle.addEventListener('click', () => {
+    const current = document.documentElement.getAttribute('data-theme');
+    setTheme(current === 'dark' ? 'light' : 'dark');
+  });
+}
 
-settingsDarkMode.addEventListener('change', (e) => {
-  setTheme(e.target.checked ? 'dark' : 'light');
-});
+if (settingsDarkMode) {
+  settingsDarkMode.addEventListener('change', (e) => {
+    setTheme(e.target.checked ? 'dark' : 'light');
+  });
+}
 
 const savedTheme = localStorage.getItem('theme') || 'light';
 setTheme(savedTheme);
@@ -2457,20 +2253,102 @@ const pageInfo = {
 
 navItems.forEach(item => {
   item.addEventListener('click', () => {
-    const page = item.dataset.page;
-    navItems.forEach(n => n.classList.remove('active'));
-    item.classList.add('active');
-    pages.forEach(p => p.classList.remove('active'));
-    document.getElementById(`page-${page}`).classList.add('active');
-    if (pageInfo[page]) {
-      pageTitle.textContent = pageInfo[page].title;
-      pageDesc.textContent = pageInfo[page].desc;
+    try {
+      const page = item.dataset.page;
+      console.log('[nav] click →', page);
+      const pageId = 'page-' + page;
+      showPage(pageId);
+      navItems.forEach(n => n.classList.remove('active'));
+      item.classList.add('active');
+      if (pageInfo[page]) {
+        pageTitle.textContent = pageInfo[page].title;
+        pageDesc.textContent = pageInfo[page].desc;
+      }
+    } catch (e) {
+      console.error('[nav] error:', e);
     }
   });
 });
+console.log('[nav] registered', navItems.length, 'nav items,', pages.length, 'pages');
+
+// 显示指定页面，隐藏其他
+function showPage(pageId) {
+  pages.forEach(p => {
+    p.style.display = p.id === pageId ? 'block' : 'none';
+  });
+}
+
+// 初始化：显示仪表盘
+showPage('page-dashboard');
+
+// ===================== DASHBOARD RENDERING =====================
+const statusText = { running: '运行中', stopped: '已停止', paused: '已暂停', created: '已创建' };
+
+function renderDashStats() {
+  const running = containers.filter(c => c.status === 'running').length;
+  document.getElementById('statVal0').textContent = running || containers.length || '—';
+  document.getElementById('statTrend0').textContent = containers.length > 0 ? (running + '/' + containers.length) : '—';
+  document.getElementById('statVal1').textContent = images.length || '—';
+  document.getElementById('statTrend1').textContent = images.length > 0 ? images.length + ' 个' : '—';
+  document.getElementById('statVal2').textContent = volumes.length || '—';
+  document.getElementById('statTrend2').textContent = volumes.length > 0 ? volumes.length + ' 个' : '—';
+  document.getElementById('statVal3').textContent = networks.length || '—';
+  document.getElementById('statTrend3').textContent = networks.length > 0 ? networks.length + ' 个' : '—';
+}
+
+function renderDashTable() {
+  const tbody = document.getElementById('dashContainerBody');
+  if (!tbody) return;
+  const list = containers.slice(0, 8);
+  tbody.innerHTML = list.map(c => {
+    const cls = c.status === 'running' ? 'running' : c.status === 'paused' ? 'paused' : 'stopped';
+    const label = statusText[c.status] || c.status;
+    return `<tr>
+      <td><div class="container-name">${c.name}</div></td>
+      <td><span class="status-badge ${cls}">${label}</span></td>
+      <td>—</td><td>—</td><td>—</td>
+    </tr>`;
+  }).join('');
+  if (list.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5"><div class="empty-state"><div class="empty-title">暂无容器数据</div></div></td></tr>';
+  }
+}
+
+function renderActivityList() {
+  const list = document.getElementById('activityList');
+  if (!list) return;
+  const items = logs.slice(-6).reverse();
+  list.innerHTML = items.map(l => {
+    const dot = l.level === 'error' ? 'stop' : l.level === 'warn' ? 'pull' : 'start';
+    return `<div class="activity-item">
+      <div class="activity-dot ${dot}"></div>
+      <div class="activity-text">${l.msg}</div>
+      <div class="activity-time">${l.time}</div>
+    </div>`;
+  }).join('');
+  if (items.length === 0) {
+    list.innerHTML = '<div class="empty-state"><div class="empty-desc">暂无活动记录</div></div>';
+  }
+}
+
+function populateLogSelector() {
+  const sel = document.getElementById('logContainerSelect');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = '';
+  const names = containers.map(c => c.name);
+  if (names.length === 0) names.push('server');
+  names.forEach(n => {
+    const opt = document.createElement('option');
+    opt.value = n;
+    opt.textContent = n;
+    sel.appendChild(opt);
+  });
+  if (prev && names.includes(prev)) sel.value = prev;
+  else if (names.length > 0) sel.value = names[0];
+}
 
 // ===================== RENDER CONTAINERS =====================
-const statusText = { running: '运行中', stopped: '已停止', paused: '已暂停', created: '已创建' };
 
 function renderContainers(filter = 'all', search = '') {
   const tbody = document.getElementById('containerTableBody');
@@ -2523,44 +2401,24 @@ function actionText(action) {
 async function toggleContainer(id, action) {
   const c = containers.find(x => x.id === id);
   if (!c) return;
-  try {
-    const resp = await API.containerAction(id, action);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    await refreshAll();
-    showToast(`${c.name} ${actionText(action)}`);
-  } catch (err) {
-    console.warn('[docker-helper] 容器操作 API 不可用，本地模拟', err);
-    if (action === 'start') c.status = 'running';
-    else if (action === 'stop') c.status = 'stopped';
-    else if (action === 'pause') c.status = 'paused';
-    else if (action === 'unpause') c.status = 'running';
-    else if (action === 'restart') c.status = 'running';
-    renderContainers();
-    updateNavBadge();
-    showToast(`${c.name} ${actionText(action)}（本地模拟）`);
-  }
+  const resp = await API.containerAction(id, action);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  await refreshAll();
+  showToast(`${c.name} ${actionText(action)}`);
 }
 
 async function deleteContainer(id) {
   const idx = containers.findIndex(x => x.id === id);
   if (idx === -1) return;
   const name = containers[idx].name;
-  try {
-    const resp = await API.deleteContainer(id);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    await refreshAll();
-    showToast(`${name} 已删除`);
-  } catch (err) {
-    console.warn('[docker-helper] 删除容器 API 不可用，本地模拟', err);
-    containers.splice(idx, 1);
-    renderContainers();
-    updateNavBadge();
-    showToast(`${name} 已删除（本地模拟）`);
-  }
+  const resp = await API.deleteContainer(id);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  await refreshAll();
+  showToast(`${name} 已删除`);
 }
 
 function updateNavBadge() {
-  document.querySelector('.nav-item[data-page="containers"] .nav-badge').textContent = containers.length;
+  document.getElementById('containerBadge').textContent = containers.length;
 }
 
 // Filter chips
@@ -2692,12 +2550,13 @@ function renderLogs() {
 // ===================== TERMINAL =====================
 let cmdHistory = [];
 let historyIdx = -1;
-let currentTerminalContainer = 'nginx-web';
+let currentTerminalContainer = 'server';
 
 function switchToTerminal(containerName) {
   currentTerminalContainer = containerName;
   document.querySelector('.nav-item[data-page="terminal"]').click();
-  document.querySelector('.terminal-title').textContent = `root@${containerName}:/# — bash`;
+  const titleEl = document.getElementById('terminalTitle');
+  if (titleEl) titleEl.textContent = `root@${containerName}:/# — bash`;
 }
 
 function switchToLogs() {
@@ -2730,15 +2589,8 @@ async function terminalCmd(cmd) {
   try {
     const result = await API.execCommand(currentTerminalContainer, cmd);
     appendTerminalOutput(result.output || '');
-  } catch (err) {
-    console.warn('[docker-helper] 终端 API 不可用，使用本地模拟', err);
-    const response = FALLBACK_DATA.terminal[cmd] || FALLBACK_DATA.terminal[cmd.split(' ')[0]] || `bash: ${cmd}: command not found`;
-    if (response === '__CLEAR__') {
-      body.innerHTML = '';
-      addTerminalPrompt(body);
-      return;
-    }
-    appendTerminalOutput(response);
+  } catch {
+    appendTerminalOutput('(后端不可用)');
   }
 
   const spacer = document.createElement('div');
@@ -2810,17 +2662,9 @@ document.getElementById('confirmCreate').addEventListener('click', async () => {
   const name = document.getElementById('createContainerName')?.value || 'new-container';
   const image = document.getElementById('createContainerImage')?.value || 'nginx:latest';
   document.getElementById('createModal').classList.remove('show');
-  try {
-    await API.createContainer({ name, image });
-    await refreshAll();
-    showToast(`容器 ${name} 创建成功并已启动`);
-  } catch (err) {
-    console.warn('[docker-helper] 创建容器 API 不可用，本地模拟', err);
-    containers.unshift({ name, id: Math.random().toString(36).slice(2, 14), image, status: 'running', ports: '-', created: new Date().toLocaleString('zh-CN') });
-    renderContainers();
-    updateNavBadge();
-    showToast(`容器 ${name} 创建成功（本地模拟）`);
-  }
+  await API.createContainer({ name, image });
+  await refreshAll();
+  showToast(`容器 ${name} 创建成功并已启动`);
 });
 
 document.getElementById('btnPullImage').addEventListener('click', () => {
@@ -2879,40 +2723,33 @@ function showToast(message) {
 
 // ===================== BATCH ACTIONS =====================
 document.getElementById('btnBatchStart').addEventListener('click', async () => {
-  try {
-    await Promise.all(containers.filter(c => c.status !== 'running').map(c => API.containerAction(c.id, 'start')));
-    await refreshAll();
-    showToast('所有容器已启动');
-  } catch (err) {
-    console.warn('[docker-helper] 批量启动 API 不可用，本地模拟', err);
-    containers.filter(c => c.status !== 'running').forEach(c => c.status = 'running');
-    renderContainers();
-    updateNavBadge();
-    showToast('所有容器已启动（本地模拟）');
-  }
+  await Promise.all(containers.filter(c => c.status !== 'running').map(c => API.containerAction(c.id, 'start')));
+  await refreshAll();
+  showToast('所有容器已启动');
 });
 
 document.getElementById('btnBatchStop').addEventListener('click', async () => {
-  try {
-    await Promise.all(containers.filter(c => c.status === 'running').map(c => API.containerAction(c.id, 'stop')));
-    await refreshAll();
-    showToast('所有运行中的容器已停止');
-  } catch (err) {
-    console.warn('[docker-helper] 批量停止 API 不可用，本地模拟', err);
-    containers.filter(c => c.status === 'running').forEach(c => c.status = 'stopped');
-    renderContainers();
-    updateNavBadge();
-    showToast('所有运行中的容器已停止（本地模拟）');
-  }
+  await Promise.all(containers.filter(c => c.status === 'running').map(c => API.containerAction(c.id, 'stop')));
+  await refreshAll();
+  showToast('所有运行中的容器已停止');
 });
 
 // ===================== INIT =====================
 (async function init() {
   await refreshAll();
-  await refreshLogs(currentTerminalContainer);
-  renderLogs();
+  // 默认使用第一个容器或 "server" 加载日志
+  const sel = document.getElementById('logContainerSelect');
+  const defaultContainer = sel ? sel.value : 'server';
+  await refreshLogs(defaultContainer);
   addTerminalPrompt(document.getElementById('terminalBody'));
 })();
+
+// 日志容器选择变更时重新加载
+document.addEventListener('change', function(e) {
+  if (e.target.id === 'logContainerSelect') {
+    refreshLogs(e.target.value);
+  }
+});
 
 // Settings nav interaction
 document.querySelectorAll('.settings-nav-item').forEach(item => {
