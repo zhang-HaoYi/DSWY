@@ -7,6 +7,18 @@
 
 ---
 
+## [2026-07-18] - README 项目结构更新
+
+### 文档维护
+- **同步 README 项目结构**：基于当前仓库实际目录结构重新生成主 `README.md` 的「项目结构」章节，已排除隐藏文件、只读文件及构建输出目录；补充 `include/` 下 `AI/network`、`communication`、`CV_frame`、`message`、`network`、`parser`、`rhi`、`UI/Window` 等关键子目录，以及 `examples/docker-helper`、`res/bin` 第三方运行时、 expanded `src/` 模块列表等近期新增内容。
+- **修正结构错误**：移除原树形图中不存在的 `LICENSE` 节点；将 `audio`、`debug` 等模块按实际目录位置纳入结构描述。
+
+### 文件
+- 修改：`README.md`
+- 修改：`CHANGELOG.md`
+
+---
+
 ## [2026-07-18] - Windows 编译修复与跨平台兼容性提升
 
 ### 缺陷修复

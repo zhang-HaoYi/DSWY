@@ -331,39 +331,197 @@ if (result.ok()) {
 
 ## 项目结构
 
+> 以下目录树基于当前仓库实际结构生成，已排除隐藏文件、只读文件及构建输出目录（`build/`、`build-linux/`）。第三方运行时与资源目录仅展示顶层，具体内容见源码。
+
 ```
 My_lib/
-├── include/          # 头文件（混合库：大部分 header-only，部分编译单元）
-│   ├── AI/          # AI 模块：client（LLM 客户端）、network（神经网络框架）、tts
-│   ├── CV_frame/    # 计算机视觉：采集、YOLO、图像哈希、GPU 加速
-│   ├── UI/          # 用户界面：Window（窗口 UI）、Terminal（终端 UI）
-│   ├── rhi/         # 渲染硬件接口：OpenGL / DX12 / GLFW / SDL2 / WebUI
-│   ├── audio/       # 音频系统：SDL2 后端、多轨道混音
-│   ├── network/     # TCP/UDP/HTTP 网络通信
-│   ├── communication/ # IPC 集成：Python、aria2、FFmpeg、Whisper、Docker
-│   ├── thread/      # 线程池
-│   ├── file/        # 跨平台文件操作
-│   ├── config/      # JSON 配置管理
-│   ├── message/     # 日志/通知/进度条/Node 子系统
-│   ├── module_loader/ # 动态模块加载
-│   ├── debug/       # 调试工具集
-│   ├── id/          # 唯一标识符
-│   ├── argparse/    # 命令行参数解析
-│   ├── adb/         # ADB 设备管理
-│   └── mylib/       # 项目级公共类型（result 等）
-├── src/             # 源文件实现
-├── examples/        # 示例程序
-├── tests/           # 单元/集成测试（debug::test 框架）
-├── docs/            # 项目文档与开发手册
-├── cmake/           # CMake 模块
-├── res/             # 资源文件
-├── vcpkg.json       # vcpkg 清单
-├── CMakeLists.txt   # 主 CMake 文件
-├── CMakePresets.json # CMake Preset 配置
-├── README.md        # 本文件
-├── CONTEXT.md       # 项目上下文
-├── CHANGELOG.md     # 变更日志
-└── LICENSE          # MIT 许可证
+├── cmake/                          # CMake 模块与构建工具函数
+│   ├── DependencyManager.cmake
+│   ├── InstallRules.cmake
+│   ├── Logging.cmake
+│   ├── ModuleHelpers.cmake
+│   ├── MylibUtils.cmake
+│   ├── Platform.cmake
+│   ├── Variables.cmake
+│   └── mylib-config.cmake.in
+├── docs/                           # 项目文档与开发手册
+│   ├── 开发手册/
+│   │   ├── ai/                     # AI 模块手册（client / network）
+│   │   ├── debug/
+│   │   ├── message/
+│   │   ├── network/
+│   │   ├── parser/
+│   │   ├── thread/
+│   │   └── ui/                     # Window UI 开发手册
+│   ├── ai_module_dev_log.md
+│   ├── communication_whisper_design.md
+│   ├── debug_dev_log.md
+│   ├── docker_ipc_design.md
+│   ├── message_node_design.md
+│   ├── network_module_dev_log.md
+│   ├── rhi_dev_log.md
+│   ├── vcpkg-linux-setup.md
+│   ├── window_ui_dev_log.md
+│   └── 项目开发统合文档.md
+├── examples/                       # 示例程序
+│   ├── ai_cli/                     # AI 命令行示例（已搁置）
+│   │   ├── commands/
+│   │   ├── bench_mode.h
+│   │   ├── chat_mode.h
+│   │   ├── gpu_mode.h
+│   │   ├── main.cpp
+│   │   ├── README.md
+│   │   ├── train_mode.h
+│   │   ├── ui_mode.h
+│   │   └── yolov8_mode.h
+│   ├── docker-helper/              # Docker 容器管理平台示例
+│   │   ├── core/
+│   │   ├── res/
+│   │   ├── web/
+│   │   ├── CMakeLists.txt
+│   │   ├── main.cpp
+│   │   └── README.md
+│   ├── my-cloud/                   # 私有云系统示例（已搁置）
+│   │   ├── include/
+│   │   ├── src/
+│   │   ├── CMakeLists.txt
+│   │   └── README.md
+│   ├── CMakeLists.txt
+│   └── demo_terminal_ui.cpp
+├── include/                        # 头文件（混合库：header-only + 编译单元声明）
+│   ├── adb/                        # ADB 设备管理
+│   ├── AI/
+│   │   ├── client/                 # LLM 统一客户端
+│   │   ├── network/                # 神经网络框架
+│   │   │   ├── api/                # 训练/推理/数据加载 API
+│   │   │   ├── Compatible/         # YOLOv8 / GGUF / GPU 兼容层
+│   │   │   ├── core/               # 张量、激活、损失、优化器
+│   │   │   ├── gpu/                # 计算着色器
+│   │   │   ├── layers/             # 网络层实现
+│   │   │   ├── models/             # 网络模型
+│   │   │   └── rl/                 # 强化学习
+│   │   ├── tts/                    # 语音合成接口
+│   │   └── README.md
+│   ├── audio/                      # 音频系统（SDL2 后端、多轨道混音）
+│   ├── communication/              # 进程间通信与外部工具集成
+│   │   ├── aria2/                  # aria2 下载 RPC
+│   │   ├── docker/                 # Docker IPC
+│   │   ├── ffmpeg/                 # FFmpeg 音视频处理
+│   │   ├── python/                 # Python 集成（venv/uv）
+│   │   ├── whisper/                # Whisper 语音识别
+│   │   └── README.md
+│   ├── config/                     # JSON 配置管理
+│   ├── CV_frame/                   # 计算机视觉框架
+│   │   ├── camera/                 # 相机采集
+│   │   ├── concepts/               # 图像概念与适配器
+│   │   ├── gpu/                    # GPU 后端
+│   │   ├── image_hash/             # 图像哈希库
+│   │   ├── interpolation/          # 帧插值
+│   │   ├── stb_image_frame/        # 图像加载
+│   │   └── yolo/                   # YOLO 检测
+│   ├── debug/                      # 调试工具集与测试框架
+│   │   └── test/                   # debug::test 单元测试框架
+│   ├── file/                       # 跨平台文件/路径操作
+│   ├── id/                         # 唯一标识符生成
+│   ├── message/                    # 日志/通知/进度条/Node 子系统
+│   │   ├── api/
+│   │   ├── core/
+│   │   ├── fmt/
+│   │   └── node/
+│   ├── module_loader/              # 动态模块加载
+│   ├── mylib/                      # 项目级公共类型
+│   │   └── result.hpp              # 统一错误处理 result<T, E>
+│   ├── network/                    # TCP/UDP/HTTP 网络通信
+│   │   ├── api/                    # HTTP 客户端/服务器高层 API
+│   │   └── core/                   # 协议解析、连接、组播发现
+│   ├── parser/                     # 文本解析统一模块
+│   │   ├── argparse/               # 命令行参数解析
+│   │   ├── core/                   # 通用文本流
+│   │   ├── html/                   # HTML 解析/DOM/序列化/JS 桥接
+│   │   └── json/                   # JSON 解析
+│   ├── rhi/                        # 渲染硬件接口
+│   │   ├── asset/                  # 资产加载
+│   │   ├── debug/                  # 调试与性能分析
+│   │   ├── directx12/              # DX12 后端
+│   │   ├── glfw/                   # GLFW 窗口后端
+│   │   ├── material/               # 材质系统
+│   │   ├── opengl/                 # OpenGL 后端
+│   │   ├── postprocess/            # 后处理特效
+│   │   ├── scene/                  # 场景图
+│   │   ├── sdl2/                   # SDL2 窗口后端
+│   │   ├── utils/
+│   │   ├── webui/                  # WebUI 后端（HTTP/WebSocket/WebGL）
+│   │   └── window/                 # 窗口抽象
+│   ├── thread/                     # 高性能线程池
+│   ├── UI/
+│   │   ├── Terminal/               # 终端 UI
+│   │   └── Window/                 # 窗口 UI
+│   │       ├── adapter/            # 窗口适配器（SDL2/OpenGL/DX12/RHI）
+│   │       ├── backend/            # 渲染后端（SDL2/RHI）
+│   │       ├── control/            # 控件体系与 Mixin 组合
+│   │       │   ├── mixin/          # 6 个职责 Mixin 模块
+│   │       │   └── model/          # 内置控件实现
+│   │       ├── core/               # 窗口核心抽象
+│   │       ├── html/               # HTML 文本化布局保存/加载
+│   │       └── utils/
+│   ├── config.hpp
+│   ├── mylib_modules.h
+│   ├── stb_image.h
+│   ├── stb_truetype.h
+│   └── version.hpp
+├── res/                            # 资源文件与第三方二进制
+│   ├── bin/
+│   │   ├── ADB/                    # ADB 工具链（内容省略）
+│   │   ├── Ariac/                  # aria2c 可执行文件（内容省略）
+│   │   ├── FFMPEG/                 # FFmpeg 可执行文件（内容省略）
+│   │   └── whisper-runtime/        # Whisper Python 运行时（内容省略）
+│   ├── dataset/                    # 数据集
+│   ├── models/                     # 模型文件
+│   ├── apple_1.jpg
+│   ├── config.json
+│   ├── llm_config.json
+│   ├── output.jpg
+│   └── README.txt
+├── src/                            # 源文件实现
+│   ├── adb/
+│   ├── AI/
+│   ├── ai_network/
+│   ├── ai_network_gpu/
+│   ├── argparse/
+│   ├── communication/
+│   ├── config/
+│   ├── CV_frame/
+│   ├── cv_frame_gpu/
+│   ├── debug/
+│   ├── file/
+│   ├── id/
+│   ├── message/
+│   ├── module_loader/
+│   ├── network/
+│   ├── parser/
+│   ├── rhi/
+│   ├── rhi_dx12/
+│   ├── rhi_opengl/
+│   ├── thread/
+│   ├── UI/
+│   ├── ui_core/
+│   ├── ui_rhi/
+│   ├── ui_sdl2/
+│   └── CMakeLists.txt
+├── tests/                          # 单元/集成测试（debug::test 框架）
+│   ├── CMakeLists.txt
+│   └── test_*.cpp                  # 覆盖各模块的测试用例
+├── .gitignore
+├── CHANGELOG.md
+├── CMakeLists.txt
+├── CMakePresets.json
+├── CONTEXT.md
+├── README.md
+├── publish.bat
+├── vcpkg-configuration.json
+├── vcpkg-proxy-env.bat
+├── vcpkg-proxy-env.sh
+└── vcpkg.json
 ```
 
 > 各模块的详细文件列表与 API 说明见对应模块目录下的 `README.md`。
