@@ -188,7 +188,7 @@ cmake --preset x64-debug-manifest
 
 | 示例 | 说明 | 路径 |
 |------|------|------|
-| [docker-helper](examples/docker-helper/README.md) | Docker 容器管理平台：前端+后端分离架构，HTTP 服务托管 Web 管理界面 | `examples/docker-helper/` |
+| [docker-helper](examples/docker-helper/README.md) | Docker 容器管理平台：前后端分离架构，HTTP 服务托管 Web 管理界面。Docker IPC 方向——为所有需维护 Docker 环境的开发者提供开箱即用的容器管理方案 | `examples/docker-helper/` |
 | [ai_cli](examples/ai_cli/README.md) | **已搁置** — AI 统一命令行工具：聊天、训练、推理、模型管理 | `examples/ai_cli/` |
 | [my-cloud](examples/my-cloud/README.md) | **已搁置** — 私有云系统客户端/服务器示例 | `examples/my-cloud/` |
 
@@ -605,6 +605,41 @@ cmake --build --preset x64-debug --target my-cloud my-cloud-server
 ```
 
 **详细文档：** [my-cloud 示例程序文档](examples/my-cloud/README.md)
+
+### docker-helper — Docker 容器管理平台
+
+> **定位：** Docker IPC 方向的主力验证示例
+>
+> **背景：** 项目中所有参与开发的开发者都需要维护 Docker 环境，现有 Docker 管理程序因网络问题难以部署。因此使用本库编译示例程序，提供开箱即用的容器管理方案。
+
+**当前阶段：** 守护进程（server 模式）用于全面验证网络模块与 IPC 通信，可有效缓解因这两方缺陷受阻的 `ai_cli` 示例程序的技术债。当前后端逻辑尚未完全闭环——仅验证了网络通信的正常，IPC 通信尚未真正落地。待守护进程逻辑闭环后，开发重心将迁回主线的 AI、RHI、CV 方向。
+
+**未来规划：** docker-helper 的前端逻辑考虑引入当前主线之一的 Window UI 框架做验证与示例，替代当前的 Web 界面方案。
+
+**核心功能：**
+- 前后端分离架构（server / frontend 双模式）
+- HTTP 服务托管 Web 管理界面
+- RESTful API 驱动（14 个 API 端点）
+- Docker IPC 客户端封装（`docker_ipc::docker_client`）
+- 线程安全的内存日志环（1000 条上限）
+- 跨平台：Linux 完整实现，Windows 空 API 桩
+
+**快速开始：**
+```bash
+# 构建
+cmake --build build --target docker-helper
+
+# 启动后端守护进程
+./build/examples/docker-helper.exe server --port 8080
+
+# 浏览器访问
+# http://127.0.0.1:8080/docker-web
+
+# 前端模式（自动拉起后端）
+./build/examples/docker-helper.exe
+```
+
+**详细文档：** [docker-helper 示例程序文档](examples/docker-helper/README.md)
 
 ### 测试程序（已迁移到 `tests/`）
 
