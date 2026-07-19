@@ -301,7 +301,11 @@ public:
         return cv1_->weights.size() + cv1_->bias.size() +
                cv2_->weights.size() + cv2_->bias.size();
     }
-    
+
+    int get_in_channels() const { return in_channels_; }
+    int get_kernel_size() const { return kernel_size_; }
+    AI::network::gpu::compute_backend get_backend() const { return backend_; }
+
 private:
     std::unique_ptr<AI::network::layers::conv2d_layer> cv1_;
     std::unique_ptr<AI::network::layers::conv2d_layer> cv2_;

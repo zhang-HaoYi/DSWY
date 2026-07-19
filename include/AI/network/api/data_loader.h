@@ -21,6 +21,12 @@
 #include <condition_variable>
 #include <fstream>
 #include <sstream>
+#include <filesystem>
+#include <unordered_map>
+
+#include "message/print.hpp"
+#include "parser/json/json_value.h"
+#include "AI/network/api/ndjson_converter.h"
 
 namespace AI {
 namespace network {
@@ -410,7 +416,9 @@ enum class dataset_format {
     YOLO,       // YOLO 格式（图像 + 标注）
     COCO,       // COCO JSON 格式
     MNIST,      // MNIST 二进制格式
-    MEMORY      // 内存生成（xor/spiral/sin/circle）
+    MEMORY,     // 内存生成（xor/spiral/sin/circle）
+    JSONL,      // JSON Lines 格式（Ultralytics NDJSON 等）
+    NDJSON      // NDJSON 格式（JSONL 别名，语义等同）
 };
 
 // 数据集配置
@@ -425,6 +433,7 @@ struct dataset_config {
     std::string image_dir;               // 图像目录（YOLO/COCO 时有效）
     int batch_size = 32;
     unsigned int seed = 42;
+    bool download_images = true;         // NDJSON/JSONL 时是否下载远程图像
 };
 
 // 图像数据集（用于 CNN/YOLO）
@@ -453,9 +462,12 @@ public:
                 // YOLO 格式返回 image_dataset，需通过适配器转换
                 return nullptr;
             case dataset_format::COCO:
-                return nullptr;
+                return load_coco(path, config);
             case dataset_format::MNIST:
                 return load_mnist(path, config);
+            case dataset_format::JSONL:
+            case dataset_format::NDJSON:
+                return load_ndjson(path, config);
             default:
                 return nullptr;
         }
@@ -561,6 +573,102 @@ private:
     ) {
         // TODO: 实现 MNIST 二进制格式加载
         return nullptr;
+    }
+
+    // COCO 格式加载（基础版：每个标注一个 sample）
+    // input  = [image_id, width, height]
+    // target = [category_id, x_min, y_min, bbox_w, bbox_h]
+    // 注：图像像素数据需通过 image_dataset 接口加载，此处仅返回标注信息
+    static std::shared_ptr<dataset_base> load_coco(
+        const std::string& path,
+        const dataset_config& config
+    ) {
+        auto ds = std::make_shared<memory_dataset>();
+        if (!std::filesystem::exists(path)) {
+            print(MES::_err, "COCO 标注文件不存在: " + path);
+            return ds;
+        }
+
+        // 读取整个文件
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs.is_open()) {
+            print(MES::_err, "无法打开 COCO 标注文件: " + path);
+            return ds;
+        }
+        std::string content((std::istreambuf_iterator<char>(ifs)),
+                             std::istreambuf_iterator<char>());
+
+        auto root = parser::json::json_value::parse(content);
+        if (root.is_null() || !root.is_object()) {
+            print(MES::_err, "COCO JSON 解析失败: " + path);
+            return ds;
+        }
+
+        // 建立 image_id -> (width, height) 映射
+        std::unordered_map<int, std::pair<int, int>> img_size;
+        const auto& images = root["images"];
+        if (images.is_array()) {
+            for (const auto& im : images.as_array()) {
+                if (!im.is_object()) continue;
+                int id = im["id"].is_number() ? static_cast<int>(im["id"].as_number()) : 0;
+                int w = im["width"].is_number() ? static_cast<int>(im["width"].as_number()) : 0;
+                int h = im["height"].is_number() ? static_cast<int>(im["height"].as_number()) : 0;
+                img_size[id] = {w, h};
+            }
+        }
+
+        // 遍历 annotations，每个生成一个 sample
+        const auto& anns = root["annotations"];
+        if (anns.is_array()) {
+            for (const auto& ann : anns.as_array()) {
+                if (!ann.is_object()) continue;
+                int image_id = ann["image_id"].is_number() ?
+                    static_cast<int>(ann["image_id"].as_number()) : 0;
+                int cat_id = ann["category_id"].is_number() ?
+                    static_cast<int>(ann["category_id"].as_number()) : 0;
+
+                const auto& bbox = ann["bbox"];
+                if (!bbox.is_array() || bbox.size() < 4) continue;
+
+                auto it = img_size.find(image_id);
+                int w = (it != img_size.end()) ? it->second.first : 0;
+                int h = (it != img_size.end()) ? it->second.second : 0;
+
+                std::vector<float> input = {
+                    static_cast<float>(image_id),
+                    static_cast<float>(w),
+                    static_cast<float>(h)
+                };
+                std::vector<float> target = {
+                    static_cast<float>(cat_id),
+                    static_cast<float>(bbox[0].as_number()),
+                    static_cast<float>(bbox[1].as_number()),
+                    static_cast<float>(bbox[2].as_number()),
+                    static_cast<float>(bbox[3].as_number())
+                };
+                ds->add_sample(input, target);
+            }
+        }
+
+        print(MES::_inf, "COCO 加载完成: " + std::to_string(ds->size()) + " 个标注");
+        return ds;
+    }
+
+    // NDJSON/JSONL 格式加载
+    // 1. 调用 ndjson_converter 智能转换（带缓存）得到 COCO 标注文件路径
+    // 2. 委托 load_coco 加载转换后的 COCO 数据集
+    static std::shared_ptr<dataset_base> load_ndjson(
+        const std::string& path,
+        const dataset_config& config
+    ) {
+        auto result = ndjson_converter::load_or_convert(
+            std::filesystem::path(path), config.download_images);
+        if (!result.ok()) {
+            print(MES::_err, "NDJSON 转换失败: " + result.error_string());
+            return nullptr;
+        }
+        // 转换成功，加载生成的 COCO 数据集
+        return load_coco(result.value().string(), config);
     }
 };
 

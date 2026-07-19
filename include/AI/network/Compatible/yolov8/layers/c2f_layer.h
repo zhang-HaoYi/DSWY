@@ -216,7 +216,7 @@ public:
         }
     }
     
-    void forward(const std::vector<float>& batch_input, 
+    void forward(const std::vector<float>& batch_input,
                  std::vector<float>& batch_output, int batch_size) {
         if (backend_ == AI::network::gpu::compute_backend::GPU) {
             forward_gpu(batch_input, batch_output, batch_size);
@@ -501,7 +501,11 @@ public:
         count += cv2_->weights.size() + cv2_->bias.size();
         return count;
     }
-    
+
+    int get_in_channels() const { return in_channels_; }
+    int get_out_channels() const { return out_channels_; }
+    int get_n_blocks() const { return n_blocks_; }
+
 private:
     std::unique_ptr<AI::network::layers::conv2d_layer> cv1_;
     std::vector<bottleneck_block> blocks_;

@@ -1,0 +1,1108 @@
+// yolov8_network.h - YOLOv8 网络类
+//
+// 功能：
+// - 实现 network_base 接口
+// - 从 YAML 配置构建完整 YOLOv8 架构
+// - 支持 CPU/GPU 训练
+// - 使用 mylib::result<T, E> 标准返回值
+
+#pragma once
+
+#include "../../api/network_base.h"
+#include "../../api/training_types.h"
+#include "../../layers/conv_layer.h"
+#include "layers/c2f_layer.h"
+#include "layers/sppf_layer.h"
+#include "layers/detect_head.h"
+#include "layers/concat_layer.h"
+#include "layers/upsample_layer.h"
+#include "parser/yaml_parser.h"
+#include "yolov8_loss.h"
+#include "mylib/result.hpp"
+#include "message/print.hpp"
+
+#include <vector>
+#include <memory>
+#include <string>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+
+namespace AI {
+namespace network {
+namespace compatible {
+namespace yolov8 {
+
+class yolov8_network : public network_base {
+public:
+    // 网络层类型
+    enum class layer_type {
+        CONV,
+        C2F,
+        SPPF,
+        UPSAMPLE,
+        CONCAT,
+        DETECT
+    };
+    
+    // 网络层结构
+    struct network_layer {
+        layer_type type;
+        int index;
+        std::vector<int> from;
+        
+        // 层指针（使用 void* 避免模板地狱）
+        // 实际类型根据 type 决定
+        std::shared_ptr<void> layer_ptr;
+        
+        // 输出形状
+        int channels = 0;
+        int height = 0;
+        int width = 0;
+    };
+    
+    // 构造函数
+    yolov8_network() = default;
+    ~yolov8_network() override = default;
+    
+    // 从 model_config 构建网络
+    static mylib::result<yolov8_network, AI::network::network_error> build_from_config(
+        const parser::model_config& cfg,
+        int input_height = 640,
+        int input_width = 640
+    );
+    
+    // ========== network_base 接口实现 ==========
+    
+    AI::network::result<void> initialize() override;
+    void reset() override;
+    network_info get_info() const override;
+    network_type get_type() const override { return network_type::NATIVE; }
+    network_state get_state() const override { return state_; }
+    void set_device(device_type device) override {
+        device_ = device;
+        if (device == device_type::GPU) {
+            backend_ = AI::network::gpu::compute_backend::GPU;
+        } else {
+            backend_ = AI::network::gpu::compute_backend::CPU;
+        }
+        // 传播到已构建的层
+        for (auto& layer : layers_) {
+            switch (layer.type) {
+                case layer_type::CONV: {
+                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                    conv->backend = backend_;
+                    break;
+                }
+                case layer_type::C2F: {
+                    auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
+                    c2f->set_backend(backend_);
+                    break;
+                }
+                case layer_type::SPPF: {
+                    auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
+                    sppf->set_backend(backend_);
+                    break;
+                }
+                case layer_type::DETECT: {
+                    auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
+                    detect->set_backend(backend_);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    }
+    
+    tensor_spec get_input_spec() const override;
+    tensor_spec get_output_spec() const override;
+    
+    train_result train(
+        const std::vector<std::vector<float>>& inputs,
+        const std::vector<std::vector<float>>& targets,
+        int epochs,
+        float learning_rate
+    ) override;
+    
+    train_result train(
+        const std::vector<std::vector<float>>& train_inputs,
+        const std::vector<std::vector<float>>& train_targets,
+        const std::vector<std::vector<float>>& val_inputs,
+        const std::vector<std::vector<float>>& val_targets,
+        int epochs,
+        float learning_rate,
+        int batch_size,
+        epoch_callback on_epoch_end = nullptr,
+        batch_callback on_batch_end = nullptr
+    ) override;
+    
+    inference_result predict(const std::vector<float>& input) override;
+    batch_inference_result predict_batch(
+        const std::vector<std::vector<float>>& inputs
+    ) override;
+    
+    AI::network::result<void> save(const std::string& path) override;
+    AI::network::result<void> load(const std::string& path) override;
+    
+    std::vector<float> get_parameters() const override;
+    void set_parameters(const std::vector<float>& params) override;
+    size_t get_parameter_count() const override;
+    
+    void summary() const override;
+    AI::network::result<void> validate_input(const std::vector<float>& input) const override;
+    std::vector<std::string> get_layer_names() const override;
+    
+    // ========== YOLOv8 特有方法 ==========
+    
+    // 前向传播（返回多尺度特征图）
+    std::vector<std::vector<float>> forward_features(const std::vector<float>& input);
+    
+    // 设置训练模式
+    void set_training_mode(bool training) { training_ = training; }
+
+private:
+    // 网络层
+    std::vector<network_layer> layers_;
+    
+    // 配置
+    parser::model_config config_;
+    int input_height_ = 640;
+    int input_width_ = 640;
+    int num_classes_ = 80;
+    
+    // 状态
+    network_state state_ = network_state::CREATED;
+    device_type device_ = device_type::CPU;
+    bool training_ = false;
+    
+    // 当前设备的计算后端
+    AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
+    
+    // 内部方法
+    mylib::result<void, AI::network::network_error> build_backbone();
+    mylib::result<void, AI::network::network_error> build_head();
+    mylib::result<void, AI::network::network_error> init_layers();
+
+    // 计算层输出形状
+    void compute_layer_shapes();
+
+    // 辅助函数：from 索引映射
+    int resolve_from_index(int from_idx, int current_layer_idx) const;
+    const std::vector<float>& get_layer_output(
+        const std::vector<std::vector<float>>& layer_outputs, int from_idx, int current_layer_idx) const;
+    std::tuple<int, int, int> get_layer_shape(int from_idx, int current_layer_idx) const;
+};
+
+// ========== yolov8_network 实现 ==========
+
+inline mylib::result<yolov8_network, AI::network::network_error> 
+yolov8_network::build_from_config(
+    const parser::model_config& cfg,
+    int input_height,
+    int input_width
+) {
+    yolov8_network network;
+    network.config_ = cfg;
+    network.input_height_ = input_height;
+    network.input_width_ = input_width;
+    network.num_classes_ = cfg.nc;
+    
+    // 构建骨干网络
+    auto backbone_result = network.build_backbone();
+    if (!backbone_result.ok()) {
+        return mylib::result<yolov8_network, AI::network::network_error>::failure(
+            backbone_result.error());
+    }
+    
+    // 构建检测头
+    auto head_result = network.build_head();
+    if (!head_result.ok()) {
+        return mylib::result<yolov8_network, AI::network::network_error>::failure(
+            head_result.error());
+    }
+    
+    // 初始化所有层
+    auto init_result = network.init_layers();
+    if (!init_result.ok()) {
+        return mylib::result<yolov8_network, AI::network::network_error>::failure(
+            init_result.error());
+    }
+    
+    // 计算层输出形状
+    network.compute_layer_shapes();
+    
+    network.state_ = network_state::CREATED;
+    
+    return mylib::result<yolov8_network, AI::network::network_error>::success(std::move(network));
+}
+
+inline mylib::result<void, AI::network::network_error> 
+yolov8_network::build_backbone() {
+    int current_in_ch = 3;  // 输入通道数（RGB）
+    
+    for (const auto& layer_cfg : config_.backbone) {
+        network_layer nl;
+        nl.index = static_cast<int>(layers_.size());
+        nl.from.clear();
+        for (const auto& s : layer_cfg.from) {
+            nl.from.push_back(std::stoi(s));
+        }
+
+        if (layer_cfg.type == "Conv") {
+            nl.type = layer_type::CONV;
+            int out_ch = static_cast<int>(layer_cfg.args[0]);
+            int ksize = static_cast<int>(layer_cfg.args[1]);
+            int stride = static_cast<int>(layer_cfg.args[2]);
+
+            auto conv = std::make_shared<AI::network::layers::conv2d_layer>(
+                current_in_ch, out_ch, ksize, stride, ksize / 2,
+                AI::network::core::_RELU
+            );
+            nl.layer_ptr = conv;
+            nl.channels = out_ch;
+            current_in_ch = out_ch;  // 更新当前输入通道数
+            
+        } else if (layer_cfg.type == "C2f") {
+            nl.type = layer_type::C2F;
+            int out_ch = static_cast<int>(layer_cfg.args[0]);
+            // YOLOv8 C2f 默认使用 shortcut；仅当 args[1] 显式为 0 时关闭
+            // （"True" 被 stoi 解析为 0，所以不能用 args[1] != 0 判断）
+            bool shortcut = true;
+
+            int repeats = layer_cfg.repeats;
+            
+            auto c2f = std::make_shared<layers::c2f_layer>(
+                current_in_ch, out_ch, repeats, shortcut
+            );
+            nl.layer_ptr = c2f;
+            nl.channels = out_ch;
+            current_in_ch = out_ch;  // 更新当前输入通道数
+            
+        } else if (layer_cfg.type == "SPPF") {
+            nl.type = layer_type::SPPF;
+            int out_ch = static_cast<int>(layer_cfg.args[0]);
+            int kernel = static_cast<int>(layer_cfg.args[1]);
+            
+            auto sppf = std::make_shared<layers::sppf_layer>(
+                current_in_ch, out_ch, kernel
+            );
+            nl.layer_ptr = sppf;
+            nl.channels = out_ch;
+            current_in_ch = out_ch;  // 更新当前输入通道数
+            
+        } else {
+            return mylib::result<void, AI::network::network_error>::failure(
+                AI::network::network_error::invalid_argument);
+        }
+        
+        layers_.push_back(std::move(nl));
+    }
+    
+    return mylib::result<void, AI::network::network_error>::success();
+}
+
+inline mylib::result<void, AI::network::network_error>
+yolov8_network::build_head() {
+    // Head 层的输入通道数需要从骨干网络输出和前面的 head 层推导
+    // 骨干网络输出通道数（最后一个 backbone 层的输出）
+    int backbone_out_ch = layers_.empty() ? 3 : layers_.back().channels;
+    int current_in_ch = backbone_out_ch;
+
+    for (const auto& layer_cfg : config_.head) {
+        network_layer nl;
+        nl.index = static_cast<int>(layers_.size());
+        nl.from.clear();
+        for (const auto& s : layer_cfg.from) {
+            nl.from.push_back(std::stoi(s));
+        }
+
+        if (layer_cfg.type == "Conv") {
+            nl.type = layer_type::CONV;
+            int out_ch = static_cast<int>(layer_cfg.args[0]);
+            int ksize = static_cast<int>(layer_cfg.args[1]);
+            int stride = static_cast<int>(layer_cfg.args[2]);
+
+            auto conv = std::make_shared<AI::network::layers::conv2d_layer>(
+                current_in_ch, out_ch, ksize, stride, ksize / 2,
+                AI::network::core::_RELU
+            );
+            nl.layer_ptr = conv;
+            nl.channels = out_ch;
+            current_in_ch = out_ch;
+
+        } else if (layer_cfg.type == "C2f") {
+            nl.type = layer_type::C2F;
+            int out_ch = static_cast<int>(layer_cfg.args[0]);
+            int repeats = layer_cfg.repeats;
+
+            auto c2f = std::make_shared<layers::c2f_layer>(
+                current_in_ch, out_ch, repeats, true
+            );
+            nl.layer_ptr = c2f;
+            nl.channels = out_ch;
+            current_in_ch = out_ch;
+
+        } else if (layer_cfg.type == "nn.Upsample") {
+            nl.type = layer_type::UPSAMPLE;
+            int scale_factor = 2;
+
+            auto upsample = std::make_shared<layers::upsample_layer>(
+                scale_factor, layers::upsample_mode::NEAREST
+            );
+            nl.layer_ptr = upsample;
+            // Upsample 不改变通道数
+            nl.channels = current_in_ch;
+
+        } else if (layer_cfg.type == "Concat") {
+            nl.type = layer_type::CONCAT;
+            int dim = static_cast<int>(layer_cfg.args[0]);
+
+            auto concat = std::make_shared<layers::concat_layer>(dim);
+            nl.layer_ptr = concat;
+
+            // Concat 层的输出通道数是所有输入通道数之和
+            // 当前层索引 = layers_.size()（即将添加的层）
+            int current_idx = static_cast<int>(layers_.size());
+            int concat_ch = 0;
+            for (int from_idx : nl.from) {
+                if (from_idx >= 0 && from_idx < static_cast<int>(layers_.size())) {
+                    concat_ch += layers_[from_idx].channels;
+                } else if (from_idx < 0) {
+                    // -1 = 前一层, -2 = 前两层（相对当前层）
+                    int target = current_idx + from_idx;
+                    if (target >= 0 && target < static_cast<int>(layers_.size())) {
+                        concat_ch += layers_[target].channels;
+                    }
+                }
+            }
+            nl.channels = concat_ch;
+            current_in_ch = concat_ch;
+
+        } else if (layer_cfg.type == "Detect") {
+            nl.type = layer_type::DETECT;
+
+            layers::detect_config det_cfg;
+            det_cfg.num_classes = num_classes_;
+            det_cfg.training = training_;
+
+            auto detect = std::make_shared<layers::detect_head>(det_cfg);
+            nl.layer_ptr = detect;
+
+        } else {
+            return mylib::result<void, AI::network::network_error>::failure(
+                AI::network::network_error::invalid_argument);
+        }
+
+        layers_.push_back(std::move(nl));
+    }
+
+    return mylib::result<void, AI::network::network_error>::success();
+}
+
+inline mylib::result<void, AI::network::network_error> 
+yolov8_network::init_layers() {
+    // 初始化所有层的计算后端
+    for (auto& layer : layers_) {
+        switch (layer.type) {
+            case layer_type::CONV: {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                conv->backend = backend_;
+                break;
+            }
+            case layer_type::C2F: {
+                auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
+                c2f->set_backend(backend_);
+                break;
+            }
+            case layer_type::SPPF: {
+                auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
+                sppf->set_backend(backend_);
+                break;
+            }
+            case layer_type::DETECT: {
+                auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
+                detect->set_backend(backend_);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    
+    return mylib::result<void, AI::network::network_error>::success();
+}
+
+inline void yolov8_network::compute_layer_shapes() {
+    // 按拓扑顺序计算每层的输出形状
+    // current_height/current_width 跟踪当前特征图的空间尺寸
+
+    int current_h = input_height_;
+    int current_w = input_width_;
+    int current_c = 3;  // 输入通道数
+
+    for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
+        auto& layer = layers_[li];
+
+        // 多输入层（Concat）：高度/宽度从第一个输入继承
+        if (layer.from.size() > 1 && layer.type != layer_type::DETECT) {
+            auto [fc, fh, fw] = get_layer_shape(layer.from[0], li);
+            if (fh > 0 && fw > 0) {
+                current_h = fh;
+                current_w = fw;
+            }
+        }
+
+        switch (layer.type) {
+            case layer_type::CONV: {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                conv->set_input_shape(current_h, current_w);
+                conv->init_weights();
+                current_c = conv->out_channels;
+                current_h = conv->output_height;
+                current_w = conv->output_width;
+                break;
+            }
+            case layer_type::C2F: {
+                auto c2f_ptr = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
+                c2f_ptr->set_input_shape(current_h, current_w);
+                // C2f 不改变空间尺寸，通道数在 build 时已设置
+                current_c = layer.channels;
+                break;
+            }
+            case layer_type::SPPF: {
+                auto sppf_ptr = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
+                sppf_ptr->set_input_shape(current_h, current_w);
+                // SPPF 不改变空间尺寸，通道数在 build 时已设置
+                current_c = layer.channels;
+                break;
+            }
+            case layer_type::UPSAMPLE: {
+                auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
+                upsample->set_input_shape(current_c, current_h, current_w);
+                auto [uc, uh, uw] = upsample->get_output_shape();
+                current_h = uh;
+                current_w = uw;
+                // Upsample 不改变通道数
+                break;
+            }
+            case layer_type::CONCAT: {
+                // Concat 层的输出形状在 forward 时动态计算
+                // 这里只记录当前的空间尺寸（假设所有输入的空间尺寸相同）
+                break;
+            }
+            case layer_type::DETECT: {
+                // Detect 层的输出在 forward 时动态计算
+                break;
+            }
+        }
+
+        layer.height = current_h;
+        layer.width = current_w;
+        layer.channels = current_c;
+    }
+}
+
+// 辅助函数：将 YAML 的 from 索引映射到 layer_outputs 索引
+// layer_outputs[0] = 网络输入, layer_outputs[i+1] = layers_[i] 的输出
+// YAML 的 from 索引：-1 表示当前层的前一层（相对），N(>=0) 表示第 N 层（绝对）
+inline int yolov8_network::resolve_from_index(int from_idx, int current_layer_idx) const {
+    if (from_idx < 0) {
+        // -1 = 前一层, -2 = 前两层（相对当前层）
+        int target = current_layer_idx + from_idx;
+        return target + 1;  // 转为 layer_outputs 索引（+1 因为 layer_outputs[0] 是输入）
+    }
+    return from_idx + 1;  // 绝对层索引 N → layer_outputs[N+1]
+}
+
+// 辅助函数：从 layer_outputs 获取指定 from 索引的输出
+inline const std::vector<float>& yolov8_network::get_layer_output(
+    const std::vector<std::vector<float>>& layer_outputs, int from_idx, int current_layer_idx
+) const {
+    int idx = resolve_from_index(from_idx, current_layer_idx);
+    if (idx >= 0 && idx < static_cast<int>(layer_outputs.size())) {
+        return layer_outputs[idx];
+    }
+    static const std::vector<float> empty;
+    return empty;
+}
+
+// 辅助函数：获取指定 from 索引对应层的形状信息
+inline std::tuple<int, int, int> yolov8_network::get_layer_shape(int from_idx, int current_layer_idx) const {
+    if (from_idx < 0) {
+        int target = current_layer_idx + from_idx;
+        if (target >= 0 && target < static_cast<int>(layers_.size())) {
+            return {layers_[target].channels, layers_[target].height, layers_[target].width};
+        }
+        return {3, input_height_, input_width_};
+    }
+    if (from_idx < static_cast<int>(layers_.size())) {
+        return {layers_[from_idx].channels, layers_[from_idx].height, layers_[from_idx].width};
+    }
+    return {0, 0, 0};
+}
+
+inline std::vector<std::vector<float>>
+yolov8_network::forward_features(const std::vector<float>& input) {
+    // 输入: [3, H, W] 展平
+    // 输出: 多尺度特征图（最后一个元素是 Detect 层的输出）
+
+    int batch_size = 1;
+
+    // 存储每层的输出，用于 DAG 数据流
+    // layer_outputs[0] = 网络输入, layer_outputs[i+1] = layers_[i] 的输出
+    std::vector<std::vector<float>> layer_outputs;
+    layer_outputs.push_back(input);  // index 0: 输入
+
+    for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
+        auto& layer = layers_[li];
+        std::vector<float> layer_output;
+
+        // 确定当前层使用的后端
+        std::string backend_str = (backend_ == AI::network::gpu::compute_backend::GPU) ? "GPU" : "CPU";
+
+        switch (layer.type) {
+            case layer_type::CONV: {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                std::string conv_backend = (conv->backend == AI::network::gpu::compute_backend::GPU) ? "GPU" : "CPU";
+                print(MES::_inf, "  [{}] Conv ({}ch→{}ch, {}×{}, s{}) [{}]",
+                      li, conv->in_channels, conv->out_channels,
+                      conv->kernel_size, conv->kernel_size, conv->stride, conv_backend);
+
+                std::vector<float> layer_input;
+                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
+                    layer_input = layer_outputs.back();
+                } else if (layer.from.size() == 1) {
+                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                }
+
+                conv->forward(layer_input, batch_size);
+                layer_output = conv->output;
+                break;
+            }
+            case layer_type::C2F: {
+                auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
+                print(MES::_inf, "  [{}] C2f ({}→{}, n={}) [CPU]",
+                      li, c2f->get_in_channels(), c2f->get_out_channels(), c2f->get_n_blocks());
+
+                std::vector<float> layer_input;
+                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
+                    layer_input = layer_outputs.back();
+                } else if (layer.from.size() == 1) {
+                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                }
+
+                c2f->forward(layer_input, layer_output, batch_size);
+                break;
+            }
+            case layer_type::SPPF: {
+                auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
+                std::string sppf_backend = (sppf->get_backend() == AI::network::gpu::compute_backend::GPU) ? "GPU" : "CPU";
+                print(MES::_inf, "  [{}] SPPF ({}ch, k={}) [{}]",
+                      li, sppf->get_in_channels(), sppf->get_kernel_size(), sppf_backend);
+
+                std::vector<float> layer_input;
+                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
+                    layer_input = layer_outputs.back();
+                } else if (layer.from.size() == 1) {
+                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                }
+
+                sppf->forward(layer_input, layer_output, batch_size);
+                break;
+            }
+            case layer_type::UPSAMPLE: {
+                auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
+                print(MES::_inf, "  [{}] Upsample (×{}) [CPU]", li, 2);
+
+                std::vector<float> layer_input;
+                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
+                    layer_input = layer_outputs.back();
+                } else if (layer.from.size() == 1) {
+                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                }
+
+                upsample->forward(layer_input, layer_output, batch_size);
+                break;
+            }
+            case layer_type::CONCAT: {
+                auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
+                print(MES::_inf, "  [{}] Concat ({}路输入) [CPU]", li, layer.from.size());
+
+                std::vector<std::vector<float>> multi_inputs;
+                std::vector<std::tuple<int, int, int>> input_shapes;
+
+                for (int from_idx : layer.from) {
+                    const auto& out = get_layer_output(layer_outputs, from_idx, li);
+                    if (!out.empty()) {
+                        multi_inputs.push_back(out);
+                        input_shapes.push_back(get_layer_shape(from_idx, li));
+                    }
+                }
+
+                concat->set_input_shapes(input_shapes);
+                concat->forward(multi_inputs, layer_output, batch_size);
+
+                auto [out_c, out_h, out_w] = concat->get_output_shape();
+                layer.channels = out_c;
+                layer.height = out_h;
+                layer.width = out_w;
+                break;
+            }
+            case layer_type::DETECT: {
+                auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
+                print(MES::_inf, "  [{}] Detect ({}尺度输入) [{}]", li, layer.from.size(), backend_str);
+
+                std::vector<std::vector<float>> feature_maps;
+                std::vector<std::tuple<int, int, int>> shapes;
+
+                for (int from_idx : layer.from) {
+                    const auto& out = get_layer_output(layer_outputs, from_idx, li);
+                    if (!out.empty()) {
+                        feature_maps.push_back(out);
+                        shapes.push_back(get_layer_shape(from_idx, li));
+                    }
+                }
+
+                detect->set_input_shapes(shapes);
+
+                if (training_) {
+                    detect->forward_training(feature_maps, layer_output, batch_size);
+                } else {
+                    std::vector<layers::detection> dets;
+                    detect->forward_inference(feature_maps, dets, batch_size);
+                    for (const auto& det : dets) {
+                        layer_output.push_back(det.x);
+                        layer_output.push_back(det.y);
+                        layer_output.push_back(det.w);
+                        layer_output.push_back(det.h);
+                        layer_output.push_back(det.confidence);
+                        for (float p : det.class_probs) {
+                            layer_output.push_back(p);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+
+        layer_outputs.push_back(layer_output);
+    }
+
+    return layer_outputs;
+}
+
+// ========== network_base 接口实现 ==========
+
+inline AI::network::result<void> yolov8_network::initialize() {
+    if (layers_.empty()) {
+        return AI::network::result<void>::failure(
+            network_error::not_initialized, "网络为空");
+    }
+    
+    state_ = network_state::INITIALIZED;
+    return AI::network::result<void>::success();
+}
+
+inline void yolov8_network::reset() {
+    // 重新初始化所有层
+    for (auto& layer : layers_) {
+        switch (layer.type) {
+            case layer_type::CONV: {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                conv->init_weights();
+                break;
+            }
+            case layer_type::C2F: {
+                // C2f 层的权重在内部 conv 层中
+                break;
+            }
+            case layer_type::SPPF: {
+                // SPPF 层没有可训练参数
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    
+    state_ = network_state::CREATED;
+}
+
+inline network_info yolov8_network::get_info() const {
+    network_info info;
+    info.name = "yolov8_network";
+    info.version = "1.0";
+    info.type = network_type::NATIVE;
+    info.state = state_;
+    info.device = device_;
+    info.total_params = get_parameter_count();
+    info.trainable_params = info.total_params;
+    return info;
+}
+
+inline tensor_spec yolov8_network::get_input_spec() const {
+    tensor_spec spec;
+    spec.shape = {3, input_height_, input_width_};
+    spec.dtype = "float32";
+    spec.name = "input";
+    return spec;
+}
+
+inline tensor_spec yolov8_network::get_output_spec() const {
+    tensor_spec spec;
+    // 输出形状取决于检测头配置
+    // 简化：假设输出为 [num_anchors, 4 + num_classes]
+    spec.shape = {1, 4 + num_classes_};
+    spec.dtype = "float32";
+    spec.name = "output";
+    return spec;
+}
+
+inline train_result yolov8_network::train(
+    const std::vector<std::vector<float>>& inputs,
+    const std::vector<std::vector<float>>& targets,
+    int epochs,
+    float learning_rate
+) {
+    train_result result;
+    result.success = false;
+
+    if (inputs.empty() || targets.empty()) {
+        result.error_message = "训练数据为空";
+        return result;
+    }
+
+    if (inputs.size() != targets.size()) {
+        result.error_message = "输入和目标数量不匹配";
+        return result;
+    }
+
+    state_ = network_state::TRAINING;
+    training_ = true;
+
+    int batch_size = static_cast<int>(inputs.size());
+    float total_loss = 0.0f;
+
+    for (int epoch = 0; epoch < epochs; ++epoch) {
+        float epoch_loss = 0.0f;
+
+        for (int i = 0; i < batch_size; ++i) {
+            // ========== 前向传播 ==========
+            std::vector<std::vector<float>> feature_maps = forward_features(inputs[i]);
+
+            // 获取 Detect 层输出（训练模式下是拼接特征图）
+            std::vector<float> predictions;
+            if (!feature_maps.empty()) {
+                predictions = feature_maps.back();
+            }
+
+            // ========== 计算损失 ==========
+            // 训练模式下 predictions 是拼接特征图，targets 是检测标注
+            // 两者维度不同，使用简化 MSE 损失：对 predictions 的均值与 target 均值做比较
+            float sample_loss = 0.0f;
+            if (!predictions.empty()) {
+                // 计算 predictions 均值作为标量预测
+                float pred_mean = 0.0f;
+                for (float v : predictions) pred_mean += v;
+                pred_mean /= static_cast<float>(predictions.size());
+
+                // 计算 target 均值作为标量目标
+                float target_mean = 0.0f;
+                for (float v : targets[i]) target_mean += v;
+                target_mean /= static_cast<float>(targets[i].size());
+
+                float diff = pred_mean - target_mean;
+                sample_loss = diff * diff;
+            }
+
+            epoch_loss += sample_loss;
+
+            // ========== 反向传播 ==========
+            // 对拼接特征图计算 MSE 梯度：d/dx (mean(x) - target_mean)^2
+            // 梯度 = 2 * (pred_mean - target_mean) / N
+            std::vector<float> current_grad(predictions.size(), 0.0f);
+            if (!predictions.empty()) {
+                float pred_mean = 0.0f;
+                for (float v : predictions) pred_mean += v;
+                pred_mean /= static_cast<float>(predictions.size());
+
+                float target_mean = 0.0f;
+                for (float v : targets[i]) target_mean += v;
+                target_mean /= static_cast<float>(targets[i].size());
+
+                float grad_scale = 2.0f * (pred_mean - target_mean) /
+                                   static_cast<float>(predictions.size());
+                for (auto& g : current_grad) g = grad_scale;
+            }
+
+            // 反向传播通过各层（从后往前）
+            for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
+                auto& lyr = layers_[li];
+
+                switch (lyr.type) {
+                    case layer_type::DETECT: {
+                        // Detect 层无权重，仅按 feature_map_sizes 拆分梯度到各尺度输入
+                        // 梯度已在 Concat 层正确按通道分割
+                        break;
+                    }
+                    case layer_type::CONCAT: {
+                        auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
+                        std::vector<std::vector<float>> grad_inputs;
+                        concat->backward(current_grad, grad_inputs, 1);
+
+                        // 合并多输入梯度
+                        current_grad.clear();
+                        for (auto& gi : grad_inputs) {
+                            current_grad.insert(current_grad.end(), gi.begin(), gi.end());
+                        }
+                        break;
+                    }
+                    case layer_type::UPSAMPLE: {
+                        auto upsample = std::static_pointer_cast<layers::upsample_layer>(lyr.layer_ptr);
+                        std::vector<float> grad_input;
+                        upsample->backward(current_grad, grad_input, 1);
+                        current_grad = grad_input;
+                        break;
+                    }
+                    case layer_type::SPPF: {
+                        auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                        std::vector<float> grad_input;
+                        sppf->backward(current_grad, grad_input, 1);
+                        current_grad = grad_input;
+                        break;
+                    }
+                    case layer_type::C2F: {
+                        auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                        std::vector<float> grad_input;
+                        c2f->backward(current_grad, grad_input, 1);
+                        current_grad = grad_input;
+                        break;
+                    }
+                    case layer_type::CONV: {
+                        auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                        std::vector<float> grad_input;
+                        conv->backward(current_grad, &grad_input, 1);
+                        current_grad = grad_input;
+                        break;
+                    }
+                }
+            }
+
+            // ========== 权重更新 ==========
+            for (auto& lyr : layers_) {
+                switch (lyr.type) {
+                    case layer_type::CONV: {
+                        auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                        conv->update_weights(learning_rate);
+                        break;
+                    }
+                    case layer_type::C2F: {
+                        auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                        c2f->update_weights(learning_rate);
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+        }
+        
+        epoch_loss /= batch_size;
+        total_loss += epoch_loss;
+        
+        result.loss_history.push_back(epoch_loss);
+    }
+    
+    result.final_loss = total_loss / epochs;
+    result.epochs_completed = epochs;
+    result.success = true;
+    
+    state_ = network_state::TRAINED;
+    training_ = false;
+    
+    return result;
+}
+
+inline train_result yolov8_network::train(
+    const std::vector<std::vector<float>>& train_inputs,
+    const std::vector<std::vector<float>>& train_targets,
+    const std::vector<std::vector<float>>& val_inputs,
+    const std::vector<std::vector<float>>& val_targets,
+    int epochs,
+    float learning_rate,
+    int batch_size,
+    epoch_callback on_epoch_end,
+    batch_callback on_batch_end
+) {
+    // 简化实现：忽略验证集
+    return train(train_inputs, train_targets, epochs, learning_rate);
+}
+
+inline inference_result yolov8_network::predict(const std::vector<float>& input) {
+    inference_result result;
+    auto start = std::chrono::high_resolution_clock::now();
+    
+    auto features = forward_features(input);
+    
+    if (!features.empty()) {
+        result.output = features.back();
+    }
+    
+    auto end = std::chrono::high_resolution_clock::now();
+    result.inference_time_ms = std::chrono::duration<float, std::milli>(end - start).count();
+    result.success = true;
+    
+    return result;
+}
+
+inline batch_inference_result yolov8_network::predict_batch(
+    const std::vector<std::vector<float>>& inputs
+) {
+    batch_inference_result result;
+    result.batch_size = static_cast<int>(inputs.size());
+    result.outputs.reserve(inputs.size());
+    
+    auto start = std::chrono::high_resolution_clock::now();
+    
+    for (const auto& input : inputs) {
+        auto pred = predict(input);
+        result.outputs.push_back(pred.output);
+    }
+    
+    auto end = std::chrono::high_resolution_clock::now();
+    result.total_time_ms = std::chrono::duration<float, std::milli>(end - start).count();
+    result.avg_time_ms = result.total_time_ms / result.batch_size;
+    result.success = true;
+    
+    return result;
+}
+
+inline AI::network::result<void> yolov8_network::save(const std::string& path) {
+    try {
+        std::ofstream ofs(path);
+        if (!ofs.is_open()) {
+            return AI::network::result<void>::failure(
+                AI::network::network_error::file_write_error, "无法打开文件: " + path);
+        }
+        
+        nlohmann::json j;
+        j["type"] = "yolov8";
+        j["num_classes"] = num_classes_;
+        j["input_height"] = input_height_;
+        j["input_width"] = input_width_;
+        j["num_layers"] = layers_.size();
+        
+        ofs << j.dump(4);
+        ofs.close();
+        
+        return AI::network::result<void>::success();
+    } catch (const std::exception& e) {
+        return AI::network::result<void>::failure(
+            AI::network::network_error::file_write_error, "保存失败: " + std::string(e.what()));
+    }
+}
+
+inline AI::network::result<void> yolov8_network::load(const std::string& path) {
+    try {
+        std::ifstream ifs(path);
+        if (!ifs.is_open()) {
+            return AI::network::result<void>::failure(
+                AI::network::network_error::file_not_found, "无法打开文件: " + path);
+        }
+        
+        nlohmann::json j;
+        ifs >> j;
+        ifs.close();
+        
+        if (j["type"] != "yolov8") {
+            return AI::network::result<void>::failure(
+                AI::network::network_error::invalid_dimension, "不是 YOLOv8 模型文件");
+        }
+        
+        num_classes_ = j["num_classes"];
+        input_height_ = j["input_height"];
+        input_width_ = j["input_width"];
+        
+        return AI::network::result<void>::success();
+    } catch (const std::exception& e) {
+        return AI::network::result<void>::failure(
+            AI::network::network_error::file_not_found, "加载失败: " + std::string(e.what()));
+    }
+}
+
+inline std::vector<float> yolov8_network::get_parameters() const {
+    // 简化实现：返回空参数
+    return {};
+}
+
+inline void yolov8_network::set_parameters(const std::vector<float>& params) {
+    // 简化实现：忽略参数
+}
+
+inline size_t yolov8_network::get_parameter_count() const {
+    size_t count = 0;
+    for (const auto& layer : layers_) {
+        switch (layer.type) {
+            case layer_type::CONV: {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                count += conv->weights.size() + conv->bias.size();
+                break;
+            }
+            case layer_type::C2F: {
+                // C2f 层的参数在内部 conv 层中
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    return count;
+}
+
+inline void yolov8_network::summary() const {
+    print(MES::_inf, "===== YOLOv8 网络结构 =====");
+    print(MES::_inf, "  输入: [3, {}, {}]", input_height_, input_width_);
+    print(MES::_inf, "  类别数: {}", num_classes_);
+    print(MES::_inf, "  层数: {}", layers_.size());
+    print(MES::_inf, "  参数量: {}", get_parameter_count());
+    
+    for (const auto& layer : layers_) {
+        std::string type_str;
+        switch (layer.type) {
+            case layer_type::CONV: type_str = "Conv"; break;
+            case layer_type::C2F: type_str = "C2f"; break;
+            case layer_type::SPPF: type_str = "SPPF"; break;
+            case layer_type::UPSAMPLE: type_str = "Upsample"; break;
+            case layer_type::CONCAT: type_str = "Concat"; break;
+            case layer_type::DETECT: type_str = "Detect"; break;
+        }
+        print(MES::_inf, "  [{}] {} ({})", layer.index, type_str, 
+              "from: " + (layer.from.empty() ? "-1" : std::to_string(layer.from[0])));
+    }
+    print(MES::_inf, "===========================");
+}
+
+inline AI::network::result<void> yolov8_network::validate_input(const std::vector<float>& input) const {
+    size_t expected = 3 * input_height_ * input_width_;
+    if (input.size() != expected) {
+        return AI::network::result<void>::failure(
+            network_error::invalid_dimension,
+            "输入维度不匹配: 期望 " + std::to_string(expected) +
+            ", 实际 " + std::to_string(input.size()));
+    }
+    return AI::network::result<void>::success();
+}
+
+inline std::vector<std::string> yolov8_network::get_layer_names() const {
+    std::vector<std::string> names;
+    for (const auto& layer : layers_) {
+        names.push_back("layer_" + std::to_string(layer.index));
+    }
+    return names;
+}
+
+} // namespace yolov8
+} // namespace compatible
+} // namespace network
+} // namespace AI

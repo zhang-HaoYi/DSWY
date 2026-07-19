@@ -28,6 +28,7 @@
 #include "data_loader.h"
 #include "model_io.h"
 #include "metrics.h"
+#include "../Compatible/yolov8/yolov8_network.h"
 #include "full_trainer.h"
 
 #include "../models/ann_network.h"
@@ -629,6 +630,29 @@ inline AI::network::network AI::network::api::full_trainer::build_network(
     AI::network::api::dataset_base* ds_ptr,
     const AI::network::api::full_training_config& cfg
 ) {
+    // 如果是 YOLOv8 配置（有 backbone 或 head），使用 yolov8_network
+    if (!model_cfg.backbone.empty() || !model_cfg.head.empty()) {
+        print(MES::_inf, "构建 YOLOv8 网络: nc={}, backbone={}层, head={}层",
+              model_cfg.nc, model_cfg.backbone.size(), model_cfg.head.size());
+        
+        auto yolov8_result = AI::network::compatible::yolov8::yolov8_network::build_from_config(
+            model_cfg, 640, 640  // 默认输入尺寸
+        );
+        
+        if (!yolov8_result.ok()) {
+            print(MES::_err, "YOLOv8 网络构建失败, 错误码: {}", static_cast<int>(yolov8_result.error()));
+            // 回退到 MLP
+            print(MES::_war, "回退到 MLP 架构");
+        } else {
+            // 包装为 network
+            auto yolov8_net = std::make_unique<AI::network::compatible::yolov8::yolov8_network>(
+                std::move(yolov8_result.value())
+            );
+            return AI::network::network(std::move(yolov8_net));
+        }
+    }
+    
+    // 默认：构建 MLP（保持兼容）
     int hidden1 = 64;
     int hidden2 = 128;
     int hidden3 = 256;
@@ -683,10 +707,23 @@ inline api::full_train_result api::full_trainer::run(const api::full_training_co
         return result;
     }
 
-    auto model_cfg = AI::network::compatible::yolov8::load_config_from_yaml(config.yaml_path);
+    print(MES::_inf, "开始加载 YAML...");
+    AI::network::compatible::yolov8::parser::model_config model_cfg;
+    try {
+        model_cfg = AI::network::compatible::yolov8::load_config_from_yaml(config.yaml_path);
+    } catch (const std::exception& e) {
+        print(MES::_err, "YAML 加载异常: {}", e.what());
+        result.error_message = std::string("YAML 加载异常: ") + e.what();
+        return result;
+    } catch (...) {
+        print(MES::_err, "YAML 加载未知异常");
+        result.error_message = "YAML 加载未知异常";
+        return result;
+    }
     print(MES::_inf, "YAML 加载完成: nc={}, backbone={}层, head={}层",
           model_cfg.nc, model_cfg.backbone.size(), model_cfg.head.size());
 
+    print(MES::_inf, "开始加载数据集...");
     auto dataset = load_dataset(config);
     if (!dataset || dataset->size() == 0) {
         result.error_message = "数据集加载失败或为空";
@@ -695,6 +732,13 @@ inline api::full_train_result api::full_trainer::run(const api::full_training_co
     print(MES::_inf, "数据集加载成功: {} 个样本", dataset->size());
 
     auto net = build_network(model_cfg, dataset.get(), config);
+
+    // 将设备类型传播到网络层（使 GPU 后端生效）
+    if (config.device != "cpu") {
+        net.set_device(device_type::GPU);
+        print(MES::_inf, "网络设备已设置为 GPU");
+    }
+
     print(MES::_inf, "网络构建完成");
     net.summary();
 
@@ -746,7 +790,7 @@ inline api::training_history api::full_trainer::train_loop(
     const std::filesystem::path& out_dir
 ) {
     std::vector<std::vector<float>> train_inputs, train_targets;
-    prepare_data(ds_ptr, train_inputs, train_targets, cfg.max_samples);
+    prepare_data(ds_ptr, train_inputs, train_targets, cfg.max_samples, cfg.dataset_path);
 
     if (train_inputs.empty()) {
         print(MES::_err, "训练数据为空");

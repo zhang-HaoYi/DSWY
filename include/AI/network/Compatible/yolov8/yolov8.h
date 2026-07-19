@@ -150,33 +150,67 @@ inline parser::model_config load_config_from_yaml(const std::string& yaml_path) 
             parser::layer_config lc;
             
             // 格式: [-1, 1, Conv, [64, 3, 2]]
-            // index通常在序列中隐式定义
             lc.index = static_cast<int>(i);
             
             if (item.is_sequence() && item.size() >= 3) {
-                // from
-                if (item[0].is_scalar()) {
-                    lc.from.push_back(std::to_string(item[0].as_int()));
-                } else if (item[0].is_sequence()) {
-                    for (size_t j = 0; j < item[0].size(); ++j) {
-                        lc.from.push_back(std::to_string(item[0][j].as_int()));
+                try {
+                    // from
+                    if (item[0].is_scalar()) {
+                        lc.from.push_back(std::to_string(item[0].as_int()));
+                    } else if (item[0].is_sequence()) {
+                        for (size_t j = 0; j < item[0].size(); ++j) {
+                            lc.from.push_back(std::to_string(item[0][j].as_int()));
+                        }
                     }
-                }
-                
-                // 层数
-                if (item[1].is_scalar()) {
-                    // 可选的层数参数
-                }
-                
-                // 模块类型
-                if (item[2].is_scalar()) {
-                    lc.type = item[2].as_string();
+                    
+                    // 层数
+                    if (item[1].is_scalar()) {
+                        lc.repeats = item[1].as_int();
+                    }
+                    
+                    // 模块类型
+                    if (item[2].is_scalar()) {
+                        lc.type = item[2].as_string();
+                    }
+                } catch (const std::exception& e) {
+                    print(MES::_err, "backbone[{}] 解析异常: {}", i, e.what());
+                    continue;
                 }
                 
                 // 参数列表
-                if (item.size() >= 4 && item[3].is_sequence()) {
-                    for (size_t j = 0; j < item[3].size(); ++j) {
-                        lc.args.push_back(item[3][j].as_int());
+                if (item.size() >= 4) {
+                    if (item[3].is_sequence()) {
+                        for (size_t j = 0; j < item[3].size(); ++j) {
+                            try {
+                                lc.args.push_back(item[3][j].as_int());
+                            } catch (...) {
+                                lc.args.push_back(0);
+                            }
+                        }
+                    } else if (item[3].is_scalar()) {
+                        // 嵌套列表被解析为字符串 "[64, 3, 2]"
+                        std::string s = item[3].as_string();
+                        // 去掉首尾的 [ 和 ]
+                        if (!s.empty() && s.front() == '[') s = s.substr(1);
+                        if (!s.empty() && s.back() == ']') s.pop_back();
+                        // 按逗号分割
+                        std::stringstream ss(s);
+                        std::string token;
+                        while (std::getline(ss, token, ',')) {
+                            // 跳过空格
+                            size_t start = token.find_first_not_of(" \t");
+                            size_t end = token.find_last_not_of(" \t");
+                            if (start != std::string::npos) {
+                                token = token.substr(start, end - start + 1);
+                                // 尝试解析为 int
+                                try {
+                                    lc.args.push_back(std::stoi(token));
+                                } catch (...) {
+                                    // 非数字值（如 True/False/"nearest"），存为 0
+                                    lc.args.push_back(0);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -194,22 +228,55 @@ inline parser::model_config load_config_from_yaml(const std::string& yaml_path) 
             lc.index = static_cast<int>(config.backbone.size() + i);
             
             if (item.is_sequence() && item.size() >= 3) {
-                if (item[0].is_scalar()) {
-                    lc.from.push_back(std::to_string(item[0].as_int()));
-                } else if (item[0].is_sequence()) {
-                    for (size_t j = 0; j < item[0].size(); ++j) {
-                        lc.from.push_back(std::to_string(item[0][j].as_int()));
+                try {
+                    if (item[0].is_scalar()) {
+                        lc.from.push_back(std::to_string(item[0].as_int()));
+                    } else if (item[0].is_sequence()) {
+                        for (size_t j = 0; j < item[0].size(); ++j) {
+                            lc.from.push_back(std::to_string(item[0][j].as_int()));
+                        }
                     }
-                }
-                
-                if (item[2].is_scalar()) {
-                    lc.type = item[2].as_string();
-                }
-                
-                if (item.size() >= 4 && item[3].is_sequence()) {
-                    for (size_t j = 0; j < item[3].size(); ++j) {
-                        lc.args.push_back(item[3][j].as_int());
+                    
+                    if (item[1].is_scalar()) {
+                        lc.repeats = item[1].as_int();
                     }
+                    
+                    if (item[2].is_scalar()) {
+                        lc.type = item[2].as_string();
+                    }
+                    
+                    if (item.size() >= 4) {
+                        if (item[3].is_sequence()) {
+                            for (size_t j = 0; j < item[3].size(); ++j) {
+                                try {
+                                    lc.args.push_back(item[3][j].as_int());
+                                } catch (...) {
+                                    lc.args.push_back(0);
+                                }
+                            }
+                        } else if (item[3].is_scalar()) {
+                            std::string s = item[3].as_string();
+                            if (!s.empty() && s.front() == '[') s = s.substr(1);
+                            if (!s.empty() && s.back() == ']') s.pop_back();
+                            std::stringstream ss(s);
+                            std::string token;
+                            while (std::getline(ss, token, ',')) {
+                                size_t start = token.find_first_not_of(" \t");
+                                size_t end = token.find_last_not_of(" \t");
+                                if (start != std::string::npos) {
+                                    token = token.substr(start, end - start + 1);
+                                    try {
+                                        lc.args.push_back(std::stoi(token));
+                                    } catch (...) {
+                                        lc.args.push_back(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    print(MES::_err, "head[{}] 解析异常: {}", i, e.what());
+                    continue;
                 }
             }
             

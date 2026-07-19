@@ -202,16 +202,13 @@ network::http::response http_client::upload(const std::string& url,
         uint8_t buffer[4096];
         size_t bytes_received = 0;
 
-        auto& raw_client = conn->raw_client();
-        auto recv_result = raw_client.receive_data(buffer, sizeof(buffer), bytes_received);
-        if (!recv_result.ok() || bytes_received == 0) {
+        if (!conn->receive_data(buffer, sizeof(buffer), bytes_received) || bytes_received == 0) {
             throw http::http_exception("Failed to receive upload response");
         }
         raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
 
         while (raw_response.find("\r\n\r\n") == std::string::npos) {
-            recv_result = raw_client.receive_data(buffer, sizeof(buffer), bytes_received);
-            if (!recv_result.ok() || bytes_received == 0) break;
+            if (!conn->receive_data(buffer, sizeof(buffer), bytes_received) || bytes_received == 0) break;
             raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
         }
 
@@ -260,16 +257,13 @@ network::http::response http_client::upload(const std::string& url,
         uint8_t buffer[4096];
         size_t bytes_received = 0;
 
-        auto& raw_client = conn->raw_client();
-        auto recv_result = raw_client.receive_data(buffer, sizeof(buffer), bytes_received);
-        if (!recv_result.ok() || bytes_received == 0) {
+        if (!conn->receive_data(buffer, sizeof(buffer), bytes_received) || bytes_received == 0) {
             throw http::http_exception("Failed to receive upload response");
         }
         raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
 
         while (raw_response.find("\r\n\r\n") == std::string::npos) {
-            recv_result = raw_client.receive_data(buffer, sizeof(buffer), bytes_received);
-            if (!recv_result.ok() || bytes_received == 0) break;
+            if (!conn->receive_data(buffer, sizeof(buffer), bytes_received) || bytes_received == 0) break;
             raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
         }
 
@@ -295,34 +289,65 @@ download_result http_client::download(const std::string& url,
 
     auto start_time = std::chrono::steady_clock::now();
 
+    // 解析完整 URL 获取 host/port/ssl
+    http::url parsed_url;
+    std::string full_url = build_full_url(url);
+    if (!parsed_url.parse(full_url)) {
+        // URL 解析失败，直接返回（success=false 已设置）
+        return result;
+    }
+
+    // 确定端口
+    uint16_t port = parsed_url.port;
+    if (port == 0) {
+        port = parsed_url.is_https() ? 443 : 80;
+    }
+
+    // 构建请求路径（含 query）
+    std::string path = parsed_url.path;
+    if (!parsed_url.query.empty()) {
+        path += "?" + parsed_url.query;
+    }
+
     // 构建请求
     auto req = build_request(http::method::get, url);
     if (offset > 0) {
         req.headers["Range"] = "bytes=" + std::to_string(offset) + "-";
     }
 
-    // 获取连接
-    auto conn = pool_->acquire();
+    // 创建临时连接（不使用连接池，因为 host 可能不同）
+    http::http_connection_config conn_config;
+    conn_config.host = parsed_url.host;
+    conn_config.port = port;
+    conn_config.use_ssl = parsed_url.is_https();
+    conn_config.connect_timeout_ms = config_.connect_timeout_ms;
+    conn_config.read_timeout_ms = config_.read_timeout_ms;
+    conn_config.write_timeout_ms = config_.write_timeout_ms;
+    conn_config.keep_alive = false;  // 单次下载，不保持连接
+
+    http::http_connection conn(conn_config);
+    if (!conn.connect()) {
+        // 连接失败，直接返回（success=false 已设置）
+        return result;
+    }
+
     try {
         // 发送请求头
         std::string head = req.serialize_head();
-        conn->send_body_chunk(reinterpret_cast<const uint8_t*>(head.data()), head.size());
+        conn.send_body_chunk(reinterpret_cast<const uint8_t*>(head.data()), head.size());
 
         // 接收响应头部
         std::string raw_response;
         uint8_t buffer[4096];
         size_t bytes_received = 0;
 
-        auto& raw_client = conn->raw_client();
-        auto recv_result = raw_client.receive_data(buffer, sizeof(buffer), bytes_received);
-        if (!recv_result.ok() || bytes_received == 0) {
+        if (!conn.receive_data(buffer, sizeof(buffer), bytes_received) || bytes_received == 0) {
             throw http::http_exception("Failed to receive download response");
         }
         raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
 
         while (raw_response.find("\r\n\r\n") == std::string::npos) {
-            recv_result = raw_client.receive_data(buffer, sizeof(buffer), bytes_received);
-            if (!recv_result.ok() || bytes_received == 0) break;
+            if (!conn.receive_data(buffer, sizeof(buffer), bytes_received) || bytes_received == 0) break;
             raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
         }
 
@@ -331,7 +356,6 @@ download_result http_client::download(const std::string& url,
         // 检查状态码
         if (resp.status_code != 200 && resp.status_code != 206) {
             result.response = resp;
-            pool_->release(std::move(conn));
             auto end_time = std::chrono::steady_clock::now();
             result.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
             return result;
@@ -347,10 +371,21 @@ download_result http_client::download(const std::string& url,
         int64_t downloaded = (offset > 0 ? offset : 0);
         int64_t expected_total = (total_size > 0) ? (total_size + offset) : -1;
 
-        // 流式接收并写入文件
-        while (true) {
-            recv_result = raw_client.receive_data(buffer, sizeof(buffer), bytes_received);
-            if (!recv_result.ok() || bytes_received == 0) break;
+        // 先写入已在头部响应中收到的 body 数据
+        if (!resp.body.empty()) {
+            ofs.write(resp.body.data(), resp.body.size());
+            downloaded += resp.body.size();
+            if (progress) {
+                progress(static_cast<size_t>(downloaded), expected_total);
+            }
+        }
+
+        // 如果 content_length 已知且已收完，跳过额外读取
+        bool need_more = (total_size <= 0) || (downloaded < total_size);
+
+        // 流式接收剩余 body 并写入文件
+        while (need_more) {
+            if (!conn.receive_data(buffer, sizeof(buffer), bytes_received) || bytes_received == 0) break;
 
             ofs.write(reinterpret_cast<char*>(buffer), bytes_received);
             downloaded += bytes_received;
@@ -358,6 +393,8 @@ download_result http_client::download(const std::string& url,
             if (progress) {
                 progress(static_cast<size_t>(downloaded), expected_total);
             }
+
+            if (total_size > 0 && downloaded >= total_size) break;
         }
 
         ofs.close();
@@ -369,10 +406,10 @@ download_result http_client::download(const std::string& url,
         result.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
         result.response = resp;
 
-        pool_->release(std::move(conn));
+        conn.close();
         return result;
     } catch (...) {
-        pool_->release(std::move(conn));
+        conn.close();
         throw;
     }
 }
@@ -467,16 +504,13 @@ network::http::response http_client::execute(network::http::request req) {
             uint8_t buffer[4096];
             size_t bytes_received = 0;
 
-            auto& raw_client = conn->raw_client();
-            auto recv_result = raw_client.receive_data(buffer, sizeof(buffer), bytes_received);
-            if (!recv_result.ok() || bytes_received == 0) {
+            if (!conn->receive_data(buffer, sizeof(buffer), bytes_received) || bytes_received == 0) {
                 throw http::http_exception("Failed to receive response");
             }
             raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
 
             while (raw_response.find("\r\n\r\n") == std::string::npos) {
-                recv_result = raw_client.receive_data(buffer, sizeof(buffer), bytes_received);
-                if (!recv_result.ok() || bytes_received == 0) break;
+                if (!conn->receive_data(buffer, sizeof(buffer), bytes_received) || bytes_received == 0) break;
                 raw_response.append(reinterpret_cast<char*>(buffer), bytes_received);
             }
 
@@ -489,8 +523,7 @@ network::http::response http_client::execute(network::http::request req) {
                 if (body_so_far < static_cast<size_t>(cl)) {
                     size_t remaining = static_cast<size_t>(cl) - body_so_far;
                     while (remaining > 0) {
-                        recv_result = raw_client.receive_data(buffer, sizeof(buffer), bytes_received);
-                        if (!recv_result.ok() || bytes_received == 0) break;
+                        if (!conn->receive_data(buffer, sizeof(buffer), bytes_received) || bytes_received == 0) break;
                         size_t to_append = std::min(bytes_received, remaining);
                         resp.body.append(reinterpret_cast<char*>(buffer), to_append);
                         remaining -= to_append;

@@ -2,8 +2,34 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.8.1
+**最新版本**: 1.8.2
 **更新日期**: 2026-07-19
+
+---
+
+## [2026-07-19] - YOLOv8 网络 from 索引修复与前向传播重构
+
+### Bug 修复
+- **from 索引 off-by-one 修复**：`forward_features` 中 `layer_outputs[from_idx]` 改为 `resolve_from_index(from_idx, current_layer_idx)`，正确处理相对索引（-1=前一层）和绝对索引（N=第N层）
+- **Concat 层通道数传递修复**：`build_head()` 中 Concat 层正确计算输出通道数（所有输入通道之和），并传递给后续 C2f 层
+- **Detect 层训练模式修复**：训练时使用 `forward_training()` 拼接特征图，推理时使用 `forward_inference()`
+- **训练梯度计算修复**：基于拼接特征图的均值 MSE 损失，梯度正确传播到各层
+- **GPU 后端初始化修复**：`full_trainer::init_device()` 同时初始化 `gpu_compute_manager` 和 `compatible_gpu_manager`
+- **设备传播修复**：`yolov8_network::set_device()` 将设备类型传播到所有层的计算后端
+- **C2f shortcut 参数修复**：YOLOv8 C2f 默认使用 shortcut（"True" 被 stoi 解析为 0 的问题）
+
+### 重构
+- **辅助函数提取**：`resolve_from_index()`、`get_layer_output()`、`get_layer_shape()` 统一 from 索引解析逻辑
+- **forward_features 日志增强**：每层输出类型、通道数、后端信息（CPU/GPU）
+- **公开 getter**：`c2f_layer` 添加 `get_in_channels()`/`get_out_channels()`/`get_n_blocks()`；`sppf_layer` 添加 `get_in_channels()`/`get_kernel_size()`/`get_backend()`
+
+### 文件变更
+- 修改：`include/AI/network/Compatible/yolov8/yolov8_network.h`（from 索引修复、辅助函数、日志）
+- 修改：`include/AI/network/Compatible/yolov8/layers/c2f_layer.h`（公开 getter）
+- 修改：`include/AI/network/Compatible/yolov8/layers/sppf_layer.h`（公开 getter）
+- 修改：`include/AI/network/api/full_trainer.h`（GPU 计算管理器初始化）
+- 修改：`include/AI/network/api/network.h`（设备传播）
+- 修改：`tests/test_yolov8.cpp`（batch_size=5）
 
 ---
 

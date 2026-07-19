@@ -1,0 +1,537 @@
+// ndjson_converter.h - NDJSON 数据集到 COCO 格式的转换器
+//
+// 功能：
+// - 解析 Ultralytics 风格的 NDJSON 数据集（每行一个 JSON 对象）
+// - 将 YOLO 归一化边界框坐标转换为 COCO 像素坐标
+// - 调用 network::api::http_client 下载图像到本地
+// - 生成标准 COCO 格式的 instances.json
+// - 智能缓存：优先加载已转换数据集，不存在才执行转换 + 下载
+//
+// NDJSON 输入格式：
+//   第一行：{"type":"dataset","task":"detect","name":"xxx",
+//           "description":"...","class_names":{"0":"cls0","1":"cls1"},"bytes":...}
+//   后续行：{"type":"image","file":"img.jpg","url":"https://...",
+//           "width":832,"height":1216,"split":"train",
+//           "annotations":{"boxes":[[class_id, xc, yc, w, h], ...]}}
+//
+// COCO 输出格式（instances.json）：
+//   {"info":{...}, "categories":[{id,name},...],
+//    "images":[{id,file_name,width,height},...],
+//    "annotations":[{id,image_id,category_id,bbox:[x,y,w,h],area,iscrowd},...]}
+//
+// 日志规范（遵循 message 模块）：
+//   MES::_inf - 关键节点（开始转换、缓存命中、完成统计）
+//   MES::_log - 详细流程（逐行解析、单张下载）
+//   MES::_war - 异常情况（下载失败、跳过无效行）
+//   MES::_err - 严重错误（文件无法打开、路径无效）
+
+#pragma once
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+#include <array>
+#include <algorithm>
+#include <chrono>
+#include <ctime>
+#include <utility>
+
+#include "AI/network/api/dataset_paths.h"
+#include "file/path.hpp"
+#include "message/print.hpp"
+#include "mylib/result.hpp"
+#include "parser/json/json_value.h"
+#include "network/api/http_client.hpp"
+
+namespace AI {
+namespace network {
+namespace api {
+
+// NDJSON 转换错误码（mylib::result 的 E 必须为枚举类型）
+enum class ndjson_error {
+    success = 0,        // 成功（必须为 0，作为 result 的成功判据）
+    file_not_found,     // NDJSON 文件不存在
+    parse_failed,       // JSON 解析失败
+    no_images,          // 未找到图像记录
+    mkdir_failed,       // 数据集目录创建失败
+    coco_build_failed,  // COCO JSON 生成失败
+    write_failed        // 文件写入失败
+};
+
+// ADL 重载：为 ndjson_error 提供文字描述
+// mylib::result::error_string() 会通过 ADL 找到本函数
+inline std::string error_message(ndjson_error e) {
+    switch (e) {
+        case ndjson_error::success:         return "成功";
+        case ndjson_error::file_not_found:  return "NDJSON 文件不存在";
+        case ndjson_error::parse_failed:    return "JSON 解析失败";
+        case ndjson_error::no_images:       return "未找到图像记录";
+        case ndjson_error::mkdir_failed:    return "数据集目录创建失败";
+        case ndjson_error::coco_build_failed: return "COCO JSON 生成失败";
+        case ndjson_error::write_failed:    return "文件写入失败";
+    }
+    return "未知错误";
+}
+
+// NDJSON 数据集元数据（来自第一行 type=dataset）
+struct ndjson_metadata {
+    std::string task;             // 任务类型：detect / segment / pose ...
+    std::string name;             // 数据集名称
+    std::string description;      // 描述
+    // 类别表：class_id(0-based) -> 类别名
+    std::vector<std::pair<int, std::string>> class_names;
+    int64_t total_bytes = 0;      // 数据集总字节数（可选）
+};
+
+// 单张图像信息（来自 type=image 行）
+struct coco_image_info {
+    int id = 0;                   // COCO 图像 ID（从 1 开始递增）
+    std::string file_name;        // 图像文件名（例如 "img (82).jpg"）
+    std::string url;              // 下载 URL
+    int width = 0;                // 图像宽度（像素）
+    int height = 0;               // 图像高度（像素）
+    std::string split;            // 数据集划分：train / val / test
+};
+
+// NDJSON 转换器（全部静态方法）
+class ndjson_converter {
+public:
+    // 智能加载：优先检查默认位置，不存在则转换 + 下载
+    // 成功返回转换后的 COCO 标注文件路径（instances.json）
+    // 失败返回 ndjson_error 枚举 + 详细描述（通过 error_string() 获取）
+    static mylib::result<std::filesystem::path, ndjson_error> load_or_convert(
+        const std::filesystem::path& ndjson_path,
+        bool download_images = true
+    ) {
+        // 1. 校验输入文件
+        if (ndjson_path.empty() || !std::filesystem::exists(ndjson_path)) {
+            print(MES::_err, "NDJSON 文件不存在: " + ndjson_path.string());
+            return mylib::result<std::filesystem::path, ndjson_error>::failure(
+                ndjson_error::file_not_found, "NDJSON 文件不存在: " + ndjson_path.string());
+        }
+
+        // 2. 提取数据集名并检查缓存
+        std::string dataset_name = dataset_paths::extract_dataset_name(ndjson_path);
+        if (dataset_name.empty()) {
+            return mylib::result<std::filesystem::path, ndjson_error>::failure(
+                ndjson_error::file_not_found, "无法从文件名提取数据集名称");
+        }
+
+        auto coco_path = dataset_paths::get_coco_annotations_path(dataset_name);
+        if (dataset_paths::has_coco_dataset(dataset_name)) {
+            // 缓存命中：直接返回路径
+            print(MES::_inf, "缓存命中，直接加载已转换数据集: " + coco_path.string());
+            return mylib::result<std::filesystem::path, ndjson_error>::success(coco_path);
+        }
+
+        // 3. 缓存未命中，开始转换
+        print(MES::_inf, "未找到缓存数据集，开始转换: " + ndjson_path.string());
+
+        ndjson_metadata metadata;
+        std::vector<coco_image_info> images;
+        // 每项为 [image_id, category_id, x_min, y_min, width, height]（像素坐标）
+        std::vector<std::array<float, 6>> annotations_raw;
+
+        auto parse_res = parse_ndjson(ndjson_path, metadata, images, annotations_raw);
+        if (!parse_res.ok()) {
+            return mylib::result<std::filesystem::path, ndjson_error>::failure(
+                parse_res.error(), parse_res.error_string());
+        }
+
+        if (images.empty()) {
+            return mylib::result<std::filesystem::path, ndjson_error>::failure(
+                ndjson_error::no_images, "NDJSON 中未找到图像记录");
+        }
+
+        // 4. 创建目录结构
+        if (!dataset_paths::ensure_dataset_dirs(dataset_name)) {
+            print(MES::_err, "无法创建数据集目录: " +
+                  dataset_paths::get_dataset_dir(dataset_name).string());
+            return mylib::result<std::filesystem::path, ndjson_error>::failure(
+                ndjson_error::mkdir_failed,
+                "无法创建数据集目录: " + dataset_paths::get_dataset_dir(dataset_name).string());
+        }
+
+        // 5. 下载图像（如启用）
+        if (download_images) {
+            auto images_dir = dataset_paths::get_images_dir(dataset_name);
+            size_t ok_count = download_images_to_dir(images, images_dir);
+            print(MES::_inf, "图像下载完成: " + std::to_string(ok_count) + "/" +
+                  std::to_string(images.size()) + " 张成功");
+        } else {
+            print(MES::_inf, "已跳过图像下载（download_images=false）");
+        }
+
+        // 6. 生成 COCO JSON
+        std::string coco_json = build_coco_json(metadata, images, annotations_raw);
+        if (coco_json.empty()) {
+            return mylib::result<std::filesystem::path, ndjson_error>::failure(
+                ndjson_error::coco_build_failed, "COCO JSON 生成失败");
+        }
+
+        // 7. 写入 instances.json
+        if (!write_file(coco_path, coco_json)) {
+            return mylib::result<std::filesystem::path, ndjson_error>::failure(
+                ndjson_error::write_failed, "无法写入 COCO 标注文件: " + coco_path.string());
+        }
+
+        print(MES::_inf, "转换完成: " + std::to_string(images.size()) + " 张图像, " +
+              std::to_string(annotations_raw.size()) + " 个标注, 类别数: " +
+              std::to_string(metadata.class_names.size()));
+        print(MES::_inf, "COCO 标注文件: " + coco_path.string());
+
+        return mylib::result<std::filesystem::path, ndjson_error>::success(coco_path);
+    }
+
+private:
+    // 解析 NDJSON 文件
+    // annotations_raw 每项为 [image_id, category_id, x_min, y_min, width, height]（像素坐标）
+    static mylib::result<void, ndjson_error> parse_ndjson(
+        const std::filesystem::path& ndjson_path,
+        ndjson_metadata& metadata,
+        std::vector<coco_image_info>& images,
+        std::vector<std::array<float, 6>>& annotations_raw
+    ) {
+        std::ifstream file(ndjson_path);
+        if (!file.is_open()) {
+            print(MES::_err, "无法打开 NDJSON 文件: " + ndjson_path.string());
+            return mylib::result<void, ndjson_error>::failure(
+                ndjson_error::file_not_found, "无法打开 NDJSON 文件: " + ndjson_path.string());
+        }
+
+        std::string line;
+        size_t line_num = 0;
+        int next_image_id = 1;  // COCO 图像 ID 从 1 开始
+
+        while (std::getline(file, line)) {
+            ++line_num;
+            if (line.empty()) continue;
+
+            // 跳过首尾空白
+            auto first_non_space = line.find_first_not_of(" \t\r\n");
+            if (first_non_space == std::string::npos) continue;
+            if (line[first_non_space] != '{') {
+                // 非对象行，跳过
+                print(MES::_war, "第 " + std::to_string(line_num) +
+                      " 行非 JSON 对象，已跳过");
+                continue;
+            }
+
+            // 使用项目自研 JSON 解析器
+            auto jv = parser::json::json_value::parse(line);
+            if (jv.is_null()) {
+                print(MES::_war, "第 " + std::to_string(line_num) +
+                      " 行 JSON 解析失败，已跳过");
+                continue;
+            }
+
+            print(MES::_log, "解析第 " + std::to_string(line_num) + " 行");
+
+            // 根据 type 字段分流
+            std::string type;
+            if (jv.is_object() && jv["type"].is_string()) {
+                type = jv["type"].as_string();
+            }
+
+            if (type == "dataset") {
+                // 数据集元数据行
+                parse_metadata(jv, metadata);
+            } else if (type == "image") {
+                // 图像记录行
+                coco_image_info img;
+                if (parse_image(jv, img, next_image_id, metadata, annotations_raw)) {
+                    images.push_back(std::move(img));
+                    ++next_image_id;
+                }
+            } else {
+                print(MES::_war, "第 " + std::to_string(line_num) +
+                      " 行 type 字段未知: " + type);
+            }
+        }
+
+        return mylib::result<void, ndjson_error>::success();
+    }
+
+    // 解析数据集元数据（type=dataset 行）
+    static void parse_metadata(const parser::json::json_value& jv,
+                               ndjson_metadata& metadata) {
+        // 安全检查：必须是对象类型
+        if (!jv.is_object()) return;
+
+        if (jv["task"].is_string()) metadata.task = jv["task"].as_string();
+        if (jv["name"].is_string()) metadata.name = jv["name"].as_string();
+        if (jv["description"].is_string()) metadata.description = jv["description"].as_string();
+        if (jv["bytes"].is_number()) metadata.total_bytes =
+            static_cast<int64_t>(jv["bytes"].as_number());
+
+        // class_names 是对象：{"0":"cat", "1":"dog", ...}
+        const auto& cn = jv["class_names"];
+        if (cn.is_object()) {
+            const auto& obj = cn.as_object();
+            metadata.class_names.clear();
+            for (const auto& [key, val] : obj) {
+                if (val.is_string()) {
+                    try {
+                        int id = std::stoi(key);
+                        metadata.class_names.emplace_back(id, val.as_string());
+                    } catch (...) {
+                        // 忽略无法解析的 key
+                    }
+                }
+            }
+            // 按 class_id 排序，保证顺序稳定
+            std::sort(metadata.class_names.begin(), metadata.class_names.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+    }
+
+    // 解析图像记录（type=image 行）
+    // 成功返回 true；image_id 自动分配并写入 img.id
+    static bool parse_image(const parser::json::json_value& jv,
+                            coco_image_info& img,
+                            int image_id,
+                            const ndjson_metadata& metadata,
+                            std::vector<std::array<float, 6>>& annotations_raw) {
+        // 安全检查：必须是对象类型
+        if (!jv.is_object()) {
+            print(MES::_war, "图像记录不是 JSON 对象，已跳过");
+            return false;
+        }
+
+        if (jv["file"].is_string()) img.file_name = jv["file"].as_string();
+        if (jv["url"].is_string()) img.url = jv["url"].as_string();
+        if (jv["width"].is_number()) img.width = static_cast<int>(jv["width"].as_number());
+        if (jv["height"].is_number()) img.height = static_cast<int>(jv["height"].as_number());
+        if (jv["split"].is_string()) img.split = jv["split"].as_string();
+
+        if (img.file_name.empty() || img.width <= 0 || img.height <= 0) {
+            print(MES::_war, "图像记录字段不完整，已跳过: " + img.file_name);
+            return false;
+        }
+
+        img.id = image_id;
+
+        // 解析边界框：annotations.boxes 数组
+        // 每个元素为 [class_id, x_center, y_center, width, height]（归一化）
+        const auto& annotations = jv["annotations"];
+        if (!annotations.is_object()) {
+            // 没有标注信息，跳过但不报错
+            return true;
+        }
+
+        const auto& boxes = annotations["boxes"];
+        if (boxes.is_array()) {
+            const auto& arr = boxes.as_array();
+            for (const auto& box : arr) {
+                if (!box.is_array() || box.size() < 5) {
+                    print(MES::_war, "边界框格式错误，已跳过: " + img.file_name);
+                    continue;
+                }
+                if (!box[0].is_number() || !box[1].is_number() ||
+                    !box[2].is_number() || !box[3].is_number() ||
+                    !box[4].is_number()) {
+                    continue;
+                }
+
+                int class_id = static_cast<int>(box[0].as_number());
+                float xc = static_cast<float>(box[1].as_number());
+                float yc = static_cast<float>(box[2].as_number());
+                float w  = static_cast<float>(box[3].as_number());
+                float h  = static_cast<float>(box[4].as_number());
+
+                // YOLO 归一化 -> COCO 像素坐标
+                auto xywh = convert_bbox(xc, yc, w, h, img.width, img.height);
+
+                // 存储为 [image_id, category_id, x_min, y_min, width, height]
+                // COCO category_id 约定从 1 开始；YOLO class_id 从 0 开始
+                int category_id = class_id + 1;
+                annotations_raw.push_back({
+                    static_cast<float>(image_id),
+                    static_cast<float>(category_id),
+                    xywh[0], xywh[1], xywh[2], xywh[3]
+                });
+            }
+        }
+
+        return true;
+    }
+
+    // 坐标转换：YOLO 归一化中心坐标 -> COCO 像素左上角坐标
+    // 输入：[x_center, y_center, width, height]（归一化 0~1）
+    // 输出：[x_min, y_min, width, height]（像素坐标）
+    static std::array<float, 4> convert_bbox(
+        float x_center, float y_center, float width, float height,
+        int img_width, int img_height
+    ) {
+        float x_min = (x_center - width  / 2.0f) * static_cast<float>(img_width);
+        float y_min = (y_center - height / 2.0f) * static_cast<float>(img_height);
+        float w = width  * static_cast<float>(img_width);
+        float h = height * static_cast<float>(img_height);
+        return {x_min, y_min, w, h};
+    }
+
+    // 下载所有图像到指定目录
+    // 返回成功下载数量；已存在的文件视为成功
+    static size_t download_images_to_dir(
+        const std::vector<coco_image_info>& images,
+        const std::filesystem::path& images_dir
+    ) {
+        // 初始化 HTTP 客户端（仅一次，复用连接池）
+        // 使用全限定名 ::network::api::http_client，避免被 AI::network::api 遮蔽
+        ::network::api::http_client_config cfg;
+        cfg.connect_timeout_ms = 15000;
+        cfg.read_timeout_ms = 60000;
+        cfg.follow_redirects = true;
+        ::network::api::http_client client(cfg);
+
+        size_t ok_count = 0;
+        for (size_t i = 0; i < images.size(); ++i) {
+            const auto& img = images[i];
+
+            // 目标路径：images_dir/<file_name>
+            auto save_path = images_dir / img.file_name;
+
+            // 已存在则跳过下载
+            if (std::filesystem::exists(save_path)) {
+                ++ok_count;
+                print(MES::_log, "已存在，跳过下载: " + img.file_name);
+                continue;
+            }
+
+            if (img.url.empty()) {
+                print(MES::_war, "URL 为空，跳过: " + img.file_name);
+                continue;
+            }
+
+            print(MES::_inf, MES::fmt::format_with_placeholders("下载 [{}/{}]: {}", i + 1, images.size(), img.file_name));
+
+            try {
+                auto dl_result = client.download(img.url, save_path.string());
+                if (dl_result.success && dl_result.file_size > 0) {
+                    ++ok_count;
+                } else {
+                    print(MES::_war, "下载失败: " + img.file_name +
+                          " (status=" + std::to_string(dl_result.response.status_code) + ")");
+                    // 删除可能的空文件
+                    std::error_code ec;
+                    std::filesystem::remove(save_path, ec);
+                }
+            } catch (const std::exception& e) {
+                print(MES::_war, std::string("下载异常: ") + img.file_name + " - " + e.what());
+                std::error_code ec;
+                std::filesystem::remove(save_path, ec);
+            }
+        }
+        return ok_count;
+    }
+
+    // 生成 COCO JSON 字符串
+    static std::string build_coco_json(
+        const ndjson_metadata& metadata,
+        const std::vector<coco_image_info>& images,
+        const std::vector<std::array<float, 6>>& annotations_raw
+    ) {
+        using parser::json::json_value;
+
+        json_value root(json_value::object_type{});
+        // ============ info ============
+        json_value::object_type info;
+        info["description"] = json_value(metadata.name);
+        info["task"] = json_value(metadata.task);
+        // 时间戳
+        auto now = std::chrono::system_clock::now();
+        auto t = std::chrono::system_clock::to_time_t(now);
+        std::tm tm_buf{};
+#ifdef _WIN32
+        localtime_s(&tm_buf, &t);
+#else
+        localtime_r(&t, &tm_buf);
+#endif
+        char date_buf[32];
+        std::strftime(date_buf, sizeof(date_buf), "%Y-%m-%d %H:%M:%S", &tm_buf);
+        info["date_created"] = json_value(std::string(date_buf));
+        root["info"] = json_value(std::move(info));
+
+        // ============ categories ============
+        json_value::array_type categories;
+        for (const auto& [cid, name] : metadata.class_names) {
+            json_value::object_type cat;
+            cat["id"] = json_value(cid + 1);  // COCO category_id 从 1 开始
+            cat["name"] = json_value(name);
+            categories.push_back(json_value(std::move(cat)));
+        }
+        // 若元数据缺类别，至少回填一个默认类别
+        if (categories.empty() && !images.empty()) {
+            json_value::object_type cat;
+            cat["id"] = json_value(1);
+            cat["name"] = json_value(std::string("object"));
+            categories.push_back(json_value(std::move(cat)));
+        }
+        root["categories"] = json_value(std::move(categories));
+
+        // ============ images ============
+        json_value::array_type images_arr;
+        for (const auto& img : images) {
+            json_value::object_type im;
+            im["id"] = json_value(img.id);
+            im["file_name"] = json_value(img.file_name);
+            im["width"] = json_value(img.width);
+            im["height"] = json_value(img.height);
+            if (!img.split.empty()) {
+                im["split"] = json_value(img.split);
+            }
+            images_arr.push_back(json_value(std::move(im)));
+        }
+        root["images"] = json_value(std::move(images_arr));
+
+        // ============ annotations ============
+        // annotations_raw 每项: [image_id, category_id, x_min, y_min, width, height]
+        json_value::array_type ann_arr;
+        int next_ann_id = 1;
+        for (const auto& a : annotations_raw) {
+            json_value::object_type ann;
+            ann["id"] = json_value(next_ann_id++);
+            ann["image_id"] = json_value(static_cast<int>(a[0]));
+            ann["category_id"] = json_value(static_cast<int>(a[1]));
+
+            json_value::array_type bbox;
+            bbox.push_back(json_value(a[2]));  // x_min
+            bbox.push_back(json_value(a[3]));  // y_min
+            bbox.push_back(json_value(a[4]));  // width
+            bbox.push_back(json_value(a[5]));  // height
+            ann["bbox"] = json_value(std::move(bbox));
+
+            // area = width * height
+            ann["area"] = json_value(a[4] * a[5]);
+            ann["iscrowd"] = json_value(0);
+            ann_arr.push_back(json_value(std::move(ann)));
+        }
+        root["annotations"] = json_value(std::move(ann_arr));
+
+        return root.serialize();
+    }
+
+    // 写字符串到文件
+    static bool write_file(const std::filesystem::path& path, const std::string& content) {
+        try {
+            // 确保父目录存在
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) {
+                print(MES::_err, "无法打开写入文件: " + path.string());
+                return false;
+            }
+            ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+            ofs.close();
+            return true;
+        } catch (const std::exception& e) {
+            print(MES::_err, std::string("写文件异常: ") + e.what());
+            return false;
+        }
+    }
+};
+
+} // namespace api
+} // namespace network
+} // namespace AI

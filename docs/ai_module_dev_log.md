@@ -98,15 +98,79 @@ AI模块 network 子模块 + client 子模块
 |------|------|
 | `AI::network` | 原生网络训练/推理 |
 | `AI::network::compatible` | 兼容网络支持（YOLOv8 等） |
+| `ai-cli training API` | Web端训练接口（异步任务管理） |
 | `AI::client` | LLM 客户端 |
 | `CV::yolo` | ONNX Runtime YOLO 推理回退 |
 | `CV::gpu` | 图像 GPU 处理 |
 
 ---
 
-## 四、AI Client 客户端框架重构 v2（已完成 🟢）
+## 四、AI CLI Training API 设计（方案编写阶段 📝）
+
+**来源**: `docs/ai-cli训练API接口设计方案.md`
+
+### 设计目标
+
+为ai-cli示例程序添加Web端训练接口，通过HTTP API实现异步训练任务管理。
+
+### 核心设计
+
+**统一训练接口**：
+- 通过`AI::network::api`层的兼容层（unified_trainer）统一原生网络和YOLOv8训练入口
+- 支持异步训练任务执行和实时状态监控
+- RESTful风格API设计，与现有接口保持一致
+
+**新增API接口**：
+| 方法 | 路径 | 功能 | 优先级 |
+|------|------|------|--------|
+| POST | `/api/train/start` | 启动训练任务 | P0 |
+| GET | `/api/train/status` | 查询训练状态 | P0 |
+| POST | `/api/train/stop` | 停止训练任务 | P1 |
+| GET | `/api/train/result` | 获取训练结果 | P0 |
+| GET | `/api/train/history` | 查询训练历史 | P1 |
+
+### 架构一致性
+
+✅ **遵循现有架构**：
+- 使用AI::network::api层的统一接口（trainer.h、network.h）
+- 支持原生网络（MLP/CNN）和YOLOv8等兼容层模型
+- 使用mylib::result<T, E>统一错误处理
+- 遵循日志分级规范（MES::_inf/_log/_war/_err）
+- 遵循RESTful规范，响应格式与现有API一致
+
+✅ **数据流程集成**：
+```
+HTTP请求 → 训练任务管理器 → unified_trainer → AI::network::trainer → 模型训练
+         ↓                                                     ↓
+      异步执行                                              实时指标更新
+         ↓                                                     ↓
+      状态查询 ← 任务进度/指标 ← AI::network::training_history
+```
+
+### 支持的模型类型
+
+- **原生网络**：MLP（多层感知机）、CNN（卷积神经网络）
+- **YOLOv8系列**：yolov8n/s/m/l/x（目标检测）
+- **数据集支持**：内存数据、NDJSON、COCO、YOLO格式
+
+### 实施计划
+
+- **Phase 5**：实现框架和HTTP接口（预计6-8天）
+- **Phase 6**：接入真实AI模块并优化（预计3天）
+
+### 技术风险
+
+- GPU训练兼容性问题 → 提供CPU fallback
+- 大规模数据集内存溢出 → 实现流式加载
+- 训练过程死锁 → 添加超时机制
+
+---
+
+## 五、AI Client 客户端框架重构 v2（已完成 🟢）
 
 **来源**: `ai_client_refactor_plan_v2.md`
+
+### 重构目标
 
 ### 重构目标
 1. API 简化 — 消除 downcast，能力声明 + `extended_call` 统一扩展

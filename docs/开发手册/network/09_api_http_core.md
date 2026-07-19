@@ -2,30 +2,57 @@
 
 ## [S1] 概述
 
-HTTP 核心组件包括连接管理、协议解析、URL 解析等基础模块，为 HTTP 客户端和服务器提供底层支持。
+HTTP 核心组件包括连接管理、SSL/TLS 支持、协议解析、URL 解析等基础模块，为 HTTP 客户端和服务器提供底层支持。
 
 ## [S2] HTTP 连接管理
+
+### http_connection_config
+
+```cpp
+struct http_connection_config {
+    std::string host;               ///< 主机名
+    uint16_t port = 80;             ///< 端口号
+    bool use_ssl = false;           ///< 是否使用 SSL/TLS
+    uint32_t connect_timeout_ms = 10000;   ///< 连接超时
+    uint32_t read_timeout_ms = 30000;      ///< 读取超时
+    uint32_t write_timeout_ms = 10000;     ///< 写入超时
+    bool keep_alive = true;         ///< 是否启用 Keep-Alive
+};
+```
 
 ### http_connection
 
 ```cpp
 class http_connection {
 public:
-    http_connection(const std::string& host, uint16_t port, bool keep_alive = true);
+    explicit http_connection(const http_connection_config& config);
     ~http_connection();
 
-    // 禁止拷贝
+    // 禁止拷贝，允许移动
     http_connection(const http_connection&) = delete;
     http_connection& operator=(const http_connection&) = delete;
-
-    // 允许移动
     http_connection(http_connection&&) noexcept;
     http_connection& operator=(http_connection&&) noexcept;
 
+    bool connect();
+    void close();
     bool is_connected() const;
-    bool is_keep_alive() const;
+
+    response send(const request& req);
+    response send_head(const request& req);
+    response send_raw(const std::string& raw_data);
+    void send_body_chunk(const uint8_t* data, size_t length);
+    bool receive_data(uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
+    network::tcp_client& raw_client();
 };
 ```
+
+**SSL/TLS 支持**：当 `config.use_ssl = true` 时，`connect()` 自动执行：
+1. TCP 连接到 `host:port`
+2. 创建 OpenSSL SSL 对象
+3. 设置 SNI（Server Name Indication）
+4. 执行 TLS 握手
+5. 后续 `send`/`receive` 自动通过 SSL 通道
 
 ### http_connection_pool
 
@@ -244,3 +271,5 @@ if (parser.parse_request(raw_request, req)) {
 3. **URL 编码**：特殊字符需要 URL 编码，如空格、中文等
 4. **解析器状态**：单个解析器实例不应多线程并发使用
 5. **内存管理**：连接池使用 `shared_ptr` 管理连接生命周期
+6. **SSL 依赖**：HTTPS 功能需要 OpenSSL 库，CMake 自动检测并链接
+7. **SSL 初始化**：SSL 上下文为全局单例，首次使用时自动初始化

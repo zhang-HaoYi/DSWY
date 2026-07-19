@@ -26,19 +26,21 @@ public:
 ### connect
 
 ```cpp
-socket_result connect(const std::string& host, uint16_t port);
-socket_result connect(const address& addr);
+platform_result<void> connect(const std::string& host, uint16_t port);
+platform_result<void> connect(const address& addr);
 ```
 
 连接到远程服务器。
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| `host` | `const std::string&` | 主机地址（IP 或域名） |
+| `host` | `const std::string&` | 主机地址（IP 或域名，如 `"example.com"` 或 `"192.168.1.1"`） |
 | `port` | `uint16_t` | 端口号 |
 | `addr` | `const address&` | 服务器地址结构 |
 
-**返回值**：`socket_result` 结构，包含 `success`、`error_code`、`error_message`。
+**DNS 解析**：当 `host` 参数为域名格式（包含 `.` 但非纯 IP 地址）时，自动调用 `getaddrinfo` 进行 DNS 解析。支持 IPv4 域名，遍历所有解析结果尝试连接。
+
+**返回值**：`platform_result<void>`，成功时 `ok()` 返回 true，失败时包含错误码和描述。
 
 ### disconnect
 
@@ -218,3 +220,4 @@ client2.send_data(data, length);
 3. **回调线程**：回调在调用线程中执行，非独立线程
 4. **资源释放**：析构时自动关闭套接字，也可手动调用 `disconnect()`
 5. **移动后状态**：移动后的对象处于有效但未连接状态
+6. **DNS 解析**：域名解析使用系统 `getaddrinfo`，依赖系统 DNS 配置，可能有缓存延迟

@@ -97,6 +97,15 @@ public:
     void send_body_chunk(const uint8_t* data, size_t length);
 
     /**
+     * @brief 接收数据（SSL 感知）
+     * @param buffer 接收缓冲区
+     * @param buffer_size 缓冲区大小
+     * @param bytes_received 实际接收字节数
+     * @return 是否成功
+     */
+    bool receive_data(uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
+
+    /**
      * @brief 获取底层 TCP 客户端（用于流式操作）
      */
     network::tcp_client& raw_client();
@@ -107,8 +116,19 @@ private:
      */
     void send_request_head(const request& req);
 
+    /**
+     * @brief 通过 SSL 发送数据
+     */
+    bool send_ssl_data(const uint8_t* data, size_t length);
+
+    /**
+     * @brief 通过 SSL 接收数据
+     */
+    bool receive_ssl_data(uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
+
     http_connection_config config_;
     std::unique_ptr<network::tcp_client> client_;
+    void* ssl_ = nullptr;  ///< SSL 对象（仅在 use_ssl=true 时使用）
 };
 
 /**

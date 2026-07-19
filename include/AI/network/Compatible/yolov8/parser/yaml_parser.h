@@ -28,6 +28,7 @@ struct layer_config {
     int index = -1;
     std::string type;
     std::vector<std::string> from;
+    int repeats = 1;                    // 重复次数
     std::vector<int> args;
     std::map<std::string, int> params;
 };
@@ -351,8 +352,15 @@ private:
         skip_spaces();
         
         while (pos_ < content_.size() && content_[pos_] != ']') {
-            std::string value = read_inline_value();
-            seq.push_back(yaml_node(value));
+            if (content_[pos_] == '[') {
+                // 递归解析嵌套序列
+                seq.push_back(parse_inline_sequence());
+            } else if (content_[pos_] == '{') {
+                seq.push_back(parse_inline_map());
+            } else {
+                std::string value = read_inline_value();
+                seq.push_back(yaml_node(value));
+            }
             
             skip_spaces();
             if (pos_ < content_.size() && content_[pos_] == ',') {
@@ -482,13 +490,29 @@ private:
             }
             if (pos_ < content_.size()) advance();
         } else {
+            int bracket_depth = 0;
             while (pos_ < content_.size()) {
                 char c = content_[pos_];
-                if (c == ',' || c == ']' || c == '}' || c == '\n' || c == '\r') {
+                if (c == '[') {
+                    bracket_depth++;
+                    value += c;
+                    advance();
+                } else if (c == ']') {
+                    if (bracket_depth > 0) {
+                        bracket_depth--;
+                        value += c;
+                        advance();
+                    } else {
+                        break;
+                    }
+                } else if (c == ',' && bracket_depth == 0) {
                     break;
+                } else if ((c == '\n' || c == '\r') && bracket_depth == 0) {
+                    break;
+                } else {
+                    value += c;
+                    advance();
                 }
-                value += c;
-                advance();
             }
         }
         

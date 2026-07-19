@@ -159,8 +159,46 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.1.0 | 2026-07-19 | NDJSON 训练集兼容：ndjson_converter、dataset_paths、图像下载 |
 | 1.0.0 | 2026-06-18 | 初始架构文档完成 |
 | 0.9.0 | 2026-06-10 | GPU 计算着色器集成 |
 | 0.8.0 | 2026-06-01 | 兼容层 YOLOv8+GGUF 集成 |
 | 0.7.0 | 2026-05-15 | 统一 API 层重构完成 |
 | 0.6.0 | 2026-04-20 | 初始核心库开发 |
+
+### NDJSON 训练集兼容（v1.1.0）
+
+支持 YOLO 格式 NDJSON 训练集文件的解析和转换：
+
+```cpp
+#include <AI/network/api/ndjson_converter.h>
+#include <AI/network/api/dataset_paths.h>
+#include <AI/network/api/data_loader.h>
+
+using namespace AI::network::api;
+
+// 方式 1：直接加载 NDJSON（自动转换 + 缓存）
+dataset_config config;
+config.download_images = true;  // 可选：下载图像
+auto ds = dataset_loader::load("puss-anime.ndjson", dataset_format::NDJSON, config);
+
+// 方式 2：手动转换
+auto result = ndjson_converter::convert("puss-anime.ndjson", config);
+if (result.ok()) {
+    auto coco = result.value();
+    // coco.annotations/instances.json 已生成
+}
+
+// 数据集路径工具
+std::string name = dataset_paths::extract_dataset_name("path/to/puss-anime.ndjson");
+auto dir = dataset_paths::get_dataset_dir(name);          // <exe>/res/datasets/puss-anime/
+auto coco_path = dataset_paths::get_coco_annotations_path(name);  // .../annotations/instances.json
+bool has_cache = dataset_paths::has_coco_dataset(name);   // 检查缓存是否存在
+```
+
+**转换流程**：
+1. 解析 NDJSON 元数据（`type: "dataset"`）获取类别映射
+2. 解析图像记录（`type: "image"`）获取文件名、尺寸、标注
+3. YOLO 坐标转换：`[class_id, x_center, y_center, width, height]`（归一化）→ COCO `[x_min, y_min, width, height]`（像素）
+4. 生成 COCO JSON 并保存到 `<exe>/res/datasets/<name>/annotations/instances.json`
+5. （可选）从 URL 下载图像到 `<exe>/res/datasets/<name>/images/`

@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.8.1 (2026-07-19) |
-| 活跃开发 | Network 统一训练 API 重构完成；test_yolov8 三后端对比 |
+| 最新版本 | 1.8.2 (2026-07-19) |
+| 活跃开发 | YOLOv8 网络 from 索引修复与前向传播重构；test_yolov8 三后端对比 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | 无 |
 
@@ -21,6 +21,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 | ai-cli 第 1 阶段 | ✅ | 单二进制前后端分离架构；状态监控/目标检测/LLM对话/语音合成/日志查询；零第三方依赖；Phase 1 模拟数据对齐真实 API 契约 |
 | ai-cli Training API | 📝 | Web端训练接口设计完成；异步任务管理；RESTful风格；支持MLP/CNN/YOLOv8；待实施Phase 5-6 |
 | YOLOv8 GPU 训练测试 | ✅ | test_yolov8.cpp 完成；50轮训练验证；CPU/OpenGL/DirectX12 三后端测试；损失曲线生成；标签检出显示 |
+| YOLOv8 from 索引修复 | ✅ | forward_features DAG 数据流修复（off-by-one + 相对索引）；Concat 通道数传递；Detect 训练/推理模式分离；GPU 后端初始化链路修复 |
 | Network 统一训练 API | ✅ | full_trainer 黑盒训练器；network::train_from_config()；full_training_config；自动验证/保存/可视化；test_yolov8 简化为三后端对比入口 |
 | Docker IPC 子模块 | ✅ | 仿 aria2c 架构 Docker 进程间通信；Linux 完整实现、Windows 空桩；命令注入防护 + sudo 危险命令过滤；统一 `mylib::result<T, docker_error>` |
 | JSON 本地化 + QuickJS-ng 引擎集成 | ✅ | parser::json 完整实现、QuickJS-ng[libc] 桥接、JS 动画桥接器、事件循环集成；71 项测试通过 |
@@ -89,6 +90,16 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 ### 长期
 - popup 多实例支持 / split_panel 完善
+
+## AI 模块算力优化路线图
+
+| 阶段 | 目标 | 关键技术 | 依赖 |
+|------|------|----------|------|
+| 1. Im2Col + GEMM | 实现并验证标准卷积计算流程 | im2col 矩阵展开 + 通用矩阵乘法 | 无 |
+| 2. Data Packing + 线程池 | 矩阵分块布局 + 多核并行调度 | packing 缓存友好布局 + 工作窃取线程池 | 阶段 1 |
+| 3. AVX2 微内核 | x86 SIMD 加速 GEMM 核心 | AV2 向量指令 + 寄存器分块 | 阶段 2 |
+| 4. 算子融合 + 内存池 | 减少 kernel launch 和内存分配开销 | Conv+BN+ReLU 螃合 + arena allocator | 阶段 3 |
+| 5. GPU Shader 优化 | DX12/OpenGL 计算着色器加速 | Tile-Based 卷积 / Winograd 变换 / Texture 采样 | 阶段 4 |
 
 ## 技术架构
 

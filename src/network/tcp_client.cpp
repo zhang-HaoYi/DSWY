@@ -13,6 +13,14 @@
 #include "network/platform.hpp"
 #include <cstring>
 
+// DNS 解析
+#if NETWORK_PLATFORM_WINDOWS
+#include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <arpa/inet.h>
+#endif
+
 namespace network {
 
 /**
@@ -82,8 +90,58 @@ platform_result<void> tcp_client::connect(const std::string& host, uint16_t port
         print(MES::_log, "<TCP_Client> Resolved localhost to 127.0.0.1");
     }
 
-    ipv4_address addr(resolved_host, port);
-    return connect(addr);
+    // 检查是否是 IP 地址格式（包含三个点）
+    bool is_ip_address = false;
+    size_t dot_count = 0;
+    for (char c : resolved_host) {
+        if (c == '.') ++dot_count;
+    }
+    is_ip_address = (dot_count == 3);
+
+    if (is_ip_address) {
+        // 直接使用 IP 地址
+        ipv4_address addr(resolved_host, port);
+        return connect(addr);
+    }
+
+    // 域名解析：使用 getaddrinfo
+    struct addrinfo hints, *result, *rp;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;        // IPv4
+    hints.ai_socktype = SOCK_STREAM;  // TCP
+
+    std::string port_str = std::to_string(port);
+    int ret = getaddrinfo(resolved_host.c_str(), port_str.c_str(), &hints, &result);
+    if (ret != 0) {
+        print(MES::_err, "<TCP_Client> DNS resolution failed for " + resolved_host);
+        return platform_result<void>::failure(platform_error::unknown_error,
+            "DNS resolution failed: " + resolved_host);
+    }
+
+    // 遍历解析结果，尝试连接
+    platform_result<void> last_error;
+    for (rp = result; rp != nullptr; rp = rp->ai_next) {
+        if (rp->ai_family != AF_INET) continue;
+
+        struct sockaddr_in* addr_in = reinterpret_cast<struct sockaddr_in*>(rp->ai_addr);
+        ipv4_address addr(
+            static_cast<uint8_t>((ntohl(addr_in->sin_addr.s_addr) >> 24) & 0xFF),
+            static_cast<uint8_t>((ntohl(addr_in->sin_addr.s_addr) >> 16) & 0xFF),
+            static_cast<uint8_t>((ntohl(addr_in->sin_addr.s_addr) >> 8) & 0xFF),
+            static_cast<uint8_t>(ntohl(addr_in->sin_addr.s_addr) & 0xFF),
+            port
+        );
+
+        print(MES::_log, "<TCP_Client> Resolved " + resolved_host + " to " + addr.to_string());
+        last_error = connect(addr);
+        if (last_error.ok()) {
+            freeaddrinfo(result);
+            return last_error;
+        }
+    }
+
+    freeaddrinfo(result);
+    return last_error;
 }
 
 /**

@@ -86,21 +86,35 @@ private:
         int registered = rhi::force_register_all();
         print(MES::_inf, "已注册 RHI 后端: {}", registered);
 
-        AI::network::compatible::compatible_gpu_config cfg;
-        cfg.auto_fallback = false;
-
+        // 初始化底层 GPU 计算管理器（conv_layer 等使用）
+        AI::network::gpu::gpu_backend_type preferred = AI::network::gpu::gpu_backend_type::none;
         if (device == "rhi-dx12") {
-            cfg.preferred_backend = AI::network::gpu::gpu_backend_type::directx12;
+            preferred = AI::network::gpu::gpu_backend_type::directx12;
         } else if (device == "rhi-gl") {
-            cfg.preferred_backend = AI::network::gpu::gpu_backend_type::opengl;
+            preferred = AI::network::gpu::gpu_backend_type::opengl;
         } else {
             print(MES::_err, "未知设备: {}", device);
             return false;
         }
 
+        auto& gpu_mgr = AI::network::gpu::gpu_compute_manager::instance();
+        if (!gpu_mgr.is_initialized()) {
+            auto r = gpu_mgr.initialize(preferred);
+            if (!r.ok()) {
+                print(MES::_war, "底层 GPU 计算管理器初始化失败，将回退到 CPU: {}", r.error_string());
+            } else {
+                print(MES::_inf, "底层 GPU 计算管理器初始化成功");
+            }
+        }
+
+        // 初始化兼容层 GPU 管理器（C2f/SPPF/Detect 等使用）
+        AI::network::compatible::compatible_gpu_config cfg;
+        cfg.auto_fallback = false;
+        cfg.preferred_backend = preferred;
+
         bool ok = AI::network::compatible::compatible_gpu_manager::instance().initialize(cfg);
         if (!ok) {
-            print(MES::_err, "GPU 设备初始化失败: {}", device);
+            print(MES::_err, "兼容层 GPU 设备初始化失败: {}", device);
             return false;
         }
 
@@ -130,7 +144,10 @@ private:
         dataset_base* ds,
         std::vector<std::vector<float>>& inputs,
         std::vector<std::vector<float>>& targets,
-        int max_samples
+        int max_samples,
+        const std::string& dataset_path = "",
+        int target_height = 640,
+        int target_width = 640
     ) {
         size_t total = (max_samples > 0)
             ? std::min<size_t>(ds->size(), static_cast<size_t>(max_samples))
@@ -140,10 +157,77 @@ private:
         inputs.reserve(total);
         targets.reserve(total);
 
+        const int target_channels = 3;
+        const int flat_size = target_channels * target_height * target_width;
+
+        // 检测 COCO 格式并加载图像信息
+        bool is_coco = false;
+        std::vector<coco_image_val> coco_imgs;
+        std::filesystem::path imgs_dir;
+
+        if (!dataset_path.empty()) {
+            std::string dset_name = dataset_paths::extract_dataset_name(dataset_path);
+            imgs_dir = dataset_paths::get_images_dir(dset_name);
+            auto coco_p = dataset_paths::get_coco_annotations_path(dset_name);
+            coco_imgs = load_coco_images(coco_p, static_cast<int>(total));
+            if (!coco_imgs.empty()) {
+                is_coco = true;
+            }
+        }
+
         for (size_t i = 0; i < total; ++i) {
             auto s = ds->get(i);
             if (s.input.size() < 3 || s.target.size() < 5) continue;
 
+            // COCO 格式：input = [image_id, width, height]
+            if (is_coco && s.input.size() == 3) {
+                int img_id = static_cast<int>(s.input[0]);
+
+                // 找到对应的图像信息
+                const coco_image_val* img_info = nullptr;
+                for (const auto& ci : coco_imgs) {
+                    if (ci.id == img_id) {
+                        img_info = &ci;
+                        break;
+                    }
+                }
+
+                if (img_info && !img_info->file_name.empty()) {
+                    auto ip = imgs_dir / img_info->file_name;
+                    if (std::filesystem::exists(ip)) {
+                        int w, h, ch;
+                        unsigned char* px = stbi_load(ip.string().c_str(), &w, &h, &ch, 3);
+                        if (px) {
+                            // 最近邻 resize 到目标尺寸, CHW 格式
+                            std::vector<float> resized(flat_size, 0.0f);
+                            for (int c = 0; c < target_channels; ++c) {
+                                for (int th = 0; th < target_height; ++th) {
+                                    int sh = th * h / target_height;
+                                    for (int tw = 0; tw < target_width; ++tw) {
+                                        int sw = tw * w / target_width;
+                                        int src_idx = (sh * w + sw) * 3 + c;
+                                        int dst_idx = c * target_height * target_width + th * target_width + tw;
+                                        if (src_idx < w * h * 3) {
+                                            resized[dst_idx] = px[src_idx] / 255.0f;
+                                        }
+                                    }
+                                }
+                            }
+                            inputs.push_back(std::move(resized));
+                            stbi_image_free(px);
+
+                            // 目标数据：[class_id, x, y, w, h]
+                            targets.push_back(s.target);
+                            continue;
+                        }
+                    }
+                }
+
+                // 图像加载失败，跳过
+                continue;
+            }
+
+            // 传统特征数据：保持原有逻辑
             float img_w = std::max(1.0f, s.input[1]) / 1000.0f;
             float img_h = std::max(1.0f, s.input[2]) / 1000.0f;
 

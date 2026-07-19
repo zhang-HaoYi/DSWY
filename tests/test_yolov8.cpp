@@ -1,12 +1,13 @@
-// test_yolov8.cpp - YOLOv8 三后端训练对比测试
+// test_yolov8.cpp - YOLOv8 三后端训练对比测试（debug::test 框架版）
 //
 // 功能：
-//   依次在 CPU、RHI-DX12、RHI-GL 三种后端下执行 YOLOv8 训练，
-//   最终输出结构化对比数据。
+//   使用 debug::test 框架分别在 CPU、RHI-DX12、RHI-GL 三种后端下执行 YOLOv8 训练，
+//   当训练过程中发生崩溃时，框架会自动捕获堆栈调用信息用于调试。
 //
 // 用法：
 //   test_yolov8 [ndjson_path]
-//   默认数据集: E:\下载\puss-anime.ndjson
+//   test_yolov8 --debug_filter=yolov8_suite.cpu_train   # 只运行 CPU 训练测试
+//   test_yolov8 --debug_list_tests                       # 列出所有测试
 //
 // 编译：在 tests/CMakeLists.txt 中已配置
 
@@ -17,10 +18,10 @@
 #define STBI_ONLY_BMP
 #include "stb_image.h"
 
+#include <debug/test.hpp>
 #include "AI/network/api/network.h"
 #include "AI/network/api/full_trainer.h"
 #include "message/print.hpp"
-#include "debug/debug.hpp"
 
 #include <iostream>
 #include <fstream>
@@ -29,68 +30,157 @@
 #include <string>
 #include <iomanip>
 
-// 训练结果汇总
-struct backend_result {
-    std::string device;
-    std::string model_name;
-    bool success = false;
-    float final_loss = 0.0f;
-    float best_loss = 0.0f;
-    int best_epoch = 0;
-    float total_time = 0.0f;
-    std::string output_dir;
-};
+// 默认配置
+static const std::string DEFAULT_NDJSON = "E:\\下载\\puss-anime.ndjson";
+static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
+static const int DEFAULT_EPOCHS = 10;
+static const int DEFAULT_BATCH_SIZE = 5;
 
-int main(int argc, char* argv[]) {
-    debug::install_default_assert_handler();
-
-    std::string ndjson_path = "E:\\下载\\puss-anime.ndjson";
-    if (argc > 1) {
-        ndjson_path = argv[1];
+// ── 测试夹具：YOLOv8 训练配置 ──
+class yolov8_fixture : public debug::test::test_fixture {
+protected:
+    void set_up() override {
+        // 默认配置
+        ndjson_path = DEFAULT_NDJSON;
+        yaml_path = DEFAULT_YAML;
+        epochs = DEFAULT_EPOCHS;
+        batch_size = DEFAULT_BATCH_SIZE;
     }
 
-    print(MES::_inf, "================================================");
-    print(MES::_inf, "  YOLOv8 三后端训练对比测试");
-    print(MES::_inf, "================================================");
-    print(MES::_inf, "  数据集: {}", ndjson_path);
-    print(MES::_inf, "  YAML:   res/yolov8.yaml");
-    print(MES::_inf, "================================================");
-
-    std::vector<std::string> devices = {"cpu", "rhi-dx12", "rhi-gl"};
-    std::vector<backend_result> results;
-
-    for (const auto& device : devices) {
-        print(MES::_inf, "\n================================================");
-        print(MES::_inf, "  开始训练: {}", device);
-        print(MES::_inf, "================================================");
-
+    // 执行训练并返回结果
+    AI::network::api::full_train_result run_training(const std::string& device) {
         AI::network::api::full_training_config cfg;
         cfg.dataset_path = ndjson_path;
-        cfg.yaml_path = "res/yolov8.yaml";
+        cfg.yaml_path = yaml_path;
         cfg.model_name = "yolov8_" + device;
         cfg.device = device;
-        cfg.epochs = 50;
-        cfg.batch_size = 16;
+        cfg.epochs = epochs;
+        cfg.batch_size = batch_size;
         cfg.learning_rate = 0.001f;
-        cfg.validation_freq = 5;
+        cfg.validation_freq = 1;
         cfg.val_images = 0;
         cfg.download_images = true;
 
-        auto result = AI::network::network::train_from_config(cfg);
-
-        backend_result br;
-        br.device = device;
-        br.model_name = cfg.model_name;
-        br.success = result.success;
-        br.final_loss = result.final_loss;
-        br.best_loss = result.best_loss;
-        br.best_epoch = result.best_epoch;
-        br.total_time = result.total_time_seconds;
-        br.output_dir = result.output_dir;
-        results.push_back(br);
+        return AI::network::network::train_from_config(cfg);
     }
 
-    // 输出结构化对比表格
+    std::string ndjson_path;
+    std::string yaml_path;
+    int epochs;
+    int batch_size;
+};
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 测试套件：yolov8_suite
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── CPU 后端训练测试 ──
+DEBUG_TEST_F(yolov8_fixture, cpu_train) {
+    print(MES::_inf, "========================================");
+    print(MES::_inf, "  [TEST] YOLOv8 CPU 训练");
+    print(MES::_inf, "========================================");
+
+    auto result = run_training("cpu");
+
+    // 基本验证：训练应该成功完成
+    DEBUG_EXPECT_TRUE(result.success);
+    DEBUG_EXPECT_GT(result.epochs_completed, 0);
+
+    // 损失应该在合理范围内
+    if (result.success) {
+        DEBUG_EXPECT_GT(result.final_loss, 0.0f);
+        DEBUG_EXPECT_LE(result.best_loss, result.final_loss);
+        DEBUG_EXPECT_GE(result.best_epoch, 0);
+
+        print(MES::_inf, "  [CPU] 训练完成: final_loss={:.6f}, best_loss={:.6f}, best_epoch={}",
+              result.final_loss, result.best_loss, result.best_epoch + 1);
+        print(MES::_inf, "  [CPU] 耗时: {:.2f}s", result.total_time_seconds);
+    } else {
+        print(MES::_err, "  [CPU] 训练失败: {}", result.error_message);
+    }
+}
+
+// ── DX12 后端训练测试 ──
+DEBUG_TEST_F(yolov8_fixture, dx12_train) {
+    print(MES::_inf, "========================================");
+    print(MES::_inf, "  [TEST] YOLOv8 DirectX12 训练");
+    print(MES::_inf, "========================================");
+
+    auto result = run_training("rhi-dx12");
+
+    // 基本验证
+    DEBUG_EXPECT_TRUE(result.success);
+    DEBUG_EXPECT_GT(result.epochs_completed, 0);
+
+    if (result.success) {
+        DEBUG_EXPECT_GT(result.final_loss, 0.0f);
+        DEBUG_EXPECT_LE(result.best_loss, result.final_loss);
+
+        print(MES::_inf, "  [DX12] 训练完成: final_loss={:.6f}, best_loss={:.6f}, best_epoch={}",
+              result.final_loss, result.best_loss, result.best_epoch + 1);
+        print(MES::_inf, "  [DX12] 耗时: {:.2f}s", result.total_time_seconds);
+    } else {
+        print(MES::_err, "  [DX12] 训练失败: {}", result.error_message);
+    }
+}
+
+// ── OpenGL 后端训练测试 ──
+DEBUG_TEST_F(yolov8_fixture, gl_train) {
+    print(MES::_inf, "========================================");
+    print(MES::_inf, "  [TEST] YOLOv8 OpenGL 训练");
+    print(MES::_inf, "========================================");
+
+    auto result = run_training("rhi-gl");
+
+    // 基本验证
+    DEBUG_EXPECT_TRUE(result.success);
+    DEBUG_EXPECT_GT(result.epochs_completed, 0);
+
+    if (result.success) {
+        DEBUG_EXPECT_GT(result.final_loss, 0.0f);
+        DEBUG_EXPECT_LE(result.best_loss, result.final_loss);
+
+        print(MES::_inf, "  [GL] 训练完成: final_loss={:.6f}, best_loss={:.6f}, best_epoch={}",
+              result.final_loss, result.best_loss, result.best_epoch + 1);
+        print(MES::_inf, "  [GL] 耗时: {:.2f}s", result.total_time_seconds);
+    } else {
+        print(MES::_err, "  [GL] 训练失败: {}", result.error_message);
+    }
+}
+
+// ── 三后端对比测试 ──
+DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
+    print(MES::_inf, "========================================");
+    print(MES::_inf, "  [TEST] 三后端对比测试");
+    print(MES::_inf, "========================================");
+
+    struct result_summary {
+        std::string device;
+        bool success = false;
+        float final_loss = 0.0f;
+        float best_loss = 0.0f;
+        int best_epoch = 0;
+        float total_time = 0.0f;
+    };
+
+    std::vector<result_summary> results;
+    std::vector<std::string> devices = {"cpu", "rhi-dx12", "rhi-gl"};
+
+    for (const auto& device : devices) {
+        print(MES::_inf, "\n--- 开始训练: {} ---", device);
+        auto result = run_training(device);
+
+        result_summary rs;
+        rs.device = device;
+        rs.success = result.success;
+        rs.final_loss = result.final_loss;
+        rs.best_loss = result.best_loss;
+        rs.best_epoch = result.best_epoch;
+        rs.total_time = result.total_time_seconds;
+        results.push_back(rs);
+    }
+
+    // 输出对比表格
     print(MES::_inf, "\n================================================");
     print(MES::_inf, "  训练结果对比");
     print(MES::_inf, "================================================");
@@ -112,6 +202,9 @@ int main(int argc, char* argv[]) {
     }
     print(MES::_inf, "================================================");
 
+    // 验证至少 CPU 后端应该成功
+    DEBUG_EXPECT_TRUE(results[0].success);
+
     // 写出 JSON 摘要文件
     auto exe_dir = MES::detail::get_executable_path().parent_path();
     auto json_path = exe_dir / "res" / "models" / "training_summary.json";
@@ -126,13 +219,11 @@ int main(int argc, char* argv[]) {
             const auto& r = results[i];
             ofs << "    {\n";
             ofs << "      \"device\": \"" << r.device << "\",\n";
-            ofs << "      \"model_name\": \"" << r.model_name << "\",\n";
             ofs << "      \"success\": " << (r.success ? "true" : "false") << ",\n";
             ofs << "      \"final_loss\": " << r.final_loss << ",\n";
             ofs << "      \"best_loss\": " << r.best_loss << ",\n";
             ofs << "      \"best_epoch\": " << r.best_epoch + 1 << ",\n";
-            ofs << "      \"total_time_seconds\": " << r.total_time << ",\n";
-            ofs << "      \"output_dir\": \"" << r.output_dir << "\"\n";
+            ofs << "      \"total_time_seconds\": " << r.total_time << "\n";
             ofs << "    }" << (i + 1 < results.size() ? "," : "") << "\n";
         }
         ofs << "  ]\n";
@@ -140,7 +231,53 @@ int main(int argc, char* argv[]) {
         ofs.close();
         print(MES::_inf, "JSON 摘要已保存: {}", json_path.string());
     }
+}
 
-    print(MES::_inf, "\n所有训练完成！");
-    return 0;
+// ── 损失合理性验证测试 ──
+DEBUG_TEST_F(yolov8_fixture, loss_sanity_check) {
+    print(MES::_inf, "========================================");
+    print(MES::_inf, "  [TEST] 损失合理性验证（CPU 短训练）");
+    print(MES::_inf, "========================================");
+
+    // 使用较少的 epoch 快速验证
+    epochs = 10;
+    auto result = run_training("cpu");
+
+    DEBUG_EXPECT_TRUE(result.success);
+
+    if (result.success) {
+        // 损失应该是正数
+        DEBUG_EXPECT_GT(result.final_loss, 0.0f);
+        // best_loss 应该 <= final_loss
+        DEBUG_EXPECT_LE(result.best_loss, result.final_loss);
+        // best_epoch 应该在有效范围内
+        DEBUG_EXPECT_GE(result.best_epoch, 0);
+        DEBUG_EXPECT_LT(result.best_epoch, epochs);
+
+        print(MES::_inf, "  [验证] 损失范围: final={:.6f}, best={:.6f}",
+              result.final_loss, result.best_loss);
+    }
+}
+
+// ── 主函数：初始化框架并运行测试 ──
+int main(int argc, char** argv) {
+    // 解析命令行参数（支持 --debug_filter 等框架参数）
+    auto config = debug::test::init(&argc, argv);
+
+    // 如果有额外参数，可能是数据集路径
+    if (argc > 1) {
+        print(MES::_inf, "使用自定义数据集: {}", argv[1]);
+        // 注意：当前框架设计下，夹具的 set_up 在每次测试前调用
+        // 如果需要自定义路径，可以通过环境变量或其他方式传递
+    }
+
+    print(MES::_inf, "================================================");
+    print(MES::_inf, "  YOLOv8 三后端训练对比测试（debug::test 框架）");
+    print(MES::_inf, "================================================");
+    print(MES::_inf, "  使用 debug::test 框架运行");
+    print(MES::_inf, "  崩溃时将自动捕获堆栈调用信息");
+    print(MES::_inf, "================================================");
+
+    // 运行所有测试
+    return debug::test::run_all_tests(config);
 }

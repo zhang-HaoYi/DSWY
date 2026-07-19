@@ -107,11 +107,13 @@ mylib_add_simple_test(test_image_hash     CV_frame id)
 mylib_add_simple_test(test_ndjson         ai_network network parser debug_test)
 
 # YOLOv8 GPU 训练完整测试（CPU/OpenGL/DirectX12 后端切换 + NDJSON 加载 + 损失曲线 + 可视化）
-# 用法：test_yolov8 [--cpu] [--rhi_gl] [--rhi_dx] [ndjson_path]
+# 使用 debug::test 框架运行，崩溃时自动捕获堆栈调用信息
+# 用法：test_yolov8 [ndjson_path]
+#       test_yolov8 --debug_filter=yolov8_suite.cpu_train
 mylib_add_executable(
     NAME test_yolov8
     SOURCES test_yolov8.cpp
-    DEPENDS ai_network ai_network_gpu rhi debug network parser
+    DEPENDS ai_network ai_network_gpu rhi debug_test network parser
 )
 target_link_libraries(test_yolov8 PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>

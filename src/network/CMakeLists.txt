@@ -24,6 +24,7 @@ mylib_add_library(
         core/auth_handler.cpp
         core/http_exception.cpp
         core/http_connection.cpp
+        core/ssl_context.cpp
         core/multicast_discovery.cpp
         api/http_client.cpp
         api/http_server.cpp
@@ -34,6 +35,16 @@ mylib_add_library(
 find_package(nlohmann_json 3.11.2 QUIET)
 if(nlohmann_json_FOUND)
     target_link_libraries(mylib_network PRIVATE nlohmann_json::nlohmann_json)
+endif()
+
+# OpenSSL 支持（HTTPS）
+find_package(OpenSSL QUIET)
+if(OpenSSL_FOUND)
+    target_link_libraries(mylib_network PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(mylib_network PUBLIC MYLIB_SSL_ENABLED)
+    message(STATUS "[Network] OpenSSL support enabled: ${OpenSSL_VERSION}")
+else()
+    message(STATUS "[Network] OpenSSL not found, HTTPS support disabled")
 endif()
 
 target_compile_definitions(mylib_network PUBLIC MYLIB_STATIC)

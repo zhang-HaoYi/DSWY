@@ -1,6 +1,6 @@
 # Network 网络模块 — 开发者手册
 
-> 版本：v1.0.0 | 最后更新：2026-07-01
+> 版本：v1.1.0 | 最后更新：2026-07-19
 
 ## 📖 文档导航
 
@@ -25,6 +25,7 @@
 
 ```cpp
 #include <network/network.hpp>
+#include <network/core/http_connection.hpp>
 
 int main() {
     // 1. RAII 方式初始化网络子系统
@@ -34,19 +35,26 @@ int main() {
         return -1;
     }
     
-    // 2. TCP 客户端示例
+    // 2. TCP 客户端示例（支持域名解析）
     network::tcp_client client;
-    client.set_on_connected([]() {
-        std::cout << "已连接到服务器" << std::endl;
-    });
-    
-    auto result = client.connect("127.0.0.1", 8080);
-    if (result.success) {
+    auto result = client.connect("example.com", 80);  // 自动 DNS 解析
+    if (result.ok()) {
         const char* message = "Hello, Server!";
         client.send_data(
             reinterpret_cast<const uint8_t*>(message), 
             strlen(message)
         );
+    }
+    
+    // 3. HTTPS 连接示例
+    network::http::http_connection_config config;
+    config.host = "example.com";
+    config.port = 443;
+    config.use_ssl = true;  // 启用 SSL/TLS
+    
+    network::http::http_connection conn(config);
+    if (conn.connect()) {
+        std::cout << "HTTPS 连接成功" << std::endl;
     }
     
     return 0;
@@ -61,7 +69,7 @@ include/network/
 ├── types.hpp                # 基础类型定义
 ├── platform.hpp             # 平台抽象层
 ├── socket.hpp               # 套接字基类
-├── tcp_client.hpp           # TCP 客户端
+├── tcp_client.hpp           # TCP 客户端（支持 DNS 解析）
 ├── tcp_server.hpp           # TCP 服务器
 ├── udp_socket.hpp           # UDP 套接字
 ├── network_error.hpp        # 网络异常
@@ -73,7 +81,8 @@ include/network/
 │   ├── http_request.hpp     # HTTP 请求模型
 │   ├── http_response.hpp    # HTTP 响应模型
 │   ├── http_parser.hpp      # HTTP 协议解析器
-│   ├── http_connection.hpp  # HTTP 连接与连接池
+│   ├── http_connection.hpp  # HTTP 连接（SSL/TLS 支持）与连接池
+│   ├── ssl_context.hpp      # SSL/TLS 上下文管理（OpenSSL）
 │   ├── multipart.hpp        # Multipart/form-data 编码
 │   ├── redirect_handler.hpp # 重定向链路跟踪
 │   ├── auth_handler.hpp     # 鉴权处理器
@@ -87,7 +96,7 @@ src/network/
 ├── types.cpp
 ├── platform.cpp
 ├── socket.cpp
-├── tcp_client.cpp
+├── tcp_client.cpp           # DNS 解析（getaddrinfo）
 ├── tcp_server.cpp
 ├── udp_socket.cpp
 ├── network_error.cpp
@@ -97,7 +106,8 @@ src/network/
 │   ├── http_request.cpp
 │   ├── http_response.cpp
 │   ├── http_parser.cpp
-│   ├── http_connection.cpp
+│   ├── http_connection.cpp  # SSL/TLS 连接实现
+│   ├── ssl_context.cpp      # OpenSSL 集成
 │   ├── multipart.cpp
 │   ├── redirect_handler.cpp
 │   ├── auth_handler.cpp
@@ -113,14 +123,20 @@ src/network/
 # CMakeLists.txt
 # Windows 平台链接 Winsock 库
 if(WIN32)
-    target_link_libraries(mylib_network PRIVATE ws2_32 iphlpapi)
+    target_link_libraries(mylib_network PUBLIC ws2_32)
 endif()
 
-# Linux 平台无额外依赖
+# SSL/TLS 支持（HTTPS）
+find_package(OpenSSL QUIET)
+if(OpenSSL_FOUND)
+    target_link_libraries(mylib_network PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(mylib_network PUBLIC MYLIB_SSL_ENABLED)
+endif()
 ```
 
 ## 📋 版本历史
 
 | 版本 | 日期 | 主要变更 |
 |---|---|---|
+| v1.1.0 | 2026-07-19 | SSL/TLS 支持（HTTPS）、TCP DNS 解析、HTTP 下载修复 |
 | v1.0.0 | 2026-07-01 | 初始版本：TCP/UDP 客户端服务器、HTTP 客户端服务器、完整异常体系 |
