@@ -322,3 +322,262 @@ bool generate_visualization(const std::string& model_name = "Model",
 3. **无 cbuffer 时不应传根常量** — 根签名无根常量参数时调用 `SetComputeRoot32BitConstants` 越界，GPU 静默忽略 dispatch。
 
 **详情**：见 `docs/rhi_dev_log.md` §DX12 诊断与修复 及 `CHANGELOG.md` 2026-07-15 条目。
+
+---
+
+## 十一、NDJSON训练集兼容功能设计（方案已完成 ✅）
+
+**日期**: 2026-07-19
+**状态**: 方案设计完成，待实施
+**来源**: 用户需求 + 技术调研
+
+### 背景
+
+用户提供了 Ultralytics 格式的 NDJSON 图像标注数据集（`puss-anime.ndjson`），需要AI network模块支持加载和训练。
+
+**实际格式分析**：
+```jsonl
+{"type":"dataset","task":"detect","name":"puss-anime","description":"...","class_names":{"0":"pussy"},"bytes":68193556}
+{"type":"image","file":"img (82).jpg","url":"https://...","width":832,"height":1216,"split":"train","annotations":{"boxes":[[0,0.52634,0.72644,0.15821,0.15051]]}}
+```
+
+**关键特征**：
+- 第一行：数据集元数据（类别信息）
+- 后续行：图像信息 + YOLO格式边界框（归一化中心坐标）
+- 包含图像下载URL（需网络模块支持）
+- 边界框格式：`[class_id, x_center, y_center, width, height]`
+
+### 核心设计策略
+
+**转换策略**：NDJSON → 标准COCO格式 → 复用现有基础设施
+
+**路径策略**：
+- 默认位置：`<exe_dir>/res/datasets/<dataset_name>/`
+- 结构：标准COCO数据集目录（`annotations/` + `images/`）
+- 智能缓存：优先加载已转换数据集，不存在才执行转换+下载
+
+**技术栈选择**：
+- JSON解析：使用项目自研 `parser::json::json_value`（零第三方依赖）
+- 网络下载：使用现有 `network::http_client`
+- 路径管理：使用 `file::get_executable_path()` 构建默认路径
+
+### 目录结构设计
+
+```
+<可执行文件目录>/
+└── res/
+    └── datasets/
+        └── puss-anime/              # 数据集同名目录
+            ├── annotations/
+            │   └── instances.json    # 标准COCO标注文件
+            └── images/
+                ├── img (1).jpg
+                ├── img (2).jpg
+                └── ...
+```
+
+### 核心组件设计
+
+#### 1. 路径工具类 (`dataset_paths.h`)
+
+```cpp
+namespace AI::network::api {
+
+class dataset_paths {
+public:
+    // 获取默认数据集目录
+    static std::filesystem::path get_datasets_dir() {
+        auto exe_path = file::get_executable_path();
+        return exe_path.parent_path() / "res" / "datasets";
+    }
+
+    // 获取数据集目录（按名称）
+    static std::filesystem::path get_dataset_dir(const std::string& dataset_name);
+
+    // 获取COCO标注文件路径
+    static std::filesystem::path get_coco_annotations_path(const std::string& dataset_name);
+
+    // 检查COCO数据集是否已存在
+    static bool has_coco_dataset(const std::string& dataset_name);
+
+    // 从NDJSON文件名提取数据集名称
+    static std::string extract_dataset_name(const std::filesystem::path& ndjson_path);
+};
+
+} // namespace AI::network::api
+```
+
+#### 2. NDJSON转换器 (`ndjson_converter.h`)
+
+```cpp
+namespace AI::network::api {
+
+class ndjson_converter {
+public:
+    // 智能加载：优先检查默认位置，不存在则转换+下载
+    static mylib::result<std::filesystem::path, std::string> load_or_convert(
+        const std::filesystem::path& ndjson_path,
+        bool download_images = true
+    );
+
+private:
+    // 解析NDJSON文件
+    static mylib::result<void, std::string> parse_ndjson(
+        const std::filesystem::path& ndjson_path,
+        ndjson_metadata& metadata,
+        std::vector<coco_image_info>& images,
+        std::vector<compatible::yolov8::coco_annotation>& annotations
+    );
+
+    // 坐标转换（YOLO归一化 → COCO像素坐标）
+    static std::array<float, 4> convert_bbox(
+        float x_center, float y_center, float width, float height,
+        int img_width, int img_height
+    );
+
+    // 下载图像
+    static mylib::result<void, std::string> download_images(
+        const std::vector<coco_image_info>& images,
+        const std::filesystem::path& images_dir
+    );
+
+    // 生成COCO JSON
+    static std::string build_coco_json(
+        const ndjson_metadata& metadata,
+        const std::vector<coco_image_info>& images,
+        const std::vector<compatible::yolov8::coco_annotation>& annotations
+    );
+};
+
+} // namespace AI::network::api
+```
+
+### 坐标转换逻辑
+
+```cpp
+// YOLO格式：[class_id, x_center, y_center, width, height]（归一化）
+// COCO格式：[x_min, y_min, width, height]（像素坐标）
+
+std::array<float, 4> convert_bbox(
+    float x_center, float y_center, float width, float height,
+    int img_width, int img_height
+) {
+    float x_min = (x_center - width / 2) * img_width;
+    float y_min = (y_center - height / 2) * img_height;
+    float w = width * img_width;
+    float h = height * img_height;
+    return {x_min, y_min, w, h};
+}
+```
+
+### 日志使用规范
+
+遵循项目 `message` 模块规范：
+
+| 级别 | 用途 | 默认行为 | 示例场景 |
+|------|------|----------|----------|
+| `MES::_inf` | 不重复的关键点 | 输出但不落盘 | 开始转换、转换完成、缓存命中 |
+| `MES::_log` | 详细处理流程 | 过滤但落盘 | 每张图像下载、逐行解析 |
+| `MES::_war` | 异常情况 | 输出但不落盘 | 下载失败、跳过无效行 |
+| `MES::_err` | 严重错误 | 输出但不落盘 | 文件无法打开、路径无效 |
+
+**示例**：
+```cpp
+// 关键点 → inf
+print(MES::_inf, "未找到缓存数据集，开始转换: " + ndjson_path.string());
+
+// 详细流程 → log
+print(MES::_log, "解析第 " + std::to_string(line_num) + " 行");
+
+// 异常情况 → war
+print(MES::_war, "下载失败: " + img.file_name);
+
+// 严重错误 → err
+print(MES::_err, "无法打开文件: " + ndjson_path.string());
+```
+
+### 集成方案
+
+```cpp
+// include/AI/network/api/data_loader.h
+
+// 在dataset_loader中添加
+case dataset_format::JSONL:
+case dataset_format::NDJSON:
+    return load_ndjson(path, config);
+
+private:
+static std::shared_ptr<dataset_base> load_ndjson(
+    const std::string& path,
+    const dataset_config& config
+) {
+    // 1. 智能转换（优先使用缓存）
+    auto result = ndjson_converter::load_or_convert(path, config.download_images);
+
+    if (result.is_err()) {
+        print(MES::_err, result.unwrap_err());
+        return nullptr;
+    }
+
+    // 2. 加载转换后的COCO数据集
+    std::string coco_path = result.unwrap().string();
+    return load_coco(coco_path, config);
+}
+```
+
+### 使用示例
+
+```cpp
+using namespace AI::network;
+
+// 示例：加载NDJSON数据集（自动缓存）
+auto dataset = dataset_loader::load(
+    "e:\\下载\\puss-anime.ndjson",
+    dataset_format::NDJSON,
+    {.batch_size = 32, .download_images = true}
+);
+
+// 首次运行流程：
+// 1. 检查 res/datasets/puss-anime/ 不存在
+// 2. 解析NDJSON + 下载图像 + 生成COCO JSON
+// 3. 保存到 res/datasets/puss-anime/
+
+// 后续运行流程：
+// 1. 检查 res/datasets/puss-anime/annotations/instances.json 存在
+// 2. 直接加载，无需转换
+
+// 训练模型
+network yolo = network::load("yolov8n.pt");
+training_config config;
+config.epochs = 50;
+train_result result = yolo.fit(dataset, config);
+```
+
+### 实施计划
+
+| 阶段 | 任务 | 文件 | 工作量 | 状态 |
+|------|------|------|--------|------|
+| P0 | 实现路径工具类 | `include/AI/network/api/dataset_paths.h` | 1h | 待实施 |
+| P0 | 实现NDJSON解析器 | `src/ai_network/api/ndjson_converter.cpp` | 4h | 待实施 |
+| P0 | 实现图像下载功能 | `src/ai_network/api/ndjson_converter.cpp` | 2h | 待实施 |
+| P0 | 集成到dataset_loader | `include/AI/network/api/data_loader.h` | 1h | 待实施 |
+| P1 | 完善COCO加载器 | `src/ai_network/api/data_loader.cpp` | 3h | 待实施 |
+| P2 | 单元测试 | `tests/ai_network/test_ndjson.cpp` | 2h | 待实施 |
+
+**总计工作量**：约13小时
+
+### 技术优势
+
+✅ **零临时文件**：所有转换结果持久化保存
+✅ **自动缓存管理**：优先加载已转换数据集
+✅ **标准格式**：输出标准COCO格式，兼容性强
+✅ **自研解析器**：使用 `parser::json::json_value`，零第三方依赖
+✅ **路径规范**：遵循项目资源路径约定（`res/` 目录）
+✅ **日志规范**：符合项目 `message` 模块使用规范
+
+### 待完成项
+
+- [ ] P0：核心功能实现（预计8小时）
+- [ ] P1：COCO加载器完善（预计3小时）
+- [ ] P2：单元测试编写（预计2小时）
+- [ ] P3：文档更新（开发手册 + CHANGELOG）
