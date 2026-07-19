@@ -68,6 +68,7 @@ mylib_add_simple_test(test_argparse     argparse debug_test)
 # ------------------------------------------------------------------------------
 mylib_add_simple_test(test_network        network)
 mylib_add_simple_test(test_network_api    network)
+mylib_add_simple_test(test_ssl_connect    network)
 mylib_add_simple_test(test_communication  communication)
 mylib_add_simple_test(test_adb            adb)
 mylib_add_simple_test(test_python         python)
@@ -102,13 +103,26 @@ mylib_add_simple_test(test_network_minimal ai_network ai_network_gpu)
 mylib_add_simple_test(test_train_debug    ai_network ai_network_gpu)
 mylib_add_simple_test(test_image_hash     CV_frame id)
 
-# YOLOv8 测试
+# NDJSON 训练集兼容功能测试（依赖 network 模块用于图像下载，parser 用于 JSON 解析，debug 用于崩溃捕获）
+mylib_add_simple_test(test_ndjson         ai_network network parser debug_test)
+
+# YOLOv8 GPU 训练完整测试（CPU/OpenGL/DirectX12 后端切换 + NDJSON 加载 + 损失曲线 + 可视化）
+# 用法：test_yolov8 [--cpu] [--rhi_gl] [--rhi_dx] [ndjson_path]
 mylib_add_executable(
     NAME test_yolov8
     SOURCES test_yolov8.cpp
-    DEPENDS ai_network ai_network_gpu
+    DEPENDS ai_network ai_network_gpu rhi debug network parser
 )
+target_link_libraries(test_yolov8 PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_yolov8 PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 target_compile_options(test_yolov8 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_yolov8 PRIVATE USE_GLFW)
 add_test(NAME test_yolov8 COMMAND test_yolov8)
 
 # GPU 反向传播正确性测试（RHI 多后端验证）

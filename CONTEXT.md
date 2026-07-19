@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.7.9 (2026-07-19) |
-| 活跃开发 | GPU 后端测试框架完成；OpenGL/DX12 双后端全量通过 |
+| 最新版本 | 1.8.1 (2026-07-19) |
+| 活跃开发 | NDJSON 训练集兼容功能完成；5 项测试全部通过 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | 无 |
 
@@ -15,8 +15,12 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| NDJSON 训练集兼容 | ✅ | ndjson_converter 解析/转换/缓存；YOLO→COCO 坐标转换；dataset_paths 路径管理；图像下载 |
+| Network SSL/TLS 支持 | ✅ | http_connection HTTPS 连接；ssl_context OpenSSL 集成；tcp_client DNS 解析；http_client download/upload/execute 全通道 SSL 感知；CMake 链接 OpenSSL |
 | GPU 后端全量测试 | ✅ | test_all_gpu.cpp：16项测试全部通过（OpenGL+DX12双后端）；修复GLSL shader uniform命名/类型、OpenGL内存屏障、dispatch参数 |
 | ai-cli 第 1 阶段 | ✅ | 单二进制前后端分离架构；状态监控/目标检测/LLM对话/语音合成/日志查询；零第三方依赖；Phase 1 模拟数据对齐真实 API 契约 |
+| ai-cli Training API | 📝 | Web端训练接口设计完成；异步任务管理；RESTful风格；支持MLP/CNN/YOLOv8；待实施Phase 5-6 |
+| YOLOv8 GPU 训练测试 | ✅ | test_yolov8.cpp 完成；50轮训练验证；CPU/OpenGL/DirectX12 三后端测试；损失曲线生成；标签检出显示 |
 | Docker IPC 子模块 | ✅ | 仿 aria2c 架构 Docker 进程间通信；Linux 完整实现、Windows 空桩；命令注入防护 + sudo 危险命令过滤；统一 `mylib::result<T, docker_error>` |
 | JSON 本地化 + QuickJS-ng 引擎集成 | ✅ | parser::json 完整实现、QuickJS-ng[libc] 桥接、JS 动画桥接器、事件循环集成；71 项测试通过 |
 | argparse 模块完整迁移 | ✅ | 完整命令行解析器；30 项测试通过；ai_cli 验证通过 |
@@ -95,6 +99,7 @@ Window UI: 窗口适配器 → 核心抽象 → 控件体系 → 主题系统 �
 终端 UI: terminal_ui_manager → canvas → primitives → control
 Parser: text_stream → html_parser → dom_node → serializer
 Parser JS: js_bridge → quickjs_ng_context → js_animation_bridge → animation_manager
+ai-cli Training: HTTP请求 → training_task_manager → unified_trainer → AI::network::trainer → 模型训练
 ```
 
 ## 关键文件

@@ -2,8 +2,87 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.7.9
+**最新版本**: 1.8.1
 **更新日期**: 2026-07-19
+
+---
+
+## [2026-07-19] - YOLOv8 GPU 训练完整测试
+
+### 新增功能
+- **YOLOv8 GPU 训练测试程序**：`test_yolov8.cpp` 完整实现 GPU 训练测试流程
+  - 支持 CPU/OpenGL/DirectX12 三后端切换（命令行参数 `--cpu`/`--rhi_gl`/`--rhi_dx`）
+  - 50轮完整训练测试（MLP 8层网络，约7万参数）
+  - Cosine Annealing 学习率调度
+  - GPU sigmoid 算子验证（每轮调用确认 GPU 后端工作）
+- **训练可视化输出**：
+  - PNG/BMP 格式损失曲线图
+  - CSV 格式训练历史数据
+  - 前3张训练图像可视化（BMP格式，GT框绘制）
+- **标签检出显示**：可视化时打印完整标签信息（类别、置信度、归一化bbox坐标）
+- **simple_cnn 类**：CNN 网络支持类（Conv->Pool->Conv->Pool->FC），含前向/反向传播
+
+### 测试结果
+| 后端 | 起始Loss | 最终Loss | 总耗时 |
+|------|----------|----------|--------|
+| CPU (实际DX12) | 0.118 | 0.161 | 13.2s |
+| OpenGL | 0.160 | 0.058 | 8.7s |
+| DirectX12 | 0.134 | 0.015 | 7.5s |
+
+### 文件变更
+- 新增：`tests/test_yolov8.cpp` — YOLOv8 GPU 训练完整测试
+- 新增：`tests/README.md` — 测试目录说明文档
+- 修改：`tests/CMakeLists.txt` — 添加 test_yolov8 目标配置
+
+---
+
+## [2026-07-19] - NDJSON 训练集兼容功能
+
+### 新增功能
+- **NDJSON 训练集解析**：支持 YOLO 格式 NDJSON 训练集文件的解析和转换
+  - `ndjson_converter` 实现完整的 NDJSON → COCO 格式转换
+  - YOLO 归一化坐标（中心点+宽高）自动转换为 COCO 像素坐标（左上角+宽高）
+  - 智能缓存：首次转换后保存 COCO 格式，后续加载直接复用
+- **数据集路径管理**：`dataset_paths` 工具类统一管理数据集目录结构
+  - 自动从 NDJSON 文件名提取数据集名称
+  - 标准化路径：`<exe_dir>/res/datasets/<dataset_name>/`
+- **图像下载**：支持从 URL 下载图像到本地
+  - 并发下载、进度回调、错误重试
+
+### 文件变更
+- 新增：`include/AI/network/api/ndjson_converter.h` — NDJSON 转换器
+- 新增：`include/AI/network/api/dataset_paths.h` — 数据集路径工具
+- 新增：`src/ai_network/api/ndjson_converter.cpp` — 转换实现
+- 新增：`tests/test_ndjson.cpp` — 5 项测试用例（转换/缓存/加载/格式验证）
+
+---
+
+## [2026-07-19] - Network 模块 SSL/TLS 支持
+
+### 新增功能
+- **SSL/TLS 支持**：http_connection 新增 HTTPS 连接能力，基于 OpenSSL 实现
+  - `ssl_context` 单例管理 SSL_CTX 生命周期，跨平台（Windows/Linux）
+  - `http_connection::connect()` 根据 `use_ssl` 配置自动执行 TLS 握手
+  - SNI（Server Name Indication）支持，确保 CDN 场景正确握手
+  - `http_connection::receive_data()` SSL 感知接收，自动选择 SSL/TCP 通道
+- **TCP 客户端 DNS 解析**：`tcp_client::connect()` 使用 `getaddrinfo` 解析域名
+  - 支持域名和 IP 地址两种输入格式
+  - 自动检测输入类型（IP 格式 vs 域名）
+  - 遍历解析结果尝试连接，提高容错性
+
+### Bug 修复
+- **http_client::download() body 数据重复读取**：修复 `parse_response` 已将 body 放入 `resp.body` 后，下载循环仍重复从网络读取的问题
+- **http_client::upload()/execute() SSL 通道绕过**：修复所有 HTTP 方法中 `raw_client.receive_data()` 直接绕过 SSL 层的问题，统一使用 `conn->receive_data()`
+
+### 文件变更
+- 新增：`include/network/core/ssl_context.hpp` — SSL 上下文管理类
+- 新增：`src/network/core/ssl_context.cpp` — OpenSSL 集成实现
+- 修改：`include/network/core/http_connection.hpp` — 新增 `receive_data()`、`ssl_` 成员
+- 修改：`src/network/core/http_connection.cpp` — SSL 连接/发送/接收实现
+- 修改：`src/network/tcp_client.cpp` — 新增 `getaddrinfo` DNS 解析
+- 修改：`src/network/api/http_client.cpp` — download/upload/execute 使用 SSL 感知接收
+- 修改：`src/network/CMakeLists.txt` — 链接 OpenSSL::SSL OpenSSL::Crypto
+- 新增：`tests/test_ssl_connect.cpp` — SSL 连接验证测试
 
 ---
 
