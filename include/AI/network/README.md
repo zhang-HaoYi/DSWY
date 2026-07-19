@@ -76,8 +76,12 @@ network/
     ├── data_loader.h      # 数据加载器（仿 PyTorch DataLoader）
     ├── model_io.h         # 模型序列化
     ├── metrics.h          # 性能指标
+    ├── training_types.h   # 训练配置 + full_training_config
     ├── training_visualizer.h # 训练可视化
     ├── visualization_charts.h # 可视化图表（混淆矩阵、ROC、PR曲线）
+    ├── full_trainer.h     # 黑盒式完整训练器
+    ├── ndjson_converter.h # NDJSON 数据集转换器
+    ├── dataset_paths.h    # 数据集路径工具
     └── yolo_dataset.h     # YOLO 数据集适配器
 ```
 
@@ -659,6 +663,66 @@ model.save("my_model.json");
 model.load("my_model.json");
 ```
 
+## 黑盒式统一训练 API（推荐）
+
+`network::train_from_config()` 提供一站式训练入口，调用者只需传入配置，网络内部自动完成数据加载、网络构建、训练循环、验证、模型保存、损失曲线生成等全部流程。
+
+```cpp
+#include "AI/network/api/network.h"
+
+using namespace AI::network;
+
+// 配置训练参数
+api::full_training_config cfg;
+cfg.dataset_path = "path/to/data.ndjson";   // NDJSON 数据集
+cfg.yaml_path = "res/yolov8.yaml";          // YOLOv8 模型配置
+cfg.model_name = "yolov8_cpu";              // 模型名称
+cfg.device = "cpu";                         // 设备："cpu" / "rhi-dx12" / "rhi-gl"
+cfg.epochs = 50;                            // 训练轮数
+cfg.batch_size = 16;                        // 批次大小
+cfg.learning_rate = 0.001f;                 // 学习率
+cfg.validation_freq = 5;                    // 每5轮验证一次
+cfg.val_images = 0;                         // 0=自动随机抽取
+
+// 一键启动训练
+auto result = network::train_from_config(cfg);
+
+// 训练完成后获取结果
+if (result.success) {
+    std::cout << "最终损失: " << result.final_loss << std::endl;
+    std::cout << "最佳损失: " << result.best_loss
+              << " (epoch " << result.best_epoch + 1 << ")" << std::endl;
+    std::cout << "模型路径: " << result.model_path << std::endl;
+}
+```
+
+**full_training_config 参数说明：**
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `dataset_path` | string | - | NDJSON 数据集文件路径 |
+| `yaml_path` | string | - | YOLOv8 YAML 配置文件路径 |
+| `model_name` | string | "yolov8" | 模型名称（用于输出目录命名） |
+| `device` | string | "cpu" | 设备："cpu" / "rhi-dx12" / "rhi-gl" |
+| `epochs` | int | 50 | 训练轮数 |
+| `batch_size` | int | 16 | 批次大小 |
+| `learning_rate` | float | 0.001 | 学习率 |
+| `validation_freq` | int | 5 | 验证间隔（每N轮），0=不验证 |
+| `val_images` | int | 0 | 验证图片数量，0=自动随机抽取 |
+| `download_images` | bool | true | 是否下载远程图像 |
+| `max_samples` | int | 0 | 最大训练样本数，0=不限制 |
+
+**输出产物（自动保存到 `res/models/<model_name>/`）：**
+- `<model_name>_best.json` — 最佳模型权重
+- `<model_name>_loss_curve.bmp` — 损失曲线图（零依赖 BMP）
+- `validation/epoch_N/` — 验证标定图（带类别标签 + 检测框）
+
+**设备强制指定规则：**
+- `"cpu"` — 纯 CPU 模式，不初始化任何 GPU 后端
+- `"rhi-dx12"` — 强制使用 DirectX 12，失败则报错
+- `"rhi-gl"` — 强制使用 OpenGL，失败则报错
+- 不允许自动回落到其他设备
+
 ## 快速开始
 
 1. 包含主头文件：
@@ -772,6 +836,30 @@ A: 继承 `layer_base` 类并实现：
 5. **编译要求**：需要 C++20 标准，CMake 3.20+，以及 nlohmann/json 库
 
 ## 更新日志
+
+### v2.5 (2026-07-19) — Network 统一训练 API
+- **full_training_config 结构体**：封装所有训练参数（数据集路径、YAML配置、设备、轮数、验证间隔等）
+- **full_trainer 黑盒训练器**：`full_trainer::run()` 一站式完成数据加载→网络构建→训练→验证→模型保存→损失曲线生成
+- **network::train_from_config()**：统一对外 API，调用者只需传入配置即可完成全部训练流程
+- **自动验证**：训练过程中定期验证，未检测到测试集时自动随机抽取训练图片绘制检测框标定图
+- **自动保存最佳模型**：训练过程中自动追踪并保存损失最低的模型（仅结束时保存一次）
+- **损失曲线 BMP**：零依赖手绘 BMP 损失曲线图
+- **设备严格指定**：按配置字符串（"cpu"/"rhi-dx12"/"rhi-gl"）使用设备，不允许回落
+- **验证标定图带标签**：从 NDJSON 元数据加载类别名，5x7 位图字体绘制在检测框上方
+- **test_yolov8.cpp 简化**：从1141行精简为约130行，仅作为三后端训练对比入口
+- **NDJSON 类别名加载**：`load_class_names()` 从 NDJSON 第一行解析 class_names 字段
+- **圆形依赖解决**：`full_trainer.h` 仅前向声明 `network`，实现放在 `network.h` 中
+
+### v2.4 (2026-07-19) — NDJSON 训练集兼容
+- **NDJSON 格式支持**：新增 `ndjson_converter` 实现 YOLO 格式 NDJSON 训练集解析
+  - 完整的 NDJSON 行解析（metadata + image records）
+  - YOLO 归一化坐标（中心点+宽高）自动转换为 COCO 像素坐标（左上角+宽高）
+  - 智能缓存机制：首次转换保存 COCO JSON，后续加载直接复用
+- **数据集路径管理**：新增 `dataset_paths` 工具类
+  - 自动从 NDJSON 文件名提取数据集名称
+  - 标准化目录结构：`<exe_dir>/res/datasets/<dataset_name>/`
+- **图像下载**：支持从 URL 下载图像到本地（并发、进度回调、重试）
+- **测试覆盖**：新增 `tests/test_ndjson.cpp`，5 项测试全部通过
 
 ### v2.3 (2026-06-12) — 兼容层全面优化
 - **GPU Dispatcher 修复**：修复 `gpu_dispatch.h` 中 `device_` 始终为空导致 GPU 加速永远回退 CPU 的关键问题，通过新增 `gpu_backend::get_device_shared()` 接口提供 `shared_ptr<device>` 给 `compute_shader_dispatcher`

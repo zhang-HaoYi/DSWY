@@ -160,6 +160,34 @@ struct training_history {
     }
 };
 
+// 完整训练配置（黑盒式 API 的输入参数）
+// 调用者只需设置此结构体，网络内部自行完成全部训练流程
+struct full_training_config {
+    // === 数据集 ===
+    std::string dataset_path;               // NDJSON 数据集文件路径
+    bool download_images = true;            // 是否下载远程图像
+
+    // === 模型 ===
+    std::string yaml_path;                  // YOLOv8 YAML 配置文件路径
+    std::string model_name = "yolov8";      // 模型名称（用于输出目录命名）
+
+    // === 训练 ===
+    int epochs = 50;                        // 训练轮数
+    int batch_size = 16;                    // 批次大小
+    float learning_rate = 0.001f;           // 学习率
+    int max_samples = 0;                    // 最大训练样本数（0=不限制）
+
+    // === 设备 ===
+    std::string device = "cpu";             // 设备："cpu" / "rhi-dx12" / "rhi-gl"
+
+    // === 验证 ===
+    int validation_freq = 5;                // 验证间隔（每 N 轮验证一次，0=不验证）
+    int val_images = 0;                     // 验证图片数量（0=自动随机抽取）
+
+    // === 输出 ===
+    std::string output_dir;                 // 输出目录（空=自动：exe_dir/res/models/<model_name>/）
+};
+
 } // namespace api
 } // namespace network
 } // namespace AI

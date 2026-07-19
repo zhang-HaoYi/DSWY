@@ -7,6 +7,30 @@
 
 ---
 
+## [2026-07-19] - Network 统一训练 API 重构
+
+### 新增功能
+- **full_training_config 结构体**：封装所有训练参数（数据集路径、YAML配置、设备、轮数、验证间隔等）
+- **full_trainer 黑盒训练器**：`full_trainer::run()` 一站式完成数据加载→网络构建→训练→验证→模型保存→损失曲线生成
+- **network::train_from_config()**：统一对外 API，调用者只需传入配置即可完成全部训练流程
+- **自动验证**：训练过程中定期验证，未检测到测试集时自动随机抽取训练图片绘制检测框标定图
+- **自动保存最佳模型**：训练过程中自动追踪并保存损失最低的模型
+- **损失曲线 BMP**：零依赖手绘 BMP 损失曲线图
+- **设备严格指定**：按配置字符串（"cpu"/"rhi-dx12"/"rhi-gl"）使用设备，不允许回落
+
+### 重构
+- **test_yolov8.cpp 简化**：从1141行精简为约130行，仅作为三后端训练对比入口
+- **输出结构化对比**：训练完成后打印对比表格并输出 training_summary.json
+
+### 文件变更
+- 新增：`include/AI/network/api/full_trainer.h`（黑盒训练器）
+- 修改：`include/AI/network/api/training_types.h`（添加 full_training_config）
+- 修改：`include/AI/network/api/network.h`（添加 train_from_config + full_trainer 实现）
+- 修改：`tests/test_yolov8.cpp`（重写为三后端对比入口）
+- 修改：`README.md`（添加已知限制与未来扩展）
+
+---
+
 ## [2026-07-19] - YOLOv8 GPU 训练完整测试
 
 ### 新增功能

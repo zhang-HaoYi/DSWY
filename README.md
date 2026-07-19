@@ -863,6 +863,20 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | debug::test 单元测试框架 | ✅ 完成 | 自动注册、EXPECT_*/ASSERT_* 宏族、断言失败附带调用栈、全局崩溃拦截、死亡测试；51 个测试程序迁移到 tests/ |
 | Windows 编译修复 | ✅ 完成 | platform.hpp 添加 Windows socklen_t typedef，result.hpp/parser_error.hpp 添加 MSVC 警告抑制；docker-helper Windows 构建零 error 零 warning |
 
+## 已知限制与未来扩展
+
+> **Network 统一训练 API 当前限制与规划**
+
+| 维度 | 当前状态 | 未来扩展方向 |
+|------|----------|-------------|
+| **模型支持** | 仅支持 MLP（ann_network），从 YAML 加载配置参数 | 支持 CNN、Transformer 等更多模型种类；支持自定义网络结构注册 |
+| **数据集格式** | 仅支持 NDJSON（自动转换为 COCO） | 支持 COCO、VOC、YOLO 等更多数据集格式直接加载 |
+| **验证策略** | 无测试集时自动随机抽取训练图片绘制检测框 | 支持自定义验证策略、mAP 计算、混淆矩阵等评估指标 |
+| **模型输出** | 仅输出 MLP 模型 | 输出 AI 网络模组支持的所有种类模型（CNN、RNN 等） |
+| **GPU 训练** | 设备字符串指定，CPU/DX12/GL 三后端 | 混合精度训练、多 GPU 数据并行、分布式训练 |
+| **可视化** | BMP 损失曲线 + 标定图 | 支持 PNG（需 OpenCV）、TensorBoard 日志、交互式可视化 |
+| **模型格式** | JSON 序列化（ann_network 原生格式） | ONNX 导出、PyTorch 权重转换、TensorRT 加速 |
+
 ## 许可证
 
 本项目采用 MIT 许可证，详见 [LICENSE](LICENSE) 文件。

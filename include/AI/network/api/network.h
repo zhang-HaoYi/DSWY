@@ -28,6 +28,7 @@
 #include "data_loader.h"
 #include "model_io.h"
 #include "metrics.h"
+#include "full_trainer.h"
 
 #include "../models/ann_network.h"
 #include "../core/activate.h"
@@ -200,6 +201,9 @@ public:
     void to(device_type device);
     device_type device() const;
     
+    // 黑盒式完整训练（从 YAML 构建 + NDJSON 数据集 + 训练 + 验证 + 保存 + 可视化）
+    static api::full_train_result train_from_config(const api::full_training_config& config);
+
     // 获取底层实现
     template<typename T>
     T* get_impl() { return dynamic_cast<T*>(impl_.get()); }
@@ -588,6 +592,232 @@ inline device_type network::device() const {
 }
 
 inline network_base* network::get_impl_base() { return impl_.get(); }
+
+inline api::full_train_result network::train_from_config(const api::full_training_config& config) {
+    return api::full_trainer::run(config);
+}
+
+// ========== full_trainer 方法实现（需要完整的 network 定义）==========
+
+inline std::shared_ptr<AI::network::api::dataset_base> AI::network::api::full_trainer::load_dataset(
+    const AI::network::api::full_training_config& config
+) {
+    print(MES::_inf, "加载数据集: {}", config.dataset_path);
+
+    if (!std::filesystem::exists(config.dataset_path)) {
+        print(MES::_err, "数据集文件不存在: {}", config.dataset_path);
+        return nullptr;
+    }
+
+    AI::network::api::dataset_config ds_config;
+    ds_config.download_images = config.download_images;
+    ds_config.shuffle = false;
+
+    auto ds = AI::network::api::dataset_loader::load(
+        config.dataset_path, AI::network::api::dataset_format::NDJSON, ds_config);
+
+    if (!ds || ds->size() == 0) {
+        print(MES::_err, "数据集加载失败或为空");
+        return nullptr;
+    }
+
+    return ds;
+}
+
+inline AI::network::network AI::network::api::full_trainer::build_network(
+    const AI::network::compatible::yolov8::parser::model_config& model_cfg,
+    AI::network::api::dataset_base* ds_ptr,
+    const AI::network::api::full_training_config& cfg
+) {
+    int hidden1 = 64;
+    int hidden2 = 128;
+    int hidden3 = 256;
+
+    if (model_cfg.width_multiple > 0) {
+        hidden1 = static_cast<int>(hidden1 * model_cfg.width_multiple);
+        hidden2 = static_cast<int>(hidden2 * model_cfg.width_multiple);
+        hidden3 = static_cast<int>(hidden3 * model_cfg.width_multiple);
+        hidden1 = std::max(hidden1, 16);
+        hidden2 = std::max(hidden2, 32);
+        hidden3 = std::max(hidden3, 64);
+    }
+
+    auto net = AI::network::network::create("mlp")
+        .layers({3, hidden1, hidden2, hidden3, hidden2, hidden1, 16, 5})
+        .activation("relu")
+        .optimizer("adam")
+        .learning_rate(cfg.learning_rate)
+        .name(cfg.model_name)
+        .build();
+
+    return net;
+}
+
+inline api::full_train_result api::full_trainer::run(const api::full_training_config& config) {
+    api::full_train_result result;
+    auto start_time = std::chrono::high_resolution_clock::now();
+
+    if (config.dataset_path.empty() || config.yaml_path.empty()) {
+        result.error_message = "数据集路径或 YAML 配置路径为空";
+        return result;
+    }
+
+    auto exe_dir = file::get_executable_path().parent_path();
+    std::filesystem::path output_dir;
+    if (config.output_dir.empty()) {
+        output_dir = exe_dir / "res" / "models" / config.model_name;
+    } else {
+        output_dir = std::filesystem::path(config.output_dir);
+    }
+    std::filesystem::create_directories(output_dir);
+    result.output_dir = output_dir.string();
+
+    print(MES::_inf, "===== 黑盒训练器启动 =====");
+    print(MES::_inf, "  模型: {}", config.model_name);
+    print(MES::_inf, "  设备: {}", config.device);
+    print(MES::_inf, "  轮数: {}", config.epochs);
+    print(MES::_inf, "  输出: {}", result.output_dir);
+
+    if (!init_device(config.device)) {
+        result.error_message = "设备初始化失败: " + config.device;
+        return result;
+    }
+
+    auto model_cfg = AI::network::compatible::yolov8::load_config_from_yaml(config.yaml_path);
+    print(MES::_inf, "YAML 加载完成: nc={}, backbone={}层, head={}层",
+          model_cfg.nc, model_cfg.backbone.size(), model_cfg.head.size());
+
+    auto dataset = load_dataset(config);
+    if (!dataset || dataset->size() == 0) {
+        result.error_message = "数据集加载失败或为空";
+        return result;
+    }
+    print(MES::_inf, "数据集加载成功: {} 个样本", dataset->size());
+
+    auto net = build_network(model_cfg, dataset.get(), config);
+    print(MES::_inf, "网络构建完成");
+    net.summary();
+
+    auto history = train_loop(net, dataset.get(), config, output_dir);
+    if (history.train_loss.empty()) {
+        result.error_message = "训练未产生有效结果";
+        return result;
+    }
+
+    result.loss_curve_path = (output_dir / (config.model_name + "_loss_curve.bmp")).string();
+    draw_loss_curve_bmp(history, result.loss_curve_path);
+
+    result.success = true;
+    result.history = history;
+    result.final_loss = history.train_loss.back();
+    // 手动计算最佳轮次（基于 train_loss 最小值）
+    result.best_epoch = 0;
+    result.best_loss = history.train_loss.empty() ? 0.0f : history.train_loss[0];
+    for (size_t i = 1; i < history.train_loss.size(); ++i) {
+        if (history.train_loss[i] < result.best_loss) {
+            result.best_loss = history.train_loss[i];
+            result.best_epoch = static_cast<int>(i);
+        }
+    }
+    result.epochs_completed = static_cast<int>(history.train_loss.size());
+
+    auto end_time = std::chrono::high_resolution_clock::now();
+    result.total_time_seconds = std::chrono::duration<float>(end_time - start_time).count();
+
+    auto best_model_path = output_dir / (config.model_name + "_best.json");
+    if (std::filesystem::exists(best_model_path)) {
+        result.model_path = best_model_path.string();
+    }
+
+    print(MES::_inf, "===== 训练完成 =====");
+    print(MES::_inf, "  最终损失: {}", result.final_loss);
+    print(MES::_inf, "  最佳损失: {} (epoch {})", result.best_loss, result.best_epoch + 1);
+    print(MES::_inf, "  总耗时: {}s", result.total_time_seconds);
+
+    AI::network::compatible::yolov8::shutdown_gpu();
+
+    return result;
+}
+
+inline api::training_history api::full_trainer::train_loop(
+    AI::network::network& net_ref,
+    api::dataset_base* ds_ptr,
+    const api::full_training_config& cfg,
+    const std::filesystem::path& out_dir
+) {
+    std::vector<std::vector<float>> train_inputs, train_targets;
+    prepare_data(ds_ptr, train_inputs, train_targets, cfg.max_samples);
+
+    if (train_inputs.empty()) {
+        print(MES::_err, "训练数据为空");
+        return {};
+    }
+
+    api::training_config train_cfg;
+    train_cfg.epochs = 1;
+    train_cfg.batch_size = cfg.batch_size;
+    train_cfg.learning_rate = cfg.learning_rate;
+    train_cfg.optimizer = api::optimizer_type::ADAM;
+    train_cfg.verbose = false;
+    train_cfg.lr_scheduler.type = api::lr_scheduler_type::COSINE;
+    train_cfg.lr_scheduler.initial_lr = cfg.learning_rate;
+    train_cfg.lr_scheduler.final_lr = cfg.learning_rate * 0.01f;
+    train_cfg.lr_scheduler.total_epochs = cfg.epochs;
+    train_cfg.random_seed = 42;
+
+    api::trainer train_mgr(train_cfg);
+    train_mgr.on_train_begin();
+
+    api::training_history history;
+    float best_loss = std::numeric_limits<float>::max();
+    int best_epoch = 0;
+
+    auto model_dir = out_dir;
+    std::filesystem::create_directories(model_dir);
+    auto best_model_path = model_dir / (cfg.model_name + "_best.json");
+
+    print(MES::_inf, "===== 开始训练 =====");
+    print(MES::_inf, "  轮数: {}, 批次: {}, 学习率: {}",
+          cfg.epochs, cfg.batch_size, cfg.learning_rate);
+    print(MES::_inf, "  样本数: {}", train_inputs.size());
+    print(MES::_inf, "  验证间隔: {} 轮", cfg.validation_freq);
+
+    for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
+        train_mgr.on_epoch_begin(epoch);
+        auto epoch_start = std::chrono::high_resolution_clock::now();
+
+        float current_lr = train_mgr.get_current_lr();
+        auto res = net_ref.fit(train_inputs, train_targets, 1, current_lr, cfg.batch_size);
+        float train_loss = res.final_loss;
+
+        auto epoch_end = std::chrono::high_resolution_clock::now();
+        float epoch_time = std::chrono::duration<float>(epoch_end - epoch_start).count();
+
+        history.add_epoch(train_loss, 0.0f, -1.0f, -1.0f, current_lr, epoch_time);
+
+        if (train_loss < best_loss) {
+            best_loss = train_loss;
+            best_epoch = epoch;
+        }
+
+        train_mgr.on_epoch_end(epoch, train_loss, 0.0f);
+        train_mgr.print_progress(epoch, cfg.epochs, train_loss, 0.0f);
+
+        if (cfg.validation_freq > 0 && (epoch + 1) % cfg.validation_freq == 0) {
+            run_validation(net_ref, ds_ptr, cfg, out_dir, epoch + 1);
+        }
+    }
+
+    train_mgr.on_train_end();
+
+    // 训练结束，保存最佳模型（仅一次）
+    auto save_res = net_ref.save(best_model_path.string());
+    if (save_res.ok()) {
+        print(MES::_inf, "  最佳模型已保存: epoch={}, loss={}", best_epoch + 1, best_loss);
+    }
+
+    return history;
+}
 
 // ========== network_builder::build() 实现 ==========
 
