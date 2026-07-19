@@ -1,0 +1,1038 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI-CLI Console</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Lexend:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+        html { font-size: 14px; scroll-behavior: smooth; }
+        body { font-family: 'Lexend', sans-serif; color: #333; background: #F0F4F8; min-width: 1024px; line-height: 1.6; }
+        a { text-decoration: none; color: inherit; }
+        button { font-family: inherit; cursor: pointer; border: none; outline: none; }
+        input, select, textarea { font-family: inherit; outline: none; }
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #C0CDD8; border-radius: 3px; }
+
+        :root {
+            --sidebar-w: 220px;
+            --bg-primary: #FFFFFF;
+            --bg-sidebar: #EAF2F8;
+            --bg-page: #F0F4F8;
+            --nav-active: #B0C4DE;
+            --nav-hover: rgba(176,196,222,0.35);
+            --heading: #1A2A3A;
+            --body: #333333;
+            --muted: #7A8A9A;
+            --border: #D0DCE8;
+            --success: #2E8B57;
+            --error: #C0392B;
+            --warning: #D4860B;
+            --debug: #8E8E8E;
+            --info: #2E7D9E;
+            --btn-bg: #1A2A3A;
+            --btn-hover: #2C405A;
+            --card-shadow: 0 2px 12px rgba(26,42,58,0.07);
+            --radius: 10px;
+            --radius-sm: 6px;
+            --transition: 0.2s ease;
+        }
+
+        #app { display: flex; min-height: 100vh; }
+
+        /* ===== Sidebar ===== */
+        #sidebar {
+            position: fixed; left: 0; top: 0; bottom: 0;
+            width: var(--sidebar-w);
+            background: var(--bg-sidebar);
+            border-right: 1px solid var(--border);
+            display: flex; flex-direction: column;
+            z-index: 100;
+        }
+        .sidebar-header {
+            background: var(--heading); padding: 22px 18px 18px; color: #fff;
+            display: flex; align-items: baseline; gap: 10px; flex-shrink: 0;
+        }
+        .sidebar-header .logo { font-size: 15px; font-weight: 700; letter-spacing: -0.3px; }
+        .sidebar-header .version { font-size: 11px; font-family: 'JetBrains Mono', monospace; opacity: 0.55; }
+        .sidebar-nav { flex: 1; padding: 12px 0; overflow-y: auto; }
+        .nav-item {
+            display: flex; align-items: center; gap: 11px;
+            padding: 11px 18px 11px 15px; font-size: 13.5px; font-weight: 500;
+            color: var(--body); border-left: 3px solid transparent;
+            transition: background var(--transition), border-color var(--transition), color var(--transition);
+            cursor: pointer; user-select: none;
+        }
+        .nav-item:hover { background: var(--nav-hover); }
+        .nav-item.active {
+            background: var(--nav-active); border-left-color: var(--heading);
+            color: var(--heading); font-weight: 600;
+        }
+        .nav-icon { font-size: 16px; width: 22px; text-align: center; flex-shrink: 0; }
+        .sidebar-footer {
+            padding: 14px 18px; font-size: 11px; color: var(--muted);
+            border-top: 1px solid var(--border);
+            font-family: 'JetBrains Mono', monospace; flex-shrink: 0;
+        }
+
+        /* ===== Content ===== */
+        #content { margin-left: var(--sidebar-w); flex: 1; padding: 28px 32px; min-height: 100vh; background: var(--bg-page); }
+        .page { display: none; }
+        .page.active { display: block; animation: pageIn 0.35s ease forwards; }
+        @keyframes pageIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .page-header { margin-bottom: 26px; }
+        .page-header h2 { font-size: 22px; font-weight: 700; color: var(--heading); letter-spacing: -0.4px; }
+        .page-header .subtitle { font-size: 13px; color: var(--muted); margin-top: 4px; }
+
+        /* ===== Cards ===== */
+        .card {
+            background: var(--bg-primary); border: 1px solid var(--border); border-radius: var(--radius);
+            box-shadow: var(--card-shadow); padding: 22px 24px; position: relative;
+        }
+        .card-accent { position: absolute; left: 0; top: 12px; bottom: 12px; width: 4px; border-radius: 0 4px 4px 0; }
+        .card-label { font-size: 12px; color: var(--muted); font-weight: 500; text-transform: uppercase; letter-spacing: 0.6px; margin-bottom: 10px; }
+        .card-value { font-size: 24px; font-weight: 700; color: var(--heading); }
+        .card-detail { font-size: 12px; color: var(--muted); margin-top: 8px; font-family: 'JetBrains Mono', monospace; }
+        .status-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-bottom: 28px; }
+        .status-card { opacity: 0; animation: fadeUp 0.5s ease forwards; }
+        .status-card:nth-child(1) { animation-delay: 0.05s; }
+        .status-card:nth-child(2) { animation-delay: 0.12s; }
+        .status-card:nth-child(3) { animation-delay: 0.19s; }
+        @keyframes fadeUp { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: translateY(0); } }
+
+        /* ===== Tags ===== */
+        .tag { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 500; background: #E8F5E9; color: var(--success); }
+        .tag .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
+        .tag.unavailable { background: #FDECEA; color: var(--error); }
+        .tag.unavailable .dot { background: var(--error); }
+
+        /* ===== Buttons ===== */
+        .btn {
+            display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+            padding: 10px 22px; border-radius: var(--radius-sm); font-size: 13.5px; font-weight: 600;
+            transition: background var(--transition), transform 0.12s ease; user-select: none;
+        }
+        .btn:active { transform: scale(0.97); }
+        .btn:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
+        .btn-primary { background: var(--btn-bg); color: #fff; }
+        .btn-primary:hover:not(:disabled) { background: var(--btn-hover); }
+        .btn-outline { background: transparent; color: var(--heading); border: 1.5px solid var(--border); }
+        .btn-outline:hover:not(:disabled) { border-color: var(--heading); background: rgba(26,42,58,0.04); }
+        .btn-lg { padding: 14px 32px; font-size: 15px; border-radius: 8px; }
+        .btn .spinner { width: 16px; height: 16px; border: 2px solid rgba(255,255,255,0.3); border-top-color: #fff; border-radius: 50%; animation: spin 0.6s linear infinite; display: inline-block; }
+        .btn-outline .spinner { border-color: rgba(26,42,58,0.2); border-top-color: var(--heading); }
+        @keyframes spin { to { transform: rotate(360deg); } }
+
+        /* ===== Forms ===== */
+        .form-group { margin-bottom: 16px; }
+        .form-label { display: block; font-size: 12.5px; font-weight: 600; color: var(--heading); margin-bottom: 6px; }
+        .form-input, .form-select, .form-textarea {
+            width: 100%; padding: 10px 14px; border: 1.5px solid var(--border);
+            border-radius: var(--radius-sm); font-size: 13.5px; color: var(--body); background: #fff;
+            transition: border-color var(--transition);
+        }
+        .form-input:focus, .form-select:focus, .form-textarea:focus { border-color: var(--heading); box-shadow: 0 0 0 3px rgba(26,42,58,0.08); }
+        .form-textarea { resize: vertical; min-height: 100px; }
+        .form-select {
+            appearance: none;
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5l3 3 3-3' fill='none' stroke='%237A8A9A' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E");
+            background-repeat: no-repeat; background-position: right 12px center; padding-right: 36px;
+        }
+
+        /* ===== Slider ===== */
+        .slider-row { display: flex; align-items: center; gap: 12px; }
+        .slider-row input[type="range"] { flex: 1; height: 6px; -webkit-appearance: none; appearance: none; background: var(--border); border-radius: 3px; outline: none; }
+        .slider-row input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; background: var(--btn-bg); border-radius: 50%; cursor: pointer; }
+        .slider-value { font-family: 'JetBrains Mono', monospace; font-size: 13px; font-weight: 500; color: var(--heading); min-width: 32px; text-align: right; }
+
+        /* ===== Tables ===== */
+        .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        thead th {
+            background: var(--bg-sidebar); padding: 10px 14px; text-align: left; font-weight: 600;
+            color: var(--heading); border-bottom: 1px solid var(--border); font-size: 12px;
+            text-transform: uppercase; letter-spacing: 0.4px; white-space: nowrap;
+        }
+        tbody td { padding: 10px 14px; border-bottom: 1px solid #F0F3F6; font-family: 'JetBrains Mono', monospace; font-size: 12.5px; }
+        tbody tr:nth-child(even) { background: #FAFBFC; }
+        tbody tr:hover { background: #EDF2F7; }
+        .level-badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+        .level-DEBUG { background: #F0F0F0; color: var(--debug); }
+        .level-INFO  { background: #E3F2FD; color: var(--info); }
+        .level-WARN  { background: #FFF3E0; color: var(--warning); }
+        .level-ERROR { background: #FDECEA; color: var(--error); }
+
+        .quick-actions { display: flex; gap: 16px; flex-wrap: wrap; }
+
+        /* ===== Toast ===== */
+        #toast-container { position: fixed; top: 20px; right: 20px; z-index: 10000; display: flex; flex-direction: column; gap: 10px; pointer-events: none; }
+        .toast {
+            background: var(--heading); color: #fff; padding: 14px 22px; border-radius: 8px;
+            font-size: 13.5px; font-weight: 500; box-shadow: 0 6px 24px rgba(0,0,0,0.2);
+            pointer-events: auto; animation: toastIn 0.35s ease forwards; max-width: 400px;
+        }
+        .toast.toast-error { border-left: 4px solid var(--error); }
+        .toast.toast-out { animation: toastOut 0.3s ease forwards; }
+        @keyframes toastIn  { from { opacity: 0; transform: translateX(40px); } to { opacity: 1; transform: translateX(0); } }
+        @keyframes toastOut { to   { opacity: 0; transform: translateX(40px); } }
+
+        /* ===== Status ===== */
+        .status-indicator { display: inline-flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; }
+        .status-dot { width: 10px; height: 10px; border-radius: 50%; animation: pulse 2s ease infinite; }
+        .status-dot.ok  { background: var(--success); }
+        .status-dot.err { background: var(--error); animation: none; }
+        @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+        .module-tags { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+
+        /* ===== Vision ===== */
+        .drop-zone {
+            border: 2px dashed var(--border); border-radius: var(--radius); background: var(--bg-sidebar);
+            padding: 40px 24px; text-align: center; cursor: pointer; min-height: 200px;
+            display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+            transition: border-color var(--transition), background var(--transition);
+        }
+        .drop-zone:hover, .drop-zone.drag-over { border-color: var(--heading); background: #E0EAF3; }
+        .drop-zone .drop-icon { font-size: 40px; opacity: 0.5; }
+        .drop-zone .drop-text { font-size: 14px; color: var(--muted); }
+        .drop-zone .drop-hint { font-size: 12px; color: #A0B0C0; }
+        .drop-zone input[type="file"] { display: none; }
+        .drop-zone.has-image { padding: 12px; }
+        .drop-zone .preview-img { max-width: 100%; max-height: 300px; border-radius: 6px; object-fit: contain; }
+        .params-row { display: flex; gap: 16px; align-items: flex-end; flex-wrap: wrap; margin: 20px 0; }
+        .params-row .form-group { margin-bottom: 0; flex: 1; min-width: 180px; }
+        .vision-canvas-wrap { position: relative; display: inline-block; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: #000; }
+        .vision-canvas-wrap canvas { display: block; max-width: 100%; }
+        .vision-results { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 20px; }
+        .inference-time { margin-top: 12px; font-family: 'JetBrains Mono', monospace; font-size: 12.5px; color: var(--muted); }
+
+        /* ===== Chat ===== */
+        .chat-container { display: flex; flex-direction: column; height: calc(100vh - 160px); }
+        .chat-topbar {
+            display: flex; align-items: center; gap: 20px; padding: 14px 20px;
+            background: var(--bg-primary); border: 1px solid var(--border);
+            border-radius: var(--radius) var(--radius) 0 0; flex-shrink: 0;
+        }
+        .chat-topbar .model-badge { font-family: 'JetBrains Mono', monospace; font-size: 12.5px; background: var(--heading); color: #fff; padding: 4px 12px; border-radius: 4px; }
+        .chat-topbar .temp-group { display: flex; align-items: center; gap: 10px; flex: 1; }
+        .chat-topbar .temp-label { font-size: 12px; color: var(--muted); font-weight: 500; white-space: nowrap; }
+        .chat-messages { flex: 1; overflow-y: auto; padding: 20px; background: #F7F9FB; border-left: 1px solid var(--border); border-right: 1px solid var(--border); }
+        .msg { display: flex; margin-bottom: 16px; animation: fadeUp 0.3s ease forwards; }
+        .msg-user { justify-content: flex-end; }
+        .msg-bubble { max-width: 65%; padding: 12px 16px; border-radius: 14px; font-size: 13.5px; line-height: 1.65; word-break: break-word; }
+        .msg-user .msg-bubble { background: var(--bg-sidebar); color: var(--body); border-bottom-right-radius: 4px; }
+        .msg-assistant .msg-bubble { background: #fff; color: var(--body); border: 1px solid var(--border); border-bottom-left-radius: 4px; }
+        .msg-role { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.5px; }
+        .chat-input-area {
+            display: flex; gap: 12px; padding: 16px 20px; background: var(--bg-primary);
+            border: 1px solid var(--border); border-top: none;
+            border-radius: 0 0 var(--radius) var(--radius); align-items: flex-end; flex-shrink: 0;
+        }
+        .chat-input-area textarea {
+            flex: 1; padding: 10px 14px; border: 1.5px solid var(--border);
+            border-radius: var(--radius-sm); resize: none; min-height: 44px; max-height: 120px;
+            font-size: 13.5px; line-height: 1.5; transition: border-color var(--transition);
+        }
+        .chat-input-area textarea:focus { border-color: var(--heading); }
+        .chat-token-bar {
+            padding: 8px 20px; background: var(--bg-primary); border: 1px solid var(--border);
+            border-top: none; border-radius: 0 0 var(--radius) var(--radius); display: none;
+        }
+        .chat-token-bar.visible { display: flex; gap: 20px; align-items: center; }
+        .token-item { font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: var(--muted); }
+        .token-item span { font-weight: 600; color: var(--heading); }
+        .chat-actions { display: flex; gap: 8px; flex-shrink: 0; }
+
+        /* ===== TTS ===== */
+        .char-count { text-align: right; font-size: 12px; color: var(--muted); margin-top: 4px; font-family: 'JetBrains Mono', monospace; }
+        .char-count.over { color: var(--error); }
+        .audio-section { background: var(--bg-primary); border: 1px solid var(--border); border-radius: var(--radius); padding: 24px; display: none; }
+        .audio-section.visible { display: block; animation: fadeUp 0.3s ease; }
+        .audio-section audio { width: 100%; margin: 12px 0; }
+        .audio-meta { display: flex; gap: 20px; align-items: center; font-size: 13px; color: var(--muted); }
+
+        /* ===== Logs ===== */
+        .filter-bar {
+            display: flex; gap: 16px; align-items: center; flex-wrap: wrap;
+            padding: 16px 20px; background: var(--bg-primary);
+            border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 16px;
+        }
+        .filter-group { display: flex; align-items: center; gap: 8px; }
+        .filter-label { font-size: 12px; font-weight: 600; color: var(--heading); white-space: nowrap; }
+        .checkbox-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; cursor: pointer; user-select: none; }
+        .checkbox-label input { accent-color: var(--heading); }
+        .toggle-switch { position: relative; display: inline-block; width: 40px; height: 22px; }
+        .toggle-switch input { opacity: 0; width: 0; height: 0; }
+        .toggle-slider { position: absolute; inset: 0; background: var(--border); border-radius: 22px; cursor: pointer; transition: background var(--transition); }
+        .toggle-slider::before { content: ''; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; background: #fff; border-radius: 50%; transition: transform var(--transition); box-shadow: 0 1px 3px rgba(0,0,0,0.15); }
+        .toggle-switch input:checked + .toggle-slider { background: var(--success); }
+        .toggle-switch input:checked + .toggle-slider::before { transform: translateX(18px); }
+        .log-table-wrap { max-height: calc(100vh - 380px); overflow-y: auto; }
+        .sortable { cursor: pointer; }
+        .sortable:hover { color: var(--heading); text-decoration: underline; }
+        .pagination { display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 16px; }
+        .page-btn {
+            width: 34px; height: 34px; display: flex; align-items: center; justify-content: center;
+            border: 1px solid var(--border); border-radius: 6px; font-size: 12.5px; font-weight: 500;
+            background: #fff; color: var(--body); cursor: pointer; transition: all var(--transition);
+        }
+        .page-btn:hover { border-color: var(--heading); }
+        .page-btn.active { background: var(--heading); color: #fff; border-color: var(--heading); }
+        .page-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+        .log-stats { display: flex; gap: 20px; align-items: center; padding: 16px 20px; background: var(--bg-primary); border: 1px solid var(--border); border-radius: var(--radius); margin-top: 16px; }
+        .stat-bar-wrap { flex: 1; }
+        .stat-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: #F0F3F6; }
+        .stat-segment { transition: width 0.5s ease; }
+        .stat-labels { display: flex; gap: 16px; margin-top: 8px; flex-wrap: wrap; }
+        .stat-label { display: flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted); font-family: 'JetBrains Mono', monospace; }
+        .stat-label .stat-dot { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+        .stat-total { font-size: 13px; font-weight: 600; color: var(--heading); white-space: nowrap; }
+        .coming-soon { font-size: 11.5px; color: #B0BEC5; font-style: italic; }
+
+        .mb-8  { margin-bottom: 8px; }
+        .mt-8  { margin-top: 8px; }
+        .mt-16 { margin-top: 16px; }
+        .empty-state { text-align: center; padding: 60px 20px; color: var(--muted); font-size: 14px; }
+        .empty-state .empty-icon { font-size: 48px; margin-bottom: 12px; opacity: 0.3; }
+    </style>
+</head>
+<body>
+<div id="app">
+    <!-- ========== SIDEBAR ========== -->
+    <aside id="sidebar">
+        <div class="sidebar-header">
+            <span class="logo">AI-CLI Console</span>
+            <span class="version">v1.0.0</span>
+        </div>
+        <nav class="sidebar-nav" id="sidebar-nav">
+            <!-- onclick 直接写在每个元素上，最可靠 -->
+            <div class="nav-item active" id="nav-status" onclick="navigateTo('status')">
+                <span class="nav-icon">📊</span><span>状态概览</span>
+            </div>
+            <div class="nav-item" id="nav-vision" onclick="navigateTo('vision')">
+                <span class="nav-icon">👁️</span><span>视觉检测</span>
+            </div>
+            <div class="nav-item" id="nav-chat" onclick="navigateTo('chat')">
+                <span class="nav-icon">💬</span><span>对话</span>
+            </div>
+            <div class="nav-item" id="nav-tts" onclick="navigateTo('tts')">
+                <span class="nav-icon">🔊</span><span>语音合成</span>
+            </div>
+            <div class="nav-item" id="nav-logs" onclick="navigateTo('logs')">
+                <span class="nav-icon">📋</span><span>实时日志</span>
+            </div>
+        </nav>
+        <div class="sidebar-footer">
+            Backend: <span style="color:var(--success)">● Connected</span>
+        </div>
+    </aside>
+
+    <!-- ========== CONTENT ========== -->
+    <main id="content">
+
+        <!-- — Status Overview — -->
+        <section id="page-status" class="page active">
+            <div class="page-header"><h2>状态概览</h2><p class="subtitle">系统运行状态与模块信息</p></div>
+            <div class="status-cards">
+                <div class="card status-card">
+                    <div class="card-accent" style="background:var(--success)"></div>
+                    <div class="card-label">运行状态</div>
+                    <div id="status-indicator" class="status-indicator"><span class="status-dot ok"></span> 服务运行中</div>
+                    <div id="status-pid" class="card-detail">PID: —</div>
+                    <div id="status-uptime" class="card-detail">运行时长: —</div>
+                </div>
+                <div class="card status-card">
+                    <div class="card-accent" style="background:var(--heading)"></div>
+                    <div class="card-label">可用模块</div>
+                    <div id="status-modules" class="module-tags">
+                        <span class="tag"><span class="dot"></span>vision</span>
+                        <span class="tag"><span class="dot"></span>chat</span>
+                        <span class="tag"><span class="dot"></span>tts</span>
+                    </div>
+                </div>
+                <div class="card status-card">
+                    <div class="card-accent" style="background:var(--info)"></div>
+                    <div class="card-label">API 版本</div>
+                    <div id="status-version" class="card-value">1.0.0</div>
+                    <div id="status-started" class="card-detail">启动时间: —</div>
+                </div>
+            </div>
+            <div class="quick-actions">
+                <button class="btn btn-primary btn-lg" id="btn-refresh-status"><span class="btn-label">🔄 刷新状态</span></button>
+                <button class="btn btn-outline btn-lg" id="btn-goto-logs">📋 查看日志</button>
+            </div>
+        </section>
+
+        <!-- — Vision — -->
+        <section id="page-vision" class="page">
+            <div class="page-header"><h2>视觉检测</h2><p class="subtitle">上传图片进行目标检测</p></div>
+            <div class="drop-zone" id="drop-zone">
+                <div class="drop-icon">📁</div>
+                <div class="drop-text">拖拽图片到此处，或点击选择文件</div>
+                <div class="drop-hint">支持 JPG / PNG / BMP</div>
+                <input type="file" id="file-input" accept="image/*">
+            </div>
+            <div class="params-row">
+                <div class="form-group">
+                    <label class="form-label">置信度阈值</label>
+                    <div class="slider-row">
+                        <input type="range" id="confidence-slider" min="0.1" max="0.9" step="0.05" value="0.5">
+                        <span class="slider-value" id="confidence-value">0.50</span>
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">模型选择</label>
+                    <select id="model-select" class="form-select"><option value="yolov8n">YOLOv8n</option></select>
+                </div>
+                <div class="form-group" style="flex:0;min-width:auto;">
+                    <label class="form-label">&nbsp;</label>
+                    <button class="btn btn-primary" id="btn-detect" disabled><span class="btn-label">🔍 开始检测</span></button>
+                </div>
+            </div>
+            <div id="vision-result" style="display:none;">
+                <div class="vision-results">
+                    <div>
+                        <div class="form-label mb-8">检测结果</div>
+                        <div class="vision-canvas-wrap"><canvas id="vision-canvas"></canvas></div>
+                        <div class="inference-time" id="inference-time"></div>
+                    </div>
+                    <div>
+                        <div class="form-label mb-8">检测详情</div>
+                        <div class="table-wrap">
+                            <table><thead><tr><th>#</th><th>类别</th><th>置信度</th><th>边界框</th></tr></thead>
+                            <tbody id="detection-table"></tbody></table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- — Chat — -->
+        <section id="page-chat" class="page">
+            <div class="page-header"><h2>对话</h2><p class="subtitle">与 AI 模型交互对话</p></div>
+            <div class="chat-container">
+                <div class="chat-topbar">
+                    <span class="model-badge" id="chat-model">gpt-4o</span>
+                    <div class="temp-group">
+                        <span class="temp-label">温度</span>
+                        <input type="range" id="temp-slider" min="0" max="1" step="0.1" value="0.7" style="flex:1;max-width:200px;height:5px;-webkit-appearance:none;appearance:none;background:var(--border);border-radius:3px;">
+                        <span class="slider-value" id="temp-value">0.7</span>
+                    </div>
+                    <div class="chat-actions">
+                        <button class="btn btn-outline" id="btn-chat-clear" style="padding:8px 14px;font-size:12px;">🗑️ 清空</button>
+                    </div>
+                </div>
+                <div class="chat-messages" id="chat-messages">
+                    <div class="empty-state"><div class="empty-icon">💬</div><div>发送消息开始对话</div></div>
+                </div>
+                <div class="chat-input-area">
+                    <textarea id="chat-input" placeholder="输入消息... (Ctrl+Enter 发送)" rows="2"></textarea>
+                    <button class="btn btn-primary" id="btn-send"><span class="btn-label">发送</span></button>
+                </div>
+                <div class="chat-token-bar" id="token-bar">
+                    <div class="token-item">Prompt: <span id="tk-prompt">0</span></div>
+                    <div class="token-item">Completion: <span id="tk-completion">0</span></div>
+                    <div class="token-item">Total: <span id="tk-total">0</span></div>
+                </div>
+            </div>
+        </section>
+
+        <!-- — TTS — -->
+        <section id="page-tts" class="page">
+            <div class="page-header"><h2>语音合成</h2><p class="subtitle">文本转语音合成与播放</p></div>
+            <div class="card">
+                <div class="form-group">
+                    <label class="form-label">合成文本</label>
+                    <textarea id="tts-text" class="form-textarea" placeholder="请输入要合成的文字（最多 500 字符）" rows="5" maxlength="500"></textarea>
+                    <div class="char-count" id="char-count">0 / 500</div>
+                </div>
+                <div class="params-row" style="margin-top:12px;">
+                    <div class="form-group">
+                        <label class="form-label">语音选择</label>
+                        <select id="tts-voice" class="form-select">
+                            <option value="zh-CN-XiaoxiaoNeural">zh-CN-XiaoxiaoNeural（晓晓）</option>
+                            <option value="zh-CN-YunxiNeural">zh-CN-YunxiNeural（云希）</option>
+                            <option value="zh-CN-YunjianNeural">zh-CN-YunjianNeural（云健）</option>
+                            <option value="en-US-JennyNeural">en-US-JennyNeural</option>
+                            <option value="en-US-GuyNeural">en-US-GuyNeural</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">语速</label>
+                        <div class="slider-row">
+                            <input type="range" id="tts-rate" min="0.5" max="2.0" step="0.1" value="1.0">
+                            <span class="slider-value" id="tts-rate-value">1.0</span>
+                        </div>
+                    </div>
+                    <div class="form-group" style="min-width:120px;">
+                        <label class="form-label">输出格式</label>
+                        <select id="tts-format" class="form-select"><option value="mp3">MP3</option><option value="wav">WAV</option></select>
+                    </div>
+                </div>
+                <div class="mt-16">
+                    <button class="btn btn-primary btn-lg" id="btn-tts"><span class="btn-label">🔊 合成并播放</span></button>
+                </div>
+            </div>
+            <div class="audio-section" id="audio-section" style="margin-top:20px;">
+                <div class="form-label">合成结果</div>
+                <audio id="tts-audio" controls style="width:100%;margin-top:8px;"></audio>
+                <div class="audio-meta mt-8">
+                    <span>合成时长: <strong id="tts-duration">—</strong> 秒</span>
+                    <a class="btn btn-outline" id="btn-download" href="#" download style="padding:6px 16px;font-size:12px;">⬇ 下载音频</a>
+                </div>
+            </div>
+        </section>
+
+        <!-- — Logs — -->
+        <section id="page-logs" class="page">
+            <div class="page-header"><h2>实时日志</h2><p class="subtitle">系统运行日志监控</p></div>
+            <div class="filter-bar">
+                <div class="filter-group">
+                    <span class="filter-label">级别:</span>
+                    <label class="checkbox-label"><input type="checkbox" class="log-level-cb" value="DEBUG" checked> DEBUG</label>
+                    <label class="checkbox-label"><input type="checkbox" class="log-level-cb" value="INFO" checked> INFO</label>
+                    <label class="checkbox-label"><input type="checkbox" class="log-level-cb" value="WARN" checked> WARN</label>
+                    <label class="checkbox-label"><input type="checkbox" class="log-level-cb" value="ERROR" checked> ERROR</label>
+                </div>
+                <div class="filter-group">
+                    <span class="filter-label">时间:</span>
+                    <input type="datetime-local" id="log-from" class="form-input" style="width:180px;padding:6px 10px;font-size:12px;">
+                    <span style="color:var(--muted)">~</span>
+                    <input type="datetime-local" id="log-to" class="form-input" style="width:180px;padding:6px 10px;font-size:12px;">
+                </div>
+                <div class="filter-group"><span class="coming-soon">🔍 关键词搜索（即将支持）</span></div>
+                <div style="flex:1"></div>
+                <div class="filter-group">
+                    <span class="filter-label">自动刷新</span>
+                    <label class="toggle-switch"><input type="checkbox" id="log-auto-refresh" checked><span class="toggle-slider"></span></label>
+                </div>
+                <button class="btn btn-primary" id="btn-log-refresh" style="padding:8px 16px;font-size:12.5px;"><span class="btn-label">🔄 刷新</span></button>
+            </div>
+            <div class="card" style="padding:0;overflow:hidden;">
+                <div class="table-wrap log-table-wrap" id="log-table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th class="sortable" id="th-timestamp">时间戳 <span id="sort-icon">▼</span></th>
+                                <th>级别</th><th>来源</th><th>消息</th>
+                            </tr>
+                        </thead>
+                        <tbody id="log-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="pagination" id="log-pagination"></div>
+            <div class="log-stats">
+                <div class="stat-total">共 <span id="log-total">0</span> 条日志</div>
+                <div class="stat-bar-wrap">
+                    <div class="stat-bar" id="stat-bar"></div>
+                    <div class="stat-labels" id="stat-labels"></div>
+                </div>
+            </div>
+        </section>
+    </main>
+</div>
+
+<div id="toast-container"></div>
+
+<script>
+/* ==================================================================
+   GLOBAL NAVIGATION  —  全局函数 + 内联 onclick，最可靠的方式
+   ================================================================== */
+var currentNav = 'status';
+
+function navigateTo(pageName) {
+    // 消除重复点击
+    if (pageName === currentNav) return;
+    currentNav = pageName;
+
+    // 更新 hash（但不触发 hashchange 的重复执行）
+    if (window.location.hash !== '#' + pageName) {
+        window._skipHashChange = true;
+        window.location.hash = pageName;
+    }
+
+    // 切换页面可见性
+    var pages = document.querySelectorAll('.page');
+    for (var i = 0; i < pages.length; i++) {
+        pages[i].classList.remove('active');
+    }
+    var target = document.getElementById('page-' + pageName);
+    if (target) {
+        target.classList.add('active');
+    } else {
+        console.error('[navigateTo] 找不到元素 #page-' + pageName);
+    }
+
+    // 高亮侧边栏
+    var navs = document.querySelectorAll('.nav-item');
+    for (var j = 0; j < navs.length; j++) {
+        var n = navs[j];
+        if (n.id === 'nav-' + pageName) {
+            n.classList.add('active');
+        } else {
+            n.classList.remove('active');
+        }
+    }
+
+    // 页面进入钩子
+    if (pageName === 'status') { loadStatus(); startStatusPolling(); }
+    else { stopStatusPolling(); }
+    if (pageName === 'logs')   { loadLogs(); startLogPolling(); }
+    else { stopLogPolling(); }
+}
+
+// Hash 变化监听
+window.addEventListener('hashchange', function () {
+    if (window._skipHashChange) { window._skipHashChange = false; return; }
+    var h = (window.location.hash || '').replace('#', '');
+    var valid = ['status','vision','chat','tts','logs'];
+    if (valid.indexOf(h) !== -1 && h !== currentNav) {
+        navigateTo(h);
+    }
+});
+
+/* ==================================================================
+   UTILITIES
+   ================================================================== */
+function fmt(iso) {
+    var d = new Date(iso);
+    function p(n) { return n < 10 ? '0' + n : '' + n; }
+    function p3(n) { return n < 10 ? '00' + n : n < 100 ? '0' + n : '' + n; }
+    return d.getFullYear() + '-' + p(d.getMonth()+1) + '-' + p(d.getDate()) + ' ' +
+           p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + '.' + p3(d.getMilliseconds());
+}
+
+function formatUptime(sec) {
+    if (sec < 60) return sec + ' 秒';
+    if (sec < 3600) return Math.floor(sec/60) + ' 分 ' + (sec%60) + ' 秒';
+    return Math.floor(sec/3600) + ' 时 ' + Math.floor((sec%3600)/60) + ' 分 ' + (sec%60) + ' 秒';
+}
+
+function showToast(message, type) {
+    var c = document.getElementById('toast-container');
+    var el = document.createElement('div');
+    el.className = 'toast' + (type === 'error' ? ' toast-error' : '');
+    el.textContent = message;
+    c.appendChild(el);
+    setTimeout(function() { el.classList.add('toast-out'); }, 4500);
+    setTimeout(function() { el.remove(); }, 4800);
+}
+
+function setLoading(btn, loading) {
+    if (!btn) return;
+    if (loading) {
+        btn.disabled = true;
+        var lbl = btn.querySelector('.btn-label');
+        if (lbl) lbl.style.display = 'none';
+        var sp = btn.querySelector('.spinner');
+        if (!sp) { sp = document.createElement('span'); sp.className = 'spinner'; btn.prepend(sp); }
+        sp.style.display = '';
+    } else {
+        btn.disabled = false;
+        var lbl2 = btn.querySelector('.btn-label');
+        if (lbl2) lbl2.style.display = '';
+        var sp2 = btn.querySelector('.spinner');
+        if (sp2) sp2.style.display = 'none';
+    }
+}
+
+/* ==================================================================
+   BACKEND API  —  通过 fetch 调用后端 RESTful 接口
+   ==================================================================
+   后端路由：
+     GET  /api/status           → 后端状态与可用模块
+     POST /api/vision           → 本地图像目标检测（Phase 1 模拟）
+     POST /api/chat             → 云端 LLM 对话（Phase 1 模拟）
+     POST /api/tts              → 云端文本转语音（Phase 1 模拟）
+     GET  /api/logs?level=A,B   → 后端日志查询
+   方法签名与原 MOCK API 完全一致，确保其他 JS 代码无需修改。
+   ================================================================== */
+var API = {
+    // 统一超时控制（毫秒）
+    _timeoutMs: 8000,
+
+    // fetch 包装：超时 + JSON 解析 + 错误抛出
+    _fetch: function(url, options) {
+        var controller = new AbortController();
+        var timer = setTimeout(function() { controller.abort(); }, this._timeoutMs);
+        var opts = options || {};
+        opts.signal = controller.signal;
+        var self = this;
+        return fetch(url, opts).then(function(resp) {
+            clearTimeout(timer);
+            // 优先尝试解析 JSON；非 JSON 响应（如静态文件）退回文本
+            var ct = resp.headers.get('Content-Type') || '';
+            if (ct.indexOf('application/json') !== -1) {
+                return resp.json().then(function(data) {
+                    if (!resp.ok) {
+                        var msg = data.message || data.error || ('HTTP ' + resp.status);
+                        throw new Error(msg);
+                    }
+                    return data;
+                });
+            }
+            return resp.text().then(function(text) {
+                if (!resp.ok) throw new Error('HTTP ' + resp.status + ': ' + text);
+                return text;
+            });
+        }).catch(function(err) {
+            clearTimeout(timer);
+            if (err.name === 'AbortError') {
+                throw new Error('请求超时（' + self._timeoutMs + 'ms）');
+            }
+            throw err;
+        });
+    },
+
+    // GET /api/status
+    getStatus: function() {
+        return this._fetch('/api/status');
+    },
+
+    // POST /api/vision — body: {image, confidence}
+    // 注意：Phase 1 后端忽略 image 字段，仅根据 confidence 生成模拟检测
+    postVision: function(confidence) {
+        var image = visionImage || '';
+        // 剥离 data:URL 前缀（如 "data:image/png;base64,..."），仅传纯 base64
+        var commaIdx = image.indexOf(',');
+        if (commaIdx !== -1) image = image.substring(commaIdx + 1);
+        return this._fetch('/api/vision', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({image: image, confidence: confidence})
+        });
+    },
+
+    // POST /api/chat — body: {messages:[{role,content}]}
+    postChat: function(msgs) {
+        return this._fetch('/api/chat', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({messages: msgs})
+        });
+    },
+
+    // POST /api/tts — body: {text, voice, speed, format}
+    // 文本从 #tts-text 取，其他参数当前后端忽略
+    postTTS: function() {
+        var text = '';
+        var el = document.getElementById('tts-text');
+        if (el) text = el.value.trim();
+        var voice = '';
+        var vEl = document.getElementById('tts-voice');
+        if (vEl) voice = vEl.value;
+        var speed = 1.0;
+        var sEl = document.getElementById('tts-rate');
+        if (sEl) speed = +sEl.value;
+        return this._fetch('/api/tts', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({text: text, voice: voice, speed: speed, format: 'mp3'})
+        });
+    },
+
+    // GET /api/logs?level=DEBUG,INFO — levels 为空时返回全部
+    getLogs: function(levels) {
+        var qs = '';
+        if (levels && levels.length) qs = '?level=' + encodeURIComponent(levels.join(','));
+        return this._fetch('/api/logs' + qs);
+    }
+};
+// 兼容旧代码：原 MOCK API 调用 API.init()，此处保留为空函数
+API.init = function() {};
+
+/* ==================================================================
+   STATUS PAGE
+   ================================================================== */
+var statusTimer = null;
+
+function loadStatus() {
+    var btn = document.getElementById('btn-refresh-status');
+    setLoading(btn, true);
+    API.getStatus().then(function(d) {
+        var ind = document.getElementById('status-indicator');
+        ind.innerHTML = d.status === 'running'
+            ? '<span class="status-dot ok"></span> 服务运行中'
+            : '<span class="status-dot err"></span> 未启动';
+        document.getElementById('status-pid').textContent    = 'PID: ' + d.pid;
+        document.getElementById('status-uptime').textContent = '运行时长: ' + formatUptime(d.uptime);
+        document.getElementById('status-modules').innerHTML  = d.modules.map(function(m) {
+            return '<span class="tag' + (m.available?'':' unavailable') + '"><span class="dot"></span>' + m.name + '</span>';
+        }).join('');
+        document.getElementById('status-version').textContent = d.version;
+        document.getElementById('status-started').textContent = '启动时间: ' + fmt(d.started_at);
+    }).catch(function(e) { showToast('获取状态失败: ' + e.message, 'error'); })
+    .finally(function() { setLoading(btn, false); });
+}
+
+function startStatusPolling() { stopStatusPolling(); statusTimer = setInterval(loadStatus, 5000); }
+function stopStatusPolling()  { if (statusTimer) { clearInterval(statusTimer); statusTimer = null; } }
+
+/* ==================================================================
+   VISION PAGE
+   ================================================================== */
+var visionImage = null;
+
+(function initVision() {
+    var zone = document.getElementById('drop-zone');
+    var input = document.getElementById('file-input');
+
+    zone.addEventListener('click', function() { input.click(); });
+    zone.addEventListener('dragover', function(e) { e.preventDefault(); zone.classList.add('drag-over'); });
+    zone.addEventListener('dragleave', function() { zone.classList.remove('drag-over'); });
+    zone.addEventListener('drop', function(e) {
+        e.preventDefault(); zone.classList.remove('drag-over');
+        if (e.dataTransfer.files.length) handleVisionFile(e.dataTransfer.files[0]);
+    });
+    input.addEventListener('change', function() { if (input.files.length) handleVisionFile(input.files[0]); });
+
+    document.getElementById('confidence-slider').addEventListener('input', function() {
+        document.getElementById('confidence-value').textContent = (+this.value).toFixed(2);
+    });
+
+    document.getElementById('btn-detect').addEventListener('click', runDetection);
+})();
+
+function handleVisionFile(file) {
+    if (!file.type.startsWith('image/')) { showToast('请选择图片文件', 'error'); return; }
+    var reader = new FileReader();
+    reader.onload = function(e) {
+        visionImage = e.target.result;
+        var zone = document.getElementById('drop-zone');
+        zone.classList.add('has-image');
+        zone.innerHTML = '<img class="preview-img" src="' + e.target.result + '" alt="preview">';
+        document.getElementById('btn-detect').disabled = false;
+        document.getElementById('vision-result').style.display = 'none';
+    };
+    reader.readAsDataURL(file);
+}
+
+function runDetection() {
+    if (!visionImage) return;
+    var btn = document.getElementById('btn-detect');
+    setLoading(btn, true);
+    var confidence = +document.getElementById('confidence-slider').value;
+
+    API.postVision(confidence).then(function(result) {
+        // Draw canvas
+        var canvas = document.getElementById('vision-canvas');
+        var ctx = canvas.getContext('2d');
+        var img = new Image();
+        img.onload = function() {
+            var scale = Math.min(600 / img.width, 1);
+            canvas.width = img.width * scale; canvas.height = img.height * scale;
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            var colors = ['#FF6B6B','#4ECDC4','#45B7D1','#96CEB4','#FFEAA7','#DDA0DD'];
+            result.detections.forEach(function(d, i) {
+                var x1=d.bbox[0]*scale, y1=d.bbox[1]*scale, x2=d.bbox[2]*scale, y2=d.bbox[3]*scale;
+                var c = colors[i % colors.length];
+                ctx.strokeStyle = c; ctx.lineWidth = 2.5;
+                ctx.strokeRect(x1,y1,x2-x1,y2-y1);
+                var label = d.class + ' ' + (d.confidence*100).toFixed(0) + '%';
+                ctx.font = '600 12px Lexend, sans-serif';
+                var tw = ctx.measureText(label).width;
+                ctx.fillStyle = c; ctx.fillRect(x1,y1-20,tw+10,20);
+                ctx.fillStyle = '#fff'; ctx.fillText(label,x1+5,y1-6);
+            });
+        };
+        img.src = visionImage;
+
+        // Table
+        document.getElementById('detection-table').innerHTML = result.detections.map(function(d) {
+            return '<tr><td>'+d.id+'</td><td>'+d.class+'</td><td>'+(d.confidence*100).toFixed(1)+'%</td><td>('+d.bbox.join(', ')+')</td></tr>';
+        }).join('');
+        document.getElementById('inference-time').textContent = '推理耗时: ' + result.inference_time + ' ms';
+        document.getElementById('vision-result').style.display = '';
+    }).catch(function(e) { showToast('检测失败: ' + e.message, 'error'); })
+    .finally(function() { setLoading(btn, false); });
+}
+
+/* ==================================================================
+   CHAT PAGE
+   ================================================================== */
+var chatMsgs = [];
+var chatBusy = false;
+
+(function initChat() {
+    var ta = document.getElementById('chat-input');
+    ta.addEventListener('keydown', function(e) { if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); sendChat(); } });
+    ta.addEventListener('input', function() { this.style.height = 'auto'; this.style.height = Math.min(this.scrollHeight, 120) + 'px'; });
+    document.getElementById('temp-slider').addEventListener('input', function() { document.getElementById('temp-value').textContent = (+this.value).toFixed(1); });
+    document.getElementById('btn-send').addEventListener('click', sendChat);
+    document.getElementById('btn-chat-clear').addEventListener('click', function() { chatMsgs = []; renderChat(); document.getElementById('token-bar').classList.remove('visible'); });
+})();
+
+function sendChat() {
+    var ta = document.getElementById('chat-input');
+    var text = ta.value.trim();
+    if (!text || chatBusy) return;
+    chatMsgs.push({role:'user', content:text});
+    renderChat();
+    ta.value = ''; ta.style.height = 'auto';
+    chatBusy = true;
+    setLoading(document.getElementById('btn-send'), true);
+
+    API.postChat(chatMsgs).then(function(result) {
+        chatMsgs.push({role:'assistant', content:result.response});
+        renderChat();
+        document.getElementById('tk-prompt').textContent     = result.usage.prompt_tokens;
+        document.getElementById('tk-completion').textContent  = result.usage.completion_tokens;
+        document.getElementById('tk-total').textContent       = result.usage.total_tokens;
+        document.getElementById('token-bar').classList.add('visible');
+    }).catch(function(e) { showToast('发送失败: ' + e.message, 'error'); })
+    .finally(function() { chatBusy = false; setLoading(document.getElementById('btn-send'), false); });
+}
+
+function renderChat() {
+    var c = document.getElementById('chat-messages');
+    if (!chatMsgs.length) { c.innerHTML = '<div class="empty-state"><div class="empty-icon">💬</div><div>发送消息开始对话</div></div>'; return; }
+    c.innerHTML = chatMsgs.map(function(m) {
+        var esc = document.createElement('div'); esc.textContent = m.content; var safe = esc.innerHTML;
+        return '<div class="msg msg-'+m.role+'"><div><div class="msg-role">'+(m.role==='user'?'You':'Assistant')+'</div><div class="msg-bubble">'+safe+'</div></div></div>';
+    }).join('');
+    c.scrollTop = c.scrollHeight;
+}
+
+/* ==================================================================
+   TTS PAGE
+   ================================================================== */
+(function initTTS() {
+    document.getElementById('tts-text').addEventListener('input', function() {
+        var n = this.value.length, el = document.getElementById('char-count');
+        el.textContent = n + ' / 500';
+        el.classList.toggle('over', n >= 480);
+    });
+    document.getElementById('tts-rate').addEventListener('input', function() {
+        document.getElementById('tts-rate-value').textContent = (+this.value).toFixed(1);
+    });
+    document.getElementById('btn-tts').addEventListener('click', runTTS);
+})();
+
+function runTTS() {
+    var text = document.getElementById('tts-text').value.trim();
+    if (!text) { showToast('请输入合成文本', 'error'); return; }
+    var btn = document.getElementById('btn-tts');
+    setLoading(btn, true);
+    API.postTTS().then(function(result) {
+        document.getElementById('audio-section').classList.add('visible');
+        document.getElementById('tts-duration').textContent = result.duration;
+        showToast('合成完成（演示模式，无实际音频文件）', 'info');
+        document.getElementById('btn-download').href = result.audio_url;
+    }).catch(function(e) { showToast('合成失败: ' + e.message, 'error'); })
+    .finally(function() { setLoading(btn, false); });
+}
+
+/* ==================================================================
+   LOGS PAGE
+   ================================================================== */
+var logTimer = null;
+var logAllData = [];
+var logFiltered = [];
+var logPage = 1;
+var logPerPage = 50;
+var logSortDesc = true;
+
+(function initLogs() {
+    document.getElementById('log-auto-refresh').addEventListener('change', function() {
+        if (this.checked) startLogPolling(); else stopLogPolling();
+    });
+    document.getElementById('btn-log-refresh').addEventListener('click', function() { loadLogs(); });
+    document.getElementById('th-timestamp').addEventListener('click', function() { logSortDesc = !logSortDesc; document.getElementById('sort-icon').textContent = logSortDesc ? '▼' : '▲'; applyLogFilter(); renderLogs(); });
+    var cbs = document.querySelectorAll('.log-level-cb');
+    for (var i = 0; i < cbs.length; i++) {
+        cbs[i].addEventListener('change', function() { applyLogFilter(); renderLogs(); });
+    }
+})();
+
+function loadLogs() {
+    var btn = document.getElementById('btn-log-refresh');
+    setLoading(btn, true);
+    var levels = [];
+    var cbs = document.querySelectorAll('.log-level-cb:checked');
+    for (var i = 0; i < cbs.length; i++) levels.push(cbs[i].value);
+
+    API.getLogs(levels).then(function(data) {
+        logAllData = data.logs;
+        applyLogFilter();
+        renderLogs();
+    }).catch(function(e) { showToast('获取日志失败: ' + e.message, 'error'); })
+    .finally(function() { setLoading(btn, false); });
+}
+
+function applyLogFilter() {
+    var levels = [];
+    var cbs = document.querySelectorAll('.log-level-cb:checked');
+    for (var i = 0; i < cbs.length; i++) levels.push(cbs[i].value);
+    var f = logAllData.filter(function(l) { return levels.indexOf(l.level) !== -1; });
+    f.sort(function(a, b) { return logSortDesc ? b.ts - a.ts : a.ts - b.ts; });
+    logFiltered = f;
+    logPage = 1;
+}
+
+function renderLogs() {
+    var start = (logPage - 1) * logPerPage;
+    var slice = logFiltered.slice(start, start + logPerPage);
+    var tbody = document.getElementById('log-tbody');
+    tbody.innerHTML = slice.map(function(l) {
+        return '<tr><td>'+l.timestamp+'</td><td><span class="level-badge level-'+l.level+'">'+l.level+'</span></td><td>'+l.source+'</td><td>'+l.message+'</td></tr>';
+    }).join('');
+
+    // Pagination
+    var pages = Math.max(1, Math.ceil(logFiltered.length / logPerPage));
+    var pgHtml = '<button class="page-btn" '+(logPage<=1?'disabled':'')+' onclick="goLogPage('+(logPage-1)+')">‹</button>';
+    for (var i = 1; i <= Math.min(pages, 10); i++) {
+        pgHtml += '<button class="page-btn'+(i===logPage?' active':'')+'" onclick="goLogPage('+i+')">'+i+'</button>';
+    }
+    pgHtml += '<button class="page-btn" '+(logPage>=pages?'disabled':'')+' onclick="goLogPage('+(logPage+1)+')">›</button>';
+    document.getElementById('log-pagination').innerHTML = pgHtml;
+
+    // Stats
+    document.getElementById('log-total').textContent = logFiltered.length;
+    var cnt = {DEBUG:0,INFO:0,WARN:0,ERROR:0};
+    logFiltered.forEach(function(l) { if (cnt[l.level]!==undefined) cnt[l.level]++; });
+    var col = {DEBUG:'#BDBDBD',INFO:'#42A5F5',WARN:'#FFA726',ERROR:'#EF5350'};
+    var total = logFiltered.length;
+    document.getElementById('stat-bar').innerHTML = total ? Object.keys(cnt).map(function(k) {
+        return '<div class="stat-segment" style="width:'+(cnt[k]/total*100).toFixed(1)+'%;background:'+col[k]+'"></div>';
+    }).join('') : '';
+    document.getElementById('stat-labels').innerHTML = Object.keys(cnt).map(function(k) {
+        return '<span class="stat-label"><span class="stat-dot" style="background:'+col[k]+'"></span>'+k+': '+cnt[k]+'</span>';
+    }).join('');
+}
+
+function goLogPage(p) {
+    var pages = Math.max(1, Math.ceil(logFiltered.length / logPerPage));
+    if (p < 1 || p > pages) return;
+    logPage = p;
+    renderLogs();
+    document.getElementById('log-table-wrap').scrollTop = 0;
+}
+
+function startLogPolling() { stopLogPolling(); logTimer = setInterval(loadLogs, 3000); }
+function stopLogPolling()  { if (logTimer) { clearInterval(logTimer); logTimer = null; } }
+
+/* ==================================================================
+   BOOT
+   ================================================================== */
+document.addEventListener('DOMContentLoaded', function() {
+    // Status refresh & goto-logs 按钮
+    document.getElementById('btn-refresh-status').addEventListener('click', loadStatus);
+    document.getElementById('btn-goto-logs').addEventListener('click', function() { navigateTo('logs'); });
+
+    // 初始路由
+    var h = (window.location.hash || '').replace('#', '');
+    var valid = ['status','vision','chat','tts','logs'];
+    if (valid.indexOf(h) !== -1) {
+        navigateTo(h);
+    } else {
+        loadStatus();
+        startStatusPolling();
+    }
+});
+</script>
+</body>
+</html>

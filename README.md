@@ -189,7 +189,7 @@ cmake --preset x64-debug-manifest
 | 示例 | 说明 | 路径 |
 |------|------|------|
 | [docker-helper](examples/docker-helper/README.md) | Docker 容器管理平台：前后端分离架构，HTTP 服务托管 Web 管理界面。Docker IPC 方向——为所有需维护 Docker 环境的开发者提供开箱即用的容器管理方案 | `examples/docker-helper/` |
-| [ai_cli](examples/ai_cli/README.md) | **已搁置** — AI 统一命令行工具：聊天、训练、推理、模型管理 | `examples/ai_cli/` |
+| [ai_cli](examples/ai_cli/README.md) | **重新开题** — AI 统一命令行工具（准备重启） | `examples/ai_cli/` |
 | [my-cloud](examples/my-cloud/README.md) | **已搁置** — 私有云系统客户端/服务器示例 | `examples/my-cloud/` |
 
 ## 模块列表
@@ -364,7 +364,7 @@ My_lib/
 │   ├── window_ui_dev_log.md
 │   └── 项目开发统合文档.md
 ├── examples/                       # 示例程序
-│   ├── ai_cli/                     # AI 命令行示例（已搁置）
+│   ├── ai_cli/                     # AI 命令行示例（重新开题）
 │   │   ├── commands/
 │   │   ├── bench_mode.h
 │   │   ├── chat_mode.h
@@ -530,52 +530,10 @@ My_lib/
 
 ### ai-cli — AI 统一命令行工具
 
-> **状态：已搁置**
-> 搁置原因：对应功能（AI 网络训练/推理/GPU 加速/YOLOv8 兼容层/LLM 统一对话）尚未完善，示例代码与底层库 API 存在漂移，继续同步维护成本高于收益。
-> 重新评估条件：待 AI 网络模块核心 API 稳定、所有模式编译与运行时验证通过后再行恢复。
-
-**ai-cli** 是 AI 网络模块的官方示例程序，提供神经网络训练、推理、GPU加速、YOLOv8兼容层、LLM对话等功能的完整演示。
-
-**模式一览：**
-
-| 模式 | 说明 | 入口文件 |
-|------|------|----------|
-| `train` | 神经网络训练（XOR/螺旋/正弦/自定义） | `train_mode.h` |
-| `chat` | LLM 对话（OpenAI/Anthropic/Ollama/MiMo/LMStudio） | `chat_mode.h` |
-| `gpu` | GPU 加速测试（DX12/OpenGL） | `gpu_mode.h` |
-| `yolov8` | YOLOv8 检测（算子评估/层测试/NMS） | `yolov8_mode.h` |
-| `bench` | 性能基准（前向/反向传播吞吐量） | `bench_mode.h` |
-| `ui` | 交互式终端 UI（菜单 + 参数表单） | `ui_mode.h` |
-
-**命令子模块** (`commands/`)：
-
-| 文件 | 说明 |
-|------|------|
-| `train_cmd.h` | 训练命令实现 |
-| `infer_cmd.h` | 推理命令实现 |
-| `model_cmd.h` | 模型管理命令 |
-| `image_cmd.h` | 图像处理命令 |
-| `camera_cmd.h` | 相机采集命令 |
-| `test_cmd.h` | 测试命令 |
-
-**快速开始：**
-```bash
-cmake --build build --target ai_cli
-
-# 训练演示
-./build/examples/ai_cli.exe train --dataset xor --epochs 1000
-
-# GPU 加速测试
-./build/examples/ai_cli.exe gpu --backend opengl --test all
-
-# LLM 对话
-./build/examples/ai_cli.exe chat --backend ollama --model llama3 --stream
-
-# 交互式终端 UI（无参数启动）
-./build/examples/ai_cli.exe
-```
-
-**详细文档：** [ai-cli 示例程序文档](examples/ai_cli/README.md)
+> **状态：重新开题**
+>
+> 因外部开发交付压力，内部工具 docker-helper 开发进程延期，ai-cli 项目重新启动。
+> 现有代码已清空，保留目录结构，待新设计明确后重新实现。
 
 ### my-cloud — 私有云存储系统
 
@@ -612,7 +570,7 @@ cmake --build --preset x64-debug --target my-cloud my-cloud-server
 >
 > **背景：** 项目中所有参与开发的开发者都需要维护 Docker 环境，现有 Docker 管理程序因网络问题难以部署。因此使用本库编译示例程序，提供开箱即用的容器管理方案。
 
-**当前阶段：** 守护进程（server 模式）用于全面验证网络模块与 IPC 通信，可有效缓解因这两方缺陷受阻的 `ai_cli` 示例程序的技术债。当前后端逻辑尚未完全闭环——仅验证了网络通信的正常，IPC 通信尚未真正落地。待守护进程逻辑闭环后，开发重心将迁回主线的 AI、RHI、CV 方向。
+**当前阶段：** 因外部开发交付压力，开发进程延期。已完成后端 API（14 个端点）与 Web 管理界面的基础架构，侧边栏导航等前端交互问题有待后续排查修复。
 
 **未来规划：** 守护进程继续使用 Web 界面，供内网不同计算机远程访问；前端的桌面端考虑引入当前主线之一的 Window UI 框架做验证与示例，提供本地原生操作体验。Web 与 Window UI 互补共存。
 

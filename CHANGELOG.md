@@ -2,8 +2,34 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.7.7
-**更新日期**: 2026-07-18
+**最新版本**: 1.7.8
+**更新日期**: 2026-07-19
+
+---
+
+## [2026-07-19] - ai-cli 第 1 阶段完成
+
+### 新增示例
+- **examples/ai_cli/**：统一 AI 命令行工具，单二进制、前后端分离架构
+  - 前端模式（默认）：自动探测并拉起后端，输出访问地址
+  - 后端模式（`--server`）：HTTP 服务器 + Web 界面 + 模拟 AI API
+  - 依赖全部为本库模块（mylib_network / message / communication / file / parser / thread），零第三方依赖
+
+### 功能实现（Phase 1）
+- **状态监控**：`GET /api/status` 返回后端运行状态、PID、运行时长、可用模块
+- **目标检测（模拟）**：`POST /api/vision` 返回 person + car 两个固定目标
+- **LLM 对话（模拟）**：`POST /api/chat` 回显用户输入
+- **语音合成（模拟）**：`POST /api/tts` 生成占位 MP3 文件并返回下载链接
+- **日志查询**：`GET /api/logs` 线程安全环形缓冲区（最多 1000 条），支持级别过滤
+- **静态资源**：托管 `res/main.html`（Web 界面）与 `/audio/*` 音频文件
+
+### 文件
+- 新增：`examples/ai_cli/main.cpp`（后端路由 + 前端启动器）
+- 新增：`examples/ai_cli/CMakeLists.txt`
+- 新增：`examples/ai_cli/README.md`
+- 修改：`examples/ai_cli/res/main.html`（MOCK API 替换为真实 fetch 调用）
+- 修改：`examples/CMakeLists.txt`（添加 ai_cli 子目录）
+- 修改：`CHANGELOG.md`
 
 ---
 
