@@ -29,12 +29,18 @@ layout(std430, binding = 0) buffer MatrixA { float data_a[]; };
 layout(std430, binding = 1) buffer MatrixB { float data_b[]; };
 layout(std430, binding = 2) buffer MatrixC { float data_c[]; };
 
-uniform int M, N, K;
+uniform int push_constant_1_0; // M
+uniform int push_constant_1_1; // N
+uniform int push_constant_1_2; // K
+uniform int push_constant_1_3;
 
 shared float tile_a[16][16];
 shared float tile_b[16][16];
 
 void main() {
+    int M = push_constant_1_0;
+    int N = push_constant_1_1;
+    int K = push_constant_1_2;
     int row = int(gl_GlobalInvocationID.x);
     int col = int(gl_GlobalInvocationID.y);
     int local_x = int(gl_LocalInvocationID.x);
@@ -134,11 +140,14 @@ layout(std430, binding = 0) buffer InputA { float data_a[]; };
 layout(std430, binding = 1) buffer InputB { float data_b[]; };
 layout(std430, binding = 2) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < element_count) {
+    if (idx < uint(push_constant_1_0)) {
         data_out[idx] = data_a[idx] + data_b[idx];
     }
 }
@@ -172,11 +181,14 @@ layout(std430, binding = 0) buffer InputA { float data_a[]; };
 layout(std430, binding = 1) buffer InputB { float data_b[]; };
 layout(std430, binding = 2) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < element_count) {
+    if (idx < uint(push_constant_1_0)) {
         data_out[idx] = data_a[idx] * data_b[idx];
     }
 }
@@ -209,11 +221,14 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1; // act_type
+uniform int push_constant_1_2; // alpha (as uint bits)
+uniform int push_constant_1_3;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < element_count) {
+    if (idx < uint(push_constant_1_0)) {
         data_out[idx] = max(data_in[idx], 0.0);
     }
 }
@@ -416,14 +431,17 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
-uniform float alpha = 0.01;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1; // act_type
+uniform int push_constant_1_2; // alpha (as uint bits)
+uniform int push_constant_1_3;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < element_count) {
+    if (idx < uint(push_constant_1_0)) {
         float x = data_in[idx];
-        data_out[idx] = (x > 0.0) ? x : (alpha * x);
+        float a = uintBitsToFloat(uint(push_constant_1_2));
+        data_out[idx] = (x > 0.0) ? x : (a * x);
     }
 }
 )";
@@ -435,11 +453,14 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < element_count) {
+    if (idx < uint(push_constant_1_0)) {
         data_out[idx] = 1.0 / (1.0 + exp(-data_in[idx]));
     }
 }
@@ -452,11 +473,14 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < element_count) {
+    if (idx < uint(push_constant_1_0)) {
         data_out[idx] = tanh(data_in[idx]);
     }
 }
@@ -469,14 +493,17 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
-uniform float alpha = 1.0;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1; // act_type
+uniform int push_constant_1_2; // alpha (as uint bits)
+uniform int push_constant_1_3;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < element_count) {
+    if (idx < uint(push_constant_1_0)) {
         float x = data_in[idx];
-        data_out[idx] = (x > 0.0) ? x : (alpha * (exp(x) - 1.0));
+        float a = uintBitsToFloat(uint(push_constant_1_2));
+        data_out[idx] = (x > 0.0) ? x : (a * (exp(x) - 1.0));
     }
 }
 )";
@@ -488,16 +515,19 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
-uniform float alpha = 1.67326;
-uniform float scale = 1.0507;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1; // act_type
+uniform int push_constant_1_2; // alpha (as uint bits)
+uniform int push_constant_1_3; // scale (as uint bits)
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < element_count) {
+    if (idx < uint(push_constant_1_0)) {
         float x = data_in[idx];
-        float val = (x > 0.0) ? x : (alpha * (exp(x) - 1.0));
-        data_out[idx] = scale * val;
+        float a = uintBitsToFloat(uint(push_constant_1_2));
+        float s = uintBitsToFloat(uint(push_constant_1_3));
+        float val = (x > 0.0) ? x : (a * (exp(x) - 1.0));
+        data_out[idx] = s * val;
     }
 }
 )";
@@ -509,11 +539,14 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < element_count) {
+    if (idx < uint(push_constant_1_0)) {
         float x = data_in[idx];
         data_out[idx] = x / (1.0 + exp(-x));
     }
@@ -527,11 +560,14 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < element_count) {
+    if (idx < uint(push_constant_1_0)) {
         float x = data_in[idx];
         float softplus = log(1.0 + exp(x));
         float tanh_soft = tanh(softplus);
@@ -547,7 +583,10 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
 
 shared float max_val[256];
 shared float sum_val[256];
@@ -556,6 +595,7 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     uint local_id = gl_LocalInvocationID.x;
     uint group_id = gl_WorkGroupID.x;
+    uint element_count = uint(push_constant_1_0);
 
     if (idx < element_count) {
         max_val[local_id] = data_in[idx];
@@ -603,11 +643,14 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform uint element_count;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < element_count) {
+    if (idx < uint(push_constant_1_0)) {
         data_out[idx] = log(1.0 + exp(data_in[idx]));
     }
 }
@@ -622,25 +665,35 @@ layout(std430, binding = 1) buffer Weights { float data_w[]; };
 layout(std430, binding = 2) buffer Bias { float data_b[]; };
 layout(std430, binding = 3) buffer Output { float data_out[]; };
 
-uniform int batch;
-uniform int in_channels;
-uniform int out_channels;
-uniform int height;
-uniform int width;
-uniform int kernel_size;
-uniform int stride;
-uniform int padding;
-uniform int out_height;
-uniform int out_width;
+uniform int push_constant_1_0;  // batch
+uniform int push_constant_1_1;  // in_channels
+uniform int push_constant_1_2;  // out_channels
+uniform int push_constant_1_3;  // height
+uniform int push_constant_1_4;  // width
+uniform int push_constant_1_5;  // kernel_size
+uniform int push_constant_1_6;  // stride
+uniform int push_constant_1_7;  // padding
+uniform int push_constant_1_8;  // out_height
+uniform int push_constant_1_9;  // out_width
+uniform int push_constant_1_10;
+uniform int push_constant_1_11;
 
 void main() {
+    int batch = push_constant_1_0;
+    int in_channels = push_constant_1_1;
+    int out_channels = push_constant_1_2;
+    int height = push_constant_1_3;
+    int width = push_constant_1_4;
+    int kernel_size = push_constant_1_5;
+    int stride = push_constant_1_6;
+    int padding = push_constant_1_7;
+    int out_height = push_constant_1_8;
+    int out_width = push_constant_1_9;
     int out_x = int(gl_GlobalInvocationID.x);
     int out_y = int(gl_GlobalInvocationID.y);
     int out_c = int(gl_GlobalInvocationID.z);
 
     if (out_x >= out_width || out_y >= out_height || out_c >= out_channels) return;
-
-    int b = 0;
 
     float sum = 0.0;
     for (int ic = 0; ic < in_channels; ic++) {
@@ -650,7 +703,7 @@ void main() {
                 int in_x = out_x * stride + kx - padding;
 
                 if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
-                    int in_idx = ((b * in_channels + ic) * height + in_y) * width + in_x;
+                    int in_idx = ((batch * in_channels + ic) * height + in_y) * width + in_x;
                     int w_idx = ((out_c * in_channels + ic) * kernel_size + ky) * kernel_size + kx;
                     sum += data_in[in_idx] * data_w[w_idx];
                 }
@@ -658,7 +711,7 @@ void main() {
         }
     }
 
-    int out_idx = ((b * out_channels + out_c) * out_height + out_y) * out_width + out_x;
+    int out_idx = ((batch * out_channels + out_c) * out_height + out_y) * out_width + out_x;
     data_out[out_idx] = sum + data_b[out_c];
 }
 )";
@@ -722,15 +775,23 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform int channels;
-uniform int height;
-uniform int width;
-uniform int pool_size;
-uniform int stride;
-uniform int out_height;
-uniform int out_width;
+uniform int push_constant_1_0; // channels
+uniform int push_constant_1_1; // height
+uniform int push_constant_1_2; // width
+uniform int push_constant_1_3; // pool_size
+uniform int push_constant_1_4; // stride
+uniform int push_constant_1_5; // out_height
+uniform int push_constant_1_6; // out_width
+uniform int push_constant_1_7;
 
 void main() {
+    int channels = push_constant_1_0;
+    int height = push_constant_1_1;
+    int width = push_constant_1_2;
+    int pool_size = push_constant_1_3;
+    int stride = push_constant_1_4;
+    int out_height = push_constant_1_5;
+    int out_width = push_constant_1_6;
     int out_x = int(gl_GlobalInvocationID.x);
     int out_y = int(gl_GlobalInvocationID.y);
     int c = int(gl_GlobalInvocationID.z);
@@ -763,15 +824,23 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer Output { float data_out[]; };
 
-uniform int channels;
-uniform int height;
-uniform int width;
-uniform int pool_size;
-uniform int stride;
-uniform int out_height;
-uniform int out_width;
+uniform int push_constant_1_0; // channels
+uniform int push_constant_1_1; // height
+uniform int push_constant_1_2; // width
+uniform int push_constant_1_3; // pool_size
+uniform int push_constant_1_4; // stride
+uniform int push_constant_1_5; // out_height
+uniform int push_constant_1_6; // out_width
+uniform int push_constant_1_7;
 
 void main() {
+    int channels = push_constant_1_0;
+    int height = push_constant_1_1;
+    int width = push_constant_1_2;
+    int pool_size = push_constant_1_3;
+    int stride = push_constant_1_4;
+    int out_height = push_constant_1_5;
+    int out_width = push_constant_1_6;
     int out_x = int(gl_GlobalInvocationID.x);
     int out_y = int(gl_GlobalInvocationID.y);
     int c = int(gl_GlobalInvocationID.z);
@@ -810,12 +879,14 @@ layout(std430, binding = 3) buffer Mean { float mean[]; };
 layout(std430, binding = 4) buffer Var { float variance[]; };
 layout(std430, binding = 5) buffer Output { float data_out[]; };
 
-uniform int num_features;
-uniform int element_count;
-uniform float epsilon = 1e-5;
+uniform int push_constant_1_0; // num_features
+uniform int push_constant_1_1; // element_count
+uniform int push_constant_1_2; // epsilon (as uint bits)
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
+    int num_features = push_constant_1_0;
+    int element_count = push_constant_1_1;
     if (idx >= element_count) return;
 
     int feature_idx = int(idx) % num_features;
@@ -825,7 +896,7 @@ void main() {
     float m = mean[feature_idx];
     float v = variance[feature_idx];
 
-    data_out[idx] = g * (x - m) / sqrt(v + epsilon) + b;
+    data_out[idx] = g * (x - m) / sqrt(v + 1e-5) + b;
 }
 )";
 
@@ -838,8 +909,9 @@ layout(std430, binding = 1) buffer Gamma { float gamma[]; };
 layout(std430, binding = 2) buffer Beta { float beta[]; };
 layout(std430, binding = 3) buffer Output { float data_out[]; };
 
-uniform int normalized_shape;
-uniform float epsilon = 1e-5;
+uniform int push_constant_1_0; // normalized_shape
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
 
 shared float shared_sum[256];
 shared float shared_sq_sum[256];
@@ -847,6 +919,7 @@ shared float shared_sq_sum[256];
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     uint local_id = gl_LocalInvocationID.x;
+    int normalized_shape = push_constant_1_0;
 
     uint base_idx = idx - idx % normalized_shape;
 
@@ -872,7 +945,7 @@ void main() {
             float x = data_in[feat_idx];
             float g = gamma[i];
             float b = beta[i];
-            data_out[feat_idx] = g * (x - mean) / sqrt(var + epsilon) + b;
+            data_out[feat_idx] = g * (x - mean) / sqrt(var + 1e-5) + b;
         }
     }
 }

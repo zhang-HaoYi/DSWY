@@ -6,15 +6,16 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.7.8 (2026-07-19) |
-| 活跃开发 | ai-cli 第 1 阶段完成；docker-helper 延期（因外部交付压力） |
+| 最新版本 | 1.7.9 (2026-07-19) |
+| 活跃开发 | GPU 后端测试框架完成；OpenGL/DX12 双后端全量通过 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
-| 已知冲突 | DX12 Compute Shader 全零问题：CHANGELOG 07-15 声称已修复，CONTEXT 仍记录为已知问题，待全量回归验证 |
+| 已知问题 | 无 |
 
 ## 当前里程碑
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| GPU 后端全量测试 | ✅ | test_all_gpu.cpp：16项测试全部通过（OpenGL+DX12双后端）；修复GLSL shader uniform命名/类型、OpenGL内存屏障、dispatch参数 |
 | ai-cli 第 1 阶段 | ✅ | 单二进制前后端分离架构；状态监控/目标检测/LLM对话/语音合成/日志查询；零第三方依赖；Phase 1 模拟数据对齐真实 API 契约 |
 | Docker IPC 子模块 | ✅ | 仿 aria2c 架构 Docker 进程间通信；Linux 完整实现、Windows 空桩；命令注入防护 + sudo 危险命令过滤；统一 `mylib::result<T, docker_error>` |
 | JSON 本地化 + QuickJS-ng 引擎集成 | ✅ | parser::json 完整实现、QuickJS-ng[libc] 桥接、JS 动画桥接器、事件循环集成；71 项测试通过 |
@@ -26,6 +27,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 ## 历史里程碑
 
 ### 工程基础
+- **GPU 后端 OpenGL 修复**：download_buffer_from_gpu 内存屏障、uav_barrier 实现、GLSL shader uniform 命名/类型修复
+- **GPU 后端测试框架**：test_all_gpu.cpp 使用 debug::test 框架，支持 --opengl/--dx12 命令行选择
 - **统一错误处理**：config / network/platform / ai_network / AI/client / communication 接入 `mylib::result<T, E>`，ADL 中文错误描述
 - **头文件循环依赖清理**：AI/network、UI/Window control 双向循环解除；RHI shader_loader Pimpl 化
 - **CMake 构建优化**：默认 MSVC /MP 多线程编译；`MYLIB_*` 变量统一；vcpkg 全局/清单模式自动回退

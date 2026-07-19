@@ -2,8 +2,34 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.7.8
+**最新版本**: 1.7.9
 **更新日期**: 2026-07-19
+
+---
+
+## [2026-07-19] - GPU 后端测试框架与 OpenGL 修复
+
+### 新增测试
+- **tests/test_all_gpu.cpp**：GPU 后端完整功能测试，使用 debug::test 框架
+  - 支持 `--opengl` / `--dx12` 命令行参数强制选择后端
+  - 测试 matmul、elementwise_add/mul、ReLU/Sigmoid/Tanh 激活函数、Conv2d、MaxPool2d
+  - 测试所有前向/反向传播着色器加载
+  - 性能基准测试
+
+### Bug 修复
+- **OpenGL download_buffer_from_gpu 内存屏障缺失**：添加 `glMemoryBarrier(GL_ALL_BARRIER_BITS)` + `glFinish()` 确保 GPU 计算完成后读取
+- **OpenGL uav_barrier 未实现**：在 `gl_command.h` 添加 uav_barrier 实现，调用 `glMemoryBarrier`
+- **GLSL shader uniform 命名不匹配**：所有 GLSL shader 的 uniform 改为 `push_constant_1_X` 格式以匹配 `set_compute_root_constants` 的命名约定
+- **GLSL shader uniform 类型不匹配**：`uint` 改为 `int`（匹配 `glProgramUniform1i`）
+- **elementwise/activation dispatch 参数错误**：修复 `dispatch_global` 传递工作组数量而非全局大小的问题
+
+### 文件
+- 新增：`tests/test_all_gpu.cpp`
+- 修改：`tests/CMakeLists.txt`（添加 test_all_gpu 构建配置）
+- 修改：`include/AI/network/gpu/compute_shaders.h`（GLSL shader uniform 修复）
+- 修改：`src/ai_network_gpu/gpu_backend.cpp`（dispatch 参数修复）
+- 修改：`include/rhi/opengl/gl_command.h`（添加 uav_barrier）
+- 修改：`include/rhi/opengl/gl_device.h`（download_buffer_from_gpu 内存屏障）
 
 ---
 

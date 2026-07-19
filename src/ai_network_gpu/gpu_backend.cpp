@@ -225,8 +225,7 @@ result<void> gpu_backend::run_elementwise_add(size_t count, gpu_buffer& A, gpu_b
     m_dispatcher->bind_buffer(1, &B.buffer, rhi::descriptor_type::storage_buffer);
     m_dispatcher->bind_buffer(2, &C.buffer, rhi::descriptor_type::storage_buffer);
 
-    uint32_t groups = (static_cast<uint32_t>(count) + 255) / 256;
-    auto dispatch_result = m_dispatcher->dispatch_global(groups, 1, 1);
+    auto dispatch_result = m_dispatcher->dispatch_global(static_cast<uint32_t>(count), 1, 1);
 
     if (!dispatch_result.success) {
         return result<void>::failure(
@@ -276,8 +275,7 @@ result<void> gpu_backend::run_elementwise_mul(size_t count, gpu_buffer& A, gpu_b
     m_dispatcher->bind_buffer(1, &B.buffer, rhi::descriptor_type::storage_buffer);
     m_dispatcher->bind_buffer(2, &C.buffer, rhi::descriptor_type::storage_buffer);
 
-    uint32_t groups = (static_cast<uint32_t>(count) + 255) / 256;
-    auto dispatch_result = m_dispatcher->dispatch_global(groups, 1, 1);
+    auto dispatch_result = m_dispatcher->dispatch_global(static_cast<uint32_t>(count), 1, 1);
 
     if (!dispatch_result.success) {
         return result<void>::failure(
@@ -341,8 +339,7 @@ result<void> gpu_backend::run_activation(size_t count, gpu_buffer& input, gpu_bu
     m_dispatcher->bind_buffer(0, &input.buffer, rhi::descriptor_type::storage_buffer);
     m_dispatcher->bind_buffer(1, &output.buffer, rhi::descriptor_type::storage_buffer);
 
-    uint32_t groups = (static_cast<uint32_t>(count) + 255) / 256;
-    auto dispatch_result = m_dispatcher->dispatch_global(groups, 1, 1);
+    auto dispatch_result = m_dispatcher->dispatch_global(static_cast<uint32_t>(count), 1, 1);
 
     if (!dispatch_result.success) {
         print(MES::_err, "<AI_GPU_Backend> 激活函数调度失败: " + dispatch_result.error_message);

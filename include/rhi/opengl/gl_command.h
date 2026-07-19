@@ -47,6 +47,10 @@ namespace opengl {
             glMemoryBarrier(GL_ALL_BARRIER_BITS);
         }
 
+        void uav_barrier(buffer& /*buf*/) override {
+            glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        }
+
         void transition_resource(
             [[maybe_unused]] texture& tex,
             [[maybe_unused]] resource_state old_state,

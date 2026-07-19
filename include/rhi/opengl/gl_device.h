@@ -442,16 +442,20 @@ namespace opengl {
             size_t size
         ) override {
             if (!staging || !out_data) return false;
-            
+
             auto* gl_buf = dynamic_cast<gl_buffer*>(staging);
             if (!gl_buf) return false;
-            
+
+            // 确保 GPU 计算完成后再读取
+            glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            glFinish();
+
             const void* mapped = gl_buf->map();
             if (!mapped) return false;
-            
+
             std::memcpy(out_data, mapped, size);
             gl_buf->unmap();
-            
+
             return true;
         }
 

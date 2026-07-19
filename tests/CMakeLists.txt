@@ -129,6 +129,24 @@ target_compile_options(test_gpu_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigo
 target_compile_definitions(test_gpu_backward PRIVATE USE_GLFW)
 add_test(NAME test_gpu_backward COMMAND test_gpu_backward)
 
+# GPU 后端完整功能测试（RHI 多后端验证，使用 debug::test 框架）
+mylib_add_executable(
+    NAME test_all_gpu
+    SOURCES test_all_gpu.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug_test
+)
+target_link_libraries(test_all_gpu PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_all_gpu PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_all_gpu PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_all_gpu PRIVATE USE_GLFW)
+add_test(NAME test_all_gpu COMMAND test_all_gpu)
+
 # CV_frame 测试（OpenCV 可用时启用真实功能，否则降级）
 if(OpenCV_FOUND)
     mylib_add_simple_test(test_CV_frame CV_frame)
