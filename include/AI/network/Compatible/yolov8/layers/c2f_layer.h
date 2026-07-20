@@ -258,14 +258,14 @@ public:
         // Bottleneck块处理
         std::vector<std::vector<float>> block_outputs;
         block_outputs.push_back(std::move(split_a));
-        block_outputs.push_back(std::move(split_b));
+        block_outputs.push_back(split_b);  // 不能move，concat循环需要访问
 
-        std::vector<float> current = std::move(block_outputs[1]);
+        std::vector<float> current = block_outputs[1];
         for (auto& block : blocks_) {
             std::vector<float> block_out;
             block.forward(current, block_out, batch_size);
             block_outputs.push_back(std::move(block_out));
-            current = std::move(block_outputs.back());
+            current = block_outputs.back();
         }
 
         // 拼接所有输出（连续内存块拷贝）
@@ -311,16 +311,16 @@ public:
         // Bottleneck块处理（线程安全）
         std::vector<std::vector<float>> block_outputs;
         block_outputs.push_back(std::move(split_a));
-        block_outputs.push_back(std::move(split_b));
+        block_outputs.push_back(split_b);  // 不能move，concat循环需要访问
 
-        std::vector<float> current = std::move(block_outputs[1]);
+        std::vector<float> current = block_outputs[1];
         for (auto& block : blocks_) {
             std::vector<float> block_out;
             std::vector<float> b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col;
             block.forward_to(current, batch_size, block_out,
                            b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col);
             block_outputs.push_back(std::move(block_out));
-            current = std::move(block_outputs.back());
+            current = block_outputs.back();
         }
 
         // 拼接所有输出（连续内存块拷贝）
