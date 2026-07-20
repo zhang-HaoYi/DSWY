@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file pool.cpp
  * @brief 线程池实现
  * 
@@ -55,9 +55,17 @@ void thread_pool::init(size_t core_threads, bool allow_expand, size_t max_thread
     if (core_threads_ == 0) core_threads_ = 1;
     if (max_threads_ < core_threads_) max_threads_ = core_threads_;
 
+    // 初始化核心线程状态位图
+    core_thread_busy_ = std::make_unique<std::atomic<bool>[]>(core_threads_);
+    for (size_t i = 0; i < core_threads_; ++i) {
+        core_thread_busy_[i] = false;
+    }
+    idle_core_count_ = core_threads_;
+    active_thread_count_ = core_threads_;  // 初始化活跃线程计数
+
     // 创建核心线程
     for (size_t i = 0; i < core_threads_; ++i) {
-        core_workers_.emplace_back(&thread_pool::worker_loop, this, true);
+        core_workers_.emplace_back(&thread_pool::worker_loop, this, true, i);
     }
 
     initialized_ = true;
@@ -85,7 +93,6 @@ bool thread_pool::is_initialized() const {
  */
 void thread_pool::shut_down() {
     if (!initialized_) {
-        print(MES::_war, "<Thread_pool> 线程池尚未初始化，无需关闭");
         return;
     }
 
@@ -96,45 +103,62 @@ void thread_pool::shut_down() {
     }
     cv_.notify_all();
 
-    // 等待核心线程结束
+    // 等待所有线程完全退出（使用条件变量确保同步）
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        exit_cv_.wait(lock, [this]() {
+            return active_thread_count_ == 0;
+        });
+    }
+
+    // 所有线程已退出，现在可以安全地join
     for (auto& t : core_workers_) {
         if (t.joinable()) t.join();
     }
-
-    // 等待临时线程结束
-    while (temp_thread_count_ > 0) {
-        std::this_thread::yield();
+    for (auto& t : temp_workers_) {
+        if (t.joinable()) t.join();
     }
 
+    // 重置停止标志
+    stop_ = false;
+    
     // 清理资源
     core_workers_.clear();
+    temp_workers_.clear();
     while (!tasks_.empty()) {
         tasks_.pop();
     }
+    
+    // 重置线程状态位图
+    core_thread_busy_.reset();
+    idle_core_count_ = 0;
+    busy_threads_ = 0;
+    temp_thread_count_ = 0;
+    active_thread_count_ = 0;
 
     initialized_ = false;
-
-    print(MES::_inf, "<Thread_pool> 线程池清理完成");
 }
 
 /**
  * @brief 析构函数：自动关闭线程池
  */
 thread_pool::~thread_pool() {
-    shut_down();
-    print(MES::_inf, "<Thread_pool> 线程池析构");
+    if (initialized_) {
+        shut_down();
+    }
 }
 
 /**
  * @brief 工作线程主循环
  * @param is_core 是否为核心线程
+ * @param thread_index 线程索引（仅核心线程使用）
  * 
  * 核心线程：一直运行直到线程池关闭
  * 临时线程：空闲时自动退出
  */
-void thread_pool::worker_loop(bool is_core) {
+void thread_pool::worker_loop(bool is_core, size_t thread_index) {
     if (is_core) {
-        print(MES::_log, "<Thread_pool> 核心线程启动");
+        print(MES::_log, "<Thread_pool> 核心线程" + std::to_string(thread_index) + "启动");
     } else {
         print(MES::_log, "<Thread_pool> 临时线程启动");
     }
@@ -146,7 +170,9 @@ void thread_pool::worker_loop(bool is_core) {
 
             // 临时线程在空闲时退出
             if (!is_core && tasks_.empty()) {
-                print(MES::_inf, "<Thread_pool> 临时线程退出");
+                // 线程退出前，减少活跃计数并通知（不调用print避免析构时访问已析构对象）
+                --active_thread_count_;
+                exit_cv_.notify_one();
                 return;
             }
 
@@ -157,11 +183,9 @@ void thread_pool::worker_loop(bool is_core) {
 
             // 停止且无任务时退出
             if (stop_ && tasks_.empty()) {
-                if (is_core) {
-                    print(MES::_inf, "<Thread_pool> 核心线程退出");
-                } else {
-                    print(MES::_inf, "<Thread_pool> 临时线程退出");
-                }
+                // 线程退出前，减少活跃计数并通知（不调用print避免析构时访问已析构对象）
+                --active_thread_count_;
+                exit_cv_.notify_one();
                 return;
             }
 
@@ -170,11 +194,16 @@ void thread_pool::worker_loop(bool is_core) {
             tasks_.pop();
         }
 
-        // 执行任务
+        // 执行任务前，更新状态位图（仅核心线程）
+        if (is_core) {
+            core_thread_busy_[thread_index] = true;
+            --idle_core_count_;
+        }
         ++busy_threads_;
+        
         try {
             if (is_core) {
-                print(MES::_log, "<Thread_pool> 核心线程执行任务");
+                print(MES::_log, "<Thread_pool> 核心线程" + std::to_string(thread_index) + "执行任务");
             } else {
                 print(MES::_log, "<Thread_pool> 临时线程执行任务");
             }
@@ -182,7 +211,13 @@ void thread_pool::worker_loop(bool is_core) {
         } catch (...) {
             print(MES::_err, "<Thread_pool> 发生未捕获的异常");
         }
+        
+        // 执行任务后，更新状态位图（仅核心线程）
         --busy_threads_;
+        if (is_core) {
+            core_thread_busy_[thread_index] = false;
+            ++idle_core_count_;
+        }
     }
 }
 

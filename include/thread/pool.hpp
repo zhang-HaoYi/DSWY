@@ -17,6 +17,7 @@
 #include <atomic>
 #include <stdexcept>
 #include <tuple>
+#include <memory>
 
 namespace thread {
 
@@ -120,15 +121,21 @@ public:
 
         // 检查是否需要创建临时线程
         if (allow_expand_) {
-            std::unique_lock<std::mutex> lock(mutex_);
-            if (!tasks_.empty() && ((core_threads_ + temp_thread_count_) < max_threads_)) {
-                lock.unlock();
-                print(MES::_log, "<Thread_pool> 当前负载上限,创建临时线程");
-                ++temp_thread_count_;
-                std::thread([this]() {
-                    this->worker_loop(false);
-                    --temp_thread_count_;
-                }).detach();
+            // 优化：仅在所有核心线程都忙碌时才创建临时线程
+            if (idle_core_count_ == 0 && busy_threads_ >= core_threads_) {
+                std::unique_lock<std::mutex> lock(mutex_);
+                // 再次检查任务队列和线程数限制
+                if (!tasks_.empty() && ((core_threads_ + temp_thread_count_) < max_threads_)) {
+                    lock.unlock();
+                    print(MES::_log, "<Thread_pool> 所有核心线程忙碌,创建临时线程");
+                    ++temp_thread_count_;
+                    ++active_thread_count_;  // 增加活跃线程计数
+                    std::thread temp_thread([this]() {
+                        this->worker_loop(false, 0);
+                        --temp_thread_count_;
+                    });
+                    temp_workers_.push_back(std::move(temp_thread));
+                }
             }
         }
 
@@ -144,8 +151,9 @@ private:
     /**
      * @brief 工作线程循环
      * @param is_core 是否为核心线程
+     * @param thread_index 线程索引（仅核心线程使用）
      */
-    void worker_loop(bool is_core);
+    void worker_loop(bool is_core, size_t thread_index = 0);
 
     bool initialized_;                          ///< 是否已初始化
     bool allow_expand_;                         ///< 是否允许扩展
@@ -153,11 +161,16 @@ private:
     size_t max_threads_;                        ///< 最大线程数
     std::atomic<size_t> temp_thread_count_{ 0 };///< 临时线程计数
     std::atomic<size_t> busy_threads_{ 0 };     ///< 忙碌线程计数
+    std::atomic<size_t> idle_core_count_{ 0 };  ///< 空闲核心线程计数
+    std::atomic<size_t> active_thread_count_{ 0 }; ///< 活跃线程计数（用于同步）
+    std::unique_ptr<std::atomic<bool>[]> core_thread_busy_; ///< 核心线程忙碌状态位图
     std::queue<std::function<void()>> tasks_;   ///< 任务队列
     std::mutex mutex_;                          ///< 互斥锁
     std::condition_variable cv_;                ///< 条件变量
+    std::condition_variable exit_cv_;           ///< 线程退出条件变量
     bool stop_{ false };                        ///< 停止标志
     std::vector<std::thread> core_workers_;     ///< 核心工作线程
+    std::vector<std::thread> temp_workers_;     ///< 临时工作线程
     std::atomic<uint64_t> next_task_id_{ 0 };   ///< 下一个任务ID
 };
 
