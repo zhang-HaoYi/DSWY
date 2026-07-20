@@ -20,6 +20,7 @@
 #include "yolov8_loss.h"
 #include "mylib/result.hpp"
 #include "message/print.hpp"
+#include "thread/pool.hpp"
 
 #include <vector>
 #include <memory>
@@ -27,6 +28,8 @@
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <mutex>
+#include <future>
 
 namespace AI {
 namespace network {
@@ -784,8 +787,16 @@ inline train_result yolov8_network::train(
     int batch_size = static_cast<int>(inputs.size());
     float total_loss = 0.0f;
 
+    // 初始化线程池（如果尚未初始化）
+    auto& pool = thread::get_pool();
+    if (!pool.is_initialized()) {
+        pool.init();
+        print(MES::_inf, "线程池已初始化: {} 线程", std::thread::hardware_concurrency());
+    }
+
     for (int epoch = 0; epoch < epochs; ++epoch) {
         float epoch_loss = 0.0f;
+        print(MES::_inf, "Epoch {}/{} ({} samples)", epoch + 1, epochs, batch_size);
 
         for (int i = 0; i < batch_size; ++i) {
             // ========== 前向传播 ==========
@@ -798,16 +809,12 @@ inline train_result yolov8_network::train(
             }
 
             // ========== 计算损失 ==========
-            // 训练模式下 predictions 是拼接特征图，targets 是检测标注
-            // 两者维度不同，使用简化 MSE 损失：对 predictions 的均值与 target 均值做比较
             float sample_loss = 0.0f;
             if (!predictions.empty()) {
-                // 计算 predictions 均值作为标量预测
                 float pred_mean = 0.0f;
                 for (float v : predictions) pred_mean += v;
                 pred_mean /= static_cast<float>(predictions.size());
 
-                // 计算 target 均值作为标量目标
                 float target_mean = 0.0f;
                 for (float v : targets[i]) target_mean += v;
                 target_mean /= static_cast<float>(targets[i].size());
@@ -819,8 +826,6 @@ inline train_result yolov8_network::train(
             epoch_loss += sample_loss;
 
             // ========== 反向传播 ==========
-            // 对拼接特征图计算 MSE 梯度：d/dx (mean(x) - target_mean)^2
-            // 梯度 = 2 * (pred_mean - target_mean) / N
             std::vector<float> current_grad(predictions.size(), 0.0f);
             if (!predictions.empty()) {
                 float pred_mean = 0.0f;
@@ -842,16 +847,12 @@ inline train_result yolov8_network::train(
 
                 switch (lyr.type) {
                     case layer_type::DETECT: {
-                        // Detect 层无权重，仅按 feature_map_sizes 拆分梯度到各尺度输入
-                        // 梯度已在 Concat 层正确按通道分割
                         break;
                     }
                     case layer_type::CONCAT: {
                         auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
                         std::vector<std::vector<float>> grad_inputs;
                         concat->backward(current_grad, grad_inputs, 1);
-
-                        // 合并多输入梯度
                         current_grad.clear();
                         for (auto& gi : grad_inputs) {
                             current_grad.insert(current_grad.end(), gi.begin(), gi.end());
@@ -889,28 +890,31 @@ inline train_result yolov8_network::train(
                 }
             }
 
-            // ========== 权重更新 ==========
+            // ========== 权重更新（并行化各层） ==========
+            std::vector<thread::task_token<void>> weight_tokens;
             for (auto& lyr : layers_) {
-                switch (lyr.type) {
-                    case layer_type::CONV: {
-                        auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                if (lyr.type == layer_type::CONV) {
+                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                    weight_tokens.push_back(pool.submit([conv, learning_rate]() {
                         conv->update_weights(learning_rate);
-                        break;
-                    }
-                    case layer_type::C2F: {
-                        auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                    }));
+                } else if (lyr.type == layer_type::C2F) {
+                    auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                    weight_tokens.push_back(pool.submit([c2f, learning_rate]() {
                         c2f->update_weights(learning_rate);
-                        break;
-                    }
-                    default:
-                        break;
+                    }));
                 }
             }
+            // 等待所有权重更新完成
+            for (auto& t : weight_tokens) {
+                t.get();
+            }
         }
-        
+
         epoch_loss /= batch_size;
         total_loss += epoch_loss;
-        
+
+        print(MES::_inf, "  Epoch {} loss: {:.6f}", epoch + 1, epoch_loss);
         result.loss_history.push_back(epoch_loss);
     }
     

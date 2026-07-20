@@ -97,140 +97,24 @@ void conv2d_layer::forward(const std::vector<float>& batch_input, int batch_size
 }
 
 void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_size) {
-    // ====== 关键修复：立即预分配col_buffer，防止未分配内存导致GEMM访问错误 ======
-    // 计算col_buffer需要的实际大小
     int col_rows = in_channels * kernel_size * kernel_size;
     int col_cols = output_height * output_width;
-    size_t required_col_size = static_cast<size_t>(col_rows) * col_cols;
 
-    // 立即分配（关键修复：防止col_buffer.data()指向无效内存）
-    col_buffer.resize(required_col_size);
+    // 预分配col_buffer
+    col_buffer.resize(static_cast<size_t>(col_rows) * col_cols);
 
-    // ====== 关键诊断：打印所有buffer的实际size ======
-    std::ostringstream oss;
-    oss << "========== CONV FORWARD 诊断信息 ==========\n"
-        << "  输入通道: " << in_channels << "\n"
-        << "  输出通道: " << out_channels << "\n"
-        << "  输入尺寸: " << input_height << "x" << input_width << "\n"
-        << "  输出尺寸: " << output_height << "x" << output_width << "\n"
-        << "  卷积核: " << kernel_size << "x" << kernel_size << "\n"
-        << "  步长: " << stride << ", 填充: " << padding << "\n"
-        << "  batch_input.size(): " << batch_input.size() << "\n"
-        << "  weights.size(): " << weights.size() << "\n"
-        << "  bias.size(): " << bias.size() << "\n"
-        << "  col_buffer.size(): " << col_buffer.size() << " [已预分配]\n"
-        << "========================================";
-    print(MES::_log, oss.str());
-
-    // 深拷贝输入（确保内存独立）
+    // 深拷贝输入
     input.assign(batch_input.begin(), batch_input.end());
 
-    // 清零输出（避免残留数据）- 使用assign确保清零
+    // 清零输出
     output.assign(batch_size * out_channels * output_height * output_width, 0.0f);
-
-    // 致命坑4修复：验证output是否被正确清零（抽样检查）
-    bool output_clean = true;
-    for (size_t i = 0; i < std::min(output.size(), static_cast<size_t>(10)); ++i) {
-        if (output[i] != 0.0f) {
-            print(MES::_err, "<AI_NET_CONV2D> output[" + std::to_string(i) + "]未清零: " + std::to_string(output[i]));
-            output_clean = false;
-        }
-    }
-    // 检查末尾位置
-    if (output.size() > 10) {
-        for (size_t i = output.size() - 10; i < output.size(); ++i) {
-            if (output[i] != 0.0f) {
-                print(MES::_err, "<AI_NET_CONV2D> output末尾[" + std::to_string(i) + "]未清零: " + std::to_string(output[i]));
-                output_clean = false;
-            }
-        }
-    }
-    if (output_clean) {
-        print(MES::_log, "<AI_NET_CONV2D> output数组验证：已正确清零");
-    }
-
-    // 致命坑5修复：不强制清零col_buffer，让im2col自然覆盖
-    // col_buffer.clear();
-    // col_buffer.shrink_to_fit();
-
-    print(MES::_log, "<AI_NET_CONV2D> forward_cpu开始: input.size=" + std::to_string(input.size()) +
-          " output.size=" + std::to_string(output.size()) + " weights.size=" + std::to_string(weights.size()));
 
     // ========== 特判优化：1x1卷积（Pointwise Conv） ==========
     if (kernel_size == 1 && stride == 1 && padding == 0) {
-        // 1x1卷积：输入[C_in, H, W]已经是完美的[C_in, H*W]矩阵，跳过im2col
-        // 直接执行GEMM: [C_out, C_in] x [C_in, H*W] = [C_out, H*W]
-        print(MES::_log, "<AI_NET_CONV2D> 使用1x1卷积优化路径: " +
-              std::to_string(in_channels) + "->" + std::to_string(out_channels) +
-              " H=" + std::to_string(input_height) + " W=" + std::to_string(input_width) +
-              " batch_size=" + std::to_string(batch_size));
-
-        // 致命坑2修复：验证Input内存布局连续性
-        print(MES::_log, "<AI_NET_CONV2D> Input前5元素: " +
-              std::to_string(input.size() > 0 ? input[0] : 0.0f) + " " +
-              std::to_string(input.size() > 1 ? input[1] : 0.0f) + " " +
-              std::to_string(input.size() > 2 ? input[2] : 0.0f) + " " +
-              std::to_string(input.size() > 3 ? input[3] : 0.0f) + " " +
-              std::to_string(input.size() > 4 ? input[4] : 0.0f));
-
-        // 检查weights大小是否匹配
-        size_t expected_weights_size = static_cast<size_t>(out_channels) * in_channels * kernel_size * kernel_size;
-        if (weights.size() != expected_weights_size) {
-            print(MES::_err, "<AI_NET_CONV2D> 权重大小不匹配: 实际=" + std::to_string(weights.size()) +
-                  ", 期望=" + std::to_string(expected_weights_size));
-            return;
-        }
-
         for (int b = 0; b < batch_size; ++b) {
             const float* input_ptr = &input[b * in_channels * input_height * input_width];
             float* output_ptr = &output[b * out_channels * output_height * output_width];
 
-            // 验证指针范围
-            size_t input_size = input.size();
-            size_t output_size = output.size();
-            size_t input_offset = b * in_channels * input_height * input_width;
-            size_t output_offset = b * out_channels * output_height * output_width;
-
-            // 关键检查：验证weights和bias指针有效性
-            if (weights.empty()) {
-                print(MES::_err, "<AI_NET_CONV2D> weights为空!");
-                return;
-            }
-            if (weights.data() == nullptr) {
-                print(MES::_err, "<AI_NET_CONV2D> weights.data()为空指针!");
-                return;
-            }
-
-            // 验证input和output指针有效性
-            if (input_ptr == nullptr) {
-                print(MES::_err, "<AI_NET_CONV2D> input_ptr为空指针!");
-                return;
-            }
-            if (output_ptr == nullptr) {
-                print(MES::_err, "<AI_NET_CONV2D> output_ptr为空指针!");
-                return;
-            }
-
-            print(MES::_log, "<AI_NET_CONV2D> batch " + std::to_string(b) +
-                  ": input_offset=" + std::to_string(input_offset) +
-                  " output_offset=" + std::to_string(output_offset) +
-                  " input_size=" + std::to_string(input_size) +
-                  " output_size=" + std::to_string(output_size) +
-                  " weights_size=" + std::to_string(weights.size()) +
-                  " weights_ptr=" + (weights.data() ? "valid" : "null") +
-                  " input_ptr=" + (input_ptr ? "valid" : "null") +
-                  " output_ptr=" + (output_ptr ? "valid" : "null"));
-
-            if (input_offset + in_channels * input_height * input_width > input_size) {
-                print(MES::_err, "<AI_NET_CONV2D> input指针越界!");
-                return;
-            }
-            if (output_offset + out_channels * output_height * output_width > output_size) {
-                print(MES::_err, "<AI_NET_CONV2D> output指针越界!");
-                return;
-            }
-
-            // 直接GEMM，无需im2col
             auto gemm_result = core::gemm(
                 out_channels, input_height * input_width, in_channels,
                 weights.data(), in_channels,
@@ -240,43 +124,29 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
             );
 
             if (!gemm_result) {
-                print(MES::_err, "<AI_NET_CONV2D> 1x1卷积GEMM失败: " + gemm_result.error_msg);
+                print(MES::_err, "<CONV> 1x1 GEMM失败");
                 return;
             }
 
-            // 添加偏置（检查bias不为空）
-            if (!bias.empty() && bias.size() == static_cast<size_t>(out_channels)) {
+            if (!bias.empty()) {
                 core::add_bias_to_matrix(out_channels, input_height * input_width,
                                         output_ptr, input_height * input_width, bias.data());
             }
 
-            // 应用激活函数（添加边界检查）
             int total_elements = out_channels * input_height * input_width;
-            print(MES::_log, "<AI_NET_CONV2D> 应用激活函数: total_elements=" + std::to_string(total_elements));
-
             for (int i = 0; i < total_elements; ++i) {
-                // 检查输出指针是否有效
-                if (i < 10 || i >= total_elements - 10) {
-                    print(MES::_log, "<AI_NET_CONV2D> output_ptr[" + std::to_string(i) + "]=" + std::to_string(output_ptr[i]));
-                }
                 output_ptr[i] = core::activate(output_ptr[i], act_type);
             }
-
-            print(MES::_log, "<AI_NET_CONV2D> 激活函数应用完成");
         }
         return;
     }
 
     // ========== 通用卷积路径（im2col + GEMM） ==========
-    print(MES::_log, "<AI_NET_CONV2D> 使用通用卷积路径: kernel=" + std::to_string(kernel_size) +
-          " stride=" + std::to_string(stride) + " padding=" + std::to_string(padding) +
-          " col_buffer已预分配: " + std::to_string(col_buffer.size()) + " floats");
-
     for (int b = 0; b < batch_size; ++b) {
         const float* input_ptr = &input[b * in_channels * input_height * input_width];
         float* output_ptr = &output[b * out_channels * output_height * output_width];
 
-        // 步骤1: im2col转换
+        // im2col转换
         auto im2col_result = core::im2col(
             input_ptr, in_channels, input_height, input_width,
             kernel_size, kernel_size, stride, stride, padding, padding,
@@ -284,28 +154,11 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
         );
 
         if (!im2col_result) {
-            print(MES::_err, "<AI_NET_CONV2D> im2col失败: " + im2col_result.error_msg);
+            print(MES::_err, "<CONV> im2col失败");
             return;
         }
 
-        // 步骤2: GEMM矩阵乘法
-        std::ostringstream oss2;
-        oss2 << "<AI_NET_CONV2D> GEMM参数:\n"
-             << "  M (out_channels): " << out_channels << "\n"
-             << "  N (col_cols): " << col_cols << "\n"
-             << "  K (col_rows): " << col_rows << "\n"
-             << "  lda (K): " << col_rows << "\n"
-             << "  ldb (N): " << col_cols << "\n"
-             << "  ldc (N): " << col_cols << "\n"
-             << "  weights.data() ptr: " << reinterpret_cast<uintptr_t>(weights.data()) << "\n"
-             << "  weights.data() size: " << weights.size() << "\n"
-             << "  bias.data() ptr: " << reinterpret_cast<uintptr_t>(bias.data()) << "\n"
-             << "  bias.data() size: " << bias.size() << "\n"
-             << "  col_buffer.data() ptr: " << reinterpret_cast<uintptr_t>(col_buffer.data()) << "\n"
-             << "  col_buffer.data() size: " << col_buffer.size() << "\n"
-             << "  output_ptr: " << reinterpret_cast<uintptr_t>(output_ptr);
-        print(MES::_log, oss2.str());
-
+        // GEMM矩阵乘法
         auto gemm_result = core::gemm(
             out_channels, col_cols, col_rows,
             weights.data(), col_rows,
@@ -315,16 +168,16 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
         );
 
         if (!gemm_result) {
-            print(MES::_err, "<AI_NET_CONV2D> GEMM失败: " + gemm_result.error_msg);
+            print(MES::_err, "<CONV> GEMM失败");
             return;
         }
 
-        // 步骤3: 添加偏置
+        // 添加偏置
         if (!bias.empty()) {
             core::add_bias_to_matrix(out_channels, col_cols, output_ptr, col_cols, bias.data());
         }
 
-        // 步骤4: 应用激活函数
+        // 应用激活函数
         for (int i = 0; i < out_channels * output_height * output_width; ++i) {
             output_ptr[i] = core::activate(output_ptr[i], act_type);
         }
@@ -397,6 +250,9 @@ void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_
 #endif
 
 void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size) {
+    print(MES::_inf, "<CONV bwd> {}->{} k{} s{}", in_channels, out_channels, kernel_size, stride);
+    print(MES::_inf, "  {}x{} -> {}x{}", input_height, input_width, output_height, output_width);
+
     std::fill(dw.begin(), dw.end(), 0.0f);
     std::fill(db.begin(), db.end(), 0.0f);
 
@@ -404,41 +260,81 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
         din->assign(batch_size * in_channels * input_height * input_width, 0.0f);
     }
 
+    int col_rows = in_channels * kernel_size * kernel_size;
+    int col_cols = output_height * output_width;
+    int output_size_per_batch = out_channels * col_cols;
+
     for (int b = 0; b < batch_size; ++b) {
-        const float* dout_ptr = &dout[b * out_channels * output_height * output_width];
+        const float* dout_ptr = &dout[b * output_size_per_batch];
         const float* input_ptr = &input[b * in_channels * input_height * input_width];
         float* din_ptr = din ? &(*din)[b * in_channels * input_height * input_width] : nullptr;
 
+        // 1. 应用激活函数导数到dout
+        std::vector<float> dout_activated(output_size_per_batch);
+        for (int i = 0; i < output_size_per_batch; ++i) {
+            dout_activated[i] = dout_ptr[i] * core::activate_der(output[b * output_size_per_batch + i], act_type);
+        }
+
+        // 2. 偏置梯度: db[oc] += sum_s dout_activated[oc, s]
         for (int oc = 0; oc < out_channels; ++oc) {
-            for (int oh = 0; oh < output_height; ++oh) {
-                for (int ow = 0; ow < output_width; ++ow) {
-                    int out_idx = oc * output_height * output_width + oh * output_width + ow;
-                    float delta = dout_ptr[out_idx] * core::activate_der(output[out_idx], act_type);
+            float sum = 0.0f;
+            const float* row = &dout_activated[oc * col_cols];
+            for (int s = 0; s < col_cols; ++s) sum += row[s];
+            db[oc] += sum;
+        }
 
-                    db[oc] += delta;
+        // 3. im2col转换输入
+        core::im2col(input_ptr, in_channels, input_height, input_width,
+                     kernel_size, kernel_size, stride, stride, padding, padding,
+                     col_buffer.data());
 
-                    for (int ic = 0; ic < in_channels; ++ic) {
-                        for (int kh = 0; kh < kernel_size; ++kh) {
-                            for (int kw = 0; kw < kernel_size; ++kw) {
-                                int ih = oh * stride - padding + kh;
-                                int iw = ow * stride - padding + kw;
-
-                                if (ih >= 0 && ih < input_height && iw >= 0 && iw < input_width) {
-                                    int input_idx = ic * input_height * input_width + ih * input_width + iw;
-                                    int weight_idx = oc * in_channels * kernel_size * kernel_size +
-                                                    ic * kernel_size * kernel_size + kh * kernel_size + kw;
-
-                                    dw[weight_idx] += delta * input_ptr[input_idx];
-
-                                    if (din_ptr) {
-                                        din_ptr[input_idx] += delta * weights[weight_idx];
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        // 4. 权重梯度: dw += dout_activated × col_buffer^T
+        //    计算方式: dw^T = col_buffer × dout_activated^T, 再转置
+        // 转置 dout_activated: [oc, col_cols] → [col_cols, oc]
+        std::vector<float> dout_t(col_cols * out_channels);
+        for (int oc = 0; oc < out_channels; ++oc) {
+            for (int s = 0; s < col_cols; ++s) {
+                dout_t[s * out_channels + oc] = dout_activated[oc * col_cols + s];
             }
+        }
+
+        // GEMM: dw_t [col_rows, oc] = col_buffer [col_rows, col_cols] × dout_t [col_cols, oc]
+        std::vector<float> dw_t(col_rows * out_channels, 0.0f);
+        core::gemm(col_rows, out_channels, col_cols,
+                   col_buffer.data(), col_cols,
+                   dout_t.data(), out_channels,
+                   dw_t.data(), out_channels,
+                   1.0f, 0.0f);
+
+        // 转置并累加: dw [oc, col_rows] += dw_t^T
+        for (int oc = 0; oc < out_channels; ++oc) {
+            for (int k = 0; k < col_rows; ++k) {
+                dw[oc * col_rows + k] += dw_t[k * out_channels + oc];
+            }
+        }
+
+        // 5. 输入梯度: din = col2im(weights^T × dout_activated)
+        // 转置 weights: [oc, col_rows] → [col_rows, oc]
+        std::vector<float> wt(col_rows * out_channels);
+        for (int oc = 0; oc < out_channels; ++oc) {
+            for (int k = 0; k < col_rows; ++k) {
+                wt[k * out_channels + oc] = weights[oc * col_rows + k];
+            }
+        }
+
+        // GEMM: grad_col [col_rows, col_cols] = wt [col_rows, oc] × dout_activated [oc, col_cols]
+        std::vector<float> grad_col(col_rows * col_cols, 0.0f);
+        core::gemm(col_rows, col_cols, out_channels,
+                   wt.data(), out_channels,
+                   dout_activated.data(), col_cols,
+                   grad_col.data(), col_cols,
+                   1.0f, 0.0f);
+
+        // col2im: 将列矩阵散回输入梯度
+        if (din_ptr) {
+            core::col2im(grad_col.data(), in_channels, input_height, input_width,
+                        kernel_size, kernel_size, stride, stride, padding, padding,
+                        din_ptr);
         }
     }
 }
