@@ -577,6 +577,12 @@ yolov8_network::forward_features(const std::vector<float>& input) {
 
     int batch_size = 1;
 
+    // 计算通道级并行线程数（单样本使用全部硬件线程）
+    auto& pool_ref = thread::get_pool();
+    int conv_threads = pool_ref.is_initialized()
+        ? static_cast<int>(std::thread::hardware_concurrency())
+        : 1;
+
     std::vector<std::vector<float>> layer_outputs;
     layer_outputs.push_back(input);
 
@@ -595,7 +601,7 @@ yolov8_network::forward_features(const std::vector<float>& input) {
                     layer_input = get_layer_output(layer_outputs, layer.from[0], li);
                 }
 
-                conv->forward(layer_input, batch_size);
+                conv->forward(layer_input, batch_size, conv_threads);
                 layer_output = conv->output;
                 break;
             }
@@ -609,7 +615,7 @@ yolov8_network::forward_features(const std::vector<float>& input) {
                     layer_input = get_layer_output(layer_outputs, layer.from[0], li);
                 }
 
-                c2f->forward(layer_input, layer_output, batch_size);
+                c2f->forward(layer_input, layer_output, batch_size, conv_threads);
                 break;
             }
             case layer_type::SPPF: {
@@ -622,7 +628,7 @@ yolov8_network::forward_features(const std::vector<float>& input) {
                     layer_input = get_layer_output(layer_outputs, layer.from[0], li);
                 }
 
-                sppf->forward(layer_input, layer_output, batch_size);
+                sppf->forward(layer_input, layer_output, batch_size, conv_threads);
                 break;
             }
             case layer_type::UPSAMPLE: {

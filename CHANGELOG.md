@@ -2,8 +2,30 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.8.6
+**最新版本**: 1.8.7
 **更新日期**: 2026-07-20
+
+---
+
+## [2026-07-20] (2) - **Backward-phase forward_features 通道级并行** 
+
+### 🚀 优化
+- **Backward 阶段 forward 通道级并行**：`forward_features()` 原调用 `forward()` → `forward_cpu()`（全串行），现检测线程池状态后传入 `conv_threads`，内部委托 `forward_to()` 做通道级并行 GEMM
+- **`forward_cpu()` 智能并行**：当 `num_threads > 1 && out_channels >= num_threads * 4` 时，自动切换到通道级并行路径，否则回退原串行路径
+- **num_threads 全链路透传**：`c2f_layer::forward()` / `sppf_layer::forward()` / `bottleneck_block::forward()` 全部添加 `num_threads` 参数并穿透到子层 conv
+- **默认兼容**：所有新增 `num_threads` 参数默认 `= 1`，不修改现有调用行为
+
+### 📁 文件变更
+- 修改：`include/AI/network/layers/conv_layer.h`（`forward`/`forward_cpu` 加 `num_threads` 参数）
+- 修改：`src/ai_network/layers/conv_layer.cpp`（`forward_cpu` 智能并行 + `forward` 透传）
+- 修改：`include/AI/network/Compatible/yolov8/layers/c2f_layer.h`（`bottleneck_block` + `c2f_layer` forward 链式透传）
+- 修改：`include/AI/network/Compatible/yolov8/layers/sppf_layer.h`（`forward` 透传 `num_threads`）
+- 修改：`include/AI/network/Compatible/yolov8/yolov8_network.h`（`forward_features` 计算 `conv_threads` 并传入各层）
+
+### 📝 技术要点
+- **影响范围**：backward 阶段（line 965/1167）、验证阶段（line 1265）、推理阶段（predict）共用 `forward_features`，一处优化受益全部
+- **实现策略**：不修改 `forward_features_to` 的 thread-safe 路径，仅在 `forward_features` 内部复用 `forward_to` 的通道级并行能力
+- **安全防护**：首次检测 `thread::get_pool().is_initialized()`，未初始化时 `conv_threads=1` 回退串行，无 crash 风险
 
 ---
 

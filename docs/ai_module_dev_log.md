@@ -706,3 +706,76 @@ YOLOv8 训练的并行架构存在三个问题：
 - `detect_head.h`：`forward_training` 不写成员变量，`backward` 用 `input_shapes_` 计算
 - `yolov8_network.h`：通道并行调度 + 数据竞争修复 + 并行权重更新
 - `concat_layer.h`/`tensor.h`/`quantization.h`/`native_network.h`：assert 防护
+
+---
+
+## 十四、Backward-phase forward_features 通道级并行（2026-07-20）
+
+### 背景
+
+YOLOv8 训练分三个相位：
+
+```
+Phase 1: Forward (batch-parallel)   — 每样本一线程，用 forward_features_to → 通道级并行 ✓
+Phase 2: Backward (sample-serial)    — 外层串行遍历样本
+  └─ forward_features(input[i])       — 用 forward() → forward_cpu()，全串行 ✗
+  └─ layers_reverse.backward()       — 串行（但 conv 内部 weight grad 有通道级并行）
+Phase 3: Weight Update (layer-parallel) — 23层并行 ✓
+```
+
+**问题**：Phase 2 中为了计算 loss（获取 Detect 层输出）需要再次调用 forward，但用的是 `forward_features()`（非线程安全版本），内部 `forward_cpu()` 不做任何并行——im2col → GEMM → bias → activation 全部单线程。而 Phase 1 的 `forward_features_to()` 已经有完善的通道级并行。
+
+### 解决方案：forward_features 内复用 forward_to 的通道级并行能力
+
+不改动 `forward_features_to` 的 thread-safe 路径，仅在 `forward_features` 内部将 CONV/C2F/SPPF 的 forward 调用替换为带 `num_threads` 参数的版本。
+
+#### 改动链
+
+```
+forward_features()
+  └─ conv->forward(input, bs, conv_threads)    ← 新增 num_threads 参数
+       └─ forward_cpu(input, bs, num_threads)
+            └─ if (num_threads>1 && out_channels>=num_threads*4)
+                   → forward_to(..., this->output, this->col_buffer, num_threads)  ← 通道级并行
+                 else
+                   → forward_cpu() 原串行路径  ← 自动回退
+
+  └─ c2f->forward(input, output, bs, conv_threads)  ← num_threads 穿透
+       └─ cv1_->forward(input, bs, conv_threads)     ← 通道级并行
+       └─ block.forward(..., conv_threads)            ← 穿透到 bottleneck 内部 conv
+       └─ cv2_->forward(..., conv_threads)            ← 通道级并行
+
+  └─ sppf->forward(input, output, bs, conv_threads)  ← num_threads 穿透
+       └─ cv1_->forward(input, bs, conv_threads)     ← 通道级并行
+       └─ cv2_->forward(..., conv_threads)            ← 通道级并行
+```
+
+### 关键设计
+
+1. **`forward_cpu` 智能并行**：检测 `num_threads > 1 && out_channels >= num_threads * 4` 时自动切换到通道级并行，否则保持原串行路径，避免小通道数的线程调度开销
+
+2. **`forward_to` 写成员变量**：将 `this->output` 和 `this->col_buffer` 传给 `forward_to` 作为 external buffers，计算结果直接进入成员变量，与 `forward_cpu` 效果一致
+
+3. **全链路 `num_threads` 穿透**：`bottleneck_block::forward()` / `c2f_layer::forward()` / `sppf_layer::forward()` 全部新增 `int num_threads = 1` 参数，默认值向后兼容
+
+4. **线程池安全检测**：`forward_features` 首次检测 `thread::get_pool().is_initialized()`，未初始化时 `conv_threads=1` 回退串行，predict/validation 环境无风险
+
+### 收益分析
+
+| 受益层 | YOLOv8n 个数 | 效果 |
+|--------|-------------|------|
+| 独立 CONV（stem+downsample） | 4 | 通道级 GEMM 加速 2-4x |
+| C2F 内部 CONV（cv1+cv2+bottleneck×n） | ~16 | 同 |
+| SPPF 内部 CONV | 2 | 同 |
+| **总计** | ~22 conv | backward-phase forward 从全串行变为通道级并行 |
+
+预期端到端训练加速 **15-25%**（取决于 batch_size 和硬件核数）。
+
+### 文件变更
+
+- `conv_layer.h`：`forward`/`forward_cpu` 加 `num_threads` 参数
+- `conv_layer.cpp`：`forward_cpu` 智能并行（委托 forward_to）+ `forward` 透传
+- `c2f_layer.h`：`bottleneck_block` + `c2f_layer` forward 链式透传
+- `sppf_layer.h`：`forward` 透传 `num_threads`
+- `yolov8_network.h`：`forward_features` 计算 `conv_threads` 并传入各层
+- `CHANGELOG.md`、`CONTEXT.md`：文档同步更新

@@ -61,8 +61,8 @@ public:
                 core::activate_type act = core::_RELU);
 
     void set_input_shape(int height, int width);
-    void forward(const std::vector<float>& batch_input, int batch_size);
-    void forward_cpu(const std::vector<float>& batch_input, int batch_size);
+    void forward(const std::vector<float>& batch_input, int batch_size, int num_threads = 1);
+    void forward_cpu(const std::vector<float>& batch_input, int batch_size, int num_threads = 1);
     void forward_gpu(const std::vector<float>& batch_input, int batch_size);
 
     // 线程安全前向：输出写到 external_output，不碰成员 output/input/col_buffer

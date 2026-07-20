@@ -99,7 +99,7 @@ void conv2d_layer::im2col(const float* input_ptr, int col_height, int col_width)
     }
 }
 
-void conv2d_layer::forward(const std::vector<float>& batch_input, int batch_size) {
+void conv2d_layer::forward(const std::vector<float>& batch_input, int batch_size, int num_threads) {
     if (input_height == 0 || input_width == 0) {
         print(MES::_err, "<AI_NET_CONV2D> 请先调用 set_input_shape 设置输入尺寸");
         return;
@@ -115,15 +115,15 @@ void conv2d_layer::forward(const std::vector<float>& batch_input, int batch_size
     if (backend == gpu::compute_backend::GPU) {
         forward_gpu(batch_input, batch_size);
     } else {
-        forward_cpu(batch_input, batch_size);
+        forward_cpu(batch_input, batch_size, num_threads);
     }
 #else
     // 无GPU后端时总是使用CPU
-    forward_cpu(batch_input, batch_size);
+    forward_cpu(batch_input, batch_size, num_threads);
 #endif
 }
 
-void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_size) {
+void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_size, int num_threads) {
     int col_rows = in_channels * kernel_size * kernel_size;
     int col_cols = output_height * output_width;
 
@@ -133,6 +133,13 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
            "conv2d forward_cpu: bias.size() != out_channels");
     assert(max_col_size_ >= static_cast<size_t>(col_rows) * col_cols &&
            "conv2d forward_cpu: col_buffer 容量不足，未预分配?");
+
+    // 通道级并行：委托给 forward_to，输出直接写入成员变量
+    if (num_threads > 1 && out_channels >= num_threads * 4) {
+        input.assign(batch_input.begin(), batch_input.end());
+        forward_to(batch_input, batch_size, this->output, this->col_buffer, num_threads);
+        return;
+    }
 
     input.assign(batch_input.begin(), batch_input.end());
     output.assign(batch_size * out_channels * output_height * output_width, 0.0f);

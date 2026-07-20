@@ -61,21 +61,23 @@ public:
     }
     
     void forward(const std::vector<float>& input, 
-                 std::vector<float>& output, int batch_size) {
+                 std::vector<float>& output, int batch_size,
+                 int num_threads = 1) {
         if (backend_ == AI::network::gpu::compute_backend::GPU) {
             forward_gpu(input, output, batch_size);
         } else {
-            forward_cpu(input, output, batch_size);
+            forward_cpu(input, output, batch_size, num_threads);
         }
     }
     
     void forward_cpu(const std::vector<float>& input,
-                     std::vector<float>& output, int batch_size) {
+                     std::vector<float>& output, int batch_size,
+                     int num_threads = 1) {
         assert(static_cast<int>(input.size()) == batch_size * in_channels_ * input_height_ * input_width_ &&
                "bottleneck forward_cpu: input.size() 不匹配");
 
-        cv1_->forward(input, batch_size);
-        cv2_->forward(cv1_->output, batch_size);
+        cv1_->forward(input, batch_size, num_threads);
+        cv2_->forward(cv1_->output, batch_size, num_threads);
         output = cv2_->output;
         if (shortcut_ && in_channels_ == out_channels_) {
             for (size_t i = 0; i < output.size(); ++i) {
@@ -236,16 +238,18 @@ public:
     }
     
     void forward(const std::vector<float>& batch_input,
-                 std::vector<float>& batch_output, int batch_size) {
+                 std::vector<float>& batch_output, int batch_size,
+                 int num_threads = 1) {
         if (backend_ == AI::network::gpu::compute_backend::GPU) {
             forward_gpu(batch_input, batch_output, batch_size);
         } else {
-            forward_cpu(batch_input, batch_output, batch_size);
+            forward_cpu(batch_input, batch_output, batch_size, num_threads);
         }
     }
     
     void forward_cpu(const std::vector<float>& batch_input,
-                     std::vector<float>& batch_output, int batch_size) {
+                     std::vector<float>& batch_output, int batch_size,
+                     int num_threads = 1) {
         int hidden_channels = static_cast<int>(out_channels_ * expansion_);
         int spatial_size = input_height_ * input_width_;
         int block_bytes = hidden_channels * spatial_size;
@@ -255,8 +259,8 @@ public:
 
         input_ = batch_input;
 
-        // CV1: 分割卷积
-        cv1_->forward(batch_input, batch_size);
+        // CV1: 分割卷积（通道级并行）
+        cv1_->forward(batch_input, batch_size, num_threads);
 
         // 分割为两部分（连续内存块拷贝）
         std::vector<float> split_a(batch_size * block_bytes);
@@ -279,7 +283,7 @@ public:
         std::vector<float> current = block_outputs[1];
         for (auto& block : blocks_) {
             std::vector<float> block_out;
-            block.forward(current, block_out, batch_size);
+            block.forward(current, block_out, batch_size, num_threads);
             block_outputs.push_back(std::move(block_out));
             current = block_outputs.back();
         }
@@ -304,8 +308,8 @@ public:
             }
         }
 
-        // CV2: 合并
-        cv2_->forward(concat_out, batch_size);
+        // CV2: 合并（通道级并行）
+        cv2_->forward(concat_out, batch_size, num_threads);
         batch_output = cv2_->output;
     }
 

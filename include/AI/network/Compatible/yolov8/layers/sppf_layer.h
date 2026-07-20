@@ -60,23 +60,25 @@ public:
     }
     
     void forward(const std::vector<float>& batch_input,
-                 std::vector<float>& batch_output, int batch_size) {
+                 std::vector<float>& batch_output, int batch_size,
+                 int num_threads = 1) {
         if (backend_ == AI::network::gpu::compute_backend::GPU) {
             forward_gpu(batch_input, batch_output, batch_size);
         } else {
-            forward_cpu(batch_input, batch_output, batch_size);
+            forward_cpu(batch_input, batch_output, batch_size, num_threads);
         }
     }
     
     void forward_cpu(const std::vector<float>& batch_input,
-                     std::vector<float>& batch_output, int batch_size) {
+                     std::vector<float>& batch_output, int batch_size,
+                     int num_threads = 1) {
         int spatial_size = input_height_ * input_width_;
 
         assert(static_cast<int>(batch_input.size()) == batch_size * in_channels_ * spatial_size &&
                "sppf forward_cpu: batch_input.size() 不匹配");
 
         input_ = batch_input;
-        cv1_->forward(batch_input, batch_size);
+        cv1_->forward(batch_input, batch_size, num_threads);
 
         assert(static_cast<int>(cv1_->output.size()) == batch_size * hidden_channels_ * spatial_size &&
                "sppf forward_cpu: cv1_->output.size() 不匹配");
@@ -110,7 +112,7 @@ public:
             std::copy(p1_ptr, p1_ptr + block, dst + 3 * block);
         }
 
-        cv2_->forward(concat_out, batch_size);
+        cv2_->forward(concat_out, batch_size, num_threads);
         batch_output = cv2_->output;
     }
 
