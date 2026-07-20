@@ -67,8 +67,21 @@ if(MSVC)
     add_compile_options("/utf-8")
     # /MP: 默认启用多进程（多线程）编译，加速构建
     add_compile_options("/MP")
-    # /FS: 强制同步 PDB 写入，解决 /MP + /Zi 的 C1041 竞争问题
+    # /FS: 强制同步 PDB 写入，解决 /MP + /Zi 的竞争问题
     add_compile_options("/FS")
+
+    # AddressSanitizer (ASan) 配置：检测内存越界、堆损坏等问题
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND MYLIB_ENABLE_ASAN)
+        # 开启 AddressSanitizer
+        add_compile_options("/fsanitize=address")
+
+        # 必须关闭 /RTC (栈帧检查) 和 /INCREMENTAL (增量链接)，否则与 ASan 冲突
+        string(REPLACE "/RTC1" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+        string(REPLACE "/RTC" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /INCREMENTAL:NO")
+
+        message(STATUS "✅ AddressSanitizer (ASan) 已开启！")
+    endif()
 endif()
 
 # ==============================================================================

@@ -271,6 +271,21 @@ public:
         int concat_channels = (n_blocks_ + 2) * hidden_channels;
         std::vector<float> concat_out(batch_size * concat_channels * spatial_size);
         
+        // 调试：输出concat参数
+        print(MES::_inf, "<C2f concat> batch_size=" + std::to_string(batch_size) +
+              " concat_channels=" + std::to_string(concat_channels) +
+              " spatial_size=" + std::to_string(spatial_size) +
+              " block_outputs.size=" + std::to_string(block_outputs.size()));
+        
+        // 验证block_outputs大小
+        for (size_t i = 0; i < block_outputs.size(); ++i) {
+            size_t expected_size = static_cast<size_t>(batch_size) * hidden_channels * spatial_size;
+            if (block_outputs[i].size() != expected_size) {
+                print(MES::_err, "<C2f concat> block_outputs[" + std::to_string(i) + "]大小不匹配: 实际=" +
+                      std::to_string(block_outputs[i].size()) + " 期望=" + std::to_string(expected_size));
+            }
+        }
+        
         for (int b = 0; b < batch_size; ++b) {
             for (size_t i = 0; i < block_outputs.size(); ++i) {
                 for (int c = 0; c < hidden_channels; ++c) {
@@ -279,6 +294,19 @@ public:
                                      c * spatial_size + s;
                         int dst_idx = b * concat_channels * spatial_size + 
                                      (i * hidden_channels + c) * spatial_size + s;
+                        
+                        // 边界检查
+                        if (src_idx >= static_cast<int>(block_outputs[i].size())) {
+                            print(MES::_err, "<C2f concat> src_idx越界: i=" + std::to_string(i) +
+                                  " src_idx=" + std::to_string(src_idx) + " size=" + std::to_string(block_outputs[i].size()));
+                            continue;
+                        }
+                        if (dst_idx >= static_cast<int>(concat_out.size())) {
+                            print(MES::_err, "<C2f concat> dst_idx越界: dst_idx=" + std::to_string(dst_idx) +
+                                  " size=" + std::to_string(concat_out.size()));
+                            continue;
+                        }
+                        
                         concat_out[dst_idx] = block_outputs[i][src_idx];
                     }
                 }

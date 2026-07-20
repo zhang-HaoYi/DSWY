@@ -4,8 +4,11 @@
 // GPU后端条件编译说明：
 // MYLIB_GPU_BACKEND_AVAILABLE 宏由 CMake 传递（检测 GLEW + OpenGL）
 // 与 ai_network_gpu 模块的编译条件保持一致
+//
+// 2026-07-20: 集成高性能 GEMM 算法，替换朴素嵌套循环
 
 #include "AI/network/layers/dense_layer.h"
+#include "AI/network/core/gemm.h"
 #include <algorithm>
 #include <random>
 
@@ -36,19 +39,38 @@ void dense_layer::forward_cpu(const std::vector<float>& batch_input, int batch_s
     pre_activation.resize(batch_size * out_size);
     output.resize(batch_size * out_size);
 
-    for (int b = 0; b < batch_size; ++b) {
-        const float* x = &batch_input[b * in_size];
-        float* pre = &pre_activation[b * out_size];
-        float* y = &output[b * out_size];
+    // 使用高性能GEMM进行矩阵乘法
+    // 输入矩阵: [batch_size] x [in_size]
+    // 权重矩阵: [in_size] x [out_size]
+    // 输出矩阵: [batch_size] x [out_size]
 
-        for (int j = 0; j < out_size; ++j) {
-            float sum = use_bias ? bias[j] : 0.0f;
-            for (int i = 0; i < in_size; ++i) {
-                sum += x[i] * weights[i * out_size + j];
-            }
-            pre[j] = sum;
-            y[j] = apply_activation ? core::activate(sum, act_type) : sum;
+    // 步骤1: GEMM矩阵乘法（使用高性能实现）
+    auto gemm_result = core::gemm(
+        batch_size, out_size, in_size,
+        batch_input.data(), in_size,         // A: batch_size x in_size
+        weights.data(), out_size,             // B: in_size x out_size
+        pre_activation.data(), out_size,      // C: batch_size x out_size
+        1.0f, 0.0f
+    );
+
+    if (!gemm_result) {
+        print(MES::_err, "<AI_NET_DENSE> GEMM失败: " + gemm_result.error_msg);
+        return;
+    }
+
+    // 步骤2: 添加偏置
+    if (use_bias) {
+        core::add_bias_to_matrix(batch_size, out_size, pre_activation.data(), out_size, bias.data());
+    }
+
+    // 步骤3: 应用激活函数
+    if (apply_activation) {
+        for (int i = 0; i < batch_size * out_size; ++i) {
+            output[i] = core::activate(pre_activation[i], act_type);
         }
+    } else {
+        // 不应用激活函数，直接复制
+        output = pre_activation;
     }
 }
 

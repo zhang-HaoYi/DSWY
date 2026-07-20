@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.8.2 (2026-07-19) |
-| 活跃开发 | YOLOv8 网络 from 索引修复与前向传播重构；test_yolov8 三后端对比 |
+| 最新版本 | 1.8.4 (2026-07-20) |
+| 活跃开发 | **bias Broadcasting关键修复**；col_buffer预分配；im2col索引统一；内存安全增强 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | 无 |
 
@@ -15,6 +15,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **AI 模块关键Bug修复** | ✅ | **bias Broadcasting错误修复**（`matrix[i*ldc+j] += bias[i]`而非`bias[j]`）；col_buffer预分配防止GEMM访问错误；AddressSanitizer验证通过 |
+| AI 模块 Im2Col + GEMM 优化 | ✅ | 核心组件gemm.h/im2col.h实现；conv_layer全连接层集成；1x1卷积特判优化；内存安全增强（5个致命坑排查）；防御性检查（边界断言、指针验证） |
 | NDJSON 训练集兼容 | ✅ | ndjson_converter 解析/转换/缓存；YOLO→COCO 坐标转换；dataset_paths 路径管理；图像下载 |
 | Network SSL/TLS 支持 | ✅ | http_connection HTTPS 连接；ssl_context OpenSSL 集成；tcp_client DNS 解析；http_client download/upload/execute 全通道 SSL 感知；CMake 链接 OpenSSL |
 | GPU 后端全量测试 | ✅ | test_all_gpu.cpp：16项测试全部通过（OpenGL+DX12双后端）；修复GLSL shader uniform命名/类型、OpenGL内存屏障、dispatch参数 |
@@ -93,13 +95,13 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 ## AI 模块算力优化路线图
 
-| 阶段 | 目标 | 关键技术 | 依赖 |
-|------|------|----------|------|
-| 1. Im2Col + GEMM | 实现并验证标准卷积计算流程 | im2col 矩阵展开 + 通用矩阵乘法 | 无 |
-| 2. Data Packing + 线程池 | 矩阵分块布局 + 多核并行调度 | packing 缓存友好布局 + 工作窃取线程池 | 阶段 1 |
-| 3. AVX2 微内核 | x86 SIMD 加速 GEMM 核心 | AV2 向量指令 + 寄存器分块 | 阶段 2 |
-| 4. 算子融合 + 内存池 | 减少 kernel launch 和内存分配开销 | Conv+BN+ReLU 螃合 + arena allocator | 阶段 3 |
-| 5. GPU Shader 优化 | DX12/OpenGL 计算着色器加速 | Tile-Based 卷积 / Winograd 变换 / Texture 采样 | 阶段 4 |
+| 阶段 | 目标 | 关键技术 | 依赖 | 状态 |
+|------|------|----------|------|------|
+| 1. Im2Col + GEMM | 实现并验证标准卷积计算流程 | im2col 矩阵展开 + 通用矩阵乘法 | 无 | ✅ |
+| 2. Data Packing + 线程池 | 矩阵分块布局 + 多核并行调度 | packing 缓存友好布局 + 工作窃取线程池 | 阶段 1 | 待启动 |
+| 3. AVX2 微内核 | x86 SIMD 加速 GEMM 核心 | AV2 向量指令 + 寄存器分块 | 阶段 2 | 待启动 |
+| 4. 算子融合 + 内存池 | 减少 kernel launch 和内存分配开销 | Conv+BN+ReLU 螃合 + arena allocator | 阶段 3 | 待启动 |
+| 5. GPU Shader 优化 | DX12/OpenGL 计算着色器加速 | Tile-Based 卷积 / Winograd 变换 / Texture 采样 | 阶段 4 | 待启动 |
 
 ## 技术架构
 

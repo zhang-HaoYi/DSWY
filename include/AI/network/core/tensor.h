@@ -11,6 +11,7 @@
 
 #include "quantization.h"
 #include "error.h"
+#include "gemm.h"  // 集成高性能GEMM算法
 #include <vector>
 #include <string>
 #include <cstdint>
@@ -326,7 +327,7 @@ public:
         return result<float>::success(sum);
     }
 
-    // 矩阵乘法（2D 张量）
+    // 矩阵乘法（2D 张量）- 使用高性能GEMM算法
     result<tensor_data> matmul(const tensor_data& other) const {
         if (m_shape.ndim() != 2 || other.m_shape.ndim() != 2) {
             return result<tensor_data>::failure(
@@ -347,14 +348,19 @@ public:
         tensor_data out;
         out.resize(result_shape, m_dtype);
 
-        for (size_t i = 0; i < M; ++i) {
-            for (size_t j = 0; j < N; ++j) {
-                float sum = 0.0f;
-                for (size_t k = 0; k < K; ++k) {
-                    sum += this->at({i, k}) * other.at({k, j});
-                }
-                out.at({i, j}) = sum;
-            }
+        // 使用高性能GEMM算法
+        auto gemm_result = core::gemm(
+            static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+            m_data.data(), static_cast<int>(K),
+            other.m_data.data(), static_cast<int>(N),
+            out.m_data.data(), static_cast<int>(N),
+            1.0f, 0.0f
+        );
+
+        if (!gemm_result.success) {
+            return result<tensor_data>::failure(
+                network_error::invalid_operation,
+                "GEMM运算失败: " + gemm_result.error_msg);
         }
 
         return result<tensor_data>::success(std::move(out));

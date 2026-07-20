@@ -2,8 +2,85 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.8.2
-**更新日期**: 2026-07-19
+**最新版本**: 1.8.4
+**更新日期**: 2026-07-20
+
+---
+
+## [2026-07-20] - **关键修复**：bias Broadcasting加法错误（导致heap-buffer-overflow）
+
+### 🐛 严重Bug修复
+- **bias Broadcasting加法实现错误**：修复 `add_bias_to_matrix` 函数中的致命bug
+  - **错误实现**：`matrix[i * ldc + j] += bias[j]`（导致越界访问）
+  - **正确实现**：`matrix[i * ldc + j] += bias[i]`（正确的Broadcasting语义）
+  - **影响**：当 `j >= M` 时访问 `bias[j]` 越界，导致ASan报错：`heap-buffer-overflow on 256-byte region`
+  - **修复原理**：matrix是[M, N]，bias是[M]，对每个输出通道i，所有空间位置j都加上bias[i]
+
+### 🔧 相关修复
+- **col_buffer预分配**：在 `forward_cpu` 开头立即预分配，防止未分配内存导致GEMM访问错误
+- **im2col索引计算统一**：所有实现使用 `col_idx = col_row * col_cols + col_col`
+- **日志优化**：将多次print合并为一次输出，降低为LOG级别
+
+### 📁 文件变更
+- 修改：`include/AI/network/core/gemm.h`（bias Broadcasting修复）
+- 修改：`src/ai_network/layers/conv_layer.cpp`（col_buffer预分配 + 日志优化）
+- 修改：`include/AI/network/core/im2col.h`（索引计算统一）
+
+---
+
+## [2026-07-20] - im2col 索引计算修复（防止 heap-buffer-overflow）
+
+### Bug 修复
+- **im2col 索引计算统一化**：修复所有 im2col 实现中的索引计算不一致问题，防止 heap-buffer-overflow
+  - 在函数开头计算 `col_cols = output_height * output_width`
+  - 所有索引计算统一使用 `col_idx = col_row * col_cols + col_col`
+  - 修复了 `im2col_naive`、`im2col_avx`、`im2col_fast`、`col2im_naive` 四个函数
+- **防御性断言**：添加索引范围断言 `assert(col_idx >= 0 && col_idx < col_rows * col_cols)`
+  - AVX 批量处理版本添加批量断言：`assert(col_idx + 7 < col_rows * col_cols)`
+
+### 内存安全增强
+- 防止索引计算错误导致的内存越界访问
+- 确保所有循环中的索引计算一致性
+- 添加头文件 `<cassert>` 支持断言机制
+
+### 文件变更
+- 修改：`include/AI/network/core/im2col.h`（索引计算修复 + 防御性断言）
+
+---
+
+## [2026-07-20] - AI 模块网络框架核心算法优化（阶段1：Im2Col + GEMM）
+
+### 新增功能
+- **高性能 GEMM 算法**：朴素实现通用矩阵乘法，手写无第三方依赖，支持任意维度矩阵运算
+- **im2col 矩阵展开**：标准卷积到矩阵乘法的转换，支持任意 kernel/stride/padding 组合
+- **1x1 卷积特判优化**：跳过 im2col，直接将输入作为矩阵进行 GEMM，减少内存拷贝和计算开销
+- **全连接层 GEMM 集成**：fc_layer::forward_cpu 使用 GEMM 替代朴素循环
+- **tensor::matmul GEMM 集成**：张量矩阵乘法使用统一 GEMM 接口
+
+### 内存安全增强
+- **output 数组清零验证**：抽样检查头部和尾部元素，确保清零成功
+- **col_buffer 分配验证**：严格验证 im2col 输出矩阵尺寸，防止越界访问
+- **Input 内存布局验证**：打印前5元素检查连续性，防止内存错位读取
+- **权重大小匹配验证**：检查权重数组大小是否符合卷积层参数
+- **边界断言系统**：im2col 内层循环添加边界检查，防止 Heap Buffer Overrun
+
+### 性能优化
+- **分块 GEMM**：32x32 分块提升缓存命中率
+- **寄存器优化**：内部循环使用局部变量减少内存访问
+- **循环展开提示**：手动提示编译器展开关键循环
+- **内存屏障同步**：确保 GPU 后端内存操作完成
+
+### 已知问题
+- **训练过程崩溃**：test_yolov8 训练时偶发内存访问违规，疑似深层内存管理问题或架构设计缺陷
+- **诊断建议**：需使用 AddressSanitizer 检测内存越界，或简化测试用例逐步排查
+
+### 文件变更
+- 新增：`include/AI/network/core/gemm.h`（高性能 GEMM 实现）
+- 新增：`include/AI/network/core/im2col.h`（im2col 矩阵展开）
+- 修改：`src/ai_network/layers/conv_layer.cpp`（集成 GEMM + im2col + 1x1 优化）
+- 修改：`src/ai_network/layers/fc_layer.cpp`（全连接层 GEMM 集成）
+- 修改：`src/ai_network/core/tensor.cpp`（matmul GEMM 集成）
+- 新增：`test/test_gemm_im2col.cpp`（单元测试，验证矩阵运算正确性）
 
 ---
 

@@ -31,6 +31,7 @@ option(MYLIB_INSTALL "安装目标" ON)
 option(MYLIB_ENABLE_GPU "启用GPU支持" ON)
 option(MYLIB_ENABLE_PYTHON "启用Python绑定" ON)
 option(MYLIB_PARSER_ENABLE_JS "启用HTML解析器JS引擎集成" OFF)
+option(MYLIB_ENABLE_ASAN "启用 AddressSanitizer (仅 Debug 模式)" OFF)
 
 # JS 引擎选择（仅在 MYLIB_PARSER_ENABLE_JS=ON 时生效）
 # 默认使用 quickjs-ng，支持 quickjs / quickjs-ng 两种后端

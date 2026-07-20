@@ -2,10 +2,21 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.7.7
-**更新日期**: 2026-07-18
+**版本**: 1.8.4
+**更新日期**: 2026-07-20
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
+
+## 最新更新
+
+### [2026-07-20] - 关键修复：AI模块bias Broadcasting错误
+- 🐛 **严重Bug修复**：修复 `add_bias_to_matrix` 函数中的bias Broadcasting错误
+  - 错误实现：`matrix[i*ldc+j] += bias[j]`（导致heap-buffer-overflow）
+  - 正确实现：`matrix[i*ldc+j] += bias[i]`（正确的Broadcasting语义）
+- ✅ 通过AddressSanitizer验证，解决程序崩溃问题
+- 🔧 相关修复：col_buffer预分配、im2col索引统一、日志优化
+
+详细变更见 [CHANGELOG.md](CHANGELOG.md)
 
 ## 快速开始
 
@@ -144,6 +155,7 @@ cmake --preset x64-debug-manifest
 | `MYLIB_VCPKG_MANIFEST_MODE` | `AUTO` | vcpkg 清单模式：`AUTO`/`ON`/`OFF` |
 | `MYLIB_BUILD_EXAMPLES` | `ON` | 是否构建示例程序 |
 | `MYLIB_BUILD_TESTS` | `OFF` | 是否构建测试 |
+| `MYLIB_ENABLE_ASAN` | `OFF` | Debug 模式下启用 AddressSanitizer（内存越界检测） |
 
 ### 构建目标
 
@@ -606,8 +618,16 @@ cmake --build build --target docker-helper
 启用测试构建：
 
 ```bash
+# 配置并启用测试
 cmake -B build -S . -DMYLIB_BUILD_TESTS=ON
-cmake --build build --target ALL_BUILD
+
+# 构建全部测试
+cmake --build build --config Debug --target ALL_BUILD
+
+# 或构建单个测试目标（如 test_yolov8）
+cmake --build build --config Debug --target test_yolov8
+
+# 运行全部测试
 ctest -C Debug --test-dir build --output-on-failure
 ```
 
@@ -651,7 +671,7 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.7.7 (2026-07-18)
+**最新版本**: 1.8.2 (2026-07-19)
 
 | 日期 | 更新内容 |
 |------|----------|
