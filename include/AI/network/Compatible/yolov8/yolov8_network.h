@@ -902,16 +902,28 @@ inline train_result yolov8_network::train(
         float epoch_loss = 0.0f;
         auto epoch_start = std::chrono::high_resolution_clock::now();
 
+        // ========== 阶段1：并行前向传播 ==========
+        std::vector<std::vector<float>> all_predictions(batch_size);
+        std::vector<std::vector<std::vector<float>>> per_sample_bufs(batch_size);
+        std::vector<thread::task_token<void>> fwd_tokens;
+        fwd_tokens.reserve(batch_size);
+
         for (int i = 0; i < batch_size; ++i) {
-            // 前向传播
-            std::vector<std::vector<float>> feature_maps = forward_features(inputs[i]);
+            fwd_tokens.push_back(pool.submit([this, i, &inputs, &all_predictions, &per_sample_bufs]() {
+                auto feature_maps = forward_features_to(inputs[i], per_sample_bufs[i]);
+                if (!feature_maps.empty()) {
+                    all_predictions[i] = std::move(feature_maps.back());
+                }
+            }));
+        }
+        for (auto& t : fwd_tokens) t.get();
+        per_sample_bufs.clear();
+        per_sample_bufs.shrink_to_fit();
 
-            std::vector<float> predictions;
-            if (!feature_maps.empty()) {
-                predictions = feature_maps.back();
-            }
+        // ========== 阶段2：串行反向传播 + 权重更新 ==========
+        for (int i = 0; i < batch_size; ++i) {
+            const auto& predictions = all_predictions[i];
 
-            // 计算损失
             float sample_loss = 0.0f;
             if (!predictions.empty()) {
                 float pred_mean = 0.0f;
@@ -925,7 +937,9 @@ inline train_result yolov8_network::train(
             }
             epoch_loss += sample_loss;
 
-            // 反向传播
+            // 反向传播需要 conv 内部状态
+            forward_features(inputs[i]);
+
             std::vector<float> current_grad(predictions.size(), 0.0f);
             if (!predictions.empty()) {
                 float pred_mean = 0.0f;
@@ -984,7 +998,6 @@ inline train_result yolov8_network::train(
                 }
             }
 
-            // 权重更新
             for (auto& lyr : layers_) {
                 if (lyr.type == layer_type::CONV) {
                     auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
