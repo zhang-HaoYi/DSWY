@@ -903,27 +903,27 @@ inline train_result yolov8_network::train(
         auto epoch_start = std::chrono::high_resolution_clock::now();
 
         // ========== 阶段1：并行前向传播 ==========
-        std::vector<std::vector<float>> all_predictions(batch_size);
+        auto all_predictions = std::make_shared<std::vector<std::vector<float>>>(batch_size);
         auto per_sample_bufs = std::make_shared<std::vector<std::vector<std::vector<float>>>>(batch_size);
         std::vector<thread::task_token<void>> fwd_tokens;
         fwd_tokens.reserve(batch_size);
 
         for (int i = 0; i < batch_size; ++i) {
-            fwd_tokens.push_back(pool.submit([this, i, &inputs, &all_predictions, per_sample_bufs]() {
+            fwd_tokens.push_back(pool.submit([this, i, &inputs, all_predictions, per_sample_bufs]() {
                 auto feature_maps = forward_features_to(inputs[i], (*per_sample_bufs)[i]);
                 if (!feature_maps.empty()) {
-                    all_predictions[i] = std::move(feature_maps.back());
+                    (*all_predictions)[i] = std::move(feature_maps.back());
                 }
             }));
         }
         for (auto& t : fwd_tokens) t.get();
-        // 强制释放所有缓冲区
+        // token.get() 已阻塞，所有线程已退出，安全释放
         std::vector<std::vector<std::vector<float>>>().swap(*per_sample_bufs);
         per_sample_bufs.reset();
 
         // ========== 阶段2：串行反向传播 + 权重更新 ==========
         for (int i = 0; i < batch_size; ++i) {
-            const auto& predictions = all_predictions[i];
+            const auto& predictions = (*all_predictions)[i];
 
             float sample_loss = 0.0f;
             if (!predictions.empty()) {
