@@ -473,109 +473,21 @@ private:
         }
     }
 
-    // 运行验证（随机抽取图片并绘制检测框+标签）
-    static void run_validation(
+    // 验证结果结构
+    struct validation_result {
+        float val_loss = 0.0f;
+        int processed = 0;
+        int saved_images = 0;
+    };
+
+    // 运行验证（声明，实现在 network.h 中，需要完整的 network 类定义）
+    static validation_result run_validation(
         AI::network::network& net_ref,
         AI::network::api::dataset_base* ds_ptr,
         const AI::network::api::full_training_config& cfg,
         const std::filesystem::path& out_dir,
         int ep
-    ) {
-        print(MES::_inf, "  [验证] epoch {}", ep);
-
-        int val_count = cfg.val_images;
-        if (val_count <= 0) {
-            int auto_count = static_cast<int>(ds_ptr->size() / 10);
-            val_count = (auto_count < 1) ? 1 : ((auto_count > 10) ? 10 : auto_count);
-        }
-        int ds_size = static_cast<int>(ds_ptr->size());
-        if (val_count > ds_size) val_count = ds_size;
-
-        std::vector<int> indices(ds_ptr->size());
-        std::iota(indices.begin(), indices.end(), 0);
-        std::mt19937 rng(42 + ep);
-        std::shuffle(indices.begin(), indices.end(), rng);
-        indices.resize(val_count);
-
-        std::string dset_name = dataset_paths::extract_dataset_name(cfg.dataset_path);
-        auto imgs_dir = dataset_paths::get_images_dir(dset_name);
-        auto coco_p = dataset_paths::get_coco_annotations_path(dset_name);
-
-        auto val_d = out_dir / "validation" / ("epoch_" + std::to_string(ep));
-        std::filesystem::create_directories(val_d);
-
-        auto coco_imgs = load_coco_images(coco_p, ds_size);
-
-        // 加载类别名称（从 NDJSON 元数据）
-        auto class_names = load_class_names(cfg.dataset_path);
-
-        const std::vector<std::array<unsigned char, 3>> colors = {
-            {220, 80, 60}, {60, 200, 60}, {60, 80, 220},
-            {220, 200, 60}, {200, 60, 200}, {60, 200, 200},
-        };
-
-        int saved = 0;
-        for (int ix : indices) {
-            if (ix >= static_cast<int>(coco_imgs.size())) continue;
-            const auto& ii = coco_imgs[ix];
-            auto ip = imgs_dir / ii.file_name;
-            if (!std::filesystem::exists(ip)) continue;
-
-            int w, h, ch;
-            unsigned char* px = stbi_load(ip.string().c_str(), &w, &h, &ch, 3);
-            if (!px) continue;
-
-            for (const auto& bx : ii.boxes) {
-                int ci = static_cast<int>(bx[0]);
-                int x1 = static_cast<int>(bx[1]);
-                int y1 = static_cast<int>(bx[2]);
-                int x2 = static_cast<int>(bx[1] + bx[3]);
-                int y2 = static_cast<int>(bx[2] + bx[4]);
-                auto color = colors[ci % colors.size()];
-                draw_rect(px, w, h, x1, y1, x2, y2, color, 3);
-
-                // 绘制标签文本（类别名 + 置信度 GT）
-                std::string label;
-                auto it = class_names.find(ci);
-                if (it != class_names.end()) {
-                    label = it->second;
-                } else {
-                    label = "cls" + std::to_string(ci);
-                }
-                label += " GT";
-
-                // 标签背景
-                int text_w = static_cast<int>(label.size()) * 6;
-                int text_h = 9;
-                int label_x = x1;
-                int label_y = y1 - text_h - 2;
-                if (label_y < 0) label_y = y1 + 2;
-                if (label_x + text_w > w) label_x = w - text_w - 1;
-                if (label_x < 0) label_x = 0;
-
-                // 绘制半透明背景
-                for (int py = label_y; py < label_y + text_h && py < h; ++py) {
-                    for (int px2 = label_x; px2 < label_x + text_w && px2 < w; ++px2) {
-                        int off = (py * w + px2) * 3;
-                        px[off] = 0;
-                        px[off+1] = 0;
-                        px[off+2] = 0;
-                    }
-                }
-
-                draw_text(px, w, h, label_x + 1, label_y + 1, label, color, 1);
-            }
-
-            auto on = "val_" + std::to_string(ix) + "_" + ii.file_name;
-            auto op = val_d / on;
-            op.replace_extension(".bmp");
-            save_bmp(op, w, h, px);
-            stbi_image_free(px);
-            ++saved;
-        }
-
-        print(MES::_inf, "  [验证] 已保存 {} 张标定图到 {}", saved, val_d.string());
-    }
+    );
 
     // ========== BMP 图像工具 ==========
 

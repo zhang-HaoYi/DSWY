@@ -40,9 +40,17 @@ public:
     std::vector<float> input;
     std::vector<float> output;
     std::vector<float> col_buffer;
+    size_t max_col_size_;  // col_buffer 预分配的最大尺寸（字节数/float数）
 
     std::vector<float> dw;
     std::vector<float> db;
+
+    // backward 预分配缓冲区（避免每 batch 反复 new/delete）
+    std::vector<float> bw_dout_activated_;  // [out_channels * output_h * output_w]
+    std::vector<float> bw_dout_t_;          // [col_cols * out_channels]
+    std::vector<float> bw_wt_;              // [col_rows * out_channels]
+    std::vector<float> bw_grad_col_;        // [col_rows * col_cols]
+    size_t bw_buf_size_;                    // 已分配的尺寸（元素数）
 
     core::activate_type act_type;
 
@@ -58,11 +66,14 @@ public:
     void forward_gpu(const std::vector<float>& batch_input, int batch_size);
 
     // 线程安全前向：输出写到 external_output，不碰成员 output/input/col_buffer
+    // num_threads: 通道级并行线程数，1=串行，>1=按输出通道切片并行 GEMM
     void forward_to(const std::vector<float>& batch_input, int batch_size,
                     std::vector<float>& external_output,
-                    std::vector<float>& external_col_buffer);
+                    std::vector<float>& external_col_buffer,
+                    int num_threads = 1);
 
-    void backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size);
+    void backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size,
+                  int num_threads = 1);
     void update_weights(float learning_rate);
     void init_weights(std::function<float(int, int)> initializer = nullptr);
 

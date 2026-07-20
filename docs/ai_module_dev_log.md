@@ -645,3 +645,64 @@ train_result result = yolo.fit(dataset, config);
 - [ ] P1：COCO加载器完善（预计3小时）
 - [ ] P2：单元测试编写（预计2小时）
 - [ ] P3：文档更新（开发手册 + CHANGELOG）
+
+---
+
+## 十三、Conv 通道级并行 + 多线程架构修复（2026-07-20）
+
+### 背景
+YOLOv8 训练的并行架构存在三个问题：
+1. 原始代码的并行权重更新被改为串行 for 循环，导致 CPU 利用率下降
+2. `forward_features_to` 并行路径中多线程同时调 `set_input_shapes` 写成员变量，数据竞争
+3. Conv 层的 GEMM 是纯串行的，batch_size=5 时只有5个线程干活
+
+### 解决方案：两级并行架构
+
+**第一级：批次并行**
+- 每个样本的 `forward_features_to` 提交到线程池
+- `batch_size=5` → 5个样本同时 forward
+
+**第二级：通道级 GEMM 并行**
+- Conv `forward_to` 按输出通道切片，多线程并行 GEMM
+- im2col 只做一次（所有线程共享）
+- 权重矩阵 `[out_channels, col_rows]` 按行切片 → 连续内存无竞争
+- `conv_threads = max(1, hardware_concurrency / batch_size)` 自动适配
+
+**并行权重更新**
+- 23层 `update_weights` 并行提交到线程池
+
+### 关键修复
+
+**数据竞争**：
+- `set_input_shapes` 从 `forward_features_to` 移至 `compute_layer_shapes` 初始化时一次性设好
+- CONCAT/DETECT 的 shapes 在网络构建时确定，后续只读
+
+**内存安全**：
+- `col_buffer` 预分配+复用（`set_input_shape` 时分配最大尺寸）
+- Conv backward 5个局部 vector → 4个预分配成员变量
+- 全量 assert 防护（memcpy/权重访问处）
+
+**线程池统一**：
+- 前向/反向/权重更新全部走 `pool.submit()`，不直接创建 `std::thread`
+
+### 数据竞争修复（追加）
+
+**Detect forward_training 成员变量竞争**：
+- `detect_head::forward_training()` 写 `feature_map_sizes_` 和 `training_output_` 成员变量
+- 多个样本并行 forward 时同时写同一个 detect 实例 → 数据竞争
+- **修复**：`forward_training` 不再写任何成员变量（只写 per-sample 的 `output` 参数）
+- `backward` 去掉 `feature_map_sizes_` 依赖，直接用 `input_shapes_` 计算梯度分割大小
+- `training_output_` 是死代码（设了但从不读），一并清理
+
+**并行路径安全确认**：
+- `forward_to` 对所有层类型（Conv/C2f/SPPF/Upsample）不写成员变量 → 并行安全
+- `forward_features_to` 的 CONCAT/DETECT 不再调 `set_input_shapes` → 并行安全
+- backward 串行，成员变量读写无竞争
+- weight update 每层独立，无共享状态
+
+### 文件变更
+- `conv_layer.h/cpp`：`forward_to`/`backward` 加 `num_threads` 参数，通道级并行 GEMM
+- `c2f_layer.h`/`sppf_layer.h`：`forward_to` 透传 `num_threads`
+- `detect_head.h`：`forward_training` 不写成员变量，`backward` 用 `input_shapes_` 计算
+- `yolov8_network.h`：通道并行调度 + 数据竞争修复 + 并行权重更新
+- `concat_layer.h`/`tensor.h`/`quantization.h`/`native_network.h`：assert 防护

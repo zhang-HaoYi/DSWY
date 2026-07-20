@@ -162,6 +162,14 @@ private:
 
 **实现方式**: 使用 im2col 将卷积转为矩阵乘法，利用 `tensor_data::matmul()` 计算。
 
+**通道级并行**（2026-07-20 新增）:
+- `forward_to` / `backward` 支持 `num_threads` 参数，按输出通道切片并行 GEMM
+- im2col 只做一次（所有线程共享），GEMM 按通道切片（权重矩阵行主序按行切片 → 连续内存无竞争）
+- 自适应退化：`out_channels < num_threads * 4` 时自动退化为串行
+- 线程数由网络层动态计算：`conv_threads = max(1, hardware_concurrency / batch_size)`
+- backward 权重梯度 GEMM 同样按通道并行（`dw` 按行写不同区域无竞争）
+- 全部走线程池 `pool.submit()`，不直接创建 `std::thread`
+
 ### 4.2.2 max_pool2d_layer
 
 ```cpp

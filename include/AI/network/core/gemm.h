@@ -51,16 +51,19 @@ struct gemm_result {
 namespace detail {
 
 // 朴素GEMM（参考基准，用于小矩阵和验证）
+// phase: 传播阶段标识（"前向传播" / "反向传播"），用于日志区分
 inline void gemm_naive(
     int M, int N, int K,
     const float* A, int lda,
     const float* B, int ldb,
     float* C, int ldc,
-    float alpha = 1.0f, float beta = 0.0f)
+    float alpha = 1.0f, float beta = 0.0f,
+    const char* phase = "")
 {
     // C = alpha * A * B + beta * C
     // 添加详细日志以便调试
-    print(MES::_log, "<GEMM_NAIVE> 开始执行: M=" + std::to_string(M) +
+    std::string prefix = phase[0] != '\0' ? (std::string("[") + phase + "] ") : "";
+    print(MES::_log, "<GEMM_NAIVE> " + prefix + "开始执行: M=" + std::to_string(M) +
           " N=" + std::to_string(N) + " K=" + std::to_string(K) +
           " lda=" + std::to_string(lda) + " ldb=" + std::to_string(ldb) +
           " ldc=" + std::to_string(ldc));
@@ -76,7 +79,7 @@ inline void gemm_naive(
 
                 // 如果是第一次迭代，输出索引信息
                 if (i == 0 && j == 0 && k == 0) {
-                    print(MES::_log, "<GEMM_NAIVE> 第一次访问: A[" + std::to_string(a_idx) + "]" +
+                    print(MES::_log, "<GEMM_NAIVE> " + prefix + "第一次访问: A[" + std::to_string(a_idx) + "]" +
                           " B[" + std::to_string(b_idx) + "] C[" + std::to_string(c_idx) + "]");
                 }
 
@@ -87,11 +90,11 @@ inline void gemm_naive(
 
         // 每完成一行，输出进度（对于大矩阵）
         if (M > 100 && i % 50 == 0) {
-            print(MES::_log, "<GEMM_NAIVE> 已完成 " + std::to_string(i) + "/" + std::to_string(M) + " 行");
+            print(MES::_log, "<GEMM_NAIVE> " + prefix + "已完成 " + std::to_string(i) + "/" + std::to_string(M) + " 行");
         }
     }
 
-    print(MES::_log, "<GEMM_NAIVE> 完成");
+    print(MES::_log, "<GEMM_NAIVE> " + prefix + "完成");
 }
 
 #ifdef MYLIB_HAS_AVX
@@ -289,12 +292,14 @@ inline void gemm_unrolled(
 
 // 自动选择最优实现的GEMM
 // C[M x N] = alpha * A[M x K] * B[K x N] + beta * C[M x N]
+// phase: 传播阶段标识（"前向传播" / "反向传播"），用于日志区分
 inline gemm_result gemm(
     int M, int N, int K,
     const float* A, int lda,
     const float* B, int ldb,
     float* C, int ldc,
-    float alpha = 1.0f, float beta = 0.0f)
+    float alpha = 1.0f, float beta = 0.0f,
+    const char* phase = "")
 {
     // 参数验证
     if (M <= 0 || N <= 0 || K <= 0) {
@@ -337,7 +342,7 @@ inline gemm_result gemm(
     }
 
     // 选择最优实现路径（暂时全部使用朴素实现，调试用）
-    detail::gemm_naive(M, N, K, A, lda, B, ldb, C, ldc, 1.0f, 0.0f);
+    detail::gemm_naive(M, N, K, A, lda, B, ldb, C, ldc, 1.0f, 0.0f, phase);
 
     // 处理alpha（缩放结果）
     if (alpha != 1.0f) {

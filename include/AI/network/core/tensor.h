@@ -18,6 +18,7 @@
 #include <memory>
 #include <functional>
 #include <algorithm>
+#include <cassert>
 #include <random>
 
 namespace AI {
@@ -230,6 +231,9 @@ public:
 
         tensor_data out;
         out.resize(new_shape, m_dtype);
+
+        assert(out.m_data.size() == slice_count * slice_size &&
+               "tensor slice: 输出大小不匹配");
 
         size_t src_offset = start * slice_size;
         std::copy(m_data.begin() + src_offset,

@@ -17,6 +17,8 @@ std::vector<float> ann_network::forward(const std::vector<float>& input, int bat
         return input;
     }
 
+    print(MES::_log, "[前向传播] ann_network 前向传播: " + std::to_string(layers.size()) +
+          " 层, batch_size=" + std::to_string(batch_size));
     std::vector<float> current = input;
 
     for (size_t i = 0; i < layers.size(); ++i) {
@@ -30,6 +32,8 @@ std::vector<float> ann_network::forward(const std::vector<float>& input, int bat
 void ann_network::backward(const std::vector<float>& loss_grad, int batch_size) {
     if (layers.empty()) return;
 
+    print(MES::_log, "[反向传播] ann_network 反向传播: " + std::to_string(layers.size()) +
+          " 层, batch_size=" + std::to_string(batch_size));
     std::vector<float> current_grad = loss_grad;
 
     for (int i = static_cast<int>(layers.size()) - 1; i >= 0; --i) {

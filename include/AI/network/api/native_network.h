@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <cassert>
 
 namespace AI {
 namespace network {
@@ -164,6 +165,10 @@ public:
                 std::vector<float> batch_target(current_batch_size * output_dim);
 
                 for (int i = start; i < end; ++i) {
+                    assert(static_cast<int>(train_inputs[i].size()) == input_dim &&
+                           "native train: train_inputs[i].size() != input_dim");
+                    assert(static_cast<int>(train_targets[i].size()) == output_dim &&
+                           "native train: train_targets[i].size() != output_dim");
                     std::copy(train_inputs[i].begin(), train_inputs[i].end(),
                               batch_input.begin() + (i - start) * input_dim);
                     std::copy(train_targets[i].begin(), train_targets[i].end(),
@@ -171,7 +176,12 @@ public:
                 }
 
                 // 前向传播
+                int batch_idx = start / batch_size + 1;
+                print(MES::_log, "[前向传播] batch {}/{} 开始, batch_size={}",
+                      batch_idx, (num_samples + batch_size - 1) / batch_size, current_batch_size);
                 auto output = model_->forward(batch_input, current_batch_size);
+                print(MES::_log, "[前向传播] batch {}/{} 完成, output_size={}",
+                      batch_idx, (num_samples + batch_size - 1) / batch_size, output.size());
 
                 // 计算损失和梯度（根据损失函数类型）
                 std::vector<float> loss_grad(output.size());
@@ -213,7 +223,11 @@ public:
                 epoch_loss += batch_loss;
 
                 // 反向传播
+                print(MES::_log, "[反向传播] batch {}/{} 开始",
+                      batch_idx, (num_samples + batch_size - 1) / batch_size);
                 model_->backward(loss_grad, current_batch_size);
+                print(MES::_log, "[反向传播] batch {}/{} 完成",
+                      batch_idx, (num_samples + batch_size - 1) / batch_size);
 
                 // 更新权重（使用core优化器或旧式优化器）
                 if (use_core_optimizer_) {

@@ -500,8 +500,13 @@ inline train_result network::fit(
         auto history = trainer_->get_history();
         result.loss_history = history.train_loss;
     } else {
-        // 无trainer时，直接委托给底层native_network::train()（已正确处理批次逻辑）
-        auto train_result = impl_->train(inputs, targets, {}, {}, 
+        // 无trainer时，直接委托给底层native_network::train()
+        // 将最后10%数据作为验证集传递给底层训练
+        int split_idx = std::max(1, static_cast<int>(inputs.size() * 9 / 10));
+        std::vector<std::vector<float>> val_inputs_vec(inputs.begin() + split_idx, inputs.end());
+        std::vector<std::vector<float>> val_targets_vec(targets.begin() + split_idx, targets.end());
+
+        auto train_result = impl_->train(inputs, targets, val_inputs_vec, val_targets_vec,
                                         config.epochs, config.learning_rate, 
                                         config.batch_size, nullptr, nullptr);
         result.loss_history = train_result.loss_history;
@@ -820,11 +825,26 @@ inline api::training_history api::full_trainer::train_loop(
     std::filesystem::create_directories(model_dir);
     auto best_model_path = model_dir / (cfg.model_name + "_best.json");
 
+    // 准备CSV文件路径（用于保存训练和验证指标）
+    auto csv_path = model_dir / (cfg.model_name + "_training_log.csv");
+    std::ofstream csv_file;
+    bool csv_opened = false;
+    if (!cfg.model_name.empty()) {
+        csv_file.open(csv_path);
+        if (csv_file.is_open()) {
+            csv_file << "epoch,train_loss,val_loss,learning_rate,epoch_time\n";
+            csv_opened = true;
+        }
+    }
+
     print(MES::_inf, "===== 开始训练 =====");
     print(MES::_inf, "  轮数: {}, 批次: {}, 学习率: {}",
           cfg.epochs, cfg.batch_size, cfg.learning_rate);
     print(MES::_inf, "  样本数: {}", train_inputs.size());
     print(MES::_inf, "  验证间隔: {} 轮", cfg.validation_freq);
+    print(MES::_inf, "  输出目录: {}", model_dir.string());
+
+    float last_val_loss = 0.0f;
 
     for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
         train_mgr.on_epoch_begin(epoch);
@@ -837,30 +857,282 @@ inline api::training_history api::full_trainer::train_loop(
         auto epoch_end = std::chrono::high_resolution_clock::now();
         float epoch_time = std::chrono::duration<float>(epoch_end - epoch_start).count();
 
-        history.add_epoch(train_loss, 0.0f, -1.0f, -1.0f, current_lr, epoch_time);
+        // 训练进度日志输出（用户要求的格式）
+        print(MES::_inf, "  [已完成批次 {}/{}] train_loss: {:.6f}  耗时: {:.2f}s",
+              epoch + 1, cfg.epochs, train_loss, epoch_time);
 
-        if (train_loss < best_loss) {
-            best_loss = train_loss;
-            best_epoch = epoch;
-        }
-
-        train_mgr.on_epoch_end(epoch, train_loss, 0.0f);
-        train_mgr.print_progress(epoch, cfg.epochs, train_loss, 0.0f);
-
+        // 执行验证并收集结果
         if (cfg.validation_freq > 0 && (epoch + 1) % cfg.validation_freq == 0) {
-            run_validation(net_ref, ds_ptr, cfg, out_dir, epoch + 1);
+            auto val_result = run_validation(net_ref, ds_ptr, cfg, out_dir, epoch + 1);
+            last_val_loss = val_result.val_loss;
+
+            // 记录验证损失到history
+            history.add_epoch(train_loss, val_result.val_loss, -1.0f, -1.0f, current_lr, epoch_time);
+
+            // 如果验证损失改善，保存最佳模型
+            if (val_result.val_loss < best_loss) {
+                best_loss = val_result.val_loss;
+                best_epoch = epoch;
+
+                auto save_res = net_ref.save(best_model_path.string());
+                if (save_res.ok()) {
+                    print(MES::_log, "  [模型] 最佳模型已更新: epoch={}, val_loss={:.6f}",
+                          best_epoch + 1, best_loss);
+                }
+            }
+        } else {
+            history.add_epoch(train_loss, last_val_loss, -1.0f, -1.0f, current_lr, epoch_time);
+
+            // 仅训练损失改善时保存（无验证时）
+            if (train_loss < best_loss) {
+                best_loss = train_loss;
+                best_epoch = epoch;
+            }
         }
+
+        // 写入CSV日志
+        if (csv_opened) {
+            csv_file << (epoch + 1) << ","
+                     << train_loss << ","
+                     << last_val_loss << ","
+                     << current_lr << ","
+                     << epoch_time << "\n";
+            csv_file.flush();
+        }
+
+        train_mgr.on_epoch_end(epoch, train_loss, last_val_loss);
     }
 
     train_mgr.on_train_end();
 
-    // 训练结束，保存最佳模型（仅一次）
-    auto save_res = net_ref.save(best_model_path.string());
+    // 训练结束，保存最终模型
+    auto final_model_path = model_dir / (cfg.model_name + "_final.json");
+    auto save_res = net_ref.save(final_model_path.string());
     if (save_res.ok()) {
-        print(MES::_inf, "  最佳模型已保存: epoch={}, loss={}", best_epoch + 1, best_loss);
+        print(MES::_inf, "  [模型] 最终模型已保存: {}", final_model_path.string());
     }
 
+    // 确保最佳模型存在（如果未通过验证保存）
+    if (!std::filesystem::exists(best_model_path)) {
+        save_res = net_ref.save(best_model_path.string());
+        if (save_res.ok()) {
+            print(MES::_inf, "  [模型] 最佳模型已保存: epoch={}, loss={:.6f}",
+                  best_epoch + 1, best_loss);
+        }
+    }
+
+    // 关闭CSV文件
+    if (csv_opened) {
+        csv_file.close();
+        print(MES::_inf, "  [日志] 训练日志已保存: {}", csv_path.string());
+    }
+
+    print(MES::_inf, "  [训练完成] 最佳结果: epoch={}, loss={:.6f}",
+          best_epoch + 1, best_loss);
+
     return history;
+}
+
+// ========== full_trainer::run_validation 实现（需要完整的 network 类定义）==========
+
+inline api::full_trainer::validation_result api::full_trainer::run_validation(
+    AI::network::network& net_ref,
+    AI::network::api::dataset_base* ds_ptr,
+    const AI::network::api::full_training_config& cfg,
+    const std::filesystem::path& out_dir,
+    int ep
+) {
+    validation_result result;
+    auto val_start = std::chrono::high_resolution_clock::now();
+
+    int val_count = cfg.val_images;
+    if (val_count <= 0) {
+        int auto_count = static_cast<int>(ds_ptr->size() / 10);
+        val_count = (auto_count < 1) ? 1 : ((auto_count > 10) ? 10 : auto_count);
+    }
+    int ds_size = static_cast<int>(ds_ptr->size());
+    if (val_count > ds_size) val_count = ds_size;
+
+    std::vector<int> indices(ds_ptr->size());
+    std::iota(indices.begin(), indices.end(), 0);
+    std::mt19937 rng(42 + ep);
+    std::shuffle(indices.begin(), indices.end(), rng);
+    indices.resize(val_count);
+
+    std::string dset_name = dataset_paths::extract_dataset_name(cfg.dataset_path);
+    auto imgs_dir = dataset_paths::get_images_dir(dset_name);
+    auto coco_p = dataset_paths::get_coco_annotations_path(dset_name);
+
+    auto val_d = out_dir / "validation" / ("epoch_" + std::to_string(ep));
+    std::filesystem::create_directories(val_d);
+
+    auto coco_imgs = load_coco_images(coco_p, ds_size);
+
+    // 加载类别名称（从 NDJSON 元数据）
+    auto class_names = load_class_names(cfg.dataset_path);
+
+    // GT框颜色（绿色系）
+    const std::vector<std::array<unsigned char, 3>> gt_colors = {
+        {60, 200, 60}, {60, 180, 60}, {60, 160, 60},
+        {60, 200, 80}, {80, 200, 60}, {60, 220, 60},
+    };
+
+    // 预测框颜色（红色系，与GT区分）
+    const std::vector<std::array<unsigned char, 3>> pred_colors = {
+        {220, 80, 60}, {240, 60, 60}, {200, 100, 60},
+        {220, 60, 80}, {200, 80, 80}, {240, 80, 60},
+    };
+
+    float total_loss = 0.0f;
+
+    for (int ix : indices) {
+        if (ix >= static_cast<int>(coco_imgs.size())) continue;
+        const auto& ii = coco_imgs[ix];
+        auto ip = imgs_dir / ii.file_name;
+        if (!std::filesystem::exists(ip)) continue;
+
+        int w, h, ch;
+        unsigned char* px = stbi_load(ip.string().c_str(), &w, &h, &ch, 3);
+        if (!px) continue;
+
+        // ========== 步骤1：准备输入张量（resize到640x640）==========
+        const int target_h = 640, target_w = 640, target_c = 3;
+        std::vector<float> input_tensor(target_c * target_h * target_w, 0.0f);
+
+        // 最近邻插值resize，CHW格式
+        for (int c = 0; c < target_c; ++c) {
+            for (int th = 0; th < target_h; ++th) {
+                int sh = th * h / target_h;
+                for (int tw = 0; tw < target_w; ++tw) {
+                    int sw = tw * w / target_w;
+                    int src_idx = (sh * w + sw) * 3 + c;
+                    int dst_idx = c * target_h * target_w + th * target_w + tw;
+                    if (src_idx < w * h * 3) {
+                        input_tensor[dst_idx] = px[src_idx] / 255.0f;
+                    }
+                }
+            }
+        }
+
+        // ========== 步骤2：模型推理 ==========
+        auto pred = net_ref.predict(input_tensor);
+        result.processed++;
+
+        // ========== 步骤3：计算验证损失 ==========
+        if (pred.success && !pred.output.empty()) {
+            // 简化的损失计算：预测输出与GT目标之间的MSE
+            // GT目标：从数据集中获取（假设第一个box作为简化）
+            if (!ii.boxes.empty() && ii.boxes[0].size() >= 5) {
+                float pred_mean = 0.0f;
+                for (float v : pred.output) pred_mean += v;
+                pred_mean /= static_cast<float>(pred.output.size());
+
+                // 使用box的中心点作为目标
+                float target_x = ii.boxes[0][1] + ii.boxes[0][3] / 2.0f;  // 中心x
+                float target_y = ii.boxes[0][2] + ii.boxes[0][4] / 2.0f;  // 中心y
+                float target_norm = (target_x + target_y) / (w + h);  // 归一化
+
+                float diff = pred_mean - target_norm;
+                total_loss += diff * diff;
+            }
+        }
+
+        // ========== 步骤4：绘制GT框（绿色）==========
+        for (const auto& bx : ii.boxes) {
+            int ci = static_cast<int>(bx[0]);
+            int x1 = static_cast<int>(bx[1]);
+            int y1 = static_cast<int>(bx[2]);
+            int x2 = static_cast<int>(bx[1] + bx[3]);
+            int y2 = static_cast<int>(bx[2] + bx[4]);
+            auto color = gt_colors[ci % gt_colors.size()];
+            draw_rect(px, w, h, x1, y1, x2, y2, color, 3);
+
+            // 绘制GT标签
+            std::string label;
+            auto it = class_names.find(ci);
+            if (it != class_names.end()) {
+                label = it->second;
+            } else {
+                label = "cls" + std::to_string(ci);
+            }
+            label += " (GT)";
+
+            int text_w = static_cast<int>(label.size()) * 6;
+            int text_h = 9;
+            int label_x = x1;
+            int label_y = y1 - text_h - 2;
+            if (label_y < 0) label_y = y1 + 2;
+            if (label_x + text_w > w) label_x = w - text_w - 1;
+            if (label_x < 0) label_x = 0;
+
+            // 绘制标签背景
+            for (int py = label_y; py < label_y + text_h && py < h; ++py) {
+                for (int px2 = label_x; px2 < label_x + text_w && px2 < w; ++px2) {
+                    int off = (py * w + px2) * 3;
+                    px[off] = 0; px[off+1] = 0; px[off+2] = 0;
+                }
+            }
+            draw_text(px, w, h, label_x + 1, label_y + 1, label, color, 1);
+        }
+
+        // ========== 步骤5：绘制预测框（红色，模拟检测结果）==========
+        // 简化：将模型输出解码为检测框（实际应用需要完整的NMS后处理）
+        if (pred.success && pred.output.size() >= 5) {
+            // 假设输出格式为：[class, x, y, w, h, confidence...]
+            // 这里简化处理，取前5个值作为单个检测结果
+            float pred_c = pred.output[0];
+            float pred_x = pred.output[1] * w;
+            float pred_y = pred.output[2] * h;
+            float pred_w = pred.output[3] * w;
+            float pred_h = pred.output[4] * h;
+
+            int px1 = static_cast<int>(pred_x - pred_w / 2);
+            int py1 = static_cast<int>(pred_y - pred_h / 2);
+            int px2 = static_cast<int>(pred_x + pred_w / 2);
+            int py2 = static_cast<int>(pred_y + pred_h / 2);
+
+            int ci = static_cast<int>(std::abs(pred_c)) % static_cast<int>(pred_colors.size());
+            auto pred_color = pred_colors[ci];
+            draw_rect(px, w, h, px1, py1, px2, py2, pred_color, 2);
+
+            // 预测标签
+            std::string pred_label = "Pred";
+            int ptext_w = static_cast<int>(pred_label.size()) * 6;
+            int plabel_y = py1 - 11;
+            if (plabel_y < 0) plabel_y = py2 + 2;
+            for (int py = plabel_y; py < plabel_y + 9 && py < h; ++py) {
+                for (int px2 = px1; px2 < px1 + ptext_w && px2 < w; ++px2) {
+                    int off = (py * w + px2) * 3;
+                    px[off] = 0; px[off+1] = 0; px[off+2] = 0;
+                }
+            }
+            draw_text(px, w, h, px1 + 1, plabel_y + 1, pred_label, pred_color, 1);
+        }
+
+        // ========== 步骤6：保存结果图片 ==========
+        auto on = "val_" + std::to_string(ix) + "_" + ii.file_name;
+        auto op = val_d / on;
+        op.replace_extension(".bmp");
+        save_bmp(op, w, h, px);
+        stbi_image_free(px);
+        result.saved_images++;
+    }
+
+    // ========== 步骤7：计算平均验证损失 ==========
+    if (result.processed > 0) {
+        result.val_loss = total_loss / static_cast<float>(result.processed);
+    }
+
+    // ========== 步骤8：输出验证结果日志 ==========
+    auto val_end = std::chrono::high_resolution_clock::now();
+    float val_time = std::chrono::duration<float>(val_end - val_start).count();
+
+    print(MES::_inf, "  [已完成 {}/{} 轮] val_loss: {:.6f}  耗时: {:.2f}s",
+          ep, cfg.epochs, result.val_loss, val_time);
+    print(MES::_log, "  [验证] 已处理 {} 张图片，保存 {} 张结果图到 {}",
+          result.processed, result.saved_images, val_d.string());
+
+    return result;
 }
 
 // ========== network_builder::build() 实现 ==========

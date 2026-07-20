@@ -298,13 +298,11 @@ public:
         std::vector<float>& output,
         int batch_size
     ) {
+        // 不写任何成员变量（并行 forward 多线程调用同一实例）
         output.clear();
-        feature_map_sizes_.clear();
         for (const auto& fm : feature_maps) {
-            feature_map_sizes_.push_back(fm.size());
             output.insert(output.end(), fm.begin(), fm.end());
         }
-        training_output_ = output; // 存储供 backward 使用
     }
     
     // 反向传播
@@ -312,24 +310,14 @@ public:
                   std::vector<std::vector<float>>& grad_inputs,
                   int batch_size) {
         grad_inputs.resize(input_shapes_.size());
-        
-        if (feature_map_sizes_.empty() || feature_map_sizes_.size() != input_shapes_.size()) {
-            // fallback: 按输入形状均分
-            for (size_t i = 0; i < input_shapes_.size(); ++i) {
-                int c = std::get<0>(input_shapes_[i]);
-                int h = std::get<1>(input_shapes_[i]);
-                int w = std::get<2>(input_shapes_[i]);
-                size_t size = static_cast<size_t>(batch_size) * c * h * w;
-                grad_inputs[i].assign(grad_output.begin(), grad_output.begin() + 
-                    std::min(size, grad_output.size()));
-            }
-            return;
-        }
-        
-        // 按存储的特征图大小分割梯度
+
+        // 按输入形状计算梯度分割（不依赖成员变量，线程安全）
         size_t offset = 0;
-        for (size_t i = 0; i < feature_map_sizes_.size(); ++i) {
-            size_t size = feature_map_sizes_[i] * static_cast<size_t>(batch_size);
+        for (size_t i = 0; i < input_shapes_.size(); ++i) {
+            int c = std::get<0>(input_shapes_[i]);
+            int h = std::get<1>(input_shapes_[i]);
+            int w = std::get<2>(input_shapes_[i]);
+            size_t size = static_cast<size_t>(batch_size) * c * h * w;
             grad_inputs[i].assign(
                 grad_output.begin() + static_cast<ptrdiff_t>(offset),
                 grad_output.begin() + static_cast<ptrdiff_t>(std::min(offset + size, grad_output.size()))

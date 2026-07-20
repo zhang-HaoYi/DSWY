@@ -11,6 +11,7 @@
 #include "AI/network/core/gemm.h"
 #include <algorithm>
 #include <random>
+#include <cassert>
 
 namespace AI {
 namespace network {
@@ -35,6 +36,13 @@ void dense_layer::forward(const std::vector<float>& batch_input, int batch_size)
 }
 
 void dense_layer::forward_cpu(const std::vector<float>& batch_input, int batch_size) {
+    assert(static_cast<int>(weights.size()) == in_size * out_size &&
+           "dense forward_cpu: weights.size() != in_size * out_size");
+    assert(static_cast<int>(bias.size()) == out_size &&
+           "dense forward_cpu: bias.size() != out_size");
+    assert(static_cast<int>(batch_input.size()) == batch_size * in_size &&
+           "dense forward_cpu: batch_input.size() != batch_size * in_size");
+
     input = batch_input;
     pre_activation.resize(batch_size * out_size);
     output.resize(batch_size * out_size);
@@ -50,7 +58,8 @@ void dense_layer::forward_cpu(const std::vector<float>& batch_input, int batch_s
         batch_input.data(), in_size,         // A: batch_size x in_size
         weights.data(), out_size,             // B: in_size x out_size
         pre_activation.data(), out_size,      // C: batch_size x out_size
-        1.0f, 0.0f
+        1.0f, 0.0f,
+        "前向传播"
     );
 
     if (!gemm_result) {
@@ -174,6 +183,14 @@ void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_s
 #endif
 
 void dense_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size, bool accumulated_gradient) {
+    assert(static_cast<int>(weights.size()) == in_size * out_size &&
+           "dense backward: weights.size() != in_size * out_size");
+    assert(static_cast<int>(dw.size()) == in_size * out_size &&
+           "dense backward: dw.size() != in_size * out_size");
+    assert(static_cast<int>(input.size()) == batch_size * in_size &&
+           "dense backward: input.size() != batch_size * in_size (forward 未调用?)");
+    assert(static_cast<int>(dout.size()) == batch_size * out_size &&
+           "dense backward: dout.size() != batch_size * out_size");
     // 清除或保留梯度
     if (!accumulated_gradient) {
         std::fill(dw.begin(), dw.end(), 0.0f);

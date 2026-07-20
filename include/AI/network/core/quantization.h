@@ -13,6 +13,7 @@
 #include <vector>
 #include <cstdint>
 #include <cstring>
+#include <cassert>
 #include <cmath>
 #include <algorithm>
 
@@ -227,9 +228,14 @@ inline void dequantize_to_f32(const void* data, quantization_type type,
                              size_t nelements, std::vector<float>& output) {
     output.resize(nelements);
 
+    assert(data != nullptr && "dequantize_to_f32: data 指针为空");
+    assert(nelements > 0 && "dequantize_to_f32: nelements 为 0");
+
     switch (type) {
         case quantization_type::F32: {
             // F32 直接拷贝
+            assert(output.size() == nelements &&
+                   "dequantize F32: output.size() != nelements");
             std::memcpy(output.data(), data, nelements * sizeof(float));
             break;
         }
@@ -312,6 +318,8 @@ inline void quantize_from_f32(const std::vector<float>& input,
         case quantization_type::F32: {
             // F32 直接拷贝
             output.resize(nelements * sizeof(float));
+            assert(output.size() == nelements * sizeof(float) &&
+                   "quantize F32: output.size() != nelements * sizeof(float)");
             std::memcpy(output.data(), input.data(), nelements * sizeof(float));
             break;
         }

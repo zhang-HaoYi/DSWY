@@ -2,8 +2,40 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.8.5
+**最新版本**: 1.8.6
 **更新日期**: 2026-07-20
+
+---
+
+## [2026-07-20] - **Conv 通道级并行 + 多线程架构修复**
+
+### 🚀 两级并行架构
+- **前向通道级并行**：`conv2d_layer::forward_to` 按输出通道切片，多线程并行 GEMM（im2col 只做一次共享）
+- **反向权重梯度并行**：`backward` 权重梯度 GEMM 按输出通道切片并行，`dw` 按行写不同区域无竞争
+- **并行线程自适应**：`conv_threads = max(1, hardware_concurrency / batch_size)`，批次大小和线程并行完全解耦
+- **并行权重更新**：训练循环中23层 `update_weights` 并行提交到线程池
+
+### 🐛 数据竞争修复
+- **Concat/Detect set_input_shapes 竞争**：`forward_features_to` 并行路径中多线程同时调 `set_input_shapes` 写成员变量 → 移至 `compute_layer_shapes` 初始化时一次性设好
+- **Detect forward_training 竞争**：`detect_head::forward_training()` 并行调用时多线程同时写 `feature_map_sizes_` 和 `training_output_` 成员变量 → forward 不再写成员变量，backward 改用 `input_shapes_` 直接计算梯度分割
+- **并行权重更新恢复**：原来9参数 `train()` 直接委托4参数版本，我的 mini-batch 实现漏掉了并行权重更新
+
+### 🐛 内存安全增强
+- **col_buffer 预分配+复用**：`set_input_shape` 时一次性分配最大尺寸，forward/backward 只复用不分配
+- **Conv backward 预分配缓冲区**：5个局部 vector → 4个预分配成员变量（`bw_dout_activated_` / `bw_dout_t_` / `bw_wt_` / `bw_grad_col_`）
+- **全量 assert 防护**：memcpy/权重访问处加 `assert(size == expected_size)`，覆盖 Conv/C2f/SPPF/Concat/Dense/backward
+
+### 📁 文件变更
+- 修改：`include/AI/network/layers/conv_layer.h`（`forward_to`/`backward` 加 `num_threads` 参数 + backward 预分配缓冲区）
+- 修改：`src/ai_network/layers/conv_layer.cpp`（通道级并行 GEMM 实现，全部走线程池 `pool.submit()`）
+- 修改：`include/AI/network/Compatible/yolov8/layers/c2f_layer.h`（`forward_to` 透传 `num_threads` + assert 防护）
+- 修改：`include/AI/network/Compatible/yolov8/layers/sppf_layer.h`（同上）
+- 修改：`include/AI/network/Compatible/yolov8/layers/concat_layer.h`（assert 防护）
+- 修改：`include/AI/network/Compatible/yolov8/layers/detect_head.h`（`forward_training` 不写成员变量，`backward` 用 `input_shapes_` 计算）
+- 修改：`include/AI/network/Compatible/yolov8/yolov8_network.h`（通道并行调度 + 数据竞争修复 + 并行权重更新）
+- 修改：`include/AI/network/api/native_network.h`（assert 防护）
+- 修改：`include/AI/network/core/tensor.h`（assert 防护）
+- 修改：`include/AI/network/core/quantization.h`（assert 防护）
 
 ---
 

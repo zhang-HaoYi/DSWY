@@ -308,16 +308,91 @@ if (use_gpu) {
 
 ## 7.8 并行训练加速
 
-利用 `parallel.h` 的多线程能力加速数据加载和批处理：
+### 7.8.1 两级并行架构
+
+YOLOv8 训练采用**批次级 + 通道级**两级并行：
+
+```
+第一级：批次并行（samples × batch_size）
+  batch_size=5 → 5个样本同时 forward（线程池提交）
+
+第二级：计算并行（通道级 GEMM 拆分）
+  每个样本的 Conv forward → 按输出通道分给 N 个线程
+  N = max(1, hardware_concurrency / batch_size)
+
+  例：out_channels=64, 线程池=32, batch_size=5
+  → N=6, 每线程算 ~11 个通道的 GEMM
+  → 5样本 × 6线程 = 30 并行任务（打满32核）
+```
+
+### 7.8.2 Conv 通道级并行
 
 ```cpp
-training_config cfg;
-cfg.num_workers = 4;  // 数据加载线程数
-cfg.batch_size = 128;
+// forward_to 按输出通道切片并行 GEMM
+void conv2d_layer::forward_to(
+    const std::vector<float>& batch_input, int batch_size,
+    std::vector<float>& external_output,
+    std::vector<float>& external_col_buffer,
+    int num_threads = 1  // 通道级并行线程数
+);
 
-// data_loader 内部使用 parallel_for 进行数据预处理
-// 前向/反向传播仍然单线程执行（权重竞争问题）
+// backward 权重梯度 GEMM 按输出通道切片并行
+void conv2d_layer::backward(
+    const std::vector<float>& dout, std::vector<float>* din,
+    int batch_size, int num_threads = 1
+);
 ```
+
+**并行策略**：
+- im2col 只做一次（所有线程共享只读）
+- 权重矩阵 `[out_channels, col_rows]` 按行切片 → 连续内存无竞争
+- 输出矩阵 `[out_channels, spatial]` 按行切片 → 每线程写不同区域
+- `out_channels < num_threads * 4` 时自动退化为串行
+- backward 权重梯度 GEMM 同样按通道并行，`dw` 按行写不同区域无竞争
+- 全部走线程池 `pool.submit()`，不直接创建 `std::thread`
+
+### 7.8.3 并行权重更新
+
+```cpp
+// 训练循环中23层 update_weights 并行提交到线程池
+std::vector<thread::task_token<void>> weight_tokens;
+for (auto& lyr : layers_) {
+    if (lyr.type == layer_type::CONV) {
+        auto conv = std::static_pointer_cast<conv2d_layer>(lyr.layer_ptr);
+        weight_tokens.push_back(pool.submit([conv, lr]() {
+            conv->update_weights(lr);
+        }));
+    } else if (lyr.type == layer_type::C2F) {
+        auto c2f = std::static_pointer_cast<c2f_layer>(lyr.layer_ptr);
+        weight_tokens.push_back(pool.submit([c2f, lr]() {
+            c2f->update_weights(lr);
+        }));
+    }
+}
+for (auto& t : weight_tokens) t.get();
+```
+
+### 7.8.4 线程数自适应
+
+```cpp
+// 网络层自动计算通道并行线程数
+auto& pool = thread::get_pool();
+int total_threads = pool.is_initialized()
+    ? static_cast<int>(std::thread::hardware_concurrency()) : 1;
+int conv_threads = std::max(1, total_threads / std::max(1, batch_size));
+
+// 反向传播用全部线程（串行逐样本，但每层 GEMM 按通道并行）
+int bw_num_threads = static_cast<int>(std::thread::hardware_concurrency());
+```
+
+### 7.8.5 并行安全要求
+
+并行 forward 路径中的关键约束：
+- **`forward_to` 不写成员变量**：所有层（Conv/C2f/SPPF/Upsample）的 `forward_to` 只写外部缓冲区，不碰 `input_`/`output_` 等成员 → 多线程安全
+- **`set_input_shapes` 只在初始化调用**：CONCAT/DETECT 的 shapes 在 `compute_layer_shapes()` 时一次性设好，并行 forward 只读 → 无竞争
+- **`detect_head::forward_training` 不写成员变量**：并行 forward 时多个样本同时调用，不写 `feature_map_sizes_`/`training_output_` → 无竞争。backward 改用 `input_shapes_` 直接计算
+- **backward 串行**：C2f/SPPF 的 backward 会修改内部 conv 的成员变量，无法并行多个样本 → 保持串行
+- **weight update 每层独立**：不同层的 `update_weights` 修改不同对象 → 无竞争
 
 **多 GPU 训练**（预留，当前尚未实现）：
 

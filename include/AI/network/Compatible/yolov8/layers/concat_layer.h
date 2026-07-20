@@ -10,6 +10,7 @@
 
 #include <vector>
 #include <tuple>
+#include <cassert>
 
 namespace AI {
 namespace network {
@@ -71,6 +72,13 @@ public:
         int out_w = std::get<2>(output_shape_);
         batch_output.resize(batch_size * out_c * out_h * out_w);
 
+        // 验证每个输入的大小
+        for (size_t i = 0; i < batch_inputs.size(); ++i) {
+            int in_c = std::get<0>(input_shapes_[i]);
+            assert(static_cast<int>(batch_inputs[i].size()) == batch_size * in_c * out_h * out_w &&
+                   "concat forward: batch_inputs[i].size() 不匹配");
+        }
+
         if (dimension_ == 1) {
             int spatial = out_h * out_w;
             for (int b = 0; b < batch_size; ++b) {
@@ -94,14 +102,17 @@ public:
     
     // 反向传播（多输出梯度）
     void backward(const std::vector<float>& grad_output,
-                  std::vector<std::vector<float>>& grad_inputs, 
+                  std::vector<std::vector<float>>& grad_inputs,
                   int batch_size) {
         grad_inputs.resize(input_shapes_.size());
-        
+
         int out_c = std::get<0>(output_shape_);
         int out_h = std::get<1>(output_shape_);
         int out_w = std::get<2>(output_shape_);
-        
+
+        assert(static_cast<int>(grad_output.size()) == batch_size * out_c * out_h * out_w &&
+               "concat backward: grad_output.size() 不匹配");
+
         if (dimension_ == 1) {
             // 通道维度分割梯度
             for (size_t i = 0; i < input_shapes_.size(); ++i) {

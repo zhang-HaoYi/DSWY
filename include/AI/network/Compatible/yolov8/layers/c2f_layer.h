@@ -14,6 +14,7 @@
 #include "../../compatible_gpu_backend.h"
 #include <vector>
 #include <memory>
+#include <cassert>
 
 namespace AI {
 namespace network {
@@ -70,6 +71,9 @@ public:
     
     void forward_cpu(const std::vector<float>& input,
                      std::vector<float>& output, int batch_size) {
+        assert(static_cast<int>(input.size()) == batch_size * in_channels_ * input_height_ * input_width_ &&
+               "bottleneck forward_cpu: input.size() 不匹配");
+
         cv1_->forward(input, batch_size);
         cv2_->forward(cv1_->output, batch_size);
         output = cv2_->output;
@@ -85,9 +89,12 @@ public:
                     std::vector<float>& output,
                     std::vector<float>& buf_cv1_out,
                     std::vector<float>& buf_cv1_col,
-                    std::vector<float>& buf_cv2_col) {
-        cv1_->forward_to(input, batch_size, buf_cv1_out, buf_cv1_col);
-        cv2_->forward_to(buf_cv1_out, batch_size, output, buf_cv2_col);
+                    std::vector<float>& buf_cv2_col,
+                    int num_threads = 1) {
+        assert(static_cast<int>(input.size()) == batch_size * in_channels_ * input_height_ * input_width_ &&
+               "bottleneck forward_to: input.size() 不匹配");
+        cv1_->forward_to(input, batch_size, buf_cv1_out, buf_cv1_col, num_threads);
+        cv2_->forward_to(buf_cv1_out, batch_size, output, buf_cv2_col, num_threads);
         if (shortcut_ && in_channels_ == out_channels_) {
             for (size_t i = 0; i < output.size(); ++i) {
                 output[i] += input[i];
@@ -127,6 +134,9 @@ public:
     
     void backward(const std::vector<float>& grad_output,
                   std::vector<float>& grad_input, int batch_size) {
+        assert(static_cast<int>(grad_output.size()) == batch_size * out_channels_ * input_height_ * input_width_ &&
+               "bottleneck backward: grad_output.size() 不匹配");
+
         grad_input.resize(batch_size * in_channels_ * input_height_ * input_width_);
         
         std::vector<float> grad_cv2_output = grad_output;
@@ -236,18 +246,24 @@ public:
     
     void forward_cpu(const std::vector<float>& batch_input,
                      std::vector<float>& batch_output, int batch_size) {
+        int hidden_channels = static_cast<int>(out_channels_ * expansion_);
+        int spatial_size = input_height_ * input_width_;
+        int block_bytes = hidden_channels * spatial_size;
+
+        assert(static_cast<int>(batch_input.size()) == batch_size * in_channels_ * spatial_size &&
+               "c2f forward_cpu: batch_input.size() 不匹配");
+
         input_ = batch_input;
 
         // CV1: 分割卷积
         cv1_->forward(batch_input, batch_size);
 
-        int hidden_channels = static_cast<int>(out_channels_ * expansion_);
-        int spatial_size = input_height_ * input_width_;
-        int block_bytes = hidden_channels * spatial_size;
-
         // 分割为两部分（连续内存块拷贝）
         std::vector<float> split_a(batch_size * block_bytes);
         std::vector<float> split_b(batch_size * block_bytes);
+
+        assert(static_cast<int>(cv1_->output.size()) >= batch_size * 2 * block_bytes &&
+               "c2f forward_cpu: cv1_->output.size() < batch_size * 2 * block_bytes");
 
         for (int b = 0; b < batch_size; ++b) {
             const float* src = cv1_->output.data() + b * 2 * block_bytes;
@@ -272,6 +288,13 @@ public:
         int concat_channels = (n_blocks_ + 2) * hidden_channels;
         std::vector<float> concat_out(batch_size * concat_channels * spatial_size);
 
+        assert(static_cast<int>(block_outputs.size()) == static_cast<size_t>(n_blocks_ + 2) &&
+               "c2f forward_cpu: block_outputs.size() != n_blocks_ + 2");
+        for (size_t i = 0; i < block_outputs.size(); ++i) {
+            assert(static_cast<int>(block_outputs[i].size()) == batch_size * block_bytes &&
+                   "c2f forward_cpu: block_outputs[i].size() != batch_size * block_bytes");
+        }
+
         for (int b = 0; b < batch_size; ++b) {
             float* dst_base = concat_out.data() + b * concat_channels * spatial_size;
             for (size_t i = 0; i < block_outputs.size(); ++i) {
@@ -291,17 +314,23 @@ public:
                     std::vector<float>& batch_output,
                     std::vector<float>& buf_cv1_out,
                     std::vector<float>& buf_cv1_col,
-                    std::vector<float>& buf_cv2_col) {
+                    std::vector<float>& buf_cv2_col,
+                    int num_threads = 1) {
         int hidden_channels = static_cast<int>(out_channels_ * expansion_);
         int spatial_size = input_height_ * input_width_;
         int block_bytes = hidden_channels * spatial_size;
 
+        assert(static_cast<int>(batch_input.size()) == batch_size * in_channels_ * spatial_size &&
+               "c2f forward_to: batch_input.size() 不匹配");
+
         // CV1: 分割卷积（线程安全）
-        cv1_->forward_to(batch_input, batch_size, buf_cv1_out, buf_cv1_col);
+        cv1_->forward_to(batch_input, batch_size, buf_cv1_out, buf_cv1_col, num_threads);
 
         // 分割为两部分（连续内存块拷贝）
         std::vector<float> split_a(batch_size * block_bytes);
         std::vector<float> split_b(batch_size * block_bytes);
+        assert(static_cast<int>(buf_cv1_out.size()) >= batch_size * 2 * block_bytes &&
+               "c2f forward_to: buf_cv1_out.size() < batch_size * 2 * block_bytes");
         for (int b = 0; b < batch_size; ++b) {
             const float* src = buf_cv1_out.data() + b * 2 * block_bytes;
             std::copy(src, src + block_bytes, split_a.data() + b * block_bytes);
@@ -318,7 +347,7 @@ public:
             std::vector<float> block_out;
             std::vector<float> b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col;
             block.forward_to(current, batch_size, block_out,
-                           b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col);
+                           b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col, num_threads);
             block_outputs.push_back(std::move(block_out));
             current = block_outputs.back();
         }
@@ -326,6 +355,8 @@ public:
         // 拼接所有输出（连续内存块拷贝）
         int concat_channels = (n_blocks_ + 2) * hidden_channels;
         std::vector<float> concat_out(batch_size * concat_channels * spatial_size);
+        assert(static_cast<int>(block_outputs.size()) == static_cast<size_t>(n_blocks_ + 2) &&
+               "c2f forward_to: block_outputs.size() != n_blocks_ + 2");
         for (int b = 0; b < batch_size; ++b) {
             float* dst_base = concat_out.data() + b * concat_channels * spatial_size;
             for (size_t i = 0; i < block_outputs.size(); ++i) {
@@ -335,7 +366,7 @@ public:
         }
 
         // CV2: 合并（线程安全）
-        cv2_->forward_to(concat_out, batch_size, batch_output, buf_cv2_col);
+        cv2_->forward_to(concat_out, batch_size, batch_output, buf_cv2_col, num_threads);
     }
     
     void forward_gpu(const std::vector<float>& batch_input, 
@@ -464,6 +495,9 @@ public:
         // 1. cv2 反向传播: grad_output → grad_concat
         std::vector<float> grad_concat;
         cv2_->backward(grad_output, &grad_concat, batch_size);
+
+        assert(static_cast<int>(grad_concat.size()) == batch_size * concat_channels * spatial_size &&
+               "c2f backward: grad_concat.size() != batch_size * concat_channels * spatial_size");
 
         // 2. 将 grad_concat 分割成 (n_blocks_ + 2) 份（连续内存块拷贝）
         std::vector<float> grad_split_a(batch_size * block_bytes);

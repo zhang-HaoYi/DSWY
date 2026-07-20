@@ -14,6 +14,7 @@
 #include <vector>
 #include <memory>
 #include <algorithm>
+#include <cassert>
 
 namespace AI {
 namespace network {
@@ -69,9 +70,16 @@ public:
     
     void forward_cpu(const std::vector<float>& batch_input,
                      std::vector<float>& batch_output, int batch_size) {
+        int spatial_size = input_height_ * input_width_;
+
+        assert(static_cast<int>(batch_input.size()) == batch_size * in_channels_ * spatial_size &&
+               "sppf forward_cpu: batch_input.size() 不匹配");
+
         input_ = batch_input;
         cv1_->forward(batch_input, batch_size);
-        int spatial_size = input_height_ * input_width_;
+
+        assert(static_cast<int>(cv1_->output.size()) == batch_size * hidden_channels_ * spatial_size &&
+               "sppf forward_cpu: cv1_->output.size() 不匹配");
 
         std::vector<float> pool1;
         max_pool_same(cv1_->output, pool1, batch_size, hidden_channels_,
@@ -87,6 +95,10 @@ public:
         int hc4 = hidden_channels_ * 4;
         std::vector<float> concat_out(batch_size * hc4 * spatial_size);
         int block = hidden_channels_ * spatial_size;
+        assert(static_cast<int>(pool1.size()) >= batch_size * block &&
+               "sppf concat: pool1.size() 不匹配");
+        assert(static_cast<int>(pool2.size()) >= batch_size * block &&
+               "sppf concat: pool2.size() 不匹配");
         for (int b = 0; b < batch_size; ++b) {
             const float* cv1_ptr = cv1_->output.data() + b * block;
             const float* p1_ptr = pool1.data() + b * block;
@@ -107,9 +119,17 @@ public:
                     std::vector<float>& batch_output,
                     std::vector<float>& buf_cv1_out,
                     std::vector<float>& buf_cv1_col,
-                    std::vector<float>& buf_cv2_col) {
-        cv1_->forward_to(batch_input, batch_size, buf_cv1_out, buf_cv1_col);
+                    std::vector<float>& buf_cv2_col,
+                    int num_threads = 1) {
         int spatial_size = input_height_ * input_width_;
+
+        assert(static_cast<int>(batch_input.size()) == batch_size * in_channels_ * spatial_size &&
+               "sppf forward_to: batch_input.size() 不匹配");
+
+        cv1_->forward_to(batch_input, batch_size, buf_cv1_out, buf_cv1_col, num_threads);
+
+        assert(static_cast<int>(buf_cv1_out.size()) == batch_size * hidden_channels_ * spatial_size &&
+               "sppf forward_to: buf_cv1_out.size() 不匹配");
 
         std::vector<float> pool1;
         max_pool_same(buf_cv1_out, pool1, batch_size, hidden_channels_,
@@ -121,6 +141,10 @@ public:
         int hc4 = hidden_channels_ * 4;
         std::vector<float> concat_out(batch_size * hc4 * spatial_size);
         int block = hidden_channels_ * spatial_size;
+        assert(static_cast<int>(pool1.size()) >= batch_size * block &&
+               "sppf concat: pool1.size() 不匹配");
+        assert(static_cast<int>(pool2.size()) >= batch_size * block &&
+               "sppf concat: pool2.size() 不匹配");
         for (int b = 0; b < batch_size; ++b) {
             const float* cv1_ptr = buf_cv1_out.data() + b * block;
             const float* p1_ptr = pool1.data() + b * block;
@@ -132,7 +156,7 @@ public:
             std::copy(p1_ptr, p1_ptr + block, dst + 3 * block);
         }
 
-        cv2_->forward_to(concat_out, batch_size, batch_output, buf_cv2_col);
+        cv2_->forward_to(concat_out, batch_size, batch_output, buf_cv2_col, num_threads);
     }
     
     void forward_gpu(const std::vector<float>& batch_input,
