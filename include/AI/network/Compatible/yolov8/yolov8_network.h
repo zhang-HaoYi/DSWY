@@ -557,25 +557,16 @@ yolov8_network::forward_features(const std::vector<float>& input) {
 
     int batch_size = 1;
 
-    // 存储每层的输出，用于 DAG 数据流
-    // layer_outputs[0] = 网络输入, layer_outputs[i+1] = layers_[i] 的输出
     std::vector<std::vector<float>> layer_outputs;
-    layer_outputs.push_back(input);  // index 0: 输入
+    layer_outputs.push_back(input);
 
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
         auto& layer = layers_[li];
         std::vector<float> layer_output;
 
-        // 确定当前层使用的后端
-        std::string backend_str = (backend_ == AI::network::gpu::compute_backend::GPU) ? "GPU" : "CPU";
-
         switch (layer.type) {
             case layer_type::CONV: {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
-                std::string conv_backend = (conv->backend == AI::network::gpu::compute_backend::GPU) ? "GPU" : "CPU";
-                print(MES::_inf, "  [{}] Conv ({}ch→{}ch, {}×{}, s{}) [{}]",
-                      li, conv->in_channels, conv->out_channels,
-                      conv->kernel_size, conv->kernel_size, conv->stride, conv_backend);
 
                 std::vector<float> layer_input;
                 if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
@@ -590,8 +581,6 @@ yolov8_network::forward_features(const std::vector<float>& input) {
             }
             case layer_type::C2F: {
                 auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
-                print(MES::_inf, "  [{}] C2f ({}→{}, n={}) [CPU]",
-                      li, c2f->get_in_channels(), c2f->get_out_channels(), c2f->get_n_blocks());
 
                 std::vector<float> layer_input;
                 if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
@@ -605,9 +594,6 @@ yolov8_network::forward_features(const std::vector<float>& input) {
             }
             case layer_type::SPPF: {
                 auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
-                std::string sppf_backend = (sppf->get_backend() == AI::network::gpu::compute_backend::GPU) ? "GPU" : "CPU";
-                print(MES::_inf, "  [{}] SPPF ({}ch, k={}) [{}]",
-                      li, sppf->get_in_channels(), sppf->get_kernel_size(), sppf_backend);
 
                 std::vector<float> layer_input;
                 if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
@@ -621,7 +607,6 @@ yolov8_network::forward_features(const std::vector<float>& input) {
             }
             case layer_type::UPSAMPLE: {
                 auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
-                print(MES::_inf, "  [{}] Upsample (×{}) [CPU]", li, 2);
 
                 std::vector<float> layer_input;
                 if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
@@ -635,7 +620,6 @@ yolov8_network::forward_features(const std::vector<float>& input) {
             }
             case layer_type::CONCAT: {
                 auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
-                print(MES::_inf, "  [{}] Concat ({}路输入) [CPU]", li, layer.from.size());
 
                 std::vector<std::vector<float>> multi_inputs;
                 std::vector<std::tuple<int, int, int>> input_shapes;
@@ -659,7 +643,6 @@ yolov8_network::forward_features(const std::vector<float>& input) {
             }
             case layer_type::DETECT: {
                 auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
-                print(MES::_inf, "  [{}] Detect ({}尺度输入) [{}]", li, layer.from.size(), backend_str);
 
                 std::vector<std::vector<float>> feature_maps;
                 std::vector<std::tuple<int, int, int>> shapes;
@@ -917,11 +900,10 @@ inline train_result yolov8_network::train(
 
     for (int epoch = 0; epoch < epochs; ++epoch) {
         float epoch_loss = 0.0f;
-        print(MES::_inf, "Epoch {}/{} ({} samples)", epoch + 1, epochs, batch_size);
+        auto epoch_start = std::chrono::high_resolution_clock::now();
 
         // ========== 阶段1：并行前向传播 ==========
         std::vector<std::vector<float>> all_predictions(batch_size);
-        std::vector<std::vector<std::vector<float>>> all_feature_maps(batch_size);
 
         // 每个样本分配独立的缓冲区，提交到线程池
         std::vector<std::vector<std::vector<float>>> per_sample_bufs(batch_size);
@@ -929,19 +911,20 @@ inline train_result yolov8_network::train(
         fwd_tokens.reserve(batch_size);
 
         for (int i = 0; i < batch_size; ++i) {
-            fwd_tokens.push_back(pool.submit([this, i, &inputs, &all_feature_maps, &per_sample_bufs]() {
-                all_feature_maps[i] = forward_features_to(inputs[i], per_sample_bufs[i]);
+            fwd_tokens.push_back(pool.submit([this, i, &inputs, &all_predictions, &per_sample_bufs]() {
+                // forward_features_to 返回全部层输出，但只保留最后一层（预测）
+                auto feature_maps = forward_features_to(inputs[i], per_sample_bufs[i]);
+                if (!feature_maps.empty()) {
+                    all_predictions[i] = std::move(feature_maps.back());
+                }
+                // feature_maps 离开作用域，中间层输出立即释放
             }));
         }
         // 等待所有前向传播完成
         for (auto& t : fwd_tokens) t.get();
-
-        // 收集预测结果
-        for (int i = 0; i < batch_size; ++i) {
-            if (!all_feature_maps[i].empty()) {
-                all_predictions[i] = all_feature_maps[i].back();
-            }
-        }
+        // 释放前向传播缓冲区
+        per_sample_bufs.clear();
+        per_sample_bufs.shrink_to_fit();
 
         // ========== 阶段2：串行反向传播 + 权重更新 ==========
         for (int i = 0; i < batch_size; ++i) {
@@ -1047,7 +1030,12 @@ inline train_result yolov8_network::train(
         epoch_loss /= batch_size;
         total_loss += epoch_loss;
 
-        print(MES::_inf, "  Epoch {} loss: {:.6f}", epoch + 1, epoch_loss);
+        auto epoch_end = std::chrono::high_resolution_clock::now();
+        float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
+        float avg_ms = (epoch_sec * 1000.0f) / static_cast<float>(batch_size);
+
+        print(MES::_inf, "Epoch {}/{} | loss: {:.6f} | {}/sample | {:.1f}s total | {} samples",
+              epoch + 1, epochs, epoch_loss, avg_ms, epoch_sec, batch_size);
         result.loss_history.push_back(epoch_loss);
     }
     

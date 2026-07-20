@@ -261,9 +261,6 @@ void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_
 #endif
 
 void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size) {
-    print(MES::_inf, "<CONV bwd> {}->{} k{} s{}", in_channels, out_channels, kernel_size, stride);
-    print(MES::_inf, "  {}x{} -> {}x{}", input_height, input_width, output_height, output_width);
-
     std::fill(dw.begin(), dw.end(), 0.0f);
     std::fill(db.begin(), db.end(), 0.0f);
 
