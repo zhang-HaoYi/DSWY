@@ -157,10 +157,15 @@ public:
     std::vector<std::string> get_layer_names() const override;
     
     // ========== YOLOv8 特有方法 ==========
-    
+
     // 前向传播（返回多尺度特征图）
     std::vector<std::vector<float>> forward_features(const std::vector<float>& input);
-    
+
+    // 线程安全前向传播：所有中间缓冲区由调用者提供
+    std::vector<std::vector<float>> forward_features_to(
+        const std::vector<float>& input,
+        std::vector<std::vector<float>>& per_layer_bufs);
+
     // 设置训练模式
     void set_training_mode(bool training) { training_ = training; }
 
@@ -695,6 +700,122 @@ yolov8_network::forward_features(const std::vector<float>& input) {
     return layer_outputs;
 }
 
+// 线程安全前向传播：所有中间缓冲区由 per_layer_bufs 提供
+// per_layer_bufs[i] 对应 layers_[i] 的工作缓冲区
+inline std::vector<std::vector<float>>
+yolov8_network::forward_features_to(
+    const std::vector<float>& input,
+    std::vector<std::vector<float>>& per_layer_bufs)
+{
+    int batch_size = 1;
+
+    std::vector<std::vector<float>> layer_outputs;
+    layer_outputs.push_back(input);
+
+    // 确保缓冲区数量足够
+    per_layer_bufs.resize(layers_.size() * 3);
+
+    for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
+        auto& layer = layers_[li];
+        std::vector<float> layer_output;
+
+        // 获取当前层输入
+        std::vector<float> layer_input;
+        if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
+            layer_input = layer_outputs.back();
+        } else if (layer.from.size() == 1) {
+            layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+        }
+
+        switch (layer.type) {
+            case layer_type::CONV: {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                auto& ext_out = per_layer_bufs[li * 3];
+                auto& ext_col = per_layer_bufs[li * 3 + 1];
+                conv->forward_to(layer_input, batch_size, ext_out, ext_col);
+                layer_output = ext_out;
+                break;
+            }
+            case layer_type::C2F: {
+                auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
+                auto& ext_out = per_layer_bufs[li * 3];
+                auto& ext_cv1_out = per_layer_bufs[li * 3 + 1];
+                auto& ext_cv2_col = per_layer_bufs[li * 3 + 2];
+                std::vector<float> ext_cv1_col;
+                c2f->forward_to(layer_input, batch_size, layer_output,
+                              ext_cv1_out, ext_cv1_col, ext_cv2_col);
+                break;
+            }
+            case layer_type::SPPF: {
+                auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
+                auto& ext_out = per_layer_bufs[li * 3];
+                auto& ext_cv1_out = per_layer_bufs[li * 3 + 1];
+                auto& ext_cv2_col = per_layer_bufs[li * 3 + 2];
+                std::vector<float> ext_cv1_col;
+                sppf->forward_to(layer_input, batch_size, layer_output,
+                               ext_cv1_out, ext_cv1_col, ext_cv2_col);
+                break;
+            }
+            case layer_type::UPSAMPLE: {
+                auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
+                upsample->forward_to(layer_input, layer_output, batch_size);
+                break;
+            }
+            case layer_type::CONCAT: {
+                auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
+                std::vector<std::vector<float>> multi_inputs;
+                std::vector<std::tuple<int, int, int>> input_shapes;
+                for (int from_idx : layer.from) {
+                    const auto& out = get_layer_output(layer_outputs, from_idx, li);
+                    if (!out.empty()) {
+                        multi_inputs.push_back(out);
+                        input_shapes.push_back(get_layer_shape(from_idx, li));
+                    }
+                }
+                concat->set_input_shapes(input_shapes);
+                concat->forward(multi_inputs, layer_output, batch_size);
+                auto [out_c, out_h, out_w] = concat->get_output_shape();
+                layer.channels = out_c;
+                layer.height = out_h;
+                layer.width = out_w;
+                break;
+            }
+            case layer_type::DETECT: {
+                auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
+                std::vector<std::vector<float>> feature_maps;
+                std::vector<std::tuple<int, int, int>> shapes;
+                for (int from_idx : layer.from) {
+                    const auto& out = get_layer_output(layer_outputs, from_idx, li);
+                    if (!out.empty()) {
+                        feature_maps.push_back(out);
+                        shapes.push_back(get_layer_shape(from_idx, li));
+                    }
+                }
+                detect->set_input_shapes(shapes);
+                if (training_) {
+                    detect->forward_training(feature_maps, layer_output, batch_size);
+                } else {
+                    std::vector<layers::detection> dets;
+                    detect->forward_inference(feature_maps, dets, batch_size);
+                    for (const auto& det : dets) {
+                        layer_output.push_back(det.x);
+                        layer_output.push_back(det.y);
+                        layer_output.push_back(det.w);
+                        layer_output.push_back(det.h);
+                        layer_output.push_back(det.confidence);
+                        for (float p : det.class_probs) layer_output.push_back(p);
+                    }
+                }
+                break;
+            }
+        }
+
+        layer_outputs.push_back(layer_output);
+    }
+
+    return layer_outputs;
+}
+
 // ========== network_base 接口实现 ==========
 
 inline AI::network::result<void> yolov8_network::initialize() {
@@ -798,17 +919,35 @@ inline train_result yolov8_network::train(
         float epoch_loss = 0.0f;
         print(MES::_inf, "Epoch {}/{} ({} samples)", epoch + 1, epochs, batch_size);
 
+        // ========== 阶段1：并行前向传播 ==========
+        std::vector<std::vector<float>> all_predictions(batch_size);
+        std::vector<std::vector<std::vector<float>>> all_feature_maps(batch_size);
+
+        // 每个样本分配独立的缓冲区，提交到线程池
+        std::vector<std::vector<std::vector<float>>> per_sample_bufs(batch_size);
+        std::vector<thread::task_token<void>> fwd_tokens;
+        fwd_tokens.reserve(batch_size);
+
         for (int i = 0; i < batch_size; ++i) {
-            // ========== 前向传播 ==========
-            std::vector<std::vector<float>> feature_maps = forward_features(inputs[i]);
+            fwd_tokens.push_back(pool.submit([this, i, &inputs, &all_feature_maps, &per_sample_bufs]() {
+                all_feature_maps[i] = forward_features_to(inputs[i], per_sample_bufs[i]);
+            }));
+        }
+        // 等待所有前向传播完成
+        for (auto& t : fwd_tokens) t.get();
 
-            // 获取 Detect 层输出（训练模式下是拼接特征图）
-            std::vector<float> predictions;
-            if (!feature_maps.empty()) {
-                predictions = feature_maps.back();
+        // 收集预测结果
+        for (int i = 0; i < batch_size; ++i) {
+            if (!all_feature_maps[i].empty()) {
+                all_predictions[i] = all_feature_maps[i].back();
             }
+        }
 
-            // ========== 计算损失 ==========
+        // ========== 阶段2：串行反向传播 + 权重更新 ==========
+        for (int i = 0; i < batch_size; ++i) {
+            const auto& predictions = all_predictions[i];
+
+            // 计算损失
             float sample_loss = 0.0f;
             if (!predictions.empty()) {
                 float pred_mean = 0.0f;
@@ -822,10 +961,11 @@ inline train_result yolov8_network::train(
                 float diff = pred_mean - target_mean;
                 sample_loss = diff * diff;
             }
-
             epoch_loss += sample_loss;
 
-            // ========== 反向传播 ==========
+            // 反向传播需要 conv 内部状态，用 forward_features 重新建立
+            forward_features(inputs[i]);
+
             std::vector<float> current_grad(predictions.size(), 0.0f);
             if (!predictions.empty()) {
                 float pred_mean = 0.0f;
@@ -841,14 +981,10 @@ inline train_result yolov8_network::train(
                 for (auto& g : current_grad) g = grad_scale;
             }
 
-            // 反向传播通过各层（从后往前）
             for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
                 auto& lyr = layers_[li];
-
                 switch (lyr.type) {
-                    case layer_type::DETECT: {
-                        break;
-                    }
+                    case layer_type::DETECT: break;
                     case layer_type::CONCAT: {
                         auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
                         std::vector<std::vector<float>> grad_inputs;
@@ -890,7 +1026,7 @@ inline train_result yolov8_network::train(
                 }
             }
 
-            // ========== 权重更新（并行化各层） ==========
+            // 权重更新（并行）
             std::vector<thread::task_token<void>> weight_tokens;
             for (auto& lyr : layers_) {
                 if (lyr.type == layer_type::CONV) {
@@ -905,10 +1041,7 @@ inline train_result yolov8_network::train(
                     }));
                 }
             }
-            // 等待所有权重更新完成
-            for (auto& t : weight_tokens) {
-                t.get();
-            }
+            for (auto& t : weight_tokens) t.get();
         }
 
         epoch_loss /= batch_size;

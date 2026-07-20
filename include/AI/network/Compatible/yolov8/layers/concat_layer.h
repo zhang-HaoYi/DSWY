@@ -64,42 +64,25 @@ public:
     // 前向传播（多输入）
     void forward(const std::vector<std::vector<float>>& batch_inputs,
                  std::vector<float>& batch_output, int batch_size) {
-        if (input_shapes_.empty() || batch_inputs.empty()) {
-            return;
-        }
-        
+        if (input_shapes_.empty() || batch_inputs.empty()) return;
+
         int out_c = std::get<0>(output_shape_);
         int out_h = std::get<1>(output_shape_);
         int out_w = std::get<2>(output_shape_);
-        
         batch_output.resize(batch_size * out_c * out_h * out_w);
-        
+
         if (dimension_ == 1) {
-            // 通道维度拼接
-            for (size_t i = 0; i < batch_inputs.size(); ++i) {
-                int in_c = std::get<0>(input_shapes_[i]);
-                int offset = channel_offsets_[i];
-                
-                for (int b = 0; b < batch_size; ++b) {
-                    for (int c = 0; c < in_c; ++c) {
-                        for (int h = 0; h < out_h; ++h) {
-                            for (int w = 0; w < out_w; ++w) {
-                                int in_idx = b * in_c * out_h * out_w +
-                                            c * out_h * out_w +
-                                            h * out_w + w;
-                                
-                                int out_idx = b * out_c * out_h * out_w +
-                                             (offset + c) * out_h * out_w +
-                                             h * out_w + w;
-                                
-                                batch_output[out_idx] = batch_inputs[i][in_idx];
-                            }
-                        }
-                    }
+            int spatial = out_h * out_w;
+            for (int b = 0; b < batch_size; ++b) {
+                float* dst_base = batch_output.data() + b * out_c * spatial;
+                for (size_t i = 0; i < batch_inputs.size(); ++i) {
+                    int in_c = std::get<0>(input_shapes_[i]);
+                    int offset = channel_offsets_[i];
+                    const float* src = batch_inputs[i].data() + b * in_c * spatial;
+                    std::copy(src, src + in_c * spatial, dst_base + offset * spatial);
                 }
             }
         } else {
-            // 其他维度拼接（简化实现）
             size_t offset = 0;
             for (size_t i = 0; i < batch_inputs.size(); ++i) {
                 std::copy(batch_inputs[i].begin(), batch_inputs[i].end(),

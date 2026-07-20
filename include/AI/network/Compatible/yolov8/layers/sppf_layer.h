@@ -70,57 +70,69 @@ public:
     void forward_cpu(const std::vector<float>& batch_input,
                      std::vector<float>& batch_output, int batch_size) {
         input_ = batch_input;
-        
-        // CV1: 通道压缩
         cv1_->forward(batch_input, batch_size);
-        
         int spatial_size = input_height_ * input_width_;
-        
-        // 第一次最大池化
+
         std::vector<float> pool1;
-        max_pool_same(cv1_->output, pool1, batch_size, hidden_channels_, 
+        max_pool_same(cv1_->output, pool1, batch_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
-        
-        // 第二次最大池化
         std::vector<float> pool2;
         max_pool_same(pool1, pool2, batch_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
-        
-        // 存储中间结果供 backward 使用
+
         cv1_output_ = cv1_->output;
         pool1_output_ = pool1;
         pool2_output_ = pool2;
-        
-        // 拼接: [cv1_output, pool1, pool2, pool1]
-        std::vector<float> concat_out(batch_size * hidden_channels_ * 4 * spatial_size);
-        
+
+        int hc4 = hidden_channels_ * 4;
+        std::vector<float> concat_out(batch_size * hc4 * spatial_size);
+        int block = hidden_channels_ * spatial_size;
         for (int b = 0; b < batch_size; ++b) {
-            for (int c = 0; c < hidden_channels_; ++c) {
-                for (int s = 0; s < spatial_size; ++s) {
-                    int base_idx = b * hidden_channels_ * spatial_size + c * spatial_size + s;
-                    
-                    int out_idx0 = b * hidden_channels_ * 4 * spatial_size + 
-                                  c * spatial_size + s;
-                    concat_out[out_idx0] = cv1_->output[base_idx];
-                    
-                    int out_idx1 = b * hidden_channels_ * 4 * spatial_size + 
-                                  (hidden_channels_ + c) * spatial_size + s;
-                    concat_out[out_idx1] = pool1[base_idx];
-                    
-                    int out_idx2 = b * hidden_channels_ * 4 * spatial_size + 
-                                  (2 * hidden_channels_ + c) * spatial_size + s;
-                    concat_out[out_idx2] = pool2[base_idx];
-                    
-                    int out_idx3 = b * hidden_channels_ * 4 * spatial_size + 
-                                  (3 * hidden_channels_ + c) * spatial_size + s;
-                    concat_out[out_idx3] = pool1[base_idx];
-                }
-            }
+            const float* cv1_ptr = cv1_->output.data() + b * block;
+            const float* p1_ptr = pool1.data() + b * block;
+            const float* p2_ptr = pool2.data() + b * block;
+            float* dst = concat_out.data() + b * hc4 * spatial_size;
+            std::copy(cv1_ptr, cv1_ptr + block, dst);
+            std::copy(p1_ptr, p1_ptr + block, dst + block);
+            std::copy(p2_ptr, p2_ptr + block, dst + 2 * block);
+            std::copy(p1_ptr, p1_ptr + block, dst + 3 * block);
         }
-        
-        // CV2: 通道恢复
+
         cv2_->forward(concat_out, batch_size);
         batch_output = cv2_->output;
+    }
+
+    // 线程安全前向
+    void forward_to(const std::vector<float>& batch_input, int batch_size,
+                    std::vector<float>& batch_output,
+                    std::vector<float>& buf_cv1_out,
+                    std::vector<float>& buf_cv1_col,
+                    std::vector<float>& buf_cv2_col) {
+        cv1_->forward_to(batch_input, batch_size, buf_cv1_out, buf_cv1_col);
+        int spatial_size = input_height_ * input_width_;
+
+        std::vector<float> pool1;
+        max_pool_same(buf_cv1_out, pool1, batch_size, hidden_channels_,
+                     input_height_, input_width_, kernel_size_);
+        std::vector<float> pool2;
+        max_pool_same(pool1, pool2, batch_size, hidden_channels_,
+                     input_height_, input_width_, kernel_size_);
+
+        int hc4 = hidden_channels_ * 4;
+        std::vector<float> concat_out(batch_size * hc4 * spatial_size);
+        int block = hidden_channels_ * spatial_size;
+        for (int b = 0; b < batch_size; ++b) {
+            const float* cv1_ptr = buf_cv1_out.data() + b * block;
+            const float* p1_ptr = pool1.data() + b * block;
+            const float* p2_ptr = pool2.data() + b * block;
+            float* dst = concat_out.data() + b * hc4 * spatial_size;
+            std::copy(cv1_ptr, cv1_ptr + block, dst);
+            std::copy(p1_ptr, p1_ptr + block, dst + block);
+            std::copy(p2_ptr, p2_ptr + block, dst + 2 * block);
+            std::copy(p1_ptr, p1_ptr + block, dst + 3 * block);
+        }
+
+        cv2_->forward_to(concat_out, batch_size, batch_output, buf_cv2_col);
     }
     
     void forward_gpu(const std::vector<float>& batch_input,

@@ -56,6 +56,12 @@ public:
     void forward(const std::vector<float>& batch_input, int batch_size);
     void forward_cpu(const std::vector<float>& batch_input, int batch_size);
     void forward_gpu(const std::vector<float>& batch_input, int batch_size);
+
+    // 线程安全前向：输出写到 external_output，不碰成员 output/input/col_buffer
+    void forward_to(const std::vector<float>& batch_input, int batch_size,
+                    std::vector<float>& external_output,
+                    std::vector<float>& external_col_buffer);
+
     void backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size);
     void update_weights(float learning_rate);
     void init_weights(std::function<float(int, int)> initializer = nullptr);

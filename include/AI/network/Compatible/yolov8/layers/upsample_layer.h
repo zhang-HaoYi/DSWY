@@ -41,10 +41,8 @@ public:
     void forward(const std::vector<float>& batch_input,
                  std::vector<float>& batch_output, int batch_size) {
         input_ = batch_input;
-        
         int output_size = batch_size * channels_ * output_height_ * output_width_;
         batch_output.resize(output_size);
-        
         switch (mode_) {
             case upsample_mode::NEAREST:
                 nearest_cpu(batch_input.data(), batch_output.data(), batch_size);
@@ -53,8 +51,22 @@ public:
                 bilinear_cpu(batch_input.data(), batch_output.data(), batch_size);
                 break;
         }
-        
         output_ = batch_output;
+    }
+
+    // 线程安全前向：不存储 input_/output_
+    void forward_to(const std::vector<float>& batch_input,
+                    std::vector<float>& batch_output, int batch_size) {
+        int output_size = batch_size * channels_ * output_height_ * output_width_;
+        batch_output.resize(output_size);
+        switch (mode_) {
+            case upsample_mode::NEAREST:
+                nearest_cpu(batch_input.data(), batch_output.data(), batch_size);
+                break;
+            case upsample_mode::BILINEAR:
+                bilinear_cpu(batch_input.data(), batch_output.data(), batch_size);
+                break;
+        }
     }
     
     void backward(const std::vector<float>& grad_output,

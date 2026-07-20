@@ -68,17 +68,26 @@ public:
         }
     }
     
-    void forward_cpu(const std::vector<float>& input, 
+    void forward_cpu(const std::vector<float>& input,
                      std::vector<float>& output, int batch_size) {
-        // CV1
         cv1_->forward(input, batch_size);
-        
-        // CV2
         cv2_->forward(cv1_->output, batch_size);
-        
-        // Shortcut连接
         output = cv2_->output;
-        
+        if (shortcut_ && in_channels_ == out_channels_) {
+            for (size_t i = 0; i < output.size(); ++i) {
+                output[i] += input[i];
+            }
+        }
+    }
+
+    // 线程安全前向：不碰成员变量
+    void forward_to(const std::vector<float>& input, int batch_size,
+                    std::vector<float>& output,
+                    std::vector<float>& buf_cv1_out,
+                    std::vector<float>& buf_cv1_col,
+                    std::vector<float>& buf_cv2_col) {
+        cv1_->forward_to(input, batch_size, buf_cv1_out, buf_cv1_col);
+        cv2_->forward_to(buf_cv1_out, batch_size, output, buf_cv2_col);
         if (shortcut_ && in_channels_ == out_channels_) {
             for (size_t i = 0; i < output.size(); ++i) {
                 output[i] += input[i];
@@ -275,6 +284,58 @@ public:
         // CV2: 合并
         cv2_->forward(concat_out, batch_size);
         batch_output = cv2_->output;
+    }
+
+    // 线程安全前向：所有中间缓冲区由调用者提供，不碰成员变量
+    void forward_to(const std::vector<float>& batch_input, int batch_size,
+                    std::vector<float>& batch_output,
+                    std::vector<float>& buf_cv1_out,
+                    std::vector<float>& buf_cv1_col,
+                    std::vector<float>& buf_cv2_col) {
+        int hidden_channels = static_cast<int>(out_channels_ * expansion_);
+        int spatial_size = input_height_ * input_width_;
+        int block_bytes = hidden_channels * spatial_size;
+
+        // CV1: 分割卷积（线程安全）
+        cv1_->forward_to(batch_input, batch_size, buf_cv1_out, buf_cv1_col);
+
+        // 分割为两部分（连续内存块拷贝）
+        std::vector<float> split_a(batch_size * block_bytes);
+        std::vector<float> split_b(batch_size * block_bytes);
+        for (int b = 0; b < batch_size; ++b) {
+            const float* src = buf_cv1_out.data() + b * 2 * block_bytes;
+            std::copy(src, src + block_bytes, split_a.data() + b * block_bytes);
+            std::copy(src + block_bytes, src + 2 * block_bytes, split_b.data() + b * block_bytes);
+        }
+
+        // Bottleneck块处理（线程安全）
+        std::vector<std::vector<float>> block_outputs;
+        block_outputs.push_back(std::move(split_a));
+        block_outputs.push_back(std::move(split_b));
+
+        std::vector<float> current = block_outputs[1];
+        for (auto& block : blocks_) {
+            std::vector<float> block_out;
+            std::vector<float> b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col;
+            block.forward_to(current, batch_size, block_out,
+                           b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col);
+            block_outputs.push_back(std::move(block_out));
+            current = block_outputs.back();
+        }
+
+        // 拼接所有输出（连续内存块拷贝）
+        int concat_channels = (n_blocks_ + 2) * hidden_channels;
+        std::vector<float> concat_out(batch_size * concat_channels * spatial_size);
+        for (int b = 0; b < batch_size; ++b) {
+            float* dst_base = concat_out.data() + b * concat_channels * spatial_size;
+            for (size_t i = 0; i < block_outputs.size(); ++i) {
+                const float* src = block_outputs[i].data() + b * block_bytes;
+                std::copy(src, src + block_bytes, dst_base + i * block_bytes);
+            }
+        }
+
+        // CV2: 合并（线程安全）
+        cv2_->forward_to(concat_out, batch_size, batch_output, buf_cv2_col);
     }
     
     void forward_gpu(const std::vector<float>& batch_input, 

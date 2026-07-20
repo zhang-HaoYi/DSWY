@@ -100,84 +100,95 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
     int col_rows = in_channels * kernel_size * kernel_size;
     int col_cols = output_height * output_width;
 
-    // 预分配col_buffer
     col_buffer.resize(static_cast<size_t>(col_rows) * col_cols);
-
-    // 深拷贝输入
     input.assign(batch_input.begin(), batch_input.end());
-
-    // 清零输出
     output.assign(batch_size * out_channels * output_height * output_width, 0.0f);
 
-    // ========== 特判优化：1x1卷积（Pointwise Conv） ==========
     if (kernel_size == 1 && stride == 1 && padding == 0) {
         for (int b = 0; b < batch_size; ++b) {
             const float* input_ptr = &input[b * in_channels * input_height * input_width];
             float* output_ptr = &output[b * out_channels * output_height * output_width];
-
-            auto gemm_result = core::gemm(
-                out_channels, input_height * input_width, in_channels,
-                weights.data(), in_channels,
-                input_ptr, input_height * input_width,
-                output_ptr, input_height * input_width,
-                1.0f, 0.0f
-            );
-
-            if (!gemm_result) {
-                print(MES::_err, "<CONV> 1x1 GEMM失败");
-                return;
-            }
-
+            core::gemm(out_channels, input_height * input_width, in_channels,
+                       weights.data(), in_channels,
+                       input_ptr, input_height * input_width,
+                       output_ptr, input_height * input_width,
+                       1.0f, 0.0f);
             if (!bias.empty()) {
                 core::add_bias_to_matrix(out_channels, input_height * input_width,
                                         output_ptr, input_height * input_width, bias.data());
             }
-
-            int total_elements = out_channels * input_height * input_width;
-            for (int i = 0; i < total_elements; ++i) {
+            for (int i = 0; i < out_channels * input_height * input_width; ++i) {
                 output_ptr[i] = core::activate(output_ptr[i], act_type);
             }
         }
         return;
     }
 
-    // ========== 通用卷积路径（im2col + GEMM） ==========
     for (int b = 0; b < batch_size; ++b) {
         const float* input_ptr = &input[b * in_channels * input_height * input_width];
         float* output_ptr = &output[b * out_channels * output_height * output_width];
-
-        // im2col转换
-        auto im2col_result = core::im2col(
-            input_ptr, in_channels, input_height, input_width,
-            kernel_size, kernel_size, stride, stride, padding, padding,
-            col_buffer.data()
-        );
-
-        if (!im2col_result) {
-            print(MES::_err, "<CONV> im2col失败");
-            return;
-        }
-
-        // GEMM矩阵乘法
-        auto gemm_result = core::gemm(
-            out_channels, col_cols, col_rows,
-            weights.data(), col_rows,
-            col_buffer.data(), col_cols,
-            output_ptr, col_cols,
-            1.0f, 0.0f
-        );
-
-        if (!gemm_result) {
-            print(MES::_err, "<CONV> GEMM失败");
-            return;
-        }
-
-        // 添加偏置
+        core::im2col(input_ptr, in_channels, input_height, input_width,
+                     kernel_size, kernel_size, stride, stride, padding, padding,
+                     col_buffer.data());
+        core::gemm(out_channels, col_cols, col_rows,
+                   weights.data(), col_rows,
+                   col_buffer.data(), col_cols,
+                   output_ptr, col_cols,
+                   1.0f, 0.0f);
         if (!bias.empty()) {
             core::add_bias_to_matrix(out_channels, col_cols, output_ptr, col_cols, bias.data());
         }
+        for (int i = 0; i < out_channels * output_height * output_width; ++i) {
+            output_ptr[i] = core::activate(output_ptr[i], act_type);
+        }
+    }
+}
 
-        // 应用激活函数
+// 线程安全前向：输出写到 external_output，不碰成员 output/input/col_buffer
+void conv2d_layer::forward_to(const std::vector<float>& batch_input, int batch_size,
+                              std::vector<float>& external_output,
+                              std::vector<float>& external_col_buffer) {
+    int col_rows = in_channels * kernel_size * kernel_size;
+    int col_cols = output_height * output_width;
+    int out_size = batch_size * out_channels * output_height * output_width;
+
+    external_col_buffer.resize(static_cast<size_t>(col_rows) * col_cols);
+    external_output.assign(out_size, 0.0f);
+
+    if (kernel_size == 1 && stride == 1 && padding == 0) {
+        for (int b = 0; b < batch_size; ++b) {
+            const float* input_ptr = &batch_input[b * in_channels * input_height * input_width];
+            float* output_ptr = &external_output[b * out_channels * output_height * output_width];
+            core::gemm(out_channels, input_height * input_width, in_channels,
+                       weights.data(), in_channels,
+                       input_ptr, input_height * input_width,
+                       output_ptr, input_height * input_width,
+                       1.0f, 0.0f);
+            if (!bias.empty()) {
+                core::add_bias_to_matrix(out_channels, input_height * input_width,
+                                        output_ptr, input_height * input_width, bias.data());
+            }
+            for (int i = 0; i < out_channels * input_height * input_width; ++i) {
+                output_ptr[i] = core::activate(output_ptr[i], act_type);
+            }
+        }
+        return;
+    }
+
+    for (int b = 0; b < batch_size; ++b) {
+        const float* input_ptr = &batch_input[b * in_channels * input_height * input_width];
+        float* output_ptr = &external_output[b * out_channels * output_height * output_width];
+        core::im2col(input_ptr, in_channels, input_height, input_width,
+                     kernel_size, kernel_size, stride, stride, padding, padding,
+                     external_col_buffer.data());
+        core::gemm(out_channels, col_cols, col_rows,
+                   weights.data(), col_rows,
+                   external_col_buffer.data(), col_cols,
+                   output_ptr, col_cols,
+                   1.0f, 0.0f);
+        if (!bias.empty()) {
+            core::add_bias_to_matrix(out_channels, col_cols, output_ptr, col_cols, bias.data());
+        }
         for (int i = 0; i < out_channels * output_height * output_width; ++i) {
             output_ptr[i] = core::activate(output_ptr[i], act_type);
         }
