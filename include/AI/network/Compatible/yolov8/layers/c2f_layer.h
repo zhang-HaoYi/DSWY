@@ -260,12 +260,12 @@ public:
         block_outputs.push_back(std::move(split_a));
         block_outputs.push_back(std::move(split_b));
 
-        std::vector<float> current = block_outputs[1];
+        std::vector<float> current = std::move(block_outputs[1]);
         for (auto& block : blocks_) {
             std::vector<float> block_out;
             block.forward(current, block_out, batch_size);
             block_outputs.push_back(std::move(block_out));
-            current = block_outputs.back();
+            current = std::move(block_outputs.back());
         }
 
         // 拼接所有输出（连续内存块拷贝）
@@ -313,14 +313,14 @@ public:
         block_outputs.push_back(std::move(split_a));
         block_outputs.push_back(std::move(split_b));
 
-        std::vector<float> current = block_outputs[1];
+        std::vector<float> current = std::move(block_outputs[1]);
         for (auto& block : blocks_) {
             std::vector<float> block_out;
             std::vector<float> b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col;
             block.forward_to(current, batch_size, block_out,
                            b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col);
             block_outputs.push_back(std::move(block_out));
-            current = block_outputs.back();
+            current = std::move(block_outputs.back());
         }
 
         // 拼接所有输出（连续内存块拷贝）
