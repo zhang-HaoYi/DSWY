@@ -2,12 +2,21 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.8.4
-**更新日期**: 2026-07-20
+**版本**: 1.8.8
+**更新日期**: 2026-07-21
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-07-21] - YOLOv8 线程架构重构：单调度器 + 算子内并行
+- 🚀 **架构重构**：废除"一个样本一个线程"外层线程分发模式，建立"单调度器 + 算子内并行"架构
+  - 新增 `forward_batch()` 单调度器入口：N 个 [C,H,W] 拼接为 [N,C,H,W] 连续内存
+  - 主线程按拓扑序逐层调用算子 `forward(batch_input, batch_size, num_threads)`
+  - 算子内部通过库内 `thread::thread_pool` 做通道级切片 GEMM（Intra-op 并行）
+- 🎯 **设计原则**：接口不变（`network_base::train()`/`predict_batch()` 签名保持）、最小侵入（仅修改 `yolov8_network`）、库内 API 优先
+- ✅ `test_yolov8.cpp` 编译通过；网络构建正常（23层/922万参数/Batch=16）；线程池初始化正常（32核心线程）
+- 📐 架构设计文档：`docs/compose/plans/2026-07-21-thread-architecture-refactor.md`
 
 ### [2026-07-20] - 关键修复：AI模块bias Broadcasting错误
 - 🐛 **严重Bug修复**：修复 `add_bias_to_matrix` 函数中的bias Broadcasting错误

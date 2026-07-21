@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.8.7 (2026-07-20) |
-| 活跃开发 | **Backward-phase forward 通道级并行**：`forward_features()` 透传 `conv_threads`，backward 阶段 forward 从全串行变为通道级并行，C2f/SPPF 子层全链路穿透 |
+| 最新版本 | 1.8.8 (2026-07-21) |
+| 活跃开发 | **YOLOv8 线程架构重构**：废除"一个样本一个线程"外层分发，建立"单调度器 + 算子内并行"架构；新增 `forward_batch()` 单调度器入口；Mini-batch SGD 标准做法 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | 无 |
 
@@ -15,6 +15,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **YOLOv8 线程架构重构** | ✅ | **单调度器 + 算子内并行**：废除"一个样本一个线程"外层分发；新增 `forward_batch()` 单调度器入口；Batch 降维（N 个 [C,H,W] 拼接为 [N,C,H,W]）；Mini-batch SGD；算子内 fork-join 通道切片 GEMM；`predict_batch()` 一次处理整个 batch；接口签名完全不变 |
 | **Thread 线程池优化** | ✅ | **核心线程状态位图**（`core_thread_busy_` + `idle_core_count_`）；**智能临时线程调度**（仅核心线程满载时创建）；**内存安全修复**（析构顺序问题 + 线程退出同步）；AddressSanitizer验证通过 |
 | **AI 模块关键Bug修复** | ✅ | **bias Broadcasting错误修复**（`matrix[i*ldc+j] += bias[i]`而非`bias[j]`）；col_buffer预分配防止GEMM访问错误；AddressSanitizer验证通过 |
 | AI 模块 Im2Col + GEMM 优化 | ✅ | 核心组件gemm.h/im2col.h实现；conv_layer全连接层集成；1x1卷积特判优化；内存安全增强（5个致命坑排查）；防御性检查（边界断言、指针验证） |

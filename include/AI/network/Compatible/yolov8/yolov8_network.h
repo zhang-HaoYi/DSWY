@@ -158,13 +158,17 @@ public:
     
     // ========== YOLOv8 特有方法 ==========
 
-    // 前向传播（返回多尺度特征图）
+    // 前向传播（返回多尺度特征图，单样本，用于 predict）
     std::vector<std::vector<float>> forward_features(const std::vector<float>& input);
 
-    // 线程安全前向传播：所有中间缓冲区由调用者提供
-    std::vector<std::vector<float>> forward_features_to(
-        const std::vector<float>& input,
-        std::vector<std::vector<float>>& per_layer_bufs);
+    // 批量前向传播：将 batch 个样本拼接为 [N, C, H, W] 连续内存，
+    // 主线程按拓扑序逐层调用算子 forward(batch_input, batch_size, num_threads)。
+    // 算子内部通过 thread::pool 做通道级切片 GEMM（Intra-op 并行）。
+    // 返回每个样本的最终输出（已按 batch 维度拆分）。
+    std::vector<std::vector<float>> forward_batch(
+        const std::vector<std::vector<float>>& inputs,
+        int batch_size,
+        int num_threads);
 
     // 设置训练模式
     void set_training_mode(bool training) { training_ = training; }
@@ -709,76 +713,105 @@ yolov8_network::forward_features(const std::vector<float>& input) {
     return layer_outputs;
 }
 
-// 线程安全前向传播：所有中间缓冲区由 per_layer_bufs 提供
-// per_layer_bufs[i] 对应 layers_[i] 的工作缓冲区
+// ========== 批量前向传播实现 ==========
+// 单调度器入口：主线程按拓扑序逐层调用算子 forward(batch_input, batch_size, num_threads)。
+// - inputs: 输入样本列表，每个样本是 [C, H, W] 展平后的 vector<float>
+// - batch_size: 样本数 N
+// - num_threads: 算子内通道并行线程数（由调用者按 thread::pool 大小传入）
+// 返回值：每个样本的最终层输出（已按 batch 维度拆分）
 inline std::vector<std::vector<float>>
-yolov8_network::forward_features_to(
-    const std::vector<float>& input,
-    std::vector<std::vector<float>>& per_layer_bufs)
+yolov8_network::forward_batch(
+    const std::vector<std::vector<float>>& inputs,
+    int batch_size,
+    int num_threads)
 {
-    int batch_size = 1;
-
+    // layer_outputs[i] 保存第 i 层的批量输出（连续 [N, C, H, W] 内存块）
+    // layer_outputs[0] = 网络输入（batch 维度已合并）
     std::vector<std::vector<float>> layer_outputs;
-    layer_outputs.push_back(input);
+    layer_outputs.reserve(layers_.size() + 1);
 
-    // 确保缓冲区数量足够
-    per_layer_bufs.resize(layers_.size() * 3);
+    // ===== Batch 降维：将 N 个 [C, H, W] 拼接为 [N, C, H, W] 连续内存 =====
+    if (inputs.empty()) return layer_outputs;
+    const size_t single_size = inputs[0].size();
+    std::vector<float> batch_input;
+    batch_input.reserve(batch_size * single_size);
+    for (int i = 0; i < batch_size; ++i) {
+        // 防御：若某样本大小不一致，跳过填充（保持算子 assert 行为）
+        if (inputs[i].size() == single_size) {
+            batch_input.insert(batch_input.end(), inputs[i].begin(), inputs[i].end());
+        } else {
+            batch_input.insert(batch_input.end(), single_size, 0.0f);
+        }
+    }
+    layer_outputs.push_back(std::move(batch_input));
 
-    // 获取线程池大小，用于通道级并行
-    auto& pool_ref = thread::get_pool();
-    int total_threads = pool_ref.is_initialized()
-        ? static_cast<int>(std::thread::hardware_concurrency()) : 1;
-    // 通道并行线程数 = 总线程 / 样本数（确保不超订阅）
-    int conv_threads = std::max(1, total_threads / std::max(1, batch_size));
-
+    // ===== 主线程按拓扑序逐层调用算子 =====
+    // 算子内部通过 thread::pool 做通道级切片 GEMM（Intra-op 并行）
+    // 中间状态（input/output/col_buffer）写入各算子成员变量，
+    // 单调度器模式下无并发访问，无需外部缓冲区机制。
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
         auto& layer = layers_[li];
         std::vector<float> layer_output;
 
-        // 获取当前层输入
-        std::vector<float> layer_input;
-        if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
-            layer_input = layer_outputs.back();
-        } else if (layer.from.size() == 1) {
-            layer_input = get_layer_output(layer_outputs, layer.from[0], li);
-        }
-
         switch (layer.type) {
             case layer_type::CONV: {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
-                auto& ext_out = per_layer_bufs[li * 3];
-                auto& ext_col = per_layer_bufs[li * 3 + 1];
-                conv->forward_to(layer_input, batch_size, ext_out, ext_col, conv_threads);
-                layer_output = ext_out;
+
+                // 获取当前层输入（已合并 batch 维度）
+                std::vector<float> layer_input;
+                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
+                    layer_input = layer_outputs.back();
+                } else if (layer.from.size() == 1) {
+                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                }
+
+                // 调用算子 forward：内部按输出通道切片提交 thread::pool 任务
+                conv->forward(layer_input, batch_size, num_threads);
+                layer_output = conv->output;
                 break;
             }
             case layer_type::C2F: {
                 auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
-                auto& ext_out = per_layer_bufs[li * 3];
-                auto& ext_cv1_out = per_layer_bufs[li * 3 + 1];
-                auto& ext_cv2_col = per_layer_bufs[li * 3 + 2];
-                std::vector<float> ext_cv1_col;
-                c2f->forward_to(layer_input, batch_size, layer_output,
-                              ext_cv1_out, ext_cv1_col, ext_cv2_col, conv_threads);
+
+                std::vector<float> layer_input;
+                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
+                    layer_input = layer_outputs.back();
+                } else if (layer.from.size() == 1) {
+                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                }
+
+                c2f->forward(layer_input, layer_output, batch_size, num_threads);
                 break;
             }
             case layer_type::SPPF: {
                 auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
-                auto& ext_out = per_layer_bufs[li * 3];
-                auto& ext_cv1_out = per_layer_bufs[li * 3 + 1];
-                auto& ext_cv2_col = per_layer_bufs[li * 3 + 2];
-                std::vector<float> ext_cv1_col;
-                sppf->forward_to(layer_input, batch_size, layer_output,
-                               ext_cv1_out, ext_cv1_col, ext_cv2_col, conv_threads);
+
+                std::vector<float> layer_input;
+                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
+                    layer_input = layer_outputs.back();
+                } else if (layer.from.size() == 1) {
+                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                }
+
+                sppf->forward(layer_input, layer_output, batch_size, num_threads);
                 break;
             }
             case layer_type::UPSAMPLE: {
                 auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
-                upsample->forward_to(layer_input, layer_output, batch_size);
+
+                std::vector<float> layer_input;
+                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
+                    layer_input = layer_outputs.back();
+                } else if (layer.from.size() == 1) {
+                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                }
+
+                upsample->forward(layer_input, layer_output, batch_size);
                 break;
             }
             case layer_type::CONCAT: {
                 auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
+
                 std::vector<std::vector<float>> multi_inputs;
                 for (int from_idx : layer.from) {
                     const auto& out = get_layer_output(layer_outputs, from_idx, li);
@@ -786,7 +819,7 @@ yolov8_network::forward_features_to(
                         multi_inputs.push_back(out);
                     }
                 }
-                // shapes 已在 compute_layer_shapes 阶段设置，此处不再调用 set_input_shapes（避免多线程竞争）
+                // shapes 已在 compute_layer_shapes 阶段设置，此处不重复设置
                 concat->forward(multi_inputs, layer_output, batch_size);
                 auto [out_c, out_h, out_w] = concat->get_output_shape();
                 layer.channels = out_c;
@@ -803,7 +836,6 @@ yolov8_network::forward_features_to(
                         feature_maps.push_back(out);
                     }
                 }
-                // shapes 已在 compute_layer_shapes 阶段设置，此处不再调用 set_input_shapes（避免多线程竞争）
                 if (training_) {
                     detect->forward_training(feature_maps, layer_output, batch_size);
                 } else {
@@ -822,10 +854,21 @@ yolov8_network::forward_features_to(
             }
         }
 
-        layer_outputs.push_back(layer_output);
+        layer_outputs.push_back(std::move(layer_output));
     }
 
-    return layer_outputs;
+    // ===== 按 batch 维度拆分最终输出 =====
+    // 最终层输出 shape = [N, C_out, H_out, W_out]（连续内存）
+    const std::vector<float>& final_out = layer_outputs.back();
+    const size_t per_sample_size = final_out.size() / static_cast<size_t>(batch_size);
+
+    std::vector<std::vector<float>> per_sample_outputs(batch_size);
+    for (int i = 0; i < batch_size; ++i) {
+        per_sample_outputs[i].assign(
+            final_out.begin() + i * per_sample_size,
+            final_out.begin() + (i + 1) * per_sample_size);
+    }
+    return per_sample_outputs;
 }
 
 // ========== network_base 接口实现 ==========
@@ -917,139 +960,131 @@ inline train_result yolov8_network::train(
     state_ = network_state::TRAINING;
     training_ = true;
 
-    int batch_size = static_cast<int>(inputs.size());
+    const int batch_size = static_cast<int>(inputs.size());
     float total_loss = 0.0f;
 
-    // 初始化线程池（如果尚未初始化）
+    // 初始化库内线程池（用于算子内 Intra-op 并行）
     auto& pool = thread::get_pool();
     if (!pool.is_initialized()) {
         pool.init();
         print(MES::_inf, "线程池已初始化: {} 线程", std::thread::hardware_concurrency());
     }
 
+    // 算子内通道并行线程数：单调度器模式下，主线程串行调度，
+    // 算子内部按输出通道切片提交 thread::pool 任务，线程数 = 硬件并发数
+    const int op_threads = static_cast<int>(std::thread::hardware_concurrency());
+
     for (int epoch = 0; epoch < epochs; ++epoch) {
         float epoch_loss = 0.0f;
         auto epoch_start = std::chrono::high_resolution_clock::now();
 
-        // ========== 阶段1：并行前向传播 ==========
-        auto all_predictions = std::make_shared<std::vector<std::vector<float>>>(batch_size);
-        auto per_sample_bufs = std::make_shared<std::vector<std::vector<std::vector<float>>>>(batch_size);
-        std::vector<thread::task_token<void>> fwd_tokens;
-        fwd_tokens.reserve(batch_size);
+        // ========== 阶段1：批量前向传播（单调度器 + 算子内并行）==========
+        // 一次 forward_batch 调用：主线程按拓扑序逐层调用算子 forward，
+        // 算子内部通过 thread::pool 做通道级切片 GEMM，
+        // 中间状态（input/output/col_buffer）保存在各算子成员变量中，
+        // 供阶段2 batch backward 使用。
+        auto batch_predictions = forward_batch(inputs, batch_size, op_threads);
+
+        // ========== 阶段2：批量 Loss 计算与梯度聚合 ==========
+        // 按样本计算 loss（保持与旧实现一致的均值平方差 loss），
+        // 累加每样本梯度后取 batch 平均（Mini-batch SGD 标准）
+        const auto& final_pred = batch_predictions.back();
+        const size_t pred_size = final_pred.size();
+        std::vector<float> batch_grad(pred_size, 0.0f);
 
         for (int i = 0; i < batch_size; ++i) {
-            fwd_tokens.push_back(pool.submit([this, i, &inputs, all_predictions, per_sample_bufs]() {
-                auto feature_maps = forward_features_to(inputs[i], (*per_sample_bufs)[i]);
-                if (!feature_maps.empty()) {
-                    (*all_predictions)[i] = std::move(feature_maps.back());
-                }
-            }));
+            const auto& predictions = batch_predictions[i];
+            if (predictions.empty()) continue;
+
+            float pred_mean = 0.0f;
+            for (float v : predictions) pred_mean += v;
+            pred_mean /= static_cast<float>(predictions.size());
+
+            float target_mean = 0.0f;
+            for (float v : targets[i]) target_mean += v;
+            target_mean /= static_cast<float>(targets[i].size());
+
+            float diff = pred_mean - target_mean;
+            epoch_loss += diff * diff;
+
+            // 梯度累加：grad = 2 * (pred_mean - target_mean) / size
+            float grad_scale = 2.0f * diff / static_cast<float>(predictions.size());
+            for (size_t g = 0; g < pred_size; ++g) {
+                batch_grad[g] += grad_scale;
+            }
         }
-        for (auto& t : fwd_tokens) t.get();
-        // token.get() 已阻塞，所有线程已退出，安全释放
-        std::vector<std::vector<std::vector<float>>>().swap(*per_sample_bufs);
-        per_sample_bufs.reset();
 
-        // ========== 阶段2：串行反向传播 + 权重更新 ==========
-        for (int i = 0; i < batch_size; ++i) {
-            const auto& predictions = (*all_predictions)[i];
+        // batch 平均梯度（Mini-batch SGD 标准做法）
+        if (batch_size > 0) {
+            for (auto& g : batch_grad) g /= static_cast<float>(batch_size);
+        }
 
-            float sample_loss = 0.0f;
-            if (!predictions.empty()) {
-                float pred_mean = 0.0f;
-                for (float v : predictions) pred_mean += v;
-                pred_mean /= static_cast<float>(predictions.size());
-                float target_mean = 0.0f;
-                for (float v : targets[i]) target_mean += v;
-                target_mean /= static_cast<float>(targets[i].size());
-                float diff = pred_mean - target_mean;
-                sample_loss = diff * diff;
-            }
-            epoch_loss += sample_loss;
-
-            // 反向传播需要 conv 内部状态
-            forward_features(inputs[i]);
-
-            std::vector<float> current_grad(predictions.size(), 0.0f);
-            if (!predictions.empty()) {
-                float pred_mean = 0.0f;
-                for (float v : predictions) pred_mean += v;
-                pred_mean /= static_cast<float>(predictions.size());
-                float target_mean = 0.0f;
-                for (float v : targets[i]) target_mean += v;
-                target_mean /= static_cast<float>(targets[i].size());
-                float grad_scale = 2.0f * (pred_mean - target_mean) /
-                                   static_cast<float>(predictions.size());
-                for (auto& g : current_grad) g = grad_scale;
-            }
-
-            // 反向传播用全部线程（串行逐样本，但每层的 GEMM 按通道并行）
-            int bw_num_threads = static_cast<int>(std::thread::hardware_concurrency());
-
-            for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
-                auto& lyr = layers_[li];
-                switch (lyr.type) {
-                    case layer_type::DETECT: break;
-                    case layer_type::CONCAT: {
-                        auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
-                        std::vector<std::vector<float>> grad_inputs;
-                        concat->backward(current_grad, grad_inputs, 1);
-                        current_grad.clear();
-                        for (auto& gi : grad_inputs) {
-                            current_grad.insert(current_grad.end(), gi.begin(), gi.end());
-                        }
-                        break;
+        // ========== 阶段3：批量反向传播 ==========
+        // 一次 backward 使用 batch 维度中间状态（保存在各算子成员变量）
+        // 算子 backward 内部按通道切片提交 thread::pool 任务
+        std::vector<float> current_grad = std::move(batch_grad);
+        for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
+            auto& lyr = layers_[li];
+            switch (lyr.type) {
+                case layer_type::DETECT: break;
+                case layer_type::CONCAT: {
+                    auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
+                    std::vector<std::vector<float>> grad_inputs;
+                    concat->backward(current_grad, grad_inputs, batch_size);
+                    current_grad.clear();
+                    for (auto& gi : grad_inputs) {
+                        current_grad.insert(current_grad.end(), gi.begin(), gi.end());
                     }
-                    case layer_type::UPSAMPLE: {
-                        auto upsample = std::static_pointer_cast<layers::upsample_layer>(lyr.layer_ptr);
-                        std::vector<float> grad_input;
-                        upsample->backward(current_grad, grad_input, 1);
-                        current_grad = grad_input;
-                        break;
-                    }
-                    case layer_type::SPPF: {
-                        auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
-                        std::vector<float> grad_input;
-                        sppf->backward(current_grad, grad_input, 1);
-                        current_grad = grad_input;
-                        break;
-                    }
-                    case layer_type::C2F: {
-                        auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
-                        std::vector<float> grad_input;
-                        c2f->backward(current_grad, grad_input, 1);
-                        current_grad = grad_input;
-                        break;
-                    }
-                    case layer_type::CONV: {
-                        auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                        std::vector<float> grad_input;
-                        conv->backward(current_grad, &grad_input, 1, bw_num_threads);
-                        current_grad = grad_input;
-                        break;
-                    }
+                    break;
                 }
-            }
-
-            // 权重更新（并行）
-            std::vector<thread::task_token<void>> weight_tokens;
-            for (auto& lyr : layers_) {
-                if (lyr.type == layer_type::CONV) {
-                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                    weight_tokens.push_back(pool.submit([conv, learning_rate]() {
-                        conv->update_weights(learning_rate);
-                    }));
-                } else if (lyr.type == layer_type::C2F) {
+                case layer_type::UPSAMPLE: {
+                    auto upsample = std::static_pointer_cast<layers::upsample_layer>(lyr.layer_ptr);
+                    std::vector<float> grad_input;
+                    upsample->backward(current_grad, grad_input, batch_size);
+                    current_grad = grad_input;
+                    break;
+                }
+                case layer_type::SPPF: {
+                    auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                    std::vector<float> grad_input;
+                    sppf->backward(current_grad, grad_input, batch_size);
+                    current_grad = grad_input;
+                    break;
+                }
+                case layer_type::C2F: {
                     auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
-                    weight_tokens.push_back(pool.submit([c2f, learning_rate]() {
-                        c2f->update_weights(learning_rate);
-                    }));
+                    std::vector<float> grad_input;
+                    c2f->backward(current_grad, grad_input, batch_size);
+                    current_grad = grad_input;
+                    break;
+                }
+                case layer_type::CONV: {
+                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                    std::vector<float> grad_input;
+                    // backward 内部按通道切片提交 thread::pool（op_threads）
+                    conv->backward(current_grad, &grad_input, batch_size, op_threads);
+                    current_grad = grad_input;
+                    break;
                 }
             }
-            for (auto& t : weight_tokens) t.get();
         }
 
-        epoch_loss /= batch_size;
+        // ========== 阶段4：权重更新（按层串行，避免权重矩阵竞争）==========
+        // 注：权重梯度 dw/db 在 batch backward 中已累积，update_weights 一次应用
+        for (auto& lyr : layers_) {
+            if (lyr.type == layer_type::CONV) {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                conv->update_weights(learning_rate);
+            } else if (lyr.type == layer_type::C2F) {
+                auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                c2f->update_weights(learning_rate);
+            } else if (lyr.type == layer_type::SPPF) {
+                auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                sppf->update_weights(learning_rate);
+            }
+        }
+
+        epoch_loss /= static_cast<float>(batch_size);
         total_loss += epoch_loss;
 
         auto epoch_end = std::chrono::high_resolution_clock::now();
@@ -1104,12 +1139,15 @@ inline train_result yolov8_network::train(
     }
     const int total_batches = (num_samples + batch_size - 1) / batch_size;
 
-    // 初始化线程池
+    // 初始化库内线程池（用于算子内 Intra-op 并行）
     auto& pool = thread::get_pool();
     if (!pool.is_initialized()) {
         pool.init();
         print(MES::_inf, "线程池已初始化: {} 线程", std::thread::hardware_concurrency());
     }
+
+    // 算子内通道并行线程数：单调度器模式下 = 硬件并发数
+    const int op_threads = static_cast<int>(std::thread::hardware_concurrency());
 
     float total_loss = 0.0f;
 
@@ -1118,131 +1156,116 @@ inline train_result yolov8_network::train(
         int actual_batch_count = 0;
         auto epoch_start = std::chrono::high_resolution_clock::now();
 
-        // ========== mini-batch 循环 ==========
+        // ========== mini-batch 循环（单调度器 + 算子内并行）==========
         for (int start = 0; start < num_samples; start += batch_size) {
             const int end = std::min(start + batch_size, num_samples);
             const int cur_bs = end - start;
 
-            // 阶段1：并行前向传播（当前批次）
-            auto all_predictions = std::make_shared<std::vector<std::vector<float>>>(cur_bs);
-            auto per_sample_bufs = std::make_shared<std::vector<std::vector<std::vector<float>>>>(cur_bs);
-            std::vector<thread::task_token<void>> fwd_tokens;
-            fwd_tokens.reserve(cur_bs);
+            // ===== 阶段1：批量前向传播 =====
+            // 提取当前 mini-batch 的样本子集
+            std::vector<std::vector<float>> batch_inputs(
+                train_inputs.begin() + start,
+                train_inputs.begin() + end);
 
-            for (int i = 0; i < cur_bs; ++i) {
-                const int idx = start + i;
-                fwd_tokens.push_back(pool.submit([this, idx, &train_inputs, all_predictions, per_sample_bufs, i]() {
-                    auto feature_maps = forward_features_to(train_inputs[idx], (*per_sample_bufs)[i]);
-                    if (!feature_maps.empty()) {
-                        (*all_predictions)[i] = std::move(feature_maps.back());
-                    }
-                }));
-            }
-            for (auto& t : fwd_tokens) t.get();
-            std::vector<std::vector<std::vector<float>>>().swap(*per_sample_bufs);
-            per_sample_bufs.reset();
+            // 一次 forward_batch：主线程按拓扑序逐层调用算子，
+            // 算子内部通过 thread::pool 做通道级切片 GEMM
+            auto batch_predictions = forward_batch(batch_inputs, cur_bs, op_threads);
 
-            // ========== 阶段2：串行反向传播 + 权重更新 ==========
+            // ===== 阶段2：批量 Loss 与梯度聚合（Mini-batch SGD）=====
+            const auto& final_pred = batch_predictions.back();
+            const size_t pred_size = final_pred.size();
+            std::vector<float> batch_grad(pred_size, 0.0f);
             float batch_loss = 0.0f;
-            int bw_num_threads = static_cast<int>(std::thread::hardware_concurrency());
 
             for (int i = 0; i < cur_bs; ++i) {
                 const int idx = start + i;
-                const auto& predictions = (*all_predictions)[i];
+                const auto& predictions = batch_predictions[i];
+                if (predictions.empty()) continue;
 
-                float sample_loss = 0.0f;
-                if (!predictions.empty()) {
-                    float pred_mean = 0.0f;
-                    for (float v : predictions) pred_mean += v;
-                    pred_mean /= static_cast<float>(predictions.size());
-                    float target_mean = 0.0f;
-                    for (float v : train_targets[idx]) target_mean += v;
-                    target_mean /= static_cast<float>(train_targets[idx].size());
-                    float diff = pred_mean - target_mean;
-                    sample_loss = diff * diff;
+                float pred_mean = 0.0f;
+                for (float v : predictions) pred_mean += v;
+                pred_mean /= static_cast<float>(predictions.size());
+
+                float target_mean = 0.0f;
+                for (float v : train_targets[idx]) target_mean += v;
+                target_mean /= static_cast<float>(train_targets[idx].size());
+
+                float diff = pred_mean - target_mean;
+                batch_loss += diff * diff;
+
+                float grad_scale = 2.0f * diff / static_cast<float>(predictions.size());
+                for (size_t g = 0; g < pred_size; ++g) {
+                    batch_grad[g] += grad_scale;
                 }
-                batch_loss += sample_loss;
-
-                // 反向传播需要 conv 内部状态（成员变量，不能并行）
-                forward_features(train_inputs[idx]);
-
-                std::vector<float> current_grad(predictions.size(), 0.0f);
-                if (!predictions.empty()) {
-                    float pred_mean = 0.0f;
-                    for (float v : predictions) pred_mean += v;
-                    pred_mean /= static_cast<float>(predictions.size());
-                    float target_mean = 0.0f;
-                    for (float v : train_targets[idx]) target_mean += v;
-                    target_mean /= static_cast<float>(train_targets[idx].size());
-                    float grad_scale = 2.0f * (pred_mean - target_mean) /
-                                       static_cast<float>(predictions.size());
-                    for (auto& g : current_grad) g = grad_scale;
-                }
-
-                for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
-                    auto& lyr = layers_[li];
-                    switch (lyr.type) {
-                        case layer_type::DETECT: break;
-                        case layer_type::CONCAT: {
-                            auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
-                            std::vector<std::vector<float>> grad_inputs;
-                            concat->backward(current_grad, grad_inputs, 1);
-                            current_grad.clear();
-                            for (auto& gi : grad_inputs) {
-                                current_grad.insert(current_grad.end(), gi.begin(), gi.end());
-                            }
-                            break;
-                        }
-                        case layer_type::UPSAMPLE: {
-                            auto upsample = std::static_pointer_cast<layers::upsample_layer>(lyr.layer_ptr);
-                            std::vector<float> grad_input;
-                            upsample->backward(current_grad, grad_input, 1);
-                            current_grad = grad_input;
-                            break;
-                        }
-                        case layer_type::SPPF: {
-                            auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
-                            std::vector<float> grad_input;
-                            sppf->backward(current_grad, grad_input, 1);
-                            current_grad = grad_input;
-                            break;
-                        }
-                        case layer_type::C2F: {
-                            auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
-                            std::vector<float> grad_input;
-                            c2f->backward(current_grad, grad_input, 1);
-                            current_grad = grad_input;
-                            break;
-                        }
-                        case layer_type::CONV: {
-                            auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                            std::vector<float> grad_input;
-                            conv->backward(current_grad, &grad_input, 1, bw_num_threads);
-                            current_grad = grad_input;
-                            break;
-                        }
-                    }
-                }
-
-                // 权重更新（并行）
-                std::vector<thread::task_token<void>> weight_tokens;
-                for (auto& lyr : layers_) {
-                    if (lyr.type == layer_type::CONV) {
-                        auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                        weight_tokens.push_back(pool.submit([conv, learning_rate]() {
-                            conv->update_weights(learning_rate);
-                        }));
-                    } else if (lyr.type == layer_type::C2F) {
-                        auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
-                        weight_tokens.push_back(pool.submit([c2f, learning_rate]() {
-                            c2f->update_weights(learning_rate);
-                        }));
-                    }
-                }
-                for (auto& t : weight_tokens) t.get();
             }
 
-            batch_loss /= cur_bs;
+            // batch 平均梯度
+            if (cur_bs > 0) {
+                for (auto& g : batch_grad) g /= static_cast<float>(cur_bs);
+            }
+
+            // ===== 阶段3：批量反向传播 =====
+            std::vector<float> current_grad = std::move(batch_grad);
+            for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
+                auto& lyr = layers_[li];
+                switch (lyr.type) {
+                    case layer_type::DETECT: break;
+                    case layer_type::CONCAT: {
+                        auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
+                        std::vector<std::vector<float>> grad_inputs;
+                        concat->backward(current_grad, grad_inputs, cur_bs);
+                        current_grad.clear();
+                        for (auto& gi : grad_inputs) {
+                            current_grad.insert(current_grad.end(), gi.begin(), gi.end());
+                        }
+                        break;
+                    }
+                    case layer_type::UPSAMPLE: {
+                        auto upsample = std::static_pointer_cast<layers::upsample_layer>(lyr.layer_ptr);
+                        std::vector<float> grad_input;
+                        upsample->backward(current_grad, grad_input, cur_bs);
+                        current_grad = grad_input;
+                        break;
+                    }
+                    case layer_type::SPPF: {
+                        auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                        std::vector<float> grad_input;
+                        sppf->backward(current_grad, grad_input, cur_bs);
+                        current_grad = grad_input;
+                        break;
+                    }
+                    case layer_type::C2F: {
+                        auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                        std::vector<float> grad_input;
+                        c2f->backward(current_grad, grad_input, cur_bs);
+                        current_grad = grad_input;
+                        break;
+                    }
+                    case layer_type::CONV: {
+                        auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                        std::vector<float> grad_input;
+                        conv->backward(current_grad, &grad_input, cur_bs, op_threads);
+                        current_grad = grad_input;
+                        break;
+                    }
+                }
+            }
+
+            // ===== 阶段4：权重更新（按层串行）=====
+            for (auto& lyr : layers_) {
+                if (lyr.type == layer_type::CONV) {
+                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                    conv->update_weights(learning_rate);
+                } else if (lyr.type == layer_type::C2F) {
+                    auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                    c2f->update_weights(learning_rate);
+                } else if (lyr.type == layer_type::SPPF) {
+                    auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                    sppf->update_weights(learning_rate);
+                }
+            }
+
+            batch_loss /= static_cast<float>(cur_bs);
             epoch_loss += batch_loss;
             ++actual_batch_count;
 
@@ -1251,7 +1274,7 @@ inline train_result yolov8_network::train(
             }
         }
 
-        epoch_loss /= actual_batch_count;
+        epoch_loss /= static_cast<float>(actual_batch_count);
         total_loss += epoch_loss;
 
         auto epoch_end = std::chrono::high_resolution_clock::now();
@@ -1263,23 +1286,27 @@ inline train_result yolov8_network::train(
               epoch + 1, epochs, epoch_loss, avg_ms, epoch_sec, actual_batch_count, num_samples);
         result.loss_history.push_back(epoch_loss);
 
-        // ========== 验证 ==========
+        // ========== 验证（单调度器批量推理）==========
         float val_loss = -1.0f;
         if (!val_inputs.empty() && !val_targets.empty()) {
             val_loss = 0.0f;
+            // 验证阶段：禁用 training_ 标志，避免 detect_head 走 training 路径
+            bool prev_training = training_;
+            training_ = false;
+            auto val_predictions = forward_batch(val_inputs, static_cast<int>(val_inputs.size()), op_threads);
+            training_ = prev_training;
+
             for (size_t i = 0; i < val_inputs.size(); ++i) {
-                auto pred = forward_features(val_inputs[i]);
-                if (!pred.empty()) {
-                    const auto& out = pred.back();
-                    float p_mean = 0.0f;
-                    for (float v : out) p_mean += v;
-                    p_mean /= static_cast<float>(out.size());
-                    float t_mean = 0.0f;
-                    for (float v : val_targets[i]) t_mean += v;
-                    t_mean /= static_cast<float>(val_targets[i].size());
-                    float d = p_mean - t_mean;
-                    val_loss += d * d;
-                }
+                const auto& out = val_predictions[i];
+                if (out.empty()) continue;
+                float p_mean = 0.0f;
+                for (float v : out) p_mean += v;
+                p_mean /= static_cast<float>(out.size());
+                float t_mean = 0.0f;
+                for (float v : val_targets[i]) t_mean += v;
+                t_mean /= static_cast<float>(val_targets[i].size());
+                float d = p_mean - t_mean;
+                val_loss += d * d;
             }
             val_loss /= static_cast<float>(val_inputs.size());
             print(MES::_inf, "  验证 loss: {:.6f} ({} 张)", val_loss, val_inputs.size());
@@ -1322,19 +1349,38 @@ inline batch_inference_result yolov8_network::predict_batch(
     batch_inference_result result;
     result.batch_size = static_cast<int>(inputs.size());
     result.outputs.reserve(inputs.size());
-    
+
     auto start = std::chrono::high_resolution_clock::now();
-    
-    for (const auto& input : inputs) {
-        auto pred = predict(input);
-        result.outputs.push_back(pred.output);
+
+    // 单调度器批量推理：一次 forward_batch 调用，
+    // 主线程按拓扑序逐层调用算子 forward(batch_input, batch_size, op_threads)，
+    // 算子内部通过 thread::pool 做通道级切片 GEMM。
+    if (!inputs.empty()) {
+        // 推理阶段：禁用 training_ 标志，detect_head 走 inference 路径
+        bool prev_training = training_;
+        training_ = false;
+
+        // 算子内通道并行线程数 = 硬件并发数（与 train 保持一致）
+        int op_threads = static_cast<int>(std::thread::hardware_concurrency());
+        // 兜底：若线程池未初始化，使用串行
+        if (!thread::get_pool().is_initialized()) op_threads = 1;
+
+        auto batch_predictions = forward_batch(inputs, result.batch_size, op_threads);
+        training_ = prev_training;
+
+        // 移动结果到输出
+        for (auto& pred : batch_predictions) {
+            result.outputs.push_back(std::move(pred));
+        }
     }
-    
+
     auto end = std::chrono::high_resolution_clock::now();
     result.total_time_ms = std::chrono::duration<float, std::milli>(end - start).count();
-    result.avg_time_ms = result.total_time_ms / result.batch_size;
+    result.avg_time_ms = result.batch_size > 0
+        ? result.total_time_ms / result.batch_size
+        : 0.0f;
     result.success = true;
-    
+
     return result;
 }
 

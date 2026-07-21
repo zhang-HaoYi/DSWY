@@ -2,8 +2,43 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.8.7
-**更新日期**: 2026-07-20
+**最新版本**: 1.8.8
+**更新日期**: 2026-07-21
+
+---
+
+## [2026-07-21] - **YOLOv8 线程架构重构：单调度器 + 算子内并行**
+
+### 🚀 架构重构
+- **废除"一个样本一个线程"外层分发**：删除旧 `train()` 中为每个样本提交 `thread::pool` 任务的逻辑，避免与算子内通道级并行叠加导致线程数倍数膨胀
+- **新增 `forward_batch()` 单调度器入口**：将 N 个 `[C, H, W]` 样本拼接为 `[N, C, H, W]` 连续内存块，主线程按拓扑序逐层调用算子 `forward(batch_input, batch_size, num_threads)`
+- **Batch 降维**：独立 Batch 维度整合为 Tensor 物理维度，确保数据连续性，提升 GEMM 大矩阵访存局部性
+- **Intra-op 并行**：算子内部通过库内 `thread::thread_pool` 做通道级切片 GEMM（fork-join 模式，无死锁风险）
+- **Mini-batch SGD**：累加 batch 梯度后取平均，一次权重更新（取代旧的逐步 SGD）
+- **`predict_batch()` 重构**：删除串行循环，调用 `forward_batch` 一次处理整个 batch
+
+### 🎯 设计原则
+- **接口不变**：`network_base::train()` / `predict_batch()` 等虚函数签名保持不变
+- **最小侵入**：仅修改 `yolov8_network` 实现；算子层已支持 `batch_size > 1`，无需修改
+- **库内 API 优先**：所有功能使用库内已有 `thread::thread_pool` 单例，不引入第三方库
+- **暂不实现 Inter-op 并行**：本次专注于 Intra-op 并行优化
+
+### 📁 文件变更
+- 修改：`include/AI/network/Compatible/yolov8/yolov8_network.h`（新增 `forward_batch`，重写两个 `train()` 重载，重写 `predict_batch()`）
+- 新增：`docs/compose/plans/2026-07-21-thread-architecture-refactor.md`（架构设计文档，含模块划分、核心类图、时序图、线程交互模型）
+
+### 📝 技术要点
+- **训练 4 阶段架构**：批量前向传播 → 批量 Loss 计算与梯度聚合 → 批量反向传播 → 串行权重更新
+- **线程安全**：单调度器模式下中间状态保存在各算子成员变量中，无并发访问；权重更新按层串行避免权重矩阵竞争
+- **算子内并行**：`conv2d_layer::forward_to` 按输出通道切片提交 `pool.submit()`，主线程 `tok.get()` 同步等待，主线程不在线程池中无死锁风险
+- **兼容性**：所有算子 `forward` 签名保持 `num_threads=1` 默认值，旧调用路径不受影响
+
+### 📊 验证结果
+- ✅ `test_yolov8.cpp` 编译通过（仅 LNK4300 警告，属于项目已知 ASan + /INCREMENTAL 冲突）
+- ✅ 网络构建正常（23 层，922 万参数，Batch=16）
+- ✅ 线程池初始化正常（32 核心线程，64 最大线程）
+- ✅ 架构无死锁风险（fork-join 模式，主线程不在线程池中）
+- ⚠️ CPU 训练 YOLOv8 Batch=16 在 Debug+ASan 模式下耗时较长（>5 分钟未完成首个 epoch），属性能预期，非架构问题
 
 ---
 

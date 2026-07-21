@@ -159,12 +159,53 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.2.0 | 2026-07-21 | YOLOv8 线程架构重构：单调度器 + 算子内并行；forward_batch；Mini-batch SGD |
 | 1.1.0 | 2026-07-19 | NDJSON 训练集兼容：ndjson_converter、dataset_paths、图像下载 |
 | 1.0.0 | 2026-06-18 | 初始架构文档完成 |
 | 0.9.0 | 2026-06-10 | GPU 计算着色器集成 |
 | 0.8.0 | 2026-06-01 | 兼容层 YOLOv8+GGUF 集成 |
 | 0.7.0 | 2026-05-15 | 统一 API 层重构完成 |
 | 0.6.0 | 2026-04-20 | 初始核心库开发 |
+
+### YOLOv8 线程架构重构（v1.2.0）
+
+**核心目标**：废除"一个样本一个线程"及"一个 Batch 一个线程"的外层线程分发模式，建立"单调度器 + 算子内并行"架构。
+
+**架构原则**：
+- **单调度器**：主线程按拓扑序逐层调用 `layers_[i]->forward()`，不再为每个样本分发任务
+- **Batch 降维**：将 N 个样本的 `vector<float>` 拼接为连续 `[N, C, H, W]` 内存块，batch_size 作为第 0 维
+- **Intra-op 并行**：算子内部使用库内 `thread::thread_pool` 进行通道级切片 GEMM
+- **最小侵入**：仅修改 `yolov8_network` 实现；算子层 `forward(batch_input, batch_size, num_threads)` 已支持，无需修改
+- **接口不变**：`network_base::train()` / `predict_batch()` 等虚函数签名保持不变
+
+**关键实现**：
+
+```cpp
+// yolov8_network::forward_batch - 单调度器入口
+std::vector<std::vector<float>> forward_batch(
+    const std::vector<std::vector<float>>& inputs,
+    int batch_size,
+    int num_threads);
+
+// train() 4 阶段架构
+// 阶段1：批量前向传播（一次 forward_batch 调用）
+// 阶段2：批量 Loss 计算与梯度聚合（Mini-batch SGD）
+// 阶段3：批量反向传播（一次 backward，使用 batch 维度中间状态）
+// 阶段4：权重更新（按层串行，避免权重矩阵竞争）
+```
+
+**线程交互模型**：
+- 主线程：负责 Batch 合并/拆分、按拓扑序逐层调用算子、loss 累加、回调
+- 算子层：`forward(batch_input, batch_size, num_threads)` 单线程入口，内部按输出通道切片提交 GEMM 子任务
+- 线程池：库内 `thread::thread_pool` 单例（核心+临时线程模型），通道级切片任务并行执行，结果同步回收
+
+**线程安全**：
+- 单调度器模式下中间状态保存在各算子成员变量中，无并发访问
+- 权重更新按层串行避免权重矩阵竞争
+- 算子内 fork-join 模式主线程不在线程池中，无死锁风险
+- `concat`/`detect` 的 `set_input_shapes` 已在 `compute_layer_shapes` 阶段一次性设好，避免并行 forward 时竞争
+
+**设计文档**：[docs/compose/plans/2026-07-21-thread-architecture-refactor.md](../../../compose/plans/2026-07-21-thread-architecture-refactor.md)
 
 ### NDJSON 训练集兼容（v1.1.0）
 
