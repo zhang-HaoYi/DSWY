@@ -40,6 +40,12 @@ platform_result<void> connect(const address& addr);
 
 **DNS 解析**：当 `host` 参数为域名格式（包含 `.` 但非纯 IP 地址）时，自动调用 `getaddrinfo` 进行 DNS 解析。支持 IPv4 域名，遍历所有解析结果尝试连接。
 
+**DNS 重试机制**（v1.8.9新增）：
+- **3次递增重试**：DNS解析失败时自动重试，第1次等待500ms，第2次等待1000ms
+- **最后一次清理DNS缓存**：第3次重试前执行`ipconfig /flushdns`（Windows平台）并等待2秒
+- **依赖communication模块**：使用`comm::shell()`执行系统命令
+- **日志输出**：重试尝试使用`MES::_war`级别，等待时间使用`MES::_log`级别
+
 **返回值**：`platform_result<void>`，成功时 `ok()` 返回 true，失败时包含错误码和描述。
 
 ### disconnect

@@ -70,16 +70,20 @@ endif()
 mylib_set_platform_compile_options(mylib_ai_network)
 
 # AVX2 SIMD 加速（仅 Release 模式生效，Debug 下开启可能妨碍断点调试）
+# PUBLIC: 传播到所有链接 mylib_ai_network 的目标（含测试），确保 __AVX__ 宏一致
 if(MYLIB_ENABLE_AVX)
     if(MSVC)
         # MSVC: /arch:AVX2 定义 __AVX__ 和 __AVX2__ 宏
-        target_compile_options(mylib_ai_network PRIVATE $<$<CONFIG:Release>:/arch:AVX2>)
+        target_compile_options(mylib_ai_network PUBLIC $<$<CONFIG:Release>:/arch:AVX2>)
+        target_compile_definitions(mylib_ai_network PUBLIC $<$<CONFIG:Release>:MYLIB_HAS_AVX>)
         message(STATUS "AI 网络模块: AVX2 加速已启用 (MSVC Release 模式)")
     elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        target_compile_options(mylib_ai_network PRIVATE -mavx2 -mfma)
+        target_compile_options(mylib_ai_network PUBLIC -mavx2 -mfma)
+        target_compile_definitions(mylib_ai_network PUBLIC MYLIB_HAS_AVX)
         message(STATUS "AI 网络模块: AVX2+FMA 加速已启用 (GCC)")
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        target_compile_options(mylib_ai_network PRIVATE -mavx2 -mfma)
+        target_compile_options(mylib_ai_network PUBLIC -mavx2 -mfma)
+        target_compile_definitions(mylib_ai_network PUBLIC MYLIB_HAS_AVX)
         message(STATUS "AI 网络模块: AVX2+FMA 加速已启用 (Clang)")
     endif()
 else()

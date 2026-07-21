@@ -157,8 +157,12 @@ public:
         if (download_images) {
             auto images_dir = dataset_paths::get_images_dir(dataset_name);
             size_t ok_count = download_images_to_dir(images, images_dir);
-            print(MES::_inf, "图像下载完成: " + std::to_string(ok_count) + "/" +
-                  std::to_string(images.size()) + " 张成功");
+            if (ok_count == 0) {
+                print(MES::_war, "全部 {} 张图像下载失败，训练时将使用占位图像",
+                      images.size());
+            } else {
+                print(MES::_inf, "图像下载完成: {}/{} 张成功", ok_count, images.size());
+            }
         } else {
             print(MES::_inf, "已跳过图像下载（download_images=false）");
         }

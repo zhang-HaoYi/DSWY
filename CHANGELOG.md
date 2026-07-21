@@ -2,8 +2,37 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.8.8
+**最新版本**: 1.8.9
 **更新日期**: 2026-07-21
+
+---
+
+## [2026-07-21] (2) - **DNS解析重试机制：解决cdn.ul.run域名解析失败**
+
+### 🐛 问题修复
+- **NDJSON训练集转换DNS解析失败**：`cdn.ul.run`域名在部分网络环境下DNS解析失败
+- **根本原因**：系统DNS服务器响应超时或缓存损坏
+
+### 🚀 解决方案
+- **3次递增重试机制**：第1次等待500ms，第2次等待1000ms
+- **最后一次尝试清理DNS缓存**：执行`ipconfig /flushdns`后等待2秒再解析
+- **使用communication/shell.hpp**：通过`comm::shell()`执行系统命令
+- **network模块依赖communication模块**：`mylib_network`添加`DEPENDS communication`
+
+### 📁 文件变更
+- 修改：`src/network/tcp_client.cpp`（DNS解析重试逻辑）
+- 修改：`src/network/CMakeLists.txt`（添加communication依赖）
+- 新增：`#include "communication/shell.hpp"`、`<thread>`、`<chrono>`
+
+### 📝 技术要点
+- **递增等待策略**：避免频繁重试导致DNS服务器压力
+- **DNS缓存清理**：Windows平台独有操作，通过PowerShell执行
+- **异常捕获**：`shell()`执行失败时仅记录警告，不中断重试流程
+- **日志级别**：使用`MES::_war`记录重试尝试，`MES::_log`记录等待时间
+
+### 📊 验证结果
+- ✅ 编译通过（Debug模式，链接mylib_communication）
+- ✅ test_ndjson可执行文件生成成功
 
 ---
 
