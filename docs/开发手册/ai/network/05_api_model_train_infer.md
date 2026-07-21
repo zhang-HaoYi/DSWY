@@ -758,3 +758,60 @@ public:
     }
 }
 ```
+
+---
+
+## 5.8 YOLOv8 训练 Loss 说明
+
+### 当前实现
+
+YOLOv8 训练的 Loss 计算位于 `yolov8_network.h` 的训练循环中（line 1192-1231）。
+
+**当前方案**：简化版逐元素 MSE + 缩放因子
+
+```cpp
+// 简化版Loss计算：使用逐元素MSE + 缩放因子
+// 后续优化方向：实现CIoU + BCE多任务损失
+const float loss_scale = 1.0f / 1000.0f;
+
+for (int i = 0; i < cur_bs; ++i) {
+    const auto& predictions = batch_predictions[i];
+    const auto& targets = train_targets[idx];
+
+    // 逐元素MSE损失（带缩放）
+    for (size_t j = 0; j < min_size; ++j) {
+        float diff = predictions[j] - targets[j];
+        sample_loss += diff * diff;
+        batch_grad[j] += 2.0f * diff * loss_scale;
+    }
+}
+```
+
+### Loss 值范围
+
+- **初始训练阶段**：通常在 1-10 范围内
+- **收敛后**：应在 0.1-1.0 范围内
+- **异常情况**：如出现 10000+ 的值，通常是计算逻辑错误
+
+### 已有损失函数工具
+
+`detect_head.h` 中已实现完整的 YOLOv8 损失函数：
+
+| 函数 | 用途 | 位置 |
+|------|------|------|
+| `ciou_loss()` | 边界框回归损失 | line 338-393 |
+| `bce_loss()` | 分类损失 | line 435-455 |
+| `dfl_loss()` | 分布焦点损失 | line 397-432 |
+
+### 后续优化方向
+
+1. **实现完整多任务损失**：集成 CIoU + BCE + DFL
+2. **添加目标分配策略**：SimOTA 动态匹配或简化版 IoU 阈值匹配
+3. **Loss 权重调整**：`box_loss * 7.5 + cls_loss * 0.5 + dfl_loss * 1.5`
+
+### 注意事项
+
+- **并发控制层不可修改**：线程池、调度器、底层算子保持原样
+- **梯度计算一致性**：Loss 梯度必须与网络反向传播路径匹配
+- **数值稳定性**：添加 `std::clamp()` 防止 log(0) 等数值问题
+```

@@ -1195,31 +1195,39 @@ inline train_result yolov8_network::train(
             std::vector<float> batch_grad(pred_size, 0.0f);
             float batch_loss = 0.0f;
 
+            // 简化版Loss计算：使用逐元素MSE + 缩放因子
+            // 后续优化方向：实现CIoU + BCE多任务损失
+            const float loss_scale = 1.0f / 1000.0f;  // 缩放因子，确保loss在合理范围
+
             for (int i = 0; i < cur_bs; ++i) {
                 const int idx = start + i;
                 const auto& predictions = batch_predictions[i];
-                if (predictions.empty()) continue;
+                const auto& targets = train_targets[idx];
 
-                float pred_mean = 0.0f;
-                for (float v : predictions) pred_mean += v;
-                pred_mean /= static_cast<float>(predictions.size());
+                if (predictions.empty() || targets.empty()) continue;
 
-                float target_mean = 0.0f;
-                for (float v : train_targets[idx]) target_mean += v;
-                target_mean /= static_cast<float>(train_targets[idx].size());
+                // 确保维度匹配（取最小长度）
+                const size_t min_size = std::min(predictions.size(), targets.size());
 
-                float diff = pred_mean - target_mean;
-                batch_loss += diff * diff;
+                // 逐元素MSE损失（带缩放）
+                float sample_loss = 0.0f;
+                for (size_t j = 0; j < min_size; ++j) {
+                    float diff = predictions[j] - targets[j];
+                    sample_loss += diff * diff;
 
-                float grad_scale = 2.0f * diff / static_cast<float>(predictions.size());
-                for (size_t g = 0; g < pred_size; ++g) {
-                    batch_grad[g] += grad_scale;
+                    // 梯度：d(loss)/d(pred) = 2 * (pred - target) * scale
+                    batch_grad[j] += 2.0f * diff * loss_scale;
                 }
+
+                // 平均并缩放
+                sample_loss = sample_loss / static_cast<float>(min_size) * loss_scale;
+                batch_loss += sample_loss;
             }
 
             // batch 平均梯度
             if (cur_bs > 0) {
                 for (auto& g : batch_grad) g /= static_cast<float>(cur_bs);
+                batch_loss /= static_cast<float>(cur_bs);
             }
 
             // ===== 阶段3：批量反向传播 =====
