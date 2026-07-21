@@ -113,19 +113,37 @@ LOG_INFO("路径: {EXE_PATH}");
 
 用户参数中的内容不会被当作内置占位符处理。
 
-### 3. 安全降级
+### 3. 格式说明符 {:spec}（v1.9.0 新增）
+
+支持 Python 风格的格式说明符，用于控制对齐、宽度和精度：
+
+```
+[[align]][width][.precision][type]
+```
+
+- `align`: `<` 左 / `>` 右 / `^` 居中（数字默认右对齐，字符串默认左对齐）
+- `width`: 最小宽度（空格填充）
+- `.precision`: 浮点小数位数
+- `type`: `f` (fixed-point，保留扩展)
+
+```cpp
+print(MES::_inf, "Batch [{:>3}/{}]  Loss {:.4f}  Fwd {:5.2f}s", 1, 100, 0.5678, 0.12);
+// → "Batch [  1/100]  Loss 0.5678  Fwd  0.12s"
+```
+
+### 4. 安全降级
 
 占位符数量不匹配时，输出错误/警告提示而非崩溃：
 
 ```cpp
 print(MES::_inf, "a={}, b={}", 1);
-// 输出: "a=1, b={} [MES::fmt::error] 格式字符串中'{}'数量多于参数数量"
+// 输出: "a=1, b={} [MES::fmt::error] 格式字符串中占位符数量多于参数数量"
 
 print(MES::_inf, "a={}", 1, 2, 3);
 // 输出: "a=1 [MES::fmt::warning] 多余的参数被忽略"
 ```
 
-### 4. 可扩展占位符系统
+### 5. 可扩展占位符系统
 
 运行时注册自定义占位符，无需修改模块源码：
 
@@ -137,13 +155,14 @@ print(MES::_inf, "版本:{BUILD}, 提交:{GIT_HASH}, PID:{PID}");
 // → "版本:v1.2.3, 提交:abc123, PID:12345"
 ```
 
-### 5. 渐进式复杂性
+### 6. 渐进式复杂性
 
 ```
 入门:  print(MES::_inf, "hello")
 进阶:  print(MES::_inf, "x={}", 42)
-高级:  LOG_INFO("系统:{SYSTEM_TYPE}, 路径:{EXE_PATH}")
-专家:  MES::fmt::register_placeholder("CUSTOM", fn);
+高级:  print(MES::_inf, "Loss {:.4f}, Batch [{:>3}]", loss, idx)
+专家:  LOG_INFO("系统:{SYSTEM_TYPE}, 路径:{EXE_PATH}")
+大师:  MES::fmt::register_placeholder("CUSTOM", fn);
 ```
 
 ## 设计模式

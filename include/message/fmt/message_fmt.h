@@ -28,6 +28,8 @@
 #include <functional>
 #include <type_traits>
 #include <string_view>
+#include <iomanip>
+#include <cctype>
 
 namespace MES {
 namespace fmt {
@@ -94,39 +96,200 @@ namespace fmt {
         }
     }
 
+    // ── 格式说明符支持 ──────────────────────────────────────────────
+
+    /// 对齐方式
+    enum class FormatAlign { Default, Left, Right, Center };
+
+    /// 解析后的格式说明符
+    struct FormatSpec {
+        FormatAlign align = FormatAlign::Default;
+        size_t width  = 0;
+        int precision = -1;  // -1 表示未指定
+        char type     = '\0';
+    };
+
+    /**
+     * @brief 解析格式说明符字符串
+     * @param spec 花括号内的说明符内容（不含 {: 和 }），如 ">3", ".4f", "5.2f"
+     * @return 解析后的 FormatSpec 结构体
+     *
+     * 支持的语法（Python 格式说明符子集）：
+     *   [[align]]width[.precision][type]
+     *   align: '<' 左对齐 | '>' 右对齐 | '^' 居中对齐
+     */
+    inline FormatSpec parse_format_spec(const std::string& spec) {
+        FormatSpec fs;
+        size_t i = 0;
+
+        // 对齐符
+        if (i < spec.size()) {
+            char c = spec[i];
+            if (c == '<' || c == '>' || c == '^') {
+                fs.align = (c == '<') ? FormatAlign::Left
+                          : (c == '>') ? FormatAlign::Right
+                                       : FormatAlign::Center;
+                i++;
+            }
+        }
+
+        // 宽度
+        while (i < spec.size() && std::isdigit(static_cast<unsigned char>(spec[i]))) {
+            fs.width = fs.width * 10 + static_cast<size_t>(spec[i] - '0');
+            i++;
+        }
+
+        // 精度
+        if (i < spec.size() && spec[i] == '.') {
+            i++;
+            fs.precision = 0;
+            while (i < spec.size() && std::isdigit(static_cast<unsigned char>(spec[i]))) {
+                fs.precision = fs.precision * 10 + (spec[i] - '0');
+                i++;
+            }
+        }
+
+        // 类型
+        if (i < spec.size() && std::isalpha(static_cast<unsigned char>(spec[i]))) {
+            fs.type = spec[i];
+            i++;
+        }
+
+        return fs;
+    }
+
+    /**
+     * @brief 按格式说明符格式化单个值
+     * @param value 要格式化的值
+     * @param spec  格式说明符字符串
+     * @return 格式化后的字符串
+     *
+     * 支持的特性：
+     *   - 浮点精度（std::fixed + setprecision）
+     *   - 宽度与对齐（空格填充）
+     *   - 默认对齐方式：数字右对齐，其他左对齐
+     */
+    template<typename T>
+    std::string format_single(const T& value, const std::string& spec) {
+        if (spec.empty()) {
+            return to_string_single(value);
+        }
+
+        FormatSpec fs = parse_format_spec(spec);
+
+        // ── 值 → 字符串 ──
+        std::string result;
+        if constexpr (std::is_floating_point_v<std::decay_t<T>>) {
+            if (fs.precision >= 0) {
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(fs.precision) << value;
+                result = oss.str();
+            } else {
+                result = to_string_single(value);
+            }
+        } else if constexpr (std::is_integral_v<std::decay_t<T>> &&
+                              !std::is_same_v<std::decay_t<T>, bool>) {
+            if (fs.precision >= 0) {
+                // 整数指定精度时也使用 ostringstream
+                std::ostringstream oss;
+                oss << std::setprecision(fs.precision) << value;
+                result = oss.str();
+            } else {
+                result = to_string_single(value);
+            }
+        } else {
+            result = to_string_single(value);
+        }
+
+        // ── 宽度与对齐 ──
+        if (fs.width > result.size()) {
+            size_t pad = fs.width - result.size();
+
+            // 数字默认右对齐，字符串默认左对齐
+            if (fs.align == FormatAlign::Default) {
+                fs.align = std::is_arithmetic_v<std::decay_t<T>>
+                           ? FormatAlign::Right : FormatAlign::Left;
+            }
+
+            switch (fs.align) {
+                case FormatAlign::Right:
+                    result = std::string(pad, ' ') + result;
+                    break;
+                case FormatAlign::Left:
+                    result = result + std::string(pad, ' ');
+                    break;
+                case FormatAlign::Center: {
+                    size_t left = pad / 2;
+                    size_t right = pad - left;
+                    result = std::string(left, ' ') + result + std::string(right, ' ');
+                    break;
+                }
+                default:
+                    result = std::string(pad, ' ') + result;
+                    break;
+            }
+        }
+
+        return result;
+    }
+
     /**
      * @brief 格式化字符串：无参数版本（基线终止条件）
      *
-     * 若字符串中仍包含 {}，返回带错误提示的字符串（安全降级，不崩溃不抛异常）。
+     * 若字符串中仍包含 {} 或 {:...}，返回带错误提示的字符串（安全降级，不崩溃不抛异常）。
      */
     inline std::string format(const std::string& fmt_str) {
-        if (fmt_str.find("{}") != std::string::npos) {
-            return fmt_str + " [MES::fmt::error] 格式字符串中'{}'数量多于参数数量";
+        if (fmt_str.find("{}") != std::string::npos ||
+            fmt_str.find("{:") != std::string::npos) {
+            return fmt_str + " [MES::fmt::error] 格式字符串中占位符数量多于参数数量";
         }
         return fmt_str;
     }
 
     /**
-     * @brief 格式化字符串：递归变参模板，按顺序替换 {} 为参数值
+     * @brief 格式化字符串：递归变参模板，按顺序替换 {} 和 {:<spec>} 为参数值
      *
-     * @param fmt_str 包含 {} 占位符的格式字符串
+     * @param fmt_str 包含 {} 或 {:spec} 占位符的格式字符串
      * @param first   当前要替换的参数
      * @param rest    剩余参数
      * @return 替换完成的字符串
      *
+     * 同时支持：
+     *   - {}          → 无格式替换（原有行为）
+     *   - {:spec}     → 格式化替换（精度、宽度、对齐等，见 format_single）
+     *
      * 安全降级规则：
-     *   - {} 多于参数 → 附加 "[MES::fmt::error]" 提示
-     *   - 参数多于 {} → 附加 "[MES::fmt::warning]" 提示
+     *   - 占位符多于参数 → 附加 "[MES::fmt::error]" 提示
+     *   - 参数多于占位符 → 附加 "[MES::fmt::warning]" 提示
      */
     template<typename T, typename... Args>
     std::string format(const std::string& fmt_str, const T& first, const Args&... rest) {
-        size_t pos = fmt_str.find("{}");
-        if (pos == std::string::npos) {
-            return fmt_str + " [MES::fmt::warning] 多余的参数被忽略";
+        // 查找最早出现的占位符：{:<spec>} 优先于 {}（因为 {: 前缀与 {} 不重叠）
+        size_t pos_spec = fmt_str.find("{:");
+        size_t pos_plain = fmt_str.find("{}");
+
+        if (pos_spec != std::string::npos &&
+            (pos_plain == std::string::npos || pos_spec < pos_plain)) {
+            // 处理 {:<spec>}
+            size_t end = fmt_str.find('}', pos_spec + 2);
+            if (end == std::string::npos) {
+                return fmt_str + " [MES::fmt::error] 格式错误: 缺少 '}'";
+            }
+            std::string spec = fmt_str.substr(pos_spec + 2, end - pos_spec - 2);
+            std::string before = fmt_str.substr(0, pos_spec);
+            std::string after  = fmt_str.substr(end + 1);
+            return before + format_single(first, spec) + format(after, rest...);
         }
-        std::string before = fmt_str.substr(0, pos);
-        std::string after = fmt_str.substr(pos + 2);
-        return before + to_string_single(first) + format(after, rest...);
+
+        if (pos_plain != std::string::npos) {
+            // 处理 {}
+            std::string before = fmt_str.substr(0, pos_plain);
+            std::string after  = fmt_str.substr(pos_plain + 2);
+            return before + to_string_single(first) + format(after, rest...);
+        }
+
+        // 无任何占位符，但仍有参数剩余
+        return fmt_str + " [MES::fmt::warning] 多余的参数被忽略";
     }
 
     /**

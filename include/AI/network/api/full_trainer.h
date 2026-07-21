@@ -344,41 +344,67 @@ private:
         return result;
     }
 
-    // 从 NDJSON 文件解析类别名称（type=dataset 行的 class_names 字段）
-    static std::map<int, std::string> load_class_names(const std::filesystem::path& ndjson_path) {
+    // 从 NDJSON 或 COCO 文件解析类别名称
+    // NDJSON: type=dataset 行的 class_names 字段
+    // COCO:   categories 数组的 {id, name} 条目
+    static std::map<int, std::string> load_class_names(const std::filesystem::path& path) {
         std::map<int, std::string> names;
-        if (!std::filesystem::exists(ndjson_path)) return names;
+        if (!std::filesystem::exists(path)) return names;
 
-        std::ifstream file(ndjson_path);
+        std::ifstream file(path);
         if (!file.is_open()) return names;
 
-        std::string line;
-        while (std::getline(file, line)) {
-            if (line.empty()) continue;
-            auto first = line.find_first_not_of(" \t\r\n");
-            if (first == std::string::npos || line[first] != '{') continue;
+        std::string content((std::istreambuf_iterator<char>(file)),
+                             std::istreambuf_iterator<char>());
 
-            auto jv = parser::json::json_value::parse(line);
-            if (jv.is_null() || !jv.is_object()) continue;
+        // ── 尝试 NDJSON 格式 ──
+        {
+            std::istringstream stream(content);
+            std::string line;
+            while (std::getline(stream, line)) {
+                if (line.empty()) continue;
+                auto first = line.find_first_not_of(" \t\r\n");
+                if (first == std::string::npos || line[first] != '{') continue;
 
-            std::string type;
-            if (jv["type"].is_string()) type = jv["type"].as_string();
-            if (type != "dataset") continue;
+                auto jv = parser::json::json_value::parse(line);
+                if (jv.is_null() || !jv.is_object()) continue;
 
-            const auto& cn = jv["class_names"];
-            if (cn.is_object()) {
-                const auto& obj = cn.as_object();
-                for (const auto& [key, val] : obj) {
-                    if (val.is_string()) {
-                        try {
-                            int id = std::stoi(key);
-                            names[id] = val.as_string();
-                        } catch (...) {}
+                std::string type;
+                if (jv["type"].is_string()) type = jv["type"].as_string();
+                if (type != "dataset") continue;
+
+                const auto& cn = jv["class_names"];
+                if (cn.is_object()) {
+                    const auto& obj = cn.as_object();
+                    for (const auto& [key, val] : obj) {
+                        if (val.is_string()) {
+                            try { names[std::stoi(key)] = val.as_string(); } catch (...) {}
+                        }
+                    }
+                }
+                return names;  // NDJSON 匹配成功
+            }
+        }
+
+        // ── 尝试 COCO 格式 ──
+        {
+            auto root = parser::json::json_value::parse(content);
+            if (root.is_object()) {
+                const auto& cats = root["categories"];
+                if (cats.is_array()) {
+                    for (const auto& cat : cats.as_array()) {
+                        if (!cat.is_object()) continue;
+                        int id = cat["id"].is_number()
+                            ? static_cast<int>(cat["id"].as_number()) : -1;
+                        std::string name = cat["name"].is_string()
+                            ? cat["name"].as_string() : "";
+                        if (id >= 0 && !name.empty())
+                            names[id] = name;
                     }
                 }
             }
-            break;  // 只需第一行
         }
+
         return names;
     }
 

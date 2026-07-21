@@ -524,6 +524,47 @@ inline std::string get_module_info() {
     return oss.str();
 }
 
+// 解析 yolov8_network::predict() 原始 flat vector 为结构化检测结果
+// raw_output: predict() 返回的 output（格式：[x, y, w, h, confidence, class_probs...] × N）
+// num_classes: 模型类别数（来自 YAML 的 nc，支持自定义变体）
+inline std::vector<layers::detection> parse_detections(
+    const std::vector<float>& raw_output,
+    int num_classes)
+{
+    std::vector<layers::detection> result;
+    if (raw_output.size() < 5) return result;
+
+    size_t stride = 5 + static_cast<size_t>(std::max(0, num_classes));
+
+    for (size_t i = 0; i + 5 <= raw_output.size(); i += stride) {
+        layers::detection det;
+        det.x = raw_output[i];               // 中心X（像素）
+        det.y = raw_output[i + 1];           // 中心Y（像素）
+        det.w = raw_output[i + 2];           // 宽度（像素）
+        det.h = raw_output[i + 3];           // 高度（像素）
+        det.confidence = raw_output[i + 4];  // 置信度 (0~1)
+
+        // class_probs + class_id
+        size_t probs_count = std::min<size_t>(
+            static_cast<size_t>(std::max(0, num_classes)),
+            raw_output.size() - i - 5);
+        det.class_probs.assign(
+            raw_output.begin() + i + 5,
+            raw_output.begin() + i + 5 + probs_count);
+
+        if (!det.class_probs.empty()) {
+            det.class_id = static_cast<int>(
+                std::max_element(det.class_probs.begin(), det.class_probs.end())
+                - det.class_probs.begin());
+        } else {
+            det.class_id = 0;
+        }
+
+        result.push_back(std::move(det));
+    }
+    return result;
+}
+
 // 初始化YOLOv8兼容性模块
 inline void initialize() {
     print(MES::_inf, get_module_info());

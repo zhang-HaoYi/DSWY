@@ -234,7 +234,7 @@ input("是否确认{bool}", flag);
 ```cpp
 // {} 多于参数 → 附加错误提示
 print(MES::_inf, "a={}, b={}", 1);
-// 输出: "a=1, b={} [MES::fmt::error] 格式字符串中'{}'数量多于参数数量"
+// 输出: "a=1, b={} [MES::fmt::error] 格式字符串中占位符数量多于参数数量"
 
 // 参数多于 {} → 附加警告提示
 print(MES::_inf, "a={}", 1, 2, 3);
@@ -264,7 +264,7 @@ namespace MES::fmt {
     template<typename... Args>
     std::string format_with_placeholders(const std::string& fmt_str, const Args&... args);
 
-    // {} 位置参数格式化（递归变参模板）
+    // {} 和 {:spec} 位置参数格式化（递归变参模板）
     template<typename... Args>
     std::string format(const std::string& fmt_str, const Args&... args);
 
@@ -272,7 +272,57 @@ namespace MES::fmt {
     template<typename T>
     std::string to_string_single(const T& value);
 
+    // 🔹 新增：按格式说明符格式化单个值
+    template<typename T>
+    std::string format_single(const T& value, const std::string& spec);
+
+    // 🔹 新增：解析格式说明符字符串
+    FormatSpec parse_format_spec(const std::string& spec);
+
 }
+```
+
+### 格式说明符 {:spec} 支持（v1.9.0 新增）
+
+`{:spec}` 格式说明符语法（Python 子集）：
+
+```
+{[[align]][width][.precision][type]}
+```
+
+| 部分        | 说明                | 值                     |
+|------------|---------------------|------------------------|
+| `align`    | 对齐方式             | `<` 左 / `>` 右 / `^` 居中 |
+| `width`    | 最小宽度（空格填充）  | 正整数                 |
+| `.precision` | 浮点小数位数       | `.` + 正整数           |
+| `type`     | 格式类型（保留扩展）  | `f` (fixed-point)      |
+
+**默认对齐**：数字右对齐，字符串左对齐。
+
+**使用示例**：
+
+```cpp
+// 整数右对齐
+print(MES::_inf, "Batch [{:>3}]", 1);
+// → "Batch [  1]"
+
+// 浮点精度
+print(MES::_inf, "Loss {:.4f}", 3.1415926);
+// → "Loss 3.1416"
+
+// 宽度 + 精度
+print(MES::_inf, "Fwd {:5.2f}s  Bwd {:5.2f}s", 0.1234, 0.5678);
+
+// 混合 {} 和 {:spec}
+print(MES::_inf, "Batch [{:>3}/{}]  Loss {:.4f}", 1, 100, 0.5678);
+
+// 左对齐
+print(MES::_inf, "x={:<5}x", 123);
+// → "x=123  x"
+
+// 空说明符 {:} 退化 {}
+print(MES::_inf, "val={:}", 42);
+// → "val=42"
 ```
 
 ### 自定义占位符注册

@@ -158,7 +158,90 @@ void test_error_handling() {
 }
 
 // ============================================================
-//  测试5：自定义占位符注册
+//  测试5：格式说明符 {:spec} 支持
+// ============================================================
+void test_format_spec() {
+    std::cout << "\n=== 测试5：格式说明符 {:spec} 支持 ===" << std::endl;
+
+    // 5.1 整数右对齐 {:>3}
+    {
+        std::string r = MES::fmt::format("Batch [{:>3}]", 1);
+        TEST_ASSERT(r == "Batch [  1]", "{:>3} 整数右对齐宽度3");
+        std::cout << "  {:>3}: " << r << std::endl;
+    }
+
+    // 5.2 浮点精度 {:.4f}
+    {
+        std::string r = MES::fmt::format("Loss {:.4f}", 3.1415926);
+        TEST_ASSERT(r == "Loss 3.1416", "{:.4f} 四位小数");
+        std::cout << "  {:.4f}: " << r << std::endl;
+    }
+
+    // 5.3 宽度+精度 {:5.2f}
+    {
+        std::string r = MES::fmt::format("Fwd {:5.2f}s", 3.456);
+        TEST_ASSERT(r == "Fwd  3.46s", "{:5.2f} 宽度5两位小数");
+        std::cout << "  {:5.2f}: " << r << std::endl;
+    }
+
+    // 5.4 一位小数 {:.1f}
+    {
+        std::string r = MES::fmt::format("ETA {:5.1f}s", 12.34);
+        TEST_ASSERT(r == "ETA  12.3s", "{:5.1f} 宽度5一位小数");
+        std::cout << "  {:5.1f}: " << r << std::endl;
+    }
+
+    // 5.5 混合 {} 和 {:spec}
+    {
+        std::string r = MES::fmt::format("Batch [{:>3}/{}]  Loss {:.4f}", 1, 100, 0.5678);
+        TEST_ASSERT(r == "Batch [  1/100]  Loss 0.5678", "混合 {} 和 {:spec}");
+        std::cout << "  混合: " << r << std::endl;
+    }
+
+    // 5.6 实际 yolov8 风格的 batch 日志（六参数）
+    {
+        std::string r = MES::fmt::format(
+            "Batch [{:>3}/{}]  Fwd\u25b6 {:5.2f}s  Bwd\u25c0 {:5.2f}s  Loss {:.4f}  ETA {:5.1f}s",
+            1, 1, 0.1234, 0.5678, 2.3456, 10.5);
+        TEST_ASSERT(r == "Batch [  1/1]  Fwd\u25b6  0.12s  Bwd\u25c0  0.57s  Loss 2.3456  ETA  10.5s",
+                    "yolov8 batch 日志格式");
+        std::cout << "  yolov8 batch: " << r << std::endl;
+    }
+
+    // 5.7 {:3} 纯宽度（浮点）
+    {
+        std::string r = MES::fmt::format("val={:8}", 3.14);
+        // 浮点默认右对齐，宽度8
+        TEST_ASSERT(r.size() > 8 && r.find("3.14") != std::string::npos,
+                    "{:8} 宽度8");
+        std::cout << "  {:8}: " << r << std::endl;
+    }
+
+    // 5.8 空说明符 {:} 退化 {}
+    {
+        std::string r = MES::fmt::format("val={:}", 42);
+        TEST_ASSERT(r == "val=42", "{:} 退化 {}");
+        std::cout << "  {:}: " << r << std::endl;
+    }
+
+    // 5.9 未匹配的 {:...} → error 不崩溃
+    {
+        std::string r = MES::fmt::format("val={:.4f}, {}", 3.14);
+        TEST_ASSERT(r.find("[MES::fmt::error]") != std::string::npos,
+                    "{:.4f} 多占位符应有 error 提示");
+        std::cout << "  {:spec} 参数不足: " << r << std::endl;
+    }
+
+    // 5.10 左对齐 {:<5}
+    {
+        std::string r = MES::fmt::format("x={:<5}x", 123);
+        TEST_ASSERT(r == "x=123  x", "{:<5} 左对齐宽度5");
+        std::cout << "  {:<5}: " << r << std::endl;
+    }
+}
+
+// ============================================================
+//  测试6：自定义占位符注册（原测试5）
 // ============================================================
 void test_custom_placeholder() {
     std::cout << "\n=== 测试5：自定义占位符 ===" << std::endl;
@@ -241,6 +324,7 @@ int main() {
     test_format_args();
     test_two_stage();
     test_error_handling();
+    test_format_spec();
     test_custom_placeholder();
     test_macros();
     test_old_interface_compat();

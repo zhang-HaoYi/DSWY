@@ -2,8 +2,34 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.8.9
+**最新版本**: 1.9.0
 **更新日期**: 2026-07-21
+
+---
+
+## [2026-07-21] (3) - **Message 格式化引擎新增 {:spec} 格式说明符支持**
+
+### 🚀 新功能
+- **Message 格式化引擎增强**：`MES::fmt::format()` 现在支持 Python 风格的格式说明符 `{:spec}`
+- **消除 yolov8 训练日志中的警告**：`Batch [{:>3}/{}]  Fwd▶ {:5.2f}s  ...` 不再输出 `[MES::fmt::warning] 多余的参数被忽略`
+
+### 🔧 技术细节
+- **format() 递归模板增强**：同时搜索 `{}` 和 `{:<spec>}` 两种占位符，按最左优先匹配
+- **新增 format_single(value, spec) 模板**：解析格式说明符并应用对齐、宽度和精度
+- **新增 parse_format_spec(spec) 函数**：解析 `[[align]][width][.precision][type]` 语法
+- **新增 FormatSpec/FormatAlign 类型**：承载解析后的格式参数
+
+### 📁 文件变更
+- 修改：`include/message/fmt/message_fmt.h`（核心实现，添加 `format_single`、`parse_format_spec`、修改 `format`）
+- 修改：`tests/test_message_fmt.cpp`（新增测试5：格式说明符测试，10项）
+- 修改：`include/message/README.md`（更新格式说明符文档）
+- 修改：`docs/开发手册/message/01_architecture_and_design.md`
+- 修改：`docs/开发手册/message/03_api_core_abstractions.md`
+- 修改：`docs/开发手册/message/06_integration_and_best_practices.md`
+
+### 📊 验证结果
+- ✅ 37/37 测试通过（新增10项格式说明符测试 + 原有27项全部通过）
+- ✅ Debug 模式编译无警告
 
 ---
 

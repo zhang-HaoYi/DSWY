@@ -1169,6 +1169,7 @@ inline train_result yolov8_network::train(
         float epoch_loss = 0.0f;
         int actual_batch_count = 0;
         auto epoch_start = std::chrono::high_resolution_clock::now();
+        double total_fwd_time = 0.0, total_bwd_time = 0.0;
 
         // ========== mini-batch 循环（单调度器 + 算子内并行）==========
         for (int start = 0; start < num_samples; start += batch_size) {
@@ -1176,6 +1177,7 @@ inline train_result yolov8_network::train(
             const int cur_bs = end - start;
 
             // ===== 阶段1：批量前向传播 =====
+            auto fwd_start = std::chrono::high_resolution_clock::now();
             // 提取当前 mini-batch 的样本子集
             std::vector<std::vector<float>> batch_inputs(
                 train_inputs.begin() + start,
@@ -1184,6 +1186,8 @@ inline train_result yolov8_network::train(
             // 一次 forward_batch：主线程按拓扑序逐层调用算子，
             // 算子内部通过 thread::pool 做通道级切片 GEMM
             auto batch_predictions = forward_batch(batch_inputs, cur_bs, op_threads);
+            double fwd_time = std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - fwd_start).count();
 
             // ===== 阶段2：批量 Loss 与梯度聚合（Mini-batch SGD）=====
             const auto& final_pred = batch_predictions.back();
@@ -1226,6 +1230,8 @@ inline train_result yolov8_network::train(
                          full_batch_grad.begin() + i * pred_size);
             }
 
+            // ===== 阶段3：批量反向传播 =====
+            auto bwd_start = std::chrono::high_resolution_clock::now();
             std::vector<float> current_grad = std::move(full_batch_grad);
             for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
                 auto& lyr = layers_[li];
@@ -1280,6 +1286,8 @@ inline train_result yolov8_network::train(
                     }
                 }
             }
+            double bwd_time = std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - bwd_start).count();
 
             // ===== 阶段4：权重更新（按层串行）=====
             for (auto& lyr : layers_) {
@@ -1298,6 +1306,14 @@ inline train_result yolov8_network::train(
             batch_loss /= static_cast<float>(cur_bs);
             epoch_loss += batch_loss;
             ++actual_batch_count;
+
+            // ===== 进度输出（每 batch 一行）=====
+            total_fwd_time += fwd_time;
+            total_bwd_time += bwd_time;
+            double avg_batch = (total_fwd_time + total_bwd_time) / actual_batch_count;
+            double eta = avg_batch * (total_batches - actual_batch_count);
+            print(MES::_inf, "Batch [{:>3}/{}]  Fwd▶ {:5.2f}s  Bwd◀ {:5.2f}s  Loss {:.4f}  ETA {:5.1f}s",
+                  actual_batch_count, total_batches, fwd_time, bwd_time, batch_loss, eta);
 
             if (on_batch_end) {
                 on_batch_end(actual_batch_count, total_batches, batch_loss);

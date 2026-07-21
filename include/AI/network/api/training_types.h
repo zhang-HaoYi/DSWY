@@ -185,6 +185,7 @@ struct full_training_config {
     int val_images = 0;                     // 验证图片数量（0=自动随机抽取）
 
     // === 输出 ===
+    int num_classes = 0;                    // 类别数（由 YAML 的 nc 动态设置，0=未设置）
     std::string output_dir;                 // 输出目录（空=自动：exe_dir/res/models/<model_name>/）
 };
 

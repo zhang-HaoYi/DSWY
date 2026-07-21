@@ -29,8 +29,10 @@
 #include "model_io.h"
 #include "metrics.h"
 #include "../Compatible/yolov8/yolov8_network.h"
+#include "../Compatible/yolov8/yolov8.h"
 #include "full_trainer.h"
 #include "../core/gemm.h"
+#include "network/network.hpp"
 
 #include "../models/ann_network.h"
 #include "../core/activate.h"
@@ -687,6 +689,9 @@ inline api::full_train_result api::full_trainer::run(const api::full_training_co
     api::full_train_result result;
     auto start_time = std::chrono::high_resolution_clock::now();
 
+    // 初始化网络子系统（Winsock），幂等安全
+    ::network::init();
+
     if (config.dataset_path.empty() || config.yaml_path.empty()) {
         result.error_message = "数据集路径或 YAML 配置路径为空";
         return result;
@@ -748,7 +753,10 @@ inline api::full_train_result api::full_trainer::run(const api::full_training_co
     print(MES::_inf, "网络构建完成");
     net.summary();
 
-    auto history = train_loop(net, dataset.get(), config, output_dir);
+    // 拷贝 config 并填入 num_classes（避免 run_validation 中重复解析 YAML）
+    auto config_train = config;
+    config_train.num_classes = model_cfg.nc;
+    auto history = train_loop(net, dataset.get(), config_train, output_dir);
     if (history.train_loss.empty()) {
         result.error_message = "训练未产生有效结果";
         return result;
@@ -1080,38 +1088,44 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
             draw_text(px, w, h, label_x + 1, label_y + 1, label, color, 1);
         }
 
-        // ========== 步骤5：绘制预测框（红色，模拟检测结果）==========
-        // 简化：将模型输出解码为检测框（实际应用需要完整的NMS后处理）
-        if (pred.success && pred.output.size() >= 5) {
-            // 假设输出格式为：[class, x, y, w, h, confidence...]
-            // 这里简化处理，取前5个值作为单个检测结果
-            float pred_c = pred.output[0];
-            float pred_x = pred.output[1] * w;
-            float pred_y = pred.output[2] * h;
-            float pred_w = pred.output[3] * w;
-            float pred_h = pred.output[4] * h;
+        // ========== 步骤5：绘制预测框（红色，模型实际检测结果）==========
+        // 使用 yolov8::parse_detections 解析模型输出为结构化检测结果
+        // 坐标已在像素空间，直接使用（不再乘以 w/h）
+        if (pred.success && !pred.output.empty() && cfg.num_classes > 0) {
+            auto dets = compatible::yolov8::parse_detections(pred.output, cfg.num_classes);
 
-            int px1 = static_cast<int>(pred_x - pred_w / 2);
-            int py1 = static_cast<int>(pred_y - pred_h / 2);
-            int px2 = static_cast<int>(pred_x + pred_w / 2);
-            int py2 = static_cast<int>(pred_y + pred_h / 2);
+            for (const auto& det : dets) {
+                if (det.confidence < 0.25f) continue;
 
-            int ci = static_cast<int>(std::abs(pred_c)) % static_cast<int>(pred_colors.size());
-            auto pred_color = pred_colors[ci];
-            draw_rect(px, w, h, px1, py1, px2, py2, pred_color, 2);
+                int px1 = static_cast<int>(det.x - det.w / 2);
+                int py1 = static_cast<int>(det.y - det.h / 2);
+                int px2 = static_cast<int>(det.x + det.w / 2);
+                int py2 = static_cast<int>(det.y + det.h / 2);
 
-            // 预测标签
-            std::string pred_label = "Pred";
-            int ptext_w = static_cast<int>(pred_label.size()) * 6;
-            int plabel_y = py1 - 11;
-            if (plabel_y < 0) plabel_y = py2 + 2;
-            for (int py = plabel_y; py < plabel_y + 9 && py < h; ++py) {
-                for (int px2 = px1; px2 < px1 + ptext_w && px2 < w; ++px2) {
-                    int off = (py * w + px2) * 3;
-                    px[off] = 0; px[off+1] = 0; px[off+2] = 0;
+                size_t cidx = static_cast<size_t>(det.class_id) % pred_colors.size();
+                auto pred_color = pred_colors[cidx];
+                draw_rect(px, w, h, px1, py1, px2, py2, pred_color, 2);
+
+                // 预测标签：class_name + 置信度
+                std::string pred_label;
+                auto it = class_names.find(det.class_id);
+                if (it != class_names.end())
+                    pred_label = it->second;
+                else
+                    pred_label = "cls" + std::to_string(det.class_id);
+                pred_label += " " + std::to_string(det.confidence).substr(0, 4);
+
+                int ptext_w = static_cast<int>(pred_label.size()) * 6;
+                int plabel_y = py1 - 11;
+                if (plabel_y < 0) plabel_y = py2 + 2;
+                for (int py = plabel_y; py < plabel_y + 9 && py < h; ++py) {
+                    for (int pxpos = px1; pxpos < px1 + ptext_w && pxpos < w; ++pxpos) {
+                        int off = (py * w + pxpos) * 3;
+                        px[off] = 0; px[off+1] = 0; px[off+2] = 0;
+                    }
                 }
+                draw_text(px, w, h, px1 + 1, plabel_y + 1, pred_label, pred_color, 1);
             }
-            draw_text(px, w, h, px1 + 1, plabel_y + 1, pred_label, pred_color, 1);
         }
 
         // ========== 步骤6：保存结果图片 ==========
