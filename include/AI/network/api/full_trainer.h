@@ -223,7 +223,21 @@ private:
                     }
                 }
 
-                // 图像加载失败，跳过
+                // 图像加载失败 → 生成占位噪声图像（确定性，随样本索引变化）
+                // 使训练流水线可继续，避免因远程图像服务器不可用导致空数据
+                std::vector<float> placeholder(flat_size, 0.0f);
+                for (int c = 0; c < target_channels; ++c) {
+                    for (int th = 0; th < target_height; ++th) {
+                        for (int tw = 0; tw < target_width; ++tw) {
+                            int idx = c * target_height * target_width + th * target_width + tw;
+                            float val = ((i * 31 + c * 17 + th * 7 + tw * 3) % 256) / 255.0f;
+                            placeholder[idx] = val;
+                        }
+                    }
+                }
+                print(MES::_war, "使用占位图像（样本 {}/{}，源图像缺失）", i + 1, total);
+                inputs.push_back(std::move(placeholder));
+                targets.push_back(s.target);
                 continue;
             }
 

@@ -1020,13 +1020,27 @@ inline train_result yolov8_network::train(
         }
 
         // ========== 阶段3：批量反向传播 ==========
-        // 一次 backward 使用 batch 维度中间状态（保存在各算子成员变量）
-        // 算子 backward 内部按通道切片提交 thread::pool 任务
-        std::vector<float> current_grad = std::move(batch_grad);
+        // 构造完整的 batch 梯度向量（大小 = batch_size * pred_size）
+        std::vector<float> full_batch_grad(batch_size * pred_size, 0.0f);
+        for (int i = 0; i < batch_size; ++i) {
+            std::copy(batch_grad.begin(), batch_grad.end(),
+                     full_batch_grad.begin() + i * pred_size);
+        }
+
+        std::vector<float> current_grad = std::move(full_batch_grad);
         for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
             auto& lyr = layers_[li];
             switch (lyr.type) {
-                case layer_type::DETECT: break;
+                case layer_type::DETECT: {
+                    auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
+                    std::vector<std::vector<float>> grad_inputs;
+                    detect->backward(current_grad, grad_inputs, batch_size);
+                    current_grad.clear();
+                    for (auto& gi : grad_inputs) {
+                        current_grad.insert(current_grad.end(), gi.begin(), gi.end());
+                    }
+                    break;
+                }
                 case layer_type::CONCAT: {
                     auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
                     std::vector<std::vector<float>> grad_inputs;
@@ -1205,11 +1219,27 @@ inline train_result yolov8_network::train(
             }
 
             // ===== 阶段3：批量反向传播 =====
-            std::vector<float> current_grad = std::move(batch_grad);
+            // 构造完整的 batch 梯度向量（大小 = cur_bs * pred_size）
+            std::vector<float> full_batch_grad(cur_bs * pred_size, 0.0f);
+            for (int i = 0; i < cur_bs; ++i) {
+                std::copy(batch_grad.begin(), batch_grad.end(),
+                         full_batch_grad.begin() + i * pred_size);
+            }
+
+            std::vector<float> current_grad = std::move(full_batch_grad);
             for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
                 auto& lyr = layers_[li];
                 switch (lyr.type) {
-                    case layer_type::DETECT: break;
+                    case layer_type::DETECT: {
+                        auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
+                        std::vector<std::vector<float>> grad_inputs;
+                        detect->backward(current_grad, grad_inputs, cur_bs);
+                        current_grad.clear();
+                        for (auto& gi : grad_inputs) {
+                            current_grad.insert(current_grad.end(), gi.begin(), gi.end());
+                        }
+                        break;
+                    }
                     case layer_type::CONCAT: {
                         auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
                         std::vector<std::vector<float>> grad_inputs;

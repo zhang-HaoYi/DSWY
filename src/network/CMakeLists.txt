@@ -28,7 +28,7 @@ mylib_add_library(
         core/multicast_discovery.cpp
         api/http_client.cpp
         api/http_server.cpp
-    DEPENDS message thread
+    DEPENDS message thread communication
 )
 
 # multicast_discovery 需要 nlohmann_json

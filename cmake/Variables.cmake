@@ -26,6 +26,7 @@ set(MYLIB_CXX_EXTENSIONS OFF)
 # ==============================================================================
 option(MYLIB_BUILD_SHARED "构建动态库" OFF)
 option(MYLIB_BUILD_TESTS "构建测试" OFF)
+option(MYLIB_ENABLE_AVX "启用 AVX2 SIMD 加速（需要 CPU 支持 AVX2+FMA）" ON)
 option(MYLIB_BUILD_EXAMPLES "构建示例" OFF)
 option(MYLIB_INSTALL "安装目标" ON)
 option(MYLIB_ENABLE_GPU "启用GPU支持" ON)

@@ -11,7 +11,10 @@
 
 #include "network/tcp_client.hpp"
 #include "network/platform.hpp"
+#include "communication/shell.hpp"
 #include <cstring>
+#include <thread>
+#include <chrono>
 
 // DNS 解析
 #if NETWORK_PLATFORM_WINDOWS
@@ -104,16 +107,52 @@ platform_result<void> tcp_client::connect(const std::string& host, uint16_t port
         return connect(addr);
     }
 
-    // 域名解析：使用 getaddrinfo
+    // 域名解析：使用 getaddrinfo（带重试机制）
     struct addrinfo hints, *result, *rp;
     std::memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;        // IPv4
     hints.ai_socktype = SOCK_STREAM;  // TCP
 
     std::string port_str = std::to_string(port);
-    int ret = getaddrinfo(resolved_host.c_str(), port_str.c_str(), &hints, &result);
+    int ret = -1;
+    const int max_retries = 3;
+
+    for (int attempt = 1; attempt <= max_retries; ++attempt) {
+        ret = getaddrinfo(resolved_host.c_str(), port_str.c_str(), &hints, &result);
+
+        if (ret == 0) {
+            // DNS解析成功
+            break;
+        }
+
+        // DNS解析失败，准备重试
+        print(MES::_war, "<TCP_Client> DNS解析失败 (尝试 " + std::to_string(attempt) +
+              "/" + std::to_string(max_retries) + "): " + resolved_host);
+
+        if (attempt < max_retries) {
+            // 递增等待时间：第1次等500ms，第2次等1000ms
+            int wait_ms = attempt * 500;
+            print(MES::_log, "<TCP_Client> 等待 " + std::to_string(wait_ms) + "ms 后重试...");
+            std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+        } else {
+            // 最后一次尝试：先清理DNS缓存
+            print(MES::_log, "<TCP_Client> 执行 ipconfig /flushdns 清理DNS缓存");
+            try {
+                comm::shell("ipconfig /flushdns");
+                // 等待2秒让DNS缓存清理生效
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            } catch (const std::exception& e) {
+                print(MES::_war, "<TCP_Client> DNS缓存清理失败: " + std::string(e.what()));
+            }
+
+            // 最后一次DNS解析尝试
+            ret = getaddrinfo(resolved_host.c_str(), port_str.c_str(), &hints, &result);
+        }
+    }
+
     if (ret != 0) {
-        print(MES::_err, "<TCP_Client> DNS resolution failed for " + resolved_host);
+        print(MES::_err, "<TCP_Client> DNS resolution failed for " + resolved_host +
+              " (已重试 " + std::to_string(max_retries) + " 次)");
         return platform_result<void>::failure(platform_error::unknown_error,
             "DNS resolution failed: " + resolved_host);
     }

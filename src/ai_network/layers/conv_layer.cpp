@@ -478,18 +478,47 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
             }
             for (auto& tok : tokens) tok.get();
 
-            // 5. 输入梯度（串行）: grad_col = weights^T × dout_activated
+            // 5. 输入梯度: grad_col = weights^T × dout_activated
+            // 权重转置: W^T[col_rows × out_channels] ← W[out_channels × col_rows]
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int k = 0; k < col_rows; ++k) {
                     bw_wt_[k * out_channels + oc] = weights[oc * col_rows + k];
                 }
             }
-            std::fill(bw_grad_col_.begin(), bw_grad_col_.end(), 0.0f);
-            core::gemm(col_rows, col_cols, out_channels,
-                       bw_wt_.data(), out_channels,
-                       bw_dout_activated_.data(), col_cols,
-                       bw_grad_col_.data(), col_cols,
-                       1.0f, 0.0f, "反向传播");
+
+            // 按 col_rows 切片并行（与权重梯度同线程数，但检查 col_rows 是否足够大）
+            int ig_threads = (col_rows >= bw_threads * 4) ? bw_threads : 1;
+
+            if (ig_threads <= 1) {
+                // 串行路径
+                std::fill(bw_grad_col_.begin(), bw_grad_col_.end(), 0.0f);
+                core::gemm(col_rows, col_cols, out_channels,
+                           bw_wt_.data(), out_channels,
+                           bw_dout_activated_.data(), col_cols,
+                           bw_grad_col_.data(), col_cols,
+                           1.0f, 0.0f, "反向传播-输入梯度");
+            } else {
+                // 并行路径: grad_col 每行独立，按行切片分派
+                // 每个线程写 bw_grad_col_ 的不同行区间 → 无竞争
+                int rows_per_thread = (col_rows + ig_threads - 1) / ig_threads;
+                std::vector<thread::task_token<void>> ig_tokens;
+                ig_tokens.reserve(ig_threads);
+
+                for (int t = 0; t < ig_threads; ++t) {
+                    int rs = t * rows_per_thread;
+                    int re = std::min(rs + rows_per_thread, col_rows);
+                    if (rs >= re) break;
+                    ig_tokens.push_back(pool.submit([&, rs, re]() {
+                        core::gemm(re - rs, col_cols, out_channels,
+                                   bw_wt_.data() + rs * out_channels, out_channels,
+                                   bw_dout_activated_.data(), col_cols,
+                                   bw_grad_col_.data() + rs * col_cols, col_cols,
+                                   1.0f, 0.0f, "反向传播-输入梯度");
+                    }));
+                }
+                for (auto& t : ig_tokens) t.get();
+            }
+
             if (din_ptr) {
                 core::col2im(bw_grad_col_.data(), in_channels, input_height, input_width,
                             kernel_size, kernel_size, stride, stride, padding, padding,

@@ -30,6 +30,7 @@
 #include "metrics.h"
 #include "../Compatible/yolov8/yolov8_network.h"
 #include "full_trainer.h"
+#include "../core/gemm.h"
 
 #include "../models/ann_network.h"
 #include "../core/activate.h"
@@ -843,6 +844,10 @@ inline api::training_history api::full_trainer::train_loop(
     print(MES::_inf, "  样本数: {}", train_inputs.size());
     print(MES::_inf, "  验证间隔: {} 轮", cfg.validation_freq);
     print(MES::_inf, "  输出目录: {}", model_dir.string());
+    print(MES::_inf, "  GEMM 后端: {}", ::AI::network::core::gemm_has_avx() ? "AVX2 (SIMD)" : "标量/分块");
+    print(MES::_inf, "  并行度: {} 线程 (权重梯度), {} 线程 (输入梯度)",
+          std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() : 1,
+          std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() : 1);
 
     float last_val_loss = 0.0f;
 

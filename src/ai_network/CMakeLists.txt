@@ -66,6 +66,26 @@ else()
     message(STATUS "OpenCV 未找到 - 训练可视化将使用降级模式（CSV输出）")
 endif()
 
+# 平台编译选项
+mylib_set_platform_compile_options(mylib_ai_network)
+
+# AVX2 SIMD 加速（仅 Release 模式生效，Debug 下开启可能妨碍断点调试）
+if(MYLIB_ENABLE_AVX)
+    if(MSVC)
+        # MSVC: /arch:AVX2 定义 __AVX__ 和 __AVX2__ 宏
+        target_compile_options(mylib_ai_network PRIVATE $<$<CONFIG:Release>:/arch:AVX2>)
+        message(STATUS "AI 网络模块: AVX2 加速已启用 (MSVC Release 模式)")
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(mylib_ai_network PRIVATE -mavx2 -mfma)
+        message(STATUS "AI 网络模块: AVX2+FMA 加速已启用 (GCC)")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(mylib_ai_network PRIVATE -mavx2 -mfma)
+        message(STATUS "AI 网络模块: AVX2+FMA 加速已启用 (Clang)")
+    endif()
+else()
+    message(STATUS "AI 网络模块: AVX2 加速未启用，使用标量 + 缓存分块 GEMM")
+endif()
+
 # 设置编译选项
 set_target_properties(mylib_ai_network PROPERTIES
     POSITION_INDEPENDENT_CODE ON

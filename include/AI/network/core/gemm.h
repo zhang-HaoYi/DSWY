@@ -189,17 +189,69 @@ inline void gemm_micro_kernel_avx(
 }
 
 // AVX优化GEMM（主函数）
-// 注意：由于B矩阵的存储布局问题，暂时禁用AVX优化，使用分块版本
+// 4×8 分块调度：外层循环沿 M×N 分块，内层调用微核
+// 注意：所有 B 矩阵在我们的调用链中均为行主序（col_buffer / dout_activated 等），
+//       微核 B[k*ldb] 连续加载 8 个 float 的访问模式正确。
+//       此实现替代原先注释中错误描述的"按列存储"问题。
 inline void gemm_avx(
     int M, int N, int K,
     const float* A, int lda,
     const float* B, int ldb,
     float* C, int ldc)
 {
-    // TODO: 修复B矩阵的内存访问模式
-    // 当前AVX微核期望B按行存储，但实际是按列存储，导致内存越界
-    // 暂时使用分块版本，避免崩溃
-    gemm_blocked(M, N, K, A, lda, B, ldb, C, ldc);
+    // 强制边界断言（在 caller gemm() 已校验，此处双重防护）
+    assert(A != nullptr && "gemm_avx: A 为空指针");
+    assert(B != nullptr && "gemm_avx: B 为空指针");
+    assert(C != nullptr && "gemm_avx: C 为空指针");
+    assert(M > 0 && N > 0 && K > 0 && "gemm_avx: M/N/K 必须 > 0");
+    assert(lda >= K && "gemm_avx: lda < K，A 行距不足");
+    assert(ldb >= N && "gemm_avx: ldb < N，B 行距不足");
+    assert(ldc >= N && "gemm_avx: ldc < N，C 行距不足");
+
+    // 主循环：沿 M×N 做 4×8 分块，每个块调用微核
+    int i = 0;
+    for (; i <= M - GEMM_MICRO_KERNEL_M; i += GEMM_MICRO_KERNEL_M) {
+        const float* A_tile = A + i * lda;
+        float* C_tile = C + i * ldc;
+
+        int j = 0;
+        for (; j <= N - GEMM_MICRO_KERNEL_N; j += GEMM_MICRO_KERNEL_N) {
+            // 微核前置断言：B 列偏移 + 8 不越出行末
+            assert(j + GEMM_MICRO_KERNEL_N <= ldb &&
+                   "gemm_avx: B[j+8] 越界");
+            // 微核：计算 C[i:i+4, j:j+8] = A[i:i+4, :] × B[:, j:j+8]
+            // B+j 作为 B 指针传入，使微核内 B[k*ldb] 访问 B[k*ldb + j + 0..7]
+            gemm_micro_kernel_avx(K, A_tile, lda,
+                                  B + j, ldb,
+                                  C_tile + j, ldc);
+        }
+
+        // ---- N 方向余数 (j < N, 剩余列数 < 8) ----
+        if (j < N) {
+            for (int ii = 0; ii < GEMM_MICRO_KERNEL_M; ++ii) {
+                for (int jj = j; jj < N; ++jj) {
+                    float sum = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        sum += A_tile[ii * lda + k] * B[k * ldb + jj];
+                    }
+                    C_tile[ii * ldc + jj] = sum;   // 覆盖写入
+                }
+            }
+        }
+    }
+
+    // ---- M 方向余数 (i < M, 剩余行数 < 4) ----
+    for (; i < M; ++i) {
+        const float* A_row = A + i * lda;
+        float* C_row = C + i * ldc;
+        for (int j = 0; j < N; ++j) {
+            float sum = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                sum += A_row[k] * B[k * ldb + j];
+            }
+            C_row[j] = sum;   // 覆盖写入
+        }
+    }
 }
 
 #endif // MYLIB_HAS_AVX
@@ -341,8 +393,13 @@ inline gemm_result gemm(
         }
     }
 
-    // 选择最优实现路径（暂时全部使用朴素实现，调试用）
-    detail::gemm_naive(M, N, K, A, lda, B, ldb, C, ldc, 1.0f, 0.0f, phase);
+    // 选择最优实现路径
+#if defined(MYLIB_HAS_AVX)
+    detail::gemm_avx(M, N, K, A, lda, B, ldb, C, ldc);
+#else
+    // 标量回退：缓存分块版本（比朴素三重循环缓存友好）
+    detail::gemm_blocked(M, N, K, A, lda, B, ldb, C, ldc);
+#endif
 
     // 处理alpha（缩放结果）
     if (alpha != 1.0f) {
@@ -402,6 +459,15 @@ inline void add_bias_to_matrix(
             matrix[idx] += bias[i];
         }
     }
+}
+
+// 查询 GEMM 是否使用 AVX 加速（编译时决定，运行时恒定）
+inline bool gemm_has_avx() {
+#if defined(MYLIB_HAS_AVX)
+    return true;
+#else
+    return false;
+#endif
 }
 
 // 矩阵标量乘法
