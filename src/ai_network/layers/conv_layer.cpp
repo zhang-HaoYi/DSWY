@@ -10,6 +10,7 @@
 #include "AI/network/layers/conv_layer.h"
 #include "AI/network/core/im2col.h"
 #include "AI/network/core/gemm.h"
+#include "AI/network/core/scheduler.h"
 #include "thread/pool.hpp"
 #include <random>
 #include <limits>
@@ -244,9 +245,9 @@ void conv2d_layer::forward_to(const std::vector<float>& batch_input, int batch_s
             // ===== 通道级并行路径 =====
             // 权重矩阵 [out_channels, col_rows] 按行切片 → 连续内存，无竞争
             // 输出矩阵 [out_channels, spatial] 按行切片 → 每线程写不同区域
-            auto& pool = thread::get_pool();
+            auto& scheduler = AI::network::core::ai_scheduler::get_instance();
             int ch_per_thread = (out_channels + num_threads - 1) / num_threads;
-            std::vector<thread::task_token<void>> tokens;
+            std::vector<AI::network::core::ai_task_token<void>> tokens;
             tokens.reserve(num_threads);
 
             for (int t = 0; t < num_threads; ++t) {
@@ -255,7 +256,7 @@ void conv2d_layer::forward_to(const std::vector<float>& batch_input, int batch_s
                 if (ch_start >= ch_end) break;
                 int ch_count = ch_end - ch_start;
 
-                tokens.push_back(pool.submit([&, ch_start, ch_count, is_1x1, spatial]() {
+                tokens.push_back(scheduler.submit_intra([&, ch_start, ch_count, is_1x1, spatial]() {
                     if (is_1x1) {
                         core::gemm(ch_count, spatial, in_channels,
                                    weights.data() + ch_start * in_channels, in_channels,
@@ -282,7 +283,7 @@ void conv2d_layer::forward_to(const std::vector<float>& batch_input, int batch_s
                     }
                 }));
             }
-            for (auto& tok : tokens) tok.get();
+            for (auto& tok : tokens) tok.wait();
         }
     }
 }
@@ -441,9 +442,9 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
             // 每线程处理 [ch_start, ch_end) 个输出通道的权重梯度
             // col_buffer [col_rows, col_cols] 共享只读
             // dw [out_channels, col_rows] 按行切片写不同区域 → 无竞争
-            auto& pool = thread::get_pool();
+            auto& scheduler = AI::network::core::ai_scheduler::get_instance();
             int ch_per_thread = (out_channels + bw_threads - 1) / bw_threads;
-            std::vector<thread::task_token<void>> tokens;
+            std::vector<AI::network::core::ai_task_token<void>> tokens;
             tokens.reserve(bw_threads);
 
             for (int t = 0; t < bw_threads; ++t) {
@@ -452,7 +453,7 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                 if (ch_start >= ch_end) break;
                 int ch_count = ch_end - ch_start;
 
-                tokens.push_back(pool.submit([&, ch_start, ch_count]() {
+                tokens.push_back(scheduler.submit_intra([&, ch_start, ch_count]() {
                     // 转置 dout_activated 切片: [ch_start, ch_end) × col_cols → col_cols × ch_count
                     std::vector<float> local_dout_t(col_cols * ch_count);
                     for (int oc = 0; oc < ch_count; ++oc) {
@@ -476,7 +477,7 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                     }
                 }));
             }
-            for (auto& tok : tokens) tok.get();
+            for (auto& tok : tokens) tok.wait();
 
             // 5. 输入梯度: grad_col = weights^T × dout_activated
             // 权重转置: W^T[col_rows × out_channels] ← W[out_channels × col_rows]
@@ -501,14 +502,14 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                 // 并行路径: grad_col 每行独立，按行切片分派
                 // 每个线程写 bw_grad_col_ 的不同行区间 → 无竞争
                 int rows_per_thread = (col_rows + ig_threads - 1) / ig_threads;
-                std::vector<thread::task_token<void>> ig_tokens;
+                std::vector<AI::network::core::ai_task_token<void>> ig_tokens;
                 ig_tokens.reserve(ig_threads);
 
                 for (int t = 0; t < ig_threads; ++t) {
                     int rs = t * rows_per_thread;
                     int re = std::min(rs + rows_per_thread, col_rows);
                     if (rs >= re) break;
-                    ig_tokens.push_back(pool.submit([&, rs, re]() {
+                    ig_tokens.push_back(scheduler.submit_intra([&, rs, re]() {
                         core::gemm(re - rs, col_cols, out_channels,
                                    bw_wt_.data() + rs * out_channels, out_channels,
                                    bw_dout_activated_.data(), col_cols,
@@ -516,7 +517,7 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                                    1.0f, 0.0f, "反向传播-输入梯度");
                     }));
                 }
-                for (auto& t : ig_tokens) t.get();
+                for (auto& t : ig_tokens) t.wait();
             }
 
             if (din_ptr) {
