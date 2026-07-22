@@ -2,12 +2,25 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.10.0
+**版本**: 1.12.0
 **更新日期**: 2026-07-22
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-07-22] - YOLOv8 损失函数修复：DFL + TAA + 完整 CIoU 梯度
+- 🎯 **P0 修复**：DFL 损失从硬编码 `0.1f` 占位改为实际分布训练，梯度非零
+  - 新增 `compute_yolov8_loss_with_raw()` 统一 decode+loss 流程，消除两阶段数据割裂
+  - DFL 分布训练（Softmax + Dirac Delta CE）对齐官方实现，reg_max=16 桶获得真实梯度信号
+- 🎯 **P0 修复**：TaskAlignedAssigner 替代简单 IoU 阈值分配
+  - 使用 `sqrt(IoU × cls_score)` 对齐度、Top-K=13、归一化权重
+  - 修复多 GT 竞争同一预测框时的覆盖 Bug
+- 🎯 **P1 修复**：验证 Loss 从均值 MSE 改为实际 YOLOv8 多任务损失，与训练 Loss 完全对齐
+  - 验证阶段保持 `training_=true` 获取原始特征图，复用统一损失函数
+- 🔧 **改进**：CIoU 梯度增加 αv 宽高比完整解析项（∂v/∂w + ∂v/∂h 链式求导）
+- 🔧 **改进**：梯度归一化（box/DFL 除以 num_pos，cls 除以 total_anchors）
+- 📐 设计文档：`docs/yolov8_loss_fix_plan.md`
 
 ### [2026-07-22] - AI调度器：Inter-op/Intra-op分离架构
 - 🚀 **架构升级**：在AI网络模块中实现Inter-op/Intra-op分离调度器

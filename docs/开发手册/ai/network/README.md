@@ -159,6 +159,7 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.5.0 | 2026-07-22 | YOLOv8 损失函数修复：DFL 真实分布训练 + TaskAlignedAssigner + 完整 CIoU 梯度 + 验证 Loss 对齐；梯度归一化修复 |
 | 1.4.0 | 2026-07-22 | bitmap_manager 负载感知接入：dag_scheduler 集成 bitmap、decide_subtask_count 全线启用 |
 | 1.3.0 | 2026-07-22 | AI调度器纯策略化 + DAG非阻塞Continuation：从独立线程调度器变为纯策略层，bitmap_manager 纯负载监控 |
 | 1.2.0 | 2026-07-21 | YOLOv8 线程架构重构：单调度器 + 算子内并行；forward_batch；Mini-batch SGD |
@@ -223,6 +224,70 @@ std::vector<std::vector<float>> forward_batch(
 - **纯策略层**：ai_scheduler 不创建线程，只做策略决策（inter-op/intra-op 标签分配、负载感知）
 - **dag_scheduler**：负责 DAG 拓扑执行，intra-op 切片任务通过 pool.submit() 分发
 - **物理线程池**：`thread::pool` 统一执行所有任务，核心线程 + 临时线程自动调度
+
+### YOLOv8 损失函数修复（v1.5.0）
+
+**核心目标**：修复 YOLOv8 兼容层损失函数的三项 P0/P1 级问题——DFL 不是训练、目标分配不匹配官方设计、验证 Loss 不可比。
+
+**问题定位**：
+| # | 优先级 | 问题 | 位置 | 影响 |
+|---|--------|------|------|------|
+| 1 | P0 | DFL 损失为硬编码 `0.1f` 占位，`dfl_grad = 0` | `detect_head.cpp:680-690` | DFL 训练完全不工作 |
+| 2 | P0 | 简单 IoU 阈值分配替代 TaskAlignedAssigner | `detect_head.cpp:600-626` | 多 GT 竞争覆盖，部分 GT 无监督信号 |
+| 3 | P1 | 验证 Loss 使用均值 MSE，与训练不可比 | `yolov8_network.cpp:1726-1738` | 模型选择不可靠 |
+
+**数据流变更**：
+
+```
+旧 pipeline:
+  forward_training() → raw feature map
+    ↓ decode_training_output()           ← DFL 坍缩为 4 个坐标
+    decoded boxes [x1,y1,x2,y2,cls_logits]
+    ↓ compute_yolov8_loss()              ← DFL loss = 0.1 占位
+    grad on decoded boxes (尺寸不匹配!)
+    ↓ detect::backward()
+
+新 pipeline:
+  forward_training() → raw feature map
+    ↓ compute_yolov8_loss_with_raw()
+     ├── decode DFL → boxes + scores
+     ├── TaskAlignedAssigner (Top-K=13, sqrt(IoU×cls_score))
+     ├── CIoU loss (完整 αv 梯度链式回传至 DFL logits)
+     ├── DFL loss (调用 real dfl_loss(), 梯度非零)
+     └── BCE (所有样本等权, 归一化)
+    grad on raw output (尺寸匹配 detect::backward)
+```
+
+**关键新增 API**：
+```cpp
+// 统一 decode + loss（替代两阶段 decode + loss）
+static float compute_yolov8_loss_with_raw(
+    const std::vector<float>& raw_output,        // forward_training 输出
+    const std::vector<std::tuple<int,int,int>>& input_shapes,  // 三尺度
+    const std::vector<int>& strides,             // [8,16,32]
+    int num_classes, int reg_max,
+    const std::vector<float>& targets,           // [M,5] GT
+    float box_weight, float cls_weight, float dfl_weight,
+    std::vector<float>& grad,                    // 梯度直写 raw_output 布局
+    const small_object_config& small_obj_cfg
+);
+
+// 批量版本
+static float compute_yolov8_loss_batch_with_raw(
+    const std::vector<std::vector<float>>& batch_raw_output,
+    // ... 同上 ...
+    std::vector<std::vector<float>>& batch_grad
+);
+
+// 单个 anchor 解码辅助
+static DecodedAnchor decode_single_anchor(
+    const float* scale_data, int H, int W, int stride,
+    int reg_max, int num_classes, int si, int h, int w,
+    float anchor_x, float anchor_y
+);
+```
+
+**设计文档**：[yolov8_loss_fix_plan.md](../../../yolov8_loss_fix_plan.md)
 
 ### bitmap_manager 负载感知接入（v1.4.0）
 
