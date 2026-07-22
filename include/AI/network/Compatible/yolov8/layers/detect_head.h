@@ -26,6 +26,10 @@ namespace compatible {
 namespace yolov8 {
 namespace layers {
 
+// 引入 task_aligned_assigner 到当前命名空间
+using ::AI::network::compatible::yolov8::task_aligned_assigner;
+using ::AI::network::compatible::yolov8::assign_result;
+
 // 检测结果
 struct detection {
     float x, y, w, h;        // 边界框坐标（xywh格式）
@@ -946,7 +950,7 @@ public:
             assignment.num_pos = 0;
             assignment.num_neg = static_cast<int>(total_anchors);
         } else {
-            task_aligned_assigner assigner(target_assign_config());
+            task_aligned_assigner assigner{};  // 使用默认配置
             assignment = assigner.assign(pred_boxes, gt_boxes, pred_scores);
         }
         int num_pos = assignment.num_pos;

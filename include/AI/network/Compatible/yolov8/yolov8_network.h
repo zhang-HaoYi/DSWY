@@ -200,6 +200,7 @@ private:
 
     // DAG 执行引擎（算子间并行）
     AI::network::core::dag_scheduler dag_scheduler_;
+    bool dag_registered_ = false;  // DAG 节点是否已注册
 
     // 内部方法
     mylib::result<void, AI::network::network_error> build_backbone();
@@ -1057,59 +1058,61 @@ yolov8_network::forward_batch(
     //    layer_outputs[0] 已在 L1030 中移入 batch_input，resize 保留其内容
     layer_outputs.resize(layers_.size() + 1);
 
-    // 2. 构建 DAG 依赖关系
-    std::vector<std::vector<int>> deps;
-    build_dag_dependencies(deps);
+    // 2. 只在第一次注册 DAG 节点
+    if (!dag_registered_) {
+        // 构建 DAG 依赖关系
+        std::vector<std::vector<int>> deps;
+        build_dag_dependencies(deps);
 
-    // 4. 初始化 DAG 调度器
-    dag_scheduler_.init(static_cast<int>(layers_.size()), deps);
+        // 初始化 DAG 调度器
+        dag_scheduler_.init(static_cast<int>(layers_.size()), deps);
 
-    // 关联位图管理器（用于负载感知的切片数决策）
-    { auto& sched = AI::network::core::ai_scheduler::get_instance();
-      dag_scheduler_.set_bitmap(&sched.bitmap()); }
+        // 关联位图管理器（用于负载感知的切片数决策）
+        { auto& sched = AI::network::core::ai_scheduler::get_instance();
+          dag_scheduler_.set_bitmap(&sched.bitmap()); }
 
-    // 5. 注册各层为 DAG 节点
-    for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
-        auto& layer = layers_[static_cast<size_t>(li)];
-        std::string layer_name = "layer_" + std::to_string(li);
+        // 注册各层为 DAG 节点
+        for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
+            auto& layer = layers_[static_cast<size_t>(li)];
 
-        print(MES::_log, "正向传播 注册DAG节点 {}", layer_name);
-
-        switch (layer.type) {
-            case layer_type::CONV: {
-                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
-                register_dag_forward_conv(li, conv, layer_outputs, batch_size);
-                break;
-            }
-            case layer_type::C2F: {
-                auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
-                register_dag_forward_c2f(li, c2f, layer_outputs, batch_size);
-                break;
-            }
-            case layer_type::SPPF: {
-                auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
-                register_dag_forward_sppf(li, sppf, layer_outputs, batch_size);
-                break;
-            }
-            case layer_type::UPSAMPLE: {
-                auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
-                register_dag_forward_upsample(li, upsample, layer_outputs, batch_size);
-                break;
-            }
-            case layer_type::CONCAT: {
-                auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
-                register_dag_forward_concat(li, concat, layer_outputs, batch_size);
-                break;
-            }
-            case layer_type::DETECT: {
-                auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
-                register_dag_forward_detect(li, detect, layer_outputs, batch_size);
-                break;
+            switch (layer.type) {
+                case layer_type::CONV: {
+                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                    register_dag_forward_conv(li, conv, layer_outputs, batch_size);
+                    break;
+                }
+                case layer_type::C2F: {
+                    auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
+                    register_dag_forward_c2f(li, c2f, layer_outputs, batch_size);
+                    break;
+                }
+                case layer_type::SPPF: {
+                    auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
+                    register_dag_forward_sppf(li, sppf, layer_outputs, batch_size);
+                    break;
+                }
+                case layer_type::UPSAMPLE: {
+                    auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
+                    register_dag_forward_upsample(li, upsample, layer_outputs, batch_size);
+                    break;
+                }
+                case layer_type::CONCAT: {
+                    auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
+                    register_dag_forward_concat(li, concat, layer_outputs, batch_size);
+                    break;
+                }
+                case layer_type::DETECT: {
+                    auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
+                    register_dag_forward_detect(li, detect, layer_outputs, batch_size);
+                    break;
+                }
             }
         }
+        dag_registered_ = true;
+        print(MES::_log, "正向传播 DAG 节点注册完成");
     }
 
-    // 5. DAG 并行执行（非阻塞 Continuation）
+    // 3. DAG 并行执行（非阻塞 Continuation）
     print(MES::_log, "正向传播 DAG 执行中...");
     dag_scheduler_.execute();
     dag_scheduler_.wait();
