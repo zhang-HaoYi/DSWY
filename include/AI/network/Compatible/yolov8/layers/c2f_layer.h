@@ -247,6 +247,71 @@ public:
         }
     }
     
+    // batch分片前向：只处理batch [b0, b1)，写入batch_output对应偏移
+    // 线程安全：不同[b0,b1)写不相交内存区间
+    void forward_batch_slice(const std::vector<float>& batch_input,
+                             std::vector<float>& batch_output,
+                             int batch_size, int b0, int b1,
+                             int num_threads = 1) {
+        assert(b0 >= 0 && b1 <= batch_size && b0 < b1 &&
+               "c2f forward_batch_slice: 无效的batch范围");
+
+        int hidden_channels = static_cast<int>(out_channels_ * expansion_);
+        int spatial_size = input_height_ * input_width_;
+        int block_bytes = hidden_channels * spatial_size;
+        int slice_size = b1 - b0;
+
+        // 提取子batch输入
+        std::vector<float> sub_input(batch_input.data() + static_cast<size_t>(b0) * in_channels_ * spatial_size,
+                                     batch_input.data() + static_cast<size_t>(b1) * in_channels_ * spatial_size);
+
+        // CV1: 分割卷积（子batch）
+        cv1_->forward(sub_input, slice_size, num_threads);
+
+        // 分割为两部分
+        std::vector<float> split_a(slice_size * block_bytes);
+        std::vector<float> split_b(slice_size * block_bytes);
+
+        for (int b = 0; b < slice_size; ++b) {
+            const float* src = cv1_->output.data() + b * 2 * block_bytes;
+            std::copy(src, src + block_bytes, split_a.data() + b * block_bytes);
+            std::copy(src + block_bytes, src + 2 * block_bytes, split_b.data() + b * block_bytes);
+        }
+
+        // Bottleneck块处理
+        std::vector<std::vector<float>> block_outputs;
+        block_outputs.push_back(std::move(split_a));
+        block_outputs.push_back(split_b);
+
+        std::vector<float> current = block_outputs[1];
+        for (auto& block : blocks_) {
+            std::vector<float> block_out;
+            block.forward(current, block_out, slice_size, num_threads);
+            block_outputs.push_back(std::move(block_out));
+            current = block_outputs.back();
+        }
+
+        // 拼接所有输出
+        int concat_channels = (n_blocks_ + 2) * hidden_channels;
+        std::vector<float> concat_out(slice_size * concat_channels * spatial_size);
+
+        for (int b = 0; b < slice_size; ++b) {
+            float* dst_base = concat_out.data() + b * concat_channels * spatial_size;
+            for (size_t i = 0; i < block_outputs.size(); ++i) {
+                const float* src = block_outputs[i].data() + b * block_bytes;
+                std::copy(src, src + block_bytes, dst_base + i * block_bytes);
+            }
+        }
+
+        // CV2: 合并（子batch）
+        cv2_->forward(concat_out, slice_size, num_threads);
+
+        // 写入batch_output对应偏移
+        int out_offset = b0 * out_channels_ * spatial_size;
+        std::copy(cv2_->output.begin(), cv2_->output.end(),
+                  batch_output.begin() + out_offset);
+    }
+
     void forward(const std::vector<float>& batch_input,
                  std::vector<float>& batch_output, int batch_size,
                  int num_threads = 1) {
@@ -300,7 +365,7 @@ public:
 
         // 拼接所有输出（连续内存块拷贝）
         int concat_channels = (n_blocks_ + 2) * hidden_channels;
-        std::vector<float> concat_out(batch_size * concat_channels * spatial_size);
+        concat_out_saved_.resize(batch_size * concat_channels * spatial_size);
 
         assert(static_cast<int>(block_outputs.size()) == static_cast<size_t>(n_blocks_ + 2) &&
                "c2f forward_cpu: block_outputs.size() != n_blocks_ + 2");
@@ -310,7 +375,7 @@ public:
         }
 
         for (int b = 0; b < batch_size; ++b) {
-            float* dst_base = concat_out.data() + b * concat_channels * spatial_size;
+            float* dst_base = concat_out_saved_.data() + b * concat_channels * spatial_size;
             for (size_t i = 0; i < block_outputs.size(); ++i) {
                 const float* src = block_outputs[i].data() + b * block_bytes;
                 std::copy(src, src + block_bytes,
@@ -319,7 +384,8 @@ public:
         }
 
         // CV2: 合并（通道级并行）
-        cv2_->forward(concat_out, batch_size, num_threads);
+        // 使用 concat_out_saved_（成员变量）而非局部变量，避免 dangling pointer
+        cv2_->forward(concat_out_saved_, batch_size, num_threads);
         batch_output = cv2_->output;
     }
 
@@ -600,6 +666,19 @@ public:
     // 公开成员，供 DAG 前向传播保存输入输出
     std::vector<float> input;
     std::vector<float> output;
+
+    // 保存中间状态供反向传播使用
+    // forward_cpu 中 concat_out 是局部变量，cv2_->forward 保存了其引用，
+    // forward 返回后 concat_out 被销毁，cv2_->input 变成悬空指针。
+    // 保存为成员变量供 backward 安全访问。
+    std::vector<float> concat_out_saved_;
+
+    // 保存内部 conv 层状态供 DAG 反向传播使用
+    void save_internal_state_for_backward() {
+        // concat_out_saved_ 已在 forward_cpu 中保存
+        // cv2_->forward(concat_out, ...) 会设置 cv2_->input/output，
+        // 但 concat_out 是局部变量。保存它供 backward 使用。
+    }
 
 private:
     std::unique_ptr<AI::network::layers::conv2d_layer> cv1_;

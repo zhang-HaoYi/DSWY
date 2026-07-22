@@ -53,6 +53,7 @@ mylib_add_simple_test(test_id           id)
 mylib_add_simple_test(test_file         file debug_test)
 mylib_add_simple_test(test_thread       thread)
 mylib_add_simple_test(test_thread_pool  thread)
+mylib_add_simple_test(test_thread_pool_lightweight thread debug_test)
 mylib_add_simple_test(test_config       config)
 mylib_add_simple_test(test_parser       parser debug_test)
 mylib_add_simple_test(test_json_parser  parser debug_test)
@@ -145,6 +146,15 @@ endif()
 target_compile_options(test_gpu_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 target_compile_definitions(test_gpu_backward PRIVATE USE_GLFW)
 add_test(NAME test_gpu_backward COMMAND test_gpu_backward)
+
+# YOLOv8 backward_dag 反向传播 DAG 并行调度测试
+mylib_add_executable(
+    NAME test_yolov8_backward_dag
+    SOURCES test_yolov8_backward_dag.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_yolov8_backward_dag PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_yolov8_backward_dag COMMAND test_yolov8_backward_dag)
 
 # GPU 后端完整功能测试（RHI 多后端验证，使用 debug::test 框架）
 mylib_add_executable(
@@ -524,3 +534,27 @@ mylib_add_executable(
     SOURCES test_dag_scheduler.cpp
     DEPENDS ai_network thread debug_test
 )
+
+# forward_batch_slice 单元测试
+mylib_add_executable(
+    NAME test_batch_slice
+    SOURCES test_batch_slice.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+add_test(NAME test_batch_slice COMMAND test_batch_slice)
+
+# forward_blocked 缓存分块单元测试
+mylib_add_executable(
+    NAME test_conv_cache_blocking
+    SOURCES test_conv_cache_blocking.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+add_test(NAME test_conv_cache_blocking COMMAND test_conv_cache_blocking)
+
+# 权重CNHW转置单元测试
+mylib_add_executable(
+    NAME test_conv_weight_reorder
+    SOURCES test_conv_weight_reorder.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+add_test(NAME test_conv_weight_reorder COMMAND test_conv_weight_reorder)
