@@ -1,9 +1,48 @@
-# My_lib 变更日志
+﻿# My_lib 变更日志
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.10.0
+**最新版本**: 1.11.0
 **更新日期**: 2026-07-22
+
+---
+
+## [2026-07-22] (2) - **AI调度器纯策略化 + DAG非阻塞Continuation**
+
+### 🚀 架构重构
+- **AI调度器纯策略化**：从"拥有独立线程的调度器"变为"纯策略层"，不创建任何线程
+  - 移除 `scheduler_threads_`, `inter_deque_`, `intra_deques_`, `active_tasks_`, `cv_`, `mutex_`, `stop_` 等线程相关成员
+  - 移除 `scheduler_loop()`, `try_steal()` 等线程执行函数
+  - 所有任务通过 `pool.submit()` 委托给 `thread::pool` 执行
+  - 角色隔离被彻底消除，所有任务平等提交到物理线程池
+- **bitmap_manager 纯负载监控**：从"角色控制"变为"纯负载监控"
+  - 移除 `get_role()`, `inter_count()`, `intra_count()`, `thread_roles_`
+  - 移除 `thread_id` 参数，`on_task_completed(tag)` 不再需要线程ID
+  - 新增 `decide_subtask_count(out_channels)`：根据 pending_intra 堆积程度动态调整切片数
+- **dag_scheduler 非阻塞Continuation**：split submit_node，intra-op 分发走 pool
+  - 使用 CAS 守卫（0→-1）做节点门控，消除`pending_subtasks`复用冲突
+  - 使用 `shared_ptr<atomic<int>>` 局部计数器追踪 subtask 完成
+  - submitor（inter-op）立即返回，最后一个 subtask 触发 `on_node_complete`
+  - 无死锁风险：所有提交非阻塞，工作线程通过 pool 自然分流
+
+### 🔧 技术细节
+- **C++20 tuple包装**：使用 `detail::submit_wrapper` 模板（tuple捕获）避免 MSVC pack capture 编译问题
+- **pending_count_ 计数器**：新增 `ai_scheduler::pending_count_` 原子计数器实现 `wait_all()`，所有 AI 任务在完成时自动递减
+- **简化实现**：`scheduler.cpp` 从 139 行降至 56 行，`bitmap_manager.cpp` 移除角色切换逻辑
+
+### 📁 文件变更
+- 修改：`include/AI/network/core/scheduler.h`（纯策略层重写，移除线程相关成员）
+- 修改：`include/AI/network/core/bitmap_manager.h`（移除角色控制，新增 decide_subtask_count）
+- 修改：`include/AI/network/core/dag_scheduler.h`（更新注释反映非阻塞架构）
+- 修改：`src/ai_network/core/scheduler.cpp`（移除线程创建/调度循环）
+- 修改：`src/ai_network/core/bitmap_manager.cpp`（移除角色切换逻辑）
+- 修改：`src/ai_network/core/dag_scheduler.cpp`（非阻塞Continuation重写）
+- 修改：`tests/test_scheduler.cpp`（适配新 bitmap_manager API）
+
+### 🎯 后续优化方向
+- 完整的 Inter-op DAG 拓扑排序调度
+- Conv 算子内并行适配 dag_scheduler
+- 性能基准测试和优化
 
 ---
 
@@ -1985,3 +2024,4 @@ GPU后端 (DX12/OpenGL)
 ---
 
 > **当前里程碑状态**：详见 [README.md 项目里程碑](./README.md#项目里程碑)
+

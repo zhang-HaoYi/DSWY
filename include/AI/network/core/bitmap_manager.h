@@ -1,5 +1,6 @@
 // bitmap_manager.h - 位图管理器
-// 负责管理线程角色分配，支持事件驱动的动态调整
+// 纯负载监控：统计 Inter-op/Intra-op 任务数量，供调度策略决策
+// 不再控制线程角色，角色隔离已在架构消减中移除
 
 #pragma once
 
@@ -7,65 +8,52 @@
 #include <vector>
 #include <atomic>
 #include <cstddef>
-#include <memory>
 
 namespace AI {
 namespace network {
 namespace core {
 
-// 线程角色枚举
+// 线程角色枚举（保留仅供统计输出/日志，不用于控制）
 enum class thread_role : uint8_t {
-    IDLE = 0,   // 空闲
-    INTER = 1,  // 执行Inter-op任务
-    INTRA = 2,  // 执行Intra-op任务
+    IDLE = 0,
+    INTER = 1,
+    INTRA = 2,
 };
 
 // 位图管理器
-// 负责管理线程角色分配，支持事件驱动的动态调整
+// 纯负载监控，不控制线程行为
 class bitmap_manager {
 public:
-    // 初始化位图，根据核心线程数
+    // 初始化
     void init(size_t core_threads);
 
-    // 事件驱动调整：线程完成任务时调用
-    void on_task_completed(size_t thread_id, task_tag completed_tag);
+    // 任务完成时调用（仅更新计数）
+    void on_task_completed(task_tag completed_tag);
 
-    // 事件驱动调整：任务提交时调用
+    // 任务提交时调用（仅更新计数）
     void on_task_submitted(task_tag submitted_tag);
 
-    // 查询线程角色
-    thread_role get_role(size_t thread_id) const;
-
-    // 获取当前Inter/Intra线程数
-    size_t inter_count() const;
-    size_t intra_count() const;
+    // 获取当前Inter/Intra待处理任务数
+    size_t pending_inter_tasks() const { return pending_inter_tasks_.load(std::memory_order_relaxed); }
+    size_t pending_intra_tasks() const { return pending_intra_tasks_.load(std::memory_order_relaxed); }
 
     // 获取核心线程数
     size_t core_threads() const { return core_threads_; }
 
-    // 获取静态基础分配
+    // 获取基础分配（统计信息）
     size_t base_inter_count() const { return base_inter_count_; }
     size_t base_intra_count() const { return base_intra_count_; }
 
-    // 获取待处理任务计数
-    size_t pending_inter_tasks() const { return pending_inter_tasks_.load(std::memory_order_relaxed); }
-    size_t pending_intra_tasks() const { return pending_intra_tasks_.load(std::memory_order_relaxed); }
+    // 根据当前负载建议切片数（供 dag_scheduler/conv_layer 使用）
+    // 当 intra 堆积过多时减少切片，避免池队列过深
+    int decide_subtask_count(int out_channels) const;
 
 private:
-    // 静态基础分配（主体静态）
-    // 绝大部分线程用于Intra-op，少量用于Inter-op
     size_t core_threads_ = 0;
-    size_t base_inter_count_ = 0;   // 少量（如 core_threads * 20%）
-    size_t base_intra_count_ = 0;   // 绝大部分（如 core_threads * 80%）
+    size_t base_inter_count_ = 0;
+    size_t base_intra_count_ = 0;
 
-    // 动态调整状态
-    std::atomic<size_t> dynamic_inter_count_{0};
-    std::atomic<size_t> dynamic_intra_count_{0};
-
-    // 线程角色位图（使用unique_ptr数组避免拷贝问题）
-    std::vector<std::unique_ptr<std::atomic<thread_role>>> thread_roles_;
-
-    // 负载追踪
+    // 负载追踪（仅计数，不控制线程角色）
     std::atomic<size_t> pending_inter_tasks_{0};
     std::atomic<size_t> pending_intra_tasks_{0};
 };

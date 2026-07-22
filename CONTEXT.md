@@ -1,4 +1,4 @@
-# My_lib 项目上下文
+﻿# My_lib 项目上下文
 
 C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容层、UI 六大模块。
 
@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.9.0 (2026-07-21) |
-| 活跃开发 | **YOLOv8 训练Loss修复**：修复Loss计算异常（130950 → 合理范围）；逐元素MSE + 缩放因子；不触碰并发控制/线程池/底层算子 |
+| 最新版本 | 1.11.0 (2026-07-22) |
+| 活跃开发 | **AI调度器纯策略化 + DAG非阻塞Continuation架构重构**：ai_scheduler 纯策略层、bitmap_manager 纯负载监控、dag_scheduler 非阻塞Continuation |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | **YOLOv8训练Loss为简化版**：当前使用逐元素MSE，后续需实现完整CIoU+BCE+DFL多任务损失 |
 
@@ -78,7 +78,11 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 ## 进行中
 
-- 无
+- **AI调度器纯策略化**：已完成核心架构改造，所有7项测试通过
+  - ai_scheduler 从独立线程调度器变为纯策略层
+  - bitmap_manager 从角色控制变为纯负载监控
+  - dag_scheduler 非阻塞Continuation模式
+  - 后续需适配 Conv 算子内并行和完整 DAG 拓扑排序
 
 ## 待完成
 
@@ -125,6 +129,7 @@ ai-cli Training: HTTP请求 → training_task_manager → unified_trainer → AI
 | 模块 | 文件 |
 |------|------|
 | AI 客户端 | `include/AI/client/client.h`, `include/AI/client/llm_http_client.h` |
+| AI 调度器 | `include/AI/network/core/scheduler.h`, `include/AI/network/core/bitmap_manager.h`, `include/AI/network/core/dag_scheduler.h` |
 | GPU 兼容层 | `include/AI/network/Compatible/gpu_dispatch.h`, `compatible_gpu_backend.h` |
 | GPU backward | `include/AI/network/gpu/compute_shaders.h` |
 | RHI | `include/rhi/compute_shader.h`, `include/UI/Window/backend/glyph_atlas.h`, `include/UI/Window/core/text_metrics.h` |
@@ -154,3 +159,4 @@ ai-cli Training: HTTP请求 → training_task_manager → unified_trainer → AI
 - [Window UI 开发日志](./docs/window_ui_dev_log.md)
 - [Sidebar 设计文档](./docs/sidebar_dock_design.md)
 - [AI network](./include/AI/network/README.md) | [RHI](./include/rhi/README.md) | [Audio](./include/audio/README.md) | [Window UI](./include/UI/Window/README.md) | [Terminal UI](./include/UI/Terminal/README.md) | [Debug 测试框架](./docs/debug_dev_log.md)
+

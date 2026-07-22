@@ -94,15 +94,6 @@ void test_bitmap_init() {
     assert(bitmap.base_inter_count() == 1);  // 8/5 = 1
     assert(bitmap.base_intra_count() == 7);  // 8 - 1 = 7
 
-    // 初始线程角色
-    for (size_t i = 0; i < 8; ++i) {
-        thread_role role = bitmap.get_role(i);
-        if (i < 7) {
-            assert(role == thread_role::INTRA);
-        } else {
-            assert(role == thread_role::INTER);
-        }
-    }
     std::cout << "  [PASS] 初始化" << std::endl;
 }
 
@@ -119,7 +110,7 @@ void test_bitmap_dynamic() {
     assert(bitmap.pending_inter_tasks() == 2);
 
     // 完成任务
-    bitmap.on_task_completed(0, task_tag::INTER_OP);
+    bitmap.on_task_completed(task_tag::INTER_OP);
 
     assert(bitmap.pending_inter_tasks() == 1);
     std::cout << "  [PASS] 动态调整" << std::endl;

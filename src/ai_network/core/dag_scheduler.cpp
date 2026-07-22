@@ -1,8 +1,9 @@
 // dag_scheduler.cpp - DAG执行引擎实现
-// 基于ai_scheduler实现非阻塞Continuation模式的算子间并行
+// 非阻塞Continuation模式：inter-op 提交 subtask 到 thread::pool 后立即返回，
+// 最后一个 subtask 自动触发 on_node_complete
 
 #include "AI/network/core/dag_scheduler.h"
-#include "AI/network/core/scheduler.h"
+#include "thread/pool.hpp"
 
 #include <cassert>
 #include <memory>
@@ -75,10 +76,10 @@ void dag_scheduler::execute() {
     // 复位完成计数
     state_->completed_count.store(0, std::memory_order_relaxed);
 
-    // 确保ai_scheduler已初始化
-    auto& scheduler = ai_scheduler::get_instance();
-    if (!scheduler.is_initialized()) {
-        scheduler.init();
+    // 确保物理线程池已初始化
+    auto& pool = thread::get_pool();
+    if (!pool.is_initialized()) {
+        pool.init();
     }
 
     // 提交所有根节点(无前置依赖)
@@ -113,22 +114,19 @@ void dag_scheduler::reset() {
 }
 
 // ============================================================================
-// 提交节点为inter-op任务(静态)
+// 提交节点（非阻塞Continuation模式）
 //
-// 设计规范[S6]数据流:
-//   1. CAS原子化确保单次提交(防execute()和on_node_complete()同时提交同一节点)
-//   2. 提交inter-op任务(所有子任务在inter-op内按序执行)
-//   3. inter-op执行prepare_fn + 所有subtask_fn
-//   4. inter-op完成后触发on_node_complete(Continuation)
+// 设计要点：
+//   1. CAS原子化确保单次提交
+//   2. inter-op 执行 prepare_fn 后分发 subtask 到 thread::pool
+//   3. inter-op 立即返回，不等待 subtask
+//   4. 最后一个 subtask 触发 on_node_complete（Continuation）
+//   5. 零子任务节点：prepare_fn 后直接完成
 //
-// 不提交intra-op任务的原因:
-//   ai_scheduler的bi-thread角色中,INTER线程不读取自己的intra_deque,
-//   若inter-op提交intra-op,会导致INTER线程忙等active_tasks_而饿死INTRA线程.
-//   因此所有子任务在inter-op内按序执行,inter-op间仍可通过DAG调度并行.
-//
-// 设计规范[S5]死锁规避:
-//   - 所有工作均在inter-op内完成,无需inter/intra角色交互
-//   - inter-op绝不阻塞等待
+// 安全依据：
+//   - 所有 subtask 写不相交的 channels/slice 区间（conv_layer 已保证）
+//   - pending_subtasks 的 fetch_sub 为原子操作，无竞争
+//   - 无线程角色隔离，所有线程平等消费任务
 // ============================================================================
 
 void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
@@ -139,58 +137,56 @@ void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
 
     auto& node = state->nodes[static_cast<size_t>(node_index)];
 
-    // 使用CAS原子操作确保单次提交:
-    // pending_subtasks == 0 (初始态) → 设为 num_subtasks, 当前线程获得提交权
-    // pending_subtasks != 0           → 已有线程提交, 当前线程跳过
+    // CAS: 0 → -1，确保单次提交
     int expected = 0;
     if (!node->pending_subtasks.compare_exchange_strong(
-            expected, node->num_subtasks, std::memory_order_acq_rel)) {
-        return; // 已被其他线程提交,跳过重复
+            expected, -1, std::memory_order_acq_rel)) {
+        return; // 已被提交，跳过
     }
 
     if (node->num_subtasks > 0) {
-        // 所有子任务在inter-op内按序执行:
-        // 不提交intra-op任务以避免线程角色不匹配(INTER线程不读取自己的intra_deque)
-        // 导致的竞态: INTER线程提交intra-op后忙等active_tasks_, INTRA线程被饿死
-        ai_scheduler::get_instance().submit_inter(
-            [state, node_index]() {
-                auto& n = state->nodes[static_cast<size_t>(node_index)];
+        auto& pool = thread::get_pool();
+        // inter-op：prepare_fn + 分发 subtask
+        pool.submit([state, node_index]() {
+            auto& n = state->nodes[static_cast<size_t>(node_index)];
 
-                if (n->prepare_fn) {
-                    n->prepare_fn(node_index);
-                }
+            // prepare（im2col 等同步操作）
+            if (n->prepare_fn) {
+                n->prepare_fn(node_index);
+            }
 
-                for (int s = 0; s < n->num_subtasks; ++s) {
+            // 分发 subtask 到线程池（本线程立即返回）
+            int total = n->num_subtasks;
+            // 局部原子计数器，初始化在 subtask 提交之前，无竞态
+            auto counter = std::make_shared<std::atomic<int>>(total);
+            for (int s = 0; s < total; ++s) {
+                thread::get_pool().submit([state, node_index, s, total, counter]() {
+                    auto& n = state->nodes[static_cast<size_t>(node_index)];
                     if (n->subtask_fn) {
-                        n->subtask_fn(s, n->num_subtasks);
+                        n->subtask_fn(s, total);
                     }
-                }
-
-                on_node_complete(state, node_index);
-            });
+                    // 最后一个 finished 触发 completion
+                    if (counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        on_node_complete(state, node_index);
+                    }
+                });
+            }
+        });
     } else {
-        // 零子任务: prepare_fn后直接完成
-        ai_scheduler::get_instance().submit_inter(
-            [state, node_index]() {
-                auto& n = state->nodes[static_cast<size_t>(node_index)];
-
-                if (n->prepare_fn) {
-                    n->prepare_fn(node_index);
-                }
-
-                on_node_complete(state, node_index);
-            });
+        // 零子任务：prepare_fn 后直接完成
+        auto& pool = thread::get_pool();
+        pool.submit([state, node_index]() {
+            auto& n = state->nodes[static_cast<size_t>(node_index)];
+            if (n->prepare_fn) {
+                n->prepare_fn(node_index);
+            }
+            on_node_complete(state, node_index);
+        });
     }
 }
 
 // ============================================================================
 // 节点完成回调(Continuation)
-//
-// 设计规范[S6]数据流:
-//   1. 遍历当前节点的所有dependents
-//   2. 对每个dependent递减prereq_count
-//   3. 若递减后为0,该dependent的所有前置已满足,提交它
-//   4. 递增completed_count;若全部完成则唤醒wait()
 // ============================================================================
 
 void dag_scheduler::on_node_complete(std::shared_ptr<shared_state> state,
@@ -205,16 +201,14 @@ void dag_scheduler::on_node_complete(std::shared_ptr<shared_state> state,
     for (int dep_idx : node->dependents) {
         auto& dep = state->nodes[static_cast<size_t>(dep_idx)];
         int prev = dep->prereq_count.fetch_sub(1, std::memory_order_acq_rel);
-        // 若prev==1,递减后为0,表示所有前置依赖已满足
         if (prev == 1) {
             submit_node(state, dep_idx);
         }
     }
 
-    // 追踪整体完成进度
+    // 更新整体完成进度
     int completed = state->completed_count.fetch_add(1, std::memory_order_release) + 1;
     if (completed == state->total_nodes) {
-        // 所有节点完成,唤醒wait()
         std::lock_guard<std::mutex> lock(state->cv_mutex);
         state->cv.notify_all();
     }

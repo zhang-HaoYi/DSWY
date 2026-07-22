@@ -1,9 +1,7 @@
 // dag_scheduler.h - DAG执行引擎
-// 基于ai_scheduler实现非阻塞Continuation模式的算子间并行
-// 对应设计规范:
-//   [S4] 核心调度流程 (inter-op任务绝不阻塞等待intra-op子任务)
-//   [S5] 死锁规避 (线程角色隔离,不可重入/自旋)
-//   [S6] 数据流 (完成回调→递减依赖计数→提交就绪节点)
+// 非阻塞Continuation模式：inter-op 提交 subtask 到 thread::pool 后立即返回，
+// 最后一个 subtask 自动触发 on_node_complete
+// 不再依赖 ai_scheduler 的角色隔离，直接使用 thread::pool
 
 #pragma once
 
@@ -21,24 +19,25 @@ namespace core {
 /**
  * dag_scheduler - DAG执行引擎
  *
- * 基于ai_scheduler的Inter-op/Intra-op任务调度体系,
- * 实现非阻塞Continuation模式的算子间并行。
+ * 非阻塞Continuation模式：
+ *   inter-op 只执行 prepare_fn（im2col 等同步快路径），
+ *   将 subtask 分发到 thread::pool 后立即返回（无线程角色隔离）。
+ *   最后一个 subtask 自动触发 on_node_complete，驱动 DAG 拓扑推进。
  *
  * 用法示例:
  *   dag_scheduler sched;
- *   sched.init(layer_count, dependencies); // dependencies[i] = i的前置层索引列表
+ *   sched.init(layer_count, dependencies);
  *   for (int i = 0; i < layer_count; ++i)
  *       sched.set_node_fn(i, prepare_fn, slice_fn, num_slices);
  *   sched.execute();
  *   sched.wait();
  *
  * 执行流程:
- *   1. execute() 找出prereq_count==0的根节点,提交为inter-op任务
- *   2. inter-op任务执行prepare_fn(同步快路径),然后提交intra-op切片
- *   3. inter-op任务返回,不阻塞等待intra-op
- *   4. 最后一个intra-op切片完成时,触发on_node_complete回调
- *   5. on_node_complete递减依赖节点的prereq_count;若为0则提交该节点
- *   6. 所有节点完成时,wait()被唤醒
+ *   1. execute() 找出根节点,提交到 thread::pool
+ *   2. inter-op 执行 prepare_fn,分发 subtask 到线程池,立即返回
+ *   3. 最后一个 subtask 完成时触发 on_node_complete
+ *   4. on_node_complete 递减依赖计数,就绪节点被提交
+ *   5. 全部节点完成时 wait() 被唤醒
  */
 class dag_scheduler {
 public:
@@ -102,7 +101,7 @@ private:
         std::function<void(int)> prepare_fn;     // 准备函数(inter-op中同步执行)
         std::function<void(int,int)> subtask_fn; // 子任务函数(intra-op中执行)
         int num_subtasks = 0;                    // 子任务总数
-        std::atomic<int> pending_subtasks{0};    // 剩余未完成的子任务数
+        std::atomic<int> pending_subtasks{0};    // CAS提交守卫（0=未提交, -1=已提交）
 
         node_state() = default;
         // 禁止拷贝/移动(因atomic成员)
