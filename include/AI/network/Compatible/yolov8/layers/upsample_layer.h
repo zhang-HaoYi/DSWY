@@ -97,6 +97,10 @@ public:
         return {channels_, input_height_, input_width_};
     }
     
+    // 公开成员，供 DAG 前向传播保存输入输出
+    std::vector<float> input;
+    std::vector<float> output;
+
 private:
     int scale_factor_;
     upsample_mode mode_;

@@ -1,7 +1,7 @@
 # AI/network 模块开发手册
 
-**版本**: 1.0.0  
-**最后更新**: 2026-06-18  
+**版本**: 1.1.0  
+**最后更新**: 2026-07-22  
 **对应代码**: `include/AI/network/` + `src/AI/`
 
 ---
@@ -159,6 +159,8 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.4.0 | 2026-07-22 | bitmap_manager 负载感知接入：dag_scheduler 集成 bitmap、decide_subtask_count 全线启用 |
+| 1.3.0 | 2026-07-22 | AI调度器纯策略化 + DAG非阻塞Continuation：从独立线程调度器变为纯策略层，bitmap_manager 纯负载监控 |
 | 1.2.0 | 2026-07-21 | YOLOv8 线程架构重构：单调度器 + 算子内并行；forward_batch；Mini-batch SGD |
 | 1.1.0 | 2026-07-19 | NDJSON 训练集兼容：ndjson_converter、dataset_paths、图像下载 |
 | 1.0.0 | 2026-06-18 | 初始架构文档完成 |
@@ -206,6 +208,49 @@ std::vector<std::vector<float>> forward_batch(
 - `concat`/`detect` 的 `set_input_shapes` 已在 `compute_layer_shapes` 阶段一次性设好，避免并行 forward 时竞争
 
 **设计文档**：[docs/compose/plans/2026-07-21-thread-architecture-refactor.md](../../../compose/plans/2026-07-21-thread-architecture-refactor.md)
+
+### AI调度器纯策略化 + DAG非阻塞Continuation（v1.3.0）
+
+**核心目标**：将 AI 调度器从"拥有独立线程的调度器"重构为"纯策略层"，消除角色隔离，所有任务通过物理线程池执行。
+
+**架构变更**：
+
+- **ai_scheduler 纯策略化**：移除 `scheduler_threads_`、`inter_deque_`、`intra_deques_` 等线程相关成员，所有任务通过 `thread::pool.submit()` 委托给物理线程池
+- **bitmap_manager 纯负载监控**：从"角色控制"变为"纯负载监控"，移除 `get_role()`、`thread_roles_` 等角色控制接口，新增 `decide_subtask_count()` 负载感知切片决策
+- **dag_scheduler 非阻塞Continuation**：使用 CAS 门控（0→-1）+ `shared_ptr<atomic<int>>` 局部计数器实现非阻塞提交，submitor 立即返回，最后一个 subtask 触发 `on_node_complete`
+
+**线程交互模型**：
+- **纯策略层**：ai_scheduler 不创建线程，只做策略决策（inter-op/intra-op 标签分配、负载感知）
+- **dag_scheduler**：负责 DAG 拓扑执行，intra-op 切片任务通过 pool.submit() 分发
+- **物理线程池**：`thread::pool` 统一执行所有任务，核心线程 + 临时线程自动调度
+
+### bitmap_manager 负载感知接入（v1.4.0）
+
+**核心目标**：解决 dag_scheduler 跳过 ai_scheduler 导致 bitmap 无感知的问题，使线程并发控制覆盖所有 intra-op 任务分发路径。
+
+**关键实现**：
+
+```cpp
+// dag_scheduler 集成 bitmap_manager
+class shared_state {
+    bitmap_manager* bitmap_ = nullptr;  // 新增 bitmap 指针
+};
+
+// subtask 生命周期通知 bitmap
+state->bitmap_->on_task_submitted(task_tag::INTRA_OP);  // 提交前
+// ... subtask 执行 ...
+state->bitmap_->on_task_completed(task_tag::INTRA_OP);   // 完成后
+```
+
+**decide_subtask_count 全线调用**（6处接入）：
+- **forward**：`register_dag_forward_conv` 切片数改由 bitmap 决策（替代硬编码 `(ch+31)/32`）
+- **backward**：simple/batch train 的 conv->backward() 线程数改由 bitmap 决策
+- **权重更新**：simple/batch train 的 CONV 层切片数改由 bitmap 决策
+
+**并发控制原理**：
+- `pending_intra_tasks_` 原子计数器追踪池中堆积的 intra-op 任务数
+- 当堆积超过阈值时，`decide_subtask_count()` 自动削减切片数，避免线程池过载到 max_threads
+- 线程池层面也有临时线程扩展（max_threads = core_threads × 2），bitmap 提供软件层面的提前控制
 
 ### NDJSON 训练集兼容（v1.1.0）
 

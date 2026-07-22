@@ -351,6 +351,10 @@ public:
     int get_output_width() const { return input_width_; }
     int get_kernel_size() const { return kernel_size_; }
     AI::network::gpu::compute_backend get_backend() const { return backend_; }
+    
+    // 公开成员，供 DAG 前向传播保存输入输出
+    std::vector<float> input;
+    std::vector<float> output;
 
 private:
     std::unique_ptr<AI::network::layers::conv2d_layer> cv1_;

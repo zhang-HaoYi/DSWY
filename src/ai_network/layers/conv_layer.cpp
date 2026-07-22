@@ -438,14 +438,6 @@ void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_
 
 void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size,
                             int num_threads) {
-    // 调试：打印关键大小
-    print(MES::_log, "[CONV backward] in_c={} in_h={} in_w={} out_c={} out_h={} out_w={}",
-          in_channels, input_height, input_width, out_channels, output_height, output_width);
-    print(MES::_log, "[CONV backward] dout.size={} input.size={} output.size={}",
-          dout.size(), input.size(), output.size());
-    print(MES::_log, "[CONV backward] bw_dout_activated_.size={} col_rows={} col_cols={}",
-          bw_dout_activated_.size(), in_channels * kernel_size * kernel_size, output_height * output_width);
-
     assert(static_cast<int>(weights.size()) == out_channels * in_channels * kernel_size * kernel_size &&
            "conv2d backward: weights.size() 不匹配");
     assert(static_cast<int>(dw.size()) == static_cast<int>(weights.size()) &&
@@ -466,19 +458,16 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
     int output_size_per_batch = out_channels * col_cols;
 
     for (int b = 0; b < batch_size; ++b) {
-        print(MES::_log, "[CONV backward] 处理 batch {} 开始", b);
         const float* dout_ptr = &dout[b * output_size_per_batch];
         const float* input_ptr = &input[b * in_channels * input_height * input_width];
         float* din_ptr = din ? &(*din)[b * in_channels * input_height * input_width] : nullptr;
 
         // 1. 应用激活函数导数到dout
-        print(MES::_log, "[CONV backward] batch {} 步骤1: 应用激活函数导数", b);
         for (int i = 0; i < output_size_per_batch; ++i) {
             bw_dout_activated_[i] = dout_ptr[i] * core::activate_der(output[b * output_size_per_batch + i], act_type);
         }
 
         // 2. 偏置梯度: db[oc] += sum_s dout_activated[oc, s]
-        print(MES::_log, "[CONV backward] batch {} 步骤2: 计算偏置梯度", b);
         for (int oc = 0; oc < out_channels; ++oc) {
             float sum = 0.0f;
             const float* row = &bw_dout_activated_[oc * col_cols];
@@ -487,15 +476,12 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
         }
 
         // 3. im2col转换输入
-        print(MES::_log, "[CONV backward] batch {} 步骤3: im2col转换", b);
         core::im2col(input_ptr, in_channels, input_height, input_width,
                      kernel_size, kernel_size, stride, stride, padding, padding,
                      col_buffer.data());
-        print(MES::_log, "[CONV backward] batch {} 步骤3完成", b);
 
         // 通道数太少时退化为串行
         int bw_threads = (out_channels >= num_threads * 4) ? num_threads : 1;
-        print(MES::_log, "[CONV backward] batch {} 步骤4: 权重梯度计算 bw_threads={}", b, bw_threads);
 
         if (bw_threads <= 1) {
             // ===== 串行路径 =====
@@ -506,13 +492,11 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                 }
             }
             std::fill(bw_wt_.begin(), bw_wt_.end(), 0.0f);
-            print(MES::_log, "[CONV backward] batch {} 步骤4a: GEMM计算权重梯度", b);
             core::gemm(col_rows, out_channels, col_cols,
                        col_buffer.data(), col_cols,
                        bw_dout_t_.data(), out_channels,
                        bw_wt_.data(), out_channels,
                        1.0f, 0.0f, "反向传播");
-            print(MES::_log, "[CONV backward] batch {} 步骤4a完成", b);
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int k = 0; k < col_rows; ++k) {
                     dw[oc * col_rows + k] += bw_wt_[k * out_channels + oc];
@@ -520,28 +504,22 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
             }
 
             // 5. 输入梯度: din = col2im(weights^T × dout_activated)
-            print(MES::_log, "[CONV backward] batch {} 步骤5: 输入梯度计算", b);
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int k = 0; k < col_rows; ++k) {
                     bw_wt_[k * out_channels + oc] = weights[oc * col_rows + k];
                 }
             }
             std::fill(bw_grad_col_.begin(), bw_grad_col_.end(), 0.0f);
-            print(MES::_log, "[CONV backward] batch {} 步骤5a: GEMM计算输入梯度", b);
             core::gemm(col_rows, col_cols, out_channels,
                        bw_wt_.data(), out_channels,
                        bw_dout_activated_.data(), col_cols,
                        bw_grad_col_.data(), col_cols,
                        1.0f, 0.0f, "反向传播");
-            print(MES::_log, "[CONV backward] batch {} 步骤5a完成", b);
             if (din_ptr) {
-                print(MES::_log, "[CONV backward] batch {} 步骤5b: col2im", b);
                 core::col2im(bw_grad_col_.data(), in_channels, input_height, input_width,
                             kernel_size, kernel_size, stride, stride, padding, padding,
                             din_ptr);
-                print(MES::_log, "[CONV backward] batch {} 步骤5b完成", b);
             }
-            print(MES::_log, "[CONV backward] batch {} 串行路径完成", b);
         } else {
             // ===== 权重梯度 GEMM 通道级并行 =====
             // 每线程处理 [ch_start, ch_end) 个输出通道的权重梯度

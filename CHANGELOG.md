@@ -1,9 +1,33 @@
-﻿# My_lib 变更日志
+# My_lib 变更日志
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.11.0
+**最新版本**: 1.12.0
 **更新日期**: 2026-07-22
+
+---
+
+## [2026-07-22] (3) - **bitmap_manager 负载感知接入：decide_subtask_count 全线启用**
+
+### 🚀 功能接入
+- **dag_scheduler 集成 bitmap_manager**：新增 `set_bitmap()` 方法，subtask 提交/完成时通知 bitmap
+  - 所有 DAG 分发的 intra-op 任务被 `pending_intra_tasks_` 计数追踪
+  - 解决了 dag_scheduler 跳过 ai_scheduler 导致 bitmap 无感知的问题
+- **decide_subtask_count() 全线调用**：从"死代码"变为核心切片决策函数
+  - **forward**：`register_dag_forward_conv` 的切片数改由 bitmap 决策（替代硬编码 `(ch+31)/32`）
+  - **backward**：两个 train() 路径的 conv->backward() 线程数改由 bitmap 决策
+  - **权重更新**：simple/batch train 的 CONV 层切片数改由 bitmap 决策
+- **线程并发控制**：当 intra-op 任务堆积时，`decide_subtask_count()` 自动削减切片数，避免线程池过载到 max_threads
+
+### 🔧 技术细节
+- **dag_scheduler**：修改 `shared_state` 增加 `bitmap_manager*` 成员，submit_node 中 subtask 生命周期通知 bitmap
+- **yolov8_network.h**：6 处调用点改为 `scheduler.bitmap().decide_subtask_count(out_channels)`
+- **线程安全**：bitmap_manager 的 pending 计数器使用 `std::atomic<size_t>`，多线程正确
+
+### 📁 文件变更
+- 修改：`include/AI/network/core/dag_scheduler.h`（新增 `set_bitmap()` 和 `bitmap_` 成员）
+- 修改：`src/ai_network/core/dag_scheduler.cpp`（subtask 生命周期通知 bitmap）
+- 修改：`include/AI/network/Compatible/yolov8/yolov8_network.h`（6 处调用 `decide_subtask_count()`）
 
 ---
 

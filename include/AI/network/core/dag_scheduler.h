@@ -16,6 +16,8 @@ namespace AI {
 namespace network {
 namespace core {
 
+class bitmap_manager; // 前向声明
+
 /**
  * dag_scheduler - DAG执行引擎
  *
@@ -92,6 +94,12 @@ public:
      */
     bool is_initialized() const { return state_ != nullptr; }
 
+    /**
+     * 关联位图管理器（用于任务计数追踪）
+     * 必须在 init() 之后、execute() 之前调用
+     */
+    void set_bitmap(bitmap_manager* bm) { bitmap_ = bm; }
+
 private:
     // 每个节点的状态
     // 注意: std::atomic不可拷贝/移动,因此通过unique_ptr间接存储
@@ -116,6 +124,7 @@ private:
         std::vector<std::unique_ptr<node_state>> nodes;
         std::atomic<int> completed_count{0};
         int total_nodes = 0;
+        bitmap_manager* bitmap_ = nullptr; // 位图管理器（可选，任务计数追踪）
 
         // wait()同步
         std::mutex cv_mutex;
@@ -123,6 +132,7 @@ private:
     };
 
     std::shared_ptr<shared_state> state_;
+    bitmap_manager* bitmap_ = nullptr; // 保存引用，在 init 时注入到 state_
 
     // 提交节点为inter-op任务(静态方法,通过shared_state操作)
     static void submit_node(std::shared_ptr<shared_state> state, int node_index);

@@ -3,6 +3,7 @@
 // 最后一个 subtask 自动触发 on_node_complete
 
 #include "AI/network/core/dag_scheduler.h"
+#include "AI/network/core/bitmap_manager.h"
 #include "thread/pool.hpp"
 
 #include <cassert>
@@ -29,6 +30,7 @@ void dag_scheduler::init(int num_nodes,
     auto state = std::make_shared<shared_state>();
     state->nodes.resize(static_cast<size_t>(num_nodes));
     state->total_nodes = num_nodes;
+    state->bitmap_ = bitmap_; // 注入位图管理器
 
     for (int i = 0; i < num_nodes; ++i) {
         auto& np = state->nodes[static_cast<size_t>(i)];
@@ -160,6 +162,10 @@ void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
             // 局部原子计数器，初始化在 subtask 提交之前，无竞态
             auto counter = std::make_shared<std::atomic<int>>(total);
             for (int s = 0; s < total; ++s) {
+                // 通知位图管理器：intra-op 任务已提交
+                if (state->bitmap_) {
+                    state->bitmap_->on_task_submitted(task_tag::INTRA_OP);
+                }
                 thread::get_pool().submit([state, node_index, s, total, counter]() {
                     auto& n = state->nodes[static_cast<size_t>(node_index)];
                     if (n->subtask_fn) {
@@ -168,6 +174,10 @@ void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
                     // 最后一个 finished 触发 completion
                     if (counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
                         on_node_complete(state, node_index);
+                    }
+                    // 通知位图管理器：intra-op 任务已完成
+                    if (state->bitmap_) {
+                        state->bitmap_->on_task_completed(task_tag::INTRA_OP);
                     }
                 });
             }

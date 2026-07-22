@@ -15,7 +15,7 @@
 - **强化学习**：Q-Learning 算法
 - **兼容层**：YOLOv8、GGUF 模型格式
 - **统一 API**：PyTorch/Keras 风格的链式接口
-- **AI 调度器**：Inter-op/Intra-op 分离架构，Work-Stealing 动态负载均衡
+- **AI 调度器**：纯策略层，封装物理线程池，Inter-op/Intra-op 并行策略管理
 
 ## 目录结构
 
@@ -94,7 +94,7 @@ network/
 
 ### AI调度器 (core/scheduler.h)
 
-Inter-op/Intra-op 分离调度器，包装物理线程池，管理神经网络训练和推理的并行任务：
+AI调度器作为 `thread::pool` 的纯策略层封装，管理 Inter-op/Intra-op 并行策略：
 
 ```cpp
 #include "AI/network/core/scheduler.h"
@@ -102,7 +102,7 @@ Inter-op/Intra-op 分离调度器，包装物理线程池，管理神经网络�
 // 获取调度器单例
 auto& scheduler = AI::network::core::ai_scheduler::get_instance();
 
-// 初始化（自动从物理线程池获取核心线程数）
+// 初始化（自动注册到物理线程池）
 scheduler.init();
 
 // 提交 Inter-op 任务（网络层级别的调度节点）
@@ -120,15 +120,14 @@ scheduler.wait_all();
 ```
 
 **核心组件：**
-- `ai_task`：任务结构体，支持标签化（Inter-op/Intra-op）和唯一ID
-- `stealing_deque`：Work-Stealing 双端队列，无锁并发访问
-- `bitmap_manager`：位图管理器，事件驱动的线程角色动态调整
+- `ai_task_token<T>`：任务令牌，包装 `thread::task_token<T>`，接口保持兼容
+- `bitmap_manager`：位图管理器，纯负载监控（追踪 pending_intra_tasks，提供 `decide_subtask_count()` 负载感知切片决策）
 
 **设计原则：**
-- 主体静态分配：80% 线程用于 Intra-op，20% 用于 Inter-op
-- 事件驱动调整：根据任务负载动态调整线程角色
-- Work-Stealing：所有者线程 LIFO（缓存友好），窃取者 FIFO（减少竞争）
-- 避免嵌套死锁：Inter-op 线程绝不阻塞等待 Intra-op 子任务
+- **纯策略层**：不创建任何线程，所有任务委托给 `thread::pool.submit()`
+- **负载感知**：bitmap_manager 根据 pending_intra 堆积程度动态调整切片数
+- **非阻塞**：dag_scheduler 使用 CAS 门控 + 局部计数器，提交后立即返回
+- **无角色隔离**：所有任务平等提交到物理线程池，工作线程自然分流
 
 ### 激活函数 (core/activate.h)
 

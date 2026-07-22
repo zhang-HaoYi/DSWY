@@ -580,12 +580,16 @@ public:
         count += cv2_->weights.size() + cv2_->bias.size();
         return count;
     }
-
+    
     int get_in_channels() const { return in_channels_; }
     int get_out_channels() const { return out_channels_; }
     int get_output_height() const { return input_height_; }
     int get_output_width() const { return input_width_; }
     int get_n_blocks() const { return n_blocks_; }
+    
+    // 公开成员，供 DAG 前向传播保存输入输出
+    std::vector<float> input;
+    std::vector<float> output;
 
 private:
     std::unique_ptr<AI::network::layers::conv2d_layer> cv1_;

@@ -1,4 +1,4 @@
-﻿# My_lib 项目上下文
+# My_lib 项目上下文
 
 C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容层、UI 六大模块。
 
@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.11.0 (2026-07-22) |
-| 活跃开发 | **AI调度器纯策略化 + DAG非阻塞Continuation架构重构**：ai_scheduler 纯策略层、bitmap_manager 纯负载监控、dag_scheduler 非阻塞Continuation |
+| 最新版本 | 1.12.0 (2026-07-22) |
+| 活跃开发 | **bitmap_manager 负载感知全线接入**：dag_scheduler 集成 bitmap、decide_subtask_count 全线启用（forward/backward/权重更新），首次实现线程池并发洪水的软件层面控制 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | **YOLOv8训练Loss为简化版**：当前使用逐元素MSE，后续需实现完整CIoU+BCE+DFL多任务损失 |
 
@@ -78,11 +78,10 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 ## 进行中
 
-- **AI调度器纯策略化**：已完成核心架构改造，所有7项测试通过
-  - ai_scheduler 从独立线程调度器变为纯策略层
-  - bitmap_manager 从角色控制变为纯负载监控
-  - dag_scheduler 非阻塞Continuation模式
-  - 后续需适配 Conv 算子内并行和完整 DAG 拓扑排序
+- **bitmap_manager 负载感知全线接入**：已完成，dag_scheduler 集成 bitmap、decide_subtask_count 全线启用（forward/backward/权重更新）
+  - 解决了 dag_scheduler 跳过 ai_scheduler 导致 bitmap 无感知的问题
+  - 从"死代码"变为核心切片决策函数，根据 pending_intra 堆积自动削减切片数
+  - 所有 7 项测试通过，test_yolov8 编译零错误
 
 ## 待完成
 
