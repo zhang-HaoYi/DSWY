@@ -83,6 +83,10 @@ public:
         }
     }
     
+    int get_output_channels() const { return channels_; }
+    int get_output_height() const { return output_height_; }
+    int get_output_width() const { return output_width_; }
+    
     // 获取输出形状
     std::tuple<int, int, int> get_output_shape() const {
         return {channels_, output_height_, output_width_};

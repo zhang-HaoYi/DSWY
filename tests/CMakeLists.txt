@@ -517,3 +517,10 @@ mylib_add_executable(
     SOURCES test_scheduler.cpp
     DEPENDS ai_network thread
 )
+
+# DAG调度器测试
+mylib_add_executable(
+    NAME test_dag_scheduler
+    SOURCES test_dag_scheduler.cpp
+    DEPENDS ai_network thread debug_test
+)

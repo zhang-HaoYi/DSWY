@@ -12,6 +12,7 @@
 #include "../../api/training_types.h"
 #include "../../layers/conv_layer.h"
 #include "../../core/scheduler.h"
+#include "../../core/dag_scheduler.h"
 #include "layers/c2f_layer.h"
 #include "layers/sppf_layer.h"
 #include "layers/detect_head.h"
@@ -69,6 +70,10 @@ public:
     // 构造函数
     yolov8_network() = default;
     ~yolov8_network() override = default;
+    yolov8_network(yolov8_network&&) = default;
+    yolov8_network(const yolov8_network&) = delete;
+    yolov8_network& operator=(yolov8_network&&) = default;
+    yolov8_network& operator=(const yolov8_network&) = delete;
     
     // 从 model_config 构建网络
     static mylib::result<yolov8_network, AI::network::network_error> build_from_config(
@@ -192,7 +197,10 @@ private:
     
     // 当前设备的计算后端
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
-    
+
+    // DAG 执行引擎（算子间并行）
+    AI::network::core::dag_scheduler dag_scheduler_;
+
     // 内部方法
     mylib::result<void, AI::network::network_error> build_backbone();
     mylib::result<void, AI::network::network_error> build_head();
@@ -206,6 +214,42 @@ private:
     const std::vector<float>& get_layer_output(
         const std::vector<std::vector<float>>& layer_outputs, int from_idx, int current_layer_idx) const;
     std::tuple<int, int, int> get_layer_shape(int from_idx, int current_layer_idx) const;
+
+    // ----- DAG 辅助方法 -----
+
+    // 从 from 索引构建 DAG 依赖关系
+    void build_dag_dependencies(std::vector<std::vector<int>>& deps) const;
+
+    // 获取层输入（从 layer_outputs 中根据 from 索引收集）
+    std::vector<float> collect_layer_input(
+        const network_layer& layer, int li,
+        const std::vector<std::vector<float>>& layer_outputs) const;
+
+    // 注册 DAG 前向节点（conv prepare + slice）
+    void register_dag_forward_conv(int li,
+        const std::shared_ptr<AI::network::layers::conv2d_layer>& conv,
+        std::vector<std::vector<float>>& layer_outputs,
+        int batch_size);
+    void register_dag_forward_c2f(int li,
+        const std::shared_ptr<layers::c2f_layer>& c2f,
+        std::vector<std::vector<float>>& layer_outputs,
+        int batch_size);
+    void register_dag_forward_sppf(int li,
+        const std::shared_ptr<layers::sppf_layer>& sppf,
+        std::vector<std::vector<float>>& layer_outputs,
+        int batch_size);
+    void register_dag_forward_upsample(int li,
+        const std::shared_ptr<layers::upsample_layer>& upsample,
+        std::vector<std::vector<float>>& layer_outputs,
+        int batch_size);
+    void register_dag_forward_concat(int li,
+        const std::shared_ptr<layers::concat_layer>& concat,
+        std::vector<std::vector<float>>& layer_outputs,
+        int batch_size);
+    void register_dag_forward_detect(int li,
+        const std::shared_ptr<layers::detect_head>& detect,
+        std::vector<std::vector<float>>& layer_outputs,
+        int batch_size);
 };
 
 // ========== yolov8_network 实现 ==========
@@ -537,6 +581,231 @@ inline void yolov8_network::compute_layer_shapes() {
     }
 }
 
+// ============================================================================
+// DAG 辅助函数
+// ============================================================================
+
+// 从 from 索引构建 DAG 依赖关系
+// deps[li] = 层 li 依赖的前置层索引列表
+inline void yolov8_network::build_dag_dependencies(std::vector<std::vector<int>>& deps) const {
+    deps.resize(layers_.size());
+    for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
+        auto& layer = layers_[static_cast<size_t>(li)];
+        if (layer.from.empty()) {
+            // 无显式依赖：隐式依赖前一层（根节点除外）
+            if (li > 0) {
+                deps[static_cast<size_t>(li)].push_back(li - 1);
+            }
+        } else {
+            for (int from_idx : layer.from) {
+                int resolved = resolve_from_index(from_idx, li);
+                // resolved 是 layer_outputs 索引, resolved-1 是 layer 索引
+                // resolved==0 表示网络输入, 非层依赖, 跳过
+                if (resolved > 0) {
+                    deps[static_cast<size_t>(li)].push_back(resolved - 1);
+                }
+            }
+        }
+    }
+}
+
+// 从 layer_outputs 中根据 from 索引收集层输入
+// 对单输入层（CONV/C2F/SPPF/UPSAMPLE）：返回 from[0] 对应的输出
+// 对多输入层（CONCAT/DETECT）：拼接多个来源的输出
+inline std::vector<float> yolov8_network::collect_layer_input(
+    const network_layer& layer, int li,
+    const std::vector<std::vector<float>>& layer_outputs) const {
+    
+    if (layer.from.empty()) {
+        // 依赖前一层（或根节点依赖输入 layer_outputs[0]）
+        return layer_outputs[static_cast<size_t>(li) > 0 ? static_cast<size_t>(li) : 0];
+    }
+    
+    // 单输入层
+    if (layer.from.size() == 1) {
+        int resolved = resolve_from_index(layer.from[0], li);
+        return layer_outputs[static_cast<size_t>(resolved)];
+    }
+    
+    // 多输入层（CONCAT/DETECT）：拼接
+    std::vector<float> combined;
+    for (int from_idx : layer.from) {
+        int resolved = resolve_from_index(from_idx, li);
+        auto& src = layer_outputs[static_cast<size_t>(resolved)];
+        combined.insert(combined.end(), src.begin(), src.end());
+    }
+    return combined;
+}
+
+// ----- DAG 前向节点注册 -----
+
+inline void yolov8_network::register_dag_forward_conv(int li,
+    const std::shared_ptr<AI::network::layers::conv2d_layer>& conv,
+    std::vector<std::vector<float>>& layer_outputs,
+    int batch_size) {
+    
+    // 确保输出缓冲区已预分配
+    int spatial = (conv->kernel_size == 1 && conv->stride == 1 && conv->padding == 0)
+        ? conv->input_height * conv->input_width
+        : conv->output_height * conv->output_width;
+    layer_outputs[static_cast<size_t>(li) + 1].resize(
+        static_cast<size_t>(batch_size) * conv->out_channels * spatial);
+    
+    int num_subtasks = std::max(1, (conv->out_channels + 31) / 32);
+    
+    dag_scheduler_.set_node_fn(li,
+        // prepare_fn (在 inter-op 任务中同步执行)
+        [this, conv, li, &layer_outputs, batch_size](int) {
+            auto& layer_def = this->layers_[static_cast<size_t>(li)];
+            std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
+            // 保存输入到成员变量，供反向传播使用
+            conv->input = input;
+            conv->forward_prepare_batch(input, batch_size,
+                                        layer_outputs[static_cast<size_t>(li) + 1],
+                                        const_cast<std::vector<float>&>(conv->col_buffer));
+            // 保存输出到成员变量，供反向传播使用
+            conv->output = layer_outputs[static_cast<size_t>(li) + 1];
+        },
+        // subtask_fn (在 inter-op 子任务中执行)
+        [this, conv, li, &layer_outputs, batch_size](int slice_id, int total) {
+            auto& layer_def = this->layers_[static_cast<size_t>(li)];
+            std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
+            conv->forward_slice(slice_id, total, input, batch_size,
+                                layer_outputs[static_cast<size_t>(li) + 1],
+                                const_cast<std::vector<float>&>(conv->col_buffer));
+        },
+        num_subtasks
+    );
+}
+
+inline void yolov8_network::register_dag_forward_c2f(int li,
+    const std::shared_ptr<layers::c2f_layer>& c2f,
+    std::vector<std::vector<float>>& layer_outputs,
+    int batch_size) {
+    
+    // C2F 层整体作为单个 inter-op 节点
+    layer_outputs[static_cast<size_t>(li) + 1].resize(
+        static_cast<size_t>(batch_size) * c2f->get_out_channels() * c2f->get_output_height() * c2f->get_output_width());
+    
+    dag_scheduler_.set_node_fn(li,
+        [this, c2f, li, &layer_outputs, batch_size](int) {
+            auto& layer_def = this->layers_[static_cast<size_t>(li)];
+            std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
+            c2f->forward(input, layer_outputs[static_cast<size_t>(li) + 1], batch_size, 1);
+        },
+        nullptr,  // 无 subtask
+        0        // 无切片
+    );
+}
+
+inline void yolov8_network::register_dag_forward_sppf(int li,
+    const std::shared_ptr<layers::sppf_layer>& sppf,
+    std::vector<std::vector<float>>& layer_outputs,
+    int batch_size) {
+    
+    layer_outputs[static_cast<size_t>(li) + 1].resize(
+        static_cast<size_t>(batch_size) * sppf->get_out_channels() * sppf->get_output_height() * sppf->get_output_width());
+    
+    dag_scheduler_.set_node_fn(li,
+        [this, sppf, li, &layer_outputs, batch_size](int) {
+            auto& layer_def = this->layers_[static_cast<size_t>(li)];
+            std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
+            sppf->forward(input, layer_outputs[static_cast<size_t>(li) + 1], batch_size, 1);
+        },
+        nullptr,
+        0
+    );
+}
+
+inline void yolov8_network::register_dag_forward_upsample(int li,
+    const std::shared_ptr<layers::upsample_layer>& upsample,
+    std::vector<std::vector<float>>& layer_outputs,
+    int batch_size) {
+    
+    int spatial = upsample->get_output_height() * upsample->get_output_width();
+    layer_outputs[static_cast<size_t>(li) + 1].resize(
+        static_cast<size_t>(batch_size) * upsample->get_output_channels() * spatial);
+    
+    dag_scheduler_.set_node_fn(li,
+        [this, upsample, li, &layer_outputs, batch_size](int) {
+            auto& layer_def = this->layers_[static_cast<size_t>(li)];
+            std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
+            upsample->forward(input, layer_outputs[static_cast<size_t>(li) + 1], batch_size);
+        },
+        nullptr,
+        0
+    );
+}
+
+inline void yolov8_network::register_dag_forward_concat(int li,
+    const std::shared_ptr<layers::concat_layer>& concat,
+    std::vector<std::vector<float>>& layer_outputs,
+    int batch_size) {
+    
+    // 多输入：从 from 索引收集所有输入
+    auto& layer_def = this->layers_[static_cast<size_t>(li)];
+    std::vector<std::vector<float>> multi_inputs;
+    for (int from_idx : layer_def.from) {
+        int resolved = resolve_from_index(from_idx, li);
+        multi_inputs.push_back(layer_outputs[static_cast<size_t>(resolved)]);
+    }
+    
+    layer_outputs[static_cast<size_t>(li) + 1].resize(
+        static_cast<size_t>(batch_size) * concat->get_output_channels() * concat->get_output_height() * concat->get_output_width());
+    
+    dag_scheduler_.set_node_fn(li,
+        [this, concat, li, &layer_outputs, batch_size](int) {
+            auto& layer_def = this->layers_[static_cast<size_t>(li)];
+            std::vector<std::vector<float>> inputs;
+            for (int from_idx : layer_def.from) {
+                int resolved = this->resolve_from_index(from_idx, li);
+                inputs.push_back(layer_outputs[static_cast<size_t>(resolved)]);
+            }
+            concat->forward(inputs, layer_outputs[static_cast<size_t>(li) + 1], batch_size);
+        },
+        nullptr,
+        0
+    );
+}
+
+inline void yolov8_network::register_dag_forward_detect(int li,
+    const std::shared_ptr<layers::detect_head>& detect,
+    std::vector<std::vector<float>>& layer_outputs,
+    int batch_size) {
+    
+    dag_scheduler_.set_node_fn(li,
+        [this, detect, li, &layer_outputs, batch_size](int) {
+            auto& layer_def = this->layers_[static_cast<size_t>(li)];
+            std::vector<std::vector<float>> feature_maps;
+            for (int from_idx : layer_def.from) {
+                int resolved = this->resolve_from_index(from_idx, li);
+                feature_maps.push_back(layer_outputs[static_cast<size_t>(resolved)]);
+            }
+            if (this->training_) {
+                detect->forward_training(feature_maps, layer_outputs[static_cast<size_t>(li) + 1], batch_size);
+            } else {
+                // 推理模式：detections 序列化为 flat vector
+                std::vector<layers::detection> dets;
+                detect->forward_inference(feature_maps, dets, batch_size);
+                std::vector<float> serialized;
+                for (const auto& det : dets) {
+                    serialized.push_back(det.x);
+                    serialized.push_back(det.y);
+                    serialized.push_back(det.w);
+                    serialized.push_back(det.h);
+                    serialized.push_back(det.confidence);
+                    for (float p : det.class_probs) serialized.push_back(p);
+                }
+                layer_outputs[static_cast<size_t>(li) + 1] = std::move(serialized);
+            }
+        },
+        nullptr,
+        0
+    );
+}
+
+// ============================================================================
+
 // 辅助函数：将 YAML 的 from 索引映射到 layer_outputs 索引
 // layer_outputs[0] = 网络输入, layer_outputs[i+1] = layers_[i] 的输出
 // YAML 的 from 索引：-1 表示当前层的前一层（相对），N(>=0) 表示第 N 层（绝对）
@@ -764,123 +1033,69 @@ yolov8_network::forward_batch(
     }
     layer_outputs.push_back(std::move(batch_input));
 
-    // ===== 主线程按拓扑序逐层调用算子 =====
-    // 算子内部通过 thread::pool 做通道级切片 GEMM（Intra-op 并行）
-    // 中间状态（input/output/col_buffer）写入各算子成员变量，
-    // 单调度器模式下无并发访问，无需外部缓冲区机制。
-    print(MES::_log, "正向传播 开始 batch_size={}", batch_size);
+    // ===== DAG 算子间并行调度 =====
+    // 构建依赖图，将每个层注册为 DAG 节点，dag_scheduler 管理 inter-op 并行
+    // 对 CONV 层使用非阻塞 Continuation（prepare + multi-slice）
+    // 对其他层使用阻塞模式（prepare 内完成全部计算）
+    print(MES::_log, "正向传播 DAG 开始 batch_size={}", batch_size);
+
+    // 1. 预分配 layer_outputs（按 compute_layer_shapes 阶段确定的形状）
+    //    layer_outputs[0] 已在 L1030 中移入 batch_input，resize 保留其内容
+    layer_outputs.resize(layers_.size() + 1);
+
+    // 2. 构建 DAG 依赖关系
+    std::vector<std::vector<int>> deps;
+    build_dag_dependencies(deps);
+
+    // 3. 初始化 DAG 调度器
+    dag_scheduler_.init(static_cast<int>(layers_.size()), deps);
+
+    // 4. 注册各层为 DAG 节点
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
-        auto& layer = layers_[li];
-        std::string layer_name = "layer_" + std::to_string(li);  // 简化名称
+        auto& layer = layers_[static_cast<size_t>(li)];
+        std::string layer_name = "layer_" + std::to_string(li);
 
-        print(MES::_log, "正向传播 进入 {}", layer_name);
-
-        std::vector<float> layer_output;
+        print(MES::_log, "正向传播 注册DAG节点 {}", layer_name);
 
         switch (layer.type) {
             case layer_type::CONV: {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
-
-                // 获取当前层输入（已合并 batch 维度）
-                std::vector<float> layer_input;
-                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
-                    layer_input = layer_outputs.back();
-                } else if (layer.from.size() == 1) {
-                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
-                }
-
-                // 调用算子 forward：内部按输出通道切片提交 thread::pool 任务
-                conv->forward(layer_input, batch_size, num_threads);
-                layer_output = conv->output;
+                register_dag_forward_conv(li, conv, layer_outputs, batch_size);
                 break;
             }
             case layer_type::C2F: {
                 auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
-
-                std::vector<float> layer_input;
-                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
-                    layer_input = layer_outputs.back();
-                } else if (layer.from.size() == 1) {
-                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
-                }
-
-                c2f->forward(layer_input, layer_output, batch_size, num_threads);
+                register_dag_forward_c2f(li, c2f, layer_outputs, batch_size);
                 break;
             }
             case layer_type::SPPF: {
                 auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
-
-                std::vector<float> layer_input;
-                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
-                    layer_input = layer_outputs.back();
-                } else if (layer.from.size() == 1) {
-                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
-                }
-
-                sppf->forward(layer_input, layer_output, batch_size, num_threads);
+                register_dag_forward_sppf(li, sppf, layer_outputs, batch_size);
                 break;
             }
             case layer_type::UPSAMPLE: {
                 auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
-
-                std::vector<float> layer_input;
-                if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
-                    layer_input = layer_outputs.back();
-                } else if (layer.from.size() == 1) {
-                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
-                }
-
-                upsample->forward(layer_input, layer_output, batch_size);
+                register_dag_forward_upsample(li, upsample, layer_outputs, batch_size);
                 break;
             }
             case layer_type::CONCAT: {
                 auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
-
-                std::vector<std::vector<float>> multi_inputs;
-                for (int from_idx : layer.from) {
-                    const auto& out = get_layer_output(layer_outputs, from_idx, li);
-                    if (!out.empty()) {
-                        multi_inputs.push_back(out);
-                    }
-                }
-                // shapes 已在 compute_layer_shapes 阶段设置，此处不重复设置
-                concat->forward(multi_inputs, layer_output, batch_size);
-                auto [out_c, out_h, out_w] = concat->get_output_shape();
-                layer.channels = out_c;
-                layer.height = out_h;
-                layer.width = out_w;
+                register_dag_forward_concat(li, concat, layer_outputs, batch_size);
                 break;
             }
             case layer_type::DETECT: {
                 auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
-                std::vector<std::vector<float>> feature_maps;
-                for (int from_idx : layer.from) {
-                    const auto& out = get_layer_output(layer_outputs, from_idx, li);
-                    if (!out.empty()) {
-                        feature_maps.push_back(out);
-                    }
-                }
-                if (training_) {
-                    detect->forward_training(feature_maps, layer_output, batch_size);
-                } else {
-                    std::vector<layers::detection> dets;
-                    detect->forward_inference(feature_maps, dets, batch_size);
-                    for (const auto& det : dets) {
-                        layer_output.push_back(det.x);
-                        layer_output.push_back(det.y);
-                        layer_output.push_back(det.w);
-                        layer_output.push_back(det.h);
-                        layer_output.push_back(det.confidence);
-                        for (float p : det.class_probs) layer_output.push_back(p);
-                    }
-                }
+                register_dag_forward_detect(li, detect, layer_outputs, batch_size);
                 break;
             }
         }
-
-        layer_outputs.push_back(std::move(layer_output));
-        print(MES::_log, "正向传播 完成 {} output_size={}", layer_name, layer_outputs.back().size());
     }
+
+    // 5. DAG 并行执行（非阻塞 Continuation）
+    print(MES::_log, "正向传播 DAG 执行中...");
+    dag_scheduler_.execute();
+    dag_scheduler_.wait();
+    print(MES::_log, "正向传播 DAG 完成");
 
     // ===== 按 batch 维度拆分最终输出 =====
     // 最终层输出 shape = [N, C_out, H_out, W_out]（连续内存）
@@ -1106,19 +1321,42 @@ inline train_result yolov8_network::train(
             }
         }
 
-        // ========== 阶段4：权重更新（按层串行，避免权重矩阵竞争）==========
-        // 注：权重梯度 dw/db 在 batch backward 中已累积，update_weights 一次应用
-        for (auto& lyr : layers_) {
-            if (lyr.type == layer_type::CONV) {
-                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                conv->update_weights(learning_rate);
-            } else if (lyr.type == layer_type::C2F) {
-                auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
-                c2f->update_weights(learning_rate);
-            } else if (lyr.type == layer_type::SPPF) {
-                auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
-                sppf->update_weights(learning_rate);
+        // ========== 阶段4：权重更新（DAG 并行，各层无依赖）==========
+        // 权重梯度 dw/db 在 batch backward 中已累积，update_weights_slice 一次应用
+        if (!layers_.empty()) {
+            dag_scheduler_.reset();
+            std::vector<std::vector<int>> empty_deps(layers_.size());
+            dag_scheduler_.init(static_cast<int>(layers_.size()), empty_deps);
+
+            for (int wi = 0; wi < static_cast<int>(layers_.size()); ++wi) {
+                auto& lyr = layers_[static_cast<size_t>(wi)];
+                if (lyr.type == layer_type::CONV) {
+                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                    dag_scheduler_.set_node_fn(wi, nullptr,
+                        [conv, learning_rate](int sid, int total) {
+                            conv->update_weights_slice(learning_rate, sid, total);
+                        },
+                        op_threads);
+                } else if (lyr.type == layer_type::C2F) {
+                    auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                    dag_scheduler_.set_node_fn(wi, nullptr,
+                        [c2f, learning_rate](int sid, int total) {
+                            c2f->update_weights_slice(learning_rate, sid, total);
+                        },
+                        op_threads);
+                } else if (lyr.type == layer_type::SPPF) {
+                    auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                    dag_scheduler_.set_node_fn(wi, nullptr,
+                        [sppf, learning_rate](int sid, int total) {
+                            sppf->update_weights_slice(learning_rate, sid, total);
+                        },
+                        op_threads);
+                } else {
+                    dag_scheduler_.set_node_fn(wi, nullptr, nullptr, 0);
+                }
             }
+            dag_scheduler_.execute();
+            dag_scheduler_.wait();
         }
 
         epoch_loss /= static_cast<float>(batch_size);
@@ -1323,11 +1561,23 @@ inline train_result yolov8_network::train(
 
             // ===== 阶段3：批量反向传播 =====
             auto bwd_start = std::chrono::high_resolution_clock::now();
-            print(MES::_inf, "反向传播 开始 cur_bs={}", cur_bs);
+            print(MES::_inf, "反向传播 开始 cur_bs={} layers_count={}", cur_bs, layers_.size());
             std::vector<float> current_grad = std::move(full_batch_grad);
             print(MES::_inf, "反向传播 初始梯度大小={}", current_grad.size());
             for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
                 auto& lyr = layers_[li];
+                // 调试：打印每层的类型
+                const char* type_name = "UNKNOWN";
+                switch (lyr.type) {
+                    case layer_type::CONV: type_name = "CONV"; break;
+                    case layer_type::C2F: type_name = "C2F"; break;
+                    case layer_type::SPPF: type_name = "SPPF"; break;
+                    case layer_type::CONCAT: type_name = "CONCAT"; break;
+                    case layer_type::UPSAMPLE: type_name = "UPSAMPLE"; break;
+                    case layer_type::DETECT: type_name = "DETECT"; break;
+                }
+                print(MES::_log, "反向传播 层 li={} type={} layer_ptr={}", li, type_name, (void*)lyr.layer_ptr.get());
+
                 switch (lyr.type) {
                     case layer_type::DETECT: {
                         auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
@@ -1350,10 +1600,35 @@ inline train_result yolov8_network::train(
                         break;
                     }
                     case layer_type::CONCAT: {
+                        // 安全检查：确保 layer_ptr 有效
+                        if (!lyr.layer_ptr) {
+                            print(MES::_err, "反向传播 CONCAT 错误: layer_ptr 为空 layer_idx={}", li);
+                            break;
+                        }
                         auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
-                        print(MES::_inf, "反向传播 CONCAT 开始 backward");
+                        if (!concat) {
+                            print(MES::_err, "反向传播 CONCAT 错误: static_pointer_cast 失败 layer_idx={}", li);
+                            break;
+                        }
+                        auto [out_c, out_h, out_w] = concat->get_output_shape();
+                        print(MES::_inf, "反向传播 CONCAT 开始 backward layer_idx={} input_count={} out_shape=({},{},{})",
+                              li, concat->get_input_count(), out_c, out_h, out_w);
+                        print(MES::_log, "反向传播 CONCAT 输入梯度大小={}", current_grad.size());
+
+                        // 打印 input_shapes_ 详情
+                        const auto& input_shapes = concat->get_input_shapes();
+                        const auto& channel_offsets = concat->get_channel_offsets();
+                        for (size_t i = 0; i < input_shapes.size(); ++i) {
+                            auto [c, h, w] = input_shapes[i];
+                            int offset = (i < channel_offsets.size()) ? channel_offsets[i] : -1;
+                            print(MES::_log, "反向传播 CONCAT input_shapes[{}]=({},{},{}) offset={}", i, c, h, w, offset);
+                        }
+
+                        print(MES::_log, "反向传播 CONCAT 准备调用 backward batch_size={}", cur_bs);
+
                         std::vector<std::vector<float>> grad_inputs;
                         concat->backward(current_grad, grad_inputs, cur_bs);
+                        print(MES::_log, "反向传播 CONCAT backward完成 grad_inputs.size={}", grad_inputs.size());
 
                         // 预分配内存避免多次重新分配
                         size_t total_size = 0;
@@ -1394,9 +1669,11 @@ inline train_result yolov8_network::train(
                     }
                     case layer_type::CONV: {
                         auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                        print(MES::_log, "反向传播 CONV 开始 backward li={} grad_input_size={}", li, current_grad.size());
                         std::vector<float> grad_input;
                         conv->backward(current_grad, &grad_input, cur_bs, op_threads);
-                        current_grad = grad_input;
+                        print(MES::_log, "反向传播 CONV backward完成 grad_output_size={}", grad_input.size());
+                        current_grad = std::move(grad_input);
                         print(MES::_log, "反向传播 CONV 完成 grad_size={}", current_grad.size());
                         break;
                     }
@@ -1407,18 +1684,41 @@ inline train_result yolov8_network::train(
             double bwd_time = std::chrono::duration<double>(
                 std::chrono::high_resolution_clock::now() - bwd_start).count();
 
-            // ===== 阶段4：权重更新（按层串行）=====
-            for (auto& lyr : layers_) {
-                if (lyr.type == layer_type::CONV) {
-                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                    conv->update_weights(learning_rate);
-                } else if (lyr.type == layer_type::C2F) {
-                    auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
-                    c2f->update_weights(learning_rate);
-                } else if (lyr.type == layer_type::SPPF) {
-                    auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
-                    sppf->update_weights(learning_rate);
+            // ===== 阶段4：权重更新（DAG 并行，各层无依赖）=====
+            if (!layers_.empty()) {
+                dag_scheduler_.reset();
+                std::vector<std::vector<int>> empty_deps(layers_.size());
+                dag_scheduler_.init(static_cast<int>(layers_.size()), empty_deps);
+
+                for (int wi = 0; wi < static_cast<int>(layers_.size()); ++wi) {
+                    auto& lyr = layers_[static_cast<size_t>(wi)];
+                    if (lyr.type == layer_type::CONV) {
+                        auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                        dag_scheduler_.set_node_fn(wi, nullptr,
+                            [conv, learning_rate](int sid, int total) {
+                                conv->update_weights_slice(learning_rate, sid, total);
+                            },
+                            op_threads);
+                    } else if (lyr.type == layer_type::C2F) {
+                        auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                        dag_scheduler_.set_node_fn(wi, nullptr,
+                            [c2f, learning_rate](int sid, int total) {
+                                c2f->update_weights_slice(learning_rate, sid, total);
+                            },
+                            op_threads);
+                    } else if (lyr.type == layer_type::SPPF) {
+                        auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                        dag_scheduler_.set_node_fn(wi, nullptr,
+                            [sppf, learning_rate](int sid, int total) {
+                                sppf->update_weights_slice(learning_rate, sid, total);
+                            },
+                            op_threads);
+                    } else {
+                        dag_scheduler_.set_node_fn(wi, nullptr, nullptr, 0);
+                    }
                 }
+                dag_scheduler_.execute();
+                dag_scheduler_.wait();
             }
 
             batch_loss /= static_cast<float>(cur_bs);

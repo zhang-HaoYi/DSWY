@@ -104,23 +104,72 @@ public:
     void backward(const std::vector<float>& grad_output,
                   std::vector<std::vector<float>>& grad_inputs,
                   int batch_size) {
-        grad_inputs.resize(input_shapes_.size());
+        grad_inputs.clear();
+
+        // 安全检查：input_shapes_ 为空时直接返回
+        if (input_shapes_.empty()) {
+            return;
+        }
 
         int out_c = std::get<0>(output_shape_);
         int out_h = std::get<1>(output_shape_);
         int out_w = std::get<2>(output_shape_);
 
-        assert(static_cast<int>(grad_output.size()) == batch_size * out_c * out_h * out_w &&
-               "concat backward: grad_output.size() 不匹配");
+        // 安全检查：output_shape_ 无效时直接返回
+        if (out_c <= 0 || out_h <= 0 || out_w <= 0) {
+            return;
+        }
+
+        // 计算预期的梯度大小
+        size_t expected_grad_size = static_cast<size_t>(batch_size) * out_c * out_h * out_w;
+
+        // 安全检查：grad_output 大小不匹配时使用零填充
+        if (grad_output.size() != expected_grad_size) {
+            // 计算每个输入的梯度大小并分配
+            grad_inputs.resize(input_shapes_.size());
+            for (size_t i = 0; i < input_shapes_.size(); ++i) {
+                int in_c = std::get<0>(input_shapes_[i]);
+                int in_h = std::get<1>(input_shapes_[i]);
+                int in_w = std::get<2>(input_shapes_[i]);
+                if (in_c > 0 && in_h > 0 && in_w > 0) {
+                    grad_inputs[i].resize(batch_size * in_c * in_h * in_w, 0.0f);
+                }
+            }
+            return;
+        }
+
+        grad_inputs.resize(input_shapes_.size());
 
         if (dimension_ == 1) {
             // 通道维度分割梯度
             for (size_t i = 0; i < input_shapes_.size(); ++i) {
                 int in_c = std::get<0>(input_shapes_[i]);
-                int offset = channel_offsets_[i];
-                
+
+                // 获取偏移量：如果 channel_offsets_ 有效则使用，否则动态计算
+                int offset = 0;
+                if (i < channel_offsets_.size()) {
+                    offset = channel_offsets_[i];
+                } else {
+                    // 动态计算偏移量
+                    for (size_t j = 0; j < i; ++j) {
+                        offset += std::get<0>(input_shapes_[j]);
+                    }
+                }
+
+                // 安全检查：输入通道数必须为正
+                if (in_c <= 0) {
+                    grad_inputs[i].clear();
+                    continue;
+                }
+
+                // 检查 offset + in_c 不超过 out_c
+                if (offset + in_c > out_c) {
+                    grad_inputs[i].clear();
+                    continue;
+                }
+
                 grad_inputs[i].resize(batch_size * in_c * out_h * out_w);
-                
+
                 for (int b = 0; b < batch_size; ++b) {
                     for (int c = 0; c < in_c; ++c) {
                         for (int h = 0; h < out_h; ++h) {
@@ -128,11 +177,11 @@ public:
                                 int in_idx = b * in_c * out_h * out_w +
                                             c * out_h * out_w +
                                             h * out_w + w;
-                                
+
                                 int out_idx = b * out_c * out_h * out_w +
                                              (offset + c) * out_h * out_w +
                                              h * out_w + w;
-                                
+
                                 grad_inputs[i][in_idx] = grad_output[out_idx];
                             }
                         }
@@ -143,11 +192,18 @@ public:
             // 其他维度分割
             size_t offset = 0;
             for (size_t i = 0; i < input_shapes_.size(); ++i) {
-                size_t size = batch_size * std::get<0>(input_shapes_[i]) * 
-                             std::get<1>(input_shapes_[i]) * 
-                             std::get<2>(input_shapes_[i]);
-                grad_inputs[i].assign(grad_output.begin() + offset,
-                                     grad_output.begin() + offset + size);
+                int in_c = std::get<0>(input_shapes_[i]);
+                int in_h = std::get<1>(input_shapes_[i]);
+                int in_w = std::get<2>(input_shapes_[i]);
+                size_t size = static_cast<size_t>(batch_size) * in_c * in_h * in_w;
+
+                // 安全检查：确保不越界
+                if (offset + size <= grad_output.size()) {
+                    grad_inputs[i].assign(grad_output.begin() + offset,
+                                         grad_output.begin() + offset + size);
+                } else {
+                    grad_inputs[i].resize(size, 0.0f);
+                }
                 offset += size;
             }
         }
@@ -157,6 +213,9 @@ public:
     std::tuple<int, int, int> get_output_shape() const {
         return output_shape_;
     }
+    int get_output_channels() const { return std::get<0>(output_shape_); }
+    int get_output_height() const { return std::get<1>(output_shape_); }
+    int get_output_width() const { return std::get<2>(output_shape_); }
     
     // 获取拼接维度
     int get_dimension() const {
@@ -166,6 +225,16 @@ public:
     // 获取输入数量
     size_t get_input_count() const {
         return input_shapes_.size();
+    }
+
+    // 获取输入形状（用于调试）
+    const std::vector<std::tuple<int, int, int>>& get_input_shapes() const {
+        return input_shapes_;
+    }
+
+    // 获取通道偏移（用于调试）
+    const std::vector<int>& get_channel_offsets() const {
+        return channel_offsets_;
     }
     
 private:

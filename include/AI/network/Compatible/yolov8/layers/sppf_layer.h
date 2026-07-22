@@ -330,6 +330,11 @@ public:
         cv2_->update_weights(learning_rate);
     }
     
+    void update_weights_slice(float learning_rate, int slice_id, int total_slices) {
+        cv1_->update_weights_slice(learning_rate, slice_id, total_slices);
+        cv2_->update_weights_slice(learning_rate, slice_id, total_slices);
+    }
+    
     void init_weights() {
         cv1_->init_weights();
         cv2_->init_weights();
@@ -341,6 +346,9 @@ public:
     }
 
     int get_in_channels() const { return in_channels_; }
+    int get_out_channels() const { return out_channels_; }
+    int get_output_height() const { return input_height_; }
+    int get_output_width() const { return input_width_; }
     int get_kernel_size() const { return kernel_size_; }
     AI::network::gpu::compute_backend get_backend() const { return backend_; }
 

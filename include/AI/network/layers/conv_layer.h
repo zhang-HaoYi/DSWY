@@ -72,9 +72,31 @@ public:
                     std::vector<float>& external_col_buffer,
                     int num_threads = 1);
 
+    // ----- 非阻塞 DAG 前向接口（用于 dag_scheduler 的 prepare + slice 模式） -----
+
+    // 前向准备（在 inter-op 任务中同步执行）
+    // 对每个 batch 执行 im2col（如非 1x1），写入 col_buffer（per-batch 偏移）
+    // 返回推荐的 intra-op 切片数
+    int forward_prepare_batch(const std::vector<float>& batch_input, int batch_size,
+                              std::vector<float>& external_output,
+                              std::vector<float>& external_col_buffer);
+
+    // 前向切片（在 intra-op 子任务中执行）
+    // 处理 channels[ch_start, ch_end) 范围内所有 batch 的 GEMM + bias + activation
+    void forward_slice(int slice_id, int total_slices,
+                       const std::vector<float>& batch_input, int batch_size,
+                       std::vector<float>& external_output,
+                       std::vector<float>& external_col_buffer);
+
+    // ----------
+
     void backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size,
                   int num_threads = 1);
     void update_weights(float learning_rate);
+
+    // 并行权重更新切片
+    void update_weights_slice(float learning_rate, int slice_id, int total_slices);
+
     void init_weights(std::function<float(int, int)> initializer = nullptr);
 
 private:

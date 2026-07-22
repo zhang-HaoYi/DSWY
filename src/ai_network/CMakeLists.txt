@@ -14,6 +14,7 @@ add_library(mylib_ai_network STATIC
     core/optimizer.cpp
     core/bitmap_manager.cpp    # 位图管理器
     core/scheduler.cpp         # AI调度器
+    core/dag_scheduler.cpp     # DAG执行引擎
     # layers/layer.cpp 已删除，统一使用 dense_layer
     layers/dense_layer.cpp
     layers/conv_layer.cpp      # 卷积层（从header-only拆分）

@@ -191,99 +191,182 @@ void conv2d_layer::forward_to(const std::vector<float>& batch_input, int batch_s
                               std::vector<float>& external_output,
                               std::vector<float>& external_col_buffer,
                               int num_threads) {
+    // 委托给 prepare + slice（保持代码一致性）
+    forward_prepare_batch(batch_input, batch_size, external_output, external_col_buffer);
+
+    bool is_1x1 = (kernel_size == 1 && stride == 1 && padding == 0);
+    int col_rows = in_channels * kernel_size * kernel_size;
+    int col_cols = output_height * output_width;
+    int spatial = is_1x1 ? (input_height * input_width) : col_cols;
+
+    if (out_channels < num_threads * 4) num_threads = 1;
+
+    if (num_threads <= 1) {
+        // 串行路径：单个切片处理所有通道
+        forward_slice(0, 1, batch_input, batch_size, external_output, external_col_buffer);
+    } else {
+        // 通道级并行路径
+        auto& scheduler = AI::network::core::ai_scheduler::get_instance();
+        int ch_per_thread = (out_channels + num_threads - 1) / num_threads;
+        std::vector<AI::network::core::ai_task_token<void>> tokens;
+        tokens.reserve(num_threads);
+
+        // 手动分发切片而非调用 forward_slice，避免 per-slice 的分通道计算开销
+        for (int t = 0; t < num_threads; ++t) {
+            int ch_start = t * ch_per_thread;
+            int ch_end = std::min(ch_start + ch_per_thread, out_channels);
+            if (ch_start >= ch_end) break;
+            int ch_count = ch_end - ch_start;
+
+            tokens.push_back(scheduler.submit_intra([&, ch_start, ch_count, is_1x1, spatial]() {
+                const float* input_ptr_for_slice = &batch_input[0];
+                float* output_ptr_for_slice = &external_output[0];
+
+                for (int b = 0; b < batch_size; ++b) {
+                    const float* inp = input_ptr_for_slice + b * in_channels * input_height * input_width;
+                    float* outp = output_ptr_for_slice + b * out_channels * spatial;
+
+                    const float* col = external_col_buffer.empty() ? nullptr
+                        : external_col_buffer.data() + b * static_cast<size_t>(col_rows) * col_cols;
+
+                    if (is_1x1) {
+                        core::gemm(ch_count, spatial, in_channels,
+                                   weights.data() + ch_start * in_channels, in_channels,
+                                   inp, spatial,
+                                   outp + ch_start * spatial, spatial,
+                                   1.0f, 0.0f, "前向传播");
+                    } else {
+                        core::gemm(ch_count, col_cols, col_rows,
+                                   weights.data() + ch_start * col_rows, col_rows,
+                                   col, col_cols,
+                                   outp + ch_start * col_cols, col_cols,
+                                   1.0f, 0.0f, "前向传播");
+                    }
+                    // 偏置 + 激活
+                    if (!bias.empty()) {
+                        for (int oc = ch_start; oc < ch_start + ch_count; ++oc) {
+                            float b_val = bias[oc];
+                            float* row = outp + oc * spatial;
+                            for (int s = 0; s < spatial; ++s) row[s] += b_val;
+                        }
+                    }
+                    for (int i = ch_start * spatial; i < (ch_start + ch_count) * spatial; ++i) {
+                        outp[i] = core::activate(outp[i], act_type);
+                    }
+                }
+            }));
+        }
+        for (auto& tok : tokens) tok.wait();
+    }
+}
+
+// ============================================================================
+// forward_prepare_batch - 前向准备（在 inter-op 任务中同步执行）
+//
+// 对每个 batch 执行 im2col（如非 1x1），结果写入 col_buffer 的 per-batch 偏移
+// col_buffer 布局: [batch_0][batch_1]...[batch_N-1] 各 col_rows × col_cols
+// 返回推荐的 intra-op 切片数
+//
+// 设计规范[S6]: 此为 prepare 阶段,在 inter-op 任务内同步执行
+// ============================================================================
+
+int conv2d_layer::forward_prepare_batch(const std::vector<float>& batch_input, int batch_size,
+                                        std::vector<float>& external_output,
+                                        std::vector<float>& external_col_buffer) {
     int col_rows = in_channels * kernel_size * kernel_size;
     int col_cols = output_height * output_width;
     int out_size = batch_size * out_channels * output_height * output_width;
 
     assert(static_cast<int>(weights.size()) == out_channels * col_rows &&
-           "conv2d forward_to: weights.size() != out_channels * in_channels * k * k");
+           "conv2d forward_prepare_batch: weights.size() mismatch");
     assert(static_cast<int>(bias.size()) == out_channels &&
-           "conv2d forward_to: bias.size() != out_channels");
-
-    external_col_buffer.resize(static_cast<size_t>(col_rows) * col_cols);
-    external_output.assign(out_size, 0.0f);
-
-    // 通道数太少时退化为串行（避免线程开销大于收益）
-    if (out_channels < num_threads * 4) num_threads = 1;
+           "conv2d forward_prepare_batch: bias.size() mismatch");
 
     bool is_1x1 = (kernel_size == 1 && stride == 1 && padding == 0);
+
+    // 分配 per-batch col_buffer
+    if (!is_1x1) {
+        external_col_buffer.resize(static_cast<size_t>(col_rows) * col_cols * batch_size);
+    } else {
+        external_col_buffer.clear();
+    }
+    external_output.assign(out_size, 0.0f);
+
+    if (!is_1x1) {
+        // 对每个 batch 执行 im2col，写入到独立的 col_buffer 槽
+        for (int b = 0; b < batch_size; ++b) {
+            const float* input_ptr = &batch_input[b * in_channels * input_height * input_width];
+            float* col_buf = &external_col_buffer[b * static_cast<size_t>(col_rows) * col_cols];
+            core::im2col(input_ptr, in_channels, input_height, input_width,
+                         kernel_size, kernel_size, stride, stride, padding, padding,
+                         col_buf);
+        }
+    }
+
+    // 计算推荐的切片数：每 32 个输出通道至少一个切片，至少 1 个
+    int num_slices = std::max(1, (out_channels + 31) / 32);
+    return num_slices;
+}
+
+// ============================================================================
+// forward_slice - 前向切片（在 intra-op 子任务中执行）
+//
+// 处理 channels[ch_start, ch_end) 范围内所有 batch 的 GEMM + bias + activation
+// 写不同内存区域（ch_start * spatial → ch_end * spatial），无竞争
+//
+// 设计规范[S6]: 此为 intra-op 阶段,在 INTRA 角色的调度线程上执行
+// ============================================================================
+
+void conv2d_layer::forward_slice(int slice_id, int total_slices,
+                                 const std::vector<float>& batch_input, int batch_size,
+                                 std::vector<float>& external_output,
+                                 std::vector<float>& external_col_buffer) {
+    int col_rows = in_channels * kernel_size * kernel_size;
+    int col_cols = output_height * output_width;
+    bool is_1x1 = (kernel_size == 1 && stride == 1 && padding == 0);
     int spatial = is_1x1 ? (input_height * input_width) : col_cols;
+
+    // 计算本切片处理的通道范围
+    int ch_per_slice = (out_channels + total_slices - 1) / total_slices;
+    int ch_start = slice_id * ch_per_slice;
+    int ch_end = std::min(ch_start + ch_per_slice, out_channels);
+    if (ch_start >= ch_end) return;
+    int ch_count = ch_end - ch_start;
 
     for (int b = 0; b < batch_size; ++b) {
         const float* input_ptr = &batch_input[b * in_channels * input_height * input_width];
         float* output_ptr = &external_output[b * out_channels * spatial];
 
-        // im2col 做一次（所有通道共享）
-        if (!is_1x1) {
-            core::im2col(input_ptr, in_channels, input_height, input_width,
-                         kernel_size, kernel_size, stride, stride, padding, padding,
-                         external_col_buffer.data());
+        const float* col_buf = nullptr;
+        if (!is_1x1 && !external_col_buffer.empty()) {
+            col_buf = &external_col_buffer[b * static_cast<size_t>(col_rows) * col_cols];
         }
 
-        if (num_threads <= 1) {
-            // ===== 串行路径 =====
-            if (is_1x1) {
-                core::gemm(out_channels, spatial, in_channels,
-                           weights.data(), in_channels,
-                           input_ptr, spatial,
-                           output_ptr, spatial,
-                           1.0f, 0.0f, "前向传播");
-            } else {
-                core::gemm(out_channels, col_cols, col_rows,
-                           weights.data(), col_rows,
-                           external_col_buffer.data(), col_cols,
-                           output_ptr, col_cols,
-                           1.0f, 0.0f, "前向传播");
-            }
-            if (!bias.empty()) {
-                core::add_bias_to_matrix(out_channels, spatial, output_ptr, spatial, bias.data());
-            }
-            for (int i = 0; i < out_channels * spatial; ++i) {
-                output_ptr[i] = core::activate(output_ptr[i], act_type);
-            }
+        // GEMM：权重 [ch_start, ch_end) × col_rows or in_channels
+        if (is_1x1) {
+            core::gemm(ch_count, spatial, in_channels,
+                       weights.data() + ch_start * in_channels, in_channels,
+                       input_ptr, spatial,
+                       output_ptr + ch_start * spatial, spatial,
+                       1.0f, 0.0f, "前向传播");
         } else {
-            // ===== 通道级并行路径 =====
-            // 权重矩阵 [out_channels, col_rows] 按行切片 → 连续内存，无竞争
-            // 输出矩阵 [out_channels, spatial] 按行切片 → 每线程写不同区域
-            auto& scheduler = AI::network::core::ai_scheduler::get_instance();
-            int ch_per_thread = (out_channels + num_threads - 1) / num_threads;
-            std::vector<AI::network::core::ai_task_token<void>> tokens;
-            tokens.reserve(num_threads);
+            core::gemm(ch_count, col_cols, col_rows,
+                       weights.data() + ch_start * col_rows, col_rows,
+                       col_buf, col_cols,
+                       output_ptr + ch_start * col_cols, col_cols,
+                       1.0f, 0.0f, "前向传播");
+        }
 
-            for (int t = 0; t < num_threads; ++t) {
-                int ch_start = t * ch_per_thread;
-                int ch_end = std::min(ch_start + ch_per_thread, out_channels);
-                if (ch_start >= ch_end) break;
-                int ch_count = ch_end - ch_start;
-
-                tokens.push_back(scheduler.submit_intra([&, ch_start, ch_count, is_1x1, spatial]() {
-                    if (is_1x1) {
-                        core::gemm(ch_count, spatial, in_channels,
-                                   weights.data() + ch_start * in_channels, in_channels,
-                                   input_ptr, spatial,
-                                   output_ptr + ch_start * spatial, spatial,
-                                   1.0f, 0.0f, "前向传播");
-                    } else {
-                        core::gemm(ch_count, col_cols, col_rows,
-                                   weights.data() + ch_start * col_rows, col_rows,
-                                   external_col_buffer.data(), col_cols,
-                                   output_ptr + ch_start * col_cols, col_cols,
-                                   1.0f, 0.0f, "前向传播");
-                    }
-                    // 偏置 + 激活（按通道切片，写不同内存区域）
-                    if (!bias.empty()) {
-                        for (int oc = ch_start; oc < ch_start + ch_count; ++oc) {
-                            float b = bias[oc];
-                            float* row = output_ptr + oc * spatial;
-                            for (int s = 0; s < spatial; ++s) row[s] += b;
-                        }
-                    }
-                    for (int i = ch_start * spatial; i < (ch_start + ch_count) * spatial; ++i) {
-                        output_ptr[i] = core::activate(output_ptr[i], act_type);
-                    }
-                }));
+        // 偏置 + 激活
+        if (!bias.empty()) {
+            for (int oc = ch_start; oc < ch_end; ++oc) {
+                float b_val = bias[oc];
+                float* row = output_ptr + oc * spatial;
+                for (int s = 0; s < spatial; ++s) row[s] += b_val;
             }
-            for (auto& tok : tokens) tok.wait();
+        }
+        for (int i = ch_start * spatial; i < ch_end * spatial; ++i) {
+            output_ptr[i] = core::activate(output_ptr[i], act_type);
         }
     }
 }
@@ -355,6 +438,14 @@ void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_
 
 void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size,
                             int num_threads) {
+    // 调试：打印关键大小
+    print(MES::_log, "[CONV backward] in_c={} in_h={} in_w={} out_c={} out_h={} out_w={}",
+          in_channels, input_height, input_width, out_channels, output_height, output_width);
+    print(MES::_log, "[CONV backward] dout.size={} input.size={} output.size={}",
+          dout.size(), input.size(), output.size());
+    print(MES::_log, "[CONV backward] bw_dout_activated_.size={} col_rows={} col_cols={}",
+          bw_dout_activated_.size(), in_channels * kernel_size * kernel_size, output_height * output_width);
+
     assert(static_cast<int>(weights.size()) == out_channels * in_channels * kernel_size * kernel_size &&
            "conv2d backward: weights.size() 不匹配");
     assert(static_cast<int>(dw.size()) == static_cast<int>(weights.size()) &&
@@ -375,16 +466,19 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
     int output_size_per_batch = out_channels * col_cols;
 
     for (int b = 0; b < batch_size; ++b) {
+        print(MES::_log, "[CONV backward] 处理 batch {} 开始", b);
         const float* dout_ptr = &dout[b * output_size_per_batch];
         const float* input_ptr = &input[b * in_channels * input_height * input_width];
         float* din_ptr = din ? &(*din)[b * in_channels * input_height * input_width] : nullptr;
 
         // 1. 应用激活函数导数到dout
+        print(MES::_log, "[CONV backward] batch {} 步骤1: 应用激活函数导数", b);
         for (int i = 0; i < output_size_per_batch; ++i) {
             bw_dout_activated_[i] = dout_ptr[i] * core::activate_der(output[b * output_size_per_batch + i], act_type);
         }
 
         // 2. 偏置梯度: db[oc] += sum_s dout_activated[oc, s]
+        print(MES::_log, "[CONV backward] batch {} 步骤2: 计算偏置梯度", b);
         for (int oc = 0; oc < out_channels; ++oc) {
             float sum = 0.0f;
             const float* row = &bw_dout_activated_[oc * col_cols];
@@ -393,12 +487,15 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
         }
 
         // 3. im2col转换输入
+        print(MES::_log, "[CONV backward] batch {} 步骤3: im2col转换", b);
         core::im2col(input_ptr, in_channels, input_height, input_width,
                      kernel_size, kernel_size, stride, stride, padding, padding,
                      col_buffer.data());
+        print(MES::_log, "[CONV backward] batch {} 步骤3完成", b);
 
         // 通道数太少时退化为串行
         int bw_threads = (out_channels >= num_threads * 4) ? num_threads : 1;
+        print(MES::_log, "[CONV backward] batch {} 步骤4: 权重梯度计算 bw_threads={}", b, bw_threads);
 
         if (bw_threads <= 1) {
             // ===== 串行路径 =====
@@ -409,11 +506,13 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                 }
             }
             std::fill(bw_wt_.begin(), bw_wt_.end(), 0.0f);
+            print(MES::_log, "[CONV backward] batch {} 步骤4a: GEMM计算权重梯度", b);
             core::gemm(col_rows, out_channels, col_cols,
                        col_buffer.data(), col_cols,
                        bw_dout_t_.data(), out_channels,
                        bw_wt_.data(), out_channels,
                        1.0f, 0.0f, "反向传播");
+            print(MES::_log, "[CONV backward] batch {} 步骤4a完成", b);
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int k = 0; k < col_rows; ++k) {
                     dw[oc * col_rows + k] += bw_wt_[k * out_channels + oc];
@@ -421,22 +520,28 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
             }
 
             // 5. 输入梯度: din = col2im(weights^T × dout_activated)
+            print(MES::_log, "[CONV backward] batch {} 步骤5: 输入梯度计算", b);
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int k = 0; k < col_rows; ++k) {
                     bw_wt_[k * out_channels + oc] = weights[oc * col_rows + k];
                 }
             }
             std::fill(bw_grad_col_.begin(), bw_grad_col_.end(), 0.0f);
+            print(MES::_log, "[CONV backward] batch {} 步骤5a: GEMM计算输入梯度", b);
             core::gemm(col_rows, col_cols, out_channels,
                        bw_wt_.data(), out_channels,
                        bw_dout_activated_.data(), col_cols,
                        bw_grad_col_.data(), col_cols,
                        1.0f, 0.0f, "反向传播");
+            print(MES::_log, "[CONV backward] batch {} 步骤5a完成", b);
             if (din_ptr) {
+                print(MES::_log, "[CONV backward] batch {} 步骤5b: col2im", b);
                 core::col2im(bw_grad_col_.data(), in_channels, input_height, input_width,
                             kernel_size, kernel_size, stride, stride, padding, padding,
                             din_ptr);
+                print(MES::_log, "[CONV backward] batch {} 步骤5b完成", b);
             }
+            print(MES::_log, "[CONV backward] batch {} 串行路径完成", b);
         } else {
             // ===== 权重梯度 GEMM 通道级并行 =====
             // 每线程处理 [ch_start, ch_end) 个输出通道的权重梯度
@@ -538,6 +643,39 @@ void conv2d_layer::update_weights(float learning_rate) {
         weights[i] -= learning_rate * dw[i];
     }
     for (size_t i = 0; i < bias.size(); ++i) {
+        bias[i] -= learning_rate * db[i];
+    }
+}
+
+// ============================================================================
+// update_weights_slice - 并行权重更新切片
+//
+// 每个切片处理 parameters[slice_id/total_slices, (slice_id+1)/total_slices)
+// 多切片同时写不同内存区域(weights/bias的不同区间),无竞争
+// ============================================================================
+
+void conv2d_layer::update_weights_slice(float learning_rate, int slice_id, int total_slices) {
+    assert(total_slices > 0 && "update_weights_slice: total_slices must be > 0");
+    assert(slice_id >= 0 && slice_id < total_slices &&
+           "update_weights_slice: slice_id out of range");
+    assert(static_cast<int>(weights.size()) == static_cast<int>(dw.size()) &&
+           "conv2d update_weights_slice: weights.size() != dw.size()");
+    assert(static_cast<int>(bias.size()) == static_cast<int>(db.size()) &&
+           "conv2d update_weights_slice: bias.size() != db.size()");
+
+    // 权重切片
+    int w_per_slice = (static_cast<int>(weights.size()) + total_slices - 1) / total_slices;
+    int w_start = slice_id * w_per_slice;
+    int w_end = std::min(w_start + w_per_slice, static_cast<int>(weights.size()));
+    for (int i = w_start; i < w_end; ++i) {
+        weights[i] -= learning_rate * dw[i];
+    }
+
+    // 偏置切片
+    int b_per_slice = (static_cast<int>(bias.size()) + total_slices - 1) / total_slices;
+    int b_start = slice_id * b_per_slice;
+    int b_end = std::min(b_start + b_per_slice, static_cast<int>(bias.size()));
+    for (int i = b_start; i < b_end; ++i) {
         bias[i] -= learning_rate * db[i];
     }
 }
