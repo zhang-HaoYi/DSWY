@@ -2,8 +2,43 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.9.0
-**更新日期**: 2026-07-21
+**最新版本**: 1.10.0
+**更新日期**: 2026-07-22
+
+---
+
+## [2026-07-22] (1) - **AI调度器：Inter-op/Intra-op分离架构**
+
+### 🚀 新功能
+- **AI调度器 (ai_scheduler)**：在AI网络模块中实现Inter-op/Intra-op分离调度器
+  - **任务结构体 (ai_task)**：支持任务标签化和唯一ID生成
+  - **Work-Stealing双端队列 (stealing_deque)**：无锁并发访问，支持动态扩展
+  - **位图管理器 (bitmap_manager)**：事件驱动的线程角色动态调整
+  - **AI调度器 (ai_scheduler)**：包装物理线程池，管理Inter-op/Intra-op任务分配
+  - **避免嵌套死锁**：Inter-op线程绝不阻塞等待Intra-op子任务
+
+### 🔧 技术细节
+- **静态基础分配**：绝大部分线程用于Intra-op，少量用于Inter-op（20%/80%）
+- **动态调整**：根据任务负载事件驱动调整线程角色
+- **Work-Stealing**：所有者线程LIFO操作（缓存友好），窃取者FIFO操作（减少竞争）
+- **物理线程池集成**：自动初始化物理线程池，获取核心线程数
+
+### 📁 文件变更
+- 新增：`include/AI/network/core/task.h`（任务结构体、uid生成器）
+- 新增：`include/AI/network/core/stealing_deque.h`（Work-Stealing双端队列）
+- 新增：`include/AI/network/core/bitmap_manager.h`（位图管理器）
+- 新增：`include/AI/network/core/scheduler.h`（AI调度器）
+- 新增：`src/ai_network/core/bitmap_manager.cpp`（位图管理器实现）
+- 新增：`src/ai_network/core/scheduler.cpp`（AI调度器实现）
+- 新增：`tests/test_scheduler.cpp`（单元测试）
+- 修改：`include/thread/pool.hpp`（添加core_threads()公共API）
+- 修改：`src/ai_network/layers/conv_layer.cpp`（使用AI调度器替代物理线程池）
+- 修改：`include/AI/network/Compatible/yolov8/yolov8_network.h`（使用AI调度器）
+
+### 🎯 后续优化方向
+- 完整的Inter-op DAG拓扑排序调度
+- 任务依赖追踪和完成回调
+- 性能基准测试和优化
 
 ---
 
