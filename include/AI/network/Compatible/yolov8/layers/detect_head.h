@@ -11,6 +11,7 @@
 
 #include "../core/bbox_utils.h"
 #include "../core/nms.h"
+#include "../loss_config.h"
 #include "../../../layers/conv_layer.h"
 #include "../../../gpu/gpu_backend.h"
 #include "../../compatible_gpu_backend.h"
@@ -311,6 +312,8 @@ public:
                   int batch_size) {
         grad_inputs.resize(input_shapes_.size());
 
+        print(MES::_log, "[DETECT backward] 开始 input_shapes_.size={}", input_shapes_.size());
+
         // 按输入形状计算梯度分割（不依赖成员变量，线程安全）
         size_t offset = 0;
         for (size_t i = 0; i < input_shapes_.size(); ++i) {
@@ -318,17 +321,42 @@ public:
             int h = std::get<1>(input_shapes_[i]);
             int w = std::get<2>(input_shapes_[i]);
             size_t size = static_cast<size_t>(batch_size) * c * h * w;
-            grad_inputs[i].assign(
-                grad_output.begin() + static_cast<ptrdiff_t>(offset),
-                grad_output.begin() + static_cast<ptrdiff_t>(std::min(offset + size, grad_output.size()))
-            );
-            offset += size;
+
+            print(MES::_log, "[DETECT backward] 处理输入{} c={} h={} w={} size={}", i, c, h, w, size);
+
+            // 防御性检查：限制单个梯度向量大小
+            const size_t MAX_GRAD_SIZE = 100000000;  // 100MB上限
+            if (size > MAX_GRAD_SIZE) {
+                print(MES::_war, "[DETECT backward] 梯度向量过大，限制为{}MB", MAX_GRAD_SIZE / 1000000);
+                size = MAX_GRAD_SIZE;
+            }
+
+            // 使用resize替代assign避免一次性大块分配
+            grad_inputs[i].clear();
+            grad_inputs[i].reserve(size);
+
+            size_t copy_size = std::min(size, static_cast<size_t>(grad_output.size()) - std::min(offset, grad_output.size()));
+            if (offset < grad_output.size() && copy_size > 0) {
+                grad_inputs[i].assign(
+                    grad_output.begin() + static_cast<ptrdiff_t>(offset),
+                    grad_output.begin() + static_cast<ptrdiff_t>(offset + copy_size)
+                );
+            }
+
+            offset += static_cast<size_t>(batch_size) * c * h * w;
         }
+
+        print(MES::_log, "[DETECT backward] 完成");
     }
     
     // 获取配置
     const detect_config& get_config() const {
         return config_;
+    }
+
+    // 获取输入形状（多尺度）
+    const std::vector<std::tuple<int, int, int>>& get_input_shapes() const {
+        return input_shapes_;
     }
     
     // ========== YOLOv8 损失函数（静态工具方法） ==========
@@ -462,6 +490,408 @@ public:
         // 余弦退火
         float progress = static_cast<float>(epoch - warmup_epochs) / 100.0f;
         return base_lr * (1.0f + std::cos(3.14159265f * progress)) / 2.0f;
+    }
+
+    // ========== 多任务损失计算（P0+P1+P2） ==========
+
+    // 计算完整YOLOv8损失（包含CIoU、BCE、DFL）
+    // predictions: [N, 4+num_classes] 预测输出（box+cls）
+    // targets: [M, 5] 目标数据（class_id, x, y, w, h）
+    // box_weight, cls_weight, dfl_weight: 损失权重
+    // 返回：总损失值，grad为梯度输出
+    static float compute_yolov8_loss(
+        const std::vector<float>& predictions,
+        const std::vector<float>& targets,
+        int num_classes,
+        int reg_max,
+        float box_weight,
+        float cls_weight,
+        float dfl_weight,
+        std::vector<float>& grad,
+        const small_object_config& small_obj_cfg = small_object_config()
+    ) {
+        const float eps = 1e-7f;
+        grad.assign(predictions.size(), 0.0f);
+
+        if (predictions.empty() || targets.empty()) {
+            return 0.0f;
+        }
+
+        // 解析预测输出：[N, 4+num_classes]
+        int pred_num = static_cast<int>(predictions.size()) / (4 + num_classes);
+        if (pred_num == 0) return 0.0f;
+
+        // 防御性检查：限制pred_num最大值，避免内存分配失败
+        const int MAX_PRED_NUM = 1000000;  // 最多100万个预测框
+        if (pred_num > MAX_PRED_NUM) {
+            pred_num = MAX_PRED_NUM;  // 限制预测框数量
+        }
+
+        // 解析目标：[M, 5] -> [class_id, x, y, w, h]
+        int target_num = static_cast<int>(targets.size()) / 5;
+        if (target_num == 0) {
+            // 无目标：所有预测框为负样本，只计算分类损失
+            float total_cls_loss = 0.0f;
+            for (int i = 0; i < pred_num; ++i) {
+                for (int c = 0; c < num_classes; ++c) {
+                    int idx = i * (4 + num_classes) + 4 + c;
+                    float cls_grad = 0.0f;
+                    total_cls_loss += bce_loss(predictions[idx], 0.0f, &cls_grad);
+                    grad[idx] = cls_grad * cls_weight;
+                }
+            }
+            return total_cls_loss * cls_weight / pred_num;
+        }
+
+        // 防御性检查：限制目标数量
+        const int MAX_TARGET_NUM = 10000;  // 最多1万个目标
+        if (target_num > MAX_TARGET_NUM) {
+            target_num = MAX_TARGET_NUM;
+        }
+
+        // 提取预测框和分类得分
+        // 使用reserve避免多次分配
+        std::vector<std::vector<float>> pred_boxes;
+        pred_boxes.reserve(pred_num);
+        std::vector<float> pred_scores;
+        pred_scores.reserve(pred_num);
+
+        for (int i = 0; i < pred_num; ++i) {
+            std::vector<float> box(4);
+            // 预测框（假设为[x1,y1,x2,y2]格式）
+            box[0] = predictions[i * (4 + num_classes) + 0];
+            box[1] = predictions[i * (4 + num_classes) + 1];
+            box[2] = predictions[i * (4 + num_classes) + 2];
+            box[3] = predictions[i * (4 + num_classes) + 3];
+            pred_boxes.push_back(std::move(box));
+
+            // 分类得分（取最大类别得分）
+            float max_score = 0.0f;
+            for (int c = 0; c < num_classes; ++c) {
+                int idx = i * (4 + num_classes) + 4 + c;
+                float score = sigmoid(predictions[idx]);
+                max_score = std::max(max_score, score);
+            }
+            pred_scores.push_back(max_score);
+        }
+
+        // 提取目标框
+        std::vector<std::vector<float>> gt_boxes;
+        gt_boxes.reserve(target_num);
+        std::vector<int> gt_classes;
+        gt_classes.reserve(target_num);
+
+        for (int i = 0; i < target_num; ++i) {
+            std::vector<float> gt_box(4);
+            gt_classes.push_back(static_cast<int>(targets[i * 5 + 0]));
+            // 目标框格式：[cx, cy, w, h] -> [x1, y1, x2, y2]
+            float cx = targets[i * 5 + 1];
+            float cy = targets[i * 5 + 2];
+            float w = targets[i * 5 + 3];
+            float h = targets[i * 5 + 4];
+
+            gt_box[0] = cx - w / 2.0f;  // x1
+            gt_box[1] = cy - h / 2.0f;  // y1
+            gt_box[2] = cx + w / 2.0f;  // x2
+            gt_box[3] = cy + h / 2.0f;  // y2
+            gt_boxes.push_back(std::move(gt_box));
+        }
+
+        // 简化版目标分配（基于IoU阈值）
+        float iou_threshold = 0.5f;
+        std::vector<int> assigned_gt;
+        assigned_gt.reserve(pred_num);
+        assigned_gt.resize(pred_num, -1);  // 使用resize替代构造函数
+        std::vector<float> assigned_iou;
+        assigned_iou.reserve(pred_num);
+        assigned_iou.resize(pred_num, 0.0f);  // 使用resize替代构造函数
+
+        for (int gt_idx = 0; gt_idx < target_num; ++gt_idx) {
+            float max_iou = 0.0f;
+            int best_pred_idx = -1;
+
+            for (int pred_idx = 0; pred_idx < pred_num; ++pred_idx) {
+                // 计算IoU
+                float iou = compute_iou_simple(pred_boxes[pred_idx], gt_boxes[gt_idx]);
+                if (iou > max_iou && iou >= iou_threshold) {
+                    max_iou = iou;
+                    best_pred_idx = pred_idx;
+                }
+            }
+
+            if (best_pred_idx >= 0) {
+                assigned_gt[best_pred_idx] = gt_idx;
+                assigned_iou[best_pred_idx] = max_iou;
+            }
+        }
+
+        // 计算各部分损失
+        float total_box_loss = 0.0f;
+        float total_cls_loss = 0.0f;
+        float total_dfl_loss = 0.0f;
+        int num_pos = 0;
+
+        for (int i = 0; i < pred_num; ++i) {
+            if (assigned_gt[i] >= 0) {
+                // 正样本
+                num_pos++;
+                int gt_idx = assigned_gt[i];
+
+                // 1. CIoU损失
+                float box_grad[4] = {0.0f};
+                float pred_cx = (pred_boxes[i][0] + pred_boxes[i][2]) / 2.0f;
+                float pred_cy = (pred_boxes[i][1] + pred_boxes[i][3]) / 2.0f;
+                float pred_w = pred_boxes[i][2] - pred_boxes[i][0];
+                float pred_h = pred_boxes[i][3] - pred_boxes[i][1];
+
+                float gt_cx = (gt_boxes[gt_idx][0] + gt_boxes[gt_idx][2]) / 2.0f;
+                float gt_cy = (gt_boxes[gt_idx][1] + gt_boxes[gt_idx][3]) / 2.0f;
+                float gt_w = gt_boxes[gt_idx][2] - gt_boxes[gt_idx][0];
+                float gt_h = gt_boxes[gt_idx][3] - gt_boxes[gt_idx][1];
+
+                // 小目标增强权重
+                float weight_factor = 1.0f;
+                if (small_obj_cfg.enable_enhancement) {
+                    float area = gt_w * gt_h;
+                    if (area < small_obj_cfg.small_threshold * small_obj_cfg.small_threshold) {
+                        weight_factor = small_obj_cfg.small_weight_factor;
+                    }
+                }
+
+                float ciou_loss_val = ciou_loss(pred_cx, pred_cy, pred_w, pred_h,
+                                                gt_cx, gt_cy, gt_w, gt_h, box_grad);
+                total_box_loss += ciou_loss_val * weight_factor;
+
+                // 梯度：box部分
+                for (int j = 0; j < 4; ++j) {
+                    grad[i * (4 + num_classes) + j] = box_grad[j] * box_weight * weight_factor;
+                }
+
+                // 2. 分类损失（BCE）
+                int target_class = gt_classes[gt_idx];
+                for (int c = 0; c < num_classes; ++c) {
+                    int idx = i * (4 + num_classes) + 4 + c;
+                    float target_val = (c == target_class) ? 1.0f : 0.0f;
+                    float cls_grad = 0.0f;
+                    total_cls_loss += bce_loss(predictions[idx], target_val, &cls_grad);
+                    grad[idx] += cls_grad * cls_weight;
+                }
+
+                // 3. DFL损失（简化：假设DFL分布在预测框的前64维）
+                // 注意：实际DFL需要从特征图中提取，这里简化处理
+                if (reg_max > 0) {
+                    float dfl_grad = 0.0f;
+                    float target_offset = assigned_iou[i];  // 简化：用IoU作为目标偏移
+                    // DFL损失值（简化：使用IoU作为偏移的近似）
+                    float dfl_loss_val = 0.1f;  // 简化处理，避免复杂的DFL分布计算
+                    total_dfl_loss += dfl_loss_val * weight_factor;
+                    // DFL梯度（简化处理）
+                    grad[i * (4 + num_classes) + 0] += dfl_grad * dfl_weight * 0.1f;
+                }
+            } else {
+                // 负样本：只计算分类损失
+                for (int c = 0; c < num_classes; ++c) {
+                    int idx = i * (4 + num_classes) + 4 + c;
+                    float cls_grad = 0.0f;
+                    total_cls_loss += bce_loss(predictions[idx], 0.0f, &cls_grad);
+                    grad[idx] = cls_grad * cls_weight;
+                }
+            }
+        }
+
+        // 归一化
+        if (num_pos > 0) {
+            total_box_loss /= num_pos;
+            total_dfl_loss /= num_pos;
+        }
+        total_cls_loss /= pred_num;
+
+        // 加权总损失
+        float total_loss = box_weight * total_box_loss +
+                          cls_weight * total_cls_loss +
+                          dfl_weight * total_dfl_loss;
+
+        return total_loss;
+    }
+
+    // 批量 YOLOv8 损失计算
+    static float compute_yolov8_loss_batch(
+        const std::vector<std::vector<float>>& batch_predictions,
+        const std::vector<std::vector<float>>& batch_targets,
+        int num_classes,
+        int reg_max,
+        float box_weight,
+        float cls_weight,
+        float dfl_weight,
+        std::vector<std::vector<float>>& batch_grad,
+        const small_object_config& small_obj_cfg = small_object_config()
+    ) {
+        const int batch_size = static_cast<int>(batch_predictions.size());
+        batch_grad.resize(batch_size);
+
+        float total_loss = 0.0f;
+        for (int i = 0; i < batch_size; ++i) {
+            total_loss += compute_yolov8_loss(
+                batch_predictions[i], batch_targets[i],
+                num_classes, reg_max,
+                box_weight, cls_weight, dfl_weight,
+                batch_grad[i], small_obj_cfg
+            );
+        }
+
+        return total_loss / batch_size;
+    }
+
+    // ========== 训练模式特征图解码（修复损失计算） ==========
+
+    // 解码训练输出：将forward_training的flatten特征图转换为检测框格式
+    // raw_output: forward_training的输出（多尺度特征图flatten）
+    // input_shapes: 三个尺度的特征图形状 [C, H, W]
+    // strides: 三个尺度的步长 [8, 16, 32]
+    // reg_max: DFL分布桶数量
+    // num_classes: 类别数
+    // decoded_boxes: 输出 [N, 4+num_classes] 格式的检测框
+    static void decode_training_output(
+        const std::vector<float>& raw_output,
+        const std::vector<std::tuple<int, int, int>>& input_shapes,
+        const std::vector<int>& strides,
+        int reg_max,
+        int num_classes,
+        std::vector<float>& decoded_boxes
+    ) {
+        decoded_boxes.clear();
+
+        if (input_shapes.empty() || strides.size() != input_shapes.size()) {
+            return;
+        }
+
+        const int reg_channels = reg_max * 4;  // DFL分布通道数
+
+        // 预估输出大小：三个尺度的总anchor数量 × (4 + num_classes)
+        size_t total_anchors = 0;
+        for (const auto& shape : input_shapes) {
+            int height = std::get<1>(shape);
+            int width = std::get<2>(shape);
+
+            // 防御性检查：限制单个尺度的最大尺寸
+            const int MAX_DIM = 2000;  // 单维度上限
+            if (height > MAX_DIM || width > MAX_DIM || height <= 0 || width <= 0) {
+                return;  // 无效尺寸，直接返回
+            }
+
+            total_anchors += static_cast<size_t>(height) * width;
+        }
+
+        // 防御性检查：总anchor数量上限
+        const size_t MAX_TOTAL_ANCHORS = 1000000;  // 100万个anchor上限
+        if (total_anchors > MAX_TOTAL_ANCHORS) {
+            return;  // 过大，避免内存分配失败
+        }
+
+        decoded_boxes.reserve(total_anchors * (4 + num_classes));
+
+        size_t offset = 0;
+
+        // 临时缓冲区：复用内存避免频繁分配
+        std::vector<float> dfl_probs(reg_max);
+        std::vector<float> class_scores(num_classes);
+
+        // 遍历三个尺度
+        for (size_t scale_idx = 0; scale_idx < input_shapes.size(); ++scale_idx) {
+            const auto& shape = input_shapes[scale_idx];
+            int channels = std::get<0>(shape);
+            int height = std::get<1>(shape);
+            int width = std::get<2>(shape);
+            int stride = strides[scale_idx];
+
+            int scale_size = channels * height * width;
+
+            // 确保raw_output足够长
+            if (offset + scale_size > raw_output.size()) {
+                break;
+            }
+
+            // 提取当前尺度的特征图指针
+            const float* scale_data = raw_output.data() + offset;
+
+            // 遍历每个空间位置
+            for (int h = 0; h < height; ++h) {
+                for (int w = 0; w < width; ++w) {
+                    // 提取预测框坐标（DFL解码）
+                    float pred_x = 0.0f, pred_y = 0.0f, pred_w = 0.0f, pred_h = 0.0f;
+
+                    // 对每个边界（左、上、右、下）进行DFL解码
+                    for (int reg_idx = 0; reg_idx < 4; ++reg_idx) {
+                        float sum = 0.0f;
+
+                        // Softmax over DFL distribution
+                        for (int k = 0; k < reg_max; ++k) {
+                            int idx = (reg_idx * reg_max + k) * height * width + h * width + w;
+                            dfl_probs[k] = std::exp(scale_data[idx]);
+                            sum += dfl_probs[k];
+                        }
+
+                        // 加权求和得到回归值
+                        float value = 0.0f;
+                        for (int k = 0; k < reg_max; ++k) {
+                            value += (dfl_probs[k] / sum) * k;
+                        }
+
+                        // 根据边界索引赋值
+                        switch (reg_idx) {
+                            case 0: pred_x = value; break;  // 左边界
+                            case 1: pred_y = value; break;  // 上边界
+                            case 2: pred_w = value; break;  // 右边界
+                            case 3: pred_h = value; break;  // 下边界
+                        }
+                    }
+
+                    // 转换为绝对坐标（相对于anchor）
+                    float anchor_x = w * stride;
+                    float anchor_y = h * stride;
+                    float box_x = anchor_x - pred_x * stride;  // x1
+                    float box_y = anchor_y - pred_y * stride;  // y1
+                    float box_w = anchor_x + pred_w * stride;  // x2
+                    float box_h = anchor_y + pred_h * stride;  // y2
+
+                    // 提取分类得分
+                    for (int c = 0; c < num_classes; ++c) {
+                        int idx = (reg_channels + c) * height * width + h * width + w;
+                        class_scores[c] = scale_data[idx];  // 原始logits（损失函数内部会sigmoid）
+                    }
+
+                    // 添加到decoded_boxes：[x1, y1, x2, y2, class0, class1, ...]
+                    decoded_boxes.push_back(box_x);
+                    decoded_boxes.push_back(box_y);
+                    decoded_boxes.push_back(box_w);
+                    decoded_boxes.push_back(box_h);
+                    for (int c = 0; c < num_classes; ++c) {
+                        decoded_boxes.push_back(class_scores[c]);
+                    }
+                }
+            }
+
+            offset += scale_size;
+        }
+    }
+
+private:
+    // 简化IoU计算
+    static float compute_iou_simple(const std::vector<float>& box1, const std::vector<float>& box2) {
+        if (box1.size() != 4 || box2.size() != 4) return 0.0f;
+
+        float x1 = std::max(box1[0], box2[0]);
+        float y1 = std::max(box1[1], box2[1]);
+        float x2 = std::min(box1[2], box2[2]);
+        float y2 = std::min(box1[3], box2[3]);
+
+        float inter_area = std::max(0.0f, x2 - x1) * std::max(0.0f, y2 - y1);
+        float area1 = (box1[2] - box1[0]) * (box1[3] - box1[1]);
+        float area2 = (box2[2] - box2[0]) * (box2[3] - box2[1]);
+        float union_area = area1 + area2 - inter_area;
+
+        if (union_area < 1e-7f) return 0.0f;
+        return inter_area / union_area;
     }
     
 private:

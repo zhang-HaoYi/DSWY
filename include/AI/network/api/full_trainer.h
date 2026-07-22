@@ -152,8 +152,19 @@ private:
         size_t total = (max_samples > 0)
             ? std::min<size_t>(ds->size(), static_cast<size_t>(max_samples))
             : ds->size();
+
+        print(MES::_inf, "[prepare_data] 开始准备数据 total={}", total);
+
         inputs.clear();
         targets.clear();
+
+        // 防御性检查：限制最大样本数
+        const size_t MAX_SAMPLES = 10000;
+        if (total > MAX_SAMPLES) {
+            print(MES::_war, "[prepare_data] 样本数超过上限，限制为", MAX_SAMPLES);
+            total = MAX_SAMPLES;
+        }
+
         inputs.reserve(total);
         targets.reserve(total);
 

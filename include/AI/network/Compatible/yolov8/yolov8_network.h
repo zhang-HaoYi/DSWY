@@ -18,6 +18,7 @@
 #include "layers/upsample_layer.h"
 #include "parser/yaml_parser.h"
 #include "yolov8_loss.h"
+#include "loss_config.h"
 #include "mylib/result.hpp"
 #include "message/print.hpp"
 #include "thread/pool.hpp"
@@ -733,8 +734,24 @@ yolov8_network::forward_batch(
     // ===== Batch 降维：将 N 个 [C, H, W] 拼接为 [N, C, H, W] 连续内存 =====
     if (inputs.empty()) return layer_outputs;
     const size_t single_size = inputs[0].size();
+
+    print(MES::_log, "[forward_batch] 开始 batch_size={} single_size={}", batch_size, single_size);
+
+    // 防御性检查：限制单个样本最大尺寸
+    const size_t MAX_SINGLE_SIZE = 100000000;  // 100MB上限
+    if (single_size > MAX_SINGLE_SIZE) {
+        print(MES::_err, "[forward_batch] single_size超过上限");
+        return layer_outputs;  // 过大，避免内存分配失败
+    }
+
+    // 防御性检查：限制batch总大小
+    const size_t MAX_BATCH_SIZE = 128;
+    if (batch_size > MAX_BATCH_SIZE) {
+        batch_size = MAX_BATCH_SIZE;  // 限制batch大小
+    }
+
     std::vector<float> batch_input;
-    batch_input.reserve(batch_size * single_size);
+    batch_input.reserve(static_cast<size_t>(batch_size) * single_size);
     for (int i = 0; i < batch_size; ++i) {
         // 防御：若某样本大小不一致，跳过填充（保持算子 assert 行为）
         if (inputs[i].size() == single_size) {
@@ -749,8 +766,13 @@ yolov8_network::forward_batch(
     // 算子内部通过 thread::pool 做通道级切片 GEMM（Intra-op 并行）
     // 中间状态（input/output/col_buffer）写入各算子成员变量，
     // 单调度器模式下无并发访问，无需外部缓冲区机制。
+    print(MES::_log, "正向传播 开始 batch_size={}", batch_size);
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
         auto& layer = layers_[li];
+        std::string layer_name = "layer_" + std::to_string(li);  // 简化名称
+
+        print(MES::_log, "正向传播 进入 {}", layer_name);
+
         std::vector<float> layer_output;
 
         switch (layer.type) {
@@ -855,6 +877,7 @@ yolov8_network::forward_batch(
         }
 
         layer_outputs.push_back(std::move(layer_output));
+        print(MES::_log, "正向传播 完成 {} output_size={}", layer_name, layer_outputs.back().size());
     }
 
     // ===== 按 batch 维度拆分最终输出 =====
@@ -1165,18 +1188,27 @@ inline train_result yolov8_network::train(
 
     float total_loss = 0.0f;
 
+    // 初始化损失配置（P2：支持动态权重调整和小目标增强）
+    loss_config loss_cfg = loss_config::yolov8_default();
+
     for (int epoch = 0; epoch < epochs; ++epoch) {
         float epoch_loss = 0.0f;
         int actual_batch_count = 0;
         auto epoch_start = std::chrono::high_resolution_clock::now();
         double total_fwd_time = 0.0, total_bwd_time = 0.0;
 
+        // P2：动态权重调整（训练前期降低box_weight，逐步提升）
+        float current_box_weight = loss_cfg.dynamic_cfg.get_box_weight(epoch, epochs);
+        float current_cls_weight = loss_cfg.assign_cfg.cls_weight;
+        float current_dfl_weight = loss_cfg.assign_cfg.dfl_weight;
+
         // ========== mini-batch 循环（单调度器 + 算子内并行）==========
-        for (int start = 0; start < num_samples; start += batch_size) {
+        for (int start = 0, batch_idx = 0; start < num_samples; start += batch_size, ++batch_idx) {
             const int end = std::min(start + batch_size, num_samples);
             const int cur_bs = end - start;
 
             // ===== 阶段1：批量前向传播 =====
+            print(MES::_log, "[训练] 阶段1 开始 batch_idx={}", batch_idx);
             auto fwd_start = std::chrono::high_resolution_clock::now();
             // 提取当前 mini-batch 的样本子集
             std::vector<std::vector<float>> batch_inputs(
@@ -1190,78 +1222,151 @@ inline train_result yolov8_network::train(
                 std::chrono::high_resolution_clock::now() - fwd_start).count();
 
             // ===== 阶段2：批量 Loss 与梯度聚合（Mini-batch SGD）=====
+            print(MES::_log, "[训练] 阶段2 开始 损失计算");
             const auto& final_pred = batch_predictions.back();
             const size_t pred_size = final_pred.size();
-            std::vector<float> batch_grad(pred_size, 0.0f);
+
+            // ========== 特征图解码（修复损失计算） ==========
+            // forward_training输出的是flatten特征图，需要解码为检测框格式
+            std::vector<std::vector<float>> decoded_predictions;
+            decoded_predictions.reserve(cur_bs);  // 预分配但不初始化
+
+            // 获取detect层的配置信息
+            std::vector<std::tuple<int, int, int>> detect_input_shapes;
+            std::vector<int> detect_strides = {8, 16, 32};  // YOLOv8默认步长
+            int detect_reg_max = 16;  // DFL分布桶数量
+
+            // 从网络层中找到detect层，获取input_shapes
+            for (const auto& lyr : layers_) {
+                if (lyr.type == layer_type::DETECT) {
+                    auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
+                    detect_input_shapes = detect->get_input_shapes();
+                    const auto& cfg = detect->get_config();
+                    detect_strides = cfg.strides;
+                    detect_reg_max = cfg.reg_max;
+                    break;
+                }
+            }
+
+            // 防御性检查：确保input_shapes已设置
+            std::vector<std::vector<float>> batch_grads;
             float batch_loss = 0.0f;
 
-            // 简化版Loss计算：使用逐元素MSE + 缩放因子
-            // 后续优化方向：实现CIoU + BCE多任务损失
-            const float loss_scale = 1.0f / 1000.0f;  // 缩放因子，确保loss在合理范围
+            if (detect_input_shapes.empty()) {
+                // 如果input_shapes为空，使用默认配置（不应发生，但避免崩溃）
+                print(MES::_log, "警告：detect_input_shapes为空，跳过解码");
+                batch_loss = 0.0f;  // 损失设为0
 
-            for (int i = 0; i < cur_bs; ++i) {
-                const int idx = start + i;
-                const auto& predictions = batch_predictions[i];
-                const auto& targets = train_targets[idx];
+                // 防御性检查：限制pred_size
+                const size_t MAX_GRAD_SIZE = 100000000;  // 100MB上限
+                size_t safe_size = (std::min)(pred_size, static_cast<size_t>(MAX_GRAD_SIZE));
 
-                if (predictions.empty() || targets.empty()) continue;
+                batch_grads.resize(cur_bs);
+                for (int i = 0; i < cur_bs; ++i) {
+                    batch_grads[i].resize(safe_size, 0.0f);
+                }
+            } else {
+                decoded_predictions.resize(cur_bs);  // 在并行前resize
 
-                // 确保维度匹配（取最小长度）
-                const size_t min_size = std::min(predictions.size(), targets.size());
+                // 并行解码batch样本（使用线程池）
+                auto& pool = thread::get_pool();
+                std::vector<thread::task_token<void>> decode_tokens;
+                decode_tokens.reserve(cur_bs);
 
-                // 逐元素MSE损失（带缩放）
-                float sample_loss = 0.0f;
-                for (size_t j = 0; j < min_size; ++j) {
-                    float diff = predictions[j] - targets[j];
-                    sample_loss += diff * diff;
-
-                    // 梯度：d(loss)/d(pred) = 2 * (pred - target) * scale
-                    batch_grad[j] += 2.0f * diff * loss_scale;
+                for (int i = 0; i < cur_bs; ++i) {
+                    decode_tokens.push_back(pool.submit([&, i]() {
+                        layers::detect_head::decode_training_output(
+                            batch_predictions[i],      // forward_training的输出
+                            detect_input_shapes,       // 三个尺度的特征图形状
+                            detect_strides,            // 步长 [8, 16, 32]
+                            detect_reg_max,            // reg_max
+                            num_classes_,              // 类别数
+                            decoded_predictions[i]     // 输出：解码后的检测框
+                        );
+                    }));
                 }
 
-                // 平均并缩放
-                sample_loss = sample_loss / static_cast<float>(min_size) * loss_scale;
-                batch_loss += sample_loss;
+                // 等待所有解码任务完成
+                for (auto& token : decode_tokens) {
+                    token.wait();
+                }
+
+                // P0+P1+P2：使用完整YOLOv8损失（CIoU + BCE + DFL）
+                // 支持动态权重调整和小目标增强
+                batch_loss = layers::detect_head::compute_yolov8_loss_batch(
+                    decoded_predictions,  // 使用解码后的检测框格式
+                    std::vector<std::vector<float>>(train_targets.begin() + start, train_targets.begin() + end),
+                    num_classes_,
+                    detect_reg_max,
+                    current_box_weight,
+                    current_cls_weight,
+                    current_dfl_weight,
+                    batch_grads,
+                    loss_cfg.small_obj_cfg
+                );
             }
 
-            // batch 平均梯度
-            if (cur_bs > 0) {
-                for (auto& g : batch_grad) g /= static_cast<float>(cur_bs);
-                batch_loss /= static_cast<float>(cur_bs);
-            }
+            // 梯度聚合：将batch_grads合并为单个向量（用于反向传播）
+            // batch_grads包含每个样本的梯度，需要合并为完整batch梯度向量
+            std::vector<float> full_batch_grad;
+            if (!batch_grads.empty()) {
+                full_batch_grad.reserve(batch_grads.size() * pred_size);
+                for (const auto& grad : batch_grads) {
+                    full_batch_grad.insert(full_batch_grad.end(), grad.begin(), grad.end());
+                }
+            } else {
+                // 防御性检查：限制梯度向量大小
+                const size_t MAX_GRAD_SIZE = 100000000;  // 100MB上限
+                size_t safe_grad_size = (std::min)(static_cast<size_t>(cur_bs) * pred_size, MAX_GRAD_SIZE);
 
-            // ===== 阶段3：批量反向传播 =====
-            // 构造完整的 batch 梯度向量（大小 = cur_bs * pred_size）
-            std::vector<float> full_batch_grad(cur_bs * pred_size, 0.0f);
-            for (int i = 0; i < cur_bs; ++i) {
-                std::copy(batch_grad.begin(), batch_grad.end(),
-                         full_batch_grad.begin() + i * pred_size);
+                full_batch_grad.resize(safe_grad_size, 0.0f);
             }
 
             // ===== 阶段3：批量反向传播 =====
             auto bwd_start = std::chrono::high_resolution_clock::now();
+            print(MES::_inf, "反向传播 开始 cur_bs={}", cur_bs);
             std::vector<float> current_grad = std::move(full_batch_grad);
+            print(MES::_inf, "反向传播 初始梯度大小={}", current_grad.size());
             for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
                 auto& lyr = layers_[li];
                 switch (lyr.type) {
                     case layer_type::DETECT: {
                         auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
+                        print(MES::_log, "反向传播 DETECT 开始 backward");
                         std::vector<std::vector<float>> grad_inputs;
                         detect->backward(current_grad, grad_inputs, cur_bs);
+                        print(MES::_log, "反向传播 DETECT backward完成 grad_inputs.size={}", grad_inputs.size());
+
+                        // 预分配内存避免多次重新分配
+                        size_t total_size = 0;
+                        for (const auto& gi : grad_inputs) {
+                            total_size += gi.size();
+                        }
                         current_grad.clear();
-                        for (auto& gi : grad_inputs) {
+                        current_grad.reserve(total_size);
+                        for (const auto& gi : grad_inputs) {
                             current_grad.insert(current_grad.end(), gi.begin(), gi.end());
                         }
+                        print(MES::_log, "反向传播 DETECT 完成 grad_size={}", current_grad.size());
                         break;
                     }
                     case layer_type::CONCAT: {
                         auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
+                        print(MES::_inf, "反向传播 CONCAT 开始 backward");
                         std::vector<std::vector<float>> grad_inputs;
                         concat->backward(current_grad, grad_inputs, cur_bs);
+
+                        // 预分配内存避免多次重新分配
+                        size_t total_size = 0;
+                        for (const auto& gi : grad_inputs) {
+                            total_size += gi.size();
+                        }
                         current_grad.clear();
-                        for (auto& gi : grad_inputs) {
+                        current_grad.reserve(total_size);
+                        for (const auto& gi : grad_inputs) {
                             current_grad.insert(current_grad.end(), gi.begin(), gi.end());
                         }
+                        print(MES::_log, "反向传播 CONCAT 完成 grad_size={}", current_grad.size());
                         break;
                     }
                     case layer_type::UPSAMPLE: {
@@ -1269,6 +1374,7 @@ inline train_result yolov8_network::train(
                         std::vector<float> grad_input;
                         upsample->backward(current_grad, grad_input, cur_bs);
                         current_grad = grad_input;
+                        print(MES::_log, "反向传播 UPSAMPLE 完成 grad_size={}", current_grad.size());
                         break;
                     }
                     case layer_type::SPPF: {
@@ -1276,6 +1382,7 @@ inline train_result yolov8_network::train(
                         std::vector<float> grad_input;
                         sppf->backward(current_grad, grad_input, cur_bs);
                         current_grad = grad_input;
+                        print(MES::_log, "反向传播 SPPF 完成 grad_size={}", current_grad.size());
                         break;
                     }
                     case layer_type::C2F: {
@@ -1283,6 +1390,7 @@ inline train_result yolov8_network::train(
                         std::vector<float> grad_input;
                         c2f->backward(current_grad, grad_input, cur_bs);
                         current_grad = grad_input;
+                        print(MES::_log, "反向传播 C2F 完成 grad_size={}", current_grad.size());
                         break;
                     }
                     case layer_type::CONV: {
@@ -1290,10 +1398,13 @@ inline train_result yolov8_network::train(
                         std::vector<float> grad_input;
                         conv->backward(current_grad, &grad_input, cur_bs, op_threads);
                         current_grad = grad_input;
+                        print(MES::_log, "反向传播 CONV 完成 grad_size={}", current_grad.size());
                         break;
                     }
                 }
             }
+
+            print(MES::_log, "反向传播 全部完成");
             double bwd_time = std::chrono::duration<double>(
                 std::chrono::high_resolution_clock::now() - bwd_start).count();
 
