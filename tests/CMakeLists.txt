@@ -510,3 +510,10 @@ if(MYLIB_PARSER_ENABLE_JS)
     target_link_libraries(test_ui_html_js_animation PRIVATE qjs)
     add_test(NAME test_ui_html_js_animation COMMAND test_ui_html_js_animation)
 endif()
+
+# AI调度器测试
+mylib_add_executable(
+    NAME test_scheduler
+    SOURCES test_scheduler.cpp
+    DEPENDS ai_network thread
+)
