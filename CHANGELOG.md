@@ -7,6 +7,33 @@
 
 ---
 
+## [2026-07-22] (4) - **YOLOv8 DAG 前向传播修复：input/output 成员变量保存**
+
+### 🐛 Bug 修复
+- **DAG 前向传播未保存 input/output 成员变量**
+  - 问题：`register_dag_forward_conv` 使用 `forward_prepare_batch` 和 `forward_slice`，输出写入 `layer_outputs`，但未保存到层的 `input` 和 `output` 成员变量
+  - 影响：反向传播时 `conv->input.size=0 output.size=0`，导致内存访问错误
+  - 修复：在 `prepare_fn` 中保存 `conv->input` 和 `conv->output`，`subtask_fn` 使用已保存的 `conv->input`
+
+### 🔧 代码改进
+- **为 C2F、SPPF、upsample 层添加 input/output 公开成员变量**
+  - 统一各层的接口，方便 DAG 前向传播保存输入输出
+- **权重更新改为串行执行**
+  - 避免并发权重更新导致的潜在内存访问冲突
+  - 权重更新本身计算量小，串行执行对性能影响不大
+- **清理调试日志**
+  - 反向传播详细日志降级为 LOG 级别
+  - 权重更新日志降级为 LOG 级别
+  - 保留批次进度和 Epoch 结果为 INF 级别
+
+### 📁 文件变更
+- 修改：`include/AI/network/Compatible/yolov8/yolov8_network.h`
+- 修改：`include/AI/network/Compatible/yolov8/layers/c2f_layer.h`
+- 修改：`include/AI/network/Compatible/yolov8/layers/sppf_layer.h`
+- 修改：`include/AI/network/Compatible/yolov8/layers/upsample_layer.h`
+
+---
+
 ## [2026-07-22] (3) - **bitmap_manager 负载感知接入：decide_subtask_count 全线启用**
 
 ### 🚀 功能接入

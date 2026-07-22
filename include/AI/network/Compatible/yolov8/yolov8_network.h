@@ -1583,30 +1583,17 @@ inline train_result yolov8_network::train(
 
             // ===== 阶段3：批量反向传播 =====
             auto bwd_start = std::chrono::high_resolution_clock::now();
-            print(MES::_inf, "反向传播 开始 cur_bs={} layers_count={}", cur_bs, layers_.size());
+            print(MES::_log, "反向传播 开始 cur_bs={}", cur_bs);
             std::vector<float> current_grad = std::move(full_batch_grad);
-            print(MES::_inf, "反向传播 初始梯度大小={}", current_grad.size());
+            
             for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
                 auto& lyr = layers_[li];
-                // 调试：打印每层的类型
-                const char* type_name = "UNKNOWN";
-                switch (lyr.type) {
-                    case layer_type::CONV: type_name = "CONV"; break;
-                    case layer_type::C2F: type_name = "C2F"; break;
-                    case layer_type::SPPF: type_name = "SPPF"; break;
-                    case layer_type::CONCAT: type_name = "CONCAT"; break;
-                    case layer_type::UPSAMPLE: type_name = "UPSAMPLE"; break;
-                    case layer_type::DETECT: type_name = "DETECT"; break;
-                }
-                print(MES::_log, "反向传播 层 li={} type={} layer_ptr={}", li, type_name, (void*)lyr.layer_ptr.get());
 
                 switch (lyr.type) {
                     case layer_type::DETECT: {
                         auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
-                        print(MES::_log, "反向传播 DETECT 开始 backward");
                         std::vector<std::vector<float>> grad_inputs;
                         detect->backward(current_grad, grad_inputs, cur_bs);
-                        print(MES::_log, "反向传播 DETECT backward完成 grad_inputs.size={}", grad_inputs.size());
 
                         // 预分配内存避免多次重新分配
                         size_t total_size = 0;
@@ -1618,39 +1605,14 @@ inline train_result yolov8_network::train(
                         for (const auto& gi : grad_inputs) {
                             current_grad.insert(current_grad.end(), gi.begin(), gi.end());
                         }
-                        print(MES::_log, "反向传播 DETECT 完成 grad_size={}", current_grad.size());
                         break;
                     }
                     case layer_type::CONCAT: {
-                        // 安全检查：确保 layer_ptr 有效
-                        if (!lyr.layer_ptr) {
-                            print(MES::_err, "反向传播 CONCAT 错误: layer_ptr 为空 layer_idx={}", li);
-                            break;
-                        }
                         auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
-                        if (!concat) {
-                            print(MES::_err, "反向传播 CONCAT 错误: static_pointer_cast 失败 layer_idx={}", li);
-                            break;
-                        }
-                        auto [out_c, out_h, out_w] = concat->get_output_shape();
-                        print(MES::_inf, "反向传播 CONCAT 开始 backward layer_idx={} input_count={} out_shape=({},{},{})",
-                              li, concat->get_input_count(), out_c, out_h, out_w);
-                        print(MES::_log, "反向传播 CONCAT 输入梯度大小={}", current_grad.size());
-
-                        // 打印 input_shapes_ 详情
-                        const auto& input_shapes = concat->get_input_shapes();
-                        const auto& channel_offsets = concat->get_channel_offsets();
-                        for (size_t i = 0; i < input_shapes.size(); ++i) {
-                            auto [c, h, w] = input_shapes[i];
-                            int offset = (i < channel_offsets.size()) ? channel_offsets[i] : -1;
-                            print(MES::_log, "反向传播 CONCAT input_shapes[{}]=({},{},{}) offset={}", i, c, h, w, offset);
-                        }
-
-                        print(MES::_log, "反向传播 CONCAT 准备调用 backward batch_size={}", cur_bs);
+                        if (!concat) break;
 
                         std::vector<std::vector<float>> grad_inputs;
                         concat->backward(current_grad, grad_inputs, cur_bs);
-                        print(MES::_log, "反向传播 CONCAT backward完成 grad_inputs.size={}", grad_inputs.size());
 
                         // 预分配内存避免多次重新分配
                         size_t total_size = 0;
@@ -1662,7 +1624,6 @@ inline train_result yolov8_network::train(
                         for (const auto& gi : grad_inputs) {
                             current_grad.insert(current_grad.end(), gi.begin(), gi.end());
                         }
-                        print(MES::_log, "反向传播 CONCAT 完成 grad_size={}", current_grad.size());
                         break;
                     }
                     case layer_type::UPSAMPLE: {
@@ -1670,7 +1631,6 @@ inline train_result yolov8_network::train(
                         std::vector<float> grad_input;
                         upsample->backward(current_grad, grad_input, cur_bs);
                         current_grad = grad_input;
-                        print(MES::_log, "反向传播 UPSAMPLE 完成 grad_size={}", current_grad.size());
                         break;
                     }
                     case layer_type::SPPF: {
@@ -1678,7 +1638,6 @@ inline train_result yolov8_network::train(
                         std::vector<float> grad_input;
                         sppf->backward(current_grad, grad_input, cur_bs);
                         current_grad = grad_input;
-                        print(MES::_log, "反向传播 SPPF 完成 grad_size={}", current_grad.size());
                         break;
                     }
                     case layer_type::C2F: {
@@ -1686,79 +1645,42 @@ inline train_result yolov8_network::train(
                         std::vector<float> grad_input;
                         c2f->backward(current_grad, grad_input, cur_bs);
                         current_grad = grad_input;
-                        print(MES::_log, "反向传播 C2F 完成 grad_size={}", current_grad.size());
                         break;
                     }
                     case layer_type::CONV: {
                         auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                        print(MES::_log, "反向传播 CONV 开始 backward li={} grad_input_size={}", li, current_grad.size());
                         std::vector<float> grad_input;
                         auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
                         int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels);
                         conv->backward(current_grad, &grad_input, cur_bs, bwd_threads);
-                        print(MES::_log, "反向传播 CONV backward完成 grad_output_size={}", grad_input.size());
                         current_grad = std::move(grad_input);
-                        print(MES::_log, "反向传播 CONV 完成 grad_size={}", current_grad.size());
                         break;
                     }
                 }
             }
 
-            print(MES::_log, "反向传播 全部完成");
+            print(MES::_log, "反向传播 完成");
             double bwd_time = std::chrono::duration<double>(
                 std::chrono::high_resolution_clock::now() - bwd_start).count();
 
-            // ===== 阶段4：权重更新（DAG 并行，各层无依赖）=====
-            print(MES::_inf, "权重更新 开始");
-            if (!layers_.empty()) {
-                // 等待所有反向传播任务完成
-                auto& ai_sched = AI::network::core::ai_scheduler::get_instance();
-                ai_sched.wait_all();
-                
-                dag_scheduler_.reset();
-                std::vector<std::vector<int>> empty_deps(layers_.size());
-                dag_scheduler_.init(static_cast<int>(layers_.size()), empty_deps);
-
-                for (int wi = 0; wi < static_cast<int>(layers_.size()); ++wi) {
-                    auto& lyr = layers_[static_cast<size_t>(wi)];
-                    if (lyr.type == layer_type::CONV) {
-                        auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                        auto& wu_sched = AI::network::core::ai_scheduler::get_instance();
-                        int wu_threads = wu_sched.bitmap().decide_subtask_count(conv->out_channels);
-                        dag_scheduler_.set_node_fn(wi,
-                            [wi](int) {
-                                print(MES::_log, "权重更新 CONV 层{} 开始", wi);
-                            },
-                            [conv, learning_rate](int sid, int total) {
-                                conv->update_weights_slice(learning_rate, sid, total);
-                            },
-                            wu_threads);
-                    } else if (lyr.type == layer_type::C2F) {
-                        auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
-                        dag_scheduler_.set_node_fn(wi,
-                            [wi](int) {
-                                print(MES::_log, "权重更新 C2F 层{} 开始", wi);
-                            },
-                            [c2f, learning_rate](int sid, int total) {
-                                c2f->update_weights_slice(learning_rate, sid, total);
-                            },
-                            op_threads);
-                    } else if (lyr.type == layer_type::SPPF) {
-                        auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
-                        dag_scheduler_.set_node_fn(wi,
-                            [wi](int) {
-                                print(MES::_log, "权重更新 SPPF 层{} 开始", wi);
-                            },
-                            [sppf, learning_rate](int sid, int total) {
-                                sppf->update_weights_slice(learning_rate, sid, total);
-                            },
-                            op_threads);
-                    } else {
-                        dag_scheduler_.set_node_fn(wi, nullptr, nullptr, 0);
-                    }
+            // ===== 阶段4：权重更新（逐层串行更新）=====
+            print(MES::_log, "权重更新 开始");
+            // 等待所有反向传播任务完成
+            auto& ai_sched = AI::network::core::ai_scheduler::get_instance();
+            ai_sched.wait_all();
+            
+            for (int wi = 0; wi < static_cast<int>(layers_.size()); ++wi) {
+                auto& lyr = layers_[static_cast<size_t>(wi)];
+                if (lyr.type == layer_type::CONV) {
+                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                    conv->update_weights(learning_rate);
+                } else if (lyr.type == layer_type::C2F) {
+                    auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                    c2f->update_weights(learning_rate);
+                } else if (lyr.type == layer_type::SPPF) {
+                    auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                    sppf->update_weights(learning_rate);
                 }
-                dag_scheduler_.execute();
-                dag_scheduler_.wait();
             }
             print(MES::_log, "权重更新 完成");
 

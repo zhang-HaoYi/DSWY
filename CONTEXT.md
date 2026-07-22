@@ -7,7 +7,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 | 维度 | 状态 |
 |------|------|
 | 最新版本 | 1.12.0 (2026-07-22) |
-| 活跃开发 | **bitmap_manager 负载感知全线接入**：dag_scheduler 集成 bitmap、decide_subtask_count 全线启用（forward/backward/权重更新），首次实现线程池并发洪水的软件层面控制 |
+| 活跃开发 | **YOLOv8 DAG 前向传播修复**：解决 input/output 成员变量未保存问题，为 C2F/SPPF/upsample 层添加公开成员变量，权重更新改为串行执行 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | **YOLOv8训练Loss为简化版**：当前使用逐元素MSE，后续需实现完整CIoU+BCE+DFL多任务损失 |
 
