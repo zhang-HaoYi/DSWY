@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <vector>
 
 namespace AI {
@@ -74,6 +75,16 @@ public:
                      int num_subtasks);
 
     /**
+     * 设置节点权重（计算量加权调度）
+     * 权重越大表示计算量越大（FLOPs越高），优先调度执行。
+     * 必须在 init() 之后、execute() 之前调用。
+     * 默认权重为 0。
+     * @param node_index 节点索引
+     * @param weight     权重值（越大越优先）
+     */
+    void set_node_weight(int node_index, int weight);
+
+    /**
      * 以DAG并行执行所有节点
      * 非阻塞返回(wait()阻塞等待完成)
      */
@@ -109,6 +120,7 @@ private:
         std::function<void(int)> prepare_fn;     // 准备函数(inter-op中同步执行)
         std::function<void(int,int)> subtask_fn; // 子任务函数(intra-op中执行)
         int num_subtasks = 0;                    // 子任务总数
+        int weight = 0;                          // 节点权重（FLOPs 加权）
         std::atomic<int> pending_subtasks{0};    // CAS提交守卫（0=未提交, -1=已提交）
 
         node_state() = default;
@@ -125,6 +137,19 @@ private:
         std::atomic<int> completed_count{0};
         int total_nodes = 0;
         bitmap_manager* bitmap_ = nullptr; // 位图管理器（可选，任务计数追踪）
+
+        // 优先级队列：按权重降序排列（高 FLOPs 节点优先）
+        // 比较器：权重相同时按节点索引升序（FIFO 保序）
+        struct ready_node_cmp {
+            bool operator()(const std::pair<int, int>& a,
+                            const std::pair<int, int>& b) const {
+                if (a.first != b.first) return a.first < b.first; // 权重升序（堆顶最大）
+                return a.second > b.second; // 权重相同：索引大的排后面
+            }
+        };
+        std::priority_queue<std::pair<int, int>,
+                            std::vector<std::pair<int, int>>,
+                            ready_node_cmp> ready_nodes_;
 
         // wait()同步
         std::mutex cv_mutex;

@@ -69,6 +69,18 @@ void dag_scheduler::set_node_fn(int node_index,
 }
 
 // ============================================================================
+// 设置节点权重（计算量加权调度）
+// ============================================================================
+
+void dag_scheduler::set_node_weight(int node_index, int weight) {
+    assert(state_ && "dag_scheduler not initialized");
+    assert(node_index >= 0 &&
+           node_index < static_cast<int>(state_->nodes.size()));
+
+    state_->nodes[static_cast<size_t>(node_index)]->weight = weight;
+}
+
+// ============================================================================
 // 执行: 提交所有根节点(prereq_count==0)为inter-op任务
 // ============================================================================
 
@@ -84,12 +96,19 @@ void dag_scheduler::execute() {
         pool.init();
     }
 
-    // 提交所有根节点(无前置依赖)
+    // 收集所有根节点到优先级队列
     for (int i = 0; i < state_->total_nodes; ++i) {
         auto& np = state_->nodes[static_cast<size_t>(i)];
         if (np && np->prereq_count.load(std::memory_order_acquire) == 0) {
-            submit_node(state_, i);
+            state_->ready_nodes_.emplace(np->weight, i);
         }
+    }
+
+    // 按权重降序提交（高 FLOPs 节点优先）
+    while (!state_->ready_nodes_.empty()) {
+        auto [weight, idx] = state_->ready_nodes_.top();
+        state_->ready_nodes_.pop();
+        submit_node(state_, idx);
     }
 }
 
@@ -112,6 +131,10 @@ void dag_scheduler::wait() {
 // ============================================================================
 
 void dag_scheduler::reset() {
+    // 清空优先级队列
+    if (state_) {
+        state_->ready_nodes_ = decltype(state_->ready_nodes_){};
+    }
     state_.reset();
 }
 
@@ -166,7 +189,7 @@ void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
                 if (state->bitmap_) {
                     state->bitmap_->on_task_submitted(task_tag::INTRA_OP);
                 }
-                thread::get_pool().submit([state, node_index, s, total, counter]() {
+                thread::get_pool().submit_lightweight([state, node_index, s, total, counter]() {
                     auto& n = state->nodes[static_cast<size_t>(node_index)];
                     if (n->subtask_fn) {
                         n->subtask_fn(s, total);
@@ -212,8 +235,16 @@ void dag_scheduler::on_node_complete(std::shared_ptr<shared_state> state,
         auto& dep = state->nodes[static_cast<size_t>(dep_idx)];
         int prev = dep->prereq_count.fetch_sub(1, std::memory_order_acq_rel);
         if (prev == 1) {
-            submit_node(state, dep_idx);
+            // 节点就绪：推入优先级队列（按权重排序）
+            state->ready_nodes_.emplace(dep->weight, dep_idx);
         }
+    }
+
+    // 从优先级队列提交就绪节点（高 FLOPs 优先）
+    while (!state->ready_nodes_.empty()) {
+        auto [weight, idx] = state->ready_nodes_.top();
+        state->ready_nodes_.pop();
+        submit_node(state, idx);
     }
 
     // 更新整体完成进度

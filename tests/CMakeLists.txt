@@ -544,6 +544,13 @@ mylib_add_executable(
     DEPENDS ai_network thread debug_test
 )
 
+# DAG调度器优先级增强测试
+mylib_add_executable(
+    NAME test_dag_priority_scheduling
+    SOURCES test_dag_priority_scheduling.cpp
+    DEPENDS ai_network thread debug_test
+)
+
 # forward_batch_slice 单元测试
 mylib_add_executable(
     NAME test_batch_slice
