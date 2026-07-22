@@ -86,7 +86,12 @@ public:
         }
     }
 
-    // 线程安全前向：不碰成员变量
+    /**
+     * @deprecated 已废弃 - 线程安全前向接口已改用 DAG 模式
+     *
+     * 替代方案：使用 forward() 写入成员变量 output
+     */
+    [[deprecated("请使用 forward() 或 DAG 接口")]]
     void forward_to(const std::vector<float>& input, int batch_size,
                     std::vector<float>& output,
                     std::vector<float>& buf_cv1_out,
@@ -318,7 +323,12 @@ public:
         batch_output = cv2_->output;
     }
 
-    // 线程安全前向：所有中间缓冲区由调用者提供，不碰成员变量
+    /**
+     * @deprecated 已废弃 - 线程安全前向接口已改用 DAG 模式
+     *
+     * 替代方案：使用 forward() 写入成员变量 output
+     */
+    [[deprecated("请使用 forward() 或 DAG 接口")]]
     void forward_to(const std::vector<float>& batch_input, int batch_size,
                     std::vector<float>& batch_output,
                     std::vector<float>& buf_cv1_out,

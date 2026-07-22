@@ -1478,6 +1478,8 @@ inline train_result yolov8_network::train(
             const int end = std::min(start + batch_size, num_samples);
             const int cur_bs = end - start;
 
+            print(MES::_log, "[训练] 开始 batch_idx={} start={} cur_bs={}", batch_idx, start, cur_bs);
+
             // ===== 阶段1：批量前向传播 =====
             print(MES::_log, "[训练] 阶段1 开始 batch_idx={}", batch_idx);
             auto fwd_start = std::chrono::high_resolution_clock::now();
@@ -1626,9 +1628,7 @@ inline train_result yolov8_network::train(
 
             // ===== 阶段4：权重更新（逐层串行更新）=====
             print(MES::_log, "权重更新 开始");
-            // 等待所有反向传播任务完成
-            auto& ai_sched = AI::network::core::ai_scheduler::get_instance();
-            ai_sched.wait_all();
+            // 反向传播已通过 dag_scheduler_.wait() 完成等待，无需额外同步
             
             for (int wi = 0; wi < static_cast<int>(layers_.size()); ++wi) {
                 auto& lyr = layers_[static_cast<size_t>(wi)];

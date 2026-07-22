@@ -54,7 +54,12 @@ public:
         output_ = batch_output;
     }
 
-    // 线程安全前向：不存储 input_/output_
+    /**
+     * @deprecated 已废弃 - 线程安全前向接口已改用 DAG 模式
+     *
+     * 替代方案：使用 forward() 写入成员变量 output_
+     */
+    [[deprecated("请使用 forward() 或 DAG 接口")]]
     void forward_to(const std::vector<float>& batch_input,
                     std::vector<float>& batch_output, int batch_size) {
         int output_size = batch_size * channels_ * output_height_ * output_width_;

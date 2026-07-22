@@ -65,7 +65,17 @@ public:
     auto submit_intra(F&& func, Args&&... args)
         -> ai_task_token<std::invoke_result_t<F, Args...>>;
 
-    // 等待所有 AI 任务完成（基于 pending_count_ 计数器）
+    /**
+     * @deprecated 已废弃 - AI调度器现为纯逻辑层，不追踪任务计数
+     * 
+     * 原因：
+     * - dag_scheduler 直接使用 thread::pool::submit()
+     * - pending_count_ 不再被正确维护
+     * - 调用此方法会立即返回（pending_count_ 永远为 0）
+     * 
+     * 替代方案：直接使用 dag_scheduler::wait() 或 thread::pool::wait()
+     */
+    [[deprecated("AI调度器现为纯逻辑层，请使用 dag_scheduler::wait() 或 thread::pool::wait()")]]
     void wait_all();
 
     // 获取位图管理器

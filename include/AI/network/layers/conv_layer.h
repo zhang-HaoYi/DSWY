@@ -65,8 +65,19 @@ public:
     void forward_cpu(const std::vector<float>& batch_input, int batch_size, int num_threads = 1);
     void forward_gpu(const std::vector<float>& batch_input, int batch_size);
 
-    // 线程安全前向：输出写到 external_output，不碰成员 output/input/col_buffer
-    // num_threads: 通道级并行线程数，1=串行，>1=按输出通道切片并行 GEMM
+    /**
+     * @deprecated 已废弃 - 线程安全前向接口已改用 DAG 模式
+     *
+     * 原因：
+     * - DAG 调度器使用 forward_prepare_batch + forward_slice 模式
+     * - 此方法需要外部提供缓冲区，管理复杂
+     * - 新代码应使用 forward() 或 DAG 接口
+     *
+     * 替代方案：
+     * - 使用 forward() 写入成员变量 output
+     * - 使用 forward_prepare_batch() + forward_slice() 配合 DAG 调度
+     */
+    [[deprecated("请使用 forward() 或 DAG 接口 forward_prepare_batch/forward_slice")]]
     void forward_to(const std::vector<float>& batch_input, int batch_size,
                     std::vector<float>& external_output,
                     std::vector<float>& external_col_buffer,
