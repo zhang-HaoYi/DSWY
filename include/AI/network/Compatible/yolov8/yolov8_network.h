@@ -689,7 +689,7 @@ inline void yolov8_network::register_dag_forward_conv(int li,
     auto& sched = AI::network::core::ai_scheduler::get_instance();
     int num_subtasks = sched.bitmap().decide_subtask_count(conv->out_channels);
 
-    // 使用原子计数器追踪子任务完成，最后一个完成的子任务更新 conv->output
+    // 原子计数器：最后一个完成的子任务将 conv->output 同步回 layer_outputs
     auto subtask_done = std::make_shared<std::atomic<int>>(0);
 
     dag_scheduler_.set_node_fn(li,
@@ -697,24 +697,25 @@ inline void yolov8_network::register_dag_forward_conv(int li,
         [this, conv, li, &layer_outputs, batch_size, num_subtasks](int) {
             auto& layer_def = this->layers_[static_cast<size_t>(li)];
             std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
-            // 保存输入到成员变量，供反向传播使用
             conv->input = input;
+            // 确保 conv->output 大小正确
+            conv->output.resize(layer_outputs[static_cast<size_t>(li) + 1].size(), 0.0f);
             conv->forward_prepare_batch(input, batch_size,
-                                        layer_outputs[static_cast<size_t>(li) + 1],
+                                        conv->output,
                                         const_cast<std::vector<float>&>(conv->col_buffer));
-            // 无子任务时直接更新 conv->output
+            // 无子任务时直接同步到 layer_outputs
             if (num_subtasks == 0) {
-                conv->output = layer_outputs[static_cast<size_t>(li) + 1];
+                layer_outputs[static_cast<size_t>(li) + 1] = conv->output;
             }
         },
-        // subtask_fn (在 inter-op 子任务中执行)
+        // subtask_fn: forward_slice 直接写入 conv->output
         [this, conv, li, &layer_outputs, batch_size, subtask_done, num_subtasks](int slice_id, int total) {
             conv->forward_slice(slice_id, total, conv->input, batch_size,
-                                layer_outputs[static_cast<size_t>(li) + 1],
+                                conv->output,
                                 const_cast<std::vector<float>&>(conv->col_buffer));
-            // 最后一个完成的子任务更新 conv->output（layer_outputs[li+1] 已包含完整输出）
+            // 最后一个完成的子任务将 conv->output 同步回 layer_outputs
             if (subtask_done->fetch_add(1) + 1 == num_subtasks) {
-                conv->output = layer_outputs[static_cast<size_t>(li) + 1];
+                layer_outputs[static_cast<size_t>(li) + 1] = conv->output;
             }
         },
         num_subtasks
@@ -1259,6 +1260,20 @@ inline void yolov8_network::backward_dag(
     dag_scheduler_.set_bitmap(&sched.bitmap());
 
     // 5. 注册各层为 DAG 反向传播节点
+    for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
+        auto& layer = layers_[static_cast<size_t>(li)];
+
+        switch (layer.type) {
+            case layer_type::CONV: {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                print(MES::_log, "[backward_dag] CONV[{}] in_ch={} out_ch={} in_h={} in_w={} out_h={} out_w={} input.size()={} output.size()={}",
+                      li, conv->in_channels, conv->out_channels, conv->input_height, conv->input_width,
+                      conv->output_height, conv->output_width, conv->input.size(), conv->output.size());
+                break;
+            }
+            default: break;
+        }
+    }
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
         // 跳过没有消费者的层（backward_pending_ == 0 但无依赖 → 根节点或孤立节点）
         // 根节点（如 DETECT）backward_pending_ == 0，仍需注册以触发反向传播
