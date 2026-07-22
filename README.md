@@ -2,12 +2,23 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.8.8
-**更新日期**: 2026-07-21
+**版本**: 1.10.0
+**更新日期**: 2026-07-22
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-07-22] - AI调度器：Inter-op/Intra-op分离架构
+- 🚀 **架构升级**：在AI网络模块中实现Inter-op/Intra-op分离调度器
+  - **任务结构体 (ai_task)**：支持任务标签化和唯一ID生成
+  - **Work-Stealing双端队列 (stealing_deque)**：无锁并发访问，支持动态扩展
+  - **位图管理器 (bitmap_manager)**：事件驱动的线程角色动态调整
+  - **AI调度器 (ai_scheduler)**：包装物理线程池，管理Inter-op/Intra-op任务分配
+  - **避免嵌套死锁**：Inter-op线程绝不阻塞等待Intra-op子任务
+- 🎯 **设计原则**：主体静态分配（80% Intra-op / 20% Inter-op）、事件驱动动态调整、Work-Stealing负载均衡
+- ✅ 单元测试通过（stealing_deque、bitmap_manager、ai_scheduler）
+- 📐 架构设计文档：`docs/compose/specs/2026-07-22-inter-intra-op-scheduler-design.md`
 
 ### [2026-07-21] - YOLOv8 线程架构重构：单调度器 + 算子内并行
 - 🚀 **架构重构**：废除"一个样本一个线程"外层线程分发模式，建立"单调度器 + 算子内并行"架构
