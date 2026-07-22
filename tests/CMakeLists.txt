@@ -156,6 +156,15 @@ mylib_add_executable(
 target_compile_options(test_yolov8_backward_dag PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_yolov8_backward_dag COMMAND test_yolov8_backward_dag)
 
+# YOLOv8 weight_update_dag 权重更新 DAG 并行调度测试
+mylib_add_executable(
+    NAME test_yolov8_weight_update_dag
+    SOURCES test_yolov8_weight_update_dag.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_yolov8_weight_update_dag PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_yolov8_weight_update_dag COMMAND test_yolov8_weight_update_dag)
+
 # GPU 后端完整功能测试（RHI 多后端验证，使用 debug::test 框架）
 mylib_add_executable(
     NAME test_all_gpu

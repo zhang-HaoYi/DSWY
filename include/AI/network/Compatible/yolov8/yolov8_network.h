@@ -183,6 +183,13 @@ public:
     // 要求：必须在 forward_batch 之后调用（各层 input/output 成员变量已保存）
     void backward_dag(const std::vector<float>& current_grad, int batch_size);
 
+    // 权重更新 DAG：将所有层的权重更新注册为无依赖的并行节点，
+    // 使用 DAG 调度器并行执行各层权重更新。
+    // 各层权重更新无相互依赖，可完全并行化。
+    // learning_rate: 学习率
+    // num_threads: 每层权重更新的并行线程数（默认使用调度器核心线程数）
+    void weight_update_dag(float learning_rate, int num_threads = 0);
+
     // 设置训练模式
     void set_training_mode(bool training) { training_ = training; }
 
@@ -1528,6 +1535,83 @@ inline std::vector<int> yolov8_network::find_consumers(int li) const {
         }
     }
     return consumers;
+}
+
+// ========== 权重更新 DAG 并行调度 ==========
+
+// 权重更新 DAG：将所有层的权重更新注册为无依赖的并行节点，
+// 使用 DAG 调度器并行执行各层权重更新。
+// 各层权重更新无相互依赖，可完全并行化。
+inline void yolov8_network::weight_update_dag(float learning_rate, int num_threads) {
+    if (layers_.empty()) return;
+
+    // 确定线程数：默认使用调度器核心线程数
+    if (num_threads <= 0) {
+        auto& sched = AI::network::core::ai_scheduler::get_instance();
+        num_threads = static_cast<int>(sched.core_threads());
+    }
+
+    print(MES::_log, "[weight_update_dag] 开始 num_threads={}", num_threads);
+
+    // 1. 重置 DAG 调度器
+    dag_scheduler_.reset();
+
+    // 2. 构建空依赖图（所有层独立，无依赖关系）
+    std::vector<std::vector<int>> empty_deps(layers_.size());
+    dag_scheduler_.init(static_cast<int>(layers_.size()), empty_deps);
+
+    // 关联位图管理器（用于负载感知的切片数决策）
+    { auto& sched = AI::network::core::ai_scheduler::get_instance();
+      dag_scheduler_.set_bitmap(&sched.bitmap()); }
+
+    // 3. 注册各层为 DAG 权重更新节点
+    for (int wi = 0; wi < static_cast<int>(layers_.size()); ++wi) {
+        auto& lyr = layers_[static_cast<size_t>(wi)];
+
+        switch (lyr.type) {
+            case layer_type::CONV: {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                // 使用位图管理器决定每层的并行切片数
+                auto& sched = AI::network::core::ai_scheduler::get_instance();
+                int wu_slices = sched.bitmap().decide_subtask_count(conv->out_channels);
+                dag_scheduler_.set_node_fn(wi, nullptr,
+                    [conv, learning_rate](int sid, int total) {
+                        conv->update_weights_slice(learning_rate, sid, total);
+                    },
+                    wu_slices);
+                break;
+            }
+            case layer_type::C2F: {
+                auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                dag_scheduler_.set_node_fn(wi, nullptr,
+                    [c2f, learning_rate](int sid, int total) {
+                        c2f->update_weights_slice(learning_rate, sid, total);
+                    },
+                    num_threads);
+                break;
+            }
+            case layer_type::SPPF: {
+                auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                dag_scheduler_.set_node_fn(wi, nullptr,
+                    [sppf, learning_rate](int sid, int total) {
+                        sppf->update_weights_slice(learning_rate, sid, total);
+                    },
+                    num_threads);
+                break;
+            }
+            default: {
+                // UPSAMPLE/CONCAT/DETECT 无可训练参数，注册空节点
+                dag_scheduler_.set_node_fn(wi, nullptr, nullptr, 0);
+                break;
+            }
+        }
+    }
+
+    // 4. DAG 并行执行权重更新
+    dag_scheduler_.execute();
+    dag_scheduler_.wait();
+
+    print(MES::_log, "[weight_update_dag] 完成");
 }
 
 // ========== network_base 接口实现 ==========
