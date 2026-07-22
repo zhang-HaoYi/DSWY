@@ -11,6 +11,7 @@
 #include "../../api/network_base.h"
 #include "../../api/training_types.h"
 #include "../../layers/conv_layer.h"
+#include "../../core/scheduler.h"
 #include "layers/c2f_layer.h"
 #include "layers/sppf_layer.h"
 #include "layers/detect_head.h"
@@ -582,11 +583,12 @@ yolov8_network::forward_features(const std::vector<float>& input) {
 
     int batch_size = 1;
 
-    // 计算通道级并行线程数（单样本使用全部硬件线程）
-    auto& pool_ref = thread::get_pool();
-    int conv_threads = pool_ref.is_initialized()
-        ? static_cast<int>(std::thread::hardware_concurrency())
-        : 1;
+    // 计算通道级并行线程数（使用AI调度器）
+    auto& scheduler = AI::network::core::ai_scheduler::get_instance();
+    if (!scheduler.is_initialized()) {
+        scheduler.init();
+    }
+    int conv_threads = static_cast<int>(scheduler.core_threads());
 
     std::vector<std::vector<float>> layer_outputs;
     layer_outputs.push_back(input);
@@ -986,16 +988,14 @@ inline train_result yolov8_network::train(
     const int batch_size = static_cast<int>(inputs.size());
     float total_loss = 0.0f;
 
-    // 初始化库内线程池（用于算子内 Intra-op 并行）
-    auto& pool = thread::get_pool();
-    if (!pool.is_initialized()) {
-        pool.init();
-        print(MES::_inf, "线程池已初始化: {} 线程", std::thread::hardware_concurrency());
+    // 初始化AI调度器（用于算子内 Intra-op 并行）
+    auto& scheduler = AI::network::core::ai_scheduler::get_instance();
+    if (!scheduler.is_initialized()) {
+        scheduler.init();
     }
 
-    // 算子内通道并行线程数：单调度器模式下，主线程串行调度，
-    // 算子内部按输出通道切片提交 thread::pool 任务，线程数 = 硬件并发数
-    const int op_threads = static_cast<int>(std::thread::hardware_concurrency());
+    // 算子内通道并行线程数：使用AI调度器的核心线程数
+    const int op_threads = static_cast<int>(scheduler.core_threads());
 
     for (int epoch = 0; epoch < epochs; ++epoch) {
         float epoch_loss = 0.0f;
@@ -1176,15 +1176,14 @@ inline train_result yolov8_network::train(
     }
     const int total_batches = (num_samples + batch_size - 1) / batch_size;
 
-    // 初始化库内线程池（用于算子内 Intra-op 并行）
-    auto& pool = thread::get_pool();
-    if (!pool.is_initialized()) {
-        pool.init();
-        print(MES::_inf, "线程池已初始化: {} 线程", std::thread::hardware_concurrency());
+    // 初始化AI调度器（用于算子内 Intra-op 并行）
+    auto& scheduler = AI::network::core::ai_scheduler::get_instance();
+    if (!scheduler.is_initialized()) {
+        scheduler.init();
     }
 
-    // 算子内通道并行线程数：单调度器模式下 = 硬件并发数
-    const int op_threads = static_cast<int>(std::thread::hardware_concurrency());
+    // 算子内通道并行线程数：使用AI调度器的核心线程数
+    const int op_threads = static_cast<int>(scheduler.core_threads());
 
     float total_loss = 0.0f;
 
@@ -1525,10 +1524,12 @@ inline batch_inference_result yolov8_network::predict_batch(
         bool prev_training = training_;
         training_ = false;
 
-        // 算子内通道并行线程数 = 硬件并发数（与 train 保持一致）
-        int op_threads = static_cast<int>(std::thread::hardware_concurrency());
-        // 兜底：若线程池未初始化，使用串行
-        if (!thread::get_pool().is_initialized()) op_threads = 1;
+        // 算子内通道并行线程数：使用AI调度器（与 train 保持一致）
+        auto& scheduler = AI::network::core::ai_scheduler::get_instance();
+        if (!scheduler.is_initialized()) {
+            scheduler.init();
+        }
+        int op_threads = static_cast<int>(scheduler.core_threads());
 
         auto batch_predictions = forward_batch(inputs, result.batch_size, op_threads);
         training_ = prev_training;
