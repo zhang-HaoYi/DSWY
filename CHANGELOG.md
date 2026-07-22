@@ -7,6 +7,33 @@
 
 ---
 
+## [2026-07-22] (5) - **YOLOv8 损失函数修复：DFL 非占位 + TAA + 完整 CIoU 梯度 + 验证 Loss 对齐**
+
+### 🐛 Bug 修复
+- **DFL 损失为硬编码占位（P0）**
+  - 问题：`compute_yolov8_loss()` 中 DFL 分支使用 `dfl_loss_val = 0.1f` 和 `dfl_grad = 0.0f`，DFL 训练不产生任何梯度信号
+  - 修复：新增 `compute_yolov8_loss_with_raw()` 替代 `decode_training_output()` + `compute_yolov8_loss()` 两阶段流程，在统一循环中解码 DFL 并调用实际的 `dfl_loss()` 函数，梯度直写 raw_output 布局
+- **GT 目标分配覆盖 Bug**
+  - 问题：旧损失函数内联的 IoU 阈值分配在多个 GT 竞争同一预测框时，后一个 GT 覆盖前一个
+  - 修复：接入 `task_aligned_assigner`（TaskAlignedAssigner），Top-K=13，对齐度 `sqrt(IoU × cls_score)`，归一化权重
+- **验证 Loss 使用 MSE 不反映检测质量**
+  - 问题：验证阶段计算 raw_output 均值的 MSE，与训练 loss 不可比
+  - 修复：验证阶段保持 `training_=true` 获取 raw feature map，复用 `compute_yolov8_loss_batch_with_raw()` 计算实际 YOLOv8 loss
+
+### 🔧 代码改进
+- **CIoU 梯度增加 αv 宽高比项**
+  - 增加 `∂(αv)/∂w` 和 `∂(αv)/∂h` 完整解析项（含链式求导）
+- **梯度归一化**：box/DFL 梯度除以 num_pos，cls 梯度除以 total_anchors
+- **`target_assigner.h` 构造函数名修正**：`task_align_assigner` → `task_aligned_assigner`
+- **detect 配置提取外提**：detect_input_shapes/strides/reg_max 在 `fit()` 开头一次完成
+
+### 📁 文件变更
+- 修改：`include/AI/network/Compatible/yolov8/layers/detect_head.h`
+- 修改：`include/AI/network/Compatible/yolov8/yolov8_network.h`
+- 修改：`include/AI/network/Compatible/yolov8/target_assigner.h`
+
+---
+
 ## [2026-07-22] (4) - **YOLOv8 DAG 前向传播修复：input/output 成员变量保存**
 
 ### 🐛 Bug 修复

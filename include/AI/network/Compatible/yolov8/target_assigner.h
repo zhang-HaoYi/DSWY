@@ -36,7 +36,7 @@ struct assign_result {
 // TaskAlignedAssigner - 任务对齐目标分配器
 class task_aligned_assigner {
 public:
-    explicit task_align_assigner(const target_assign_config& config = target_assign_config())
+    explicit task_aligned_assigner(const target_assign_config& config = target_assign_config())
         : config_(config) {}
 
     // 执行目标分配

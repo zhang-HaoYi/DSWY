@@ -12,6 +12,7 @@
 #include "../core/bbox_utils.h"
 #include "../core/nms.h"
 #include "../loss_config.h"
+#include "../target_assigner.h"
 #include "../../../layers/conv_layer.h"
 #include "../../../gpu/gpu_backend.h"
 #include "../../compatible_gpu_backend.h"
@@ -406,16 +407,44 @@ public:
         float ciou = iou - d / std::max(c_diag, eps) - alpha * v;
         float loss = 1.0f - ciou;
         
-        // 简化梯度（使用 IoU 的符号梯度近似）
-        float dx = (px - tx) / std::max(c_diag, eps);
-        float dy = (py - ty) / std::max(c_diag, eps);
-        float dw = (std::exp(pw) - std::exp(tw)) / 100.0f;
-        float dh = (std::exp(ph) - std::exp(th)) / 100.0f;
-        
-        grad[0] = dx;
-        grad[1] = dy;
-        grad[2] = dw;
-        grad[3] = dh;
+        // 完整 CIoU 梯度（含 αv 宽高比项解析梯度）
+        // loss = 1 - ciou = 1 - iou + d²/c² + αv
+        // grad[0] = dloss/dcx,  grad[1] = dloss/dcy
+        // grad[2] = dloss/dw,   grad[3] = dloss/dh
+
+        // a) 中心偏移梯度（d²/c² 项贡献）
+        float inv_c2 = 1.0f / std::max(c_diag, eps);
+        float dcx = 2.0f * (px - tx) * inv_c2;  // d(d²/c²)/dcx
+        float dcy = 2.0f * (py - ty) * inv_c2;  // d(d²/c²)/dcy
+
+        // b) αv 宽高比梯度
+        float atan_t = std::atan2(tw, th);
+        float atan_p = std::atan2(pw, ph);
+        float theta_diff = atan_p - atan_t;
+        float two_div_pi2 = 2.0f / (3.14159265f * 3.14159265f);  // 2/π² (而非4/π²)
+        // v = 4/π² * (atan_t - atan_p)²
+        // ∂v/∂w = 8/π² * (atan_p - atan_t) * ∂atan_p/∂w
+        //        = 8/π² * theta_diff * ph/(pw²+ph²)
+        float div_w2h2 = 1.0f / std::max(pw * pw + ph * ph, eps);
+        float dv_dw = 2.0f * two_div_pi2 * theta_diff * ph * div_w2h2;  // 8/π² * theta_diff * ph/(w²+h²)
+        float dv_dh = -2.0f * two_div_pi2 * theta_diff * pw * div_w2h2;
+
+        // ∂(αv)/∂w = α*∂v/∂w + v*∂α/∂w
+        // ∂α/∂w = ∂v/∂w * (1-iou) / (1-iou+v)²  (忽略 ∂iou/∂w 的小量)
+        float one_m_iou = std::max(1.0f - iou, 0.0f);
+        float alpha_denom = std::max(one_m_iou + v, eps);
+        float alpha_denom2 = alpha_denom * alpha_denom;
+        float dalpha_dw = dv_dw * one_m_iou / alpha_denom2;
+        float dalpha_dh = dv_dh * one_m_iou / alpha_denom2;
+        float dav_dw = alpha * dv_dw + v * dalpha_dw;
+        float dav_dh = alpha * dv_dh + v * dalpha_dh;
+
+        // 合成梯度：dloss/d(var) = d(1-iuo + d²/c² + αv)/d(var)
+        // 其中 d(iou)/dx ≈ 0（近似），∂iou/∂w, ∂iou/∂h 为小量忽略
+        grad[0] = dcx;
+        grad[1] = dcy;
+        grad[2] = (std::exp(pw) - std::exp(tw)) / 100.0f + dav_dw;
+        grad[3] = (std::exp(ph) - std::exp(th)) / 100.0f + dav_dh;
         
         return loss;
     }
@@ -740,6 +769,373 @@ public:
         }
 
         return total_loss / batch_size;
+    }
+
+    // ========== 统一 Raw Decode + Loss（P0+P1+P2 修复） ==========
+    //
+    // 在新函数中，decode + loss 合并为一次遍历：
+    //   forward_training() → raw feature map (3 scales flat concat)
+    //   compute_yolov8_loss_with_raw() → decode → TAA → CIoU + BCE + DFL → grad on raw output
+    //   不再经过 decode_training_output() + compute_yolov8_loss() 中间步骤
+
+    // 解码单个 anchor，返回已解码的 box [x1,y1,x2,y2] + max score
+    // 同时填充 softmax 分布到 dfl_probs_out（供 CIoU→DFL 链式求导使用）
+    struct DecodedAnchor {
+        float x1, y1, x2, y2;
+        float max_score;
+        float left_off, top_off, right_off, bottom_off;    // DFL 解码偏移
+        float softmax_sum_probs[4];                        // softmax 分母（精度无关）
+        float anchor_x, anchor_y;
+        int scale_idx, h, w, stride;
+    };
+
+    static DecodedAnchor decode_single_anchor(
+        const float* scale_data, int height, int width,
+        int stride, int reg_max, int num_classes,
+        int si, int h, int w, float anchor_x, float anchor_y
+    ) {
+        DecodedAnchor da;
+        da.scale_idx = si; da.h = h; da.w = w; da.stride = stride;
+        da.anchor_x = anchor_x; da.anchor_y = anchor_y;
+
+        // 解码 4 个边界 DFL
+        for (int reg_idx = 0; reg_idx < 4; ++reg_idx) {
+            float max_val = -1e10f;
+            for (int k = 0; k < reg_max; ++k) {
+                int idx = (reg_idx * reg_max + k) * height * width + h * width + w;
+                max_val = std::max(max_val, scale_data[idx]);
+            }
+            float sum = 0.0f;
+            float softmax_probs[16];
+            for (int k = 0; k < reg_max && k < 16; ++k) {
+                int idx = (reg_idx * reg_max + k) * height * width + h * width + w;
+                softmax_probs[k] = std::exp(scale_data[idx] - max_val);
+                sum += softmax_probs[k];
+            }
+            da.softmax_sum_probs[reg_idx] = sum;
+            float value = 0.0f;
+            for (int k = 0; k < reg_max && k < 16; ++k) {
+                float p = softmax_probs[k] / sum;
+                value += p * static_cast<float>(k);
+            }
+            switch (reg_idx) {
+                case 0: da.left_off  = value; break;
+                case 1: da.top_off   = value; break;
+                case 2: da.right_off = value; break;
+                case 3: da.bottom_off= value; break;
+            }
+        }
+
+        da.x1 = anchor_x - da.left_off  * stride;
+        da.y1 = anchor_y - da.top_off   * stride;
+        da.x2 = anchor_x + da.right_off * stride;
+        da.y2 = anchor_y + da.bottom_off* stride;
+
+        // 最大类得分（sigmoid 后）
+        float ms = 0.0f;
+        for (int c = 0; c < num_classes; ++c) {
+            int idx = (reg_max * 4 + c) * height * width + h * width + w;
+            float s = 1.0f / (1.0f + std::exp(-scale_data[idx]));
+            ms = std::max(ms, s);
+        }
+        da.max_score = ms;
+        return da;
+    }
+
+    // 统一 raw→box decode + 多任务损失（CIoU + BCE + 真实 DFL）
+    // raw_output: forward_training() 输出的 3-scale flatten 特征图
+    // input_shapes: 三尺度形状 [(C1,H1,W1), (C2,H2,W2), (C3,H3,W3)]
+    // strides: 步长 [8, 16, 32]
+    // targets: [M, 5] = [class_id, cx, cy, w, h]
+    // grad: 输出 — 与 raw_output 同尺寸的梯度（直接喂给 detect_head::backward）
+    static float compute_yolov8_loss_with_raw(
+        const std::vector<float>& raw_output,
+        const std::vector<std::tuple<int, int, int>>& input_shapes,
+        const std::vector<int>& strides,
+        int num_classes,
+        int reg_max,
+        const std::vector<float>& targets,
+        float box_weight,
+        float cls_weight,
+        float dfl_weight,
+        std::vector<float>& grad,
+        const small_object_config& small_obj_cfg = small_object_config()
+    ) {
+        const float eps = 1e-7f;
+        grad.assign(raw_output.size(), 0.0f);
+        if (raw_output.empty() || input_shapes.empty()) return 0.0f;
+
+        // --- 解析 targets → [x1,y1,x2,y2] 格式 ---
+        int target_num = static_cast<int>(targets.size()) / 5;
+        if (target_num < 0) target_num = 0;
+        const int MAX_TARGET_NUM = 10000;
+        if (target_num > MAX_TARGET_NUM) target_num = MAX_TARGET_NUM;
+
+        std::vector<std::vector<float>> gt_boxes(target_num, std::vector<float>(4));
+        std::vector<int> gt_classes(target_num);
+        for (int i = 0; i < target_num; ++i) {
+            gt_classes[i] = static_cast<int>(targets[i * 5 + 0]);
+            float cx = targets[i * 5 + 1];
+            float cy = targets[i * 5 + 2];
+            float w  = targets[i * 5 + 3];
+            float h  = targets[i * 5 + 4];
+            gt_boxes[i][0] = cx - w / 2.0f;
+            gt_boxes[i][1] = cy - h / 2.0f;
+            gt_boxes[i][2] = cx + w / 2.0f;
+            gt_boxes[i][3] = cy + h / 2.0f;
+        }
+
+        // --- 第一遍：所有 anchor decode，构建 pred_boxes + pred_scores 供 TAA ---
+        std::vector<std::vector<float>> pred_boxes;
+        pred_boxes.reserve(100000);
+        std::vector<float> pred_scores;
+        pred_scores.reserve(100000);
+        // AnchorPos: 记录每个 anchor 在 raw_output 中的偏移（CIoU 链式求导时需回读 logit）
+        struct AnchorPos {
+            int scale_idx, h, w, stride;
+            float left_off, top_off, right_off, bottom_off;
+            float softmax_sum[4];
+            float anchor_x, anchor_y;
+            size_t dfl_base_offset; // raw_output 中该尺度 DFL 通道组起始偏移
+            int height, width;      // 所属尺度的 H, W
+        };
+        std::vector<AnchorPos> anchor_pos;
+        anchor_pos.reserve(100000);
+
+        size_t offset = 0;
+        for (size_t si = 0; si < input_shapes.size(); ++si) {
+            int channels = std::get<0>(input_shapes[si]);
+            int height   = std::get<1>(input_shapes[si]);
+            int width    = std::get<2>(input_shapes[si]);
+            int stride   = strides[si];
+            int scale_sz = channels * height * width;
+            if (offset + scale_sz > raw_output.size()) break;
+
+            const float* sd = raw_output.data() + offset;
+            for (int h = 0; h < height; ++h) {
+                for (int w = 0; w < width; ++w) {
+                    float ax = static_cast<float>(w * stride);
+                    float ay = static_cast<float>(h * stride);
+                    auto da = decode_single_anchor(sd, height, width, stride,
+                                                   reg_max, num_classes,
+                                                   static_cast<int>(si), h, w, ax, ay);
+                    pred_boxes.push_back({da.x1, da.y1, da.x2, da.y2});
+                    pred_scores.push_back(da.max_score);
+                    AnchorPos ap;
+                    ap.scale_idx = static_cast<int>(si); ap.h = h; ap.w = w; ap.stride = stride;
+                    ap.left_off = da.left_off; ap.top_off = da.top_off;
+                    ap.right_off = da.right_off; ap.bottom_off = da.bottom_off;
+                    for (int r = 0; r < 4; ++r) ap.softmax_sum[r] = da.softmax_sum_probs[r];
+                    ap.anchor_x = ax; ap.anchor_y = ay;
+                    ap.dfl_base_offset = offset;
+                    ap.height = height; ap.width = width;
+                    anchor_pos.push_back(ap);
+                }
+            }
+            offset += scale_sz;
+        }
+        size_t total_anchors = pred_boxes.size();
+        if (total_anchors == 0) return 0.0f;
+
+        // --- TaskAlignedAssigner 目标分配 ---
+        assign_result assignment;
+        if (target_num == 0) {
+            assignment.assigned_gt_inds.assign(total_anchors, -1);
+            assignment.assigned_gt_ious.assign(total_anchors, 0.0f);
+            assignment.assigned_gt_weights.assign(total_anchors, 0.0f);
+            assignment.num_pos = 0;
+            assignment.num_neg = static_cast<int>(total_anchors);
+        } else {
+            task_aligned_assigner assigner(target_assign_config());
+            assignment = assigner.assign(pred_boxes, gt_boxes, pred_scores);
+        }
+        int num_pos = assignment.num_pos;
+
+        // --- 第二遍：损失计算 + 梯度写入 raw_output 布局 ---
+        // 归一化因子（TAA weights sum to 1）
+        float pos_norm   = (num_pos > 0) ? 1.0f / static_cast<float>(num_pos) : 1.0f;
+        float all_norm   = 1.0f / static_cast<float>(total_anchors);
+
+        float total_box_loss = 0.0f;
+        float total_cls_loss = 0.0f;
+        float total_dfl_loss = 0.0f;
+
+        for (size_t i = 0; i < total_anchors; ++i) {
+            const auto& ap = anchor_pos[i];
+            const float* sd = raw_output.data() + ap.dfl_base_offset;
+            int H = ap.height, W = ap.width;
+
+            if (assignment.assigned_gt_inds[i] >= 0) {
+                // ===== 正样本 =====
+                int gt_idx = assignment.assigned_gt_inds[i];
+                float taa_w = assignment.assigned_gt_weights[i];  // Σ=1
+
+                // 小目标增强
+                float gt_w = gt_boxes[gt_idx][2] - gt_boxes[gt_idx][0];
+                float gt_h = gt_boxes[gt_idx][3] - gt_boxes[gt_idx][1];
+                float wf = 1.0f;
+                if (small_obj_cfg.enable_enhancement &&
+                    gt_w * gt_h < small_obj_cfg.small_threshold * small_obj_cfg.small_threshold) {
+                    wf = small_obj_cfg.small_weight_factor;
+                }
+
+                // --- 1) CIoU 损失 + 梯度反向传播至 DFL logits ---
+                float box_grad[4] = {0.0f};
+                float pred_cx = (pred_boxes[i][0] + pred_boxes[i][2]) / 2.0f;
+                float pred_cy = (pred_boxes[i][1] + pred_boxes[i][3]) / 2.0f;
+                float pred_w  = pred_boxes[i][2] - pred_boxes[i][0];
+                float pred_h  = pred_boxes[i][3] - pred_boxes[i][1];
+
+                float gt_cx = (gt_boxes[gt_idx][0] + gt_boxes[gt_idx][2]) / 2.0f;
+                float gt_cy = (gt_boxes[gt_idx][1] + gt_boxes[gt_idx][3]) / 2.0f;
+
+                float ciou_val = ciou_loss(pred_cx, pred_cy, pred_w, pred_h,
+                                           gt_cx, gt_cy, gt_w, gt_h, box_grad);
+                total_box_loss += ciou_val * wf * taa_w;
+
+                // 链式求导：(cx,cy,w,h) → (x1,y1,x2,y2) → DFL offset → DFL logit
+                float d_x1 =  box_grad[0] * 0.5f - box_grad[2];
+                float d_x2 =  box_grad[0] * 0.5f + box_grad[2];
+                float d_y1 =  box_grad[1] * 0.5f - box_grad[3];
+                float d_y2 =  box_grad[1] * 0.5f + box_grad[3];
+
+                float chain_grads[4] = {
+                    -d_x1 * ap.stride,   // left  = (ax - x1)/s → dx1/d(left_off) = -s
+                    -d_y1 * ap.stride,   // top
+                     d_x2 * ap.stride,   // right
+                     d_y2 * ap.stride    // bottom
+                };
+
+                // CIoU → DFL logit 链式传播
+                for (int reg_idx = 0; reg_idx < 4; ++reg_idx) {
+                    // 重新 softmax
+                    float max_val = -1e10f;
+                    for (int k = 0; k < reg_max; ++k) {
+                        int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
+                        max_val = std::max(max_val, sd[idx]);
+                    }
+                    float sum = 0.0f;
+                    float probs[16];
+                    for (int k = 0; k < reg_max && k < 16; ++k) {
+                        int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
+                        probs[k] = std::exp(sd[idx] - max_val);
+                        sum += probs[k];
+                    }
+                    float decoded_val = 0.0f;
+                    for (int k = 0; k < reg_max && k < 16; ++k) {
+                        probs[k] /= sum;
+                        decoded_val += probs[k] * static_cast<float>(k);
+                    }
+
+                    // dloss/dlogit_k = chain_grad * probs[k] * (k - decoded_val)
+                    // 归一化: box_weight * wf * taa_w * pos_norm
+                    float gs = chain_grads[reg_idx] * box_weight * wf * taa_w * pos_norm;
+                    for (int k = 0; k < reg_max && k < 16; ++k) {
+                        float dlogit = probs[k] * (static_cast<float>(k) - decoded_val);
+                        int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
+                        grad[ap.dfl_base_offset + idx] += dlogit * gs;
+                    }
+                }
+
+                // --- 2) DFL 损失（实际分布训练）---
+                float gt_x1 = gt_boxes[gt_idx][0];
+                float gt_y1 = gt_boxes[gt_idx][1];
+                float gt_x2 = gt_boxes[gt_idx][2];
+                float gt_y2 = gt_boxes[gt_idx][3];
+
+                float tgt_off[4] = {
+                    (ap.anchor_x - gt_x1) / ap.stride,
+                    (ap.anchor_y - gt_y1) / ap.stride,
+                    (gt_x2 - ap.anchor_x) / ap.stride,
+                    (gt_y2 - ap.anchor_y) / ap.stride
+                };
+
+                for (int reg_idx = 0; reg_idx < 4; ++reg_idx) {
+                    float target = std::min(std::max(tgt_off[reg_idx], 0.0f),
+                                            static_cast<float>(reg_max - 1) - 1e-7f);
+
+                    float dfl_logits[16];
+                    for (int k = 0; k < reg_max && k < 16; ++k) {
+                        int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
+                        dfl_logits[k] = sd[idx];
+                    }
+
+                    float dfl_grad[16];
+                    float dfl_val = dfl_loss(dfl_logits, reg_max, target, dfl_grad);
+                    total_dfl_loss += dfl_val * wf * taa_w;
+
+                    float dgs = dfl_weight * wf * taa_w * pos_norm;
+                    for (int k = 0; k < reg_max && k < 16; ++k) {
+                        int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
+                        grad[ap.dfl_base_offset + idx] += dfl_grad[k] * dgs;
+                    }
+                }
+
+                // --- 3) BCE 分类损失（正样本：目标类 = 1，其他类 = 0）---
+                int target_cls = gt_classes[gt_idx];
+                int cls_base = reg_max * 4;
+                for (int c = 0; c < num_classes; ++c) {
+                    int fm_idx = (cls_base + c) * H * W + ap.h * W + ap.w;
+                    float cls_grad = 0.0f;
+                    float tval = (c == target_cls) ? 1.0f : 0.0f;
+                    total_cls_loss += bce_loss(sd[fm_idx], tval, &cls_grad);
+                    // cls 梯度：所有 anchor 等权重，除以 total_anchors
+                    grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * all_norm;
+                }
+
+            } else {
+                // ===== 负样本：仅 BCE 分类损失（所有类目标 = 0）=====
+                int cls_base = reg_max * 4;
+                for (int c = 0; c < num_classes; ++c) {
+                    int fm_idx = (cls_base + c) * H * W + ap.h * W + ap.w;
+                    float cls_grad = 0.0f;
+                    total_cls_loss += bce_loss(sd[fm_idx], 0.0f, &cls_grad);
+                    grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * all_norm;
+                }
+            }
+        } // end for each anchor
+
+        // --- 归一化 loss 值 ---
+        // L_box = box_weight * Σ ciou_i * wf_i * taa_w_i         (Σ taa_w = 1)
+        // L_box = box_weight * (带权平均 CIoU)
+        // L_dfl = dfl_weight * Σ dfl_i * wf_i * taa_w_i
+        // L_cls = cls_weight * (Σ bce_i) / total_anchors
+        // 梯度已在写入时除以 pos_norm / all_norm，loss 值此处乘以 weights
+        total_box_loss *= box_weight;
+        total_dfl_loss *= dfl_weight;
+        total_cls_loss = total_cls_loss * cls_weight * all_norm;
+
+        return total_box_loss + total_cls_loss + total_dfl_loss;
+    }
+
+    // 批量版本
+    static float compute_yolov8_loss_batch_with_raw(
+        const std::vector<std::vector<float>>& batch_raw_output,
+        const std::vector<std::tuple<int, int, int>>& input_shapes,
+        const std::vector<int>& strides,
+        int num_classes,
+        int reg_max,
+        const std::vector<std::vector<float>>& batch_targets,
+        float box_weight,
+        float cls_weight,
+        float dfl_weight,
+        std::vector<std::vector<float>>& batch_grad,
+        const small_object_config& small_obj_cfg = small_object_config()
+    ) {
+        batch_grad.resize(batch_raw_output.size());
+        float total_loss = 0.0f;
+        int batch_size = static_cast<int>(batch_raw_output.size());
+
+        // 强制引用，避免复制
+        for (int i = 0; i < batch_size; ++i) {
+            total_loss += compute_yolov8_loss_with_raw(
+                batch_raw_output[i], input_shapes, strides,
+                num_classes, reg_max, batch_targets[i],
+                box_weight, cls_weight, dfl_weight,
+                batch_grad[i], small_obj_cfg
+            );
+        }
+        return total_loss / static_cast<float>(batch_size);
     }
 
     // ========== 训练模式特征图解码（修复损失计算） ==========

@@ -1450,6 +1450,21 @@ inline train_result yolov8_network::train(
     // 初始化损失配置（P2：支持动态权重调整和小目标增强）
     loss_config loss_cfg = loss_config::yolov8_default();
 
+    // 提取 detect 层配置（统一供训练 + 验证使用）
+    std::vector<std::tuple<int, int, int>> detect_input_shapes;
+    std::vector<int> detect_strides = {8, 16, 32};
+    int detect_reg_max = 16;
+    for (const auto& lyr : layers_) {
+        if (lyr.type == layer_type::DETECT) {
+            auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
+            detect_input_shapes = detect->get_input_shapes();
+            const auto& cfg = detect->get_config();
+            detect_strides = cfg.strides;
+            detect_reg_max = cfg.reg_max;
+            break;
+        }
+    }
+
     for (int epoch = 0; epoch < epochs; ++epoch) {
         float epoch_loss = 0.0f;
         int actual_batch_count = 0;
@@ -1485,78 +1500,31 @@ inline train_result yolov8_network::train(
             const auto& final_pred = batch_predictions.back();
             const size_t pred_size = final_pred.size();
 
-            // ========== 特征图解码（修复损失计算） ==========
-            // forward_training输出的是flatten特征图，需要解码为检测框格式
-            std::vector<std::vector<float>> decoded_predictions;
-            decoded_predictions.reserve(cur_bs);  // 预分配但不初始化
+            // ========== 统一 Decode + Loss（CIoU + BCE + 真实 DFL）==========
+            // 新 pipeline：原始特征图 → compute_yolov8_loss_batch_with_raw()
+            //   → 内部 decode → TAA 目标分配 → 多任务损失 → 梯度直写 raw_output 布局
 
-            // 获取detect层的配置信息
-            std::vector<std::tuple<int, int, int>> detect_input_shapes;
-            std::vector<int> detect_strides = {8, 16, 32};  // YOLOv8默认步长
-            int detect_reg_max = 16;  // DFL分布桶数量
-
-            // 从网络层中找到detect层，获取input_shapes
-            for (const auto& lyr : layers_) {
-                if (lyr.type == layer_type::DETECT) {
-                    auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
-                    detect_input_shapes = detect->get_input_shapes();
-                    const auto& cfg = detect->get_config();
-                    detect_strides = cfg.strides;
-                    detect_reg_max = cfg.reg_max;
-                    break;
-                }
-            }
-
-            // 防御性检查：确保input_shapes已设置
             std::vector<std::vector<float>> batch_grads;
             float batch_loss = 0.0f;
 
             if (detect_input_shapes.empty()) {
-                // 如果input_shapes为空，使用默认配置（不应发生，但避免崩溃）
-                print(MES::_log, "警告：detect_input_shapes为空，跳过解码");
-                batch_loss = 0.0f;  // 损失设为0
-
-                // 防御性检查：限制pred_size
-                const size_t MAX_GRAD_SIZE = 100000000;  // 100MB上限
+                print(MES::_log, "警告：detect_input_shapes为空，跳过损失计算");
+                batch_loss = 0.0f;
+                const size_t MAX_GRAD_SIZE = 100000000;
                 size_t safe_size = (std::min)(pred_size, static_cast<size_t>(MAX_GRAD_SIZE));
-
                 batch_grads.resize(cur_bs);
-                for (int i = 0; i < cur_bs; ++i) {
+                for (int i = 0; i < cur_bs; ++i)
                     batch_grads[i].resize(safe_size, 0.0f);
-                }
             } else {
-                decoded_predictions.resize(cur_bs);  // 在并行前resize
-
-                // 并行解码batch样本（使用线程池）
-                auto& pool = thread::get_pool();
-                std::vector<thread::task_token<void>> decode_tokens;
-                decode_tokens.reserve(cur_bs);
-
-                for (int i = 0; i < cur_bs; ++i) {
-                    decode_tokens.push_back(pool.submit([&, i]() {
-                        layers::detect_head::decode_training_output(
-                            batch_predictions[i],      // forward_training的输出
-                            detect_input_shapes,       // 三个尺度的特征图形状
-                            detect_strides,            // 步长 [8, 16, 32]
-                            detect_reg_max,            // reg_max
-                            num_classes_,              // 类别数
-                            decoded_predictions[i]     // 输出：解码后的检测框
-                        );
-                    }));
-                }
-
-                // 等待所有解码任务完成
-                for (auto& token : decode_tokens) {
-                    token.wait();
-                }
-
-                // P0+P1+P2：使用完整YOLOv8损失（CIoU + BCE + DFL）
-                // 支持动态权重调整和小目标增强
-                batch_loss = layers::detect_head::compute_yolov8_loss_batch(
-                    decoded_predictions,  // 使用解码后的检测框格式
-                    std::vector<std::vector<float>>(train_targets.begin() + start, train_targets.begin() + end),
+                // 统一 decode + loss 计算（含 TaskAlignedAssigner + 真实 DFL）
+                batch_loss = layers::detect_head::compute_yolov8_loss_batch_with_raw(
+                    batch_predictions,       // forward_training 原始特征图（不经过 decode_training_output）
+                    detect_input_shapes,     // 三尺度 [(C1,H1,W1), (C2,H2,W2), (C3,H3,W3)]
+                    detect_strides,          // [8, 16, 32]
                     num_classes_,
                     detect_reg_max,
+                    std::vector<std::vector<float>>(
+                        train_targets.begin() + start, train_targets.begin() + end),
                     current_box_weight,
                     current_cls_weight,
                     current_dfl_weight,
@@ -1565,19 +1533,15 @@ inline train_result yolov8_network::train(
                 );
             }
 
-            // 梯度聚合：将batch_grads合并为单个向量（用于反向传播）
-            // batch_grads包含每个样本的梯度，需要合并为完整batch梯度向量
+            // 梯度聚合：batch_grads 已经是 raw_output 格式，直接 flatten 喂给 backward
             std::vector<float> full_batch_grad;
             if (!batch_grads.empty()) {
-                full_batch_grad.reserve(batch_grads.size() * pred_size);
-                for (const auto& grad : batch_grads) {
+                full_batch_grad.reserve(batch_grads.size() * batch_grads[0].size());
+                for (const auto& grad : batch_grads)
                     full_batch_grad.insert(full_batch_grad.end(), grad.begin(), grad.end());
-                }
             } else {
-                // 防御性检查：限制梯度向量大小
-                const size_t MAX_GRAD_SIZE = 100000000;  // 100MB上限
+                const size_t MAX_GRAD_SIZE = 100000000;
                 size_t safe_grad_size = (std::min)(static_cast<size_t>(cur_bs) * pred_size, MAX_GRAD_SIZE);
-
                 full_batch_grad.resize(safe_grad_size, 0.0f);
             }
 
@@ -1713,29 +1677,33 @@ inline train_result yolov8_network::train(
               epoch + 1, epochs, epoch_loss, avg_ms, epoch_sec, actual_batch_count, num_samples);
         result.loss_history.push_back(epoch_loss);
 
-        // ========== 验证（单调度器批量推理）==========
+        // ========== 验证（采集 raw feature map + 实际 YOLOv8 loss）==========
         float val_loss = -1.0f;
         if (!val_inputs.empty() && !val_targets.empty()) {
             val_loss = 0.0f;
-            // 验证阶段：禁用 training_ 标志，避免 detect_head 走 training 路径
+            // 验证阶段保持 training_=true 以获取 raw feature map（供 compute_yolov8_loss 使用）
             bool prev_training = training_;
-            training_ = false;
+            // 注意：验证时用 training_=true 会走 forward_training 路径，输出原始特征图
             auto val_predictions = forward_batch(val_inputs, static_cast<int>(val_inputs.size()), op_threads);
             training_ = prev_training;
 
-            for (size_t i = 0; i < val_inputs.size(); ++i) {
-                const auto& out = val_predictions[i];
-                if (out.empty()) continue;
-                float p_mean = 0.0f;
-                for (float v : out) p_mean += v;
-                p_mean /= static_cast<float>(out.size());
-                float t_mean = 0.0f;
-                for (float v : val_targets[i]) t_mean += v;
-                t_mean /= static_cast<float>(val_targets[i].size());
-                float d = p_mean - t_mean;
-                val_loss += d * d;
-            }
-            val_loss /= static_cast<float>(val_inputs.size());
+            // 直接使用统一 loss 计算验证 loss（与训练 loss 对齐）
+            std::vector<std::vector<float>> val_grads;
+            val_loss = layers::detect_head::compute_yolov8_loss_batch_with_raw(
+                val_predictions,
+                detect_input_shapes,
+                detect_strides,
+                num_classes_,
+                detect_reg_max,
+                val_targets,
+                1.0f,   // box_weight=1（验证时保持原始尺度）
+                1.0f,   // cls_weight=1
+                1.0f,   // dfl_weight=1
+                val_grads,
+                loss_cfg.small_obj_cfg
+            );
+            // val_grads 丢弃（验证不需要反向传播）
+
             print(MES::_inf, "  验证 loss: {:.6f} ({} 张)", val_loss, val_inputs.size());
         }
 

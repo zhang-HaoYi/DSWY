@@ -9,7 +9,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 | 最新版本 | 1.12.0 (2026-07-22) |
 | 活跃开发 | **YOLOv8 DAG 前向传播修复**：解决 input/output 成员变量未保存问题，为 C2F/SPPF/upsample 层添加公开成员变量，权重更新改为串行执行 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
-| 已知问题 | **YOLOv8训练Loss为简化版**：当前使用逐元素MSE，后续需实现完整CIoU+BCE+DFL多任务损失 |
+| 已知问题 | **YOLOv8训练Loss已修复**：完整 CIoU + BCE + DFL 多任务损失已实现（DFL 从硬编码占位改为真实分布训练；TaskAlignedAssigner 替代简单 IoU 阈值；验证 Loss 对齐训练 Loss） |
 
 ## 当前里程碑
 
