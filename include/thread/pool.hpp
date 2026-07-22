@@ -57,6 +57,12 @@ public:
     bool is_initialized() const;
 
     /**
+     * @brief 获取核心线程数
+     * @return 核心线程数（不含临时线程）
+     */
+    size_t core_threads() const { return core_threads_; }
+
+    /**
      * @brief 关闭线程池
      * 
      * 等待所有任务完成，释放所有线程资源
