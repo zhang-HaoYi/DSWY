@@ -317,6 +317,80 @@ inline im2col_result im2col(
     return im2col_result::ok();
 }
 
+// ========== 部分im2col（缓存分块优化） ==========
+
+// im2col_partial：仅计算 col 行 [row_start, row_end) 范围内的数据
+// 输出写入 col（从偏移0开始连续排列），col 必须至少 (row_end - row_start) * col_cols 元素
+//
+// 用途：forward_blocked 缓存分块——每次只展开部分输入通道的 im2col，
+//       使 col_buffer 峰值从 in_channels*k²*output_h*output_w 降至 K_BLOCK*output_h*output_w
+inline im2col_result im2col_partial(
+    const float* input,
+    int channels,
+    int input_height,
+    int input_width,
+    int kernel_height,
+    int kernel_width,
+    int stride_height,
+    int stride_width,
+    int pad_height,
+    int pad_width,
+    int row_start,              // 起始行（含）：col 行索引
+    int row_end,                // 结束行（不含）
+    float* col)                 // 输出缓冲区 [0 : row_end-row_start) × col_cols
+{
+    if (!input || !col) {
+        return im2col_result::error("im2col_partial: 输入或输出指针不能为空");
+    }
+
+    int output_height = (input_height + 2 * pad_height - kernel_height) / stride_height + 1;
+    int output_width = (input_width + 2 * pad_width - kernel_width) / stride_width + 1;
+    int col_cols = output_height * output_width;
+    int total_rows = channels * kernel_height * kernel_width;
+
+    if (row_start < 0 || row_end > total_rows || row_start >= row_end) {
+        return im2col_result::error("im2col_partial: row_start/row_end 超出范围");
+    }
+
+    int out_rows = row_end - row_start;
+
+    // 清零输出
+    std::memset(col, 0, out_rows * col_cols * sizeof(float));
+
+    // 计算起始和结束的 (ic, kh, kw)
+    int ic_start = row_start / (kernel_height * kernel_width);
+    int rem_start = row_start % (kernel_height * kernel_width);
+    int kh_start = rem_start / kernel_width;
+    int kw_start = rem_start % kernel_width;
+
+    // 逐行展开
+    for (int flat = row_start; flat < row_end; ++flat) {
+        int ic = flat / (kernel_height * kernel_width);
+        int rem = flat % (kernel_height * kernel_width);
+        int kh = rem / kernel_width;
+        int kw = rem % kernel_width;
+
+        int out_row = flat - row_start;  // 在 col 中的行偏移
+
+        for (int oh = 0; oh < output_height; ++oh) {
+            int ih = oh * stride_height - pad_height + kh;
+            if (ih < 0 || ih >= input_height) continue;
+
+            for (int ow = 0; ow < output_width; ++ow) {
+                int iw = ow * stride_width - pad_width + kw;
+                int col_col = oh * output_width + ow;
+
+                if (iw >= 0 && iw < input_width) {
+                    col[out_row * col_cols + col_col] =
+                        input[ic * input_height * input_width + ih * input_width + iw];
+                }
+            }
+        }
+    }
+
+    return im2col_result::ok();
+}
+
 // ========== col2im（反向操作） ==========
 
 namespace detail {

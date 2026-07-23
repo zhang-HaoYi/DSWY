@@ -38,6 +38,30 @@ public:
         output_width_ = width * scale_factor_;
     }
     
+    // batch分片前向：只处理batch [b0, b1)，写入batch_output对应偏移
+    // 线程安全：不同[b0,b1)写不相交内存区间
+    void forward_batch_slice(const std::vector<float>& batch_input,
+                             std::vector<float>& batch_output,
+                             int batch_size, int b0, int b1) {
+        assert(b0 >= 0 && b1 <= batch_size && b0 < b1 &&
+               "upsample forward_batch_slice: 无效的batch范围");
+        int slice_size = b1 - b0;
+        int in_spatial = input_height_ * input_width_;
+        int out_spatial = output_height_ * output_width_;
+
+        const float* in_ptr = batch_input.data() + static_cast<size_t>(b0) * channels_ * in_spatial;
+        float* out_ptr = batch_output.data() + static_cast<size_t>(b0) * channels_ * out_spatial;
+
+        switch (mode_) {
+            case upsample_mode::NEAREST:
+                nearest_cpu(in_ptr, out_ptr, slice_size);
+                break;
+            case upsample_mode::BILINEAR:
+                bilinear_cpu(in_ptr, out_ptr, slice_size);
+                break;
+        }
+    }
+
     void forward(const std::vector<float>& batch_input,
                  std::vector<float>& batch_output, int batch_size) {
         input_ = batch_input;

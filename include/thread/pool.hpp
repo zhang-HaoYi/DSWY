@@ -148,6 +148,47 @@ public:
         return task_token<ReturnType>(task_id, std::move(future));
     }
 
+    /**
+     * @brief 轻量级任务提交（无promise/future，无同步开销）
+     * 
+     * 适用于不需要返回值的场景，如dag_scheduler的任务分发。
+     * 相比submit()，避免了promise/future的创建和管理开销。
+     * 
+     * @param task 要执行的任务（void返回值）
+     */
+    void submit_lightweight(std::function<void()> task) {
+        // 检查线程池是否已初始化
+        if (!initialized_) {
+            print(MES::_err, "<Thread_pool> 线程池尚未初始化，任务无法提交");
+            throw std::runtime_error("Thread pool not initialized. Call init() first.");
+        }
+
+        // 将任务加入队列
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            tasks_.emplace(std::move(task));
+        }
+        cv_.notify_one();
+
+        // 检查是否需要创建临时线程
+        if (allow_expand_) {
+            if (idle_core_count_ == 0 && busy_threads_ >= core_threads_) {
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (!tasks_.empty() && ((core_threads_ + temp_thread_count_) < max_threads_)) {
+                    lock.unlock();
+                    print(MES::_log, "<Thread_pool> 所有核心线程忙碌,创建临时线程");
+                    ++temp_thread_count_;
+                    ++active_thread_count_;
+                    std::thread temp_thread([this]() {
+                        this->worker_loop(false, 0);
+                        --temp_thread_count_;
+                    });
+                    temp_workers_.push_back(std::move(temp_thread));
+                }
+            }
+        }
+    }
+
 private:
     /**
      * @brief 私有构造函数（单例模式）

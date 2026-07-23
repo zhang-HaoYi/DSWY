@@ -559,6 +559,14 @@ mylib_add_executable(
 )
 add_test(NAME test_batch_slice COMMAND test_batch_slice)
 
+# register_dag_forward prepare_fn+subtask_fn 模式测试
+mylib_add_executable(
+    NAME test_yolov8_register_subtask
+    SOURCES test_yolov8_register_subtask.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+add_test(NAME test_yolov8_register_subtask COMMAND test_yolov8_register_subtask)
+
 # forward_blocked 缓存分块单元测试
 mylib_add_executable(
     NAME test_conv_cache_blocking

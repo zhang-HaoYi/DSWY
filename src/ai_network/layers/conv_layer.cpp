@@ -185,7 +185,103 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
     }
 }
 
-// 线程安全前向：输出写到 external_output，不碰成员 output/input/col_buffer
+// ============================================================================
+// forward_blocked - 缓存分块前向传播
+//
+// 将 im2col + GEMM 沿 K 维度（in_channels × k²）分块：
+//   output[out_ch, spatial] = Σ_k W[out_ch, k] × col[k, spatial]
+//
+// 每次只展开 K_BLOCK 行的 col_buffer，col_buffer 峰值从
+//   col_rows × col_cols = in_channels × k² × output_h × output_w
+// 降至
+//   K_BLOCK × col_cols
+//
+// 参数：k_block_size 控制每块的行数，默认 256（≈ 1KB × spatial floats）
+// ============================================================================
+
+void conv2d_layer::forward_blocked(const std::vector<float>& batch_input, int batch_size) {
+    int col_rows = in_channels * kernel_size * kernel_size;
+    int col_cols = output_height * output_width;
+
+    assert(static_cast<int>(weights.size()) == out_channels * col_rows &&
+           "conv2d forward_blocked: weights.size() != out_channels * in_channels * k * k");
+    assert(static_cast<int>(bias.size()) == out_channels &&
+           "conv2d forward_blocked: bias.size() != out_channels");
+
+    // 分块大小：目标 col_buffer_block 峰值 ~512KB = 128K floats
+    // 但至少为 kernel_size²（确保每块至少包含完整的一个核位置）
+    constexpr size_t K_BLOCK_TARGET = 128 * 1024;  // 128K floats = 512KB
+    int k_block_size = static_cast<int>(K_BLOCK_TARGET / col_cols);
+    int min_block = kernel_size * kernel_size;
+    if (k_block_size < min_block) k_block_size = min_block;
+    if (k_block_size > col_rows) k_block_size = col_rows;
+
+    // 保证 k_block_size 是 kernel_size² 的整数倍（对齐完整的输入通道）
+    int k_align = kernel_size * kernel_size;
+    k_block_size = (k_block_size / k_align) * k_align;
+    if (k_block_size < k_align) k_block_size = k_align;
+
+    // 预分配 col_buffer_block
+    size_t block_elems = static_cast<size_t>(k_block_size) * col_cols;
+    if (col_buffer_block_.size() < block_elems) {
+        col_buffer_block_.resize(block_elems);
+    }
+
+    input.assign(batch_input.begin(), batch_input.end());
+    output.assign(batch_size * out_channels * output_height * output_width, 0.0f);
+
+    // 预分配 GEMM 累加缓冲区（每 K-block 的 GEMM 结果）
+    std::vector<float> gemm_accum(out_channels * col_cols);
+
+    bool is_1x1 = (kernel_size == 1 && stride == 1 && padding == 0);
+
+    for (int b = 0; b < batch_size; ++b) {
+        const float* input_ptr = &input[b * in_channels * input_height * input_width];
+        float* output_ptr = &output[b * out_channels * col_cols];
+
+        if (is_1x1) {
+            // 1x1 卷积无需 im2col，直接 GEMM
+            core::gemm(out_channels, col_cols, in_channels,
+                       weights.data(), in_channels,
+                       input_ptr, col_cols,
+                       output_ptr, col_cols,
+                       1.0f, 0.0f, "前向传播");
+        } else {
+            // 沿 K 维度分块：col_rows = in_channels * k * k
+            for (int k0 = 0; k0 < col_rows; k0 += k_block_size) {
+                int k1 = (std::min)(k0 + k_block_size, col_rows);
+                int k_count = k1 - k0;
+
+                // im2col 仅展开 [k0, k1) 行 → 写入 col_buffer_block
+                core::im2col_partial(input_ptr, in_channels, input_height, input_width,
+                                    kernel_size, kernel_size, stride, stride, padding, padding,
+                                    k0, k1,
+                                    col_buffer_block_.data());
+
+                // GEMM: gemm_accum = weights[:, k0:k1] × col_buffer_block
+                // gemm_avx 总是覆盖输出，所以写入临时缓冲区
+                core::gemm(out_channels, col_cols, k_count,
+                           weights.data() + k0, col_rows,       // 每行步长仍是 col_rows
+                           col_buffer_block_.data(), col_cols,
+                           gemm_accum.data(), col_cols,
+                           1.0f, 0.0f, "前向传播-缓存分块");
+
+                // 累加到 output
+                for (int i = 0; i < out_channels * col_cols; ++i) {
+                    output_ptr[i] += gemm_accum[i];
+                }
+            }
+        }
+
+        // 偏置 + 激活
+        if (!bias.empty()) {
+            core::add_bias_to_matrix(out_channels, col_cols, output_ptr, col_cols, bias.data());
+        }
+        for (int i = 0; i < out_channels * col_cols; ++i) {
+            output_ptr[i] = core::activate(output_ptr[i], act_type);
+        }
+    }
+}
 // num_threads > 1 时，按输出通道切片并行 GEMM
 void conv2d_layer::forward_to(const std::vector<float>& batch_input, int batch_size,
                               std::vector<float>& external_output,
@@ -675,6 +771,45 @@ void conv2d_layer::init_weights(std::function<float(int, int)> initializer) {
     for (auto& b : bias) {
         b = 0.0f;
     }
+}
+
+// ============================================================================
+// reorder_weights_cnhw - 权重CNHW转置
+//
+// 布局变换: [C_out][C_in * K * K] → [C_in][C_out * K * K]
+//
+// 原始: weights[c_out * (C_in * K * K) + c_in * (K * K) + kh * K + kw]
+// 转置: weights[c_in * (C_out * K * K) + c_out * (K * K) + kh * K + kw]
+//
+// 优化原理:
+//   在im2col + GEMM流程中，col_buffer按输入通道展开。
+//   CNHW布局使同一输入通道的所有输出通道权重连续，
+//   提高GEMM乘累加时的空间局部性和缓存行利用率。
+// ============================================================================
+
+void conv2d_layer::reorder_weights_cnhw() {
+    int col_rows = in_channels * kernel_size * kernel_size;
+    int total = out_channels * col_rows;
+
+    assert(static_cast<int>(weights.size()) == total &&
+           "reorder_weights_cnhw: weights.size() mismatch");
+
+    std::vector<float> reordered(total);
+
+    for (int co = 0; co < out_channels; ++co) {
+        for (int ci = 0; ci < in_channels; ++ci) {
+            for (int kh = 0; kh < kernel_size; ++kh) {
+                for (int kw = 0; kw < kernel_size; ++kw) {
+                    int orig_idx = co * col_rows + ci * (kernel_size * kernel_size) + kh * kernel_size + kw;
+                    int new_idx = ci * (out_channels * kernel_size * kernel_size) +
+                                  co * (kernel_size * kernel_size) + kh * kernel_size + kw;
+                    reordered[new_idx] = weights[orig_idx];
+                }
+            }
+        }
+    }
+
+    weights = std::move(reordered);
 }
 
 // ========== max_pool2d_layer 实现 ==========

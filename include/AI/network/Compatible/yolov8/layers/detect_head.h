@@ -81,6 +81,126 @@ public:
         input_shapes_ = shapes;
     }
     
+    // batch分片前向（训练模式）：只处理batch [b0, b1)，拼接对应范围的特征图
+    // 线程安全：不同[b0,b1)写不相交内存区间
+    void forward_batch_slice(
+        const std::vector<std::vector<float>>& feature_maps,
+        std::vector<float>& output,
+        int batch_size, int b0, int b1
+    ) {
+        assert(b0 >= 0 && b1 <= batch_size && b0 < b1 &&
+               "detect forward_batch_slice: 无效的batch范围");
+
+        output.clear();
+        for (const auto& fm : feature_maps) {
+            int total_elements = static_cast<int>(fm.size());
+            int elements_per_batch = total_elements / batch_size;
+            const float* src = fm.data() + static_cast<size_t>(b0) * elements_per_batch;
+            int slice_size = (b1 - b0) * elements_per_batch;
+            output.insert(output.end(), src, src + slice_size);
+        }
+    }
+
+    // anchor分片decode（推理模式）：解码anchor [a0, a1)范围内的DFL + 分类得分
+    // total_anchors_per_batch: 单batch的总anchor数 = sum(H_i * W_i)
+    // 输出: [anchor_count * (4 + num_classes)]，每个anchor输出 [x1,y1,x2,y2,cls0,cls1,...]
+    void forward_decode_slice(
+        const std::vector<std::vector<float>>& feature_maps,
+        std::vector<float>& decoded_output,
+        int batch_size, int a0, int a1
+    ) {
+        if (input_shapes_.empty() || feature_maps.size() != config_.strides.size()) return;
+
+        int num_classes = config_.num_classes;
+        int reg_max = config_.reg_max;
+        int values_per_anchor = 4 + num_classes;
+
+        // 计算每个尺度的anchor数和累积偏移
+        std::vector<int> scale_anchors;   // 每个尺度的anchor数
+        std::vector<int> scale_cumul;     // 累积anchor数
+        int total_per_batch = 0;
+        for (size_t s = 0; s < input_shapes_.size(); ++s) {
+            int h = std::get<1>(input_shapes_[s]);
+            int w = std::get<2>(input_shapes_[s]);
+            scale_anchors.push_back(h * w);
+            scale_cumul.push_back(total_per_batch);
+            total_per_batch += h * w;
+        }
+
+        // 限制解码范围
+        int total_all = total_per_batch * batch_size;
+        if (a0 < 0) a0 = 0;
+        if (a1 > total_all) a1 = total_all;
+        if (a0 >= a1) return;
+
+        decoded_output.resize(static_cast<size_t>(a1 - a0) * values_per_anchor);
+
+        for (int ai = a0; ai < a1; ++ai) {
+            int batch_idx = ai / total_per_batch;
+            int anchor_in_batch = ai % total_per_batch;
+
+            // 找到此anchor属于哪个尺度
+            int scale_idx = 0;
+            int anchor_in_scale = anchor_in_batch;
+            for (size_t s = 0; s < scale_anchors.size(); ++s) {
+                if (anchor_in_scale < scale_anchors[s]) {
+                    scale_idx = static_cast<int>(s);
+                    break;
+                }
+                anchor_in_scale -= scale_anchors[s];
+            }
+
+            int height = std::get<1>(input_shapes_[scale_idx]);
+            int width = std::get<2>(input_shapes_[scale_idx]);
+            int stride = config_.strides[scale_idx];
+            int channels = std::get<0>(input_shapes_[scale_idx]);
+
+            int h = anchor_in_scale / width;
+            int w = anchor_in_scale % width;
+
+            const float* scale_data = feature_maps[scale_idx].data() +
+                                      static_cast<size_t>(batch_idx) * channels * height * width;
+
+            // DFL解码4个边界
+            float pred_vals[4] = {0.0f};
+            for (int reg_idx = 0; reg_idx < 4; ++reg_idx) {
+                float max_val = -1e10f;
+                for (int k = 0; k < reg_max; ++k) {
+                    int idx = (reg_idx * reg_max + k) * height * width + h * width + w;
+                    max_val = std::max(max_val, scale_data[idx]);
+                }
+                float sum = 0.0f;
+                float probs[16];
+                for (int k = 0; k < reg_max && k < 16; ++k) {
+                    int idx = (reg_idx * reg_max + k) * height * width + h * width + w;
+                    probs[k] = std::exp(scale_data[idx] - max_val);
+                    sum += probs[k];
+                }
+                float value = 0.0f;
+                for (int k = 0; k < reg_max && k < 16; ++k) {
+                    value += (probs[k] / sum) * static_cast<float>(k);
+                }
+                pred_vals[reg_idx] = value;
+            }
+
+            float anchor_x = static_cast<float>(w * stride);
+            float anchor_y = static_cast<float>(h * stride);
+
+            size_t out_idx = static_cast<size_t>(ai - a0) * values_per_anchor;
+            decoded_output[out_idx + 0] = anchor_x - pred_vals[0] * stride;  // x1
+            decoded_output[out_idx + 1] = anchor_y - pred_vals[1] * stride;  // y1
+            decoded_output[out_idx + 2] = anchor_x + pred_vals[2] * stride;  // x2
+            decoded_output[out_idx + 3] = anchor_y + pred_vals[3] * stride;  // y2
+
+            // 分类得分（原始logits）
+            int cls_base = reg_max * 4;
+            for (int c = 0; c < num_classes; ++c) {
+                int idx = (cls_base + c) * height * width + h * width + w;
+                decoded_output[out_idx + 4 + c] = scale_data[idx];
+            }
+        }
+    }
+
     // 前向传播（推理模式）
     void forward_inference(
         const std::vector<std::vector<float>>& feature_maps,

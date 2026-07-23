@@ -40,6 +40,7 @@ public:
     std::vector<float> input;
     std::vector<float> output;
     std::vector<float> col_buffer;
+    std::vector<float> col_buffer_block_;  // forward_blocked 临时缓冲区（K_BLOCK × col_cols）
     size_t max_col_size_;  // col_buffer 预分配的最大尺寸（字节数/float数）
 
     std::vector<float> dw;
@@ -63,6 +64,7 @@ public:
     void set_input_shape(int height, int width);
     void forward(const std::vector<float>& batch_input, int batch_size, int num_threads = 1);
     void forward_cpu(const std::vector<float>& batch_input, int batch_size, int num_threads = 1);
+    void forward_blocked(const std::vector<float>& batch_input, int batch_size);
     void forward_gpu(const std::vector<float>& batch_input, int batch_size);
 
     /**
@@ -109,6 +111,18 @@ public:
     void update_weights_slice(float learning_rate, int slice_id, int total_slices);
 
     void init_weights(std::function<float(int, int)> initializer = nullptr);
+
+    /**
+     * @brief 权重CNHW转置：[C_out][C_in*K*K] → [C_in][C_out*K*K]
+     *
+     * 优化权重内存布局，提高im2col + GEMM流程中的缓存行利用率。
+     * 转置后，同一输入通道的所有输出通道权重连续存储，
+     * 在im2col展开时可获得更好的空间局部性。
+     *
+     * 注意：此方法会原地修改weights成员，转置后forward逻辑需适配新布局。
+     * 当前forward_cpu/forward_blocked仍使用原始布局，需配合使用。
+     */
+    void reorder_weights_cnhw();
 
 private:
     void im2col(const float* input_ptr, int col_height, int col_width);
