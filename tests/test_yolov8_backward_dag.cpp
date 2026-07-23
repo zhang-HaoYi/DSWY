@@ -221,11 +221,15 @@ DEBUG_TEST_F(backward_dag_fixture, concat_backward) {
 
     auto& sched = AI::network::core::ai_scheduler::get_instance();
     int op_threads = static_cast<int>(sched.core_threads());
+    print(MES::_inf, "  准备调用 forward_batch...");
     auto predictions = network.forward_batch(inputs, batch_size, op_threads);
+    print(MES::_inf, "  forward_batch完成, predictions.size()={}", predictions.size());
     DEBUG_EXPECT_FALSE(predictions.empty());
 
     std::vector<float> initial_grad(network.get_last_batch_output_size(), 0.01f);
+    print(MES::_inf, "  initial_grad.size()={}", initial_grad.size());
 
+    print(MES::_inf, "  准备调用 backward_dag...");
     network.backward_dag(initial_grad, batch_size);
     print(MES::_inf, "  [OK] backward_dag Concat 网络反向传播通过");
 }
