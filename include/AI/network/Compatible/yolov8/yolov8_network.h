@@ -2526,6 +2526,11 @@ inline train_result yolov8_network::train(
             }
 
             print(MES::_log, "反向传播 完成");
+
+            // 释放 batch_predictions（~1.2GB）减少下一轮迭代前向传播的内存峰值
+            batch_predictions.clear();
+            batch_predictions.shrink_to_fit();
+
             double bwd_time = std::chrono::duration<double>(
                 std::chrono::high_resolution_clock::now() - bwd_start).count();
 

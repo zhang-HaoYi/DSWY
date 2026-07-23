@@ -261,6 +261,12 @@ public:
         int block_bytes = hidden_channels * spatial_size;
         int slice_size = b1 - b0;
 
+        // 诊断：打印实际分配尺寸
+        print(MES::_inf, "[C2f] forward_batch_slice: batch_size={} H={} W={} in_ch={} out_ch={} "
+              "hidden={} spatial={} block_bytes={} slice_sz={}",
+              batch_size, input_height_, input_width_, in_channels_, out_channels_,
+              hidden_channels, spatial_size, block_bytes, slice_size);
+
         // 提取子batch输入
         std::vector<float> sub_input(batch_input.data() + static_cast<size_t>(b0) * in_channels_ * spatial_size,
                                      batch_input.data() + static_cast<size_t>(b1) * in_channels_ * spatial_size);
