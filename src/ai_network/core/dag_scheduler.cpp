@@ -193,8 +193,14 @@ void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
                 }
                 thread::get_pool().submit_lightweight([state, node_index, s, total, counter]() {
                     auto& n = state->nodes[static_cast<size_t>(node_index)];
-                    if (n->subtask_fn) {
-                        n->subtask_fn(s, total);
+                    try {
+                        if (n->subtask_fn) {
+                            n->subtask_fn(s, total);
+                        }
+                    } catch (...) {
+                        print(MES::_err, "<dag_scheduler> 节点 {} 的 subtask[{}] 异常", node_index, s);
+                        on_node_complete(state, node_index);
+                        throw;
                     }
                     // 最后一个 finished 触发 completion
                     if (counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -213,7 +219,13 @@ void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
         pool.submit([state, node_index]() {
             auto& n = state->nodes[static_cast<size_t>(node_index)];
             if (n->prepare_fn) {
-                n->prepare_fn(node_index);
+                try {
+                    n->prepare_fn(node_index);
+                } catch (...) {
+                    print(MES::_err, "<dag_scheduler> 节点 {} 的 prepare_fn 异常", node_index);
+                    on_node_complete(state, node_index);
+                    throw;
+                }
             }
             on_node_complete(state, node_index);
         });

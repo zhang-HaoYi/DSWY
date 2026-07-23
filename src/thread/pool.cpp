@@ -239,7 +239,17 @@ namespace thread
             }
             catch (...)
             {
-                print(MES::_err, "<Thread_pool> 发生未捕获的异常");
+                // 先尝试在运行前恢复 SIGFPE/SIGSEGV 默认处理，以便获取崩溃堆栈
+                // 然后打印异常类型和消息
+                try {
+                    std::rethrow_exception(std::current_exception());
+                }
+                catch (const std::exception& e) {
+                    print(MES::_err, "<Thread_pool> 发生未捕获的异常: what={}", e.what());
+                }
+                catch (...) {
+                    print(MES::_err, "<Thread_pool> 发生未捕获的异常(非std::exception)");
+                }
             }
 
             // 执行任务后，更新状态位图（仅核心线程）
