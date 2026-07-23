@@ -994,20 +994,20 @@ inline void yolov8_network::register_dag_forward_concat(int li,
     std::vector<std::vector<float>>& layer_outputs,
     int batch_size) {
 
-    print(MES::_inf, "[register_dag_forward_concat] li={} batch_size={}", li, batch_size);
-    print(MES::_inf, "[register_dag_forward_concat] output_channels={} output_height={} output_width={}",
+    print(MES::_log, "[register_dag_forward_concat] li={} batch_size={}", li, batch_size);
+    print(MES::_log, "[register_dag_forward_concat] output_channels={} output_height={} output_width={}",
           concat->get_output_channels(), concat->get_output_height(), concat->get_output_width());
-    print(MES::_inf, "[register_dag_forward_concat] input_shapes_.size()={}", concat->get_input_shapes().size());
+    print(MES::_log, "[register_dag_forward_concat] input_shapes_.size()={}", concat->get_input_shapes().size());
 
     layer_outputs[static_cast<size_t>(li) + 1].resize(
         static_cast<size_t>(batch_size) * concat->get_output_channels() * concat->get_output_height() * concat->get_output_width());
-    print(MES::_inf, "[register_dag_forward_concat] layer_outputs[{}] size={}", li+1, layer_outputs[static_cast<size_t>(li) + 1].size());
+    print(MES::_log, "[register_dag_forward_concat] layer_outputs[{}] size={}", li+1, layer_outputs[static_cast<size_t>(li) + 1].size());
 
     // 收集多输入（prepare 阶段共享）
     auto shared_inputs = std::make_shared<std::vector<std::vector<float>>>();
 
-    print(MES::_inf, "[register_dag_forward_concat] 准备调用set_node_fn");
-    print(MES::_inf, "[register_dag_forward_concat] dag_scheduler_.is_initialized()={}", dag_scheduler_.is_initialized());
+    print(MES::_log, "[register_dag_forward_concat] 准备调用set_node_fn");
+    print(MES::_log, "[register_dag_forward_concat] dag_scheduler_.is_initialized()={}", dag_scheduler_.is_initialized());
     dag_scheduler_.set_node_fn(li,
         // prepare_fn: 收集多输入
         [this, concat, li, &layer_outputs, batch_size, shared_inputs](int) {
@@ -1362,7 +1362,7 @@ yolov8_network::forward_batch(
     int batch_size,
     int num_threads)
 {
-    print(MES::_inf, "[forward_batch] 进入forward_batch函数");
+    print(MES::_log, "[forward_batch] 进入forward_batch函数");
     // layer_outputs[i] 保存第 i 层的批量输出（连续 [N, C, H, W] 内存块）
     // layer_outputs[0] = 网络输入（batch 维度已合并）
     std::vector<std::vector<float>> layer_outputs;
@@ -1372,7 +1372,7 @@ yolov8_network::forward_batch(
     if (inputs.empty()) return layer_outputs;
     const size_t single_size = inputs[0].size();
 
-    print(MES::_inf, "[forward_batch] 开始 batch_size={} single_size={}", batch_size, single_size);
+    print(MES::_log, "[forward_batch] 开始 batch_size={} single_size={}", batch_size, single_size);
 
     // 防御性检查：限制单个样本最大尺寸
     const size_t MAX_SINGLE_SIZE = 100000000;  // 100MB上限
@@ -1411,17 +1411,17 @@ yolov8_network::forward_batch(
 
     // 2. 构建 DAG 依赖关系
     std::vector<std::vector<int>> deps;
-    print(MES::_inf, "[forward_batch] 开始构建DAG依赖");
+    print(MES::_log, "[forward_batch] 开始构建DAG依赖");
     build_dag_dependencies(deps);
-    print(MES::_inf, "[forward_batch] DAG依赖构建完成, deps.size()={}", deps.size());
+    print(MES::_log, "[forward_batch] DAG依赖构建完成, deps.size()={}", deps.size());
 
     // 2.1 预计算消费者列表（用于权重预取）
     precompute_dependents();
 
     // 3. 初始化 DAG 调度器
-    print(MES::_inf, "[forward_batch] 开始初始化dag_scheduler");
+    print(MES::_log, "[forward_batch] 开始初始化dag_scheduler");
     dag_scheduler_.init(static_cast<int>(layers_.size()), deps);
-    print(MES::_inf, "[forward_batch] dag_scheduler初始化完成");
+    print(MES::_log, "[forward_batch] dag_scheduler初始化完成");
 
     // 关联位图管理器（用于负载感知的切片数决策）
     { auto& sched = AI::network::core::ai_scheduler::get_instance();
@@ -1493,9 +1493,8 @@ yolov8_network::forward_batch(
 // ============================================================================
 
 // 从正向依赖构建反向 DAG 依赖关系
-// forward: deps[li] = 层 li 依赖的前置层
-// backward: backward_deps[li] = 层 li 的反向传播依赖的前置节点
-//   即：哪些层消费了层 li 的输出（正向 dependents = 反向 prerequisites）
+// 反向传播时，层 li 必须等待其所有消费者完成反向后才执行
+//（因为消费者产生 li 所需的反向梯度）
 inline void yolov8_network::build_backward_dag_dependencies(
     std::vector<std::vector<int>>& backward_deps) const {
     backward_deps.resize(layers_.size());
@@ -1503,7 +1502,8 @@ inline void yolov8_network::build_backward_dag_dependencies(
         auto& layer = layers_[static_cast<size_t>(li)];
         if (layer.from.empty()) {
             if (li > 0) {
-                // 无显式依赖：隐式依赖前一层 → 反向中 li 被 li+1 消费
+                // 无显式依赖的层（非输入层）：隐式依赖 li+1 层消费其输出
+                // 反向中 li+1 产生的梯度需路由回 li
                 if (li + 1 < static_cast<int>(layers_.size())) {
                     backward_deps[static_cast<size_t>(li)].push_back(li + 1);
                 }
@@ -1512,10 +1512,11 @@ inline void yolov8_network::build_backward_dag_dependencies(
             for (int from_idx : layer.from) {
                 int resolved = resolve_from_index(from_idx, li);
                 if (resolved > 0) {
-                    int consumer = resolved - 1;
-                    // consumer 消费了 li 的输出 → li 的反向依赖 consumer 的反向
-                    if (consumer != li) {
-                        backward_deps[static_cast<size_t>(li)].push_back(consumer);
+                    int prereq = resolved - 1;  // li 正向依赖的前置层
+                    // li 消费了 prereq 的输出 → 反向中 prereq 依赖 li
+                    //（li 产生梯度给 prereq）
+                    if (prereq != li) {
+                        backward_deps[static_cast<size_t>(prereq)].push_back(li);
                     }
                 }
             }
@@ -1532,22 +1533,22 @@ inline void yolov8_network::build_backward_dag_dependencies(
 inline void yolov8_network::backward_dag(
     const std::vector<float>& current_grad, int batch_size) {
 
-    print(MES::_inf, "[backward_dag] 进入backward_dag函数, layers_.size()={}", layers_.size());
+    print(MES::_log, "[backward_dag] 进入backward_dag函数, layers_.size()={}", layers_.size());
     if (layers_.empty()) return;
 
-    print(MES::_inf, "[backward_dag] 开始 batch_size={}", batch_size);
+    print(MES::_log, "[backward_dag] 开始 batch_size={}", batch_size);
 
     // 1. 分配梯度缓冲区（每个层一个，用于存储该层的反向传播输出梯度）
     grad_buffers_.resize(layers_.size());
-    print(MES::_inf, "[backward_dag] grad_buffers_.size()={}", grad_buffers_.size());
+    print(MES::_log, "[backward_dag] grad_buffers_.size()={}", grad_buffers_.size());
 
     // 2. 计算每个层的待处理消费者数量（正向 dependents = 反向 prerequisites）
     //    backward_pending_[i] = 层 i 的反向传播依赖的前置节点数（正向中消费 i 输出的层）
     backward_pending_.assign(layers_.size(), 0);
-    print(MES::_inf, "[backward_dag] backward_pending_.size()={}", backward_pending_.size());
-    print(MES::_inf, "[backward_dag] 开始计算backward_pending");
+    print(MES::_log, "[backward_dag] backward_pending_.size()={}", backward_pending_.size());
+    print(MES::_log, "[backward_dag] 开始计算backward_pending");
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
-        print(MES::_inf, "[backward_dag] 处理层 {}", li);
+        print(MES::_log, "[backward_dag] 处理层 {}", li);
         auto& layer = layers_[static_cast<size_t>(li)];
         if (layer.from.empty()) {
             if (li > 0 && li + 1 < static_cast<int>(layers_.size())) {
@@ -1570,41 +1571,41 @@ inline void yolov8_network::backward_dag(
     //    backward_deps[li] = 层 li 的反向传播依赖的前置节点
     //    （正向中消费 li 输出的层）
     std::vector<std::vector<int>> backward_deps;
-    print(MES::_inf, "[backward_dag] 开始构建backward_deps");
+    print(MES::_log, "[backward_dag] 开始构建backward_deps");
     build_backward_dag_dependencies(backward_deps);
-    print(MES::_inf, "[backward_dag] backward_deps.size()={}", backward_deps.size());
+    print(MES::_log, "[backward_dag] backward_deps.size()={}", backward_deps.size());
     for (int i = 0; i < static_cast<int>(backward_deps.size()); ++i) {
-        print(MES::_inf, "[backward_dag] backward_deps[{}] size={}", i, backward_deps[i].size());
+        print(MES::_log, "[backward_dag] backward_deps[{}] size={}", i, backward_deps[i].size());
     }
 
     // 4. 初始化 DAG 调度器
-    print(MES::_inf, "[backward_dag] 开始重置dag_scheduler_");
+    print(MES::_log, "[backward_dag] 开始重置dag_scheduler_");
     dag_scheduler_.reset();
-    print(MES::_inf, "[backward_dag] 开始初始化dag_scheduler_");
+    print(MES::_log, "[backward_dag] 开始初始化dag_scheduler_");
     dag_scheduler_.init(static_cast<int>(layers_.size()), backward_deps);
-    print(MES::_inf, "[backward_dag] dag_scheduler_初始化完成");
+    print(MES::_log, "[backward_dag] dag_scheduler_初始化完成");
 
-    print(MES::_inf, "[backward_dag] 开始获取ai_scheduler");
+    print(MES::_log, "[backward_dag] 开始获取ai_scheduler");
     auto& sched = AI::network::core::ai_scheduler::get_instance();
-    print(MES::_inf, "[backward_dag] 开始设置bitmap");
+    print(MES::_log, "[backward_dag] 开始设置bitmap");
     dag_scheduler_.set_bitmap(&sched.bitmap());
-    print(MES::_inf, "[backward_dag] bitmap设置完成");
+    print(MES::_log, "[backward_dag] bitmap设置完成");
 
     // 5. 注册各层为 DAG 反向传播节点
-    print(MES::_inf, "[backward_dag] 开始注册DAG节点");
-    print(MES::_inf, "[backward_dag] layers_.size()={}", layers_.size());
+    print(MES::_log, "[backward_dag] 开始注册DAG节点");
+    print(MES::_log, "[backward_dag] layers_.size()={}", layers_.size());
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
-        print(MES::_inf, "[backward_dag] 处理层 {} 类型 {}", li, static_cast<int>(layers_[static_cast<size_t>(li)].type));
+        print(MES::_log, "[backward_dag] 处理层 {} 类型 {}", li, static_cast<int>(layers_[static_cast<size_t>(li)].type));
         auto& layer = layers_[static_cast<size_t>(li)];
 
         switch (layer.type) {
             case layer_type::CONV: {
-                print(MES::_inf, "[backward_dag] 尝试转换CONV层 {}", li);
+                print(MES::_log, "[backward_dag] 尝试转换CONV层 {}", li);
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
-                print(MES::_inf, "[backward_dag] 转换成功，访问成员变量");
+                print(MES::_log, "[backward_dag] 转换成功，访问成员变量");
                 int in_ch = conv->in_channels;
                 int out_ch = conv->out_channels;
-                print(MES::_inf, "[backward_dag] CONV[{}] in_ch={} out_ch={}", li, in_ch, out_ch);
+                print(MES::_log, "[backward_dag] CONV[{}] in_ch={} out_ch={}", li, in_ch, out_ch);
                 break;
             }
             default: break;
@@ -1613,7 +1614,7 @@ inline void yolov8_network::backward_dag(
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
         // 跳过没有消费者的层（backward_pending_ == 0 但无依赖 → 根节点或孤立节点）
         // 根节点（如 DETECT）backward_pending_ == 0，仍需注册以触发反向传播
-        print(MES::_inf, "[backward_dag] 注册节点 {} 类型 {}", li, static_cast<int>(layers_[static_cast<size_t>(li)].type));
+        print(MES::_log, "[backward_dag] 注册节点 {} 类型 {}", li, static_cast<int>(layers_[static_cast<size_t>(li)].type));
         auto& layer = layers_[static_cast<size_t>(li)];
 
         switch (layer.type) {
@@ -1654,7 +1655,6 @@ inline void yolov8_network::backward_dag(
 
                 dag_scheduler_.set_node_fn(li,
                     [this, concat, li, batch_size](int) {
-                        print(MES::_inf, "[backward_dag] CONCAT[{}] 开始反向传播", li);
                         // 收集所有消费者的梯度（正向 dependents）
                         std::vector<float> grad_output;
                         auto consumers = this->find_consumers(li);
@@ -1662,22 +1662,26 @@ inline void yolov8_network::backward_dag(
                             auto& g = this->grad_buffers_[static_cast<size_t>(consumer)];
                             grad_output.insert(grad_output.end(), g.begin(), g.end());
                         }
-                        print(MES::_inf, "[backward_dag] CONCAT[{}] grad_output.size()={}", li, grad_output.size());
-                        print(MES::_inf, "[backward_dag] CONCAT[{}] input_shapes_.size()={}", li, concat->get_input_shapes().size());
 
                         std::vector<std::vector<float>> grad_inputs;
                         concat->backward(grad_output, grad_inputs, batch_size);
-                        print(MES::_inf, "[backward_dag] CONCAT[{}] backward完成, grad_inputs.size()={}", li, grad_inputs.size());
 
-                        // 路由梯度到前置层
+                        // 路由梯度到前置层（累积式写入，不覆盖已有梯度）
                         auto& lyr = this->layers_[static_cast<size_t>(li)];
                         size_t grad_idx = 0;
                         for (int from_idx : lyr.from) {
                             int resolved = this->resolve_from_index(from_idx, li);
                             if (resolved > 0 && grad_idx < grad_inputs.size()) {
                                 int prereq = resolved - 1;
-                                this->grad_buffers_[static_cast<size_t>(prereq)] =
-                                    std::move(grad_inputs[grad_idx]);
+                                auto& target = this->grad_buffers_[static_cast<size_t>(prereq)];
+                                auto& source = grad_inputs[grad_idx];
+                                if (target.empty()) {
+                                    target = std::move(source);
+                                } else if (target.size() == source.size()) {
+                                    for (size_t k = 0; k < target.size(); ++k) {
+                                        target[k] += source[k];
+                                    }
+                                }
                                 ++grad_idx;
                             }
                         }
@@ -1694,22 +1698,22 @@ inline void yolov8_network::backward_dag(
 
                 dag_scheduler_.set_node_fn(li,
                     [this, conv, li, batch_size](int) {
-                        print(MES::_inf, "[backward_dag] CONV[{}] 开始反向传播", li);
+                        print(MES::_log, "[backward_dag] CONV[{}] 开始反向传播", li);
                         // 收集输入梯度（从所有消费该层输出的层）
                         std::vector<float> dout = this->collect_backward_gradient(li, batch_size);
-                        print(MES::_inf, "[backward_dag] CONV[{}] dout.size()={}", li, dout.size());
+                        print(MES::_log, "[backward_dag] CONV[{}] dout.size()={}", li, dout.size());
 
                         std::vector<float> din;
                         auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
                         int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels);
-                        print(MES::_inf, "[backward_dag] CONV[{}] 准备调用backward", li);
+                        print(MES::_log, "[backward_dag] CONV[{}] 准备调用backward", li);
                         conv->backward(dout, &din, batch_size, bwd_threads);
-                        print(MES::_inf, "[backward_dag] CONV[{}] backward完成, din.size()={}", li, din.size());
+                        print(MES::_log, "[backward_dag] CONV[{}] backward完成, din.size()={}", li, din.size());
                         this->grad_buffers_[static_cast<size_t>(li)] = std::move(din);
 
                         // 路由梯度到前置层
                         this->route_gradient_to_prereqs(li, batch_size);
-                        print(MES::_inf, "[backward_dag] CONV[{}] 反向传播完成", li);
+                        print(MES::_log, "[backward_dag] CONV[{}] 反向传播完成", li);
                     },
                     nullptr, 0);
                 break;
@@ -1779,17 +1783,17 @@ inline void yolov8_network::backward_dag(
     // 6. DAG 并行执行反向传播
     // 预填充最后一层的梯度缓冲（最后一层无消费者，直接接收 initial_grad）
     int last_li = static_cast<int>(layers_.size()) - 1;
-    print(MES::_inf, "[backward_dag] 设置最后一层梯度缓冲, last_li={}", last_li);
+    print(MES::_log, "[backward_dag] 设置最后一层梯度缓冲, last_li={}, grad_buffers_[{}].size()={}", last_li, last_li, grad_buffers_[static_cast<size_t>(last_li)].size());
     grad_buffers_[static_cast<size_t>(last_li)] = current_grad;
-    print(MES::_inf, "[backward_dag] 梯度缓冲设置完成");
+    print(MES::_log, "[backward_dag] 梯度缓冲设置完成, now size={}", grad_buffers_[static_cast<size_t>(last_li)].size());
 
-    print(MES::_inf, "[backward_dag] DAG 执行中...");
-    print(MES::_inf, "[backward_dag] 准备调用dag_scheduler_.execute()");
+    print(MES::_log, "[backward_dag] DAG 执行中...");
+    print(MES::_log, "[backward_dag] 准备调用dag_scheduler_.execute()");
     dag_scheduler_.execute();
-    print(MES::_inf, "[backward_dag] dag_scheduler_.execute()完成");
-    print(MES::_inf, "[backward_dag] 准备调用dag_scheduler_.wait()");
+    print(MES::_log, "[backward_dag] dag_scheduler_.execute()完成");
+    print(MES::_log, "[backward_dag] 准备调用dag_scheduler_.wait()");
     dag_scheduler_.wait();
-    print(MES::_inf, "[backward_dag] 完成");
+    print(MES::_log, "[backward_dag] 完成");
 }
 
 // 收集层 li 的反向传播输入梯度（从所有消费该层输出的层累积）
@@ -1800,32 +1804,44 @@ inline std::vector<float> yolov8_network::collect_backward_gradient(
 
     // 查找所有消费该层输出的层（正向 dependents）
     auto consumers = find_consumers(li);
-    print(MES::_inf, "[collect_backward_gradient] li={} consumers.size()={}", li, consumers.size());
 
     if (consumers.empty()) {
         // 无消费者：检查隐式依赖（li 的输出被 li+1 消费）
         if (li + 1 < static_cast<int>(layers_.size())) {
-            print(MES::_inf, "[collect_backward_gradient] li={} 使用 grad_buffers_[{}].size()={}", li, li+1, grad_buffers_[static_cast<size_t>(li + 1)].size());
             return grad_buffers_[static_cast<size_t>(li + 1)];
         }
         // 最后一层：使用自身的梯度缓冲
-        print(MES::_inf, "[collect_backward_gradient] li={} 是最后一层, 使用 grad_buffers_[{}].size()={}", li, li, grad_buffers_[static_cast<size_t>(li)].size());
         return grad_buffers_[static_cast<size_t>(li)];
     }
 
-    // 收集所有消费者发送的梯度
+    // 收集所有消费者的梯度（拼接）
+    // 单输入消费者：梯度在 consumer 的缓冲中
+    // 多输入消费者（CONCAT/DETECT）：梯度在 li 自身的缓冲中（由 consumer 的 manual routing 设置）
     std::vector<float> accumulated;
     for (int consumer : consumers) {
-        if (consumer < static_cast<int>(grad_buffers_.size())) {
-            auto& g = grad_buffers_[static_cast<size_t>(consumer)];
-            print(MES::_inf, "[collect_backward_gradient] li={} consumer={} g.size()={}", li, consumer, g.size());
-            accumulated.insert(accumulated.end(), g.begin(), g.end());
+        if (consumer >= static_cast<int>(grad_buffers_.size())) continue;
+
+        const auto& consumer_layer = layers_[static_cast<size_t>(consumer)];
+        const std::vector<float>* gptr = nullptr;
+
+        if (consumer_layer.type == layer_type::CONCAT ||
+            consumer_layer.type == layer_type::DETECT) {
+            // 多输入消费者：梯度已由 consumer 的 manual routing 写入 li 自身的缓冲
+            gptr = &grad_buffers_[static_cast<size_t>(li)];
+        } else {
+            // 单输入消费者：梯度在 consumer 的缓冲中
+            gptr = &grad_buffers_[static_cast<size_t>(consumer)];
         }
+
+        if (!gptr || gptr->empty()) continue;
+
+        accumulated.insert(accumulated.end(), gptr->begin(), gptr->end());
     }
     return accumulated;
 }
 
-// 将层 li 的梯度路由到其前置层（正向依赖的层）
+// 将层 li 的梯度累加到其前置层（正向依赖的层）
+// 使用累积（加法）而非覆盖，以支持多消费者路径的梯度叠加
 inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size) {
     auto& layer = layers_[static_cast<size_t>(li)];
     auto& grad = grad_buffers_[static_cast<size_t>(li)];
@@ -1835,23 +1851,32 @@ inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size) {
     if (layer.from.empty()) {
         // 无显式依赖：梯度传给 li-1
         if (li > 0) {
-            grad_buffers_[static_cast<size_t>(li - 1)] = grad;
+            auto& target = grad_buffers_[static_cast<size_t>(li - 1)];
+            if (target.empty()) {
+                target = grad;
+            } else if (target.size() == grad.size()) {
+                for (size_t k = 0; k < target.size(); ++k) target[k] += grad[k];
+            }
         }
         return;
     }
 
-    // 单输入层：直接传递整个梯度
+    // 单输入层：累加整个梯度
     if (layer.from.size() == 1) {
         int resolved = resolve_from_index(layer.from[0], li);
         if (resolved > 0) {
             int prereq = resolved - 1;
-            grad_buffers_[static_cast<size_t>(prereq)] = grad;
+            auto& target = grad_buffers_[static_cast<size_t>(prereq)];
+            if (target.empty()) {
+                target = grad;
+            } else if (target.size() == grad.size()) {
+                for (size_t k = 0; k < target.size(); ++k) target[k] += grad[k];
+            }
         }
         return;
     }
 
-    // 多输入层（CONCAT/DETECT）：按通道维度拆分梯度
-    // 从 from 索引解析每个前置层，按其通道数切片
+    // 多输入层（CONCAT/DETECT）：按通道维度拆分梯度，逐个累加到前置层
     size_t offset = 0;
     for (int from_idx : layer.from) {
         int resolved = resolve_from_index(from_idx, li);
@@ -1860,9 +1885,16 @@ inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size) {
             auto [pc, ph, pw] = get_layer_shape(from_idx, li);
             size_t chunk_size = static_cast<size_t>(batch_size) * pc * ph * pw;
             if (offset + chunk_size <= grad.size()) {
-                grad_buffers_[static_cast<size_t>(prereq)].assign(
-                    grad.begin() + static_cast<ptrdiff_t>(offset),
-                    grad.begin() + static_cast<ptrdiff_t>(offset + chunk_size));
+                auto& target = grad_buffers_[static_cast<size_t>(prereq)];
+                auto chunk_start = grad.begin() + static_cast<ptrdiff_t>(offset);
+                auto chunk_end = grad.begin() + static_cast<ptrdiff_t>(offset + chunk_size);
+                if (target.empty()) {
+                    target.assign(chunk_start, chunk_end);
+                } else if (target.size() == chunk_size) {
+                    for (size_t k = 0; k < chunk_size; ++k) {
+                        target[k] += *(chunk_start + static_cast<ptrdiff_t>(k));
+                    }
+                }
             }
             offset += chunk_size;
         }

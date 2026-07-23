@@ -32,14 +32,16 @@ void dag_scheduler::init(int num_nodes,
     state->total_nodes = num_nodes;
     state->bitmap_ = bitmap_; // 注入位图管理器
 
+    // 两阶段初始化：先创建所有节点，再设置依赖关系。
+    // 这是必要的，因为反向传播的依赖方向与拓扑序相反（消费者索引 > 生产者），
+    // 导致依赖节点可能在当前节点之后才被创建。
     for (int i = 0; i < num_nodes; ++i) {
-        auto& np = state->nodes[static_cast<size_t>(i)];
-        np = std::make_unique<node_state>();
-
+        state->nodes[static_cast<size_t>(i)] = std::make_unique<node_state>();
         int prereq = static_cast<int>(dependencies[static_cast<size_t>(i)].size());
-        np->prereq_count.store(prereq, std::memory_order_relaxed);
+        state->nodes[static_cast<size_t>(i)]->prereq_count.store(prereq, std::memory_order_relaxed);
+    }
 
-        // 为每个前置节点的dependents添加当前节点
+    for (int i = 0; i < num_nodes; ++i) {
         for (int dep : dependencies[static_cast<size_t>(i)]) {
             assert(dep >= 0 && dep < num_nodes);
             state->nodes[static_cast<size_t>(dep)]->dependents.push_back(i);

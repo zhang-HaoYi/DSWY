@@ -223,7 +223,7 @@ protected:
         parser::layer_config concat1;
         concat1.type = "Concat";
         concat1.args = {1};
-        concat1.from = {"-4", "-1"};
+        concat1.from = {"-6", "-1"};  // -6 = c2f2 (backbone[3], 16x16), -1 = up1 (head[1], 16x16)
         cfg.head.push_back(concat1);
 
         parser::layer_config c2f4;
