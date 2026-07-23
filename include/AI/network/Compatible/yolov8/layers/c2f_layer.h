@@ -662,6 +662,7 @@ public:
     int get_output_height() const { return input_height_; }
     int get_output_width() const { return input_width_; }
     int get_n_blocks() const { return n_blocks_; }
+    const float* get_cv1_weights() const { return cv1_->weights.data(); }
     
     // 公开成员，供 DAG 前向传播保存输入输出
     std::vector<float> input;

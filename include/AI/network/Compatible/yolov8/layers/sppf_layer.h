@@ -59,6 +59,56 @@ public:
         cv2_->backend = backend;
     }
     
+    // batch分片前向：只处理batch [b0, b1)，写入batch_output对应偏移
+    // 线程安全：不同[b0,b1)写不相交内存区间
+    void forward_batch_slice(const std::vector<float>& batch_input,
+                             std::vector<float>& batch_output,
+                             int batch_size, int b0, int b1,
+                             int num_threads = 1) {
+        assert(b0 >= 0 && b1 <= batch_size && b0 < b1 &&
+               "sppf forward_batch_slice: 无效的batch范围");
+
+        int spatial_size = input_height_ * input_width_;
+        int slice_size = b1 - b0;
+
+        // 提取子batch输入
+        std::vector<float> sub_input(batch_input.data() + static_cast<size_t>(b0) * in_channels_ * spatial_size,
+                                     batch_input.data() + static_cast<size_t>(b1) * in_channels_ * spatial_size);
+
+        // CV1: 通道压缩（子batch）
+        cv1_->forward(sub_input, slice_size, num_threads);
+
+        // MaxPool x2（子batch）
+        std::vector<float> pool1, pool2;
+        max_pool_same(cv1_->output, pool1, slice_size, hidden_channels_,
+                     input_height_, input_width_, kernel_size_);
+        max_pool_same(pool1, pool2, slice_size, hidden_channels_,
+                     input_height_, input_width_, kernel_size_);
+
+        // 4路拼接（子batch）
+        int hc4 = hidden_channels_ * 4;
+        std::vector<float> concat_out(slice_size * hc4 * spatial_size);
+        int block = hidden_channels_ * spatial_size;
+        for (int b = 0; b < slice_size; ++b) {
+            const float* cv1_ptr = cv1_->output.data() + b * block;
+            const float* p1_ptr = pool1.data() + b * block;
+            const float* p2_ptr = pool2.data() + b * block;
+            float* dst = concat_out.data() + b * hc4 * spatial_size;
+            std::copy(cv1_ptr, cv1_ptr + block, dst);
+            std::copy(p1_ptr, p1_ptr + block, dst + block);
+            std::copy(p2_ptr, p2_ptr + block, dst + 2 * block);
+            std::copy(p1_ptr, p1_ptr + block, dst + 3 * block);
+        }
+
+        // CV2: 通道恢复（子batch）
+        cv2_->forward(concat_out, slice_size, num_threads);
+
+        // 写入batch_output对应偏移
+        int out_offset = b0 * out_channels_ * spatial_size;
+        std::copy(cv2_->output.begin(), cv2_->output.end(),
+                  batch_output.begin() + out_offset);
+    }
+
     void forward(const std::vector<float>& batch_input,
                  std::vector<float>& batch_output, int batch_size,
                  int num_threads = 1) {
@@ -356,6 +406,7 @@ public:
     int get_output_width() const { return input_width_; }
     int get_kernel_size() const { return kernel_size_; }
     AI::network::gpu::compute_backend get_backend() const { return backend_; }
+    const float* get_cv1_weights() const { return cv1_->weights.data(); }
     
     // 公开成员，供 DAG 前向传播保存输入输出
     std::vector<float> input;
