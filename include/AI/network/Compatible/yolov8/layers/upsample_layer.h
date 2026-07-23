@@ -100,6 +100,11 @@ public:
     
     void backward(const std::vector<float>& grad_output,
                   std::vector<float>& grad_input, int batch_size) {
+        // 空梯度保护：无消费者时跳过
+        if (grad_output.empty()) {
+            grad_input.assign(batch_size * channels_ * input_height_ * input_width_, 0.0f);
+            return;
+        }
         grad_input.resize(batch_size * channels_ * input_height_ * input_width_);
         
         switch (mode_) {

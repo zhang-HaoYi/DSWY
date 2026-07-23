@@ -98,18 +98,25 @@ void dag_scheduler::execute() {
         pool.init();
     }
 
-    // 收集所有根节点到优先级队列
-    for (int i = 0; i < state_->total_nodes; ++i) {
-        auto& np = state_->nodes[static_cast<size_t>(i)];
-        if (np && np->prereq_count.load(std::memory_order_acquire) == 0) {
-            state_->ready_nodes_.emplace(np->weight, i);
+    // 收集所有根节点到优先级队列（加锁初始化，但 execute 单线程时只是防御性）
+    std::vector<int> initial_ready;
+    {
+        std::lock_guard<std::mutex> lock(state_->ready_mutex);
+        for (int i = 0; i < state_->total_nodes; ++i) {
+            auto& np = state_->nodes[static_cast<size_t>(i)];
+            if (np && np->prereq_count.load(std::memory_order_acquire) == 0) {
+                state_->ready_nodes_.emplace(np->weight, i);
+            }
+        }
+
+        // 在锁内全部取出，锁外提交（避免 submit 后 on_node_complete 重入死锁）
+        while (!state_->ready_nodes_.empty()) {
+            auto [weight, idx] = state_->ready_nodes_.top();
+            state_->ready_nodes_.pop();
+            initial_ready.push_back(idx);
         }
     }
-
-    // 按权重降序提交（高 FLOPs 节点优先）
-    while (!state_->ready_nodes_.empty()) {
-        auto [weight, idx] = state_->ready_nodes_.top();
-        state_->ready_nodes_.pop();
+    for (int idx : initial_ready) {
         submit_node(state_, idx);
     }
 }
@@ -244,20 +251,28 @@ void dag_scheduler::on_node_complete(std::shared_ptr<shared_state> state,
 
     auto& node = state->nodes[static_cast<size_t>(node_index)];
 
-    // 通知所有依赖本节点的节点
-    for (int dep_idx : node->dependents) {
-        auto& dep = state->nodes[static_cast<size_t>(dep_idx)];
-        int prev = dep->prereq_count.fetch_sub(1, std::memory_order_acq_rel);
-        if (prev == 1) {
-            // 节点就绪：推入优先级队列（按权重排序）
-            state->ready_nodes_.emplace(dep->weight, dep_idx);
+    // 通知所有依赖本节点的节点 + 收集就绪节点（加锁保护 priority_queue）
+    std::vector<int> ready_nodes;
+    {
+        std::lock_guard<std::mutex> lock(state->ready_mutex);
+
+        for (int dep_idx : node->dependents) {
+            auto& dep = state->nodes[static_cast<size_t>(dep_idx)];
+            int prev = dep->prereq_count.fetch_sub(1, std::memory_order_acq_rel);
+            if (prev == 1) {
+                // 节点就绪：推入优先级队列（按权重排序）
+                state->ready_nodes_.emplace(dep->weight, dep_idx);
+            }
+        }
+
+        // 在锁内全部取出，锁外提交（避免 submit_node 后 on_node_complete 重入死锁）
+        while (!state->ready_nodes_.empty()) {
+            auto [weight, idx] = state->ready_nodes_.top();
+            state->ready_nodes_.pop();
+            ready_nodes.push_back(idx);
         }
     }
-
-    // 从优先级队列提交就绪节点（高 FLOPs 优先）
-    while (!state->ready_nodes_.empty()) {
-        auto [weight, idx] = state->ready_nodes_.top();
-        state->ready_nodes_.pop();
+    for (int idx : ready_nodes) {
         submit_node(state, idx);
     }
 

@@ -151,6 +151,9 @@ private:
                             std::vector<std::pair<int, int>>,
                             ready_node_cmp> ready_nodes_;
 
+        // ready_nodes_ 互斥锁（防止 on_node_complete 多线程并发 push/pop）
+        std::mutex ready_mutex;
+
         // wait()同步
         std::mutex cv_mutex;
         std::condition_variable cv;

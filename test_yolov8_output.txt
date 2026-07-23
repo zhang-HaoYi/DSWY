@@ -1,0 +1,150 @@
+[53836] [32m|INF|[37m================================================
+[53836] [32m|INF|[37m  YOLOv8 三后端训练对比测试（debug::test 框架）
+[53836] [32m|INF|[37m================================================
+[53836] [32m|INF|[37m  使用 debug::test 框架运行
+[53836] [32m|INF|[37m  崩溃时将自动捕获堆栈调用信息
+[53836] [32m|INF|[37m================================================
+[ RUN      ] yolov8_fixture.cpu_train
+[53836] [32m|INF|[37m========================================
+[53836] [32m|INF|[37m  [TEST] YOLOv8 CPU 训练
+[53836] [32m|INF|[37m========================================
+[53836] [32m|INF|[37m<Network> Network subsystem initialized
+[53836] [32m|INF|[37m===== 黑盒训练器启动 =====
+[53836] [32m|INF|[37m  模型: yolov8_cpu
+[53836] [32m|INF|[37m  设备: cpu
+[53836] [32m|INF|[37m  轮数: 2
+[53836] [32m|INF|[37m  输出: E:\文档\work_space\C++\My_lib\build\tests\Release\res\models\yolov8_cpu
+[53836] [32m|INF|[37m初始化设备: cpu
+[53836] [32m|INF|[37m实际生效设备: CPU（纯 CPU 模式，不初始化 GPU）
+[53836] [32m|INF|[37m开始加载 YAML...
+[53836] [32m|INF|[37mYOLOv8模型配置加载完成: 80 类别, backbone: 10 层, head: 13 层
+[53836] [32m|INF|[37mYAML 加载完成: nc=80, backbone=10层, head=13层
+[53836] [32m|INF|[37m开始加载数据集...
+[53836] [32m|INF|[37m加载数据集: E:\下载\puss-anime.ndjson
+[53836] [32m|INF|[37m缓存命中，直接加载已转换数据集: E:\文档\work_space\C++\My_lib\build\tests\Release\res\datasets\puss-anime\annotations\instances.json
+[53836] [32m|INF|[37mCOCO 加载完成: 235 个标注
+[53836] [32m|INF|[37m数据集加载成功: 235 个样本
+[53836] [32m|INF|[37m构建 YOLOv8 网络: nc=80, backbone=10层, head=13层
+[53836] [32m|INF|[37m网络构建完成
+[53836] [32m|INF|[37m===== YOLOv8 网络结构 =====
+[53836] [32m|INF|[37m  输入: [3, 640, 640]
+[53836] [32m|INF|[37m  类别数: 80
+[53836] [32m|INF|[37m  层数: 23
+[53836] [32m|INF|[37m  参数量: 9220480
+[53836] [32m|INF|[37m  [0] Conv (from: -1)
+[53836] [32m|INF|[37m  [1] Conv (from: -1)
+[53836] [32m|INF|[37m  [2] C2f (from: -1)
+[53836] [32m|INF|[37m  [3] Conv (from: -1)
+[53836] [32m|INF|[37m  [4] C2f (from: -1)
+[53836] [32m|INF|[37m  [5] Conv (from: -1)
+[53836] [32m|INF|[37m  [6] C2f (from: -1)
+[53836] [32m|INF|[37m  [7] Conv (from: -1)
+[53836] [32m|INF|[37m  [8] C2f (from: -1)
+[53836] [32m|INF|[37m  [9] SPPF (from: -1)
+[53836] [32m|INF|[37m  [10] Upsample (from: -1)
+[53836] [32m|INF|[37m  [11] Concat (from: -1)
+[53836] [32m|INF|[37m  [12] C2f (from: -1)
+[53836] [32m|INF|[37m  [13] Upsample (from: -1)
+[53836] [32m|INF|[37m  [14] Concat (from: -1)
+[53836] [32m|INF|[37m  [15] C2f (from: -1)
+[53836] [32m|INF|[37m  [16] Conv (from: -1)
+[53836] [32m|INF|[37m  [17] Concat (from: -1)
+[53836] [32m|INF|[37m  [18] C2f (from: -1)
+[53836] [32m|INF|[37m  [19] Conv (from: -1)
+[53836] [32m|INF|[37m  [20] Concat (from: -1)
+[53836] [32m|INF|[37m  [21] C2f (from: -1)
+[53836] [32m|INF|[37m  [22] Detect (from: 15)
+[53836] [32m|INF|[37m===========================
+[53836] [32m|INF|[37m[prepare_data] 开始准备数据 total=235
+[53836] [32m|INF|[37m===== 开始训练 =====
+[53836] [32m|INF|[37m  轮数: 2, 批次: 16, 学习率: 0.001000
+[53836] [32m|INF|[37m  样本数: 235
+[53836] [32m|INF|[37m  验证间隔: 1 轮
+[53836] [32m|INF|[37m  输出目录: E:\文档\work_space\C++\My_lib\build\tests\Release\res\models\yolov8_cpu
+[53836] [32m|INF|[37m  GEMM 后端: AVX2 (SIMD)
+[53836] [32m|INF|[37m  并行度: 32 线程 (权重梯度), 32 线程 (输入梯度)
+[53836] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64
+[53836] [32m|INF|[37m<AI_SCHEDULER> 物理线程池未初始化，已自动初始化
+[53836] [32m|INF|[37m<AI_SCHEDULER> 调度器已初始化，物理线程数: 32
+[  CRASHED ] yolov8_fixture.cpu_train
+[ RUN      ] yolov8_fixture.dx12_train
+[53836] [32m|INF|[37m========================================
+[53836] [32m|INF|[37m  [TEST] YOLOv8 DirectX12 训练
+[53836] [32m|INF|[37m========================================
+[53836] [32m|INF|[37m===== 黑盒训练器启动 =====
+[53836] [32m|INF|[37m  模型: yolov8_rhi-dx12
+[53836] [32m|INF|[37m  设备: rhi-dx12
+[53836] [32m|INF|[37m  轮数: 2
+[53836] [32m|INF|[37m  输出: E:\文档\work_space\C++\My_lib\build\tests\Release\res\models\yolov8_rhi-dx12
+[53836] [32m|INF|[37m初始化设备: rhi-dx12
+[53836] [32m|INF|[37m已注册 RHI 后端: 2
+[53836] [32m|INF|[37m<DX12_Context> 创建DirectX 12上下文
+[53836] [32m|INF|[37m<DX12_Context> 开始初始化DirectX 12上下文...
+[53836] [32m|INF|[37m<GPU_Selector> 配置已更新，模式: 最佳性能
+[53836] [32m|INF|[37m<GPU_Selector> 选择GPU: NVIDIA GeForce RTX 5060 Laptop GPU (索引: 0)
+[53836] [32m|INF|[37m<DX12_Context> 已选择GPU: NVIDIA GeForce RTX 5060 Laptop GPU
+[53836] [32m|INF|[37m<DX12_Context> DirectX 12上下文初始化成功
+[53836] [32m|INF|[37m<AI_GPU_Backend> 设备信息: DirectX 12 Device
+[53836] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: DirectX12
+[53836] [32m|INF|[37m<AI_GPU_Compute> GPU计算管理器初始化成功
+[53836] [32m|INF|[37m底层 GPU 计算管理器初始化成功
+[53836] [32m|INF|[37m<DX12_Context> 创建DirectX 12上下文
+[53836] [32m|INF|[37m<DX12_Context> 开始初始化DirectX 12上下文...
+[53836] [32m|INF|[37m<GPU_Selector> 配置已更新，模式: 最佳性能
+[53836] [32m|INF|[37m<GPU_Selector> 选择GPU: NVIDIA GeForce RTX 5060 Laptop GPU (索引: 0)
+[53836] [32m|INF|[37m<DX12_Context> 已选择GPU: NVIDIA GeForce RTX 5060 Laptop GPU
+[53836] [32m|INF|[37m<DX12_Context> DirectX 12上下文初始化成功
+[53836] [32m|INF|[37m<AI_GPU_Backend> 设备信息: DirectX 12 Device
+[53836] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: DirectX12
+[53836] [32m|INF|[37m<GPU_Dispatcher> GPU dispatcher初始化成功
+[53836] [32m|INF|[37m<Compatible_GPU> GPU dispatcher初始化成功
+[53836] [32m|INF|[37m<Compatible_GPU> GPU后端初始化成功: DirectX12
+[53836] [32m|INF|[37m实际生效设备: DirectX12
+[53836] [32m|INF|[37m开始加载 YAML...
+[53836] [32m|INF|[37mYOLOv8模型配置加载完成: 80 类别, backbone: 10 层, head: 13 层
+[53836] [32m|INF|[37mYAML 加载完成: nc=80, backbone=10层, head=13层
+[53836] [32m|INF|[37m开始加载数据集...
+[53836] [32m|INF|[37m加载数据集: E:\下载\puss-anime.ndjson
+[53836] [32m|INF|[37m缓存命中，直接加载已转换数据集: E:\文档\work_space\C++\My_lib\build\tests\Release\res\datasets\puss-anime\annotations\instances.json
+[53836] [32m|INF|[37mCOCO 加载完成: 235 个标注
+[53836] [32m|INF|[37m数据集加载成功: 235 个样本
+[53836] [32m|INF|[37m构建 YOLOv8 网络: nc=80, backbone=10层, head=13层
+[53836] [32m|INF|[37m网络设备已设置为 GPU
+[53836] [32m|INF|[37m网络构建完成
+[53836] [32m|INF|[37m===== YOLOv8 网络结构 =====
+[53836] [32m|INF|[37m  输入: [3, 640, 640]
+[53836] [32m|INF|[37m  类别数: 80
+[53836] [32m|INF|[37m  层数: 23
+[53836] [32m|INF|[37m  参数量: 9220480
+[53836] [32m|INF|[37m  [0] Conv (from: -1)
+[53836] [32m|INF|[37m  [1] Conv (from: -1)
+[53836] [32m|INF|[37m  [2] C2f (from: -1)
+[53836] [32m|INF|[37m  [3] Conv (from: -1)
+[53836] [32m|INF|[37m  [4] C2f (from: -1)
+[53836] [32m|INF|[37m  [5] Conv (from: -1)
+[53836] [32m|INF|[37m  [6] C2f (from: -1)
+[53836] [32m|INF|[37m  [7] Conv (from: -1)
+[53836] [32m|INF|[37m  [8] C2f (from: -1)
+[53836] [32m|INF|[37m  [9] SPPF (from: -1)
+[53836] [32m|INF|[37m  [10] Upsample (from: -1)
+[53836] [32m|INF|[37m  [11] Concat (from: -1)
+[53836] [32m|INF|[37m  [12] C2f (from: -1)
+[53836] [32m|INF|[37m  [13] Upsample (from: -1)
+[53836] [32m|INF|[37m  [14] Concat (from: -1)
+[53836] [32m|INF|[37m  [15] C2f (from: -1)
+[53836] [32m|INF|[37m  [16] Conv (from: -1)
+[53836] [32m|INF|[37m  [17] Concat (from: -1)
+[53836] [32m|INF|[37m  [18] C2f (from: -1)
+[53836] [32m|INF|[37m  [19] Conv (from: -1)
+[53836] [32m|INF|[37m  [20] Concat (from: -1)
+[53836] [32m|INF|[37m  [21] C2f (from: -1)
+[53836] [32m|INF|[37m  [22] Detect (from: 15)
+[53836] [32m|INF|[37m===========================
+[53836] [32m|INF|[37m[prepare_data] 开始准备数据 total=235
+[53836] [32m|INF|[37m===== 开始训练 =====
+[53836] [32m|INF|[37m  轮数: 2, 批次: 16, 学习率: 0.001000
+[53836] [32m|INF|[37m  样本数: 235
+[53836] [32m|INF|[37m  验证间隔: 1 轮
+[53836] [32m|INF|[37m  输出目录: E:\文档\work_space\C++\My_lib\build\tests\Release\res\models\yolov8_rhi-dx12
+[53836] [32m|INF|[37m  GEMM 后端: AVX2 (SIMD)
+[53836] [32m|INF|[37m  并行度: 32 线程 (权重梯度), 32 线程 (输入梯度)
