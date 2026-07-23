@@ -220,6 +220,8 @@ private:
 
     // backward_dag 梯度缓冲：grad_buffers_[i] 存储第 i 层的反向传播梯度输出
     std::vector<std::vector<float>> grad_buffers_;
+    // 梯度路由互斥锁（shared_ptr 使类可拷贝）
+    std::shared_ptr<std::mutex> grad_route_mtx_ = std::make_shared<std::mutex>();
 
     // backward_dag 待处理计数：backward_pending_[i] = 第 i 层还有多少消费者未发送梯度
     // 当 backward_pending_[i] == 0 时，第 i 层可以执行反向传播
@@ -1629,16 +1631,19 @@ inline void yolov8_network::backward_dag(
                         detect->backward(current_grad, grad_inputs, batch_size);
                         print(MES::_log, "[backward] DETECT[{}] backward完成, grad_inputs.size()={}", li, grad_inputs.size());
 
-                        // 路由梯度到前置层（从 from 索引解析）
-                        auto& lyr = this->layers_[static_cast<size_t>(li)];
-                        size_t grad_idx = 0;
-                        for (int from_idx : lyr.from) {
-                            int resolved = this->resolve_from_index(from_idx, li);
-                            if (resolved > 0 && grad_idx < grad_inputs.size()) {
-                                int prereq = resolved - 1;
-                                this->grad_buffers_[static_cast<size_t>(prereq)] =
-                                    std::move(grad_inputs[grad_idx]);
-                                ++grad_idx;
+                        // 路由梯度到前置层（从 from 索引解析，加锁防多消费者并发）
+                        {
+                            std::lock_guard<std::mutex> lock(*this->grad_route_mtx_);
+                            auto& lyr = this->layers_[static_cast<size_t>(li)];
+                            size_t grad_idx = 0;
+                            for (int from_idx : lyr.from) {
+                                int resolved = this->resolve_from_index(from_idx, li);
+                                if (resolved > 0 && grad_idx < grad_inputs.size()) {
+                                    int prereq = resolved - 1;
+                                    this->grad_buffers_[static_cast<size_t>(prereq)] =
+                                        std::move(grad_inputs[grad_idx]);
+                                    ++grad_idx;
+                                }
                             }
                         }
                     },
@@ -1673,23 +1678,26 @@ inline void yolov8_network::backward_dag(
                         concat->backward(grad_output, grad_inputs, batch_size);
                         print(MES::_log, "[backward] CONCAT[{}] backward完成, grad_inputs.size()={}", li, grad_inputs.size());
 
-                        // 路由梯度到前置层（累积式写入，不覆盖已有梯度）
-                        auto& lyr = this->layers_[static_cast<size_t>(li)];
-                        size_t grad_idx = 0;
-                        for (int from_idx : lyr.from) {
-                            int resolved = this->resolve_from_index(from_idx, li);
-                            if (resolved > 0 && grad_idx < grad_inputs.size()) {
-                                int prereq = resolved - 1;
-                                auto& target = this->grad_buffers_[static_cast<size_t>(prereq)];
-                                auto& source = grad_inputs[grad_idx];
-                                if (target.empty()) {
-                                    target = std::move(source);
-                                } else if (target.size() == source.size()) {
-                                    for (size_t k = 0; k < target.size(); ++k) {
-                                        target[k] += source[k];
+                        // 路由梯度到前置层（累积式写入，加锁防多消费者并发写同一 buffer）
+                        {
+                            std::lock_guard<std::mutex> lock(*this->grad_route_mtx_);
+                            auto& lyr = this->layers_[static_cast<size_t>(li)];
+                            size_t grad_idx = 0;
+                            for (int from_idx : lyr.from) {
+                                int resolved = this->resolve_from_index(from_idx, li);
+                                if (resolved > 0 && grad_idx < grad_inputs.size()) {
+                                    int prereq = resolved - 1;
+                                    auto& target = this->grad_buffers_[static_cast<size_t>(prereq)];
+                                    auto& source = grad_inputs[grad_idx];
+                                    if (target.empty()) {
+                                        target = std::move(source);
+                                    } else if (target.size() == source.size()) {
+                                        for (size_t k = 0; k < target.size(); ++k) {
+                                            target[k] += source[k];
+                                        }
                                     }
+                                    ++grad_idx;
                                 }
-                                ++grad_idx;
                             }
                         }
                     },
@@ -1861,6 +1869,7 @@ inline std::vector<float> yolov8_network::collect_backward_gradient(
 // 将层 li 的梯度累加到其前置层（正向依赖的层）
 // 使用累积（加法）而非覆盖，以支持多消费者路径的梯度叠加
 inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size) {
+    std::lock_guard<std::mutex> lock(*grad_route_mtx_);
     auto& layer = layers_[static_cast<size_t>(li)];
     auto& grad = grad_buffers_[static_cast<size_t>(li)];
     print(MES::_log, "[route_grad] 层{} 开始路由, grad.size()={}, from.size()={}", li, grad.size(), layer.from.size());
