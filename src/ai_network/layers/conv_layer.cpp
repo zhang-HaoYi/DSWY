@@ -135,13 +135,8 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
     assert(max_col_size_ >= static_cast<size_t>(col_rows) * col_cols &&
            "conv2d forward_cpu: col_buffer 容量不足，未预分配?");
 
-    // 通道级并行：委托给 forward_to，输出直接写入成员变量
-    if (num_threads > 1 && out_channels >= num_threads * 4) {
-        input.assign(batch_input.begin(), batch_input.end());
-        forward_to(batch_input, batch_size, this->output, this->col_buffer, num_threads);
-        return;
-    }
-
+    // 废弃 forward_to 的 batch_size 膨胀路径（col_buffer 膨胀 batch_size 倍），
+    // 改用串行路径，外层 DAG 提供算子间并行，算子内并行由 forward_blocked 负责
     input.assign(batch_input.begin(), batch_input.end());
     output.assign(batch_size * out_channels * output_height * output_width, 0.0f);
 

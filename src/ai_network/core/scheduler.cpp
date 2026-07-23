@@ -15,7 +15,8 @@ ai_scheduler& ai_scheduler::get_instance() {
 
 ai_scheduler::~ai_scheduler() {
     if (initialized_) {
-        wait_all();
+        // wait_all 已废弃，ai_scheduler 是纯逻辑层，无线程等待
+        initialized_ = false;
     }
 }
 
