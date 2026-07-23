@@ -542,6 +542,15 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                             (output_height * output_width) &&
            "conv2d backward: col_buffer 容量不足");
 
+    // 空梯度保护：此层无消费者时，分配 din 但跳过反向计算
+    if (dout.empty()) {
+        if (din) din->assign(batch_size * in_channels * input_height * input_width, 0.0f);
+        db.assign(bias.size(), 0.0f);
+        // 权重梯度保持清零
+        std::fill(dw.begin(), dw.end(), 0.0f);
+        return;
+    }
+
     std::fill(dw.begin(), dw.end(), 0.0f);
     std::fill(db.begin(), db.end(), 0.0f);
 

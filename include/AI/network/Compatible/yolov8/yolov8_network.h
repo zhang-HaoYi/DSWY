@@ -1831,13 +1831,9 @@ inline std::vector<float> yolov8_network::collect_backward_gradient(
     print(MES::_log, "[collect_grad] 层{} consumers.size()={}", li, consumers.size());
 
     if (consumers.empty()) {
-        // 无消费者：检查隐式依赖（li 的输出被 li+1 消费）
-        if (li + 1 < static_cast<int>(layers_.size())) {
-            print(MES::_log, "[collect_grad] 层{} 无消费者, 使用下级缓冲{} size={}", li, li+1, grad_buffers_[static_cast<size_t>(li+1)].size());
-            return grad_buffers_[static_cast<size_t>(li + 1)];
-        }
-        // 最后一层：使用自身的梯度缓冲
-        return grad_buffers_[static_cast<size_t>(li)];
+        // 无消费者：此层输出不被任何层使用，梯度为空
+        print(MES::_log, "[collect_grad] 层{} 无消费者, 返回空梯度", li);
+        return std::vector<float>();
     }
 
     // 收集所有消费者的梯度（拼接）
