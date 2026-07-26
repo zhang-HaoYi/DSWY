@@ -55,11 +55,6 @@ public:
     std::vector<float> bw_grad_col_;        // [col_rows * col_cols]
     size_t bw_buf_size_;                    // 已分配的尺寸（元素数）
 
-    // 并行 backward 线程缓冲（复用，避免每层每线程 new vector）
-    std::vector<float> bw_local_dout_t_;    // [col_cols * max_ch_count] per-thread
-    std::vector<float> bw_local_dw_t_;      // [col_rows * max_ch_count] per-thread
-    std::vector<float> bw_local_ig_col_;    // [col_rows * col_cols] per-thread
-
     core::activate_type act_type;
 
     gpu::compute_backend backend;

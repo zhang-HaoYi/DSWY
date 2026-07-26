@@ -648,10 +648,6 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
             // 每线程处理 [ch_start, ch_end) 个输出通道的权重梯度
             // col_buffer [col_rows, col_cols] 共享只读
             // dw [out_channels, col_rows] 按行切片写不同区域 → 无竞争
-            // 预分配并行缓冲区（复用成员变量，避免每层每线程 new/delete）
-            bw_local_dout_t_.resize(static_cast<size_t>(col_cols) * out_channels);
-            bw_local_dw_t_.resize(static_cast<size_t>(col_rows) * out_channels);
-
             auto& scheduler = AI::network::core::ai_scheduler::get_instance();
             int ch_per_thread = (out_channels + bw_threads - 1) / bw_threads;
             std::vector<AI::network::core::ai_task_token<void>> tokens;
@@ -664,28 +660,24 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                 int ch_count = ch_end - ch_start;
 
                 tokens.push_back(scheduler.submit_intra([this, ch_start, ch_count, col_cols, col_rows]() {
-                    // 使用预分配缓冲区，按 ch_start 偏移（ld=out_channels）
-                    float* local_dout_t = bw_local_dout_t_.data() + ch_start;
-                    float* local_dw_t = bw_local_dw_t_.data() + ch_start;
-
-                    // 转置 dout_activated 切片: [ch_start, ch_end) × col_cols → col_cols × ch_count
+                    // 每线程独立 buffer，ld=ch_count 保持缓存友好
+                    std::vector<float> local_dout_t(col_cols * ch_count);
                     for (int oc = 0; oc < ch_count; ++oc) {
                         for (int s = 0; s < col_cols; ++s) {
-                            local_dout_t[s * out_channels + oc] =
+                            local_dout_t[s * ch_count + oc] =
                                 bw_dout_activated_[(ch_start + oc) * col_cols + s];
                         }
                     }
-                    // GEMM: local_dw_t [col_rows, ch_count] = col_buffer × local_dout_t
-                    // beta=0.0f 覆盖写入，无需手动 fill
+                    std::vector<float> local_dw_t(col_rows * ch_count, 0.0f);
                     core::gemm(col_rows, ch_count, col_cols,
                                col_buffer.data(), col_cols,
-                               local_dout_t, out_channels,
-                               local_dw_t, out_channels,
+                               local_dout_t.data(), ch_count,
+                               local_dw_t.data(), ch_count,
                                1.0f, 0.0f, "反向传播");
                     // 累加到 dw（写不同行区间，无竞争）
                     for (int oc = 0; oc < ch_count; ++oc) {
                         for (int k = 0; k < col_rows; ++k) {
-                            dw[(ch_start + oc) * col_rows + k] += local_dw_t[k * out_channels + oc];
+                            dw[(ch_start + oc) * col_rows + k] += local_dw_t[k * ch_count + oc];
                         }
                     }
                 }));
