@@ -676,7 +676,7 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                         }
                     }
                     // GEMM: local_dw_t [col_rows, ch_count] = col_buffer × local_dout_t
-                    std::fill(local_dw_t, local_dw_t + col_rows * out_channels, 0.0f);
+                    // beta=0.0f 覆盖写入，无需手动 fill
                     core::gemm(col_rows, ch_count, col_cols,
                                col_buffer.data(), col_cols,
                                local_dout_t, out_channels,
