@@ -39,8 +39,8 @@ void bitmap_manager::on_task_submitted(task_tag submitted_tag) {
 }
 
 int bitmap_manager::decide_subtask_count(int out_channels) const {
-    // 基础切片数：每 32 个输出通道至少一个切片
-    int base_slices = std::max(1, (out_channels + 31) / 32);
+    // 基础切片数：每 core_threads 个输出通道至少一个切片（每线程一个切片）
+    int base_slices = std::max(1, static_cast<int>((out_channels + core_threads_ - 1) / core_threads_));
 
     // 当 intra 堆积过多时减少切片数，避免池队列过深
     size_t intra_pending = pending_intra_tasks_.load(std::memory_order_relaxed);

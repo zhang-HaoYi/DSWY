@@ -129,6 +129,35 @@ target_compile_options(test_yolov8 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 target_compile_definitions(test_yolov8 PRIVATE USE_GLFW)
 add_test(NAME test_yolov8 COMMAND test_yolov8)
 
+# 复制 OpenCV DLL 到输出目录（运行时依赖）
+if(OpenCV_FOUND AND WIN32)
+    get_filename_component(_opencv_root "${OpenCV_DIR}/../.." ABSOLUTE)
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        set(_opencv_bin "${_opencv_root}/debug/bin")
+    else()
+        set(_opencv_bin "${_opencv_root}/bin")
+    endif()
+    if(EXISTS "${_opencv_bin}")
+        file(GLOB _opencv_dlls "${_opencv_bin}/opencv_*.dll")
+        foreach(_dll ${_opencv_dlls})
+            add_custom_command(TARGET test_yolov8 POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll}" "$<TARGET_FILE_DIR:test_yolov8>"
+            )
+        endforeach()
+    endif()
+    # 同时复制 debug/bin 下的图像编解码依赖 DLL
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        foreach(_name libpng16d tiffd zlibd1)
+            set(_p "${_opencv_root}/debug/bin/${_name}.dll")
+            if(EXISTS "${_p}")
+                add_custom_command(TARGET test_yolov8 POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_p}" "$<TARGET_FILE_DIR:test_yolov8>"
+                )
+            endif()
+        endforeach()
+    endif()
+endif()
+
 # GPU 反向传播正确性测试（RHI 多后端验证）
 mylib_add_executable(
     NAME test_gpu_backward

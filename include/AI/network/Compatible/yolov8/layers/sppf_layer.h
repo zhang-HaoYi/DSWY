@@ -15,6 +15,7 @@
 #include <memory>
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
 
 namespace AI {
 namespace network {
@@ -65,6 +66,8 @@ public:
                              std::vector<float>& batch_output,
                              int batch_size, int b0, int b1,
                              int num_threads = 1) {
+        print(MES::_log, "[SPPF forward_batch_slice] in={} out={} b0={} b1={} batch_input.size()={} batch_output.size()={} H={} W={}",
+              in_channels_, out_channels_, b0, b1, batch_input.size(), batch_output.size(), input_height_, input_width_);
         assert(b0 >= 0 && b1 <= batch_size && b0 < b1 &&
                "sppf forward_batch_slice: 无效的batch范围");
 
@@ -78,14 +81,20 @@ public:
         // CV1: 通道压缩（子batch）
         cv1_->forward(sub_input, slice_size, num_threads);
 
-        // MaxPool x2（子batch）
-        std::vector<float> pool1, pool2;
+        // MaxPool x3（子batch）— 与 forward_cpu 对齐
+        std::vector<float> pool1, pool2, pool3;
         max_pool_same(cv1_->output, pool1, slice_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
         max_pool_same(pool1, pool2, slice_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
+        max_pool_same(pool2, pool3, slice_size, hidden_channels_,
+                     input_height_, input_width_, kernel_size_);
 
-        // 4路拼接（子batch）
+        // 注意：不保存 cv1_output_/pool*_output_ 到成员变量
+        // forward_batch_slice 被并发调用，写入成员变量会造成数据竞争
+        // backward 入口已无条件重跑 forward_cpu 来填充完整的 batch 状态
+
+        // 4路拼接（子batch）— [cv1_out, pool1, pool2, pool3]
         int hc4 = hidden_channels_ * 4;
         std::vector<float> concat_out(slice_size * hc4 * spatial_size);
         int block = hidden_channels_ * spatial_size;
@@ -93,11 +102,12 @@ public:
             const float* cv1_ptr = cv1_->output.data() + b * block;
             const float* p1_ptr = pool1.data() + b * block;
             const float* p2_ptr = pool2.data() + b * block;
+            const float* p3_ptr = pool3.data() + b * block;
             float* dst = concat_out.data() + b * hc4 * spatial_size;
             std::copy(cv1_ptr, cv1_ptr + block, dst);
             std::copy(p1_ptr, p1_ptr + block, dst + block);
             std::copy(p2_ptr, p2_ptr + block, dst + 2 * block);
-            std::copy(p1_ptr, p1_ptr + block, dst + 3 * block);
+            std::copy(p3_ptr, p3_ptr + block, dst + 3 * block);
         }
 
         // CV2: 通道恢复（子batch）
@@ -128,7 +138,9 @@ public:
                "sppf forward_cpu: batch_input.size() 不匹配");
 
         input_ = batch_input;
+        cv1_->full_input = batch_input;  // 供 backward 使用
         cv1_->forward(batch_input, batch_size, num_threads);
+        cv1_->full_output = cv1_->output;  // 供 backward 使用
 
         assert(static_cast<int>(cv1_->output.size()) == batch_size * hidden_channels_ * spatial_size &&
                "sppf forward_cpu: cv1_->output.size() 不匹配");
@@ -139,10 +151,14 @@ public:
         std::vector<float> pool2;
         max_pool_same(pool1, pool2, batch_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
+        std::vector<float> pool3;
+        max_pool_same(pool2, pool3, batch_size, hidden_channels_,
+                     input_height_, input_width_, kernel_size_);
 
         cv1_output_ = cv1_->output;
         pool1_output_ = pool1;
         pool2_output_ = pool2;
+        pool3_output_ = pool3;
 
         int hc4 = hidden_channels_ * 4;
         std::vector<float> concat_out(batch_size * hc4 * spatial_size);
@@ -151,18 +167,23 @@ public:
                "sppf concat: pool1.size() 不匹配");
         assert(static_cast<int>(pool2.size()) >= batch_size * block &&
                "sppf concat: pool2.size() 不匹配");
+        assert(static_cast<int>(pool3.size()) >= batch_size * block &&
+               "sppf concat: pool3.size() 不匹配");
         for (int b = 0; b < batch_size; ++b) {
             const float* cv1_ptr = cv1_->output.data() + b * block;
             const float* p1_ptr = pool1.data() + b * block;
             const float* p2_ptr = pool2.data() + b * block;
+            const float* p3_ptr = pool3.data() + b * block;
             float* dst = concat_out.data() + b * hc4 * spatial_size;
             std::copy(cv1_ptr, cv1_ptr + block, dst);
             std::copy(p1_ptr, p1_ptr + block, dst + block);
             std::copy(p2_ptr, p2_ptr + block, dst + 2 * block);
-            std::copy(p1_ptr, p1_ptr + block, dst + 3 * block);
+            std::copy(p3_ptr, p3_ptr + block, dst + 3 * block);
         }
 
+        cv2_->full_input = concat_out;  // 供 backward 使用
         cv2_->forward(concat_out, batch_size, num_threads);
+        cv2_->full_output = cv2_->output;  // 供 backward 使用
         batch_output = cv2_->output;
     }
 
@@ -324,60 +345,83 @@ public:
     void backward(const std::vector<float>& grad_output,
                   std::vector<float>& grad_input, int batch_size) {
         if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
-        
+
         int spatial_size = input_height_ * input_width_;
+        printf("[SPPF backward] 入口: grad_output.size()=%zu, batch_size=%d, this->input.size()=%zu, input_height_=%d, input_width_=%d\n",
+               grad_output.size(), batch_size, this->input.size(), input_height_, input_width_);
+
+        // 确保完整的 batch 前向状态可用
+        // forward_batch_slice 并发执行时各 slice 只保存 slice 大小的状态，
+        // 而 backward 需要完整 batch 的 cv1_/cv2_ 内部状态和 pool 中间输出
+        {
+            std::vector<float> full_output;
+            forward_cpu(this->input, full_output, batch_size);
+        }
+        printf("[SPPF backward] forward_cpu重跑完成\n");
         
         // 1. cv2 反向传播: grad_output → grad_concat
         std::vector<float> grad_concat;
         cv2_->backward(grad_output, &grad_concat, batch_size);
-        // grad_concat: [batch * 4*hidden * H * W]
+        printf("[SPPF backward] cv2.backward 完成, grad_concat.size()=%zu\n", grad_concat.size());
         
         // 2. 分割 grad_concat 为 4 份（通道维）
-        //    顺序: [cv1_out(0:hidden), pool1(hidden:2h), pool2(2h:3h), pool1(3h:4h)]
+        //    顺序: [cv1_out(0:hidden), pool1(hidden:2h), pool2(2h:3h), pool3(3h:4h)]
         std::vector<float> grad_cv1_out(batch_size * hidden_channels_ * spatial_size);
-        std::vector<float> grad_pool1_a(batch_size * hidden_channels_ * spatial_size);
+        std::vector<float> grad_pool1(batch_size * hidden_channels_ * spatial_size);
         std::vector<float> grad_pool2(batch_size * hidden_channels_ * spatial_size);
-        std::vector<float> grad_pool1_b(batch_size * hidden_channels_ * spatial_size);
+        std::vector<float> grad_pool3(batch_size * hidden_channels_ * spatial_size);
         
         for (int b = 0; b < batch_size; ++b) {
             for (int c = 0; c < hidden_channels_; ++c) {
                 for (int s = 0; s < spatial_size; ++s) {
                     int base = b * 4 * hidden_channels_ * spatial_size + c * spatial_size + s;
                     int out = b * hidden_channels_ * spatial_size + c * spatial_size + s;
-                    grad_cv1_out[out] = grad_concat[base];                                  // 第0份
-                    grad_pool1_a[out] = grad_concat[base + hidden_channels_ * spatial_size]; // 第1份
-                    grad_pool2[out]   = grad_concat[base + 2 * hidden_channels_ * spatial_size]; // 第2份
-                    grad_pool1_b[out] = grad_concat[base + 3 * hidden_channels_ * spatial_size]; // 第3份
+                    grad_cv1_out[out] = grad_concat[base];                                  // 第0份: cv1_out
+                    grad_pool1[out]   = grad_concat[base + 1 * hidden_channels_ * spatial_size]; // 第1份: pool1
+                    grad_pool2[out]   = grad_concat[base + 2 * hidden_channels_ * spatial_size]; // 第2份: pool2
+                    grad_pool3[out]   = grad_concat[base + 3 * hidden_channels_ * spatial_size]; // 第3份: pool3
                 }
             }
         }
+        printf("[SPPF backward] split 完成, pool3.size()=%zu\n", grad_pool3.size());
         
-        // 3. 累加 pool1 的两路梯度
-        std::vector<float> grad_pool1_total(batch_size * hidden_channels_ * spatial_size);
-        for (size_t i = 0; i < grad_pool1_total.size(); ++i) {
-            grad_pool1_total[i] = grad_pool1_a[i] + grad_pool1_b[i];
+        // 3. 三级 MaxPool 梯度链: pool3 → pool2 → pool1 → cv1
+        std::vector<float> grad_pool2_accum = grad_pool2;
+        
+        // pool3 → pool2
+        std::vector<float> grad_pool2_from_pool3;
+        max_pool_same_backward(pool3_output_, pool2_output_, grad_pool3,
+                              grad_pool2_from_pool3, batch_size, hidden_channels_,
+                              input_height_, input_width_, kernel_size_);
+        printf("[SPPF backward] pool3→pool2 完成\n");
+        for (size_t i = 0; i < grad_pool2_accum.size(); ++i) {
+            grad_pool2_accum[i] += grad_pool2_from_pool3[i];
         }
         
-        // 4. MaxPool backward: pool2 → pool1_grad_from_pool2
+        // pool2 → pool1
         std::vector<float> grad_pool1_from_pool2;
-        max_pool_same_backward(pool2_output_, pool1_output_, grad_pool2,
+        max_pool_same_backward(pool2_output_, pool1_output_, grad_pool2_accum,
                               grad_pool1_from_pool2, batch_size, hidden_channels_,
                               input_height_, input_width_, kernel_size_);
-        for (size_t i = 0; i < grad_pool1_total.size(); ++i) {
-            grad_pool1_total[i] += grad_pool1_from_pool2[i];
+        std::vector<float> grad_pool1_accum = grad_pool1;
+        for (size_t i = 0; i < grad_pool1_accum.size(); ++i) {
+            grad_pool1_accum[i] += grad_pool1_from_pool2[i];
         }
+        printf("[SPPF backward] pool2→pool1 完成\n");
         
-        // 5. MaxPool backward: pool1 → cv1_grad_from_pool1
+        // pool1 → cv1
         std::vector<float> grad_cv1_from_pool;
-        max_pool_same_backward(pool1_output_, cv1_output_, grad_pool1_total,
+        max_pool_same_backward(pool1_output_, cv1_output_, grad_pool1_accum,
                               grad_cv1_from_pool, batch_size, hidden_channels_,
                               input_height_, input_width_, kernel_size_);
         for (size_t i = 0; i < grad_cv1_out.size(); ++i) {
             grad_cv1_out[i] += grad_cv1_from_pool[i];
         }
+        printf("[SPPF backward] pool1→cv1 完成\n");
         
-        // 6. cv1 反向传播
+        // 4. cv1 反向传播
         cv1_->backward(grad_cv1_out, &grad_input, batch_size);
+        printf("[SPPF backward] cv1.backward 完成\n");
     }
     
     void update_weights(float learning_rate) {
@@ -428,6 +472,7 @@ private:
     std::vector<float> cv1_output_;   // cv1 输出（供 backward 使用）
     std::vector<float> pool1_output_; // 第一次 max_pool 输出
     std::vector<float> pool2_output_; // 第二次 max_pool 输出
+    std::vector<float> pool3_output_; // 第三次 max_pool 输出
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
     
     // CPU版本：Same padding的最大池化

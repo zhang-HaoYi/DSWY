@@ -39,6 +39,8 @@ public:
 
     std::vector<float> input;
     std::vector<float> output;
+    std::vector<float> full_input;   // 完整 batch 输入副本（供 backward）
+    std::vector<float> full_output;  // 完整 batch 输出副本（供 backward）
     std::vector<float> col_buffer;
     std::vector<float> col_buffer_block_;  // forward_blocked 临时缓冲区（K_BLOCK × col_cols）
     size_t max_col_size_;  // col_buffer 预分配的最大尺寸（字节数/float数）
@@ -99,7 +101,7 @@ public:
     void forward_slice(int slice_id, int total_slices,
                        const std::vector<float>& batch_input, int batch_size,
                        std::vector<float>& external_output,
-                       std::vector<float>& external_col_buffer);
+                       const std::vector<float>& external_col_buffer);
 
     // ----------
 

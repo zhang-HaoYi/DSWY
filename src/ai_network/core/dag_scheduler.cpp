@@ -204,12 +204,12 @@ void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
                         if (n->subtask_fn) {
                             n->subtask_fn(s, total);
                         }
+                    } catch (const std::exception& e) {
+                        print(MES::_err, "<dag_scheduler> 节点 {} 的 subtask[{}] 异常: {}", node_index, s, e.what());
                     } catch (...) {
-                        print(MES::_err, "<dag_scheduler> 节点 {} 的 subtask[{}] 异常", node_index, s);
-                        on_node_complete(state, node_index);
-                        throw;
+                        print(MES::_err, "<dag_scheduler> 节点 {} 的 subtask[{}] 异常(未知类型)", node_index, s);
                     }
-                    // 最后一个 finished 触发 completion
+                    // 统一走 counter 递减路径：无论成功或异常，都递减并检查是否为最后一个
                     if (counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
                         on_node_complete(state, node_index);
                     }
@@ -228,8 +228,12 @@ void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
             if (n->prepare_fn) {
                 try {
                     n->prepare_fn(node_index);
+                } catch (const std::exception& e) {
+                    print(MES::_err, "<dag_scheduler> 节点 {} 的 prepare_fn 异常: {}", node_index, e.what());
+                    on_node_complete(state, node_index);
+                    throw;
                 } catch (...) {
-                    print(MES::_err, "<dag_scheduler> 节点 {} 的 prepare_fn 异常", node_index);
+                    print(MES::_err, "<dag_scheduler> 节点 {} 的 prepare_fn 异常(未知类型)", node_index);
                     on_node_complete(state, node_index);
                     throw;
                 }

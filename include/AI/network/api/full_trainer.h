@@ -161,7 +161,7 @@ private:
         // 防御性检查：限制最大样本数
         const size_t MAX_SAMPLES = 10000;
         if (total > MAX_SAMPLES) {
-            print(MES::_war, "[prepare_data] 样本数超过上限，限制为", MAX_SAMPLES);
+            print(MES::_war, "[prepare_data] 样本数超过上限，限制为 {}", MAX_SAMPLES);
             total = MAX_SAMPLES;
         }
 

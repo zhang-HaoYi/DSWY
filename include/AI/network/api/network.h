@@ -527,8 +527,12 @@ inline train_result network::fit(
     
     auto end_time = std::chrono::high_resolution_clock::now();
     result.total_time_seconds = std::chrono::duration<float>(end_time - start_time).count();
-    result.final_loss = result.loss_history.empty() ? 0.0f : result.loss_history.back();
-    result.success = true;
+    // 仅当底层 train() 未设置 final_loss 时才用 loss_history 回填
+    if (result.final_loss == 0.0f && !result.loss_history.empty()) {
+        result.final_loss = result.loss_history.back();
+    }
+    // 仅当训练产生了有效结果时才标记成功
+    result.success = !result.loss_history.empty();
 
     // 生成训练可视化图表
     if (trainer_ && config.verbose) {
@@ -813,7 +817,6 @@ inline api::training_history api::full_trainer::train_loop(
 
     api::training_config train_cfg;
     train_cfg.epochs = 1;
-    train_cfg.batch_size = cfg.batch_size;
     train_cfg.learning_rate = cfg.learning_rate;
     train_cfg.optimizer = api::optimizer_type::ADAM;
     train_cfg.verbose = false;
@@ -964,13 +967,6 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
         val_count = (auto_count < 1) ? 1 : ((auto_count > 10) ? 10 : auto_count);
     }
     int ds_size = static_cast<int>(ds_ptr->size());
-    if (val_count > ds_size) val_count = ds_size;
-
-    std::vector<int> indices(ds_ptr->size());
-    std::iota(indices.begin(), indices.end(), 0);
-    std::mt19937 rng(42 + ep);
-    std::shuffle(indices.begin(), indices.end(), rng);
-    indices.resize(val_count);
 
     std::string dset_name = dataset_paths::extract_dataset_name(cfg.dataset_path);
     auto imgs_dir = dataset_paths::get_images_dir(dset_name);
@@ -980,6 +976,21 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
     std::filesystem::create_directories(val_d);
 
     auto coco_imgs = load_coco_images(coco_p, ds_size);
+
+    // 用 COCO 图像索引（非 dataset 索引）进行验证采样
+    // val_count 不能超过实际可用的 COCO 图像数
+    int coco_count = static_cast<int>(coco_imgs.size());
+    if (coco_count == 0) {
+        print(MES::_war, "  [验证] 无可用 COCO 图像，跳过验证");
+        return result;
+    }
+    if (val_count > coco_count) val_count = coco_count;
+
+    std::vector<int> indices(coco_count);
+    std::iota(indices.begin(), indices.end(), 0);
+    std::mt19937 rng(42 + ep);
+    std::shuffle(indices.begin(), indices.end(), rng);
+    indices.resize(val_count);
 
     // 加载类别名称（从 NDJSON 元数据）
     auto class_names = load_class_names(cfg.dataset_path);
@@ -999,7 +1010,6 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
     float total_loss = 0.0f;
 
     for (int ix : indices) {
-        if (ix >= static_cast<int>(coco_imgs.size())) continue;
         const auto& ii = coco_imgs[ix];
         auto ip = imgs_dir / ii.file_name;
         if (!std::filesystem::exists(ip)) continue;

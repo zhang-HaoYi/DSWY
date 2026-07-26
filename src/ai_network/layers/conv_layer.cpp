@@ -309,7 +309,7 @@ void conv2d_layer::forward_to(const std::vector<float>& batch_input, int batch_s
             if (ch_start >= ch_end) break;
             int ch_count = ch_end - ch_start;
 
-            tokens.push_back(scheduler.submit_intra([&, ch_start, ch_count, is_1x1, spatial]() {
+            tokens.push_back(scheduler.submit_intra([this, &batch_input, batch_size, &external_output, &external_col_buffer, ch_start, ch_count, is_1x1, spatial, col_rows, col_cols]() {
                 const float* input_ptr_for_slice = &batch_input[0];
                 float* output_ptr_for_slice = &external_output[0];
 
@@ -411,7 +411,7 @@ int conv2d_layer::forward_prepare_batch(const std::vector<float>& batch_input, i
 void conv2d_layer::forward_slice(int slice_id, int total_slices,
                                  const std::vector<float>& batch_input, int batch_size,
                                  std::vector<float>& external_output,
-                                 std::vector<float>& external_col_buffer) {
+                                 const std::vector<float>& external_col_buffer) {
     int col_rows = in_channels * kernel_size * kernel_size;
     int col_cols = output_height * output_width;
     bool is_1x1 = (kernel_size == 1 && stride == 1 && padding == 0);
@@ -529,6 +529,23 @@ void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_
 
 void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size,
                             int num_threads) {
+    print(MES::_log, "[CONV backward] 入口: batch={}, in_ch={}, out_ch={}, H={}, W={}, "
+          "full_in={}({}), full_out={}({}), dout={}, num_threads={}",
+          batch_size, in_channels, out_channels, input_height, input_width,
+          full_input.empty(), full_input.size(), full_output.empty(), full_output.size(),
+          dout.size(), num_threads);
+
+    // 使用 prepare 阶段保存的完整 batch 数据（forward_slice 会覆盖 input/output）
+    const float* input_ptr_full = full_input.empty() ? input.data() : full_input.data();
+    const float* output_ptr_full = full_output.empty() ? output.data() : full_output.data();
+
+    if (full_input.empty() || full_output.empty()) {
+        printf("[CONV backward] WARN: full_input.empty()=%d, full_output.empty()=%d, "
+               "input.size()=%zu, output.size()=%zu, batch=%d, in_ch=%d, out_ch=%d, H=%d, W=%d\n",
+               full_input.empty(), full_output.empty(), input.size(), output.size(),
+               batch_size, in_channels, out_channels, input_height, input_width);
+    }
+
     assert(static_cast<int>(weights.size()) == out_channels * in_channels * kernel_size * kernel_size &&
            "conv2d backward: weights.size() 不匹配");
     assert(static_cast<int>(dw.size()) == static_cast<int>(weights.size()) &&
@@ -548,9 +565,13 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
 
     std::fill(dw.begin(), dw.end(), 0.0f);
     std::fill(db.begin(), db.end(), 0.0f);
+    print(MES::_log, "[CONV backward] dw/db 已清零, 准备分配 din");
 
     if (din) {
-        din->assign(batch_size * in_channels * input_height * input_width, 0.0f);
+        size_t din_size = static_cast<size_t>(batch_size) * in_channels * input_height * input_width;
+        print(MES::_log, "[CONV backward] 分配 din: {} 元素 ({:.1f} MB)", din_size, din_size * 4.0 / 1048576.0);
+        din->assign(din_size, 0.0f);
+        print(MES::_log, "[CONV backward] din 分配完成");
     }
 
     int col_rows = in_channels * kernel_size * kernel_size;
@@ -559,12 +580,12 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
 
     for (int b = 0; b < batch_size; ++b) {
         const float* dout_ptr = &dout[b * output_size_per_batch];
-        const float* input_ptr = &input[b * in_channels * input_height * input_width];
+        const float* in_ptr = &input_ptr_full[b * in_channels * input_height * input_width];
         float* din_ptr = din ? &(*din)[b * in_channels * input_height * input_width] : nullptr;
 
         // 1. 应用激活函数导数到dout
         for (int i = 0; i < output_size_per_batch; ++i) {
-            bw_dout_activated_[i] = dout_ptr[i] * core::activate_der(output[b * output_size_per_batch + i], act_type);
+            bw_dout_activated_[i] = dout_ptr[i] * core::activate_der(output_ptr_full[b * output_size_per_batch + i], act_type);
         }
 
         // 2. 偏置梯度: db[oc] += sum_s dout_activated[oc, s]
@@ -576,12 +597,13 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
         }
 
         // 3. im2col转换输入
-        core::im2col(input_ptr, in_channels, input_height, input_width,
+        core::im2col(in_ptr, in_channels, input_height, input_width,
                      kernel_size, kernel_size, stride, stride, padding, padding,
                      col_buffer.data());
 
-        // 通道数太少时退化为串行
-        int bw_threads = (out_channels >= num_threads * 4) ? num_threads : 1;
+        // 通道数太少时退化为串行；上限 4 防止高并行度下 local_dout_t/local_dw_t 内存爆炸
+        int max_bw_threads = static_cast<int>(std::thread::hardware_concurrency() / 2);
+        int bw_threads = (out_channels >= num_threads * 4) ? std::min(num_threads, max_bw_threads) : 1;
 
         if (bw_threads <= 1) {
             // ===== 串行路径 =====
@@ -636,7 +658,7 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                 if (ch_start >= ch_end) break;
                 int ch_count = ch_end - ch_start;
 
-                tokens.push_back(scheduler.submit_intra([&, ch_start, ch_count]() {
+                tokens.push_back(scheduler.submit_intra([this, ch_start, ch_count, col_cols, col_rows]() {
                     // 转置 dout_activated 切片: [ch_start, ch_end) × col_cols → col_cols × ch_count
                     std::vector<float> local_dout_t(col_cols * ch_count);
                     for (int oc = 0; oc < ch_count; ++oc) {
@@ -692,7 +714,7 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                     int rs = t * rows_per_thread;
                     int re = std::min(rs + rows_per_thread, col_rows);
                     if (rs >= re) break;
-                    ig_tokens.push_back(scheduler.submit_intra([&, rs, re]() {
+                    ig_tokens.push_back(scheduler.submit_intra([this, rs, re, col_cols]() {
                         core::gemm(re - rs, col_cols, out_channels,
                                    bw_wt_.data() + rs * out_channels, out_channels,
                                    bw_dout_activated_.data(), col_cols,

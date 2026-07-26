@@ -151,7 +151,6 @@ DEBUG_TEST_F(yolov8_fixture, gl_train) {
 // ── 三后端对比测试 ──
 DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
     print(MES::_inf, "  [TEST] 三后端对比测试");
-    print(MES::_inf, "  [TEST] 三后端对比测试");
 
     struct result_summary {
         std::string device;
