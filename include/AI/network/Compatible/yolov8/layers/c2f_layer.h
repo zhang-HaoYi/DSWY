@@ -266,8 +266,8 @@ public:
                              std::vector<float>& batch_output,
                              int batch_size, int b0, int b1,
                              int num_threads = 1) {
-        print(MES::_log, "[C2F forward_batch_slice] in={} out={} b0={} b1={} batch_input.size()={} batch_output.size()={} H={} W={}",
-              in_channels_, out_channels_, b0, b1, batch_input.size(), batch_output.size(), input_height_, input_width_);
+        print(MES::_log, "[C2F forward_batch_slice] in={} out={} b0={} b1={} batch_input.size()={} batch_output.size()={} H={} W={} num_threads={} n_blocks={}",
+              in_channels_, out_channels_, b0, b1, batch_input.size(), batch_output.size(), input_height_, input_width_, num_threads, n_blocks_);
         assert(b0 >= 0 && b1 <= batch_size && b0 < b1 &&
                "c2f forward_batch_slice: 无效的batch范围");
 
@@ -670,9 +670,12 @@ public:
 
         // 4. 原地合并 split_a + split_b → parts 前 2*per_batch_block
         parts.resize(per_batch_block * 2);
+        // resize 后重算指针（ASAN 下 shrink 可能触发重分配）
+        float* merged_a = parts.data();
+        float* merged_b = merged_a + per_batch_block;
         for (int b = 0; b < batch_size; ++b) {
-            float* dst = parts.data() + b * 2 * block_bytes;
-            const float* sb = split_b + b * block_bytes;
+            float* dst = merged_a + b * 2 * block_bytes;
+            const float* sb = merged_b + b * block_bytes;
             std::copy(sb, sb + block_bytes, dst + block_bytes);
         }
 
