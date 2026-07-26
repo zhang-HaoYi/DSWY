@@ -1696,10 +1696,10 @@ inline void yolov8_network::backward_dag(
             }
             case layer_type::CONV: {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
-                // 预分配梯度缓冲区
-                int input_size = conv->in_channels * conv->input_height * conv->input_width;
+                // 预分配梯度缓冲区：使用 output_size（梯度流入尺寸 = 下游层的 grad_input）
+                int output_size = conv->out_channels * conv->output_height * conv->output_width;
                 grad_buffers_[static_cast<size_t>(li)].resize(
-                    static_cast<size_t>(batch_size) * input_size, 0.0f);
+                    static_cast<size_t>(batch_size) * output_size, 0.0f);
 
                 dag_scheduler_.set_node_fn(li,
                     [this, conv, li, batch_size](int) {
