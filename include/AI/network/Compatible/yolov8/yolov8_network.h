@@ -847,8 +847,10 @@ inline void yolov8_network::register_dag_forward_c2f(int li,
         [this, c2f, li, &layer_outputs, batch_size, subtask_done, num_subtasks](int slice_id, int total) {
             int b0 = slice_id * batch_size / total;
             int b1 = (slice_id + 1) * batch_size / total;
+            // 传递线程池核心线程数，使 C2F 内部 cv1_/cv2_/blocks_ 使用通道级并行
+            int conv_threads = static_cast<int>(thread::get_pool().core_threads());
             c2f->forward_batch_slice(c2f->input, layer_outputs[static_cast<size_t>(li) + 1],
-                                     batch_size, b0, b1);
+                                     batch_size, b0, b1, conv_threads);
             // 最后一个完成的子任务将输出保存到成员变量
             if (subtask_done->fetch_add(1) + 1 == num_subtasks) {
                 c2f->output = layer_outputs[static_cast<size_t>(li) + 1];
@@ -917,8 +919,9 @@ inline void yolov8_network::register_dag_forward_sppf(int li,
         [this, sppf, li, &layer_outputs, batch_size, subtask_done, num_subtasks](int slice_id, int total) {
             int b0 = slice_id * batch_size / total;
             int b1 = (slice_id + 1) * batch_size / total;
+            int conv_threads = static_cast<int>(thread::get_pool().core_threads());
             sppf->forward_batch_slice(sppf->input, layer_outputs[static_cast<size_t>(li) + 1],
-                                      batch_size, b0, b1);
+                                      batch_size, b0, b1, conv_threads);
             // 最后一个完成的子任务将输出保存到成员变量
             if (subtask_done->fetch_add(1) + 1 == num_subtasks) {
                 sppf->output = layer_outputs[static_cast<size_t>(li) + 1];
