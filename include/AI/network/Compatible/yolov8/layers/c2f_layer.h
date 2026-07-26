@@ -324,6 +324,10 @@ public:
             }
         }
 
+        // concat 完成，立即释放 block_outputs 减少内存驻留
+        block_outputs.clear();
+        block_outputs.shrink_to_fit();
+
         // CV2: 合并（子batch）
         cv2_->forward(concat_out_saved_, slice_size, num_threads);
         cv2_->full_output = cv2_->output;  // 供 backward
@@ -409,6 +413,10 @@ public:
                          dst_base + i * block_bytes);
             }
         }
+
+        // concat 完成，立即释放 block_outputs 减少内存驻留
+        block_outputs.clear();
+        block_outputs.shrink_to_fit();
 
         // CV2: 合并（通道级并行）
         // 使用 concat_out_saved_（成员变量）而非局部变量，避免 dangling pointer
