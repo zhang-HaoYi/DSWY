@@ -2,8 +2,45 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.12.0
-**更新日期**: 2026-07-22
+**最新版本**: 1.13.0
+**更新日期**: 2026-07-26
+
+---
+
+## [2026-07-26] (1) - **Runtime 模块：内存池 + 线程池统一架构**
+
+### 🚀 新功能
+- **内存池模块 (runtime::memory)**：三层架构设计
+  - `MemoryToken`：分层令牌，预算控制，uid::UID 唯一标识
+  - `MemoryAllocator`：核心分配器，管理全局内存池
+  - `BufferPool`：固定大小块池，适用于 AI 训练缓冲区
+  - `Arena`：作用域分配器，批量分配-批量释放
+  - `TypedPool<T>`：类型安全的固定大小对象池
+- **Runtime 统一入口**：协调线程池和内存池的初始化/关闭
+- **线程池向后兼容**：`thread::thread_pool` 接口保持不变
+
+### 📐 架构设计
+- 模块命名：`runtime`（运行时基础设施）
+- 子模块：`runtime::thread`（线程池）、`runtime::memory`（内存池）
+- 命名规范：类名驼峰，方法名蛇形，文件名蛇形
+
+### 📁 文件变更
+- 新增：`include/runtime/memory/memory_token.hpp`
+- 新增：`include/runtime/memory/memory_allocator.hpp`
+- 新增：`include/runtime/memory/buffer_pool.hpp`
+- 新增：`include/runtime/memory/arena.hpp`
+- 新增：`include/runtime/memory/typed_pool.hpp`
+- 新增：`include/runtime/runtime.hpp`
+- 新增：`include/runtime/runtime_config.hpp`
+- 新增：`src/runtime/memory/*.cpp`
+- 新增：`src/runtime/runtime.cpp`
+- 新增：`tests/test_memory_token.cpp`
+- 新增：`tests/test_memory_allocator.cpp`
+- 新增：`tests/test_buffer_pool.cpp`
+- 新增：`tests/test_arena.cpp`
+- 新增：`tests/test_typed_pool.cpp`
+- 新增：`tests/test_runtime.cpp`
+- 新增：`tests/test_runtime_integration.cpp`
 
 ---
 

@@ -15,10 +15,10 @@ target_include_directories(mylib_CV_frame PUBLIC
 
 target_link_libraries(mylib_CV_frame PUBLIC 
     mylib_message 
-    mylib_config 
-    mylib_file 
+    mylib_config
+    mylib_file
     mylib_network
-    mylib_thread
+    mylib_runtime
 )
 
 find_package(OpenCV QUIET)

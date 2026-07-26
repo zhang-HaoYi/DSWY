@@ -51,9 +51,19 @@ mylib_add_simple_test(test_message      message)
 mylib_add_simple_test(test_message_fmt  message)
 mylib_add_simple_test(test_id           id)
 mylib_add_simple_test(test_file         file debug_test)
-mylib_add_simple_test(test_thread       thread)
-mylib_add_simple_test(test_thread_pool  thread)
-mylib_add_simple_test(test_thread_pool_lightweight thread debug_test)
+mylib_add_simple_test(test_thread       runtime)
+mylib_add_simple_test(test_thread_pool  runtime)
+mylib_add_simple_test(test_thread_pool_lightweight runtime debug_test)
+
+# ------------------------------------------------------------------------------
+# Runtime 模块测试
+# ------------------------------------------------------------------------------
+mylib_add_simple_test(test_memory_token    runtime_memory runtime debug_test)
+mylib_add_simple_test(test_memory_allocator runtime_memory runtime debug_test)
+mylib_add_simple_test(test_buffer_pool     runtime_memory runtime debug_test)
+mylib_add_simple_test(test_arena           runtime_memory runtime debug_test)
+mylib_add_simple_test(test_typed_pool      runtime_memory runtime debug_test)
+mylib_add_simple_test(test_runtime         runtime debug_test)
 mylib_add_simple_test(test_config       config)
 mylib_add_simple_test(test_parser       parser debug_test)
 mylib_add_simple_test(test_json_parser  parser debug_test)
@@ -481,7 +491,7 @@ mylib_add_executable(
         ${MYCLOUD_SERVER_API_SRC}
         ${MYCLOUD_SERVER_STORAGE_SRC}
         ${MYCLOUD_SERVER_DATABASE_SRC}
-    DEPENDS network file config message thread id rhi
+    DEPENDS network file config message runtime id rhi
 )
 target_include_directories(test_api PRIVATE ${MYCLOUD_INCLUDE_DIRS})
 add_test(NAME test_api COMMAND test_api)
@@ -513,7 +523,7 @@ mylib_add_executable(
     NAME test_database
     SOURCES test_database.cpp
         ${MYCLOUD_SERVER_DATABASE_SRC}
-    DEPENDS message thread
+    DEPENDS message runtime
 )
 target_include_directories(test_database PRIVATE ${MYCLOUD_INCLUDE_DIRS})
 if(TARGET nlohmann_json::nlohmann_json)
@@ -527,7 +537,7 @@ mylib_add_executable(
     SOURCES test_storage.cpp
         ${MYCLOUD_SERVER_STORAGE_SRC}
         ${MYCLOUD_SERVER_DATABASE_SRC}
-    DEPENDS file message thread config
+    DEPENDS file message runtime config
 )
 target_include_directories(test_storage PRIVATE ${MYCLOUD_INCLUDE_DIRS})
 add_test(NAME test_storage COMMAND test_storage)
@@ -563,21 +573,21 @@ endif()
 mylib_add_executable(
     NAME test_scheduler
     SOURCES test_scheduler.cpp
-    DEPENDS ai_network thread
+    DEPENDS ai_network runtime
 )
 
 # DAG调度器测试
 mylib_add_executable(
     NAME test_dag_scheduler
     SOURCES test_dag_scheduler.cpp
-    DEPENDS ai_network thread debug_test
+    DEPENDS ai_network runtime debug_test
 )
 
 # DAG调度器优先级增强测试
 mylib_add_executable(
     NAME test_dag_priority_scheduling
     SOURCES test_dag_priority_scheduling.cpp
-    DEPENDS ai_network thread debug_test
+    DEPENDS ai_network runtime debug_test
 )
 
 # forward_batch_slice 单元测试

@@ -29,7 +29,7 @@ if(WHISPER_WORKER_EXE)
     target_link_libraries(mylib_whisper
         PUBLIC mylib_communication
         PUBLIC mylib_message
-        PUBLIC mylib_thread
+        PUBLIC mylib_runtime
         PUBLIC mylib_file
     )
 

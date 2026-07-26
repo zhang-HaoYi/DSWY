@@ -16,11 +16,11 @@ target_include_directories(mylib_rhi PUBLIC
 )
 
 # 依赖
-target_link_libraries(mylib_rhi PUBLIC 
-    mylib_message 
-    mylib_config 
+target_link_libraries(mylib_rhi PUBLIC
+    mylib_message
+    mylib_config
     mylib_file
-    mylib_thread
+    mylib_runtime
     mylib_network
 )
 

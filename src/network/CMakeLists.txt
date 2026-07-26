@@ -1,6 +1,6 @@
 # ==============================================================================
 # network 模块构建配置
-# 网络通信模块（依赖 message, thread）
+# 网络通信模块（依赖 message, runtime）
 # ==============================================================================
 
 mylib_add_library(
@@ -28,7 +28,7 @@ mylib_add_library(
         core/multicast_discovery.cpp
         api/http_client.cpp
         api/http_server.cpp
-    DEPENDS message thread communication
+    DEPENDS message runtime communication
 )
 
 # multicast_discovery 需要 nlohmann_json

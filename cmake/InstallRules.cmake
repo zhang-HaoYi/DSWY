@@ -19,7 +19,8 @@ set(MYLIB_ALL_TARGETS
     mylib_file
     mylib_argparse
     mylib_parser
-    mylib_thread
+    mylib_runtime
+    mylib_runtime_memory
     mylib_network
     mylib_communication
     mylib_module_loader

@@ -181,9 +181,9 @@ set(MYLIB_MODULES_BASE
 
 # 第二层：系统模块（依赖基础模块）
 set(MYLIB_MODULES_SYSTEM
-    thread
     network
     communication
+    runtime
 )
 
 # 第三层：业务模块
