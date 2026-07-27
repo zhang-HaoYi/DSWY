@@ -636,16 +636,17 @@ public:
 
         size_t expected_concat = static_cast<size_t>(batch_size) * concat_channels * spatial_size;
         if (grad_concat.size() != expected_concat) {
-            printf("[C2F backward] FATAL: grad_concat.size()=%zu != expected=%zu "
-                   "(batch=%d concat_ch=%d spatial=%d)\n",
-                   grad_concat.size(), expected_concat, batch_size, concat_channels, spatial_size);
+            print(MES::_err, "[C2F backward] FATAL: grad_concat.size()={} != expected={} "
+                  "(batch={} concat_ch={} spatial={})",
+                  grad_concat.size(), expected_concat, batch_size, concat_channels, spatial_size);
             abort();
         }
 
         // 2. 提取所有数据到 parts，然后释放 grad_concat
         size_t total_parts = 2 + static_cast<size_t>(n_blocks_);
         size_t parts_size = total_parts * per_batch_block;
-        printf("[C2F backward] 分配 parts: %zu 元素 (%.1f MB)\n", parts_size, parts_size * 4.0 / 1048576.0);
+        print(MES::_log, "[C2F backward] 分配 parts: {} 元素 ({:.1f} MB)",
+              parts_size, parts_size * 4.0 / 1048576.0);
         std::vector<float> parts(parts_size);
         float* split_a = parts.data();
         float* split_b = split_a + per_batch_block;

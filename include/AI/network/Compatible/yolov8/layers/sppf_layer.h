@@ -347,8 +347,8 @@ public:
         if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
 
         int spatial_size = input_height_ * input_width_;
-        printf("[SPPF backward] 入口: grad_output.size()=%zu, batch_size=%d, this->input.size()=%zu, input_height_=%d, input_width_=%d\n",
-               grad_output.size(), batch_size, this->input.size(), input_height_, input_width_);
+        print(MES::_log, "[SPPF backward] 入口: grad_output.size()={}, batch_size={}, this->input.size()={}, input_height_={}, input_width_={}",
+              grad_output.size(), batch_size, this->input.size(), input_height_, input_width_);
 
         // 确保完整的 batch 前向状态可用
         // forward_batch_slice 并发执行时各 slice 只保存 slice 大小的状态，
@@ -357,12 +357,12 @@ public:
             std::vector<float> full_output;
             forward_cpu(this->input, full_output, batch_size);
         }
-        printf("[SPPF backward] forward_cpu重跑完成\n");
-        
+        print(MES::_log, "[SPPF backward] forward_cpu重跑完成");
+
         // 1. cv2 反向传播: grad_output → grad_concat
         std::vector<float> grad_concat;
         cv2_->backward(grad_output, &grad_concat, batch_size);
-        printf("[SPPF backward] cv2.backward 完成, grad_concat.size()=%zu\n", grad_concat.size());
+        print(MES::_log, "[SPPF backward] cv2.backward 完成, grad_concat.size()={}", grad_concat.size());
         
         // 2. 分割 grad_concat 为 4 份（通道维）
         //    顺序: [cv1_out(0:hidden), pool1(hidden:2h), pool2(2h:3h), pool3(3h:4h)]
@@ -383,17 +383,17 @@ public:
                 }
             }
         }
-        printf("[SPPF backward] split 完成, pool3.size()=%zu\n", grad_pool3.size());
-        
+        print(MES::_log, "[SPPF backward] split 完成, pool3.size()={}", grad_pool3.size());
+
         // 3. 三级 MaxPool 梯度链: pool3 → pool2 → pool1 → cv1
         std::vector<float> grad_pool2_accum = grad_pool2;
-        
+
         // pool3 → pool2
         std::vector<float> grad_pool2_from_pool3;
         max_pool_same_backward(pool3_output_, pool2_output_, grad_pool3,
                               grad_pool2_from_pool3, batch_size, hidden_channels_,
                               input_height_, input_width_, kernel_size_);
-        printf("[SPPF backward] pool3→pool2 完成\n");
+        print(MES::_log, "[SPPF backward] pool3→pool2 完成");
         for (size_t i = 0; i < grad_pool2_accum.size(); ++i) {
             grad_pool2_accum[i] += grad_pool2_from_pool3[i];
         }
@@ -407,8 +407,8 @@ public:
         for (size_t i = 0; i < grad_pool1_accum.size(); ++i) {
             grad_pool1_accum[i] += grad_pool1_from_pool2[i];
         }
-        printf("[SPPF backward] pool2→pool1 完成\n");
-        
+        print(MES::_log, "[SPPF backward] pool2→pool1 完成");
+
         // pool1 → cv1
         std::vector<float> grad_cv1_from_pool;
         max_pool_same_backward(pool1_output_, cv1_output_, grad_pool1_accum,
@@ -417,11 +417,11 @@ public:
         for (size_t i = 0; i < grad_cv1_out.size(); ++i) {
             grad_cv1_out[i] += grad_cv1_from_pool[i];
         }
-        printf("[SPPF backward] pool1→cv1 完成\n");
-        
+        print(MES::_log, "[SPPF backward] pool1→cv1 完成");
+
         // 4. cv1 反向传播
         cv1_->backward(grad_cv1_out, &grad_input, batch_size);
-        printf("[SPPF backward] cv1.backward 完成\n");
+        print(MES::_log, "[SPPF backward] cv1.backward 完成");
     }
     
     void update_weights(float learning_rate) {
