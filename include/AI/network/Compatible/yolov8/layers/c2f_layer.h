@@ -228,10 +228,7 @@ public:
           n_blocks_(n),
           shortcut_(shortcut),
           expansion_(expansion),
-          memory_token_("c2f_layer", 0),  // 无预算限制，由 BufferPool 管理
-          buf_pool_split_a_(memory_token_, 0, 0),  // 延迟初始化
-          buf_pool_split_b_(memory_token_, 0, 0),
-          buf_pool_block_(memory_token_, 0, 0) {
+          memory_token_("c2f_layer", 0) {
 
         int hidden_channels = static_cast<int>(out_channels * expansion_);
 
@@ -311,7 +308,7 @@ public:
         }
 
         float* split_a = static_cast<float*>(raw_split_a_);
-        float* split_b = static_cast<float*>(raw_block_buf_);  // 使用 raw_block_buf_ 作为 split_b
+        float* split_b = static_cast<float*>(raw_split_b_);
 
         // 分割为两部分
         for (int b = 0; b < slice_size; ++b) {
@@ -345,10 +342,12 @@ public:
         void* buf_b = raw_split_b_;
 
         for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-            blocks_[bi].set_full_input(current_input);  // 供 backward 使用
+            // 将 current_input 包装为 vector 视图（不拥有内存，仅桥接接口）
+            std::vector<float> current_input_vec(current_input, current_input + block_floats);
+            blocks_[bi].set_full_input(current_input_vec);  // 供 backward 使用
 
             // 使用预分配的 block_out_buf_ 作为输出（避免每次循环 new/delete）
-            blocks_[bi].forward(current_input, block_out_buf_, slice_size, num_threads);
+            blocks_[bi].forward(current_input_vec, block_out_buf_, slice_size, num_threads);
 
             // 写入 concat_out_saved_ 的对应位置（block 2 + bi）
             for (int b = 0; b < slice_size; ++b) {
@@ -456,10 +455,12 @@ public:
         void* buf_b = raw_split_b_;
 
         for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-            blocks_[bi].set_full_input(current_input);  // 供 backward 使用
+            // 将 current_input 包装为 vector 视图（不拥有内存，仅桥接接口）
+            std::vector<float> current_input_vec(current_input, current_input + block_floats);
+            blocks_[bi].set_full_input(current_input_vec);  // 供 backward 使用
 
             // 使用预分配的 block_out_buf_ 作为输出（避免每次循环 new/delete）
-            blocks_[bi].forward(current_input, block_out_buf_, batch_size, num_threads);
+            blocks_[bi].forward(current_input_vec, block_out_buf_, batch_size, num_threads);
 
             // 写入 concat_out_saved_ 的对应位置（block 2 + bi）
             for (int b = 0; b < batch_size; ++b) {
@@ -837,17 +838,15 @@ private:
 
     // BufferPool 预分配缓冲区，消除频繁内存分配
     runtime::memory::MemoryToken memory_token_;
-    runtime::memory::BufferPool buf_pool_split_a_;   // 用于 split_a 和 block 输出交替
-    runtime::memory::BufferPool buf_pool_split_b_;   // 用于 split_b 和 block 输入交替
+    std::unique_ptr<runtime::memory::BufferPool> buf_pool_split_a_;
+    std::unique_ptr<runtime::memory::BufferPool> buf_pool_split_b_;
 
     // BufferPool 管理的缓冲区（裸指针，生命周期由 BufferPool 管理）
-    void* raw_split_a_ = nullptr;   // split_a / block 输出交替
-    void* raw_split_b_ = nullptr;   // split_b / block 输入交替
-    size_t buf_capacity_ = 0;  // 当前缓冲区容量（元素数）
+    void* raw_split_a_ = nullptr;
+    void* raw_split_b_ = nullptr;
+    size_t buf_capacity_ = 0;
 
     // 预分配的 block 输出缓冲区（避免每次循环分配 std::vector）
-    // 注意：bottleneck_block::forward 需要 std::vector<float>& 参数，
-    // 所以这里使用 std::vector 作为桥接，但只在第一次 resize 时分配
     std::vector<float> block_out_buf_;
 
     // 初始化 BufferPool（在 set_input_shape 后调用）
@@ -858,26 +857,23 @@ private:
         int spatial_size = input_height_ * input_width_;
         size_t block_bytes = static_cast<size_t>(hidden_channels) * spatial_size;
 
-        // 如果容量足够，不重新分配
         if (buf_capacity_ >= block_bytes) return;
 
-        // 释放旧缓冲区
         release_old_buffers();
         buf_capacity_ = block_bytes;
 
-        // 初始化 BufferPool（每个 pool 管理一个大缓冲区）
-        buf_pool_split_a_ = runtime::memory::BufferPool(memory_token_, block_bytes * sizeof(float), 1);
-        buf_pool_split_b_ = runtime::memory::BufferPool(memory_token_, block_bytes * sizeof(float), 1);
+        buf_pool_split_a_ = std::make_unique<runtime::memory::BufferPool>(memory_token_, block_bytes * sizeof(float), 1);
+        buf_pool_split_b_ = std::make_unique<runtime::memory::BufferPool>(memory_token_, block_bytes * sizeof(float), 1);
 
-        // 预分配
-        raw_split_a_ = buf_pool_split_a_.get_buffer();
-        raw_split_b_ = buf_pool_split_b_.get_buffer();
+        raw_split_a_ = buf_pool_split_a_->get_buffer();
+        raw_split_b_ = buf_pool_split_b_->get_buffer();
     }
 
-    // 释放旧缓冲区
     void release_old_buffers() {
-        if (raw_split_a_) { buf_pool_split_a_.release_buffer(raw_split_a_); raw_split_a_ = nullptr; }
-        if (raw_split_b_) { buf_pool_split_b_.release_buffer(raw_split_b_); raw_split_b_ = nullptr; }
+        if (raw_split_a_ && buf_pool_split_a_) { buf_pool_split_a_->release_buffer(raw_split_a_); raw_split_a_ = nullptr; }
+        if (raw_split_b_ && buf_pool_split_b_) { buf_pool_split_b_->release_buffer(raw_split_b_); raw_split_b_ = nullptr; }
+        buf_pool_split_a_.reset();
+        buf_pool_split_b_.reset();
         buf_capacity_ = 0;
     }
 };
