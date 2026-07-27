@@ -2181,7 +2181,7 @@ inline train_result yolov8_network::train(
             for (auto& g : batch_grad) g /= static_cast<float>(batch_size);
         }
 
-        // ========== 阶段3：批量反向传播 ==========
+        // ========== 阶段3：DAG 并行反向传播 ==========
         // 构造完整的 batch 梯度向量（大小 = batch_size * pred_size）
         std::vector<float> full_batch_grad(batch_size * pred_size, 0.0f);
         for (int i = 0; i < batch_size; ++i) {
@@ -2189,63 +2189,7 @@ inline train_result yolov8_network::train(
                      full_batch_grad.begin() + i * pred_size);
         }
 
-        std::vector<float> current_grad = std::move(full_batch_grad);
-        for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
-            auto& lyr = layers_[li];
-            switch (lyr.type) {
-                case layer_type::DETECT: {
-                    auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
-                    std::vector<std::vector<float>> grad_inputs;
-                    detect->backward(current_grad, grad_inputs, batch_size);
-                    current_grad.clear();
-                    for (auto& gi : grad_inputs) {
-                        current_grad.insert(current_grad.end(), gi.begin(), gi.end());
-                    }
-                    break;
-                }
-                case layer_type::CONCAT: {
-                    auto concat = std::static_pointer_cast<layers::concat_layer>(lyr.layer_ptr);
-                    std::vector<std::vector<float>> grad_inputs;
-                    concat->backward(current_grad, grad_inputs, batch_size);
-                    current_grad.clear();
-                    for (auto& gi : grad_inputs) {
-                        current_grad.insert(current_grad.end(), gi.begin(), gi.end());
-                    }
-                    break;
-                }
-                case layer_type::UPSAMPLE: {
-                    auto upsample = std::static_pointer_cast<layers::upsample_layer>(lyr.layer_ptr);
-                    std::vector<float> grad_input;
-                    upsample->backward(current_grad, grad_input, batch_size);
-                    current_grad = grad_input;
-                    break;
-                }
-                case layer_type::SPPF: {
-                    auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
-                    std::vector<float> grad_input;
-                    sppf->backward(current_grad, grad_input, batch_size);
-                    current_grad = grad_input;
-                    break;
-                }
-                case layer_type::C2F: {
-                    auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
-                    std::vector<float> grad_input;
-                    c2f->backward(current_grad, grad_input, batch_size);
-                    current_grad = grad_input;
-                    break;
-                }
-                case layer_type::CONV: {
-                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                    std::vector<float> grad_input;
-                    // backward 内部按通道切片提交 thread::pool
-                    auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
-                    int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels);
-                    conv->backward(current_grad, &grad_input, batch_size, bwd_threads);
-                    current_grad = grad_input;
-                    break;
-                }
-            }
-        }
+        backward_dag(full_batch_grad, batch_size);
 
         // ========== 阶段4：权重更新（DAG 并行，各层无依赖）==========
         // 权重梯度 dw/db 在 batch backward 中已累积，update_weights_slice 一次应用
