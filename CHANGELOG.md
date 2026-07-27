@@ -7,14 +7,19 @@
 
 ---
 
-## [2026-07-27] - **YOLOv8 反向传播 Bug 修复**
+## [2026-07-27] - **YOLOv8 训练 Pipeline 修复与优化**
 
 ### 🐛 Bug 修复
 - **Bottleneck 残差梯度丢失 (P0)**：`bottleneck::backward()` 中 shortcut 梯度在 `cv1_->backward()` 调用前写入 `grad_input`，但 `conv_layer::backward()` 入口处 `din->assign()` 清零覆盖。修复为先保存残差梯度，`cv1_->backward()` 完成后叠加
 - **C2F backward merge 数据布局错误 (P0)**：`c2f_layer::backward()` 中 split_a/split_b 从连续布局合并为交错布局时，只拷贝了 split_b 到正确位置，split_a[b>0] 未移动。batch_size>1 时 `cv1_->backward()` 接收错误布局。修复为使用临时缓冲区正确交错
-- **route_gradient_to_prereqs 梯度丢弃 (P1)**：size 不匹配时静默跳过梯度累加，改为覆盖并输出警告日志
+- **route_gradient_to_prereqs 梯度覆盖 (P0)**：backward 函数先写 `grad_buffers_[li]=grad_input`，再调 `route_gradient_to_prereqs` 读取路由。此时 `grad_buffers_[li]` 已是 `grad_input`（in_channels 维度），与消费者梯度（out_channels 维度）size 不匹配，导致前一个消费者的梯度被覆盖丢失。修复为新增 `route_gradient_to_prereqs(li, batch_size, grad)` 重载，CONV/C2F/SPPF/UPSAMPLE backward 直接传 grad_input 路由，不写 `grad_buffers_[li]`
+- **thread_pool submit_lightweight 并发竞争 (P0)**：`temp_workers_.push_back()` 在 `lock.unlock()` 之后执行，多线程并发 push_back 破坏 vector 内部状态导致 use-after-free。修复为将 `lock.unlock()` 移到 push_back 之后
 - **conv_layer backward 并行增强**：权重梯度 GEMM 通道级并行 + 输入梯度按行切片并行
 - **train() backward DAG 化**：移除串行反向传播循环，切换到 `backward_dag()` DAG 并行调度，forward/backward/weight_update 三阶段全部 DAG 并行
+
+### ⚡ 性能优化
+- **C2F forward_batch_slice 消除冗余拷贝**：移除 `input_=batch_input` 冗余拷贝（backward 不使用）；bottleneck 循环改用引用代替值拷贝；删除冗余 `set_full_input`/`set_full_output`（`block.forward()` 已内部设置）；末尾 `slice_size==batch_size` 时 move 代替 copy
+- **SPPF/C2F backward printf→print**：10 处 printf 替换为 `print(MES::_log/err)` 统一日志接口
 
 ---
 

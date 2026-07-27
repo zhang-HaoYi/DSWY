@@ -9,7 +9,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 | 最新版本 | 1.13.0 (2026-07-27) |
 | 活跃开发 | **Runtime 模块**：内存池 + 线程池统一架构；三层内存分配器（MemoryToken / MemoryAllocator / BufferPool + Arena + TypedPool）；向后兼容转发 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
-| 已知问题 | **YOLOv8 训练 Loss 已修复**：完整 CIoU + BCE + DFL 多任务损失已实现；**反向传播 Bug 已修复**：bottleneck 残差梯度丢失 + C2F merge 布局错误；**ASAN OOM**：batch=16 时 backward 并行路径线程局部缓冲区 + forward 存储 + ASAN 膨胀导致 ~10GB 峰值，待移除 `input.assign()` 死内存 |
+| 已知问题 | **YOLOv8 训练 Loss 已修复**：完整 CIoU + BCE + DFL 多任务损失已实现；**反向传播 Bug 已修复**：bottleneck 残差梯度丢失 + C2F merge 布局错误 + route_gradient 梯度覆盖；**SPPF backward 重跑 forward_cpu**：每次 backward 完整重算 cv1+pool+cv2，性能黑洞待优化 |
 
 ## 当前里程碑
 
@@ -21,8 +21,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 | **AI 模块关键Bug修复** | ✅ | **bias Broadcasting错误修复**（`matrix[i*ldc+j] += bias[i]`而非`bias[j]`）；col_buffer预分配防止GEMM访问错误；AddressSanitizer验证通过 |
 | AI 模块 Im2Col + GEMM 优化 | ✅ | 核心组件gemm.h/im2col.h实现；conv_layer全连接层集成；1x1卷积特判优化；内存安全增强（5个致命坑排查）；防御性检查（边界断言、指针验证） |
 | **Conv 通道级并行** | ✅ | **forward/backward GEMM 按输出通道切片并行**（线程池 `pool.submit()`）；**两级并行架构**（batch_size × conv_threads，自动适配硬件）；**并行权重更新**（23层并行）；**数据竞争修复**（Concat/Detect set_input_shapes + Detect forward_training 成员变量竞争）；**col_buffer 预分配复用**；全量 assert 防护 |
-| **Backward-phase forward 通道级并行** | ✅ | **forward_features() 透传 conv_threads**：backward 阶段 forward 从全串行变为通道级并行；`forward_cpu` 智能并行（条件检测 + 委托 forward_to）；C2f/SPPF 子层全链路 num_threads 穿透；默认兼容旧调用 |
-| **YOLOv8 Backward 数据流修复** | ✅ | **SPPF 3-pool 对齐**：forward_batch_slice 从2路pool改为3路pool与forward_cpu对齐；**C2F backward 数据流**：full_input/full_output 保存 + concat_out move 到 cv2_->full_input + 诊断打印；**conv backward**：改用 full_input 替代 input_ + max_bw_threads 限制 + lambda 捕获修复；**诊断打印已添加**：C2F/SPPF forward_batch_slice 入口 + conv backward 入口；**bottleneck 残差梯度丢失修复**（shortcut 在 cv1_->backward 前被清零覆盖）；**C2F merge 布局错误修复**（split_a/split_b 交错合并） |
+| **Backward-phase forward 通道级并行** | ✅ | **forward_features() 透传 conv_threads**：backward 阶段 forward 从全串行变为通道级并行；`forward_cpu` 通道级并行（im2col 串行预处理 + GEMM 按输出通道切片并行，`scheduler.submit_intra()`）；C2f/SPPF 子层全链路 num_threads 穿透；默认兼容旧调用 |
+| **YOLOv8 Backward 数据流修复** | ✅ | **SPPF 3-pool 对齐**：forward_batch_slice 从2路pool改为3路pool与forward_cpu对齐；**C2F backward 数据流**：full_input/full_output 保存 + concat_out move 到 cv2_->full_input + 诊断打印；**conv backward**：改用 full_input 替代 input_ + max_bw_threads 限制 + lambda 捕获修复；**bottleneck 残差梯度丢失修复**（shortcut 在 cv1_->backward 前被清零覆盖）；**C2F merge 布局错误修复**（split_a/split_b 交错合并）；**route_gradient 梯度覆盖修复**（新增重载直接传 grad_input 路由，不写 grad_buffers_[li]）；**thread_pool submit_lightweight 并发竞争修复**（temp_workers_.push_back 在 mutex 保护下执行）；**C2F forward_batch_slice 冗余拷贝消除**（~1GB）；**SPPF/C2F backward printf→print** |
 | NDJSON 训练集兼容 | ✅ | ndjson_converter 解析/转换/缓存；YOLO→COCO 坐标转换；dataset_paths 路径管理；图像下载 |
 | Network SSL/TLS 支持 | ✅ | http_connection HTTPS 连接；ssl_context OpenSSL 集成；tcp_client DNS 解析；http_client download/upload/execute 全通道 SSL 感知；CMake 链接 OpenSSL |
 | GPU 后端全量测试 | ✅ | test_all_gpu.cpp：16项测试全部通过（OpenGL+DX12双后端）；修复GLSL shader uniform命名/类型、OpenGL内存屏障、dispatch参数 |

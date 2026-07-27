@@ -9,17 +9,16 @@
 
 ## 最新更新
 
-### [2026-07-27] - YOLOv8 反向传播 Bug 修复 + DAG 化
-- 🐛 **P0 修复**：Bottleneck 残差梯度丢失
-  - `bottleneck::backward()` 中 shortcut 梯度在 `cv1_->backward()` 前写入 `grad_input`，但 `conv_layer::backward()` 入口 `din->assign()` 清零覆盖
-  - 修复为先保存残差梯度，`cv1_->backward()` 完成后叠加
-- 🐛 **P0 修复**：C2F backward merge 数据布局错误
-  - split_a/split_b 从连续布局合并为交错布局时只拷贝了 split_b，split_a[b>0] 未移动
-  - batch_size>1 时 `cv1_->backward()` 接收错误布局数据
-  - 修复为使用临时缓冲区正确交错
-- 🔧 **改进**：route_gradient_to_prereqs size 不匹配时覆盖并输出警告日志
-- 🔧 **改进**：conv_layer backward 并行增强（权重梯度 GEMM 通道级并行 + 输入梯度按行切片并行）
-- 🚀 **性能**：train() backward 从串行循环切换到 `backward_dag()`，三阶段全部 DAG 并行
+### [2026-07-27] - YOLOv8 训练 Pipeline 修复与优化
+- 🐛 **P0 修复**：route_gradient_to_prereqs 梯度覆盖
+  - backward 函数先写 `grad_buffers_[li]=grad_input`，再调路由函数读取，此时 grad_buffers_[li] 已是 grad_input（in_channels 维度），与消费者梯度（out_channels 维度）size 不匹配，前一个消费者的梯度被覆盖丢失
+  - 修复为新增 `route_gradient_to_prereqs(li, batch_size, grad)` 重载，CONV/C2F/SPPF/UPSAMPLE backward 直接传 grad_input 路由
+- 🐛 **P0 修复**：thread_pool submit_lightweight 并发竞争
+  - `temp_workers_.push_back()` 在 `lock.unlock()` 之后执行，多线程并发 push_back 破坏 vector 内部状态导致 use-after-free
+  - 修复为将 `lock.unlock()` 移到 push_back 之后
+- 🐛 **P0 修复**：Bottleneck 残差梯度丢失 + C2F backward merge 数据布局错误
+- ⚡ **性能**：C2F forward_batch_slice 消除冗余拷贝（~1GB），bottleneck 循环改用引用
+- 🔧 **改进**：SPPF/C2F backward 10 处 printf→print 统一日志接口
 
 ### [2026-07-26] - Runtime 模块：内存池 + 线程池统一架构
 - 🚀 **架构升级**：将线程池与内存池合并为统一的 `runtime` 模块
