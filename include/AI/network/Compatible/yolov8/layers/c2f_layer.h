@@ -177,8 +177,13 @@ public:
     }
     
     void update_weights_slice(float learning_rate, int slice_id, int total_slices) {
+        print(MES::_log, "<bottleneck> [DIAG] update_weights_slice this={} slice={}/{} cv1={} cv2={}",
+              (void*)this, slice_id, total_slices, (void*)cv1_.get(), (void*)cv2_.get());
+        assert(cv1_ && "bottleneck update_weights_slice: cv1_ is null");
+        assert(cv2_ && "bottleneck update_weights_slice: cv2_ is null");
         cv1_->update_weights_slice(learning_rate, slice_id, total_slices);
         cv2_->update_weights_slice(learning_rate, slice_id, total_slices);
+        print(MES::_log, "<bottleneck> [DIAG] update_weights_slice 完成 this={}", (void*)this);
     }
     
     void init_weights() {
@@ -280,8 +285,6 @@ public:
         std::vector<float> sub_input(batch_input.data() + static_cast<size_t>(b0) * in_channels_ * spatial_size,
                                      batch_input.data() + static_cast<size_t>(b1) * in_channels_ * spatial_size);
 
-        input_ = batch_input;  // 保存完整 batch 输入供 backward 使用
-
         // CV1: 分割卷积（子batch）
         cv1_->full_input = batch_input;  // 供 backward：保存完整 batch 输入
         cv1_->forward(sub_input, slice_size, num_threads);
@@ -297,19 +300,17 @@ public:
             std::copy(src + block_bytes, src + 2 * block_bytes, split_b.data() + b * block_bytes);
         }
 
-        // Bottleneck块处理
+        // Bottleneck块处理：用引用代替值拷贝，block.forward() 已内部设置 input_/full_output_
         std::vector<std::vector<float>> block_outputs;
         block_outputs.push_back(std::move(split_a));
-        block_outputs.push_back(split_b);
+        block_outputs.push_back(std::move(split_b));
 
-        std::vector<float> current = block_outputs[1];
-        for (auto& block : blocks_) {
-            block.set_full_input(current);  // 供 backward
-            std::vector<float> block_out;
-            block.forward(current, block_out, slice_size, num_threads);
-            block.set_full_output(block_out);  // 供 backward
+        std::vector<float> block_out;
+        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+            std::vector<float>& current = block_outputs[bi + 1];
+            block_out.clear();
+            blocks_[bi].forward(current, block_out, slice_size, num_threads);
             block_outputs.push_back(std::move(block_out));
-            current = block_outputs.back();
         }
 
         // 拼接所有输出（保存到成员变量供 backward 使用，避免重建）
@@ -334,10 +335,14 @@ public:
         // move concat 数据到 cv2_->full_input 供 backward 使用，释放 concat_out_saved_ 内存
         cv2_->full_input = std::move(concat_out_saved_);
 
-        // 写入batch_output对应偏移
-        int out_offset = b0 * out_channels_ * spatial_size;
-        std::copy(cv2_->output.begin(), cv2_->output.end(),
-                  batch_output.begin() + out_offset);
+        // 写入batch_output：全量时 move 代替 copy
+        if (slice_size == batch_size) {
+            batch_output = std::move(cv2_->output);
+        } else {
+            int out_offset = b0 * out_channels_ * spatial_size;
+            std::copy(cv2_->output.begin(), cv2_->output.end(),
+                      batch_output.begin() + out_offset);
+        }
     }
 
     void forward(const std::vector<float>& batch_input,
@@ -692,11 +697,20 @@ public:
     }
     
     void update_weights_slice(float learning_rate, int slice_id, int total_slices) {
+        print(MES::_log, "<c2f> [DIAG] update_weights_slice this={} slice={}/{} blocks={} cv1={} cv2={}",
+              (void*)this, slice_id, total_slices, blocks_.size(), (void*)cv1_.get(), (void*)cv2_.get());
+        assert(cv1_ && "c2f update_weights_slice: cv1_ is null");
+        assert(cv2_ && "c2f update_weights_slice: cv2_ is null");
         cv1_->update_weights_slice(learning_rate, slice_id, total_slices);
-        for (auto& block : blocks_) {
-            block.update_weights_slice(learning_rate, slice_id, total_slices);
+        print(MES::_log, "<c2f> [DIAG] cv1 完成, 开始 blocks");
+        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+            print(MES::_log, "<c2f> [DIAG] block[{}] 开始", bi);
+            blocks_[bi].update_weights_slice(learning_rate, slice_id, total_slices);
+            print(MES::_log, "<c2f> [DIAG] block[{}] 完成", bi);
         }
+        print(MES::_log, "<c2f> [DIAG] blocks 完成, 开始 cv2");
         cv2_->update_weights_slice(learning_rate, slice_id, total_slices);
+        print(MES::_log, "<c2f> [DIAG] update_weights_slice 完成 this={}", (void*)this);
     }
     
     void init_weights() {

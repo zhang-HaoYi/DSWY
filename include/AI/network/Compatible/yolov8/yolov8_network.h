@@ -1965,6 +1965,7 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
       dag_scheduler_.set_bitmap(&sched.bitmap()); }
 
     // 3. 注册各层为 DAG 权重更新节点
+    print(MES::_log, "[weight_update_dag] [DIAG] 开始注册 {} 层", layers_.size());
     for (int wi = 0; wi < static_cast<int>(layers_.size()); ++wi) {
         auto& lyr = layers_[static_cast<size_t>(wi)];
 
@@ -1974,6 +1975,8 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
                 // 使用位图管理器决定每层的并行切片数
                 auto& sched = AI::network::core::ai_scheduler::get_instance();
                 int wu_slices = sched.bitmap().decide_subtask_count(conv->out_channels);
+                print(MES::_log, "[weight_update_dag] [DIAG] CONV[{}] out_channels={} wu_slices={} conv_ptr={}",
+                      wi, conv->out_channels, wu_slices, (void*)conv.get());
                 dag_scheduler_.set_node_fn(wi, nullptr,
                     [conv, learning_rate](int sid, int total) {
                         conv->update_weights_slice(learning_rate, sid, total);
@@ -1983,29 +1986,39 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
             }
             case layer_type::C2F: {
                 auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                auto& sched = AI::network::core::ai_scheduler::get_instance();
+                int wu_slices = sched.bitmap().decide_subtask_count(c2f->get_out_channels());
+                print(MES::_log, "[weight_update_dag] [DIAG] C2F[{}] out_channels={} wu_slices={} c2f_ptr={}",
+                      wi, c2f->get_out_channels(), wu_slices, (void*)c2f.get());
                 dag_scheduler_.set_node_fn(wi, nullptr,
                     [c2f, learning_rate](int sid, int total) {
                         c2f->update_weights_slice(learning_rate, sid, total);
                     },
-                    num_threads);
+                    wu_slices);
                 break;
             }
             case layer_type::SPPF: {
                 auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                auto& sched = AI::network::core::ai_scheduler::get_instance();
+                int wu_slices = sched.bitmap().decide_subtask_count(sppf->get_out_channels());
+                print(MES::_log, "[weight_update_dag] [DIAG] SPPF[{}] out_channels={} wu_slices={} sppf_ptr={}",
+                      wi, sppf->get_out_channels(), wu_slices, (void*)sppf.get());
                 dag_scheduler_.set_node_fn(wi, nullptr,
                     [sppf, learning_rate](int sid, int total) {
                         sppf->update_weights_slice(learning_rate, sid, total);
                     },
-                    num_threads);
+                    wu_slices);
                 break;
             }
             default: {
+                print(MES::_log, "[weight_update_dag] [DIAG] OTHER[{}] type={} (无参数)", wi, static_cast<int>(lyr.type));
                 // UPSAMPLE/CONCAT/DETECT 无可训练参数，注册空节点
                 dag_scheduler_.set_node_fn(wi, nullptr, nullptr, 0);
                 break;
             }
         }
     }
+    print(MES::_log, "[weight_update_dag] [DIAG] 注册完毕, 开始执行");
 
     // 4. DAG 并行执行权重更新
     dag_scheduler_.execute();

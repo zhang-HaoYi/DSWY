@@ -430,8 +430,13 @@ public:
     }
     
     void update_weights_slice(float learning_rate, int slice_id, int total_slices) {
+        print(MES::_log, "<sppf> [DIAG] update_weights_slice this={} slice={}/{} cv1={} cv2={}",
+              (void*)this, slice_id, total_slices, (void*)cv1_.get(), (void*)cv2_.get());
+        assert(cv1_ && "sppf update_weights_slice: cv1_ is null");
+        assert(cv2_ && "sppf update_weights_slice: cv2_ is null");
         cv1_->update_weights_slice(learning_rate, slice_id, total_slices);
         cv2_->update_weights_slice(learning_rate, slice_id, total_slices);
+        print(MES::_log, "<sppf> [DIAG] update_weights_slice 完成 this={}", (void*)this);
     }
     
     void init_weights() {

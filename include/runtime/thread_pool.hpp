@@ -171,11 +171,11 @@ public:
         cv_.notify_one();
 
         // 检查是否需要创建临时线程
+        // 注意：mutex 必须覆盖到 push_back 完成，防止多线程并发 push_back 破坏 vector
         if (allow_expand_) {
             if (idle_core_count_ == 0 && busy_threads_ >= core_threads_) {
                 std::unique_lock<std::mutex> lock(mutex_);
                 if (!tasks_.empty() && ((core_threads_ + temp_thread_count_) < max_threads_)) {
-                    lock.unlock();
                     print(MES::_log, "<Thread_pool> 所有核心线程忙碌,创建临时线程");
                     ++temp_thread_count_;
                     ++active_thread_count_;
@@ -184,6 +184,7 @@ public:
                         --temp_thread_count_;
                     });
                     temp_workers_.push_back(std::move(temp_thread));
+                    lock.unlock();
                 }
             }
         }

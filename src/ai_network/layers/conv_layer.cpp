@@ -135,13 +135,77 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
     assert(max_col_size_ >= static_cast<size_t>(col_rows) * col_cols &&
            "conv2d forward_cpu: col_buffer 容量不足，未预分配?");
 
-    // 废弃 forward_to 的 batch_size 膨胀路径（col_buffer 膨胀 batch_size 倍），
-    // 改用串行路径，外层 DAG 提供算子间并行，算子内并行由 forward_blocked 负责
-    // 注意：不再复制 batch_input 到 input_ 成员变量
-    // backward 使用 full_input（由 C2F/SPPF/DAG 显式设置），input_ 仅作 fallback
     output.assign(batch_size * out_channels * output_height * output_width, 0.0f);
 
-    if (kernel_size == 1 && stride == 1 && padding == 0) {
+    bool is_1x1 = (kernel_size == 1 && stride == 1 && padding == 0);
+    int spatial = is_1x1 ? (input_height * input_width) : col_cols;
+
+    // 通道级并行：out_channels 足够多时按输出通道切片，每个线程处理一批通道的全部 batch
+    if (num_threads > 1 && out_channels >= num_threads * 4) {
+        // 1. im2col 串行预处理（非 1x1）：为每个 batch 展开到独立的 col_buffer 槽
+        std::vector<float> batch_col;
+        if (!is_1x1) {
+            batch_col.resize(static_cast<size_t>(col_rows) * col_cols * batch_size);
+            for (int b = 0; b < batch_size; ++b) {
+                const float* inp = &batch_input[b * in_channels * input_height * input_width];
+                core::im2col(inp, in_channels, input_height, input_width,
+                             kernel_size, kernel_size, stride, stride, padding, padding,
+                             batch_col.data() + b * static_cast<size_t>(col_rows) * col_cols);
+            }
+        }
+
+        // 2. GEMM 按输出通道切片并行
+        auto& scheduler = AI::network::core::ai_scheduler::get_instance();
+        int ch_per_thread = (out_channels + num_threads - 1) / num_threads;
+        std::vector<AI::network::core::ai_task_token<void>> tokens;
+        tokens.reserve(num_threads);
+
+        for (int t = 0; t < num_threads; ++t) {
+            int ch_start = t * ch_per_thread;
+            int ch_end = (std::min)(ch_start + ch_per_thread, out_channels);
+            if (ch_start >= ch_end) break;
+            int ch_count = ch_end - ch_start;
+
+            tokens.push_back(scheduler.submit_intra([this, &batch_input, batch_size, &batch_col,
+                                                     ch_start, ch_count, is_1x1, spatial, col_rows, col_cols]() {
+                for (int b = 0; b < batch_size; ++b) {
+                    const float* inp = &batch_input[b * in_channels * input_height * input_width];
+                    float* outp = &output[b * out_channels * spatial];
+
+                    if (is_1x1) {
+                        core::gemm(ch_count, spatial, in_channels,
+                                   weights.data() + ch_start * in_channels, in_channels,
+                                   inp, spatial,
+                                   outp + ch_start * spatial, spatial,
+                                   1.0f, 0.0f, "前向传播");
+                    } else {
+                        const float* col = batch_col.data() + b * static_cast<size_t>(col_rows) * col_cols;
+                        core::gemm(ch_count, col_cols, col_rows,
+                                   weights.data() + ch_start * col_rows, col_rows,
+                                   col, col_cols,
+                                   outp + ch_start * col_cols, col_cols,
+                                   1.0f, 0.0f, "前向传播");
+                    }
+                    // 偏置 + 激活（本切片的通道）
+                    if (!bias.empty()) {
+                        for (int oc = ch_start; oc < ch_start + ch_count; ++oc) {
+                            float b_val = bias[oc];
+                            float* row = outp + oc * spatial;
+                            for (int s = 0; s < spatial; ++s) row[s] += b_val;
+                        }
+                    }
+                    for (int i = ch_start * spatial; i < (ch_start + ch_count) * spatial; ++i) {
+                        outp[i] = core::activate(outp[i], act_type);
+                    }
+                }
+            }));
+        }
+        for (auto& tok : tokens) tok.wait();
+        return;
+    }
+
+    // 串行路径
+    if (is_1x1) {
         for (int b = 0; b < batch_size; ++b) {
             const float* input_ptr = &batch_input[b * in_channels * input_height * input_width];
             float* output_ptr = &output[b * out_channels * output_height * output_width];
@@ -763,10 +827,20 @@ void conv2d_layer::update_weights_slice(float learning_rate, int slice_id, int t
     assert(static_cast<int>(bias.size()) == static_cast<int>(db.size()) &&
            "conv2d update_weights_slice: bias.size() != db.size()");
 
+    print(MES::_log, "<conv2d> [DIAG] update_weights_slice this={} slice={}/{} weights={} bias={} out_ch={}",
+          (void*)this, slice_id, total_slices, weights.size(), bias.size(), out_channels);
+
     // 权重切片
     int w_per_slice = (static_cast<int>(weights.size()) + total_slices - 1) / total_slices;
     int w_start = slice_id * w_per_slice;
     int w_end = std::min(w_start + w_per_slice, static_cast<int>(weights.size()));
+
+    print(MES::_log, "<conv2d> [DIAG] 权重切片 w_start={} w_end={} dw.size={}", w_start, w_end, dw.size());
+
+    assert(w_start >= 0 && "update_weights_slice: w_start < 0");
+    assert(w_end <= static_cast<int>(weights.size()) && "update_weights_slice: w_end > weights.size()");
+    assert(w_end <= static_cast<int>(dw.size()) && "update_weights_slice: w_end > dw.size()");
+
     for (int i = w_start; i < w_end; ++i) {
         weights[i] -= learning_rate * dw[i];
     }
@@ -775,9 +849,18 @@ void conv2d_layer::update_weights_slice(float learning_rate, int slice_id, int t
     int b_per_slice = (static_cast<int>(bias.size()) + total_slices - 1) / total_slices;
     int b_start = slice_id * b_per_slice;
     int b_end = std::min(b_start + b_per_slice, static_cast<int>(bias.size()));
+
+    print(MES::_log, "<conv2d> [DIAG] 偏置切片 b_start={} b_end={} db.size={}", b_start, b_end, db.size());
+
+    assert(b_start >= 0 && "update_weights_slice: b_start < 0");
+    assert(b_end <= static_cast<int>(bias.size()) && "update_weights_slice: b_end > bias.size()");
+    assert(b_end <= static_cast<int>(db.size()) && "update_weights_slice: b_end > db.size()");
+
     for (int i = b_start; i < b_end; ++i) {
         bias[i] -= learning_rate * db[i];
     }
+
+    print(MES::_log, "<conv2d> [DIAG] update_weights_slice 完成 this={}", (void*)this);
 }
 
 void conv2d_layer::init_weights(std::function<float(int, int)> initializer) {
