@@ -1864,6 +1864,10 @@ inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size) {
                 target = grad;
             } else if (target.size() == grad.size()) {
                 for (size_t k = 0; k < target.size(); ++k) target[k] += grad[k];
+            } else {
+                print(MES::_war, "[route_grad] 层{} 无from, target size {} != grad size {}, 覆盖",
+                      li, target.size(), grad.size());
+                target = grad;
             }
         }
         return;
@@ -1881,6 +1885,10 @@ inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size) {
                 target = grad;
             } else if (target.size() == grad.size()) {
                 for (size_t k = 0; k < target.size(); ++k) target[k] += grad[k];
+            } else {
+                print(MES::_war, "[route_grad] 层{} 单输入, target size {} != grad size {}, 覆盖",
+                      li, target.size(), grad.size());
+                target = grad;
             }
         }
         return;

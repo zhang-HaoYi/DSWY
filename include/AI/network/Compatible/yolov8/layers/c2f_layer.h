@@ -155,20 +155,25 @@ public:
         assert(static_cast<int>(grad_output.size()) == batch_size * out_channels_ * input_height_ * input_width_ &&
                "bottleneck backward: grad_output.size() 不匹配");
 
-        grad_input.resize(batch_size * in_channels_ * input_height_ * input_width_);
-        
-        std::vector<float> grad_cv2_output = grad_output;
-        
+        // 保存残差梯度（cv1_->backward 会通过 din->assign 清零 grad_input，不能提前写入）
+        std::vector<float> shortcut_grad;
         if (shortcut_ && in_channels_ == out_channels_) {
-            for (size_t i = 0; i < grad_input.size(); ++i) {
-                grad_input[i] = grad_output[i];
-            }
+            shortcut_grad = grad_output;
         }
-        
+
+        std::vector<float> grad_cv2_output = grad_output;
+
         std::vector<float> grad_cv2_input;
         cv2_->backward(grad_cv2_output, &grad_cv2_input, batch_size);
-        
+
         cv1_->backward(grad_cv2_input, &grad_input, batch_size);
+
+        // 叠加残差梯度：output = cv2(cv1(input)) + input → grad_input += grad_output
+        if (!shortcut_grad.empty()) {
+            for (size_t i = 0; i < grad_input.size(); ++i) {
+                grad_input[i] += shortcut_grad[i];
+            }
+        }
     }
     
     void update_weights(float learning_rate) {
@@ -673,15 +678,19 @@ public:
             }
         }
 
-        // 4. 原地合并 split_a + split_b → parts 前 2*per_batch_block
-        parts.resize(per_batch_block * 2);
-        // resize 后重算指针（ASAN 下 shrink 可能触发重分配）
-        float* merged_a = parts.data();
-        float* merged_b = merged_a + per_batch_block;
-        for (int b = 0; b < batch_size; ++b) {
-            float* dst = merged_a + b * 2 * block_bytes;
-            const float* sb = merged_b + b * block_bytes;
-            std::copy(sb, sb + block_bytes, dst + block_bytes);
+        // 4. 合并 split_a + split_b → 交错布局 [a0, b0, a1, b1, ..., aN-1, bN-1]
+        //    cv1 backward 期望输入为 [batch_0, batch_1, ...]，每 batch 为 [split_a, split_b] 拼接
+        {
+            const float* old_a = parts.data();
+            const float* old_b = parts.data() + per_batch_block;
+            std::vector<float> merged(per_batch_block * 2);
+            for (int b = 0; b < batch_size; ++b) {
+                std::copy(old_a + b * block_bytes, old_a + (b + 1) * block_bytes,
+                          merged.data() + b * 2 * block_bytes);
+                std::copy(old_b + b * block_bytes, old_b + (b + 1) * block_bytes,
+                          merged.data() + (2 * b + 1) * block_bytes);
+            }
+            parts = std::move(merged);
         }
 
         // 5. cv1 反向传播
