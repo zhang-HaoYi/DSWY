@@ -1436,35 +1436,42 @@ private:
     void decode_dfl_cpu(const std::vector<float>& fm,
                         int batch_idx, int h, int w,
                         int height, int width, int channels,
-                        float& pred_x, float& pred_y, 
+                        float& pred_x, float& pred_y,
                         float& pred_w, float& pred_h) {
         auto get_dfl_value = [&](int reg_idx) {
-            std::vector<float> probs(config_.reg_max);
-            float sum = 0.0f;
-            
+            // 数值稳定的 softmax：先找 max 再减去
+            float max_val = -1e10f;
             for (int i = 0; i < config_.reg_max; ++i) {
                 int idx = batch_idx * channels * height * width +
                          (reg_idx * config_.reg_max + i) * height * width +
                          h * width + w;
-                probs[i] = std::exp(fm[idx]);
+                max_val = std::max(max_val, fm[idx]);
+            }
+
+            std::vector<float> probs(config_.reg_max);
+            float sum = 0.0f;
+            for (int i = 0; i < config_.reg_max; ++i) {
+                int idx = batch_idx * channels * height * width +
+                         (reg_idx * config_.reg_max + i) * height * width +
+                         h * width + w;
+                probs[i] = std::exp(fm[idx] - max_val);
                 sum += probs[i];
             }
-            
+
+            // 计算期望值 [0, reg_max-1]
             float value = 0.0f;
             for (int i = 0; i < config_.reg_max; ++i) {
                 value += (probs[i] / sum) * i;
             }
-            
+
             return value;
         };
-        
+
         pred_x = get_dfl_value(0);
         pred_y = get_dfl_value(1);
         pred_w = get_dfl_value(2);
         pred_h = get_dfl_value(3);
-        
-        pred_w = std::exp(pred_w);
-        pred_h = std::exp(pred_h);
+        // DFL 输出已是分布期望值 [0, reg_max-1]，直接使用，不做 exp
     }
 };
 
