@@ -3,11 +3,22 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.13.0
-**更新日期**: 2026-07-26
+**更新日期**: 2026-07-27
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-07-27] - YOLOv8 反向传播 Bug 修复
+- 🐛 **P0 修复**：Bottleneck 残差梯度丢失
+  - `bottleneck::backward()` 中 shortcut 梯度在 `cv1_->backward()` 前写入 `grad_input`，但 `conv_layer::backward()` 入口 `din->assign()` 清零覆盖
+  - 修复为先保存残差梯度，`cv1_->backward()` 完成后叠加
+- 🐛 **P0 修复**：C2F backward merge 数据布局错误
+  - split_a/split_b 从连续布局合并为交错布局时只拷贝了 split_b，split_a[b>0] 未移动
+  - batch_size>1 时 `cv1_->backward()` 接收错误布局数据
+  - 修复为使用临时缓冲区正确交错
+- 🔧 **改进**：route_gradient_to_prereqs size 不匹配时覆盖并输出警告日志
+- 🔧 **改进**：conv_layer backward 并行增强（权重梯度 GEMM 通道级并行 + 输入梯度按行切片并行）
 
 ### [2026-07-26] - Runtime 模块：内存池 + 线程池统一架构
 - 🚀 **架构升级**：将线程池与内存池合并为统一的 `runtime` 模块
