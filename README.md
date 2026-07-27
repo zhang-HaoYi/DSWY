@@ -9,7 +9,7 @@
 
 ## 最新更新
 
-### [2026-07-27] - YOLOv8 反向传播 Bug 修复
+### [2026-07-27] - YOLOv8 反向传播 Bug 修复 + DAG 化
 - 🐛 **P0 修复**：Bottleneck 残差梯度丢失
   - `bottleneck::backward()` 中 shortcut 梯度在 `cv1_->backward()` 前写入 `grad_input`，但 `conv_layer::backward()` 入口 `din->assign()` 清零覆盖
   - 修复为先保存残差梯度，`cv1_->backward()` 完成后叠加
@@ -19,6 +19,7 @@
   - 修复为使用临时缓冲区正确交错
 - 🔧 **改进**：route_gradient_to_prereqs size 不匹配时覆盖并输出警告日志
 - 🔧 **改进**：conv_layer backward 并行增强（权重梯度 GEMM 通道级并行 + 输入梯度按行切片并行）
+- 🚀 **性能**：train() backward 从串行循环切换到 `backward_dag()`，三阶段全部 DAG 并行
 
 ### [2026-07-26] - Runtime 模块：内存池 + 线程池统一架构
 - 🚀 **架构升级**：将线程池与内存池合并为统一的 `runtime` 模块
