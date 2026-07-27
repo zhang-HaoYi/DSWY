@@ -2,14 +2,15 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include <memory>
 
 namespace runtime {
 
 // Runtime 内部状态
 struct RuntimeState {
-    RuntimeConfig config;                                    // 配置
-    std::unordered_map<std::string, memory::MemoryToken> tokens;  // 令牌映射
-    bool initialized = false;                                // 初始化标志
+    RuntimeConfig config;                                              // 配置
+    std::unordered_map<std::string, std::unique_ptr<memory::MemoryToken>> tokens;  // 令牌映射
+    bool initialized = false;                                          // 初始化标志
 };
 
 // 获取静态状态（单例模式）
@@ -32,7 +33,7 @@ void Runtime::init(const RuntimeConfig& config) {
 
     // 预创建令牌
     for (const auto& tc : config.tokens) {
-        s.tokens.emplace(tc.name, memory::MemoryToken(tc.name, tc.budget));
+        s.tokens[tc.name] = std::make_unique<memory::MemoryToken>(tc.name, tc.budget);
     }
 
     s.initialized = true;
@@ -60,14 +61,14 @@ memory::MemoryToken& Runtime::token(const char* name) {
         static memory::MemoryToken empty("empty", 0);
         return empty;
     }
-    return it->second;
+    return *(it->second);
 }
 
 // 创建新令牌
 memory::MemoryToken Runtime::create_token(const char* name, size_t budget) {
     auto& s = state();
-    auto [it, _] = s.tokens.emplace(name, memory::MemoryToken(name, budget));
-    return it->second;
+    s.tokens[name] = std::make_unique<memory::MemoryToken>(name, budget);
+    return memory::MemoryToken(name, budget);
 }
 
 }  // namespace runtime

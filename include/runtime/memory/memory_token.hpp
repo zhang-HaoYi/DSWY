@@ -1,15 +1,28 @@
 #pragma once
 #include <cstddef>
 #include <string>
+#include <memory>
+#include <mutex>
 
 namespace runtime::memory {
 
 // 内存令牌：绑定模块生命周期，提供预算控制
 // 支持分层创建子令牌
+// 线程安全：所有公开方法都使用互斥锁保护
 class MemoryToken {
 public:
     // 构造：使用名称和预算创建令牌
     MemoryToken(const char* name, size_t budget);
+
+    // 移动构造函数
+    MemoryToken(MemoryToken&& other) noexcept;
+
+    // 移动赋值运算符
+    MemoryToken& operator=(MemoryToken&& other) noexcept;
+
+    // 禁止拷贝
+    MemoryToken(const MemoryToken&) = delete;
+    MemoryToken& operator=(const MemoryToken&) = delete;
 
     // 创建子令牌（分层），预算从父令牌扣除
     MemoryToken create_child(const char* name, size_t budget);
@@ -23,18 +36,19 @@ public:
     const char* name() const { return name_.c_str(); }
     // 获取总预算
     size_t budget() const { return budget_; }
-    // 获取已分配量
-    size_t allocated() const { return allocated_; }
+    // 获取已分配量（线程安全快照）
+    size_t allocated() const;
     // 获取可用量 = budget - allocated
-    size_t available() const { return budget_ - allocated_; }
+    size_t available() const;
 
     // 析构函数
     ~MemoryToken();
 
 private:
-    std::string name_;      // 可读名称
-    size_t budget_;         // 总预算
-    size_t allocated_ = 0;  // 已分配量
+    std::string name_;              // 可读名称
+    size_t budget_;                 // 总预算
+    size_t allocated_ = 0;          // 已分配量
+    std::unique_ptr<std::mutex> mtx_;  // 保护 allocated_ 的互斥锁
 };
 
 }  // namespace runtime::memory

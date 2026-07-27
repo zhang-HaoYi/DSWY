@@ -1,12 +1,14 @@
 #pragma once
 #include <cstddef>
 #include <vector>
+#include <mutex>
 #include "runtime/memory/memory_token.hpp"
 
 namespace runtime::memory {
 
 // 缓冲区池：提供固定大小块的分配/释放
 // 适用于 AI 训练等需要频繁分配相同大小缓冲区的场景
+// 线程安全：所有公开方法都使用互斥锁保护
 class BufferPool {
 public:
     // 构造：绑定令牌，指定块大小和初始数量
@@ -23,9 +25,9 @@ public:
     // 获取块大小
     size_t block_size() const { return block_size_; }
     // 获取总块数
-    size_t total_blocks() const { return total_blocks_; }
+    size_t total_blocks() const;
     // 获取可用块数
-    size_t available_blocks() const { return free_list_.size(); }
+    size_t available_blocks() const;
 
     // 析构：释放所有缓冲区
     ~BufferPool();
@@ -35,6 +37,7 @@ private:
     size_t block_size_;             // 块大小
     size_t total_blocks_ = 0;       // 总块数
     std::vector<void*> free_list_;  // 空闲列表
+    mutable std::mutex mtx_;        // 保护 free_list_ 和 total_blocks_ 的互斥锁
 };
 
 }  // namespace runtime::memory
