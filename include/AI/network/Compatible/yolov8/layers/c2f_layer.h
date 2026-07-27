@@ -302,9 +302,9 @@ public:
         cv1_->full_output = cv1_->output;  // 供 backward：保存前向输出
 
         // 使用 BufferPool 预分配的缓冲区
-        size_t required_bytes = static_cast<size_t>(slice_size) * block_bytes * sizeof(float);
-        if (required_bytes > buf_capacity_ * sizeof(float)) {
-            init_buffer_pools();
+        size_t required_capacity = static_cast<size_t>(slice_size) * block_bytes;
+        if (required_capacity > buf_capacity_) {
+            init_buffer_pools(slice_size);  // 按 slice_size 重新分配
         }
 
         float* split_a = static_cast<float*>(raw_split_a_);
@@ -395,9 +395,9 @@ public:
         cv1_->full_output = cv1_->output;  // 供 backward 使用
 
         // 使用 BufferPool 预分配的缓冲区（避免每帧 new/delete）
-        size_t required_bytes = static_cast<size_t>(batch_size) * block_bytes * sizeof(float);
-        if (required_bytes > buf_capacity_ * sizeof(float)) {
-            init_buffer_pools();  // 重新分配
+        size_t required_capacity = static_cast<size_t>(batch_size) * block_bytes;
+        if (required_capacity > buf_capacity_) {
+            init_buffer_pools(batch_size);  // 按 batch_size 重新分配
         }
 
         float* split_a = static_cast<float*>(raw_split_a_);
@@ -819,20 +819,24 @@ private:
     size_t buf_capacity_ = 0;
 
     // 初始化 BufferPool（在 set_input_shape 后调用）
-    void init_buffer_pools() {
+    // max_batch_size: 该层可能处理的最大 batch 大小
+    void init_buffer_pools(int max_batch_size = 1) {
         if (input_height_ <= 0 || input_width_ <= 0) return;
+        if (max_batch_size <= 0) max_batch_size = 1;
 
         int hidden_channels = static_cast<int>(out_channels_ * expansion_);
         int spatial_size = input_height_ * input_width_;
-        size_t block_bytes = static_cast<size_t>(hidden_channels) * spatial_size;
+        // 分配足够大的缓冲区：max_batch_size * block_bytes
+        size_t required_capacity = static_cast<size_t>(max_batch_size) * hidden_channels * spatial_size;
 
-        if (buf_capacity_ >= block_bytes) return;
+        if (buf_capacity_ >= required_capacity) return;
 
         release_old_buffers();
-        buf_capacity_ = block_bytes;
+        buf_capacity_ = required_capacity;
 
-        buf_pool_split_a_ = std::make_unique<runtime::memory::BufferPool>(memory_token_, block_bytes * sizeof(float), 1);
-        buf_pool_split_b_ = std::make_unique<runtime::memory::BufferPool>(memory_token_, block_bytes * sizeof(float), 1);
+        size_t alloc_bytes = required_capacity * sizeof(float);
+        buf_pool_split_a_ = std::make_unique<runtime::memory::BufferPool>(memory_token_, alloc_bytes, 1);
+        buf_pool_split_b_ = std::make_unique<runtime::memory::BufferPool>(memory_token_, alloc_bytes, 1);
 
         raw_split_a_ = buf_pool_split_a_->get_buffer();
         raw_split_b_ = buf_pool_split_b_->get_buffer();
