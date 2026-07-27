@@ -295,6 +295,8 @@ private:
 
     // 将层 li 的梯度路由到其前置层（正向依赖的层）
     void route_gradient_to_prereqs(int li, int batch_size);
+    // 将指定梯度路由到层 li 的前置层（backward 函数直接传 grad_input，避免覆盖 grad_buffers_）
+    void route_gradient_to_prereqs(int li, int batch_size, const std::vector<float>& grad_to_route);
 
     // 查找所有消费层 li 输出的层（正向 dependents）
     std::vector<int> find_consumers(int li) const;
@@ -1714,10 +1716,9 @@ inline void yolov8_network::backward_dag(
                         print(MES::_log, "[backward_dag] CONV[{}] 准备调用backward", li);
                         conv->backward(dout, &din, batch_size, bwd_threads);
                         print(MES::_log, "[backward_dag] CONV[{}] backward完成, din.size()={}", li, din.size());
-                        this->grad_buffers_[static_cast<size_t>(li)] = std::move(din);
 
-                        // 路由梯度到前置层
-                        this->route_gradient_to_prereqs(li, batch_size);
+                        // 路由梯度到前置层（直接传 grad_input，不写 grad_buffers_[li]）
+                        this->route_gradient_to_prereqs(li, batch_size, din);
                         print(MES::_log, "[backward_dag] CONV[{}] 反向传播完成", li);
                     },
                     nullptr, 0);
@@ -1747,9 +1748,8 @@ inline void yolov8_network::backward_dag(
                             throw;
                         }
                         print(MES::_log, "[backward] C2F[{}] backward完成, grad_input.size()={}", li, grad_input.size());
-                        this->grad_buffers_[static_cast<size_t>(li)] = std::move(grad_input);
 
-                        this->route_gradient_to_prereqs(li, batch_size);
+                        this->route_gradient_to_prereqs(li, batch_size, grad_input);
                     },
                     nullptr, 0);
                 break;
@@ -1770,9 +1770,8 @@ inline void yolov8_network::backward_dag(
                         std::vector<float> grad_input;
                         sppf->backward(dout, grad_input, batch_size);
                         print(MES::_log, "[backward] SPPF[{}] backward完成, grad_input.size()={}", li, grad_input.size());
-                        this->grad_buffers_[static_cast<size_t>(li)] = std::move(grad_input);
 
-                        this->route_gradient_to_prereqs(li, batch_size);
+                        this->route_gradient_to_prereqs(li, batch_size, grad_input);
                     },
                     nullptr, 0);
                 break;
@@ -1792,9 +1791,8 @@ inline void yolov8_network::backward_dag(
                         std::vector<float> grad_input;
                         upsample->backward(dout, grad_input, batch_size);
                         print(MES::_log, "[backward] UPSAMPLE[{}] backward完成, grad_input.size()={}", li, grad_input.size());
-                        this->grad_buffers_[static_cast<size_t>(li)] = std::move(grad_input);
 
-                        this->route_gradient_to_prereqs(li, batch_size);
+                        this->route_gradient_to_prereqs(li, batch_size, grad_input);
                     },
                     nullptr, 0);
                 break;
@@ -1922,6 +1920,73 @@ inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size) {
                 }
             } else {
                 print(MES::_log, "[route_grad] 层{} 多输入 chunk越界: offset={} chunk_size={} grad.size()={}", li, offset, chunk_size, grad.size());
+            }
+            offset += chunk_size;
+        }
+    }
+}
+
+// 重载：直接路由指定梯度到前置层，不读取 grad_buffers_[li]
+// backward 函数调用此版本，避免 grad_input 覆盖 grad_buffers_[li] 导致 size 冲突
+inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size, const std::vector<float>& grad_to_route) {
+    std::lock_guard<std::mutex> lock(*grad_route_mtx_);
+    auto& layer = layers_[static_cast<size_t>(li)];
+    print(MES::_log, "[route_grad] 层{} 开始路由(直接), grad.size()={}, from.size()={}", li, grad_to_route.size(), layer.from.size());
+
+    if (grad_to_route.empty()) { print(MES::_log, "[route_grad] 层{} 梯度为空, 跳过", li); return; }
+
+    if (layer.from.empty()) {
+        if (li > 0) {
+            auto& target = grad_buffers_[static_cast<size_t>(li - 1)];
+            if (target.empty()) {
+                target = grad_to_route;
+            } else if (target.size() == grad_to_route.size()) {
+                for (size_t k = 0; k < target.size(); ++k) target[k] += grad_to_route[k];
+            } else {
+                print(MES::_war, "[route_grad] 层{} 无from, target size {} != grad size {}, 覆盖",
+                      li, target.size(), grad_to_route.size());
+                target = grad_to_route;
+            }
+        }
+        return;
+    }
+
+    if (layer.from.size() == 1) {
+        int resolved = resolve_from_index(layer.from[0], li);
+        if (resolved > 0) {
+            int prereq = resolved - 1;
+            auto& target = grad_buffers_[static_cast<size_t>(prereq)];
+            if (target.empty()) {
+                target = grad_to_route;
+            } else if (target.size() == grad_to_route.size()) {
+                for (size_t k = 0; k < target.size(); ++k) target[k] += grad_to_route[k];
+            } else {
+                print(MES::_war, "[route_grad] 层{} 单输入, target size {} != grad size {}, 覆盖",
+                      li, target.size(), grad_to_route.size());
+                target = grad_to_route;
+            }
+        }
+        return;
+    }
+
+    // 多输入层
+    size_t offset = 0;
+    for (int from_idx : layer.from) {
+        int resolved = resolve_from_index(from_idx, li);
+        if (resolved > 0) {
+            int prereq = resolved - 1;
+            auto [pc, ph, pw] = get_layer_shape(from_idx, li);
+            size_t chunk_size = static_cast<size_t>(batch_size) * pc * ph * pw;
+            if (offset + chunk_size <= grad_to_route.size()) {
+                auto& target = grad_buffers_[static_cast<size_t>(prereq)];
+                auto chunk_start = grad_to_route.begin() + static_cast<ptrdiff_t>(offset);
+                auto chunk_end = chunk_start + static_cast<ptrdiff_t>(chunk_size);
+                std::vector<float> chunk(chunk_start, chunk_end);
+                if (target.empty()) {
+                    target = std::move(chunk);
+                } else if (target.size() == chunk.size()) {
+                    for (size_t k = 0; k < target.size(); ++k) target[k] += chunk[k];
+                }
             }
             offset += chunk_size;
         }
