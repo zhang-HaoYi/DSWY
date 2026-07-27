@@ -5,6 +5,7 @@
 // - C2f前向传播（CPU/GPU）
 // - C2f反向传播
 // - GPU加速支持（分割、拼接、残差连接）
+// - BufferPool 预分配缓冲区，消除频繁内存分配
 
 #pragma once
 
@@ -12,6 +13,7 @@
 #include "../../../layers/conv_layer.h"
 #include "../../../gpu/gpu_backend.h"
 #include "../../compatible_gpu_backend.h"
+#include "runtime/memory/buffer_pool.hpp"
 #include <vector>
 #include <memory>
 #include <cassert>
@@ -219,28 +221,32 @@ private:
 // C2f层（CSP Bottleneck with 2 convolutions）
 class c2f_layer {
 public:
-    c2f_layer(int in_channels, int out_channels, 
+    c2f_layer(int in_channels, int out_channels,
               int n = 1, bool shortcut = true, float expansion = 0.5f)
         : in_channels_(in_channels),
           out_channels_(out_channels),
           n_blocks_(n),
           shortcut_(shortcut),
-          expansion_(expansion) {
-        
+          expansion_(expansion),
+          memory_token_("c2f_layer", 0),  // 无预算限制，由 BufferPool 管理
+          buf_pool_split_a_(memory_token_, 0, 0),  // 延迟初始化
+          buf_pool_split_b_(memory_token_, 0, 0),
+          buf_pool_block_(memory_token_, 0, 0) {
+
         int hidden_channels = static_cast<int>(out_channels * expansion_);
-        
+
         // CV1: 分割卷积
         cv1_ = std::make_unique<AI::network::layers::conv2d_layer>(
             in_channels, 2 * hidden_channels, 1, 1, 0,
             AI::network::core::_RELU
         );
-        
+
         // Bottleneck块
         blocks_.reserve(n);
         for (int i = 0; i < n; ++i) {
             blocks_.emplace_back(hidden_channels, hidden_channels, shortcut, 1.0f);
         }
-        
+
         // CV2: 合并卷积
         cv2_ = std::make_unique<AI::network::layers::conv2d_layer>(
             (n + 2) * hidden_channels, out_channels, 1, 1, 0,
@@ -251,14 +257,17 @@ public:
     void set_input_shape(int height, int width) {
         input_height_ = height;
         input_width_ = width;
-        
+
         cv1_->set_input_shape(height, width);
-        
+
         for (auto& block : blocks_) {
             block.set_input_shape(height, width);
         }
-        
+
         cv2_->set_input_shape(height, width);
+
+        // 初始化 BufferPool（在 set_input_shape 后，此时 spatial_size 已知）
+        init_buffer_pools();
     }
     
     void set_backend(AI::network::gpu::compute_backend backend) {
@@ -295,44 +304,66 @@ public:
         cv1_->forward(sub_input, slice_size, num_threads);
         cv1_->full_output = cv1_->output;  // 供 backward：保存前向输出
 
-        // 分割为两部分
-        std::vector<float> split_a(slice_size * block_bytes);
-        std::vector<float> split_b(slice_size * block_bytes);
+        // 使用 BufferPool 预分配的缓冲区
+        size_t required_bytes = static_cast<size_t>(slice_size) * block_bytes * sizeof(float);
+        if (required_bytes > buf_capacity_ * sizeof(float)) {
+            init_buffer_pools();
+        }
 
+        float* split_a = static_cast<float*>(raw_split_a_);
+        float* split_b = static_cast<float*>(raw_block_buf_);  // 使用 raw_block_buf_ 作为 split_b
+
+        // 分割为两部分
         for (int b = 0; b < slice_size; ++b) {
             const float* src = cv1_->output.data() + b * 2 * block_bytes;
-            std::copy(src, src + block_bytes, split_a.data() + b * block_bytes);
-            std::copy(src + block_bytes, src + 2 * block_bytes, split_b.data() + b * block_bytes);
+            std::copy(src, src + block_bytes, split_a + b * block_bytes);
+            std::copy(src + block_bytes, src + 2 * block_bytes, split_b + b * block_bytes);
         }
 
-        // Bottleneck块处理：用引用代替值拷贝，block.forward() 已内部设置 input_/full_output_
-        std::vector<std::vector<float>> block_outputs;
-        block_outputs.push_back(std::move(split_a));
-        block_outputs.push_back(std::move(split_b));
-
-        std::vector<float> block_out;
-        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-            std::vector<float>& current = block_outputs[bi + 1];
-            block_out.clear();
-            blocks_[bi].forward(current, block_out, slice_size, num_threads);
-            block_outputs.push_back(std::move(block_out));
-        }
-
-        // 拼接所有输出（保存到成员变量供 backward 使用，避免重建）
+        // Bottleneck块处理：直接写入 concat_out_saved_
         int concat_channels = (n_blocks_ + 2) * hidden_channels;
         concat_out_saved_.resize(slice_size * concat_channels * spatial_size);
 
+        // 写入 split_a 和 split_b 到 concat_out_saved_
         for (int b = 0; b < slice_size; ++b) {
             float* dst_base = concat_out_saved_.data() + b * concat_channels * spatial_size;
-            for (size_t i = 0; i < block_outputs.size(); ++i) {
-                const float* src = block_outputs[i].data() + b * block_bytes;
-                std::copy(src, src + block_bytes, dst_base + i * block_bytes);
-            }
+            std::copy(split_a + b * block_bytes, split_a + (b + 1) * block_bytes,
+                     dst_base);  // block 0
+            std::copy(split_b + b * block_bytes, split_b + (b + 1) * block_bytes,
+                     dst_base + block_bytes);  // block 1
         }
 
-        // concat 完成，立即释放 block_outputs 减少内存驻留
-        block_outputs.clear();
-        block_outputs.shrink_to_fit();
+        // 处理 N 个 bottleneck block
+        float* current_input = split_b;
+        size_t block_floats = static_cast<size_t>(slice_size) * block_bytes;
+
+        // 预分配 block_out_buf_（成员变量，避免每次循环分配）
+        block_out_buf_.resize(block_floats);
+
+        // 双缓冲：交替使用 raw_split_a_ 和 raw_split_b_
+        void* buf_a = raw_split_a_;
+        void* buf_b = raw_split_b_;
+
+        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+            blocks_[bi].set_full_input(current_input);  // 供 backward 使用
+
+            // 使用预分配的 block_out_buf_ 作为输出（避免每次循环 new/delete）
+            blocks_[bi].forward(current_input, block_out_buf_, slice_size, num_threads);
+
+            // 写入 concat_out_saved_ 的对应位置（block 2 + bi）
+            for (int b = 0; b < slice_size; ++b) {
+                float* dst_base = concat_out_saved_.data() + b * concat_channels * spatial_size;
+                std::copy(block_out_buf_.data() + b * block_bytes,
+                         block_out_buf_.data() + (b + 1) * block_bytes,
+                         dst_base + (2 + bi) * block_bytes);
+            }
+
+            // 双缓冲交替：将 block_out_buf_ 复制到下一个缓冲区
+            void* next_buf = (bi % 2 == 0) ? buf_a : buf_b;
+            std::copy(block_out_buf_.begin(), block_out_buf_.end(),
+                     static_cast<float*>(next_buf));
+            current_input = static_cast<float*>(next_buf);
+        }
 
         // CV2: 合并（子batch）
         cv2_->forward(concat_out_saved_, slice_size, num_threads);
@@ -377,59 +408,75 @@ public:
         cv1_->forward(batch_input, batch_size, num_threads);
         cv1_->full_output = cv1_->output;  // 供 backward 使用
 
-        // 分割为两部分（连续内存块拷贝）
-        std::vector<float> split_a(batch_size * block_bytes);
-        std::vector<float> split_b(batch_size * block_bytes);
+        // 使用 BufferPool 预分配的缓冲区（避免每帧 new/delete）
+        size_t required_bytes = static_cast<size_t>(batch_size) * block_bytes * sizeof(float);
+        if (required_bytes > buf_capacity_ * sizeof(float)) {
+            init_buffer_pools();  // 重新分配
+        }
+
+        float* split_a = static_cast<float*>(raw_split_a_);
+        float* split_b = static_cast<float*>(raw_split_b_);
 
         assert(static_cast<int>(cv1_->output.size()) >= batch_size * 2 * block_bytes &&
                "c2f forward_cpu: cv1_->output.size() < batch_size * 2 * block_bytes");
 
+        // 分割为两部分（使用预分配缓冲区）
         for (int b = 0; b < batch_size; ++b) {
             const float* src = cv1_->output.data() + b * 2 * block_bytes;
-            std::copy(src, src + block_bytes, split_a.data() + b * block_bytes);
-            std::copy(src + block_bytes, src + 2 * block_bytes, split_b.data() + b * block_bytes);
+            std::copy(src, src + block_bytes, split_a + b * block_bytes);
+            std::copy(src + block_bytes, src + 2 * block_bytes, split_b + b * block_bytes);
         }
 
-        // Bottleneck块处理
-        std::vector<std::vector<float>> block_outputs;
-        block_outputs.push_back(std::move(split_a));
-        block_outputs.push_back(split_b);  // 不能move，concat循环需要访问
+        // Bottleneck块处理：使用双缓冲交替，避免 block_outputs 向量的频繁分配
+        // 初始输入是 split_b (raw_split_b_)
+        // 后续 block 输出交替写入 raw_split_a_ 和 raw_split_b_
+        float* current_input = split_b;  // 初始输入是 split_b
 
-        std::vector<float> current = block_outputs[1];
-        for (auto& block : blocks_) {
-            block.set_full_input(current);  // 供 backward 使用
-            std::vector<float> block_out;
-            block.forward(current, block_out, batch_size, num_threads);
-            block_outputs.push_back(std::move(block_out));
-            current = block_outputs.back();
-        }
-
-        // 拼接所有输出（连续内存块拷贝）
+        // Block 处理：直接写入 concat_out_saved_ 的对应位置
         int concat_channels = (n_blocks_ + 2) * hidden_channels;
         concat_out_saved_.resize(batch_size * concat_channels * spatial_size);
 
-        assert(static_cast<int>(block_outputs.size()) == static_cast<size_t>(n_blocks_ + 2) &&
-               "c2f forward_cpu: block_outputs.size() != n_blocks_ + 2");
-        for (size_t i = 0; i < block_outputs.size(); ++i) {
-            assert(static_cast<int>(block_outputs[i].size()) == batch_size * block_bytes &&
-                   "c2f forward_cpu: block_outputs[i].size() != batch_size * block_bytes");
-        }
-
+        // 写入 split_a 和 split_b 到 concat_out_saved_
         for (int b = 0; b < batch_size; ++b) {
             float* dst_base = concat_out_saved_.data() + b * concat_channels * spatial_size;
-            for (size_t i = 0; i < block_outputs.size(); ++i) {
-                const float* src = block_outputs[i].data() + b * block_bytes;
-                std::copy(src, src + block_bytes,
-                         dst_base + i * block_bytes);
-            }
+            std::copy(split_a + b * block_bytes, split_a + (b + 1) * block_bytes,
+                     dst_base);  // block 0
+            std::copy(split_b + b * block_bytes, split_b + (b + 1) * block_bytes,
+                     dst_base + block_bytes);  // block 1
         }
 
-        // concat 完成，立即释放 block_outputs 减少内存驻留
-        block_outputs.clear();
-        block_outputs.shrink_to_fit();
+        // 处理 N 个 bottleneck block
+        size_t block_floats = static_cast<size_t>(batch_size) * block_bytes;
+
+        // 预分配 block_out_buf_（成员变量，避免每次循环分配）
+        block_out_buf_.resize(block_floats);
+
+        // 双缓冲：交替使用 raw_split_a_ 和 raw_split_b_
+        void* buf_a = raw_split_a_;
+        void* buf_b = raw_split_b_;
+
+        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+            blocks_[bi].set_full_input(current_input);  // 供 backward 使用
+
+            // 使用预分配的 block_out_buf_ 作为输出（避免每次循环 new/delete）
+            blocks_[bi].forward(current_input, block_out_buf_, batch_size, num_threads);
+
+            // 写入 concat_out_saved_ 的对应位置（block 2 + bi）
+            for (int b = 0; b < batch_size; ++b) {
+                float* dst_base = concat_out_saved_.data() + b * concat_channels * spatial_size;
+                std::copy(block_out_buf_.data() + b * block_bytes,
+                         block_out_buf_.data() + (b + 1) * block_bytes,
+                         dst_base + (2 + bi) * block_bytes);
+            }
+
+            // 双缓冲交替：将 block_out_buf_ 复制到下一个缓冲区
+            void* next_buf = (bi % 2 == 0) ? buf_a : buf_b;
+            std::copy(block_out_buf_.begin(), block_out_buf_.end(),
+                     static_cast<float*>(next_buf));
+            current_input = static_cast<float*>(next_buf);
+        }
 
         // CV2: 合并（通道级并行）
-        // 使用 concat_out_saved_（成员变量）而非局部变量，避免 dangling pointer
         cv2_->forward(concat_out_saved_, batch_size, num_threads);
         cv2_->full_output = cv2_->output;  // 供 backward 使用
         // move concat 数据到 cv2_->full_input 供 backward 使用，释放 concat_out_saved_ 内存
@@ -775,18 +822,64 @@ private:
     std::unique_ptr<AI::network::layers::conv2d_layer> cv1_;
     std::vector<bottleneck_block> blocks_;
     std::unique_ptr<AI::network::layers::conv2d_layer> cv2_;
-    
+
     int in_channels_;
     int out_channels_;
     int n_blocks_;
     bool shortcut_;
     float expansion_;
-    
+
     int input_height_ = 0;
     int input_width_ = 0;
-    
+
     std::vector<float> input_;
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
+
+    // BufferPool 预分配缓冲区，消除频繁内存分配
+    runtime::memory::MemoryToken memory_token_;
+    runtime::memory::BufferPool buf_pool_split_a_;   // 用于 split_a 和 block 输出交替
+    runtime::memory::BufferPool buf_pool_split_b_;   // 用于 split_b 和 block 输入交替
+
+    // BufferPool 管理的缓冲区（裸指针，生命周期由 BufferPool 管理）
+    void* raw_split_a_ = nullptr;   // split_a / block 输出交替
+    void* raw_split_b_ = nullptr;   // split_b / block 输入交替
+    size_t buf_capacity_ = 0;  // 当前缓冲区容量（元素数）
+
+    // 预分配的 block 输出缓冲区（避免每次循环分配 std::vector）
+    // 注意：bottleneck_block::forward 需要 std::vector<float>& 参数，
+    // 所以这里使用 std::vector 作为桥接，但只在第一次 resize 时分配
+    std::vector<float> block_out_buf_;
+
+    // 初始化 BufferPool（在 set_input_shape 后调用）
+    void init_buffer_pools() {
+        if (input_height_ <= 0 || input_width_ <= 0) return;
+
+        int hidden_channels = static_cast<int>(out_channels_ * expansion_);
+        int spatial_size = input_height_ * input_width_;
+        size_t block_bytes = static_cast<size_t>(hidden_channels) * spatial_size;
+
+        // 如果容量足够，不重新分配
+        if (buf_capacity_ >= block_bytes) return;
+
+        // 释放旧缓冲区
+        release_old_buffers();
+        buf_capacity_ = block_bytes;
+
+        // 初始化 BufferPool（每个 pool 管理一个大缓冲区）
+        buf_pool_split_a_ = runtime::memory::BufferPool(memory_token_, block_bytes * sizeof(float), 1);
+        buf_pool_split_b_ = runtime::memory::BufferPool(memory_token_, block_bytes * sizeof(float), 1);
+
+        // 预分配
+        raw_split_a_ = buf_pool_split_a_.get_buffer();
+        raw_split_b_ = buf_pool_split_b_.get_buffer();
+    }
+
+    // 释放旧缓冲区
+    void release_old_buffers() {
+        if (raw_split_a_) { buf_pool_split_a_.release_buffer(raw_split_a_); raw_split_a_ = nullptr; }
+        if (raw_split_b_) { buf_pool_split_b_.release_buffer(raw_split_b_); raw_split_b_ = nullptr; }
+        buf_capacity_ = 0;
+    }
 };
 
 } // namespace layers
