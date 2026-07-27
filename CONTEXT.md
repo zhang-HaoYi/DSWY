@@ -6,10 +6,10 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.13.0 (2026-07-26) |
+| 最新版本 | 1.13.0 (2026-07-27) |
 | 活跃开发 | **Runtime 模块**：内存池 + 线程池统一架构；三层内存分配器（MemoryToken / MemoryAllocator / BufferPool + Arena + TypedPool）；向后兼容转发 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
-| 已知问题 | **YOLOv8 训练 Loss 已修复**：完整 CIoU + BCE + DFL 多任务损失已实现（DFL 从硬编码占位改为真实分布训练；TaskAlignedAssigner 替代简单 IoU 阈值；验证 Loss 对齐训练 Loss）；**ASAN OOM**：batch=16 时 backward 并行路径线程局部缓冲区 + forward 存储 + ASAN 膨胀导致 ~10GB 峰值，待移除 `input.assign()` 死内存 |
+| 已知问题 | **YOLOv8 训练 Loss 已修复**：完整 CIoU + BCE + DFL 多任务损失已实现；**反向传播 Bug 已修复**：bottleneck 残差梯度丢失 + C2F merge 布局错误；**ASAN OOM**：batch=16 时 backward 并行路径线程局部缓冲区 + forward 存储 + ASAN 膨胀导致 ~10GB 峰值，待移除 `input.assign()` 死内存 |
 
 ## 当前里程碑
 

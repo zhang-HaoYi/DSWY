@@ -3,7 +3,17 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.13.0
-**更新日期**: 2026-07-26
+**更新日期**: 2026-07-27
+
+---
+
+## [2026-07-27] - **YOLOv8 反向传播 Bug 修复**
+
+### 🐛 Bug 修复
+- **Bottleneck 残差梯度丢失 (P0)**：`bottleneck::backward()` 中 shortcut 梯度在 `cv1_->backward()` 调用前写入 `grad_input`，但 `conv_layer::backward()` 入口处 `din->assign()` 清零覆盖。修复为先保存残差梯度，`cv1_->backward()` 完成后叠加
+- **C2F backward merge 数据布局错误 (P0)**：`c2f_layer::backward()` 中 split_a/split_b 从连续布局合并为交错布局时，只拷贝了 split_b 到正确位置，split_a[b>0] 未移动。batch_size>1 时 `cv1_->backward()` 接收错误布局。修复为使用临时缓冲区正确交错
+- **route_gradient_to_prereqs 梯度丢弃 (P1)**：size 不匹配时静默跳过梯度累加，改为覆盖并输出警告日志
+- **conv_layer backward 并行增强**：权重梯度 GEMM 通道级并行 + 输入梯度按行切片并行
 
 ---
 
