@@ -215,7 +215,8 @@ cmake --preset x64-debug-manifest
 | `mylib_file` | 文件操作 | STATIC |
 | `mylib_argparse` | 命令行解析 | HEADER_ONLY |
 | `mylib_parser` | 文本解析统一模块 | STATIC |
-| `mylib_thread` | 线程池 | HEADER_ONLY |
+| `mylib_runtime` | 运行时基础设施（线程池 + 内存池） | STATIC |
+| `mylib_runtime_memory` | 内存池子模块 | STATIC |
 | `mylib_network` | 网络通信 | STATIC |
 | `mylib_communication` | IPC/Python/aria2/FFmpeg/Whisper/Docker | STATIC |
 | `mylib_adb` | ADB 设备管理 | STATIC |
@@ -264,10 +265,12 @@ cmake --preset x64-debug-manifest
 | [config](include/config/README.md) | JSON 配置管理：单例模式、嵌套键查询、线程安全读写锁 | STATIC | — |
 | [parser](include/parser/README.md) | 文本解析统一模块：HTML 解析/DOM 树/序列化、JS 桥接（QuickJS 条件编译）、命令行参数、JSON（预留）、通用文本流 | STATIC | [docs](docs/development/parser/) |
 | [file](include/file/README.md) | 跨平台文件/路径操作，多编码读取（GBK/UTF-8/UTF-16）、目录遍历、文件搜索 | STATIC | — |
-| [thread](include/thread/README.md) | 高性能线程池，支持动态扩展和任务令牌 | HEADER_ONLY | [docs](docs/thread/) |
+| [runtime](include/runtime/) | 运行时基础设施：线程池（动态扩展、任务令牌）+ 内存池（预算控制、BufferPool、Arena、TypedPool） | STATIC | [docs](docs/开发手册/runtime/) |
 | [module_loader](include/module_loader/README.md) | 动态模块加载、依赖拓扑排序、循环检测、生命周期管理 | STATIC | — |
 | [version](include/version.hpp) | 版本号定义 | HEADER_ONLY | — |
 | [mylib_modules](include/mylib_modules.h) | 模块列表枚举 | HEADER_ONLY | — |
+
+> **注意**：`thread` 模块已迁移到 `runtime` 模块。原 `#include "thread/pool.hpp"` 通过转发头文件保持向后兼容。
 
 ### 通信模块
 
@@ -508,7 +511,13 @@ My_lib/
 │   │   ├── utils/
 │   │   ├── webui/                  # WebUI 后端（HTTP/WebSocket/WebGL）
 │   │   └── window/                 # 窗口抽象
-│   ├── thread/                     # 高性能线程池
+│   ├── thread/                     # 高性能线程池（已迁移到 runtime，转发头文件）
+│   ├── runtime/                    # 运行时基础设施（线程池 + 内存池）
+│   │   ├── memory/                 # 内存池子模块
+│   │   ├── thread_pool.hpp         # 线程池（新位置）
+│   │   ├── task_token.hpp          # 任务令牌
+│   │   ├── runtime.hpp             # 统一入口
+│   │   └── runtime_config.hpp      # 配置结构
 │   ├── UI/
 │   │   ├── Terminal/               # 终端 UI
 │   │   └── Window/                 # 窗口 UI
@@ -834,18 +843,19 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | [05 — 节点子系统](docs/message/05_api_node_subsystem.md) | 节点子系统 |
 | [06 — 集成与最佳实践](docs/message/06_integration_and_best_practices.md) | 集成指南与最佳实践 |
 
-### Thread 模块 (`docs/thread/`)
+### Runtime 模块 (`docs/开发手册/runtime/`)
 
-线程池（高性能、动态扩展、任务令牌）开发者手册。
+运行时基础设施（线程池 + 内存池）开发者手册。
 
 | 文档 | 内容概要 |
 |------|----------|
-| [README](docs/thread/README.md) | 文档索引、Quick Start、目录结构 |
-| [01 — 架构与设计](docs/thread/01_architecture_and_design.md) | 线程池架构 |
-| [02 — 核心类型](docs/thread/02_api_core_types.md) | 核心 API 类型 |
-| [03 — 线程池 API](docs/thread/03_api_thread_pool.md) | 线程池 API 详解 |
-| [04 — 高级指南](docs/thread/04_advanced_guides.md) | 高级用法与扩展 |
-| [05 — 反模式](docs/thread/05_anti_patterns.md) | 常见错误用法 |
+| [README](docs/开发手册/runtime/README.md) | 文档索引、Quick Start、目录结构 |
+| [01 — 架构与设计](docs/开发手册/runtime/01_architecture_and_design.md) | 三层架构、模块划分、数据流向 |
+| [02 — 内存池 API](docs/开发手册/runtime/02_api_memory.md) | MemoryToken / MemoryAllocator / BufferPool / Arena / TypedPool |
+| [03 — 线程池 API](docs/开发手册/runtime/03_api_thread_pool.md) | thread_pool 单例完整接口 |
+| [04 — 集成指南](docs/开发手册/runtime/04_integration_guide.md) | 模块依赖、CMake 配置、向后兼容 |
+
+> **注意**：原 `docs/thread/` 文档仍可参考，但推荐使用 `docs/开发手册/runtime/`。
 
 ### Debug 模块 (`docs/debug/`)
 
