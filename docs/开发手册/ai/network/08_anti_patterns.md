@@ -161,6 +161,103 @@ for (auto& [batch_X, batch_Y] : loader) {
 
 ---
 
+### 8.2.4 backward 函数写 grad_buffers_[li] 后再路由导致梯度覆盖 (P0)
+
+**错误**:
+```cpp
+// backward 函数中：
+this->grad_buffers_[li] = std::move(grad_input);  // 写入 grad_input（in_channels 维度）
+this->route_gradient_to_prereqs(li, batch_size);   // 从 grad_buffers_[li] 读取路由
+// 但 grad_buffers_[li] 此时已是 grad_input，与消费者梯度 size 不匹配 → 覆盖
+```
+
+**正确**:
+```cpp
+// 直接传 grad_input 路由，不写 grad_buffers_[li]
+this->route_gradient_to_prereqs(li, batch_size, grad_input);
+```
+
+**根因**: `route_gradient_to_prereqs` 默认从 `grad_buffers_[li]` 读取梯度。但 backward 函数先将 `grad_input`（in_channels 维度）写入 `grad_buffers_[li]`，再调用路由。此时 `grad_buffers_[li]` 的 size 与消费者梯度（out_channels 维度）不匹配，导致前一个消费者的梯度被覆盖丢失。
+
+**修复**: 新增 `route_gradient_to_prereqs(li, batch_size, grad)` 重载，CONV/C2F/SPPF/UPSAMPLE backward 直接传 grad_input 路由。
+
+---
+
+### 8.2.5 线程池 submit_lightweight 并发 push_back (P0)
+
+**错误**:
+```cpp
+void submit_lightweight(std::function<void()> task) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tasks_.emplace(std::move(task));
+    }
+    cv_.notify_one();
+    // ...
+    lock.unlock();                    // 先释放锁
+    temp_workers_.push_back(...);     // ❌ 无锁保护，多线程并发 push_back
+}
+```
+
+**正确**:
+```cpp
+void submit_lightweight(std::function<void()> task) {
+    // ...
+    std::unique_lock<std::mutex> lock(mutex_);
+    // ...
+    temp_workers_.push_back(...);     // ✅ 在锁保护下执行
+    lock.unlock();                    // push_back 完成后才释放
+}
+```
+
+**根因**: `std::vector::push_back` 不是线程安全的。多个 `submit_lightweight` 调用并发 push_back 会破坏 vector 内部的 data/size/capacity 指针，导致 use-after-free。
+
+---
+
+### 8.2.6 C2F forward_batch_slice 冗余拷贝 (P1)
+
+**错误**:
+```cpp
+void forward_batch_slice(...) {
+    input_ = batch_input;                    // ❌ 完整 batch 拷贝，backward 不使用
+    cv1_->full_input = batch_input;          // ❌ 又一次完整 batch 拷贝
+    // ...
+    std::vector<float> current = block_outputs[1];  // ❌ 值拷贝 split_b
+    for (auto& block : blocks_) {
+        block.set_full_input(current);       // ❌ 再次值拷贝
+        block.forward(current, block_out, ...);
+        block.set_full_output(block_out);    // ❌ 冗余，forward 已内部设置
+        current = block_outputs.back();      // ❌ 每次迭代值拷贝
+    }
+    // ...
+    std::copy(cv2_->output, batch_output);   // ❌ slice_size==batch_size 时完全冗余
+}
+```
+
+**正确**:
+```cpp
+void forward_batch_slice(...) {
+    // 移除 input_ = batch_input（backward 不使用）
+    cv1_->full_input = batch_input;          // backward 需要，保留
+    // ...
+    for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+        std::vector<float>& current = block_outputs[bi + 1];  // ✅ 引用，零拷贝
+        block.forward(current, block_out, ...);  // forward 内部已设置 input_/full_output_
+        block_outputs.push_back(std::move(block_out));
+    }
+    // ...
+    if (slice_size == batch_size) {
+        batch_output = std::move(cv2_->output);  // ✅ move 代替 copy
+    } else {
+        std::copy(...);
+    }
+}
+```
+
+**影响**: 对 batch=16, 640×640 输入，冗余拷贝累计 ~1GB。消除后 forward 性能显著提升。
+
+---
+
 ## 8.3 P2 中级反模式
 
 ### 8.3.1 使用错误的损失函数

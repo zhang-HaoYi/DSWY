@@ -570,3 +570,63 @@ target_compile_definitions(mylib_AI PRIVATE MYLIB_NETWORK_DEBUG)
     #define NET_ASSERT_SHAPE(tensor, expected) ((void)0)
 #endif
 ```
+
+---
+
+## 7.13 DAG 调度最佳实践
+
+### 7.13.1 新增 DAG 节点
+
+为新层类型添加 DAG 支持的步骤：
+
+1. **forward 注册**：在 `register_dag_forward_xxx()` 中调用 `dag_scheduler_.set_node_fn(li, prepare_fn, subtask_fn, num_subtasks)`
+2. **backward 注册**：在 `backward_dag()` 的 switch-case 中注册 backward 节点
+3. **梯度路由**：backward 函数必须使用 `route_gradient_to_prereqs(li, batch_size, grad_input)` 三参数重载，直接传 grad_input 路由
+
+```cpp
+// forward 注册示例
+dag_scheduler_.set_node_fn(li,
+    [this, layer, li, &layer_outputs, batch_size](int) {
+        // prepare_fn: 收集输入
+        auto input = collect_layer_input(layer, li, layer_outputs);
+    },
+    [this, layer, li, &layer_outputs, batch_size](int slice_id, int total) {
+        // subtask_fn: 执行计算
+        int b0 = slice_id * batch_size / total;
+        int b1 = (slice_id + 1) * batch_size / total;
+        layer->forward_batch_slice(input, output, batch_size, b0, b1);
+    },
+    num_subtasks);
+
+// backward 注册示例
+dag_scheduler_.set_node_fn(li,
+    [this, layer, li, batch_size](int) {
+        std::vector<float> dout = collect_backward_gradient(li, batch_size);
+        std::vector<float> grad_input;
+        layer->backward(dout, grad_input, batch_size);
+        // ✅ 直接传 grad_input 路由，不写 grad_buffers_[li]
+        route_gradient_to_prereqs(li, batch_size, grad_input);
+    },
+    nullptr, 0);
+```
+
+### 7.13.2 梯度缓冲区管理
+
+- `grad_buffers_[li]` 仅用于 `collect_backward_gradient()` 读取消费者梯度
+- backward 函数**不要**写 `grad_buffers_[li]`，否则后续消费者的梯度会被覆盖
+- 使用 `route_gradient_to_prereqs(li, batch_size, grad)` 三参数重载直接路由
+
+### 7.13.3 负载感知切片
+
+```cpp
+// 根据当前 intra-op 堆积动态调整切片数
+auto& sched = AI::network::core::ai_scheduler::get_instance();
+int slices = sched.bitmap().decide_subtask_count(out_channels);
+// out_channels < num_threads * 4 时自动退回串行
+```
+
+### 7.13.4 避免线程池调度开销
+
+- `scheduler.submit_intra()` 有微秒级开销（lambda 堆分配 + mutex + condition_variable）
+- 小 workload（out_channels < 64, spatial < 32×32）不要使用通道级并行
+- DAG 算子间并行已足够，不要在 `forward_cpu` 内部再加 `submit_intra`

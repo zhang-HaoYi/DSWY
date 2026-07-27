@@ -80,6 +80,25 @@ training_history hist = net.fit(X, Y, cfg);
 
 **训练中间可以调用 `save()`**（建议 checkpoint 模式）。
 
+### 2.2.3.1 YOLOv8 DAG 训练流程
+
+YOLOv8 训练使用 DAG 调度器实现三阶段全并行：
+
+```
+for each batch:
+    1. forward_batch()     ← DAG 并行：算子间并行 + 算子内通道级并行
+    2. backward_dag()      ← DAG 并行：反向依赖图调度
+    3. weight_update_dag() ← DAG 并行：所有层独立并行更新
+```
+
+每个阶段的内部流程：
+1. `dag_scheduler_.reset()` → `dag_scheduler_.init(nodes, deps)` → 注册节点 → `execute()` → `wait()`
+2. forward：prepare_fn 收集输入 → subtask_fn 按 batch 分片并行
+3. backward：收集消费者梯度 → 计算 grad_input → 路由到前置层
+4. weight_update：按输出通道切片并行更新权重
+
+关键约束：backward 的梯度路由必须使用三参数重载 `route_gradient_to_prereqs(li, batch_size, grad_input)`，避免 grad_buffers_ 覆盖。
+
 ### 2.2.4 推理 (Inference)
 
 ```cpp

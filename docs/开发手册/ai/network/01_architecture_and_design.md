@@ -216,7 +216,59 @@ GPU 加速在 dense/conv 层内部透明集成：运行时检测 GPU 可用性�
 
 ---
 
-## 1.6 构建系统
+## 1.6 DAG 调度系统
+
+YOLOv8 训练的 forward/backward/weight_update 三阶段全部基于 DAG 调度器并行执行。
+
+### 核心组件
+
+| 组件 | 职责 |
+|------|------|
+| `ai_scheduler` (singleton) | 纯策略层，包装 `thread::pool`；提供 `submit_inter()`/`submit_intra()` |
+| `dag_scheduler` | 非阻塞 Continuation 模式 DAG 执行引擎；init → set_node_fn → execute → wait |
+| `bitmap_manager` | 负载监控；`on_task_submitted/completed` 原子计数；`decide_subtask_count()` 自适应切片 |
+
+### 执行流程
+
+```
+dag_scheduler::execute()
+    │
+    ├─ 收集根节点（prereq_count == 0）→ 优先级队列（按 FLOPs 权重排序）
+    │
+    ├─ submit_node(state, root_idx)
+    │    ├─ pool.submit(inter-op lambda)     ← inter-op：同步执行 prepare_fn
+    │    │    ├─ prepare_fn()                ← im2col 等预处理
+    │    │    └─ for s in 0..num_subtasks:   ← 分发 subtask 到线程池
+    │    │         bitmap.on_task_submitted(INTRA_OP)
+    │    │         pool.submit_lightweight(subtask_lambda)
+    │    │              └─ subtask_fn(s, total)
+    │    │                   └─ counter->fetch_sub(1)
+    │    │                        └─ if last: on_node_complete()
+    │    │                             ├─ 更新 dependents 的 prereq_count
+    │    │                             ├─ 就绪节点推入优先级队列
+    │    │                             └─ completed_count++ → notify wait()
+    │
+    └─ dag_scheduler::wait()  ← 阻塞直到 completed_count == total_nodes
+```
+
+### 关键设计约束
+
+1. **CAS 原子提交**：每个节点通过 `pending_subtasks.compare_exchange_strong(0, -1)` 确保只提交一次
+2. **非阻塞 Continuation**：inter-op 提交 subtask 后立即返回，最后一个 subtask 自动触发 `on_node_complete`
+3. **负载感知切片**：`bitmap_manager::decide_subtask_count(out_channels)` 根据 `pending_intra_tasks_` 动态调整切片数，防止队列过深
+4. **梯度路由**：backward 函数通过 `route_gradient_to_prereqs(li, batch_size, grad)` 直接传 grad_input 路由，不写 `grad_buffers_[li]`，避免 size 不匹配时覆盖
+
+### YOLOv8 三阶段 DAG
+
+| 阶段 | 依赖关系 | 节点数 |
+|------|----------|--------|
+| `forward_batch()` | 正向依赖图（from 索引） | ~23 层 |
+| `backward_dag()` | 反向依赖图（dependents 反转） | ~23 层 |
+| `weight_update_dag()` | 无依赖（所有层独立） | ~23 层 |
+
+---
+
+## 1.7 构建系统
 
 ```cmake
 # src/AI/CMakeLists.txt
