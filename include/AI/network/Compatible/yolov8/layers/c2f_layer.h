@@ -317,52 +317,39 @@ public:
             std::copy(src + block_bytes, src + 2 * block_bytes, split_b + b * block_bytes);
         }
 
-        // Bottleneck块处理：直接写入 concat_out_saved_
+        // Bottleneck块处理：保留原始 block_outputs 逻辑（无额外拷贝）
+        std::vector<std::vector<float>> block_outputs;
+        {
+            std::vector<float> sv_a(split_a, split_a + slice_size * block_bytes);
+            std::vector<float> sv_b(split_b, split_b + slice_size * block_bytes);
+            block_outputs.push_back(std::move(sv_a));
+            block_outputs.push_back(std::move(sv_b));
+        }
+
+        std::vector<float> current = block_outputs[1];
+        for (auto& block : blocks_) {
+            block.set_full_input(current);  // 供 backward 使用
+            std::vector<float> block_out;
+            block.forward(current, block_out, slice_size, num_threads);
+            block_outputs.push_back(std::move(block_out));
+            current = block_outputs.back();
+        }
+
+        // 拼接所有输出
         int concat_channels = (n_blocks_ + 2) * hidden_channels;
         concat_out_saved_.resize(slice_size * concat_channels * spatial_size);
 
-        // 写入 split_a 和 split_b 到 concat_out_saved_
         for (int b = 0; b < slice_size; ++b) {
             float* dst_base = concat_out_saved_.data() + b * concat_channels * spatial_size;
-            std::copy(split_a + b * block_bytes, split_a + (b + 1) * block_bytes,
-                     dst_base);  // block 0
-            std::copy(split_b + b * block_bytes, split_b + (b + 1) * block_bytes,
-                     dst_base + block_bytes);  // block 1
-        }
-
-        // 处理 N 个 bottleneck block
-        float* current_input = split_b;
-        size_t block_floats = static_cast<size_t>(slice_size) * block_bytes;
-
-        // 预分配 block_out_buf_（成员变量，避免每次循环分配）
-        block_out_buf_.resize(block_floats);
-
-        // 双缓冲：交替使用 raw_split_a_ 和 raw_split_b_
-        void* buf_a = raw_split_a_;
-        void* buf_b = raw_split_b_;
-
-        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-            // 将 current_input 包装为 vector 视图（不拥有内存，仅桥接接口）
-            std::vector<float> current_input_vec(current_input, current_input + block_floats);
-            blocks_[bi].set_full_input(current_input_vec);  // 供 backward 使用
-
-            // 使用预分配的 block_out_buf_ 作为输出（避免每次循环 new/delete）
-            blocks_[bi].forward(current_input_vec, block_out_buf_, slice_size, num_threads);
-
-            // 写入 concat_out_saved_ 的对应位置（block 2 + bi）
-            for (int b = 0; b < slice_size; ++b) {
-                float* dst_base = concat_out_saved_.data() + b * concat_channels * spatial_size;
-                std::copy(block_out_buf_.data() + b * block_bytes,
-                         block_out_buf_.data() + (b + 1) * block_bytes,
-                         dst_base + (2 + bi) * block_bytes);
+            for (size_t i = 0; i < block_outputs.size(); ++i) {
+                const float* src = block_outputs[i].data() + b * block_bytes;
+                std::copy(src, src + block_bytes, dst_base + i * block_bytes);
             }
-
-            // 双缓冲交替：将 block_out_buf_ 复制到下一个缓冲区
-            void* next_buf = (bi % 2 == 0) ? buf_a : buf_b;
-            std::copy(block_out_buf_.begin(), block_out_buf_.end(),
-                     static_cast<float*>(next_buf));
-            current_input = static_cast<float*>(next_buf);
         }
+
+        // 释放 block_outputs 减少内存驻留
+        block_outputs.clear();
+        block_outputs.shrink_to_fit();
 
         // CV2: 合并（子batch）
         cv2_->forward(concat_out_saved_, slice_size, num_threads);
@@ -426,56 +413,41 @@ public:
             std::copy(src + block_bytes, src + 2 * block_bytes, split_b + b * block_bytes);
         }
 
-        // Bottleneck块处理：使用双缓冲交替，避免 block_outputs 向量的频繁分配
-        // 初始输入是 split_b (raw_split_b_)
-        // 后续 block 输出交替写入 raw_split_a_ 和 raw_split_b_
-        float* current_input = split_b;  // 初始输入是 split_b
+        // Bottleneck块处理：保留原始 block_outputs 逻辑（无额外拷贝）
+        std::vector<std::vector<float>> block_outputs;
+        // 使用 split_a/split_b 的 vector 视图初始化 block_outputs
+        // 注意：这里需要创建临时 vector，但 split_a/split_b 已由 BufferPool 管理
+        {
+            std::vector<float> sv_a(split_a, split_a + batch_size * block_bytes);
+            std::vector<float> sv_b(split_b, split_b + batch_size * block_bytes);
+            block_outputs.push_back(std::move(sv_a));
+            block_outputs.push_back(std::move(sv_b));
+        }
 
-        // Block 处理：直接写入 concat_out_saved_ 的对应位置
+        std::vector<float> current = block_outputs[1];
+        for (auto& block : blocks_) {
+            block.set_full_input(current);  // 供 backward 使用
+            std::vector<float> block_out;
+            block.forward(current, block_out, batch_size, num_threads);
+            block_outputs.push_back(std::move(block_out));
+            current = block_outputs.back();
+        }
+
+        // 拼接所有输出
         int concat_channels = (n_blocks_ + 2) * hidden_channels;
         concat_out_saved_.resize(batch_size * concat_channels * spatial_size);
 
-        // 写入 split_a 和 split_b 到 concat_out_saved_
         for (int b = 0; b < batch_size; ++b) {
             float* dst_base = concat_out_saved_.data() + b * concat_channels * spatial_size;
-            std::copy(split_a + b * block_bytes, split_a + (b + 1) * block_bytes,
-                     dst_base);  // block 0
-            std::copy(split_b + b * block_bytes, split_b + (b + 1) * block_bytes,
-                     dst_base + block_bytes);  // block 1
-        }
-
-        // 处理 N 个 bottleneck block
-        size_t block_floats = static_cast<size_t>(batch_size) * block_bytes;
-
-        // 预分配 block_out_buf_（成员变量，避免每次循环分配）
-        block_out_buf_.resize(block_floats);
-
-        // 双缓冲：交替使用 raw_split_a_ 和 raw_split_b_
-        void* buf_a = raw_split_a_;
-        void* buf_b = raw_split_b_;
-
-        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-            // 将 current_input 包装为 vector 视图（不拥有内存，仅桥接接口）
-            std::vector<float> current_input_vec(current_input, current_input + block_floats);
-            blocks_[bi].set_full_input(current_input_vec);  // 供 backward 使用
-
-            // 使用预分配的 block_out_buf_ 作为输出（避免每次循环 new/delete）
-            blocks_[bi].forward(current_input_vec, block_out_buf_, batch_size, num_threads);
-
-            // 写入 concat_out_saved_ 的对应位置（block 2 + bi）
-            for (int b = 0; b < batch_size; ++b) {
-                float* dst_base = concat_out_saved_.data() + b * concat_channels * spatial_size;
-                std::copy(block_out_buf_.data() + b * block_bytes,
-                         block_out_buf_.data() + (b + 1) * block_bytes,
-                         dst_base + (2 + bi) * block_bytes);
+            for (size_t i = 0; i < block_outputs.size(); ++i) {
+                const float* src = block_outputs[i].data() + b * block_bytes;
+                std::copy(src, src + block_bytes, dst_base + i * block_bytes);
             }
-
-            // 双缓冲交替：将 block_out_buf_ 复制到下一个缓冲区
-            void* next_buf = (bi % 2 == 0) ? buf_a : buf_b;
-            std::copy(block_out_buf_.begin(), block_out_buf_.end(),
-                     static_cast<float*>(next_buf));
-            current_input = static_cast<float*>(next_buf);
         }
+
+        // 释放 block_outputs 减少内存驻留
+        block_outputs.clear();
+        block_outputs.shrink_to_fit();
 
         // CV2: 合并（通道级并行）
         cv2_->forward(concat_out_saved_, batch_size, num_threads);
@@ -845,9 +817,6 @@ private:
     void* raw_split_a_ = nullptr;
     void* raw_split_b_ = nullptr;
     size_t buf_capacity_ = 0;
-
-    // 预分配的 block 输出缓冲区（避免每次循环分配 std::vector）
-    std::vector<float> block_out_buf_;
 
     // 初始化 BufferPool（在 set_input_shape 后调用）
     void init_buffer_pools() {
