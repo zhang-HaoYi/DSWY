@@ -2,12 +2,24 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.13.0
-**更新日期**: 2026-07-27
+**版本**: 1.13.1
+**更新日期**: 2026-07-28
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-07-28] - DAG 动态切片优化 + 线程池初始化规范
+- 🚀 **性能优化**：DAG 调度器动态切片（batch 感知 + 实时负载微调）
+  - `bitmap_manager::decide_subtask_count` 新增 `batch_size` 和 `spatial_size` 参数
+  - 静态约束：小批次/大批次尾部自动减少切片数，避免调度开销 > 计算收益
+  - 动态微调：`dag_scheduler::submit_node` 中每 8 次提交检查一次 `pending_intra_tasks`
+  - 去中心化：每个节点独立决策，`submit_count` + `effective_subtasks` 原子字段
+- 🔧 **架构修复**：AI 模块不再自动初始化线程池
+  - `ai_scheduler::init()` 和 `dag_scheduler::execute()` 改为检查线程池状态，未初始化时报错返回
+  - 线程池由应用层统一管理，避免双重初始化问题
+  - 更新所有测试夹具：先初始化线程池，再初始化 AI 调度器
+- ✅ **测试**：新增 `test_dag_adaptive_slicing` 6 项测试（bitmap 约束、采样机制、动态微调）
 
 ### [2026-07-27] - YOLOv8 训练 Pipeline 修复与优化
 - 🐛 **P0 修复**：route_gradient_to_prereqs 梯度覆盖

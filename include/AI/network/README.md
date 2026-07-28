@@ -102,7 +102,9 @@ AI调度器作为 `thread::pool` 的纯策略层封装，管理 Inter-op/Intra-o
 // 获取调度器单例
 auto& scheduler = AI::network::core::ai_scheduler::get_instance();
 
-// 初始化（自动注册到物理线程池）
+// 初始化（必须先初始化物理线程池）
+auto& pool = thread::get_pool();
+pool.init();  // 使用默认参数：hardware_concurrency() 核心线程
 scheduler.init();
 
 // 提交 Inter-op 任务（网络层级别的调度节点）
@@ -128,6 +130,54 @@ scheduler.wait_all();
 - **负载感知**：bitmap_manager 根据 pending_intra 堆积程度动态调整切片数
 - **非阻塞**：dag_scheduler 使用 CAS 门控 + 局部计数器，提交后立即返回
 - **无角色隔离**：所有任务平等提交到物理线程池，工作线程自然分流
+
+### DAG 调度器 (core/dag_scheduler.h)
+
+DAG 调度器实现非阻塞 Continuation 模式，支持算子间并行（Inter-op）：
+
+```cpp
+#include "AI/network/core/dag_scheduler.h"
+
+dag_scheduler sched;
+sched.init(num_nodes, dependencies);
+
+// 设置节点执行函数
+sched.set_node_fn(node_index,
+    prepare_fn,   // 准备函数（im2col 等同步操作）
+    subtask_fn,   // 子任务函数（GEMM 切片等）
+    num_subtasks  // 子任务数量
+);
+
+// 关联位图管理器（用于动态微调）
+sched.set_bitmap(&bitmap_manager_instance);
+
+// 执行 DAG
+sched.execute();
+sched.wait();
+```
+
+**动态切片优化：**
+- **静态约束**：`bitmap_manager::decide_subtask_count(out_channels, batch_size, spatial_size)` 根据批次大小和空间尺寸动态调整切片数
+- **实时微调**：`submit_node` 中每 8 次提交检查一次 `pending_intra_tasks`，堆积时自动减少切片数
+- **去中心化**：每个节点独立决策，`submit_count` + `effective_subtasks` 原子字段
+
+### 线程池初始化规范
+
+**重要**：AI 模块不自动初始化线程池，必须由应用层在最开始初始化：
+
+```cpp
+#include "thread/pool.hpp"
+
+// 在 main() 或测试夹具的 set_up() 中
+auto& pool = thread::get_pool();
+if (!pool.is_initialized()) {
+    pool.init();  // 使用默认参数：hardware_concurrency() 核心线程
+}
+
+// 然后才能初始化 AI 调度器
+auto& sched = AI::network::core::ai_scheduler::get_instance();
+sched.init();
+```
 
 ### 激活函数 (core/activate.h)
 
