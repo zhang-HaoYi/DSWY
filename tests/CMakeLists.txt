@@ -617,6 +617,14 @@ mylib_add_executable(
     DEPENDS ai_network runtime debug_test
 )
 
+# DAG 动态切片优化测试（batch 感知 + 实时负载微调）
+mylib_add_executable(
+    NAME test_dag_adaptive_slicing
+    SOURCES test_dag_adaptive_slicing.cpp
+    DEPENDS ai_network runtime debug_test
+)
+add_test(NAME test_dag_adaptive_slicing COMMAND test_dag_adaptive_slicing)
+
 # forward_batch_slice 单元测试
 mylib_add_executable(
     NAME test_batch_slice
