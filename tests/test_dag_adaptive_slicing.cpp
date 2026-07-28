@@ -26,10 +26,16 @@ using namespace AI::network::core;
 class dag_adaptive_fixture : public debug::test::test_fixture {
 protected:
     void set_up() override {
+        // 先初始化物理线程池
+        auto& pool = thread::get_pool();
+        if (!pool.is_initialized()) {
+            pool.init(8, true, 16);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        // 再初始化 AI 调度器
         auto& sched = ai_scheduler::get_instance();
         if (!sched.is_initialized()) {
-            sched.init(8);  // 8 核心线程
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            sched.init(8);
         }
     }
 };

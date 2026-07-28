@@ -94,11 +94,11 @@ void dag_scheduler::execute() {
     // 复位完成计数
     state_->completed_count.store(0, std::memory_order_relaxed);
 
-    // 确保物理线程池已初始化
+    // 检查物理线程池是否已初始化（不自动初始化，由应用层管理）
     auto& pool = thread::get_pool();
     if (!pool.is_initialized()) {
-        print(MES::_log, "<dag_scheduler> [DIAG] execute 初始化线程池");
-        pool.init();
+        print(MES::_err, "<dag_scheduler> 错误：物理线程池未初始化，请先调用 thread::get_pool().init()");
+        return;
     }
 
     // 收集所有根节点到优先级队列（加锁初始化，但 execute 单线程时只是防御性）
@@ -195,13 +195,52 @@ void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
 
     print(MES::_log, "<dag_scheduler> [DIAG] submit_node CAS成功 node={}", node_index);
 
-    if (node->num_subtasks > 0) {
+    // ===== 动态微调逻辑：去中心化 + 采样 =====
+    int effective_subtasks = node->num_subtasks;
+    if (state->bitmap_ && node->num_subtasks > 1) {
+        // 静态采样：使用节点自己的原子计数器（去中心化）
+        int count = node->submit_count.fetch_add(1, std::memory_order_relaxed);
+
+        // 每 8 次提交检查一次（count & 7 == 0）
+        if ((count & 7) == 0) {
+            size_t pending = state->bitmap_->pending_intra_tasks();
+            size_t core = state->bitmap_->core_threads();
+
+            int new_effective;
+            if (pending > core * 3) {
+                // 堆积严重：减少到一半
+                new_effective = std::max(1, node->num_subtasks / 2);
+            } else if (pending > core * 2) {
+                // 中度堆积：减少 25%
+                new_effective = std::max(1, node->num_subtasks * 3 / 4);
+            } else {
+                // 负载正常：恢复全量
+                new_effective = node->num_subtasks;
+            }
+
+            // 原子写，其他线程读到的要么是旧值要么是新值
+            node->effective_subtasks.store(new_effective, std::memory_order_release);
+        }
+
+        // 读取当前生效值（可能被更新）
+        int cached = node->effective_subtasks.load(std::memory_order_acquire);
+        if (cached > 0) {
+            effective_subtasks = cached;
+        }
+    } else {
+        // 无位图或单子任务：直接使用原始值
+        node->effective_subtasks.store(node->num_subtasks, std::memory_order_release);
+    }
+    // ===== 动态微调逻辑结束 =====
+
+    if (effective_subtasks > 0) {
         auto& pool = thread::get_pool();
         // inter-op：prepare_fn + 分发 subtask
-        pool.submit([state, node_index]() {
+        // 注意：lambda 捕获 effective_subtasks（值拷贝），确保一致性
+        pool.submit([state, node_index, effective_subtasks]() {
             auto& n = state->nodes[static_cast<size_t>(node_index)];
 
-            print(MES::_log, "<dag_scheduler> [DIAG] inter-op lambda 开始 node={}", node_index);
+            print(MES::_log, "<dag_scheduler> [DIAG] inter-op lambda 开始 node={} effective_subtasks={}", node_index, effective_subtasks);
 
             // prepare（im2col 等同步操作）
             if (n->prepare_fn) {
@@ -211,7 +250,7 @@ void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
             }
 
             // 分发 subtask 到线程池（本线程立即返回）
-            int total = n->num_subtasks;
+            int total = effective_subtasks;
             print(MES::_log, "<dag_scheduler> [DIAG] inter-op 开始分发 subtask node={} total={}", node_index, total);
             // 局部原子计数器，初始化在 subtask 提交之前，无竞态
             auto counter = std::make_shared<std::atomic<int>>(total);

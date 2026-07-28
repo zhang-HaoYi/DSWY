@@ -23,11 +23,11 @@ ai_scheduler::~ai_scheduler() {
 void ai_scheduler::init(size_t core_threads) {
     if (initialized_) return;
 
-    // 从物理线程池获取核心线程数
+    // 检查物理线程池是否已初始化（不自动初始化，由应用层管理）
     auto& pool = thread::get_pool();
     if (!pool.is_initialized()) {
-        pool.init();
-        print(MES::_inf, "<AI_SCHEDULER> 物理线程池未初始化，已自动初始化");
+        print(MES::_err, "<AI_SCHEDULER> 错误：物理线程池未初始化，请先调用 thread::get_pool().init()");
+        return;
     }
 
     if (core_threads == 0) {

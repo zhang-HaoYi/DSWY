@@ -11,6 +11,7 @@
 #include "AI/network/core/scheduler.h"
 #include "AI/network/core/stealing_deque.h"
 #include "AI/network/core/bitmap_manager.h"
+#include "thread/pool.hpp"
 #include <iostream>
 #include <vector>
 #include <atomic>
@@ -19,6 +20,15 @@
 #include <cassert>
 
 using namespace AI::network::core;
+
+// 辅助函数：确保线程池已初始化
+void ensure_thread_pool_init() {
+    auto& pool = thread::get_pool();
+    if (!pool.is_initialized()) {
+        pool.init(4, true, 8);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+}
 
 // ========== stealing_deque 测试 ==========
 
@@ -121,6 +131,7 @@ void test_bitmap_dynamic() {
 void test_scheduler_basic() {
     std::cout << "=== ai_scheduler 基本操作测试 ===" << std::endl;
 
+    ensure_thread_pool_init();
     auto& scheduler = ai_scheduler::get_instance();
     scheduler.init(4);
 
@@ -141,6 +152,7 @@ void test_scheduler_basic() {
 void test_scheduler_concurrent() {
     std::cout << "=== ai_scheduler 并发测试 ===" << std::endl;
 
+    ensure_thread_pool_init();
     auto& scheduler = ai_scheduler::get_instance();
     scheduler.init(4);
 
@@ -168,6 +180,7 @@ void test_scheduler_concurrent() {
 void test_scheduler_inter_intra() {
     std::cout << "=== ai_scheduler Inter-op/Intra-op分离测试 ===" << std::endl;
 
+    ensure_thread_pool_init();
     auto& scheduler = ai_scheduler::get_instance();
     scheduler.init(4);
 

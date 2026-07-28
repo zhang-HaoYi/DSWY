@@ -33,6 +33,13 @@ protected:
         batch_size = 1;
         learning_rate = 0.001f;
 
+        // 先初始化物理线程池
+        auto& pool = thread::get_pool();
+        if (!pool.is_initialized()) {
+            pool.init(4, true, 8);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        // 再初始化 AI 调度器
         auto& sched = AI::network::core::ai_scheduler::get_instance();
         if (!sched.is_initialized()) {
             sched.init();
