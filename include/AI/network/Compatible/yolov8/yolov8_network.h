@@ -735,7 +735,7 @@ inline void yolov8_network::register_dag_forward_conv(int li,
 
     // 使用位图管理器的负载感知切片决策（通道级切片）
     auto& sched = AI::network::core::ai_scheduler::get_instance();
-    int num_subtasks = sched.bitmap().decide_subtask_count(conv->out_channels);
+    int num_subtasks = sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, spatial);
 
     // 原子计数器：最后一个完成的子任务将结果同步回 layer_outputs + 保存成员变量
     auto subtask_done = std::make_shared<std::atomic<int>>(0);
