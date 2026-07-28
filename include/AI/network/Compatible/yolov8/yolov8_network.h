@@ -954,7 +954,8 @@ inline void yolov8_network::register_dag_forward_upsample(int li,
     // 使用位图管理器的负载感知切片决策（batch级切片）
     // 注意：切片数不能超过 batch_size，否则整数除法会导致 b0==b1 的零长度切片
     auto& sched = AI::network::core::ai_scheduler::get_instance();
-    int num_subtasks = std::min(sched.bitmap().decide_subtask_count(upsample->get_output_channels()), batch_size);
+    int upsample_spatial = upsample->get_output_height() * upsample->get_output_width();
+    int num_subtasks = std::min(sched.bitmap().decide_subtask_count(upsample->get_output_channels(), batch_size, upsample_spatial), batch_size);
 
     // 原子计数器：最后一个完成的子任务将结果同步到成员变量
     auto subtask_done = std::make_shared<std::atomic<int>>(0);
@@ -1087,7 +1088,10 @@ inline void yolov8_network::register_dag_forward_detect(int li,
     if (training_) {
         // 训练模式：使用 prepare_fn + subtask_fn（batch级切片）
         auto& sched = AI::network::core::ai_scheduler::get_instance();
-        int num_subtasks = sched.bitmap().decide_subtask_count(batch_size);
+        // Detect 层输出通道数：nc * 4 + nc（box + cls），空间尺寸取第一个输入特征图
+        int detect_out_channels = detect->get_num_classes() * 4 + detect->get_num_classes();
+        int detect_spatial = detect->get_output_height() * detect->get_output_width();
+        int num_subtasks = sched.bitmap().decide_subtask_count(detect_out_channels, batch_size, detect_spatial);
         auto subtask_done = std::make_shared<std::atomic<int>>(0);
 
         dag_scheduler_.set_node_fn(li,
@@ -1741,7 +1745,9 @@ inline void yolov8_network::backward_dag(
 
                         std::vector<float> din;
                         auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
-                        int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels);
+                        // backward 时的切片决策：使用 conv 的输入空间尺寸
+                        int bwd_spatial = conv->input_height * conv->input_width;
+                        int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
                         print(MES::_log, "[backward_dag] CONV[{}] 准备调用backward", li);
                         conv->backward(dout, &din, batch_size, bwd_threads);
                         print(MES::_log, "[backward_dag] CONV[{}] backward完成, din.size()={}", li, din.size());
@@ -2111,9 +2117,7 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
         switch (lyr.type) {
             case layer_type::CONV: {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                auto& sched = AI::network::core::ai_scheduler::get_instance();
-                int wu_slices = sched.bitmap().decide_subtask_count(conv->out_channels);
-                // momentum 无需切片并行（直接遍历即可），但保持接口兼容
+                // momentum 无需切片并行（直接遍历即可），单子任务
                 auto* vw = &velocity_w_[wi];
                 auto* vb = &velocity_b_[wi];
                 float wd = this->weight_decay_;

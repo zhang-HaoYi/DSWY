@@ -22,6 +22,7 @@
 #include "AI/network/api/network.h"
 #include "AI/network/api/full_trainer.h"
 #include "message/print.hpp"
+#include "thread/pool.hpp"
 
 #include <iostream>
 #include <fstream>
@@ -40,6 +41,13 @@ static const int DEFAULT_BATCH_SIZE = 16;
 class yolov8_fixture : public debug::test::test_fixture {
 protected:
     void set_up() override {
+        // 先初始化物理线程池（让线程池自动感知 CPU 核数）
+        auto& pool = thread::get_pool();
+        if (!pool.is_initialized()) {
+            pool.init();  // 使用默认参数：hardware_concurrency() 核心线程，allow_expand=true
+            print(MES::_inf, "<test_yolov8> 物理线程池已初始化，核心线程数: {}", pool.core_threads());
+        }
+
         // 默认配置
         ndjson_path = DEFAULT_NDJSON;
         yaml_path = DEFAULT_YAML;
