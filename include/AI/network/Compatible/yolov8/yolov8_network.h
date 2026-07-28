@@ -223,6 +223,12 @@ private:
     // 梯度路由互斥锁（shared_ptr 使类可拷贝）
     std::shared_ptr<std::mutex> grad_route_mtx_ = std::make_shared<std::mutex>();
 
+    // SGD momentum 缓冲区（每层的权重/偏置 velocity）
+    std::vector<std::vector<float>> velocity_w_;  // velocity_w_[i] = 第 i 层 conv 的权重 velocity
+    std::vector<std::vector<float>> velocity_b_;  // velocity_b_[i] = 第 i 层 conv 的偏置 velocity
+    float momentum_ = 0.937f;     // 对齐 ultralytics 默认值
+    float weight_decay_ = 0.0005f; // 对齐 ultralytics 默认值
+
     // backward_dag 待处理计数：backward_pending_[i] = 第 i 层还有多少消费者未发送梯度
     // 当 backward_pending_[i] == 0 时，第 i 层可以执行反向传播
     std::vector<int> backward_pending_;
@@ -574,6 +580,7 @@ inline void yolov8_network::compute_layer_shapes() {
             case layer_type::C2F: {
                 auto c2f_ptr = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
                 c2f_ptr->set_input_shape(current_h, current_w);
+                c2f_ptr->init_weights();
                 // C2f 不改变空间尺寸，通道数在 build 时已设置
                 current_c = layer.channels;
                 break;
@@ -581,6 +588,7 @@ inline void yolov8_network::compute_layer_shapes() {
             case layer_type::SPPF: {
                 auto sppf_ptr = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
                 sppf_ptr->set_input_shape(current_h, current_w);
+                sppf_ptr->init_weights();
                 // SPPF 不改变空间尺寸，通道数在 build 时已设置
                 current_c = layer.channels;
                 break;
@@ -2070,50 +2078,85 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
     { auto& sched = AI::network::core::ai_scheduler::get_instance();
       dag_scheduler_.set_bitmap(&sched.bitmap()); }
 
-    // 3. 注册各层为 DAG 权重更新节点
+    // 3. 初始化 momentum velocity 缓冲区（懒初始化）
+    if (velocity_w_.size() != layers_.size()) {
+        velocity_w_.resize(layers_.size());
+        velocity_b_.resize(layers_.size());
+        for (int wi = 0; wi < static_cast<int>(layers_.size()); ++wi) {
+            auto& lyr = layers_[static_cast<size_t>(wi)];
+            if (lyr.type == layer_type::CONV) {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                velocity_w_[wi].resize(conv->weights.size(), 0.0f);
+                velocity_b_[wi].resize(conv->bias.size(), 0.0f);
+            } else if (lyr.type == layer_type::C2F) {
+                auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                size_t total = c2f->get_total_param_count();
+                velocity_w_[wi].resize(total, 0.0f);
+                velocity_b_[wi].resize(total, 0.0f);
+            } else if (lyr.type == layer_type::SPPF) {
+                auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                size_t total = sppf->get_total_param_count();
+                velocity_w_[wi].resize(total, 0.0f);
+                velocity_b_[wi].resize(total, 0.0f);
+            }
+        }
+    }
+
+    // 4. 注册各层为 DAG 权重更新节点（带 momentum）
     print(MES::_log, "[weight_update_dag] [DIAG] 开始注册 {} 层", layers_.size());
+    float mom = momentum_;
     for (int wi = 0; wi < static_cast<int>(layers_.size()); ++wi) {
         auto& lyr = layers_[static_cast<size_t>(wi)];
 
         switch (lyr.type) {
             case layer_type::CONV: {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                // 使用位图管理器决定每层的并行切片数
                 auto& sched = AI::network::core::ai_scheduler::get_instance();
                 int wu_slices = sched.bitmap().decide_subtask_count(conv->out_channels);
-                print(MES::_log, "[weight_update_dag] [DIAG] CONV[{}] out_channels={} wu_slices={} conv_ptr={}",
-                      wi, conv->out_channels, wu_slices, (void*)conv.get());
+                // momentum 无需切片并行（直接遍历即可），但保持接口兼容
+                auto* vw = &velocity_w_[wi];
+                auto* vb = &velocity_b_[wi];
+                float wd = this->weight_decay_;
                 dag_scheduler_.set_node_fn(wi, nullptr,
-                    [conv, learning_rate](int sid, int total) {
-                        conv->update_weights_slice(learning_rate, sid, total);
+                    [conv, learning_rate, mom, wd, vw, vb](int /*sid*/, int /*total*/) {
+                        // 权重: v = mom*v + dw + wd*w（L2正则）；w -= lr * v
+                        for (size_t i = 0; i < conv->weights.size(); ++i) {
+                            (*vw)[i] = mom * (*vw)[i] + conv->dw[i] + wd * conv->weights[i];
+                            conv->weights[i] -= learning_rate * (*vw)[i];
+                            conv->weights[i] = std::clamp(conv->weights[i], -10.0f, 10.0f);
+                        }
+                        // 偏置：无 weight_decay
+                        for (size_t i = 0; i < conv->bias.size(); ++i) {
+                            (*vb)[i] = mom * (*vb)[i] + conv->db[i];
+                            conv->bias[i] -= learning_rate * (*vb)[i];
+                            conv->bias[i] = std::clamp(conv->bias[i], -10.0f, 10.0f);
+                        }
                     },
-                    wu_slices);
+                    1);  // momentum 更新不需切片
                 break;
             }
             case layer_type::C2F: {
                 auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
-                auto& sched = AI::network::core::ai_scheduler::get_instance();
-                int wu_slices = sched.bitmap().decide_subtask_count(c2f->get_out_channels());
-                print(MES::_log, "[weight_update_dag] [DIAG] C2F[{}] out_channels={} wu_slices={} c2f_ptr={}",
-                      wi, c2f->get_out_channels(), wu_slices, (void*)c2f.get());
+                auto* vw = &velocity_w_[wi];
+                auto* vb = &velocity_b_[wi];
+                float wd = this->weight_decay_;
                 dag_scheduler_.set_node_fn(wi, nullptr,
-                    [c2f, learning_rate](int sid, int total) {
-                        c2f->update_weights_slice(learning_rate, sid, total);
+                    [c2f, learning_rate, mom, wd, vw, vb](int /*sid*/, int /*total*/) {
+                        c2f->apply_momentum_update(learning_rate, mom, wd, *vw, *vb);
                     },
-                    wu_slices);
+                    1);
                 break;
             }
             case layer_type::SPPF: {
                 auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
-                auto& sched = AI::network::core::ai_scheduler::get_instance();
-                int wu_slices = sched.bitmap().decide_subtask_count(sppf->get_out_channels());
-                print(MES::_log, "[weight_update_dag] [DIAG] SPPF[{}] out_channels={} wu_slices={} sppf_ptr={}",
-                      wi, sppf->get_out_channels(), wu_slices, (void*)sppf.get());
+                auto* vw = &velocity_w_[wi];
+                auto* vb = &velocity_b_[wi];
+                float wd = this->weight_decay_;
                 dag_scheduler_.set_node_fn(wi, nullptr,
-                    [sppf, learning_rate](int sid, int total) {
-                        sppf->update_weights_slice(learning_rate, sid, total);
+                    [sppf, learning_rate, mom, wd, vw, vb](int /*sid*/, int /*total*/) {
+                        sppf->apply_momentum_update(learning_rate, mom, wd, *vw, *vb);
                     },
-                    wu_slices);
+                    1);
                 break;
             }
             default: {
@@ -2155,11 +2198,13 @@ inline void yolov8_network::reset() {
                 break;
             }
             case layer_type::C2F: {
-                // C2f 层的权重在内部 conv 层中
+                auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
+                c2f->init_weights();
                 break;
             }
             case layer_type::SPPF: {
-                // SPPF 层没有可训练参数
+                auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
+                sppf->init_weights();
                 break;
             }
             default:
@@ -2305,50 +2350,28 @@ inline train_result yolov8_network::train(
             full_batch_grad.resize(safe_size, 0.0f);
         }
 
+        // 梯度裁剪：防止权重爆炸导致 NaN
+        {
+            float grad_norm_sq = 0.0f;
+            for (float g : full_batch_grad) grad_norm_sq += g * g;
+            float grad_norm = std::sqrt(grad_norm_sq);
+            printf("[DIAG-TRAIN] epoch=%d loss=%.6f lr=%.6f grad_norm=%.6f clip_thresh=%.6f grad_size=%zu\n",
+                   epoch, batch_loss, learning_rate, grad_norm, loss_cfg.grad_clip_norm, full_batch_grad.size());
+            if (grad_norm > loss_cfg.grad_clip_norm) {
+                float scale = loss_cfg.grad_clip_norm / grad_norm;
+                for (float& g : full_batch_grad) g *= scale;
+                printf("[DIAG-TRAIN] 梯度裁剪: %.6f -> %.6f (scale=%.6f)\n", grad_norm, loss_cfg.grad_clip_norm, scale);
+            }
+        }
+
         epoch_loss = batch_loss;
 
         // ========== 阶段3：DAG 并行反向传播 ==========
         backward_dag(full_batch_grad, batch_size);
 
-        // ========== 阶段4：权重更新（DAG 并行，各层无依赖）==========
-        // 权重梯度 dw/db 在 batch backward 中已累积，update_weights_slice 一次应用
-        if (!layers_.empty()) {
-            dag_scheduler_.reset();
-            std::vector<std::vector<int>> empty_deps(layers_.size());
-            dag_scheduler_.init(static_cast<int>(layers_.size()), empty_deps);
-
-            for (int wi = 0; wi < static_cast<int>(layers_.size()); ++wi) {
-                auto& lyr = layers_[static_cast<size_t>(wi)];
-                if (lyr.type == layer_type::CONV) {
-                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                    auto& wu_sched = AI::network::core::ai_scheduler::get_instance();
-                    int wu_threads = wu_sched.bitmap().decide_subtask_count(conv->out_channels);
-                    dag_scheduler_.set_node_fn(wi, nullptr,
-                        [conv, learning_rate](int sid, int total) {
-                            conv->update_weights_slice(learning_rate, sid, total);
-                        },
-                        wu_threads);
-                } else if (lyr.type == layer_type::C2F) {
-                    auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
-                    dag_scheduler_.set_node_fn(wi, nullptr,
-                        [c2f, learning_rate](int sid, int total) {
-                            c2f->update_weights_slice(learning_rate, sid, total);
-                        },
-                        op_threads);
-                } else if (lyr.type == layer_type::SPPF) {
-                    auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
-                    dag_scheduler_.set_node_fn(wi, nullptr,
-                        [sppf, learning_rate](int sid, int total) {
-                            sppf->update_weights_slice(learning_rate, sid, total);
-                        },
-                        op_threads);
-                } else {
-                    dag_scheduler_.set_node_fn(wi, nullptr, nullptr, 0);
-                }
-            }
-            dag_scheduler_.execute();
-            dag_scheduler_.wait();
-        }
+        // ========== 阶段4：权重更新（使用 momentum + weight_decay）==========
+        // 调用 weight_update_dag：SGD + momentum + weight_decay
+        weight_update_dag(learning_rate);
 
         total_loss += epoch_loss;
 
@@ -2510,6 +2533,17 @@ inline train_result yolov8_network::train(
                        full_batch_grad.size() > 2 ? full_batch_grad[2] : 0.0f,
                        full_batch_grad.size() > 3 ? full_batch_grad[3] : 0.0f,
                        full_batch_grad.size() > 4 ? full_batch_grad[4] : 0.0f);
+            }
+
+            // 梯度裁剪：防止权重爆炸导致 NaN
+            {
+                float grad_norm_sq = 0.0f;
+                for (float g : full_batch_grad) grad_norm_sq += g * g;
+                float grad_norm = std::sqrt(grad_norm_sq);
+                if (grad_norm > loss_cfg.grad_clip_norm) {
+                    float scale = loss_cfg.grad_clip_norm / grad_norm;
+                    for (float& g : full_batch_grad) g *= scale;
+                }
             }
 
             auto bwd_start = std::chrono::high_resolution_clock::now();

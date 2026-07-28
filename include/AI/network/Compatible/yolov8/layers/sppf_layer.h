@@ -449,6 +449,34 @@ public:
                cv2_->weights.size() + cv2_->bias.size();
     }
 
+    size_t get_total_param_count() const { return get_param_count(); }
+
+    AI::network::layers::conv2d_layer* get_cv1() { return cv1_.get(); }
+    AI::network::layers::conv2d_layer* get_cv2() { return cv2_.get(); }
+
+    // 对所有内部 conv 应用 momentum 更新 + weight decay
+    void apply_momentum_update(float learning_rate, float momentum, float weight_decay,
+                               std::vector<float>& vw, std::vector<float>& vb) {
+        size_t w_off = 0, b_off = 0;
+        auto apply = [&](AI::network::layers::conv2d_layer* conv, bool use_wd) {
+            for (size_t i = 0; i < conv->weights.size(); ++i) {
+                vw[w_off + i] = momentum * vw[w_off + i] + conv->dw[i] +
+                                 (use_wd ? weight_decay * conv->weights[i] : 0.0f);
+                conv->weights[i] -= learning_rate * vw[w_off + i];
+                conv->weights[i] = std::clamp(conv->weights[i], -10.0f, 10.0f);
+            }
+            for (size_t i = 0; i < conv->bias.size(); ++i) {
+                vb[b_off + i] = momentum * vb[b_off + i] + conv->db[i];
+                conv->bias[i] -= learning_rate * vb[b_off + i];
+                conv->bias[i] = std::clamp(conv->bias[i], -10.0f, 10.0f);
+            }
+            w_off += conv->weights.size();
+            b_off += conv->bias.size();
+        };
+        apply(cv1_.get(), true);
+        apply(cv2_.get(), true);
+    }
+
     // 收集所有可训练参数（顺序：cv1 -> cv2）
     void collect_parameters(std::vector<float>& out) const {
         out.insert(out.end(), cv1_->weights.begin(), cv1_->weights.end());

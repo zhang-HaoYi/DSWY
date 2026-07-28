@@ -203,6 +203,9 @@ public:
                cv2_->weights.size() + cv2_->bias.size();
     }
 
+    AI::network::layers::conv2d_layer* get_cv1() { return cv1_.get(); }
+    AI::network::layers::conv2d_layer* get_cv2() { return cv2_.get(); }
+
     // 收集所有可训练参数到 out（顺序：cv1 weights/bias, cv2 weights/bias）
     void collect_parameters(std::vector<float>& out) const {
         out.insert(out.end(), cv1_->weights.begin(), cv1_->weights.end());
@@ -751,8 +754,9 @@ public:
             }
         }
 
-        // 4. 合并 split_a + split_b → 交错布局 [a0, b0, a1, b1, ..., aN-1, bN-1]
-        //    cv1 backward 期望输入为 [batch_0, batch_1, ...]，每 batch 为 [split_a, split_b] 拼接
+        // 4. 合并 split_a + split_b → 与 forward 一致的顺序布局
+        //    forward 拼接: [batch_0: [a_0, b_0], batch_1: [a_1, b_1], ...]
+        //    cv1 backward 期望 din 布局与此一致
         {
             const float* old_a = parts.data();
             const float* old_b = parts.data() + per_batch_block;
@@ -862,7 +866,50 @@ public:
     int get_output_height() const { return input_height_; }
     int get_output_width() const { return input_width_; }
     int get_n_blocks() const { return n_blocks_; }
+    int get_num_blocks() const { return n_blocks_; }
+    bottleneck_block* get_block(int i) { return &blocks_[i]; }
+    const bottleneck_block* get_block(int i) const { return &blocks_[i]; }
     const float* get_cv1_weights() const { return cv1_->weights.data(); }
+    AI::network::layers::conv2d_layer* get_cv1() { return cv1_.get(); }
+    AI::network::layers::conv2d_layer* get_cv2() { return cv2_.get(); }
+
+    // 所有内部 conv 的总参数量（cv1 + blocks + cv2）
+    size_t get_total_param_count() {
+        size_t total = cv1_->weights.size() + cv1_->bias.size();
+        for (auto& blk : blocks_) {
+            total += blk.get_cv1()->weights.size() + blk.get_cv1()->bias.size()
+                   + blk.get_cv2()->weights.size() + blk.get_cv2()->bias.size();
+        }
+        total += cv2_->weights.size() + cv2_->bias.size();
+        return total;
+    }
+
+    // 对所有内部 conv 应用 momentum 更新：v = mom*v + dw + wd*w; w -= lr*v
+    void apply_momentum_update(float learning_rate, float momentum, float weight_decay,
+                               std::vector<float>& vw, std::vector<float>& vb) {
+        size_t w_off = 0, b_off = 0;
+        auto apply = [&](AI::network::layers::conv2d_layer* conv, bool use_wd) {
+            for (size_t i = 0; i < conv->weights.size(); ++i) {
+                vw[w_off + i] = momentum * vw[w_off + i] + conv->dw[i] +
+                                 (use_wd ? weight_decay * conv->weights[i] : 0.0f);
+                conv->weights[i] -= learning_rate * vw[w_off + i];
+                conv->weights[i] = std::clamp(conv->weights[i], -10.0f, 10.0f);
+            }
+            for (size_t i = 0; i < conv->bias.size(); ++i) {
+                vb[b_off + i] = momentum * vb[b_off + i] + conv->db[i];
+                conv->bias[i] -= learning_rate * vb[b_off + i];
+                conv->bias[i] = std::clamp(conv->bias[i], -10.0f, 10.0f);
+            }
+            w_off += conv->weights.size();
+            b_off += conv->bias.size();
+        };
+        apply(cv1_.get(), true);
+        for (auto& blk : blocks_) {
+            apply(blk.get_cv1(), true);
+            apply(blk.get_cv2(), true);
+        }
+        apply(cv2_.get(), true);
+    }
     
     // 公开成员，供 DAG 前向传播保存输入输出
     std::vector<float> input;

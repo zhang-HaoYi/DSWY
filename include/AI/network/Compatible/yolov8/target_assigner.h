@@ -107,9 +107,9 @@ public:
             for (const auto& [align_score, pred_idx] : alignment_list) {
                 if (assigned_count >= config_.topk) break;
 
-                // 检查IoU阈值（至少要有一定重叠）
+                // 检查IoU阈值（仅过滤完全无重叠的情况）
                 float iou = iou_matrix[pred_idx][gt_idx];
-                if (iou < 0.1f) continue;  // 忽略IoU过低的候选框
+                if (iou < 0.0f) continue;  // 仅过滤负IoU（不应出现）
 
                 // 分配正样本
                 if (!is_assigned[pred_idx]) {

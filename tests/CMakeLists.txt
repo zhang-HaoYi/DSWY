@@ -115,6 +115,15 @@ mylib_add_simple_test(test_network_minimal ai_network ai_network_gpu)
 mylib_add_simple_test(test_train_debug    ai_network ai_network_gpu)
 mylib_add_simple_test(test_image_hash     CV_frame id)
 
+# 训练诊断：单图片单目标过拟合
+mylib_add_executable(
+    NAME test_train_diagnostic
+    SOURCES test_train_diagnostic.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_train_diagnostic PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_train_diagnostic COMMAND test_train_diagnostic)
+
 # NDJSON 训练集兼容功能测试（依赖 network 模块用于图像下载，parser 用于 JSON 解析，debug 用于崩溃捕获）
 mylib_add_simple_test(test_ndjson         ai_network network parser debug_test)
 
@@ -194,6 +203,15 @@ mylib_add_executable(
 )
 target_compile_options(test_yolov8_backward_dag PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_yolov8_backward_dag COMMAND test_yolov8_backward_dag)
+
+# CIoU loss 梯度数值检验（finite difference 验证）
+mylib_add_executable(
+    NAME test_ciou_gradient
+    SOURCES test_ciou_gradient.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_ciou_gradient PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_ciou_gradient COMMAND test_ciou_gradient)
 
 # YOLOv8 反向传播轻量验证（真实 YAML + 小输入，快速验证权重更新）
 mylib_add_executable(
@@ -630,3 +648,66 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu debug_test
 )
 add_test(NAME test_conv_weight_reorder COMMAND test_conv_weight_reorder)
+
+# C2f backward 数值梯度验证
+mylib_add_executable(
+    NAME test_c2f_backward
+    SOURCES test_c2f_backward.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_c2f_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_c2f_backward COMMAND test_c2f_backward)
+
+# Conv2d backward 数值梯度验证
+mylib_add_executable(
+    NAME test_conv_backward
+    SOURCES test_conv_backward.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_conv_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_conv_backward COMMAND test_conv_backward)
+
+# 简单 conv2d backward 数值梯度验证（无激活函数）
+mylib_add_executable(
+    NAME test_conv_simple
+    SOURCES test_conv_simple.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_conv_simple PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_conv_simple COMMAND test_conv_simple)
+
+# Conv backward full_output 诊断
+mylib_add_executable(
+    NAME test_conv_debug
+    SOURCES test_conv_debug.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_conv_debug PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_conv_debug COMMAND test_conv_debug)
+
+# Conv backward full_output 诊断 v2
+mylib_add_executable(
+    NAME test_conv_debug2
+    SOURCES test_conv_debug2.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_conv_debug2 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_conv_debug2 COMMAND test_conv_debug2)
+
+# 单步训练验证
+mylib_add_executable(
+    NAME test_one_step_train
+    SOURCES test_one_step_train.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_one_step_train PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_one_step_train COMMAND test_one_step_train)
+
+# YOLOv8 最小化子图（Conv->C2f->Detect）端到端数值梯度检验
+mylib_add_executable(
+    NAME test_minimal_yolov8_gradient
+    SOURCES test_minimal_yolov8_gradient.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_minimal_yolov8_gradient PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_minimal_yolov8_gradient COMMAND test_minimal_yolov8_gradient)

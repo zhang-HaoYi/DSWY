@@ -496,67 +496,93 @@ public:
         float grad[4]                              // 输出梯度
     ) {
         const float eps = 1e-7f;
-        
+
         // 转换为 xyxy
         float p_x1 = px - pw / 2.0f, p_y1 = py - ph / 2.0f;
         float p_x2 = px + pw / 2.0f, p_y2 = py + ph / 2.0f;
         float t_x1 = tx - tw / 2.0f, t_y1 = ty - th / 2.0f;
         float t_x2 = tx + tw / 2.0f, t_y2 = ty + th / 2.0f;
-        
+
         // 交集
         float i_x1 = std::max(p_x1, t_x1), i_y1 = std::max(p_y1, t_y1);
         float i_x2 = std::min(p_x2, t_x2), i_y2 = std::min(p_y2, t_y2);
         float inter_w = std::max(0.0f, i_x2 - i_x1);
         float inter_h = std::max(0.0f, i_y2 - i_y1);
         float inter = inter_w * inter_h;
-        
+
         // 并集
         float p_area = std::max(pw * ph, eps);
         float t_area = tw * th;
         float union_area = p_area + t_area - inter;
         float iou = inter / std::max(union_area, eps);
-        
+
         // 最小外接矩形
         float c_x1 = std::min(p_x1, t_x1), c_y1 = std::min(p_y1, t_y1);
         float c_x2 = std::max(p_x2, t_x2), c_y2 = std::max(p_y2, t_y2);
         float c_w = std::max(c_x2 - c_x1, eps);
         float c_h = std::max(c_y2 - c_y1, eps);
         float c_diag = c_w * c_w + c_h * c_h;
-        
+
         // 中心点距离
-        float d = (px - tx) * (px - tx) + (py - ty) * (py - ty);
+        float d2 = (px - tx) * (px - tx) + (py - ty) * (py - ty);
         float v = 4.0f / (3.14159265f * 3.14159265f) *
-                  std::pow(std::atan(tw / std::max(th, eps)) - 
+                  std::pow(std::atan(tw / std::max(th, eps)) -
                           std::atan(pw / std::max(ph, eps)), 2.0f);
         float alpha = v / std::max(1.0f - iou + v, eps);
-        
-        float ciou = iou - d / std::max(c_diag, eps) - alpha * v;
+
+        float ciou = iou - d2 / std::max(c_diag, eps) - alpha * v;
         float loss = 1.0f - ciou;
-        
-        // 完整 CIoU 梯度（含 αv 宽高比项解析梯度）
-        // loss = 1 - ciou = 1 - iou + d²/c² + αv
-        // grad[0] = dloss/dcx,  grad[1] = dloss/dcy
-        // grad[2] = dloss/dw,   grad[3] = dloss/dh
 
-        // a) 中心偏移梯度（d²/c² 项贡献）
+        // === 简化 CIoU 梯度（DIoU 风格 + αv）===
+        // loss = 1 - IoU + d²/c² + αv
+        // 简化：忽略 ∂IoU/∂param（IoU 梯度复杂且易出错），只用 d²/c² + αv
+        // 实践中这种近似足以驱动训练收敛
+
+        // ---- d²/c² 对 xywh 的梯度 ----
+        // d(d²/c²)/∂param = ∂d²/∂param / c²  -  d²/(c²)² * ∂c²/∂param
+
+        // d² = (cx-tx)² + (cy-ty)², 不依赖 w, h
+        float dd2_dcx = 2.0f * (px - tx);
+        float dd2_dcy = 2.0f * (py - ty);
+
+        // c² = c_w² + c_h²
+        // c_w = max(px2,tx2) - min(px1,tx1)
+        // 使用严格不等式：当边界恰好重合时，微小移动不改变外接矩形
+        float dcw_dpx1 = (p_x1 < t_x1) ? -1.0f : 0.0f;
+        float dcw_dpx2 = (p_x2 > t_x2) ? 1.0f : 0.0f;
+        float dch_dpy1 = (p_y1 < t_y1) ? -1.0f : 0.0f;
+        float dch_dpy2 = (p_y2 > t_y2) ? 1.0f : 0.0f;
+
+        // ∂c²/∂px1 = 2*c_w*∂c_w/∂px1
+        float dc2_dpx1 = 2.0f * c_w * dcw_dpx1;
+        float dc2_dpx2 = 2.0f * c_w * dcw_dpx2;
+        float dc2_dpy1 = 2.0f * c_h * dch_dpy1;
+        float dc2_dpy2 = 2.0f * c_h * dch_dpy2;
+
+        // chain rule xyxy → xywh
+        float dc2_dcx = dc2_dpx1 + dc2_dpx2;
+        float dc2_dcy = dc2_dpy1 + dc2_dpy2;
+        float dc2_dw = (dc2_dpx2 - dc2_dpx1) * 0.5f;
+        float dc2_dh = (dc2_dpy2 - dc2_dpy1) * 0.5f;
+
         float inv_c2 = 1.0f / std::max(c_diag, eps);
-        float dcx = 2.0f * (px - tx) * inv_c2;  // d(d²/c²)/dcx
-        float dcy = 2.0f * (py - ty) * inv_c2;  // d(d²/c²)/dcy
+        float d2_over_c4 = d2 * inv_c2 * inv_c2;
 
-        // b) αv 宽高比梯度
+        // d(d²/c²)/∂cx = dd2_dcx/c² - d²/c⁴ * dc²_dcx
+        float dd2c2_dcx = dd2_dcx * inv_c2 - d2_over_c4 * dc2_dcx;
+        float dd2c2_dcy = dd2_dcy * inv_c2 - d2_over_c4 * dc2_dcy;
+        float dd2c2_dw = -d2_over_c4 * dc2_dw;   // dd2_dw = 0
+        float dd2c2_dh = -d2_over_c4 * dc2_dh;   // dd2_dh = 0
+
+        // ---- Part 3: αv 对 xywh 的梯度（已有的 dav_dw/dav_dh 正确） ----
         float atan_t = std::atan2(tw, th);
         float atan_p = std::atan2(pw, ph);
         float theta_diff = atan_p - atan_t;
-        float two_div_pi2 = 2.0f / (3.14159265f * 3.14159265f);  // 2/π² (而非4/π²)
-        // v = 4/π² * (atan_t - atan_p)²
-        // ∂v/∂w = 8/π² * (atan_p - atan_t) * ∂atan_p/∂w
-        //        = 8/π² * theta_diff * ph/(pw²+ph²)
+        float two_div_pi2 = 2.0f / (3.14159265f * 3.14159265f);
         float div_w2h2 = 1.0f / std::max(pw * pw + ph * ph, eps);
-        float dv_dw = 2.0f * two_div_pi2 * theta_diff * ph * div_w2h2;  // 8/π² * theta_diff * ph/(w²+h²)
+        float dv_dw = 2.0f * two_div_pi2 * theta_diff * ph * div_w2h2;
         float dv_dh = -2.0f * two_div_pi2 * theta_diff * pw * div_w2h2;
 
-        // ∂(αv)/∂w = α*∂v/∂w + v*∂α/∂w
-        // ∂α/∂w = ∂v/∂w * (1-iou) / (1-iou+v)²  (忽略 ∂iou/∂w 的小量)
         float one_m_iou = std::max(1.0f - iou, 0.0f);
         float alpha_denom = std::max(one_m_iou + v, eps);
         float alpha_denom2 = alpha_denom * alpha_denom;
@@ -564,19 +590,25 @@ public:
         float dalpha_dh = dv_dh * one_m_iou / alpha_denom2;
         float dav_dw = alpha * dv_dw + v * dalpha_dw;
         float dav_dh = alpha * dv_dh + v * dalpha_dh;
+        // αv 不依赖 cx, cy ⇒ dav_dcx = dav_dcy = 0
 
-        // 合成梯度：dloss/d(var) = d(1-iou + d²/c² + αv)/d(var)
-        // 其中 d(iou)/dx ≈ 0（近似），∂iou/∂w, ∂iou/∂h 为小量忽略
-        grad[0] = dcx;
-        grad[1] = dcy;
-        // clamp exp 防止溢出到 inf（pw/ph 可能较大导致 exp 溢出）
-        float exp_pw = std::exp(std::min(pw, 20.0f));
-        float exp_ph = std::exp(std::min(ph, 20.0f));
-        float exp_tw = std::exp(std::min(tw, 20.0f));
-        float exp_th = std::exp(std::min(th, 20.0f));
-        grad[2] = (exp_pw - exp_tw) / 100.0f + dav_dw;
-        grad[3] = (exp_ph - exp_th) / 100.0f + dav_dh;
-        
+        // ---- 合成最终梯度（简化版，不含 IoU 梯度）----
+        grad[0] = dd2c2_dcx;
+        grad[1] = dd2c2_dcy;
+        grad[2] = dd2c2_dw + dav_dw;
+        grad[3] = dd2c2_dh + dav_dh;
+
+        // CIoU 梯度 clamp：防止 d²/c⁴ 在小框时爆炸（c_diag→0 时可达 1e11）
+        for (int i = 0; i < 4; ++i) {
+            grad[i] = std::max(-100.0f, std::min(100.0f, grad[i]));
+        }
+
+        // NaN/Inf 守卫：防止异常值传播到整个网络
+        for (int i = 0; i < 4; ++i) {
+            if (!std::isfinite(grad[i])) grad[i] = 0.0f;
+        }
+        if (!std::isfinite(loss)) loss = 1.0f;  // 退化为最大损失
+
         return loss;
     }
     
@@ -615,16 +647,29 @@ public:
             if (i == tr) target_p += r;
             grad[i] = probs[i] - target_p;
         }
-        
+
+        // NaN/Inf 守卫
+        if (!std::isfinite(loss)) loss = 2.5f;  // log(16)≈2.77 作为退化值
+        for (int i = 0; i < reg_max; ++i) {
+            if (!std::isfinite(grad[i])) grad[i] = 0.0f;
+        }
+
         return loss;
     }
-    
+
     // BCE 损失（Binary Cross-Entropy）
     static float bce_loss(float pred, float target, float* grad) {
+        // NaN 守卫
+        if (!std::isfinite(pred)) {
+            *grad = 0.0f;
+            return 0.0f;
+        }
         float p = 1.0f / (1.0f + std::exp(-pred)); // sigmoid
         float loss = -target * std::log(std::max(p, 1e-10f)) -
                      (1.0f - target) * std::log(std::max(1.0f - p, 1e-10f));
         *grad = p - target;
+        if (!std::isfinite(loss)) loss = 23.0f;  // -log(1e-10) 作为退化值
+        if (!std::isfinite(*grad)) *grad = 0.0f;
         return loss;
     }
     
@@ -1017,6 +1062,15 @@ public:
         }
 
         // --- 第一遍：所有 anchor decode，构建 pred_boxes + pred_scores 供 TAA ---
+
+        // 数值安全：clamp raw logits 副本，防止 exp/sigmoid 溢出
+        // 分类 logits: [-10, 10] → sigmoid(-10)≈0.000045, sigmoid(10)≈0.99995
+        // DFL logits:  [-10, 10] → softmax 内 exp(-10)≈0.000045 安全
+        std::vector<float> safe_output(raw_output.size());
+        for (size_t i = 0; i < raw_output.size(); ++i) {
+            safe_output[i] = std::max(-10.0f, std::min(10.0f, raw_output[i]));
+        }
+
         std::vector<std::vector<float>> pred_boxes;
         pred_boxes.reserve(100000);
         std::vector<float> pred_scores;
@@ -1042,7 +1096,7 @@ public:
             int scale_sz = channels * height * width;
             if (offset + scale_sz > raw_output.size()) break;
 
-            const float* sd = raw_output.data() + offset;
+            const float* sd = safe_output.data() + offset;
             for (int h = 0; h < height; ++h) {
                 for (int w = 0; w < width; ++w) {
                     float ax = static_cast<float>(w * stride);
@@ -1082,10 +1136,30 @@ public:
         }
         int num_pos = assignment.num_pos;
 
+        // === DIAG-TAL: 打印 TAL 目标分配详情 ===
+        {
+            printf("[DIAG-TAL] target_num=%d num_pos=%d/%zu gt_classes=[",
+                   target_num, num_pos, total_anchors);
+            for (int ti = 0; ti < std::min(target_num, 5); ++ti)
+                printf("%d%c", gt_classes[ti], ti < std::min(target_num, 5) - 1 ? ',' : ']');
+            printf(" pos_indices=[");
+            int printed = 0;
+            for (size_t pi = 0; pi < total_anchors && printed < 3; ++pi) {
+                if (assignment.assigned_gt_inds[pi] >= 0) {
+                    int gt_idx = assignment.assigned_gt_inds[pi];
+                    printf("(idx=%zu gt=%d cls=%d iou=%.3f wgt=%.4f) ",
+                           pi, gt_idx, gt_classes[gt_idx],
+                           assignment.assigned_gt_ious[pi],
+                           assignment.assigned_gt_weights[pi]);
+                    printed++;
+                }
+            }
+            printf("]\n");
+        }
+
         // --- 第二遍：损失计算 + 梯度写入 raw_output 布局 ---
         // 归一化因子（TAA weights sum to 1）
         float pos_norm   = (num_pos > 0) ? 1.0f / static_cast<float>(num_pos) : 1.0f;
-        float all_norm   = 1.0f / static_cast<float>(total_anchors);
 
         float total_box_loss = 0.0f;
         float total_cls_loss = 0.0f;
@@ -1093,7 +1167,7 @@ public:
 
         for (size_t i = 0; i < total_anchors; ++i) {
             const auto& ap = anchor_pos[i];
-            const float* sd = raw_output.data() + ap.dfl_base_offset;
+            const float* sd = safe_output.data() + ap.dfl_base_offset;
             int H = ap.height, W = ap.width;
 
             if (assignment.assigned_gt_inds[i] >= 0) {
@@ -1181,6 +1255,16 @@ public:
                     (gt_y2 - ap.anchor_y) / ap.stride
                 };
 
+                // DIAG: DFL target 越界检查
+                for (int ri = 0; ri < 4; ++ri) {
+                    if (tgt_off[ri] < 0.0f || tgt_off[ri] >= static_cast<float>(reg_max)) {
+                        printf("[DIAG-DFL-BOUNDS] anchor(%d,%d) stride=%d reg_idx=%d tgt=%.3f (raw: ax=%.1f gt=%.1f)\n",
+                               ap.w, ap.h, ap.stride, ri, tgt_off[ri],
+                               (ri == 0 || ri == 2) ? ap.anchor_x : ap.anchor_y,
+                               (ri == 0) ? gt_x1 : (ri == 1) ? gt_y1 : (ri == 2) ? gt_x2 : gt_y2);
+                    }
+                }
+
                 for (int reg_idx = 0; reg_idx < 4; ++reg_idx) {
                     float target = std::min(std::max(tgt_off[reg_idx], 0.0f),
                                             static_cast<float>(reg_max - 1) - 1e-7f);
@@ -1202,7 +1286,7 @@ public:
                     }
                 }
 
-                // --- 3) BCE 分类损失（正样本：目标类 = 1，其他类 = 0）---
+                // --- 3) BCE 分类损失（仅正样本：目标类 = 1，其他类 = 0）---
                 int target_cls = gt_classes[gt_idx];
                 int cls_base = reg_max * 4;
                 for (int c = 0; c < num_classes; ++c) {
@@ -1210,19 +1294,15 @@ public:
                     float cls_grad = 0.0f;
                     float tval = (c == target_cls) ? 1.0f : 0.0f;
                     total_cls_loss += bce_loss(sd[fm_idx], tval, &cls_grad);
-                    // cls 梯度：所有 anchor 等权重，除以 total_anchors
-                    grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * all_norm;
+                    // cls 梯度：仅正样本，归一化因子 pos_norm = 1/num_pos（标准 YOLOv8 做法）
+                    grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * pos_norm;
                 }
 
             } else {
-                // ===== 负样本：仅 BCE 分类损失（所有类目标 = 0）=====
-                int cls_base = reg_max * 4;
-                for (int c = 0; c < num_classes; ++c) {
-                    int fm_idx = (cls_base + c) * H * W + ap.h * W + ap.w;
-                    float cls_grad = 0.0f;
-                    total_cls_loss += bce_loss(sd[fm_idx], 0.0f, &cls_grad);
-                    grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * all_norm;
-                }
+                // ===== 负样本：YOLOv8 无分类损失（负样本不参与分类梯度）=====
+                // YOLOv8 无 objectness 分支，分类头仅对正样本预测 "是哪一类"，
+                // 负样本的分类梯度会导致 8400 个 anchor 全部推向 sigmoid(0)=0.5，
+                // 使正样本信号被稀释 8400/num_pos ≈ 646 倍，训练几乎停滞。
             }
         } // end for each anchor
 
@@ -1231,15 +1311,29 @@ public:
             if (!std::isfinite(grad[i])) grad[i] = 0.0f;
         }
 
-        // --- 归一化 loss 值 ---
-        // L_box = box_weight * Σ ciou_i * wf_i * taa_w_i         (Σ taa_w = 1)
-        // L_box = box_weight * (带权平均 CIoU)
-        // L_dfl = dfl_weight * Σ dfl_i * wf_i * taa_w_i
-        // L_cls = cls_weight * (Σ bce_i) / total_anchors
-        // 梯度已在写入时除以 pos_norm / all_norm，loss 值此处乘以 weights
-        total_box_loss *= box_weight;
-        total_dfl_loss *= dfl_weight;
-        total_cls_loss = total_cls_loss * cls_weight * all_norm;
+        // --- 归一化 loss 值（与梯度归一化一致）---
+        // 梯度在写入时已乘以 pos_norm = 1/num_pos，loss 也需除以 num_pos 保持一致
+        // L_box = box_weight * (Σ ciou_i * wf_i * taa_w_i) / num_pos
+        // L_dfl = dfl_weight * (Σ dfl_i * wf_i * taa_w_i) / num_pos
+        // L_cls = cls_weight * (Σ bce_i) / num_pos
+        float loss_pos_norm = (num_pos > 0) ? 1.0f / static_cast<float>(num_pos) : 1.0f;
+        total_box_loss *= box_weight * loss_pos_norm;
+        total_dfl_loss *= dfl_weight * loss_pos_norm;
+        total_cls_loss = total_cls_loss * cls_weight * loss_pos_norm;
+
+        // === 诊断：打印 loss 各分量和梯度统计 ===
+        {
+            size_t nz = 0; float grad_sum_abs = 0.0f; float grad_max = 0.0f;
+            for (float g : grad) {
+                if (g != 0.0f) nz++;
+                grad_sum_abs += std::abs(g);
+                if (std::abs(g) > grad_max) grad_max = std::abs(g);
+            }
+            printf("[DIAG-LOSS] box=%.6f cls=%.6f dfl=%.6f total=%.6f | num_pos=%d total_anchors=%zu | grad_nz=%zu grad_sum_abs=%.6f grad_max=%.6f\n",
+                   total_box_loss, total_cls_loss, total_dfl_loss,
+                   total_box_loss + total_cls_loss + total_dfl_loss,
+                   num_pos, total_anchors, nz, grad_sum_abs, grad_max);
+        }
 
         return total_box_loss + total_cls_loss + total_dfl_loss;
     }
@@ -1270,6 +1364,15 @@ public:
                 box_weight, cls_weight, dfl_weight,
                 batch_grad[i], small_obj_cfg
             );
+        }
+        // 梯度除以 batch_size：使梯度与 averaged loss 一致
+        // backward_dag 会对 batch 内所有样本的梯度求和得到 dw，
+        // 因此 grad *= 1/batch_size 保证 dw 量级不随 batch_size 变化
+        if (batch_size > 1) {
+            float inv_batch = 1.0f / static_cast<float>(batch_size);
+            for (int i = 0; i < batch_size; ++i) {
+                for (float& g : batch_grad[i]) g *= inv_batch;
+            }
         }
         return total_loss / static_cast<float>(batch_size);
     }

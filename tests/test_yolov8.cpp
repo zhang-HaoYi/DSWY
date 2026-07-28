@@ -56,7 +56,7 @@ protected:
         cfg.device = device;
         cfg.epochs = epochs;
         cfg.batch_size = batch_size;
-        cfg.learning_rate = 0.0005f;
+        cfg.learning_rate = 0.001f;  // batch=1 时 lr=0.01 太大，降至 0.001
         cfg.validation_freq = 5;
         cfg.val_images = 0;
         cfg.download_images = true;

@@ -12,6 +12,7 @@
 #include <vector>
 #include <algorithm>
 #include <functional>
+#include <map>
 
 namespace AI {
 namespace network {

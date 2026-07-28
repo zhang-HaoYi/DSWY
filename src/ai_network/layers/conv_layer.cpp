@@ -16,6 +16,8 @@
 #include <limits>
 #include <cassert>
 #include <thread>
+#include <algorithm>
+#include <cmath>
 
 namespace AI {
 namespace network {
@@ -815,6 +817,20 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
             }
         }
     }
+
+    // NaN 防御：dw/db 中任何 NaN/inf 替换为 0，防止污染权重
+    for (size_t i = 0; i < dw.size(); ++i) {
+        if (!std::isfinite(dw[i])) dw[i] = 0.0f;
+    }
+    for (size_t i = 0; i < db.size(); ++i) {
+        if (!std::isfinite(db[i])) db[i] = 0.0f;
+    }
+    // din NaN 防御
+    if (din) {
+        for (size_t i = 0; i < din->size(); ++i) {
+            if (!std::isfinite((*din)[i])) (*din)[i] = 0.0f;
+        }
+    }
 }
 
 void conv2d_layer::update_weights(float learning_rate) {
@@ -824,9 +840,11 @@ void conv2d_layer::update_weights(float learning_rate) {
            "conv2d update_weights: bias.size() != db.size()");
     for (size_t i = 0; i < weights.size(); ++i) {
         weights[i] -= learning_rate * dw[i];
+        weights[i] = std::clamp(weights[i], -10.0f, 10.0f);
     }
     for (size_t i = 0; i < bias.size(); ++i) {
         bias[i] -= learning_rate * db[i];
+        bias[i] = std::clamp(bias[i], -10.0f, 10.0f);
     }
 }
 
@@ -862,6 +880,7 @@ void conv2d_layer::update_weights_slice(float learning_rate, int slice_id, int t
 
     for (int i = w_start; i < w_end; ++i) {
         weights[i] -= learning_rate * dw[i];
+        weights[i] = std::clamp(weights[i], -10.0f, 10.0f);
     }
 
     // 偏置切片
@@ -877,6 +896,7 @@ void conv2d_layer::update_weights_slice(float learning_rate, int slice_id, int t
 
     for (int i = b_start; i < b_end; ++i) {
         bias[i] -= learning_rate * db[i];
+        bias[i] = std::clamp(bias[i], -10.0f, 10.0f);
     }
 
     print(MES::_log, "<conv2d> [DIAG] update_weights_slice 完成 this={}", (void*)this);
