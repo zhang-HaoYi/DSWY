@@ -70,12 +70,35 @@ assertion_result make_failure(const std::string& message,
 
 } // anonymous namespace
 
+// ── 内部辅助：尝试将字符串解析为 double，失败返回 false ──
+namespace {
+
+bool try_parse_double(const std::string& s, double& out) {
+    try {
+        size_t pos = 0;
+        out = std::stod(s, &pos);
+        // 要求整个字符串都是有效数值
+        return pos == s.size();
+    } catch (...) {
+        return false;
+    }
+}
+
+} // anonymous namespace
+
 // ── 比较断言实现 ──
 assertion_result expect_eq_impl(const std::string& expr1, const std::string& expr2,
                                 const std::string& actual1, const std::string& actual2,
                                 const char* file, int line) {
     if (actual1 == actual2) {
         return assertion_result{true, "", ""};
+    }
+    // 数值相等时做数值回退比较（处理 1.0 vs 1.0000 或科学计数法差异）
+    double v1 = 0.0, v2 = 0.0;
+    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2)) {
+        if (v1 == v2) {
+            return assertion_result{true, "", ""};
+        }
     }
     std::ostringstream oss;
     oss << "Expected: " << expr1 << " == " << expr2
@@ -101,6 +124,11 @@ assertion_result expect_lt_impl(const std::string& expr1, const std::string& exp
     if (actual1 < actual2) {
         return assertion_result{true, "", ""};
     }
+    // 字符串比较不满足时，尝试数值回退比较
+    double v1 = 0.0, v2 = 0.0;
+    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2) && v1 < v2) {
+        return assertion_result{true, "", ""};
+    }
     std::ostringstream oss;
     oss << "Expected: " << expr1 << " < " << expr2
         << "\n  Actual: " << actual1 << " vs " << actual2;
@@ -111,6 +139,10 @@ assertion_result expect_le_impl(const std::string& expr1, const std::string& exp
                                 const std::string& actual1, const std::string& actual2,
                                 const char* file, int line) {
     if (actual1 <= actual2) {
+        return assertion_result{true, "", ""};
+    }
+    double v1 = 0.0, v2 = 0.0;
+    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2) && v1 <= v2) {
         return assertion_result{true, "", ""};
     }
     std::ostringstream oss;
@@ -125,6 +157,10 @@ assertion_result expect_gt_impl(const std::string& expr1, const std::string& exp
     if (actual1 > actual2) {
         return assertion_result{true, "", ""};
     }
+    double v1 = 0.0, v2 = 0.0;
+    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2) && v1 > v2) {
+        return assertion_result{true, "", ""};
+    }
     std::ostringstream oss;
     oss << "Expected: " << expr1 << " > " << expr2
         << "\n  Actual: " << actual1 << " vs " << actual2;
@@ -135,6 +171,10 @@ assertion_result expect_ge_impl(const std::string& expr1, const std::string& exp
                                 const std::string& actual1, const std::string& actual2,
                                 const char* file, int line) {
     if (actual1 >= actual2) {
+        return assertion_result{true, "", ""};
+    }
+    double v1 = 0.0, v2 = 0.0;
+    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2) && v1 >= v2) {
         return assertion_result{true, "", ""};
     }
     std::ostringstream oss;

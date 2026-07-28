@@ -611,6 +611,25 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                batch_size, in_channels, out_channels, input_height, input_width);
     }
 
+    // === DIAG: 检查 full_output 是否为全零 ===
+    {
+        int output_size = batch_size * out_channels * output_height * output_width;
+        size_t out_nz = 0; float out_mx = 0.0f;
+        for (int i = 0; i < output_size; ++i) {
+            if (output_ptr_full[i] != 0.0f) out_nz++;
+            if (std::abs(output_ptr_full[i]) > out_mx) out_mx = std::abs(output_ptr_full[i]);
+        }
+        int inp_size = batch_size * in_channels * input_height * input_width;
+        size_t inp_nz = 0; float inp_mx = 0.0f;
+        for (int i = 0; i < inp_size; ++i) {
+            if (input_ptr_full[i] != 0.0f) inp_nz++;
+            if (std::abs(input_ptr_full[i]) > inp_mx) inp_mx = std::abs(input_ptr_full[i]);
+        }
+        printf("[DIAG-CONV-INTERNAL] ch=%d/%d out_nonzero=%zu/%d max=%.6f | in_nonzero=%zu/%d max=%.6f | act=%d\n",
+               out_channels, in_channels, out_nz, output_size, out_mx,
+               inp_nz, inp_size, inp_mx, static_cast<int>(act_type));
+    }
+
     assert(static_cast<int>(weights.size()) == out_channels * in_channels * kernel_size * kernel_size &&
            "conv2d backward: weights.size() 不匹配");
     assert(static_cast<int>(dw.size()) == static_cast<int>(weights.size()) &&

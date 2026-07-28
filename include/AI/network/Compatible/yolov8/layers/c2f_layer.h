@@ -39,13 +39,13 @@ public:
         // CV1: 1x1卷积降维
         cv1_ = std::make_unique<AI::network::layers::conv2d_layer>(
             in_channels, hidden_channels, 1, 1, 0,
-            AI::network::core::_RELU
+            AI::network::core::_LEAKY_RELU
         );
-        
+
         // CV2: 3x3卷积
         cv2_ = std::make_unique<AI::network::layers::conv2d_layer>(
             hidden_channels, out_channels, 3, 1, 1,
-            AI::network::core::_RELU
+            AI::network::core::_LEAKY_RELU
         );
     }
     
@@ -202,7 +202,31 @@ public:
         return cv1_->weights.size() + cv1_->bias.size() +
                cv2_->weights.size() + cv2_->bias.size();
     }
-    
+
+    // 收集所有可训练参数到 out（顺序：cv1 weights/bias, cv2 weights/bias）
+    void collect_parameters(std::vector<float>& out) const {
+        out.insert(out.end(), cv1_->weights.begin(), cv1_->weights.end());
+        out.insert(out.end(), cv1_->bias.begin(), cv1_->bias.end());
+        out.insert(out.end(), cv2_->weights.begin(), cv2_->weights.end());
+        out.insert(out.end(), cv2_->bias.begin(), cv2_->bias.end());
+    }
+
+    // 从 params 的 offset 位置加载参数，offset 会被递增
+    void load_parameters(const std::vector<float>& params, size_t& offset) {
+        auto copy = [&](std::vector<float>& dst, size_t n) {
+            if (offset + n > params.size()) {
+                print(MES::_err, "<bottleneck> load_parameters 越界: offset={}, n={}, size={}", offset, n, params.size());
+                return;
+            }
+            dst.assign(params.begin() + offset, params.begin() + offset + n);
+            offset += n;
+        };
+        copy(cv1_->weights, cv1_->weights.size());
+        copy(cv1_->bias, cv1_->bias.size());
+        copy(cv2_->weights, cv2_->weights.size());
+        copy(cv2_->bias, cv2_->bias.size());
+    }
+
 private:
     std::unique_ptr<AI::network::layers::conv2d_layer> cv1_;
     std::unique_ptr<AI::network::layers::conv2d_layer> cv2_;
@@ -235,7 +259,7 @@ public:
         // CV1: 分割卷积
         cv1_ = std::make_unique<AI::network::layers::conv2d_layer>(
             in_channels, 2 * hidden_channels, 1, 1, 0,
-            AI::network::core::_RELU
+            AI::network::core::_LEAKY_RELU
         );
 
         // Bottleneck块
@@ -247,7 +271,7 @@ public:
         // CV2: 合并卷积
         cv2_ = std::make_unique<AI::network::layers::conv2d_layer>(
             (n + 2) * hidden_channels, out_channels, 1, 1, 0,
-            AI::network::core::_RELU
+            AI::network::core::_LEAKY_RELU
         );
     }
     
@@ -651,8 +675,24 @@ public:
         size_t per_batch_block = static_cast<size_t>(batch_size) * block_bytes;
 
         // 1. cv2 反向传播: grad_output → grad_concat
+        // === DIAG ===
+        {
+            size_t nz = 0; float mx = 0.0f;
+            for (float g : grad_output) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
+            printf("[DIAG-C2F-INTERNAL] cv2_bwd_input: size=%zu nonzero=%zu max_abs=%.6f full_out_empty=%d full_out_size=%zu full_in_empty=%d full_in_size=%zu\n",
+                   grad_output.size(), nz, mx,
+                   (int)cv2_->full_output.empty(), cv2_->full_output.size(),
+                   (int)cv2_->full_input.empty(), cv2_->full_input.size());
+        }
         std::vector<float> grad_concat;
         cv2_->backward(grad_output, &grad_concat, batch_size);
+        // === DIAG ===
+        {
+            size_t nz = 0; float mx = 0.0f;
+            for (float g : grad_concat) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
+            printf("[DIAG-C2F-INTERNAL] cv2_bwd_output grad_concat: size=%zu nonzero=%zu max_abs=%.6f\n",
+                   grad_concat.size(), nz, mx);
+        }
 
         size_t expected_concat = static_cast<size_t>(batch_size) * concat_channels * spatial_size;
         if (grad_concat.size() != expected_concat) {
@@ -688,14 +728,26 @@ public:
         grad_concat.shrink_to_fit();
 
         // 3. Bottleneck 逐级反向传播（逆序）
+        // 拓扑：split_b -> block_0 -> block_1 -> ... -> block_{n-1} -> concat
+        // 反向时需将当前块的输入梯度累加到前一块的输出梯度上
         for (int bi = n_blocks_ - 1; bi >= 0; --bi) {
             std::vector<float> block_vec(
                 block_grads + static_cast<size_t>(bi) * per_batch_block,
                 block_grads + static_cast<size_t>(bi + 1) * per_batch_block);
             std::vector<float> block_grad_input;
             blocks_[bi].backward(block_vec, block_grad_input, batch_size);
-            for (size_t i = 0; i < per_batch_block; ++i) {
-                split_b[i] += block_grad_input[i];
+
+            if (bi > 0) {
+                // 当前块输入梯度 = 前一块输出梯度，累加到对应区域
+                float* prev_grad = block_grads + static_cast<size_t>(bi - 1) * per_batch_block;
+                for (size_t i = 0; i < per_batch_block; ++i) {
+                    prev_grad[i] += block_grad_input[i];
+                }
+            } else {
+                // 第一块输入梯度累加到 split_b
+                for (size_t i = 0; i < per_batch_block; ++i) {
+                    split_b[i] += block_grad_input[i];
+                }
             }
         }
 
@@ -715,7 +767,22 @@ public:
         }
 
         // 5. cv1 反向传播
+        // === DIAG ===
+        {
+            size_t nz = 0; float mx = 0.0f;
+            for (float g : parts) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
+            printf("[DIAG-C2F-INTERNAL] cv1_bwd_input parts: size=%zu nonzero=%zu max_abs=%.6f full_in_empty=%d full_out_empty=%d\n",
+                   parts.size(), nz, mx,
+                   (int)cv1_->full_input.empty(), (int)cv1_->full_output.empty());
+        }
         cv1_->backward(parts, &grad_input, batch_size);
+        // === DIAG ===
+        {
+            size_t nz = 0; float mx = 0.0f;
+            for (float g : grad_input) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
+            printf("[DIAG-C2F-INTERNAL] cv1_bwd_output grad_input: size=%zu nonzero=%zu max_abs=%.6f\n",
+                   grad_input.size(), nz, mx);
+        }
     }
     
     void update_weights(float learning_rate) {
@@ -759,7 +826,37 @@ public:
         count += cv2_->weights.size() + cv2_->bias.size();
         return count;
     }
-    
+
+    // 收集所有可训练参数（顺序：cv1 -> blocks -> cv2）
+    void collect_parameters(std::vector<float>& out) const {
+        out.insert(out.end(), cv1_->weights.begin(), cv1_->weights.end());
+        out.insert(out.end(), cv1_->bias.begin(), cv1_->bias.end());
+        for (const auto& block : blocks_) {
+            block.collect_parameters(out);
+        }
+        out.insert(out.end(), cv2_->weights.begin(), cv2_->weights.end());
+        out.insert(out.end(), cv2_->bias.begin(), cv2_->bias.end());
+    }
+
+    // 从 params 的 offset 位置加载参数，offset 会被递增
+    void load_parameters(const std::vector<float>& params, size_t& offset) {
+        auto copy = [&](std::vector<float>& dst, size_t n) {
+            if (offset + n > params.size()) {
+                print(MES::_err, "<c2f> load_parameters 越界: offset={}, n={}, size={}", offset, n, params.size());
+                return;
+            }
+            dst.assign(params.begin() + offset, params.begin() + offset + n);
+            offset += n;
+        };
+        copy(cv1_->weights, cv1_->weights.size());
+        copy(cv1_->bias, cv1_->bias.size());
+        for (auto& block : blocks_) {
+            block.load_parameters(params, offset);
+        }
+        copy(cv2_->weights, cv2_->weights.size());
+        copy(cv2_->bias, cv2_->bias.size());
+    }
+
     int get_in_channels() const { return in_channels_; }
     int get_out_channels() const { return out_channels_; }
     int get_output_height() const { return input_height_; }
@@ -834,7 +931,10 @@ private:
         release_old_buffers();
         buf_capacity_ = required_capacity;
 
+        // 更新 memory_token_ 预算（release_old_buffers 已释放旧池，可安全重赋值）
         size_t alloc_bytes = required_capacity * sizeof(float);
+        memory_token_ = runtime::memory::MemoryToken("c2f_layer", alloc_bytes * 2);
+
         buf_pool_split_a_ = std::make_unique<runtime::memory::BufferPool>(memory_token_, alloc_bytes, 1);
         buf_pool_split_b_ = std::make_unique<runtime::memory::BufferPool>(memory_token_, alloc_bytes, 1);
 

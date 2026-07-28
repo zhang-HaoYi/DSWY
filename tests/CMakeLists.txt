@@ -195,6 +195,15 @@ mylib_add_executable(
 target_compile_options(test_yolov8_backward_dag PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_yolov8_backward_dag COMMAND test_yolov8_backward_dag)
 
+# YOLOv8 反向传播轻量验证（真实 YAML + 小输入，快速验证权重更新）
+mylib_add_executable(
+    NAME test_yolov8_backward_check
+    SOURCES test_yolov8_backward_check.cpp
+    DEPENDS ai_network ai_network_gpu debug_test
+)
+target_compile_options(test_yolov8_backward_check PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_yolov8_backward_check COMMAND test_yolov8_backward_check)
+
 # YOLOv8 weight_update_dag 权重更新 DAG 并行调度测试
 mylib_add_executable(
     NAME test_yolov8_weight_update_dag

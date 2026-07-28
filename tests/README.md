@@ -6,13 +6,41 @@
 
 ```
 tests/
-├── test_yolov8.cpp      # YOLOv8 GPU 训练完整测试
-├── test_ai_network.cpp  # AI 网络基础测试
-├── test_ndjson.cpp      # NDJSON 数据集加载测试
-└── ...                  # 其他模块测试
+├── test_yolov8.cpp                  # YOLOv8 GPU 训练完整测试
+├── test_yolov8_backward_check.cpp   # YOLOv8 反向传播轻量验证
+├── test_ai_network.cpp              # AI 网络基础测试
+├── test_ndjson.cpp                  # NDJSON 数据集加载测试
+└── ...                              # 其他模块测试
 ```
 
 ## 测试程序说明
+
+### test_yolov8_backward_check - YOLOv8 反向传播轻量验证
+
+**功能**：从 `test_yolov8` 中拆分出的轻量反向传播验证程序，不依赖数据集和 RHI/GPU 后端，快速验证 YOLOv8 网络在一次前向-反向-更新后权重是否发生变化。
+
+**用法**：
+```bash
+test_yolov8_backward_check [yaml_path]
+```
+
+**参数**：
+- `yaml_path`: YOLOv8 网络配置文件路径（默认：`E:\文档\work_space\C++\My_lib\res\yolov8.yaml`）
+
+**验证内容**：
+- 使用真实 `yolov8.yaml` 构建网络
+- 输入尺寸 320x320，batch=1
+- 前向传播后构造均匀初始梯度（0.01）
+- 调用 `backward_dag()` + `weight_update_dag()`
+- 断言：参数更新量 `sum_abs_diff > 1e-6`，等效 `|dw| > 1e-3`，无 NaN/Inf
+
+**测试结果示例**：
+| 指标 | 数值 |
+|------|------|
+| 参数总量 | 49,468,160 |
+| 更新前后绝对差之和 | 0.071681 |
+| 等效 \|dw\| 之和 | 71.680588 |
+| 结果 | PASS |
 
 ### test_yolov8 - YOLOv8 GPU 训练完整测试
 

@@ -2,8 +2,22 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.0
-**更新日期**: 2026-07-27
+**最新版本**: 1.13.1
+**更新日期**: 2026-07-28
+
+---
+
+## [2026-07-28] - **YOLOv8 反向传播轻量验证 + 测试框架关系比较修复**
+
+### 🚀 新功能
+- **新增 `test_yolov8_backward_check` 轻量验证程序**：从 `test_yolov8` 中拆分出独立的反向传播验证入口，使用真实 `yolov8.yaml` + 320x320 小输入，单次前向→均匀梯度→`backward_dag`→`weight_update_dag`，快速验证权重是否更新、无 NaN/Inf
+- **YOLOv8 网络参数收集完整化**：`yolov8_network::get_parameters()`/`set_parameters()` 支持 CONV/C2F/SPPF 全层参数聚合；C2F/SPPF 新增 `collect_parameters()`/`load_parameters()` 接口，避免参数序列化遗漏
+
+### 🐛 Bug 修复
+- **debug::test 关系比较宏按字符串比较 (P0)**：`DEBUG_EXPECT_GT/LT/GE/LE` 将实际值转字符串后按字典序比较，导致 `0.0716806 > 1e-6` 被误判为失败。修复为字符串比较失败后回退 `std::stod` 数值比较；`DEBUG_EXPECT_EQ` 同步支持数值相等回退
+
+### 🔧 代码改进
+- **C2F/SPPF 默认激活函数调整为 Leaky ReLU**：减少 ReLU 死神经元导致的梯度断流，改善深层网络梯度传播
 
 ---
 

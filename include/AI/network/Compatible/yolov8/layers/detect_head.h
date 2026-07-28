@@ -432,46 +432,48 @@ public:
     }
     
     // 反向传播
+    // grad_output 布局：per-sample [s0_scale0, s0_scale1, s0_scale2, s1_scale0, ...]
+    // 每个 sample 的 raw output = concat(scale0, scale1, scale2)
+    // 输出 grad_inputs[i] 布局：per-scale [batch/s0, batch/s1, batch/s2]
     void backward(const std::vector<float>& grad_output,
                   std::vector<std::vector<float>>& grad_inputs,
                   int batch_size) {
         grad_inputs.resize(input_shapes_.size());
 
-        print(MES::_log, "[DETECT backward] 开始 input_shapes_.size={}", input_shapes_.size());
-
-        // 按输入形状计算梯度分割（不依赖成员变量，线程安全）
-        size_t offset = 0;
+        // 计算每个 sample 中每个 scale 的大小
+        std::vector<size_t> scale_sizes(input_shapes_.size());
+        size_t per_sample_total = 0;
         for (size_t i = 0; i < input_shapes_.size(); ++i) {
             int c = std::get<0>(input_shapes_[i]);
             int h = std::get<1>(input_shapes_[i]);
             int w = std::get<2>(input_shapes_[i]);
-            size_t size = static_cast<size_t>(batch_size) * c * h * w;
-
-            print(MES::_log, "[DETECT backward] 处理输入{} c={} h={} w={} size={}", i, c, h, w, size);
-
-            // 防御性检查：限制单个梯度向量大小
-            const size_t MAX_GRAD_SIZE = 100000000;  // 100MB上限
-            if (size > MAX_GRAD_SIZE) {
-                print(MES::_war, "[DETECT backward] 梯度向量过大，限制为{}MB", MAX_GRAD_SIZE / 1000000);
-                size = MAX_GRAD_SIZE;
-            }
-
-            // 使用resize替代assign避免一次性大块分配
-            grad_inputs[i].clear();
-            grad_inputs[i].reserve(size);
-
-            size_t copy_size = std::min(size, static_cast<size_t>(grad_output.size()) - std::min(offset, grad_output.size()));
-            if (offset < grad_output.size() && copy_size > 0) {
-                grad_inputs[i].assign(
-                    grad_output.begin() + static_cast<ptrdiff_t>(offset),
-                    grad_output.begin() + static_cast<ptrdiff_t>(offset + copy_size)
-                );
-            }
-
-            offset += static_cast<size_t>(batch_size) * c * h * w;
+            scale_sizes[i] = static_cast<size_t>(c) * h * w;
+            per_sample_total += scale_sizes[i];
         }
 
-        print(MES::_log, "[DETECT backward] 完成");
+        // 分配输出缓冲区（per-scale 布局）
+        for (size_t i = 0; i < input_shapes_.size(); ++i) {
+            grad_inputs[i].resize(static_cast<size_t>(batch_size) * scale_sizes[i], 0.0f);
+        }
+
+        // 按 sample 遍历，将每个 sample 的 scale 切片写到对应位置
+        for (int b = 0; b < batch_size; ++b) {
+            size_t sample_offset = static_cast<size_t>(b) * per_sample_total;
+            for (size_t si = 0; si < input_shapes_.size(); ++si) {
+                size_t src_start = sample_offset;
+                for (size_t k = 0; k < si; ++k) src_start += scale_sizes[k];
+                size_t dst_start = static_cast<size_t>(b) * scale_sizes[si];
+
+                if (src_start + scale_sizes[si] <= grad_output.size() &&
+                    dst_start + scale_sizes[si] <= grad_inputs[si].size()) {
+                    std::copy(
+                        grad_output.begin() + static_cast<ptrdiff_t>(src_start),
+                        grad_output.begin() + static_cast<ptrdiff_t>(src_start + scale_sizes[si]),
+                        grad_inputs[si].begin() + static_cast<ptrdiff_t>(dst_start)
+                    );
+                }
+            }
+        }
     }
     
     // 获取配置
@@ -563,12 +565,17 @@ public:
         float dav_dw = alpha * dv_dw + v * dalpha_dw;
         float dav_dh = alpha * dv_dh + v * dalpha_dh;
 
-        // 合成梯度：dloss/d(var) = d(1-iuo + d²/c² + αv)/d(var)
+        // 合成梯度：dloss/d(var) = d(1-iou + d²/c² + αv)/d(var)
         // 其中 d(iou)/dx ≈ 0（近似），∂iou/∂w, ∂iou/∂h 为小量忽略
         grad[0] = dcx;
         grad[1] = dcy;
-        grad[2] = (std::exp(pw) - std::exp(tw)) / 100.0f + dav_dw;
-        grad[3] = (std::exp(ph) - std::exp(th)) / 100.0f + dav_dh;
+        // clamp exp 防止溢出到 inf（pw/ph 可能较大导致 exp 溢出）
+        float exp_pw = std::exp(std::min(pw, 20.0f));
+        float exp_ph = std::exp(std::min(ph, 20.0f));
+        float exp_tw = std::exp(std::min(tw, 20.0f));
+        float exp_th = std::exp(std::min(th, 20.0f));
+        grad[2] = (exp_pw - exp_tw) / 100.0f + dav_dw;
+        grad[3] = (exp_ph - exp_th) / 100.0f + dav_dh;
         
         return loss;
     }
@@ -1218,6 +1225,11 @@ public:
                 }
             }
         } // end for each anchor
+
+        // 防御：clamp 任何 inf/NaN 梯度，防止传播到整个网络
+        for (size_t i = 0; i < grad.size(); ++i) {
+            if (!std::isfinite(grad[i])) grad[i] = 0.0f;
+        }
 
         // --- 归一化 loss 值 ---
         // L_box = box_weight * Σ ciou_i * wf_i * taa_w_i         (Σ taa_w = 1)

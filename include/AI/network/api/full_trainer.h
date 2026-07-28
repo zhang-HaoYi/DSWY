@@ -227,8 +227,18 @@ private:
                             inputs.push_back(std::move(resized));
                             stbi_image_free(px);
 
-                            // 目标数据：[class_id, x, y, w, h]
-                            targets.push_back(s.target);
+                            // 目标数据：将原始图像坐标的 bbox 缩放到 resized 空间
+                            // COCO bbox: [class_id, x, y, w, h]（原始像素坐标）
+                            // 模型锚点在 resized 640×640 空间，目标必须匹配
+                            float scale_x = static_cast<float>(target_width)  / static_cast<float>(w);
+                            float scale_y = static_cast<float>(target_height) / static_cast<float>(h);
+                            targets.push_back({
+                                s.target[0],
+                                s.target[1] * scale_x,
+                                s.target[2] * scale_y,
+                                s.target[3] * scale_x,
+                                s.target[4] * scale_y
+                            });
                             continue;
                         }
                     }
@@ -252,25 +262,27 @@ private:
                 continue;
             }
 
-            // 传统特征数据：保持原有逻辑
-            float img_w = std::max(1.0f, s.input[1]) / 1000.0f;
-            float img_h = std::max(1.0f, s.input[2]) / 1000.0f;
-
+            // 传统特征数据：输出绝对像素坐标 [class_id, cx, cy, w, h]
+            // 与 COCO 路径保持一致，供 compute_yolov8_loss_with_raw 使用
             int cat_id = static_cast<int>(s.target[0]);
             float x_min = s.target[1];
             float y_min = s.target[2];
             float bbox_w = s.target[3];
             float bbox_h = s.target[4];
-            float img_width_px = std::max(1.0f, s.input[1]);
-            float img_height_px = std::max(1.0f, s.input[2]);
 
-            inputs.push_back({s.input[0] / 1000.0f, img_w, img_h});
+            // 中心点坐标（绝对像素）
+            float cx = x_min + bbox_w / 2.0f;
+            float cy = y_min + bbox_h / 2.0f;
+
+            inputs.push_back({s.input[0] / 1000.0f,
+                              std::max(1.0f, s.input[1]) / 1000.0f,
+                              std::max(1.0f, s.input[2]) / 1000.0f});
             targets.push_back({
-                static_cast<float>(cat_id) / 10.0f,
-                x_min / img_width_px,
-                y_min / img_height_px,
-                bbox_w / img_width_px,
-                bbox_h / img_height_px
+                static_cast<float>(cat_id),
+                cx,
+                cy,
+                bbox_w,
+                bbox_h
             });
         }
     }

@@ -59,6 +59,9 @@ Commands: bench, train, infer, model, image, camera, test, chat
 3. Detect backward: 梯度反分割 — 将 concat 梯度按特征图大小切分
 4. 损失函数: 新增 CIoU、DFL、BCE 三类损失函数
 5. 训练管线: 完整前向→损失→反向→权重更新
+6. 轻量验证: 新增 `test_yolov8_backward_check`，从 `test_yolov8` 拆分，独立验证单次前向-反向-更新后权重变化
+7. 激活函数: C2F/SPPF 默认使用 Leaky ReLU，缓解 ReLU 死神经元导致的梯度断流
+8. 参数序列化: `yolov8_network` 支持 CONV/C2F/SPPF 全层参数聚合，C2F/SPPF 新增 `collect_parameters`/`load_parameters`
 
 ---
 

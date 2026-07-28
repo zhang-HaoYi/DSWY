@@ -36,13 +36,13 @@ public:
         // CV1: 通道压缩
         cv1_ = std::make_unique<AI::network::layers::conv2d_layer>(
             in_channels, hidden_channels_, 1, 1, 0,
-            AI::network::core::_RELU
+            AI::network::core::_LEAKY_RELU
         );
-        
+
         // CV2: 通道恢复（输入为4倍hidden_channels）
         cv2_ = std::make_unique<AI::network::layers::conv2d_layer>(
             hidden_channels_ * 4, out_channels, 1, 1, 0,
-            AI::network::core::_RELU
+            AI::network::core::_LEAKY_RELU
         );
     }
     
@@ -447,6 +447,30 @@ public:
     size_t get_param_count() const {
         return cv1_->weights.size() + cv1_->bias.size() +
                cv2_->weights.size() + cv2_->bias.size();
+    }
+
+    // 收集所有可训练参数（顺序：cv1 -> cv2）
+    void collect_parameters(std::vector<float>& out) const {
+        out.insert(out.end(), cv1_->weights.begin(), cv1_->weights.end());
+        out.insert(out.end(), cv1_->bias.begin(), cv1_->bias.end());
+        out.insert(out.end(), cv2_->weights.begin(), cv2_->weights.end());
+        out.insert(out.end(), cv2_->bias.begin(), cv2_->bias.end());
+    }
+
+    // 从 params 的 offset 位置加载参数，offset 会被递增
+    void load_parameters(const std::vector<float>& params, size_t& offset) {
+        auto copy = [&](std::vector<float>& dst, size_t n) {
+            if (offset + n > params.size()) {
+                print(MES::_err, "<sppf> load_parameters 越界: offset={}, n={}, size={}", offset, n, params.size());
+                return;
+            }
+            dst.assign(params.begin() + offset, params.begin() + offset + n);
+            offset += n;
+        };
+        copy(cv1_->weights, cv1_->weights.size());
+        copy(cv1_->bias, cv1_->bias.size());
+        copy(cv2_->weights, cv2_->weights.size());
+        copy(cv2_->bias, cv2_->bias.size());
     }
 
     int get_in_channels() const { return in_channels_; }

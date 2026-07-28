@@ -70,11 +70,12 @@ protected:
     }
 
     // 构建带 Concat 的 YOLOv8 网络（测试多输入层反向传播）
+    // 拓扑：Conv(3→16) → C2f(16→16) → Conv(16→32, s=2) → Upsample(s=2) → Concat(-3, -1) → C2f(48→32)
+    // Conv 下采样到 16x16 后再上采样回 32x32，保证 skip (C2f1) 与主路径空间尺寸一致。
     yolov8_network build_concat_network(int in_h = 32, int in_w = 32) {
         parser::model_config cfg;
         cfg.nc = 2;
 
-        // Conv(3→16) → C2f(16→16) → Conv(16→32) → Upsample → Concat(-3, -1) → C2f(48→32)
         parser::layer_config conv1;
         conv1.type = "Conv";
         conv1.args = {16, 3, 1};
@@ -90,17 +91,19 @@ protected:
 
         parser::layer_config conv2;
         conv2.type = "Conv";
-        conv2.args = {32, 3, 1};
+        conv2.args = {32, 3, 2};  // stride=2，空间尺寸减半（32x32 → 16x16）
         conv2.from = {"-1"};
         cfg.head.push_back(conv2);
 
         parser::layer_config upsample;
         upsample.type = "nn.Upsample";
-        upsample.args = {2};
+        upsample.args = {2};  // 16x16 → 32x32
         upsample.from = {"-1"};
         cfg.head.push_back(upsample);
 
-        // Concat: from = [-3, -1] → 拼接 C2f1 的输出和 Upsample 的输出
+        // Concat: from=[-3, -1]
+        // 当前层为 head 第 2 层（总索引 4），-3 指向 C2f1（索引 1），-1 指向 Upsample（索引 3）。
+        // C2f1 输出 [16,32,32]，Upsample 输出 [32,32,32]，可在通道维度拼接为 [48,32,32]。
         parser::layer_config concat;
         concat.type = "Concat";
         concat.args = {1};  // dim=1 (channel)

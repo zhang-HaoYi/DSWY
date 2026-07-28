@@ -6,10 +6,10 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.13.0 (2026-07-27) |
-| 活跃开发 | **Runtime 模块**：内存池 + 线程池统一架构；三层内存分配器（MemoryToken / MemoryAllocator / BufferPool + Arena + TypedPool）；向后兼容转发 |
+| 最新版本 | 1.13.1 (2026-07-28) |
+| 活跃开发 | **YOLOv8 反向传播轻量验证**：新增 `test_yolov8_backward_check`，从 `test_yolov8` 拆分出独立反向传播验证入口；修复 `debug::test` 关系比较宏字符串比较缺陷 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
-| 已知问题 | **YOLOv8 训练 Loss 已修复**：完整 CIoU + BCE + DFL 多任务损失已实现；**反向传播 Bug 已修复**：bottleneck 残差梯度丢失 + C2F merge 布局错误 + route_gradient 梯度覆盖；**SPPF backward 重跑 forward_cpu**：每次 backward 完整重算 cv1+pool+cv2，性能黑洞待优化 |
+| 已知问题 | **YOLOv8 训练 Loss 已修复**：完整 CIoU + BCE + DFL 多任务损失已实现；**反向传播 Bug 已修复**：bottleneck 残差梯度丢失 + C2F merge 布局错误 + route_gradient 梯度覆盖；**SPPF backward 重跑 forward_cpu**：每次 backward 完整重算 cv1+pool+cv2，性能黑洞待优化；部分深层 C2F 分支仍存在零梯度，需进一步排查激活与权重初始化 |
 
 ## 当前里程碑
 
