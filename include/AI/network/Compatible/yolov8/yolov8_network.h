@@ -1088,9 +1088,10 @@ inline void yolov8_network::register_dag_forward_detect(int li,
     if (training_) {
         // 训练模式：使用 prepare_fn + subtask_fn（batch级切片）
         auto& sched = AI::network::core::ai_scheduler::get_instance();
-        // Detect 层输出通道数：nc * 4 + nc（box + cls），空间尺寸取第一个输入特征图
-        int detect_out_channels = detect->get_num_classes() * 4 + detect->get_num_classes();
-        int detect_spatial = detect->get_output_height() * detect->get_output_width();
+        // Detect 层输出通道数：nc * 4 + nc（box + cls），空间尺寸从 layer 定义获取
+        auto& layer_def_detect = this->layers_[static_cast<size_t>(li)];
+        int detect_out_channels = layer_def_detect.channels;  // 已在 build 时设置为 nc * 4 + nc
+        int detect_spatial = layer_def_detect.height * layer_def_detect.width;
         int num_subtasks = sched.bitmap().decide_subtask_count(detect_out_channels, batch_size, detect_spatial);
         auto subtask_done = std::make_shared<std::atomic<int>>(0);
 
