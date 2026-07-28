@@ -46,7 +46,10 @@ public:
 
     // 根据当前负载建议切片数（供 dag_scheduler/conv_layer 使用）
     // 当 intra 堆积过多时减少切片，避免池队列过深
-    int decide_subtask_count(int out_channels) const;
+    // @param out_channels  输出通道数
+    // @param batch_size    批次大小（默认1，向下兼容）
+    // @param spatial_size  每个样本的空间尺寸 H*W（默认1，向下兼容）
+    int decide_subtask_count(int out_channels, int batch_size = 1, int spatial_size = 1) const;
 
 private:
     size_t core_threads_ = 0;

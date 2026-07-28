@@ -38,23 +38,30 @@ void bitmap_manager::on_task_submitted(task_tag submitted_tag) {
     }
 }
 
-int bitmap_manager::decide_subtask_count(int out_channels) const {
-    // 基础切片数：每 core_threads 个输出通道至少一个切片（每线程一个切片）
+int bitmap_manager::decide_subtask_count(int out_channels, int batch_size, int spatial_size) const {
+    // 1. 基础切片：按核心线程数
     int base_slices = std::max(1, static_cast<int>((out_channels + core_threads_ - 1) / core_threads_));
 
-    // 当 intra 堆积过多时减少切片数，避免池队列过深
+    // 2. 工作量约束：每个线程至少处理 min_work_per_slice 个元素
+    //    低于阈值则减少切片，避免调度开销 > 计算收益
+    int total_elements = batch_size * out_channels * spatial_size;
+    int min_work_per_slice = static_cast<int>(core_threads_) * 512;  // 每线程最少512个float
+    int max_slices = std::max(1, total_elements / min_work_per_slice);
+
+    // 3. 取两者较小值
+    int slices = std::min(base_slices, max_slices);
+
+    // 4. 原有intra堆积调整（保留）
     size_t intra_pending = pending_intra_tasks_.load(std::memory_order_relaxed);
     size_t core = core_threads_;
 
     if (intra_pending > core * 4) {
-        // 堆积严重：减少到一半的切片数
-        return std::max(1, base_slices / 2);
+        slices = std::max(1, slices / 2);
     } else if (intra_pending > core * 2) {
-        // 中度堆积：减少 25%
-        return std::max(1, base_slices * 3 / 4);
+        slices = std::max(1, slices * 3 / 4);
     }
 
-    return base_slices;
+    return slices;
 }
 
 } // namespace core
