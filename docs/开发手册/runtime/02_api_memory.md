@@ -21,6 +21,7 @@ class MemoryToken {
 public:
     MemoryToken(const char* name, size_t budget);
     MemoryToken create_child(const char* name, size_t budget);
+    bool expand_budget(size_t extra);
     void* allocate(size_t size, size_t alignment = alignof(std::max_align_t));
     void  deallocate(void* ptr, size_t size);
     const char* name() const;
@@ -36,7 +37,8 @@ public:
 | 方法 | 说明 |
 |------|------|
 | `MemoryToken(name, budget)` | 构造令牌，指定名称和预算（字节） |
-| `create_child(name, budget)` | 创建子令牌，预算从父令牌扣除 |
+| `create_child(name, budget)` | 创建子令牌，预算从父令牌扣除；子令牌销毁时强制释放内存并归还全部 budget_ |
+| `expand_budget(extra)` | 扩容预算，空间不够时自动向父令牌级联请求 |
 | `allocate(size, alignment)` | 分配内存，超预算返回 nullptr |
 | `deallocate(ptr, size)` | 释放内存，归还预算 |
 | `name()` | 获取令牌名称 |
@@ -59,6 +61,16 @@ if (ptr) {
 
 // 创建子令牌
 auto child = token.create_child("conv_layer", 64 * 1024 * 1024);
+
+// 扩容
+token.expand_budget(256 * 1024 * 1024);  // 扩256MB
+
+// 子令牌自动归还
+{
+    auto child = token.create_child("layer", 64 * 1024 * 1024);
+    // 使用 child...
+}
+// child 析构后，token 的预算自动恢复
 ```
 
 ---
