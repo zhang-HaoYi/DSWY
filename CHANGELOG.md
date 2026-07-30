@@ -2,8 +2,78 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.1
-**更新日期**: 2026-07-28
+**最新版本**: 1.13.4
+**更新日期**: 2026-07-30
+
+---
+
+## [2026-07-30] - **MemoryToken 扩容 + 子令牌归还功能**
+
+### 🚀 新功能
+- **expand_budget()**：允许预算扩容（不缩容），空间不够时自动向父令牌级联请求
+- **子令牌析构自动归还**：子令牌销毁时强制释放所有活跃内存（`_aligned_free`），并归还全部 `budget_` 给父令牌
+- **多级嵌套级联**：支持 grandchild → child → parent 级联扩容和归还
+- **活跃分配跟踪**：`live_allocs_` 映射追踪所有 `allocate()` 返回的指针，析构时强制释放
+
+### 🐛 Bug 修复
+- **give_budget_to 重入锁 bug**：持锁时调用 `available()` 导致 Windows 上不可重入死锁，修复为内联计算 `budget_ - allocated_`
+
+### 🔧 代码改进
+- `create_child()` 建立 `parent_` 反向引用
+- 移动构造/赋值保留 `parent_` 和 `live_allocs_`
+- 更新 API 文档（`02_api_memory.md`）
+- 9/9 测试通过
+
+---
+
+## [2026-07-30] - **YOLOv8 训练坐标/损失/梯度全链路修复 + Letterbox 标准化 + NMS 对齐**
+
+### 🚀 新功能
+- **训练/验证预处理标准 Letterbox**：`full_trainer.h` 和 `network.h` 验证路径均使用 `yolo_preprocessor` 的 letterbox（保持宽高比 + 黑色填充），替代原来的直接 resize 拉伸
+- **训练目标坐标变换**：COCO bbox 经 letterbox 变换后保持在像素空间（0-640），与 `compute_yolov8_loss_with_raw` 中 pred_boxes 的像素空间对齐
+
+### 🐛 Bug 修复（P0）
+- **坐标空间不匹配（P0）**：`full_trainer.h` 和 `network.h` 中训练/验证目标被错误归一化到 [0,1] 空间，但 `compute_yolov8_loss_with_raw` 中 pred_boxes 在像素空间（0-640），导致 IoU 计算几乎为0，TAL 仅匹配5个正样本，box_loss/dfl_loss 全为0。修复：去掉 `/target_width` 和 `/640.0f` 归一化
+- **focal_loss target=0 梯度符号反转（P0）**：`detect_head.h` 中 `focal_loss()` 对 target=0 的梯度公式完全错误——`-(1-p)` 应为 `+p`，gamma 项系数 `p` 应为 `(1-p)`。导致负样本梯度方向反转，cls_loss 从14→173→5899→8400爆炸式增长。修复：`g = alpha * p^gamma * (p - gamma*(1-p)*log(1-p))`
+- **Loss 未除以 num_pos（P0）**：`compute_yolov8_loss_with_raw` 中 box/cls/dfl 三个 loss 仅除以 batch_size，未除以 num_pos（Ultralytics 官方除以 `target_scores_sum`），导致 cls loss 偏大 num_pos 倍。修复：`pos_norm = 1/num_pos`，loss 归一化 `loss = sum / num_pos * weight`
+- **NMS IoU 计量标准错误（P1）**：`nms.h` / `detect_head.h` 中 NMS 使用 CIoU（含中心距离+宽高比惩罚），但 Ultralytics 官方 NMS 使用标准 IoU。CIoU 的额外惩罚导致抑制行为偏离官方，产生废框。修复：`nms.h` / `nms_by_class` / `post_process` / `batch_nms` 默认 IoU 类型从 `CIOU` 改为 `IOU`
+- **NMS 前缺少边界框裁剪（P1）**：DFL 解码后的检测框未裁剪到图像边界，超出范围的框影响 IoU 计算准确性。修复：`forward_inference_cpu` 和 `forward_inference_gpu` 在 NMS 前添加 `clip_bbox`（`[0, img_w] × [0, img_h]`），`forward_inference` 新增 `img_w/img_h` 参数透传至两个后端
+- **推理路径通道维度不匹配（P0）**：`forward_inference_cpu` 直接按 backbone 输出通道（如 256ch）索引特征图，但数据布局假设 `reg_max*4 + num_classes`（如 84ch）。256≠84 导致索引偏移，读到垃圾值，sigmoid 后置信度出现 50-60 异常值。根因：training 路径有 cv2/cv3 1×1 conv 投影（256→144），inference 路径跳过了这步。修复：`forward_inference_cpu` 在 `conv_heads_initialized_` 时先用 `conv1x1_forward` + cv2/cv3 投影再索引；GPU 路径有 conv heads 时回退 CPU
+
+### 🔧 代码改进
+- **调试输出条件化**：`[DIAG-RAW-LOGITS]`、`[DIAG-dL/dpred]`、`[DIAG-TRAIN]`、`[Grad Debug]`、`[Loss Debug]`、`[Loss Config]` 等诊断输出统一包裹 `debug::show_all_debug()`，默认不输出，通过 `yolov8_network::set_show_all_debug(true)` 开启
+- **`pos_norm` 语义对齐 Ultralytics**：从固定 `1.0f` 改为 `1.0f / max(num_pos, 1)`，梯度归一化与 loss 归一化一致
+
+---
+
+## [2026-07-30] - **推理后处理配置化 + 训练 Loss 三分类拆分**
+
+### 🚀 新功能
+- **推理后处理参数可配置**：`detect_config` / `full_training_config` 新增 `conf_threshold`（置信度阈值，默认 0.25）、`iou_threshold`（NMS IoU 阈值，默认 0.45）、`max_detections`（最大检测数/Top-K，默认 300）。`train_loop` 通过 `set_postprocess_config()` 传递到 `detect_head`，NMS 后自动按置信度排序截断
+- **训练 Loss 三分类拆分**：`train_result` / `training_history` 新增 `box_loss`、`cls_loss`、`dfl_loss` 字段。`compute_yolov8_loss_with_raw` 和 `compute_yolov8_loss_batch_with_raw` 通过输出参数返回分量。epoch/batch 日志打印 `Box / Cls / Dfl / Total`，CSV 表头新增 `box_loss,cls_loss,dfl_loss`
+
+### 🔧 修复
+- **`detect_head::set_config()`**：新增配置更新方法，支持运行时修改后处理参数
+
+---
+
+## [2026-07-30] - **训练日志简化 + 余弦退火开关 + Loss 归一化修复**
+
+### 🚀 新功能
+- **`full_training_config::cosine_annealing` 开关**：新增 `bool cosine_annealing = true`，控制学习率调度器类型。`true`=余弦退火（默认），`false`=固定学习率（CONSTANT）；`warmup_epochs > 0` 时使用 `WARMUP_CONSTANT`（预热后固定）而非 `LINEAR_WARMUP`（预热后余弦）
+- **新增 `warmup_constant_lr` 调度器**：线性预热 `warmup_steps` 步后保持 `base_lr` 不变，用于 `warmup_epochs > 0 && cosine_annealing = false` 场景
+- **训练日志单行输出**：epoch 级日志从 5 行合并为 1 行 `Epoch | Loss | Fwd Bwd | time | lr`，移除 `network.h` 冗余的 `训练完成` / `[已完成批次]` 输出
+
+### 🐛 Bug 修复
+- **batch train loss 双重除法 (P0)**：`compute_yolov8_loss_batch_with_raw` 已返回 `total_loss / actual_samples`，但 batch train 又除了一次 `cur_bs`，导致 loss = `总loss / cur_bs²`。移除多余除法
+- **`compute_yolov8_loss_batch_with_raw` 新增 `actual_samples` 参数**：显式传入实际加载样本数（大批次尾部 `cur_bs < batch_size`），loss 和 grad 统一除以 `actual_samples`，单/多样本调用路径一致
+
+### 🔧 代码改进
+- **`test_message_fmt` 格式同步**：yolov8 batch 日志格式测试用例更新为新格式
+- **DFL 梯度诊断修复**：`[Grad Debug]` 中 `dfl_grad_sum`/`dfl_grad_max` 初始化后从未更新，导致 DFL 梯度永远显示 0。改为在 DFL CE 梯度写入 `grad[]` 前直接累积 `dfl_ce_grad_sum`/`dfl_ce_grad_max`/`dfl_ce_nz`
+- **梯度裁剪阈值合并到 `full_training_config`**：新增 `grad_clip_norm = 100.0f` 字段；`train_loop` 通过 `get_impl<yolov8_network>()->set_max_grad_norm()` 传递；两个 `train()` 函数统一使用 `max_grad_norm_` 替代 `loss_cfg.grad_clip_norm`
+- **`get_current_lr` 余弦退火分母修复**：从硬编码 `100.0f` 改为 `total_epochs - warmup_epochs`，新增 `total_epochs` 参数
+- **`test_yolov8` 参数对齐官方**：`learning_rate=0.01`、`warmup_epochs=50`、`epochs=200`
 
 ---
 

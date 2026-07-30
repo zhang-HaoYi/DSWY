@@ -6,16 +6,16 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.13.1 (2026-07-28) |
-| 活跃开发 | **YOLOv8 反向传播轻量验证**：新增 `test_yolov8_backward_check`，从 `test_yolov8` 拆分出独立反向传播验证入口；修复 `debug::test` 关系比较宏字符串比较缺陷 |
+| 最新版本 | 1.13.4 (2026-07-30) |
+| 活跃开发 | **YOLOv8 训练全链路修复 + Letterbox 标准化 + NMS 对齐**：坐标空间对齐、focal_loss 梯度修正、loss/梯度 num_pos 归一化、letterbox 预处理+目标变换、调试输出条件化、NMS IoU 标准化+裁剪、推理通道投影修复 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
-| 已知问题 | **YOLOv8 训练 Loss 已修复**：完整 CIoU + BCE + DFL 多任务损失已实现；**反向传播 Bug 已修复**：bottleneck 残差梯度丢失 + C2F merge 布局错误 + route_gradient 梯度覆盖；**SPPF backward 重跑 forward_cpu**：每次 backward 完整重算 cv1+pool+cv2，性能黑洞待优化；部分深层 C2F 分支仍存在零梯度，需进一步排查激活与权重初始化 |
+| 已知问题 | **YOLOv8 训练坐标/损失/梯度全链路已修复**：letterbox 预处理+目标变换（像素空间对齐）、focal_loss target=0 梯度符号修正、loss/梯度 num_pos 归一化；**NMS 已对齐 Ultralytics**：IoU 从 CIoU 改为标准 IoU、NMS 前添加边界框裁剪；**推理通道投影已修复**：inference 路径跳过 cv2/cv3 conv heads 导致 256ch→84ch 索引偏移，已添加投影；**SPPF backward 重跑 forward_cpu**：每次 backward 完整重算 cv1+pool+cv2，性能黑洞待优化；部分深层 C2F 分支仍存在零梯度，需进一步排查激活与权重初始化 |
 
 ## 当前里程碑
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
-| **Runtime 模块：内存池 + 线程池统一架构** | ✅ | **三层内存分配器**：MemoryToken（预算控制 + uid::UID）→ MemoryAllocator（全局池）→ BufferPool / Arena / TypedPool；**Runtime 统一入口**：协调线程池和内存池；**向后兼容**：thread::thread_pool 接口保持不变；20+ 测试用例 |
+| **Runtime 模块：内存池 + 线程池统一架构** | ✅ | **三层内存分配器**：MemoryToken（预算控制）→ MemoryAllocator（全局池）→ BufferPool / Arena / TypedPool；**Runtime 统一入口**：协调线程池和内存池；**向后兼容**：thread::thread_pool 接口保持不变；20+ 测试用例；**MemoryToken 扩容+归还**：expand_budget() 级联扩容、子令牌析构强制释放+归还 budget_、live_allocs_ 跟踪、多级嵌套支持 |
 | **YOLOv8 线程架构重构** | ✅ | **单调度器 + 算子内并行**：废除"一个样本一个线程"外层分发；新增 `forward_batch()` 单调度器入口；Batch 降维（N 个 [C,H,W] 拼接为 [N,C,H,W]）；Mini-batch SGD；算子内 fork-join 通道切片 GEMM；`predict_batch()` 一次处理整个 batch；接口签名完全不变；**backward_dag() 三阶段全 DAG 并行**（forward/backward/weight_update） |
 | **Thread 线程池优化** | ✅ | **核心线程状态位图**（`core_thread_busy_` + `idle_core_count_`）；**智能临时线程调度**（仅核心线程满载时创建）；**内存安全修复**（析构顺序问题 + 线程退出同步）；AddressSanitizer验证通过 |
 | **AI 模块关键Bug修复** | ✅ | **bias Broadcasting错误修复**（`matrix[i*ldc+j] += bias[i]`而非`bias[j]`）；col_buffer预分配防止GEMM访问错误；AddressSanitizer验证通过 |
