@@ -174,8 +174,11 @@ struct full_training_config {
     // === 训练 ===
     int epochs = 50;                        // 训练轮数
     int batch_size = 16;                    // 批次大小
-    float learning_rate = 0.001f;           // 学习率
+    float learning_rate = 0.01f;            // 学习率（官方默认 0.01）
     int max_samples = 0;                    // 最大训练样本数（0=不限制）
+    int warmup_epochs = 0;                  // 学习率预热轮数（0=不预热）
+    bool cosine_annealing = true;           // 是否启用余弦退火（false=固定学习率）
+    float grad_clip_norm = 100.0f;          // 梯度裁剪阈值（0=禁用）
 
     // === 设备 ===
     std::string device = "cpu";             // 设备："cpu" / "rhi-dx12" / "rhi-gl"

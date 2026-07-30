@@ -40,6 +40,7 @@ void batch_norm_layer::forward(const std::vector<float>& batch_input, int batch_
     normalized.resize(total_size);
 
     if (training) {
+        // training 模式：永远使用当前 batch 的统计量，不区分 batch_size
         std::vector<float> mean(num_features, 0.0f);
         std::vector<float> var(num_features, 0.0f);
         std_dev.resize(num_features);
@@ -99,8 +100,10 @@ void batch_norm_layer::forward(const std::vector<float>& batch_input, int batch_
 }
 
 void batch_norm_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size) {
+    // 推理模式：用 running statistics
     if (!training) {
         if (din) {
+            din->resize(dout.size());
             for (size_t i = 0; i < dout.size(); ++i) {
                 int f = (i / spatial_size) % num_features;
                 (*din)[i] = dout[i] * gamma[f] / std::sqrt(running_var[f] + epsilon);
@@ -109,10 +112,11 @@ void batch_norm_layer::backward(const std::vector<float>& dout, std::vector<floa
         return;
     }
 
+    // training 模式：严格使用 forward 保存的 batch 统计量（std_dev, normalized）
+    int count = batch_size * spatial_size;
+
     std::fill(dgamma.begin(), dgamma.end(), 0.0f);
     std::fill(dbeta.begin(), dbeta.end(), 0.0f);
-
-    int count = batch_size * spatial_size;
 
     for (int f = 0; f < num_features; ++f) {
         for (int b = 0; b < batch_size; ++b) {
@@ -128,30 +132,35 @@ void batch_norm_layer::backward(const std::vector<float>& dout, std::vector<floa
         din->resize(input.size());
 
         for (int f = 0; f < num_features; ++f) {
-            float dmean = 0.0f;
-            float dvar = 0.0f;
+            // 标准 BN backward 公式：
+            // dL/dx_i = (γ/σ) * (dout_i - (1/N)*Σdout_j - (x̂_i/N)*Σ(dout_j*x̂_j))
+            //
+            // 其中 N = batch_size * spatial_size
+            //      x̂ = normalized (forward 保存)
+            //      σ = std_dev (forward 保存)
+            //
+            // γ/σ clamp：防止 σ 极小时梯度被 316x 放大
+            float inv_std = gamma[f] / std_dev[f];
+            inv_std = std::max(-10.0f, std::min(10.0f, inv_std));
+
+            // Σ dout_j
+            float sum_dout = 0.0f;
+            // Σ dout_j * x̂_j
+            float sum_dout_xhat = 0.0f;
 
             for (int b = 0; b < batch_size; ++b) {
                 for (int s = 0; s < spatial_size; ++s) {
                     int idx = b * num_features * spatial_size + f * spatial_size + s;
-                    dvar += dout[idx] * gamma[f] * normalized[idx] * (-0.5f) / (std_dev[f] * std_dev[f] * std_dev[f]);
-                    dmean += dout[idx] * gamma[f] * (-1.0f) / std_dev[f];
+                    sum_dout += dout[idx];
+                    sum_dout_xhat += dout[idx] * normalized[idx];
                 }
             }
 
             for (int b = 0; b < batch_size; ++b) {
                 for (int s = 0; s < spatial_size; ++s) {
                     int idx = b * num_features * spatial_size + f * spatial_size + s;
-                    dmean += normalized[idx] * dvar * (-2.0f / count);
-                }
-            }
-
-            for (int b = 0; b < batch_size; ++b) {
-                for (int s = 0; s < spatial_size; ++s) {
-                    int idx = b * num_features * spatial_size + f * spatial_size + s;
-                    (*din)[idx] = dout[idx] * gamma[f] / std_dev[f] +
-                                  dvar * 2.0f * normalized[idx] / count +
-                                  dmean / count;
+                    (*din)[idx] = inv_std * (dout[idx] - sum_dout / count
+                                   - normalized[idx] * sum_dout_xhat / count);
                 }
             }
         }

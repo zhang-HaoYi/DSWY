@@ -146,6 +146,10 @@ if(WIN32)
 endif()
 target_compile_options(test_yolov8 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 target_compile_definitions(test_yolov8 PRIVATE USE_GLFW)
+if(OpenCV_FOUND)
+    target_link_libraries(test_yolov8 PRIVATE ${OpenCV_LIBS})
+    target_compile_definitions(test_yolov8 PRIVATE HAS_OPENCV)
+endif()
 add_test(NAME test_yolov8 COMMAND test_yolov8)
 
 # 复制 OpenCV DLL 到输出目录（运行时依赖）

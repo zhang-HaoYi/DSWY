@@ -149,8 +149,9 @@ public:
     void on_epoch_begin(int epoch) {
         epoch_start_time_ = std::chrono::high_resolution_clock::now();
         // 使用core调度器计算当前学习率
+        // 传 epoch+1 使 warmup 从 initial_lr/warmup_epochs 开始（而非 0）
         if (core_scheduler_) {
-            current_lr_ = core_scheduler_->get_lr(epoch, step_count_);
+            current_lr_ = core_scheduler_->get_lr(epoch, epoch + 1);
         }
         ++step_count_;
     }

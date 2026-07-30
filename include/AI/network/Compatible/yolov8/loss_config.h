@@ -20,7 +20,7 @@ namespace yolov8 {
 struct target_assign_config {
     int topk = 13;              // 每个GT选择的正样本数（YOLOv8官方值）
     float box_weight = 7.5f;    // 边界框损失权重
-    float cls_weight = 1.0f;    // 分类损失权重
+    float cls_weight = 0.5f;    // 分类损失权重（官方标准，从2.0降到0.5）
     float dfl_weight = 1.5f;    // DFL损失权重
     float eps = 1e-7f;          // 数值稳定性常量
 
@@ -75,7 +75,7 @@ struct dynamic_weight_config {
     bool enable_dynamic = true;     // 启用动态调整
     int warmup_epochs = 10;         // 前10 epochs使用低box权重
     int transition_epochs = 30;     // 10-30 epochs逐步提升
-    float initial_box_weight = 1.0f; // 初始box权重
+    float initial_box_weight = 7.5f; // 初始box权重（对齐官方）
     float final_box_weight = 7.5f;   // 最终box权重
 
     dynamic_weight_config() = default;
@@ -108,8 +108,8 @@ struct loss_config {
     small_object_config small_obj_cfg;
     dynamic_weight_config dynamic_cfg;
 
-    // 梯度裁剪阈值
-    float grad_clip_norm = 10.0f;
+    // 梯度裁剪阈值（0=禁用，weight_update_dag 全局裁剪 max_grad_norm_=100 兜底）
+    float grad_clip_norm = 100.0f;
 
     // 损失平滑系数（防止异常值）
     float loss_smooth_factor = 0.1f;

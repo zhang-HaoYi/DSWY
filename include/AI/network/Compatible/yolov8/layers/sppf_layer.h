@@ -38,12 +38,14 @@ public:
             in_channels, hidden_channels_, 1, 1, 0,
             AI::network::core::_LEAKY_RELU
         );
+        cv1_->enable_bn();
 
         // CV2: 通道恢复（输入为4倍hidden_channels）
         cv2_ = std::make_unique<AI::network::layers::conv2d_layer>(
             hidden_channels_ * 4, out_channels, 1, 1, 0,
             AI::network::core::_LEAKY_RELU
         );
+        cv2_->enable_bn();
     }
     
     void set_input_shape(int height, int width) {
@@ -475,6 +477,28 @@ public:
         };
         apply(cv1_.get(), true);
         apply(cv2_.get(), true);
+    }
+
+    // 缩放所有内部 conv 的梯度（用于全局梯度裁剪）
+    void scale_gradients(float scale) {
+        auto scale_conv = [&](AI::network::layers::conv2d_layer* conv) {
+            for (float& v : conv->dw) v *= scale;
+            for (float& v : conv->db) v *= scale;
+        };
+        scale_conv(cv1_.get());
+        scale_conv(cv2_.get());
+    }
+
+    // 返回所有内部 conv 梯度的 L2 范数平方
+    float gradient_norm_sq() const {
+        float norm_sq = 0.0f;
+        auto accumulate = [&](const AI::network::layers::conv2d_layer* conv) {
+            for (float v : conv->dw) norm_sq += v * v;
+            for (float v : conv->db) norm_sq += v * v;
+        };
+        accumulate(cv1_.get());
+        accumulate(cv2_.get());
+        return norm_sq;
     }
 
     // 收集所有可训练参数（顺序：cv1 -> cv2）

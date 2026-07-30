@@ -34,7 +34,7 @@
 // 默认配置
 static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
 static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
-static const int DEFAULT_EPOCHS = 100;
+static const int DEFAULT_EPOCHS = 200;
 static const int DEFAULT_BATCH_SIZE = 16;
 
 // ── 测试夹具：YOLOv8 训练配置 ──
@@ -64,10 +64,14 @@ protected:
         cfg.device = device;
         cfg.epochs = epochs;
         cfg.batch_size = batch_size;
-        cfg.learning_rate = 0.001f;  // batch=1 时 lr=0.01 太大，降至 0.001
+        cfg.learning_rate = 0.01f;      // 官方标准学习率
+        cfg.warmup_epochs = 30;         // warmup
+        cfg.grad_clip_norm = 5000.0f;    // 梯度裁剪阈值
         cfg.validation_freq = 5;
         cfg.val_images = 0;
         cfg.download_images = true;
+        cfg.cosine_annealing=false; // 关闭余弦退火
+
 
         return AI::network::network::train_from_config(cfg);
     }

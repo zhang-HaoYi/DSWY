@@ -78,13 +78,24 @@ public:
         }
 
         // 2. 计算对齐度矩阵 [num_pred, num_gt]
-        // 对齐度 = sqrt(IoU × 分类得分)
+        // 对齐度 = sqrt(IoU × 分类得分) × 中心距离先验
+        // 中心距离先验：距离 GT 中心越近的 anchor 获得更高对齐度，防止被背景噪声劫持
         std::vector<std::vector<float>> alignment_matrix(num_pred, std::vector<float>(num_gt, 0.0f));
         for (int i = 0; i < num_pred; ++i) {
+            float pred_cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
+            float pred_cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
             for (int j = 0; j < num_gt; ++j) {
                 float iou = iou_matrix[i][j];
                 float score = pred_scores[i];
-                alignment_matrix[i][j] = std::sqrt(iou * score + config_.eps);
+                float gt_cx = (gt_boxes[j][0] + gt_boxes[j][2]) * 0.5f;
+                float gt_cy = (gt_boxes[j][1] + gt_boxes[j][3]) * 0.5f;
+                float gt_w = gt_boxes[j][2] - gt_boxes[j][0];
+                float gt_h = gt_boxes[j][3] - gt_boxes[j][1];
+                float norm_dist = std::sqrt((pred_cx - gt_cx) * (pred_cx - gt_cx) +
+                                            (pred_cy - gt_cy) * (pred_cy - gt_cy)) /
+                                  std::max(gt_w + gt_h, 1.0f);  // 归一化距离
+                float center_prior = std::exp(-2.0f * norm_dist);  // 距离越近，先验越强
+                alignment_matrix[i][j] = std::sqrt(iou * score + config_.eps) * center_prior;
             }
         }
 

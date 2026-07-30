@@ -9,10 +9,12 @@
 
 #pragma once
 
+#include "../debug_config.h"
 #include "../core/bbox_utils.h"
 #include "../core/nms.h"
 #include "../loss_config.h"
 #include "../target_assigner.h"
+#include <random>
 #include "../../../layers/conv_layer.h"
 #include "../../../gpu/gpu_backend.h"
 #include "../../compatible_gpu_backend.h"
@@ -672,6 +674,50 @@ public:
         if (!std::isfinite(*grad)) *grad = 0.0f;
         return loss;
     }
+
+    // Focal Loss（照搬官方 YOLOv8 的 BCEFocalLoss）
+    // FL(p) = -alpha * (1-p_t)^gamma * log(p_t)
+    // 其中 p_t = p (target=1) 或 1-p (target=0)
+    // gamma=2 时在 p=0.5 处梯度是 BCE 的 3.44 倍，帮助分类逃离 sigmoid=0.5 的局部极小
+    static float focal_loss(float pred, float target, float* grad,
+                            float gamma = 2.0f, float alpha = 1.0f) {
+        if (!std::isfinite(pred)) {
+            *grad = 0.0f;
+            return 0.0f;
+        }
+        float p = 1.0f / (1.0f + std::exp(-pred));
+        float p_safe = std::max(p, 1e-10f);
+        float q_safe = std::max(1.0f - p, 1e-10f);
+
+        // p_t: 正确类别的概率
+        float pt = (target >= 0.5f) ? p_safe : q_safe;
+        float pt_safe = std::max(pt, 1e-10f);
+
+        // focal 调制因子
+        float modulator = std::pow(1.0f - pt, gamma);
+
+        // loss = -alpha * modulator * log(pt)
+        float loss = -alpha * modulator * std::log(pt_safe);
+
+        // 梯度 dloss/dx 推导（对 logit x 求导）：
+        // dloss/dx = alpha * (1-p)^gamma * [gamma * p * ln(p) + p - 1]   (target=1)
+        // dloss/dx = alpha * p^gamma * [1 - p - gamma * (1-p) * ln(1-p)] (target=0)
+        float g;
+        if (target >= 0.5f) {
+            // target = 1
+            float log_p = std::log(p_safe);
+            g = alpha * std::pow(1.0f - p, gamma) * (gamma * p * log_p + p - 1.0f);
+        } else {
+            // target = 0
+            float log_q = std::log(q_safe);
+            g = -alpha * std::pow(p, gamma) * (1.0f - p + gamma * p * log_q);
+        }
+
+        if (!std::isfinite(loss)) loss = 23.0f;
+        if (!std::isfinite(g)) g = 0.0f;
+        *grad = g;
+        return loss;
+    }
     
     // 批量 BCE 损失
     static float bce_loss_batch(
@@ -688,12 +734,14 @@ public:
     }
     
     // 获取当前学习率（训练辅助）
-    static float get_current_lr(int epoch, float base_lr, int warmup_epochs = 3) {
+    static float get_current_lr(int epoch, float base_lr, int warmup_epochs = 3, int total_epochs = 200) {
         if (epoch < warmup_epochs) {
             return base_lr * static_cast<float>(epoch + 1) / warmup_epochs;
         }
         // 余弦退火
-        float progress = static_cast<float>(epoch - warmup_epochs) / 100.0f;
+        int cosine_epochs = std::max(1, total_epochs - warmup_epochs);
+        float progress = static_cast<float>(epoch - warmup_epochs) / static_cast<float>(cosine_epochs);
+        progress = std::min(progress, 1.0f);
         return base_lr * (1.0f + std::cos(3.14159265f * progress)) / 2.0f;
     }
 
@@ -1131,39 +1179,72 @@ public:
             assignment.num_pos = 0;
             assignment.num_neg = static_cast<int>(total_anchors);
         } else {
-            task_aligned_assigner assigner{};  // 使用默认配置
+            // nc=1 时 topk 过大会导致所有 anchor 预测相同 → 梯度爆炸 → 动量重置死循环
+            // 自适应 topk：nc=1 → 5, nc=20 → 10, nc>=40 → 13（标准）
+            int adaptive_topk = std::min(13, std::max(3, 5 + (num_classes - 1) / 4));
+            task_aligned_assigner assigner{target_assign_config(adaptive_topk,
+                box_weight, cls_weight, dfl_weight)};
             assignment = assigner.assign(pred_boxes, gt_boxes, pred_scores);
         }
+
+        // === TAL 停滞检测：索引僵死 → 注入噪声打破局部极小值 ===
+        // nc<=2 时正样本极少（5个），索引天然稳定，watchdog 会误触发噪声破坏训练
+        {
+            static std::vector<int> prev_indices;
+            static int stagnation_count = 0;
+            int watchdog_threshold = std::max(50, num_classes * 3);  // nc=1→50, nc=80→240
+            std::vector<int> cur_indices;
+            for (size_t pi = 0; pi < total_anchors; ++pi) {
+                if (assignment.assigned_gt_inds[pi] >= 0)
+                    cur_indices.push_back(static_cast<int>(pi));
+            }
+            if (!prev_indices.empty() && cur_indices == prev_indices) {
+                ++stagnation_count;
+                if (stagnation_count >= watchdog_threshold) {
+                    print(MES::_war, "[TAL-WATCHDOG] 停滞 {} 步 (阈值={})，注入噪声打破局部极小",
+                          stagnation_count, watchdog_threshold);
+                    std::mt19937 rng(42);
+                    std::normal_distribution<float> noise(0.0f, 1e-4f);
+                    for (size_t i = 0; i < raw_output.size(); ++i) {
+                        const_cast<std::vector<float>&>(raw_output)[i] += noise(rng);
+                    }
+                    stagnation_count = 0;
+                }
+            } else {
+                stagnation_count = 0;
+            }
+            prev_indices = std::move(cur_indices);
+        }
+
         int num_pos = assignment.num_pos;
 
         // === DIAG-TAL: 打印 TAL 目标分配详情 ===
-        {
-            printf("[DIAG-TAL] target_num=%d num_pos=%d/%zu gt_classes=[",
-                   target_num, num_pos, total_anchors);
-            for (int ti = 0; ti < std::min(target_num, 5); ++ti)
-                printf("%d%c", gt_classes[ti], ti < std::min(target_num, 5) - 1 ? ',' : ']');
-            printf(" pos_indices=[");
+        if (debug::show_all_debug()) {
+            print(MES::_inf, "[DIAG-TAL] target_num={} num_pos={}/{} gt_classes[0]={}",
+                   target_num, num_pos, total_anchors,
+                   target_num > 0 ? gt_classes[0] : -1);
             int printed = 0;
             for (size_t pi = 0; pi < total_anchors && printed < 3; ++pi) {
                 if (assignment.assigned_gt_inds[pi] >= 0) {
                     int gt_idx = assignment.assigned_gt_inds[pi];
-                    printf("(idx=%zu gt=%d cls=%d iou=%.3f wgt=%.4f) ",
-                           pi, gt_idx, gt_classes[gt_idx],
+                    print(MES::_inf, "  pos[{}]: idx={} gt={} cls={} iou={:.3f} wgt={:.4f}",
+                           printed, pi, gt_idx, gt_classes[gt_idx],
                            assignment.assigned_gt_ious[pi],
                            assignment.assigned_gt_weights[pi]);
                     printed++;
                 }
             }
-            printf("]\n");
         }
 
         // --- 第二遍：损失计算 + 梯度写入 raw_output 布局 ---
-        // 归一化因子（TAA weights sum to 1）
-        float pos_norm   = (num_pos > 0) ? 1.0f / static_cast<float>(num_pos) : 1.0f;
+        // 对齐 Ultralytics：正样本 BCE 用 .sum()，不除以 num_pos/total_anchors
+        // 梯度 = 原始梯度 × weight，最后只除以 batch_size
+        float pos_norm = 1.0f;
 
         float total_box_loss = 0.0f;
         float total_cls_loss = 0.0f;
         float total_dfl_loss = 0.0f;
+        float dfl_ce_grad_sum = 0.0f, dfl_ce_grad_max = 0.0f; size_t dfl_ce_nz = 0;
 
         for (size_t i = 0; i < total_anchors; ++i) {
             const auto& ap = anchor_pos[i];
@@ -1258,7 +1339,7 @@ public:
                 // DIAG: DFL target 越界检查
                 for (int ri = 0; ri < 4; ++ri) {
                     if (tgt_off[ri] < 0.0f || tgt_off[ri] >= static_cast<float>(reg_max)) {
-                        printf("[DIAG-DFL-BOUNDS] anchor(%d,%d) stride=%d reg_idx=%d tgt=%.3f (raw: ax=%.1f gt=%.1f)\n",
+                        if (debug::show_all_debug()) print(MES::_inf, "[DIAG-DFL-BOUNDS] anchor({},{}) stride={} reg_idx={} tgt={:.3f} (raw: ax={:.1f} gt={:.1f})",
                                ap.w, ap.h, ap.stride, ri, tgt_off[ri],
                                (ri == 0 || ri == 2) ? ap.anchor_x : ap.anchor_y,
                                (ri == 0) ? gt_x1 : (ri == 1) ? gt_y1 : (ri == 2) ? gt_x2 : gt_y2);
@@ -1279,6 +1360,14 @@ public:
                     float dfl_val = dfl_loss(dfl_logits, reg_max, target, dfl_grad);
                     total_dfl_loss += dfl_val * wf * taa_w;
 
+                    // 统计 DFL CE 梯度原始幅度（写入 grad[] 前）
+                    for (int k = 0; k < reg_max && k < 16; ++k) {
+                        float ag = std::abs(dfl_grad[k]);
+                        dfl_ce_grad_sum += ag;
+                        if (ag > dfl_ce_grad_max) dfl_ce_grad_max = ag;
+                        if (ag > 0.0f) dfl_ce_nz++;
+                    }
+
                     float dgs = dfl_weight * wf * taa_w * pos_norm;
                     for (int k = 0; k < reg_max && k < 16; ++k) {
                         int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
@@ -1287,22 +1376,19 @@ public:
                 }
 
                 // --- 3) BCE 分类损失（仅正样本：目标类 = 1，其他类 = 0）---
+                // gamma=0 等价于纯 BCE，匹配官方 Ultralytics 默认行为
                 int target_cls = gt_classes[gt_idx];
                 int cls_base = reg_max * 4;
                 for (int c = 0; c < num_classes; ++c) {
                     int fm_idx = (cls_base + c) * H * W + ap.h * W + ap.w;
                     float cls_grad = 0.0f;
                     float tval = (c == target_cls) ? 1.0f : 0.0f;
-                    total_cls_loss += bce_loss(sd[fm_idx], tval, &cls_grad);
-                    // cls 梯度：仅正样本，归一化因子 pos_norm = 1/num_pos（标准 YOLOv8 做法）
+                    total_cls_loss += focal_loss(sd[fm_idx], tval, &cls_grad, 0.0f);
                     grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * pos_norm;
                 }
 
             } else {
-                // ===== 负样本：YOLOv8 无分类损失（负样本不参与分类梯度）=====
-                // YOLOv8 无 objectness 分支，分类头仅对正样本预测 "是哪一类"，
-                // 负样本的分类梯度会导致 8400 个 anchor 全部推向 sigmoid(0)=0.5，
-                // 使正样本信号被稀释 8400/num_pos ≈ 646 倍，训练几乎停滞。
+                // 负样本：无分类梯度（YOLOv8 标准设计）
             }
         } // end for each anchor
 
@@ -1311,28 +1397,56 @@ public:
             if (!std::isfinite(grad[i])) grad[i] = 0.0f;
         }
 
-        // --- 归一化 loss 值（与梯度归一化一致）---
-        // 梯度在写入时已乘以 pos_norm = 1/num_pos，loss 也需除以 num_pos 保持一致
-        // L_box = box_weight * (Σ ciou_i * wf_i * taa_w_i) / num_pos
-        // L_dfl = dfl_weight * (Σ dfl_i * wf_i * taa_w_i) / num_pos
-        // L_cls = cls_weight * (Σ bce_i) / num_pos
-        float loss_pos_norm = (num_pos > 0) ? 1.0f / static_cast<float>(num_pos) : 1.0f;
-        total_box_loss *= box_weight * loss_pos_norm;
-        total_dfl_loss *= dfl_weight * loss_pos_norm;
-        total_cls_loss = total_cls_loss * cls_weight * loss_pos_norm;
+        // --- 归一化 loss 值（对齐 Ultralytics：.sum() 不除 num_pos）---
+        // 梯度和 loss 都不除 num_pos/total_anchors，最后只除 batch_size
+        total_box_loss *= box_weight;
+        total_dfl_loss *= dfl_weight;
+        total_cls_loss *= cls_weight;
 
         // === 诊断：打印 loss 各分量和梯度统计 ===
         {
-            size_t nz = 0; float grad_sum_abs = 0.0f; float grad_max = 0.0f;
-            for (float g : grad) {
-                if (g != 0.0f) nz++;
-                grad_sum_abs += std::abs(g);
-                if (std::abs(g) > grad_max) grad_max = std::abs(g);
+            float cls_grad_sum = 0.0f, cls_grad_max = 0.0f; size_t cls_nz = 0;
+            size_t total_nz = 0; float total_grad_max = 0.0f;
+
+            for (size_t idx = 0; idx < grad.size(); ++idx) {
+                float g = std::abs(grad[idx]);
+                if (g > 0.0f) total_nz++;
+                if (g > total_grad_max) total_grad_max = g;
             }
-            printf("[DIAG-LOSS] box=%.6f cls=%.6f dfl=%.6f total=%.6f | num_pos=%d total_anchors=%zu | grad_nz=%zu grad_sum_abs=%.6f grad_max=%.6f\n",
-                   total_box_loss, total_cls_loss, total_dfl_loss,
-                   total_box_loss + total_cls_loss + total_dfl_loss,
-                   num_pos, total_anchors, nz, grad_sum_abs, grad_max);
+
+            // cls 梯度统计
+            for (size_t si = 0; si < input_shapes.size(); ++si) {
+                int ch = std::get<0>(input_shapes[si]);
+                int h = std::get<1>(input_shapes[si]);
+                int w = std::get<2>(input_shapes[si]);
+                int spatial = h * w;
+                int box_dfl_ch = reg_max * 4;
+                int cls_ch = ch - box_dfl_ch;
+                size_t base = 0;
+                for (size_t prev = 0; prev < si; ++prev) {
+                    base += static_cast<size_t>(std::get<0>(input_shapes[prev])) *
+                            std::get<1>(input_shapes[prev]) * std::get<2>(input_shapes[prev]);
+                }
+                for (int c = 0; c < cls_ch && base + (box_dfl_ch + c) * spatial < grad.size(); ++c) {
+                    for (int s = 0; s < spatial; ++s) {
+                        float g = std::abs(grad[base + (box_dfl_ch + c) * spatial + s]);
+                        if (g > 0.0f) cls_nz++;
+                        if (g > cls_grad_max) cls_grad_max = g;
+                        cls_grad_sum += g;
+                    }
+                }
+            }
+
+            // box+DFL 梯度写入同一 reg_max*4 区域（CIoU链式 + DFL CE），无法区分
+            // DFL CE 独立统计（在写入 grad[] 前累积）
+            print(MES::_inf, "[Grad Debug] cls: nz={} sum={:.4f} max={:.6f} | dfl_ce: nz={} sum={:.4f} max={:.6f} | total_nz={} max={:.6f}",
+                  cls_nz, cls_grad_sum, cls_grad_max,
+                  dfl_ce_nz, dfl_ce_grad_sum, dfl_ce_grad_max,
+                  total_nz, total_grad_max);
+            print(MES::_inf, "[Loss Debug] box={:.6f} cls={:.6f} dfl={:.6f} total={:.6f} | num_pos={} total_anchors={}",
+                  total_box_loss, total_cls_loss, total_dfl_loss,
+                  total_box_loss + total_cls_loss + total_dfl_loss,
+                  num_pos, total_anchors);
         }
 
         return total_box_loss + total_cls_loss + total_dfl_loss;
@@ -1365,13 +1479,12 @@ public:
                 batch_grad[i], small_obj_cfg
             );
         }
-        // 梯度除以 batch_size：使梯度与 averaged loss 一致
-        // backward_dag 会对 batch 内所有样本的梯度求和得到 dw，
-        // 因此 grad *= 1/batch_size 保证 dw 量级不随 batch_size 变化
+        // 对齐 Ultralytics：loss 和 grad 都只除以 batch_size
+        // 不做 per-anchor 归一化（正样本 BCE 用 .sum()）
         if (batch_size > 1) {
-            float inv_batch = 1.0f / static_cast<float>(batch_size);
+            float inv_bs = 1.0f / static_cast<float>(batch_size);
             for (int i = 0; i < batch_size; ++i) {
-                for (float& g : batch_grad[i]) g *= inv_batch;
+                for (float& g : batch_grad[i]) g *= inv_bs;
             }
         }
         return total_loss / static_cast<float>(batch_size);

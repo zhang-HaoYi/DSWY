@@ -44,6 +44,10 @@
 #include <functional>
 #include <map>
 
+#ifdef HAS_OPENCV
+#include <opencv2/opencv.hpp>
+#endif
+
 namespace AI {
 namespace network {
 
@@ -191,6 +195,11 @@ public:
         const api::training_config& config
     );
     
+    // 调试输出控制：关闭后抑制所有 [DIAG-*] 输出，减少 IO 开销
+    static void set_show_all_debug(bool v) {
+        AI::network::compatible::yolov8::yolov8_network::set_show_all_debug(v);
+    }
+
     // 便捷接口
     std::vector<float> operator()(const std::vector<float>& input);
     
@@ -519,10 +528,7 @@ inline train_result network::fit(
         result.total_time_seconds = train_result.total_time_seconds;
         result.error_message = train_result.error_message;
         
-        if (config.verbose && train_result.success) {
-            float final_loss = train_result.loss_history.empty() ? 0.0f : train_result.loss_history.back();
-            print(MES::_inf, "训练完成 - final loss: " + std::to_string(final_loss));
-        }
+        // 训练完成日志已由底层 train() 统一输出
     }
     
     auto end_time = std::chrono::high_resolution_clock::now();
@@ -696,6 +702,9 @@ inline api::full_train_result api::full_trainer::run(const api::full_training_co
     // 初始化网络子系统（Winsock），幂等安全
     ::network::init();
 
+    // 注意：物理线程池应由外部调用者在最开始初始化（thread::get_pool().init()）
+    // full_trainer 不自动初始化线程池，避免重复初始化
+
     if (config.dataset_path.empty() || config.yaml_path.empty()) {
         result.error_message = "数据集路径或 YAML 配置路径为空";
         return result;
@@ -815,12 +824,99 @@ inline api::training_history api::full_trainer::train_loop(
         return {};
     }
 
+    // === DIAG: 打印前3个样本的中心像素RGB值，验证图像是否正确加载 ===
+    {
+        const int H = 640, W = 640;
+        int cx = W / 2, cy = H / 2;
+        print(MES::_inf, "[DIAG-IMG] 样本数={} 输入维度={}", train_inputs.size(),
+              train_inputs.empty() ? 0 : (int)train_inputs[0].size());
+        for (int si = 0; si < std::min(3, (int)train_inputs.size()); ++si) {
+            const auto& img = train_inputs[si];
+            if ((int)img.size() < 3 * H * W) continue;
+            // 中心 3×3 区域的 RGB
+            printf("[DIAG-IMG] sample[%d] center 3x3 (CHW, /255):", si);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int px = cx + dx, py = cy + dy;
+                    float r = img[0 * H * W + py * W + px];
+                    float g = img[1 * H * W + py * W + px];
+                    float b = img[2 * H * W + py * W + px];
+                    printf(" (%.3f,%.3f,%.3f)", r, g, b);
+                }
+            }
+            printf("\n");
+            // 左上角 + 右下角
+            printf("[DIAG-IMG] sample[%d] corner TL=(%.3f,%.3f,%.3f) BR=(%.3f,%.3f,%.3f)\n",
+                   si,
+                   img[0*H*W+0*W+0], img[1*H*W+0*W+0], img[2*H*W+0*W+0],
+                   img[0*H*W+(H-1)*W+(W-1)], img[1*H*W+(H-1)*W+(W-1)], img[2*H*W+(H-1)*W+(W-1)]);
+            // target
+            if (si < (int)train_targets.size()) {
+                const auto& t = train_targets[si];
+                printf("[DIAG-IMG] sample[%d] target: cls=%d cx=%.1f cy=%.1f w=%.1f h=%.1f\n",
+                       si, (int)t[0], t[1], t[2], t[3], t[4]);
+            }
+        }
+    }
+
+    // === CV 窗口：显示加载的图像和标注框 ===
+#ifdef HAS_OPENCV
+    if (!train_inputs.empty()) {
+        const int H = 640, W = 640;
+        const auto& img = train_inputs[0];
+        if ((int)img.size() >= 3 * H * W) {
+            // CHW float [0,1] → BGR uint8
+            cv::Mat display(H, W, CV_8UC3);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    float r = img[0 * H * W + y * W + x];
+                    float g = img[1 * H * W + y * W + x];
+                    float b = img[2 * H * W + y * W + x];
+                    display.at<cv::Vec3b>(y, x) = cv::Vec3b(
+                        static_cast<uint8_t>(std::clamp(b * 255.0f, 0.0f, 255.0f)),
+                        static_cast<uint8_t>(std::clamp(g * 255.0f, 0.0f, 255.0f)),
+                        static_cast<uint8_t>(std::clamp(r * 255.0f, 0.0f, 255.0f))
+                    );
+                }
+            }
+            // 画标注框（target: cls, cx, cy, w, h）
+            if (!train_targets.empty()) {
+                const auto& t = train_targets[0];
+                int cls_id = static_cast<int>(t[0]);
+                float cx = t[1], cy = t[2], bw = t[3], bh = t[4];
+                int x1 = std::max(0, static_cast<int>(cx - bw / 2));
+                int y1 = std::max(0, static_cast<int>(cy - bh / 2));
+                int x2 = std::min(W - 1, static_cast<int>(cx + bw / 2));
+                int y2 = std::min(H - 1, static_cast<int>(cy + bh / 2));
+                cv::rectangle(display, cv::Point(x1, y1), cv::Point(x2, y2), cv::Scalar(0, 255, 0), 2);
+                cv::putText(display, "cls=" + std::to_string(cls_id),
+                            cv::Point(x1, std::max(0, y1 - 5)),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2);
+            }
+            cv::imshow("Dataset Preview - press any key to train", display);
+            cv::waitKey(0);
+            cv::destroyAllWindows();
+        }
+    }
+#endif
+
     api::training_config train_cfg;
     train_cfg.epochs = 1;
     train_cfg.learning_rate = cfg.learning_rate;
     train_cfg.optimizer = api::optimizer_type::ADAM;
     train_cfg.verbose = false;
-    train_cfg.lr_scheduler.type = api::lr_scheduler_type::COSINE;
+    // 学习率调度器选择
+    if (cfg.warmup_epochs > 0) {
+        // 有预热时：LINEAR_WARMUP = 线性预热 + 余弦退火
+        train_cfg.lr_scheduler.type = api::lr_scheduler_type::LINEAR_WARMUP;
+        train_cfg.lr_scheduler.warmup_epochs = cfg.warmup_epochs;
+    } else if (cfg.cosine_annealing) {
+        // 无预热 + 余弦退火开启：COSINE
+        train_cfg.lr_scheduler.type = api::lr_scheduler_type::COSINE;
+    } else {
+        // 余弦退火关闭：CONSTANT（固定学习率）
+        train_cfg.lr_scheduler.type = api::lr_scheduler_type::CONSTANT;
+    }
     train_cfg.lr_scheduler.initial_lr = cfg.learning_rate;
     train_cfg.lr_scheduler.final_lr = cfg.learning_rate * 0.01f;
     train_cfg.lr_scheduler.total_epochs = cfg.epochs;
@@ -852,6 +948,8 @@ inline api::training_history api::full_trainer::train_loop(
     print(MES::_inf, "===== 开始训练 =====");
     print(MES::_inf, "  轮数: {}, 批次: {}, 学习率: {}",
           cfg.epochs, cfg.batch_size, cfg.learning_rate);
+    print(MES::_inf, "  预热: {} 轮, 余弦退火: {}, 梯度裁剪: {}",
+          cfg.warmup_epochs, cfg.cosine_annealing ? "是" : "否", cfg.grad_clip_norm);
     print(MES::_inf, "  样本数: {}", train_inputs.size());
     print(MES::_inf, "  验证间隔: {} 轮", cfg.validation_freq);
     print(MES::_inf, "  输出目录: {}", model_dir.string());
@@ -859,6 +957,11 @@ inline api::training_history api::full_trainer::train_loop(
     print(MES::_inf, "  并行度: {} 线程 (权重梯度), {} 线程 (输入梯度)",
           std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() : 1,
           std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() : 1);
+
+    // 设置梯度裁剪阈值
+    if (auto* yolo = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>()) {
+        yolo->set_max_grad_norm(cfg.grad_clip_norm);
+    }
 
     float last_val_loss = 0.0f;
 
@@ -873,9 +976,7 @@ inline api::training_history api::full_trainer::train_loop(
         auto epoch_end = std::chrono::high_resolution_clock::now();
         float epoch_time = std::chrono::duration<float>(epoch_end - epoch_start).count();
 
-        // 训练进度日志输出（用户要求的格式）
-        print(MES::_inf, "  [已完成批次 {}/{}] train_loss: {:.6f}  耗时: {:.2f}s",
-              epoch + 1, cfg.epochs, train_loss, epoch_time);
+        // 训练进度日志已由底层 yolov8_network::train() 统一输出
 
         // 执行验证并收集结果
         if (cfg.validation_freq > 0 && (epoch + 1) % cfg.validation_freq == 0) {
@@ -1041,22 +1142,50 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
         auto pred = net_ref.predict(input_tensor);
         result.processed++;
 
-        // ========== 步骤3：计算验证损失 ==========
+        // ========== 步骤3：计算验证损失（使用和训练相同的 YOLOv8 损失函数）==========
         if (pred.success && !pred.output.empty()) {
-            // 简化的损失计算：预测输出与GT目标之间的MSE
-            // GT目标：从数据集中获取（假设第一个box作为简化）
-            if (!ii.boxes.empty() && ii.boxes[0].size() >= 5) {
-                float pred_mean = 0.0f;
-                for (float v : pred.output) pred_mean += v;
-                pred_mean /= static_cast<float>(pred.output.size());
-
-                // 使用box的中心点作为目标
-                float target_x = ii.boxes[0][1] + ii.boxes[0][3] / 2.0f;  // 中心x
-                float target_y = ii.boxes[0][2] + ii.boxes[0][4] / 2.0f;  // 中心y
-                float target_norm = (target_x + target_y) / (w + h);  // 归一化
-
-                float diff = pred_mean - target_norm;
-                total_loss += diff * diff;
+            // 从 yolov8_network 获取检测头配置
+            auto* yolo_net = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>();
+            if (yolo_net) {
+                // 构建 targets：[class_id, cx, cy, w, h] 归一化到 640x640
+                std::vector<float> targets;
+                float sx = 640.0f / static_cast<float>(w);
+                float sy = 640.0f / static_cast<float>(h);
+                for (const auto& bx : ii.boxes) {
+                    if (bx.size() < 5) continue;
+                    float cls_id = bx[0];
+                    float x1 = bx[1] * sx;
+                    float y1 = bx[2] * sy;
+                    float bw = bx[3] * sx;
+                    float bh = bx[4] * sy;
+                    float cx = x1 + bw / 2.0f;
+                    float cy = y1 + bh / 2.0f;
+                    targets.push_back(cls_id);
+                    targets.push_back(cx); targets.push_back(cy);
+                    targets.push_back(bw); targets.push_back(bh);
+                }
+                // 获取检测头参数
+                std::vector<std::tuple<int, int, int>> detect_shapes;
+                std::vector<int> detect_strides = {8, 16, 32};
+                int detect_reg_max = 16;
+                for (const auto& lyr : yolo_net->get_layers()) {
+                    if (lyr.type == AI::network::compatible::yolov8::yolov8_network::layer_type::DETECT) {
+                        auto det = std::static_pointer_cast<AI::network::compatible::yolov8::layers::detect_head>(lyr.layer_ptr);
+                        detect_shapes = det->get_input_shapes();
+                        const auto& dcfg = det->get_config();
+                        detect_strides = dcfg.strides;
+                        detect_reg_max = dcfg.reg_max;
+                        break;
+                    }
+                }
+                if (!detect_shapes.empty() && !targets.empty()) {
+                    std::vector<float> val_grad;
+                    float v_loss = AI::network::compatible::yolov8::layers::detect_head::compute_yolov8_loss_with_raw(
+                        pred.output, detect_shapes, detect_strides,
+                        cfg.num_classes, detect_reg_max, targets,
+                        1.0f, 1.0f, 1.0f, val_grad);
+                    total_loss += v_loss;
+                }
             }
         }
 

@@ -198,12 +198,12 @@ void test_format_spec() {
         std::cout << "  混合: " << r << std::endl;
     }
 
-    // 5.6 实际 yolov8 风格的 batch 日志（六参数）
+    // 5.6 实际 yolov8 风格的 batch 日志（简化格式）
     {
         std::string r = MES::fmt::format(
-            "Batch [{:>3}/{}]  Fwd\u25b6 {:5.2f}s  Bwd\u25c0 {:5.2f}s  Loss {:.4f}  ETA {:5.1f}s",
-            1, 1, 0.1234, 0.5678, 2.3456, 10.5);
-        TEST_ASSERT(r == "Batch [  1/1]  Fwd\u25b6  0.12s  Bwd\u25c0  0.57s  Loss 2.3456  ETA  10.5s",
+            "  Batch [{:>3}/{}]  Fwd {:.2f}s  Bwd {:.2f}s  Loss {:.4f}  lr {:.6f}  ETA {:.1f}s",
+            1, 1, 0.1234, 0.5678, 2.3456, 0.001, 10.5);
+        TEST_ASSERT(r == "  Batch [  1/1]  Fwd 0.12s  Bwd 0.57s  Loss 2.3456  lr 0.001000  ETA 10.5s",
                     "yolov8 batch 日志格式");
         std::cout << "  yolov8 batch: " << r << std::endl;
     }

@@ -8,11 +8,13 @@
 
 #pragma once
 
+#include "debug_config.h"
 #include "../../api/network_base.h"
 #include "../../api/training_types.h"
 #include "../../layers/conv_layer.h"
 #include "../../core/scheduler.h"
 #include "../../core/dag_scheduler.h"
+#include "../../core/optimizer.h"
 #include "layers/c2f_layer.h"
 #include "layers/sppf_layer.h"
 #include "layers/detect_head.h"
@@ -164,6 +166,13 @@ public:
     AI::network::result<void> validate_input(const std::vector<float>& input) const override;
     std::vector<std::string> get_layer_names() const override;
     
+    // 获取层列表（供验证损失计算等外部使用）
+    const std::vector<network_layer>& get_layers() const { return layers_; }
+
+    // 调试输出控制：关闭后抑制所有 [DIAG-*] 输出，减少 IO 开销
+    static void set_show_all_debug(bool v) { debug::show_all_debug() = v; }
+    static bool get_show_all_debug() { return debug::show_all_debug(); }
+
     // ========== YOLOv8 特有方法 ==========
 
     // 前向传播（返回多尺度特征图，单样本，用于 predict）
@@ -193,6 +202,13 @@ public:
 
     // 设置训练模式
     void set_training_mode(bool training) { training_ = training; }
+
+    // 设置学习率调度器（weight_update_dag 自动使用）
+    void set_lr_scheduler(std::shared_ptr<AI::network::core::lr_scheduler> sched) { lr_scheduler_ = sched; }
+    // 设置当前 epoch（供调度器计算 LR）
+    void set_current_epoch(int epoch) { current_epoch_ = epoch; }
+    // 设置全局梯度裁剪阈值（0=禁用）
+    void set_max_grad_norm(float norm) { max_grad_norm_ = norm; }
 
     // 获取 forward_batch 保存的完整 batch 输出大小（供 backward_dag 构造梯度）
     size_t get_last_batch_output_size() const { return last_batch_output_.size(); }
@@ -228,6 +244,11 @@ private:
     std::vector<std::vector<float>> velocity_b_;  // velocity_b_[i] = 第 i 层 conv 的偏置 velocity
     float momentum_ = 0.937f;     // 对齐 ultralytics 默认值
     float weight_decay_ = 0.0005f; // 对齐 ultralytics 默认值
+
+    // 学习率调度器（可选，设置后 weight_update_dag 使用调度器计算 LR）
+    std::shared_ptr<AI::network::core::lr_scheduler> lr_scheduler_;
+    int current_epoch_ = 0;       // 当前 epoch（供调度器使用）
+    float max_grad_norm_ = 100.0f;  // 全局梯度范数裁剪阈值（对齐官方 YOLOv8）
 
     // backward_dag 待处理计数：backward_pending_[i] = 第 i 层还有多少消费者未发送梯度
     // 当 backward_pending_[i] == 0 时，第 i 层可以执行反向传播
@@ -299,6 +320,17 @@ private:
     // 收集层 li 的反向传播输入梯度（从所有消费该层输出的层累积）
     std::vector<float> collect_backward_gradient(int li, int batch_size) const;
 
+    // 层间梯度裁剪：按 max_abs 缩放，防止梯度在反向传播中指数爆炸
+    static void clip_gradient_inplace(std::vector<float>& grad, float max_norm = 10.0f) {
+        if (grad.empty()) return;
+        float max_abs = 0.0f;
+        for (float g : grad) { float a = std::abs(g); if (a > max_abs) max_abs = a; }
+        if (max_abs > max_norm) {
+            float scale = max_norm / max_abs;
+            for (float& g : grad) g *= scale;
+        }
+    }
+
     // 将层 li 的梯度路由到其前置层（正向依赖的层）
     void route_gradient_to_prereqs(int li, int batch_size);
     // 将指定梯度路由到层 li 的前置层（backward 函数直接传 grad_input，避免覆盖 grad_buffers_）
@@ -307,6 +339,8 @@ private:
     // 查找所有消费层 li 输出的层（正向 dependents）
     std::vector<int> find_consumers(int li) const;
 };
+
+// 调试标志已通过 debug_config.h 中的 inline 函数管理，无需额外定义
 
 // ========== yolov8_network 实现 ==========
 
@@ -373,6 +407,7 @@ yolov8_network::build_backbone() {
                 current_in_ch, out_ch, ksize, stride, ksize / 2,
                 AI::network::core::_RELU
             );
+            conv->enable_bn();
             nl.layer_ptr = conv;
             nl.channels = out_ch;
             current_in_ch = out_ch;  // 更新当前输入通道数
@@ -441,6 +476,7 @@ yolov8_network::build_head() {
                 current_in_ch, out_ch, ksize, stride, ksize / 2,
                 AI::network::core::_RELU
             );
+            conv->enable_bn();
             nl.layer_ptr = conv;
             nl.channels = out_ch;
             current_in_ch = out_ch;
@@ -790,8 +826,18 @@ inline void yolov8_network::register_dag_forward_conv(int li,
                                 conv->col_buffer);
             // 最后一个完成的子任务将 conv->output 同步回 layer_outputs 并保存成员变量
             if (subtask_done->fetch_add(1) + 1 == num_subtasks) {
+                // BN + activation：在所有切片完成后执行（forward_slice 有 BN 时跳过 activation）
+                if (conv->use_bn && conv->bn) {
+                    bool is_1x1 = (conv->kernel_size == 1 && conv->stride == 1 && conv->padding == 0);
+                    int spatial = is_1x1 ? (conv->input_height * conv->input_width)
+                                         : (conv->output_height * conv->output_width);
+                    conv->bn->forward(conv->output, batch_size, spatial);
+                    conv->output = conv->bn->output;
+                }
+                for (size_t i = 0; i < conv->output.size(); ++i) {
+                    conv->output[i] = AI::network::core::activate(conv->output[i], conv->act_type);
+                }
                 layer_outputs[static_cast<size_t>(li) + 1] = conv->output;
-                conv->output = layer_outputs[static_cast<size_t>(li) + 1];
                 conv->full_output = conv->output;  // 同步完整 batch 输出供 backward 使用
             }
         },
@@ -1638,7 +1684,7 @@ inline void yolov8_network::backward_dag(
                         // 需要按 scale 大小拆分梯度，路由到对应 C2f 层
                         auto& lyr = this->layers_[static_cast<size_t>(li)];
                         size_t offset = 0;
-                        printf("[DIAG-DETECT-BWD] li=%d current_grad.size=%zu batch=%d from.size=%zu\n",
+                        if (debug::show_all_debug()) print(MES::_inf, "[DIAG-DETECT-BWD] li={} current_grad.size={} batch={} from.size={}",
                                li, current_grad.size(), batch_size, lyr.from.size());
                         for (int from_idx : lyr.from) {
                             int resolved = this->resolve_from_index(from_idx, li);
@@ -1659,7 +1705,7 @@ inline void yolov8_network::backward_dag(
                                     for (float g : this->grad_buffers_[static_cast<size_t>(c2f_li)]) {
                                         if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g);
                                     }
-                                    printf("[DIAG-DETECT-BWD]   from=%d c2f_li=%d scale=[%d,%d,%d] scale_size=%zu offset=%zu nonzero=%zu max_abs=%.6f\n",
+                                    if (debug::show_all_debug()) print(MES::_inf, "[DIAG-DETECT-BWD]   from={} c2f_li={} scale=[{},{},{}] scale_size={} offset={} nonzero={} max_abs={:.6f}",
                                            from_idx, c2f_li, c, h, w, scale_size, offset, nz, mx);
                                 }
                                 offset += scale_size;
@@ -1684,6 +1730,7 @@ inline void yolov8_network::backward_dag(
                         print(MES::_log, "[backward] CONCAT[{}] 开始反向传播", li);
                         // 从自身 grad_buffers_ 获取梯度（由下游层通过 route_gradient_to_prereqs 写入）
                         std::vector<float> grad_output = this->collect_backward_gradient(li, batch_size);
+                        clip_gradient_inplace(grad_output);  // 层间梯度裁剪
                         print(MES::_log, "[backward] CONCAT[{}] grad_output.size()={}", li, grad_output.size());
                         // === 诊断 ===
                         {
@@ -1691,7 +1738,7 @@ inline void yolov8_network::backward_dag(
                             for (float g : grad_output) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
                             size_t expected = 0;
                             for (auto& [c,h,w] : concat->get_input_shapes()) expected += static_cast<size_t>(batch_size)*c*h*w;
-                            printf("[DIAG-CONCAT-BWD] li=%d grad_out_size=%zu expected=%zu nonzero=%zu max_abs=%.6f\n",
+                            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-CONCAT-BWD] li={} grad_out_size={} expected={} nonzero={} max_abs={:.6f}",
                                    li, grad_output.size(), expected, nz, mx);
                         }
 
@@ -1740,9 +1787,10 @@ inline void yolov8_network::backward_dag(
                         {
                             size_t nz = 0; float mx = 0.0f;
                             for (float g : dout) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
-                            printf("[DIAG-CONV-BWD] li=%d dout_size=%zu nonzero=%zu max_abs=%.6f out_ch=%d\n",
+                            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-CONV-BWD] li={} dout_size={} nonzero={} max_abs={:.6f} out_ch={}",
                                    li, dout.size(), nz, mx, conv->out_channels);
                         }
+                        clip_gradient_inplace(dout);  // 层间梯度裁剪
 
                         std::vector<float> din;
                         auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
@@ -1778,9 +1826,10 @@ inline void yolov8_network::backward_dag(
                         {
                             size_t nz = 0; float mx = 0.0f;
                             for (float g : dout) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
-                            printf("[DIAG-C2F-BWD] li=%d in=%d out=%d dout_size=%zu nonzero=%zu max_abs=%.6f\n",
+                            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-C2F-BWD] li={} in={} out={} dout_size={} nonzero={} max_abs={:.6f}",
                                    li, c2f->get_in_channels(), c2f->get_out_channels(), dout.size(), nz, mx);
                         }
+                        clip_gradient_inplace(dout);  // 层间梯度裁剪
 
                         std::vector<float> grad_input;
                         try {
@@ -1793,9 +1842,10 @@ inline void yolov8_network::backward_dag(
                         {
                             size_t nz = 0; float mx = 0.0f;
                             for (float g : grad_input) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
-                            printf("[DIAG-C2F-BWD-OUT] li=%d grad_input.size()=%zu nonzero=%zu max_abs=%.6f\n",
+                            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-C2F-BWD-OUT] li={} grad_input.size()={} nonzero={} max_abs={:.6f}",
                                    li, grad_input.size(), nz, mx);
                         }
+                        clip_gradient_inplace(grad_input);  // 输出梯度也裁剪
 
                         this->route_gradient_to_prereqs(li, batch_size, grad_input);
                     },
@@ -1813,10 +1863,12 @@ inline void yolov8_network::backward_dag(
                     [this, sppf, li, batch_size](int) {
                         print(MES::_log, "[backward] SPPF[{}] 开始反向传播", li);
                         std::vector<float> dout = this->collect_backward_gradient(li, batch_size);
+                        clip_gradient_inplace(dout);  // 层间梯度裁剪
                         print(MES::_log, "[backward] SPPF[{}] dout.size()={}", li, dout.size());
 
                         std::vector<float> grad_input;
                         sppf->backward(dout, grad_input, batch_size);
+                        clip_gradient_inplace(grad_input);  // 输出梯度也裁剪
                         print(MES::_log, "[backward] SPPF[{}] backward完成, grad_input.size()={}", li, grad_input.size());
 
                         this->route_gradient_to_prereqs(li, batch_size, grad_input);
@@ -1834,6 +1886,7 @@ inline void yolov8_network::backward_dag(
                     [this, upsample, li, batch_size](int) {
                         print(MES::_log, "[backward] UPSAMPLE[{}] 开始反向传播", li);
                         std::vector<float> dout = this->collect_backward_gradient(li, batch_size);
+                        clip_gradient_inplace(dout);  // 层间梯度裁剪
                         print(MES::_log, "[backward] UPSAMPLE[{}] dout.size()={}", li, dout.size());
 
                         std::vector<float> grad_input;
@@ -2066,6 +2119,78 @@ inline std::vector<int> yolov8_network::find_consumers(int li) const {
 inline void yolov8_network::weight_update_dag(float learning_rate, int num_threads) {
     if (layers_.empty()) return;
 
+    // 如果设置了 LR 调度器，用调度器计算当前学习率
+    if (lr_scheduler_) {
+        learning_rate = lr_scheduler_->get_lr(current_epoch_, current_epoch_);
+        print(MES::_log, "[weight_update_dag] 调度器 LR={:.6f} (epoch={})", learning_rate, current_epoch_);
+    }
+
+    // 全局梯度范数裁剪：在 DAG 执行前遍历所有层，缩放梯度防止爆炸
+    if (max_grad_norm_ > 0.0f) {
+        float total_norm_sq = 0.0f;
+        // 逐层梯度 Norm 诊断：定位"梯度放大器"
+        struct layer_grad_info { size_t idx; float norm; int type; };
+        std::vector<layer_grad_info> layer_norms;
+        for (size_t li = 0; li < layers_.size(); ++li) {
+            auto& lyr = layers_[li];
+            float layer_norm_sq = 0.0f;
+            if (lyr.type == layer_type::CONV) {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                for (float v : conv->dw) layer_norm_sq += v * v;
+                for (float v : conv->db) layer_norm_sq += v * v;
+            } else if (lyr.type == layer_type::C2F) {
+                auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                layer_norm_sq = c2f->gradient_norm_sq();
+            } else if (lyr.type == layer_type::SPPF) {
+                auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                layer_norm_sq = sppf->gradient_norm_sq();
+            }
+            total_norm_sq += layer_norm_sq;
+            if (layer_norm_sq > 0.0f)
+                layer_norms.push_back({li, std::sqrt(layer_norm_sq), static_cast<int>(lyr.type)});
+        }
+        // 打印梯度 Norm 最大的前5层
+        if (!layer_norms.empty()) {
+            std::sort(layer_norms.begin(), layer_norms.end(),
+                      [](const auto& a, const auto& b) { return a.norm > b.norm; });
+            std::string top5;
+            for (size_t i = 0; i < std::min(size_t(5), layer_norms.size()); ++i) {
+                if (i > 0) top5 += ", ";
+                top5 += "L" + std::to_string(layer_norms[i].idx)
+                       + "(" + std::string(
+                           layer_norms[i].type == 0 ? "Conv" :
+                           layer_norms[i].type == 1 ? "C2f" :
+                           layer_norms[i].type == 2 ? "SPPF" :
+                           layer_norms[i].type == 3 ? "Up" :
+                           layer_norms[i].type == 4 ? "Cat" :
+                           layer_norms[i].type == 5 ? "Det" : "?")
+                       + ")=" + std::to_string(static_cast<int>(layer_norms[i].norm));
+            }
+            print(MES::_war, "[weight_update_dag] 逐层梯度Norm Top5: {} | total={:.1f}",
+                  top5, std::sqrt(total_norm_sq));
+        }
+        float total_norm = std::sqrt(total_norm_sq);
+        if (total_norm > max_grad_norm_) {
+            float scale = max_grad_norm_ / total_norm;
+            for (size_t li = 0; li < layers_.size(); ++li) {
+                auto& lyr = layers_[li];
+                if (lyr.type == layer_type::CONV) {
+                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                    for (float& v : conv->dw) v *= scale;
+                    for (float& v : conv->db) v *= scale;
+                } else if (lyr.type == layer_type::C2F) {
+                    auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
+                    c2f->scale_gradients(scale);
+                } else if (lyr.type == layer_type::SPPF) {
+                    auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
+                    sppf->scale_gradients(scale);
+                }
+            }
+            print(MES::_war, "[weight_update_dag] 梯度裁剪: norm={:.6f} -> {:.6f} (scale={:.6f})",
+                   total_norm, max_grad_norm_, scale);
+        }
+    }
+
     // 确定线程数：默认使用调度器核心线程数
     if (num_threads <= 0) {
         auto& sched = AI::network::core::ai_scheduler::get_instance();
@@ -2295,8 +2420,28 @@ inline train_result yolov8_network::train(
         // 供阶段2 batch backward 使用。
         auto batch_predictions = forward_batch(inputs, batch_size, op_threads);
 
+        // === 诊断1: Raw Logits 统计（前向传播数值健康的"金标准"）===
+        {
+            const auto& raw = batch_predictions.back();
+            if (!raw.empty()) {
+                float sum = 0.0f, sum_sq = 0.0f, vmin = raw[0], vmax = raw[0];
+                size_t nonzero = 0;
+                for (float v : raw) {
+                    sum += v; sum_sq += v * v;
+                    if (v < vmin) vmin = v;
+                    if (v > vmax) vmax = v;
+                    if (v != 0.0f) nonzero++;
+                }
+                float mean = sum / raw.size();
+                float var = sum_sq / raw.size() - mean * mean;
+                float std_val = std::sqrt(std::max(0.0f, var));
+                print(MES::_inf, "[DIAG-RAW-LOGITS] size={} mean={:.4f} std={:.4f} min={:.4f} max={:.4f} nonzero={}/{}",
+                      raw.size(), mean, std_val, vmin, vmax, nonzero, raw.size());
+            }
+        }
+
         // ========== 阶段2：YOLOv8 多任务损失（CIoU + BCE + DFL）==========
-        // 获取 Detect 层配置
+        // 获取 Detect 层配置（使用官方标准权重）
         loss_config loss_cfg = loss_config::yolov8_default();
         std::vector<std::tuple<int, int, int>> detect_input_shapes;
         std::vector<int> detect_strides = {8, 16, 32};
@@ -2315,6 +2460,9 @@ inline train_result yolov8_network::train(
         float current_box_weight = loss_cfg.dynamic_cfg.get_box_weight(epoch, epochs);
         float current_cls_weight = loss_cfg.assign_cfg.cls_weight;
         float current_dfl_weight = loss_cfg.assign_cfg.dfl_weight;
+
+        print(MES::_inf, "[Loss Config] box_w={:.2f} cls_w={:.2f} dfl_w={:.2f} | nc={} bs={} | pos_norm=1.0 /batch_size",
+              current_box_weight, current_cls_weight, current_dfl_weight, num_classes_, batch_size);
 
         std::vector<std::vector<float>> batch_grads;
         float batch_loss = 0.0f;
@@ -2355,17 +2503,48 @@ inline train_result yolov8_network::train(
             full_batch_grad.resize(safe_size, 0.0f);
         }
 
-        // 梯度裁剪：防止权重爆炸导致 NaN
+        // === 诊断2: Loss 对 raw logits 的初始梯度 dL/dpred ===
+        {
+            size_t nonzero = 0;
+            float gsum = 0.0f, gmax = 0.0f;
+            for (float g : full_batch_grad) {
+                if (g != 0.0f) nonzero++;
+                gsum += std::abs(g);
+                if (std::abs(g) > gmax) gmax = std::abs(g);
+            }
+            print(MES::_inf, "[DIAG-dL/dpred] loss={:.6f} grad_size={} nonzero={}/{} sum_abs={:.4f} max_abs={:.6f}",
+                  batch_loss, full_batch_grad.size(), nonzero, full_batch_grad.size(), gsum, gmax);
+            // 按 scale 打印梯度统计
+            size_t off = 0;
+            for (size_t si = 0; si < detect_input_shapes.size(); ++si) {
+                int ch = std::get<0>(detect_input_shapes[si]);
+                int h = std::get<1>(detect_input_shapes[si]);
+                int w = std::get<2>(detect_input_shapes[si]);
+                size_t sz = static_cast<size_t>(batch_size) * ch * h * w;
+                if (off + sz > full_batch_grad.size()) break;
+                float s = 0.0f, mx = 0.0f; size_t nz = 0;
+                for (size_t i = off; i < off + sz; ++i) {
+                    s += std::abs(full_batch_grad[i]);
+                    if (std::abs(full_batch_grad[i]) > mx) mx = std::abs(full_batch_grad[i]);
+                    if (full_batch_grad[i] != 0.0f) nz++;
+                }
+                print(MES::_inf, "  scale[{}] {}x{}x{} nonzero={}/{} sum_abs={:.4f} max_abs={:.6f}",
+                      si, ch, h, w, nz, sz, s, mx);
+                off += sz;
+            }
+        }
+
+        // 梯度裁剪（max_grad_norm_ 由 full_training_config.grad_clip_norm 控制）
         {
             float grad_norm_sq = 0.0f;
             for (float g : full_batch_grad) grad_norm_sq += g * g;
             float grad_norm = std::sqrt(grad_norm_sq);
-            printf("[DIAG-TRAIN] epoch=%d loss=%.6f lr=%.6f grad_norm=%.6f clip_thresh=%.6f grad_size=%zu\n",
-                   epoch, batch_loss, learning_rate, grad_norm, loss_cfg.grad_clip_norm, full_batch_grad.size());
-            if (grad_norm > loss_cfg.grad_clip_norm) {
-                float scale = loss_cfg.grad_clip_norm / grad_norm;
+            print(MES::_log, "[DIAG-TRAIN] epoch={} loss={:.6f} lr={:.6f} grad_norm={:.6f} clip_thresh={:.6f} grad_size={}",
+                   epoch, batch_loss, learning_rate, grad_norm, max_grad_norm_, full_batch_grad.size());
+            if (max_grad_norm_ > 0.0f && grad_norm > max_grad_norm_) {
+                float scale = max_grad_norm_ / grad_norm;
                 for (float& g : full_batch_grad) g *= scale;
-                printf("[DIAG-TRAIN] 梯度裁剪: %.6f -> %.6f (scale=%.6f)\n", grad_norm, loss_cfg.grad_clip_norm, scale);
+                print(MES::_war, "[DIAG-TRAIN] 梯度裁剪: {:.6f} -> {:.6f} (scale={:.6f})", grad_norm, max_grad_norm_, scale);
             }
         }
 
@@ -2376,6 +2555,7 @@ inline train_result yolov8_network::train(
 
         // ========== 阶段4：权重更新（使用 momentum + weight_decay）==========
         // 调用 weight_update_dag：SGD + momentum + weight_decay
+        set_current_epoch(epoch);
         weight_update_dag(learning_rate);
 
         total_loss += epoch_loss;
@@ -2384,9 +2564,8 @@ inline train_result yolov8_network::train(
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
         float avg_ms = (epoch_sec * 1000.0f) / static_cast<float>(batch_size);
 
-        print(MES::_inf, "[{}/{}] 耗时 {:.1f}s", epoch + 1, epochs, epoch_sec);
-        print(MES::_inf, "Epoch {}/{} | loss: {:.6f} | {:.1f}ms/sample | {:.1f}s total | {} samples",
-              epoch + 1, epochs, epoch_loss, avg_ms, epoch_sec, batch_size);
+        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} | {:.1f}s | lr {:.6f}",
+              epoch + 1, epochs, epoch_loss, epoch_sec, learning_rate);
         result.loss_history.push_back(epoch_loss);
     }
     
@@ -2463,6 +2642,9 @@ inline train_result yolov8_network::train(
         float current_cls_weight = loss_cfg.assign_cfg.cls_weight;
         float current_dfl_weight = loss_cfg.assign_cfg.dfl_weight;
 
+        print(MES::_inf, "[Loss Config] box_w={:.2f} cls_w={:.2f} dfl_w={:.2f} | nc={} bs={} | pos_norm=1.0 /batch_size",
+              current_box_weight, current_cls_weight, current_dfl_weight, num_classes_, batch_size);
+
         for (int start = 0, batch_idx = 0; start < num_samples; start += batch_size, ++batch_idx) {
             const int end = std::min(start + batch_size, num_samples);
             const int cur_bs = end - start;
@@ -2478,6 +2660,25 @@ inline train_result yolov8_network::train(
             auto batch_predictions = forward_batch(batch_inputs, cur_bs, op_threads);
             double fwd_time = std::chrono::duration<double>(
                 std::chrono::high_resolution_clock::now() - fwd_start).count();
+
+            // === 诊断1: Raw Logits 统计 ===
+            {
+                const auto& raw = batch_predictions.back();
+                if (!raw.empty()) {
+                    float sum = 0.0f, sum_sq = 0.0f, vmin = raw[0], vmax = raw[0];
+                    size_t nonzero = 0;
+                    for (float v : raw) {
+                        sum += v; sum_sq += v * v;
+                        if (v < vmin) vmin = v;
+                        if (v > vmax) vmax = v;
+                        if (v != 0.0f) nonzero++;
+                    }
+                    float mean = sum / raw.size();
+                    float var = sum_sq / raw.size() - mean * mean;
+                    print(MES::_inf, "[DIAG-RAW-LOGITS] size={} mean={:.4f} std={:.4f} min={:.4f} max={:.4f} nonzero={}/{}",
+                          raw.size(), mean, std::sqrt(std::max(0.0f, var)), vmin, vmax, nonzero, raw.size());
+                }
+            }
 
             print(MES::_log, "[训练] 阶段2 开始 损失计算");
             const auto& final_pred = batch_predictions.back();
@@ -2522,7 +2723,7 @@ inline train_result yolov8_network::train(
                 full_batch_grad.resize(safe_grad_size, 0.0f);
             }
 
-            // === 诊断：loss 梯度 ===
+            // === 诊断2: Loss 对 raw logits 的初始梯度 dL/dpred ===
             {
                 size_t nonzero = 0;
                 float gsum = 0.0f, gmax = 0.0f;
@@ -2531,22 +2732,35 @@ inline train_result yolov8_network::train(
                     gsum += std::abs(g);
                     if (std::abs(g) > gmax) gmax = std::abs(g);
                 }
-                printf("[DIAG-LOSS-GRAD] size=%zu nonzero=%zu sum_abs=%.6f max_abs=%.6f first5=[%.6f %.6f %.6f %.6f %.6f]\n",
-                       full_batch_grad.size(), nonzero, gsum, gmax,
-                       full_batch_grad.size() > 0 ? full_batch_grad[0] : 0.0f,
-                       full_batch_grad.size() > 1 ? full_batch_grad[1] : 0.0f,
-                       full_batch_grad.size() > 2 ? full_batch_grad[2] : 0.0f,
-                       full_batch_grad.size() > 3 ? full_batch_grad[3] : 0.0f,
-                       full_batch_grad.size() > 4 ? full_batch_grad[4] : 0.0f);
+                print(MES::_inf, "[DIAG-dL/dpred] loss={:.6f} grad_size={} nonzero={}/{} sum_abs={:.4f} max_abs={:.6f}",
+                      batch_loss, full_batch_grad.size(), nonzero, full_batch_grad.size(), gsum, gmax);
+                // 按 scale 打印梯度统计
+                size_t off = 0;
+                for (size_t si = 0; si < detect_input_shapes.size(); ++si) {
+                    int ch = std::get<0>(detect_input_shapes[si]);
+                    int h = std::get<1>(detect_input_shapes[si]);
+                    int w = std::get<2>(detect_input_shapes[si]);
+                    size_t sz = static_cast<size_t>(cur_bs) * ch * h * w;
+                    if (off + sz > full_batch_grad.size()) break;
+                    float s = 0.0f, mx = 0.0f; size_t nz = 0;
+                    for (size_t i = off; i < off + sz; ++i) {
+                        s += std::abs(full_batch_grad[i]);
+                        if (std::abs(full_batch_grad[i]) > mx) mx = std::abs(full_batch_grad[i]);
+                        if (full_batch_grad[i] != 0.0f) nz++;
+                    }
+                    print(MES::_inf, "  scale[{}] {}x{}x{} nonzero={}/{} sum_abs={:.4f} max_abs={:.6f}",
+                          si, ch, h, w, nz, sz, s, mx);
+                    off += sz;
+                }
             }
 
-            // 梯度裁剪：防止权重爆炸导致 NaN
+            // 梯度裁剪（max_grad_norm_ 由 full_training_config.grad_clip_norm 控制）
             {
                 float grad_norm_sq = 0.0f;
                 for (float g : full_batch_grad) grad_norm_sq += g * g;
                 float grad_norm = std::sqrt(grad_norm_sq);
-                if (grad_norm > loss_cfg.grad_clip_norm) {
-                    float scale = loss_cfg.grad_clip_norm / grad_norm;
+                if (max_grad_norm_ > 0.0f && grad_norm > max_grad_norm_) {
+                    float scale = max_grad_norm_ / grad_norm;
                     for (float& g : full_batch_grad) g *= scale;
                 }
             }
@@ -2569,7 +2783,7 @@ inline train_result yolov8_network::train(
                 for (auto& lyr : layers_) {
                     if (lyr.type == layer_type::CONV) {
                         auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                        printf("[DIAG-WU-BEFORE] conv w[0..4]=%.6f %.6f %.6f %.6f %.6f dw[0..4]=%.6f %.6f %.6f %.6f %.6f\n",
+                        if (debug::show_all_debug()) print(MES::_inf, "[DIAG-WU-BEFORE] conv w[0..4]={:.6f} {:.6f} {:.6f} {:.6f} {:.6f} dw[0..4]={:.6f} {:.6f} {:.6f} {:.6f} {:.6f}",
                                conv->weights[0], conv->weights[1], conv->weights[2], conv->weights[3], conv->weights[4],
                                conv->dw[0], conv->dw[1], conv->dw[2], conv->dw[3], conv->dw[4]);
                         break;
@@ -2581,14 +2795,14 @@ inline train_result yolov8_network::train(
                 for (auto& lyr : layers_) {
                     if (lyr.type == layer_type::CONV) {
                         auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
-                        printf("[DIAG-WU-AFTER]  conv w[0..4]=%.6f %.6f %.6f %.6f %.6f\n",
+                        if (debug::show_all_debug()) print(MES::_inf, "[DIAG-WU-AFTER]  conv w[0..4]={:.6f} {:.6f} {:.6f} {:.6f} {:.6f}",
                                conv->weights[0], conv->weights[1], conv->weights[2], conv->weights[3], conv->weights[4]);
                         break;
                     }
                 }
             }
 
-            batch_loss /= static_cast<float>(cur_bs);
+            // compute_yolov8_loss_batch_with_raw 已返回 per-sample 平均 loss，无需再除
             epoch_loss += batch_loss;
             ++actual_batch_count;
 
@@ -2596,8 +2810,9 @@ inline train_result yolov8_network::train(
             total_bwd_time += bwd_time;
             double avg_batch = (total_fwd_time + total_bwd_time) / actual_batch_count;
             double eta = avg_batch * (total_batches - actual_batch_count);
-            print(MES::_inf, "Batch [{:>3}/{}]  Fwd▶ {:5.2f}s  Bwd◀ {:5.2f}s  Loss {:.4f}  ETA {:5.1f}s",
-                  actual_batch_count, total_batches, fwd_time, bwd_time, batch_loss, eta);
+            if (total_batches > 1)
+                print(MES::_inf, "  Batch [{:>3}/{}]  Fwd {:.2f}s  Bwd {:.2f}s  Loss {:.4f}  lr {:.6f}  ETA {:.1f}s",
+                      actual_batch_count, total_batches, fwd_time, bwd_time, batch_loss, learning_rate, eta);
 
             if (on_batch_end) {
                 on_batch_end(actual_batch_count, total_batches, batch_loss);
@@ -2611,9 +2826,8 @@ inline train_result yolov8_network::train(
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
         float avg_ms = (epoch_sec * 1000.0f) / static_cast<float>(num_samples);
 
-        print(MES::_inf, "[{}/{}] 耗时 {:.1f}s", epoch + 1, epochs, epoch_sec);
-        print(MES::_inf, "Epoch {}/{} | loss: {:.6f} | {:.1f}ms/sample | {:.1f}s total | {} batches, {} samples",
-              epoch + 1, epochs, epoch_loss, avg_ms, epoch_sec, actual_batch_count, num_samples);
+        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} | Fwd {:.2f}s Bwd {:.2f}s | {:.1f}s | lr {:.6f}",
+              epoch + 1, epochs, epoch_loss, total_fwd_time, total_bwd_time, epoch_sec, learning_rate);
         result.loss_history.push_back(epoch_loss);
 
         // ========== 验证（采集 raw feature map + 实际 YOLOv8 loss）==========

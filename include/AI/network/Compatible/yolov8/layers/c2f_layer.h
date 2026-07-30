@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include "../debug_config.h"
 #include "../core/silu.h"
 #include "../../../layers/conv_layer.h"
 #include "../../../gpu/gpu_backend.h"
@@ -39,14 +40,16 @@ public:
         // CV1: 1x1卷积降维
         cv1_ = std::make_unique<AI::network::layers::conv2d_layer>(
             in_channels, hidden_channels, 1, 1, 0,
-            AI::network::core::_LEAKY_RELU
+            AI::network::core::_RELU
         );
+        cv1_->enable_bn();
 
         // CV2: 3x3卷积
         cv2_ = std::make_unique<AI::network::layers::conv2d_layer>(
             hidden_channels, out_channels, 3, 1, 1,
-            AI::network::core::_LEAKY_RELU
+            AI::network::core::_RELU
         );
+        cv2_->enable_bn();
     }
     
     void set_input_shape(int height, int width) {
@@ -94,7 +97,7 @@ public:
         full_output_ = output;  // 保存 forward 输出供 backward 使用
         if (shortcut_ && in_channels_ == out_channels_) {
             for (size_t i = 0; i < output.size(); ++i) {
-                output[i] += input[i];
+                output[i] += residual_alpha_ * input[i];
             }
         }
     }
@@ -117,7 +120,7 @@ public:
         cv2_->forward_to(buf_cv1_out, batch_size, output, buf_cv2_col, num_threads);
         if (shortcut_ && in_channels_ == out_channels_) {
             for (size_t i = 0; i < output.size(); ++i) {
-                output[i] += input[i];
+                output[i] += residual_alpha_ * input[i];
             }
         }
     }
@@ -132,26 +135,29 @@ public:
         
         // Shortcut连接（GPU加速）
         if (shortcut_ && in_channels_ == out_channels_) {
+            // 残差缩放：先缩放 input 再相加
+            std::vector<float> scaled_input(input.size());
+            for (size_t i = 0; i < input.size(); ++i) scaled_input[i] = residual_alpha_ * input[i];
             auto& gpu_mgr = compatible_gpu_manager::instance();
             if (gpu_mgr.is_gpu_available()) {
-                if (auto r = gpu_mgr.run_elementwise_add(cv2_->output, input, output); !r.ok()) {
+                if (auto r = gpu_mgr.run_elementwise_add(cv2_->output, scaled_input, output); !r.ok()) {
                     print(MES::_war, "<Bottleneck> 残差连接失败: " + r.error_string());
                     output = cv2_->output;
                     for (size_t i = 0; i < output.size(); ++i) {
-                        output[i] += input[i];
+                        output[i] += residual_alpha_ * input[i];
                     }
                 }
             } else {
                 output = cv2_->output;
                 for (size_t i = 0; i < output.size(); ++i) {
-                    output[i] += input[i];
+                    output[i] += residual_alpha_ * input[i];
                 }
             }
         } else {
             output = cv2_->output;
         }
     }
-    
+
     void backward(const std::vector<float>& grad_output,
                   std::vector<float>& grad_input, int batch_size) {
         assert(static_cast<int>(grad_output.size()) == batch_size * out_channels_ * input_height_ * input_width_ &&
@@ -161,6 +167,7 @@ public:
         std::vector<float> shortcut_grad;
         if (shortcut_ && in_channels_ == out_channels_) {
             shortcut_grad = grad_output;
+            for (float& g : shortcut_grad) g *= residual_alpha_;  // 残差缩放
         }
 
         std::vector<float> grad_cv2_output = grad_output;
@@ -170,7 +177,7 @@ public:
 
         cv1_->backward(grad_cv2_input, &grad_input, batch_size);
 
-        // 叠加残差梯度：output = cv2(cv1(input)) + input → grad_input += grad_output
+        // 叠加残差梯度：output = cv2(cv1(input)) + α*input → grad_input += α*grad_output
         if (!shortcut_grad.empty()) {
             for (size_t i = 0; i < grad_input.size(); ++i) {
                 grad_input[i] += shortcut_grad[i];
@@ -205,6 +212,8 @@ public:
 
     AI::network::layers::conv2d_layer* get_cv1() { return cv1_.get(); }
     AI::network::layers::conv2d_layer* get_cv2() { return cv2_.get(); }
+    const AI::network::layers::conv2d_layer* get_cv1() const { return cv1_.get(); }
+    const AI::network::layers::conv2d_layer* get_cv2() const { return cv2_.get(); }
 
     // 收集所有可训练参数到 out（顺序：cv1 weights/bias, cv2 weights/bias）
     void collect_parameters(std::vector<float>& out) const {
@@ -238,6 +247,7 @@ private:
     int out_channels_;
     bool shortcut_;
     float expansion_;
+    float residual_alpha_ = 1.0f;  // 标准残差（无缩放）
     int input_height_ = 0;
     int input_width_ = 0;
     std::vector<float> input_;  // 保存前向输入，供 backward 重跑前向使用
@@ -262,8 +272,9 @@ public:
         // CV1: 分割卷积
         cv1_ = std::make_unique<AI::network::layers::conv2d_layer>(
             in_channels, 2 * hidden_channels, 1, 1, 0,
-            AI::network::core::_LEAKY_RELU
+            AI::network::core::_RELU
         );
+        cv1_->enable_bn();
 
         // Bottleneck块
         blocks_.reserve(n);
@@ -274,8 +285,9 @@ public:
         // CV2: 合并卷积
         cv2_ = std::make_unique<AI::network::layers::conv2d_layer>(
             (n + 2) * hidden_channels, out_channels, 1, 1, 0,
-            AI::network::core::_LEAKY_RELU
+            AI::network::core::_RELU
         );
+        cv2_->enable_bn();
     }
     
     void set_input_shape(int height, int width) {
@@ -682,7 +694,7 @@ public:
         {
             size_t nz = 0; float mx = 0.0f;
             for (float g : grad_output) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
-            printf("[DIAG-C2F-INTERNAL] cv2_bwd_input: size=%zu nonzero=%zu max_abs=%.6f full_out_empty=%d full_out_size=%zu full_in_empty=%d full_in_size=%zu\n",
+            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-C2F-INTERNAL] cv2_bwd_input: size={} nonzero={} max_abs={:.6f} full_out_empty={} full_out_size={} full_in_empty={} full_in_size={}",
                    grad_output.size(), nz, mx,
                    (int)cv2_->full_output.empty(), cv2_->full_output.size(),
                    (int)cv2_->full_input.empty(), cv2_->full_input.size());
@@ -693,7 +705,7 @@ public:
         {
             size_t nz = 0; float mx = 0.0f;
             for (float g : grad_concat) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
-            printf("[DIAG-C2F-INTERNAL] cv2_bwd_output grad_concat: size=%zu nonzero=%zu max_abs=%.6f\n",
+            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-C2F-INTERNAL] cv2_bwd_output grad_concat: size={} nonzero={} max_abs={:.6f}",
                    grad_concat.size(), nz, mx);
         }
 
@@ -775,7 +787,7 @@ public:
         {
             size_t nz = 0; float mx = 0.0f;
             for (float g : parts) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
-            printf("[DIAG-C2F-INTERNAL] cv1_bwd_input parts: size=%zu nonzero=%zu max_abs=%.6f full_in_empty=%d full_out_empty=%d\n",
+            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-C2F-INTERNAL] cv1_bwd_input parts: size={} nonzero={} max_abs={:.6f} full_in_empty={} full_out_empty={}",
                    parts.size(), nz, mx,
                    (int)cv1_->full_input.empty(), (int)cv1_->full_output.empty());
         }
@@ -784,7 +796,7 @@ public:
         {
             size_t nz = 0; float mx = 0.0f;
             for (float g : grad_input) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
-            printf("[DIAG-C2F-INTERNAL] cv1_bwd_output grad_input: size=%zu nonzero=%zu max_abs=%.6f\n",
+            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-C2F-INTERNAL] cv1_bwd_output grad_input: size={} nonzero={} max_abs={:.6f}",
                    grad_input.size(), nz, mx);
         }
     }
@@ -909,6 +921,36 @@ public:
             apply(blk.get_cv2(), true);
         }
         apply(cv2_.get(), true);
+    }
+
+    // 缩放所有内部 conv 的梯度（用于全局梯度裁剪）
+    void scale_gradients(float scale) {
+        auto scale_conv = [&](AI::network::layers::conv2d_layer* conv) {
+            for (float& v : conv->dw) v *= scale;
+            for (float& v : conv->db) v *= scale;
+        };
+        scale_conv(cv1_.get());
+        for (auto& blk : blocks_) {
+            scale_conv(blk.get_cv1());
+            scale_conv(blk.get_cv2());
+        }
+        scale_conv(cv2_.get());
+    }
+
+    // 返回所有内部 conv 梯度的 L2 范数平方（用于全局梯度裁剪的 norm 计算）
+    float gradient_norm_sq() const {
+        float norm_sq = 0.0f;
+        auto accumulate = [&](const AI::network::layers::conv2d_layer* conv) {
+            for (float v : conv->dw) norm_sq += v * v;
+            for (float v : conv->db) norm_sq += v * v;
+        };
+        accumulate(cv1_.get());
+        for (const auto& blk : blocks_) {
+            accumulate(blk.get_cv1());
+            accumulate(blk.get_cv2());
+        }
+        accumulate(cv2_.get());
+        return norm_sq;
     }
     
     // 公开成员，供 DAG 前向传播保存输入输出

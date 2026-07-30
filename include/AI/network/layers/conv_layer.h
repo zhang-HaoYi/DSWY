@@ -15,6 +15,7 @@
 #include <nlohmann/json.hpp>
 #include "../core/activate.h"
 #include "../gpu/gpu_backend.h"
+#include "norm_layer.h"
 #include "../../../message/print.hpp"
 
 namespace AI {
@@ -50,12 +51,17 @@ public:
 
     // backward 预分配缓冲区（避免每 batch 反复 new/delete）
     std::vector<float> bw_dout_activated_;  // [out_channels * output_h * output_w]
+    std::vector<float> bw_dout_pre_bn_;     // BN backward 输出（pre-activation 梯度）
     std::vector<float> bw_dout_t_;          // [col_cols * out_channels]
     std::vector<float> bw_wt_;              // [col_rows * out_channels]
     std::vector<float> bw_grad_col_;        // [col_rows * col_cols]
     size_t bw_buf_size_;                    // 已分配的尺寸（元素数）
 
     core::activate_type act_type;
+
+    // Batch Normalization（可选，YOLOv8 需要 Conv→BN→SiLU）
+    bool use_bn = false;
+    std::unique_ptr<batch_norm_layer> bn;
 
     gpu::compute_backend backend;
     gpu::gpu_layer_data gpu_data;
@@ -64,6 +70,10 @@ public:
                 core::activate_type act = core::_RELU);
 
     void set_input_shape(int height, int width);
+    void enable_bn(float momentum = 0.1f, float eps = 1e-5f) {
+        use_bn = true;
+        bn = std::make_unique<batch_norm_layer>(out_channels, momentum, eps);
+    }
     void forward(const std::vector<float>& batch_input, int batch_size, int num_threads = 1);
     void forward_cpu(const std::vector<float>& batch_input, int batch_size, int num_threads = 1);
     void forward_blocked(const std::vector<float>& batch_input, int batch_size);

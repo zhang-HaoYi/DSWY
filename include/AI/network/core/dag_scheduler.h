@@ -123,6 +123,10 @@ private:
         int weight = 0;                          // 节点权重（FLOPs 加权）
         std::atomic<int> pending_subtasks{0};    // CAS提交守卫（0=未提交, -1=已提交）
 
+        // 动态微调状态
+        std::atomic<int> submit_count{0};        // 提交计数（采样用，每8次检查一次）
+        std::atomic<int> effective_subtasks{0};  // 生效的子任务数（0=未计算）
+
         node_state() = default;
         // 禁止拷贝/移动(因atomic成员)
         node_state(const node_state&) = delete;

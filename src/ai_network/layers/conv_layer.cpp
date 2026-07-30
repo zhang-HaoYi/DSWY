@@ -8,6 +8,7 @@
 // 2026-07-20: 集成高性能 im2col + GEMM 算法，替换朴素嵌套循环
 
 #include "AI/network/layers/conv_layer.h"
+#include "AI/network/Compatible/yolov8/debug_config.h"
 #include "AI/network/core/im2col.h"
 #include "AI/network/core/gemm.h"
 #include "AI/network/core/scheduler.h"
@@ -188,21 +189,28 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
                                    outp + ch_start * col_cols, col_cols,
                                    1.0f, 0.0f, "前向传播");
                     }
-                    // 偏置 + 激活（本切片的通道）
-                    if (!bias.empty()) {
+                    // 偏置 + BN + 激活（本切片的通道）
+                    // 有 BN 时跳过 bias：BN 的 beta 已包含偏移量，conv bias 是"幽灵参数"
+                    if (!bias.empty() && !(use_bn && bn)) {
                         for (int oc = ch_start; oc < ch_start + ch_count; ++oc) {
                             float b_val = bias[oc];
                             float* row = outp + oc * spatial;
                             for (int s = 0; s < spatial; ++s) row[s] += b_val;
                         }
                     }
-                    for (int i = ch_start * spatial; i < (ch_start + ch_count) * spatial; ++i) {
-                        outp[i] = core::activate(outp[i], act_type);
-                    }
                 }
             }));
         }
         for (auto& tok : tokens) tok.wait();
+
+        // BN（需要全通道均值/方差）+ activation
+        if (use_bn && bn) {
+            bn->forward(output, batch_size, spatial);
+            output = bn->output;
+        }
+        for (int i = 0; i < batch_size * out_channels * spatial; ++i) {
+            output[i] = core::activate(output[i], act_type);
+        }
         return;
     }
 
@@ -216,13 +224,19 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
                        input_ptr, input_height * input_width,
                        output_ptr, input_height * input_width,
                        1.0f, 0.0f, "前向传播");
-            if (!bias.empty()) {
+            if (!bias.empty() && !(use_bn && bn)) {
                 core::add_bias_to_matrix(out_channels, input_height * input_width,
                                         output_ptr, input_height * input_width, bias.data());
             }
-            for (int i = 0; i < out_channels * input_height * input_width; ++i) {
-                output_ptr[i] = core::activate(output_ptr[i], act_type);
-            }
+        }
+        // BN 对整个 batch 统一处理（需要 batch 统计量）
+        if (use_bn && bn) {
+            int spatial = input_height * input_width;
+            bn->forward(output, batch_size, spatial);
+            output = bn->output;
+        }
+        for (size_t i = 0; i < output.size(); ++i) {
+            output[i] = core::activate(output[i], act_type);
         }
         return;
     }
@@ -238,12 +252,17 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
                    col_buffer.data(), col_cols,
                    output_ptr, col_cols,
                    1.0f, 0.0f, "前向传播");
-        if (!bias.empty()) {
+        if (!bias.empty() && !(use_bn && bn)) {
             core::add_bias_to_matrix(out_channels, col_cols, output_ptr, col_cols, bias.data());
         }
-        for (int i = 0; i < out_channels * output_height * output_width; ++i) {
-            output_ptr[i] = core::activate(output_ptr[i], act_type);
-        }
+    }
+    // BN 对整个 batch 统一处理
+    if (use_bn && bn) {
+        bn->forward(output, batch_size, col_cols);
+        output = bn->output;
+    }
+    for (size_t i = 0; i < output.size(); ++i) {
+        output[i] = core::activate(output[i], act_type);
     }
 }
 
@@ -335,7 +354,7 @@ void conv2d_layer::forward_blocked(const std::vector<float>& batch_input, int ba
             }
         }
 
-        // 偏置 + 激活
+        // 偏置 + 保存 pre-activation + 激活
         if (!bias.empty()) {
             core::add_bias_to_matrix(out_channels, col_cols, output_ptr, col_cols, bias.data());
         }
@@ -400,8 +419,8 @@ void conv2d_layer::forward_to(const std::vector<float>& batch_input, int batch_s
                                    outp + ch_start * col_cols, col_cols,
                                    1.0f, 0.0f, "前向传播");
                     }
-                    // 偏置 + 激活
-                    if (!bias.empty()) {
+                    // 偏置 + 激活（有 BN 时跳过 bias）
+                    if (!bias.empty() && !(use_bn && bn)) {
                         for (int oc = ch_start; oc < ch_start + ch_count; ++oc) {
                             float b_val = bias[oc];
                             float* row = outp + oc * spatial;
@@ -515,16 +534,19 @@ void conv2d_layer::forward_slice(int slice_id, int total_slices,
                        1.0f, 0.0f, "前向传播");
         }
 
-        // 偏置 + 激活
-        if (!bias.empty()) {
+        // 偏置 + 激活（有 BN 时跳过 bias 和 activation，BN+bias+activation 在外层 completion block 执行）
+        // 有 BN 时跳过 bias：BN 的 beta 已包含偏移量，conv bias 是"幽灵参数"
+        if (!bias.empty() && !(use_bn && bn)) {
             for (int oc = ch_start; oc < ch_end; ++oc) {
                 float b_val = bias[oc];
                 float* row = output_ptr + oc * spatial;
                 for (int s = 0; s < spatial; ++s) row[s] += b_val;
             }
         }
-        for (int i = ch_start * spatial; i < ch_end * spatial; ++i) {
-            output_ptr[i] = core::activate(output_ptr[i], act_type);
+        if (!use_bn) {
+            for (int i = ch_start * spatial; i < ch_end * spatial; ++i) {
+                output_ptr[i] = core::activate(output_ptr[i], act_type);
+            }
         }
     }
 }
@@ -627,7 +649,8 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
             if (input_ptr_full[i] != 0.0f) inp_nz++;
             if (std::abs(input_ptr_full[i]) > inp_mx) inp_mx = std::abs(input_ptr_full[i]);
         }
-        printf("[DIAG-CONV-INTERNAL] ch=%d/%d out_nonzero=%zu/%d max=%.6f | in_nonzero=%zu/%d max=%.6f | act=%d\n",
+        if (AI::network::compatible::yolov8::debug::show_all_debug())
+            print(MES::_inf, "[DIAG-CONV-INTERNAL] ch={}/{} out_nonzero={}/{} max={:.6f} | in_nonzero={}/{} max={:.6f} | act={}",
                out_channels, in_channels, out_nz, output_size, out_mx,
                inp_nz, inp_size, inp_mx, static_cast<int>(act_type));
     }
@@ -663,23 +686,36 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
     int col_rows = in_channels * kernel_size * kernel_size;
     int col_cols = output_height * output_width;
     int output_size_per_batch = out_channels * col_cols;
+    int total_output_size = batch_size * output_size_per_batch;
+
+    // 1. 计算整个 batch 的激活梯度
+    std::vector<float> d_act(total_output_size);
+    for (int i = 0; i < total_output_size; ++i) {
+        d_act[i] = dout[i] * core::activate_der(output_ptr_full[i], act_type);
+    }
+
+    // 1.5 BN backward：对整个 batch 统一处理（需要 batch 统计量）
+    const float* grad_base = d_act.data();
+    if (use_bn && bn) {
+        bw_dout_pre_bn_.resize(total_output_size);
+        bn->backward(d_act, &bw_dout_pre_bn_, batch_size);
+        grad_base = bw_dout_pre_bn_.data();
+    }
 
     for (int b = 0; b < batch_size; ++b) {
-        const float* dout_ptr = &dout[b * output_size_per_batch];
         const float* in_ptr = &input_ptr_full[b * in_channels * input_height * input_width];
         float* din_ptr = din ? &(*din)[b * in_channels * input_height * input_width] : nullptr;
+        const float* grad_ptr = grad_base + b * output_size_per_batch;
 
-        // 1. 应用激活函数导数到dout
-        for (int i = 0; i < output_size_per_batch; ++i) {
-            bw_dout_activated_[i] = dout_ptr[i] * core::activate_der(output_ptr_full[b * output_size_per_batch + i], act_type);
-        }
-
-        // 2. 偏置梯度: db[oc] += sum_s dout_activated[oc, s]
-        for (int oc = 0; oc < out_channels; ++oc) {
-            float sum = 0.0f;
-            const float* row = &bw_dout_activated_[oc * col_cols];
-            for (int s = 0; s < col_cols; ++s) sum += row[s];
-            db[oc] += sum;
+        // 2. 偏置梯度: db[oc] += sum_s grad[oc, s]
+        // 有 BN 时 conv bias 不参与前向（BN 的 beta 已包含偏移量），跳过 db 累积
+        if (!(use_bn && bn)) {
+            for (int oc = 0; oc < out_channels; ++oc) {
+                float sum = 0.0f;
+                const float* row = grad_ptr + oc * col_cols;
+                for (int s = 0; s < col_cols; ++s) sum += row[s];
+                db[oc] += sum;
+            }
         }
 
         // 3. im2col转换输入
@@ -687,16 +723,26 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                      kernel_size, kernel_size, stride, stride, padding, padding,
                      col_buffer.data());
 
+        // === DIAG: 第一层 backward 关键值 ===
+        if (out_channels == 64 && in_channels == 3) {
+            float col_max = 0, act_max = 0;
+            for (size_t i = 0; i < col_buffer.size(); ++i) if (std::abs(col_buffer[i]) > col_max) col_max = std::abs(col_buffer[i]);
+            for (int i = 0; i < output_size_per_batch; ++i) if (std::abs(grad_ptr[i]) > act_max) act_max = std::abs(grad_ptr[i]);
+            if (AI::network::compatible::yolov8::debug::show_all_debug())
+                print(MES::_inf, "[DIAG-CONV0-BWD] im2col_max={:.6f} dout_act_max={:.6f} col_rows={} col_cols={} batch={}",
+                   col_max, act_max, col_rows, col_cols, batch_size);
+        }
+
         // 通道数太少时退化为串行；上限 4 防止高并行度下 local_dout_t/local_dw_t 内存爆炸
         int max_bw_threads = static_cast<int>(std::thread::hardware_concurrency() / 2);
         int bw_threads = (out_channels >= num_threads * 4) ? std::min(num_threads, max_bw_threads) : 1;
 
         if (bw_threads <= 1) {
             // ===== 串行路径 =====
-            // 4. 权重梯度: dw += dout_activated × col_buffer^T
+            // 4. 权重梯度: dw += grad × col_buffer^T
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int s = 0; s < col_cols; ++s) {
-                    bw_dout_t_[s * out_channels + oc] = bw_dout_activated_[oc * col_cols + s];
+                    bw_dout_t_[s * out_channels + oc] = grad_ptr[oc * col_cols + s];
                 }
             }
             std::fill(bw_wt_.begin(), bw_wt_.end(), 0.0f);
@@ -705,13 +751,20 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                        bw_dout_t_.data(), out_channels,
                        bw_wt_.data(), out_channels,
                        1.0f, 0.0f, "反向传播");
+            // === DIAG: GEMM 后 wt 值 ===
+            if (out_channels == 64 && in_channels == 3) {
+                float wt_max = 0;
+                for (size_t i = 0; i < bw_wt_.size(); ++i) if (std::abs(bw_wt_[i]) > wt_max) wt_max = std::abs(bw_wt_[i]);
+                if (AI::network::compatible::yolov8::debug::show_all_debug())
+                    print(MES::_inf, "[DIAG-CONV0-BWD] gemm_wt_max={:.6f} bw_wt_[0]={:.6f}", wt_max, bw_wt_[0]);
+            }
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int k = 0; k < col_rows; ++k) {
                     dw[oc * col_rows + k] += bw_wt_[k * out_channels + oc];
                 }
             }
 
-            // 5. 输入梯度: din = col2im(weights^T × dout_activated)
+            // 5. 输入梯度: din = col2im(weights^T × grad)
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int k = 0; k < col_rows; ++k) {
                     bw_wt_[k * out_channels + oc] = weights[oc * col_rows + k];
@@ -720,7 +773,7 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
             std::fill(bw_grad_col_.begin(), bw_grad_col_.end(), 0.0f);
             core::gemm(col_rows, col_cols, out_channels,
                        bw_wt_.data(), out_channels,
-                       bw_dout_activated_.data(), col_cols,
+                       grad_ptr, col_cols,
                        bw_grad_col_.data(), col_cols,
                        1.0f, 0.0f, "反向传播");
             if (din_ptr) {
@@ -744,13 +797,13 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                 if (ch_start >= ch_end) break;
                 int ch_count = ch_end - ch_start;
 
-                tokens.push_back(scheduler.submit_intra([this, ch_start, ch_count, col_cols, col_rows]() {
+                tokens.push_back(scheduler.submit_intra([this, ch_start, ch_count, col_cols, col_rows, grad_ptr]() {
                     // 每线程独立 buffer，ld=ch_count 保持缓存友好
                     std::vector<float> local_dout_t(col_cols * ch_count);
                     for (int oc = 0; oc < ch_count; ++oc) {
                         for (int s = 0; s < col_cols; ++s) {
                             local_dout_t[s * ch_count + oc] =
-                                bw_dout_activated_[(ch_start + oc) * col_cols + s];
+                                grad_ptr[(ch_start + oc) * col_cols + s];
                         }
                     }
                     std::vector<float> local_dw_t(col_rows * ch_count, 0.0f);
@@ -785,7 +838,7 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                 std::fill(bw_grad_col_.begin(), bw_grad_col_.end(), 0.0f);
                 core::gemm(col_rows, col_cols, out_channels,
                            bw_wt_.data(), out_channels,
-                           bw_dout_activated_.data(), col_cols,
+                           grad_ptr, col_cols,
                            bw_grad_col_.data(), col_cols,
                            1.0f, 0.0f, "反向传播-输入梯度");
             } else {
@@ -799,10 +852,11 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                     int rs = t * rows_per_thread;
                     int re = std::min(rs + rows_per_thread, col_rows);
                     if (rs >= re) break;
-                    ig_tokens.push_back(scheduler.submit_intra([this, rs, re, col_cols]() {
+                    const float* grad_ptr2 = grad_ptr;
+                    ig_tokens.push_back(scheduler.submit_intra([this, rs, re, col_cols, grad_ptr2]() {
                         core::gemm(re - rs, col_cols, out_channels,
                                    bw_wt_.data() + rs * out_channels, out_channels,
-                                   bw_dout_activated_.data(), col_cols,
+                                   grad_ptr2, col_cols,
                                    bw_grad_col_.data() + rs * col_cols, col_cols,
                                    1.0f, 0.0f, "反向传播-输入梯度");
                     }));
@@ -825,6 +879,21 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
     for (size_t i = 0; i < db.size(); ++i) {
         if (!std::isfinite(db[i])) db[i] = 0.0f;
     }
+
+    // 层间权重梯度裁剪：防止 dw/db 在反向传播中指数爆炸
+    {
+        float dw_max = 0.0f;
+        for (float v : dw) { float a = std::abs(v); if (a > dw_max) dw_max = a; }
+        float db_max = 0.0f;
+        for (float v : db) { float a = std::abs(v); if (a > db_max) db_max = a; }
+        float max_abs = (std::max)(dw_max, db_max);
+        if (max_abs > 10.0f) {
+            float scale = 10.0f / max_abs;
+            for (float& v : dw) v *= scale;
+            for (float& v : db) v *= scale;
+        }
+    }
+
     // din NaN 防御
     if (din) {
         for (size_t i = 0; i < din->size(); ++i) {
@@ -845,6 +914,10 @@ void conv2d_layer::update_weights(float learning_rate) {
     for (size_t i = 0; i < bias.size(); ++i) {
         bias[i] -= learning_rate * db[i];
         bias[i] = std::clamp(bias[i], -10.0f, 10.0f);
+    }
+    // BN 参数更新
+    if (use_bn && bn) {
+        bn->update_weights(learning_rate);
     }
 }
 
