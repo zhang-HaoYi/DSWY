@@ -1994,12 +1994,12 @@ public:
 
             } else {
                 // 负样本：target=0，BCE 梯度 = sigmoid(pred)，推低 cls logit
-                // loss 不累积（对齐 Ultralytics：target_scores=0 掉负样本 loss）
+                // 对齐 Ultralytics：BCE.sum() / target_scores_sum（所有 anchor 累积 loss）
                 int cls_base = reg_max * 4;
                 for (int c = 0; c < num_classes; ++c) {
                     int fm_idx = (cls_base + c) * H * W + ap.h * W + ap.w;
                     float cls_grad = 0.0f;
-                    focal_loss(sd[fm_idx], 0.0f, &cls_grad, 0.0f);
+                    total_cls_loss += focal_loss(sd[fm_idx], 0.0f, &cls_grad, 0.0f);
                     grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight;
                 }
             }
@@ -2045,16 +2045,13 @@ public:
         }
 
         // --- 归一化 loss 值（对齐 Ultralytics YOLOv8）---
-        // Ultralytics: loss = BCE.mean() * target_scores_sum
-        //   mean = sum / total_anchors（包含零贡献的负样本）
+        // Ultralytics: loss = BCE.sum() / target_scores_sum
         //   target_scores_sum ≈ num_pos（TAA 权重归一化后和为1）
-        // box/dfl：仅正样本累积 → sum / num_pos
-        // cls：仅正样本累积（loss）→ sum / total_anchors * num_pos
+        // box/dfl：仅正样本累积，cls：所有 anchor 累积，三者均除以 num_pos
         float pos_denom = std::max(num_pos, 1);
-        float anchor_denom = std::max(static_cast<float>(total_anchors), 1.0f);
         total_box_loss = total_box_loss / pos_denom * box_weight;
         total_dfl_loss = total_dfl_loss / pos_denom * dfl_weight;
-        total_cls_loss = total_cls_loss / anchor_denom * pos_denom * cls_weight;
+        total_cls_loss = total_cls_loss / pos_denom * cls_weight;
 
         // === 诊断：打印 loss 各分量和梯度统计 ===
         if (debug::show_all_debug()) {
