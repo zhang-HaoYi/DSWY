@@ -2,8 +2,32 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.4
-**更新日期**: 2026-07-30
+**最新版本**: 1.13.5
+**更新日期**: 2026-07-31
+
+---
+
+## [2026-07-31] - **DAG workspace 重构 + backward 全链路修复**
+
+### 🚀 新功能
+- **layer_workspace 结构**：prepare_fn 的状态写入从层对象分离到独立 workspace（input/full_input/output/full_output/col_buffer），避免 DAG 并发践踏
+- **Cascading MemoryToken**：forward_workspace 总预算管理，workspace 生命周期与 forward-backward 周期绑定
+- **saved_layer_outputs_**：forward_batch 保存 layer_outputs 副本，backward_dag 从中重建 workspace
+- **conv/sppf workspace-aware backward**：重载接受 forward_input/forward_output 参数，不读取层对象成员
+
+### 🐛 Bug 修复
+- **DETECT backward 梯度拆分越界（P0）**：之前按 `det_out_ch(=65)` 手动拆分梯度路由到 C2f，但 C2f 期望 `out_channels(=1024)` 维度的梯度。`conv2d_layer::backward` 循环 409600 次但 `dout` 只有 26000 元素 → vector subscript out of range。修复：调用 `detect->backward()` 通过 conv heads 正确反向传播
+- **DETECT backward feature maps 未保存（P0）**：DAG forward 的 prepare_fn 收集 feature maps 到 `shared_feature_maps` 但未调用 `save_feature_maps()`，backward 读空 `saved_feature_maps_` → 越界。修复：backward_dag 中从 workspace 重建 feature maps
+- **SPPF backward input 为空（P0）**：workspace 在 forward_batch 结束时被 clear()，backward_dag 在下一次训练循环运行时 workspace 已空。修复：保存 `saved_layer_outputs_`，backward_dag 开头重建 workspace
+- **SPPF input vs input_ 双成员**：workspace-aware backward 调用 `forward_cpu` 设置私有 `input_`，但原始 backward 的日志读公共 `input`。修复：workspace-aware backward 先设置 `this->input`
+- **MemoryToken 移动后 mtx_ 为 null（P0）**：移动赋值/构造后被移动对象的 `mtx_` 为 nullptr，析构时 `lock(*mtx_)` → access violation。修复：移动后 `other.mtx_ = std::make_unique<std::mutex>()`
+- **编译错误修复**：`detection::x/y` → `x1/y1`，`detection::w/h` → `x2/y2`；移除不存在的 `set_postprocess_config` 调用
+
+### 🔧 代码改进
+- **prepare_fn 无副作用**：CONV/C2F/SPPF/UPSAMPLE 的 prepare_fn 只写 workspace + layer_outputs，不写层对象成员
+- **backward workspace 感知**：CONV backward 重载只替换 full_input/full_output（不动 input/output/col_buffer）；SPPF backward 重载先设置 this->input 再 forward_cpu
+- **workspace 生命周期管理**：forward 初始化 → backward_dag 重建 → backward 完成后 clear + reset token
+- conv backward 边界断言（col_buffer/bw_dout_t_/bw_wt_/bw_grad_col_/dw 容量检查）
 
 ---
 
