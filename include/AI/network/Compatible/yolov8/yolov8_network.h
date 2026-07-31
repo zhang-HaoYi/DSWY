@@ -2466,6 +2466,7 @@ inline train_result yolov8_network::train(
 
         std::vector<std::vector<float>> batch_grads;
         float batch_loss = 0.0f;
+        float batch_box_loss = 0.0f, batch_cls_loss = 0.0f, batch_dfl_loss = 0.0f;
 
         if (detect_input_shapes.empty()) {
             // 回退：无 Detect 层时使用零梯度
@@ -2486,7 +2487,11 @@ inline train_result yolov8_network::train(
                 current_cls_weight,
                 current_dfl_weight,
                 batch_grads,
-                loss_cfg.small_obj_cfg
+                loss_cfg.small_obj_cfg,
+                0,
+                &batch_box_loss,
+                &batch_cls_loss,
+                &batch_dfl_loss
             );
         }
 
@@ -2549,6 +2554,9 @@ inline train_result yolov8_network::train(
         }
 
         epoch_loss = batch_loss;
+        result.box_loss = batch_box_loss;
+        result.cls_loss = batch_cls_loss;
+        result.dfl_loss = batch_dfl_loss;
 
         // ========== 阶段3：DAG 并行反向传播 ==========
         backward_dag(full_batch_grad, batch_size);
@@ -2564,8 +2572,9 @@ inline train_result yolov8_network::train(
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
         float avg_ms = (epoch_sec * 1000.0f) / static_cast<float>(batch_size);
 
-        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} | {:.1f}s | lr {:.6f}",
-              epoch + 1, epochs, epoch_loss, epoch_sec, learning_rate);
+        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} cls={:.4f} dfl={:.4f}) | {:.1f}s | lr {:.6f}",
+              epoch + 1, epochs, epoch_loss, result.box_loss, result.cls_loss, result.dfl_loss,
+              epoch_sec, learning_rate);
         result.loss_history.push_back(epoch_loss);
     }
     
@@ -2634,6 +2643,7 @@ inline train_result yolov8_network::train(
 
     for (int epoch = 0; epoch < epochs; ++epoch) {
         float epoch_loss = 0.0f;
+        float epoch_box_loss = 0.0f, epoch_cls_loss = 0.0f, epoch_dfl_loss = 0.0f;
         int actual_batch_count = 0;
         auto epoch_start = std::chrono::high_resolution_clock::now();
         double total_fwd_time = 0.0, total_bwd_time = 0.0;
@@ -2686,6 +2696,7 @@ inline train_result yolov8_network::train(
 
             std::vector<std::vector<float>> batch_grads;
             float batch_loss = 0.0f;
+            float batch_box_loss = 0.0f, batch_cls_loss = 0.0f, batch_dfl_loss = 0.0f;
 
             if (detect_input_shapes.empty()) {
                 print(MES::_log, "警告：detect_input_shapes为空，跳过损失计算");
@@ -2708,7 +2719,11 @@ inline train_result yolov8_network::train(
                     current_cls_weight,
                     current_dfl_weight,
                     batch_grads,
-                    loss_cfg.small_obj_cfg
+                    loss_cfg.small_obj_cfg,
+                    0,
+                    &batch_box_loss,
+                    &batch_cls_loss,
+                    &batch_dfl_loss
                 );
             }
 
@@ -2804,6 +2819,9 @@ inline train_result yolov8_network::train(
 
             // compute_yolov8_loss_batch_with_raw 已返回 per-sample 平均 loss，无需再除
             epoch_loss += batch_loss;
+            epoch_box_loss += batch_box_loss;
+            epoch_cls_loss += batch_cls_loss;
+            epoch_dfl_loss += batch_dfl_loss;
             ++actual_batch_count;
 
             total_fwd_time += fwd_time;
@@ -2820,14 +2838,24 @@ inline train_result yolov8_network::train(
         }
 
         epoch_loss /= static_cast<float>(actual_batch_count);
+        if (actual_batch_count > 0) {
+            float inv_bc = 1.0f / static_cast<float>(actual_batch_count);
+            epoch_box_loss *= inv_bc;
+            epoch_cls_loss *= inv_bc;
+            epoch_dfl_loss *= inv_bc;
+        }
+        result.box_loss = epoch_box_loss;
+        result.cls_loss = epoch_cls_loss;
+        result.dfl_loss = epoch_dfl_loss;
         total_loss += epoch_loss;
 
         auto epoch_end = std::chrono::high_resolution_clock::now();
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
         float avg_ms = (epoch_sec * 1000.0f) / static_cast<float>(num_samples);
 
-        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} | Fwd {:.2f}s Bwd {:.2f}s | {:.1f}s | lr {:.6f}",
-              epoch + 1, epochs, epoch_loss, total_fwd_time, total_bwd_time, epoch_sec, learning_rate);
+        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} cls={:.4f} dfl={:.4f}) | Fwd {:.2f}s Bwd {:.2f}s | {:.1f}s | lr {:.6f}",
+              epoch + 1, epochs, epoch_loss, epoch_box_loss, epoch_cls_loss, epoch_dfl_loss,
+              total_fwd_time, total_bwd_time, epoch_sec, learning_rate);
         result.loss_history.push_back(epoch_loss);
 
         // ========== 验证（采集 raw feature map + 实际 YOLOv8 loss）==========

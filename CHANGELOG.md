@@ -7,6 +7,17 @@
 
 ---
 
+## [2026-07-30] - **Loss 分量传递修复 + Epoch 日志增强**
+
+### 🐛 Bug 修复
+- **Loss 分量未传递到 CSV/日志（P1）**：`yolov8_network.h` 中两处 `compute_yolov8_loss_batch_with_raw` 调用未传 `out_box_loss/out_cls_loss/out_dfl_loss` 指针，导致 `train_result.box_loss/cls_loss/dfl_loss` 始终为 0，CSV 中对应列全为零。修复：传入 `&batch_box_loss, &batch_cls_loss, &batch_dfl_loss` 并在 epoch 结束时赋值到 `result`
+
+### 🔧 代码改进
+- **Epoch 日志包含 loss 分量**：`Epoch N/N | Loss X (box=X cls=X dfl=X) | ...` 格式，一目了然
+- **数学公式审查通过**：focal_loss gamma=0 梯度 = `p - target`（标准 BCE）；负样本仅累积 loss 不累积梯度（对齐 Ultralytics target_score=0 行为）；CIoU/DFL 梯度链正确；cls_weight=0.5 匹配官方
+
+---
+
 ## [2026-07-30] - **MemoryToken 扩容 + 子令牌归还功能**
 
 ### 🚀 新功能
