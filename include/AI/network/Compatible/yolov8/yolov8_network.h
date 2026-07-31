@@ -1698,11 +1698,20 @@ inline void yolov8_network::backward_dag(
                 dag_scheduler_.set_node_fn(li,
                     [this, detect, li, current_grad, batch_size](int) {
                         // DETECT backward: 通过 detect_head::backward 计算输入梯度
-                        // grad_inputs[i] 的维度 = C2f 输出通道 * H * W（非 det_out_ch）
+                        // 重建 feature maps（DAG forward 没有调用 save_feature_maps）
+                        auto& lyr = this->layers_[static_cast<size_t>(li)];
+                        std::vector<std::vector<float>> feature_maps;
+                        for (int from_idx : lyr.from) {
+                            int resolved = this->resolve_from_index(from_idx, li);
+                            if (resolved > 0) {
+                                feature_maps.push_back(this->workspace_[resolved - 1].output);
+                            }
+                        }
+                        detect->save_feature_maps(feature_maps);
+
                         std::vector<std::vector<float>> grad_inputs;
                         detect->backward(current_grad, grad_inputs, batch_size);
 
-                        auto& lyr = this->layers_[static_cast<size_t>(li)];
                         for (size_t si = 0; si < lyr.from.size() && si < grad_inputs.size(); ++si) {
                             int from_idx = lyr.from[si];
                             int resolved = this->resolve_from_index(from_idx, li);
