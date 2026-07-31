@@ -185,6 +185,7 @@ struct full_training_config {
     // === 模型 ===
     std::string yaml_path;                  // YOLOv8 YAML 配置文件路径
     std::string model_name = "yolov8";      // 模型名称（用于输出目录命名）
+    int img_size = 640;                     // 输入图像尺寸（letterbox 目标大小）
 
     // === 训练 ===
     int epochs = 50;                        // 训练轮数

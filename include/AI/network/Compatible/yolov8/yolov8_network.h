@@ -2992,6 +2992,20 @@ inline train_result yolov8_network::train(
                 val_loss = total_val_loss / static_cast<float>(val_batch_count);
             }
             print(MES::_inf, "  验证 loss: {:.6f} ({} 张)", val_loss, val_inputs.size());
+
+            // DIAG: 推理模式验证输出节点 — 确认取的是 detect head 输出
+            {
+                training_ = false;
+                auto inf_preds = forward_batch(
+                    std::vector<std::vector<float>>(val_inputs.begin(),
+                        val_inputs.begin() + std::min(2, static_cast<int>(val_inputs.size()))),
+                    std::min(2, static_cast<int>(val_inputs.size())), op_threads);
+                training_ = prev_training;
+                for (size_t pi = 0; pi < inf_preds.size(); ++pi) {
+                    print(MES::_inf, "  [DIAG-VAL-INF] sample{}: output_size={} (expect detections, not feature map)",
+                          pi, inf_preds[pi].size());
+                }
+            }
         }
 
         if (on_epoch_end) {

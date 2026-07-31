@@ -672,7 +672,7 @@ inline AI::network::network AI::network::api::full_trainer::build_network(
               model_cfg.nc, model_cfg.backbone.size(), model_cfg.head.size());
         
         auto yolov8_result = AI::network::compatible::yolov8::yolov8_network::build_from_config(
-            model_cfg, 640, 640  // 默认输入尺寸
+            model_cfg, cfg.img_size, cfg.img_size
         );
         
         if (!yolov8_result.ok()) {
@@ -835,7 +835,7 @@ inline api::training_history api::full_trainer::train_loop(
     const std::filesystem::path& out_dir
 ) {
     std::vector<std::vector<float>> train_inputs, train_targets;
-    prepare_data(ds_ptr, train_inputs, train_targets, cfg.max_samples, cfg.dataset_path);
+    prepare_data(ds_ptr, train_inputs, train_targets, cfg.max_samples, cfg.dataset_path, cfg.img_size, cfg.img_size);
 
     if (train_inputs.empty()) {
         print(MES::_err, "训练数据为空");
@@ -844,7 +844,7 @@ inline api::training_history api::full_trainer::train_loop(
 
     // === DIAG: 打印前3个样本的中心像素RGB值，验证图像是否正确加载 ===
     {
-        const int H = 640, W = 640;
+        const int H = cfg.img_size, W = cfg.img_size;
         int cx = W / 2, cy = H / 2;
         print(MES::_inf, "[DIAG-IMG] 样本数={} 输入维度={}", train_inputs.size(),
               train_inputs.empty() ? 0 : (int)train_inputs[0].size());
@@ -969,7 +969,7 @@ inline api::training_history api::full_trainer::train_loop(
     // === CV 窗口：预处理后显示加载的图像和标注框 ===
 #ifdef HAS_OPENCV
     if (!train_inputs.empty()) {
-        const int H = 640, W = 640;
+        const int H = cfg.img_size, W = cfg.img_size;
         const auto& img = train_inputs[0];
         if ((int)img.size() >= 3 * H * W) {
             // CHW float [0,1] → BGR uint8
@@ -1165,8 +1165,8 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
         unsigned char* px = stbi_load(ip.string().c_str(), &w, &h, &ch, 3);
         if (!px) continue;
 
-        // ========== 步骤1：准备输入张量（letterbox 到 640x640）==========
-        const int target_h = 640, target_w = 640, target_c = 3;
+        // ========== 步骤1：准备输入张量（letterbox）==========
+        const int target_h = cfg.img_size, target_w = cfg.img_size, target_c = 3;
         float lb_scale = static_cast<float>(target_w) / std::max(w, h);
         int new_w = static_cast<int>(w * lb_scale);
         int new_h = static_cast<int>(h * lb_scale);
