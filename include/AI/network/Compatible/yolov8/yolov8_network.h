@@ -1490,8 +1490,7 @@ yolov8_network::forward_batch(
     //    layer_outputs[0] 已在 L1030 中移入 batch_input，resize 保留其内容
     layer_outputs.resize(layers_.size() + 1);
 
-    // 1.5 初始化 workspace + cascading memory token
-    workspace_.clear();
+    // 1.5 初始化 workspace（不清空，backward 需要读取）
     // 估算总内存预算：每层 input+output+col_buffer，按 batch_size 缩放
     size_t total_budget = 0;
     for (auto& layer : layers_) {
@@ -1936,6 +1935,10 @@ inline void yolov8_network::backward_dag(
     print(MES::_log, "[backward_dag] 准备调用dag_scheduler_.wait()");
     dag_scheduler_.wait();
     print(MES::_log, "[backward_dag] 完成");
+
+    // backward 完成后释放 workspace 内存
+    workspace_.clear();
+    forward_token_.reset();
 }
 
 // 收集层 li 的反向传播输入梯度（从所有消费该层输出的层累积）

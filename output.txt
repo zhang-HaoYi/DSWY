@@ -1,151 +1,202 @@
-[38644] [32m|INF|[37m================================================
-[38644] [32m|INF|[37m  YOLOv8 三后端训练对比测试（debug::test 框架）
-[38644] [32m|INF|[37m================================================
-[38644] [32m|INF|[37m  使用 debug::test 框架运行
-[38644] [32m|INF|[37m  崩溃时将自动捕获堆栈调用信息
-[38644] [32m|INF|[37m================================================
+[49652] [32m|INF|[37m================================================
+[49652] [32m|INF|[37m  YOLOv8 三后端训练对比测试（debug::test 框架）
+[49652] [32m|INF|[37m================================================
+[49652] [32m|INF|[37m  使用 debug::test 框架运行
+[49652] [32m|INF|[37m  崩溃时将自动捕获堆栈调用信息
+[49652] [32m|INF|[37m================================================
 [ RUN      ] yolov8_fixture.cpu_train
-[38644] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64
-[38644] [32m|INF|[37m<test_yolov8> 物理线程池已初始化，核心线程数: 32
-[38644] [32m|INF|[37m========================================
-[38644] [32m|INF|[37m  [TEST] YOLOv8 CPU 训练
-[38644] [32m|INF|[37m========================================
-[38644] [32m|INF|[37m<Network> Network subsystem initialized
-[38644] [32m|INF|[37m===== 黑盒训练器启动 =====
-[38644] [32m|INF|[37m  模型: yolov8_cpu
-[38644] [32m|INF|[37m  设备: cpu
-[38644] [32m|INF|[37m  轮数: 1
-[38644] [32m|INF|[37m  输出: E:\文档\work_space\C++\My_lib\build\tests\Debug\res\models\yolov8_cpu
-[38644] [32m|INF|[37m初始化设备: cpu
-[38644] [32m|INF|[37m实际生效设备: CPU（纯 CPU 模式，不初始化 GPU）
-[38644] [32m|INF|[37m开始加载 YAML...
-[38644] [32m|INF|[37mYOLOv8模型配置加载完成: 1 类别, backbone: 10 层, head: 13 层
-[38644] [32m|INF|[37mYAML 加载完成: nc=1, backbone=10层, head=13层
-[38644] [32m|INF|[37m开始加载数据集...
-[38644] [32m|INF|[37m加载数据集: E:\下载\123.ndjson
-[38644] [32m|INF|[37m缓存命中，直接加载已转换数据集: E:\文档\work_space\C++\My_lib\build\tests\Debug\res\datasets\123\annotations\instances.json
-[38644] [32m|INF|[37mCOCO 加载完成: 1 个标注
-[38644] [32m|INF|[37m数据集加载成功: 1 个样本
-[38644] [32m|INF|[37m构建 YOLOv8 网络: nc=1, backbone=10层, head=13层
-[38644] [32m|INF|[37m网络构建完成
-[38644] [32m|INF|[37m===== YOLOv8 网络结构 =====
-[38644] [32m|INF|[37m  输入: [3, 640, 640]
-[38644] [32m|INF|[37m  类别数: 1
-[38644] [32m|INF|[37m  层数: 23
-[38644] [32m|INF|[37m  参数量: 49468160
-[38644] [32m|INF|[37m  [0] Conv (from: -1)
-[38644] [32m|INF|[37m  [1] Conv (from: -1)
-[38644] [32m|INF|[37m  [2] C2f (from: -1)
-[38644] [32m|INF|[37m  [3] Conv (from: -1)
-[38644] [32m|INF|[37m  [4] C2f (from: -1)
-[38644] [32m|INF|[37m  [5] Conv (from: -1)
-[38644] [32m|INF|[37m  [6] C2f (from: -1)
-[38644] [32m|INF|[37m  [7] Conv (from: -1)
-[38644] [32m|INF|[37m  [8] C2f (from: -1)
-[38644] [32m|INF|[37m  [9] SPPF (from: -1)
-[38644] [32m|INF|[37m  [10] Upsample (from: -1)
-[38644] [32m|INF|[37m  [11] Concat (from: -1)
-[38644] [32m|INF|[37m  [12] C2f (from: -1)
-[38644] [32m|INF|[37m  [13] Upsample (from: -1)
-[38644] [32m|INF|[37m  [14] Concat (from: -1)
-[38644] [32m|INF|[37m  [15] C2f (from: -1)
-[38644] [32m|INF|[37m  [16] Conv (from: -1)
-[38644] [32m|INF|[37m  [17] Concat (from: -1)
-[38644] [32m|INF|[37m  [18] C2f (from: -1)
-[38644] [32m|INF|[37m  [19] Conv (from: -1)
-[38644] [32m|INF|[37m  [20] Concat (from: -1)
-[38644] [32m|INF|[37m  [21] C2f (from: -1)
-[38644] [32m|INF|[37m  [22] Detect (from: 15)
-[38644] [32m|INF|[37m===========================
-[38644] [32m|INF|[37m[prepare_data] 开始准备数据 total=1
-[38644] [32m|INF|[37m[DIAG-IMG] 样本数=1 输入维度=1228800
+[49652] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64
+[49652] [32m|INF|[37m<test_yolov8> 物理线程池已初始化，核心线程数: 32
+[49652] [32m|INF|[37m========================================
+[49652] [32m|INF|[37m  [TEST] YOLOv8 CPU 训练
+[49652] [32m|INF|[37m========================================
+[49652] [32m|INF|[37m<Network> Network subsystem initialized
+[49652] [32m|INF|[37m===== 黑盒训练器启动 =====
+[49652] [32m|INF|[37m  模型: yolov8_cpu
+[49652] [32m|INF|[37m  设备: cpu
+[49652] [32m|INF|[37m  轮数: 1
+[49652] [32m|INF|[37m  输出: E:\文档\work_space\C++\My_lib\build\tests\Debug\res\models\yolov8_cpu
+[49652] [32m|INF|[37m初始化设备: cpu
+[49652] [32m|INF|[37m实际生效设备: CPU（纯 CPU 模式，不初始化 GPU）
+[49652] [32m|INF|[37m开始加载 YAML...
+[49652] [32m|INF|[37mYOLOv8模型配置加载完成: 1 类别, backbone: 10 层, head: 13 层
+[49652] [32m|INF|[37mYAML 加载完成: nc=1, backbone=10层, head=13层
+[49652] [32m|INF|[37m开始加载数据集...
+[49652] [32m|INF|[37m加载数据集: E:\下载\123.ndjson
+[49652] [32m|INF|[37m缓存命中，直接加载已转换数据集: E:\文档\work_space\C++\My_lib\build\tests\Debug\res\datasets\123\annotations\instances.json
+[49652] [32m|INF|[37mCOCO 加载完成: 1 个标注
+[49652] [32m|INF|[37m数据集加载成功: 1 个样本
+[49652] [32m|INF|[37m构建 YOLOv8 网络: nc=1, backbone=10层, head=13层
+[49652] [32m|INF|[37m网络构建完成
+[49652] [32m|INF|[37m===== YOLOv8 网络结构 =====
+[49652] [32m|INF|[37m  输入: [3, 640, 640]
+[49652] [32m|INF|[37m  类别数: 1
+[49652] [32m|INF|[37m  层数: 23
+[49652] [32m|INF|[37m  参数量: 49468160
+[49652] [32m|INF|[37m  [0] Conv (from: -1)
+[49652] [32m|INF|[37m  [1] Conv (from: -1)
+[49652] [32m|INF|[37m  [2] C2f (from: -1)
+[49652] [32m|INF|[37m  [3] Conv (from: -1)
+[49652] [32m|INF|[37m  [4] C2f (from: -1)
+[49652] [32m|INF|[37m  [5] Conv (from: -1)
+[49652] [32m|INF|[37m  [6] C2f (from: -1)
+[49652] [32m|INF|[37m  [7] Conv (from: -1)
+[49652] [32m|INF|[37m  [8] C2f (from: -1)
+[49652] [32m|INF|[37m  [9] SPPF (from: -1)
+[49652] [32m|INF|[37m  [10] Upsample (from: -1)
+[49652] [32m|INF|[37m  [11] Concat (from: -1)
+[49652] [32m|INF|[37m  [12] C2f (from: -1)
+[49652] [32m|INF|[37m  [13] Upsample (from: -1)
+[49652] [32m|INF|[37m  [14] Concat (from: -1)
+[49652] [32m|INF|[37m  [15] C2f (from: -1)
+[49652] [32m|INF|[37m  [16] Conv (from: -1)
+[49652] [32m|INF|[37m  [17] Concat (from: -1)
+[49652] [32m|INF|[37m  [18] C2f (from: -1)
+[49652] [32m|INF|[37m  [19] Conv (from: -1)
+[49652] [32m|INF|[37m  [20] Concat (from: -1)
+[49652] [32m|INF|[37m  [21] C2f (from: -1)
+[49652] [32m|INF|[37m  [22] Detect (from: 15)
+[49652] [32m|INF|[37m===========================
+[49652] [32m|INF|[37m[prepare_data] 开始准备数据 total=1
+[49652] [32m|INF|[37m[DIAG-IMG] 样本数=1 输入维度=1228800
 [DIAG-IMG] sample[0] center 3x3 (CHW, /255): (0.984,0.918,0.890) (0.980,0.914,0.886) (0.976,0.910,0.882) (0.980,0.914,0.886) (0.965,0.910,0.875) (0.965,0.910,0.875) (0.976,0.910,0.882) (0.965,0.910,0.875) (0.961,0.910,0.875)
 [DIAG-IMG] sample[0] corner TL=(0.102,0.165,0.161) BR=(0.302,0.251,0.188)
 [DIAG-IMG] sample[0] target: cls=1 cx=320.4 cy=540.2 w=70.9 h=70.0
-[38644] [32m|INF|[37m===== 开始训练 =====
-[38644] [32m|INF|[37m  轮数: 1, 批次: 16, 学习率: 0.010000
-[38644] [32m|INF|[37m  预热: 0 轮, 余弦退火: 否, 梯度裁剪: 5000.000000
-[38644] [32m|INF|[37m  后处理: conf=0.250000, iou=0.450000, max_det=300
-[38644] [32m|INF|[37m  样本数: 1
-[38644] [32m|INF|[37m  验证间隔: 1 轮
-[38644] [32m|INF|[37m  输出目录: E:\文档\work_space\C++\My_lib\build\tests\Debug\res\models\yolov8_cpu
-[38644] [32m|INF|[37m  GEMM 后端: 标量/分块
-[38644] [32m|INF|[37m  并行度: 32 线程 (权重梯度), 32 线程 (输入梯度)
-[ INFO:0@1.289] global registry.impl.hpp:118 cv::highgui_backend::UIBackendRegistry::UIBackendRegistry UI: Enabled backends(4, sorted by priority): GTK(1000); GTK3(990); GTK2(980); WIN32(970) + BUILTIN(WIN32UI)
-[ INFO:0@1.290] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_highgui_gtk4120_64.dll => FAILED
-[ INFO:0@1.290] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_highgui_gtk4120_64.dll => FAILED
-[ INFO:0@1.291] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_highgui_gtk34120_64.dll => FAILED
-[ INFO:0@1.291] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_highgui_gtk34120_64.dll => FAILED
-[ INFO:0@1.291] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_highgui_gtk24120_64.dll => FAILED
-[ INFO:0@1.292] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_highgui_gtk24120_64.dll => FAILED
-[ INFO:0@1.292] global backend.cpp:90 cv::highgui_backend::createUIBackend UI: using backend: WIN32 (priority=970)
-[ INFO:0@1.292] global window_w32.cpp:3002 cv::impl::Win32BackendUI::createWindow OpenCV/UI: Creating Win32UI window: Dataset Preview - training starts (1)
-[ INFO:0@1.334] global registry_parallel.impl.hpp:96 cv::parallel::ParallelBackendRegistry::ParallelBackendRegistry core(parallel): Enabled backends(3, sorted by priority): ONETBB(1000); TBB(990); OPENMP(980)
-[ INFO:0@1.334] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_core_parallel_onetbb4120_64d.dll => FAILED
-[ INFO:0@1.335] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_core_parallel_onetbb4120_64d.dll => FAILED
-[ INFO:0@1.335] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_core_parallel_tbb4120_64d.dll => FAILED
-[ INFO:0@1.336] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_core_parallel_tbb4120_64d.dll => FAILED
-[ INFO:0@1.336] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_core_parallel_openmp4120_64d.dll => FAILED
-[ INFO:0@1.337] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_core_parallel_openmp4120_64d.dll => FAILED
-[38644] [32m|INF|[37m<AI_SCHEDULER> 调度器已初始化，物理线程数: 32
-[38644] [32m|INF|[37m[Loss Config] box_w=7.50 cls_w=0.50 dfl_w=1.50 | nc=1 bs=1 | pos_norm=1.0 /batch_size
-[45932] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[45932] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[47696] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[35876] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[35876] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[20676] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[47696] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[20676] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[17736] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[29676] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[29676] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[17736] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[23508] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[26232] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[23508] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[26232] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[37788] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[37788] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[43612] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[26048] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[26048] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[21176] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[43612] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[21176] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[8612] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[8612] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[3908] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[44112] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[49432] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[3908] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[48768] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[48768] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[44112] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[3476] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[48792] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[49432] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[3476] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[48792] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[47936] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[47936] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[31700] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[6784] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[31700] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[43488] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[43488] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[6784] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[24476] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
-[48932] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=1 batch_size=1 conv_heads=true scales=3
-[24476] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
-[38644] [32m|INF|[37m[DIAG-RAW-LOGITS] size=546000 mean=-0.1476 std=1.1738 min=-10.6807 max=12.2109 nonzero=546000/546000
-[38644] [32m|INF|[37m[DIAG-TAL] target_num=1 num_pos=5/8400 gt_classes[0]=1
-[38644] [32m|INF|[37m  pos[0]: idx=5397 gt=0 cls=1 iou=0.354 wgt=0.1790
-[38644] [32m|INF|[37m  pos[1]: idx=5398 gt=0 cls=1 iou=0.404 wgt=0.2104
-[38644] [32m|INF|[37m  pos[2]: idx=5400 gt=0 cls=1 iou=0.342 wgt=0.2240
-[38644] [32m|INF|[37m[SCALE-DIAG] scale0: pos=4/6400 grad_nz=260/416000 grad_max=0.059739
-[38644] [32m|INF|[37m[SCALE-DIAG] scale1: pos=1/1600 grad_nz=64/104000 grad_max=0.052008
-[38644] [32m|INF|[37m[SCALE-DIAG] scale2: pos=0/400 grad_nz=16/26000 grad_max=0.005322
-[38644] [32m|INF|[37m[Grad Debug] cls: nz=4 sum=0.0522 max=0.014955 | dfl_ce: nz=320 sum=33.9717 max=0.896076 | total_nz=325 max=0.059739
-[38644] [32m|INF|[37m[Loss Debug] box=1.043242 cls=18.798080 dfl=3.481524 total=23.322845 | num_pos=5 total_anchors=8400
-[38644] [32m|INF|[37m[DIAG-dL/dpred] loss=23.322845 grad_size=546000 nonzero=325/546000 sum_abs=2.1268 max_abs=0.059739
+[49652] [32m|INF|[37m===== 开始训练 =====
+[49652] [32m|INF|[37m  轮数: 1, 批次: 16, 学习率: 0.010000
+[49652] [32m|INF|[37m  预热: 0 轮, 余弦退火: 否, 梯度裁剪: 5000.000000
+[49652] [32m|INF|[37m  后处理: conf=0.250000, iou=0.450000, max_det=300
+[49652] [32m|INF|[37m  样本数: 1
+[49652] [32m|INF|[37m  验证间隔: 1 轮
+[49652] [32m|INF|[37m  输出目录: E:\文档\work_space\C++\My_lib\build\tests\Debug\res\models\yolov8_cpu
+[49652] [32m|INF|[37m  GEMM 后端: 标量/分块
+[49652] [32m|INF|[37m  并行度: 32 线程 (权重梯度), 32 线程 (输入梯度)
+[ INFO:0@1.311] global registry.impl.hpp:118 cv::highgui_backend::UIBackendRegistry::UIBackendRegistry UI: Enabled backends(4, sorted by priority): GTK(1000); GTK3(990); GTK2(980); WIN32(970) + BUILTIN(WIN32UI)
+[ INFO:0@1.311] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_highgui_gtk4120_64.dll => FAILED
+[ INFO:0@1.312] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_highgui_gtk4120_64.dll => FAILED
+[ INFO:0@1.312] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_highgui_gtk34120_64.dll => FAILED
+[ INFO:0@1.313] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_highgui_gtk34120_64.dll => FAILED
+[ INFO:0@1.313] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_highgui_gtk24120_64.dll => FAILED
+[ INFO:0@1.313] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_highgui_gtk24120_64.dll => FAILED
+[ INFO:0@1.313] global backend.cpp:90 cv::highgui_backend::createUIBackend UI: using backend: WIN32 (priority=970)
+[ INFO:0@1.313] global window_w32.cpp:3002 cv::impl::Win32BackendUI::createWindow OpenCV/UI: Creating Win32UI window: Dataset Preview - training starts (1)
+[ INFO:0@1.357] global registry_parallel.impl.hpp:96 cv::parallel::ParallelBackendRegistry::ParallelBackendRegistry core(parallel): Enabled backends(3, sorted by priority): ONETBB(1000); TBB(990); OPENMP(980)
+[ INFO:0@1.357] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_core_parallel_onetbb4120_64d.dll => FAILED
+[ INFO:0@1.358] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_core_parallel_onetbb4120_64d.dll => FAILED
+[ INFO:0@1.358] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_core_parallel_tbb4120_64d.dll => FAILED
+[ INFO:0@1.359] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_core_parallel_tbb4120_64d.dll => FAILED
+[ INFO:0@1.359] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_core_parallel_openmp4120_64d.dll => FAILED
+[ INFO:0@1.360] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_core_parallel_openmp4120_64d.dll => FAILED
+[49652] [32m|INF|[37m<AI_SCHEDULER> 调度器已初始化，物理线程数: 32
+[49652] [32m|INF|[37m[Loss Config] box_w=7.50 cls_w=0.50 dfl_w=1.50 | nc=1 bs=1 | pos_norm=1.0 /batch_size
+[47632] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[25804] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[25804] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[47632] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[4828] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[4828] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[43976] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[43976] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[9344] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[9344] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[6688] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[49460] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[6688] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[49460] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[47400] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[47400] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[46108] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[45868] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[46108] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[45868] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[31988] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[7624] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[7624] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[31988] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[34020] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[34020] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[45396] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[45396] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[38568] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[38568] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[13884] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[25364] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[13884] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[25364] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[26572] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[26572] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[28016] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[48288] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[28016] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[48288] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[43812] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[43812] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[47276] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[47276] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[3956] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[16320] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=0 batch_size=1 conv_heads=true scales=3
+[3956] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[24572] [32m|INF|[37m<DetectHead> forward_batch_slice 入口 b0=0 b1=1 batch_size=1 conv_heads=true scales=3
+[16320] [32m|INF|[37m<DetectHead> forward_batch_slice 空范围 b0>=b1, 直接返回
+[49652] [32m|INF|[37m[DIAG-RAW-LOGITS] size=546000 mean=-0.1467 std=1.1601 min=-10.4420 max=10.7715 nonzero=546000/546000
+[49652] [32m|INF|[37m[DIAG-TAL] target_num=1 num_pos=5/8400 gt_classes[0]=1
+[49652] [32m|INF|[37m  pos[0]: idx=5237 gt=0 cls=1 iou=0.282 wgt=0.1946
+[49652] [32m|INF|[37m  pos[1]: idx=5244 gt=0 cls=1 iou=0.283 wgt=0.2232
+[49652] [32m|INF|[37m  pos[2]: idx=5319 gt=0 cls=1 iou=0.382 wgt=0.1839
+[49652] [32m|INF|[37m[SCALE-DIAG] scale0: pos=4/6400 grad_nz=260/416000 grad_max=0.055499
+[49652] [32m|INF|[37m[SCALE-DIAG] scale1: pos=1/1600 grad_nz=64/104000 grad_max=0.053486
+[49652] [32m|INF|[37m[SCALE-DIAG] scale2: pos=0/400 grad_nz=16/26000 grad_max=0.038674
+[49652] [32m|INF|[37m[Grad Debug] cls: nz=4 sum=0.0689 max=0.034373 | dfl_ce: nz=320 sum=35.2732 max=0.908607 | total_nz=325 max=0.055499
+[49652] [32m|INF|[37m[Loss Debug] box=1.113054 cls=14.118052 dfl=3.766058 total=18.997164 | num_pos=5 total_anchors=8400
+[49652] [32m|INF|[37m[DIAG-dL/dpred] loss=18.997164 grad_size=546000 nonzero=325/546000 sum_abs=2.2208 max_abs=0.055499
+[28492] [32m|INF|[37m[BWD-DIAG] scale0: cv2_dw_nz=14592/16384 cv2_dw_max=0.222292 cv3_dw_nz=228/256 cv3_dw_max=0.107001
+[28492] [32m|INF|[37m[BWD-DIAG] scale1: cv2_dw_nz=15424/32768 cv2_dw_max=0.093527 cv3_dw_nz=241/512 cv3_dw_max=0.050128
+[28492] [32m|INF|[37m[BWD-DIAG] scale2: cv2_dw_nz=0/65536 cv2_dw_max=0.000000 cv3_dw_nz=0/1024 cv3_dw_max=0.000000
+[43896] [32m|INF|[37m[DIAG-C2F-BWD] li=21 in=1536 out=1024 dout_size=409600 nonzero=0 max_abs=0.000000
+[43896] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=1024/2560 out_nonzero=204907/409600 max=6.000000 | in_nonzero=728549/1024000 max=15.656417 | act=0
+[43896] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=512/512 out_nonzero=102757/204800 max=5.429641 | in_nonzero=101568/204800 max=6.000000 | act=0
+[43896] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=512/512 out_nonzero=101568/204800 max=6.000000 | in_nonzero=178959/204800 max=12.500114 | act=0
+[43896] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=512/512 out_nonzero=102571/204800 max=5.807218 | in_nonzero=101764/204800 max=6.000000 | act=0
+[43896] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=512/512 out_nonzero=101764/204800 max=6.000000 | in_nonzero=153190/204800 max=9.040194 | act=0
+[43896] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=512/512 out_nonzero=102642/204800 max=5.587034 | in_nonzero=102371/204800 max=6.000000 | act=0
+[43896] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=512/512 out_nonzero=102371/204800 max=6.000000 | in_nonzero=102070/204800 max=6.000000 | act=0
+[43896] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=1024/1536 out_nonzero=204449/409600 max=6.000000 | in_nonzero=511800/614400 max=6.000000 | act=0
+[43896] [32m|INF|[37m[DIAG-C2F-BWD-OUT] li=21 grad_input.size()=614400 nonzero=0 max_abs=0.000000
+[25748] [32m|INF|[37m[DIAG-CONCAT-BWD] li=20 grad_out_size=614400 expected=614400 nonzero=0 max_abs=0.000000
+[49848] [32m|INF|[37m[DIAG-CONV-BWD] li=19 dout_size=204800 nonzero=0 max_abs=0.000000 out_ch=512
+[49848] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=512/512 out_nonzero=102200/204800 max=6.000000 | in_nonzero=407046/819200 max=6.000000 | act=0
+[4828] [32m|INF|[37m[DIAG-C2F-BWD] li=18 in=768 out=512 dout_size=819200 nonzero=512 max_abs=0.023677
+[4828] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=512/1280 out_nonzero=407046/819200 max=6.000000 | in_nonzero=1456940/2048000 max=17.553673 | act=0
+[4828] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=206705/409600 max=6.000000 | in_nonzero=206629/409600 max=6.000000 | act=0
+[4828] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=206629/409600 max=6.000000 | in_nonzero=358040/409600 max=14.735306 | act=0
+[4828] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=203558/409600 max=6.000000 | in_nonzero=205690/409600 max=6.000000 | act=0
+[4828] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=205690/409600 max=6.000000 | in_nonzero=306714/409600 max=11.293697 | act=0
+[4828] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=204255/409600 max=6.000000 | in_nonzero=203652/409600 max=6.000000 | act=0
+[4828] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=203652/409600 max=6.000000 | in_nonzero=204157/409600 max=6.000000 | act=0
+[4828] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=512/768 out_nonzero=408613/819200 max=6.000000 | in_nonzero=614152/1228800 max=6.000000 | act=0
+[4828] [32m|INF|[37m[DIAG-C2F-BWD-OUT] li=18 grad_input.size()=1228800 nonzero=1228800 max_abs=0.017133
+[45868] [32m|INF|[37m[DIAG-CONCAT-BWD] li=17 grad_out_size=1228800 expected=1228800 nonzero=1228800 max_abs=0.017133
+[47400] [32m|INF|[37m[DIAG-CONV-BWD] li=16 dout_size=409600 nonzero=409600 max_abs=0.017133 out_ch=256
+[47400] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=203937/409600 max=6.000000 | in_nonzero=815923/1638400 max=6.000000 | act=0
+[16320] [32m|INF|[37m[DIAG-C2F-BWD] li=15 in=768 out=256 dout_size=1638400 nonzero=1638400 max_abs=0.034976
+[16320] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/640 out_nonzero=815923/1638400 max=6.000000 | in_nonzero=2919766/4096000 max=18.243639 | act=0
+[16320] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=128/128 out_nonzero=405887/819200 max=6.000000 | in_nonzero=413913/819200 max=6.000000 | act=0
+[16320] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=128/128 out_nonzero=413913/819200 max=6.000000 | in_nonzero=716491/819200 max=16.969999 | act=0
+[16320] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=128/128 out_nonzero=407173/819200 max=6.000000 | in_nonzero=409827/819200 max=6.000000 | act=0
+[16320] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=128/128 out_nonzero=409827/819200 max=6.000000 | in_nonzero=614739/819200 max=11.470072 | act=0
+[16320] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=128/128 out_nonzero=410508/819200 max=6.000000 | in_nonzero=409438/819200 max=6.000000 | act=0
+[16320] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=128/128 out_nonzero=409438/819200 max=6.000000 | in_nonzero=412053/819200 max=6.000000 | act=0
+[16320] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/768 out_nonzero=821003/1638400 max=6.000000 | in_nonzero=2465354/4915200 max=6.000000 | act=0
+[16320] [32m|INF|[37m[DIAG-C2F-BWD-OUT] li=15 grad_input.size()=4915200 nonzero=4915200 max_abs=0.023778
+[25804] [32m|INF|[37m[DIAG-CONCAT-BWD] li=14 grad_out_size=4915200 expected=4915200 nonzero=4915200 max_abs=0.023778
+[26572] [32m|INF|[37m[DIAG-C2F-BWD] li=12 in=1536 out=512 dout_size=819200 nonzero=819200 max_abs=0.035805
+[26572] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=512/1280 out_nonzero=410215/819200 max=6.000000 | in_nonzero=1461020/2048000 max=13.388967 | act=0
+[26572] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=203309/409600 max=6.000000 | in_nonzero=203370/409600 max=6.000000 | act=0
+[26572] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=203370/409600 max=6.000000 | in_nonzero=358845/409600 max=10.686334 | act=0
+[26572] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=205414/409600 max=6.000000 | in_nonzero=205764/409600 max=6.000000 | act=0
+[26572] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=205764/409600 max=6.000000 | in_nonzero=307832/409600 max=9.512047 | act=0
+[26572] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=204084/409600 max=6.000000 | in_nonzero=204189/409600 max=6.000000 | act=0
+[26572] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=256/256 out_nonzero=204189/409600 max=6.000000 | in_nonzero=205073/409600 max=6.000000 | act=0
+[26572] [32m|INF|[37m[DIAG-CONV-INTERNAL] ch=512/1536 out_nonzero=410101/819200 max=6.000000 | in_nonzero=2054048/2457600 max=6.000000 | act=0
+[26572] [32m|INF|[37m[DIAG-C2F-BWD-OUT] li=12 grad_input.size()=2457600 nonzero=2457600 max_abs=0.032327
+[43812] [32m|INF|[37m[DIAG-CONCAT-BWD] li=11 grad_out_size=2457600 expected=2457600 nonzero=2457600 max_abs=0.032327
