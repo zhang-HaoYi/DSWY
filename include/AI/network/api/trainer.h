@@ -130,6 +130,9 @@ public:
     // 获取当前学习率
     float get_current_lr() const { return current_lr_; }
 
+    // 获取core学习率调度器（供外部传递给yolov8_network）
+    std::shared_ptr<core::lr_scheduler> get_core_scheduler() const { return core_scheduler_; }
+
     // 训练前准备
     void on_train_begin() {
         history_ = training_history();

@@ -907,6 +907,13 @@ inline api::training_history api::full_trainer::train_loop(
     api::trainer train_mgr(train_cfg);
     train_mgr.on_train_begin();
 
+    // 将LR调度器传递给yolov8_network，使weight_update_dag使用调度器计算学习率
+    // 4种情况：warmup+cosine / warmup only / cosine only / constant
+    if (auto* yolo = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>()) {
+        yolo->set_lr_scheduler(train_mgr.get_core_scheduler());
+        yolo->set_max_grad_norm(cfg.grad_clip_norm);
+    }
+
     api::training_history history;
     float best_loss = std::numeric_limits<float>::max();
     int best_epoch = 0;
@@ -930,8 +937,22 @@ inline api::training_history api::full_trainer::train_loop(
     print(MES::_inf, "===== 开始训练 =====");
     print(MES::_inf, "  轮数: {}, 批次: {}, 学习率: {}",
           cfg.epochs, cfg.batch_size, cfg.learning_rate);
-    print(MES::_inf, "  预热: {} 轮, 余弦退火: {}, 梯度裁剪: {}",
-          cfg.warmup_epochs, cfg.cosine_annealing ? "是" : "否", cfg.grad_clip_norm);
+    // 显示学习率调度方案
+    {
+        std::string lr_plan;
+        if (cfg.warmup_epochs > 0 && cfg.cosine_annealing)
+            lr_plan = "LINEAR_WARMUP → COSINE";
+        else if (cfg.warmup_epochs > 0)
+            lr_plan = "LINEAR_WARMUP → CONSTANT";
+        else if (cfg.cosine_annealing)
+            lr_plan = "COSINE";
+        else
+            lr_plan = "CONSTANT";
+        print(MES::_inf, "  LR方案: {} (warmup={}, cosine={}, final_lr={:.6f})",
+              lr_plan, cfg.warmup_epochs, cfg.cosine_annealing ? "是" : "否",
+              cfg.learning_rate * 0.01f);
+    }
+    print(MES::_inf, "  梯度裁剪: {}", cfg.grad_clip_norm);
     print(MES::_inf, "  后处理: conf={}, iou={}, max_det={}",
           cfg.conf_threshold, cfg.iou_threshold, cfg.max_detections);
     print(MES::_inf, "  样本数: {}", train_inputs.size());
@@ -941,11 +962,6 @@ inline api::training_history api::full_trainer::train_loop(
     print(MES::_inf, "  并行度: {} 线程 (权重梯度), {} 线程 (输入梯度)",
           std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() : 1,
           std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() : 1);
-
-    // 设置梯度裁剪阈值
-    if (auto* yolo = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>()) {
-        yolo->set_max_grad_norm(cfg.grad_clip_norm);
-    }
 
     float last_val_loss = 0.0f;
 
@@ -1265,8 +1281,9 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
         // ========== 步骤5：绘制预测框（红色，模型实际检测结果）==========
         // pred.output 格式: [x1, y1, x2, y2, confidence, class_probs...] × N（NMS 后 xyxy）
         // 直接解析 xyxy 格式，不经过 parse_detections（它是 xywh 格式）
-        print(MES::_inf, "[VAL-CHECK] pred.success={} output.size={} num_classes={}",
-              pred.success, pred.output.size(), cfg.num_classes);
+        if (AI::network::compatible::yolov8::debug::show_all_debug())
+            print(MES::_inf, "[VAL-CHECK] pred.success={} output.size={} num_classes={}",
+                  pred.success, pred.output.size(), cfg.num_classes);
         if (pred.success && !pred.output.empty() && cfg.num_classes > 0) {
             // 手动解析 xyxy 格式: [x1,y1,x2,y2,conf,cls0,cls1,...] × N
             struct parsed_det { float x1,y1,x2,y2,conf; int cls_id; float max_cls_prob; };

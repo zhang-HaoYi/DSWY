@@ -1035,11 +1035,19 @@ public:
                           name, si, weights[0], dw_nz, dw.size(), dw_max,
                           bias[0], db_nz, db.size(), db_max);
                 }
+                float dw0_before = weights.empty() ? 0.0f : weights[0];
                 for (size_t i = 0; i < weights.size(); ++i) {
                     velocity_w[vw + i] = momentum * velocity_w[vw + i]
                                        + dw[i] + weight_decay * weights[i];
                     weights[i] -= learning_rate * velocity_w[vw + i];
                     weights[i] = std::clamp(weights[i], -10.0f, 10.0f);
+                }
+                if (AI::network::compatible::yolov8::debug::show_all_debug() && !weights.empty()) {
+                    float dw0 = dw.empty() ? 0.0f : dw[0];
+                    float vel0 = velocity_w[vw];
+                    float w_delta = weights[0] - dw0_before;
+                    print(MES::_inf, "[WU-DETAIL] {} scale{}: dw[0]={:.6f} vel[0]={:.6f} w_before={:.6f} w_after={:.6f} delta={:.6f} lr={:.6f}",
+                          name, si, dw0, vel0, dw0_before, weights[0], w_delta, learning_rate);
                 }
                 vw += weights.size();
                 for (size_t i = 0; i < bias.size(); ++i) {
@@ -1975,17 +1983,24 @@ public:
                     total_cls_loss += focal_loss(sd[fm_idx], tval, &cls_grad, 0.0f);
                     // 对齐 Ultralytics：梯度不除 pos_norm，归一化只在 loss 值上
                     grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight;
+                    // 诊断：打印 cls 梯度符号和 logits
+                    if (debug::show_all_debug() && i < 3) {
+                        float p = 1.0f / (1.0f + std::exp(-sd[fm_idx]));
+                        print(MES::_inf, "[CLS-DIAG] anchor[{}] cls={} logit={:.4f} sig={:.4f} target={:.1f} cls_grad_raw={:.6f} cls_grad_applied={:.6f} grad_sign={}",
+                              i, c, sd[fm_idx], p, tval, cls_grad, cls_grad * cls_weight,
+                              (cls_grad * cls_weight > 0) ? "+" : ((cls_grad * cls_weight < 0) ? "-" : "0"));
+                    }
                 }
 
             } else {
-                // 负样本：仅累积 loss 用于监控，不累积梯度
-                // 对齐 Ultralytics：target_scores 对负样本 = 0，BCE 对负样本无贡献
+                // 负样本：target=0，BCE 梯度 = sigmoid(pred)，推低 cls logit
+                // 不加梯度 → 模型只有"抬高 cls"的信号，cls 上升
                 int cls_base = reg_max * 4;
                 for (int c = 0; c < num_classes; ++c) {
                     int fm_idx = (cls_base + c) * H * W + ap.h * W + ap.w;
                     float cls_grad = 0.0f;
                     total_cls_loss += focal_loss(sd[fm_idx], 0.0f, &cls_grad, 0.0f);
-                    // 负样本不累积梯度（target_score=0）
+                    grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight;
                 }
             }
         } // end for each anchor

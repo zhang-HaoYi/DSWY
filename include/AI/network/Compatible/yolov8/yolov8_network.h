@@ -2222,7 +2222,7 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
                            layer_norms[i].type == 5 ? "Det" : "?")
                        + ")=" + std::to_string(static_cast<int>(layer_norms[i].norm));
             }
-            print(MES::_war, "[weight_update_dag] 逐层梯度Norm Top5: {} | total={:.1f}",
+            print(MES::_log, "[weight_update_dag] 逐层梯度Norm Top5: {} | total={:.1f}",
                   top5, std::sqrt(total_norm_sq));
         }
         float total_norm = std::sqrt(total_norm_sq);
@@ -2491,8 +2491,9 @@ inline train_result yolov8_network::train(
                 float mean = sum / raw.size();
                 float var = sum_sq / raw.size() - mean * mean;
                 float std_val = std::sqrt(std::max(0.0f, var));
-                print(MES::_inf, "[DIAG-RAW-LOGITS] size={} mean={:.4f} std={:.4f} min={:.4f} max={:.4f} nonzero={}/{}",
-                      raw.size(), mean, std_val, vmin, vmax, nonzero, raw.size());
+                if (debug::show_all_debug())
+                    print(MES::_inf, "[DIAG-RAW-LOGITS] size={} mean={:.4f} std={:.4f} min={:.4f} max={:.4f} nonzero={}/{}",
+                          raw.size(), mean, std_val, vmin, vmax, nonzero, raw.size());
             }
         }
 
@@ -2517,8 +2518,9 @@ inline train_result yolov8_network::train(
         float current_cls_weight = loss_cfg.assign_cfg.cls_weight;
         float current_dfl_weight = loss_cfg.assign_cfg.dfl_weight;
 
-        print(MES::_inf, "[Loss Config] box_w={:.2f} cls_w={:.2f} dfl_w={:.2f} | nc={} bs={} | pos_norm=1.0 /batch_size",
-              current_box_weight, current_cls_weight, current_dfl_weight, num_classes_, batch_size);
+        if (debug::show_all_debug())
+            print(MES::_inf, "[Loss Config] box_w={:.2f} cls_w={:.2f} dfl_w={:.2f} | nc={} bs={} | pos_norm=1.0 /batch_size",
+                  current_box_weight, current_cls_weight, current_dfl_weight, num_classes_, batch_size);
 
         std::vector<std::vector<float>> batch_grads;
         float batch_loss = 0.0f;
@@ -2565,7 +2567,7 @@ inline train_result yolov8_network::train(
         }
 
         // === 诊断2: Loss 对 raw logits 的初始梯度 dL/dpred ===
-        {
+        if (debug::show_all_debug()) {
             size_t nonzero = 0;
             float gsum = 0.0f, gmax = 0.0f;
             for (float g : full_batch_grad) {
@@ -2628,9 +2630,11 @@ inline train_result yolov8_network::train(
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
         float avg_ms = (epoch_sec * 1000.0f) / static_cast<float>(batch_size);
 
+        // 打印实际使用的LR（如果设置了调度器，使用调度器计算的值）
+        float actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_) : learning_rate;
         print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} cls={:.4f} dfl={:.4f}) | {:.1f}s | lr {:.6f}",
               epoch + 1, epochs, epoch_loss, result.box_loss, result.cls_loss, result.dfl_loss,
-              epoch_sec, learning_rate);
+              epoch_sec, actual_lr);
         result.loss_history.push_back(epoch_loss);
     }
     
@@ -2698,6 +2702,7 @@ inline train_result yolov8_network::train(
     }
 
     for (int epoch = 0; epoch < epochs; ++epoch) {
+        set_current_epoch(epoch);
         float epoch_loss = 0.0f;
         float epoch_box_loss = 0.0f, epoch_cls_loss = 0.0f, epoch_dfl_loss = 0.0f;
         int actual_batch_count = 0;
@@ -2708,8 +2713,9 @@ inline train_result yolov8_network::train(
         float current_cls_weight = loss_cfg.assign_cfg.cls_weight;
         float current_dfl_weight = loss_cfg.assign_cfg.dfl_weight;
 
-        print(MES::_inf, "[Loss Config] box_w={:.2f} cls_w={:.2f} dfl_w={:.2f} | nc={} bs={} | pos_norm=1.0 /batch_size",
-              current_box_weight, current_cls_weight, current_dfl_weight, num_classes_, batch_size);
+        if (debug::show_all_debug())
+            print(MES::_inf, "[Loss Config] box_w={:.2f} cls_w={:.2f} dfl_w={:.2f} | nc={} bs={} | pos_norm=1.0 /batch_size",
+                  current_box_weight, current_cls_weight, current_dfl_weight, num_classes_, batch_size);
 
         for (int start = 0, batch_idx = 0; start < num_samples; start += batch_size, ++batch_idx) {
             const int end = std::min(start + batch_size, num_samples);
@@ -2741,8 +2747,9 @@ inline train_result yolov8_network::train(
                     }
                     float mean = sum / raw.size();
                     float var = sum_sq / raw.size() - mean * mean;
-                    print(MES::_inf, "[DIAG-RAW-LOGITS] size={} mean={:.4f} std={:.4f} min={:.4f} max={:.4f} nonzero={}/{}",
-                          raw.size(), mean, std::sqrt(std::max(0.0f, var)), vmin, vmax, nonzero, raw.size());
+                    if (debug::show_all_debug())
+                        print(MES::_inf, "[DIAG-RAW-LOGITS] size={} mean={:.4f} std={:.4f} min={:.4f} max={:.4f} nonzero={}/{}",
+                              raw.size(), mean, std::sqrt(std::max(0.0f, var)), vmin, vmax, nonzero, raw.size());
                 }
             }
 
@@ -2795,7 +2802,7 @@ inline train_result yolov8_network::train(
             }
 
             // === 诊断2: Loss 对 raw logits 的初始梯度 dL/dpred ===
-            {
+            if (debug::show_all_debug()) {
                 size_t nonzero = 0;
                 float gsum = 0.0f, gmax = 0.0f;
                 for (float g : full_batch_grad) {
@@ -2909,9 +2916,11 @@ inline train_result yolov8_network::train(
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
         float avg_ms = (epoch_sec * 1000.0f) / static_cast<float>(num_samples);
 
+        // 打印实际使用的LR（如果设置了调度器，使用调度器计算的值）
+        float actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_) : learning_rate;
         print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} cls={:.4f} dfl={:.4f}) | Fwd {:.2f}s Bwd {:.2f}s | {:.1f}s | lr {:.6f}",
               epoch + 1, epochs, epoch_loss, epoch_box_loss, epoch_cls_loss, epoch_dfl_loss,
-              total_fwd_time, total_bwd_time, epoch_sec, learning_rate);
+              total_fwd_time, total_bwd_time, epoch_sec, actual_lr);
         result.loss_history.push_back(epoch_loss);
 
         // ========== 验证（采集 raw feature map + 实际 YOLOv8 loss）==========
