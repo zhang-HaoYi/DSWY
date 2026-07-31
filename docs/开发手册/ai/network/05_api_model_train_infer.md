@@ -639,9 +639,67 @@ struct training_history {
 
 ---
 
-## 5.10 模型序列化 (`model_io.h`)
+## 5.10 黑盒训练配置 (`full_training_config`)
 
-### 5.10.1 model_serializer
+`full_training_config` 是 `network::train_from_config()` 的输入参数，调用者只需设置此结构体，网络内部自行完成全部训练流程（数据加载、训练循环、验证、模型保存、可视化）。
+
+```cpp
+struct full_training_config {
+    // === 数据集 ===
+    std::string dataset_path;               // NDJSON 数据集文件路径
+    bool download_images = true;            // 是否下载远程图像
+
+    // === 模型 ===
+    std::string yaml_path;                  // YOLOv8 YAML 配置文件路径
+    std::string model_name = "yolov8";      // 模型名称（用于输出目录命名）
+
+    // === 训练 ===
+    int epochs = 50;                        // 训练轮数
+    int batch_size = 16;                    // 批次大小
+    float learning_rate = 0.01f;            // 学习率（官方默认 0.01）
+    int max_samples = 0;                    // 最大训练样本数（0=不限制）
+    int warmup_epochs = 0;                  // 学习率预热轮数（0=不预热）
+    bool cosine_annealing = true;           // 是否启用余弦退火（false=固定学习率）
+    float grad_clip_norm = 100.0f;          // 梯度裁剪阈值（0=禁用）
+
+    // === 设备 ===
+    std::string device = "cpu";             // 设备："cpu" / "rhi-dx12" / "rhi-gl"
+
+    // === 后处理（推理） ===
+    float conf_threshold = 0.25f;           // 置信度阈值
+    float iou_threshold = 0.45f;            // NMS IoU 阈值
+    int max_detections = 300;               // 最大检测数（Top-K，0=不限制）
+
+    // === 验证 ===
+    int validation_freq = 5;                // 验证间隔（每 N 轮验证一次，0=不验证）
+    int val_images = 0;                     // 验证图片数量（0=自动随机抽取）
+
+    // === 输出 ===
+    int num_classes = 0;                    // 类别数（由 YAML 的 nc 动态设置，0=未设置）
+    std::string output_dir;                 // 输出目录（空=自动）
+};
+```
+
+### 学习率调度器选择逻辑
+
+```cpp
+if (warmup_epochs > 0 && cosine_annealing)  → LINEAR_WARMUP（预热 + 余弦退火）
+else if (warmup_epochs > 0)                 → WARMUP_CONSTANT（预热 + 固定学习率）
+else if (cosine_annealing)                  → COSINE（纯余弦退火）
+else                                        → CONSTANT（固定学习率）
+```
+
+### Loss 归一化
+
+`compute_yolov8_loss_batch_with_raw` 返回 `Σ(per_sample_loss) / actual_samples`，
+其中 `actual_samples` 是实际加载的样本数（大批次尾部 `cur_bs < batch_size`）。
+梯度同样除以 `actual_samples`，单/多样本调用路径一致。
+
+---
+
+## 5.11 模型序列化 (`model_io.h`)
+
+### 5.11.1 model_serializer
 
 ```cpp
 class model_serializer {
@@ -668,7 +726,7 @@ public:
 };
 ```
 
-### 5.10.2 model_exporter
+### 5.11.2 model_exporter
 
 ```cpp
 class model_exporter {
@@ -689,7 +747,7 @@ public:
 };
 ```
 
-### 5.10.3 model_manager
+### 5.11.3 model_manager
 
 ```cpp
 class model_manager {
@@ -763,7 +821,7 @@ public:
 
 ## 5.8 YOLOv8 训练 Loss 说明
 
-### 当前实现（v1.5.0+）
+### 当前实现（v1.13.2+）
 
 YOLOv8 训练的 Loss 计算使用 **统一 decode+loss 流程**，位于 `detect_head.h::compute_yolov8_loss_with_raw()`。
 
@@ -771,6 +829,7 @@ YOLOv8 训练的 Loss 计算使用 **统一 decode+loss 流程**，位于 `detec
 
 ```cpp
 // 统一损失计算（替代旧的两阶段 decode + MSE）
+// actual_samples: 实际加载样本数（大批次尾部可能 < batch_size）
 float batch_loss = layers::detect_head::compute_yolov8_loss_batch_with_raw(
     batch_predictions,       // forward_training 原始特征图
     detect_input_shapes,     // 三尺度形状
@@ -782,8 +841,11 @@ float batch_loss = layers::detect_head::compute_yolov8_loss_batch_with_raw(
     current_cls_weight,      // 1.0
     current_dfl_weight,      // 1.5
     batch_grads,
-    loss_cfg.small_obj_cfg
+    loss_cfg.small_obj_cfg,
+    actual_samples           // 实际加载样本数（默认 0 = 用 batch_raw_output.size()）
 );
+// 返回值: Σ(per_sample_loss) / actual_samples（per-sample 平均）
+// 梯度: batch_grad[i] 同样除以 actual_samples
 ```
 
 **核心组件**：

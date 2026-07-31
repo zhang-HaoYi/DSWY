@@ -197,9 +197,9 @@ enum class iou_type {
     CIOU
 };
 
-// 统一IoU计算接口
-inline float compute_iou(const bbox_xyxy& a, const bbox_xyxy& b, 
-                         iou_type type = iou_type::CIOU) {
+// 统一IoU计算接口（默认标准IoU，与Ultralytics推理对齐；CIoU仅用于训练loss）
+inline float compute_iou(const bbox_xyxy& a, const bbox_xyxy& b,
+                         iou_type type = iou_type::IOU) {
     switch (type) {
         case iou_type::IOU:  return iou(a, b);
         case iou_type::GIOU: return giou(a, b);
@@ -209,17 +209,17 @@ inline float compute_iou(const bbox_xyxy& a, const bbox_xyxy& b,
     }
 }
 
-// 边界框编码（YOLOv8格式）
-// 将预测值转换为边界框坐标
+// 边界框解码（YOLOv8格式）
+// DFL 输出语义：anchor 到四条边的距离（ltbr），转为中心坐标+宽高
 inline bbox_xywh decode_bbox_yolov8(
-    float pred_x, float pred_y, float pred_w, float pred_h,
+    float left, float top, float right, float bottom,
     float anchor_x, float anchor_y, int stride
 ) {
     bbox_xywh box;
-    box.x = (pred_x + anchor_x) * stride;
-    box.y = (pred_y + anchor_y) * stride;
-    box.w = pred_w * stride;
-    box.h = pred_h * stride;
+    box.x = anchor_x + (right - left) * 0.5f * stride;
+    box.y = anchor_y + (bottom - top) * 0.5f * stride;
+    box.w = (left + right) * stride;
+    box.h = (top + bottom) * stride;
     return box;
 }
 

@@ -209,15 +209,22 @@ private:
                         int w, h, ch;
                         unsigned char* px = stbi_load(ip.string().c_str(), &w, &h, &ch, 3);
                         if (px) {
-                            // 最近邻 resize 到目标尺寸, CHW 格式
-                            std::vector<float> resized(flat_size, 0.0f);
+                            // YOLOv8 标准 letterbox：保持宽高比 + padding
+                            float lb_scale = static_cast<float>(target_width) / std::max(w, h);
+                            int new_w = static_cast<int>(w * lb_scale);
+                            int new_h = static_cast<int>(h * lb_scale);
+                            int pad_x = (target_width - new_w) / 2;
+                            int pad_y = (target_height - new_h) / 2;
+
+                            std::vector<float> resized(flat_size, 0.0f);  // 全零 = black padding
                             for (int c = 0; c < target_channels; ++c) {
-                                for (int th = 0; th < target_height; ++th) {
-                                    int sh = th * h / target_height;
-                                    for (int tw = 0; tw < target_width; ++tw) {
-                                        int sw = tw * w / target_width;
+                                for (int nh = 0; nh < new_h; ++nh) {
+                                    int sh = nh * h / new_h;
+                                    for (int nw = 0; nw < new_w; ++nw) {
+                                        int sw = nw * w / new_w;
                                         int src_idx = (sh * w + sw) * 3 + c;
-                                        int dst_idx = c * target_height * target_width + th * target_width + tw;
+                                        int dst_idx = c * target_height * target_width
+                                                    + (nh + pad_y) * target_width + (nw + pad_x);
                                         if (src_idx < w * h * 3) {
                                             resized[dst_idx] = px[src_idx] / 255.0f;
                                         }
@@ -227,18 +234,17 @@ private:
                             inputs.push_back(std::move(resized));
                             stbi_image_free(px);
 
-                            // 目标数据：将原始图像坐标的 bbox 缩放到 resized 空间
-                            // COCO bbox: [class_id, x, y, w, h]（原始像素坐标）
-                            // 模型锚点在 resized 640×640 空间，目标必须匹配
-                            float scale_x = static_cast<float>(target_width)  / static_cast<float>(w);
-                            float scale_y = static_cast<float>(target_height) / static_cast<float>(h);
-                            targets.push_back({
-                                s.target[0],
-                                s.target[1] * scale_x,
-                                s.target[2] * scale_y,
-                                s.target[3] * scale_x,
-                                s.target[4] * scale_y
-                            });
+                            // 目标 bbox 变换：COCO 像素坐标 → letterbox 模型空间（像素 0-640）
+                            // compute_yolov8_loss_with_raw 中 pred_boxes 是像素空间，targets 必须匹配
+                            float orig_cx = s.target[1] + s.target[3] / 2.0f;
+                            float orig_cy = s.target[2] + s.target[4] / 2.0f;
+                            float bbox_w = s.target[3];
+                            float bbox_h = s.target[4];
+                            float new_cx = orig_cx * lb_scale + pad_x;
+                            float new_cy = orig_cy * lb_scale + pad_y;
+                            float new_bw = bbox_w * lb_scale;
+                            float new_bh = bbox_h * lb_scale;
+                            targets.push_back({s.target[0], new_cx, new_cy, new_bw, new_bh});
                             continue;
                         }
                     }

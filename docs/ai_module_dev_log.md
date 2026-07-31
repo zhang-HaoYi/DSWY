@@ -62,6 +62,11 @@ Commands: bench, train, infer, model, image, camera, test, chat
 6. 轻量验证: 新增 `test_yolov8_backward_check`，从 `test_yolov8` 拆分，独立验证单次前向-反向-更新后权重变化
 7. 激活函数: C2F/SPPF 默认使用 Leaky ReLU，缓解 ReLU 死神经元导致的梯度断流
 8. 参数序列化: `yolov8_network` 支持 CONV/C2F/SPPF 全层参数聚合，C2F/SPPF 新增 `collect_parameters`/`load_parameters`
+9. DFL 梯度诊断: 修复 `[Grad Debug]` 中 `dfl_grad_sum`/`dfl_grad_max` 未更新 bug，改为在 DFL CE 梯度写入前直接累积
+10. 梯度裁剪配置化: `full_training_config` 新增 `grad_clip_norm`，`train_loop` 通过 `set_max_grad_norm()` 传递到 `yolov8_network`
+11. Warmup + 余弦退火: `get_current_lr` 分母从硬编码 100 改为 `total_epochs - warmup_epochs`；test_yolov8 对齐官方参数（lr=0.01, warmup=50, epochs=200）
+12. 推理后处理配置化: `detect_config` / `full_training_config` 新增 `conf_threshold`/`iou_threshold`/`max_detections`；`detect_head` NMS 后自动 Top-K 截断
+13. 训练 Loss 三分类拆分: `train_result` / `training_history` 新增 `box_loss`/`cls_loss`/`dfl_loss`；`compute_yolov8_loss_with_raw` 通过输出参数返回分量；epoch/batch 日志打印分量，CSV 写入分量
 
 ---
 
@@ -782,3 +787,78 @@ forward_features()
 - `sppf_layer.h`：`forward` 透传 `num_threads`
 - `yolov8_network.h`：`forward_features` 计算 `conv_threads` 并传入各层
 - `CHANGELOG.md`、`CONTEXT.md`：文档同步更新
+
+---
+
+## 十五、YOLOv8 训练坐标/损失/梯度全链路修复（2026-07-30）
+
+### 问题背景
+
+YOLOv8 训练出现异常：box_loss=0、dfl_loss=0、cls_loss 爆炸（从14→8400），num_pos 仅5个正样本。
+
+### 根因分析
+
+| # | 问题 | 影响 | 修复 |
+|---|------|------|------|
+| 1 | **坐标空间不匹配**：训练目标被归一化到 [0,1]，但 pred_boxes 在像素空间 (0-640) | IoU≈0，TAL 仅匹配5个正样本，box/dfl=0 | `full_trainer.h` + `network.h`：去掉 `/target_width` 和 `/640.0f` 归一化 |
+| 2 | **focal_loss target=0 梯度符号反转**：`-(1-p)` 应为 `+p`，gamma 项系数 `p` 应为 `(1-p)` | 负样本梯度方向反转，cls_loss 爆炸 | `detect_head.h:1107`：修正梯度公式 |
+| 3 | **Loss 未除以 num_pos**：仅除以 batch_size，未除以 Ultralytics 的 `target_scores_sum` | cls loss 偏大 num_pos 倍 | `detect_head.h:1808`：`pos_norm = 1/num_pos` |
+
+### 关键公式（focal_loss 梯度修正）
+
+```
+loss = -alpha * p^gamma * log(1-p)   （target=0）
+
+正确梯度：dloss/dx = alpha * p^gamma * (p - gamma*(1-p)*log(1-p))
+错误代码：g = -alpha * p^gamma * (1-p + gamma*p*log(1-p))
+
+验证：gamma=0 时，正确 = alpha*p，错误 = -alpha*(1-p)（符号反转）
+```
+
+### 文件变更
+
+- `include/AI/network/api/full_trainer.h`：letterbox 目标变换保持像素空间
+- `include/AI/network/api/network.h`：验证路径目标变换保持像素空间
+- `include/AI/network/Compatible/yolov8/layers/detect_head.h`：focal_loss 梯度修正 + loss/梯度 num_pos 归一化 + 调试输出条件化
+- `include/AI/network/Compatible/yolov8/yolov8_network.h`：调试输出条件化
+
+### 调试输出条件化
+
+所有 `[DIAG-*]`、`[Grad Debug]`、`[Loss Debug]`、`[Loss Config]` 诊断输出统一包裹 `debug::show_all_debug()`，默认不输出。开启方式：`yolov8_network::set_show_all_debug(true)`
+
+## 十六、NMS 对齐 Ultralytics 官方实现（2026-07-30）
+
+### 问题背景
+
+训练收敛正常但推理时图像上出现大量废框，NMS 未有效抑制重叠检测。
+
+### 根因分析（两层问题）
+
+#### 问题 1：通道维度不匹配导致索引偏移（P0 核心问题）
+
+`forward_inference_cpu` 直接按 `channels = in_ch`（backbone 输出通道，如 256）索引特征图，但实际数据布局假设 `reg_max*4 + num_classes`（如 84）通道。256 ≠ 84 导致索引偏移，读到垃圾值，sigmoid 后置信度出现 50-60 等异常值。
+
+**对比 training 路径**：`forward_training` 先用 cv2/cv3 做 1×1 conv 投影（256ch → 64+80=144ch），再按投影后通道索引。**inference 路径跳过了这步投影**。
+
+#### 问题 2：NMS IoU 标准偏离官方（P1）
+
+| 差异 | Ultralytics 官方 | 修复前实现 |
+|------|------------------|-----------|
+| IoU 计量 | 标准 IoU | CIoU |
+| NMS 前裁剪 | `clip_boxes` | 无 |
+
+### 修复方案
+
+1. **推理路径添加 conv heads 投影**：`forward_inference_cpu` 在 `conv_heads_initialized_` 时，先用 `conv1x1_forward` + cv2/cv3 将 backbone 特征投影到 reg+cls 空间，再做 DFL 解码和分类得分计算
+2. **GPU 路径回退**：`forward_inference_gpu` 在 `conv_heads_initialized_` 时回退 CPU 路径（CPU 路径已正确投影）
+3. **NMS IoU 标准化**：`nms.h` 默认 IoU 从 CIOU → IOU
+4. **NMS 前裁剪**：检测框裁剪到 `[0, img_w]×[0, img_h]`
+
+### 文件变更
+
+| 文件 | 变更内容 |
+|------|---------|
+| `detect_head.h` | `forward_inference_cpu`：有 conv heads 时先投影再索引；`forward_inference_gpu`：有 conv heads 时回退 CPU；`forward_inference` 新增 `img_w`/`img_h` 参数 |
+| `nms.h` | 默认 IoU 从 CIOU→IOU |
+| `bbox_utils.h` | `compute_iou` 默认 IoU 从 CIOU→IOU |
+| `yolov8_network.h` | 两处 `forward_inference` 调用传入 `input_width_`/`input_height_` |

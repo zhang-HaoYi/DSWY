@@ -30,7 +30,8 @@ enum class lr_scheduler_type {
     EXPONENTIAL,    // 指数衰减
     COSINE,         // 余弦退火
     COSINE_RESTART, // 余弦退火重启
-    LINEAR_WARMUP   // 线性预热
+    LINEAR_WARMUP,  // 线性预热 + 余弦退火
+    WARMUP_CONSTANT // 线性预热 + 固定学习率
 };
 
 // 早停配置
@@ -105,6 +106,9 @@ struct training_config {
 // 训练历史记录
 struct training_history {
     std::vector<float> train_loss;
+    std::vector<float> box_loss;
+    std::vector<float> cls_loss;
+    std::vector<float> dfl_loss;
     std::vector<float> train_accuracy;
     std::vector<float> val_loss;
     std::vector<float> val_accuracy;
@@ -114,8 +118,12 @@ struct training_history {
     // 添加记录
     void add_epoch(float train_l, float train_acc, 
                    float val_l = -1.0f, float val_acc = -1.0f,
-                   float lr = 0.0f, float time = 0.0f) {
+                   float lr = 0.0f, float time = 0.0f,
+                   float box_l = 0.0f, float cls_l = 0.0f, float dfl_l = 0.0f) {
         train_loss.push_back(train_l);
+        box_loss.push_back(box_l);
+        cls_loss.push_back(cls_l);
+        dfl_loss.push_back(dfl_l);
         train_accuracy.push_back(train_acc);
         if (val_l >= 0.0f) val_loss.push_back(val_l);
         if (val_acc >= 0.0f) val_accuracy.push_back(val_acc);
@@ -144,9 +152,16 @@ struct training_history {
     // 导出为CSV
     std::string to_csv() const {
         std::ostringstream oss;
-        oss << "epoch,train_loss,train_accuracy,val_loss,val_accuracy,learning_rate,time\n";
+        oss << "epoch,box_loss,cls_loss,dfl_loss,train_loss,train_accuracy,val_loss,val_accuracy,learning_rate,time\n";
         for (size_t i = 0; i < train_loss.size(); ++i) {
-            oss << i << "," << train_loss[i] << "," << train_accuracy[i];
+            oss << i;
+            if (i < box_loss.size()) oss << "," << box_loss[i];
+            else oss << ",";
+            if (i < cls_loss.size()) oss << "," << cls_loss[i];
+            else oss << ",";
+            if (i < dfl_loss.size()) oss << "," << dfl_loss[i];
+            else oss << ",";
+            oss << "," << train_loss[i] << "," << train_accuracy[i];
             if (i < val_loss.size()) oss << "," << val_loss[i];
             else oss << ",";
             if (i < val_accuracy.size()) oss << "," << val_accuracy[i];
@@ -182,6 +197,11 @@ struct full_training_config {
 
     // === 设备 ===
     std::string device = "cpu";             // 设备："cpu" / "rhi-dx12" / "rhi-gl"
+
+    // === 后处理（推理） ===
+    float conf_threshold = 0.25f;           // 置信度阈值
+    float iou_threshold = 0.45f;            // NMS IoU 阈值
+    int max_detections = 300;               // 最大检测数（Top-K，0=不限制）
 
     // === 验证 ===
     int validation_freq = 5;                // 验证间隔（每 N 轮验证一次，0=不验证）

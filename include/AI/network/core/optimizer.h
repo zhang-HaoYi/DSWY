@@ -127,6 +127,23 @@ public:
     float base_lr() const { return base_lr_; }
 };
 
+// 预热+固定学习率：先线性预热 warmup_steps 步，之后保持 base_lr 不变
+class warmup_constant_lr : public lr_scheduler {
+    float base_lr_;
+    int warmup_steps_;
+public:
+    warmup_constant_lr(float base_lr, int warmup_steps)
+        : base_lr_(base_lr), warmup_steps_(warmup_steps) {}
+    float get_lr(int, int step) override {
+        if (step < warmup_steps_) {
+            return base_lr_ * static_cast<float>(step) / static_cast<float>((std::max)(1, warmup_steps_));
+        }
+        return base_lr_;
+    }
+    std::string name() const override { return "WarmupConstantLR"; }
+    float base_lr() const { return base_lr_; }
+};
+
 // ========== 参数组（支持不同层使用不同学习率） ==========
 
 struct param_group {

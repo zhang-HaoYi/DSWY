@@ -2,12 +2,22 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.13.1
-**更新日期**: 2026-07-28
+**版本**: 1.13.2
+**更新日期**: 2026-07-30
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-07-30] - 推理后处理配置化 + Loss 三分类拆分
+- 🚀 **推理后处理参数可配置**：`full_training_config` 新增 `conf_threshold=0.25`、`iou_threshold=0.45`、`max_detections=300`；`detect_head` NMS 后自动 Top-K 截断
+- 🚀 **训练 Loss 三分类拆分**：epoch/batch 日志打印 `Box / Cls / Dfl / Total`，CSV 表头新增 `box_loss,cls_loss,dfl_loss`
+
+### [2026-07-30] - 梯度裁剪配置化 + DFL 诊断修复 + Warmup 余弦退火
+- 🔧 **梯度裁剪统一配置**：`full_training_config` 新增 `grad_clip_norm = 100.0f`；`train_loop` 通过 `set_max_grad_norm()` 传递到 `yolov8_network`；两个 `train()` 函数统一使用 `max_grad_norm_`
+- 🐛 **DFL 梯度诊断修复**：`[Grad Debug]` 中 `dfl_grad_sum`/`dfl_grad_max` 初始化后从未更新，导致 DFL 梯度永远显示 0。改为在 DFL CE 梯度写入前直接累积
+- 🔧 **`get_current_lr` 余弦退火分母修复**：从硬编码 `100.0f` 改为 `total_epochs - warmup_epochs`
+- 🔧 **训练参数对齐官方 YOLOv8**：`learning_rate=0.01`、`warmup_epochs=50`、`epochs=200`
 
 ### [2026-07-28] - DAG 动态切片优化 + 线程池初始化规范
 - 🚀 **性能优化**：DAG 调度器动态切片（batch 感知 + 实时负载微调）

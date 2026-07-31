@@ -49,6 +49,8 @@ inline std::shared_ptr<core::lr_scheduler> create_core_scheduler(
             return std::make_shared<core::cosine_annealing_lr>(config.initial_lr, config.total_epochs, config.final_lr);
         case lr_scheduler_type::LINEAR_WARMUP:
             return std::make_shared<core::warmup_cosine_lr>(config.initial_lr, config.warmup_epochs, config.total_epochs, config.final_lr);
+        case lr_scheduler_type::WARMUP_CONSTANT:
+            return std::make_shared<core::warmup_constant_lr>(config.initial_lr, config.warmup_epochs);
         default:
             return std::make_shared<core::constant_lr>(config.initial_lr);
     }

@@ -28,10 +28,11 @@ struct nms_result {
 };
 
 // 标准NMS（非极大值抑制）
+// 默认使用标准IoU，与Ultralytics官方对齐（CIoU仅用于训练loss）
 inline nms_result nms(
     const std::vector<bbox_xyxy>& boxes,
     float iou_threshold,
-    iou_type iou_method = iou_type::CIOU
+    iou_type iou_method = iou_type::IOU
 ) {
     nms_result result;
     
@@ -76,10 +77,11 @@ inline nms_result nms(
 }
 
 // 按类别NMS（多类别检测）
+// 默认使用标准IoU，与Ultralytics官方对齐
 inline nms_result nms_by_class(
     const std::vector<bbox_xyxy>& boxes,
     float iou_threshold,
-    iou_type iou_method = iou_type::CIOU
+    iou_type iou_method = iou_type::IOU
 ) {
     nms_result result;
     
@@ -184,7 +186,7 @@ inline nms_result soft_nms(
 inline std::vector<nms_result> batch_nms(
     const std::vector<std::vector<bbox_xyxy>>& batch_boxes,
     float iou_threshold,
-    iou_type iou_method = iou_type::CIOU
+    iou_type iou_method = iou_type::IOU
 ) {
     std::vector<nms_result> results;
     results.reserve(batch_boxes.size());
@@ -253,13 +255,14 @@ inline std::vector<bbox_xyxy> filter_low_confidence(
 }
 
 // 完整的后处理流程
+// 默认使用标准IoU，与Ultralytics官方对齐
 inline std::vector<bbox_xyxy> post_process(
     std::vector<bbox_xyxy> boxes,
     float confidence_threshold,
     float iou_threshold,
     float min_width = 0.0f,
     float min_height = 0.0f,
-    iou_type iou_method = iou_type::CIOU
+    iou_type iou_method = iou_type::IOU
 ) {
     // 1. 过滤低置信度
     boxes = filter_low_confidence(boxes, confidence_threshold);

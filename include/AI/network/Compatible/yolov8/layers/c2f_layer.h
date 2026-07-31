@@ -677,8 +677,6 @@ public:
     
     void backward(const std::vector<float>& grad_output,
                   std::vector<float>& grad_input, int batch_size) {
-        print(MES::_log, "[C2F backward] 入口: grad_output.size()={} batch_size={} in={} out={} H={} W={}",
-              grad_output.size(), batch_size, in_channels_, out_channels_, input_height_, input_width_);
         if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
 
         rebuild_cv2_full_input_for_backward();
@@ -690,38 +688,19 @@ public:
         size_t per_batch_block = static_cast<size_t>(batch_size) * block_bytes;
 
         // 1. cv2 反向传播: grad_output → grad_concat
-        // === DIAG ===
-        {
-            size_t nz = 0; float mx = 0.0f;
-            for (float g : grad_output) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
-            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-C2F-INTERNAL] cv2_bwd_input: size={} nonzero={} max_abs={:.6f} full_out_empty={} full_out_size={} full_in_empty={} full_in_size={}",
-                   grad_output.size(), nz, mx,
-                   (int)cv2_->full_output.empty(), cv2_->full_output.size(),
-                   (int)cv2_->full_input.empty(), cv2_->full_input.size());
-        }
         std::vector<float> grad_concat;
         cv2_->backward(grad_output, &grad_concat, batch_size);
-        // === DIAG ===
-        {
-            size_t nz = 0; float mx = 0.0f;
-            for (float g : grad_concat) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
-            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-C2F-INTERNAL] cv2_bwd_output grad_concat: size={} nonzero={} max_abs={:.6f}",
-                   grad_concat.size(), nz, mx);
-        }
 
         size_t expected_concat = static_cast<size_t>(batch_size) * concat_channels * spatial_size;
         if (grad_concat.size() != expected_concat) {
-            print(MES::_err, "[C2F backward] FATAL: grad_concat.size()={} != expected={} "
-                  "(batch={} concat_ch={} spatial={})",
-                  grad_concat.size(), expected_concat, batch_size, concat_channels, spatial_size);
+            print(MES::_err, "[C2F backward] FATAL: grad_concat.size()={} != expected={}",
+                  grad_concat.size(), expected_concat);
             abort();
         }
 
         // 2. 提取所有数据到 parts，然后释放 grad_concat
         size_t total_parts = 2 + static_cast<size_t>(n_blocks_);
         size_t parts_size = total_parts * per_batch_block;
-        print(MES::_log, "[C2F backward] 分配 parts: {} 元素 ({:.1f} MB)",
-              parts_size, parts_size * 4.0 / 1048576.0);
         std::vector<float> parts(parts_size);
         float* split_a = parts.data();
         float* split_b = split_a + per_batch_block;
@@ -738,13 +717,10 @@ public:
             }
         }
 
-        // 立即释放 grad_concat
         grad_concat.clear();
         grad_concat.shrink_to_fit();
 
         // 3. Bottleneck 逐级反向传播（逆序）
-        // 拓扑：split_b -> block_0 -> block_1 -> ... -> block_{n-1} -> concat
-        // 反向时需将当前块的输入梯度累加到前一块的输出梯度上
         for (int bi = n_blocks_ - 1; bi >= 0; --bi) {
             std::vector<float> block_vec(
                 block_grads + static_cast<size_t>(bi) * per_batch_block,
@@ -753,13 +729,11 @@ public:
             blocks_[bi].backward(block_vec, block_grad_input, batch_size);
 
             if (bi > 0) {
-                // 当前块输入梯度 = 前一块输出梯度，累加到对应区域
                 float* prev_grad = block_grads + static_cast<size_t>(bi - 1) * per_batch_block;
                 for (size_t i = 0; i < per_batch_block; ++i) {
                     prev_grad[i] += block_grad_input[i];
                 }
             } else {
-                // 第一块输入梯度累加到 split_b
                 for (size_t i = 0; i < per_batch_block; ++i) {
                     split_b[i] += block_grad_input[i];
                 }
@@ -767,8 +741,6 @@ public:
         }
 
         // 4. 合并 split_a + split_b → 与 forward 一致的顺序布局
-        //    forward 拼接: [batch_0: [a_0, b_0], batch_1: [a_1, b_1], ...]
-        //    cv1 backward 期望 din 布局与此一致
         {
             const float* old_a = parts.data();
             const float* old_b = parts.data() + per_batch_block;
@@ -783,22 +755,7 @@ public:
         }
 
         // 5. cv1 反向传播
-        // === DIAG ===
-        {
-            size_t nz = 0; float mx = 0.0f;
-            for (float g : parts) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
-            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-C2F-INTERNAL] cv1_bwd_input parts: size={} nonzero={} max_abs={:.6f} full_in_empty={} full_out_empty={}",
-                   parts.size(), nz, mx,
-                   (int)cv1_->full_input.empty(), (int)cv1_->full_output.empty());
-        }
         cv1_->backward(parts, &grad_input, batch_size);
-        // === DIAG ===
-        {
-            size_t nz = 0; float mx = 0.0f;
-            for (float g : grad_input) { if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g); }
-            if (debug::show_all_debug()) print(MES::_inf, "[DIAG-C2F-INTERNAL] cv1_bwd_output grad_input: size={} nonzero={} max_abs={:.6f}",
-                   grad_input.size(), nz, mx);
-        }
     }
     
     void update_weights(float learning_rate) {
@@ -1003,6 +960,8 @@ private:
     void* raw_split_a_ = nullptr;
     void* raw_split_b_ = nullptr;
     size_t buf_capacity_ = 0;
+
+
 
     // 初始化 BufferPool（在 set_input_shape 后调用）
     // max_batch_size: 该层可能处理的最大 batch 大小

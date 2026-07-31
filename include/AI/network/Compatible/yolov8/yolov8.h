@@ -379,29 +379,21 @@ inline inference_result run_inference(
             float conf = 0.0f; // 实际使用中读取模型输出
             
             if (conf >= infer_cfg.conf_threshold) {
-                // DFL解码获取边界框
-                float pred_ltrb[4];
-                for (int k = 0; k < 4; ++k) {
-                    pred_ltrb[k] = core::dfl_decode(
-                        nullptr, // 实际使用中指向模型输出的对应位置
-                        infer_cfg.reg_max
-                    );
-                }
-                
+                // DFL解码获取边界框（ltbr语义：anchor到四条边的距离）
+                // 注意：当前为模拟路径，实际使用中应指向模型输出的对应位置
+                float pred_ltrb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
                 // 转换到xyxy格式
                 int grid_x = a % feat_w;
                 int grid_y = a / feat_w;
-                
-                float x = (grid_x - pred_ltrb[0]) * stride;
-                float y = (grid_y - pred_ltrb[1]) * stride;
-                float w = (grid_x + pred_ltrb[2]) * stride - x;
-                float h = (grid_y + pred_ltrb[3]) * stride - y;
-                
+                float anchor_x = static_cast<float>(grid_x * stride);
+                float anchor_y = static_cast<float>(grid_y * stride);
+
                 core::bbox_xyxy box;
-                box.x1 = x;
-                box.y1 = y;
-                box.x2 = x + w;
-                box.y2 = y + h;
+                box.x1 = anchor_x - pred_ltrb[0] * stride;
+                box.y1 = anchor_y - pred_ltrb[1] * stride;
+                box.x2 = anchor_x + pred_ltrb[2] * stride;
+                box.y2 = anchor_y + pred_ltrb[3] * stride;
                 box.confidence = conf;
                 box.class_id = 0; // 实际使用中从类别概率取argmax
                 
@@ -538,10 +530,10 @@ inline std::vector<layers::detection> parse_detections(
 
     for (size_t i = 0; i + 5 <= raw_output.size(); i += stride) {
         layers::detection det;
-        det.x = raw_output[i];               // 中心X（像素）
-        det.y = raw_output[i + 1];           // 中心Y（像素）
-        det.w = raw_output[i + 2];           // 宽度（像素）
-        det.h = raw_output[i + 3];           // 高度（像素）
+        det.x1 = raw_output[i];               // 左上X（像素）
+        det.y1 = raw_output[i + 1];           // 左上Y（像素）
+        det.x2 = raw_output[i + 2];           // 右下X（像素）
+        det.y2 = raw_output[i + 3];           // 右下Y（像素）
         det.confidence = raw_output[i + 4];  // 置信度 (0~1)
 
         // class_probs + class_id

@@ -107,12 +107,12 @@ inline void draw_detections(
 ) {
     for (const auto& det : detections) {
         if (det.confidence < conf_threshold) continue;
-        
-        // 将坐标从模型空间转换回原图空间
-        float x1 = (det.x - det.w / 2 - pad_x) / scale;
-        float y1 = (det.y - det.h / 2 - pad_y) / scale;
-        float x2 = (det.x + det.w / 2 - pad_x) / scale;
-        float y2 = (det.y + det.h / 2 - pad_y) / scale;
+
+        // 将坐标从模型空间转换回原图空间（xyxy格式）
+        float x1 = (det.x1 - pad_x) / scale;
+        float y1 = (det.y1 - pad_y) / scale;
+        float x2 = (det.x2 - pad_x) / scale;
+        float y2 = (det.y2 - pad_y) / scale;
         
         // 裁剪到图像范围
         x1 = std::max(0.0f, std::min(x1, static_cast<float>(image.cols)));

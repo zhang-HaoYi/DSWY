@@ -1,7 +1,7 @@
 # AI/network 模块开发手册
 
-**版本**: 1.1.0  
-**最后更新**: 2026-07-22  
+**版本**: 1.7.0  
+**最后更新**: 2026-07-30  
 **对应代码**: `include/AI/network/` + `src/AI/`
 
 ---
@@ -159,6 +159,8 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.7.0 | 2026-07-30 | 推理后处理配置化（`conf_threshold`/`iou_threshold`/`max_detections`）；训练 Loss 三分类拆分（Box/Cls/Dfl）；CSV 和日志输出分量 loss |
+| 1.6.0 | 2026-07-30 | 梯度裁剪配置化（`full_training_config.grad_clip_norm`）；DFL 梯度诊断修复；Warmup+余弦退火分母修复；训练参数对齐官方 YOLOv8 |
 | 1.5.0 | 2026-07-22 | YOLOv8 损失函数修复：DFL 真实分布训练 + TaskAlignedAssigner + 完整 CIoU 梯度 + 验证 Loss 对齐；梯度归一化修复 |
 | 1.4.0 | 2026-07-22 | bitmap_manager 负载感知接入：dag_scheduler 集成 bitmap、decide_subtask_count 全线启用 |
 | 1.3.0 | 2026-07-22 | AI调度器纯策略化 + DAG非阻塞Continuation：从独立线程调度器变为纯策略层，bitmap_manager 纯负载监控 |

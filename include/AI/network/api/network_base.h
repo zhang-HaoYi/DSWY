@@ -80,6 +80,9 @@ struct tensor_spec {
 struct train_result {
     bool success = false;
     float final_loss = 0.0f;
+    float box_loss = 0.0f;         // CIoU 边界框损失
+    float cls_loss = 0.0f;         // 分类损失（Focal/BCE）
+    float dfl_loss = 0.0f;         // DFL 分布损失
     float final_accuracy = 0.0f;
     int epochs_completed = 0;
     int batches_completed = 0;

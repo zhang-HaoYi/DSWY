@@ -499,6 +499,9 @@ inline train_result network::fit(
             }
             
             result.loss_history.push_back(epoch_loss);
+            result.box_loss += epoch_result.box_loss;
+            result.cls_loss += epoch_result.cls_loss;
+            result.dfl_loss += epoch_result.dfl_loss;
             trainer_->on_epoch_end(epoch, epoch_loss, epoch_loss);
             
             if (trainer_->should_stop()) {
@@ -508,9 +511,21 @@ inline train_result network::fit(
             result.epochs_completed = epoch + 1;
         }
         
+        // 平均分量 loss
+        if (result.epochs_completed > 0) {
+            float inv = 1.0f / static_cast<float>(result.epochs_completed);
+            result.box_loss *= inv;
+            result.cls_loss *= inv;
+            result.dfl_loss *= inv;
+        }
+
         trainer_->on_train_end();
         auto history = trainer_->get_history();
         result.loss_history = history.train_loss;
+        // 从 history 获取分量 loss（如果有的话）
+        if (!history.box_loss.empty()) result.box_loss = history.box_loss.back();
+        if (!history.cls_loss.empty()) result.cls_loss = history.cls_loss.back();
+        if (!history.dfl_loss.empty()) result.dfl_loss = history.dfl_loss.back();
     } else {
         // 无trainer时，直接委托给底层native_network::train()
         // 将最后10%数据作为验证集传递给底层训练
@@ -524,6 +539,9 @@ inline train_result network::fit(
         result.loss_history = train_result.loss_history;
         result.epochs_completed = train_result.epochs_completed;
         result.final_loss = train_result.final_loss;
+        result.box_loss = train_result.box_loss;
+        result.cls_loss = train_result.cls_loss;
+        result.dfl_loss = train_result.dfl_loss;
         result.success = train_result.success;
         result.total_time_seconds = train_result.total_time_seconds;
         result.error_message = train_result.error_message;
@@ -859,7 +877,80 @@ inline api::training_history api::full_trainer::train_loop(
         }
     }
 
-    // === CV 窗口：显示加载的图像和标注框 ===
+
+    api::training_config train_cfg;
+    train_cfg.epochs = 1;
+    train_cfg.learning_rate = cfg.learning_rate;
+    train_cfg.optimizer = api::optimizer_type::ADAM;
+    train_cfg.verbose = false;
+    // 学习率调度器选择
+    if (cfg.warmup_epochs > 0 && cfg.cosine_annealing) {
+        // 预热 + 余弦退火
+        train_cfg.lr_scheduler.type = api::lr_scheduler_type::LINEAR_WARMUP;
+        train_cfg.lr_scheduler.warmup_epochs = cfg.warmup_epochs;
+    } else if (cfg.warmup_epochs > 0) {
+        // 预热 + 固定学习率（余弦退火关闭）
+        train_cfg.lr_scheduler.type = api::lr_scheduler_type::WARMUP_CONSTANT;
+        train_cfg.lr_scheduler.warmup_epochs = cfg.warmup_epochs;
+    } else if (cfg.cosine_annealing) {
+        // 纯余弦退火（无预热）
+        train_cfg.lr_scheduler.type = api::lr_scheduler_type::COSINE;
+    } else {
+        // 固定学习率
+        train_cfg.lr_scheduler.type = api::lr_scheduler_type::CONSTANT;
+    }
+    train_cfg.lr_scheduler.initial_lr = cfg.learning_rate;
+    train_cfg.lr_scheduler.final_lr = cfg.learning_rate * 0.01f;
+    train_cfg.lr_scheduler.total_epochs = cfg.epochs;
+    train_cfg.random_seed = 42;
+
+    api::trainer train_mgr(train_cfg);
+    train_mgr.on_train_begin();
+
+    api::training_history history;
+    float best_loss = std::numeric_limits<float>::max();
+    int best_epoch = 0;
+
+    auto model_dir = out_dir;
+    std::filesystem::create_directories(model_dir);
+    auto best_model_path = model_dir / (cfg.model_name + "_best.json");
+
+    // 准备CSV文件路径（用于保存训练和验证指标）
+    auto csv_path = model_dir / (cfg.model_name + "_training_log.csv");
+    std::ofstream csv_file;
+    bool csv_opened = false;
+    if (!cfg.model_name.empty()) {
+        csv_file.open(csv_path);
+        if (csv_file.is_open()) {
+            csv_file << "epoch,box_loss,cls_loss,dfl_loss,total_loss,val_loss,learning_rate,epoch_time\n";
+            csv_opened = true;
+        }
+    }
+
+    print(MES::_inf, "===== 开始训练 =====");
+    print(MES::_inf, "  轮数: {}, 批次: {}, 学习率: {}",
+          cfg.epochs, cfg.batch_size, cfg.learning_rate);
+    print(MES::_inf, "  预热: {} 轮, 余弦退火: {}, 梯度裁剪: {}",
+          cfg.warmup_epochs, cfg.cosine_annealing ? "是" : "否", cfg.grad_clip_norm);
+    print(MES::_inf, "  后处理: conf={}, iou={}, max_det={}",
+          cfg.conf_threshold, cfg.iou_threshold, cfg.max_detections);
+    print(MES::_inf, "  样本数: {}", train_inputs.size());
+    print(MES::_inf, "  验证间隔: {} 轮", cfg.validation_freq);
+    print(MES::_inf, "  输出目录: {}", model_dir.string());
+    print(MES::_inf, "  GEMM 后端: {}", ::AI::network::core::gemm_has_avx() ? "AVX2 (SIMD)" : "标量/分块");
+    print(MES::_inf, "  并行度: {} 线程 (权重梯度), {} 线程 (输入梯度)",
+          std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() : 1,
+          std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() : 1);
+
+    // 设置梯度裁剪阈值
+    if (auto* yolo = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>()) {
+        yolo->set_max_grad_norm(cfg.grad_clip_norm);
+        yolo->set_postprocess_config(cfg.conf_threshold, cfg.iou_threshold, cfg.max_detections);
+    }
+
+    float last_val_loss = 0.0f;
+
+    // === CV 窗口：预处理后显示加载的图像和标注框 ===
 #ifdef HAS_OPENCV
     if (!train_inputs.empty()) {
         const int H = 640, W = 640;
@@ -893,77 +984,11 @@ inline api::training_history api::full_trainer::train_loop(
                             cv::Point(x1, std::max(0, y1 - 5)),
                             cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2);
             }
-            cv::imshow("Dataset Preview - press any key to train", display);
-            cv::waitKey(0);
-            cv::destroyAllWindows();
+            cv::imshow("Dataset Preview - training starts", display);
+            cv::waitKey(1);  // 非阻塞刷新窗口事件，不等待点击
         }
     }
 #endif
-
-    api::training_config train_cfg;
-    train_cfg.epochs = 1;
-    train_cfg.learning_rate = cfg.learning_rate;
-    train_cfg.optimizer = api::optimizer_type::ADAM;
-    train_cfg.verbose = false;
-    // 学习率调度器选择
-    if (cfg.warmup_epochs > 0) {
-        // 有预热时：LINEAR_WARMUP = 线性预热 + 余弦退火
-        train_cfg.lr_scheduler.type = api::lr_scheduler_type::LINEAR_WARMUP;
-        train_cfg.lr_scheduler.warmup_epochs = cfg.warmup_epochs;
-    } else if (cfg.cosine_annealing) {
-        // 无预热 + 余弦退火开启：COSINE
-        train_cfg.lr_scheduler.type = api::lr_scheduler_type::COSINE;
-    } else {
-        // 余弦退火关闭：CONSTANT（固定学习率）
-        train_cfg.lr_scheduler.type = api::lr_scheduler_type::CONSTANT;
-    }
-    train_cfg.lr_scheduler.initial_lr = cfg.learning_rate;
-    train_cfg.lr_scheduler.final_lr = cfg.learning_rate * 0.01f;
-    train_cfg.lr_scheduler.total_epochs = cfg.epochs;
-    train_cfg.random_seed = 42;
-
-    api::trainer train_mgr(train_cfg);
-    train_mgr.on_train_begin();
-
-    api::training_history history;
-    float best_loss = std::numeric_limits<float>::max();
-    int best_epoch = 0;
-
-    auto model_dir = out_dir;
-    std::filesystem::create_directories(model_dir);
-    auto best_model_path = model_dir / (cfg.model_name + "_best.json");
-
-    // 准备CSV文件路径（用于保存训练和验证指标）
-    auto csv_path = model_dir / (cfg.model_name + "_training_log.csv");
-    std::ofstream csv_file;
-    bool csv_opened = false;
-    if (!cfg.model_name.empty()) {
-        csv_file.open(csv_path);
-        if (csv_file.is_open()) {
-            csv_file << "epoch,train_loss,val_loss,learning_rate,epoch_time\n";
-            csv_opened = true;
-        }
-    }
-
-    print(MES::_inf, "===== 开始训练 =====");
-    print(MES::_inf, "  轮数: {}, 批次: {}, 学习率: {}",
-          cfg.epochs, cfg.batch_size, cfg.learning_rate);
-    print(MES::_inf, "  预热: {} 轮, 余弦退火: {}, 梯度裁剪: {}",
-          cfg.warmup_epochs, cfg.cosine_annealing ? "是" : "否", cfg.grad_clip_norm);
-    print(MES::_inf, "  样本数: {}", train_inputs.size());
-    print(MES::_inf, "  验证间隔: {} 轮", cfg.validation_freq);
-    print(MES::_inf, "  输出目录: {}", model_dir.string());
-    print(MES::_inf, "  GEMM 后端: {}", ::AI::network::core::gemm_has_avx() ? "AVX2 (SIMD)" : "标量/分块");
-    print(MES::_inf, "  并行度: {} 线程 (权重梯度), {} 线程 (输入梯度)",
-          std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() : 1,
-          std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() : 1);
-
-    // 设置梯度裁剪阈值
-    if (auto* yolo = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>()) {
-        yolo->set_max_grad_norm(cfg.grad_clip_norm);
-    }
-
-    float last_val_loss = 0.0f;
 
     for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
         train_mgr.on_epoch_begin(epoch);
@@ -984,7 +1009,8 @@ inline api::training_history api::full_trainer::train_loop(
             last_val_loss = val_result.val_loss;
 
             // 记录验证损失到history
-            history.add_epoch(train_loss, val_result.val_loss, -1.0f, -1.0f, current_lr, epoch_time);
+            history.add_epoch(train_loss, val_result.val_loss, -1.0f, -1.0f, current_lr, epoch_time,
+                             res.box_loss, res.cls_loss, res.dfl_loss);
 
             // 如果验证损失改善，保存最佳模型
             if (val_result.val_loss < best_loss) {
@@ -998,7 +1024,8 @@ inline api::training_history api::full_trainer::train_loop(
                 }
             }
         } else {
-            history.add_epoch(train_loss, last_val_loss, -1.0f, -1.0f, current_lr, epoch_time);
+            history.add_epoch(train_loss, last_val_loss, -1.0f, -1.0f, current_lr, epoch_time,
+                             res.box_loss, res.cls_loss, res.dfl_loss);
 
             // 仅训练损失改善时保存（无验证时）
             if (train_loss < best_loss) {
@@ -1010,6 +1037,9 @@ inline api::training_history api::full_trainer::train_loop(
         // 写入CSV日志
         if (csv_opened) {
             csv_file << (epoch + 1) << ","
+                     << res.box_loss << ","
+                     << res.cls_loss << ","
+                     << res.dfl_loss << ","
                      << train_loss << ","
                      << last_val_loss << ","
                      << current_lr << ","
@@ -1119,18 +1149,22 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
         unsigned char* px = stbi_load(ip.string().c_str(), &w, &h, &ch, 3);
         if (!px) continue;
 
-        // ========== 步骤1：准备输入张量（resize到640x640）==========
+        // ========== 步骤1：准备输入张量（letterbox 到 640x640）==========
         const int target_h = 640, target_w = 640, target_c = 3;
-        std::vector<float> input_tensor(target_c * target_h * target_w, 0.0f);
+        float lb_scale = static_cast<float>(target_w) / std::max(w, h);
+        int new_w = static_cast<int>(w * lb_scale);
+        int new_h = static_cast<int>(h * lb_scale);
+        int pad_x = (target_w - new_w) / 2;
+        int pad_y = (target_h - new_h) / 2;
 
-        // 最近邻插值resize，CHW格式
+        std::vector<float> input_tensor(target_c * target_h * target_w, 0.0f);  // 全零 = black padding
         for (int c = 0; c < target_c; ++c) {
-            for (int th = 0; th < target_h; ++th) {
-                int sh = th * h / target_h;
-                for (int tw = 0; tw < target_w; ++tw) {
-                    int sw = tw * w / target_w;
+            for (int nh = 0; nh < new_h; ++nh) {
+                int sh = nh * h / new_h;
+                for (int nw = 0; nw < new_w; ++nw) {
+                    int sw = nw * w / new_w;
                     int src_idx = (sh * w + sw) * 3 + c;
-                    int dst_idx = c * target_h * target_w + th * target_w + tw;
+                    int dst_idx = c * target_h * target_w + (nh + pad_y) * target_w + (nw + pad_x);
                     if (src_idx < w * h * 3) {
                         input_tensor[dst_idx] = px[src_idx] / 255.0f;
                     }
@@ -1149,20 +1183,22 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
             if (yolo_net) {
                 // 构建 targets：[class_id, cx, cy, w, h] 归一化到 640x640
                 std::vector<float> targets;
-                float sx = 640.0f / static_cast<float>(w);
-                float sy = 640.0f / static_cast<float>(h);
                 for (const auto& bx : ii.boxes) {
                     if (bx.size() < 5) continue;
                     float cls_id = bx[0];
-                    float x1 = bx[1] * sx;
-                    float y1 = bx[2] * sy;
-                    float bw = bx[3] * sx;
-                    float bh = bx[4] * sy;
-                    float cx = x1 + bw / 2.0f;
-                    float cy = y1 + bh / 2.0f;
+                    // COCO bbox: [class_id, x, y, w, h]（左上角 + 宽高，像素坐标）
+                    float orig_cx = bx[1] + bx[3] / 2.0f;
+                    float orig_cy = bx[2] + bx[4] / 2.0f;
+                    float bbox_w = bx[3];
+                    float bbox_h = bx[4];
+                    // letterbox 变换（像素空间，与 pred_boxes 坐标空间一致）
+                    float new_cx = orig_cx * lb_scale + pad_x;
+                    float new_cy = orig_cy * lb_scale + pad_y;
+                    float new_bw = bbox_w * lb_scale;
+                    float new_bh = bbox_h * lb_scale;
                     targets.push_back(cls_id);
-                    targets.push_back(cx); targets.push_back(cy);
-                    targets.push_back(bw); targets.push_back(bh);
+                    targets.push_back(new_cx); targets.push_back(new_cy);
+                    targets.push_back(new_bw); targets.push_back(new_bh);
                 }
                 // 获取检测头参数
                 std::vector<std::tuple<int, int, int>> detect_shapes;
@@ -1228,31 +1264,65 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
         }
 
         // ========== 步骤5：绘制预测框（红色，模型实际检测结果）==========
-        // 使用 yolov8::parse_detections 解析模型输出为结构化检测结果
-        // 坐标已在像素空间，直接使用（不再乘以 w/h）
+        // pred.output 格式: [x1, y1, x2, y2, confidence, class_probs...] × N（NMS 后 xyxy）
+        // 直接解析 xyxy 格式，不经过 parse_detections（它是 xywh 格式）
+        print(MES::_inf, "[VAL-CHECK] pred.success={} output.size={} num_classes={}",
+              pred.success, pred.output.size(), cfg.num_classes);
         if (pred.success && !pred.output.empty() && cfg.num_classes > 0) {
-            auto dets = compatible::yolov8::parse_detections(pred.output, cfg.num_classes);
+            // 手动解析 xyxy 格式: [x1,y1,x2,y2,conf,cls0,cls1,...] × N
+            struct parsed_det { float x1,y1,x2,y2,conf; int cls_id; float max_cls_prob; };
+            std::vector<parsed_det> dets;
+            {
+                size_t stride = 5 + static_cast<size_t>(cfg.num_classes);
+                for (size_t i = 0; i + 4 < pred.output.size(); i += stride) {
+                    parsed_det d;
+                    d.x1 = pred.output[i];
+                    d.y1 = pred.output[i+1];
+                    d.x2 = pred.output[i+2];
+                    d.y2 = pred.output[i+3];
+                    d.conf = pred.output[i+4];
+                    d.max_cls_prob = 0.0f; d.cls_id = 0;
+                    for (int c = 0; c < cfg.num_classes && i+5+c < pred.output.size(); ++c) {
+                        float p = pred.output[i+5+c];
+                        if (p > d.max_cls_prob) { d.max_cls_prob = p; d.cls_id = c; }
+                    }
+                    dets.push_back(d);
+                }
+            }
+            if (AI::network::compatible::yolov8::debug::show_all_debug()) {
+                print(MES::_inf, "[VAL-DIAG] pred.output size={} num_classes={} parsed {} dets",
+                      pred.output.size(), cfg.num_classes, dets.size());
+                for (size_t i = 0; i < std::min<size_t>(5, dets.size()); ++i) {
+                    print(MES::_inf, "  det[{}]: xyxy=({:.1f},{:.1f},{:.1f},{:.1f}) conf={:.4f} cls={}",
+                          i, dets[i].x1, dets[i].y1, dets[i].x2, dets[i].y2, dets[i].conf, dets[i].cls_id);
+                }
+            }
 
             for (const auto& det : dets) {
-                if (det.confidence < 0.25f) continue;
+                if (det.conf < 0.25f) continue;
 
-                int px1 = static_cast<int>(det.x - det.w / 2);
-                int py1 = static_cast<int>(det.y - det.h / 2);
-                int px2 = static_cast<int>(det.x + det.w / 2);
-                int py2 = static_cast<int>(det.y + det.h / 2);
+                // letterbox 反算：模型空间 → 原图空间
+                int px1 = static_cast<int>((det.x1 - pad_x) / lb_scale);
+                int py1 = static_cast<int>((det.y1 - pad_y) / lb_scale);
+                int px2 = static_cast<int>((det.x2 - pad_x) / lb_scale);
+                int py2 = static_cast<int>((det.y2 - pad_y) / lb_scale);
+                px1 = std::max(0, std::min(px1, w - 1));
+                py1 = std::max(0, std::min(py1, h - 1));
+                px2 = std::max(0, std::min(px2, w - 1));
+                py2 = std::max(0, std::min(py2, h - 1));
 
-                size_t cidx = static_cast<size_t>(det.class_id) % pred_colors.size();
+                size_t cidx = static_cast<size_t>(det.cls_id) % pred_colors.size();
                 auto pred_color = pred_colors[cidx];
                 draw_rect(px, w, h, px1, py1, px2, py2, pred_color, 2);
 
                 // 预测标签：class_name + 置信度
                 std::string pred_label;
-                auto it = class_names.find(det.class_id);
+                auto it = class_names.find(det.cls_id);
                 if (it != class_names.end())
                     pred_label = it->second;
                 else
-                    pred_label = "cls" + std::to_string(det.class_id);
-                pred_label += " " + std::to_string(det.confidence).substr(0, 4);
+                    pred_label = "cls" + std::to_string(det.cls_id);
+                pred_label += " " + std::to_string(det.conf).substr(0, 4);
 
                 int ptext_w = static_cast<int>(pred_label.size()) * 6;
                 int plabel_y = py1 - 11;

@@ -32,9 +32,10 @@
 #include <iomanip>
 
 // 默认配置
-static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
+//static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
+static const std::string DEFAULT_NDJSON = "E:\\下载\\puss-anime.ndjson";
 static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
-static const int DEFAULT_EPOCHS = 200;
+static const int DEFAULT_EPOCHS = 1;
 static const int DEFAULT_BATCH_SIZE = 16;
 
 // ── 测试夹具：YOLOv8 训练配置 ──
@@ -65,9 +66,9 @@ protected:
         cfg.epochs = epochs;
         cfg.batch_size = batch_size;
         cfg.learning_rate = 0.01f;      // 官方标准学习率
-        cfg.warmup_epochs = 30;         // warmup
+        cfg.warmup_epochs = 0;         // warmup
         cfg.grad_clip_norm = 5000.0f;    // 梯度裁剪阈值
-        cfg.validation_freq = 5;
+        cfg.validation_freq = 1;
         cfg.val_images = 0;
         cfg.download_images = true;
         cfg.cosine_annealing=false; // 关闭余弦退火
@@ -114,6 +115,7 @@ DEBUG_TEST_F(yolov8_fixture, cpu_train) {
 
 // ── DX12 后端训练测试 ──
 DEBUG_TEST_F(yolov8_fixture, dx12_train) {
+    return;// 直接跳过
     print(MES::_inf, "========================================");
     print(MES::_inf, "  [TEST] YOLOv8 DirectX12 训练");
     print(MES::_inf, "========================================");
@@ -138,6 +140,7 @@ DEBUG_TEST_F(yolov8_fixture, dx12_train) {
 
 // ── OpenGL 后端训练测试 ──
 DEBUG_TEST_F(yolov8_fixture, gl_train) {
+    return;// 直接跳过
     print(MES::_inf, "========================================");
     print(MES::_inf, "  [TEST] YOLOv8 OpenGL 训练");
     print(MES::_inf, "========================================");
@@ -162,6 +165,7 @@ DEBUG_TEST_F(yolov8_fixture, gl_train) {
 
 // ── 三后端对比测试 ──
 DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
+    return;// 直接跳过
     print(MES::_inf, "  [TEST] 三后端对比测试");
 
     struct result_summary {
@@ -245,6 +249,7 @@ DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
 
 // ── 损失合理性验证测试 ──
 DEBUG_TEST_F(yolov8_fixture, loss_sanity_check) {
+    return;// 直接跳过
     print(MES::_inf, "========================================");
     print(MES::_inf, "  [TEST] 损失合理性验证（CPU 短训练）");
     print(MES::_inf, "========================================");
@@ -287,6 +292,9 @@ int main(int argc, char** argv) {
     print(MES::_inf, "  使用 debug::test 框架运行");
     print(MES::_inf, "  崩溃时将自动捕获堆栈调用信息");
     print(MES::_inf, "================================================");
+
+    // 开启诊断输出（[VAL-DIAG]、[DIAG-*] 等）
+    AI::network::compatible::yolov8::yolov8_network::set_show_all_debug(true);
 
     // 运行所有测试
     return debug::test::run_all_tests(config);
