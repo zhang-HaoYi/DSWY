@@ -1993,15 +1993,8 @@ public:
                 }
 
             } else {
-                // 负样本：target=0，BCE 梯度 = sigmoid(pred)，推低 cls logit
-                // 对齐 Ultralytics：BCE.sum() / target_scores_sum（所有 anchor 累积 loss）
-                int cls_base = reg_max * 4;
-                for (int c = 0; c < num_classes; ++c) {
-                    int fm_idx = (cls_base + c) * H * W + ap.h * W + ap.w;
-                    float cls_grad = 0.0f;
-                    total_cls_loss += focal_loss(sd[fm_idx], 0.0f, &cls_grad, 0.0f);
-                    grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight;
-                }
+                // 负样本：target=0，不累积 loss 和梯度
+                // Ultralytics：target_scores=0 掉负样本的 loss 和梯度
             }
         } // end for each anchor
 
