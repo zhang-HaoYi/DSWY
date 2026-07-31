@@ -1635,15 +1635,27 @@ inline void yolov8_network::backward_dag(
     // 从 saved_layer_outputs_ 重建 workspace（forward 的 workspace 可能已被清空）
     if (!saved_layer_outputs_.empty()) {
         for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
-            auto& layer = layers_[static_cast<size_t>(li)];
             size_t li_s = static_cast<size_t>(li);
             if (li_s + 1 < saved_layer_outputs_.size()) {
                 workspace_[li].output = saved_layer_outputs_[li_s + 1];
             }
+            // input = 前一层的 output（li_s 索引对应前一层的输出）
             if (li_s < saved_layer_outputs_.size()) {
                 workspace_[li].input = saved_layer_outputs_[li_s];
             }
         }
+        print(MES::_log, "[backward_dag] workspace 重建完成, size={} saved_layer_outputs.size={}",
+              workspace_.size(), saved_layer_outputs_.size());
+        // 诊断 SPPF[9]
+        auto ws9 = workspace_.find(9);
+        if (ws9 != workspace_.end()) {
+            print(MES::_log, "[backward_dag] workspace[9] input.size={} output.size={}",
+                  ws9->second.input.size(), ws9->second.output.size());
+        } else {
+            print(MES::_err, "[backward_dag] workspace[9] 不存在!");
+        }
+    } else {
+        print(MES::_err, "[backward_dag] saved_layer_outputs_ 为空!");
     }
 
     print(MES::_log, "[backward_dag] 开始 batch_size={}", batch_size);

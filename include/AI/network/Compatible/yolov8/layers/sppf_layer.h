@@ -430,8 +430,10 @@ public:
     void backward(const std::vector<float>& grad_output,
                   std::vector<float>& grad_input, int batch_size,
                   const std::vector<float>& forward_input) {
-        // 用 forward_input 重跑 forward_cpu 重建内部状态
         if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
+        // 设置公共 input 成员（原始 backward 的日志和 forward_cpu 重跑需要）
+        this->input = forward_input;
+        // 用 forward_input 重跑 forward_cpu 重建内部状态
         {
             std::vector<float> full_output;
             forward_cpu(forward_input, full_output, batch_size);
