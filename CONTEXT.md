@@ -86,6 +86,13 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
   - 从"死代码"变为核心切片决策函数，根据 pending_intra 堆积自动削减切片数
   - 所有 7 项测试通过，test_yolov8 编译零错误
 
+- **DAG workspace 重构 + backward 全链路修复**：已完成
+  - prepare_fn 状态从层对象分离到 workspace，避免 DAG 并发践踏
+  - DETECT backward 调用 detect->backward() 计算 C2f 维度输入梯度
+  - feature maps 从 workspace 重建（DAG forward 不调用 save_feature_maps）
+  - workspace 生命周期：saved_layer_outputs_ → backward_dag 重建 → 完成后清理
+  - MemoryToken 移动语义修复 + 编译错误修复
+
 ## 待完成
 
 ### 高优先
