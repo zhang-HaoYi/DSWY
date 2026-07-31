@@ -117,6 +117,13 @@ public:
 
     void backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size,
                   int num_threads = 1);
+
+    // workspace 版 backward：从外部传入 forward 输入/输出（避免读取被并发覆盖的成员变量）
+    void backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size,
+                  const std::vector<float>& forward_input,
+                  const std::vector<float>& forward_output,
+                  int num_threads = 1);
+
     void update_weights(float learning_rate);
 
     // 并行权重更新切片

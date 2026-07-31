@@ -30,6 +30,7 @@
 #include <vector>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -253,6 +254,19 @@ private:
     // backward_dag 待处理计数：backward_pending_[i] = 第 i 层还有多少消费者未发送梯度
     // 当 backward_pending_[i] == 0 时，第 i 层可以执行反向传播
     std::vector<int> backward_pending_;
+
+    // ----- Workspace：prepare_fn 的状态存储，从层对象分离 -----
+    // prepare_fn 只写 workspace + layer_outputs，不写层对象成员变量
+    // backward 从 workspace 读取 forward 状态，避免并发践踏
+    struct layer_workspace {
+        std::vector<float> input;         // forward 输入（CONV/C2F/SPPF/UPSAMPLE）
+        std::vector<float> full_input;    // forward 完整输入（CONV，backward 需要）
+        std::vector<float> output;        // forward 输出（CONV/C2F/SPPF/UPSAMPLE）
+        std::vector<float> full_output;   // forward 完整输出（CONV，backward 需要）
+        std::vector<float> col_buffer;    // im2col 缓冲区（CONV）
+    };
+    std::unordered_map<int, layer_workspace> workspace_;
+    std::unique_ptr<runtime::memory::MemoryToken> forward_token_;  // 级联令牌：forward 总预算
 
     // forward_batch 保存的完整 batch 输出（未按样本拆分），供 backward_dag 使用
     std::vector<float> last_batch_output_;
@@ -777,24 +791,23 @@ inline void yolov8_network::register_dag_forward_conv(int li,
     auto subtask_done = std::make_shared<std::atomic<int>>(0);
 
     dag_scheduler_.set_node_fn(li,
-        // prepare_fn (在 inter-op 任务中同步执行)
+        // prepare_fn: 写 workspace，不写层对象成员（避免并发践踏）
         [this, conv, li, &layer_outputs, batch_size, num_subtasks](int) {
+            auto& ws = this->workspace_[li];
             auto& layer_def = this->layers_[static_cast<size_t>(li)];
             std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
-            // 保存输入到成员变量，供反向传播使用
-            conv->input = input;
-            conv->full_input = input;   // 深拷贝：forward_slice 会覆盖 conv->input
-            // 确保 conv->output 大小正确
-            conv->output.resize(layer_outputs[static_cast<size_t>(li) + 1].size(), 0.0f);
-            conv->full_output = conv->output;  // 深拷贝：forward_slice 会覆盖 conv->output
-            conv->forward_prepare_batch(input, batch_size,
-                                        conv->output,
-                                        conv->col_buffer);
+            // 保存输入到 workspace（供 backward 使用）
+            ws.input = input;
+            ws.full_input = input;
+            // 准备输出缓冲区
+            ws.output.resize(layer_outputs[static_cast<size_t>(li) + 1].size(), 0.0f);
+            ws.full_output = ws.output;
+            conv->forward_prepare_batch(input, batch_size, ws.output, ws.col_buffer);
             // 无子任务时直接同步到 layer_outputs
             if (num_subtasks == 0) {
-                layer_outputs[static_cast<size_t>(li) + 1] = conv->output;
+                layer_outputs[static_cast<size_t>(li) + 1] = ws.output;
             }
-            // 权重预取：预取消费者层的权重到 L2 缓存
+            // 权重预取
             for (int next : this->dependents_of_[li]) {
                 auto& nl = this->layers_[static_cast<size_t>(next)];
                 switch (nl.type) {
@@ -819,26 +832,24 @@ inline void yolov8_network::register_dag_forward_conv(int li,
                 }
             }
         },
-        // subtask_fn: forward_slice 直接写入 conv->output（通道级切片）
+        // subtask_fn: 从 workspace 读取，输出写 workspace + layer_outputs
         [this, conv, li, &layer_outputs, batch_size, subtask_done, num_subtasks](int slice_id, int total) {
-            conv->forward_slice(slice_id, total, conv->input, batch_size,
-                                conv->output,
-                                conv->col_buffer);
-            // 最后一个完成的子任务将 conv->output 同步回 layer_outputs 并保存成员变量
+            auto& ws = this->workspace_[li];
+            conv->forward_slice(slice_id, total, ws.input, batch_size, ws.output, ws.col_buffer);
+            // 最后一个完成的子任务：BN + activation + 同步
             if (subtask_done->fetch_add(1) + 1 == num_subtasks) {
-                // BN + activation：在所有切片完成后执行（forward_slice 有 BN 时跳过 activation）
                 if (conv->use_bn && conv->bn) {
                     bool is_1x1 = (conv->kernel_size == 1 && conv->stride == 1 && conv->padding == 0);
                     int spatial = is_1x1 ? (conv->input_height * conv->input_width)
                                          : (conv->output_height * conv->output_width);
-                    conv->bn->forward(conv->output, batch_size, spatial);
-                    conv->output = conv->bn->output;
+                    conv->bn->forward(ws.output, batch_size, spatial);
+                    ws.output = conv->bn->output;
                 }
-                for (size_t i = 0; i < conv->output.size(); ++i) {
-                    conv->output[i] = AI::network::core::activate(conv->output[i], conv->act_type);
+                for (size_t i = 0; i < ws.output.size(); ++i) {
+                    ws.output[i] = AI::network::core::activate(ws.output[i], conv->act_type);
                 }
-                layer_outputs[static_cast<size_t>(li) + 1] = conv->output;
-                conv->full_output = conv->output;  // 同步完整 batch 输出供 backward 使用
+                layer_outputs[static_cast<size_t>(li) + 1] = ws.output;
+                ws.full_output = ws.output;  // 保存完整 batch 输出供 backward 使用
             }
         },
         num_subtasks
@@ -862,20 +873,20 @@ inline void yolov8_network::register_dag_forward_c2f(int li,
     auto subtask_done = std::make_shared<std::atomic<int>>(0);
 
     dag_scheduler_.set_node_fn(li,
-        // prepare_fn: 收集输入、准备输出缓冲区
+        // prepare_fn: 写 workspace，不写层对象成员
         [this, c2f, li, &layer_outputs, batch_size, num_subtasks](int) {
+            auto& ws = this->workspace_[li];
             auto& layer_def = this->layers_[static_cast<size_t>(li)];
             std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
-            // 保存输入到成员变量，供反向传播使用
-            c2f->input = input;
+            ws.input = input;
             // 无子任务时直接执行完整 forward
             if (num_subtasks == 0) {
                 c2f->forward(input, layer_outputs[static_cast<size_t>(li) + 1], batch_size, 1);
-                c2f->output = layer_outputs[static_cast<size_t>(li) + 1];
-                c2f->c2f_output_ = c2f->output;  // 供 save_internal_state_for_backward 使用
+                ws.output = layer_outputs[static_cast<size_t>(li) + 1];
+                c2f->c2f_output_ = ws.output;
                 c2f->save_internal_state_for_backward();
             }
-            // 权重预取：预取消费者层的权重到 L2 缓存
+            // 权重预取
             for (int next : this->dependents_of_[li]) {
                 auto& nl = this->layers_[static_cast<size_t>(next)];
                 switch (nl.type) {
@@ -900,18 +911,17 @@ inline void yolov8_network::register_dag_forward_c2f(int li,
                 }
             }
         },
-        // subtask_fn: forward_batch_slice 按 batch 分片并行
+        // subtask_fn: 从 workspace 读取输入
         [this, c2f, li, &layer_outputs, batch_size, subtask_done, num_subtasks](int slice_id, int total) {
+            auto& ws = this->workspace_[li];
             int b0 = slice_id * batch_size / total;
             int b1 = (slice_id + 1) * batch_size / total;
-            // 传递线程池核心线程数，使 C2F 内部 cv1_/cv2_/blocks_ 使用通道级并行
             int conv_threads = static_cast<int>(thread::get_pool().core_threads());
-            c2f->forward_batch_slice(c2f->input, layer_outputs[static_cast<size_t>(li) + 1],
+            c2f->forward_batch_slice(ws.input, layer_outputs[static_cast<size_t>(li) + 1],
                                      batch_size, b0, b1, conv_threads);
-            // 最后一个完成的子任务将输出保存到成员变量
             if (subtask_done->fetch_add(1) + 1 == num_subtasks) {
-                c2f->output = layer_outputs[static_cast<size_t>(li) + 1];
-                c2f->c2f_output_ = c2f->output;  // 保存完整 batch 输出
+                ws.output = layer_outputs[static_cast<size_t>(li) + 1];
+                c2f->c2f_output_ = ws.output;
                 c2f->save_internal_state_for_backward();
             }
         },
@@ -936,18 +946,17 @@ inline void yolov8_network::register_dag_forward_sppf(int li,
     auto subtask_done = std::make_shared<std::atomic<int>>(0);
 
     dag_scheduler_.set_node_fn(li,
-        // prepare_fn: 收集输入、准备输出缓冲区
+        // prepare_fn: 写 workspace，不写层对象成员
         [this, sppf, li, &layer_outputs, batch_size, num_subtasks](int) {
+            auto& ws = this->workspace_[li];
             auto& layer_def = this->layers_[static_cast<size_t>(li)];
             std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
-            // 保存输入到成员变量，供反向传播使用
-            sppf->input = input;
-            // 无子任务时直接执行完整 forward
+            ws.input = input;
             if (num_subtasks == 0) {
                 sppf->forward(input, layer_outputs[static_cast<size_t>(li) + 1], batch_size, 1);
-                sppf->output = layer_outputs[static_cast<size_t>(li) + 1];
+                ws.output = layer_outputs[static_cast<size_t>(li) + 1];
             }
-            // 权重预取：预取消费者层的权重到 L2 缓存
+            // 权重预取
             for (int next : this->dependents_of_[li]) {
                 auto& nl = this->layers_[static_cast<size_t>(next)];
                 switch (nl.type) {
@@ -972,16 +981,16 @@ inline void yolov8_network::register_dag_forward_sppf(int li,
                 }
             }
         },
-        // subtask_fn: forward_batch_slice 按 batch 分片并行
+        // subtask_fn: 从 workspace 读取输入
         [this, sppf, li, &layer_outputs, batch_size, subtask_done, num_subtasks](int slice_id, int total) {
+            auto& ws = this->workspace_[li];
             int b0 = slice_id * batch_size / total;
             int b1 = (slice_id + 1) * batch_size / total;
             int conv_threads = static_cast<int>(thread::get_pool().core_threads());
-            sppf->forward_batch_slice(sppf->input, layer_outputs[static_cast<size_t>(li) + 1],
+            sppf->forward_batch_slice(ws.input, layer_outputs[static_cast<size_t>(li) + 1],
                                       batch_size, b0, b1, conv_threads);
-            // 最后一个完成的子任务将输出保存到成员变量
             if (subtask_done->fetch_add(1) + 1 == num_subtasks) {
-                sppf->output = layer_outputs[static_cast<size_t>(li) + 1];
+                ws.output = layer_outputs[static_cast<size_t>(li) + 1];
             }
         },
         num_subtasks
@@ -1007,18 +1016,17 @@ inline void yolov8_network::register_dag_forward_upsample(int li,
     auto subtask_done = std::make_shared<std::atomic<int>>(0);
 
     dag_scheduler_.set_node_fn(li,
-        // prepare_fn: 收集输入、准备输出缓冲区
+        // prepare_fn: 写 workspace
         [this, upsample, li, &layer_outputs, batch_size, num_subtasks](int) {
+            auto& ws = this->workspace_[li];
             auto& layer_def = this->layers_[static_cast<size_t>(li)];
             std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
-            // 保存输入到成员变量，供反向传播使用
-            upsample->input = input;
-            // 无子任务时直接执行完整 forward
+            ws.input = input;
             if (num_subtasks == 0) {
                 upsample->forward(input, layer_outputs[static_cast<size_t>(li) + 1], batch_size);
-                upsample->output = layer_outputs[static_cast<size_t>(li) + 1];
+                ws.output = layer_outputs[static_cast<size_t>(li) + 1];
             }
-            // 权重预取：预取消费者层的权重到 L2 缓存
+            // 权重预取
             for (int next : this->dependents_of_[li]) {
                 auto& nl = this->layers_[static_cast<size_t>(next)];
                 switch (nl.type) {
@@ -1043,15 +1051,15 @@ inline void yolov8_network::register_dag_forward_upsample(int li,
                 }
             }
         },
-        // subtask_fn: forward_batch_slice 按 batch 分片并行
+        // subtask_fn: 从 workspace 读取输入
         [this, upsample, li, &layer_outputs, batch_size, subtask_done, num_subtasks](int slice_id, int total) {
+            auto& ws = this->workspace_[li];
             int b0 = slice_id * batch_size / total;
             int b1 = (slice_id + 1) * batch_size / total;
-            upsample->forward_batch_slice(upsample->input, layer_outputs[static_cast<size_t>(li) + 1],
+            upsample->forward_batch_slice(ws.input, layer_outputs[static_cast<size_t>(li) + 1],
                                           batch_size, b0, b1);
-            // 最后一个完成的子任务将输出保存到成员变量
             if (subtask_done->fetch_add(1) + 1 == num_subtasks) {
-                upsample->output = layer_outputs[static_cast<size_t>(li) + 1];
+                ws.output = layer_outputs[static_cast<size_t>(li) + 1];
             }
         },
         num_subtasks
@@ -1482,6 +1490,16 @@ yolov8_network::forward_batch(
     //    layer_outputs[0] 已在 L1030 中移入 batch_input，resize 保留其内容
     layer_outputs.resize(layers_.size() + 1);
 
+    // 1.5 初始化 workspace + cascading memory token
+    workspace_.clear();
+    // 估算总内存预算：每层 input+output+col_buffer，按 batch_size 缩放
+    size_t total_budget = 0;
+    for (auto& layer : layers_) {
+        size_t layer_bytes = static_cast<size_t>(batch_size) * layer.channels * layer.height * layer.width * sizeof(float) * 3;
+        total_budget += layer_bytes;
+    }
+    forward_token_ = std::make_unique<runtime::memory::MemoryToken>("forward_workspace", total_budget);
+
     // 2. 构建 DAG 依赖关系
     std::vector<std::vector<int>> deps;
     print(MES::_log, "[forward_batch] 开始构建DAG依赖");
@@ -1679,34 +1697,36 @@ inline void yolov8_network::backward_dag(
                 // 需要把每个 scale 的梯度路由到对应的 C2f 层
                 dag_scheduler_.set_node_fn(li,
                     [this, detect, li, current_grad, batch_size](int) {
-                        // DETECT 的 from 指向 C2f 层 [15,18,21]
-                        // 每个 C2f 输出一个 scale 的特征图
-                        // 需要按 scale 大小拆分梯度，路由到对应 C2f 层
+                        // DETECT backward: 梯度按 DETECT 输出通道拆分（非 C2f 通道数）
+                        // DETECT 输出: (reg_max*4 + num_classes) * H * W per scale
                         auto& lyr = this->layers_[static_cast<size_t>(li)];
+                        int det_out_ch = detect->get_config().reg_max * 4 + detect->get_config().num_classes;
                         size_t offset = 0;
-                        if (debug::show_all_debug()) print(MES::_inf, "[DIAG-DETECT-BWD] li={} current_grad.size={} batch={} from.size={}",
-                               li, current_grad.size(), batch_size, lyr.from.size());
+                        if (debug::show_all_debug()) print(MES::_inf, "[DIAG-DETECT-BWD] li={} current_grad.size={} batch={} from.size={} det_out_ch={}",
+                               li, current_grad.size(), batch_size, lyr.from.size(), det_out_ch);
                         for (int from_idx : lyr.from) {
                             int resolved = this->resolve_from_index(from_idx, li);
                             if (resolved > 0) {
                                 int c2f_li = resolved - 1;
-                                // 计算该 scale 的大小
+                                // 使用 DETECT 输出通道数 + C2f 空间尺寸
                                 auto [c, h, w] = this->get_layer_shape(from_idx, li);
-                                size_t scale_size = static_cast<size_t>(batch_size) * c * h * w;
-                                // 从 current_grad 中提取该 scale 的梯度
+                                size_t scale_size = static_cast<size_t>(batch_size) * det_out_ch * h * w;
+                                if (offset + scale_size > current_grad.size()) {
+                                    print(MES::_err, "[DIAG-DETECT-BWD] FATAL: offset+scale_size={} > current_grad.size()={}",
+                                          offset + scale_size, current_grad.size());
+                                    break;
+                                }
                                 std::vector<float> scale_grad(
                                     current_grad.begin() + offset,
                                     current_grad.begin() + offset + scale_size);
-                                // 写入对应 C2f 层的 grad_buffer
                                 this->grad_buffers_[static_cast<size_t>(c2f_li)] = std::move(scale_grad);
-                                // === DIAG ===
                                 {
                                     size_t nz = 0; float mx = 0.0f;
                                     for (float g : this->grad_buffers_[static_cast<size_t>(c2f_li)]) {
                                         if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g);
                                     }
-                                    if (debug::show_all_debug()) print(MES::_inf, "[DIAG-DETECT-BWD]   from={} c2f_li={} scale=[{},{},{}] scale_size={} offset={} nonzero={} max_abs={:.6f}",
-                                           from_idx, c2f_li, c, h, w, scale_size, offset, nz, mx);
+                                    if (debug::show_all_debug()) print(MES::_inf, "[DIAG-DETECT-BWD]   from={} c2f_li={} scale=[{},{},{}] det_ch={} scale_size={} offset={} nonzero={} max_abs={:.6f}",
+                                           from_idx, c2f_li, c, h, w, det_out_ch, scale_size, offset, nz, mx);
                                 }
                                 offset += scale_size;
                             }
@@ -1794,11 +1814,17 @@ inline void yolov8_network::backward_dag(
 
                         std::vector<float> din;
                         auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
-                        // backward 时的切片决策：使用 conv 的输入空间尺寸
                         int bwd_spatial = conv->input_height * conv->input_width;
                         int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
                         print(MES::_log, "[backward_dag] CONV[{}] 准备调用backward", li);
-                        conv->backward(dout, &din, batch_size, bwd_threads);
+                        // 从 workspace 读取 forward 状态（避免读取被并发覆盖的层成员）
+                        auto ws_it = this->workspace_.find(li);
+                        if (ws_it != this->workspace_.end()) {
+                            conv->backward(dout, &din, batch_size,
+                                           ws_it->second.full_input, ws_it->second.full_output, bwd_threads);
+                        } else {
+                            conv->backward(dout, &din, batch_size, bwd_threads);
+                        }
                         print(MES::_log, "[backward_dag] CONV[{}] backward完成, din.size()={}", li, din.size());
 
                         // 路由梯度到前置层（直接传 grad_input，不写 grad_buffers_[li]）
@@ -1867,7 +1893,13 @@ inline void yolov8_network::backward_dag(
                         print(MES::_log, "[backward] SPPF[{}] dout.size()={}", li, dout.size());
 
                         std::vector<float> grad_input;
-                        sppf->backward(dout, grad_input, batch_size);
+                        // 从 workspace 读取 forward 输入（避免读取被并发覆盖的 sppf->input）
+                        auto ws_it = this->workspace_.find(li);
+                        if (ws_it != this->workspace_.end()) {
+                            sppf->backward(dout, grad_input, batch_size, ws_it->second.input);
+                        } else {
+                            sppf->backward(dout, grad_input, batch_size);
+                        }
                         clip_gradient_inplace(grad_input);  // 输出梯度也裁剪
                         print(MES::_log, "[backward] SPPF[{}] backward完成, grad_input.size()={}", li, grad_input.size());
 

@@ -902,6 +902,24 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
     }
 }
 
+// workspace 版 backward：从外部传入 forward 输入/输出（避免读取被并发覆盖的成员变量）
+void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size,
+                            const std::vector<float>& forward_input,
+                            const std::vector<float>& forward_output,
+                            int num_threads) {
+    // 只替换 backward 实际读取的 full_input/full_output，不动 input/output/col_buffer
+    auto saved_full_input = std::move(full_input);
+    auto saved_full_output = std::move(full_output);
+
+    full_input = forward_input;
+    full_output = forward_output;
+
+    backward(dout, din, batch_size, num_threads);
+
+    full_input = std::move(saved_full_input);
+    full_output = std::move(saved_full_output);
+}
+
 void conv2d_layer::update_weights(float learning_rate) {
     assert(static_cast<int>(weights.size()) == static_cast<int>(dw.size()) &&
            "conv2d update_weights: weights.size() != dw.size()");

@@ -425,7 +425,21 @@ public:
         cv1_->backward(grad_cv1_out, &grad_input, batch_size);
         print(MES::_log, "[SPPF backward] cv1.backward 完成");
     }
-    
+
+    // workspace 版 backward：从外部传入 forward 输入（避免读取被并发覆盖的 this->input）
+    void backward(const std::vector<float>& grad_output,
+                  std::vector<float>& grad_input, int batch_size,
+                  const std::vector<float>& forward_input) {
+        // 用 forward_input 重跑 forward_cpu 重建内部状态
+        if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
+        {
+            std::vector<float> full_output;
+            forward_cpu(forward_input, full_output, batch_size);
+        }
+        // 调用原始 backward（此时内部状态已重建）
+        backward(grad_output, grad_input, batch_size);
+    }
+
     void update_weights(float learning_rate) {
         cv1_->update_weights(learning_rate);
         cv2_->update_weights(learning_rate);

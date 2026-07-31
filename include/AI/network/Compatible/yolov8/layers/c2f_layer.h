@@ -321,8 +321,8 @@ public:
                              std::vector<float>& batch_output,
                              int batch_size, int b0, int b1,
                              int num_threads = 1) {
-        print(MES::_log, "[C2F forward_batch_slice] in={} out={} b0={} b1={} batch_input.size()={} batch_output.size()={} H={} W={} num_threads={} n_blocks={}",
-              in_channels_, out_channels_, b0, b1, batch_input.size(), batch_output.size(), input_height_, input_width_, num_threads, n_blocks_);
+        print(MES::_log, "[C2F forward_batch_slice] in={} out={} b0={} b1={} batch_input.size()={} H={} W={} n_blocks={}",
+              in_channels_, out_channels_, b0, b1, batch_input.size(), input_height_, input_width_, n_blocks_);
         assert(b0 >= 0 && b1 <= batch_size && b0 < b1 &&
                "c2f forward_batch_slice: 无效的batch范围");
 
