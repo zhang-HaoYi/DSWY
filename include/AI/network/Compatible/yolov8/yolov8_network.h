@@ -356,43 +356,29 @@ yolov8_network::build_from_config(
     network.input_width_ = input_width;
     network.num_classes_ = cfg.nc;
 
-    print(MES::_inf, "[BUILD] build_from_config 开始: nc={} backbone={} head={}",
-          cfg.nc, cfg.backbone.size(), cfg.head.size());
-
     // 构建骨干网络
-    print(MES::_inf, "[BUILD] build_backbone 开始...");
     auto backbone_result = network.build_backbone();
     if (!backbone_result.ok()) {
-        print(MES::_err, "[BUILD] build_backbone 失败");
         return mylib::result<yolov8_network, AI::network::network_error>::failure(
             backbone_result.error());
     }
-    print(MES::_inf, "[BUILD] build_backbone 完成: {} 层", network.layers_.size());
 
     // 构建检测头
-    print(MES::_inf, "[BUILD] build_head 开始...");
     auto head_result = network.build_head();
     if (!head_result.ok()) {
-        print(MES::_err, "[BUILD] build_head 失败");
         return mylib::result<yolov8_network, AI::network::network_error>::failure(
             head_result.error());
     }
-    print(MES::_inf, "[BUILD] build_head 完成: {} 层", network.layers_.size());
 
     // 初始化所有层
-    print(MES::_inf, "[BUILD] init_layers 开始...");
     auto init_result = network.init_layers();
     if (!init_result.ok()) {
-        print(MES::_err, "[BUILD] init_layers 失败");
         return mylib::result<yolov8_network, AI::network::network_error>::failure(
             init_result.error());
     }
-    print(MES::_inf, "[BUILD] init_layers 完成");
 
     // 计算层输出形状
-    print(MES::_inf, "[BUILD] compute_layer_shapes 开始...");
     network.compute_layer_shapes();
-    print(MES::_inf, "[BUILD] compute_layer_shapes 完成");
     
     network.state_ = network_state::CREATED;
     
@@ -607,8 +593,6 @@ inline void yolov8_network::compute_layer_shapes() {
 
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
         auto& layer = layers_[li];
-        print(MES::_inf, "[BUILD-SHAPE] li={} type={} from_size={} ch={}",
-              li, static_cast<int>(layer.type), layer.from.size(), layer.channels);
 
         // 多输入层（Concat）：高度/宽度从第一个输入继承
         if (layer.from.size() > 1 && layer.type != layer_type::DETECT) {

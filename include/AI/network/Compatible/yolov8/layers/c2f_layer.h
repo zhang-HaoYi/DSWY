@@ -294,22 +294,16 @@ public:
         input_height_ = height;
         input_width_ = width;
 
-        print(MES::_inf, "[C2F-SHAPE] cv1 set_input_shape {}x{}", height, width);
         cv1_->set_input_shape(height, width);
 
-        print(MES::_inf, "[C2F-SHAPE] blocks set_input_shape n={}", blocks_.size());
-        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-            blocks_[bi].set_input_shape(height, width);
-            print(MES::_inf, "[C2F-SHAPE] block[{}] done", bi);
+        for (auto& block : blocks_) {
+            block.set_input_shape(height, width);
         }
 
-        print(MES::_inf, "[C2F-SHAPE] cv2 set_input_shape");
         cv2_->set_input_shape(height, width);
 
         // 初始化 BufferPool（在 set_input_shape 后，此时 spatial_size 已知）
-        print(MES::_inf, "[C2F-SHAPE] init_buffer_pools");
         init_buffer_pools();
-        print(MES::_inf, "[C2F-SHAPE] done");
     }
     
     void set_backend(AI::network::gpu::compute_backend backend) {
@@ -982,26 +976,18 @@ private:
 
         if (buf_capacity_ >= required_capacity) return;
 
-        print(MES::_inf, "[C2F-POOL] release_old_buffers");
         release_old_buffers();
         buf_capacity_ = required_capacity;
 
         // 更新 memory_token_ 预算（release_old_buffers 已释放旧池，可安全重赋值）
         size_t alloc_bytes = required_capacity * sizeof(float);
-        print(MES::_inf, "[C2F-POOL] MemoryToken alloc_bytes={} capacity={}", alloc_bytes, required_capacity);
         memory_token_ = runtime::memory::MemoryToken("c2f_layer", alloc_bytes * 2);
-        print(MES::_inf, "[C2F-POOL] MemoryToken created, budget={}", alloc_bytes * 2);
 
-        print(MES::_inf, "[C2F-POOL] creating buf_pool_split_a");
         buf_pool_split_a_ = std::make_unique<runtime::memory::BufferPool>(memory_token_, alloc_bytes, 1);
-        print(MES::_inf, "[C2F-POOL] creating buf_pool_split_b");
         buf_pool_split_b_ = std::make_unique<runtime::memory::BufferPool>(memory_token_, alloc_bytes, 1);
 
-        print(MES::_inf, "[C2F-POOL] get_buffer a");
         raw_split_a_ = buf_pool_split_a_->get_buffer();
-        print(MES::_inf, "[C2F-POOL] get_buffer b");
         raw_split_b_ = buf_pool_split_b_->get_buffer();
-        print(MES::_inf, "[C2F-POOL] done");
     }
 
     void release_old_buffers() {
