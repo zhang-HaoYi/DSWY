@@ -66,7 +66,7 @@ protected:
         cfg.epochs = epochs;
         cfg.batch_size = batch_size;
         cfg.learning_rate = 0.01f;      // 官方标准学习率
-        cfg.warmup_epochs = 3;         // warmup
+        cfg.warmup_epochs = 0;         // warmup
         cfg.grad_clip_norm = 5000.0f;    // 梯度裁剪阈值
         cfg.validation_freq = 1;
         cfg.val_images = 0;

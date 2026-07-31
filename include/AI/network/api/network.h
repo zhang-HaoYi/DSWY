@@ -912,6 +912,7 @@ inline api::training_history api::full_trainer::train_loop(
     if (auto* yolo = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>()) {
         yolo->set_lr_scheduler(train_mgr.get_core_scheduler());
         yolo->set_max_grad_norm(cfg.grad_clip_norm);
+        yolo->set_nms_thresholds(cfg.conf_threshold, cfg.iou_threshold, cfg.max_detections);
     }
 
     api::training_history history;

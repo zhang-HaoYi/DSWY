@@ -204,6 +204,20 @@ public:
     // 设置训练模式
     void set_training_mode(bool training) { training_ = training; }
 
+    // 设置 NMS 后处理参数（推理/验证时使用）
+    void set_nms_thresholds(float conf_threshold, float iou_threshold, int max_det = 300) {
+        for (auto& layer : layers_) {
+            if (layer.type == layer_type::DETECT) {
+                auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
+                auto cfg = detect->get_config();
+                cfg.conf_threshold = conf_threshold;
+                cfg.iou_threshold = iou_threshold;
+                cfg.max_detections = max_det;
+                detect->set_config(cfg);
+            }
+        }
+    }
+
     // 设置学习率调度器（weight_update_dag 自动使用）
     void set_lr_scheduler(std::shared_ptr<AI::network::core::lr_scheduler> sched) { lr_scheduler_ = sched; }
     // 设置当前 epoch（供调度器计算 LR）
