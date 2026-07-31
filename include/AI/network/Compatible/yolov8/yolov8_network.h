@@ -355,30 +355,44 @@ yolov8_network::build_from_config(
     network.input_height_ = input_height;
     network.input_width_ = input_width;
     network.num_classes_ = cfg.nc;
-    
+
+    print(MES::_inf, "[BUILD] build_from_config 开始: nc={} backbone={} head={}",
+          cfg.nc, cfg.backbone.size(), cfg.head.size());
+
     // 构建骨干网络
+    print(MES::_inf, "[BUILD] build_backbone 开始...");
     auto backbone_result = network.build_backbone();
     if (!backbone_result.ok()) {
+        print(MES::_err, "[BUILD] build_backbone 失败");
         return mylib::result<yolov8_network, AI::network::network_error>::failure(
             backbone_result.error());
     }
-    
+    print(MES::_inf, "[BUILD] build_backbone 完成: {} 层", network.layers_.size());
+
     // 构建检测头
+    print(MES::_inf, "[BUILD] build_head 开始...");
     auto head_result = network.build_head();
     if (!head_result.ok()) {
+        print(MES::_err, "[BUILD] build_head 失败");
         return mylib::result<yolov8_network, AI::network::network_error>::failure(
             head_result.error());
     }
-    
+    print(MES::_inf, "[BUILD] build_head 完成: {} 层", network.layers_.size());
+
     // 初始化所有层
+    print(MES::_inf, "[BUILD] init_layers 开始...");
     auto init_result = network.init_layers();
     if (!init_result.ok()) {
+        print(MES::_err, "[BUILD] init_layers 失败");
         return mylib::result<yolov8_network, AI::network::network_error>::failure(
             init_result.error());
     }
-    
+    print(MES::_inf, "[BUILD] init_layers 完成");
+
     // 计算层输出形状
+    print(MES::_inf, "[BUILD] compute_layer_shapes 开始...");
     network.compute_layer_shapes();
+    print(MES::_inf, "[BUILD] compute_layer_shapes 完成");
     
     network.state_ = network_state::CREATED;
     
@@ -593,6 +607,8 @@ inline void yolov8_network::compute_layer_shapes() {
 
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
         auto& layer = layers_[li];
+        print(MES::_inf, "[BUILD-SHAPE] li={} type={} from_size={} ch={}",
+              li, static_cast<int>(layer.type), layer.from.size(), layer.channels);
 
         // 多输入层（Concat）：高度/宽度从第一个输入继承
         if (layer.from.size() > 1 && layer.type != layer_type::DETECT) {
@@ -1203,10 +1219,10 @@ inline void yolov8_network::register_dag_forward_detect(int li,
                 detect->forward_inference(*shared_feature_maps, dets, batch_size);
                 std::vector<float> serialized;
                 for (const auto& det : dets) {
-                    serialized.push_back(det.x);
-                    serialized.push_back(det.y);
-                    serialized.push_back(det.w);
-                    serialized.push_back(det.h);
+                    serialized.push_back(det.x1);
+                    serialized.push_back(det.y1);
+                    serialized.push_back(det.x2);
+                    serialized.push_back(det.y2);
                     serialized.push_back(det.confidence);
                     for (float p : det.class_probs) serialized.push_back(p);
                 }
@@ -1403,10 +1419,10 @@ yolov8_network::forward_features(const std::vector<float>& input) {
                     std::vector<layers::detection> dets;
                     detect->forward_inference(feature_maps, dets, batch_size);
                     for (const auto& det : dets) {
-                        layer_output.push_back(det.x);
-                        layer_output.push_back(det.y);
-                        layer_output.push_back(det.w);
-                        layer_output.push_back(det.h);
+                        layer_output.push_back(det.x1);
+                        layer_output.push_back(det.y1);
+                        layer_output.push_back(det.x2);
+                        layer_output.push_back(det.y2);
                         layer_output.push_back(det.confidence);
                         for (float p : det.class_probs) {
                             layer_output.push_back(p);

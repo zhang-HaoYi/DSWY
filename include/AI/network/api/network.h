@@ -945,7 +945,6 @@ inline api::training_history api::full_trainer::train_loop(
     // 设置梯度裁剪阈值
     if (auto* yolo = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>()) {
         yolo->set_max_grad_norm(cfg.grad_clip_norm);
-        yolo->set_postprocess_config(cfg.conf_threshold, cfg.iou_threshold, cfg.max_detections);
     }
 
     float last_val_loss = 0.0f;

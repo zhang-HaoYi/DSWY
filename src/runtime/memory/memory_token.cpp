@@ -21,6 +21,7 @@ MemoryToken::MemoryToken(MemoryToken&& other) noexcept
       parent_(other.parent_),
       live_allocs_(std::move(other.live_allocs_)) {
     other.parent_ = nullptr;
+    other.mtx_ = std::make_unique<std::mutex>();  // 保证被移动对象析构安全
 }
 
 // 移动赋值运算符
@@ -33,6 +34,7 @@ MemoryToken& MemoryToken::operator=(MemoryToken&& other) noexcept {
         parent_ = other.parent_;
         live_allocs_ = std::move(other.live_allocs_);
         other.parent_ = nullptr;
+        other.mtx_ = std::make_unique<std::mutex>();  // 保证被移动对象析构安全
     }
     return *this;
 }
