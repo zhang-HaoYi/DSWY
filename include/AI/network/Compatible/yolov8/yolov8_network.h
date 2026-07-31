@@ -2176,8 +2176,9 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
     if (layers_.empty()) return;
 
     // 如果设置了 LR 调度器，用调度器计算当前学习率
+    // step = current_epoch_ + 1 使 warmup 从 lr/warmup_epochs 开始（而非 0）
     if (lr_scheduler_) {
-        learning_rate = lr_scheduler_->get_lr(current_epoch_, current_epoch_);
+        learning_rate = lr_scheduler_->get_lr(current_epoch_, current_epoch_ + 1);
         print(MES::_log, "[weight_update_dag] 调度器 LR={:.6f} (epoch={})", learning_rate, current_epoch_);
     }
 
