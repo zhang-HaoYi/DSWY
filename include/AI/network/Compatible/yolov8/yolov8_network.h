@@ -268,6 +268,9 @@ private:
     std::unordered_map<int, layer_workspace> workspace_;
     std::unique_ptr<runtime::memory::MemoryToken> forward_token_;  // 级联令牌：forward 总预算
 
+    // 保存 forward 的 layer_outputs，供 backward_dag 重建 workspace
+    std::vector<std::vector<float>> saved_layer_outputs_;
+
     // forward_batch 保存的完整 batch 输出（未按样本拆分），供 backward_dag 使用
     std::vector<float> last_batch_output_;
 
@@ -1561,6 +1564,9 @@ yolov8_network::forward_batch(
     dag_scheduler_.wait();
     print(MES::_log, "正向传播 DAG 完成");
 
+    // 保存 layer_outputs 供 backward_dag 重建 workspace
+    saved_layer_outputs_ = layer_outputs;
+
     // ===== 按 batch 维度拆分最终输出 =====
     // 保存完整的 batch 输出供 backward_dag 使用
     last_batch_output_ = layer_outputs.back();
@@ -1625,6 +1631,20 @@ inline void yolov8_network::backward_dag(
 
     print(MES::_log, "[backward_dag] 进入backward_dag函数, layers_.size()={}", layers_.size());
     if (layers_.empty()) return;
+
+    // 从 saved_layer_outputs_ 重建 workspace（forward 的 workspace 可能已被清空）
+    if (!saved_layer_outputs_.empty()) {
+        for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
+            auto& layer = layers_[static_cast<size_t>(li)];
+            size_t li_s = static_cast<size_t>(li);
+            if (li_s + 1 < saved_layer_outputs_.size()) {
+                workspace_[li].output = saved_layer_outputs_[li_s + 1];
+            }
+            if (li_s < saved_layer_outputs_.size()) {
+                workspace_[li].input = saved_layer_outputs_[li_s];
+            }
+        }
+    }
 
     print(MES::_log, "[backward_dag] 开始 batch_size={}", batch_size);
 
