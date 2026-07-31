@@ -1697,38 +1697,18 @@ inline void yolov8_network::backward_dag(
                 // 需要把每个 scale 的梯度路由到对应的 C2f 层
                 dag_scheduler_.set_node_fn(li,
                     [this, detect, li, current_grad, batch_size](int) {
-                        // DETECT backward: 梯度按 DETECT 输出通道拆分（非 C2f 通道数）
-                        // DETECT 输出: (reg_max*4 + num_classes) * H * W per scale
+                        // DETECT backward: 通过 detect_head::backward 计算输入梯度
+                        // grad_inputs[i] 的维度 = C2f 输出通道 * H * W（非 det_out_ch）
+                        std::vector<std::vector<float>> grad_inputs;
+                        detect->backward(current_grad, grad_inputs, batch_size);
+
                         auto& lyr = this->layers_[static_cast<size_t>(li)];
-                        int det_out_ch = detect->get_config().reg_max * 4 + detect->get_config().num_classes;
-                        size_t offset = 0;
-                        if (debug::show_all_debug()) print(MES::_inf, "[DIAG-DETECT-BWD] li={} current_grad.size={} batch={} from.size={} det_out_ch={}",
-                               li, current_grad.size(), batch_size, lyr.from.size(), det_out_ch);
-                        for (int from_idx : lyr.from) {
+                        for (size_t si = 0; si < lyr.from.size() && si < grad_inputs.size(); ++si) {
+                            int from_idx = lyr.from[si];
                             int resolved = this->resolve_from_index(from_idx, li);
                             if (resolved > 0) {
                                 int c2f_li = resolved - 1;
-                                // 使用 DETECT 输出通道数 + C2f 空间尺寸
-                                auto [c, h, w] = this->get_layer_shape(from_idx, li);
-                                size_t scale_size = static_cast<size_t>(batch_size) * det_out_ch * h * w;
-                                if (offset + scale_size > current_grad.size()) {
-                                    print(MES::_err, "[DIAG-DETECT-BWD] FATAL: offset+scale_size={} > current_grad.size()={}",
-                                          offset + scale_size, current_grad.size());
-                                    break;
-                                }
-                                std::vector<float> scale_grad(
-                                    current_grad.begin() + offset,
-                                    current_grad.begin() + offset + scale_size);
-                                this->grad_buffers_[static_cast<size_t>(c2f_li)] = std::move(scale_grad);
-                                {
-                                    size_t nz = 0; float mx = 0.0f;
-                                    for (float g : this->grad_buffers_[static_cast<size_t>(c2f_li)]) {
-                                        if (g != 0.0f) nz++; if (std::abs(g) > mx) mx = std::abs(g);
-                                    }
-                                    if (debug::show_all_debug()) print(MES::_inf, "[DIAG-DETECT-BWD]   from={} c2f_li={} scale=[{},{},{}] det_ch={} scale_size={} offset={} nonzero={} max_abs={:.6f}",
-                                           from_idx, c2f_li, c, h, w, det_out_ch, scale_size, offset, nz, mx);
-                                }
-                                offset += scale_size;
+                                this->grad_buffers_[static_cast<size_t>(c2f_li)] = std::move(grad_inputs[si]);
                             }
                         }
                     },

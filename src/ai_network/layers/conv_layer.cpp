@@ -719,6 +719,11 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
         }
 
         // 3. im2col转换输入
+        assert(col_buffer.size() >= static_cast<size_t>(col_rows) * col_cols &&
+               "conv backward: col_buffer 太小");
+        assert(static_cast<size_t>(b + 1) * in_channels * input_height * input_width <=
+               (full_input.empty() ? input.size() : full_input.size()) &&
+               "conv backward: input_ptr_full 越界");
         core::im2col(in_ptr, in_channels, input_height, input_width,
                      kernel_size, kernel_size, stride, stride, padding, padding,
                      col_buffer.data());
@@ -737,6 +742,10 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
         int max_bw_threads = static_cast<int>(std::thread::hardware_concurrency() / 2);
         int bw_threads = (out_channels >= num_threads * 4) ? std::min(num_threads, max_bw_threads) : 1;
 
+        assert(bw_dout_t_.size() >= static_cast<size_t>(col_cols) * out_channels &&
+               "conv backward: bw_dout_t_ 太小");
+        assert(bw_wt_.size() >= static_cast<size_t>(col_rows) * out_channels &&
+               "conv backward: bw_wt_ 太小");
         if (bw_threads <= 1) {
             // ===== 串行路径 =====
             // 4. 权重梯度: dw += grad × col_buffer^T
@@ -765,6 +774,10 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
             }
 
             // 5. 输入梯度: din = col2im(weights^T × grad)
+            assert(bw_grad_col_.size() >= static_cast<size_t>(col_rows) * col_cols &&
+                   "conv backward: bw_grad_col_ 太小");
+            assert(dw.size() >= static_cast<size_t>(out_channels) * col_rows &&
+                   "conv backward: dw 太小");
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int k = 0; k < col_rows; ++k) {
                     bw_wt_[k * out_channels + oc] = weights[oc * col_rows + k];
