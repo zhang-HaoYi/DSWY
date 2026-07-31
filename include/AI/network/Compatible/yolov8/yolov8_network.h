@@ -2645,8 +2645,8 @@ inline train_result yolov8_network::train(
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
         float avg_ms = (epoch_sec * 1000.0f) / static_cast<float>(batch_size);
 
-        // 打印实际使用的LR（如果设置了调度器，使用调度器计算的值）
-        float actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_) : learning_rate;
+        // 打印实际使用的LR（与weight_update_dag一致：step=epoch+1）
+        float actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_ + 1) : learning_rate;
         print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} cls={:.4f} dfl={:.4f}) | {:.1f}s | lr {:.6f}",
               epoch + 1, epochs, epoch_loss, result.box_loss, result.cls_loss, result.dfl_loss,
               epoch_sec, actual_lr);
@@ -2718,6 +2718,16 @@ inline train_result yolov8_network::train(
 
     for (int epoch = 0; epoch < epochs; ++epoch) {
         set_current_epoch(epoch);
+
+        // 首轮诊断：显示调度器配置和 warmup 行为
+        if (epoch == 0 && lr_scheduler_) {
+            float lr0 = lr_scheduler_->get_lr(0, 0);
+            float lr1 = lr_scheduler_->get_lr(0, 1);
+            float lr2 = lr_scheduler_->get_lr(0, 2);
+            print(MES::_inf, "[LR-SCHED] 调度器={} | epoch0: step0={:.6f} step1={:.6f} step2={:.6f} | 传入LR={:.6f}",
+                  lr_scheduler_->name(), lr0, lr1, lr2, learning_rate);
+        }
+
         float epoch_loss = 0.0f;
         float epoch_box_loss = 0.0f, epoch_cls_loss = 0.0f, epoch_dfl_loss = 0.0f;
         int actual_batch_count = 0;
@@ -2906,9 +2916,11 @@ inline train_result yolov8_network::train(
             total_bwd_time += bwd_time;
             double avg_batch = (total_fwd_time + total_bwd_time) / actual_batch_count;
             double eta = avg_batch * (total_batches - actual_batch_count);
+            // 使用调度器实时计算的LR（与weight_update_dag一致）
+            float batch_actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_ + 1) : learning_rate;
             if (total_batches > 1)
                 print(MES::_inf, "  Batch [{:>3}/{}]  Fwd {:.2f}s  Bwd {:.2f}s  Loss {:.4f}  lr {:.6f}  ETA {:.1f}s",
-                      actual_batch_count, total_batches, fwd_time, bwd_time, batch_loss, learning_rate, eta);
+                      actual_batch_count, total_batches, fwd_time, bwd_time, batch_loss, batch_actual_lr, eta);
 
             if (on_batch_end) {
                 on_batch_end(actual_batch_count, total_batches, batch_loss);
@@ -2931,8 +2943,8 @@ inline train_result yolov8_network::train(
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
         float avg_ms = (epoch_sec * 1000.0f) / static_cast<float>(num_samples);
 
-        // 打印实际使用的LR（如果设置了调度器，使用调度器计算的值）
-        float actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_) : learning_rate;
+        // 打印实际使用的LR（与weight_update_dag一致：step=epoch+1）
+        float actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_ + 1) : learning_rate;
         print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} cls={:.4f} dfl={:.4f}) | Fwd {:.2f}s Bwd {:.2f}s | {:.1f}s | lr {:.6f}",
               epoch + 1, epochs, epoch_loss, epoch_box_loss, epoch_cls_loss, epoch_dfl_loss,
               total_fwd_time, total_bwd_time, epoch_sec, actual_lr);
