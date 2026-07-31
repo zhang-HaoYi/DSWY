@@ -66,13 +66,14 @@ inline nms_result nms(
             if (suppressed[other_idx]) continue;
             
             float iou_val = compute_iou(boxes[idx], boxes[other_idx], iou_method);
+            if (std::isnan(iou_val)) iou_val = 0.0f;
             if (iou_val > iou_threshold) {
                 suppressed[other_idx] = true;
                 result.suppressed_indices.push_back(other_idx);
             }
         }
     }
-    
+
     return result;
 }
 
@@ -117,6 +118,7 @@ inline nms_result nms_by_class(
                 if (suppressed[other_idx]) continue;
                 
                 float iou_val = compute_iou(boxes[idx], boxes[other_idx], iou_method);
+                if (std::isnan(iou_val)) iou_val = 0.0f;
                 if (iou_val > iou_threshold) {
                     suppressed[other_idx] = true;
                     result.suppressed_indices.push_back(other_idx);

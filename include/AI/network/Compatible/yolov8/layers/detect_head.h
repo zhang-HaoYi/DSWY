@@ -443,6 +443,12 @@ public:
             int width = std::get<2>(input_shapes_[scale_idx]);
             int spatial = height * width;
 
+            // DIAG: 特征图形状验证
+            size_t expected_size = static_cast<size_t>(batch_size) * in_ch * spatial;
+            print(MES::_inf, "[DIAG-INF-FM] scale{}: input_shapes=({},{},{}) stride={} fm_size={} expected={} match={}",
+                  scale_idx, in_ch, height, width, stride, fm.size(), expected_size,
+                  fm.size() == expected_size ? "OK" : "MISMATCH");
+
             if (!conv_heads_initialized_) {
                 // 无 conv heads 时直接使用原始特征图（通道数需匹配）
                 int channels = in_ch;
@@ -520,7 +526,8 @@ public:
                         float s = sigmoid(cls_buf[i]);
                         sig_str += std::to_string(s).substr(0, 6) + " ";
                     }
-                    print(MES::_inf, "[INF-DIAG] scale0: in_ch={} spatial={} cls_buf[:100] min={:.4f} max={:.4f} avg={:.6f} nonzero={} sig={}",
+                    if (AI::network::compatible::yolov8::debug::show_all_debug()) 
+                        print(MES::_inf, "[INF-DIAG] scale0: in_ch={} spatial={} cls_buf[:100] min={:.4f} max={:.4f} avg={:.6f} nonzero={} sig={}",
                           in_ch, spatial, cls_min, cls_max, cls_sum / n, cls_nonzero, sig_str);
                 }
 
@@ -573,6 +580,18 @@ public:
                             float anchor_x = static_cast<float>(w * stride);
                             float anchor_y = static_cast<float>(h * stride);
 
+                            // DIAG: 打印前3个 anchor 的完整解码（每尺度）
+                            if (h * width + w < 3) {
+                                print(MES::_inf, "[DIAG-ANCHOR] scale s={} ({},{}) ax={:.1f} ay={:.1f} | dfl=[{:.3f},{:.3f},{:.3f},{:.3f}] | xyxy=({:.1f},{:.1f},{:.1f},{:.1f}) conf={:.4f}",
+                                      stride, h, w, anchor_x, anchor_y,
+                                      left_dfl, top_dfl, right_dfl, bottom_dfl,
+                                      anchor_x - left_dfl * stride,
+                                      anchor_y - top_dfl * stride,
+                                      anchor_x + right_dfl * stride,
+                                      anchor_y + bottom_dfl * stride,
+                                      max_score);
+                            }
+
                             detection det;
                             det.x1 = anchor_x - left_dfl * stride;
                             det.y1 = anchor_y - top_dfl * stride;
@@ -599,22 +618,45 @@ public:
             }
         }
 
-        // NMS（与 Ultralytics 对齐：先裁剪到图像范围，再用标准 IoU 做 NMS）
+        // NMS（与 Ultralytics 对齐：先裁剪到图像范围，过滤退化框，再用标准 IoU 做 NMS）
         std::vector<core::bbox_xyxy> boxes;
-        for (auto& det : detections) {
+        std::vector<int> det_map;  // boxes[i] 对应 detections[det_map[i]]
+        for (size_t di = 0; di < detections.size(); ++di) {
+            auto& det = detections[di];
             // 裁剪检测框到图像边界（对齐 Ultralytics clip_boxes）
             det.x1 = std::max(0.0f, std::min(det.x1, static_cast<float>(img_w)));
             det.y1 = std::max(0.0f, std::min(det.y1, static_cast<float>(img_h)));
             det.x2 = std::max(0.0f, std::min(det.x2, static_cast<float>(img_w)));
             det.y2 = std::max(0.0f, std::min(det.y2, static_cast<float>(img_h)));
+            // 过滤退化框（裁剪后宽或高 < 1 像素）
+            if ((det.x2 - det.x1) < 1.0f || (det.y2 - det.y1) < 1.0f)
+                continue;
+            det_map.push_back(static_cast<int>(di));
             boxes.push_back(det.to_bbox_xyxy());
         }
-        
+
+        // Top-5 高置信度框诊断打印
+        if (AI::network::compatible::yolov8::debug::show_all_debug()){
+            if (!boxes.empty()) {
+                std::vector<int> top_idx(boxes.size());
+                for (size_t i = 0; i < top_idx.size(); ++i) top_idx[i] = static_cast<int>(i);
+                std::sort(top_idx.begin(), top_idx.end(),
+                    [&boxes](int a, int b) { return boxes[a].confidence > boxes[b].confidence; });
+                size_t n = std::min<size_t>(5, top_idx.size());
+                print(MES::_inf, "[NMS-DIAG] Top-{} pre-NMS (of {} boxes):", n, boxes.size());
+                for (size_t i = 0; i < n; ++i) {
+                    auto& b = boxes[top_idx[i]];
+                    print(MES::_inf, "  Top[{}]: score={:.4f} x1={:.1f} y1={:.1f} x2={:.1f} y2={:.1f} cls={}",
+                        i, b.confidence, b.x1, b.y1, b.x2, b.y2, b.class_id);
+                }
+            }
+        }
+
         auto nms_result = core::nms_by_class(boxes, iou_threshold);
 
         std::vector<detection> filtered_dets;
         for (int idx : nms_result.kept_indices) {
-            filtered_dets.push_back(detections[idx]);
+            filtered_dets.push_back(detections[det_map[idx]]);
         }
         detections = std::move(filtered_dets);
 
@@ -1932,6 +1974,18 @@ public:
                     (gt_x2 - ap.anchor_x) / ap.stride,
                     (gt_y2 - ap.anchor_y) / ap.stride
                 };
+
+                // DIAG: DFL target 详情（前3个正样本）
+                {
+                    static int dfl_diag_count = 0;
+                    if (dfl_diag_count < 3) {
+                        print(MES::_inf, "[DIAG-DFL] pos[{}]: anchor({},{}) ax={:.1f} ay={:.1f} stride={} | gt=({:.1f},{:.1f},{:.1f},{:.1f}) | tgt_off=[{:.3f},{:.3f},{:.3f},{:.3f}]",
+                              dfl_diag_count, ap.w, ap.h, ap.anchor_x, ap.anchor_y, ap.stride,
+                              gt_x1, gt_y1, gt_x2, gt_y2,
+                              tgt_off[0], tgt_off[1], tgt_off[2], tgt_off[3]);
+                        dfl_diag_count++;
+                    }
+                }
 
                 // DIAG: DFL target 越界检查
                 for (int ri = 0; ri < 4; ++ri) {

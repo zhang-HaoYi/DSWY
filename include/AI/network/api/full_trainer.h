@@ -236,6 +236,11 @@ private:
 
                             // 目标 bbox 变换：COCO 像素坐标 → letterbox 模型空间（像素 0-640）
                             // compute_yolov8_loss_with_raw 中 pred_boxes 是像素空间，targets 必须匹配
+                            // DIAG: 打印 letterbox 参数（前3个样本）
+                            if (i < 3) {
+                                print(MES::_inf, "[DIAG-LB] sample{}: orig={}x{} scale={:.4f} new={}x{} pad=({},{})",
+                                      i, w, h, lb_scale, new_w, new_h, pad_x, pad_y);
+                            }
                             float orig_cx = s.target[1] + s.target[3] / 2.0f;
                             float orig_cy = s.target[2] + s.target[4] / 2.0f;
                             float bbox_w = s.target[3];
