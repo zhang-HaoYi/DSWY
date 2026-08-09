@@ -1761,7 +1761,8 @@ public:
         std::vector<std::vector<float>> gt_boxes(target_num, std::vector<float>(4));
         std::vector<int> gt_classes(target_num);
         for (int i = 0; i < target_num; ++i) {
-            gt_classes[i] = static_cast<int>(targets[i * 5 + 0]);
+            // 数据集类别 ID 从1开始（1-indexed），模型期望0-indexed
+            gt_classes[i] = static_cast<int>(targets[i * 5 + 0]) - 1;
             float cx = targets[i * 5 + 1];
             float cy = targets[i * 5 + 2];
             float w  = targets[i * 5 + 3];
@@ -1820,7 +1821,9 @@ public:
                     std::vector<float> cls_scores(num_classes);
                     for (int c = 0; c < num_classes; ++c) {
                         int idx = (reg_max * 4 + c) * height * width + h * width + w;
-                        cls_scores[c] = 1.0f / (1.0f + std::exp(-sd[idx]));
+                        float raw_logit = sd[idx];
+                        cls_scores[c] = 1.0f / (1.0f + std::exp(-raw_logit));
+                        // 诊断：已移至 pred_scores 构建完成后统一打印
                     }
                     pred_scores.push_back(std::move(cls_scores));
                     AnchorPos ap;
@@ -1838,6 +1841,25 @@ public:
         }
         size_t total_anchors = pred_boxes.size();
         if (total_anchors == 0) return 0.0f;
+
+        // 诊断：打印关键anchor的score值
+        if (debug::show_all_debug() && !pred_scores.empty()) {
+            // 前5个anchor
+            for (int k = 0; k < std::min(5, static_cast<int>(total_anchors)); ++k) {
+                float max_s = 0;
+                for (float s : pred_scores[k]) if (s > max_s) max_s = s;
+                print(MES::_inf, "[SCORE-DIAG] anchor[{}] scores_size={} max_score={:.8f}",
+                      k, pred_scores[k].size(), max_s);
+            }
+            // anchor 5156-5160（ALIGN-DIAG 显示 score=0 的位置）
+            for (int k = 5156; k < std::min(5161, static_cast<int>(total_anchors)); ++k) {
+                float max_s = 0;
+                for (float s : pred_scores[k]) if (s > max_s) max_s = s;
+                print(MES::_inf, "[SCORE-DIAG-5156] anchor[{}] scores_size={} max_score={:.8f} decoded=({:.1f},{:.1f},{:.1f},{:.1f})",
+                      k, pred_scores[k].size(), max_s,
+                      pred_boxes[k][0], pred_boxes[k][1], pred_boxes[k][2], pred_boxes[k][3]);
+            }
+        }
 
         // --- TaskAlignedAssigner 目标分配（对齐官方 Ultralytics） ---
         // 对齐官方：TAA 使用 anchor 网格 box 做 IoU + center 过滤，用 pred_scores 做对齐度
@@ -1858,6 +1880,11 @@ public:
             std::vector<std::pair<float, float>> anchor_grid_pos(total_anchors);
             for (size_t ai = 0; ai < total_anchors; ++ai) {
                 anchor_grid_pos[ai] = {anchor_pos[ai].anchor_x, anchor_pos[ai].anchor_y};
+            }
+            // 诊断：确认传给assigner的pred_scores[5156]值
+            if (debug::show_all_debug() && pred_scores.size() > 5156) {
+                print(MES::_inf, "[PRE-ASSIGN-DIAG] pred_scores.size={} pred_scores[5156][0]={:.8f} pred_boxes.size={} gt_boxes.size={}",
+                      pred_scores.size(), pred_scores[5156][0], pred_boxes.size(), gt_boxes.size());
             }
             // 自适应 topk：nc=1→5, nc=20→10, nc>=40→13
             int adaptive_topk = std::max(13, 5 + (num_classes - 1) / 4);
@@ -1967,6 +1994,23 @@ public:
                 target_scores_sum += assignment.target_scores[i * num_classes + c];
             }
         }
+
+        // 关键诊断：确认正样本权重和box计算状态
+        if (debug::show_all_debug() && num_pos > 0) {
+            float weight_sum = 0.0f;
+            float max_w = 0.0f;
+            int w_nz = 0;
+            for (size_t i = 0; i < total_anchors; ++i) {
+                if (assignment.assigned_gt_inds[i] >= 0) {
+                    float w = assignment.assigned_gt_weights[i];
+                    weight_sum += w;
+                    if (w > max_w) max_w = w;
+                    if (w > 0.0f) w_nz++;
+                }
+            }
+            print(MES::_inf, "[LOSS-PRE-CALC] num_pos={} tss={:.6f} weight_sum={:.6f} max_w={:.8f} w_nz={}/{}",
+                  num_pos, target_scores_sum, weight_sum, max_w, w_nz, num_pos);
+        }
         float inv_tss = 1.0f / std::max(target_scores_sum, 1.0f);
         float inv_anchors = 1.0f / std::max(static_cast<float>(total_anchors), 1.0f);
 
@@ -1986,14 +2030,22 @@ public:
                 int gt_idx = assignment.assigned_gt_inds[i];
                 float taa_w = assignment.assigned_gt_weights[i];  // Σ=1
 
-                // 诊断：打印正样本权重详情
+                // 诊断：打印正样本权重详情（仅首次调用）
+                {
+                    static bool loss_pos_diag_done = false;
+                    if (!loss_pos_diag_done) {
+                        print(MES::_inf, "[LOSS-POS-DIAG] anchor={} gt={} taa_w={:.10f} iou={:.6f}",
+                              i, gt_idx, taa_w, assignment.assigned_gt_ious[i]);
+                        if (i == static_cast<size_t>(num_pos > 0 ? 0 : -1)) loss_pos_diag_done = true;
+                    }
+                }
                 {
                     static int pos_diag_count = 0;
                     if (pos_diag_count < 3) {
-                        printf("[LOSS-POS-DIAG] anchor[%zu] gt=%d taa_w=%.8f iou=%.6f pred=(%.1f,%.1f,%.1f,%.1f) gt=(%.1f,%.1f,%.1f,%.1f)\n",
-                               i, gt_idx, taa_w, assignment.assigned_gt_ious[i],
-                               pred_boxes[i][0], pred_boxes[i][1], pred_boxes[i][2], pred_boxes[i][3],
-                               gt_boxes[gt_idx][0], gt_boxes[gt_idx][1], gt_boxes[gt_idx][2], gt_boxes[gt_idx][3]);
+                        print(MES::_inf, "[LOSS-POS-DIAG] anchor={} gt={} taa_w={:.8f} iou={:.6f} pred=({:.1f},{:.1f},{:.1f},{:.1f}) gt=({:.1f},{:.1f},{:.1f},{:.1f})",
+                              i, gt_idx, taa_w, assignment.assigned_gt_ious[i],
+                              pred_boxes[i][0], pred_boxes[i][1], pred_boxes[i][2], pred_boxes[i][3],
+                              gt_boxes[gt_idx][0], gt_boxes[gt_idx][1], gt_boxes[gt_idx][2], gt_boxes[gt_idx][3]);
                         pos_diag_count++;
                     }
                 }
@@ -2130,23 +2182,26 @@ public:
                 }
 
             }
-            // --- 3) BCE 分类损失（对齐官方：所有 anchor 均计算，含负样本）---
-            // 正样本：target = TAA 归一化对齐度（软标签），loss 归一化用 target_scores_sum
-            // 负样本：target = 0，loss 归一化用 total_anchors（防止梯度被 num_pos 放大）
+            // --- 3) BCE 分类损失（对齐官方 Ultralytics YOLOv8）---
+            // 官方：正样本 target=1.0（one-hot），负样本 target=0.0
+            // target_scores 仅用于加权正样本的 loss/梯度，不作为分类目标值
             {
                 int cls_base = reg_max * 4;
                 bool is_pos = (assignment.assigned_gt_inds[i] >= 0);
+                int gt_cls = is_pos ? gt_classes[assignment.assigned_gt_inds[i]] : -1;
+                float taa_weight = assignment.assigned_gt_weights[i];  // TAA 归一化权重
+
                 for (int c = 0; c < num_classes; ++c) {
                     int fm_idx = (cls_base + c) * H * W + ap.h * W + ap.w;
-                    float tval = assignment.target_scores[i * num_classes + c];
+                    // 分类目标值：正样本对应类=1.0，其余=0.0（one-hot）
+                    float tval = (is_pos && c == gt_cls) ? 1.0f : 0.0f;
                     // BCE: L = -[t*log(σ) + (1-t)*log(1-σ)], grad = σ - t
                     float p = 1.0f / (1.0f + std::exp(-sd[fm_idx]));
                     float cls_grad = p - tval;
-                    if (is_pos) {
-                        // 正样本：loss 按 TAA 权重累积，梯度按 inv_tss 归一化
-                        float cls_loss = -(tval * std::log(std::max(p, 1e-10f)) +
-                                           (1.0f - tval) * std::log(std::max(1.0f - p, 1e-10f)));
-                        total_cls_loss += cls_loss;
+                    if (is_pos && c == gt_cls) {
+                        // 正样本：loss 乘以 TAA 权重，梯度按 inv_tss 归一化
+                        float cls_loss = -(std::log(std::max(p, 1e-10f)));
+                        total_cls_loss += cls_loss * taa_weight;
                         grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_tss;
                     } else {
                         // 负样本：loss 和梯度均按 total_anchors 归一化

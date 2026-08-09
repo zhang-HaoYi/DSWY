@@ -118,6 +118,15 @@ public:
             }
         }
 
+        // 诊断：检查 anchor 5156 的 in_gt_mask 和过滤位置
+        if (num_pred > 5156 && num_gt > 0 && !anchor_positions.empty()) {
+            float fcx = anchor_positions[5156].first;
+            float fcy = anchor_positions[5156].second;
+            printf("[MASK-DIAG] anchor[5156] filter_pos=(%.1f,%.1f) in_gt=%d gt_box=(%.1f,%.1f,%.1f,%.1f)\n",
+                   fcx, fcy, in_gt_mask[5156][0] ? 1 : 0,
+                   gt_processed[0][0], gt_processed[0][1], gt_processed[0][2], gt_processed[0][3]);
+        }
+
         // 2. 计算IoU矩阵 [num_pred, num_gt]
         std::vector<std::vector<float>> iou_matrix(num_pred, std::vector<float>(num_gt, 0.0f));
         // 诊断：打印首个GT的IoU计算详情（前5个通过center过滤的anchor）
@@ -158,8 +167,14 @@ public:
                 if (gt_cls >= 0 && gt_cls < nc && i < static_cast<int>(pred_scores.size())) {
                     score = pred_scores[i][gt_cls];
                 }
-                // 官方对齐度: score^α * iou^β (α=1.0, β=6.0)
-                alignment_matrix[i][j] = std::pow(score, config_.alpha) * std::pow(iou + config_.eps, config_.beta);
+                // 官方对齐度: score^α * iou^β (α=1.0, β=0.5)
+                float align_val = std::pow(score, config_.alpha) * std::pow(iou + config_.eps, config_.beta);
+                alignment_matrix[i][j] = align_val;
+                // 诊断：打印 anchor 5156 的对齐度（无 static 限制）
+                if (i == 5156) {
+                    printf("[ALIGN-5156] score=%.8f iou=%.6f align=%.10f gt_cls=%d nc=%d pred_scores_size=%zu\n",
+                           score, iou, align_val, gt_cls, nc, pred_scores.size());
+                }
             }
         }
 
