@@ -2031,22 +2031,24 @@ public:
                 float taa_w = assignment.assigned_gt_weights[i];  // Σ=1
 
                 // 诊断：打印正样本权重详情（仅首次调用）
-                {
-                    static bool loss_pos_diag_done = false;
-                    if (!loss_pos_diag_done) {
-                        print(MES::_inf, "[LOSS-POS-DIAG] anchor={} gt={} taa_w={:.10f} iou={:.6f}",
-                              i, gt_idx, taa_w, assignment.assigned_gt_ious[i]);
-                        if (i == static_cast<size_t>(num_pos > 0 ? 0 : -1)) loss_pos_diag_done = true;
+                if (debug::show_all_debug()) {
+                    {
+                        static bool loss_pos_diag_done = false;
+                        if (!loss_pos_diag_done) {
+                            print(MES::_inf, "[LOSS-POS-DIAG] anchor={} gt={} taa_w={:.10f} iou={:.6f}",
+                                  i, gt_idx, taa_w, assignment.assigned_gt_ious[i]);
+                            if (i == static_cast<size_t>(num_pos > 0 ? 0 : -1)) loss_pos_diag_done = true;
+                        }
                     }
-                }
-                {
-                    static int pos_diag_count = 0;
-                    if (pos_diag_count < 3) {
-                        print(MES::_inf, "[LOSS-POS-DIAG] anchor={} gt={} taa_w={:.8f} iou={:.6f} pred=({:.1f},{:.1f},{:.1f},{:.1f}) gt=({:.1f},{:.1f},{:.1f},{:.1f})",
-                              i, gt_idx, taa_w, assignment.assigned_gt_ious[i],
-                              pred_boxes[i][0], pred_boxes[i][1], pred_boxes[i][2], pred_boxes[i][3],
-                              gt_boxes[gt_idx][0], gt_boxes[gt_idx][1], gt_boxes[gt_idx][2], gt_boxes[gt_idx][3]);
-                        pos_diag_count++;
+                    {
+                        static int pos_diag_count = 0;
+                        if (pos_diag_count < 3) {
+                            print(MES::_inf, "[LOSS-POS-DIAG] anchor={} gt={} taa_w={:.8f} iou={:.6f} pred=({:.1f},{:.1f},{:.1f},{:.1f}) gt=({:.1f},{:.1f},{:.1f},{:.1f})",
+                                  i, gt_idx, taa_w, assignment.assigned_gt_ious[i],
+                                  pred_boxes[i][0], pred_boxes[i][1], pred_boxes[i][2], pred_boxes[i][3],
+                                  gt_boxes[gt_idx][0], gt_boxes[gt_idx][1], gt_boxes[gt_idx][2], gt_boxes[gt_idx][3]);
+                            pos_diag_count++;
+                        }
                     }
                 }
 
@@ -2131,14 +2133,16 @@ public:
                 };
 
                 // DIAG: DFL target 详情（前3个正样本）
-                {
-                    static int dfl_diag_count = 0;
-                    if (dfl_diag_count < 3) {
-                        print(MES::_inf, "[DIAG-DFL] pos[{}]: anchor({},{}) ax={:.1f} ay={:.1f} stride={} | gt=({:.1f},{:.1f},{:.1f},{:.1f}) | tgt_off=[{:.3f},{:.3f},{:.3f},{:.3f}]",
-                              dfl_diag_count, ap.w, ap.h, ap.anchor_x, ap.anchor_y, ap.stride,
-                              gt_x1, gt_y1, gt_x2, gt_y2,
-                              tgt_off[0], tgt_off[1], tgt_off[2], tgt_off[3]);
-                        dfl_diag_count++;
+                if (debug::show_all_debug()) {
+                    {
+                        static int dfl_diag_count = 0;
+                        if (dfl_diag_count < 3) {
+                            print(MES::_inf, "[DIAG-DFL] pos[{}]: anchor({},{}) ax={:.1f} ay={:.1f} stride={} | gt=({:.1f},{:.1f},{:.1f},{:.1f}) | tgt_off=[{:.3f},{:.3f},{:.3f},{:.3f}]",
+                                  dfl_diag_count, ap.w, ap.h, ap.anchor_x, ap.anchor_y, ap.stride,
+                                  gt_x1, gt_y1, gt_x2, gt_y2,
+                                  tgt_off[0], tgt_off[1], tgt_off[2], tgt_off[3]);
+                            dfl_diag_count++;
+                        }
                     }
                 }
 

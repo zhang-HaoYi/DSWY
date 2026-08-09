@@ -13,7 +13,9 @@
 #pragma once
 
 #include "loss_config.h"
+#include "debug_config.h"
 #include "core/bbox_utils.h"
+#include "../../../message/print.hpp"
 #include <vector>
 #include <cmath>
 #include <algorithm>
@@ -119,10 +121,10 @@ public:
         }
 
         // 诊断：检查 anchor 5156 的 in_gt_mask 和过滤位置
-        if (num_pred > 5156 && num_gt > 0 && !anchor_positions.empty()) {
+        if (debug::show_all_debug() && num_pred > 5156 && num_gt > 0 && !anchor_positions.empty()) {
             float fcx = anchor_positions[5156].first;
             float fcy = anchor_positions[5156].second;
-            printf("[MASK-DIAG] anchor[5156] filter_pos=(%.1f,%.1f) in_gt=%d gt_box=(%.1f,%.1f,%.1f,%.1f)\n",
+            print(MES::_inf, "[MASK-DIAG] anchor[5156] filter_pos=({:.1f},{:.1f}) in_gt={} gt_box=({:.1f},{:.1f},{:.1f},{:.1f})",
                    fcx, fcy, in_gt_mask[5156][0] ? 1 : 0,
                    gt_processed[0][0], gt_processed[0][1], gt_processed[0][2], gt_processed[0][3]);
         }
@@ -135,8 +137,8 @@ public:
         for (int i = 0; i < num_pred; ++i) {
             for (int j = 0; j < num_gt; ++j) {
                 iou_matrix[i][j] = compute_iou(pred_boxes[i], gt_boxes[j]);
-                if (!iou_diag_printed && j == 0 && in_gt_mask[i][j] && iou_diag_count < 5) {
-                    printf("[TAA-IOU-DIAG] pred[%d]=(%.1f,%.1f,%.1f,%.1f) gt[%d]=(%.1f,%.1f,%.1f,%.1f) iou=%.6f\n",
+                if (debug::show_all_debug() && !iou_diag_printed && j == 0 && in_gt_mask[i][j] && iou_diag_count < 5) {
+                    print(MES::_inf, "[TAA-IOU-DIAG] pred[{}]=({:.1f},{:.1f},{:.1f},{:.1f}) gt[{}]=({:.1f},{:.1f},{:.1f},{:.1f}) iou={:.6f}",
                            i, pred_boxes[i][0], pred_boxes[i][1], pred_boxes[i][2], pred_boxes[i][3],
                            j, gt_boxes[j][0], gt_boxes[j][1], gt_boxes[j][2], gt_boxes[j][3],
                            iou_matrix[i][j]);
@@ -171,8 +173,8 @@ public:
                 float align_val = std::pow(score, config_.alpha) * std::pow(iou + config_.eps, config_.beta);
                 alignment_matrix[i][j] = align_val;
                 // 诊断：打印 anchor 5156 的对齐度（无 static 限制）
-                if (i == 5156) {
-                    printf("[ALIGN-5156] score=%.8f iou=%.6f align=%.10f gt_cls=%d nc=%d pred_scores_size=%zu\n",
+                if (debug::show_all_debug() && i == 5156) {
+                    print(MES::_inf, "[ALIGN-5156] score={:.8f} iou={:.6f} align={:.10f} gt_cls={} nc={} pred_scores_size={}",
                            score, iou, align_val, gt_cls, nc, pred_scores.size());
                 }
             }
@@ -192,12 +194,12 @@ public:
                     in_gt_count++;
                 }
             }
-            if (!taa_diag_printed) {
+            if (debug::show_all_debug() && !taa_diag_printed) {
                 float gt_w = gt_boxes[gt_idx][2] - gt_boxes[gt_idx][0];
                 float gt_h = gt_boxes[gt_idx][3] - gt_boxes[gt_idx][1];
                 float ext_w = gt_processed[gt_idx][2] - gt_processed[gt_idx][0];
                 float ext_h = gt_processed[gt_idx][3] - gt_processed[gt_idx][1];
-                printf("[TAA-DIAG] gt[%d]: orig=%.0fx%.0f ext=%.0fx%.0f in_gt_candidates=%d/%d topk=%d strides=%s\n",
+                print(MES::_inf, "[TAA-DIAG] gt[{}]: orig={:.0f}x{:.0f} ext={:.0f}x{:.0f} in_gt_candidates={}/{} topk={} strides={}",
                        gt_idx, gt_w, gt_h, ext_w, ext_h, in_gt_count, num_pred, config_.topk,
                        strides.empty() ? "empty" : "ok");
             }
