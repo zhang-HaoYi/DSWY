@@ -1835,7 +1835,7 @@ public:
             assignment.num_neg = static_cast<int>(total_anchors);
         } else {
             // 自适应 topk：nc=1→5, nc=20→10, nc>=40→13
-            int adaptive_topk = std::min(13, std::max(5, 5 + (num_classes - 1) / 4));
+            int adaptive_topk = std::max(13, 5 + (num_classes - 1) / 4);
             task_aligned_assigner assigner{target_assign_config(adaptive_topk,
                 box_weight, cls_weight, dfl_weight)};
             assignment = assigner.assign(pred_boxes, gt_boxes, pred_scores, gt_classes, strides);
