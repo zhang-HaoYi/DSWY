@@ -1295,7 +1295,7 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
                             auto da = AI::network::compatible::yolov8::layers::detect_head::decode_single_anchor(
                                 sd, H, W, stride, vis_reg_max, cfg.num_classes,
                                 static_cast<int>(si), h_, w_, ax, ay);
-                            if (da.max_score < 0.25f) continue;
+                            if (da.max_score < cfg.conf_threshold) continue;
                             dets.push_back({da.x1, da.y1, da.x2, da.y2, da.max_score, 0});
                         }
                     }
