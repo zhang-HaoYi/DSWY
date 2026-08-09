@@ -1179,33 +1179,48 @@ public:
         float ciou = iou - d2 / std::max(c_diag, eps) - alpha * v;
         float loss = 1.0f - ciou;
 
-        // === 简化 CIoU 梯度（DIoU 风格 + αv）===
+        // === 完整 CIoU 梯度 ===
         // loss = 1 - IoU + d²/c² + αv
-        // 简化：忽略 ∂IoU/∂param（IoU 梯度复杂且易出错），只用 d²/c² + αv
-        // 实践中这种近似足以驱动训练收敛
+        // ∂loss/∂param = -∂IoU/∂param + ∂(d²/c²)/∂param + ∂(αv)/∂param
 
-        // ---- d²/c² 对 xywh 的梯度 ----
-        // d(d²/c²)/∂param = ∂d²/∂param / c²  -  d²/(c²)² * ∂c²/∂param
+        // ---- Part 1: ∂IoU/∂param ----
+        // IoU = inter / union, inter = inter_w * inter_h, union = p_area + t_area - inter
+        float inv_union = 1.0f / std::max(union_area, eps);
+        float iou_grad_factor = inv_union * inv_union;  // 1/union²
 
-        // d² = (cx-tx)² + (cy-ty)², 不依赖 w, h
+        // ∂inter/∂p_x1 = -inter_h (p_x1 < t_x1 时 inter_w 增大)
+        // ∂union/∂p_x1 = -inter_h (p_area 减小, inter 增大, net = -inter_h)
+        float diou_dpx1 = (p_x1 < t_x1) ? -inter_h : 0.0f;
+        float diou_dpx2 = (p_x2 > t_x2) ?  inter_h : 0.0f;
+        float diou_dpy1 = (p_y1 < t_y1) ? -inter_w : 0.0f;
+        float diou_dpy2 = (p_y2 > t_y2) ?  inter_w : 0.0f;
+
+        // chain rule xyxy → xywh
+        float diou_dcx = diou_dpx1 + diou_dpx2;
+        float diou_dcy = diou_dpy1 + diou_dpy2;
+        float diou_dw = (diou_dpx2 - diou_dpx1) * 0.5f;
+        float diou_dh = (diou_dpy2 - diou_dpy1) * 0.5f;
+
+        // IoU 梯度 = -∂IoU/∂param (loss = 1 - IoU, 所以 ∂loss/∂param = -∂IoU/∂param)
+        float giou_dcx = -diou_dcx * iou_grad_factor;
+        float giou_dcy = -diou_dcy * iou_grad_factor;
+        float giou_dw  = -diou_dw  * iou_grad_factor;
+        float giou_dh  = -diou_dh  * iou_grad_factor;
+
+        // ---- Part 2: ∂(d²/c²)/∂param ----
         float dd2_dcx = 2.0f * (px - tx);
         float dd2_dcy = 2.0f * (py - ty);
 
-        // c² = c_w² + c_h²
-        // c_w = max(px2,tx2) - min(px1,tx1)
-        // 使用严格不等式：当边界恰好重合时，微小移动不改变外接矩形
         float dcw_dpx1 = (p_x1 < t_x1) ? -1.0f : 0.0f;
         float dcw_dpx2 = (p_x2 > t_x2) ? 1.0f : 0.0f;
         float dch_dpy1 = (p_y1 < t_y1) ? -1.0f : 0.0f;
         float dch_dpy2 = (p_y2 > t_y2) ? 1.0f : 0.0f;
 
-        // ∂c²/∂px1 = 2*c_w*∂c_w/∂px1
         float dc2_dpx1 = 2.0f * c_w * dcw_dpx1;
         float dc2_dpx2 = 2.0f * c_w * dcw_dpx2;
         float dc2_dpy1 = 2.0f * c_h * dch_dpy1;
         float dc2_dpy2 = 2.0f * c_h * dch_dpy2;
 
-        // chain rule xyxy → xywh
         float dc2_dcx = dc2_dpx1 + dc2_dpx2;
         float dc2_dcy = dc2_dpy1 + dc2_dpy2;
         float dc2_dw = (dc2_dpx2 - dc2_dpx1) * 0.5f;
@@ -1238,11 +1253,12 @@ public:
         float dav_dh = alpha * dv_dh + v * dalpha_dh;
         // αv 不依赖 cx, cy ⇒ dav_dcx = dav_dcy = 0
 
-        // ---- 合成最终梯度（简化版，不含 IoU 梯度）----
-        grad[0] = dd2c2_dcx;
-        grad[1] = dd2c2_dcy;
-        grad[2] = dd2c2_dw + dav_dw;
-        grad[3] = dd2c2_dh + dav_dh;
+        // ---- 合成最终梯度（完整版，含 IoU 梯度）----
+        // ∂loss/∂param = -∂IoU/∂param + ∂(d²/c²)/∂param + ∂(αv)/∂param
+        grad[0] = giou_dcx + dd2c2_dcx;
+        grad[1] = giou_dcy + dd2c2_dcy;
+        grad[2] = giou_dw + dd2c2_dw + dav_dw;
+        grad[3] = giou_dh + dd2c2_dh + dav_dh;
 
         // CIoU 梯度 clamp：防止 d²/c⁴ 在小框时爆炸（c_diag→0 时可达 1e11）
         for (int i = 0; i < 4; ++i) {
@@ -1969,6 +1985,18 @@ public:
                 // ===== 正样本 =====
                 int gt_idx = assignment.assigned_gt_inds[i];
                 float taa_w = assignment.assigned_gt_weights[i];  // Σ=1
+
+                // 诊断：打印正样本权重详情
+                {
+                    static int pos_diag_count = 0;
+                    if (pos_diag_count < 3) {
+                        printf("[LOSS-POS-DIAG] anchor[%zu] gt=%d taa_w=%.8f iou=%.6f pred=(%.1f,%.1f,%.1f,%.1f) gt=(%.1f,%.1f,%.1f,%.1f)\n",
+                               i, gt_idx, taa_w, assignment.assigned_gt_ious[i],
+                               pred_boxes[i][0], pred_boxes[i][1], pred_boxes[i][2], pred_boxes[i][3],
+                               gt_boxes[gt_idx][0], gt_boxes[gt_idx][1], gt_boxes[gt_idx][2], gt_boxes[gt_idx][3]);
+                        pos_diag_count++;
+                    }
+                }
 
                 // 小目标增强
                 float gt_w = gt_boxes[gt_idx][2] - gt_boxes[gt_idx][0];
