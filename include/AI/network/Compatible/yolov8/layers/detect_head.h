@@ -2012,7 +2012,10 @@ public:
                   num_pos, target_scores_sum, weight_sum, max_w, w_nz, num_pos);
         }
         float inv_tss = 1.0f / std::max(target_scores_sum, 1.0f);
-        float inv_anchors = 1.0f / std::max(static_cast<float>(total_anchors), 1.0f);
+        // 负样本梯度用 1/num_pos 而非 1/total_anchors
+        // 原因：total_anchors≈8400 导致负样本梯度仅为正样本的 1/8000，
+        // 分类头无法有效压制负样本置信度，所有anchor都输出高置信度
+        float inv_anchors = 1.0f / std::max(static_cast<float>(num_pos), 1.0f);
 
         float total_box_loss = 0.0f;
         float total_cls_loss = 0.0f;      // 正样本 cls loss（归一化用 inv_tss）
