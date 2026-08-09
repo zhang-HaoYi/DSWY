@@ -2971,6 +2971,14 @@ inline train_result yolov8_network::train(
 
                 auto val_predictions = forward_batch(val_batch_inputs, vcur_bs, op_threads);
 
+                // DIAG: 验证前向输出形状
+                if (vstart == 0) {
+                    for (size_t pi = 0; pi < val_predictions.size(); ++pi) {
+                        print(MES::_inf, "  [DIAG-VAL-FWD] sample{}: pred_size={} targets_size={}",
+                              pi, val_predictions[pi].size(), val_batch_targets.size());
+                    }
+                }
+
                 std::vector<std::vector<float>> val_grads;
                 float vb_loss = layers::detect_head::compute_yolov8_loss_batch_with_raw(
                     val_predictions,
@@ -2985,6 +2993,11 @@ inline train_result yolov8_network::train(
                 );
                 total_val_loss += vb_loss;
                 ++val_batch_count;
+                // DIAG: 验证 loss 详情
+                if (vstart == 0) {
+                    print(MES::_inf, "  [DIAG-VAL-LOSS] batch_loss={:.6f} targets_per_sample={:.1f}",
+                          vb_loss, static_cast<float>(val_batch_targets.size()) / vcur_bs);
+                }
             }
             training_ = prev_training;
 

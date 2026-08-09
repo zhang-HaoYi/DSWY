@@ -443,11 +443,13 @@ public:
             int width = std::get<2>(input_shapes_[scale_idx]);
             int spatial = height * width;
 
-            // DIAG: 特征图形状验证
-            size_t expected_size = static_cast<size_t>(batch_size) * in_ch * spatial;
-            print(MES::_inf, "[DIAG-INF-FM] scale{}: input_shapes=({},{},{}) stride={} fm_size={} expected={} match={}",
-                  scale_idx, in_ch, height, width, stride, fm.size(), expected_size,
-                  fm.size() == expected_size ? "OK" : "MISMATCH");
+            // DIAG: 特征图形状验证 — 打印 backbone 输入和 detect 输出两个维度
+            int out_ch = config_.reg_max * 4 + config_.num_classes;
+            size_t expected_input = static_cast<size_t>(batch_size) * in_ch * spatial;
+            size_t expected_output = static_cast<size_t>(batch_size) * out_ch * spatial;
+            print(MES::_inf, "[DIAG-INF-FM] scale{}: backbone_in=({},{},{}) detect_out=({},{},{}) stride={} fm_size={} expected_in={} match={}",
+                  scale_idx, in_ch, height, width, out_ch, height, width, stride, fm.size(), expected_input,
+                  fm.size() == expected_input ? "OK" : "MISMATCH");
 
             if (!conv_heads_initialized_) {
                 // 无 conv heads 时直接使用原始特征图（通道数需匹配）
@@ -619,6 +621,12 @@ public:
         }
 
         // NMS（与 Ultralytics 对齐：先裁剪到图像范围，过滤退化框，再用标准 IoU 做 NMS）
+        // 注意：img_w/img_h 是裁剪边界，推理时为 letterbox 尺寸（如 640x640）
+        // 调用者负责在 NMS 后执行 letterbox 逆变换回到原图坐标
+        if (AI::network::compatible::yolov8::debug::show_all_debug()) {
+            print(MES::_inf, "[INF-LETTERBOX] clip_boundary=img({},{}) post_decode_boxes={} (letterbox space)",
+                  img_w, img_h, detections.size());
+        }
         std::vector<core::bbox_xyxy> boxes;
         std::vector<int> det_map;  // boxes[i] 对应 detections[det_map[i]]
         for (size_t di = 0; di < detections.size(); ++di) {
@@ -1760,7 +1768,7 @@ public:
 
         std::vector<std::vector<float>> pred_boxes;
         pred_boxes.reserve(100000);
-        std::vector<float> pred_scores;
+        std::vector<std::vector<float>> pred_scores;  // [num_anchor, num_classes] per-class sigmoid
         pred_scores.reserve(100000);
         // AnchorPos: 记录每个 anchor 在 raw_output 中的偏移（CIoU 链式求导时需回读 logit）
         struct AnchorPos {
@@ -1792,7 +1800,13 @@ public:
                                                    reg_max, num_classes,
                                                    static_cast<int>(si), h, w, ax, ay);
                     pred_boxes.push_back({da.x1, da.y1, da.x2, da.y2});
-                    pred_scores.push_back(da.max_score);
+                    // per-class sigmoid scores（对齐官方 TAA：取 GT 类别对应的得分）
+                    std::vector<float> cls_scores(num_classes);
+                    for (int c = 0; c < num_classes; ++c) {
+                        int idx = (reg_max * 4 + c) * height * width + h * width + w;
+                        cls_scores[c] = 1.0f / (1.0f + std::exp(-sd[idx]));
+                    }
+                    pred_scores.push_back(std::move(cls_scores));
                     AnchorPos ap;
                     ap.scale_idx = static_cast<int>(si); ap.h = h; ap.w = w; ap.stride = stride;
                     ap.left_off = da.left_off; ap.top_off = da.top_off;
@@ -1809,21 +1823,20 @@ public:
         size_t total_anchors = pred_boxes.size();
         if (total_anchors == 0) return 0.0f;
 
-        // --- TaskAlignedAssigner 目标分配 ---
+        // --- TaskAlignedAssigner 目标分配（对齐官方 Ultralytics） ---
         assign_result assignment;
         if (target_num == 0) {
             assignment.assigned_gt_inds.assign(total_anchors, -1);
             assignment.assigned_gt_ious.assign(total_anchors, 0.0f);
             assignment.assigned_gt_weights.assign(total_anchors, 0.0f);
+            assignment.target_scores.assign(total_anchors * num_classes, 0.0f);
+            assignment.num_classes = num_classes;
             assignment.num_pos = 0;
             assignment.num_neg = static_cast<int>(total_anchors);
         } else {
-            // nc=1 时 topk 过大会导致所有 anchor 预测相同 → 梯度爆炸 → 动量重置死循环
-            // 自适应 topk：nc=1 → 5, nc=20 → 10, nc>=40 → 13（标准）
-            int adaptive_topk = std::min(13, std::max(3, 5 + (num_classes - 1) / 4));
-            task_aligned_assigner assigner{target_assign_config(adaptive_topk,
+            task_aligned_assigner assigner{target_assign_config(10,
                 box_weight, cls_weight, dfl_weight)};
-            assignment = assigner.assign(pred_boxes, gt_boxes, pred_scores);
+            assignment = assigner.assign(pred_boxes, gt_boxes, pred_scores, gt_classes);
         }
 
         // === TAL 停滞检测：索引僵死 → 注入噪声打破局部极小值 ===
@@ -1859,26 +1872,75 @@ public:
 
         // === DIAG-TAL: 打印 TAL 目标分配详情 ===
         if (debug::show_all_debug()) {
-            print(MES::_inf, "[DIAG-TAL] target_num={} num_pos={}/{} gt_classes[0]={}",
+            print(MES::_inf, "[DIAG-TAL] target_num={} num_pos={}/{} total_anchors={} pos_ratio={:.4f} topk={}",
                    target_num, num_pos, total_anchors,
-                   target_num > 0 ? gt_classes[0] : -1);
+                   static_cast<float>(num_pos) / std::max(1.0f, static_cast<float>(total_anchors)),
+                   target_num > 0 ? std::min(13, std::max(5, 5 + (num_classes - 1) / 4)) : 0);
+
+            // 按GT统计正样本数
+            if (target_num > 0) {
+                std::vector<int> pos_per_gt(target_num, 0);
+                for (size_t pi = 0; pi < total_anchors; ++pi) {
+                    if (assignment.assigned_gt_inds[pi] >= 0) {
+                        int gt_idx = assignment.assigned_gt_inds[pi];
+                        if (gt_idx >= 0 && gt_idx < target_num) pos_per_gt[gt_idx]++;
+                    }
+                }
+                for (int gi = 0; gi < target_num; ++gi) {
+                    float gt_cx = (gt_boxes[gi][0] + gt_boxes[gi][2]) * 0.5f;
+                    float gt_cy = (gt_boxes[gi][1] + gt_boxes[gi][3]) * 0.5f;
+                    float gt_w = gt_boxes[gi][2] - gt_boxes[gi][0];
+                    float gt_h = gt_boxes[gi][3] - gt_boxes[gi][1];
+                    print(MES::_inf, "  gt[{}]: cls={} center=({:.1f},{:.1f}) size=({:.1f},{:.1f}) pos_count={}",
+                           gi, gt_classes[gi], gt_cx, gt_cy, gt_w, gt_h, pos_per_gt[gi]);
+                }
+            }
+
+            // 打印前5个正样本详情
             int printed = 0;
-            for (size_t pi = 0; pi < total_anchors && printed < 3; ++pi) {
+            for (size_t pi = 0; pi < total_anchors && printed < 5; ++pi) {
                 if (assignment.assigned_gt_inds[pi] >= 0) {
                     int gt_idx = assignment.assigned_gt_inds[pi];
-                    print(MES::_inf, "  pos[{}]: idx={} gt={} cls={} iou={:.3f} wgt={:.4f}",
+                    print(MES::_inf, "  pos[{}]: anchor_idx={} gt={} cls={} iou={:.4f} wgt={:.6f}",
                            printed, pi, gt_idx, gt_classes[gt_idx],
                            assignment.assigned_gt_ious[pi],
                            assignment.assigned_gt_weights[pi]);
                     printed++;
                 }
             }
+
+            // 打印对齐度分布（Top-5 vs 全局）
+            if (num_pos > 0 && !pred_scores.empty()) {
+                std::vector<float> max_scores;
+                max_scores.reserve(pred_scores.size());
+                for (const auto& ps : pred_scores) {
+                    float ms = 0.0f;
+                    for (float s : ps) ms = std::max(ms, s);
+                    max_scores.push_back(ms);
+                }
+                std::sort(max_scores.begin(), max_scores.end(), std::greater<float>());
+                size_t n5 = std::min<size_t>(5, max_scores.size());
+                print(MES::_inf, "  score_dist: top5=[");
+                for (size_t i = 0; i < n5; ++i) {
+                    printf("%.4f%s", max_scores[i], (i + 1 < n5) ? "," : "");
+                }
+                printf("] median=%.4f min=%.4f max=%.4f\n",
+                       max_scores[max_scores.size() / 2],
+                       max_scores.empty() ? 0.0f : max_scores.back(),
+                       max_scores.empty() ? 0.0f : max_scores[0]);
+            }
         }
 
         // --- 第二遍：损失计算 + 梯度写入 raw_output 布局 ---
-        // 对齐 Ultralytics YOLOv8：loss 和梯度均除以 num_pos（target_scores_sum）
-        // pos_norm = 1/num_pos 用于归一化梯度，与 loss 归一化一致
-        float pos_norm = 1.0f / std::max(num_pos, 1);
+        // 对齐 Ultralytics YOLOv8：loss 和梯度均除以 target_scores_sum
+        // target_scores_sum = Σ(target_scores) ≈ num_pos（TAA 归一化后正样本权重和）
+        float target_scores_sum = 0.0f;
+        for (size_t i = 0; i < total_anchors; ++i) {
+            for (int c = 0; c < num_classes; ++c) {
+                target_scores_sum += assignment.target_scores[i * num_classes + c];
+            }
+        }
+        float inv_tss = 1.0f / std::max(target_scores_sum, 1.0f);
 
         float total_box_loss = 0.0f;
         float total_cls_loss = 0.0f;
@@ -1953,8 +2015,8 @@ public:
                     }
 
                     // dloss/dlogit_k = chain_grad * probs[k] * (k - decoded_val)
-                    // 归一化: box_weight * wf * taa_w * pos_norm
-                    float gs = chain_grads[reg_idx] * box_weight * wf * taa_w * pos_norm;
+                    // 归一化: box_weight * wf * taa_w * inv_tss
+                    float gs = chain_grads[reg_idx] * box_weight * wf * taa_w * inv_tss;
                     for (int k = 0; k < reg_max && k < 16; ++k) {
                         float dlogit = probs[k] * (static_cast<float>(k) - decoded_val);
                         int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
@@ -2019,36 +2081,30 @@ public:
                         if (ag > 0.0f) dfl_ce_nz++;
                     }
 
-                    float dgs = dfl_weight * wf * taa_w * pos_norm;
+                    float dgs = dfl_weight * wf * taa_w * inv_tss;
                     for (int k = 0; k < reg_max && k < 16; ++k) {
                         int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
                         grad[ap.dfl_base_offset + idx] += dfl_grad[k] * dgs;
                     }
                 }
 
-                // --- 3) BCE 分类损失（仅正样本：目标类 = 1，其他类 = 0）---
-                // gamma=0 等价于纯 BCE，匹配官方 Ultralytics 默认行为
-                int target_cls = gt_classes[gt_idx];
+            }
+            // --- 3) BCE 分类损失（对齐官方：所有 anchor 均计算，含负样本）---
+            // 官方：bce_loss = BCEWithLogitsLoss(pred_scores, target_scores); loss = sum / target_scores_sum
+            // target_scores: 正样本=归一化对齐度（软标签），负样本=0
+            {
                 int cls_base = reg_max * 4;
                 for (int c = 0; c < num_classes; ++c) {
                     int fm_idx = (cls_base + c) * H * W + ap.h * W + ap.w;
-                    float cls_grad = 0.0f;
-                    float tval = (c == target_cls) ? 1.0f : 0.0f;
-                    total_cls_loss += focal_loss(sd[fm_idx], tval, &cls_grad, 0.0f);
-                    // 对齐 Ultralytics：梯度不除 pos_norm，归一化只在 loss 值上
+                    float tval = assignment.target_scores[i * num_classes + c];
+                    // BCE: L = -[t*log(σ) + (1-t)*log(1-σ)], grad = σ - t
+                    float p = 1.0f / (1.0f + std::exp(-sd[fm_idx]));
+                    float cls_loss = -(tval * std::log(std::max(p, 1e-10f)) +
+                                       (1.0f - tval) * std::log(std::max(1.0f - p, 1e-10f)));
+                    total_cls_loss += cls_loss;
+                    float cls_grad = p - tval;
                     grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight;
-                    // 诊断：打印 cls 梯度符号和 logits
-                    if (debug::show_all_debug() && i < 3) {
-                        float p = 1.0f / (1.0f + std::exp(-sd[fm_idx]));
-                        print(MES::_inf, "[CLS-DIAG] anchor[{}] cls={} logit={:.4f} sig={:.4f} target={:.1f} cls_grad_raw={:.6f} cls_grad_applied={:.6f} grad_sign={}",
-                              i, c, sd[fm_idx], p, tval, cls_grad, cls_grad * cls_weight,
-                              (cls_grad * cls_weight > 0) ? "+" : ((cls_grad * cls_weight < 0) ? "-" : "0"));
-                    }
                 }
-
-            } else {
-                // 负样本：target=0，不累积 loss 和梯度
-                // Ultralytics：target_scores=0 掉负样本的 loss 和梯度
             }
         } // end for each anchor
 
@@ -2092,13 +2148,11 @@ public:
         }
 
         // --- 归一化 loss 值（对齐 Ultralytics YOLOv8）---
-        // Ultralytics: loss = BCE.sum() / target_scores_sum
-        //   target_scores_sum ≈ num_pos（TAA 权重归一化后和为1）
-        // box/dfl：仅正样本累积，cls：所有 anchor 累积，三者均除以 num_pos
-        float pos_denom = std::max(num_pos, 1);
-        total_box_loss = total_box_loss / pos_denom * box_weight;
-        total_dfl_loss = total_dfl_loss / pos_denom * dfl_weight;
-        total_cls_loss = total_cls_loss / pos_denom * cls_weight;
+        // Ultralytics: loss = sum() / target_scores_sum
+        // box/dfl：仅正样本累积，cls：所有 anchor 累积，三者均除以 target_scores_sum
+        total_box_loss = total_box_loss * inv_tss * box_weight;
+        total_dfl_loss = total_dfl_loss * inv_tss * dfl_weight;
+        total_cls_loss = total_cls_loss * inv_tss * cls_weight;
 
         // === 诊断：打印 loss 各分量和梯度统计 ===
         if (debug::show_all_debug()) {
@@ -2280,12 +2334,17 @@ public:
 
                     // 对每个边界（左、上、右、下）进行DFL解码
                     for (int reg_idx = 0; reg_idx < 4; ++reg_idx) {
-                        float sum = 0.0f;
-
-                        // Softmax over DFL distribution
+                        float max_val = -1e10f;
                         for (int k = 0; k < reg_max; ++k) {
                             int idx = (reg_idx * reg_max + k) * height * width + h * width + w;
-                            dfl_probs[k] = std::exp(scale_data[idx]);
+                            max_val = std::max(max_val, scale_data[idx]);
+                        }
+                        float sum = 0.0f;
+
+                        // 数值稳定的 Softmax over DFL distribution
+                        for (int k = 0; k < reg_max; ++k) {
+                            int idx = (reg_idx * reg_max + k) * height * width + h * width + w;
+                            dfl_probs[k] = std::exp(scale_data[idx] - max_val);
                             sum += dfl_probs[k];
                         }
 

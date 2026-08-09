@@ -216,7 +216,7 @@ private:
                             int pad_x = (target_width - new_w) / 2;
                             int pad_y = (target_height - new_h) / 2;
 
-                            std::vector<float> resized(flat_size, 0.0f);  // 全零 = black padding
+                            std::vector<float> resized(flat_size, 114.0f / 255.0f);  // 灰色 padding（对齐官方 Ultralytics gray=114）
                             for (int c = 0; c < target_channels; ++c) {
                                 for (int nh = 0; nh < new_h; ++nh) {
                                     int sh = nh * h / new_h;

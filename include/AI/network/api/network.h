@@ -1173,7 +1173,7 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
         int pad_x = (target_w - new_w) / 2;
         int pad_y = (target_h - new_h) / 2;
 
-        std::vector<float> input_tensor(target_c * target_h * target_w, 0.0f);  // 全零 = black padding
+        std::vector<float> input_tensor(target_c * target_h * target_w, 114.0f / 255.0f);  // 灰色 padding（对齐官方 gray=114）
         for (int c = 0; c < target_c; ++c) {
             for (int nh = 0; nh < new_h; ++nh) {
                 int sh = nh * h / new_h;
@@ -1188,8 +1188,18 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
             }
         }
 
-        // ========== 步骤2：模型推理 ==========
+        // ========== 步骤2：模型推理（需要 raw head output 计算 loss，临时开启 training 模式）==========
+        // forward_features 中 detect 层根据 training_ 决定走 forward_training（raw）还是 forward_inference（decoded）
+        // loss 函数需要 raw output（reg_max*4+num_classes 通道），不能用 decoded 检测结果
+        // 注意：run_validation 在 fit() 之后调用，fit() 结束时 training_ = false
+        auto* yolo_net_for_pred = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>();
+        if (yolo_net_for_pred) {
+            yolo_net_for_pred->set_training_mode(true);
+        }
         auto pred = net_ref.predict(input_tensor);
+        if (yolo_net_for_pred) {
+            yolo_net_for_pred->set_training_mode(false);  // 恢复为 fit() 结束时的状态
+        }
         result.processed++;
 
         // ========== 步骤3：计算验证损失（使用和训练相同的 YOLOv8 损失函数）==========
@@ -1280,77 +1290,108 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
         }
 
         // ========== 步骤5：绘制预测框（红色，模型实际检测结果）==========
-        // pred.output 格式: [x1, y1, x2, y2, confidence, class_probs...] × N（NMS 后 xyxy）
-        // 直接解析 xyxy 格式，不经过 parse_detections（它是 xywh 格式）
+        // pred.output 是 raw feature maps（training_=true 时），需要先 decode 再 letterbox 逆变换
         if (AI::network::compatible::yolov8::debug::show_all_debug())
             print(MES::_inf, "[VAL-CHECK] pred.success={} output.size={} num_classes={}",
                   pred.success, pred.output.size(), cfg.num_classes);
         if (pred.success && !pred.output.empty() && cfg.num_classes > 0) {
-            // 手动解析 xyxy 格式: [x1,y1,x2,y2,conf,cls0,cls1,...] × N
-            struct parsed_det { float x1,y1,x2,y2,conf; int cls_id; float max_cls_prob; };
-            std::vector<parsed_det> dets;
-            {
-                size_t stride = 5 + static_cast<size_t>(cfg.num_classes);
-                for (size_t i = 0; i + 4 < pred.output.size(); i += stride) {
-                    parsed_det d;
-                    d.x1 = pred.output[i];
-                    d.y1 = pred.output[i+1];
-                    d.x2 = pred.output[i+2];
-                    d.y2 = pred.output[i+3];
-                    d.conf = pred.output[i+4];
-                    d.max_cls_prob = 0.0f; d.cls_id = 0;
-                    for (int c = 0; c < cfg.num_classes && i+5+c < pred.output.size(); ++c) {
-                        float p = pred.output[i+5+c];
-                        if (p > d.max_cls_prob) { d.max_cls_prob = p; d.cls_id = c; }
-                    }
-                    dets.push_back(d);
-                }
-            }
-            if (AI::network::compatible::yolov8::debug::show_all_debug()) {
-                print(MES::_inf, "[VAL-DIAG] pred.output size={} num_classes={} parsed {} dets",
-                      pred.output.size(), cfg.num_classes, dets.size());
-                for (size_t i = 0; i < std::min<size_t>(5, dets.size()); ++i) {
-                    print(MES::_inf, "  det[{}]: xyxy=({:.1f},{:.1f},{:.1f},{:.1f}) conf={:.4f} cls={}",
-                          i, dets[i].x1, dets[i].y1, dets[i].x2, dets[i].y2, dets[i].conf, dets[i].cls_id);
-                }
-            }
-
-            for (const auto& det : dets) {
-                if (det.conf < 0.25f) continue;
-
-                // letterbox 反算：模型空间 → 原图空间
-                int px1 = static_cast<int>((det.x1 - pad_x) / lb_scale);
-                int py1 = static_cast<int>((det.y1 - pad_y) / lb_scale);
-                int px2 = static_cast<int>((det.x2 - pad_x) / lb_scale);
-                int py2 = static_cast<int>((det.y2 - pad_y) / lb_scale);
-                px1 = std::max(0, std::min(px1, w - 1));
-                py1 = std::max(0, std::min(py1, h - 1));
-                px2 = std::max(0, std::min(px2, w - 1));
-                py2 = std::max(0, std::min(py2, h - 1));
-
-                size_t cidx = static_cast<size_t>(det.cls_id) % pred_colors.size();
-                auto pred_color = pred_colors[cidx];
-                draw_rect(px, w, h, px1, py1, px2, py2, pred_color, 2);
-
-                // 预测标签：class_name + 置信度
-                std::string pred_label;
-                auto it = class_names.find(det.cls_id);
-                if (it != class_names.end())
-                    pred_label = it->second;
-                else
-                    pred_label = "cls" + std::to_string(det.cls_id);
-                pred_label += " " + std::to_string(det.conf).substr(0, 4);
-
-                int ptext_w = static_cast<int>(pred_label.size()) * 6;
-                int plabel_y = py1 - 11;
-                if (plabel_y < 0) plabel_y = py2 + 2;
-                for (int py = plabel_y; py < plabel_y + 9 && py < h; ++py) {
-                    for (int pxpos = px1; pxpos < px1 + ptext_w && pxpos < w; ++pxpos) {
-                        int off = (py * w + pxpos) * 3;
-                        px[off] = 0; px[off+1] = 0; px[off+2] = 0;
+            // 从 yolov8_network 获取检测头参数（decode raw output 用）
+            auto* yolo_net_vis = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>();
+            std::vector<std::tuple<int, int, int>> vis_shapes;
+            std::vector<int> vis_strides = {8, 16, 32};
+            int vis_reg_max = 16;
+            if (yolo_net_vis) {
+                for (const auto& lyr : yolo_net_vis->get_layers()) {
+                    if (lyr.type == AI::network::compatible::yolov8::yolov8_network::layer_type::DETECT) {
+                        auto det_lyr = std::static_pointer_cast<AI::network::compatible::yolov8::layers::detect_head>(lyr.layer_ptr);
+                        vis_shapes = det_lyr->get_input_shapes();
+                        vis_strides = det_lyr->get_config().strides;
+                        vis_reg_max = det_lyr->get_config().reg_max;
+                        break;
                     }
                 }
-                draw_text(px, w, h, px1 + 1, plabel_y + 1, pred_label, pred_color, 1);
+            }
+            if (!vis_shapes.empty()) {
+                // 从 raw output decode 每个 anchor → letterbox 空间检测框
+                struct val_det { float x1,y1,x2,y2,conf; int cls_id; };
+                std::vector<val_det> dets;
+                {
+                    int out_ch = vis_reg_max * 4 + cfg.num_classes;
+                    std::vector<float> safe_out(pred.output.size());
+                    for (size_t i = 0; i < pred.output.size(); ++i)
+                        safe_out[i] = std::max(-10.0f, std::min(10.0f, pred.output[i]));
+                    size_t offset = 0;
+                    for (size_t si = 0; si < vis_shapes.size() && si < vis_strides.size(); ++si) {
+                        int H = std::get<1>(vis_shapes[si]);
+                        int W = std::get<2>(vis_shapes[si]);
+                        int stride = vis_strides[si];
+                        int scale_sz = out_ch * H * W;
+                        if (offset + scale_sz > safe_out.size()) break;
+                        const float* sd = safe_out.data() + offset;
+                        for (int h_ = 0; h_ < H; ++h_) {
+                            for (int w_ = 0; w_ < W; ++w_) {
+                                float ax = static_cast<float>(w_ * stride);
+                                float ay = static_cast<float>(h_ * stride);
+                                auto da = AI::network::compatible::yolov8::layers::detect_head::decode_single_anchor(
+                                    sd, H, W, stride, vis_reg_max, cfg.num_classes,
+                                    static_cast<int>(si), h_, w_, ax, ay);
+                                if (da.max_score < 0.25f) continue;
+                                dets.push_back({da.x1, da.y1, da.x2, da.y2, da.max_score, 0});
+                            }
+                        }
+                        offset += scale_sz;
+                    }
+                }
+                if (AI::network::compatible::yolov8::debug::show_all_debug()) {
+                    print(MES::_inf, "[VAL-DIAG] decoded {} dets from raw output (letterbox space)", dets.size());
+                    for (size_t i = 0; i < std::min<size_t>(5, dets.size()); ++i) {
+                        print(MES::_inf, "  det[{}]: xyxy=({:.1f},{:.1f},{:.1f},{:.1f}) conf={:.4f}",
+                              i, dets[i].x1, dets[i].y1, dets[i].x2, dets[i].y2, dets[i].conf);
+                    }
+                }
+
+                for (const auto& det : dets) {
+                    // letterbox 反算：模型空间 → 原图空间
+                    // decode_single_anchor 输出的坐标在 letterbox 640x640 空间
+                    // 逆变换: orig_coord = (letterbox_coord - pad) / scale
+                    float orig_x1 = (det.x1 - pad_x) / lb_scale;
+                    float orig_y1 = (det.y1 - pad_y) / lb_scale;
+                    float orig_x2 = (det.x2 - pad_x) / lb_scale;
+                    float orig_y2 = (det.y2 - pad_y) / lb_scale;
+                    int px1 = std::max(0, std::min(static_cast<int>(orig_x1), w - 1));
+                    int py1 = std::max(0, std::min(static_cast<int>(orig_y1), h - 1));
+                    int px2 = std::max(0, std::min(static_cast<int>(orig_x2), w - 1));
+                    int py2 = std::max(0, std::min(static_cast<int>(orig_y2), h - 1));
+
+                    if (ix < 3 && AI::network::compatible::yolov8::debug::show_all_debug()) {
+                        print(MES::_inf, "[LB-INV] lb=({:.1f},{:.1f},{:.1f},{:.1f}) scale={:.4f} pad=({},{}) → orig=({:.1f},{:.1f},{:.1f},{:.1f}) → int=({},{},{},{})",
+                              det.x1, det.y1, det.x2, det.y2, lb_scale, pad_x, pad_y,
+                              orig_x1, orig_y1, orig_x2, orig_y2, px1, py1, px2, py2);
+                    }
+
+                    size_t cidx = static_cast<size_t>(det.cls_id) % pred_colors.size();
+                    auto pred_color = pred_colors[cidx];
+                    draw_rect(px, w, h, px1, py1, px2, py2, pred_color, 2);
+
+                    std::string pred_label;
+                    auto it = class_names.find(det.cls_id);
+                    if (it != class_names.end())
+                        pred_label = it->second;
+                    else
+                        pred_label = "cls" + std::to_string(det.cls_id);
+                    pred_label += " " + std::to_string(det.conf).substr(0, 4);
+
+                    int ptext_w = static_cast<int>(pred_label.size()) * 6;
+                    int plabel_y = py1 - 11;
+                    if (plabel_y < 0) plabel_y = py2 + 2;
+                    for (int py = plabel_y; py < plabel_y + 9 && py < h; ++py) {
+                        for (int pxpos = px1; pxpos < px1 + ptext_w && pxpos < w; ++pxpos) {
+                            int off = (py * w + pxpos) * 3;
+                            px[off] = 0; px[off+1] = 0; px[off+2] = 0;
+                        }
+                    }
+                    draw_text(px, w, h, px1 + 1, plabel_y + 1, pred_label, pred_color, 1);
+                }
             }
         }
 
