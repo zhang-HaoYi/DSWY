@@ -42,18 +42,21 @@ public:
         : config_(config) {}
 
     // 执行目标分配
-    // pred_boxes: [N, 4] 预测框集合 (x1, y1, x2, y2)
+    // pred_boxes: [N, 4] 预测框集合 (x1, y1, x2, y2)（解码后，用于IoU计算）
     // gt_boxes: [M, 4] 真实框集合 (x1, y1, x2, y2)
     // pred_scores: [N, num_classes] 每个anchor的各类别预测得分（sigmoid后）
     // gt_classes: [M] 每个GT的类别ID
     // strides: 多尺度步长（用于小GT框扩展，对齐官方 select_candidates_in_gts）
+    // anchor_positions: [N, 2] anchor网格中心位置 (cx, cy)（用于center过滤，对齐官方）
+    //                    为空时回退到 pred_box 中心（旧行为）
     // 返回：分配结果
     assign_result assign(
         const std::vector<std::vector<float>>& pred_boxes,
         const std::vector<std::vector<float>>& gt_boxes,
         const std::vector<std::vector<float>>& pred_scores,
         const std::vector<int>& gt_classes,
-        const std::vector<int>& strides = {}
+        const std::vector<int>& strides = {},
+        const std::vector<std::pair<float, float>>& anchor_positions = {}
     ) {
         assign_result result;
         const int num_pred = static_cast<int>(pred_boxes.size());
@@ -94,16 +97,24 @@ public:
         }
 
         // 1. anchor-in-GT 过滤（对齐官方 select_candidates_in_gts）
-        // 仅选择 anchor 中心落在（扩展后的）GT 框内部的候选
+        // 官方：使用 anchor 网格位置（固定几何位置）做 center 过滤
+        // 而非解码后的 pred_box 中心（训练时会漂移）
         std::vector<std::vector<bool>> in_gt_mask(num_pred, std::vector<bool>(num_gt, false));
         for (int i = 0; i < num_pred; ++i) {
-            float pred_cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
-            float pred_cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
+            // 优先使用 anchor 网格位置（对齐官方），回退到 pred_box 中心
+            float filter_cx, filter_cy;
+            if (!anchor_positions.empty() && i < static_cast<int>(anchor_positions.size())) {
+                filter_cx = anchor_positions[i].first;
+                filter_cy = anchor_positions[i].second;
+            } else {
+                filter_cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
+                filter_cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
+            }
             for (int j = 0; j < num_gt; ++j) {
-                in_gt_mask[i][j] = (pred_cx >= gt_processed[j][0]) &&
-                                   (pred_cx <= gt_processed[j][2]) &&
-                                   (pred_cy >= gt_processed[j][1]) &&
-                                   (pred_cy <= gt_processed[j][3]);
+                in_gt_mask[i][j] = (filter_cx >= gt_processed[j][0]) &&
+                                   (filter_cx <= gt_processed[j][2]) &&
+                                   (filter_cy >= gt_processed[j][1]) &&
+                                   (filter_cy <= gt_processed[j][3]);
             }
         }
 
