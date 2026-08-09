@@ -100,10 +100,10 @@ public:
             float pred_cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
             float pred_cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
             for (int j = 0; j < num_gt; ++j) {
-                in_gt_mask[i][j] = (pred_cx > gt_processed[j][0] + config_.eps) &&
-                                   (pred_cx < gt_processed[j][2] - config_.eps) &&
-                                   (pred_cy > gt_processed[j][1] + config_.eps) &&
-                                   (pred_cy < gt_processed[j][3] - config_.eps);
+                in_gt_mask[i][j] = (pred_cx >= gt_processed[j][0]) &&
+                                   (pred_cx <= gt_processed[j][2]) &&
+                                   (pred_cy >= gt_processed[j][1]) &&
+                                   (pred_cy <= gt_processed[j][3]);
             }
         }
 
@@ -143,13 +143,26 @@ public:
 
         // 4. 为每个GT选择Top-K个最对齐的预测框（仅限 anchor-in-GT）
         std::vector<bool> is_assigned(num_pred, false);
+        // 诊断：统计每GT的候选数（仅打印一次）
+        static bool taa_diag_printed = false;
 
         for (int gt_idx = 0; gt_idx < num_gt; ++gt_idx) {
             std::vector<std::pair<float, int>> candidates;
+            int in_gt_count = 0;
             for (int pred_idx = 0; pred_idx < num_pred; ++pred_idx) {
                 if (in_gt_mask[pred_idx][gt_idx]) {
                     candidates.push_back({alignment_matrix[pred_idx][gt_idx], pred_idx});
+                    in_gt_count++;
                 }
+            }
+            if (!taa_diag_printed) {
+                float gt_w = gt_boxes[gt_idx][2] - gt_boxes[gt_idx][0];
+                float gt_h = gt_boxes[gt_idx][3] - gt_boxes[gt_idx][1];
+                float ext_w = gt_processed[gt_idx][2] - gt_processed[gt_idx][0];
+                float ext_h = gt_processed[gt_idx][3] - gt_processed[gt_idx][1];
+                printf("[TAA-DIAG] gt[%d]: orig=%.0fx%.0f ext=%.0fx%.0f in_gt_candidates=%d/%d topk=%d strides=%s\n",
+                       gt_idx, gt_w, gt_h, ext_w, ext_h, in_gt_count, num_pred, config_.topk,
+                       strides.empty() ? "empty" : "ok");
             }
 
             std::sort(candidates.begin(), candidates.end(),
@@ -171,8 +184,9 @@ public:
                 }
             }
         }
+        taa_diag_printed = true;
 
-        // 4. 统计正负样本数量
+        // 5. 统计正负样本数量
         result.num_pos = 0;
         for (int i = 0; i < num_pred; ++i) {
             if (result.assigned_gt_inds[i] >= 0) {
@@ -182,7 +196,7 @@ public:
             }
         }
 
-        // 5. 归一化权重 + 填充 target_scores
+        // 6. 归一化权重 + 填充 target_scores
         if (result.num_pos > 0) {
             float weight_sum = 0.0f;
             for (int i = 0; i < num_pred; ++i) {
