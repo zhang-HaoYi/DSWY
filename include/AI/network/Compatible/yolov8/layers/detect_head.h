@@ -62,8 +62,8 @@ struct detect_config {
     bool training = false;         // 训练模式
 
     // 后处理参数（推理时使用）
-    float conf_threshold = 0.25f;  // 置信度阈值
-    float iou_threshold = 0.45f;   // NMS IoU 阈值
+    float conf_threshold = 0.25f;  // 置信度阈值（官方 predict=0.25, val=0.001）
+    float iou_threshold = 0.7f;    // NMS IoU 阈值（官方 0.7）
     int max_detections = 300;      // 最大检测数（Top-K，0=不限制）
 };
 
