@@ -18,7 +18,7 @@ namespace yolov8 {
 
 // 目标分配器配置
 struct target_assign_config {
-    int topk = 10;              // 每个GT选择的正样本数（YOLOv8官方默认 tal_topk=10）
+    int topk = 13;              // 每个GT选择的正样本数（YOLOv8官方值）
     float box_weight = 7.5f;    // 边界框损失权重
     float cls_weight = 0.5f;    // 分类损失权重（官方标准，从2.0降到0.5）
     float dfl_weight = 1.5f;    // DFL损失权重
