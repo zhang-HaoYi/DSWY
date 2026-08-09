@@ -46,12 +46,14 @@ public:
     // gt_boxes: [M, 4] 真实框集合 (x1, y1, x2, y2)
     // pred_scores: [N, num_classes] 每个anchor的各类别预测得分（sigmoid后）
     // gt_classes: [M] 每个GT的类别ID
+    // strides: 多尺度步长（用于小GT框扩展，对齐官方 select_candidates_in_gts）
     // 返回：分配结果
     assign_result assign(
         const std::vector<std::vector<float>>& pred_boxes,
         const std::vector<std::vector<float>>& gt_boxes,
         const std::vector<std::vector<float>>& pred_scores,
-        const std::vector<int>& gt_classes
+        const std::vector<int>& gt_classes,
+        const std::vector<int>& strides = {}
     ) {
         assign_result result;
         const int num_pred = static_cast<int>(pred_boxes.size());
@@ -71,7 +73,41 @@ public:
             return result;
         }
 
-        // 1. 计算IoU矩阵 [num_pred, num_gt]
+        // 0. 预处理 GT 框：小 GT 框扩展到最小步长（对齐官方 select_candidates_in_gts）
+        // 官方：gt_wh < stride[0] 时扩展到 stride_val（stride[1]），防止极小目标无正样本
+        std::vector<std::vector<float>> gt_processed = gt_boxes;
+        const float stride_min = strides.empty() ? 8.0f : static_cast<float>(strides[0]);
+        const float stride_val = (strides.size() > 1) ? static_cast<float>(strides[1]) : stride_min;
+        for (int j = 0; j < num_gt; ++j) {
+            float gt_w = gt_processed[j][2] - gt_processed[j][0];
+            float gt_h = gt_processed[j][3] - gt_processed[j][1];
+            float gt_cx = (gt_processed[j][0] + gt_processed[j][2]) * 0.5f;
+            float gt_cy = (gt_processed[j][1] + gt_processed[j][3]) * 0.5f;
+            if (gt_w < stride_min) {
+                gt_processed[j][0] = gt_cx - stride_val * 0.5f;
+                gt_processed[j][2] = gt_cx + stride_val * 0.5f;
+            }
+            if (gt_h < stride_min) {
+                gt_processed[j][1] = gt_cy - stride_val * 0.5f;
+                gt_processed[j][3] = gt_cy + stride_val * 0.5f;
+            }
+        }
+
+        // 1. anchor-in-GT 过滤（对齐官方 select_candidates_in_gts）
+        // 仅选择 anchor 中心落在（扩展后的）GT 框内部的候选
+        std::vector<std::vector<bool>> in_gt_mask(num_pred, std::vector<bool>(num_gt, false));
+        for (int i = 0; i < num_pred; ++i) {
+            float pred_cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
+            float pred_cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
+            for (int j = 0; j < num_gt; ++j) {
+                in_gt_mask[i][j] = (pred_cx > gt_processed[j][0] + config_.eps) &&
+                                   (pred_cx < gt_processed[j][2] - config_.eps) &&
+                                   (pred_cy > gt_processed[j][1] + config_.eps) &&
+                                   (pred_cy < gt_processed[j][3] - config_.eps);
+            }
+        }
+
+        // 2. 计算IoU矩阵 [num_pred, num_gt]
         std::vector<std::vector<float>> iou_matrix(num_pred, std::vector<float>(num_gt, 0.0f));
         for (int i = 0; i < num_pred; ++i) {
             for (int j = 0; j < num_gt; ++j) {
@@ -79,15 +115,15 @@ public:
             }
         }
 
-        // 2. 计算对齐度矩阵 [num_pred, num_gt]
+        // 3. 计算对齐度矩阵 [num_pred, num_gt]
         // 对齐度 = sqrt(IoU × 分类得分) × 中心距离先验
         std::vector<std::vector<float>> alignment_matrix(num_pred, std::vector<float>(num_gt, 0.0f));
         for (int i = 0; i < num_pred; ++i) {
             float pred_cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
             float pred_cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
             for (int j = 0; j < num_gt; ++j) {
+                if (!in_gt_mask[i][j]) continue;  // 不在 GT 框内的候选对齐度为 0
                 float iou = iou_matrix[i][j];
-                // 取 GT 类别对应的预测得分（对齐官方 TAA）
                 int gt_cls = (j < static_cast<int>(gt_classes.size())) ? gt_classes[j] : 0;
                 float score = 0.0f;
                 if (gt_cls >= 0 && gt_cls < nc && i < static_cast<int>(pred_scores.size())) {
@@ -105,20 +141,22 @@ public:
             }
         }
 
-        // 3. 为每个GT选择Top-K个最对齐的预测框
+        // 4. 为每个GT选择Top-K个最对齐的预测框（仅限 anchor-in-GT）
         std::vector<bool> is_assigned(num_pred, false);
 
         for (int gt_idx = 0; gt_idx < num_gt; ++gt_idx) {
-            std::vector<std::pair<float, int>> alignment_list;
+            std::vector<std::pair<float, int>> candidates;
             for (int pred_idx = 0; pred_idx < num_pred; ++pred_idx) {
-                alignment_list.push_back({alignment_matrix[pred_idx][gt_idx], pred_idx});
+                if (in_gt_mask[pred_idx][gt_idx]) {
+                    candidates.push_back({alignment_matrix[pred_idx][gt_idx], pred_idx});
+                }
             }
 
-            std::sort(alignment_list.begin(), alignment_list.end(),
+            std::sort(candidates.begin(), candidates.end(),
                 [](const auto& a, const auto& b) { return a.first > b.first; });
 
             int assigned_count = 0;
-            for (const auto& [align_score, pred_idx] : alignment_list) {
+            for (const auto& [align_score, pred_idx] : candidates) {
                 if (assigned_count >= config_.topk) break;
 
                 float iou = iou_matrix[pred_idx][gt_idx];

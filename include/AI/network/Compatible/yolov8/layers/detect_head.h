@@ -1838,7 +1838,7 @@ public:
             int adaptive_topk = std::min(13, std::max(5, 5 + (num_classes - 1) / 4));
             task_aligned_assigner assigner{target_assign_config(adaptive_topk,
                 box_weight, cls_weight, dfl_weight)};
-            assignment = assigner.assign(pred_boxes, gt_boxes, pred_scores, gt_classes);
+            assignment = assigner.assign(pred_boxes, gt_boxes, pred_scores, gt_classes, strides);
         }
 
         // === TAL 停滞检测：索引僵死 → 注入噪声打破局部极小值 ===
