@@ -120,11 +120,22 @@ public:
 
         // 2. 计算IoU矩阵 [num_pred, num_gt]
         std::vector<std::vector<float>> iou_matrix(num_pred, std::vector<float>(num_gt, 0.0f));
+        // 诊断：打印首个GT的IoU计算详情（前5个通过center过滤的anchor）
+        static bool iou_diag_printed = false;
+        int iou_diag_count = 0;
         for (int i = 0; i < num_pred; ++i) {
             for (int j = 0; j < num_gt; ++j) {
                 iou_matrix[i][j] = compute_iou(pred_boxes[i], gt_boxes[j]);
+                if (!iou_diag_printed && j == 0 && in_gt_mask[i][j] && iou_diag_count < 5) {
+                    printf("[TAA-IOU-DIAG] pred[%d]=(%.1f,%.1f,%.1f,%.1f) gt[%d]=(%.1f,%.1f,%.1f,%.1f) iou=%.6f\n",
+                           i, pred_boxes[i][0], pred_boxes[i][1], pred_boxes[i][2], pred_boxes[i][3],
+                           j, gt_boxes[j][0], gt_boxes[j][1], gt_boxes[j][2], gt_boxes[j][3],
+                           iou_matrix[i][j]);
+                    iou_diag_count++;
+                }
             }
         }
+        if (!iou_diag_printed && iou_diag_count > 0) iou_diag_printed = true;
 
         // 3. 计算对齐度矩阵 [num_pred, num_gt]
         // 对齐官方 Ultralytics TAA: align_metric = score^α * iou^β (α=1.0, β=6.0)

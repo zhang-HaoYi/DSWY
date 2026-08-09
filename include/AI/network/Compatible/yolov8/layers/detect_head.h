@@ -1836,15 +1836,22 @@ public:
             assignment.num_pos = 0;
             assignment.num_neg = static_cast<int>(total_anchors);
         } else {
-            // 构建 anchor 网格 box（对齐官方：IoU 基于 anchor 几何尺寸，非解码预测）
+            // 构建 anchor 网格 box（对齐官方 Ultralytics）
+            // 官方 anchor 网格位置 = grid cell 中心: (w*stride + stride/2, h*stride + stride/2)
+            // 官方 anchor 网格 box = center ± stride/2 → 尺寸 stride×stride
+            // center 过滤仍使用 grid 交点 (w*stride, h*stride)（旧行为兼容）
             std::vector<std::vector<float>> anchor_grid_boxes(total_anchors, std::vector<float>(4));
             std::vector<std::pair<float, float>> anchor_grid_pos(total_anchors);
             for (size_t ai = 0; ai < total_anchors; ++ai) {
-                float ax = anchor_pos[ai].anchor_x;
-                float ay = anchor_pos[ai].anchor_y;
+                float grid_x = anchor_pos[ai].anchor_x;  // = w * stride (grid 交点)
+                float grid_y = anchor_pos[ai].anchor_y;  // = h * stride
                 float half_s = anchor_pos[ai].stride * 0.5f;
-                anchor_grid_boxes[ai] = {ax - half_s, ay - half_s, ax + half_s, ay + half_s};
-                anchor_grid_pos[ai] = {ax, ay};
+                // anchor 网格 box: center 偏移半个 stride → stride×stride box
+                anchor_grid_boxes[ai] = {grid_x, grid_y,
+                                         grid_x + anchor_pos[ai].stride,
+                                         grid_y + anchor_pos[ai].stride};
+                // center 过滤使用 grid cell 中心（对齐 anchor 网格 box 中心）
+                anchor_grid_pos[ai] = {grid_x + half_s, grid_y + half_s};
             }
             // 自适应 topk：nc=1→5, nc=20→10, nc>=40→13
             int adaptive_topk = std::max(13, 5 + (num_classes - 1) / 4);
