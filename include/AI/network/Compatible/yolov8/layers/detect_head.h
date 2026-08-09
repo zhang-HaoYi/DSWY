@@ -1824,6 +1824,8 @@ public:
         if (total_anchors == 0) return 0.0f;
 
         // --- TaskAlignedAssigner 目标分配（对齐官方 Ultralytics） ---
+        // 对齐官方：TAA 使用 anchor 网格 box 做 IoU + center 过滤，用 pred_scores 做对齐度
+        // 解码后 pred_boxes 仅用于 CIoU loss 计算，不参与目标分配
         assign_result assignment;
         if (target_num == 0) {
             assignment.assigned_gt_inds.assign(total_anchors, -1);
@@ -1834,16 +1836,21 @@ public:
             assignment.num_pos = 0;
             assignment.num_neg = static_cast<int>(total_anchors);
         } else {
-            // 构建 anchor 网格位置（对齐官方 select_candidates_in_gts：用网格位置做 center 过滤）
+            // 构建 anchor 网格 box（对齐官方：IoU 基于 anchor 几何尺寸，非解码预测）
+            std::vector<std::vector<float>> anchor_grid_boxes(total_anchors, std::vector<float>(4));
             std::vector<std::pair<float, float>> anchor_grid_pos(total_anchors);
             for (size_t ai = 0; ai < total_anchors; ++ai) {
-                anchor_grid_pos[ai] = {anchor_pos[ai].anchor_x, anchor_pos[ai].anchor_y};
+                float ax = anchor_pos[ai].anchor_x;
+                float ay = anchor_pos[ai].anchor_y;
+                float half_s = anchor_pos[ai].stride * 0.5f;
+                anchor_grid_boxes[ai] = {ax - half_s, ay - half_s, ax + half_s, ay + half_s};
+                anchor_grid_pos[ai] = {ax, ay};
             }
             // 自适应 topk：nc=1→5, nc=20→10, nc>=40→13
             int adaptive_topk = std::max(13, 5 + (num_classes - 1) / 4);
             task_aligned_assigner assigner{target_assign_config(adaptive_topk,
                 box_weight, cls_weight, dfl_weight)};
-            assignment = assigner.assign(pred_boxes, gt_boxes, pred_scores, gt_classes, strides, anchor_grid_pos);
+            assignment = assigner.assign(anchor_grid_boxes, gt_boxes, pred_scores, gt_classes, strides, anchor_grid_pos);
         }
 
         // === TAL 停滞检测：索引僵死 → 注入噪声打破局部极小值 ===

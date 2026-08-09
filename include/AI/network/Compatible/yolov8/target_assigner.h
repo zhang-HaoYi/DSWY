@@ -127,28 +127,29 @@ public:
         }
 
         // 3. 计算对齐度矩阵 [num_pred, num_gt]
-        // 对齐度 = sqrt(IoU × 分类得分) × 中心距离先验
+        // 对齐官方 Ultralytics TAA: align_metric = score^α * iou^β (α=1.0, β=6.0)
+        // 使用 anchor 网格位置（而非解码后 pred_box）计算 center distance（如有传入）
         std::vector<std::vector<float>> alignment_matrix(num_pred, std::vector<float>(num_gt, 0.0f));
         for (int i = 0; i < num_pred; ++i) {
-            float pred_cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
-            float pred_cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
+            // 使用 anchor 网格位置（固定几何位置），回退到 pred_box 中心
+            float filter_cx, filter_cy;
+            if (!anchor_positions.empty() && i < static_cast<int>(anchor_positions.size())) {
+                filter_cx = anchor_positions[i].first;
+                filter_cy = anchor_positions[i].second;
+            } else {
+                filter_cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
+                filter_cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
+            }
             for (int j = 0; j < num_gt; ++j) {
-                if (!in_gt_mask[i][j]) continue;  // 不在 GT 框内的候选对齐度为 0
+                if (!in_gt_mask[i][j]) continue;
                 float iou = iou_matrix[i][j];
                 int gt_cls = (j < static_cast<int>(gt_classes.size())) ? gt_classes[j] : 0;
                 float score = 0.0f;
                 if (gt_cls >= 0 && gt_cls < nc && i < static_cast<int>(pred_scores.size())) {
                     score = pred_scores[i][gt_cls];
                 }
-                float gt_cx = (gt_boxes[j][0] + gt_boxes[j][2]) * 0.5f;
-                float gt_cy = (gt_boxes[j][1] + gt_boxes[j][3]) * 0.5f;
-                float gt_w = gt_boxes[j][2] - gt_boxes[j][0];
-                float gt_h = gt_boxes[j][3] - gt_boxes[j][1];
-                float norm_dist = std::sqrt((pred_cx - gt_cx) * (pred_cx - gt_cx) +
-                                            (pred_cy - gt_cy) * (pred_cy - gt_cy)) /
-                                  std::max(gt_w + gt_h, 1.0f);
-                float center_prior = std::exp(-2.0f * norm_dist);
-                alignment_matrix[i][j] = std::sqrt(iou * score + config_.eps) * center_prior;
+                // 官方对齐度: score^α * iou^β (α=1.0, β=6.0)
+                alignment_matrix[i][j] = std::pow(score, config_.alpha) * std::pow(iou + config_.eps, config_.beta);
             }
         }
 
