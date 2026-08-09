@@ -1251,7 +1251,102 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
             }
         }
 
-        // ========== 步骤4：绘制GT框（绿色）==========
+        // ========== 步骤4：收集预测框（先decode，后绘制）==========
+        // pred.output 是 raw feature maps（training_=true 时），需要先 decode 再 letterbox 逆变换
+        struct val_det { float x1,y1,x2,y2,conf; int cls_id; };
+        std::vector<val_det> dets;
+        if (AI::network::compatible::yolov8::debug::show_all_debug())
+            print(MES::_inf, "[VAL-CHECK] pred.success={} output.size={} num_classes={}",
+                  pred.success, pred.output.size(), cfg.num_classes);
+        if (pred.success && !pred.output.empty() && cfg.num_classes > 0) {
+            // 从 yolov8_network 获取检测头参数（decode raw output 用）
+            auto* yolo_net_vis = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>();
+            std::vector<std::tuple<int, int, int>> vis_shapes;
+            std::vector<int> vis_strides = {8, 16, 32};
+            int vis_reg_max = 16;
+            if (yolo_net_vis) {
+                for (const auto& lyr : yolo_net_vis->get_layers()) {
+                    if (lyr.type == AI::network::compatible::yolov8::yolov8_network::layer_type::DETECT) {
+                        auto det_lyr = std::static_pointer_cast<AI::network::compatible::yolov8::layers::detect_head>(lyr.layer_ptr);
+                        vis_shapes = det_lyr->get_input_shapes();
+                        vis_strides = det_lyr->get_config().strides;
+                        vis_reg_max = det_lyr->get_config().reg_max;
+                        break;
+                    }
+                }
+            }
+            if (!vis_shapes.empty()) {
+                int out_ch = vis_reg_max * 4 + cfg.num_classes;
+                std::vector<float> safe_out(pred.output.size());
+                for (size_t i = 0; i < pred.output.size(); ++i)
+                    safe_out[i] = std::max(-10.0f, std::min(10.0f, pred.output[i]));
+                size_t offset = 0;
+                for (size_t si = 0; si < vis_shapes.size() && si < vis_strides.size(); ++si) {
+                    int H = std::get<1>(vis_shapes[si]);
+                    int W = std::get<2>(vis_shapes[si]);
+                    int stride = vis_strides[si];
+                    int scale_sz = out_ch * H * W;
+                    if (offset + scale_sz > safe_out.size()) break;
+                    const float* sd = safe_out.data() + offset;
+                    for (int h_ = 0; h_ < H; ++h_) {
+                        for (int w_ = 0; w_ < W; ++w_) {
+                            float ax = static_cast<float>(w_ * stride);
+                            float ay = static_cast<float>(h_ * stride);
+                            auto da = AI::network::compatible::yolov8::layers::detect_head::decode_single_anchor(
+                                sd, H, W, stride, vis_reg_max, cfg.num_classes,
+                                static_cast<int>(si), h_, w_, ax, ay);
+                            if (da.max_score < 0.25f) continue;
+                            dets.push_back({da.x1, da.y1, da.x2, da.y2, da.max_score, 0});
+                        }
+                    }
+                    offset += scale_sz;
+                }
+            }
+        }
+
+        // ========== 步骤5：先绘制预测框（红色，粗线）==========
+        for (const auto& det : dets) {
+            // letterbox 反算：模型空间 → 原图空间
+            float orig_x1 = (det.x1 - pad_x) / lb_scale;
+            float orig_y1 = (det.y1 - pad_y) / lb_scale;
+            float orig_x2 = (det.x2 - pad_x) / lb_scale;
+            float orig_y2 = (det.y2 - pad_y) / lb_scale;
+            int px1 = std::max(0, std::min(static_cast<int>(orig_x1), w - 1));
+            int py1 = std::max(0, std::min(static_cast<int>(orig_y1), h - 1));
+            int px2 = std::max(0, std::min(static_cast<int>(orig_x2), w - 1));
+            int py2 = std::max(0, std::min(static_cast<int>(orig_y2), h - 1));
+
+            if (ix < 3 && AI::network::compatible::yolov8::debug::show_all_debug()) {
+                print(MES::_inf, "[LB-INV] lb=({:.1f},{:.1f},{:.1f},{:.1f}) scale={:.4f} pad=({},{}) → orig=({:.1f},{:.1f},{:.1f},{:.1f}) → int=({},{},{},{})",
+                      det.x1, det.y1, det.x2, det.y2, lb_scale, pad_x, pad_y,
+                      orig_x1, orig_y1, orig_x2, orig_y2, px1, py1, px2, py2);
+            }
+
+            size_t cidx = static_cast<size_t>(det.cls_id) % pred_colors.size();
+            auto pred_color = pred_colors[cidx];
+            draw_rect(px, w, h, px1, py1, px2, py2, pred_color, 4);  // 预测框更粗(4)
+
+            std::string pred_label;
+            auto it = class_names.find(det.cls_id);
+            if (it != class_names.end())
+                pred_label = it->second;
+            else
+                pred_label = "cls" + std::to_string(det.cls_id);
+            pred_label += " " + std::to_string(det.conf).substr(0, 4);
+
+            int ptext_w = static_cast<int>(pred_label.size()) * 6;
+            int plabel_y = py1 - 11;
+            if (plabel_y < 0) plabel_y = py2 + 2;
+            for (int py = plabel_y; py < plabel_y + 9 && py < h; ++py) {
+                for (int pxpos = px1; pxpos < px1 + ptext_w && pxpos < w; ++pxpos) {
+                    int off = (py * w + pxpos) * 3;
+                    px[off] = 0; px[off+1] = 0; px[off+2] = 0;
+                }
+            }
+            draw_text(px, w, h, px1 + 1, plabel_y + 1, pred_label, pred_color, 1);
+        }
+
+        // ========== 步骤6：后绘制GT框（绿色，细线，覆盖在预测框上方）==========
         for (const auto& bx : ii.boxes) {
             int ci = static_cast<int>(bx[0]);
             int x1 = static_cast<int>(bx[1]);
@@ -1259,7 +1354,7 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
             int x2 = static_cast<int>(bx[1] + bx[3]);
             int y2 = static_cast<int>(bx[2] + bx[4]);
             auto color = gt_colors[ci % gt_colors.size()];
-            draw_rect(px, w, h, x1, y1, x2, y2, color, 3);
+            draw_rect(px, w, h, x1, y1, x2, y2, color, 2);  // GT框更细(2)
 
             // 绘制GT标签
             std::string label;
@@ -1288,8 +1383,6 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
             }
             draw_text(px, w, h, label_x + 1, label_y + 1, label, color, 1);
         }
-
-        // ========== 步骤5：绘制预测框（红色，模型实际检测结果）==========
         // pred.output 是 raw feature maps（training_=true 时），需要先 decode 再 letterbox 逆变换
         if (AI::network::compatible::yolov8::debug::show_all_debug())
             print(MES::_inf, "[VAL-CHECK] pred.success={} output.size={} num_classes={}",
