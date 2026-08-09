@@ -138,8 +138,7 @@ public:
         if (!iou_diag_printed && iou_diag_count > 0) iou_diag_printed = true;
 
         // 3. 计算对齐度矩阵 [num_pred, num_gt]
-        // 对齐官方 Ultralytics TAA: align_metric = score^α * iou^β (α=1.0, β=6.0)
-        // 使用 anchor 网格位置（而非解码后 pred_box）计算 center distance（如有传入）
+        // 对齐官方 Ultralytics TAA: align_metric = score^α * iou^β (α=1.0, β=0.5)
         std::vector<std::vector<float>> alignment_matrix(num_pred, std::vector<float>(num_gt, 0.0f));
         for (int i = 0; i < num_pred; ++i) {
             // 使用 anchor 网格位置（固定几何位置），回退到 pred_box 中心

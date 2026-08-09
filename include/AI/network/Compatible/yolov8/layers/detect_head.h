@@ -1836,28 +1836,18 @@ public:
             assignment.num_pos = 0;
             assignment.num_neg = static_cast<int>(total_anchors);
         } else {
-            // 构建 anchor 网格 box（对齐官方 Ultralytics）
-            // 官方 anchor box 以 grid cell 中心为中心，尺寸 = stride × stride
-            // center = (w*stride + stride/2, h*stride + stride/2)
-            // box = center ± stride/2
-            std::vector<std::vector<float>> anchor_grid_boxes(total_anchors, std::vector<float>(4));
+            // 构建 anchor 网格位置（对齐官方 Ultralytics）
+            // 官方 TAA: center 过滤用 anchor 网格位置，IoU/对齐度用解码后 pred box
+            // anchor 网格位置 = (w*stride, h*stride)（grid 交点像素坐标）
             std::vector<std::pair<float, float>> anchor_grid_pos(total_anchors);
             for (size_t ai = 0; ai < total_anchors; ++ai) {
-                float ax = anchor_pos[ai].anchor_x;  // = w * stride (grid 交点)
-                float ay = anchor_pos[ai].anchor_y;  // = h * stride
-                float half_s = anchor_pos[ai].stride * 0.5f;
-                // anchor 网格 box 中心偏移半个 stride → stride×stride box
-                float cx = ax + half_s;
-                float cy = ay + half_s;
-                anchor_grid_boxes[ai] = {cx - half_s, cy - half_s, cx + half_s, cy + half_s};
-                // center 过滤使用 grid 交点（旧行为兼容）
-                anchor_grid_pos[ai] = {ax, ay};
+                anchor_grid_pos[ai] = {anchor_pos[ai].anchor_x, anchor_pos[ai].anchor_y};
             }
             // 自适应 topk：nc=1→5, nc=20→10, nc>=40→13
             int adaptive_topk = std::max(13, 5 + (num_classes - 1) / 4);
             task_aligned_assigner assigner{target_assign_config(adaptive_topk,
                 box_weight, cls_weight, dfl_weight)};
-            assignment = assigner.assign(anchor_grid_boxes, gt_boxes, pred_scores, gt_classes, strides, anchor_grid_pos);
+            assignment = assigner.assign(pred_boxes, gt_boxes, pred_scores, gt_classes, strides, anchor_grid_pos);
         }
 
         // === TAL 停滞检测：索引僵死 → 注入噪声打破局部极小值 ===
