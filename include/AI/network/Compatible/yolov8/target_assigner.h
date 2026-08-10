@@ -235,9 +235,7 @@ public:
             }
         }
 
-        // 6. 归一化权重 + 填充 target_scores（对齐 Ultralytics 官方）
-        // 官方：target_scores = 原始对齐度分数（不归一化），用于 BCE target 和 loss 归一化
-        // 官方：assigned_gt_weights 归一化后用于 DFL/box 加权（Σ=1）
+        // 6. 归一化权重 + 填充 target_scores
         if (result.num_pos > 0) {
             float weight_sum = 0.0f;
             for (int i = 0; i < num_pred; ++i) {
@@ -248,15 +246,14 @@ public:
             if (weight_sum > config_.eps) {
                 for (int i = 0; i < num_pred; ++i) {
                     if (result.assigned_gt_inds[i] >= 0) {
-                        // target_scores = 原始对齐度（归一化前的值）
-                        // 用于 BCE target：正样本 target=对齐度，负样本 target=0
+                        result.assigned_gt_weights[i] /= weight_sum;
+                        // 填充 target_scores：正样本对应类 = 归一化权重
                         int gi = result.assigned_gt_inds[i];
                         int gt_cls = (gi < static_cast<int>(gt_classes.size())) ? gt_classes[gi] : 0;
                         if (gt_cls >= 0 && gt_cls < nc) {
                             result.target_scores[static_cast<size_t>(i) * nc + gt_cls] =
-                                result.assigned_gt_weights[i];  // 还原原始对齐度
+                                result.assigned_gt_weights[i];
                         }
-                        result.assigned_gt_weights[i] /= weight_sum;  // 归一化用于 DFL/box 加权
                     }
                 }
             }
