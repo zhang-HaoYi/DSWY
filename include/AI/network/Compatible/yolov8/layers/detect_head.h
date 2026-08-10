@@ -2208,11 +2208,10 @@ public:
                         total_cls_loss += cls_loss * taa_weight;
                         grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_tss;
                     } else {
-                        // 负样本：统一用 inv_tss 归一化（对齐 Ultralytics 官方）
-                        // 官方：bce_loss.sum() / target_scores_sum，所有anchor统一除 target_scores_sum
+                        // 负样本：loss 和梯度均按 total_anchors 归一化
                         float cls_loss = -std::log(std::max(1.0f - p, 1e-10f));
                         total_neg_cls_loss += cls_loss;
-                        grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_tss;
+                        grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_anchors;
                     }
                 }
             }
@@ -2258,10 +2257,11 @@ public:
         }
 
         // --- 归一化 loss 值（对齐 Ultralytics YOLOv8）---
-        // 官方：bce_loss.sum() / target_scores_sum，所有anchor统一除 target_scores_sum
+        // box/dfl：仅正样本，除以 target_scores_sum（与官方一致）
+        // cls：正样本除以 target_scores_sum，负样本除以 total_anchors（防止梯度放大）
         total_box_loss = total_box_loss * inv_tss * box_weight;
         total_dfl_loss = total_dfl_loss * inv_tss * dfl_weight;
-        total_cls_loss = (total_cls_loss + total_neg_cls_loss) * inv_tss * cls_weight;
+        total_cls_loss = (total_cls_loss * inv_tss + total_neg_cls_loss * inv_anchors) * cls_weight;
 
         // === 诊断：打印 loss 各分量和梯度统计 ===
         if (debug::show_all_debug()) {
