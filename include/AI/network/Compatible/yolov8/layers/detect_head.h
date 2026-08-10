@@ -2208,11 +2208,10 @@ public:
                         total_cls_loss += cls_loss * taa_weight;
                         grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_tss;
                     } else {
-                        // 负样本：loss 按 total_anchors 归一化（保持 loss 值稳定）
-                        // 梯度改用 inv_tss（对齐官方：所有anchor统一除target_scores_sum）
+                        // 负样本：loss 和梯度均按 total_anchors 归一化
                         float cls_loss = -std::log(std::max(1.0f - p, 1e-10f));
                         total_neg_cls_loss += cls_loss;
-                        grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_tss;
+                        grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_anchors;
                     }
                 }
             }
