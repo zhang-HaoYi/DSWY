@@ -2015,8 +2015,7 @@ public:
         float inv_anchors = 1.0f / std::max(static_cast<float>(total_anchors), 1.0f);
 
         float total_box_loss = 0.0f;
-        float total_cls_loss = 0.0f;      // 正样本 cls loss（归一化用 inv_tss）
-        float total_neg_cls_loss = 0.0f;  // 负样本 cls loss（归一化用 1/total_anchors）
+        float total_cls_loss = 0.0f;      // 所有anchor的BCE loss（对齐官方：target=对齐度）
         float total_dfl_loss = 0.0f;
         float dfl_ce_grad_sum = 0.0f, dfl_ce_grad_max = 0.0f; size_t dfl_ce_nz = 0;
 
@@ -2193,26 +2192,21 @@ public:
                 int cls_base = reg_max * 4;
                 bool is_pos = (assignment.assigned_gt_inds[i] >= 0);
                 int gt_cls = is_pos ? gt_classes[assignment.assigned_gt_inds[i]] : -1;
-                float taa_weight = assignment.assigned_gt_weights[i];  // TAA 归一化权重
+                // 对齐官方：target_scores 是原始对齐度，正样本 target=对齐度，负样本 target=0
+                float target_score = is_pos ? assignment.target_scores[i * num_classes + gt_cls] : 0.0f;
 
                 for (int c = 0; c < num_classes; ++c) {
                     int fm_idx = (cls_base + c) * H * W + ap.h * W + ap.w;
-                    // 分类目标值：正样本对应类=1.0，其余=0.0（one-hot）
-                    float tval = (is_pos && c == gt_cls) ? 1.0f : 0.0f;
+                    // 对齐官方：BCE target = target_scores（正样本=对齐度，负样本=0）
+                    float tval = (is_pos && c == gt_cls) ? target_score : 0.0f;
                     // BCE: L = -[t*log(σ) + (1-t)*log(1-σ)], grad = σ - t
                     float p = 1.0f / (1.0f + std::exp(-sd[fm_idx]));
                     float cls_grad = p - tval;
-                    if (is_pos && c == gt_cls) {
-                        // 正样本：loss 乘以 TAA 权重，梯度按 inv_tss 归一化
-                        float cls_loss = -(std::log(std::max(p, 1e-10f)));
-                        total_cls_loss += cls_loss * taa_weight;
-                        grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_tss;
-                    } else {
-                        // 负样本：loss 和梯度均按 total_anchors 归一化
-                        float cls_loss = -std::log(std::max(1.0f - p, 1e-10f));
-                        total_neg_cls_loss += cls_loss;
-                        grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_anchors;
-                    }
+                    float cls_loss = -tval * std::log(std::max(p, 1e-10f))
+                                    -(1.0f - tval) * std::log(std::max(1.0f - p, 1e-10f));
+                    total_cls_loss += cls_loss;
+                    // 对齐官方：所有anchor统一除 target_scores_sum
+                    grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_tss;
                 }
             }
         } // end for each anchor
@@ -2257,11 +2251,10 @@ public:
         }
 
         // --- 归一化 loss 值（对齐 Ultralytics YOLOv8）---
-        // box/dfl：仅正样本，除以 target_scores_sum（与官方一致）
-        // cls：正样本除以 target_scores_sum，负样本除以 total_anchors（防止梯度放大）
+        // 官方：bce_loss.sum() / target_scores_sum，所有anchor统一除 target_scores_sum
         total_box_loss = total_box_loss * inv_tss * box_weight;
         total_dfl_loss = total_dfl_loss * inv_tss * dfl_weight;
-        total_cls_loss = (total_cls_loss * inv_tss + total_neg_cls_loss * inv_anchors) * cls_weight;
+        total_cls_loss = total_cls_loss * inv_tss * cls_weight;
 
         // === 诊断：打印 loss 各分量和梯度统计 ===
         if (debug::show_all_debug()) {

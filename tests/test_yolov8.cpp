@@ -72,7 +72,7 @@ protected:
         cfg.val_images = 0;
         cfg.download_images = true;
         cfg.cosine_annealing=false; // 关闭余弦退火
-        cfg.conf_threshold = 0.8f;   // 置信度阈值（官方 predict=0.25）
+        cfg.conf_threshold = 0.25f;   // 置信度阈值（官方 predict=0.25）
         cfg.iou_threshold = 0.7f;     // NMS IoU 阈值（官方 0.7）
         cfg.max_detections = 300;    // 最大检测数
 
