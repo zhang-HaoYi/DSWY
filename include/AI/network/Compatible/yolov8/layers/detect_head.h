@@ -2013,6 +2013,12 @@ public:
         }
         float inv_tss = 1.0f / std::max(target_scores_sum, 1.0f);
         float inv_anchors = 1.0f / std::max(static_cast<float>(total_anchors), 1.0f);
+        // 负样本梯度归一化：匹配 Ultralytics batch=16 时的行为
+        // Ultralytics: 负梯度 = σ/target_scores_sum(B=16) ≈ σ/100, 总负梯度≈40
+        // 单图: inv_tss=1/6.5 太大, inv_anchors=1/8400 太小
+        // 用 num_pos*target_scores_sum/total_anchors ≈ 13*6.5/8400 ≈ 0.01 → 总负梯度≈42
+        float inv_neg = static_cast<float>(num_pos) * target_scores_sum
+                      / std::max(static_cast<float>(total_anchors), 1.0f);
 
         float total_box_loss = 0.0f;
         float total_cls_loss = 0.0f;      // 正样本 cls loss（归一化用 inv_tss）
@@ -2208,10 +2214,11 @@ public:
                         total_cls_loss += cls_loss * taa_weight;
                         grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_tss;
                     } else {
-                        // 负样本：loss 和梯度均按 total_anchors 归一化
+                        // 负样本：loss 按 total_anchors 归一化（保持 loss 值稳定）
+                        // 梯度用 inv_neg（匹配 Ultralytics batch=16 行为）
                         float cls_loss = -std::log(std::max(1.0f - p, 1e-10f));
                         total_neg_cls_loss += cls_loss;
-                        grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_anchors;
+                        grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_neg;
                     }
                 }
             }
