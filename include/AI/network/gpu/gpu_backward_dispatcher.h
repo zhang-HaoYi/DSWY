@@ -672,64 +672,18 @@ inline result<void> gpu_backward_dispatcher::dispatch_layernorm_backward(
 }
 
 // ==================== Elementwise Add Backward ====================
+// 纯拷贝操作（grad_a = grad_b = grad_output），GPU无加速意义，直接CPU
 
 inline result<void> gpu_backward_dispatcher::dispatch_elementwise_add_backward(
     const std::vector<float>& grad_output,
     std::vector<float>& grad_a,
     std::vector<float>& grad_b,
     size_t element_count) {
-    
-    auto start = std::chrono::high_resolution_clock::now();
-    
-    // Elementwise add的backward: grad_a = grad_b = grad_output
-    auto grad_out_buf = create_and_upload(grad_output);
-    if (!grad_out_buf.ok()) return result<void>::failure(grad_out_buf.error());
-    
-    gpu_tensor grad_a_buf = device_mgr_->create_buffer(element_count);
-    gpu_tensor grad_b_buf = device_mgr_->create_buffer(element_count);
-    
-    std::string shader_code = shaders::get_copy_tensor_shader();
-    
-    std::vector<rhi::descriptor_binding> bindings = {
-        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
-        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
-    };
-    
-    // 复制到grad_a
-    auto ok1 = execute_shader(shader_code, "copy_to_grad_a",
-        {static_cast<uint32_t>(element_count), 0u, 0u, 0u},
-        bindings,
-        {&grad_out_buf.value(), &grad_a_buf},
-        rhi::compute_dispatch_dims::from_global(
-            static_cast<uint32_t>(element_count), 256),
-        256);
-    
-    // 复制到grad_b
-    auto ok2 = execute_shader(shader_code, "copy_to_grad_b",
-        {static_cast<uint32_t>(element_count), 0u, 0u, 0u},
-        bindings,
-        {&grad_out_buf.value(), &grad_b_buf},
-        rhi::compute_dispatch_dims::from_global(
-            static_cast<uint32_t>(element_count), 256),
-        256);
-    
-    if (!ok1.ok() || !ok2.ok()) {
-        print(MES::_war, "<GPU_Backward_Dispatcher> elementwise add backward失败");
-        stats_.cpu_fallbacks++;
-        return !ok1.ok() ? ok1 : ok2;
-    }
-    
-    if (auto r = device_mgr_->download_from_gpu(grad_a_buf); !r.ok()) return r;
-    if (auto r = device_mgr_->download_from_gpu(grad_b_buf); !r.ok()) return r;
-    
-    grad_a = grad_a_buf.host_data;
-    grad_b = grad_b_buf.host_data;
-    
-    auto end = std::chrono::high_resolution_clock::now();
-    float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
-    stats_.total_gpu_time_ms += elapsed;
-    stats_.total_dispatches += 2;
-    
+
+    // CPU直接拷贝，无需GPU往返
+    grad_a.assign(grad_output.begin(), grad_output.begin() + element_count);
+    grad_b.assign(grad_output.begin(), grad_output.begin() + element_count);
+
     return result<void>::success();
 }
 

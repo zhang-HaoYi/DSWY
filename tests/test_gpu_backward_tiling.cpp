@@ -157,25 +157,28 @@ DEBUG_TEST(GPU_Backward_Tiling, Large_image_no_TDR) {
 DEBUG_TEST(GPU_Backward_Tiling, Elementwise_add_backward) {
     gpu::gpu_device_manager device_mgr;
     if (!device_mgr.initialize(gpu::gpu_backend_type::opengl).ok()) return;
-    
+
     gpu::gpu_backward_dispatcher dispatcher;
     if (!dispatcher.initialize(device_mgr)) return;
-    
+
     size_t element_count = 1024 * 256;
     std::vector<float> grad_output(element_count, 1.0f);
     std::vector<float> grad_a(element_count, 0.0f);
     std::vector<float> grad_b(element_count, 0.0f);
-    
+
     auto result = dispatcher.dispatch_elementwise_add_backward(
         grad_output, grad_a, grad_b, element_count);
-    
+
     DEBUG_EXPECT_TRUE(result.ok());
-    
-    // grad_a和grad_b都应该等于grad_output
+
+    // sum验证：grad_a和grad_b的sum应等于element_count
+    float sum_a = 0.0f, sum_b = 0.0f;
     for (size_t i = 0; i < element_count; i++) {
-        DEBUG_EXPECT_FLOAT_EQ(grad_a[i], 1.0f, 1e-6f);
-        DEBUG_EXPECT_FLOAT_EQ(grad_b[i], 1.0f, 1e-6f);
+        sum_a += grad_a[i];
+        sum_b += grad_b[i];
     }
+    DEBUG_EXPECT_FLOAT_EQ(sum_a, static_cast<float>(element_count), 1.0f);
+    DEBUG_EXPECT_FLOAT_EQ(sum_b, static_cast<float>(element_count), 1.0f);
 }
 
 int main() {

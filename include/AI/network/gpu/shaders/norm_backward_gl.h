@@ -2,6 +2,10 @@
 
 namespace AI::network::gpu::shaders {
 
+// 【约束】uniform 必须命名为 push_constant_1_N，且全部为 int 类型
+// 详见 shader_registry.h 头部注释
+// float 值（如 epsilon）通过 intBitsToFloat() 从 uint32 位转换
+
 inline const char* BATCHNORM_BACKWARD_GL = R"(
 #version 430
 layout(local_size_x = 256) in;
@@ -15,16 +19,17 @@ layout(std430, binding = 5) buffer GradInput { float grad_in[]; };
 layout(std430, binding = 6) buffer GradGamma { float grad_gamma[]; };
 layout(std430, binding = 7) buffer GradBeta { float grad_beta[]; };
 
-uniform int num_features;
-uniform int element_count;
-uniform float epsilon;
+uniform int push_constant_1_0; // num_features
+uniform int push_constant_1_1; // element_count
+uniform int push_constant_1_2; // epsilon (float 的 uint32 位表示)
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx >= uint(num_features)) return;
+    if (idx >= uint(push_constant_1_0)) return;
 
+    float epsilon = intBitsToFloat(push_constant_1_2);
     int f = int(idx);
-    int batch_elem = element_count / num_features;
+    int batch_elem = push_constant_1_1 / push_constant_1_0;
 
     float m = mean[f];
     float v = variance[f];
@@ -33,7 +38,7 @@ void main() {
     float dg = 0.0;
     float db = 0.0;
     for (int i = 0; i < batch_elem; i++) {
-        int iidx = i * num_features + f;
+        int iidx = i * push_constant_1_0 + f;
         float x_norm = (data_in[iidx] - m) / sqrt(v + epsilon);
         dg += grad_out[iidx] * x_norm;
         db += grad_out[iidx];
@@ -44,14 +49,14 @@ void main() {
     float sum_grad = 0.0;
     float sum_grad_xhat = 0.0;
     for (int i = 0; i < batch_elem; i++) {
-        int iidx = i * num_features + f;
+        int iidx = i * push_constant_1_0 + f;
         sum_grad += grad_out[iidx];
         sum_grad_xhat += grad_out[iidx] * (data_in[iidx] - m);
     }
 
     float inv_std = 1.0 / sqrt(v + epsilon);
     for (int i = 0; i < batch_elem; i++) {
-        int iidx = i * num_features + f;
+        int iidx = i * push_constant_1_0 + f;
         float x_hat = (data_in[iidx] - m) * inv_std;
         grad_in[iidx] = g * inv_std * (grad_out[iidx] - sum_grad / float(batch_elem) - x_hat * sum_grad_xhat / (float(batch_elem) * (v + epsilon)));
     }
@@ -71,17 +76,18 @@ layout(std430, binding = 5) buffer GradInput { float grad_in[]; };
 layout(std430, binding = 6) buffer GradGamma { float grad_gamma[]; };
 layout(std430, binding = 7) buffer GradBeta { float grad_beta[]; };
 
-uniform int num_features;
-uniform int element_count;
-uniform float epsilon;
+uniform int push_constant_1_0; // num_features
+uniform int push_constant_1_1; // element_count
+uniform int push_constant_1_2; // epsilon (float 的 uint32 位表示)
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx >= element_count) return;
+    if (idx >= uint(push_constant_1_1)) return;
 
-    int sample_idx = int(idx) / num_features;
-    int f = int(idx) % num_features;
-    int base = sample_idx * num_features;
+    float epsilon = intBitsToFloat(push_constant_1_2);
+    int sample_idx = int(idx) / push_constant_1_0;
+    int f = int(idx) % push_constant_1_0;
+    int base = sample_idx * push_constant_1_0;
 
     float m = mean[sample_idx];
     float v = variance[sample_idx];
@@ -95,13 +101,13 @@ void main() {
 
     float sum_grad = 0.0;
     float sum_grad_xhat = 0.0;
-    for (int i = 0; i < num_features; i++) {
+    for (int i = 0; i < push_constant_1_0; i++) {
         int iidx = base + i;
         sum_grad += grad_out[iidx];
         sum_grad_xhat += grad_out[iidx] * (data_in[iidx] - m) * inv_std;
     }
 
-    grad_in[idx] = g * inv_std * (grad_out[idx] - sum_grad / float(num_features) - x_hat * sum_grad_xhat / float(num_features));
+    grad_in[idx] = g * inv_std * (grad_out[idx] - sum_grad / float(push_constant_1_0) - x_hat * sum_grad_xhat / float(push_constant_1_0));
 }
 )";
 

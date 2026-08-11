@@ -1,3 +1,26 @@
+// shader_registry.h - 着色器注册表
+// 【重要约束】GL 计算着色器 uniform 必须遵循以下命名规则：
+//
+// 1. uniform 名称必须为 push_constant_1_N（N=0,1,2,...）格式
+//    原因：gl_command.h 的 set_compute_root_constants 通过
+//    glGetUniformLocation(program, "push_constant_1_N") 查找 uniform
+//    如果命名不匹配，uniform 值永远为 0，着色器无效
+//
+// 2. 所有 uniform 必须声明为 int 类型（即使语义上是 float）
+//    原因：set_compute_root_constants 内部只调用 glProgramUniform1i
+//    float 值应在 shader 内用 intBitsToFloat() 转换
+//
+// 3. push_constants 向量的传递顺序：
+//    gpu_backward_dispatcher::execute_shader 的 push_constants[0] → push_constant_1_0
+//    push_constants[1] → push_constant_1_1，依此类推
+//
+// 4. 示例（activation backward）：
+//    shader 声明：uniform int push_constant_1_0; // element_count
+//                uniform int push_constant_1_1; // act_type
+//                uniform int push_constant_1_2; // alpha (float 的 uint32 位)
+//    调用端传参：{element_count, act_type, alpha_bits}
+//    shader 内转换：float alpha = intBitsToFloat(push_constant_1_2);
+
 #pragma once
 
 #include "conv2d_backward_gl.h"

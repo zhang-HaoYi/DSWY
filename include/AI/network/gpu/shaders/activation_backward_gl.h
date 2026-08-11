@@ -2,6 +2,10 @@
 
 namespace AI::network::gpu::shaders {
 
+// 【约束】uniform 必须命名为 push_constant_1_N，且全部为 int 类型
+// 详见 shader_registry.h 头部注释
+// float 值（如 alpha）通过 intBitsToFloat() 从 uint32 位转换
+
 inline const char* ACTIVATION_BACKWARD_GL = R"(
 #version 430
 layout(local_size_x = 256) in;
@@ -10,16 +14,17 @@ layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer GradOutput { float grad_out[]; };
 layout(std430, binding = 2) buffer GradInput { float grad_in[]; };
 
-uniform int element_count;
-uniform int act_type;
-uniform float alpha;
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1; // act_type
+uniform int push_constant_1_2; // alpha (float 的 uint32 位表示，用 intBitsToFloat 转换)
+uniform int push_constant_1_3; // 保留
 
 float relu_grad(float x, float g) {
     return (x > 0.0) ? g : 0.0;
 }
 
-float leaky_relu_grad(float x, float g) {
-    return (x > 0.0) ? g : (alpha * g);
+float leaky_relu_grad(float x, float g, float a) {
+    return (x > 0.0) ? g : (a * g);
 }
 
 float sigmoid_grad(float x, float g) {
@@ -33,11 +38,6 @@ float tanh_grad(float x, float g) {
 }
 
 float silu_grad(float x, float g) {
-    float s = 1.0 / (1.0 + exp(-x));
-    return g * (s + x * s * (1.0 - s));
-}
-
-float swish_grad(float x, float g) {
     float s = 1.0 / (1.0 + exp(-x));
     return g * (s + x * s * (1.0 - s));
 }
@@ -61,26 +61,24 @@ float softplus_grad(float x, float g) {
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx >= uint(element_count)) return;
+    if (idx >= uint(push_constant_1_0)) return;
 
     float x = data_in[idx];
     float g = grad_out[idx];
+    float alpha = intBitsToFloat(push_constant_1_2);
     float grad = 0.0;
 
+    int act_type = push_constant_1_1;
     if (act_type == 0) {
         grad = relu_grad(x, g);
     } else if (act_type == 3) {
-        grad = leaky_relu_grad(x, g);
+        grad = leaky_relu_grad(x, g, alpha);
     } else if (act_type == 6) {
         grad = sigmoid_grad(x, g);
     } else if (act_type == 2) {
         grad = tanh_grad(x, g);
     } else if (act_type == 7) {
         grad = silu_grad(x, g);
-    } else if (act_type == 8) {
-        grad = swish_grad(x, g);
-    } else if (act_type == 9) {
-        grad = mish_grad(x, g);
     } else if (act_type == 10) {
         grad = elu_grad(x, g);
     } else if (act_type == 11) {

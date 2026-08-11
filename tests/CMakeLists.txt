@@ -239,6 +239,19 @@ target_compile_options(test_gpu_backward_tiling PRIVATE $<$<CXX_COMPILER_ID:MSVC
 target_compile_definitions(test_gpu_backward_tiling PRIVATE USE_GLFW)
 add_test(NAME test_gpu_backward_tiling COMMAND test_gpu_backward_tiling)
 
+# 逐个着色器RHI管线验证测试
+mylib_add_executable(
+    NAME test_shader_individual
+    SOURCES test_shader_individual.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug_test
+)
+target_link_libraries(test_shader_individual PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+target_compile_options(test_shader_individual PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_shader_individual PRIVATE USE_GLFW)
+add_test(NAME test_shader_individual COMMAND test_shader_individual)
+
 # YOLOv8 backward_dag 反向传播 DAG 并行调度测试
 mylib_add_executable(
     NAME test_yolov8_backward_dag

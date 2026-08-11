@@ -2,6 +2,9 @@
 
 namespace AI::network::gpu::shaders {
 
+// 【约束】uniform 必须命名为 push_constant_1_N，且全部为 int 类型
+// 详见 shader_registry.h 头部注释
+
 inline const char* MAXPOOL_BACKWARD_GL = R"(
 #version 430
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -10,28 +13,31 @@ layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer GradOutput { float grad_out[]; };
 layout(std430, binding = 2) buffer GradInput { float grad_in[]; };
 
-uniform int channels;
-uniform int height, width;
-uniform int pool_size, stride;
-uniform int out_height, out_width;
-uniform int grad_in_size;
+uniform int push_constant_1_0; // channels
+uniform int push_constant_1_1; // height
+uniform int push_constant_1_2; // width
+uniform int push_constant_1_3; // pool_size
+uniform int push_constant_1_4; // stride
+uniform int push_constant_1_5; // out_height
+uniform int push_constant_1_6; // out_width
+uniform int push_constant_1_7; // grad_in_size
 
 void main() {
     int out_x = int(gl_GlobalInvocationID.x);
     int out_y = int(gl_GlobalInvocationID.y);
     int c = int(gl_GlobalInvocationID.z);
 
-    if (out_x >= out_width || out_y >= out_height || c >= channels) return;
+    if (out_x >= push_constant_1_6 || out_y >= push_constant_1_5 || c >= push_constant_1_0) return;
 
     float max_val = -1e38;
     int max_idx = -1;
 
-    for (int py = 0; py < pool_size; py++) {
-        for (int px = 0; px < pool_size; px++) {
-            int in_y = out_y * stride + py;
-            int in_x = out_x * stride + px;
-            if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
-                int in_idx = (c * height + in_y) * width + in_x;
+    for (int py = 0; py < push_constant_1_3; py++) {
+        for (int px = 0; px < push_constant_1_3; px++) {
+            int in_y = out_y * push_constant_1_4 + py;
+            int in_x = out_x * push_constant_1_4 + px;
+            if (in_y >= 0 && in_y < push_constant_1_1 && in_x >= 0 && in_x < push_constant_1_2) {
+                int in_idx = (c * push_constant_1_1 + in_y) * push_constant_1_2 + in_x;
                 if (data_in[in_idx] > max_val) {
                     max_val = data_in[in_idx];
                     max_idx = in_idx;
@@ -40,8 +46,8 @@ void main() {
         }
     }
 
-    int go_idx = (c * out_height + out_y) * out_width + out_x;
-    if (max_idx >= 0 && max_idx < grad_in_size) {
+    int go_idx = (c * push_constant_1_5 + out_y) * push_constant_1_6 + out_x;
+    if (max_idx >= 0 && max_idx < push_constant_1_7) {
         grad_in[max_idx] += grad_out[go_idx];
     }
 }
@@ -54,25 +60,28 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 0) buffer GradOutput { float grad_out[]; };
 layout(std430, binding = 1) buffer GradInput { float grad_in[]; };
 
-uniform int channels;
-uniform int height, width;
-uniform int pool_size, stride;
-uniform int out_height, out_width;
-uniform int grad_in_size;
+uniform int push_constant_1_0; // channels
+uniform int push_constant_1_1; // height
+uniform int push_constant_1_2; // width
+uniform int push_constant_1_3; // pool_size
+uniform int push_constant_1_4; // stride
+uniform int push_constant_1_5; // out_height
+uniform int push_constant_1_6; // out_width
+uniform int push_constant_1_7; // grad_in_size
 
 void main() {
     int out_x = int(gl_GlobalInvocationID.x);
     int out_y = int(gl_GlobalInvocationID.y);
     int c = int(gl_GlobalInvocationID.z);
 
-    if (out_x >= out_width || out_y >= out_height || c >= channels) return;
+    if (out_x >= push_constant_1_6 || out_y >= push_constant_1_5 || c >= push_constant_1_0) return;
 
     int count = 0;
-    for (int py = 0; py < pool_size; py++) {
-        for (int px = 0; px < pool_size; px++) {
-            int in_y = out_y * stride + py;
-            int in_x = out_x * stride + px;
-            if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+    for (int py = 0; py < push_constant_1_3; py++) {
+        for (int px = 0; px < push_constant_1_3; px++) {
+            int in_y = out_y * push_constant_1_4 + py;
+            int in_x = out_x * push_constant_1_4 + px;
+            if (in_y >= 0 && in_y < push_constant_1_1 && in_x >= 0 && in_x < push_constant_1_2) {
                 count++;
             }
         }
@@ -80,15 +89,15 @@ void main() {
 
     if (count == 0) return;
 
-    float grad_val = grad_out[(c * out_height + out_y) * out_width + out_x] / float(count);
+    float grad_val = grad_out[(c * push_constant_1_5 + out_y) * push_constant_1_6 + out_x] / float(count);
 
-    for (int py = 0; py < pool_size; py++) {
-        for (int px = 0; px < pool_size; px++) {
-            int in_y = out_y * stride + py;
-            int in_x = out_x * stride + px;
-            if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
-                int in_idx = (c * height + in_y) * width + in_x;
-                if (in_idx >= 0 && in_idx < grad_in_size) {
+    for (int py = 0; py < push_constant_1_3; py++) {
+        for (int px = 0; px < push_constant_1_3; px++) {
+            int in_y = out_y * push_constant_1_4 + py;
+            int in_x = out_x * push_constant_1_4 + px;
+            if (in_y >= 0 && in_y < push_constant_1_1 && in_x >= 0 && in_x < push_constant_1_2) {
+                int in_idx = (c * push_constant_1_1 + in_y) * push_constant_1_2 + in_x;
+                if (in_idx >= 0 && in_idx < push_constant_1_7) {
                     grad_in[in_idx] += grad_val;
                 }
             }
