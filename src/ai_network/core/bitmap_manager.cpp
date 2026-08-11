@@ -39,6 +39,9 @@ void bitmap_manager::on_task_submitted(task_tag submitted_tag) {
 }
 
 int bitmap_manager::decide_subtask_count(int out_channels, int batch_size, int spatial_size) const {
+    // 除零保护：core_threads_ 为 0 时返回 1
+    if (core_threads_ == 0) return 1;
+
     // 1. 基础切片：按核心线程数
     int base_slices = std::max(1, static_cast<int>((out_channels + core_threads_ - 1) / core_threads_));
 

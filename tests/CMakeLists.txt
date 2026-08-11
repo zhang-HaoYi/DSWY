@@ -152,6 +152,28 @@ if(OpenCV_FOUND)
 endif()
 add_test(NAME test_yolov8 COMMAND test_yolov8)
 
+# YOLOv8 内存优化测试
+mylib_add_executable(
+    NAME test_yolov8_memory
+    SOURCES test_yolov8_memory.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug_test network parser runtime_memory
+)
+target_link_libraries(test_yolov8_memory PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_yolov8_memory PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_yolov8_memory PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_yolov8_memory PRIVATE USE_GLFW)
+if(OpenCV_FOUND)
+    target_link_libraries(test_yolov8_memory PRIVATE ${OpenCV_LIBS})
+    target_compile_definitions(test_yolov8_memory PRIVATE HAS_OPENCV)
+endif()
+add_test(NAME test_yolov8_memory COMMAND test_yolov8_memory)
+
 # 复制 OpenCV DLL 到输出目录（运行时依赖）
 if(OpenCV_FOUND AND WIN32)
     get_filename_component(_opencv_root "${OpenCV_DIR}/../.." ABSOLUTE)

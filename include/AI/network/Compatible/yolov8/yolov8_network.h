@@ -230,6 +230,49 @@ public:
     size_t get_last_batch_output_size() const { return last_batch_output_.size(); }
 
 private:
+    // 计算前向传播内存预算（优化版）
+    size_t calculate_forward_budget(int batch_size) const {
+        // 根据实际层类型和大小计算所需内存
+        size_t total = 0;
+
+        // 输入缓冲区
+        total += static_cast<size_t>(batch_size) * 3 * input_height_ * input_width_ * sizeof(float);
+
+        // 每层缓冲区
+        for (const auto& layer : layers_) {
+            size_t layer_elements = static_cast<size_t>(batch_size) * layer.channels * layer.height * layer.width;
+
+            switch (layer.type) {
+                case layer_type::CONV: {
+                    // Conv 需要：输入 + 输出 + col_buffer（非1x1卷积）
+                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                    total += layer_elements * sizeof(float); // 输出
+                    if (conv->kernel_size > 1) {
+                        // im2col 的 col_buffer
+                        total += static_cast<size_t>(batch_size) * conv->in_channels *
+                                 conv->kernel_size * conv->kernel_size *
+                                 conv->output_height * conv->output_width * sizeof(float);
+                    }
+                    break;
+                }
+                case layer_type::C2F:
+                case layer_type::SPPF:
+                case layer_type::UPSAMPLE:
+                    // 这些层需要输入 + 输出
+                    total += layer_elements * sizeof(float) * 2;
+                    break;
+                case layer_type::CONCAT:
+                case layer_type::DETECT:
+                    // 最小额外缓冲区
+                    total += layer_elements * sizeof(float);
+                    break;
+            }
+        }
+
+        // 添加 20% 安全边际
+        return static_cast<size_t>(total * 1.2);
+    }
+
     // 网络层
     std::vector<network_layer> layers_;
     
@@ -1539,8 +1582,9 @@ yolov8_network::forward_batch(
     // 2.1 预计算消费者列表（用于权重预取）
     precompute_dependents();
 
-    // 3. 初始化 DAG 调度器
+    // 3. 初始化 DAG 调度器（先 reset 清除上一轮残留状态）
     print(MES::_log, "[forward_batch] 开始初始化dag_scheduler");
+    dag_scheduler_.reset();
     dag_scheduler_.init(static_cast<int>(layers_.size()), deps);
     print(MES::_log, "[forward_batch] dag_scheduler初始化完成");
 
@@ -1674,14 +1718,6 @@ inline void yolov8_network::backward_dag(
         }
         print(MES::_log, "[backward_dag] workspace 重建完成, size={} saved_layer_outputs.size={}",
               workspace_.size(), saved_layer_outputs_.size());
-        // 诊断 SPPF[9]
-        auto ws9 = workspace_.find(9);
-        if (ws9 != workspace_.end()) {
-            print(MES::_log, "[backward_dag] workspace[9] input.size={} output.size={}",
-                  ws9->second.input.size(), ws9->second.output.size());
-        } else {
-            print(MES::_err, "[backward_dag] workspace[9] 不存在!");
-        }
     } else {
         print(MES::_err, "[backward_dag] saved_layer_outputs_ 为空!");
     }

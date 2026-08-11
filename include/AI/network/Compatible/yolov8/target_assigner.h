@@ -15,7 +15,7 @@
 #include "loss_config.h"
 #include "debug_config.h"
 #include "core/bbox_utils.h"
-#include "../../../message/print.hpp"
+#include "message/print.hpp"
 #include <vector>
 #include <cmath>
 #include <algorithm>
