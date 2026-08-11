@@ -327,8 +327,6 @@ private:
         std::vector<float> col_buffer;    // im2col 缓冲区（CONV）
     };
     std::unordered_map<int, layer_workspace> workspace_;
-    // TODO: 内存问题 2 - workspace_ 内存保留
-    // workspace_.clear() 后调用 workspace_.rehash(0) 释放桶
     std::unique_ptr<runtime::memory::MemoryToken> forward_token_;  // 级联令牌：forward 总预算
     // ===== 内存优化注释 =====
     // TODO: 内存问题 1 - forward_token_ 预算过度分配
@@ -337,7 +335,6 @@ private:
 
     // 保存 forward 的 layer_outputs，供 backward_dag 重建 workspace
     std::vector<std::vector<float>> saved_layer_outputs_;
-    // TODO: 内存问题 3 - saved_layer_outputs_ 重复
     // 考虑只保存必要的输出或使用移动语义
 
     // forward_batch 保存的完整 batch 输出（未按样本拆分），供 backward_dag 使用
@@ -1636,12 +1633,12 @@ yolov8_network::forward_batch(
     dag_scheduler_.wait();
     print(MES::_log, "正向传播 DAG 完成");
 
-    // 保存 layer_outputs 供 backward_dag 重建 workspace
-    saved_layer_outputs_ = layer_outputs;
+    // 保存 layer_outputs 供 backward_dag 重建 workspace（移动而非拷贝，节省内存）
+    saved_layer_outputs_ = std::move(layer_outputs);
 
     // ===== 按 batch 维度拆分最终输出 =====
     // 保存完整的 batch 输出供 backward_dag 使用
-    last_batch_output_ = layer_outputs.back();
+    last_batch_output_ = saved_layer_outputs_.back();
 
     // 最终层输出 shape = [N, C_out, H_out, W_out]（连续内存）
     const std::vector<float>& final_out = last_batch_output_;
@@ -2032,8 +2029,9 @@ inline void yolov8_network::backward_dag(
     dag_scheduler_.wait();
     print(MES::_log, "[backward_dag] 完成");
 
-    // backward 完成后释放 workspace 内存
+    // backward 完成后释放 workspace 内存（rehash 释放桶内存）
     workspace_.clear();
+    workspace_.rehash(0);
     forward_token_.reset();
 }
 
