@@ -226,6 +226,19 @@ target_compile_options(test_gpu_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigo
 target_compile_definitions(test_gpu_backward PRIVATE USE_GLFW)
 add_test(NAME test_gpu_backward COMMAND test_gpu_backward)
 
+# GPU backward tiling测试（TDR防护验证）
+mylib_add_executable(
+    NAME test_gpu_backward_tiling
+    SOURCES test_gpu_backward_tiling.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug_test
+)
+target_link_libraries(test_gpu_backward_tiling PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+target_compile_options(test_gpu_backward_tiling PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_gpu_backward_tiling PRIVATE USE_GLFW)
+add_test(NAME test_gpu_backward_tiling COMMAND test_gpu_backward_tiling)
+
 # YOLOv8 backward_dag 反向传播 DAG 并行调度测试
 mylib_add_executable(
     NAME test_yolov8_backward_dag
