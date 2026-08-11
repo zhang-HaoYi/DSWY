@@ -386,8 +386,8 @@ inline inference_result run_inference(
                 // 转换到xyxy格式
                 int grid_x = a % feat_w;
                 int grid_y = a / feat_w;
-                float anchor_x = static_cast<float>(grid_x * stride);
-                float anchor_y = static_cast<float>(grid_y * stride);
+                float anchor_x = static_cast<float>((grid_x + 0.5f) * stride);
+                float anchor_y = static_cast<float>((grid_y + 0.5f) * stride);
 
                 core::bbox_xyxy box;
                 box.x1 = anchor_x - pred_ltrb[0] * stride;

@@ -355,8 +355,8 @@ public:
                 pred_vals[reg_idx] = value;
             }
 
-            float anchor_x = static_cast<float>(w * stride);
-            float anchor_y = static_cast<float>(h * stride);
+            float anchor_x = static_cast<float>((w + 0.5f) * stride);
+            float anchor_y = static_cast<float>((h + 0.5f) * stride);
 
             size_t out_idx = static_cast<size_t>(ai - a0) * values_per_anchor;
             decoded_output[out_idx + 0] = anchor_x - pred_vals[0] * stride;  // x1
@@ -483,8 +483,8 @@ public:
                             decode_dfl_cpu(fm, b, h, w, height, width, channels,
                                           left, top, right, bottom);
 
-                            float anchor_x = static_cast<float>(w * stride);
-                            float anchor_y = static_cast<float>(h * stride);
+                            float anchor_x = static_cast<float>((w + 0.5f) * stride);
+                            float anchor_y = static_cast<float>((h + 0.5f) * stride);
 
                             detection det;
                             det.x1 = anchor_x - left * stride;
@@ -579,8 +579,8 @@ public:
                                 bottom_dfl = dfl_decode_dir(3);
                             }
 
-                            float anchor_x = static_cast<float>(w * stride);
-                            float anchor_y = static_cast<float>(h * stride);
+                            float anchor_x = static_cast<float>((w + 0.5f) * stride);
+                            float anchor_y = static_cast<float>((h + 0.5f) * stride);
 
                             // DIAG: 打印前3个 anchor 的完整解码（每尺度）
                             if (h * width + w < 3) {
@@ -1746,7 +1746,10 @@ public:
         const small_object_config& small_obj_cfg = small_object_config(),
         float* out_box_loss = nullptr,
         float* out_cls_loss = nullptr,
-        float* out_dfl_loss = nullptr
+        float* out_dfl_loss = nullptr,
+        float* out_box_x_loss = nullptr,
+        float* out_box_y_loss = nullptr,
+        int batch_size = 1
     ) {
         const float eps = 1e-7f;
         grad.assign(raw_output.size(), 0.0f);
@@ -1811,8 +1814,8 @@ public:
             const float* sd = safe_output.data() + offset;
             for (int h = 0; h < height; ++h) {
                 for (int w = 0; w < width; ++w) {
-                    float ax = static_cast<float>(w * stride);
-                    float ay = static_cast<float>(h * stride);
+                    float ax = static_cast<float>((w + 0.5f) * stride);
+                    float ay = static_cast<float>((h + 0.5f) * stride);
                     auto da = decode_single_anchor(sd, height, width, stride,
                                                    reg_max, num_classes,
                                                    static_cast<int>(si), h, w, ax, ay);
@@ -1886,8 +1889,8 @@ public:
                 print(MES::_inf, "[PRE-ASSIGN-DIAG] pred_scores.size={} pred_scores[5156][0]={:.8f} pred_boxes.size={} gt_boxes.size={}",
                       pred_scores.size(), pred_scores[5156][0], pred_boxes.size(), gt_boxes.size());
             }
-            // 自适应 topk：nc=1→5, nc=20→10, nc>=40→13
-            int adaptive_topk = std::max(13, 5 + (num_classes - 1) / 4);
+            // 自适应 topk：nc=1→5, nc=2→6, nc=5→7, nc=20→10, nc>=40→13
+            int adaptive_topk = std::min(13, 5 + (num_classes - 1) / 4);
             task_aligned_assigner assigner{target_assign_config(adaptive_topk,
                 box_weight, cls_weight, dfl_weight)};
             assignment = assigner.assign(pred_boxes, gt_boxes, pred_scores, gt_classes, strides, anchor_grid_pos);
@@ -1929,7 +1932,7 @@ public:
             print(MES::_inf, "[DIAG-TAL] target_num={} num_pos={}/{} total_anchors={} pos_ratio={:.4f} topk={}",
                    target_num, num_pos, total_anchors,
                    static_cast<float>(num_pos) / std::max(1.0f, static_cast<float>(total_anchors)),
-                   target_num > 0 ? std::min(13, std::max(5, 5 + (num_classes - 1) / 4)) : 0);
+                   target_num > 0 ? std::min(13, 5 + (num_classes - 1) / 4) : 0);
 
             // 按GT统计正样本数
             if (target_num > 0) {
@@ -1987,13 +1990,10 @@ public:
 
         // --- 第二遍：损失计算 + 梯度写入 raw_output 布局 ---
         // 对齐 Ultralytics YOLOv8：loss 和梯度均除以 target_scores_sum
-        // target_scores_sum = Σ(target_scores) ≈ num_pos（TAA 归一化后正样本权重和）
-        float target_scores_sum = 0.0f;
-        for (size_t i = 0; i < total_anchors; ++i) {
-            for (int c = 0; c < num_classes; ++c) {
-                target_scores_sum += assignment.target_scores[i * num_classes + c];
-            }
-        }
+        // Ultralytics: target_scores = 原始 score^α * iou^β（不归一化），sum ≈ batch_size × num_pos × avg_weight
+        // 我们: target_scores_sum = 归一化权重和 = 1.0（太小），用 raw_target_scores_sum 替代
+        float target_scores_sum = assignment.raw_target_scores_sum;  // 对齐 Ultralytics
+        if (target_scores_sum < 1.0f) target_scores_sum = 1.0f;     // max(sum, 1)
 
         // 关键诊断：确认正样本权重和box计算状态
         if (debug::show_all_debug() && num_pos > 0) {
@@ -2011,16 +2011,18 @@ public:
             print(MES::_inf, "[LOSS-PRE-CALC] num_pos={} tss={:.6f} weight_sum={:.6f} max_w={:.8f} w_nz={}/{}",
                   num_pos, target_scores_sum, weight_sum, max_w, w_nz, num_pos);
         }
+        // 对齐官方 YOLOv8 归一化：loss /= target_scores_sum, 然后 loss *= batch_size
+        // 净效果：每个样本的梯度 = grad / target_scores_sum（与 batch_size 无关）
         float inv_tss = 1.0f / std::max(target_scores_sum, 1.0f);
         float inv_anchors = 1.0f / std::max(static_cast<float>(total_anchors), 1.0f);
-        // 负样本梯度归一化：匹配 Ultralytics batch=16 时的行为
-        // Ultralytics: 负梯度 = σ/target_scores_sum(B=16) ≈ σ/100, 总负梯度≈40
-        // 单图: inv_tss=1/6.5 太大, inv_anchors=1/8400 太小
-        // 用 num_pos*target_scores_sum/total_anchors ≈ 13*6.5/8400 ≈ 0.01 → 总负梯度≈42
-        float inv_neg = static_cast<float>(num_pos) * target_scores_sum
-                      / std::max(static_cast<float>(total_anchors), 1.0f);
+        // 负样本梯度归一化：对齐官方 YOLOv8 BCE
+        // 官方: bce_loss.sum() / target_scores_sum → 每个负anchor梯度 = σ * cls_weight / target_scores_sum
+        // 无 num_pos 因子，无 batch_size 因子
+        float inv_neg = inv_tss;
 
         float total_box_loss = 0.0f;
+        float total_box_x_loss = 0.0f;  // x方向 CIoU 贡献（|grad_cx| 归一化）
+        float total_box_y_loss = 0.0f;  // y方向 CIoU 贡献（|grad_cy| 归一化）
         float total_cls_loss = 0.0f;      // 正样本 cls loss（归一化用 inv_tss）
         float total_neg_cls_loss = 0.0f;  // 负样本 cls loss（归一化用 1/total_anchors）
         float total_dfl_loss = 0.0f;
@@ -2081,49 +2083,16 @@ public:
                                            gt_cx, gt_cy, gt_w, gt_h, box_grad);
                 total_box_loss += ciou_val * wf * taa_w;
 
-                // 链式求导：(cx,cy,w,h) → (x1,y1,x2,y2) → DFL offset → DFL logit
-                float d_x1 =  box_grad[0] * 0.5f - box_grad[2];
-                float d_x2 =  box_grad[0] * 0.5f + box_grad[2];
-                float d_y1 =  box_grad[1] * 0.5f - box_grad[3];
-                float d_y2 =  box_grad[1] * 0.5f + box_grad[3];
+                // x/y 方向 CIoU 贡献分解：按 |grad_cx| / (|grad_cx| + |grad_cy|) 分配
+                float abs_gcx = std::abs(box_grad[0]);
+                float abs_gcy = std::abs(box_grad[1]);
+                float grad_sum = abs_gcx + abs_gcy + 1e-10f;
+                total_box_x_loss += ciou_val * wf * taa_w * (abs_gcx / grad_sum);
+                total_box_y_loss += ciou_val * wf * taa_w * (abs_gcy / grad_sum);
 
-                float chain_grads[4] = {
-                    -d_x1 * ap.stride,   // left  = (ax - x1)/s → dx1/d(left_off) = -s
-                    -d_y1 * ap.stride,   // top
-                     d_x2 * ap.stride,   // right
-                     d_y2 * ap.stride    // bottom
-                };
-
-                // CIoU → DFL logit 链式传播
-                for (int reg_idx = 0; reg_idx < 4; ++reg_idx) {
-                    // 重新 softmax
-                    float max_val = -1e10f;
-                    for (int k = 0; k < reg_max; ++k) {
-                        int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
-                        max_val = std::max(max_val, sd[idx]);
-                    }
-                    float sum = 0.0f;
-                    float probs[16];
-                    for (int k = 0; k < reg_max && k < 16; ++k) {
-                        int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
-                        probs[k] = std::exp(sd[idx] - max_val);
-                        sum += probs[k];
-                    }
-                    float decoded_val = 0.0f;
-                    for (int k = 0; k < reg_max && k < 16; ++k) {
-                        probs[k] /= sum;
-                        decoded_val += probs[k] * static_cast<float>(k);
-                    }
-
-                    // dloss/dlogit_k = chain_grad * probs[k] * (k - decoded_val)
-                    // 归一化: box_weight * wf * taa_w * inv_tss
-                    float gs = chain_grads[reg_idx] * box_weight * wf * taa_w * inv_tss;
-                    for (int k = 0; k < reg_max && k < 16; ++k) {
-                        float dlogit = probs[k] * (static_cast<float>(k) - decoded_val);
-                        int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
-                        grad[ap.dfl_base_offset + idx] += dlogit * gs;
-                    }
-                }
+                // 对齐官方 YOLOv8：CIoU 梯度不传播到 DFL logits
+                // 官方：DFL 只由 DFL CE loss 独立训练，CIoU 仅通过 loss 值影响整体优化方向
+                // 之前的链式传播会导致 CIoU 和 DFL CE 梯度互相冲突，DFL 收敛极慢
 
                 // --- 2) DFL 损失（实际分布训练）---
                 float gt_x1 = gt_boxes[gt_idx][0];
@@ -2267,6 +2236,8 @@ public:
         // box/dfl：仅正样本，除以 target_scores_sum（与官方一致）
         // cls：正样本除以 target_scores_sum，负样本除以 total_anchors（防止梯度放大）
         total_box_loss = total_box_loss * inv_tss * box_weight;
+        total_box_x_loss = total_box_x_loss * inv_tss * box_weight;
+        total_box_y_loss = total_box_y_loss * inv_tss * box_weight;
         total_dfl_loss = total_dfl_loss * inv_tss * dfl_weight;
         total_cls_loss = (total_cls_loss * inv_tss + total_neg_cls_loss * inv_anchors) * cls_weight;
 
@@ -2315,6 +2286,8 @@ public:
         if (out_box_loss) *out_box_loss = total_box_loss;
         if (out_cls_loss) *out_cls_loss = total_cls_loss;
         if (out_dfl_loss) *out_dfl_loss = total_dfl_loss;
+        if (out_box_x_loss) *out_box_x_loss = total_box_x_loss;
+        if (out_box_y_loss) *out_box_y_loss = total_box_y_loss;
         return total_box_loss + total_cls_loss + total_dfl_loss;
     }
 
@@ -2335,25 +2308,32 @@ public:
         int actual_samples = 0,
         float* out_box_loss = nullptr,
         float* out_cls_loss = nullptr,
-        float* out_dfl_loss = nullptr
+        float* out_dfl_loss = nullptr,
+        float* out_box_x_loss = nullptr,
+        float* out_box_y_loss = nullptr
     ) {
         batch_grad.resize(batch_raw_output.size());
         float total_loss = 0.0f;
         float sum_box = 0.0f, sum_cls = 0.0f, sum_dfl = 0.0f;
+        float sum_box_x = 0.0f, sum_box_y = 0.0f;
         const int n = static_cast<int>(batch_raw_output.size());
 
         for (int i = 0; i < n; ++i) {
             float b_loss = 0.0f, c_loss = 0.0f, d_loss = 0.0f;
+            float bx_loss = 0.0f, by_loss = 0.0f;
             total_loss += compute_yolov8_loss_with_raw(
                 batch_raw_output[i], input_shapes, strides,
                 num_classes, reg_max, batch_targets[i],
                 box_weight, cls_weight, dfl_weight,
                 batch_grad[i], small_obj_cfg,
-                &b_loss, &c_loss, &d_loss
+                &b_loss, &c_loss, &d_loss, &bx_loss, &by_loss,
+                n  // batch_size = 实际样本数
             );
             sum_box += b_loss;
             sum_cls += c_loss;
             sum_dfl += d_loss;
+            sum_box_x += bx_loss;
+            sum_box_y += by_loss;
         }
         // 归一化：loss 和 grad 都除以实际加载样本数
         const int denom = (actual_samples > 0) ? actual_samples : n;
@@ -2367,6 +2347,8 @@ public:
         if (out_box_loss) *out_box_loss = sum_box * inv;
         if (out_cls_loss) *out_cls_loss = sum_cls * inv;
         if (out_dfl_loss) *out_dfl_loss = sum_dfl * inv;
+        if (out_box_x_loss) *out_box_x_loss = sum_box_x * inv;
+        if (out_box_y_loss) *out_box_y_loss = sum_box_y * inv;
         return total_loss / static_cast<float>(denom);
     }
 
@@ -2480,8 +2462,8 @@ public:
                     }
 
                     // 转换为绝对坐标（相对于anchor）
-                    float anchor_x = w * stride;
-                    float anchor_y = h * stride;
+                    float anchor_x = (w + 0.5f) * stride;
+                    float anchor_y = (h + 0.5f) * stride;
                     float box_x = anchor_x - pred_x * stride;  // x1
                     float box_y = anchor_y - pred_y * stride;  // y1
                     float box_w = anchor_x + pred_w * stride;  // x2

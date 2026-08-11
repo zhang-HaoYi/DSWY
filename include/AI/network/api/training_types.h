@@ -107,6 +107,8 @@ struct training_config {
 struct training_history {
     std::vector<float> train_loss;
     std::vector<float> box_loss;
+    std::vector<float> box_x_loss;
+    std::vector<float> box_y_loss;
     std::vector<float> cls_loss;
     std::vector<float> dfl_loss;
     std::vector<float> train_accuracy;
@@ -119,9 +121,12 @@ struct training_history {
     void add_epoch(float train_l, float train_acc, 
                    float val_l = -1.0f, float val_acc = -1.0f,
                    float lr = 0.0f, float time = 0.0f,
-                   float box_l = 0.0f, float cls_l = 0.0f, float dfl_l = 0.0f) {
+                   float box_l = 0.0f, float cls_l = 0.0f, float dfl_l = 0.0f,
+                   float box_x_l = 0.0f, float box_y_l = 0.0f) {
         train_loss.push_back(train_l);
         box_loss.push_back(box_l);
+        box_x_loss.push_back(box_x_l);
+        box_y_loss.push_back(box_y_l);
         cls_loss.push_back(cls_l);
         dfl_loss.push_back(dfl_l);
         train_accuracy.push_back(train_acc);
@@ -152,10 +157,14 @@ struct training_history {
     // 导出为CSV
     std::string to_csv() const {
         std::ostringstream oss;
-        oss << "epoch,box_loss,cls_loss,dfl_loss,train_loss,train_accuracy,val_loss,val_accuracy,learning_rate,time\n";
+        oss << "epoch,box_loss,box_x_loss,box_y_loss,cls_loss,dfl_loss,train_loss,train_accuracy,val_loss,val_accuracy,learning_rate,time\n";
         for (size_t i = 0; i < train_loss.size(); ++i) {
             oss << i;
             if (i < box_loss.size()) oss << "," << box_loss[i];
+            else oss << ",";
+            if (i < box_x_loss.size()) oss << "," << box_x_loss[i];
+            else oss << ",";
+            if (i < box_y_loss.size()) oss << "," << box_y_loss[i];
             else oss << ",";
             if (i < cls_loss.size()) oss << "," << cls_loss[i];
             else oss << ",";

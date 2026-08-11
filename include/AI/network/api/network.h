@@ -500,8 +500,11 @@ inline train_result network::fit(
             
             result.loss_history.push_back(epoch_loss);
             result.box_loss += epoch_result.box_loss;
+            result.box_x_loss += epoch_result.box_x_loss;
+            result.box_y_loss += epoch_result.box_y_loss;
             result.cls_loss += epoch_result.cls_loss;
             result.dfl_loss += epoch_result.dfl_loss;
+            result.actual_lr = epoch_result.actual_lr;
             trainer_->on_epoch_end(epoch, epoch_loss, epoch_loss);
             
             if (trainer_->should_stop()) {
@@ -515,6 +518,8 @@ inline train_result network::fit(
         if (result.epochs_completed > 0) {
             float inv = 1.0f / static_cast<float>(result.epochs_completed);
             result.box_loss *= inv;
+            result.box_x_loss *= inv;
+            result.box_y_loss *= inv;
             result.cls_loss *= inv;
             result.dfl_loss *= inv;
         }
@@ -524,6 +529,8 @@ inline train_result network::fit(
         result.loss_history = history.train_loss;
         // 从 history 获取分量 loss（如果有的话）
         if (!history.box_loss.empty()) result.box_loss = history.box_loss.back();
+        if (!history.box_x_loss.empty()) result.box_x_loss = history.box_x_loss.back();
+        if (!history.box_y_loss.empty()) result.box_y_loss = history.box_y_loss.back();
         if (!history.cls_loss.empty()) result.cls_loss = history.cls_loss.back();
         if (!history.dfl_loss.empty()) result.dfl_loss = history.dfl_loss.back();
     } else {
@@ -540,6 +547,8 @@ inline train_result network::fit(
         result.epochs_completed = train_result.epochs_completed;
         result.final_loss = train_result.final_loss;
         result.box_loss = train_result.box_loss;
+        result.box_x_loss = train_result.box_x_loss;
+        result.box_y_loss = train_result.box_y_loss;
         result.cls_loss = train_result.cls_loss;
         result.dfl_loss = train_result.dfl_loss;
         result.success = train_result.success;
@@ -930,7 +939,7 @@ inline api::training_history api::full_trainer::train_loop(
     if (!cfg.model_name.empty()) {
         csv_file.open(csv_path);
         if (csv_file.is_open()) {
-            csv_file << "epoch,box_loss,cls_loss,dfl_loss,total_loss,val_loss,learning_rate,epoch_time\n";
+            csv_file << "epoch,box_loss,box_x_loss,box_y_loss,cls_loss,dfl_loss,total_loss,val_loss,learning_rate,epoch_time\n";
             csv_opened = true;
         }
     }
@@ -1011,6 +1020,10 @@ inline api::training_history api::full_trainer::train_loop(
         auto epoch_start = std::chrono::high_resolution_clock::now();
 
         float current_lr = train_mgr.get_current_lr();
+        // 设置 epoch_offset 使 yolov8_network 内部调度器感知全局 epoch
+        if (auto* yolo = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>()) {
+            yolo->set_epoch_offset(epoch);
+        }
         auto res = net_ref.fit(train_inputs, train_targets, 1, current_lr, cfg.batch_size);
         float train_loss = res.final_loss;
 
@@ -1024,9 +1037,9 @@ inline api::training_history api::full_trainer::train_loop(
             auto val_result = run_validation(net_ref, ds_ptr, cfg, out_dir, epoch + 1);
             last_val_loss = val_result.val_loss;
 
-            // 记录验证损失到history
-            history.add_epoch(train_loss, val_result.val_loss, -1.0f, -1.0f, current_lr, epoch_time,
-                             res.box_loss, res.cls_loss, res.dfl_loss);
+            // 记录验证损失到history（使用 fit() 返回的实际 LR）
+            history.add_epoch(train_loss, val_result.val_loss, -1.0f, -1.0f, res.actual_lr, epoch_time,
+                             res.box_loss, res.cls_loss, res.dfl_loss, res.box_x_loss, res.box_y_loss);
 
             // 如果验证损失改善，保存最佳模型
             if (val_result.val_loss < best_loss) {
@@ -1040,8 +1053,8 @@ inline api::training_history api::full_trainer::train_loop(
                 }
             }
         } else {
-            history.add_epoch(train_loss, last_val_loss, -1.0f, -1.0f, current_lr, epoch_time,
-                             res.box_loss, res.cls_loss, res.dfl_loss);
+            history.add_epoch(train_loss, last_val_loss, -1.0f, -1.0f, res.actual_lr, epoch_time,
+                             res.box_loss, res.cls_loss, res.dfl_loss, res.box_x_loss, res.box_y_loss);
 
             // 仅训练损失改善时保存（无验证时）
             if (train_loss < best_loss) {
@@ -1054,11 +1067,13 @@ inline api::training_history api::full_trainer::train_loop(
         if (csv_opened) {
             csv_file << (epoch + 1) << ","
                      << res.box_loss << ","
+                     << res.box_x_loss << ","
+                     << res.box_y_loss << ","
                      << res.cls_loss << ","
                      << res.dfl_loss << ","
                      << train_loss << ","
                      << last_val_loss << ","
-                     << current_lr << ","
+                     << res.actual_lr << ","
                      << epoch_time << "\n";
             csv_file.flush();
         }
@@ -1290,8 +1305,8 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
                     const float* sd = safe_out.data() + offset;
                     for (int h_ = 0; h_ < H; ++h_) {
                         for (int w_ = 0; w_ < W; ++w_) {
-                            float ax = static_cast<float>(w_ * stride);
-                            float ay = static_cast<float>(h_ * stride);
+                            float ax = static_cast<float>((w_ + 0.5f) * stride);
+                            float ay = static_cast<float>((h_ + 0.5f) * stride);
                             auto da = AI::network::compatible::yolov8::layers::detect_head::decode_single_anchor(
                                 sd, H, W, stride, vis_reg_max, cfg.num_classes,
                                 static_cast<int>(si), h_, w_, ax, ay);
@@ -1302,6 +1317,48 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
                     offset += scale_sz;
                 }
             }
+        }
+
+        // NMS 过滤验证可视化框（对齐推理路径）
+        {
+            // NMS 前：按面积分尺寸统计
+            int pre_small = 0, pre_mid = 0, pre_large = 0;
+            for (auto& d : dets) {
+                float area = (d.x2 - d.x1) * (d.y2 - d.y1);
+                if (area < 32 * 32) pre_small++;
+                else if (area < 96 * 96) pre_mid++;
+                else pre_large++;
+            }
+
+            std::vector<AI::network::compatible::yolov8::core::bbox_xyxy> nms_boxes;
+            std::vector<int> nms_det_map;
+            for (size_t di = 0; di < dets.size(); ++di) {
+                AI::network::compatible::yolov8::core::bbox_xyxy bx;
+                bx.x1 = dets[di].x1; bx.y1 = dets[di].y1;
+                bx.x2 = dets[di].x2; bx.y2 = dets[di].y2;
+                bx.confidence = dets[di].conf; bx.class_id = dets[di].cls_id;
+                nms_boxes.push_back(bx);
+                nms_det_map.push_back(static_cast<int>(di));
+            }
+            auto nms_res = AI::network::compatible::yolov8::core::nms_by_class(nms_boxes, cfg.iou_threshold);
+            std::vector<val_det> filtered;
+            for (int idx : nms_res.kept_indices) {
+                filtered.push_back(dets[nms_det_map[idx]]);
+            }
+
+            // NMS 后：按面积分尺寸统计
+            int post_small = 0, post_mid = 0, post_large = 0;
+            for (auto& d : filtered) {
+                float area = (d.x2 - d.x1) * (d.y2 - d.y1);
+                if (area < 32 * 32) post_small++;
+                else if (area < 96 * 96) post_mid++;
+                else post_large++;
+            }
+            print(MES::_inf, "[NMS-SIZE] pre: small={} mid={} large={} total={} | post: small={} mid={} large={} total={} | iou_thresh={:.2f}",
+                  pre_small, pre_mid, pre_large, (int)dets.size(),
+                  post_small, post_mid, post_large, (int)filtered.size(), cfg.iou_threshold);
+
+            dets = std::move(filtered);
         }
 
         // ========== 步骤5：先绘制预测框（红色，粗线）==========

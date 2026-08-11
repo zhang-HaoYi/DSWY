@@ -30,8 +30,9 @@ namespace yolov8 {
 struct assign_result {
     std::vector<int> assigned_gt_inds;      // 每个预测框分配的GT索引（-1表示未分配）
     std::vector<float> assigned_gt_ious;    // 每个预测框与分配GT的IoU
-    std::vector<float> assigned_gt_weights; // 每个预测框的样本权重
+    std::vector<float> assigned_gt_weights; // 每个预测框的样本权重（归一化后）
     std::vector<float> target_scores;       // 每个anchor的目标分类得分 [num_pred * num_classes]
+    float raw_target_scores_sum = 0.0f;     // 原始对齐度总和（归一化前），对齐 Ultralytics target_scores.sum()
     int num_classes = 0;                    // 类别数
     int num_pos = 0;                        // 正样本数量
     int num_neg = 0;                        // 负样本数量
@@ -235,7 +236,9 @@ public:
             }
         }
 
-        // 6. 归一化权重 + 填充 target_scores
+        // 6. 原始对齐度总和（归一化前）+ 归一化权重 + 填充 target_scores
+        // 对齐 Ultralytics: target_scores_sum = max(target_scores.sum(), 1)
+        // Ultralytics 的 target_scores 是原始 score^α * iou^β，不做归一化
         if (result.num_pos > 0) {
             float weight_sum = 0.0f;
             for (int i = 0; i < num_pred; ++i) {
@@ -243,6 +246,7 @@ public:
                     weight_sum += result.assigned_gt_weights[i];
                 }
             }
+            result.raw_target_scores_sum = weight_sum;  // 原始对齐度总和
             if (weight_sum > config_.eps) {
                 for (int i = 0; i < num_pred; ++i) {
                     if (result.assigned_gt_inds[i] >= 0) {

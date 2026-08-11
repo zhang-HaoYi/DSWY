@@ -81,12 +81,15 @@ struct train_result {
     bool success = false;
     float final_loss = 0.0f;
     float box_loss = 0.0f;         // CIoU 边界框损失
+    float box_x_loss = 0.0f;       // CIoU x方向贡献
+    float box_y_loss = 0.0f;       // CIoU y方向贡献
     float cls_loss = 0.0f;         // 分类损失（Focal/BCE）
     float dfl_loss = 0.0f;         // DFL 分布损失
     float final_accuracy = 0.0f;
     int epochs_completed = 0;
     int batches_completed = 0;
     float total_time_seconds = 0.0f;
+    float actual_lr = 0.0f;         // 实际使用的 LR（由内部调度器计算）
     std::vector<float> loss_history;
     std::vector<float> accuracy_history;
     std::string model_path;

@@ -222,6 +222,7 @@ public:
     void set_lr_scheduler(std::shared_ptr<AI::network::core::lr_scheduler> sched) { lr_scheduler_ = sched; }
     // 设置当前 epoch（供调度器计算 LR）
     void set_current_epoch(int epoch) { current_epoch_ = epoch; }
+    void set_epoch_offset(int offset) { epoch_offset_ = offset; }  // 外层循环传入全局epoch偏移
     // 设置全局梯度裁剪阈值（0=禁用）
     void set_max_grad_norm(float norm) { max_grad_norm_ = norm; }
 
@@ -263,6 +264,7 @@ private:
     // 学习率调度器（可选，设置后 weight_update_dag 使用调度器计算 LR）
     std::shared_ptr<AI::network::core::lr_scheduler> lr_scheduler_;
     int current_epoch_ = 0;       // 当前 epoch（供调度器使用）
+    int epoch_offset_ = 0;        // 外层循环epoch偏移（train_from_config 用）
     float max_grad_norm_ = 100.0f;  // 全局梯度范数裁剪阈值（对齐官方 YOLOv8）
 
     // backward_dag 待处理计数：backward_pending_[i] = 第 i 层还有多少消费者未发送梯度
@@ -2540,6 +2542,7 @@ inline train_result yolov8_network::train(
         std::vector<std::vector<float>> batch_grads;
         float batch_loss = 0.0f;
         float batch_box_loss = 0.0f, batch_cls_loss = 0.0f, batch_dfl_loss = 0.0f;
+        float batch_box_x_loss = 0.0f, batch_box_y_loss = 0.0f;
 
         if (detect_input_shapes.empty()) {
             // 回退：无 Detect 层时使用零梯度
@@ -2564,7 +2567,9 @@ inline train_result yolov8_network::train(
                 0,
                 &batch_box_loss,
                 &batch_cls_loss,
-                &batch_dfl_loss
+                &batch_dfl_loss,
+                &batch_box_x_loss,
+                &batch_box_y_loss
             );
         }
 
@@ -2628,6 +2633,8 @@ inline train_result yolov8_network::train(
 
         epoch_loss = batch_loss;
         result.box_loss = batch_box_loss;
+        result.box_x_loss = batch_box_x_loss;
+        result.box_y_loss = batch_box_y_loss;
         result.cls_loss = batch_cls_loss;
         result.dfl_loss = batch_dfl_loss;
 
@@ -2647,13 +2654,14 @@ inline train_result yolov8_network::train(
 
         // 打印实际使用的LR（与weight_update_dag一致：step=epoch+1）
         float actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_ + 1) : learning_rate;
-        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} cls={:.4f} dfl={:.4f}) | {:.1f}s | lr {:.6f}",
-              epoch + 1, epochs, epoch_loss, result.box_loss, result.cls_loss, result.dfl_loss,
+        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} x={:.4f} y={:.4f} cls={:.4f} dfl={:.4f}) | {:.1f}s | lr {:.6f}",
+              epoch + 1, epochs, epoch_loss, result.box_loss, result.box_x_loss, result.box_y_loss, result.cls_loss, result.dfl_loss,
               epoch_sec, actual_lr);
         result.loss_history.push_back(epoch_loss);
     }
     
     result.final_loss = result.loss_history.empty() ? 0.0f : result.loss_history.back();
+    result.actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_ + 1) : learning_rate;
     state_ = network_state::TRAINED;
     training_ = false;
 
@@ -2717,19 +2725,19 @@ inline train_result yolov8_network::train(
     }
 
     for (int epoch = 0; epoch < epochs; ++epoch) {
-        set_current_epoch(epoch);
+        set_current_epoch(epoch_offset_ + epoch);
 
-        // 首轮诊断：显示调度器配置和 warmup 行为
-        if (epoch == 0 && lr_scheduler_) {
-            float lr0 = lr_scheduler_->get_lr(0, 0);
-            float lr1 = lr_scheduler_->get_lr(0, 1);
-            float lr2 = lr_scheduler_->get_lr(0, 2);
-            print(MES::_inf, "[LR-SCHED] 调度器={} | epoch0: step0={:.6f} step1={:.6f} step2={:.6f} | 传入LR={:.6f}",
-                  lr_scheduler_->name(), lr0, lr1, lr2, learning_rate);
+        // 每轮诊断：显示当前 epoch 的调度器 LR
+        if (lr_scheduler_) {
+            int cur = epoch_offset_ + epoch;
+            float actual_lr = lr_scheduler_->get_lr(cur, cur + 1);
+            print(MES::_inf, "[LR-SCHED] 调度器={} epoch={}: LR={:.6f}",
+                  lr_scheduler_->name(), cur, actual_lr);
         }
 
         float epoch_loss = 0.0f;
         float epoch_box_loss = 0.0f, epoch_cls_loss = 0.0f, epoch_dfl_loss = 0.0f;
+        float epoch_box_x_loss = 0.0f, epoch_box_y_loss = 0.0f;
         int actual_batch_count = 0;
         auto epoch_start = std::chrono::high_resolution_clock::now();
         double total_fwd_time = 0.0, total_bwd_time = 0.0;
@@ -2785,6 +2793,7 @@ inline train_result yolov8_network::train(
             std::vector<std::vector<float>> batch_grads;
             float batch_loss = 0.0f;
             float batch_box_loss = 0.0f, batch_cls_loss = 0.0f, batch_dfl_loss = 0.0f;
+            float batch_box_x_loss = 0.0f, batch_box_y_loss = 0.0f;
 
             if (detect_input_shapes.empty()) {
                 print(MES::_log, "警告：detect_input_shapes为空，跳过损失计算");
@@ -2811,7 +2820,9 @@ inline train_result yolov8_network::train(
                     0,
                     &batch_box_loss,
                     &batch_cls_loss,
-                    &batch_dfl_loss
+                    &batch_dfl_loss,
+                    &batch_box_x_loss,
+                    &batch_box_y_loss
                 );
             }
 
@@ -2910,6 +2921,8 @@ inline train_result yolov8_network::train(
             epoch_box_loss += batch_box_loss;
             epoch_cls_loss += batch_cls_loss;
             epoch_dfl_loss += batch_dfl_loss;
+            epoch_box_x_loss += batch_box_x_loss;
+            epoch_box_y_loss += batch_box_y_loss;
             ++actual_batch_count;
 
             total_fwd_time += fwd_time;
@@ -2933,8 +2946,12 @@ inline train_result yolov8_network::train(
             epoch_box_loss *= inv_bc;
             epoch_cls_loss *= inv_bc;
             epoch_dfl_loss *= inv_bc;
+            epoch_box_x_loss *= inv_bc;
+            epoch_box_y_loss *= inv_bc;
         }
         result.box_loss = epoch_box_loss;
+        result.box_x_loss = epoch_box_x_loss;
+        result.box_y_loss = epoch_box_y_loss;
         result.cls_loss = epoch_cls_loss;
         result.dfl_loss = epoch_dfl_loss;
         total_loss += epoch_loss;
@@ -2945,8 +2962,8 @@ inline train_result yolov8_network::train(
 
         // 打印实际使用的LR（与weight_update_dag一致：step=epoch+1）
         float actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_ + 1) : learning_rate;
-        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} cls={:.4f} dfl={:.4f}) | Fwd {:.2f}s Bwd {:.2f}s | {:.1f}s | lr {:.6f}",
-              epoch + 1, epochs, epoch_loss, epoch_box_loss, epoch_cls_loss, epoch_dfl_loss,
+        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} x={:.4f} y={:.4f} cls={:.4f} dfl={:.4f}) | Fwd {:.2f}s Bwd {:.2f}s | {:.1f}s | lr {:.6f}",
+              epoch + 1, epochs, epoch_loss, epoch_box_loss, epoch_box_x_loss, epoch_box_y_loss, epoch_cls_loss, epoch_dfl_loss,
               total_fwd_time, total_bwd_time, epoch_sec, actual_lr);
         result.loss_history.push_back(epoch_loss);
 
