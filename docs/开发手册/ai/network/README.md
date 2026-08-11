@@ -141,8 +141,10 @@ tensor_data input({1, 3});
 tensor_data output = net.predict(input);
 
 // 5. 保存/加载
-net.save("model.json");
-network net2 = network::load("model.json");
+// 支持多种格式：.pt (PyTorch风格), .json, .bin
+net.save("model.pt");      // 保存为.pt格式（包含权重+元数据）
+net.save("model.json");    // 保存为JSON格式（仅元数据）
+network net2 = network::load("model.pt");  // 从.pt加载
 ```
 
 ### 测试
@@ -160,6 +162,7 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.14.0 | 2026-08-11 | 模型保存格式路由：YOLOv8支持.pt格式保存（魔数YOLOV8PT+元数据+权重二进制）；`full_training_config`新增`model_format`/`save_formats`字段；`yolov8_network::save/load`根据文件扩展名自动路由 |
 | 1.8.0 | 2026-08-11 | 图像保存路由架构（`image_save_router`）：OpenCV 全面替代 stb_image；CSV 数据流记录；路由分配机制（YOLOv8兼容层/OpenCV直接） |
 | 1.7.0 | 2026-07-30 | 推理后处理配置化（`conf_threshold`/`iou_threshold`/`max_detections`）；训练 Loss 三分类拆分（Box/Cls/Dfl）；CSV 和日志输出分量 loss |
 | 1.6.0 | 2026-07-30 | 梯度裁剪配置化（`full_training_config.grad_clip_norm`）；DFL 梯度诊断修复；Warmup+余弦退火分母修复；训练参数对齐官方 YOLOv8 |

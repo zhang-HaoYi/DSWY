@@ -677,7 +677,38 @@ struct full_training_config {
     // === 输出 ===
     int num_classes = 0;                    // 类别数（由 YAML 的 nc 动态设置，0=未设置）
     std::string output_dir;                 // 输出目录（空=自动）
+
+    // === 模型保存 ===
+    save_format model_format = save_format::AUTO;           // 默认保存格式（AUTO=根据网络类型自动选择）
+    std::vector<save_format> save_formats;                  // 额外保存格式列表（支持多格式同时保存）
 };
+```
+
+### 模型保存格式
+
+| 格式 | 扩展名 | 说明 |
+|------|--------|------|
+| `AUTO` | - | 自动检测：YOLOv8→.pt，其他→.json |
+| `JSON` | `.json` | JSON格式（仅元数据） |
+| `PYTORCH` | `.pt` | PyTorch风格（魔数+元数据+权重二进制） |
+| `BINARY` | `.bin` | 二进制格式 |
+
+**YOLOv8 .pt 文件格式**:
+```
+┌─────────────────────────────────┐
+│  Magic: YOLOV8PT (8 bytes)      │
+├─────────────────────────────────┤
+│  Metadata Length (8 bytes)      │
+├─────────────────────────────────┤
+│  Metadata JSON:                 │
+│  - type: "yolov8"               │
+│  - num_classes, input_size      │
+│  - num_layers, parameter_count  │
+├─────────────────────────────────┤
+│  Parameter Count (8 bytes)      │
+├─────────────────────────────────┤
+│  Weight Data (binary float)     │
+└─────────────────────────────────┘
 ```
 
 ### 学习率调度器选择逻辑

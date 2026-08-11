@@ -262,6 +262,15 @@ mylib_add_executable(
 target_compile_options(test_yolov8_weight_update_dag PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_yolov8_weight_update_dag COMMAND test_yolov8_weight_update_dag)
 
+# 模型保存格式独立测试（YAML加载 + .pt/.json保存验证）
+mylib_add_executable(
+    NAME test_model_save
+    SOURCES test_model_save.cpp
+    DEPENDS ai_network ai_network_gpu debug_test network parser
+)
+target_compile_options(test_model_save PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_model_save COMMAND test_model_save)
+
 # GPU 后端完整功能测试（RHI 多后端验证，使用 debug::test 框架）
 mylib_add_executable(
     NAME test_all_gpu

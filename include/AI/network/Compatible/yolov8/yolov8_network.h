@@ -157,7 +157,9 @@ public:
     ) override;
     
     AI::network::result<void> save(const std::string& path) override;
+    AI::network::result<void> save_pytorch(const std::string& path);
     AI::network::result<void> load(const std::string& path) override;
+    AI::network::result<void> load_pytorch(const std::string& path);
     
     std::vector<float> get_parameters() const override;
     void set_parameters(const std::vector<float>& params) override;
@@ -227,6 +229,7 @@ public:
     // 设置当前 epoch（供调度器计算 LR）
     void set_current_epoch(int epoch) { current_epoch_ = epoch; }
     void set_epoch_offset(int offset) { epoch_offset_ = offset; }  // 外层循环传入全局epoch偏移
+    void set_epoch_display_total(int total) { epoch_display_total_ = total; }  // 全局epoch总数（日志显示用）
     // 设置全局梯度裁剪阈值（0=禁用）
     void set_max_grad_norm(float norm) { max_grad_norm_ = norm; }
 
@@ -319,6 +322,7 @@ private:
     std::shared_ptr<AI::network::core::lr_scheduler> lr_scheduler_;
     int current_epoch_ = 0;       // 当前 epoch（供调度器使用）
     int epoch_offset_ = 0;        // 外层循环epoch偏移（train_from_config 用）
+    int epoch_display_total_ = 1; // 全局epoch总数（供日志显示用）
     float max_grad_norm_ = 100.0f;  // 全局梯度范数裁剪阈值（对齐官方 YOLOv8）
 
     // backward_dag 待处理计数：backward_pending_[i] = 第 i 层还有多少消费者未发送梯度
@@ -1224,6 +1228,8 @@ inline void yolov8_network::register_dag_forward_detect(int li,
 
     if (training_) {
         // 训练模式：使用 prepare_fn + subtask_fn（batch级切片）
+        // 注意：每个 subtask 写独立缓冲区，最后一个完成的负责拼接，
+        // 避免多线程并发写同一个 layer_outputs[li+1] 导致堆数据竞争。
         auto& sched = AI::network::core::ai_scheduler::get_instance();
         // Detect 层输出通道数：nc * 4 + nc（box + cls），空间尺寸从 layer 定义获取
         auto& layer_def_detect = this->layers_[static_cast<size_t>(li)];
@@ -1231,6 +1237,9 @@ inline void yolov8_network::register_dag_forward_detect(int li,
         int detect_spatial = layer_def_detect.height * layer_def_detect.width;
         int num_subtasks = sched.bitmap().decide_subtask_count(detect_out_channels, batch_size, detect_spatial);
         auto subtask_done = std::make_shared<std::atomic<int>>(0);
+
+        // 每个 subtask 的独立输出缓冲区（避免并发写同一个 vector）
+        auto per_subtask_outputs = std::make_shared<std::vector<std::vector<float>>>(num_subtasks);
 
         dag_scheduler_.set_node_fn(li,
             // prepare_fn: 收集特征图
@@ -1270,13 +1279,31 @@ inline void yolov8_network::register_dag_forward_detect(int li,
                     }
                 }
             },
-            // subtask_fn: forward_batch_slice 按 batch 分片并行
-            [this, detect, li, &layer_outputs, batch_size, shared_feature_maps, subtask_done, num_subtasks](int slice_id, int total) {
+            // subtask_fn: 每个子任务写独立缓冲区，最后一个完成的负责拼接
+            [this, detect, li, &layer_outputs, batch_size, shared_feature_maps,
+             subtask_done, num_subtasks, per_subtask_outputs](int slice_id, int total) {
                 int b0 = slice_id * batch_size / total;
                 int b1 = (slice_id + 1) * batch_size / total;
-                detect->forward_batch_slice(*shared_feature_maps, layer_outputs[static_cast<size_t>(li) + 1],
+                // 写入独立缓冲区（无竞争）
+                detect->forward_batch_slice(*shared_feature_maps,
+                                            (*per_subtask_outputs)[static_cast<size_t>(slice_id)],
                                             batch_size, b0, b1);
-                subtask_done->fetch_add(1);
+                // 最后一个完成的子任务：按序拼接所有缓冲区到 layer_outputs，然后释放
+                if (subtask_done->fetch_add(1) + 1 == num_subtasks) {
+                    auto& out = layer_outputs[static_cast<size_t>(li) + 1];
+                    out.clear();
+                    for (int s = 0; s < num_subtasks; ++s) {
+                        auto& buf = (*per_subtask_outputs)[static_cast<size_t>(s)];
+                        out.insert(out.end(),
+                                   std::make_move_iterator(buf.begin()),
+                                   std::make_move_iterator(buf.end()));
+                        buf.clear();
+                        buf.shrink_to_fit();
+                    }
+                    // 释放全部子任务缓冲区
+                    per_subtask_outputs->clear();
+                    per_subtask_outputs->shrink_to_fit();
+                }
             },
             num_subtasks
         );
@@ -3397,50 +3424,175 @@ inline batch_inference_result yolov8_network::predict_batch(
 
 inline AI::network::result<void> yolov8_network::save(const std::string& path) {
     try {
-        std::ofstream ofs(path);
-        if (!ofs.is_open()) {
-            return AI::network::result<void>::failure(
-                AI::network::network_error::file_write_error, "无法打开文件: " + path);
+        // 根据文件扩展名路由到对应保存格式
+        auto ext = std::filesystem::path(path).extension().string();
+
+        if (ext == ".pt") {
+            // PyTorch格式：保存权重+元数据
+            return save_pytorch(path);
+        } else {
+            // JSON格式：仅保存元数据（保持向后兼容）
+            std::ofstream ofs(path);
+            if (!ofs.is_open()) {
+                return AI::network::result<void>::failure(
+                    AI::network::network_error::file_write_error, "无法打开文件: " + path);
+            }
+
+            nlohmann::json j;
+            j["type"] = "yolov8";
+            j["num_classes"] = num_classes_;
+            j["input_height"] = input_height_;
+            j["input_width"] = input_width_;
+            j["num_layers"] = layers_.size();
+
+            ofs << j.dump(4);
+            ofs.close();
+
+            return AI::network::result<void>::success();
         }
-        
-        nlohmann::json j;
-        j["type"] = "yolov8";
-        j["num_classes"] = num_classes_;
-        j["input_height"] = input_height_;
-        j["input_width"] = input_width_;
-        j["num_layers"] = layers_.size();
-        
-        ofs << j.dump(4);
-        ofs.close();
-        
-        return AI::network::result<void>::success();
     } catch (const std::exception& e) {
         return AI::network::result<void>::failure(
             AI::network::network_error::file_write_error, "保存失败: " + std::string(e.what()));
     }
 }
 
+inline AI::network::result<void> yolov8_network::save_pytorch(const std::string& path) {
+    try {
+        // 收集所有层的权重参数
+        std::vector<float> all_params = get_parameters();
+
+        // 构建元数据JSON
+        nlohmann::json metadata;
+        metadata["type"] = "yolov8";
+        metadata["num_classes"] = num_classes_;
+        metadata["input_height"] = input_height_;
+        metadata["input_width"] = input_width_;
+        metadata["num_layers"] = layers_.size();
+        metadata["parameter_count"] = all_params.size();
+
+        // 写入.pt文件（二进制格式）
+        std::ofstream ofs(path, std::ios::binary);
+        if (!ofs.is_open()) {
+            return AI::network::result<void>::failure(
+                AI::network::network_error::file_write_error, "无法打开文件: " + path);
+        }
+
+        // 写入魔数
+        const char magic[] = "YOLOV8PT";
+        ofs.write(magic, 8);
+
+        // 写入元数据长度
+        std::string meta_str = metadata.dump();
+        uint64_t meta_len = meta_str.size();
+        ofs.write(reinterpret_cast<const char*>(&meta_len), sizeof(meta_len));
+
+        // 写入元数据
+        ofs.write(meta_str.c_str(), meta_len);
+
+        // 写入参数数据
+        uint64_t param_count = all_params.size();
+        ofs.write(reinterpret_cast<const char*>(&param_count), sizeof(param_count));
+        ofs.write(reinterpret_cast<const char*>(all_params.data()),
+                  all_params.size() * sizeof(float));
+
+        ofs.close();
+        return AI::network::result<void>::success();
+    } catch (const std::exception& e) {
+        return AI::network::result<void>::failure(
+            AI::network::network_error::file_write_error,
+            "保存失败: " + std::string(e.what()));
+    }
+}
+
 inline AI::network::result<void> yolov8_network::load(const std::string& path) {
     try {
-        std::ifstream ifs(path);
+        // 根据文件扩展名路由到对应加载格式
+        auto ext = std::filesystem::path(path).extension().string();
+
+        if (ext == ".pt") {
+            return load_pytorch(path);
+        } else {
+            // JSON格式加载（保持向后兼容）
+            std::ifstream ifs(path);
+            if (!ifs.is_open()) {
+                return AI::network::result<void>::failure(
+                    AI::network::network_error::file_not_found, "无法打开文件: " + path);
+            }
+
+            nlohmann::json j;
+            ifs >> j;
+            ifs.close();
+
+            if (j["type"] != "yolov8") {
+                return AI::network::result<void>::failure(
+                    AI::network::network_error::invalid_dimension, "不是 YOLOv8 模型文件");
+            }
+
+            num_classes_ = j["num_classes"];
+            input_height_ = j["input_height"];
+            input_width_ = j["input_width"];
+
+            return AI::network::result<void>::success();
+        }
+    } catch (const std::exception& e) {
+        return AI::network::result<void>::failure(
+            AI::network::network_error::file_not_found, "加载失败: " + std::string(e.what()));
+    }
+}
+
+inline AI::network::result<void> yolov8_network::load_pytorch(const std::string& path) {
+    try {
+        std::ifstream ifs(path, std::ios::binary);
         if (!ifs.is_open()) {
             return AI::network::result<void>::failure(
                 AI::network::network_error::file_not_found, "无法打开文件: " + path);
         }
-        
-        nlohmann::json j;
-        ifs >> j;
-        ifs.close();
-        
-        if (j["type"] != "yolov8") {
+
+        // 读取魔数
+        char magic[8];
+        ifs.read(magic, 8);
+        if (std::string(magic, 8) != "YOLOV8PT") {
             return AI::network::result<void>::failure(
-                AI::network::network_error::invalid_dimension, "不是 YOLOv8 模型文件");
+                AI::network::network_error::invalid_dimension, "不是有效的YOLOv8 .pt文件");
         }
-        
-        num_classes_ = j["num_classes"];
-        input_height_ = j["input_height"];
-        input_width_ = j["input_width"];
-        
+
+        // 读取元数据长度
+        uint64_t meta_len = 0;
+        ifs.read(reinterpret_cast<char*>(&meta_len), sizeof(meta_len));
+
+        // 读取元数据
+        std::string meta_str(meta_len, '\0');
+        ifs.read(&meta_str[0], meta_len);
+        nlohmann::json metadata = nlohmann::json::parse(meta_str);
+
+        // 验证类型
+        if (metadata["type"] != "yolov8") {
+            return AI::network::result<void>::failure(
+                AI::network::network_error::invalid_dimension, "不是YOLOv8模型");
+        }
+
+        // 读取元数据字段
+        num_classes_ = metadata["num_classes"].get<int>();
+        input_height_ = metadata["input_height"].get<int>();
+        input_width_ = metadata["input_width"].get<int>();
+
+        // 读取参数数量
+        uint64_t param_count = 0;
+        ifs.read(reinterpret_cast<char*>(&param_count), sizeof(param_count));
+
+        // 如果网络层已构建，读取并设置权重
+        if (!layers_.empty()) {
+            std::vector<float> params(param_count);
+            ifs.read(reinterpret_cast<char*>(params.data()), param_count * sizeof(float));
+            set_parameters(params);
+            print(MES::_inf, "  已加载 {} 个参数", param_count);
+        } else {
+            // 网络层未构建，跳过权重数据（需要先调用 build_from_config）
+            print(MES::_war, "  网络层未构建，跳过权重加载（请先构建网络结构）");
+        }
+
+        ifs.close();
+
         return AI::network::result<void>::success();
     } catch (const std::exception& e) {
         return AI::network::result<void>::failure(

@@ -184,6 +184,27 @@ struct training_history {
     }
 };
 
+// 模型保存格式
+enum class save_format {
+    AUTO,       // 自动检测（根据网络类型）
+    JSON,       // JSON格式
+    BINARY,     // 二进制格式
+    ONNX,       // ONNX格式
+    PYTORCH,    // PyTorch .pt格式
+    ALL         // 所有支持的格式
+};
+
+// 获取格式对应的文件扩展名
+inline std::string get_save_format_extension(save_format fmt) {
+    switch (fmt) {
+        case save_format::JSON:     return ".json";
+        case save_format::BINARY:   return ".bin";
+        case save_format::ONNX:     return ".onnx";
+        case save_format::PYTORCH:  return ".pt";
+        default:                    return ".json";
+    }
+}
+
 // 完整训练配置（黑盒式 API 的输入参数）
 // 调用者只需设置此结构体，网络内部自行完成全部训练流程
 struct full_training_config {
@@ -220,6 +241,10 @@ struct full_training_config {
     // === 输出 ===
     int num_classes = 0;                    // 类别数（由 YAML 的 nc 动态设置，0=未设置）
     std::string output_dir;                 // 输出目录（空=自动：exe_dir/res/models/<model_name>/）
+
+    // === 模型保存 ===
+    save_format model_format = save_format::AUTO;           // 默认保存格式
+    std::vector<save_format> save_formats;                  // 额外保存格式列表
 };
 
 } // namespace api

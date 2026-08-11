@@ -457,85 +457,8 @@ inline train_result network::fit(
     state_ = network_state::TRAINING;
     auto start_time = std::chrono::high_resolution_clock::now();
     
-    // 创建数据加载器
-    auto dataset = std::make_shared<api::memory_dataset>(inputs, targets);
-    api::data_loader_config dl_config;
-    dl_config.batch_size = config.batch_size;
-    dl_config.shuffle = true;
-    dl_config.random_seed = config.random_seed;
-    
-    api::data_loader loader(dataset, dl_config);
-    
-    // 如果设置了trainer，使用trainer管理训练流程
-    if (trainer_) {
-        trainer_->on_train_begin();
-        
-        for (int epoch = 0; epoch < config.epochs; ++epoch) {
-            trainer_->on_epoch_begin(epoch);
-            loader.reset();
-            
-            float epoch_loss = 0.0f;
-            int batch_count = 0;
-            
-            for (const auto& batch : loader) {
-                auto flat_inputs = batch.flatten_inputs();
-                auto flat_targets = batch.flatten_targets();
-                
-                state_ = network_state::INFERRING;
-                auto output = impl_->predict(flat_inputs).output;
-                state_ = network_state::TRAINING;
-                
-                // 使用core::loss计算梯度（默认MSE，未来可配置）
-                auto loss_grad = core::loss::mse_grad(output, flat_targets);
-                float batch_loss = core::loss::mse(output, flat_targets);
-                epoch_loss += batch_loss;
-                ++batch_count;
-            }
-            
-            epoch_loss /= batch_count;
-            
-            auto epoch_result = impl_->train(inputs, targets, 1, config.learning_rate);
-            if (!epoch_result.loss_history.empty()) {
-                epoch_loss = epoch_result.loss_history.back();
-            }
-            
-            result.loss_history.push_back(epoch_loss);
-            result.box_loss += epoch_result.box_loss;
-            result.box_x_loss += epoch_result.box_x_loss;
-            result.box_y_loss += epoch_result.box_y_loss;
-            result.cls_loss += epoch_result.cls_loss;
-            result.dfl_loss += epoch_result.dfl_loss;
-            result.actual_lr = epoch_result.actual_lr;
-            trainer_->on_epoch_end(epoch, epoch_loss, epoch_loss);
-            
-            if (trainer_->should_stop()) {
-                result.epochs_completed = epoch + 1;
-                break;
-            }
-            result.epochs_completed = epoch + 1;
-        }
-        
-        // 平均分量 loss
-        if (result.epochs_completed > 0) {
-            float inv = 1.0f / static_cast<float>(result.epochs_completed);
-            result.box_loss *= inv;
-            result.box_x_loss *= inv;
-            result.box_y_loss *= inv;
-            result.cls_loss *= inv;
-            result.dfl_loss *= inv;
-        }
-
-        trainer_->on_train_end();
-        auto history = trainer_->get_history();
-        result.loss_history = history.train_loss;
-        // 从 history 获取分量 loss（如果有的话）
-        if (!history.box_loss.empty()) result.box_loss = history.box_loss.back();
-        if (!history.box_x_loss.empty()) result.box_x_loss = history.box_x_loss.back();
-        if (!history.box_y_loss.empty()) result.box_y_loss = history.box_y_loss.back();
-        if (!history.cls_loss.empty()) result.cls_loss = history.cls_loss.back();
-        if (!history.dfl_loss.empty()) result.dfl_loss = history.dfl_loss.back();
-    } else {
-        // 无trainer时，直接委托给底层native_network::train()
+    // 委托给底层 native_network::train()（统一训练路径）
+    {
         // 将最后10%数据作为验证集传递给底层训练
         int split_idx = std::max(1, static_cast<int>(inputs.size() * 9 / 10));
         std::vector<std::vector<float>> val_inputs_vec(inputs.begin() + split_idx, inputs.end());
@@ -1017,27 +940,31 @@ inline api::training_history api::full_trainer::train_loop(
             yolo->set_epoch_offset(epoch);
         }
         // 流式 batch 训练：每个 epoch 按 batch_size 分批加载+训练
+        // 直接调 yolov8_network::train(epochs=1)，避免 network::fit() 内部重复分批
         float train_loss = 0.0f;
         train_result res{};
         {
+            auto* yolo = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>();
             size_t dataset_size = streaming_ds.size();
-            std::vector<std::vector<float>> batch_inputs, batch_targets;
-            batch_inputs.reserve(cfg.batch_size);
-            batch_targets.reserve(cfg.batch_size);
             std::vector<size_t> indices(dataset_size);
             std::iota(indices.begin(), indices.end(), 0);
             std::mt19937 rng(epoch + 42);
             std::shuffle(indices.begin(), indices.end(), rng);
             for (size_t bi = 0; bi < dataset_size; bi += cfg.batch_size) {
-                batch_inputs.clear();
-                batch_targets.clear();
+                std::vector<std::vector<float>> batch_inputs, batch_targets;
                 size_t bs = std::min(static_cast<size_t>(cfg.batch_size), dataset_size - bi);
+                batch_inputs.reserve(bs);
+                batch_targets.reserve(bs);
                 for (size_t j = 0; j < bs; ++j) {
                     auto s = streaming_ds.get(indices[bi + j]);
                     batch_inputs.push_back(std::move(s.input));
                     batch_targets.push_back(std::move(s.target));
                 }
-                res = net_ref.fit(batch_inputs, batch_targets, 1, current_lr, cfg.batch_size);
+                if (yolo) {
+                    res = yolo->train(batch_inputs, batch_targets, 1, current_lr);
+                } else {
+                    res = net_ref.fit(batch_inputs, batch_targets, 1, current_lr, cfg.batch_size);
+                }
                 train_loss = res.final_loss;
             }
         }
