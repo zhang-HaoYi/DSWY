@@ -252,6 +252,8 @@ private:
 
     // backward_dag 梯度缓冲：grad_buffers_[i] 存储第 i 层的反向传播梯度输出
     std::vector<std::vector<float>> grad_buffers_;
+    // TODO: 内存问题 4 - grad_buffers_ 未清理
+    // backward_dag 完成后添加 grad_buffers_.clear()
     // 梯度路由互斥锁（shared_ptr 使类可拷贝）
     std::shared_ptr<std::mutex> grad_route_mtx_ = std::make_shared<std::mutex>();
 
@@ -282,13 +284,23 @@ private:
         std::vector<float> col_buffer;    // im2col 缓冲区（CONV）
     };
     std::unordered_map<int, layer_workspace> workspace_;
+    // TODO: 内存问题 2 - workspace_ 内存保留
+    // workspace_.clear() 后调用 workspace_.rehash(0) 释放桶
     std::unique_ptr<runtime::memory::MemoryToken> forward_token_;  // 级联令牌：forward 总预算
+    // ===== 内存优化注释 =====
+    // TODO: 内存问题 1 - forward_token_ 预算过度分配
+    // 当前：batch_size * channels * height * width * sizeof(float) * 3
+    // 建议：根据实际层使用模式计算
 
     // 保存 forward 的 layer_outputs，供 backward_dag 重建 workspace
     std::vector<std::vector<float>> saved_layer_outputs_;
+    // TODO: 内存问题 3 - saved_layer_outputs_ 重复
+    // 考虑只保存必要的输出或使用移动语义
 
     // forward_batch 保存的完整 batch 输出（未按样本拆分），供 backward_dag 使用
     std::vector<float> last_batch_output_;
+    // TODO: 内存问题 5 - last_batch_output_ 保留
+    // 反向传播后清理：last_batch_output_.clear(); last_batch_output_.shrink_to_fit();
 
     // 内部方法
     mylib::result<void, AI::network::network_error> build_backbone();
