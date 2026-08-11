@@ -930,6 +930,18 @@ public:
             std::fill(cv3_gb_[si].begin(), cv3_gb_[si].end(), 0.0f);
         }
 
+        // === 诊断：检查 saved_feature_maps_ 是否有效 ===
+        if (debug::show_all_debug()) {
+            print(MES::_inf, "[BWD-FM] saved_feature_maps_.size={} input_shapes_.size={}",
+                  saved_feature_maps_.size(), input_shapes_.size());
+            for (size_t si = 0; si < saved_feature_maps_.size(); ++si) {
+                const auto& fm = saved_feature_maps_[si];
+                float fm_max = 0; size_t fm_nz = 0;
+                for (float v : fm) { float a = std::abs(v); if (a > 0) fm_nz++; if (a > fm_max) fm_max = a; }
+                print(MES::_inf, "[BWD-FM] scale{}: size={} nz={} max={:.6f}", si, fm.size(), fm_nz, fm_max);
+            }
+        }
+
         // 计算每个 scale 的梯度大小（输出通道）和输入大小（输入通道）
         std::vector<size_t> grad_scale_sizes(input_shapes_.size());  // grad_output 布局: (reg_ch+cls_ch)*h*w
         std::vector<size_t> input_scale_sizes(input_shapes_.size()); // grad_inputs 布局: c*h*w
@@ -1016,6 +1028,12 @@ public:
 
         // === 诊断：cv2/cv3 权重梯度统计 ===
         if (debug::show_all_debug()) {
+            // 检查 grad_output 输入
+            size_t grad_nz = 0; float grad_max = 0;
+            for (float v : grad_output) { float a = std::abs(v); if (a > 0) grad_nz++; if (a > grad_max) grad_max = a; }
+            print(MES::_inf, "[BWD-INPUT] grad_output.size={} nz={} max={:.6f} batch_size={}",
+                  grad_output.size(), grad_nz, grad_max, batch_size);
+
             for (size_t si = 0; si < cv2_gw_.size(); ++si) {
                 float cv2_dw_max = 0, cv3_dw_max = 0;
                 size_t cv2_dw_nz = 0, cv3_dw_nz = 0;
@@ -1994,6 +2012,17 @@ public:
         // 我们: target_scores_sum = 归一化权重和 = 1.0（太小），用 raw_target_scores_sum 替代
         float target_scores_sum = assignment.raw_target_scores_sum;  // 对齐 Ultralytics
         if (target_scores_sum < 1.0f) target_scores_sum = 1.0f;     // max(sum, 1)
+
+        // === 诊断：TAA 分配结果 ===
+        if (debug::show_all_debug()) {
+            float gt_cx = target_num > 0 ? (gt_boxes[0][0]+gt_boxes[0][2])*0.5f : 0;
+            float gt_cy = target_num > 0 ? (gt_boxes[0][1]+gt_boxes[0][3])*0.5f : 0;
+            float gt_w = target_num > 0 ? gt_boxes[0][2]-gt_boxes[0][0] : 0;
+            float gt_h = target_num > 0 ? gt_boxes[0][3]-gt_boxes[0][1] : 0;
+            print(MES::_inf, "[TAA-CRIT] targets={} num_pos={}/{} tss={:.4f} gt0=({:.1f},{:.1f},{:.1f}x{:.1f})",
+                   target_num, num_pos, total_anchors, target_scores_sum,
+                   gt_cx, gt_cy, gt_w, gt_h);
+        }
 
         // 关键诊断：确认正样本权重和box计算状态
         if (debug::show_all_debug() && num_pos > 0) {

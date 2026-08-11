@@ -297,8 +297,8 @@ int main(int argc, char** argv) {
     print(MES::_inf, "================================================");
 
     // 开启诊断输出（[VAL-DIAG]、[DIAG-*] 等）
-    //AI::network::compatible::yolov8::yolov8_network::set_show_all_debug(true);
-    AI::network::compatible::yolov8::yolov8_network::set_show_all_debug(false);
+    AI::network::compatible::yolov8::yolov8_network::set_show_all_debug(true);
+    //AI::network::compatible::yolov8::yolov8_network::set_show_all_debug(false);
     // 运行所有测试
     return debug::test::run_all_tests(config);
 }
