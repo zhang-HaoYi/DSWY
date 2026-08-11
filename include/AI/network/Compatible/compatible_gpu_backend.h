@@ -11,6 +11,7 @@
 #pragma once
 
 #include "../gpu/gpu_backend.h"
+#include "../gpu/gpu_backward_dispatcher.h"
 #include "gpu/compatible_shaders.h"
 #include "gpu_dispatch.h"
 #include "../../../message/print.hpp"
@@ -29,9 +30,10 @@ namespace compatible {
 
 // 使用gpu命名空间中的类型
 using ::AI::network::gpu::gpu_backend_type;
-using ::AI::network::gpu::gpu_backend;
-using ::AI::network::gpu::gpu_buffer;
+using ::AI::network::gpu::gpu_device_manager;
+using ::AI::network::gpu::gpu_tensor;
 using ::AI::network::gpu::gpu_compute_manager;
+using ::AI::network::gpu::gpu_backward_dispatcher;
 
 // GPU后端类型转字符串
 inline std::string gpu_backend_type_to_string(gpu_backend_type type) {
@@ -115,6 +117,13 @@ public:
             } else {
                 print(MES::_inf, "<Compatible_GPU> GPU dispatcher初始化成功");
             }
+            
+            // 初始化backward dispatcher
+            if (m_backward_dispatcher.initialize(m_gpu_backend)) {
+                print(MES::_inf, "<Compatible_GPU> backward GPU加速已启用");
+            } else {
+                print(MES::_war, "<Compatible_GPU> backward GPU加速初始化失败，使用CPU回退");
+            }
         }
 
         m_initialized = true;
@@ -155,11 +164,11 @@ public:
     
     // ========== 缓冲区管理 ==========
     
-    gpu_buffer create_buffer(size_t element_count) {
+    gpu_tensor create_buffer(size_t element_count) {
         // 尝试从池中获取
         auto it = m_buffer_pool.find(element_count);
         if (it != m_buffer_pool.end() && !it->second.empty()) {
-            gpu_buffer buf = std::move(it->second.back());
+            gpu_tensor buf = std::move(it->second.back());
             it->second.pop_back();
             return buf;
         }
@@ -168,18 +177,18 @@ public:
         return m_gpu_backend.create_buffer(element_count);
     }
     
-    void return_buffer(gpu_buffer&& buf) {
+    void return_buffer(gpu_tensor&& buf) {
         if (m_buffer_pool.size() < m_config.max_buffer_pool_size) {
             m_buffer_pool[buf.element_count].push_back(std::move(buf));
         }
     }
     
-    result<void> upload(gpu_buffer& buf) {
+    result<void> upload(gpu_tensor& buf) {
         std::lock_guard<std::recursive_mutex> lock(mtx_);
         return m_gpu_backend.upload_to_gpu(buf);
     }
 
-    result<void> download(gpu_buffer& buf) {
+    result<void> download(gpu_tensor& buf) {
         std::lock_guard<std::recursive_mutex> lock(mtx_);
         return m_gpu_backend.download_from_gpu(buf);
     }
@@ -512,31 +521,38 @@ public:
 
         auto start = std::chrono::high_resolution_clock::now();
 
-        bool use_gpu = m_gpu_available && m_dispatcher && m_dispatcher->is_ready();
+        bool use_gpu = m_gpu_available && m_backward_dispatcher.is_ready();
         bool success = false;
 
         if (use_gpu) {
-            auto r = m_dispatcher->dispatch_conv2d_backward(
+            auto r = m_backward_dispatcher.dispatch_conv2d_backward(
                 input, weights, grad_output,
                 grad_input, grad_weights, grad_bias,
                 batch, in_channels, out_channels, height, width,
                 kernel_size, stride, padding, out_height, out_width);
             success = r.ok();
             if (!success) {
-                print(MES::_war, "<Compatible_GPU> Conv2d backward GPU dispatch失败: " + r.error_string());
+                print(MES::_war, "<Compatible_GPU> Conv2d backward GPU失败: {}", r.error_string());
             }
         }
 
         if (!success) {
-            // GPU失败，回退到CPU（仅计算grad_input）
+            // GPU失败，回退到CPU
             m_stats.cpu_fallbacks++;
             grad_input.assign(input.size(), 0.0f);
+            grad_weights.assign(weights.size(), 0.0f);
+            grad_bias.assign(out_channels, 0.0f);
+            
             for (int b = 0; b < batch; b++) {
                 for (int oc = 0; oc < out_channels; oc++) {
                     for (int oy = 0; oy < out_height; oy++) {
                         for (int ox = 0; ox < out_width; ox++) {
                             int go_idx = ((b * out_channels + oc) * out_height + oy) * out_width + ox;
                             float g = grad_output[go_idx];
+                            
+                            // grad_bias
+                            grad_bias[oc] += g;
+                            
                             for (int ic = 0; ic < in_channels; ic++) {
                                 for (int ky = 0; ky < kernel_size; ky++) {
                                     for (int kx = 0; kx < kernel_size; kx++) {
@@ -546,6 +562,7 @@ public:
                                             int in_idx = ((b * in_channels + ic) * height + in_y) * width + in_x;
                                             int w_idx = ((oc * in_channels + ic) * kernel_size + ky) * kernel_size + kx;
                                             grad_input[in_idx] += g * weights[w_idx];
+                                            grad_weights[w_idx] += input[in_idx] * g;
                                         }
                                     }
                                 }
@@ -584,16 +601,16 @@ public:
 
         auto start = std::chrono::high_resolution_clock::now();
 
-        bool use_gpu = m_gpu_available && m_dispatcher && m_dispatcher->is_ready();
+        bool use_gpu = m_gpu_available && m_backward_dispatcher.is_ready();
         bool success = false;
 
         if (use_gpu) {
-            auto r = m_dispatcher->dispatch_maxpool_backward(
+            auto r = m_backward_dispatcher.dispatch_maxpool_backward(
                 input, grad_output, grad_input,
                 channels, height, width, pool_size, stride, out_height, out_width);
             success = r.ok();
             if (!success) {
-                print(MES::_war, "<Compatible_GPU> MaxPool backward GPU dispatch失败: " + r.error_string());
+                print(MES::_war, "<Compatible_GPU> MaxPool backward GPU失败: {}", r.error_string());
             }
         }
 
@@ -654,15 +671,15 @@ public:
 
         auto start = std::chrono::high_resolution_clock::now();
 
-        bool use_gpu = m_gpu_available && m_dispatcher && m_dispatcher->is_ready();
+        bool use_gpu = m_gpu_available && m_backward_dispatcher.is_ready();
         bool success = false;
 
         if (use_gpu) {
-            auto r = m_dispatcher->dispatch_activation_backward(
+            auto r = m_backward_dispatcher.dispatch_activation_backward(
                 input, grad_output, grad_input, element_count, act_type, alpha);
             success = r.ok();
             if (!success) {
-                print(MES::_war, "<Compatible_GPU> Activation backward GPU dispatch失败: " + r.error_string());
+                print(MES::_war, "<Compatible_GPU> Activation backward GPU失败: {}", r.error_string());
             }
         }
 
@@ -858,12 +875,13 @@ private:
     bool m_initialized = false;
     bool m_gpu_available = false;
     compatible_gpu_config m_config;
-    gpu_backend m_gpu_backend;
+    gpu_device_manager m_gpu_backend;
     gpu_op_stats m_stats;
     std::unique_ptr<gpu_dispatcher> m_dispatcher;  // GPU dispatcher辅助类
+    gpu_backward_dispatcher m_backward_dispatcher;  // backward分块调度器
 
     // 缓冲区池
-    std::map<size_t, std::vector<gpu_buffer>> m_buffer_pool;
+    std::map<size_t, std::vector<gpu_tensor>> m_buffer_pool;
 
     mutable std::recursive_mutex mtx_;
 };

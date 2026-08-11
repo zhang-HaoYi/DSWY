@@ -70,7 +70,7 @@ protected:
         cfg.warmup_epochs = 0;         // warmup
         cfg.grad_clip_norm = 7000.0f;    // 梯度裁剪阈值
         cfg.validation_freq = 1;
-        cfg.val_images = 0;
+        cfg.val_images = 4;
         cfg.download_images = true;
         //cfg.cosine_annealing=true; // 余弦退火
         cfg.cosine_annealing=false;
