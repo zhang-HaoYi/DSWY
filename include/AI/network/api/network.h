@@ -984,11 +984,11 @@ inline api::training_history api::full_trainer::train_loop(
                         );
                     }
                 }
-                // 画标注框（target: cls, cx, cy, w, h 像素坐标）
+                // 画标注框（target: cls, cx, cy, w, h 归一化 [0,1]）
                 if (!sample.target.empty()) {
                     int cls_id = static_cast<int>(sample.target[0]);
-                    float cx = sample.target[1], cy = sample.target[2];
-                    float bw = sample.target[3], bh = sample.target[4];
+                    float cx = sample.target[1] * W, cy = sample.target[2] * H;
+                    float bw = sample.target[3] * W, bh = sample.target[4] * H;
                     int x1 = std::max(0, static_cast<int>(cx - bw / 2));
                     int y1 = std::max(0, static_cast<int>(cy - bh / 2));
                     int x2 = std::min(W - 1, static_cast<int>(cx + bw / 2));
@@ -1245,7 +1245,7 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
             // 从 yolov8_network 获取检测头配置
             auto* yolo_net = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>();
             if (yolo_net) {
-                // 构建 targets：[class_id, cx, cy, w, h] 归一化到 640x640
+                // 构建 targets：[class_id, cx, cy, w, h] 归一化到 [0,1]
                 std::vector<float> targets;
                 for (const auto& bx : ii.boxes) {
                     if (bx.size() < 5) continue;
@@ -1255,11 +1255,11 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
                     float orig_cy = bx[2] + bx[4] / 2.0f;
                     float bbox_w = bx[3];
                     float bbox_h = bx[4];
-                    // letterbox 变换（像素空间，与 pred_boxes 坐标空间一致）
-                    float new_cx = orig_cx * lb_scale + pad_x;
-                    float new_cy = orig_cy * lb_scale + pad_y;
-                    float new_bw = bbox_w * lb_scale;
-                    float new_bh = bbox_h * lb_scale;
+                    // letterbox 变换后归一化到 [0,1]
+                    float new_cx = (orig_cx * lb_scale + pad_x) / target_w;
+                    float new_cy = (orig_cy * lb_scale + pad_y) / target_h;
+                    float new_bw = (bbox_w * lb_scale) / target_w;
+                    float new_bh = (bbox_h * lb_scale) / target_h;
                     targets.push_back(cls_id);
                     targets.push_back(new_cx); targets.push_back(new_cy);
                     targets.push_back(new_bw); targets.push_back(new_bh);

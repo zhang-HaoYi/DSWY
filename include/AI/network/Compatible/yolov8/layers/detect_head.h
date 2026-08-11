@@ -988,6 +988,23 @@ public:
                 const float* in_b = fm.data() + b * c * spatial;
                 float* dst = grad_inputs[si].data() + b * input_scale_sizes[si];
 
+                // 诊断：g_reg 是否包含 DFL 梯度
+                if (debug::show_all_debug()) {
+                    static int greg_diag = 0;
+                    if (greg_diag < 3) {
+                        size_t greg_nz = 0; float greg_max = 0;
+                        for (int j = 0; j < reg_ch * spatial; ++j) {
+                            float a = std::abs(g_reg[j]);
+                            if (a > 0) greg_nz++;
+                            if (a > greg_max) greg_max = a;
+                        }
+                        print(MES::_inf, "[BWD-GREG] scale{} b{}: g_reg_nz={}/{} g_reg_max={:.6f} in_nz={}/{}",
+                              si, b, greg_nz, reg_ch * spatial, greg_max,
+                              [&]{ size_t n=0; for(int j=0;j<c*spatial;++j) if(in_b[j]!=0) n++; return n; }(), c*spatial);
+                        greg_diag++;
+                    }
+                }
+
                 // cv2 dw/db（使用该 scale 独立的梯度数组）
                 for (int oc = 0; oc < reg_ch; ++oc) {
                     float db_sum = 0.0f;
@@ -2183,6 +2200,14 @@ public:
                     }
 
                     float dgs = dfl_weight * wf * taa_w * inv_tss;
+                    if (debug::show_all_debug()) {
+                        static int dfl_dgs_diag = 0;
+                        if (dfl_dgs_diag < 3) {
+                            print(MES::_inf, "[DFL-DGS] anchor={} reg_idx={} dfl_weight={:.4f} wf={:.4f} taa_w={:.8f} inv_tss={:.6f} dgs={:.10f} dfl_val={:.6f}",
+                                  i, reg_idx, dfl_weight, wf, taa_w, inv_tss, dgs, dfl_val);
+                            dfl_dgs_diag++;
+                        }
+                    }
                     for (int k = 0; k < reg_max && k < 16; ++k) {
                         int idx = (reg_idx * reg_max + k) * H * W + ap.h * W + ap.w;
                         grad[ap.dfl_base_offset + idx] += dfl_grad[k] * dgs;
