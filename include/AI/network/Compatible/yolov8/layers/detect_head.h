@@ -2077,9 +2077,9 @@ public:
         float inv_tss = 1.0f / std::max(target_scores_sum, 1.0f);
         float inv_anchors = 1.0f / std::max(static_cast<float>(total_anchors), 1.0f);
         // 负样本梯度归一化：对齐官方 YOLOv8 BCE
-        // 官方: bce_loss.sum() / target_scores_sum → 每个负anchor梯度 = σ * cls_weight / target_scores_sum
-        // 无 num_pos 因子，无 batch_size 因子
-        float inv_neg = inv_tss;
+        // 官方: bce_loss.sum() / target_scores_sum（正样本） + bce_loss.sum() / total_anchors（负样本）
+        // 负样本用 inv_anchors 防止 target_scores_sum 过小时梯度爆炸
+        float inv_neg = inv_anchors;
 
         float total_box_loss = 0.0f;
         float total_box_x_loss = 0.0f;  // x方向 CIoU 贡献（|grad_cx| 归一化）
