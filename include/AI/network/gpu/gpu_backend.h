@@ -39,7 +39,7 @@ enum class compute_backend {
 
 // GPU 设备信息
 struct gpu_device_info {
-    gpu_device_manager_type backend = gpu_device_manager_type::none;
+    gpu_backend_type backend = gpu_backend_type::none;
     std::string device_name;
     size_t vram_mb = 0;
     uint32_t compute_units = 0;
@@ -50,43 +50,43 @@ struct gpu_device_info {
 // ========== P1 扩展：后端选择工具函数 ==========
 
 // 获取当前平台的后端优先级列表
-inline std::vector<gpu_device_manager_type> get_platform_priority() {
+inline std::vector<gpu_backend_type> get_platform_priority() {
 #if defined(_WIN32) || defined(_WIN64)
-    return {gpu_device_manager_type::directx12, gpu_device_manager_type::opengl};
+    return {gpu_backend_type::directx12, gpu_backend_type::opengl};
 #elif defined(__APPLE__)
-    return {gpu_device_manager_type::metal, gpu_device_manager_type::opengl};
+    return {gpu_backend_type::metal, gpu_backend_type::opengl};
 #else
-    return {gpu_device_manager_type::vulkan, gpu_device_manager_type::opengl};
+    return {gpu_backend_type::vulkan, gpu_backend_type::opengl};
 #endif
 }
 
 // 检查指定后端类型是否可用
-inline bool is_backend_available(gpu_device_manager_type type) {
+inline bool is_backend_available(gpu_backend_type type) {
     switch (type) {
-        case gpu_device_manager_type::directx12:
+        case gpu_backend_type::directx12:
 #if defined(_WIN32) || defined(_WIN64)
             return true;  // Windows 始终可用
 #else
             return false;
 #endif
-        case gpu_device_manager_type::opengl:
+        case gpu_backend_type::opengl:
             return true;  // 兼容性最广，始终可用
-        case gpu_device_manager_type::vulkan:
-        case gpu_device_manager_type::metal:
+        case gpu_backend_type::vulkan:
+        case gpu_backend_type::metal:
         default:
             return false;  // 需要额外运行时检测
     }
 }
 
 // 选择当前平台最佳的可用后端
-inline gpu_device_manager_type select_best_backend() {
+inline gpu_backend_type select_best_backend() {
     auto priority = get_platform_priority();
     for (auto backend : priority) {
         if (is_backend_available(backend)) {
             return backend;
         }
     }
-    return gpu_device_manager_type::none;
+    return gpu_backend_type::none;
 }
 
 // GPU 缓冲区
@@ -142,14 +142,14 @@ public:
     gpu_device_manager& operator=(const gpu_device_manager&) = delete;
 
     // 初始化 GPU 后端
-    result<void> initialize(gpu_device_manager_type preferred = gpu_device_manager_type::none);
+    result<void> initialize(gpu_backend_type preferred = gpu_backend_type::none);
 
     // 关闭 GPU 后端
     void shutdown();
 
     // 状态查询（保持不变）
     bool is_initialized() const { return m_initialized; }
-    gpu_device_manager_type get_backend_type() const { return m_backend_type; }
+    gpu_backend_type get_backend_type() const { return m_backend_type; }
     // 获取设备指针
     rhi::device* get_device() const { return m_device.get(); }
     // 获取设备共享指针（供compute_shader_dispatcher使用）
@@ -198,15 +198,15 @@ private:
                                         const std::vector<rhi::descriptor_binding>& bindings);
     result<void> ensure_shader_pipeline_ready(const std::string& cache_key);
 
-    gpu_device_manager_type select_backend(gpu_device_manager_type preferred);
+    gpu_backend_type select_backend(gpu_backend_type preferred);
     bool is_dx12_available();
     bool is_opengl_available();
-    std::unique_ptr<rhi::context> create_context(gpu_device_manager_type type);
+    std::unique_ptr<rhi::context> create_context(gpu_backend_type type);
     void update_device_info();
-    static std::string backend_type_to_string(gpu_device_manager_type type);
+    static std::string backend_type_to_string(gpu_backend_type type);
 
     bool m_initialized = false;
-    gpu_device_manager_type m_backend_type = gpu_device_manager_type::none;
+    gpu_backend_type m_backend_type = gpu_backend_type::none;
     std::unique_ptr<rhi::context> m_context;
     std::shared_ptr<rhi::device> m_device;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_dispatcher;
@@ -259,7 +259,7 @@ public:
         return mgr;
     }
 
-    result<void> initialize(gpu_device_manager_type preferred = gpu_device_manager_type::none);
+    result<void> initialize(gpu_backend_type preferred = gpu_backend_type::none);
     void shutdown();
 
     gpu_device_manager& get_backend() { return m_backend; }
