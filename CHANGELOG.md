@@ -2,8 +2,27 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.6
+**最新版本**: 1.13.7
 **更新日期**: 2026-08-11
+
+---
+
+## [2026-08-11] - **RHI-GL AI网络Backward GPU加速重构**
+
+### 🚀 新功能
+- **gpu_backward_dispatcher**：新建backward分块调度器，支持所有backward操作GPU加速
+- **TDR防护**：通用元素数阈值分块策略（16M元素/块），防止大图计算超时触发Windows TDR
+- **着色器文件夹重构**：`include/AI/network/gpu/shaders/` 独立文件管理，每个着色器独立头文件
+- **shader_registry**：统一着色器获取接口，简化调用
+
+### 🔧 代码改进
+- **gpu_backend重命名**：`gpu_backend` → `gpu_device_manager`，`gpu_buffer` → `gpu_tensor`，保留deprecated别名
+- **RHI直连路径**：backward dispatcher直接使用RHI设备和compute_shader_dispatcher
+- **CPU自动回退**：GPU失败时自动回退CPU并打印`<GPU_Backward_Dispatcher>` MES::_war级日志
+- **统一分块策略**：conv/pool/activation/norm/elementwise均使用相同tiling框架
+
+### 📝 测试
+- **test_gpu_backward_tiling**：5项测试覆盖conv2d/pool/activation/elementwise backward + 大图像TDR防护
 
 ---
 

@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.13.6 (2026-08-11) |
-| 活跃开发 | **YOLOv8 内存优化 + backward 安全回退**：conv_layer backward 缓冲区成员变量→局部变量（消除 ~2GB 常驻内存）、grad_buffers_/last_batch_output_/saved_layer_outputs_ 跨 Epoch 内存累积修复、backward_sequential 安全回退、forward_token_ 精确预算计算 |
+| 最新版本 | 1.13.7 (2026-08-11) |
+| 活跃开发 | **RHI-GL AI网络Backward GPU加速重构**：gpu_backward_dispatcher分块调度器、着色器文件夹重构、TDR防护（16M元素/块）、gpu_backend重命名为gpu_device_manager |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | **SPPF backward 重跑 forward_cpu**：每次 backward 完整重算 cv1+pool+cv2，性能黑洞待优化；部分深层 C2F 分支仍存在零梯度，需进一步排查激活与权重初始化 |
 
@@ -15,6 +15,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **RHI-GL AI网络Backward GPU加速** | ✅ | **gpu_backward_dispatcher**：新建backward分块调度器，支持所有backward操作GPU加速；**TDR防护**：通用元素数阈值分块策略（16M元素/块）；**着色器文件夹重构**：`include/AI/network/gpu/shaders/`独立文件管理；**gpu_backend重命名**：`gpu_backend`→`gpu_device_manager`，保留deprecated别名；**RHI直连路径**：backward dispatcher直接使用RHI设备 |
 | **Runtime 模块：内存池 + 线程池统一架构** | ✅ | **三层内存分配器**：MemoryToken（预算控制）→ MemoryAllocator（全局池）→ BufferPool / Arena / TypedPool；**Runtime 统一入口**：协调线程池和内存池；**向后兼容**：thread::thread_pool 接口保持不变；20+ 测试用例；**MemoryToken 扩容+归还**：expand_budget() 级联扩容、子令牌析构强制释放+归还 budget_、live_allocs_ 跟踪、多级嵌套支持 |
 | **YOLOv8 线程架构重构** | ✅ | **单调度器 + 算子内并行**：废除"一个样本一个线程"外层分发；新增 `forward_batch()` 单调度器入口；Batch 降维（N 个 [C,H,W] 拼接为 [N,C,H,W]）；Mini-batch SGD；算子内 fork-join 通道切片 GEMM；`predict_batch()` 一次处理整个 batch；接口签名完全不变；**backward_dag() 三阶段全 DAG 并行**（forward/backward/weight_update） |
 | **Thread 线程池优化** | ✅ | **核心线程状态位图**（`core_thread_busy_` + `idle_core_count_`）；**智能临时线程调度**（仅核心线程满载时创建）；**内存安全修复**（析构顺序问题 + 线程退出同步）；AddressSanitizer验证通过 |
