@@ -1,7 +1,7 @@
 # AI/network 模块开发手册
 
-**版本**: 1.7.0  
-**最后更新**: 2026-07-30  
+**版本**: 1.8.0  
+**最后更新**: 2026-08-11  
 **对应代码**: `include/AI/network/` + `src/AI/`
 
 ---
@@ -36,7 +36,8 @@ include/AI/network/           # 公有头文件（~68 个）
 │   ├── quantization.h        # 量化工具
 │   ├── error.h               # 错误处理
 │   ├── binary_parser.h       # 二进制解析器
-│   └── model_metadata.h      # 模型元数据
+│   ├── model_metadata.h      # 模型元数据
+│   └── image_save_router.h  # 图像保存路由架构（OpenCV驱动）
 ├── layers/                   # 网络层实现
 │   ├── dense_layer.h         # 全连接层（CPU/GPU 统一）
 │   ├── conv_layer.h          # 卷积/池化/展平层
@@ -159,6 +160,7 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.8.0 | 2026-08-11 | 图像保存路由架构（`image_save_router`）：OpenCV 全面替代 stb_image；CSV 数据流记录；路由分配机制（YOLOv8兼容层/OpenCV直接） |
 | 1.7.0 | 2026-07-30 | 推理后处理配置化（`conf_threshold`/`iou_threshold`/`max_detections`）；训练 Loss 三分类拆分（Box/Cls/Dfl）；CSV 和日志输出分量 loss |
 | 1.6.0 | 2026-07-30 | 梯度裁剪配置化（`full_training_config.grad_clip_norm`）；DFL 梯度诊断修复；Warmup+余弦退火分母修复；训练参数对齐官方 YOLOv8 |
 | 1.5.0 | 2026-07-22 | YOLOv8 损失函数修复：DFL 真实分布训练 + TaskAlignedAssigner + 完整 CIoU 梯度 + 验证 Loss 对齐；梯度归一化修复 |

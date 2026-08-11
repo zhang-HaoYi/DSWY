@@ -49,13 +49,8 @@ public:
     std::vector<float> dw;
     std::vector<float> db;
 
-    // backward 预分配缓冲区（避免每 batch 反复 new/delete）
-    std::vector<float> bw_dout_activated_;  // [out_channels * output_h * output_w]
-    std::vector<float> bw_dout_pre_bn_;     // BN backward 输出（pre-activation 梯度）
-    std::vector<float> bw_dout_t_;          // [col_cols * out_channels]
-    std::vector<float> bw_wt_;              // [col_rows * out_channels]
-    std::vector<float> bw_grad_col_;        // [col_rows * col_cols]
-    size_t bw_buf_size_;                    // 已分配的尺寸（元素数）
+    // backward 缓冲区已移至 backward() 局部变量（避免所有层同时常驻 ~2GB 内存）
+    // col_buffer 仍为成员变量（forward 和 backward 共享复用）
 
     core::activate_type act_type;
 

@@ -305,3 +305,178 @@ mylib_AI
 ```
 
 注意：`mylib_AI` 不依赖 `mylib_thread` 直接（但内部 `parallel.h` 使用 `std::thread` 实现的线程池）。`mylib_cv_frame` 的 `image_hash` 子模块依赖 `mylib_AI` 中的线程池，但反过来不成立。
+
+---
+
+## 1.8 图像保存与路由机制（Image Save Router）
+
+### 1.8.1 概述
+
+`image_save_router`（`include/AI/network/core/image_save_router.h`）是 AI 网络模块的图像保存路由架构，负责统一管理所有 BMP 图像生成与保存操作。该模块采用**基于路由分配的图像处理架构**，根据系统配置自动选择图像生成后端，彻底替代了原有的 stb_image 库方案。
+
+### 1.8.2 路由规则
+
+```cpp
+// 图像保存路由选择
+enum class image_save_route {
+    YOLOV8_COMPATIBLE,  // 路由至YOLOv8兼容层
+    OPENCV_DIRECT       // 直接使用OpenCV
+};
+```
+
+路由选择逻辑：
+1. **YOLOv8兼容层启用** → 自动将 BMP 图像生成任务路由至 YOLOv8 兼容层自带的图像生成模块
+2. **YOLOv8兼容层禁用** → 直接使用 OpenCV 进行图像生成与处理
+3. **OpenCV 不可用** → 降级为简易 BMP 写入（无 OpenCV 环境）
+
+### 1.8.3 核心接口
+
+#### 统一 BMP 保存入口
+
+```cpp
+// 保存BGR图像为BMP文件（统一路由入口）
+static bool save_bmp(
+    const std::filesystem::path& path,
+    const unsigned char* bgr_data,
+    int width, int height,
+    data_flow_record* record = nullptr
+);
+```
+
+#### 图像加载
+
+```cpp
+// 从文件加载图像到BGR缓冲区（OpenCV驱动）
+static bool load_image_bgr(
+    const std::filesystem::path& path,
+    int& width, int& height,
+    std::vector<unsigned char>& bgr_out
+);
+```
+
+#### 绘制工具
+
+```cpp
+// 绘制矩形框（OpenCV优先）
+static void draw_rect(unsigned char* bgr, int img_w, int img_h,
+                      int x1, int y1, int x2, int y2,
+                      std::array<unsigned char, 3> color, int thickness = 2);
+
+// 绘制文本（OpenCV的cv::putText优先）
+static void draw_text(unsigned char* bgr, int img_w, int img_h,
+                      int x, int y, const std::string& text,
+                      std::array<unsigned char, 3> color, int scale = 1);
+```
+
+#### 损失曲线绘制
+
+```cpp
+// 绘制损失曲线BMP（OpenCV专业版，带CSV数据流记录）
+static void draw_loss_curve(
+    const training_history& history,
+    const std::string& output_path,
+    const std::string& csv_path = "",
+    const std::string& model_name = ""
+);
+```
+
+### 1.8.4 数据流记录规范
+
+以 CSV 文件作为数据记录的权威来源，精确记录图像数据的完整走向路径。
+
+#### 数据流结构
+
+```cpp
+// 数据流路径记录
+struct data_flow_record {
+    std::string source_path;          // 源图像路径
+    std::string output_path;          // 输出图像路径
+    std::string csv_path;             // CSV记录文件路径
+    std::string backend_used;         // 使用的后端名称
+    int image_width = 0;              // 图像宽度
+    int image_height = 0;             // 图像高度
+    int num_detections = 0;           // 检测目标数量
+    std::map<int, std::string> labels;  // 标签映射
+    float processing_time_ms = 0.0f;  // 处理耗时
+};
+```
+
+#### CSV 文件格式
+
+```csv
+# 图像数据流记录 - AI网络模块
+# 创建时间: ...
+# 模型名称: ...
+# 路由后端: ...
+# 列说明:
+#   timestamp: 记录时间戳
+#   model_name: 模型名称
+#   source_path: 源图像路径（图像来源）
+#   output_path: 输出图像路径（保存位置）
+#   backend_used: 使用的图像生成后端
+#   width,height: 图像尺寸（像素）
+#   num_detections: 检测目标数量
+#   labels: 标签映射（class_id:name）
+#   processing_time_ms: 处理耗时（毫秒）
+timestamp,model_name,source_path,output_path,backend_used,width,height,num_detections,labels,processing_time_ms
+```
+
+#### CSV 记录接口
+
+```cpp
+// 创建数据流CSV文件头
+static bool create_dataflow_csv(
+    const std::filesystem::path& csv_path,
+    const std::string& model_name = ""
+);
+
+// 追加数据流记录到CSV文件
+static void append_csv_record(
+    const std::string& csv_path,
+    const data_flow_record& record,
+    const std::string& model_name = ""
+);
+```
+
+### 1.8.5 技术栈变更
+
+| 项目 | 原方案 | 新方案 |
+|------|--------|--------|
+| 图像加载 | stb_image（`stbi_load`/`stbi_image_free`） | OpenCV（`cv::imread`） |
+| BMP 保存 | 自定义 BMP 文件头写入 | OpenCV（`cv::imwrite`） |
+| 矩形绘制 | 逐像素循环 | OpenCV（`cv::rectangle`） |
+| 文本绘制 | 5x7 位图字体 | OpenCV（`cv::putText`，抗锯齿） |
+| 损失曲线 | 简易 BMP 像素操作 | OpenCV 图表引擎（坐标轴/网格/图例） |
+| 数据记录 | 无 | CSV 数据流文件 |
+
+### 1.8.6 调用链路
+
+```
+full_trainer::train_from_config()
+  └─ train_loop()
+       ├─ 训练日志 CSV（每轮记录 loss/accuracy）
+       └─ draw_loss_curve()
+            ├─ image_save_router::draw_loss_curve()
+            │    ├─ draw_loss_curve_opencv()  [OpenCV 路径]
+            │    └─ draw_loss_curve_fallback() [降级路径]
+            └─ append_csv_record() → *_dataflow.csv
+
+full_trainer::run_validation()
+  └─ create_dataflow_csv() → validation/epoch_N/dataflow.csv
+  └─ 对每张验证图像：
+       ├─ image_save_router::load_image_bgr() [OpenCV 加载]
+       ├─ draw_rect() / draw_text() [OpenCV 绘制]
+       ├─ image_save_router::save_bmp() [OpenCV 保存]
+       └─ append_csv_record() → CSV 记录
+
+streaming_dataset::load_and_letterbox()
+  └─ image_save_router::load_image_bgr() [OpenCV 加载]
+```
+
+### 1.8.7 错误处理
+
+- 所有图像操作均返回 `bool` 或直接输出错误日志（与 OpenCV 风格一致）
+- 图像加载失败时记录错误日志并返回 `false`
+- 保存失败时（如路径不可写）记录错误日志
+- 降级模式（无 OpenCV）下仍提供基本功能
+- CSV 文件创建/写入失败时记录错误日志但不中断主流程

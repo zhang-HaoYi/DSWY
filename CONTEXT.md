@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.13.5 (2026-07-31) |
-| 活跃开发 | **DAG workspace 重构 + backward 全链路修复**：prepare_fn 状态从层对象分离到 workspace、DETECT backward 调用 detect->backward() 计算正确输入梯度、feature maps 重建、workspace 生命周期管理 |
+| 最新版本 | 1.13.6 (2026-08-11) |
+| 活跃开发 | **YOLOv8 内存优化 + backward 安全回退**：conv_layer backward 缓冲区成员变量→局部变量（消除 ~2GB 常驻内存）、grad_buffers_/last_batch_output_/saved_layer_outputs_ 跨 Epoch 内存累积修复、backward_sequential 安全回退、forward_token_ 精确预算计算 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | **SPPF backward 重跑 forward_cpu**：每次 backward 完整重算 cv1+pool+cv2，性能黑洞待优化；部分深层 C2F 分支仍存在零梯度，需进一步排查激活与权重初始化 |
 

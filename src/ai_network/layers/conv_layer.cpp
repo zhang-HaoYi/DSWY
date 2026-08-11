@@ -30,7 +30,7 @@ conv2d_layer::conv2d_layer(int in_ch, int out_ch, int ksize, int strd, int pad,
                            core::activate_type act)
     : in_channels(in_ch), out_channels(out_ch), kernel_size(ksize),
       stride(strd), padding(pad), input_height(0), input_width(0),
-      output_height(0), output_width(0), max_col_size_(0), bw_buf_size_(0),
+      output_height(0), output_width(0), max_col_size_(0),
       act_type(act), backend(gpu::compute_backend::CPU) {
 
     weights.resize(out_channels * in_channels * kernel_size * kernel_size, 0.0f);
@@ -57,20 +57,7 @@ void conv2d_layer::set_input_shape(int height, int width) {
         max_col_size_ = required;
         col_buffer.resize(max_col_size_);
     }
-
-    // 预分配 backward 缓冲区
-    int col_rows = in_channels * kernel_size * kernel_size;
-    int col_cols = output_height * output_width;
-    size_t bw_required = static_cast<size_t>(col_cols) * out_channels  // dout_activated, dout_t
-                       + static_cast<size_t>(col_rows) * out_channels  // wt
-                       + static_cast<size_t>(col_rows) * col_cols;     // grad_col
-    if (bw_required > bw_buf_size_) {
-        bw_buf_size_ = bw_required;
-        bw_dout_activated_.resize(static_cast<size_t>(col_cols) * out_channels);
-        bw_dout_t_.resize(static_cast<size_t>(col_cols) * out_channels);
-        bw_wt_.resize(static_cast<size_t>(col_rows) * out_channels);
-        bw_grad_col_.resize(static_cast<size_t>(col_rows) * col_cols);
-    }
+    // backward 缓冲区（bw_dout_t/bw_wt/bw_grad_col）已移至 backward() 局部变量
 }
 
 void conv2d_layer::im2col(const float* input_ptr, int col_height, int col_width) {
@@ -688,6 +675,12 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
     int output_size_per_batch = out_channels * col_cols;
     int total_output_size = batch_size * output_size_per_batch;
 
+    // backward 局部缓冲区（每层 backward 完成后自动释放，避免所有层同时常驻 ~2GB）
+    std::vector<float> bw_dout_t(static_cast<size_t>(col_cols) * out_channels);
+    std::vector<float> bw_wt(static_cast<size_t>(col_rows) * out_channels);
+    std::vector<float> bw_grad_col(static_cast<size_t>(col_rows) * col_cols);
+    std::vector<float> bw_dout_pre_bn;  // BN backward 仅在 use_bn 时使用
+
     // 1. 计算整个 batch 的激活梯度
     std::vector<float> d_act(total_output_size);
     for (int i = 0; i < total_output_size; ++i) {
@@ -697,9 +690,9 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
     // 1.5 BN backward：对整个 batch 统一处理（需要 batch 统计量）
     const float* grad_base = d_act.data();
     if (use_bn && bn) {
-        bw_dout_pre_bn_.resize(total_output_size);
-        bn->backward(d_act, &bw_dout_pre_bn_, batch_size);
-        grad_base = bw_dout_pre_bn_.data();
+        bw_dout_pre_bn.resize(total_output_size);
+        bn->backward(d_act, &bw_dout_pre_bn, batch_size);
+        grad_base = bw_dout_pre_bn.data();
     }
 
     for (int b = 0; b < batch_size; ++b) {
@@ -742,55 +735,55 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
         int max_bw_threads = static_cast<int>(std::thread::hardware_concurrency() / 2);
         int bw_threads = (out_channels >= num_threads * 4) ? std::min(num_threads, max_bw_threads) : 1;
 
-        assert(bw_dout_t_.size() >= static_cast<size_t>(col_cols) * out_channels &&
-               "conv backward: bw_dout_t_ 太小");
-        assert(bw_wt_.size() >= static_cast<size_t>(col_rows) * out_channels &&
-               "conv backward: bw_wt_ 太小");
+        assert(bw_dout_t.size() >= static_cast<size_t>(col_cols) * out_channels &&
+               "conv backward: bw_dout_t 太小");
+        assert(bw_wt.size() >= static_cast<size_t>(col_rows) * out_channels &&
+               "conv backward: bw_wt 太小");
         if (bw_threads <= 1) {
             // ===== 串行路径 =====
             // 4. 权重梯度: dw += grad × col_buffer^T
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int s = 0; s < col_cols; ++s) {
-                    bw_dout_t_[s * out_channels + oc] = grad_ptr[oc * col_cols + s];
+                    bw_dout_t[s * out_channels + oc] = grad_ptr[oc * col_cols + s];
                 }
             }
-            std::fill(bw_wt_.begin(), bw_wt_.end(), 0.0f);
+            std::fill(bw_wt.begin(), bw_wt.end(), 0.0f);
             core::gemm(col_rows, out_channels, col_cols,
                        col_buffer.data(), col_cols,
-                       bw_dout_t_.data(), out_channels,
-                       bw_wt_.data(), out_channels,
+                       bw_dout_t.data(), out_channels,
+                       bw_wt.data(), out_channels,
                        1.0f, 0.0f, "反向传播");
             // === DIAG: GEMM 后 wt 值 ===
             if (out_channels == 64 && in_channels == 3) {
                 float wt_max = 0;
-                for (size_t i = 0; i < bw_wt_.size(); ++i) if (std::abs(bw_wt_[i]) > wt_max) wt_max = std::abs(bw_wt_[i]);
+                for (size_t i = 0; i < bw_wt.size(); ++i) if (std::abs(bw_wt[i]) > wt_max) wt_max = std::abs(bw_wt[i]);
                 if (AI::network::compatible::yolov8::debug::show_all_debug())
-                    print(MES::_inf, "[DIAG-CONV0-BWD] gemm_wt_max={:.6f} bw_wt_[0]={:.6f}", wt_max, bw_wt_[0]);
+                    print(MES::_inf, "[DIAG-CONV0-BWD] gemm_wt_max={:.6f} bw_wt[0]={:.6f}", wt_max, bw_wt[0]);
             }
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int k = 0; k < col_rows; ++k) {
-                    dw[oc * col_rows + k] += bw_wt_[k * out_channels + oc];
+                    dw[oc * col_rows + k] += bw_wt[k * out_channels + oc];
                 }
             }
 
             // 5. 输入梯度: din = col2im(weights^T × grad)
-            assert(bw_grad_col_.size() >= static_cast<size_t>(col_rows) * col_cols &&
-                   "conv backward: bw_grad_col_ 太小");
+            assert(bw_grad_col.size() >= static_cast<size_t>(col_rows) * col_cols &&
+                   "conv backward: bw_grad_col 太小");
             assert(dw.size() >= static_cast<size_t>(out_channels) * col_rows &&
                    "conv backward: dw 太小");
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int k = 0; k < col_rows; ++k) {
-                    bw_wt_[k * out_channels + oc] = weights[oc * col_rows + k];
+                    bw_wt[k * out_channels + oc] = weights[oc * col_rows + k];
                 }
             }
-            std::fill(bw_grad_col_.begin(), bw_grad_col_.end(), 0.0f);
+            std::fill(bw_grad_col.begin(), bw_grad_col.end(), 0.0f);
             core::gemm(col_rows, col_cols, out_channels,
-                       bw_wt_.data(), out_channels,
+                       bw_wt.data(), out_channels,
                        grad_ptr, col_cols,
-                       bw_grad_col_.data(), col_cols,
+                       bw_grad_col.data(), col_cols,
                        1.0f, 0.0f, "反向传播");
             if (din_ptr) {
-                core::col2im(bw_grad_col_.data(), in_channels, input_height, input_width,
+                core::col2im(bw_grad_col.data(), in_channels, input_height, input_width,
                             kernel_size, kernel_size, stride, stride, padding, padding,
                             din_ptr);
             }
@@ -839,7 +832,7 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
             // 权重转置: W^T[col_rows × out_channels] ← W[out_channels × col_rows]
             for (int oc = 0; oc < out_channels; ++oc) {
                 for (int k = 0; k < col_rows; ++k) {
-                    bw_wt_[k * out_channels + oc] = weights[oc * col_rows + k];
+                    bw_wt[k * out_channels + oc] = weights[oc * col_rows + k];
                 }
             }
 
@@ -848,15 +841,15 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
 
             if (ig_threads <= 1) {
                 // 串行路径
-                std::fill(bw_grad_col_.begin(), bw_grad_col_.end(), 0.0f);
+                std::fill(bw_grad_col.begin(), bw_grad_col.end(), 0.0f);
                 core::gemm(col_rows, col_cols, out_channels,
-                           bw_wt_.data(), out_channels,
+                           bw_wt.data(), out_channels,
                            grad_ptr, col_cols,
-                           bw_grad_col_.data(), col_cols,
+                           bw_grad_col.data(), col_cols,
                            1.0f, 0.0f, "反向传播-输入梯度");
             } else {
                 // 并行路径: grad_col 每行独立，按行切片分派
-                // 每个线程写 bw_grad_col_ 的不同行区间 → 无竞争
+                // 每个线程写 bw_grad_col 的不同行区间 → 无竞争
                 int rows_per_thread = (col_rows + ig_threads - 1) / ig_threads;
                 std::vector<AI::network::core::ai_task_token<void>> ig_tokens;
                 ig_tokens.reserve(ig_threads);
@@ -866,11 +859,11 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
                     int re = std::min(rs + rows_per_thread, col_rows);
                     if (rs >= re) break;
                     const float* grad_ptr2 = grad_ptr;
-                    ig_tokens.push_back(scheduler.submit_intra([this, rs, re, col_cols, grad_ptr2]() {
+                    ig_tokens.push_back(scheduler.submit_intra([this, rs, re, col_cols, grad_ptr2, &bw_wt, &bw_grad_col]() {
                         core::gemm(re - rs, col_cols, out_channels,
-                                   bw_wt_.data() + rs * out_channels, out_channels,
+                                   bw_wt.data() + rs * out_channels, out_channels,
                                    grad_ptr2, col_cols,
-                                   bw_grad_col_.data() + rs * col_cols, col_cols,
+                                   bw_grad_col.data() + rs * col_cols, col_cols,
                                    1.0f, 0.0f, "反向传播-输入梯度");
                     }));
                 }
@@ -878,7 +871,7 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
             }
 
             if (din_ptr) {
-                core::col2im(bw_grad_col_.data(), in_channels, input_height, input_width,
+                core::col2im(bw_grad_col.data(), in_channels, input_height, input_width,
                             kernel_size, kernel_size, stride, stride, padding, padding,
                             din_ptr);
             }

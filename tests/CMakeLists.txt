@@ -174,6 +174,11 @@ if(OpenCV_FOUND)
 endif()
 add_test(NAME test_yolov8_memory COMMAND test_yolov8_memory)
 
+# 流式数据集测试
+add_executable(test_streaming_dataset test_streaming_dataset.cpp)
+target_link_libraries(test_streaming_dataset PRIVATE mylib_ai_network mylib_debug_test mylib_message mylib_parser)
+target_include_directories(test_streaming_dataset PRIVATE ${CMAKE_SOURCE_DIR}/include)
+
 # 复制 OpenCV DLL 到输出目录（运行时依赖）
 if(OpenCV_FOUND AND WIN32)
     get_filename_component(_opencv_root "${OpenCV_DIR}/../.." ABSOLUTE)

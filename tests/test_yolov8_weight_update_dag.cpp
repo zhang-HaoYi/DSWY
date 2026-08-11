@@ -20,9 +20,13 @@
 #include <cmath>
 
 using namespace AI::network::compatible::yolov8;
+// 避免 debug 符号歧义（yolov8::debug 与 ::debug 冲突）
+using ::debug::test::test_fixture;
+using ::debug::test::init;
+using ::debug::test::run_all_tests;
 
 // ── 测试夹具 ──
-class weight_update_dag_fixture : public debug::test::test_fixture {
+class weight_update_dag_fixture : public test_fixture {
 protected:
     void set_up() override {
         // 先初始化物理线程池
@@ -383,11 +387,11 @@ DEBUG_TEST_F(weight_update_dag_fixture, train_integration) {
 
 // ── 主函数 ──
 int main(int argc, char** argv) {
-    auto config = debug::test::init(&argc, argv);
+    auto config = init(&argc, argv);
 
     print(MES::_inf, "================================================");
     print(MES::_inf, "  weight_update_dag 单元测试");
     print(MES::_inf, "================================================");
 
-    return debug::test::run_all_tests(config);
+    return run_all_tests(config);
 }

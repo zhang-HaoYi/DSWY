@@ -194,6 +194,10 @@ public:
     // 要求：必须在 forward_batch 之后调用（各层 input/output 成员变量已保存）
     void backward_dag(const std::vector<float>& current_grad, int batch_size);
 
+    // 序列化反向传播：按反向拓扑序逐层执行（无 DAG 并行，绝对安全）
+    // 用于 batch_size > 1 或 DAG 并行出现竞态时的安全回退
+    void backward_sequential(const std::vector<float>& current_grad, int batch_size);
+
     // 权重更新 DAG：将所有层的权重更新注册为无依赖的并行节点，
     // 使用 DAG 调度器并行执行各层权重更新。
     // 各层权重更新无相互依赖，可完全并行化。
@@ -330,6 +334,9 @@ private:
         std::vector<float> output;        // forward 输出（CONV/C2F/SPPF/UPSAMPLE）
         std::vector<float> full_output;   // forward 完整输出（CONV，backward 需要）
         std::vector<float> col_buffer;    // im2col 缓冲区（CONV）
+        // backward 只读指针：指向 saved_layer_outputs_ 中的数据（避免拷贝 ~1.7GB）
+        const std::vector<float>* saved_input = nullptr;
+        const std::vector<float>* saved_output = nullptr;
     };
     std::unordered_map<int, layer_workspace> workspace_;
     std::unique_ptr<runtime::memory::MemoryToken> forward_token_;  // 级联令牌：forward 总预算
@@ -1706,19 +1713,19 @@ inline void yolov8_network::backward_dag(
     print(MES::_log, "[backward_dag] 进入backward_dag函数, layers_.size()={}", layers_.size());
     if (layers_.empty()) return;
 
-    // 从 saved_layer_outputs_ 重建 workspace（forward 的 workspace 可能已被清空）
+    // 从 saved_layer_outputs_ 设置 workspace 指针（不拷贝数据，节省 ~1.7GB）
     if (!saved_layer_outputs_.empty()) {
         for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
             size_t li_s = static_cast<size_t>(li);
+            auto& ws = workspace_[li];
             if (li_s + 1 < saved_layer_outputs_.size()) {
-                workspace_[li].output = saved_layer_outputs_[li_s + 1];
+                ws.saved_output = &saved_layer_outputs_[li_s + 1];
             }
-            // input = 前一层的 output（li_s 索引对应前一层的输出）
             if (li_s < saved_layer_outputs_.size()) {
-                workspace_[li].input = saved_layer_outputs_[li_s];
+                ws.saved_input = &saved_layer_outputs_[li_s];
             }
         }
-        print(MES::_log, "[backward_dag] workspace 重建完成, size={} saved_layer_outputs.size={}",
+        print(MES::_log, "[backward_dag] workspace 指针设置完成, size={} saved_layer_outputs.size={}",
               workspace_.size(), saved_layer_outputs_.size());
     } else {
         print(MES::_err, "[backward_dag] saved_layer_outputs_ 为空!");
@@ -1801,7 +1808,13 @@ inline void yolov8_network::backward_dag(
                         for (int from_idx : lyr.from) {
                             int resolved = this->resolve_from_index(from_idx, li);
                             if (resolved > 0) {
-                                feature_maps.push_back(this->workspace_[resolved - 1].output);
+                                auto& ws = this->workspace_[resolved - 1];
+                                // 优先使用 saved_output 指针（避免拷贝）
+                                if (ws.saved_output) {
+                                    feature_maps.push_back(*ws.saved_output);
+                                } else {
+                                    feature_maps.push_back(ws.output);
+                                }
                             }
                         }
                         detect->save_feature_maps(feature_maps);
@@ -1903,9 +1916,12 @@ inline void yolov8_network::backward_dag(
                         int bwd_spatial = conv->input_height * conv->input_width;
                         int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
                         print(MES::_log, "[backward_dag] CONV[{}] 准备调用backward", li);
-                        // 从 workspace 读取 forward 状态（避免读取被并发覆盖的层成员）
+                        // 从 saved_layer_outputs_ 直接读取 forward 状态（避免拷贝）
                         auto ws_it = this->workspace_.find(li);
-                        if (ws_it != this->workspace_.end()) {
+                        if (ws_it != this->workspace_.end() && ws_it->second.saved_input && ws_it->second.saved_output) {
+                            conv->backward(dout, &din, batch_size,
+                                           *ws_it->second.saved_input, *ws_it->second.saved_output, bwd_threads);
+                        } else if (ws_it != this->workspace_.end()) {
                             conv->backward(dout, &din, batch_size,
                                            ws_it->second.full_input, ws_it->second.full_output, bwd_threads);
                         } else {
@@ -1979,9 +1995,11 @@ inline void yolov8_network::backward_dag(
                         print(MES::_log, "[backward] SPPF[{}] dout.size()={}", li, dout.size());
 
                         std::vector<float> grad_input;
-                        // 从 workspace 读取 forward 输入（避免读取被并发覆盖的 sppf->input）
+                        // 从 saved_layer_outputs_ 直接读取 forward 输入（避免拷贝）
                         auto ws_it = this->workspace_.find(li);
-                        if (ws_it != this->workspace_.end()) {
+                        if (ws_it != this->workspace_.end() && ws_it->second.saved_input) {
+                            sppf->backward(dout, grad_input, batch_size, *ws_it->second.saved_input);
+                        } else if (ws_it != this->workspace_.end()) {
                             sppf->backward(dout, grad_input, batch_size, ws_it->second.input);
                         } else {
                             sppf->backward(dout, grad_input, batch_size);
@@ -2038,6 +2056,194 @@ inline void yolov8_network::backward_dag(
     workspace_.clear();
     workspace_.rehash(0);
     forward_token_.reset();
+    // 释放梯度缓冲区（避免跨 Epoch 内存累积）
+    grad_buffers_.clear();
+    grad_buffers_.shrink_to_fit();
+    // 释放 last_batch_output_（forward 保存的完整 batch 输出）
+    last_batch_output_.clear();
+    last_batch_output_.shrink_to_fit();
+    // 释放 saved_layer_outputs_（backward 重建 workspace 后不再需要）
+    saved_layer_outputs_.clear();
+    saved_layer_outputs_.shrink_to_fit();
+}
+
+// ============================================================================
+// 序列化反向传播（batch_size > 1 时的安全回退路径）
+// 按反向拓扑序逐层执行，无 DAG 并行，消除 unordered_map 并发竞态
+// ============================================================================
+inline void yolov8_network::backward_sequential(
+    const std::vector<float>& current_grad, int batch_size) {
+
+    print(MES::_log, "[backward_seq] 进入序列化backward, layers_.size()={}", layers_.size());
+    if (layers_.empty()) return;
+
+    // 1. 从 saved_layer_outputs_ 设置 workspace 指针（不拷贝数据）
+    if (!saved_layer_outputs_.empty()) {
+        for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
+            size_t li_s = static_cast<size_t>(li);
+            auto& ws = workspace_[li];
+            if (li_s + 1 < saved_layer_outputs_.size()) {
+                ws.saved_output = &saved_layer_outputs_[li_s + 1];
+            }
+            if (li_s < saved_layer_outputs_.size()) {
+                ws.saved_input = &saved_layer_outputs_[li_s];
+            }
+        }
+        print(MES::_log, "[backward_seq] workspace 指针设置完成");
+    } else {
+        print(MES::_err, "[backward_seq] saved_layer_outputs_ 为空!");
+        return;
+    }
+
+    // 2. 分配梯度缓冲区
+    grad_buffers_.resize(layers_.size());
+
+    // 3. 构建反向拓扑序（简单的反向遍历，因为 YOLOv8 的层是线性拓扑）
+    //    对于 DAG 分支结构，需要按正向拓扑的逆序执行
+    std::vector<int> reverse_order;
+    reverse_order.reserve(layers_.size());
+    for (int li = static_cast<int>(layers_.size()) - 1; li >= 0; --li) {
+        reverse_order.push_back(li);
+    }
+
+    // 4. 设置最后一层梯度缓冲
+    int last_li = static_cast<int>(layers_.size()) - 1;
+    grad_buffers_[static_cast<size_t>(last_li)] = current_grad;
+    print(MES::_log, "[backward_seq] last_li={}, grad_buffers_[{}].size()={}",
+          last_li, last_li, grad_buffers_[static_cast<size_t>(last_li)].size());
+
+    // 5. 逐层执行反向传播
+    for (int li : reverse_order) {
+        auto& layer = layers_[static_cast<size_t>(li)];
+        print(MES::_log, "[backward_seq] 执行层 {} 类型 {}", li, static_cast<int>(layer.type));
+
+        switch (layer.type) {
+            case layer_type::DETECT: {
+                auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
+                // 重建 feature maps（优先使用 saved_output 指针避免拷贝）
+                std::vector<std::vector<float>> feature_maps;
+                for (int from_idx : layer.from) {
+                    int resolved = resolve_from_index(from_idx, li);
+                    if (resolved > 0) {
+                        auto& ws = workspace_[resolved - 1];
+                        if (ws.saved_output) {
+                            feature_maps.push_back(*ws.saved_output);
+                        } else {
+                            feature_maps.push_back(ws.output);
+                        }
+                    }
+                }
+                detect->save_feature_maps(feature_maps);
+                std::vector<std::vector<float>> grad_inputs;
+                detect->backward(current_grad, grad_inputs, batch_size);
+                for (size_t si = 0; si < layer.from.size() && si < grad_inputs.size(); ++si) {
+                    int from_idx = layer.from[si];
+                    int resolved = resolve_from_index(from_idx, li);
+                    if (resolved > 0) {
+                        int c2f_li = resolved - 1;
+                        grad_buffers_[static_cast<size_t>(c2f_li)] = std::move(grad_inputs[si]);
+                    }
+                }
+                break;
+            }
+            case layer_type::CONCAT: {
+                auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
+                std::vector<float> grad_output = collect_backward_gradient(li, batch_size);
+                clip_gradient_inplace(grad_output);
+                std::vector<std::vector<float>> grad_inputs;
+                concat->backward(grad_output, grad_inputs, batch_size);
+                // 路由梯度到前置层
+                {
+                    std::lock_guard<std::mutex> lock(*grad_route_mtx_);
+                    size_t grad_idx = 0;
+                    for (int from_idx : layer.from) {
+                        int resolved = resolve_from_index(from_idx, li);
+                        if (resolved > 0 && grad_idx < grad_inputs.size()) {
+                            int prereq = resolved - 1;
+                            auto& target = grad_buffers_[static_cast<size_t>(prereq)];
+                            auto& source = grad_inputs[grad_idx];
+                            if (target.empty()) {
+                                target = std::move(source);
+                            } else if (target.size() == source.size()) {
+                                for (size_t k = 0; k < target.size(); ++k) target[k] += source[k];
+                            }
+                            ++grad_idx;
+                        }
+                    }
+                }
+                break;
+            }
+            case layer_type::CONV: {
+                auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                std::vector<float> dout = collect_backward_gradient(li, batch_size);
+                clip_gradient_inplace(dout);
+                std::vector<float> din;
+                auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
+                int bwd_spatial = conv->input_height * conv->input_width;
+                int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
+                auto ws_it = workspace_.find(li);
+                if (ws_it != workspace_.end() && ws_it->second.saved_input && ws_it->second.saved_output) {
+                    conv->backward(dout, &din, batch_size,
+                                   *ws_it->second.saved_input, *ws_it->second.saved_output, bwd_threads);
+                } else if (ws_it != workspace_.end()) {
+                    conv->backward(dout, &din, batch_size,
+                                   ws_it->second.full_input, ws_it->second.full_output, bwd_threads);
+                } else {
+                    conv->backward(dout, &din, batch_size, bwd_threads);
+                }
+                route_gradient_to_prereqs(li, batch_size, din);
+                break;
+            }
+            case layer_type::C2F: {
+                auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
+                std::vector<float> dout = collect_backward_gradient(li, batch_size);
+                clip_gradient_inplace(dout);
+                std::vector<float> grad_input;
+                c2f->backward(dout, grad_input, batch_size);
+                clip_gradient_inplace(grad_input);
+                route_gradient_to_prereqs(li, batch_size, grad_input);
+                break;
+            }
+            case layer_type::SPPF: {
+                auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
+                std::vector<float> dout = collect_backward_gradient(li, batch_size);
+                clip_gradient_inplace(dout);
+                std::vector<float> grad_input;
+                auto ws_it = workspace_.find(li);
+                if (ws_it != workspace_.end() && ws_it->second.saved_input) {
+                    sppf->backward(dout, grad_input, batch_size, *ws_it->second.saved_input);
+                } else if (ws_it != workspace_.end()) {
+                    sppf->backward(dout, grad_input, batch_size, ws_it->second.input);
+                } else {
+                    sppf->backward(dout, grad_input, batch_size);
+                }
+                clip_gradient_inplace(grad_input);
+                route_gradient_to_prereqs(li, batch_size, grad_input);
+                break;
+            }
+            case layer_type::UPSAMPLE: {
+                auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
+                std::vector<float> dout = collect_backward_gradient(li, batch_size);
+                clip_gradient_inplace(dout);
+                std::vector<float> grad_input;
+                upsample->backward(dout, grad_input, batch_size);
+                route_gradient_to_prereqs(li, batch_size, grad_input);
+                break;
+            }
+        }
+    }
+
+    // 6. 清理
+    workspace_.clear();
+    workspace_.rehash(0);
+    forward_token_.reset();
+    grad_buffers_.clear();
+    grad_buffers_.shrink_to_fit();
+    last_batch_output_.clear();
+    last_batch_output_.shrink_to_fit();
+    saved_layer_outputs_.clear();
+    saved_layer_outputs_.shrink_to_fit();
+    print(MES::_log, "[backward_seq] 完成");
 }
 
 // 收集层 li 的反向传播输入梯度（从所有消费该层输出的层累积）
@@ -2268,6 +2474,9 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
             } else if (lyr.type == layer_type::SPPF) {
                 auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
                 layer_norm_sq = sppf->gradient_norm_sq();
+            } else if (lyr.type == layer_type::DETECT) {
+                auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
+                layer_norm_sq = detect->gradient_norm_sq();
             }
             total_norm_sq += layer_norm_sq;
             if (layer_norm_sq > 0.0f)
@@ -2308,6 +2517,9 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
                 } else if (lyr.type == layer_type::SPPF) {
                     auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
                     sppf->scale_gradients(scale);
+                } else if (lyr.type == layer_type::DETECT) {
+                    auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
+                    detect->scale_gradients(scale);
                 }
             }
             print(MES::_war, "[weight_update_dag] 梯度裁剪: norm={:.6f} -> {:.6f} (scale={:.6f})",
@@ -2352,6 +2564,11 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
             } else if (lyr.type == layer_type::SPPF) {
                 auto sppf = std::static_pointer_cast<layers::sppf_layer>(lyr.layer_ptr);
                 size_t total = sppf->get_total_param_count();
+                velocity_w_[wi].resize(total, 0.0f);
+                velocity_b_[wi].resize(total, 0.0f);
+            } else if (lyr.type == layer_type::DETECT) {
+                auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
+                size_t total = detect->get_total_param_count();
                 velocity_w_[wi].resize(total, 0.0f);
                 velocity_b_[wi].resize(total, 0.0f);
             }
@@ -2413,9 +2630,20 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
                     1);
                 break;
             }
+            case layer_type::DETECT: {
+                auto detect = std::static_pointer_cast<layers::detect_head>(lyr.layer_ptr);
+                auto* vw = &velocity_w_[wi];
+                auto* vb = &velocity_b_[wi];
+                float wd = this->weight_decay_;
+                dag_scheduler_.set_node_fn(wi, nullptr,
+                    [detect, learning_rate, mom, wd, vw, vb](int /*sid*/, int /*total*/) {
+                        detect->apply_momentum_update(learning_rate, mom, wd, *vw, *vb);
+                    },
+                    1);
+                break;
+            }
             default: {
                 print(MES::_log, "[weight_update_dag] [DIAG] OTHER[{}] type={} (无参数)", wi, static_cast<int>(lyr.type));
-                // UPSAMPLE/CONCAT/DETECT 无可训练参数，注册空节点
                 dag_scheduler_.set_node_fn(wi, nullptr, nullptr, 0);
                 break;
             }

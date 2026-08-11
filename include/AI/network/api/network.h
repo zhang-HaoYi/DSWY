@@ -33,6 +33,7 @@
 #include "full_trainer.h"
 #include "../core/gemm.h"
 #include "network/network.hpp"
+#include "streaming_dataset.h"
 
 #include "../models/ann_network.h"
 #include "../core/activate.h"
@@ -803,7 +804,9 @@ inline api::full_train_result api::full_trainer::run(const api::full_training_co
     }
 
     result.loss_curve_path = (output_dir / (config.model_name + "_loss_curve.bmp")).string();
-    draw_loss_curve_bmp(history, result.loss_curve_path);
+    core::image_save_router::draw_loss_curve(history, result.loss_curve_path,
+        (output_dir / (config.model_name + "_dataflow.csv")).string(),
+        config.model_name);
 
     result.success = true;
     result.history = history;
@@ -843,47 +846,18 @@ inline api::training_history api::full_trainer::train_loop(
     const api::full_training_config& cfg,
     const std::filesystem::path& out_dir
 ) {
-    std::vector<std::vector<float>> train_inputs, train_targets;
-    prepare_data(ds_ptr, train_inputs, train_targets, cfg.max_samples, cfg.dataset_path, cfg.img_size, cfg.img_size);
+    // 流式数据集：按需加载+预处理，避免一次性加载全量图像到内存
+    auto coco_imgs = AI::network::api::streaming_dataset::load_from_ndjson(cfg.dataset_path, cfg.max_samples);
+    std::filesystem::path imgs_dir;
+    {
+        std::string dset_name = AI::network::api::dataset_paths::extract_dataset_name(cfg.dataset_path);
+        imgs_dir = AI::network::api::dataset_paths::get_images_dir(dset_name);
+    }
+    AI::network::api::streaming_dataset streaming_ds(coco_imgs, imgs_dir, cfg.img_size, cfg.batch_size * 2);
 
-    if (train_inputs.empty()) {
+    if (streaming_ds.size() == 0) {
         print(MES::_err, "训练数据为空");
         return {};
-    }
-
-    // === DIAG: 打印前3个样本的中心像素RGB值，验证图像是否正确加载 ===
-    {
-        const int H = cfg.img_size, W = cfg.img_size;
-        int cx = W / 2, cy = H / 2;
-        print(MES::_inf, "[DIAG-IMG] 样本数={} 输入维度={}", train_inputs.size(),
-              train_inputs.empty() ? 0 : (int)train_inputs[0].size());
-        for (int si = 0; si < std::min(3, (int)train_inputs.size()); ++si) {
-            const auto& img = train_inputs[si];
-            if ((int)img.size() < 3 * H * W) continue;
-            // 中心 3×3 区域的 RGB
-            printf("[DIAG-IMG] sample[%d] center 3x3 (CHW, /255):", si);
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    int px = cx + dx, py = cy + dy;
-                    float r = img[0 * H * W + py * W + px];
-                    float g = img[1 * H * W + py * W + px];
-                    float b = img[2 * H * W + py * W + px];
-                    printf(" (%.3f,%.3f,%.3f)", r, g, b);
-                }
-            }
-            printf("\n");
-            // 左上角 + 右下角
-            printf("[DIAG-IMG] sample[%d] corner TL=(%.3f,%.3f,%.3f) BR=(%.3f,%.3f,%.3f)\n",
-                   si,
-                   img[0*H*W+0*W+0], img[1*H*W+0*W+0], img[2*H*W+0*W+0],
-                   img[0*H*W+(H-1)*W+(W-1)], img[1*H*W+(H-1)*W+(W-1)], img[2*H*W+(H-1)*W+(W-1)]);
-            // target
-            if (si < (int)train_targets.size()) {
-                const auto& t = train_targets[si];
-                printf("[DIAG-IMG] sample[%d] target: cls=%d cx=%.1f cy=%.1f w=%.1f h=%.1f\n",
-                       si, (int)t[0], t[1], t[2], t[3], t[4]);
-            }
-        }
     }
 
 
@@ -932,14 +906,19 @@ inline api::training_history api::full_trainer::train_loop(
     std::filesystem::create_directories(model_dir);
     auto best_model_path = model_dir / (cfg.model_name + "_best.json");
 
-    // 准备CSV文件路径（用于保存训练和验证指标）
+    // 准备CSV文件路径（训练日志，作为数据记录的权威来源）
+    // 列说明：
+    //   epoch..time       训练指标
+    //   val_backend       验证时图像保存使用的路由后端（如 YOLOv8_Compatible / OpenCV_Direct）
+    //   val_saved_images  本轮验证保存的结果图数量
+    //   val_labels        本轮验证涉及的标签映射（class_id:name;...）
     auto csv_path = model_dir / (cfg.model_name + "_training_log.csv");
     std::ofstream csv_file;
     bool csv_opened = false;
     if (!cfg.model_name.empty()) {
         csv_file.open(csv_path);
         if (csv_file.is_open()) {
-            csv_file << "epoch,box_loss,box_x_loss,box_y_loss,cls_loss,dfl_loss,total_loss,val_loss,learning_rate,epoch_time\n";
+            csv_file << "epoch,box_loss,box_x_loss,box_y_loss,cls_loss,dfl_loss,total_loss,val_loss,learning_rate,epoch_time,val_backend,val_saved_images,val_labels\n";
             csv_opened = true;
         }
     }
@@ -965,7 +944,7 @@ inline api::training_history api::full_trainer::train_loop(
     print(MES::_inf, "  梯度裁剪: {}", cfg.grad_clip_norm);
     print(MES::_inf, "  后处理: conf={}, iou={}, max_det={}",
           cfg.conf_threshold, cfg.iou_threshold, cfg.max_detections);
-    print(MES::_inf, "  样本数: {}", train_inputs.size());
+    print(MES::_inf, "  样本数: {}", streaming_ds.size());
     print(MES::_inf, "  验证间隔: {} 轮", cfg.validation_freq);
     print(MES::_inf, "  输出目录: {}", model_dir.string());
     print(MES::_inf, "  GEMM 后端: {}", ::AI::network::core::gemm_has_avx() ? "AVX2 (SIMD)" : "标量/分块");
@@ -974,43 +953,55 @@ inline api::training_history api::full_trainer::train_loop(
           std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() : 1);
 
     float last_val_loss = 0.0f;
+    // 本轮验证的数据流信息（写入CSV；非验证轮保持上一轮值）
+    std::string val_backend;
+    int val_saved_images = 0;
+    std::string val_labels;
 
-    // === CV 窗口：预处理后显示加载的图像和标注框 ===
+    // === CV 窗口：预处理后显示加载的图像和标注框（最多4张横向拼接）===
 #ifdef HAS_OPENCV
-    if (!train_inputs.empty()) {
+    {
         const int H = cfg.img_size, W = cfg.img_size;
-        const auto& img = train_inputs[0];
-        if ((int)img.size() >= 3 * H * W) {
-            // CHW float [0,1] → BGR uint8
-            cv::Mat display(H, W, CV_8UC3);
-            for (int y = 0; y < H; ++y) {
-                for (int x = 0; x < W; ++x) {
-                    float r = img[0 * H * W + y * W + x];
-                    float g = img[1 * H * W + y * W + x];
-                    float b = img[2 * H * W + y * W + x];
-                    display.at<cv::Vec3b>(y, x) = cv::Vec3b(
-                        static_cast<uint8_t>(std::clamp(b * 255.0f, 0.0f, 255.0f)),
-                        static_cast<uint8_t>(std::clamp(g * 255.0f, 0.0f, 255.0f)),
-                        static_cast<uint8_t>(std::clamp(r * 255.0f, 0.0f, 255.0f))
-                    );
+        const int preview_count = std::min(static_cast<size_t>(4), streaming_ds.size());
+        if (preview_count > 0) {
+            // 横向拼接最多4张图像
+            cv::Mat combined(H, W * preview_count, CV_8UC3, cv::Scalar(114, 114, 114));
+            for (int pi = 0; pi < preview_count; ++pi) {
+                auto sample = streaming_ds.get(pi);
+                const auto& img = sample.input;
+                if ((int)img.size() < 3 * H * W) continue;
+                // CHW float [0,1] → BGR uint8
+                cv::Mat single(H, W, CV_8UC3);
+                for (int y = 0; y < H; ++y) {
+                    for (int x = 0; x < W; ++x) {
+                        float r = img[0 * H * W + y * W + x];
+                        float g = img[1 * H * W + y * W + x];
+                        float b = img[2 * H * W + y * W + x];
+                        single.at<cv::Vec3b>(y, x) = cv::Vec3b(
+                            static_cast<uint8_t>(std::clamp(b * 255.0f, 0.0f, 255.0f)),
+                            static_cast<uint8_t>(std::clamp(g * 255.0f, 0.0f, 255.0f)),
+                            static_cast<uint8_t>(std::clamp(r * 255.0f, 0.0f, 255.0f))
+                        );
+                    }
                 }
+                // 画标注框（target: cls, cx, cy, w, h 像素坐标）
+                if (!sample.target.empty()) {
+                    int cls_id = static_cast<int>(sample.target[0]);
+                    float cx = sample.target[1], cy = sample.target[2];
+                    float bw = sample.target[3], bh = sample.target[4];
+                    int x1 = std::max(0, static_cast<int>(cx - bw / 2));
+                    int y1 = std::max(0, static_cast<int>(cy - bh / 2));
+                    int x2 = std::min(W - 1, static_cast<int>(cx + bw / 2));
+                    int y2 = std::min(H - 1, static_cast<int>(cy + bh / 2));
+                    cv::rectangle(single, cv::Point(x1, y1), cv::Point(x2, y2), cv::Scalar(0, 255, 0), 2);
+                    cv::putText(single, "cls=" + std::to_string(cls_id),
+                                cv::Point(x1, std::max(0, y1 - 5)),
+                                cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2);
+                }
+                single.copyTo(combined(cv::Rect(pi * W, 0, W, H)));
             }
-            // 画标注框（target: cls, cx, cy, w, h）
-            if (!train_targets.empty()) {
-                const auto& t = train_targets[0];
-                int cls_id = static_cast<int>(t[0]);
-                float cx = t[1], cy = t[2], bw = t[3], bh = t[4];
-                int x1 = std::max(0, static_cast<int>(cx - bw / 2));
-                int y1 = std::max(0, static_cast<int>(cy - bh / 2));
-                int x2 = std::min(W - 1, static_cast<int>(cx + bw / 2));
-                int y2 = std::min(H - 1, static_cast<int>(cy + bh / 2));
-                cv::rectangle(display, cv::Point(x1, y1), cv::Point(x2, y2), cv::Scalar(0, 255, 0), 2);
-                cv::putText(display, "cls=" + std::to_string(cls_id),
-                            cv::Point(x1, std::max(0, y1 - 5)),
-                            cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2);
-            }
-            cv::imshow("Dataset Preview - training starts", display);
-            cv::waitKey(1);  // 非阻塞刷新窗口事件，不等待点击
+            cv::imshow("Dataset Preview - streaming", combined);
+            cv::waitKey(1);
         }
     }
 #endif
@@ -1024,8 +1015,31 @@ inline api::training_history api::full_trainer::train_loop(
         if (auto* yolo = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>()) {
             yolo->set_epoch_offset(epoch);
         }
-        auto res = net_ref.fit(train_inputs, train_targets, 1, current_lr, cfg.batch_size);
-        float train_loss = res.final_loss;
+        // 流式 batch 训练：每个 epoch 按 batch_size 分批加载+训练
+        float train_loss = 0.0f;
+        train_result res{};
+        {
+            size_t dataset_size = streaming_ds.size();
+            std::vector<std::vector<float>> batch_inputs, batch_targets;
+            batch_inputs.reserve(cfg.batch_size);
+            batch_targets.reserve(cfg.batch_size);
+            std::vector<size_t> indices(dataset_size);
+            std::iota(indices.begin(), indices.end(), 0);
+            std::mt19937 rng(epoch + 42);
+            std::shuffle(indices.begin(), indices.end(), rng);
+            for (size_t bi = 0; bi < dataset_size; bi += cfg.batch_size) {
+                batch_inputs.clear();
+                batch_targets.clear();
+                size_t bs = std::min(static_cast<size_t>(cfg.batch_size), dataset_size - bi);
+                for (size_t j = 0; j < bs; ++j) {
+                    auto s = streaming_ds.get(indices[bi + j]);
+                    batch_inputs.push_back(std::move(s.input));
+                    batch_targets.push_back(std::move(s.target));
+                }
+                res = net_ref.fit(batch_inputs, batch_targets, 1, current_lr, cfg.batch_size);
+                train_loss = res.final_loss;
+            }
+        }
 
         auto epoch_end = std::chrono::high_resolution_clock::now();
         float epoch_time = std::chrono::duration<float>(epoch_end - epoch_start).count();
@@ -1036,6 +1050,9 @@ inline api::training_history api::full_trainer::train_loop(
         if (cfg.validation_freq > 0 && (epoch + 1) % cfg.validation_freq == 0) {
             auto val_result = run_validation(net_ref, ds_ptr, cfg, out_dir, epoch + 1);
             last_val_loss = val_result.val_loss;
+            val_backend = val_result.backend_used;
+            val_saved_images = val_result.saved_images;
+            val_labels = val_result.labels_summary;
 
             // 记录验证损失到history（使用 fit() 返回的实际 LR）
             history.add_epoch(train_loss, val_result.val_loss, -1.0f, -1.0f, res.actual_lr, epoch_time,
@@ -1137,6 +1154,9 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
     auto val_d = out_dir / "validation" / ("epoch_" + std::to_string(ep));
     std::filesystem::create_directories(val_d);
 
+    // 记录当前路由后端（供主训练日志CSV汇总）
+    result.backend_used = core::image_save_router::current_route_name();
+
     auto coco_imgs = load_coco_images(coco_p, ds_size);
 
     // 用 COCO 图像索引（非 dataset 索引）进行验证采样
@@ -1176,9 +1196,10 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
         auto ip = imgs_dir / ii.file_name;
         if (!std::filesystem::exists(ip)) continue;
 
-        int w, h, ch;
-        unsigned char* px = stbi_load(ip.string().c_str(), &w, &h, &ch, 3);
-        if (!px) continue;
+        int w, h;
+        std::vector<unsigned char> px_buf;
+        if (!core::image_save_router::load_image_bgr(ip, w, h, px_buf)) continue;
+        unsigned char* px = px_buf.data();
 
         // ========== 步骤1：准备输入张量（letterbox）==========
         const int target_h = cfg.img_size, target_w = cfg.img_size, target_c = 3;
@@ -1194,7 +1215,9 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
                 int sh = nh * h / new_h;
                 for (int nw = 0; nw < new_w; ++nw) {
                     int sw = nw * w / new_w;
-                    int src_idx = (sh * w + sw) * 3 + c;
+                    // OpenCV BGR → RGB 通道交换
+                    int src_c = 2 - c;  // BGR(0,1,2) → RGB(2,1,0)
+                    int src_idx = (sh * w + sw) * 3 + src_c;
                     int dst_idx = c * target_h * target_w + (nh + pad_y) * target_w + (nw + pad_x);
                     if (src_idx < w * h * 3) {
                         input_tensor[dst_idx] = px[src_idx] / 255.0f;
@@ -1444,9 +1467,21 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
         auto on = "val_" + std::to_string(ix) + "_" + ii.file_name;
         auto op = val_d / on;
         op.replace_extension(".bmp");
-        save_bmp(op, w, h, px);
-        stbi_image_free(px);
+
+        // 保存结果图（路由统一入口），并收集标签映射供主训练日志CSV记录
+        core::image_save_router::save_bmp(op, px, w, h);
         result.saved_images++;
+        for (const auto& bx : ii.boxes) {
+            int ci = static_cast<int>(bx[0]);
+            auto it = class_names.find(ci);
+            std::string label = (it != class_names.end()) ? it->second : "cls" + std::to_string(ci);
+            // 汇总去重：标签摘要格式 "class_id:name;..."
+            std::string entry = std::to_string(ci) + ":" + label;
+            if (result.labels_summary.find(entry) == std::string::npos) {
+                if (!result.labels_summary.empty()) result.labels_summary += ";";
+                result.labels_summary += entry;
+            }
+        }
     }
 
     // ========== 步骤7：计算平均验证损失 ==========

@@ -2,8 +2,37 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.5
-**更新日期**: 2026-07-31
+**最新版本**: 1.13.6
+**更新日期**: 2026-08-11
+
+---
+
+## [2026-08-11] - **YOLOv8 内存优化 + 流式数据集 + backward 安全回退**
+
+### 🚀 新功能
+- **streaming_dataset 流式数据集**：按需加载+letterbox预处理，内存占用从 N×4.7MB 降至 batch_size×4.7MB；内置 LRU 缓存避免重复磁盘 IO
+- **Dataset Preview batch 预览**：预览窗口从显示单张图改为最多4张横向拼接，每张都显示预处理后的标注框
+- **backward_sequential 安全回退**：新增序列化反向传播方法，按反向拓扑序逐层执行（无 DAG 并行），用于 batch_size > 1 或 DAG 并行出现竞态时的安全回退
+- **get_forward_token_budget()**：暴露 forward_token_ 预算值供外部监控
+- **calculate_forward_budget()**：静态函数精确计算 forward 阶段内存预算（替代粗略的 3x 乘数）
+
+### 🐛 Bug 修复
+- **conv_layer backward 缓冲区常驻内存（P0）**：`bw_dout_t_/bw_wt_/bw_grad_col_` 等 backward 缓冲区在 `set_input_shape` 时按最大尺寸预分配为成员变量，所有层同时存活，YOLOv8 nano 640x640 batch=4 时仅 backward 缓冲就占 ~2.1GB。修复：改为 backward() 函数内的局部变量，每层 backward 完成后自动释放
+- **grad_buffers_ 跨 Epoch 内存累积（P1）**：backward 完成后未清理 grad_buffers_，导致梯度缓冲区在 Epoch 间累积。修复：backward 完成后调用 `grad_buffers_.clear(); grad_buffers_.shrink_to_fit()`
+- **last_batch_output_ 跨 Epoch 内存累积（P1）**：forward 保存的完整 batch 输出在 backward 后未释放。修复：backward 完成后清理
+- **saved_layer_outputs_ 跨 Epoch 内存累积（P1）**：forward 保存的 layer_outputs 副本在 backward 重建 workspace 后未释放。修复：backward 完成后清理
+- **bitmap_manager 除零保护**：`core_threads_` 为 0 时 `decide_subtask_count` 会崩溃
+- **DAG 调度器状态残留**：forward_batch 不调用 reset() 直接 init() 导致 Epoch 2 崩溃
+- **target_assigner.h include 路径错误**：`"../../../message/print.hpp"` 修正为 `"message/print.hpp"`
+- **test_yolov8_weight_update_dag debug 符号歧义**：`using namespace` 引入的 `debug` 与 `::debug` 冲突
+
+### 🔧 代码改进
+- **train_loop 流式加载**：`prepare_data()` 一次性全量加载改为 `streaming_dataset` 按 batch 按需加载，训练内存峰值大幅降低
+- **prepare_data 标记 deprecated**：推荐使用 `streaming_dataset` 替代
+- **workspace backward 指针优化**：backward 中 workspace 重建从拷贝赋值改为 const 指针指向 saved_layer_outputs_，消除 ~1.7GB 重复拷贝
+- **forward_token_ 预算优化**：从粗略的 `batch_size * C * H * W * sizeof(float) * 3` 改为精确的逐层预算累加
+- **workspace_ 桶内存释放**：backward 完成后调用 `workspace_.rehash(0)` 释放 unordered_map 桶内存
+- **MemoryToken 预算验证测试**：新增 test_yolov8_memory.cpp，5 个测试用例覆盖预算计算、内存释放、多 Epoch 边界
 
 ---
 
