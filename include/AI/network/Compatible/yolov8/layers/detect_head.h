@@ -1784,7 +1784,8 @@ public:
         float* out_dfl_loss = nullptr,
         float* out_box_x_loss = nullptr,
         float* out_box_y_loss = nullptr,
-        int batch_size = 1
+        int batch_size = 1,
+        float pos_weight = 1.0f
     ) {
         const float eps = 1e-7f;
         grad.assign(raw_output.size(), 0.0f);
@@ -2242,20 +2243,20 @@ public:
                     int fm_idx = (cls_base + c) * H * W + ap.h * W + ap.w;
                     // 分类目标值：正样本对应类=1.0，其余=0.0（one-hot）
                     float tval = (is_pos && c == gt_cls) ? 1.0f : 0.0f;
-                    // BCE: L = -[t*log(σ) + (1-t)*log(1-σ)], grad = σ - t
-                    float p = 1.0f / (1.0f + std::exp(-sd[fm_idx]));
-                    float cls_grad = p - tval;
+                    // BCE: L = -[pos_weight*t*log(σ) + (1-t)*log(1-σ)]
+                    float logit = sd[fm_idx];
+                    logit = std::max(-10.0f, std::min(10.0f, logit));  // clamp 防止 sigmoid 饱和
+                    float p = 1.0f / (1.0f + std::exp(-logit));
                     if (is_pos && c == gt_cls) {
-                        // 正样本：loss 乘以 TAA 权重，梯度按 inv_tss 归一化
-                        float cls_loss = -(std::log(std::max(p, 1e-10f)));
+                        // 正样本：loss = -pos_weight * log(p)，grad = pos_weight * (p - 1)
+                        float cls_loss = -pos_weight * std::log(std::max(p, 1e-10f));
                         total_cls_loss += cls_loss * taa_weight;
-                        grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_tss;
+                        grad[ap.dfl_base_offset + fm_idx] += pos_weight * (p - 1.0f) * cls_weight * inv_tss;
                     } else {
-                        // 负样本：loss 按 total_anchors 归一化（保持 loss 值稳定）
-                        // 梯度用 inv_neg（匹配 Ultralytics batch=16 行为）
+                        // 负样本：loss = -log(1-p)，grad = p
                         float cls_loss = -std::log(std::max(1.0f - p, 1e-10f));
                         total_neg_cls_loss += cls_loss;
-                        grad[ap.dfl_base_offset + fm_idx] += cls_grad * cls_weight * inv_neg;
+                        grad[ap.dfl_base_offset + fm_idx] += p * cls_weight * inv_neg;
                     }
                 }
             }
@@ -2378,7 +2379,8 @@ public:
         float* out_cls_loss = nullptr,
         float* out_dfl_loss = nullptr,
         float* out_box_x_loss = nullptr,
-        float* out_box_y_loss = nullptr
+        float* out_box_y_loss = nullptr,
+        float pos_weight = 1.0f
     ) {
         batch_grad.resize(batch_raw_output.size());
         float total_loss = 0.0f;
@@ -2395,7 +2397,8 @@ public:
                 box_weight, cls_weight, dfl_weight,
                 batch_grad[i], small_obj_cfg,
                 &b_loss, &c_loss, &d_loss, &bx_loss, &by_loss,
-                n  // batch_size = 实际样本数
+                n,  // batch_size = 实际样本数
+                pos_weight
             );
             sum_box += b_loss;
             sum_cls += c_loss;

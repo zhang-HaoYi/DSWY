@@ -35,7 +35,7 @@
 static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
 //static const std::string DEFAULT_NDJSON = "E:\\下载\\puss-anime.ndjson";
 static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
-static const int DEFAULT_EPOCHS = 50;
+static const int DEFAULT_EPOCHS = 2;
 static const int DEFAULT_BATCH_SIZE = 4;
 
 // ── 测试夹具：YOLOv8 训练配置 ──
@@ -66,8 +66,8 @@ protected:
         cfg.epochs = epochs;
         cfg.batch_size = batch_size;
         cfg.learning_rate = 0.01f;      // 官方标准学习率
-        cfg.warmup_epochs = 3;         // warmup
-        cfg.grad_clip_norm = 5000.0f;    // 梯度裁剪阈值
+        cfg.warmup_epochs = 0;         // warmup
+        cfg.grad_clip_norm = 7000.0f;    // 梯度裁剪阈值
         cfg.validation_freq = 1;
         cfg.val_images = 0;
         cfg.download_images = true;

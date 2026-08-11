@@ -2848,7 +2848,8 @@ inline train_result yolov8_network::train(
                 &batch_cls_loss,
                 &batch_dfl_loss,
                 &batch_box_x_loss,
-                &batch_box_y_loss
+                &batch_box_y_loss,
+                loss_cfg.bce_cfg.pos_weight
             );
         }
 
@@ -3101,7 +3102,8 @@ inline train_result yolov8_network::train(
                     &batch_cls_loss,
                     &batch_dfl_loss,
                     &batch_box_x_loss,
-                    &batch_box_y_loss
+                    &batch_box_y_loss,
+                    loss_cfg.bce_cfg.pos_weight
                 );
             }
 
@@ -3285,7 +3287,9 @@ inline train_result yolov8_network::train(
                     val_batch_targets,
                     1.0f, 1.0f, 1.0f,
                     val_grads,
-                    loss_cfg.small_obj_cfg
+                    loss_cfg.small_obj_cfg,
+                    0, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    loss_cfg.bce_cfg.pos_weight
                 );
                 total_val_loss += vb_loss;
                 ++val_batch_count;
