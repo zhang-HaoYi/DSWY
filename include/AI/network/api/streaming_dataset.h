@@ -279,17 +279,19 @@ private:
         s.index = static_cast<int>(index);
 
         // 目标 bbox：从 COCO 标注中提取
-        // COCO bbox 格式：[x_min, y_min, width, height]（像素坐标）
-        // 输出格式：[class_id, cx, cy, bw, bh]（像素坐标）
+        // COCO bbox 格式：[x_min, y_min, width, height]（原图像素坐标）
+        // 输出格式：[class_id, cx, cy, bw, bh]（归一化 [0,1]）
         if (!images_[index].boxes.empty()) {
             const auto& box = images_[index].boxes[0];
             float x_min = box[1];
             float y_min = box[2];
             float bbox_w = box[3];
             float bbox_h = box[4];
-            float cx = x_min + bbox_w / 2.0f;
-            float cy = y_min + bbox_h / 2.0f;
-            s.target = {box[0], cx, cy, bbox_w, bbox_h};
+            float cx = (x_min + bbox_w / 2.0f) / images_[index].width;
+            float cy = (y_min + bbox_h / 2.0f) / images_[index].height;
+            float nw = bbox_w / images_[index].width;
+            float nh = bbox_h / images_[index].height;
+            s.target = {box[0], cx, cy, nw, nh};
         } else {
             s.target = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         }
