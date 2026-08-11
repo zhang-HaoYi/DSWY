@@ -1,4 +1,4 @@
-// gpu_backend.h - GPU 计算后端声明
+// gpu_device_manager.h - GPU 计算后端声明
 // 提供 GPU 加速的神经网络计算
 //
 // 功能：
@@ -39,7 +39,7 @@ enum class compute_backend {
 
 // GPU 设备信息
 struct gpu_device_info {
-    gpu_backend_type backend = gpu_backend_type::none;
+    gpu_device_manager_type backend = gpu_device_manager_type::none;
     std::string device_name;
     size_t vram_mb = 0;
     uint32_t compute_units = 0;
@@ -50,56 +50,56 @@ struct gpu_device_info {
 // ========== P1 扩展：后端选择工具函数 ==========
 
 // 获取当前平台的后端优先级列表
-inline std::vector<gpu_backend_type> get_platform_priority() {
+inline std::vector<gpu_device_manager_type> get_platform_priority() {
 #if defined(_WIN32) || defined(_WIN64)
-    return {gpu_backend_type::directx12, gpu_backend_type::opengl};
+    return {gpu_device_manager_type::directx12, gpu_device_manager_type::opengl};
 #elif defined(__APPLE__)
-    return {gpu_backend_type::metal, gpu_backend_type::opengl};
+    return {gpu_device_manager_type::metal, gpu_device_manager_type::opengl};
 #else
-    return {gpu_backend_type::vulkan, gpu_backend_type::opengl};
+    return {gpu_device_manager_type::vulkan, gpu_device_manager_type::opengl};
 #endif
 }
 
 // 检查指定后端类型是否可用
-inline bool is_backend_available(gpu_backend_type type) {
+inline bool is_backend_available(gpu_device_manager_type type) {
     switch (type) {
-        case gpu_backend_type::directx12:
+        case gpu_device_manager_type::directx12:
 #if defined(_WIN32) || defined(_WIN64)
             return true;  // Windows 始终可用
 #else
             return false;
 #endif
-        case gpu_backend_type::opengl:
+        case gpu_device_manager_type::opengl:
             return true;  // 兼容性最广，始终可用
-        case gpu_backend_type::vulkan:
-        case gpu_backend_type::metal:
+        case gpu_device_manager_type::vulkan:
+        case gpu_device_manager_type::metal:
         default:
             return false;  // 需要额外运行时检测
     }
 }
 
 // 选择当前平台最佳的可用后端
-inline gpu_backend_type select_best_backend() {
+inline gpu_device_manager_type select_best_backend() {
     auto priority = get_platform_priority();
     for (auto backend : priority) {
         if (is_backend_available(backend)) {
             return backend;
         }
     }
-    return gpu_backend_type::none;
+    return gpu_device_manager_type::none;
 }
 
 // GPU 缓冲区
-class gpu_buffer {
+class gpu_tensor {
 public:
     std::unique_ptr<rhi::buffer> buffer;
     size_t element_count = 0;
     std::vector<float> host_data;
 
-    gpu_buffer() = default;
-    ~gpu_buffer() = default;
+    gpu_tensor() = default;
+    ~gpu_tensor() = default;
 
-    gpu_buffer(gpu_buffer&& other) noexcept
+    gpu_tensor(gpu_tensor&& other) noexcept
         : buffer(std::move(other.buffer)),
           element_count(other.element_count),
           host_data(std::move(other.host_data))
@@ -107,7 +107,7 @@ public:
         other.element_count = 0;
     }
 
-    gpu_buffer& operator=(gpu_buffer&& other) noexcept {
+    gpu_tensor& operator=(gpu_tensor&& other) noexcept {
         if (this != &other) {
             buffer = std::move(other.buffer);
             element_count = other.element_count;
@@ -117,8 +117,8 @@ public:
         return *this;
     }
 
-    gpu_buffer(const gpu_buffer&) = delete;
-    gpu_buffer& operator=(const gpu_buffer&) = delete;
+    gpu_tensor(const gpu_tensor&) = delete;
+    gpu_tensor& operator=(const gpu_tensor&) = delete;
 
     size_t size_bytes() const { return element_count * sizeof(float); }
 };
@@ -133,23 +133,23 @@ struct shader_pipeline_cache_entry {
 };
 
 // GPU 后端
-class gpu_backend {
+class gpu_device_manager {
 public:
-    gpu_backend() = default;
-    ~gpu_backend() { shutdown(); }
+    gpu_device_manager() = default;
+    ~gpu_device_manager() { shutdown(); }
 
-    gpu_backend(const gpu_backend&) = delete;
-    gpu_backend& operator=(const gpu_backend&) = delete;
+    gpu_device_manager(const gpu_device_manager&) = delete;
+    gpu_device_manager& operator=(const gpu_device_manager&) = delete;
 
     // 初始化 GPU 后端
-    result<void> initialize(gpu_backend_type preferred = gpu_backend_type::none);
+    result<void> initialize(gpu_device_manager_type preferred = gpu_device_manager_type::none);
 
     // 关闭 GPU 后端
     void shutdown();
 
     // 状态查询（保持不变）
     bool is_initialized() const { return m_initialized; }
-    gpu_backend_type get_backend_type() const { return m_backend_type; }
+    gpu_device_manager_type get_backend_type() const { return m_backend_type; }
     // 获取设备指针
     rhi::device* get_device() const { return m_device.get(); }
     // 获取设备共享指针（供compute_shader_dispatcher使用）
@@ -157,27 +157,27 @@ public:
     const gpu_device_info& get_device_info() const { return m_device_info; }
 
     // 创建缓冲区
-    gpu_buffer create_buffer(size_t element_count);
+    gpu_tensor create_buffer(size_t element_count);
 
     // 数据传输
-    result<void> upload_to_gpu(gpu_buffer& buf);
-    result<void> download_from_gpu(gpu_buffer& buf);
+    result<void> upload_to_gpu(gpu_tensor& buf);
+    result<void> download_from_gpu(gpu_tensor& buf);
 
     // 矩阵乘法
     result<void> run_matmul(int M, int N, int K,
-                   gpu_buffer& A, gpu_buffer& B, gpu_buffer& C);
+                   gpu_tensor& A, gpu_tensor& B, gpu_tensor& C);
 
     // 逐元素运算
-    result<void> run_elementwise_add(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C);
-    result<void> run_elementwise_mul(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C);
+    result<void> run_elementwise_add(size_t count, gpu_tensor& A, gpu_tensor& B, gpu_tensor& C);
+    result<void> run_elementwise_mul(size_t count, gpu_tensor& A, gpu_tensor& B, gpu_tensor& C);
 
     // 激活函数
-    result<void> run_activation(size_t count, gpu_buffer& input, gpu_buffer& output, int act_type);
+    result<void> run_activation(size_t count, gpu_tensor& input, gpu_tensor& output, int act_type);
 
     // 卷积运算
     result<void> run_conv2d(int batch, int in_channels, int out_channels,
                    int height, int width, int kernel_size, int stride, int padding,
-                   gpu_buffer& input, gpu_buffer& weights, gpu_buffer& bias, gpu_buffer& output);
+                   gpu_tensor& input, gpu_tensor& weights, gpu_tensor& bias, gpu_tensor& output);
 
     // 性能基准测试
     float benchmark_matmul(int size, int iterations = 10);
@@ -198,15 +198,15 @@ private:
                                         const std::vector<rhi::descriptor_binding>& bindings);
     result<void> ensure_shader_pipeline_ready(const std::string& cache_key);
 
-    gpu_backend_type select_backend(gpu_backend_type preferred);
+    gpu_device_manager_type select_backend(gpu_device_manager_type preferred);
     bool is_dx12_available();
     bool is_opengl_available();
-    std::unique_ptr<rhi::context> create_context(gpu_backend_type type);
+    std::unique_ptr<rhi::context> create_context(gpu_device_manager_type type);
     void update_device_info();
-    static std::string backend_type_to_string(gpu_backend_type type);
+    static std::string backend_type_to_string(gpu_device_manager_type type);
 
     bool m_initialized = false;
-    gpu_backend_type m_backend_type = gpu_backend_type::none;
+    gpu_device_manager_type m_backend_type = gpu_device_manager_type::none;
     std::unique_ptr<rhi::context> m_context;
     std::shared_ptr<rhi::device> m_device;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_dispatcher;
@@ -220,30 +220,30 @@ private:
 // GPU 层数据
 class gpu_layer_data {
 public:
-    gpu_buffer weights;
-    gpu_buffer bias;
-    gpu_buffer input;
-    gpu_buffer output;
-    gpu_buffer gradients;
-    gpu_buffer weight_gradients;
-    gpu_buffer bias_gradients;
+    gpu_tensor weights;
+    gpu_tensor bias;
+    gpu_tensor input;
+    gpu_tensor output;
+    gpu_tensor gradients;
+    gpu_tensor weight_gradients;
+    gpu_tensor bias_gradients;
 
     size_t input_size = 0;
     size_t output_size = 0;
     size_t weight_size = 0;
 
-    void upload_weights(gpu_backend& backend) {
+    void upload_weights(gpu_device_manager& backend) {
         backend.upload_to_gpu(weights);
         if (bias.buffer) {
             backend.upload_to_gpu(bias);
         }
     }
 
-    void download_output(gpu_backend& backend) {
+    void download_output(gpu_device_manager& backend) {
         backend.download_from_gpu(output);
     }
 
-    void download_gradients(gpu_backend& backend) {
+    void download_gradients(gpu_device_manager& backend) {
         backend.download_from_gpu(weight_gradients);
         if (bias_gradients.buffer) {
             backend.download_from_gpu(bias_gradients);
@@ -259,10 +259,10 @@ public:
         return mgr;
     }
 
-    result<void> initialize(gpu_backend_type preferred = gpu_backend_type::none);
+    result<void> initialize(gpu_device_manager_type preferred = gpu_device_manager_type::none);
     void shutdown();
 
-    gpu_backend& get_backend() { return m_backend; }
+    gpu_device_manager& get_backend() { return m_backend; }
     bool is_initialized() const { return m_initialized; }
 
     std::string get_info() const;
@@ -274,9 +274,13 @@ private:
     gpu_compute_manager(const gpu_compute_manager&) = delete;
     gpu_compute_manager& operator=(const gpu_compute_manager&) = delete;
 
-    gpu_backend m_backend;
+    gpu_device_manager m_backend;
     bool m_initialized = false;
 };
+
+// ========== 向后兼容别名 ==========
+using gpu_backend [[deprecated("Use gpu_device_manager")]] = gpu_device_manager;
+using gpu_buffer [[deprecated("Use gpu_tensor")]] = gpu_tensor;
 
 }
 }
