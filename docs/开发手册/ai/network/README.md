@@ -1,6 +1,6 @@
 # AI/network 模块开发手册
 
-**版本**: 1.8.0  
+**版本**: 1.15.0  
 **最后更新**: 2026-08-11  
 **对应代码**: `include/AI/network/` + `src/AI/`
 
@@ -162,6 +162,7 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.15.0 | 2026-08-11 | train_batch() API 抽离：从 yolov8_network::train() 提取单 batch 训练逻辑（forward→loss→backward→update），旧 train() 标记 deprecated；train_loop 流式架构重构：直接调 train_batch() 避免 epoch/batch 双重循环；epoch/batch 日志分层输出；train_result 新增 fwd_time_seconds/bwd_time_seconds；epoch_display_total_ 全局 epoch 显示 |
 | 1.14.0 | 2026-08-11 | 模型保存格式路由：YOLOv8支持.pt格式保存（魔数YOLOV8PT+元数据+权重二进制）；`full_training_config`新增`model_format`/`save_formats`字段；`yolov8_network::save/load`根据文件扩展名自动路由 |
 | 1.8.0 | 2026-08-11 | 图像保存路由架构（`image_save_router`）：OpenCV 全面替代 stb_image；CSV 数据流记录；路由分配机制（YOLOv8兼容层/OpenCV直接） |
 | 1.7.0 | 2026-07-30 | 推理后处理配置化（`conf_threshold`/`iou_threshold`/`max_detections`）；训练 Loss 三分类拆分（Box/Cls/Dfl）；CSV 和日志输出分量 loss |

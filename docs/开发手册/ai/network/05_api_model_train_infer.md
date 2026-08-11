@@ -639,7 +639,97 @@ struct training_history {
 
 ---
 
-## 5.10 黑盒训练配置 (`full_training_config`)
+## 5.10 YOLOv8 训练 API（train_batch）
+
+### 5.10.1 架构概述
+
+YOLOv8 训练采用 **train_loop + train_batch** 分层架构：
+
+```
+full_trainer::train_loop()          ← epoch 循环 + 流式 batch 加载 + 验证 + 日志
+  └─ for each epoch:
+       └─ for each batch (流式):
+            yolo->train_batch(inputs, targets, lr)   ← 单 batch: forward→loss→backward→update
+```
+
+**设计原则**：
+- `train_loop` 拥有 epoch 和 batch 循环，控制流式数据加载（防 OOM）
+- `train_batch()` 是纯计算方法，不含 epoch 循环和 state 管理
+- 旧 `train()` 接口保留（标记 deprecated），内部调 `train_batch()` 循环
+
+### 5.10.2 train_batch API
+
+```cpp
+// 单 batch 训练（无 epoch 循环，无 state 管理）
+train_result train_batch(
+    const std::vector<std::vector<float>>& inputs,   // [batch_size] 个样本
+    const std::vector<std::vector<float>>& targets,  // [batch_size] 个目标
+    float learning_rate
+);
+```
+
+**返回值 train_result 新增字段**：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `fwd_time_seconds` | float | 前向传播耗时 |
+| `bwd_time_seconds` | float | 反向传播 + 权重更新耗时 |
+| `total_time_seconds` | float | 总耗时（fwd + loss + bwd + update） |
+
+**内部流程**：
+```
+1. 前向传播：forward_batch(inputs) → batch_predictions
+2. 损失计算：compute_yolov8_loss_batch_with_raw() → loss + grads
+3. 梯度裁剪：clip by max_grad_norm_
+4. 反向传播：backward_dag(grads)
+5. 权重更新：weight_update_dag(lr)
+```
+
+### 5.10.3 train_loop 流式架构
+
+```cpp
+// full_trainer::train_loop() 核心逻辑
+for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
+    // 设置全局 epoch 信息（供日志显示）
+    yolo->set_epoch_offset(epoch);
+    yolo->set_epoch_display_total(cfg.epochs);
+    yolo->set_current_epoch(epoch);
+
+    // 流式 batch 训练
+    for (size_t bi = 0; bi < dataset_size; bi += cfg.batch_size) {
+        auto batch = streaming_ds.get(shuffled_indices[bi]);
+        res = yolo->train_batch(batch.inputs, batch.targets, current_lr);
+        // 日志：[1/15] Epoch 1/6 loss=24.28 fwd=41.0s bwd=51.9s
+    }
+
+    // Epoch 汇总
+    // 日志：Epoch 1/6 | avg_loss=... | 93.0s | lr=0.01
+}
+```
+
+**状态管理**：
+- `train_loop` 在 epoch 循环前设 `set_training_mode(true)`
+- 循环后恢复 `set_training_mode(false)`
+- `train_batch()` 不管理 state，由调用方负责
+
+### 5.10.4 旧接口（deprecated）
+
+```cpp
+// [deprecated] 请改用 train_batch() + 外部 epoch 循环
+[[deprecated("请使用 train_batch() + 外部 epoch 循环")]]
+train_result train(inputs, targets, epochs, lr);
+
+// [deprecated] 5 参数版本同理
+[[deprecated("请使用 train_batch() + 外部 epoch 循环")]]
+train_result train(train_inputs, train_targets, val_inputs, val_targets,
+                   epochs, lr, batch_size, on_epoch_end, on_batch_end);
+```
+
+旧接口保留供 `network::fit()` 兼容调用，内部用 `#pragma warning` 抑制 deprecated 警告。
+
+---
+
+## 5.11 黑盒训练配置 (`full_training_config`)
 
 `full_training_config` 是 `network::train_from_config()` 的输入参数，调用者只需设置此结构体，网络内部自行完成全部训练流程（数据加载、训练循环、验证、模型保存、可视化）。
 
@@ -728,7 +818,7 @@ else                                        → CONSTANT（固定学习率）
 
 ---
 
-## 5.11 模型序列化 (`model_io.h`)
+## 5.12 模型序列化 (`model_io.h`)
 
 ### 5.11.1 model_serializer
 
@@ -850,7 +940,7 @@ public:
 
 ---
 
-## 5.8 YOLOv8 训练 Loss 说明
+## 5.13 YOLOv8 训练 Loss 说明
 
 ### 当前实现（v1.13.2+）
 
