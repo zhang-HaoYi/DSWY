@@ -552,6 +552,7 @@ inline train_result network::fit(
         result.box_y_loss = train_result.box_y_loss;
         result.cls_loss = train_result.cls_loss;
         result.dfl_loss = train_result.dfl_loss;
+        result.actual_lr = train_result.actual_lr;
         result.success = train_result.success;
         result.total_time_seconds = train_result.total_time_seconds;
         result.error_message = train_result.error_message;
