@@ -1811,6 +1811,20 @@ public:
             gt_boxes[i][3] = cy + h / 2.0f;
         }
 
+        // 反归一化 GT 框到像素空间（targets 是 [0,1] 归一化坐标，pred_boxes 是像素坐标）
+        // img_size = feature_map_width × stride（第一个 scale）
+        if (!input_shapes.empty() && !strides.empty()) {
+            float img_size = static_cast<float>(std::get<2>(input_shapes[0])) * static_cast<float>(strides[0]);
+            if (img_size > 0.0f) {
+                for (int i = 0; i < target_num; ++i) {
+                    gt_boxes[i][0] *= img_size;
+                    gt_boxes[i][1] *= img_size;
+                    gt_boxes[i][2] *= img_size;
+                    gt_boxes[i][3] *= img_size;
+                }
+            }
+        }
+
         // --- 第一遍：所有 anchor decode，构建 pred_boxes + pred_scores 供 TAA ---
 
         // 数值安全：clamp raw logits 副本，防止 exp/sigmoid 溢出
