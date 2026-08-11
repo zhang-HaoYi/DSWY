@@ -229,6 +229,11 @@ public:
     // 获取 forward_batch 保存的完整 batch 输出大小（供 backward_dag 构造梯度）
     size_t get_last_batch_output_size() const { return last_batch_output_.size(); }
 
+    // 获取 forward_token_ 预算（用于内存监控）
+    size_t get_forward_token_budget() const {
+        return forward_token_ ? forward_token_->budget() : 0;
+    }
+
 private:
     // 计算前向传播内存预算（优化版）
     size_t calculate_forward_budget(int batch_size) const {

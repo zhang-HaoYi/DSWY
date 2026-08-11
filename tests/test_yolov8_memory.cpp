@@ -108,6 +108,11 @@ DEBUG_TEST_F(yolov8_memory_fixture, forward_token_budget_reasonable) {
     DEBUG_EXPECT_TRUE(!predictions.empty());
     DEBUG_EXPECT_TRUE(!predictions.back().empty());
 
+    // 验证 forward_token_ 预算合理（非零）
+    size_t token_budget = network_.get_forward_token_budget();
+    print(MES::_inf, "  forward_token_ 预算: {} bytes", token_budget);
+    DEBUG_EXPECT_GT(token_budget, 0u);
+
     print(MES::_inf, "  [PASS] 前向传播完成，输出大小: {}", predictions.back().size());
 }
 
