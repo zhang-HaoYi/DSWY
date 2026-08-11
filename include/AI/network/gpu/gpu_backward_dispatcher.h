@@ -13,6 +13,7 @@
 
 #include "gpu_backend.h"  // gpu_device_manager, gpu_tensor
 #include "shaders/shader_registry.h"  // 着色器注册表
+#include "../core/error.h"  // network_error
 #include "../../../rhi/compute_shader.h"
 #include "../../../rhi/device.h"
 #include "../../../message/print.hpp"
@@ -173,9 +174,9 @@ inline result<gpu_tensor> gpu_backward_dispatcher::create_and_upload(
     gpu_tensor buf = device_mgr_->create_buffer(data.size());
     buf.host_data = data;
     if (auto r = device_mgr_->upload_to_gpu(buf); !r.ok()) {
-        return r.error();
+        return result<gpu_tensor>::failure(r.error());
     }
-    return buf;
+    return result<gpu_tensor>::success(std::move(buf));
 }
 
 inline result<void> gpu_backward_dispatcher::execute_shader(
@@ -196,13 +197,31 @@ inline result<void> gpu_backward_dispatcher::execute_shader(
     config.name = name;
     config.push_constants = push_constants;
     
-    // 转换为rhi::buffer指针数组
-    std::vector<rhi::buffer*> rhi_buffers;
-    for (auto* buf : buffers) {
-        rhi_buffers.push_back(buf->buffer.get());
+    // 设置着色器
+    if (!dispatcher_->set_shader(config)) {
+        return result<void>::failure(network_error::gpu_unavailable, "set_shader failed: " + name);
     }
     
-    return dispatcher_->dispatch(config, bindings, rhi_buffers, dims);
+    // 创建描述符集
+    if (!dispatcher_->create_and_bind_descriptor_set(bindings)) {
+        return result<void>::failure(network_error::gpu_unavailable, "create_and_bind_descriptor_set failed: " + name);
+    }
+    
+    // 绑定缓冲区
+    for (size_t i = 0; i < buffers.size() && i < bindings.size(); i++) {
+        dispatcher_->bind_buffer(static_cast<uint32_t>(i), &buffers[i]->buffer);
+    }
+    
+    // 设置push constants
+    dispatcher_->set_push_constants(push_constants);
+    
+    // 执行dispatch
+    auto dispatch_result = dispatcher_->dispatch(dims);
+    if (!dispatch_result.is_valid()) {
+        return result<void>::failure(network_error::gpu_unavailable, "dispatch failed: " + name + " - " + dispatch_result.error_message);
+    }
+    
+    return result<void>::success();
 }
 
 // ==================== Conv2d Backward ====================
@@ -222,13 +241,13 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
     
     // 上传共享数据
     auto input_buf = create_and_upload(input);
-    if (!input_buf.ok()) return input_buf.error();
+    if (!input_buf.ok()) return result<void>::failure(input_buf.error());
     
     auto weights_buf = create_and_upload(weights);
-    if (!weights_buf.ok()) return weights_buf.error();
+    if (!weights_buf.ok()) return result<void>::failure(weights_buf.error());
     
     auto grad_out_buf = create_and_upload(grad_output);
-    if (!grad_out_buf.ok()) return grad_out_buf.error();
+    if (!grad_out_buf.ok()) return result<void>::failure(grad_out_buf.error());
     
     // 分配输出缓冲区
     gpu_tensor grad_in_buf = device_mgr_->create_buffer(grad_input.size());
@@ -370,10 +389,10 @@ inline result<void> gpu_backward_dispatcher::dispatch_maxpool_backward(
     auto start = std::chrono::high_resolution_clock::now();
     
     auto input_buf = create_and_upload(input);
-    if (!input_buf.ok()) return input_buf.error();
+    if (!input_buf.ok()) return result<void>::failure(input_buf.error());
     
     auto grad_out_buf = create_and_upload(grad_output);
-    if (!grad_out_buf.ok()) return grad_out_buf.error();
+    if (!grad_out_buf.ok()) return result<void>::failure(grad_out_buf.error());
     
     gpu_tensor grad_in_buf = device_mgr_->create_buffer(grad_input.size());
     std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
@@ -444,7 +463,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_avgpool_backward(
     auto start = std::chrono::high_resolution_clock::now();
     
     auto grad_out_buf = create_and_upload(grad_output);
-    if (!grad_out_buf.ok()) return grad_out_buf.error();
+    if (!grad_out_buf.ok()) return result<void>::failure(grad_out_buf.error());
     
     gpu_tensor grad_in_buf = device_mgr_->create_buffer(grad_input.size());
     std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
@@ -485,8 +504,6 @@ inline result<void> gpu_backward_dispatcher::dispatch_avgpool_backward(
         }
     }
     stats_.total_tiles += num_tiles;
-        return ok;
-    }
     
     if (auto r = device_mgr_->download_from_gpu(grad_in_buf); !r.ok()) return r;
     grad_input = grad_in_buf.host_data;
@@ -510,10 +527,10 @@ inline result<void> gpu_backward_dispatcher::dispatch_activation_backward(
     auto start = std::chrono::high_resolution_clock::now();
     
     auto input_buf = create_and_upload(input);
-    if (!input_buf.ok()) return input_buf.error();
+    if (!input_buf.ok()) return result<void>::failure(input_buf.error());
     
     auto grad_out_buf = create_and_upload(grad_output);
-    if (!grad_out_buf.ok()) return grad_out_buf.error();
+    if (!grad_out_buf.ok()) return result<void>::failure(grad_out_buf.error());
     
     gpu_tensor grad_in_buf = device_mgr_->create_buffer(element_count);
     
@@ -569,19 +586,19 @@ inline result<void> gpu_backward_dispatcher::dispatch_batchnorm_backward(
     auto start = std::chrono::high_resolution_clock::now();
     
     auto input_buf = create_and_upload(input);
-    if (!input_buf.ok()) return input_buf.error();
+    if (!input_buf.ok()) return result<void>::failure(input_buf.error());
     
     auto grad_out_buf = create_and_upload(grad_output);
-    if (!grad_out_buf.ok()) return grad_out_buf.error();
+    if (!grad_out_buf.ok()) return result<void>::failure(grad_out_buf.error());
     
     auto gamma_buf = create_and_upload(gamma);
-    if (!gamma_buf.ok()) return gamma_buf.error();
+    if (!gamma_buf.ok()) return result<void>::failure(gamma_buf.error());
     
     auto mean_buf = create_and_upload(mean);
-    if (!mean_buf.ok()) return mean_buf.error();
+    if (!mean_buf.ok()) return result<void>::failure(mean_buf.error());
     
     auto var_buf = create_and_upload(variance);
-    if (!var_buf.ok()) return var_buf.error();
+    if (!var_buf.ok()) return result<void>::failure(var_buf.error());
     
     gpu_tensor grad_in_buf = device_mgr_->create_buffer(element_count);
     gpu_tensor grad_gamma_buf = device_mgr_->create_buffer(num_features);
@@ -666,7 +683,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_elementwise_add_backward(
     
     // Elementwise add的backward: grad_a = grad_b = grad_output
     auto grad_out_buf = create_and_upload(grad_output);
-    if (!grad_out_buf.ok()) return grad_out_buf.error();
+    if (!grad_out_buf.ok()) return result<void>::failure(grad_out_buf.error());
     
     gpu_tensor grad_a_buf = device_mgr_->create_buffer(element_count);
     gpu_tensor grad_b_buf = device_mgr_->create_buffer(element_count);

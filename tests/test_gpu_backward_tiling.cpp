@@ -7,7 +7,7 @@
 
 using namespace AI::network;
 
-TEST(GPU_Backward_Tiling, Conv2d_backward_basic) {
+DEBUG_TEST(GPU_Backward_Tiling, Conv2d_backward_basic) {
     // 1. 初始化
     gpu::gpu_device_manager device_mgr;
     auto init_result = device_mgr.initialize(gpu::gpu_backend_type::opengl);
@@ -41,16 +41,16 @@ TEST(GPU_Backward_Tiling, Conv2d_backward_basic) {
         grad_input, grad_weights, grad_bias,
         batch, in_ch, out_ch, h, w, k, s, p, out_h, out_w);
     
-    ASSERT_TRUE(result.ok());
+    DEBUG_EXPECT_TRUE(result.ok());
     
     // 4. 验证结果非零
     float grad_input_sum = 0.0f;
     for (auto v : grad_input) grad_input_sum += std::abs(v);
-    EXPECT_GT(grad_input_sum, 0.0f);
+    DEBUG_EXPECT_GT(grad_input_sum, 0.0f);
     
     float grad_weights_sum = 0.0f;
     for (auto v : grad_weights) grad_weights_sum += std::abs(v);
-    EXPECT_GT(grad_weights_sum, 0.0f);
+    DEBUG_EXPECT_GT(grad_weights_sum, 0.0f);
     
     // 5. 打印统计
     auto& stats = dispatcher.get_stats();
@@ -60,7 +60,7 @@ TEST(GPU_Backward_Tiling, Conv2d_backward_basic) {
     print(MES::_inf, "<GPU_Backward_Test>   gpu_time: {:.2f} ms", stats.total_gpu_time_ms);
 }
 
-TEST(GPU_Backward_Tiling, MaxPool_backward_basic) {
+DEBUG_TEST(GPU_Backward_Tiling, MaxPool_backward_basic) {
     gpu::gpu_device_manager device_mgr;
     if (!device_mgr.initialize(gpu::gpu_backend_type::opengl).ok()) {
         print(MES::_war, "<GPU_Backward_Test> GPU不可用，跳过MaxPool测试");
@@ -84,14 +84,14 @@ TEST(GPU_Backward_Tiling, MaxPool_backward_basic) {
         input, grad_output, grad_input,
         channels, h, w, pool_size, stride, out_h, out_w);
     
-    ASSERT_TRUE(result.ok());
+    DEBUG_EXPECT_TRUE(result.ok());
     
     float sum = 0.0f;
     for (auto v : grad_input) sum += std::abs(v);
-    EXPECT_GT(sum, 0.0f);
+    DEBUG_EXPECT_GT(sum, 0.0f);
 }
 
-TEST(GPU_Backward_Tiling, Activation_backward_basic) {
+DEBUG_TEST(GPU_Backward_Tiling, Activation_backward_basic) {
     gpu::gpu_device_manager device_mgr;
     if (!device_mgr.initialize(gpu::gpu_backend_type::opengl).ok()) {
         print(MES::_war, "<GPU_Backward_Test> GPU不可用，跳过Activation测试");
@@ -111,14 +111,14 @@ TEST(GPU_Backward_Tiling, Activation_backward_basic) {
     auto result = dispatcher.dispatch_activation_backward(
         input, grad_output, grad_input, element_count, 0, 0.01f); // ReLU
     
-    ASSERT_TRUE(result.ok());
+    DEBUG_EXPECT_TRUE(result.ok());
     
     float sum = 0.0f;
     for (auto v : grad_input) sum += std::abs(v);
-    EXPECT_GT(sum, 0.0f);
+    DEBUG_EXPECT_GT(sum, 0.0f);
 }
 
-TEST(GPU_Backward_Tiling, Large_image_no_TDR) {
+DEBUG_TEST(GPU_Backward_Tiling, Large_image_no_TDR) {
     // 测试大图像不会触发TDR
     gpu::gpu_device_manager device_mgr;
     if (!device_mgr.initialize(gpu::gpu_backend_type::opengl).ok()) {
@@ -146,7 +146,7 @@ TEST(GPU_Backward_Tiling, Large_image_no_TDR) {
         channels, h, w, pool_size, stride, out_h, out_w);
     
     // 应该成功，不应超时
-    ASSERT_TRUE(result.ok());
+    DEBUG_EXPECT_TRUE(result.ok());
     
     auto& stats = dispatcher.get_stats();
     print(MES::_inf, "<GPU_Backward_Test> 大图像测试统计:");
@@ -154,7 +154,7 @@ TEST(GPU_Backward_Tiling, Large_image_no_TDR) {
     print(MES::_inf, "<GPU_Backward_Test>   gpu_time: {:.2f} ms", stats.total_gpu_time_ms);
 }
 
-TEST(GPU_Backward_Tiling, Elementwise_add_backward) {
+DEBUG_TEST(GPU_Backward_Tiling, Elementwise_add_backward) {
     gpu::gpu_device_manager device_mgr;
     if (!device_mgr.initialize(gpu::gpu_backend_type::opengl).ok()) return;
     
@@ -169,15 +169,15 @@ TEST(GPU_Backward_Tiling, Elementwise_add_backward) {
     auto result = dispatcher.dispatch_elementwise_add_backward(
         grad_output, grad_a, grad_b, element_count);
     
-    ASSERT_TRUE(result.ok());
+    DEBUG_EXPECT_TRUE(result.ok());
     
     // grad_a和grad_b都应该等于grad_output
     for (size_t i = 0; i < element_count; i++) {
-        EXPECT_FLOAT_EQ(grad_a[i], 1.0f);
-        EXPECT_FLOAT_EQ(grad_b[i], 1.0f);
+        DEBUG_EXPECT_FLOAT_EQ(grad_a[i], 1.0f, 1e-6f);
+        DEBUG_EXPECT_FLOAT_EQ(grad_b[i], 1.0f, 1e-6f);
     }
 }
 
 int main() {
-    return debug::test::run_all();
+    return debug::test::run_all_tests();
 }
