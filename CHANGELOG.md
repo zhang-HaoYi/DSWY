@@ -18,6 +18,11 @@
 ### 🔧 代码改进
 - **gpu_backend重命名**：`gpu_backend` → `gpu_device_manager`，`gpu_buffer` → `gpu_tensor`，保留deprecated别名
 - **RHI直连路径**：backward dispatcher直接使用RHI设备和compute_shader_dispatcher
+- **GL着色器uniform命名修复**：所有shaders/下GLSL头文件uniform改为`push_constant_1_N`格式，修复OpenGL后端uniform值永远为0导致着色器输出全零的问题（与DX12 push constants对齐问题同类根因）
+- **shader_registry约束文档**：在shader_registry.h和06_api_gpu_compatible_rl.md中记录GL计算着色器uniform命名规则和类型限制
+- **elementwise_add_backward改CPU**：纯拷贝操作无GPU加速意义，改为CPU memcpy
+- **新增test_shader_individual.cpp**：逐着色器RHI管线验证测试（6项），覆盖simple/copy/activation/pool/conv2d所有backward着色器
+- **test_gpu_backward_tiling改为sum验证**：防逐元素EXPECT输出导致OOM
 - **CPU自动回退**：GPU失败时自动回退CPU并打印`<GPU_Backward_Dispatcher>` MES::_war级日志
 - **统一分块策略**：conv/pool/activation/norm/elementwise均使用相同tiling框架
 

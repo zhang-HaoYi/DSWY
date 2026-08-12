@@ -395,3 +395,130 @@ for (int episode = 0; episode < 1000; ++episode) {
 agent.set_exploration_rate(0.0f);  // 关闭探索
 auto best_action = agent.choose_action(current_state);
 ```
+
+---
+
+## 6.4 Backward GPU 加速 (`gpu/gpu_backward_dispatcher.h`)
+
+### 6.4.1 架构
+
+Forward 保持 CPU（已验证正确），backward 通过 GPU 加速。
+
+```
+backward_dag()
+    │
+    ▼
+compatible_gpu_backend (集成层)
+    │
+    ▼
+gpu_backward_dispatcher (分块调度器)
+    ├── dispatch_conv2d_backward()     // 按通道分片，3次dispatch（grad_input/weights/bias）
+    ├── dispatch_maxpool_backward()    // 按元素数分块
+    ├── dispatch_avgpool_backward()    // 按元素数分块
+    ├── dispatch_activation_backward() // 按元素数分块
+    ├── dispatch_batchnorm_backward()
+    ├── dispatch_layernorm_backward()
+    └── dispatch_elementwise_add_backward()  // CPU memcpy（纯拷贝无GPU加速意义）
+         │
+         ▼
+    rhi::compute_shader_dispatcher (step-by-step接口)
+         │
+         ▼
+    shaders/ 着色器文件夹（7个独立GLSL头文件）
+```
+
+### 6.4.2 TDR 防护
+
+Windows TDR（Timeout Detection and Recovery）约 2 秒超时。大图 compute shader 执行超时触发 GPU 重置。
+
+**分块策略**：`MAX_ELEMENTS_PER_TILE = 16 * 1024 * 1024`（16M 元素），通用元素数阈值分块。所有 backward 操作按此阈值分 tile dispatch。
+
+### 6.4.3 GPU 失败回退
+
+每个 dispatch 方法内部 try GPU，失败时自动回退 CPU 并打印 `MES::_war` 日志。
+
+### 6.4.4 RHI step-by-step 接口
+
+```cpp
+// 1. 设置着色器
+dispatcher->set_shader(config);
+// 2. 创建描述符集
+dispatcher->create_and_bind_descriptor_set(bindings);
+// 3. 绑定缓冲区
+dispatcher->bind_buffer(binding_index, &buffer_ptr);
+// 4. 设置推送常量
+dispatcher->set_push_constants(push_constants);
+// 5. 执行调度
+auto result = dispatcher->dispatch(dims);
+```
+
+---
+
+## 6.5 GL 计算着色器约束（重要）
+
+### 6.5.1 uniform 命名规则
+
+**所有 GL 计算着色器的 uniform 必须命名为 `push_constant_1_N`（N=0,1,2,...）格式。**
+
+根因：`gl_command.h` 的 `set_compute_root_constants` 通过以下代码设置 uniform：
+
+```cpp
+// gl_command.h:487
+GLint location = glGetUniformLocation(program,
+    ("push_constant_" + std::to_string(binding_index) + "_" + std::to_string(i)).c_str());
+```
+
+其中 `binding_index` 固定为 1（来自 `compute_shader.h:369`），所以查找的名称固定为 `push_constant_1_0`、`push_constant_1_1`...
+
+如果 uniform 命名不匹配，`glGetUniformLocation` 返回 -1，该值永远为 0，着色器无效但不会报错。
+
+### 6.5.2 uniform 类型限制
+
+**所有 uniform 必须声明为 `int` 类型**，即使语义上是 float。
+
+原因：`set_compute_root_constants` 内部只调用 `glProgramUniform1i`，不支持 float。
+
+**float 值的处理方式**：
+
+```cpp
+// C++ 端：float → uint32 位拷贝
+uint32_t alpha_bits;
+std::memcpy(&alpha_bits, &alpha, sizeof(float));
+// push_constants = {N, act_type, alpha_bits}
+```
+
+```glsl
+// GLSL 端：int → float 转换
+uniform int push_constant_1_2; // alpha (float 的 uint32 位表示)
+float alpha = intBitsToFloat(push_constant_1_2);
+```
+
+### 6.5.3 完整示例
+
+```glsl
+#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Input  { float data_in[]; };
+layout(std430, binding = 1) buffer Output { float data_out[]; };
+
+// 【必须】push_constant_1_N 格式，全部 int 类型
+uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_1; // act_type
+uniform int push_constant_1_2; // alpha (float 的 uint32 位)
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(push_constant_1_0)) return;
+    float alpha = intBitsToFloat(push_constant_1_2);
+    // ... 计算逻辑 ...
+}
+```
+
+### 6.5.4 新建着色器检查清单
+
+编写新的 GL 计算着色器时：
+
+1. [ ] uniform 命名为 `push_constant_1_0`, `push_constant_1_1`, ...（不使用语义化名称）
+2. [ ] 所有 uniform 类型为 `int`（float 用 `intBitsToFloat()` 转换）
+3. [ ] C++ 端 push_constants 向量顺序与 uniform 索引一一对应
+4. [ ] float 值通过 `std::memcpy` 转为 `uint32_t` 传递
