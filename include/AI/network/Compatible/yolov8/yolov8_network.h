@@ -3133,9 +3133,7 @@ inline train_result yolov8_network::train(
         float epoch_loss = 0.0f;
         auto epoch_start = std::chrono::high_resolution_clock::now();
 
-        // ========== 阶段1：批量前向传播（单调度器 + 算子内并行）==========
-        // GPU前向：CONV层走GPU shader，其他层走CPU
-        // CPU前向：DAG并行调度
+        // ========== 阶段1：批量前向传播 ==========
         std::vector<std::vector<float>> batch_predictions;
         if (use_gpu_forward()) {
             batch_predictions = forward_gpu_sequential(inputs, batch_size);
