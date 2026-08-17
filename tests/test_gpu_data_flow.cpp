@@ -279,7 +279,7 @@ DEBUG_TEST_F(gpu_data_flow_fixture, cpu_baseline) {
 
     auto start_time = std::chrono::high_resolution_clock::now();
 
-    auto result = run_training("cpu", 1, 4);
+    auto result = run_training("cpu", 2, 4);
 
     auto end_time = std::chrono::high_resolution_clock::now();
     float elapsed = std::chrono::duration<float>(end_time - start_time).count();
@@ -287,7 +287,7 @@ DEBUG_TEST_F(gpu_data_flow_fixture, cpu_baseline) {
     DEBUG_EXPECT_TRUE(result.success);
     if (result.success) {
         DEBUG_EXPECT_GT(result.final_loss, 0.0f);
-        print(MES::_inf, "<DataFlow> CPU基线训练完成:");
+        print(MES::_inf, "<DataFlow> CPU基线训练（2轮训练）完成:");
         print(MES::_inf, "<DataFlow>   最终损失: {:.6f}", result.final_loss);
         print(MES::_inf, "<DataFlow>   耗时: {:.2f}s", elapsed);
     } else {
