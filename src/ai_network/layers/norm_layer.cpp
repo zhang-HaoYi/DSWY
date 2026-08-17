@@ -26,7 +26,7 @@ void batch_norm_layer::set_training(bool mode) {
     training = mode;
 }
 
-void batch_norm_layer::forward(const std::vector<float>& batch_input, int batch_size, int spatial) {
+void batch_norm_layer::forward(const core::aligned_vector<float>& batch_input, int batch_size, int spatial) {
     spatial_size = spatial;
 
     int total_size = batch_size * num_features * spatial_size;
@@ -99,7 +99,7 @@ void batch_norm_layer::forward(const std::vector<float>& batch_input, int batch_
     }
 }
 
-void batch_norm_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size) {
+void batch_norm_layer::backward(const core::aligned_vector<float>& dout, core::aligned_vector<float>* din, int batch_size) {
     // 推理模式：用 running statistics
     if (!training) {
         if (din) {
@@ -182,7 +182,7 @@ void dropout_layer::set_training(bool mode) {
     training = mode;
 }
 
-void dropout_layer::forward(const std::vector<float>& batch_input, int batch_size) {
+void dropout_layer::forward(const core::aligned_vector<float>& batch_input, int batch_size) {
     output.resize(batch_input.size());
 
     if (training) {
@@ -201,7 +201,7 @@ void dropout_layer::forward(const std::vector<float>& batch_input, int batch_siz
     }
 }
 
-void dropout_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size) {
+void dropout_layer::backward(const core::aligned_vector<float>& dout, core::aligned_vector<float>* din, int batch_size) {
     if (!din) return;
 
     din->resize(dout.size());
