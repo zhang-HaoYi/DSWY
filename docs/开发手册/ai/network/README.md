@@ -1,7 +1,7 @@
 # AI/network 模块开发手册
 
-**版本**: 1.15.0  
-**最后更新**: 2026-08-11  
+**版本**: 1.16.0  
+**最后更新**: 2026-08-17  
 **对应代码**: `include/AI/network/` + `src/AI/`
 
 ---
@@ -13,6 +13,7 @@ AI/network 是 My_lib 的神经网络计算核心模块，提供从张量运算�
 ### 功能特性
 
 - **四层架构**: 核心数学库 → 网络层 → 网络模型 → 统一 API
+- **32字节内存对齐**: aligned_allocator + aligned_vector，保证AVX指令集数据对齐要求
 - **双后端 (CPU/GPU)**: 每层内部实现 CPU fallback + RHI 计算着色器加速
 - **工厂注册**: `network_factory` 基于字符串注册，运行时动态创建
 - **统一 API**: `AI::network::network` 链式构建 + `fit()`/`predict()`/`save()`/`load()`
@@ -29,6 +30,7 @@ include/AI/network/           # 公有头文件（~68 个）
 ├── network.h                 # 总入口（包含所有子模块）
 ├── core/                     # 核心数学基础
 │   ├── tensor.h              # 张量数据结构与运算
+│   ├── aligned_allocator.h   # 32字节对齐内存分配器（AVX优化）
 │   ├── activate.h            # 激活函数族
 │   ├── loss.h                # 损失函数族
 │   ├── optimizer.h           # 优化器 + LR 调度器
@@ -162,6 +164,7 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.16.0 | 2026-08-17 | 32字节内存对齐重构：aligned_allocator分配器模板、aligned_vector类型别名、全面替换所有计算向量（conv/dense/norm/loss/optimizer + YOLOv8兼容层）、GEMM/im2col AVX运行时对齐检测兜底 |
 | 1.15.0 | 2026-08-11 | train_batch() API 抽离：从 yolov8_network::train() 提取单 batch 训练逻辑（forward→loss→backward→update），旧 train() 标记 deprecated；train_loop 流式架构重构：直接调 train_batch() 避免 epoch/batch 双重循环；epoch/batch 日志分层输出；train_result 新增 fwd_time_seconds/bwd_time_seconds；epoch_display_total_ 全局 epoch 显示 |
 | 1.14.0 | 2026-08-11 | 模型保存格式路由：YOLOv8支持.pt格式保存（魔数YOLOV8PT+元数据+权重二进制）；`full_training_config`新增`model_format`/`save_formats`字段；`yolov8_network::save/load`根据文件扩展名自动路由 |
 | 1.8.0 | 2026-08-11 | 图像保存路由架构（`image_save_router`）：OpenCV 全面替代 stb_image；CSV 数据流记录；路由分配机制（YOLOv8兼容层/OpenCV直接） |

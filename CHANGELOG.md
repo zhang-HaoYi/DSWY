@@ -2,8 +2,31 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.7
-**更新日期**: 2026-08-11
+**最新版本**: 1.13.8
+**更新日期**: 2026-08-17
+
+---
+
+## [2026-08-17] - **AI网络模块32字节内存对齐重构**
+
+### 🚀 新功能
+- **aligned_allocator**：新建32字节对齐内存分配器模板，支持 MSVC (`_aligned_malloc`/`_aligned_free`) 和 POSIX (`posix_memalign`/`free`)，含 `std::allocator_traits` 兼容的 `rebind` 和类型别名
+- **aligned_vector**：`core::aligned_vector<T>` 类型别名，直接用于 `std::vector<T, aligned_allocator<T, 32>>`，保证32字节对齐
+
+### 🔧 代码改进
+- **全面类型替换**：AI网络模块所有计算向量从 `std::vector<float>` 改为 `core::aligned_vector<float>`，覆盖：
+  - 核心层：conv2d_layer、dense_layer、batch_norm_layer、dropout_layer、optimizer、loss 函数
+  - YOLOv8兼容层：c2f_layer、sppf_layer、detect_head、concat_layer、upsample_layer、yolov8_network
+  - API层：native_network、metrics 边界转换
+- **GEMM AVX对齐检测**：`gemm_micro_kernel_avx` 添加运行时32字节对齐检测，数据对齐时使用 `_mm256_load_ps`/`_mm256_store_ps`，否则回退到 `_mm256_loadu_ps`/`_mm256_storeu_ps`
+- **im2col AVX对齐检测**：`im2col_avx` 添加 col 矩阵对齐检测，对齐时使用对齐存储指令
+- **GPU路径边界转换**：`compatible_gpu_manager` API 仍使用 `std::vector<float>`，在 GPU 路径边界使用临时 `std::vector` 复制
+
+### 📝 测试
+- **test_yolov8**：编译零错误（输出量大不要求运行）
+- **test_ai_network**：编译零错误
+- **test_all_gpu**：编译零错误
+- **位图管理器**：逻辑不受影响（纯整数算术，不涉及数据对齐）
 
 ---
 

@@ -118,7 +118,45 @@ tensor_data c = a + b;  // c.shape() == {3, 4}, 全部为 3.0
 
 ---
 
-## 3.2 激活函数 (`activate.h`)
+## 3.2 32字节对齐内存分配 (`aligned_allocator.h`)
+
+网络模块使用 AVX 指令集进行矩阵运算优化。AVX 的 `_mm256_load_ps`/`_mm256_store_ps` 要求数据地址32字节对齐，而 MSVC 的 `std::vector<float>` 仅保证16字节对齐。为解决此问题，引入了自定义对齐分配器。
+
+### 3.2.1 aligned_allocator 模板
+
+```cpp
+template <typename T, size_t Alignment = 32>
+class aligned_allocator {
+public:
+    using value_type = T;
+    // ... 标准 allocator 类型别名和 rebind 支持
+    
+    T* allocate(size_t n);      // _aligned_malloc (Windows) / posix_memalign (POSIX)
+    void deallocate(T* ptr, size_t);  // _aligned_free / free
+};
+```
+
+### 3.2.2 aligned_vector 类型别名
+
+```cpp
+template <typename T>
+using aligned_vector = std::vector<T, aligned_allocator<T, 32>>;
+
+// 用法
+core::aligned_vector<float> weights(1024);  // 32字节对齐
+float* ptr = weights.data();  // 可安全传给 _mm256_load_ps
+```
+
+### 3.2.3 设计要点
+
+1. **全面替换**：AI网络模块所有计算向量（权重、偏置、激活值、梯度、col_buffer）均使用 `aligned_vector<float>`
+2. **GEMM/im2col 对齐检测**：运行时检测数据对齐状态，对齐时使用 `_mm256_load_ps`/`_mm256_store_ps`，否则回退到 `_mm256_loadu_ps`/`_mm256_storeu_ps`
+3. **GPU路径边界转换**：`compatible_gpu_manager` API 仍使用 `std::vector<float>`，在 GPU 路径边界使用 `.assign()` 进行临时复制
+4. **API兼容**：`network_base` 虚函数接口保持 `std::vector<float>`，在边界处进行显式转换
+
+---
+
+## 3.3 激活函数 (`activate.h`)
 
 ```cpp
 enum class activation {
@@ -152,7 +190,7 @@ activation string_to_activation(const std::string& str);
 
 ---
 
-## 3.3 损失函数 (`loss.h`)
+## 3.4 损失函数 (`loss.h`)
 
 ```cpp
 enum class loss {
@@ -186,7 +224,7 @@ loss string_to_loss(const std::string& str);
 
 ---
 
-## 3.4 优化器 (`optimizer.h`)
+## 3.5 优化器 (`optimizer.h`)
 
 ### 3.4.1 优化器基类与实现
 
@@ -263,7 +301,7 @@ struct gradient_clipping {
 
 ---
 
-## 3.5 并行计算 (`parallel.h`)
+## 3.6 并行计算 (`parallel.h`)
 
 ```cpp
 class thread_pool {
@@ -309,7 +347,7 @@ float total = parallel_reduce(data.begin(), data.end(), 0.0f,
 
 ---
 
-## 3.6 量化 (`quantization.h`)
+## 3.7 量化 (`quantization.h`)
 
 ```cpp
 // 均匀量化
@@ -331,7 +369,7 @@ class quantization_observer {
 
 ---
 
-## 3.7 错误处理 (`error.h`)
+## 3.8 错误处理 (`error.h`)
 
 ```cpp
 enum class network_error_code {
@@ -356,7 +394,7 @@ public:
 
 ---
 
-## 3.8 二进制解析 (`binary_parser.h`)
+## 3.9 二进制解析 (`binary_parser.h`)
 
 模型二进制格式的低级读写工具：
 
@@ -372,7 +410,7 @@ public:
 
 ---
 
-## 3.9 模型元数据 (`model_metadata.h`)
+## 3.10 模型元数据 (`model_metadata.h`)
 
 ```cpp
 struct model_metadata {

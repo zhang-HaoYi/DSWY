@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.13.7 (2026-08-11) |
-| 活跃开发 | **RHI-GL AI网络Backward GPU加速重构**：gpu_backward_dispatcher分块调度器、着色器文件夹重构、TDR防护（16M元素/块）、gpu_backend重命名为gpu_device_manager、**GL uniform命名约束修复**（push_constant_1_N格式）|
+| 最新版本 | 1.13.8 (2026-08-17) |
+| 活跃开发 | **AI网络模块32字节内存对齐重构**：aligned_allocator分配器、全面aligned_vector类型替换、GEMM/im2col AVX对齐检测兜底 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | **SPPF backward 重跑 forward_cpu**：每次 backward 完整重算 cv1+pool+cv2，性能黑洞待优化；部分深层 C2F 分支仍存在零梯度，需进一步排查激活与权重初始化 |
 
@@ -15,6 +15,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **AI网络模块32字节内存对齐重构** | ✅ | **aligned_allocator**：32字节对齐分配器模板，MSVC/POSIX双平台，含rebind和类型别名；**全面aligned_vector替换**：conv2d/dense/batch_norm/optimizer/loss + YOLOv8兼容层（c2f/sppf/detect_head/concat/upsample/yolov8_network）所有计算向量改为aligned_vector；**GEMM/im2col对齐检测**：运行时检测数据对齐状态，对齐时用load_ps/store_ps，否则回退loadu_ps/storeu_ps；**GPU路径边界转换**：compatible_gpu_manager API保持std::vector，边界处临时复制 |
 | **RHI-GL AI网络Backward GPU加速** | ✅ | **gpu_backward_dispatcher**：新建backward分块调度器，支持所有backward操作GPU加速；**TDR防护**：通用元素数阈值分块策略（16M元素/块）；**着色器文件夹重构**：`include/AI/network/gpu/shaders/`独立文件管理；**gpu_backend重命名**：`gpu_backend`→`gpu_device_manager`，保留deprecated别名；**RHI直连路径**：backward dispatcher直接使用RHI设备；**GL uniform命名约束修复**：所有着色器uniform改为`push_constant_1_N`格式（与DX12 push constants同类根因），shader_registry.h和06章文档记录约束 |
 | **Runtime 模块：内存池 + 线程池统一架构** | ✅ | **三层内存分配器**：MemoryToken（预算控制）→ MemoryAllocator（全局池）→ BufferPool / Arena / TypedPool；**Runtime 统一入口**：协调线程池和内存池；**向后兼容**：thread::thread_pool 接口保持不变；20+ 测试用例；**MemoryToken 扩容+归还**：expand_budget() 级联扩容、子令牌析构强制释放+归还 budget_、live_allocs_ 跟踪、多级嵌套支持 |
 | **YOLOv8 线程架构重构** | ✅ | **单调度器 + 算子内并行**：废除"一个样本一个线程"外层分发；新增 `forward_batch()` 单调度器入口；Batch 降维（N 个 [C,H,W] 拼接为 [N,C,H,W]）；Mini-batch SGD；算子内 fork-join 通道切片 GEMM；`predict_batch()` 一次处理整个 batch；接口签名完全不变；**backward_dag() 三阶段全 DAG 并行**（forward/backward/weight_update） |
