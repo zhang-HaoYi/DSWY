@@ -301,6 +301,10 @@ private:
     
     // 当前设备的计算后端
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
+    
+    // 统一 GPU 路径判断：由 dispatcher 就绪状态决策，不硬编码 backend 类型
+    bool use_gpu_backward() const;
+    bool use_gpu_forward() const;
 
     // DAG 执行引擎（算子间并行）
     AI::network::core::dag_scheduler dag_scheduler_;
@@ -2234,13 +2238,9 @@ inline void yolov8_network::backward_sequential(
                 clip_gradient_inplace(dout);
                 aligned_vector<float> din;
 
-                // GL 路径：GPU batched backward dispatch + weights 缓存
-                if (backend_ == AI::network::gpu::compute_backend::GPU) {
+                // GPU 路径：batched backward dispatch + weights 缓存
+                if (use_gpu_backward() && !dout.empty()) {
                     auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
-                    if (gpu_mgr.is_initialized() && gpu_mgr.is_gpu_available()
-                        && gpu_mgr.get_backend_type() == AI::network::gpu::gpu_backend_type::opengl
-                        && gpu_mgr.get_backward_dispatcher().is_ready()
-                        && !dout.empty()) {
                         const aligned_vector<float>* fwd_in = nullptr;
                         const aligned_vector<float>* fwd_out = nullptr;
                         auto ws_it = workspace_.find(li);
@@ -2299,9 +2299,8 @@ inline void yolov8_network::backward_sequential(
                             print(MES::_war, "[backward_seq] CONV[{}] GPU batched dispatch 失败, 回退CPU", li);
                             din.clear();
                         }
-                    }
                 }
-                // CPU 回退
+                // CPU 回退（use_gpu_backward() 失败或 GPU dispatch 失败时）
                 {
                     auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
                     int bwd_spatial = conv->input_height * conv->input_width;
@@ -2789,6 +2788,20 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
     print(MES::_log, "[weight_update_dag] 完成");
 }
 
+// ========== GPU 路径决策（不硬编码 backend 类型） ==========
+
+inline bool yolov8_network::use_gpu_backward() const {
+    auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
+    return gpu_mgr.is_initialized() && gpu_mgr.is_gpu_available()
+        && gpu_mgr.get_backward_dispatcher().is_ready();
+}
+
+inline bool yolov8_network::use_gpu_forward() const {
+    auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
+    return gpu_mgr.is_initialized() && gpu_mgr.is_gpu_available()
+        && gpu_mgr.get_backward_dispatcher().is_ready();
+}
+
 // ========== network_base 接口实现 ==========
 
 inline AI::network::result<void> yolov8_network::initialize() {
@@ -2800,12 +2813,9 @@ inline AI::network::result<void> yolov8_network::initialize() {
     state_ = network_state::INITIALIZED;
 
     // GPU 模式：预编译 backward 着色器（避免 backward 时首次编译开销）
-    if (backend_ == AI::network::gpu::compute_backend::GPU) {
+    if (use_gpu_backward()) {
         auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
-        if (gpu_mgr.is_initialized() && gpu_mgr.is_gpu_available()
-            && gpu_mgr.get_backward_dispatcher().is_ready()) {
-            gpu_mgr.get_backward_dispatcher().precompile_shaders();
-        }
+        gpu_mgr.get_backward_dispatcher().precompile_shaders();
     }
 
     return AI::network::result<void>::success();
@@ -3070,12 +3080,9 @@ inline train_result yolov8_network::train(
         result.dfl_loss = batch_dfl_loss;
 
         // ========== 阶段3：反向传播 ==========
-        // GL：单线程序列化 + GPU dispatch（GL 上下文单线程）
-        // DX12/Vulkan/CPU：DAG 并行
-        auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
-        if (gpu_mgr.is_initialized() && gpu_mgr.is_gpu_available()
-            && gpu_mgr.get_backend_type() == AI::network::gpu::gpu_backend_type::opengl
-            && gpu_mgr.get_backward_dispatcher().is_ready()) {
+        // GPU backward ready → sequential（单线程安全）
+        // 否则 → DAG 并行
+        if (use_gpu_backward()) {
             backward_sequential(full_batch_grad, batch_size);
         } else {
             backward_dag(full_batch_grad, batch_size);
@@ -3330,10 +3337,7 @@ inline train_result yolov8_network::train(
 
             auto bwd_start = std::chrono::high_resolution_clock::now();
 
-            auto& gpu_mgr2 = AI::network::compatible::compatible_gpu_manager::instance();
-            if (gpu_mgr2.is_initialized() && gpu_mgr2.is_gpu_available()
-                && gpu_mgr2.get_backend_type() == AI::network::gpu::gpu_backend_type::opengl
-                && gpu_mgr2.get_backward_dispatcher().is_ready()) {
+            if (use_gpu_backward()) {
                 backward_sequential(std::vector<float>(full_batch_grad.begin(), full_batch_grad.end()), cur_bs);
             } else {
                 backward_dag(std::vector<float>(full_batch_grad.begin(), full_batch_grad.end()), cur_bs);

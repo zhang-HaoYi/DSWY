@@ -1064,11 +1064,11 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
 
     stats_.total_dispatches += 3;
 
-    conv2d_backward_gpu_result result;
-    result.grad_input = std::move(grad_in_buf);
-    result.grad_weights = std::move(grad_w_buf);
-    result.grad_bias = std::move(grad_b_buf);
-    return result<conv2d_backward_gpu_result>::success(std::move(result));
+    conv2d_backward_gpu_result gpu_result;
+    gpu_result.grad_input = std::move(grad_in_buf);
+    gpu_result.grad_weights = std::move(grad_w_buf);
+    gpu_result.grad_bias = std::move(grad_b_buf);
+    return ::AI::network::result<conv2d_backward_gpu_result>::success(std::move(gpu_result));
 }
 
 inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_maxpool_backward_gpu(
