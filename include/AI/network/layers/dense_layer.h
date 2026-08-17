@@ -22,6 +22,7 @@
 #include <nlohmann/json.hpp>
 #include "../core/activate.h"
 #include "../gpu/gpu_backend.h"
+#include "../core/aligned_allocator.h"
 #include "../../../message/print.hpp"
 
 namespace AI {
@@ -37,18 +38,18 @@ public:
     core::activate_type act_type;    // 激活函数类型
 
     // ========== 权重和偏置 ==========
-    std::vector<float> weights;   // [in_size * out_size] 权重（行主序）
-    std::vector<float> bias;      // [out_size] 偏置
+    core::aligned_vector<float> weights;   // [in_size * out_size] 权重（行主序）
+    core::aligned_vector<float> bias;      // [out_size] 偏置
 
     // ========== 前向传播缓存 ==========
-    std::vector<float> input;            // [batch_size * in_size] 保存前向输入
-    std::vector<float> output;           // [batch_size * out_size] 保存前向输出（激活后）
-    std::vector<float> pre_activation;   // [batch_size * out_size] 激活前的值
-    std::vector<float> delta;            // [batch_size * out_size] 反向传播时的局部梯度
+    core::aligned_vector<float> input;            // [batch_size * in_size] 保存前向输入
+    core::aligned_vector<float> output;           // [batch_size * out_size] 保存前向输出（激活后）
+    core::aligned_vector<float> pre_activation;   // [batch_size * out_size] 激活前的值
+    core::aligned_vector<float> delta;            // [batch_size * out_size] 反向传播时的局部梯度
 
     // ========== 梯度缓存 ==========
-    std::vector<float> dw;    // [in_size * out_size] 权重梯度
-    std::vector<float> db;    // [out_size] 偏置梯度
+    core::aligned_vector<float> dw;    // [in_size * out_size] 权重梯度
+    core::aligned_vector<float> db;    // [out_size] 偏置梯度
 
     // ========== 扩展选项 ==========
     bool use_bias;              // 是否使用偏置
