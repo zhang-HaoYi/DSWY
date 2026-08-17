@@ -337,6 +337,24 @@ if(OpenCV_FOUND)
 endif()
 add_test(NAME test_gpu_data_flow COMMAND test_gpu_data_flow)
 
+# GPU 前向传播验证测试（GPU vs CPU 数值对比）
+mylib_add_executable(
+    NAME test_gpu_forward
+    SOURCES test_gpu_forward.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug_test
+)
+target_link_libraries(test_gpu_forward PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_forward PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_forward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_gpu_forward PRIVATE USE_GLFW)
+add_test(NAME test_gpu_forward COMMAND test_gpu_forward)
+
 # CV_frame 测试（OpenCV 可用时启用真实功能，否则降级）
 if(OpenCV_FOUND)
     mylib_add_simple_test(test_CV_frame CV_frame)
