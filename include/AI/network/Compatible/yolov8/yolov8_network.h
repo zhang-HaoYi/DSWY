@@ -3094,7 +3094,7 @@ inline train_result yolov8_network::train(
 
         // 打印实际使用的LR（与weight_update_dag一致：step=epoch+1）
         float actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_ + 1) : learning_rate;
-        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} x={:.4f} y={:.4f} cls={:.4f} dfl={:.4f}) | {:.1f}s | lr {:.6f}",
+        print(MES::_log, "Epoch {}/{} | Loss {:.6f} (box={:.4f} x={:.4f} y={:.4f} cls={:.4f} dfl={:.4f}) | {:.1f}s | lr {:.6f}",
               epoch + 1, epochs, epoch_loss, result.box_loss, result.box_x_loss, result.box_y_loss, result.cls_loss, result.dfl_loss,
               epoch_sec, actual_lr);
         result.loss_history.push_back(epoch_loss);
@@ -3418,7 +3418,7 @@ inline train_result yolov8_network::train(
 
         // 打印实际使用的LR（与weight_update_dag一致：step=epoch+1）
         float actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_ + 1) : learning_rate;
-        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} (box={:.4f} x={:.4f} y={:.4f} cls={:.4f} dfl={:.4f}) | Fwd {:.2f}s Bwd {:.2f}s | {:.1f}s | lr {:.6f}",
+        print(MES::_log, "Epoch {}/{} | Loss {:.6f} (box={:.4f} x={:.4f} y={:.4f} cls={:.4f} dfl={:.4f}) | Fwd {:.2f}s Bwd {:.2f}s | {:.1f}s | lr {:.6f}",
               epoch + 1, epochs, epoch_loss, epoch_box_loss, epoch_box_x_loss, epoch_box_y_loss, epoch_cls_loss, epoch_dfl_loss,
               total_fwd_time, total_bwd_time, epoch_sec, actual_lr);
         result.loss_history.push_back(epoch_loss);

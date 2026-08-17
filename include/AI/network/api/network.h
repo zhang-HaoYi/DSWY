@@ -940,17 +940,20 @@ inline api::training_history api::full_trainer::train_loop(
             yolo->set_epoch_offset(epoch);
         }
         // 流式 batch 训练：每个 epoch 按 batch_size 分批加载+训练
-        // 直接调 yolov8_network::train(epochs=1)，避免 network::fit() 内部重复分批
         float train_loss = 0.0f;
         train_result res{};
         {
             auto* yolo = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>();
             size_t dataset_size = streaming_ds.size();
+            int total_batches = static_cast<int>((dataset_size + cfg.batch_size - 1) / cfg.batch_size);
             std::vector<size_t> indices(dataset_size);
             std::iota(indices.begin(), indices.end(), 0);
             std::mt19937 rng(epoch + 42);
             std::shuffle(indices.begin(), indices.end(), rng);
+            int batch_idx = 0;
+            auto batch_start = std::chrono::high_resolution_clock::now();
             for (size_t bi = 0; bi < dataset_size; bi += cfg.batch_size) {
+                ++batch_idx;
                 std::vector<std::vector<float>> batch_inputs, batch_targets;
                 size_t bs = std::min(static_cast<size_t>(cfg.batch_size), dataset_size - bi);
                 batch_inputs.reserve(bs);
@@ -961,11 +964,20 @@ inline api::training_history api::full_trainer::train_loop(
                     batch_targets.push_back(std::move(s.target));
                 }
                 if (yolo) {
+                    // 临时抑制 yolov8_network::train 内部的 Epoch 日志（由 full_trainer 统一输出）
+                    auto prev_verbose = yolo->get_state();
                     res = yolo->train(batch_inputs, batch_targets, 1, current_lr);
                 } else {
                     res = net_ref.fit(batch_inputs, batch_targets, 1, current_lr, cfg.batch_size);
                 }
                 train_loss = res.final_loss;
+                auto batch_end = std::chrono::high_resolution_clock::now();
+                float batch_sec = std::chrono::duration<float>(batch_end - batch_start).count();
+                batch_start = batch_end;
+                print(MES::_inf, "Epoch {}/{} | batch {}/{} | Loss {:.6f} (box={:.4f} x={:.4f} y={:.4f} cls={:.4f} dfl={:.4f}) | {:.1f}s | lr {:.6f}",
+                      epoch + 1, cfg.epochs, batch_idx, total_batches, train_loss,
+                      res.box_loss, res.box_x_loss, res.box_y_loss, res.cls_loss, res.dfl_loss,
+                      batch_sec, current_lr);
             }
         }
 
