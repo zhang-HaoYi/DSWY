@@ -23,6 +23,7 @@
 #include <nlohmann/json.hpp>
 #include "../core/activate.h"
 #include "../core/optimizer.h"
+#include "../core/aligned_allocator.h"
 #include "../layers/dense_layer.h"  // 统一使用dense_layer（layer是别名）
 
 namespace AI {
@@ -51,10 +52,10 @@ public:
     }
 
     // 前向传播
-    std::vector<float> forward(const std::vector<float>& input, int batch_size);
+    core::aligned_vector<float> forward(const core::aligned_vector<float>& input, int batch_size);
 
     // 反向传播
-    void backward(const std::vector<float>& loss_grad, int batch_size);
+    void backward(const core::aligned_vector<float>& loss_grad, int batch_size);
 
     // 更新权重（统一使用core::optimizer系统）
     void update_weights(float learning_rate, float momentum = 0.9f, float beta1 = 0.9f, float beta2 = 0.999f, float epsilon = 1e-8f);

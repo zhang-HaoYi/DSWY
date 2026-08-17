@@ -24,6 +24,7 @@
 #include <memory>
 #include <numeric>
 
+#include "aligned_allocator.h"
 #include "../../../message/print.hpp"
 
 namespace AI {
@@ -147,8 +148,8 @@ public:
 // ========== 参数组（支持不同层使用不同学习率） ==========
 
 struct param_group {
-    std::vector<float>* params = nullptr;
-    std::vector<float>* grads = nullptr;
+    core::aligned_vector<float>* params = nullptr;
+    core::aligned_vector<float>* grads = nullptr;
     float lr = 0.001f;
     float weight_decay = 0.0f;
 };
@@ -256,10 +257,10 @@ public:
 // ========== 梯度裁剪工具 ==========
 
 // 按范数裁剪梯度
-void clip_grad_norm(std::vector<float>& grads, float max_norm);
+void clip_grad_norm(core::aligned_vector<float>& grads, float max_norm);
 
 // 按值裁剪梯度
-void clip_grad_value(std::vector<float>& grads, float clip_value);
+void clip_grad_value(core::aligned_vector<float>& grads, float clip_value);
 
 // ========== 工厂函数 ==========
 

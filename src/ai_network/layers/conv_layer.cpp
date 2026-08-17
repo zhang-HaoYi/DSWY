@@ -90,7 +90,7 @@ void conv2d_layer::im2col(const float* input_ptr, int col_height, int col_width)
     }
 }
 
-void conv2d_layer::forward(const std::vector<float>& batch_input, int batch_size, int num_threads) {
+void conv2d_layer::forward(const core::aligned_vector<float>& batch_input, int batch_size, int num_threads) {
     if (input_height == 0 || input_width == 0) {
         print(MES::_err, "<AI_NET_CONV2D> 请先调用 set_input_shape 设置输入尺寸");
         return;
@@ -114,7 +114,7 @@ void conv2d_layer::forward(const std::vector<float>& batch_input, int batch_size
 #endif
 }
 
-void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_size, int num_threads) {
+void conv2d_layer::forward_cpu(const core::aligned_vector<float>& batch_input, int batch_size, int num_threads) {
     int col_rows = in_channels * kernel_size * kernel_size;
     int col_cols = output_height * output_width;
 
@@ -267,7 +267,7 @@ void conv2d_layer::forward_cpu(const std::vector<float>& batch_input, int batch_
 // 参数：k_block_size 控制每块的行数，默认 256（≈ 1KB × spatial floats）
 // ============================================================================
 
-void conv2d_layer::forward_blocked(const std::vector<float>& batch_input, int batch_size) {
+void conv2d_layer::forward_blocked(const core::aligned_vector<float>& batch_input, int batch_size) {
     int col_rows = in_channels * kernel_size * kernel_size;
     int col_cols = output_height * output_width;
 
@@ -351,9 +351,9 @@ void conv2d_layer::forward_blocked(const std::vector<float>& batch_input, int ba
     }
 }
 // num_threads > 1 时，按输出通道切片并行 GEMM
-void conv2d_layer::forward_to(const std::vector<float>& batch_input, int batch_size,
-                              std::vector<float>& external_output,
-                              std::vector<float>& external_col_buffer,
+void conv2d_layer::forward_to(const core::aligned_vector<float>& batch_input, int batch_size,
+                              core::aligned_vector<float>& external_output,
+                              core::aligned_vector<float>& external_col_buffer,
                               int num_threads) {
     // 委托给 prepare + slice（保持代码一致性）
     forward_prepare_batch(batch_input, batch_size, external_output, external_col_buffer);
@@ -434,9 +434,9 @@ void conv2d_layer::forward_to(const std::vector<float>& batch_input, int batch_s
 // 设计规范[S6]: 此为 prepare 阶段,在 inter-op 任务内同步执行
 // ============================================================================
 
-int conv2d_layer::forward_prepare_batch(const std::vector<float>& batch_input, int batch_size,
-                                        std::vector<float>& external_output,
-                                        std::vector<float>& external_col_buffer) {
+int conv2d_layer::forward_prepare_batch(const core::aligned_vector<float>& batch_input, int batch_size,
+                                        core::aligned_vector<float>& external_output,
+                                        core::aligned_vector<float>& external_col_buffer) {
     int col_rows = in_channels * kernel_size * kernel_size;
     int col_cols = output_height * output_width;
     int out_size = batch_size * out_channels * output_height * output_width;
@@ -482,9 +482,9 @@ int conv2d_layer::forward_prepare_batch(const std::vector<float>& batch_input, i
 // ============================================================================
 
 void conv2d_layer::forward_slice(int slice_id, int total_slices,
-                                 const std::vector<float>& batch_input, int batch_size,
-                                 std::vector<float>& external_output,
-                                 const std::vector<float>& external_col_buffer) {
+                                 const core::aligned_vector<float>& batch_input, int batch_size,
+                                 core::aligned_vector<float>& external_output,
+                                 const core::aligned_vector<float>& external_col_buffer) {
     int col_rows = in_channels * kernel_size * kernel_size;
     int col_cols = output_height * output_width;
     bool is_1x1 = (kernel_size == 1 && stride == 1 && padding == 0);
@@ -539,7 +539,7 @@ void conv2d_layer::forward_slice(int slice_id, int total_slices,
 }
 
 #ifdef MYLIB_GPU_BACKEND_AVAILABLE
-void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_size) {
+void conv2d_layer::forward_gpu(const core::aligned_vector<float>& batch_input, int batch_size) {
     input = batch_input;
     output.resize(batch_size * out_channels * output_height * output_width);
 
@@ -553,7 +553,7 @@ void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_
 
     if (gpu_data.weights.host_data.empty()) {
         gpu_data.weights = backend_ref.create_buffer(weights.size());
-        gpu_data.weights.host_data = weights;
+        gpu_data.weights.host_data.assign(weights.begin(), weights.end());
         if (auto r = backend_ref.upload_to_gpu(gpu_data.weights); !r.ok()) {
             print(MES::_war, "<AI_NET_CONV2D> 上传权重失败，回退到CPU: " + r.error_string());
             forward_cpu(batch_input, batch_size);
@@ -563,7 +563,7 @@ void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_
 
     if (gpu_data.bias.host_data.empty()) {
         gpu_data.bias = backend_ref.create_buffer(bias.size());
-        gpu_data.bias.host_data = bias;
+        gpu_data.bias.host_data.assign(bias.begin(), bias.end());
         if (auto r = backend_ref.upload_to_gpu(gpu_data.bias); !r.ok()) {
             print(MES::_war, "<AI_NET_CONV2D> 上传偏置失败，回退到CPU: " + r.error_string());
             forward_cpu(batch_input, batch_size);
@@ -598,12 +598,12 @@ void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_
 }
 #else
 // 无GPU后端时的占位实现
-void conv2d_layer::forward_gpu(const std::vector<float>& batch_input, int batch_size) {
+void conv2d_layer::forward_gpu(const core::aligned_vector<float>& batch_input, int batch_size) {
     forward_cpu(batch_input, batch_size);
 }
 #endif
 
-void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size,
+void conv2d_layer::backward(const core::aligned_vector<float>& dout, core::aligned_vector<float>* din, int batch_size,
                             int num_threads) {
     print(MES::_log, "[CONV backward] 入口: batch={}, in_ch={}, out_ch={}, H={}, W={}, "
           "full_in={}({}), full_out={}({}), dout={}, num_threads={}",
@@ -679,10 +679,10 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
     std::vector<float> bw_dout_t(static_cast<size_t>(col_cols) * out_channels);
     std::vector<float> bw_wt(static_cast<size_t>(col_rows) * out_channels);
     std::vector<float> bw_grad_col(static_cast<size_t>(col_rows) * col_cols);
-    std::vector<float> bw_dout_pre_bn;  // BN backward 仅在 use_bn 时使用
+    core::aligned_vector<float> bw_dout_pre_bn;  // BN backward 仅在 use_bn 时使用
 
     // 1. 计算整个 batch 的激活梯度
-    std::vector<float> d_act(total_output_size);
+    core::aligned_vector<float> d_act(total_output_size);
     for (int i = 0; i < total_output_size; ++i) {
         d_act[i] = dout[i] * core::activate_der(output_ptr_full[i], act_type);
     }
@@ -909,9 +909,9 @@ void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* 
 }
 
 // workspace 版 backward：从外部传入 forward 输入/输出（避免读取被并发覆盖的成员变量）
-void conv2d_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size,
-                            const std::vector<float>& forward_input,
-                            const std::vector<float>& forward_output,
+void conv2d_layer::backward(const core::aligned_vector<float>& dout, core::aligned_vector<float>* din, int batch_size,
+                            const core::aligned_vector<float>& forward_input,
+                            const core::aligned_vector<float>& forward_output,
                             int num_threads) {
     // 只替换 backward 实际读取的 full_input/full_output，不动 input/output/col_buffer
     auto saved_full_input = std::move(full_input);
@@ -1039,7 +1039,7 @@ void conv2d_layer::reorder_weights_cnhw() {
     assert(static_cast<int>(weights.size()) == total &&
            "reorder_weights_cnhw: weights.size() mismatch");
 
-    std::vector<float> reordered(total);
+    core::aligned_vector<float> reordered(total);
 
     for (int co = 0; co < out_channels; ++co) {
         for (int ci = 0; ci < in_channels; ++ci) {
@@ -1073,7 +1073,7 @@ void max_pool2d_layer::set_input_shape(int ch, int height, int width) {
     output_width = (width + 2 * padding - pool_size) / stride + 1;
 }
 
-void max_pool2d_layer::forward(const std::vector<float>& batch_input, int batch_size) {
+void max_pool2d_layer::forward(const core::aligned_vector<float>& batch_input, int batch_size) {
     if (channels == 0 || input_height == 0 || input_width == 0) {
         print(MES::_err, "<AI_NET_MAXPOOL2D> 请先调用 set_input_shape 设置输入尺寸");
         return;
@@ -1118,7 +1118,7 @@ void max_pool2d_layer::forward(const std::vector<float>& batch_input, int batch_
     }
 }
 
-void max_pool2d_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size) {
+void max_pool2d_layer::backward(const core::aligned_vector<float>& dout, core::aligned_vector<float>* din, int batch_size) {
     if (!din) return;
 
     din->assign(batch_size * channels * input_height * input_width, 0.0f);
@@ -1155,7 +1155,7 @@ void avg_pool2d_layer::set_input_shape(int ch, int height, int width) {
     output_width = (width + 2 * padding - pool_size) / stride + 1;
 }
 
-void avg_pool2d_layer::forward(const std::vector<float>& batch_input, int batch_size) {
+void avg_pool2d_layer::forward(const core::aligned_vector<float>& batch_input, int batch_size) {
     if (channels == 0 || input_height == 0 || input_width == 0) {
         print(MES::_err, "<AI_NET_AVGPOOL2D> 请先调用 set_input_shape 设置输入尺寸");
         return;
@@ -1195,7 +1195,7 @@ void avg_pool2d_layer::forward(const std::vector<float>& batch_input, int batch_
     }
 }
 
-void avg_pool2d_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size) {
+void avg_pool2d_layer::backward(const core::aligned_vector<float>& dout, core::aligned_vector<float>* din, int batch_size) {
     if (!din) return;
 
     din->assign(batch_size * channels * input_height * input_width, 0.0f);

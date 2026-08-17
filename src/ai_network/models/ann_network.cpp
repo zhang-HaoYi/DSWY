@@ -12,14 +12,14 @@ namespace models {
 
 ann_network::ann_network() : optimizer(_SGD) {}
 
-std::vector<float> ann_network::forward(const std::vector<float>& input, int batch_size) {
+core::aligned_vector<float> ann_network::forward(const core::aligned_vector<float>& input, int batch_size) {
     if (layers.empty()) {
         return input;
     }
 
     print(MES::_log, "[前向传播] ann_network 前向传播: " + std::to_string(layers.size()) +
           " 层, batch_size=" + std::to_string(batch_size));
-    std::vector<float> current = input;
+    core::aligned_vector<float> current = input;
 
     for (size_t i = 0; i < layers.size(); ++i) {
         layers[i]->forward(current, batch_size);
@@ -29,16 +29,16 @@ std::vector<float> ann_network::forward(const std::vector<float>& input, int bat
     return current;
 }
 
-void ann_network::backward(const std::vector<float>& loss_grad, int batch_size) {
+void ann_network::backward(const core::aligned_vector<float>& loss_grad, int batch_size) {
     if (layers.empty()) return;
 
     print(MES::_log, "[反向传播] ann_network 反向传播: " + std::to_string(layers.size()) +
           " 层, batch_size=" + std::to_string(batch_size));
-    std::vector<float> current_grad = loss_grad;
+    core::aligned_vector<float> current_grad = loss_grad;
 
     for (int i = static_cast<int>(layers.size()) - 1; i >= 0; --i) {
         if (i > 0) {
-            std::vector<float> din;
+            core::aligned_vector<float> din;
             layers[i]->backward(current_grad, &din, batch_size, true);
             current_grad = din;
         } else {

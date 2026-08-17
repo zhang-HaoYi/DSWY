@@ -17,7 +17,7 @@ namespace AI {
 namespace network {
 namespace layers {
 
-void dense_layer::forward(const std::vector<float>& batch_input, int batch_size) {
+void dense_layer::forward(const core::aligned_vector<float>& batch_input, int batch_size) {
     if (static_cast<int>(batch_input.size()) != batch_size * in_size) {
         print(MES::_err, "<AI_NET_DENSE> 前向传播输入大小不匹配");
         return;
@@ -35,7 +35,7 @@ void dense_layer::forward(const std::vector<float>& batch_input, int batch_size)
 #endif
 }
 
-void dense_layer::forward_cpu(const std::vector<float>& batch_input, int batch_size) {
+void dense_layer::forward_cpu(const core::aligned_vector<float>& batch_input, int batch_size) {
     assert(static_cast<int>(weights.size()) == in_size * out_size &&
            "dense forward_cpu: weights.size() != in_size * out_size");
     assert(static_cast<int>(bias.size()) == out_size &&
@@ -84,7 +84,7 @@ void dense_layer::forward_cpu(const std::vector<float>& batch_input, int batch_s
 }
 
 #ifdef MYLIB_GPU_BACKEND_AVAILABLE
-void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_size) {
+void dense_layer::forward_gpu(const core::aligned_vector<float>& batch_input, int batch_size) {
     input = batch_input;
     pre_activation.resize(batch_size * out_size);
     output.resize(batch_size * out_size);
@@ -99,7 +99,7 @@ void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_s
 
     if (gpu_data.weights.host_data.empty()) {
         gpu_data.weights = backend_ref.create_buffer(weights.size());
-        gpu_data.weights.host_data = weights;
+        gpu_data.weights.host_data.assign(weights.begin(), weights.end());
         if (auto r = backend_ref.upload_to_gpu(gpu_data.weights); !r.ok()) {
             print(MES::_war, "<AI_NET_DENSE> 上传权重失败，回退到CPU: " + r.error_string());
             forward_cpu(batch_input, batch_size);
@@ -109,7 +109,7 @@ void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_s
 
     if (use_bias && gpu_data.bias.host_data.empty()) {
         gpu_data.bias = backend_ref.create_buffer(bias.size());
-        gpu_data.bias.host_data = bias;
+        gpu_data.bias.host_data.assign(bias.begin(), bias.end());
         if (auto r = backend_ref.upload_to_gpu(gpu_data.bias); !r.ok()) {
             print(MES::_war, "<AI_NET_DENSE> 上传偏置失败，回退到CPU: " + r.error_string());
             forward_cpu(batch_input, batch_size);
@@ -118,7 +118,7 @@ void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_s
     }
 
     gpu_data.input = backend_ref.create_buffer(batch_input.size());
-    gpu_data.input.host_data = batch_input;
+    gpu_data.input.host_data.assign(batch_input.begin(), batch_input.end());
     if (auto r = backend_ref.upload_to_gpu(gpu_data.input); !r.ok()) {
         print(MES::_war, "<AI_NET_DENSE> 上传输入失败，回退到CPU: " + r.error_string());
         forward_cpu(batch_input, batch_size);
@@ -177,12 +177,12 @@ void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_s
 }
 #else
 // 无GPU后端时的占位实现
-void dense_layer::forward_gpu(const std::vector<float>& batch_input, int batch_size) {
+void dense_layer::forward_gpu(const core::aligned_vector<float>& batch_input, int batch_size) {
     forward_cpu(batch_input, batch_size);
 }
 #endif
 
-void dense_layer::backward(const std::vector<float>& dout, std::vector<float>* din, int batch_size, bool accumulated_gradient) {
+void dense_layer::backward(const core::aligned_vector<float>& dout, core::aligned_vector<float>* din, int batch_size, bool accumulated_gradient) {
     assert(static_cast<int>(weights.size()) == in_size * out_size &&
            "dense backward: weights.size() != in_size * out_size");
     assert(static_cast<int>(dw.size()) == in_size * out_size &&
@@ -275,10 +275,12 @@ result<void> dense_layer::from_json(const std::string& json_str) {
         if (j.contains("apply_activation")) apply_activation = j["apply_activation"];
 
         if (j.contains("weights")) {
-            weights = j["weights"].get<std::vector<float>>();
+            std::vector<float> temp_weights = j["weights"].get<std::vector<float>>();
+            weights.assign(temp_weights.begin(), temp_weights.end());
         }
         if (use_bias && j.contains("bias")) {
-            bias = j["bias"].get<std::vector<float>>();
+            std::vector<float> temp_bias = j["bias"].get<std::vector<float>>();
+            bias.assign(temp_bias.begin(), temp_bias.end());
         }
 
         if (static_cast<int>(weights.size()) != in_size * out_size) {

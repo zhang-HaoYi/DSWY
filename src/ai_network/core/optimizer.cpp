@@ -140,7 +140,7 @@ void adamw_optimizer::reset() {
 
 // ========== 梯度裁剪工具实现 ==========
 
-void clip_grad_norm(std::vector<float>& grads, float max_norm) {
+void clip_grad_norm(core::aligned_vector<float>& grads, float max_norm) {
     float norm_sq = 0.0f;
     for (float g : grads) {
         norm_sq += g * g;
@@ -154,7 +154,7 @@ void clip_grad_norm(std::vector<float>& grads, float max_norm) {
     }
 }
 
-void clip_grad_value(std::vector<float>& grads, float clip_value) {
+void clip_grad_value(core::aligned_vector<float>& grads, float clip_value) {
     for (float& g : grads) {
         g = (std::max)(-clip_value, (std::min)(clip_value, g));
     }

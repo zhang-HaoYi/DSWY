@@ -84,13 +84,13 @@ public:
     // ========== 前向传播 ==========
 
     // 前向传播（自动选择CPU/GPU）
-    virtual void forward(const std::vector<float>& batch_input, int batch_size);
+    virtual void forward(const core::aligned_vector<float>& batch_input, int batch_size);
 
     // CPU前向传播
-    void forward_cpu(const std::vector<float>& batch_input, int batch_size);
+    void forward_cpu(const core::aligned_vector<float>& batch_input, int batch_size);
 
     // GPU前向传播
-    void forward_gpu(const std::vector<float>& batch_input, int batch_size);
+    void forward_gpu(const core::aligned_vector<float>& batch_input, int batch_size);
 
     // ========== 反向传播 ==========
 
@@ -98,7 +98,7 @@ public:
     // dout: 损失对输出的梯度 [batch_size * out_size]
     // din: 返回损失对输入的梯度 [batch_size * in_size]（可选）
     // accumulated_gradient: 是否累积梯度（默认false，清零后累加）
-    virtual void backward(const std::vector<float>& dout, std::vector<float>* din,
+    virtual void backward(const core::aligned_vector<float>& dout, core::aligned_vector<float>* din,
                           int batch_size, bool accumulated_gradient = false);
 
     // ========== 权重初始化 ==========
