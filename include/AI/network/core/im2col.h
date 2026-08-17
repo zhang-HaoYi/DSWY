@@ -122,6 +122,9 @@ inline void im2col_avx(
     int col_rows = channels * kernel_height * kernel_width;
     int col_cols = output_height * output_width;
 
+    // 运行时对齐检测：col矩阵首地址是否32字节对齐
+    const bool col_aligned = (reinterpret_cast<uintptr_t>(&col[0]) % 32 == 0);
+
     // 遍历每个通道和卷积核位置
     for (int c = 0; c < channels; ++c) {
         for (int kh = 0; kh < kernel_height; ++kh) {
@@ -155,14 +158,18 @@ inline void im2col_avx(
                         }
                         data = _mm256_loadu_ps(temp);
 
-                        // 存储到col矩阵
+                        // 存储到col矩阵（根据对齐状态选择store指令）
                         int col_col = oh * output_width + ow;
                         int col_idx = col_row * col_cols + col_col;
                         
                         // 防御性断言：确保索引在合法范围内（批量8个元素）
                         assert(col_idx >= 0 && col_idx + 7 < col_rows * col_cols);
                         
-                        _mm256_storeu_ps(&col[col_idx], data);
+                        if (col_aligned) {
+                            _mm256_store_ps(&col[col_idx], data);
+                        } else {
+                            _mm256_storeu_ps(&col[col_idx], data);
+                        }
                     }
 
                     // 处理剩余的输出宽度

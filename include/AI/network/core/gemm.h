@@ -106,6 +106,10 @@ inline void gemm_micro_kernel_avx(
     const float* B, int ldb,
     float* C, int ldc)
 {
+    // 运行时对齐检测：B/C矩阵首行地址是否32字节对齐
+    const bool b_aligned = (reinterpret_cast<uintptr_t>(&B[0]) % 32 == 0);
+    const bool c_aligned = (reinterpret_cast<uintptr_t>(&C[0]) % 32 == 0);
+
     // 初始化累加器（4行 x 8列）
     __m256 c0 = _mm256_setzero_ps(); // 第0行
     __m256 c1 = _mm256_setzero_ps(); // 第1行
@@ -117,7 +121,7 @@ inline void gemm_micro_kernel_avx(
     constexpr int UNROLL = 4;
     
     for (; k <= K - UNROLL; k += UNROLL) {
-        // 加载A矩阵的4列（广播到向量）
+        // 加载A矩阵的4列（广播到向量，标量加载无对齐问题）
         __m256 a0_0 = _mm256_set1_ps(A[0 * lda + k]);
         __m256 a1_0 = _mm256_set1_ps(A[1 * lda + k]);
         __m256 a2_0 = _mm256_set1_ps(A[2 * lda + k]);
@@ -138,11 +142,19 @@ inline void gemm_micro_kernel_avx(
         __m256 a2_3 = _mm256_set1_ps(A[2 * lda + k + 3]);
         __m256 a3_3 = _mm256_set1_ps(A[3 * lda + k + 3]);
 
-        // 加载B矩阵的8列（连续内存）
-        __m256 b0 = _mm256_loadu_ps(&B[k * ldb]);
-        __m256 b1 = _mm256_loadu_ps(&B[(k + 1) * ldb]);
-        __m256 b2 = _mm256_loadu_ps(&B[(k + 2) * ldb]);
-        __m256 b3 = _mm256_loadu_ps(&B[(k + 3) * ldb]);
+        // 加载B矩阵的8列（根据对齐状态选择load指令）
+        __m256 b0, b1, b2, b3;
+        if (b_aligned) {
+            b0 = _mm256_load_ps(&B[k * ldb]);
+            b1 = _mm256_load_ps(&B[(k + 1) * ldb]);
+            b2 = _mm256_load_ps(&B[(k + 2) * ldb]);
+            b3 = _mm256_load_ps(&B[(k + 3) * ldb]);
+        } else {
+            b0 = _mm256_loadu_ps(&B[k * ldb]);
+            b1 = _mm256_loadu_ps(&B[(k + 1) * ldb]);
+            b2 = _mm256_loadu_ps(&B[(k + 2) * ldb]);
+            b3 = _mm256_loadu_ps(&B[(k + 3) * ldb]);
+        }
 
         // 融合乘加（FMA）
         c0 = _mm256_fmadd_ps(a0_0, b0, c0);
@@ -168,7 +180,7 @@ inline void gemm_micro_kernel_avx(
 
     // 处理剩余的K
     for (; k < K; ++k) {
-        __m256 b_vec = _mm256_loadu_ps(&B[k * ldb]);
+        __m256 b_vec = b_aligned ? _mm256_load_ps(&B[k * ldb]) : _mm256_loadu_ps(&B[k * ldb]);
         
         __m256 a0 = _mm256_set1_ps(A[0 * lda + k]);
         __m256 a1 = _mm256_set1_ps(A[1 * lda + k]);
@@ -181,11 +193,18 @@ inline void gemm_micro_kernel_avx(
         c3 = _mm256_fmadd_ps(a3, b_vec, c3);
     }
 
-    // 存储结果到C矩阵
-    _mm256_storeu_ps(&C[0 * ldc], c0);
-    _mm256_storeu_ps(&C[1 * ldc], c1);
-    _mm256_storeu_ps(&C[2 * ldc], c2);
-    _mm256_storeu_ps(&C[3 * ldc], c3);
+    // 存储结果到C矩阵（根据对齐状态选择store指令）
+    if (c_aligned) {
+        _mm256_store_ps(&C[0 * ldc], c0);
+        _mm256_store_ps(&C[1 * ldc], c1);
+        _mm256_store_ps(&C[2 * ldc], c2);
+        _mm256_store_ps(&C[3 * ldc], c3);
+    } else {
+        _mm256_storeu_ps(&C[0 * ldc], c0);
+        _mm256_storeu_ps(&C[1 * ldc], c1);
+        _mm256_storeu_ps(&C[2 * ldc], c2);
+        _mm256_storeu_ps(&C[3 * ldc], c3);
+    }
 }
 
 // AVX优化GEMM（主函数）
