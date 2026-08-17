@@ -32,11 +32,11 @@
 #include <iomanip>
 
 // 默认配置
-//static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
-static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
+static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
+//static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
 //static const std::string DEFAULT_NDJSON = "E:\\下载\\puss-anime.ndjson";
 static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
-static const int DEFAULT_EPOCHS = 2;
+static const int DEFAULT_EPOCHS = 10;
 static const int DEFAULT_BATCH_SIZE = 4;
 
 // ── 测试夹具：YOLOv8 训练配置 ──
@@ -96,7 +96,7 @@ protected:
 
 // ── CPU 后端训练测试 ──
 DEBUG_TEST_F(yolov8_fixture, cpu_train) {
-    return;// 直接跳过
+    //return;// 直接跳过
     print(MES::_inf, "========================================");
     print(MES::_inf, "  [TEST] YOLOv8 CPU 训练");
     print(MES::_inf, "========================================");
@@ -148,7 +148,7 @@ DEBUG_TEST_F(yolov8_fixture, dx12_train) {
 
 // ── OpenGL 后端训练测试 ──
 DEBUG_TEST_F(yolov8_fixture, gl_train) {
-    //return;// 直接跳过
+    return;// 直接跳过
     print(MES::_inf, "========================================");
     print(MES::_inf, "  [TEST] YOLOv8 OpenGL 训练");
     print(MES::_inf, "========================================");

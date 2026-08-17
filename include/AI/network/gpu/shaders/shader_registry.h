@@ -40,6 +40,19 @@ inline std::string get_conv2d_backward_shader() {
     return CONV2D_BACKWARD_GL;
 }
 
+// GEMM tiled 着色器获取函数
+inline std::string get_conv2d_backward_input_shader() {
+    return CONV2D_BACKWARD_INPUT_GL;
+}
+
+inline std::string get_conv2d_backward_weights_shader() {
+    return CONV2D_BACKWARD_WEIGHTS_GL;
+}
+
+inline std::string get_conv2d_backward_bias_shader() {
+    return CONV2D_BACKWARD_BIAS_GL;
+}
+
 inline std::string get_pool_backward_shader(bool is_max) {
     return is_max ? MAXPOOL_BACKWARD_GL : AVGPOOL_BACKWARD_GL;
 }
