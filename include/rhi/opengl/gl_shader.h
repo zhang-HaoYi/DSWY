@@ -20,7 +20,7 @@ namespace opengl {
         gl_shader(const std::string& shader_code, [[maybe_unused]] const std::string& entry_point)
             : m_program_id(0), m_is_linked(false) {
             
-            print(MES::_inf, "<OpenGL_Shader> 开始编译着色器...");
+            print(MES::_log, "<OpenGL_Shader> 开始编译着色器...");
 
             // 解析着色器代码，检测着色器阶段
             std::vector<std::pair<shader_stage, std::string>> shader_sources = parse_shader_code(shader_code);
@@ -73,7 +73,7 @@ namespace opengl {
             }
 
             m_is_linked = true;
-            print(MES::_inf, "<OpenGL_Shader> 着色器编译链接成功: 程序ID=" + std::to_string(m_program_id));
+            print(MES::_log, "<OpenGL_Shader> 着色器编译链接成功: 程序ID=" + std::to_string(m_program_id));
 
             // 缓存uniform位置
             cache_uniform_locations();
@@ -352,7 +352,7 @@ namespace opengl {
                 throw rhi_error(stage_name + "着色器编译失败: " + std::string(log.data()));
             }
 
-            print(MES::_inf, "<OpenGL_Shader> 着色器编译成功: 类型=" + 
+            print(MES::_log, "<OpenGL_Shader> 着色器编译成功: 类型=" + 
                             std::to_string(static_cast<int>(stage)));
             return shader_id;
         }

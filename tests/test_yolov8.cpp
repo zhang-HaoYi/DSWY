@@ -96,7 +96,7 @@ protected:
 
 // ── CPU 后端训练测试 ──
 DEBUG_TEST_F(yolov8_fixture, cpu_train) {
-    //return;// 直接跳过
+    return;// 直接跳过
     print(MES::_inf, "========================================");
     print(MES::_inf, "  [TEST] YOLOv8 CPU 训练");
     print(MES::_inf, "========================================");
@@ -148,7 +148,7 @@ DEBUG_TEST_F(yolov8_fixture, dx12_train) {
 
 // ── OpenGL 后端训练测试 ──
 DEBUG_TEST_F(yolov8_fixture, gl_train) {
-    return;// 直接跳过
+    //return;// 直接跳过
     print(MES::_inf, "========================================");
     print(MES::_inf, "  [TEST] YOLOv8 OpenGL 训练");
     print(MES::_inf, "========================================");

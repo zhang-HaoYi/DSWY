@@ -315,6 +315,28 @@ target_compile_options(test_all_gpu PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 target_compile_definitions(test_all_gpu PRIVATE USE_GLFW)
 add_test(NAME test_all_gpu COMMAND test_all_gpu)
 
+# GPU 数据流转测试（GL加速链：前向CPU + 后向GPU）
+mylib_add_executable(
+    NAME test_gpu_data_flow
+    SOURCES test_gpu_data_flow.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug_test network parser
+)
+target_link_libraries(test_gpu_data_flow PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_data_flow PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_data_flow PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_gpu_data_flow PRIVATE USE_GLFW)
+if(OpenCV_FOUND)
+    target_link_libraries(test_gpu_data_flow PRIVATE ${OpenCV_LIBS})
+    target_compile_definitions(test_gpu_data_flow PRIVATE HAS_OPENCV)
+endif()
+add_test(NAME test_gpu_data_flow COMMAND test_gpu_data_flow)
+
 # CV_frame 测试（OpenCV 可用时启用真实功能，否则降级）
 if(OpenCV_FOUND)
     mylib_add_simple_test(test_CV_frame CV_frame)

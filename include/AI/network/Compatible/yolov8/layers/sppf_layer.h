@@ -128,11 +128,8 @@ public:
     void forward(const aligned_vector<float>& batch_input,
                  aligned_vector<float>& batch_output, int batch_size,
                  int num_threads = 1) {
-        if (backend_ == AI::network::gpu::compute_backend::GPU) {
-            forward_gpu(batch_input, batch_output, batch_size);
-        } else {
-            forward_cpu(batch_input, batch_output, batch_size, num_threads);
-        }
+        // GL路径下 forward 始终走 CPU（backward 走 GPU 加速）
+        forward_cpu(batch_input, batch_output, batch_size, num_threads);
     }
     
     void forward_cpu(const aligned_vector<float>& batch_input,

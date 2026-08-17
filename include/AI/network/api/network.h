@@ -1307,7 +1307,8 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
                 else if (area < 96 * 96) post_mid++;
                 else post_large++;
             }
-            print(MES::_inf, "[NMS-SIZE] pre: small={} mid={} large={} total={} | post: small={} mid={} large={} total={} | iou_thresh={:.2f}",
+            if (AI::network::compatible::yolov8::debug::show_all_debug())
+                print(MES::_inf, "[NMS-SIZE] pre: small={} mid={} large={} total={} | post: small={} mid={} large={} total={} | iou_thresh={:.2f}",
                   pre_small, pre_mid, pre_large, (int)dets.size(),
                   post_small, post_mid, post_large, (int)filtered.size(), cfg.iou_threshold);
 

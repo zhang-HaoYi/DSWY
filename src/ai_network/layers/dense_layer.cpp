@@ -23,16 +23,8 @@ void dense_layer::forward(const core::aligned_vector<float>& batch_input, int ba
         return;
     }
 
-#ifdef MYLIB_GPU_BACKEND_AVAILABLE
-    if (backend == gpu::compute_backend::GPU) {
-        forward_gpu(batch_input, batch_size);
-    } else {
-        forward_cpu(batch_input, batch_size);
-    }
-#else
-    // 无GPU后端时总是使用CPU
+    // GL路径下 forward 始终走 CPU（backward 走 GPU 加速）
     forward_cpu(batch_input, batch_size);
-#endif
 }
 
 void dense_layer::forward_cpu(const core::aligned_vector<float>& batch_input, int batch_size) {

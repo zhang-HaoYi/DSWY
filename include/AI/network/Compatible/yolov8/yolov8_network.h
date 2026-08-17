@@ -2229,18 +2229,85 @@ inline void yolov8_network::backward_sequential(
                 aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
                 aligned_vector<float> din;
-                auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
-                int bwd_spatial = conv->input_height * conv->input_width;
-                int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
-                auto ws_it = workspace_.find(li);
-                if (ws_it != workspace_.end() && ws_it->second.saved_input && ws_it->second.saved_output) {
-                    conv->backward(dout, &din, batch_size,
-                                   *ws_it->second.saved_input, *ws_it->second.saved_output, bwd_threads);
-                } else if (ws_it != workspace_.end()) {
-                    conv->backward(dout, &din, batch_size,
-                                   ws_it->second.full_input, ws_it->second.full_output, bwd_threads);
-                } else {
-                    conv->backward(dout, &din, batch_size, bwd_threads);
+
+                // GL 路径：GPU backward dispatch（由调用方保证 backend_==GPU 且 dispatcher ready）
+                if (backend_ == AI::network::gpu::compute_backend::GPU) {
+                    auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
+                    if (gpu_mgr.is_initialized() && gpu_mgr.is_gpu_available()
+                        && gpu_mgr.get_backend_type() == AI::network::gpu::gpu_backend_type::opengl
+                        && gpu_mgr.get_backward_dispatcher().is_ready()
+                        && !dout.empty()) {
+                        // 获取 forward 输入/输出
+                        const aligned_vector<float>* fwd_in = nullptr;
+                        const aligned_vector<float>* fwd_out = nullptr;
+                        auto ws_it = workspace_.find(li);
+                        if (ws_it != workspace_.end() && ws_it->second.saved_input && ws_it->second.saved_output) {
+                            fwd_in = ws_it->second.saved_input;
+                            fwd_out = ws_it->second.saved_output;
+                        } else if (ws_it != workspace_.end() && !ws_it->second.full_input.empty()) {
+                            fwd_in = &ws_it->second.full_input;
+                            fwd_out = &ws_it->second.full_output;
+                        }
+                        int per_sample_in = conv->in_channels * conv->input_height * conv->input_width;
+                        int per_sample_out = conv->out_channels * conv->output_height * conv->output_width;
+                        if (fwd_in && fwd_out
+                            && static_cast<int>(fwd_in->size()) == batch_size * per_sample_in
+                            && static_cast<int>(fwd_out->size()) == batch_size * per_sample_out) {
+                            // 逐 batch 调用 GPU dispatcher（着色器固定 batch=0）
+                            din.resize(fwd_in->size(), 0.0f);
+                            std::vector<float> dw_v(conv->weights.size(), 0.0f);
+                            std::vector<float> db_v(conv->bias.size(), 0.0f);
+                            bool all_ok = true;
+                            for (int b = 0; b < batch_size; ++b) {
+                                const float* in_b = fwd_in->data() + b * per_sample_in;
+                                const float* out_b = fwd_out->data() + b * per_sample_out;
+                                const float* dout_b = dout.data() + b * per_sample_out;
+                                float* din_b = din.data() + b * per_sample_in;
+                                std::vector<float> input_v(in_b, in_b + per_sample_in);
+                                const std::vector<float> weights_v(conv->weights.begin(), conv->weights.end());
+                                std::vector<float> dout_v(dout_b, dout_b + per_sample_out);
+                                std::vector<float> din_tmp(per_sample_in, 0.0f);
+                                std::vector<float> dw_tmp(conv->weights.size(), 0.0f);
+                                std::vector<float> db_tmp(conv->bias.size(), 0.0f);
+                                auto r = gpu_mgr.run_conv2d_backward(
+                                    input_v, weights_v, dout_v,
+                                    din_tmp, dw_tmp, db_tmp,
+                                    1, conv->in_channels, conv->out_channels,
+                                    conv->input_height, conv->input_width,
+                                    conv->kernel_size, conv->stride, conv->padding,
+                                    conv->output_height, conv->output_width);
+                                if (!r.ok()) { all_ok = false; break; }
+                                std::copy(din_tmp.begin(), din_tmp.end(), din_b);
+                                for (size_t k = 0; k < dw_v.size(); ++k) dw_v[k] += dw_tmp[k];
+                                for (size_t k = 0; k < db_v.size(); ++k) db_v[k] += db_tmp[k];
+                            }
+                            if (all_ok) {
+                                for (size_t k = 0; k < conv->dw.size(); ++k) conv->dw[k] += dw_v[k];
+                                for (size_t k = 0; k < conv->db.size(); ++k) conv->db[k] += db_v[k];
+                                print(MES::_log, "[backward_seq] CONV[{}] GPU backward dispatch 成功 (batch={})", li, batch_size);
+                                route_gradient_to_prereqs(li, batch_size, din);
+                                break;
+                            }
+                            print(MES::_war, "[backward_seq] CONV[{}] GPU dispatch 失败, 回退CPU", li);
+                            din.clear();
+                        }
+                    }
+                }
+                // CPU 回退
+                {
+                    auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
+                    int bwd_spatial = conv->input_height * conv->input_width;
+                    int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
+                    auto ws_it = workspace_.find(li);
+                    if (ws_it != workspace_.end() && ws_it->second.saved_input && ws_it->second.saved_output) {
+                        conv->backward(dout, &din, batch_size,
+                                       *ws_it->second.saved_input, *ws_it->second.saved_output, bwd_threads);
+                    } else if (ws_it != workspace_.end()) {
+                        conv->backward(dout, &din, batch_size,
+                                       ws_it->second.full_input, ws_it->second.full_output, bwd_threads);
+                    } else {
+                        conv->backward(dout, &din, batch_size, bwd_threads);
+                    }
                 }
                 route_gradient_to_prereqs(li, batch_size, din);
                 break;
@@ -2979,8 +3046,17 @@ inline train_result yolov8_network::train(
         result.cls_loss = batch_cls_loss;
         result.dfl_loss = batch_dfl_loss;
 
-        // ========== 阶段3：DAG 并行反向传播 ==========
-        backward_dag(full_batch_grad, batch_size);
+        // ========== 阶段3：反向传播 ==========
+        // GL：单线程序列化 + GPU dispatch（GL 上下文单线程）
+        // DX12/Vulkan/CPU：DAG 并行
+        auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
+        if (gpu_mgr.is_initialized() && gpu_mgr.is_gpu_available()
+            && gpu_mgr.get_backend_type() == AI::network::gpu::gpu_backend_type::opengl
+            && gpu_mgr.get_backward_dispatcher().is_ready()) {
+            backward_sequential(full_batch_grad, batch_size);
+        } else {
+            backward_dag(full_batch_grad, batch_size);
+        }
 
         // ========== 阶段4：权重更新（使用 momentum + weight_decay）==========
         // 调用 weight_update_dag：SGD + momentum + weight_decay
@@ -3231,7 +3307,14 @@ inline train_result yolov8_network::train(
 
             auto bwd_start = std::chrono::high_resolution_clock::now();
 
-            backward_dag(std::vector<float>(full_batch_grad.begin(), full_batch_grad.end()), cur_bs);
+            auto& gpu_mgr2 = AI::network::compatible::compatible_gpu_manager::instance();
+            if (gpu_mgr2.is_initialized() && gpu_mgr2.is_gpu_available()
+                && gpu_mgr2.get_backend_type() == AI::network::gpu::gpu_backend_type::opengl
+                && gpu_mgr2.get_backward_dispatcher().is_ready()) {
+                backward_sequential(std::vector<float>(full_batch_grad.begin(), full_batch_grad.end()), cur_bs);
+            } else {
+                backward_dag(std::vector<float>(full_batch_grad.begin(), full_batch_grad.end()), cur_bs);
+            }
 
             print(MES::_log, "反向传播 完成");
 

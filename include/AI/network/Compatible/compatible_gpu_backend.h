@@ -161,6 +161,9 @@ public:
     
     const gpu_op_stats& get_stats() const { return m_stats; }
     void reset_stats() { m_stats.reset(); }
+
+    // backward GPU 加速器（供 backward_dag 直接调用）
+    gpu_backward_dispatcher& get_backward_dispatcher() { return m_backward_dispatcher; }
     
     // ========== 缓冲区管理 ==========
     

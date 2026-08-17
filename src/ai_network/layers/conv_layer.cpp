@@ -102,16 +102,19 @@ void conv2d_layer::forward(const core::aligned_vector<float>& batch_input, int b
         return;
     }
 
-#ifdef MYLIB_GPU_BACKEND_AVAILABLE
-    if (backend == gpu::compute_backend::GPU) {
-        forward_gpu(batch_input, batch_size);
-    } else {
-        forward_cpu(batch_input, batch_size, num_threads);
-    }
-#else
-    // 无GPU后端时总是使用CPU
+    // GL路径下 forward 始终走 CPU（backward 走 GPU 加速）
+    // forward_gpu 需要 GL 上下文在 worker 线程可用，当前 DAG 调度器不保证这一点
     forward_cpu(batch_input, batch_size, num_threads);
-#endif
+    // TODO: 等 GL 上下文线程安全方案就绪后恢复 forward_gpu 分支
+    // #ifdef MYLIB_GPU_BACKEND_AVAILABLE
+    //     if (backend == gpu::compute_backend::GPU) {
+    //         forward_gpu(batch_input, batch_size);
+    //     } else {
+    //         forward_cpu(batch_input, batch_size, num_threads);
+    //     }
+    // #else
+    //     forward_cpu(batch_input, batch_size, num_threads);
+    // #endif
 }
 
 void conv2d_layer::forward_cpu(const core::aligned_vector<float>& batch_input, int batch_size, int num_threads) {
