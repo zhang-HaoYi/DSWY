@@ -9,6 +9,7 @@
 #pragma once
 
 #include "../../../gpu/gpu_backend.h"
+#include "../../../core/aligned_allocator.h"
 #include <vector>
 #include <algorithm>
 
@@ -17,6 +18,9 @@ namespace network {
 namespace compatible {
 namespace yolov8 {
 namespace layers {
+
+template<typename T>
+using aligned_vector = AI::network::core::aligned_vector<T>;
 
 // 上采样模式
 enum class upsample_mode {
@@ -40,8 +44,8 @@ public:
     
     // batch分片前向：只处理batch [b0, b1)，写入batch_output对应偏移
     // 线程安全：不同[b0,b1)写不相交内存区间
-    void forward_batch_slice(const std::vector<float>& batch_input,
-                             std::vector<float>& batch_output,
+    void forward_batch_slice(const aligned_vector<float>& batch_input,
+                             aligned_vector<float>& batch_output,
                              int batch_size, int b0, int b1) {
         assert(b0 >= 0 && b1 <= batch_size && b0 < b1 &&
                "upsample forward_batch_slice: 无效的batch范围");
@@ -62,8 +66,8 @@ public:
         }
     }
 
-    void forward(const std::vector<float>& batch_input,
-                 std::vector<float>& batch_output, int batch_size) {
+    void forward(const aligned_vector<float>& batch_input,
+                 aligned_vector<float>& batch_output, int batch_size) {
         input_ = batch_input;
         int output_size = batch_size * channels_ * output_height_ * output_width_;
         batch_output.resize(output_size);
@@ -84,8 +88,8 @@ public:
      * 替代方案：使用 forward() 写入成员变量 output_
      */
     [[deprecated("请使用 forward() 或 DAG 接口")]]
-    void forward_to(const std::vector<float>& batch_input,
-                    std::vector<float>& batch_output, int batch_size) {
+    void forward_to(const aligned_vector<float>& batch_input,
+                    aligned_vector<float>& batch_output, int batch_size) {
         int output_size = batch_size * channels_ * output_height_ * output_width_;
         batch_output.resize(output_size);
         switch (mode_) {
@@ -98,8 +102,8 @@ public:
         }
     }
     
-    void backward(const std::vector<float>& grad_output,
-                  std::vector<float>& grad_input, int batch_size) {
+    void backward(const aligned_vector<float>& grad_output,
+                  aligned_vector<float>& grad_input, int batch_size) {
         // 空梯度保护：无消费者时跳过
         if (grad_output.empty()) {
             grad_input.assign(batch_size * channels_ * input_height_ * input_width_, 0.0f);
@@ -132,8 +136,8 @@ public:
     }
     
     // 公开成员，供 DAG 前向传播保存输入输出
-    std::vector<float> input;
-    std::vector<float> output;
+    aligned_vector<float> input;
+    aligned_vector<float> output;
 
 private:
     int scale_factor_;
@@ -145,8 +149,8 @@ private:
     int output_height_ = 0;
     int output_width_ = 0;
     
-    std::vector<float> input_;
-    std::vector<float> output_;
+    aligned_vector<float> input_;
+    aligned_vector<float> output_;
     
     // 最近邻插值（CPU）
     void nearest_cpu(const float* input, float* output, int batch_size) {

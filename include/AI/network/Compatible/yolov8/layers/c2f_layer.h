@@ -15,6 +15,7 @@
 #include "../../../gpu/gpu_backend.h"
 #include "../../compatible_gpu_backend.h"
 #include "runtime/memory/buffer_pool.hpp"
+#include "../../../core/aligned_allocator.h"
 #include <vector>
 #include <memory>
 #include <cassert>
@@ -24,6 +25,9 @@ namespace network {
 namespace compatible {
 namespace yolov8 {
 namespace layers {
+
+template<typename T>
+using aligned_vector = AI::network::core::aligned_vector<T>;
 
 // Bottleneck块（C2f内部组件）
 class bottleneck_block {
@@ -59,10 +63,10 @@ public:
         cv2_->set_input_shape(height, width);
     }
 
-    void set_full_input(const std::vector<float>& inp) { input_ = inp; }
-    void set_full_output(const std::vector<float>& out) { full_output_ = out; }
-    const std::vector<float>& get_full_input_ref() const { return input_; }
-    const std::vector<float>& get_full_output_ref() const { return full_output_; }
+    void set_full_input(const aligned_vector<float>& inp) { input_ = inp; }
+    void set_full_output(const aligned_vector<float>& out) { full_output_ = out; }
+    const aligned_vector<float>& get_full_input_ref() const { return input_; }
+    const aligned_vector<float>& get_full_output_ref() const { return full_output_; }
     
     void set_backend(AI::network::gpu::compute_backend backend) {
         backend_ = backend;
@@ -70,8 +74,8 @@ public:
         cv2_->backend = backend;
     }
     
-    void forward(const std::vector<float>& input, 
-                 std::vector<float>& output, int batch_size,
+    void forward(const aligned_vector<float>& input,
+                 aligned_vector<float>& output, int batch_size,
                  int num_threads = 1) {
         if (backend_ == AI::network::gpu::compute_backend::GPU) {
             forward_gpu(input, output, batch_size);
@@ -80,8 +84,8 @@ public:
         }
     }
     
-    void forward_cpu(const std::vector<float>& input,
-                     std::vector<float>& output, int batch_size,
+    void forward_cpu(const aligned_vector<float>& input,
+                     aligned_vector<float>& output, int batch_size,
                      int num_threads = 1) {
         assert(static_cast<int>(input.size()) == batch_size * in_channels_ * input_height_ * input_width_ &&
                "bottleneck forward_cpu: input.size() 不匹配");
@@ -108,11 +112,11 @@ public:
      * 替代方案：使用 forward() 写入成员变量 output
      */
     [[deprecated("请使用 forward() 或 DAG 接口")]]
-    void forward_to(const std::vector<float>& input, int batch_size,
-                    std::vector<float>& output,
-                    std::vector<float>& buf_cv1_out,
-                    std::vector<float>& buf_cv1_col,
-                    std::vector<float>& buf_cv2_col,
+    void forward_to(const aligned_vector<float>& input, int batch_size,
+                    aligned_vector<float>& output,
+                    aligned_vector<float>& buf_cv1_out,
+                    aligned_vector<float>& buf_cv1_col,
+                    aligned_vector<float>& buf_cv2_col,
                     int num_threads = 1) {
         assert(static_cast<int>(input.size()) == batch_size * in_channels_ * input_height_ * input_width_ &&
                "bottleneck forward_to: input.size() 不匹配");
@@ -125,8 +129,8 @@ public:
         }
     }
     
-    void forward_gpu(const std::vector<float>& input, 
-                     std::vector<float>& output, int batch_size) {
+    void forward_gpu(const aligned_vector<float>& input, 
+                     aligned_vector<float>& output, int batch_size) {
         // CV1 (已有GPU支持)
         cv1_->forward(input, batch_size);
         
@@ -140,12 +144,17 @@ public:
             for (size_t i = 0; i < input.size(); ++i) scaled_input[i] = residual_alpha_ * input[i];
             auto& gpu_mgr = compatible_gpu_manager::instance();
             if (gpu_mgr.is_gpu_available()) {
-                if (auto r = gpu_mgr.run_elementwise_add(cv2_->output, scaled_input, output); !r.ok()) {
+                // GPU manager 接口仍用 std::vector<float>，需临时转换
+                std::vector<float> cv2_out(cv2_->output.begin(), cv2_->output.end());
+                std::vector<float> tmp_out;
+                if (auto r = gpu_mgr.run_elementwise_add(cv2_out, scaled_input, tmp_out); !r.ok()) {
                     print(MES::_war, "<Bottleneck> 残差连接失败: " + r.error_string());
                     output = cv2_->output;
                     for (size_t i = 0; i < output.size(); ++i) {
                         output[i] += residual_alpha_ * input[i];
                     }
+                } else {
+                    output.assign(tmp_out.begin(), tmp_out.end());
                 }
             } else {
                 output = cv2_->output;
@@ -158,21 +167,21 @@ public:
         }
     }
 
-    void backward(const std::vector<float>& grad_output,
-                  std::vector<float>& grad_input, int batch_size) {
+    void backward(const aligned_vector<float>& grad_output,
+                  aligned_vector<float>& grad_input, int batch_size) {
         assert(static_cast<int>(grad_output.size()) == batch_size * out_channels_ * input_height_ * input_width_ &&
                "bottleneck backward: grad_output.size() 不匹配");
 
         // 保存残差梯度（cv1_->backward 会通过 din->assign 清零 grad_input，不能提前写入）
-        std::vector<float> shortcut_grad;
+        aligned_vector<float> shortcut_grad;
         if (shortcut_ && in_channels_ == out_channels_) {
             shortcut_grad = grad_output;
             for (float& g : shortcut_grad) g *= residual_alpha_;  // 残差缩放
         }
 
-        std::vector<float> grad_cv2_output = grad_output;
+        aligned_vector<float> grad_cv2_output = grad_output;
 
-        std::vector<float> grad_cv2_input;
+        aligned_vector<float> grad_cv2_input;
         cv2_->backward(grad_cv2_output, &grad_cv2_input, batch_size);
 
         cv1_->backward(grad_cv2_input, &grad_input, batch_size);
@@ -216,7 +225,7 @@ public:
     const AI::network::layers::conv2d_layer* get_cv2() const { return cv2_.get(); }
 
     // 收集所有可训练参数到 out（顺序：cv1 weights/bias, cv2 weights/bias）
-    void collect_parameters(std::vector<float>& out) const {
+    void collect_parameters(aligned_vector<float>& out) const {
         out.insert(out.end(), cv1_->weights.begin(), cv1_->weights.end());
         out.insert(out.end(), cv1_->bias.begin(), cv1_->bias.end());
         out.insert(out.end(), cv2_->weights.begin(), cv2_->weights.end());
@@ -224,8 +233,8 @@ public:
     }
 
     // 从 params 的 offset 位置加载参数，offset 会被递增
-    void load_parameters(const std::vector<float>& params, size_t& offset) {
-        auto copy = [&](std::vector<float>& dst, size_t n) {
+    void load_parameters(const aligned_vector<float>& params, size_t& offset) {
+        auto copy = [&](aligned_vector<float>& dst, size_t n) {
             if (offset + n > params.size()) {
                 print(MES::_err, "<bottleneck> load_parameters 越界: offset={}, n={}, size={}", offset, n, params.size());
                 return;
@@ -250,8 +259,8 @@ private:
     float residual_alpha_ = 1.0f;  // 标准残差（无缩放）
     int input_height_ = 0;
     int input_width_ = 0;
-    std::vector<float> input_;  // 保存前向输入，供 backward 重跑前向使用
-    std::vector<float> full_output_;  // 供 backward 使用的前向输出
+    aligned_vector<float> input_;  // 保存前向输入，供 backward 重跑前向使用
+    aligned_vector<float> full_output_;  // 供 backward 使用的前向输出
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
 };
 
@@ -317,8 +326,8 @@ public:
     
     // batch分片前向：只处理batch [b0, b1)，写入batch_output对应偏移
     // 线程安全：不同[b0,b1)写不相交内存区间
-    void forward_batch_slice(const std::vector<float>& batch_input,
-                             std::vector<float>& batch_output,
+    void forward_batch_slice(const aligned_vector<float>& batch_input,
+                             aligned_vector<float>& batch_output,
                              int batch_size, int b0, int b1,
                              int num_threads = 1) {
         print(MES::_log, "[C2F forward_batch_slice] in={} out={} b0={} b1={} batch_input.size()={} H={} W={} n_blocks={}",
@@ -332,7 +341,7 @@ public:
         int slice_size = b1 - b0;
 
         // 提取子batch输入
-        std::vector<float> sub_input(batch_input.data() + static_cast<size_t>(b0) * in_channels_ * spatial_size,
+        aligned_vector<float> sub_input(batch_input.data() + static_cast<size_t>(b0) * in_channels_ * spatial_size,
                                      batch_input.data() + static_cast<size_t>(b1) * in_channels_ * spatial_size);
 
         // CV1: 分割卷积（子batch）
@@ -357,18 +366,18 @@ public:
         }
 
         // Bottleneck块处理：保留原始 block_outputs 逻辑（无额外拷贝）
-        std::vector<std::vector<float>> block_outputs;
+        std::vector<aligned_vector<float>> block_outputs;
         {
-            std::vector<float> sv_a(split_a, split_a + slice_size * block_bytes);
-            std::vector<float> sv_b(split_b, split_b + slice_size * block_bytes);
+            aligned_vector<float> sv_a(split_a, split_a + slice_size * block_bytes);
+            aligned_vector<float> sv_b(split_b, split_b + slice_size * block_bytes);
             block_outputs.push_back(std::move(sv_a));
             block_outputs.push_back(std::move(sv_b));
         }
 
-        std::vector<float> current = block_outputs[1];
+        aligned_vector<float> current = block_outputs[1];
         for (auto& block : blocks_) {
             block.set_full_input(current);  // 供 backward 使用
-            std::vector<float> block_out;
+            aligned_vector<float> block_out;
             block.forward(current, block_out, slice_size, num_threads);
             block_outputs.push_back(std::move(block_out));
             current = block_outputs.back();
@@ -406,8 +415,8 @@ public:
         }
     }
 
-    void forward(const std::vector<float>& batch_input,
-                 std::vector<float>& batch_output, int batch_size,
+    void forward(const aligned_vector<float>& batch_input,
+                 aligned_vector<float>& batch_output, int batch_size,
                  int num_threads = 1) {
         if (backend_ == AI::network::gpu::compute_backend::GPU) {
             forward_gpu(batch_input, batch_output, batch_size);
@@ -416,8 +425,8 @@ public:
         }
     }
     
-    void forward_cpu(const std::vector<float>& batch_input,
-                     std::vector<float>& batch_output, int batch_size,
+    void forward_cpu(const aligned_vector<float>& batch_input,
+                     aligned_vector<float>& batch_output, int batch_size,
                      int num_threads = 1) {
         int hidden_channels = static_cast<int>(out_channels_ * expansion_);
         int spatial_size = input_height_ * input_width_;
@@ -453,20 +462,20 @@ public:
         }
 
         // Bottleneck块处理：保留原始 block_outputs 逻辑（无额外拷贝）
-        std::vector<std::vector<float>> block_outputs;
+        std::vector<aligned_vector<float>> block_outputs;
         // 使用 split_a/split_b 的 vector 视图初始化 block_outputs
         // 注意：这里需要创建临时 vector，但 split_a/split_b 已由 BufferPool 管理
         {
-            std::vector<float> sv_a(split_a, split_a + batch_size * block_bytes);
-            std::vector<float> sv_b(split_b, split_b + batch_size * block_bytes);
+            aligned_vector<float> sv_a(split_a, split_a + batch_size * block_bytes);
+            aligned_vector<float> sv_b(split_b, split_b + batch_size * block_bytes);
             block_outputs.push_back(std::move(sv_a));
             block_outputs.push_back(std::move(sv_b));
         }
 
-        std::vector<float> current = block_outputs[1];
+        aligned_vector<float> current = block_outputs[1];
         for (auto& block : blocks_) {
             block.set_full_input(current);  // 供 backward 使用
-            std::vector<float> block_out;
+            aligned_vector<float> block_out;
             block.forward(current, block_out, batch_size, num_threads);
             block_outputs.push_back(std::move(block_out));
             current = block_outputs.back();
@@ -502,11 +511,11 @@ public:
      * 替代方案：使用 forward() 写入成员变量 output
      */
     [[deprecated("请使用 forward() 或 DAG 接口")]]
-    void forward_to(const std::vector<float>& batch_input, int batch_size,
-                    std::vector<float>& batch_output,
-                    std::vector<float>& buf_cv1_out,
-                    std::vector<float>& buf_cv1_col,
-                    std::vector<float>& buf_cv2_col,
+    void forward_to(const aligned_vector<float>& batch_input, int batch_size,
+                    aligned_vector<float>& batch_output,
+                    aligned_vector<float>& buf_cv1_out,
+                    aligned_vector<float>& buf_cv1_col,
+                    aligned_vector<float>& buf_cv2_col,
                     int num_threads = 1) {
         int hidden_channels = static_cast<int>(out_channels_ * expansion_);
         int spatial_size = input_height_ * input_width_;
@@ -519,8 +528,8 @@ public:
         cv1_->forward_to(batch_input, batch_size, buf_cv1_out, buf_cv1_col, num_threads);
 
         // 分割为两部分（连续内存块拷贝）
-        std::vector<float> split_a(batch_size * block_bytes);
-        std::vector<float> split_b(batch_size * block_bytes);
+        aligned_vector<float> split_a(batch_size * block_bytes);
+        aligned_vector<float> split_b(batch_size * block_bytes);
         assert(static_cast<int>(buf_cv1_out.size()) >= batch_size * 2 * block_bytes &&
                "c2f forward_to: buf_cv1_out.size() < batch_size * 2 * block_bytes");
         for (int b = 0; b < batch_size; ++b) {
@@ -530,14 +539,14 @@ public:
         }
 
         // Bottleneck块处理（线程安全）
-        std::vector<std::vector<float>> block_outputs;
+        std::vector<aligned_vector<float>> block_outputs;
         block_outputs.push_back(std::move(split_a));
         block_outputs.push_back(split_b);  // 不能move，concat循环需要访问
 
-        std::vector<float> current = block_outputs[1];
+        aligned_vector<float> current = block_outputs[1];
         for (auto& block : blocks_) {
-            std::vector<float> block_out;
-            std::vector<float> b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col;
+            aligned_vector<float> block_out;
+            aligned_vector<float> b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col;
             block.forward_to(current, batch_size, block_out,
                            b_buf_cv1_out, b_buf_cv1_col, b_buf_cv2_col, num_threads);
             block_outputs.push_back(std::move(block_out));
@@ -546,7 +555,7 @@ public:
 
         // 拼接所有输出（连续内存块拷贝）
         int concat_channels = (n_blocks_ + 2) * hidden_channels;
-        std::vector<float> concat_out(batch_size * concat_channels * spatial_size);
+        aligned_vector<float> concat_out(batch_size * concat_channels * spatial_size);
         assert(static_cast<int>(block_outputs.size()) == static_cast<size_t>(n_blocks_ + 2) &&
                "c2f forward_to: block_outputs.size() != n_blocks_ + 2");
         for (int b = 0; b < batch_size; ++b) {
@@ -561,8 +570,8 @@ public:
         cv2_->forward_to(concat_out, batch_size, batch_output, buf_cv2_col, num_threads);
     }
     
-    void forward_gpu(const std::vector<float>& batch_input, 
-                     std::vector<float>& batch_output, int batch_size) {
+    void forward_gpu(const aligned_vector<float>& batch_input, 
+                     aligned_vector<float>& batch_output, int batch_size) {
         input_ = batch_input;
         auto& gpu_mgr = compatible_gpu_manager::instance();
         
@@ -573,7 +582,7 @@ public:
         cv1_->forward(batch_input, batch_size);
         
         // GPU加速的分割操作
-        std::vector<float> split_a, split_b;
+        aligned_vector<float> split_a, split_b;
         
         if (gpu_mgr.is_gpu_available()) {
             // 使用GPU着色器进行分割
@@ -617,39 +626,41 @@ public:
         }
         
         // Bottleneck块处理
-        std::vector<std::vector<float>> block_outputs;
+        std::vector<aligned_vector<float>> block_outputs;
         block_outputs.push_back(split_a);
         block_outputs.push_back(split_b);
         
-        std::vector<float> current = split_b;
+        aligned_vector<float> current = split_b;
         for (auto& block : blocks_) {
-            std::vector<float> block_out;
+            aligned_vector<float> block_out;
             block.forward(current, block_out, batch_size);
             block_outputs.push_back(block_out);
             current = block_out;
         }
         
         // GPU加速的拼接操作
-        std::vector<float> concat_out;
+        aligned_vector<float> concat_out;
         
         if (gpu_mgr.is_gpu_available() && block_outputs.size() >= 2) {
-            // 逐步拼接
-            concat_out = block_outputs[0];
+            // 逐步拼接（GPU manager 接口仍用 std::vector<float>，需临时转换）
+            std::vector<float> concat_tmp(block_outputs[0].begin(), block_outputs[0].end());
             std::vector<float> temp;
             
             for (size_t i = 1; i < block_outputs.size(); ++i) {
-                int channels_a = static_cast<int>(concat_out.size() / (batch_size * spatial_size));
+                int channels_a = static_cast<int>(concat_tmp.size() / (batch_size * spatial_size));
                 int channels_b = hidden_channels;
+                std::vector<float> block_i(block_outputs[i].begin(), block_outputs[i].end());
 
-                if (auto r = gpu_mgr.run_concat_2(concat_out, block_outputs[i], temp,
+                if (auto r = gpu_mgr.run_concat_2(concat_tmp, block_i, temp,
                                                   batch_size, channels_a, channels_b,
                                                   input_height_, input_width_);
                     !r.ok()) {
                     print(MES::_war, "<C2f> 拼接失败: " + r.error_string());
                     return;
                 }
-                concat_out = std::move(temp);
+                concat_tmp = std::move(temp);
             }
+            concat_out.assign(concat_tmp.begin(), concat_tmp.end());
         } else {
             // CPU回退
             int concat_channels = (n_blocks_ + 2) * hidden_channels;
@@ -675,8 +686,8 @@ public:
         batch_output = cv2_->output;
     }
     
-    void backward(const std::vector<float>& grad_output,
-                  std::vector<float>& grad_input, int batch_size) {
+    void backward(const aligned_vector<float>& grad_output,
+                  aligned_vector<float>& grad_input, int batch_size) {
         if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
 
         rebuild_cv2_full_input_for_backward();
@@ -688,7 +699,7 @@ public:
         size_t per_batch_block = static_cast<size_t>(batch_size) * block_bytes;
 
         // 1. cv2 反向传播: grad_output → grad_concat
-        std::vector<float> grad_concat;
+        aligned_vector<float> grad_concat;
         cv2_->backward(grad_output, &grad_concat, batch_size);
 
         size_t expected_concat = static_cast<size_t>(batch_size) * concat_channels * spatial_size;
@@ -701,7 +712,7 @@ public:
         // 2. 提取所有数据到 parts，然后释放 grad_concat
         size_t total_parts = 2 + static_cast<size_t>(n_blocks_);
         size_t parts_size = total_parts * per_batch_block;
-        std::vector<float> parts(parts_size);
+        aligned_vector<float> parts(parts_size);
         float* split_a = parts.data();
         float* split_b = split_a + per_batch_block;
         float* block_grads = split_b + per_batch_block;
@@ -722,10 +733,10 @@ public:
 
         // 3. Bottleneck 逐级反向传播（逆序）
         for (int bi = n_blocks_ - 1; bi >= 0; --bi) {
-            std::vector<float> block_vec(
+            aligned_vector<float> block_vec(
                 block_grads + static_cast<size_t>(bi) * per_batch_block,
                 block_grads + static_cast<size_t>(bi + 1) * per_batch_block);
-            std::vector<float> block_grad_input;
+            aligned_vector<float> block_grad_input;
             blocks_[bi].backward(block_vec, block_grad_input, batch_size);
 
             if (bi > 0) {
@@ -744,7 +755,7 @@ public:
         {
             const float* old_a = parts.data();
             const float* old_b = parts.data() + per_batch_block;
-            std::vector<float> merged(per_batch_block * 2);
+            aligned_vector<float> merged(per_batch_block * 2);
             for (int b = 0; b < batch_size; ++b) {
                 std::copy(old_a + b * block_bytes, old_a + (b + 1) * block_bytes,
                           merged.data() + b * 2 * block_bytes);
@@ -801,7 +812,7 @@ public:
     }
 
     // 收集所有可训练参数（顺序：cv1 -> blocks -> cv2）
-    void collect_parameters(std::vector<float>& out) const {
+    void collect_parameters(aligned_vector<float>& out) const {
         out.insert(out.end(), cv1_->weights.begin(), cv1_->weights.end());
         out.insert(out.end(), cv1_->bias.begin(), cv1_->bias.end());
         for (const auto& block : blocks_) {
@@ -812,8 +823,8 @@ public:
     }
 
     // 从 params 的 offset 位置加载参数，offset 会被递增
-    void load_parameters(const std::vector<float>& params, size_t& offset) {
-        auto copy = [&](std::vector<float>& dst, size_t n) {
+    void load_parameters(const aligned_vector<float>& params, size_t& offset) {
+        auto copy = [&](aligned_vector<float>& dst, size_t n) {
             if (offset + n > params.size()) {
                 print(MES::_err, "<c2f> load_parameters 越界: offset={}, n={}, size={}", offset, n, params.size());
                 return;
@@ -855,7 +866,7 @@ public:
 
     // 对所有内部 conv 应用 momentum 更新：v = mom*v + dw + wd*w; w -= lr*v
     void apply_momentum_update(float learning_rate, float momentum, float weight_decay,
-                               std::vector<float>& vw, std::vector<float>& vb) {
+                               aligned_vector<float>& vw, aligned_vector<float>& vb) {
         size_t w_off = 0, b_off = 0;
         auto apply = [&](AI::network::layers::conv2d_layer* conv, bool use_wd) {
             for (size_t i = 0; i < conv->weights.size(); ++i) {
@@ -911,15 +922,15 @@ public:
     }
     
     // 公开成员，供 DAG 前向传播保存输入输出
-    std::vector<float> input;
-    std::vector<float> output;
+    aligned_vector<float> input;
+    aligned_vector<float> output;
 
     // 保存中间状态供反向传播使用
     // forward_cpu 中 concat_out 是局部变量，cv2_->forward 保存了其引用，
     // forward 返回后 concat_out 被销毁，cv2_->input 变成悬空指针。
     // 保存为成员变量供 backward 安全访问。
-    std::vector<float> concat_out_saved_;
-    std::vector<float> c2f_output_;  // forward_batch_slice 保存的完整 batch 输出
+    aligned_vector<float> concat_out_saved_;
+    aligned_vector<float> c2f_output_;  // forward_batch_slice 保存的完整 batch 输出
 
     // 保存内部 conv 层状态供 DAG 反向传播使用
     void save_internal_state_for_backward() {
@@ -948,7 +959,7 @@ private:
     int input_height_ = 0;
     int input_width_ = 0;
 
-    std::vector<float> input_;
+    aligned_vector<float> input_;
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
 
     // BufferPool 预分配缓冲区，消除频繁内存分配

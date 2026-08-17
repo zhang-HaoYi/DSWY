@@ -11,6 +11,7 @@
 #include "../../../layers/conv_layer.h"
 #include "../../../gpu/gpu_backend.h"
 #include "../../compatible_gpu_backend.h"
+#include "../../../core/aligned_allocator.h"
 #include <vector>
 #include <memory>
 #include <algorithm>
@@ -22,6 +23,9 @@ namespace network {
 namespace compatible {
 namespace yolov8 {
 namespace layers {
+
+template<typename T>
+using aligned_vector = AI::network::core::aligned_vector<T>;
 
 // SPPF（Spatial Pyramid Pooling - Fast）
 class sppf_layer {
@@ -64,8 +68,8 @@ public:
     
     // batch分片前向：只处理batch [b0, b1)，写入batch_output对应偏移
     // 线程安全：不同[b0,b1)写不相交内存区间
-    void forward_batch_slice(const std::vector<float>& batch_input,
-                             std::vector<float>& batch_output,
+    void forward_batch_slice(const aligned_vector<float>& batch_input,
+                             aligned_vector<float>& batch_output,
                              int batch_size, int b0, int b1,
                              int num_threads = 1) {
         print(MES::_log, "[SPPF forward_batch_slice] in={} out={} b0={} b1={} batch_input.size()={} batch_output.size()={} H={} W={}",
@@ -77,14 +81,14 @@ public:
         int slice_size = b1 - b0;
 
         // 提取子batch输入
-        std::vector<float> sub_input(batch_input.data() + static_cast<size_t>(b0) * in_channels_ * spatial_size,
-                                     batch_input.data() + static_cast<size_t>(b1) * in_channels_ * spatial_size);
+        aligned_vector<float> sub_input(batch_input.data() + static_cast<size_t>(b0) * in_channels_ * spatial_size,
+                                        batch_input.data() + static_cast<size_t>(b1) * in_channels_ * spatial_size);
 
         // CV1: 通道压缩（子batch）
         cv1_->forward(sub_input, slice_size, num_threads);
 
         // MaxPool x3（子batch）— 与 forward_cpu 对齐
-        std::vector<float> pool1, pool2, pool3;
+        aligned_vector<float> pool1, pool2, pool3;
         max_pool_same(cv1_->output, pool1, slice_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
         max_pool_same(pool1, pool2, slice_size, hidden_channels_,
@@ -98,7 +102,7 @@ public:
 
         // 4路拼接（子batch）— [cv1_out, pool1, pool2, pool3]
         int hc4 = hidden_channels_ * 4;
-        std::vector<float> concat_out(slice_size * hc4 * spatial_size);
+        aligned_vector<float> concat_out(slice_size * hc4 * spatial_size);
         int block = hidden_channels_ * spatial_size;
         for (int b = 0; b < slice_size; ++b) {
             const float* cv1_ptr = cv1_->output.data() + b * block;
@@ -121,8 +125,8 @@ public:
                   batch_output.begin() + out_offset);
     }
 
-    void forward(const std::vector<float>& batch_input,
-                 std::vector<float>& batch_output, int batch_size,
+    void forward(const aligned_vector<float>& batch_input,
+                 aligned_vector<float>& batch_output, int batch_size,
                  int num_threads = 1) {
         if (backend_ == AI::network::gpu::compute_backend::GPU) {
             forward_gpu(batch_input, batch_output, batch_size);
@@ -131,8 +135,8 @@ public:
         }
     }
     
-    void forward_cpu(const std::vector<float>& batch_input,
-                     std::vector<float>& batch_output, int batch_size,
+    void forward_cpu(const aligned_vector<float>& batch_input,
+                     aligned_vector<float>& batch_output, int batch_size,
                      int num_threads = 1) {
         int spatial_size = input_height_ * input_width_;
 
@@ -147,13 +151,13 @@ public:
         assert(static_cast<int>(cv1_->output.size()) == batch_size * hidden_channels_ * spatial_size &&
                "sppf forward_cpu: cv1_->output.size() 不匹配");
 
-        std::vector<float> pool1;
+        aligned_vector<float> pool1;
         max_pool_same(cv1_->output, pool1, batch_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
-        std::vector<float> pool2;
+        aligned_vector<float> pool2;
         max_pool_same(pool1, pool2, batch_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
-        std::vector<float> pool3;
+        aligned_vector<float> pool3;
         max_pool_same(pool2, pool3, batch_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
 
@@ -163,7 +167,7 @@ public:
         pool3_output_ = pool3;
 
         int hc4 = hidden_channels_ * 4;
-        std::vector<float> concat_out(batch_size * hc4 * spatial_size);
+        aligned_vector<float> concat_out(batch_size * hc4 * spatial_size);
         int block = hidden_channels_ * spatial_size;
         assert(static_cast<int>(pool1.size()) >= batch_size * block &&
                "sppf concat: pool1.size() 不匹配");
@@ -195,11 +199,11 @@ public:
      * 替代方案：使用 forward() 写入成员变量 output
      */
     [[deprecated("请使用 forward() 或 DAG 接口")]]
-    void forward_to(const std::vector<float>& batch_input, int batch_size,
-                    std::vector<float>& batch_output,
-                    std::vector<float>& buf_cv1_out,
-                    std::vector<float>& buf_cv1_col,
-                    std::vector<float>& buf_cv2_col,
+    void forward_to(const aligned_vector<float>& batch_input, int batch_size,
+                    aligned_vector<float>& batch_output,
+                    aligned_vector<float>& buf_cv1_out,
+                    aligned_vector<float>& buf_cv1_col,
+                    aligned_vector<float>& buf_cv2_col,
                     int num_threads = 1) {
         int spatial_size = input_height_ * input_width_;
 
@@ -211,15 +215,15 @@ public:
         assert(static_cast<int>(buf_cv1_out.size()) == batch_size * hidden_channels_ * spatial_size &&
                "sppf forward_to: buf_cv1_out.size() 不匹配");
 
-        std::vector<float> pool1;
+        aligned_vector<float> pool1;
         max_pool_same(buf_cv1_out, pool1, batch_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
-        std::vector<float> pool2;
+        aligned_vector<float> pool2;
         max_pool_same(pool1, pool2, batch_size, hidden_channels_,
                      input_height_, input_width_, kernel_size_);
 
         int hc4 = hidden_channels_ * 4;
-        std::vector<float> concat_out(batch_size * hc4 * spatial_size);
+        aligned_vector<float> concat_out(batch_size * hc4 * spatial_size);
         int block = hidden_channels_ * spatial_size;
         assert(static_cast<int>(pool1.size()) >= batch_size * block &&
                "sppf concat: pool1.size() 不匹配");
@@ -239,8 +243,8 @@ public:
         cv2_->forward_to(concat_out, batch_size, batch_output, buf_cv2_col, num_threads);
     }
     
-    void forward_gpu(const std::vector<float>& batch_input,
-                     std::vector<float>& batch_output, int batch_size) {
+    void forward_gpu(const aligned_vector<float>& batch_input,
+                     aligned_vector<float>& batch_output, int batch_size) {
         input_ = batch_input;
         auto& gpu_mgr = compatible_gpu_manager::instance();
         
@@ -249,26 +253,33 @@ public:
         
         int spatial_size = input_height_ * input_width_;
         
-        std::vector<float> pool1, pool2;
-        
+        aligned_vector<float> pool1, pool2;
+
         if (gpu_mgr.is_gpu_available()) {
+            // GPU manager 接口仍用 std::vector<float>，需临时转换
+            std::vector<float> cv1_out_tmp(cv1_->output.begin(), cv1_->output.end());
+            std::vector<float> pool1_tmp, pool2_tmp;
+
             // GPU加速的最大池化
-            if (auto r = gpu_mgr.run_max_pool_same(cv1_->output, pool1, batch_size, hidden_channels_,
+            if (auto r = gpu_mgr.run_max_pool_same(cv1_out_tmp, pool1_tmp, batch_size, hidden_channels_,
                                                    input_height_, input_width_, kernel_size_);
                 !r.ok()) {
                 print(MES::_war, "<SPPF> 第一次MaxPool失败: " + r.error_string());
                 return;
             }
 
-            if (auto r = gpu_mgr.run_max_pool_same(pool1, pool2, batch_size, hidden_channels_,
+            if (auto r = gpu_mgr.run_max_pool_same(pool1_tmp, pool2_tmp, batch_size, hidden_channels_,
                                                    input_height_, input_width_, kernel_size_);
                 !r.ok()) {
                 print(MES::_war, "<SPPF> 第二次MaxPool失败: " + r.error_string());
                 return;
             }
+
+            pool1.assign(pool1_tmp.begin(), pool1_tmp.end());
+            pool2.assign(pool2_tmp.begin(), pool2_tmp.end());
         } else {
             // CPU回退
-            max_pool_same(cv1_->output, pool1, batch_size, hidden_channels_, 
+            max_pool_same(cv1_->output, pool1, batch_size, hidden_channels_,
                          input_height_, input_width_, kernel_size_);
             max_pool_same(pool1, pool2, batch_size, hidden_channels_,
                          input_height_, input_width_, kernel_size_);
@@ -280,8 +291,8 @@ public:
         pool2_output_ = pool2;
         
         // GPU加速的4路拼接
-        std::vector<float> concat_out;
-        
+        aligned_vector<float> concat_out;
+
         if (gpu_mgr.is_gpu_available()) {
             // 使用concat_4着色器
             concat_out.resize(batch_size * hidden_channels_ * 4 * spatial_size);
@@ -344,8 +355,8 @@ public:
         batch_output = cv2_->output;
     }
     
-    void backward(const std::vector<float>& grad_output,
-                  std::vector<float>& grad_input, int batch_size) {
+    void backward(const aligned_vector<float>& grad_output,
+                  aligned_vector<float>& grad_input, int batch_size) {
         if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
 
         int spatial_size = input_height_ * input_width_;
@@ -356,22 +367,22 @@ public:
         // forward_batch_slice 并发执行时各 slice 只保存 slice 大小的状态，
         // 而 backward 需要完整 batch 的 cv1_/cv2_ 内部状态和 pool 中间输出
         {
-            std::vector<float> full_output;
+            aligned_vector<float> full_output;
             forward_cpu(this->input, full_output, batch_size);
         }
         print(MES::_log, "[SPPF backward] forward_cpu重跑完成");
 
         // 1. cv2 反向传播: grad_output → grad_concat
-        std::vector<float> grad_concat;
+        aligned_vector<float> grad_concat;
         cv2_->backward(grad_output, &grad_concat, batch_size);
         print(MES::_log, "[SPPF backward] cv2.backward 完成, grad_concat.size()={}", grad_concat.size());
-        
+
         // 2. 分割 grad_concat 为 4 份（通道维）
         //    顺序: [cv1_out(0:hidden), pool1(hidden:2h), pool2(2h:3h), pool3(3h:4h)]
-        std::vector<float> grad_cv1_out(batch_size * hidden_channels_ * spatial_size);
-        std::vector<float> grad_pool1(batch_size * hidden_channels_ * spatial_size);
-        std::vector<float> grad_pool2(batch_size * hidden_channels_ * spatial_size);
-        std::vector<float> grad_pool3(batch_size * hidden_channels_ * spatial_size);
+        aligned_vector<float> grad_cv1_out(batch_size * hidden_channels_ * spatial_size);
+        aligned_vector<float> grad_pool1(batch_size * hidden_channels_ * spatial_size);
+        aligned_vector<float> grad_pool2(batch_size * hidden_channels_ * spatial_size);
+        aligned_vector<float> grad_pool3(batch_size * hidden_channels_ * spatial_size);
         
         for (int b = 0; b < batch_size; ++b) {
             for (int c = 0; c < hidden_channels_; ++c) {
@@ -388,10 +399,10 @@ public:
         print(MES::_log, "[SPPF backward] split 完成, pool3.size()={}", grad_pool3.size());
 
         // 3. 三级 MaxPool 梯度链: pool3 → pool2 → pool1 → cv1
-        std::vector<float> grad_pool2_accum = grad_pool2;
+        aligned_vector<float> grad_pool2_accum = grad_pool2;
 
         // pool3 → pool2
-        std::vector<float> grad_pool2_from_pool3;
+        aligned_vector<float> grad_pool2_from_pool3;
         max_pool_same_backward(pool3_output_, pool2_output_, grad_pool3,
                               grad_pool2_from_pool3, batch_size, hidden_channels_,
                               input_height_, input_width_, kernel_size_);
@@ -399,20 +410,20 @@ public:
         for (size_t i = 0; i < grad_pool2_accum.size(); ++i) {
             grad_pool2_accum[i] += grad_pool2_from_pool3[i];
         }
-        
+
         // pool2 → pool1
-        std::vector<float> grad_pool1_from_pool2;
+        aligned_vector<float> grad_pool1_from_pool2;
         max_pool_same_backward(pool2_output_, pool1_output_, grad_pool2_accum,
                               grad_pool1_from_pool2, batch_size, hidden_channels_,
                               input_height_, input_width_, kernel_size_);
-        std::vector<float> grad_pool1_accum = grad_pool1;
+        aligned_vector<float> grad_pool1_accum = grad_pool1;
         for (size_t i = 0; i < grad_pool1_accum.size(); ++i) {
             grad_pool1_accum[i] += grad_pool1_from_pool2[i];
         }
         print(MES::_log, "[SPPF backward] pool2→pool1 完成");
 
         // pool1 → cv1
-        std::vector<float> grad_cv1_from_pool;
+        aligned_vector<float> grad_cv1_from_pool;
         max_pool_same_backward(pool1_output_, cv1_output_, grad_pool1_accum,
                               grad_cv1_from_pool, batch_size, hidden_channels_,
                               input_height_, input_width_, kernel_size_);
@@ -427,15 +438,15 @@ public:
     }
 
     // workspace 版 backward：从外部传入 forward 输入（避免读取被并发覆盖的 this->input）
-    void backward(const std::vector<float>& grad_output,
-                  std::vector<float>& grad_input, int batch_size,
-                  const std::vector<float>& forward_input) {
+    void backward(const aligned_vector<float>& grad_output,
+                  aligned_vector<float>& grad_input, int batch_size,
+                  const aligned_vector<float>& forward_input) {
         if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
         // 设置公共 input 成员（原始 backward 的日志和 forward_cpu 重跑需要）
         this->input = forward_input;
         // 用 forward_input 重跑 forward_cpu 重建内部状态
         {
-            std::vector<float> full_output;
+            aligned_vector<float> full_output;
             forward_cpu(forward_input, full_output, batch_size);
         }
         // 调用原始 backward（此时内部状态已重建）
@@ -474,7 +485,7 @@ public:
 
     // 对所有内部 conv 应用 momentum 更新 + weight decay
     void apply_momentum_update(float learning_rate, float momentum, float weight_decay,
-                               std::vector<float>& vw, std::vector<float>& vb) {
+                               aligned_vector<float>& vw, aligned_vector<float>& vb) {
         size_t w_off = 0, b_off = 0;
         auto apply = [&](AI::network::layers::conv2d_layer* conv, bool use_wd) {
             for (size_t i = 0; i < conv->weights.size(); ++i) {
@@ -518,7 +529,7 @@ public:
     }
 
     // 收集所有可训练参数（顺序：cv1 -> cv2）
-    void collect_parameters(std::vector<float>& out) const {
+    void collect_parameters(aligned_vector<float>& out) const {
         out.insert(out.end(), cv1_->weights.begin(), cv1_->weights.end());
         out.insert(out.end(), cv1_->bias.begin(), cv1_->bias.end());
         out.insert(out.end(), cv2_->weights.begin(), cv2_->weights.end());
@@ -526,8 +537,8 @@ public:
     }
 
     // 从 params 的 offset 位置加载参数，offset 会被递增
-    void load_parameters(const std::vector<float>& params, size_t& offset) {
-        auto copy = [&](std::vector<float>& dst, size_t n) {
+    void load_parameters(const aligned_vector<float>& params, size_t& offset) {
+        auto copy = [&](aligned_vector<float>& dst, size_t n) {
             if (offset + n > params.size()) {
                 print(MES::_err, "<sppf> load_parameters 越界: offset={}, n={}, size={}", offset, n, params.size());
                 return;
@@ -550,8 +561,8 @@ public:
     const float* get_cv1_weights() const { return cv1_->weights.data(); }
     
     // 公开成员，供 DAG 前向传播保存输入输出
-    std::vector<float> input;
-    std::vector<float> output;
+    aligned_vector<float> input;
+    aligned_vector<float> output;
 
 private:
     std::unique_ptr<AI::network::layers::conv2d_layer> cv1_;
@@ -565,16 +576,16 @@ private:
     int input_height_ = 0;
     int input_width_ = 0;
     
-    std::vector<float> input_;
-    std::vector<float> cv1_output_;   // cv1 输出（供 backward 使用）
-    std::vector<float> pool1_output_; // 第一次 max_pool 输出
-    std::vector<float> pool2_output_; // 第二次 max_pool 输出
-    std::vector<float> pool3_output_; // 第三次 max_pool 输出
+    aligned_vector<float> input_;
+    aligned_vector<float> cv1_output_;   // cv1 输出（供 backward 使用）
+    aligned_vector<float> pool1_output_; // 第一次 max_pool 输出
+    aligned_vector<float> pool2_output_; // 第二次 max_pool 输出
+    aligned_vector<float> pool3_output_; // 第三次 max_pool 输出
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
     
     // CPU版本：Same padding的最大池化
-    void max_pool_same(const std::vector<float>& input,
-                       std::vector<float>& output,
+    void max_pool_same(const aligned_vector<float>& input,
+                       aligned_vector<float>& output,
                        int batch_size, int channels,
                        int height, int width, int kernel) {
         output.resize(batch_size * channels * height * width);
@@ -617,10 +628,10 @@ private:
     // grad_output 是池化输出的梯度, output 是池化输出, input 是池化输入
     // 将梯度路由回前向中取最大值的那个输入位置
     void max_pool_same_backward(
-        const std::vector<float>& output,     // 池化输出（前向结果）
-        const std::vector<float>& input,      // 池化输入
-        const std::vector<float>& grad_output,// 输出梯度
-        std::vector<float>& grad_input,       // 输入梯度（输出）
+        const aligned_vector<float>& output,     // 池化输出（前向结果）
+        const aligned_vector<float>& input,      // 池化输入
+        const aligned_vector<float>& grad_output,// 输出梯度
+        aligned_vector<float>& grad_input,       // 输入梯度（输出）
         int batch_size, int channels,
         int height, int width, int kernel) {
         grad_input.assign(batch_size * channels * height * width, 0.0f);

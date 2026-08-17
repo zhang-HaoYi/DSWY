@@ -2,14 +2,18 @@
 // 实现各种损失函数及其梯度计算
 
 #include "AI/network/core/loss.h"
+#include "AI/network/core/aligned_allocator.h"
 #include <algorithm>
 
 namespace AI {
 namespace network {
 namespace core {
+
+template<typename T> using aligned_vector = AI::network::core::aligned_vector<T>;
+
 namespace loss {
 
-float mse(const std::vector<float>& pred, const std::vector<float>& target) {
+float mse(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target) {
     if (pred.size() != target.size()) {
         print(MES::_err, "<AI_NET_LOSS> MSE: 预测值与目标值大小不匹配");
         return 0.0f;
@@ -29,7 +33,7 @@ float mse(const std::vector<float>& pred, const std::vector<float>& target) {
     return sum / static_cast<float>(pred.size());
 }
 
-std::vector<float> mse_grad(const std::vector<float>& pred, const std::vector<float>& target) {
+core::aligned_vector<float> mse_grad(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target) {
     if (pred.size() != target.size()) {
         print(MES::_err, "<AI_NET_LOSS> MSE_GRAD: 预测值与目标值大小不匹配");
         return {};
@@ -40,7 +44,7 @@ std::vector<float> mse_grad(const std::vector<float>& pred, const std::vector<fl
         return {};
     }
     
-    std::vector<float> grad(pred.size());
+    core::aligned_vector<float> grad(pred.size());
     float scale = 2.0f / static_cast<float>(pred.size());
     
     for (size_t i = 0; i < pred.size(); ++i) {
@@ -50,7 +54,7 @@ std::vector<float> mse_grad(const std::vector<float>& pred, const std::vector<fl
     return grad;
 }
 
-float cross_entropy(const std::vector<float>& pred, const std::vector<float>& target) {
+float cross_entropy(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target) {
     if (pred.size() != target.size()) {
         print(MES::_err, "<AI_NET_LOSS> CROSS_ENTROPY: 预测值与目标值大小不匹配");
         return 0.0f;
@@ -72,7 +76,7 @@ float cross_entropy(const std::vector<float>& pred, const std::vector<float>& ta
     return sum / static_cast<float>(pred.size());
 }
 
-std::vector<float> cross_entropy_grad(const std::vector<float>& pred, const std::vector<float>& target) {
+core::aligned_vector<float> cross_entropy_grad(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target) {
     if (pred.size() != target.size()) {
         print(MES::_err, "<AI_NET_LOSS> CROSS_ENTROPY_GRAD: 预测值与目标值大小不匹配");
         return {};
@@ -83,7 +87,7 @@ std::vector<float> cross_entropy_grad(const std::vector<float>& pred, const std:
         return {};
     }
     
-    std::vector<float> grad(pred.size());
+    core::aligned_vector<float> grad(pred.size());
     constexpr float epsilon = 1e-7f;
     float scale = 1.0f / static_cast<float>(pred.size());
     
@@ -95,7 +99,7 @@ std::vector<float> cross_entropy_grad(const std::vector<float>& pred, const std:
     return grad;
 }
 
-float cross_entropy_softmax(const std::vector<float>& logits, int target_class) {
+float cross_entropy_softmax(const core::aligned_vector<float>& logits, int target_class) {
     if (logits.empty()) {
         print(MES::_err, "<AI_NET_LOSS> CROSS_ENTROPY_SOFTMAX: 输入为空");
         return 0.0f;
@@ -118,7 +122,7 @@ float cross_entropy_softmax(const std::vector<float>& logits, int target_class) 
     return log_sum_exp - logits[target_class];
 }
 
-std::vector<float> cross_entropy_softmax_grad(const std::vector<float>& logits, int target_class) {
+core::aligned_vector<float> cross_entropy_softmax_grad(const core::aligned_vector<float>& logits, int target_class) {
     if (logits.empty()) {
         print(MES::_err, "<AI_NET_LOSS> CROSS_ENTROPY_SOFTMAX_GRAD: 输入为空");
         return {};
@@ -136,7 +140,7 @@ std::vector<float> cross_entropy_softmax_grad(const std::vector<float>& logits, 
         sum_exp += std::exp(logit - max_logit);
     }
     
-    std::vector<float> grad(logits.size());
+    core::aligned_vector<float> grad(logits.size());
     for (size_t i = 0; i < logits.size(); ++i) {
         float softmax_val = std::exp(logits[i] - max_logit) / sum_exp;
         grad[i] = softmax_val - (static_cast<int>(i) == target_class ? 1.0f : 0.0f);
@@ -145,7 +149,7 @@ std::vector<float> cross_entropy_softmax_grad(const std::vector<float>& logits, 
     return grad;
 }
 
-float binary_cross_entropy(const std::vector<float>& pred, const std::vector<float>& target) {
+float binary_cross_entropy(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target) {
     if (pred.size() != target.size()) {
         print(MES::_err, "<AI_NET_LOSS> BCE: 预测值与目标值大小不匹配");
         return 0.0f;
@@ -167,7 +171,7 @@ float binary_cross_entropy(const std::vector<float>& pred, const std::vector<flo
     return sum / static_cast<float>(pred.size());
 }
 
-std::vector<float> binary_cross_entropy_grad(const std::vector<float>& pred, const std::vector<float>& target) {
+core::aligned_vector<float> binary_cross_entropy_grad(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target) {
     if (pred.size() != target.size()) {
         print(MES::_err, "<AI_NET_LOSS> BCE_GRAD: 预测值与目标值大小不匹配");
         return {};
@@ -178,7 +182,7 @@ std::vector<float> binary_cross_entropy_grad(const std::vector<float>& pred, con
         return {};
     }
     
-    std::vector<float> grad(pred.size());
+    core::aligned_vector<float> grad(pred.size());
     constexpr float epsilon = 1e-7f;
     float scale = 1.0f / static_cast<float>(pred.size());
     
@@ -190,7 +194,7 @@ std::vector<float> binary_cross_entropy_grad(const std::vector<float>& pred, con
     return grad;
 }
 
-float mae(const std::vector<float>& pred, const std::vector<float>& target) {
+float mae(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target) {
     if (pred.size() != target.size()) {
         print(MES::_err, "<AI_NET_LOSS> MAE: 预测值与目标值大小不匹配");
         return 0.0f;
@@ -209,7 +213,7 @@ float mae(const std::vector<float>& pred, const std::vector<float>& target) {
     return sum / static_cast<float>(pred.size());
 }
 
-std::vector<float> mae_grad(const std::vector<float>& pred, const std::vector<float>& target) {
+core::aligned_vector<float> mae_grad(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target) {
     if (pred.size() != target.size()) {
         print(MES::_err, "<AI_NET_LOSS> MAE_GRAD: 预测值与目标值大小不匹配");
         return {};
@@ -220,7 +224,7 @@ std::vector<float> mae_grad(const std::vector<float>& pred, const std::vector<fl
         return {};
     }
     
-    std::vector<float> grad(pred.size());
+    core::aligned_vector<float> grad(pred.size());
     float scale = 1.0f / static_cast<float>(pred.size());
     
     for (size_t i = 0; i < pred.size(); ++i) {
@@ -231,7 +235,7 @@ std::vector<float> mae_grad(const std::vector<float>& pred, const std::vector<fl
     return grad;
 }
 
-float huber_loss(const std::vector<float>& pred, const std::vector<float>& target, float delta) {
+float huber_loss(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target, float delta) {
     if (pred.size() != target.size()) {
         print(MES::_err, "<AI_NET_LOSS> HUBER: 预测值与目标值大小不匹配");
         return 0.0f;
@@ -255,7 +259,7 @@ float huber_loss(const std::vector<float>& pred, const std::vector<float>& targe
     return sum / static_cast<float>(pred.size());
 }
 
-std::vector<float> huber_loss_grad(const std::vector<float>& pred, const std::vector<float>& target, float delta) {
+core::aligned_vector<float> huber_loss_grad(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target, float delta) {
     if (pred.size() != target.size()) {
         print(MES::_err, "<AI_NET_LOSS> HUBER_GRAD: 预测值与目标值大小不匹配");
         return {};
@@ -266,7 +270,7 @@ std::vector<float> huber_loss_grad(const std::vector<float>& pred, const std::ve
         return {};
     }
     
-    std::vector<float> grad(pred.size());
+    core::aligned_vector<float> grad(pred.size());
     float scale = 1.0f / static_cast<float>(pred.size());
     
     for (size_t i = 0; i < pred.size(); ++i) {

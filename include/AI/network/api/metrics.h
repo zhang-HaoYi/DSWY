@@ -17,10 +17,14 @@
 #include <iomanip>
 
 #include "../core/loss.h"  // 委托给core::loss实现
+#include "../core/aligned_allocator.h"
 
 namespace AI {
 namespace network {
 namespace api {
+
+template<typename T>
+using aligned_vector = AI::network::core::aligned_vector<T>;
 
 // 指标计算结果
 struct metrics_result {
@@ -301,7 +305,9 @@ public:
         const std::vector<float>& predictions,
         const std::vector<float>& targets
     ) {
-        return core::loss::mse(predictions, targets);
+        core::aligned_vector<float> pred(predictions.begin(), predictions.end());
+        core::aligned_vector<float> tgt(targets.begin(), targets.end());
+        return core::loss::mse(pred, tgt);
     }
     
     // 交叉熵损失（委托给core::loss::cross_entropy）
@@ -309,7 +315,9 @@ public:
         const std::vector<float>& predictions,
         const std::vector<float>& targets
     ) {
-        return core::loss::cross_entropy(predictions, targets);
+        core::aligned_vector<float> pred(predictions.begin(), predictions.end());
+        core::aligned_vector<float> tgt(targets.begin(), targets.end());
+        return core::loss::cross_entropy(pred, tgt);
     }
     
     // 二元交叉熵损失（委托给core::loss::binary_cross_entropy）
@@ -317,7 +325,9 @@ public:
         const std::vector<float>& predictions,
         const std::vector<float>& targets
     ) {
-        return core::loss::binary_cross_entropy(predictions, targets);
+        core::aligned_vector<float> pred(predictions.begin(), predictions.end());
+        core::aligned_vector<float> tgt(targets.begin(), targets.end());
+        return core::loss::binary_cross_entropy(pred, tgt);
     }
     
     // MAE损失（委托给core::loss::mae）
@@ -325,7 +335,9 @@ public:
         const std::vector<float>& predictions,
         const std::vector<float>& targets
     ) {
-        return core::loss::mae(predictions, targets);
+        core::aligned_vector<float> pred(predictions.begin(), predictions.end());
+        core::aligned_vector<float> tgt(targets.begin(), targets.end());
+        return core::loss::mae(pred, tgt);
     }
     
     // Huber损失（委托给core::loss::huber_loss）
@@ -334,7 +346,9 @@ public:
         const std::vector<float>& targets,
         float delta = 1.0f
     ) {
-        return core::loss::huber_loss(predictions, targets, delta);
+        core::aligned_vector<float> pred(predictions.begin(), predictions.end());
+        core::aligned_vector<float> tgt(targets.begin(), targets.end());
+        return core::loss::huber_loss(pred, tgt, delta);
     }
 };
 

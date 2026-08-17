@@ -1207,10 +1207,12 @@ inline api::full_trainer::validation_result api::full_trainer::run_validation(
                     }
                 }
                 if (!detect_shapes.empty() && !targets.empty()) {
-                    std::vector<float> val_grad;
+                    AI::network::core::aligned_vector<float> val_grad;
+                    AI::network::core::aligned_vector<float> aligned_pred(pred.output.begin(), pred.output.end());
+                    AI::network::core::aligned_vector<float> aligned_targets(targets.begin(), targets.end());
                     float v_loss = AI::network::compatible::yolov8::layers::detect_head::compute_yolov8_loss_with_raw(
-                        pred.output, detect_shapes, detect_strides,
-                        cfg.num_classes, detect_reg_max, targets,
+                        aligned_pred, detect_shapes, detect_strides,
+                        cfg.num_classes, detect_reg_max, aligned_targets,
                         1.0f, 1.0f, 1.0f, val_grad);
                     total_loss += v_loss;
                 }

@@ -13,6 +13,7 @@
 #include "../models/ann_network.h"
 #include "../core/loss.h"
 #include "../core/optimizer.h"
+#include "../core/aligned_allocator.h"
 #include "message/print.hpp"
 
 #include <memory>
@@ -25,6 +26,8 @@
 
 namespace AI {
 namespace network {
+
+template<typename T> using aligned_vector = AI::network::core::aligned_vector<T>;
 
 // 损失函数类型
 enum class loss_type {
@@ -161,8 +164,8 @@ public:
                 int current_batch_size = end - start;
 
                 // 构建批次数据（展平）
-                std::vector<float> batch_input(current_batch_size * input_dim);
-                std::vector<float> batch_target(current_batch_size * output_dim);
+                aligned_vector<float> batch_input(current_batch_size * input_dim);
+                aligned_vector<float> batch_target(current_batch_size * output_dim);
 
                 for (int i = start; i < end; ++i) {
                     assert(static_cast<int>(train_inputs[i].size()) == input_dim &&
@@ -184,7 +187,7 @@ public:
                       batch_idx, (num_samples + batch_size - 1) / batch_size, output.size());
 
                 // 计算损失和梯度（根据损失函数类型）
-                std::vector<float> loss_grad(output.size());
+                aligned_vector<float> loss_grad(output.size());
                 float batch_loss = 0.0f;
 
                 switch (loss_type_) {
@@ -252,7 +255,8 @@ public:
             if (!val_inputs.empty()) {
                 val_loss = 0.0f;
                 for (size_t i = 0; i < val_inputs.size(); ++i) {
-                    auto pred = model_->forward(val_inputs[i], 1);
+                    aligned_vector<float> aligned_val(val_inputs[i].begin(), val_inputs[i].end());
+                    auto pred = model_->forward(aligned_val, 1);
                     for (size_t j = 0; j < pred.size(); ++j) {
                         float diff = pred[j] - val_targets[i][j];
                         val_loss += diff * diff;
@@ -288,7 +292,9 @@ public:
 
         state_ = network_state::INFERRING;
         auto start = std::chrono::high_resolution_clock::now();
-        result.output = model_->forward(input, 1);
+        aligned_vector<float> aligned_input(input.begin(), input.end());
+        auto aligned_output = model_->forward(aligned_input, 1);
+        result.output.assign(aligned_output.begin(), aligned_output.end());
         auto end = std::chrono::high_resolution_clock::now();
         result.inference_time_ms = std::chrono::duration<float, std::milli>(end - start).count();
         result.success = true;
@@ -310,7 +316,9 @@ public:
 
         result.outputs.reserve(inputs.size());
         for (const auto& input : inputs) {
-            result.outputs.push_back(model_->forward(input, 1));
+            aligned_vector<float> aligned_input(input.begin(), input.end());
+            auto aligned_output = model_->forward(aligned_input, 1);
+            result.outputs.emplace_back(aligned_output.begin(), aligned_output.end());
         }
 
         auto end = std::chrono::high_resolution_clock::now();

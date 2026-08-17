@@ -26,6 +26,7 @@
 #include "mylib/result.hpp"
 #include "message/print.hpp"
 #include "thread/pool.hpp"
+#include "../core/aligned_allocator.h"
 
 #include <vector>
 #include <memory>
@@ -42,6 +43,8 @@ namespace AI {
 namespace network {
 namespace compatible {
 namespace yolov8 {
+
+template<typename T> using aligned_vector = AI::network::core::aligned_vector<T>;
 
 class yolov8_network : public network_base {
 public:
@@ -138,7 +141,7 @@ public:
         int epochs,
         float learning_rate
     ) override;
-    
+
     train_result train(
         const std::vector<std::vector<float>>& train_inputs,
         const std::vector<std::vector<float>>& train_targets,
@@ -150,21 +153,21 @@ public:
         epoch_callback on_epoch_end = nullptr,
         batch_callback on_batch_end = nullptr
     ) override;
-    
+
     inference_result predict(const std::vector<float>& input) override;
     batch_inference_result predict_batch(
         const std::vector<std::vector<float>>& inputs
     ) override;
-    
+
     AI::network::result<void> save(const std::string& path) override;
     AI::network::result<void> save_pytorch(const std::string& path);
     AI::network::result<void> load(const std::string& path) override;
     AI::network::result<void> load_pytorch(const std::string& path);
-    
+
     std::vector<float> get_parameters() const override;
     void set_parameters(const std::vector<float>& params) override;
     size_t get_parameter_count() const override;
-    
+
     void summary() const override;
     AI::network::result<void> validate_input(const std::vector<float>& input) const override;
     std::vector<std::string> get_layer_names() const override;
@@ -185,10 +188,7 @@ public:
     // 主线程按拓扑序逐层调用算子 forward(batch_input, batch_size, num_threads)。
     // 算子内部通过 thread::pool 做通道级切片 GEMM（Intra-op 并行）。
     // 返回每个样本的最终输出（已按 batch 维度拆分）。
-    std::vector<std::vector<float>> forward_batch(
-        const std::vector<std::vector<float>>& inputs,
-        int batch_size,
-        int num_threads);
+    std::vector<std::vector<float>> forward_batch(const std::vector<std::vector<float>>& inputs, int batch_size, int num_threads);
 
     // DAG 反向传播：构建反向依赖图（正向依赖反转），以 DAG 并行执行反向传播。
     // current_grad: 初始梯度（来自损失函数）
@@ -306,15 +306,15 @@ private:
     AI::network::core::dag_scheduler dag_scheduler_;
 
     // backward_dag 梯度缓冲：grad_buffers_[i] 存储第 i 层的反向传播梯度输出
-    std::vector<std::vector<float>> grad_buffers_;
+    std::vector<aligned_vector<float>> grad_buffers_;
     // TODO: 内存问题 4 - grad_buffers_ 未清理
     // backward_dag 完成后添加 grad_buffers_.clear()
     // 梯度路由互斥锁（shared_ptr 使类可拷贝）
     std::shared_ptr<std::mutex> grad_route_mtx_ = std::make_shared<std::mutex>();
 
     // SGD momentum 缓冲区（每层的权重/偏置 velocity）
-    std::vector<std::vector<float>> velocity_w_;  // velocity_w_[i] = 第 i 层 conv 的权重 velocity
-    std::vector<std::vector<float>> velocity_b_;  // velocity_b_[i] = 第 i 层 conv 的偏置 velocity
+    std::vector<aligned_vector<float>> velocity_w_;  // velocity_w_[i] = 第 i 层 conv 的权重 velocity
+    std::vector<aligned_vector<float>> velocity_b_;  // velocity_b_[i] = 第 i 层 conv 的偏置 velocity
     float momentum_ = 0.937f;     // 对齐 ultralytics 默认值
     float weight_decay_ = 0.0005f; // 对齐 ultralytics 默认值
 
@@ -333,14 +333,14 @@ private:
     // prepare_fn 只写 workspace + layer_outputs，不写层对象成员变量
     // backward 从 workspace 读取 forward 状态，避免并发践踏
     struct layer_workspace {
-        std::vector<float> input;         // forward 输入（CONV/C2F/SPPF/UPSAMPLE）
-        std::vector<float> full_input;    // forward 完整输入（CONV，backward 需要）
-        std::vector<float> output;        // forward 输出（CONV/C2F/SPPF/UPSAMPLE）
-        std::vector<float> full_output;   // forward 完整输出（CONV，backward 需要）
-        std::vector<float> col_buffer;    // im2col 缓冲区（CONV）
+        aligned_vector<float> input;         // forward 输入（CONV/C2F/SPPF/UPSAMPLE）
+        aligned_vector<float> full_input;    // forward 完整输入（CONV，backward 需要）
+        aligned_vector<float> output;        // forward 输出（CONV/C2F/SPPF/UPSAMPLE）
+        aligned_vector<float> full_output;   // forward 完整输出（CONV，backward 需要）
+        aligned_vector<float> col_buffer;    // im2col 缓冲区（CONV）
         // backward 只读指针：指向 saved_layer_outputs_ 中的数据（避免拷贝 ~1.7GB）
-        const std::vector<float>* saved_input = nullptr;
-        const std::vector<float>* saved_output = nullptr;
+        const aligned_vector<float>* saved_input = nullptr;
+        const aligned_vector<float>* saved_output = nullptr;
     };
     std::unordered_map<int, layer_workspace> workspace_;
     std::unique_ptr<runtime::memory::MemoryToken> forward_token_;  // 级联令牌：forward 总预算
@@ -350,11 +350,11 @@ private:
     // 建议：根据实际层使用模式计算
 
     // 保存 forward 的 layer_outputs，供 backward_dag 重建 workspace
-    std::vector<std::vector<float>> saved_layer_outputs_;
+    std::vector<aligned_vector<float>> saved_layer_outputs_;
     // 考虑只保存必要的输出或使用移动语义
 
     // forward_batch 保存的完整 batch 输出（未按样本拆分），供 backward_dag 使用
-    std::vector<float> last_batch_output_;
+    aligned_vector<float> last_batch_output_;
     // TODO: 内存问题 5 - last_batch_output_ 保留
     // 反向传播后清理：last_batch_output_.clear(); last_batch_output_.shrink_to_fit();
 
@@ -372,8 +372,8 @@ private:
 
     // 辅助函数：from 索引映射
     int resolve_from_index(int from_idx, int current_layer_idx) const;
-    const std::vector<float>& get_layer_output(
-        const std::vector<std::vector<float>>& layer_outputs, int from_idx, int current_layer_idx) const;
+    const aligned_vector<float>& get_layer_output(
+        const std::vector<aligned_vector<float>>& layer_outputs, int from_idx, int current_layer_idx) const;
     std::tuple<int, int, int> get_layer_shape(int from_idx, int current_layer_idx) const;
 
     // ----- DAG 辅助方法 -----
@@ -382,34 +382,34 @@ private:
     void build_dag_dependencies(std::vector<std::vector<int>>& deps) const;
 
     // 获取层输入（从 layer_outputs 中根据 from 索引收集）
-    std::vector<float> collect_layer_input(
+    aligned_vector<float> collect_layer_input(
         const network_layer& layer, int li,
-        const std::vector<std::vector<float>>& layer_outputs) const;
+        const std::vector<aligned_vector<float>>& layer_outputs) const;
 
     // 注册 DAG 前向节点（conv prepare + slice）
     void register_dag_forward_conv(int li,
         const std::shared_ptr<AI::network::layers::conv2d_layer>& conv,
-        std::vector<std::vector<float>>& layer_outputs,
+        std::vector<aligned_vector<float>>& layer_outputs,
         int batch_size);
     void register_dag_forward_c2f(int li,
         const std::shared_ptr<layers::c2f_layer>& c2f,
-        std::vector<std::vector<float>>& layer_outputs,
+        std::vector<aligned_vector<float>>& layer_outputs,
         int batch_size);
     void register_dag_forward_sppf(int li,
         const std::shared_ptr<layers::sppf_layer>& sppf,
-        std::vector<std::vector<float>>& layer_outputs,
+        std::vector<aligned_vector<float>>& layer_outputs,
         int batch_size);
     void register_dag_forward_upsample(int li,
         const std::shared_ptr<layers::upsample_layer>& upsample,
-        std::vector<std::vector<float>>& layer_outputs,
+        std::vector<aligned_vector<float>>& layer_outputs,
         int batch_size);
     void register_dag_forward_concat(int li,
         const std::shared_ptr<layers::concat_layer>& concat,
-        std::vector<std::vector<float>>& layer_outputs,
+        std::vector<aligned_vector<float>>& layer_outputs,
         int batch_size);
     void register_dag_forward_detect(int li,
         const std::shared_ptr<layers::detect_head>& detect,
-        std::vector<std::vector<float>>& layer_outputs,
+        std::vector<aligned_vector<float>>& layer_outputs,
         int batch_size);
 
     // ----- DAG 反向传播辅助方法 -----
@@ -419,10 +419,10 @@ private:
     void build_backward_dag_dependencies(std::vector<std::vector<int>>& backward_deps) const;
 
     // 收集层 li 的反向传播输入梯度（从所有消费该层输出的层累积）
-    std::vector<float> collect_backward_gradient(int li, int batch_size) const;
+    aligned_vector<float> collect_backward_gradient(int li, int batch_size) const;
 
     // 层间梯度裁剪：按 max_abs 缩放，防止梯度在反向传播中指数爆炸
-    static void clip_gradient_inplace(std::vector<float>& grad, float max_norm = 10.0f) {
+    static void clip_gradient_inplace(aligned_vector<float>& grad, float max_norm = 10.0f) {
         if (grad.empty()) return;
         float max_abs = 0.0f;
         for (float g : grad) { float a = std::abs(g); if (a > max_abs) max_abs = a; }
@@ -435,7 +435,7 @@ private:
     // 将层 li 的梯度路由到其前置层（正向依赖的层）
     void route_gradient_to_prereqs(int li, int batch_size);
     // 将指定梯度路由到层 li 的前置层（backward 函数直接传 grad_input，避免覆盖 grad_buffers_）
-    void route_gradient_to_prereqs(int li, int batch_size, const std::vector<float>& grad_to_route);
+    void route_gradient_to_prereqs(int li, int batch_size, const aligned_vector<float>& grad_to_route);
 
     // 查找所有消费层 li 输出的层（正向 dependents）
     std::vector<int> find_consumers(int li) const;
@@ -831,9 +831,9 @@ inline void yolov8_network::precompute_dependents() {
 // 从 layer_outputs 中根据 from 索引收集层输入
 // 对单输入层（CONV/C2F/SPPF/UPSAMPLE）：返回 from[0] 对应的输出
 // 对多输入层（CONCAT/DETECT）：拼接多个来源的输出
-inline std::vector<float> yolov8_network::collect_layer_input(
+inline aligned_vector<float> yolov8_network::collect_layer_input(
     const network_layer& layer, int li,
-    const std::vector<std::vector<float>>& layer_outputs) const {
+    const std::vector<aligned_vector<float>>& layer_outputs) const {
     
     if (layer.from.empty()) {
         // 依赖前一层（或根节点依赖输入 layer_outputs[0]）
@@ -847,7 +847,7 @@ inline std::vector<float> yolov8_network::collect_layer_input(
     }
     
     // 多输入层（CONCAT/DETECT）：拼接
-    std::vector<float> combined;
+    aligned_vector<float> combined;
     for (int from_idx : layer.from) {
         int resolved = resolve_from_index(from_idx, li);
         auto& src = layer_outputs[static_cast<size_t>(resolved)];
@@ -860,7 +860,7 @@ inline std::vector<float> yolov8_network::collect_layer_input(
 
 inline void yolov8_network::register_dag_forward_conv(int li,
     const std::shared_ptr<AI::network::layers::conv2d_layer>& conv,
-    std::vector<std::vector<float>>& layer_outputs,
+    std::vector<aligned_vector<float>>& layer_outputs,
     int batch_size) {
 
     // 确保输出缓冲区已预分配
@@ -882,7 +882,7 @@ inline void yolov8_network::register_dag_forward_conv(int li,
         [this, conv, li, &layer_outputs, batch_size, num_subtasks](int) {
             auto& ws = this->workspace_[li];
             auto& layer_def = this->layers_[static_cast<size_t>(li)];
-            std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
+            aligned_vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
             // 保存输入到 workspace（供 backward 使用）
             ws.input = input;
             ws.full_input = input;
@@ -945,7 +945,7 @@ inline void yolov8_network::register_dag_forward_conv(int li,
 
 inline void yolov8_network::register_dag_forward_c2f(int li,
     const std::shared_ptr<layers::c2f_layer>& c2f,
-    std::vector<std::vector<float>>& layer_outputs,
+    std::vector<aligned_vector<float>>& layer_outputs,
     int batch_size) {
 
     // C2F 层输出缓冲区预分配
@@ -964,7 +964,7 @@ inline void yolov8_network::register_dag_forward_c2f(int li,
         [this, c2f, li, &layer_outputs, batch_size, num_subtasks](int) {
             auto& ws = this->workspace_[li];
             auto& layer_def = this->layers_[static_cast<size_t>(li)];
-            std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
+            aligned_vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
             ws.input = input;
             // 无子任务时直接执行完整 forward
             if (num_subtasks == 0) {
@@ -1018,7 +1018,7 @@ inline void yolov8_network::register_dag_forward_c2f(int li,
 
 inline void yolov8_network::register_dag_forward_sppf(int li,
     const std::shared_ptr<layers::sppf_layer>& sppf,
-    std::vector<std::vector<float>>& layer_outputs,
+    std::vector<aligned_vector<float>>& layer_outputs,
     int batch_size) {
 
     layer_outputs[static_cast<size_t>(li) + 1].resize(
@@ -1037,7 +1037,7 @@ inline void yolov8_network::register_dag_forward_sppf(int li,
         [this, sppf, li, &layer_outputs, batch_size, num_subtasks](int) {
             auto& ws = this->workspace_[li];
             auto& layer_def = this->layers_[static_cast<size_t>(li)];
-            std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
+            aligned_vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
             ws.input = input;
             if (num_subtasks == 0) {
                 sppf->forward(input, layer_outputs[static_cast<size_t>(li) + 1], batch_size, 1);
@@ -1086,7 +1086,7 @@ inline void yolov8_network::register_dag_forward_sppf(int li,
 
 inline void yolov8_network::register_dag_forward_upsample(int li,
     const std::shared_ptr<layers::upsample_layer>& upsample,
-    std::vector<std::vector<float>>& layer_outputs,
+    std::vector<aligned_vector<float>>& layer_outputs,
     int batch_size) {
 
     int spatial = upsample->get_output_height() * upsample->get_output_width();
@@ -1107,7 +1107,7 @@ inline void yolov8_network::register_dag_forward_upsample(int li,
         [this, upsample, li, &layer_outputs, batch_size, num_subtasks](int) {
             auto& ws = this->workspace_[li];
             auto& layer_def = this->layers_[static_cast<size_t>(li)];
-            std::vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
+            aligned_vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
             ws.input = input;
             if (num_subtasks == 0) {
                 upsample->forward(input, layer_outputs[static_cast<size_t>(li) + 1], batch_size);
@@ -1155,7 +1155,7 @@ inline void yolov8_network::register_dag_forward_upsample(int li,
 
 inline void yolov8_network::register_dag_forward_concat(int li,
     const std::shared_ptr<layers::concat_layer>& concat,
-    std::vector<std::vector<float>>& layer_outputs,
+    std::vector<aligned_vector<float>>& layer_outputs,
     int batch_size) {
 
     print(MES::_log, "[register_dag_forward_concat] li={} batch_size={}", li, batch_size);
@@ -1168,7 +1168,7 @@ inline void yolov8_network::register_dag_forward_concat(int li,
     print(MES::_log, "[register_dag_forward_concat] layer_outputs[{}] size={}", li+1, layer_outputs[static_cast<size_t>(li) + 1].size());
 
     // 收集多输入（prepare 阶段共享）
-    auto shared_inputs = std::make_shared<std::vector<std::vector<float>>>();
+    auto shared_inputs = std::make_shared<std::vector<aligned_vector<float>>>();
 
     print(MES::_log, "[register_dag_forward_concat] 准备调用set_node_fn");
     print(MES::_log, "[register_dag_forward_concat] dag_scheduler_.is_initialized()={}", dag_scheduler_.is_initialized());
@@ -1220,11 +1220,11 @@ inline void yolov8_network::register_dag_forward_concat(int li,
 
 inline void yolov8_network::register_dag_forward_detect(int li,
     const std::shared_ptr<layers::detect_head>& detect,
-    std::vector<std::vector<float>>& layer_outputs,
+    std::vector<aligned_vector<float>>& layer_outputs,
     int batch_size) {
 
     // 收集特征图（prepare 阶段共享）
-    auto shared_feature_maps = std::make_shared<std::vector<std::vector<float>>>();
+    auto shared_feature_maps = std::make_shared<std::vector<aligned_vector<float>>>();
 
     if (training_) {
         // 训练模式：使用 prepare_fn + subtask_fn（batch级切片）
@@ -1239,7 +1239,7 @@ inline void yolov8_network::register_dag_forward_detect(int li,
         auto subtask_done = std::make_shared<std::atomic<int>>(0);
 
         // 每个 subtask 的独立输出缓冲区（避免并发写同一个 vector）
-        auto per_subtask_outputs = std::make_shared<std::vector<std::vector<float>>>(num_subtasks);
+        auto per_subtask_outputs = std::make_shared<std::vector<aligned_vector<float>>>(num_subtasks);
 
         dag_scheduler_.set_node_fn(li,
             // prepare_fn: 收集特征图
@@ -1319,7 +1319,7 @@ inline void yolov8_network::register_dag_forward_detect(int li,
                 }
                 std::vector<layers::detection> dets;
                 detect->forward_inference(*shared_feature_maps, dets, batch_size);
-                std::vector<float> serialized;
+                aligned_vector<float> serialized;
                 for (const auto& det : dets) {
                     serialized.push_back(det.x1);
                     serialized.push_back(det.y1);
@@ -1375,14 +1375,14 @@ inline int yolov8_network::resolve_from_index(int from_idx, int current_layer_id
 }
 
 // 辅助函数：从 layer_outputs 获取指定 from 索引的输出
-inline const std::vector<float>& yolov8_network::get_layer_output(
-    const std::vector<std::vector<float>>& layer_outputs, int from_idx, int current_layer_idx
+inline const aligned_vector<float>& yolov8_network::get_layer_output(
+    const std::vector<aligned_vector<float>>& layer_outputs, int from_idx, int current_layer_idx
 ) const {
     int idx = resolve_from_index(from_idx, current_layer_idx);
     if (idx >= 0 && idx < static_cast<int>(layer_outputs.size())) {
         return layer_outputs[idx];
     }
-    static const std::vector<float> empty;
+    static const aligned_vector<float> empty;
     return empty;
 }
 
@@ -1415,22 +1415,24 @@ yolov8_network::forward_features(const std::vector<float>& input) {
     }
     int conv_threads = static_cast<int>(scheduler.core_threads());
 
-    std::vector<std::vector<float>> layer_outputs;
-    layer_outputs.push_back(input);
+    // 转换输入为 aligned_vector 以匹配层接口
+    std::vector<aligned_vector<float>> layer_outputs;
+    layer_outputs.push_back(aligned_vector<float>(input.begin(), input.end()));
 
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
         auto& layer = layers_[li];
-        std::vector<float> layer_output;
+        aligned_vector<float> layer_output;
 
         switch (layer.type) {
             case layer_type::CONV: {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
 
-                std::vector<float> layer_input;
+                aligned_vector<float> layer_input;
                 if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
                     layer_input = layer_outputs.back();
                 } else if (layer.from.size() == 1) {
-                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                    int resolved = resolve_from_index(layer.from[0], li);
+                    layer_input = layer_outputs[static_cast<size_t>(resolved)];
                 }
 
                 conv->forward(layer_input, batch_size, conv_threads);
@@ -1440,11 +1442,12 @@ yolov8_network::forward_features(const std::vector<float>& input) {
             case layer_type::C2F: {
                 auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
 
-                std::vector<float> layer_input;
+                aligned_vector<float> layer_input;
                 if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
                     layer_input = layer_outputs.back();
                 } else if (layer.from.size() == 1) {
-                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                    int resolved = resolve_from_index(layer.from[0], li);
+                    layer_input = layer_outputs[static_cast<size_t>(resolved)];
                 }
 
                 c2f->forward(layer_input, layer_output, batch_size, conv_threads);
@@ -1453,11 +1456,12 @@ yolov8_network::forward_features(const std::vector<float>& input) {
             case layer_type::SPPF: {
                 auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
 
-                std::vector<float> layer_input;
+                aligned_vector<float> layer_input;
                 if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
                     layer_input = layer_outputs.back();
                 } else if (layer.from.size() == 1) {
-                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                    int resolved = resolve_from_index(layer.from[0], li);
+                    layer_input = layer_outputs[static_cast<size_t>(resolved)];
                 }
 
                 sppf->forward(layer_input, layer_output, batch_size, conv_threads);
@@ -1466,11 +1470,12 @@ yolov8_network::forward_features(const std::vector<float>& input) {
             case layer_type::UPSAMPLE: {
                 auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
 
-                std::vector<float> layer_input;
+                aligned_vector<float> layer_input;
                 if (layer.from.empty() || (layer.from.size() == 1 && layer.from[0] == -1)) {
                     layer_input = layer_outputs.back();
                 } else if (layer.from.size() == 1) {
-                    layer_input = get_layer_output(layer_outputs, layer.from[0], li);
+                    int resolved = resolve_from_index(layer.from[0], li);
+                    layer_input = layer_outputs[static_cast<size_t>(resolved)];
                 }
 
                 upsample->forward(layer_input, layer_output, batch_size);
@@ -1479,11 +1484,12 @@ yolov8_network::forward_features(const std::vector<float>& input) {
             case layer_type::CONCAT: {
                 auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
 
-                std::vector<std::vector<float>> multi_inputs;
+                std::vector<aligned_vector<float>> multi_inputs;
                 std::vector<std::tuple<int, int, int>> input_shapes;
 
                 for (int from_idx : layer.from) {
-                    const auto& out = get_layer_output(layer_outputs, from_idx, li);
+                    int resolved = resolve_from_index(from_idx, li);
+                    const auto& out = layer_outputs[static_cast<size_t>(resolved)];
                     if (!out.empty()) {
                         multi_inputs.push_back(out);
                         input_shapes.push_back(get_layer_shape(from_idx, li));
@@ -1502,11 +1508,12 @@ yolov8_network::forward_features(const std::vector<float>& input) {
             case layer_type::DETECT: {
                 auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
 
-                std::vector<std::vector<float>> feature_maps;
+                std::vector<aligned_vector<float>> feature_maps;
                 std::vector<std::tuple<int, int, int>> shapes;
 
                 for (int from_idx : layer.from) {
-                    const auto& out = get_layer_output(layer_outputs, from_idx, li);
+                    int resolved = resolve_from_index(from_idx, li);
+                    const auto& out = layer_outputs[static_cast<size_t>(resolved)];
                     if (!out.empty()) {
                         feature_maps.push_back(out);
                         shapes.push_back(get_layer_shape(from_idx, li));
@@ -1538,7 +1545,13 @@ yolov8_network::forward_features(const std::vector<float>& input) {
         layer_outputs.push_back(layer_output);
     }
 
-    return layer_outputs;
+    // 转换返回值为 std::vector<std::vector<float>>
+    std::vector<std::vector<float>> result;
+    result.reserve(layer_outputs.size());
+    for (const auto& v : layer_outputs) {
+        result.emplace_back(v.begin(), v.end());
+    }
+    return result;
 }
 
 // ========== 批量前向传播实现 ==========
@@ -1556,11 +1569,11 @@ yolov8_network::forward_batch(
     print(MES::_log, "[forward_batch] 进入forward_batch函数");
     // layer_outputs[i] 保存第 i 层的批量输出（连续 [N, C, H, W] 内存块）
     // layer_outputs[0] = 网络输入（batch 维度已合并）
-    std::vector<std::vector<float>> layer_outputs;
+    std::vector<aligned_vector<float>> layer_outputs;
     layer_outputs.reserve(layers_.size() + 1);
 
     // ===== Batch 降维：将 N 个 [C, H, W] 拼接为 [N, C, H, W] 连续内存 =====
-    if (inputs.empty()) return layer_outputs;
+    if (inputs.empty()) return {};
     const size_t single_size = inputs[0].size();
 
     print(MES::_log, "[forward_batch] 开始 batch_size={} single_size={}", batch_size, single_size);
@@ -1569,7 +1582,7 @@ yolov8_network::forward_batch(
     const size_t MAX_SINGLE_SIZE = 100000000;  // 100MB上限
     if (single_size > MAX_SINGLE_SIZE) {
         print(MES::_err, "[forward_batch] single_size超过上限");
-        return layer_outputs;  // 过大，避免内存分配失败
+        return {};  // 过大，避免内存分配失败
     }
 
     // 防御性检查：限制batch总大小
@@ -1578,7 +1591,7 @@ yolov8_network::forward_batch(
         batch_size = MAX_BATCH_SIZE;  // 限制batch大小
     }
 
-    std::vector<float> batch_input;
+    aligned_vector<float> batch_input;
     batch_input.reserve(static_cast<size_t>(batch_size) * single_size);
     for (int i = 0; i < batch_size; ++i) {
         // 防御：若某样本大小不一致，跳过填充（保持算子 assert 行为）
@@ -1680,16 +1693,21 @@ yolov8_network::forward_batch(
     last_batch_output_ = saved_layer_outputs_.back();
 
     // 最终层输出 shape = [N, C_out, H_out, W_out]（连续内存）
-    const std::vector<float>& final_out = last_batch_output_;
+    const aligned_vector<float>& final_out = last_batch_output_;
     const size_t per_sample_size = final_out.size() / static_cast<size_t>(batch_size);
 
-    std::vector<std::vector<float>> per_sample_outputs(batch_size);
+    std::vector<aligned_vector<float>> per_sample_outputs(batch_size);
     for (int i = 0; i < batch_size; ++i) {
         per_sample_outputs[i].assign(
             final_out.begin() + i * per_sample_size,
             final_out.begin() + (i + 1) * per_sample_size);
     }
-    return per_sample_outputs;
+    // 转换返回值为 std::vector<std::vector<float>>
+    std::vector<std::vector<float>> result(per_sample_outputs.size());
+    for (size_t i = 0; i < per_sample_outputs.size(); ++i) {
+        result[i].assign(per_sample_outputs[i].begin(), per_sample_outputs[i].end());
+    }
+    return result;
 }
 
 // ============================================================================
@@ -1739,6 +1757,9 @@ inline void yolov8_network::backward_dag(
 
     print(MES::_log, "[backward_dag] 进入backward_dag函数, layers_.size()={}", layers_.size());
     if (layers_.empty()) return;
+
+    // 转换为 aligned_vector 以匹配层接口
+    const aligned_vector<float> aligned_grad(current_grad.begin(), current_grad.end());
 
     // 从 saved_layer_outputs_ 设置 workspace 指针（不拷贝数据，节省 ~1.7GB）
     if (!saved_layer_outputs_.empty()) {
@@ -1827,11 +1848,11 @@ inline void yolov8_network::backward_dag(
                 // loss 梯度布局 (per-sample): [s0_scale0, s0_scale1, s0_scale2, s1_scale0, ...]
                 // 需要把每个 scale 的梯度路由到对应的 C2f 层
                 dag_scheduler_.set_node_fn(li,
-                    [this, detect, li, current_grad, batch_size](int) {
+                    [this, detect, li, &aligned_grad, batch_size](int) {
                         // DETECT backward: 通过 detect_head::backward 计算输入梯度
                         // 重建 feature maps（DAG forward 没有调用 save_feature_maps）
                         auto& lyr = this->layers_[static_cast<size_t>(li)];
-                        std::vector<std::vector<float>> feature_maps;
+                        std::vector<aligned_vector<float>> feature_maps;
                         for (int from_idx : lyr.from) {
                             int resolved = this->resolve_from_index(from_idx, li);
                             if (resolved > 0) {
@@ -1846,15 +1867,15 @@ inline void yolov8_network::backward_dag(
                         }
                         detect->save_feature_maps(feature_maps);
 
-                        std::vector<std::vector<float>> grad_inputs;
-                        detect->backward(current_grad, grad_inputs, batch_size);
+                        std::vector<aligned_vector<float>> grad_inputs;
+                        detect->backward(aligned_grad, grad_inputs, batch_size);
 
                         for (size_t si = 0; si < lyr.from.size() && si < grad_inputs.size(); ++si) {
                             int from_idx = lyr.from[si];
                             int resolved = this->resolve_from_index(from_idx, li);
                             if (resolved > 0) {
                                 int c2f_li = resolved - 1;
-                                this->grad_buffers_[static_cast<size_t>(c2f_li)] = std::move(grad_inputs[si]);
+                                this->grad_buffers_[static_cast<size_t>(c2f_li)] = aligned_vector<float>(grad_inputs[si].begin(), grad_inputs[si].end());
                             }
                         }
                     },
@@ -1875,7 +1896,7 @@ inline void yolov8_network::backward_dag(
                     [this, concat, li, batch_size](int) {
                         print(MES::_log, "[backward] CONCAT[{}] 开始反向传播", li);
                         // 从自身 grad_buffers_ 获取梯度（由下游层通过 route_gradient_to_prereqs 写入）
-                        std::vector<float> grad_output = this->collect_backward_gradient(li, batch_size);
+                        aligned_vector<float> grad_output = this->collect_backward_gradient(li, batch_size);
                         clip_gradient_inplace(grad_output);  // 层间梯度裁剪
                         print(MES::_log, "[backward] CONCAT[{}] grad_output.size()={}", li, grad_output.size());
                         // === 诊断 ===
@@ -1888,7 +1909,7 @@ inline void yolov8_network::backward_dag(
                                    li, grad_output.size(), expected, nz, mx);
                         }
 
-                        std::vector<std::vector<float>> grad_inputs;
+                        std::vector<aligned_vector<float>> grad_inputs;
                         concat->backward(grad_output, grad_inputs, batch_size);
                         print(MES::_log, "[backward] CONCAT[{}] backward完成, grad_inputs.size()={}", li, grad_inputs.size());
 
@@ -1928,7 +1949,7 @@ inline void yolov8_network::backward_dag(
                 dag_scheduler_.set_node_fn(li,
                     [this, conv, li, batch_size](int) {
                         // 收集输入梯度（从所有消费该层输出的层）
-                        std::vector<float> dout = this->collect_backward_gradient(li, batch_size);
+                        aligned_vector<float> dout = this->collect_backward_gradient(li, batch_size);
                         // === 诊断 ===
                         {
                             size_t nz = 0; float mx = 0.0f;
@@ -1938,7 +1959,7 @@ inline void yolov8_network::backward_dag(
                         }
                         clip_gradient_inplace(dout);  // 层间梯度裁剪
 
-                        std::vector<float> din;
+                        aligned_vector<float> din;
                         auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
                         int bwd_spatial = conv->input_height * conv->input_width;
                         int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
@@ -1976,7 +1997,7 @@ inline void yolov8_network::backward_dag(
                         print(MES::_log, "[backward] C2F[{}] 开始反向传播, in_ch={} out_ch={} H={} W={}",
                               li, c2f->get_in_channels(), c2f->get_out_channels(),
                               c2f->get_output_height(), c2f->get_output_width());
-                        std::vector<float> dout = this->collect_backward_gradient(li, batch_size);
+                        aligned_vector<float> dout = this->collect_backward_gradient(li, batch_size);
                         // === DIAG ===
                         {
                             size_t nz = 0; float mx = 0.0f;
@@ -1986,7 +2007,7 @@ inline void yolov8_network::backward_dag(
                         }
                         clip_gradient_inplace(dout);  // 层间梯度裁剪
 
-                        std::vector<float> grad_input;
+                        aligned_vector<float> grad_input;
                         try {
                             c2f->backward(dout, grad_input, batch_size);
                         } catch (const std::exception& e) {
@@ -2017,11 +2038,11 @@ inline void yolov8_network::backward_dag(
                 dag_scheduler_.set_node_fn(li,
                     [this, sppf, li, batch_size](int) {
                         print(MES::_log, "[backward] SPPF[{}] 开始反向传播", li);
-                        std::vector<float> dout = this->collect_backward_gradient(li, batch_size);
+                        aligned_vector<float> dout = this->collect_backward_gradient(li, batch_size);
                         clip_gradient_inplace(dout);  // 层间梯度裁剪
                         print(MES::_log, "[backward] SPPF[{}] dout.size()={}", li, dout.size());
 
-                        std::vector<float> grad_input;
+                        aligned_vector<float> grad_input;
                         // 从 saved_layer_outputs_ 直接读取 forward 输入（避免拷贝）
                         auto ws_it = this->workspace_.find(li);
                         if (ws_it != this->workspace_.end() && ws_it->second.saved_input) {
@@ -2048,11 +2069,11 @@ inline void yolov8_network::backward_dag(
                 dag_scheduler_.set_node_fn(li,
                     [this, upsample, li, batch_size](int) {
                         print(MES::_log, "[backward] UPSAMPLE[{}] 开始反向传播", li);
-                        std::vector<float> dout = this->collect_backward_gradient(li, batch_size);
+                        aligned_vector<float> dout = this->collect_backward_gradient(li, batch_size);
                         clip_gradient_inplace(dout);  // 层间梯度裁剪
                         print(MES::_log, "[backward] UPSAMPLE[{}] dout.size()={}", li, dout.size());
 
-                        std::vector<float> grad_input;
+                        aligned_vector<float> grad_input;
                         upsample->backward(dout, grad_input, batch_size);
                         print(MES::_log, "[backward] UPSAMPLE[{}] backward完成, grad_input.size()={}", li, grad_input.size());
 
@@ -2068,7 +2089,7 @@ inline void yolov8_network::backward_dag(
     // 预填充最后一层的梯度缓冲（最后一层无消费者，直接接收 initial_grad）
     int last_li = static_cast<int>(layers_.size()) - 1;
     print(MES::_log, "[backward_dag] 设置最后一层梯度缓冲, last_li={}, grad_buffers_[{}].size()={}", last_li, last_li, grad_buffers_[static_cast<size_t>(last_li)].size());
-    grad_buffers_[static_cast<size_t>(last_li)] = current_grad;
+    grad_buffers_[static_cast<size_t>(last_li)] = aligned_grad;
     print(MES::_log, "[backward_dag] 梯度缓冲设置完成, now size={}", grad_buffers_[static_cast<size_t>(last_li)].size());
 
     print(MES::_log, "[backward_dag] DAG 执行中...");
@@ -2104,6 +2125,9 @@ inline void yolov8_network::backward_sequential(
     print(MES::_log, "[backward_seq] 进入序列化backward, layers_.size()={}", layers_.size());
     if (layers_.empty()) return;
 
+    // 转换为 aligned_vector 以匹配层接口
+    const aligned_vector<float> aligned_grad(current_grad.begin(), current_grad.end());
+
     // 1. 从 saved_layer_outputs_ 设置 workspace 指针（不拷贝数据）
     if (!saved_layer_outputs_.empty()) {
         for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
@@ -2135,7 +2159,7 @@ inline void yolov8_network::backward_sequential(
 
     // 4. 设置最后一层梯度缓冲
     int last_li = static_cast<int>(layers_.size()) - 1;
-    grad_buffers_[static_cast<size_t>(last_li)] = current_grad;
+    grad_buffers_[static_cast<size_t>(last_li)] = aligned_grad;
     print(MES::_log, "[backward_seq] last_li={}, grad_buffers_[{}].size()={}",
           last_li, last_li, grad_buffers_[static_cast<size_t>(last_li)].size());
 
@@ -2148,7 +2172,7 @@ inline void yolov8_network::backward_sequential(
             case layer_type::DETECT: {
                 auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
                 // 重建 feature maps（优先使用 saved_output 指针避免拷贝）
-                std::vector<std::vector<float>> feature_maps;
+                std::vector<aligned_vector<float>> feature_maps;
                 for (int from_idx : layer.from) {
                     int resolved = resolve_from_index(from_idx, li);
                     if (resolved > 0) {
@@ -2161,23 +2185,23 @@ inline void yolov8_network::backward_sequential(
                     }
                 }
                 detect->save_feature_maps(feature_maps);
-                std::vector<std::vector<float>> grad_inputs;
-                detect->backward(current_grad, grad_inputs, batch_size);
+                std::vector<aligned_vector<float>> grad_inputs;
+                detect->backward(aligned_grad, grad_inputs, batch_size);
                 for (size_t si = 0; si < layer.from.size() && si < grad_inputs.size(); ++si) {
                     int from_idx = layer.from[si];
                     int resolved = resolve_from_index(from_idx, li);
                     if (resolved > 0) {
                         int c2f_li = resolved - 1;
-                        grad_buffers_[static_cast<size_t>(c2f_li)] = std::move(grad_inputs[si]);
+                        grad_buffers_[static_cast<size_t>(c2f_li)] = aligned_vector<float>(grad_inputs[si].begin(), grad_inputs[si].end());
                     }
                 }
                 break;
             }
             case layer_type::CONCAT: {
                 auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
-                std::vector<float> grad_output = collect_backward_gradient(li, batch_size);
+                aligned_vector<float> grad_output = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(grad_output);
-                std::vector<std::vector<float>> grad_inputs;
+                std::vector<aligned_vector<float>> grad_inputs;
                 concat->backward(grad_output, grad_inputs, batch_size);
                 // 路由梯度到前置层
                 {
@@ -2202,9 +2226,9 @@ inline void yolov8_network::backward_sequential(
             }
             case layer_type::CONV: {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
-                std::vector<float> dout = collect_backward_gradient(li, batch_size);
+                aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
-                std::vector<float> din;
+                aligned_vector<float> din;
                 auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
                 int bwd_spatial = conv->input_height * conv->input_width;
                 int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
@@ -2223,9 +2247,9 @@ inline void yolov8_network::backward_sequential(
             }
             case layer_type::C2F: {
                 auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
-                std::vector<float> dout = collect_backward_gradient(li, batch_size);
+                aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
-                std::vector<float> grad_input;
+                aligned_vector<float> grad_input;
                 c2f->backward(dout, grad_input, batch_size);
                 clip_gradient_inplace(grad_input);
                 route_gradient_to_prereqs(li, batch_size, grad_input);
@@ -2233,9 +2257,9 @@ inline void yolov8_network::backward_sequential(
             }
             case layer_type::SPPF: {
                 auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
-                std::vector<float> dout = collect_backward_gradient(li, batch_size);
+                aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
-                std::vector<float> grad_input;
+                aligned_vector<float> grad_input;
                 auto ws_it = workspace_.find(li);
                 if (ws_it != workspace_.end() && ws_it->second.saved_input) {
                     sppf->backward(dout, grad_input, batch_size, *ws_it->second.saved_input);
@@ -2250,9 +2274,9 @@ inline void yolov8_network::backward_sequential(
             }
             case layer_type::UPSAMPLE: {
                 auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
-                std::vector<float> dout = collect_backward_gradient(li, batch_size);
+                aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
-                std::vector<float> grad_input;
+                aligned_vector<float> grad_input;
                 upsample->backward(dout, grad_input, batch_size);
                 route_gradient_to_prereqs(li, batch_size, grad_input);
                 break;
@@ -2274,7 +2298,7 @@ inline void yolov8_network::backward_sequential(
 }
 
 // 收集层 li 的反向传播输入梯度（从所有消费该层输出的层累积）
-inline std::vector<float> yolov8_network::collect_backward_gradient(
+inline aligned_vector<float> yolov8_network::collect_backward_gradient(
     int li, int batch_size) const {
 
     auto& layer = layers_[static_cast<size_t>(li)];
@@ -2286,7 +2310,7 @@ inline std::vector<float> yolov8_network::collect_backward_gradient(
     if (consumers.empty()) {
         // 无消费者：此层输出不被任何层使用，梯度为空
         print(MES::_log, "[collect_grad] 层{} 无消费者, 返回空梯度", li);
-        return std::vector<float>();
+        return aligned_vector<float>();
     }
 
     // 收集所有消费者的梯度
@@ -2297,7 +2321,7 @@ inline std::vector<float> yolov8_network::collect_backward_gradient(
     if (li < static_cast<int>(grad_buffers_.size())) {
         return grad_buffers_[static_cast<size_t>(li)];
     }
-    return std::vector<float>();
+    return aligned_vector<float>();
 }
 
 // 将层 li 的梯度累加到其前置层（正向依赖的层）
@@ -2385,7 +2409,7 @@ inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size) {
 
 // 重载：直接路由指定梯度到前置层，不读取 grad_buffers_[li]
 // backward 函数调用此版本，避免 grad_input 覆盖 grad_buffers_[li] 导致 size 冲突
-inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size, const std::vector<float>& grad_to_route) {
+inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size, const aligned_vector<float>& grad_to_route) {
     std::lock_guard<std::mutex> lock(*grad_route_mtx_);
     auto& layer = layers_[static_cast<size_t>(li)];
     print(MES::_log, "[route_grad] 层{} 开始路由(直接), grad.size()={}, from.size()={}", li, grad_to_route.size(), layer.from.size());
@@ -2438,7 +2462,7 @@ inline void yolov8_network::route_gradient_to_prereqs(int li, int batch_size, co
                 auto& target = grad_buffers_[static_cast<size_t>(prereq)];
                 auto chunk_start = grad_to_route.begin() + static_cast<ptrdiff_t>(offset);
                 auto chunk_end = chunk_start + static_cast<ptrdiff_t>(chunk_size);
-                std::vector<float> chunk(chunk_start, chunk_end);
+                aligned_vector<float> chunk(chunk_start, chunk_end);
                 if (target.empty()) {
                     target = std::move(chunk);
                 } else if (target.size() == chunk.size()) {
@@ -2797,6 +2821,7 @@ inline train_result yolov8_network::train(
         // 算子内部通过 thread::pool 做通道级切片 GEMM，
         // 中间状态（input/output/col_buffer）保存在各算子成员变量中，
         // 供阶段2 batch backward 使用。
+        // 转换输入为 aligned_vector 以匹配层接口
         auto batch_predictions = forward_batch(inputs, batch_size, op_threads);
 
         // === 诊断1: Raw Logits 统计（前向传播数值健康的"金标准"）===
@@ -2845,7 +2870,7 @@ inline train_result yolov8_network::train(
             print(MES::_inf, "[Loss Config] box_w={:.2f} cls_w={:.2f} dfl_w={:.2f} | nc={} bs={} | pos_norm=1.0 /batch_size",
                   current_box_weight, current_cls_weight, current_dfl_weight, num_classes_, batch_size);
 
-        std::vector<std::vector<float>> batch_grads;
+        std::vector<aligned_vector<float>> batch_grads;
         float batch_loss = 0.0f;
         float batch_box_loss = 0.0f, batch_cls_loss = 0.0f, batch_dfl_loss = 0.0f;
         float batch_box_x_loss = 0.0f, batch_box_y_loss = 0.0f;
@@ -2858,13 +2883,22 @@ inline train_result yolov8_network::train(
             for (int i = 0; i < batch_size; ++i)
                 batch_grads[i].resize(safe_size, 0.0f);
         } else {
+            // 转换为 aligned_vector 以匹配 detect_head 接口
+            std::vector<aligned_vector<float>> aligned_batch_pred;
+            aligned_batch_pred.reserve(batch_predictions.size());
+            for (const auto& v : batch_predictions)
+                aligned_batch_pred.emplace_back(v.begin(), v.end());
+            std::vector<aligned_vector<float>> aligned_targets;
+            aligned_targets.reserve(targets.size());
+            for (const auto& v : targets)
+                aligned_targets.emplace_back(v.begin(), v.end());
             batch_loss = layers::detect_head::compute_yolov8_loss_batch_with_raw(
-                batch_predictions,
+                aligned_batch_pred,
                 detect_input_shapes,
                 detect_strides,
                 num_classes_,
                 detect_reg_max,
-                targets,
+                aligned_targets,
                 current_box_weight,
                 current_cls_weight,
                 current_dfl_weight,
@@ -3097,7 +3131,7 @@ inline train_result yolov8_network::train(
             const auto& final_pred = batch_predictions.back();
             const size_t pred_size = final_pred.size();
 
-            std::vector<std::vector<float>> batch_grads;
+            std::vector<aligned_vector<float>> batch_grads;
             float batch_loss = 0.0f;
             float batch_box_loss = 0.0f, batch_cls_loss = 0.0f, batch_dfl_loss = 0.0f;
             float batch_box_x_loss = 0.0f, batch_box_y_loss = 0.0f;
@@ -3111,14 +3145,22 @@ inline train_result yolov8_network::train(
                 for (int i = 0; i < cur_bs; ++i)
                     batch_grads[i].resize(safe_size, 0.0f);
             } else {
+                // 转换为 aligned_vector 以匹配 detect_head 接口
+                std::vector<aligned_vector<float>> aligned_batch_pred;
+                aligned_batch_pred.reserve(batch_predictions.size());
+                for (const auto& v : batch_predictions)
+                    aligned_batch_pred.emplace_back(v.begin(), v.end());
+                std::vector<aligned_vector<float>> aligned_targets;
+                aligned_targets.reserve(end - start);
+                for (size_t i = start; i < end; ++i)
+                    aligned_targets.emplace_back(train_targets[i].begin(), train_targets[i].end());
                 batch_loss = layers::detect_head::compute_yolov8_loss_batch_with_raw(
-                    batch_predictions,
+                    aligned_batch_pred,
                     detect_input_shapes,
                     detect_strides,
                     num_classes_,
                     detect_reg_max,
-                    std::vector<std::vector<float>>(
-                        train_targets.begin() + start, train_targets.begin() + end),
+                    aligned_targets,
                     current_box_weight,
                     current_cls_weight,
                     current_dfl_weight,
@@ -3134,7 +3176,7 @@ inline train_result yolov8_network::train(
                 );
             }
 
-            std::vector<float> full_batch_grad;
+            aligned_vector<float> full_batch_grad;
             if (!batch_grads.empty()) {
                 full_batch_grad.reserve(batch_grads.size() * batch_grads[0].size());
                 for (const auto& grad : batch_grads)
@@ -3189,7 +3231,7 @@ inline train_result yolov8_network::train(
 
             auto bwd_start = std::chrono::high_resolution_clock::now();
 
-            backward_dag(full_batch_grad, cur_bs);
+            backward_dag(std::vector<float>(full_batch_grad.begin(), full_batch_grad.end()), cur_bs);
 
             print(MES::_log, "反向传播 完成");
 
@@ -3304,14 +3346,23 @@ inline train_result yolov8_network::train(
                     }
                 }
 
-                std::vector<std::vector<float>> val_grads;
+                std::vector<aligned_vector<float>> val_grads;
+                // 转换 forward_batch 输出为 aligned_vector
+                std::vector<aligned_vector<float>> aligned_val_pred;
+                aligned_val_pred.reserve(val_predictions.size());
+                for (const auto& v : val_predictions)
+                    aligned_val_pred.emplace_back(v.begin(), v.end());
+                std::vector<aligned_vector<float>> aligned_val_targets;
+                aligned_val_targets.reserve(val_batch_targets.size());
+                for (const auto& v : val_batch_targets)
+                    aligned_val_targets.emplace_back(v.begin(), v.end());
                 float vb_loss = layers::detect_head::compute_yolov8_loss_batch_with_raw(
-                    val_predictions,
+                    aligned_val_pred,
                     detect_input_shapes,
                     detect_strides,
                     num_classes_,
                     detect_reg_max,
-                    val_batch_targets,
+                    aligned_val_targets,
                     1.0f, 1.0f, 1.0f,
                     val_grads,
                     loss_cfg.small_obj_cfg,
@@ -3403,6 +3454,7 @@ inline batch_inference_result yolov8_network::predict_batch(
         }
         int op_threads = static_cast<int>(scheduler.core_threads());
 
+        // 转换输入为 aligned_vector
         auto batch_predictions = forward_batch(inputs, result.batch_size, op_threads);
         training_ = prev_training;
 
@@ -3459,7 +3511,7 @@ inline AI::network::result<void> yolov8_network::save(const std::string& path) {
 inline AI::network::result<void> yolov8_network::save_pytorch(const std::string& path) {
     try {
         // 收集所有层的权重参数
-        std::vector<float> all_params = get_parameters();
+        aligned_vector<float> all_params(get_parameters().begin(), get_parameters().end());
 
         // 构建元数据JSON
         nlohmann::json metadata;
@@ -3601,7 +3653,7 @@ inline AI::network::result<void> yolov8_network::load_pytorch(const std::string&
 }
 
 inline std::vector<float> yolov8_network::get_parameters() const {
-    std::vector<float> params;
+    aligned_vector<float> params;
     params.reserve(get_parameter_count());
     for (const auto& layer : layers_) {
         switch (layer.type) {
@@ -3625,21 +3677,23 @@ inline std::vector<float> yolov8_network::get_parameters() const {
                 break;
         }
     }
-    return params;
+    return std::vector<float>(params.begin(), params.end());
 }
 
 inline void yolov8_network::set_parameters(const std::vector<float>& params) {
+    // 转换为 aligned_vector 以匹配层接口
+    const aligned_vector<float> aligned_params(params.begin(), params.end());
     size_t offset = 0;
     for (const auto& layer : layers_) {
         switch (layer.type) {
             case layer_type::CONV: {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
-                auto copy = [&](std::vector<float>& dst, size_t n) {
-                    if (offset + n > params.size()) {
+                auto copy = [&](aligned_vector<float>& dst, size_t n) {
+                    if (offset + n > aligned_params.size()) {
                         print(MES::_err, "<yolov8_network> set_parameters 越界");
                         return;
                     }
-                    dst.assign(params.begin() + offset, params.begin() + offset + n);
+                    dst.assign(aligned_params.begin() + offset, aligned_params.begin() + offset + n);
                     offset += n;
                 };
                 copy(conv->weights, conv->weights.size());
@@ -3648,20 +3702,20 @@ inline void yolov8_network::set_parameters(const std::vector<float>& params) {
             }
             case layer_type::C2F: {
                 auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
-                c2f->load_parameters(params, offset);
+                c2f->load_parameters(aligned_params, offset);
                 break;
             }
             case layer_type::SPPF: {
                 auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
-                sppf->load_parameters(params, offset);
+                sppf->load_parameters(aligned_params, offset);
                 break;
             }
             default:
                 break;
         }
     }
-    if (offset != params.size()) {
-        print(MES::_war, "<yolov8_network> set_parameters 参数未完全使用: offset={}, params.size={}", offset, params.size());
+    if (offset != aligned_params.size()) {
+        print(MES::_war, "<yolov8_network> set_parameters 参数未完全使用: offset={}, params.size={}", offset, aligned_params.size());
     }
 }
 

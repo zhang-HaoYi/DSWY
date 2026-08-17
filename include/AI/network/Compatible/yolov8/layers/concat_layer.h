@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "../../../core/aligned_allocator.h"
 #include <vector>
 #include <tuple>
 #include <cassert>
@@ -17,6 +18,9 @@ namespace network {
 namespace compatible {
 namespace yolov8 {
 namespace layers {
+
+template<typename T>
+using aligned_vector = AI::network::core::aligned_vector<T>;
 
 class concat_layer {
 public:
@@ -64,8 +68,8 @@ public:
     
     // batch分片前向：只处理batch [b0, b1)，写入batch_output对应偏移
     // 线程安全：不同[b0,b1)写不相交内存区间
-    void forward_batch_slice(const std::vector<std::vector<float>>& batch_inputs,
-                             std::vector<float>& batch_output,
+    void forward_batch_slice(const std::vector<aligned_vector<float>>& batch_inputs,
+                             aligned_vector<float>& batch_output,
                              int batch_size, int b0, int b1) {
         if (input_shapes_.empty() || batch_inputs.empty()) return;
         assert(b0 >= 0 && b1 <= batch_size && b0 < b1 &&
@@ -108,8 +112,8 @@ public:
     }
 
     // 前向传播（多输入）
-    void forward(const std::vector<std::vector<float>>& batch_inputs,
-                 std::vector<float>& batch_output, int batch_size) {
+    void forward(const std::vector<aligned_vector<float>>& batch_inputs,
+                 aligned_vector<float>& batch_output, int batch_size) {
         if (input_shapes_.empty() || batch_inputs.empty()) return;
 
         int out_c = std::get<0>(output_shape_);
@@ -146,8 +150,8 @@ public:
     }
     
     // 反向传播（多输出梯度）
-    void backward(const std::vector<float>& grad_output,
-                  std::vector<std::vector<float>>& grad_inputs,
+    void backward(const aligned_vector<float>& grad_output,
+                  std::vector<aligned_vector<float>>& grad_inputs,
                   int batch_size) {
         grad_inputs.clear();
 

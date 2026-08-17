@@ -14,6 +14,7 @@
 #include <cmath>
 
 #include "../../../message/print.hpp"
+#include "aligned_allocator.h"
 
 namespace AI {
 namespace network {
@@ -23,48 +24,48 @@ namespace loss {
 // ========== MSE（均方误差）==========
 
 // 计算 MSE 损失
-float mse(const std::vector<float>& pred, const std::vector<float>& target);
+float mse(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target);
 
 // 计算 MSE 梯度
-std::vector<float> mse_grad(const std::vector<float>& pred, const std::vector<float>& target);
+core::aligned_vector<float> mse_grad(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target);
 
 // ========== Cross Entropy（交叉熵）==========
 
 // 计算交叉熵损失
-float cross_entropy(const std::vector<float>& pred, const std::vector<float>& target);
+float cross_entropy(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target);
 
 // 计算交叉熵梯度
-std::vector<float> cross_entropy_grad(const std::vector<float>& pred, const std::vector<float>& target);
+core::aligned_vector<float> cross_entropy_grad(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target);
 
 // 计算 Softmax + 交叉熵损失（用于分类）
-float cross_entropy_softmax(const std::vector<float>& logits, int target_class);
+float cross_entropy_softmax(const core::aligned_vector<float>& logits, int target_class);
 
 // 计算 Softmax + 交叉熵梯度
-std::vector<float> cross_entropy_softmax_grad(const std::vector<float>& logits, int target_class);
+core::aligned_vector<float> cross_entropy_softmax_grad(const core::aligned_vector<float>& logits, int target_class);
 
 // ========== Binary Cross Entropy（二元交叉熵）==========
 
 // 计算二元交叉熵损失
-float binary_cross_entropy(const std::vector<float>& pred, const std::vector<float>& target);
+float binary_cross_entropy(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target);
 
 // 计算二元交叉熵梯度
-std::vector<float> binary_cross_entropy_grad(const std::vector<float>& pred, const std::vector<float>& target);
+core::aligned_vector<float> binary_cross_entropy_grad(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target);
 
 // ========== MAE（平均绝对误差）==========
 
 // 计算 MAE 损失
-float mae(const std::vector<float>& pred, const std::vector<float>& target);
+float mae(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target);
 
 // 计算 MAE 梯度
-std::vector<float> mae_grad(const std::vector<float>& pred, const std::vector<float>& target);
+core::aligned_vector<float> mae_grad(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target);
 
 // ========== Huber Loss（Huber 损失）==========
 
 // 计算 Huber 损失
-float huber_loss(const std::vector<float>& pred, const std::vector<float>& target, float delta = 1.0f);
+float huber_loss(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target, float delta = 1.0f);
 
 // 计算 Huber 梯度
-std::vector<float> huber_loss_grad(const std::vector<float>& pred, const std::vector<float>& target, float delta = 1.0f);
+core::aligned_vector<float> huber_loss_grad(const core::aligned_vector<float>& pred, const core::aligned_vector<float>& target, float delta = 1.0f);
 
 }
 }

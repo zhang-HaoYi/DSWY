@@ -18,6 +18,7 @@
 #include "../../../layers/conv_layer.h"
 #include "../../../gpu/gpu_backend.h"
 #include "../../compatible_gpu_backend.h"
+#include "../../../core/aligned_allocator.h"
 #include <vector>
 #include <memory>
 #include <cmath>
@@ -27,6 +28,9 @@ namespace network {
 namespace compatible {
 namespace yolov8 {
 namespace layers {
+
+template<typename T>
+using aligned_vector = AI::network::core::aligned_vector<T>;
 
 // 引入 task_aligned_assigner 到当前命名空间
 using ::AI::network::compatible::yolov8::task_aligned_assigner;
@@ -88,7 +92,7 @@ public:
     const std::vector<float>& cv3_weights() const { return cv3_w_.empty() ? empty_vec_ : cv3_w_[0]; }
     bool has_conv_heads() const { return conv_heads_initialized_; }
     // 保存前向输入供 backward 使用（在 prepare_fn 单线程中调用）
-    void save_feature_maps(const std::vector<std::vector<float>>& maps) { saved_feature_maps_ = maps; }
+    void save_feature_maps(const std::vector<aligned_vector<float>>& maps) { saved_feature_maps_ = maps; }
     
     // 设置输入形状（多尺度）
     void set_input_shapes(
@@ -210,8 +214,8 @@ public:
     
     // batch分片前向（训练模式）：只处理batch [b0, b1)，拼接对应范围的特征图
     void forward_batch_slice(
-        const std::vector<std::vector<float>>& feature_maps,
-        std::vector<float>& output,
+        const std::vector<aligned_vector<float>>& feature_maps,
+        aligned_vector<float>& output,
         int batch_size, int b0, int b1
     ) {
         if (debug::show_all_debug()) print(MES::_inf, "<DetectHead> forward_batch_slice 入口 b0={} b1={} batch_size={} conv_heads={} scales={}",
@@ -277,8 +281,8 @@ public:
     // total_anchors_per_batch: 单batch的总anchor数 = sum(H_i * W_i)
     // 输出: [anchor_count * (4 + num_classes)]，每个anchor输出 [x1,y1,x2,y2,cls0,cls1,...]
     void forward_decode_slice(
-        const std::vector<std::vector<float>>& feature_maps,
-        std::vector<float>& decoded_output,
+        const std::vector<aligned_vector<float>>& feature_maps,
+        aligned_vector<float>& decoded_output,
         int batch_size, int a0, int a1
     ) {
         if (input_shapes_.empty() || feature_maps.size() != config_.strides.size()) return;
@@ -376,7 +380,7 @@ public:
     // 前向传播（推理模式）
     // img_w/img_h: 输入图像尺寸，用于 NMS 前裁剪边界框到图像范围（与 Ultralytics 对齐）
     void forward_inference(
-        const std::vector<std::vector<float>>& feature_maps,
+        const std::vector<aligned_vector<float>>& feature_maps,
         std::vector<detection>& detections,
         int batch_size,
         float conf_threshold = 0.25f,
@@ -409,7 +413,7 @@ public:
     }
     
     void forward_inference_cpu(
-        const std::vector<std::vector<float>>& feature_maps,
+        const std::vector<aligned_vector<float>>& feature_maps,
         std::vector<detection>& detections,
         int batch_size,
         float conf_threshold,
@@ -679,7 +683,7 @@ public:
     }
 
     void forward_inference_gpu(
-        const std::vector<std::vector<float>>& feature_maps,
+        const std::vector<aligned_vector<float>>& feature_maps,
         std::vector<detection>& detections,
         int batch_size,
         float conf_threshold,
@@ -713,9 +717,10 @@ public:
             
             int reg_channels = config_.reg_max * 4;
             
-            // GPU加速的DFL解码
+            // GPU加速的DFL解码（GPU API 仍使用 std::vector，需临时转换）
             std::vector<float> decoded_boxes;
-            if (auto r = gpu_mgr.run_dfl_decode(fm, decoded_boxes, batch_size, height, width,
+            std::vector<float> fm_tmp(fm.begin(), fm.end());
+            if (auto r = gpu_mgr.run_dfl_decode(fm_tmp, decoded_boxes, batch_size, height, width,
                                                 channels, config_.reg_max, stride);
                 !r.ok()) {
                 print(MES::_war, "<DetectHead> DFL解码失败: " + r.error_string());
@@ -806,8 +811,8 @@ public:
     
     // 前向传播（训练模式）
     void forward_training(
-        const std::vector<std::vector<float>>& feature_maps,
-        std::vector<float>& output,
+        const std::vector<aligned_vector<float>>& feature_maps,
+        aligned_vector<float>& output,
         int batch_size
     ) {
         if (debug::show_all_debug()) print(MES::_inf, "<DetectHead> forward_training 入口 batch_size={} conv_heads={} scales={}",
@@ -880,8 +885,8 @@ public:
     // grad_output 布局：per-sample [s0_scale0, s0_scale1, s0_scale2, s1_scale0, ...]
     // 每个 sample 的 raw output = concat([cv2(fm), cv3(fm)] for each scale)
     // 输出 grad_inputs[i] 布局：per-scale [batch/s0, batch/s1, batch/s2]
-    void backward(const std::vector<float>& grad_output,
-                  std::vector<std::vector<float>>& grad_inputs,
+    void backward(const aligned_vector<float>& grad_output,
+                  std::vector<aligned_vector<float>>& grad_inputs,
                   int batch_size) {
         grad_inputs.resize(input_shapes_.size());
 
@@ -1098,7 +1103,7 @@ public:
     }
 
     void apply_momentum_update(float learning_rate, float momentum, float weight_decay,
-                               std::vector<float>& velocity_w, std::vector<float>& velocity_b) {
+                               aligned_vector<float>& velocity_w, aligned_vector<float>& velocity_b) {
         size_t vw = 0, vb = 0;
         for (size_t si = 0; si < cv2_w_.size(); ++si) {
             auto update = [&](std::vector<float>& weights, std::vector<float>& bias,
@@ -1768,16 +1773,16 @@ public:
     // targets: [M, 5] = [class_id, cx, cy, w, h]
     // grad: 输出 — 与 raw_output 同尺寸的梯度（直接喂给 detect_head::backward）
     static float compute_yolov8_loss_with_raw(
-        const std::vector<float>& raw_output,
+        const aligned_vector<float>& raw_output,
         const std::vector<std::tuple<int, int, int>>& input_shapes,
         const std::vector<int>& strides,
         int num_classes,
         int reg_max,
-        const std::vector<float>& targets,
+        const aligned_vector<float>& targets,
         float box_weight,
         float cls_weight,
         float dfl_weight,
-        std::vector<float>& grad,
+        aligned_vector<float>& grad,
         const small_object_config& small_obj_cfg = small_object_config(),
         float* out_box_loss = nullptr,
         float* out_cls_loss = nullptr,
@@ -1965,7 +1970,7 @@ public:
                     std::mt19937 rng(42);
                     std::normal_distribution<float> noise(0.0f, 1e-4f);
                     for (size_t i = 0; i < raw_output.size(); ++i) {
-                        const_cast<std::vector<float>&>(raw_output)[i] += noise(rng);
+                        const_cast<aligned_vector<float>&>(raw_output)[i] += noise(rng);
                     }
                     stagnation_count = 0;
                 }
@@ -2363,16 +2368,16 @@ public:
     // 批量版本：loss = Σ(per_sample_loss) / actual_samples
     // actual_samples: 实际加载的样本数（大批次尾部可能 < batch_raw_output.size()）
     static float compute_yolov8_loss_batch_with_raw(
-        const std::vector<std::vector<float>>& batch_raw_output,
+        const std::vector<aligned_vector<float>>& batch_raw_output,
         const std::vector<std::tuple<int, int, int>>& input_shapes,
         const std::vector<int>& strides,
         int num_classes,
         int reg_max,
-        const std::vector<std::vector<float>>& batch_targets,
+        const std::vector<aligned_vector<float>>& batch_targets,
         float box_weight,
         float cls_weight,
         float dfl_weight,
-        std::vector<std::vector<float>>& batch_grad,
+        std::vector<aligned_vector<float>>& batch_grad,
         const small_object_config& small_obj_cfg = small_object_config(),
         int actual_samples = 0,
         float* out_box_loss = nullptr,
@@ -2586,7 +2591,7 @@ private:
     std::vector<float> dfl_weights_;
     std::vector<size_t> feature_map_sizes_;
     std::vector<float> training_output_;
-    std::vector<std::vector<float>> saved_feature_maps_;  // 保存前向输入供 backward 使用
+    std::vector<aligned_vector<float>> saved_feature_maps_;  // 保存前向输入供 backward 使用
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
 
     // 标准 YOLOv8 分类/回归卷积头（每 scale 独立权重，因各 scale C_in 不同：256/512/1024）
@@ -2607,7 +2612,7 @@ private:
     }
     
     // CPU版本DFL解码
-    void decode_dfl_cpu(const std::vector<float>& fm,
+    void decode_dfl_cpu(const aligned_vector<float>& fm,
                         int batch_idx, int h, int w,
                         int height, int width, int channels,
                         float& left, float& top,
