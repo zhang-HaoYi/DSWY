@@ -84,6 +84,13 @@ public:
         int h, int w
     );
     
+    // Upsample GPU 常驻版（最近邻插值）
+    result<gpu_tensor> dispatch_upsample_forward_gpu(
+        const gpu_tensor& input,
+        int channels, int in_h, int in_w,
+        int out_h, int out_w, int scale_factor
+    );
+    
     // 上传权重到 GPU（永久缓存，训练期间不下载）
     result<gpu_tensor> upload_weights_persistent(const std::vector<float>& weights);
     
@@ -471,6 +478,47 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_concat2_forward_gpu(
     
     if (!ok.ok()) {
         print(MES::_war, "<GPU_Forward_Dispatcher> concat2_forward_gpu失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+    
+    stats_.total_dispatches++;
+    return result<gpu_tensor>::success(std::move(output_buf));
+}
+
+inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_upsample_forward_gpu(
+    const gpu_tensor& input,
+    int channels, int in_h, int in_w,
+    int out_h, int out_w, int scale_factor) {
+    
+    size_t output_size = static_cast<size_t>(channels) * out_h * out_w;
+    gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
+    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+    
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+    
+    gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
+    
+    auto ok = execute_shader(shaders::get_upsample_forward_shader(), "upsample_forward",
+        {static_cast<uint32_t>(channels), static_cast<uint32_t>(in_h),
+         static_cast<uint32_t>(in_w), static_cast<uint32_t>(out_h),
+         static_cast<uint32_t>(out_w), static_cast<uint32_t>(scale_factor)},
+        bindings,
+        {&in_mut, &output_buf},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>(out_w), 16,
+            static_cast<uint32_t>(out_h), 16,
+            static_cast<uint32_t>(channels), 1),
+        16, 16);
+    
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_Forward_Dispatcher> upsample_forward_gpu失败: {}", ok.error_string());
         stats_.cpu_fallbacks++;
         return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
     }

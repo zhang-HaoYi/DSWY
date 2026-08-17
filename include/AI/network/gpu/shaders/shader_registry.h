@@ -28,6 +28,7 @@
 #include "activation_forward_gl.h"
 #include "pool_forward_gl.h"
 #include "concat_forward_gl.h"
+#include "upsample_forward_gl.h"
 #include "pool_backward_gl.h"
 #include "activation_backward_gl.h"
 #include "norm_backward_gl.h"
@@ -54,6 +55,10 @@ inline std::string get_maxpool_forward_shader() {
 
 inline std::string get_concat_forward_shader() {
     return CONCAT_FORWARD_GL;
+}
+
+inline std::string get_upsample_forward_shader() {
+    return UPSAMPLE_FORWARD_GL;
 }
 
 inline std::string get_conv2d_backward_shader() {
