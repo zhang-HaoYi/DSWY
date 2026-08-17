@@ -358,6 +358,10 @@ private:
     // TODO: 内存问题 5 - last_batch_output_ 保留
     // 反向传播后清理：last_batch_output_.clear(); last_batch_output_.shrink_to_fit();
 
+    // GPU 路径：per-conv-layer 的 weights GPU 缓存（仅 GPU 路径使用，CPU 不涉及）
+    // key = layers_ 中的层索引，value = 已上传的 weights gpu_tensor
+    std::unordered_map<int, AI::network::gpu::gpu_tensor> weights_gpu_cache_;
+
     // 内部方法
     mylib::result<void, AI::network::network_error> build_backbone();
     mylib::result<void, AI::network::network_error> build_head();
@@ -2230,14 +2234,13 @@ inline void yolov8_network::backward_sequential(
                 clip_gradient_inplace(dout);
                 aligned_vector<float> din;
 
-                // GL 路径：GPU backward dispatch（由调用方保证 backend_==GPU 且 dispatcher ready）
+                // GL 路径：GPU batched backward dispatch + weights 缓存
                 if (backend_ == AI::network::gpu::compute_backend::GPU) {
                     auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
                     if (gpu_mgr.is_initialized() && gpu_mgr.is_gpu_available()
                         && gpu_mgr.get_backend_type() == AI::network::gpu::gpu_backend_type::opengl
                         && gpu_mgr.get_backward_dispatcher().is_ready()
                         && !dout.empty()) {
-                        // 获取 forward 输入/输出
                         const aligned_vector<float>* fwd_in = nullptr;
                         const aligned_vector<float>* fwd_out = nullptr;
                         auto ws_it = workspace_.find(li);
@@ -2253,42 +2256,47 @@ inline void yolov8_network::backward_sequential(
                         if (fwd_in && fwd_out
                             && static_cast<int>(fwd_in->size()) == batch_size * per_sample_in
                             && static_cast<int>(fwd_out->size()) == batch_size * per_sample_out) {
-                            // 逐 batch 调用 GPU dispatcher（着色器固定 batch=0）
+                            // 检查/创建 weights 缓存
+                            AI::network::gpu::gpu_tensor* cached_weights = nullptr;
+                            auto cache_it = weights_gpu_cache_.find(li);
+                            if (cache_it != weights_gpu_cache_.end()) {
+                                cached_weights = &cache_it->second;
+                            } else {
+                                auto weights_buf = gpu_mgr.get_backward_dispatcher().create_and_upload_cached(
+                                    std::vector<float>(conv->weights.begin(), conv->weights.end()));
+                                if (weights_buf.ok()) {
+                                    auto inserted = weights_gpu_cache_.emplace(li, std::move(weights_buf.value()));
+                                    cached_weights = &inserted.first->second;
+                                    print(MES::_log, "[backward_seq] CONV[{}] weights 已缓存到 GPU ({} floats)", li, conv->weights.size());
+                                }
+                            }
+                            // 一次性 batched dispatch
                             din.resize(fwd_in->size(), 0.0f);
                             std::vector<float> dw_v(conv->weights.size(), 0.0f);
                             std::vector<float> db_v(conv->bias.size(), 0.0f);
-                            bool all_ok = true;
-                            for (int b = 0; b < batch_size; ++b) {
-                                const float* in_b = fwd_in->data() + b * per_sample_in;
-                                const float* out_b = fwd_out->data() + b * per_sample_out;
-                                const float* dout_b = dout.data() + b * per_sample_out;
-                                float* din_b = din.data() + b * per_sample_in;
-                                std::vector<float> input_v(in_b, in_b + per_sample_in);
-                                const std::vector<float> weights_v(conv->weights.begin(), conv->weights.end());
-                                std::vector<float> dout_v(dout_b, dout_b + per_sample_out);
-                                std::vector<float> din_tmp(per_sample_in, 0.0f);
-                                std::vector<float> dw_tmp(conv->weights.size(), 0.0f);
-                                std::vector<float> db_tmp(conv->bias.size(), 0.0f);
-                                auto r = gpu_mgr.run_conv2d_backward(
-                                    input_v, weights_v, dout_v,
-                                    din_tmp, dw_tmp, db_tmp,
-                                    1, conv->in_channels, conv->out_channels,
-                                    conv->input_height, conv->input_width,
-                                    conv->kernel_size, conv->stride, conv->padding,
-                                    conv->output_height, conv->output_width);
-                                if (!r.ok()) { all_ok = false; break; }
-                                std::copy(din_tmp.begin(), din_tmp.end(), din_b);
-                                for (size_t k = 0; k < dw_v.size(); ++k) dw_v[k] += dw_tmp[k];
-                                for (size_t k = 0; k < db_v.size(); ++k) db_v[k] += db_tmp[k];
-                            }
-                            if (all_ok) {
-                                for (size_t k = 0; k < conv->dw.size(); ++k) conv->dw[k] += dw_v[k];
-                                for (size_t k = 0; k < conv->db.size(); ++k) conv->db[k] += db_v[k];
-                                print(MES::_log, "[backward_seq] CONV[{}] GPU backward dispatch 成功 (batch={})", li, batch_size);
+                            std::vector<float> input_v(fwd_in->begin(), fwd_in->end());
+                            std::vector<float> weights_v(conv->weights.begin(), conv->weights.end());
+                            std::vector<float> dout_v(dout.begin(), dout.end());
+                            std::vector<float> din_tmp(fwd_in->size(), 0.0f);
+                            std::vector<float> dw_tmp(conv->weights.size(), 0.0f);
+                            std::vector<float> db_tmp(conv->bias.size(), 0.0f);
+                            auto r = gpu_mgr.run_conv2d_backward_batched(
+                                input_v, weights_v, dout_v,
+                                din_tmp, dw_tmp, db_tmp,
+                                batch_size, conv->in_channels, conv->out_channels,
+                                conv->input_height, conv->input_width,
+                                conv->kernel_size, conv->stride, conv->padding,
+                                conv->output_height, conv->output_width,
+                                cached_weights);
+                            if (r.ok()) {
+                                din = aligned_vector<float>(din_tmp.begin(), din_tmp.end());
+                                for (size_t k = 0; k < conv->dw.size(); ++k) conv->dw[k] += dw_tmp[k];
+                                for (size_t k = 0; k < conv->db.size(); ++k) conv->db[k] += db_tmp[k];
+                                print(MES::_log, "[backward_seq] CONV[{}] GPU batched backward dispatch 成功 (batch={})", li, batch_size);
                                 route_gradient_to_prereqs(li, batch_size, din);
                                 break;
                             }
-                            print(MES::_war, "[backward_seq] CONV[{}] GPU dispatch 失败, 回退CPU", li);
+                            print(MES::_war, "[backward_seq] CONV[{}] GPU batched dispatch 失败, 回退CPU", li);
                             din.clear();
                         }
                     }
@@ -2352,6 +2360,11 @@ inline void yolov8_network::backward_sequential(
     }
 
     // 6. 清理
+    // GPU 路径：清理 per-conv weights 缓存
+    if (!weights_gpu_cache_.empty()) {
+        print(MES::_log, "[backward_seq] 清理 {} 个 conv weights GPU 缓存", weights_gpu_cache_.size());
+        weights_gpu_cache_.clear();
+    }
     workspace_.clear();
     workspace_.rehash(0);
     forward_token_.reset();

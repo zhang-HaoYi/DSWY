@@ -591,6 +591,89 @@ public:
         return result<void>::success();
     }
 
+    // Conv2d 反向传播（batched，一次处理整个 batch，可传入预缓存的 weights buffer）
+    result<void> run_conv2d_backward_batched(
+        const std::vector<float>& input,
+        const std::vector<float>& weights,
+        const std::vector<float>& grad_output,
+        std::vector<float>& grad_input,
+        std::vector<float>& grad_weights,
+        std::vector<float>& grad_bias,
+        int batch, int in_channels, int out_channels,
+        int height, int width, int kernel_size, int stride, int padding,
+        int out_height, int out_width,
+        const gpu_tensor* cached_weights_buf = nullptr
+    ) {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
+        m_stats.total_ops++;
+
+        auto start = std::chrono::high_resolution_clock::now();
+
+        bool use_gpu = m_gpu_available && m_backward_dispatcher.is_ready()
+                       && cached_weights_buf && cached_weights_buf->buffer;
+        bool success = false;
+
+        if (use_gpu) {
+            auto r = m_backward_dispatcher.dispatch_conv2d_backward_batched(
+                *cached_weights_buf,
+                input, weights, grad_output,
+                grad_input, grad_weights, grad_bias,
+                batch, in_channels, out_channels, height, width,
+                kernel_size, stride, padding, out_height, out_width);
+            success = r.ok();
+            if (!success) {
+                print(MES::_war, "<Compatible_GPU> Conv2d batched backward GPU失败: {}", r.error_string());
+            }
+        }
+
+        if (!success) {
+            // 无缓存或 GPU 失败，回退到 CPU
+            m_stats.cpu_fallbacks++;
+            grad_input.assign(input.size(), 0.0f);
+            grad_weights.assign(weights.size(), 0.0f);
+            grad_bias.assign(out_channels, 0.0f);
+
+            for (int b = 0; b < batch; b++) {
+                for (int oc = 0; oc < out_channels; oc++) {
+                    for (int oy = 0; oy < out_height; oy++) {
+                        for (int ox = 0; ox < out_width; ox++) {
+                            int go_idx = ((b * out_channels + oc) * out_height + oy) * out_width + ox;
+                            float g = grad_output[go_idx];
+                            grad_bias[oc] += g;
+                            for (int ic = 0; ic < in_channels; ic++) {
+                                for (int ky = 0; ky < kernel_size; ky++) {
+                                    for (int kx = 0; kx < kernel_size; kx++) {
+                                        int in_y = oy * stride + ky - padding;
+                                        int in_x = ox * stride + kx - padding;
+                                        if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+                                            int in_idx = ((b * in_channels + ic) * height + in_y) * width + in_x;
+                                            int w_idx = ((oc * in_channels + ic) * kernel_size + ky) * kernel_size + kx;
+                                            grad_input[in_idx] += g * weights[w_idx];
+                                            grad_weights[w_idx] += input[in_idx] * g;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            m_stats.gpu_ops++;
+        }
+
+        auto end = std::chrono::high_resolution_clock::now();
+        float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
+
+        if (success && use_gpu) {
+            m_stats.total_gpu_time_ms += elapsed;
+        } else {
+            m_stats.total_cpu_time_ms += elapsed;
+        }
+
+        return result<void>::success();
+    }
+
     // MaxPool2d 反向传播
     result<void> run_maxpool_backward(
         const std::vector<float>& input,
