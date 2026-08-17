@@ -77,6 +77,41 @@ public:
     // 上传并返回可缓存的 gpu_tensor（供调用方缓存 weights）
     result<gpu_tensor> create_and_upload_cached(const std::vector<float>& data);
     
+    // 下载 gpu_tensor 到 CPU vector
+    result<void> download_tensor(const gpu_tensor& gpu_data, std::vector<float>& cpu_data);
+    
+    // ===== GPU 常驻 backward 接口：数据全程在 GPU =====
+    
+    // Conv2d backward GPU 常驻版
+    struct conv2d_backward_gpu_result {
+        gpu_tensor grad_input;
+        gpu_tensor grad_weights;
+        gpu_tensor grad_bias;
+    };
+    result<conv2d_backward_gpu_result> dispatch_conv2d_backward_gpu(
+        const gpu_tensor& input,
+        const gpu_tensor& weights,
+        const gpu_tensor& grad_output,
+        int batch, int in_channels, int out_channels,
+        int height, int width, int kernel_size, int stride, int padding,
+        int out_height, int out_width
+    );
+    
+    // MaxPool backward GPU 常驻版
+    result<gpu_tensor> dispatch_maxpool_backward_gpu(
+        const gpu_tensor& input,
+        const gpu_tensor& grad_output,
+        int channels, int height, int width,
+        int pool_size, int stride, int out_height, int out_width
+    );
+    
+    // Activation backward GPU 常驻版（原地 grad_input）
+    result<gpu_tensor> dispatch_activation_backward_gpu(
+        const gpu_tensor& input,
+        const gpu_tensor& grad_output,
+        int element_count, int act_type, float alpha = 0.01f
+    );
+    
     // ========== Pool Backward ==========
     result<void> dispatch_maxpool_backward(
         const std::vector<float>& input,
@@ -916,6 +951,201 @@ inline result<void> gpu_backward_dispatcher::dispatch_elementwise_add_backward(
     grad_b.assign(grad_output.begin(), grad_output.begin() + element_count);
 
     return result<void>::success();
+}
+
+// ==================== GPU 常驻 Backward 接口 ====================
+// input/grad_output/weights 已在 GPU 上，grad 输出也留在 GPU
+
+inline result<void> gpu_backward_dispatcher::download_tensor(
+    const gpu_tensor& gpu_data, std::vector<float>& cpu_data) {
+    gpu_tensor& mutable_buf = const_cast<gpu_tensor&>(gpu_data);
+    if (auto r = device_mgr_->download_from_gpu(mutable_buf); !r.ok()) return r;
+    cpu_data = mutable_buf.host_data;
+    return result<void>::success();
+}
+
+inline result<gpu_backward_dispatcher::conv2d_backward_gpu_result>
+gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
+    const gpu_tensor& input,
+    const gpu_tensor& weights,
+    const gpu_tensor& grad_output,
+    int batch, int in_channels, int out_channels,
+    int height, int width, int kernel_size, int stride, int padding,
+    int out_height, int out_width) {
+
+    int KK = out_channels * kernel_size * kernel_size;
+    int OH_OW = out_height * out_width;
+    int IC_KK = in_channels * kernel_size * kernel_size;
+    int B_OH_OW = batch * OH_OW;
+
+    // 分配 grad 输出 GPU buffer（不清零——着色器直接覆盖写）
+    size_t grad_input_size = static_cast<size_t>(batch) * in_channels * height * width;
+    gpu_tensor grad_in_buf = device_mgr_->create_buffer(grad_input_size);
+    std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(grad_in_buf); !r.ok()) {
+        return result<conv2d_backward_gpu_result>::failure(r.error());
+    }
+
+    size_t grad_w_size = static_cast<size_t>(out_channels) * in_channels * kernel_size * kernel_size;
+    gpu_tensor grad_w_buf = device_mgr_->create_buffer(grad_w_size);
+    std::fill(grad_w_buf.host_data.begin(), grad_w_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(grad_w_buf); !r.ok()) {
+        return result<conv2d_backward_gpu_result>::failure(r.error());
+    }
+
+    gpu_tensor grad_b_buf = device_mgr_->create_buffer(out_channels);
+    std::fill(grad_b_buf.host_data.begin(), grad_b_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(grad_b_buf); !r.ok()) {
+        return result<conv2d_backward_gpu_result>::failure(r.error());
+    }
+
+    constexpr int TILE = 16;
+
+    // 1. grad_input
+    {
+        std::vector<rhi::descriptor_binding> bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+        gpu_tensor& w_mut = const_cast<gpu_tensor&>(weights);
+        gpu_tensor& g_mut = const_cast<gpu_tensor&>(grad_output);
+        auto ok = execute_shader(shaders::get_conv2d_backward_input_shader(), "conv2d_backward_input_fused",
+            {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
+             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+             static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
+             0u, 0u, 0u, 0u, 0u, 0u},
+            bindings,
+            {&w_mut, &g_mut, &grad_in_buf},
+            rhi::compute_dispatch_dims::from_global(
+                static_cast<uint32_t>((B_OH_OW + TILE - 1) / TILE), TILE,
+                static_cast<uint32_t>((in_channels + TILE - 1) / TILE), TILE, 1, 1), TILE, TILE);
+        if (!ok.ok()) { print(MES::_war, "<GPU_BWD_GPU> grad_input失败: {}", ok.error_string()); }
+    }
+
+    // 2. grad_weights
+    {
+        std::vector<rhi::descriptor_binding> bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+        gpu_tensor& g_mut = const_cast<gpu_tensor&>(grad_output);
+        gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
+        auto ok = execute_shader(shaders::get_conv2d_backward_weights_shader(), "conv2d_backward_weights_fused",
+            {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
+             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+             static_cast<uint32_t>(out_width), static_cast<uint32_t>(IC_KK),
+             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+             static_cast<uint32_t>(height), static_cast<uint32_t>(width), 0u, 0u},
+            bindings,
+            {&g_mut, &in_mut, &grad_w_buf},
+            rhi::compute_dispatch_dims::from_global(
+                static_cast<uint32_t>((IC_KK + TILE - 1) / TILE), TILE,
+                static_cast<uint32_t>((out_channels + TILE - 1) / TILE), TILE, 1, 1), TILE, TILE);
+        if (!ok.ok()) { print(MES::_war, "<GPU_BWD_GPU> grad_weights失败: {}", ok.error_string()); }
+    }
+
+    // 3. grad_bias
+    {
+        std::vector<rhi::descriptor_binding> bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+        gpu_tensor& g_mut = const_cast<gpu_tensor&>(grad_output);
+        auto ok = execute_shader(shaders::get_conv2d_backward_bias_shader(), "conv2d_backward_bias_batched",
+            {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(out_height),
+             static_cast<uint32_t>(out_width), static_cast<uint32_t>(B_OH_OW)},
+            bindings, {&g_mut, &grad_b_buf},
+            rhi::compute_dispatch_dims::from_global(
+                static_cast<uint32_t>((out_channels + 255) / 256), 256, 1, 1, 1, 1), 256);
+        if (!ok.ok()) { print(MES::_war, "<GPU_BWD_GPU> grad_bias失败: {}", ok.error_string()); }
+    }
+
+    stats_.total_dispatches += 3;
+
+    conv2d_backward_gpu_result result;
+    result.grad_input = std::move(grad_in_buf);
+    result.grad_weights = std::move(grad_w_buf);
+    result.grad_bias = std::move(grad_b_buf);
+    return result<conv2d_backward_gpu_result>::success(std::move(result));
+}
+
+inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_maxpool_backward_gpu(
+    const gpu_tensor& input,
+    const gpu_tensor& grad_output,
+    int channels, int height, int width,
+    int pool_size, int stride, int out_height, int out_width) {
+
+    size_t input_size = static_cast<size_t>(channels) * height * width;
+    gpu_tensor grad_in_buf = device_mgr_->create_buffer(input_size);
+    std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(grad_in_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+
+    gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
+    gpu_tensor& g_mut = const_cast<gpu_tensor&>(grad_output);
+    auto ok = execute_shader(shaders::get_pool_backward_shader(true), "maxpool_backward",
+        {static_cast<uint32_t>(channels), static_cast<uint32_t>(height),
+         static_cast<uint32_t>(width), static_cast<uint32_t>(pool_size),
+         static_cast<uint32_t>(stride), static_cast<uint32_t>(out_height),
+         static_cast<uint32_t>(out_width),
+         static_cast<uint32_t>(out_height * out_width), 0u, 0u, 0u, 0u},
+        bindings, {&in_mut, &g_mut, &grad_in_buf},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>((out_width + 15) / 16), 16,
+            static_cast<uint32_t>((out_height + 15) / 16), 16,
+            static_cast<uint32_t>((channels + 15) / 16), 1), 16, 16);
+
+    if (!ok.ok()) { print(MES::_war, "<GPU_BWD_GPU> maxpool_backward失败: {}", ok.error_string()); }
+    stats_.total_dispatches++;
+
+    return result<gpu_tensor>::success(std::move(grad_in_buf));
+}
+
+inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_activation_backward_gpu(
+    const gpu_tensor& input,
+    const gpu_tensor& grad_output,
+    int element_count, int act_type, float alpha) {
+
+    // activation backward: grad_input = activation_grad(input) * grad_output
+    // 需要3个buffer: input, grad_output, grad_input（输出）
+    size_t elem = static_cast<size_t>(element_count);
+    gpu_tensor grad_in_buf = device_mgr_->create_buffer(elem);
+    std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(grad_in_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+
+    // 复用 backward activation shader: binding[0]=input, [1]=grad_output, [2]=grad_input
+    uint32_t alpha_bits = 0;
+    memcpy(&alpha_bits, &alpha, sizeof(float));
+
+    gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
+    gpu_tensor& g_mut = const_cast<gpu_tensor&>(grad_output);
+    auto ok = execute_shader(shaders::get_activation_backward_shader(), "activation_backward",
+        {static_cast<uint32_t>(element_count), static_cast<uint32_t>(act_type), alpha_bits, 0u},
+        bindings, {&in_mut, &g_mut, &grad_in_buf},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>((element_count + 255) / 256), 256, 1, 1, 1, 1), 256);
+
+    if (!ok.ok()) { print(MES::_war, "<GPU_BWD_GPU> activation_backward失败: {}", ok.error_string()); }
+    stats_.total_dispatches++;
+
+    return result<gpu_tensor>::success(std::move(grad_in_buf));
 }
 
 } // namespace gpu
