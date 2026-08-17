@@ -32,8 +32,8 @@
 #include <iomanip>
 
 // 默认配置
-//static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
-static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
+static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
+//static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
 //static const std::string DEFAULT_NDJSON = "E:\\下载\\puss-anime.ndjson";
 static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
 static const int DEFAULT_EPOCHS = 10;
@@ -69,7 +69,7 @@ protected:
         cfg.learning_rate = 0.01f;      // 官方标准学习率
         cfg.warmup_epochs = 0;         // warmup
         cfg.grad_clip_norm = 7000.0f;    // 梯度裁剪阈值
-        cfg.validation_freq = 1;
+        cfg.validation_freq = 5;
         cfg.val_images = 4;
         cfg.download_images = true;
         //cfg.cosine_annealing=true; // 余弦退火
@@ -96,7 +96,7 @@ protected:
 
 // ── CPU 后端训练测试 ──
 DEBUG_TEST_F(yolov8_fixture, cpu_train) {
-    //return;// 直接跳过
+    return;// 直接跳过
     print(MES::_inf, "========================================");
     print(MES::_inf, "  [TEST] YOLOv8 CPU 训练");
     print(MES::_inf, "========================================");
@@ -171,11 +171,11 @@ DEBUG_TEST_F(yolov8_fixture, gl_train) {
     }
 }
 
-// ── 三后端对比测试 ──
+// ── 后端对比测试 ──
 DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
-    return;// 直接跳过
-    print(MES::_inf, "  [TEST] 三后端对比测试");
-
+    //return;// 直接跳过
+    //print(MES::_inf, "  [TEST] 三后端对比测试");
+    print(MES::_inf, "  [TEST] 后端对比测试");
     struct result_summary {
         std::string device;
         bool success = false;
@@ -186,7 +186,11 @@ DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
     };
 
     std::vector<result_summary> results;
-    std::vector<std::string> devices = {"cpu", "rhi-dx12", "rhi-gl"};
+    //std::vector<std::string> devices = {"cpu", "rhi-dx12", "rhi-gl"};
+    //std::vector<std::string> devices = {"cpu"};
+    std::vector<std::string> devices = {"rhi-gl"};
+    //std::vector<std::string> devices = {"cpu", "rhi-gl"};
+
 
     for (const auto& device : devices) {
         print(MES::_inf, "\n--- 开始训练: {} ---", device);

@@ -12,6 +12,7 @@
 
 #include "../gpu/gpu_backend.h"
 #include "../gpu/gpu_backward_dispatcher.h"
+#include "../gpu/gpu_forward_dispatcher.h"
 #include "gpu/compatible_shaders.h"
 #include "gpu_dispatch.h"
 #include "../../../message/print.hpp"
@@ -34,6 +35,7 @@ using ::AI::network::gpu::gpu_device_manager;
 using ::AI::network::gpu::gpu_tensor;
 using ::AI::network::gpu::gpu_compute_manager;
 using ::AI::network::gpu::gpu_backward_dispatcher;
+using ::AI::network::gpu::gpu_forward_dispatcher;
 
 // GPU后端类型转字符串
 inline std::string gpu_backend_type_to_string(gpu_backend_type type) {
@@ -124,6 +126,13 @@ public:
             } else {
                 print(MES::_war, "<Compatible_GPU> backward GPU加速初始化失败，使用CPU回退");
             }
+            
+            // 初始化forward dispatcher
+            if (m_forward_dispatcher.initialize(m_gpu_backend)) {
+                print(MES::_inf, "<Compatible_GPU> forward GPU加速已启用");
+            } else {
+                print(MES::_war, "<Compatible_GPU> forward GPU加速初始化失败，使用CPU回退");
+            }
         }
 
         m_initialized = true;
@@ -164,6 +173,9 @@ public:
 
     // backward GPU 加速器（供 backward_dag 直接调用）
     gpu_backward_dispatcher& get_backward_dispatcher() { return m_backward_dispatcher; }
+    
+    // forward GPU 加速器（供 forward_gpu_sequential 调用）
+    gpu_forward_dispatcher& get_forward_dispatcher() { return m_forward_dispatcher; }
     
     // ========== 缓冲区管理 ==========
     
@@ -965,6 +977,7 @@ private:
     gpu_op_stats m_stats;
     std::unique_ptr<gpu_dispatcher> m_dispatcher;  // GPU dispatcher辅助类
     gpu_backward_dispatcher m_backward_dispatcher;  // backward分块调度器
+    gpu_forward_dispatcher m_forward_dispatcher;    // forward分块调度器
 
     // 缓冲区池
     std::map<size_t, std::vector<gpu_tensor>> m_buffer_pool;
