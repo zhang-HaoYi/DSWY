@@ -26,6 +26,8 @@
 #include "conv2d_backward_gl.h"
 #include "conv2d_forward_gl.h"
 #include "activation_forward_gl.h"
+#include "pool_forward_gl.h"
+#include "concat_forward_gl.h"
 #include "pool_backward_gl.h"
 #include "activation_backward_gl.h"
 #include "norm_backward_gl.h"
@@ -44,6 +46,14 @@ inline std::string get_conv2d_forward_shader() {
 
 inline std::string get_activation_forward_shader() {
     return ACTIVATION_FORWARD_GL;
+}
+
+inline std::string get_maxpool_forward_shader() {
+    return MAXPOOL_FORWARD_GL;
+}
+
+inline std::string get_concat_forward_shader() {
+    return CONCAT_FORWARD_GL;
 }
 
 inline std::string get_conv2d_backward_shader() {

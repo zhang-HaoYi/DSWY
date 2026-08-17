@@ -278,6 +278,84 @@ DEBUG_TEST_F(gpu_forward_fixture, gpu_resident_pipeline) {
     print(MES::_inf, "<GPU_FWD> GPU 常驻链路 测试通过!");
 }
 
+// 测试4: MaxPool + Concat GPU forward
+DEBUG_TEST_F(gpu_forward_fixture, pool_concat_forward) {
+    print(MES::_inf, "<GPU_FWD> === 测试4: MaxPool + Concat GPU ===");
+    
+    auto& gpu_mgr = compatible::compatible_gpu_manager::instance();
+    if (!gpu_mgr.is_initialized() || !gpu_mgr.is_gpu_available()) {
+        print(MES::_war, "<GPU_FWD> GPU不可用，跳过");
+        return;
+    }
+    
+    gpu::gpu_forward_dispatcher fwd_dispatcher;
+    if (!fwd_dispatcher.initialize(gpu_mgr.get_backend())) {
+        print(MES::_war, "<GPU_FWD> forward dispatcher初始化失败");
+        return;
+    }
+    
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0f, 0.1f);
+    
+    int C = 8, H = 8, W = 8;
+    int pool_k = 2, pool_s = 2;
+    int out_h = H / pool_s, out_w = W / pool_s;
+    
+    // 输入
+    std::vector<float> input(C * H * W);
+    for (auto& v : input) v = dist(rng);
+    
+    // CPU 参考: maxpool
+    std::vector<float> cpu_pooled(C * out_h * out_w);
+    for (int c = 0; c < C; c++) {
+        for (int oy = 0; oy < out_h; oy++) {
+            for (int ox = 0; ox < out_w; ox++) {
+                float maxv = -1e30f;
+                for (int ky = 0; ky < pool_k; ky++) {
+                    for (int kx = 0; kx < pool_k; kx++) {
+                        float v = input[(c * H + oy * pool_s + ky) * W + ox * pool_s + kx];
+                        maxv = std::max(maxv, v);
+                    }
+                }
+                cpu_pooled[(c * out_h + oy) * out_w + ox] = maxv;
+            }
+        }
+    }
+    
+    // CPU 参考: concat(pooled, pooled) → [2C, out_h, out_w]
+    std::vector<float> cpu_concat(2 * C * out_h * out_w);
+    std::copy(cpu_pooled.begin(), cpu_pooled.end(), cpu_concat.begin());
+    std::copy(cpu_pooled.begin(), cpu_pooled.end(), cpu_concat.begin() + C * out_h * out_w);
+    
+    // GPU 路径
+    auto gpu_input = fwd_dispatcher.upload_tensor(input);
+    DEBUG_EXPECT_TRUE(gpu_input.ok());
+    
+    auto gpu_pooled = fwd_dispatcher.dispatch_maxpool_forward_gpu(
+        gpu_input.value(), C, H, W, pool_k, pool_s, out_h, out_w);
+    DEBUG_EXPECT_TRUE(gpu_pooled.ok());
+    
+    auto gpu_concat = fwd_dispatcher.dispatch_concat2_forward_gpu(
+        gpu_pooled.value(), C, gpu_pooled.value(), C, out_h, out_w);
+    DEBUG_EXPECT_TRUE(gpu_concat.ok());
+    
+    std::vector<float> gpu_result;
+    auto dl = fwd_dispatcher.download_tensor(gpu_concat.value(), gpu_result);
+    DEBUG_EXPECT_TRUE(dl.ok());
+    
+    // 对比
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < gpu_result.size(); ++i) {
+        float diff = std::abs(gpu_result[i] - cpu_concat[i]);
+        if (diff > max_diff) max_diff = diff;
+    }
+    
+    print(MES::_inf, "<GPU_FWD> MaxPool+Concat max_diff={:.6f}", max_diff);
+    DEBUG_EXPECT_TRUE(max_diff < 1e-4f);
+    
+    print(MES::_inf, "<GPU_FWD> MaxPool+Concat 测试通过!");
+}
+
 int main() {
     debug::test::run_all_tests();
     return 0;

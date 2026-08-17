@@ -70,6 +70,20 @@ public:
     // 激活函数 GPU 常驻版（原地操作）
     result<void> dispatch_activation_gpu(gpu_tensor& tensor, int act_type);
     
+    // MaxPool forward GPU 常驻版
+    result<gpu_tensor> dispatch_maxpool_forward_gpu(
+        const gpu_tensor& input,
+        int channels, int in_h, int in_w, int pool_size, int stride,
+        int out_h, int out_w
+    );
+    
+    // Concat 2路 GPU 常驻版（通道维度拼接）
+    result<gpu_tensor> dispatch_concat2_forward_gpu(
+        const gpu_tensor& input0, int c0,
+        const gpu_tensor& input1, int c1,
+        int h, int w
+    );
+    
     // 上传权重到 GPU（永久缓存，训练期间不下载）
     result<gpu_tensor> upload_weights_persistent(const std::vector<float>& weights);
     
@@ -379,6 +393,90 @@ inline result<void> gpu_forward_dispatcher::dispatch_activation_gpu(
     
     stats_.total_dispatches++;
     return result<void>::success();
+}
+
+inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_maxpool_forward_gpu(
+    const gpu_tensor& input,
+    int channels, int in_h, int in_w, int pool_size, int stride,
+    int out_h, int out_w) {
+    
+    size_t output_size = static_cast<size_t>(channels) * out_h * out_w;
+    gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
+    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+    
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+    
+    gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
+    
+    auto ok = execute_shader(shaders::get_maxpool_forward_shader(), "maxpool_forward",
+        {static_cast<uint32_t>(channels), static_cast<uint32_t>(in_h),
+         static_cast<uint32_t>(in_w), static_cast<uint32_t>(out_h),
+         static_cast<uint32_t>(out_w), static_cast<uint32_t>(pool_size),
+         static_cast<uint32_t>(stride)},
+        bindings,
+        {&in_mut, &output_buf},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>(out_w), 16,
+            static_cast<uint32_t>(out_h), 16,
+            static_cast<uint32_t>(channels), 1),
+        16, 16);
+    
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_Forward_Dispatcher> maxpool_forward_gpu失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+    
+    stats_.total_dispatches++;
+    return result<gpu_tensor>::success(std::move(output_buf));
+}
+
+inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_concat2_forward_gpu(
+    const gpu_tensor& input0, int c0,
+    const gpu_tensor& input1, int c1,
+    int h, int w) {
+    
+    int total_c = c0 + c1;
+    size_t output_size = static_cast<size_t>(total_c) * h * w;
+    gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
+    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+    
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+    
+    gpu_tensor& in0_mut = const_cast<gpu_tensor&>(input0);
+    gpu_tensor& in1_mut = const_cast<gpu_tensor&>(input1);
+    
+    auto ok = execute_shader(shaders::get_concat_forward_shader(), "concat2_forward",
+        {static_cast<uint32_t>(output_size), static_cast<uint32_t>(h),
+         static_cast<uint32_t>(w), static_cast<uint32_t>(c0),
+         static_cast<uint32_t>(c1), 0u},
+        bindings,
+        {&in0_mut, &in1_mut, &output_buf},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>(output_size), 256),
+        256);
+    
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_Forward_Dispatcher> concat2_forward_gpu失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+    
+    stats_.total_dispatches++;
+    return result<gpu_tensor>::success(std::move(output_buf));
 }
 
 } // namespace gpu
