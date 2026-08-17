@@ -43,6 +43,9 @@ public:
     bool initialize(gpu_device_manager& device_mgr);
     bool is_ready() const { return ready_; }
     
+    // 预编译 backward 着色器（在网络构建阶段调用，避免 backward 时编译开销）
+    bool precompile_shaders();
+    
     // ========== Conv2d Backward ==========
     result<void> dispatch_conv2d_backward(
         const std::vector<float>& input,
@@ -187,6 +190,64 @@ inline bool gpu_backward_dispatcher::initialize(gpu_device_manager& device_mgr) 
     return true;
 }
 
+// 预编译 backward 着色器：在网络构建阶段调用，将 shader 编译 + 管线创建提前完成
+// 避免 backward 时的首次编译开销（~50-200ms per shader）
+inline bool gpu_backward_dispatcher::precompile_shaders() {
+    if (!ready_ || !dispatcher_) return false;
+
+    print(MES::_inf, "<GPU_Backward_Dispatcher> 预编译 backward 着色器...");
+
+    // 用虚拟参数触发 set_shader（会命中缓存或首次编译）
+    // push_constants 只用于缓存 key，实际值不影响编译
+    auto compile_one = [&](const std::string& name, const char* source,
+                           const std::vector<uint32_t>& push_constants,
+                           const std::vector<rhi::descriptor_binding>& bindings) -> bool {
+        rhi::compute_shader_config config;
+        config.shader_source = source;
+        config.entry_point = "main";
+        config.local_size_x = 16;
+        config.local_size_y = 16;
+        config.name = name;
+        config.push_constants = push_constants;
+
+        if (!dispatcher_->set_shader(config)) {
+            print(MES::_war, "<GPU_Backward_Dispatcher> 预编译 {} 失败", name);
+            return false;
+        }
+        if (!dispatcher_->create_and_bind_descriptor_set(bindings)) {
+            print(MES::_war, "<GPU_Backward_Dispatcher> 预编译 {} 描述符集失败", name);
+            return false;
+        }
+        return true;
+    };
+
+    std::vector<rhi::descriptor_binding> three_buf = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+    std::vector<rhi::descriptor_binding> two_buf = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+
+    // 用虚拟 push_constants 触发编译（12个int）
+    std::vector<uint32_t> dummy_pc(12, 0u);
+
+    // 先存储 shader 字符串，避免临时 string 的 c_str() 悬空
+    std::string input_src = shaders::get_conv2d_backward_input_shader();
+    std::string weights_src = shaders::get_conv2d_backward_weights_shader();
+    std::string bias_src = shaders::get_conv2d_backward_bias_shader();
+
+    int ok_count = 0;
+    if (compile_one("conv2d_backward_input_fused", input_src.c_str(), dummy_pc, three_buf)) ok_count++;
+    if (compile_one("conv2d_backward_weights_fused", weights_src.c_str(), dummy_pc, three_buf)) ok_count++;
+    if (compile_one("conv2d_backward_bias", bias_src.c_str(), dummy_pc, two_buf)) ok_count++;
+
+    print(MES::_inf, "<GPU_Backward_Dispatcher> 预编译完成: {}/3 着色器就绪", ok_count);
+    return ok_count == 3;
+}
+
 inline result<gpu_tensor> gpu_backward_dispatcher::create_and_upload(
     const std::vector<float>& data) {
     gpu_tensor buf = device_mgr_->create_buffer(data.size());
@@ -312,26 +373,13 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
     int OH_OW = out_height * out_width;
     int IC_KK = in_channels * kernel_size * kernel_size;
 
-    // ── Step 1: CPU端预计算im2col矩阵 ──
-    std::vector<float> im2col_G(KK * OH_OW);
-    im2col_grad_output(grad_output.data(), im2col_G.data(), out_channels, out_height, out_width, kernel_size);
-
-    std::vector<float> im2col_X(IC_KK * OH_OW);
-    im2col_input(input.data(), im2col_X.data(), in_channels, height, width, kernel_size, stride, padding, out_height, out_width);
-    std::vector<float> im2col_X_T(OH_OW * IC_KK);
-    for (int r = 0; r < IC_KK; r++)
-        for (int c = 0; c < OH_OW; c++)
-            im2col_X_T[c * IC_KK + r] = im2col_X[r * OH_OW + c];
-
-    // ── Step 2: 上传数据 ──
+    // ── Step 1: 上传原始数据（im2col 在着色器内融合，无需 CPU 预计算） ──
     auto weights_buf = create_and_upload(weights);
     if (!weights_buf.ok()) return result<void>::failure(weights_buf.error());
-    auto im2col_G_buf = create_and_upload(im2col_G);
-    if (!im2col_G_buf.ok()) return result<void>::failure(im2col_G_buf.error());
-    auto im2col_X_T_buf = create_and_upload(im2col_X_T);
-    if (!im2col_X_T_buf.ok()) return result<void>::failure(im2col_X_T_buf.error());
     auto grad_out_buf = create_and_upload(grad_output);
     if (!grad_out_buf.ok()) return result<void>::failure(grad_out_buf.error());
+    auto input_buf = create_and_upload(input);
+    if (!input_buf.ok()) return result<void>::failure(input_buf.error());
 
     gpu_tensor grad_in_buf = device_mgr_->create_buffer(grad_input.size());
     std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
@@ -345,7 +393,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
 
     constexpr int TILE = 16;
 
-    // 1. grad_input: C = W^T × im2col_G  (纯GEMM, 无边界检查)
+    // 1. grad_input: 着色器内融合 im2col
     {
         std::string shader = shaders::get_conv2d_backward_input_shader();
         std::vector<rhi::descriptor_binding> bindings = {
@@ -355,19 +403,20 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
         };
         int grid_x = (OH_OW + TILE - 1) / TILE;
         int grid_y = (in_channels + TILE - 1) / TILE;
-        auto ok = execute_shader(shader, "conv2d_backward_input",
+        auto ok = execute_shader(shader, "conv2d_backward_input_fused",
             {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
-             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(OH_OW),
-             static_cast<uint32_t>(KK), 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+             static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
+             0u, 0u, 0u, 0u, 0u, 0u},
             bindings,
-            {&weights_buf.value(), &im2col_G_buf.value(), &grad_in_buf},
+            {&weights_buf.value(), &grad_out_buf.value(), &grad_in_buf},
             rhi::compute_dispatch_dims::from_global(
                 static_cast<uint32_t>(grid_x), TILE, static_cast<uint32_t>(grid_y), TILE, 1, 1), TILE, TILE);
-        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_input失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
+        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_input fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
         stats_.total_tiles++;
     }
 
-    // 2. grad_weights: dW = grad_out^T × im2col_X_T  (纯GEMM, 无边界检查)
+    // 2. grad_weights: 着色器内融合 im2col
     {
         std::string shader = shaders::get_conv2d_backward_weights_shader();
         std::vector<rhi::descriptor_binding> bindings = {
@@ -377,19 +426,22 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
         };
         int grid_x = (IC_KK + TILE - 1) / TILE;
         int grid_y = (out_channels + TILE - 1) / TILE;
-        auto ok = execute_shader(shader, "conv2d_backward_weights",
+        auto ok = execute_shader(shader, "conv2d_backward_weights_fused",
             {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
-             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(OH_OW),
-             static_cast<uint32_t>(IC_KK), 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+             static_cast<uint32_t>(out_width), static_cast<uint32_t>(IC_KK),
+             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+             static_cast<uint32_t>(height), static_cast<uint32_t>(width),
+             0u, 0u},
             bindings,
-            {&grad_out_buf.value(), &im2col_X_T_buf.value(), &grad_w_buf},
+            {&grad_out_buf.value(), &input_buf.value(), &grad_w_buf},
             rhi::compute_dispatch_dims::from_global(
                 static_cast<uint32_t>(grid_x), TILE, static_cast<uint32_t>(grid_y), TILE, 1, 1), TILE, TILE);
-        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_weights失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
+        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_weights fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
         stats_.total_tiles++;
     }
 
-    // 3. grad_bias
+    // 3. grad_bias（不变）
     {
         std::string shader = shaders::get_conv2d_backward_bias_shader();
         std::vector<rhi::descriptor_binding> bindings = {
@@ -408,25 +460,27 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
     if (auto r = device_mgr_->download_from_gpu(grad_in_buf); !r.ok()) return r;
     if (auto r = device_mgr_->download_from_gpu(grad_w_buf); !r.ok()) return r;
     if (auto r = device_mgr_->download_from_gpu(grad_b_buf); !r.ok()) return r;
-    
+
     grad_input = grad_in_buf.host_data;
     grad_weights = grad_w_buf.host_data;
     grad_bias = grad_b_buf.host_data;
-    
+
     auto end = std::chrono::high_resolution_clock::now();
     float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
     stats_.total_gpu_time_ms += elapsed;
     stats_.total_dispatches += 3;
-    
+
     return result<void>::success();
 }
 
-// ==================== Conv2d Backward Batched（整个 batch 一次 dispatch） ====================
+// ==================== Conv2d Backward Batched（im2col融合 + 整个 batch 一次 dispatch） ====================
 //
-// 与 dispatch_conv2d_backward 的区别：
-// 1. im2col 对整个 batch 展开：[OC*K*K, B*OH*OW] 和 [IC*K*K, B*OH*OW]
-// 2. weights_buf 由调用方传入（预缓存），避免重复上传
-// 3. 一次 dispatch 处理所有 batch，减少 kernel launch 开销
+// 优化策略：
+// 1. im2col 在着色器内按需计算，消除 CPU 端 im2col + 2 次 buffer upload
+// 2. grad_input: 直接从原始 G 读取（im2col 只是 reshape，无计算）
+// 3. grad_weights: 从原始 X 按需读取（含边界检查）
+// 4. weights_buf 由调用方传入（预缓存），避免重复上传
+// 5. 一次 dispatch 处理所有 batch
 
 inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
     const gpu_tensor& weights_buf,
@@ -447,35 +501,14 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
     int IC_KK = in_channels * kernel_size * kernel_size;
     int B_OH_OW = batch * OH_OW;
 
-    // ── Step 1: CPU端预计算整个 batch 的 im2col 矩阵 ──
-    std::vector<float> im2col_G(KK * B_OH_OW);
-    for (int b = 0; b < batch; ++b) {
-        im2col_grad_output(grad_output.data() + b * out_channels * OH_OW,
-                          im2col_G.data() + b * KK * OH_OW,
-                          out_channels, out_height, out_width, kernel_size);
-    }
-
-    std::vector<float> im2col_X(IC_KK * B_OH_OW);
-    for (int b = 0; b < batch; ++b) {
-        im2col_input(input.data() + b * in_channels * height * width,
-                    im2col_X.data() + b * IC_KK * OH_OW,
-                    in_channels, height, width, kernel_size, stride, padding, out_height, out_width);
-    }
-    std::vector<float> im2col_X_T(B_OH_OW * IC_KK);
-    for (int r = 0; r < IC_KK; r++)
-        for (int c = 0; c < B_OH_OW; c++)
-            im2col_X_T[c * IC_KK + r] = im2col_X[r * B_OH_OW + c];
-
-    // ── Step 2: 上传数据（weights_buf 复用，不重新上传） ──
-    auto im2col_G_buf = create_and_upload(im2col_G);
-    if (!im2col_G_buf.ok()) return result<void>::failure(im2col_G_buf.error());
-    auto im2col_X_T_buf = create_and_upload(im2col_X_T);
-    if (!im2col_X_T_buf.ok()) return result<void>::failure(im2col_X_T_buf.error());
+    // ── Step 1: 上传原始数据（无 im2col 预计算） ──
+    // weights_buf 复用，不重新上传
     auto grad_out_buf = create_and_upload(grad_output);
     if (!grad_out_buf.ok()) return result<void>::failure(grad_out_buf.error());
+    auto input_buf = create_and_upload(input);
+    if (!input_buf.ok()) return result<void>::failure(input_buf.error());
 
     // grad_input 大小必须匹配调用方分配的大小（batch * IC * input_H * input_W）
-    // 对于 stride>1 的 conv，OH_OW < input_H*input_W，不能用 OH_OW 计算
     gpu_tensor grad_in_buf = device_mgr_->create_buffer(grad_input.size());
     std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
     if (auto r = device_mgr_->upload_to_gpu(grad_in_buf); !r.ok()) return r;
@@ -488,7 +521,8 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
 
     constexpr int TILE = 16;
 
-    // 1. grad_input: C[IC, B*OH*OW] = W^T[IC, OC*K*K] × im2col_G[OC*K*K, B*OH*OW]
+    // 1. grad_input: C[IC, B*OH*OW] = W^T[IC, OC*K*K] × G[OC, B*OH*OW]
+    //    着色器内融合 im2col: iG[flat_k][n] = G[oc * B_OH_OW + n]
     {
         std::string shader = shaders::get_conv2d_backward_input_shader();
         std::vector<rhi::descriptor_binding> bindings = {
@@ -498,19 +532,21 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
         };
         int grid_x = (B_OH_OW + TILE - 1) / TILE;
         int grid_y = (in_channels + TILE - 1) / TILE;
-        auto ok = execute_shader(shader, "conv2d_backward_input_batched",
+        auto ok = execute_shader(shader, "conv2d_backward_input_fused",
             {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
-             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(B_OH_OW),
-             static_cast<uint32_t>(KK), 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+             static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
+             0u, 0u, 0u, 0u, 0u, 0u},
             bindings,
-            {const_cast<gpu_tensor*>(&weights_buf), &im2col_G_buf.value(), &grad_in_buf},
+            {const_cast<gpu_tensor*>(&weights_buf), &grad_out_buf.value(), &grad_in_buf},
             rhi::compute_dispatch_dims::from_global(
                 static_cast<uint32_t>(grid_x), TILE, static_cast<uint32_t>(grid_y), TILE, 1, 1), TILE, TILE);
-        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_input batched失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
+        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_input fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
         stats_.total_tiles++;
     }
 
-    // 2. grad_weights: dW[OC, IC*K*K] = G^T[OC, B*OH*OW] × im2col_X_T[B*OH*OW, IC*K*K]
+    // 2. grad_weights: dW[OC, IC*K*K] = G^T[OC, B*OH*OW] × X_im2col_T[B*OH*OW, IC*K*K]
+    //    着色器内融合 im2col: iXT[n][flat_k] = X[ic][oy*S+ky-P][ox*S+kx-P]
     {
         std::string shader = shaders::get_conv2d_backward_weights_shader();
         std::vector<rhi::descriptor_binding> bindings = {
@@ -520,19 +556,22 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
         };
         int grid_x = (IC_KK + TILE - 1) / TILE;
         int grid_y = (out_channels + TILE - 1) / TILE;
-        auto ok = execute_shader(shader, "conv2d_backward_weights_batched",
+        auto ok = execute_shader(shader, "conv2d_backward_weights_fused",
             {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
-             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(B_OH_OW),
-             static_cast<uint32_t>(IC_KK), 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+             static_cast<uint32_t>(out_width), static_cast<uint32_t>(IC_KK),
+             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+             static_cast<uint32_t>(height), static_cast<uint32_t>(width),
+             0u, 0u},
             bindings,
-            {&grad_out_buf.value(), &im2col_X_T_buf.value(), &grad_w_buf},
+            {&grad_out_buf.value(), &input_buf.value(), &grad_w_buf},
             rhi::compute_dispatch_dims::from_global(
                 static_cast<uint32_t>(grid_x), TILE, static_cast<uint32_t>(grid_y), TILE, 1, 1), TILE, TILE);
-        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_weights batched失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
+        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_weights fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
         stats_.total_tiles++;
     }
 
-    // 3. grad_bias
+    // 3. grad_bias（不变）
     {
         std::string shader = shaders::get_conv2d_backward_bias_shader();
         std::vector<rhi::descriptor_binding> bindings = {

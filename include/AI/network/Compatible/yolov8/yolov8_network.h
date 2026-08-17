@@ -2796,8 +2796,18 @@ inline AI::network::result<void> yolov8_network::initialize() {
         return AI::network::result<void>::failure(
             network_error::not_initialized, "网络为空");
     }
-    
+
     state_ = network_state::INITIALIZED;
+
+    // GPU 模式：预编译 backward 着色器（避免 backward 时首次编译开销）
+    if (backend_ == AI::network::gpu::compute_backend::GPU) {
+        auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
+        if (gpu_mgr.is_initialized() && gpu_mgr.is_gpu_available()
+            && gpu_mgr.get_backward_dispatcher().is_ready()) {
+            gpu_mgr.get_backward_dispatcher().precompile_shaders();
+        }
+    }
+
     return AI::network::result<void>::success();
 }
 
