@@ -29,6 +29,14 @@ public:
     using reference = T&;
     using const_reference = const T&;
     using propagate_on_container_move_assignment = std::true_type;
+    using propagate_on_container_copy_assignment = std::true_type;
+    using propagate_on_container_swap = std::true_type;
+    using is_always_equal = std::true_type;
+
+    template <typename U>
+    struct rebind {
+        using other = aligned_allocator<U, Alignment>;
+    };
 
     aligned_allocator() noexcept = default;
 
@@ -71,42 +79,3 @@ using aligned_vector = std::vector<T, aligned_allocator<T, 32>>;
 } // namespace core
 } // namespace network
 } // namespace AI
-
-// 特化 std::allocator_traits，绕过 MSVC rebind 机制的 SFINAE 兼容问题
-namespace std {
-template <typename T, size_t Alignment>
-struct allocator_traits<AI::network::core::aligned_allocator<T, Alignment>> {
-    using allocator_type = AI::network::core::aligned_allocator<T, Alignment>;
-    using value_type = T;
-    using pointer = T*;
-    using const_pointer = const T*;
-    using size_type = size_t;
-    using difference_type = ptrdiff_t;
-
-    template <typename U>
-    using rebind_alloc = AI::network::core::aligned_allocator<U, Alignment>;
-
-    static pointer allocate(allocator_type& a, size_t n) { return a.allocate(n); }
-    static void deallocate(allocator_type& a, pointer p, size_t) { a.deallocate(p, 0); }
-
-    static size_type max_size(const allocator_type&) noexcept {
-        return size_type(-1) / sizeof(T);
-    }
-
-    template <typename U, typename... Args>
-    static void construct(allocator_type&, U* p, Args&&... args) {
-        ::new (static_cast<void*>(p)) U(static_cast<Args&&>(args)...);
-    }
-
-    template <typename U>
-    static void destroy(allocator_type&, U* p) { p->~U(); }
-
-    static allocator_type select_on_container_move_construction(const allocator_type& a) noexcept {
-        return a;
-    }
-
-    static constexpr bool propagate_on_container_move_assignment = true;
-    static constexpr bool propagate_on_container_swap = true;
-    static constexpr bool is_always_equal = false;
-};
-} // namespace std
