@@ -38,7 +38,7 @@ public:
     // 预编译 forward 着色器
     bool precompile_shaders();
     
-    // Conv2d forward: output = input * weight^T + bias
+    // Conv2d forward: output = input * weight^T + bias (CPU接口)
     result<void> dispatch_conv2d_forward(
         const std::vector<float>& input,
         const std::vector<float>& weight,
@@ -48,6 +48,27 @@ public:
         int height, int width, int kernel_size, int stride, int padding,
         int out_height, int out_width
     );
+    
+    // ===== GPU 常驻接口：中间层不下载，数据留在 GPU =====
+    
+    // 上传 CPU 数据到 GPU（入口/出口点）
+    result<gpu_tensor> upload_tensor(const std::vector<float>& data);
+    
+    // 下载 GPU 数据到 CPU（出口点）
+    result<void> download_tensor(const gpu_tensor& gpu_data, std::vector<float>& cpu_data);
+    
+    // Conv2d forward GPU 常驻版：input/output 都是 gpu_tensor
+    result<gpu_tensor> dispatch_conv2d_forward_gpu(
+        const gpu_tensor& input,
+        const gpu_tensor& weight,
+        const gpu_tensor& bias,
+        int batch, int in_channels, int out_channels,
+        int height, int width, int kernel_size, int stride, int padding,
+        int out_height, int out_width
+    );
+    
+    // 激活函数 GPU 常驻版（原地操作）
+    result<void> dispatch_activation_gpu(gpu_tensor& tensor, int act_type);
     
     // 上传权重到 GPU（永久缓存，训练期间不下载）
     result<gpu_tensor> upload_weights_persistent(const std::vector<float>& weights);
@@ -260,6 +281,104 @@ inline result<void> gpu_forward_dispatcher::dispatch_conv2d_forward(
 inline result<gpu_tensor> gpu_forward_dispatcher::upload_weights_persistent(
     const std::vector<float>& weights) {
     return create_and_upload(weights);
+}
+
+// ==================== GPU 常驻接口实现 ====================
+
+inline result<gpu_tensor> gpu_forward_dispatcher::upload_tensor(
+    const std::vector<float>& data) {
+    return create_and_upload(data);
+}
+
+inline result<void> gpu_forward_dispatcher::download_tensor(
+    const gpu_tensor& gpu_data, std::vector<float>& cpu_data) {
+    // const_cast：download_from_gpu 通过 non-const 引用修改 host_data
+    gpu_tensor& mutable_buf = const_cast<gpu_tensor&>(gpu_data);
+    if (auto r = device_mgr_->download_from_gpu(mutable_buf); !r.ok()) return r;
+    cpu_data = mutable_buf.host_data;
+    return result<void>::success();
+}
+
+inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_gpu(
+    const gpu_tensor& input,
+    const gpu_tensor& weight,
+    const gpu_tensor& bias,
+    int batch, int in_channels, int out_channels,
+    int height, int width, int kernel_size, int stride, int padding,
+    int out_height, int out_width) {
+    
+    // 分配输出 GPU buffer
+    size_t output_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+    gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
+    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+    
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+    
+    // weight/bias 是 const gpu_tensor&，需要去掉 const 以获取 buffer 指针
+    gpu_tensor& w_mut = const_cast<gpu_tensor&>(weight);
+    gpu_tensor& b_mut = const_cast<gpu_tensor&>(bias);
+    gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
+    
+    auto ok = execute_shader(shaders::get_conv2d_forward_shader(), "conv2d_forward",
+        {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
+         static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+         static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
+         static_cast<uint32_t>(width), static_cast<uint32_t>(stride),
+         static_cast<uint32_t>(padding), 0u, 0u, 0u},
+        bindings,
+        {&w_mut, &in_mut, &b_mut, &output_buf},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>(out_width), 16,
+            static_cast<uint32_t>(out_height), 16,
+            static_cast<uint32_t>(out_channels), 1),
+        16, 16);
+    
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_Forward_Dispatcher> conv2d_forward_gpu失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+    
+    stats_.total_dispatches++;
+    return result<gpu_tensor>::success(std::move(output_buf));
+}
+
+inline result<void> gpu_forward_dispatcher::dispatch_activation_gpu(
+    gpu_tensor& tensor, int act_type) {
+    
+    size_t elem_count = tensor.host_data.size();
+    if (elem_count == 0) {
+        return result<void>::success();
+    }
+    
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+    
+    auto ok = execute_shader(shaders::get_activation_forward_shader(), "activation_forward",
+        {static_cast<uint32_t>(elem_count), static_cast<uint32_t>(act_type), 0u, 0u},
+        bindings,
+        {&tensor},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>(elem_count), 256),
+        256);
+    
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_Forward_Dispatcher> activation_forward失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return ok;
+    }
+    
+    stats_.total_dispatches++;
+    return result<void>::success();
 }
 
 } // namespace gpu

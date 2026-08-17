@@ -25,6 +25,7 @@
 
 #include "conv2d_backward_gl.h"
 #include "conv2d_forward_gl.h"
+#include "activation_forward_gl.h"
 #include "pool_backward_gl.h"
 #include "activation_backward_gl.h"
 #include "norm_backward_gl.h"
@@ -39,6 +40,10 @@ namespace AI::network::gpu::shaders {
 
 inline std::string get_conv2d_forward_shader() {
     return CONV2D_FORWARD_GL;
+}
+
+inline std::string get_activation_forward_shader() {
+    return ACTIVATION_FORWARD_GL;
 }
 
 inline std::string get_conv2d_backward_shader() {

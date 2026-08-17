@@ -185,6 +185,99 @@ DEBUG_TEST_F(gpu_forward_fixture, multi_layer_forward) {
     print(MES::_inf, "<GPU_FWD> 多层 Forward 测试通过!");
 }
 
+// 测试3: GPU 常驻链路 — 中间层不下载，数据全程留在 GPU
+DEBUG_TEST_F(gpu_forward_fixture, gpu_resident_pipeline) {
+    print(MES::_inf, "<GPU_FWD> === 测试3: GPU 常驻链路 ===");
+    
+    auto& gpu_mgr = compatible::compatible_gpu_manager::instance();
+    if (!gpu_mgr.is_initialized() || !gpu_mgr.is_gpu_available()) {
+        print(MES::_war, "<GPU_FWD> GPU不可用，跳过");
+        return;
+    }
+    
+    gpu::gpu_forward_dispatcher fwd_dispatcher;
+    if (!fwd_dispatcher.initialize(gpu_mgr.get_backend())) {
+        print(MES::_war, "<GPU_FWD> forward dispatcher初始化失败");
+        return;
+    }
+    
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0f, 0.1f);
+    
+    // 网络: [3,8,8] -> conv(16) -> ReLU -> conv(32) -> ReLU -> [32,8,8]
+    int IC1 = 3, OC1 = 16, K = 3, S = 1, P = 1, H = 8, W = 8;
+    int IC2 = 16, OC2 = 32;
+    
+    std::vector<float> w1(OC1 * IC1 * K * K), b1(OC1);
+    for (auto& v : w1) v = dist(rng);
+    for (auto& v : b1) v = dist(rng);
+    
+    std::vector<float> w2(OC2 * IC2 * K * K), b2(OC2);
+    for (auto& v : w2) v = dist(rng);
+    for (auto& v : b2) v = dist(rng);
+    
+    std::vector<float> input(IC1 * H * W);
+    for (auto& v : input) v = dist(rng);
+    
+    // --- GPU 常驻路径：只上传1次输入 + 2组权重，只下载1次输出 ---
+    auto gpu_input = fwd_dispatcher.upload_tensor(input);
+    DEBUG_EXPECT_TRUE(gpu_input.ok());
+    
+    auto gpu_w1 = fwd_dispatcher.upload_weights_persistent(w1);
+    auto gpu_b1 = fwd_dispatcher.upload_tensor(b1);
+    auto gpu_w2 = fwd_dispatcher.upload_weights_persistent(w2);
+    auto gpu_b2 = fwd_dispatcher.upload_tensor(b2);
+    
+    // Layer 1: conv + ReLU（全程 GPU）
+    auto gpu_hidden = fwd_dispatcher.dispatch_conv2d_forward_gpu(
+        gpu_input.value(), gpu_w1.value(), gpu_b1.value(),
+        1, IC1, OC1, H, W, K, S, P, H, W);
+    DEBUG_EXPECT_TRUE(gpu_hidden.ok());
+    
+    auto act1 = fwd_dispatcher.dispatch_activation_gpu(gpu_hidden.value(), 0);  // ReLU
+    DEBUG_EXPECT_TRUE(act1.ok());
+    
+    // Layer 2: conv + ReLU（全程 GPU）
+    auto gpu_output = fwd_dispatcher.dispatch_conv2d_forward_gpu(
+        gpu_hidden.value(), gpu_w2.value(), gpu_b2.value(),
+        1, IC2, OC2, H, W, K, S, P, H, W);
+    DEBUG_EXPECT_TRUE(gpu_output.ok());
+    
+    auto act2 = fwd_dispatcher.dispatch_activation_gpu(gpu_output.value(), 0);  // ReLU
+    DEBUG_EXPECT_TRUE(act2.ok());
+    
+    // 只在最后下载1次
+    std::vector<float> gpu_result;
+    auto dl = fwd_dispatcher.download_tensor(gpu_output.value(), gpu_result);
+    DEBUG_EXPECT_TRUE(dl.ok());
+    
+    // --- CPU 参考路径 ---
+    std::vector<float> cpu_hidden(OC1 * H * W);
+    cpu_conv2d_forward(input.data(), w1.data(), b1.data(), cpu_hidden.data(),
+                      IC1, OC1, H, W, K, S, P, H, W);
+    for (auto& v : cpu_hidden) v = std::max(0.0f, v);
+    
+    std::vector<float> cpu_output(OC2 * H * W);
+    cpu_conv2d_forward(cpu_hidden.data(), w2.data(), b2.data(), cpu_output.data(),
+                      IC2, OC2, H, W, K, S, P, H, W);
+    for (auto& v : cpu_output) v = std::max(0.0f, v);
+    
+    // 数值对比
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < gpu_result.size(); ++i) {
+        float diff = std::abs(gpu_result[i] - cpu_output[i]);
+        if (diff > max_diff) max_diff = diff;
+    }
+    
+    print(MES::_inf, "<GPU_FWD> GPU常驻链路 max_diff={:.6f}", max_diff);
+    DEBUG_EXPECT_TRUE(max_diff < 1e-4f);
+    
+    // 统计
+    print(MES::_inf, "<GPU_FWD> GPU dispatches: {}", fwd_dispatcher.get_stats().total_dispatches);
+    print(MES::_inf, "<GPU_FWD> CPU fallbacks: {}", fwd_dispatcher.get_stats().cpu_fallbacks);
+    print(MES::_inf, "<GPU_FWD> GPU 常驻链路 测试通过!");
+}
+
 int main() {
     debug::test::run_all_tests();
     return 0;
