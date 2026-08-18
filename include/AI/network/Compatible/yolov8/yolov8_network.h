@@ -2257,7 +2257,8 @@ yolov8_network::forward_gpu_sequential(
                             true, static_cast<int>(conv->act_type), conv->bn->epsilon);
                         if (dual_result.ok()) {
                             auto& [final_result, gemm_pre_bn] = dual_result.value();
-                            r = std::move(final_result);
+                            r = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(
+                                std::move(final_result));
                             
                             // 计算batch statistics（GPU）供backward使用
                             int spatial_size = conv->output_height * conv->output_width;
@@ -2287,7 +2288,7 @@ yolov8_network::forward_gpu_sequential(
                                 // GPU计算失败，回退CPU
                                 std::vector<float> gemm_cpu;
                                 fwd_disp.download_tensor(gemm_pre_bn, gemm_cpu);
-                                core::aligned_vector<float> gemm_aligned(gemm_cpu.begin(), gemm_cpu.end());
+                                AI::network::core::aligned_vector<float> gemm_aligned(gemm_cpu.begin(), gemm_cpu.end());
                                 conv->bn->forward(gemm_aligned, batch_size, spatial_size);
                             }
                         }

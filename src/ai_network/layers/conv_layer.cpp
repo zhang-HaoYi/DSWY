@@ -1324,7 +1324,7 @@ mylib::result<gpu::gpu_tensor, network_error> conv2d_layer::forward_gpu_resident
         }
     }
 
-    return final_result;
+    return mylib::result<gpu::gpu_tensor, network_error>::success(std::move(final_result));
 }
 
 } // namespace layers

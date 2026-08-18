@@ -188,8 +188,8 @@ DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
     std::vector<result_summary> results;
     //std::vector<std::string> devices = {"cpu", "rhi-dx12", "rhi-gl"};
     //std::vector<std::string> devices = {"cpu"};
-    //std::vector<std::string> devices = {"rhi-gl"};
-    std::vector<std::string> devices = {"cpu", "rhi-gl"};
+    std::vector<std::string> devices = {"rhi-gl"};
+    //std::vector<std::string> devices = {"cpu", "rhi-gl"};
 
 
     for (const auto& device : devices) {
@@ -212,7 +212,7 @@ DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
     print(MES::_inf, "====================================================================");
     print(MES::_inf, "  设备        最终损失    最佳损失  最佳轮    耗时(s)  状态");
     print(MES::_inf, "  ------------------------------------------------------------");
-    
+
     for (const auto& r : results) {
         std::string line = "  " + r.device;
         while (line.size() < 16) line += " ";

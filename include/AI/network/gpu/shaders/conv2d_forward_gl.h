@@ -246,6 +246,8 @@ void main() {
 
     if (ox >= OW || oy >= OH || oc >= OC) return;
 
+    int use_bn = push_constant_1_9;
+
     // 1. GEMM: y = W * X + bias
     float sum = b[oc];
     for (int ic = 0; ic < IC; ic++) {
