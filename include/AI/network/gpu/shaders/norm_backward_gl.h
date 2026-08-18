@@ -46,19 +46,24 @@ void main() {
     grad_gamma[f] = dg;
     grad_beta[f] = db;
 
+    float inv_std = 1.0 / sqrt(v + epsilon);
+
     float sum_grad = 0.0;
     float sum_grad_xhat = 0.0;
     for (int i = 0; i < batch_elem; i++) {
         int iidx = i * push_constant_1_0 + f;
         sum_grad += grad_out[iidx];
-        sum_grad_xhat += grad_out[iidx] * (data_in[iidx] - m);
+        // 必须使用归一化的 x_hat，与 CPU norm_layer.cpp:131-165 一致
+        float x_hat_i = (data_in[iidx] - m) * inv_std;
+        sum_grad_xhat += grad_out[iidx] * x_hat_i;
     }
 
-    float inv_std = 1.0 / sqrt(v + epsilon);
     for (int i = 0; i < batch_elem; i++) {
         int iidx = i * push_constant_1_0 + f;
         float x_hat = (data_in[iidx] - m) * inv_std;
-        grad_in[iidx] = g * inv_std * (grad_out[iidx] - sum_grad / float(batch_elem) - x_hat * sum_grad_xhat / (float(batch_elem) * (v + epsilon)));
+        // din = γ/σ * (dout - mean(dout) - x̂ * mean(dout * x̂))
+        // 与 CPU 公式完全一致：分母无额外 (v+epsilon)
+        grad_in[iidx] = g * inv_std * (grad_out[iidx] - sum_grad / float(batch_elem) - x_hat * sum_grad_xhat / float(batch_elem));
     }
 }
 )";

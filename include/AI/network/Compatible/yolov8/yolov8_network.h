@@ -2400,34 +2400,34 @@ yolov8_network::forward_gpu_sequential(
                             auto pool1 = fwd_disp.dispatch_maxpool_forward_gpu(
                                 cv1_gpu.value(), hidden_ch, sppf->get_output_height(),
                                 sppf->get_output_width(), sppf->get_kernel_size(), 1,
-                                sppf->get_output_height(), sppf->get_output_width());
+                                sppf->get_output_height(), sppf->get_output_width(), batch_size);
                             if (pool1.ok()) {
                                 auto pool2 = fwd_disp.dispatch_maxpool_forward_gpu(
                                     pool1.value(), hidden_ch, sppf->get_output_height(),
                                     sppf->get_output_width(), sppf->get_kernel_size(), 1,
-                                    sppf->get_output_height(), sppf->get_output_width());
+                                    sppf->get_output_height(), sppf->get_output_width(), batch_size);
                                 if (pool2.ok()) {
                                     auto pool3 = fwd_disp.dispatch_maxpool_forward_gpu(
                                         pool2.value(), hidden_ch, sppf->get_output_height(),
                                         sppf->get_output_width(), sppf->get_kernel_size(), 1,
-                                        sppf->get_output_height(), sppf->get_output_width());
+                                        sppf->get_output_height(), sppf->get_output_width(), batch_size);
                                     if (pool3.ok()) {
                                         // 4路拼接: [cv1_out, pool1, pool2, pool3]
                                         // 使用 concat2 三次拼接
                                         auto cat1 = fwd_disp.dispatch_concat2_forward_gpu(
                                             cv1_gpu.value(), hidden_ch,
                                             pool1.value(), hidden_ch,
-                                            sppf->get_output_height(), sppf->get_output_width());
+                                            sppf->get_output_height(), sppf->get_output_width(), batch_size);
                                         if (cat1.ok()) {
                                             auto cat2 = fwd_disp.dispatch_concat2_forward_gpu(
                                                 cat1.value(), hidden_ch * 2,
                                                 pool2.value(), hidden_ch,
-                                                sppf->get_output_height(), sppf->get_output_width());
+                                                sppf->get_output_height(), sppf->get_output_width(), batch_size);
                                             if (cat2.ok()) {
                                                 auto cat3 = fwd_disp.dispatch_concat2_forward_gpu(
                                                     cat2.value(), hidden_ch * 3,
                                                     pool3.value(), hidden_ch,
-                                                    sppf->get_output_height(), sppf->get_output_width());
+                                                    sppf->get_output_height(), sppf->get_output_width(), batch_size);
                                                 if (cat3.ok()) {
                                                     // CV2: 1x1 conv (回退 CPU)
                                                     std::vector<float> concat_cpu;
@@ -2463,7 +2463,7 @@ yolov8_network::forward_gpu_sequential(
                                 layer.channels,
                                 upsample->get_input_height(), upsample->get_input_width(),
                                 upsample->get_output_height(), upsample->get_output_width(),
-                                upsample->get_scale_factor());
+                                upsample->get_scale_factor(), batch_size);
                             if (out_gpu.ok()) {
                                 std::vector<float> out_cpu;
                                 fwd_disp.download_tensor(out_gpu.value(), out_cpu);
@@ -2507,7 +2507,7 @@ yolov8_network::forward_gpu_sequential(
 
                                 if (in0_gpu.ok() && in1_gpu.ok()) {
                                     auto out_gpu = fwd_disp.dispatch_concat2_forward_gpu(
-                                        in0_gpu.value(), c0, in1_gpu.value(), c1, h, w);
+                                        in0_gpu.value(), c0, in1_gpu.value(), c1, h, w, batch_size);
                                     if (out_gpu.ok()) {
                                         std::vector<float> out_cpu;
                                         fwd_disp.download_tensor(out_gpu.value(), out_cpu);
@@ -2582,6 +2582,10 @@ inline void yolov8_network::backward_sequential(
     // 转换为 aligned_vector 以匹配层接口
     const aligned_vector<float> aligned_grad(current_grad.begin(), current_grad.end());
 
+    // GPU 梯度链：连续 CONV 层间保持 grad_input 在 GPU，避免 download→upload 往返
+    AI::network::gpu::gpu_tensor pending_gpu_grad;
+    bool has_pending_gpu_grad = false;
+
     // 1. 从 saved_layer_outputs_ 设置 workspace 指针（不拷贝数据）
     if (!saved_layer_outputs_.empty()) {
         for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
@@ -2652,6 +2656,18 @@ inline void yolov8_network::backward_sequential(
                 break;
             }
             case layer_type::CONCAT: {
+                // 如果有 GPU 梯度链残留，先下载到 CPU 写入 grad_buffers_
+                if (has_pending_gpu_grad) {
+                    std::vector<float> downloaded;
+                    auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+                    bwd_disp.download_tensor(pending_gpu_grad, downloaded);
+                    if (li < static_cast<int>(grad_buffers_.size())) {
+                        grad_buffers_[static_cast<size_t>(li)].assign(downloaded.begin(), downloaded.end());
+                    }
+                    has_pending_gpu_grad = false;
+                    pending_gpu_grad = {};
+                    print(MES::_log, "[backward_seq] CONCAT[{}] 从 GPU 梯度链下载 grad ({} floats)", li, downloaded.size());
+                }
                 auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
                 aligned_vector<float> grad_output = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(grad_output);
@@ -2680,12 +2696,10 @@ inline void yolov8_network::backward_sequential(
             }
             case layer_type::CONV: {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
-                aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
-                clip_gradient_inplace(dout);
                 aligned_vector<float> din;
 
                 // GPU 路径：GPU 常驻 backward dispatch + weights 缓存
-                if (use_gpu_backward() && !dout.empty()) {
+                if (use_gpu_backward()) {
                     auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
                     auto& bwd_disp = gpu_mgr.get_backward_dispatcher();
                     const aligned_vector<float>* fwd_in = nullptr;
@@ -2727,48 +2741,88 @@ inline void yolov8_network::backward_sequential(
                                 std::vector<float>(fwd_out->begin(), fwd_out->end()));
                             if (buf.ok()) fwd_out_it = fwd_output_gpu_cache_.emplace(li, std::move(buf.value())).first;
                         }
-                        // 检查/创建 grad_output GPU 缓存
-                        auto gpu_dout = bwd_disp.create_and_upload_cached(
-                            std::vector<float>(dout.begin(), dout.end()));
-                        
+
+                        // === GPU 梯度链优化：优先使用上一层 CONV 保留在 GPU 的 grad_input ===
+                        AI::network::gpu::gpu_tensor gpu_dout;
+                        bool from_chain = false;
+                        bool gpu_dout_ok = false;
+                        if (has_pending_gpu_grad) {
+                            // GPU 梯度链命中：直接使用，跳过 upload
+                            gpu_dout = std::move(pending_gpu_grad);
+                            has_pending_gpu_grad = false;
+                            from_chain = true;
+                            gpu_dout_ok = true;
+                            print(MES::_log, "[backward_seq] CONV[{}] 使用 GPU 梯度链（跳过 upload, {} floats）",
+                                  li, gpu_dout.host_data.size());
+                        } else {
+                            // 首次：从 CPU collect 然后 upload
+                            aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
+                            clip_gradient_inplace(dout);
+                            if (dout.empty()) {
+                                print(MES::_war, "[backward_seq] CONV[{}] dout 为空, 跳过 GPU 路径", li);
+                                goto conv_cpu_fallback;
+                            }
+                            auto upload_r = bwd_disp.create_and_upload_cached(
+                                std::vector<float>(dout.begin(), dout.end()));
+                            if (upload_r.ok()) {
+                                gpu_dout = std::move(upload_r.value());
+                                gpu_dout_ok = true;
+                            }
+                        }
+
                         cache_it = weights_gpu_cache_.find(li);
                         fwd_in_it = fwd_input_gpu_cache_.find(li);
                         fwd_out_it = fwd_output_gpu_cache_.find(li);
                         if (cache_it != weights_gpu_cache_.end()
                             && fwd_in_it != fwd_input_gpu_cache_.end()
                             && fwd_out_it != fwd_output_gpu_cache_.end()
-                            && gpu_dout.ok()) {
+                            && gpu_dout_ok) {
                             // GPU 常驻 backward：全程不下载中间结果
                             auto r = bwd_disp.dispatch_conv2d_backward_gpu(
-                                fwd_in_it->second, cache_it->second, gpu_dout.value(),
+                                fwd_in_it->second, cache_it->second, gpu_dout,
                                 batch_size, conv->in_channels, conv->out_channels,
                                 conv->input_height, conv->input_width,
                                 conv->kernel_size, conv->stride, conv->padding,
                                 conv->output_height, conv->output_width);
                             if (r.ok()) {
-                                // 下载 grad_input
                                 auto& res = r.value();
-                                std::vector<float> din_tmp;
-                                auto dl = bwd_disp.download_tensor(res.grad_input, din_tmp);
-                                if (dl.ok()) {
-                                    din.assign(din_tmp.begin(), din_tmp.end());
-                                    // 下载 grad_weights, grad_bias 并累加到层
-                                    std::vector<float> dw_tmp, db_tmp;
-                                    bwd_disp.download_tensor(res.grad_weights, dw_tmp);
-                                    bwd_disp.download_tensor(res.grad_bias, db_tmp);
-                                    for (size_t k = 0; k < conv->dw.size() && k < dw_tmp.size(); ++k) conv->dw[k] += dw_tmp[k];
-                                    for (size_t k = 0; k < conv->db.size() && k < db_tmp.size(); ++k) conv->db[k] += db_tmp[k];
-                                    print(MES::_log, "[backward_seq] CONV[{}] GPU常驻backward成功 (batch={})", li, batch_size);
-                                    route_gradient_to_prereqs(li, batch_size, din);
-                                    break;
-                                }
+                                // === 关键优化：grad_input 保留在 GPU，供下一层 CONV 直接使用 ===
+                                pending_gpu_grad = std::move(res.grad_input);
+                                has_pending_gpu_grad = true;
+
+                                // 仅下载 grad_weights, grad_bias 并累加到层（这两个必须在 CPU 上做 momentum 更新）
+                                std::vector<float> dw_tmp, db_tmp;
+                                bwd_disp.download_tensor(res.grad_weights, dw_tmp);
+                                bwd_disp.download_tensor(res.grad_bias, db_tmp);
+                                for (size_t k = 0; k < conv->dw.size() && k < dw_tmp.size(); ++k) conv->dw[k] += dw_tmp[k];
+                                for (size_t k = 0; k < conv->db.size() && k < db_tmp.size(); ++k) conv->db[k] += db_tmp[k];
+                                print(MES::_log, "[backward_seq] CONV[{}] GPU常驻backward成功, grad_input保留在GPU (batch={}, chain={})",
+                                      li, batch_size, from_chain);
+                                // 不调用 route_gradient_to_prereqs —— grad_input 在 GPU 上，下一层直接使用
+                                break;
                             }
                             print(MES::_war, "[backward_seq] CONV[{}] GPU常驻backward失败, 回退CPU: {}", li, r.error_string());
                         }
                     }
                 }
+conv_cpu_fallback:
                 // CPU 回退（use_gpu_backward() 失败或 GPU dispatch 失败时）
+                // 如果有 GPU 梯度链残留，先下载到 CPU 作为 dout
                 {
+                    aligned_vector<float> dout;
+                    if (has_pending_gpu_grad) {
+                        std::vector<float> downloaded;
+                        auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+                        bwd_disp.download_tensor(pending_gpu_grad, downloaded);
+                        dout = aligned_vector<float>(downloaded.begin(), downloaded.end());
+                        clip_gradient_inplace(dout);
+                        has_pending_gpu_grad = false;
+                        pending_gpu_grad = {};
+                        print(MES::_log, "[backward_seq] CONV[{}] 从 GPU 梯度链下载 dout ({} floats)", li, dout.size());
+                    } else {
+                        dout = collect_backward_gradient(li, batch_size);
+                        clip_gradient_inplace(dout);
+                    }
                     auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
                     int bwd_spatial = conv->input_height * conv->input_width;
                     int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
@@ -2787,6 +2841,18 @@ inline void yolov8_network::backward_sequential(
                 break;
             }
             case layer_type::C2F: {
+                // 如果有 GPU 梯度链残留，先下载到 CPU 写入 grad_buffers_
+                if (has_pending_gpu_grad) {
+                    std::vector<float> downloaded;
+                    auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+                    bwd_disp.download_tensor(pending_gpu_grad, downloaded);
+                    if (li < static_cast<int>(grad_buffers_.size())) {
+                        grad_buffers_[static_cast<size_t>(li)].assign(downloaded.begin(), downloaded.end());
+                    }
+                    has_pending_gpu_grad = false;
+                    pending_gpu_grad = {};
+                    print(MES::_log, "[backward_seq] C2F[{}] 从 GPU 梯度链下载 grad ({} floats)", li, downloaded.size());
+                }
                 auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
                 aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
@@ -2797,6 +2863,18 @@ inline void yolov8_network::backward_sequential(
                 break;
             }
             case layer_type::SPPF: {
+                // 如果有 GPU 梯度链残留，先下载到 CPU 写入 grad_buffers_
+                if (has_pending_gpu_grad) {
+                    std::vector<float> downloaded;
+                    auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+                    bwd_disp.download_tensor(pending_gpu_grad, downloaded);
+                    if (li < static_cast<int>(grad_buffers_.size())) {
+                        grad_buffers_[static_cast<size_t>(li)].assign(downloaded.begin(), downloaded.end());
+                    }
+                    has_pending_gpu_grad = false;
+                    pending_gpu_grad = {};
+                    print(MES::_log, "[backward_seq] SPPF[{}] 从 GPU 梯度链下载 grad ({} floats)", li, downloaded.size());
+                }
                 auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
                 aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
@@ -2814,6 +2892,18 @@ inline void yolov8_network::backward_sequential(
                 break;
             }
             case layer_type::UPSAMPLE: {
+                // 如果有 GPU 梯度链残留，先下载到 CPU 写入 grad_buffers_
+                if (has_pending_gpu_grad) {
+                    std::vector<float> downloaded;
+                    auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+                    bwd_disp.download_tensor(pending_gpu_grad, downloaded);
+                    if (li < static_cast<int>(grad_buffers_.size())) {
+                        grad_buffers_[static_cast<size_t>(li)].assign(downloaded.begin(), downloaded.end());
+                    }
+                    has_pending_gpu_grad = false;
+                    pending_gpu_grad = {};
+                    print(MES::_log, "[backward_seq] UPSAMPLE[{}] 从 GPU 梯度链下载 grad ({} floats)", li, downloaded.size());
+                }
                 auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
                 aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
@@ -2823,6 +2913,13 @@ inline void yolov8_network::backward_sequential(
                 break;
             }
         }
+    }
+
+    // 5.5 清理残留的 GPU 梯度链（最后一个 CONV 的 grad_input 未被消费）
+    if (has_pending_gpu_grad) {
+        print(MES::_log, "[backward_seq] 释放未消费的 GPU 梯度链 ({} floats)", pending_gpu_grad.host_data.size());
+        has_pending_gpu_grad = false;
+        pending_gpu_grad = {};
     }
 
     // 6. 清理

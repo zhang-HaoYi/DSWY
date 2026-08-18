@@ -7,7 +7,7 @@ namespace AI::network::gpu::shaders {
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // binding: [0]=input/output（原地操作）
-// push_constants: [0]=element_count, [1]=act_type (0=ReLU, 1=LeakyReLU, 2=SiLU, 3=Sigmoid)
+// push_constants: [0]=element_count, [1]=act_type（与 CPU activate_type 枚举一致）
 
 inline const char* ACTIVATION_FORWARD_GL = R"(
 #version 430
@@ -16,7 +16,7 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Data { float data[]; };
 
 uniform int push_constant_1_0;  // element_count
-uniform int push_constant_1_1;  // act_type (0=ReLU, 1=LeakyReLU, 2=SiLU, 3=Sigmoid)
+uniform int push_constant_1_1;  // act_type：0=ReLU,1=Sigmoid,2=Tanh,3=LeakyReLU,5=SiLU
 
 void main() {
     int idx = int(gl_GlobalInvocationID.x);
@@ -26,18 +26,21 @@ void main() {
     int act = push_constant_1_1;
 
     if (act == 0) {
-        // ReLU
-        data[idx] = max(x, 0.0);
+        // ReLU6：与 CPU activate.h:22 一致
+        data[idx] = clamp(x, 0.0, 6.0);
     } else if (act == 1) {
+        // Sigmoid
+        data[idx] = 1.0 / (1.0 + exp(-x));
+    } else if (act == 2) {
+        // Tanh
+        data[idx] = tanh(x);
+    } else if (act == 3) {
         // LeakyReLU (alpha=0.01)
         data[idx] = x > 0.0 ? x : 0.01 * x;
-    } else if (act == 2) {
+    } else if (act == 5) {
         // SiLU = x * sigmoid(x)
         float s = 1.0 / (1.0 + exp(-x));
         data[idx] = x * s;
-    } else if (act == 3) {
-        // Sigmoid
-        data[idx] = 1.0 / (1.0 + exp(-x));
     }
 }
 )";

@@ -211,7 +211,7 @@ layout(std430, binding = 1) buffer GradBias { float db[]; };
 uniform int push_constant_1_0;  // OC
 uniform int push_constant_1_1;  // OH
 uniform int push_constant_1_2;  // OW
-uniform int push_constant_1_3;  // batch * OH * OW
+uniform int push_constant_1_3;  // batch * OH * OW (总元素数 per channel)
 
 shared float sm[256];
 
@@ -219,16 +219,15 @@ void main() {
     int oc = int(gl_WorkGroupID.x);
     int tid = int(gl_LocalInvocationID.x);
     int OC = push_constant_1_0;
-    int OH = push_constant_1_1;
-    int OW = push_constant_1_2;
-    int batch_go = push_constant_1_3;
+    int total_per_ch = push_constant_1_3;  // = batch * OH * OW
 
     if (oc >= OC) return;
 
-    int total = OH * OW;
+    // G 布局: [batch*OH*OW, OC]（batch和空间维融合）
+    // db[oc] = Σ_{all_positions} G[pos * OC + oc]
     float local_sum = 0.0;
-    for (int i = tid; i < total; i += 256) {
-        local_sum += G[batch_go + oc * total + i];
+    for (int i = tid; i < total_per_ch; i += 256) {
+        local_sum += G[i * OC + oc];
     }
     sm[tid] = local_sum;
     barrier();

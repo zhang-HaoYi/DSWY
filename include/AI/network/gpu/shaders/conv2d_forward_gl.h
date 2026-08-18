@@ -104,19 +104,28 @@ uniform int push_constant_1_6;   // IW
 uniform int push_constant_1_7;   // S
 uniform int push_constant_1_8;   // P
 uniform int push_constant_1_9;   // use_bn (0/1)
-uniform int push_constant_1_10;  // act_type (0=ReLU, 1=LeakyReLU, 2=SiLU, 3=Sigmoid)
+uniform int push_constant_1_10;  // act_type，与 CPU activate_type 枚举一致：0=ReLU,1=Sigmoid,2=Tanh,3=LeakyReLU,5=SiLU
 uniform int push_constant_1_11;  // epsilon (float 的 uint32 位表示)
 
 float activate(float x, int act) {
     if (act == 0) {
-        return max(x, 0.0);
+        // ReLU6：与 CPU activate.h:22 一致
+        return clamp(x, 0.0, 6.0);
     } else if (act == 1) {
-        return x > 0.0 ? x : 0.01 * x;
+        // Sigmoid
+        return 1.0 / (1.0 + exp(-x));
     } else if (act == 2) {
+        // Tanh
+        return tanh(x);
+    } else if (act == 3) {
+        // LeakyReLU
+        return x > 0.0 ? x : 0.01 * x;
+    } else if (act == 5) {
+        // SiLU/Swish: x * sigmoid(x)
         float s = 1.0 / (1.0 + exp(-x));
         return x * s;
     } else {
-        return 1.0 / (1.0 + exp(-x));
+        return x;
     }
 }
 

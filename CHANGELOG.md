@@ -2,8 +2,21 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.9
+**最新版本**: 1.13.10
 **更新日期**: 2026-08-18
+
+---
+
+## [2026-08-18] - **GPU Batch维度支持：MaxPool/Concat/Upsample着色器+Dispatcher批量处理**
+
+### 🐛 Bug修复
+- **GL加速batch>1时"前向传播输入大小不匹配"根因修复**：`dispatch_maxpool_forward_gpu`、`dispatch_concat2_forward_gpu`、`dispatch_upsample_forward_gpu` 原实现输出大小按单样本计算（`channels * H * W`），batch>1时与CV2 CPU forward期望的 `batch_size * channels * H * W` 不匹配，CV2静默失败导致 `layer_output` 为空，后续层 `saved_layer_outputs_[li].size()=0` 报错
+- **着色器批量处理**：三个着色器（maxpool/concat/upsample）添加 `batch_size` push constant，通过 `plane = b * IC + ic` 索引计算支持 batch 维度，一次 dispatch 处理所有 batch
+- **Dispatcher批量处理**：`dispatch_maxpool_forward_gpu`、`dispatch_concat2_forward_gpu`、`dispatch_upsample_forward_gpu` 添加 `int batch = 1` 参数（向后兼容），输出大小改为 `batch * C * H * W`，dispatch z维度改为 `batch * channels`
+
+### 📊 影响
+- 修复 batch>1 时 GL 加速链路崩溃问题
+- batch=1 行为不变（默认参数 `batch=1`）
 
 ---
 

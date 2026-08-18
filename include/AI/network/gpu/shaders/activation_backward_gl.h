@@ -68,22 +68,21 @@ void main() {
     float alpha = intBitsToFloat(push_constant_1_2);
     float grad = 0.0;
 
+    // 激活类型编码与 CPU activate_type 枚举一致：
+    // 0=RELU, 1=SIGMOID, 2=TANH, 3=LEAKY_RELU, 4=LINEAR, 5=SWISH(SiLU)
     int act_type = push_constant_1_1;
     if (act_type == 0) {
         grad = relu_grad(x, g);
-    } else if (act_type == 3) {
-        grad = leaky_relu_grad(x, g, alpha);
-    } else if (act_type == 6) {
+    } else if (act_type == 1) {
         grad = sigmoid_grad(x, g);
     } else if (act_type == 2) {
         grad = tanh_grad(x, g);
-    } else if (act_type == 7) {
+    } else if (act_type == 3) {
+        grad = leaky_relu_grad(x, g, alpha);
+    } else if (act_type == 5) {
         grad = silu_grad(x, g);
-    } else if (act_type == 10) {
-        grad = elu_grad(x, g);
-    } else if (act_type == 11) {
-        grad = softplus_grad(x, g);
     } else {
+        // LINEAR(4) 或未知类型：梯度直通
         grad = g;
     }
 
