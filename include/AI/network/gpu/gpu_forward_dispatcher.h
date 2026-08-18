@@ -66,7 +66,23 @@ public:
         int height, int width, int kernel_size, int stride, int padding,
         int out_height, int out_width
     );
-    
+
+    // Conv2d forward 融合版：GEMM + BN + Activation 一体化
+    // 消除 BN/激活的中间数据传输，性能更优
+    result<gpu_tensor> dispatch_conv2d_forward_fused_gpu(
+        const gpu_tensor& input,
+        const gpu_tensor& weight,
+        const gpu_tensor& bias,
+        const gpu_tensor& gamma,
+        const gpu_tensor& beta,
+        const gpu_tensor& running_mean,
+        const gpu_tensor& running_var,
+        int batch, int in_channels, int out_channels,
+        int height, int width, int kernel_size, int stride, int padding,
+        int out_height, int out_width,
+        bool use_bn, int act_type, float epsilon = 1e-5f
+    );
+
     // 激活函数 GPU 常驻版（原地操作）
     result<void> dispatch_activation_gpu(gpu_tensor& tensor, int act_type);
     
@@ -368,6 +384,75 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_gpu(
         return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
     }
     
+    stats_.total_dispatches++;
+    return result<gpu_tensor>::success(std::move(output_buf));
+}
+
+// Conv2d forward 融合版：GEMM + BN + Activation 一体化
+inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_fused_gpu(
+    const gpu_tensor& input,
+    const gpu_tensor& weight,
+    const gpu_tensor& bias,
+    const gpu_tensor& gamma,
+    const gpu_tensor& beta,
+    const gpu_tensor& running_mean,
+    const gpu_tensor& running_var,
+    int batch, int in_channels, int out_channels,
+    int height, int width, int kernel_size, int stride, int padding,
+    int out_height, int out_width,
+    bool use_bn, int act_type, float epsilon) {
+
+    // 分配输出 GPU buffer
+    size_t output_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+    gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
+    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {4, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {5, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {6, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {7, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+
+    gpu_tensor& w_mut = const_cast<gpu_tensor&>(weight);
+    gpu_tensor& b_mut = const_cast<gpu_tensor&>(bias);
+    gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
+    gpu_tensor& g_mut = const_cast<gpu_tensor&>(gamma);
+    gpu_tensor& bt_mut = const_cast<gpu_tensor&>(beta);
+    gpu_tensor& rm_mut = const_cast<gpu_tensor&>(running_mean);
+    gpu_tensor& rv_mut = const_cast<gpu_tensor&>(running_var);
+
+    uint32_t eps_bits;
+    memcpy(&eps_bits, &epsilon, sizeof(float));
+
+    auto ok = execute_shader(shaders::get_conv2d_forward_fused_shader(), "conv2d_forward_fused",
+        {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
+         static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+         static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
+         static_cast<uint32_t>(width), static_cast<uint32_t>(stride),
+         static_cast<uint32_t>(padding), static_cast<uint32_t>(use_bn ? 1 : 0),
+         static_cast<uint32_t>(act_type), eps_bits},
+        bindings,
+        {&w_mut, &in_mut, &b_mut, &output_buf, &g_mut, &bt_mut, &rm_mut, &rv_mut},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>(out_width), 16,
+            static_cast<uint32_t>(out_height), 16,
+            static_cast<uint32_t>(out_channels), 1),
+        16, 16);
+
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_Forward_Dispatcher> conv2d_forward_fused_gpu失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+
     stats_.total_dispatches++;
     return result<gpu_tensor>::success(std::move(output_buf));
 }

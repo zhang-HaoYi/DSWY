@@ -45,6 +45,11 @@ inline std::string get_conv2d_forward_shader() {
     return CONV2D_FORWARD_GL;
 }
 
+// 融合 BN + Activation 的 CONV forward shader
+inline std::string get_conv2d_forward_fused_shader() {
+    return CONV2D_FORWARD_FUSED_GL;
+}
+
 inline std::string get_activation_forward_shader() {
     return ACTIVATION_FORWARD_GL;
 }

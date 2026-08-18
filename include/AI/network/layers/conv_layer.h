@@ -18,9 +18,16 @@
 #include "../gpu/gpu_backend.h"
 #include "norm_layer.h"
 #include "../../../message/print.hpp"
+#include "../../../mylib/result.hpp"
 
 namespace AI {
 namespace network {
+
+// 前向声明
+namespace gpu {
+    class gpu_forward_dispatcher;
+}
+
 namespace layers {
 
 class conv2d_layer {
@@ -74,6 +81,23 @@ public:
     void forward_cpu(const core::aligned_vector<float>& batch_input, int batch_size, int num_threads = 1);
     void forward_blocked(const core::aligned_vector<float>& batch_input, int batch_size);
     void forward_gpu(const core::aligned_vector<float>& batch_input, int batch_size);
+
+    // GPU 常驻前向：输入输出都是 gpu_tensor，结果留在 GPU 上
+    // 用于 C2F/SPPF 等需要连续 GPU 计算的场景，消除中间数据传输
+    // 返回 GPU 上的输出 tensor，调用者负责管理其生命周期
+    mylib::result<gpu::gpu_tensor, network_error> forward_gpu_resident(
+        const gpu::gpu_tensor& input_gpu,
+        int batch_size,
+        gpu::gpu_forward_dispatcher& dispatcher,
+        const gpu::gpu_tensor& weight_gpu,
+        const gpu::gpu_tensor& bias_gpu,
+        bool use_bn = false,
+        const gpu::gpu_tensor& gamma_gpu = {},
+        const gpu::gpu_tensor& beta_gpu = {},
+        const gpu::gpu_tensor& mean_gpu = {},
+        const gpu::gpu_tensor& var_gpu = {},
+        float bn_epsilon = 1e-5f
+    );
 
     /**
      * @deprecated 已废弃 - 线程安全前向接口已改用 DAG 模式

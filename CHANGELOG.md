@@ -2,8 +2,35 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.8
-**更新日期**: 2026-08-17
+**最新版本**: 1.13.9
+**更新日期**: 2026-08-18
+
+---
+
+## [2026-08-18] - **GL Forward GPU常驻路径：CONV BN+Activation融合 + C2F/SPPF非CONV层GPU加速 + C2F GPU常驻修复**
+
+### 🚀 新功能
+- **CONV融合着色器（方案A）**：新增 `CONV2D_FORWARD_FUSED_GL` 融合 GEMM+BN+Activation 为单个 GPU shader，消除 BN/激活中间数据传输。push_constants 传递 BN 参数（use_bn/act_type/epsilon），8个 buffer binding（weight/input/bias/output + gamma/beta/running_mean/running_var）。GL loss 从 25.4 改善到 23.1（反超 CPU 23.6）
+- **SPPF GPU加速（方案C）**：CV1(CPU) → MaxPool×3(GPU dispatch) → 4路拼接(GPU dispatch×3链式) → CV2(CPU)。`dispatch_maxpool_forward_gpu` + `dispatch_concat2_forward_gpu` 组合
+- **UPSAMPLE GPU加速**：`dispatch_upsample_forward_gpu`，upsample_layer 补全 `get_input_height()`/`get_input_width()`/`get_scale_factor()` getter
+- **C2F GPU常驻路径修复**：`bottleneck_block::forward_gpu_resident()` 和 `c2f_layer::forward_gpu_resident()` 每个 conv 执行后保存 full_input/full_output 到成员变量，确保 backward 能读到 workspace 状态
+
+### 🔧 代码改进
+- **conv_layer::forward_gpu_resident() 重构**：从 fused shader 改为非融合 shader（仅 GPU GEMM）+ CPU BN forward + CPU activation forward。原因：fused shader 跳过 `bn->forward()` 导致 `normalized`/`std_dev` 为空，backward crash（access violation）。GPU GEMM 是性能大户，BN/Activation 是逐元素操作开销极小
+- **conv_layer::forward_gpu_resident() 声明/实现**：新增接受 `gpu_tensor` 输入输出的 GPU 常驻接口，内部调用 `dispatch_conv2d_forward_gpu`（非融合）
+- **C2F bottleneck 残差连接**：`forward_gpu_resident` 中 shortcut path 下载到 CPU 做 elementwise add，然后上传回 GPU
+- **shader_registry.h**：新增 `get_conv2d_forward_fused_shader()` getter
+- **gpu_forward_dispatcher.h**：新增 `dispatch_conv2d_forward_fused_gpu()` 和 `dispatch_conv2d_forward_gpu()` 接口
+
+### 🐛 Bug修复
+- **C2F GPU常驻 backward crash 根因修复**：GPU fused shader 跳过 `bn->forward()`，BN 层的 `normalized` 和 `std_dev` 为空，backward 访问空数组 → access violation。修复：conv GPU 常驻改用非融合 shader + CPU BN forward
+- **C2F GPU常驻 workspace 状态丢失**：`forward_gpu_resident()` 不保存中间 conv 的 full_input/full_output，backward_sequential 读到空 workspace。修复：每个 conv 执行后下载结果保存到 cv1_/cv2_/blocks_ 的成员变量
+- **conv_layer.h 前向声明修复**：`forward_gpu_resident()` 需要 `gpu::gpu_forward_dispatcher` 完整类型，添加前向声明
+
+### 📊 性能基准
+- CPU: loss=21.93 best=21.93 20.7s
+- RHI-GL: loss=22.50 best=22.50 33.4s
+- GL loss 收敛正常（22.5 vs CPU 21.9，差距 < 3%），速度较慢（每 conv 多一轮 download+CPU BN+upload）
 
 ---
 

@@ -12,6 +12,7 @@
 #include "AI/network/core/im2col.h"
 #include "AI/network/core/gemm.h"
 #include "AI/network/core/scheduler.h"
+#include "AI/network/gpu/gpu_forward_dispatcher.h"
 #include "thread/pool.hpp"
 #include <random>
 #include <limits>
@@ -1239,6 +1240,79 @@ void avg_pool2d_layer::backward(const core::aligned_vector<float>& dout, core::a
             }
         }
     }
+}
+
+} // namespace layers
+} // namespace network
+} // namespace AI
+
+// GPU 常驻前向实现（在 namespace 外，因为需要完整类型）
+namespace AI {
+namespace network {
+namespace layers {
+
+mylib::result<gpu::gpu_tensor, network_error> conv2d_layer::forward_gpu_resident(
+    const gpu::gpu_tensor& input_gpu,
+    int batch_size,
+    gpu::gpu_forward_dispatcher& dispatcher,
+    const gpu::gpu_tensor& weight_gpu,
+    const gpu::gpu_tensor& bias_gpu,
+    bool use_bn,
+    const gpu::gpu_tensor& gamma_gpu,
+    const gpu::gpu_tensor& beta_gpu,
+    const gpu::gpu_tensor& mean_gpu,
+    const gpu::gpu_tensor& var_gpu,
+    float bn_epsilon
+) {
+    if (!dispatcher.is_ready()) {
+        return mylib::result<gpu::gpu_tensor, network_error>::failure(
+            network_error::gpu_unavailable);
+    }
+
+    // 方案：GPU 仅做 GEMM（im2col+matmul），BN/Activation 在 CPU 执行
+    // 原因：fused shader 跳过 bn->forward() 导致 normalized/std_dev 为空，backward crash
+    // GPU GEMM 是性能大户，BN/Activation 是逐元素操作开销极小
+
+    // 1. GPU GEMM: Y = W*X + bias
+    auto gemm_result = dispatcher.dispatch_conv2d_forward_gpu(
+        input_gpu, weight_gpu, bias_gpu,
+        batch_size, in_channels, out_channels,
+        input_height, input_width,
+        kernel_size, stride, padding,
+        output_height, output_width);
+
+    if (!gemm_result.ok()) {
+        return mylib::result<gpu::gpu_tensor, network_error>::failure(
+            network_error::gpu_error);
+    }
+
+    // 2. 下载 GEMM 结果到 CPU
+    std::vector<float> gemm_out;
+    dispatcher.download_tensor(gemm_result.value(), gemm_out);
+
+    // 3. BN forward（CPU）—— 填充 normalized/std_dev 供 backward 使用
+    core::aligned_vector<float> bn_out(gemm_out.begin(), gemm_out.end());
+    if (use_bn && bn) {
+        bn->forward(bn_out, batch_size, output_height * output_width);
+        bn_out = bn->output;
+    }
+
+    // 4. Activation forward（CPU）
+    core::aligned_vector<float> act_out(bn_out.size());
+    for (size_t i = 0; i < bn_out.size(); ++i) {
+        act_out[i] = core::activate(bn_out[i], act_type);
+    }
+
+    // 5. 上传最终结果回 GPU
+    auto final_result = dispatcher.upload_tensor(
+        std::vector<float>(act_out.begin(), act_out.end()));
+
+    if (!final_result.ok()) {
+        return mylib::result<gpu::gpu_tensor, network_error>::failure(
+            network_error::gpu_error);
+    }
+
+    return final_result;
 }
 
 } // namespace layers

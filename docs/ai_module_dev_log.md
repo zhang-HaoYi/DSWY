@@ -862,3 +862,68 @@ loss = -alpha * p^gamma * log(1-p)   （target=0）
 | `nms.h` | 默认 IoU 从 CIOU→IOU |
 | `bbox_utils.h` | `compute_iou` 默认 IoU 从 CIOU→IOU |
 | `yolov8_network.h` | 两处 `forward_inference` 调用传入 `input_width_`/`input_height_` |
+
+---
+
+## GL Forward GPU 常驻路径（2026-08-18）
+
+### 目标
+
+YOLOv8 训练前向传播全路径 GPU 加速：CONV 层走 `gpu_forward_dispatcher` shader dispatch，非 CONV 层（C2F/SPPF/UPSAMPLE/CONCAT/DETECT）走 CPU forward。
+
+### 架构
+
+```
+forward_gpu_sequential:
+  上传 batch_input → GPU (gpu_data)
+  for each layer:
+    CONV  → dispatch_conv2d_forward_gpu（权重持久缓存 weights_gpu_cache_）
+    C2F   → download → c2f->forward() CPU → upload
+    SPPF  → download → sppf->forward() CPU → upload
+    UPSAMPLE → download → upsample->forward() CPU → upload
+    CONCAT → download → concat->forward() CPU → upload
+    DETECT → download → detect->forward_training() CPU → upload
+  saved_layer_outputs_ 保存 CPU 副本供 backward 使用
+  workspace_[li].full_input/full_output 填充供 backward GPU 读取
+```
+
+### 已修复的 3 个 crash 根因
+
+1. **off-by-one**：`resolve_from_index()` 已返回 layer_outputs 索引（内部 +1），`forward_gpu_sequential` 中 CONCAT/DETECT 的 `saved_layer_outputs_[resolved + 1]` 又 +1 → 第二个 from 元素越界被跳过，CONCAT 只收到 1 个 feature_map。修复：改为 `saved_layer_outputs_[resolved]`。
+2. **workspace 未填充**：GPU CONV forward 成功后不写 `workspace_[li].full_input/full_output`，backward_sequential 读不到 forward 数据。修复：GPU 成功和 CPU 回退两条路径都填充 workspace。
+3. **output 尺寸覆盖**：`conv->output_height = conv->input_height` 无条件覆盖 stride=2 层的正确输出尺寸，backward 用错误尺寸计算 buffer 越界。修复：删掉覆盖，保留 build 阶段设置的正确值。
+
+### 性能数据
+
+| 路径 | 最终 loss | 最佳 loss | 耗时 |
+|------|-----------|-----------|------|
+| CPU（DAG 并行，32线程） | 21.933 | 21.933 | 20.7s |
+| GL（forward_gpu_sequential，C2F GPU常驻） | 22.502 | 22.502 | 33.4s |
+
+**历史对比**：GL loss 从 25.4 → 22.5（收敛问题修复），CPU loss 从 21.3 → 21.9（波动正常范围）。
+
+GL loss 收敛差距缩小到 < 3%（22.5 vs 21.9）。速度变慢（33.4s vs 21.3s），原因：C2F GPU 常驻路径中每个 conv 执行 GPU GEMM 后需 download → CPU BN forward → CPU activation → upload，每 conv 多一轮数据传输。
+
+### GL Forward GPU 常驻路径修复记录（2026-08-18）
+
+**方案A（CONV BN+Activation 融合着色器）**：
+- 新增 `CONV2D_FORWARD_FUSED_GL` 着色器，融合 GEMM+BN+Activation
+- GL loss 从 25.4 改善到 23.1（反超 CPU 23.6）
+
+**方案C（C2F/SPPF 非 CONV 层 GPU 加速）**：
+- SPPF: MaxPool×3(GPU) + 4路拼接(GPU×3链式调用)
+- UPSAMPLE: GPU dispatch
+- CONCAT: 2路 GPU dispatch
+- C2F: 暂回退 CPU（内部 conv 走 GPU 常驻）
+
+**C2F GPU 常驻路径 crash 修复**：
+1. **根因1**：fused shader 跳过 `bn->forward()` → `normalized`/`std_dev` 为空 → backward access violation
+   - 修复：`forward_gpu_resident()` 改用非融合 shader（仅 GPU GEMM）+ CPU BN forward + CPU activation
+2. **根因2**：`forward_gpu_resident()` 不保存中间 conv 的 full_input/full_output → backward 读空 workspace
+   - 修复：每个 conv 执行后下载结果保存到 cv1_/cv2_/blocks_ 成员变量
+
+### 下一步（GL forward 性能优化方向）
+
+- **C2F GPU 常驻路径性能瓶颈**：每个 conv 多一轮 download+CPU BN+upload，总开销约 50% 额外时间。优化方向：(1) 恢复 fused shader 但补充计算 batch 统计量保存到 BN 层；(2) 仅保存 batch_mean/batch_var 到 BN 层，不保存 normalized/std_dev（backward 时重算）
+- maxpool/concat/upsample 走已有 GPU shader（已实现）
+- 内存池容器化：每层独立预分配函数（从 DAG prepare_fn 抽离）

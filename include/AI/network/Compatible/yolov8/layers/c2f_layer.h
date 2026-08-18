@@ -164,6 +164,101 @@ public:
         }
     }
 
+    // GPU 常驻前向：数据始终在 GPU 上，消除中间 CPU↔GPU 传输
+    // 关键：必须保存每个 conv 的 forward 状态供 backward 使用
+    // input_gpu: GPU 上的输入
+    // 返回: GPU 上的输出（调用者管理生命周期）
+    mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>
+    forward_gpu_resident(
+        const AI::network::gpu::gpu_tensor& input_gpu,
+        int batch_size,
+        AI::network::gpu::gpu_forward_dispatcher& dispatcher,
+        // CV1 权重
+        const AI::network::gpu::gpu_tensor& cv1_weight,
+        const AI::network::gpu::gpu_tensor& cv1_bias,
+        const AI::network::gpu::gpu_tensor& cv1_gamma,
+        const AI::network::gpu::gpu_tensor& cv1_beta,
+        const AI::network::gpu::gpu_tensor& cv1_mean,
+        const AI::network::gpu::gpu_tensor& cv1_var,
+        // CV2 权重
+        const AI::network::gpu::gpu_tensor& cv2_weight,
+        const AI::network::gpu::gpu_tensor& cv2_bias,
+        const AI::network::gpu::gpu_tensor& cv2_gamma,
+        const AI::network::gpu::gpu_tensor& cv2_beta,
+        const AI::network::gpu::gpu_tensor& cv2_mean,
+        const AI::network::gpu::gpu_tensor& cv2_var,
+        float bn_epsilon = 1e-5f
+    ) {
+        using namespace AI::network;
+        
+        // 保存 block 输入供 backward 使用
+        std::vector<float> input_cpu;
+        dispatcher.download_tensor(input_gpu, input_cpu);
+        input_ = aligned_vector<float>(input_cpu.begin(), input_cpu.end());
+        
+        // CV1: 1x1 conv + BN + Activation
+        // 保存 CV1 输入
+        cv1_->full_input = input_;
+        
+        auto cv1_out = cv1_->forward_gpu_resident(
+            input_gpu, batch_size, dispatcher,
+            cv1_weight, cv1_bias,
+            true, cv1_gamma, cv1_beta, cv1_mean, cv1_var, bn_epsilon);
+        
+        if (!cv1_out.ok()) {
+            return cv1_out;
+        }
+        
+        // 保存 CV1 输出
+        std::vector<float> cv1_cpu;
+        dispatcher.download_tensor(cv1_out.value(), cv1_cpu);
+        cv1_->full_output = aligned_vector<float>(cv1_cpu.begin(), cv1_cpu.end());
+        cv1_->output = cv1_->full_output;
+        
+        // CV2: 3x3 conv + BN + Activation
+        // 保存 CV2 输入（CV1 输出）
+        cv2_->full_input = cv1_->full_output;
+        
+        auto cv2_out = cv2_->forward_gpu_resident(
+            cv1_out.value(), batch_size, dispatcher,
+            cv2_weight, cv2_bias,
+            true, cv2_gamma, cv2_beta, cv2_mean, cv2_var, bn_epsilon);
+        
+        if (!cv2_out.ok()) {
+            return cv2_out;
+        }
+        
+        // 保存 CV2 输出
+        std::vector<float> cv2_cpu;
+        dispatcher.download_tensor(cv2_out.value(), cv2_cpu);
+        cv2_->full_output = aligned_vector<float>(cv2_cpu.begin(), cv2_cpu.end());
+        cv2_->output = cv2_->full_output;
+        
+        // Residual connection（如果 shortcut 启用）
+        if (shortcut_ && in_channels_ == out_channels_) {
+            // 需要 elementwise add: output = cv2_out + input
+            std::vector<float> result_cpu(cv2_cpu.size());
+            for (size_t i = 0; i < cv2_cpu.size(); ++i) {
+                result_cpu[i] = cv2_cpu[i] + residual_alpha_ * input_cpu[i];
+            }
+            
+            // 保存最终输出
+            full_output_ = aligned_vector<float>(result_cpu.begin(), result_cpu.end());
+            
+            auto result_gpu = dispatcher.upload_tensor(result_cpu);
+            if (!result_gpu.ok()) {
+                return mylib::result<::AI::network::gpu::gpu_tensor, ::AI::network::network_error>::failure(
+                    ::AI::network::network_error::gpu_error);
+            }
+            return result_gpu;
+        }
+        
+        // 保存最终输出（无 residual）
+        full_output_ = cv2_->full_output;
+        
+        return cv2_out;
+    }
+
     void backward(const aligned_vector<float>& grad_output,
                   aligned_vector<float>& grad_input, int batch_size) {
         assert(static_cast<int>(grad_output.size()) == batch_size * out_channels_ * input_height_ * input_width_ &&
@@ -497,6 +592,145 @@ public:
         // move concat 数据到 cv2_->full_input 供 backward 使用，释放 concat_out_saved_ 内存
         cv2_->full_input = std::move(concat_out_saved_);
         batch_output = cv2_->output;
+    }
+
+    // GPU 常驻前向：整个 C2F 前向在 GPU 上执行，中间数据留在 GPU
+    // 用于消除 C2F 内部多层 conv 的 CPU↔GPU 数据传输
+    // 关键：必须保存每个 conv 的 forward 状态供 backward 使用
+    mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>
+    forward_gpu_resident(
+        const AI::network::gpu::gpu_tensor& input_gpu,
+        int batch_size,
+        AI::network::gpu::gpu_forward_dispatcher& dispatcher,
+        // 所有 conv 的 GPU 权重（按顺序：cv1, blocks[0].cv1, blocks[0].cv2, ..., cv2）
+        const std::vector<AI::network::gpu::gpu_tensor>& all_weights,
+        const std::vector<AI::network::gpu::gpu_tensor>& all_biases,
+        const std::vector<AI::network::gpu::gpu_tensor>& all_gammas,
+        const std::vector<AI::network::gpu::gpu_tensor>& all_betas,
+        const std::vector<AI::network::gpu::gpu_tensor>& all_means,
+        const std::vector<AI::network::gpu::gpu_tensor>& all_vars,
+        float bn_epsilon = 1e-5f
+    ) {
+        using namespace AI::network;
+        
+        int hidden_channels = static_cast<int>(out_channels_ * expansion_);
+        int spatial_size = input_height_ * input_width_;
+        
+        // 索引：cv1=0, blocks[0].cv1=1, blocks[0].cv2=2, ..., cv2=1+2*n_blocks_
+        int idx = 0;
+        
+        // 保存 C2F 输入供 backward 使用
+        std::vector<float> input_cpu;
+        dispatcher.download_tensor(input_gpu, input_cpu);
+        input_ = aligned_vector<float>(input_cpu.begin(), input_cpu.end());
+        
+        // CV1: 1x1 conv + BN + Activation
+        // 保存输入供 backward
+        cv1_->full_input = input_;
+        
+        auto cv1_out = cv1_->forward_gpu_resident(
+            input_gpu, batch_size, dispatcher,
+            all_weights[idx], all_biases[idx],
+            true, all_gammas[idx], all_betas[idx], all_means[idx], all_vars[idx], bn_epsilon);
+        if (!cv1_out.ok()) return cv1_out;
+        idx++;
+        
+        // 保存 CV1 输出供 backward
+        std::vector<float> cv1_cpu;
+        dispatcher.download_tensor(cv1_out.value(), cv1_cpu);
+        cv1_->full_output = aligned_vector<float>(cv1_cpu.begin(), cv1_cpu.end());
+        cv1_->output = cv1_->full_output;
+        
+        // Split: cv1_out → split_a + split_b
+        size_t block_bytes = static_cast<size_t>(hidden_channels) * spatial_size;
+        std::vector<float> split_a(batch_size * block_bytes);
+        std::vector<float> split_b(batch_size * block_bytes);
+        for (int b = 0; b < batch_size; ++b) {
+            const float* src = cv1_cpu.data() + b * 2 * block_bytes;
+            std::copy(src, src + block_bytes, split_a.data() + b * block_bytes);
+            std::copy(src + block_bytes, src + 2 * block_bytes, split_b.data() + b * block_bytes);
+        }
+        
+        // Bottleneck blocks
+        std::vector<std::vector<float>> block_outputs;
+        block_outputs.push_back(split_a);
+        block_outputs.push_back(split_b);
+        
+        std::vector<float> current = split_b;
+        for (int bi = 0; bi < n_blocks_; ++bi) {
+            // 保存 block 输入供 backward
+            blocks_[bi].set_full_input(aligned_vector<float>(current.begin(), current.end()));
+            
+            // 上传 current 到 GPU
+            auto current_gpu = dispatcher.upload_tensor(current);
+            if (!current_gpu.ok()) {
+                return mylib::result<::AI::network::gpu::gpu_tensor, ::AI::network::network_error>::failure(
+                    ::AI::network::network_error::gpu_error);
+            }
+            
+            // Bottleneck forward (GPU)
+            auto block_result = blocks_[bi].forward_gpu_resident(
+                current_gpu.value(), batch_size, dispatcher,
+                all_weights[idx], all_biases[idx],      // block.cv1
+                all_gammas[idx], all_betas[idx], all_means[idx], all_vars[idx],
+                all_weights[idx + 1], all_biases[idx + 1],  // block.cv2
+                all_gammas[idx + 1], all_betas[idx + 1], all_means[idx + 1], all_vars[idx + 1],
+                bn_epsilon);
+            if (!block_result.ok()) return block_result;
+            idx += 2;
+            
+            // 下载 block output 并保存状态
+            std::vector<float> block_cpu;
+            dispatcher.download_tensor(block_result.value(), block_cpu);
+            
+            // 保存 block 输出
+            blocks_[bi].set_full_output(aligned_vector<float>(block_cpu.begin(), block_cpu.end()));
+            block_outputs.push_back(block_cpu);
+            current = block_cpu;
+        }
+        
+        // Concat: [split_a, split_b, block0_out, block1_out, ...]
+        int concat_channels = (n_blocks_ + 2) * hidden_channels;
+        concat_out_saved_.resize(batch_size * concat_channels * spatial_size);
+        for (int b = 0; b < batch_size; ++b) {
+            float* dst_base = concat_out_saved_.data() + b * concat_channels * spatial_size;
+            for (size_t i = 0; i < block_outputs.size(); ++i) {
+                const float* src = block_outputs[i].data() + b * block_bytes;
+                std::copy(src, src + block_bytes, dst_base + i * block_bytes);
+            }
+        }
+        
+        // 保存 concat 输出供 cv2 backward 使用
+        cv2_->full_input = concat_out_saved_;
+        
+        // 上传 concat 到 GPU
+        auto concat_gpu = dispatcher.upload_tensor(
+            std::vector<float>(concat_out_saved_.begin(), concat_out_saved_.end()));
+        if (!concat_gpu.ok()) {
+            return mylib::result<::AI::network::gpu::gpu_tensor, ::AI::network::network_error>::failure(
+                ::AI::network::network_error::gpu_error);
+        }
+        
+        // CV2: 1x1 conv + BN + Activation
+        auto cv2_out = cv2_->forward_gpu_resident(
+            concat_gpu.value(), batch_size, dispatcher,
+            all_weights[idx], all_biases[idx],
+            true, all_gammas[idx], all_betas[idx], all_means[idx], all_vars[idx], bn_epsilon);
+        
+        if (!cv2_out.ok()) {
+            return cv2_out;
+        }
+        
+        // 保存 CV2 输出供 backward 使用
+        std::vector<float> cv2_cpu;
+        dispatcher.download_tensor(cv2_out.value(), cv2_cpu);
+        cv2_->full_output = aligned_vector<float>(cv2_cpu.begin(), cv2_cpu.end());
+        cv2_->output = cv2_->full_output;
+        
+        // 保存 C2F 最终输出到成员变量供 backward 使用
+        c2f_output_ = cv2_->output;
+        
+        return cv2_out;
     }
 
     /**
