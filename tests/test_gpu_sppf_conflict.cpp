@@ -120,8 +120,8 @@ DEBUG_TEST(gpu_sppf_conflict, conv_forward_then_sppf) {
     aligned_vector<float> sppf_input(downloaded.begin(), downloaded.end());
     aligned_vector<float> sppf_output;
 
-    print(MES::_inf, "<SPPF_CONFLICT> 调用 forward_batch_slice...");
-    sppf->forward_batch_slice(sppf_input, sppf_output, 1, 0, 1);
+    print(MES::_inf, "<SPPF_CONFLICT> 调用 forward...");
+    sppf->forward(sppf_input, sppf_output, 1);
 
     print(MES::_inf, "<SPPF_CONFLICT> SPPF forward 完成! output.size()={}", sppf_output.size());
     DEBUG_EXPECT_GT(sppf_output.size(), 0u);

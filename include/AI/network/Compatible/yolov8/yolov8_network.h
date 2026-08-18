@@ -2173,10 +2173,14 @@ yolov8_network::forward_gpu_sequential(
     // 逐层前向
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
         auto& layer = layers_[static_cast<size_t>(li)];
-        
+        print(MES::_log, "[DIAG-fwd] === layer {}/{} type={} ===", li, layers_.size(), static_cast<int>(layer.type));
+
         switch (layer.type) {
             case layer_type::CONV: {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(layer.layer_ptr);
+                print(MES::_log, "[DIAG-fwd] CONV[{}] in={}x{}x{}x{} out={}x{}x{}x{}",
+                      li, batch_size, conv->in_channels, conv->input_height, conv->input_width,
+                      batch_size, conv->out_channels, conv->output_height, conv->output_width);
                 
                 // 检查/创建 weights GPU 缓存
                 auto w_it = weights_gpu_cache_.find(li);
@@ -2203,12 +2207,14 @@ yolov8_network::forward_gpu_sequential(
                         // 保存 GPU 结果的 CPU 副本到 saved_layer_outputs_（backward 需要）
                         std::vector<float> cpu_out;
                         fwd_disp.download_tensor(r.value(), cpu_out);
+                        print(MES::_log, "[DIAG-fwd] CONV[{}] GPU成功, cpu_out.size()={}", li, cpu_out.size());
                         saved_layer_outputs_.emplace_back(cpu_out.begin(), cpu_out.end());
+                        // 填充 workspace 供 backward 使用
+                        auto& ws = workspace_[li];
+                        ws.full_input = saved_layer_outputs_[li];
+                        ws.full_output = saved_layer_outputs_.back();
                         // 更新 gpu_data
                         gpu_data = std::move(r);
-                        // 更新层 shape 信息
-                        conv->output_height = conv->input_height; // stride=1 时
-                        conv->output_width = conv->input_width;
                         break;
                     }
                 }
@@ -2219,8 +2225,10 @@ yolov8_network::forward_gpu_sequential(
                     auto& ws = workspace_[li];
                     // 从 saved_layer_outputs_ 取 CPU 输入
                     din = saved_layer_outputs_[li];
+                    ws.full_input = din;
                     conv->forward(din, batch_size, 1);
                     saved_layer_outputs_.emplace_back(conv->output.begin(), conv->output.end());
+                    ws.full_output = saved_layer_outputs_.back();
                     // 重新上传结果到 GPU 继续后续层
                     gpu_data = fwd_disp.upload_tensor(
                         std::vector<float>(conv->output.begin(), conv->output.end()));
@@ -2228,48 +2236,54 @@ yolov8_network::forward_gpu_sequential(
                 break;
             }
             default: {
-                // 非 CONV 层（C2F/SPPF/UPSAMPLE/CONCAT/DETECT）：CPU forward
+                // 非 CONV 层：GL 单线程直接调 forward()（内部自动管理 output buffer）
+                print(MES::_log, "[DIAG-fwd] 非CONV层[{}] type={} 开始download", li, static_cast<int>(layer.type));
                 aligned_vector<float> cpu_input;
                 if (gpu_data.ok()) {
                     std::vector<float> tmp;
                     fwd_disp.download_tensor(gpu_data.value(), tmp);
                     cpu_input.assign(tmp.begin(), tmp.end());
+                    print(MES::_log, "[DIAG-fwd] download完成 cpu_input.size()={}", cpu_input.size());
                 } else {
                     cpu_input = saved_layer_outputs_[li];
+                    print(MES::_log, "[DIAG-fwd] 从saved取 cpu_input.size()={}", cpu_input.size());
                 }
                 
+                aligned_vector<float> layer_output;
                 switch (layer.type) {
                     case layer_type::C2F: {
                         auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
-                        saved_layer_outputs_.emplace_back();
-                        c2f->forward_batch_slice(cpu_input, saved_layer_outputs_.back(), batch_size, 0, batch_size);
+                        c2f->forward(cpu_input, layer_output, batch_size);
                         break;
                     }
                     case layer_type::SPPF: {
                         auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
-                        saved_layer_outputs_.emplace_back();
-                        sppf->forward_batch_slice(cpu_input, saved_layer_outputs_.back(), batch_size, 0, batch_size);
+                        sppf->forward(cpu_input, layer_output, batch_size);
                         break;
                     }
                     case layer_type::UPSAMPLE: {
                         auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
-                        saved_layer_outputs_.emplace_back();
-                        upsample->forward_batch_slice(cpu_input, saved_layer_outputs_.back(), batch_size, 0, batch_size);
+                        upsample->forward(cpu_input, layer_output, batch_size);
                         break;
                     }
                     case layer_type::CONCAT: {
                         auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
-                        // 需要收集 from 指向的 feature maps
                         std::vector<aligned_vector<float>> feature_maps;
                         for (int from_idx : layer.from) {
                             int resolved = resolve_from_index(from_idx, li);
-                            if (resolved >= 0 && static_cast<size_t>(resolved + 1) < saved_layer_outputs_.size()) {
-                                feature_maps.push_back(saved_layer_outputs_[static_cast<size_t>(resolved + 1)]);
+                            if (resolved >= 0 && static_cast<size_t>(resolved) < saved_layer_outputs_.size()) {
+                                feature_maps.push_back(saved_layer_outputs_[static_cast<size_t>(resolved)]);
+                                print(MES::_log, "[DIAG-fwd] CONCAT[{}] from={} resolved={} size={}", li, from_idx, resolved, saved_layer_outputs_[static_cast<size_t>(resolved)].size());
+                            } else {
+                                print(MES::_war, "[DIAG-fwd] CONCAT[{}] from={} resolved={} 越界或无效", li, from_idx, resolved);
                             }
                         }
-                        saved_layer_outputs_.emplace_back();
+                        print(MES::_log, "[DIAG-fwd] CONCAT[{}] feature_maps.size()={}", li, feature_maps.size());
                         if (!feature_maps.empty()) {
-                            concat->forward_batch_slice(feature_maps, saved_layer_outputs_.back(), batch_size, 0, batch_size);
+                            concat->forward(feature_maps, layer_output, batch_size);
+                            print(MES::_log, "[DIAG-fwd] CONCAT[{}] forward完成 layer_output.size()={}", li, layer_output.size());
+                        } else {
+                            print(MES::_war, "[DIAG-fwd] CONCAT[{}] 无有效feature_maps!", li);
                         }
                         break;
                     }
@@ -2278,19 +2292,19 @@ yolov8_network::forward_gpu_sequential(
                         std::vector<aligned_vector<float>> feature_maps;
                         for (int from_idx : layer.from) {
                             int resolved = resolve_from_index(from_idx, li);
-                            if (resolved >= 0 && static_cast<size_t>(resolved + 1) < saved_layer_outputs_.size()) {
-                                feature_maps.push_back(saved_layer_outputs_[static_cast<size_t>(resolved + 1)]);
+                            if (resolved >= 0 && static_cast<size_t>(resolved) < saved_layer_outputs_.size()) {
+                                feature_maps.push_back(saved_layer_outputs_[static_cast<size_t>(resolved)]);
                             }
                         }
                         detect->save_feature_maps(feature_maps);
-                        saved_layer_outputs_.emplace_back();
-                        detect->forward_batch_slice(feature_maps, saved_layer_outputs_.back(), batch_size, 0, batch_size);
+                        detect->forward_training(feature_maps, layer_output, batch_size);
                         break;
                     }
                     default:
-                        saved_layer_outputs_.emplace_back();
+                        layer_output.resize(static_cast<size_t>(batch_size) * layer.channels * layer.height * layer.width, 0.0f);
                         break;
                 }
+                saved_layer_outputs_.push_back(std::move(layer_output));
                 // 重新上传到 GPU
                 auto& new_out = saved_layer_outputs_.back();
                 gpu_data = fwd_disp.upload_tensor(
