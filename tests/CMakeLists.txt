@@ -239,6 +239,24 @@ target_compile_options(test_gpu_backward_tiling PRIVATE $<$<CXX_COMPILER_ID:MSVC
 target_compile_definitions(test_gpu_backward_tiling PRIVATE USE_GLFW)
 add_test(NAME test_gpu_backward_tiling COMMAND test_gpu_backward_tiling)
 
+# Bias shader 隔离测试
+mylib_add_executable(
+    NAME test_bias_shader
+    SOURCES test_bias_shader.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug
+)
+target_link_libraries(test_bias_shader PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_bias_shader PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_bias_shader PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_bias_shader PRIVATE USE_GLFW)
+add_test(NAME test_bias_shader COMMAND test_bias_shader)
+
 # 逐个着色器RHI管线验证测试
 mylib_add_executable(
     NAME test_shader_individual

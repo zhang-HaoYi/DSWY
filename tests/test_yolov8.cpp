@@ -32,11 +32,11 @@
 #include <iomanip>
 
 // 默认配置
-//static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
-static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
+static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
+//static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
 //static const std::string DEFAULT_NDJSON = "E:\\下载\\puss-anime.ndjson";
 static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
-static const int DEFAULT_EPOCHS = 100;
+static const int DEFAULT_EPOCHS = 10;
 static const int DEFAULT_BATCH_SIZE = 4;
 
 // ── 测试夹具：YOLOv8 训练配置 ──
@@ -188,8 +188,8 @@ DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
     std::vector<result_summary> results;
     //std::vector<std::string> devices = {"cpu", "rhi-dx12", "rhi-gl"};
     //std::vector<std::string> devices = {"cpu"};
-    std::vector<std::string> devices = {"rhi-gl"};
-    //std::vector<std::string> devices = {"cpu", "rhi-gl"};
+    //std::vector<std::string> devices = {"rhi-gl"};
+    std::vector<std::string> devices = {"cpu", "rhi-gl"};
 
 
     for (const auto& device : devices) {
@@ -207,11 +207,12 @@ DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
     }
 
     // 输出对比表格
-    print(MES::_inf, "\n================================================");
-    print(MES::_inf, "  训练结果对比");
-    print(MES::_inf, "================================================");
+    print(MES::_inf, "\n====================================================================");
+    print(MES::_inf, " {}维度-{}轮训练结果对比",DEFAULT_BATCH_SIZE,DEFAULT_EPOCHS);
+    print(MES::_inf, "====================================================================");
     print(MES::_inf, "  设备        最终损失    最佳损失  最佳轮    耗时(s)  状态");
     print(MES::_inf, "  ------------------------------------------------------------");
+    
     for (const auto& r : results) {
         std::string line = "  " + r.device;
         while (line.size() < 16) line += " ";
@@ -226,7 +227,8 @@ DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
         line += r.success ? "成功" : "失败";
         print(MES::_inf, line);
     }
-    print(MES::_inf, "================================================");
+    
+    print(MES::_inf, "====================================================================");
 
     // 验证至少 CPU 后端应该成功
     DEBUG_EXPECT_TRUE(results[0].success);

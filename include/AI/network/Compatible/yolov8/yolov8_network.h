@@ -2856,6 +2856,41 @@ conv_cpu_fallback:
                 auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
                 aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
+
+                // 尝试 GPU backward
+                auto c2f_wit = c2f_gpu_weights_.find(li);
+                if (c2f_wit != c2f_gpu_weights_.end() && use_gpu_backward()) {
+                    auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+                    auto& ws = c2f_wit->second;
+
+                    // Upload grad_output 到 GPU
+                    auto grad_gpu = bwd_disp.upload_tensor(
+                        std::vector<float>(dout.begin(), dout.end()));
+                    if (grad_gpu.ok()) {
+                        auto gpu_result = c2f->backward_gpu(
+                            grad_gpu.value(), bwd_disp,
+                            ws.weights, ws.gammas, ws.means, ws.vars,
+                            batch_size);
+                        if (gpu_result.ok()) {
+                            // Download grad_input 到 CPU
+                            std::vector<float> grad_input_cpu;
+                            bwd_disp.download_tensor(gpu_result.value().grad_input, grad_input_cpu);
+                            aligned_vector<float> grad_input(grad_input_cpu.begin(), grad_input_cpu.end());
+                            clip_gradient_inplace(grad_input);
+
+                            // 累加权重梯度到 C2F 内部各 conv 层
+                            c2f->apply_gpu_weight_grads(gpu_result.value().conv_grads);
+
+                            route_gradient_to_prereqs(li, batch_size, grad_input);
+                            print(MES::_log, "[backward_seq] C2F[{}] GPU backward 成功", li);
+                            break;
+                        }
+                        print(MES::_war, "[backward_seq] C2F[{}] GPU backward 失败: {}, 回退CPU", li,
+                              gpu_result.error() == AI::network::network_error::gpu_error ? "gpu_error" : "unknown");
+                    }
+                }
+
+                // CPU 回退
                 aligned_vector<float> grad_input;
                 c2f->backward(dout, grad_input, batch_size);
                 clip_gradient_inplace(grad_input);

@@ -141,7 +141,17 @@ namespace opengl {
         }
 
         void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) override {
+            // DEBUG: dispatch 前检查 GL 状态
+            GLenum err = glGetError();
+            if (err != GL_NO_ERROR) {
+                print(MES::_war, "<GL_CmdBuf> dispatch前 GL error: 0x{:04X}", err);
+            }
+            print(MES::_log, "<GL_CmdBuf> glDispatchCompute({},{},{})", group_count_x, group_count_y, group_count_z);
             glDispatchCompute(group_count_x, group_count_y, group_count_z);
+            err = glGetError();
+            if (err != GL_NO_ERROR) {
+                print(MES::_err, "<GL_CmdBuf> dispatch后 GL error: 0x{:04X}", err);
+            }
         }
 
         void copy_buffer(const buffer& src, const buffer& dst, size_t size) override {

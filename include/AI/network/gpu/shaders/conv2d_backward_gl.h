@@ -211,33 +211,38 @@ layout(std430, binding = 1) buffer GradBias { float db[]; };
 uniform int push_constant_1_0;  // OC
 uniform int push_constant_1_1;  // OH
 uniform int push_constant_1_2;  // OW
-uniform int push_constant_1_3;  // batch * OH * OW (总元素数 per channel)
+uniform int push_constant_1_3;  // batch * OH * OW
 
-shared float sm[256];
+shared float partial[256];
 
 void main() {
-    int oc = int(gl_WorkGroupID.x);
-    int tid = int(gl_LocalInvocationID.x);
-    int OC = push_constant_1_0;
-    int total_per_ch = push_constant_1_3;  // = batch * OH * OW
+    uint oc = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint OC = uint(push_constant_1_0);
+    uint total = uint(push_constant_1_3);
 
     if (oc >= OC) return;
 
-    // G 布局: [batch*OH*OW, OC]（batch和空间维融合）
-    // db[oc] = Σ_{all_positions} G[pos * OC + oc]
-    float local_sum = 0.0;
-    for (int i = tid; i < total_per_ch; i += 256) {
-        local_sum += G[i * OC + oc];
+    float sum = 0.0;
+    for (uint i = tid; i < total; i += 256u) {
+        sum += G[i * OC + oc];
     }
-    sm[tid] = local_sum;
+
+    partial[tid] = sum;
     barrier();
 
-    for (int s = 128; s >= 1; s >>= 1) {
-        if (tid < s) sm[tid] += sm[tid + s];
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            float a = partial[tid];
+            float b = partial[tid + s];
+            partial[tid] = a + b;
+        }
         barrier();
     }
 
-    if (tid == 0) db[oc] = sm[0];
+    if (tid == 0u) {
+        db[oc] = partial[0];
+    }
 }
 )";
 

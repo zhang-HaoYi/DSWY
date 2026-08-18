@@ -86,13 +86,19 @@ namespace opengl {
                 switch (data.type) {
                     case descriptor_type::uniform_buffer:
                         if (data.buffer) {
+                            print(MES::_log, "<GL_DescSet> bind UBO binding={} gl_handle={}", binding, data.buffer->get_gl_buffer());
                             glBindBufferBase(GL_UNIFORM_BUFFER, binding, data.buffer->get_gl_buffer());
+                        } else {
+                            print(MES::_war, "<GL_DescSet> bind UBO binding={} buffer=NULL!", binding);
                         }
                         break;
                         
                     case descriptor_type::storage_buffer:
                         if (data.buffer) {
+                            print(MES::_log, "<GL_DescSet> bind SSBO binding={} gl_handle={}", binding, data.buffer->get_gl_buffer());
                             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, data.buffer->get_gl_buffer());
+                        } else {
+                            print(MES::_war, "<GL_DescSet> bind SSBO binding={} buffer=NULL!", binding);
                         }
                         break;
                         

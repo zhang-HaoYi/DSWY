@@ -327,8 +327,14 @@ namespace rhi {
 
             // 诊断：检查 push constants 数量与根签名声明是否一致
             if (!push_constant_data_.empty()) {
+                std::string pc_vals;
+                for (size_t i = 0; i < push_constant_data_.size(); ++i) {
+                    if (i > 0) pc_vals += ",";
+                    pc_vals += std::to_string(push_constant_data_[i]);
+                }
                 print(MES::_log, "<ComputeDispatcher> [" + shader_config_.name +
                       "] 推常量数=" + std::to_string(push_constant_data_.size()) +
+                      " 值=[" + pc_vals + "]" +
                       " 本地组=(" + std::to_string(shader_config_.local_size_x) + "," +
                       std::to_string(shader_config_.local_size_y) + "," +
                       std::to_string(shader_config_.local_size_z) + ")" +
