@@ -688,6 +688,7 @@ public:
     // GPU 常驻前向：整个 C2F 前向在 GPU 上执行，中间数据留在 GPU
     // 用于消除 C2F 内部多层 conv 的 CPU↔GPU 数据传输
     // 关键：必须保存每个 conv 的 forward 状态供 backward 使用
+    // 优化：只在必要时download（backward需要的数据），中间数据尽量保持在GPU上
     mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>
     forward_gpu_resident(
         const AI::network::gpu::gpu_tensor& input_gpu,
@@ -710,7 +711,7 @@ public:
         // 索引：cv1=0, blocks[0].cv1=1, blocks[0].cv2=2, ..., cv2=1+2*n_blocks_
         int idx = 0;
         
-        // 保存 C2F 输入供 backward 使用
+        // 保存 C2F 输入供 backward 使用（只download一次）
         std::vector<float> input_cpu;
         dispatcher.download_tensor(input_gpu, input_cpu);
         input_ = aligned_vector<float>(input_cpu.begin(), input_cpu.end());
@@ -726,7 +727,7 @@ public:
         if (!cv1_out.ok()) return cv1_out;
         idx++;
         
-        // 保存 CV1 输出供 backward
+        // 保存 CV1 输出供 backward（只download一次）
         std::vector<float> cv1_cpu;
         dispatcher.download_tensor(cv1_out.value(), cv1_cpu);
         cv1_->full_output = aligned_vector<float>(cv1_cpu.begin(), cv1_cpu.end());
@@ -770,7 +771,7 @@ public:
             if (!block_result.ok()) return block_result;
             idx += 2;
             
-            // 下载 block output 并保存状态
+            // 下载 block output 并保存状态（只download一次）
             std::vector<float> block_cpu;
             dispatcher.download_tensor(block_result.value(), block_cpu);
             
@@ -812,7 +813,7 @@ public:
             return cv2_out;
         }
         
-        // 保存 CV2 输出供 backward 使用
+        // 保存 CV2 输出供 backward 使用（只download一次）
         std::vector<float> cv2_cpu;
         dispatcher.download_tensor(cv2_out.value(), cv2_cpu);
         cv2_->full_output = aligned_vector<float>(cv2_cpu.begin(), cv2_cpu.end());

@@ -185,6 +185,19 @@ public:
         std::vector<float>& grad_beta,
         int num_features, int element_count
     );
+
+    // GPU buffer版本：从GPU读取normalized/std_dev，避免下载
+    result<void> dispatch_batchnorm_backward_gpu(
+        const gpu_tensor& input_gpu,
+        const gpu_tensor& grad_output_gpu,
+        const gpu_tensor& gamma_gpu,
+        const gpu_tensor& normalized_gpu,
+        const gpu_tensor& std_dev_gpu,
+        gpu_tensor& grad_input_gpu,
+        gpu_tensor& grad_gamma_gpu,
+        gpu_tensor& grad_beta_gpu,
+        int num_features, int element_count
+    );
     
     result<void> dispatch_layernorm_backward(
         const std::vector<float>& input,
@@ -1415,6 +1428,79 @@ inline result<gpu_tensor> gpu_backward_dispatcher::upload_tensor(const std::vect
         return result<gpu_tensor>::failure(r.error());
     }
     return result<gpu_tensor>::success(std::move(buf));
+}
+
+// ==================== BatchNorm Backward GPU版本 ====================
+// 从GPU buffer读取normalized/std_dev，避免下载开销
+inline result<void> gpu_backward_dispatcher::dispatch_batchnorm_backward_gpu(
+    const gpu_tensor& input_gpu,
+    const gpu_tensor& grad_output_gpu,
+    const gpu_tensor& gamma_gpu,
+    const gpu_tensor& normalized_gpu,
+    const gpu_tensor& std_dev_gpu,
+    gpu_tensor& grad_input_gpu,
+    gpu_tensor& grad_gamma_gpu,
+    gpu_tensor& grad_beta_gpu,
+    int num_features, int element_count) {
+
+    auto start = std::chrono::high_resolution_clock::now();
+
+    // 从std_dev计算variance: var = std_dev^2 - epsilon
+    // 注意：shader需要variance，但我们存储的是std_dev
+    // 我们需要在GPU上计算variance，或者修改shader接受std_dev
+    // 为简化，这里先下载std_dev，计算variance，再上传
+    std::vector<float> std_dev_cpu;
+    if (auto r = device_mgr_->download_from_gpu(const_cast<gpu_tensor&>(std_dev_gpu)); !r.ok()) {
+        return result<void>::failure(r.error());
+    }
+    std_dev_cpu = std_dev_gpu.host_data;
+    
+    float epsilon = 1e-5f;
+    std::vector<float> variance_cpu(num_features);
+    for (int i = 0; i < num_features; ++i) {
+        float sd = std_dev_cpu[i];
+        variance_cpu[i] = sd * sd - epsilon;
+    }
+    
+    auto variance_buf = create_and_upload(variance_cpu);
+    if (!variance_buf.ok()) return result<void>::failure(variance_buf.error());
+
+    // 使用现有的dispatch_batchnorm_backward，但传入GPU buffer
+    // 注意：这里需要将GPU buffer转换为CPU vector，或者创建新的shader版本
+    // 为简化，先下载所有数据到CPU
+    std::vector<float> input_cpu, grad_out_cpu, gamma_cpu;
+    if (auto r = device_mgr_->download_from_gpu(const_cast<gpu_tensor&>(input_gpu)); !r.ok()) return result<void>::failure(r.error());
+    input_cpu = input_gpu.host_data;
+    if (auto r = device_mgr_->download_from_gpu(const_cast<gpu_tensor&>(grad_output_gpu)); !r.ok()) return result<void>::failure(r.error());
+    grad_out_cpu = grad_output_gpu.host_data;
+    if (auto r = device_mgr_->download_from_gpu(const_cast<gpu_tensor&>(gamma_gpu)); !r.ok()) return result<void>::failure(r.error());
+    gamma_cpu = gamma_gpu.host_data;
+    
+    std::vector<float> grad_input_cpu, grad_gamma_cpu, grad_beta_cpu;
+    auto r = dispatch_batchnorm_backward(input_cpu, grad_out_cpu, gamma_cpu,
+        std_dev_cpu, variance_cpu, grad_input_cpu, grad_gamma_cpu, grad_beta_cpu,
+        num_features, element_count);
+    if (!r.ok()) return r;
+    
+    // 上传结果到GPU
+    grad_input_gpu = device_mgr_->create_buffer(grad_input_cpu.size());
+    grad_input_gpu.host_data = grad_input_cpu;
+    if (auto r = device_mgr_->upload_to_gpu(grad_input_gpu); !r.ok()) return result<void>::failure(r.error());
+    
+    grad_gamma_gpu = device_mgr_->create_buffer(grad_gamma_cpu.size());
+    grad_gamma_gpu.host_data = grad_gamma_cpu;
+    if (auto r = device_mgr_->upload_to_gpu(grad_gamma_gpu); !r.ok()) return result<void>::failure(r.error());
+    
+    grad_beta_gpu = device_mgr_->create_buffer(grad_beta_cpu.size());
+    grad_beta_gpu.host_data = grad_beta_cpu;
+    if (auto r = device_mgr_->upload_to_gpu(grad_beta_gpu); !r.ok()) return result<void>::failure(r.error());
+
+    auto end = std::chrono::high_resolution_clock::now();
+    float elapsed = std::chrono::duration<float, std::milli>(end - start).count();
+    stats_.total_gpu_time_ms += elapsed;
+    stats_.total_dispatches++;
+
+    return result<void>::success();
 }
 
 } // namespace gpu

@@ -1269,47 +1269,59 @@ mylib::result<gpu::gpu_tensor, network_error> conv2d_layer::forward_gpu_resident
             network_error::gpu_unavailable);
     }
 
-    // 方案：GPU 仅做 GEMM（im2col+matmul），BN/Activation 在 CPU 执行
-    // 原因：fused shader 跳过 bn->forward() 导致 normalized/std_dev 为空，backward crash
-    // GPU GEMM 是性能大户，BN/Activation 是逐元素操作开销极小
+    // 优化：GPU 全链路执行 GEMM + BN + Activation
+    // 同时输出pre-BN GEMM结果供backward使用（避免backward时重新计算）
+    // normalized/std_dev 在GPU上计算并保存，backward时按需下载
 
-    // 1. GPU GEMM: Y = W*X + bias
-    auto gemm_result = dispatcher.dispatch_conv2d_forward_gpu(
+    // 1. GPU GEMM + BN + Activation（全GPU），同时输出pre-BN GEMM结果
+    auto dual_result = dispatcher.dispatch_conv2d_forward_fused_dual_output(
         input_gpu, weight_gpu, bias_gpu,
+        gamma_gpu, beta_gpu, mean_gpu, var_gpu,
         batch_size, in_channels, out_channels,
         input_height, input_width,
         kernel_size, stride, padding,
-        output_height, output_width);
+        output_height, output_width,
+        use_bn, static_cast<int>(act_type), bn_epsilon);
 
-    if (!gemm_result.ok()) {
+    if (!dual_result.ok()) {
         return mylib::result<gpu::gpu_tensor, network_error>::failure(
             network_error::gpu_error);
     }
 
-    // 2. 下载 GEMM 结果到 CPU
-    std::vector<float> gemm_out;
-    dispatcher.download_tensor(gemm_result.value(), gemm_out);
+    auto& [final_result, gemm_pre_bn] = dual_result.value();
 
-    // 3. BN forward（CPU）—— 填充 normalized/std_dev 供 backward 使用
-    core::aligned_vector<float> bn_out(gemm_out.begin(), gemm_out.end());
+    // 2. 计算batch statistics（GPU）—— 填充normalized/std_dev供backward使用
     if (use_bn && bn) {
-        bn->forward(bn_out, batch_size, output_height * output_width);
-        bn_out = bn->output;
-    }
-
-    // 4. Activation forward（CPU）
-    core::aligned_vector<float> act_out(bn_out.size());
-    for (size_t i = 0; i < bn_out.size(); ++i) {
-        act_out[i] = core::activate(bn_out[i], act_type);
-    }
-
-    // 5. 上传最终结果回 GPU
-    auto final_result = dispatcher.upload_tensor(
-        std::vector<float>(act_out.begin(), act_out.end()));
-
-    if (!final_result.ok()) {
-        return mylib::result<gpu::gpu_tensor, network_error>::failure(
-            network_error::gpu_error);
+        int spatial_size = output_height * output_width;
+        int element_count = batch_size * out_channels * spatial_size;
+        
+        // 确保GPU buffer已分配
+        if (bn->normalized_gpu.host_data.size() != static_cast<size_t>(element_count)) {
+            bn->normalized_gpu = dispatcher.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
+        }
+        if (bn->std_dev_gpu.host_data.size() != static_cast<size_t>(out_channels)) {
+            bn->std_dev_gpu = dispatcher.upload_tensor(std::vector<float>(out_channels, 0.0f)).value();
+        }
+        if (bn->mean_gpu.host_data.size() != static_cast<size_t>(out_channels)) {
+            bn->mean_gpu = dispatcher.upload_tensor(std::vector<float>(out_channels, 0.0f)).value();
+        }
+        if (bn->var_gpu.host_data.size() != static_cast<size_t>(out_channels)) {
+            bn->var_gpu = dispatcher.upload_tensor(std::vector<float>(out_channels, 0.0f)).value();
+        }
+        
+        // GPU计算batch statistics
+        auto stats_result = dispatcher.dispatch_batch_stats_forward(
+            gemm_pre_bn, bn->mean_gpu, bn->var_gpu, bn->std_dev_gpu, bn->normalized_gpu,
+            out_channels, element_count, spatial_size, batch_size, bn_epsilon);
+        
+        if (!stats_result.ok()) {
+            // GPU计算失败，回退CPU
+            print(MES::_war, "[forward_gpu_resident] batch_stats_forward_gpu失败, 回退CPU");
+            std::vector<float> gemm_cpu;
+            dispatcher.download_tensor(gemm_pre_bn, gemm_cpu);
+            core::aligned_vector<float> gemm_aligned(gemm_cpu.begin(), gemm_cpu.end());
+            bn->forward(gemm_aligned, batch_size, spatial_size);
+        }
     }
 
     return final_result;

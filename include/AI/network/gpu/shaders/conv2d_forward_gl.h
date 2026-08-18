@@ -8,6 +8,7 @@ namespace AI::network::gpu::shaders {
 //
 // binding: [0]=weight(OC,IC,K,K), [1]=input(IC,IH,IW), [2]=bias(OC), [3]=output(OC,OH,OW)
 // push_constants: [0]=OC, [1]=IC, [2]=K, [3]=OH, [4]=OW, [5]=IH, [6]=IW, [7]=S, [8]=P
+// 【约束】uniform必须命名为push_constant_1_N，全部为int类型
 
 inline const char* CONV2D_FORWARD_GL = R"(
 #version 430
@@ -178,6 +179,107 @@ void main() {
     sum = activate(sum, push_constant_1_10);
 
     Y[(oc * OH + oy) * OW + ox] = sum;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Conv2d Forward Fused Dual Output — GEMM + BN + Activation，同时输出pre-BN GEMM结果
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// 与 CONV2D_FORWARD_FUSED_GL 相同，但额外输出pre-BN GEMM结果供backward使用
+//
+// binding: [0]=weight, [1]=input, [2]=bias, [3]=output(final), [4]=gemm_output(pre-BN),
+//          [5]=gamma, [6]=beta, [7]=running_mean, [8]=running_var
+// push_constants: 同CONV2D_FORWARD_FUSED_GL
+// 【约束】uniform必须命名为push_constant_1_N，全部为int类型
+
+inline const char* CONV2D_FORWARD_FUSED_DUAL_OUTPUT_GL = R"(
+#version 430
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) buffer Weight { float W[]; };
+layout(std430, binding = 1) buffer Input { float X[]; };
+layout(std430, binding = 2) buffer Bias { float b[]; };
+layout(std430, binding = 3) buffer Output { float Y[]; };
+layout(std430, binding = 4) buffer GemmOutput { float G[]; };
+layout(std430, binding = 5) buffer Gamma { float gamma[]; };
+layout(std430, binding = 6) buffer Beta { float beta[]; };
+layout(std430, binding = 7) buffer RunningMean { float run_mean[]; };
+layout(std430, binding = 8) buffer RunningVar { float run_var[]; };
+
+uniform int push_constant_1_0;   // OC
+uniform int push_constant_1_1;   // IC
+uniform int push_constant_1_2;   // K
+uniform int push_constant_1_3;   // OH
+uniform int push_constant_1_4;   // OW
+uniform int push_constant_1_5;   // IH
+uniform int push_constant_1_6;   // IW
+uniform int push_constant_1_7;   // S
+uniform int push_constant_1_8;   // P
+uniform int push_constant_1_9;   // use_bn (0/1)
+uniform int push_constant_1_10;  // act_type
+uniform int push_constant_1_11;  // epsilon bits
+
+float activate(float x, int act) {
+    if (act == 0) return clamp(x, 0.0, 6.0);           // ReLU6
+    else if (act == 1) return 1.0 / (1.0 + exp(-x));   // Sigmoid
+    else if (act == 2) return tanh(x);                  // Tanh
+    else if (act == 3) return x > 0.0 ? x : 0.01 * x;  // LeakyReLU
+    else if (act == 5) { float s = 1.0 / (1.0 + exp(-x)); return x * s; } // SiLU
+    else return x;
+}
+
+void main() {
+    int ox = int(gl_GlobalInvocationID.x);
+    int oy = int(gl_GlobalInvocationID.y);
+    int oc = int(gl_GlobalInvocationID.z);
+
+    int OC = push_constant_1_0;
+    int IC = push_constant_1_1;
+    int K  = push_constant_1_2;
+    int OH = push_constant_1_3;
+    int OW = push_constant_1_4;
+    int IH = push_constant_1_5;
+    int IW = push_constant_1_6;
+    int S  = push_constant_1_7;
+    int P  = push_constant_1_8;
+
+    if (ox >= OW || oy >= OH || oc >= OC) return;
+
+    // 1. GEMM: y = W * X + bias
+    float sum = b[oc];
+    for (int ic = 0; ic < IC; ic++) {
+        for (int ky = 0; ky < K; ky++) {
+            for (int kx = 0; kx < K; kx++) {
+                int in_y = oy * S + ky - P;
+                int in_x = ox * S + kx - P;
+                if (in_y >= 0 && in_y < IH && in_x >= 0 && in_x < IW) {
+                    float input_val = X[(ic * IH + in_y) * IW + in_x];
+                    float weight_val = W[((oc * IC + ic) * K + ky) * K + kx];
+                    sum += input_val * weight_val;
+                }
+            }
+        }
+    }
+    
+    // 输出pre-BN GEMM结果（供backward使用）
+    int out_idx = (oc * OH + oy) * OW + ox;
+    G[out_idx] = sum;
+
+    // 2. Batch Normalization（如果启用）
+    if (use_bn != 0) {
+        float eps = intBitsToFloat(push_constant_1_11);
+        float m = run_mean[oc];
+        float v = run_var[oc];
+        float g = gamma[oc];
+        float bt = beta[oc];
+        sum = g * (sum - m) / sqrt(v + eps) + bt;
+    }
+
+    // 3. Activation
+    sum = activate(sum, push_constant_1_10);
+
+    Y[out_idx] = sum;
 }
 )";
 

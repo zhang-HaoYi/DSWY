@@ -10,6 +10,7 @@
 #include <numeric>
 
 #include "../core/aligned_allocator.h"
+#include "../gpu/gpu_backend.h"  // gpu_tensor
 #include "../../../message/print.hpp"
 
 namespace AI {
@@ -38,6 +39,12 @@ public:
 
     bool training;
     int spatial_size;
+
+    // GPU buffer成员（用于GL加速链，backward时按需下载）
+    AI::network::gpu::gpu_tensor normalized_gpu;
+    AI::network::gpu::gpu_tensor std_dev_gpu;
+    AI::network::gpu::gpu_tensor mean_gpu;
+    AI::network::gpu::gpu_tensor var_gpu;
 
     batch_norm_layer(int features, float mom = 0.1f, float eps = 1e-5f);
     void set_training(bool mode);

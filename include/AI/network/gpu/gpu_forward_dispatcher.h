@@ -19,6 +19,7 @@
 #include <vector>
 #include <string>
 #include <chrono>
+#include <tuple>
 
 namespace AI {
 namespace network {
@@ -105,6 +106,34 @@ public:
         const gpu_tensor& input,
         int channels, int in_h, int in_w,
         int out_h, int out_w, int scale_factor, int batch = 1
+    );
+
+    // Conv2d forward 融合双输出版：GEMM + BN + Activation，同时输出pre-BN GEMM结果
+    // 用于消除forward阶段的download+CPU BN+upload循环
+    // 返回：tuple<final_output, gemm_pre_bn>
+    result<std::tuple<gpu_tensor, gpu_tensor>> dispatch_conv2d_forward_fused_dual_output(
+        const gpu_tensor& input,
+        const gpu_tensor& weight,
+        const gpu_tensor& bias,
+        const gpu_tensor& gamma,
+        const gpu_tensor& beta,
+        const gpu_tensor& running_mean,
+        const gpu_tensor& running_var,
+        int batch, int in_channels, int out_channels,
+        int height, int width, int kernel_size, int stride, int padding,
+        int out_height, int out_width,
+        bool use_bn, int act_type, float epsilon = 1e-5f
+    );
+
+    // Batch Normalization Statistics Forward：GPU计算mean/variance/std_dev/normalized
+    // 用于backward阶段读取normalized/std_dev
+    result<void> dispatch_batch_stats_forward(
+        const gpu_tensor& input,
+        gpu_tensor& mean_out,
+        gpu_tensor& var_out,
+        gpu_tensor& std_dev_out,
+        gpu_tensor& normalized_out,
+        int num_features, int element_count, int spatial_size, int batch_size, float epsilon
     );
     
     // 上传权重到 GPU（永久缓存，训练期间不下载）
@@ -611,6 +640,126 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_upsample_forward_gpu(
 
     stats_.total_dispatches++;
     return result<gpu_tensor>::success(std::move(output_buf));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Conv2d Forward Fused Dual Output — GEMM + BN + Activation，同时输出pre-BN GEMM结果
+// ═══════════════════════════════════════════════════════════════════════════
+inline result<std::tuple<gpu_tensor, gpu_tensor>>
+gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
+    const gpu_tensor& input, const gpu_tensor& weight, const gpu_tensor& bias,
+    const gpu_tensor& gamma, const gpu_tensor& beta,
+    const gpu_tensor& running_mean, const gpu_tensor& running_var,
+    int batch, int in_channels, int out_channels,
+    int height, int width, int kernel_size, int stride, int padding,
+    int out_height, int out_width,
+    bool use_bn, int act_type, float epsilon) {
+
+    size_t output_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+    
+    // 分配两个输出buffer：final result + pre-BN GEMM result
+    gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
+    gpu_tensor gemm_buf = device_mgr_->create_buffer(output_size);
+    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
+    std::fill(gemm_buf.host_data.begin(), gemm_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
+        return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(r.error());
+    }
+    if (auto r = device_mgr_->upload_to_gpu(gemm_buf); !r.ok()) {
+        return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(r.error());
+    }
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {4, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {5, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {6, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {7, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {8, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+
+    gpu_tensor& w_mut = const_cast<gpu_tensor&>(weight);
+    gpu_tensor& b_mut = const_cast<gpu_tensor&>(bias);
+    gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
+    gpu_tensor& g_mut = const_cast<gpu_tensor&>(gamma);
+    gpu_tensor& bt_mut = const_cast<gpu_tensor&>(beta);
+    gpu_tensor& rm_mut = const_cast<gpu_tensor&>(running_mean);
+    gpu_tensor& rv_mut = const_cast<gpu_tensor&>(running_var);
+
+    uint32_t eps_bits;
+    memcpy(&eps_bits, &epsilon, sizeof(float));
+
+    auto ok = execute_shader(shaders::get_conv2d_forward_fused_dual_output_shader(), "conv2d_forward_fused_dual_output",
+        {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
+         static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+         static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
+         static_cast<uint32_t>(width), static_cast<uint32_t>(stride),
+         static_cast<uint32_t>(padding), static_cast<uint32_t>(use_bn ? 1 : 0),
+         static_cast<uint32_t>(act_type), eps_bits},
+        bindings,
+        {&w_mut, &in_mut, &b_mut, &output_buf, &gemm_buf, &g_mut, &bt_mut, &rm_mut, &rv_mut},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>(out_width), 16,
+            static_cast<uint32_t>(out_height), 16,
+            static_cast<uint32_t>(out_channels), 1),
+        16, 16);
+
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_Forward_Dispatcher> conv2d_forward_fused_dual_output_gpu失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+
+    stats_.total_dispatches++;
+    return result<std::tuple<gpu_tensor, gpu_tensor>>::success(std::make_tuple(std::move(output_buf), std::move(gemm_buf)));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Batch Normalization Statistics Forward — GPU计算mean/variance/std_dev/normalized
+// ═══════════════════════════════════════════════════════════════════════════
+inline result<void>
+gpu_forward_dispatcher::dispatch_batch_stats_forward(
+    const gpu_tensor& input,
+    gpu_tensor& mean_out, gpu_tensor& var_out, gpu_tensor& std_dev_out, gpu_tensor& normalized_out,
+    int num_features, int element_count, int spatial_size, int batch_size, float epsilon) {
+
+    uint32_t eps_bits;
+    memcpy(&eps_bits, &epsilon, sizeof(float));
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {4, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+
+    gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
+    gpu_tensor& mean_mut = const_cast<gpu_tensor&>(mean_out);
+    gpu_tensor& var_mut = const_cast<gpu_tensor&>(var_out);
+    gpu_tensor& std_mut = const_cast<gpu_tensor&>(std_dev_out);
+    gpu_tensor& norm_mut = const_cast<gpu_tensor&>(normalized_out);
+
+    auto ok = execute_shader(shaders::get_batch_stats_forward_shader(), "batch_stats_forward",
+        {static_cast<uint32_t>(num_features), static_cast<uint32_t>(element_count),
+         static_cast<uint32_t>(spatial_size), static_cast<uint32_t>(batch_size), eps_bits},
+        bindings,
+        {&in_mut, &mean_mut, &var_mut, &std_mut, &norm_mut},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>(num_features), 256),
+        256);
+
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_Forward_Dispatcher> batch_stats_forward_gpu失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<void>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+
+    stats_.total_dispatches++;
+    return result<void>::success();
 }
 
 } // namespace gpu

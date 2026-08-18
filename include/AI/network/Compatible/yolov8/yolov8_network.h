@@ -2246,7 +2246,8 @@ yolov8_network::forward_gpu_sequential(
                     if (conv->use_bn && conv->bn &&
                         g_it != weights_gpu_cache_.end() && bt_it != weights_gpu_cache_.end() &&
                         rm_it != weights_gpu_cache_.end() && rv_it != weights_gpu_cache_.end()) {
-                        r = fwd_disp.dispatch_conv2d_forward_fused_gpu(
+                        // 优化：使用dual output shader，同时输出final result和pre-BN GEMM结果
+                        auto dual_result = fwd_disp.dispatch_conv2d_forward_fused_dual_output(
                             gpu_data.value(), w_it->second, b_it->second,
                             g_it->second, bt_it->second, rm_it->second, rv_it->second,
                             batch_size, conv->in_channels, conv->out_channels,
@@ -2254,6 +2255,42 @@ yolov8_network::forward_gpu_sequential(
                             conv->kernel_size, conv->stride, conv->padding,
                             conv->output_height, conv->output_width,
                             true, static_cast<int>(conv->act_type), conv->bn->epsilon);
+                        if (dual_result.ok()) {
+                            auto& [final_result, gemm_pre_bn] = dual_result.value();
+                            r = std::move(final_result);
+                            
+                            // 计算batch statistics（GPU）供backward使用
+                            int spatial_size = conv->output_height * conv->output_width;
+                            int element_count = batch_size * conv->out_channels * spatial_size;
+                            
+                            // 确保GPU buffer已分配
+                            if (conv->bn->normalized_gpu.host_data.size() != static_cast<size_t>(element_count)) {
+                                conv->bn->normalized_gpu = fwd_disp.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
+                            }
+                            if (conv->bn->std_dev_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
+                                conv->bn->std_dev_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
+                            }
+                            if (conv->bn->mean_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
+                                conv->bn->mean_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
+                            }
+                            if (conv->bn->var_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
+                                conv->bn->var_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
+                            }
+                            
+                            // GPU计算batch statistics
+                            auto stats_result = fwd_disp.dispatch_batch_stats_forward(
+                                gemm_pre_bn, conv->bn->mean_gpu, conv->bn->var_gpu, conv->bn->std_dev_gpu, conv->bn->normalized_gpu,
+                                conv->out_channels, element_count, spatial_size, batch_size, conv->bn->epsilon);
+                            
+                            if (!stats_result.ok()) {
+                                print(MES::_war, "[fwd_gpu_seq] CONV[{}] batch_stats_forward_gpu失败, 回退CPU计算", li);
+                                // GPU计算失败，回退CPU
+                                std::vector<float> gemm_cpu;
+                                fwd_disp.download_tensor(gemm_pre_bn, gemm_cpu);
+                                core::aligned_vector<float> gemm_aligned(gemm_cpu.begin(), gemm_cpu.end());
+                                conv->bn->forward(gemm_aligned, batch_size, spatial_size);
+                            }
+                        }
                     } else {
                         // 无 BN：使用基础 shader + 单独 activation
                         auto base_r = fwd_disp.dispatch_conv2d_forward_gpu(

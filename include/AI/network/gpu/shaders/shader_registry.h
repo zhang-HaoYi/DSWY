@@ -34,6 +34,7 @@
 #include "norm_backward_gl.h"
 #include "elementwise_gl.h"
 #include "tiling_helpers_gl.h"
+#include "batch_stats_forward_gl.h"
 
 #include <string>
 
@@ -48,6 +49,16 @@ inline std::string get_conv2d_forward_shader() {
 // 融合 BN + Activation 的 CONV forward shader
 inline std::string get_conv2d_forward_fused_shader() {
     return CONV2D_FORWARD_FUSED_GL;
+}
+
+// 融合 BN + Activation 的 CONV forward shader（双输出：final + pre-BN GEMM）
+inline std::string get_conv2d_forward_fused_dual_output_shader() {
+    return CONV2D_FORWARD_FUSED_DUAL_OUTPUT_GL;
+}
+
+// Batch Normalization Statistics Forward shader
+inline std::string get_batch_stats_forward_shader() {
+    return BATCH_STATS_FORWARD_GL;
 }
 
 inline std::string get_activation_forward_shader() {
