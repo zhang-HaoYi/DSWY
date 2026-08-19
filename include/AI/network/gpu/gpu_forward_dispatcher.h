@@ -93,10 +93,11 @@ public:
     result<void> dispatch_activation_gpu(gpu_tensor& tensor, int act_type);
     
     // MaxPool forward GPU 常驻版（支持 batch）
+    // pad=0（默认）：valid 语义，与原行为一致；pad=K/2：same 语义（SPPF 串联 maxpool）
     result<gpu_tensor> dispatch_maxpool_forward_gpu(
         const gpu_tensor& input,
         int channels, int in_h, int in_w, int pool_size, int stride,
-        int out_h, int out_w, int batch = 1
+        int out_h, int out_w, int batch = 1, int pad = 0
     );
 
     // Concat 2路 GPU 常驻版（通道维度拼接，支持 batch）
@@ -558,7 +559,7 @@ inline result<void> gpu_forward_dispatcher::dispatch_activation_gpu(
 inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_maxpool_forward_gpu(
     const gpu_tensor& input,
     int channels, int in_h, int in_w, int pool_size, int stride,
-    int out_h, int out_w, int batch) {
+    int out_h, int out_w, int batch, int pad) {
 
     size_t output_size = static_cast<size_t>(batch) * channels * out_h * out_w;
     gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
@@ -578,7 +579,8 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_maxpool_forward_gpu(
         {static_cast<uint32_t>(channels), static_cast<uint32_t>(in_h),
          static_cast<uint32_t>(in_w), static_cast<uint32_t>(out_h),
          static_cast<uint32_t>(out_w), static_cast<uint32_t>(pool_size),
-         static_cast<uint32_t>(stride), static_cast<uint32_t>(batch)},
+         static_cast<uint32_t>(stride), static_cast<uint32_t>(batch),
+         static_cast<uint32_t>(pad)},
         bindings,
         {&in_mut, &output_buf},
         rhi::compute_dispatch_dims::from_global(

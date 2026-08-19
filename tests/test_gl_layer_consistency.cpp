@@ -443,14 +443,14 @@ DEBUG_TEST_F(consistency_fixture, sppf_full_layer) {
     DEBUG_EXPECT_TRUE(cv1_out.ok());
     if (!cv1_out.ok()) return;
 
-    // MaxPool ×3 + Concat ×3（GPU）
-    auto pool1 = fwd.dispatch_maxpool_forward_gpu(cv1_out.value(), IN_C / 2, H, W, K, 1, H, W, B);
+    // MaxPool ×3 + Concat ×3（GPU）；maxpool 传 pad=K/2 与 CPU max_pool_same 对齐
+    auto pool1 = fwd.dispatch_maxpool_forward_gpu(cv1_out.value(), IN_C / 2, H, W, K, 1, H, W, B, K / 2);
     DEBUG_EXPECT_TRUE(pool1.ok());
     if (!pool1.ok()) return;
-    auto pool2 = fwd.dispatch_maxpool_forward_gpu(pool1.value(), IN_C / 2, H, W, K, 1, H, W, B);
+    auto pool2 = fwd.dispatch_maxpool_forward_gpu(pool1.value(), IN_C / 2, H, W, K, 1, H, W, B, K / 2);
     DEBUG_EXPECT_TRUE(pool2.ok());
     if (!pool2.ok()) return;
-    auto pool3 = fwd.dispatch_maxpool_forward_gpu(pool2.value(), IN_C / 2, H, W, K, 1, H, W, B);
+    auto pool3 = fwd.dispatch_maxpool_forward_gpu(pool2.value(), IN_C / 2, H, W, K, 1, H, W, B, K / 2);
     DEBUG_EXPECT_TRUE(pool3.ok());
     if (!pool3.ok()) return;
     auto cat1 = fwd.dispatch_concat2_forward_gpu(cv1_out.value(), IN_C / 2, pool1.value(), IN_C / 2, H, W, B);

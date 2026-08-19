@@ -365,9 +365,17 @@ public:
         // 仅当状态缺失（forward_batch_slice 并发路径不保存完整 batch 状态）时，
         // 才重跑 forward_cpu 重建 —— 与 CPU sppf backward 路由完全一致
         if (!has_saved_state(batch_size)) {
-            aligned_vector<float> full_output;
-            forward_cpu(this->input, full_output, batch_size);
-            print(MES::_log, "[SPPF backward] forward_cpu重跑完成(状态缺失)");
+            // batch 变更时 this->input 可能未同步（旧 batch 数据或为空），校验后再重跑 forward_cpu
+            size_t expect_input = static_cast<size_t>(batch_size) * in_channels_ *
+                                  input_height_ * input_width_;
+            if (this->input.size() != expect_input) {
+                print(MES::_war, "[SPPF backward] 状态缺失且输入尺寸不匹配(实际={},期望={})，跳过 forward_cpu 重跑",
+                      this->input.size(), expect_input);
+            } else {
+                aligned_vector<float> full_output;
+                forward_cpu(this->input, full_output, batch_size);
+                print(MES::_log, "[SPPF backward] forward_cpu重跑完成(状态缺失)");
+            }
         } else {
             print(MES::_log, "[SPPF backward] 复用前向保存的 pool 状态");
         }
@@ -446,9 +454,17 @@ public:
         this->input = forward_input;
         // 复用 GPU 前向保存的 pool 状态；仅当状态缺失时才用 forward_input 重跑 forward_cpu
         if (!has_saved_state(batch_size)) {
-            aligned_vector<float> full_output;
-            forward_cpu(forward_input, full_output, batch_size);
-            print(MES::_log, "[SPPF backward(workspace)] forward_cpu重跑完成(状态缺失)");
+            // this->input 已在上方同步为 forward_input；仍校验尺寸防 batch 漂移
+            size_t expect_input = static_cast<size_t>(batch_size) * in_channels_ *
+                                  input_height_ * input_width_;
+            if (this->input.size() != expect_input) {
+                print(MES::_war, "[SPPF backward(workspace)] 状态缺失且输入尺寸不匹配(实际={},期望={})，跳过 forward_cpu 重跑",
+                      this->input.size(), expect_input);
+            } else {
+                aligned_vector<float> full_output;
+                forward_cpu(forward_input, full_output, batch_size);
+                print(MES::_log, "[SPPF backward(workspace)] forward_cpu重跑完成(状态缺失)");
+            }
         }
         // 调用原始 backward（此时内部状态已就绪）
         backward(grad_output, grad_input, batch_size);
@@ -586,6 +602,7 @@ public:
     }
 
     // 是否已有完整的 batch pool 状态（GPU 前向 save_gpu_forward_state 或 CPU forward_cpu 填充）
+    // 注意：不校验 this->input —— forward_cpu 只填充私有 input_，公共 input 仅 GPU 保存路径设置
     bool has_saved_state(int batch_size) const {
         size_t expect = static_cast<size_t>(batch_size) * hidden_channels_ *
                         input_height_ * input_width_;

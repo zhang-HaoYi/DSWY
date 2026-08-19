@@ -6,12 +6,14 @@ namespace AI::network::gpu::shaders {
 // MaxPool Forward — compute shader
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// Same-padding 语义与 CPU max_pool_same（sppf_layer.h）完全对齐：
-//   窗口 = [oy*S - pad, oy*S - pad + K)，pad = K/2，越界 clamp 到边界重复取边值
-//   （CPU: ih = clamp(h + kh - pad, 0, H-1)）
+// Padding 语义由 push constant 参数化：
+//   pad=0        → valid 语义（窗口 = [oy*S, oy*S + K)，与原实现一致）
+//   pad=K/2      → same 语义，与 CPU max_pool_same（sppf_layer.h）对齐：
+//                  窗口 = [oy*S - pad, oy*S - pad + K)，越界 clamp 到边界重复取边值
+//                  （CPU: ih = clamp(h + kh - pad, 0, H-1)）
 //
 // binding: [0]=input(N,IC,IH,IW), [1]=output(N,IC,OH,OW)
-// push_constants: [0]=IC, [1]=IH, [2]=IW, [3]=OH, [4]=OW, [5]=K, [6]=S, [7]=N(batch)
+// push_constants: [0]=IC, [1]=IH, [2]=IW, [3]=OH, [4]=OW, [5]=K, [6]=S, [7]=N(batch), [8]=PAD
 
 inline const char* MAXPOOL_FORWARD_GL = R"(
 #version 430
@@ -28,6 +30,7 @@ uniform int push_constant_1_4;  // OW
 uniform int push_constant_1_5;  // K (pool kernel)
 uniform int push_constant_1_6;  // S (pool stride)
 uniform int push_constant_1_7;  // N (batch size)
+uniform int push_constant_1_8;  // PAD
 
 void main() {
     int ox = int(gl_GlobalInvocationID.x);
@@ -50,11 +53,11 @@ void main() {
     int in_offset = (b * IC + ic) * IH * IW;
     int out_offset = (b * IC + ic) * OH * OW;
 
-    int pad = K / 2;
+    int pad = push_constant_1_8;
     float max_val = -1e30;
     for (int ky = 0; ky < K; ky++) {
         for (int kx = 0; kx < K; kx++) {
-            // same-padding：窗口平移 -pad，越界 clamp（与 CPU max_pool_same 一致）
+            // 窗口平移 -pad，越界 clamp（pad=0 时窗口界内即原 valid 语义）
             int iy = clamp(oy * S + ky - pad, 0, IH - 1);
             int ix = clamp(ox * S + kx - pad, 0, IW - 1);
             float v = X[in_offset + iy * IW + ix];

@@ -2539,13 +2539,13 @@ yolov8_network::forward_gpu_sequential(
                                 ws.gammas[0], ws.betas[0], ws.means[0], ws.vars[0], 1e-5f);
                             if (cv1_out.ok()) {
                                 auto pool1 = fwd_disp.dispatch_maxpool_forward_gpu(
-                                    cv1_out.value(), hidden_ch, h, w, sppf->get_kernel_size(), 1, h, w, batch_size);
+                                    cv1_out.value(), hidden_ch, h, w, sppf->get_kernel_size(), 1, h, w, batch_size, sppf->get_kernel_size() / 2);
                                 if (pool1.ok()) {
                                     auto pool2 = fwd_disp.dispatch_maxpool_forward_gpu(
-                                        pool1.value(), hidden_ch, h, w, sppf->get_kernel_size(), 1, h, w, batch_size);
+                                        pool1.value(), hidden_ch, h, w, sppf->get_kernel_size(), 1, h, w, batch_size, sppf->get_kernel_size() / 2);
                                     if (pool2.ok()) {
                                         auto pool3 = fwd_disp.dispatch_maxpool_forward_gpu(
-                                            pool2.value(), hidden_ch, h, w, sppf->get_kernel_size(), 1, h, w, batch_size);
+                                            pool2.value(), hidden_ch, h, w, sppf->get_kernel_size(), 1, h, w, batch_size, sppf->get_kernel_size() / 2);
                                         if (pool3.ok()) {
                                             auto cat1 = fwd_disp.dispatch_concat2_forward_gpu(
                                                 cv1_out.value(), hidden_ch, pool1.value(), hidden_ch, h, w, batch_size);
