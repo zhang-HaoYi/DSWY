@@ -1119,9 +1119,15 @@ public:
         int block_bytes = hidden_channels * spatial_size;
         size_t per_batch_block = static_cast<size_t>(batch_size) * block_bytes;
 
-        // 安全检查：concat_out_saved_ 必须在 forward 阶段填充
-        if (concat_out_saved_.empty()) {
-            print(MES::_war, "[C2F backward_gpu] concat_out_saved_ 为空，回退CPU");
+        // 安全检查：concat 数据必须在 forward 阶段填充
+        // CPU forward 会 move concat_out_saved_ 到 cv2_->full_input，所以需要检查两处
+        const aligned_vector<float>* concat_data = nullptr;
+        if (!concat_out_saved_.empty()) {
+            concat_data = &concat_out_saved_;
+        } else if (!cv2_->full_input.empty()) {
+            concat_data = &cv2_->full_input;
+        } else {
+            print(MES::_war, "[C2F backward_gpu] concat数据为空(saved+cv2_input均空)，回退CPU");
             return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
         }
 
@@ -1131,9 +1137,9 @@ public:
 
         // === 阶段1: CV2 backward ===
         // 需要 cv2 的 forward 输入 = concat 输出
-        // 从 forward_gpu_resident 中保存的 concat_out_saved_ 上传到 GPU
+        // 从 forward 保存的 concat 数据上传到 GPU
         auto cv2_input_gpu = bwd_disp.upload_tensor(
-            std::vector<float>(concat_out_saved_.begin(), concat_out_saved_.end()));
+            std::vector<float>(concat_data->begin(), concat_data->end()));
         if (!cv2_input_gpu.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
 
         auto cv2_bwd = bwd_disp.dispatch_conv_backward_decomposed_gpu(

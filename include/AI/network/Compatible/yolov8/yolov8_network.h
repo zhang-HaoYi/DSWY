@@ -2375,8 +2375,8 @@ yolov8_network::forward_gpu_sequential(
                     conv->forward(din, batch_size, 1);
                     saved_layer_outputs_.emplace_back(conv->output.begin(), conv->output.end());
                     ws.full_output = saved_layer_outputs_.back();
-                    // 不上传！后层自行决定是否需要GPU数据
-                    // 标记 gpu_data 无效，后层GPU算子会自行从 saved_layer_outputs_ 或 GPU cache 获取
+                    // 不上传！后层自行决定（设备一致性原则）
+                    // gpu_data 保持无效，后层GPU算子会自行从 saved_layer_outputs_ 获取并upload
                     gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::failure(
                         AI::network::network_error::gpu_error, "CONV CPU fallback, 后层自行管理");
                     print(MES::_log, "[fwd_gpu_seq] CONV[{}] CPU fallback完成, 不上传, 后层自行管理", li);
@@ -2659,11 +2659,12 @@ yolov8_network::forward_gpu_sequential(
                 }
                 if (!gpu_data_ready) {
                     // GPU未成功：走CPU路径，保存到saved_layer_outputs_，不上传
-                    // 后层GPU算子会自行从 saved_layer_outputs_ 或 GPU cache 获取数据
+                    // 后层GPU算子会自行从 saved_layer_outputs_ 获取CPU数据并upload
                     saved_layer_outputs_.push_back(std::move(layer_output));
+                    // gpu_data 保持无效状态，后层自行管理
                     gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::failure(
                         AI::network::network_error::gpu_error, "非CONV CPU fallback, 后层自行管理");
-                    print(MES::_log, "[DIAG-fwd] 非CONV层[{}] CPU fallback, 不上传, 后层自行管理", li);
+                    print(MES::_log, "[DIAG-fwd] 非CONV层[{}] CPU fallback完成, 不上传, 后层自行管理", li);
                 }
                 break;
             }
@@ -2872,12 +2873,39 @@ inline void yolov8_network::backward_sequential(
                                 if (prev_out != fwd_output_gpu_cache_.end()
                                     && prev_out->second.buffer
                                     && static_cast<int>(prev_out->second.host_data.size()) == expected_size) {
-                                    // 前一层GPU输出大小 == 本层输入大小，共享buffer
                                     fwd_input_gpu_cache_[li] = prev_out->second;
                                     fwd_in_it = fwd_input_gpu_cache_.find(li);
                                     print(MES::_log, "[backward_seq] CONV[{}] fwd_in 从 layer[{}] GPU cache 复用 ({} floats)", li, prev, expected_size);
                                     break;
                                 }
+                            }
+                        }
+
+                        // 3. 从 saved_layer_outputs_ 按需upload（CPU fallback层的数据在这里）
+                        if (fwd_in_it == fwd_input_gpu_cache_.end()
+                            && li < static_cast<int>(saved_layer_outputs_.size())
+                            && !saved_layer_outputs_[static_cast<size_t>(li)].empty()
+                            && static_cast<int>(saved_layer_outputs_[static_cast<size_t>(li)].size()) == batch_size * per_sample_in) {
+                            auto buf = bwd_disp.create_and_upload_cached(
+                                std::vector<float>(saved_layer_outputs_[static_cast<size_t>(li)].begin(),
+                                                   saved_layer_outputs_[static_cast<size_t>(li)].end()));
+                            if (buf.ok()) {
+                                fwd_input_gpu_cache_[li] = std::move(buf.value());
+                                fwd_in_it = fwd_input_gpu_cache_.find(li);
+                                print(MES::_log, "[backward_seq] CONV[{}] fwd_in 从 saved_layer_outputs_[{}] upload ({} floats)", li, li, batch_size * per_sample_in);
+                            }
+                        }
+                        if (fwd_out_it == fwd_output_gpu_cache_.end()
+                            && li + 1 < static_cast<int>(saved_layer_outputs_.size())
+                            && !saved_layer_outputs_[static_cast<size_t>(li + 1)].empty()
+                            && static_cast<int>(saved_layer_outputs_[static_cast<size_t>(li + 1)].size()) == batch_size * per_sample_out) {
+                            auto buf = bwd_disp.create_and_upload_cached(
+                                std::vector<float>(saved_layer_outputs_[static_cast<size_t>(li + 1)].begin(),
+                                                   saved_layer_outputs_[static_cast<size_t>(li + 1)].end()));
+                            if (buf.ok()) {
+                                fwd_output_gpu_cache_[li] = std::move(buf.value());
+                                fwd_out_it = fwd_output_gpu_cache_.find(li);
+                                print(MES::_log, "[backward_seq] CONV[{}] fwd_out 从 saved_layer_outputs_[{}] upload ({} floats)", li, li + 1, batch_size * per_sample_out);
                             }
                         }
                     }
