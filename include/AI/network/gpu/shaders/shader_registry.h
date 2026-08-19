@@ -35,6 +35,7 @@
 #include "elementwise_gl.h"
 #include "tiling_helpers_gl.h"
 #include "batch_stats_forward_gl.h"
+#include "bn_output_gl.h"
 
 #include <string>
 
@@ -59,6 +60,11 @@ inline std::string get_conv2d_forward_fused_dual_output_shader() {
 // Batch Normalization Statistics Forward shader
 inline std::string get_batch_stats_forward_shader() {
     return BATCH_STATS_FORWARD_GL;
+}
+
+// 重建 BN 输出（Activation 输入）：bn_out = gamma * normalized + beta
+inline std::string get_bn_output_shader() {
+    return BN_OUTPUT_GL;
 }
 
 inline std::string get_activation_forward_shader() {

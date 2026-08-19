@@ -6,10 +6,10 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.13.9 (2026-08-18) |
-| 活跃开发 | **GL Forward GPU常驻路径**：C2F GPU常驻路径修复（BN backward crash），CONV走GPU GEMM+CPU BN/Activation，SPPF/UPSAMPLE/CONCAT走GPU dispatch |
+| 最新版本 | 1.13.11 (2026-08-19) |
+| 活跃开发 | **GL加速链数据流修复**：backward 数学链完整化（Act→BN→Conv + batch stats），GPU链梯度累加，DETECT/SPPF backward 复用 forward 数据，backward 剥离 workspace，GL 训练可跑通（4图一轮 32s < CPU 40s） |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
-| 已知问题 | **GL forward 性能待优化**：CPU 20.7s vs GL 33.4s（C2F每个conv多一轮download+CPU BN+upload）；GL loss收敛差距<3%（22.5 vs 21.9） |
+| 已知问题 | **GL loss 收敛差距待多轮验证**：GL 4batch 一轮 32s（CPU 40s），首次反超 CPU；收敛差距待 50 轮训练验证 |
 
 ## 当前里程碑
 

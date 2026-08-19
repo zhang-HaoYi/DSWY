@@ -67,6 +67,11 @@ public:
     void set_full_output(const aligned_vector<float>& out) { full_output_ = out; }
     const aligned_vector<float>& get_full_input_ref() const { return input_; }
     const aligned_vector<float>& get_full_output_ref() const { return full_output_; }
+
+    // GPU 常驻路径：保存 forward 的 GPU 中间状态，供 backward 复用（避免重新 upload）
+    AI::network::gpu::gpu_tensor fwd_input_gpu_;
+    AI::network::gpu::gpu_tensor fwd_cv1_out_gpu_;
+    AI::network::gpu::gpu_tensor fwd_cv2_out_gpu_;
     
     void set_backend(AI::network::gpu::compute_backend backend) {
         backend_ = backend;
@@ -195,6 +200,8 @@ public:
         std::vector<float> input_cpu;
         dispatcher.download_tensor(input_gpu, input_cpu);
         input_ = aligned_vector<float>(input_cpu.begin(), input_cpu.end());
+        // 保存 GPU 输入供 backward 复用（避免重新 upload）
+        fwd_input_gpu_ = input_gpu;
         
         // CV1: 1x1 conv + BN + Activation
         // 保存 CV1 输入
@@ -208,6 +215,8 @@ public:
         if (!cv1_out.ok()) {
             return cv1_out;
         }
+        // 保存 CV1 输出 GPU 供 backward 复用
+        fwd_cv1_out_gpu_ = cv1_out.value();
         
         // 保存 CV1 输出
         std::vector<float> cv1_cpu;
@@ -227,6 +236,8 @@ public:
         if (!cv2_out.ok()) {
             return cv2_out;
         }
+        // 保存 CV2 输出 GPU 供 backward 复用
+        fwd_cv2_out_gpu_ = cv2_out.value();
         
         // 保存 CV2 输出
         std::vector<float> cv2_cpu;
@@ -371,12 +382,28 @@ public:
         using namespace AI::network;
         block_gpu_backward_result result;
 
-        // 1. CV2 backward（GPU decomposed: BN → Activation → Conv）
+        // 数学链：y = Act(BN(Gemm(x)))
+        // decomposed 需要三个输入：
+        //   conv_input = 该 conv 的输入（CV2: CV1 输出；CV1: block 输入）
+        //   bn_input   = pre-BN GEMM 输出（cv1_/cv2_ 的 gemm_pre_bn_gpu，forward 时保存）
+        //   bn_output  = BN 输出（= Act 输入，cv1_->bn/cv2_->bn 的 bn_output_gpu）
+        // 以及 batch stats（mean/var 用 forward 计算的 batch 统计量，非 running stats）
+
+        // 1. CV2 backward（GPU decomposed: Activation → BN → Conv）
+        // 检查 CV2 的 BN 链数据（GPU 常驻 forward 保存）；缺失时回退旧行为（调用方自行处理）
+        if (!cv2_->gemm_pre_bn_gpu.buffer || !cv2_->bn->bn_output_gpu.buffer
+            || !cv2_->bn->mean_gpu.buffer || !cv2_->bn->var_gpu.buffer) {
+            print(MES::_war, "<bottleneck backward_gpu> CV2 BN 链数据缺失, 回退CPU");
+            return AI::network::result<block_gpu_backward_result>::failure(network_error::gpu_error);
+        }
         auto cv2_bwd = bwd_disp.dispatch_conv_backward_decomposed_gpu(
-            fwd_cv1_out_gpu,      // CV2 的 forward 输入 = CV1 的输出
+            fwd_cv1_out_gpu,                 // conv_input = CV2 的输入（CV1 输出）
+            cv2_->gemm_pre_bn_gpu,           // bn_input = CV2 的 pre-BN GEMM 输出
+            cv2_->bn->bn_output_gpu,         // bn_output = CV2 的 BN 输出（Act 输入）
             cv2_weight_gpu,
             grad_output_gpu,
-            cv2_gamma_gpu, cv2_mean_gpu, cv2_var_gpu,
+            cv2_gamma_gpu,
+            cv2_->bn->mean_gpu, cv2_->bn->var_gpu,  // batch stats（训练模式）
             batch_size, out_channels_, out_channels_,
             input_height_, input_width_,
             3, 1, 1,  // kernel=3, stride=1, padding=1
@@ -390,12 +417,20 @@ public:
         result.cv2_grad_bias.assign(cv2_bwd.value().grad_bias.host_data.begin(),
                                     cv2_bwd.value().grad_bias.host_data.end());
 
-        // 2. CV1 backward（GPU decomposed: BN → Activation → Conv）
+        // 2. CV1 backward（GPU decomposed: Activation → BN → Conv）
+        if (!cv1_->gemm_pre_bn_gpu.buffer || !cv1_->bn->bn_output_gpu.buffer
+            || !cv1_->bn->mean_gpu.buffer || !cv1_->bn->var_gpu.buffer) {
+            print(MES::_war, "<bottleneck backward_gpu> CV1 BN 链数据缺失, 回退CPU");
+            return AI::network::result<block_gpu_backward_result>::failure(network_error::gpu_error);
+        }
         auto cv1_bwd = bwd_disp.dispatch_conv_backward_decomposed_gpu(
-            fwd_input_gpu,        // CV1 的 forward 输入 = block 输入
+            fwd_input_gpu,                   // conv_input = CV1 的输入（block 输入）
+            cv1_->gemm_pre_bn_gpu,           // bn_input = CV1 的 pre-BN GEMM 输出
+            cv1_->bn->bn_output_gpu,         // bn_output = CV1 的 BN 输出（Act 输入）
             cv1_weight_gpu,
             cv2_bwd.value().grad_input,  // CV2 的 grad_input 作为 CV1 的 grad_output
-            cv1_gamma_gpu, cv1_mean_gpu, cv1_var_gpu,
+            cv1_gamma_gpu,
+            cv1_->bn->mean_gpu, cv1_->bn->var_gpu,  // batch stats（训练模式）
             batch_size, in_channels_, out_channels_,
             input_height_, input_width_,
             1, 1, 0,  // kernel=1, stride=1, padding=0
@@ -715,6 +750,8 @@ public:
         std::vector<float> input_cpu;
         dispatcher.download_tensor(input_gpu, input_cpu);
         input_ = aligned_vector<float>(input_cpu.begin(), input_cpu.end());
+        // 保存 GPU 输入供 backward 复用（避免重新 upload）
+        fwd_input_gpu_ = input_gpu;
         
         // CV1: 1x1 conv + BN + Activation
         // 保存输入供 backward
@@ -1138,15 +1175,25 @@ public:
         // === 阶段1: CV2 backward ===
         // 需要 cv2 的 forward 输入 = concat 输出
         // 从 forward 保存的 concat 数据上传到 GPU
+        // 数学链：y = Act(BN(Gemm(x)))；CV2 的 bn_input = cv2_->gemm_pre_bn_gpu，
+        // bn_output = cv2_->bn->bn_output_gpu，mean/var 用 batch stats（forward 计算）
         auto cv2_input_gpu = bwd_disp.upload_tensor(
             std::vector<float>(concat_data->begin(), concat_data->end()));
         if (!cv2_input_gpu.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+        if (!cv2_->gemm_pre_bn_gpu.buffer || !cv2_->bn->bn_output_gpu.buffer
+            || !cv2_->bn->mean_gpu.buffer || !cv2_->bn->var_gpu.buffer) {
+            print(MES::_war, "[C2F backward_gpu] CV2 BN 链数据缺失, 回退CPU");
+            return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+        }
 
         auto cv2_bwd = bwd_disp.dispatch_conv_backward_decomposed_gpu(
-            cv2_input_gpu.value(),
+            cv2_input_gpu.value(),           // conv_input = concat 输出（CV2 输入）
+            cv2_->gemm_pre_bn_gpu,           // bn_input = CV2 的 pre-BN GEMM 输出
+            cv2_->bn->bn_output_gpu,         // bn_output = CV2 的 BN 输出（Act 输入）
             all_weights_gpu[idx_cv2],
             grad_output_gpu,
-            all_gammas_gpu[idx_cv2], all_means_gpu[idx_cv2], all_vars_gpu[idx_cv2],
+            all_gammas_gpu[idx_cv2],
+            cv2_->bn->mean_gpu, cv2_->bn->var_gpu,  // batch stats（训练模式）
             batch_size, concat_channels, out_channels_,
             input_height_, input_width_,
             1, 1, 0,  // 1x1 conv
@@ -1216,39 +1263,58 @@ public:
             // block forward 输入 = split_b（第一个 block）或前一个 block 的输出
             // block forward CV1 输出 = cv1 output
             // block forward CV2 输出 = block output
+            // GPU 常驻路径：优先复用 forward 保存的 GPU buffer（避免重新 upload）
 
-            // 获取 block 的 forward 输入（从成员变量）
-            const auto& block_fwd_input = blocks_[bi].get_full_input_ref();
-            auto block_fwd_input_gpu = bwd_disp.upload_tensor(
-                std::vector<float>(block_fwd_input.begin(), block_fwd_input.end()));
-            if (!block_fwd_input_gpu.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+            // 获取 block 的 forward 输入（GPU 常驻优先，否则从 CPU 成员上传）
+            AI::network::gpu::gpu_tensor block_fwd_input_gpu;
+            if (blocks_[bi].fwd_input_gpu_.buffer) {
+                block_fwd_input_gpu = blocks_[bi].fwd_input_gpu_;
+            } else {
+                const auto& block_fwd_input = blocks_[bi].get_full_input_ref();
+                auto uploaded = bwd_disp.upload_tensor(
+                    std::vector<float>(block_fwd_input.begin(), block_fwd_input.end()));
+                if (!uploaded.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+                block_fwd_input_gpu = std::move(uploaded.value());
+            }
 
-            // CV1 和 CV2 的 forward 输出需要从 conv 层获取
-            // 这些在 forward 阶段已经保存在 cv1_->full_output 和 cv2_->full_output 中
-            const auto& cv1_fwd_out = blocks_[bi].get_cv1()->full_output;
-            auto cv1_fwd_out_gpu = bwd_disp.upload_tensor(
-                std::vector<float>(cv1_fwd_out.begin(), cv1_fwd_out.end()));
-            if (!cv1_fwd_out_gpu.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+            // CV1 输出（GPU 常驻优先）
+            AI::network::gpu::gpu_tensor cv1_fwd_out_gpu;
+            if (blocks_[bi].fwd_cv1_out_gpu_.buffer) {
+                cv1_fwd_out_gpu = blocks_[bi].fwd_cv1_out_gpu_;
+            } else {
+                const auto& cv1_fwd_out = blocks_[bi].get_cv1()->full_output;
+                auto uploaded = bwd_disp.upload_tensor(
+                    std::vector<float>(cv1_fwd_out.begin(), cv1_fwd_out.end()));
+                if (!uploaded.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+                cv1_fwd_out_gpu = std::move(uploaded.value());
+            }
 
-            const auto& cv2_fwd_out = blocks_[bi].get_cv2()->full_output;
-            auto cv2_fwd_out_gpu = bwd_disp.upload_tensor(
-                std::vector<float>(cv2_fwd_out.begin(), cv2_fwd_out.end()));
-            if (!cv2_fwd_out_gpu.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+            // CV2 输出（GPU 常驻优先）
+            AI::network::gpu::gpu_tensor cv2_fwd_out_gpu;
+            if (blocks_[bi].fwd_cv2_out_gpu_.buffer) {
+                cv2_fwd_out_gpu = blocks_[bi].fwd_cv2_out_gpu_;
+            } else {
+                const auto& cv2_fwd_out = blocks_[bi].get_cv2()->full_output;
+                auto uploaded = bwd_disp.upload_tensor(
+                    std::vector<float>(cv2_fwd_out.begin(), cv2_fwd_out.end()));
+                if (!uploaded.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+                cv2_fwd_out_gpu = std::move(uploaded.value());
+            }
 
             // Block backward（GPU）
             auto block_bwd = blocks_[bi].backward_gpu(
                 block_grad_gpu.value(),
-                block_fwd_input_gpu.value(),
-                cv1_fwd_out_gpu.value(),
-                cv2_fwd_out_gpu.value(),
+                block_fwd_input_gpu,
+                cv1_fwd_out_gpu,
+                cv2_fwd_out_gpu,
                 bwd_disp,
                 all_weights_gpu[1 + 2 * bi],      // block.cv1 weight
                 all_gammas_gpu[1 + 2 * bi],        // block.cv1 gamma
-                all_means_gpu[1 + 2 * bi],         // block.cv1 mean
+                all_means_gpu[1 + 2 * bi],         // block.cv1 mean (兼容，内部用 batch stats)
                 all_vars_gpu[1 + 2 * bi],          // block.cv1 var
                 all_weights_gpu[1 + 2 * bi + 1],   // block.cv2 weight
                 all_gammas_gpu[1 + 2 * bi + 1],    // block.cv2 gamma
-                all_means_gpu[1 + 2 * bi + 1],     // block.cv2 mean
+                all_means_gpu[1 + 2 * bi + 1],     // block.cv2 mean (兼容)
                 all_vars_gpu[1 + 2 * bi + 1],      // block.cv2 var
                 batch_size, bn_epsilon);
             if (!block_bwd.ok()) {
@@ -1294,15 +1360,21 @@ public:
         }
 
         // === 阶段5: CV1 backward（GPU） ===
-        // 获取 cv1 forward 输入（C2F 层输入）
-        auto cv1_fwd_input_gpu = bwd_disp.upload_tensor(
-            std::vector<float>(input_.begin(), input_.end()));
-        if (!cv1_fwd_input_gpu.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
-
-        // cv1 forward 输出
-        auto cv1_fwd_out = bwd_disp.upload_tensor(
-            std::vector<float>(cv1_->full_output.begin(), cv1_->full_output.end()));
-        if (!cv1_fwd_out.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+        // 获取 cv1 forward 输入（C2F 层输入）—— GPU 常驻优先，否则从 CPU 上传
+        AI::network::gpu::gpu_tensor cv1_fwd_input_gpu;
+        if (fwd_input_gpu_.buffer) {
+            cv1_fwd_input_gpu = fwd_input_gpu_;
+        } else {
+            auto uploaded = bwd_disp.upload_tensor(
+                std::vector<float>(input_.begin(), input_.end()));
+            if (!uploaded.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+            cv1_fwd_input_gpu = std::move(uploaded.value());
+        }
+        if (!cv1_->gemm_pre_bn_gpu.buffer || !cv1_->bn->bn_output_gpu.buffer
+            || !cv1_->bn->mean_gpu.buffer || !cv1_->bn->var_gpu.buffer) {
+            print(MES::_war, "[C2F backward_gpu] CV1 BN 链数据缺失, 回退CPU");
+            return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+        }
 
         // parts 作为 cv1 的 grad_output
         auto parts_gpu = bwd_disp.upload_tensor(
@@ -1310,10 +1382,13 @@ public:
         if (!parts_gpu.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
 
         auto cv1_bwd = bwd_disp.dispatch_conv_backward_decomposed_gpu(
-            cv1_fwd_input_gpu.value(),
+            cv1_fwd_input_gpu,               // conv_input = C2F 输入
+            cv1_->gemm_pre_bn_gpu,           // bn_input = CV1 的 pre-BN GEMM 输出
+            cv1_->bn->bn_output_gpu,         // bn_output = CV1 的 BN 输出（Act 输入）
             all_weights_gpu[idx_cv1],
             parts_gpu.value(),
-            all_gammas_gpu[idx_cv1], all_means_gpu[idx_cv1], all_vars_gpu[idx_cv1],
+            all_gammas_gpu[idx_cv1],
+            cv1_->bn->mean_gpu, cv1_->bn->var_gpu,  // batch stats（训练模式）
             batch_size, in_channels_, out_channels_,
             input_height_, input_width_,
             1, 1, 0,  // 1x1 conv
@@ -1571,6 +1646,9 @@ private:
 
     aligned_vector<float> input_;
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
+
+    // GPU 常驻路径：保存 C2F 输入的 GPU buffer，供 backward 复用（避免重新 upload）
+    AI::network::gpu::gpu_tensor fwd_input_gpu_;
 
     // BufferPool 预分配缓冲区，消除频繁内存分配
     runtime::memory::MemoryToken memory_token_;

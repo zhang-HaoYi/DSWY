@@ -2287,6 +2287,9 @@ yolov8_network::forward_gpu_sequential(
                             r = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(
                                 std::move(final_result));
                             
+                            // 保存 pre-BN GEMM 输出（BN 输入）供 backward 使用
+                            conv->gemm_pre_bn_gpu = gemm_pre_bn;
+                            
                             // 计算batch statistics（GPU）供backward使用
                             int spatial_size = conv->output_height * conv->output_width;
                             int element_count = batch_size * conv->out_channels * spatial_size;
@@ -2317,6 +2320,27 @@ yolov8_network::forward_gpu_sequential(
                                 fwd_disp.download_tensor(gemm_pre_bn, gemm_cpu);
                                 AI::network::core::aligned_vector<float> gemm_aligned(gemm_cpu.begin(), gemm_cpu.end());
                                 conv->bn->forward(gemm_aligned, batch_size, spatial_size);
+                            } else {
+                                // 重建 BN 输出（= Activation 输入）供 backward 的 activation 链使用
+                                if (conv->bn->bn_output_gpu.host_data.size() != static_cast<size_t>(element_count)) {
+                                    conv->bn->bn_output_gpu = fwd_disp.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
+                                }
+                                auto bn_out_result = fwd_disp.dispatch_bn_output_gpu(
+                                    conv->bn->normalized_gpu, g_it->second, bt_it->second, conv->bn->bn_output_gpu,
+                                    conv->out_channels, element_count, spatial_size);
+                                if (!bn_out_result.ok()) {
+                                    print(MES::_war, "[fwd_gpu_seq] CONV[{}] bn_output_gpu失败, 回退CPU", li);
+                                    std::vector<float> norm_cpu;
+                                    fwd_disp.download_tensor(conv->bn->normalized_gpu, norm_cpu);
+                                    std::vector<float> gamma_cpu(g_it->second.host_data.begin(), g_it->second.host_data.end());
+                                    std::vector<float> beta_cpu(bt_it->second.host_data.begin(), bt_it->second.host_data.end());
+                                    std::vector<float> out_cpu(element_count, 0.0f);
+                                    for (int i = 0; i < element_count; ++i) {
+                                        int f = (i / spatial_size) % conv->out_channels;
+                                        out_cpu[i] = gamma_cpu[f] * norm_cpu[i] + beta_cpu[f];
+                                    }
+                                    conv->bn->bn_output_gpu = fwd_disp.upload_tensor(out_cpu).value();
+                                }
                             }
                         }
                     } else {
@@ -2340,6 +2364,11 @@ yolov8_network::forward_gpu_sequential(
                         saved_layer_outputs_.emplace_back();  // 空数组占位，保持li+1索引
                         print(MES::_log, "[DIAG-fwd] CONV[{}] GPU成功(fused), input+output保存到GPU cache", li);
                         break;
+                    }
+                    if (!r.ok()) {
+                        print(MES::_war, "[fwd_gpu_seq] CONV[{}] forward dispatch失败: {}", li, r.error_string());
+                    } else {
+                        print(MES::_war, "[fwd_gpu_seq] CONV[{}] forward dispatch返回空结果(host_data.size()=0)", li);
                     }
                 }
                 print(MES::_war, "[fwd_gpu_seq] CONV[{}] GPU前向失败, 回退CPU", li);
@@ -2384,24 +2413,30 @@ yolov8_network::forward_gpu_sequential(
                 break;
             }
             default: {
-                // 非 CONV 层：统一输入获取（设备一致性原则）
-                // gpu_data 有效 → 下载使用（前层是GPU）
+                // 非 CONV 层：按需输入获取（最少传输原则）
+                // gpu_data 有效 → 仅 CPU fallback 时下载（GPU 成功路径零下载）
                 // gpu_data 无效 → 从 saved_layer_outputs_ 读取（前层是CPU）
                 print(MES::_log, "[DIAG-fwd] 非CONV层[{}] type={}", li, static_cast<int>(layer.type));
                 aligned_vector<float> cpu_input;
-                if (gpu_data.ok()) {
-                    std::vector<float> tmp;
-                    fwd_disp.download_tensor(gpu_data.value(), tmp);
-                    cpu_input.assign(tmp.begin(), tmp.end());
-                    print(MES::_log, "[DIAG-fwd] 从GPU下载 cpu_input.size()={}", cpu_input.size());
-                } else {
-                    // 前层是CPU：从 saved_layer_outputs_ 读取
-                    if (li < static_cast<int>(saved_layer_outputs_.size())
-                        && !saved_layer_outputs_[static_cast<size_t>(li)].empty()) {
-                        cpu_input = saved_layer_outputs_[static_cast<size_t>(li)];
+                // 惰性获取：只有真正需要 CPU 数据的分支（SPPF/C2F/UPSAMPLE CPU fallback）才触发
+                auto get_cpu_input = [&]() -> const aligned_vector<float>& {
+                    if (cpu_input.empty()) {
+                        if (gpu_data.ok()) {
+                            std::vector<float> tmp;
+                            fwd_disp.download_tensor(gpu_data.value(), tmp);
+                            cpu_input.assign(tmp.begin(), tmp.end());
+                            print(MES::_log, "[DIAG-fwd] 从GPU下载 cpu_input.size()={}", cpu_input.size());
+                        } else {
+                            // 前层是CPU：从 saved_layer_outputs_ 读取
+                            if (li < static_cast<int>(saved_layer_outputs_.size())
+                                && !saved_layer_outputs_[static_cast<size_t>(li)].empty()) {
+                                cpu_input = saved_layer_outputs_[static_cast<size_t>(li)];
+                            }
+                            print(MES::_log, "[DIAG-fwd] 从saved取 cpu_input.size()={}", cpu_input.size());
+                        }
                     }
-                    print(MES::_log, "[DIAG-fwd] 从saved取 cpu_input.size()={}", cpu_input.size());
-                }
+                    return cpu_input;
+                };
                 
                 aligned_vector<float> layer_output;
                 bool gpu_data_ready = false;  // GPU成功直接保存gpu_data，跳过saved_layer_outputs_+re-upload
@@ -2467,10 +2502,13 @@ yolov8_network::forward_gpu_sequential(
                                 print(MES::_log, "[DIAG-fwd] C2F[{}] GPU常驻加速成功(无download)", li);
                                 break;
                             }
+                            print(MES::_war, "[fwd_gpu_seq] C2F[{}] forward_gpu_resident失败: {} (内部conv GPU链失败)", li, result.error_string());
+                        } else {
+                            // gpu_data 无效：前层未产生 GPU 数据（前层 CPU fallback 或 GPU 输出未保存）
+                            print(MES::_war, "[fwd_gpu_seq] C2F[{}] 无GPU输入, gpu_data无效: {} (前层未产生GPU数据)", li, gpu_data.error_string());
                         }
                         // GPU 加速失败，回退 CPU
-                        print(MES::_war, "[fwd_gpu_seq] C2F[{}] GPU加速失败, 回退CPU", li);
-                        c2f->forward(cpu_input, layer_output, batch_size);
+                        c2f->forward(get_cpu_input(), layer_output, batch_size);
                         break;
                     }
                     case layer_type::SPPF: {
@@ -2482,7 +2520,7 @@ yolov8_network::forward_gpu_sequential(
 
                         // CV1: 1x1 conv (回退 CPU，需要特殊处理)
                         aligned_vector<float> cv1_out;
-                        sppf->get_cv1()->forward(cpu_input, batch_size, 1);
+                        sppf->get_cv1()->forward(get_cpu_input(), batch_size, 1);
                         cv1_out.assign(sppf->get_cv1()->output.begin(), sppf->get_cv1()->output.end());
 
                         // MaxPool x3 (GPU)
@@ -2530,18 +2568,45 @@ yolov8_network::forward_gpu_sequential(
                                                     layer_output.assign(
                                                         sppf->get_cv2()->output.begin(),
                                                         sppf->get_cv2()->output.end());
-                                                    print(MES::_log, "[DIAG-fwd] SPPF[{}] GPU加速成功", li);
-                                                    break;
+                                                    // 设备一致性：输出 upload 回 GPU，保持 GPU 常驻链
+                                                    // （CV2 是 CPU conv，但整层作为 GPU 层，后层（UPSAMPLE）需 GPU 数据）
+                                                    auto out_gpu = fwd_disp.upload_tensor(
+                                                        std::vector<float>(layer_output.begin(), layer_output.end()));
+                                                    if (out_gpu.ok()) {
+                                                        fwd_output_gpu_cache_[li] = out_gpu.value();
+                                                        gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(out_gpu.value());
+                                                        saved_layer_outputs_.emplace_back();  // 空数组占位，保持索引对齐
+                                                        gpu_data_ready = true;
+                                                        // 保存 forward 输入供 backward 重跑 forward_cpu 重建 pool 状态
+                                                        // （SPPF backward 是 CPU 算子，复用 forward 已获取的输入，不额外下载）
+                                                        sppf->input = get_cpu_input();
+                                                        print(MES::_log, "[DIAG-fwd] SPPF[{}] GPU加速成功(输出upload回GPU)", li);
+                                                        break;
+                                                    }
+                                                    print(MES::_war, "[fwd_gpu_seq] SPPF[{}] 输出upload回GPU失败: {}", li, out_gpu.error_string());
                                                 }
+                                                print(MES::_war, "[fwd_gpu_seq] SPPF[{}] concat3 dispatch失败", li);
+                                            } else {
+                                                print(MES::_war, "[fwd_gpu_seq] SPPF[{}] concat2 dispatch失败: {}", li, cat2.error_string());
                                             }
+                                        } else {
+                                            print(MES::_war, "[fwd_gpu_seq] SPPF[{}] concat1 dispatch失败: {}", li, cat1.error_string());
                                         }
+                                    } else {
+                                        print(MES::_war, "[fwd_gpu_seq] SPPF[{}] MaxPool3 dispatch失败: {}", li, pool3.error_string());
                                     }
+                                } else {
+                                    print(MES::_war, "[fwd_gpu_seq] SPPF[{}] MaxPool2 dispatch失败: {}", li, pool2.error_string());
                                 }
+                            } else {
+                                print(MES::_war, "[fwd_gpu_seq] SPPF[{}] MaxPool1 dispatch失败: {}", li, pool1.error_string());
                             }
+                        } else {
+                            print(MES::_war, "[fwd_gpu_seq] SPPF[{}] CV1输出upload失败: {}", li, cv1_gpu.error_string());
                         }
                         // GPU 加速失败，回退 CPU
                         print(MES::_war, "[fwd_gpu_seq] SPPF[{}] GPU加速失败, 回退CPU", li);
-                        sppf->forward(cpu_input, layer_output, batch_size);
+                        sppf->forward(get_cpu_input(), layer_output, batch_size);
                         break;
                     }
                     case layer_type::UPSAMPLE: {
@@ -2562,10 +2627,16 @@ yolov8_network::forward_gpu_sequential(
                                 print(MES::_log, "[DIAG-fwd] UPSAMPLE[{}] GPU常驻成功", li);
                                 break;
                             }
+                            print(MES::_war, "[fwd_gpu_seq] UPSAMPLE[{}] dispatch_upsample_forward_gpu失败: {} (ch={} in={}x{} out={}x{})",
+                                  li, out_gpu.error_string(), layer.channels,
+                                  upsample->get_input_height(), upsample->get_input_width(),
+                                  upsample->get_output_height(), upsample->get_output_width());
+                        } else {
+                            // gpu_data 无效：前层未产生 GPU 数据（前层 CPU fallback 或 GPU 输出未保存）
+                            print(MES::_war, "[fwd_gpu_seq] UPSAMPLE[{}] 无GPU输入, gpu_data无效: {} (前层未产生GPU数据)", li, gpu_data.error_string());
                         }
                         // GPU 失败，回退 CPU
-                        print(MES::_war, "[fwd_gpu_seq] UPSAMPLE[{}] GPU加速失败, 回退CPU", li);
-                        upsample->forward(cpu_input, layer_output, batch_size);
+                        upsample->forward(get_cpu_input(), layer_output, batch_size);
                         break;
                     }
                     case layer_type::CONCAT: {
@@ -2601,7 +2672,15 @@ yolov8_network::forward_gpu_sequential(
                                     print(MES::_log, "[DIAG-fwd] CONCAT[{}] GPU常驻成功(2路, 来自cache)", li);
                                     break;
                                 }
+                                print(MES::_war, "[fwd_gpu_seq] CONCAT[{}] dispatch_concat2_forward_gpu失败: {}", li, out_gpu.error_string());
+                            } else {
+                                print(MES::_war, "[fwd_gpu_seq] CONCAT[{}] GPU cache miss: input0_in_cache={} input1_in_cache={} (from={},{})",
+                                      li, gpu0_it != fwd_output_gpu_cache_.end(), gpu1_it != fwd_output_gpu_cache_.end(),
+                                      layer.from[0], layer.from[1]);
                             }
+                        } else {
+                            print(MES::_war, "[fwd_gpu_seq] CONCAT[{}] from.size()={} input_shapes.size()={}, 非双输入GPU路径",
+                                  li, layer.from.size(), concat->get_input_shapes().size());
                         }
                         
                         // GPU cache miss：回退到CPU路径（从GPU cache或saved_layer_outputs_读取）
@@ -2706,20 +2785,8 @@ inline void yolov8_network::backward_sequential(
     AI::network::gpu::gpu_tensor pending_gpu_grad;
     bool has_pending_gpu_grad = false;
 
-    // 1. 从 saved_layer_outputs_ 设置 workspace 指针（不拷贝数据）
-    if (!saved_layer_outputs_.empty()) {
-        for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
-            size_t li_s = static_cast<size_t>(li);
-            auto& ws = workspace_[li];
-            if (li_s + 1 < saved_layer_outputs_.size()) {
-                ws.saved_output = &saved_layer_outputs_[li_s + 1];
-            }
-            if (li_s < saved_layer_outputs_.size()) {
-                ws.saved_input = &saved_layer_outputs_[li_s];
-            }
-        }
-        print(MES::_log, "[backward_seq] workspace 指针设置完成");
-    } else {
+    // 1. 检查 saved_layer_outputs_ 是否已填充（GL 链数据源：saved_layer_outputs_ + fwd GPU cache）
+    if (saved_layer_outputs_.empty()) {
         print(MES::_err, "[backward_seq] saved_layer_outputs_ 为空!");
         return;
     }
@@ -2749,20 +2816,34 @@ inline void yolov8_network::backward_sequential(
         switch (layer.type) {
             case layer_type::DETECT: {
                 auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
-                // 重建 feature maps（优先使用 saved_output 指针避免拷贝）
-                std::vector<aligned_vector<float>> feature_maps;
-                for (int from_idx : layer.from) {
-                    int resolved = resolve_from_index(from_idx, li);
-                    if (resolved > 0) {
-                        auto& ws = workspace_[resolved - 1];
-                        if (ws.saved_output) {
-                            feature_maps.push_back(*ws.saved_output);
-                        } else {
-                            feature_maps.push_back(ws.output);
+                // 最少传输：复用 forward 阶段已保存的 feature maps（forward 已从 GPU cache 下载过）
+                // 仅当 forward 未保存（异常路径）时才从 fwd_output_gpu_cache_ 重新下载
+                if (!detect->has_saved_feature_maps()) {
+                    std::vector<aligned_vector<float>> feature_maps;
+                    auto& fwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_forward_dispatcher();
+                    for (int from_idx : layer.from) {
+                        int resolved = resolve_from_index(from_idx, li);
+                        if (resolved > 0) {
+                            int layer_idx = resolved - 1;  // saved_layer_outputs_[0]=输入，GPU cache 用层索引
+                            // 1. 优先从 GPU cache 下载（forward DETECT 同源）
+                            if (layer_idx >= 0) {
+                                auto gpu_it = fwd_output_gpu_cache_.find(layer_idx);
+                                if (gpu_it != fwd_output_gpu_cache_.end() && gpu_it->second.buffer) {
+                                    std::vector<float> tmp;
+                                    fwd_disp.download_tensor(gpu_it->second, tmp);
+                                    feature_maps.emplace_back(tmp.begin(), tmp.end());
+                                    continue;
+                                }
+                            }
+                            // 2. 回退到 saved_layer_outputs_（CPU forward 层有数据）
+                            if (resolved >= 0 && static_cast<size_t>(resolved) < saved_layer_outputs_.size()
+                                && !saved_layer_outputs_[static_cast<size_t>(resolved)].empty()) {
+                                feature_maps.push_back(saved_layer_outputs_[static_cast<size_t>(resolved)]);
+                            }
                         }
                     }
+                    detect->save_feature_maps(feature_maps);
                 }
-                detect->save_feature_maps(feature_maps);
                 std::vector<aligned_vector<float>> grad_inputs;
                 detect->backward(aligned_grad, grad_inputs, batch_size);
                 for (size_t si = 0; si < layer.from.size() && si < grad_inputs.size(); ++si) {
@@ -2781,8 +2862,17 @@ inline void yolov8_network::backward_sequential(
                     std::vector<float> downloaded;
                     auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                     bwd_disp.download_tensor(pending_gpu_grad, downloaded);
-                    if (li < static_cast<int>(grad_buffers_.size())) {
-                        grad_buffers_[static_cast<size_t>(li)].assign(downloaded.begin(), downloaded.end());
+                    {
+                        auto& target = grad_buffers_[static_cast<size_t>(li)];
+                        if (target.empty()) {
+                            target.assign(downloaded.begin(), downloaded.end());
+                        } else if (target.size() == downloaded.size()) {
+                            // 多消费者累加：GPU 链只含本路径梯度，需与其他消费者贡献叠加
+                            for (size_t k = 0; k < target.size(); ++k) target[k] += downloaded[k];
+                        } else {
+                            print(MES::_war, "[backward_seq] 层{} GPU链梯度大小不匹配 {} vs {}, 覆盖", li, target.size(), downloaded.size());
+                            target.assign(downloaded.begin(), downloaded.end());
+                        }
                     }
                     has_pending_gpu_grad = false;
                     pending_gpu_grad = {};
@@ -2829,28 +2919,19 @@ inline void yolov8_network::backward_sequential(
                     auto fwd_in_it = fwd_input_gpu_cache_.find(li);
                     auto fwd_out_it = fwd_output_gpu_cache_.find(li);
 
-                    // GPU cache缺失时，尝试从workspace或前一层GPU cache补充
+                    // GPU cache缺失时，从 saved_layer_outputs_（CPU forward 层数据）补充上传
+                    // （GPU 成功层在 saved 中为空占位，此路径只命中 CPU forward 层）
                     if (fwd_in_it == fwd_input_gpu_cache_.end() || fwd_out_it == fwd_output_gpu_cache_.end()) {
-                        // 1. 尝试从workspace获取（跳过空占位）
                         const aligned_vector<float>* fwd_in = nullptr;
                         const aligned_vector<float>* fwd_out = nullptr;
-                        auto ws_it = workspace_.find(li);
-                        if (ws_it != workspace_.end()) {
-                            // saved_input: 检查非空
-                            if (ws_it->second.saved_input && !ws_it->second.saved_input->empty()) {
-                                fwd_in = ws_it->second.saved_input;
-                            }
-                            // saved_output: 检查非空（GPU成功层为空占位）
-                            if (ws_it->second.saved_output && !ws_it->second.saved_output->empty()) {
-                                fwd_out = ws_it->second.saved_output;
-                            }
-                            // 回退到 full_input/full_output
-                            if (!fwd_in && !ws_it->second.full_input.empty()) {
-                                fwd_in = &ws_it->second.full_input;
-                            }
-                            if (!fwd_out && !ws_it->second.full_output.empty()) {
-                                fwd_out = &ws_it->second.full_output;
-                            }
+                        // saved_layer_outputs_: [0]=输入, [li+1]=层li输出；本层输入=saved[li], 本层输出=saved[li+1]
+                        if (static_cast<size_t>(li) < saved_layer_outputs_.size()
+                            && !saved_layer_outputs_[static_cast<size_t>(li)].empty()) {
+                            fwd_in = &saved_layer_outputs_[static_cast<size_t>(li)];
+                        }
+                        if (static_cast<size_t>(li + 1) < saved_layer_outputs_.size()
+                            && !saved_layer_outputs_[static_cast<size_t>(li + 1)].empty()) {
+                            fwd_out = &saved_layer_outputs_[static_cast<size_t>(li + 1)];
                         }
                         // 分别检查 fwd_in 和 fwd_out，独立上传到GPU cache
                         if (fwd_in && fwd_in_it == fwd_input_gpu_cache_.end()
@@ -2959,9 +3040,47 @@ inline void yolov8_network::backward_sequential(
                         }
 
                         if (gpu_dout_ok) {
-                            // GPU 常驻 backward：全程不下载中间结果
+                            // GPU 常驻 backward：完整链 Act backward → BN backward → Conv backward
+                            // 数学：y = Act(BN(Gemm(x)))
+                            // 顶层 CONV 用 fused shader（GEMM+BN+Act），backward 必须对称分解
+                            // 需要 fwd 保存的 BN 输出（= Act 输入）和 gemm_pre_bn（= BN 输入）
+                            bool has_bn_chain = conv->use_bn && conv->bn
+                                && conv->gemm_pre_bn_gpu.buffer
+                                && conv->bn->bn_output_gpu.buffer
+                                && conv->bn->mean_gpu.buffer && conv->bn->var_gpu.buffer;
+                            AI::network::gpu::gpu_tensor grad_for_conv;
+                            bool grad_for_conv_ok = false;
+                            if (has_bn_chain) {
+                                int elem_count = batch_size * conv->out_channels * conv->output_height * conv->output_width;
+                                // 1. Activation backward（输入 = BN 输出，输出 = BN 输出的梯度）
+                                auto act_r = bwd_disp.dispatch_activation_backward_gpu(
+                                    conv->bn->bn_output_gpu, gpu_dout,
+                                    elem_count, static_cast<int>(conv->act_type));
+                                if (!act_r.ok()) {
+                                    print(MES::_war, "[backward_seq] CONV[{}] Activation backward 失败: {}", li, act_r.error_string());
+                                } else {
+                                    // 2. BN backward（输入 = gemm_pre_bn，batch stats；输出 = GEMM 输出的梯度）
+                                    auto g_it = weights_gpu_cache_.find(li + 20000);
+                                    auto bn_r = bwd_disp.dispatch_bn_backward_gpu(
+                                        conv->gemm_pre_bn_gpu, act_r.value(), g_it->second,
+                                        conv->bn->mean_gpu, conv->bn->var_gpu,
+                                        batch_size, conv->out_channels,
+                                        conv->output_height * conv->output_width, conv->bn->epsilon);
+                                    if (!bn_r.ok()) {
+                                        print(MES::_war, "[backward_seq] CONV[{}] BN backward 失败: {}", li, bn_r.error_string());
+                                    } else {
+                                        grad_for_conv = std::move(bn_r.value());
+                                        grad_for_conv_ok = true;
+                                    }
+                                }
+                            }
+                            if (!grad_for_conv_ok) {
+                                // 无 BN 或无链数据：降级为纯 conv backward（原始行为）
+                                grad_for_conv = std::move(gpu_dout);
+                                grad_for_conv_ok = true;
+                            }
                             auto r = bwd_disp.dispatch_conv2d_backward_gpu(
-                                fwd_in_it->second, cache_it->second, gpu_dout,
+                                fwd_in_it->second, cache_it->second, grad_for_conv,
                                 batch_size, conv->in_channels, conv->out_channels,
                                 conv->input_height, conv->input_width,
                                 conv->kernel_size, conv->stride, conv->padding,
@@ -3008,26 +3127,52 @@ conv_cpu_fallback:
                     auto& bwd_sched = AI::network::core::ai_scheduler::get_instance();
                     int bwd_spatial = conv->input_height * conv->input_width;
                     int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
-                    auto ws_it = workspace_.find(li);
-                    // 检查 saved_input/saved_output 是否有效（非空且大小正确）
-                    bool ws_valid = false;
-                    if (ws_it != workspace_.end()) {
-                        const aligned_vector<float>* si = ws_it->second.saved_input;
-                        const aligned_vector<float>* so = ws_it->second.saved_output;
-                        bool si_ok = si && !si->empty()
-                            && static_cast<int>(si->size()) == batch_size * conv->in_channels * conv->input_height * conv->input_width;
-                        bool so_ok = so && !so->empty()
-                            && static_cast<int>(so->size()) == batch_size * conv->out_channels * conv->output_height * conv->output_width;
-                        ws_valid = si_ok && so_ok;
+                    // 最少传输原则：CPU fallback 的 forward 输入/输出
+                    // 1. 优先 saved_layer_outputs_（CPU forward 层的数据，零传输）
+                    // 2. 其次 fwd GPU cache（GPU 成功层的数据，需下载）
+                    // 3. 都没有则报错（不崩溃）
+                    aligned_vector<float> fwd_in_local, fwd_out_local;
+                    bool fwd_in_ready = false, fwd_out_ready = false;
+                    int in_expected = batch_size * conv->in_channels * conv->input_height * conv->input_width;
+                    int out_expected = batch_size * conv->out_channels * conv->output_height * conv->output_width;
+                    // 1. saved_layer_outputs_（[0]=输入, [li+1]=层li输出；本层输入=saved[li], 本层输出=saved[li+1]）
+                    if (static_cast<size_t>(li) < saved_layer_outputs_.size()
+                        && static_cast<int>(saved_layer_outputs_[static_cast<size_t>(li)].size()) == in_expected) {
+                        fwd_in_local = saved_layer_outputs_[static_cast<size_t>(li)];
+                        fwd_in_ready = true;
                     }
-                    if (ws_valid) {
-                        conv->backward(dout, &din, batch_size,
-                                       *ws_it->second.saved_input, *ws_it->second.saved_output, bwd_threads);
-                    } else if (ws_it != workspace_.end()) {
-                        conv->backward(dout, &din, batch_size,
-                                       ws_it->second.full_input, ws_it->second.full_output, bwd_threads);
+                    if (static_cast<size_t>(li + 1) < saved_layer_outputs_.size()
+                        && static_cast<int>(saved_layer_outputs_[static_cast<size_t>(li + 1)].size()) == out_expected) {
+                        fwd_out_local = saved_layer_outputs_[static_cast<size_t>(li + 1)];
+                        fwd_out_ready = true;
+                    }
+                    // 2. saved 缺失（GPU 成功层为空占位）：从 fwd GPU cache 下载
+                    auto& bwd_disp_ref = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+                    if (!fwd_in_ready) {
+                        auto fwd_in_gpu_it = fwd_input_gpu_cache_.find(li);
+                        if (fwd_in_gpu_it != fwd_input_gpu_cache_.end() && fwd_in_gpu_it->second.buffer) {
+                            std::vector<float> tmp;
+                            bwd_disp_ref.download_tensor(fwd_in_gpu_it->second, tmp);
+                            fwd_in_local.assign(tmp.begin(), tmp.end());
+                            fwd_in_ready = static_cast<int>(fwd_in_local.size()) == in_expected;
+                        }
+                    }
+                    if (!fwd_out_ready) {
+                        auto fwd_out_gpu_it = fwd_output_gpu_cache_.find(li);
+                        if (fwd_out_gpu_it != fwd_output_gpu_cache_.end() && fwd_out_gpu_it->second.buffer) {
+                            std::vector<float> tmp;
+                            bwd_disp_ref.download_tensor(fwd_out_gpu_it->second, tmp);
+                            fwd_out_local.assign(tmp.begin(), tmp.end());
+                            fwd_out_ready = static_cast<int>(fwd_out_local.size()) == out_expected;
+                        }
+                    }
+                    if (fwd_in_ready && fwd_out_ready) {
+                        conv->backward(dout, &din, batch_size, fwd_in_local, fwd_out_local, bwd_threads);
                     } else {
-                        conv->backward(dout, &din, batch_size, bwd_threads);
+                        print(MES::_err, "[backward_seq] CONV[{}] CPU fallback 缺少 forward 数据 (in_ready={}, out_ready={}), 跳过backward", li, fwd_in_ready, fwd_out_ready);
+                        if (din.empty()) din.assign(in_expected, 0.0f);
+                        std::fill(conv->dw.begin(), conv->dw.end(), 0.0f);
+                        std::fill(conv->db.begin(), conv->db.end(), 0.0f);
                     }
                 }
                 route_gradient_to_prereqs(li, batch_size, din);
@@ -3039,8 +3184,17 @@ conv_cpu_fallback:
                     std::vector<float> downloaded;
                     auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                     bwd_disp.download_tensor(pending_gpu_grad, downloaded);
-                    if (li < static_cast<int>(grad_buffers_.size())) {
-                        grad_buffers_[static_cast<size_t>(li)].assign(downloaded.begin(), downloaded.end());
+                    {
+                        auto& target = grad_buffers_[static_cast<size_t>(li)];
+                        if (target.empty()) {
+                            target.assign(downloaded.begin(), downloaded.end());
+                        } else if (target.size() == downloaded.size()) {
+                            // 多消费者累加：GPU 链只含本路径梯度，需与其他消费者贡献叠加
+                            for (size_t k = 0; k < target.size(); ++k) target[k] += downloaded[k];
+                        } else {
+                            print(MES::_war, "[backward_seq] 层{} GPU链梯度大小不匹配 {} vs {}, 覆盖", li, target.size(), downloaded.size());
+                            target.assign(downloaded.begin(), downloaded.end());
+                        }
                     }
                     has_pending_gpu_grad = false;
                     pending_gpu_grad = {};
@@ -3096,8 +3250,17 @@ conv_cpu_fallback:
                     std::vector<float> downloaded;
                     auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                     bwd_disp.download_tensor(pending_gpu_grad, downloaded);
-                    if (li < static_cast<int>(grad_buffers_.size())) {
-                        grad_buffers_[static_cast<size_t>(li)].assign(downloaded.begin(), downloaded.end());
+                    {
+                        auto& target = grad_buffers_[static_cast<size_t>(li)];
+                        if (target.empty()) {
+                            target.assign(downloaded.begin(), downloaded.end());
+                        } else if (target.size() == downloaded.size()) {
+                            // 多消费者累加：GPU 链只含本路径梯度，需与其他消费者贡献叠加
+                            for (size_t k = 0; k < target.size(); ++k) target[k] += downloaded[k];
+                        } else {
+                            print(MES::_war, "[backward_seq] 层{} GPU链梯度大小不匹配 {} vs {}, 覆盖", li, target.size(), downloaded.size());
+                            target.assign(downloaded.begin(), downloaded.end());
+                        }
                     }
                     has_pending_gpu_grad = false;
                     pending_gpu_grad = {};
@@ -3107,11 +3270,32 @@ conv_cpu_fallback:
                 aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
                 aligned_vector<float> grad_input;
-                auto ws_it = workspace_.find(li);
-                if (ws_it != workspace_.end() && ws_it->second.saved_input) {
-                    sppf->backward(dout, grad_input, batch_size, *ws_it->second.saved_input);
-                } else if (ws_it != workspace_.end()) {
-                    sppf->backward(dout, grad_input, batch_size, ws_it->second.input);
+                // SPPF backward 需要 forward 输入重跑 forward_cpu 重建 pool 中间状态
+                // 最少传输：优先复用 forward 阶段已保存的 sppf->input（GPU 内联路径保存 / CPU forward 也写 input_）
+                if (!sppf->input.empty()) {
+                    sppf->backward(dout, grad_input, batch_size, sppf->input);
+                    print(MES::_log, "[backward_seq] SPPF[{}] 复用 forward 保存的输入 ({} floats)", li, sppf->input.size());
+                } else if (static_cast<size_t>(li) < saved_layer_outputs_.size()
+                           && !saved_layer_outputs_[static_cast<size_t>(li)].empty()) {
+                    // forward 未保存：回退 saved_layer_outputs_（前层 CPU 输出）
+                    sppf->backward(dout, grad_input, batch_size,
+                                   saved_layer_outputs_[static_cast<size_t>(li)]);
+                    print(MES::_log, "[backward_seq] SPPF[{}] forward输入从 saved_layer_outputs_ 读取 ({} floats)", li,
+                          saved_layer_outputs_[static_cast<size_t>(li)].size());
+                } else if (li > 0) {
+                    // 前层是 GPU 成功层（saved 空占位）：CPU 算子取前层 CPU 数据失败 → 下载
+                    auto& fwd_disp_ref = AI::network::compatible::compatible_gpu_manager::instance().get_forward_dispatcher();
+                    auto prev_gpu = fwd_output_gpu_cache_.find(li - 1);
+                    if (prev_gpu != fwd_output_gpu_cache_.end() && prev_gpu->second.buffer) {
+                        std::vector<float> tmp;
+                        fwd_disp_ref.download_tensor(prev_gpu->second, tmp);
+                        sppf->backward(dout, grad_input, batch_size,
+                                       aligned_vector<float>(tmp.begin(), tmp.end()));
+                        print(MES::_log, "[backward_seq] SPPF[{}] forward输入从 layer[{}] GPU cache 下载 ({} floats)", li, li - 1, tmp.size());
+                    } else {
+                        print(MES::_war, "[backward_seq] SPPF[{}] forward输入缺失(sppf->input/saved/GPU cache均空), 跳过", li);
+                        sppf->backward(dout, grad_input, batch_size);
+                    }
                 } else {
                     sppf->backward(dout, grad_input, batch_size);
                 }
@@ -3125,8 +3309,17 @@ conv_cpu_fallback:
                     std::vector<float> downloaded;
                     auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                     bwd_disp.download_tensor(pending_gpu_grad, downloaded);
-                    if (li < static_cast<int>(grad_buffers_.size())) {
-                        grad_buffers_[static_cast<size_t>(li)].assign(downloaded.begin(), downloaded.end());
+                    {
+                        auto& target = grad_buffers_[static_cast<size_t>(li)];
+                        if (target.empty()) {
+                            target.assign(downloaded.begin(), downloaded.end());
+                        } else if (target.size() == downloaded.size()) {
+                            // 多消费者累加：GPU 链只含本路径梯度，需与其他消费者贡献叠加
+                            for (size_t k = 0; k < target.size(); ++k) target[k] += downloaded[k];
+                        } else {
+                            print(MES::_war, "[backward_seq] 层{} GPU链梯度大小不匹配 {} vs {}, 覆盖", li, target.size(), downloaded.size());
+                            target.assign(downloaded.begin(), downloaded.end());
+                        }
                     }
                     has_pending_gpu_grad = false;
                     pending_gpu_grad = {};

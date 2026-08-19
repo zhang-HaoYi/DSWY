@@ -69,6 +69,10 @@ public:
     gpu::compute_backend backend;
     gpu::gpu_layer_data gpu_data;
 
+    // GPU 常驻路径：pre-BN GEMM 输出（BN 输入），forward 时保存供 backward 使用
+    // 数学上：y = Act(BN(Gemm(x)))，BN backward 需要 Gemm(x) 作为输入
+    gpu::gpu_tensor gemm_pre_bn_gpu;
+
     conv2d_layer(int in_ch, int out_ch, int ksize, int strd = 1, int pad = 0,
                 core::activate_type act = core::_RELU);
 

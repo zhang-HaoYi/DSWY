@@ -45,6 +45,7 @@ public:
     AI::network::gpu::gpu_tensor std_dev_gpu;
     AI::network::gpu::gpu_tensor mean_gpu;
     AI::network::gpu::gpu_tensor var_gpu;
+    AI::network::gpu::gpu_tensor bn_output_gpu;  // BN 输出（= Activation 输入），forward 时保存
 
     batch_norm_layer(int features, float mom = 0.1f, float eps = 1e-5f);
     void set_training(bool mode);

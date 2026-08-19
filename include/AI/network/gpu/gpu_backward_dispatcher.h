@@ -127,15 +127,21 @@ public:
         float epsilon
     );
 
-    // 分解式 conv backward：BN backward → Activation backward → Conv backward
+    // 分解式 conv backward：Activation backward → BN backward → Conv backward
     // 中间梯度保持在 GPU 上，返回 grad_input + grad_weights + grad_bias
+    // conv_input:    conv 的输入（Conv backward 用）
+    // bn_input:      BN 的输入（= pre-BN GEMM 输出，BN backward 用）
+    // bn_output:     BN 的输出（= Activation 的输入，Act backward 用）
+    // mean/var:      batch stats（训练模式，forward 阶段 dispatch_batch_stats_forward 计算）
     struct decomposed_conv_backward_gpu_result {
         gpu_tensor grad_input;
         gpu_tensor grad_weights;
         gpu_tensor grad_bias;
     };
     result<decomposed_conv_backward_gpu_result> dispatch_conv_backward_decomposed_gpu(
-        const gpu_tensor& input,
+        const gpu_tensor& conv_input,
+        const gpu_tensor& bn_input,
+        const gpu_tensor& bn_output,
         const gpu_tensor& weights,
         const gpu_tensor& grad_output,
         // BN 参数
@@ -1358,7 +1364,9 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_bn_backward_gpu(
 // ==================== 分解式 conv backward ====================
 inline result<gpu_backward_dispatcher::decomposed_conv_backward_gpu_result>
 gpu_backward_dispatcher::dispatch_conv_backward_decomposed_gpu(
-    const gpu_tensor& input,
+    const gpu_tensor& conv_input,
+    const gpu_tensor& bn_input,
+    const gpu_tensor& bn_output,
     const gpu_tensor& weights,
     const gpu_tensor& grad_output,
     const gpu_tensor& gamma,
@@ -1372,37 +1380,38 @@ gpu_backward_dispatcher::dispatch_conv_backward_decomposed_gpu(
     print(MES::_log, "<DECOMPOSED_BWD> === 开始 decomposed backward === IC={} OC={} H={} W={} K={} S={} P={} OH={} OW={} B={} act={}",
           in_channels, out_channels, height, width, kernel_size, stride, padding, out_height, out_width, batch, act_type);
 
-    // 1. BN backward: grad_output → grad_bn_output
-    print(MES::_log, "<DECOMPOSED_BWD> [1/3] BN backward 开始, grad_output buffer={} host_size={}",
-          grad_output.buffer ? (void*)grad_output.buffer.get() : nullptr, grad_output.host_data.size());
-    auto grad_bn = dispatch_bn_backward_gpu(
-        input, grad_output, gamma, mean, var,
-        batch, out_channels, height * width, bn_epsilon);
-    if (!grad_bn.ok()) {
-        print(MES::_err, "<DECOMPOSED_BWD> [1/3] BN backward 失败!");
-        return result<decomposed_conv_backward_gpu_result>::failure(grad_bn.error());
-    }
-    print(MES::_log, "<DECOMPOSED_BWD> [1/3] BN backward 完成, grad_bn buffer={} host_size={}",
-          grad_bn.value().buffer ? (void*)grad_bn.value().buffer.get() : nullptr, grad_bn.value().host_data.size());
-
-    // 2. Activation backward: grad_bn → grad_act
-    print(MES::_log, "<DECOMPOSED_BWD> [2/3] Activation backward 开始, act_type={}", act_type);
+    // 链：y = Act(BN(Conv(x)))
+    // 1. Activation backward: grad_output → grad_bn_output（需要 activation 输入 = bn_output）
+    print(MES::_log, "<DECOMPOSED_BWD> [1/3] Activation backward 开始, act_type={}", act_type);
     auto grad_act = dispatch_activation_backward_gpu(
-        input, grad_bn.value(), batch * out_channels * height * width, act_type);
+        bn_output, grad_output, batch * out_channels * height * width, act_type);
     if (!grad_act.ok()) {
-        print(MES::_err, "<DECOMPOSED_BWD> [2/3] Activation backward 失败!");
+        print(MES::_err, "<DECOMPOSED_BWD> [1/3] Activation backward 失败!");
         return result<decomposed_conv_backward_gpu_result>::failure(grad_act.error());
     }
-    print(MES::_log, "<DECOMPOSED_BWD> [2/3] Activation backward 完成, grad_act buffer={} host_size={}",
+    print(MES::_log, "<DECOMPOSED_BWD> [1/3] Activation backward 完成, grad_act buffer={} host_size={}",
           grad_act.value().buffer ? (void*)grad_act.value().buffer.get() : nullptr, grad_act.value().host_data.size());
 
-    // 3. Conv backward (纯 GEMM): grad_act → grad_input + grad_weights + grad_bias
-    print(MES::_log, "<DECOMPOSED_BWD> [3/3] Conv backward 开始, input buffer={} weights buffer={} grad_act buffer={}",
-          input.buffer ? (void*)input.buffer.get() : nullptr,
+    // 2. BN backward: grad_act → grad_bn_input（需要 BN 输入 = bn_input + batch stats）
+    print(MES::_log, "<DECOMPOSED_BWD> [2/3] BN backward 开始, bn_input buffer={} host_size={}",
+          bn_input.buffer ? (void*)bn_input.buffer.get() : nullptr, bn_input.host_data.size());
+    auto grad_bn = dispatch_bn_backward_gpu(
+        bn_input, grad_act.value(), gamma, mean, var,
+        batch, out_channels, height * width, bn_epsilon);
+    if (!grad_bn.ok()) {
+        print(MES::_err, "<DECOMPOSED_BWD> [2/3] BN backward 失败!");
+        return result<decomposed_conv_backward_gpu_result>::failure(grad_bn.error());
+    }
+    print(MES::_log, "<DECOMPOSED_BWD> [2/3] BN backward 完成, grad_bn buffer={} host_size={}",
+          grad_bn.value().buffer ? (void*)grad_bn.value().buffer.get() : nullptr, grad_bn.value().host_data.size());
+
+    // 3. Conv backward (纯 GEMM): grad_bn → grad_input + grad_weights + grad_bias
+    print(MES::_log, "<DECOMPOSED_BWD> [3/3] Conv backward 开始, input buffer={} weights buffer={} grad_bn buffer={}",
+          conv_input.buffer ? (void*)conv_input.buffer.get() : nullptr,
           weights.buffer ? (void*)weights.buffer.get() : nullptr,
-          grad_act.value().buffer ? (void*)grad_act.value().buffer.get() : nullptr);
+          grad_bn.value().buffer ? (void*)grad_bn.value().buffer.get() : nullptr);
     auto conv_r = dispatch_conv2d_backward_gpu(
-        input, weights, grad_act.value(),
+        conv_input, weights, grad_bn.value(),
         batch, in_channels, out_channels,
         height, width, kernel_size, stride, padding,
         out_height, out_width);

@@ -135,6 +135,16 @@ public:
         gpu_tensor& normalized_out,
         int num_features, int element_count, int spatial_size, int batch_size, float epsilon
     );
+
+    // 重建 BN 输出（Activation 输入）：out = gamma * normalized + beta
+    // 供 backward 的 activation 梯度链使用（Act backward 需要 activation 输入）
+    result<void> dispatch_bn_output_gpu(
+        const gpu_tensor& normalized,
+        const gpu_tensor& gamma,
+        const gpu_tensor& beta,
+        gpu_tensor& output,
+        int num_features, int element_count, int spatial_size
+    );
     
     // 上传权重到 GPU（永久缓存，训练期间不下载）
     result<gpu_tensor> upload_weights_persistent(const std::vector<float>& weights);
@@ -754,6 +764,47 @@ gpu_forward_dispatcher::dispatch_batch_stats_forward(
 
     if (!ok.ok()) {
         print(MES::_war, "<GPU_Forward_Dispatcher> batch_stats_forward_gpu失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<void>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+
+    stats_.total_dispatches++;
+    return result<void>::success();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// BN 输出重建 — bn_out = gamma * normalized + beta（Activation 的输入）
+// ═══════════════════════════════════════════════════════════════════════════
+inline result<void>
+gpu_forward_dispatcher::dispatch_bn_output_gpu(
+    const gpu_tensor& normalized,
+    const gpu_tensor& gamma,
+    const gpu_tensor& beta,
+    gpu_tensor& output,
+    int num_features, int element_count, int spatial_size) {
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+
+    gpu_tensor& norm_mut = const_cast<gpu_tensor&>(normalized);
+    gpu_tensor& gamma_mut = const_cast<gpu_tensor&>(gamma);
+    gpu_tensor& beta_mut = const_cast<gpu_tensor&>(beta);
+    gpu_tensor& out_mut = const_cast<gpu_tensor&>(output);
+
+    auto ok = execute_shader(shaders::get_bn_output_shader(), "bn_output",
+        {static_cast<uint32_t>(num_features), static_cast<uint32_t>(element_count),
+         static_cast<uint32_t>(spatial_size)},
+        bindings,
+        {&norm_mut, &gamma_mut, &beta_mut, &out_mut},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>((element_count + 255) / 256), 256, 1, 1, 1, 1), 256);
+
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_Forward_Dispatcher> bn_output_gpu失败: {}", ok.error_string());
         stats_.cpu_fallbacks++;
         return result<void>::failure(network_error::gpu_unavailable, ok.error_string());
     }

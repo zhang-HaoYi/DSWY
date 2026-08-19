@@ -93,6 +93,8 @@ public:
     bool has_conv_heads() const { return conv_heads_initialized_; }
     // 保存前向输入供 backward 使用（在 prepare_fn 单线程中调用）
     void save_feature_maps(const std::vector<aligned_vector<float>>& maps) { saved_feature_maps_ = maps; }
+    const std::vector<aligned_vector<float>>& get_saved_feature_maps() const { return saved_feature_maps_; }
+    bool has_saved_feature_maps() const { return !saved_feature_maps_.empty(); }
     
     // 设置输入形状（多尺度）
     void set_input_shapes(

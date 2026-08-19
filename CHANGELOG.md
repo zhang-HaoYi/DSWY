@@ -2,8 +2,27 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.10
-**更新日期**: 2026-08-18
+**最新版本**: 1.13.11
+**更新日期**: 2026-08-19
+
+---
+
+## [2026-08-19] - **GL加速链数据流转修复：backward数学链完整化 + 回退链崩溃修复 + GPU失败日志细化**
+
+### 🐛 Bug修复
+- **顶层CONV backward 缺 Activation+BN 梯度链（Critical 1）**：backward 原直接 `dispatch_conv2d_backward_gpu`（纯 conv backward），forward 却是 fused（GEMM+BN+Activation）——梯度未经激活导数、未经 BN 反向传播。修复：完整三步链 Activation backward → BN backward（batch stats）→ Conv backward，仅下载 grad_weights/grad_bias 落 CPU，grad_input 保留 GPU 链
+- **decomposed backward 数学缺陷**：`dispatch_conv_backward_decomposed_gpu` 原把 conv 输入同时当作 BN 输入和 Activation 输入（数学错误），且 mean/var 用 running stats 而非 batch stats。修复：签名增加 `bn_input`（gemm_pre_bn）与 `bn_output`（Act 输入）参数，内部正确三步（Act→BN→Conv），BN backward 使用 forward 阶段 `dispatch_batch_stats_forward` 计算的 batch stats
+- **新增 BN_OUTPUT shader**：`bn_output_gl.h` 重建 BN 输出（bn_out = gamma * normalized + beta），供 backward 的 activation 链使用；forward dispatcher 新增 `dispatch_bn_output_gpu`
+- **GPU梯度链 assign 覆盖多消费者梯度（Critical 2）**：C2F/SPPF/UPSAMPLE/CONCAT 分支从 GPU 链下载梯度时原为 `assign` 覆盖，YOLOv8 中 C2F(4) 等被 CONCAT×2+CONV 多消费者消费时丢失其他路径贡献。修复：改为累加（`+=`，大小不匹配才覆盖）
+- **DETECT backward 空占位 feature maps（Critical 3）**：backward 从 workspace saved_output 重建 feature maps，GPU 成功层在 saved 中是空占位 → 空 vector 越界。修复：优先复用 forward 阶段 `save_feature_maps` 保存的数据（零传输），缺失时才从 `fwd_output_gpu_cache_` 下载
+- **GL forward 全回退链根因**：SPPF GPU 加速成功后输出留在 CPU（CV2 是 CPU conv），未 upload 回 GPU → UPSAMPLE 无 GPU 输入 → 全链 CPU 回退。修复：SPPF GPU 成功后输出 upload 回 GPU 并保存 `fwd_output_gpu_cache_`
+- **SPPF backward 崩溃**：GL 链 forward 走 GPU 内联路径不设置 `sppf->input`，backward 重跑 `forward_cpu(this->input)` 输入为空 → conv 输入大小不匹配 ERR → 空数据崩溃。修复：forward 时保存 `sppf->input = get_cpu_input()`（复用已获取数据，零额外传输），backward 按 最少传输 顺序取数：saved → GPU cache 下载
+- **backward 剥离 workspace 残留**：workspace 是失败构建残留，GL 链已剥离——CONV GPU 路径数据补充、CONV CPU fallback 数据获取、DETECT backward 全部改为从 `saved_layer_outputs_`（CPU 数据，零传输）+ `fwd_*_gpu_cache_`（GPU 数据）获取，不再依赖 workspace
+
+### 📊 影响
+- **训练可跑通**：GL 4batch（4图）训练一轮 32s（CPU 40s），首次反超 CPU；修复前 GL 训练在 backward 阶段崩溃
+- **最少传输原则落地**：下载仅在「GPU 回退 CPU」或「CPU 算子取前层 CPU 数据失败」时触发；forward/backward 全程复用已下载数据
+- 性能数据待多轮训练验证 loss 收敛差距
 
 ---
 
