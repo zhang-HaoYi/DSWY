@@ -7,6 +7,19 @@
 
 ---
 
+## [2026-08-19] (2) - **bitmap_manager 滑动窗口平滑：解决动态负载切片数波动过大**
+
+### 🐛 Bug修复
+- **bitmap_manager 切片数波动过大**：原 `decide_subtask_count` 直接读 `pending_intra_tasks_` 瞬时值做削减决策，负载稍有变化就触发减半/减25%，导致切片数频繁抖动。修复：新增 `pending_intra_avg()` 滑动窗口（5次采样环形缓冲），削减决策改用窗口均值（平滑毛刺），恢复决策仍用瞬时值（负载降下来立即恢复）
+- **dag_scheduler 动态微调同步平滑**：`submit_node` 中每8次提交的负载检查从 `pending_intra_tasks()` 改为 `pending_intra_avg()`，避免 DAG 层面的切片数振荡
+
+### 📊 影响
+- 削减用均值（稳）：需累积5次采样均值超阈值才触发削减，过滤瞬时毛刺
+- 恢复用瞬时值（快）：`intra_pending <= core` 立即恢复全量切片
+- 所有6项 `test_dag_adaptive_slicing` 测试通过，`test_ai_network` 全量通过
+
+---
+
 ## [2026-08-19] - **GL加速链数据流转修复：backward数学链完整化 + 回退链崩溃修复 + GPU失败日志细化**
 
 ### 🐛 Bug修复

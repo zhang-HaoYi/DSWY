@@ -226,7 +226,7 @@ YOLOv8 训练的 forward/backward/weight_update 三阶段全部基于 DAG 调度
 |------|------|
 | `ai_scheduler` (singleton) | 纯策略层，包装 `thread::pool`；提供 `submit_inter()`/`submit_intra()` |
 | `dag_scheduler` | 非阻塞 Continuation 模式 DAG 执行引擎；init → set_node_fn → execute → wait |
-| `bitmap_manager` | 负载监控；`on_task_submitted/completed` 原子计数；`decide_subtask_count()` 自适应切片 |
+| `bitmap_manager` | 负载监控；`on_task_submitted/completed` 原子计数；`pending_intra_avg()` 滑动窗口均值；`decide_subtask_count()` 自适应切片 |
 
 ### 执行流程
 
@@ -255,7 +255,7 @@ dag_scheduler::execute()
 
 1. **CAS 原子提交**：每个节点通过 `pending_subtasks.compare_exchange_strong(0, -1)` 确保只提交一次
 2. **非阻塞 Continuation**：inter-op 提交 subtask 后立即返回，最后一个 subtask 自动触发 `on_node_complete`
-3. **负载感知切片**：`bitmap_manager::decide_subtask_count(out_channels)` 根据 `pending_intra_tasks_` 动态调整切片数，防止队列过深
+3. **负载感知切片**：`bitmap_manager::decide_subtask_count(out_channels)` 根据 `pending_intra_tasks_` 的滑动窗口均值（5次采样）动态调整切片数，削减用均值（稳），恢复用瞬时值（快），防止队列过深
 4. **梯度路由**：backward 函数通过 `route_gradient_to_prereqs(li, batch_size, grad)` 直接传 grad_input 路由，不写 `grad_buffers_[li]`，避免 size 不匹配时覆盖
 
 ### YOLOv8 三阶段 DAG

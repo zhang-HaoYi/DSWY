@@ -203,19 +203,20 @@ void dag_scheduler::submit_node(std::shared_ptr<shared_state> state,
 
         // 每 8 次提交检查一次（count & 7 == 0）
         if ((count & 7) == 0) {
+            // 削减用均值（稳），恢复用瞬时值（快）
+            size_t avg_pending = state->bitmap_->pending_intra_avg();
             size_t pending = state->bitmap_->pending_intra_tasks();
             size_t core = state->bitmap_->core_threads();
 
             int new_effective;
-            if (pending > core * 3) {
-                // 堆积严重：减少到一半
+            // 削减用均值：平滑波动
+            if (avg_pending > core * 3) {
                 new_effective = std::max(1, node->num_subtasks / 2);
-            } else if (pending > core * 2) {
-                // 中度堆积：减少 25%
+            } else if (avg_pending > core * 2) {
                 new_effective = std::max(1, node->num_subtasks * 3 / 4);
             } else {
-                // 负载正常：恢复全量
-                new_effective = node->num_subtasks;
+                // 恢复用瞬时值：负载降下来立即恢复全量
+                new_effective = (pending <= core) ? node->num_subtasks : node->effective_subtasks.load(std::memory_order_relaxed);
             }
 
             // 原子写，其他线程读到的要么是旧值要么是新值

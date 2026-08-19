@@ -164,6 +164,7 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.17.0 | 2026-08-19 | bitmap_manager 滑动窗口平滑：`pending_intra_avg()` 5次采样均值平滑削减决策，恢复仍用瞬时值；dag_scheduler 同步改用窗口均值 |
 | 1.16.0 | 2026-08-17 | 32字节内存对齐重构：aligned_allocator分配器模板、aligned_vector类型别名、全面替换所有计算向量（conv/dense/norm/loss/optimizer + YOLOv8兼容层）、GEMM/im2col AVX运行时对齐检测兜底 |
 | 1.15.0 | 2026-08-11 | train_batch() API 抽离：从 yolov8_network::train() 提取单 batch 训练逻辑（forward→loss→backward→update），旧 train() 标记 deprecated；train_loop 流式架构重构：直接调 train_batch() 避免 epoch/batch 双重循环；epoch/batch 日志分层输出；train_result 新增 fwd_time_seconds/bwd_time_seconds；epoch_display_total_ 全局 epoch 显示 |
 | 1.14.0 | 2026-08-11 | 模型保存格式路由：YOLOv8支持.pt格式保存（魔数YOLOV8PT+元数据+权重二进制）；`full_training_config`新增`model_format`/`save_formats`字段；`yolov8_network::save/load`根据文件扩展名自动路由 |
@@ -325,7 +326,8 @@ state->bitmap_->on_task_completed(task_tag::INTRA_OP);   // 完成后
 
 **并发控制原理**：
 - `pending_intra_tasks_` 原子计数器追踪池中堆积的 intra-op 任务数
-- 当堆积超过阈值时，`decide_subtask_count()` 自动削减切片数，避免线程池过载到 max_threads
+- **滑动窗口平滑**（v1.17.0）：`pending_intra_avg()` 维护 5 次采样的环形缓冲，削减决策使用窗口均值（避免毛刺触发频繁调整），恢复决策使用瞬时值（负载降下来立即恢复）
+- 当均值超过阈值时，`decide_subtask_count()` 自动削减切片数，避免线程池过载到 max_threads
 - 线程池层面也有临时线程扩展（max_threads = core_threads × 2），bitmap 提供软件层面的提前控制
 
 ### NDJSON 训练集兼容（v1.1.0）

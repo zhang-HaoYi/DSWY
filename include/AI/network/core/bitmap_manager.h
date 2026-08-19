@@ -37,6 +37,9 @@ public:
     size_t pending_inter_tasks() const { return pending_inter_tasks_.load(std::memory_order_relaxed); }
     size_t pending_intra_tasks() const { return pending_intra_tasks_.load(std::memory_order_relaxed); }
 
+    // 获取 intra 待处理任务的滑动窗口均值（用于平滑负载判断）
+    size_t pending_intra_avg() const;
+
     // 获取核心线程数
     size_t core_threads() const { return core_threads_; }
 
@@ -59,6 +62,12 @@ private:
     // 负载追踪（仅计数，不控制线程角色）
     std::atomic<size_t> pending_inter_tasks_{0};
     std::atomic<size_t> pending_intra_tasks_{0};
+
+    // 滑动窗口（仅用于削减决策，恢复仍用瞬时值）
+    static constexpr size_t WINDOW_SIZE = 5;
+    mutable size_t pending_history_[WINDOW_SIZE] = {};
+    mutable size_t history_index_ = 0;
+    mutable size_t history_sum_ = 0;
 };
 
 } // namespace core

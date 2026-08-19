@@ -38,6 +38,18 @@ void bitmap_manager::on_task_submitted(task_tag submitted_tag) {
     }
 }
 
+size_t bitmap_manager::pending_intra_avg() const {
+    size_t intra_pending = pending_intra_tasks_.load(std::memory_order_relaxed);
+
+    // 更新滑动窗口
+    history_sum_ -= pending_history_[history_index_];
+    pending_history_[history_index_] = intra_pending;
+    history_sum_ += intra_pending;
+    history_index_ = (history_index_ + 1) % WINDOW_SIZE;
+
+    return history_sum_ / WINDOW_SIZE;
+}
+
 int bitmap_manager::decide_subtask_count(int out_channels, int batch_size, int spatial_size) const {
     // 除零保护：core_threads_ 为 0 时返回 1
     if (core_threads_ == 0) return 1;
@@ -51,17 +63,25 @@ int bitmap_manager::decide_subtask_count(int out_channels, int batch_size, int s
     int min_work_per_slice = static_cast<int>(core_threads_) * 512;  // 每线程最少512个float
     int max_slices = std::max(1, total_elements / min_work_per_slice);
 
-    // 3. 取两者较小值
-    int slices = std::min(base_slices, max_slices);
+    // 3. 取两者较小值（静态约束结果，用于恢复基准）
+    int static_slices = std::min(base_slices, max_slices);
+    int slices = static_slices;
 
-    // 4. 原有intra堆积调整（保留）
+    // 4. 滑动窗口平滑：削减用均值（稳），恢复用瞬时值（快）
     size_t intra_pending = pending_intra_tasks_.load(std::memory_order_relaxed);
     size_t core = core_threads_;
 
-    if (intra_pending > core * 4) {
+    // 削减用均值：平滑波动，避免频繁调整
+    size_t avg_pending = pending_intra_avg();
+    if (avg_pending > core * 4) {
         slices = std::max(1, slices / 2);
-    } else if (intra_pending > core * 2) {
+    } else if (avg_pending > core * 2) {
         slices = std::max(1, slices * 3 / 4);
+    }
+
+    // 恢复用瞬时值：负载降下来立即恢复到静态约束值
+    if (intra_pending <= core) {
+        slices = static_slices;
     }
 
     return slices;

@@ -87,6 +87,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - **bitmap_manager 负载感知全线接入**：已完成，dag_scheduler 集成 bitmap、decide_subtask_count 全线启用（forward/backward/权重更新）
   - 解决了 dag_scheduler 跳过 ai_scheduler 导致 bitmap 无感知的问题
   - 从"死代码"变为核心切片决策函数，根据 pending_intra 堆积自动削减切片数
+  - **滑动窗口平滑**（v1.17.0）：`pending_intra_avg()` 5次采样均值平滑削减决策，恢复仍用瞬时值；dag_scheduler 同步改用窗口均值
   - 所有 7 项测试通过，test_yolov8 编译零错误
 
 - **DAG workspace 重构 + backward 全链路修复**：已完成

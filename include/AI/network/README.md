@@ -123,11 +123,11 @@ scheduler.wait_all();
 
 **核心组件：**
 - `ai_task_token<T>`：任务令牌，包装 `thread::task_token<T>`，接口保持兼容
-- `bitmap_manager`：位图管理器，纯负载监控（追踪 pending_intra_tasks，提供 `decide_subtask_count()` 负载感知切片决策）
+- `bitmap_manager`：位图管理器，纯负载监控（追踪 pending_intra_tasks，提供 `pending_intra_avg()` 滑动窗口均值和 `decide_subtask_count()` 负载感知切片决策）
 
 **设计原则：**
 - **纯策略层**：不创建任何线程，所有任务委托给 `thread::pool.submit()`
-- **负载感知**：bitmap_manager 根据 pending_intra 堆积程度动态调整切片数
+- **负载感知**：bitmap_manager 根据 pending_intra 堆积程度（滑动窗口均值平滑）动态调整切片数，削减用均值（稳），恢复用瞬时值（快）
 - **非阻塞**：dag_scheduler 使用 CAS 门控 + 局部计数器，提交后立即返回
 - **无角色隔离**：所有任务平等提交到物理线程池，工作线程自然分流
 
@@ -158,7 +158,8 @@ sched.wait();
 
 **动态切片优化：**
 - **静态约束**：`bitmap_manager::decide_subtask_count(out_channels, batch_size, spatial_size)` 根据批次大小和空间尺寸动态调整切片数
-- **实时微调**：`submit_node` 中每 8 次提交检查一次 `pending_intra_tasks`，堆积时自动减少切片数
+- **滑动窗口平滑**：`pending_intra_avg()` 维护 5 次采样的环形缓冲，削减用均值（稳），恢复用瞬时值（快）
+- **实时微调**：`submit_node` 中每 8 次提交检查一次 `pending_intra_avg()`，均值超阈值时自动减少切片数
 - **去中心化**：每个节点独立决策，`submit_count` + `effective_subtasks` 原子字段
 
 ### 线程池初始化规范
