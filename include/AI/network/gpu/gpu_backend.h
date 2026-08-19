@@ -90,9 +90,10 @@ inline gpu_backend_type select_best_backend() {
 }
 
 // GPU 缓冲区
+// 使用 shared_ptr 支持共享 GPU buffer（forward 保存到 cache，backward 直接使用）
 class gpu_tensor {
 public:
-    std::unique_ptr<rhi::buffer> buffer;
+    std::shared_ptr<rhi::buffer> buffer;
     size_t element_count = 0;
     std::vector<float> host_data;
 
@@ -117,8 +118,29 @@ public:
         return *this;
     }
 
-    gpu_tensor(const gpu_tensor&) = delete;
-    gpu_tensor& operator=(const gpu_tensor&) = delete;
+    gpu_tensor(const gpu_tensor& other) noexcept
+        : buffer(other.buffer),
+          element_count(other.element_count),
+          host_data(other.host_data)
+    {
+    }
+
+    gpu_tensor& operator=(const gpu_tensor& other) noexcept {
+        if (this != &other) {
+            buffer = other.buffer;
+            element_count = other.element_count;
+            host_data = other.host_data;
+        }
+        return *this;
+    }
+
+    // 共享 GPU buffer（不复制 host_data）
+    gpu_tensor share_buffer() const {
+        gpu_tensor result;
+        result.buffer = buffer;
+        result.element_count = element_count;
+        return result;
+    }
 
     size_t size_bytes() const { return element_count * sizeof(float); }
 };

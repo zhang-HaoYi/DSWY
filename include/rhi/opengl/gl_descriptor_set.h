@@ -48,9 +48,16 @@ namespace opengl {
                 data.type = write.type;
                 data.binding = write.binding;
                 data.array_element = write.array_element;
-                
+
                 if (std::holds_alternative<std::unique_ptr<buffer>*>(write.resource)) {
                     auto* buf_ptr = std::get<std::unique_ptr<buffer>*>(write.resource);
+                    if (buf_ptr && *buf_ptr) {
+                        data.buffer = dynamic_cast<gl_buffer*>(buf_ptr->get());
+                    }
+                }
+                // shared_ptr 版本：用于 forward/backward 共用 GPU buffer 的场景
+                else if (std::holds_alternative<std::shared_ptr<buffer>*>(write.resource)) {
+                    auto* buf_ptr = std::get<std::shared_ptr<buffer>*>(write.resource);
                     if (buf_ptr && *buf_ptr) {
                         data.buffer = dynamic_cast<gl_buffer*>(buf_ptr->get());
                     }
@@ -67,7 +74,7 @@ namespace opengl {
                         data.sampler = dynamic_cast<gl_sampler*>(samp_ptr->get());
                     }
                 }
-                
+
                 m_bindings[write.binding] = std::move(data);
             }
         }

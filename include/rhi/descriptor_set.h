@@ -54,9 +54,15 @@ namespace rhi {
         descriptor_type type;
         uint32_t binding;
         uint32_t array_element;
-        
+
+        // 【设计说明】variant 包含 unique_ptr 和 shared_ptr 两种指针类型：
+        // - unique_ptr*: 原有接口，适用于独占所有权的 buffer（如临时 dispatch buffer）
+        // - shared_ptr*: 新增接口，适用于共享所有权的 buffer（如 forward/backward 共用的 GPU buffer）
+        //   典型场景：forward_gpu_sequential 将 GPU buffer 保存到 fwd_output_gpu_cache_，
+        //   backward_sequential 直接使用同一个 GPU buffer，避免 CPU↔GPU 双重传输
         std::variant<
             std::unique_ptr<buffer>*,
+            std::shared_ptr<buffer>*,
             std::unique_ptr<texture>*,
             std::unique_ptr<sampler>*,
             std::nullptr_t

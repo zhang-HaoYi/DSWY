@@ -234,8 +234,8 @@ namespace rhi {
             return true;
         }
 
-        // 绑定缓冲区到指定绑定点
-        void bind_buffer(uint32_t binding, std::unique_ptr<buffer>* buffer, 
+        // 绑定缓冲区到指定绑定点（unique_ptr 版本，独占所有权）
+        void bind_buffer(uint32_t binding, std::unique_ptr<buffer>* buffer,
                         descriptor_type type = descriptor_type::storage_buffer) {
             if (!descriptor_set_) {
                 print(MES::_war, "<ComputeDispatcher> 描述符集未创建，无法绑定缓冲区");
@@ -256,6 +256,31 @@ namespace rhi {
             }
 
             print(MES::_log, "<ComputeDispatcher> 绑定缓冲区: binding=" + std::to_string(binding));
+        }
+
+        // 绑定缓冲区到指定绑定点（shared_ptr 版本，共享所有权）
+        // 用于 forward/backward 共用 GPU buffer 的场景，避免 CPU↔GPU 双重传输
+        void bind_buffer(uint32_t binding, std::shared_ptr<buffer>* buffer,
+                        descriptor_type type = descriptor_type::storage_buffer) {
+            if (!descriptor_set_) {
+                print(MES::_war, "<ComputeDispatcher> 描述符集未创建，无法绑定缓冲区");
+                return;
+            }
+
+            descriptor_write write;
+            write.type = type;
+            write.binding = binding;
+            write.array_element = 0;
+            write.resource = buffer;
+
+            descriptor_set_->write({write});
+
+            // 记录 storage buffer，dispatch 后需要 UAV barrier 保证写可见
+            if (type == descriptor_type::storage_buffer && buffer && *buffer) {
+                bound_storage_buffers_.push_back(buffer->get());
+            }
+
+            print(MES::_log, "<ComputeDispatcher> 绑定缓冲区(shared): binding=" + std::to_string(binding));
         }
 
         // 绑定纹理到指定绑定点

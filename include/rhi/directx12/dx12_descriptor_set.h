@@ -111,6 +111,19 @@ namespace directx12 {
                         }
                     }
                 }
+                // shared_ptr 版本：用于 forward/backward 共用 GPU buffer 的场景
+                else if (std::holds_alternative<std::shared_ptr<buffer>*>(write.resource)) {
+                    auto* buf_ptr = std::get<std::shared_ptr<buffer>*>(write.resource);
+                    if (buf_ptr && *buf_ptr) {
+                        data.buffer = dynamic_cast<dx12_buffer*>(buf_ptr->get());
+                        if (!data.buffer) {
+                            data.staging_buffer = dynamic_cast<dx12_staging_buffer*>(buf_ptr->get());
+                            print(MES::_log, "<DX12_DS> 绑定 staging_buffer(shared) 到 binding=" + std::to_string(write.binding));
+                        } else {
+                            print(MES::_log, "<DX12_DS> 绑定 dx12_buffer(shared) 到 binding=" + std::to_string(write.binding));
+                        }
+                    }
+                }
                 else if (std::holds_alternative<std::unique_ptr<texture>*>(write.resource)) {
                     auto* tex_ptr = std::get<std::unique_ptr<texture>*>(write.resource);
                     if (tex_ptr && *tex_ptr) {
