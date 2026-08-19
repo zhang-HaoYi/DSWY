@@ -2203,8 +2203,11 @@ yolov8_network::forward_gpu_sequential(
                 }
                 auto b_it = weights_gpu_cache_.find(li + 10000); // bias 用 li+10000 作 key
                 if (b_it == weights_gpu_cache_.end()) {
-                    auto bb = bwd_disp.create_and_upload_cached(
-                        std::vector<float>(conv->bias.begin(), conv->bias.end()));
+                    std::vector<float> bias_data(conv->bias.begin(), conv->bias.end());
+                    // BN 模式下 conv bias 为"幽灵参数"（CPU 侧跳过，conv_layer.cpp:246-248）：
+                    // GPU 融合 shader sum = b[oc] + GEMM 会误加 bias → 上传 0 对齐 CPU 语义
+                    if (conv->use_bn && conv->bn) std::fill(bias_data.begin(), bias_data.end(), 0.0f);
+                    auto bb = bwd_disp.create_and_upload_cached(bias_data);
                     if (bb.ok()) b_it = weights_gpu_cache_.emplace(li + 10000, std::move(bb.value())).first;
                 }
 
@@ -2274,6 +2277,29 @@ yolov8_network::forward_gpu_sequential(
                         g_it != weights_gpu_cache_.end() && bt_it != weights_gpu_cache_.end() &&
                         rm_it != weights_gpu_cache_.end() && rv_it != weights_gpu_cache_.end()) {
                         // 优化：使用dual output shader，同时输出final result和pre-BN GEMM结果
+                        // BN 训练语义：融合 shader 归一化统计量改绑 batch stats（dispatcher 内部
+                        // 先对 pre-BN GEMM 输出算 batch stats 再重归一化），与 CPU norm_layer 一致；
+                        // mean/var/std_dev/normalized/bn_output 写入 bn 状态 buffer 供 backward 使用
+
+                        // 确保 BN 状态 GPU buffer 已分配（batch stats 产物）
+                        int spatial_size = conv->output_height * conv->output_width;
+                        int element_count = batch_size * conv->out_channels * spatial_size;
+                        if (conv->bn->normalized_gpu.host_data.size() != static_cast<size_t>(element_count)) {
+                            conv->bn->normalized_gpu = fwd_disp.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
+                        }
+                        if (conv->bn->std_dev_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
+                            conv->bn->std_dev_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
+                        }
+                        if (conv->bn->mean_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
+                            conv->bn->mean_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
+                        }
+                        if (conv->bn->var_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
+                            conv->bn->var_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
+                        }
+                        if (conv->bn->bn_output_gpu.host_data.size() != static_cast<size_t>(element_count)) {
+                            conv->bn->bn_output_gpu = fwd_disp.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
+                        }
+
                         auto dual_result = fwd_disp.dispatch_conv2d_forward_fused_dual_output(
                             gpu_data.value(), w_it->second, b_it->second,
                             g_it->second, bt_it->second, rm_it->second, rv_it->second,
@@ -2281,66 +2307,35 @@ yolov8_network::forward_gpu_sequential(
                             conv->input_height, conv->input_width,
                             conv->kernel_size, conv->stride, conv->padding,
                             conv->output_height, conv->output_width,
-                            true, static_cast<int>(conv->act_type), conv->bn->epsilon);
+                            true, static_cast<int>(conv->act_type), conv->bn->epsilon,
+                            &conv->bn->mean_gpu, &conv->bn->var_gpu, &conv->bn->std_dev_gpu,
+                            &conv->bn->normalized_gpu, &conv->bn->bn_output_gpu);
                         if (dual_result.ok()) {
                             auto& [final_result, gemm_pre_bn] = dual_result.value();
                             r = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(
                                 std::move(final_result));
-                            
+
                             // 保存 pre-BN GEMM 输出（BN 输入）供 backward 使用
                             conv->gemm_pre_bn_gpu = gemm_pre_bn;
-                            
-                            // 计算batch statistics（GPU）供backward使用
-                            int spatial_size = conv->output_height * conv->output_width;
-                            int element_count = batch_size * conv->out_channels * spatial_size;
-                            
-                            // 确保GPU buffer已分配
-                            if (conv->bn->normalized_gpu.host_data.size() != static_cast<size_t>(element_count)) {
-                                conv->bn->normalized_gpu = fwd_disp.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
-                            }
-                            if (conv->bn->std_dev_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
-                                conv->bn->std_dev_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
-                            }
-                            if (conv->bn->mean_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
-                                conv->bn->mean_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
-                            }
-                            if (conv->bn->var_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
-                                conv->bn->var_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
-                            }
-                            
-                            // GPU计算batch statistics
-                            auto stats_result = fwd_disp.dispatch_batch_stats_forward(
-                                gemm_pre_bn, conv->bn->mean_gpu, conv->bn->var_gpu, conv->bn->std_dev_gpu, conv->bn->normalized_gpu,
-                                conv->out_channels, element_count, spatial_size, batch_size, conv->bn->epsilon);
-                            
-                            if (!stats_result.ok()) {
-                                print(MES::_war, "[fwd_gpu_seq] CONV[{}] batch_stats_forward_gpu失败, 回退CPU计算", li);
-                                // GPU计算失败，回退CPU
-                                std::vector<float> gemm_cpu;
-                                fwd_disp.download_tensor(gemm_pre_bn, gemm_cpu);
-                                AI::network::core::aligned_vector<float> gemm_aligned(gemm_cpu.begin(), gemm_cpu.end());
-                                conv->bn->forward(gemm_aligned, batch_size, spatial_size);
-                            } else {
-                                // 重建 BN 输出（= Activation 输入）供 backward 的 activation 链使用
-                                if (conv->bn->bn_output_gpu.host_data.size() != static_cast<size_t>(element_count)) {
-                                    conv->bn->bn_output_gpu = fwd_disp.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
+
+                            // running stats CPU 侧指数滑动更新（momentum 与 CPU 默认 0.1 一致，
+                            // 时序与 CPU 每 batch forward 后更新完全一致，norm_layer.cpp:74-77）
+                            std::vector<float> mean_cpu, var_cpu;
+                            if (fwd_disp.download_tensor(conv->bn->mean_gpu, mean_cpu).ok()
+                                && fwd_disp.download_tensor(conv->bn->var_gpu, var_cpu).ok()
+                                && mean_cpu.size() >= static_cast<size_t>(conv->out_channels)) {
+                                float mnt = conv->bn->momentum;
+                                for (int f = 0; f < conv->out_channels; ++f) {
+                                    conv->bn->running_mean[f] = (1.0f - mnt) * conv->bn->running_mean[f] + mnt * mean_cpu[f];
+                                    conv->bn->running_var[f]  = (1.0f - mnt) * conv->bn->running_var[f]  + mnt * var_cpu[f];
                                 }
-                                auto bn_out_result = fwd_disp.dispatch_bn_output_gpu(
-                                    conv->bn->normalized_gpu, g_it->second, bt_it->second, conv->bn->bn_output_gpu,
-                                    conv->out_channels, element_count, spatial_size);
-                                if (!bn_out_result.ok()) {
-                                    print(MES::_war, "[fwd_gpu_seq] CONV[{}] bn_output_gpu失败, 回退CPU", li);
-                                    std::vector<float> norm_cpu;
-                                    fwd_disp.download_tensor(conv->bn->normalized_gpu, norm_cpu);
-                                    std::vector<float> gamma_cpu(g_it->second.host_data.begin(), g_it->second.host_data.end());
-                                    std::vector<float> beta_cpu(bt_it->second.host_data.begin(), bt_it->second.host_data.end());
-                                    std::vector<float> out_cpu(element_count, 0.0f);
-                                    for (int i = 0; i < element_count; ++i) {
-                                        int f = (i / spatial_size) % conv->out_channels;
-                                        out_cpu[i] = gamma_cpu[f] * norm_cpu[i] + beta_cpu[f];
-                                    }
-                                    conv->bn->bn_output_gpu = fwd_disp.upload_tensor(out_cpu).value();
-                                }
+                                // 回传 GPU cache（保持与 CPU 模型状态一致，供推理/后续轮次使用）
+                                auto rm_up = bwd_disp.create_and_upload_cached(
+                                    std::vector<float>(conv->bn->running_mean.begin(), conv->bn->running_mean.end()));
+                                if (rm_up.ok()) weights_gpu_cache_[li + 40000] = std::move(rm_up.value());
+                                auto rv_up = bwd_disp.create_and_upload_cached(
+                                    std::vector<float>(conv->bn->running_var.begin(), conv->bn->running_var.end()));
+                                if (rv_up.ok()) weights_gpu_cache_[li + 50000] = std::move(rv_up.value());
                             }
                         }
                     } else {
@@ -2454,8 +2449,10 @@ yolov8_network::forward_gpu_sequential(
                             auto upload_conv_weights = [&](AI::network::layers::conv2d_layer* conv) {
                                 weight_set.weights.push_back(bwd_disp.create_and_upload_cached(
                                     std::vector<float>(conv->weights.begin(), conv->weights.end())).value());
-                                weight_set.biases.push_back(bwd_disp.create_and_upload_cached(
-                                    std::vector<float>(conv->bias.begin(), conv->bias.end())).value());
+                                std::vector<float> bias_data(conv->bias.begin(), conv->bias.end());
+                                // BN 模式下 conv bias 为"幽灵参数"（CPU 跳过）：GPU 上传 0 对齐
+                                if (conv->use_bn && conv->bn) std::fill(bias_data.begin(), bias_data.end(), 0.0f);
+                                weight_set.biases.push_back(bwd_disp.create_and_upload_cached(bias_data).value());
                                 if (conv->use_bn && conv->bn) {
                                     weight_set.gammas.push_back(bwd_disp.create_and_upload_cached(
                                         std::vector<float>(conv->bn->gamma.begin(), conv->bn->gamma.end())).value());

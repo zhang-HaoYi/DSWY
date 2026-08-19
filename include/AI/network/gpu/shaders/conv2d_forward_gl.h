@@ -77,7 +77,10 @@ void main() {
 //
 // binding: [0]=weight(OC,IC,K,K), [1]=input(IC,IH,IW), [2]=bias(OC),
 //          [3]=output(OC,OH,OW), [4]=gamma(OC), [5]=beta(OC),
-//          [6]=running_mean(OC), [7]=running_var(OC)
+//          [6]=mean(OC), [7]=var(OC)
+//          —— [6]/[7] 为归一化统计量：训练模式绑定 batch stats
+//             （BATCH_STATS_FORWARD_GL 产物，语义即 batch mean/var），
+//             推理模式绑定 running stats。
 // push_constants: [0]=OC, [1]=IC, [2]=K, [3]=OH, [4]=OW, [5]=IH, [6]=IW,
 //                 [7]=S, [8]=P, [9]=use_bn(0/1), [10]=act_type(0=ReLU,1=LeakyReLU,2=SiLU,3=Sigmoid),
 //                 [11]=epsilon(float bits as uint32)
@@ -166,6 +169,8 @@ void main() {
     }
 
     // 2. Batch Normalization（如果启用）
+    // m/v 为归一化统计量：训练模式 = batch mean/var（batch_stats_forward 产物），
+    //                     推理模式 = running mean/var
     if (use_bn != 0) {
         float eps = intBitsToFloat(push_constant_1_11);
         float m = run_mean[oc];
@@ -189,7 +194,10 @@ void main() {
 // 与 CONV2D_FORWARD_FUSED_GL 相同，但额外输出pre-BN GEMM结果供backward使用
 //
 // binding: [0]=weight, [1]=input, [2]=bias, [3]=output(final), [4]=gemm_output(pre-BN),
-//          [5]=gamma, [6]=beta, [7]=running_mean, [8]=running_var
+//          [5]=gamma, [6]=beta, [7]=mean(OC), [8]=var(OC)
+//          —— [7]/[8] 为归一化统计量：训练模式绑定 batch stats
+//             （BATCH_STATS_FORWARD_GL 产物，语义即 batch mean/var），
+//             推理模式绑定 running stats。
 // push_constants: 同CONV2D_FORWARD_FUSED_GL
 // 【约束】uniform必须命名为push_constant_1_N，全部为int类型
 
@@ -269,6 +277,8 @@ void main() {
     G[out_idx] = sum;
 
     // 2. Batch Normalization（如果启用）
+    // m/v 为归一化统计量：训练模式 = batch mean/var（batch_stats_forward 产物），
+    //                     推理模式 = running mean/var
     if (use_bn != 0) {
         float eps = intBitsToFloat(push_constant_1_11);
         float m = run_mean[oc];

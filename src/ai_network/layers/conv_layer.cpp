@@ -1271,34 +1271,14 @@ mylib::result<gpu::gpu_tensor, network_error> conv2d_layer::forward_gpu_resident
 
     // 优化：GPU 全链路执行 GEMM + BN + Activation
     // 同时输出pre-BN GEMM结果供backward使用（避免backward时重新计算）
-    // normalized/std_dev 在GPU上计算并保存，backward时按需下载
+    // BN 训练语义：fused dispatcher 内部对 pre-BN GEMM 输出计算 batch stats（batch mean/var）
+    // 并用 batch stats 归一化 forward 输出（与 CPU norm_layer 训练语义一致），
+    // normalized/bn_output 写入 bn 状态 buffer 供 backward 使用
 
-    // 1. GPU GEMM + BN + Activation（全GPU），同时输出pre-BN GEMM结果
-    auto dual_result = dispatcher.dispatch_conv2d_forward_fused_dual_output(
-        input_gpu, weight_gpu, bias_gpu,
-        gamma_gpu, beta_gpu, mean_gpu, var_gpu,
-        batch_size, in_channels, out_channels,
-        input_height, input_width,
-        kernel_size, stride, padding,
-        output_height, output_width,
-        use_bn, static_cast<int>(act_type), bn_epsilon);
-
-    if (!dual_result.ok()) {
-        return mylib::result<gpu::gpu_tensor, network_error>::failure(
-            network_error::gpu_error);
-    }
-
-    auto& [final_result, gemm_pre_bn] = dual_result.value();
-
-    // 保存 pre-BN GEMM 输出（BN 输入）供 backward 使用
-    gemm_pre_bn_gpu = gemm_pre_bn;
-
-    // 2. 计算batch statistics（GPU）—— 填充normalized/std_dev供backward使用
+    // BN 状态 GPU buffer 预分配（fused 训练路径 + backward 需要）
     if (use_bn && bn) {
         int spatial_size = output_height * output_width;
         int element_count = batch_size * out_channels * spatial_size;
-        
-        // 确保GPU buffer已分配
         if (bn->normalized_gpu.host_data.size() != static_cast<size_t>(element_count)) {
             bn->normalized_gpu = dispatcher.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
         }
@@ -1311,43 +1291,35 @@ mylib::result<gpu::gpu_tensor, network_error> conv2d_layer::forward_gpu_resident
         if (bn->var_gpu.host_data.size() != static_cast<size_t>(out_channels)) {
             bn->var_gpu = dispatcher.upload_tensor(std::vector<float>(out_channels, 0.0f)).value();
         }
-        
-        // GPU计算batch statistics
-        auto stats_result = dispatcher.dispatch_batch_stats_forward(
-            gemm_pre_bn, bn->mean_gpu, bn->var_gpu, bn->std_dev_gpu, bn->normalized_gpu,
-            out_channels, element_count, spatial_size, batch_size, bn_epsilon);
-        
-        if (!stats_result.ok()) {
-            // GPU计算失败，回退CPU
-            print(MES::_war, "[forward_gpu_resident] batch_stats_forward_gpu失败, 回退CPU");
-            std::vector<float> gemm_cpu;
-            dispatcher.download_tensor(gemm_pre_bn, gemm_cpu);
-            core::aligned_vector<float> gemm_aligned(gemm_cpu.begin(), gemm_cpu.end());
-            bn->forward(gemm_aligned, batch_size, spatial_size);
-        }
-
-        // 重建 BN 输出（= Activation 输入）供 backward 的 activation 链使用
         if (bn->bn_output_gpu.host_data.size() != static_cast<size_t>(element_count)) {
             bn->bn_output_gpu = dispatcher.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
         }
-        auto bn_out_result = dispatcher.dispatch_bn_output_gpu(
-            bn->normalized_gpu, gamma_gpu, beta_gpu, bn->bn_output_gpu,
-            out_channels, element_count, spatial_size);
-        if (!bn_out_result.ok()) {
-            // 重建失败时用 CPU 计算
-            print(MES::_war, "[forward_gpu_resident] bn_output_gpu失败, 回退CPU");
-            std::vector<float> norm_cpu;
-            dispatcher.download_tensor(bn->normalized_gpu, norm_cpu);
-            std::vector<float> gamma_cpu(gamma_gpu.host_data.begin(), gamma_gpu.host_data.end());
-            std::vector<float> beta_cpu(beta_gpu.host_data.begin(), beta_gpu.host_data.end());
-            std::vector<float> out_cpu(element_count, 0.0f);
-            for (int i = 0; i < element_count; ++i) {
-                int f = (i / spatial_size) % out_channels;
-                out_cpu[i] = gamma_cpu[f] * norm_cpu[i] + beta_cpu[f];
-            }
-            bn->bn_output_gpu = dispatcher.upload_tensor(out_cpu).value();
-        }
     }
+
+    // 1. GPU GEMM + BN(batch stats) + Activation（全GPU），同时输出pre-BN GEMM结果
+    auto dual_result = dispatcher.dispatch_conv2d_forward_fused_dual_output(
+        input_gpu, weight_gpu, bias_gpu,
+        gamma_gpu, beta_gpu, mean_gpu, var_gpu,
+        batch_size, in_channels, out_channels,
+        input_height, input_width,
+        kernel_size, stride, padding,
+        output_height, output_width,
+        use_bn, static_cast<int>(act_type), bn_epsilon,
+        use_bn && bn ? &bn->mean_gpu : nullptr,
+        use_bn && bn ? &bn->var_gpu : nullptr,
+        use_bn && bn ? &bn->std_dev_gpu : nullptr,
+        use_bn && bn ? &bn->normalized_gpu : nullptr,
+        use_bn && bn ? &bn->bn_output_gpu : nullptr);
+
+    if (!dual_result.ok()) {
+        return mylib::result<gpu::gpu_tensor, network_error>::failure(
+            network_error::gpu_error);
+    }
+
+    auto& [final_result, gemm_pre_bn] = dual_result.value();
+
+    // 保存 pre-BN GEMM 输出（BN 输入）供 backward 使用
+    gemm_pre_bn_gpu = gemm_pre_bn;
 
     return mylib::result<gpu::gpu_tensor, network_error>::success(std::move(final_result));
 }
