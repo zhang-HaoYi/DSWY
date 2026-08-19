@@ -11,6 +11,7 @@
 #include <memory>
 #include <vector>
 #include <functional>
+#include <unordered_map>
 
 namespace rhi {
 namespace opengl {
@@ -494,8 +495,9 @@ namespace opengl {
             GLuint program = m_current_shader->get_gl_program();
 
             for (uint32_t i = 0; i < count; ++i) {
-                GLint location = glGetUniformLocation(program,
-                    ("push_constant_" + std::to_string(binding_index) + "_" + std::to_string(i)).c_str());
+                // uniform location 首次查询后缓存，避免每 dispatch 调用 glGetUniformLocation
+                GLint location = get_cached_uniform_location(program,
+                    "push_constant_" + std::to_string(binding_index) + "_" + std::to_string(i));
                 if (location >= 0) {
                     glProgramUniform1i(program, location, static_cast<GLint>(int_data[i]));
                 }
@@ -508,12 +510,32 @@ namespace opengl {
         }
 
     private:
+        // 获取（并缓存）uniform location：首次查询后缓存，后续 dispatch 直接查 map
+        // 缓存以 program 为 key —— shader 重编译产生新 program ID，旧条目自动失效，无需显式清理
+        GLint get_cached_uniform_location(GLuint program, const std::string& name) {
+            auto prog_it = m_uniform_location_cache.find(program);
+            if (prog_it != m_uniform_location_cache.end()) {
+                auto it = prog_it->second.find(name);
+                if (it != prog_it->second.end()) {
+                    return it->second;
+                }
+            }
+            GLint location = glGetUniformLocation(program, name.c_str());
+            // 仅缓存有效位置：无效名每次仍查询驱动（与旧行为一致，避免 program ID 复用导致脏缓存）
+            if (location >= 0) {
+                m_uniform_location_cache[program][name] = location;
+            }
+            return location;
+        }
+
         bool m_is_recording;
         gl_graphics_pipeline* m_current_pipeline;
         gl_shader* m_current_shader;
         gl_compute_pipeline* m_compute_pipeline = nullptr;
         gl_pipeline_layout* m_compute_layout = nullptr;
         std::vector<std::function<void()>> m_commands;
+        // uniform location 编译期缓存：program → (uniform名 → location)
+        std::unordered_map<GLuint, std::unordered_map<std::string, GLint>> m_uniform_location_cache;
     };
 
     // OpenGL命令池实现

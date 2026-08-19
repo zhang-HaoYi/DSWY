@@ -123,6 +123,9 @@ namespace rhi {
         // 是否已初始化
         bool is_initialized() const { return initialized_; }
 
+        // 调试日志开关（默认关：训练路径零日志；诊断排障时可打开）
+        bool enable_debug_log = false;
+
         // 设置计算着色器源码
         bool set_shader(const compute_shader_config& config) {
             if (!device_) {
@@ -350,8 +353,8 @@ namespace rhi {
                 return result;
             }
 
-            // 诊断：检查 push constants 数量与根签名声明是否一致
-            if (!push_constant_data_.empty()) {
+            // 诊断：检查 push constants 数量与根签名声明是否一致（仅调试日志开启时打印）
+            if (enable_debug_log && !push_constant_data_.empty()) {
                 std::string pc_vals;
                 for (size_t i = 0; i < push_constant_data_.size(); ++i) {
                     if (i > 0) pc_vals += ",";
@@ -377,37 +380,47 @@ namespace rhi {
 
                 cmd_buffer->begin();
 
-                // 诊断：检查关键对象是否有效
-                print(MES::_log, "<ComputeDispatcher> [DEBUG] 开始记录命令");
-                print(MES::_log, "<ComputeDispatcher> [DEBUG] pipeline_to_use=" + 
-                      std::to_string(reinterpret_cast<uintptr_t>(pipeline_to_use)));
-                print(MES::_log, "<ComputeDispatcher> [DEBUG] layout_to_use=" + 
-                      std::to_string(reinterpret_cast<uintptr_t>(layout_to_use)));
-                print(MES::_log, "<ComputeDispatcher> [DEBUG] descriptor_set_=" + 
-                      std::to_string(reinterpret_cast<uintptr_t>(descriptor_set_.get())));
+                // 诊断：检查关键对象是否有效（仅调试日志开启时打印）
+                if (enable_debug_log) {
+                    print(MES::_log, "<ComputeDispatcher> [DEBUG] 开始记录命令");
+                    print(MES::_log, "<ComputeDispatcher> [DEBUG] pipeline_to_use=" + 
+                          std::to_string(reinterpret_cast<uintptr_t>(pipeline_to_use)));
+                    print(MES::_log, "<ComputeDispatcher> [DEBUG] layout_to_use=" + 
+                          std::to_string(reinterpret_cast<uintptr_t>(layout_to_use)));
+                    print(MES::_log, "<ComputeDispatcher> [DEBUG] descriptor_set_=" + 
+                          std::to_string(reinterpret_cast<uintptr_t>(descriptor_set_.get())));
+                }
 
                 // 统一路径：通过基类虚方法绑定
-                print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_pipeline");
+                if (enable_debug_log) {
+                    print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_pipeline");
+                }
                 cmd_buffer->bind_compute_pipeline(pipeline_to_use, layout_to_use);
                 
-                print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_descriptor_set");
+                if (enable_debug_log) {
+                    print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_descriptor_set");
+                }
                 cmd_buffer->bind_compute_descriptor_set(descriptor_set_.get(), 0);
 
                 if (!push_constant_data_.empty()) {
-                    print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 set_compute_root_constants, 索引=1, 数量=" + 
-                          std::to_string(push_constant_data_.size()));
+                    if (enable_debug_log) {
+                        print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 set_compute_root_constants, 索引=1, 数量=" + 
+                              std::to_string(push_constant_data_.size()));
+                    }
                     cmd_buffer->set_compute_root_constants(
                         1,
                         static_cast<uint32_t>(push_constant_data_.size()),
                         push_constant_data_.data());
-                } else {
+                } else if (enable_debug_log) {
                     print(MES::_war, "<ComputeDispatcher> [DEBUG] push_constant_data_ 为空!");
                 }
 
-                print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 dispatch, 组数=(" + 
-                      std::to_string(dims.group_count_x) + "," + 
-                      std::to_string(dims.group_count_y) + "," + 
-                      std::to_string(dims.group_count_z) + ")");
+                if (enable_debug_log) {
+                    print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 dispatch, 组数=(" + 
+                          std::to_string(dims.group_count_x) + "," + 
+                          std::to_string(dims.group_count_y) + "," + 
+                          std::to_string(dims.group_count_z) + ")");
+                }
                 cmd_buffer->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
 
                 // 对 storage buffer 插入 UAV barrier，确保后续读回能看到写入结果
