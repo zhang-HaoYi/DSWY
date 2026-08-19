@@ -5,7 +5,7 @@
 //
 // 当前用例：
 //   - batchnorm_forward_batch_stats（Task 2）：GL batch stats + normalized + running 更新 vs CPU
-//   - conv_gpu_resident_running_stats（Task 2 in-scope 修复）：C2F 常驻路径 conv 级 running stats 更新 + GPU 缓存回传
+//   - conv_gpu_resident_running_stats（Task 2 in-scope 修复）：C2F 常驻路径 conv 级 running stats 更新 + GPU 缓存回传 + 最终激活输出全链对拍
 //   - activation_backward_relu6（Task 1 占位）：故意失败，驱动 Task 3 修复
 //
 // 后续任务（P3-P7）将在此文件中逐个添加各算子的 GL vs CPU 对拍用例。
@@ -275,6 +275,14 @@ DEBUG_TEST_F(consistency_fixture, conv_gpu_resident_running_stats) {
     DEBUG_EXPECT_TRUE(fwd.download_tensor(var_gpu.value(), cache_var).ok());
     DEBUG_EXPECT_TRUE(gl_consistency_assert_close(cache_mean, gpu_running_mean, 1e-5f, "conv_gpu running_mean GPU缓存回传"));
     DEBUG_EXPECT_TRUE(gl_consistency_assert_close(cache_var, gpu_running_var, 1e-5f, "conv_gpu running_var GPU缓存回传"));
+
+    // 断言 4：最终激活输出（GEMM→BN(batch stats)→ReLU 全链）与 CPU forward 一致
+    // 若 pass3 归一化误绑 running stats（本类 bug 的典型形态），batch stats 与 running
+    // 初始值（mean=0/var=1）差异显著，此断言立即捕获；gemm/running 断言不覆盖该环节
+    std::vector<float> gpu_output;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(out_gpu.value(), gpu_output).ok());
+    std::vector<float> ref_output(ref.output.begin(), ref.output.end());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_output, ref_output, 1e-4f, "conv_gpu 最终激活输出"));
 }
 
 // ── 占位用例：activation backward（当前预期失败 → 后续任务接入 GPU 实现后修复） ──

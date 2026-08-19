@@ -13,6 +13,7 @@
 #include "AI/network/core/gemm.h"
 #include "AI/network/core/scheduler.h"
 #include "AI/network/gpu/gpu_forward_dispatcher.h"
+#include "AI/network/gpu/bn_running_stats.h"
 #include "thread/pool.hpp"
 #include <random>
 #include <limits>
@@ -1277,23 +1278,8 @@ mylib::result<gpu::gpu_tensor, network_error> conv2d_layer::forward_gpu_resident
 
     // BN 状态 GPU buffer 预分配（fused 训练路径 + backward 需要）
     if (use_bn && bn) {
-        int spatial_size = output_height * output_width;
-        int element_count = batch_size * out_channels * spatial_size;
-        if (bn->normalized_gpu.host_data.size() != static_cast<size_t>(element_count)) {
-            bn->normalized_gpu = dispatcher.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
-        }
-        if (bn->std_dev_gpu.host_data.size() != static_cast<size_t>(out_channels)) {
-            bn->std_dev_gpu = dispatcher.upload_tensor(std::vector<float>(out_channels, 0.0f)).value();
-        }
-        if (bn->mean_gpu.host_data.size() != static_cast<size_t>(out_channels)) {
-            bn->mean_gpu = dispatcher.upload_tensor(std::vector<float>(out_channels, 0.0f)).value();
-        }
-        if (bn->var_gpu.host_data.size() != static_cast<size_t>(out_channels)) {
-            bn->var_gpu = dispatcher.upload_tensor(std::vector<float>(out_channels, 0.0f)).value();
-        }
-        if (bn->bn_output_gpu.host_data.size() != static_cast<size_t>(element_count)) {
-            bn->bn_output_gpu = dispatcher.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
-        }
+        AI::network::bn::ensure_bn_state_buffers(
+            *bn, batch_size, out_channels, output_height * output_width, dispatcher);
     }
 
     // 1. GPU GEMM + BN(batch stats) + Activation（全GPU），同时输出pre-BN GEMM结果
@@ -1322,25 +1308,10 @@ mylib::result<gpu::gpu_tensor, network_error> conv2d_layer::forward_gpu_resident
     gemm_pre_bn_gpu = gemm_pre_bn;
 
     // 训练语义：running stats CPU 侧指数滑动更新（momentum 取自该层 BN，
-    // 与 norm_layer.cpp:74-77 完全同时序；与顶层 CONV 分支 yolov8_network.h:2321-2339 一致）
-    // 每通道 2 float：从 GPU 下载 batch mean/var → CPU 滑动更新 → 原地回传 GPU 缓存
+    // 与 norm_layer.cpp:74-77 完全同时序；与顶层 CONV 分支共享 bn::update_running_stats_cpu）
+    // 每通道 2 float：从 GPU 下载 batch mean/var → CPU 滑动更新 → update_tensor 原地回传 GPU 缓存
     if (use_bn && bn) {
-        std::vector<float> mean_cpu, var_cpu;
-        if (dispatcher.download_tensor(bn->mean_gpu, mean_cpu).ok()
-            && dispatcher.download_tensor(bn->var_gpu, var_cpu).ok()
-            && mean_cpu.size() >= static_cast<size_t>(out_channels)) {
-            float mnt = bn->momentum;
-            for (int f = 0; f < out_channels; ++f) {
-                bn->running_mean[f] = (1.0f - mnt) * bn->running_mean[f] + mnt * mean_cpu[f];
-                bn->running_var[f]  = (1.0f - mnt) * bn->running_var[f]  + mnt * var_cpu[f];
-            }
-            // 回传/刷新该层 GPU 缓存的 running mean/var（原地更新共享 buffer，
-            // 调用方持有的缓存 tensor 同步可见，供推理/验证及后续轮次使用）
-            dispatcher.update_tensor(mean_gpu,
-                std::vector<float>(bn->running_mean.begin(), bn->running_mean.end()));
-            dispatcher.update_tensor(var_gpu,
-                std::vector<float>(bn->running_var.begin(), bn->running_var.end()));
-        }
+        AI::network::bn::update_running_stats_cpu(*bn, mean_gpu, var_gpu, dispatcher);
     }
 
     return mylib::result<gpu::gpu_tensor, network_error>::success(std::move(final_result));

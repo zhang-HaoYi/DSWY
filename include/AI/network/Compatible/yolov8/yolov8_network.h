@@ -27,6 +27,7 @@
 #include "message/print.hpp"
 #include "thread/pool.hpp"
 #include "../core/aligned_allocator.h"
+#include "../../gpu/bn_running_stats.h"
 
 #include <vector>
 #include <memory>
@@ -2281,24 +2282,10 @@ yolov8_network::forward_gpu_sequential(
                         // 先对 pre-BN GEMM 输出算 batch stats 再重归一化），与 CPU norm_layer 一致；
                         // mean/var/std_dev/normalized/bn_output 写入 bn 状态 buffer 供 backward 使用
 
-                        // 确保 BN 状态 GPU buffer 已分配（batch stats 产物）
-                        int spatial_size = conv->output_height * conv->output_width;
-                        int element_count = batch_size * conv->out_channels * spatial_size;
-                        if (conv->bn->normalized_gpu.host_data.size() != static_cast<size_t>(element_count)) {
-                            conv->bn->normalized_gpu = fwd_disp.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
-                        }
-                        if (conv->bn->std_dev_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
-                            conv->bn->std_dev_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
-                        }
-                        if (conv->bn->mean_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
-                            conv->bn->mean_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
-                        }
-                        if (conv->bn->var_gpu.host_data.size() != static_cast<size_t>(conv->out_channels)) {
-                            conv->bn->var_gpu = fwd_disp.upload_tensor(std::vector<float>(conv->out_channels, 0.0f)).value();
-                        }
-                        if (conv->bn->bn_output_gpu.host_data.size() != static_cast<size_t>(element_count)) {
-                            conv->bn->bn_output_gpu = fwd_disp.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
-                        }
+                        // 确保 BN 状态 GPU buffer 已分配（batch stats 产物，共享助手）
+                        AI::network::bn::ensure_bn_state_buffers(
+                            *conv->bn, batch_size, conv->out_channels,
+                            conv->output_height * conv->output_width, fwd_disp);
 
                         auto dual_result = fwd_disp.dispatch_conv2d_forward_fused_dual_output(
                             gpu_data.value(), w_it->second, b_it->second,
@@ -2318,25 +2305,12 @@ yolov8_network::forward_gpu_sequential(
                             // 保存 pre-BN GEMM 输出（BN 输入）供 backward 使用
                             conv->gemm_pre_bn_gpu = gemm_pre_bn;
 
-                            // running stats CPU 侧指数滑动更新（momentum 与 CPU 默认 0.1 一致，
-                            // 时序与 CPU 每 batch forward 后更新完全一致，norm_layer.cpp:74-77）
-                            std::vector<float> mean_cpu, var_cpu;
-                            if (fwd_disp.download_tensor(conv->bn->mean_gpu, mean_cpu).ok()
-                                && fwd_disp.download_tensor(conv->bn->var_gpu, var_cpu).ok()
-                                && mean_cpu.size() >= static_cast<size_t>(conv->out_channels)) {
-                                float mnt = conv->bn->momentum;
-                                for (int f = 0; f < conv->out_channels; ++f) {
-                                    conv->bn->running_mean[f] = (1.0f - mnt) * conv->bn->running_mean[f] + mnt * mean_cpu[f];
-                                    conv->bn->running_var[f]  = (1.0f - mnt) * conv->bn->running_var[f]  + mnt * var_cpu[f];
-                                }
-                                // 回传 GPU cache（保持与 CPU 模型状态一致，供推理/后续轮次使用）
-                                auto rm_up = bwd_disp.create_and_upload_cached(
-                                    std::vector<float>(conv->bn->running_mean.begin(), conv->bn->running_mean.end()));
-                                if (rm_up.ok()) weights_gpu_cache_[li + 40000] = std::move(rm_up.value());
-                                auto rv_up = bwd_disp.create_and_upload_cached(
-                                    std::vector<float>(conv->bn->running_var.begin(), conv->bn->running_var.end()));
-                                if (rv_up.ok()) weights_gpu_cache_[li + 50000] = std::move(rv_up.value());
-                            }
+                            // running stats CPU 侧指数滑动更新 + update_tensor 原地回传 GPU 缓存
+                            // （共享助手，与 conv 级 forward_gpu_resident 同机制，
+                            //  时序与 CPU 每 batch forward 后更新一致 norm_layer.cpp:74-77，
+                            //  回传失败会打印告警而非静默丢弃）
+                            AI::network::bn::update_running_stats_cpu(
+                                *conv->bn, rm_it->second, rv_it->second, fwd_disp);
                         }
                     } else {
                         // 无 BN：使用基础 shader + 单独 activation
