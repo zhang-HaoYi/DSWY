@@ -386,7 +386,8 @@ public:
         // decomposed 需要三个输入：
         //   conv_input = 该 conv 的输入（CV2: CV1 输出；CV1: block 输入）
         //   bn_input   = pre-BN GEMM 输出（cv1_/cv2_ 的 gemm_pre_bn_gpu，forward 时保存）
-        //   bn_output  = BN 输出（= Act 输入，cv1_->bn/cv2_->bn 的 bn_output_gpu）
+        //   act_output = 激活后输出（fwd_cv1_out_gpu_/fwd_cv2_out_gpu_，Act backward 用，
+        //                与 CPU activate_der(full_output) 语义一致，非激活前输入）
         // 以及 batch stats（mean/var 用 forward 计算的 batch 统计量，非 running stats）
 
         // 1. CV2 backward（GPU decomposed: Activation → BN → Conv）
@@ -399,7 +400,7 @@ public:
         auto cv2_bwd = bwd_disp.dispatch_conv_backward_decomposed_gpu(
             fwd_cv1_out_gpu,                 // conv_input = CV2 的输入（CV1 输出）
             cv2_->gemm_pre_bn_gpu,           // bn_input = CV2 的 pre-BN GEMM 输出
-            cv2_->bn->bn_output_gpu,         // bn_output = CV2 的 BN 输出（Act 输入）
+            fwd_cv2_out_gpu,                 // act_output = CV2 的激活后输出（Act backward 用）
             cv2_weight_gpu,
             grad_output_gpu,
             cv2_gamma_gpu,
@@ -426,7 +427,7 @@ public:
         auto cv1_bwd = bwd_disp.dispatch_conv_backward_decomposed_gpu(
             fwd_input_gpu,                   // conv_input = CV1 的输入（block 输入）
             cv1_->gemm_pre_bn_gpu,           // bn_input = CV1 的 pre-BN GEMM 输出
-            cv1_->bn->bn_output_gpu,         // bn_output = CV1 的 BN 输出（Act 输入）
+            fwd_cv1_out_gpu,                 // act_output = CV1 的激活后输出（Act backward 用）
             cv1_weight_gpu,
             cv2_bwd.value().grad_input,  // CV2 的 grad_input 作为 CV1 的 grad_output
             cv1_gamma_gpu,
@@ -1176,7 +1177,7 @@ public:
         // 需要 cv2 的 forward 输入 = concat 输出
         // 从 forward 保存的 concat 数据上传到 GPU
         // 数学链：y = Act(BN(Gemm(x)))；CV2 的 bn_input = cv2_->gemm_pre_bn_gpu，
-        // bn_output = cv2_->bn->bn_output_gpu，mean/var 用 batch stats（forward 计算）
+        // act_output = cv2_->full_output（激活后输出），mean/var 用 batch stats（forward 计算）
         auto cv2_input_gpu = bwd_disp.upload_tensor(
             std::vector<float>(concat_data->begin(), concat_data->end()));
         if (!cv2_input_gpu.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
@@ -1185,11 +1186,19 @@ public:
             print(MES::_war, "[C2F backward_gpu] CV2 BN 链数据缺失, 回退CPU");
             return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
         }
+        if (cv2_->full_output.empty()) {
+            print(MES::_war, "[C2F backward_gpu] CV2 激活后输出缺失, 回退CPU");
+            return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+        }
+        // 上传 CV2 激活后输出（Act backward 输入，与 CPU activate_der(full_output) 语义一致）
+        auto cv2_act_out_gpu = bwd_disp.upload_tensor(
+            std::vector<float>(cv2_->full_output.begin(), cv2_->full_output.end()));
+        if (!cv2_act_out_gpu.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
 
         auto cv2_bwd = bwd_disp.dispatch_conv_backward_decomposed_gpu(
             cv2_input_gpu.value(),           // conv_input = concat 输出（CV2 输入）
             cv2_->gemm_pre_bn_gpu,           // bn_input = CV2 的 pre-BN GEMM 输出
-            cv2_->bn->bn_output_gpu,         // bn_output = CV2 的 BN 输出（Act 输入）
+            cv2_act_out_gpu.value(),         // act_output = CV2 的激活后输出（Act backward 用）
             all_weights_gpu[idx_cv2],
             grad_output_gpu,
             all_gammas_gpu[idx_cv2],
@@ -1380,11 +1389,19 @@ public:
         auto parts_gpu = bwd_disp.upload_tensor(
             std::vector<float>(parts.begin(), parts.end()));
         if (!parts_gpu.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+        if (cv1_->full_output.empty()) {
+            print(MES::_war, "[C2F backward_gpu] CV1 激活后输出缺失, 回退CPU");
+            return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
+        }
+        // 上传 CV1 激活后输出（Act backward 输入，与 CPU activate_der(full_output) 语义一致）
+        auto cv1_act_out_gpu = bwd_disp.upload_tensor(
+            std::vector<float>(cv1_->full_output.begin(), cv1_->full_output.end()));
+        if (!cv1_act_out_gpu.ok()) return AI::network::result<c2f_gpu_backward_result>::failure(network_error::gpu_error);
 
         auto cv1_bwd = bwd_disp.dispatch_conv_backward_decomposed_gpu(
             cv1_fwd_input_gpu,               // conv_input = C2F 输入
             cv1_->gemm_pre_bn_gpu,           // bn_input = CV1 的 pre-BN GEMM 输出
-            cv1_->bn->bn_output_gpu,         // bn_output = CV1 的 BN 输出（Act 输入）
+            cv1_act_out_gpu.value(),         // act_output = CV1 的激活后输出（Act backward 用）
             all_weights_gpu[idx_cv1],
             parts_gpu.value(),
             all_gammas_gpu[idx_cv1],

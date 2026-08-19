@@ -3023,9 +3023,10 @@ inline void yolov8_network::backward_sequential(
                             bool grad_for_conv_ok = false;
                             if (has_bn_chain) {
                                 int elem_count = batch_size * conv->out_channels * conv->output_height * conv->output_width;
-                                // 1. Activation backward（输入 = BN 输出，输出 = BN 输出的梯度）
+                                // 1. Activation backward（输入 = 激活后输出 final output，与 CPU activate_der(full_output) 一致；
+                                //    fwd_output_gpu_cache_[li] 即 fused forward 的 final output）
                                 auto act_r = bwd_disp.dispatch_activation_backward_gpu(
-                                    conv->bn->bn_output_gpu, gpu_dout,
+                                    fwd_out_it->second, gpu_dout,
                                     elem_count, static_cast<int>(conv->act_type));
                                 if (!act_r.ok()) {
                                     print(MES::_war, "[backward_seq] CONV[{}] Activation backward 失败: {}", li, act_r.error_string());

@@ -109,6 +109,8 @@ public:
     );
     
     // Activation backward GPU 常驻版（原地 grad_input）
+    // 【输入语义】input 必须是激活后输出 y（与 CPU activate_der(y) 一致，
+    // conv_layer.cpp backward 传 full_output；fused forward 的 final output 即 y）
     result<gpu_tensor> dispatch_activation_backward_gpu(
         const gpu_tensor& input,
         const gpu_tensor& grad_output,
@@ -131,7 +133,7 @@ public:
     // 中间梯度保持在 GPU 上，返回 grad_input + grad_weights + grad_bias
     // conv_input:    conv 的输入（Conv backward 用）
     // bn_input:      BN 的输入（= pre-BN GEMM 输出，BN backward 用）
-    // bn_output:     BN 的输出（= Activation 的输入，Act backward 用）
+    // act_output:    Activation 的输出（激活后 y，Act backward 用；= fused forward 的 final output）
     // mean/var:      batch stats（训练模式，forward 阶段 dispatch_batch_stats_forward 计算）
     struct decomposed_conv_backward_gpu_result {
         gpu_tensor grad_input;
@@ -141,7 +143,7 @@ public:
     result<decomposed_conv_backward_gpu_result> dispatch_conv_backward_decomposed_gpu(
         const gpu_tensor& conv_input,
         const gpu_tensor& bn_input,
-        const gpu_tensor& bn_output,
+        const gpu_tensor& act_output,
         const gpu_tensor& weights,
         const gpu_tensor& grad_output,
         // BN 参数
@@ -172,6 +174,7 @@ public:
     );
     
     // ========== Activation Backward ==========
+    // 【输入语义】input 必须是激活后输出 y（与 CPU activate_der(y) 一致，非激活前输入）
     result<void> dispatch_activation_backward(
         const std::vector<float>& input,
         const std::vector<float>& grad_output,
@@ -1366,7 +1369,7 @@ inline result<gpu_backward_dispatcher::decomposed_conv_backward_gpu_result>
 gpu_backward_dispatcher::dispatch_conv_backward_decomposed_gpu(
     const gpu_tensor& conv_input,
     const gpu_tensor& bn_input,
-    const gpu_tensor& bn_output,
+    const gpu_tensor& act_output,
     const gpu_tensor& weights,
     const gpu_tensor& grad_output,
     const gpu_tensor& gamma,
@@ -1381,10 +1384,10 @@ gpu_backward_dispatcher::dispatch_conv_backward_decomposed_gpu(
           in_channels, out_channels, height, width, kernel_size, stride, padding, out_height, out_width, batch, act_type);
 
     // 链：y = Act(BN(Conv(x)))
-    // 1. Activation backward: grad_output → grad_bn_output（需要 activation 输入 = bn_output）
+    // 1. Activation backward: grad_output → grad_bn_output（需要 activation 后输出 = act_output）
     print(MES::_log, "<DECOMPOSED_BWD> [1/3] Activation backward 开始, act_type={}", act_type);
     auto grad_act = dispatch_activation_backward_gpu(
-        bn_output, grad_output, batch * out_channels * height * width, act_type);
+        act_output, grad_output, batch * out_channels * height * width, act_type);
     if (!grad_act.ok()) {
         print(MES::_err, "<DECOMPOSED_BWD> [1/3] Activation backward 失败!");
         return result<decomposed_conv_backward_gpu_result>::failure(grad_act.error());

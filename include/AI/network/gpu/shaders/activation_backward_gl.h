@@ -19,8 +19,12 @@ uniform int push_constant_1_1; // act_type
 uniform int push_constant_1_2; // alpha (float 的 uint32 位表示，用 intBitsToFloat 转换)
 uniform int push_constant_1_3; // 保留
 
+// 【输入语义】data_in 必须是激活后输出 y（与 CPU activate_der(y) 一致，
+// conv_layer.cpp backward 传 full_output）。ReLU6 单调，y 语义与 x 语义等价。
+
 float relu_grad(float x, float g) {
-    return (x > 0.0) ? g : 0.0;
+    // ReLU6 上界语义：CPU activate.h:38 导数 (y>0 && y<6)?1:0，y>=6 时梯度为 0
+    return (x > 0.0 && x < 6.0) ? g : 0.0;
 }
 
 float leaky_relu_grad(float x, float g, float a) {
@@ -28,18 +32,19 @@ float leaky_relu_grad(float x, float g, float a) {
 }
 
 float sigmoid_grad(float x, float g) {
-    float s = 1.0 / (1.0 + exp(-x));
-    return s * (1.0 - s) * g;
+    // x = 激活后输出 y：导数 y*(1-y)（CPU activate.h:39）
+    return x * (1.0 - x) * g;
 }
 
 float tanh_grad(float x, float g) {
-    float t = tanh(x);
-    return (1.0 - t * t) * g;
+    // x = 激活后输出 y：导数 1-y*y（CPU activate.h:40）
+    return (1.0 - x * x) * g;
 }
 
 float silu_grad(float x, float g) {
-    float s = 1.0 / (1.0 + exp(-x));
-    return g * (s + x * s * (1.0 - s));
+    // 与 CPU activate.h:43-52 近似导数一致：|y|<1e-6 → 0.5，否则 → 1.0；x = 激活后输出 y
+    float scale = (abs(x) < 1e-6f) ? 0.5f : 1.0f;
+    return g * scale;
 }
 
 float mish_grad(float x, float g) {

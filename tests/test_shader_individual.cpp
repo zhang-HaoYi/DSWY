@@ -166,9 +166,9 @@ DEBUG_TEST(Shader_Individual, 02_copy_tensor) {
     }
 }
 
-// ==================== 测试3: ACTIVATION_BACKWARD (ReLU) ====================
+// ==================== 测试3: ACTIVATION_BACKWARD (ReLU6) ====================
 DEBUG_TEST(Shader_Individual, 03_activation_backward_relu) {
-    print(MES::_inf, "<ShaderTest> === 测试3: ACTIVATION_BACKWARD (ReLU) ===");
+    print(MES::_inf, "<ShaderTest> === 测试3: ACTIVATION_BACKWARD (ReLU6) ===");
 
     gpu::gpu_device_manager device_mgr;
     if (!device_mgr.initialize(gpu::gpu_backend_type::opengl).ok()) return;
@@ -179,6 +179,7 @@ DEBUG_TEST(Shader_Individual, 03_activation_backward_relu) {
     const int N = 4096;
     std::vector<float> input_data(N);
     std::vector<float> grad_output_data(N, 1.0f);
+    // 输入范围 [-2048, 2047]，覆盖 ReLU6 的 (0,6) 激活区与 y>=6 饱和区
     for (int i = 0; i < N; i++) input_data[i] = (float)(i - N / 2);
 
     auto input_buf = device_mgr.create_buffer(N);
@@ -201,7 +202,7 @@ DEBUG_TEST(Shader_Individual, 03_activation_backward_relu) {
     float alpha = 0.01f;
     std::memcpy(&alpha_bits, &alpha, sizeof(float));
 
-    // act_type=0 (ReLU)
+    // act_type=0 (ReLU6)
     std::vector<gpu::gpu_tensor*> bufs = {&input_buf, &grad_out_buf, &grad_in_buf};
     bool ok = test_shader_dispatch(device_mgr, dispatcher,
         get_activation_backward_shader(), "activation_backward_relu",
@@ -213,23 +214,33 @@ DEBUG_TEST(Shader_Individual, 03_activation_backward_relu) {
 
     if (ok) {
         device_mgr.download_from_gpu(grad_in_buf);
-        float positive_sum = 0, negative_sum = 0;
-        int positive_count = 0, negative_count = 0;
+        float active_sum = 0, sat_sum = 0, neg_sum = 0;
+        int active_count = 0, sat_count = 0, neg_count = 0;
         for (int i = 0; i < N; i++) {
-            if (input_data[i] > 0) {
-                positive_sum += grad_in_buf.host_data[i];
-                positive_count++;
-            } else {
-                negative_sum += grad_in_buf.host_data[i];
-                negative_count++;
+            float v = input_data[i];
+            if (v > 0.0f && v < 6.0f) {  // ReLU6 激活区：导数=1
+                active_sum += grad_in_buf.host_data[i];
+                active_count++;
+            } else if (v >= 6.0f) {  // ReLU6 饱和区（y>=6）：导数=0
+                sat_sum += grad_in_buf.host_data[i];
+                sat_count++;
+            } else {  // 负半区：导数=0
+                neg_sum += grad_in_buf.host_data[i];
+                neg_count++;
             }
         }
-        print(MES::_inf, "<ShaderTest>   正半: count={}, avg={}", positive_count,
-            positive_count > 0 ? positive_sum / positive_count : 0.0f);
-        print(MES::_inf, "<ShaderTest>   负半: count={}, avg={}", negative_count,
-            negative_count > 0 ? negative_sum / negative_count : 0.0f);
-        if (positive_count > 0)
-            DEBUG_EXPECT_FLOAT_EQ(positive_sum / positive_count, 1.0f, 0.01f);
+        print(MES::_inf, "<ShaderTest>   激活区(0,6): count={}, avg={}", active_count,
+            active_count > 0 ? active_sum / active_count : 0.0f);
+        print(MES::_inf, "<ShaderTest>   饱和区(>=6): count={}, avg={}", sat_count,
+            sat_count > 0 ? sat_sum / sat_count : 0.0f);
+        print(MES::_inf, "<ShaderTest>   负半区(<0): count={}, avg={}", neg_count,
+            neg_count > 0 ? neg_sum / neg_count : 0.0f);
+        if (active_count > 0)
+            DEBUG_EXPECT_FLOAT_EQ(active_sum / active_count, 1.0f, 0.01f);
+        if (sat_count > 0)
+            DEBUG_EXPECT_FLOAT_EQ(sat_sum / sat_count, 0.0f, 0.01f);
+        if (neg_count > 0)
+            DEBUG_EXPECT_FLOAT_EQ(neg_sum / neg_count, 0.0f, 0.01f);
     }
 }
 

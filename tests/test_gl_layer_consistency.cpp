@@ -6,9 +6,9 @@
 // 当前用例：
 //   - batchnorm_forward_batch_stats（Task 2）：GL batch stats + normalized + running 更新 vs CPU
 //   - conv_gpu_resident_running_stats（Task 2 in-scope 修复）：C2F 常驻路径 conv 级 running stats 更新 + GPU 缓存回传 + 最终激活输出全链对拍
-//   - activation_backward_relu6（Task 1 占位）：故意失败，驱动 Task 3 修复
+//   - activation_backward_relu6 / silu / 全激活类型（Task 3）：GPU activation backward vs CPU activate_der(y)
 //
-// 后续任务（P3-P7）将在此文件中逐个添加各算子的 GL vs CPU 对拍用例。
+// 后续任务（P4-P7）将在此文件中逐个添加各算子的 GL vs CPU 对拍用例。
 
 #include <debug/test.hpp>
 #include "rhi/force_register_all.h"
@@ -285,16 +285,85 @@ DEBUG_TEST_F(consistency_fixture, conv_gpu_resident_running_stats) {
     DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_output, ref_output, 1e-4f, "conv_gpu 最终激活输出"));
 }
 
-// ── 占位用例：activation backward（当前预期失败 → 后续任务接入 GPU 实现后修复） ──
+// ── 辅助：GPU activation backward 对拍 CPU activate_der（输入为激活后输出 y） ──
+// 调用 gpu_backward_dispatcher::dispatch_activation_backward(y, g, grad_in, n, act_type)，
+// 与 CPU activate_der(y)（activate.h:36-55）逐元素对拍（grad_output 全 1）
+bool run_activation_backward_check(AI::network::gpu::gpu_backward_dispatcher& bwd,
+                                   const std::vector<float>& y,
+                                   int act_type,
+                                   const std::vector<float>& expected,
+                                   const std::string& label) {
+    std::vector<float> grad_out(y.size(), 1.0f);
+    std::vector<float> grad_in;
+    auto r = bwd.dispatch_activation_backward(y, grad_out, grad_in,
+                                              static_cast<int>(y.size()), act_type);
+    if (!r.ok()) {
+        print(MES::_err, "[consistency] {} GPU dispatch 失败: {}", label, r.error_string());
+        return false;
+    }
+    return gl_consistency_assert_close(grad_in, expected, 1e-6f, label);
+}
+
+// ── activation backward：ReLU6 上界语义（Task 3） ──
+// CPU activate.h:38 导数 (y>0 && y<6)?1:0；输入为激活后输出 y（含 y>=6 上界边界）
 DEBUG_TEST_F(consistency_fixture, activation_backward_relu6) {
-    // 输入含 x>=6 边界值，验证 ReLU6 上界语义
-    std::vector<float> x = { -2.0f, -0.5f, 0.0f, 0.5f, 5.9f, 6.0f, 7.0f };
-    std::vector<float> g = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
-    // CPU 参考：activate.h 导数 (y>0 && y<6)?1:0
+    if (!gpu_ready_) return;  // 无 GPU 时 SKIP
+
+    auto& bwd = compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+    std::vector<float> y = { -2.0f, -0.5f, 0.0f, 0.5f, 5.9f, 6.0f, 7.0f };
     std::vector<float> expected = { 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f };
-    // 占位：等 activation backward GPU 实现接入后替换为真实对拍断言
-    print(MES::_err, "[consistency] activation_backward_relu6 占位：等待 activation backward GPU 实现接入");
-    DEBUG_EXPECT_TRUE(false);
+    DEBUG_EXPECT_TRUE(run_activation_backward_check(bwd, y, static_cast<int>(core::_RELU),
+                                                    expected, "activation_backward relu6"));
+}
+
+// ── activation backward：SiLU 近似导数（Task 3） ──
+// CPU activate.h:43-52 近似：|y|<1e-6 → 0.5，否则 → 1.0；输入为激活后输出 y（含 |y|<1e-6 边界）
+DEBUG_TEST_F(consistency_fixture, activation_backward_silu) {
+    if (!gpu_ready_) return;  // 无 GPU 时 SKIP
+
+    auto& bwd = compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+    // |y| < 1e-6 → 0.5（y=-1e-7/0/+1e-7），其余 → 1.0
+    std::vector<float> y = { -1e-7f, 0.0f, 1e-7f, 0.5f, 5.0f, -3.0f };
+    std::vector<float> expected = { 0.5f, 0.5f, 0.5f, 1.0f, 1.0f, 1.0f };
+    DEBUG_EXPECT_TRUE(run_activation_backward_check(bwd, y, static_cast<int>(core::_SWISH),
+                                                    expected, "activation_backward silu"));
+}
+
+// ── activation backward：全激活类型对拍 CPU activate_der ──
+// SIGMOID/TANH/LEAKY/LINEAR 输入同样为激活后输出 y（CPU activate.h:39-41 语义）
+DEBUG_TEST_F(consistency_fixture, activation_backward_all_types) {
+    if (!gpu_ready_) return;  // 无 GPU 时 SKIP
+
+    auto& bwd = compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+
+    // SIGMOID: y*(1-y)，y∈(0,1)
+    {
+        std::vector<float> y = { 0.1f, 0.5f, 0.9f };
+        std::vector<float> expected = { 0.09f, 0.25f, 0.09f };
+        DEBUG_EXPECT_TRUE(run_activation_backward_check(bwd, y, static_cast<int>(core::_SIGMOID),
+                                                        expected, "activation_backward sigmoid"));
+    }
+    // TANH: 1-y*y，y∈(-1,1)
+    {
+        std::vector<float> y = { -0.9f, 0.0f, 0.9f };
+        std::vector<float> expected = { 0.19f, 1.0f, 0.19f };
+        DEBUG_EXPECT_TRUE(run_activation_backward_check(bwd, y, static_cast<int>(core::_TANH),
+                                                        expected, "activation_backward tanh"));
+    }
+    // LEAKY_RELU: y>0 → 1，否则 → alpha(0.01)
+    {
+        std::vector<float> y = { 1.0f, -0.5f, 0.0f };
+        std::vector<float> expected = { 1.0f, 0.01f, 0.01f };
+        DEBUG_EXPECT_TRUE(run_activation_backward_check(bwd, y, static_cast<int>(core::_LEAKY_RELU),
+                                                        expected, "activation_backward leaky_relu"));
+    }
+    // LINEAR: 梯度直通
+    {
+        std::vector<float> y = { -2.0f, 3.0f, 7.0f };
+        std::vector<float> expected = { 1.0f, 1.0f, 1.0f };
+        DEBUG_EXPECT_TRUE(run_activation_backward_check(bwd, y, static_cast<int>(core::_LINEAR),
+                                                        expected, "activation_backward linear"));
+    }
 }
 
 // ── 主函数：解析框架参数并运行全部用例 ──
