@@ -2306,22 +2306,44 @@ yolov8_network::forward_gpu_sequential(
                         }
                     }
                     if (r.ok() && r.value().host_data.size() > 0) {
-                        // 【GPU链条优化】直接保存GPU buffer到cache，不download到CPU
-                        // forward → fwd_output_gpu_cache_[li] → backward直接使用
-                        // 不需要 saved_layer_outputs_ 和 workspace！
-                        fwd_output_gpu_cache_[li] = r.value();
+                        // GPU成功：保存input和output到GPU cache，push空数组保持索引对齐
+                        fwd_input_gpu_cache_[li] = gpu_data.value();  // forward输入（上一层的输出）
+                        fwd_output_gpu_cache_[li] = r.value();         // forward输出
                         gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(r.value());
-                        print(MES::_log, "[DIAG-fwd] CONV[{}] GPU成功(fused), 直接保存GPU buffer到cache", li);
+                        saved_layer_outputs_.emplace_back();  // 空数组占位，保持li+1索引
+                        print(MES::_log, "[DIAG-fwd] CONV[{}] GPU成功(fused), input+output保存到GPU cache", li);
                         break;
                     }
                 }
                 print(MES::_war, "[fwd_gpu_seq] CONV[{}] GPU前向失败, 回退CPU", li);
-                // GPU 失败：回退 CPU
+                // GPU 失败：回退 CPU（级联：saved → GPU cache download → 报错）
                 {
                     aligned_vector<float> din;
                     auto& ws = workspace_[li];
-                    // 从 saved_layer_outputs_ 取 CPU 输入
-                    din = saved_layer_outputs_[li];
+
+                    // 1. 尝试从 saved_layer_outputs_ 读取
+                    if (li < static_cast<int>(saved_layer_outputs_.size())
+                        && !saved_layer_outputs_[static_cast<size_t>(li)].empty()) {
+                        din = saved_layer_outputs_[static_cast<size_t>(li)];
+                        print(MES::_log, "[fwd_gpu_seq] CONV[{}] CPU输入从 saved_layer_outputs_ 获取 ({} floats)", li, din.size());
+                    }
+                    // 2. saved 为空：从前一层 GPU cache 下载
+                    if (din.empty() && li > 0) {
+                        auto prev_it = fwd_output_gpu_cache_.find(li - 1);
+                        if (prev_it != fwd_output_gpu_cache_.end()) {
+                            std::vector<float> tmp;
+                            fwd_disp.download_tensor(prev_it->second, tmp);
+                            din.assign(tmp.begin(), tmp.end());
+                            print(MES::_log, "[fwd_gpu_seq] CONV[{}] CPU输入从 layer[{}] GPU cache 下载 ({} floats)", li, li - 1, din.size());
+                        }
+                    }
+                    // 3. 还是空：报错
+                    if (din.empty()) {
+                        print(MES::_err, "[fwd_gpu_seq] CONV[{}] 无法获取CPU输入(saved+GPU cache均为空), 跳过", li);
+                        saved_layer_outputs_.emplace_back();  // 空占位保持索引
+                        break;
+                    }
+
                     ws.full_input = din;
                     conv->forward(din, batch_size, 1);
                     saved_layer_outputs_.emplace_back(conv->output.begin(), conv->output.end());
@@ -2347,6 +2369,7 @@ yolov8_network::forward_gpu_sequential(
                 }
                 
                 aligned_vector<float> layer_output;
+                bool gpu_data_ready = false;  // GPU成功直接保存gpu_data，跳过saved_layer_outputs_+re-upload
                 switch (layer.type) {
                     case layer_type::C2F: {
                         auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
@@ -2391,21 +2414,22 @@ yolov8_network::forward_gpu_sequential(
                             c2f_it = c2f_gpu_weights_.emplace(li, std::move(weight_set)).first;
                         }
                         
-                        // 上传输入到 GPU
-                        auto input_gpu = fwd_disp.upload_tensor(
-                            std::vector<float>(cpu_input.begin(), cpu_input.end()));
-                        if (input_gpu.ok()) {
+                        // 【全GPU链条】直接用gpu_data（不经过download→upload）
+                        if (gpu_data.ok()) {
                             auto& ws_set = c2f_it->second;
                             auto result = c2f->forward_gpu_resident(
-                                input_gpu.value(), batch_size, fwd_disp,
+                                gpu_data.value(), batch_size, fwd_disp,
                                 ws_set.weights, ws_set.biases,
                                 ws_set.gammas, ws_set.betas,
                                 ws_set.means, ws_set.vars);
                             if (result.ok()) {
-                                std::vector<float> out_cpu;
-                                fwd_disp.download_tensor(result.value(), out_cpu);
-                                layer_output.assign(out_cpu.begin(), out_cpu.end());
-                                print(MES::_log, "[DIAG-fwd] C2F[{}] GPU常驻加速成功", li);
+                                // 【全GPU链条】直接保存GPU buffer，不download到CPU
+                                fwd_input_gpu_cache_[li] = gpu_data.value();  // forward输入
+                                fwd_output_gpu_cache_[li] = result.value();    // forward输出
+                                gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(result.value());
+                                saved_layer_outputs_.emplace_back();  // 空数组占位，保持索引对齐
+                                gpu_data_ready = true;
+                                print(MES::_log, "[DIAG-fwd] C2F[{}] GPU常驻加速成功(无download)", li);
                                 break;
                             }
                         }
@@ -2487,74 +2511,86 @@ yolov8_network::forward_gpu_sequential(
                     }
                     case layer_type::UPSAMPLE: {
                         auto upsample = std::static_pointer_cast<layers::upsample_layer>(layer.layer_ptr);
-                        // UPSAMPLE 使用 GPU 加速
-                        auto input_gpu = fwd_disp.upload_tensor(
-                            std::vector<float>(cpu_input.begin(), cpu_input.end()));
-                        if (input_gpu.ok()) {
+                        // 【全GPU链条】直接从GPU读取，dispatch后保存GPU buffer，不经过CPU
+                        if (gpu_data.ok()) {
                             auto out_gpu = fwd_disp.dispatch_upsample_forward_gpu(
-                                input_gpu.value(),
+                                gpu_data.value(),
                                 layer.channels,
                                 upsample->get_input_height(), upsample->get_input_width(),
                                 upsample->get_output_height(), upsample->get_output_width(),
                                 upsample->get_scale_factor(), batch_size);
                             if (out_gpu.ok()) {
-                                std::vector<float> out_cpu;
-                                fwd_disp.download_tensor(out_gpu.value(), out_cpu);
-                                layer_output.assign(out_cpu.begin(), out_cpu.end());
-                                print(MES::_log, "[DIAG-fwd] UPSAMPLE[{}] GPU加速成功", li);
+                                fwd_output_gpu_cache_[li] = out_gpu.value();
+                                gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(out_gpu.value());
+                                saved_layer_outputs_.emplace_back();  // 空数组占位，保持索引对齐
+                                gpu_data_ready = true;
+                                print(MES::_log, "[DIAG-fwd] UPSAMPLE[{}] GPU常驻成功", li);
                                 break;
                             }
                         }
-                        // GPU 加速失败，回退 CPU
+                        // GPU 失败，回退 CPU
                         print(MES::_war, "[fwd_gpu_seq] UPSAMPLE[{}] GPU加速失败, 回退CPU", li);
                         upsample->forward(cpu_input, layer_output, batch_size);
                         break;
                     }
                     case layer_type::CONCAT: {
                         auto concat = std::static_pointer_cast<layers::concat_layer>(layer.layer_ptr);
+                        
+                        // 【全GPU链条】优先从GPU cache读取输入
+                        if (layer.from.size() == 2 && concat->get_input_shapes().size() == 2) {
+                            auto& shape0 = concat->get_input_shapes()[0];
+                            auto& shape1 = concat->get_input_shapes()[1];
+                            int c0 = std::get<0>(shape0);
+                            int c1 = std::get<0>(shape1);
+                            int h = std::get<1>(shape0);
+                            int w = std::get<2>(shape0);
+                            
+                            int resolved0 = resolve_from_index(layer.from[0], li);
+                            int resolved1 = resolve_from_index(layer.from[1], li);
+                            auto gpu0_it = (resolved0 >= 0) ? fwd_output_gpu_cache_.find(resolved0) : fwd_output_gpu_cache_.end();
+                            auto gpu1_it = (resolved1 >= 0) ? fwd_output_gpu_cache_.find(resolved1) : fwd_output_gpu_cache_.end();
+                            
+                            if (gpu0_it != fwd_output_gpu_cache_.end() && gpu1_it != fwd_output_gpu_cache_.end()) {
+                                // 两个输入都在GPU cache中，直接dispatch
+                                // 注意：gpu_tensor通过shared_ptr共享buffer，需要可变引用
+                                auto& in0_mut = const_cast<AI::network::gpu::gpu_tensor&>(gpu0_it->second);
+                                auto& in1_mut = const_cast<AI::network::gpu::gpu_tensor&>(gpu1_it->second);
+                                auto out_gpu = fwd_disp.dispatch_concat2_forward_gpu(
+                                    in0_mut, c0, in1_mut, c1, h, w, batch_size);
+                                if (out_gpu.ok()) {
+                                    fwd_output_gpu_cache_[li] = out_gpu.value();
+                                    gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(out_gpu.value());
+                                    saved_layer_outputs_.emplace_back();  // 空数组占位，保持索引对齐
+                                    gpu_data_ready = true;
+                                    print(MES::_log, "[DIAG-fwd] CONCAT[{}] GPU常驻成功(2路, 来自cache)", li);
+                                    break;
+                                }
+                            }
+                        }
+                        
+                        // GPU cache miss：回退到CPU路径（从GPU cache或saved_layer_outputs_读取）
                         std::vector<aligned_vector<float>> feature_maps;
                         for (int from_idx : layer.from) {
                             int resolved = resolve_from_index(from_idx, li);
-                            if (resolved >= 0 && static_cast<size_t>(resolved) < saved_layer_outputs_.size()) {
-                                feature_maps.push_back(saved_layer_outputs_[static_cast<size_t>(resolved)]);
-                                print(MES::_log, "[DIAG-fwd] CONCAT[{}] from={} resolved={} size={}", li, from_idx, resolved, saved_layer_outputs_[static_cast<size_t>(resolved)].size());
-                            } else {
-                                print(MES::_war, "[DIAG-fwd] CONCAT[{}] from={} resolved={} 越界或无效", li, from_idx, resolved);
-                            }
-                        }
-                        print(MES::_log, "[DIAG-fwd] CONCAT[{}] feature_maps.size()={}", li, feature_maps.size());
-                        if (!feature_maps.empty()) {
-                            // 尝试 GPU 加速（仅支持2路拼接）
-                            if (feature_maps.size() == 2 && concat->get_input_shapes().size() == 2) {
-                                auto& shape0 = concat->get_input_shapes()[0];
-                                auto& shape1 = concat->get_input_shapes()[1];
-                                int c0 = std::get<0>(shape0);
-                                int c1 = std::get<0>(shape1);
-                                int h = std::get<1>(shape0);
-                                int w = std::get<2>(shape0);
-
-                                auto in0_gpu = fwd_disp.upload_tensor(
-                                    std::vector<float>(feature_maps[0].begin(), feature_maps[0].end()));
-                                auto in1_gpu = fwd_disp.upload_tensor(
-                                    std::vector<float>(feature_maps[1].begin(), feature_maps[1].end()));
-
-                                if (in0_gpu.ok() && in1_gpu.ok()) {
-                                    auto out_gpu = fwd_disp.dispatch_concat2_forward_gpu(
-                                        in0_gpu.value(), c0, in1_gpu.value(), c1, h, w, batch_size);
-                                    if (out_gpu.ok()) {
-                                        std::vector<float> out_cpu;
-                                        fwd_disp.download_tensor(out_gpu.value(), out_cpu);
-                                        layer_output.assign(out_cpu.begin(), out_cpu.end());
-                                        print(MES::_log, "[DIAG-fwd] CONCAT[{}] GPU加速成功(2路)", li);
-                                        break;
-                                    }
+                            int layer_idx = resolved - 1;  // saved_layer_outputs_[0]=输入, [li+1]=layer li输出
+                            // 优先从GPU cache读取（GPU成功层保存在这里）
+                            if (layer_idx >= 0) {
+                                auto gpu_it = fwd_output_gpu_cache_.find(layer_idx);
+                                if (gpu_it != fwd_output_gpu_cache_.end()) {
+                                    std::vector<float> tmp;
+                                    fwd_disp.download_tensor(gpu_it->second, tmp);
+                                    feature_maps.emplace_back(tmp.begin(), tmp.end());
+                                    continue;
                                 }
                             }
-                            // GPU 加速失败或多路拼接，回退 CPU
+                            // 回退到saved_layer_outputs_（CPU成功层保存在这里）
+                            if (resolved >= 0 && static_cast<size_t>(resolved) < saved_layer_outputs_.size()
+                                && !saved_layer_outputs_[static_cast<size_t>(resolved)].empty()) {
+                                feature_maps.push_back(saved_layer_outputs_[static_cast<size_t>(resolved)]);
+                            }
+                        }
+                        if (!feature_maps.empty()) {
                             concat->forward(feature_maps, layer_output, batch_size);
-                            print(MES::_log, "[DIAG-fwd] CONCAT[{}] forward完成(CPU) layer_output.size()={}", li, layer_output.size());
-                        } else {
-                            print(MES::_war, "[DIAG-fwd] CONCAT[{}] 无有效feature_maps!", li);
                         }
                         break;
                     }
@@ -2563,6 +2599,17 @@ yolov8_network::forward_gpu_sequential(
                         std::vector<aligned_vector<float>> feature_maps;
                         for (int from_idx : layer.from) {
                             int resolved = resolve_from_index(from_idx, li);
+                            int layer_idx = resolved - 1;  // saved_layer_outputs_[0]=输入, GPU cache用层索引
+                            // 【全GPU链条】优先从GPU cache读取，需要时download到CPU
+                            if (layer_idx >= 0) {
+                                auto gpu_it = fwd_output_gpu_cache_.find(layer_idx);
+                                if (gpu_it != fwd_output_gpu_cache_.end()) {
+                                    std::vector<float> tmp;
+                                    fwd_disp.download_tensor(gpu_it->second, tmp);
+                                    feature_maps.emplace_back(tmp.begin(), tmp.end());
+                                    continue;
+                                }
+                            }
                             if (resolved >= 0 && static_cast<size_t>(resolved) < saved_layer_outputs_.size()) {
                                 feature_maps.push_back(saved_layer_outputs_[static_cast<size_t>(resolved)]);
                             }
@@ -2575,11 +2622,13 @@ yolov8_network::forward_gpu_sequential(
                         layer_output.resize(static_cast<size_t>(batch_size) * layer.channels * layer.height * layer.width, 0.0f);
                         break;
                 }
-                saved_layer_outputs_.push_back(std::move(layer_output));
-                // 重新上传到 GPU
-                auto& new_out = saved_layer_outputs_.back();
-                gpu_data = fwd_disp.upload_tensor(
-                    std::vector<float>(new_out.begin(), new_out.end()));
+                if (!gpu_data_ready) {
+                    // GPU未成功：走CPU路径，保存到saved_layer_outputs_并重新上传
+                    saved_layer_outputs_.push_back(std::move(layer_output));
+                    auto& new_out = saved_layer_outputs_.back();
+                    gpu_data = fwd_disp.upload_tensor(
+                        std::vector<float>(new_out.begin(), new_out.end()));
+                }
                 break;
             }
         }
@@ -2742,8 +2791,9 @@ inline void yolov8_network::backward_sequential(
                     auto fwd_in_it = fwd_input_gpu_cache_.find(li);
                     auto fwd_out_it = fwd_output_gpu_cache_.find(li);
 
-                    // 如果GPU cache不存在，才从workspace获取CPU数据并upload
+                    // GPU cache缺失时，尝试从workspace或前一层GPU cache补充
                     if (fwd_in_it == fwd_input_gpu_cache_.end() || fwd_out_it == fwd_output_gpu_cache_.end()) {
+                        // 1. 尝试从workspace获取
                         const aligned_vector<float>* fwd_in = nullptr;
                         const aligned_vector<float>* fwd_out = nullptr;
                         auto ws_it = workspace_.find(li);
@@ -2766,6 +2816,23 @@ inline void yolov8_network::backward_sequential(
                                 auto buf = bwd_disp.create_and_upload_cached(
                                     std::vector<float>(fwd_out->begin(), fwd_out->end()));
                                 if (buf.ok()) fwd_out_it = fwd_output_gpu_cache_.emplace(li, std::move(buf.value())).first;
+                            }
+                        }
+
+                        // 2. workspace也缺失时，从前一层GPU cache获取fwd_in（前一层输出=本层输入）
+                        if (fwd_in_it == fwd_input_gpu_cache_.end() && li > 0) {
+                            int expected_size = batch_size * per_sample_in;
+                            for (int prev = li - 1; prev >= 0; --prev) {
+                                auto prev_out = fwd_output_gpu_cache_.find(prev);
+                                if (prev_out != fwd_output_gpu_cache_.end()
+                                    && prev_out->second.buffer
+                                    && static_cast<int>(prev_out->second.host_data.size()) == expected_size) {
+                                    // 前一层GPU输出大小 == 本层输入大小，共享buffer
+                                    fwd_input_gpu_cache_[li] = prev_out->second;
+                                    fwd_in_it = fwd_input_gpu_cache_.find(li);
+                                    print(MES::_log, "[backward_seq] CONV[{}] fwd_in 从 layer[{}] GPU cache 复用 ({} floats)", li, prev, expected_size);
+                                    break;
+                                }
                             }
                         }
                     }
