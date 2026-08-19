@@ -16,6 +16,7 @@
 #include "AI/network/layers/conv_layer.h"
 #include "AI/network/layers/norm_layer.h"
 #include "AI/network/Compatible/yolov8/layers/sppf_layer.h"
+#include "AI/network/Compatible/yolov8/layers/c2f_layer.h"
 #include "AI/network/Compatible/yolov8/layers/detect_head.h"
 #include "message/print.hpp"
 #include <vector>
@@ -520,6 +521,259 @@ DEBUG_TEST_F(consistency_fixture, sppf_full_layer) {
         std::vector<float>(ref_grad_in.begin(), ref_grad_in.end()), 1e-4f, "SPPF backward grad_input"));
     DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_cv1_dw, ref_cv1_dw, 1e-4f, "SPPF backward cv1 dw"));
     DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_cv2_dw, ref_cv2_dw, 3e-4f, "SPPF backward cv2 dw"));
+}
+
+// ── conv GPU 常驻 backward vs CPU（dispatch_conv2d_backward_gpu 全链：col2im + 权重梯度） ──
+DEBUG_TEST_F(consistency_fixture, conv_backward_gpu_resident) {
+    if (!gpu_ready_) return;
+
+    constexpr int B = 1, IC = 2, OC = 3, H = 4, W = 4, K = 3, S = 1, P = 1;
+    const int OH = (H + 2 * P - K) / S + 1, OW = (W + 2 * P - K) / S + 1;
+
+    auto input = make_random(B * IC * H * W, 1.0f, 901);
+    auto weight = make_random(OC * IC * K * K, 0.3f, 902);
+    auto grad_out = make_random(B * OC * OH * OW, 1.0f, 903);
+
+    // CPU 参考 backward（先 forward 填充 full_input/full_output）
+    layers::conv2d_layer conv(IC, OC, K, S, P, core::_LINEAR);
+    conv.set_input_shape(H, W);
+    std::copy(weight.begin(), weight.end(), conv.weights.begin());
+    core::aligned_vector<float> input_al(input.begin(), input.end());
+    core::aligned_vector<float> grad_al(grad_out.begin(), grad_out.end());
+    conv.full_input = input_al;
+    conv.forward_cpu(input_al, B);
+    conv.full_output = conv.output;
+    core::aligned_vector<float> cpu_grad_in;
+    conv.backward(grad_al, &cpu_grad_in, B);
+    std::vector<float> cpu_dw(conv.dw.begin(), conv.dw.end());
+    std::vector<float> cpu_db(conv.db.begin(), conv.db.end());
+
+    auto& bwd = compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+    auto in_gpu = bwd.upload_tensor(input);
+    auto w_gpu = bwd.upload_tensor(weight);
+    auto g_gpu = bwd.upload_tensor(grad_out);
+    DEBUG_EXPECT_TRUE(in_gpu.ok() && w_gpu.ok() && g_gpu.ok());
+    if (!g_gpu.ok()) return;
+
+    auto r = bwd.dispatch_conv2d_backward_gpu(
+        in_gpu.value(), w_gpu.value(), g_gpu.value(),
+        B, IC, OC, H, W, K, S, P, OH, OW);
+    DEBUG_EXPECT_TRUE(r.ok());
+    if (!r.ok()) return;
+    std::vector<float> gpu_grad_in, gpu_dw, gpu_db;
+    DEBUG_EXPECT_TRUE(bwd.download_tensor(r.value().grad_input, gpu_grad_in).ok());
+    DEBUG_EXPECT_TRUE(bwd.download_tensor(r.value().grad_weights, gpu_dw).ok());
+    DEBUG_EXPECT_TRUE(bwd.download_tensor(r.value().grad_bias, gpu_db).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_grad_in, std::vector<float>(cpu_grad_in.begin(), cpu_grad_in.end()), 1e-4f, "conv bwd grad_input"));
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_dw, cpu_dw, 1e-4f, "conv bwd grad_weights"));
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_db, cpu_db, 1e-4f, "conv bwd grad_bias"));
+}
+
+// ── Bottleneck block GPU 常驻 forward+backward vs CPU（C2F 内部 block 全链） ──
+DEBUG_TEST_F(consistency_fixture, bottleneck_full_layer_resident) {
+    if (!gpu_ready_) return;
+
+    constexpr int B = 1, IN_C = 8, OUT_C = 8, H = 8, W = 8;
+    const float eps = 1e-5f;
+
+    // CPU 参考 block（block 恒为方形 hidden→hidden，与 c2f 内部 blocks_ 构造一致）
+    compatible::yolov8::layers::bottleneck_block ref(IN_C, OUT_C, true, 1.0f);
+    ref.set_input_shape(H, W);
+    compatible::yolov8::layers::bottleneck_block gpu_blk(IN_C, OUT_C, true, 1.0f);
+    gpu_blk.set_input_shape(H, W);
+
+    uint32_t seed = 700;
+    AI::network::layers::conv2d_layer* conv_pairs[2][2] = {
+        { ref.get_cv1(), gpu_blk.get_cv1() },
+        { ref.get_cv2(), gpu_blk.get_cv2() }
+    };
+    for (auto& pair : conv_pairs) {
+        auto* src = pair[0]; auto* dst = pair[1];
+        auto w = make_random(src->weights.size(), 0.3f, seed++);
+        std::copy(w.begin(), w.end(), src->weights.begin());
+        std::copy(w.begin(), w.end(), dst->weights.begin());
+        auto g = make_random(src->bn->gamma.size(), 0.5f, seed++);
+        std::copy(g.begin(), g.end(), src->bn->gamma.begin());
+        std::copy(g.begin(), g.end(), dst->bn->gamma.begin());
+        auto bt = make_random(src->bn->beta.size(), 0.5f, seed++);
+        std::copy(bt.begin(), bt.end(), src->bn->beta.begin());
+        std::copy(bt.begin(), bt.end(), dst->bn->beta.begin());
+    }
+
+    auto input = make_random(B * IN_C * H * W, 1.0f, 800);
+    core::aligned_vector<float> input_al(input.begin(), input.end());
+
+    core::aligned_vector<float> ref_out;
+    ref.forward_cpu(input_al, ref_out, B);
+    core::aligned_vector<float> ref_grad(B * OUT_C * H * W, 1.0f);
+    core::aligned_vector<float> ref_grad_in;
+    ref.backward(ref_grad, ref_grad_in, B);
+    std::vector<float> ref_cv1_dw(ref.get_cv1()->dw.begin(), ref.get_cv1()->dw.end());
+    std::vector<float> ref_cv2_dw(ref.get_cv2()->dw.begin(), ref.get_cv2()->dw.end());
+
+    auto& fwd = compatible::compatible_gpu_manager::instance().get_forward_dispatcher();
+    auto& bwd = compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+    auto in_gpu = fwd.upload_tensor(input);
+    auto w1 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv1()->weights.begin(), gpu_blk.get_cv1()->weights.end()));
+    auto b1 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv1()->bias.size(), 0.0f));
+    auto g1 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv1()->bn->gamma.begin(), gpu_blk.get_cv1()->bn->gamma.end()));
+    auto bt1 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv1()->bn->beta.begin(), gpu_blk.get_cv1()->bn->beta.end()));
+    auto m1 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv1()->bn->running_mean.begin(), gpu_blk.get_cv1()->bn->running_mean.end()));
+    auto v1 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv1()->bn->running_var.begin(), gpu_blk.get_cv1()->bn->running_var.end()));
+    auto w2 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv2()->weights.begin(), gpu_blk.get_cv2()->weights.end()));
+    auto b2 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv2()->bias.size(), 0.0f));
+    auto g2 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv2()->bn->gamma.begin(), gpu_blk.get_cv2()->bn->gamma.end()));
+    auto bt2 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv2()->bn->beta.begin(), gpu_blk.get_cv2()->bn->beta.end()));
+    auto m2 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv2()->bn->running_mean.begin(), gpu_blk.get_cv2()->bn->running_mean.end()));
+    auto v2 = fwd.upload_tensor(std::vector<float>(gpu_blk.get_cv2()->bn->running_var.begin(), gpu_blk.get_cv2()->bn->running_var.end()));
+    DEBUG_EXPECT_TRUE(in_gpu.ok() && w1.ok() && g1.ok() && w2.ok() && g2.ok());
+    if (!g2.ok()) return;
+
+    auto fwd_r = gpu_blk.forward_gpu_resident(
+        in_gpu.value(), B, fwd, w1.value(), b1.value(), g1.value(), bt1.value(), m1.value(), v1.value(),
+        w2.value(), b2.value(), g2.value(), bt2.value(), m2.value(), v2.value(), eps);
+    DEBUG_EXPECT_TRUE(fwd_r.ok());
+    if (!fwd_r.ok()) return;
+    std::vector<float> gpu_out;
+    fwd.download_tensor(fwd_r.value(), gpu_out);
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_out, std::vector<float>(ref_out.begin(), ref_out.end()), 1e-4f, "block forward"));
+
+    auto grad_gpu = bwd.upload_tensor(std::vector<float>(ref_grad.begin(), ref_grad.end()));
+    auto bwd_r = gpu_blk.backward_gpu(
+        grad_gpu.value(), in_gpu.value(),
+        gpu_blk.fwd_cv1_out_gpu_, gpu_blk.fwd_cv2_out_gpu_, bwd,
+        w1.value(), g1.value(), m1.value(), v1.value(),
+        w2.value(), g2.value(), m2.value(), v2.value(), B);
+    DEBUG_EXPECT_TRUE(bwd_r.ok());
+    if (!bwd_r.ok()) return;
+    std::vector<float> gpu_grad_in;
+    bwd.download_tensor(bwd_r.value().grad_input, gpu_grad_in);
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_grad_in, std::vector<float>(ref_grad_in.begin(), ref_grad_in.end()), 1e-4f, "block backward grad_input"));
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(bwd_r.value().cv1_grad_weights, ref_cv1_dw, 3e-4f, "block cv1 dw"));
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(bwd_r.value().cv2_grad_weights, ref_cv2_dw, 3e-4f, "block cv2 dw"));
+}
+
+// ── C2F 整层 GPU 常驻 forward + backward vs CPU（Task 6：显存驻留） ──
+// 对齐 yolov8_network.h C2F GPU 分支：forward_gpu_resident（GPU concat + 残差 GPU add
+// + block 间 GPU 链）→ backward_gpu（backward 直接消费 forward 保存的 GPU buffer）。
+// 验证：forward 输出、backward grad_input / 各 conv 权重梯度均与 CPU 全链 <1e-4
+DEBUG_TEST_F(consistency_fixture, c2f_full_layer_resident) {
+    if (!gpu_ready_) return;  // 无 GPU 时 SKIP
+
+    constexpr int B = 1, IN_C = 8, OUT_C = 8, H = 8, W = 8, N_BLOCKS = 2;
+    const float eps = 1e-5f;
+
+    // CPU 参考层 / GPU 目标层（独立实例，避免互相污染 forward 状态）
+    compatible::yolov8::layers::c2f_layer ref(IN_C, OUT_C, N_BLOCKS, true, 0.5f);
+    ref.set_input_shape(H, W);
+    compatible::yolov8::layers::c2f_layer gpu_c2f(IN_C, OUT_C, N_BLOCKS, true, 0.5f);
+    gpu_c2f.set_input_shape(H, W);
+
+    // 同步确定性权重（cv1 → blocks → cv2，顺序与 collect_parameters 一致）
+    auto sync_conv = [](AI::network::layers::conv2d_layer* dst, AI::network::layers::conv2d_layer* src) {
+        std::copy(src->weights.begin(), src->weights.end(), dst->weights.begin());
+        std::copy(src->bias.begin(), src->bias.end(), dst->bias.begin());
+    };
+    std::vector<AI::network::layers::conv2d_layer*> ref_convs;
+    ref_convs.push_back(ref.get_cv1());
+    for (int bi = 0; bi < N_BLOCKS; ++bi) {
+        ref_convs.push_back(ref.get_block(bi)->get_cv1());
+        ref_convs.push_back(ref.get_block(bi)->get_cv2());
+    }
+    ref_convs.push_back(ref.get_cv2());
+    std::vector<AI::network::layers::conv2d_layer*> gpu_convs;
+    gpu_convs.push_back(gpu_c2f.get_cv1());
+    for (int bi = 0; bi < N_BLOCKS; ++bi) {
+        gpu_convs.push_back(gpu_c2f.get_block(bi)->get_cv1());
+        gpu_convs.push_back(gpu_c2f.get_block(bi)->get_cv2());
+    }
+    gpu_convs.push_back(gpu_c2f.get_cv2());
+
+    uint32_t seed = 100;
+    for (size_t ci = 0; ci < ref_convs.size(); ++ci) {
+        auto w = make_random(ref_convs[ci]->weights.size(), 0.3f, seed++);
+        std::copy(w.begin(), w.end(), ref_convs[ci]->weights.begin());
+        std::copy(w.begin(), w.end(), gpu_convs[ci]->weights.begin());
+        auto g = make_random(ref_convs[ci]->bn->gamma.size(), 0.5f, seed++);
+        std::copy(g.begin(), g.end(), ref_convs[ci]->bn->gamma.begin());
+        std::copy(g.begin(), g.end(), gpu_convs[ci]->bn->gamma.begin());
+        auto bt = make_random(ref_convs[ci]->bn->beta.size(), 0.5f, seed++);
+        std::copy(bt.begin(), bt.end(), ref_convs[ci]->bn->beta.begin());
+        std::copy(bt.begin(), bt.end(), gpu_convs[ci]->bn->beta.begin());
+        // running stats 初始值一致（GPU 前向训练语义会原地更新 GPU 缓存）
+        std::copy(ref_convs[ci]->bn->running_mean.begin(), ref_convs[ci]->bn->running_mean.end(),
+                  gpu_convs[ci]->bn->running_mean.begin());
+        std::copy(ref_convs[ci]->bn->running_var.begin(), ref_convs[ci]->bn->running_var.end(),
+                  gpu_convs[ci]->bn->running_var.begin());
+    }
+
+    auto input = make_random(B * IN_C * H * W, 1.0f, 555);
+    core::aligned_vector<float> input_al(input.begin(), input.end());
+
+    // ── CPU 参考 forward + backward ──
+    core::aligned_vector<float> ref_out;
+    ref.forward_cpu(input_al, ref_out, B);
+    core::aligned_vector<float> ref_grad(B * OUT_C * H * W, 1.0f);
+    core::aligned_vector<float> ref_grad_in;
+    ref.backward(ref_grad, ref_grad_in, B);
+    std::vector<std::vector<float>> ref_dw, ref_db;
+    for (auto* c : ref_convs) {
+        ref_dw.emplace_back(c->dw.begin(), c->dw.end());
+        ref_db.emplace_back(c->db.begin(), c->db.end());
+    }
+
+    // ── GPU：上传输入 + 各 conv 权重 ──
+    auto& fwd = compatible::compatible_gpu_manager::instance().get_forward_dispatcher();
+    auto& bwd = compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+    auto in_gpu = fwd.upload_tensor(input);
+    DEBUG_EXPECT_TRUE(in_gpu.ok());
+    if (!in_gpu.ok()) return;
+
+    std::vector<AI::network::gpu::gpu_tensor> ws_w, ws_b, ws_g, ws_bt, ws_m, ws_v;
+    for (size_t ci = 0; ci < gpu_convs.size(); ++ci) {
+        ws_w.push_back(fwd.upload_tensor(std::vector<float>(gpu_convs[ci]->weights.begin(), gpu_convs[ci]->weights.end())).value());
+        std::vector<float> bias_data(gpu_convs[ci]->bias.begin(), gpu_convs[ci]->bias.end());
+        if (gpu_convs[ci]->use_bn && gpu_convs[ci]->bn) std::fill(bias_data.begin(), bias_data.end(), 0.0f);  // BN 幽灵参数
+        ws_b.push_back(fwd.upload_tensor(bias_data).value());
+        ws_g.push_back(fwd.upload_tensor(std::vector<float>(gpu_convs[ci]->bn->gamma.begin(), gpu_convs[ci]->bn->gamma.end())).value());
+        ws_bt.push_back(fwd.upload_tensor(std::vector<float>(gpu_convs[ci]->bn->beta.begin(), gpu_convs[ci]->bn->beta.end())).value());
+        ws_m.push_back(fwd.upload_tensor(std::vector<float>(gpu_convs[ci]->bn->running_mean.begin(), gpu_convs[ci]->bn->running_mean.end())).value());
+        ws_v.push_back(fwd.upload_tensor(std::vector<float>(gpu_convs[ci]->bn->running_var.begin(), gpu_convs[ci]->bn->running_var.end())).value());
+    }
+
+    // ── GPU forward（全链：cv1 → blocks(GPU 链) → GPU concat → cv2，零 CPU 中转）──
+    auto result = gpu_c2f.forward_gpu_resident(
+        in_gpu.value(), B, fwd, ws_w, ws_b, ws_g, ws_bt, ws_m, ws_v, eps);
+    DEBUG_EXPECT_TRUE(result.ok());
+    if (!result.ok()) return;
+
+    std::vector<float> gpu_out;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(result.value(), gpu_out).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(
+        gpu_out, std::vector<float>(ref_out.begin(), ref_out.end()), 1e-4f, "C2F forward 输出"));
+
+    // ── GPU backward（直接消费 forward 保存的 GPU buffer）──
+    auto grad_gpu = bwd.upload_tensor(std::vector<float>(ref_grad.begin(), ref_grad.end()));
+    DEBUG_EXPECT_TRUE(grad_gpu.ok());
+    if (!grad_gpu.ok()) return;
+    auto gpu_result = gpu_c2f.backward_gpu(grad_gpu.value(), bwd, ws_w, ws_g, ws_m, ws_v, B);
+    DEBUG_EXPECT_TRUE(gpu_result.ok());
+    if (!gpu_result.ok()) return;
+
+    std::vector<float> gpu_grad_in;
+    DEBUG_EXPECT_TRUE(bwd.download_tensor(gpu_result.value().grad_input, gpu_grad_in).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(
+        gpu_grad_in, std::vector<float>(ref_grad_in.begin(), ref_grad_in.end()), 1e-4f, "C2F backward grad_input"));
+
+    // 各 conv 权重梯度 vs CPU（容差 3e-4：32 项累加噪声经 BN backward 链放大）
+    for (size_t ci = 0; ci < gpu_convs.size() && ci < gpu_result.value().conv_grads.size(); ++ci) {
+        DEBUG_EXPECT_TRUE(gl_consistency_assert_close(
+            gpu_result.value().conv_grads[ci].grad_weights, ref_dw[ci], 3e-4f,
+            "C2F conv[" + std::to_string(ci) + "] dw"));
+        DEBUG_EXPECT_TRUE(gl_consistency_assert_close(
+            gpu_result.value().conv_grads[ci].grad_bias, ref_db[ci], 3e-4f,
+            "C2F conv[" + std::to_string(ci) + "] db"));
+    }
 }
 
 // ── 融合 conv 批量一致性：batch=2 第 2 个样本 vs CPU（Task 4：conv shader batch 维度修复） ──

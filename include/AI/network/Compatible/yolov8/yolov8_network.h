@@ -465,6 +465,19 @@ private:
         }
     }
 
+    // 权重梯度裁剪：dw/db 联合 max_abs 超过 max_norm 时整体缩放
+    // 与 conv_layer.cpp:894-906（conv backward 内部裁剪）同款语义
+    static void clip_weight_grads_inplace(aligned_vector<float>& dw, aligned_vector<float>& db, float max_norm = 10.0f) {
+        float max_abs = 0.0f;
+        for (float v : dw) { float a = std::abs(v); if (a > max_abs) max_abs = a; }
+        for (float v : db) { float a = std::abs(v); if (a > max_abs) max_abs = a; }
+        if (max_abs > max_norm) {
+            float scale = max_norm / max_abs;
+            for (float& v : dw) v *= scale;
+            for (float& v : db) v *= scale;
+        }
+    }
+
     // 将层 li 的梯度路由到其前置层（正向依赖的层）
     void route_gradient_to_prereqs(int li, int batch_size);
     // 将指定梯度路由到层 li 的前置层（backward 函数直接传 grad_input，避免覆盖 grad_buffers_）
@@ -3169,6 +3182,14 @@ inline void yolov8_network::backward_sequential(
                                 conv->output_height, conv->output_width);
                             if (r.ok()) {
                                 auto& res = r.value();
+                                // === 层间梯度裁剪（CPU 路径同款，GPU 链就地执行零传输）===
+                                // CPU 路径在每层 backward 后对 grad_input 做 clip_gradient_inplace(max_norm=10)
+                                // （yolov8_network.h clip_gradient_inplace）；GPU 链此前缺失该裁剪，
+                                // 导致层间梯度指数爆炸 → GL loss 失控。此处用 clip shader 就地缩放
+                                // grad_input buffer，不下载本体。
+                                if (auto cr = bwd_disp.dispatch_clip_gpu(res.grad_input, 10.0f); !cr.ok()) {
+                                    print(MES::_war, "[backward_seq] CONV[{}] grad_input GPU裁剪失败: {}", li, cr.error_string());
+                                }
                                 // === 关键优化：grad_input 保留在 GPU，供下一层 CONV 直接使用 ===
                                 pending_gpu_grad = std::move(res.grad_input);
                                 has_pending_gpu_grad = true;
@@ -3177,8 +3198,16 @@ inline void yolov8_network::backward_sequential(
                                 std::vector<float> dw_tmp, db_tmp;
                                 bwd_disp.download_tensor(res.grad_weights, dw_tmp);
                                 bwd_disp.download_tensor(res.grad_bias, db_tmp);
+                                // CPU 路径 conv->backward 每 pass 开头清零 dw/db（conv_layer.cpp:667）；
+                                // GPU 常驻路径不走 backward，必须在此清零再累加，否则跨 epoch 叠加
+                                std::fill(conv->dw.begin(), conv->dw.end(), 0.0f);
+                                std::fill(conv->db.begin(), conv->db.end(), 0.0f);
                                 for (size_t k = 0; k < conv->dw.size() && k < dw_tmp.size(); ++k) conv->dw[k] += dw_tmp[k];
                                 for (size_t k = 0; k < conv->db.size() && k < db_tmp.size(); ++k) conv->db[k] += db_tmp[k];
+                                // dw/db 边界裁剪：conv_backward 内部（conv_layer.cpp:894-906）只裁剪
+                                // 本层 GEMM 直接产物；GPU 链的 dw/db 在 dispatcher 下载后在此累加，
+                                // 需补同款裁剪（max_abs>10 → scale=10/max_abs），与 CPU 语义对齐
+                                clip_weight_grads_inplace(conv->dw, conv->db);
                                 print(MES::_log, "[backward_seq] CONV[{}] GPU常驻backward成功, grad_input保留在GPU (batch={}, chain={})",
                                       li, batch_size, from_chain);
                                 // 不调用 route_gradient_to_prereqs —— grad_input 在 GPU 上，下一层直接使用
@@ -3301,17 +3330,20 @@ conv_cpu_fallback:
                             ws.weights, ws.gammas, ws.means, ws.vars,
                             batch_size);
                         if (gpu_result.ok()) {
-                            // Download grad_input 到 CPU
-                            std::vector<float> grad_input_cpu;
-                            bwd_disp.download_tensor(gpu_result.value().grad_input, grad_input_cpu);
-                            aligned_vector<float> grad_input(grad_input_cpu.begin(), grad_input_cpu.end());
-                            clip_gradient_inplace(grad_input);
-
                             // 累加权重梯度到 C2F 内部各 conv 层
                             c2f->apply_gpu_weight_grads(gpu_result.value().conv_grads);
 
-                            route_gradient_to_prereqs(li, batch_size, grad_input);
-                            print(MES::_log, "[backward_seq] C2F[{}] GPU backward 成功", li);
+                            // 设备一致性：grad_input 保留在 GPU 梯度链，交给前置层（通常为 CONV）
+                            // 直接消费，避免 download→upload 往返（C2F 单输入，链路由唯一前置层消费；
+                            // 若前置层为 CONCAT/C2F/SPPF/UPSAMPLE，其分支会自行下载该 pending 梯度）
+                            // 层间梯度裁剪（CPU 路径同款 clip_gradient_inplace, max_norm=10）：GPU 链
+                            // 就地执行，零传输
+                            if (auto cr = bwd_disp.dispatch_clip_gpu(gpu_result.value().grad_input, 10.0f); !cr.ok()) {
+                                print(MES::_war, "[backward_seq] C2F[{}] grad_input GPU裁剪失败: {}", li, cr.error_string());
+                            }
+                            pending_gpu_grad = std::move(gpu_result.value().grad_input);
+                            has_pending_gpu_grad = true;
+                            print(MES::_log, "[backward_seq] C2F[{}] GPU backward 成功, grad_input 保留 GPU 链", li);
                             break;
                         }
                         print(MES::_war, "[backward_seq] C2F[{}] GPU backward 失败: {}, 回退CPU", li,
@@ -3319,10 +3351,17 @@ conv_cpu_fallback:
                     }
                 }
 
-                // CPU 回退
+                // CPU 回退（GPU forward 路径不维护 CPU 成员，需先检查状态再调用）
                 aligned_vector<float> grad_input;
-                c2f->backward(dout, grad_input, batch_size);
-                clip_gradient_inplace(grad_input);
+                if (c2f->has_cpu_backward_state()) {
+                    c2f->backward(dout, grad_input, batch_size);
+                    clip_gradient_inplace(grad_input);
+                } else {
+                    print(MES::_err, "[backward_seq] C2F[{}] CPU fallback backward 缺少 forward 状态, 跳过",
+                          li);
+                    grad_input.assign(static_cast<size_t>(batch_size) * c2f->get_in_channels() *
+                                          c2f->get_output_height() * c2f->get_output_width(), 0.0f);
+                }
                 route_gradient_to_prereqs(li, batch_size, grad_input);
                 break;
             }

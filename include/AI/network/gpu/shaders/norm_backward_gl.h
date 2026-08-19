@@ -19,9 +19,10 @@ layout(std430, binding = 5) buffer GradInput { float grad_in[]; };
 layout(std430, binding = 6) buffer GradGamma { float grad_gamma[]; };
 layout(std430, binding = 7) buffer GradBeta { float grad_beta[]; };
 
-uniform int push_constant_1_0; // num_features
-uniform int push_constant_1_1; // element_count
+uniform int push_constant_1_0; // num_features (C)
+uniform int push_constant_1_1; // element_count (B*C*H*W)
 uniform int push_constant_1_2; // epsilon (float 的 uint32 位表示)
+uniform int push_constant_1_3; // spatial_size (H*W)
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -29,16 +30,20 @@ void main() {
 
     float epsilon = intBitsToFloat(push_constant_1_2);
     int f = int(idx);
-    int batch_elem = push_constant_1_1 / push_constant_1_0;
+    int C = push_constant_1_0;
+    int S = push_constant_1_3;           // spatial_size
+    int batch_elem = push_constant_1_1 / push_constant_1_0;  // B*S
 
     float m = mean[f];
     float v = variance[f];
     float g = gamma[f];
 
+    // 【布局】与 BN forward（batch_stats_forward_gl.h）一致：NCHW，
+    // 元素索引 iidx = (b*C + f)*S + s；i 遍历 (b,s) → b = i/S, s = i%S
     float dg = 0.0;
     float db = 0.0;
     for (int i = 0; i < batch_elem; i++) {
-        int iidx = i * push_constant_1_0 + f;
+        int iidx = (i / S) * C * S + f * S + (i % S);
         float x_norm = (data_in[iidx] - m) / sqrt(v + epsilon);
         dg += grad_out[iidx] * x_norm;
         db += grad_out[iidx];
@@ -51,19 +56,23 @@ void main() {
     float sum_grad = 0.0;
     float sum_grad_xhat = 0.0;
     for (int i = 0; i < batch_elem; i++) {
-        int iidx = i * push_constant_1_0 + f;
+        int iidx = (i / S) * C * S + f * S + (i % S);
         sum_grad += grad_out[iidx];
         // 必须使用归一化的 x_hat，与 CPU norm_layer.cpp:131-165 一致
         float x_hat_i = (data_in[iidx] - m) * inv_std;
         sum_grad_xhat += grad_out[iidx] * x_hat_i;
     }
 
+    // γ/σ clamp 与 CPU norm_layer.cpp:143-144 一致（防止 σ 极小时梯度被放大）
+    float g_scale = g * inv_std;
+    g_scale = clamp(g_scale, -10.0, 10.0);
+
     for (int i = 0; i < batch_elem; i++) {
-        int iidx = i * push_constant_1_0 + f;
+        int iidx = (i / S) * C * S + f * S + (i % S);
         float x_hat = (data_in[iidx] - m) * inv_std;
         // din = γ/σ * (dout - mean(dout) - x̂ * mean(dout * x̂))
         // 与 CPU 公式完全一致：分母无额外 (v+epsilon)
-        grad_in[iidx] = g * inv_std * (grad_out[iidx] - sum_grad / float(batch_elem) - x_hat * sum_grad_xhat / float(batch_elem));
+        grad_in[iidx] = g_scale * (grad_out[iidx] - sum_grad / float(batch_elem) - x_hat * sum_grad_xhat / float(batch_elem));
     }
 }
 )";

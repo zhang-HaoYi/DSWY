@@ -107,6 +107,12 @@ public:
         int h, int w, int batch = 1
     );
 
+    // 逐元素加法 GPU 常驻版：out = a + b（同尺寸，bottleneck 残差连接等用）
+    result<gpu_tensor> dispatch_elementwise_add_gpu(
+        const gpu_tensor& a,
+        const gpu_tensor& b
+    );
+
     // Upsample GPU 常驻版（最近邻插值，支持 batch）
     result<gpu_tensor> dispatch_upsample_forward_gpu(
         const gpu_tensor& input,
@@ -633,6 +639,50 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_concat2_forward_gpu(
 
     if (!ok.ok()) {
         print(MES::_war, "<GPU_Forward_Dispatcher> concat2_forward_gpu失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+
+    stats_.total_dispatches++;
+    return result<gpu_tensor>::success(std::move(output_buf));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Elementwise Add — out[i] = a[i] + b[i]（GPU 常驻）
+// ═══════════════════════════════════════════════════════════════════════════
+inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_elementwise_add_gpu(
+    const gpu_tensor& a,
+    const gpu_tensor& b) {
+
+    if (a.element_count != b.element_count || a.element_count == 0) {
+        return result<gpu_tensor>::failure(network_error::invalid_argument,
+            "elementwise_add_gpu: 输入尺寸不一致或为空");
+    }
+    size_t output_size = a.element_count;
+    gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
+    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+
+    gpu_tensor& a_mut = const_cast<gpu_tensor&>(a);
+    gpu_tensor& b_mut = const_cast<gpu_tensor&>(b);
+
+    auto ok = execute_shader(shaders::get_elementwise_add_shader(), "elementwise_add_gpu",
+        {static_cast<uint32_t>(output_size)},
+        bindings,
+        {&a_mut, &b_mut, &output_buf},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>(output_size), 256),
+        256);
+
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_Forward_Dispatcher> elementwise_add_gpu失败: {}", ok.error_string());
         stats_.cpu_fallbacks++;
         return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
     }

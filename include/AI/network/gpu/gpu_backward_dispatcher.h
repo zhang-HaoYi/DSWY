@@ -227,6 +227,17 @@ public:
         std::vector<float>& grad_b,
         size_t element_count
     );
+
+    // 逐元素加法 GPU 常驻版：out = a + b（bottleneck 残差梯度叠加用）
+    result<gpu_tensor> dispatch_elementwise_add_gpu(
+        const gpu_tensor& a,
+        const gpu_tensor& b
+    );
+    
+    // GPU 层间梯度裁剪：就地缩放 data，使 max_abs(data) ≤ max_norm
+    // 与 CPU 路径 clip_gradient_inplace(max_norm=10) 语义一致；GPU 链零传输
+    // （reduce 求 max_abs → 回读 workgroup 数个标量 → 就地 scale，不下载梯度本体）
+    result<void> dispatch_clip_gpu(gpu_tensor& data, float max_norm = 10.0f);
     
     // ========== 统计信息 ==========
     struct stats {
@@ -324,6 +335,9 @@ inline bool gpu_backward_dispatcher::precompile_shaders() {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
         {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
     };
+    std::vector<rhi::descriptor_binding> one_buf = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
 
     // 用虚拟 push_constants 触发编译（12个int）
     std::vector<uint32_t> dummy_pc(12, 0u);
@@ -332,14 +346,18 @@ inline bool gpu_backward_dispatcher::precompile_shaders() {
     std::string input_src = shaders::get_conv2d_backward_input_shader();
     std::string weights_src = shaders::get_conv2d_backward_weights_shader();
     std::string bias_src = shaders::get_conv2d_backward_bias_shader();
+    std::string clip_reduce_src = shaders::get_clip_gpu_reduce_shader();
+    std::string clip_scale_src = shaders::get_clip_gpu_scale_shader();
 
     int ok_count = 0;
     if (compile_one("conv2d_backward_input_fused", input_src.c_str(), dummy_pc, three_buf)) ok_count++;
     if (compile_one("conv2d_backward_weights_fused", weights_src.c_str(), dummy_pc, three_buf)) ok_count++;
     if (compile_one("conv2d_backward_bias", bias_src.c_str(), dummy_pc, two_buf)) ok_count++;
+    if (compile_one("clip_gpu_reduce", clip_reduce_src.c_str(), dummy_pc, two_buf)) ok_count++;
+    if (compile_one("clip_gpu_scale", clip_scale_src.c_str(), dummy_pc, one_buf)) ok_count++;
 
-    print(MES::_inf, "<GPU_Backward_Dispatcher> 预编译完成: {}/3 着色器就绪", ok_count);
-    return ok_count == 3;
+    print(MES::_inf, "<GPU_Backward_Dispatcher> 预编译完成: {}/5 着色器就绪", ok_count);
+    return ok_count == 5;
 }
 
 inline result<gpu_tensor> gpu_backward_dispatcher::create_and_upload(
@@ -495,17 +513,20 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
         };
-        int grid_x = (OH_OW + TILE - 1) / TILE;
-        int grid_y = (in_channels + TILE - 1) / TILE;
+        // 注意：from_global 传入原始元素数（非预 ceil 值），由内部按 local_size 计算工作组数；
+        // 预 ceil 后再传会导致 double-ceil → 工作组不足 → 部分输出恒为 0（历史 bug）
+        // grad_input 输出为输入空间 [IC, IH*IW]，x 维度 = height*width（B=1 语义）
         auto ok = execute_shader(shader, "conv2d_backward_input_fused",
             {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
              static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
              static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
-             0u, 0u, 0u, 0u, 0u, 0u},
+             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+             static_cast<uint32_t>(height), static_cast<uint32_t>(width),
+             0u, 0u},
             bindings,
             {&weights_buf.value(), &grad_out_buf.value(), &grad_in_buf},
             rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(grid_x), TILE, static_cast<uint32_t>(grid_y), TILE, 1, 1), TILE, TILE);
+                static_cast<uint32_t>(height * width), TILE, static_cast<uint32_t>(in_channels), TILE, 1, 1), TILE, TILE);
         if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_input fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
         stats_.total_tiles++;
     }
@@ -518,8 +539,6 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
         };
-        int grid_x = (IC_KK + TILE - 1) / TILE;
-        int grid_y = (out_channels + TILE - 1) / TILE;
         auto ok = execute_shader(shader, "conv2d_backward_weights_fused",
             {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
              static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
@@ -530,7 +549,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
             bindings,
             {&grad_out_buf.value(), &input_buf.value(), &grad_w_buf},
             rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(grid_x), TILE, static_cast<uint32_t>(grid_y), TILE, 1, 1), TILE, TILE);
+                static_cast<uint32_t>(IC_KK), TILE, static_cast<uint32_t>(out_channels), TILE, 1, 1), TILE, TILE);
         if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_weights fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
         stats_.total_tiles++;
     }
@@ -624,17 +643,17 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
         };
-        int grid_x = (B_OH_OW + TILE - 1) / TILE;
-        int grid_y = (in_channels + TILE - 1) / TILE;
         auto ok = execute_shader(shader, "conv2d_backward_input_fused",
             {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
              static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
              static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
-             0u, 0u, 0u, 0u, 0u, 0u},
+             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+             static_cast<uint32_t>(height), static_cast<uint32_t>(width),
+             0u, 0u},
             bindings,
             {const_cast<gpu_tensor*>(&weights_buf), &grad_out_buf.value(), &grad_in_buf},
             rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(grid_x), TILE, static_cast<uint32_t>(grid_y), TILE, 1, 1), TILE, TILE);
+                static_cast<uint32_t>(height * width), TILE, static_cast<uint32_t>(in_channels), TILE, 1, 1), TILE, TILE);
         if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_input fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
         stats_.total_tiles++;
     }
@@ -648,8 +667,6 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
         };
-        int grid_x = (IC_KK + TILE - 1) / TILE;
-        int grid_y = (out_channels + TILE - 1) / TILE;
         auto ok = execute_shader(shader, "conv2d_backward_weights_fused",
             {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
              static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
@@ -660,7 +677,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
             bindings,
             {&grad_out_buf.value(), &input_buf.value(), &grad_w_buf},
             rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(grid_x), TILE, static_cast<uint32_t>(grid_y), TILE, 1, 1), TILE, TILE);
+                static_cast<uint32_t>(IC_KK), TILE, static_cast<uint32_t>(out_channels), TILE, 1, 1), TILE, TILE);
         if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_weights fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
         stats_.total_tiles++;
     }
@@ -1012,6 +1029,122 @@ inline result<void> gpu_backward_dispatcher::dispatch_elementwise_add_backward(
     return result<void>::success();
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Elementwise Add — out[i] = a[i] + b[i]（GPU 常驻，残差梯度叠加）
+// ═══════════════════════════════════════════════════════════════════════════
+inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_elementwise_add_gpu(
+    const gpu_tensor& a,
+    const gpu_tensor& b) {
+
+    if (a.element_count != b.element_count || a.element_count == 0) {
+        return result<gpu_tensor>::failure(network_error::invalid_argument,
+            "elementwise_add_gpu: 输入尺寸不一致或为空");
+    }
+    size_t output_size = a.element_count;
+    gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
+    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+
+    gpu_tensor& a_mut = const_cast<gpu_tensor&>(a);
+    gpu_tensor& b_mut = const_cast<gpu_tensor&>(b);
+
+    auto ok = execute_shader(shaders::get_elementwise_add_shader(), "elementwise_add_gpu",
+        {static_cast<uint32_t>(output_size)},
+        bindings,
+        {&a_mut, &b_mut, &output_buf},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>(output_size), 256),
+        256);
+
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_Backward_Dispatcher> elementwise_add_gpu失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+
+    stats_.total_dispatches++;
+    return result<gpu_tensor>::success(std::move(output_buf));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// GPU 层间梯度裁剪 — 就地缩放 data，使 max_abs(data) ≤ max_norm
+// 两遍实现（GPU 链零传输）：
+//   1. reduce 着色器：每工作组 shared memory 求局部 max_abs，写 partial[wg]
+//   2. CPU 回读 partial（workgroup 数 float，小标量回读，参考 BN running stats
+//      回读先例），若 max_abs > max_norm 则计算 scale
+//   3. scale 着色器：data[i] *= scale 就地缩放
+// 语义与 CPU 路径 clip_gradient_inplace（yolov8_network.h:458-466）一致。
+inline result<void> gpu_backward_dispatcher::dispatch_clip_gpu(
+    gpu_tensor& data, float max_norm) {
+    if (!ready_ || !dispatcher_) {
+        return result<void>::failure(network_error::gpu_unavailable, "clip_gpu: dispatcher 未就绪");
+    }
+    size_t n = data.element_count > 0 ? data.element_count : data.host_data.size();
+    if (n == 0) return result<void>::success();
+
+    // Pass 1: 每 256 元素一个工作组，求局部 max_abs 写入 partial
+    size_t workgroups = (n + 255) / 256;
+    gpu_tensor partial = device_mgr_->create_buffer(workgroups);
+    if (auto r = device_mgr_->upload_to_gpu(partial); !r.ok()) {
+        return result<void>::failure(r.error());
+    }
+
+    std::vector<rhi::descriptor_binding> two_buf = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+    auto ok = execute_shader(shaders::get_clip_gpu_reduce_shader(), "clip_gpu_reduce",
+        {static_cast<uint32_t>(n)},
+        two_buf, {&data, &partial},
+        rhi::compute_dispatch_dims::from_global(static_cast<uint32_t>(n), 256),
+        256);
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_BWD_GPU> clip_gpu reduce 失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<void>::failure(network_error::gpu_unavailable, "clip_gpu reduce failed: " + ok.error_string());
+    }
+
+    // 回读 partial（小标量回读：workgroup 数个 float）
+    if (auto r = device_mgr_->download_from_gpu(partial); !r.ok()) {
+        return result<void>::failure(r.error());
+    }
+    float max_abs = 0.0f;
+    for (float v : partial.host_data) {
+        if (v > max_abs) max_abs = v;
+    }
+
+    stats_.total_dispatches++;
+    if (max_abs <= max_norm) return result<void>::success();  // 无需裁剪
+
+    // Pass 2: 就地缩放 data *= max_norm / max_abs
+    float scale = max_norm / max_abs;
+    uint32_t scale_bits;
+    std::memcpy(&scale_bits, &scale, sizeof(float));
+
+    std::vector<rhi::descriptor_binding> one_buf = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+    auto ok2 = execute_shader(shaders::get_clip_gpu_scale_shader(), "clip_gpu_scale",
+        {static_cast<uint32_t>(n), scale_bits},
+        one_buf, {&data},
+        rhi::compute_dispatch_dims::from_global(static_cast<uint32_t>(n), 256),
+        256);
+    if (!ok2.ok()) {
+        print(MES::_war, "<GPU_BWD_GPU> clip_gpu scale 失败: {}", ok2.error_string());
+        stats_.cpu_fallbacks++;
+        return result<void>::failure(network_error::gpu_unavailable, "clip_gpu scale failed: " + ok2.error_string());
+    }
+    stats_.total_dispatches++;
+    return result<void>::success();
+}
+
 // ==================== GPU 常驻 Backward 接口 ====================
 // input/grad_output/weights 已在 GPU 上，grad 输出也留在 GPU
 
@@ -1109,12 +1242,14 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
             {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
              static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
              static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
-             0u, 0u, 0u, 0u, 0u, 0u},
+             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+             static_cast<uint32_t>(height), static_cast<uint32_t>(width),
+             0u, 0u},
             bindings,
             {&w_mut, &g_mut, &grad_in_buf},
             rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>((B_OH_OW + TILE - 1) / TILE), TILE,
-                static_cast<uint32_t>((in_channels + TILE - 1) / TILE), TILE, 1, 1), TILE, TILE);
+                static_cast<uint32_t>(height * width), TILE,
+                static_cast<uint32_t>(in_channels), TILE, 1, 1), TILE, TILE);
         if (!ok.ok()) { print(MES::_err, "<GPU_BWD_GPU> [1/3] grad_input 失败: {}", ok.error_string()); }
         else { print(MES::_log, "<GPU_BWD_GPU> [1/3] grad_input 完成"); }
     }
@@ -1138,8 +1273,8 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
             bindings,
             {&g_mut, &in_mut, &grad_w_buf},
             rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>((IC_KK + TILE - 1) / TILE), TILE,
-                static_cast<uint32_t>((out_channels + TILE - 1) / TILE), TILE, 1, 1), TILE, TILE);
+                static_cast<uint32_t>(IC_KK), TILE,
+                static_cast<uint32_t>(out_channels), TILE, 1, 1), TILE, TILE);
         if (!ok.ok()) { print(MES::_err, "<GPU_BWD_GPU> [2/3] grad_weights 失败: {}", ok.error_string()); }
         else { print(MES::_log, "<GPU_BWD_GPU> [2/3] grad_weights 完成"); }
     }
@@ -1215,9 +1350,9 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_maxpool_backward_gpu
          static_cast<uint32_t>(out_height * out_width), 0u, 0u, 0u, 0u},
         bindings, {&in_mut, &g_mut, &grad_in_buf},
         rhi::compute_dispatch_dims::from_global(
-            static_cast<uint32_t>((out_width + 15) / 16), 16,
-            static_cast<uint32_t>((out_height + 15) / 16), 16,
-            static_cast<uint32_t>((channels + 15) / 16), 1), 16, 16);
+            static_cast<uint32_t>(out_width), 16,
+            static_cast<uint32_t>(out_height), 16,
+            static_cast<uint32_t>(channels), 1), 16, 16);
 
     if (!ok.ok()) { print(MES::_war, "<GPU_BWD_GPU> maxpool_backward失败: {}", ok.error_string()); }
     stats_.total_dispatches++;
@@ -1268,7 +1403,7 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_activation_backward_
         {static_cast<uint32_t>(element_count), static_cast<uint32_t>(act_type), alpha_bits, 0u},
         bindings, {&in_mut, &g_mut, &grad_in_buf},
         rhi::compute_dispatch_dims::from_global(
-            static_cast<uint32_t>((element_count + 255) / 256), 256, 1, 1, 1, 1), 256);
+            static_cast<uint32_t>(element_count), 256, 1, 1, 1, 1), 256);
 
     if (!ok.ok()) { print(MES::_err, "<GPU_ActBWD> activation_backward 失败: {}", ok.error_string()); }
     else { print(MES::_log, "<GPU_ActBWD> dispatch 完成"); }
@@ -1345,7 +1480,8 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_bn_backward_gpu(
           g_mut.buffer?(void*)g_mut.buffer.get():nullptr);
 
     auto ok = execute_shader(shaders::get_norm_backward_shader(true), "batchnorm_backward",
-        {static_cast<uint32_t>(channels), static_cast<uint32_t>(element_count), epsilon_bits, 0u},
+        {static_cast<uint32_t>(channels), static_cast<uint32_t>(element_count), epsilon_bits,
+         static_cast<uint32_t>(spatial_size)},
         bindings,
         {&in_mut, &g_mut, &gamma_mut, &mean_mut, &var_mut,
          &grad_in_buf, &grad_gamma_buf, &grad_beta_buf},

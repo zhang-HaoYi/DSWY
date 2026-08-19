@@ -34,69 +34,65 @@ layout(std430, binding = 0) buffer Weights { float W[]; };
 layout(std430, binding = 1) buffer GradOut { float G[]; };
 layout(std430, binding = 2) buffer GradInput { float C[]; };
 
-uniform int push_constant_1_0;  // IC (M)
+uniform int push_constant_1_0;  // IC
 uniform int push_constant_1_1;  // OC
 uniform int push_constant_1_2;  // K
 uniform int push_constant_1_3;  // OH
 uniform int push_constant_1_4;  // OW
-uniform int push_constant_1_5;  // OC*K*K (KK, 列维度)
-
-shared float sA[16][16];
-shared float sB[16][16];
+uniform int push_constant_1_5;  // OC*K*K (KK)
+uniform int push_constant_1_6;  // S (stride)
+uniform int push_constant_1_7;  // P (padding)
+uniform int push_constant_1_8;  // IH (input height)
+uniform int push_constant_1_9;  // IW (input width)
 
 void main() {
     int tx = int(gl_LocalInvocationID.x);
     int ty = int(gl_LocalInvocationID.y);
-    int gx = int(gl_GlobalInvocationID.x);
-    int gy = int(gl_GlobalInvocationID.y);
+    // 必须用 gl_WorkGroupID（gl_GlobalInvocationID 已含本地偏移，再乘 TILE 会索引跳跃）
+    int gx = int(gl_WorkGroupID.x);
+    int gy = int(gl_WorkGroupID.y);
 
-    int M  = push_constant_1_0;   // IC
+    int IC = push_constant_1_0;
     int OC = push_constant_1_1;
     int K  = push_constant_1_2;
     int OH = push_constant_1_3;
     int OW = push_constant_1_4;
-    int KK = push_constant_1_5;   // OC*K*K
+    int S  = push_constant_1_6;
+    int P  = push_constant_1_7;
+    int IH = push_constant_1_8;
+    int IW = push_constant_1_9;
     int OH_OW = OH * OW;
+    int IH_IW = IH * IW;
 
-    int col = gx * TILE + tx;     // 列索引: OH*OW 范围
-    int row = gy * TILE + ty;     // 行索引: IC 范围
+    int col = gx * TILE + tx;     // 列索引: 输入空间位置 IH*IW
+    int row = gy * TILE + ty;     // 行索引: IC
 
+    if (row >= IC || col >= IH_IW) return;
+
+    int ih = col / IW;
+    int iw = col % IW;
+
+    // col2im 融合：C[ic][ih][iw] = sum_{oc,ky,kx} W[oc][ic][ky][kx] * G[oc][oh][ow]
+    // 其中 oh=(ih+P-ky)/S、ow=(iw+P-kx)/S（需整除且越界）；K=1/S=1/P=0 时退化为
+    // 原"同位" GEMM。注意：B=1 语义（batch 维度为已知限制，与既有 shader 一致）。
     float acc = 0.0;
-    int numTiles = (KK + TILE - 1) / TILE;
-
-    for (int t = 0; t < numTiles; t++) {
-        int k = t * TILE;
-
-        // sA[ty][tx] = W^T[row][k+tx] = W[oc][row][ky][kx]
-        sA[ty][tx] = 0.0;
-        int flat_k_a = k + tx;
-        if (row < M && flat_k_a < KK) {
-            int oc_a  = flat_k_a / (K * K);
-            int rem_a = flat_k_a % (K * K);
-            int ky_a  = rem_a / K;
-            int kx_a  = rem_a % K;
-            sA[ty][tx] = W[((oc_a * M + row) * K + ky_a) * K + kx_a];
+    for (int ky = 0; ky < K; ++ky) {
+        int t = ih + P - ky;
+        if (t < 0 || (t % S) != 0) continue;
+        int oh = t / S;
+        if (oh >= OH) continue;
+        for (int kx = 0; kx < K; ++kx) {
+            int u = iw + P - kx;
+            if (u < 0 || (u % S) != 0) continue;
+            int ow = u / S;
+            if (ow >= OW) continue;
+            for (int oc = 0; oc < OC; ++oc) {
+                float w = W[((oc * IC + row) * K + ky) * K + kx];
+                acc += w * G[oc * OH_OW + oh * OW + ow];
+            }
         }
-
-        // sB[ty][tx] = im2col_G[flat_k_b][col]
-        // im2col融合: iG[flat_k][n] = G[oc * OH_OW + n]
-        sB[ty][tx] = 0.0;
-        int flat_k_b = k + ty;
-        if (col < OH_OW && flat_k_b < KK) {
-            int oc_b = flat_k_b / (K * K);
-            sB[ty][tx] = G[oc_b * OH_OW + col];
-        }
-
-        barrier();
-        for (int kk = 0; kk < TILE; kk++) {
-            acc += sA[ty][kk] * sB[kk][tx];
-        }
-        barrier();
     }
-
-    if (row < M && col < OH_OW) {
-        C[row * OH_OW + col] = acc;
-    }
+    C[row * IH_IW + col] = acc;
 }
 )";
 
@@ -134,8 +130,9 @@ shared float sB[16][16];
 void main() {
     int tx = int(gl_LocalInvocationID.x);
     int ty = int(gl_LocalInvocationID.y);
-    int gx = int(gl_GlobalInvocationID.x);
-    int gy = int(gl_GlobalInvocationID.y);
+    // 同 grad_input：必须用 gl_WorkGroupID，避免与本地偏移重复累加
+    int gx = int(gl_WorkGroupID.x);
+    int gy = int(gl_WorkGroupID.y);
 
     int M  = push_constant_1_0;   // OC
     int IC = push_constant_1_1;
@@ -219,13 +216,17 @@ void main() {
     uint oc = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
     uint OC = uint(push_constant_1_0);
+    uint OH_OW = uint(push_constant_1_1) * uint(push_constant_1_2);
     uint total = uint(push_constant_1_3);
 
     if (oc >= OC) return;
 
+    // 实际布局 G[(b*OC + oc)*OH_OW + hw]（NCHW），按 [b][hw] 遍历累加
     float sum = 0.0;
     for (uint i = tid; i < total; i += 256u) {
-        sum += G[i * OC + oc];
+        uint b = i / OH_OW;
+        uint hw = i % OH_OW;
+        sum += G[(b * OC + oc) * OH_OW + hw];
     }
 
     partial[tid] = sum;

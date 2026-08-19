@@ -7,6 +7,24 @@
 
 ---
 
+## [2026-08-19] (3) - **GL链 Task6 显存驻留 + col2im 数学修正 + 层间裁剪对齐：GL loss 5.80 vs CPU 5.88（差距 1.4%）**
+
+### 🚀 新功能
+- **C2F/SPPF 显存驻留**：`forward_gpu_resident`/`backward_gpu` 消除 download/upload CPU 中转——block 间 GPU 链传递、GPU concat 链式拼接、残差 GPU add（`dispatch_elementwise_add_gpu`）、backward 直接消费 forward 保存的 GPU buffer（`fwd_cv1_out_gpu_`/`fwd_cv2_out_gpu_`/`fwd_cv2_input_gpu_`）；grad_input 保留 GPU 梯度链交给前置层，避免每层往返
+- **GPU 层间梯度裁剪**：新增 `clip_gpu_gl.h`（reduce+scale 两遍 shader，GPU 链就地裁剪零传输），C2F/CONV grad_input 保留 GPU 链前补 10.0 裁剪；dw/db CPU 边界补 `conv_layer.cpp:894-906` 同款裁剪（`clip_weight_grads_inplace`）
+
+### 🐛 Bug修复
+- **conv2d backward col2im 数学修正**（`conv2d_backward_gl.h`）：grad_input 从"同位 GEMM"改为真 col2im（支持 stride/padding，`oh=(ih+P-ky)/S` 整除语义）；push constants 补 S/P/IH/IW；修复 double-ceil 工作组不足（`from_global` 传原始元素数）；`gl_WorkGroupID` 替代 `gl_GlobalInvocationID` 防索引跳跃
+- **BN backward NCHW 布局 + clamp**（`norm_backward_gl.h`）：元素索引 `(i/S)*C*S+f*S+(i%S)` 与 forward 布局一致；γ/σ 梯度 clamp 对齐 CPU `norm_layer.cpp:143-144`
+- **C2F backward 全 0 梯度防护**：`has_cpu_backward_state()` 检查，GPU forward 路径无 CPU 镜像时跳过 CPU fallback（不输出全 0）
+
+### 📊 验收
+- 逐层一致性测试 `test_gl_layer_consistency` 10/10 全绿（含 conv/bottleneck/C2F 整层 GPU 常驻用例）
+- test_yolov8 三后端对比：**GL 5.80 vs CPU 5.88（差距 1.4%，目标 ≤5%）**；GL 308s / CPU 82s（10 轮单图）
+- test_all_gpu 16/16 回归通过
+
+---
+
 ## [2026-08-19] (2) - **bitmap_manager 滑动窗口平滑：解决动态负载切片数波动过大**
 
 ### 🐛 Bug修复

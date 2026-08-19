@@ -36,6 +36,7 @@
 #include "tiling_helpers_gl.h"
 #include "batch_stats_forward_gl.h"
 #include "bn_output_gl.h"
+#include "clip_gpu_gl.h"
 
 #include <string>
 
@@ -118,6 +119,15 @@ inline std::string get_elementwise_add_shader() {
 
 inline std::string get_elementwise_mul_shader() {
     return ELEMENTWISE_MUL_GL;
+}
+
+// GPU 层间梯度裁剪：reduce 求 max_abs + 就地 scale
+inline std::string get_clip_gpu_reduce_shader() {
+    return CLIP_GPU_REDUCE_GL;
+}
+
+inline std::string get_clip_gpu_scale_shader() {
+    return CLIP_GPU_SCALE_GL;
 }
 
 // Tiling 辅助着色器获取函数
