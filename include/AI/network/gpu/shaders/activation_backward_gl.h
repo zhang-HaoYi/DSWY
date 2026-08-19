@@ -14,10 +14,10 @@ layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer GradOutput { float grad_out[]; };
 layout(std430, binding = 2) buffer GradInput { float grad_in[]; };
 
-uniform int push_constant_1_0; // element_count
+uniform int push_constant_1_0; // element_count（本块元素数）
 uniform int push_constant_1_1; // act_type
 uniform int push_constant_1_2; // alpha (float 的 uint32 位表示，用 intBitsToFloat 转换)
-uniform int push_constant_1_3; // 保留
+uniform int push_constant_1_3; // tile_offset（分块起始偏移，plan_tiles 生成；整块时为 0）
 
 // 【输入语义】data_in 必须是激活后输出 y（与 CPU activate_der(y) 一致，
 // conv_layer.cpp backward 传 full_output）。ReLU6 单调，y 语义与 x 语义等价。
@@ -65,8 +65,9 @@ float softplus_grad(float x, float g) {
 }
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= uint(push_constant_1_0)) return;
+    // 分块定位：全局索引 = 本地索引 + tile_offset；越界即跳过（分块末块非对齐）
+    uint idx = gl_GlobalInvocationID.x + uint(push_constant_1_3);
+    if (idx >= uint(push_constant_1_3) + uint(push_constant_1_0)) return;
 
     float x = data_in[idx];
     float g = grad_out[idx];

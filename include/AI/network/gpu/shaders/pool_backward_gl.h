@@ -13,7 +13,7 @@ layout(std430, binding = 0) buffer Input { float data_in[]; };
 layout(std430, binding = 1) buffer GradOutput { float grad_out[]; };
 layout(std430, binding = 2) buffer GradInput { float grad_in[]; };
 
-uniform int push_constant_1_0; // channels
+uniform int push_constant_1_0; // channels（全局通道总数）
 uniform int push_constant_1_1; // height
 uniform int push_constant_1_2; // width
 uniform int push_constant_1_3; // pool_size
@@ -21,11 +21,12 @@ uniform int push_constant_1_4; // stride
 uniform int push_constant_1_5; // out_height
 uniform int push_constant_1_6; // out_width
 uniform int push_constant_1_7; // grad_in_size
+uniform int push_constant_1_8; // channel_offset（分块起始通道，plan_tiles 生成；整块为 0）
 
 void main() {
     int out_x = int(gl_GlobalInvocationID.x);
     int out_y = int(gl_GlobalInvocationID.y);
-    int c = int(gl_GlobalInvocationID.z);
+    int c = int(gl_GlobalInvocationID.z) + push_constant_1_8;  // 全局通道（分块偏移）
 
     if (out_x >= push_constant_1_6 || out_y >= push_constant_1_5 || c >= push_constant_1_0) return;
 
@@ -60,7 +61,7 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 0) buffer GradOutput { float grad_out[]; };
 layout(std430, binding = 1) buffer GradInput { float grad_in[]; };
 
-uniform int push_constant_1_0; // channels
+uniform int push_constant_1_0; // channels（全局通道总数）
 uniform int push_constant_1_1; // height
 uniform int push_constant_1_2; // width
 uniform int push_constant_1_3; // pool_size
@@ -68,11 +69,12 @@ uniform int push_constant_1_4; // stride
 uniform int push_constant_1_5; // out_height
 uniform int push_constant_1_6; // out_width
 uniform int push_constant_1_7; // grad_in_size
+uniform int push_constant_1_8; // channel_offset（分块起始通道，plan_tiles 生成；整块为 0）
 
 void main() {
     int out_x = int(gl_GlobalInvocationID.x);
     int out_y = int(gl_GlobalInvocationID.y);
-    int c = int(gl_GlobalInvocationID.z);
+    int c = int(gl_GlobalInvocationID.z) + push_constant_1_8;  // 全局通道（分块偏移）
 
     if (out_x >= push_constant_1_6 || out_y >= push_constant_1_5 || c >= push_constant_1_0) return;
 

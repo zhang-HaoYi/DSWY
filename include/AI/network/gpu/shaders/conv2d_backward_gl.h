@@ -44,6 +44,8 @@ uniform int push_constant_1_6;  // S (stride)
 uniform int push_constant_1_7;  // P (padding)
 uniform int push_constant_1_8;  // IH (input height)
 uniform int push_constant_1_9;  // IW (input width)
+uniform int push_constant_1_10; // ic_tile_count（本块 IC 行数）
+uniform int push_constant_1_11; // ic_offset（IC 行起始偏移，plan_tiles 生成）
 
 void main() {
     int tx = int(gl_LocalInvocationID.x);
@@ -63,11 +65,13 @@ void main() {
     int IW = push_constant_1_9;
     int OH_OW = OH * OW;
     int IH_IW = IH * IW;
+    int ic_tile_count = push_constant_1_10;
+    int ic_offset = push_constant_1_11;
 
-    int col = gx * TILE + tx;     // 列索引: 输入空间位置 IH*IW
-    int row = gy * TILE + ty;     // 行索引: IC
+    int col = gx * TILE + tx;                 // 列索引: 输入空间位置 IH*IW
+    int row = ic_offset + gy * TILE + ty;     // 行索引: 全局 IC（分块偏移）
 
-    if (row >= IC || col >= IH_IW) return;
+    if (row >= ic_offset + ic_tile_count || col >= IH_IW) return;
 
     int ih = col / IW;
     int iw = col % IW;
@@ -123,6 +127,8 @@ uniform int push_constant_1_6;  // S (stride)
 uniform int push_constant_1_7;  // P (padding)
 uniform int push_constant_1_8;  // IH (input height)
 uniform int push_constant_1_9;  // IW (input width)
+uniform int push_constant_1_10; // n_tile_count（本块列数）
+uniform int push_constant_1_11; // n_offset（列起始偏移，plan_tiles 生成）
 
 shared float sA[16][16];
 shared float sB[16][16];
@@ -146,9 +152,11 @@ void main() {
     int IW = push_constant_1_9;
     int OH_OW = OH * OW;
     int KK = OH_OW;               // GEMM的K维度 = OH*OW
+    int n_tile_count = push_constant_1_10;
+    int n_offset = push_constant_1_11;
 
-    int col = gx * TILE + tx;     // 列索引: IC*K*K 范围
-    int row = gy * TILE + ty;     // 行索引: OC 范围
+    int col = n_offset + gx * TILE + tx;  // 列索引: 全局 IC*K*K（分块偏移）
+    int row = gy * TILE + ty;             // 行索引: OC 范围
 
     float acc = 0.0;
     int numTiles = (KK + TILE - 1) / TILE;
@@ -167,7 +175,7 @@ void main() {
         // im2col融合: iXT[n][flat_k] = X[ic][in_y][in_x]
         sB[ty][tx] = 0.0;
         int hw_b = k + ty;
-        if (col < N && hw_b < KK) {
+        if (col < n_offset + n_tile_count && hw_b < KK) {
             int ic  = col / (K * K);
             int rem = col % (K * K);
             int ky  = rem / K;
@@ -188,7 +196,7 @@ void main() {
         barrier();
     }
 
-    if (row < M && col < N) {
+    if (row < M && col < n_offset + n_tile_count) {
         dW[row * N + col] = acc;
     }
 }

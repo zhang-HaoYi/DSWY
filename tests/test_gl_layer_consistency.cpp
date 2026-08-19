@@ -831,6 +831,120 @@ DEBUG_TEST_F(consistency_fixture, conv_forward_batch2) {
     DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_out, ref_out, 1e-4f, "conv fused batch=2 输出"));
 }
 
+// ── 大图 CONV forward：im2col + 分块 GEMM vs CPU（Task 7：真 GEMM + 大图保护） ──
+// 640x640 输入 K=3 S=2 P=1 batch=1（输出 320x320）：
+//   1) dispatch_conv2d_forward_tiled_gemm（默认 16M，S_total=102400 → 单块） vs CPU <1e-4
+//   2) 分块拼接一致性：max_per_tile=30000 强制 4 块，逐块独立 dispatch 拼接应与
+//      单块/CPU 一致（shader 以 offset 定位全局索引，任意切分语义正确）
+// 大图保护：col buffer 显存放大 K²=9 倍（3*9*320*320≈2.76M 元素），
+// 统一分块器按空间维切分，单次 dispatch 受 16M 保护
+DEBUG_TEST_F(consistency_fixture, conv_forward_large_image) {
+    if (!gpu_ready_) return;  // 无 GPU 时 SKIP
+
+    constexpr int B = 1, IC = 3, OC = 16, H = 640, W = 640, K = 3, S = 2, P = 1;
+    const int OH = (H + 2 * P - K) / S + 1, OW = (W + 2 * P - K) / S + 1;
+
+    auto input = make_random(B * IC * H * W, 1.0f, 1201);
+    auto weight = make_random(OC * IC * K * K, 0.3f, 1202);
+    auto bias = make_random(OC, 0.1f, 1203);
+
+    // CPU 参考（LINEAR 激活，纯 GEMM 语义与 GPU 直卷/分块路径一致）
+    layers::conv2d_layer ref(IC, OC, K, S, P, core::_LINEAR);
+    ref.set_input_shape(H, W);
+    std::copy(weight.begin(), weight.end(), ref.weights.begin());
+    std::copy(bias.begin(), bias.end(), ref.bias.begin());
+    core::aligned_vector<float> input_al(input.begin(), input.end());
+    ref.forward_cpu(input_al, B);
+    std::vector<float> cpu_out(ref.output.begin(), ref.output.end());
+
+    auto& fwd = compatible::compatible_gpu_manager::instance().get_forward_dispatcher();
+    auto in_gpu = fwd.upload_tensor(input);
+    auto w_gpu = fwd.upload_tensor(weight);
+    auto b_gpu = fwd.upload_tensor(bias);
+    DEBUG_EXPECT_TRUE(in_gpu.ok() && w_gpu.ok() && b_gpu.ok());
+    if (!b_gpu.ok()) return;
+
+    // 1) 单块 tiled_gemm vs CPU
+    auto single = fwd.dispatch_conv2d_forward_tiled_gemm(
+        in_gpu.value(), w_gpu.value(), b_gpu.value(),
+        B, IC, OC, H, W, K, S, P, OH, OW);
+    DEBUG_EXPECT_TRUE(single.ok());
+    if (!single.ok()) return;
+    std::vector<float> gpu_single;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(single.value(), gpu_single).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_single, cpu_out, 1e-4f, "large conv tiled_gemm 单块 vs CPU"));
+
+    // 2) 分块拼接一致性：max_per_tile=30000 → 102400/30000 = 4 块
+    auto multi = fwd.dispatch_conv2d_forward_tiled_gemm(
+        in_gpu.value(), w_gpu.value(), b_gpu.value(),
+        B, IC, OC, H, W, K, S, P, OH, OW, 30000u);
+    DEBUG_EXPECT_TRUE(multi.ok());
+    if (!multi.ok()) return;
+    std::vector<float> gpu_multi;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(multi.value(), gpu_multi).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_multi, cpu_out, 1e-4f, "large conv tiled_gemm 多块 vs CPU"));
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_multi, gpu_single, 1e-5f, "large conv 分块拼接一致性"));
+}
+
+// ── 1x1 CONV forward 特判：K=1 S=1 P=0（Task 7：直卷 vs tiled GEMM vs auto 路由） ──
+// 1x1 卷积无 im2col 展开（R=IC），直卷路径与 tiled GEMM 路径均应与 CPU <1e-4；
+// auto 路由在 K=1&&S=1&&P=0 时强制走 direct（避免 im2col + 两阶段 GEMM 开销）
+DEBUG_TEST_F(consistency_fixture, conv_forward_1x1_special) {
+    if (!gpu_ready_) return;  // 无 GPU 时 SKIP
+
+    constexpr int B = 2, IC = 8, OC = 16, H = 32, W = 32, K = 1, S = 1, P = 0;
+
+    auto input = make_random(B * IC * H * W, 1.0f, 1301);
+    auto weight = make_random(OC * IC, 0.3f, 1302);
+    auto bias = make_random(OC, 0.1f, 1303);
+
+    // CPU 参考（batch=2 训练语义：输出为 NCHW 布局）
+    layers::conv2d_layer ref(IC, OC, K, S, P, core::_LINEAR);
+    ref.set_input_shape(H, W);
+    std::copy(weight.begin(), weight.end(), ref.weights.begin());
+    std::copy(bias.begin(), bias.end(), ref.bias.begin());
+    core::aligned_vector<float> input_al(input.begin(), input.end());
+    ref.forward_cpu(input_al, B);
+    std::vector<float> cpu_out(ref.output.begin(), ref.output.end());
+
+    auto& fwd = compatible::compatible_gpu_manager::instance().get_forward_dispatcher();
+    auto in_gpu = fwd.upload_tensor(input);
+    auto w_gpu = fwd.upload_tensor(weight);
+    auto b_gpu = fwd.upload_tensor(bias);
+    DEBUG_EXPECT_TRUE(in_gpu.ok() && w_gpu.ok() && b_gpu.ok());
+    if (!b_gpu.ok()) return;
+
+    // 1) 直卷路径 vs CPU
+    auto direct = fwd.dispatch_conv2d_forward_direct(
+        in_gpu.value(), w_gpu.value(), b_gpu.value(),
+        B, IC, OC, H, W, K, S, P, H, W);
+    DEBUG_EXPECT_TRUE(direct.ok());
+    if (!direct.ok()) return;
+    std::vector<float> gpu_direct;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(direct.value(), gpu_direct).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_direct, cpu_out, 1e-4f, "1x1 direct vs CPU"));
+
+    // 2) tiled GEMM 路径（1x1 特例：R=IC 无展开，batch=2 空间维 2048） vs CPU
+    auto tiled = fwd.dispatch_conv2d_forward_tiled_gemm(
+        in_gpu.value(), w_gpu.value(), b_gpu.value(),
+        B, IC, OC, H, W, K, S, P, H, W);
+    DEBUG_EXPECT_TRUE(tiled.ok());
+    if (!tiled.ok()) return;
+    std::vector<float> gpu_tiled;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(tiled.value(), gpu_tiled).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_tiled, cpu_out, 1e-4f, "1x1 tiled_gemm vs CPU"));
+
+    // 3) auto 路由（1x1 → 强制 direct） vs CPU
+    auto auto_r = fwd.dispatch_conv2d_forward_auto(
+        in_gpu.value(), w_gpu.value(), b_gpu.value(),
+        B, IC, OC, H, W, K, S, P, H, W);
+    DEBUG_EXPECT_TRUE(auto_r.ok());
+    if (!auto_r.ok()) return;
+    std::vector<float> gpu_auto;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(auto_r.value(), gpu_auto).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_auto, cpu_out, 1e-4f, "1x1 auto路由 vs CPU"));
+}
+
 // ── 主函数：解析框架参数并运行全部用例 ──
 int main(int argc, char** argv) {
     // 统一注册所有可用 RHI 后端（OpenGL / DirectX12）

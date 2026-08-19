@@ -19,20 +19,22 @@ layout(std430, binding = 5) buffer GradInput { float grad_in[]; };
 layout(std430, binding = 6) buffer GradGamma { float grad_gamma[]; };
 layout(std430, binding = 7) buffer GradBeta { float grad_beta[]; };
 
-uniform int push_constant_1_0; // num_features (C)
-uniform int push_constant_1_1; // element_count (B*C*H*W)
+uniform int push_constant_1_0; // num_features_tile（本块特征数，guard 用）
+uniform int push_constant_1_1; // element_count (B*C*H*W，全局)
 uniform int push_constant_1_2; // epsilon (float 的 uint32 位表示)
 uniform int push_constant_1_3; // spatial_size (H*W)
+uniform int push_constant_1_4; // num_features_total（全局 C，布局步长用）
+uniform int push_constant_1_5; // feature_offset（特征起始偏移，plan_tiles 生成）
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= uint(push_constant_1_0)) return;
 
     float epsilon = intBitsToFloat(push_constant_1_2);
-    int f = int(idx);
-    int C = push_constant_1_0;
+    int C = push_constant_1_4;             // 全局特征总数（布局步长）
+    int f = push_constant_1_5 + int(idx);  // 全局特征索引（分块偏移）
     int S = push_constant_1_3;           // spatial_size
-    int batch_elem = push_constant_1_1 / push_constant_1_0;  // B*S
+    int batch_elem = push_constant_1_1 / push_constant_1_4;  // B*S
 
     float m = mean[f];
     float v = variance[f];

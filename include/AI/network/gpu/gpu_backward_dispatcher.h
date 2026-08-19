@@ -12,6 +12,7 @@
 #pragma once
 
 #include "gpu_backend.h"  // gpu_device_manager, gpu_tensor
+#include "tiling_dispatcher.h"  // plan_tiles 统一分块调度器
 #include "shaders/shader_registry.h"  // 着色器注册表
 #include "../core/error.h"  // network_error
 #include "../../../rhi/compute_shader.h"
@@ -505,7 +506,9 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
 
     constexpr int TILE = 16;
 
-    // 1. grad_input: 着色器内融合 im2col
+    // 1. grad_input: C[IC, IH*IW] = W^T[IC, OC*K*K] × G[OC, OH*OW]
+    //    着色器内融合 im2col: iG[flat_k][n] = G[oc * B_OH_OW + n]
+    //    统一分块器：IC 行维按 16M 元素切分（每行 IH*IW 元素，大图防 TDR）
     {
         std::string shader = shaders::get_conv2d_backward_input_shader();
         std::vector<rhi::descriptor_binding> bindings = {
@@ -513,25 +516,35 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
         };
+        uint32_t per_row = std::max(1u, static_cast<uint32_t>(height * width));
+        uint32_t max_ic_per_tile = std::max(1u, static_cast<uint32_t>(MAX_ELEMENTS_PER_TILE) / per_row);
+        auto tiles = plan_tiles(static_cast<uint64_t>(in_channels), max_ic_per_tile);
+        if (tiles.size() > 1) {
+            print(MES::_log, "<GPU_Backward_Dispatcher> grad_input tiling: {} tiles", tiles.size());
+        }
         // 注意：from_global 传入原始元素数（非预 ceil 值），由内部按 local_size 计算工作组数；
         // 预 ceil 后再传会导致 double-ceil → 工作组不足 → 部分输出恒为 0（历史 bug）
         // grad_input 输出为输入空间 [IC, IH*IW]，x 维度 = height*width（B=1 语义）
-        auto ok = execute_shader(shader, "conv2d_backward_input_fused",
-            {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
-             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
-             static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
-             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
-             static_cast<uint32_t>(height), static_cast<uint32_t>(width),
-             0u, 0u},
-            bindings,
-            {&weights_buf.value(), &grad_out_buf.value(), &grad_in_buf},
-            rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(height * width), TILE, static_cast<uint32_t>(in_channels), TILE, 1, 1), TILE, TILE);
-        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_input fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
-        stats_.total_tiles++;
+        for (const auto& t : tiles) {
+            auto ok = execute_shader(shader, "conv2d_backward_input_tile" + std::to_string(t.offset),
+                {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
+                 static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+                 static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
+                 static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+                 static_cast<uint32_t>(height), static_cast<uint32_t>(width),
+                 t.count, t.offset},
+                bindings,
+                {&weights_buf.value(), &grad_out_buf.value(), &grad_in_buf},
+                rhi::compute_dispatch_dims::from_global(
+                    static_cast<uint32_t>(height * width), TILE, t.count, TILE, 1, 1), TILE, TILE);
+            if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_input tile@{}/{} fused失败: {}", t.offset, t.count, ok.error_string()); stats_.cpu_fallbacks++; }
+        }
+        stats_.total_tiles += tiles.size();
     }
 
-    // 2. grad_weights: 着色器内融合 im2col
+    // 2. grad_weights: dW[OC, IC*K*K] = G^T[OC, OH*OW] × X_im2col_T[OH*OW, IC*K*K]
+    //    着色器内融合 im2col: iXT[n][flat_k] = X[ic][oy*S+ky-P][ox*S+kx-P]
+    //    统一分块器：列维（IC*K*K）按 16M 元素切分（每列 OH*OW 元素）
     {
         std::string shader = shaders::get_conv2d_backward_weights_shader();
         std::vector<rhi::descriptor_binding> bindings = {
@@ -539,19 +552,27 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
         };
-        auto ok = execute_shader(shader, "conv2d_backward_weights_fused",
-            {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
-             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
-             static_cast<uint32_t>(out_width), static_cast<uint32_t>(IC_KK),
-             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
-             static_cast<uint32_t>(height), static_cast<uint32_t>(width),
-             0u, 0u},
-            bindings,
-            {&grad_out_buf.value(), &input_buf.value(), &grad_w_buf},
-            rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(IC_KK), TILE, static_cast<uint32_t>(out_channels), TILE, 1, 1), TILE, TILE);
-        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_weights fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
-        stats_.total_tiles++;
+        uint32_t per_col = std::max(1u, static_cast<uint32_t>(out_height * out_width));
+        uint32_t max_n_per_tile = std::max(1u, static_cast<uint32_t>(MAX_ELEMENTS_PER_TILE) / per_col);
+        auto tiles = plan_tiles(static_cast<uint64_t>(IC_KK), max_n_per_tile);
+        if (tiles.size() > 1) {
+            print(MES::_log, "<GPU_Backward_Dispatcher> grad_weights tiling: {} tiles", tiles.size());
+        }
+        for (const auto& t : tiles) {
+            auto ok = execute_shader(shader, "conv2d_backward_weights_tile" + std::to_string(t.offset),
+                {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
+                 static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+                 static_cast<uint32_t>(out_width), static_cast<uint32_t>(IC_KK),
+                 static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+                 static_cast<uint32_t>(height), static_cast<uint32_t>(width),
+                 t.count, t.offset},
+                bindings,
+                {&grad_out_buf.value(), &input_buf.value(), &grad_w_buf},
+                rhi::compute_dispatch_dims::from_global(
+                    t.count, TILE, static_cast<uint32_t>(out_channels), TILE, 1, 1), TILE, TILE);
+            if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_weights tile@{}/{} fused失败: {}", t.offset, t.count, ok.error_string()); stats_.cpu_fallbacks++; }
+        }
+        stats_.total_tiles += tiles.size();
     }
 
     // 3. grad_bias（不变）
@@ -636,6 +657,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
 
     // 1. grad_input: C[IC, B*OH*OW] = W^T[IC, OC*K*K] × G[OC, B*OH*OW]
     //    着色器内融合 im2col: iG[flat_k][n] = G[oc * B_OH_OW + n]
+    //    统一分块器：IC 行维按 16M 元素切分（每行 IH*IW 元素，大图防 TDR）
     {
         std::string shader = shaders::get_conv2d_backward_input_shader();
         std::vector<rhi::descriptor_binding> bindings = {
@@ -643,23 +665,32 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
         };
-        auto ok = execute_shader(shader, "conv2d_backward_input_fused",
-            {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
-             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
-             static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
-             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
-             static_cast<uint32_t>(height), static_cast<uint32_t>(width),
-             0u, 0u},
-            bindings,
-            {const_cast<gpu_tensor*>(&weights_buf), &grad_out_buf.value(), &grad_in_buf},
-            rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(height * width), TILE, static_cast<uint32_t>(in_channels), TILE, 1, 1), TILE, TILE);
-        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_input fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
-        stats_.total_tiles++;
+        uint32_t per_row = std::max(1u, static_cast<uint32_t>(height * width));
+        uint32_t max_ic_per_tile = std::max(1u, static_cast<uint32_t>(MAX_ELEMENTS_PER_TILE) / per_row);
+        auto tiles = plan_tiles(static_cast<uint64_t>(in_channels), max_ic_per_tile);
+        if (tiles.size() > 1) {
+            print(MES::_log, "<GPU_Backward_Dispatcher> grad_input(batched) tiling: {} tiles", tiles.size());
+        }
+        for (const auto& t : tiles) {
+            auto ok = execute_shader(shader, "conv2d_backward_input_tile" + std::to_string(t.offset),
+                {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
+                 static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+                 static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
+                 static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+                 static_cast<uint32_t>(height), static_cast<uint32_t>(width),
+                 t.count, t.offset},
+                bindings,
+                {const_cast<gpu_tensor*>(&weights_buf), &grad_out_buf.value(), &grad_in_buf},
+                rhi::compute_dispatch_dims::from_global(
+                    static_cast<uint32_t>(height * width), TILE, t.count, TILE, 1, 1), TILE, TILE);
+            if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_input tile@{}/{} fused失败: {}", t.offset, t.count, ok.error_string()); stats_.cpu_fallbacks++; }
+        }
+        stats_.total_tiles += tiles.size();
     }
 
     // 2. grad_weights: dW[OC, IC*K*K] = G^T[OC, B*OH*OW] × X_im2col_T[B*OH*OW, IC*K*K]
     //    着色器内融合 im2col: iXT[n][flat_k] = X[ic][oy*S+ky-P][ox*S+kx-P]
+    //    统一分块器：列维（IC*K*K）按 16M 元素切分（每列 OH*OW 元素）
     {
         std::string shader = shaders::get_conv2d_backward_weights_shader();
         std::vector<rhi::descriptor_binding> bindings = {
@@ -667,19 +698,27 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
         };
-        auto ok = execute_shader(shader, "conv2d_backward_weights_fused",
-            {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
-             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
-             static_cast<uint32_t>(out_width), static_cast<uint32_t>(IC_KK),
-             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
-             static_cast<uint32_t>(height), static_cast<uint32_t>(width),
-             0u, 0u},
-            bindings,
-            {&grad_out_buf.value(), &input_buf.value(), &grad_w_buf},
-            rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(IC_KK), TILE, static_cast<uint32_t>(out_channels), TILE, 1, 1), TILE, TILE);
-        if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_weights fused失败: {}", ok.error_string()); stats_.cpu_fallbacks++; }
-        stats_.total_tiles++;
+        uint32_t per_col = std::max(1u, static_cast<uint32_t>(out_height * out_width));
+        uint32_t max_n_per_tile = std::max(1u, static_cast<uint32_t>(MAX_ELEMENTS_PER_TILE) / per_col);
+        auto tiles = plan_tiles(static_cast<uint64_t>(IC_KK), max_n_per_tile);
+        if (tiles.size() > 1) {
+            print(MES::_log, "<GPU_Backward_Dispatcher> grad_weights(batched) tiling: {} tiles", tiles.size());
+        }
+        for (const auto& t : tiles) {
+            auto ok = execute_shader(shader, "conv2d_backward_weights_tile" + std::to_string(t.offset),
+                {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
+                 static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+                 static_cast<uint32_t>(out_width), static_cast<uint32_t>(IC_KK),
+                 static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+                 static_cast<uint32_t>(height), static_cast<uint32_t>(width),
+                 t.count, t.offset},
+                bindings,
+                {&grad_out_buf.value(), &input_buf.value(), &grad_w_buf},
+                rhi::compute_dispatch_dims::from_global(
+                    t.count, TILE, static_cast<uint32_t>(out_channels), TILE, 1, 1), TILE, TILE);
+            if (!ok.ok()) { print(MES::_war, "<GPU_Backward_Dispatcher> grad_weights tile@{}/{} fused失败: {}", t.offset, t.count, ok.error_string()); stats_.cpu_fallbacks++; }
+        }
+        stats_.total_tiles += tiles.size();
     }
 
     // 3. grad_bias（不变）
@@ -748,26 +787,26 @@ inline result<void> gpu_backward_dispatcher::dispatch_maxpool_backward(
         {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
     };
     
-    // 按通道分片防止TDR
-    size_t total_elements = static_cast<size_t>(out_width) * out_height * channels;
-    int channels_per_tile = std::max(1, static_cast<int>(MAX_ELEMENTS_PER_TILE / (out_width * out_height)));
-    int num_tiles = (channels + channels_per_tile - 1) / channels_per_tile;
+    // 统一分块器：通道维按 16M 元素切分（每通道 out_w*out_h 元素，防止大图 TDR）
+    uint32_t per_channel = std::max(1u, static_cast<uint32_t>(out_width * out_height));
+    uint32_t channels_per_tile = std::max(1u, static_cast<uint32_t>(MAX_ELEMENTS_PER_TILE) / per_channel);
+    auto tiles = plan_tiles(static_cast<uint64_t>(channels), channels_per_tile);
     
-    if (num_tiles > 1) {
+    if (tiles.size() > 1) {
         print(MES::_log, "<GPU_Backward_Dispatcher> maxpool tiling: {} tiles, {}/tile channels",
-              num_tiles, channels_per_tile);
+              tiles.size(), channels_per_tile);
     }
     
-    for (int tile = 0; tile < num_tiles; tile++) {
-        int start_ch = tile * channels_per_tile;
-        int end_ch = std::min(start_ch + channels_per_tile, channels);
-        int current_channels = end_ch - start_ch;
+    for (const auto& t : tiles) {
+        int start_ch = static_cast<int>(t.offset);
+        int current_channels = static_cast<int>(t.count);
         
-        auto ok = execute_shader(shader_code, "maxpool_backward_tile" + std::to_string(tile),
+        auto ok = execute_shader(shader_code, "maxpool_backward_tile" + std::to_string(start_ch),
             {static_cast<uint32_t>(channels), static_cast<uint32_t>(height),
              static_cast<uint32_t>(width), static_cast<uint32_t>(pool_size),
              static_cast<uint32_t>(stride), static_cast<uint32_t>(out_height),
-             static_cast<uint32_t>(out_width), static_cast<uint32_t>(grad_input.size())},
+             static_cast<uint32_t>(out_width), static_cast<uint32_t>(grad_input.size()),
+             static_cast<uint32_t>(start_ch)},
             bindings,
             {&input_buf.value(), &grad_out_buf.value(), &grad_in_buf},
             rhi::compute_dispatch_dims::from_global(
@@ -777,11 +816,11 @@ inline result<void> gpu_backward_dispatcher::dispatch_maxpool_backward(
             16, 16);
         
         if (!ok.ok()) {
-            print(MES::_war, "<GPU_Backward_Dispatcher> maxpool tile{}失败: {}", tile, ok.error_string());
+            print(MES::_war, "<GPU_Backward_Dispatcher> maxpool tile{}失败: {}", start_ch, ok.error_string());
             stats_.cpu_fallbacks++;
         }
     }
-    stats_.total_tiles += num_tiles;
+    stats_.total_tiles += tiles.size();
     
     if (auto r = device_mgr_->download_from_gpu(grad_in_buf); !r.ok()) return r;
     grad_input = grad_in_buf.host_data;
@@ -818,20 +857,26 @@ inline result<void> gpu_backward_dispatcher::dispatch_avgpool_backward(
         {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
     };
     
-    // 按通道分片防止TDR
-    int channels_per_tile = std::max(1, static_cast<int>(MAX_ELEMENTS_PER_TILE / (out_width * out_height)));
-    int num_tiles = (channels + channels_per_tile - 1) / channels_per_tile;
+    // 统一分块器：通道维按 16M 元素切分（每通道 out_w*out_h 元素，防止大图 TDR）
+    uint32_t per_channel = std::max(1u, static_cast<uint32_t>(out_width * out_height));
+    uint32_t channels_per_tile = std::max(1u, static_cast<uint32_t>(MAX_ELEMENTS_PER_TILE) / per_channel);
+    auto tiles = plan_tiles(static_cast<uint64_t>(channels), channels_per_tile);
     
-    for (int tile = 0; tile < num_tiles; tile++) {
-        int start_ch = tile * channels_per_tile;
-        int end_ch = std::min(start_ch + channels_per_tile, channels);
-        int current_channels = end_ch - start_ch;
+    if (tiles.size() > 1) {
+        print(MES::_log, "<GPU_Backward_Dispatcher> avgpool tiling: {} tiles, {}/tile channels",
+              tiles.size(), channels_per_tile);
+    }
+    
+    for (const auto& t : tiles) {
+        int start_ch = static_cast<int>(t.offset);
+        int current_channels = static_cast<int>(t.count);
         
-        auto ok = execute_shader(shader_code, "avgpool_backward_tile" + std::to_string(tile),
+        auto ok = execute_shader(shader_code, "avgpool_backward_tile" + std::to_string(start_ch),
             {static_cast<uint32_t>(channels), static_cast<uint32_t>(height),
              static_cast<uint32_t>(width), static_cast<uint32_t>(pool_size),
              static_cast<uint32_t>(stride), static_cast<uint32_t>(out_height),
-             static_cast<uint32_t>(out_width), static_cast<uint32_t>(grad_input.size())},
+             static_cast<uint32_t>(out_width), static_cast<uint32_t>(grad_input.size()),
+             static_cast<uint32_t>(start_ch)},
             bindings,
             {&grad_out_buf.value(), &grad_in_buf},
             rhi::compute_dispatch_dims::from_global(
@@ -841,11 +886,11 @@ inline result<void> gpu_backward_dispatcher::dispatch_avgpool_backward(
             16, 16);
         
         if (!ok.ok()) {
-            print(MES::_war, "<GPU_Backward_Dispatcher> avgpool tile{}失败: {}", tile, ok.error_string());
+            print(MES::_war, "<GPU_Backward_Dispatcher> avgpool tile{}失败: {}", start_ch, ok.error_string());
             stats_.cpu_fallbacks++;
         }
     }
-    stats_.total_tiles += num_tiles;
+    stats_.total_tiles += tiles.size();
     
     if (auto r = device_mgr_->download_from_gpu(grad_in_buf); !r.ok()) return r;
     grad_input = grad_in_buf.host_data;
@@ -886,20 +931,29 @@ inline result<void> gpu_backward_dispatcher::dispatch_activation_backward(
     
     uint32_t alpha_bits;
     std::memcpy(&alpha_bits, &alpha, sizeof(float));
-    
-    auto ok = execute_shader(shader_code, "activation_backward",
-        {static_cast<uint32_t>(element_count), static_cast<uint32_t>(act_type), alpha_bits, 0u},
-        bindings,
-        {&input_buf.value(), &grad_out_buf.value(), &grad_in_buf},
-        rhi::compute_dispatch_dims::from_global(
-            static_cast<uint32_t>(element_count), 256),
-        256);
-    
-    if (!ok.ok()) {
-        print(MES::_war, "<GPU_Backward_Dispatcher> activation backward失败: {}", ok.error_string());
-        stats_.cpu_fallbacks++;
-        return ok;
+
+    // 统一分块器：元素维按 16M 切分（大梯度防 TDR），shader 以 offset 定位全局索引
+    auto tiles = plan_tiles(static_cast<uint64_t>(element_count), MAX_ELEMENTS_PER_TILE);
+    if (tiles.size() > 1) {
+        print(MES::_log, "<GPU_Backward_Dispatcher> activation_backward tiling: {} tiles",
+              tiles.size());
     }
+    for (const auto& t : tiles) {
+        auto ok = execute_shader(shader_code, "activation_backward",
+            {t.count, static_cast<uint32_t>(act_type), alpha_bits, t.offset},
+            bindings,
+            {&input_buf.value(), &grad_out_buf.value(), &grad_in_buf},
+            rhi::compute_dispatch_dims::from_global(t.count, 256),
+            256);
+
+        if (!ok.ok()) {
+            print(MES::_war, "<GPU_Backward_Dispatcher> activation backward tile@{}/{} 失败: {}",
+                  t.offset, t.count, ok.error_string());
+            stats_.cpu_fallbacks++;
+            return ok;
+        }
+    }
+    stats_.total_tiles += tiles.size();
     
     if (auto r = device_mgr_->download_from_gpu(grad_in_buf); !r.ok()) return r;
     grad_input = grad_in_buf.host_data;
@@ -962,22 +1016,40 @@ inline result<void> gpu_backward_dispatcher::dispatch_batchnorm_backward(
     float epsilon = 1e-5f;
     uint32_t epsilon_bits;
     std::memcpy(&epsilon_bits, &epsilon, sizeof(float));
-    
-    auto ok = execute_shader(shader_code, "batchnorm_backward",
-        {static_cast<uint32_t>(num_features), static_cast<uint32_t>(element_count), epsilon_bits, 0u},
-        bindings,
-        {&input_buf.value(), &grad_out_buf.value(), &gamma_buf.value(),
-         &mean_buf.value(), &var_buf.value(),
-         &grad_in_buf, &grad_gamma_buf, &grad_beta_buf},
-        rhi::compute_dispatch_dims::from_global(
-            static_cast<uint32_t>(num_features), 256),
-        256);
-    
-    if (!ok.ok()) {
-        print(MES::_war, "<GPU_Backward_Dispatcher> batchnorm backward失败: {}", ok.error_string());
-        stats_.cpu_fallbacks++;
-        return ok;
+
+    // 统一分块器：特征维按 16M 元素切分（每特征 element_count/num_features 元素，
+    // 大 batch*spatial 防 TDR）；shader 以 feature_offset 定位全局特征
+    uint64_t per_feature = std::max<uint64_t>(
+        1ull, static_cast<uint64_t>(element_count) / std::max(1, num_features));
+    uint32_t max_feat_per_tile = std::max(1u,
+        static_cast<uint32_t>(MAX_ELEMENTS_PER_TILE) /
+        static_cast<uint32_t>(std::min<uint64_t>(per_feature, MAX_ELEMENTS_PER_TILE)));
+    auto tiles = plan_tiles(static_cast<uint64_t>(num_features), max_feat_per_tile);
+    if (tiles.size() > 1) {
+        print(MES::_log, "<GPU_Backward_Dispatcher> batchnorm_backward tiling: {} tiles",
+              tiles.size());
     }
+    // B=1 语义：spatial = element_count/num_features（与 shader iidx 布局一致）
+    uint32_t spatial = static_cast<uint32_t>(per_feature);
+    for (const auto& t : tiles) {
+        auto ok = execute_shader(shader_code, "batchnorm_backward",
+            {t.count, static_cast<uint32_t>(element_count), epsilon_bits, spatial,
+             static_cast<uint32_t>(num_features), t.offset},
+            bindings,
+            {&input_buf.value(), &grad_out_buf.value(), &gamma_buf.value(),
+             &mean_buf.value(), &var_buf.value(),
+             &grad_in_buf, &grad_gamma_buf, &grad_beta_buf},
+            rhi::compute_dispatch_dims::from_global(t.count, 256),
+            256);
+
+        if (!ok.ok()) {
+            print(MES::_war, "<GPU_Backward_Dispatcher> batchnorm backward tile@{}/{} 失败: {}",
+                  t.offset, t.count, ok.error_string());
+            stats_.cpu_fallbacks++;
+            return ok;
+        }
+    }
+    stats_.total_tiles += tiles.size();
     
     if (auto r = device_mgr_->download_from_gpu(grad_in_buf); !r.ok()) return r;
     if (auto r = device_mgr_->download_from_gpu(grad_gamma_buf); !r.ok()) return r;
@@ -1238,20 +1310,30 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
         };
         gpu_tensor& w_mut = const_cast<gpu_tensor&>(w_ref);
         gpu_tensor& g_mut = const_cast<gpu_tensor&>(g_ref);
-        auto ok = execute_shader(shaders::get_conv2d_backward_input_shader(), "conv2d_backward_input_fused",
-            {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
-             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
-             static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
-             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
-             static_cast<uint32_t>(height), static_cast<uint32_t>(width),
-             0u, 0u},
-            bindings,
-            {&w_mut, &g_mut, &grad_in_buf},
-            rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(height * width), TILE,
-                static_cast<uint32_t>(in_channels), TILE, 1, 1), TILE, TILE);
-        if (!ok.ok()) { print(MES::_err, "<GPU_BWD_GPU> [1/3] grad_input 失败: {}", ok.error_string()); }
-        else { print(MES::_log, "<GPU_BWD_GPU> [1/3] grad_input 完成"); }
+        // 统一分块器：IC 行维按 16M 元素切分（每行 IH*IW 元素，大图防 TDR）
+        uint32_t per_row = std::max(1u, static_cast<uint32_t>(height * width));
+        uint32_t max_ic_per_tile = std::max(1u, static_cast<uint32_t>(MAX_ELEMENTS_PER_TILE) / per_row);
+        auto tiles = plan_tiles(static_cast<uint64_t>(in_channels), max_ic_per_tile);
+        if (tiles.size() > 1) {
+            print(MES::_log, "<GPU_BWD_GPU> grad_input tiling: {} tiles", tiles.size());
+        }
+        for (const auto& t : tiles) {
+            auto ok = execute_shader(shaders::get_conv2d_backward_input_shader(), "conv2d_backward_input_tile" + std::to_string(t.offset),
+                {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
+                 static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+                 static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
+                 static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+                 static_cast<uint32_t>(height), static_cast<uint32_t>(width),
+                 t.count, t.offset},
+                bindings,
+                {&w_mut, &g_mut, &grad_in_buf},
+                rhi::compute_dispatch_dims::from_global(
+                    static_cast<uint32_t>(height * width), TILE,
+                    t.count, TILE, 1, 1), TILE, TILE);
+            if (!ok.ok()) { print(MES::_err, "<GPU_BWD_GPU> [1/3] grad_input tile@{}/{} 失败: {}", t.offset, t.count, ok.error_string()); }
+        }
+        stats_.total_tiles += tiles.size();
+        print(MES::_log, "<GPU_BWD_GPU> [1/3] grad_input 完成");
     }
 
     // 2. grad_weights
@@ -1264,19 +1346,29 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
         };
         gpu_tensor& g_mut = const_cast<gpu_tensor&>(g_ref);
         gpu_tensor& in_mut = const_cast<gpu_tensor&>(in_ref);
-        auto ok = execute_shader(shaders::get_conv2d_backward_weights_shader(), "conv2d_backward_weights_fused",
-            {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
-             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
-             static_cast<uint32_t>(out_width), static_cast<uint32_t>(IC_KK),
-             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
-             static_cast<uint32_t>(height), static_cast<uint32_t>(width), 0u, 0u},
-            bindings,
-            {&g_mut, &in_mut, &grad_w_buf},
-            rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(IC_KK), TILE,
-                static_cast<uint32_t>(out_channels), TILE, 1, 1), TILE, TILE);
-        if (!ok.ok()) { print(MES::_err, "<GPU_BWD_GPU> [2/3] grad_weights 失败: {}", ok.error_string()); }
-        else { print(MES::_log, "<GPU_BWD_GPU> [2/3] grad_weights 完成"); }
+        // 统一分块器：列维（IC*K*K）按 16M 元素切分（每列 OH*OW 元素）
+        uint32_t per_col = std::max(1u, static_cast<uint32_t>(out_height * out_width));
+        uint32_t max_n_per_tile = std::max(1u, static_cast<uint32_t>(MAX_ELEMENTS_PER_TILE) / per_col);
+        auto tiles = plan_tiles(static_cast<uint64_t>(IC_KK), max_n_per_tile);
+        if (tiles.size() > 1) {
+            print(MES::_log, "<GPU_BWD_GPU> grad_weights tiling: {} tiles", tiles.size());
+        }
+        for (const auto& t : tiles) {
+            auto ok = execute_shader(shaders::get_conv2d_backward_weights_shader(), "conv2d_backward_weights_tile" + std::to_string(t.offset),
+                {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
+                 static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+                 static_cast<uint32_t>(out_width), static_cast<uint32_t>(IC_KK),
+                 static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+                 static_cast<uint32_t>(height), static_cast<uint32_t>(width), t.count, t.offset},
+                bindings,
+                {&g_mut, &in_mut, &grad_w_buf},
+                rhi::compute_dispatch_dims::from_global(
+                    t.count, TILE,
+                    static_cast<uint32_t>(out_channels), TILE, 1, 1), TILE, TILE);
+            if (!ok.ok()) { print(MES::_err, "<GPU_BWD_GPU> [2/3] grad_weights tile@{}/{} 失败: {}", t.offset, t.count, ok.error_string()); }
+        }
+        stats_.total_tiles += tiles.size();
+        print(MES::_log, "<GPU_BWD_GPU> [2/3] grad_weights 完成");
     }
 
     // 3. grad_bias
@@ -1399,15 +1491,23 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_activation_backward_
           element_count, act_type,
           in_mut.buffer?(void*)in_mut.buffer.get():nullptr,
           g_mut.buffer?(void*)g_mut.buffer.get():nullptr);
-    auto ok = execute_shader(shaders::get_activation_backward_shader(), "activation_backward",
-        {static_cast<uint32_t>(element_count), static_cast<uint32_t>(act_type), alpha_bits, 0u},
-        bindings, {&in_mut, &g_mut, &grad_in_buf},
-        rhi::compute_dispatch_dims::from_global(
-            static_cast<uint32_t>(element_count), 256, 1, 1, 1, 1), 256);
 
-    if (!ok.ok()) { print(MES::_err, "<GPU_ActBWD> activation_backward 失败: {}", ok.error_string()); }
-    else { print(MES::_log, "<GPU_ActBWD> dispatch 完成"); }
-    stats_.total_dispatches++;
+    // 统一分块器：元素维按 16M 切分（大梯度防 TDR），shader 以 offset 定位全局索引
+    auto tiles = plan_tiles(static_cast<uint64_t>(element_count), MAX_ELEMENTS_PER_TILE);
+    if (tiles.size() > 1) {
+        print(MES::_log, "<GPU_ActBWD> tiling: {} tiles", tiles.size());
+    }
+    for (const auto& t : tiles) {
+        auto ok = execute_shader(shaders::get_activation_backward_shader(), "activation_backward",
+            {t.count, static_cast<uint32_t>(act_type), alpha_bits, t.offset},
+            bindings, {&in_mut, &g_mut, &grad_in_buf},
+            rhi::compute_dispatch_dims::from_global(t.count, 256, 1, 1, 1, 1), 256);
+
+        if (!ok.ok()) { print(MES::_err, "<GPU_ActBWD> activation_backward tile@{}/{} 失败: {}", t.offset, t.count, ok.error_string()); }
+    }
+    print(MES::_log, "<GPU_ActBWD> dispatch 完成");
+    stats_.total_tiles += tiles.size();
+    stats_.total_dispatches += tiles.size();
 
     return result<gpu_tensor>::success(std::move(grad_in_buf));
 }
@@ -1479,24 +1579,36 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_bn_backward_gpu(
           in_mut.buffer?(void*)in_mut.buffer.get():nullptr,
           g_mut.buffer?(void*)g_mut.buffer.get():nullptr);
 
-    auto ok = execute_shader(shaders::get_norm_backward_shader(true), "batchnorm_backward",
-        {static_cast<uint32_t>(channels), static_cast<uint32_t>(element_count), epsilon_bits,
-         static_cast<uint32_t>(spatial_size)},
-        bindings,
-        {&in_mut, &g_mut, &gamma_mut, &mean_mut, &var_mut,
-         &grad_in_buf, &grad_gamma_buf, &grad_beta_buf},
-        rhi::compute_dispatch_dims::from_global(
-            static_cast<uint32_t>(channels), 256),
-        256);
+    // 统一分块器：特征维按 16M 元素切分（每特征 batch*spatial 元素，防大 batch TDR）
+    uint64_t per_feature = std::max<uint64_t>(
+        1ull, static_cast<uint64_t>(element_count) / std::max(1, channels));
+    uint32_t max_feat_per_tile = std::max(1u,
+        static_cast<uint32_t>(MAX_ELEMENTS_PER_TILE) /
+        static_cast<uint32_t>(std::min<uint64_t>(per_feature, MAX_ELEMENTS_PER_TILE)));
+    auto tiles = plan_tiles(static_cast<uint64_t>(channels), max_feat_per_tile);
+    if (tiles.size() > 1) {
+        print(MES::_log, "<GPU_BNBWD> tiling: {} tiles", tiles.size());
+    }
+    for (const auto& t : tiles) {
+        auto ok = execute_shader(shaders::get_norm_backward_shader(true), "batchnorm_backward",
+            {t.count, static_cast<uint32_t>(element_count), epsilon_bits,
+             static_cast<uint32_t>(spatial_size),
+             static_cast<uint32_t>(channels), t.offset},
+            bindings,
+            {&in_mut, &g_mut, &gamma_mut, &mean_mut, &var_mut,
+             &grad_in_buf, &grad_gamma_buf, &grad_beta_buf},
+            rhi::compute_dispatch_dims::from_global(t.count, 256),
+            256);
 
-    if (!ok.ok()) {
-        print(MES::_err, "<GPU_BNBWD> bn_backward 失败: {}", ok.error_string());
-        stats_.cpu_fallbacks++;
-        return result<gpu_tensor>::failure(network_error::gpu_error);
+        if (!ok.ok()) {
+            print(MES::_err, "<GPU_BNBWD> bn_backward tile@{}/{} 失败: {}", t.offset, t.count, ok.error_string());
+            stats_.cpu_fallbacks++;
+            return result<gpu_tensor>::failure(network_error::gpu_error);
+        }
     }
     print(MES::_log, "<GPU_BNBWD> dispatch 完成");
-
-    stats_.total_dispatches++;
+    stats_.total_tiles += tiles.size();
+    stats_.total_dispatches += tiles.size();
     return result<gpu_tensor>::success(std::move(grad_in_buf));
 }
 

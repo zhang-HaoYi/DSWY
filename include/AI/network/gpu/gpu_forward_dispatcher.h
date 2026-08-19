@@ -10,6 +10,7 @@
 #pragma once
 
 #include "gpu_backend.h"
+#include "tiling_dispatcher.h"
 #include "shaders/shader_registry.h"
 #include "../core/error.h"
 #include "../../../rhi/compute_shader.h"
@@ -71,6 +72,45 @@ public:
         int batch, int in_channels, int out_channels,
         int height, int width, int kernel_size, int stride, int padding,
         int out_height, int out_width
+    );
+
+    // ── Task 7 真 GEMM + 大图保护：直卷 / im2col+分块GEMM / 自动路由 ──
+
+    // 直卷路径：每输出像素直接卷积（沿用 conv2d_forward_gl.h 单 dispatch）。
+    // 特征图 ≤64² 或 K=1&&S=1&&P=0 时使用，避免 im2col 展开 + GEMM 两阶段开销
+    result<gpu_tensor> dispatch_conv2d_forward_direct(
+        const gpu_tensor& input,
+        const gpu_tensor& weight,
+        const gpu_tensor& bias,
+        int batch, int in_channels, int out_channels,
+        int height, int width, int kernel_size, int stride, int padding,
+        int out_height, int out_width
+    );
+
+    // 真 GEMM 路径：im2col 展开（Stage A）+ 共享内存分块 GEMM（Stage B，BM=BN=BK=8）。
+    // 内部按 plan_tiles 循环 dispatch：col buffer 显存放大 K² 倍，空间维按 max_per_tile
+    // 切分（batch 维保留整块，plane = OH*OW），单次 dispatch 受 16M 元素保护防 TDR。
+    // 输出按 NCHW 布局与 CPU/直卷路径完全一致
+    result<gpu_tensor> dispatch_conv2d_forward_tiled_gemm(
+        const gpu_tensor& input,
+        const gpu_tensor& weight,
+        const gpu_tensor& bias,
+        int batch, int in_channels, int out_channels,
+        int height, int width, int kernel_size, int stride, int padding,
+        int out_height, int out_width,
+        uint32_t max_per_tile = 16u * 1024u * 1024u
+    );
+
+    // 自动路由：特征图 ≤64² 或 1x1 直卷（K=1&&S=1&&P=0）→ direct；
+    // 否则 → tiled_gemm（大图保护）
+    result<gpu_tensor> dispatch_conv2d_forward_auto(
+        const gpu_tensor& input,
+        const gpu_tensor& weight,
+        const gpu_tensor& bias,
+        int batch, int in_channels, int out_channels,
+        int height, int width, int kernel_size, int stride, int padding,
+        int out_height, int out_width,
+        uint32_t max_per_tile = 16u * 1024u * 1024u
     );
 
     // Conv2d forward 融合版：GEMM + BN + Activation 一体化
@@ -416,6 +456,24 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_gpu(
     int batch, int in_channels, int out_channels,
     int height, int width, int kernel_size, int stride, int padding,
     int out_height, int out_width) {
+
+    // 大图保护：自动路由（小特征图/1x1 直卷，大图走 im2col+分块 GEMM）
+    return dispatch_conv2d_forward_auto(
+        input, weight, bias,
+        batch, in_channels, out_channels,
+        height, width, kernel_size, stride, padding,
+        out_height, out_width);
+}
+
+// ── 直卷路径：每输出像素直接卷积（conv2d_forward_gl.h 单 dispatch）──
+// 特征图 ≤64² 或 K=1&&S=1&&P=0 时使用，避免 im2col 展开 + GEMM 两阶段开销
+inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_direct(
+    const gpu_tensor& input,
+    const gpu_tensor& weight,
+    const gpu_tensor& bias,
+    int batch, int in_channels, int out_channels,
+    int height, int width, int kernel_size, int stride, int padding,
+    int out_height, int out_width) {
     
     // 分配输出 GPU buffer
     size_t output_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
@@ -453,13 +511,144 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_gpu(
         16, 16);
     
     if (!ok.ok()) {
-        print(MES::_war, "<GPU_Forward_Dispatcher> conv2d_forward_gpu失败: {}", ok.error_string());
+        print(MES::_war, "<GPU_Forward_Dispatcher> conv2d_forward_direct失败: {}", ok.error_string());
         stats_.cpu_fallbacks++;
         return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
     }
     
     stats_.total_dispatches++;
     return result<gpu_tensor>::success(std::move(output_buf));
+}
+
+// ── 真 GEMM 路径：im2col 展开 + 共享内存分块 GEMM（Task 7）──
+// Stage A：输入 → col[R, S_total]（R=IC*K*K，S_total=N*OH*OW）
+// Stage B：C[M=OC, S_total] = W[M,R] × col[R, S_total]，BM=BN=BK=8
+// 大图保护：col buffer 显存放大 K² 倍，空间维按 plan_tiles(max_per_tile,
+// plane=OH*OW) 切分，batch 维保留整块；Stage A/B 均按块循环 dispatch
+inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_tiled_gemm(
+    const gpu_tensor& input,
+    const gpu_tensor& weight,
+    const gpu_tensor& bias,
+    int batch, int in_channels, int out_channels,
+    int height, int width, int kernel_size, int stride, int padding,
+    int out_height, int out_width,
+    uint32_t max_per_tile) {
+
+    const int K = kernel_size;
+    const int col_rows = in_channels * K * K;                     // R（展开行）
+    const int64_t spatial = static_cast<int64_t>(out_height) * out_width;
+    const int64_t s_total = static_cast<int64_t>(batch) * spatial;  // N（空间列）
+    const int plane = out_height * out_width;                     // batch 保留整块的对齐单位
+
+    // col buffer：[R, S_total]，im2col 显存放大 K² 倍
+    const int64_t col_elements = static_cast<int64_t>(col_rows) * s_total;
+    gpu_tensor col_buf = device_mgr_->create_buffer(static_cast<size_t>(col_elements));
+    std::fill(col_buf.host_data.begin(), col_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(col_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+
+    size_t output_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+    gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
+    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
+    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+
+    gpu_tensor& w_mut = const_cast<gpu_tensor&>(weight);
+    gpu_tensor& b_mut = const_cast<gpu_tensor&>(bias);
+    gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
+
+    // 统一分块器：按空间维切分，batch>1 时对齐到整张图（batch 维保留整块）；
+    // batch=1 无跨图风险，纯连续切分使单张大图仍受 16M 保护
+    auto tiles = plan_tiles(static_cast<uint64_t>(s_total), max_per_tile,
+                            batch > 1 ? static_cast<uint32_t>(plane) : 1u);
+    if (tiles.size() > 1) {
+        print(MES::_log, "<GPU_Forward_Dispatcher> conv2d tiled_gemm 分块: {} tiles, "
+              "R={} S_total={} max_per_tile={}", tiles.size(), col_rows, s_total, max_per_tile);
+    }
+
+    // Stage A：im2col 展开（每线程写一个 col 元素，无依赖可整块并行）
+    std::vector<rhi::descriptor_binding> im2col_bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+    for (const auto& t : tiles) {
+        auto ok = execute_shader(shaders::get_conv2d_im2col_shader(), "conv2d_im2col",
+            {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(K),
+             static_cast<uint32_t>(height), static_cast<uint32_t>(width),
+             static_cast<uint32_t>(out_height), static_cast<uint32_t>(out_width),
+             static_cast<uint32_t>(stride), static_cast<uint32_t>(padding),
+             static_cast<uint32_t>(plane), static_cast<uint32_t>(s_total),
+             t.offset, t.count, static_cast<uint32_t>(col_rows)},
+            im2col_bindings,
+            {&in_mut, &col_buf},
+            rhi::compute_dispatch_dims::from_global(t.count, 8, static_cast<uint32_t>(col_rows), 8),
+            8, 8);
+        if (!ok.ok()) {
+            print(MES::_war, "<GPU_Forward_Dispatcher> conv2d_im2col tile@{}/{} 失败: {}",
+                  t.offset, t.count, ok.error_string());
+            stats_.cpu_fallbacks++;
+            return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
+        }
+    }
+
+    // Stage B：共享内存分块 GEMM（local 8x8，BM=BN=BK=8）
+    std::vector<rhi::descriptor_binding> gemm_bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+    const uint32_t has_bias = (bias.element_count > 0 || !bias.host_data.empty()) ? 1u : 0u;
+    for (const auto& t : tiles) {
+        auto ok = execute_shader(shaders::get_conv2d_gemm_tiled_shader(), "conv2d_gemm_tiled",
+            {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(s_total),
+             static_cast<uint32_t>(col_rows),
+             t.offset, t.count, has_bias, static_cast<uint32_t>(plane)},
+            gemm_bindings,
+            {&w_mut, &col_buf, &b_mut, &output_buf},
+            rhi::compute_dispatch_dims::from_global(
+                static_cast<uint32_t>(out_channels), 8, t.count, 8),
+            8, 8);
+        if (!ok.ok()) {
+            print(MES::_war, "<GPU_Forward_Dispatcher> conv2d_gemm_tiled tile@{}/{} 失败: {}",
+                  t.offset, t.count, ok.error_string());
+            stats_.cpu_fallbacks++;
+            return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
+        }
+    }
+
+    stats_.total_dispatches += static_cast<size_t>(tiles.size()) * 2;  // Stage A + B
+    return result<gpu_tensor>::success(std::move(output_buf));
+}
+
+// ── 自动路由：小特征图/1x1 直卷，大图走 im2col+分块 GEMM（大图保护）──
+inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_auto(
+    const gpu_tensor& input,
+    const gpu_tensor& weight,
+    const gpu_tensor& bias,
+    int batch, int in_channels, int out_channels,
+    int height, int width, int kernel_size, int stride, int padding,
+    int out_height, int out_width,
+    uint32_t max_per_tile) {
+
+    const int64_t spatial = static_cast<int64_t>(out_height) * out_width;
+    const bool small_map = spatial <= 64 * 64;
+    const bool is_1x1 = kernel_size == 1 && stride == 1 && padding == 0;
+
+    if (small_map || is_1x1) {
+        return dispatch_conv2d_forward_direct(
+            input, weight, bias,
+            batch, in_channels, out_channels,
+            height, width, kernel_size, stride, padding,
+            out_height, out_width);
+    }
+    return dispatch_conv2d_forward_tiled_gemm(
+        input, weight, bias,
+        batch, in_channels, out_channels,
+        height, width, kernel_size, stride, padding,
+        out_height, out_width, max_per_tile);
 }
 
 // Conv2d forward 融合版：GEMM + BN + Activation 一体化

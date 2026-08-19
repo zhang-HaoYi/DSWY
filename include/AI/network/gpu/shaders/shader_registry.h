@@ -25,6 +25,7 @@
 
 #include "conv2d_backward_gl.h"
 #include "conv2d_forward_gl.h"
+#include "conv2d_gemm_tiled_gl.h"
 #include "activation_forward_gl.h"
 #include "pool_forward_gl.h"
 #include "concat_forward_gl.h"
@@ -51,6 +52,15 @@ inline std::string get_conv2d_forward_shader() {
 // 融合 BN + Activation 的 CONV forward shader
 inline std::string get_conv2d_forward_fused_shader() {
     return CONV2D_FORWARD_FUSED_GL;
+}
+
+// Task 7 真 GEMM 两阶段 shader：im2col 展开 + 共享内存分块 GEMM
+inline std::string get_conv2d_im2col_shader() {
+    return CONV2D_IM2COL_GL;
+}
+
+inline std::string get_conv2d_gemm_tiled_shader() {
+    return CONV2D_GEMM_TILED_GL;
 }
 
 // 融合 BN + Activation 的 CONV forward shader（双输出：final + pre-BN GEMM）
