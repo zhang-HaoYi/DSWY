@@ -226,6 +226,28 @@ target_compile_options(test_gpu_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigo
 target_compile_definitions(test_gpu_backward PRIVATE USE_GLFW)
 add_test(NAME test_gpu_backward COMMAND test_gpu_backward)
 
+# GL 逐层一致性测试矩阵（最终验收：GL vs CPU 逐层数值对拍，替代 test_yolov8 作为最终验收）
+mylib_add_executable(
+    NAME test_gl_layer_consistency
+    SOURCES test_gl_layer_consistency.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug_test
+)
+target_link_libraries(test_gl_layer_consistency PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gl_layer_consistency PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gl_layer_consistency PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_gl_layer_consistency PRIVATE USE_GLFW)
+if(OpenCV_FOUND)
+    target_link_libraries(test_gl_layer_consistency PRIVATE ${OpenCV_LIBS})
+    target_compile_definitions(test_gl_layer_consistency PRIVATE HAS_OPENCV)
+endif()
+add_test(NAME test_gl_layer_consistency COMMAND test_gl_layer_consistency)
+
 # GPU backward tiling测试（TDR防护验证）
 mylib_add_executable(
     NAME test_gpu_backward_tiling
