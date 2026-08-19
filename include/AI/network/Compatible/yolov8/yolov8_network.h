@@ -2306,17 +2306,12 @@ yolov8_network::forward_gpu_sequential(
                         }
                     }
                     if (r.ok() && r.value().host_data.size() > 0) {
-                        // 保存 GPU 结果的 CPU 副本到 saved_layer_outputs_（backward 需要）
-                        std::vector<float> cpu_out;
-                        fwd_disp.download_tensor(r.value(), cpu_out);
-                        print(MES::_log, "[DIAG-fwd] CONV[{}] GPU成功(fused), cpu_out.size()={}", li, cpu_out.size());
-                        saved_layer_outputs_.emplace_back(cpu_out.begin(), cpu_out.end());
-                        // 填充 workspace 供 backward 使用
-                        auto& ws = workspace_[li];
-                        ws.full_input = saved_layer_outputs_[li];
-                        ws.full_output = saved_layer_outputs_.back();
-                        // 更新 gpu_data
-                        gpu_data = std::move(r);
+                        // 【GPU链条优化】直接保存GPU buffer到cache，不download到CPU
+                        // forward → fwd_output_gpu_cache_[li] → backward直接使用
+                        // 不需要 saved_layer_outputs_ 和 workspace！
+                        fwd_output_gpu_cache_[li] = r.value();
+                        gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(r.value());
+                        print(MES::_log, "[DIAG-fwd] CONV[{}] GPU成功(fused), 直接保存GPU buffer到cache", li);
                         break;
                     }
                 }
@@ -2740,45 +2735,59 @@ inline void yolov8_network::backward_sequential(
                 if (use_gpu_backward()) {
                     auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
                     auto& bwd_disp = gpu_mgr.get_backward_dispatcher();
-                    const aligned_vector<float>* fwd_in = nullptr;
-                    const aligned_vector<float>* fwd_out = nullptr;
-                    auto ws_it = workspace_.find(li);
-                    if (ws_it != workspace_.end() && ws_it->second.saved_input && ws_it->second.saved_output) {
-                        fwd_in = ws_it->second.saved_input;
-                        fwd_out = ws_it->second.saved_output;
-                    } else if (ws_it != workspace_.end() && !ws_it->second.full_input.empty()) {
-                        fwd_in = &ws_it->second.full_input;
-                        fwd_out = &ws_it->second.full_output;
-                    }
                     int per_sample_in = conv->in_channels * conv->input_height * conv->input_width;
                     int per_sample_out = conv->out_channels * conv->output_height * conv->output_width;
-                    if (fwd_in && fwd_out
-                        && static_cast<int>(fwd_in->size()) == batch_size * per_sample_in
-                        && static_cast<int>(fwd_out->size()) == batch_size * per_sample_out) {
-                        // 检查/创建 weights GPU 缓存
-                        auto cache_it = weights_gpu_cache_.find(li);
-                        if (cache_it == weights_gpu_cache_.end()) {
-                            auto weights_buf = bwd_disp.create_and_upload_cached(
-                                std::vector<float>(conv->weights.begin(), conv->weights.end()));
-                            if (weights_buf.ok()) {
-                                weights_gpu_cache_.emplace(li, std::move(weights_buf.value()));
-                                print(MES::_log, "[backward_seq] CONV[{}] weights 缓存到 GPU ({} floats)", li, conv->weights.size());
+
+                    // 【GPU链条优化】优先检查GPU cache（forward直接保存的），避免CPU中转
+                    auto fwd_in_it = fwd_input_gpu_cache_.find(li);
+                    auto fwd_out_it = fwd_output_gpu_cache_.find(li);
+
+                    // 如果GPU cache不存在，才从workspace获取CPU数据并upload
+                    if (fwd_in_it == fwd_input_gpu_cache_.end() || fwd_out_it == fwd_output_gpu_cache_.end()) {
+                        const aligned_vector<float>* fwd_in = nullptr;
+                        const aligned_vector<float>* fwd_out = nullptr;
+                        auto ws_it = workspace_.find(li);
+                        if (ws_it != workspace_.end() && ws_it->second.saved_input && ws_it->second.saved_output) {
+                            fwd_in = ws_it->second.saved_input;
+                            fwd_out = ws_it->second.saved_output;
+                        } else if (ws_it != workspace_.end() && !ws_it->second.full_input.empty()) {
+                            fwd_in = &ws_it->second.full_input;
+                            fwd_out = &ws_it->second.full_output;
+                        }
+                        if (fwd_in && fwd_out
+                            && static_cast<int>(fwd_in->size()) == batch_size * per_sample_in
+                            && static_cast<int>(fwd_out->size()) == batch_size * per_sample_out) {
+                            if (fwd_in_it == fwd_input_gpu_cache_.end()) {
+                                auto buf = bwd_disp.create_and_upload_cached(
+                                    std::vector<float>(fwd_in->begin(), fwd_in->end()));
+                                if (buf.ok()) fwd_in_it = fwd_input_gpu_cache_.emplace(li, std::move(buf.value())).first;
+                            }
+                            if (fwd_out_it == fwd_output_gpu_cache_.end()) {
+                                auto buf = bwd_disp.create_and_upload_cached(
+                                    std::vector<float>(fwd_out->begin(), fwd_out->end()));
+                                if (buf.ok()) fwd_out_it = fwd_output_gpu_cache_.emplace(li, std::move(buf.value())).first;
                             }
                         }
-                        // 检查/创建 forward input GPU 缓存
-                        auto fwd_in_it = fwd_input_gpu_cache_.find(li);
-                        if (fwd_in_it == fwd_input_gpu_cache_.end()) {
-                            auto buf = bwd_disp.create_and_upload_cached(
-                                std::vector<float>(fwd_in->begin(), fwd_in->end()));
-                            if (buf.ok()) fwd_in_it = fwd_input_gpu_cache_.emplace(li, std::move(buf.value())).first;
+                    }
+
+                    // 检查/创建 weights GPU 缓存
+                    auto cache_it = weights_gpu_cache_.find(li);
+                    if (cache_it == weights_gpu_cache_.end()) {
+                        auto weights_buf = bwd_disp.create_and_upload_cached(
+                            std::vector<float>(conv->weights.begin(), conv->weights.end()));
+                        if (weights_buf.ok()) {
+                            weights_gpu_cache_.emplace(li, std::move(weights_buf.value()));
+                            print(MES::_log, "[backward_seq] CONV[{}] weights 缓存到 GPU ({} floats)", li, conv->weights.size());
                         }
-                        // 检查/创建 forward output GPU 缓存
-                        auto fwd_out_it = fwd_output_gpu_cache_.find(li);
-                        if (fwd_out_it == fwd_output_gpu_cache_.end()) {
-                            auto buf = bwd_disp.create_and_upload_cached(
-                                std::vector<float>(fwd_out->begin(), fwd_out->end()));
-                            if (buf.ok()) fwd_out_it = fwd_output_gpu_cache_.emplace(li, std::move(buf.value())).first;
-                        }
+                    }
+                    // 重新查找（可能刚刚创建）
+                    cache_it = weights_gpu_cache_.find(li);
+                    fwd_in_it = fwd_input_gpu_cache_.find(li);
+                    fwd_out_it = fwd_output_gpu_cache_.find(li);
+
+                    if (cache_it != weights_gpu_cache_.end()
+                        && fwd_in_it != fwd_input_gpu_cache_.end()
+                        && fwd_out_it != fwd_output_gpu_cache_.end()) {
 
                         // === GPU 梯度链优化：优先使用上一层 CONV 保留在 GPU 的 grad_input ===
                         AI::network::gpu::gpu_tensor gpu_dout;
@@ -2808,13 +2817,7 @@ inline void yolov8_network::backward_sequential(
                             }
                         }
 
-                        cache_it = weights_gpu_cache_.find(li);
-                        fwd_in_it = fwd_input_gpu_cache_.find(li);
-                        fwd_out_it = fwd_output_gpu_cache_.find(li);
-                        if (cache_it != weights_gpu_cache_.end()
-                            && fwd_in_it != fwd_input_gpu_cache_.end()
-                            && fwd_out_it != fwd_output_gpu_cache_.end()
-                            && gpu_dout_ok) {
+                        if (gpu_dout_ok) {
                             // GPU 常驻 backward：全程不下载中间结果
                             auto r = bwd_disp.dispatch_conv2d_backward_gpu(
                                 fwd_in_it->second, cache_it->second, gpu_dout,
