@@ -6,6 +6,10 @@ namespace AI::network::gpu::shaders {
 // MaxPool Forward — compute shader
 // ═══════════════════════════════════════════════════════════════════════════
 //
+// Same-padding 语义与 CPU max_pool_same（sppf_layer.h）完全对齐：
+//   窗口 = [oy*S - pad, oy*S - pad + K)，pad = K/2，越界 clamp 到边界重复取边值
+//   （CPU: ih = clamp(h + kh - pad, 0, H-1)）
+//
 // binding: [0]=input(N,IC,IH,IW), [1]=output(N,IC,OH,OW)
 // push_constants: [0]=IC, [1]=IH, [2]=IW, [3]=OH, [4]=OW, [5]=K, [6]=S, [7]=N(batch)
 
@@ -46,15 +50,15 @@ void main() {
     int in_offset = (b * IC + ic) * IH * IW;
     int out_offset = (b * IC + ic) * OH * OW;
 
+    int pad = K / 2;
     float max_val = -1e30;
     for (int ky = 0; ky < K; ky++) {
         for (int kx = 0; kx < K; kx++) {
-            int iy = oy * S + ky;
-            int ix = ox * S + kx;
-            if (iy < IH && ix < IW) {
-                float v = X[in_offset + iy * IW + ix];
-                max_val = max(max_val, v);
-            }
+            // same-padding：窗口平移 -pad，越界 clamp（与 CPU max_pool_same 一致）
+            int iy = clamp(oy * S + ky - pad, 0, IH - 1);
+            int ix = clamp(ox * S + kx - pad, 0, IW - 1);
+            float v = X[in_offset + iy * IW + ix];
+            max_val = max(max_val, v);
         }
     }
     Y[out_offset + oy * OW + ox] = max_val;

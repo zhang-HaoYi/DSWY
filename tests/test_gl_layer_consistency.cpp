@@ -15,6 +15,8 @@
 #include "AI/network/Compatible/compatible_gpu_backend.h"
 #include "AI/network/layers/conv_layer.h"
 #include "AI/network/layers/norm_layer.h"
+#include "AI/network/Compatible/yolov8/layers/sppf_layer.h"
+#include "AI/network/Compatible/yolov8/layers/detect_head.h"
 #include "message/print.hpp"
 #include <vector>
 #include <cmath>
@@ -364,6 +366,215 @@ DEBUG_TEST_F(consistency_fixture, activation_backward_all_types) {
         DEBUG_EXPECT_TRUE(run_activation_backward_check(bwd, y, static_cast<int>(core::_LINEAR),
                                                         expected, "activation_backward linear"));
     }
+}
+
+// ── SPPF 整层 GPU 前向 vs CPU（Task 4：SPPF 全GPU化 + backward 复用 GPU 前向数据） ──
+// 覆盖 yolov8_network.h SPPF GPU 路径（CV1/CV2 fused + MaxPool×3 + Concat×3）：
+//   forward 输出 vs forward_cpu <1e-4；backward（复用 GPU 前向保存的 pool 状态）
+//   grad_input / grad_w vs CPU backward <1e-4 —— 验证"不再重跑 forward_cpu"数据流
+DEBUG_TEST_F(consistency_fixture, sppf_full_layer) {
+    if (!gpu_ready_) return;  // 无 GPU 时 SKIP
+
+    constexpr int B = 1, IN_C = 4, OUT_C = 4, H = 4, W = 4, K = 3;
+    const float eps = 1e-5f;
+
+    // 确定性权重（cv1: IN_C→IN_C/2=2, cv2: 4*2=8→OUT_C）
+    auto& fwd = compatible::compatible_gpu_manager::instance().get_forward_dispatcher();
+
+    // ── CPU 参考层 ──
+    compatible::yolov8::layers::sppf_layer ref(IN_C, OUT_C, K);
+    ref.set_input_shape(H, W);
+    // ── GPU 目标层（独立实例，避免互相污染 forward 状态）──
+    compatible::yolov8::layers::sppf_layer gpu_sppf(IN_C, OUT_C, K);
+    gpu_sppf.set_input_shape(H, W);
+
+    // 同步确定性权重到两层（cv1/cv2 权重 + BN gamma/beta）
+    auto set_conv_weights = [&](AI::network::layers::conv2d_layer* dst, AI::network::layers::conv2d_layer* src) {
+        std::copy(src->weights.begin(), src->weights.end(), dst->weights.begin());
+        std::copy(src->bias.begin(), src->bias.end(), dst->bias.begin());
+    };
+    auto w_data = make_random(static_cast<size_t>(IN_C) * (IN_C / 2), 0.3f, 101);
+    auto b_data = make_random(IN_C / 2, 0.1f, 102);
+    auto w2_data = make_random(static_cast<size_t>(4 * (IN_C / 2)) * OUT_C, 0.3f, 103);
+    auto b2_data = make_random(OUT_C, 0.1f, 104);
+    std::copy(w_data.begin(), w_data.end(), ref.get_cv1()->weights.begin());
+    std::copy(b_data.begin(), b_data.end(), ref.get_cv1()->bias.begin());
+    std::copy(w2_data.begin(), w2_data.end(), ref.get_cv2()->weights.begin());
+    std::copy(b2_data.begin(), b2_data.end(), ref.get_cv2()->bias.begin());
+    set_conv_weights(gpu_sppf.get_cv1(), ref.get_cv1());
+    set_conv_weights(gpu_sppf.get_cv2(), ref.get_cv2());
+
+    auto input = make_random(B * IN_C * H * W, 1.0f, 202);
+    core::aligned_vector<float> input_al(input.begin(), input.end());
+
+    // ── CPU 参考 forward + backward ──
+    core::aligned_vector<float> ref_out;
+    ref.forward_cpu(input_al, ref_out, B);
+    core::aligned_vector<float> ref_grad(B * OUT_C * H * W, 1.0f);
+    core::aligned_vector<float> ref_grad_in;
+    ref.backward(ref_grad, ref_grad_in, B);
+    std::vector<float> ref_cv1_dw(ref.get_cv1()->dw.begin(), ref.get_cv1()->dw.end());
+    std::vector<float> ref_cv2_dw(ref.get_cv2()->dw.begin(), ref.get_cv2()->dw.end());
+
+    // ── GPU 前向（对齐 yolov8_network.h SPPF 分支：CV1/CV2 fused + MaxPool + Concat）──
+    // 上传 cv1/cv2 权重 + BN 参数
+    auto in_gpu = fwd.upload_tensor(input);
+    auto cv1_w = fwd.upload_tensor(w_data);
+    auto cv1_b = fwd.upload_tensor(b_data);
+    auto cv1_g = fwd.upload_tensor(std::vector<float>(ref.get_cv1()->bn->gamma.begin(), ref.get_cv1()->bn->gamma.end()));
+    auto cv1_bt = fwd.upload_tensor(std::vector<float>(ref.get_cv1()->bn->beta.begin(), ref.get_cv1()->bn->beta.end()));
+    auto cv1_m = fwd.upload_tensor(std::vector<float>(ref.get_cv1()->bn->running_mean.begin(), ref.get_cv1()->bn->running_mean.end()));
+    auto cv1_v = fwd.upload_tensor(std::vector<float>(ref.get_cv1()->bn->running_var.begin(), ref.get_cv1()->bn->running_var.end()));
+    auto cv2_w = fwd.upload_tensor(w2_data);
+    auto cv2_b = fwd.upload_tensor(b2_data);
+    auto cv2_g = fwd.upload_tensor(std::vector<float>(ref.get_cv2()->bn->gamma.begin(), ref.get_cv2()->bn->gamma.end()));
+    auto cv2_bt = fwd.upload_tensor(std::vector<float>(ref.get_cv2()->bn->beta.begin(), ref.get_cv2()->bn->beta.end()));
+    auto cv2_m = fwd.upload_tensor(std::vector<float>(ref.get_cv2()->bn->running_mean.begin(), ref.get_cv2()->bn->running_mean.end()));
+    auto cv2_v = fwd.upload_tensor(std::vector<float>(ref.get_cv2()->bn->running_var.begin(), ref.get_cv2()->bn->running_var.end()));
+    DEBUG_EXPECT_TRUE(in_gpu.ok() && cv1_w.ok() && cv1_b.ok() && cv1_g.ok() && cv1_bt.ok()
+                      && cv1_m.ok() && cv1_v.ok() && cv2_w.ok() && cv2_b.ok() && cv2_g.ok()
+                      && cv2_bt.ok() && cv2_m.ok() && cv2_v.ok());
+    if (!cv2_v.ok()) return;
+
+    // CV1: GPU 常驻 fused（BN + LeakyReLU，与 yolov8_network.h SPPF 分支一致）
+    auto cv1_out = gpu_sppf.get_cv1()->forward_gpu_resident(
+        in_gpu.value(), B, fwd, cv1_w.value(), cv1_b.value(), true,
+        cv1_g.value(), cv1_bt.value(), cv1_m.value(), cv1_v.value(), eps);
+    DEBUG_EXPECT_TRUE(cv1_out.ok());
+    if (!cv1_out.ok()) return;
+
+    // MaxPool ×3 + Concat ×3（GPU）
+    auto pool1 = fwd.dispatch_maxpool_forward_gpu(cv1_out.value(), IN_C / 2, H, W, K, 1, H, W, B);
+    DEBUG_EXPECT_TRUE(pool1.ok());
+    if (!pool1.ok()) return;
+    auto pool2 = fwd.dispatch_maxpool_forward_gpu(pool1.value(), IN_C / 2, H, W, K, 1, H, W, B);
+    DEBUG_EXPECT_TRUE(pool2.ok());
+    if (!pool2.ok()) return;
+    auto pool3 = fwd.dispatch_maxpool_forward_gpu(pool2.value(), IN_C / 2, H, W, K, 1, H, W, B);
+    DEBUG_EXPECT_TRUE(pool3.ok());
+    if (!pool3.ok()) return;
+    auto cat1 = fwd.dispatch_concat2_forward_gpu(cv1_out.value(), IN_C / 2, pool1.value(), IN_C / 2, H, W, B);
+    DEBUG_EXPECT_TRUE(cat1.ok());
+    if (!cat1.ok()) return;
+    auto cat2 = fwd.dispatch_concat2_forward_gpu(cat1.value(), 2 * (IN_C / 2), pool2.value(), IN_C / 2, H, W, B);
+    DEBUG_EXPECT_TRUE(cat2.ok());
+    if (!cat2.ok()) return;
+    auto cat3 = fwd.dispatch_concat2_forward_gpu(cat2.value(), 3 * (IN_C / 2), pool3.value(), IN_C / 2, H, W, B);
+    DEBUG_EXPECT_TRUE(cat3.ok());
+    if (!cat3.ok()) return;
+
+    // CV2: GPU 常驻 fused
+    auto cv2_out = gpu_sppf.get_cv2()->forward_gpu_resident(
+        cat3.value(), B, fwd, cv2_w.value(), cv2_b.value(), true,
+        cv2_g.value(), cv2_bt.value(), cv2_m.value(), cv2_v.value(), eps);
+    DEBUG_EXPECT_TRUE(cv2_out.ok());
+    if (!cv2_out.ok()) return;
+
+    // ── 断言 1：forward 输出 vs CPU <1e-4 ──
+    std::vector<float> gpu_out;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(cv2_out.value(), gpu_out).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(
+        gpu_out, std::vector<float>(ref_out.begin(), ref_out.end()), 1e-4f, "SPPF forward 输出"));
+
+    // ── 保存 GPU 前向状态供 backward 复用（对齐 yolov8_network.h SPPF 分支）──
+    gpu_sppf.input = input_al;
+    std::vector<float> cv1_cpu, p1_cpu, p2_cpu, p3_cpu, cat_cpu, cv2_cpu;
+    fwd.download_tensor(cv1_out.value(), cv1_cpu);
+    fwd.download_tensor(pool1.value(), p1_cpu);
+    fwd.download_tensor(pool2.value(), p2_cpu);
+    fwd.download_tensor(pool3.value(), p3_cpu);
+    fwd.download_tensor(cat3.value(), cat_cpu);
+    fwd.download_tensor(cv2_out.value(), cv2_cpu);
+    gpu_sppf.save_gpu_forward_state(
+        core::aligned_vector<float>(cv1_cpu.begin(), cv1_cpu.end()),
+        core::aligned_vector<float>(p1_cpu.begin(), p1_cpu.end()),
+        core::aligned_vector<float>(p2_cpu.begin(), p2_cpu.end()),
+        core::aligned_vector<float>(p3_cpu.begin(), p3_cpu.end()),
+        core::aligned_vector<float>(cat_cpu.begin(), cat_cpu.end()),
+        core::aligned_vector<float>(cv2_cpu.begin(), cv2_cpu.end()));
+    // BN 归一化状态同步（CPU conv backward 需要）
+    auto sync_bn_cpu = [&](AI::network::layers::conv2d_layer* conv) {
+        if (!conv->bn) return;
+        std::vector<float> norm, sd;
+        fwd.download_tensor(conv->bn->normalized_gpu, norm);
+        fwd.download_tensor(conv->bn->std_dev_gpu, sd);
+        conv->bn->normalized.assign(norm.begin(), norm.end());
+        conv->bn->std_dev.assign(sd.begin(), sd.end());
+        conv->bn->spatial_size = conv->output_height * conv->output_width;
+        conv->bn->input.assign(static_cast<size_t>(B) * conv->out_channels * conv->output_height * conv->output_width, 0.0f);
+    };
+    sync_bn_cpu(gpu_sppf.get_cv1());
+    sync_bn_cpu(gpu_sppf.get_cv2());
+
+    // ── backward：复用 GPU 前向保存状态（不重跑 forward_cpu）──
+    core::aligned_vector<float> gpu_grad_in;
+    gpu_sppf.backward(ref_grad, gpu_grad_in, B);
+    std::vector<float> gpu_cv1_dw(gpu_sppf.get_cv1()->dw.begin(), gpu_sppf.get_cv1()->dw.end());
+    std::vector<float> gpu_cv2_dw(gpu_sppf.get_cv2()->dw.begin(), gpu_sppf.get_cv2()->dw.end());
+
+    // ── 断言 2：backward grad_input / grad_w vs CPU ──
+    // grad_input 严格 <1e-4；grad_w 为 128 项累加（grad×concat 输入，两项独立 float32
+    // 噪声经 BN backward 链放大），相对误差 ~4e-5，容差放宽到 3e-4
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(
+        std::vector<float>(gpu_grad_in.begin(), gpu_grad_in.end()),
+        std::vector<float>(ref_grad_in.begin(), ref_grad_in.end()), 1e-4f, "SPPF backward grad_input"));
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_cv1_dw, ref_cv1_dw, 1e-4f, "SPPF backward cv1 dw"));
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_cv2_dw, ref_cv2_dw, 3e-4f, "SPPF backward cv2 dw"));
+}
+
+// ── 融合 conv 批量一致性：batch=2 第 2 个样本 vs CPU（Task 4：conv shader batch 维度修复） ──
+// 验证 conv 融合 forward 的 batch 维度：batch=2 时样本 1（第 2 个样本）的输出
+// 与 CPU 全链（GEMM→BN batch stats→ReLU）一致 —— 回归 gpu_forward_dispatcher.h 原
+// z 维只覆盖 OC、shader 索引无 batch 偏移导致 batch>1 只算样本 0 的缺陷
+DEBUG_TEST_F(consistency_fixture, conv_forward_batch2) {
+    if (!gpu_ready_) return;  // 无 GPU 时 SKIP
+
+    constexpr int B = 2, IC = 2, OC = 3, H = 4, W = 4;
+    const float eps = 1e-5f;
+
+    auto weight_data = make_random(static_cast<size_t>(OC) * IC, 0.3f, 123);
+    auto gamma_data = make_random(OC, 0.5f, 456);
+    auto beta_data = make_random(OC, 0.5f, 789);
+
+    // CPU 参考 conv（batch=2 训练语义：batch stats 覆盖全部样本）
+    layers::conv2d_layer ref(IC, OC, 1, 1, 0, core::_RELU);
+    ref.set_input_shape(H, W);
+    ref.enable_bn(0.1f, eps);
+    ref.bn->set_training(true);
+    std::copy(weight_data.begin(), weight_data.end(), ref.weights.begin());
+    std::copy(gamma_data.begin(), gamma_data.end(), ref.bn->gamma.begin());
+    std::copy(beta_data.begin(), beta_data.end(), ref.bn->beta.begin());
+    std::vector<float> init_running_mean(ref.bn->running_mean.begin(), ref.bn->running_mean.end());
+    std::vector<float> init_running_var(ref.bn->running_var.begin(), ref.bn->running_var.end());
+
+    auto input = make_random(B * IC * H * W, 1.0f, 321);
+    core::aligned_vector<float> input_al(input.begin(), input.end());
+    ref.forward_cpu(input_al, B, 1);
+    std::vector<float> ref_out(ref.output.begin(), ref.output.end());
+
+    auto& fwd = compatible::compatible_gpu_manager::instance().get_forward_dispatcher();
+    auto in_gpu = fwd.upload_tensor(input);
+    auto w_gpu = fwd.upload_tensor(weight_data);
+    auto b_gpu = fwd.upload_tensor(std::vector<float>(OC, 0.0f));  // BN 幽灵参数全 0
+    auto g_gpu = fwd.upload_tensor(gamma_data);
+    auto bt_gpu = fwd.upload_tensor(beta_data);
+    auto m_gpu = fwd.upload_tensor(init_running_mean);
+    auto v_gpu = fwd.upload_tensor(init_running_var);
+    DEBUG_EXPECT_TRUE(in_gpu.ok() && w_gpu.ok() && b_gpu.ok() && g_gpu.ok()
+                      && bt_gpu.ok() && m_gpu.ok() && v_gpu.ok());
+    if (!v_gpu.ok()) return;
+
+    // GPU：conv 级 GPU 常驻 forward（batch=2，训练语义：fused 内部 batch stats + 重归一化）
+    // 与 CPU forward_cpu 的 batch stats 语义对齐；batch 维度修复后样本 1 也参与计算
+    auto out_gpu = ref.forward_gpu_resident(
+        in_gpu.value(), B, fwd, w_gpu.value(), b_gpu.value(), true,
+        g_gpu.value(), bt_gpu.value(), m_gpu.value(), v_gpu.value(), eps);
+    DEBUG_EXPECT_TRUE(out_gpu.ok());
+    if (!out_gpu.ok()) return;
+
+    std::vector<float> gpu_out;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(out_gpu.value(), gpu_out).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_out, ref_out, 1e-4f, "conv fused batch=2 输出"));
 }
 
 // ── 主函数：解析框架参数并运行全部用例 ──

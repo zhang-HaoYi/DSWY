@@ -91,6 +91,13 @@ public:
     const std::vector<float>& cv2_weights() const { return cv2_w_.empty() ? empty_vec_ : cv2_w_[0]; }
     const std::vector<float>& cv3_weights() const { return cv3_w_.empty() ? empty_vec_ : cv3_w_[0]; }
     bool has_conv_heads() const { return conv_heads_initialized_; }
+
+    // 按尺度访问分类/回归卷积头权重/偏置（GPU 1x1 GEMM 前向使用）
+    const std::vector<float>& cv2_weights(int si) const { return cv2_w_[si]; }
+    const std::vector<float>& cv2_bias(int si) const { return cv2_b_[si]; }
+    const std::vector<float>& cv3_weights(int si) const { return cv3_w_[si]; }
+    const std::vector<float>& cv3_bias(int si) const { return cv3_b_[si]; }
+    size_t num_scales() const { return input_shapes_.size(); }
     // 保存前向输入供 backward 使用（在 prepare_fn 单线程中调用）
     void save_feature_maps(const std::vector<aligned_vector<float>>& maps) { saved_feature_maps_ = maps; }
     const std::vector<aligned_vector<float>>& get_saved_feature_maps() const { return saved_feature_maps_; }

@@ -388,6 +388,9 @@ private:
     };
     std::unordered_map<int, c2f_gpu_weight_set> c2f_gpu_weights_;
 
+    // SPPF 内部 cv1/cv2 conv 的 GPU 权重缓存（index 0=cv1, 1=cv2，复用 c2f_gpu_weight_set 结构）
+    std::unordered_map<int, c2f_gpu_weight_set> sppf_gpu_weights_;
+
     // 内部方法
     mylib::result<void, AI::network::network_error> build_backbone();
     mylib::result<void, AI::network::network_error> build_head();
@@ -2485,99 +2488,152 @@ yolov8_network::forward_gpu_sequential(
                     case layer_type::SPPF: {
                         auto sppf = std::static_pointer_cast<layers::sppf_layer>(layer.layer_ptr);
                         // SPPF: CV1(1x1 conv) → MaxPool×3 → Concat4 → CV2(1x1 conv)
-                        // MaxPool 部分使用 GPU 加速
+                        // 全GPU化：CV1/CV2 走融合 conv（GEMM+BN+LeakyReLU），中间 MaxPool/Concat 保持 GPU dispatch
                         int hidden_ch = sppf->get_in_channels() / 2;
-                        int spatial = sppf->get_output_height() * sppf->get_output_width();
+                        int h = sppf->get_output_height();
+                        int w = sppf->get_output_width();
 
-                        // CV1: 1x1 conv (回退 CPU，需要特殊处理)
-                        aligned_vector<float> cv1_out;
-                        sppf->get_cv1()->forward(get_cpu_input(), batch_size, 1);
-                        cv1_out.assign(sppf->get_cv1()->output.begin(), sppf->get_cv1()->output.end());
+                        // 确保 SPPF cv1/cv2 GPU 权重缓存（index 0=cv1, 1=cv2）
+                        auto sppf_it = sppf_gpu_weights_.find(li);
+                        if (sppf_it == sppf_gpu_weights_.end()) {
+                            c2f_gpu_weight_set ws;
+                            auto upload_conv = [&](AI::network::layers::conv2d_layer* conv) {
+                                ws.weights.push_back(bwd_disp.create_and_upload_cached(
+                                    std::vector<float>(conv->weights.begin(), conv->weights.end())).value());
+                                std::vector<float> bias_data(conv->bias.begin(), conv->bias.end());
+                                // BN 模式下 conv bias 为"幽灵参数"（CPU 跳过）：GPU 上传 0 对齐
+                                if (conv->use_bn && conv->bn) std::fill(bias_data.begin(), bias_data.end(), 0.0f);
+                                ws.biases.push_back(bwd_disp.create_and_upload_cached(bias_data).value());
+                                if (conv->use_bn && conv->bn) {
+                                    ws.gammas.push_back(bwd_disp.create_and_upload_cached(
+                                        std::vector<float>(conv->bn->gamma.begin(), conv->bn->gamma.end())).value());
+                                    ws.betas.push_back(bwd_disp.create_and_upload_cached(
+                                        std::vector<float>(conv->bn->beta.begin(), conv->bn->beta.end())).value());
+                                    ws.means.push_back(bwd_disp.create_and_upload_cached(
+                                        std::vector<float>(conv->bn->running_mean.begin(), conv->bn->running_mean.end())).value());
+                                    ws.vars.push_back(bwd_disp.create_and_upload_cached(
+                                        std::vector<float>(conv->bn->running_var.begin(), conv->bn->running_var.end())).value());
+                                }
+                            };
+                            upload_conv(sppf->get_cv1());
+                            upload_conv(sppf->get_cv2());
+                            sppf_it = sppf_gpu_weights_.emplace(li, std::move(ws)).first;
+                        }
 
-                        // MaxPool x3 (GPU)
-                        auto cv1_gpu = fwd_disp.upload_tensor(
-                            std::vector<float>(cv1_out.begin(), cv1_out.end()));
-                        if (cv1_gpu.ok()) {
-                            auto pool1 = fwd_disp.dispatch_maxpool_forward_gpu(
-                                cv1_gpu.value(), hidden_ch, sppf->get_output_height(),
-                                sppf->get_output_width(), sppf->get_kernel_size(), 1,
-                                sppf->get_output_height(), sppf->get_output_width(), batch_size);
-                            if (pool1.ok()) {
-                                auto pool2 = fwd_disp.dispatch_maxpool_forward_gpu(
-                                    pool1.value(), hidden_ch, sppf->get_output_height(),
-                                    sppf->get_output_width(), sppf->get_kernel_size(), 1,
-                                    sppf->get_output_height(), sppf->get_output_width(), batch_size);
-                                if (pool2.ok()) {
-                                    auto pool3 = fwd_disp.dispatch_maxpool_forward_gpu(
-                                        pool2.value(), hidden_ch, sppf->get_output_height(),
-                                        sppf->get_output_width(), sppf->get_kernel_size(), 1,
-                                        sppf->get_output_height(), sppf->get_output_width(), batch_size);
-                                    if (pool3.ok()) {
-                                        // 4路拼接: [cv1_out, pool1, pool2, pool3]
-                                        // 使用 concat2 三次拼接
-                                        auto cat1 = fwd_disp.dispatch_concat2_forward_gpu(
-                                            cv1_gpu.value(), hidden_ch,
-                                            pool1.value(), hidden_ch,
-                                            sppf->get_output_height(), sppf->get_output_width(), batch_size);
-                                        if (cat1.ok()) {
-                                            auto cat2 = fwd_disp.dispatch_concat2_forward_gpu(
-                                                cat1.value(), hidden_ch * 2,
-                                                pool2.value(), hidden_ch,
-                                                sppf->get_output_height(), sppf->get_output_width(), batch_size);
-                                            if (cat2.ok()) {
-                                                auto cat3 = fwd_disp.dispatch_concat2_forward_gpu(
-                                                    cat2.value(), hidden_ch * 3,
-                                                    pool3.value(), hidden_ch,
-                                                    sppf->get_output_height(), sppf->get_output_width(), batch_size);
-                                                if (cat3.ok()) {
-                                                    // CV2: 1x1 conv (回退 CPU)
-                                                    std::vector<float> concat_cpu;
-                                                    fwd_disp.download_tensor(cat3.value(), concat_cpu);
-                                                    sppf->get_cv2()->forward(
-                                                        aligned_vector<float>(concat_cpu.begin(), concat_cpu.end()),
-                                                        batch_size, 1);
-                                                    layer_output.assign(
-                                                        sppf->get_cv2()->output.begin(),
-                                                        sppf->get_cv2()->output.end());
-                                                    // 设备一致性：输出 upload 回 GPU，保持 GPU 常驻链
-                                                    // （CV2 是 CPU conv，但整层作为 GPU 层，后层（UPSAMPLE）需 GPU 数据）
-                                                    auto out_gpu = fwd_disp.upload_tensor(
-                                                        std::vector<float>(layer_output.begin(), layer_output.end()));
-                                                    if (out_gpu.ok()) {
-                                                        fwd_output_gpu_cache_[li] = out_gpu.value();
-                                                        gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(out_gpu.value());
-                                                        saved_layer_outputs_.emplace_back();  // 空数组占位，保持索引对齐
-                                                        gpu_data_ready = true;
-                                                        // 保存 forward 输入供 backward 重跑 forward_cpu 重建 pool 状态
-                                                        // （SPPF backward 是 CPU 算子，复用 forward 已获取的输入，不额外下载）
-                                                        sppf->input = get_cpu_input();
-                                                        print(MES::_log, "[DIAG-fwd] SPPF[{}] GPU加速成功(输出upload回GPU)", li);
-                                                        break;
+                        // GPU 输入自管理：gpu_data 无效时自行获取前层数据
+                        if (!gpu_data.ok() && li > 0) {
+                            auto prev_it = fwd_output_gpu_cache_.find(li - 1);
+                            if (prev_it != fwd_output_gpu_cache_.end()) {
+                                gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(prev_it->second);
+                                print(MES::_log, "[fwd_gpu_seq] SPPF[{}] 自行复用layer[{}] GPU buffer", li, li - 1);
+                            }
+                        }
+
+                        bool sppf_gpu_ok = false;
+                        if (gpu_data.ok()) {
+                            auto& ws = sppf_it->second;
+                            // CV1: GPU 融合 conv（BN + LeakyReLU，forward_gpu_resident 内部处理 batch stats + running 更新）
+                            auto cv1_out = sppf->get_cv1()->forward_gpu_resident(
+                                gpu_data.value(), batch_size, fwd_disp,
+                                ws.weights[0], ws.biases[0], true,
+                                ws.gammas[0], ws.betas[0], ws.means[0], ws.vars[0], 1e-5f);
+                            if (cv1_out.ok()) {
+                                auto pool1 = fwd_disp.dispatch_maxpool_forward_gpu(
+                                    cv1_out.value(), hidden_ch, h, w, sppf->get_kernel_size(), 1, h, w, batch_size);
+                                if (pool1.ok()) {
+                                    auto pool2 = fwd_disp.dispatch_maxpool_forward_gpu(
+                                        pool1.value(), hidden_ch, h, w, sppf->get_kernel_size(), 1, h, w, batch_size);
+                                    if (pool2.ok()) {
+                                        auto pool3 = fwd_disp.dispatch_maxpool_forward_gpu(
+                                            pool2.value(), hidden_ch, h, w, sppf->get_kernel_size(), 1, h, w, batch_size);
+                                        if (pool3.ok()) {
+                                            auto cat1 = fwd_disp.dispatch_concat2_forward_gpu(
+                                                cv1_out.value(), hidden_ch, pool1.value(), hidden_ch, h, w, batch_size);
+                                            if (cat1.ok()) {
+                                                auto cat2 = fwd_disp.dispatch_concat2_forward_gpu(
+                                                    cat1.value(), hidden_ch * 2, pool2.value(), hidden_ch, h, w, batch_size);
+                                                if (cat2.ok()) {
+                                                    auto cat3 = fwd_disp.dispatch_concat2_forward_gpu(
+                                                        cat2.value(), hidden_ch * 3, pool3.value(), hidden_ch, h, w, batch_size);
+                                                    if (cat3.ok()) {
+                                                        // CV2: GPU 融合 conv（输入为 4 路 concat）
+                                                        auto cv2_out = sppf->get_cv2()->forward_gpu_resident(
+                                                            cat3.value(), batch_size, fwd_disp,
+                                                            ws.weights[1], ws.biases[1], true,
+                                                            ws.gammas[1], ws.betas[1], ws.means[1], ws.vars[1], 1e-5f);
+                                                        if (cv2_out.ok()) {
+                                                            // 保存 SPPF 输入供 backward 复用（须在 gpu_data 被 cv2 输出覆盖前下载）
+                                                            sppf->input = get_cpu_input();
+                                                            // 输出保持 GPU 常驻，不再 download 回 CPU 再 upload
+                                                            fwd_input_gpu_cache_[li] = gpu_data.value();
+                                                            fwd_output_gpu_cache_[li] = cv2_out.value();
+                                                            gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(cv2_out.value());
+                                                            saved_layer_outputs_.emplace_back();  // 空数组占位，保持索引对齐
+                                                            gpu_data_ready = true;
+                                                            // 保存 forward 中间状态供 backward 复用（backward 不再重跑 forward_cpu）：
+                                                            // 下载 cv1_out/pool1/2/3/concat/cv2_out 到 sppf 成员，并同步 BN 归一化状态
+                                                            std::vector<float> cv1_cpu, p1_cpu, p2_cpu, p3_cpu, cat_cpu, cv2_cpu;
+                                                            fwd_disp.download_tensor(cv1_out.value(), cv1_cpu);
+                                                            fwd_disp.download_tensor(pool1.value(), p1_cpu);
+                                                            fwd_disp.download_tensor(pool2.value(), p2_cpu);
+                                                            fwd_disp.download_tensor(pool3.value(), p3_cpu);
+                                                            fwd_disp.download_tensor(cat3.value(), cat_cpu);
+                                                            fwd_disp.download_tensor(cv2_out.value(), cv2_cpu);
+                                                            sppf->save_gpu_forward_state(
+                                                                aligned_vector<float>(cv1_cpu.begin(), cv1_cpu.end()),
+                                                                aligned_vector<float>(p1_cpu.begin(), p1_cpu.end()),
+                                                                aligned_vector<float>(p2_cpu.begin(), p2_cpu.end()),
+                                                                aligned_vector<float>(p3_cpu.begin(), p3_cpu.end()),
+                                                                aligned_vector<float>(cat_cpu.begin(), cat_cpu.end()),
+                                                                aligned_vector<float>(cv2_cpu.begin(), cv2_cpu.end()));
+                                                            // 同步 cv1/cv2 的 BN 归一化状态到 CPU（conv backward 的 batch stats 数据源）
+                                                            // 覆盖 normalized/std_dev + spatial_size/input 尺寸（bn->backward 的 count 与 din 尺寸）
+                                                            auto sync_bn_cpu = [&](AI::network::layers::conv2d_layer* conv) {
+                                                                if (!conv->bn) return;
+                                                                std::vector<float> norm, sd;
+                                                                fwd_disp.download_tensor(conv->bn->normalized_gpu, norm);
+                                                                fwd_disp.download_tensor(conv->bn->std_dev_gpu, sd);
+                                                                conv->bn->normalized.assign(norm.begin(), norm.end());
+                                                                conv->bn->std_dev.assign(sd.begin(), sd.end());
+                                                                conv->bn->spatial_size = conv->output_height * conv->output_width;
+                                                                // bn->backward 仅用 input 尺寸做 din->resize，填 0 占位即可
+                                                                conv->bn->input.assign(
+                                                                    static_cast<size_t>(batch_size) * conv->out_channels * conv->output_height * conv->output_width, 0.0f);
+                                                            };
+                                                            sync_bn_cpu(sppf->get_cv1());
+                                                            sync_bn_cpu(sppf->get_cv2());
+                                                            sppf_gpu_ok = true;
+                                                            print(MES::_log, "[DIAG-fwd] SPPF[{}] 全GPU化成功(CV1/CV2 fused, 输出常驻GPU)", li);
+                                                        } else {
+                                                            print(MES::_war, "[fwd_gpu_seq] SPPF[{}] CV2 fused失败: {}", li, cv2_out.error_string());
+                                                        }
+                                                    } else {
+                                                        print(MES::_war, "[fwd_gpu_seq] SPPF[{}] concat3 dispatch失败: {}", li, cat3.error_string());
                                                     }
-                                                    print(MES::_war, "[fwd_gpu_seq] SPPF[{}] 输出upload回GPU失败: {}", li, out_gpu.error_string());
+                                                } else {
+                                                    print(MES::_war, "[fwd_gpu_seq] SPPF[{}] concat2 dispatch失败: {}", li, cat2.error_string());
                                                 }
-                                                print(MES::_war, "[fwd_gpu_seq] SPPF[{}] concat3 dispatch失败", li);
                                             } else {
-                                                print(MES::_war, "[fwd_gpu_seq] SPPF[{}] concat2 dispatch失败: {}", li, cat2.error_string());
+                                                print(MES::_war, "[fwd_gpu_seq] SPPF[{}] concat1 dispatch失败: {}", li, cat1.error_string());
                                             }
                                         } else {
-                                            print(MES::_war, "[fwd_gpu_seq] SPPF[{}] concat1 dispatch失败: {}", li, cat1.error_string());
+                                            print(MES::_war, "[fwd_gpu_seq] SPPF[{}] MaxPool3 dispatch失败: {}", li, pool3.error_string());
                                         }
                                     } else {
-                                        print(MES::_war, "[fwd_gpu_seq] SPPF[{}] MaxPool3 dispatch失败: {}", li, pool3.error_string());
+                                        print(MES::_war, "[fwd_gpu_seq] SPPF[{}] MaxPool2 dispatch失败: {}", li, pool2.error_string());
                                     }
                                 } else {
-                                    print(MES::_war, "[fwd_gpu_seq] SPPF[{}] MaxPool2 dispatch失败: {}", li, pool2.error_string());
+                                    print(MES::_war, "[fwd_gpu_seq] SPPF[{}] MaxPool1 dispatch失败: {}", li, pool1.error_string());
                                 }
                             } else {
-                                print(MES::_war, "[fwd_gpu_seq] SPPF[{}] MaxPool1 dispatch失败: {}", li, pool1.error_string());
+                                print(MES::_war, "[fwd_gpu_seq] SPPF[{}] CV1 fused失败: {}", li, cv1_out.error_string());
                             }
-                        } else {
-                            print(MES::_war, "[fwd_gpu_seq] SPPF[{}] CV1输出upload失败: {}", li, cv1_gpu.error_string());
                         }
                         // GPU 加速失败，回退 CPU
-                        print(MES::_war, "[fwd_gpu_seq] SPPF[{}] GPU加速失败, 回退CPU", li);
-                        sppf->forward(get_cpu_input(), layer_output, batch_size);
+                        if (!sppf_gpu_ok) {
+                            print(MES::_war, "[fwd_gpu_seq] SPPF[{}] GPU加速失败, 回退CPU", li);
+                            sppf->forward(get_cpu_input(), layer_output, batch_size);
+                        }
                         break;
                     }
                     case layer_type::UPSAMPLE: {
@@ -2683,25 +2739,79 @@ yolov8_network::forward_gpu_sequential(
                     case layer_type::DETECT: {
                         auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
                         std::vector<aligned_vector<float>> feature_maps;
+                        // 并行保存 GPU 特征图（供 GPU 1x1 GEMM 直接消费，不下载）
+                        std::vector<AI::network::gpu::gpu_tensor> gpu_fms;
+                        bool all_inputs_gpu = true;
                         for (int from_idx : layer.from) {
                             int resolved = resolve_from_index(from_idx, li);
                             int layer_idx = resolved - 1;  // saved_layer_outputs_[0]=输入, GPU cache用层索引
-                            // 【全GPU链条】优先从GPU cache读取，需要时download到CPU
+                            // 【全GPU链条】优先从GPU cache读取
                             if (layer_idx >= 0) {
                                 auto gpu_it = fwd_output_gpu_cache_.find(layer_idx);
                                 if (gpu_it != fwd_output_gpu_cache_.end()) {
+                                    gpu_fms.push_back(gpu_it->second);
+                                    // CPU 副本供 backward（save_feature_maps）使用
                                     std::vector<float> tmp;
                                     fwd_disp.download_tensor(gpu_it->second, tmp);
                                     feature_maps.emplace_back(tmp.begin(), tmp.end());
                                     continue;
                                 }
                             }
+                            all_inputs_gpu = false;
                             if (resolved >= 0 && static_cast<size_t>(resolved) < saved_layer_outputs_.size()) {
                                 feature_maps.push_back(saved_layer_outputs_[static_cast<size_t>(resolved)]);
                             }
                         }
                         detect->save_feature_maps(feature_maps);
-                        detect->forward_training(feature_maps, layer_output, batch_size);
+
+                        // GPU 1x1 GEMM forward（cv2: reg_max*4 通道、cv3: num_classes 通道，无 BN/激活）
+                        // 对齐 detect_head.h conv1x1_forward 语义；失败回退 CPU forward_training
+                        bool detect_gpu_ok = all_inputs_gpu && detect->has_conv_heads()
+                            && gpu_fms.size() == detect->num_scales()
+                            && detect->num_scales() == detect->get_input_shapes().size();
+                        aligned_vector<float> gpu_output;
+                        if (detect_gpu_ok) {
+                            int reg_out = detect->get_config().reg_max * 4;
+                            int cls_out = detect->get_config().num_classes;
+                            detect_gpu_ok = true;
+                            for (size_t si = 0; si < gpu_fms.size(); ++si) {
+                                int c = std::get<0>(detect->get_input_shapes()[si]);
+                                int h = std::get<1>(detect->get_input_shapes()[si]);
+                                int w = std::get<2>(detect->get_input_shapes()[si]);
+                                int spatial = h * w;
+                                // 上传该 scale 的 cv2/cv3 权重（detect 头算子量小，每次前向直接上传）
+                                auto w2 = fwd_disp.upload_tensor(detect->cv2_weights(si));
+                                auto b2 = fwd_disp.upload_tensor(detect->cv2_bias(si));
+                                auto w3 = fwd_disp.upload_tensor(detect->cv3_weights(si));
+                                auto b3 = fwd_disp.upload_tensor(detect->cv3_bias(si));
+                                if (!w2.ok() || !b2.ok() || !w3.ok() || !b3.ok()) { detect_gpu_ok = false; break; }
+                                auto reg_gpu = fwd_disp.dispatch_conv2d_forward_gpu(
+                                    gpu_fms[si], w2.value(), b2.value(),
+                                    batch_size, c, reg_out, h, w, 1, 1, 0, h, w);
+                                auto cls_gpu = fwd_disp.dispatch_conv2d_forward_gpu(
+                                    gpu_fms[si], w3.value(), b3.value(),
+                                    batch_size, c, cls_out, h, w, 1, 1, 0, h, w);
+                                if (!reg_gpu.ok() || !cls_gpu.ok()) { detect_gpu_ok = false; break; }
+                                std::vector<float> reg_cpu, cls_cpu;
+                                fwd_disp.download_tensor(reg_gpu.value(), reg_cpu);
+                                fwd_disp.download_tensor(cls_gpu.value(), cls_cpu);
+                                // 组装输出布局与 forward_training 完全一致：
+                                // 每 scale 内按 batch 输出 [reg, cls]（detect_head.h:869-875）
+                                for (int b = 0; b < batch_size; ++b) {
+                                    const float* r = reg_cpu.data() + static_cast<size_t>(b) * reg_out * spatial;
+                                    const float* cl = cls_cpu.data() + static_cast<size_t>(b) * cls_out * spatial;
+                                    gpu_output.insert(gpu_output.end(), r, r + reg_out * spatial);
+                                    gpu_output.insert(gpu_output.end(), cl, cl + cls_out * spatial);
+                                }
+                            }
+                        }
+                        if (detect_gpu_ok && !gpu_output.empty()) {
+                            layer_output = std::move(gpu_output);
+                            print(MES::_log, "[DIAG-fwd] DETECT[{}] GPU 1x1 GEMM forward 成功 ({} scales)", li, gpu_fms.size());
+                        } else {
+                            detect->forward_training(feature_maps, layer_output, batch_size);
+                            print(MES::_log, "[DIAG-fwd] DETECT[{}] CPU forward_training", li);
+                        }
                         break;
                     }
                     default:
@@ -3320,6 +3430,10 @@ conv_cpu_fallback:
     if (!weights_gpu_cache_.empty()) {
         print(MES::_log, "[backward_seq] 清理 {} 个 conv GPU 缓存 (weights+fwd_io)", weights_gpu_cache_.size());
         weights_gpu_cache_.clear();
+    }
+    // SPPF cv1/cv2 GPU 权重缓存随步清除（weight_update_dag 每步更新权重，须下次前向重新上传）
+    if (!sppf_gpu_weights_.empty()) {
+        sppf_gpu_weights_.clear();
     }
     fwd_input_gpu_cache_.clear();
     fwd_output_gpu_cache_.clear();

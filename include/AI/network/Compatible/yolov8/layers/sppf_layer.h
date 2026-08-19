@@ -360,14 +360,17 @@ public:
         print(MES::_log, "[SPPF backward] 入口: grad_output.size()={}, batch_size={}, this->input.size()={}, input_height_={}, input_width_={}",
               grad_output.size(), batch_size, this->input.size(), input_height_, input_width_);
 
-        // 确保完整的 batch 前向状态可用
-        // forward_batch_slice 并发执行时各 slice 只保存 slice 大小的状态，
-        // 而 backward 需要完整 batch 的 cv1_/cv2_ 内部状态和 pool 中间输出
-        {
+        // 复用 GPU 前向保存的 pool 中间状态（save_gpu_forward_state 已填充
+        // cv1_output_/pool1/2/3_output_ + cv1_/cv2_ full_input/full_output）；
+        // 仅当状态缺失（forward_batch_slice 并发路径不保存完整 batch 状态）时，
+        // 才重跑 forward_cpu 重建 —— 与 CPU sppf backward 路由完全一致
+        if (!has_saved_state(batch_size)) {
             aligned_vector<float> full_output;
             forward_cpu(this->input, full_output, batch_size);
+            print(MES::_log, "[SPPF backward] forward_cpu重跑完成(状态缺失)");
+        } else {
+            print(MES::_log, "[SPPF backward] 复用前向保存的 pool 状态");
         }
-        print(MES::_log, "[SPPF backward] forward_cpu重跑完成");
 
         // 1. cv2 反向传播: grad_output → grad_concat
         aligned_vector<float> grad_concat;
@@ -441,12 +444,13 @@ public:
         if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
         // 设置公共 input 成员（原始 backward 的日志和 forward_cpu 重跑需要）
         this->input = forward_input;
-        // 用 forward_input 重跑 forward_cpu 重建内部状态
-        {
+        // 复用 GPU 前向保存的 pool 状态；仅当状态缺失时才用 forward_input 重跑 forward_cpu
+        if (!has_saved_state(batch_size)) {
             aligned_vector<float> full_output;
             forward_cpu(forward_input, full_output, batch_size);
+            print(MES::_log, "[SPPF backward(workspace)] forward_cpu重跑完成(状态缺失)");
         }
-        // 调用原始 backward（此时内部状态已重建）
+        // 调用原始 backward（此时内部状态已就绪）
         backward(grad_output, grad_input, batch_size);
     }
 
@@ -556,6 +560,38 @@ public:
     int get_kernel_size() const { return kernel_size_; }
     AI::network::gpu::compute_backend get_backend() const { return backend_; }
     const float* get_cv1_weights() const { return cv1_->weights.data(); }
+
+    // 保存 GPU 前向中间结果（供 backward 复用，替代重跑 forward_cpu 重建 pool 状态）
+    // 参数依次为：cv1 输出（激活后）、三级 maxpool 输出、concat 输出、cv2 输出（激活后）
+    // 与 forward_cpu 填充的 cv1_output_/pool*_output_/cv1_/cv2_ 成员完全对齐，
+    // backward 的 maxpool 反传与 conv backward 直接复用这些数据
+    void save_gpu_forward_state(
+        const aligned_vector<float>& cv1_out,
+        const aligned_vector<float>& pool1,
+        const aligned_vector<float>& pool2,
+        const aligned_vector<float>& pool3,
+        const aligned_vector<float>& concat_out,
+        const aligned_vector<float>& cv2_out) {
+        cv1_output_ = cv1_out;
+        pool1_output_ = pool1;
+        pool2_output_ = pool2;
+        pool3_output_ = pool3;
+        // conv backward 需要 full_input/full_output（激活导数 + GEMM 梯度）
+        cv1_->full_input = this->input;   // sppf 输入（调用方需先设置 this->input）
+        cv1_->full_output = cv1_out;
+        cv2_->full_input = concat_out;
+        cv2_->full_output = cv2_out;
+        cv1_->output = cv1_out;
+        cv2_->output = cv2_out;
+    }
+
+    // 是否已有完整的 batch pool 状态（GPU 前向 save_gpu_forward_state 或 CPU forward_cpu 填充）
+    bool has_saved_state(int batch_size) const {
+        size_t expect = static_cast<size_t>(batch_size) * hidden_channels_ *
+                        input_height_ * input_width_;
+        return cv1_output_.size() == expect && pool1_output_.size() == expect &&
+               pool2_output_.size() == expect && pool3_output_.size() == expect;
+    }
     
     // 公开成员，供 DAG 前向传播保存输入输出
     aligned_vector<float> input;

@@ -6,8 +6,8 @@ namespace AI::network::gpu::shaders {
 // Conv2d Forward — im2col + GEMM 融合 compute shader（无BN+激活）
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// binding: [0]=weight(OC,IC,K,K), [1]=input(IC,IH,IW), [2]=bias(OC), [3]=output(OC,OH,OW)
-// push_constants: [0]=OC, [1]=IC, [2]=K, [3]=OH, [4]=OW, [5]=IH, [6]=IW, [7]=S, [8]=P
+// binding: [0]=weight(OC,IC,K,K), [1]=input(N,IC,IH,IW), [2]=bias(OC), [3]=output(N,OC,OH,OW)
+// push_constants: [0]=OC, [1]=IC, [2]=K, [3]=OH, [4]=OW, [5]=IH, [6]=IW, [7]=S, [8]=P, [12]=N(batch)
 // 【约束】uniform必须命名为push_constant_1_N，全部为int类型
 
 inline const char* CONV2D_FORWARD_GL = R"(
@@ -28,11 +28,13 @@ uniform int push_constant_1_5;  // IH (input height)
 uniform int push_constant_1_6;  // IW (input width)
 uniform int push_constant_1_7;  // S (stride)
 uniform int push_constant_1_8;  // P (padding)
+uniform int push_constant_1_12; // N (batch size)
 
 void main() {
     int ox = int(gl_GlobalInvocationID.x);  // [0, OW)
     int oy = int(gl_GlobalInvocationID.y);  // [0, OH)
-    int oc = int(gl_GlobalInvocationID.z);  // [0, OC)
+    int plane = int(gl_GlobalInvocationID.z);  // [0, N*OC)
+    int N = push_constant_1_12;
 
     int OC = push_constant_1_0;
     int IC = push_constant_1_1;
@@ -44,7 +46,10 @@ void main() {
     int S  = push_constant_1_7;
     int P  = push_constant_1_8;
 
-    if (ox >= OW || oy >= OH || oc >= OC) return;
+    int bidx = plane / OC;  // batch 索引
+    int oc = plane % OC;  // 输出通道索引
+
+    if (ox >= OW || oy >= OH || bidx >= N) return;
 
     float sum = b[oc];  // bias
 
@@ -54,7 +59,7 @@ void main() {
                 int in_y = oy * S + ky - P;
                 int in_x = ox * S + kx - P;
                 if (in_y >= 0 && in_y < IH && in_x >= 0 && in_x < IW) {
-                    float input_val = X[(ic * IH + in_y) * IW + in_x];
+                    float input_val = X[((bidx * IC + ic) * IH + in_y) * IW + in_x];
                     float weight_val = W[((oc * IC + ic) * K + ky) * K + kx];
                     sum += input_val * weight_val;
                 }
@@ -62,7 +67,7 @@ void main() {
         }
     }
 
-    Y[(oc * OH + oy) * OW + ox] = sum;
+    Y[((bidx * OC + oc) * OH + oy) * OW + ox] = sum;
 }
 )";
 
@@ -75,15 +80,15 @@ void main() {
 //   2. BN: y = gamma * (y - mean) / sqrt(var + eps) + beta
 //   3. Activation: output = activate(y)
 //
-// binding: [0]=weight(OC,IC,K,K), [1]=input(IC,IH,IW), [2]=bias(OC),
-//          [3]=output(OC,OH,OW), [4]=gamma(OC), [5]=beta(OC),
+// binding: [0]=weight(OC,IC,K,K), [1]=input(N,IC,IH,IW), [2]=bias(OC),
+//          [3]=output(N,OC,OH,OW), [4]=gamma(OC), [5]=beta(OC),
 //          [6]=mean(OC), [7]=var(OC)
 //          —— [6]/[7] 为归一化统计量：训练模式绑定 batch stats
 //             （BATCH_STATS_FORWARD_GL 产物，语义即 batch mean/var），
 //             推理模式绑定 running stats。
 // push_constants: [0]=OC, [1]=IC, [2]=K, [3]=OH, [4]=OW, [5]=IH, [6]=IW,
 //                 [7]=S, [8]=P, [9]=use_bn(0/1), [10]=act_type(0=ReLU,1=LeakyReLU,2=SiLU,3=Sigmoid),
-//                 [11]=epsilon(float bits as uint32)
+//                 [11]=epsilon(float bits as uint32), [12]=N(batch)
 
 inline const char* CONV2D_FORWARD_FUSED_GL = R"(
 #version 430
@@ -110,6 +115,7 @@ uniform int push_constant_1_8;   // P
 uniform int push_constant_1_9;   // use_bn (0/1)
 uniform int push_constant_1_10;  // act_type，与 CPU activate_type 枚举一致：0=ReLU,1=Sigmoid,2=Tanh,3=LeakyReLU,5=SiLU
 uniform int push_constant_1_11;  // epsilon (float 的 uint32 位表示)
+uniform int push_constant_1_12;  // N (batch size)
 
 float activate(float x, int act) {
     if (act == 0) {
@@ -136,7 +142,8 @@ float activate(float x, int act) {
 void main() {
     int ox = int(gl_GlobalInvocationID.x);
     int oy = int(gl_GlobalInvocationID.y);
-    int oc = int(gl_GlobalInvocationID.z);
+    int plane = int(gl_GlobalInvocationID.z);
+    int N = push_constant_1_12;
 
     int OC = push_constant_1_0;
     int IC = push_constant_1_1;
@@ -150,7 +157,10 @@ void main() {
     int use_bn = push_constant_1_9;
     int act    = push_constant_1_10;
 
-    if (ox >= OW || oy >= OH || oc >= OC) return;
+    int bidx = plane / OC;  // batch 索引
+    int oc = plane % OC;  // 输出通道索引
+
+    if (ox >= OW || oy >= OH || bidx >= N) return;
 
     // 1. GEMM: y = W * X + bias
     float sum = b[oc];
@@ -160,7 +170,7 @@ void main() {
                 int in_y = oy * S + ky - P;
                 int in_x = ox * S + kx - P;
                 if (in_y >= 0 && in_y < IH && in_x >= 0 && in_x < IW) {
-                    float input_val = X[(ic * IH + in_y) * IW + in_x];
+                    float input_val = X[((bidx * IC + ic) * IH + in_y) * IW + in_x];
                     float weight_val = W[((oc * IC + ic) * K + ky) * K + kx];
                     sum += input_val * weight_val;
                 }
@@ -183,7 +193,7 @@ void main() {
     // 3. Activation
     sum = activate(sum, push_constant_1_10);
 
-    Y[(oc * OH + oy) * OW + ox] = sum;
+    Y[((bidx * OC + oc) * OH + oy) * OW + ox] = sum;
 }
 )";
 
@@ -193,12 +203,12 @@ void main() {
 //
 // 与 CONV2D_FORWARD_FUSED_GL 相同，但额外输出pre-BN GEMM结果供backward使用
 //
-// binding: [0]=weight, [1]=input, [2]=bias, [3]=output(final), [4]=gemm_output(pre-BN),
+// binding: [0]=weight, [1]=input(N,IC,IH,IW), [2]=bias, [3]=output(N,OC,OH,OW), [4]=gemm_output(N,OC,OH,OW),
 //          [5]=gamma, [6]=beta, [7]=mean(OC), [8]=var(OC)
 //          —— [7]/[8] 为归一化统计量：训练模式绑定 batch stats
 //             （BATCH_STATS_FORWARD_GL 产物，语义即 batch mean/var），
 //             推理模式绑定 running stats。
-// push_constants: 同CONV2D_FORWARD_FUSED_GL
+// push_constants: 同CONV2D_FORWARD_FUSED_GL + [12]=N(batch)
 // 【约束】uniform必须命名为push_constant_1_N，全部为int类型
 
 inline const char* CONV2D_FORWARD_FUSED_DUAL_OUTPUT_GL = R"(
@@ -227,6 +237,7 @@ uniform int push_constant_1_8;   // P
 uniform int push_constant_1_9;   // use_bn (0/1)
 uniform int push_constant_1_10;  // act_type
 uniform int push_constant_1_11;  // epsilon bits
+uniform int push_constant_1_12;  // N (batch size)
 
 float activate(float x, int act) {
     if (act == 0) return clamp(x, 0.0, 6.0);           // ReLU6
@@ -240,7 +251,8 @@ float activate(float x, int act) {
 void main() {
     int ox = int(gl_GlobalInvocationID.x);
     int oy = int(gl_GlobalInvocationID.y);
-    int oc = int(gl_GlobalInvocationID.z);
+    int plane = int(gl_GlobalInvocationID.z);
+    int N = push_constant_1_12;
 
     int OC = push_constant_1_0;
     int IC = push_constant_1_1;
@@ -252,7 +264,10 @@ void main() {
     int S  = push_constant_1_7;
     int P  = push_constant_1_8;
 
-    if (ox >= OW || oy >= OH || oc >= OC) return;
+    int bidx = plane / OC;  // batch 索引
+    int oc = plane % OC;  // 输出通道索引
+
+    if (ox >= OW || oy >= OH || bidx >= N) return;
 
     int use_bn = push_constant_1_9;
 
@@ -264,7 +279,7 @@ void main() {
                 int in_y = oy * S + ky - P;
                 int in_x = ox * S + kx - P;
                 if (in_y >= 0 && in_y < IH && in_x >= 0 && in_x < IW) {
-                    float input_val = X[(ic * IH + in_y) * IW + in_x];
+                    float input_val = X[((bidx * IC + ic) * IH + in_y) * IW + in_x];
                     float weight_val = W[((oc * IC + ic) * K + ky) * K + kx];
                     sum += input_val * weight_val;
                 }
@@ -273,7 +288,7 @@ void main() {
     }
     
     // 输出pre-BN GEMM结果（供backward使用）
-    int out_idx = (oc * OH + oy) * OW + ox;
+    int out_idx = ((bidx * OC + oc) * OH + oy) * OW + ox;
     G[out_idx] = sum;
 
     // 2. Batch Normalization（如果启用）
