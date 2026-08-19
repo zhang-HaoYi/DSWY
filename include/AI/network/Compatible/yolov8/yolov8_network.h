@@ -2582,8 +2582,9 @@ yolov8_network::forward_gpu_sequential(
                             
                             int resolved0 = resolve_from_index(layer.from[0], li);
                             int resolved1 = resolve_from_index(layer.from[1], li);
-                            auto gpu0_it = (resolved0 >= 0) ? fwd_output_gpu_cache_.find(resolved0) : fwd_output_gpu_cache_.end();
-                            auto gpu1_it = (resolved1 >= 0) ? fwd_output_gpu_cache_.find(resolved1) : fwd_output_gpu_cache_.end();
+                            // resolved 是 saved_layer_outputs_ 索引，fwd_output_gpu_cache_ 以层索引为key，需 -1
+                            auto gpu0_it = (resolved0 >= 1) ? fwd_output_gpu_cache_.find(resolved0 - 1) : fwd_output_gpu_cache_.end();
+                            auto gpu1_it = (resolved1 >= 1) ? fwd_output_gpu_cache_.find(resolved1 - 1) : fwd_output_gpu_cache_.end();
                             
                             if (gpu0_it != fwd_output_gpu_cache_.end() && gpu1_it != fwd_output_gpu_cache_.end()) {
                                 // 两个输入都在GPU cache中，直接dispatch
