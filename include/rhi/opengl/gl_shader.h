@@ -151,6 +151,23 @@ namespace opengl {
             return m_uniform_locations;
         }
 
+        // 获取uniform位置（跨 dispatch 持久缓存）
+        // gl_shader 对象生命周期贯穿 dispatcher 的着色器缓存，m_uniform_locations 天然跨 dispatch 复用；
+        // 仅缓存有效位置（>=0），无效名仍每次查询驱动（避免 program ID 复用导致脏缓存）
+        GLint get_uniform_location(const std::string& name) {
+            auto it = m_uniform_locations.find(name);
+            if (it != m_uniform_locations.end()) {
+                return it->second;
+            }
+
+            // 如果缓存中没有，尝试获取
+            GLint location = glGetUniformLocation(m_program_id, name.c_str());
+            if (location >= 0) {
+                m_uniform_locations[name] = location;
+            }
+            return location;
+        }
+
         // 检查是否链接成功
         bool is_linked() const {
             return m_is_linked;
@@ -376,21 +393,6 @@ namespace opengl {
                     m_uniform_locations[name] = location;
                 }
             }
-        }
-
-        // 获取uniform位置
-        GLint get_uniform_location(const std::string& name) {
-            auto it = m_uniform_locations.find(name);
-            if (it != m_uniform_locations.end()) {
-                return it->second;
-            }
-
-            // 如果缓存中没有，尝试获取
-            GLint location = glGetUniformLocation(m_program_id, name.c_str());
-            if (location >= 0) {
-                m_uniform_locations[name] = location;
-            }
-            return location;
         }
 
         GLuint m_program_id;
