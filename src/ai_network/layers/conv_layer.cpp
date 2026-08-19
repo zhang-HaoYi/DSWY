@@ -1260,8 +1260,8 @@ mylib::result<gpu::gpu_tensor, network_error> conv2d_layer::forward_gpu_resident
     bool use_bn,
     const gpu::gpu_tensor& gamma_gpu,
     const gpu::gpu_tensor& beta_gpu,
-    const gpu::gpu_tensor& mean_gpu,
-    const gpu::gpu_tensor& var_gpu,
+    gpu::gpu_tensor& mean_gpu,
+    gpu::gpu_tensor& var_gpu,
     float bn_epsilon
 ) {
     if (!dispatcher.is_ready()) {
@@ -1320,6 +1320,28 @@ mylib::result<gpu::gpu_tensor, network_error> conv2d_layer::forward_gpu_resident
 
     // 保存 pre-BN GEMM 输出（BN 输入）供 backward 使用
     gemm_pre_bn_gpu = gemm_pre_bn;
+
+    // 训练语义：running stats CPU 侧指数滑动更新（momentum 取自该层 BN，
+    // 与 norm_layer.cpp:74-77 完全同时序；与顶层 CONV 分支 yolov8_network.h:2321-2339 一致）
+    // 每通道 2 float：从 GPU 下载 batch mean/var → CPU 滑动更新 → 原地回传 GPU 缓存
+    if (use_bn && bn) {
+        std::vector<float> mean_cpu, var_cpu;
+        if (dispatcher.download_tensor(bn->mean_gpu, mean_cpu).ok()
+            && dispatcher.download_tensor(bn->var_gpu, var_cpu).ok()
+            && mean_cpu.size() >= static_cast<size_t>(out_channels)) {
+            float mnt = bn->momentum;
+            for (int f = 0; f < out_channels; ++f) {
+                bn->running_mean[f] = (1.0f - mnt) * bn->running_mean[f] + mnt * mean_cpu[f];
+                bn->running_var[f]  = (1.0f - mnt) * bn->running_var[f]  + mnt * var_cpu[f];
+            }
+            // 回传/刷新该层 GPU 缓存的 running mean/var（原地更新共享 buffer，
+            // 调用方持有的缓存 tensor 同步可见，供推理/验证及后续轮次使用）
+            dispatcher.update_tensor(mean_gpu,
+                std::vector<float>(bn->running_mean.begin(), bn->running_mean.end()));
+            dispatcher.update_tensor(var_gpu,
+                std::vector<float>(bn->running_var.begin(), bn->running_var.end()));
+        }
+    }
 
     return mylib::result<gpu::gpu_tensor, network_error>::success(std::move(final_result));
 }

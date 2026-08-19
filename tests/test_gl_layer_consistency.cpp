@@ -5,6 +5,7 @@
 //
 // 当前用例：
 //   - batchnorm_forward_batch_stats（Task 2）：GL batch stats + normalized + running 更新 vs CPU
+//   - conv_gpu_resident_running_stats（Task 2 in-scope 修复）：C2F 常驻路径 conv 级 running stats 更新 + GPU 缓存回传
 //   - activation_backward_relu6（Task 1 占位）：故意失败，驱动 Task 3 修复
 //
 // 后续任务（P3-P7）将在此文件中逐个添加各算子的 GL vs CPU 对拍用例。
@@ -12,6 +13,7 @@
 #include <debug/test.hpp>
 #include "rhi/force_register_all.h"
 #include "AI/network/Compatible/compatible_gpu_backend.h"
+#include "AI/network/layers/conv_layer.h"
 #include "AI/network/layers/norm_layer.h"
 #include "message/print.hpp"
 #include <vector>
@@ -177,6 +179,102 @@ DEBUG_TEST_F(consistency_fixture, batchnorm_forward_batch_stats) {
     }
     DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_running_mean, cpu_running_mean, 1e-4f, "BN running_mean 更新"));
     DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_running_var, cpu_running_var, 1e-4f, "BN running_var 更新"));
+}
+
+// ── conv 级 GPU 常驻 forward：running stats 更新 + GPU 缓存回传（Spec S3.1 修复） ──
+// 覆盖 C2F GPU 常驻路径（conv2d_layer::forward_gpu_resident，c2f_layer.h 调用）：
+// 训练语义下 forward 后必须与 CPU 同时序更新 bn->running_mean/var（momentum 取自该层 BN），
+// 并原地回传该层 GPU 缓存的 running mean/var（yolov8_network.h:2321-2339 同机制）
+// 注：batch=1（与 test_yolov8 验收配置一致）；batch>1 时 conv fused shader 缺少 batch 维度
+//     属既有缺陷（仅计算 batch 0），不在本次 running stats 修复范围内
+DEBUG_TEST_F(consistency_fixture, conv_gpu_resident_running_stats) {
+    if (!gpu_ready_) return;  // 无 GPU 时 SKIP
+
+    constexpr int B = 1, IC = 2, OC = 3, H = 4, W = 4;
+    const float eps = 1e-5f;
+    const float momentum = 0.1f;
+
+    // 确定性权重/gamma/beta（避免 init_weights 的随机设备影响可复现性）
+    auto weight_data = make_random(static_cast<size_t>(OC) * IC, 0.3f, 123);
+    auto gamma_data = make_random(OC, 0.5f, 456);
+    auto beta_data = make_random(OC, 0.5f, 789);
+
+    // GPU 目标 conv（1x1 conv + BN，训练语义）
+    layers::conv2d_layer conv(IC, OC, 1, 1, 0, core::_RELU);
+    conv.set_input_shape(H, W);
+    conv.enable_bn(momentum, eps);
+    conv.bn->set_training(true);
+    std::copy(weight_data.begin(), weight_data.end(), conv.weights.begin());
+    std::copy(gamma_data.begin(), gamma_data.end(), conv.bn->gamma.begin());
+    std::copy(beta_data.begin(), beta_data.end(), conv.bn->beta.begin());
+    // running 初始值（构造函数默认 mean=0/var=1），记录供 CPU 参考层复用
+    std::vector<float> init_running_mean(conv.bn->running_mean.begin(), conv.bn->running_mean.end());
+    std::vector<float> init_running_var(conv.bn->running_var.begin(), conv.bn->running_var.end());
+
+    // CPU 参考 conv（同权重/同 gamma/beta/同初始 running）
+    layers::conv2d_layer ref(IC, OC, 1, 1, 0, core::_RELU);
+    ref.set_input_shape(H, W);
+    ref.enable_bn(momentum, eps);
+    ref.bn->set_training(true);
+    std::copy(weight_data.begin(), weight_data.end(), ref.weights.begin());
+    std::copy(gamma_data.begin(), gamma_data.end(), ref.bn->gamma.begin());
+    std::copy(beta_data.begin(), beta_data.end(), ref.bn->beta.begin());
+    std::copy(init_running_mean.begin(), init_running_mean.end(), ref.bn->running_mean.begin());
+    std::copy(init_running_var.begin(), init_running_var.end(), ref.bn->running_var.begin());
+
+    auto& gpu_mgr = compatible::compatible_gpu_manager::instance();
+    auto& fwd = gpu_mgr.get_forward_dispatcher();
+
+    auto input = make_random(B * IC * H * W, 1.0f, 321);
+    auto input_gpu = fwd.upload_tensor(input);
+    auto w_gpu = fwd.upload_tensor(std::vector<float>(conv.weights.begin(), conv.weights.end()));
+    auto b_gpu = fwd.upload_tensor(std::vector<float>(conv.bias.begin(), conv.bias.end()));  // BN 幽灵参数全 0
+    auto g_gpu = fwd.upload_tensor(std::vector<float>(conv.bn->gamma.begin(), conv.bn->gamma.end()));
+    auto bt_gpu = fwd.upload_tensor(std::vector<float>(conv.bn->beta.begin(), conv.bn->beta.end()));
+    auto mean_gpu = fwd.upload_tensor(init_running_mean);  // 该层 running mean 的 GPU 缓存
+    auto var_gpu = fwd.upload_tensor(init_running_var);    // 该层 running var 的 GPU 缓存
+    DEBUG_EXPECT_TRUE(input_gpu.ok() && w_gpu.ok() && b_gpu.ok() && g_gpu.ok()
+                      && bt_gpu.ok() && mean_gpu.ok() && var_gpu.ok());
+    if (!mean_gpu.ok()) return;
+
+    auto out_gpu = conv.forward_gpu_resident(
+        input_gpu.value(), B, fwd, w_gpu.value(), b_gpu.value(),
+        true, g_gpu.value(), bt_gpu.value(), mean_gpu.value(), var_gpu.value(), eps);
+    DEBUG_EXPECT_TRUE(out_gpu.ok());
+    if (!out_gpu.ok()) return;
+
+    // CPU 参考 forward（训练语义：内部更新 running stats）
+    core::aligned_vector<float> input_aligned(input.begin(), input.end());
+    ref.forward_cpu(input_aligned, B, 1);
+
+    // 断言 1：GPU pre-BN GEMM 输出与 CPU GEMM 一致（1x1 conv，无 bias）
+    std::vector<float> gpu_gemm;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(conv.gemm_pre_bn_gpu, gpu_gemm).ok());
+    std::vector<float> cpu_gemm(B * OC * H * W, 0.0f);
+    for (int b = 0; b < B; ++b)
+        for (int oc = 0; oc < OC; ++oc)
+            for (int s = 0; s < H * W; ++s) {
+                float sum = 0.0f;
+                for (int ic = 0; ic < IC; ++ic)
+                    sum += conv.weights[oc * IC + ic] * input[b * IC * H * W + ic * H * W + s];
+                cpu_gemm[b * OC * H * W + oc * H * W + s] = sum;
+            }
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_gemm, cpu_gemm, 1e-4f, "conv_gpu pre-BN GEMM"));
+
+    // 断言 2：GPU 路径更新后的 running_mean/var 与 CPU 同时序 <1e-4
+    std::vector<float> gpu_running_mean(conv.bn->running_mean.begin(), conv.bn->running_mean.end());
+    std::vector<float> gpu_running_var(conv.bn->running_var.begin(), conv.bn->running_var.end());
+    std::vector<float> cpu_running_mean(ref.bn->running_mean.begin(), ref.bn->running_mean.end());
+    std::vector<float> cpu_running_var(ref.bn->running_var.begin(), ref.bn->running_var.end());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_running_mean, cpu_running_mean, 1e-4f, "conv_gpu running_mean 更新"));
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_running_var, cpu_running_var, 1e-4f, "conv_gpu running_var 更新"));
+
+    // 断言 3：GPU 缓存 running mean/var 已原地回传（与层内 running 完全一致）
+    std::vector<float> cache_mean, cache_var;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(mean_gpu.value(), cache_mean).ok());
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(var_gpu.value(), cache_var).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(cache_mean, gpu_running_mean, 1e-5f, "conv_gpu running_mean GPU缓存回传"));
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(cache_var, gpu_running_var, 1e-5f, "conv_gpu running_var GPU缓存回传"));
 }
 
 // ── 占位用例：activation backward（当前预期失败 → 后续任务接入 GPU 实现后修复） ──

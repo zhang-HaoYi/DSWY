@@ -2488,7 +2488,7 @@ yolov8_network::forward_gpu_sequential(
                                 gpu_data.value(), batch_size, fwd_disp,
                                 ws_set.weights, ws_set.biases,
                                 ws_set.gammas, ws_set.betas,
-                                ws_set.means, ws_set.vars);
+                                ws_set.means, ws_set.vars, 1e-5f);
                             if (result.ok()) {
                                 // 【全GPU链条】直接保存GPU buffer，不download到CPU
                                 fwd_input_gpu_cache_[li] = gpu_data.value();  // forward输入

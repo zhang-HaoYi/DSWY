@@ -183,16 +183,16 @@ public:
         const AI::network::gpu::gpu_tensor& cv1_bias,
         const AI::network::gpu::gpu_tensor& cv1_gamma,
         const AI::network::gpu::gpu_tensor& cv1_beta,
-        const AI::network::gpu::gpu_tensor& cv1_mean,
-        const AI::network::gpu::gpu_tensor& cv1_var,
+        AI::network::gpu::gpu_tensor& cv1_mean,
+        AI::network::gpu::gpu_tensor& cv1_var,
         // CV2 权重
         const AI::network::gpu::gpu_tensor& cv2_weight,
         const AI::network::gpu::gpu_tensor& cv2_bias,
         const AI::network::gpu::gpu_tensor& cv2_gamma,
         const AI::network::gpu::gpu_tensor& cv2_beta,
-        const AI::network::gpu::gpu_tensor& cv2_mean,
-        const AI::network::gpu::gpu_tensor& cv2_var,
-        float bn_epsilon = 1e-5f
+        AI::network::gpu::gpu_tensor& cv2_mean,
+        AI::network::gpu::gpu_tensor& cv2_var,
+        float bn_epsilon
     ) {
         using namespace AI::network;
         
@@ -734,9 +734,9 @@ public:
         const std::vector<AI::network::gpu::gpu_tensor>& all_biases,
         const std::vector<AI::network::gpu::gpu_tensor>& all_gammas,
         const std::vector<AI::network::gpu::gpu_tensor>& all_betas,
-        const std::vector<AI::network::gpu::gpu_tensor>& all_means,
-        const std::vector<AI::network::gpu::gpu_tensor>& all_vars,
-        float bn_epsilon = 1e-5f
+        std::vector<AI::network::gpu::gpu_tensor>& all_means,
+        std::vector<AI::network::gpu::gpu_tensor>& all_vars,
+        float bn_epsilon
     ) {
         using namespace AI::network;
         

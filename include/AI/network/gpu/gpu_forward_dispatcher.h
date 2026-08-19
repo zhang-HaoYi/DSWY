@@ -57,6 +57,11 @@ public:
     
     // 下载 GPU 数据到 CPU（出口点）
     result<void> download_tensor(const gpu_tensor& gpu_data, std::vector<float>& cpu_data);
+
+    // 原地刷新已有 GPU buffer 内容（不重新分配，写入同一 buffer）
+    // 与 download_tensor 对称：更新 host_data 后上传到同一 GPU buffer，
+    // 持有共享 buffer 的 gpu_tensor 副本（如 C2F 权重缓存）同步可见新值
+    result<void> update_tensor(gpu_tensor& tensor, const std::vector<float>& data);
     
     // Conv2d forward GPU 常驻版：input/output 都是 gpu_tensor
     result<gpu_tensor> dispatch_conv2d_forward_gpu(
@@ -384,6 +389,17 @@ inline result<void> gpu_forward_dispatcher::download_tensor(
     gpu_tensor& mutable_buf = const_cast<gpu_tensor&>(gpu_data);
     if (auto r = device_mgr_->download_from_gpu(mutable_buf); !r.ok()) return r;
     cpu_data = mutable_buf.host_data;
+    return result<void>::success();
+}
+
+inline result<void> gpu_forward_dispatcher::update_tensor(
+    gpu_tensor& tensor, const std::vector<float>& data) {
+    if (data.size() != tensor.element_count) {
+        return result<void>::failure(
+            network_error::invalid_argument, "update_tensor 数据尺寸与 buffer 不匹配");
+    }
+    tensor.host_data = data;
+    if (auto r = device_mgr_->upload_to_gpu(tensor); !r.ok()) return r;
     return result<void>::success();
 }
 
