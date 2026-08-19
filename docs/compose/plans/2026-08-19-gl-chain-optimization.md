@@ -407,6 +407,22 @@ git commit -m "perf: GL链开销清扫 — push constants uniform location缓存
 
 **Covers:** [S4.2]
 
+**⚠️ 硬约束（用户 2026-08-19 明确要求，全局适用）——核心原则：设备一致性 + 最少传输**
+
+每层算子假设后层与自身设备一致：
+- CPU 层 → 不上传，传 CPU 数据；GPU 层 → 不下载，传 GPU 数据
+- 前层设备不同？由后层自行管理：GPU 层发现前层无 GPU 数据 → 自行上传；CPU 层发现前层无 CPU 数据 → 自行下载
+
+完整链路（Layer li，GPU 层 forward）：
+1. 读 `fwd_output_gpu_cache_[li-1]`：有值 → 直接用；无值（前层 CPU）→ 下载 `saved_layer_outputs_[li]` + upload 到 GPU
+2. dispatch shader
+3. 成功 → `fwd_output_gpu_cache_[li] = result`；`saved_layer_outputs_.push_back(空)`（保持索引，不下载）
+4. 失败 → CPU fallback：`saved_layer_outputs_[li]` 有数据直接用；空则下载前层 GPU 输出 → forward → push_back(实际数据)；⚠️ 不上传！后层自己决定
+
+（CPU 层 forward：读 `saved_layer_outputs_[li]` 有→直接用；空→下载 `fwd_output_gpu_cache_[li-1]`；push_back(output)；⚠️ 不上传）
+
+最少上传次数保证：CPU→CPU→CPU 0 次；CPU→CPU→GPU 1 次（GPU 层自己做）；CPU→GPU→GPU 1 次；GPU→GPU→GPU 0 次；GPU→CPU→CPU 0 次（CPU 层自己下载）；GPU→CPU→GPU 1 次（第二个 GPU 层自己做）
+
 **Files:**
 - Modify: `include/AI/network/Compatible/yolov8/layers/c2f_layer.h:751-857`（forward_gpu_resident 消除 download/upload 中转）、`:1273`（backward 从 GPU buffer 读）
 - Modify: `include/AI/network/Compatible/yolov8/yolov8_network.h:3214-3224`（C2F 整体 upload/download 边界）
