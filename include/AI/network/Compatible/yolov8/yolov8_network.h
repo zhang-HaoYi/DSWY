@@ -26,7 +26,7 @@
 #include "mylib/result.hpp"
 #include "message/print.hpp"
 #include "thread/pool.hpp"
-#include "../core/aligned_allocator.h"
+#include "../../core/aligned_allocator.h"
 #include "../../gpu/bn_running_stats.h"
 
 #include <vector>
@@ -2856,18 +2856,12 @@ yolov8_network::forward_gpu_sequential(
     }
     
     // ========== Task 10 批尾统一同步 ==========
-    // 提交本批全部 forward dispatch 并等待（一次 glFinish），随后执行批尾读回：
-    // running stats 延迟更新（下载 batch stats → CPU 指数滑动 → 原地回传 GPU 缓存）。
-    // SPPF 状态保存 / DETECT 输出等批内读回已在各自位置临时同步（拆批），
-    // 此处批尾完成后数据全部就绪，可直接下载。
+    // 提交本批全部 forward dispatch 并等待（一次 glFinish），随后统一执行批内
+    // 延迟读回任务（running stats 更新已由 CONV 分支 update_running_stats_batched
+    // 注册进 dispatcher 延迟队列，end_batch_submit 内部依次执行下载 batch stats →
+    // CPU 指数滑动 → 原地回传 GPU 缓存，与逐 CONV 即时更新完全同时序，仅延迟执行）。
+    // SPPF 状态保存 / DETECT 输出等批内读回已在各自位置临时同步（拆批）。
     fwd_disp.end_batch_submit();
-
-    // 批尾读回：running stats 延迟更新（与逐 CONV 即时更新完全同时序，仅延迟执行）
-    for (auto& item : deferred_running_stats) {
-        if (!item.bn) continue;
-        AI::network::bn::update_running_stats_cpu(
-            *item.bn, item.running_mean_gpu, item.running_var_gpu, fwd_disp);
-    }
 
     // 拆分 batch 输出为逐样本
     std::vector<std::vector<float>> results;

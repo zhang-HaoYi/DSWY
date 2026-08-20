@@ -7,6 +7,31 @@
 
 ---
 
+## [2026-08-20] (4) - **GL加速链优化收官（T13-T16）：真GEMM + Buffer/Descriptor池 + 命令批处理 + 最终回归验证**
+
+### 🚀 新功能
+- **T13 真 GEMM 化**（6c2a79d）：im2col + tile GEMM shader 替换直卷回退，小特征图（≤64²）与 1x1 特判直卷路径，统一 16M 元素分块调度器（大图保护全覆盖 forward/backward）
+- **T14 RHI Buffer 池**（02ce2eb）：2 幂分桶复用 + 提交序号退役队列 + 延迟释放，gpu_tensor 分配走池（GL 落地，DX12 接口对齐延后）
+- **T15 Descriptor 池 + 绑定缓存**（c678612）：GL 绑定状态镜像缓存（跨 dispatch 跳过重复 bind）、descriptor_set 按指纹复用、DX12 视图脏检查（接口双后端，落地先 GL）
+- **T16 命令批处理**（22888d1）：compute 路径接入 command_queue，训练链 forward/backward/参数更新三分批，批尾统一同步（glFinish 每算子→每批）；BN running stats 更新注册 dispatcher 延迟队列批尾统一执行（update_running_stats_batched）
+
+### 🐛 Bug修复
+- **T16 遗留死代码**：`yolov8_network.h` 批尾 running stats 手动循环引用未定义变量 `deferred_running_stats`（编译 C2143/C2660），删除，改由 `end_batch_submit` 内部延迟任务队列统一执行（gpu_forward_dispatcher.h:235-256）
+- **f7b92e7 遗留错误相对路径**：`yolov8_network.h:29` `../core/aligned_allocator.h` → `../../core/aligned_allocator.h`（全库 15 处引用中唯一错误路径，直接 include 该头的目标 C1083 编译失败）
+
+### 📊 验收（Task 11 最终回归矩阵）
+- **逐层一致性 `test_gl_layer_consistency`：12/12 全绿**（含 conv/bottleneck/C2F GPU 常驻、batch2、大图、1x1 特判用例）
+- **`test_all_gpu`：OpenGL 16/16、DX12 16/16 全绿**（DX12 MatMul 256² 2.29ms < GL 3.49ms）
+- **`test_rhi_buffer_pool`：3/3**（T14 新增）、**`test_gpu_forward`：6/6**（T13 产物）、**`test_gpu_backward_tiling`：5/5**（T13 产物）
+- **test_yolov8 三后端冒烟（10 轮 batch=1, warmup=0, cosine=true）**：CPU loss 6.541196 / 83.68s（8.4s/轮）；rhi-gl loss 22.30393 / 144.23s（14.4s/轮，较 T16 记录的 32.6s/轮 -56%）；5/5 测试通过
+- **全量构建**：6 个矩阵验收目标强制重建全部通过；暴露 15 个存量测试编译失败（aligned_vector API 迁移遗留，长期被增量构建掩盖，非本计划回归，建议专项清理）
+
+### ⚠️ 遗留
+- **P0：GL 训练 loss 恒定（10 轮逐字节 22.303930，权重未更新）**——T13-T16 优化后首次出现，历史（T6 后）GL loss 5.80 收敛正常；逐层 backward 数学测试全绿但整网络训练梯度链失效，需专项排查（候选：DETECT backward feature maps 重建、GPU 梯度链断裂、权重上传路径）
+- SPPF 最少传输 / BN γ/β 梯度 / test_yolov8 退出 teardown（0xC0000409）均为既有遗留；CPU loss 波动为 RNG 未播种方差（conv_layer.cpp:1008），播种为可选后续修复
+
+---
+
 ## [2026-08-19] (3) - **GL链 Task6 显存驻留 + col2im 数学修正 + 层间裁剪对齐：GL loss 5.80 vs CPU 5.88（差距 1.4%）**
 
 ### 🚀 新功能
