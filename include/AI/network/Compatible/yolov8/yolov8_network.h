@@ -2196,6 +2196,16 @@ yolov8_network::forward_gpu_sequential(
         return forward_batch(inputs, batch_size, 1);
     }
     
+    // ========== Task 10 命令批处理 ==========
+    // 全部层 dispatch 录制成一批，批尾统一同步（glFinish 从每算子降到每批）。
+    // 批内算子间依赖由 uav_barrier 解决；批内 CPU 读回点通过两条路径保证正确：
+    //   - running stats：update_running_stats_batched 注册延迟任务，批尾统一处理
+    //     （下载 batch stats → CPU 指数滑动 → 原地回传 GPU 缓存）
+    //   - SPPF 状态保存 / DETECT 输出组装：download_tensor 内部检测批次模式 →
+    //     先提交执行已录制命令（临时同步）再读回，随后继续录制（batch 被自然拆分为
+    //     可执行片段，正确性优先）
+    fwd_disp.begin_batch();
+    
     saved_layer_outputs_.clear();
     saved_layer_outputs_.push_back(batch_input);
     
@@ -2321,11 +2331,11 @@ yolov8_network::forward_gpu_sequential(
                             // 保存 pre-BN GEMM 输出（BN 输入）供 backward 使用
                             conv->gemm_pre_bn_gpu = gemm_pre_bn;
 
-                            // running stats CPU 侧指数滑动更新 + update_tensor 原地回传 GPU 缓存
-                            // （共享助手，与 conv 级 forward_gpu_resident 同机制，
-                            //  时序与 CPU 每 batch forward 后更新一致 norm_layer.cpp:74-77，
+                            // running stats 批尾统一更新（Task 10：读回点移到批尾，
+                            // 批次录制期间注册延迟任务，end_batch_submit 后统一执行；
+                            // 时序与 CPU 每 batch forward 后更新一致 norm_layer.cpp:74-77，
                             //  回传失败会打印告警而非静默丢弃）
-                            AI::network::bn::update_running_stats_cpu(
+                            AI::network::bn::update_running_stats_batched(
                                 *conv->bn, rm_it->second, rv_it->second, fwd_disp);
                         }
                     } else {
@@ -2845,6 +2855,20 @@ yolov8_network::forward_gpu_sequential(
         }
     }
     
+    // ========== Task 10 批尾统一同步 ==========
+    // 提交本批全部 forward dispatch 并等待（一次 glFinish），随后执行批尾读回：
+    // running stats 延迟更新（下载 batch stats → CPU 指数滑动 → 原地回传 GPU 缓存）。
+    // SPPF 状态保存 / DETECT 输出等批内读回已在各自位置临时同步（拆批），
+    // 此处批尾完成后数据全部就绪，可直接下载。
+    fwd_disp.end_batch_submit();
+
+    // 批尾读回：running stats 延迟更新（与逐 CONV 即时更新完全同时序，仅延迟执行）
+    for (auto& item : deferred_running_stats) {
+        if (!item.bn) continue;
+        AI::network::bn::update_running_stats_cpu(
+            *item.bn, item.running_mean_gpu, item.running_var_gpu, fwd_disp);
+    }
+
     // 拆分 batch 输出为逐样本
     std::vector<std::vector<float>> results;
     if (!saved_layer_outputs_.empty()) {
@@ -2871,6 +2895,14 @@ inline void yolov8_network::backward_sequential(
 
     print(MES::_log, "[backward_seq] 进入序列化backward, layers_.size()={}", layers_.size());
     if (layers_.empty()) return;
+
+    // ========== Task 10 命令批处理 ==========
+    // 反向传播独立一批：全部 backward 算子录制成批，批尾统一同步（一次 glFinish）。
+    // 批内函数自带的 CPU 读回（dispatch_conv2d_backward_gpu 下载结果、dispatch_clip_gpu
+    // 回读 max_abs、download_tensor 等）会在读回前自动临时同步（flush_batch），
+    // 保证读回数据正确（正确性优先：宁可拆批也不读过期值）
+    auto& bwd_disp_batch = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+    bwd_disp_batch.begin_batch();
 
     // 转换为 aligned_vector 以匹配层接口
     const aligned_vector<float> aligned_grad(current_grad.begin(), current_grad.end());
@@ -3456,6 +3488,10 @@ conv_cpu_fallback:
             }
         }
     }
+
+    // ========== Task 10 批尾统一同步 ==========
+    // 提交本批全部 backward 算子并等待（一次 glFinish），批内读回已在各自位置临时同步
+    AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher().end_batch_submit();
 
     // 5.5 清理残留的 GPU 梯度链（最后一个 CONV 的 grad_input 未被消费）
     if (has_pending_gpu_grad) {
@@ -4202,8 +4238,17 @@ inline train_result yolov8_network::train(
 
         // ========== 阶段4：权重更新（使用 momentum + weight_decay）==========
         // 调用 weight_update_dag：SGD + momentum + weight_decay
+        // Task 10：权重更新独立第三批（上传/下载统一批尾同步）。
+        // 当前 weight_update_dag 为 CPU 侧参数更新（GPU 权重缓存随 backward 末尾清理、
+        // 下次 forward 懒重建），本批实际无 dispatch 时 end_batch_submit 走空批次
+        // 快速路径（零开销），作为训练链三批边界中的第三批结构占位
         set_current_epoch(epoch);
-        weight_update_dag(learning_rate);
+        {
+            auto& wu_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+            wu_disp.begin_batch();
+            weight_update_dag(learning_rate);
+            wu_disp.end_batch_submit();
+        }
 
         total_loss += epoch_loss;
 
@@ -4476,7 +4521,13 @@ inline train_result yolov8_network::train(
                     }
                 }
             }
-            weight_update_dag(learning_rate);
+            // Task 10：权重更新独立第三批（上传/下载统一批尾同步；无 dispatch 时空批次零开销）
+            {
+                auto& wu_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+                wu_disp.begin_batch();
+                weight_update_dag(learning_rate);
+                wu_disp.end_batch_submit();
+            }
             {
                 for (auto& lyr : layers_) {
                     if (lyr.type == layer_type::CONV) {

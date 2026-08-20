@@ -295,6 +295,18 @@ namespace rhi {
             : max_pending_batches_(max_pending) {}
 
         /**
+         * @brief 注册"批次已提交"回调（Task 10 与 buffer_pool 退役联动）
+         *
+         * 每成功提交一个批次调用一次，由 compute 批处理路径注册为
+         * 显存缓冲池的 advance_submit_seq()（每批提交推进提交序号）。
+         * 用 std::function 解耦，避免 command_queue 头文件依赖 AI 模块。
+         */
+        void set_batch_submit_callback(std::function<void()> cb) {
+            std::lock_guard lock(mutex_);
+            batch_submit_cb_ = std::move(cb);
+        }
+
+        /**
          * @brief 提交命令批次（线程安全）
          * @param batch 命令批次
          * @return true  提交成功
@@ -302,6 +314,7 @@ namespace rhi {
          *
          * 将批次放入优先级队列并通知等待的消费者线程。
          * 若队列已达最大容量，丢弃批次并记录警告。
+         * 提交成功后触发 batch_submit_cb_（推进缓冲池提交序号）。
          */
         bool submit(command_batch batch) {
             std::lock_guard lock(mutex_);
@@ -317,6 +330,9 @@ namespace rhi {
 
             total_submitted_++;
             cv_.notify_one();
+
+            // 批处理联动：每批提交推进显存缓冲池提交序号（无回调时不动作）
+            if (batch_submit_cb_) batch_submit_cb_();
 
             return true;
         }
@@ -452,6 +468,7 @@ namespace rhi {
         std::atomic<uint64_t> total_submitted_{0};           ///< 累计提交数
         std::atomic<uint64_t> total_executed_{0};            ///< 累计执行数
         uint64_t next_batch_id_ = 1;                         ///< 下一个批次 ID
+        std::function<void()> batch_submit_cb_;              ///< 批次提交回调（Task 10 缓冲池联动）
     };
 
     /**

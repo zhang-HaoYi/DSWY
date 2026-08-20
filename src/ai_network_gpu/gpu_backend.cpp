@@ -64,6 +64,15 @@ result<void> gpu_backend::initialize(gpu_backend_type preferred) {
     // 创建 RHI 显存缓冲池：GL 后端已实现，其余后端暂无实现时保持 nullptr 回退直接创建
     if (m_backend_type == gpu_backend_type::opengl) {
         m_buffer_pool = std::make_shared<rhi::opengl::gl_buffer_pool>();
+        // Task 10：本路径（deprecated gpu_backend，非批处理）走单算子同步模型——
+        // 每次 submit_and_wait 后推进提交序号并全量退役，保持池复用（与 T14 行为一致）
+        m_dispatcher->set_pool_linkage(
+            [pool = m_buffer_pool]() { pool->advance_submit_seq(); },
+            [pool = m_buffer_pool]() { pool->retire_until(pool->current_submit_seq()); },
+            [pool = m_buffer_pool]() {
+                uint64_t seq = pool->current_submit_seq();
+                if (seq > 0) pool->retire_until(seq - 1);
+            });
     }
 
     m_initialized = true;
@@ -105,9 +114,15 @@ gpu_buffer gpu_backend::create_buffer(size_t element_count) {
 
     // 优先走 RHI 缓冲池：复用池化显存，避免每次 dispatch 新建/释放
     if (m_buffer_pool) {
-        // 当前为同步提交模型（submit_and_wait），所有 dispatch 均已完成，
-        // 可安全退役全部 pending 缓冲，最大化复用
-        m_buffer_pool->retire_until(m_buffer_pool->current_submit_seq());
+        // Task 10 批处理安全规则：批次录制期间，本批释放的缓冲（release_seq=当前提交
+        // 序号）仍被「已录制未执行」的算子引用，不可退役复用（否则上传覆盖会破坏
+        // 已录制算子的输入数据）。仅可退役更早批次确认完成的缓冲（序号-1 及以前）；
+        // 批次录制外（seq=0）不做任何退役，批内复用彻底禁止。跨批次复用由批尾
+        // retire_batch（end_batch_submit 内 retire_until(seq-1)）统一放行。
+        uint64_t seq = m_buffer_pool->current_submit_seq();
+        if (seq > 0) {
+            m_buffer_pool->retire_until(seq - 1);
+        }
         return m_buffer_pool->acquire(buf.size_bytes());
     }
 

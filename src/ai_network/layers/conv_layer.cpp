@@ -1310,8 +1310,9 @@ mylib::result<gpu::gpu_tensor, network_error> conv2d_layer::forward_gpu_resident
     // 训练语义：running stats CPU 侧指数滑动更新（momentum 取自该层 BN，
     // 与 norm_layer.cpp:74-77 完全同时序；与顶层 CONV 分支共享 bn::update_running_stats_cpu）
     // 每通道 2 float：从 GPU 下载 batch mean/var → CPU 滑动更新 → update_tensor 原地回传 GPU 缓存
+    // Task 10 批处理：批次录制期间注册延迟任务，批尾统一执行（避免逐 conv 拆批同步）
     if (use_bn && bn) {
-        AI::network::bn::update_running_stats_cpu(*bn, mean_gpu, var_gpu, dispatcher);
+        AI::network::bn::update_running_stats_batched(*bn, mean_gpu, var_gpu, dispatcher);
     }
 
     return mylib::result<gpu::gpu_tensor, network_error>::success(std::move(final_result));

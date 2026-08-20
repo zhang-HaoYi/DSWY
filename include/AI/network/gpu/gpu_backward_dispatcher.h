@@ -16,6 +16,7 @@
 #include "shaders/shader_registry.h"  // 着色器注册表
 #include "../core/error.h"  // network_error
 #include "../../../rhi/compute_shader.h"
+#include "../../../rhi/buffer_pool.h"
 #include "../../../rhi/device.h"
 #include "../../../message/print.hpp"
 #include <memory>
@@ -249,6 +250,25 @@ public:
     };
     const stats& get_stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
+
+    // ===== Task 10 命令批处理 =====
+    // backward 独立一批：全部算子录制成批，批尾一次同步。
+    // 批内函数自带的 CPU 读回（dispatch_conv2d_backward_gpu 下载结果、
+    // dispatch_clip_gpu 回读 max_abs 等）会在读回前自动临时同步（flush_batch），
+    // 保证读回数据正确（正确性优先：宁可拆批也不在批内读到过期值）。
+
+    // 开始批次录制（backward 链入口）
+    void begin_batch() { if (dispatcher_) dispatcher_->begin_batch(); }
+    // 结束批次：提交 + 批尾统一同步 + 缓冲池退役
+    rhi::compute_result end_batch_submit() {
+        return dispatcher_ ? dispatcher_->end_batch_submit() : rhi::compute_result{};
+    }
+    // 批内临时同步：提交并执行已录制命令后继续录制（读回点自动调用）
+    void flush_batch_if_active() {
+        if (dispatcher_) dispatcher_->flush_batch_if_active();
+    }
+    // 是否处于批次录制模式
+    bool is_batching() const { return dispatcher_ && dispatcher_->is_batching(); }
     
 private:
     bool ready_ = false;
@@ -290,7 +310,19 @@ inline bool gpu_backward_dispatcher::initialize(gpu_device_manager& device_mgr) 
         dispatcher_.reset();
         return false;
     }
-    
+
+    // Task 10：与显存缓冲池退役联动（与 forward dispatcher 共享同一缓冲池，
+    // 提交序号全局单调推进；批内缓冲由批尾 retire_batch 确认后放行复用）
+    if (auto pool = device_mgr.get_buffer_pool()) {
+        dispatcher_->set_pool_linkage(
+            [pool]() { pool->advance_submit_seq(); },
+            [pool]() { pool->retire_until(pool->current_submit_seq()); },
+            [pool]() {
+                uint64_t seq = pool->current_submit_seq();
+                if (seq > 0) pool->retire_until(seq - 1);
+            });
+    }
+
     ready_ = true;
     print(MES::_inf, "<GPU_Backward_Dispatcher> 初始化成功, backend={}", static_cast<int>(backend_type_));
     return true;
@@ -1184,6 +1216,8 @@ inline result<void> gpu_backward_dispatcher::dispatch_clip_gpu(
     }
 
     // 回读 partial（小标量回读：workgroup 数个 float）
+    // Task 10 批处理：回读是控制依赖（scale 依赖 max_abs），须先在批次边界同步
+    flush_batch_if_active();
     if (auto r = device_mgr_->download_from_gpu(partial); !r.ok()) {
         return result<void>::failure(r.error());
     }
@@ -1222,6 +1256,8 @@ inline result<void> gpu_backward_dispatcher::dispatch_clip_gpu(
 
 inline result<void> gpu_backward_dispatcher::download_tensor(
     const gpu_tensor& gpu_data, std::vector<float>& cpu_data) {
+    // Task 10 批处理：批内读回必须强制在批次边界执行（临时同步）
+    flush_batch_if_active();
     gpu_tensor& mutable_buf = const_cast<gpu_tensor&>(gpu_data);
     if (auto r = device_mgr_->download_from_gpu(mutable_buf); !r.ok()) return r;
     cpu_data = mutable_buf.host_data;
@@ -1395,6 +1431,9 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
     }
 
     print(MES::_log, "<GPU_BWD_GPU> === conv2d_backward_gpu 结束 ===");
+
+    // Task 10 批处理：下载结果是 CPU 读回，须先在批次边界同步，否则读到过期值
+    flush_batch_if_active();
 
     // 下载结果到 host_data
     print(MES::_log, "<GPU_BWD_GPU> 下载 grad_in_buf (size={})", grad_in_buf.host_data.size());

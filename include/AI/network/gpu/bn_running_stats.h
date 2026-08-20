@@ -89,6 +89,27 @@ inline result<void> update_running_stats_cpu(
     return result<void>::success();
 }
 
+// ── Task 10 批处理版本：running stats 更新延迟到批次尾部执行 ──
+// 批次录制期间调用 update_running_stats_cpu 会因 download_tensor 的「读回强制
+// 批次边界同步」而逐 conv 拆批（每 conv 一次 glFinish），彻底抵消命令批处理收益。
+// 本函数在批次录制期间把任务注册到 dispatcher 延迟队列，end_batch_submit 批尾
+// 统一执行（此时批次已执行完毕，下载读到最新 batch stats，语义与即时更新一致）。
+// 非批次模式行为不变（立即执行）。任务捕获 gpu_tensor 副本保活 GPU buffer，
+// bn 与 dispatcher 以引用捕获——两者均由调用方网络持有，存活期覆盖批次录制期。
+inline void update_running_stats_batched(
+    layers::batch_norm_layer& bn,
+    gpu::gpu_tensor& running_mean_gpu,
+    gpu::gpu_tensor& running_var_gpu,
+    gpu::gpu_forward_dispatcher& dispatcher) {
+    if (dispatcher.is_batching()) {
+        dispatcher.defer_task([&bn, &running_mean_gpu, &running_var_gpu, &dispatcher]() {
+            update_running_stats_cpu(bn, running_mean_gpu, running_var_gpu, dispatcher);
+        });
+    } else {
+        update_running_stats_cpu(bn, running_mean_gpu, running_var_gpu, dispatcher);
+    }
+}
+
 } // namespace bn
 } // namespace network
 } // namespace AI

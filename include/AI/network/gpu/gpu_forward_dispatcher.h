@@ -14,6 +14,7 @@
 #include "shaders/shader_registry.h"
 #include "../core/error.h"
 #include "../../../rhi/compute_shader.h"
+#include "../../../rhi/buffer_pool.h"
 #include "../../../rhi/device.h"
 #include "../../../message/print.hpp"
 #include <memory>
@@ -220,6 +221,41 @@ public:
     };
     const stats& get_stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
+
+    // ===== Task 10 命令批处理 =====
+    // 训练链分批：forward 全部算子录制成一批，批尾一次同步（glFinish），
+    // 消除每算子一次 CPU 阻塞同步。批内算子间依赖由 uav_barrier 解决。
+    // 批内若需 CPU 读回（download_tensor/update_tensor），会自动在批次边界
+    // 临时同步（flush），保证读回数据正确。
+
+    // 开始批次录制（forward 链入口）
+    void begin_batch() { if (dispatcher_) dispatcher_->begin_batch(); }
+    // 结束批次：提交 + 批尾统一同步 + 缓冲池退役；随后统一执行批内延迟读回任务
+    // （running stats 等读回点移到批尾，避免每个 conv 一次拆批同步）
+    rhi::compute_result end_batch_submit() {
+        rhi::compute_result r = dispatcher_ ? dispatcher_->end_batch_submit() : rhi::compute_result{};
+        run_deferred_tasks();
+        return r;
+    }
+    // 批内临时同步：提交并执行已录制命令后继续录制（读回点自动调用）
+    void flush_batch_if_active() {
+        if (dispatcher_) dispatcher_->flush_batch_if_active();
+    }
+    // 是否处于批次录制模式
+    bool is_batching() const { return dispatcher_ && dispatcher_->is_batching(); }
+
+    // 批内延迟任务：批次录制期间注册（如 BN running stats 更新），end_batch_submit
+    // 后统一执行——此时批次已执行完毕，任务内 download/update 读到最新 GPU 数据
+    void defer_task(std::function<void()> task) {
+        deferred_tasks_.push_back(std::move(task));
+    }
+    // 执行并清空全部延迟任务（end_batch_submit 批尾自动调用）
+    void run_deferred_tasks() {
+        for (auto& t : deferred_tasks_) t();
+        deferred_tasks_.clear();
+    }
+    // 延迟任务数（诊断用）
+    size_t deferred_task_count() const { return deferred_tasks_.size(); }
     
 private:
     bool ready_ = false;
@@ -228,6 +264,9 @@ private:
     std::unique_ptr<rhi::compute_shader_dispatcher> dispatcher_;
     gpu_backend_type backend_type_ = gpu_backend_type::none;
     stats stats_;
+
+    // Task 10 批内延迟任务队列（running stats 等读回点统一移到批尾执行）
+    std::vector<std::function<void()>> deferred_tasks_;
     
     result<void> execute_shader(
         const std::string& shader_source,
@@ -259,7 +298,25 @@ inline bool gpu_forward_dispatcher::initialize(gpu_device_manager& device_mgr) {
         dispatcher_.reset();
         return false;
     }
-    
+
+    // Task 10：与显存缓冲池退役联动——
+    //   单算子/批尾提交完成 → advance_submit_seq；
+    //   单算子同步后 → 全量退役；批尾同步后 → 退役本批（序号-1）
+    // 共享同一缓冲池（forward/backward 共用），提交序号全局单调推进，
+    // 退役规则对两端同时成立；批内缓冲（release_seq=当前序号）不可退役，
+    // 由批尾 retire_batch 确认后放行复用
+    if (auto pool = device_mgr.get_buffer_pool()) {
+        dispatcher_->set_pool_linkage(
+            [pool]() { pool->advance_submit_seq(); },
+            [pool]() { pool->retire_until(pool->current_submit_seq()); },
+            [pool]() {
+                // 批尾：本批释放的缓冲标记为「提交序号-1」（提交时已推进），
+                // 确认该序号及以前的提交完成后方可复用
+                uint64_t seq = pool->current_submit_seq();
+                if (seq > 0) pool->retire_until(seq - 1);
+            });
+    }
+
     ready_ = true;
     print(MES::_inf, "<GPU_Forward_Dispatcher> 初始化成功, backend={}", static_cast<int>(backend_type_));
     return true;
@@ -431,6 +488,9 @@ inline result<gpu_tensor> gpu_forward_dispatcher::upload_tensor(
 
 inline result<void> gpu_forward_dispatcher::download_tensor(
     const gpu_tensor& gpu_data, std::vector<float>& cpu_data) {
+    // Task 10 批处理：批内读回必须强制在批次边界执行（临时同步），
+    // 否则读回数据为录制而未执行时的过期值
+    flush_batch_if_active();
     // const_cast：download_from_gpu 通过 non-const 引用修改 host_data
     gpu_tensor& mutable_buf = const_cast<gpu_tensor&>(gpu_data);
     if (auto r = device_mgr_->download_from_gpu(mutable_buf); !r.ok()) return r;
@@ -440,6 +500,9 @@ inline result<void> gpu_forward_dispatcher::download_tensor(
 
 inline result<void> gpu_forward_dispatcher::update_tensor(
     gpu_tensor& tensor, const std::vector<float>& data) {
+    // Task 10 批处理：批内原地刷新 GPU buffer 会改变已录制未执行算子
+    // 将读取的数据（旧模型语义在 dispatch 执行后才更新），须先在批次边界同步
+    flush_batch_if_active();
     if (data.size() != tensor.element_count) {
         return result<void>::failure(
             network_error::invalid_argument, "update_tensor 数据尺寸与 buffer 不匹配");

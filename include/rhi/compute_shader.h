@@ -13,6 +13,7 @@
 #include "device.h"
 #include "resources.h"
 #include "descriptor_set.h"
+#include "command_queue.h"
 #include "../message/print.hpp"
 #include <string>
 #include <memory>
@@ -118,6 +119,13 @@ namespace rhi {
             pipeline_.reset();
             layout_.reset();
             command_pool_.reset();
+            // 批处理状态清理（Task 10）
+            batch_active_ = false;
+            batch_recorder_.reset();
+            batch_cmd_buffer_.reset();
+            on_pool_advance_ = nullptr;
+            on_pool_retire_all_ = nullptr;
+            on_pool_retire_batch_ = nullptr;
             device_.reset();
             initialized_ = false;
         }
@@ -127,6 +135,64 @@ namespace rhi {
 
         // 调试日志开关（默认关：训练路径零日志；诊断排障时可打开）
         bool enable_debug_log = false;
+
+        // ==================== 命令批处理（Task 10） ====================
+        // 将 GL compute dispatch 从「每算子提交+同步」改为「批次录制 + 批尾统一同步」：
+        //   - begin_batch()：创建 command_recorder 进入批次录制模式
+        //   - dispatch()    ：批内仅录制（bind/dispatch/uav_barrier 快照到批次），不 submit_and_wait
+        //   - end_batch_submit()：提交批次到 command_queue，队列消费线程执行后批尾一次同步
+        //                        （GL 后端 = 单次 glFinish），并触发缓冲池退役联动
+        //   - flush_batch_if_active()：批内临时同步——提交并执行已录制命令后继续录制，
+        //                        供「批内 CPU 读回」（download_tensor 等）强制在批次边界执行
+        // 无 begin_batch 时 dispatch() 保持旧语义（立即执行 + submit_and_wait），
+        // 兼容 UI/单算子路径。
+
+        // 进入批次录制模式（创建 command_recorder；重复调用仅告警不重置）
+        void begin_batch() {
+            if (batch_active_) {
+                print(MES::_war, "<ComputeDispatcher> 已在批次录制中，begin_batch 忽略");
+                return;
+            }
+            if (!command_pool_) {
+                print(MES::_err, "<ComputeDispatcher> 命令池未就绪，无法开始批次录制");
+                return;
+            }
+            batch_active_ = true;
+            batch_recorder_.begin();
+            batch_cmd_buffer_ = command_pool_->create_command_buffer();
+            print(MES::_log, "<ComputeDispatcher> 开始批次录制");
+        }
+
+        // 是否处于批次录制模式（读回类操作须先强制批次边界同步）
+        bool is_batching() const { return batch_active_; }
+
+        // 批内临时同步：提交并执行已录制命令（批尾一次同步），随后继续录制
+        // 用于批内 CPU 读回需求（download_tensor/update_tensor 等）：读回前必须
+        // 保证此前录制的 GPU 计算已执行完毕，否则读回数据为过期值
+        void flush_batch_if_active() {
+            if (!batch_active_) return;
+            end_batch_submit_internal(true);
+        }
+
+        // 提交批次并统一等待（批尾一次同步 + 缓冲池退役）
+        // 批内算子间依赖由 uav_barrier 解决，无 CPU 介入
+        compute_result end_batch_submit() {
+            return end_batch_submit_internal(false);
+        }
+
+        // 与显存缓冲池退役联动（由 AI 侧 dispatcher 在 initialize 时 wiring）：
+        //   advance  : 每次 GPU 提交完成（单算子 submit_and_wait 或批尾同步）后推进提交序号
+        //   retire_all : 单算子同步后退役全部（当前序号全量确认）
+        //   retire_batch: 批尾同步后退役本批（序号-1 及以前，本批释放的缓冲已确认完成）
+        void set_pool_linkage(std::function<void()> advance,
+                              std::function<void()> retire_all,
+                              std::function<void()> retire_batch) {
+            on_pool_advance_ = std::move(advance);
+            on_pool_retire_all_ = std::move(retire_all);
+            on_pool_retire_batch_ = std::move(retire_batch);
+            // 每批提交推进提交序号（command_queue → buffer_pool 联动）
+            batch_queue_.set_batch_submit_callback(on_pool_advance_);
+        }
 
         // 设置计算着色器源码
         bool set_shader(const compute_shader_config& config) {
@@ -365,6 +431,13 @@ namespace rhi {
             }
 
             try {
+                // ========== 批次录制模式（Task 10）：仅录制，不执行/不同步 ==========
+                if (batch_active_) {
+                    record_batch_dispatch(pipeline_to_use, layout_to_use, dims);
+                    result.success = true;
+                    return result;
+                }
+
                 auto cmd_buffer = command_pool_->create_command_buffer();
                 if (!cmd_buffer) {
                     result.error_message = "创建命令缓冲区失败";
@@ -429,6 +502,10 @@ namespace rhi {
                 result.success = cmd_buffer->submit_and_wait();
                 if (!result.success) {
                     result.error_message = "GPU提交并等待失败";
+                } else {
+                    // 单算子同步后：推进提交序号并全量退役（非批处理路径保持池复用）
+                    if (on_pool_advance_) on_pool_advance_();
+                    if (on_pool_retire_all_) on_pool_retire_all_();
                 }
 
             } catch (const std::exception& e) {
@@ -522,6 +599,103 @@ namespace rhi {
             std::shared_ptr<descriptor_set> set;
         };
         static constexpr size_t k_descriptor_cache_max = 32;
+
+        // ==================== 命令批处理内部实现（Task 10） ====================
+
+        // 批内录制单次 dispatch：快照管线/布局/描述符集/推常量/调度维度/屏障标记，
+        // 以 command_recorder 的 custom 命令入队（lambda 持有资源快照，执行延迟到批尾）。
+        // 执行时与单算子路径 GL 调用序列一致（bind pipeline → bind set → 常量 → dispatch
+        // → barrier），仅少一次 submit_and_wait；批尾统一同步一次。
+        // 注意：描述符集在录制时创建/复用（缓冲指针快照进 set），批尾执行时绑定——
+        // 池化缓冲退役规则保证批内不复用未执行缓冲，set 内快照的 GL 句柄始终有效。
+        void record_batch_dispatch(compute_pipeline* pipeline_to_use,
+                                   pipeline_layout* layout_to_use,
+                                   const compute_dispatch_dims& dims) {
+            // 资源快照：描述符集共享指针保活（后续 dispatch 可能替换 descriptor_set_）；
+            // 管线/布局为裸指针——shader_cache_ 持有其所有权直至调度器销毁，批内安全
+            std::shared_ptr<descriptor_set> set_snapshot = descriptor_set_;
+            const std::vector<uint32_t> pc_snapshot = push_constant_data_;
+            const bool needs_barrier = !bound_storage_buffers_.empty();
+
+            batch_recorder_.record_custom(
+                shader_config_.name.empty() ? "compute_dispatch" : shader_config_.name,
+                [this, pipeline_to_use, layout_to_use, set_snapshot, pc_snapshot, dims, needs_barrier]() {
+                    if (!batch_cmd_buffer_) return;
+                    auto* cb = batch_cmd_buffer_.get();
+                    cb->bind_compute_pipeline(pipeline_to_use, layout_to_use);
+                    cb->bind_compute_descriptor_set(set_snapshot.get(), 0);
+                    if (!pc_snapshot.empty()) {
+                        cb->set_compute_root_constants(1, static_cast<uint32_t>(pc_snapshot.size()),
+                                                       pc_snapshot.data());
+                    }
+                    cb->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
+                    // UAV 屏障：GL 后端对缓冲参数忽略（glMemoryBarrier ALL），
+                    // resource_barrier 等价且无需缓冲引用
+                    if (needs_barrier) cb->resource_barrier();
+                });
+        }
+
+        // 批尾统一提交：空批次直接结束（免费）；否则入队 → 队列消费线程执行 →
+        // 批尾一次 submit_and_wait（GL = glFinish）→ 缓冲池退役（本批释放的缓冲可复用）。
+        // keep_recording=true 时提交后继续录制（flush_batch 语义），false 时退出批次模式
+        compute_result end_batch_submit_internal(bool keep_recording) {
+            compute_result result;
+            if (!batch_active_) return result;
+
+            batch_recorder_.end();
+            if (batch_recorder_.get_command_count() == 0) {
+                // 空批次：无 GPU 命令，跳过提交/同步/退役（免费批次）
+                if (!keep_recording) batch_active_ = false;
+                result.success = true;
+                return result;
+            }
+
+            command_batch batch;
+            batch.commands = batch_recorder_.extract_commands();
+            batch.label = "compute_batch";
+            if (!batch_queue_.submit(batch)) {
+                result.error_message = "批次提交失败";
+                if (!keep_recording) batch_active_ = false;
+                return result;
+            }
+
+            // 队列消费（同步训练模型：调用线程即队列消费线程），批尾统一同步一次
+            bool executed = true;
+            while (auto b = batch_queue_.try_dequeue()) {
+                if (!consume_batch(*b)) executed = false;
+            }
+            if (!executed) {
+                result.error_message = "批次执行失败";
+            }
+
+            // 批尾退役联动：本批释放的缓冲（提交序号-1 及以前）已确认完成，可安全复用
+            if (on_pool_retire_batch_) on_pool_retire_batch_();
+
+            result.success = executed;
+            if (!keep_recording) {
+                batch_active_ = false;
+                batch_recorder_.reset();
+            } else {
+                // 继续录制（flush 语义）：重建 recorder，批次上下文保持
+                batch_recorder_.begin();
+            }
+            print(MES::_log, "<ComputeDispatcher> 批次提交完成, 命令数={}, keep={}",
+                  batch.get_command_count(), keep_recording);
+            return result;
+        }
+
+        // 队列消费线程执行批次：逐条执行 custom 命令（GL 立即模式，实际调用即执行），
+        // 批尾调用 submit_and_wait 统一同步（GL 后端 = 一次 glFinish）
+        bool consume_batch(const command_batch& batch) {
+            if (!batch_cmd_buffer_) return false;
+            for (const auto& cmd : batch.commands) {
+                if (cmd.type == command_type::custom && cmd.custom_executor) {
+                    cmd.custom_executor();
+                }
+            }
+            // 批尾一次同步：GL 后端 glFinish / DX12 fence 等待
+            return batch_cmd_buffer_->submit_and_wait();
+        }
 
         // dispatch 前确保描述符集就绪：缓存命中复用，未命中分配 + 写入全部 pending 绑定
         void ensure_descriptor_set() {
@@ -636,6 +810,17 @@ namespace rhi {
         std::vector<descriptor_binding> current_bindings_;
         std::vector<descriptor_write> pending_writes_;
         bool descriptor_set_pending_ = false;
+
+        // ==================== 命令批处理状态（Task 10） ====================
+        bool batch_active_ = false;                     ///< 是否处于批次录制模式
+        command_recorder batch_recorder_;               ///< 批次命令录制器（批内 dispatch 快照）
+        command_queue batch_queue_;                     ///< 批次提交队列（消费线程执行）
+        std::unique_ptr<command_buffer> batch_cmd_buffer_;  ///< 批尾执行用的命令缓冲（GL 立即模式 + 批尾同步）
+
+        // 显存缓冲池退役联动回调（AI 侧 wiring）：推进序号 / 全量退役 / 批次退役
+        std::function<void()> on_pool_advance_;
+        std::function<void()> on_pool_retire_all_;
+        std::function<void()> on_pool_retire_batch_;
 
         // 缓存命中时的临时指针（不拥有所有权）
         pipeline_layout* layout_ptr_ = nullptr;
