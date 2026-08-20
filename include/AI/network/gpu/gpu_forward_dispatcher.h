@@ -1057,7 +1057,117 @@ gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
               z_tiles.size(), total_z, spatial_size, max_z_per_tile);
     }
 
-    // 分块 dispatch 融合 shader：每个 tile 处理 [z_offset, z_offset+z_count) plane 范围
+    // ── 2-pass 训练优化 ──
+    // pass1: GEMM only → gemm_buf（跳过 BN+Act，batch stats 尚未计算）
+    // pass2: BN + Activation + bn_output 融合 → final_buf + bn_output
+    // 原4-pass → 2-pass：消除 pass1 的浪费 BN+Act + 合并 pass3/4
+
+    // 分块 dispatch GEMM-only shader
+    auto dispatch_gemm_only_tiled = [&](gpu_tensor& gemm_out) -> result<void> {
+        for (const auto& t : z_tiles) {
+            auto ok = execute_shader(shaders::get_conv2d_gemm_only_dual_output_shader(), "conv2d_gemm_only_dual_output",
+                {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
+                 static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+                 static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
+                 static_cast<uint32_t>(width), static_cast<uint32_t>(stride),
+                 static_cast<uint32_t>(padding),
+                 static_cast<uint32_t>(batch),
+                 t.offset, t.count},
+                {bindings[0], bindings[1], bindings[2], bindings[3]},
+                {&w_mut, &in_mut, &b_mut, &gemm_out},
+                rhi::compute_dispatch_dims::from_global(
+                    static_cast<uint32_t>(out_width), 16,
+                    static_cast<uint32_t>(out_height), 16,
+                    t.count, 1),
+                16, 16);
+            if (!ok.ok()) {
+                return ok;
+            }
+        }
+        stats_.total_dispatches += z_tiles.size();
+        return result<void>::success();
+    };
+
+    // 分块 dispatch BN + Activation + bn_output 融合 shader
+    auto dispatch_bn_act_fused_tiled = [&](gpu_tensor& gemm_in, gpu_tensor& out,
+                                           gpu_tensor& bn_out,
+                                           const gpu_tensor& mean, const gpu_tensor& var) -> result<void> {
+        gpu_tensor& mean_mut = const_cast<gpu_tensor&>(mean);
+        gpu_tensor& var_mut = const_cast<gpu_tensor&>(var);
+        gpu_tensor& g_mut = const_cast<gpu_tensor&>(gamma);
+        gpu_tensor& bt_mut = const_cast<gpu_tensor&>(beta);
+        std::vector<rhi::descriptor_binding> bn_act_bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {2, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {4, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {5, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {6, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+        for (const auto& t : z_tiles) {
+            auto ok = execute_shader(shaders::get_conv2d_bn_act_fused_shader(), "conv2d_bn_act_fused",
+                {static_cast<uint32_t>(out_channels),
+                 static_cast<uint32_t>(out_height),
+                 static_cast<uint32_t>(out_width),
+                 static_cast<uint32_t>(use_bn ? 1 : 0),
+                 static_cast<uint32_t>(act_type), eps_bits,
+                 static_cast<uint32_t>(batch),
+                 t.offset, t.count},
+                bn_act_bindings,
+                {&gemm_in, &g_mut, &bt_mut, &mean_mut, &var_mut, &out, &bn_out},
+                rhi::compute_dispatch_dims::from_global(
+                    static_cast<uint32_t>(out_width), 16,
+                    static_cast<uint32_t>(out_height), 16,
+                    t.count, 1),
+                16, 16);
+            if (!ok.ok()) {
+                return ok;
+            }
+        }
+        stats_.total_dispatches += z_tiles.size();
+        return result<void>::success();
+    };
+
+    if (training_bn) {
+        // ── 2-pass 训练路径 ──
+        // pass1: GEMM only → gemm_buf
+        auto ok1 = dispatch_gemm_only_tiled(gemm_buf);
+        if (!ok1.ok()) {
+            print(MES::_war, "<GPU_Forward_Dispatcher> conv2d fused 2-pass GEMM失败: {}", ok1.error_string());
+            stats_.cpu_fallbacks++;
+            return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(network_error::gpu_unavailable, ok1.error_string());
+        }
+
+        // batch stats（轻量级，1 thread/channel）
+        int element_count = batch * out_channels * spatial_size;
+        auto stats_r = dispatch_batch_stats_forward(
+            gemm_buf, *bn_mean, *bn_var, *bn_std_dev, *bn_normalized,
+            out_channels, element_count, spatial_size, batch, epsilon);
+        if (!stats_r.ok()) {
+            print(MES::_war, "<GPU_Forward_Dispatcher> conv2d fused 2-pass batch_stats失败: {}", stats_r.error_string());
+            stats_.cpu_fallbacks++;
+            return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(network_error::gpu_unavailable, stats_r.error_string());
+        }
+
+        // pass2: BN + Activation + bn_output 融合 → final_buf + bn_output
+        gpu_tensor final_buf = device_mgr_->create_buffer(output_size);
+        std::fill(final_buf.host_data.begin(), final_buf.host_data.end(), 0.0f);
+        if (auto r = device_mgr_->upload_to_gpu(final_buf); !r.ok()) {
+            return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(r.error());
+        }
+        auto ok2 = dispatch_bn_act_fused_tiled(gemm_buf, final_buf, *bn_output, *bn_mean, *bn_var);
+        if (!ok2.ok()) {
+            print(MES::_war, "<GPU_Forward_Dispatcher> conv2d fused 2-pass BN+Act失败: {}", ok2.error_string());
+            stats_.cpu_fallbacks++;
+            return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(network_error::gpu_unavailable, ok2.error_string());
+        }
+
+        return result<std::tuple<gpu_tensor, gpu_tensor>>::success(
+            std::make_tuple(std::move(final_buf), std::move(gemm_buf)));
+    }
+
+    // ── 推理路径：保持原有 fused dual output（单次 dispatch，无需 batch stats）──
     auto dispatch_fused_tiled = [&](gpu_tensor& out, gpu_tensor& gemm_out,
                                     const gpu_tensor& mean, const gpu_tensor& var) -> result<void> {
         gpu_tensor& mean_mut = const_cast<gpu_tensor&>(mean);
@@ -1093,47 +1203,6 @@ gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
         print(MES::_war, "<GPU_Forward_Dispatcher> conv2d_forward_fused_dual_output_gpu失败: {}", ok.error_string());
         stats_.cpu_fallbacks++;
         return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(network_error::gpu_unavailable, ok.error_string());
-    }
-
-    if (training_bn) {
-        int element_count = batch * out_channels * spatial_size;
-
-        // pass2: 对 pre-BN GEMM 输出（BN 输入）计算 batch stats
-        auto stats_r = dispatch_batch_stats_forward(
-            gemm_buf, *bn_mean, *bn_var, *bn_std_dev, *bn_normalized,
-            out_channels, element_count, spatial_size, batch, epsilon);
-        if (!stats_r.ok()) {
-            print(MES::_war, "<GPU_Forward_Dispatcher> conv2d fused 训练路径 batch_stats失败: {}", stats_r.error_string());
-            stats_.cpu_fallbacks++;
-            return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(network_error::gpu_unavailable, stats_r.error_string());
-        }
-
-        // pass3: 融合 shader 改绑 batch mean/var 重新归一化+激活 → 最终输出
-        gpu_tensor final_buf = device_mgr_->create_buffer(output_size);
-        std::fill(final_buf.host_data.begin(), final_buf.host_data.end(), 0.0f);
-        if (auto r = device_mgr_->upload_to_gpu(final_buf); !r.ok()) {
-            return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(r.error());
-        }
-        // 复用 gemm_buf 作为 pass3 的 gemm 输出（同输入同权重，结果一致，仅覆盖）
-        auto ok2 = dispatch_fused_tiled(final_buf, gemm_buf, *bn_mean, *bn_var);
-        if (!ok2.ok()) {
-            print(MES::_war, "<GPU_Forward_Dispatcher> conv2d fused 训练路径重归一化失败: {}", ok2.error_string());
-            stats_.cpu_fallbacks++;
-            return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(network_error::gpu_unavailable, ok2.error_string());
-        }
-
-        // pass4: 重建 BN 输出（= Activation 输入，供 backward 的 activation 链）
-        auto bn_out_r = dispatch_bn_output_gpu(
-            *bn_normalized, gamma, beta, *bn_output,
-            out_channels, element_count, spatial_size);
-        if (!bn_out_r.ok()) {
-            print(MES::_war, "<GPU_Forward_Dispatcher> conv2d fused 训练路径 bn_output重建失败: {}", bn_out_r.error_string());
-            stats_.cpu_fallbacks++;
-            return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(network_error::gpu_unavailable, bn_out_r.error_string());
-        }
-
-        return result<std::tuple<gpu_tensor, gpu_tensor>>::success(
-            std::make_tuple(std::move(final_buf), std::move(gemm_buf)));
     }
 
     return result<std::tuple<gpu_tensor, gpu_tensor>>::success(std::make_tuple(std::move(output_buf), std::move(gemm_buf)));

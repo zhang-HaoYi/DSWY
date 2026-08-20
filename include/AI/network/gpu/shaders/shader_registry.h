@@ -68,6 +68,16 @@ inline std::string get_conv2d_forward_fused_dual_output_shader() {
     return CONV2D_FORWARD_FUSED_DUAL_OUTPUT_GL;
 }
 
+// 2-pass 优化：GEMM only（训练模式第1步，跳过 BN+Act）
+inline std::string get_conv2d_gemm_only_dual_output_shader() {
+    return CONV2D_GEMM_ONLY_DUAL_OUTPUT_GL;
+}
+
+// 2-pass 优化：BN + Activation + BN Output 融合（训练模式第2步）
+inline std::string get_conv2d_bn_act_fused_shader() {
+    return CONV2D_BN_ACT_FUSED_GL;
+}
+
 // Batch Normalization Statistics Forward shader
 inline std::string get_batch_stats_forward_shader() {
     return BATCH_STATS_FORWARD_GL;
