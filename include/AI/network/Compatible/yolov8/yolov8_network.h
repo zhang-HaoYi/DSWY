@@ -2010,16 +2010,55 @@ inline void yolov8_network::backward_dag(
                         int bwd_spatial = conv->input_height * conv->input_width;
                         int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
                         print(MES::_log, "[backward_dag] CONV[{}] 准备调用backward", li);
-                        // 从 saved_layer_outputs_ 直接读取 forward 状态（避免拷贝）
-                        auto ws_it = this->workspace_.find(li);
-                        if (ws_it != this->workspace_.end() && ws_it->second.saved_input && ws_it->second.saved_output) {
-                            conv->backward(dout, &din, batch_size,
-                                           *ws_it->second.saved_input, *ws_it->second.saved_output, bwd_threads);
-                        } else if (ws_it != this->workspace_.end()) {
-                            conv->backward(dout, &din, batch_size,
-                                           ws_it->second.full_input, ws_it->second.full_output, bwd_threads);
+                        // 统一数据链路：直接从 saved_layer_outputs_ 读取
+                        aligned_vector<float> fwd_in_local, fwd_out_local;
+                        bool fwd_in_ready = false, fwd_out_ready = false;
+                        int in_expected = batch_size * conv->in_channels * conv->input_height * conv->input_width;
+                        int out_expected = batch_size * conv->out_channels * conv->output_height * conv->output_width;
+
+                        // 1. saved_layer_outputs_[li]（输入）
+                        if (li >= 0 && li < static_cast<int>(saved_layer_outputs_.size())
+                            && static_cast<int>(saved_layer_outputs_[li].size()) == in_expected) {
+                            fwd_in_local = saved_layer_outputs_[li];
+                            fwd_in_ready = true;
+                        }
+                        // 2. saved_layer_outputs_[li+1]（输出）
+                        if (li + 1 < static_cast<int>(saved_layer_outputs_.size())
+                            && static_cast<int>(saved_layer_outputs_[li + 1].size()) == out_expected) {
+                            fwd_out_local = saved_layer_outputs_[li + 1];
+                            fwd_out_ready = true;
+                        }
+
+                        // 3. saved 缺失（GPU 成功层为空占位）：从 GPU cache 下载
+                        if (!fwd_in_ready) {
+                            auto fwd_in_gpu_it = fwd_input_gpu_cache_.find(li);
+                            if (fwd_in_gpu_it != fwd_input_gpu_cache_.end() && fwd_in_gpu_it->second.buffer) {
+                                std::vector<float> tmp;
+                                auto& bwd_disp_ref = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+                                bwd_disp_ref.download_tensor(fwd_in_gpu_it->second, tmp);
+                                fwd_in_local.assign(tmp.begin(), tmp.end());
+                                fwd_in_ready = static_cast<int>(fwd_in_local.size()) == in_expected;
+                            }
+                        }
+                        if (!fwd_out_ready) {
+                            auto fwd_out_gpu_it = fwd_output_gpu_cache_.find(li);
+                            if (fwd_out_gpu_it != fwd_output_gpu_cache_.end() && fwd_out_gpu_it->second.buffer) {
+                                std::vector<float> tmp;
+                                auto& bwd_disp_ref2 = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+                                bwd_disp_ref2.download_tensor(fwd_out_gpu_it->second, tmp);
+                                fwd_out_local.assign(tmp.begin(), tmp.end());
+                                fwd_out_ready = static_cast<int>(fwd_out_local.size()) == out_expected;
+                            }
+                        }
+
+                        // 4. 调用 backward
+                        if (fwd_in_ready && fwd_out_ready) {
+                            conv->backward(dout, &din, batch_size, fwd_in_local, fwd_out_local, bwd_threads);
                         } else {
-                            conv->backward(dout, &din, batch_size, bwd_threads);
+                            print(MES::_err, "[backward_dag] CONV[{}] 缺少 forward 数据 (in_ready={}, out_ready={}), 跳过", li, fwd_in_ready, fwd_out_ready);
+                            if (din.empty()) din.assign(in_expected, 0.0f);
+                            std::fill(conv->dw.begin(), conv->dw.end(), 0.0f);
+                            std::fill(conv->db.begin(), conv->db.end(), 0.0f);
                         }
                         print(MES::_log, "[backward_dag] CONV[{}] backward完成, din.size()={}", li, din.size());
 
