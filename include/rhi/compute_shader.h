@@ -18,6 +18,7 @@
 #include <memory>
 #include <vector>
 #include <functional>
+#include <algorithm>
 #include <glm/glm.hpp>
 #include <unordered_map>
 
@@ -111,6 +112,7 @@ namespace rhi {
         // 关闭
         void shutdown() {
             shader_cache_.clear();
+            descriptor_set_cache_.clear();
             descriptor_set_.reset();
             descriptor_pool_.reset();
             pipeline_.reset();
@@ -207,51 +209,37 @@ namespace rhi {
         }
 
         // 创建并绑定描述符集
+        // 【Task 9 优化】延迟分配：此处仅记录布局绑定，实际 set 的分配与逐 buffer write
+        // 延迟到 dispatch 前的 ensure_descriptor_set() 执行——此时才能得知完整的资源指纹，
+        // 相同 (shader 名 + 资源集合) 组合复用缓存 set，跳过逐 buffer write
         bool create_and_bind_descriptor_set(const std::vector<descriptor_binding>& bindings) {
             if (!descriptor_pool_) {
                 print(MES::_err, "<ComputeDispatcher> 描述符池未就绪");
                 return false;
             }
 
-            // 使用缓存的指针或当前的 layout_
-            pipeline_layout* layout_to_use = layout_ptr_ ? layout_ptr_ : layout_.get();
-            if (!layout_to_use) {
-                print(MES::_err, "<ComputeDispatcher> 管线布局未就绪");
-                return false;
-            }
-
-            descriptor_set_layout_create_info layout_info;
-            layout_info.set_index = 0;
-            layout_info.bindings = bindings;
-
-            auto layout = std::make_unique<descriptor_set_layout_impl>(layout_info);
-            descriptor_set_ = descriptor_pool_->allocate(layout.get());
-
-            if (!descriptor_set_) {
-                print(MES::_err, "<ComputeDispatcher> 分配描述符集失败");
-                return false;
-            }
-
+            current_bindings_ = bindings;
+            pending_writes_.clear();
             bound_storage_buffers_.clear();
-            bind_descriptor_set(descriptor_set_.get(), 0);
+            descriptor_set_pending_ = true;
             return true;
         }
 
         // 绑定缓冲区到指定绑定点（unique_ptr 版本，独占所有权）
         void bind_buffer(uint32_t binding, std::unique_ptr<buffer>* buffer,
                         descriptor_type type = descriptor_type::storage_buffer) {
-            if (!descriptor_set_) {
-                print(MES::_war, "<ComputeDispatcher> 描述符集未创建，无法绑定缓冲区");
+            if (!descriptor_set_pending_) {
+                print(MES::_war, "<ComputeDispatcher> 未调用 create_and_bind_descriptor_set，无法绑定缓冲区");
                 return;
             }
 
+            // 写入累积到 pending_writes_，dispatch 前统一写入（或命中缓存直接复用 set）
             descriptor_write write;
             write.type = type;
             write.binding = binding;
             write.array_element = 0;
             write.resource = buffer;
-
-            descriptor_set_->write({write});
+            pending_writes_.push_back(write);
 
             // 记录 storage buffer，dispatch 后需要 UAV barrier 保证写可见
             if (type == descriptor_type::storage_buffer && buffer && *buffer) {
@@ -265,8 +253,8 @@ namespace rhi {
         // 用于 forward/backward 共用 GPU buffer 的场景，避免 CPU↔GPU 双重传输
         void bind_buffer(uint32_t binding, std::shared_ptr<buffer>* buffer,
                         descriptor_type type = descriptor_type::storage_buffer) {
-            if (!descriptor_set_) {
-                print(MES::_war, "<ComputeDispatcher> 描述符集未创建，无法绑定缓冲区");
+            if (!descriptor_set_pending_) {
+                print(MES::_war, "<ComputeDispatcher> 未调用 create_and_bind_descriptor_set，无法绑定缓冲区");
                 return;
             }
 
@@ -275,8 +263,7 @@ namespace rhi {
             write.binding = binding;
             write.array_element = 0;
             write.resource = buffer;
-
-            descriptor_set_->write({write});
+            pending_writes_.push_back(write);
 
             // 记录 storage buffer，dispatch 后需要 UAV barrier 保证写可见
             if (type == descriptor_type::storage_buffer && buffer && *buffer) {
@@ -290,8 +277,8 @@ namespace rhi {
         void bind_texture(uint32_t binding, std::unique_ptr<texture>* texture,
                          std::unique_ptr<sampler>* sampler = nullptr,
                          descriptor_type type = descriptor_type::combined_image_sampler) {
-            if (!descriptor_set_) {
-                print(MES::_war, "<ComputeDispatcher> 描述符集未创建，无法绑定纹理");
+            if (!descriptor_set_pending_) {
+                print(MES::_war, "<ComputeDispatcher> 未调用 create_and_bind_descriptor_set，无法绑定纹理");
                 return;
             }
 
@@ -300,8 +287,7 @@ namespace rhi {
             write.binding = binding;
             write.array_element = 0;
             write.resource = texture;
-
-            descriptor_set_->write({write});
+            pending_writes_.push_back(write);
 
             if (sampler && type == descriptor_type::combined_image_sampler) {
                 descriptor_write sampler_write;
@@ -309,7 +295,7 @@ namespace rhi {
                 sampler_write.binding = binding;
                 sampler_write.array_element = 0;
                 sampler_write.resource = sampler;
-                descriptor_set_->write({sampler_write});
+                pending_writes_.push_back(sampler_write);
             }
 
             print(MES::_log, "<ComputeDispatcher> 绑定纹理: binding=" + std::to_string(binding));
@@ -350,6 +336,13 @@ namespace rhi {
 
             if (!initialized_ || !pipeline_to_use) {
                 result.error_message = "调度器未就绪";
+                return result;
+            }
+
+            // 延迟刷新描述符集：按 (shader 名 + 资源指纹) 查缓存，命中复用 set，未命中新建
+            ensure_descriptor_set();
+            if (!descriptor_set_) {
+                result.error_message = "描述符集未就绪";
                 return result;
             }
 
@@ -483,6 +476,9 @@ namespace rhi {
         // 清理着色器缓存
         void clear_shader_cache() {
             shader_cache_.clear();
+            // 着色器重建后旧描述符集可能指向旧管线资源，一并失效
+            descriptor_set_cache_.clear();
+            descriptor_set_.reset();
         }
 
         // 获取缓存大小
@@ -514,11 +510,111 @@ namespace rhi {
             descriptor_set_layout_create_info m_info;
         };
 
+        // ==================== 描述符集缓存（Task 9） ====================
+        // 按 (shader 名 + 资源指纹) 复用已创建的 descriptor_set：相同组合的后续 dispatch
+        // 直接复用 set（跳过逐 buffer write 与分配）。
+        // 生命周期安全：缓存 set 内保存的是资源指针，仅在 dispatch 时被解引用——此时调用方
+        // 必然持有对应 buffer/texture 的活引用（shared_ptr/unique_ptr 存活于调用栈），
+        // 池化缓冲被回收复用（代次变化）后，GL 按对象句柄绑定，内容更新无需重建 set；
+        // 因此无需按代次显式失效。缓存容量有上限，超限整体清空，避免无界增长。
+        struct descriptor_set_cache_entry {
+            std::shared_ptr<descriptor_set_layout> layout;  // 布局对象需与 set 同生命周期（DX12 依赖布局计数）
+            std::shared_ptr<descriptor_set> set;
+        };
+        static constexpr size_t k_descriptor_cache_max = 32;
+
+        // dispatch 前确保描述符集就绪：缓存命中复用，未命中分配 + 写入全部 pending 绑定
+        void ensure_descriptor_set() {
+            if (!descriptor_set_pending_) return;
+            descriptor_set_pending_ = false;
+            if (!descriptor_pool_) {
+                print(MES::_err, "<ComputeDispatcher> 描述符池未就绪，无法创建描述符集");
+                return;
+            }
+
+            const std::string key = build_descriptor_cache_key();
+            auto it = descriptor_set_cache_.find(key);
+            if (it != descriptor_set_cache_.end() && it->second.set) {
+                // 缓存命中：复用已创建的 set，跳过逐 buffer write
+                descriptor_set_ = it->second.set;
+                return;
+            }
+
+            // 缓存未命中：创建布局 + 分配 set + 写入全部 pending 绑定
+            if (descriptor_set_cache_.size() >= k_descriptor_cache_max) {
+                descriptor_set_cache_.clear();
+            }
+            descriptor_set_layout_create_info layout_info;
+            layout_info.set_index = 0;
+            layout_info.bindings = current_bindings_;
+            auto layout = std::make_shared<descriptor_set_layout_impl>(layout_info);
+            auto set = descriptor_pool_->allocate(layout.get());
+            if (!set) {
+                print(MES::_err, "<ComputeDispatcher> 分配描述符集失败");
+                return;
+            }
+            if (!pending_writes_.empty()) {
+                set->write(pending_writes_);
+            }
+            auto& entry = descriptor_set_cache_[key];
+            entry.layout = layout;
+            entry.set = std::shared_ptr<descriptor_set>(set.release());
+            descriptor_set_ = entry.set;
+
+            // 登记到管线布局（与原 create_and_bind 行为一致，保持布局注册表同步）
+            bind_descriptor_set(descriptor_set_.get(), 0);
+        }
+
+        // 描述符集缓存指纹：shader 名 + 布局绑定(binding->type) + 按 binding 排序的资源指针集合
+        std::string build_descriptor_cache_key() const {
+            std::string key = shader_config_.name.empty()
+                ? shader_config_.shader_source.substr(0, 32)
+                : shader_config_.name;
+            key += "|L{";
+            std::vector<descriptor_binding> layout(current_bindings_);
+            std::sort(layout.begin(), layout.end(),
+                      [](const descriptor_binding& a, const descriptor_binding& b) { return a.binding < b.binding; });
+            for (const auto& b : layout) {
+                key += std::to_string(b.binding) + ":" + std::to_string(static_cast<int>(b.type)) + ";";
+            }
+            key += "}|W{";
+            std::vector<descriptor_write> writes(pending_writes_);
+            std::sort(writes.begin(), writes.end(),
+                      [](const descriptor_write& a, const descriptor_write& b) { return a.binding < b.binding; });
+            for (const auto& w : writes) {
+                key += std::to_string(w.binding) + ":" + std::to_string(static_cast<int>(w.type))
+                     + ":" + std::to_string(write_resource_ptr(w)) + ";";
+            }
+            key += "}";
+            return key;
+        }
+
+        // 提取 descriptor_write 中资源的实际对象指针（用于指纹；无资源返回 0）
+        static uintptr_t write_resource_ptr(const descriptor_write& w) {
+            if (std::holds_alternative<std::unique_ptr<buffer>*>(w.resource)) {
+                auto* p = std::get<std::unique_ptr<buffer>*>(w.resource);
+                return p && *p ? reinterpret_cast<uintptr_t>(p->get()) : 0;
+            }
+            if (std::holds_alternative<std::shared_ptr<buffer>*>(w.resource)) {
+                auto* p = std::get<std::shared_ptr<buffer>*>(w.resource);
+                return p && *p ? reinterpret_cast<uintptr_t>(p->get()) : 0;
+            }
+            if (std::holds_alternative<std::unique_ptr<texture>*>(w.resource)) {
+                auto* p = std::get<std::unique_ptr<texture>*>(w.resource);
+                return p && *p ? reinterpret_cast<uintptr_t>(p->get()) : 0;
+            }
+            if (std::holds_alternative<std::unique_ptr<sampler>*>(w.resource)) {
+                auto* p = std::get<std::unique_ptr<sampler>*>(w.resource);
+                return p && *p ? reinterpret_cast<uintptr_t>(p->get()) : 0;
+            }
+            return 0;
+        }
+
         bool initialized_ = false;
         std::shared_ptr<device> device_;
         std::unique_ptr<command_pool> command_pool_;
         std::unique_ptr<descriptor_pool> descriptor_pool_;
-        std::unique_ptr<descriptor_set> descriptor_set_;
+        std::shared_ptr<descriptor_set> descriptor_set_;
         std::shared_ptr<shader> shader_;
         std::unique_ptr<pipeline_layout> layout_;
         std::unique_ptr<compute_pipeline> pipeline_;
@@ -532,6 +628,14 @@ namespace rhi {
 
         // 着色器管线缓存
         std::unordered_map<std::string, shader_cache_entry> shader_cache_;
+
+        // 描述符集缓存：key = (shader 名 + 资源指纹)，复用已创建的 set（Task 9）
+        std::unordered_map<std::string, descriptor_set_cache_entry> descriptor_set_cache_;
+
+        // 延迟刷新状态：本次 create_and_bind 记录的布局绑定 / pending 写入 / 待刷新标记
+        std::vector<descriptor_binding> current_bindings_;
+        std::vector<descriptor_write> pending_writes_;
+        bool descriptor_set_pending_ = false;
 
         // 缓存命中时的临时指针（不拥有所有权）
         pipeline_layout* layout_ptr_ = nullptr;

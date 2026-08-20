@@ -12,6 +12,49 @@
 namespace rhi {
 namespace opengl {
 
+    // ==================== GL 绑定状态镜像（后端内部缓存，不暴露上层接口） ====================
+    // GL 的绑定是上下文状态：glBindBufferBase/glBindTexture/glBindSampler/glBindImageTexture
+    // 的设置跨 dispatch 保留（glFinish 后仍有效）。维护一份"实际已绑定"的镜像表，
+    // 相同 (绑定点 → 句柄) 再次 bind 时直接跳过，减少每 dispatch 的重复驱动调用。
+    // 正确性保证：所有经由本后端发出的绑定都登记到镜像；仅当镜像中该绑定点已是同一
+    // 句柄时才跳过。GL 对象按句柄绑定，句柄不因缓冲内容变化而失效——池化缓冲被复用
+    // （代次变化）后绑定同一句柄仍指向正确对象，镜像无需按代次失效。
+    // 注意：上下文（重新）创建后必须调用 reset_gl_bind_state() 清空镜像，否则旧上下文
+    // 的句柄残留可能导致"该绑而未绑"的误跳。
+    enum gl_bind_kind : uint8_t {
+        gl_bind_kind_uniform_buffer = 0,  // GL_UNIFORM_BUFFER 绑定点
+        gl_bind_kind_storage_buffer = 1,  // GL_SHADER_STORAGE_BUFFER 绑定点
+        gl_bind_kind_texture        = 2,  // 纹理单元（key 额外编码 GL 纹理目标，2D/3D 同单元可并存）
+        gl_bind_kind_sampler        = 3,  // 采样器单元
+        gl_bind_kind_image          = 4,  // 图像单元（glBindImageTexture）
+    };
+
+    // 绑定状态镜像表（进程级单例；同一 GL 上下文内状态一致）
+    struct gl_bind_state {
+        // key = (kind << 56) | (detail << 32) | index；detail 用于编码纹理目标，其余为 0
+        std::unordered_map<uint64_t, GLuint> bound;
+        void reset() { bound.clear(); }
+    };
+
+    inline gl_bind_state g_gl_bind_state;
+
+    // 清空绑定镜像：GL 上下文（重新）创建后调用，防止旧上下文句柄残留导致误跳
+    inline void reset_gl_bind_state() {
+        g_gl_bind_state.reset();
+    }
+
+    // 查询并登记绑定：镜像命中（该绑定点已绑同一句柄）返回 true，调用方跳过真正的
+    // bind 调用；未命中则先登记镜像再返回 false，调用方执行 bind 后状态与镜像一致
+    inline bool gl_bind_cached(uint8_t kind, uint64_t index, GLuint handle) {
+        const uint64_t key = (uint64_t(kind) << 56) | index;
+        auto it = g_gl_bind_state.bound.find(key);
+        if (it != g_gl_bind_state.bound.end() && it->second == handle) {
+            return true;
+        }
+        g_gl_bind_state.bound[key] = handle;
+        return false;
+    }
+
     class gl_descriptor_set_layout : public descriptor_set_layout {
     public:
         gl_descriptor_set_layout(const descriptor_set_layout_create_info& create_info)
@@ -93,8 +136,10 @@ namespace opengl {
                 switch (data.type) {
                     case descriptor_type::uniform_buffer:
                         if (data.buffer) {
-                            print(MES::_log, "<GL_DescSet> bind UBO binding={} gl_handle={}", binding, data.buffer->get_gl_buffer());
-                            glBindBufferBase(GL_UNIFORM_BUFFER, binding, data.buffer->get_gl_buffer());
+                            // 镜像命中（同绑定点已绑同一缓冲）则跳过重复 bind
+                            if (!gl_bind_cached(gl_bind_kind_uniform_buffer, binding, data.buffer->get_gl_buffer())) {
+                                glBindBufferBase(GL_UNIFORM_BUFFER, binding, data.buffer->get_gl_buffer());
+                            }
                         } else {
                             print(MES::_war, "<GL_DescSet> bind UBO binding={} buffer=NULL!", binding);
                         }
@@ -102,8 +147,9 @@ namespace opengl {
                         
                     case descriptor_type::storage_buffer:
                         if (data.buffer) {
-                            print(MES::_log, "<GL_DescSet> bind SSBO binding={} gl_handle={}", binding, data.buffer->get_gl_buffer());
-                            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, data.buffer->get_gl_buffer());
+                            if (!gl_bind_cached(gl_bind_kind_storage_buffer, binding, data.buffer->get_gl_buffer())) {
+                                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, data.buffer->get_gl_buffer());
+                            }
                         } else {
                             print(MES::_war, "<GL_DescSet> bind SSBO binding={} buffer=NULL!", binding);
                         }
@@ -111,19 +157,28 @@ namespace opengl {
                         
                     case descriptor_type::combined_image_sampler:
                         if (data.texture) {
-                            glActiveTexture(GL_TEXTURE0 + binding);
-                            data.texture->bind(binding);
+                            // key 编码纹理目标：不同目标（2D/3D）同单元可并存，需分别记录
+                            const uint64_t tex_index = (uint64_t(data.texture->get_gl_target()) << 32) | binding;
+                            if (!gl_bind_cached(gl_bind_kind_texture, tex_index, data.texture->get_gl_texture())) {
+                                glActiveTexture(GL_TEXTURE0 + binding);
+                                glBindTexture(data.texture->get_gl_target(), data.texture->get_gl_texture());
+                            }
                             if (data.sampler) {
-                                data.sampler->bind(binding);
+                                if (!gl_bind_cached(gl_bind_kind_sampler, binding, data.sampler->get_gl_sampler())) {
+                                    glBindSampler(binding, data.sampler->get_gl_sampler());
+                                }
                             }
                         }
                         break;
                         
                     case descriptor_type::storage_image:
                         if (data.texture) {
-                            glBindImageTexture(binding, data.texture->get_gl_texture(), 
-                                             0, GL_FALSE, 0, GL_READ_WRITE, 
-                                             gl_utils::to_gl_internal_format(data.texture->get_format()));
+                            // glBindImageTexture 参数固定（READ_WRITE + 纹理格式），同单元同纹理可安全跳过
+                            if (!gl_bind_cached(gl_bind_kind_image, binding, data.texture->get_gl_texture())) {
+                                glBindImageTexture(binding, data.texture->get_gl_texture(), 
+                                                 0, GL_FALSE, 0, GL_READ_WRITE, 
+                                                 gl_utils::to_gl_internal_format(data.texture->get_format()));
+                            }
                         }
                         break;
                         
@@ -139,7 +194,9 @@ namespace opengl {
                 GLuint block_index = glGetUniformBlockIndex(program, name.c_str());
                 if (block_index != GL_INVALID_INDEX) {
                     glUniformBlockBinding(program, block_index, m_next_binding);
-                    glBindBufferBase(GL_UNIFORM_BUFFER, m_next_binding, buffer->get_gl_buffer());
+                    if (!gl_bind_cached(gl_bind_kind_uniform_buffer, m_next_binding, buffer->get_gl_buffer())) {
+                        glBindBufferBase(GL_UNIFORM_BUFFER, m_next_binding, buffer->get_gl_buffer());
+                    }
                     m_next_binding++;
                 }
             }
@@ -149,10 +206,15 @@ namespace opengl {
             GLint location = glGetUniformLocation(program, name.c_str());
             if (location >= 0) {
                 glProgramUniform1i(program, location, m_next_texture_unit);
-                glActiveTexture(GL_TEXTURE0 + m_next_texture_unit);
-                texture->bind(m_next_texture_unit);
+                const uint64_t tex_index = (uint64_t(texture->get_gl_target()) << 32) | m_next_texture_unit;
+                if (!gl_bind_cached(gl_bind_kind_texture, tex_index, texture->get_gl_texture())) {
+                    glActiveTexture(GL_TEXTURE0 + m_next_texture_unit);
+                    texture->bind(m_next_texture_unit);
+                }
                 if (sampler) {
-                    sampler->bind(m_next_texture_unit);
+                    if (!gl_bind_cached(gl_bind_kind_sampler, m_next_texture_unit, sampler->get_gl_sampler())) {
+                        sampler->bind(m_next_texture_unit);
+                    }
                 }
                 m_next_texture_unit++;
             }
@@ -162,7 +224,9 @@ namespace opengl {
             GLuint block_index = glGetProgramResourceIndex(program, GL_SHADER_STORAGE_BLOCK, name.c_str());
             if (block_index != GL_INVALID_INDEX) {
                 glShaderStorageBlockBinding(program, block_index, m_next_ssbo_binding);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, m_next_ssbo_binding, buffer->get_gl_buffer());
+                if (!gl_bind_cached(gl_bind_kind_storage_buffer, m_next_ssbo_binding, buffer->get_gl_buffer())) {
+                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, m_next_ssbo_binding, buffer->get_gl_buffer());
+                }
                 m_next_ssbo_binding++;
             }
         }

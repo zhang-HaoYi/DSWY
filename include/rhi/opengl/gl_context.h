@@ -5,6 +5,7 @@
 #include "../window/rhi_utils.h"
 #include "glew_init.h"
 #include "gl_utils.h"
+#include "gl_descriptor_set.h"  // reset_gl_bind_state（绑定镜像随上下文重建失效）
 #include "../../message/print.hpp"
 
 // GLFW支持条件编译
@@ -233,6 +234,10 @@ namespace opengl {
             glEnable(GL_CULL_FACE);
             glCullFace(GL_BACK);
             glFrontFace(GL_CCW);
+
+            // 清空绑定状态镜像：新上下文的 GL 对象句柄可能与旧上下文复用，
+            // 残留镜像会导致"该绑而未绑"的误跳（测试隔离 / 设备重建场景）
+            reset_gl_bind_state();
 
             m_initialized = true;
             print(MES::_inf, "<OpenGL_Context> OpenGL上下文初始化成功");

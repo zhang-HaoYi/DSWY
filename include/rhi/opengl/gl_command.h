@@ -337,9 +337,15 @@ namespace opengl {
         // 扩展功能：绑定纹理
         void bind_texture(uint32_t unit, gl_texture* texture, gl_sampler* sampler = nullptr) {
             if (texture) {
-                texture->bind(unit);
+                // 图形路径同样登记镜像，避免与计算路径的纹理单元状态不一致
+                const uint64_t tex_index = (uint64_t(texture->get_gl_target()) << 32) | unit;
+                if (!gl_bind_cached(gl_bind_kind_texture, tex_index, texture->get_gl_texture())) {
+                    texture->bind(unit);
+                }
                 if (sampler) {
-                    sampler->bind(unit);
+                    if (!gl_bind_cached(gl_bind_kind_sampler, unit, sampler->get_gl_sampler())) {
+                        sampler->bind(unit);
+                    }
                 }
             }
         }
@@ -347,7 +353,9 @@ namespace opengl {
         // 扩展功能：绑定uniform缓冲区
         void bind_uniform_buffer(uint32_t binding, gl_buffer* buffer) {
             if (buffer) {
-                glBindBufferBase(GL_UNIFORM_BUFFER, binding, buffer->get_gl_buffer());
+                if (!gl_bind_cached(gl_bind_kind_uniform_buffer, binding, buffer->get_gl_buffer())) {
+                    glBindBufferBase(GL_UNIFORM_BUFFER, binding, buffer->get_gl_buffer());
+                }
             }
         }
 
@@ -377,8 +385,11 @@ namespace opengl {
         ) override {
             auto* gl_tex = dynamic_cast<gl_texture*>(tex);
             if (gl_tex) {
-                glActiveTexture(GL_TEXTURE0 + slot);
-                glBindTexture(gl_tex->get_gl_target(), gl_tex->get_gl_texture());
+                const uint64_t tex_index = (uint64_t(gl_tex->get_gl_target()) << 32) | slot;
+                if (!gl_bind_cached(gl_bind_kind_texture, tex_index, gl_tex->get_gl_texture())) {
+                    glActiveTexture(GL_TEXTURE0 + slot);
+                    glBindTexture(gl_tex->get_gl_target(), gl_tex->get_gl_texture());
+                }
             }
         }
 

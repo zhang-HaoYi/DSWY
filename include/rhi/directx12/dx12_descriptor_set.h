@@ -205,6 +205,9 @@ namespace directx12 {
         }
 
     private:
+        // TODO(Task 9 延后)：描述符堆增量分配/池化——当前每个 set 独立创建 shader-visible 堆，
+        // 对齐原生模型应为 device 级大堆 + 槽位增量分配（ring allocator）+ 视图缓存表；
+        // 现先落地"绑定资源未变化跳过堆重写"的脏检查，堆池化留待后续迭代。
         void create_descriptor_heaps(dx12_descriptor_set_layout* layout) {
             uint32_t cbv_srv_uav_count = layout->get_cbv_srv_uav_count();
             uint32_t sampler_count = layout->get_sampler_count();
@@ -309,6 +312,16 @@ namespace directx12 {
         }
 
         void update_descriptor_heaps() {
+            // 视图缓存脏检查：若所有绑定的资源与上次 update 完全一致（典型：训练循环
+            // 重复绑定同一批 buffer），跳过整个堆重写——Create*View 是较重的驱动调用，
+            // 绑定资源未变化时堆内容无需重建
+            const uint64_t fp = compute_binding_fingerprint();
+            if (fp == m_last_update_fingerprint) {
+                print(MES::_log, "<DX12_DS> 绑定资源未变化，跳过描述符堆重写");
+                return;
+            }
+            m_last_update_fingerprint = fp;
+
             uint32_t cbv_srv_uav_index = 0;
             uint32_t sampler_index = 0;
             uint32_t storage_buf_created = 0;
@@ -452,6 +465,26 @@ namespace directx12 {
             }
         }
 
+        // 绑定资源指纹：对全部绑定（binding、类型、资源指针）做滚动哈希，
+        // 用于判断本次 write 的资源集合与上次 update 是否一致
+        uint64_t compute_binding_fingerprint() const {
+            uint64_t h = 0;
+            for (const auto& [binding, d] : m_bindings) {
+                const void* res_ptr = d.buffer
+                    ? static_cast<const void*>(d.buffer)
+                    : d.staging_buffer ? static_cast<const void*>(d.staging_buffer)
+                    : d.texture ? static_cast<const void*>(d.texture)
+                    : d.texture_view ? static_cast<const void*>(d.texture_view)
+                    : d.sampler ? static_cast<const void*>(d.sampler)
+                    : nullptr;
+                h = h * 1315423911ull
+                  + (static_cast<uint64_t>(binding) << 8)
+                  + static_cast<uint64_t>(d.type)
+                  + (reinterpret_cast<uint64_t>(res_ptr) >> 4);
+            }
+            return h;
+        }
+
         D3D12_SRV_DIMENSION get_srv_dimension(texture_type type) {
             switch (type) {
                 case texture_type::texture_2d:
@@ -495,6 +528,8 @@ namespace directx12 {
         ComPtr<ID3D12DescriptorHeap> m_sampler_heap;
         UINT m_cbv_srv_uav_increment = 0;
         UINT m_sampler_increment = 0;
+        // 最近一次 update 的资源指纹（视图缓存脏检查用）
+        uint64_t m_last_update_fingerprint = 0;
     };
 
     class dx12_descriptor_pool : public descriptor_pool {
