@@ -2,12 +2,20 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.17.0
-**更新日期**: 2026-08-19
+**版本**: 1.13.12
+**更新日期**: 2026-08-20
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-20] - GL 加速链优化收官：真 GEMM + RHI 资源池 + 命令批处理 + P0 修复
+- 🚀 **T13 真 GEMM**（6c2a79d）：im2col + tile GEMM 两阶段 shader，小特征图/1x1 直卷特判，统一 16M 元素分块调度器（大图/TDR 保护全覆盖 forward/backward）
+- 🚀 **T14 RHI Buffer 池**（02ce2eb）：2 幂分桶复用 + 提交序号退役队列 + 延迟释放，gpu_tensor 分配走池（GL 落地，DX12 接口对齐延后）
+- 🚀 **T15 Descriptor 池 + 绑定缓存**（c678612）：GL 绑定状态镜像缓存（跨 dispatch 跳过重复 bind）、descriptor_set 按指纹复用、DX12 视图脏检查
+- 🚀 **T16 命令批处理**（22888d1）：compute 路径接入 command_queue，训练链 forward/backward/参数更新三分批，批尾统一同步（glFinish 每算子→每批）
+- 🐛 **P0 修复**（bb68a44）：GL 训练 loss 恒定（22.30）根因 = 命令批处理空批次 flush 丢失 recorder 录制状态（SPPF 多次 download 后 head 层 dispatch 静默丢弃）——修复后 **GL loss 7.30 收敛**（用户大学习率配置基线 7.22）
+- ✅ 回归：test_gl_layer_consistency 12/12、test_all_gpu GL/DX12 16/16、test_gl_command_batch（新隔离测试）6/6、test_rhi_buffer_pool 3/3
 
 ### [2026-08-19] - bitmap_manager 滑动窗口平滑
 - 🚀 **动态负载平滑**：`bitmap_manager::pending_intra_avg()` 5次采样环形缓冲，削减决策用均值（稳），恢复用瞬时值（快）
@@ -762,10 +770,12 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.8.2 (2026-07-19)
+**最新版本**: 1.13.12 (2026-08-20)
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-08-20 | **GL 加速链优化收官（T13-T16 + P0 修复）** — 真 GEMM（im2col+tile shader + 16M 统一分块）、RHI Buffer 池 + Descriptor 池 + 绑定缓存、命令批处理（glFinish 每算子→每批）；修复批处理空批次丢失 recorder 录制状态导致的 GL 训练 loss 恒定（22.30→7.30 收敛）；新增 test_gl_command_batch 隔离测试 |
+| 2026-08-19 | **bitmap_manager 滑动窗口平滑 v1.17.0** — pending_intra_avg() 5 次采样均值削减/瞬时恢复，dag_scheduler 同步平滑 |
 | 2026-07-18 | **Docker IPC 设计与实现** — 新增 `mylib_docker` 库，实现 Docker 命令构建、传输与执行，Linux 完整实现，Windows 空 API 桩，统一接口；新增命令注入防护与 sudo 危险命令过滤 |
 | 2026-07-15 | **DX12 Compute Shader 全零输出根因修复** — `download_buffer_from_gpu` 改从 readback buffer 读取，`set_push_constants` 补齐 4 个值，无 cbuffer 时不传根常量；新增 `test_rhi_dx12.cpp` 集成测试 |
 | 2026-07-13 | **DX12 Compute Shader 全零问题诊断** — fence 同步竞争修复、shader 边界保护、GPU 诊断日志系统；问题缩小到命令列表提交/GPU fence 同步执行层 |
@@ -952,6 +962,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 | 阶段 | 状态 | 说明 |
 |------|------|------|
+| GL 加速链优化（11 任务计划） | ✅ 完成 | T1-T11 全落地：逐层一致性测试基建、BN batch stats、激活导数对齐、SPPF/DETECT 数据流、开销清扫、C2F/SPPF 显存驻留（GL loss 5.80 vs CPU 5.88 1.4%）、真 GEMM+大图保护、Buffer/Descriptor 池、命令批处理；**P0 修复**（批处理空批次丢 recorder，GL loss 22.30→7.30）；回归 43+6 用例全绿 |
 | AI 客户端框架 v2 | ✅ 完成 | 5 后端统一 HTTPS、SSE 解析器、LRU 缓存、并发池、注册式工厂 |
 | RHI 抽象去后端词汇 | ✅ 完成 | Step 9-10：GPU 后端隔离、字形图集、公有头 GL 泄漏修复 |
 | Window UI 审查修复 | ✅ 完成 | P0-P3 共 20+ 项：布局引擎、Sidebar、控件 API 重构、Mock 渲染器 |

@@ -927,3 +927,45 @@ GL loss 收敛差距缩小到 < 3%（22.5 vs 21.9）。速度变慢（33.4s vs 2
 - **C2F GPU 常驻路径性能瓶颈**：每个 conv 多一轮 download+CPU BN+upload，总开销约 50% 额外时间。优化方向：(1) 恢复 fused shader 但补充计算 batch 统计量保存到 BN 层；(2) 仅保存 batch_mean/batch_var 到 BN 层，不保存 normalized/std_dev（backward 时重算）
 - maxpool/concat/upsample 走已有 GPU shader（已实现）
 - 内存池容器化：每层独立预分配函数（从 DAG prepare_fn 抽离）
+
+---
+
+## 十六、GL 加速链优化收官（2026-08-19 ~ 2026-08-20）
+
+> 计划：docs/compose/plans/2026-08-19-gl-chain-optimization.md（11 任务三阶段）；设计：docs/compose/specs/2026-08-19-gl-chain-optimization-design.md
+> 阶段报告：docs/compose/reports/2026-08-19-gl-chain-optimization-report.md
+
+### 目标
+
+按 CPU 路径公式（用户确认"验证完全正确"）修复并优化 GL 链公式；GL 朴素实现→深度优化（大图/TDR 保护）；扩展更多路径的 GL 实现；底层 RHI 优化 Buffer/Descriptor 延时释放。验收 = 逐层测试矩阵 <1e-4 + GL/CPU loss 差距 ≤5% + 性能 4 图一轮 ≤ CPU 的 1/3。
+
+### 落地内容
+
+| 任务 | 提交 | 要点 |
+|------|------|------|
+| T1-T6 阶段0 数学对齐 | 2ee4590/0d6e432/.../32fced6 | 逐层一致性测试基建、BN batch stats、激活导数（ReLU6 上界/SiLU）、SPPF/DETECT 数据流+batch 维度、开销清扫、C2F/SPPF 显存驻留（GL loss 5.80 vs CPU 5.88，1.4%）+ col2im 数学修正 + 层间梯度裁剪对齐 |
+| T7 真 GEMM + 大图保护 | 6c2a79d | im2col+tile shader（conv2d_gemm_tiled_gl.h 两阶段）、小特征图（≤64²）/1x1 直卷特判、统一 16M 分块调度器（tiling_dispatcher.h，backward 全算子分块、大图防 TDR） |
+| T8 Buffer 池 + 延迟释放 | 02ce2eb | buffer_pool.h 抽象 + gl_buffer_pool.h（2 幂分桶、提交序号退役队列）、gpu_tensor 分配走池（DX12 接口对齐延后）；test_rhi_buffer_pool 3/3 |
+| T9 Descriptor 池 + 绑定缓存 | c678612 | GL 绑定状态镜像缓存（跨 dispatch 跳过重复 bind）、descriptor_set 按 (shader+布局+资源指针) 指纹复用、DX12 视图脏检查 |
+| T10 命令批处理 | 22888d1 | compute 接入 command_queue，训练链 forward/backward/参数更新三分批、批尾统一同步（glFinish 每算子→每批）、BN running stats 延迟队列批尾统一执行 |
+| T11 最终回归 + P0 修复 | 623e410/bb68a44 | 回归矩阵 43+6 全绿；**P0 修复**（见下） |
+
+### P0 修复：GL 训练 loss 恒定（2026-08-20，bb68a44）
+
+**现象**：T13-T16 后 GL 10 轮 loss 逐字节恒定 22.303930（权重未更新），T6 后 GL 5.80 收敛正常。
+
+**定位**（二分实验 + 分层诊断）：
+1. 全禁用批处理 → loss 恢复；仅 forward 批 → 恒定；仅 backward 批 → 收敛（6.17）→ 锁定 forward 批
+2. 隔离测试（test_gl_command_batch，RHI 批处理 6 用例）GL 全 PASS → RHI 批处理核心正确
+3. 层输出诊断：li=10 起全零 → SPPF 输出正常 → **UPSAMPLE 输出全零**（断点）
+
+**根因**：compute_shader.h 命令批处理空批次快速路径在 flush（keep_recording）场景未重建 recorder——atch_recorder_.end() 后 is_recording_ 停在 false。SPPF 连续 6 次 download 触发多次 flush，第 2 次起为空批次直接 return，之后 UPSAMPLE/CONCAT/head C2F 的 ecord_custom 被 is_recording_ 检查**全部静默丢弃** → head 输出全零 → 梯度失效 → loss 恒定。
+
+**修复**：空批次 flush 场景 atch_recorder_.begin() 重建 recorder + batch 执行后清空 descriptor_set 缓存（池化缓冲退役复用需失效）。
+
+**验证**：GL loss 22.30（恒定）→ **7.30（epoch 10 收敛）**；回归矩阵全绿（一致性 12/12、test_all_gpu GL/DX12 16/16、test_gl_command_batch 6/6、test_rhi_buffer_pool 3/3）。
+
+### 遗留
+
+- **DX12 命令批处理路径不执行**：consume_batch 在未 begin() 的 batch_cmd_buffer_ 上执行命令（GL 立即模式容忍、DX12 命令列表未 Open），DX12 适配时修复
+- SPPF 最少传输（forward 11 次下载违反"GPU 层不下载"）、GPU 路径 BN γ/β 梯度丢失、test_yolov8 退出 teardown 崩溃（既有）

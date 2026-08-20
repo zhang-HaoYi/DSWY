@@ -6,15 +6,16 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.13.11 (2026-08-19) |
-| 活跃开发 | **GL加速链数据流修复**：backward 数学链完整化（Act→BN→Conv + batch stats），GPU链梯度累加，DETECT/SPPF backward 复用 forward 数据，backward 剥离 workspace，GL 训练可跑通（4图一轮 32s < CPU 40s） |
+| 最新版本 | 1.13.12 (2026-08-20) |
+| 活跃开发 | **GL加速链优化收官**：11 任务计划全落地（真 GEMM + 大图保护 / Buffer 池 / Descriptor 池 / 命令批处理），P0（GL 训练 loss 恒定）已修复——根因 = 批处理空批次 flush 丢失 recorder 录制状态，SPPF 多次 download 后 head 层 dispatch 静默丢弃；GL loss 22.30（恒定）→ 7.30（收敛） |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
-| 已知问题 | **GL loss 收敛差距待多轮验证**：GL 4batch 一轮 32s（CPU 40s），首次反超 CPU；收敛差距待 50 轮训练验证 |
+| 已知问题 | **DX12 命令批处理路径不执行**（consume_batch 在未 begin 的 cmd buffer 上执行命令，DX12 命令列表未 Open；DX12 不着色器暂不影响，待适配时修）；SPPF 最少传输（forward 11 次下载违反约束）、GPU 路径 BN γ/β 梯度丢失、test_yolov8 退出阶段 teardown 崩溃（既有） |
 
 ## 当前里程碑
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **GL 加速链优化（11 任务计划）** | ✅ | **T13 真 GEMM**：im2col+tile shader（conv2d_gemm_tiled_gl.h）、小特征图/1x1 直卷特判、统一 16M 分块调度器（tiling_dispatcher.h，大图保护全覆盖）；**T14 Buffer 池**：buffer_pool.h + gl_buffer_pool.h（2 幂分桶 + 提交序号退役队列），gpu_tensor 分配走池；**T15 Descriptor 池**：GL 绑定状态镜像缓存 + descriptor_set 指纹复用 + DX12 视图脏检查；**T16 命令批处理**：compute 接入 command_queue，训练链 forward/backward/参数更新三分批、批尾统一同步；**P0 修复**（bb68a44）：批处理空批次 flush 丢 recorder 录制状态（SPPF 6 次 download 后 UPSAMPLE/CONCAT/head C2F dispatch 静默丢弃→head 全零→loss 恒定）+ descriptor_set 缓存随池退役失效；GL loss 22.30→7.30；新增 test_gl_command_batch 隔离测试 6/6 |
 | **AI网络模块32字节内存对齐重构** | ✅ | **aligned_allocator**：32字节对齐分配器模板，MSVC/POSIX双平台，含rebind和类型别名；**全面aligned_vector替换**：conv2d/dense/batch_norm/optimizer/loss + YOLOv8兼容层（c2f/sppf/detect_head/concat/upsample/yolov8_network）所有计算向量改为aligned_vector；**GEMM/im2col对齐检测**：运行时检测数据对齐状态，对齐时用load_ps/store_ps，否则回退loadu_ps/storeu_ps；**GPU路径边界转换**：compatible_gpu_manager API保持std::vector，边界处临时复制 |
 | **GL Forward GPU常驻路径** | 🟡 | **forward_gpu_sequential**：逐层串行，CONV走GPU GEMM+CPU BN/Activation（避免fused shader跳过bn->forward导致backward crash），非CONV层（C2F/SPPF/UPSAMPLE/CONCAT/DETECT）走GPU dispatch；**已修复6个crash根因**：off-by-one（resolve_from_index双重+1）、workspace未填充、output尺寸覆盖、C2F GPU常驻workspace状态丢失、BN backward normalized/std_dev为空、**batch>1时MaxPool/Concat/Upsample着色器缺少batch维度导致CV2输入大小不匹配**（着色器+Dispatcher添加batch参数，plane=b*IC+ic索引）；**C2F GPU常驻路径**：bottleneck_block和c2f_layer的forward_gpu_resident每个conv执行后保存full_input/full_output到成员变量；**性能问题**：CPU 20.7s vs GL 33.4s（C2F每个conv多一轮download+CPU BN+upload）；GL loss收敛差距<3%（22.5 vs 21.9） |
 | **RHI-GL AI网络Backward GPU加速** | ✅ | **gpu_backward_dispatcher**：新建backward分块调度器，支持所有backward操作GPU加速；**TDR防护**：通用元素数阈值分块策略（16M元素/块）；**着色器文件夹重构**：`include/AI/network/gpu/shaders/`独立文件管理；**gpu_backend重命名**：`gpu_backend`→`gpu_device_manager`，保留deprecated别名；**RHI直连路径**：backward dispatcher直接使用RHI设备；**GL uniform命名约束修复**：所有着色器uniform改为`push_constant_1_N`格式（与DX12 push constants同类根因），shader_registry.h和06章文档记录约束 |
