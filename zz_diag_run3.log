@@ -1,0 +1,52 @@
+[diag] enter main
+[49696] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49696] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49696] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49696] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49696] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49696] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49696] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49696] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49696] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+[49696] [32m|INF|[37m<GPU_Dispatcher> GPU dispatcher初始化成功
+[49696] [32m|INF|[37m<Compatible_GPU> GPU dispatcher初始化成功
+[49696] [32m|INF|[37m<GPU_Backward_Dispatcher> 初始化成功, backend=2
+[49696] [32m|INF|[37m<Compatible_GPU> backward GPU加速已启用
+[49696] [32m|INF|[37m<GPU_Forward_Dispatcher> 初始化成功, backend=2
+[49696] [32m|INF|[37m<Compatible_GPU> forward GPU加速已启用
+[49696] [32m|INF|[37m<Compatible_GPU> GPU后端初始化成功: OpenGL
+[diag] init done, gpu=1
+案例A: B=1 IC=2 OC=3 H=16 W=16 K=3 S=2 P=1 OH=8 OW=8
+[PASS] A grad_input max_diff=2.980232e-08 rmse=3.893848e-09 idx=93 a=0.000000 e=0.000000
+[PASS] A grad_weights max_diff=2.384186e-07 rmse=6.835555e-08 idx=2 a=0.000000 e=0.000000
+[PASS] A grad_bias max_diff=5.960464e-07 rmse=4.420399e-07 idx=2 a=0.000000 e=0.000000
+案例B: B=1 IC=3 OC=16 H=32 W=32 K=3 S=2 P=1 OH=16 OW=16
+[PASS] B grad_input max_diff=1.788139e-07 rmse=1.692717e-08 idx=939 a=0.000000 e=0.000000
+[PASS] B grad_weights max_diff=4.768372e-07 rmse=5.941355e-08 idx=25 a=0.000000 e=0.000000
+[PASS] B grad_bias max_diff=2.861023e-06 rmse=1.315697e-06 idx=0 a=0.000000 e=0.000000
+案例C: B=1 IC=16 OC=32 H=64 W=64 K=3 S=2 P=1 OH=32 OW=32
+[PASS] C grad_input max_diff=4.768372e-07 rmse=3.545069e-08 idx=51909 a=0.000000 e=0.000000
+[FAIL] C grad_weights max_diff=6.572490e+00 rmse=1.717675e+00 idx=2204 a=10.179121 e=3.606631
+[FAIL] C grad_bias max_diff=1.822333e+01 rmse=7.781880e+00 idx=9 a=-28.223331 e=-10.000000
+结果: A_gi=OK A_dw=OK A_db=OK
+[PASS] D bn grad_input max_diff=5.960464e-08 rmse=1.075497e-08 idx=39 a=0.000000 e=0.000000
+[PASS] E forward 输出 max_diff=4.768372e-07 rmse=4.677619e-08 idx=6401 a=0.000000 e=0.000000
+[PASS] E backward grad_input max_diff=2.682209e-06 rmse=2.456171e-07 idx=3695 a=0.000000 e=0.000000
+[FAIL] E conv[0] dw max_diff=2.210400e+01 rmse=7.500610e+00 idx=63 a=-32.104004 e=-10.000000
+[FAIL] E conv[1] dw max_diff=1.173691e+01 rmse=3.950062e+00 idx=1 a=21.736910 e=10.000000
+[FAIL] E conv[2] dw max_diff=6.635975e+00 rmse=1.784227e+00 idx=2 a=-16.635975 e=-10.000000
+[FAIL] E conv[3] dw max_diff=8.290945e+00 rmse=3.360579e+00 idx=1 a=18.290945 e=10.000000
+[FAIL] E conv[4] dw max_diff=6.140177e+00 rmse=1.557586e+00 idx=103 a=-16.140177 e=-10.000000
+[FAIL] E conv[5] dw max_diff=6.873867e+01 rmse=1.715291e+01 idx=13 a=78.738670 e=10.000000
+案例F: B=1 IC=16 OC=32 H=32 W=32 K=3 S=2 P=1 OH=16 OW=16
+[PASS] F grad_input max_diff=4.172325e-07 rmse=3.466810e-08 idx=1577 a=0.000000 e=0.000000
+[FAIL] F grad_weights max_diff=1.664386e-01 rmse=4.489640e-02 idx=2800 a=-4.814993 e=-4.648554
+[FAIL] F grad_bias max_diff=3.580379e-01 rmse=1.854294e-01 idx=25 a=10.358038 e=10.000000
+案例G: B=1 IC=16 OC=8 H=64 W=64 K=3 S=2 P=1 OH=32 OW=32
+[PASS] G grad_input max_diff=1.192093e-07 rmse=9.686905e-09 idx=7673 a=0.000000 e=0.000000
+[FAIL] G grad_weights max_diff=2.067797e+00 rmse=6.119327e-01 idx=673 a=-9.122456 e=-7.054658
+[FAIL] G grad_bias max_diff=2.931107e+00 rmse=1.594354e+00 idx=5 a=12.931107 e=10.000000
+[0m[49696] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49696] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49696] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[49696] [32m|INF|[37m<Compatible_GPU> GPU后端已关闭

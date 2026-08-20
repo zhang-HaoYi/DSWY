@@ -1,0 +1,303 @@
+Force using OpenGL backend
+=== GPU All-in-One Test Suite ===
+Registered 2 backend(s)
+[ RUN      ] gpu_test_fixture.matmul_basic
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- MatMul 2x2 Basic ---
+  backend=OpenGL
+  C[0..3]: 19 22 43 50 
+  >> PASS (matmul)
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.matmul_basic
+[ RUN      ] gpu_test_fixture.elementwise_add
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- Elementwise Add ---
+  backend=OpenGL
+  >> PASS
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.elementwise_add
+[ RUN      ] gpu_test_fixture.elementwise_mul
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- Elementwise Multiply ---
+  backend=OpenGL
+  >> PASS
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.elementwise_mul
+[ RUN      ] gpu_test_fixture.relu_activation
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- ReLU Activation ---
+  backend=OpenGL
+  >> PASS
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.relu_activation
+[ RUN      ] gpu_test_fixture.sigmoid_activation
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- Sigmoid Activation ---
+  backend=OpenGL
+  >> PASS
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.sigmoid_activation
+[ RUN      ] gpu_test_fixture.tanh_activation
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- Tanh Activation ---
+  backend=OpenGL
+  >> PASS
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.tanh_activation
+[ RUN      ] gpu_test_fixture.conv2d_basic
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- Conv2d Basic ---
+  backend=OpenGL  input=1x3x8x8  kernel=3x3  padding=SAME
+  input[0..5]: -0.25092 0.593086 0.901429 -0.63313 0.463988 0.559382 
+  output[0..5]: 0 0 0 0 0 0 
+  [output]  elements=192  max_diff=4.87e+00  @idx=12  cpu=4.872332  gpu=0.000000
+  [output]  cpu[0..3]: 0.762221 -0.454768 1.809315 -0.340347 
+  [output]  gpu[0..3]: 0.000000 0.000000 0.000000 0.000000 
+  >> SKIP (GPU output all zeros - known DX12 issue)
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+  Mismatch at index 0: 0.762221 vs 0 (diff=0.762221)
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.conv2d_basic
+[ RUN      ] gpu_test_fixture.max_pool2d
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- MaxPool2d ---
+  backend=OpenGL  input=1x2x8x8  pool=2  padding=SAME
+  >> GPU dispatch requires specialized method, using backend API
+  >> PASS (shader loaded)
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.max_pool2d
+[ RUN      ] gpu_test_fixture.conv2d_backward_shader_load
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- Conv2d Backward Shader ---
+  shader loaded: 3968 bytes
+  >> PASS (shader loaded)
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.conv2d_backward_shader_load
+[ RUN      ] gpu_test_fixture.maxpool_backward_shader_load
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- MaxPool Backward Shader ---
+  shader loaded: 1748 bytes
+  >> PASS (shader loaded)
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.maxpool_backward_shader_load
+[ RUN      ] gpu_test_fixture.activation_backward_shader_load
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- Activation Backward Shader ---
+  shader loaded: 2266 bytes
+  >> PASS (shader loaded)
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.activation_backward_shader_load
+[ RUN      ] gpu_test_fixture.batchnorm_backward_shader_load
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- BatchNorm Backward Shader ---
+  shader loaded: 1799 bytes
+  >> PASS (shader loaded)
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.batchnorm_backward_shader_load
+[ RUN      ] gpu_test_fixture.matmul_backward_shader_load
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- MatMul Backward Shader ---
+  shader loaded: 932 bytes
+  >> PASS (shader loaded)
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.matmul_backward_shader_load
+[ RUN      ] gpu_test_fixture.all_forward_shaders_load
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- All Forward Shaders Load ---
+  backend=OpenGL
+  >> PASS
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.all_forward_shaders_load
+[ RUN      ] gpu_test_fixture.all_backward_shaders_load
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- All Backward Shaders Load ---
+  backend=OpenGL
+  >> PASS
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.all_backward_shaders_load
+[ RUN      ] gpu_test_fixture.benchmark_matmul
+[49516] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[49516] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[49516] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[49516] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[49516] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+
+--- Benchmark MatMul ---
+  MatMul 256x256: 4.09e+00 ms
+  >> PASS
+[49516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[49516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[49516] [32m|INF|[37m<AI_GPU_Backend> GPU后端已关闭
+[       OK ] gpu_test_fixture.benchmark_matmul
+
+[==========] 16 tests ran
+[  PASSED  ] 16
+[0m

@@ -1,0 +1,27 @@
+
+[ UNHANDLED EXCEPTION ]
+  [0] UnhandledExceptionFilter
+  [1] strncpy
+  [2] _C_specific_handler
+  [3] _chkstk
+  [4] RtlLocateExtendedFeature
+  [5] KiUserExceptionDispatcher
+  [6] std::_Tree<std::_Tmap_traits<std::basic_string<char,std::char_traits<char>,std::allocator<char> >,std::basic_ofstream<char,std::char_traits<char> >,std::less<std::basic_string<char,std::char_traits<char>,std::allocator<char> > >,std::allocator<std::  [7] std::_Tree<std::_Tmap_traits<std::basic_string<char,std::char_traits<char>,std::allocator<char> >,std::basic_ofstream<char,std::char_traits<char> >,std::less<std::basic_string<char,std::char_traits<char>,std::allocator<char> > >,std::allocator<std::  [8] std::_Tree<std::_Tmap_traits<std::basic_string<char,std::char_traits<char>,std::allocator<char> >,std::basic_ofstream<char,std::char_traits<char> >,std::less<std::basic_string<char,std::char_traits<char>,std::allocator<char> > >,std::allocator<std::  [9] MES::LogFileManager::archive_log_by_type
+         (E:\文档\work_space\C++\My_lib\src\message\print.c:451)
+  [10] MES::LogFileManager::archive_all_logs_on_startup
+         (E:\文档\work_space\C++\My_lib\src\message\print.c:441)
+  [11] MES::LogFileManager::initialize
+         (E:\文档\work_space\C++\My_lib\src\message\print.c:138)
+  [12] MES::LogFileManager::add_log
+         (E:\文档\work_space\C++\My_lib\src\message\print.c:182)
+  [13] print
+         (E:\文档\work_space\C++\My_lib\src\message\print.c:770)
+  [14] runtime::thread_pool::worker_loop
+         (E:\文档\work_space\C++\My_lib\src\runtime\thread_pool.c:180)
+  [15] std::invoke<void (__cdecl runtime::thread_pool::*)(bool,unsigned __int64),runtime::thread_pool *,bool,unsigned __int64>
+         (D:\Visual Studio\VC\Tools\MSVC\14.51.36231\include\type_traits:1817)
+  [16] std::thread::_Invoke<std::tuple<void (__cdecl runtime::thread_pool::*)(bool,unsigned __int64),runtime::thread_pool *,bool,unsigned __int64>,0,1,2,3>
+         (D:\Visual Studio\VC\Tools\MSVC\14.51.36231\include\thread:61)
+  [17] register_onexit_function
+  [18] BaseThreadInitThunk
+  [19] RtlUserThreadStart

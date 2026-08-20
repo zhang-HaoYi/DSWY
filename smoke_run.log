@@ -1,0 +1,88 @@
+[49144] [32m|INF|[37m================================================
+[49144] [32m|INF|[37m  YOLOv8 三后端训练对比测试（debug::test 框架）
+[49144] [32m|INF|[37m================================================
+[49144] [32m|INF|[37m  使用 debug::test 框架运行
+[49144] [32m|INF|[37m  崩溃时将自动捕获堆栈调用信息
+[49144] [32m|INF|[37m================================================
+[ RUN      ] yolov8_fixture.three_backend_compare
+[49144] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64
+[49144] [32m|INF|[37m<test_yolov8> 物理线程池已初始化，核心线程数: 32
+[49144] [32m|INF|[37m  [TEST] 后端对比测试
+[49144] [32m|INF|[37m
+--- 开始训练: cpu ---
+[49144] [32m|INF|[37m<Network> Network subsystem initialized
+[49144] [32m|INF|[37m===== 黑盒训练器启动 =====
+[49144] [32m|INF|[37m  模型: yolov8_cpu
+[49144] [32m|INF|[37m  设备: cpu
+[49144] [32m|INF|[37m  轮数: 10
+[49144] [32m|INF|[37m  输出: E:\文档\work_space\C++\My_lib\build\tests\Debug\res\models\yolov8_cpu
+[49144] [32m|INF|[37m初始化设备: cpu
+[49144] [32m|INF|[37m实际生效设备: CPU（纯 CPU 模式，不初始化 GPU）
+[49144] [32m|INF|[37m开始加载 YAML...
+[49144] [32m|INF|[37mYOLOv8模型配置加载完成: 1 类别, backbone: 10 层, head: 13 层
+[49144] [32m|INF|[37mYAML 加载完成: nc=1, backbone=10层, head=13层
+[49144] [32m|INF|[37m开始加载数据集...
+[49144] [32m|INF|[37m加载数据集: E:\下载\123.ndjson
+[49144] [32m|INF|[37m缓存命中，直接加载已转换数据集: E:\文档\work_space\C++\My_lib\build\tests\Debug\res\datasets\123\annotations\instances.json
+[49144] [32m|INF|[37mCOCO 加载完成: 1 个标注
+[49144] [32m|INF|[37m数据集加载成功: 1 个样本
+[49144] [32m|INF|[37m构建 YOLOv8 网络: nc=1, backbone=10层, head=13层
+[49144] [32m|INF|[37m网络构建完成
+[49144] [32m|INF|[37m===== YOLOv8 网络结构 =====
+[49144] [32m|INF|[37m  输入: [3, 640, 640]
+[49144] [32m|INF|[37m  类别数: 1
+[49144] [32m|INF|[37m  层数: 23
+[49144] [32m|INF|[37m  参数量: 49468160
+[49144] [32m|INF|[37m  [0] Conv (from: -1)
+[49144] [32m|INF|[37m  [1] Conv (from: -1)
+[49144] [32m|INF|[37m  [2] C2f (from: -1)
+[49144] [32m|INF|[37m  [3] Conv (from: -1)
+[49144] [32m|INF|[37m  [4] C2f (from: -1)
+[49144] [32m|INF|[37m  [5] Conv (from: -1)
+[49144] [32m|INF|[37m  [6] C2f (from: -1)
+[49144] [32m|INF|[37m  [7] Conv (from: -1)
+[49144] [32m|INF|[37m  [8] C2f (from: -1)
+[49144] [32m|INF|[37m  [9] SPPF (from: -1)
+[49144] [32m|INF|[37m  [10] Upsample (from: -1)
+[49144] [32m|INF|[37m  [11] Concat (from: -1)
+[49144] [32m|INF|[37m  [12] C2f (from: -1)
+[49144] [32m|INF|[37m  [13] Upsample (from: -1)
+[49144] [32m|INF|[37m  [14] Concat (from: -1)
+[49144] [32m|INF|[37m  [15] C2f (from: -1)
+[49144] [32m|INF|[37m  [16] Conv (from: -1)
+[49144] [32m|INF|[37m  [17] Concat (from: -1)
+[49144] [32m|INF|[37m  [18] C2f (from: -1)
+[49144] [32m|INF|[37m  [19] Conv (from: -1)
+[49144] [32m|INF|[37m  [20] Concat (from: -1)
+[49144] [32m|INF|[37m  [21] C2f (from: -1)
+[49144] [32m|INF|[37m  [22] Detect (from: 15)
+[49144] [32m|INF|[37m===========================
+[49144] [32m|INF|[37m缓存命中，直接加载已转换数据集: E:\文档\work_space\C++\My_lib\build\tests\Debug\res\datasets\123\annotations\instances.json
+[49144] [32m|INF|[37mCOCO 加载完成: 1 张图像
+[49144] [32m|INF|[37m===== 开始训练 =====
+[49144] [32m|INF|[37m  轮数: 10, 批次: 1, 学习率: 0.010000
+[49144] [32m|INF|[37m  LR方案: LINEAR_WARMUP → COSINE (warmup=5, cosine=是, final_lr=0.000100)
+[49144] [32m|INF|[37m  梯度裁剪: 7000.000000
+[49144] [32m|INF|[37m  后处理: conf=0.800000, iou=0.700000, max_det=300
+[49144] [32m|INF|[37m  样本数: 1
+[49144] [32m|INF|[37m  验证间隔: 5 轮
+[49144] [32m|INF|[37m  输出目录: E:\文档\work_space\C++\My_lib\build\tests\Debug\res\models\yolov8_cpu
+[49144] [32m|INF|[37m  GEMM 后端: 标量/分块
+[49144] [32m|INF|[37m  并行度: 32 线程 (权重梯度), 32 线程 (输入梯度)
+[ INFO:0@1.339] global registry.impl.hpp:118 cv::highgui_backend::UIBackendRegistry::UIBackendRegistry UI: Enabled backends(4, sorted by priority): GTK(1000); GTK3(990); GTK2(980); WIN32(970) + BUILTIN(WIN32UI)
+[ INFO:0@1.344] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_highgui_gtk4120_64.dll => FAILED
+[ INFO:0@1.345] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_highgui_gtk4120_64.dll => FAILED
+[ INFO:0@1.345] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_highgui_gtk34120_64.dll => FAILED
+[ INFO:0@1.346] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_highgui_gtk34120_64.dll => FAILED
+[ INFO:0@1.346] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_highgui_gtk24120_64.dll => FAILED
+[ INFO:0@1.347] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_highgui_gtk24120_64.dll => FAILED
+[ INFO:0@1.348] global backend.cpp:90 cv::highgui_backend::createUIBackend UI: using backend: WIN32 (priority=970)
+[ INFO:0@1.349] global window_w32.cpp:3002 cv::impl::Win32BackendUI::createWindow OpenCV/UI: Creating Win32UI window: Dataset Preview - streaming (1)
+[ INFO:0@1.413] global registry_parallel.impl.hpp:96 cv::parallel::ParallelBackendRegistry::ParallelBackendRegistry core(parallel): Enabled backends(3, sorted by priority): ONETBB(1000); TBB(990); OPENMP(980)
+[ INFO:0@1.413] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_core_parallel_onetbb4120_64d.dll => FAILED
+[ INFO:0@1.414] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_core_parallel_onetbb4120_64d.dll => FAILED
+[ INFO:0@1.414] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_core_parallel_tbb4120_64d.dll => FAILED
+[ INFO:0@1.415] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_core_parallel_tbb4120_64d.dll => FAILED
+[ INFO:0@1.415] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load E:\??\work_space\C++\My_lib\build\tests\Debug\opencv_core_parallel_openmp4120_64d.dll => FAILED
+[ INFO:0@1.417] global plugin_loader.impl.hpp:67 cv::plugin::impl::DynamicLib::libraryLoad load opencv_core_parallel_openmp4120_64d.dll => FAILED
+[49144] [32m|INF|[37m<AI_SCHEDULER> 调度器已初始化，物理线程数: 32

@@ -1,0 +1,2 @@
+[45864] [32m|INF|[37mhello print test
+[0m

@@ -1,0 +1,189 @@
+[53316] [32m|INF|[37m使用自定义数据集: --debug_filter
+[53316] [32m|INF|[37m================================================
+[53316] [32m|INF|[37m  YOLOv8 三后端训练对比测试（debug::test 框架）
+[53316] [32m|INF|[37m================================================
+[53316] [32m|INF|[37m  使用 debug::test 框架运行
+[53316] [32m|INF|[37m  崩溃时将自动捕获堆栈调用信息
+[53316] [32m|INF|[37m================================================
+[ RUN      ] yolov8_fixture.cpu_train
+[53316] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64
+[53316] [32m|INF|[37m<test_yolov8> 物理线程池已初始化，核心线程数: 32
+[       OK ] yolov8_fixture.cpu_train
+[ RUN      ] yolov8_fixture.dx12_train
+[       OK ] yolov8_fixture.dx12_train
+[ RUN      ] yolov8_fixture.gl_train
+[       OK ] yolov8_fixture.gl_train
+[ RUN      ] yolov8_fixture.three_backend_compare
+[53316] [32m|INF|[37m  [TEST] 后端对比测试
+[53316] [32m|INF|[37m
+--- 开始训练: cpu ---
+[53316] [32m|INF|[37m<Network> Network subsystem initialized
+[53316] [32m|INF|[37m===== 黑盒训练器启动 =====
+[53316] [32m|INF|[37m  模型: yolov8_cpu
+[53316] [32m|INF|[37m  设备: cpu
+[53316] [32m|INF|[37m  轮数: 10
+[53316] [32m|INF|[37m  输出: E:\文档\work_space\C++\My_lib\build\tests\Release\res\models\yolov8_cpu
+[53316] [32m|INF|[37m初始化设备: cpu
+[53316] [32m|INF|[37m实际生效设备: CPU（纯 CPU 模式，不初始化 GPU）
+[53316] [32m|INF|[37m开始加载 YAML...
+[53316] [32m|INF|[37mYOLOv8模型配置加载完成: 1 类别, backbone: 10 层, head: 13 层
+[53316] [32m|INF|[37mYAML 加载完成: nc=1, backbone=10层, head=13层
+[53316] [32m|INF|[37m开始加载数据集...
+[53316] [32m|INF|[37m加载数据集: E:\下载\123.ndjson
+[53316] [32m|INF|[37m缓存命中，直接加载已转换数据集: E:\文档\work_space\C++\My_lib\build\tests\Release\res\datasets\123\annotations\instances.json
+[53316] [32m|INF|[37mCOCO 加载完成: 1 个标注
+[53316] [32m|INF|[37m数据集加载成功: 1 个样本
+[53316] [32m|INF|[37m构建 YOLOv8 网络: nc=1, backbone=10层, head=13层
+[53316] [32m|INF|[37m网络构建完成
+[53316] [32m|INF|[37m===== YOLOv8 网络结构 =====
+[53316] [32m|INF|[37m  输入: [3, 640, 640]
+[53316] [32m|INF|[37m  类别数: 1
+[53316] [32m|INF|[37m  层数: 23
+[53316] [32m|INF|[37m  参数量: 49468160
+[53316] [32m|INF|[37m  [0] Conv (from: -1)
+[53316] [32m|INF|[37m  [1] Conv (from: -1)
+[53316] [32m|INF|[37m  [2] C2f (from: -1)
+[53316] [32m|INF|[37m  [3] Conv (from: -1)
+[53316] [32m|INF|[37m  [4] C2f (from: -1)
+[53316] [32m|INF|[37m  [5] Conv (from: -1)
+[53316] [32m|INF|[37m  [6] C2f (from: -1)
+[53316] [32m|INF|[37m  [7] Conv (from: -1)
+[53316] [32m|INF|[37m  [8] C2f (from: -1)
+[53316] [32m|INF|[37m  [9] SPPF (from: -1)
+[53316] [32m|INF|[37m  [10] Upsample (from: -1)
+[53316] [32m|INF|[37m  [11] Concat (from: -1)
+[53316] [32m|INF|[37m  [12] C2f (from: -1)
+[53316] [32m|INF|[37m  [13] Upsample (from: -1)
+[53316] [32m|INF|[37m  [14] Concat (from: -1)
+[53316] [32m|INF|[37m  [15] C2f (from: -1)
+[53316] [32m|INF|[37m  [16] Conv (from: -1)
+[53316] [32m|INF|[37m  [17] Concat (from: -1)
+[53316] [32m|INF|[37m  [18] C2f (from: -1)
+[53316] [32m|INF|[37m  [19] Conv (from: -1)
+[53316] [32m|INF|[37m  [20] Concat (from: -1)
+[53316] [32m|INF|[37m  [21] C2f (from: -1)
+[53316] [32m|INF|[37m  [22] Detect (from: 15)
+[53316] [32m|INF|[37m===========================
+[53316] [32m|INF|[37m缓存命中，直接加载已转换数据集: E:\文档\work_space\C++\My_lib\build\tests\Release\res\datasets\123\annotations\instances.json
+[53316] [32m|INF|[37mCOCO 加载完成: 1 张图像
+[53316] [32m|INF|[37m===== 开始训练 =====
+[53316] [32m|INF|[37m  轮数: 10, 批次: 1, 学习率: 0.010000
+[53316] [32m|INF|[37m  LR方案: LINEAR_WARMUP → COSINE (warmup=5, cosine=是, final_lr=0.000100)
+[53316] [32m|INF|[37m  梯度裁剪: 7000.000000
+[53316] [32m|INF|[37m  后处理: conf=0.800000, iou=0.700000, max_det=300
+[53316] [32m|INF|[37m  样本数: 1
+[53316] [32m|INF|[37m  验证间隔: 5 轮
+[53316] [32m|INF|[37m  输出目录: E:\文档\work_space\C++\My_lib\build\tests\Release\res\models\yolov8_cpu
+[53316] [32m|INF|[37m  GEMM 后端: AVX2 (SIMD)
+[53316] [32m|INF|[37m  并行度: 32 线程 (权重梯度), 32 线程 (输入梯度)
+[53316] [32m|INF|[37m<AI_SCHEDULER> 调度器已初始化，物理线程数: 32
+[53316] [32m|INF|[37mEpoch 1/10 | batch 1/1 | Loss 26.752567 (box=4.9859 x=2.4116 y=2.5743 cls=1.6169 dfl=20.1499) | 8.9s | lr 0.002000
+[53316] [32m|INF|[37mEpoch 2/10 | batch 1/1 | Loss 23.642731 (box=4.4825 x=2.0380 y=2.4445 cls=0.8968 dfl=18.2635) | 8.6s | lr 0.004000
+[53316] [32m|INF|[37mEpoch 3/10 | batch 1/1 | Loss 17.605749 (box=2.9370 x=1.3729 y=1.5641 cls=0.0966 dfl=14.5722) | 9.1s | lr 0.006000
+[53316] [32m|INF|[37mEpoch 4/10 | batch 1/1 | Loss 25.394842 (box=5.0370 x=2.8758 y=2.1613 cls=2.0292 dfl=18.3286) | 9.0s | lr 0.008000
+[53316] [32m|INF|[37mEpoch 5/10 | batch 1/1 | Loss 20.324268 (box=4.7676 x=2.0776 y=2.6900 cls=0.2591 dfl=15.2975) | 8.2s | lr 0.010000
+[53316] [32m|INF|[37m  [已完成 5/10 轮] val_loss: 8.115387  耗时: 1.51s
+[53316] [32m|INF|[37mEpoch 6/10 | batch 1/1 | Loss 14.328677 (box=3.3942 x=1.0554 y=2.3387 cls=0.2799 dfl=10.6546) | 8.1s | lr 0.009055
+[53316] [32m|INF|[37mEpoch 7/10 | batch 1/1 | Loss 15.013569 (box=4.2556 x=1.9560 y=2.2996 cls=0.3218 dfl=10.4362) | 8.3s | lr 0.006580
+[53316] [32m|INF|[37mEpoch 8/10 | batch 1/1 | Loss 5.225163 (box=0.7670 x=0.3184 y=0.4487 cls=0.3594 dfl=4.0987) | 8.1s | lr 0.003520
+[53316] [32m|INF|[37mEpoch 9/10 | batch 1/1 | Loss 3.159064 (box=0.4220 x=0.0937 y=0.3283 cls=0.4108 dfl=2.3264) | 8.0s | lr 0.001045
+[53316] [32m|INF|[37mEpoch 10/10 | batch 1/1 | Loss 5.824681 (box=1.0943 x=0.4697 y=0.6246 cls=0.4749 dfl=4.2555) | 8.0s | lr 0.000100
+[53316] [32m|INF|[37m  [已完成 10/10 轮] val_loss: 3.012799  耗时: 1.43s
+[53316] [32m|INF|[37m  [模型] 最终模型已保存: E:\文档\work_space\C++\My_lib\build\tests\Release\res\models\yolov8_cpu\yolov8_cpu_final.json
+[53316] [32m|INF|[37m  [日志] 训练日志已保存: E:\文档\work_space\C++\My_lib\build\tests\Release\res\models\yolov8_cpu\yolov8_cpu_training_log.csv
+[53316] [32m|INF|[37m  [训练完成] 最佳结果: epoch=10, loss=3.012799
+[53316] [32m|INF|[37m[损失曲线] 已保存: E:\文档\work_space\C++\My_lib\build\tests\Release\res\models\yolov8_cpu\yolov8_cpu_loss_curve.bmp
+[53316] [32m|INF|[37m===== 训练完成 =====
+[53316] [32m|INF|[37m  最终损失: 5.824681
+[53316] [32m|INF|[37m  最佳损失: 3.159064 (epoch 9)
+[53316] [32m|INF|[37m  总耗时: 87.496048s
+[53316] [32m|INF|[37m
+--- 开始训练: rhi-gl ---
+[53316] [32m|INF|[37m===== 黑盒训练器启动 =====
+[53316] [32m|INF|[37m  模型: yolov8_rhi-gl
+[53316] [32m|INF|[37m  设备: rhi-gl
+[53316] [32m|INF|[37m  轮数: 10
+[53316] [32m|INF|[37m  输出: E:\文档\work_space\C++\My_lib\build\tests\Release\res\models\yolov8_rhi-gl
+[53316] [32m|INF|[37m初始化设备: rhi-gl
+[53316] [32m|INF|[37m已注册 RHI 后端: 2
+[53316] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[53316] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[53316] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[53316] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[53316] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[53316] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[53316] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[53316] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[53316] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+[53316] [32m|INF|[37m<AI_GPU_Compute> GPU计算管理器初始化成功
+[53316] [32m|INF|[37m底层 GPU 计算管理器初始化成功
+[53316] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[53316] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[53316] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[53316] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[53316] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 596.49
+[53316] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[53316] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[53316] [32m|INF|[37m<AI_GPU_Backend> 设备信息: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[53316] [32m|INF|[37m<AI_GPU_Backend> GPU后端初始化成功: OpenGL
+[53316] [32m|INF|[37m<GPU_Dispatcher> GPU dispatcher初始化成功
+[53316] [32m|INF|[37m<Compatible_GPU> GPU dispatcher初始化成功
+[53316] [32m|INF|[37m<GPU_Backward_Dispatcher> 初始化成功, backend=2
+[53316] [32m|INF|[37m<Compatible_GPU> backward GPU加速已启用
+[53316] [32m|INF|[37m<GPU_Forward_Dispatcher> 初始化成功, backend=2
+[53316] [32m|INF|[37m<Compatible_GPU> forward GPU加速已启用
+[53316] [32m|INF|[37m<Compatible_GPU> GPU后端初始化成功: OpenGL
+[53316] [32m|INF|[37m实际生效设备: OpenGL
+[53316] [32m|INF|[37m开始加载 YAML...
+[53316] [32m|INF|[37mYOLOv8模型配置加载完成: 1 类别, backbone: 10 层, head: 13 层
+[53316] [32m|INF|[37mYAML 加载完成: nc=1, backbone=10层, head=13层
+[53316] [32m|INF|[37m开始加载数据集...
+[53316] [32m|INF|[37m加载数据集: E:\下载\123.ndjson
+[53316] [32m|INF|[37m缓存命中，直接加载已转换数据集: E:\文档\work_space\C++\My_lib\build\tests\Release\res\datasets\123\annotations\instances.json
+[53316] [32m|INF|[37mCOCO 加载完成: 1 个标注
+[53316] [32m|INF|[37m数据集加载成功: 1 个样本
+[53316] [32m|INF|[37m构建 YOLOv8 网络: nc=1, backbone=10层, head=13层
+[53316] [32m|INF|[37m网络设备已设置为 GPU
+[53316] [32m|INF|[37m网络构建完成
+[53316] [32m|INF|[37m===== YOLOv8 网络结构 =====
+[53316] [32m|INF|[37m  输入: [3, 640, 640]
+[53316] [32m|INF|[37m  类别数: 1
+[53316] [32m|INF|[37m  层数: 23
+[53316] [32m|INF|[37m  参数量: 49468160
+[53316] [32m|INF|[37m  [0] Conv (from: -1)
+[53316] [32m|INF|[37m  [1] Conv (from: -1)
+[53316] [32m|INF|[37m  [2] C2f (from: -1)
+[53316] [32m|INF|[37m  [3] Conv (from: -1)
+[53316] [32m|INF|[37m  [4] C2f (from: -1)
+[53316] [32m|INF|[37m  [5] Conv (from: -1)
+[53316] [32m|INF|[37m  [6] C2f (from: -1)
+[53316] [32m|INF|[37m  [7] Conv (from: -1)
+[53316] [32m|INF|[37m  [8] C2f (from: -1)
+[53316] [32m|INF|[37m  [9] SPPF (from: -1)
+[53316] [32m|INF|[37m  [10] Upsample (from: -1)
+[53316] [32m|INF|[37m  [11] Concat (from: -1)
+[53316] [32m|INF|[37m  [12] C2f (from: -1)
+[53316] [32m|INF|[37m  [13] Upsample (from: -1)
+[53316] [32m|INF|[37m  [14] Concat (from: -1)
+[53316] [32m|INF|[37m  [15] C2f (from: -1)
+[53316] [32m|INF|[37m  [16] Conv (from: -1)
+[53316] [32m|INF|[37m  [17] Concat (from: -1)
+[53316] [32m|INF|[37m  [18] C2f (from: -1)
+[53316] [32m|INF|[37m  [19] Conv (from: -1)
+[53316] [32m|INF|[37m  [20] Concat (from: -1)
+[53316] [32m|INF|[37m  [21] C2f (from: -1)
+[53316] [32m|INF|[37m  [22] Detect (from: 15)
+[53316] [32m|INF|[37m===========================
+[53316] [32m|INF|[37m缓存命中，直接加载已转换数据集: E:\文档\work_space\C++\My_lib\build\tests\Release\res\datasets\123\annotations\instances.json
+[53316] [32m|INF|[37mCOCO 加载完成: 1 张图像
+[53316] [32m|INF|[37m===== 开始训练 =====
+[53316] [32m|INF|[37m  轮数: 10, 批次: 1, 学习率: 0.010000
+[53316] [32m|INF|[37m  LR方案: LINEAR_WARMUP → COSINE (warmup=5, cosine=是, final_lr=0.000100)
+[53316] [32m|INF|[37m  梯度裁剪: 7000.000000
+[53316] [32m|INF|[37m  后处理: conf=0.800000, iou=0.700000, max_det=300
+[53316] [32m|INF|[37m  样本数: 1
+[53316] [32m|INF|[37m  验证间隔: 5 轮
+[53316] [32m|INF|[37m  输出目录: E:\文档\work_space\C++\My_lib\build\tests\Release\res\models\yolov8_rhi-gl
+[53316] [32m|INF|[37m  GEMM 后端: AVX2 (SIMD)
+[53316] [32m|INF|[37m  并行度: 32 线程 (权重梯度), 32 线程 (输入梯度)
+[53316] [32m|INF|[37mEpoch 1/10 | batch 1/1 | Loss 24.605293 (box=4.7305 x=2.5029 y=2.2277 cls=2.4516 dfl=17.4232) | 25.5s | lr 0.002000

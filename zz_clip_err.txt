@@ -1,0 +1,2 @@
+[diag] enter main
+[diag] init done, gpu=1
