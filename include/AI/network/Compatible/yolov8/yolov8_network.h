@@ -926,12 +926,9 @@ inline void yolov8_network::register_dag_forward_conv(int li,
             auto& ws = this->workspace_[li];
             auto& layer_def = this->layers_[static_cast<size_t>(li)];
             aligned_vector<float> input = this->collect_layer_input(layer_def, li, layer_outputs);
-            // 保存输入到 workspace（供 backward 使用）
             ws.input = input;
-            ws.full_input = input;
             // 准备输出缓冲区
             ws.output.resize(layer_outputs[static_cast<size_t>(li) + 1].size(), 0.0f);
-            ws.full_output = ws.output;
             conv->forward_prepare_batch(input, batch_size, ws.output, ws.col_buffer);
             // 无子任务时直接同步到 layer_outputs
             if (num_subtasks == 0) {
@@ -979,7 +976,6 @@ inline void yolov8_network::register_dag_forward_conv(int li,
                     ws.output[i] = AI::network::core::activate(ws.output[i], conv->act_type);
                 }
                 layer_outputs[static_cast<size_t>(li) + 1] = ws.output;
-                ws.full_output = ws.output;  // 保存完整 batch 输出供 backward 使用
             }
         },
         num_subtasks
@@ -1804,23 +1800,7 @@ inline void yolov8_network::backward_dag(
     // 转换为 aligned_vector 以匹配层接口
     const aligned_vector<float> aligned_grad(current_grad.begin(), current_grad.end());
 
-    // 从 saved_layer_outputs_ 设置 workspace 指针（不拷贝数据，节省 ~1.7GB）
-    if (!saved_layer_outputs_.empty()) {
-        for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
-            size_t li_s = static_cast<size_t>(li);
-            auto& ws = workspace_[li];
-            if (li_s + 1 < saved_layer_outputs_.size()) {
-                ws.saved_output = &saved_layer_outputs_[li_s + 1];
-            }
-            if (li_s < saved_layer_outputs_.size()) {
-                ws.saved_input = &saved_layer_outputs_[li_s];
-            }
-        }
-        print(MES::_log, "[backward_dag] workspace 指针设置完成, size={} saved_layer_outputs.size={}",
-              workspace_.size(), saved_layer_outputs_.size());
-    } else {
-        print(MES::_err, "[backward_dag] saved_layer_outputs_ 为空!");
-    }
+    // backward 直接从 saved_layer_outputs_ 读取，不再设置 workspace 指针
 
     print(MES::_log, "[backward_dag] 开始 batch_size={}", batch_size);
 
@@ -1899,12 +1879,12 @@ inline void yolov8_network::backward_dag(
                         for (int from_idx : lyr.from) {
                             int resolved = this->resolve_from_index(from_idx, li);
                             if (resolved > 0) {
-                                auto& ws = this->workspace_[resolved - 1];
-                                // 优先使用 saved_output 指针（避免拷贝）
-                                if (ws.saved_output) {
-                                    feature_maps.push_back(*ws.saved_output);
+                                int from_li = resolved - 1;
+                                if (from_li >= 0 && from_li + 1 < static_cast<int>(this->saved_layer_outputs_.size())
+                                    && !this->saved_layer_outputs_[static_cast<size_t>(from_li + 1)].empty()) {
+                                    feature_maps.push_back(this->saved_layer_outputs_[static_cast<size_t>(from_li + 1)]);
                                 } else {
-                                    feature_maps.push_back(ws.output);
+                                    feature_maps.push_back(this->workspace_[resolved - 1].output);
                                 }
                             }
                         }
@@ -2459,10 +2439,8 @@ yolov8_network::forward_gpu_sequential(
                         break;
                     }
 
-                    ws.full_input = din;
                     conv->forward(din, batch_size, 1);
                     saved_layer_outputs_.emplace_back(conv->output.begin(), conv->output.end());
-                    ws.full_output = saved_layer_outputs_.back();
                     // 不上传！后层自行决定（设备一致性原则）
                     // gpu_data 保持无效，后层GPU算子会自行从 saved_layer_outputs_ 获取并upload
                     gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::failure(
