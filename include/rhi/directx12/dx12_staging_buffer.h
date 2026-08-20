@@ -2,6 +2,7 @@
 
 #include "../resources.h"
 #include "../types.h"
+#include "../buffer_pool.h"
 #include "dx12_utils.h"
 #include "../../message/print.hpp"
 #include <d3d12.h>
@@ -378,6 +379,28 @@ namespace directx12 {
         ID3D12Device* m_device;
         size_t m_default_size;
         std::vector<std::shared_ptr<dx12_staging_buffer>> m_buffers;
+    };
+
+    // DX12 显存缓冲池（rhi::buffer_pool 接口对齐占位实现）
+    // 落地延后：acquire 返回空缓冲并告警，调用方需回退"直接创建"路径；
+    // 后续接入可复用现有 dx12_staging_buffer_pool 的分配/复用逻辑
+    class dx12_buffer_pool : public rhi::buffer_pool {
+    public:
+        AI::network::gpu::gpu_tensor acquire(size_t size_bytes) override {
+            (void)size_bytes;
+            print(MES::_war, "<DX12_Buffer_Pool> 缓冲池未实现（落地延后），返回空缓冲，调用方回退直接创建");
+            return AI::network::gpu::gpu_tensor{};
+        }
+
+        void release(AI::network::gpu::gpu_tensor /*buf*/) override {
+            // 未实现：空操作
+        }
+
+        void retire_until(uint64_t /*submit_seq*/) override {
+            // 未实现：空操作
+        }
+
+        uint64_t current_submit_seq() const override { return m_submit_seq; }
     };
 
 }

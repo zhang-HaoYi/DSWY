@@ -9,6 +9,8 @@
 // - 性能基准测试
 
 #include "AI/network/gpu/gpu_backend.h"
+#include "rhi/buffer_pool.h"
+#include "rhi/opengl/gl_buffer_pool.h"
 #include <cstring>
 
 namespace AI {
@@ -58,6 +60,12 @@ result<void> gpu_backend::initialize(gpu_backend_type preferred) {
     }
 
     update_device_info();
+
+    // 创建 RHI 显存缓冲池：GL 后端已实现，其余后端暂无实现时保持 nullptr 回退直接创建
+    if (m_backend_type == gpu_backend_type::opengl) {
+        m_buffer_pool = std::make_shared<rhi::opengl::gl_buffer_pool>();
+    }
+
     m_initialized = true;
 
     print(MES::_inf, "<AI_GPU_Backend> GPU后端初始化成功: " + backend_type_to_string(m_backend_type));
@@ -70,6 +78,12 @@ void gpu_backend::shutdown() {
     // 清理着色器缓存
     m_shader_cache.clear();
     m_current_pipeline_key.clear();
+
+    // 退役全部待回收缓冲后释放缓冲池（GL 上下文仍存活，可安全 glDeleteBuffers）
+    if (m_buffer_pool) {
+        m_buffer_pool->retire_until(~uint64_t{0});
+        m_buffer_pool.reset();
+    }
 
     m_dispatcher.reset();
     m_device.reset();
@@ -89,6 +103,15 @@ gpu_buffer gpu_backend::create_buffer(size_t element_count) {
         return buf;
     }
 
+    // 优先走 RHI 缓冲池：复用池化显存，避免每次 dispatch 新建/释放
+    if (m_buffer_pool) {
+        // 当前为同步提交模型（submit_and_wait），所有 dispatch 均已完成，
+        // 可安全退役全部 pending 缓冲，最大化复用
+        m_buffer_pool->retire_until(m_buffer_pool->current_submit_seq());
+        return m_buffer_pool->acquire(buf.size_bytes());
+    }
+
+    // 回退：直接创建暂存缓冲（DX12 等未接入池的后端）
     buf.buffer = m_device->create_staging_buffer(
         buf.size_bytes(),
         rhi::buffer_type::storage,

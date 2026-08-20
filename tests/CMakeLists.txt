@@ -248,6 +248,25 @@ if(OpenCV_FOUND)
 endif()
 add_test(NAME test_gl_layer_consistency COMMAND test_gl_layer_consistency)
 
+# RHI 显存缓冲池测试（Buffer池 + 延迟释放）
+# 注：runtime 模块已有 test_buffer_pool 目标，本测试命名 test_rhi_buffer_pool
+mylib_add_executable(
+    NAME test_rhi_buffer_pool
+    SOURCES test_rhi_buffer_pool.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug_test
+)
+target_link_libraries(test_rhi_buffer_pool PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_rhi_buffer_pool PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_rhi_buffer_pool PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_rhi_buffer_pool PRIVATE USE_GLFW)
+add_test(NAME test_rhi_buffer_pool COMMAND test_rhi_buffer_pool)
+
 # GPU backward tiling测试（TDR防护验证）
 mylib_add_executable(
     NAME test_gpu_backward_tiling

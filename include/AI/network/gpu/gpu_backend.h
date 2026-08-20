@@ -27,6 +27,9 @@
 #include <random>
 #include <cstring>
 
+// RHI 显存缓冲池前向声明（完整定义仅在实现文件中需要，避免 AI→RHI 头循环）
+namespace rhi { class buffer_pool; }
+
 namespace AI {
 namespace network {
 namespace gpu {
@@ -181,6 +184,10 @@ public:
     // 创建缓冲区
     gpu_tensor create_buffer(size_t element_count);
 
+    // 获取 RHI 显存缓冲池（GL 后端启用；DX12 等未接入后端返回 nullptr）
+    // 池化缓冲生命周期：gpu_tensor 析构自动归还，retire_until 确认后复用
+    std::shared_ptr<rhi::buffer_pool> get_buffer_pool() const { return m_buffer_pool; }
+
     // 数据传输
     result<void> upload_to_gpu(gpu_tensor& buf);
     result<void> download_from_gpu(gpu_tensor& buf);
@@ -237,6 +244,9 @@ private:
     // 着色器管线缓存（按名称索引）
     std::unordered_map<std::string, shader_pipeline_cache_entry> m_shader_cache;
     std::string m_current_pipeline_key;  // 当前激活的管线
+
+    // RHI 显存缓冲池：create_buffer 优先走池复用，避免每次 dispatch 新建显存
+    std::shared_ptr<rhi::buffer_pool> m_buffer_pool;
 };
 
 // GPU 层数据
