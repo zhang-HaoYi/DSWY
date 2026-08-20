@@ -522,3 +522,56 @@ void main() {
 2. [ ] 所有 uniform 类型为 `int`（float 用 `intBitsToFloat()` 转换）
 3. [ ] C++ 端 push_constants 向量顺序与 uniform 索引一一对应
 4. [ ] float 值通过 `std::memcpy` 转为 `uint32_t` 传递
+
+---
+
+## 6.6 命令批处理与 RHI 资源池优化（2026-08-20，T13-T16）
+
+GL 加速链优化计划（`docs/compose/plans/2026-08-19-gl-chain-optimization.md`）落地，共 4 项资源层优化 + 1 项 P0 修复。
+
+### 6.6.1 真 GEMM + 大图保护（`gpu/tiling_dispatcher.h`）
+
+- `plan_tiles(total_elements, max_per_tile=16M, plane_alignment)`：统一分块器，空间维连续切分、batch 维保留整块、平面对齐（batch>1 传 plane=OH×OW）
+- `conv2d_gemm_tiled_gl.h`：两阶段 shader——Stage A im2col 展开（越界补 0）+ Stage B 共享内存 8×8 tile GEMM（BM=BN=BK=8，K 维按 8 累加，NCHW 写回）
+- forward 三路由：特征图 ≤64² 或 K1S1P0 → direct 直卷；否则 → tiled_gemm（大图防 TDR）
+- backward 全部算子按 16M 分块（activation 元素维 / BN 特征维 / conv IC 行维 / pool 通道维）
+
+### 6.6.2 Buffer 池 + 延迟释放（`rhi/buffer_pool.h` + `rhi/opengl/gl_buffer_pool.h`）
+
+- 抽象接口：`acquire(size)` / `release(tensor)` / `retire_until(submit_seq)` / `current_submit_seq()`
+- GL 实现：2 幂分桶（最小 1KB）free list；release 走 `shared_ptr<rhi::buffer>` 自定义删除器自动回池（进 pending 退役队列，标记提交序号）；`retire_until` 确认序号后退回空闲表，超 8 块/桶驻留上限时 `glDeleteBuffers` 物理回收
+- `gpu_device_manager::create_buffer` 先 `retire_until(current_seq)` 再 `pool->acquire`（同步提交模型安全）
+- **注意**：`buffer_pool::release(gpu_tensor)` 按值传参，必须 `std::move` 才能真正回池（拷贝传参保留调用方引用，缓冲滞留）
+
+### 6.6.3 Descriptor 池 + 绑定缓存（`compute_shader.h` + `rhi/opengl/gl_descriptor_set.h`）
+
+- GL 绑定状态镜像缓存（进程级）：key = `(kind<<56)|(detail<<32)|index`，绑定点已绑同一句柄时跳过重复 bind；**上下文重建后必须 `reset_gl_bind_state()`**
+- descriptor_set 缓存：key = shader 名 + 布局绑定(binding→type) + 按 binding 排序的资源**对象指针**；命中跳过逐 buffer write；容量上限 32，超限清空
+- **关键约束**：批次执行后（含 flush）必须 `descriptor_set_cache_.clear()`——池化缓冲退役后可被复用/销毁（句柄或对象地址变化），缓存命中旧 set 会读到已释放 buffer（输出全零/垃圾）
+
+### 6.6.4 命令批处理（`compute_shader.h` + `rhi/command_queue.h`）
+
+训练链三分批（`yolov8_network.h`）：forward 一批 / backward 一批 / 权重更新一批，批尾统一同步（GL = 一次 glFinish），同步频率从每算子降到每批。
+
+```cpp
+dispatcher.begin_batch();          // 进入录制模式（创建 command_recorder）
+// ... 全部 dispatch 仅录制（bind/dispatch/uav_barrier 快照到批次）...
+dispatcher.end_batch_submit();     // 提交 → 队列消费线程执行 → 批尾统一同步 → 缓冲池退役
+```
+
+- 批内 CPU 读回（`download_tensor`/`update_tensor`）自动触发 `flush_batch_if_active()`（提交已录制命令 + 临时同步 + 继续录制）
+- BN running stats 更新注册 dispatcher 延迟队列（`defer_task`），批尾统一执行（避免逐 conv 拆批同步）
+
+### 6.6.5 P0 经验：空批次 flush 丢失 recorder 录制状态（重要）
+
+**症状**：GL 训练 loss 恒定（22.30 逐字节不变，权重未更新）；逐层数学测试全绿。
+
+**根因**：`end_batch_submit_internal` 空批次快速路径在 flush（keep_recording）场景未重建 recorder——`batch_recorder_.end()` 后 `is_recording_` 停在 false。SPPF 连续 6 次 download 触发多次 flush，第 2 次起为空批次直接 return，之后 `record_custom` 被 `is_recording_` 检查**静默丢弃** → head（UPSAMPLE/CONCAT/C2F）输出全零 → 梯度失效。
+
+**约束**：空批次快速路径在 keep_recording 场景必须 `batch_recorder_.begin()` 重建；任何"空操作快速返回"路径都要检查是否破坏了 recorder/录制状态机。
+
+**验证**：GL loss 22.30 → 7.30（epoch 10 收敛）；隔离测试 `test_gl_command_batch` 6/6（单算子基线 / 批内多 dispatch / 批内链依赖 / flush 读回+继续录制 / descriptor 复用 / 池化释放复用）。
+
+### 6.6.6 DX12 批处理待适配
+
+`consume_batch` 在未 `begin()` 的 `batch_cmd_buffer_` 上执行录制命令——GL 立即模式容忍（dispatch 直接执行），DX12 命令列表从未 Open，批内命令全部丢弃。DX12 不着色器暂不影响，适配时需补 batch_cmd_buffer_ 的 begin/end 生命周期管理。

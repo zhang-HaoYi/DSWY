@@ -1,7 +1,7 @@
 # AI/network 模块开发手册
 
-**版本**: 1.16.0  
-**最后更新**: 2026-08-17  
+**版本**: 1.18.0  
+**最后更新**: 2026-08-20  
 **对应代码**: `include/AI/network/` + `src/AI/`
 
 ---
@@ -17,7 +17,8 @@ AI/network 是 My_lib 的神经网络计算核心模块，提供从张量运算�
 - **双后端 (CPU/GPU)**: 每层内部实现 CPU fallback + RHI 计算着色器加速
 - **工厂注册**: `network_factory` 基于字符串注册，运行时动态创建
 - **统一 API**: `AI::network::network` 链式构建 + `fit()`/`predict()`/`save()`/`load()`
-- **GPU 加速**: 基于 RHI 计算管线的 matmul/conv2d/elementwise/activation
+- **GPU 加速**: 基于 RHI 计算管线的 matmul/conv2d/elementwise/activation；真 GEMM（im2col+tile shader）+ 16M 统一分块大图保护
+- **GL 链优化**: C2F/SPPF 显存驻留（GPU 层不下载）、命令批处理（glFinish 每算子→每批）、Buffer/Descriptor 池 + 延迟释放、层间梯度裁剪 GPU 化——GL loss 与 CPU 对齐（差距 ≤5%）
 - **兼容层**: YOLOv8、GGUF 模型格式支持
 - **强化学习**: Q-learning Agent 模板实现
 - **训练可视化**: 实时 loss 曲线 + 精度曲线图表
@@ -164,6 +165,7 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.18.0 | 2026-08-20 | GL 加速链优化收官：真 GEMM（im2col+tile shader + 16M 统一分块大图保护）、RHI Buffer/Descriptor 池 + 延迟释放、命令批处理（glFinish 每算子→每批）；P0 修复（批处理空批次丢 recorder，GL loss 22.30→7.30）；新增 test_gl_command_batch 隔离测试（详见第 6 章 6.6） |
 | 1.17.0 | 2026-08-19 | bitmap_manager 滑动窗口平滑：`pending_intra_avg()` 5次采样均值平滑削减决策，恢复仍用瞬时值；dag_scheduler 同步改用窗口均值 |
 | 1.16.0 | 2026-08-17 | 32字节内存对齐重构：aligned_allocator分配器模板、aligned_vector类型别名、全面替换所有计算向量（conv/dense/norm/loss/optimizer + YOLOv8兼容层）、GEMM/im2col AVX运行时对齐检测兜底 |
 | 1.15.0 | 2026-08-11 | train_batch() API 抽离：从 yolov8_network::train() 提取单 batch 训练逻辑（forward→loss→backward→update），旧 train() 标记 deprecated；train_loop 流式架构重构：直接调 train_batch() 避免 epoch/batch 双重循环；epoch/batch 日志分层输出；train_result 新增 fwd_time_seconds/bwd_time_seconds；epoch_display_total_ 全局 epoch 显示 |
