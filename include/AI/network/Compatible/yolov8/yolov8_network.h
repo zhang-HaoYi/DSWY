@@ -338,18 +338,15 @@ private:
     // 当 backward_pending_[i] == 0 时，第 i 层可以执行反向传播
     std::vector<int> backward_pending_;
 
-    // ----- Workspace：prepare_fn 的状态存储，从层对象分离 -----
+    // ===== Workspace：prepare_fn 的状态存储，从层对象分离 =====
     // prepare_fn 只写 workspace + layer_outputs，不写层对象成员变量
     // backward 从 workspace 读取 forward 状态，避免并发践踏
+    // workspace 退化为纯粹工作区：承接 DAG 并发下的层内数据修改
     struct layer_workspace {
-        aligned_vector<float> input;         // forward 输入（CONV/C2F/SPPF/UPSAMPLE）
-        aligned_vector<float> full_input;    // forward 完整输入（CONV，backward 需要）
-        aligned_vector<float> output;        // forward 输出（CONV/C2F/SPPF/UPSAMPLE）
-        aligned_vector<float> full_output;   // forward 完整输出（CONV，backward 需要）
-        aligned_vector<float> col_buffer;    // im2col 缓冲区（CONV）
-        // backward 只读指针：指向 saved_layer_outputs_ 中的数据（避免拷贝 ~1.7GB）
-        const aligned_vector<float>* saved_input = nullptr;
-        const aligned_vector<float>* saved_output = nullptr;
+        aligned_vector<float> input;       // forward 输入 / backward fwd_input
+        aligned_vector<float> output;      // forward 输出 / backward fwd_output
+        aligned_vector<float> col_buffer;  // im2col 缓冲区（CONV forward）
+        aligned_vector<float> grad_output; // backward 输出梯度
     };
     std::unordered_map<int, layer_workspace> workspace_;
     std::unique_ptr<runtime::memory::MemoryToken> forward_token_;  // 级联令牌：forward 总预算
