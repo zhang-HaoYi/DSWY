@@ -208,7 +208,10 @@ void main() {
 //          —— [7]/[8] 为归一化统计量：训练模式绑定 batch stats
 //             （BATCH_STATS_FORWARD_GL 产物，语义即 batch mean/var），
 //             推理模式绑定 running stats。
-// push_constants: 同CONV2D_FORWARD_FUSED_GL + [12]=N(batch)
+// push_constants: 同CONV2D_FORWARD_FUSED_GL + [12]=N(batch) + [13]=z_offset [14]=z_count
+//   z_offset/z_count：plan_tiles 分块后，当前 tile 处理的 [z_offset, z_offset+z_count) plane 范围。
+//   大 batch+大图时 z=batch*OC 直接 dispatch 超 TDR，按 plan_tiles 分块后每块 z_count ≤ max_z_per_tile，
+//   保证 OH*OW*z_count ≤ 16M 元素。
 // 【约束】uniform必须命名为push_constant_1_N，全部为int类型
 
 inline const char* CONV2D_FORWARD_FUSED_DUAL_OUTPUT_GL = R"(
@@ -238,6 +241,8 @@ uniform int push_constant_1_9;   // use_bn (0/1)
 uniform int push_constant_1_10;  // act_type
 uniform int push_constant_1_11;  // epsilon bits
 uniform int push_constant_1_12;  // N (batch size)
+uniform int push_constant_1_13;  // z_offset（plan_tiles 分块起始偏移，plane 全局索引）
+uniform int push_constant_1_14;  // z_count（plan_tiles 分块大小，plane 数量）
 
 float activate(float x, int act) {
     if (act == 0) return clamp(x, 0.0, 6.0);           // ReLU6
@@ -251,7 +256,8 @@ float activate(float x, int act) {
 void main() {
     int ox = int(gl_GlobalInvocationID.x);
     int oy = int(gl_GlobalInvocationID.y);
-    int plane = int(gl_GlobalInvocationID.z);
+    int plane_local = int(gl_GlobalInvocationID.z);  // [0, z_count)
+    int plane = push_constant_1_13 + plane_local;    // 全局 plane 索引
     int N = push_constant_1_12;
 
     int OC = push_constant_1_0;
@@ -267,7 +273,7 @@ void main() {
     int bidx = plane / OC;  // batch 索引
     int oc = plane % OC;  // 输出通道索引
 
-    if (ox >= OW || oy >= OH || bidx >= N) return;
+    if (ox >= OW || oy >= OH || bidx >= N || plane_local >= push_constant_1_14) return;
 
     int use_bn = push_constant_1_9;
 
@@ -286,7 +292,7 @@ void main() {
             }
         }
     }
-    
+
     // 输出pre-BN GEMM结果（供backward使用）
     int out_idx = ((bidx * OC + oc) * OH + oy) * OW + ox;
     G[out_idx] = sum;

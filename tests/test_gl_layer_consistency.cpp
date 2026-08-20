@@ -945,6 +945,143 @@ DEBUG_TEST_F(consistency_fixture, conv_forward_1x1_special) {
     DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_auto, cpu_out, 1e-4f, "1x1 auto路由 vs CPU"));
 }
 
+// ── fused dual output batch tiling：大 batch + 大图 TDR 防护测试 ──
+// 验证 dispatch_conv2d_forward_fused_dual_output 在 batch>1 + 大空间维时
+// z=batch*OC 按 plan_tiles 分块后不崩溃（TDR 防护），且数值与 CPU 一致。
+//
+// 触发条件：total_z * spatial > 16M，本例 total_z=512, spatial=65536, total=33M → 2 tiles
+DEBUG_TEST_F(consistency_fixture, fused_dual_output_batch_tiling) {
+    if (!gpu_ready_) return;
+
+    constexpr int B = 4, IC = 4, OC = 128, K = 3, S = 1, P = 1;
+    constexpr int H = 256, W = 256;  // OH=OW=256 (S=1,P=1 → same)
+    constexpr int OH = H, OW = W;
+    constexpr float eps = 1e-5f;
+    constexpr int act_type = 5;  // SiLU
+
+    const uint32_t spatial_size = OH * OW;
+    const uint32_t total_z = B * OC;
+    const uint32_t max_z = 16u * 1024u * 1024u / spatial_size;
+    const uint32_t num_tiles = (total_z + max_z - 1) / max_z;
+    print(MES::_log, "[consistency] fused_dual_output_batch_tiling: B={} OC={} OH={} OW={} "
+          "total_z={} spatial={} max_z_per_tile={} expected_tiles={}",
+          B, OC, OH, OW, total_z, spatial_size, max_z, num_tiles);
+    DEBUG_EXPECT_TRUE(num_tiles >= 2);  // 确认触发分块
+
+    // 随机输入
+    auto input = make_random(B * IC * H * W, 0.5f);
+    auto weight = make_random(OC * IC * K * K, 0.1f, 123);
+    auto bias = make_random(OC, 0.01f, 456);
+    auto gamma = make_random(OC, 1.0f, 789);   // BN γ ≈ 1
+    auto beta = make_random(OC, 0.0f, 101);    // BN β ≈ 0
+    auto running_mean = make_random(OC, 0.0f, 202);
+    auto running_var = make_random(OC, 1.0f, 303);  // var ≈ 1
+
+    // CPU 参考：GEMM + BN(batch stats) + SiLU
+    // 1. GEMM
+    std::vector<float> gemm_ref(B * OC * OH * OW, 0.0f);
+    for (int b = 0; b < B; b++) {
+        for (int oc = 0; oc < OC; oc++) {
+            for (int oh = 0; oh < OH; oh++) {
+                for (int ow = 0; ow < OW; ow++) {
+                    float sum = bias[oc];
+                    for (int ic = 0; ic < IC; ic++) {
+                        for (int ky = 0; ky < K; ky++) {
+                            for (int kx = 0; kx < K; kx++) {
+                                int in_y = oh * S + ky - P;
+                                int in_x = ow * S + kx - P;
+                                if (in_y >= 0 && in_y < H && in_x >= 0 && in_x < W) {
+                                    float iv = input[((b * IC + ic) * H + in_y) * W + in_x];
+                                    float wv = weight[((oc * IC + ic) * K + ky) * K + kx];
+                                    sum += iv * wv;
+                                }
+                            }
+                        }
+                    }
+                    gemm_ref[((b * OC + oc) * OH + oh) * OW + ow] = sum;
+                }
+            }
+        }
+    }
+
+    // 2. Batch stats
+    std::vector<float> bn_mean(OC), bn_var(OC);
+    const int count = B * OH * OW;
+    for (int oc = 0; oc < OC; oc++) {
+        float s = 0.0f;
+        for (int b = 0; b < B; b++)
+            for (int oh = 0; oh < OH; oh++)
+                for (int ow = 0; ow < OW; ow++)
+                    s += gemm_ref[((b * OC + oc) * OH + oh) * OW + ow];
+        bn_mean[oc] = s / count;
+        float sq = 0.0f;
+        for (int b = 0; b < B; b++)
+            for (int oh = 0; oh < OH; oh++)
+                for (int ow = 0; ow < OW; ow++) {
+                    float d = gemm_ref[((b * OC + oc) * OH + oh) * OW + ow] - bn_mean[oc];
+                    sq += d * d;
+                }
+        bn_var[oc] = sq / count;
+    }
+
+    // 3. Normalize + BN output + SiLU
+    std::vector<float> cpu_out(B * OC * OH * OW);
+    for (int b = 0; b < B; b++) {
+        for (int oc = 0; oc < OC; oc++) {
+            float sd = std::sqrt(bn_var[oc] + eps);
+            for (int oh = 0; oh < OH; oh++) {
+                for (int ow = 0; ow < OW; ow++) {
+                    int idx = ((b * OC + oc) * OH + oh) * OW + ow;
+                    float n = (gemm_ref[idx] - bn_mean[oc]) / sd;
+                    float bn_out = gamma[oc] * n + beta[oc];
+                    // SiLU: x * sigmoid(x)
+                    float s = 1.0f / (1.0f + std::exp(-bn_out));
+                    cpu_out[idx] = bn_out * s;
+                }
+            }
+        }
+    }
+
+    // GPU 路径
+    auto& fwd = compatible::compatible_gpu_manager::instance().get_forward_dispatcher();
+    auto in_gpu = fwd.upload_tensor(input);
+    auto w_gpu = fwd.upload_tensor(weight);
+    auto b_gpu = fwd.upload_tensor(bias);
+    auto g_gpu = fwd.upload_tensor(gamma);
+    auto bt_gpu = fwd.upload_tensor(beta);
+    auto rm_gpu = fwd.upload_tensor(running_mean);
+    auto rv_gpu = fwd.upload_tensor(running_var);
+    DEBUG_EXPECT_TRUE(in_gpu.ok() && w_gpu.ok() && b_gpu.ok() && g_gpu.ok() && bt_gpu.ok() && rm_gpu.ok() && rv_gpu.ok());
+    if (!in_gpu.ok()) return;
+
+    // BN 输出 buffer
+    size_t output_size = static_cast<size_t>(B) * OC * OH * OW;
+    auto bn_mean_gpu = fwd.upload_tensor(std::vector<float>(OC, 0.0f));
+    auto bn_var_gpu = fwd.upload_tensor(std::vector<float>(OC, 0.0f));
+    auto bn_std_gpu = fwd.upload_tensor(std::vector<float>(OC, 1.0f));
+    auto bn_norm_gpu = fwd.upload_tensor(std::vector<float>(output_size, 0.0f));
+    auto bn_out_gpu = fwd.upload_tensor(std::vector<float>(output_size, 0.0f));
+    DEBUG_EXPECT_TRUE(bn_mean_gpu.ok() && bn_var_gpu.ok() && bn_std_gpu.ok() && bn_norm_gpu.ok() && bn_out_gpu.ok());
+    if (!bn_mean_gpu.ok()) return;
+
+    auto result = fwd.dispatch_conv2d_forward_fused_dual_output(
+        in_gpu.value(), w_gpu.value(), b_gpu.value(),
+        g_gpu.value(), bt_gpu.value(),
+        rm_gpu.value(), rv_gpu.value(),
+        B, IC, OC, H, W, K, S, P, OH, OW,
+        true, act_type, eps,
+        &bn_mean_gpu.value(), &bn_var_gpu.value(), &bn_std_gpu.value(),
+        &bn_norm_gpu.value(), &bn_out_gpu.value());
+    DEBUG_EXPECT_TRUE(result.ok());
+    if (!result.ok()) return;
+
+    // 下载最终输出并比对
+    std::vector<float> gpu_out;
+    DEBUG_EXPECT_TRUE(fwd.download_tensor(std::get<0>(result.value()), gpu_out).ok());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_out, cpu_out, 1e-3f,
+        "fused_dual_output batch_tiling vs CPU (B=4,128x256x256)"));
+}
+
 // ── 主函数：解析框架参数并运行全部用例 ──
 int main(int argc, char** argv) {
     // 统一注册所有可用 RHI 后端（OpenGL / DirectX12）

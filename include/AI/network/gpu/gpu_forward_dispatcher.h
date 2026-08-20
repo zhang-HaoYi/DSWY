@@ -1044,38 +1044,58 @@ gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
     uint32_t eps_bits;
     memcpy(&eps_bits, &epsilon, sizeof(float));
 
-    auto dispatch_fused = [&](gpu_tensor& out, gpu_tensor& gemm_out,
-                              const gpu_tensor& mean, const gpu_tensor& var) {
+    // ── batch tiling：z = batch*OC 直接 dispatch 大 batch+大图时超 TDR ──
+    // 按 plan_tiles 分块，每块 OH*OW*z_count ≤ 16M 元素
+    const uint32_t spatial_size = static_cast<uint32_t>(out_height) * static_cast<uint32_t>(out_width);
+    const uint32_t total_z = static_cast<uint32_t>(batch) * static_cast<uint32_t>(out_channels);
+    constexpr uint32_t MAX_ELEMENTS_PER_TILE = 16u * 1024u * 1024u;
+    const uint32_t max_z_per_tile = std::max(1u, MAX_ELEMENTS_PER_TILE / spatial_size);
+    auto z_tiles = plan_tiles(total_z, max_z_per_tile);
+    if (z_tiles.size() > 1) {
+        print(MES::_log, "<GPU_Forward_Dispatcher> conv2d_fused_dual_output batch tiling: {} tiles, "
+              "total_z={} spatial={} max_z_per_tile={}",
+              z_tiles.size(), total_z, spatial_size, max_z_per_tile);
+    }
+
+    // 分块 dispatch 融合 shader：每个 tile 处理 [z_offset, z_offset+z_count) plane 范围
+    auto dispatch_fused_tiled = [&](gpu_tensor& out, gpu_tensor& gemm_out,
+                                    const gpu_tensor& mean, const gpu_tensor& var) -> result<void> {
         gpu_tensor& mean_mut = const_cast<gpu_tensor&>(mean);
         gpu_tensor& var_mut = const_cast<gpu_tensor&>(var);
-        return execute_shader(shaders::get_conv2d_forward_fused_dual_output_shader(), "conv2d_forward_fused_dual_output",
-            {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
-             static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
-             static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
-             static_cast<uint32_t>(width), static_cast<uint32_t>(stride),
-             static_cast<uint32_t>(padding), static_cast<uint32_t>(use_bn ? 1 : 0),
-             static_cast<uint32_t>(act_type), eps_bits,
-             static_cast<uint32_t>(batch)},
-            bindings,
-            {&w_mut, &in_mut, &b_mut, &out, &gemm_out, &g_mut, &bt_mut, &mean_mut, &var_mut},
-            rhi::compute_dispatch_dims::from_global(
-                static_cast<uint32_t>(out_width), 16,
-                static_cast<uint32_t>(out_height), 16,
-                static_cast<uint32_t>(batch * out_channels), 1),
-            16, 16);
+        for (const auto& t : z_tiles) {
+            auto ok = execute_shader(shaders::get_conv2d_forward_fused_dual_output_shader(), "conv2d_forward_fused_dual_output",
+                {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
+                 static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
+                 static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
+                 static_cast<uint32_t>(width), static_cast<uint32_t>(stride),
+                 static_cast<uint32_t>(padding), static_cast<uint32_t>(use_bn ? 1 : 0),
+                 static_cast<uint32_t>(act_type), eps_bits,
+                 static_cast<uint32_t>(batch),
+                 t.offset, t.count},
+                bindings,
+                {&w_mut, &in_mut, &b_mut, &out, &gemm_out, &g_mut, &bt_mut, &mean_mut, &var_mut},
+                rhi::compute_dispatch_dims::from_global(
+                    static_cast<uint32_t>(out_width), 16,
+                    static_cast<uint32_t>(out_height), 16,
+                    t.count, 1),
+                16, 16);
+            if (!ok.ok()) {
+                return ok;
+            }
+        }
+        stats_.total_dispatches += z_tiles.size();
+        return result<void>::success();
     };
 
     // pass1: 融合 shader（归一化统计量先绑 running stats，产出 pre-BN GEMM 输出）
-    auto ok = dispatch_fused(output_buf, gemm_buf, rm_mut, rv_mut);
+    auto ok = dispatch_fused_tiled(output_buf, gemm_buf, rm_mut, rv_mut);
     if (!ok.ok()) {
         print(MES::_war, "<GPU_Forward_Dispatcher> conv2d_forward_fused_dual_output_gpu失败: {}", ok.error_string());
         stats_.cpu_fallbacks++;
         return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(network_error::gpu_unavailable, ok.error_string());
     }
-    stats_.total_dispatches++;
 
     if (training_bn) {
-        int spatial_size = out_height * out_width;
         int element_count = batch * out_channels * spatial_size;
 
         // pass2: 对 pre-BN GEMM 输出（BN 输入）计算 batch stats
@@ -1095,13 +1115,12 @@ gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
             return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(r.error());
         }
         // 复用 gemm_buf 作为 pass3 的 gemm 输出（同输入同权重，结果一致，仅覆盖）
-        auto ok2 = dispatch_fused(final_buf, gemm_buf, *bn_mean, *bn_var);
+        auto ok2 = dispatch_fused_tiled(final_buf, gemm_buf, *bn_mean, *bn_var);
         if (!ok2.ok()) {
             print(MES::_war, "<GPU_Forward_Dispatcher> conv2d fused 训练路径重归一化失败: {}", ok2.error_string());
             stats_.cpu_fallbacks++;
             return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(network_error::gpu_unavailable, ok2.error_string());
         }
-        stats_.total_dispatches++;
 
         // pass4: 重建 BN 输出（= Activation 输入，供 backward 的 activation 链）
         auto bn_out_r = dispatch_bn_output_gpu(
