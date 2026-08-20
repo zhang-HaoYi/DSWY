@@ -248,6 +248,24 @@ if(OpenCV_FOUND)
 endif()
 add_test(NAME test_gl_layer_consistency COMMAND test_gl_layer_consistency)
 
+# GL 命令批处理隔离测试（P0 排查：RHI 路径 begin_batch/end_batch_submit 批处理 vs 单算子路径行为差异）
+mylib_add_executable(
+    NAME test_gl_command_batch
+    SOURCES test_gl_command_batch.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug_test
+)
+target_link_libraries(test_gl_command_batch PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gl_command_batch PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gl_command_batch PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_gl_command_batch PRIVATE USE_GLFW)
+add_test(NAME test_gl_command_batch COMMAND test_gl_command_batch)
+
 # RHI 显存缓冲池测试（Buffer池 + 延迟释放）
 # 注：runtime 模块已有 test_buffer_pool 目标，本测试命名 test_rhi_buffer_pool
 mylib_add_executable(

@@ -644,8 +644,15 @@ namespace rhi {
 
             batch_recorder_.end();
             if (batch_recorder_.get_command_count() == 0) {
-                // 空批次：无 GPU 命令，跳过提交/同步/退役（免费批次）
-                if (!keep_recording) batch_active_ = false;
+                // 空批次：无 GPU 命令，跳过提交/同步/退役（免费批次）。
+                // 注意：keep_recording（flush）场景必须重建 recorder，否则 is_recording_
+                // 停在 false，后续 record_custom 被丢弃（SPPF 连续多次 download 触发
+                // 多次 flush，第二次起即为空批次——若不复位，之后所有 dispatch 静默丢失）。
+                if (!keep_recording) {
+                    batch_active_ = false;
+                } else {
+                    batch_recorder_.begin();
+                }
                 result.success = true;
                 return result;
             }
@@ -670,6 +677,10 @@ namespace rhi {
 
             // 批尾退役联动：本批释放的缓冲（提交序号-1 及以前）已确认完成，可安全复用
             if (on_pool_retire_batch_) on_pool_retire_batch_();
+            // 池化缓冲退役后可被复用/销毁（GL 句柄或对象地址变化），描述符集缓存
+            // （key=资源对象指针、绑定旧句柄）必须失效，否则后续 dispatch 命中旧 set
+            // 读到已释放 buffer → 输出全零/垃圾。批内快照保活不回池，批内复用仍安全。
+            descriptor_set_cache_.clear();
 
             result.success = executed;
             if (!keep_recording) {

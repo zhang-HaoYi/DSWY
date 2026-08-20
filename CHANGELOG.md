@@ -18,16 +18,18 @@
 ### 🐛 Bug修复
 - **T16 遗留死代码**：`yolov8_network.h` 批尾 running stats 手动循环引用未定义变量 `deferred_running_stats`（编译 C2143/C2660），删除，改由 `end_batch_submit` 内部延迟任务队列统一执行（gpu_forward_dispatcher.h:235-256）
 - **f7b92e7 遗留错误相对路径**：`yolov8_network.h:29` `../core/aligned_allocator.h` → `../../core/aligned_allocator.h`（全库 15 处引用中唯一错误路径，直接 include 该头的目标 C1083 编译失败）
+- **【P0 修复】GL 整网训练 loss 恒定根因——命令批处理空批次丢失录制状态**（compute_shader.h）：`end_batch_submit_internal` 空批次快速路径在 `keep_recording`（flush）场景未重建 recorder，`is_recording_` 停在 false → SPPF 连续 6 次 download 触发多次 flush，第 2 次起为空批次，之后 UPSAMPLE/CONCAT/head C2F 的 `record_custom` 全部静默丢弃 → head 输出全零 → 梯度失效 → loss 恒定。修复：空批次 flush 场景 `batch_recorder_.begin()` 重建；附带 batch 执行后清空 descriptor_set 缓存（池化缓冲退役后可复用，set 缓存绑定旧句柄必须失效）。**验证：10 轮 GL loss 22.30（恒定）→ 7.30（epoch 10 收敛）**
+- **新增 `test_gl_command_batch.cpp` 隔离测试**（RHI 批处理路径 6 用例）：单算子基线 / 批内多 dispatch / 批内链依赖 / flush 读回+继续录制 / descriptor 复用 / 池化释放复用——GL 后端 6/6 两轮稳定 PASS；**附带发现 DX12 批处理路径整体不执行**（`consume_batch` 在未 `begin()` 的 batch_cmd_buffer_ 上执行命令，GL 立即模式容忍、DX12 命令列表未 Open，待修）
 
 ### 📊 验收（Task 11 最终回归矩阵）
 - **逐层一致性 `test_gl_layer_consistency`：12/12 全绿**（含 conv/bottleneck/C2F GPU 常驻、batch2、大图、1x1 特判用例）
 - **`test_all_gpu`：OpenGL 16/16、DX12 16/16 全绿**（DX12 MatMul 256² 2.29ms < GL 3.49ms）
 - **`test_rhi_buffer_pool`：3/3**（T14 新增）、**`test_gpu_forward`：6/6**（T13 产物）、**`test_gpu_backward_tiling`：5/5**（T13 产物）
-- **test_yolov8 三后端冒烟（10 轮 batch=1, warmup=0, cosine=true）**：CPU loss 6.541196 / 83.68s（8.4s/轮）；rhi-gl loss 22.30393 / 144.23s（14.4s/轮，较 T16 记录的 32.6s/轮 -56%）；5/5 测试通过
+- **test_yolov8 三后端冒烟（10 轮 batch=1, warmup=0, cosine=true）**：CPU loss 6.541196 / 83.68s（8.4s/轮）；rhi-gl loss **7.297699（P0 修复后收敛，修复前恒定 22.30393）** / 269.63s（27s/轮，批处理全链路）；5/5 测试通过
 - **全量构建**：6 个矩阵验收目标强制重建全部通过；暴露 15 个存量测试编译失败（aligned_vector API 迁移遗留，长期被增量构建掩盖，非本计划回归，建议专项清理）
 
 ### ⚠️ 遗留
-- **P0：GL 训练 loss 恒定（10 轮逐字节 22.303930，权重未更新）**——T13-T16 优化后首次出现，历史（T6 后）GL loss 5.80 收敛正常；逐层 backward 数学测试全绿但整网络训练梯度链失效，需专项排查（候选：DETECT backward feature maps 重建、GPU 梯度链断裂、权重上传路径）
+- **DX12 命令批处理路径不执行**（test_gl_command_batch 附带发现）：`consume_batch` 在未 `begin()` 的 `batch_cmd_buffer_` 上执行命令——GL 立即模式容忍（dispatch 直接执行），DX12 命令列表从未 Open，批内命令全部丢弃。DX12 不着色器暂不影响，后续适配时修复（batch_cmd_buffer_ 需 begin/end 生命周期管理）
 - SPPF 最少传输 / BN γ/β 梯度 / test_yolov8 退出 teardown（0xC0000409）均为既有遗留；CPU loss 波动为 RNG 未播种方差（conv_layer.cpp:1008），播种为可选后续修复
 
 ---
