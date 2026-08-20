@@ -2092,6 +2092,15 @@ inline void yolov8_network::backward_dag(
                         }
                         clip_gradient_inplace(dout);  // 层间梯度裁剪
 
+                        // 检查 CPU backward 状态：GPU forward 成功时成员变量可能为空
+                        if (!c2f->has_cpu_backward_state()) {
+                            print(MES::_war, "[backward] C2F[{}] CPU backward 状态缺失（GPU forward 成功），跳过", li);
+                            aligned_vector<float> empty_grad(static_cast<size_t>(batch_size) * c2f->get_in_channels() *
+                                                              c2f->get_output_height() * c2f->get_output_width(), 0.0f);
+                            this->route_gradient_to_prereqs(li, batch_size, empty_grad);
+                            return;
+                        }
+
                         aligned_vector<float> grad_input;
                         try {
                             c2f->backward(dout, grad_input, batch_size);
@@ -2128,14 +2137,33 @@ inline void yolov8_network::backward_dag(
                         print(MES::_log, "[backward] SPPF[{}] dout.size()={}", li, dout.size());
 
                         aligned_vector<float> grad_input;
-                        // 从 saved_layer_outputs_ 直接读取 forward 输入（避免拷贝）
-                        auto ws_it = this->workspace_.find(li);
-                        if (ws_it != this->workspace_.end() && ws_it->second.saved_input) {
-                            sppf->backward(dout, grad_input, batch_size, *ws_it->second.saved_input);
-                        } else if (ws_it != this->workspace_.end()) {
-                            sppf->backward(dout, grad_input, batch_size, ws_it->second.input);
+                        // 统一数据链路：从 saved_layer_outputs_[li] 读取 forward 输入
+                        aligned_vector<float> sppf_fwd_input;
+                        bool sppf_fwd_ready = false;
+                        int sppf_in_expected = batch_size * sppf->get_in_channels() * sppf->get_output_height() * sppf->get_output_width();
+                        if (li >= 0 && li < static_cast<int>(saved_layer_outputs_.size())
+                            && static_cast<int>(saved_layer_outputs_[li].size()) == sppf_in_expected) {
+                            sppf_fwd_input = saved_layer_outputs_[li];
+                            sppf_fwd_ready = true;
+                        }
+                        // saved 缺失时从 GPU cache 下载
+                        if (!sppf_fwd_ready) {
+                            auto fwd_in_gpu_it = fwd_input_gpu_cache_.find(li);
+                            if (fwd_in_gpu_it != fwd_input_gpu_cache_.end() && fwd_in_gpu_it->second.buffer) {
+                                std::vector<float> tmp;
+                                auto& bwd_disp_ref = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
+                                bwd_disp_ref.download_tensor(fwd_in_gpu_it->second, tmp);
+                                sppf_fwd_input.assign(tmp.begin(), tmp.end());
+                                sppf_fwd_ready = static_cast<int>(sppf_fwd_input.size()) == sppf_in_expected;
+                            }
+                        }
+
+                        if (sppf_fwd_ready) {
+                            sppf->backward(dout, grad_input, batch_size, sppf_fwd_input);
                         } else {
-                            sppf->backward(dout, grad_input, batch_size);
+                            print(MES::_war, "[backward] SPPF[{}] forward 输入缺失，跳过", li);
+                            grad_input.assign(static_cast<size_t>(batch_size) * sppf->get_in_channels() *
+                                               sppf->get_output_height() * sppf->get_output_width(), 0.0f);
                         }
                         clip_gradient_inplace(grad_input);  // 输出梯度也裁剪
                         print(MES::_log, "[backward] SPPF[{}] backward完成, grad_input.size()={}", li, grad_input.size());
