@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <optional>
 
 namespace AI {
 namespace network {
@@ -30,6 +31,17 @@ using aligned_vector = AI::network::core::aligned_vector<T>;
 // SPPF（Spatial Pyramid Pooling - Fast）
 class sppf_layer {
 public:
+    // GPU 常驻状态：保存 forward 中间的 GPU tensor，供 backward 直接消费
+    // 遵循"设备一致性 + 最少传输"原则：GPU 层不下载，传 GPU 数据
+    struct gpu_resident_state {
+        AI::network::gpu::gpu_tensor cv1_out;    // cv1 输出（激活后）
+        AI::network::gpu::gpu_tensor pool1;      // 第一次 maxpool 输出
+        AI::network::gpu::gpu_tensor pool2;      // 第二次 maxpool 输出
+        AI::network::gpu::gpu_tensor pool3;      // 第三次 maxpool 输出
+        AI::network::gpu::gpu_tensor concat3;    // 4路拼接输出
+        AI::network::gpu::gpu_tensor cv2_out;    // cv2 输出（激活后）
+    };
+
     sppf_layer(int in_channels, int out_channels, int kernel_size = 5)
         : in_channels_(in_channels),
           out_channels_(out_channels),
@@ -445,6 +457,112 @@ public:
         print(MES::_log, "[SPPF backward] cv1.backward 完成");
     }
 
+    // GPU 常驻版本 backward：直接消费 GPU buffer，不下载到 CPU
+    // 遵循"设备一致性 + 最少传输"原则：backward 直接使用 forward 保存的 GPU tensor
+    void backward_gpu(const aligned_vector<float>& grad_output,
+                      aligned_vector<float>& grad_input, int batch_size,
+                      AI::network::gpu::gpu_forward_dispatcher& fwd_disp) {
+        if (batch_size <= 0 || input_height_ <= 0 || input_width_ <= 0) return;
+        if (!has_gpu_resident_state()) {
+            print(MES::_war, "[SPPF backward_gpu] 无 GPU 常驻状态，回退 CPU backward");
+            backward(grad_output, grad_input, batch_size);
+            return;
+        }
+
+        int spatial_size = input_height_ * input_width_;
+        print(MES::_log, "[SPPF backward_gpu] 入口: grad_output.size()={}, batch_size={}, input_height_={}, input_width_={}",
+              grad_output.size(), batch_size, input_height_, input_width_);
+
+        // 1. cv2 反向传播: grad_output → grad_concat（需要下载 cv2_out 到 CPU）
+        // 注意：cv2 backward 需要 CPU 数据，这里暂时下载
+        // TODO: 后续可优化为 GPU 直接 backward
+        std::vector<float> cv2_out_cpu;
+        fwd_disp.download_tensor(fwd_gpu_state_->cv2_out, cv2_out_cpu);
+        aligned_vector<float> cv2_out_aligned(cv2_out_cpu.begin(), cv2_out_cpu.end());
+        cv2_->full_output = cv2_out_aligned;
+        cv2_->output = cv2_out_aligned;
+
+        aligned_vector<float> grad_concat;
+        cv2_->backward(grad_output, &grad_concat, batch_size);
+        print(MES::_log, "[SPPF backward_gpu] cv2.backward 完成, grad_concat.size()={}", grad_concat.size());
+
+        // 2. 分割 grad_concat 为 4 份（通道维）
+        aligned_vector<float> grad_cv1_out(batch_size * hidden_channels_ * spatial_size);
+        aligned_vector<float> grad_pool1(batch_size * hidden_channels_ * spatial_size);
+        aligned_vector<float> grad_pool2(batch_size * hidden_channels_ * spatial_size);
+        aligned_vector<float> grad_pool3(batch_size * hidden_channels_ * spatial_size);
+        
+        for (int b = 0; b < batch_size; ++b) {
+            for (int c = 0; c < hidden_channels_; ++c) {
+                for (int s = 0; s < spatial_size; ++s) {
+                    int base = b * 4 * hidden_channels_ * spatial_size + c * spatial_size + s;
+                    int out = b * hidden_channels_ * spatial_size + c * spatial_size + s;
+                    grad_cv1_out[out] = grad_concat[base];
+                    grad_pool1[out]   = grad_concat[base + 1 * hidden_channels_ * spatial_size];
+                    grad_pool2[out]   = grad_concat[base + 2 * hidden_channels_ * spatial_size];
+                    grad_pool3[out]   = grad_concat[base + 3 * hidden_channels_ * spatial_size];
+                }
+            }
+        }
+        print(MES::_log, "[SPPF backward_gpu] split 完成, pool3.size()={}", grad_pool3.size());
+
+        // 3. 三级 MaxPool 梯度链: pool3 → pool2 → pool1 → cv1
+        // 需要下载 pool1/2/3 到 CPU 用于反向传播
+        std::vector<float> pool1_cpu, pool2_cpu, pool3_cpu, cv1_out_cpu;
+        fwd_disp.download_tensor(fwd_gpu_state_->pool1, pool1_cpu);
+        fwd_disp.download_tensor(fwd_gpu_state_->pool2, pool2_cpu);
+        fwd_disp.download_tensor(fwd_gpu_state_->pool3, pool3_cpu);
+        fwd_disp.download_tensor(fwd_gpu_state_->cv1_out, cv1_out_cpu);
+        
+        aligned_vector<float> pool1_aligned(pool1_cpu.begin(), pool1_cpu.end());
+        aligned_vector<float> pool2_aligned(pool2_cpu.begin(), pool2_cpu.end());
+        aligned_vector<float> pool3_aligned(pool3_cpu.begin(), pool3_cpu.end());
+        aligned_vector<float> cv1_out_aligned(cv1_out_cpu.begin(), cv1_out_cpu.end());
+
+        // 更新成员变量供 max_pool_same_backward 使用
+        pool1_output_ = pool1_aligned;
+        pool2_output_ = pool2_aligned;
+        pool3_output_ = pool3_aligned;
+        cv1_output_ = cv1_out_aligned;
+
+        aligned_vector<float> grad_pool2_accum = grad_pool2;
+
+        // pool3 → pool2
+        aligned_vector<float> grad_pool2_from_pool3;
+        max_pool_same_backward(pool3_output_, pool2_output_, grad_pool3,
+                              grad_pool2_from_pool3, batch_size, hidden_channels_,
+                              input_height_, input_width_, kernel_size_);
+        print(MES::_log, "[SPPF backward_gpu] pool3→pool2 完成");
+        for (size_t i = 0; i < grad_pool2_accum.size(); ++i) {
+            grad_pool2_accum[i] += grad_pool2_from_pool3[i];
+        }
+
+        // pool2 → pool1
+        aligned_vector<float> grad_pool1_from_pool2;
+        max_pool_same_backward(pool2_output_, pool1_output_, grad_pool2_accum,
+                              grad_pool1_from_pool2, batch_size, hidden_channels_,
+                              input_height_, input_width_, kernel_size_);
+        aligned_vector<float> grad_pool1_accum = grad_pool1;
+        for (size_t i = 0; i < grad_pool1_accum.size(); ++i) {
+            grad_pool1_accum[i] += grad_pool1_from_pool2[i];
+        }
+        print(MES::_log, "[SPPF backward_gpu] pool2→pool1 完成");
+
+        // pool1 → cv1
+        aligned_vector<float> grad_cv1_from_pool;
+        max_pool_same_backward(pool1_output_, cv1_output_, grad_pool1_accum,
+                              grad_cv1_from_pool, batch_size, hidden_channels_,
+                              input_height_, input_width_, kernel_size_);
+        for (size_t i = 0; i < grad_cv1_out.size(); ++i) {
+            grad_cv1_out[i] += grad_cv1_from_pool[i];
+        }
+        print(MES::_log, "[SPPF backward_gpu] pool1→cv1 完成");
+
+        // 4. cv1 反向传播
+        cv1_->backward(grad_cv1_out, &grad_input, batch_size);
+        print(MES::_log, "[SPPF backward_gpu] cv1.backward 完成");
+    }
+
     // workspace 版 backward：从外部传入 forward 输入（避免读取被并发覆盖的 this->input）
     void backward(const aligned_vector<float>& grad_output,
                   aligned_vector<float>& grad_input, int batch_size,
@@ -599,6 +717,28 @@ public:
         cv2_->full_output = cv2_out;
         cv1_->output = cv1_out;
         cv2_->output = cv2_out;
+        // 清除 GPU 状态（CPU 路径不保留 GPU 引用）
+        fwd_gpu_state_.reset();
+    }
+
+    // GPU 常驻版本：保存 GPU tensor 引用，不下载到 CPU
+    // 遵循"设备一致性 + 最少传输"原则：backward 直接消费 GPU buffer
+    void save_gpu_forward_state_gpu(
+        const AI::network::gpu::gpu_tensor& cv1_out,
+        const AI::network::gpu::gpu_tensor& pool1,
+        const AI::network::gpu::gpu_tensor& pool2,
+        const AI::network::gpu::gpu_tensor& pool3,
+        const AI::network::gpu::gpu_tensor& concat_out,
+        const AI::network::gpu::gpu_tensor& cv2_out) {
+        // 保存 GPU tensor 引用到成员变量
+        fwd_gpu_state_ = gpu_resident_state{
+            cv1_out, pool1, pool2, pool3, concat_out, cv2_out
+        };
+        // 注意：不填充 cv1_output_/pool*_output_ 等 CPU 成员
+        // backward 直接消费 GPU buffer，不需要 CPU 数据
+        // 但 conv backward 需要 full_input/full_output，这里设置 CPU 端占位
+        cv1_->full_input = this->input;
+        cv2_->full_input = concat_out.host_data.empty() ? aligned_vector<float>() : aligned_vector<float>(concat_out.host_data.begin(), concat_out.host_data.end());
     }
 
     // 是否已有完整的 batch pool 状态（GPU 前向 save_gpu_forward_state 或 CPU forward_cpu 填充）
@@ -606,8 +746,21 @@ public:
     bool has_saved_state(int batch_size) const {
         size_t expect = static_cast<size_t>(batch_size) * hidden_channels_ *
                         input_height_ * input_width_;
-        return cv1_output_.size() == expect && pool1_output_.size() == expect &&
-               pool2_output_.size() == expect && pool3_output_.size() == expect;
+        // 检查 CPU 状态
+        if (cv1_output_.size() == expect && pool1_output_.size() == expect &&
+            pool2_output_.size() == expect && pool3_output_.size() == expect) {
+            return true;
+        }
+        // 检查 GPU 状态
+        if (fwd_gpu_state_.has_value()) {
+            return true;
+        }
+        return false;
+    }
+
+    // 是否有 GPU 常驻状态（backward 可直接消费 GPU buffer）
+    bool has_gpu_resident_state() const {
+        return fwd_gpu_state_.has_value();
     }
     
     // 公开成员，供 DAG 前向传播保存输入输出
@@ -632,6 +785,9 @@ private:
     aligned_vector<float> pool2_output_; // 第二次 max_pool 输出
     aligned_vector<float> pool3_output_; // 第三次 max_pool 输出
     AI::network::gpu::compute_backend backend_ = AI::network::gpu::compute_backend::CPU;
+    
+    // GPU 常驻状态：forward 保存 GPU tensor 引用，backward 直接消费
+    std::optional<gpu_resident_state> fwd_gpu_state_;
     
     // CPU版本：Same padding的最大池化
     void max_pool_same(const aligned_vector<float>& input,

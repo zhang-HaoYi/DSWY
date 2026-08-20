@@ -2594,21 +2594,11 @@ yolov8_network::forward_gpu_sequential(
                                                             saved_layer_outputs_.emplace_back();  // 空数组占位，保持索引对齐
                                                             gpu_data_ready = true;
                                                             // 保存 forward 中间状态供 backward 复用（backward 不再重跑 forward_cpu）：
-                                                            // 下载 cv1_out/pool1/2/3/concat/cv2_out 到 sppf 成员，并同步 BN 归一化状态
-                                                            std::vector<float> cv1_cpu, p1_cpu, p2_cpu, p3_cpu, cat_cpu, cv2_cpu;
-                                                            fwd_disp.download_tensor(cv1_out.value(), cv1_cpu);
-                                                            fwd_disp.download_tensor(pool1.value(), p1_cpu);
-                                                            fwd_disp.download_tensor(pool2.value(), p2_cpu);
-                                                            fwd_disp.download_tensor(pool3.value(), p3_cpu);
-                                                            fwd_disp.download_tensor(cat3.value(), cat_cpu);
-                                                            fwd_disp.download_tensor(cv2_out.value(), cv2_cpu);
-                                                            sppf->save_gpu_forward_state(
-                                                                aligned_vector<float>(cv1_cpu.begin(), cv1_cpu.end()),
-                                                                aligned_vector<float>(p1_cpu.begin(), p1_cpu.end()),
-                                                                aligned_vector<float>(p2_cpu.begin(), p2_cpu.end()),
-                                                                aligned_vector<float>(p3_cpu.begin(), p3_cpu.end()),
-                                                                aligned_vector<float>(cat_cpu.begin(), cat_cpu.end()),
-                                                                aligned_vector<float>(cv2_cpu.begin(), cv2_cpu.end()));
+                                                            // GPU 常驻版本：保存 GPU tensor 引用，不下载到 CPU
+                                                            // 遵循"设备一致性 + 最少传输"原则：backward 直接消费 GPU buffer
+                                                            sppf->save_gpu_forward_state_gpu(
+                                                                cv1_out.value(), pool1.value(), pool2.value(), pool3.value(),
+                                                                cat3.value(), cv2_out.value());
                                                             // 同步 cv1/cv2 的 BN 归一化状态到 CPU（conv backward 的 batch stats 数据源）
                                                             // 覆盖 normalized/std_dev + spatial_size/input 尺寸（bn->backward 的 count 与 din 尺寸）
                                                             auto sync_bn_cpu = [&](AI::network::layers::conv2d_layer* conv) {
@@ -3417,9 +3407,14 @@ conv_cpu_fallback:
                 aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
                 aligned_vector<float> grad_input;
-                // SPPF backward 需要 forward 输入重跑 forward_cpu 重建 pool 中间状态
-                // 最少传输：优先复用 forward 阶段已保存的 sppf->input（GPU 内联路径保存 / CPU forward 也写 input_）
-                if (!sppf->input.empty()) {
+                // SPPF backward：优先使用 GPU 常驻状态（forward 保存的 GPU tensor）
+                // 遵循"设备一致性 + 最少传输"原则：backward 直接消费 GPU buffer
+                if (sppf->has_gpu_resident_state()) {
+                    // GPU 常驻路径：直接使用 forward 保存的 GPU tensor
+                    auto& fwd_disp_ref = AI::network::compatible::compatible_gpu_manager::instance().get_forward_dispatcher();
+                    sppf->backward_gpu(dout, grad_input, batch_size, fwd_disp_ref);
+                    print(MES::_log, "[backward_seq] SPPF[{}] 使用 GPU 常驻状态 backward", li);
+                } else if (!sppf->input.empty()) {
                     sppf->backward(dout, grad_input, batch_size, sppf->input);
                     print(MES::_log, "[backward_seq] SPPF[{}] 复用 forward 保存的输入 ({} floats)", li, sppf->input.size());
                 } else if (static_cast<size_t>(li) < saved_layer_outputs_.size()

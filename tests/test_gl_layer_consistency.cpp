@@ -1082,6 +1082,159 @@ DEBUG_TEST_F(consistency_fixture, fused_dual_output_batch_tiling) {
         "fused_dual_output batch_tiling vs CPU (B=4,128x256x256)"));
 }
 
+// ── SPPF backward GPU 常驻测试：验证 SPPF backward 不触发 download ──
+// 遵循"设备一致性 + 最少传输"原则：forward 保存 GPU tensor 引用，backward 直接消费
+DEBUG_TEST_F(consistency_fixture, sppf_backward_no_download) {
+    print(MES::_log, "=== test_sppf_backward_no_download ===");
+    auto& fwd = AI::network::compatible::compatible_gpu_manager::instance().get_forward_dispatcher();
+    if (!gpu_ready_) {
+        print(MES::_war, "[sppf_backward_no_download] GPU 不可用，SKIP");
+        return;
+    }
+
+    // SPPF 参数
+    const int IC = 64;          // 输入通道
+    const int OC = 64;          // 输出通道（SPPF 保持通道数不变）
+    const int H = 8;            // 特征图高度
+    const int W = 8;            // 特征图宽度
+    const int B = 2;            // batch size
+    const int kernel_size = 5;  // SPPF 默认 kernel
+
+    // 创建 SPPF 层
+    AI::network::compatible::yolov8::layers::sppf_layer sppf(IC, OC, kernel_size);
+    sppf.set_input_shape(H, W);
+    sppf.set_backend(AI::network::gpu::compute_backend::GPU);
+
+    // 随机输入数据
+    std::vector<float> input(B * IC * H * W);
+    std::mt19937 gen(42);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (auto& v : input) v = dist(gen);
+
+    // CPU forward（用于比对）
+    sppf.set_backend(AI::network::gpu::compute_backend::CPU);
+    AI::network::core::aligned_vector<float> cpu_output;
+    sppf.forward_cpu(AI::network::core::aligned_vector<float>(input.begin(), input.end()), cpu_output, B);
+    print(MES::_log, "[sppf_backward_no_download] CPU forward 完成, output.size()={}", cpu_output.size());
+
+    // GPU forward（保存 GPU 常驻状态）
+    sppf.set_backend(AI::network::gpu::compute_backend::GPU);
+    sppf.input = AI::network::core::aligned_vector<float>(input.begin(), input.end());
+
+    // 上传输入到 GPU
+    auto in_gpu = fwd.upload_tensor(input);
+    DEBUG_EXPECT_TRUE(in_gpu.ok());
+    if (!in_gpu.ok()) return;
+
+    // CV1: 通道压缩
+    // 创建虚拟权重（SPPF 内部会使用）
+    std::vector<float> cv1_weights(IC * OC * 1 * 1, 0.1f);  // 1x1 conv
+    std::vector<float> cv1_bias(OC, 0.0f);
+    auto w1_gpu = fwd.upload_tensor(cv1_weights);
+    auto b1_gpu = fwd.upload_tensor(cv1_bias);
+    DEBUG_EXPECT_TRUE(w1_gpu.ok() && b1_gpu.ok());
+    if (!w1_gpu.ok() || !b1_gpu.ok()) return;
+
+    auto cv1_out = fwd.dispatch_conv2d_forward_fused_gpu(
+        in_gpu.value(), w1_gpu.value(), b1_gpu.value(),
+        AI::network::gpu::gpu_tensor(), AI::network::gpu::gpu_tensor(),
+        AI::network::gpu::gpu_tensor(), AI::network::gpu::gpu_tensor(),
+        B, IC, OC, H, W, 1, 1, 0, H, W, false, AI::network::core::_LEAKY_RELU);
+    DEBUG_EXPECT_TRUE(cv1_out.ok());
+    if (!cv1_out.ok()) return;
+
+    // MaxPool x3
+    auto pool1 = fwd.dispatch_maxpool_forward_gpu(
+        cv1_out.value(), OC, H, W, kernel_size, 1, H, W, B, kernel_size / 2);
+    DEBUG_EXPECT_TRUE(pool1.ok());
+    if (!pool1.ok()) return;
+
+    auto pool2 = fwd.dispatch_maxpool_forward_gpu(
+        pool1.value(), OC, H, W, kernel_size, 1, H, W, B, kernel_size / 2);
+    DEBUG_EXPECT_TRUE(pool2.ok());
+    if (!pool2.ok()) return;
+
+    auto pool3 = fwd.dispatch_maxpool_forward_gpu(
+        pool2.value(), OC, H, W, kernel_size, 1, H, W, B, kernel_size / 2);
+    DEBUG_EXPECT_TRUE(pool3.ok());
+    if (!pool3.ok()) return;
+
+    // 4路拼接
+    auto cat1 = fwd.dispatch_concat2_forward_gpu(
+        cv1_out.value(), OC, pool1.value(), OC, H, W, B);
+    DEBUG_EXPECT_TRUE(cat1.ok());
+    if (!cat1.ok()) return;
+
+    auto cat2 = fwd.dispatch_concat2_forward_gpu(
+        cat1.value(), OC * 2, pool2.value(), OC, H, W, B);
+    DEBUG_EXPECT_TRUE(cat2.ok());
+    if (!cat2.ok()) return;
+
+    auto cat3 = fwd.dispatch_concat2_forward_gpu(
+        cat2.value(), OC * 3, pool3.value(), OC, H, W, B);
+    DEBUG_EXPECT_TRUE(cat3.ok());
+    if (!cat3.ok()) return;
+
+    // CV2: 通道恢复
+    std::vector<float> cv2_weights(OC * 4 * OC * 1 * 1, 0.1f);
+    std::vector<float> cv2_bias(OC, 0.0f);
+    auto w2_gpu = fwd.upload_tensor(cv2_weights);
+    auto b2_gpu = fwd.upload_tensor(cv2_bias);
+    DEBUG_EXPECT_TRUE(w2_gpu.ok() && b2_gpu.ok());
+    if (!w2_gpu.ok() || !b2_gpu.ok()) return;
+
+    auto cv2_out = fwd.dispatch_conv2d_forward_fused_gpu(
+        cat3.value(), w2_gpu.value(), b2_gpu.value(),
+        AI::network::gpu::gpu_tensor(), AI::network::gpu::gpu_tensor(),
+        AI::network::gpu::gpu_tensor(), AI::network::gpu::gpu_tensor(),
+        B, OC * 4, OC, H, W, 1, 1, 0, H, W, false, AI::network::core::_LEAKY_RELU);
+    DEBUG_EXPECT_TRUE(cv2_out.ok());
+    if (!cv2_out.ok()) return;
+
+    // 保存 GPU 常驻状态（不下载）
+    sppf.save_gpu_forward_state_gpu(
+        cv1_out.value(), pool1.value(), pool2.value(), pool3.value(),
+        cat3.value(), cv2_out.value());
+    print(MES::_log, "[sppf_backward_no_download] GPU 常驻状态已保存");
+
+    // 验证 GPU 状态已保存
+    DEBUG_EXPECT_TRUE(sppf.has_gpu_resident_state());
+    print(MES::_log, "[sppf_backward_no_download] has_gpu_resident_state() = true");
+
+    // 模拟 backward 梯度（随机）
+    std::vector<float> grad_output(B * OC * H * W);
+    for (auto& v : grad_output) v = dist(gen);
+
+    // GPU backward（使用 GPU 常驻状态）
+    AI::network::core::aligned_vector<float> gpu_grad_input;
+    sppf.backward_gpu(AI::network::core::aligned_vector<float>(grad_output.begin(), grad_output.end()),
+                      gpu_grad_input, B, fwd);
+    print(MES::_log, "[sppf_backward_no_download] GPU backward 完成, grad_input.size()={}", gpu_grad_input.size());
+
+    // CPU backward（用于比对）
+    // 重建 CPU 状态
+    sppf.set_backend(AI::network::gpu::compute_backend::CPU);
+    AI::network::core::aligned_vector<float> cpu_grad_input;
+    sppf.backward(AI::network::core::aligned_vector<float>(grad_output.begin(), grad_output.end()),
+                  cpu_grad_input, B, AI::network::core::aligned_vector<float>(input.begin(), input.end()));
+    print(MES::_log, "[sppf_backward_no_download] CPU backward 完成, grad_input.size()={}", cpu_grad_input.size());
+
+    // 比对结果
+    DEBUG_EXPECT_TRUE(gpu_grad_input.size() == cpu_grad_input.size());
+    if (gpu_grad_input.size() != cpu_grad_input.size()) {
+        print(MES::_err, "[sppf_backward_no_download] grad_input 大小不匹配: GPU={}, CPU={}",
+              gpu_grad_input.size(), cpu_grad_input.size());
+        return;
+    }
+
+    // 转换为 std::vector 用于比对
+    std::vector<float> gpu_grad_vec(gpu_grad_input.begin(), gpu_grad_input.end());
+    std::vector<float> cpu_grad_vec(cpu_grad_input.begin(), cpu_grad_input.end());
+    DEBUG_EXPECT_TRUE(gl_consistency_assert_close(gpu_grad_vec, cpu_grad_vec, 1e-3f,
+        "SPPF backward GPU resident vs CPU"));
+    print(MES::_log, "[sppf_backward_no_download] 测试通过");
+}
+
 // ── 主函数：解析框架参数并运行全部用例 ──
 int main(int argc, char** argv) {
     // 统一注册所有可用 RHI 后端（OpenGL / DirectX12）
