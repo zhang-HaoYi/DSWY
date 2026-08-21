@@ -2,8 +2,31 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.12
-**更新日期**: 2026-08-20
+**最新版本**: 1.13.13
+**更新日期**: 2026-08-21
+
+---
+
+## [1.13.13] - 2026-08-21
+
+### Changed
+- **DAG Workspace 降级**：workspace 退化为纯粹工作区，不再承接层间信息传递
+- **saved_layer_outputs_ 预分配**：forward 开始时 resize(layers_.size()+1)，按索引赋值
+- **清理 dead code**：删除 backward_pending_ 死代码
+- **简化 layer_workspace**：删除 saved_input/saved_output 指针，新增 grad_output 字段
+- **CONV/SPPF 零拷贝读取**：backward_dag 改为指针直接引用 saved_layer_outputs_
+- **SPPF backward_gpu**：补齐 cv1_->full_output 赋值，修复 GL backward crash
+
+### Fixed
+- 消除 workspace 与 saved_layer_outputs_ 双重内存占用
+- 统一数据链路：CPU 数据走 saved_layer_outputs_，GPU 数据走 fwd_output_gpu_cache_
+- 修复 C2F forward_batch_slice 缺少 input_ 赋值导致 backward 状态缺失
+- 修复 SPPF backward_gpu 中 cv1_->full_output 未赋值导致 GL crash
+
+### Removed
+- layer_workspace::saved_input / saved_output 指针
+- layer_workspace::full_input / full_output 字段
+- backward_pending_ 成员变量
 
 ---
 
