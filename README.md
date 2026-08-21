@@ -12,9 +12,10 @@
 ### [2026-08-21] - UI 统一控件树（控件文本）模块 + 终端 UI 丰富化
 - 🚀 **统一控件树（控件文本）模块** `ui::widget`（include/UI/Widget/）：后端无关控件树 + HTML 控件文本 parse/serialize + `ui_target` 目标路由；**同空间树 -> 两套 UI 构型**（一份文本可解析为窗口 UI 或终端 UI）
 - 🔄 **Window UI 接入**：`ui_html_loader/serializer` 重构为经统一控件树工作，`ui_html_mapping` 新增 widget 提取重载（原 13 项回归测试全通过）
-- 🚀 **终端 UI 丰富化**：theme 主题系统（opencode/minimal/light/ocean/monokai）+ animation 动画系统（easing+tween）+ 统一控件基类 `terminal_widget` + 控件集（label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view/panel）+ 帧动画接入
+- 🚀 **终端 UI 丰富化**：theme 主题系统（opencode/minimal/light/ocean/monokai）+ animation 动画系统（easing+tween）+ 统一控件基类 `terminal_widget` 重构为 **Mixin 组合 + CRTP**（对齐 Window `control_base`，`control/mixin/` 六 Mixin 职责拆分，属性命名完全对齐）+ 控件集（label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view/panel）+ 帧动画接入
 - 🚀 **终端 UI HTML 解析**：`ui::terminal::html::load_terminal()` 将统一控件树翻译为终端控件树（渲染/焦点 Tab/按键/按名查找），支持把**编写为 window 的布局解析为终端 UI**
 - 🎨 **可视化验证**：`test_terminal_html_visual`（3 项，渲染为文本快照输出并断言）+ `example_terminal_html_visual`（非交互，ANSI 真彩渲染 + 文本快照 + `--theme` 主题切换）
+- ✅ **ai_cli 兼容确认**：ai_cli 终端 UI 基于独立控件 `interactive_menu`/`text_input`（未被重构波及），编译链接通过，行为经 `test_terminal_ui` 8/8 回归验证
 - ✅ 测试：test_ui_widget_tree 6 项 + test_terminal_html 7 项 + test_terminal_html_visual 3 项 + test_ui_html_layout 回归 13 项全通过；示例 `demo_terminal_html` / `visual_terminal_html`
 
 ### [2026-08-21] - GL 加速链修复系列：loss 恒定/震荡根因 + 显存泄漏 + 反超 CPU

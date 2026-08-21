@@ -43,6 +43,10 @@
 
 ### 📋 备注
 
+- **ai_cli 终端 UI 兼容确认**：ai_cli（examples/ai_cli/main.cpp）终端 UI 仅使用独立控件
+  `interactive_menu` / `text_input`（未被 Mixin 重构波及），编译链接通过
+  （`bin/Release/ai_cli.exe`），行为经 `test_terminal_ui` 8/8 回归验证；保持现状，未接入
+  `terminal_html` 新形态。
 - `test_theme_animation` 的 `multiple_tweens_with_theme_switch` 用例存在**既有**窗口动画
   crash（UI/Window/core/animation.h，本次未改动），与本次变更无关。
 

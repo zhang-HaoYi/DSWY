@@ -313,6 +313,11 @@ if (result.ok()) {
 `button`、`checkbox`、`progress-bar`、`slider`、`dropdown`、`text-input`、
 `list-view`、`tree-view`、`status-bar`。
 
+> 终端控件体系（`UI/Terminal/control/`）采用与 Window `control_base` 一致的
+> **Mixin 组合 + CRTP** 架构（`control/mixin/` 六 Mixin），属性 API 命名与 Window
+> 完全对齐；翻译逻辑各自独立（Window `ui::html` / 终端 `ui::terminal::html`）。
+> 详见 `docs/开发手册/ui/terminal_ui/`。
+
 ### 测试
 
 | 测试文件 | 说明 |

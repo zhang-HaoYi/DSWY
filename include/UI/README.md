@@ -68,7 +68,8 @@
 | `primitives.h` | 进度条/对齐/表格/阴影/按钮等高级绘制 |
 | `types.h` | 基础类型定义 |
 | `i18n.h` | 国际化文本翻译 |
-| `control/widget.h` | 统一控件基类 `terminal_widget` + 容器 `terminal_panel` |
+| `control/widget.h` | 统一控件基类 `terminal_widget`（**Mixin 组合 + CRTP**，对齐 Window `control_base`）+ 容器 `terminal_panel` |
+| `control/mixin/` | 六 Mixin 职责拆分（property/style/layout/event_handler/hierarchy/animation），属性命名对齐 Window |
 | `control/widgets.h` | 控件集：label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view |
 | `control/text_input.h` | 交互式文本输入控件（独立模式） |
 | `control/interactive_menu.h` | 交互式菜单控件 |
