@@ -426,6 +426,9 @@ namespace opengl {
             auto* gl_buf = dynamic_cast<gl_buffer*>(staging);
             if (!gl_buf) return false;
             
+            // 溢出缓冲可能处于「存储已释放」状态：先分配 VRAM 再上传
+            if (!gl_buf->ensure_storage()) return false;
+            
             void* mapped = gl_buf->map();
             if (!mapped) return false;
             
@@ -445,6 +448,9 @@ namespace opengl {
 
             auto* gl_buf = dynamic_cast<gl_buffer*>(staging);
             if (!gl_buf) return false;
+
+            // 溢出缓冲可能处于「存储已释放」状态：先分配 VRAM 再读回
+            if (!gl_buf->ensure_storage()) return false;
 
             // 确保 GPU 计算完成后再读取
             glMemoryBarrier(GL_ALL_BARRIER_BITS);

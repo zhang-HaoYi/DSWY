@@ -10,6 +10,15 @@
 //     "GPU 未读完即复用"；代次可通过 get_generation 查询用于诊断与测试
 //   - 生命周期：归还路径挂在 shared_ptr<rhi::buffer> 自定义删除器上——
 //     gpu_tensor 析构（最后引用释放）即自动回池，无需显式调用 release
+//   - 显存溢出模式（VRAM 卸载）：RHI 初始化后由 gl_vram_monitor 获取真实
+//     VRAM 容量（NVX 扩展 → DXGI 回退，不硬编码）。acquire 时查询显存使用率，
+//     达到溢出阈值（85%）时本次获取的缓冲进入溢出模式：新建缓冲构造后立即
+//     释放 VRAM（数据驻留 gpu_tensor.host_data），使用时由 upload/download
+//     路径 ensure_storage 重新分配；溢出缓冲在 retire_until 确认（GPU 已完成）
+//     回池时再次释放 VRAM，留足空间。使用率回落（<80%，带滞回）后退出溢出模式。
+//     注意：释放点必须在 retire_until 而非 retire_raw——pending 期间缓冲仍可能
+//     被「已录制未执行」的批命令引用，提前释放 VRAM 会破坏数据有效性。
+//     不可获取显存信息时（扩展与 DXGI 均不可用）整体退化为原有行为。
 //
 // 依赖 GL 上下文：gl_buffer 构造/析构使用 glGenBuffers/glBufferData/glDeleteBuffers，
 // 必须在 GL 上下文激活期间使用（与 gpu_device_manager 生命周期一致）。
@@ -18,6 +27,7 @@
 
 #include "../buffer_pool.h"
 #include "gl_resources.h"
+#include "gl_vram_monitor.h"
 #include <deque>
 #include <unordered_map>
 #include <vector>
@@ -88,6 +98,11 @@ public:
                 m_generation.erase(buf);
                 delete buf;
             } else {
+                // 溢出缓冲：GPU 已确认完成、即将回池可复用——此时释放 VRAM
+                // （数据在 host_data；下次 acquire + upload 时 ensure_storage 重分配）。
+                // 不能在 retire_raw 提前释放：pending 期间缓冲仍可能被「已录制未执行」
+                // 的批命令引用，提前释放会破坏数据有效性（延迟退役的语义前提）
+                if (buf->is_overflow()) buf->release_storage();
                 free_list.push_back(buf);
             }
         }
@@ -110,6 +125,8 @@ public:
         m_created_count = 0;
         m_reused_count = 0;
         m_submit_seq = 0;
+        m_overflow_active = false;
+        m_last_log_pct = -1;
     }
 
     // ---- 诊断/测试访问器 ----
@@ -142,6 +159,10 @@ private:
 
     // 池内取缓冲：空闲表命中则复用（代次 +1），否则新建 gl_buffer
     rhi::buffer* obtain_raw(size_t size_bytes) {
+        // 溢出模式检查：显存使用率接近爆时，本次获取的缓冲进入溢出模式
+        // （进入/退出/进行中的告警日志在 update_overflow_state 内节流输出）
+        update_overflow_state();
+
         size_t key = bucket_key(size_bytes);
         auto& free_list = m_free[key];
         if (!free_list.empty()) {
@@ -149,6 +170,9 @@ private:
             free_list.pop_back();
             ++m_generation[buf];
             ++m_reused_count;
+            // 溢出模式下复用缓冲同样标记溢出（回池时释放 VRAM）；
+            // 非溢出模式清除历史溢出标记（恢复 VRAM 驻留）
+            buf->set_overflow(m_overflow_active);
             return buf;
         }
         // 池空：glGenBuffers + glBufferData 新建
@@ -166,6 +190,12 @@ private:
         }
         m_generation[buf] = 1;
         ++m_created_count;
+        // 溢出模式：构造后立即释放 VRAM（数据驻留 host_data，使用时上传再分配），
+        // 使新建缓冲不自驻显存、留足空间
+        if (m_overflow_active) {
+            buf->set_overflow(true);
+            buf->release_storage();
+        }
         return buf;
     }
 
@@ -173,6 +203,60 @@ private:
     void retire_raw(rhi::buffer* raw) {
         m_pending.push_back({raw, m_submit_seq});
     }
+
+    // ===== 显存溢出模式（VRAM 卸载）=====
+
+    // 查询当前显存使用率（0-100 整数百分比）；返回 -1 表示无法获取
+    int vram_usage_pct() {
+        size_t total = 0, used = 0;
+        if (!m_vram.query_usage(total, used) || total == 0) return -1;
+        const size_t u = (used > total) ? total : used;
+        return static_cast<int>(u * 100 / total);
+    }
+
+    // 刷新溢出模式状态：按当前使用率决定进入/退出，并节流打印告警日志
+    // （使用率首次 >=85% 打印进入；回落 <80% 打印退出；进行中变化 >=5% 再打，
+    //   避免每次 acquire 刷屏）
+    // protected + virtual：允许测试子类覆写以确定性驱动溢出路径（行为对正常用户无影响）
+    virtual void update_overflow_state() {
+        const int pct = vram_usage_pct();
+        if (pct < 0) return;  // 无法获取显存信息：保持现状（不进入也不退出）
+
+        if (!m_overflow_active) {
+            if (pct >= k_overflow_pct) {
+                m_overflow_active = true;
+                m_last_log_pct = pct;
+                print(MES::_war, "<rhi_buffer> vram已使用{}% 显存使用率超阈值({}%)，"
+                      "缓冲池进入溢出模式：新缓冲驻留主机内存，使用时上传、用完释放",
+                      pct, k_overflow_pct);
+            }
+        } else {
+            if (pct < k_exit_pct) {
+                m_overflow_active = false;
+                m_last_log_pct = -1;
+                print(MES::_war, "<rhi_buffer> vram已使用{}% 显存使用率回落({}%)，退出溢出模式",
+                      pct, k_exit_pct);
+            } else if (pct >= m_last_log_pct + k_log_step_pct) {
+                m_last_log_pct = pct;
+                print(MES::_war, "<rhi_buffer> vram已使用{}% 溢出模式进行中", pct);
+            }
+        }
+    }
+
+    // 溢出阈值：显存使用率 >= 85% 时新缓冲进入溢出模式（不自驻 VRAM）
+    static constexpr int k_overflow_pct = 85;
+    // 退出阈值：显存使用率回落 < 80% 时退出溢出模式（带滞回，防抖动）
+    static constexpr int k_exit_pct = 80;
+    // 日志节流：溢出模式进行中，使用率较上次日志变化 >= 5% 才再次打印
+    static constexpr int k_log_step_pct = 5;
+
+protected:
+    // 当前是否处于溢出模式（protected：测试子类可覆写 update_overflow_state 后强制）
+    bool m_overflow_active = false;
+    // 上次告警日志的使用率（-1 表示未打印过）
+    int m_last_log_pct = -1;
+
+private:
 
     // pending 延迟退役队列：release_seq 为归还时的提交序号
     struct pending_entry {
@@ -190,6 +274,9 @@ private:
     size_t m_reused_count = 0;
     // 每个桶最多驻留的空闲缓冲数，超出部分在 retire_until 时物理回收
     size_t m_max_free_per_bucket = 8;
+
+    // 显存查询器（NVX → DXGI 回退；不可用时溢出管理整体退化）
+    gl_vram_monitor m_vram;
 };
 
 } // namespace opengl

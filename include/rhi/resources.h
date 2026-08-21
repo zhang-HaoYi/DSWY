@@ -34,6 +34,20 @@ namespace rhi {
         /// OpenGL: glGetNamedBufferSubData 或 glMapNamedBufferRange(GL_MAP_READ_BIT)
         /// DX12:   Map READBACK heap → memcpy → Unmap
         virtual bool readback_data(void* dst, size_t size, size_t offset = 0) = 0;
+
+        // ===== 显存溢出模式接口（VRAM 卸载）=====
+        // 默认空实现（非池化后端 / 无溢出支持时安全退化，行为与原来完全一致）：
+        // 溢出缓冲数据驻留主机内存（gpu_tensor.host_data），VRAM 仅在「使用期」
+        // （upload→dispatch→download）分配；回池确认（GPU 已完成）后释放 VRAM。
+        // 标记/查询溢出模式
+        virtual void set_overflow(bool /*v*/) {}
+        virtual bool is_overflow() const { return false; }
+        // 确保 VRAM 已分配（存储被释放时重新分配）；失败（GL_OUT_OF_MEMORY）返回 false
+        virtual bool ensure_storage() { return true; }
+        // 释放 VRAM 但保留对象句柄（数据仍驻留主机内存，可后续 ensure_storage 重建）
+        virtual void release_storage() {}
+        // 查询存储是否已释放（VRAM 未分配）
+        virtual bool is_storage_released() const { return false; }
     };
 
     // 纹理接口

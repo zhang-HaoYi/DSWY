@@ -57,6 +57,12 @@ namespace opengl {
                 return m_mapped_data;
             }
 
+            // 溢出缓冲可能处于「存储已释放」状态：先确保 VRAM 已分配再映射
+            if (!ensure_storage()) {
+                throw rhi_error("缓冲区显存分配失败（GL_OUT_OF_MEMORY），无法映射: " +
+                                std::to_string(m_buffer_id));
+            }
+
             // 确保缓冲区ID有效
             if (m_buffer_id == 0) {
                 throw rhi_error("缓冲区未创建或已销毁");
@@ -105,6 +111,8 @@ namespace opengl {
         // GPU→CPU 读回缓冲区数据
         bool readback_data(void* dst, size_t size, size_t offset = 0) override {
             if (!dst || size == 0 || offset + size > m_size) return false;
+            // 溢出缓冲可能处于「存储已释放」状态：先确保 VRAM 已分配再读回
+            if (!ensure_storage()) return false;
             glBindBuffer(m_gl_target, m_buffer_id);
             void* mapped = glMapBufferRange(m_gl_target, static_cast<GLintptr>(offset),
                                             static_cast<GLsizeiptr>(size), GL_MAP_READ_BIT);
@@ -120,6 +128,11 @@ namespace opengl {
 
         // 上传数据到缓冲区
         void upload_data(const void* data, size_t size, size_t offset = 0) {
+            // 溢出缓冲可能处于「存储已释放」状态：先确保 VRAM 已分配再上传
+            if (!ensure_storage()) {
+                throw rhi_error("缓冲区显存分配失败（GL_OUT_OF_MEMORY），无法上传: " +
+                                std::to_string(m_buffer_id));
+            }
             if (offset + size > m_size) {
                 throw rhi_error("缓冲区数据上传超出范围");
             }
@@ -138,6 +151,48 @@ namespace opengl {
         GLenum get_gl_target() const {
             return m_gl_target;
         }
+
+        // ===== 显存溢出模式支持（缓冲池 VRAM 卸载） =====
+        // 溢出缓冲：数据驻留 host（gpu_tensor.host_data），VRAM 仅在「使用期」
+        // （upload→dispatch→download）分配；回池确认（retire_until）后释放 VRAM。
+
+        // 标记/查询溢出模式：溢出缓冲在回池（GPU 确认完成后）时释放 VRAM
+        void set_overflow(bool v) override { m_overflow = v; }
+        bool is_overflow() const override { return m_overflow; }
+
+        // 确保 VRAM 已分配：若存储已被 release_storage 释放则重新 glBufferData
+        // 分配（大小 = m_size，即桶大小）；未释放时为空操作。
+        // 返回 false 表示 GL_OUT_OF_MEMORY 分配失败（调用方须处理，不得继续使用）
+        bool ensure_storage() override {
+            if (!m_storage_released) return true;
+            if (m_buffer_id == 0) return false;
+
+            glBindBuffer(m_gl_target, m_buffer_id);
+            while (glGetError() != GL_NO_ERROR) {}  // 清空历史错误队列
+            glBufferData(m_gl_target, static_cast<GLsizeiptr>(m_size), nullptr, get_gl_usage());
+            const GLenum err = glGetError();
+            glBindBuffer(m_gl_target, 0);
+            if (err == GL_OUT_OF_MEMORY) {
+                print(MES::_err, "<OpenGL_Buffer> 显存重新分配失败: GL_OUT_OF_MEMORY (ID={}, 大小={} 字节)",
+                      m_buffer_id, m_size);
+                return false;
+            }
+            m_storage_released = false;
+            return true;
+        }
+
+        // 释放 VRAM 但保留 GL 句柄：glBufferData(size=0) 归还显存，
+        // 对象句柄保留，后续 ensure_storage 可重新分配（构造后立即释放的稳妥方案）
+        void release_storage() override {
+            if (m_storage_released || m_buffer_id == 0) return;
+            glBindBuffer(m_gl_target, m_buffer_id);
+            glBufferData(m_gl_target, 0, nullptr, get_gl_usage());
+            glBindBuffer(m_gl_target, 0);
+            m_storage_released = true;
+        }
+
+        // 查询存储是否已释放（VRAM 未分配）
+        bool is_storage_released() const override { return m_storage_released; }
 
     private:
         GLenum get_gl_usage() const {
@@ -158,6 +213,10 @@ namespace opengl {
         GLuint m_buffer_id;
         GLenum m_gl_target;
         void* m_mapped_data;
+        // 显存溢出模式标志：溢出缓冲回池时释放 VRAM（数据驻留 host_data）
+        bool m_overflow = false;
+        // 显存存储是否已释放（GL 句柄保留，VRAM 未分配，待 ensure_storage 重建）
+        bool m_storage_released = false;
     };
 
     // OpenGL纹理实现

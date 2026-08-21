@@ -102,6 +102,25 @@ test_yolov8 的 GL 加速路径存在三个已静态定位的问题：
 
 验证：batch=16 训练不再 bad_alloc（复现验证）；test_gl_command_batch 6/6 + test_gl_layer_consistency 14/14 通过（数值不受影响）；静态核对无残留 host_data.size() 判断。
 
+### D5: RHI 显存溢出机制（VRAM 卸载，batch=8/16 容量问题缓解）
+
+**问题**：batch=8/16 崩溃根因是 GPU 显存工作集超 8GB（全尺度模型：BN 状态 4.5GB@b8 + gemm_pre_bn 2.25GB + fwd cache 1.2GB + C2f 0.85GB），非代码逻辑 bug。
+
+**方案**（RHI 层通用机制，不触碰网络层）：
+1. **VRAM 真实查询**：`gl_vram_monitor`（include/rhi/opengl/gl_vram_monitor.h）——NVX 扩展（GL_GPU_MEMORY_INFO_TOTAL/CURRENT_AVAILABLE_MEMORY_NVX，KB）→ DXGI 回退（IDXGIAdapter3::QueryVideoMemoryInfo，选显存最大的非软件适配器）→ 均不可用则整体退化。实测 total=8151MB。
+2. **缓冲池溢出模式**（gl_buffer_pool.h）：acquire 时查询使用率，≥85% 进入溢出模式（<80% 退出，带滞回）；溢出缓冲构造后立即 `release_storage()`（glBufferData(0) 释放 VRAM 保留句柄，数据驻留 host_data），upload/download 路径 `ensure_storage()` 按需重分配；**释放点必须在 retire_until（GPU 确认完成）而非 retire_raw**——pending 期间缓冲仍可能被「已录制未执行」的批命令引用。
+3. **告警日志**：`<rhi_buffer> vram已使用{xx}%`，进入/退出/进行中（变化≥5%）节流打印，`MES::_war`。
+
+**已知限制**：NVIDIA 驱动将 host-visible GL 缓冲置于系统内存——NVX 当前使用率不反映池缓冲占用，85% 阈值可能在真实训练（dispatch 绑定工作集）才触发，属保守降级；池化缓冲实际驻留系统内存的机制（GL 驱动自主决定）意味着溢出模式的收益取决于驱动行为。
+
+### D6: C2F GPU 权重缓存失效（loss 震荡根因）
+
+**问题**：`c2f_gpu_weights_` 只在 forward 上传（yolov8_network.h:2504-2542），backward_sequential 清理块（3563-3584）只清 `weights_gpu_cache_`/`sppf_gpu_weights_`，**漏清 c2f** → weight_update_dag 每轮更新 CPU 权重后，C2F forward/backward 恒用第一轮旧 GPU 权重 → 梯度与权重错位 → loss 震荡不收敛（22→44）。
+
+**修复**：清理块补 `c2f_gpu_weights_.clear()`（每轮重建，用最新 CPU 权重）。
+
+**配套防御**：CONV GPU 成功判定（2415）补 `buffer` 有效性检查——GL_OOM 空 buffer（element_count 保留、buffer=nullptr）不再被误判成功写入 cache。
+
 ## [S3] Out of Scope
 
 - C2F split 下载+重传、SPPF/DETECT 输入下载等"GPU 层内 CPU 传输点"（属后续性能优化，需 GPU split shader 等新 shader，本次不动）。
@@ -114,3 +133,5 @@ test_yolov8 的 GL 加速路径存在三个已静态定位的问题：
 - [x] T2: 删除各 dispatch 输出 buffer 全 0 预上传（保留 host_data 0 初始化） — acceptance: 静态核对无 fill+upload 残留；test_gl_layer_consistency 数值一致（covers: D2）
 - [x] T3: col_buf/输出 buffer 网络级或 dispatcher 级缓存复用 + glBufferData 失败显式检测 — acceptance: 静态核对大 buffer 不再批内每 dispatch 新建；GL 分配失败有显式错误路径（covers: D3; depends: T2）
 - [x] T4: host_data 瘦身 — 清空 GPU 常驻中间 tensor 的 CPU 镜像（6 类保存点）+ 5 处 host_data.size() 判断迁移到 element_count — acceptance: batch=16 训练不再 bad_alloc；test_gl_command_batch 6/6 + test_gl_layer_consistency 14/14 通过；静态核对无残留 host_data.size() 判断（covers: D4; depends: T1/T2/T3）
+- [x] T5: RHI 显存溢出机制 — gl_vram_monitor（NVX→DXGI 回退）+ buffer 池 85% 阈值溢出卸载（acquire 不驻留/upload 分配/retire 确认后释放）+ `<rhi_buffer>` 告警 — acceptance: 三测试套件通过（6/6+14/14+3/3）；静态核对溢出生命周期完整（covers: D5; depends: T3）
+- [x] T6: C2F GPU 权重缓存随步清除 + CONV GPU 成功判定补 buffer 有效性 — acceptance: 清理块含 c2f_gpu_weights_.clear()；loss 震荡消除（复现验证 batch=4）；OOM 空 buffer 不再误判成功（covers: D6）
