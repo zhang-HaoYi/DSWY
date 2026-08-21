@@ -4,8 +4,8 @@
  * @file widgets.h
  * @brief 终端 UI 控件集（对齐 Window UI 的常用控件）
  *
- * 提供与 Window UI 对齐的常用控件，均继承 terminal_widget（control/widget.h），
- * 支持主题取色与帧动画：
+ * 提供与 Window UI 对齐的常用控件，均继承 terminal_widget（control/widget.h，
+ * Mixin 组合 + CRTP 架构），属性 API 命名与 Window 对齐，支持主题取色与帧动画：
  *   - label        文本标签（可多行）
  *   - button       按钮（按下动画 + 回调）
  *   - checkbox     复选框（勾选动画 + 回调）
@@ -17,7 +17,6 @@
  *   - list_view    列表视图（包装现有 list_view）
  *   - tree_view    树形视图（包装现有 tree_view_terminal）
  *
- * 控件的通用属性（name/text/bounds/visible/enabled/focused）由基类提供；
  * 颜色统一从 terminal_theme_manager 解析，支持运行时切换主题。
  */
 
@@ -62,8 +61,6 @@ public:
 
     void set_h_align(horizontal_align a) { h_align_ = a; }
     void set_multiline(bool m) { multiline_ = m; }
-    void set_foreground(const terminal_color& c) { fg_ = c; }
-    void set_background(const terminal_color& c) { bg_ = c; }
     void set_flags(cell_flags f) { flags_ = f; }
 
     void render(canvas& cvs) override {
@@ -72,8 +69,8 @@ public:
         const rect& b = get_bounds();
         if (b.is_empty()) return;
 
-        terminal_color fg = fg_.mode() != color_mode::default_mode ? fg_ : pal.fg;
-        terminal_color bg = bg_.mode() != color_mode::default_mode ? bg_ : pal.bg;
+        terminal_color fg = get_text_color().mode() != color_mode::default_mode ? get_text_color() : pal.fg;
+        terminal_color bg = get_background_color().mode() != color_mode::default_mode ? get_background_color() : pal.bg;
 
         // 背景填充
         if (!bg.is_transparent()) {
@@ -92,8 +89,6 @@ public:
 private:
     horizontal_align h_align_ = horizontal_align::left;
     bool multiline_ = false;
-    terminal_color fg_;
-    terminal_color bg_;
     cell_flags flags_ = cell_flags::none;
 };
 
@@ -109,10 +104,9 @@ public:
     void set_on_click(std::function<void()> cb) { on_click_ = std::move(cb); }
     void set_pressed(bool p) { pressed_ = p; }
     bool is_pressed() const { return pressed_; }
-    void set_foreground(const terminal_color& c) { fg_ = c; }
-    void set_background(const terminal_color& c) { bg_ = c; }
 
     void update(int delta_ms) override {
+        terminal_widget::update(delta_ms);
         press_tween_.update(delta_ms);
     }
 
@@ -122,8 +116,8 @@ public:
         const rect& b = get_bounds();
         if (b.is_empty()) return;
 
-        terminal_color fg = fg_.mode() != color_mode::default_mode ? fg_ : pal.fg;
-        terminal_color bg = bg_.mode() != color_mode::default_mode ? bg_ : pal.accent;
+        terminal_color fg = get_text_color().mode() != color_mode::default_mode ? get_text_color() : pal.fg;
+        terminal_color bg = get_background_color().mode() != color_mode::default_mode ? get_background_color() : pal.accent;
         if (!is_enabled()) {
             fg = pal.dim;
             bg = pal.input_bg;
@@ -137,7 +131,7 @@ public:
         primitives::draw_button(cvs, draw_b, get_text(), fg, bg, pressed_ || offset > 0);
     }
 
-    bool focusable() const override { return true; }
+    bool is_focusable() const override { return true; }
 
     bool handle_key(int key_code) override {
         if (!is_enabled()) return false;
@@ -158,8 +152,6 @@ public:
 private:
     std::function<void()> on_click_;
     bool pressed_ = false;
-    terminal_color fg_;
-    terminal_color bg_;
     tween press_tween_;
 };
 
@@ -178,7 +170,10 @@ public:
     void toggle() { set_checked(!checked_); if (on_change_) on_change_(checked_); }
     void set_on_change(std::function<void(bool)> cb) { on_change_ = std::move(cb); }
 
-    void update(int delta_ms) override { check_tween_.update(delta_ms); }
+    void update(int delta_ms) override {
+        terminal_widget::update(delta_ms);
+        check_tween_.update(delta_ms);
+    }
 
     void render(canvas& cvs) override {
         if (!is_visible()) return;
@@ -203,7 +198,7 @@ public:
                               is_focused() ? pal.accent : fg, bg);
     }
 
-    bool focusable() const override { return true; }
+    bool is_focusable() const override { return true; }
 
     bool handle_key(int key_code) override {
         if (!is_enabled()) return false;
@@ -244,6 +239,7 @@ public:
     void set_show_percent(bool s) { show_percent_ = s; }
 
     void update(int delta_ms) override {
+        terminal_widget::update(delta_ms);
         value_tween_.update(delta_ms);
         if (!value_tween_.running) display_progress_ = target_progress_;
         else display_progress_ = value_tween_.value();
@@ -290,6 +286,7 @@ public:
     void set_on_change(std::function<void(float)> cb) { on_change_ = std::move(cb); }
 
     void update(int delta_ms) override {
+        terminal_widget::update(delta_ms);
         value_tween_.update(delta_ms);
         display_value_ = value_tween_.running ? value_tween_.value() : value_;
     }
@@ -325,7 +322,7 @@ public:
         cvs.draw_text_bounded(b.x, track_y - 1, b.width, text, pal.dim, pal.bg);
     }
 
-    bool focusable() const override { return true; }
+    bool is_focusable() const override { return true; }
 
     bool handle_key(int key_code) override {
         if (!is_enabled()) return false;
@@ -375,6 +372,7 @@ public:
     void set_on_change(std::function<void(int)> cb) { on_change_ = std::move(cb); }
 
     void update(int delta_ms) override {
+        terminal_widget::update(delta_ms);
         open_tween_.update(delta_ms);
         if (open_ && !options_.empty()) {
             highlight_ = std::clamp(highlight_, 0, static_cast<int>(options_.size()) - 1);
@@ -420,7 +418,7 @@ public:
         }
     }
 
-    bool focusable() const override { return true; }
+    bool is_focusable() const override { return true; }
 
     bool handle_key(int key_code) override {
         if (!is_enabled()) return false;
@@ -464,27 +462,20 @@ public:
     terminal_status_bar() = default;
     explicit terminal_status_bar(const rect& r) { set_bounds(r); }
 
-    void set_foreground(const terminal_color& c) { fg_ = c; }
-    void set_background(const terminal_color& c) { bg_ = c; }
-
     void render(canvas& cvs) override {
         if (!is_visible()) return;
         const auto& pal = palette();
         const rect& b = get_bounds();
         if (b.is_empty()) return;
 
-        terminal_color fg = fg_.mode() != color_mode::default_mode ? fg_ : pal.fg;
-        terminal_color bg = bg_.mode() != color_mode::default_mode ? bg_ : pal.dim;
+        terminal_color fg = get_text_color().mode() != color_mode::default_mode ? get_text_color() : pal.fg;
+        terminal_color bg = get_background_color().mode() != color_mode::default_mode ? get_background_color() : pal.dim;
 
         for (int x = b.x; x < b.x + b.width; ++x)
             cvs.set_cell(x, b.y, cell{U' ', fg, bg});
 
         cvs.draw_text_bounded(b.x + 1, b.y, b.width - 2, get_text(), fg, bg);
     }
-
-private:
-    terminal_color fg_;
-    terminal_color bg_;
 };
 
 // =============================================================================
@@ -513,6 +504,7 @@ public:
     void set_on_submit(std::function<void(const std::string&)> cb) { on_submit_ = std::move(cb); }
 
     void update(int delta_ms) override {
+        terminal_widget::update(delta_ms);
         if (is_focused()) {
             blink_ms_ += delta_ms;
             if (blink_ms_ >= 500) { blink_ms_ = 0; blink_on_ = !blink_on_; }
@@ -558,7 +550,7 @@ public:
         }
     }
 
-    bool focusable() const override { return true; }
+    bool is_focusable() const override { return true; }
 
     bool handle_key(int key_code) override {
         if (!is_enabled()) return false;
@@ -620,14 +612,14 @@ public:
     void clear_items() { inner_.clear_items(); }
     int selected_id() const { return inner_.get_selected_id(); }
 
-    void update(int delta_ms) override { (void)delta_ms; }
+    void update(int delta_ms) override { terminal_widget::update(delta_ms); }
 
     void render(canvas& cvs) override {
         if (!is_visible()) return;
         inner_.render(cvs, get_bounds());
     }
 
-    bool focusable() const override { return true; }
+    bool is_focusable() const override { return true; }
 
     bool handle_key(int key_code) override {
         if (!is_enabled()) return false;
@@ -654,14 +646,14 @@ public:
     void add_nodes(const std::vector<tree_view_node>& nodes) { inner_.add_nodes(nodes); }
     void clear_nodes() { inner_.clear_nodes(); }
 
-    void update(int delta_ms) override { (void)delta_ms; }
+    void update(int delta_ms) override { terminal_widget::update(delta_ms); }
 
     void render(canvas& cvs) override {
         if (!is_visible()) return;
         inner_.render(cvs, get_bounds());
     }
 
-    bool focusable() const override { return true; }
+    bool is_focusable() const override { return true; }
 
     bool handle_key(int key_code) override {
         if (!is_enabled()) return false;

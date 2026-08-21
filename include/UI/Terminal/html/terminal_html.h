@@ -199,8 +199,8 @@ inline widget_result<terminal_widget_ptr> build_widget(const widget_node& node) 
         detail::apply_common(w.get(), node);
         if (!node.text.empty()) w->set_text(node.text);
         if (auto v = node.attr("text"); v) w->set_text(*v);
-        if (auto c = node.attr_color("text-color"); c) w->set_foreground(detail::color_from_rgba(*c));
-        if (auto c = node.attr_color("bg-color"); c) w->set_background(detail::color_from_rgba(*c));
+        if (auto c = node.attr_color("text-color"); c) w->set_text_color(detail::color_from_rgba(*c));
+        if (auto c = node.attr_color("bg-color"); c) w->set_background_color(detail::color_from_rgba(*c));
         if (tag == "text-display") w->set_multiline(true);
         return widget_result<terminal_widget_ptr>::success(w);
     }
@@ -210,8 +210,8 @@ inline widget_result<terminal_widget_ptr> build_widget(const widget_node& node) 
         detail::apply_common(w.get(), node);
         if (auto v = node.attr("text"); v) w->set_text(*v);
         if (node.text.empty() == false && w->get_text().empty()) w->set_text(node.text);
-        if (auto c = node.attr_color("text-color"); c) w->set_foreground(detail::color_from_rgba(*c));
-        if (auto c = node.attr_color("bg-color"); c) w->set_background(detail::color_from_rgba(*c));
+        if (auto c = node.attr_color("text-color"); c) w->set_text_color(detail::color_from_rgba(*c));
+        if (auto c = node.attr_color("bg-color"); c) w->set_background_color(detail::color_from_rgba(*c));
         return widget_result<terminal_widget_ptr>::success(w);
     }
 

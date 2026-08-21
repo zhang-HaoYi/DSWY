@@ -13,11 +13,28 @@ include/UI/Terminal/
 ├── canvas.h          # 画布核心: 单缓冲差异渲染, 全局背景色
 ├── primitives.h      # 高级绘制原语: 进度条/对齐/表格/按钮/阴影
 ├── i18n.h            # 国际化：tr()/tr_format() 文本翻译
+├── theme.h           # 主题系统：terminal_palette + terminal_theme_manager
+├── animation.h       # 动画系统：easing 缓动 + tween 补间
 ├── terminal_ui.h     # 终端UI管理器: 初始化/原始模式/统一按键读取
-└── control/
-    ├── control.h           # 控件入口（include both）
-    ├── text_input.h        # 文本输入控件（支持密码/验证器/光标）
-    └── interactive_menu.h  # 交互式菜单（方向键/快捷键/Tab 导航）
+├── control/
+│   ├── control.h           # 控件入口（聚合头文件）
+│   ├── mixin/              # Mixin 组合（对齐 Window control/mixin/）
+│   │   ├── property_mixin.h   # 基础属性（text/name/bounds/visible/enabled/focused）
+│   │   ├── style_mixin.h      # 样式管理（背景色/文本色/边框）
+│   │   ├── layout_mixin.h     # 布局响应（stretch_mode/anchor）
+│   │   ├── event_handler.h    # 按键处理
+│   │   ├── hierarchy_mixin.h  # 层级结构（children）
+│   │   ├── animation_mixin.h  # 帧驱动动画（tween 容器）
+│   │   └── mixin_entry.h      # Mixin 组合入口
+│   ├── widget.h          # 统一控件基类 terminal_widget（Mixin+CRTP）+ terminal_panel 容器
+│   ├── widgets.h         # 控件集：label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view
+│   ├── text_input.h      # 文本输入控件（独立模式：密码/验证器/光标）
+│   ├── spinner.h         # 加载指示器（帧动画）
+│   ├── list_view.h       # 列表视图
+│   ├── tree_view_terminal.h # 树形视图
+│   └── interactive_menu.h   # 交互式菜单（方向键/快捷键/Tab 导航）
+└── html/
+    └── terminal_html.h   # HTML 控件文本 -> 终端控件树解析（渲染/焦点/按键）
 ```
 
 ## 依赖关系
@@ -210,11 +227,25 @@ canvas 支持统一的全局背景色（`clear()` / 构造函数参数），通�
 
 ## control 交互控件
 
-### 统一控件体系（control/widget.h + control/widgets.h）
+### 统一控件体系（control/widget.h + control/widgets.h + control/mixin/）
 
-`terminal_widget` 统一基类提供 `name/text/bounds/visible/enabled/focused` 属性、
-`update(delta_ms)` / `render(canvas&)` / `handle_key(key)` 行为与子控件管理，
-颜色统一从 `terminal_theme_manager` 解析。控件集：
+`terminal_widget` 采用 **Mixin 组合 + CRTP** 架构，与 Window UI 的 `control_base` 对齐，
+职责拆分（`control/mixin/`，对齐 Window `control/mixin/`）：
+
+```
+terminal_widget
+  ├─ property_mixin     基础属性：text/name/bounds/visible/enabled/focused
+  ├─ style_mixin        样式管理：背景色/文本色/边框（命名对齐 Window）
+  ├─ layout_mixin       布局响应：stretch_mode/anchor/on_parent_resize
+  ├─ event_handler      按键处理（终端唯一输入源）
+  ├─ hierarchy_mixin    层级结构：children()（terminal_widget 真实持有子列表）
+  └─ animation_mixin    帧驱动动画（tween 容器统一推进）
+```
+
+属性 API 命名与 Window 完全对齐（`set_text/get_text`、`set_position/get_x/get_y`、
+`set_size/get_width/get_height`、`set_bounds/get_bounds`、`set_visible/is_visible`、
+`set_enabled/is_enabled`、`set_focused/is_focused`、`set_background_color/set_text_color`），
+便于跨端控件迁移与统一认知。控件集：
 
 | 控件 | 类 | 说明 |
 |------|----|----|

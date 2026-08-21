@@ -25,6 +25,10 @@
   - `theme.h`：主题系统 `terminal_theme_manager` + 调色板（opencode/minimal/light/ocean/monokai）
   - `animation.h`：缓动函数（linear/ease_in/ease_out/ease_in_out/ease_out_back/bounce）+ `tween` 补间
   - `control/widget.h`：统一控件基类 `terminal_widget` + 容器 `terminal_panel`
+  - `control/mixin/`：**Mixin 组合 + CRTP 架构**（对齐 Window `control/mixin/`）——
+    property/style/layout/event_handler/hierarchy/animation 六 Mixin 职责拆分，
+    属性 API 命名与 Window 完全对齐（`set_position/get_x/get_y`、`set_size/get_width/get_height`、
+    `set_background_color/set_text_color`、`is_focusable` 等）
   - `control/widgets.h`：控件集 label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view
   - 按钮按下 / 勾选 / 进度平滑 / 滑块平滑 / 下拉展开均已接入帧动画
 - **终端 UI HTML 解析** `ui::terminal::html`（html/terminal_html.h）

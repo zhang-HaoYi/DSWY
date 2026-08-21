@@ -127,7 +127,10 @@ std::string text = doc.to_html();   // 控件文本保存
 
 两者均复用 `ui::widget` 模块解析 HTML 控件文本，各自的控件映射逻辑
 （标签映射 / 属性应用 / 层级挂载）分别实现在 `UI/Window/html/` 与
-`UI/Terminal/html/` 下。
+`UI/Terminal/html/` 下。翻译各自独立，但终端控件体系已向 Window 靠拢：
+终端 `terminal_widget` 采用与 Window `control_base` 一致的 **Mixin 组合 + CRTP**
+架构（`UI/Terminal/control/mixin/`），属性 API 命名完全对齐，便于两套构型的
+控件迁移与统一认知。
 
 ## 测试
 

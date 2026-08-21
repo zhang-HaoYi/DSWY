@@ -2,15 +2,22 @@
 
 /**
  * @file widget.h
- * @brief 终端 UI 统一控件基类与容器控件
+ * @brief 终端 UI 统一控件基类与容器控件（Mixin 组合 + CRTP）
  *
- * 对齐 Window UI 的 control_base 设计，为终端 HTML 解析提供统一的控件抽象：
- *   - terminal_widget：属性（name/text/bounds/visible/enabled/focused）+ 行为
- *     （update 动画推进 / render 绘制 / handle_key 按键），并持有子控件；
- *   - terminal_panel：带可选边框与标题的容器，递归渲染子控件。
+ * 与 Window UI 的 control_base 架构对齐：terminal_widget 采用 Mixin 组合模式，
+ * 职责拆分（对齐 Window control/mixin/）：
+ *   - property_mixin：基础属性（文本/名称/位置/尺寸/可见/启用/焦点）
+ *   - style_mixin：样式管理（背景色/文本色/边框）
+ *   - layout_mixin：布局响应（stretch_mode/anchor/on_parent_resize）
+ *   - event_handler：按键处理
+ *   - hierarchy_mixin：层级结构（子控件管理）
+ *   - animation_mixin：帧驱动动画
  *
- * 颜色从 terminal_theme_manager 全局主题解析，支持运行时切换主题，
- * 与 Window UI 的 theme_manager 使用方式一致。
+ * 属性 API 命名与 Window 对齐（set_text/get_text、set_position/get_x/get_y、
+ * set_size/get_width/get_height、set_bounds/get_bounds、set_visible/is_visible、
+ * set_enabled/is_enabled、set_focused/is_focused），便于跨端控件迁移与统一认知。
+ *
+ * 渲染后端仍各自独立：终端 render(canvas&) 面向字符格画布，与窗口像素渲染异构。
  */
 
 #include "../types.h"
@@ -19,6 +26,7 @@
 #include "../animation.h"
 #include "../primitives.h"
 #include "../text_utils.h"
+#include "mixin/mixin_entry.h"
 #include <string>
 #include <vector>
 #include <memory>
@@ -31,64 +39,52 @@ class terminal_widget;
 
 using terminal_widget_ptr = std::shared_ptr<terminal_widget>;
 
-/// @brief 终端控件统一基类
-class terminal_widget : public std::enable_shared_from_this<terminal_widget> {
+/// @brief 终端控件统一基类（Mixin 组合 + CRTP，对齐 Window control_base）
+class terminal_widget
+    : public mixin::property_mixin<terminal_widget>,   // 基础属性
+      public mixin::style_mixin<terminal_widget>,      // 样式管理
+      public mixin::layout_mixin<terminal_widget>,     // 布局响应
+      public mixin::event_handler<terminal_widget>,    // 按键处理
+      public mixin::hierarchy_mixin<terminal_widget>,  // 层级结构
+      public mixin::animation_mixin<terminal_widget>,  // 动画系统
+      public std::enable_shared_from_this<terminal_widget> {
+
 public:
     virtual ~terminal_widget() = default;
 
-    // ---- 属性 ----
+    // ===== 行为（核心接口） =====
 
-    void set_name(const std::string& n) { name_ = n; }
-    const std::string& get_name() const { return name_; }
-
-    virtual void set_text(const std::string& t) { text_ = t; }
-    virtual const std::string& get_text() const { return text_; }
-
-    void set_bounds(const rect& r) { bounds_ = r; }
-    void set_bounds(int x, int y, int w, int h) { bounds_ = rect{x, y, w, h}; }
-    const rect& get_bounds() const { return bounds_; }
-
-    void set_visible(bool v) { visible_ = v; }
-    bool is_visible() const { return visible_; }
-
-    void set_enabled(bool e) { enabled_ = e; }
-    bool is_enabled() const { return enabled_; }
-
-    void set_focused(bool f) { focused_ = f; }
-    bool is_focused() const { return focused_; }
-
-    void set_theme_override(const terminal_palette* p) { palette_ = p; }
-
-    /// @brief 获取控件使用的主题调色板（优先覆盖值，否则用全局主题）
-    const terminal_palette& palette() const {
-        return palette_ ? *palette_ : terminal_theme_manager::instance().palette();
+    /// @brief 帧更新：推进动画（具体控件可重写并调用基类）
+    virtual void update(int delta_ms) {
+        mixin::animation_mixin<terminal_widget>::update(delta_ms);
     }
 
-    // ---- 行为 ----
-
-    /// @brief 帧更新：推进动画等
-    virtual void update(int delta_ms) { (void)delta_ms; }
-
-    /// @brief 渲染到画布（在 bounds_ 内绘制）
+    /// @brief 渲染到画布（在 bounds_ 内绘制，字符格后端）
     virtual void render(canvas& cvs) = 0;
 
-    /// @brief 按键处理
+    /// @brief 按键处理入口（终端唯一输入源）
     /// @return true 表示消费了该按键
-    virtual bool handle_key(int key) { (void)key; return false; }
+    virtual bool handle_key(int key) {
+        return mixin::event_handler<terminal_widget>::handle_key(key);
+    }
 
-    // ---- 子控件 ----
+    // ===== 焦点管理（对齐 Window） =====
+    virtual bool is_focusable() const { return false; }
+
+    // ===== 层级 / 遍历 / 查找 =====
+
+    /// @brief 子控件列表（真实持有，避免 hierarchy_mixin 的 static-empty 占位）
+    std::vector<terminal_widget_ptr>& children() override { return children_; }
+    const std::vector<terminal_widget_ptr>& children() const override { return children_; }
 
     void add_child(const terminal_widget_ptr& child) {
         if (child) children_.push_back(child);
     }
 
-    const std::vector<terminal_widget_ptr>& children() const { return children_; }
-    std::vector<terminal_widget_ptr>& children() { return children_; }
-
     /// @brief 深度优先查找（按 name）
     terminal_widget* find_by_name(const std::string& name) const {
-        if (name_ == name) return const_cast<terminal_widget*>(this);
-        for (const auto& c : children_)
+        if (get_name() == name) return const_cast<terminal_widget*>(this);
+        for (const auto& c : children())
             if (c)
                 if (auto* r = c->find_by_name(name))
                     return r;
@@ -98,14 +94,14 @@ public:
     /// @brief 深度优先遍历（含自身）
     void for_each(const std::function<void(terminal_widget&)>& fn) {
         if (fn) fn(*this);
-        for (const auto& c : children_)
+        for (const auto& c : children())
             if (c) c->for_each(fn);
     }
 
     /// @brief 查找子树中当前获得焦点的控件
     terminal_widget* focused_widget() {
-        if (focused_) return this;
-        for (const auto& c : children_)
+        if (is_focused()) return this;
+        for (const auto& c : children())
             if (c)
                 if (auto* r = c->focused_widget())
                     return r;
@@ -114,23 +110,23 @@ public:
 
     /// @brief 收集所有可聚焦控件（深度优先顺序），用于 Tab 导航
     void collect_focusable(std::vector<terminal_widget*>& out) {
-        if (focusable()) out.push_back(this);
-        for (const auto& c : children_)
+        if (is_focusable()) out.push_back(this);
+        for (const auto& c : children())
             if (c) c->collect_focusable(out);
     }
 
-    /// @brief 是否可获得焦点
-    virtual bool focusable() const { return false; }
+    // ===== 终端专属：主题 =====
+
+    void set_theme_override(const terminal_palette* p) { palette_ = p; }
+
+    /// @brief 获取控件使用的主题调色板（优先覆盖值，否则用全局主题）
+    const terminal_palette& palette() const {
+        return palette_ ? *palette_ : terminal_theme_manager::instance().palette();
+    }
 
 private:
-    std::string name_;
-    std::string text_;
-    rect bounds_;
-    bool visible_ = true;
-    bool enabled_ = true;
-    bool focused_ = false;
     const terminal_palette* palette_ = nullptr;
-    std::vector<terminal_widget_ptr> children_;
+    std::vector<terminal_widget_ptr> children_;   // 真实子控件列表（所有控件共享此基类持有）
 };
 
 // =============================================================================
@@ -166,6 +162,7 @@ public:
     }
 
     void update(int delta_ms) override {
+        terminal_widget::update(delta_ms);
         for (auto& c : children())
             if (c) c->update(delta_ms);
     }
@@ -191,8 +188,6 @@ public:
             render_absolute_children(cvs);
         }
     }
-
-    bool focusable() const override { return false; }
 
 private:
     std::string title_;
