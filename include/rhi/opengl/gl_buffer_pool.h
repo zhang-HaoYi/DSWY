@@ -53,6 +53,12 @@ public:
         t.host_data.resize(t.element_count, 0.0f);
 
         rhi::buffer* raw = obtain_raw(size_bytes);
+        if (!raw) {
+            // 显存分配失败（GL_OUT_OF_MEMORY）：返回空 buffer 并显式告警，不得静默继续
+            print(MES::_war, "<GL_Buffer_Pool> acquire 失败：{} 字节显存分配 OOM，返回空 buffer",
+                  size_bytes);
+            return t;
+        }
         // 自定义删除器：最后引用析构时归还池（进 pending），而非 glDeleteBuffers
         // 捕获 shared_ptr 保证池生命周期不短于任何在途缓冲
         std::shared_ptr<gl_buffer_pool> self = shared_from_this();
@@ -146,9 +152,18 @@ private:
             return buf;
         }
         // 池空：glGenBuffers + glBufferData 新建
+        // T3：分配失败显式检测——glBufferData 返回 GL_OUT_OF_MEMORY 时打印显式错误
+        // 日志并返回 nullptr（acquire 侧转为空 buffer + 告警），不得静默继续
+        while (glGetError() != GL_NO_ERROR) {}  // 清空历史错误队列
         auto* buf = new gl_buffer(key, rhi::buffer_type::storage,
                                   rhi::buffer_usage::storage_buffer,
                                   rhi::memory_property::host_visible);
+        if (glGetError() == GL_OUT_OF_MEMORY) {
+            print(MES::_err, "<GL_Buffer_Pool> glBufferData 显存分配失败: GL_OUT_OF_MEMORY "
+                  "(请求 {} 字节, 桶 {} 字节)", size_bytes, key);
+            delete buf;
+            return nullptr;
+        }
         m_generation[buf] = 1;
         ++m_created_count;
         return buf;

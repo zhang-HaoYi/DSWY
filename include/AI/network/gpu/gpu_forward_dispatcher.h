@@ -22,6 +22,7 @@
 #include <string>
 #include <chrono>
 #include <tuple>
+#include <unordered_map>
 
 namespace AI {
 namespace network {
@@ -267,6 +268,12 @@ private:
 
     // Task 10 批内延迟任务队列（running stats 等读回点统一移到批尾执行）
     std::vector<std::function<void()>> deferred_tasks_;
+
+    // T3：tiled_gemm col_buf 按尺寸键缓存复用——批内同尺寸层共享同一 col buffer，
+    // 避免每 dispatch 新建大 buffer（batch>1 时 col 显存放大 K² 倍，峰值线性放大）。
+    // 缓存 buffer 由本成员持有引用（不进池），仅被批内已录制命令引用，批尾统一同步
+    // （end_batch_submit）执行完成后即可安全复用下一轮；尺寸变化时重建并追加缓存。
+    std::unordered_map<size_t, gpu_tensor> col_buf_cache_;
     
     result<void> execute_shader(
         const std::string& shader_source,
@@ -428,9 +435,8 @@ inline result<void> gpu_forward_dispatcher::dispatch_conv2d_forward(
     if (!bias_buf.ok()) return result<void>::failure(bias_buf.error());
     
     size_t output_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+    // T2：输出 buffer 由 conv2d_forward shader 全覆盖写出，无需全 0 预上传
     gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
-    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
-    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) return r;
     
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -540,11 +546,8 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_direct
     
     // 分配输出 GPU buffer
     size_t output_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+    // T2：输出 buffer 由 conv2d_forward shader 全覆盖写出，无需全 0 预上传
     gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
-    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
-    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
-        return result<gpu_tensor>::failure(r.error());
-    }
     
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -604,19 +607,19 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_tiled_
     const int plane = out_height * out_width;                     // batch 保留整块的对齐单位
 
     // col buffer：[R, S_total]，im2col 显存放大 K² 倍
+    // T3：col_buf 按尺寸键缓存复用——批内同尺寸层共享，避免每 dispatch 新建大 buffer；
+    // im2col Stage A 按 tiles 全覆盖写出，Stage B 读同一 buffer，缓存内容无需清零
     const int64_t col_elements = static_cast<int64_t>(col_rows) * s_total;
-    gpu_tensor col_buf = device_mgr_->create_buffer(static_cast<size_t>(col_elements));
-    std::fill(col_buf.host_data.begin(), col_buf.host_data.end(), 0.0f);
-    if (auto r = device_mgr_->upload_to_gpu(col_buf); !r.ok()) {
-        return result<gpu_tensor>::failure(r.error());
+    const size_t col_key = static_cast<size_t>(col_elements);
+    auto col_it = col_buf_cache_.find(col_key);
+    if (col_it == col_buf_cache_.end()) {
+        col_it = col_buf_cache_.emplace(col_key, device_mgr_->create_buffer(col_key)).first;
     }
+    gpu_tensor& col_buf = col_it->second;
 
     size_t output_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+    // T2：输出 buffer 由 gemm_tiled Stage B 按 tiles 全覆盖写出，无需全 0 预上传
     gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
-    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
-    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
-        return result<gpu_tensor>::failure(r.error());
-    }
 
     gpu_tensor& w_mut = const_cast<gpu_tensor&>(weight);
     gpu_tensor& b_mut = const_cast<gpu_tensor&>(bias);
@@ -730,11 +733,8 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_fused_
 
     // 分配输出 GPU buffer
     size_t output_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+    // T2：输出 buffer 由 conv2d_forward_fused shader 全覆盖写出，无需全 0 预上传
     gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
-    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
-    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
-        return result<gpu_tensor>::failure(r.error());
-    }
 
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -820,11 +820,8 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_maxpool_forward_gpu(
     int out_h, int out_w, int batch, int pad) {
 
     size_t output_size = static_cast<size_t>(batch) * channels * out_h * out_w;
+    // T2：输出 buffer 由 maxpool shader 全覆盖写出，无需全 0 预上传
     gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
-    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
-    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
-        return result<gpu_tensor>::failure(r.error());
-    }
 
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -864,11 +861,8 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_concat2_forward_gpu(
 
     int total_c = c0 + c1;
     size_t output_size = static_cast<size_t>(batch) * total_c * h * w;
+    // T2：输出 buffer 由 concat shader 全覆盖写出，无需全 0 预上传
     gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
-    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
-    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
-        return result<gpu_tensor>::failure(r.error());
-    }
 
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -911,10 +905,8 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_elementwise_add_gpu(
             "elementwise_add_gpu: 输入尺寸不一致或为空");
     }
     size_t output_size = a.element_count;
+    // T2：输出 buffer 由 elementwise_add shader 全覆盖写出，无需全 0 预上传
     gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
-    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
-        return result<gpu_tensor>::failure(r.error());
-    }
 
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -949,11 +941,8 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_upsample_forward_gpu(
     int out_h, int out_w, int scale_factor, int batch) {
 
     size_t output_size = static_cast<size_t>(batch) * channels * out_h * out_w;
+    // T2：输出 buffer 由 upsample shader 全覆盖写出，无需全 0 预上传
     gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
-    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
-    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
-        return result<gpu_tensor>::failure(r.error());
-    }
 
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -1010,16 +999,9 @@ gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
     bool training_bn = use_bn && bn_mean && bn_var && bn_std_dev && bn_normalized && bn_output;
 
     // 分配两个输出buffer：final result + pre-BN GEMM result
+    // T2：两个 buffer 均被融合 shader 全覆盖写出（推理单次/训练 pass1+pass2），无需全 0 预上传
     gpu_tensor output_buf = device_mgr_->create_buffer(output_size);
     gpu_tensor gemm_buf = device_mgr_->create_buffer(output_size);
-    std::fill(output_buf.host_data.begin(), output_buf.host_data.end(), 0.0f);
-    std::fill(gemm_buf.host_data.begin(), gemm_buf.host_data.end(), 0.0f);
-    if (auto r = device_mgr_->upload_to_gpu(output_buf); !r.ok()) {
-        return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(r.error());
-    }
-    if (auto r = device_mgr_->upload_to_gpu(gemm_buf); !r.ok()) {
-        return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(r.error());
-    }
 
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -1070,7 +1052,7 @@ gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
                  static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
                  static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
                  static_cast<uint32_t>(width), static_cast<uint32_t>(stride),
-                 static_cast<uint32_t>(padding),
+                 static_cast<uint32_t>(padding), 0u, 0u, 0u,
                  static_cast<uint32_t>(batch),
                  t.offset, t.count},
                 {bindings[0], bindings[1], bindings[2], bindings[3]},
@@ -1151,11 +1133,8 @@ gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
         }
 
         // pass2: BN + Activation + bn_output 融合 → final_buf + bn_output
+        // T2：final_buf 由 bn_act_fused shader 全覆盖写出，无需全 0 预上传
         gpu_tensor final_buf = device_mgr_->create_buffer(output_size);
-        std::fill(final_buf.host_data.begin(), final_buf.host_data.end(), 0.0f);
-        if (auto r = device_mgr_->upload_to_gpu(final_buf); !r.ok()) {
-            return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(r.error());
-        }
         auto ok2 = dispatch_bn_act_fused_tiled(gemm_buf, final_buf, *bn_output, *bn_mean, *bn_var);
         if (!ok2.ok()) {
             print(MES::_war, "<GPU_Forward_Dispatcher> conv2d fused 2-pass BN+Act失败: {}", ok2.error_string());
