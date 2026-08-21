@@ -2,8 +2,35 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.14
+**最新版本**: 1.13.15
 **更新日期**: 2026-08-21
+
+---
+
+## [1.13.15] - 2026-08-21
+
+### 🐛 Bug修复 — GL 加速链修复系列（6011ad5 / 0336c3c / cdfbfbd / 6f07a7c / 6bab33a）
+
+- **GEMM_ONLY push constants 索引错位**（6011ad5）：训练 2-pass pass1 数组 12 元素（batch 在索引 9），shader 声明 N/z_offset/z_count 在 `push_constant_1_12/13/14`——三个 uniform 恒为 0 → GEMM 恒输出 0 → conv forward 退化为 `activate(beta)` 通道常数 → **GL loss 恒定 7.30 的真正根因**（P0 bb68a44 只修了 UPSAMPLE/CONCAT 静默丢弃，未覆盖此点）
+- **host_data 全 0 镜像随 batch 线性放大**（0336c3c）：`gpu_tensor` 的 host_data（CPU 镜像）整轮训练驻留（fwd cache / BN 状态 buffer / gemm_pre_bn / C2F / SPPF / col_buf），batch=16（全尺度模型）合计 8-10GB CPU 堆 → `std::bad_alloc`；修复：6 类保存点清空镜像 + 5 处 `host_data.size()` 判断迁移 `element_count` + `download_from_gpu` 空镜像按 element_count 重填
+- **C2F GPU 权重缓存永不失效**（cdfbfbd）：`weight_update_dag` 每轮更新 CPU 权重，但 forward/backward 恒用第一轮上传的旧 GPU 权重 → 梯度与权重错位 → **loss 震荡不收敛（22→44）**；修复：backward 清理块补 `c2f_gpu_weights_.clear()` 随步重建 + CONV GPU 成功判定补 buffer 有效性校验（GL_OOM 空 buffer 不再误判成功）
+- **缓冲池 churn 泄漏**（6bab33a）：`max_free_per_bucket=8` 远小于每批同尺寸峰值需求（1K 桶 174），`retire_until` 超限即物理 `delete` → 每轮新建+销毁 ~654 个 GL buffer，NVIDIA 驱动未完全回收 delete 显存 → **显存净增 ~40MB/轮**（batch=4 实测，10 轮 0.4GB）；修复：超限改 `release_storage()`（释放 VRAM 保留对象复用）+ 对象总数上限（2048），created 增量归零、VRAM 增量递减趋向收敛
+
+### 🚀 新功能
+
+- **RHI 显存溢出机制**（6f07a7c）：`gl_vram_monitor` 真实 VRAM 查询（NVIDIA `GL_NVX_gpu_memory_info` → DXGI `QueryVideoMemoryInfo` 回退，实测 total=8151MB，不硬编码）；缓冲池显存使用率 ≥85% 进入溢出模式（<80% 退出，带滞回）——新 buffer 不自驻 VRAM（数据驻留 host_data），upload/download 路径 `ensure_storage()` 按需重分配，释放点严格在 `retire_until`（GPU 确认完成，pending 期间不释放）；`<rhi_buffer> vram已使用{xx}%` 告警节流打印
+- **缓冲池健康统计融合**（6bab33a）：`rhi::buffer_pool` 新增虚接口 `stats_summary()`（后端无关，无池后端返回空串）；GL 训练每 batch 健康输出追加 `| pool[created=.. reused=.. pending=.. free=.. vram=..%]`
+
+### ⚡ 性能
+
+- **删除输出 buffer 全 0 预上传**（6011ad5）：10 处 `std::fill + upload_to_gpu` 删除（direct/tiled/fused/maxpool/concat/elementwise/upsample/dual_output/final），输出 buffer 由 shader 全覆盖写出，消除批内每 dispatch 冗余 CPU→GPU 全 0 传输
+- **col_buf 按尺寸键缓存复用**（6011ad5）：tiled_gemm col_buf 按 `col_elements` 尺寸键在 dispatcher 成员缓存（批内 FIFO + uav_barrier 保证同尺寸层共享安全），避免批内每 dispatch 新建 K² 倍放大的 col buffer
+
+### 结果
+
+- **GL batch=4 反超 CPU**（32s vs 40s+）
+- **loss 震荡消除**：C2F 权重缓存失效修复后前 20 轮震荡在预期范围内（用户长跑验证中）
+- batch=8/16 显存容量问题定位：res/yolov8.yaml 未缩放（全尺度模型，~49M 参数），batch=8 驻留下限 ≈9GB 超 RTX 5060 8GB——由 RHI 溢出机制兜底，模型缩放为后续方向
 
 ---
 

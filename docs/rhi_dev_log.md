@@ -291,3 +291,35 @@ D3D12 调试层无任何 validation error。
 - `include/rhi/directx12/dx12_pipeline.h:336-446` — `create_compute_root_signature()` 根签名创建
 - `include/rhi/directx12/dx12_command.h:414-488` — compute pipeline binding + dispatch
 - `include/rhi/compute_shader.h:309-355` — compute dispatcher dispatch() 流程
+
+---
+
+## GL 缓冲池显存管理（2026-08-21，6f07a7c / 6bab33a）
+
+### 1. RHI 显存溢出机制（VRAM 卸载）
+
+**背景**：GL 训练 batch=8/16 因显存工作集超 8GB 崩溃（全尺度模型）。
+
+**实现**：
+- `gl_vram_monitor`（新头）：真实 VRAM 查询——NVIDIA `GL_NVX_gpu_memory_info`（glewIsSupported 运行时检测，KB）→ DXGI `IDXGIAdapter3::QueryVideoMemoryInfo` 回退（选显存最大的非软件适配器）→ 均不可用整体退化。实测 total=8151MB，不硬编码
+- `gl_buffer_pool` 溢出模式：acquire 时查询使用率，**≥85% 进入**（<80% 退出，带滞回）；溢出 buffer 构造后 `release_storage()`（glBufferData(0) 释放 VRAM 保留句柄），upload/download 路径 `ensure_storage()` 按需重分配（GL_OUT_OF_MEMORY 显式检测）
+- **关键约束**：释放点必须在 `retire_until`（GPU 确认完成）而非 `retire_raw`——pending 期间缓冲仍可能被「已录制未执行」的批命令引用
+- 告警：`<rhi_buffer> vram已使用{xx}%`，进入/退出/进行中（变化≥5%）节流
+
+**已知限制**：NVIDIA 驱动把 host-visible GL 缓冲放系统内存——NVX 当前使用率不反映池缓冲占用，85% 阈值在真实训练（dispatch 绑定工作集）才触发，保守降级。
+
+### 2. 缓冲池 churn 泄漏修复（40MB/轮）
+
+**根因**：`max_free_per_bucket=8` 远小于每批同尺寸峰值需求（1K 桶 held=174），`retire_until` 超限即物理 `delete` → 每轮新建+销毁 ~654 个 GL buffer，NVIDIA 驱动未完全回收 delete 显存 → 净增 40MB/轮。`held`（池外存活）分桶直方图每轮一致证明是 churn 而非引用滞留。
+
+**修复**：超限不再 delete，改 `release_storage()`（释放 VRAM 保留对象复用）+ 对象总数上限（2048）超限才 delete（此时无 VRAM 挂账）；`obtain_raw` 复用 storage_released 对象时 `ensure_storage()` 重分配。created 增量归零（+654→0）、reused 每轮 ~1554 次。**教训**：单纯放大 cap 会把「线性泄漏」转成「一次性 +1~2GB 驻留」（8GB 卡 epoch5 就 bad_alloc），必须结合 release_storage。
+
+### 3. 健康统计融合（后端无关）
+
+`rhi::buffer_pool` 新增虚接口 `stats_summary()`（默认空串，DX12/无池后端省略）；GL 训练每 batch 输出追加 `| pool[created=.. reused=.. pending=.. free=.. vram=..%]`。命名 `rhi_pool_stats_summary()`（API 层不暴露 GL 后端）。
+
+### 排查方法论
+
+- **created_count 增长 ≠ 引用泄漏**：配合 held（池外存活）/pending/free 分桶区分 churn 与滞留——held 恒定证明是 churn
+- **GL 显存增长三来源**：① 对象 churn（gen/delete 往返）② 存储替换残留（release→ensure 的 glBufferData 重分配）③ 真实工作集（随 batch 线性，需减 batch/缩放模型/溢出卸载）
+- **诊断**：`dump_stats(label)` + held 分桶计数（gl_buffer_pool.h，临时诊断保留）

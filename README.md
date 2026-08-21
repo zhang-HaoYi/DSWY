@@ -2,12 +2,22 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.13.12
-**更新日期**: 2026-08-20
+**版本**: 1.13.15
+**更新日期**: 2026-08-21
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-21] - GL 加速链修复系列：loss 恒定/震荡根因 + 显存泄漏 + 反超 CPU
+- 🐛 **GEMM_ONLY push constants 索引错位**（6011ad5）：训练 2-pass pass1 数组与 shader uniform 索引错位 → N/z_offset/z_count 恒 0 → GEMM 恒输出 0 → conv forward 退化为通道常数 → **GL loss 恒定 7.30 的真正根因**（P0 bb68a44 未覆盖）
+- 🐛 **C2F GPU 权重缓存永不失效**（cdfbfbd）：forward/backward 恒用第一轮旧权重，与每轮更新的 CPU 权重错位 → **loss 震荡 22→44**；随步清除修复
+- 🐛 **host_data 全 0 镜像随 batch 线性放大**（0336c3c）：batch=16 时 8-10GB CPU 堆 → `bad_alloc`；6 类保存点清空 + 判断迁移 `element_count`
+- 🐛 **缓冲池 churn 泄漏**（6bab33a）：超限即 delete 导致每轮新建+销毁 654 个 GL buffer → 显存净增 40MB/轮；改 `release_storage` 保留对象复用，created 增量归零
+- 🚀 **RHI 显存溢出机制**（6f07a7c）：`gl_vram_monitor` 真实 VRAM 查询（NVX→DXGI 回退，实测 8151MB）+ 缓冲池 85% 阈值溢出卸载 + `<rhi_buffer>` 告警
+- 🚀 **缓冲池健康统计融合**（6bab33a）：每 batch 输出 `| pool[created=.. reused=.. free=.. vram=..%]`
+- ⚡ **性能**：删除 10 处输出 buffer 全 0 预上传 + col_buf 尺寸键缓存复用 → **GL batch=4 反超 CPU（32s vs 40s+）**
+- ⚠️ **已知**：batch=8/16 显存容量超 8GB（全尺度模型 ~49M 参数），由 RHI 溢出机制兜底，模型缩放为后续方向
 
 ### [2026-08-20] - GL 加速链优化收官：真 GEMM + RHI 资源池 + 命令批处理 + P0 修复
 - 🚀 **T13 真 GEMM**（6c2a79d）：im2col + tile GEMM 两阶段 shader，小特征图/1x1 直卷特判，统一 16M 元素分块调度器（大图/TDR 保护全覆盖 forward/backward）

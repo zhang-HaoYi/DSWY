@@ -575,3 +575,63 @@ dispatcher.end_batch_submit();     // 提交 → 队列消费线程执行 → �
 ### 6.6.6 DX12 批处理待适配
 
 `consume_batch` 在未 `begin()` 的 `batch_cmd_buffer_` 上执行录制命令——GL 立即模式容忍（dispatch 直接执行），DX12 命令列表从未 Open，批内命令全部丢弃。DX12 不着色器暂不影响，适配时需补 batch_cmd_buffer_ 的 begin/end 生命周期管理。
+
+---
+
+## 6.7 GL 加速链修复系列（2026-08-21，6011ad5 / 0336c3c / cdfbfbd / 6f07a7c / 6bab33a）
+
+### 6.7.1 GEMM_ONLY push constants 索引错位（loss 恒定根因）
+
+**症状**：GL 训练 loss 恒定 7.30（P0 修复后仍是恒定值而非收敛）。
+
+**根因**：`dispatch_conv2d_forward_fused_dual_output` 训练 2-pass 的 pass1（`conv2d_gemm_only_dual_output`）push constants 数组 12 个元素（batch 在索引 9），而 shader 声明 N/z_offset/z_count 在 `push_constant_1_12/13/14`（中间 9/10/11 不存在）。GL 设置循环按数组长度下发（`gl_command.h set_compute_root_constants`），三个关键 uniform 恒为默认 0 → shader 内 `bidx >= N || plane_local >= z_count` 恒真 → GEMM 恒输出 0 → batch stats 全 0 → BN+Act 融合输出恒为 `activate(beta)`（通道常数）。推理路径（15 元素，batch 在索引 12）正确。
+
+**约束**：GL push constants 按数组长度下发，shader 未声明的中间索引自动跳过（location=-1）——**新增 uniform 必须保持 C++ 数组与 shader 声明索引一一对应**；训练/推理两条路径的数组布局需一致对齐。
+
+**验证**：`test_gl_layer_consistency` 的 `fused_dual_output_batch_tiling`（batch=4 训练 2-pass 路径）GPU vs CPU 1e-4 一致，是该路径的天然回归用例。
+
+### 6.7.2 host_data 惰性镜像语义（batch=16 bad_alloc 根因）
+
+**问题**：`gpu_tensor` 的 host_data（CPU 全 0 镜像）随 batch 线性放大，GPU 常驻中间 tensor 整轮驻留（fwd cache / BN 状态 buffer / gemm_pre_bn / C2F / SPPF / col_buf），batch=16 时合计 8-10GB CPU 堆 → `std::bad_alloc`（非内存践踏）。
+
+**修复**：保存到成员/cache 后清空 host_data（`host_data.clear()`）；下载路径 `download_from_gpu` 空镜像按 `element_count` 重填（gpu_backend.cpp）；尺寸判断迁移 `element_count` 成员（bn_running_stats.h 5 处、yolov8_network.h:2415/3138、gpu_forward_dispatcher.h:790）。
+
+**语义约束（重要）**：host_data 变「惰性镜像」后——
+1. **尺寸判断必须用 `element_count`**（不得依赖 `host_data.size()`，否则 GPU 成功被误判失败 → 全走 CPU fallback）
+2. **消费必须走 `download_tensor`/共享 buffer**（下载自动重填），不得直接读 host_data
+3. `gpu_tensor` 拷贝构造深拷贝 host_data——cache 副本 clear 不影响瞬态链（D4 安全前提）
+
+### 6.7.3 C2F GPU 权重缓存失效（loss 震荡根因）
+
+**症状**：GL 训练 loss 震荡不收敛（22→44，有下降趋势但震荡上升）。
+
+**根因**：`c2f_gpu_weights_` 只在 forward 首次上传（yolov8_network.h:2504），backward 清理块只清 `weights_gpu_cache_`/`sppf_gpu_weights_`，**漏清 c2f** → `weight_update_dag` 每轮更新 CPU 权重后，C2F forward/backward 恒用第一轮旧 GPU 权重 → 梯度与权重错位。
+
+**修复**：backward_sequential 清理块补 `c2f_gpu_weights_.clear()`（每轮重建用最新权重）。
+
+**配套防御**：CONV GPU 成功判定（`element_count > 0`）补 `buffer` 有效性检查——GL_OOM（显存耗尽）时 acquire 返回空 buffer（element_count 保留、buffer=nullptr），不再被误判成功写入 cache 导致后续绑定出垃圾。
+
+### 6.7.4 RHI 显存溢出机制（VRAM 卸载，`rhi/opengl/gl_vram_monitor.h` + `gl_buffer_pool.h`）
+
+batch=8/16 崩溃根因是 GPU 显存工作集超 8GB（全尺度模型：BN 状态 4.5GB@b8 + gemm_pre_bn 2.25GB + fwd cache 1.2GB）。RHI 层新增通用溢出机制：
+
+- **VRAM 真实查询**：NVIDIA `GL_NVX_gpu_memory_info`（运行时 `glewIsSupported` 检测，KB）→ DXGI `IDXGIAdapter3::QueryVideoMemoryInfo` 回退（选显存最大的非软件适配器）→ 均不可用整体退化。实测 total=8151MB，不硬编码。
+- **溢出模式**：缓冲池 acquire 时查使用率，**≥85% 进入**（<80% 退出，带滞回）；溢出 buffer 构造后 `release_storage()`（glBufferData(0) 释放 VRAM 保留句柄，数据驻留 host_data），upload/download 路径 `ensure_storage()` 按需重分配（GL_OUT_OF_MEMORY 显式检测）
+- **释放点必须在 `retire_until`（GPU 确认完成）而非 `retire_raw`**——pending 期间缓冲仍可能被「已录制未执行」的批命令引用，提前释放破坏数据有效性
+- 告警：`<rhi_buffer> vram已使用{xx}%`，进入/退出/进行中（变化≥5%）节流
+
+**已知限制**：NVIDIA 驱动将 host-visible GL 缓冲置于系统内存——NVX 当前使用率不反映池缓冲占用，85% 阈值在真实训练（dispatch 绑定工作集）才触发，属保守降级。
+
+### 6.7.5 缓冲池 churn 泄漏（40MB/轮）+ 健康统计融合
+
+**根因**：`max_free_per_bucket=8` 远小于每批同尺寸峰值需求（1K 桶 held=174），`retire_until` 超限即物理 `delete` → 每轮新建+销毁 ~654 个 GL buffer（created_count 单调 +654/轮），NVIDIA 驱动未完全回收 delete 显存 → 净增 40MB/轮。`held`（池外存活）分桶直方图每轮一致证明是 churn（新建+销毁）而非引用滞留。
+
+**修复**：`retire_until` 超限不再 delete，改 `release_storage()`（释放 VRAM 保留对象）+ 对象总数上限（2048）超限才 delete（此时无 VRAM 挂账）；`obtain_raw` 复用 storage_released 对象时 `ensure_storage()` 重分配。created 增量归零、reused 每轮 ~1554 次。**注意**：单纯放大 cap 会把「线性泄漏」转成「一次性 +1~2GB 驻留」（8GB 卡 epoch5 就 bad_alloc），必须结合 release_storage。
+
+**健康统计**：`rhi::buffer_pool` 新增虚接口 `stats_summary()`（后端无关，默认空串）；GL 训练每 batch 输出追加 `| pool[created=.. reused=.. pending=.. free=.. vram=..%]`（`rhi_pool_stats_summary()`，命名不暴露后端）。
+
+### 6.7.6 排查方法论（可复用）
+
+- **created_count 增长 ≠ 引用泄漏**：必须配合「池外存活(held)/pending/free 分桶」区分 churn 与滞留——held 恒定证明是 churn
+- **GL 显存增长三来源**：① 对象 churn（glGenBuffers/glDeleteBuffers 往返，驱动延迟回收）② 存储替换残留（release_storage→ensure_storage 的 glBufferData 重分配）③ 真实工作集（随 batch 线性，无法通过复用消除，只能减 batch/缩放模型/溢出卸载）
+- **诊断**：`dump_stats(label)` + held 分桶计数（gl_buffer_pool.h，临时诊断保留）

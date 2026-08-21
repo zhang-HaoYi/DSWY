@@ -3,7 +3,7 @@ feature: gl-accel-fix
 status: delivered
 updated: 2026-08-21
 branch: main
-commits: 7b23814..<head-sha> # filled at delivery
+commits: 7b23814..6bab33a
 ---
 
 # GL 加速链修复（GEMM_ONLY 索引错位 / 全 0 上传 / batch>1 崩溃 OOM）

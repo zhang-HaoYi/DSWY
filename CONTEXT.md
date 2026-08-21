@@ -6,10 +6,10 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.13.12 (2026-08-20) |
-| 活跃开发 | **GL加速链优化收官**：11 任务计划全落地（真 GEMM + 大图保护 / Buffer 池 / Descriptor 池 / 命令批处理），P0（GL 训练 loss 恒定）已修复——根因 = 批处理空批次 flush 丢失 recorder 录制状态，SPPF 多次 download 后 head 层 dispatch 静默丢弃；GL loss 22.30（恒定）→ 7.30（收敛） |
+| 最新版本 | 1.13.15 (2026-08-21) |
+| 活跃开发 | **GL 加速链修复系列闭合**：GEMM_ONLY push constants 索引错位（loss 恒定 7.30 真正根因，P0 bb68a44 未覆盖）→ 训练 2-pass pass1 恢复；C2F GPU 权重缓存随步失效修复（loss 震荡 22→44 根因）；host_data 惰性镜像（batch=16 bad_alloc 根因）；缓冲池 churn 泄漏修复（created 增量 +654/轮→0）；RHI 显存溢出机制（VRAM ≥85% 新 buffer 转 host 驻留 + 按需上传/下载）；**GL batch=4 反超 CPU（32s vs 40s+）**；缓冲池健康统计融合进每 batch 输出（\| pool[...]） |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
-| 已知问题 | **DX12 命令批处理路径不执行**（consume_batch 在未 begin 的 cmd buffer 上执行命令，DX12 命令列表未 Open；DX12 不着色器暂不影响，待适配时修）；SPPF 最少传输（forward 11 次下载违反约束）、GPU 路径 BN γ/β 梯度丢失、test_yolov8 退出阶段 teardown 崩溃（既有） |
+| 已知问题 | **DX12 命令批处理路径不执行**（consume_batch 在未 begin 的 cmd buffer 上执行命令，DX12 命令列表未 Open；DX12 不着色器暂不影响，待适配时修）；batch=8/16 显存容量超 8GB（全尺度模型 ~49M 参数，res/yolov8.yaml 未缩放——模型缩放为后续方向，当前由 RHI 溢出机制兜底）；缓冲池存储替换残留 ~40MB/轮（驱动侧，85% 阈值兜底，长跑观察 vram 收敛性）；剩余性能项：C2F split 下载+重传 / DETECT 权重每前向 12 次上传+9 拆批 / SPPF sync_bn 5 拆批；GPU 路径 BN γ/β 梯度丢失、test_yolov8 退出阶段 teardown 崩溃（既有） |
 
 ## 当前里程碑
 

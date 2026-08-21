@@ -969,3 +969,40 @@ GL loss 收敛差距缩小到 < 3%（22.5 vs 21.9）。速度变慢（33.4s vs 2
 
 - **DX12 命令批处理路径不执行**：consume_batch 在未 begin() 的 batch_cmd_buffer_ 上执行命令（GL 立即模式容忍、DX12 命令列表未 Open），DX12 适配时修复
 - SPPF 最少传输（forward 11 次下载违反"GPU 层不下载"）、GPU 路径 BN γ/β 梯度丢失、test_yolov8 退出 teardown 崩溃（既有）
+
+---
+
+## GL 加速链修复系列（2026-08-21，6011ad5 / 0336c3c / cdfbfbd / 6f07a7c / 6bab33a）
+
+承接 6.6 节命令批处理与 P0 修复，本轮 5 个提交闭合 GL 训练正确性与稳定性：
+
+### 1. GEMM_ONLY push constants 索引错位（loss 恒定 7.30 真正根因，6011ad5）
+
+训练 2-pass pass1（`conv2d_gemm_only_dual_output`）push constants 数组 12 元素（batch 在索引 9），shader 声明 N/z_offset/z_count 在 `push_constant_1_12/13/14` → 三个 uniform 恒 0 → GEMM 恒输出 0 → conv forward 退化为 `activate(beta)` 通道常数。推理路径（15 元素）正确，仅训练 pass1 错位。修复：数组补 15 元素对齐 shader。**P0（bb68a44）后 loss 22.30→7.30 实为恒定值移动而非收敛**。
+
+### 2. host_data 惰性镜像（batch=16 bad_alloc 根因，0336c3c）
+
+gpu_tensor 的 host_data 全 0 镜像随 batch 线性放大（fwd cache/BN 状态/gemm_pre_bn/C2F/SPPF/col_buf 整轮驻留），batch=16 时 8-10GB CPU 堆 → `std::bad_alloc`（非内存践踏）。修复：6 类保存点清空 + 5 处 `host_data.size()` 判断迁移 `element_count` + `download_from_gpu` 空镜像按 element_count 重填。**语义约束**：尺寸判断必须用 element_count，消费必须走 download_tensor（自动重填）。
+
+### 3. C2F GPU 权重缓存永不失效（loss 震荡 22→44 根因，cdfbfbd）
+
+`c2f_gpu_weights_` 只上传不清（backward 清理块漏 c2f），weight_update_dag 每轮更新 CPU 权重后 forward/backward 恒用第一轮旧 GPU 权重 → 梯度与权重错位 → 震荡不收敛。修复：清理块补 `c2f_gpu_weights_.clear()` + CONV 成功判定补 buffer 有效性（GL_OOM 空 buffer 防御）。**修复后前 20 轮 loss 震荡在预期范围内**。
+
+### 4. RHI 显存溢出机制（6f07a7c）
+
+`gl_vram_monitor`（NVX→DXGI 回退，实测 8151MB）+ 缓冲池 85% 阈值溢出卸载（acquire 不自驻/upload 按需分配/retire 确认后释放）+ `<rhi_buffer>` 告警节流。batch=8/16 显存容量超 8GB（全尺度模型 ~49M 参数）由此兜底。
+
+### 5. 缓冲池 churn 泄漏（40MB/轮，6bab33a）
+
+`max_free_per_bucket=8` 远小于每批峰值（1K 桶 174），超限 delete → 每轮新建+销毁 654 个 GL buffer → 驱动未完全回收 → 显存净增 40MB/轮。修复：超限改 `release_storage` 保留对象复用 + 对象总数上限，created 增量归零。健康统计经 `rhi::buffer_pool::stats_summary()` 虚接口融合进每 batch 训练输出（`| pool[created=.. reused=.. free=.. vram=..%]`，后端无关命名）。
+
+### 结果
+
+- **GL batch=4 反超 CPU**（32s vs 40s+），loss 震荡消除（前 20 轮预期范围内，长跑验证中）
+- batch=8/16 显存容量问题（全尺度模型）由 RHI 溢出机制兜底，模型缩放为后续方向
+- 回归：test_gl_command_batch 6/6、test_gl_layer_consistency 14/14、test_rhi_buffer_pool 3/3
+
+### 新遗留
+
+- 剩余性能项：C2F split 下载+重传（c2f_layer.h:781/796-797，~60MB/前向+6 拆批）、DETECT 权重每前向 12 次上传+9 拆批、SPPF sync_bn 5 拆批（改 defer_task）
+- 缓冲池存储替换残留（release→重分配）仍 ~40MB/轮驱动侧增长，由 85% 溢出阈值兜底；长跑观察 vram 收敛性
