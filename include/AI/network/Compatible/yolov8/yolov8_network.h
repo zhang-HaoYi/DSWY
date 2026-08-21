@@ -28,6 +28,7 @@
 #include "thread/pool.hpp"
 #include "../../core/aligned_allocator.h"
 #include "../../gpu/bn_running_stats.h"
+#include "rhi/buffer_pool.h"  // 缓冲池健康统计摘要（rhi_pool_stats_summary，后端无关）
 
 #include <vector>
 #include <memory>
@@ -2226,6 +2227,7 @@ inline void yolov8_network::backward_dag(
 // CONV 层走 GPU forward dispatcher，其他层走 CPU forward
 // 保存 saved_layer_outputs_ 供 backward_sequential 使用
 // ============================================================================
+
 inline std::vector<std::vector<float>>
 yolov8_network::forward_gpu_sequential(
     const std::vector<std::vector<float>>& inputs, int batch_size) {
@@ -5128,6 +5130,15 @@ inline std::vector<std::string> yolov8_network::get_layer_names() const {
 }
 
 } // namespace yolov8
+
+// [临时诊断] RHI 缓冲池统计摘要（定位显存泄漏用；融合进训练每 epoch 健康输出，
+// 走 rhi::buffer_pool 抽象虚接口，后端无关；无池后端返回空串，调用处自动省略）
+inline std::string rhi_pool_stats_summary() {
+    auto& gpu_mgr = AI::network::compatible::compatible_gpu_manager::instance();
+    auto pool = gpu_mgr.get_backend().get_buffer_pool();
+    return pool ? pool->stats_summary() : std::string{};
+}
+
 } // namespace compatible
 } // namespace network
 } // namespace AI

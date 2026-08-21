@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 // gpu_tensor 是 AI 网络层在 RHI 缓冲之上的语义封装（shared_ptr<rhi::buffer> +
 // 元素计数 + 主机镜像），池化接口直接复用该类型以保持 AI 网络路径 API 不变
@@ -50,6 +51,10 @@ public:
 
     // 推进提交序号：在每次 dispatch submit 完成后调用
     void advance_submit_seq() { ++m_submit_seq; }
+
+    // 缓冲池健康统计摘要（供训练每 epoch 健康输出融合；后端无关）。
+    // 默认空串：未实现统计的后端（DX12 未落地池化/无池）返回空，调用方省略。
+    virtual std::string stats_summary() { return {}; }
 
 protected:
     uint64_t m_submit_seq = 0;
