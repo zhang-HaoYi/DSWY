@@ -2412,7 +2412,9 @@ yolov8_network::forward_gpu_sequential(
                             r = std::move(base_r);
                         }
                     }
-                    if (r.ok() && r.value().element_count > 0) {
+                    // 注意：GL_OOM（显存耗尽）时 acquire 返回空 buffer（element_count 保留、buffer=nullptr），
+                    // 必须校验 buffer 有效性，否则空 buffer 会被当成功写入 cache，后续绑定出垃圾/NaN
+                    if (r.ok() && r.value().element_count > 0 && r.value().buffer) {
                         // GPU成功：保存input和output到GPU cache，push空数组保持索引对齐
                         fwd_input_gpu_cache_[li] = gpu_data.value();  // forward输入（上一层的输出）
                         fwd_output_gpu_cache_[li] = r.value();         // forward输出
@@ -3569,6 +3571,11 @@ conv_cpu_fallback:
     // SPPF cv1/cv2 GPU 权重缓存随步清除（weight_update_dag 每步更新权重，须下次前向重新上传）
     if (!sppf_gpu_weights_.empty()) {
         sppf_gpu_weights_.clear();
+    }
+    // C2F GPU 权重缓存同样随步清除——否则 forward/backward 恒用第一轮旧权重，
+    // 与每轮更新的 CPU 权重错位，导致 loss 震荡不收敛（22→44）
+    if (!c2f_gpu_weights_.empty()) {
+        c2f_gpu_weights_.clear();
     }
     fwd_input_gpu_cache_.clear();
     fwd_output_gpu_cache_.clear();
