@@ -5,9 +5,10 @@
 //     每个桶维护一条空闲 free list，同尺寸请求稳定复用，跨尺寸不互借
 //   - 延迟退役：release 不立即销毁，而是进入 pending 队列并标记当前提交序号；
 //     retire_until(submit_seq) 确认该序号及以前的提交已由 GPU 完成后才把
-//     缓冲退回空闲表（可复用）；桶超驻留上限时 release_storage 释放 VRAM 保留
-//     对象供复用（避免同尺寸峰值需求远超上限时的 create/delete churn 泄漏），
-//     仅空闲对象总数超上限（驱动元数据开销）时才物理回收（glDeleteBuffers）
+//     缓冲退回空闲表（可复用）；桶超驻留预算时按 LRU 释放最久未用的（release_storage
+//     释放 VRAM 保留 GL 句柄，数据以 host_data 为准），热缓冲保留 VRAM 复用零替换
+//     （消除存储替换残留导致的驱动显存爬升），仅空闲对象总数超上限（驱动元数据
+//     开销）时才物理回收（glDeleteBuffers）
 //   - 代次标记：每个池化缓冲带代次计数，每次复用 +1，与延迟退役共同防止
 //     "GPU 未读完即复用"；代次可通过 get_generation 查询用于诊断与测试
 //   - 生命周期：归还路径挂在 shared_ptr<rhi::buffer> 自定义删除器上——
@@ -34,6 +35,7 @@
 #include <unordered_map>
 #include <vector>
 #include <string>
+#include <algorithm>
 #include <cstdint>
 
 namespace rhi {
@@ -43,8 +45,7 @@ namespace opengl {
 class gl_buffer_pool : public rhi::buffer_pool,
                        public std::enable_shared_from_this<gl_buffer_pool> {
 public:
-    explicit gl_buffer_pool(size_t max_free_per_bucket = 8)
-        : m_max_free_per_bucket(max_free_per_bucket) {}
+    gl_buffer_pool() = default;
 
     ~gl_buffer_pool() override {
         // 池销毁：物理回收全部未归还缓冲（glDeleteBuffers 由 gl_buffer 析构完成）
@@ -96,28 +97,43 @@ public:
 
             size_t key = bucket_key(buf->get_size());
             auto& free_list = m_free[key];
-            // 桶空闲超驻留上限（max_free_per_bucket）时不再 glDeleteBuffers 物理回收：
-            // 同尺寸峰值需求远超上限（如 1K 桶 174 个），每轮反复 create/delete 形成
-            // churn，NVIDIA 驱动 delete 后显存未完全回收，净增 ~40MB/轮。
-            // 改为 release_storage() 释放 VRAM（保留 GL 句柄与对象）后仍回池复用，
-            // 下次 acquire 复用由 ensure_storage 重新分配 VRAM。
-            if (free_list.size() >= m_max_free_per_bucket || buf->is_overflow()) {
-                // 溢出缓冲（GPU 已确认完成、回池可复用）与超驻留上限的普通缓冲
-                // 都释放 VRAM（数据在 host_data；release_storage 幂等）。
-                // 不能在 retire_raw 提前释放：pending 期间缓冲仍可能被「已录制未执行」
-                // 的批命令引用，提前释放会破坏数据有效性（延迟退役的语义前提）
+            // 溢出缓冲（GPU 已确认完成、回池可复用）直接释放 VRAM（数据在 host_data；
+            // release_storage 幂等）。不能在 retire_raw 提前释放：pending 期间缓冲仍
+            // 可能被「已录制未执行」的批命令引用，提前释放会破坏数据有效性。
+            if (buf->is_overflow()) {
                 buf->release_storage();
             }
             free_list.push_back(buf);
 
+            // LRU 卸载（驻留预算控制）：该桶「有 VRAM」的空闲数超预算时，释放最久
+            // 未用的（保留 GL 句柄，数据以 host_data 为准）——热缓冲保留 VRAM 复用
+            // 零替换（消除存储替换残留），冷缓冲卸载不占显存。对比旧实现「超限即释放
+            // 刚回池的」（反 LRU，热缓冲反复释放→重分配 → 每轮 ~84 次存储替换残留）。
+            const size_t cap = max_resident_for_bucket(key);
+            size_t resident = 0;
+            for (auto* b : free_list) if (!b->is_storage_released()) ++resident;
+            while (resident > cap) {
+                rhi::buffer* oldest = nullptr;
+                uint64_t oldest_use = UINT64_MAX;
+                for (auto* b : free_list) {
+                    if (b->is_storage_released()) continue;
+                    auto it = m_last_use.find(b);
+                    const uint64_t u = (it == m_last_use.end()) ? 0 : it->second;
+                    if (u < oldest_use) { oldest_use = u; oldest = b; }
+                }
+                if (!oldest) break;
+                oldest->release_storage();
+                --resident;
+            }
+
             // 对象总数上限（max_total_free）：池内空闲对象总数超限才物理 delete。
             // 此时对象必已 release_storage（无 VRAM 挂账），delete 不产生 churn 泄漏。
-            // 删除策略：当前桶末尾（最晚回池者）；各桶 VRAM 驻留仍由 max_free_per_bucket 控制
             if (free_count() > m_max_total_free) {
                 rhi::buffer* victim = free_list.back();
                 free_list.pop_back();
                 victim->release_storage();  // 确保 delete 时无 VRAM 挂账
                 m_generation.erase(victim);
+                m_last_use.erase(victim);
                 delete victim;
             }
         }
@@ -137,10 +153,12 @@ public:
         m_free.clear();
         m_pending.clear();
         m_generation.clear();
+        m_last_use.clear();
         m_held_per_bucket.clear();  // [临时诊断]
         m_created_count = 0;
         m_reused_count = 0;
         m_submit_seq = 0;
+        m_use_seq = 0;
         m_overflow_active = false;
         m_last_log_pct = -1;
     }
@@ -223,15 +241,23 @@ private:
         size_t key = bucket_key(size_bytes);
         auto& free_list = m_free[key];
         if (!free_list.empty()) {
-            rhi::buffer* buf = free_list.back();
-            free_list.pop_back();
+            // 热优先：优先复用「有 VRAM」的缓冲（零替换，消除存储替换残留）；
+            // 已卸载的（storage_released）最后用，复用前 ensure_storage 重分配
+            auto it = free_list.end();
+            for (auto i = free_list.begin(); i != free_list.end(); ++i) {
+                if (!(*i)->is_storage_released()) { it = i; break; }
+            }
+            rhi::buffer* buf = (it != free_list.end()) ? *it : free_list.back();
+            if (it != free_list.end()) free_list.erase(it); else free_list.pop_back();
             ++m_generation[buf];
             ++m_reused_count;
+            ++m_use_seq;
+            m_last_use[buf] = m_use_seq;
             // 溢出模式下复用缓冲同样标记溢出（回池时释放 VRAM）；
             // 非溢出模式清除历史溢出标记（恢复 VRAM 驻留）
             buf->set_overflow(m_overflow_active);
-            // 非溢出模式复用：若存储已被释放（普通模式超驻留上限 release_storage 的
-            // 对象，或历史溢出标记残留），立即 ensure_storage 重新分配 VRAM，
+            // 非溢出模式复用：若存储已被释放（普通模式 LRU 卸载的对象，
+            // 或历史溢出标记残留），立即 ensure_storage 重新分配 VRAM，
             // 避免无 VRAM buffer 被 dispatch 绑定（绑定后读到的数据无效）。
             // 溢出模式跳过：溢出缓冲本就不驻留 VRAM，由 upload/download 路径按需分配
             if (!buf->is_overflow() && buf->is_storage_released()) {
@@ -260,6 +286,8 @@ private:
         }
         m_generation[buf] = 1;
         ++m_created_count;
+        ++m_use_seq;
+        m_last_use[buf] = m_use_seq;
         ++m_held_per_bucket[key];  // [临时诊断] 池外存活计数
         // 溢出模式：构造后立即释放 VRAM（数据驻留 host_data，使用时上传再分配），
         // 使新建缓冲不自驻显存、留足空间
@@ -330,6 +358,17 @@ protected:
 
 private:
 
+    // LRU 驻留预算：该桶最多保留（占有 VRAM）的空闲缓冲数。
+    // 按字节预算分配：小桶（1K/2K/4K）峰值需求大但字节少，近乎全保留（复用零替换）；
+    // 大桶按 64MB/桶 预算限制驻留，超出的在 retire_until 时 LRU 卸载（release_storage
+    // 释放 VRAM 保留对象，数据以 host_data 为准）。至少保留 2 块热驻留避免抖动。
+    size_t max_resident_for_bucket(size_t key) const {
+        const size_t budget = k_bucket_vram_budget / key;
+        return std::max<size_t>(2, budget);
+    }
+    // 每桶 VRAM 驻留预算（字节）：驻留 = 各桶 min(活跃峰值, 预算)，总量受控
+    static constexpr size_t k_bucket_vram_budget = 64u * 1024u * 1024u;
+
     // pending 延迟退役队列：release_seq 为归还时的提交序号
     struct pending_entry {
         rhi::buffer* buf;
@@ -343,13 +382,12 @@ private:
     std::unordered_map<const rhi::buffer*, uint32_t> m_generation;
     // [临时诊断] 池外存活（用户侧持有）缓冲按桶计数：acquire +1，retire -1
     std::unordered_map<size_t, size_t> m_held_per_bucket;
+    // LRU 时间戳：acquire 时单调递增记录，retire 卸载时选择最久未用的释放
+    uint64_t m_use_seq = 0;
+    std::unordered_map<const rhi::buffer*, uint64_t> m_last_use;
 
     size_t m_created_count = 0;
     size_t m_reused_count = 0;
-    // 每个桶最多驻留（占有 VRAM）的空闲缓冲数：控制显存驻留。
-    // 超出部分在 retire_until 时 release_storage 释放 VRAM 后仍保留对象回池复用
-    // （不再物理 delete，避免同尺寸峰值需求远超上限时的 create/delete churn 泄漏）
-    size_t m_max_free_per_bucket = 8;
     // 池内空闲对象总数上限：控制 GL 对象总数（对象本身无 VRAM，但有驱动元数据
     // 开销，如 NVIDIA 驱动为每个 buffer 对象维护 bookkeeping）。
     // 仅当空闲对象总数超限时才物理 delete（delete 前对象已 release_storage，
