@@ -614,6 +614,8 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_tiled_
     auto col_it = col_buf_cache_.find(col_key);
     if (col_it == col_buf_cache_.end()) {
         col_it = col_buf_cache_.emplace(col_key, device_mgr_->create_buffer(col_key)).first;
+        // D4 瘦身：缓存创建后清空 CPU 全 0 镜像（im2col/GEMM 仅消费 GPU buffer）
+        col_it->second.host_data.clear();
     }
     gpu_tensor& col_buf = col_it->second;
 
@@ -787,7 +789,8 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_fused_
 inline result<void> gpu_forward_dispatcher::dispatch_activation_gpu(
     gpu_tensor& tensor, int act_type) {
     
-    size_t elem_count = tensor.host_data.size();
+    // D4 瘦身：用 element_count 判断元素数（host_data 可能已被清空）
+    size_t elem_count = tensor.element_count;
     if (elem_count == 0) {
         return result<void>::success();
     }

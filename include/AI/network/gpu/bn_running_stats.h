@@ -28,20 +28,26 @@ inline void ensure_bn_state_buffers(
     int batch_size, int out_channels, int spatial_size,
     gpu::gpu_forward_dispatcher& dispatcher) {
     int element_count = batch_size * out_channels * spatial_size;
-    if (bn.normalized_gpu.host_data.size() != static_cast<size_t>(element_count)) {
+    // D4 瘦身：用 element_count 成员判断（host_data 可能被清空，不得再依赖其 size）
+    if (bn.normalized_gpu.element_count != static_cast<size_t>(element_count)) {
         bn.normalized_gpu = dispatcher.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
+        bn.normalized_gpu.host_data.clear();
     }
-    if (bn.std_dev_gpu.host_data.size() != static_cast<size_t>(out_channels)) {
+    if (bn.std_dev_gpu.element_count != static_cast<size_t>(out_channels)) {
         bn.std_dev_gpu = dispatcher.upload_tensor(std::vector<float>(out_channels, 0.0f)).value();
+        bn.std_dev_gpu.host_data.clear();
     }
-    if (bn.mean_gpu.host_data.size() != static_cast<size_t>(out_channels)) {
+    if (bn.mean_gpu.element_count != static_cast<size_t>(out_channels)) {
         bn.mean_gpu = dispatcher.upload_tensor(std::vector<float>(out_channels, 0.0f)).value();
+        bn.mean_gpu.host_data.clear();
     }
-    if (bn.var_gpu.host_data.size() != static_cast<size_t>(out_channels)) {
+    if (bn.var_gpu.element_count != static_cast<size_t>(out_channels)) {
         bn.var_gpu = dispatcher.upload_tensor(std::vector<float>(out_channels, 0.0f)).value();
+        bn.var_gpu.host_data.clear();
     }
-    if (bn.bn_output_gpu.host_data.size() != static_cast<size_t>(element_count)) {
+    if (bn.bn_output_gpu.element_count != static_cast<size_t>(element_count)) {
         bn.bn_output_gpu = dispatcher.upload_tensor(std::vector<float>(element_count, 0.0f)).value();
+        bn.bn_output_gpu.host_data.clear();
     }
 }
 

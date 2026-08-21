@@ -1306,6 +1306,8 @@ mylib::result<gpu::gpu_tensor, network_error> conv2d_layer::forward_gpu_resident
 
     // 保存 pre-BN GEMM 输出（BN 输入）供 backward 使用
     gemm_pre_bn_gpu = gemm_pre_bn;
+    // D4 瘦身：保存后清空 CPU 全 0 镜像（backward 消费前 download 会重填）
+    gemm_pre_bn_gpu.host_data.clear();
 
     // 训练语义：running stats CPU 侧指数滑动更新（momentum 取自该层 BN，
     // 与 norm_layer.cpp:74-77 完全同时序；与顶层 CONV 分支共享 bn::update_running_stats_cpu）

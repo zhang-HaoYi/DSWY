@@ -742,6 +742,18 @@ public:
         // 但 conv backward 需要 full_input/full_output，这里设置 CPU 端占位
         cv1_->full_input = this->input;
         cv2_->full_input = concat_out.host_data.empty() ? aligned_vector<float>() : aligned_vector<float>(concat_out.host_data.begin(), concat_out.host_data.end());
+        // D4 瘦身：清空 fwd_gpu_state_ 内 6 个 tensor 的 CPU 全 0 镜像
+        // （cv1_/cv2_ full_input 已在上面复制独立副本，concat_out 清空安全；
+        //   backward 消费前 download_tensor 会重填 host_data）
+        {
+            auto& st = fwd_gpu_state_.value();
+            st.cv1_out.host_data.clear();
+            st.pool1.host_data.clear();
+            st.pool2.host_data.clear();
+            st.pool3.host_data.clear();
+            st.concat3.host_data.clear();
+            st.cv2_out.host_data.clear();
+        }
     }
 
     // 是否已有完整的 batch pool 状态（GPU 前向 save_gpu_forward_state 或 CPU forward_cpu 填充）

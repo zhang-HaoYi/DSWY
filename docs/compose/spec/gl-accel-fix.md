@@ -20,10 +20,13 @@ commits: 7b23814..<head-sha> # filled at delivery
 - `cmake --build build --config Release --target test_gl_command_batch test_gl_layer_consistency` → PASS（仅 conv_layer.cpp 既有 C4996 弃用告警）
 - `build/tests/Release/test_gl_command_batch.exe` → 6/6 PASS（真实 RTX5060 OpenGL）
 - `build/tests/Release/test_gl_layer_consistency.exe` → 14/14 PASS（其中 fused_dual_output_batch_tiling batch=4 用例直接验证 T1：修复前 N=0 恒出 0）
-- 独立审查子代理（general-2）结论 approved，无 critical/major
+- 独立审查子代理（general-2）结论 approved，无 critical/major；T4 独立审查（general-4）发现 bottleneck 块保存点遗漏（c2f_layer.h:202/214/226），修复后复核 approved
+- T4 后 batch=16 训练不再 bad_alloc（host_data 全 0 镜像由 ~8-10GB 降至 ~1-2GB）
 
 **Journey log** —
 - 根因线索：GEMM_ONLY 索引错位是"GL loss 22.30→7.30 恒定性"的真正根因（P0 bb68a44 只修了 UPSAMPLE/CONCAT 静默丢弃，未覆盖 2-pass pass1）。
+- batch=16 bad_alloc 根因：gpu_tensor 的 host_data CPU 全 0 镜像随 batch 线性放大（fwd cache/BN 状态/gemm_pre_bn/SPPF 状态/col_buf 整轮驻留），非内存践踏。
+- D4 瘦身安全前提：gpu_tensor 拷贝构造深拷贝 host_data（cache 副本 clear 不影响瞬态链）；download_from_gpu 空 host_data 按 element_count 重填（gpu_backend.cpp 必要配套修改）；尺寸判断必须用 element_count 而非 host_data.size()。
 - T3a col_buf 缓存安全的前提是批内 FIFO + uav_barrier 顺序执行；任何引入批内并行 dispatch 的改动都会破坏该约束，需保持。
 - GL push constants 按数组长度下发（gl_command.h:507），shader 未声明索引自动跳过——新增 uniform 时只需保持索引对齐。
 
@@ -74,6 +77,31 @@ test_yolov8 的 GL 加速路径存在三个已静态定位的问题：
 
 验证：多图数据集 batch>1 训练不再崩溃（复现验证）；静态核对无未检查分配路径。
 
+### D4: host_data 瘦身（batch=16 bad_alloc 根因修复）
+
+**问题**：`gpu_tensor`（`gpu_backend.h:97-138`）的 host_data（CPU 全 0 镜像）随 batch 线性放大。GPU 常驻中间 tensor 整轮训练驻留：fwd_input/output_gpu_cache_（yolov8_network.h:3560-3561 才清）、BN 状态 buffer ×21 层（norm_layer.h:44-48）、gemm_pre_bn_gpu（conv_layer.cpp:1308）、C2F 成员（c2f_layer.h:73-75/1716-1722）、SPPF fwd_gpu_state_（sppf_layer.h:737-739）、col_buf_cache_。batch=16（640×640）时全 0 镜像合计 ≈8-10GB CPU 堆 → std::bad_alloc。
+
+**方案**：GPU 常驻中间 tensor 在保存到成员/cache 后清空 host_data（`host_data.clear()`）。下载路径 `download_from_gpu`（gpu_forward_dispatcher.h:496）会重填 host_data，backward 消费安全；上传路径（create_and_upload/update_tensor）均先赋值 host_data 再 upload，安全。
+
+**必须同步迁移的 5 处 host_data.size() 判断**（否则 GPU 成功被误判失败 → 全走 CPU fallback）：
+- `yolov8_network.h:2415`：`r.value().host_data.size() > 0` → `r.value().element_count > 0`
+- `yolov8_network.h:3125`：`prev_out->second.host_data.size() == expected_size` → `prev_out->second.element_count == expected_size`（注意 element_count 是 dispatch 时的输出元素数，恒等于尺寸）
+- `bn_running_stats.h:31,34,37,40,43`：`host_data.size() != element_count` → `element_count != element_count`（用 gpu_tensor 的 element_count 成员）
+- `gpu_forward_dispatcher.h:669`：`bias.element_count > 0 || !bias.host_data.empty()`（前件已含 element_count，瘦身后无害，无需改）
+- `gpu_forward_dispatcher.h:790`：`tensor.host_data.size()` → `tensor.element_count`（activation 元素数）
+
+**清空点（保存之后清）**：
+1. fwd_input/output_gpu_cache_ 赋值点（yolov8_network.h:2417-2418/2552-2553/2649-2650/2721/2766）
+2. BN 状态 buffer（bn_running_stats.h ensure_bn_state_buffers 创建后）
+3. conv->gemm_pre_bn_gpu（conv_layer.cpp:1308 后）
+4. C2F fwd_input_gpu_/fwd_cv1_out_gpu_/fwd_cv2_out_gpu_/fwd_cv2_input_gpu_（c2f_layer.h 保存点后）
+5. SPPF fwd_gpu_state_ 6 个 tensor（sppf_layer.h:737-739 后）——**注意**：`cv2_->full_input` 在 744 行已从 concat_out.host_data 复制独立副本，之后清 concat_out.host_data 安全
+6. col_buf_cache_（gpu_forward_dispatcher.h col_buf 缓存创建后）
+
+**不清**：weights_gpu_cache_（真实权重数据，backward 更新需要 host 侧语义）、下载后被 CPU 消费的（full_input 等独立副本）。
+
+验证：batch=16 训练不再 bad_alloc（复现验证）；test_gl_command_batch 6/6 + test_gl_layer_consistency 14/14 通过（数值不受影响）；静态核对无残留 host_data.size() 判断。
+
 ## [S3] Out of Scope
 
 - C2F split 下载+重传、SPPF/DETECT 输入下载等"GPU 层内 CPU 传输点"（属后续性能优化，需 GPU split shader 等新 shader，本次不动）。
@@ -85,3 +113,4 @@ test_yolov8 的 GL 加速路径存在三个已静态定位的问题：
 - [x] T1: GEMM_ONLY push constants 数组改为 15 元素对齐 shader — acceptance: 静态核对索引一一对应；test_gl_command_batch / test_gl_layer_consistency 通过（covers: D1）
 - [x] T2: 删除各 dispatch 输出 buffer 全 0 预上传（保留 host_data 0 初始化） — acceptance: 静态核对无 fill+upload 残留；test_gl_layer_consistency 数值一致（covers: D2）
 - [x] T3: col_buf/输出 buffer 网络级或 dispatcher 级缓存复用 + glBufferData 失败显式检测 — acceptance: 静态核对大 buffer 不再批内每 dispatch 新建；GL 分配失败有显式错误路径（covers: D3; depends: T2）
+- [x] T4: host_data 瘦身 — 清空 GPU 常驻中间 tensor 的 CPU 镜像（6 类保存点）+ 5 处 host_data.size() 判断迁移到 element_count — acceptance: batch=16 训练不再 bad_alloc；test_gl_command_batch 6/6 + test_gl_layer_consistency 14/14 通过；静态核对无残留 host_data.size() 判断（covers: D4; depends: T1/T2/T3）

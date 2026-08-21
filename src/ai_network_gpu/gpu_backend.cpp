@@ -155,9 +155,15 @@ result<void> gpu_backend::upload_to_gpu(gpu_buffer& buf) {
 }
 
 result<void> gpu_backend::download_from_gpu(gpu_buffer& buf) {
-    if (!buf.buffer || buf.host_data.empty()) {
+    if (!buf.buffer) {
         return result<void>::failure(
-            network_error::invalid_argument, "下载缓冲区无效或为空");
+            network_error::invalid_argument, "下载缓冲区无效");
+    }
+
+    // D4 瘦身：host_data 可能已被清空（GPU 常驻缓存保存后 clear），
+    // 空则先按 element_count 重填，下载后即恢复 CPU 镜像
+    if (buf.host_data.empty() && buf.element_count > 0) {
+        buf.host_data.resize(buf.element_count, 0.0f);
     }
 
     if (!m_device->download_buffer_from_gpu(

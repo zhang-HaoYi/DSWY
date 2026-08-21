@@ -200,6 +200,8 @@ public:
         // GPU 常驻：保存 GPU 输入供 backward 复用（不下载 CPU 镜像 —— 设备一致性，
         // 最小传输；input_ 仅供 CPU fallback backward，由 C2F 层 set_full_input 预填）
         fwd_input_gpu_ = input_gpu;
+        // D4 瘦身：保存后清空 CPU 全 0 镜像（backward 消费前 download 会重填）
+        fwd_input_gpu_.host_data.clear();
         
         // CV1: 1x1 conv + BN + Activation
         auto cv1_out = cv1_->forward_gpu_resident(
@@ -212,6 +214,8 @@ public:
         }
         // 保存 CV1 输出 GPU 供 backward 复用
         fwd_cv1_out_gpu_ = cv1_out.value();
+        // D4 瘦身：保存后清空 CPU 全 0 镜像（backward 消费前 download 会重填）
+        fwd_cv1_out_gpu_.host_data.clear();
         
         // CV2: 3x3 conv + BN + Activation
         auto cv2_out = cv2_->forward_gpu_resident(
@@ -224,6 +228,8 @@ public:
         }
         // 保存 CV2 输出 GPU 供 backward 复用
         fwd_cv2_out_gpu_ = cv2_out.value();
+        // D4 瘦身：保存后清空 CPU 全 0 镜像（backward 消费前 download 会重填）
+        fwd_cv2_out_gpu_.host_data.clear();
         
         // Residual connection（如果 shortcut 启用）
         // GPU 常驻：output = cv2_out + residual_alpha_ * input；
@@ -753,6 +759,8 @@ public:
         
         // 保存 GPU 输入供 backward 复用（设备一致性：不下载 CPU 镜像）
         fwd_input_gpu_ = input_gpu;
+        // D4 瘦身：保存后清空 CPU 全 0 镜像（backward 消费前 download 会重填）
+        fwd_input_gpu_.host_data.clear();
         
         // CV1: 1x1 conv + BN + Activation
         auto cv1_out = cv1_->forward_gpu_resident(
@@ -764,6 +772,8 @@ public:
         
         // 保存 CV1 输出 GPU 供 backward 复用（CV1 act backward 输入）
         fwd_cv1_out_gpu_ = cv1_out.value();
+        // D4 瘦身：保存后清空 CPU 全 0 镜像（backward 消费前 download 会重填）
+        fwd_cv1_out_gpu_.host_data.clear();
         
         // Split 需要 CV1 输出的通道重排（无 GPU split shader）—— 唯一一次 download，
         // 顺带填充 cv1_->full_output 供 CPU fallback backward 使用
@@ -835,6 +845,8 @@ public:
         
         // 保存 concat GPU 供 cv2 backward 复用（避免 backward 再 upload）
         fwd_cv2_input_gpu_ = concat_gpu;
+        // D4 瘦身：保存后清空 CPU 全 0 镜像（backward 消费前 download 会重填）
+        fwd_cv2_input_gpu_.host_data.clear();
         
         // CV2: 1x1 conv + BN + Activation
         auto cv2_out = cv2_->forward_gpu_resident(
@@ -848,6 +860,8 @@ public:
         
         // 保存 CV2 输出 GPU 供 backward 复用（CV2 act backward 输入）
         fwd_cv2_out_gpu_ = cv2_out.value();
+        // D4 瘦身：保存后清空 CPU 全 0 镜像（backward 消费前 download 会重填）
+        fwd_cv2_out_gpu_.host_data.clear();
         
         return cv2_out;
     }
