@@ -334,10 +334,6 @@ private:
     int epoch_display_total_ = 1; // 全局epoch总数（供日志显示用）
     float max_grad_norm_ = 100.0f;  // 全局梯度范数裁剪阈值（对齐官方 YOLOv8）
 
-    // backward_dag 待处理计数：backward_pending_[i] = 第 i 层还有多少消费者未发送梯度
-    // 当 backward_pending_[i] == 0 时，第 i 层可以执行反向传播
-    std::vector<int> backward_pending_;
-
     // ===== Workspace：prepare_fn 的状态存储，从层对象分离 =====
     // prepare_fn 只写 workspace + layer_outputs，不写层对象成员变量
     // backward 从 workspace 读取 forward 状态，避免并发践踏
@@ -1815,32 +1811,7 @@ inline void yolov8_network::backward_dag(
     grad_buffers_.resize(layers_.size());
     print(MES::_log, "[backward_dag] grad_buffers_.size()={}", grad_buffers_.size());
 
-    // 2. 计算每个层的待处理消费者数量（正向 dependents = 反向 prerequisites）
-    //    backward_pending_[i] = 层 i 的反向传播依赖的前置节点数（正向中消费 i 输出的层）
-    backward_pending_.assign(layers_.size(), 0);
-    print(MES::_log, "[backward_dag] backward_pending_.size()={}", backward_pending_.size());
-    print(MES::_log, "[backward_dag] 开始计算backward_pending");
-    for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
-        print(MES::_log, "[backward_dag] 处理层 {}", li);
-        auto& layer = layers_[static_cast<size_t>(li)];
-        if (layer.from.empty()) {
-            if (li > 0 && li + 1 < static_cast<int>(layers_.size())) {
-                backward_pending_[static_cast<size_t>(li)] = 1;
-            }
-        } else {
-            for (int from_idx : layer.from) {
-                int resolved = resolve_from_index(from_idx, li);
-                if (resolved > 0) {
-                    int consumer = resolved - 1;
-                    if (consumer != li) {
-                        backward_pending_[static_cast<size_t>(li)]++;
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. 构建反向 DAG 依赖关系
+    // 2. 构建反向 DAG 依赖关系
     //    backward_deps[li] = 层 li 的反向传播依赖的前置节点
     //    （正向中消费 li 输出的层）
     std::vector<std::vector<int>> backward_deps;
@@ -1851,7 +1822,7 @@ inline void yolov8_network::backward_dag(
         print(MES::_log, "[backward_dag] backward_deps[{}] size={}", i, backward_deps[i].size());
     }
 
-    // 4. 初始化 DAG 调度器
+    // 3. 初始化 DAG 调度器
     print(MES::_log, "[backward_dag] 开始重置dag_scheduler_");
     dag_scheduler_.reset();
     print(MES::_log, "[backward_dag] 开始初始化dag_scheduler_");
@@ -1864,10 +1835,8 @@ inline void yolov8_network::backward_dag(
     dag_scheduler_.set_bitmap(&sched.bitmap());
     print(MES::_log, "[backward_dag] bitmap设置完成");
 
-    // 5. 注册各层为 DAG 反向传播节点
+    // 4. 注册各层为 DAG 反向传播节点
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
-        // 跳过没有消费者的层（backward_pending_ == 0 但无依赖 → 根节点或孤立节点）
-        // 根节点（如 DETECT）backward_pending_ == 0，仍需注册以触发反向传播
         print(MES::_log, "[backward_dag] 注册节点 {} 类型 {}", li, static_cast<int>(layers_[static_cast<size_t>(li)].type));
         auto& layer = layers_[static_cast<size_t>(li)];
 
@@ -2022,9 +1991,15 @@ inline void yolov8_network::backward_dag(
                             if (fwd_in_gpu_it != fwd_input_gpu_cache_.end() && fwd_in_gpu_it->second.buffer) {
                                 std::vector<float> tmp;
                                 auto& bwd_disp_ref = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
-                                bwd_disp_ref.download_tensor(fwd_in_gpu_it->second, tmp);
-                                fwd_in_local.assign(tmp.begin(), tmp.end());
-                                fwd_in_ready = static_cast<int>(fwd_in_local.size()) == in_expected;
+                                auto dl_result = bwd_disp_ref.download_tensor(fwd_in_gpu_it->second, tmp);
+                                if (dl_result.ok()) {
+                                    fwd_in_local.assign(tmp.begin(), tmp.end());
+                                    fwd_in_ready = static_cast<int>(fwd_in_local.size()) == in_expected;
+                                } else {
+                                    print(MES::_err, "[backward_dag] CONV[{}] fwd_in GPU cache下载失败: {}", li, dl_result.error_string());
+                                }
+                            } else {
+                                print(MES::_err, "[backward_dag] CONV[{}] fwd_in saved和GPU cache均无数据", li);
                             }
                         }
                         if (!fwd_out_ready) {
@@ -2032,9 +2007,15 @@ inline void yolov8_network::backward_dag(
                             if (fwd_out_gpu_it != fwd_output_gpu_cache_.end() && fwd_out_gpu_it->second.buffer) {
                                 std::vector<float> tmp;
                                 auto& bwd_disp_ref2 = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
-                                bwd_disp_ref2.download_tensor(fwd_out_gpu_it->second, tmp);
-                                fwd_out_local.assign(tmp.begin(), tmp.end());
-                                fwd_out_ready = static_cast<int>(fwd_out_local.size()) == out_expected;
+                                auto dl_result2 = bwd_disp_ref2.download_tensor(fwd_out_gpu_it->second, tmp);
+                                if (dl_result2.ok()) {
+                                    fwd_out_local.assign(tmp.begin(), tmp.end());
+                                    fwd_out_ready = static_cast<int>(fwd_out_local.size()) == out_expected;
+                                } else {
+                                    print(MES::_err, "[backward_dag] CONV[{}] fwd_out GPU cache下载失败: {}", li, dl_result2.error_string());
+                                }
+                            } else {
+                                print(MES::_err, "[backward_dag] CONV[{}] fwd_out saved和GPU cache均无数据", li);
                             }
                         }
 
