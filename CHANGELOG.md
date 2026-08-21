@@ -52,6 +52,7 @@
 - **host_data 全 0 镜像随 batch 线性放大**（0336c3c）：`gpu_tensor` 的 host_data（CPU 镜像）整轮训练驻留（fwd cache / BN 状态 buffer / gemm_pre_bn / C2F / SPPF / col_buf），batch=16（全尺度模型）合计 8-10GB CPU 堆 → `std::bad_alloc`；修复：6 类保存点清空镜像 + 5 处 `host_data.size()` 判断迁移 `element_count` + `download_from_gpu` 空镜像按 element_count 重填
 - **C2F GPU 权重缓存永不失效**（cdfbfbd）：`weight_update_dag` 每轮更新 CPU 权重，但 forward/backward 恒用第一轮上传的旧 GPU 权重 → 梯度与权重错位 → **loss 震荡不收敛（22→44）**；修复：backward 清理块补 `c2f_gpu_weights_.clear()` 随步重建 + CONV GPU 成功判定补 buffer 有效性校验（GL_OOM 空 buffer 不再误判成功）
 - **缓冲池 churn 泄漏**（6bab33a）：`max_free_per_bucket=8` 远小于每批同尺寸峰值需求（1K 桶 174），`retire_until` 超限即物理 `delete` → 每轮新建+销毁 ~654 个 GL buffer，NVIDIA 驱动未完全回收 delete 显存 → **显存净增 ~40MB/轮**（batch=4 实测，10 轮 0.4GB）；修复：超限改 `release_storage()`（释放 VRAM 保留对象复用）+ 对象总数上限（2048），created 增量归零、VRAM 增量递减趋向收敛
+- **缓冲池 LRU 化**（78f7449）：上述修复后仍存在「存储替换残留」（release→ensure 的 glBufferData 重分配，每轮 ~84 次，VRAM 10 轮 +9% 单调爬升，42 轮触发 85% 溢出抖动）；根因是反 LRU——「超限即释放刚回池的」释放了最热的缓冲。修复：每桶 64MB 驻留预算（小桶近全保留、大桶按预算限制）+ retire 超限释放**最久未用**的（保留 GL 句柄与 host_data）+ acquire **热优先复用**（零替换）；**VRAM 从单调爬升收敛到 64-68% 波动，85% 溢出不再触发，耗时 -3s**
 
 ### 🚀 新功能
 
