@@ -1966,35 +1966,35 @@ inline void yolov8_network::backward_dag(
                         int bwd_spatial = conv->input_height * conv->input_width;
                         int bwd_threads = bwd_sched.bitmap().decide_subtask_count(conv->out_channels, batch_size, bwd_spatial);
                         print(MES::_log, "[backward_dag] CONV[{}] 准备调用backward", li);
-                        // 统一数据链路：直接从 saved_layer_outputs_ 读取
-                        aligned_vector<float> fwd_in_local, fwd_out_local;
-                        bool fwd_in_ready = false, fwd_out_ready = false;
+                        // 统一数据链路：直接从 saved_layer_outputs_ 零拷贝读取（指针引用，无内存分配）
+                        const aligned_vector<float>* fwd_in = nullptr;
+                        const aligned_vector<float>* fwd_out = nullptr;
                         int in_expected = batch_size * conv->in_channels * conv->input_height * conv->input_width;
                         int out_expected = batch_size * conv->out_channels * conv->output_height * conv->output_width;
 
-                        // 1. saved_layer_outputs_[li]（输入）
+                        // 1. 从 saved_layer_outputs_ 直接读取（零拷贝指针）
                         if (li >= 0 && li < static_cast<int>(saved_layer_outputs_.size())
                             && static_cast<int>(saved_layer_outputs_[li].size()) == in_expected) {
-                            fwd_in_local = saved_layer_outputs_[li];
-                            fwd_in_ready = true;
+                            fwd_in = &saved_layer_outputs_[li];
                         }
-                        // 2. saved_layer_outputs_[li+1]（输出）
                         if (li + 1 < static_cast<int>(saved_layer_outputs_.size())
                             && static_cast<int>(saved_layer_outputs_[li + 1].size()) == out_expected) {
-                            fwd_out_local = saved_layer_outputs_[li + 1];
-                            fwd_out_ready = true;
+                            fwd_out = &saved_layer_outputs_[li + 1];
                         }
 
-                        // 3. saved 缺失（GPU 成功层为空占位）：从 GPU cache 下载
-                        if (!fwd_in_ready) {
+                        // 2. saved 缺失时从 GPU cache 下载到 workspace
+                        auto& ws = this->workspace_[li];
+                        if (!fwd_in) {
                             auto fwd_in_gpu_it = fwd_input_gpu_cache_.find(li);
                             if (fwd_in_gpu_it != fwd_input_gpu_cache_.end() && fwd_in_gpu_it->second.buffer) {
                                 std::vector<float> tmp;
                                 auto& bwd_disp_ref = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                                 auto dl_result = bwd_disp_ref.download_tensor(fwd_in_gpu_it->second, tmp);
                                 if (dl_result.ok()) {
-                                    fwd_in_local.assign(tmp.begin(), tmp.end());
-                                    fwd_in_ready = static_cast<int>(fwd_in_local.size()) == in_expected;
+                                    ws.input.assign(tmp.begin(), tmp.end());
+                                    if (static_cast<int>(ws.input.size()) == in_expected) {
+                                        fwd_in = &ws.input;
+                                    }
                                 } else {
                                     print(MES::_err, "[backward_dag] CONV[{}] fwd_in GPU cache下载失败: {}", li, dl_result.error_string());
                                 }
@@ -2002,15 +2002,17 @@ inline void yolov8_network::backward_dag(
                                 print(MES::_err, "[backward_dag] CONV[{}] fwd_in saved和GPU cache均无数据", li);
                             }
                         }
-                        if (!fwd_out_ready) {
+                        if (!fwd_out) {
                             auto fwd_out_gpu_it = fwd_output_gpu_cache_.find(li);
                             if (fwd_out_gpu_it != fwd_output_gpu_cache_.end() && fwd_out_gpu_it->second.buffer) {
                                 std::vector<float> tmp;
                                 auto& bwd_disp_ref2 = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                                 auto dl_result2 = bwd_disp_ref2.download_tensor(fwd_out_gpu_it->second, tmp);
                                 if (dl_result2.ok()) {
-                                    fwd_out_local.assign(tmp.begin(), tmp.end());
-                                    fwd_out_ready = static_cast<int>(fwd_out_local.size()) == out_expected;
+                                    ws.output.assign(tmp.begin(), tmp.end());
+                                    if (static_cast<int>(ws.output.size()) == out_expected) {
+                                        fwd_out = &ws.output;
+                                    }
                                 } else {
                                     print(MES::_err, "[backward_dag] CONV[{}] fwd_out GPU cache下载失败: {}", li, dl_result2.error_string());
                                 }
@@ -2019,11 +2021,11 @@ inline void yolov8_network::backward_dag(
                             }
                         }
 
-                        // 4. 调用 backward
-                        if (fwd_in_ready && fwd_out_ready) {
-                            conv->backward(dout, &din, batch_size, fwd_in_local, fwd_out_local, bwd_threads);
+                        // 3. 调用 backward
+                        if (fwd_in && fwd_out) {
+                            conv->backward(dout, &din, batch_size, *fwd_in, *fwd_out, bwd_threads);
                         } else {
-                            print(MES::_err, "[backward_dag] CONV[{}] 缺少 forward 数据 (in_ready={}, out_ready={}), 跳过", li, fwd_in_ready, fwd_out_ready);
+                            print(MES::_err, "[backward_dag] CONV[{}] 缺少 forward 数据 (fwd_in={}, fwd_out={}), 跳过", li, (fwd_in != nullptr), (fwd_out != nullptr));
                             if (din.empty()) din.assign(in_expected, 0.0f);
                             std::fill(conv->dw.begin(), conv->dw.end(), 0.0f);
                             std::fill(conv->db.begin(), conv->db.end(), 0.0f);
@@ -2105,29 +2107,30 @@ inline void yolov8_network::backward_dag(
                         print(MES::_log, "[backward] SPPF[{}] dout.size()={}", li, dout.size());
 
                         aligned_vector<float> grad_input;
-                        // 统一数据链路：从 saved_layer_outputs_[li] 读取 forward 输入
-                        aligned_vector<float> sppf_fwd_input;
-                        bool sppf_fwd_ready = false;
+                        // 统一数据链路：从 saved_layer_outputs_ 零拷贝读取 forward 输入（指针引用，无内存分配）
+                        const aligned_vector<float>* sppf_fwd_in = nullptr;
                         int sppf_in_expected = batch_size * sppf->get_in_channels() * sppf->get_output_height() * sppf->get_output_width();
                         if (li >= 0 && li < static_cast<int>(saved_layer_outputs_.size())
                             && static_cast<int>(saved_layer_outputs_[li].size()) == sppf_in_expected) {
-                            sppf_fwd_input = saved_layer_outputs_[li];
-                            sppf_fwd_ready = true;
+                            sppf_fwd_in = &saved_layer_outputs_[li];
                         }
-                        // saved 缺失时从 GPU cache 下载
-                        if (!sppf_fwd_ready) {
+                        // saved 缺失时从 GPU cache 下载到 workspace
+                        auto& ws = this->workspace_[li];
+                        if (!sppf_fwd_in) {
                             auto fwd_in_gpu_it = fwd_input_gpu_cache_.find(li);
                             if (fwd_in_gpu_it != fwd_input_gpu_cache_.end() && fwd_in_gpu_it->second.buffer) {
                                 std::vector<float> tmp;
                                 auto& bwd_disp_ref = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                                 bwd_disp_ref.download_tensor(fwd_in_gpu_it->second, tmp);
-                                sppf_fwd_input.assign(tmp.begin(), tmp.end());
-                                sppf_fwd_ready = static_cast<int>(sppf_fwd_input.size()) == sppf_in_expected;
+                                ws.input.assign(tmp.begin(), tmp.end());
+                                if (static_cast<int>(ws.input.size()) == sppf_in_expected) {
+                                    sppf_fwd_in = &ws.input;
+                                }
                             }
                         }
 
-                        if (sppf_fwd_ready) {
-                            sppf->backward(dout, grad_input, batch_size, sppf_fwd_input);
+                        if (sppf_fwd_in) {
+                            sppf->backward(dout, grad_input, batch_size, *sppf_fwd_in);
                         } else {
                             print(MES::_war, "[backward] SPPF[{}] forward 输入缺失，跳过", li);
                             grad_input.assign(static_cast<size_t>(batch_size) * sppf->get_in_channels() *
