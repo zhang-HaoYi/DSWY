@@ -11,6 +11,7 @@ add_library(mylib_ui_core STATIC
     ui_html_serializer.cpp
     ui_html_loader.cpp
     js_animation_bridge.cpp
+    widget_parser.cpp
 )
 
 target_include_directories(mylib_ui_core

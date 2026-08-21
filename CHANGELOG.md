@@ -2,8 +2,42 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.15
+**最新版本**: 1.14.0
 **更新日期**: 2026-08-21
+
+---
+
+## [1.14.0] - 2026-08-21
+
+### 🚀 新功能 — UI 统一控件树（控件文本）模块 + 终端 UI 丰富化
+
+- **统一控件树（控件文本）模块** `ui::widget`（include/UI/Widget/）
+  - `widget_tree.h`：后端无关的控件节点 `widget_node` / 文档 `widget_tree`（属性解析、
+    HTML 序列化、目标推断、按 id 查找、深度遍历）
+  - `widget_parser.h/.cpp`：HTML 控件文本 -> 统一控件树（复用 parser::html 宽容解析）
+  - `widget_factory.h`：目标路由 `ui_target`（auto/window/terminal）+ `resolve_target`
+  - **同空间树 -> 两套 UI 构型**：一份 HTML 控件文本可分别解析为窗口 UI 与终端 UI
+- **Window UI 接入统一控件树**
+  - `ui_html_loader.cpp` 重构为"HTML -> 统一控件树 -> 窗口控件树"（保留原错误语义）
+  - `ui_html_serializer.cpp` 重构为"窗口控件树 -> 统一控件树 -> HTML 文本"
+  - `ui_html_mapping.h` 新增 `widget::widget_node` 提取重载（映射逻辑接入统一模块）
+- **终端 UI 丰富化（对齐 Window UI）**
+  - `theme.h`：主题系统 `terminal_theme_manager` + 调色板（opencode/minimal/light/ocean/monokai）
+  - `animation.h`：缓动函数（linear/ease_in/ease_out/ease_in_out/ease_out_back/bounce）+ `tween` 补间
+  - `control/widget.h`：统一控件基类 `terminal_widget` + 容器 `terminal_panel`
+  - `control/widgets.h`：控件集 label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view
+  - 按钮按下 / 勾选 / 进度平滑 / 滑块平滑 / 下拉展开均已接入帧动画
+- **终端 UI HTML 解析** `ui::terminal::html`（html/terminal_html.h）
+  - `load_terminal()` / `build_document()`：统一控件树 -> 终端控件树
+  - `terminal_document`：渲染 / 焦点导航（Tab）/ 按键转发 / 按名查找
+  - 支持把**编写为 window 的布局**解析为终端 UI（目标覆盖）
+- **测试**：test_ui_widget_tree（6 项）/ test_terminal_html（7 项）/ test_ui_html_layout 回归（13 项），全部通过
+- **示例**：examples/demo_terminal_html.cpp（window 布局 -> 终端交互演示）
+
+### 📋 备注
+
+- `test_theme_animation` 的 `multiple_tweens_with_theme_switch` 用例存在**既有**窗口动画
+  crash（UI/Window/core/animation.h，本次未改动），与本次变更无关。
 
 ---
 

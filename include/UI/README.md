@@ -50,9 +50,10 @@
 - 字符/颜色/样式的精确逐格绘制
 - 差异渲染（仅输出变化区域）
 - UTF-8/CJK 字符支持
-- 交互式控件（文本输入、菜单）
-- OpenCode 风格多主题配色
-- 单缓冲架构，全局背景色
+- 交互式控件（文本输入、菜单、按钮、复选框、滑块、下拉等）
+- 主题系统（terminal_theme_manager，OpenCode/Minimal/Light/Ocean/Monokai）
+- 动画系统（animation.h：easing 缓动 + tween 补间）
+- **HTML 控件文本解析**：`ui::terminal::html::load_terminal()` 将统一控件树翻译为终端控件树
 
 核心文件：
 
@@ -61,14 +62,39 @@
 | `terminal_ui.h` | 终端管理器（单例），原始模式/按键读取 |
 | `canvas.h` | 画布核心，差异渲染，全局背景色 |
 | `color.h` | 16/256/RGB/Hex 颜色系统 + 多主题 |
+| `theme.h` | 主题调色板 + 主题管理器 |
+| `animation.h` | 缓动函数 + 数值补间（帧驱动动画） |
 | `text_utils.h` | UTF-8 编解码/宽度计算/截断 |
 | `primitives.h` | 进度条/对齐/表格/阴影/按钮等高级绘制 |
 | `types.h` | 基础类型定义 |
 | `i18n.h` | 国际化文本翻译 |
-| `control/text_input.h` | 交互式文本输入控件 |
+| `control/widget.h` | 统一控件基类 `terminal_widget` + 容器 `terminal_panel` |
+| `control/widgets.h` | 控件集：label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view |
+| `control/text_input.h` | 交互式文本输入控件（独立模式） |
 | `control/interactive_menu.h` | 交互式菜单控件 |
+| `html/terminal_html.h` | HTML 控件文本 -> 终端控件树解析 |
 
-> 本模块为纯头文件，无需额外链接 `.lib`。更多功能与 API 详情见 [Terminal/README.md](./Terminal/README.md)。
+> 本模块为纯头文件，无需额外链接 `.lib`；仅当使用 `html/terminal_html.h` 解析时需要链接 `mylib_parser`（通常经 `mylib_ui_core` 传递）。更多功能与 API 详情见 [Terminal/README.md](./Terminal/README.md)。
+
+### Widget/
+**统一控件树（控件文本）模块** — 属于 UI 模块、独立于终端与窗口两套 UI 构型。
+
+将界面布局以纯文本（HTML 风格）形式描述为一棵后端无关的控件树，供
+Window / Terminal 两套 UI 各自翻译为不同的控件构型：
+
+| 文件 | 说明 |
+|------|------|
+| `widget_tree.h` | 统一控件节点 `widget_node` / 文档 `widget_tree`（属性解析、HTML 序列化、目标推断） |
+| `widget_factory.h` | 目标路由辅助：`ui_target` 解析 / `resolve_target` |
+| `widget_parser.h` | 声明：HTML 文本 -> 统一控件树（实现在 `src/ui_core/widget_parser.cpp`） |
+
+目标路由规则：
+- 文本根标签 `<window>` 默认路由到窗口 UI，`<terminal>` 默认路由到终端 UI；
+- 根节点 `target="window"/"terminal"` 属性可强制指定目标；
+- 调用方显式传入 `ui_target` 覆盖（例如把编写为 window 的布局解析为终端 UI）。
+
+窗口 `ui::html::load_scene/load_control/save_scene/save_control` 与终端
+`ui::terminal::html::load_terminal` 均基于该统一控件树工作。
 
 ---
 
@@ -77,9 +103,11 @@
 | 维度 | Window UI | Terminal UI |
 |------|-----------|-------------|
 | **渲染后端** | SDL2 / OpenGL / DirectX 12 | ANSI 终端转义序列 |
-| **控件体系** | 14 种内置控件 + 自定义 | 2 种交互控件 + 绘制原语 |
+| **控件体系** | 23 种内置控件 + 自定义 | 11 种控件（label/button/checkbox/progress/slider/dropdown/status_bar/text_input/list_view/tree_view/panel） |
 | **颜色系统** | `color` RGBA 8-bit | `terminal_color` 16/256/RGB/Hex |
-| **主题系统** | Fluent / Material（4 种） | OpenCode / Minimal / Light（3 种） |
+| **主题系统** | Fluent / Material 等 | OpenCode / Minimal / Light / Ocean / Monokai |
+| **动画系统** | easing + tween + animation_manager | easing + tween（帧驱动） |
+| **统一控件文本** | `ui::widget` + `ui::html::load_*` | `ui::widget` + `ui::terminal::html::load_terminal` |
 | **链接方式** | 静态库（STATIC） | 纯头文件（header-only） |
 | **适用场景** | 图形化桌面应用 | CLI 工具 / 纯终端环境 |
 | **窗口模式** | 原生 OS 窗口 | 终端全屏/固定画布 |

@@ -210,6 +210,26 @@ canvas 支持统一的全局背景色（`clear()` / 构造函数参数），通�
 
 ## control 交互控件
 
+### 统一控件体系（control/widget.h + control/widgets.h）
+
+`terminal_widget` 统一基类提供 `name/text/bounds/visible/enabled/focused` 属性、
+`update(delta_ms)` / `render(canvas&)` / `handle_key(key)` 行为与子控件管理，
+颜色统一从 `terminal_theme_manager` 解析。控件集：
+
+| 控件 | 类 | 说明 |
+|------|----|----|
+| 面板/容器 | `terminal_panel` | 可选边框+标题，absolute/vertical/horizontal 布局，递归渲染子控件 |
+| 标签 | `terminal_label` | 单行/多行文本，对齐 |
+| 按钮 | `terminal_button` | 按下动画，`on_click` 回调 |
+| 复选框 | `terminal_checkbox` | 勾选动画，`on_change` 回调 |
+| 进度条 | `terminal_progress_bar` | 数值平滑过渡动画 |
+| 滑块 | `terminal_slider` | 左右调节，`on_change` 回调 |
+| 下拉 | `terminal_dropdown` | 选项列表，展开动画 |
+| 状态栏 | `terminal_status_bar` | 底部文本 |
+| 文本输入 | `terminal_text_input` | 光标/编辑键，placeholder/password |
+| 列表 | `terminal_list_view` | 包装现有 `list_view` |
+| 树 | `terminal_tree_view` | 包装现有 `tree_view_terminal` |
+
 ### text_input — 文本输入
 
 | 功能 | 说明 |
@@ -235,6 +255,70 @@ canvas 支持统一的全局背景色（`clear()` / 构造函数参数），通�
 | 滚动 | 超出可视区自动滚屏 |
 | 背景色自定义 | `set_background_color(bg)` 方法 |
 | 标题/副标题/页脚 | 自定义文本 |
+
+## theme 主题系统（theme.h）
+
+`terminal_theme_manager` 全局单例，运行时切换主题，与 Window UI 的 `theme_manager` 用法一致：
+
+```cpp
+terminal_theme_manager::instance().set_theme(terminal_palette::ocean());
+terminal_theme_manager::instance().set_theme_by_name("monokai");
+```
+
+内置主题：`opencode`（默认）/ `minimal` / `light` / `ocean`（深海蓝）/ `monokai`。
+控件渲染默认从 `palette()` 取色，可通过 `set_theme_override()` 覆盖单个控件。
+
+## animation 动画系统（animation.h）
+
+帧驱动动画，控件在 `update(delta_ms)` 中推进：
+
+```cpp
+// 缓动函数
+float v = apply_easing(easing::ease_out_back, t);
+
+// 数值补间（进度条/滑块/按下动画等）
+tween tw;
+tw.start(0.0f, 1.0f, 200.0f, easing::ease_in_out);
+if (tw.update(16)) { ... }   // 仍在运行
+float x = tw.value();
+```
+
+内置缓动：`linear / ease_in / ease_out / ease_in_out / ease_out_back / bounce`。
+按钮按下、勾选、进度平滑、滑块平滑、下拉展开均已接入。
+
+## HTML 控件文本解析（html/terminal_html.h）
+
+将统一控件树（ui::widget）翻译为终端控件树，支持把**编写为 window 的布局**解析为终端 UI：
+
+```cpp
+#include <UI/Terminal/html/terminal_html.h>
+#include <UI/Widget/widget_tree.h>
+using namespace ui::terminal::html;
+
+// 一份 window 写法的布局 -> 显式解析为终端 UI
+auto result = load_terminal(R"(
+    <window width="80" height="24" theme="ocean">
+        <panel id="main" title="主面板">
+            <button id="ok" text="确定" x="2" y="2" width="10" height="3"/>
+            <text-input id="cmd" placeholder="输入..." x="2" y="5" width="40" height="1"/>
+        </panel>
+    </window>
+)", ui_target::terminal);
+
+if (result.ok()) {
+    terminal_document doc = std::move(result.value());
+    canvas cvs(doc.width, doc.height);
+    doc.render(cvs);               // 渲染整棵控件树
+    doc.handle_key('\t');          // Tab 切换焦点
+    doc.find_as<terminal_button>("ok")->set_on_click([](){ /* ... */ });
+}
+```
+
+- 根标签 `<window>` / `<terminal>` / `<panel>` / `<container>` 均可作为根；
+- 支持 `theme`、`layout`、`border`、`border-style` 等面板属性；
+- 控件属性：`id/text/x/y/width/height/visible/enabled/bg-color/text-color`
+  与控件特有属性（`checked/value/min/max/step/items/selected/placeholder/password`）；
+- 使用需链接 `mylib_parser`（HTML -> DOM -> 统一控件树，通常经 `mylib_ui_core` 传递）。
 
 ## 示例程序
 

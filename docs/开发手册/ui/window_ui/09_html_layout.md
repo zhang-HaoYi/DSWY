@@ -23,8 +23,11 @@ Window UI 提供将控件树保存为 HTML 文件，并从 HTML 文件加载还�
 | `include/UI/Window/html/ui_html_serializer.h` | 控件树 → HTML 字符串/文件 |
 | `include/UI/Window/html/ui_html_loader.h` | HTML 字符串/文件 → 控件树 |
 | `include/UI/Window/html/ui_html_error.hpp` | 统一错误码 `ui::html::error` + `ui_html_result<T>` |
-| `src/ui_core/ui_html_serializer.cpp` | 序列化实现 |
-| `src/ui_core/ui_html_loader.cpp` | 加载实现 |
+| `src/ui_core/ui_html_serializer.cpp` | 序列化实现（经统一控件树） |
+| `src/ui_core/ui_html_loader.cpp` | 加载实现（经统一控件树） |
+| `include/UI/Widget/widget_tree.h` | **统一控件树**（控件文本）模块：后端无关节点/文档 + HTML 序列化 + 目标推断 |
+| `include/UI/Widget/widget_factory.h` | 目标路由辅助 `ui_target` / `resolve_target` |
+| `src/ui_core/widget_parser.cpp` | HTML 控件文本 → 统一控件树解析 |
 
 ---
 
@@ -254,3 +257,65 @@ while (running) {
 | `invalid_hierarchy` | 层级非法 | 根节点不是 `<window>` |
 | `factory_create_failed` | 工厂创建失败 | 控件类型未注册 |
 | `file_io_error` | 文件 IO 失败 | 文件无法打开或写入失败 |
+
+---
+
+## 12. 统一控件树（控件文本）模块与终端解析
+
+### 概述
+
+`ui::widget` 是 UI 模块下的统一控件树（控件文本）模块，独立于窗口与终端两套
+UI 构型。Window 的 `ui::html::load_*` / `save_*` 与终端的
+`ui::terminal::html::load_terminal` 均基于该统一控件树工作：
+
+```
+HTML 控件文本 ──parse_html──▶ widget_tree（统一控件树）
+                                  │
+                  ┌───────────────┴───────────────┐
+                  ▼                               ▼
+         window 映射逻辑                   terminal 映射逻辑
+        ui::html::load_scene            ui::terminal::html::load_terminal
+```
+
+### 目标路由
+
+| 方式 | 说明 |
+|------|------|
+| 根标签推断 | `<window>` → 窗口，`<terminal>` → 终端 |
+| `target` 属性 | 根节点 `target="window"/"terminal"` 强制指定 |
+| 调用方覆盖 | `resolve_target(tree, ui_target::terminal)` 显式覆盖 |
+
+例如把编写为 `<window>` 的布局解析为终端 UI：
+
+```cpp
+#include <UI/Terminal/html/terminal_html.h>
+using namespace ui::terminal::html;
+
+auto result = load_terminal(R"(
+    <window width="80" height="24" theme="ocean">
+        <panel id="main" title="主面板">
+            <button id="ok" text="确定"/>
+        </panel>
+    </window>
+)", ui::widget::ui_target::terminal);
+
+if (result.ok()) {
+    auto& doc = result.value();
+    // doc.render(cvs);            // 渲染到终端画布
+    // doc.handle_key('\t');       // Tab 切换焦点
+    // doc.find_as<terminal_button>("ok")->set_on_click(...);
+}
+```
+
+### 终端支持的标签
+
+`window/terminal/panel/container/split-panel`（容器）、`label/text-display`、
+`button`、`checkbox`、`progress-bar`、`slider`、`dropdown`、`text-input`、
+`list-view`、`tree-view`、`status-bar`。
+
+### 测试
+
+| 测试文件 | 说明 |
+|----------|------|
+| `tests/test_ui_widget_tree.cpp` | 统一控件树解析/序列化/目标推断（6 项） |
+| `tests/test_terminal_html.cpp` | window 布局 → 终端解析/渲染/焦点/按键（7 项） |

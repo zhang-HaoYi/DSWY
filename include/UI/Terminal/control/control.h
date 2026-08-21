@@ -13,3 +13,5 @@
 #include "spinner.h"
 #include "list_view.h"
 #include "tree_view_terminal.h"
+#include "widget.h"
+#include "widgets.h"

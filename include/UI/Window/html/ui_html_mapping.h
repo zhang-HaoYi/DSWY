@@ -16,6 +16,7 @@
 #include "../control/model.h"
 #include "../control/base.h"
 #include <parser/html/dom_node.h>
+#include "../../Widget/widget_tree.h"
 #include "../control/model/panel.h"
 #include "../control/model/container.h"
 #include "../control/model/button.h"
@@ -425,6 +426,69 @@ inline ui_html_result<void> apply_split_panel_attributes(control::split_panel* s
         sp->set_split_ratio(r.value());
     }
     return ui_html_result<void>::success();
+}
+
+// =============================================================================
+// 统一控件树（ui::widget）提取重载
+// 窗口映射逻辑接入 ui::widget 控件文本保存模块：控件 -> 统一控件节点
+// =============================================================================
+
+/// @brief 从控件提取通用属性到统一控件树节点
+inline void extract_common_attributes(const control_base* ctrl,
+                                      control_type type,
+                                      widget::widget_node& node) {
+    if (!ctrl) return;
+    // 先从真实 style_ 同步回 Mixin，确保序列化读取正确
+    sync_style_from_control(const_cast<control_base*>(ctrl), type);
+
+    if (!ctrl->get_name().empty()) {
+        node.set_attr("id", ctrl->get_name());
+    }
+    if (!ctrl->get_text().empty()) {
+        node.set_attr("text", ctrl->get_text());
+    }
+    if (!ctrl->is_visible()) {
+        node.set_attr("visible", "false");
+    }
+    if (!ctrl->is_enabled()) {
+        node.set_attr("enabled", "false");
+    }
+
+    const rect& b = ctrl->get_bounds();
+    if (b.x != 0)     node.set_attr("x", std::to_string(b.x));
+    if (b.y != 0)     node.set_attr("y", std::to_string(b.y));
+    if (b.width != 0) node.set_attr("width", std::to_string(b.width));
+    if (b.height != 0)node.set_attr("height", std::to_string(b.height));
+
+    auto sm = ctrl->get_stretch_mode();
+    if (sm != stretch_mode::manual) {
+        node.set_attr("stretch", stretch_mode_to_string(sm));
+    }
+    if (sm == stretch_mode::anchor) {
+        node.set_attr("anchor-x", std::to_string(ctrl->get_anchor_x()));
+        node.set_attr("anchor-y", std::to_string(ctrl->get_anchor_y()));
+    }
+
+    auto bg = ctrl->get_background_color();
+    if (bg.a > 0) node.set_attr("bg-color", color_to_hex(bg));
+
+    auto tc = ctrl->get_text_color();
+    if (tc.a > 0 && tc != color::white()) {
+        node.set_attr("text-color", color_to_hex(tc));
+    }
+
+    auto bc = ctrl->get_border_color();
+    if (bc.a > 0) node.set_attr("border-color", color_to_hex(bc));
+
+    int bw = ctrl->get_border_width();
+    if (bw > 0) node.set_attr("border-width", std::to_string(bw));
+}
+
+/// @brief 提取 split_panel 特有属性到统一控件树节点
+inline void extract_split_panel_attributes(const control::split_panel* sp,
+                                           widget::widget_node& node) {
+    if (!sp) return;
+    node.set_attr("split-ratio", std::to_string(sp->get_split_ratio()));
 }
 
 } // namespace ui::html

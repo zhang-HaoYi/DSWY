@@ -1,15 +1,19 @@
 /// @file ui_html_loader.cpp
-/// @brief 从 HTML 字符串加载 Window UI 控件树的实现
+/// @brief 从 HTML 字符串加载 Window UI 控件树（经由统一控件文本模块）
+///
+/// 加载流程：HTML 控件文本 -> ui::widget::widget_tree（统一控件树）-> 窗口控件树。
+/// 窗口自身的控件映射逻辑（标签映射 / 属性应用 / 层级挂载）复用
+/// UI/Window/html/ui_html_mapping.h，并接入 ui::widget 控件文本保存模块。
 
 #include <UI/Window/html/ui_html_loader.h>
 #include <UI/Window/html/ui_html_mapping.h>
+#include <UI/Widget/widget_tree.h>
+#include <UI/Widget/widget_factory.h>
 #include <UI/Window/scene.h>
 #include <UI/Window/control/model.h>
 #include <UI/Window/control/base.h>
 #include <UI/Window/control/model/panel.h>
 #include <UI/Window/control/model/container.h>
-#include <parser/html/html_parser.h>
-#include <parser/html/serializer.h>
 #include <fstream>
 #include <sstream>
 #include <cctype>
@@ -18,20 +22,11 @@ namespace ui::html {
 
 using namespace ui;
 using namespace ui::control;
-using namespace parser::html;
+using namespace ui::widget;
 
 // =============================================================================
 // 内部辅助
 // =============================================================================
-
-/// @brief 去除字符串首尾空白
-static std::string trim(const std::string& s) {
-    size_t start = 0;
-    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
-    size_t end = s.size();
-    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
-    return s.substr(start, end - start);
-}
 
 /// @brief 创建 control::model 并加载指定类型
 static ui_html_result<std::unique_ptr<model>> create_model(control_type type) {
@@ -45,11 +40,11 @@ static ui_html_result<std::unique_ptr<model>> create_model(control_type type) {
     return ui_html_result<std::unique_ptr<model>>::success(std::move(m));
 }
 
-/// @brief 将 HTML 属性应用到控件
+/// @brief 将统一控件树节点的属性应用到窗口控件
 static ui_html_result<void> apply_attributes(control_base* ctrl,
                                               control_type type,
-                                              const dom_node::attr_map& attrs) {
-    for (const auto& [name, value] : attrs) {
+                                              const widget_node& node) {
+    for (const auto& [name, value] : node.attrs) {
         // 通用属性
         auto common_result = apply_common_attributes(ctrl, type, name, value);
         if (!common_result.ok()) {
@@ -65,39 +60,32 @@ static ui_html_result<void> apply_attributes(control_base* ctrl,
     return ui_html_result<void>::success();
 }
 
-/// @brief 从 DOM 节点实例化控件（含子树），返回 model 包装
+/// @brief 从统一控件树节点实例化窗口控件（含子树），返回 model 包装
 /// @param owned_children 输出参数，收集子树中所有子控件 model 的所有权
 static ui_html_result<std::unique_ptr<model>> instantiate_node(
-    const dom_ptr& node,
+    const widget_node_ptr& node,
     std::vector<std::unique_ptr<model>>& owned_children);
 
 /// @brief 递归加载子节点到容器控件
 /// @param owned_children 输出参数，收集子控件 model 的所有权
 static ui_html_result<void> load_children(control_base* parent,
                                           control_type parent_type,
-                                          const dom_ptr& node,
+                                          const widget_node& node,
                                           std::vector<std::unique_ptr<model>>& owned_children) {
     if (!is_container_control(parent_type)) {
         // 非容器不应包含子元素，但文本节点可忽略
         return ui_html_result<void>::success();
     }
 
-    for (const auto& child_dom : node->children()) {
-        if (!child_dom) continue;
+    // 内联文本：尝试设置父控件文本（仅当父控件文本为空时）
+    if (!node.text.empty() && parent->get_text().empty()) {
+        parent->set_text(node.text);
+    }
 
-        if (child_dom->type() == node_type::text) {
-            // 纯文本子节点：尝试设置父控件文本（仅当父控件文本为空时）
-            std::string text = trim(child_dom->text_content());
-            if (!text.empty() && parent->get_text().empty()) {
-                parent->set_text(text);
-            }
-            continue;
-        }
-        if (child_dom->type() != node_type::element) {
-            continue;
-        }
+    for (const auto& child_node : node.children) {
+        if (!child_node || child_node->tag.empty()) continue;
 
-        auto child_result = instantiate_node(child_dom, owned_children);
+        auto child_result = instantiate_node(child_node, owned_children);
         if (!child_result.ok()) {
             return ui_html_result<void>::failure(child_result.error(), child_result.message());
         }
@@ -128,14 +116,14 @@ static ui_html_result<void> load_children(control_base* parent,
 }
 
 static ui_html_result<std::unique_ptr<model>> instantiate_node(
-    const dom_ptr& node,
+    const widget_node_ptr& node,
     std::vector<std::unique_ptr<model>>& owned_children) {
-    if (!node || node->type() != node_type::element) {
+    if (!node || node->tag.empty()) {
         return ui_html_result<std::unique_ptr<model>>::failure(
-            error::parse_failed, "DOM 节点不是元素");
+            error::parse_failed, "统一控件树节点不是元素");
     }
 
-    std::string tag = node->tag_name();
+    std::string tag = node->tag;
     auto opt_type = tag_to_control_type(tag);
     if (!opt_type.has_value()) {
         return ui_html_result<std::unique_ptr<model>>::failure(
@@ -153,19 +141,19 @@ static ui_html_result<std::unique_ptr<model>> instantiate_node(
     control_base* ctrl = m->get_control();
 
     // 应用属性
-    auto attr_result = apply_attributes(ctrl, type, node->attributes());
+    auto attr_result = apply_attributes(ctrl, type, *node);
     if (!attr_result.ok()) {
         return ui_html_result<std::unique_ptr<model>>::failure(
             attr_result.error(), attr_result.message());
     }
 
     // 同步控件名称到 model，确保 scene::get_control 能按 id 查找
-    if (auto id_attr = node->get_attribute("id"); id_attr.has_value()) {
+    if (auto id_attr = node->attr("id"); id_attr.has_value()) {
         m->set_name(id_attr.value());
     }
 
     // 递归加载子控件
-    auto child_result = load_children(ctrl, type, node, owned_children);
+    auto child_result = load_children(ctrl, type, *node, owned_children);
     if (!child_result.ok()) {
         return ui_html_result<std::unique_ptr<model>>::failure(
             child_result.error(), child_result.message());
@@ -179,26 +167,25 @@ static ui_html_result<std::unique_ptr<model>> instantiate_node(
 // =============================================================================
 
 ui_html_result<std::shared_ptr<control_base>> load_control(std::string_view html_content) {
-    html_parser parser;
-    auto parse_result = parser.parse(html_content);
-    if (!parse_result.is_success()) {
+    auto parse_result = parse_html(html_content);
+    if (!parse_result.ok()) {
         return ui_html_result<std::shared_ptr<control_base>>::failure(
             error::parse_failed, parse_result.message().empty()
                 ? "HTML 解析失败" : parse_result.message());
     }
 
-    dom_ptr doc = parse_result.value();
-    dom_ptr root = doc->first_child();
+    widget_tree tree = std::move(parse_result.value());
+    widget_node_ptr root = tree.root();
     if (!root) {
         return ui_html_result<std::shared_ptr<control_base>>::failure(
             error::parse_failed, "HTML 缺少根节点");
     }
 
     // 如果根节点是 <window>，取第一个子元素作为实际根控件
-    dom_ptr control_root = root;
-    if (root->tag_name() == "window" && root->child_count() > 0) {
-        for (const auto& child : root->children()) {
-            if (child && child->type() == node_type::element) {
+    widget_node_ptr control_root = root;
+    if (root->tag == "window" && !root->children.empty()) {
+        for (const auto& child : root->children) {
+            if (child && !child->tag.empty()) {
                 control_root = child;
                 break;
             }
@@ -225,49 +212,47 @@ ui_html_result<std::shared_ptr<control_base>> load_control(std::string_view html
 }
 
 ui_html_result<void> load_scene(scene& sc, std::string_view html_content) {
-    html_parser parser;
-    auto parse_result = parser.parse(html_content);
-    if (!parse_result.is_success()) {
+    auto parse_result = parse_html(html_content);
+    if (!parse_result.ok()) {
         return ui_html_result<void>::failure(
             error::parse_failed, parse_result.message().empty()
                 ? "HTML 解析失败" : parse_result.message());
     }
 
-    dom_ptr doc = parse_result.value();
-    dom_ptr root = doc->first_child();
+    widget_tree tree = std::move(parse_result.value());
+    widget_node_ptr root = tree.root();
     if (!root) {
         return ui_html_result<void>::failure(error::parse_failed, "HTML 缺少根节点");
     }
 
     // 仅支持 <window> 作为场景根节点
-    if (root->tag_name() != "window") {
+    if (root->tag != "window") {
         return ui_html_result<void>::failure(
             error::invalid_hierarchy, "场景根节点必须是 <window>");
     }
 
     // 读取场景尺寸
-    if (auto width_attr = root->get_attribute("width"); width_attr.has_value()) {
+    if (auto width_attr = root->attr("width"); width_attr.has_value()) {
         auto r = parse_int(width_attr.value(), "width");
         if (r.ok()) sc.set_size(r.value(), sc.height());
     }
-    if (auto height_attr = root->get_attribute("height"); height_attr.has_value()) {
+    if (auto height_attr = root->attr("height"); height_attr.has_value()) {
         auto r = parse_int(height_attr.value(), "height");
         if (r.ok()) sc.set_size(sc.width(), r.value());
     }
 
     // 实例化每个顶层子节点并加入场景
-    for (const auto& child_dom : root->children()) {
-        if (!child_dom || child_dom->type() != node_type::element) continue;
+    for (const auto& child_node : root->children) {
+        if (!child_node || child_node->tag.empty()) continue;
 
         std::vector<std::unique_ptr<model>> owned_children;  // 顶层子节点无父容器，不会使用
-        auto model_result = instantiate_node(child_dom, owned_children);
+        auto model_result = instantiate_node(child_node, owned_children);
         if (!model_result.ok()) {
             return ui_html_result<void>::failure(
                 model_result.error(), model_result.message());
         }
 
         // 将顶层 model 移入场景生命周期管理（子 model 已由父容器接管）
-        control::model* raw_model = model_result.value().get();
         sc.add_control_model_ptr(std::move(model_result.value()));
     }
 

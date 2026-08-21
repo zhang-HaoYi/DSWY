@@ -2,12 +2,19 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.13.15
+**版本**: 1.14.0
 **更新日期**: 2026-08-21
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-21] - UI 统一控件树（控件文本）模块 + 终端 UI 丰富化
+- 🚀 **统一控件树（控件文本）模块** `ui::widget`（include/UI/Widget/）：后端无关控件树 + HTML 控件文本 parse/serialize + `ui_target` 目标路由；**同空间树 -> 两套 UI 构型**（一份文本可解析为窗口 UI 或终端 UI）
+- 🔄 **Window UI 接入**：`ui_html_loader/serializer` 重构为经统一控件树工作，`ui_html_mapping` 新增 widget 提取重载（原 13 项回归测试全通过）
+- 🚀 **终端 UI 丰富化**：theme 主题系统（opencode/minimal/light/ocean/monokai）+ animation 动画系统（easing+tween）+ 统一控件基类 `terminal_widget` + 控件集（label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view/panel）+ 帧动画接入
+- 🚀 **终端 UI HTML 解析**：`ui::terminal::html::load_terminal()` 将统一控件树翻译为终端控件树（渲染/焦点 Tab/按键/按名查找），支持把**编写为 window 的布局解析为终端 UI**
+- ✅ 测试：test_ui_widget_tree 6 项 + test_terminal_html 7 项 + test_ui_html_layout 回归 13 项全通过；新增示例 `demo_terminal_html`
 
 ### [2026-08-21] - GL 加速链修复系列：loss 恒定/震荡根因 + 显存泄漏 + 反超 CPU
 - 🐛 **GEMM_ONLY push constants 索引错位**（6011ad5）：训练 2-pass pass1 数组与 shader uniform 索引错位 → N/z_offset/z_count 恒 0 → GEMM 恒输出 0 → conv forward 退化为通道常数 → **GL loss 恒定 7.30 的真正根因**（P0 bb68a44 未覆盖）
