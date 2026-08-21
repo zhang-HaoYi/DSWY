@@ -2,8 +2,27 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.13.13
+**最新版本**: 1.13.14
 **更新日期**: 2026-08-21
+
+---
+
+## [1.13.14] - 2026-08-21
+
+### 🚀 新功能 — ai-cli 模型训练
+
+- **tools/train_models 命令行训练工具**：`examples/ai_cli/tools/train_models.cpp`，支持 `--model-name/--epochs/--batch-size/--learning-rate/--hidden-size/--samples`，全部参数含合理默认值；输出结构化训练日志 `[train][start/epoch/done/error] {json}`；target 名 `tools_train_models`，`OUTPUT_NAME=train_models`，随主工程独立 CMake 编译并输出至 `bin/<配置>/tools/train_models.exe`
+- **服务端训练交互**：经 `file` 定位 `tools/train_models` → `ProcessPipe` 拉起 + 输出回调逐行解析；训练任务互斥（`TrainingState.running` + 全局锁）
+- **训练日志解析服务**：处理字段依赖，派生 `progress_percent`（依赖 epoch/total_epochs）、`best_accuracy`（依赖历史 accuracy 最大值）
+- **训练 API**：`POST /tools/train_models`（提交配置，互斥返回 409/TRAIN_BUSY）、`GET /tools/train_models_log?since=N`（增量实时广播）
+- **前端 Terminal UI 重构**：库内 `interactive_menu`/`text_input` 菜单交互；默认退出自动关闭后端，`--persist`/菜单项切换为常驻后端
+- **GPU 链接**：参照 test_yolov8 链接 `mylib_ai_network_gpu` + `mylib_rhi_opengl`/`mylib_rhi_dx12`（WHOLE_ARCHIVE）解析 GPU 后端符号
+
+### Changed
+- `examples/ai_cli/main.cpp` 补齐训练任务管理、进程 IPC、日志解析、训练 API、终端 UI 前端
+- `examples/ai_cli/tools/CMakeLists.txt` 新增 tools 独立构建配置
+- `examples/ai_cli/CMakeLists.txt` 挂载 tools 子工程；链接由 `mylib_thread` 修正为 `mylib_runtime`
+- 开发重点调整：**暂时剥离网页 UI 组件，专注核心功能完善与优化**
 
 ---
 
