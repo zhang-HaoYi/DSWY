@@ -555,6 +555,9 @@ public:
         assert(b0 >= 0 && b1 <= batch_size && b0 < b1 &&
                "c2f forward_batch_slice: 无效的batch范围");
 
+        // 保存完整 batch 输入供 backward 使用（has_cpu_backward_state 检查 input_）
+        input_ = batch_input;
+
         int hidden_channels = static_cast<int>(out_channels_ * expansion_);
         int spatial_size = input_height_ * input_width_;
         int block_bytes = hidden_channels * spatial_size;

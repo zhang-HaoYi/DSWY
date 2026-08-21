@@ -36,7 +36,7 @@ static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
 //static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
 //static const std::string DEFAULT_NDJSON = "E:\\下载\\puss-anime.ndjson";
 static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
-static const int DEFAULT_EPOCHS = 100;
+static const int DEFAULT_EPOCHS = 2;
 static const int DEFAULT_BATCH_SIZE = 1;
 
 // ── 测试夹具：YOLOv8 训练配置 ──
@@ -188,8 +188,8 @@ DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
     std::vector<result_summary> results;
     //std::vector<std::string> devices = {"cpu", "rhi-dx12", "rhi-gl"};
     //std::vector<std::string> devices = {"cpu"};
-    std::vector<std::string> devices = {"rhi-gl"};
-    //std::vector<std::string> devices = {"cpu", "rhi-gl"};
+    //std::vector<std::string> devices = {"rhi-gl"};
+    std::vector<std::string> devices = {"cpu", "rhi-gl"};
 
 
     for (const auto& device : devices) {

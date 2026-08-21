@@ -1724,8 +1724,15 @@ yolov8_network::forward_batch(
     dag_scheduler_.wait();
     print(MES::_log, "正向传播 DAG 完成");
 
-    // 保存 layer_outputs 供 backward_dag 重建 workspace（移动而非拷贝，节省内存）
+    // 保存 layer_outputs 供 backward_dag 读取 forward 数据（移动而非拷贝，节省内存）
     saved_layer_outputs_ = std::move(layer_outputs);
+
+    // workspace 和 forward_token 在 saved_layer_outputs_ 赋值后即可释放：
+    // backward_dag/bw_sequential 统一从 saved_layer_outputs_ 读取 forward 输入/输出，
+    // 不再依赖 workspace_[li].output（已移除 DETECT backward 中的 workspace fallback）。
+    workspace_.clear();
+    workspace_.rehash(0);
+    forward_token_.reset();
 
     // ===== 按 batch 维度拆分最终输出 =====
     // 保存完整的 batch 输出供 backward_dag 使用
@@ -1880,11 +1887,14 @@ inline void yolov8_network::backward_dag(
                             int resolved = this->resolve_from_index(from_idx, li);
                             if (resolved > 0) {
                                 int from_li = resolved - 1;
+                                // 从 saved_layer_outputs_ 读取（DAG forward 已将每个层输出写入 layer_outputs[li+1]）
                                 if (from_li >= 0 && from_li + 1 < static_cast<int>(this->saved_layer_outputs_.size())
                                     && !this->saved_layer_outputs_[static_cast<size_t>(from_li + 1)].empty()) {
                                     feature_maps.push_back(this->saved_layer_outputs_[static_cast<size_t>(from_li + 1)]);
                                 } else {
-                                    feature_maps.push_back(this->workspace_[resolved - 1].output);
+                                    print(MES::_err, "[backward_dag] DETECT[{}] 缺少前层输出 saved_layer_outputs_[{}], 跳过",
+                                          li, from_li + 1);
+                                    feature_maps.push_back(aligned_vector<float>());
                                 }
                             }
                         }
@@ -2251,7 +2261,8 @@ yolov8_network::forward_gpu_sequential(
     fwd_disp.begin_batch();
     
     saved_layer_outputs_.clear();
-    saved_layer_outputs_.push_back(batch_input);
+    saved_layer_outputs_.resize(layers_.size() + 1);  // 预分配，[0]=输入, [li+1]=layer li输出
+    saved_layer_outputs_[0] = std::move(batch_input);
     
     // 逐层前向
     for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
@@ -2400,7 +2411,7 @@ yolov8_network::forward_gpu_sequential(
                         fwd_input_gpu_cache_[li] = gpu_data.value();  // forward输入（上一层的输出）
                         fwd_output_gpu_cache_[li] = r.value();         // forward输出
                         gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(r.value());
-                        saved_layer_outputs_.emplace_back();  // 空数组占位，保持li+1索引
+                        // 预分配模式：GPU成功时不写入 saved_layer_outputs_[li+1]（保持空）
                         print(MES::_log, "[DIAG-fwd] CONV[{}] GPU成功(fused), input+output保存到GPU cache", li);
                         break;
                     }
@@ -2414,7 +2425,6 @@ yolov8_network::forward_gpu_sequential(
                 // GPU 失败：回退 CPU（级联：saved → GPU cache download → 报错）
                 {
                     aligned_vector<float> din;
-                    auto& ws = workspace_[li];
 
                     // 1. 尝试从 saved_layer_outputs_ 读取
                     if (li < static_cast<int>(saved_layer_outputs_.size())
@@ -2435,12 +2445,12 @@ yolov8_network::forward_gpu_sequential(
                     // 3. 还是空：报错
                     if (din.empty()) {
                         print(MES::_err, "[fwd_gpu_seq] CONV[{}] 无法获取CPU输入(saved+GPU cache均为空), 跳过", li);
-                        saved_layer_outputs_.emplace_back();  // 空占位保持索引
+                        // 预分配模式：跳过时不写入 saved_layer_outputs_[li+1]（保持空）
                         break;
                     }
 
                     conv->forward(din, batch_size, 1);
-                    saved_layer_outputs_.emplace_back(conv->output.begin(), conv->output.end());
+                    saved_layer_outputs_[li + 1].assign(conv->output.begin(), conv->output.end());
                     // 不上传！后层自行决定（设备一致性原则）
                     // gpu_data 保持无效，后层GPU算子会自行从 saved_layer_outputs_ 获取并upload
                     gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::failure(
@@ -2536,7 +2546,7 @@ yolov8_network::forward_gpu_sequential(
                                 fwd_input_gpu_cache_[li] = gpu_data.value();  // forward输入
                                 fwd_output_gpu_cache_[li] = result.value();    // forward输出
                                 gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(result.value());
-                                saved_layer_outputs_.emplace_back();  // 空数组占位，保持索引对齐
+                                // 预分配模式：GPU成功时不写入 saved_layer_outputs_[li+1]（保持空）
                                 gpu_data_ready = true;
                                 print(MES::_log, "[DIAG-fwd] C2F[{}] GPU常驻加速成功(无download)", li);
                                 break;
@@ -2633,7 +2643,7 @@ yolov8_network::forward_gpu_sequential(
                                                             fwd_input_gpu_cache_[li] = gpu_data.value();
                                                             fwd_output_gpu_cache_[li] = cv2_out.value();
                                                             gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(cv2_out.value());
-                                                            saved_layer_outputs_.emplace_back();  // 空数组占位，保持索引对齐
+                                                            // 预分配模式：GPU成功时不写入 saved_layer_outputs_[li+1]（保持空）
                                                             gpu_data_ready = true;
                                                             // 保存 forward 中间状态供 backward 复用（backward 不再重跑 forward_cpu）：
                                                             // GPU 常驻版本：保存 GPU tensor 引用，不下载到 CPU
@@ -2704,7 +2714,7 @@ yolov8_network::forward_gpu_sequential(
                             if (out_gpu.ok()) {
                                 fwd_output_gpu_cache_[li] = out_gpu.value();
                                 gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(out_gpu.value());
-                                saved_layer_outputs_.emplace_back();  // 空数组占位，保持索引对齐
+                                // 预分配模式：GPU成功时不写入 saved_layer_outputs_[li+1]（保持空）
                                 gpu_data_ready = true;
                                 print(MES::_log, "[DIAG-fwd] UPSAMPLE[{}] GPU常驻成功", li);
                                 break;
@@ -2749,7 +2759,7 @@ yolov8_network::forward_gpu_sequential(
                                 if (out_gpu.ok()) {
                                     fwd_output_gpu_cache_[li] = out_gpu.value();
                                     gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(out_gpu.value());
-                                    saved_layer_outputs_.emplace_back();  // 空数组占位，保持索引对齐
+                                    // 预分配模式：GPU成功时不写入 saved_layer_outputs_[li+1]（保持空）
                                     gpu_data_ready = true;
                                     print(MES::_log, "[DIAG-fwd] CONCAT[{}] GPU常驻成功(2路, 来自cache)", li);
                                     break;
@@ -2876,7 +2886,7 @@ yolov8_network::forward_gpu_sequential(
                 if (!gpu_data_ready) {
                     // GPU未成功：走CPU路径，保存到saved_layer_outputs_，不上传
                     // 后层GPU算子会自行从 saved_layer_outputs_ 获取CPU数据并upload
-                    saved_layer_outputs_.push_back(std::move(layer_output));
+                    saved_layer_outputs_[li + 1] = std::move(layer_output);
                     // gpu_data 保持无效状态，后层自行管理
                     gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::failure(
                         AI::network::network_error::gpu_error, "非CONV CPU fallback, 后层自行管理");
