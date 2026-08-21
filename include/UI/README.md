@@ -96,6 +96,10 @@ Window / Terminal 两套 UI 各自翻译为不同的控件构型：
 窗口 `ui::html::load_scene/load_control/save_scene/save_control` 与终端
 `ui::terminal::html::load_terminal` 均基于该统一控件树工作。
 
+可视化验证（终端为文本渲染）：`tests/test_terminal_html_visual.cpp`（文本快照断言）+ 
+`examples/visual_terminal_html.cpp`（ANSI 真彩渲染 + 快照 + `--theme` 主题切换），
+详见 [Terminal/README.md](./Terminal/README.md) 与 [Widget/README.md](./Widget/README.md)。
+
 ---
 
 ### 对比概览

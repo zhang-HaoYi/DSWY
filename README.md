@@ -14,7 +14,8 @@
 - 🔄 **Window UI 接入**：`ui_html_loader/serializer` 重构为经统一控件树工作，`ui_html_mapping` 新增 widget 提取重载（原 13 项回归测试全通过）
 - 🚀 **终端 UI 丰富化**：theme 主题系统（opencode/minimal/light/ocean/monokai）+ animation 动画系统（easing+tween）+ 统一控件基类 `terminal_widget` + 控件集（label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view/panel）+ 帧动画接入
 - 🚀 **终端 UI HTML 解析**：`ui::terminal::html::load_terminal()` 将统一控件树翻译为终端控件树（渲染/焦点 Tab/按键/按名查找），支持把**编写为 window 的布局解析为终端 UI**
-- ✅ 测试：test_ui_widget_tree 6 项 + test_terminal_html 7 项 + test_ui_html_layout 回归 13 项全通过；新增示例 `demo_terminal_html`
+- 🎨 **可视化验证**：`test_terminal_html_visual`（3 项，渲染为文本快照输出并断言）+ `example_terminal_html_visual`（非交互，ANSI 真彩渲染 + 文本快照 + `--theme` 主题切换）
+- ✅ 测试：test_ui_widget_tree 6 项 + test_terminal_html 7 项 + test_terminal_html_visual 3 项 + test_ui_html_layout 回归 13 项全通过；示例 `demo_terminal_html` / `visual_terminal_html`
 
 ### [2026-08-21] - GL 加速链修复系列：loss 恒定/震荡根因 + 显存泄漏 + 反超 CPU
 - 🐛 **GEMM_ONLY push constants 索引错位**（6011ad5）：训练 2-pass pass1 数组与 shader uniform 索引错位 → N/z_offset/z_count 恒 0 → GEMM 恒输出 0 → conv forward 退化为通道常数 → **GL loss 恒定 7.30 的真正根因**（P0 bb68a44 未覆盖）

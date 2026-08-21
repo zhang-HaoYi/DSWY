@@ -133,4 +133,12 @@ std::string text = doc.to_html();   // 控件文本保存
 
 - `tests/test_ui_widget_tree.cpp`：统一控件树解析 / 序列化 / 目标推断（6 项）
 - `tests/test_terminal_html.cpp`：window 布局 -> 终端解析 / 渲染 / 焦点 / 按键（7 项）
+- `tests/test_terminal_html_visual.cpp`：可视化（文本快照）验证——渲染到离屏 canvas 并输出
+  文本快照，断言关键内容 / 主题切换 / 布局一致（3 项）
 - `tests/test_ui_html_layout.cpp`：Window HTML 布局回归（13 项）
+
+## 可视化验证
+
+终端为文本渲染，可视化验证以文本快照形式提供（`test_terminal_html_visual`），
+另有非交互验证程序 `examples/visual_terminal_html.cpp`（ANSI 真彩渲染 + 快照 +
+`--theme` 主题切换），详见 [Terminal/README.md](../Terminal/README.md)。

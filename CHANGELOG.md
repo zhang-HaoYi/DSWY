@@ -31,8 +31,11 @@
   - `load_terminal()` / `build_document()`：统一控件树 -> 终端控件树
   - `terminal_document`：渲染 / 焦点导航（Tab）/ 按键转发 / 按名查找
   - 支持把**编写为 window 的布局**解析为终端 UI（目标覆盖）
-- **测试**：test_ui_widget_tree（6 项）/ test_terminal_html（7 项）/ test_ui_html_layout 回归（13 项），全部通过
-- **示例**：examples/demo_terminal_html.cpp（window 布局 -> 终端交互演示）
+- **可视化验证**（终端 HTML 解析）
+  - `tests/test_terminal_html_visual.cpp`：渲染为文本快照输出（跳过宽字符占位）并断言关键内容/主题切换/布局一致，3 项全通过
+  - `examples/visual_terminal_html.cpp`：非交互可视化验证 —— ANSI 真彩渲染 + 文本快照 + `--theme` 主题切换
+- **测试**：test_ui_widget_tree（6 项）/ test_terminal_html（7 项）/ test_terminal_html_visual（3 项）/ test_ui_html_layout 回归（13 项），全部通过
+- **示例**：examples/demo_terminal_html.cpp（window 布局 -> 终端交互演示）、examples/visual_terminal_html.cpp（可视化验证）
 
 ### 📋 备注
 

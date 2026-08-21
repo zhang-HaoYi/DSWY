@@ -6,10 +6,15 @@ add_executable(example_terminal_demo demo_terminal_ui.cpp)
 target_include_directories(example_terminal_demo PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(example_terminal_demo PRIVATE mylib_message)
 
-# 终端 UI HTML 控件文本解析演示（统一控件树 -> 终端 UI）
+# 终端 UI HTML 控件文本解析演示（统一控件树 -> 终端 UI，交互式）
 add_executable(example_terminal_html_demo demo_terminal_html.cpp)
 target_include_directories(example_terminal_html_demo PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(example_terminal_html_demo PRIVATE mylib_message mylib_ui_core)
+
+# 终端 UI HTML 控件文本解析可视化验证（非交互，真彩渲染 + 文本快照）
+add_executable(example_terminal_html_visual visual_terminal_html.cpp)
+target_include_directories(example_terminal_html_visual PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(example_terminal_html_visual PRIVATE mylib_message mylib_ui_core)
 
 # docker-helper — Docker 容器管理平台（前端+后端架构）
 add_subdirectory(docker-helper)

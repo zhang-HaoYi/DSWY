@@ -319,3 +319,32 @@ if (result.ok()) {
 |----------|------|
 | `tests/test_ui_widget_tree.cpp` | 统一控件树解析/序列化/目标推断（6 项） |
 | `tests/test_terminal_html.cpp` | window 布局 → 终端解析/渲染/焦点/按键（7 项） |
+| `tests/test_terminal_html_visual.cpp` | 可视化（文本快照）验证（3 项） |
+
+### 可视化验证
+
+终端为文本渲染，"可视化验证"以**文本快照**形式提供（对齐 Window 的 `test_ui_html_visual`）：
+
+- `tests/test_terminal_html_visual.cpp`：渲染到离屏 canvas 后序列化为文本快照
+  （跳过宽字符第二格的 `U'\0'` 占位，保证 CJK 文本连续可读），断言关键内容、
+  主题切换与布局一致；输出快照供人工核验。
+- `examples/visual_terminal_html.cpp`：非交互验证程序 —— ANSI 真彩渲染到终端 +
+  文本快照 + `--theme opencode|ocean|monokai` 主题切换：
+
+```bash
+build/tests/Release/test_terminal_html_visual.exe                    # 快照测试
+build/examples/Release/example_terminal_html_visual.exe --theme ocean  # 真彩渲染+快照
+```
+
+快照示例：
+
+```
+╭─主面板───────────────────────────────────────────────────╮
+│ HTML 布局可视化                                          │
+│ ▀▀▀▀▀▀▀▀▀▀  ▀▀▀▀▀▀▀▀▀▀                                   │
+│           █           █                                  │
+│    确定   █    取消   █                                  │
+│           █           █                                  │
+│ ██████████████████60%███░░░░░░░░░░░░░░░░                 │
+ 就绪
+```

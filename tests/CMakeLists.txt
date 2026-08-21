@@ -551,6 +551,14 @@ mylib_add_executable(
 )
 add_test(NAME test_terminal_html COMMAND test_terminal_html)
 
+# 终端 UI HTML 控件文本解析 —— 可视化（文本快照）验证
+mylib_add_executable(
+    NAME test_terminal_html_visual
+    SOURCES test_terminal_html_visual.cpp
+    DEPENDS ui_core message debug_test
+)
+add_test(NAME test_terminal_html_visual COMMAND test_terminal_html_visual)
+
 # 主题切换与动画兼容性测试
 mylib_add_executable(
     NAME test_theme_animation
