@@ -1976,10 +1976,18 @@ inline void yolov8_network::backward_dag(
                         if (li >= 0 && li < static_cast<int>(saved_layer_outputs_.size())
                             && static_cast<int>(saved_layer_outputs_[li].size()) == in_expected) {
                             fwd_in = &saved_layer_outputs_[li];
+                            print(MES::_log, "[backward_dag] CONV[{}] fwd_in 从 saved_layer_outputs_[{}] 获取 ({} floats)", li, li, fwd_in->size());
+                        } else {
+                            print(MES::_log, "[backward_dag] CONV[{}] saved_layer_outputs_[{}] 为空或大小不匹配 (expected={}, got={})",
+                                  li, li, in_expected, (li >= 0 && li < static_cast<int>(saved_layer_outputs_.size())) ? saved_layer_outputs_[li].size() : 0);
                         }
                         if (li + 1 < static_cast<int>(saved_layer_outputs_.size())
                             && static_cast<int>(saved_layer_outputs_[li + 1].size()) == out_expected) {
                             fwd_out = &saved_layer_outputs_[li + 1];
+                            print(MES::_log, "[backward_dag] CONV[{}] fwd_out 从 saved_layer_outputs_[{}] 获取 ({} floats)", li, li + 1, fwd_out->size());
+                        } else {
+                            print(MES::_log, "[backward_dag] CONV[{}] saved_layer_outputs_[{}] 为空或大小不匹配 (expected={}, got={})",
+                                  li, li + 1, out_expected, (li + 1 < static_cast<int>(saved_layer_outputs_.size())) ? saved_layer_outputs_[li + 1].size() : 0);
                         }
 
                         // 2. saved 缺失时从 GPU cache 下载到 workspace
@@ -1987,6 +1995,7 @@ inline void yolov8_network::backward_dag(
                         if (!fwd_in) {
                             auto fwd_in_gpu_it = fwd_input_gpu_cache_.find(li);
                             if (fwd_in_gpu_it != fwd_input_gpu_cache_.end() && fwd_in_gpu_it->second.buffer) {
+                                print(MES::_log, "[backward_dag] CONV[{}] fwd_in 从 fwd_input_gpu_cache_[{}] 下载", li, li);
                                 std::vector<float> tmp;
                                 auto& bwd_disp_ref = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                                 auto dl_result = bwd_disp_ref.download_tensor(fwd_in_gpu_it->second, tmp);
@@ -1994,17 +2003,24 @@ inline void yolov8_network::backward_dag(
                                     ws.input.assign(tmp.begin(), tmp.end());
                                     if (static_cast<int>(ws.input.size()) == in_expected) {
                                         fwd_in = &ws.input;
+                                        print(MES::_log, "[backward_dag] CONV[{}] fwd_in GPU cache下载成功 ({} floats)", li, ws.input.size());
+                                    } else {
+                                        print(MES::_err, "[backward_dag] CONV[{}] fwd_in GPU cache下载后大小不匹配 (expected={}, got={})", li, in_expected, ws.input.size());
                                     }
                                 } else {
                                     print(MES::_err, "[backward_dag] CONV[{}] fwd_in GPU cache下载失败: {}", li, dl_result.error_string());
                                 }
                             } else {
-                                print(MES::_err, "[backward_dag] CONV[{}] fwd_in saved和GPU cache均无数据", li);
+                                print(MES::_err, "[backward_dag] CONV[{}] fwd_in saved和GPU cache均无数据 (fwd_input_gpu_cache_[{}] exists={}, buffer={})",
+                                      li, li,
+                                      (fwd_in_gpu_it != fwd_input_gpu_cache_.end()),
+                                      (fwd_in_gpu_it != fwd_input_gpu_cache_.end()) ? (fwd_in_gpu_it->second.buffer != nullptr) : false);
                             }
                         }
                         if (!fwd_out) {
                             auto fwd_out_gpu_it = fwd_output_gpu_cache_.find(li);
                             if (fwd_out_gpu_it != fwd_output_gpu_cache_.end() && fwd_out_gpu_it->second.buffer) {
+                                print(MES::_log, "[backward_dag] CONV[{}] fwd_out 从 fwd_output_gpu_cache_[{}] 下载", li, li);
                                 std::vector<float> tmp;
                                 auto& bwd_disp_ref2 = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                                 auto dl_result2 = bwd_disp_ref2.download_tensor(fwd_out_gpu_it->second, tmp);
@@ -2012,12 +2028,18 @@ inline void yolov8_network::backward_dag(
                                     ws.output.assign(tmp.begin(), tmp.end());
                                     if (static_cast<int>(ws.output.size()) == out_expected) {
                                         fwd_out = &ws.output;
+                                        print(MES::_log, "[backward_dag] CONV[{}] fwd_out GPU cache下载成功 ({} floats)", li, ws.output.size());
+                                    } else {
+                                        print(MES::_err, "[backward_dag] CONV[{}] fwd_out GPU cache下载后大小不匹配 (expected={}, got={})", li, out_expected, ws.output.size());
                                     }
                                 } else {
                                     print(MES::_err, "[backward_dag] CONV[{}] fwd_out GPU cache下载失败: {}", li, dl_result2.error_string());
                                 }
                             } else {
-                                print(MES::_err, "[backward_dag] CONV[{}] fwd_out saved和GPU cache均无数据", li);
+                                print(MES::_err, "[backward_dag] CONV[{}] fwd_out saved和GPU cache均无数据 (fwd_output_gpu_cache_[{}] exists={}, buffer={})",
+                                      li, li,
+                                      (fwd_out_gpu_it != fwd_output_gpu_cache_.end()),
+                                      (fwd_out_gpu_it != fwd_output_gpu_cache_.end()) ? (fwd_out_gpu_it->second.buffer != nullptr) : false);
                             }
                         }
 

@@ -519,6 +519,9 @@ public:
         aligned_vector<float> pool3_aligned(pool3_cpu.begin(), pool3_cpu.end());
         aligned_vector<float> cv1_out_aligned(cv1_out_cpu.begin(), cv1_out_cpu.end());
 
+        // 设置 cv1 的 full_input/full_output 供 backward 使用
+        cv1_->full_output = cv1_out_aligned;
+
         // 更新成员变量供 max_pool_same_backward 使用
         pool1_output_ = pool1_aligned;
         pool2_output_ = pool2_aligned;
