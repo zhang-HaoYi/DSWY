@@ -1,18 +1,32 @@
 # ai-cli — 统一 AI 命令行工具（前端+后端架构）
 
-单二进制、前后端分离的 AI 集成示例。Phase 1 提供完整的 Web 界面与模拟 API，为后续接入真实 AI 模块奠定基础。
+单二进制、前后端分离的 AI 集成示例。后端提供 HTTP API，前端基于库内 **终端 UI（Terminal UI）** 交互，并自带模型训练能力。
+
+---
+
+## 开发重点（当前）
+
+> **暂时剥离网页 UI 组件，专注于核心功能完善与优化。**
+
+当前阶段不再强化 `res/main.html` 网页界面，转而聚焦：
+- 核心功能链路（日志、状态、训练提交与实时状态广播）
+- 命令行工具（`tools/`）的独立能力与前后端进程间通信（IPC）
+- 训练日志的结构化解析（含字段依赖派生）与实时广播
+- 基于库内终端 UI 的前端交互重构，保证功能完整、体验统一
 
 ---
 
 ## 功能概览
 
-| 功能 | Phase 1 状态 | 说明 |
-|------|-------------|------|
+| 功能 | 状态 | 说明 |
+|------|------|------|
 | 状态监控 | ✅ 已实现 | 后端运行状态、PID、运行时长、可用模块 |
-| 目标检测 | 🔸 模拟数据 | 返回 person + car 两个固定目标（Phase 2 接入 YOLO） |
-| LLM 对话 | 🔸 模拟数据 | 回显用户输入（Phase 3 接入真实 LLM） |
-| 语音合成 | 🔸 模拟数据 | 生成占位 MP3 文件（Phase 4 接入真实 TTS） |
+| 目标检测 | 🔸 模拟数据 | 返回 person + car 两个固定目标 |
+| LLM 对话 | 🔸 模拟数据 | 回显用户输入 |
+| 语音合成 | 🔸 模拟数据 | 生成占位 MP3 文件 |
 | 日志查询 | ✅ 已实现 | 线程安全环形缓冲区（最多 1000 条），支持级别过滤 |
+| 模型训练 | ✅ 已实现 | `tools/train_models` 命令行工具 + 服务端 IPC 拉起 + 实时状态广播 |
+| 前端交互 | ✅ 终端 UI | 库内 Terminal UI 菜单重构，默认退出自动关后端，提供常驻选项 |
 
 ---
 
@@ -21,13 +35,13 @@
 ### 1. 编译
 
 ```bash
-cd build
-cmake --build . --config Release --target ai_cli
+cmake --build build --config Release --target ai_cli
 ```
 
-产物位于：`build/bin/Release/ai_cli.exe`
+主程序产物：`build/bin/Release/ai_cli.exe`
+配套工具（随主工程一并编译）：`build/bin/Release/tools/train_models.exe`
 
-### 2. 运行（推荐：前端模式）
+### 2. 运行（前端模式，推荐）
 
 ```bash
 ./ai_cli
@@ -37,160 +51,113 @@ cmake --build . --config Release --target ai_cli
 1. 探测后端是否存活（`GET /api/status`）
 2. 未存活 → 拉起后端子进程并脱离
 3. 等待后端就绪（最多 5 秒）
-4. 输出访问地址
+4. 进入终端 UI 控制中心菜单
 
-```text
-==============================
-  ai-cli 前端已就绪
-==============================
+控制中心菜单项：
+1. 查看后端状态
+2. 开始模型训练（配置训练参数并提交任务）
+3. 训练状态与日志（实时监听进度与结构化日志）
+4. 切换退出策略（常驻后端 / 退出自动关闭后端）
+5. 在浏览器打开（辅助入口，网页 UI 非重点）
+6. 退出
 
-  浏览器访问:
-  http://127.0.0.1:8080/
+### 3. 退出策略
 
-  可用命令:
-    quit / exit / q  - 关闭后端并退出
-    open             - 在浏览器中打开页面
-    status           - 查看后端运行状态
-    help             - 显示帮助
-```
+- **默认**：前端退出时自动向后端发送 `/shutdown` 关闭后端
+- **常驻**：启动时加 `--persist`，或在菜单中切换，前端退出保留后端运行
+  ```bash
+  ./ai_cli --persist
+  ```
 
-### 3. 手动启动后端（调试用）
+### 4. 手动启动后端（调试用）
 
 ```bash
 ./ai_cli --server --port 8080
-```
-
-输出：
-```text
-[PID] |INF| ai-cli 后端模式启动，监听端口: 8080
-[PID] |INF| HTTP 服务器已启动: http://127.0.0.1:8080/
-[PID] |INF| Web 界面: http://127.0.0.1:8080/
 ```
 
 按 `Ctrl+C` 或 `POST /shutdown` 停止。
 
 ---
 
+## 模型训练子工具（tools/train_models）
+
+`tools/train_models.cpp` 为独立命令行训练工具，由服务端通过 `ProcessPipe` 拉起调用，也可独立运行。
+
+### 命令行参数（均含合理默认值）
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--model-name / -m` | `mlp` | 训练模型名称（mlp/xor） |
+| `--epochs / -e` | `20` | 训练轮数 |
+| `--batch-size / -b` | `8` | 批次大小 |
+| `--learning-rate / --lr` | `0.01` | 学习率 |
+| `--hidden-size / -h` | `16` | 隐含层神经元数 |
+| `--samples / -s` | `200` | 合成样本数量 |
+| `--help` | — | 显示帮助 |
+
+```bash
+./tools/train_models.exe --model-name mlp --epochs 100 --epochs 100 --batch-size 16 --learning-rate 0.005
+```
+
+### 结构化训练日志
+
+工具向 stdout 输出 `[train][事件] {json}` 格式的结构化日志，供服务端解析：
+
+```text
+[train][start] {"model":"mlp","epochs":20,"batch_size":8,...}
+[train][epoch] {"epoch":0,"total_epochs":20,"loss":1.22,"accuracy":5,...}
+[train][done]  {"status":"success","best_accuracy":15,...}
+```
+
+---
+
 ## API 接口
 
-### 静态资源
+### 模型训练
+
+**POST `/tools/train_models`** — 提交训练任务（互斥：同一时间仅一个任务）
+
+请求体（缺省字段使用默认值）：
+```json
+{
+  "model_name": "mlp",
+  "epochs": 20,
+  "batch_size": 8,
+  "learning_rate": 0.01,
+  "hidden_size": 16,
+  "samples": 200
+}
+```
+成功返回 `200`：`{"task_id":1,"status":"started","model":"mlp"}`
+已有任务时返回 `409`：`{"error":true,"code":"TRAIN_BUSY","message":"..."}`
+
+**GET `/tools/train_models_log?since=N`** — 增量获取训练结构化状态（实时广播）
+
+响应：
+```json
+{
+  "running": true,
+  "task_id": 1,
+  "logs": [{"epoch":0,"total_epochs":20,"loss":1.22,"accuracy":5,"progress_percent":5,"best_accuracy":5,"...":""}],
+  "current": {"task_id":1,"status":"running","progress_percent":5,"accuracy":5,"best_accuracy":5,"..." :""},
+  "next_since": 21
+}
+```
+
+解析服务会派生依赖字段：
+- `progress_percent` ← 依赖 `epoch` / `total_epochs`
+- `best_accuracy` ← 依赖历史各轮 `accuracy` 的最大值
+
+### 其他 API
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/` | 主页 `res/main.html` |
-| GET | `/index.html` | 同上 |
-| GET | `/res/*` | 静态资源（CSS/JS/图片） |
-| GET | `/audio/*` | TTS 生成的音频文件 |
-
-### 状态查询
-
-**GET `/api/status`**
-
-响应：
-```json
-{
-  "status": "running",
-  "pid": 12345,
-  "uptime": 42.5,
-  "modules": [
-    {"name": "vision", "available": true},
-    {"name": "chat", "available": true},
-    {"name": "tts", "available": true}
-  ],
-  "version": "1.0.0",
-  "started_at": "2026-07-19T03:01:17.177Z"
-}
-```
-
-### 目标检测（模拟）
-
-**POST `/api/vision`**
-
-请求体：
-```json
-{
-  "image": "base64...",
-  "confidence": 0.5
-}
-```
-
-响应：
-```json
-{
-  "detections": [
-    {"id": 1, "class": "person", "confidence": 0.92, "bbox": [100, 80, 220, 320]},
-    {"id": 2, "class": "car", "confidence": 0.88, "bbox": [280, 180, 520, 360]}
-  ],
-  "inference_time": 45.2
-}
-```
-
-### LLM 对话（模拟）
-
-**POST `/api/chat`**
-
-请求体：
-```json
-{
-  "messages": [
-    {"role": "user", "content": "你好"}
-  ]
-}
-```
-
-响应：
-```json
-{
-  "response": "你说了: 你好",
-  "usage": {
-    "prompt_tokens": 2,
-    "completion_tokens": 9,
-    "total_tokens": 11
-  }
-}
-```
-
-### 语音合成（模拟）
-
-**POST `/api/tts`**
-
-请求体：
-```json
-{
-  "text": "你好世界",
-  "voice": "",
-  "speed": 1.0,
-  "format": "mp3"
-}
-```
-
-响应：
-```json
-{
-  "audio_url": "/audio/output_1784430141823.mp3",
-  "duration": 2.4
-}
-```
-
-### 日志查询
-
-**GET `/api/logs?level=INFO,WARN`**
-
-响应：
-```json
-{
-  "logs": [
-    {
-      "timestamp": "2026-07-19 11:01:17.177",
-      "ts": 1784430077177,
-      "level": "INFO",
-      "source": "server",
-      "message": "ai-cli 后端启动，日志系统就绪"
-    }
-  ],
-  "total": 21
-}
-```
+| GET | `/api/status` | 后端状态 |
+| POST | `/api/vision` | 目标检测（模拟） |
+| POST | `/api/chat` | LLM 对话（模拟） |
+| POST | `/api/tts` | 语音合成（模拟） |
+| GET | `/api/logs?level=INFO,WARN` | 日志查询 |
+| POST | `/shutdown` | 关闭后端 |
 
 ---
 
@@ -198,26 +165,25 @@ cmake --build . --config Release --target ai_cli
 
 ```text
 examples/ai_cli/
-├── main.cpp              # 主程序（后端 + 前端启动器）
-├── CMakeLists.txt        # 构建脚本
+├── main.cpp              # 主程序（后端 + 前端启动器 + 训练任务管理）
+├── CMakeLists.txt        # 构建脚本（挂载 tools 子工程）
 ├── README.md             # 本文档
-└── res/
-    └── main.html         # Web 界面（含前端 MOCK API → 已替换为真实 fetch）
+├── res/
+│   └── main.html         # 网页界面（当前非重点，辅助入口）
+└── tools/                # 独立编译的命令行工具集
+    ├── CMakeLists.txt    # tools 独立 CMake 配置
+    └── train_models.cpp  # 模型训练工具
 ```
 
 编译后自动部署：
 ```text
 build/bin/Release/
 ├── ai_cli.exe
-├── vcruntime140.dll      # MSVC 运行时（Windows）
-├── vcruntime140_1.dll
-├── msvcp140.dll
-├── msvcp140_1.dll
-├── msvcp140_2.dll
-├── msvcp140_codecvt_ids.dll
-└── res/
-    ├── main.html         # Web 界面
-    └── audio/            # TTS 生成的音频文件目录
+├── res/
+│   ├── main.html
+│   └── audio/
+└── tools/
+    └── train_models.exe   # 输出至主程序生成目录下的 tools 子目录
 ```
 
 ---
@@ -225,8 +191,9 @@ build/bin/Release/
 ## 命令行参数
 
 ```bash
-./ai_cli                      # 前端模式（默认端口 8080）
+./ai_cli                      # 前端模式（默认端口 8080，退出自动关闭后端）
 ./ai_cli --port 9090          # 前端模式，指定端口
+./ai_cli --persist            # 常驻后端：前端退出保留后端进程
 ./ai_cli --server             # 后端模式（默认端口 8080）
 ./ai_cli --server --port 9090 # 后端模式，指定端口
 ./ai_cli --help               # 显示帮助
@@ -236,25 +203,28 @@ build/bin/Release/
 
 ## 技术实现
 
-### 依赖库（全部为本库模块）
+### 依赖库（全部为本库模块，无第三方依赖）
 
 | 模块 | 用途 |
 |------|------|
-| `mylib_network` | `http_server` / `http_client` |
+| `mylib_network` | `http_server` / `http_client`，训练任务 API 与状态广播 |
 | `mylib_message` | 日志系统 + 全局回调 |
-| `mylib_communication` | 后台进程拉起（`ProcessPipe`） |
-| `mylib_file` | 资源文件读取 |
+| `mylib_communication` | 后台进程拉起 / 训练进程 IPC（`ProcessPipe`） |
+| `mylib_file` | 资源文件读取、可执行文件路径、训练工具定位 |
 | `mylib_parser` | `argparse` 命令行解析 + `json_value` 序列化 |
-| `mylib_thread` | 线程池（网络子系统依赖） |
+| `mylib_runtime` | 线程池（网络子系统依赖） |
+| `UI/Terminal`（`mylib_message`） | 前端终端 UI（菜单、文本输入）重构 |
 
-**零第三方依赖**，所有能力均来自本库。
+**tools 训练工具链路**：`mylib_ai_network`（核心训练）、`mylib_ai_network_gpu` + `mylib_rhi_opengl/dx12`（GPU 后端符号，参照 test_yolov8 链接方式）、`mylib_message`。
 
 ### 架构要点
 
 - **单二进制**：前端与后端共用同一可执行文件，通过 `--server` 区分模式
-- **进程脱离**：前端通过 `ProcessPipe::detach()` 让后端独立运行
-- **环形日志**：线程安全、固定容量（1000 条），供 `/api/logs` 查询
-- **模拟数据对齐**：Phase 1 的 JSON 响应结构与真实 AI 模块契约一致，降低后续迁移成本
+- **训练任务互斥**：`TrainingState.running` 标志 + 全局互斥锁，保证同一时间仅一个训练任务
+- **训练 IPC**：服务端经 `file` 定位 `tools/train_models(.exe)` → `ProcessPipe` 拉起 → 输出回调逐行解析 → 写回线程安全状态库
+- **日志派生解析**：解析 `[train][start/epoch/done/error]` 结构，自动派生 `progress_percent`、`best_accuracy` 等依赖字段
+- **实时广播**：前端轮询 `GET /tools/train_models_log?since=N` 增量拉取并实时展示
+- **前端退出策略**：默认退出自动关闭后端；`--persist` / 菜单切换可保留后端常驻
 
 ---
 
@@ -262,9 +232,10 @@ build/bin/Release/
 
 | 阶段 | 目标 |
 |------|------|
+| 训练增强 | tools 支持真实数据集加载、多模型结构、模型权重持久化 |
 | Phase 2 | 接入 `AI/network` YOLO 检测，替换 vision 模拟数据 |
-| Phase 3 | 接入 `AI/client` LLM 多后端（OpenAI / Ollama 等） |
-| Phase 4 | 接入 `AI/client` TTS 服务，生成真实语音 |
+| Phase 3 | 接入 `AI/client` LLM 多后端 |
+| Phase 4 | 接入 `AI/client` TTS 服务 |
 
 ---
 

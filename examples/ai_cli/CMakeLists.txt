@@ -34,13 +34,14 @@ target_include_directories(ai_cli PRIVATE
 # - mylib_file           : 资源文件读取 / 可执行文件路径
 # - mylib_parser         : argparse 命令行解析 + json_value 序列化
 # - mylib_thread         : 线程池（网络子系统间接依赖）
+# 注：线程池由 mylib_runtime 提供（thread_pool.cpp）；此处链接 mylib_runtime
 target_link_libraries(ai_cli PRIVATE
     mylib_network
     mylib_message
     mylib_communication
     mylib_file
     mylib_parser
-    mylib_thread
+    mylib_runtime
 )
 
 # MSVC 下单文件较大，启用 /bigobj 避免对象文件格式限制
@@ -124,3 +125,9 @@ set_target_properties(ai_cli PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/bin/Debug"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin/Release"
 )
+
+# ============================================================================
+# 配套命令行工具（tools/）：独立 CMake 配置，随主工程一起编译
+# train_models.exe 输出至主程序生成目录下的 tools 子目录
+# ============================================================================
+add_subdirectory(tools)

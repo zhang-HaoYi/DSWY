@@ -15,6 +15,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **ai-cli 模型训练落地** | ✅ | **开发重点**：暂时剥离网页 UI 组件，专注核心功能完善与优化；**train_models 工具**：`examples/ai_cli/tools/train_models.cpp` + 独立 CMake（target 名 `tools_train_models`，`OUTPUT_NAME=train_models`），输出至主程序 `tools` 子目录；结构化训练日志 `[train][事件]{json}`；**服务端**：`file` 定位工具 + `ProcessPipe` IPC + 训练互斥（`TrainingState.running`）+ 日志解析（派生 `progress_percent`/`best_accuracy`）+ `POST /tools/train_models`、`GET /tools/train_models_log` 实时广播；**前端**：库内 Terminal UI 菜单重构，默认退出自动关后端 + `--persist` 常驻后端选项；GPU 符号经 `mylib_ai_network_gpu` + RHI opengl/dx12（WHOLE_ARCHIVE）解析 |
 | **GL 加速链优化（11 任务计划）** | ✅ | **T13 真 GEMM**：im2col+tile shader（conv2d_gemm_tiled_gl.h）、小特征图/1x1 直卷特判、统一 16M 分块调度器（tiling_dispatcher.h，大图保护全覆盖）；**T14 Buffer 池**：buffer_pool.h + gl_buffer_pool.h（2 幂分桶 + 提交序号退役队列），gpu_tensor 分配走池；**T15 Descriptor 池**：GL 绑定状态镜像缓存 + descriptor_set 指纹复用 + DX12 视图脏检查；**T16 命令批处理**：compute 接入 command_queue，训练链 forward/backward/参数更新三分批、批尾统一同步；**P0 修复**（bb68a44）：批处理空批次 flush 丢 recorder 录制状态（SPPF 6 次 download 后 UPSAMPLE/CONCAT/head C2F dispatch 静默丢弃→head 全零→loss 恒定）+ descriptor_set 缓存随池退役失效；GL loss 22.30→7.30；新增 test_gl_command_batch 隔离测试 6/6 |
 | **AI网络模块32字节内存对齐重构** | ✅ | **aligned_allocator**：32字节对齐分配器模板，MSVC/POSIX双平台，含rebind和类型别名；**全面aligned_vector替换**：conv2d/dense/batch_norm/optimizer/loss + YOLOv8兼容层（c2f/sppf/detect_head/concat/upsample/yolov8_network）所有计算向量改为aligned_vector；**GEMM/im2col对齐检测**：运行时检测数据对齐状态，对齐时用load_ps/store_ps，否则回退loadu_ps/storeu_ps；**GPU路径边界转换**：compatible_gpu_manager API保持std::vector，边界处临时复制 |
 | **GL Forward GPU常驻路径** | 🟡 | **forward_gpu_sequential**：逐层串行，CONV走GPU GEMM+CPU BN/Activation（避免fused shader跳过bn->forward导致backward crash），非CONV层（C2F/SPPF/UPSAMPLE/CONCAT/DETECT）走GPU dispatch；**已修复6个crash根因**：off-by-one（resolve_from_index双重+1）、workspace未填充、output尺寸覆盖、C2F GPU常驻workspace状态丢失、BN backward normalized/std_dev为空、**batch>1时MaxPool/Concat/Upsample着色器缺少batch维度导致CV2输入大小不匹配**（着色器+Dispatcher添加batch参数，plane=b*IC+ic索引）；**C2F GPU常驻路径**：bottleneck_block和c2f_layer的forward_gpu_resident每个conv执行后保存full_input/full_output到成员变量；**性能问题**：CPU 20.7s vs GL 33.4s（C2F每个conv多一轮download+CPU BN+upload）；GL loss收敛差距<3%（22.5 vs 21.9） |
@@ -32,7 +33,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 | Network SSL/TLS 支持 | ✅ | http_connection HTTPS 连接；ssl_context OpenSSL 集成；tcp_client DNS 解析；http_client download/upload/execute 全通道 SSL 感知；CMake 链接 OpenSSL |
 | GPU 后端全量测试 | ✅ | test_all_gpu.cpp：16项测试全部通过（OpenGL+DX12双后端）；修复GLSL shader uniform命名/类型、OpenGL内存屏障、dispatch参数 |
 | ai-cli 第 1 阶段 | ✅ | 单二进制前后端分离架构；状态监控/目标检测/LLM对话/语音合成/日志查询；零第三方依赖；Phase 1 模拟数据对齐真实 API 契约 |
-| ai-cli Training API | 📝 | Web端训练接口设计完成；异步任务管理；RESTful风格；支持MLP/CNN/YOLOv8；待实施Phase 5-6 |
+| ai-cli Training API | ✅ | 训练 API 落地：`POST /tools/train_models`（互斥提交）+ `GET /tools/train_models_log`（实时广播）；结构化日志解析含字段依赖派生（progress_percent/best_accuracy）；配套 `tools/train_models` 命令行工具（MLP/XOR 合成数据训练） |
 | YOLOv8 GPU 训练测试 | ✅ | test_yolov8.cpp 完成；50轮训练验证；CPU/OpenGL/DirectX12 三后端测试；损失曲线生成；标签检出显示 |
 | YOLOv8 from 索引修复 | ✅ | forward_features DAG 数据流修复（off-by-one + 相对索引）；Concat 通道数传递；Detect 训练/推理模式分离；GPU 后端初始化链路修复 |
 | Network 统一训练 API | ✅ | full_trainer 黑盒训练器；network::train_from_config()；full_training_config；自动验证/保存/可视化；test_yolov8 简化为三后端对比入口 |

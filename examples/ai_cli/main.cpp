@@ -55,6 +55,11 @@
 #include "parser/json/json_value.h"
 #include "thread/pool.hpp"
 
+// 终端 UI（前端交互界面重构）
+#include "UI/Terminal/terminal_ui.h"
+#include "UI/Terminal/control/interactive_menu.h"
+#include "UI/Terminal/control/text_input.h"
+
 namespace fs = std::filesystem;
 using json = parser::json::json_value;
 
@@ -62,6 +67,7 @@ using json = parser::json::json_value;
 
 #ifdef _WIN32
 #include <windows.h>
+#include <conio.h>
 #else
 #include <unistd.h>
 #endif
@@ -253,6 +259,220 @@ public:
 
 /// 全局日志环实例
 static LogRing g_log_ring;
+
+// ==================== 训练任务管理 ====================
+
+/// 训练任务状态（线程安全），供 POST /tools/train_models 与 GET /tools/train_models_log 访问
+struct TrainingState {
+    std::mutex mtx;                            ///< 互斥：训练互斥 + 状态读写保护
+    bool running = false;                      ///< 是否有训练任务在执行（互斥关键标志）
+    int task_id = 0;                           ///< 当前任务 ID
+    std::string model_name;                    ///< 当前训练模型名称
+    std::vector<json> history;                 ///< 已解析的结构化训练日志（按时间顺序）
+    json current;                              ///< 最近一次合并后的训练状态
+    json last_start;                           ///< 最近一次 start 配置
+};
+
+/// 全局训练状态
+static TrainingState g_training;
+
+/// 训练进程句柄（需在后台存活，故以共享指针保存在全局）
+static std::shared_ptr<comm::ProcessPipe> g_train_pipe;
+
+/// 平台可执行文件后缀
+static std::string exe_suffix() {
+#ifdef _WIN32
+    return ".exe";
+#else
+    return "";
+#endif
+}
+
+/// 定位 tools 目录下训练工具的可执行文件路径
+static fs::path get_training_tool_path() {
+    return get_exe_dir() / "tools" / ("train_models" + exe_suffix());
+}
+
+/// 解析服务端可解析的训练日志行：`[train][事件] {json}`
+/// 返回 false 表示该行不是结构化训练日志（直接忽略）
+static bool parse_train_line(const std::string& line, std::string& event, json& data) {
+    const std::string tag = "[train][";
+    size_t p = line.find(tag);
+    if (p == std::string::npos) return false;
+
+    size_t ev_start = p + tag.size();
+    size_t ev_end = line.find(']', ev_start);
+    if (ev_end == std::string::npos) return false;
+    event = line.substr(ev_start, ev_end - ev_start);
+
+    size_t brace = line.find('{', ev_end);
+    if (brace == std::string::npos) return false;
+
+    json parsed = json::parse(line.substr(brace));
+    if (parsed.is_null() || !parsed.is_object()) return false;
+    data = std::move(parsed);
+    return true;
+}
+
+/// 处理一条结构化训练输出：解析并入状态库（含字段依赖派生）
+/// 字段依赖示例：
+///   - progress_percent 依赖 epoch / total_epochs
+///   - best_accuracy     依赖历史各轮 accuracy 的最大值
+static void handle_train_output_line(const std::string& line) {
+    std::string event;
+    json data;
+    if (!parse_train_line(line, event, data)) return;
+
+    std::lock_guard<std::mutex> lock(g_training.mtx);
+
+    if (event == "start") {
+        // 记录开始信息，重置历史
+        g_training.history.clear();
+        g_training.model_name =
+            (data["model"].is_string()) ? data["model"].as_string() : "";
+        g_training.last_start = data;
+        g_training.current = data;
+        return;
+    }
+
+    if (event == "epoch") {
+        // 派生字段：进度百分比（依赖 epoch/total_epochs）
+        int epoch = data["epoch"].is_number() ? data["epoch"].as_int() : 0;
+        int total = data["total_epochs"].is_number() ? data["total_epochs"].as_int() : 1;
+        if (total > 0) {
+            data["progress_percent"] =
+                static_cast<int>((static_cast<double>(epoch + 1) / total) * 100.0);
+        }
+        data["epoch_index_1based"] = epoch + 1;
+
+        // 派生字段：最佳准确率（依赖历史）
+        int best = 0;
+        if (g_training.current["best_accuracy"].is_number()) {
+            best = g_training.current["best_accuracy"].as_int();
+        }
+        int acc = data["accuracy"].is_number() ? data["accuracy"].as_int() : 0;
+        best = std::max(best, acc);
+        data["best_accuracy"] = best;
+
+        g_training.history.push_back(data);
+        // 更新实时状态中与 epoch 相关的子段
+        g_training.current["epoch"] = epoch;
+        g_training.current["total_epochs"] = total;
+        g_training.current["loss"] = data["loss"];
+        g_training.current["accuracy"] = acc;
+        g_training.current["best_accuracy"] = best;
+        g_training.current["progress_percent"] = data["progress_percent"];
+        g_training.current["lr"] = data["lr"];
+        return;
+    }
+
+    if (event == "done") {
+        // 训练成功结束（tools 进程自身保持运行，由退出回调统一收尾）
+        if (data["best_accuracy"].is_number()) {
+            g_training.current["best_accuracy"] = data["best_accuracy"].as_int();
+        }
+        g_training.current["status"] = data["status"].is_string() ? data["status"].as_string() : "done";
+        g_training.history.push_back(data);
+        return;
+    }
+
+    if (event == "error") {
+        g_training.current["status"] = "error";
+        g_training.current["message"] =
+            data["message"].is_string() ? data["message"].as_string() : "未知错误";
+        g_training.history.push_back(data);
+        return;
+    }
+}
+
+/// 训练进程输出回调（实时解析）
+static void handle_train_output(const std::string& output) {
+    // 输出可能为多行，逐行解析
+    std::istringstream iss(output);
+    std::string line;
+    while (std::getline(iss, line)) {
+        handle_train_output_line(line);
+    }
+}
+
+/// 训练进程退出回调（释放互斥锁）
+static void on_train_exit(unsigned long /*exit_code*/) {
+    {
+        std::lock_guard<std::mutex> lock(g_training.mtx);
+        g_training.running = false;
+        if (g_training.current.is_object()) {
+            g_training.current["status"] = "finished";
+        }
+        g_training.history.push_back(g_training.current);
+    }
+    g_train_pipe.reset();
+    g_log_ring.add("INFO", "train", "训练进程已退出");
+}
+
+/// 提交训练任务；互斥机制保证同一时间只有一个训练任务
+/// 返回 true 表示成功启动，false 表示已有任务在运行或工具缺失
+static bool start_training_task(const json& config) {
+    std::lock_guard<std::mutex> lock(g_training.mtx);
+    if (g_training.running) return false;
+
+    fs::path tool_path = get_training_tool_path();
+    if (!fs::exists(tool_path) || !fs::is_regular_file(tool_path)) {
+        g_log_ring.add("ERROR", "train",
+                       "训练工具不存在: " + tool_path.string());
+        return false;
+    }
+
+    // 从配置构建命令行参数（全部使用默认值兜底）
+    auto str_opt = [&](const char* key, const std::string& def) -> std::string {
+        return (config.is_object() && config[key].is_string()) ? config[key].as_string() : def;
+    };
+    auto int_opt = [&](const char* key, int def) -> int {
+        return (config.is_object() && config[key].is_number()) ? config[key].as_int() : def;
+    };
+    auto dbl_opt = [&](const char* key, double def) -> double {
+        return (config.is_object() && config[key].is_number()) ? config[key].as_number() : def;
+    };
+
+    std::vector<std::string> args;
+    args.push_back("--model-name");
+    args.push_back(str_opt("model_name", "mlp"));
+    args.push_back("--epochs");
+    args.push_back(std::to_string(int_opt("epochs", 20)));
+    args.push_back("--batch-size");
+    args.push_back(std::to_string(int_opt("batch_size", 8)));
+    args.push_back("--learning-rate");
+    args.push_back(std::to_string(dbl_opt("learning_rate", 0.01)));
+    args.push_back("--hidden-size");
+    args.push_back(std::to_string(int_opt("hidden_size", 16)));
+    args.push_back("--samples");
+    args.push_back(std::to_string(int_opt("samples", 200)));
+
+    // 创建并启动进程
+    auto pipe = std::make_shared<comm::ProcessPipe>();
+    pipe->init(tool_path.string(), args, get_exe_dir().string());
+    pipe->set_output_callback(handle_train_output);
+    pipe->set_exit_callback(on_train_exit);
+
+    auto res = pipe->start();
+    if (!res.ok()) {
+        g_train_pipe.reset();
+        g_log_ring.add("ERROR", "train",
+                       "启动训练进程失败: " + res.error_string());
+        return false;
+    }
+
+    ++g_training.task_id;
+    g_training.running = true;
+    g_training.history.clear();
+    g_training.current = json(json::object_type{});
+    g_training.current["task_id"] = g_training.task_id;
+    g_training.current["status"] = "running";
+    g_train_pipe = pipe;
+
+    g_log_ring.add("INFO", "train", "训练任务 #" + std::to_string(g_training.task_id) +
+                   " 已启动: " + tool_path.string());
+    return true;
+}
 
 // ==================== HTTP 响应辅助 ====================
 
@@ -562,6 +782,85 @@ static network::http::response handle_logs(const network::http::request& req) {
     return json_response(200, result);
 }
 
+/// POST /tools/train_models —— 提交训练任务，互斥保证同一时间仅一个任务
+/// 请求体：{"model_name":"mlp","epochs":20,"batch_size":8,"learning_rate":0.01,
+///          "hidden_size":16,"samples":200}
+static size_t log_count();
+static network::http::response handle_train_models(const network::http::request& req) {
+    json body = parse_request_body(req);
+
+    // 互斥检查（双检：先快速判断，实际启动时再在锁内最终校验）
+    bool busy = false;
+    {
+        std::lock_guard<std::mutex> lock(g_training.mtx);
+        busy = g_training.running;
+    }
+    if (busy) {
+        json err(json::object_type{});
+        err["error"] = true;
+        err["code"] = "TRAIN_BUSY";
+        err["message"] = "已有训练任务正在执行，请等待其完成";
+        return json_response(409, err);
+    }
+
+    if (!start_training_task(body)) {
+        return error_response(409, "TRAIN_UNAVAILABLE",
+                              "训练工具不可用、损坏或已有任务在执行");
+    }
+
+    json resp(json::object_type{});
+    {
+        std::lock_guard<std::mutex> lock(g_training.mtx);
+        resp["task_id"] = g_training.task_id;
+        resp["status"] = "started";
+        resp["model"] = body["model_name"].is_string() ? body["model_name"].as_string() : "mlp";
+    }
+    g_log_ring.add("INFO", "api:train",
+                   "POST /tools/train_models — 训练任务 #" +
+                       std::to_string(resp["task_id"].as_int()) + " 已提交");
+    return json_response(200, resp);
+}
+
+/// GET /tools/train_models_log —— 实时获取训练结构化状态（前端轮询广播）
+/// 查询参数：?since=N 可选，仅返回 since 之后的新纪录
+static network::http::response handle_train_models_log(const network::http::request& req) {
+    json logs(json::array_type{});
+    json current(json::object_type{});
+    int since = 0;
+    for (const auto& kv : req.query_params) {
+        if (kv.first == "since") {
+            since = std::atoi(kv.second.c_str());
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_training.mtx);
+        size_t start = static_cast<size_t>(std::max(0, since));
+        if (start < g_training.history.size()) {
+            for (size_t i = start; i < g_training.history.size(); ++i) {
+                logs[static_cast<size_t>(logs.size())] = g_training.history[i];
+            }
+        }
+        if (g_training.current.is_object()) {
+            current = g_training.current;
+        }
+    }
+
+    json result(json::object_type{});
+    result["running"] = g_training.running;
+    result["task_id"] = g_training.task_id;
+    result["logs"] = std::move(logs);
+    result["current"] = std::move(current);
+    result["next_since"] = static_cast<double>(log_count());
+    return json_response(200, result);
+}
+
+/// 返回当前已解析训练日志条数（供 /tools/train_models_log 增量拉取）
+static size_t log_count() {
+    std::lock_guard<std::mutex> lock(g_training.mtx);
+    return g_training.history.size();
+}
+
 /// GET / 或 /index.html —— 返回主页 main.html
 static network::http::response handle_index(const network::http::request& /*req*/) {
     fs::path html_path = get_resource_path("main.html");
@@ -656,6 +955,10 @@ static int run_server(uint16_t port) {
     server.post("/api/tts", handle_tts);
     server.get("/api/logs", handle_logs);
 
+    // ==================== 训练任务路由 ====================
+    server.post("/tools/train_models", handle_train_models);
+    server.get("/tools/train_models_log", handle_train_models_log);
+
     // ==================== CORS 预检 ====================
     server.route("*", network::http::method::options, handle_options,
                  network::api::route_match_type::prefix);
@@ -712,8 +1015,148 @@ static bool check_backend_alive(uint16_t port) {
     }
 }
 
-/// 前端主函数：检测后端 → 拉起后端 → 输出访问地址 → 简单控制台
-static int run_frontend(uint16_t port) {
+/// 在浏览器中打开 ai-cli Web 界面
+static void frontend_open_browser(uint16_t port) {
+    std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
+#ifdef _WIN32
+    std::system(("start \"\" " + url).c_str());
+#else
+    std::system(("xdg-open " + url + " 2>/dev/null || open " + url + " 2>/dev/null").c_str());
+#endif
+}
+
+/// 向后端发送关闭指令（退出前端时默认调用，常驻模式不调用）
+static void frontend_send_shutdown(uint16_t port) {
+    LOG_INFO("正在关闭后端...");
+    try {
+        network::api::http_client_config config;
+        config.base_url = "http://127.0.0.1:" + std::to_string(port);
+        config.connect_timeout_ms = 2000;
+        network::api::http_client client(config);
+        auto resp = client.post("/shutdown");
+        if (resp.is_success()) {
+            LOG_INFO("关闭指令已发送");
+        } else {
+            LOG_WARN("关闭指令发送失败，状态码: {}", resp.status_code);
+        }
+    } catch (const std::exception& e) {
+        LOG_ERROR("发送关闭指令异常: {}", e.what());
+    }
+}
+
+/// 终端是否有按键输入（用于监听训练日志时提前结束）
+static bool terminal_key_pressed() {
+#ifdef _WIN32
+    return _kbhit() != 0;
+#else
+    return false;
+#endif
+}
+
+/// 通过 /tools/train_models 提交训练配置
+static void frontend_send_train(uint16_t port) {
+    // 使用库内文本输入控件收集配置（带默认值）
+    std::string model = ui::terminal::input_text("模型名称 (mlp/xor)", "mlp");
+    if (model.empty()) model = "mlp";
+    std::string epochs_s = ui::terminal::input_text("训练轮数 (默认 20)", "20");
+    std::string lr_s = ui::terminal::input_text("学习率 (默认 0.01)", "0.01");
+    std::string bs_s = ui::terminal::input_text("批次大小 (默认 8)", "8");
+
+    json body(json::object_type{});
+    body["model_name"] = model;
+    body["epochs"] = std::atoi(epochs_s.c_str());
+    body["learning_rate"] = std::atof(lr_s.c_str());
+    body["batch_size"] = std::atoi(bs_s.c_str());
+
+    try {
+        network::api::http_client_config config;
+        config.base_url = "http://127.0.0.1:" + std::to_string(port);
+        config.connect_timeout_ms = 5000;
+        network::api::http_client client(config);
+        auto resp = client.post("/tools/train_models", body.serialize(), "application/json");
+        LOG_INFO("POST /tools/train_models 状态码: {}", resp.status_code);
+        std::cout << "服务端响应: " << resp.body << "\n";
+        if (resp.status_code == 409) {
+            std::cout << "提示: 已有训练任务在执行，请稍后再试。\n";
+        }
+    } catch (const std::exception& e) {
+        LOG_ERROR("提交训练任务异常: {}", e.what());
+    }
+
+    std::cout << "按回车返回菜单..."; std::cout.flush();
+    std::string dummy;
+    std::getline(std::cin, dummy);
+}
+
+/// 通过 GET /tools/train_models_log 实时监听训练状态并展示
+static void frontend_view_logs(uint16_t port) {
+    int since = 0;
+    std::cout << "========== 训练日志监听（实时） ==========\n";
+    std::cout << "按任意键随时结束监听...\n\n";
+
+    for (int i = 0; i < 600 && g_running; ++i) {  // 最多约 120 秒
+        // 任意键退出监听
+        if (terminal_key_pressed()) {
+#ifdef _WIN32
+            _getch();
+#endif
+            break;
+        }
+
+        if (!check_backend_alive(port)) break;
+
+        try {
+            network::api::http_client_config config;
+            config.base_url = "http://127.0.0.1:" + std::to_string(port);
+            config.connect_timeout_ms = 2000;
+            config.read_timeout_ms = 2000;
+            network::api::http_client client(config);
+            std::string q = "/tools/train_models_log?since=" + std::to_string(since);
+            auto resp = client.get(q);
+            if (resp.is_success()) {
+                json r = json::parse(resp.body);
+                if (!r.is_null() && r["logs"].is_array()) {
+                    const auto& arr = r["logs"].as_array();
+                    for (const auto& lg : arr) {
+                        std::cout << "  " << lg.serialize() << "\n";
+                    }
+                    // 从 current 展示实时汇总
+                    if (r["current"].is_object()) {
+                        const auto& cur = r["current"];
+                        std::string ev =
+                            cur["status"].is_string() ? cur["status"].as_string() : "";
+                        if (ev == "running" && cur["progress_percent"].is_number()) {
+                            std::cout << "\r  [进度] " << cur["progress_percent"].as_int()
+                                      << "%  当前准确率: "
+                                      << (cur["accuracy"].is_number() ? cur["accuracy"].as_int() : 0)
+                                      << "%  最佳: "
+                                      << (cur["best_accuracy"].is_number() ? cur["best_accuracy"].as_int() : 0)
+                                      << "%      ";
+                        }
+                    }
+                }
+                int next = r["next_since"].is_number() ? r["next_since"].as_int() : since;
+                since = std::max(since, next);
+                bool running = r["running"].is_boolean() ? r["running"].as_bool() : false;
+                if (!running && since > 0) {
+                    std::cout << "\n[训练已结束]\n";
+                    break;
+                }
+            }
+        } catch (...) {
+            // 网络异常时继续尝试
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+
+    std::cout << "\n按回车返回菜单..."; std::cout.flush();
+    std::string dummy;
+    std::getline(std::cin, dummy);
+}
+
+/// 前端主函数：检测后端 → 拉起后端 → 终端 UI 菜单交互
+/// 退出策略：默认退出时自动关闭后端，persist 为 true 时保留后端常驻
+static int run_frontend(uint16_t port, bool persist) {
     LOG_INFO("ai-cli 前端模式启动");
 
     // 1. 检测后端是否已运行
@@ -760,70 +1203,74 @@ static int run_frontend(uint16_t port) {
         LOG_INFO("后端进程已脱离，可独立运行");
     }
 
-    // 5. 输出访问地址与命令提示
-    std::cout << "\n";
-    std::cout << "==============================\n";
-    std::cout << "  ai-cli 前端已就绪\n";
-    std::cout << "==============================\n";
-    std::cout << "\n";
-    std::cout << "  浏览器访问:\n";
-    std::cout << "  http://127.0.0.1:" << port << "/\n";
-    std::cout << "\n";
-    std::cout << "  可用命令:\n";
-    std::cout << "    quit / exit / q  - 关闭后端并退出\n";
-    std::cout << "    open             - 在浏览器中打开页面\n";
-    std::cout << "    status           - 查看后端运行状态\n";
-    std::cout << "    help             - 显示帮助\n";
-    std::cout << "\n";
-    std::cout << std::flush;
+    // 5. 初始化终端 UI 并进入菜单循环
+    auto& ui_man = ui::terminal::terminal_ui_manager::instance();
+    ui_man.initialize({});
 
-    // 6. 简单控制台交互
+    bool persist_backend = persist;
+    bool show_hint = true;  // 仅在需要时打印提示，避免刷屏
     while (g_running) {
-        std::string cmd;
-        std::cout << "> ";
-        if (!std::getline(std::cin, cmd)) break;
+        if (show_hint) {
+            std::cout << "\n[ai-cli] 后端已就绪: http://127.0.0.1:" << port << "/\n"
+                      << "        退出策略: " << (persist_backend ? "常驻后端" : "退出自动关闭后端") << "\n"
+                      << std::flush;
+            show_hint = false;
+        }
 
-        if (cmd == "quit" || cmd == "exit" || cmd == "q") {
-            LOG_INFO("正在发送关闭指令...");
-            try {
-                network::api::http_client_config config;
-                config.base_url = "http://127.0.0.1:" + std::to_string(port);
-                config.connect_timeout_ms = 2000;
-                network::api::http_client client(config);
-                auto resp = client.post("/shutdown");
-                if (resp.is_success()) {
-                    LOG_INFO("关闭指令已发送");
-                } else {
-                    LOG_WARN("关闭指令发送失败，状态码: {}", resp.status_code);
-                }
-            } catch (const std::exception& e) {
-                LOG_ERROR("发送关闭指令异常: {}", e.what());
-            }
+        ui::interactive_menu menu;
+        menu.set_title("ai-cli 控制中心");
+        std::string sub = "后端端口: " + std::to_string(port) +
+                          "   |   退出策略: " + (persist_backend ? "常驻后端" : "退出自动关闭后端");
+        menu.set_subtitle(sub);
+        menu.add_item({1, "查看后端状态", "检测后端是否运行"});
+        menu.add_item({2, "开始模型训练", "配置训练参数并提交训练任务"});
+        menu.add_item({3, "训练状态与日志", "实时监听训练进度与结构化日志"});
+        menu.add_item({4, persist_backend ? "切换为：退出时关闭后端" : "切换为：常驻后端",
+                       "调整退出后端的去向"});
+        menu.add_item({5, "在浏览器打开", "打开 Web 界面"});
+        menu.add_item({6, "退出", persist_backend ? "退出（保留后端运行）" : "关闭后端并退出"});
+
+        auto res = menu.run();
+        // 按键取消（Esc/q）视为退出
+        if (res.action != ui::menu_action::selected) {
+            g_running = false;
             break;
-        } else if (cmd == "open") {
-            std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
-#ifdef _WIN32
-            std::system(("start \"\" " + url).c_str());
-#else
-            std::system(("xdg-open " + url + " 2>/dev/null || open " + url + " 2>/dev/null").c_str());
-#endif
-        } else if (cmd == "status") {
-            if (check_backend_alive(port)) {
-                std::cout << "后端状态: 运行中\n";
-            } else {
-                std::cout << "后端状态: 未运行\n";
+        }
+
+        std::string dummy;
+        switch (res.selected_id) {
+            case 1: {
+                bool alive = check_backend_alive(port);
+                std::cout << "后端状态: " << (alive ? "运行中" : "未运行") << "\n";
+                std::cout << "按回车返回菜单..."; std::cout.flush();
+                std::getline(std::cin, dummy);
+                break;
             }
-        } else if (cmd == "help") {
-            std::cout << "可用命令:\n";
-            std::cout << "  quit/exit/q  - 关闭后端并退出\n";
-            std::cout << "  open         - 在浏览器中打开页面\n";
-            std::cout << "  status       - 查看后端状态\n";
-            std::cout << "  help         - 显示帮助\n";
-        } else if (!cmd.empty()) {
-            std::cout << "未知命令: " << cmd << " (输入 'help' 查看帮助)\n";
+            case 2:
+                frontend_send_train(port);
+                break;
+            case 3:
+                frontend_view_logs(port);
+                break;
+            case 4:
+                persist_backend = !persist_backend;
+                show_hint = true;
+                break;
+            case 5:
+                frontend_open_browser(port);
+                break;
+            case 6:
+            default:
+                g_running = false;
+                break;
         }
     }
 
+    // 6. 退出：默认关闭后端；常驻选项下保留后端
+    if (g_running == false && !persist_backend) {
+        frontend_send_shutdown(port);
+    }
+    ui_man.shutdown();
     LOG_INFO("前端退出");
     return 0;
 }
@@ -856,6 +1303,10 @@ int main(int argc, char* argv[]) {
         .set_default(8080)
         .set_help("HTTP 服务端口（默认 8080）");
 
+    parser.add_argument("--persist")
+        .set_boolean()
+        .set_help("常驻后端：前端退出时保留后端进程（默认退出自动关闭后端）");
+
     parser::argparse::Args args;
     try {
         args = parser.parse_args(argc, argv);
@@ -871,5 +1322,6 @@ int main(int argc, char* argv[]) {
     if (args.has("--server")) {
         return run_server(port);
     }
-    return run_frontend(port);
+    bool persist = args.has("--persist");
+    return run_frontend(port, persist);
 }
