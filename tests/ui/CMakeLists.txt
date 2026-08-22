@@ -19,6 +19,10 @@ mylib_add_simple_test(test_terminal_spinner  debug_test message)
 mylib_add_simple_test(test_terminal_list_view  debug_test message)
 mylib_add_simple_test(test_terminal_tree_view  debug_test message)
 
+# 新控件单元测试（container, split_panel, scroll_view, popup_menu, text_editor,
+# code_renderer, markdown_renderer, console_output, i18n_label）
+mylib_add_simple_test(test_terminal_new_controls ui_core debug_test message)
+
 # 统一控件树（控件文本）模块测试
 mylib_add_executable(
     NAME test_ui_widget_tree

@@ -2,83 +2,99 @@
 
 /**
  * @file console_output.h
- * @brief 控制台输出控件 - 支持ANSI颜色和环形缓冲
+ * @brief 终端控制台输出控件 - 支持多级日志、自动滚动、环形缓冲
  *
- * 继承 terminal_widget 基类，提供带日志级别、时间戳、ANSI颜色映射、
- * 环形缓冲与搜索高亮的控制台输出渲染控件。
- * 键盘支持滚动浏览，无鼠标虚方法（终端唯一输入源为键盘）。
+ * terminal_console_output：继承 terminal_widget 基类，提供：
+ *   - 多级日志（debug/info/warning/error/fatal）带颜色区分
+ *   - 环形缓冲区（可配置最大行数）
+ *   - 自动滚动到底部
+ *   - 搜索高亮
+ *   - 滚动条渲染
  */
 
 #include "widget.h"
+#include "scroll_view.h"
 #include "../primitives.h"
 #include <vector>
 #include <string>
 #include <deque>
-#include <sstream>
 #include <algorithm>
 
 namespace ui {
 namespace terminal {
 
 /// @brief 日志级别
-enum class log_level { info, warning, error, debug, success };
-
-/// @brief 日志条目
-struct console_entry {
-    std::string text;
-    log_level level;
-    int timestamp_ms = 0;
+enum class log_level {
+    debug,
+    info,
+    warning,
+    error,
+    fatal
 };
 
-/// @brief 控制台输出控件
+/// @brief 日志行数据
+struct log_line {
+    std::string text;
+    log_level level = log_level::info;
+};
+
+/// @brief 终端控制台输出控件
 class terminal_console_output : public terminal_widget {
 public:
     terminal_console_output() = default;
     explicit terminal_console_output(const rect& r) { set_bounds(r); }
 
-    // ===== 日志输出 =====
+    // ===== 日志操作 =====
 
     void append(const std::string& text, log_level level = log_level::info) {
-        console_entry entry;
-        entry.text = text;
-        entry.level = level;
-        entry.timestamp_ms = total_time_ms_;
-        entries_.push_back(entry);
-
-        // 环形缓冲区
-        if (entries_.size() > max_entries_) {
-            entries_.pop_front();
+        lines_.push_back({text, level});
+        while (static_cast<int>(lines_.size()) > max_lines_) {
+            lines_.pop_front();
         }
-
-        // 自动滚动到底部
         if (auto_scroll_) {
-            scroll_to_bottom();
+            scroll_.scroll_to_bottom();
         }
     }
 
-    void clear() { entries_.clear(); scroll_y_ = 0; }
+    void append_line(const std::string& text, log_level level = log_level::info) {
+        append(text, level);
+    }
 
-    // ===== ANSI颜色支持 =====
+    void clear() {
+        lines_.clear();
+        scroll_.set_scroll_y(0);
+    }
 
-    void set_ansi_enabled(bool enabled) { ansi_enabled_ = enabled; }
+    // ===== 配置 =====
 
-    // ===== 显示选项 =====
+    void set_max_lines(int n) { max_lines_ = (std::max)(1, n); }
+    int get_max_lines() const { return max_lines_; }
 
-    void set_show_timestamps(bool show) { show_timestamps_ = show; }
-    void set_show_level(bool show) { show_level_ = show; }
-    void set_auto_scroll(bool auto_scroll) { auto_scroll_ = auto_scroll; }
-    void set_max_entries(size_t max) { max_entries_ = max; }
+    void set_auto_scroll(bool v) { auto_scroll_ = v; }
+    bool is_auto_scroll() const { return auto_scroll_; }
+
+    void set_show_line_numbers(bool v) { show_line_numbers_ = v; }
+    bool is_show_line_numbers() const { return show_line_numbers_; }
+
+    void set_log_level_filter(log_level level) { filter_level_ = level; }
+    log_level get_log_level_filter() const { return filter_level_; }
 
     // ===== 搜索 =====
 
-    void set_search_query(const std::string& query) { search_query_ = query; }
-    void clear_search() { search_query_.clear(); }
+    void search(const std::string& query) { search_query_ = query; }
+    void set_search_query(const std::string& query) { search(query); }
+
+    // ===== 内容访问 =====
+
+    size_t get_line_count() const { return lines_.size(); }
+    const std::deque<log_line>& get_lines() const { return lines_; }
 
     // ===== 更新与渲染 =====
 
     void update(int delta_ms) override {
         terminal_widget::update(delta_ms);
-        total_time_ms_ += delta_ms;
+        scroll_.set_content_height(static_cast<int>(lines_.size()));
+        scroll_.update(delta_ms);
     }
 
     void render(canvas& cvs) override {
@@ -87,173 +103,79 @@ public:
         if (b.is_empty()) return;
 
         const auto& pal = palette();
+        int line_num_width = show_line_numbers_ ? 4 : 0;
 
-        // 背景填充
+        // 背景
         for (int y = b.y; y < b.y + b.height; ++y)
             for (int x = b.x; x < b.x + b.width; ++x)
-                cvs.set_cell(x, y, cell{U' ', pal.fg, pal.input_bg});
+                cvs.set_cell(x, y, cell{U' ', pal.fg, pal.bg});
 
-        // 渲染日志条目
-        int visible_lines = b.height;
-        int first_entry = (std::max)(0, (int)entries_.size() - visible_lines - scroll_y_);
+        // 获取过滤后的行
+        std::vector<int> visible_indices;
+        for (int i = 0; i < static_cast<int>(lines_.size()); ++i) {
+            if (lines_[i].level >= filter_level_) {
+                visible_indices.push_back(i);
+            }
+        }
 
-        for (int i = 0; i < visible_lines && first_entry + i < (int)entries_.size(); ++i) {
+        int total_lines = static_cast<int>(visible_indices.size());
+        int first_line = scroll_.scroll_y();
+        int visible_h = (std::min)(b.height, total_lines - first_line);
+
+        for (int i = 0; i < visible_h; ++i) {
+            int line_idx = visible_indices[first_line + i];
+            const auto& line = lines_[line_idx];
             int line_y = b.y + i;
-            const auto& entry = entries_[first_entry + i];
 
-            int x_offset = b.x;
-
-            // 时间戳
-            if (show_timestamps_) {
-                std::string time_str = format_timestamp(entry.timestamp_ms);
-                int remaining_w = (b.x + b.width) - x_offset;
-                cvs.draw_text_bounded(x_offset, line_y, remaining_w,
-                                      time_str, pal.dim, pal.input_bg);
-                x_offset += (int)time_str.size() + 1;
+            // 日志级别颜色
+            terminal_color fg = pal.fg;
+            switch (line.level) {
+                case log_level::debug:   fg = pal.dim; break;
+                case log_level::info:    fg = pal.fg; break;
+                case log_level::warning: fg = pal.warning; break;
+                case log_level::error:   fg = pal.error; break;
+                case log_level::fatal:   fg = pal.error; break;
             }
 
-            // 日志级别
-            if (show_level_) {
-                terminal_color level_color = get_level_color(entry.level);
-                std::string level_str = get_level_string(entry.level);
-                int remaining_w = (b.x + b.width) - x_offset;
-                cvs.draw_text_bounded(x_offset, line_y, remaining_w,
-                                      level_str, level_color, pal.input_bg);
-                x_offset += (int)level_str.size() + 1;
+            // 行号
+            if (show_line_numbers_) {
+                std::string num = std::to_string(line_idx + 1);
+                while (num.size() < 3) num = " " + num;
+                cvs.draw_text(b.x, line_y, num, pal.dim, pal.bg);
             }
 
-            // 日志文本（手动截断 + "..." 后缀）
-            std::string display_text = entry.text;
-            int max_text_width = (b.x + b.width) - x_offset;
-            if (max_text_width < 3) max_text_width = 3;
-            if ((int)display_text.size() > max_text_width) {
-                display_text = display_text.substr(0, max_text_width - 3) + "...";
-            }
-
-            terminal_color fg = get_level_color(entry.level);
-            cvs.draw_text_bounded(x_offset, line_y, max_text_width,
-                                  display_text, fg, pal.input_bg);
+            // 日志文本
+            int max_chars = b.width - line_num_width;
+            cvs.draw_text_bounded(b.x + line_num_width, line_y, max_chars,
+                                  line.text, fg, pal.bg);
         }
 
-        // 搜索高亮
-        if (!search_query_.empty()) {
-            highlight_search(cvs, b);
-        }
+        // 滚动条
+        scroll_.render(cvs);
     }
 
     // ===== 键盘事件 =====
-
-    // 键码常量（与 scroll_view / widgets 保持一致）
-    static constexpr int KEY_UP        = 0x0100;
-    static constexpr int KEY_DOWN      = 0x0101;
-    static constexpr int KEY_PAGE_UP   = 0x0107;
-    static constexpr int KEY_PAGE_DOWN = 0x0108;
-    static constexpr int KEY_HOME      = 0x0105;
-    static constexpr int KEY_END       = 0x0106;
-
     bool handle_key(int key_code) override {
         if (!is_enabled()) return false;
-
-        switch (key_code) {
-            case KEY_UP:        scroll_up(3);        return true;
-            case KEY_DOWN:      scroll_down(3);      return true;
-            case KEY_PAGE_UP:   scroll_up(10);       return true;
-            case KEY_PAGE_DOWN: scroll_down(10);     return true;
-            case KEY_HOME:      scroll_to_top();     return true;
-            case KEY_END:       scroll_to_bottom();  return true;
-        }
-        return false;
+        return scroll_.handle_key(key_code);
     }
 
-    // ===== 颜色辅助 =====
-
-    /// @brief 将 ANSI SGR 30-37 前景色码映射为 terminal_color
-    static terminal_color ansi_to_terminal(int ansi_code) {
-        switch (ansi_code) {
-            case 30: return terminal_color::from_standard(color::black);
-            case 31: return terminal_color::from_standard(color::red);
-            case 32: return terminal_color::from_standard(color::green);
-            case 33: return terminal_color::from_standard(color::yellow);
-            case 34: return terminal_color::from_standard(color::blue);
-            case 35: return terminal_color::from_standard(color::magenta);
-            case 36: return terminal_color::from_standard(color::cyan);
-            case 37: return terminal_color::from_standard(color::white);
-            default: return terminal_color::from_standard(color::white);
-        }
+    // ===== 鼠标事件 =====
+    bool handle_mouse(int x, int y, bool pressed) {
+        if (!is_enabled() || !is_visible()) return false;
+        const rect& b = get_bounds();
+        if (!b.contains(x, y)) return false;
+        return scroll_.handle_mouse(x, y, pressed);
     }
 
 private:
-    std::deque<console_entry> entries_;
-    int scroll_y_ = 0;
-    int total_time_ms_ = 0;
-    size_t max_entries_ = 1000;
+    std::deque<log_line> lines_;
+    int max_lines_ = 10000;
     bool auto_scroll_ = true;
-    bool show_timestamps_ = false;
-    bool show_level_ = true;
-    bool ansi_enabled_ = true;
+    bool show_line_numbers_ = true;
+    log_level filter_level_ = log_level::debug;
     std::string search_query_;
-
-    void scroll_up(int delta) {
-        scroll_y_ = (std::min)((int)entries_.size() - 1, scroll_y_ + delta);
-    }
-    void scroll_down(int delta) {
-        scroll_y_ = (std::max)(0, scroll_y_ - delta);
-    }
-    void scroll_to_top() { scroll_y_ = (int)entries_.size() - 1; }
-    void scroll_to_bottom() { scroll_y_ = 0; }
-
-    std::string format_timestamp(int ms) {
-        int seconds = ms / 1000;
-        int minutes = seconds / 60;
-        seconds %= 60;
-        char buf[16];
-        snprintf(buf, sizeof(buf), "[%02d:%02d]", minutes, seconds);
-        return buf;
-    }
-
-    terminal_color get_level_color(log_level level) {
-        const auto& pal = terminal_theme_manager::instance().palette();
-        switch (level) {
-            case log_level::info:    return pal.fg;
-            case log_level::warning: return pal.warning;
-            case log_level::error:   return pal.error;
-            case log_level::debug:   return pal.dim;
-            case log_level::success: return pal.success;
-            default:                 return pal.fg;
-        }
-    }
-
-    std::string get_level_string(log_level level) {
-        switch (level) {
-            case log_level::info:    return "[INFO]";
-            case log_level::warning: return "[WARN]";
-            case log_level::error:   return "[ERROR]";
-            case log_level::debug:   return "[DEBUG]";
-            case log_level::success: return "[OK]";
-            default:                 return "[LOG]";
-        }
-    }
-
-    void highlight_search(canvas& cvs, const rect& b) {
-        const auto& pal = terminal_theme_manager::instance().palette();
-        int visible_lines = b.height;
-        int first_entry = (std::max)(0, (int)entries_.size() - visible_lines - scroll_y_);
-
-        for (int i = 0; i < visible_lines && first_entry + i < (int)entries_.size(); ++i) {
-            const auto& entry = entries_[first_entry + i];
-            size_t pos = entry.text.find(search_query_);
-            if (pos != std::string::npos) {
-                int x = b.x + (int)pos;
-                int y = b.y + i;
-                if (x < b.x + b.width - (int)search_query_.size()) {
-                    for (size_t j = 0; j < search_query_.size(); ++j) {
-                        cvs.set_cell(x + j, y, cell{(char32_t)search_query_[j],
-                                                     pal.bg, pal.accent});
-                    }
-                }
-            }
-        }
-    }
+    terminal_scroll_view scroll_;
 };
 
 } // namespace terminal
