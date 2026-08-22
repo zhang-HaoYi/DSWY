@@ -157,7 +157,7 @@ if (result.ok()) {
 ## 可视化验证
 
 终端为文本渲染，可视化验证以**文本快照**提供：
-- `tests/test_terminal_html_visual.cpp`：渲染到离屏 canvas 序列化为文本快照
+- `tests/ui/test_terminal_html_visual.cpp`：渲染到离屏 canvas 序列化为文本快照
   （跳过宽字符第二格 `U'\0'` 占位），断言关键内容/主题/布局（3 项）；
 - `examples/visual_terminal_html.cpp`：非交互 ANSI 真彩渲染 + 快照 + `--theme` 切换。
 

@@ -870,7 +870,7 @@ ctest -C Debug --test-dir build --output-on-failure
 
 **初步分析结果**：
 - 代码层面：`dx12_device::download_buffer_from_gpu` 已按 07-15 记录改用 `readback_data()`，readback 路径本身与 07-13 之前的错误实现不同。
-- 测试层面：`tests/test_rhi_dx12.cpp` 包含 vector_add、grayscale、direct_hlsl、write_constant_only、upload_download_roundtrip 等用例，可直接验证修复是否生效；`tests/test_gpu_backward.cpp` 通过 `compatible_gpu_manager` 运行 DX12 backward 正确性对比，是「全量回归验证」的关键依据。
+- 测试层面：`tests/rhi/test_rhi_dx12.cpp` 包含 vector_add、grayscale、direct_hlsl、write_constant_only、upload_download_roundtrip 等用例，可直接验证修复是否生效；`tests/ai/test_gpu_backward.cpp` 通过 `compatible_gpu_manager` 运行 DX12 backward 正确性对比，是「全量回归验证」的关键依据。
 - 文档层面：README/CONTEXT/CHANGELOG 三者对 DX12 compute shader 状态的描述存在矛盾，需统一口径。当前建议将里程碑状态从「✅ 完成」调整为「🟡 已修复/待全量回归验证」，并在 CONTEXT.md 已知问题中明确标注「待 07-15 修复验证」。
 
 ## 技术债务与工程规范

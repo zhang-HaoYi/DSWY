@@ -319,10 +319,10 @@ int main(int argc, char* argv[]) {
   EXPECT_EQ(1, 2)
     实际值: 1
     期望值: 2
-    位于: E:\My_lib\tests\test_example.cpp:42
+    位于: E:\My_lib\tests\misc\test_simple.cpp:42
   调用栈:
     [0] debug_test_example_basic
-         (E:\My_lib\tests\test_example.cpp:42)
+         (E:\My_lib\tests\misc\test_simple.cpp:42)
     [1] debug::test::test_runner::run
          (E:\My_lib\src\debug\test\test_runner.cpp:88)
     ...

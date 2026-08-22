@@ -86,7 +86,7 @@ set(MYLIB_PARSER_HEADERS
 
 ### 4. 编写测试
 
-**文件**: `tests/test_parser.cpp`
+**文件**: `tests/parser/test_parser.cpp`
 
 在现有测试文件中添加新测试套件：
 
@@ -112,7 +112,7 @@ cmake --build build --target mylib_parser
 
 # 编译并运行测试
 cmake --build build --target test_parser
-.\build\tests\Debug\test_parser.exe
+.\tests\release\parser\test_parser.exe
 ```
 
 ## 注意事项

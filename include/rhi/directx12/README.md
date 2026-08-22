@@ -474,7 +474,7 @@ dx12_command.h
 5. **同步**：使用 Fence 机制进行 GPU 同步，`wait_for_gpu` 提供超时保护
 6. **staging buffer 读写方向**：`bidirectional` 类型 staging buffer 的 `map()` 返回 upload buffer 指针，仅适用于 CPU→GPU 上传。GPU→CPU 读回必须使用 `readback_data()` 方法。`download_buffer_from_gpu()` 内部已使用 `readback_data()`（见 `dx12_device.h`）。
 7. **根常量对齐**：HLSL `cbuffer` 按 16 字节对齐（4 × 32-bit），`SetComputeRoot32BitConstants` 必须传入完整 4 个值。无 cbuffer 的着色器不应调用 `SetComputeRoot32BitConstants`。
-8. **GLSL→HLSL 自动翻译器不完善**（2026-08-21 确认）：`uniform` / `layout(std430...)` 等行翻译报 DXC error X3000（`test_rhi_dx12` 的 `vector_add`/`grayscale_conversion` 因比失败）。DX12 计算着色器**直接写 HLSL**（`RWStructuredBuffer` + `[numthreads(...)]` + `SV_DispatchThreadID`，参照 `tests/test_rhi_dx12.cpp` 的 `direct_hlsl` / `write_constant_only`）。
+8. **GLSL→HLSL 自动翻译器不完善**（2026-08-21 确认）：`uniform` / `layout(std430...)` 等行翻译报 DXC error X3000（`test_rhi_dx12` 的 `vector_add`/`grayscale_conversion` 因比失败）。DX12 计算着色器**直接写 HLSL**（`RWStructuredBuffer` + `[numthreads(...)]` + `SV_DispatchThreadID`，参照 `tests/rhi/test_rhi_dx12.cpp` 的 `direct_hlsl` / `write_constant_only`）。
 
 ---
 

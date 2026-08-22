@@ -971,7 +971,7 @@ A: 继承 `layer_base` 类并实现：
 
 ### v2.7 (2026-08-21) — DX12 显存缓冲池接入
 - **gpu_backend DX12 分支接入缓冲池**：`initialize()` 为 `gpu_backend_type::directx12` 创建 `dx12_buffer_pool` 并 `set_pool_linkage`（与 GL 分支对称），AI 训练 DX12 路径的 `create_buffer` 走池化分配（不再回退直接创建）
-- **新增测试**：`tests/test_dx12_buffer_pool.cpp`（3 用例，真实 NVIDIA GPU 通过）
+- **新增测试**：`tests/rhi/test_dx12_buffer_pool.cpp`（3 用例，真实 NVIDIA GPU 通过）
 - **已知**：DX12 GLSL→HLSL 翻译器不完善，DX12 计算着色器直接写 HLSL
 
 ### v2.6 (2026-07-21) — YOLOv8 线程架构重构：单调度器 + 算子内并行
@@ -1007,7 +1007,7 @@ A: 继承 `layer_base` 类并实现：
   - 自动从 NDJSON 文件名提取数据集名称
   - 标准化目录结构：`<exe_dir>/res/datasets/<dataset_name>/`
 - **图像下载**：支持从 URL 下载图像到本地（并发、进度回调、重试）
-- **测试覆盖**：新增 `tests/test_ndjson.cpp`，5 项测试全部通过
+- **测试覆盖**：新增 `tests/ai/test_ndjson.cpp`，5 项测试全部通过
 
 ### v2.3 (2026-06-12) — 兼容层全面优化
 - **GPU Dispatcher 修复**：修复 `gpu_dispatch.h` 中 `device_` 始终为空导致 GPU 加速永远回退 CPU 的关键问题，通过新增 `gpu_backend::get_device_shared()` 接口提供 `shared_ptr<device>` 给 `compute_shader_dispatcher`

@@ -355,7 +355,7 @@ if (result.ok()) {
 
 终端是文本渲染，"可视化验证"以**文本快照**形式提供（对齐 Window 的 `test_ui_html_visual`）：
 
-- `tests/test_terminal_html_visual.cpp`：把 window 写法布局解析为终端 UI 并渲染到离屏
+- `tests/ui/test_terminal_html_visual.cpp`：把 window 写法布局解析为终端 UI 并渲染到离屏
   canvas，序列化为文本快照输出（跳过宽字符第二格占位，保持 CJK 文本连续），
   断言关键内容 / 主题切换 / 布局一致（3 项，CTest 默认执行）；
 - `examples/visual_terminal_html.cpp`：非交互可视化验证程序 —— ANSI 真彩渲染到终端 +
@@ -363,7 +363,7 @@ if (result.ok()) {
 
 ```bash
 # 终端 UI HTML 解析可视化验证（文本快照测试）
-build/tests/Release/test_terminal_html_visual.exe
+tests/release/ui/test_terminal_html_visual.exe
 
 # 可视化验证程序（真彩渲染 + 快照 + 主题）
 build/examples/Release/example_terminal_html_visual.exe

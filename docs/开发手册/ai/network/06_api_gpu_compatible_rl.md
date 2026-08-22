@@ -657,7 +657,7 @@ AI 模块最终接入 DX12，DX12 侧此前 `dx12_buffer_pool` 是占位（acqui
 
 ### 6.8.4 测试与验证
 
-- `tests/test_dx12_buffer_pool.cpp`：3 用例（acquire→release→retire→acquire 命中同指针 / 未 retire 不复用 / 多尺寸各归各组）；无窗口初始化（GPU 失败回退 WARP），初始化失败 SKIP 而非失败
+- `tests/rhi/test_dx12_buffer_pool.cpp`：3 用例（acquire→release→retire→acquire 命中同指针 / 未 retire 不复用 / 多尺寸各归各组）；无窗口初始化（GPU 失败回退 WARP），初始化失败 SKIP 而非失败
 - `ctest -C Release -R test_dx12_buffer_pool`：1/1 Passed（3/3 用例，NVIDIA RTX 5060 Laptop GPU）
 - `test_all_gpu --dx12` matmul/elementwise_add/conv2d 经池化路径 PASS
 - GL 侧零改动：test_rhi_buffer_pool 3/3、`test_all_gpu --opengl` 回归通过

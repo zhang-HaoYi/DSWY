@@ -242,8 +242,8 @@ while (running) {
 
 | 测试文件 | 说明 | 状态 |
 |----------|------|------|
-| `tests/test_ui_html_layout.cpp` | 序列化/反序列化单元测试（颜色、容器、文件 IO、错误处理、split_panel） | 13/13 通过 |
-| `tests/test_ui_html_visual.cpp` | 真实窗口可视化测试，验证自绘制标题栏下控件加载与渲染 | 1/1 通过，`--visual` 模式 draw_calls=14 |
+| `tests/ui/test_ui_html_layout.cpp` | 序列化/反序列化单元测试（颜色、容器、文件 IO、错误处理、split_panel） | 13/13 通过 |
+| `tests/ui/test_ui_html_visual.cpp` | 真实窗口可视化测试，验证自绘制标题栏下控件加载与渲染 | 1/1 通过，`--visual` 模式 draw_calls=14 |
 
 ---
 
@@ -322,22 +322,22 @@ if (result.ok()) {
 
 | 测试文件 | 说明 |
 |----------|------|
-| `tests/test_ui_widget_tree.cpp` | 统一控件树解析/序列化/目标推断（6 项） |
-| `tests/test_terminal_html.cpp` | window 布局 → 终端解析/渲染/焦点/按键（7 项） |
-| `tests/test_terminal_html_visual.cpp` | 可视化（文本快照）验证（3 项） |
+| `tests/ui/test_ui_widget_tree.cpp` | 统一控件树解析/序列化/目标推断（6 项） |
+| `tests/ui/test_terminal_html.cpp` | window 布局 → 终端解析/渲染/焦点/按键（7 项） |
+| `tests/ui/test_terminal_html_visual.cpp` | 可视化（文本快照）验证（3 项） |
 
 ### 可视化验证
 
 终端为文本渲染，"可视化验证"以**文本快照**形式提供（对齐 Window 的 `test_ui_html_visual`）：
 
-- `tests/test_terminal_html_visual.cpp`：渲染到离屏 canvas 后序列化为文本快照
+- `tests/ui/test_terminal_html_visual.cpp`：渲染到离屏 canvas 后序列化为文本快照
   （跳过宽字符第二格的 `U'\0'` 占位，保证 CJK 文本连续可读），断言关键内容、
   主题切换与布局一致；输出快照供人工核验。
 - `examples/visual_terminal_html.cpp`：非交互验证程序 —— ANSI 真彩渲染到终端 +
   文本快照 + `--theme opencode|ocean|monokai` 主题切换：
 
 ```bash
-build/tests/Release/test_terminal_html_visual.exe                    # 快照测试
+tests/release/ui/test_terminal_html_visual.exe                    # 快照测试
 build/examples/Release/example_terminal_html_visual.exe --theme ocean  # 真彩渲染+快照
 ```
 

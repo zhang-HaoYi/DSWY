@@ -195,7 +195,7 @@ struct stack_frame {
 
 ### 测试报告生成（v1.2 新增）
 
-`test_report_generator` 位于 `tests/test_report_generator.h`，支持生成文本和 HTML 格式的测试报告：
+`test_report_generator` 位于 `tests/misc/test_report_generator.h`，支持生成文本和 HTML 格式的测试报告：
 
 ```cpp
 #include "test_report_generator.h"
