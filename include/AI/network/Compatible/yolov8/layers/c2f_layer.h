@@ -414,6 +414,22 @@ public:
                                        cv2_bwd.value().grad_weights.host_data.end());
         result.cv2_grad_bias.assign(cv2_bwd.value().grad_bias.host_data.begin(),
                                     cv2_bwd.value().grad_bias.host_data.end());
+        // 设备一致性：CV2 BN γ/β 梯度（GPU 常驻链此前丢弃，导致 BN 参数冻结）就地累加，
+        // 与 CPU bn->backward 语义对齐（norm_layer.cpp 清零+累加），使 BN 参数随步更新
+        if (cv2_->bn && cv2_bwd.value().grad_beta.buffer) {
+            std::vector<float> dg_tmp, db_tmp;
+            bwd_disp.download_tensor(cv2_bwd.value().grad_gamma, dg_tmp);
+            bwd_disp.download_tensor(cv2_bwd.value().grad_beta, db_tmp);
+            if (cv2_->bn->dgamma.size() == cv2_->bn->gamma.size()) {
+                std::fill(cv2_->bn->dgamma.begin(), cv2_->bn->dgamma.end(), 0.0f);
+                std::fill(cv2_->bn->dbeta.begin(), cv2_->bn->dbeta.end(), 0.0f);
+            } else {
+                cv2_->bn->dgamma.assign(cv2_->bn->gamma.size(), 0.0f);
+                cv2_->bn->dbeta.assign(cv2_->bn->beta.size(), 0.0f);
+            }
+            for (size_t k = 0; k < cv2_->bn->dgamma.size() && k < dg_tmp.size(); ++k) cv2_->bn->dgamma[k] += dg_tmp[k];
+            for (size_t k = 0; k < cv2_->bn->dbeta.size() && k < db_tmp.size(); ++k) cv2_->bn->dbeta[k] += db_tmp[k];
+        }
 
         // 2. CV1 backward（GPU decomposed: Activation → BN → Conv）
         if (!cv1_->gemm_pre_bn_gpu.buffer || !cv1_->bn->bn_output_gpu.buffer
@@ -441,6 +457,21 @@ public:
                                        cv1_bwd.value().grad_weights.host_data.end());
         result.cv1_grad_bias.assign(cv1_bwd.value().grad_bias.host_data.begin(),
                                     cv1_bwd.value().grad_bias.host_data.end());
+        // 设备一致性：CV1 BN γ/β 梯度就地累加（同 CV2），使 BN 参数随步更新
+        if (cv1_->bn && cv1_bwd.value().grad_beta.buffer) {
+            std::vector<float> dg_tmp, db_tmp;
+            bwd_disp.download_tensor(cv1_bwd.value().grad_gamma, dg_tmp);
+            bwd_disp.download_tensor(cv1_bwd.value().grad_beta, db_tmp);
+            if (cv1_->bn->dgamma.size() == cv1_->bn->gamma.size()) {
+                std::fill(cv1_->bn->dgamma.begin(), cv1_->bn->dgamma.end(), 0.0f);
+                std::fill(cv1_->bn->dbeta.begin(), cv1_->bn->dbeta.end(), 0.0f);
+            } else {
+                cv1_->bn->dgamma.assign(cv1_->bn->gamma.size(), 0.0f);
+                cv1_->bn->dbeta.assign(cv1_->bn->beta.size(), 0.0f);
+            }
+            for (size_t k = 0; k < cv1_->bn->dgamma.size() && k < dg_tmp.size(); ++k) cv1_->bn->dgamma[k] += dg_tmp[k];
+            for (size_t k = 0; k < cv1_->bn->dbeta.size() && k < db_tmp.size(); ++k) cv1_->bn->dbeta[k] += db_tmp[k];
+        }
 
         // 3. 叠加残差梯度：grad_input += α * grad_output（如果 shortcut 启用）
         if (shortcut_ && in_channels_ == out_channels_) {
@@ -1231,6 +1262,21 @@ public:
         cv2_grad.grad_bias.assign(cv2_bwd.value().grad_bias.host_data.begin(),
                                   cv2_bwd.value().grad_bias.host_data.end());
         print(MES::_log, "[C2F_BWD_GPU] cv2 weights_size={} bias_size={}", cv2_grad.grad_weights.size(), cv2_grad.grad_bias.size());
+        // 设备一致性：C2F 顶层 CV2 BN γ/β 梯度就地累加（与 CPU bn->backward 语义对齐）
+        if (cv2_->bn && cv2_bwd.value().grad_beta.buffer) {
+            std::vector<float> dg_tmp, db_tmp;
+            bwd_disp.download_tensor(cv2_bwd.value().grad_gamma, dg_tmp);
+            bwd_disp.download_tensor(cv2_bwd.value().grad_beta, db_tmp);
+            if (cv2_->bn->dgamma.size() == cv2_->bn->gamma.size()) {
+                std::fill(cv2_->bn->dgamma.begin(), cv2_->bn->dgamma.end(), 0.0f);
+                std::fill(cv2_->bn->dbeta.begin(), cv2_->bn->dbeta.end(), 0.0f);
+            } else {
+                cv2_->bn->dgamma.assign(cv2_->bn->gamma.size(), 0.0f);
+                cv2_->bn->dbeta.assign(cv2_->bn->beta.size(), 0.0f);
+            }
+            for (size_t k = 0; k < cv2_->bn->dgamma.size() && k < dg_tmp.size(); ++k) cv2_->bn->dgamma[k] += dg_tmp[k];
+            for (size_t k = 0; k < cv2_->bn->dbeta.size() && k < db_tmp.size(); ++k) cv2_->bn->dbeta[k] += db_tmp[k];
+        }
         // 预分配 conv_grads，最后填充
         result.conv_grads.resize(1 + 2 * n_blocks_ + 1);  // cv1 + blocks + cv2
         result.conv_grads[idx_cv2] = std::move(cv2_grad);
@@ -1439,6 +1485,21 @@ public:
                                      cv1_bwd.value().grad_weights.host_data.end());
         cv1_grad.grad_bias.assign(cv1_bwd.value().grad_bias.host_data.begin(),
                                   cv1_bwd.value().grad_bias.host_data.end());
+        // 设备一致性：C2F 顶层 CV1 BN γ/β 梯度就地累加（与 CPU bn->backward 语义对齐）
+        if (cv1_->bn && cv1_bwd.value().grad_beta.buffer) {
+            std::vector<float> dg_tmp, db_tmp;
+            bwd_disp.download_tensor(cv1_bwd.value().grad_gamma, dg_tmp);
+            bwd_disp.download_tensor(cv1_bwd.value().grad_beta, db_tmp);
+            if (cv1_->bn->dgamma.size() == cv1_->bn->gamma.size()) {
+                std::fill(cv1_->bn->dgamma.begin(), cv1_->bn->dgamma.end(), 0.0f);
+                std::fill(cv1_->bn->dbeta.begin(), cv1_->bn->dbeta.end(), 0.0f);
+            } else {
+                cv1_->bn->dgamma.assign(cv1_->bn->gamma.size(), 0.0f);
+                cv1_->bn->dbeta.assign(cv1_->bn->beta.size(), 0.0f);
+            }
+            for (size_t k = 0; k < cv1_->bn->dgamma.size() && k < dg_tmp.size(); ++k) cv1_->bn->dgamma[k] += dg_tmp[k];
+            for (size_t k = 0; k < cv1_->bn->dbeta.size() && k < db_tmp.size(); ++k) cv1_->bn->dbeta[k] += db_tmp[k];
+        }
         result.conv_grads[idx_cv1] = std::move(cv1_grad);
 
         result.grad_input = std::move(cv1_bwd.value().grad_input);

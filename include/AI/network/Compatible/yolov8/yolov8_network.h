@@ -2500,6 +2500,20 @@ yolov8_network::forward_gpu_sequential(
                 
                 aligned_vector<float> layer_output;
                 bool gpu_data_ready = false;  // GPU成功直接保存gpu_data，跳过saved_layer_outputs_+re-upload
+
+                // 【统一 forward 输入自获取】设备一致性 + 最少传输：
+                // gpu_data 无效（前层为 CPU fallback 或 GPU 输出未传递）时，自行复用前层 GPU buffer。
+                // 前层是 GPU 成功层 → 数据在 fwd_output_gpu_cache_[li-1]，直接复用（零上传零下载）；
+                // 前层确为 CPU 层（无 GPU buffer）→ 保持无效，交由下方 get_cpu_input 从 saved 读取。
+                // 与 CONV/SPPF 分支的同款逻辑对齐，消除 UPSAMPLE/C2F 对"前层 GPU 却回退 CPU"的浪费。
+                if (!gpu_data.ok() && li > 0) {
+                    auto prev_it = fwd_output_gpu_cache_.find(li - 1);
+                    if (prev_it != fwd_output_gpu_cache_.end()) {
+                        gpu_data = mylib::result<AI::network::gpu::gpu_tensor, AI::network::network_error>::success(prev_it->second);
+                        print(MES::_log, "[fwd_gpu_seq] 非CONV层[{}] 自行复用 layer[{}] GPU buffer", li, li - 1);
+                    }
+                }
+
                 switch (layer.type) {
                     case layer_type::C2F: {
                         auto c2f = std::static_pointer_cast<layers::c2f_layer>(layer.layer_ptr);
@@ -3246,15 +3260,35 @@ inline void yolov8_network::backward_sequential(
                                     print(MES::_war, "[backward_seq] CONV[{}] Activation backward 失败: {}", li, act_r.error_string());
                                 } else {
                                     // 2. BN backward（输入 = gemm_pre_bn，batch stats；输出 = GEMM 输出的梯度）
+                                    //    同时通过 out 参数取回 γ/β 梯度（GPU 常驻路径此前丢弃，导致
+                                    //    BN 参数冻结；此处请求后下载累加，与 CPU bn->backward 语义对齐）
                                     auto g_it = weights_gpu_cache_.find(li + 20000);
+                                    AI::network::gpu::gpu_tensor grad_gamma_buf, grad_beta_buf;
                                     auto bn_r = bwd_disp.dispatch_bn_backward_gpu(
                                         conv->gemm_pre_bn_gpu, act_r.value(), g_it->second,
                                         conv->bn->mean_gpu, conv->bn->var_gpu,
                                         batch_size, conv->out_channels,
-                                        conv->output_height * conv->output_width, conv->bn->epsilon);
+                                        conv->output_height * conv->output_width, conv->bn->epsilon,
+                                        &grad_gamma_buf, &grad_beta_buf);
                                     if (!bn_r.ok()) {
                                         print(MES::_war, "[backward_seq] CONV[{}] BN backward 失败: {}", li, bn_r.error_string());
                                     } else {
+                                        // 下载 γ/β 梯度并累加到 BN（与 CPU 路径一致：norm_layer.cpp 清零+累加）
+                                        if (conv->bn && grad_gamma_buf.buffer) {
+                                            std::vector<float> dg_tmp, db_tmp;
+                                            bwd_disp.download_tensor(grad_gamma_buf, dg_tmp);
+                                            bwd_disp.download_tensor(grad_beta_buf, db_tmp);
+                                            if (conv->bn->dgamma.size() == conv->bn->gamma.size()) {
+                                                std::fill(conv->bn->dgamma.begin(), conv->bn->dgamma.end(), 0.0f);
+                                                std::fill(conv->bn->dbeta.begin(), conv->bn->dbeta.end(), 0.0f);
+                                            } else {
+                                                conv->bn->dgamma.assign(conv->bn->gamma.size(), 0.0f);
+                                                conv->bn->dbeta.assign(conv->bn->beta.size(), 0.0f);
+                                            }
+                                            for (size_t k = 0; k < conv->bn->dgamma.size() && k < dg_tmp.size(); ++k) conv->bn->dgamma[k] += dg_tmp[k];
+                                            for (size_t k = 0; k < conv->bn->dbeta.size() && k < db_tmp.size(); ++k) conv->bn->dbeta[k] += db_tmp[k];
+                                            print(MES::_log, "[backward_seq] CONV[{}] BN γ/β 梯度累加 (size={})", li, conv->bn->dgamma.size());
+                                        }
                                         grad_for_conv = std::move(bn_r.value());
                                         grad_for_conv_ok = true;
                                     }

@@ -109,6 +109,15 @@ public:
         int channels, int height, int width,
         int pool_size, int stride, int out_height, int out_width
     );
+
+    // 按通道切 tensor（GPU concat 反传的基本算子）
+    // 把 data_in 中 [start_ch, start_ch+num_ch) 通道段拷贝到新 buffer 并返回
+    // 供 SPPF 4 路 concat 反传（grad_concat → grad_cv1_out/pool1/pool2/pool3）
+    result<gpu_tensor> dispatch_split_channels_gpu(
+        const gpu_tensor& input,
+        int total_channels, int elements_per_channel,
+        int start_channel, int num_channels
+    );
     
     // Activation backward GPU 常驻版（原地 grad_input）
     // 【输入语义】input 必须是激活后输出 y（与 CPU activate_der(y) 一致，
@@ -128,7 +137,9 @@ public:
         const gpu_tensor& mean,
         const gpu_tensor& var,
         int batch, int channels, int spatial_size,
-        float epsilon
+        float epsilon,
+        gpu_tensor* out_grad_gamma = nullptr,
+        gpu_tensor* out_grad_beta = nullptr
     );
 
     // 分解式 conv backward：Activation backward → BN backward → Conv backward
@@ -141,6 +152,9 @@ public:
         gpu_tensor grad_input;
         gpu_tensor grad_weights;
         gpu_tensor grad_bias;
+        // BN γ/β 梯度（GPU 常驻链此前丢弃，导致 BN 参数冻结；经 BN backward 透传出）
+        gpu_tensor grad_gamma;
+        gpu_tensor grad_beta;
     };
     result<decomposed_conv_backward_gpu_result> dispatch_conv_backward_decomposed_gpu(
         const gpu_tensor& conv_input,
@@ -1491,6 +1505,53 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_maxpool_backward_gpu
     return result<gpu_tensor>::success(std::move(grad_in_buf));
 }
 
+inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_split_channels_gpu(
+    const gpu_tensor& input,
+    int total_channels, int elements_per_channel,
+    int start_channel, int num_channels) {
+
+    // 目标 buffer 大小 = num_channels * elements_per_channel
+    size_t out_size = static_cast<size_t>(num_channels) * elements_per_channel;
+    gpu_tensor out_buf = device_mgr_->create_buffer(out_size);
+    if (auto r = device_mgr_->upload_to_gpu(out_buf); !r.ok()) {
+        return result<gpu_tensor>::failure(r.error());
+    }
+
+    // 安全：buffer 无效时从 host_data 重传
+    gpu_tensor input_local;
+    const gpu_tensor* in_ref = &input;
+    if (!input.buffer || input.buffer == 0) {
+        input_local = device_mgr_->create_buffer(input.host_data.size());
+        input_local.host_data = input.host_data;
+        device_mgr_->upload_to_gpu(input_local);
+        in_ref = &input_local;
+    }
+    gpu_tensor& in_mut = const_cast<gpu_tensor&>(*in_ref);
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+    };
+
+    auto ok = execute_shader(shaders::get_split_tensor_shader(), "split_tensor",
+        {static_cast<uint32_t>(total_channels * elements_per_channel),
+         static_cast<uint32_t>(total_channels),
+         static_cast<uint32_t>(elements_per_channel),
+         static_cast<uint32_t>(start_channel),
+         static_cast<uint32_t>(num_channels)},
+        bindings, {&in_mut, &out_buf},
+        rhi::compute_dispatch_dims::from_global(
+            static_cast<uint32_t>(out_size), 256), 256);
+
+    if (!ok.ok()) {
+        print(MES::_war, "<GPU_SPLIT> split_tensor失败: {}", ok.error_string());
+        stats_.cpu_fallbacks++;
+        return result<gpu_tensor>::failure(network_error::gpu_error);
+    }
+    stats_.total_dispatches++;
+    return result<gpu_tensor>::success(std::move(out_buf));
+}
+
 inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_activation_backward_gpu(
     const gpu_tensor& input,
     const gpu_tensor& grad_output,
@@ -1559,7 +1620,9 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_bn_backward_gpu(
     const gpu_tensor& mean,
     const gpu_tensor& var,
     int batch, int channels, int spatial_size,
-    float epsilon) {
+    float epsilon,
+    gpu_tensor* out_grad_gamma,
+    gpu_tensor* out_grad_beta) {
 
     int element_count = batch * channels * spatial_size;
 
@@ -1648,6 +1711,12 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_bn_backward_gpu(
     print(MES::_log, "<GPU_BNBWD> dispatch 完成");
     stats_.total_tiles += tiles.size();
     stats_.total_dispatches += tiles.size();
+
+    // 返回到调用方：仅当调用方通过 out_grad_gamma/out_grad_beta 请求时才移出，
+    // 否则保持原行为（γ/β buffer 随之析构，不额外下载）。
+    if (out_grad_gamma) *out_grad_gamma = std::move(grad_gamma_buf);
+    if (out_grad_beta)  *out_grad_beta  = std::move(grad_beta_buf);
+
     return result<gpu_tensor>::success(std::move(grad_in_buf));
 }
 
@@ -1683,11 +1752,14 @@ gpu_backward_dispatcher::dispatch_conv_backward_decomposed_gpu(
           grad_act.value().buffer ? (void*)grad_act.value().buffer.get() : nullptr, grad_act.value().host_data.size());
 
     // 2. BN backward: grad_act → grad_bn_input（需要 BN 输入 = bn_input + batch stats）
+    //    通过 out 参数取回 γ/β 梯度（decomposed 链透传到调用方，C2F 层据此更新 BN 参数）
     print(MES::_log, "<DECOMPOSED_BWD> [2/3] BN backward 开始, bn_input buffer={} host_size={}",
           bn_input.buffer ? (void*)bn_input.buffer.get() : nullptr, bn_input.host_data.size());
+    AI::network::gpu::gpu_tensor gamma_grad_buf, beta_grad_buf;
     auto grad_bn = dispatch_bn_backward_gpu(
         bn_input, grad_act.value(), gamma, mean, var,
-        batch, out_channels, height * width, bn_epsilon);
+        batch, out_channels, height * width, bn_epsilon,
+        &gamma_grad_buf, &beta_grad_buf);
     if (!grad_bn.ok()) {
         print(MES::_err, "<DECOMPOSED_BWD> [2/3] BN backward 失败!");
         return result<decomposed_conv_backward_gpu_result>::failure(grad_bn.error());
@@ -1716,6 +1788,8 @@ gpu_backward_dispatcher::dispatch_conv_backward_decomposed_gpu(
     result.grad_input = std::move(conv_r.value().grad_input);
     result.grad_weights = std::move(conv_r.value().grad_weights);
     result.grad_bias = std::move(conv_r.value().grad_bias);
+    result.grad_gamma = std::move(gamma_grad_buf);
+    result.grad_beta = std::move(beta_grad_buf);
     return AI::network::result<decomposed_conv_backward_gpu_result>::success(std::move(result));
 }
 
