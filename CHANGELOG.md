@@ -2,8 +2,23 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.6
-**更新日期**: 2026-08-22
+**最新版本**: 1.14.7
+**更新日期**: 2026-08-24
+
+---
+
+## [1.14.7] - 2026-08-24
+
+### 🐛 ai_cli 终端 UI 交互修复 + 训练参数持久化
+
+- **训练参数持久化**：`frontend_send_train()` 启动时从 `res/train_models.config`（JSON）加载上次配置，编辑后自动保存，用户无需每次从头配置全部参数。
+- **device 参数选择列表**：`device` 字段改为弹出选择菜单（`cpu` / `rhi-gl` / `rhi-dx`），方向键选择，不再需要手动拼写。
+- **训练参数配置菜单返回按钮**：新增「← 返回主菜单」选项，ESC 也可返回主菜单。
+- **终端 UI 长按按键崩溃修复**（`terminal_ui.h`）：移除 `ENABLE_VIRTUAL_TERMINAL_INPUT`，该标志将方向键翻译为 VT 转义序列（`\x1b[A`），与 `_getch()` 的传统 `0/0xE0` 扫描码前缀冲突，导致长按方向键时按键解析混乱甚至崩溃。
+- **终端 UI 输入框不可见修复**（`text_input.h`）：`text_input::run()` 渲染循环从阻塞式 `_getch()` 改为非阻塞 `ReadConsoleInput`（`read_key_nowait()`），渲染循环以 ~60fps 持续刷新，光标闪烁正常，输入框不再消失。
+- **控制台输入过滤**（`terminal_ui.h`）：禁用 `ENABLE_MOUSE_INPUT` / `ENABLE_WINDOW_INPUT`，防止非键盘事件干扰输入检测；`read_key()` 过滤不可打印控制字符。
+- **新增 `read_key_nowait()`**：基于 `PeekConsoleInput` + `ReadConsoleInput` 的非阻塞按键读取，与 `kbhit()` 使用同一层输入 API，避免 `_getch()` 与控制台 API 读取不同缓冲区导致的同步问题。
+- ✅ **验证**：编译通过；训练参数配置菜单功能正常（返回按钮、device 选择列表、参数持久化）。
 
 ---
 
