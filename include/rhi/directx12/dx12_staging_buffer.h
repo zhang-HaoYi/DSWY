@@ -526,9 +526,17 @@ namespace directx12 {
             desc.type = buffer_type::storage;
             desc.usage = buffer_usage::storage_buffer;
             desc.staging_type = staging_buffer_type::bidirectional;
-            auto* buf = new dx12_staging_buffer(m_device, desc);
-            ++m_created_count;
-            return buf;
+            try {
+                auto* buf = new dx12_staging_buffer(m_device.Get(), desc);
+                ++m_created_count;
+                return buf;
+            } catch (const rhi_error& e) {
+                // 显存分配失败（如 E_OUTOFMEMORY，check_hresult 抛 rhi_error）：
+                // 打印错误并返回 nullptr，由 acquire 的告警分支转成可诊断的空 buffer，
+                // 而非未处理异常直接终止进程
+                print(MES::_err, "<DX12_Buffer_Pool> 显存分配失败: " + std::string(e.what()));
+                return nullptr;
+            }
         }
 
         // 归还底层缓冲到 pending 延迟退役队列（标记当前提交序号）
@@ -538,7 +546,9 @@ namespace directx12 {
             m_pending.push_back({raw, m_submit_seq});
         }
 
-        ID3D12Device* m_device;
+        // 设备句柄自持（ComPtr AddRef）：池内缓冲析构（删除 COM 资源）需要设备存活，
+        // 自持引用使生命周期不再依赖 gpu_backend 成员声明顺序，调整顺序亦无悬垂风险
+        Microsoft::WRL::ComPtr<ID3D12Device> m_device;
         // 空闲表：key = 缓冲字节数（4 字节对齐），同尺寸复用、跨尺寸不互借
         std::unordered_map<size_t, std::vector<dx12_staging_buffer*>> m_free;
         // pending 延迟退役队列：release_seq 为归还时的提交序号

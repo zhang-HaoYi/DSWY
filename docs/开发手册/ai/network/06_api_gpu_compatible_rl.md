@@ -666,7 +666,7 @@ AI 模块最终接入 DX12，DX12 侧此前 `dx12_buffer_pool` 是占位（acqui
 
 - **DX12 GLSL→HLSL 翻译器不完善**：`uniform`/`layout(std430...)` 行报 DXC error X3000（test_rhi_dx12 的 vector_add/grayscale 两个既有用例因比失败）。DX12 计算着色器测试应**直接写 HLSL**（RWStructuredBuffer + [numthreads] + SV_DispatchThreadID，参照 test_rhi_dx12 的 direct_hlsl/write_constant_only）
 - **静态库改动需显式重建消费目标**：只重建 test_dx12_buffer_pool 后 test_all_gpu.exe 仍链接旧 lib——验证前显式重建消费目标
-- **acquire OOM 分支不可达**（潜在死代码）：`new dx12_staging_buffer` 内部 check_hresult 在资源创建失败时 throw rhi_error 直接穿出，obtain_raw 从不返回 nullptr——acquire 的空 buffer 告警分支实际不可达（GL 侧是 OOM 返回空 buffer，语义不一致，规格未强制，后续可清理）
+- **acquire OOM 分支已修复**：`new dx12_staging_buffer` 资源创建失败（check_hresult 抛 rhi_error）已包 try/catch 转返回 nullptr，显存耗尽走可诊断的空 buffer 告警路径；池设备句柄改 `ComPtr<ID3D12Device>` 自持（不依赖成员声明顺序）；新增显式 release + 统计口径测试用例（4/4 通过）
 - **析构顺序约定**：池持有裸 `ID3D12Device*`，当前所有销毁路径安全（gpu_backend 成员声明顺序 m_buffer_pool 最后→最先析构；shutdown 先 reset 池再释放上下文；测试 teardown 先 pool 后 context）。若未来把池成员提到 context 之前声明会悬垂，注意保持
 
 ---

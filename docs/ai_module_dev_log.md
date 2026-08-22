@@ -1033,4 +1033,4 @@ AI 模块最终接入 DX12 的 RHI 基础设施铺路：DX12 侧 `dx12_buffer_po
 
 - **DX12 GLSL→HLSL 翻译器不完善**（uniform/std430 行报 DXC X3000）——DX12 计算着色器直接写 HLSL
 - 静态库改动需显式重建消费测试目标（否则 exe 链接旧 lib 验证假象）
-- acquire OOM 分支不可达（check_hresult 异常穿出，obtain_raw 不返回 nullptr）——潜在死代码，后续可清理
+- acquire OOM 分支已修复（try/catch 转返回 nullptr）+ 池设备句柄 ComPtr 自持 + 新增显式 release 测试用例（4/4 通过）

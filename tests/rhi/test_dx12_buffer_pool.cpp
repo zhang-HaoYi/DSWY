@@ -166,6 +166,54 @@ DEBUG_TEST_F(dx12_buffer_pool_fixture, multi_size_buckets) {
     d = {};
 }
 
+// 用例4：显式 release 路径 + 统计口径守恒
+//   - 显式调用 pool_->release(t)（而非仅靠 gpu_tensor 析构）→ 入 pending 延迟退役队列
+//   - retire 后统计守恒：free_count / total_bytes / created_count / reused_count 符合预期
+//   - stats_summary() 非空且包含 created/reused/pending/free 关键字
+DEBUG_TEST_F(dx12_buffer_pool_fixture, explicit_release_and_stats) {
+    if (!gpu_ready_) return;
+
+    const size_t base_created = pool_->created_count();
+    const size_t base_reused = pool_->reused_count();
+    const size_t base_bytes = pool_->total_bytes();
+
+    // acquire 1 块 → created +1
+    auto a = pool_->acquire(MB);
+    DEBUG_EXPECT_TRUE(!!a.buffer);
+    if (!a.buffer) return;
+    rhi::buffer* ra = a.buffer.get();
+    DEBUG_EXPECT_EQ(pool_->created_count(), base_created + 1u);
+
+    // 显式 release（非仅靠析构）→ 缓冲入 pending 延迟退役队列。
+    // 注意：release 按值传参，必须 std::move 转移所有权（拷贝传参会保留 a 自身
+    // 引用，缓冲不会真正回池——语义与 test_gl_command_batch 的 release 用法一致）
+    pool_->release(std::move(a));
+    DEBUG_EXPECT_EQ(pool_->pending_count(), 1u);
+    DEBUG_EXPECT_TRUE(!a.buffer);          // 移动后句柄已空
+    DEBUG_EXPECT_EQ(pool_->free_count(), 0u);  // 未 retire 前不可复用
+
+    // retire 后：缓冲退回空闲表，统计守恒
+    pool_->retire_until(pool_->current_submit_seq());
+    DEBUG_EXPECT_EQ(pool_->pending_count(), 0u);
+    DEBUG_EXPECT_EQ(pool_->free_count(), 1u);
+    DEBUG_EXPECT_EQ(pool_->total_bytes(), base_bytes + MB);  // 1MB 缓冲仍在池内
+
+    // 同尺寸 re-acquire → 命中复用：reused +1、created 不变
+    auto b = pool_->acquire(MB);
+    DEBUG_EXPECT_EQ(b.buffer.get(), ra);
+    DEBUG_EXPECT_EQ(pool_->created_count(), base_created + 1u);
+    DEBUG_EXPECT_EQ(pool_->reused_count(), base_reused + 1u);
+    b = {};
+
+    // stats_summary() 非空且包含统计关键字
+    const std::string stats = pool_->stats_summary();
+    DEBUG_EXPECT_TRUE(!stats.empty());
+    DEBUG_EXPECT_TRUE(stats.find("created") != std::string::npos);
+    DEBUG_EXPECT_TRUE(stats.find("reused") != std::string::npos);
+    DEBUG_EXPECT_TRUE(stats.find("pending") != std::string::npos);
+    DEBUG_EXPECT_TRUE(stats.find("free") != std::string::npos);
+}
+
 // 主函数：解析框架参数并运行全部用例
 int main(int argc, char** argv) {
     auto config = debug::test::init(&argc, argv);
