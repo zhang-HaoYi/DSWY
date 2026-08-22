@@ -2,7 +2,7 @@
 # ai-cli 配套命令行工具（独立构建单元）
 #
 # - 通过 ai_cli 主 CMake 的 add_subdirectory 挂载，随主工程一起编译
-# - 输出到主程序生成目录下的 tools 子目录：${CMAKE_BINARY_DIR}/bin/tools
+# - 输出到 examples/ai_cli/tools/ 下，与主程序同级目录
 # - 仅依赖本库模块（mylib_ai_network / mylib_message），无第三方依赖
 #
 # 若希望作为独立工程单独构建，可用：
@@ -74,4 +74,14 @@ set_target_properties(${TRAIN_TOOLS_NAME} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/examples/ai_cli/tools"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/examples/ai_cli/Debug/tools"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/examples/ai_cli/Release/tools"
+)
+
+# 复制 tools/res/ 运行时目录结构到输出目录
+# 训练工具运行时需要 res/bin/、res/datasets/、res/models/、res/tmp/ 等子目录
+add_custom_command(TARGET ${TRAIN_TOOLS_NAME} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res/bin"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res/datasets"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res/models"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res/tmp"
+    COMMENT "创建 tools/res/ 运行时目录结构"
 )
