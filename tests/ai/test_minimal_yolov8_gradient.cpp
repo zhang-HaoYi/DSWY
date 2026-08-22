@@ -8,9 +8,9 @@
 //       → Detect(num_classes=10)
 // 输入: 1×3×32×32  Loss: MSE
 
-#include "../include/AI/network/layers/conv_layer.h"
-#include "../include/AI/network/Compatible/yolov8/layers/c2f_layer.h"
-#include "../include/AI/network/Compatible/yolov8/layers/detect_head.h"
+#include "../../include/AI/network/layers/conv_layer.h"
+#include "../../include/AI/network/Compatible/yolov8/layers/c2f_layer.h"
+#include "../../include/AI/network/Compatible/yolov8/layers/detect_head.h"
 #include <cstdio>
 #include <cmath>
 #include <random>

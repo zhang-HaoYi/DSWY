@@ -1,7 +1,7 @@
 // test_conv_backward.cpp — 数值梯度验证单个 conv2d backward
 // 排除 C2f 复杂性，直接验证 conv2d_layer::backward 是否正确
 
-#include "../include/AI/network/layers/conv_layer.h"
+#include "../../include/AI/network/layers/conv_layer.h"
 #include <cmath>
 #include <cstdio>
 #include <random>

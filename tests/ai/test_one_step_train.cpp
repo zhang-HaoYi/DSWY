@@ -1,6 +1,6 @@
 // test_one_step_train.cpp — 单步训练验证：手动前向+手动loss+手动 backward+权重更新
 // 验证整个训练链路是否正确
-#include "../include/AI/network/layers/conv_layer.h"
+#include "../../include/AI/network/layers/conv_layer.h"
 #include <cmath>
 #include <cstdio>
 #include <random>

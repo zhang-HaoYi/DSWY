@@ -10,10 +10,10 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include <debug/test.hpp>
-#include "../include/UI/Terminal/terminal_ui.h"
-#include "../include/UI/Terminal/control/text_input.h"
-#include "../include/UI/Terminal/control/interactive_menu.h"
-#include "../include/message/print.hpp"
+#include "../../include/UI/Terminal/terminal_ui.h"
+#include "../../include/UI/Terminal/control/text_input.h"
+#include "../../include/UI/Terminal/control/interactive_menu.h"
+#include "../../include/message/print.hpp"
 #include <string>
 #include <sstream>
 #include <iostream>

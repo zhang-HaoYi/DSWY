@@ -1,5 +1,5 @@
 // test_conv_debug2.cpp — 比较设置 vs 不设置 full_output 的 backward 结果
-#include "../include/AI/network/layers/conv_layer.h"
+#include "../../include/AI/network/layers/conv_layer.h"
 #include <cmath>
 #include <cstdio>
 #include <random>

@@ -1,134 +1,118 @@
 # MyLib 测试目录
 
-本目录包含所有模块的测试程序，使用 `debug::test` 框架统一运行。
+本目录按功能模块分目录组织所有测试程序，使用 `debug::test` 框架统一运行。
 
 ## 目录结构
 
 ```
 tests/
-├── test_yolov8.cpp                  # YOLOv8 GPU 训练完整测试
-├── test_yolov8_backward_check.cpp   # YOLOv8 反向传播轻量验证
-├── test_ai_network.cpp              # AI 网络基础测试
-├── test_ndjson.cpp                  # NDJSON 数据集加载测试
-└── ...                              # 其他模块测试
+├── CMakeLists.txt        # 顶层配置：共享辅助函数 + 按模块引入子目录
+├── ai/                   # AI 网络/GPU/卷积/YOLOv8/训练/DAG/模型保存测试
+│   └── CMakeLists.txt    # test_ai 聚合目标
+├── message/              # 消息系统测试
+├── runtime/              # 运行时/线程池/内存池测试
+├── network/              # 网络库测试
+├── communication/        # 通信模块测试（adb/python/ffmpeg/docker 等）
+├── parser/               # 解析器测试
+├── ui/                   # UI 模块测试（终端 UI + Window UI + HTML 布局）
+├── rhi/                  # RHI 渲染后端/WebUI 测试
+├── cv/                   # 计算机视觉测试
+├── mycloud/              # my-cloud 私有云系统测试
+├── core/                 # 基础模块测试（config/argparse/id/file）
+├── misc/                 # 独立测试
+└── release/              # 可执行程序输出目录（按模块分子目录）
+    ├── ai/
+    ├── message/
+    └── ...
 ```
 
-## 测试程序说明
+## 编译方式
 
-### test_yolov8_backward_check - YOLOv8 反向传播轻量验证
+项目使用 CMake + Visual Studio 生成器（多配置）。测试由 `MYLIB_BUILD_TESTS=ON` 控制。
 
-**功能**：从 `test_yolov8` 中拆分出的轻量反向传播验证程序，不依赖数据集和 RHI/GPU 后端，快速验证 YOLOv8 网络在一次前向-反向-更新后权重是否发生变化。
+### 一键编译 AI 模块全部测试
 
-**用法**：
 ```bash
-test_yolov8_backward_check [yaml_path]
+cmake --build build --config Release --target test_ai
 ```
 
-**参数**：
-- `yaml_path`: YOLOv8 网络配置文件路径（默认：`E:\文档\work_space\C++\My_lib\res\yolov8.yaml`）
+`test_ai` 是 AI 模块的统一聚合目标，会编译 `tests/ai` 目录下的全部测试程序。
 
-**验证内容**：
-- 使用真实 `yolov8.yaml` 构建网络
-- 输入尺寸 320x320，batch=1
-- 前向传播后构造均匀初始梯度（0.01）
-- 调用 `backward_dag()` + `weight_update_dag()`
-- 断言：参数更新量 `sum_abs_diff > 1e-6`，等效 `|dw| > 1e-3`，无 NaN/Inf
+### 按测试名称选择性编译单个测试
 
-**测试结果示例**：
-| 指标 | 数值 |
-|------|------|
-| 参数总量 | 49,468,160 |
-| 更新前后绝对差之和 | 0.071681 |
-| 等效 \|dw\| 之和 | 71.680588 |
-| 结果 | PASS |
+```bash
+# 仅编译单个测试（其余测试目标不参与构建）
+cmake --build build --config Release --target test_yolov8
+cmake --build build --config Release --target test_model_save
+cmake --build build --config Release --target test_message
+```
+
+通过 `--target <测试目标名>` 即可实现指定测试名称的单独编译。
+
+### 编译其他模块测试
+
+其他模块的测试目标同样以目标名编译：
+
+```bash
+cmake --build build --config Release --target test_message   # message 模块
+cmake --build build --config Release --target test_runtime   # runtime 模块
+cmake --build build --config Release --target test_parser    # parser 模块
+```
+
+## 输出路径
+
+所有测试可执行程序统一输出至 `tests/release/<模块名>`：
+
+- AI 模块测试 → `tests/release/ai/`
+- 消息系统测试 → `tests/release/message/`
+- 其他模块依此类推
+
+各模块的输出目录在对应模块的 `CMakeLists.txt` 中通过
+`CMAKE_RUNTIME_OUTPUT_DIRECTORY_<CONFIG>` 统一设置。
+
+## 运行测试
+
+```bash
+# 使用 CTest 运行全部测试
+cd build
+ctest
+
+# 或直接运行单个测试程序
+./tests/release/ai/test_yolov8.exe --rhi_dx
+./tests/release/runtime/test_runtime_integration.exe
+```
+
+## 常用测试说明
 
 ### test_yolov8 - YOLOv8 GPU 训练完整测试
 
-**功能**：测试 YOLOv8 模块的 GPU 训练能力，包括 NDJSON 数据加载、多后端训练、损失曲线生成、可视化。
+测试 YOLOv8 模块的 GPU 训练能力，包括 NDJSON 数据加载、多后端训练、损失曲线生成、可视化。
 
 **用法**：
 ```bash
 test_yolov8 [--cpu] [--rhi_gl] [--rhi_dx] [ndjson_path]
 ```
 
-**参数**：
-- `--cpu`: 使用 CPU 后端（实际使用 DirectX12 GPU，auto_fallback=true）
-- `--rhi_gl`: 使用 OpenGL RHI 后端
-- `--rhi_dx`: 使用 DirectX12 RHI 后端
-- `ndjson_path`: NDJSON 训练数据路径（默认：`e:\下载\puss-anime.ndjson`）
+### test_yolov8_backward_check - YOLOv8 反向传播轻量验证
 
-**训练配置**：
-- 轮数：50
-- 批次：16
-- 学习率：0.001
-- 优化器：Adam
-- 调度器：Cosine Annealing
+从 `test_yolov8` 中拆分出的轻量反向传播验证程序，不依赖数据集和 RHI/GPU 后端。
 
-**网络结构**（MLP，8层）：
-```
-输入: 3 (image_id, width, height)
-├─ Layer 0: 3 → 64   (ReLU)
-├─ Layer 1: 64 → 128  (ReLU)
-├─ Layer 2: 128 → 256 (ReLU)
-├─ Layer 3: 256 → 128 (ReLU)
-├─ Layer 4: 128 → 64  (ReLU)
-├─ Layer 5: 64 → 32   (ReLU)
-├─ Layer 6: 32 → 16   (ReLU)
-└─ Layer 7: 16 → 5    (输出)
-输出: 5 (category_id, x_min, y_min, w, h)
+**用法**：
+```bash
+test_yolov8_backward_check [yaml_path]
 ```
 
-**输出文件**：
-```
-build/tests/Debug/training_results/<backend>/
-├── YOLOv8_MLP_<backend>_loss_curve.png  # 损失曲线图（PNG）
-├── YOLOv8_MLP_<backend>_loss_curve.bmp  # 损失曲线图（BMP）
-├── YOLOv8_MLP_<backend>_history.csv      # 训练历史数据
-└── visualize/
-    └── result_*.bmp                       # 前3张图像可视化
-```
+### test_model_save - 模型保存格式独立测试
 
-**标签检出格式**：
-```
-===== 检出标签 =====
-[1] 类别=1, 置信度=1.00(GT), bbox=(0.709,0.726,0.058,0.080)
-    像素坐标: (726,743) -> (786,825)
-```
+YAML 加载 + `.pt`/`.json` 保存验证。
 
-**测试结果示例**（DirectX12 后端，50轮）：
-| 指标 | 数值 |
-|------|------|
-| 起始Loss | 0.134 |
-| 最终Loss | 0.015 |
-| 最小Loss | 0.012 (Epoch 27) |
-| 总耗时 | 7.5秒 |
+### test_dx12_buffer_pool - DX12 显存缓冲池测试
+
+验证 DX12 缓冲池三要素：acquire→release→retire→acquire 复用同一 buffer；release 未 retire 不得复用；多尺寸各归各组。
 
 ### test_rhi_buffer_pool - RHI 显存缓冲池测试（OpenGL）
 
-验证 GL 缓冲池三要素：acquire→release→retire→acquire 复用同一 buffer（代次递增）；release 未 retire 不得复用（提交序号门控）；1KB/1MB/16MB 多尺寸各归各桶。GPU 不可用时用例 SKIP。
-
-### test_dx12_buffer_pool - RHI 显存缓冲池测试（DirectX12）
-
-验证 DX12 缓冲池三要素：acquire→release→retire→acquire 复用同一 buffer；release 未 retire 不得复用（提交序号门控）；多尺寸各归各组（精确尺寸分组，4 字节对齐）。直接初始化 DX12 上下文（无窗口，GPU 失败自动回退 WARP），初始化失败用例 SKIP 而非失败。真实 GPU 上 3/3 通过。
-
-### test_ndjson - NDJSON 数据集加载测试
-
-测试 NDJSON 格式训练数据加载、COCO 格式转换、图像下载功能。
-
-### test_ai_network - AI 网络基础测试
-
-测试神经网络基础功能：前向传播、反向传播、权重更新。
-
-## 运行所有测试
-
-```bash
-# 使用 CTest
-cd build
-ctest
-
-# 或单独运行
-./tests/Debug/test_yolov8.exe --rhi_dx
-```
+验证 GL 缓冲池三要素：acquire→release→retire→acquire 复用；release 未 retire 不得复用；多尺寸各归各桶。
 
 ## 依赖关系
 

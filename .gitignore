@@ -3,6 +3,7 @@ build/
 build-linux/
 out/
 cmake-build-*/
+tests/release/
 
 # IDE files
 .vscode/

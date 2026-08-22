@@ -9,8 +9,8 @@
  */
 
 #include <debug/test.hpp>
-#include "../include/UI/Terminal/control/spinner.h"
-#include "../include/UI/Terminal/canvas.h"
+#include "../../include/UI/Terminal/control/spinner.h"
+#include "../../include/UI/Terminal/canvas.h"
 
 #include <string>
 

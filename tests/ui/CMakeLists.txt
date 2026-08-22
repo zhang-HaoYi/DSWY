@@ -1,0 +1,117 @@
+# ==============================================================================
+# UI 模块测试（终端 UI + Window UI + HTML 布局）
+# 可执行程序统一输出至 tests/release/ui
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 统一输出至 tests/release/ui
+# ------------------------------------------------------------------------------
+foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_SOURCE_DIR}/tests/release/ui")
+endforeach()
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/release/ui")
+
+# 终端 UI 测试
+mylib_add_simple_test(test_terminal_ui debug_test message)
+
+# 终端 UI 控件测试（重构后使用 debug::test 框架）
+mylib_add_simple_test(test_terminal_spinner  debug_test message)
+mylib_add_simple_test(test_terminal_list_view  debug_test message)
+mylib_add_simple_test(test_terminal_tree_view  debug_test message)
+
+# 统一控件树（控件文本）模块测试
+mylib_add_executable(
+    NAME test_ui_widget_tree
+    SOURCES test_ui_widget_tree.cpp
+    DEPENDS ui_core debug_test
+)
+add_test(NAME test_ui_widget_tree COMMAND test_ui_widget_tree)
+
+# 终端 UI HTML 控件文本解析测试
+mylib_add_executable(
+    NAME test_terminal_html
+    SOURCES test_terminal_html.cpp
+    DEPENDS ui_core message debug_test
+)
+add_test(NAME test_terminal_html COMMAND test_terminal_html)
+
+# 终端 UI HTML 控件文本解析 —— 可视化（文本快照）验证
+mylib_add_executable(
+    NAME test_terminal_html_visual
+    SOURCES test_terminal_html_visual.cpp
+    DEPENDS ui_core message debug_test
+)
+add_test(NAME test_terminal_html_visual COMMAND test_terminal_html_visual)
+
+# 主题切换与动画兼容性测试
+mylib_add_executable(
+    NAME test_theme_animation
+    SOURCES test_theme_animation.cpp
+    DEPENDS ui_core debug_test
+)
+add_test(NAME test_theme_animation COMMAND test_theme_animation)
+
+# Window UI 统一流式测试程序
+mylib_add_executable(
+    NAME test_window_ui
+    SOURCES test_window_ui.cpp
+    DEPENDS ui_core message
+)
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_link_libraries(test_window_ui PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+    )
+    target_compile_definitions(test_window_ui PRIVATE MYLIB_UI_SDL2_ENABLED)
+elseif(TARGET mylib_ui_rhi)
+    target_link_libraries(test_window_ui PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+    )
+    target_compile_definitions(test_window_ui PRIVATE MYLIB_UI_RHI_ENABLED)
+endif()
+add_test(NAME test_window_ui COMMAND test_window_ui)
+
+# Dock 停靠系统测试
+mylib_add_executable(
+    NAME test_dock_system
+    SOURCES test_dock_system.cpp
+    DEPENDS ui_core message debug_test
+)
+add_test(NAME test_dock_system COMMAND test_dock_system)
+
+# Window UI HTML 文本化布局保存/加载器测试
+mylib_add_executable(
+    NAME test_ui_html_layout
+    SOURCES test_ui_html_layout.cpp
+    DEPENDS ui_core debug_test
+)
+add_test(NAME test_ui_html_layout COMMAND test_ui_html_layout)
+
+# Window UI HTML 布局可视化测试（默认命令行，--visual 打开真实窗口）
+mylib_add_executable(
+    NAME test_ui_html_visual
+    SOURCES test_ui_html_visual.cpp
+    DEPENDS ui_core debug_test
+)
+if(TARGET mylib_ui_sdl2)
+    target_link_libraries(test_ui_html_visual PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+    )
+endif()
+add_test(NAME test_ui_html_visual COMMAND test_ui_html_visual)
+
+# HTML + JS 动画绑定测试（条件编译）
+if(MYLIB_PARSER_ENABLE_JS)
+    mylib_add_executable(
+        NAME test_ui_html_js_animation
+        SOURCES test_ui_html_js_animation.cpp
+        DEPENDS parser ui_core debug_test
+    )
+    if(TARGET mylib_ui_sdl2)
+        target_link_libraries(test_ui_html_js_animation PRIVATE
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+        )
+    endif()
+    target_link_directories(test_ui_html_js_animation PRIVATE "E:/Environment/c++/vcpkg/installed/x64-windows/debug/lib")
+    target_link_libraries(test_ui_html_js_animation PRIVATE qjs)
+    add_test(NAME test_ui_html_js_animation COMMAND test_ui_html_js_animation)
+endif()

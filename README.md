@@ -671,9 +671,21 @@ My_lib/
 │   ├── ui_rhi/
 │   ├── ui_sdl2/
 │   └── CMakeLists.txt
-├── tests/                          # 单元/集成测试（debug::test 框架）
-│   ├── CMakeLists.txt
-│   └── test_*.cpp                  # 覆盖各模块的测试用例
+├── tests/                          # 单元/集成测试（debug::test 框架，按模块分目录）
+│   ├── ai/                         # AI 网络/GPU/卷积/YOLOv8/训练/DAG 测试
+│   ├── message/                    # 消息系统测试
+│   ├── runtime/                    # 运行时/线程池/内存池测试
+│   ├── network/                    # 网络库测试
+│   ├── communication/              # 通信模块测试
+│   ├── parser/                     # 解析器测试
+│   ├── ui/                         # UI 模块测试
+│   ├── rhi/                        # RHI 渲染后端/WebUI 测试
+│   ├── cv/                         # 计算机视觉测试
+│   ├── mycloud/                    # my-cloud 私有云系统测试
+│   ├── core/                       # 基础模块测试（config/argparse/id/file）
+│   ├── misc/                       # 独立测试
+│   ├── release/                    # 可执行程序输出目录（按模块分子目录）
+│   └── CMakeLists.txt
 ├── .gitignore
 ├── CHANGELOG.md
 ├── CMakeLists.txt
@@ -762,9 +774,9 @@ cmake --build build --target docker-helper
 
 **详细文档：** [docker-helper 示例程序文档](examples/docker-helper/README.md)
 
-### 测试程序（已迁移到 `tests/`）
+### 测试程序（按模块分目录组织在 `tests/` 下）
 
-原 `examples/` 中的 51 个测试程序已统一迁移到 `tests/` 目录，`examples/` 仅保留真正的示例程序。测试目标由 `tests/CMakeLists.txt` 统一配置并注册到 CTest。
+原 `examples/` 中的 51 个测试程序已统一迁移到 `tests/` 目录，并按功能模块分子目录存放（`tests/ai`、`tests/message`、`tests/runtime`、`tests/ui`、`tests/rhi` 等），`examples/` 仅保留真正的示例程序。每个模块子目录均有独立 `CMakeLists.txt`，顶层 `tests/CMakeLists.txt` 统一挂载并注册到 CTest。
 
 启用测试构建：
 
@@ -772,52 +784,57 @@ cmake --build build --target docker-helper
 # 配置并启用测试
 cmake -B build -S . -DMYLIB_BUILD_TESTS=ON
 
-# 构建全部测试
-cmake --build build --config Debug --target ALL_BUILD
+# 一键编译 AI 模块全部测试（test_ai 聚合目标）
+cmake --build build --config Debug --target test_ai
 
-# 或构建单个测试目标（如 test_yolov8）
+# 按测试名称选择性编译单个测试
 cmake --build build --config Debug --target test_yolov8
 
 # 运行全部测试
 ctest -C Debug --test-dir build --output-on-failure
 ```
 
+测试可执行程序统一输出至 `tests/release/<模块名>/`（如 `tests/release/ai/test_yolov8.exe`）。
+
 主要测试程序：
 
 | 文件 | 用途 |
 |------|------|
-| `tests/test_ai_network.cpp` | AI 网络兼容层测试 |
-| `tests/test_gpu_backward.cpp` | GPU 反向传播正确性测试 |
-| `tests/test_yolov8.cpp` | YOLOv8 检测测试 |
-| `tests/test_CV_frame.cpp` | CV 主模块测试 |
-| `tests/test_cv_frame_gpu.cpp` | CV GPU 后端测试 |
-| `tests/test_image_hash.cpp` | 图像哈希算法测试（8 组） |
-| `tests/test_rhi.cpp` | RHI 核心测试 |
-| `tests/test_rhi_opengl.cpp` | OpenGL 后端测试 |
-| `tests/test_rhi_dx12.cpp` | DX12 后端测试 |
-| `tests/test_terminal_ui.cpp` | 终端 UI 单元测试（40 项） |
-| `tests/test_window_ui.cpp` | 窗口 UI 单元测试（91 项） |
-| `tests/test_thread.cpp` | 线程池测试 |
-| `tests/test_config.cpp` | 配置管理测试 |
-| `tests/test_file.cpp` | 文件操作测试 |
-| `tests/test_id.cpp` | UID 测试 |
-| `tests/test_message.cpp` | 消息系统测试 |
-| `tests/test_message_comprehensive.cpp` | 消息系统综合测试 |
-| `tests/test_message_fmt.cpp` | 消息格式化测试 |
-| `tests/test_message_node.cpp` | 消息节点测试（14 项） |
-| `tests/test_network.cpp` | 网络通信测试 |
-| `tests/test_network_api.cpp` | 网络 HTTP API 测试 |
-| `tests/test_network_minimal.cpp` | 网络最小化测试 |
-| `tests/test_httplib_direct.cpp` | HTTP 客户端直连测试 |
-| `tests/test_communication.cpp` | IPC 通信测试 |
-| `tests/test_python.cpp` | Python 集成测试 |
-| `tests/test_aria2.cpp` | aria2 下载测试 |
-| `tests/test_ffmpeg.cpp` | FFmpeg 处理测试 |
-| `tests/test_ffmpeg_error.cpp` | FFmpeg 错误处理测试 |
-| `tests/test_adb.cpp` | ADB 设备测试 |
-| `tests/test_whisper.cpp` | Whisper 语音识别测试 |
-| `tests/test_simple.cpp` | 简单功能测试 |
-| `tests/test_train_debug.cpp` | 训练调试测试 |
+| `tests/ai/test_yolov8.cpp` | YOLOv8 GPU 训练完整测试 |
+| `tests/ai/test_yolov8_variant.cpp` | YOLOv8 yaml scales 变体加载与构建 |
+| `tests/ai/test_model_save.cpp` | 模型保存格式（.pt/.json）测试 |
+| `tests/ai/test_ai_network.cpp` | AI 网络兼容层测试 |
+| `tests/ai/test_gpu_backward.cpp` | GPU 反向传播正确性测试 |
+| `tests/ai/test_gl_layer_consistency.cpp` | GL vs CPU 逐层一致性对拍 |
+| `tests/cv/test_CV_frame.cpp` | CV 主模块测试 |
+| `tests/cv/test_cv_frame_gpu.cpp` | CV GPU 后端测试 |
+| `tests/cv/test_image_hash.cpp` | 图像哈希算法测试（8 组） |
+| `tests/rhi/test_rhi.cpp` | RHI 核心测试 |
+| `tests/rhi/test_rhi_opengl.cpp` | OpenGL 后端测试 |
+| `tests/rhi/test_rhi_dx12.cpp` | DX12 后端测试 |
+| `tests/ui/test_terminal_ui.cpp` | 终端 UI 单元测试（40 项） |
+| `tests/ui/test_window_ui.cpp` | 窗口 UI 单元测试（91 项） |
+| `tests/runtime/test_thread.cpp` | 线程池测试 |
+| `tests/core/test_config.cpp` | 配置管理测试 |
+| `tests/core/test_file.cpp` | 文件操作测试 |
+| `tests/core/test_id.cpp` | UID 测试 |
+| `tests/message/test_message.cpp` | 消息系统测试 |
+| `tests/message/test_message_comprehensive.cpp` | 消息系统综合测试 |
+| `tests/message/test_message_fmt.cpp` | 消息格式化测试 |
+| `tests/message/test_message_node.cpp` | 消息节点测试（14 项） |
+| `tests/network/test_network.cpp` | 网络通信测试 |
+| `tests/network/test_network_api.cpp` | 网络 HTTP API 测试 |
+| `tests/ai/test_network_minimal.cpp` | 网络最小化测试 |
+| `tests/network/test_httplib_direct.cpp` | HTTP 客户端直连测试 |
+| `tests/communication/test_communication.cpp` | IPC 通信测试 |
+| `tests/communication/test_python.cpp` | Python 集成测试 |
+| `tests/communication/test_aria2.cpp` | aria2 下载测试 |
+| `tests/communication/test_ffmpeg.cpp` | FFmpeg 处理测试 |
+| `tests/communication/test_ffmpeg_error.cpp` | FFmpeg 错误处理测试 |
+| `tests/communication/test_adb.cpp` | ADB 设备测试 |
+| `tests/communication/test_whisper.cpp` | Whisper 语音识别测试 |
+| `tests/misc/test_simple.cpp` | 简单功能测试 |
+| `tests/ai/test_train_debug.cpp` | 训练调试测试 |
 | `examples/demo_terminal_ui.cpp` | 终端 UI 可视化演示（示例程序） |
 
 ## 最近更新

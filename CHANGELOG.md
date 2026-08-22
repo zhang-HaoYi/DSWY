@@ -2,8 +2,23 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.5
-**更新日期**: 2026-08-23
+**最新版本**: 1.14.6
+**更新日期**: 2026-08-22
+
+---
+
+## [1.14.6] - 2026-08-22
+
+### 🏗️ 测试目录系统化重组 + 按模块构建配置
+
+- **按功能模块分目录归类**：`tests/` 下 117 个测试文件按模块迁移至子目录——`ai/`（AI 网络/GPU/卷积/YOLOv8/训练/DAG/模型保存，40 个）、`message/`、`runtime/`、`network/`、`communication/`、`parser/`、`ui/`、`rhi/`、`cv/`、`mycloud/`、`core/`（config/argparse/id/file）、`misc/`（独立测试）。仅变更存放位置，测试文件命名规范不变。
+- **各模块独立 CMakeLists.txt**：每个模块子目录一份 `CMakeLists.txt`，顶层 `tests/CMakeLists.txt` 收敛共享辅助函数（`mylib_add_simple_test`/`debug_add_test`/my-cloud 公共配置）并 `add_subdirectory` 挂载各模块，维持模块独立性、避免跨模块依赖冲突。
+- **`test_ai` 统一聚合目标**：`cmake --build build --target test_ai` 一键编译 `tests/ai` 全部测试；`cmake --build build --target <测试名>`（如 `test_yolov8`）按测试名称选择性编译单个测试。
+- **输出路径规范化**：各模块测试可执行程序统一输出至 `tests/release/<模块名>/`（如 `tests/release/ai/`），通过 `CMAKE_RUNTIME_OUTPUT_DIRECTORY_<CONFIG>` 统一设置（Debug/Release 等各配置同目录）。
+- **相对引用路径修正**：迁移后失效的 `#include "../include/..."` 相对包含统一改为 `../../include/...`（conv/C2f/终端 UI 共 11 个文件）。
+- **补全既有未接线测试**：`test_dx12_buffer_pool`（rhi，Windows+DX12）、`test_hlsl_compile`（rhi 开发工具，不注册 CTest）、`test_runtime_integration`（runtime，补充缺失的 `buffer_pool.hpp` 头引用后编译通过）。
+- ✅ **验证**：CMake 配置全通过；`test_ai` 编译 26/40 成功（失败 14 个为**重组前已存在**的过期测试——`aligned_allocator` API 迁移后类型漂移 + `debug` 符号歧义 + `image_save_router.h` 库头缺陷，旧布局下同样无法编译）；其他模块代表目标（message/runtime/network/communication/parser/ui/rhi/cv/mycloud/core/misc）构建成功并输出至对应 `tests/release/<模块>`；`test_message` 运行全 PASS。
+- 📌 测试可执行程序运行目录变更：由旧 `build/tests/<Config>/` 变为 `tests/release/<模块>/`，依赖 CWD 相对 `res/` 的用例需在仓库根目录运行。
 
 ---
 

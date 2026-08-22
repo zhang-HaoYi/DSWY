@@ -1,5 +1,5 @@
 // test_conv_debug.cpp — 诊断 conv backward 中 full_output 的值
-#include "../include/AI/network/layers/conv_layer.h"
+#include "../../include/AI/network/layers/conv_layer.h"
 #include <cmath>
 #include <cstdio>
 #include <random>

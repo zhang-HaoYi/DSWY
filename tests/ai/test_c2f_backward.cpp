@@ -1,7 +1,7 @@
 // test_c2f_backward.cpp — 数值梯度验证 C2f backward
 // 核心测试：验证 C2f backward() 的 grad_input 是否与数值梯度一致
 
-#include "../include/AI/network/Compatible/yolov8/layers/c2f_layer.h"
+#include "../../include/AI/network/Compatible/yolov8/layers/c2f_layer.h"
 #include <cmath>
 #include <cstdio>
 #include <random>

@@ -1,7 +1,7 @@
 // test_conv_simple.cpp — 逐步定位 conv2d backward 问题
 // 测试 1x1/3x3 + LINEAR/LEAKY_RELU 组合
 
-#include "../include/AI/network/layers/conv_layer.h"
+#include "../../include/AI/network/layers/conv_layer.h"
 #include <cmath>
 #include <cstdio>
 #include <random>

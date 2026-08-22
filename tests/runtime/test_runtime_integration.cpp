@@ -1,7 +1,8 @@
-// tests/test_runtime_integration.cpp
+// tests/runtime/test_runtime_integration.cpp
 // Runtime 集成测试：验证 Runtime + Memory + Thread 协同工作
 #include "debug/test.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/memory/buffer_pool.hpp"
 #include "thread/pool.hpp"
 #include <atomic>
 #include <vector>
