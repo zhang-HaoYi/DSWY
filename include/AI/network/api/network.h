@@ -657,8 +657,19 @@ inline api::full_train_result api::full_trainer::run(const api::full_training_co
     // 注意：物理线程池应由外部调用者在最开始初始化（thread::get_pool().init()）
     // full_trainer 不自动初始化线程池，避免重复初始化
 
-    if (config.dataset_path.empty() || config.yaml_path.empty()) {
-        result.error_message = "数据集路径或 YAML 配置路径为空";
+    // ── 模型路由：根据 model_category 选择训练路径 ──
+    std::string effective_category = config.model_category;
+    if (effective_category == "auto") {
+        effective_category = config.yaml_path.empty() ? "mlp" : "yolov8";
+    }
+    print(MES::_inf, "模型类别: {} (路由自: {})", effective_category, config.model_category);
+
+    if (effective_category == "yolov8" && (config.dataset_path.empty() || config.yaml_path.empty())) {
+        result.error_message = "YOLOv8 训练需要数据集路径和 YAML 配置路径";
+        return result;
+    }
+    if (effective_category != "yolov8" && effective_category != "mlp") {
+        result.error_message = "不支持的模型类别: " + effective_category;
         return result;
     }
 
@@ -683,45 +694,76 @@ inline api::full_train_result api::full_trainer::run(const api::full_training_co
         return result;
     }
 
-    print(MES::_inf, "开始加载 YAML...");
-    AI::network::compatible::yolov8::parser::model_config model_cfg;
-    try {
-        model_cfg = AI::network::compatible::yolov8::load_config_from_yaml(config.yaml_path);
-    } catch (const std::exception& e) {
-        print(MES::_err, "YAML 加载异常: {}", e.what());
-        result.error_message = std::string("YAML 加载异常: ") + e.what();
-        return result;
-    } catch (...) {
-        print(MES::_err, "YAML 加载未知异常");
-        result.error_message = "YAML 加载未知异常";
-        return result;
+    AI::network::network net;
+    training_history history;
+
+    if (effective_category == "yolov8") {
+        // ── YOLOv8 训练路径 ──
+        print(MES::_inf, "开始加载 YAML...");
+        AI::network::compatible::yolov8::parser::model_config model_cfg;
+        try {
+            model_cfg = AI::network::compatible::yolov8::load_config_from_yaml(config.yaml_path);
+        } catch (const std::exception& e) {
+            print(MES::_err, "YAML 加载异常: {}", e.what());
+            result.error_message = std::string("YAML 加载异常: ") + e.what();
+            return result;
+        } catch (...) {
+            print(MES::_err, "YAML 加载未知异常");
+            result.error_message = "YAML 加载未知异常";
+            return result;
+        }
+        print(MES::_inf, "YAML 加载完成: nc={}, backbone={}层, head={}层",
+              model_cfg.nc, model_cfg.backbone.size(), model_cfg.head.size());
+
+        print(MES::_inf, "开始加载数据集...");
+        auto dataset = load_dataset(config);
+        if (!dataset || dataset->size() == 0) {
+            result.error_message = "数据集加载失败或为空";
+            return result;
+        }
+        print(MES::_inf, "数据集加载成功: {} 个样本", dataset->size());
+
+        net = build_network(model_cfg, dataset.get(), config);
+
+        // 将设备类型传播到网络层（使 GPU 后端生效）
+        if (config.device != "cpu") {
+            net.set_device(device_type::GPU);
+            print(MES::_inf, "网络设备已设置为 GPU");
+        }
+
+        print(MES::_inf, "网络构建完成");
+        net.summary();
+
+        // 拷贝 config 并填入 num_classes（避免 run_validation 中重复解析 YAML）
+        auto config_train = config;
+        config_train.num_classes = model_cfg.nc;
+        history = train_loop(net, dataset.get(), config_train, output_dir);
+
+    } else if (effective_category == "mlp") {
+        // ── MLP 训练路径（无需数据集和 YAML 文件） ──
+        int output_dim = (config.num_classes > 0) ? config.num_classes : 4;
+        print(MES::_inf, "构建 MLP 网络: layers={{4, 64, 32, {}}}", output_dim);
+
+        net = AI::network::network::create("mlp")
+            .layers({4, 64, 32, output_dim})
+            .activation("relu")
+            .optimizer("adam")
+            .learning_rate(config.learning_rate)
+            .name(config.model_name)
+            .build();
+
+        // 将设备类型传播到网络层
+        if (config.device != "cpu") {
+            net.set_device(device_type::GPU);
+            print(MES::_inf, "网络设备已设置为 GPU");
+        }
+
+        print(MES::_inf, "MLP 网络构建完成");
+        net.summary();
+
+        history = train_loop_mlp(net, config, output_dir);
     }
-    print(MES::_inf, "YAML 加载完成: nc={}, backbone={}层, head={}层",
-          model_cfg.nc, model_cfg.backbone.size(), model_cfg.head.size());
 
-    print(MES::_inf, "开始加载数据集...");
-    auto dataset = load_dataset(config);
-    if (!dataset || dataset->size() == 0) {
-        result.error_message = "数据集加载失败或为空";
-        return result;
-    }
-    print(MES::_inf, "数据集加载成功: {} 个样本", dataset->size());
-
-    auto net = build_network(model_cfg, dataset.get(), config);
-
-    // 将设备类型传播到网络层（使 GPU 后端生效）
-    if (config.device != "cpu") {
-        net.set_device(device_type::GPU);
-        print(MES::_inf, "网络设备已设置为 GPU");
-    }
-
-    print(MES::_inf, "网络构建完成");
-    net.summary();
-
-    // 拷贝 config 并填入 num_classes（避免 run_validation 中重复解析 YAML）
-    auto config_train = config;
-    config_train.num_classes = model_cfg.nc;
-    auto history = train_loop(net, dataset.get(), config_train, output_dir);
     if (history.train_loss.empty()) {
         result.error_message = "训练未产生有效结果";
         return result;
@@ -750,9 +792,8 @@ inline api::full_train_result api::full_trainer::run(const api::full_training_co
     result.total_time_seconds = std::chrono::duration<float>(end_time - start_time).count();
 
     // 与 train_loop 保持一致的格式解析：AUTO → 按网络类型（YOLOv8 → .pt，其他 → .json）
-    bool is_yolov8 = net.get_impl<AI::network::compatible::yolov8::yolov8_network>() != nullptr;
     api::save_format best_fmt = (config.model_format == api::save_format::AUTO)
-        ? api::resolve_auto_save_format(is_yolov8) : config.model_format;
+        ? api::resolve_auto_save_format(effective_category == "yolov8") : config.model_format;
     auto best_model_path = output_dir /
         (config.model_name + "_best" + api::get_save_format_extension(best_fmt));
     if (!std::filesystem::exists(best_model_path)) {
@@ -1133,6 +1174,160 @@ inline api::training_history api::full_trainer::train_loop(
     if (csv_opened) {
         csv_file.close();
         print(MES::_inf, "  [日志] 训练日志已保存: {}", csv_path.string());
+    }
+
+    print(MES::_inf, "  [训练完成] 最佳结果: epoch={}, loss={:.6f}",
+          best_epoch + 1, best_loss);
+
+    return history;
+}
+
+// ========== full_trainer::generate_mlp_synthetic_data 实现 ==========
+
+inline void AI::network::api::full_trainer::generate_mlp_synthetic_data(
+    int sample_count, int input_dim, int output_dim,
+    std::vector<std::vector<float>>& xs,
+    std::vector<int>& labels
+) {
+    xs.clear();
+    labels.clear();
+    xs.reserve(sample_count);
+    labels.reserve(sample_count);
+
+    std::mt19937 rng(42);  // 固定种子，确保可复现
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    std::uniform_int_distribution<int> label_dist(0, output_dim - 1);
+
+    for (int i = 0; i < sample_count; ++i) {
+        std::vector<float> x(input_dim);
+        for (int d = 0; d < input_dim; ++d) {
+            x[d] = dist(rng);
+        }
+        int label = label_dist(rng);
+        xs.push_back(std::move(x));
+        labels.push_back(label);
+    }
+
+    print(MES::_inf, "[MLP] 生成合成数据: {} 样本, {} 维输入, {} 类输出",
+          sample_count, input_dim, output_dim);
+}
+
+// ========== full_trainer::train_loop_mlp 实现 ==========
+
+inline AI::network::api::training_history AI::network::api::full_trainer::train_loop_mlp(
+    AI::network::network& net_ref,
+    const AI::network::api::full_training_config& cfg,
+    const std::filesystem::path& out_dir
+) {
+    const int sample_count = (cfg.max_samples > 0) ? cfg.max_samples : 200;
+    const int input_dim = 4;
+    int output_dim = (cfg.num_classes > 0) ? cfg.num_classes : 4;
+
+    // 生成合成分类数据
+    std::vector<std::vector<float>> xs;
+    std::vector<int> int_labels;
+    generate_mlp_synthetic_data(sample_count, input_dim, output_dim, xs, int_labels);
+
+    // 将 int 标签转为 one-hot 向量
+    std::vector<std::vector<float>> targets;
+    targets.reserve(int_labels.size());
+    for (int lbl : int_labels) {
+        std::vector<float> one_hot(output_dim, 0.0f);
+        if (lbl >= 0 && lbl < output_dim) {
+            one_hot[lbl] = 1.0f;
+        }
+        targets.push_back(std::move(one_hot));
+    }
+
+    // ── 解析模型保存格式 ──
+    AI::network::api::save_format main_format = (cfg.model_format == AI::network::api::save_format::AUTO)
+        ? AI::network::api::save_format::JSON : cfg.model_format;
+
+    auto model_dir = out_dir;
+    std::filesystem::create_directories(model_dir);
+
+    auto best_model_path = model_dir / (cfg.model_name + "_best.json");
+    auto final_model_path = model_dir / (cfg.model_name + "_final.json");
+
+    print(MES::_inf, "===== 开始 MLP 训练 =====");
+    print(MES::_inf, "  轮数: {}, 批次: {}, 学习率: {}",
+          cfg.epochs, cfg.batch_size, cfg.learning_rate);
+    print(MES::_inf, "  输出目录: {}", model_dir.string());
+
+    training_history history;
+    float best_loss = std::numeric_limits<float>::max();
+    int best_epoch = 0;
+
+    for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
+        auto epoch_start = std::chrono::high_resolution_clock::now();
+
+        // 按 batch_size 分批训练
+        float epoch_loss = 0.0f;
+        int total_batches = 0;
+        for (size_t bi = 0; bi < xs.size(); bi += cfg.batch_size) {
+            size_t bs = std::min(static_cast<size_t>(cfg.batch_size), xs.size() - bi);
+            std::vector<std::vector<float>> batch_x(xs.begin() + bi, xs.begin() + bi + bs);
+            std::vector<std::vector<float>> batch_y(targets.begin() + bi, targets.begin() + bi + bs);
+
+            auto res = net_ref.fit(batch_x, batch_y, 1, cfg.learning_rate, static_cast<int>(bs));
+            epoch_loss += res.final_loss;
+            ++total_batches;
+        }
+        epoch_loss = (total_batches > 0) ? epoch_loss / static_cast<float>(total_batches) : 0.0f;
+
+        // 计算 accuracy
+        int correct = 0;
+        for (size_t i = 0; i < xs.size(); ++i) {
+            auto pred = net_ref.predict(xs[i]);
+            if (pred.success && !pred.output.empty()) {
+                int pred_cls = 0;
+                float max_val = pred.output[0];
+                for (size_t j = 1; j < pred.output.size(); ++j) {
+                    if (pred.output[j] > max_val) {
+                        max_val = pred.output[j];
+                        pred_cls = static_cast<int>(j);
+                    }
+                }
+                if (pred_cls == int_labels[i]) ++correct;
+            }
+        }
+        float accuracy = (sample_count > 0) ? (100.0f * correct / sample_count) : 0.0f;
+
+        auto epoch_end = std::chrono::high_resolution_clock::now();
+        float epoch_time = std::chrono::duration<float>(epoch_end - epoch_start).count();
+
+        history.add_epoch(epoch_loss, accuracy, -1.0f, -1.0f, cfg.learning_rate, epoch_time);
+
+        print(MES::_inf, "Epoch {}/{} | Loss {:.6f} | Accuracy {:.1f}% | {:.1f}s",
+              epoch + 1, cfg.epochs, epoch_loss, accuracy, epoch_time);
+
+        // 保存最佳模型
+        if (epoch_loss < best_loss) {
+            best_loss = epoch_loss;
+            best_epoch = epoch;
+            auto save_res = net_ref.save(best_model_path.string());
+            if (save_res.ok()) {
+                print(MES::_log, "  [模型] 最佳模型已更新: epoch={}, loss={:.6f}",
+                      best_epoch + 1, best_loss);
+            }
+        }
+    }
+
+    // 保存最终模型
+    {
+        auto save_res = net_ref.save(final_model_path.string());
+        if (save_res.ok()) {
+            print(MES::_inf, "  [模型] 最终模型已保存: {}", final_model_path.string());
+        }
+    }
+
+    // 确保最佳模型存在
+    if (!std::filesystem::exists(best_model_path)) {
+        auto save_res = net_ref.save(best_model_path.string());
+        if (save_res.ok()) {
+            print(MES::_inf, "  [模型] 最佳模型已保存: epoch={}, loss={:.6f}",
+                  best_epoch + 1, best_loss);
+        }
     }
 
     print(MES::_inf, "  [训练完成] 最佳结果: epoch={}, loss={:.6f}",

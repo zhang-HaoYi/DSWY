@@ -140,6 +140,20 @@ private:
         const full_training_config& cfg
     );
 
+    // 生成 MLP 合成训练数据（用于无数据集的 MLP 训练）
+    static void generate_mlp_synthetic_data(
+        int sample_count, int input_dim, int output_dim,
+        std::vector<std::vector<float>>& xs,
+        std::vector<int>& labels
+    );
+
+    // MLP 专用训练循环（使用 ann_network 原生接口）
+    static training_history train_loop_mlp(
+        AI::network::network& net_ref,
+        const full_training_config& cfg,
+        const std::filesystem::path& out_dir
+    );
+
     // 准备训练数据（已废弃：使用 streaming_dataset 替代，按需加载减少内存占用）
     [[deprecated("使用 streaming_dataset 替代，按需加载减少内存占用")]]
     static void prepare_data(

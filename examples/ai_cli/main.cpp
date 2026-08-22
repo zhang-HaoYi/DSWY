@@ -447,6 +447,11 @@ static bool start_training_task(const json& config) {
     args.push_back("--samples");
     args.push_back(std::to_string(int_opt("samples", 200)));
 
+    // 新增：模型类别（传给黑盒训练器路由）
+    std::string model_category = str_opt("model_category", "auto");
+    args.push_back("--model-category");
+    args.push_back(model_category);
+
     // 创建并启动进程
     auto pipe = std::make_shared<comm::ProcessPipe>();
     pipe->init(tool_path.string(), args, get_exe_dir().string());
@@ -783,7 +788,7 @@ static network::http::response handle_logs(const network::http::request& req) {
 }
 
 /// POST /tools/train_models —— 提交训练任务，互斥保证同一时间仅一个任务
-/// 请求体：{"model_name":"mlp","epochs":20,"batch_size":8,"learning_rate":0.01,
+/// 请求体：{"model_name":"mlp","model_category":"mlp","epochs":20,"batch_size":8,"learning_rate":0.01,
 ///          "hidden_size":16,"samples":200}
 static size_t log_count();
 static network::http::response handle_train_models(const network::http::request& req) {
@@ -814,6 +819,7 @@ static network::http::response handle_train_models(const network::http::request&
         resp["task_id"] = g_training.task_id;
         resp["status"] = "started";
         resp["model"] = body["model_name"].is_string() ? body["model_name"].as_string() : "mlp";
+        resp["model_category"] = body["model_category"].is_string() ? body["model_category"].as_string() : "auto";
     }
     g_log_ring.add("INFO", "api:train",
                    "POST /tools/train_models — 训练任务 #" +
@@ -1058,12 +1064,17 @@ static void frontend_send_train(uint16_t port) {
     // 使用库内文本输入控件收集配置（带默认值）
     std::string model = ui::terminal::input_text("模型名称 (mlp/xor)", "mlp");
     if (model.empty()) model = "mlp";
+    std::string category = ui::terminal::input_text("模型类别 (auto/mlp/yolo)", "auto");
+    if (category.empty()) category = "auto";
+    // 映射 yolo → yolov8
+    if (category == "yolo") category = "yolov8";
     std::string epochs_s = ui::terminal::input_text("训练轮数 (默认 20)", "20");
     std::string lr_s = ui::terminal::input_text("学习率 (默认 0.01)", "0.01");
     std::string bs_s = ui::terminal::input_text("批次大小 (默认 8)", "8");
 
     json body(json::object_type{});
     body["model_name"] = model;
+    body["model_category"] = category;
     body["epochs"] = std::atoi(epochs_s.c_str());
     body["learning_rate"] = std::atof(lr_s.c_str());
     body["batch_size"] = std::atoi(bs_s.c_str());
