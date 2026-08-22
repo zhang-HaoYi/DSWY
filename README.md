@@ -2,12 +2,17 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.2
+**版本**: 1.14.3
 **更新日期**: 2026-08-22
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-22] - 🏆 GL 训练端到端提速（test_yolov8 实测）
+- 🏆 **单图**：GL **9.7s/轮**，逼近 CPU **7.2s/轮**
+- 🚀 **4 batch**：GL **27s/轮**，**反超** CPU **40s/轮**（~32% 提速）
+- 📊 批量（≥4）场景 GL 相对 CPU 加速比优势显现，配合 BN γ/β GPU 化 + forward 输入自获取优化，GPU 常驻链收敛了传输开销
 
 ### [2026-08-22] - GL 链三方向优化（2 落地 + 1 中止）
 - 🚀 **① BN γ/β 梯度 GPU 化**：`dispatch_bn_backward_gpu` 新增可选 `out_grad_gamma/beta` 透传 `decomposed_conv_backward_gpu_result`，CONV/C2F 顶层/bottleneck 的 GPU 常驻反传就地累加 `conv->bn->dgamma/dbeta`——解除 GPU 纯反传链 BN 缩放/偏移冻结（此前 dgamma/dbeta 恒 0）

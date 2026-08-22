@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.14.2 (2026-08-22) |
-| 活跃开发 | **GL 链三方向优化（2 落地 + 1 中止）**：① **BN γ/β 梯度 GPU 化**（`dispatch_bn_backward_gpu` 新增可选 `out_grad_gamma/beta` 透传 `decomposed_conv_backward_gpu_result`，CONV/C2F 顶层/bottleneck block GPU 反传就地累加 `conv->bn->dgamma/dbeta`，解除 GPU 常驻链 BN 缩放/偏移冻结）；② **统一 forward 输入自获取**（C2F/UPSAMPLE 补复用前层 `fwd_output_gpu_cache_`，与 CONV/SPPF 一致）；③ **中止**：SPPF backward 全 GPU 化对拍数值不匹配（max_diff≈26），已回退保留旧下载式 backward_gpu，根因未明；**附带修复** `shaders/pool_backward_gl.h` maxpool/avgpool 反传缺 same-padding 偏移。`test_gl_layer_consistency` **14/14** |
+| 最新版本 | 1.14.3 (2026-08-22) |
+| 活跃开发 | **🏆 GL 训练端到端提速（test_yolov8 实测）**：单图 GL 9.7s/轮 逼近 CPU 7.2s/轮；**4batch GL 27s/轮 反超 CPU 40s/轮**（~32% 提速），达成 GL 链优化验收方向；配套 BN γ/β GPU 化 + forward 输入自获取已落地，SPPF 全 GPU 反传中止（对拍失败根因未明）；附带修复 `shaders/pool_backward_gl.h` 池化反传 same-padding 偏移。`test_gl_layer_consistency` 14/14 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | `test_theme_animation` 的 `multiple_tweens_with_theme_switch` 用例存在**既有**窗口动画 crash（UI/Window/core/animation.h，未改动）；**DX12 命令批处理路径不执行**（consume_batch 在未 begin 的 cmd buffer 上执行命令，DX12 命令列表未 Open；DX12 不着色器暂不影响，待适配时修）；**DX12 GLSL→HLSL 翻译器不完善**（`uniform`/`layout(std430...)` 行报 DXC X3000——test_rhi_dx12 的 vector_add/grayscale 两个既有用例因比失败；DX12 计算着色器一律直接写 HLSL）；batch=8/16 显存容量超 8GB（全尺度模型 ~49M 参数，res/yolov8.yaml 未缩放——模型缩放为后续方向，当前由 RHI 溢出机制兜底）；缓冲池存储替换残留 ~40MB/轮（驱动侧，85% 阈值兜底，长跑观察 vram 收敛性）；剩余性能项：C2F split 下载+重传 / DETECT 权重每前向 12 次上传+9 拆批 / SPPF sync_bn 5 拆批 / **SPPF backward 仍为下载式**（全 GPU 化已中止，对拍失败根因未明）；test_yolov8 退出阶段 teardown 崩溃（既有） |
 
