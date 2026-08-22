@@ -32,8 +32,8 @@
 #include <iomanip>
 
 // 默认配置
-static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
-//static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
+//static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
+static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
 //static const std::string DEFAULT_NDJSON = "E:\\下载\\puss-anime.ndjson";
 static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
 static const int DEFAULT_EPOCHS = 300;
@@ -69,7 +69,7 @@ protected:
         cfg.learning_rate = 0.01f;      // 官方标准学习率
         cfg.warmup_epochs = 20;         // warmup
         cfg.grad_clip_norm = 7000.0f;    // 梯度裁剪阈值
-        cfg.validation_freq = 5;
+        cfg.validation_freq = 10;
         cfg.val_images = 4;
         cfg.download_images = true;
         cfg.cosine_annealing=true; // 余弦退火
