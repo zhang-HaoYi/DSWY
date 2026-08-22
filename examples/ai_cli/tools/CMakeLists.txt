@@ -64,14 +64,14 @@ if(MSVC)
     target_compile_options(${TRAIN_TOOLS_NAME} PRIVATE /bigobj)
 endif()
 
-# 输出至主程序生成目录下的 tools 子目录
+# 输出至 ai_cli 主程序目录下的 tools 子目录
 # - OUTPUT_NAME = train_models：与 server 侧 get_training_tool_path() 查找的
 #   <主程序目录>/tools/train_models(.exe) 保持一致（target 名仍为 tools_train_models）
-# - RUNTIME_OUTPUT_DIRECTORY 与主程序 ai_cli 同级（bin/<配置>/tools），
+# - RUNTIME_OUTPUT_DIRECTORY 位于 ai_cli 输出目录的 tools/ 下，
 #   使编译后的 tools 可执行文件落在 get_exe_dir()/tools 下，供进程间通信拉起。
 set_target_properties(${TRAIN_TOOLS_NAME} PROPERTIES
     OUTPUT_NAME "train_models"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/tools"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/bin/Debug/tools"
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin/Release/tools"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/examples/ai_cli/tools"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/examples/ai_cli/Debug/tools"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/examples/ai_cli/Release/tools"
 )
