@@ -1119,9 +1119,10 @@ static void frontend_send_train(uint16_t port) {
     menu.set_title("训练参数配置");
     menu.set_subtitle("选择参数进行编辑，完成后选「开始训练」");
 
-    // 菜单 id 映射：0=开始训练, 1..N=参数项
+    // 菜单 id 映射：-2=返回, 0=开始训练, 1..N=参数项
     auto build_menu = [&]() {
         menu.clear_items();
+        menu.add_item(ui::menu_item(-2, "← 返回主菜单", "放弃当前配置并返回"));
         menu.add_item(ui::menu_item(0, "▶ 开始训练", "使用当前参数提交训练任务"));
         menu.add_item(ui::menu_item(-1, "──── 参数列表 ────", ""));
 
@@ -1136,10 +1137,10 @@ static void frontend_send_train(uint16_t port) {
         build_menu();
         auto result = menu.run();
 
-        if (result.action == ui::menu_action::cancelled || result.selected_id == 0) {
-            if (result.selected_id == 0) break;  // 开始训练
-            return;  // Esc 退出
+        if (result.action == ui::menu_action::cancelled || result.selected_id <= 0) {
+            return;  // Esc / 返回主菜单 / 开始训练(下面单独处理)
         }
+        if (result.selected_id == 0) break;  // 开始训练
 
         // 找到对应参数并编辑
         if (result.selected_id > 0) {
