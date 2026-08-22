@@ -10,7 +10,7 @@ include/UI/Terminal/
 ├── types.h           # 基础类型: point, size, rect, cell_flags, 枚举定义
 ├── text_utils.h      # UTF-8/32 编解码、宽度计算、截断工具（集中管理）
 ├── color.h           # 颜色系统: 16/256/RGB/Hex, 多主题, ANSI转义
-├── canvas.h          # 画布核心: 单缓冲差异渲染, 全局背景色
+├── canvas.h          # 画布核心: 双缓冲差异渲染 + 屏幕归属协调, 全局背景色
 ├── primitives.h      # 高级绘制原语: 进度条/对齐/表格/按钮/阴影
 ├── i18n.h            # 国际化：tr()/tr_format() 文本翻译
 ├── theme.h           # 主题系统：terminal_palette + terminal_theme_manager
@@ -134,12 +134,27 @@ int main() {
 
 | 方法 | 说明 |
 |------|------|
-| `render()` | 差异渲染：仅输出变化区域 |
-| `render_at(screen_x, screen_y)` | 渲染到屏幕指定位置 |
+| `render()` | 双缓冲差异渲染：逐格对比，仅输出实际变化的区段；无变化时零 I/O |
+| `render_at(screen_x, screen_y)` | 渲染到屏幕指定位置（位置不变走差异渲染） |
 | `render_region(rect)` | 渲染特定区域 |
-| `mark_all_dirty()` | 标记全部为脏区域 |
+| `mark_all_dirty()` | 标记全部为脏 |
 
-采用**单缓冲差异渲染**：仅输出自上次 `render()` 后发生变化的部分，降低终端 I/O。
+采用**双缓冲差异渲染**：画布保存"当前帧缓冲"与"上一帧已渲染缓冲"，渲染时逐行对比、
+仅输出实际发生变化的单元格区段，所有转义序列一次性拼接写入（单次 `flush`），
+避免高频刷新（光标闪烁、滚动日志、动画）下的整幅重绘与闪烁。
+
+### 屏幕归属协调
+
+多画布叠加（如嵌套菜单、输入框浮于父菜单之上、子目录弹窗）时，各画布各自做差异渲染，
+会互相误判"屏幕未变化"导致画面残留/丢失。canvas 通过**屏幕归属机制**解决：
+
+- 全局记录当前屏幕内容的所有者画布地址（`screen_state::owner`）；
+- 画布渲染时若屏幕归属不是自己（被其他画布改写），强制全量重绘一次重建画面；
+- 同一画布连续渲染时归属不变，差异渲染照常生效；
+- 采用指针比较（非递增计数），**无版本号上限/回绕问题**。
+
+> 使用经验：当多个 canvas 都渲染到同一区域（父菜单 → 子菜单 → 返回父菜单）时，
+> 返回父菜单的实现应对画布调用 `mark_all_dirty()` 或复用同一 canvas，确保重建画面。
 
 ### 全局背景色机制
 
@@ -263,7 +278,7 @@ terminal_widget
 
 ### text_input — 文本输入
 
-| 功能 | 说明 |
+| 引脚 | 说明 |
 |------|------|
 | 文本编辑 | 插入/删除/光标移动/Home/End |
 | 密码模式 | `password_mode=true`，字符替换为 `*` |
@@ -271,6 +286,8 @@ terminal_widget
 | 最大长度 | `max_length` 限制 |
 | 占位符 | `placeholder` 空态提示 |
 | 回调 | `on_change` / `on_complete` |
+| 光标闪烁 | `cursor_blink_interval_ms` 控制闪烁频率，差异渲染只重绘光标单元格 |
+| 相对坐标渲染 | `run()` 局部画布以 area_ 左上角为原点作图，再由 `render_at` 定位到屏幕 |
 
 > **与 Window UI API 对齐**：终端 `text_input` 也实现了 `get_text()` / `set_text()` 接口，
 > 与 Window UI v3.0 的 `control_base` 虚函数签名保持一致，便于跨平台控件迁移。
@@ -286,6 +303,8 @@ terminal_widget
 | 滚动 | 超出可视区自动滚屏 |
 | 背景色自定义 | `set_background_color(bg)` 方法 |
 | 标题/副标题/页脚 | 自定义文本 |
+| 画布复用 | 成员 canvas 跨帧差异渲染，移动高亮仅重绘变化行 |
+| 非阻塞轮询 | `read_key_nowait` + 短休眠，可实时响应终端 resize |
 
 ## theme 主题系统（theme.h）
 
@@ -402,7 +421,7 @@ build/examples/Debug/demo_terminal_ui.exe
 ## 设计说明
 
 1. **纯头文件**：所有模板/内联函数，无需编译链接
-2. **差异渲染**：仅输出变化区域，减少终端闪烁
+2. **双缓冲差异渲染**：仅输出变化单元格区段，配合屏幕归属协调消除多画布叠加残留，减少终端 I/O 与闪烁
 3. **全局背景色**：通过 `ansi::reset` 重定向实现统一底色，无需逐个细胞设置
 4. **无 `print.hpp` 依赖**：终端 UI 不依赖项目重日志系统
 5. **ai_cli 集成**：`ui_mode.h`（位于 `include/AI/network/Compatible/`）利用 Terminal UI 实现了

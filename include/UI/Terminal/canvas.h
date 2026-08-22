@@ -29,6 +29,20 @@ namespace ui {
 namespace terminal {
 
 /**
+ * @brief 屏幕归属协调
+ *
+ * 记录当前屏幕内容的所有者画布地址（无版本号、无上限问题）：
+ * 画布渲染时若屏幕归属不是自己，说明屏幕已被其他画布改写
+ * （嵌套菜单、输入框叠加等场景），需全量重绘一次以重建本画布画面，
+ * 避免画面残留/丢失；同一画布连续渲染时归属不变，差异渲染照常生效。
+ */
+namespace screen_state {
+    inline const void* owner = nullptr;   // 当前屏幕内容的所有者画布
+    inline void claim(const void* c) { owner = c; }
+    inline bool owned_by(const void* c) { return owner == c; }
+}
+
+/**
  * @brief 画布单元格结构
  */
 struct cell {
@@ -100,8 +114,10 @@ public:
         : width_(other.width_)
         , height_(other.height_)
         , buffer_(std::move(other.buffer_))
+        , prev_buffer_(std::move(other.prev_buffer_))
+        , line_dirty_(std::move(other.line_dirty_))
+        , first_render_(other.first_render_)
         , origin_(other.origin_)
-        , dirty_(other.dirty_)
         , default_bg_(other.default_bg_)
         , reset_owned_(other.reset_owned_) {
         other.reset_owned_ = false;  // 拥有权转移
@@ -113,8 +129,10 @@ public:
             width_ = other.width_;
             height_ = other.height_;
             buffer_ = std::move(other.buffer_);
+            prev_buffer_ = std::move(other.prev_buffer_);
+            line_dirty_ = std::move(other.line_dirty_);
+            first_render_ = other.first_render_;
             origin_ = other.origin_;
-            dirty_ = other.dirty_;
             default_bg_ = other.default_bg_;
             reset_owned_ = other.reset_owned_;
             other.reset_owned_ = false;
@@ -131,7 +149,7 @@ public:
         width_ = width;
         height_ = height;
         initialize_buffer();
-        dirty_ = true;
+        first_render_ = true;
     }
 
     void resize(const size& sz) { resize(sz.width, sz.height); }
@@ -144,7 +162,8 @@ public:
 
     void set_origin(const point& pos) {
         origin_ = pos;
-        dirty_ = true;
+        first_render_ = true;
+        mark_all_dirty();
     }
 
     /** @brief 获取/设置全局背景色 */
@@ -159,7 +178,7 @@ public:
     void clear() {
         cell clear_cell{U' ', terminal_color::default_color(), default_bg_};
         std::fill(buffer_.begin(), buffer_.end(), clear_cell);
-        dirty_ = true;
+        mark_all_dirty();
     }
 
     /** @brief 清空画布（指定背景色，同时设为默认背景） */
@@ -167,13 +186,13 @@ public:
         default_bg_ = bg;
         cell clear_cell{U' ', terminal_color::default_color(), bg};
         std::fill(buffer_.begin(), buffer_.end(), clear_cell);
-        dirty_ = true;
+        mark_all_dirty();
         sync_ansi_reset();
     }
 
     void fill(const cell& c) {
         std::fill(buffer_.begin(), buffer_.end(), c);
-        dirty_ = true;
+        mark_all_dirty();
     }
 
     [[nodiscard]] bool is_valid(int x, int y) const {
@@ -480,43 +499,65 @@ public:
     // ---- 渲染 ----
 
     /**
-     * @brief 渲染整个画布到终端
+     * @brief 渲染画布到终端
      *
-     * 使用差异渲染：只输出自上次渲染后发生变化的行列
-     * 首次渲染会输出全部内容
+     * 双缓冲差异渲染：对比当前缓冲与上一帧已渲染缓冲，
+     * 仅输出实际发生变化的单元格区段，避免高频刷新下的整幅重绘与闪烁。
+     * 所有转义序列先拼接到输出缓冲，一次性写入并刷新，减少终端 I/O 次数。
      */
     void render() {
         if (width_ <= 0 || height_ <= 0) return;
 
-        std::cout << ansi::cursor_hide;
-
-        if (dirty_full_) {
-            // 首次渲染：全部输出
-            for (int y = 0; y < height_; ++y)
-                render_line(y, 0, width_);
-            dirty_full_ = false;
-            dirty_rect_ = rect{};
-        } else if (dirty_) {
-            // 差异渲染：仅输出脏区域
-            int start_y = (std::max)(0, dirty_rect_.y);
-            int end_y = (std::min)(height_, dirty_rect_.y + dirty_rect_.height);
-            int start_x = (std::max)(0, dirty_rect_.x);
-            int end_x = (std::min)(width_, dirty_rect_.x + dirty_rect_.width);
-
-            for (int y = start_y; y < end_y; ++y)
-                render_line(y, start_x, end_x);
-
-            dirty_ = false;
-            dirty_rect_ = rect{};
+        // 屏幕归属不是本画布：说明屏幕已被其他画布改写（嵌套菜单/输入框叠加），
+        // 本次全量重绘以重建本画布画面，避免画面残留或丢失
+        if (!screen_state::owned_by(this)) {
+            first_render_ = true;
+            mark_all_dirty();
         }
 
-        std::cout << ansi::cursor_show << std::flush;
+        std::string output;
+        output.reserve(static_cast<size_t>(width_) * height_ * 4);
+
+        bool any_change = false;
+        if (first_render_) {
+            // 首次/整体重绘：无条件输出全部脏行（覆盖可能残留的他人画面）
+            for (int y = 0; y < height_; ++y) {
+                if (line_dirty_[y]) {
+                    render_segment(y, 0, width_, output);
+                    any_change = true;
+                }
+            }
+        } else {
+            // 差异渲染：逐行对比，仅输出实际变化的区段
+            for (int y = 0; y < height_; ++y) {
+                if (line_dirty_[y]) {
+                    if (render_line_diff(y, output))
+                        any_change = true;
+                }
+            }
+        }
+
+        // 仅在有内容变化时才提交，避免无谓的 I/O 与闪烁
+        if (any_change) {
+            prev_buffer_ = buffer_;
+            // 渲染期间隐藏终端真实光标，渲染后保持隐藏（光标由程序自绘/控件管理），
+            // 避免真实光标停在最后绘制的脏矩形位置；会话结束由 manager/控件恢复
+            std::cout << ansi::cursor_hide << output << std::flush;
+            // 声明本画布为当前屏幕内容的所有者
+            screen_state::claim(this);
+        }
+
+        first_render_ = false;
+        std::fill(line_dirty_.begin(), line_dirty_.end(), false);
     }
 
     void render_at(int screen_x, int screen_y) {
-        origin_ = point{screen_x, screen_y};
-        dirty_ = true;
-        dirty_full_ = true;
+        // 屏幕位置变化时整体重绘，否则走差异渲染
+        if (screen_x != origin_.x || screen_y != origin_.y) {
+            origin_ = point{screen_x, screen_y};
+            first_render_ = true;
+            mark_all_dirty();
+        }
         render();
     }
 
@@ -532,10 +573,12 @@ public:
 
         if (start_y >= end_y || start_x >= end_x) return;
 
-        std::cout << ansi::cursor_hide;
+        std::string output;
         for (int y = start_y; y < end_y; ++y)
-            render_line(y, start_x, end_x);
-        std::cout << ansi::cursor_show << std::flush;
+            render_segment(y, start_x, end_x, output);
+        // 同上：渲染后保持真实光标隐藏
+        std::cout << ansi::cursor_hide << output << std::flush;
+        screen_state::claim(this);
     }
 
     // ---- 画布间拷贝 ----
@@ -554,46 +597,33 @@ public:
     }
 
     void mark_all_dirty() {
-        dirty_ = true;
-        dirty_full_ = true;
-        dirty_rect_ = rect{0, 0, width_, height_};
+        std::fill(line_dirty_.begin(), line_dirty_.end(), true);
     }
 
 private:
     int width_ = 0;
     int height_ = 0;
-    std::vector<cell> buffer_;
+    std::vector<cell> buffer_;       // 当前帧缓冲
+    std::vector<cell> prev_buffer_;  // 上一帧已渲染缓冲（差异渲染基准）
+    std::vector<bool> line_dirty_;   // 行脏标记：true 表示该行需参与本次渲染
+    bool first_render_ = true;       // 首次渲染（或整体重绘）标志
     point origin_{0, 0};
     terminal_color default_bg_;  // 全局背景色，为 default_color() 时表示透明
     bool reset_owned_ = false;  // 是否拥有 ansi::reset 修改权
 
-    // 脏区域追踪
-    bool dirty_ = false;
-    bool dirty_full_ = true;
-    rect dirty_rect_{0, 0, 0, 0};
-
     void initialize_buffer() {
         size_t size = static_cast<size_t>(width_) * height_;
         cell bg_cell{U' ', terminal_color::default_color(), default_bg_};
-        buffer_.resize(size, bg_cell);
-        dirty_ = true;
-        dirty_full_ = true;
-        dirty_rect_ = rect{0, 0, width_, height_};
+        buffer_.assign(size, bg_cell);
+        // 差异渲染基准初始化为空白：首次渲染时整幅输出
+        prev_buffer_.assign(size, bg_cell);
+        line_dirty_.assign(static_cast<size_t>(height_), true);
+        first_render_ = true;
     }
 
     void mark_dirty(int x, int y) {
-        dirty_ = true;
-        if (dirty_full_) return;
-        if (dirty_rect_.is_empty()) {
-            dirty_rect_ = rect{x, y, 1, 1};
-        } else {
-            int end_x = (std::max)(dirty_rect_.x + dirty_rect_.width, x + 1);
-            int end_y = (std::max)(dirty_rect_.y + dirty_rect_.height, y + 1);
-            dirty_rect_.x = (std::min)(dirty_rect_.x, x);
-            dirty_rect_.y = (std::min)(dirty_rect_.y, y);
-            dirty_rect_.width = end_x - dirty_rect_.x;
-            dirty_rect_.height = end_y - dirty_rect_.y;
-        }
+        if (x >= 0 && x < width_ && y >= 0 && y < height_)
+            line_dirty_[y] = true;
     }
 
     /**
@@ -613,49 +643,103 @@ private:
     }
 
     /**
-     * @brief 渲染单行中指定列范围的内容
+     * @brief 差异渲染单行：对比当前缓冲与上一帧缓冲，仅输出实际变化的区段
+     * @return 该行是否有内容变化
      */
-    void render_line(int y, int start_x, int end_x) {
-        std::cout << ansi::cursor_position(origin_.y + y + 1, origin_.x + start_x + 1);
+    bool render_line_diff(int y, std::string& output) {
+        const cell* cur = buffer_.data() + static_cast<size_t>(y) * width_;
+        const cell* prev = prev_buffer_.data() + static_cast<size_t>(y) * width_;
+        constexpr int MERGE_GAP = 3;  // 变化区段间隔不超过该值时合并，减少光标定位
 
-        std::string line_output;
+        bool changed = false;
+        int x = 0;
+        while (x < width_) {
+            // 跳过未变化区段
+            while (x < width_ && cur[x] == prev[x]) ++x;
+            if (x >= width_) break;
+
+            int seg_start = x;
+            int seg_end = x;
+            while (seg_end < width_) {
+                if (cur[seg_end] != prev[seg_end]) {
+                    ++seg_end;
+                } else {
+                    // 当前未变化：探测其后 MERGE_GAP 内是否有变化
+                    int probe = seg_end;
+                    while (probe < width_ && probe - seg_end < MERGE_GAP
+                           && cur[probe] == prev[probe])
+                        ++probe;
+                    if (probe < width_ && probe - seg_end <= MERGE_GAP
+                        && cur[probe] != prev[probe]) {
+                        seg_end = probe;  // 小间隙：合并进当前区段
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            // 宽字符完整性：占位列（U'\0'）须与其主字符一并重绘，
+            // 避免单独重绘占位导致宽字符被破坏或残留。
+            if (seg_start > 0 && cur[seg_start].character == U'\0')
+                --seg_start;
+            if (seg_end < width_ && cur[seg_end].character == U'\0')
+                ++seg_end;
+
+            render_segment(y, seg_start, seg_end, output);
+            changed = true;
+            x = seg_end;
+        }
+        return changed;
+    }
+
+    /**
+     * @brief 输出单行中 [x_start, x_end) 列范围的内容到输出缓冲
+     */
+    void render_segment(int y, int x_start, int x_end, std::string& output) {
+        output += ansi::cursor_position(origin_.y + y + 1, origin_.x + x_start + 1);
+
         std::optional<terminal_color> current_fg;
         std::optional<terminal_color> current_bg;
         cell_flags current_flags = cell_flags::none;
 
-        // 行起始先输出 canvas 全局背景色，作为该行底色
+        // 区段起始先复位属性，再应用画布全局背景色
+        output += ansi::reset;
         if (default_bg_.mode() != color_mode::default_mode && !default_bg_.is_transparent()) {
-            line_output += default_bg_.to_background_ansi();
+            output += default_bg_.to_background_ansi();
             current_bg = default_bg_;
         }
 
-        for (int x = start_x; x < end_x; ++x) {
-            const cell& c = buffer_[y * width_ + x];
+        for (int x = x_start; x < x_end; ++x) {
+            const cell& c = buffer_[static_cast<size_t>(y) * width_ + x];
 
             if (c.foreground != current_fg) {
-                line_output += c.foreground.to_foreground_ansi();
+                output += c.foreground.to_foreground_ansi();
                 current_fg = c.foreground;
             }
             // 仅当单元格有明确非透明背景色时才输出背景转义
             if (c.background.mode() != color_mode::default_mode && !c.background.is_transparent()
                 && c.background != current_bg) {
-                line_output += c.background.to_background_ansi();
+                output += c.background.to_background_ansi();
                 current_bg = c.background;
             }
             if (c.flags != current_flags) {
-                line_output += style_escape::from_flags(c.flags);
+                output += style_escape::from_flags(c.flags);
                 current_flags = c.flags;
             }
 
-            if (c.character < 128) {
-                line_output += static_cast<char>(c.character);
-            } else {
-                line_output += text_utils::encode_utf8(c.character);
+            // 宽字符占位列（U'\0'）不额外输出字符：主字符在终端已占满 2 列，
+            // 再输出空格会导致段内列错位（宽字后多 1 列），产生乱字/残留。
+            // 只需推进光标位置，不向输出缓冲追加任何可见字符。
+            if (c.character != U'\0') {
+                if (c.character < 128) {
+                    output += static_cast<char>(c.character);
+                } else {
+                    output += text_utils::encode_utf8(c.character);
+                }
             }
         }
 
-        line_output += ansi::reset;
-        std::cout << line_output;
+        output += ansi::reset;
     }
 };
 

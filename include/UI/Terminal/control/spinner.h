@@ -195,16 +195,16 @@ public:
         auto& ui = terminal_ui_manager::instance();
         running_ = true;
 
+        // 复用同一画布，使差异渲染在帧间生效：每帧仅重绘变化的动画字符，避免整行闪烁
+        canvas cvs(20, 1, ui.config().default_background);
         while (running_) {
             if (stop_condition && stop_condition()) {
                 running_ = false;
                 break;
             }
 
-            canvas cvs(20, 1, ui.config().default_background);
             render(cvs, 0, 0);
             cvs.render_at(screen_x, screen_y);
-            std::cout.flush();
 
             next_frame();
             std::this_thread::sleep_for(

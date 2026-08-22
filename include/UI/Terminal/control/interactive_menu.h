@@ -14,6 +14,8 @@
 #include <string>
 #include <functional>
 #include <iostream>
+#include <thread>
+#include <chrono>
 
 namespace ui {
 
@@ -88,17 +90,22 @@ public:
             ui_man.check_terminal_resize();
             render();
 
-            int key = ui_man.read_key();
-            menu_action action = handle_key(key);
+            // 非阻塞轮询按键：阻塞读键期间无法感知终端 resize，
+            // 改为轮询 + 短休眠，使 resize 能及时检测并重建画布
+            int key = ui_man.read_key_nowait();
+            if (key != ui_man.KEY_NONE) {
+                menu_action action = handle_key(key);
 
-            if (action == menu_action::selected) {
-                result = {menu_action::selected, items_[selected_index_].id};
-                break;
+                if (action == menu_action::selected) {
+                    result = {menu_action::selected, items_[selected_index_].id};
+                    break;
+                }
+                if (action == menu_action::cancelled) {
+                    result = {menu_action::cancelled, -1};
+                    break;
+                }
             }
-            if (action == menu_action::cancelled) {
-                result = {menu_action::cancelled, -1};
-                break;
-            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
 
         restore();
@@ -138,6 +145,9 @@ private:
     int scroll_offset_ = 0;
     bool restored_ = false;
     terminal::terminal_color bg_color_;
+    terminal::canvas cvs_;      // 复用画布：跨帧差异渲染，避免每次按键整幅重绘
+    int cvs_width_ = 0;         // 当前画布尺寸（用于终端 resize 时重建）
+    int cvs_height_ = 0;
 
     static constexpr int HEADER_LINES = 3;
     static constexpr int BOTTOM_LINES = 3;
@@ -235,21 +245,27 @@ private:
     void render() {
         auto& ui_man = terminal::terminal_ui_manager::instance();
 
-        std::cout << "\033[2J\033[H" << std::flush;
-
         int term_width = ui_man.get_terminal_width();
         int term_height = ui_man.get_terminal_height();
 
-        terminal::canvas cvs(term_width, term_height, bg_color_);
-        cvs.clear();
+        // 首帧或终端尺寸变化时重建画布，使差异渲染在帧间生效；
+        // 仅首帧清屏一次，后续由差异渲染增量更新，避免整幅重绘闪烁
+        if (cvs_width_ != term_width || cvs_height_ != term_height) {
+            cvs_ = terminal::canvas(term_width, term_height, bg_color_);
+            cvs_width_ = term_width;
+            cvs_height_ = term_height;
+            std::cout << "\033[2J\033[H" << std::flush;
+        }
+
+        cvs_.clear();
 
         terminal::rect bounds{0, 0, term_width, term_height};
-        cvs.draw_border(bounds, terminal::border_style::rounded,
-                        terminal::colors::opencode::border, terminal::colors::opencode::bg);
+        cvs_.draw_border(bounds, terminal::border_style::rounded,
+                         terminal::colors::opencode::border, terminal::colors::opencode::bg);
 
         terminal::rect title_area{2, 0, term_width - 4, 1};
         terminal::primitives::draw_aligned_text(
-            cvs, title_area, terminal::tr(title_),
+            cvs_, title_area, terminal::tr(title_),
             terminal::horizontal_align::center, terminal::vertical_align::top,
             terminal::colors::opencode::title, terminal::colors::opencode::bg,
             terminal::cell_flags::bold);
@@ -257,13 +273,13 @@ private:
         if (!subtitle_.empty()) {
             terminal::rect sub_area{2, 1, term_width - 4, 1};
             terminal::primitives::draw_aligned_text(
-                cvs, sub_area, terminal::tr(subtitle_),
+                cvs_, sub_area, terminal::tr(subtitle_),
                 terminal::horizontal_align::center, terminal::vertical_align::top,
                 terminal::colors::opencode::dim, terminal::colors::opencode::bg);
         }
 
-        cvs.draw_horizontal_line(1, HEADER_LINES - 1, term_width - 2,
-                                 U'─', terminal::colors::opencode::dim);
+        cvs_.draw_horizontal_line(1, HEADER_LINES - 1, term_width - 2,
+                                  U'─', terminal::colors::opencode::dim);
 
         int content_x = 3;
         int content_y = HEADER_LINES;
@@ -290,15 +306,15 @@ private:
             display_text = terminal::text_utils::truncate_utf8(display_text, max_item_width);
 
             if (item_idx == selected_index_) {
-                cvs.draw_text(content_x, y, display_text,
-                              terminal::colors::opencode::bg, terminal::colors::opencode::accent,
-                              terminal::cell_flags::bold);
+                cvs_.draw_text(content_x, y, display_text,
+                               terminal::colors::opencode::bg, terminal::colors::opencode::accent,
+                               terminal::cell_flags::bold);
             } else if (!item.enabled) {
-                cvs.draw_text(content_x, y, display_text,
-                              terminal::colors::opencode::dim);
+                cvs_.draw_text(content_x, y, display_text,
+                               terminal::colors::opencode::dim);
             } else {
-                cvs.draw_text(content_x, y, display_text,
-                              terminal::colors::opencode::fg);
+                cvs_.draw_text(content_x, y, display_text,
+                               terminal::colors::opencode::fg);
             }
         }
 
@@ -306,15 +322,15 @@ private:
             float progress = (total > 0)
                 ? static_cast<float>(selected_index_) / (total - 1) : 0.0f;
             terminal::rect bar_area{term_width - 3, HEADER_LINES, 1, visible_lines};
-            terminal::primitives::draw_progress_bar(cvs, bar_area, progress,
+            terminal::primitives::draw_progress_bar(cvs_, bar_area, progress,
                                           terminal::colors::opencode::accent,
                                           terminal::colors::opencode::dim,
                                           terminal::colors::opencode::fg,
                                           false);
         }
 
-        cvs.draw_horizontal_line(1, term_height - 3, term_width - 2,
-                                 U'─', terminal::colors::opencode::dim);
+        cvs_.draw_horizontal_line(1, term_height - 3, term_width - 2,
+                                  U'─', terminal::colors::opencode::dim);
 
         std::string footer_text = terminal::tr(footer_);
         if (selected_index_ >= 0 && selected_index_ < total) {
@@ -324,12 +340,11 @@ private:
         }
         terminal::rect footer_area{2, term_height - 2, term_width - 4, 1};
         terminal::primitives::draw_aligned_text(
-            cvs, footer_area, footer_text,
+            cvs_, footer_area, footer_text,
             terminal::horizontal_align::center, terminal::vertical_align::top,
             terminal::colors::opencode::dim);
 
-        cvs.render_at(0, 0);
-        std::cout.flush();
+        cvs_.render_at(0, 0);
     }
 
     menu_result fallback_run() {

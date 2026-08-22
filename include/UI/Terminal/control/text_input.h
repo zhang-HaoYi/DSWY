@@ -93,60 +93,13 @@ public:
 
     size_t get_cursor_position() const { return cursor_pos_; }
 
+    /**
+     * @brief 渲染输入框（绝对坐标）
+     *
+     * 供整屏画布预览场景使用（如 input_text() 先绘制到全屏画布）。
+     */
     void render(canvas& cvs) {
-        if (area_.is_empty()) return;
-
-        if (config_.show_border)
-            cvs.draw_border(area_, config_.border, config_.border_fg, config_.background);
-
-        rect content_area = get_content_area();
-        if (content_area.is_empty()) return;
-
-        // 填充背景
-        for (int y = content_area.y; y < content_area.y + content_area.height; ++y)
-            for (int x = content_area.x; x < content_area.x + content_area.width; ++x)
-                cvs.set_cell(x, y, cell{U' ', config_.foreground, config_.background});
-
-        if (text_.empty() && !config_.placeholder.empty()) {
-            cvs.draw_text_bounded(content_area.x, content_area.y, content_area.width,
-                                  config_.placeholder, config_.placeholder_fg, config_.background);
-        } else {
-            std::u32string display_text = get_display_text();
-            int skip_w = scroll_offset_;
-            size_t start = 0;
-
-            if (skip_w > 0) {
-                int w = 0;
-                for (size_t i = 0; i < display_text.size(); ++i) {
-                    w += text_utils::char_width(display_text[i]);
-                    if (w > skip_w) { start = i; break; }
-                }
-            }
-
-            std::u32string visible;
-            int vw = 0;
-            for (size_t i = start; i < display_text.size() && vw < content_area.width; ++i) {
-                int cw = text_utils::char_width(display_text[i]);
-                if (vw + cw > content_area.width) break;
-                visible += display_text[i];
-                vw += cw;
-            }
-
-            cvs.draw_text(content_area.x, content_area.y, visible,
-                          config_.foreground, config_.background);
-        }
-
-        // 光标
-        if (cursor_visible_) {
-            int cx = content_area.x + get_cursor_screen_x();
-            int cy = content_area.y;
-            if (cx < content_area.x + content_area.width) {
-                char32_t ch = U' ';
-                if (!text_.empty() && cursor_pos_ < text_.size())
-                    ch = get_display_char(text_[cursor_pos_]);
-                cvs.set_cell(cx, cy, cell{ch, config_.cursor_fg, config_.cursor_bg});
-            }
-        }
+        render_impl(cvs, false);
     }
 
     bool handle_key(int key) {
@@ -180,13 +133,20 @@ public:
 
         text_input_result result;
 
+        // 局部画布在屏幕上的绘制原点（resize 时随 area_ 同步更新，避免坐标错位）
+        int draw_x = screen_x;
+        int draw_y = screen_y;
+
         while (true) {
             if (ui.check_terminal_resize()) {
                 auto sz = ui.get_terminal_size();
                 area_.x = 0;
-                area_.y = area_.y;
+                // 终端变矮时限制输入框不超出底部
+                area_.y = (std::min)(area_.y, std::max(0, sz.height - area_.height));
                 area_.width = sz.width;
                 cvs = canvas(area_.width, area_.height);
+                draw_x = area_.x;
+                draw_y = area_.y;
                 adjust_scroll();
             }
             auto now = std::chrono::steady_clock::now();
@@ -196,10 +156,10 @@ public:
                 last_blink = now;
             }
 
-            cvs.clear();
-            render(cvs);
-            cvs.render_at(screen_x, screen_y);
-            std::cout.flush();
+            // 差异渲染：render_impl 使用相对坐标绘制到局部画布；
+            // 光标闪烁仅改动一个单元格，canvas 会只重绘变化区域，避免整幅刷新闪烁
+            render_impl(cvs, true);
+            cvs.render_at(draw_x, draw_y);
 
             int key = ui.read_key_nowait();
             if (key != ui.KEY_NONE) {
@@ -208,6 +168,7 @@ public:
                     result.text = get_text();
                     if (config_.on_complete) config_.on_complete(result.text);
                     ui.disable_raw_mode();
+                    ui.show_cursor();  // 渲染期间真实光标已隐藏，退出时恢复
                     return result;
                 }
 
@@ -215,6 +176,7 @@ public:
                     result.cancelled = true;
                     result.text = get_text();
                     ui.disable_raw_mode();
+                    ui.show_cursor();  // 渲染期间真实光标已隐藏，退出时恢复
                     return result;
                 }
 
@@ -269,6 +231,82 @@ private:
             std::max(0, area_.width - 2),
             std::max(0, area_.height - 2)
         };
+    }
+
+    /**
+     * @brief 输入框渲染实现
+     * @param local true 表示相对坐标（run() 的局部画布，原点即 area_ 左上角）；
+     *              false 表示绝对坐标（全屏画布预览场景）
+     */
+    void render_impl(canvas& cvs, bool local) {
+        if (area_.is_empty()) return;
+
+        // 画布坐标 = 绝对坐标 - 画布原点：
+        // local 模式画布原点即 area_ 左上角 (area_.x, area_.y)；绝对模式原点为 (0, 0)
+        int ox = local ? area_.x : 0;
+        int oy = local ? area_.y : 0;
+
+        if (config_.show_border) {
+            if (local)
+                cvs.draw_border(0, 0, area_.width, area_.height,
+                                config_.border, config_.border_fg, config_.background);
+            else
+                cvs.draw_border(area_, config_.border, config_.border_fg, config_.background);
+        }
+
+        rect content_area = get_content_area();
+        if (content_area.is_empty()) return;
+
+        int content_x = content_area.x - ox;
+        int content_y = content_area.y - oy;
+        int content_w = content_area.width;
+        int content_h = content_area.height;
+
+        // 填充背景
+        for (int y = content_y; y < content_y + content_h; ++y)
+            for (int x = content_x; x < content_x + content_w; ++x)
+                cvs.set_cell(x, y, cell{U' ', config_.foreground, config_.background});
+
+        if (text_.empty() && !config_.placeholder.empty()) {
+            cvs.draw_text_bounded(content_x, content_y, content_w,
+                                  config_.placeholder, config_.placeholder_fg, config_.background);
+        } else {
+            std::u32string display_text = get_display_text();
+            int skip_w = scroll_offset_;
+            size_t start = 0;
+
+            if (skip_w > 0) {
+                int w = 0;
+                for (size_t i = 0; i < display_text.size(); ++i) {
+                    w += text_utils::char_width(display_text[i]);
+                    if (w > skip_w) { start = i; break; }
+                }
+            }
+
+            std::u32string visible;
+            int vw = 0;
+            for (size_t i = start; i < display_text.size() && vw < content_w; ++i) {
+                int cw = text_utils::char_width(display_text[i]);
+                if (vw + cw > content_w) break;
+                visible += display_text[i];
+                vw += cw;
+            }
+
+            cvs.draw_text(content_x, content_y, visible,
+                          config_.foreground, config_.background);
+        }
+
+        // 光标
+        if (cursor_visible_) {
+            int cx = content_x + get_cursor_screen_x();
+            int cy = content_y;
+            if (cx < content_x + content_w) {
+                char32_t ch = U' ';
+                if (!text_.empty() && cursor_pos_ < text_.size())
+                    ch = get_display_char(text_[cursor_pos_]);
+                cvs.set_cell(cx, cy, cell{ch, config_.cursor_fg, config_.cursor_bg});
+            }
+        }
     }
 
     std::u32string get_display_text() const {
