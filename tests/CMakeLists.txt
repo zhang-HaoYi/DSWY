@@ -374,6 +374,15 @@ mylib_add_executable(
 target_compile_options(test_model_save PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_model_save COMMAND test_model_save)
 
+# YOLOv8 yaml scales 变体加载与算子构建验证
+mylib_add_executable(
+    NAME test_yolov8_variant
+    SOURCES test_yolov8_variant.cpp
+    DEPENDS ai_network ai_network_gpu debug_test network parser
+)
+target_compile_options(test_yolov8_variant PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_yolov8_variant COMMAND test_yolov8_variant)
+
 # GPU 后端完整功能测试（RHI 多后端验证，使用 debug::test 框架）
 mylib_add_executable(
     NAME test_all_gpu

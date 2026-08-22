@@ -33,13 +33,32 @@ struct layer_config {
     std::map<std::string, int> params;
 };
 
+// 模型缩放配置（单个变体）
+struct variant_scaling {
+    float depth = 1.0f;      // 深度缩放因子
+    float width = 1.0f;      // 宽度缩放因子
+    int max_channels = 1024; // 最大通道数
+};
+
 // 模型配置结构
 struct model_config {
     int nc = 80;                        // 类别数
-    float depth_multiple = 1.0f;        // 深度缩放因子
-    float width_multiple = 1.0f;        // 宽度缩放因子
+    float depth_multiple = 1.0f;        // 深度缩放因子（当前选中的变体）
+    float width_multiple = 1.0f;        // 宽度缩放因子（当前选中的变体）
+    int max_channels = 1024;            // 最大通道数（当前选中的变体）
+    std::string variant_name;           // 当前选中的变体名（如 "n"）
+    // 由 yaml 的 scales 字段解析所得的所有变体（保序）
+    std::vector<std::pair<std::string, variant_scaling>> scales;
     std::vector<layer_config> backbone; // 骨干网络配置
     std::vector<layer_config> head;     // 检测头配置
+
+    // 选择并获得某变体的缩放参数（找不到时使用全量 1.0）
+    const variant_scaling* get_variant(const std::string& name) const {
+        for (const auto& kv : scales) {
+            if (kv.first == name) return &kv.second;
+        }
+        return nullptr;
+    }
 };
 
 // YAML节点类型枚举
@@ -155,6 +174,9 @@ public:
             type_ = yaml_node_type::MAP;
         }
         if (type_ == yaml_node_type::MAP) {
+            if (map_value_.find(key) == map_value_.end()) {
+                map_order_.push_back(key);   // 记录插入顺序（保序遍历用）
+            }
             map_value_[key] = value;
         }
     }
@@ -168,6 +190,11 @@ public:
             }
         }
         return result;
+    }
+
+    // 按插入顺序获取所有键（保留 yaml 文件中的原始顺序）
+    std::vector<std::string> ordered_keys() const {
+        return map_order_;
     }
     
     // 遍历
@@ -192,6 +219,7 @@ private:
     std::string scalar_value_;
     std::vector<yaml_node> sequence_value_;
     std::map<std::string, yaml_node> map_value_;
+    std::vector<std::string> map_order_;   // 保序键列表（MAP 类型）
     
     // 允许yaml_parser访问私有成员
     friend class yaml_parser;

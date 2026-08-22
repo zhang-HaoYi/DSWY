@@ -2,8 +2,21 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.4
-**更新日期**: 2026-08-22
+**最新版本**: 1.14.5
+**更新日期**: 2026-08-23
+
+---
+
+## [1.14.5] - 2026-08-23
+
+### 🚀 YOLOv8 yaml scales 变体加载与构建
+
+- **yaml 加载器支持 scales 变体**（`yolov8_network.h::load_config_from_yaml`）：解析 `scales:` 命名变体映射（`n/s/m/l/x: [depth,width,max]`）与独立单一缩放（`[d,w,m]`）；支持传 `variant_name` 选择（默认选 yaml 中第一个变体，经 `yaml_node::ordered_keys()` 保序遍历）。此前 yaml 的 `scales:` 字段被完全忽略、加载恒为全量模型。
+- **构建传参支持变体选择**（`build_from_config`/`init_from_config` 新增 `variant_name` 参数 + `apply_variant()`）：`build_backbone`/`build_head` 经 `scale_ch`/`scale_depth` 应用宽度/深度缩放（通道向上对齐 8 的倍数、上限 `max_channels`；重复次数 `max(round(depth*n),1)`），复用层（Conv/C2f/SPPF/Upsample/Concat/Detect）在缩放后均正常实例化。
+- **config 结构扩展**（`parser::model_config`）：新增 `variant_scaling`/`scales`（保序变体表）/`max_channels`/`variant_name`/`get_variant()`；`model_config_to_json/from_json` 同步序列化（自包含 `.pt`/`.json` 保存/加载保留变体信息）。
+- **🔧 头文件命名冲突修复**：`load_config_from_yaml`/`parse_scale_node` 从 `yolov8.h` 移入 `yolov8_network.h`（原 `yolov8.h` 自带 `inference_result` 与 `network_base::inference_result` 在同一 TU 冲突）。
+- ✅ **验证**：新增 `test_yolov8_variant` 4/4（变体解析默认选 n + 各变体算子构建 + 独立缩放 + 变体 n 前向/反向冒烟 loss=0.0107，参数 n=1.8M→x=29.5M 单调递增）；`test_model_save` 4/4 回归通过。
+- 🛠️ **ai_cli tools 随主工程编译**：`examples/ai_cli/CMakeLists.txt` 的 `add_subdirectory(tools)` 挂载 `train_models.exe` 与 `ai_cli` 一并编译，`train_models.exe --model-name xor` 传参运行通过（结构化 start/epoch/done 日志）；MLP 变体配置选项暂未接入，YOLOv8 变体训练留待后续。
 
 ---
 

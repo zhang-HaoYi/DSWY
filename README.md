@@ -2,12 +2,20 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.4
-**更新日期**: 2026-08-22
+**版本**: 1.14.5
+**更新日期**: 2026-08-23
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-23] - YOLOv8 yaml scales 变体加载与构建
+- 🚀 **yaml 加载器支持 scales 变体**：`load_config_from_yaml(path, variant)` 解析 `scales:` 命名变体映射（`n/s/m/l/x: [depth,width,max]`）与独立单一缩放（`[d,w,m]`），默认选第一个变体（保序）
+- 🚀 **构建传参支持变体选择**：`build_from_config`/`init_from_config` 新增 `variant_name` 参数，`build_backbone`/`build_head` 经 `scale_ch`/`scale_depth` 应用宽度/深度缩放（通道对齐 8 倍、上限 max_channels）
+- 🔄 **config 结构扩展**：`model_config` 新增 `variant_scaling`/`scales`/`max_channels`/`variant_name`/`get_variant()`，JSON 序列化同步写入（自包含保存/加载保留变体）
+- 🔧 **解决头文件命名冲突**：`load_config_from_yaml` 从 `yolov8.h` 移入 `yolov8_network.h`（与 `inference_result` 冲突解耦）
+- ✅ **验证**：新增 `test_yolov8_variant` 4/4 通过（变体解析 + 各变体算子构建 + 独立缩放 + 变体 n 前向/反向冒烟 loss=0.0107）；test_model_save 4/4 回归通过
+- 🛠️ **ai_cli tools**：`add_subdirectory(tools)` 随主工程编译，`train_models.exe` 编译并传参运行通过（MLP 变体配置暂未接入，YOLOv8 变体留待后续）
 
 ### [2026-08-22] - 模型保存逻辑重构（完善 pt/json + 黑盒训练器多格式 + AUTO 解析）
 - 🚀 **`.pt` 自包含化**：元数据内嵌网络结构 config，空网络 load 直接就地重建（无需外部 YAML），`yolov8_network` 新增 `init_from_config()`

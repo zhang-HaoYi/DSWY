@@ -1,7 +1,7 @@
 # AI/network 模块开发手册
 
-**版本**: 1.19.0  
-**最后更新**: 2026-08-21  
+**版本**: 1.21.0  
+**最后更新**: 2026-08-23  
 **对应代码**: `include/AI/network/` + `src/AI/`
 
 ---
@@ -151,6 +151,32 @@ net.save("model.json");    // .json：json主文件(元数据+config+权重引�
 network net2 = network::load("model.pt");  // 从.pt加载（空网络自动重建结构）
 ```
 
+### YOLOv8 yaml scales 变体加载与构建
+
+`load_config_from_yaml(path, variant)` 解析 `scales:` 字段并返回选中的变体缩放参数（默认选 yaml 中第一个变体，保序）。`build_from_config`/`init_from_config` 支持 `variant_name` 传参选择变体：
+
+```cpp
+#include <AI/network/Compatible/yolov8/yolov8_network.h>
+
+using namespace AI::network::compatible::yolov8;
+
+// 1. 加载 yaml，默认选择第一个变体（res/yolov8.yaml 为 n: 0.33/0.25/1024）
+parser::model_config cfg = load_config_from_yaml("res/yolov8.yaml");
+// cfg.variant_name == "n"; cfg.depth_multiple/width_multiple/max_channels 已按变体填充
+
+// 2. 显式选择变体（也可构建时传参）
+parser::model_config cfg_x = load_config_from_yaml("res/yolov8.yaml", "x");
+
+// 3. 构建网络：variant_name 会覆盖 config 中的缩放参数
+auto net = yolov8_network::build_from_config(cfg_x, 640, 640, "x");
+```
+
+`scales` 支持两种形态：
+- **命名变体映射**（官方）：`scales: { n: [0.33, 0.25, 1024], s: [0.33, 0.5, 1024], ... }`
+- **独立单一缩放**：`scales: [depth, width, max_channels]`，或顶层 `depth_multiple`/`width_multiple`
+
+缩放规则：通道 `max(round 至 8 的倍数 of width×ch, ≤max_channels)`；重复次数 `max(round(depth×n),1)`。变体参数随网络单调变化（n=1.8M → x=29.5M 参数），各算子（Conv/C2f/SPPF/Upsample/Concat/Detect）在缩放后均可正常构建与前向/反向。
+
 ### 测试
 
 测试位于 `examples/` 目录下。使用以下命令运行：
@@ -166,6 +192,7 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.21.0 | 2026-08-23 | YOLOv8 yaml scales 变体加载与构建：`load_config_from_yaml(path, variant)` 解析 `scales:`（命名变体映射 `n/s/m/l/x:[depth,width,max]` 与独立单一缩放 `[d,w,m]`，默认选第一个，保序）；`build_from_config`/`init_from_config` 新增 `variant_name` + `apply_variant()`，`build_backbone`/`build_head` 经 `scale_ch`/`scale_depth` 应用缩放；`model_config` 扩展 `variant_scaling`/`scales`/`max_channels`/`variant_name`；loader 由 `yolov8.h` 移入 `yolov8_network.h`（解 `inference_result` 命名冲突）；test_yolov8_variant 4/4；ai_cli tools 随主工程编译 |
 | 1.20.0 | 2026-08-22 | 模型保存逻辑重构：`.pt` 自包含化（元数据内嵌 config，空网络 load 自动重建）；`.json` 配套 `model_serializer::save_weights_binary` 伴生 `.weights.bin`（AI 模块原生二进制保留函数）；黑盒训练器 `train_loop` 实际使用 `cfg.model_format`/`cfg.save_formats` 多格式保存；AUTO 解析落地（YOLOv8→`.pt`/其他→`.json`）；修复 `save_pytorch` 跨容器迭代器断言；test_model_save 4/4 |
 | 1.19.0 | 2026-08-21 | DX12 显存缓冲池落地：`dx12_buffer_pool` 真实实现统一 `rhi::buffer_pool`（精确尺寸分组 + pending 延迟退役，不照搬 GL 机制）；gpu_backend directx12 分支建池并 set_pool_linkage；test_dx12_buffer_pool 3/3 用例真实 GPU 通过；DX12 GLSL→HLSL 翻译器不完善确认（直接写 HLSL）（详见第 6 章 6.8） |
 | 1.18.0 | 2026-08-20 | GL 加速链优化收官：真 GEMM（im2col+tile shader + 16M 统一分块大图保护）、RHI Buffer/Descriptor 池 + 延迟释放、命令批处理（glFinish 每算子→每批）；P0 修复（批处理空批次丢 recorder，GL loss 22.30→7.30）；新增 test_gl_command_batch 隔离测试（详见第 6 章 6.6） |
