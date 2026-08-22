@@ -30,13 +30,17 @@ void main() {
 
     if (out_x >= push_constant_1_6 || out_y >= push_constant_1_5 || c >= push_constant_1_0) return;
 
+    // same padding：必须与 forward 池化 `in = out*S + ky - pad` 窗口语义一致，
+    // 否则 argmax 定位错位 → 梯度写错位置。pad = pool_size/2。
+    int pad = push_constant_1_3 / 2;
+
     float max_val = -1e38;
     int max_idx = -1;
 
     for (int py = 0; py < push_constant_1_3; py++) {
         for (int px = 0; px < push_constant_1_3; px++) {
-            int in_y = out_y * push_constant_1_4 + py;
-            int in_x = out_x * push_constant_1_4 + px;
+            int in_y = out_y * push_constant_1_4 + py - pad;
+            int in_x = out_x * push_constant_1_4 + px - pad;
             if (in_y >= 0 && in_y < push_constant_1_1 && in_x >= 0 && in_x < push_constant_1_2) {
                 int in_idx = (c * push_constant_1_1 + in_y) * push_constant_1_2 + in_x;
                 if (data_in[in_idx] > max_val) {
@@ -78,11 +82,14 @@ void main() {
 
     if (out_x >= push_constant_1_6 || out_y >= push_constant_1_5 || c >= push_constant_1_0) return;
 
+    // same padding：与 forward 池化窗口语义一致
+    int pad = push_constant_1_3 / 2;
+
     int count = 0;
     for (int py = 0; py < push_constant_1_3; py++) {
         for (int px = 0; px < push_constant_1_3; px++) {
-            int in_y = out_y * push_constant_1_4 + py;
-            int in_x = out_x * push_constant_1_4 + px;
+            int in_y = out_y * push_constant_1_4 + py - pad;
+            int in_x = out_x * push_constant_1_4 + px - pad;
             if (in_y >= 0 && in_y < push_constant_1_1 && in_x >= 0 && in_x < push_constant_1_2) {
                 count++;
             }
@@ -95,8 +102,8 @@ void main() {
 
     for (int py = 0; py < push_constant_1_3; py++) {
         for (int px = 0; px < push_constant_1_3; px++) {
-            int in_y = out_y * push_constant_1_4 + py;
-            int in_x = out_x * push_constant_1_4 + px;
+            int in_y = out_y * push_constant_1_4 + py - pad;
+            int in_x = out_x * push_constant_1_4 + px - pad;
             if (in_y >= 0 && in_y < push_constant_1_1 && in_x >= 0 && in_x < push_constant_1_2) {
                 int in_idx = (c * push_constant_1_1 + in_y) * push_constant_1_2 + in_x;
                 if (in_idx >= 0 && in_idx < push_constant_1_7) {

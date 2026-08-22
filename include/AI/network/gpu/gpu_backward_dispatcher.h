@@ -109,15 +109,6 @@ public:
         int channels, int height, int width,
         int pool_size, int stride, int out_height, int out_width
     );
-
-    // 按通道切 tensor（GPU concat 反传的基本算子）
-    // 把 data_in 中 [start_ch, start_ch+num_ch) 通道段拷贝到新 buffer 并返回
-    // 供 SPPF 4 路 concat 反传（grad_concat → grad_cv1_out/pool1/pool2/pool3）
-    result<gpu_tensor> dispatch_split_channels_gpu(
-        const gpu_tensor& input,
-        int total_channels, int elements_per_channel,
-        int start_channel, int num_channels
-    );
     
     // Activation backward GPU 常驻版（原地 grad_input）
     // 【输入语义】input 必须是激活后输出 y（与 CPU activate_der(y) 一致，
@@ -1503,53 +1494,6 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_maxpool_backward_gpu
     stats_.total_dispatches++;
 
     return result<gpu_tensor>::success(std::move(grad_in_buf));
-}
-
-inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_split_channels_gpu(
-    const gpu_tensor& input,
-    int total_channels, int elements_per_channel,
-    int start_channel, int num_channels) {
-
-    // 目标 buffer 大小 = num_channels * elements_per_channel
-    size_t out_size = static_cast<size_t>(num_channels) * elements_per_channel;
-    gpu_tensor out_buf = device_mgr_->create_buffer(out_size);
-    if (auto r = device_mgr_->upload_to_gpu(out_buf); !r.ok()) {
-        return result<gpu_tensor>::failure(r.error());
-    }
-
-    // 安全：buffer 无效时从 host_data 重传
-    gpu_tensor input_local;
-    const gpu_tensor* in_ref = &input;
-    if (!input.buffer || input.buffer == 0) {
-        input_local = device_mgr_->create_buffer(input.host_data.size());
-        input_local.host_data = input.host_data;
-        device_mgr_->upload_to_gpu(input_local);
-        in_ref = &input_local;
-    }
-    gpu_tensor& in_mut = const_cast<gpu_tensor&>(*in_ref);
-
-    std::vector<rhi::descriptor_binding> bindings = {
-        {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
-        {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
-    };
-
-    auto ok = execute_shader(shaders::get_split_tensor_shader(), "split_tensor",
-        {static_cast<uint32_t>(total_channels * elements_per_channel),
-         static_cast<uint32_t>(total_channels),
-         static_cast<uint32_t>(elements_per_channel),
-         static_cast<uint32_t>(start_channel),
-         static_cast<uint32_t>(num_channels)},
-        bindings, {&in_mut, &out_buf},
-        rhi::compute_dispatch_dims::from_global(
-            static_cast<uint32_t>(out_size), 256), 256);
-
-    if (!ok.ok()) {
-        print(MES::_war, "<GPU_SPLIT> split_tensor失败: {}", ok.error_string());
-        stats_.cpu_fallbacks++;
-        return result<gpu_tensor>::failure(network_error::gpu_error);
-    }
-    stats_.total_dispatches++;
-    return result<gpu_tensor>::success(std::move(out_buf));
 }
 
 inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_activation_backward_gpu(
