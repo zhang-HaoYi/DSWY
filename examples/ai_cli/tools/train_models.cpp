@@ -3,13 +3,7 @@
  * @brief ai-cli 模型训练工具
  *
  * 独立的模型训练命令行工具，供 ai-cli 服务端通过进程间通信（ProcessPipe）拉起调用。
- *
- * 功能：
- * - 支持传入训练模型名称（--model-name）
- * - 提供完整可配置参数体系（训练轮数、批次大小、学习率、隐含层等）
- * - 所有参数均设置合理默认值，未指定参数时仍可正常启动训练
- * - 输出结构化的可解析训练日志：`[train][事件] {json}`，
- *   供服务端训练输出解析服务转换为结构化数据
+ * 所有参数均映射至 full_training_config，由黑盒训练器 full_trainer::run() 统一执行。
  *
  * 依赖（全部为本库模块）：
  *   mylib_ai_network（full_trainer 黑盒训练器）
@@ -36,12 +30,7 @@ constexpr const char* TAG_EPOCH = "[train][epoch] ";
 constexpr const char* TAG_DONE  = "[train][done] ";
 constexpr const char* TAG_ERROR = "[train][error] ";
 
-/**
- * @brief 生成一个可被服务端解析的 JSON 对象（仅整/浮点/字符串/数组字段）
- *
- * 此处不使用仓库 JSON 库，改用手工拼接，保证发送到 stdout 的格式绝对干净可解析，
- * 且不依赖额外链接（避免训练工具引入解析器依赖）。
- */
+/// 手工拼接 JSON 字段（不依赖仓库 JSON 库，保证 stdout 格式干净可解析）
 std::string json_field(const std::string& key, const std::string& value) {
     std::ostringstream oss;
     oss << "\"" << key << "\":\"" << value << "\"";
@@ -55,7 +44,6 @@ std::string json_field(const std::string& key, T value) {
     return oss.str();
 }
 
-/// 拼接一组字段为 JSON 对象
 std::string json_object(const std::vector<std::string>& fields) {
     std::string out = "{";
     for (size_t i = 0; i < fields.size(); ++i) {
@@ -66,7 +54,6 @@ std::string json_object(const std::vector<std::string>& fields) {
     return out;
 }
 
-/// 带引号转义的字符串字段
 std::string str_field(const std::string& key, const std::string& value) {
     std::string v = value;
     std::string escaped;
@@ -81,40 +68,20 @@ std::string str_field(const std::string& key, const std::string& value) {
 
 /**
  * @brief 训练主流程（调用黑盒训练器 full_trainer::run）
- * @param model_name  模型名称（决定网络结构与激活函数）
- * @param epochs      训练轮数
- * @param batch_size  批次大小
- * @param learning_rate 学习率
- * @param hidden_size 隐含层神经元数
- * @param sample_count 合成样本数
- * @return 退出码
  */
-static int run_training(const std::string& model_name, const std::string& model_category,
-                        int epochs, int batch_size,
-                        float learning_rate, int hidden_size, int sample_count) {
+static int run_training(const AI::network::api::full_training_config& config) {
     // 输出训练开始信息（保持结构化日志格式）
     std::cout << TAG_START << json_object({
-        str_field("model", model_name),
-        json_field("epochs", epochs),
-        json_field("batch_size", batch_size),
-        json_field("learning_rate", learning_rate),
-        json_field("hidden_size", hidden_size),
-        json_field("samples", sample_count),
-        json_field("input_dim", 4),
-        json_field("output_dim", 3)
+        str_field("model", config.model_name),
+        str_field("category", config.model_category),
+        str_field("device", config.device),
+        json_field("epochs", config.epochs),
+        json_field("batch_size", config.batch_size),
+        json_field("learning_rate", static_cast<double>(config.learning_rate)),
+        json_field("max_samples", config.max_samples),
+        str_field("dataset", config.dataset_path),
+        str_field("yaml", config.yaml_path)
     }) << std::endl;
-
-    // 构建黑盒训练配置
-    AI::network::api::full_training_config config;
-    config.model_name = model_name;
-    config.model_category = model_category;  // "auto" / "mlp" / "yolov8"
-    config.epochs = epochs;
-    config.batch_size = batch_size;
-    config.learning_rate = learning_rate;
-    config.max_samples = sample_count;
-    config.num_classes = 3;
-    config.device = "cpu";
-    config.model_format = AI::network::api::save_format::JSON;
 
     // 调用黑盒训练器
     auto result = AI::network::api::full_trainer::run(config);
@@ -127,7 +94,7 @@ static int run_training(const std::string& model_name, const std::string& model_
         return 1;
     }
 
-    // 输出训练结束信息（保持结构化日志格式）
+    // 输出训练结束信息
     int best_accuracy = result.history.train_accuracy.empty() ? 0
         : static_cast<int>(*std::max_element(result.history.train_accuracy.begin(),
                                               result.history.train_accuracy.end()));
@@ -135,67 +102,109 @@ static int run_training(const std::string& model_name, const std::string& model_
         str_field("status", "success"),
         json_field("best_accuracy", best_accuracy),
         json_field("total_time_s", result.total_time_seconds),
-        str_field("model", model_name)
+        str_field("model", config.model_name)
     }) << std::endl;
 
-    LOG_INFO("训练完成，模型: {}, 最终损失: {}", model_name, result.final_loss);
+    LOG_INFO("训练完成，模型: {}, 最终损失: {}", config.model_name, result.final_loss);
     return 0;
 }
 
-/**
- * @brief 主函数
- */
 int main(int argc, char* argv[]) {
     parser::argparse::ArgumentParser parser("train_models");
     parser.set_description("ai-cli 模型训练工具：支持 MLP/YOLOv8 黑盒训练");
 
-    // 训练模型名称
+    // ═══════════════ 模型 ═══════════════
     parser.add_argument("--model-name", "-m")
-        .set_type<std::string>()
-        .set_default("mlp")
-        .set_help("训练模型名称（mlp/xor，默认 mlp）");
-
-    // 训练轮数
-    parser.add_argument("--epochs", "-e")
-        .set_type<int>()
-        .set_default(20)
-        .set_help("训练轮数（默认 20）");
-
-    // 批次大小
-    parser.add_argument("--batch-size", "-b")
-        .set_type<int>()
-        .set_default(8)
-        .set_help("批次大小（默认 8）");
-
-    // 学习率
-    parser.add_argument("--learning-rate", "--lr")
-        .set_type<double>()
-        .set_default(0.01)
-        .set_help("学习率（默认 0.01）");
-
-    // 隐含层神经元数
-    parser.add_argument("--hidden-size", "-h")
-        .set_type<int>()
-        .set_default(16)
-        .set_help("隐含层神经元数（默认 16）");
-
-    // 样本数量
-    parser.add_argument("--samples", "-s")
-        .set_type<int>()
-        .set_default(200)
-        .set_help("合成样本数量（默认 200）");
-
-    // 模型类别（传给黑盒训练器路由）
+        .set_type<std::string>().set_default("mlp")
+        .set_help("模型名称（用于输出目录命名，默认 mlp）");
     parser.add_argument("--model-category")
-        .set_type<std::string>()
-        .set_default("auto")
-        .set_help("模型类别：auto/mlp/yolov8（默认 auto）");
+        .set_type<std::string>().set_default("auto")
+        .set_help("模型类别：auto/mlp/yolov8（默认 auto，auto 按 YAML 有无自动推断）");
+    parser.add_argument("--yaml-path")
+        .set_type<std::string>().set_default("")
+        .set_help("YOLOv8 YAML 配置文件路径（yolov8 模式必需）");
+    parser.add_argument("--num-classes")
+        .set_type<int>().set_default(0)
+        .set_help("类别数（0=由 YAML/模型自动决定，默认 0）");
+    parser.add_argument("--img-size")
+        .set_type<int>().set_default(640)
+        .set_help("输入图像尺寸（YOLOv8 letterbox 目标大小，默认 640）");
 
-    // 帮助
+    // ═══════════════ 数据集 ═══════════════
+    parser.add_argument("--dataset-path")
+        .set_type<std::string>().set_default("")
+        .set_help("NDJSON 数据集文件路径（YOLOv8 模式必需）");
+    parser.add_argument("--download-images")
+        .set_boolean().set_help("是否下载远程图像（默认 true）");
+
+    // ═══════════════ 训练 ═══════════════
+    parser.add_argument("--epochs", "-e")
+        .set_type<int>().set_default(50)
+        .set_help("训练轮数（默认 50）");
+    parser.add_argument("--batch-size", "-b")
+        .set_type<int>().set_default(16)
+        .set_help("批次大小（默认 16）");
+    parser.add_argument("--learning-rate", "--lr")
+        .set_type<double>().set_default(0.01)
+        .set_help("学习率（默认 0.01）");
+    parser.add_argument("--max-samples")
+        .set_type<int>().set_default(0)
+        .set_help("最大训练样本数（0=不限制，默认 0）");
+    parser.add_argument("--warmup-epochs")
+        .set_type<int>().set_default(0)
+        .set_help("学习率预热轮数（0=不预热，默认 0）");
+    parser.add_argument("--cosine-annealing")
+        .set_boolean().set_help("启用余弦退火学习率调度（默认 true）");
+    parser.add_argument("--grad-clip-norm")
+        .set_type<double>().set_default(100.0)
+        .set_help("梯度裁剪阈值（0=禁用，默认 100）");
+
+    // ═══════════════ 设备 ═══════════════
+    parser.add_argument("--device")
+        .set_type<std::string>().set_default("cpu")
+        .set_help("计算设备：cpu / rhi-gl / rhi-dx12（默认 cpu）");
+
+    // ═══════════════ 后处理（YOLOv8 推理） ═══════════════
+    parser.add_argument("--conf-threshold")
+        .set_type<double>().set_default(0.25)
+        .set_help("置信度阈值（默认 0.25）");
+    parser.add_argument("--iou-threshold")
+        .set_type<double>().set_default(0.45)
+        .set_help("NMS IoU 阈值（默认 0.45）");
+    parser.add_argument("--max-detections")
+        .set_type<int>().set_default(300)
+        .set_help("最大检测数 Top-K（默认 300）");
+
+    // ═══════════════ 验证 ═══════════════
+    parser.add_argument("--validation-freq")
+        .set_type<int>().set_default(5)
+        .set_help("验证间隔，每 N 轮验证一次（0=不验证，默认 5）");
+    parser.add_argument("--val-images")
+        .set_type<int>().set_default(0)
+        .set_help("验证图片数量（0=自动随机抽取，默认 0）");
+
+    // ═══════════════ 输出 ═══════════════
+    parser.add_argument("--output-dir")
+        .set_type<std::string>().set_default("")
+        .set_help("输出目录（空=自动，位于 exe_dir/res/models/<model_name>/）");
+
+    // ═══════════════ 模型保存 ═══════════════
+    parser.add_argument("--model-format")
+        .set_type<std::string>().set_default("auto")
+        .set_help("模型保存格式：auto/json/binary/onnx/pytorch/all（默认 auto）");
+
+    // MLP 专用
+    parser.add_argument("--hidden-size", "-h")
+        .set_type<int>().set_default(16)
+        .set_help("MLP 隐含层神经元数（仅 MLP 模式，默认 16）");
+    parser.add_argument("--samples", "-s")
+        .set_type<int>().set_default(200)
+        .set_help("MLP 合成样本数量（仅 MLP 模式，默认 200）");
+
     parser.add_argument("--help", "-help")
-        .set_boolean()
-        .set_help("显示帮助信息");
+        .set_boolean().set_help("显示帮助信息");
 
+    // ── 解析参数 ──
     parser::argparse::Args args;
     try {
         args = parser.parse_args(argc, argv);
@@ -205,21 +214,52 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    std::string model_name = args.get_or<std::string>("--model-name", "mlp");
-    int epochs      = args.get_or<int>("--epochs", 20);
-    int batch_size  = args.get_or<int>("--batch-size", 8);
-    double lr       = args.get_or<double>("--learning-rate", 0.01);
-    int hidden      = args.get_or<int>("--hidden-size", 16);
-    int samples     = args.get_or<int>("--samples", 200);
-    std::string model_category = args.get_or<std::string>("--model-category", "auto");
+    // ── 构建 full_training_config ──
+    AI::network::api::full_training_config config;
 
-    // 参数校验与保护性默认
-    if (epochs < 1)     epochs = 1;
-    if (batch_size < 1) batch_size = 1;
-    if (lr <= 0.0)      lr = 0.01;
-    if (hidden < 4)     hidden = 4;
-    if (samples < batch_size) samples = batch_size;
+    // 模型
+    config.model_name      = args.get_or<std::string>("--model-name", "mlp");
+    config.model_category  = args.get_or<std::string>("--model-category", "auto");
+    config.yaml_path       = args.get_or<std::string>("--yaml-path", "");
+    config.num_classes     = args.get_or<int>("--num-classes", 0);
+    config.img_size        = args.get_or<int>("--img-size", 640);
 
-    return run_training(model_name, model_category, epochs, batch_size, static_cast<float>(lr),
-                        hidden, samples);
+    // 数据集
+    config.dataset_path    = args.get_or<std::string>("--dataset-path", "");
+    config.download_images = args.has("--download-images");
+
+    // 训练
+    config.epochs           = args.get_or<int>("--epochs", 50);
+    config.batch_size       = args.get_or<int>("--batch-size", 16);
+    config.learning_rate    = static_cast<float>(args.get_or<double>("--learning-rate", 0.01));
+    config.max_samples      = args.get_or<int>("--max-samples", 0);
+    config.warmup_epochs    = args.get_or<int>("--warmup-epochs", 0);
+    config.cosine_annealing = args.has("--cosine-annealing");
+    config.grad_clip_norm   = static_cast<float>(args.get_or<double>("--grad-clip-norm", 100.0));
+
+    // 设备
+    config.device = args.get_or<std::string>("--device", "cpu");
+
+    // 后处理
+    config.conf_threshold  = static_cast<float>(args.get_or<double>("--conf-threshold", 0.25));
+    config.iou_threshold   = static_cast<float>(args.get_or<double>("--iou-threshold", 0.45));
+    config.max_detections  = args.get_or<int>("--max-detections", 300);
+
+    // 验证
+    config.validation_freq = args.get_or<int>("--validation-freq", 5);
+    config.val_images      = args.get_or<int>("--val-images", 0);
+
+    // 输出
+    config.output_dir = args.get_or<std::string>("--output-dir", "");
+
+    // 模型保存格式
+    std::string fmt_str = args.get_or<std::string>("--model-format", "auto");
+    if (fmt_str == "json")       config.model_format = AI::network::api::save_format::JSON;
+    else if (fmt_str == "binary")   config.model_format = AI::network::api::save_format::BINARY;
+    else if (fmt_str == "onnx")     config.model_format = AI::network::api::save_format::ONNX;
+    else if (fmt_str == "pytorch")  config.model_format = AI::network::api::save_format::PYTORCH;
+    else if (fmt_str == "all")      config.model_format = AI::network::api::save_format::ALL;
+    else                            config.model_format = AI::network::api::save_format::AUTO;
+
+    return run_training(config);
 }

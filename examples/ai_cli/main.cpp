@@ -33,6 +33,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -434,23 +435,60 @@ static bool start_training_task(const json& config) {
     };
 
     std::vector<std::string> args;
-    args.push_back("--model-name");
-    args.push_back(str_opt("model_name", "mlp"));
-    args.push_back("--epochs");
-    args.push_back(std::to_string(int_opt("epochs", 20)));
-    args.push_back("--batch-size");
-    args.push_back(std::to_string(int_opt("batch_size", 8)));
-    args.push_back("--learning-rate");
-    args.push_back(std::to_string(dbl_opt("learning_rate", 0.01)));
-    args.push_back("--hidden-size");
-    args.push_back(std::to_string(int_opt("hidden_size", 16)));
-    args.push_back("--samples");
-    args.push_back(std::to_string(int_opt("samples", 200)));
+    auto add_str = [&](const char* key, const std::string& val) {
+        args.push_back(key);
+        args.push_back(val);
+    };
+    auto add_int = [&](const char* key, int val) {
+        args.push_back(key);
+        args.push_back(std::to_string(val));
+    };
+    auto add_dbl = [&](const char* key, double val) {
+        args.push_back(key);
+        args.push_back(std::to_string(val));
+    };
 
-    // 新增：模型类别（传给黑盒训练器路由）
-    std::string model_category = str_opt("model_category", "auto");
-    args.push_back("--model-category");
-    args.push_back(model_category);
+    // 模型
+    add_str("--model-name", str_opt("model_name", "mlp"));
+    add_str("--model-category", str_opt("model_category", "auto"));
+    add_str("--yaml-path", str_opt("yaml_path", ""));
+    add_int("--num-classes", int_opt("num_classes", 0));
+    add_int("--img-size", int_opt("img_size", 640));
+
+    // 数据集
+    add_str("--dataset-path", str_opt("dataset_path", ""));
+    if (config.is_object() && config["download_images"].is_boolean() && config["download_images"].as_bool()) {
+        args.push_back("--download-images");
+    }
+
+    // 训练
+    add_int("--epochs", int_opt("epochs", 50));
+    add_int("--batch-size", int_opt("batch_size", 16));
+    add_dbl("--learning-rate", dbl_opt("learning_rate", 0.01));
+    add_int("--max-samples", int_opt("max_samples", 0));
+    add_int("--warmup-epochs", int_opt("warmup_epochs", 0));
+    if (config.is_object() && config["cosine_annealing"].is_boolean() && config["cosine_annealing"].as_bool()) {
+        args.push_back("--cosine-annealing");
+    }
+    add_dbl("--grad-clip-norm", dbl_opt("grad_clip_norm", 100.0));
+
+    // 设备
+    add_str("--device", str_opt("device", "cpu"));
+
+    // 后处理
+    add_dbl("--conf-threshold", dbl_opt("conf_threshold", 0.25));
+    add_dbl("--iou-threshold", dbl_opt("iou_threshold", 0.45));
+    add_int("--max-detections", int_opt("max_detections", 300));
+
+    // 验证
+    add_int("--validation-freq", int_opt("validation_freq", 5));
+    add_int("--val-images", int_opt("val_images", 0));
+
+    // 输出
+    add_str("--output-dir", str_opt("output_dir", ""));
+
+    // 模型保存
+    add_str("--model-format", str_opt("model_format", "auto"));
 
     // 创建并启动进程
     auto pipe = std::make_shared<comm::ProcessPipe>();
@@ -1059,25 +1097,99 @@ static bool terminal_key_pressed() {
 #endif
 }
 
-/// 通过 /tools/train_models 提交训练配置
+/// 通过 /tools/train_models 提交训练配置（列表式参数编辑）
 static void frontend_send_train(uint16_t port) {
-    // 使用库内文本输入控件收集配置（带默认值）
-    std::string model = ui::terminal::input_text("模型名称 (mlp/xor)", "mlp");
-    if (model.empty()) model = "mlp";
-    std::string category = ui::terminal::input_text("模型类别 (auto/mlp/yolo)", "auto");
-    if (category.empty()) category = "auto";
-    // 映射 yolo → yolov8
-    if (category == "yolo") category = "yolov8";
-    std::string epochs_s = ui::terminal::input_text("训练轮数 (默认 20)", "20");
-    std::string lr_s = ui::terminal::input_text("学习率 (默认 0.01)", "0.01");
-    std::string bs_s = ui::terminal::input_text("批次大小 (默认 8)", "8");
+    // 所有可配置参数（键 → 默认值）
+    std::map<std::string, std::string> params = {
+        {"model_name",      "mlp"},
+        {"model_category",  "auto"},
+        {"device",          "cpu"},
+        {"epochs",          "50"},
+        {"batch_size",      "16"},
+        {"learning_rate",   "0.01"},
+        {"dataset_path",    ""},
+        {"yaml_path",       ""},
+        {"num_classes",     "0"},
+        {"max_samples",     "0"},
+        {"warmup_epochs",   "0"},
+        {"cosine_annealing","true"},
+        {"grad_clip_norm",  "100"},
+        {"conf_threshold",  "0.25"},
+        {"iou_threshold",   "0.45"},
+        {"max_detections",  "300"},
+        {"validation_freq", "5"},
+        {"val_images",      "0"},
+        {"model_format",    "auto"},
+    };
 
+    // 参数显示标签
+    auto param_label = [](const std::string& key, const std::string& val) -> std::string {
+        if (val.empty()) return key + " = (空)";
+        return key + " = " + val;
+    };
+
+    // 构建菜单项
+    ui::interactive_menu menu;
+    menu.set_title("训练参数配置");
+    menu.set_subtitle("选择参数进行编辑，完成后选「开始训练」");
+
+    // 菜单 id 映射：0=开始训练, 1..N=参数项
+    auto build_menu = [&]() {
+        menu.clear_items();
+        menu.add_item(ui::menu_item(0, "▶ 开始训练", "使用当前参数提交训练任务"));
+        menu.add_item(ui::menu_item(-1, "──── 参数列表 ────", ""));
+
+        int id = 1;
+        for (const auto& [key, val] : params) {
+            std::string label = param_label(key, val);
+            menu.add_item(ui::menu_item(id++, label, "编辑 " + key));
+        }
+    };
+
+    while (true) {
+        build_menu();
+        auto result = menu.run();
+
+        if (result.action == ui::menu_action::cancelled || result.selected_id == 0) {
+            if (result.selected_id == 0) break;  // 开始训练
+            return;  // Esc 退出
+        }
+
+        // 找到对应参数并编辑
+        if (result.selected_id > 0) {
+            auto it = params.begin();
+            std::advance(it, result.selected_id - 1);
+            if (it != params.end()) {
+                std::string new_val = ui::terminal::input_text(
+                    "编辑 " + it->first, it->second);
+                if (!new_val.empty()) {
+                    it->second = new_val;
+                }
+            }
+        }
+    }
+
+    // 映射特殊值
+    if (params["model_category"] == "yolo") params["model_category"] = "yolov8";
+
+    // 构建 JSON body
     json body(json::object_type{});
-    body["model_name"] = model;
-    body["model_category"] = category;
-    body["epochs"] = std::atoi(epochs_s.c_str());
-    body["learning_rate"] = std::atof(lr_s.c_str());
-    body["batch_size"] = std::atoi(bs_s.c_str());
+    for (const auto& [key, val] : params) {
+        if (val.empty()) continue;
+        // 数值类型字段
+        if (key == "epochs" || key == "batch_size" || key == "num_classes" ||
+            key == "max_samples" || key == "warmup_epochs" || key == "max_detections" ||
+            key == "validation_freq" || key == "val_images" || key == "img_size") {
+            body[key] = std::atoi(val.c_str());
+        } else if (key == "learning_rate" || key == "grad_clip_norm" ||
+                   key == "conf_threshold" || key == "iou_threshold") {
+            body[key] = std::atof(val.c_str());
+        } else if (key == "cosine_annealing") {
+            body[key] = (val == "true" || val == "1");
+        } else {
+            body[key] = val;
+        }
+    }
 
     try {
         network::api::http_client_config config;
