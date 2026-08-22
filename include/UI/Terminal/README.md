@@ -194,19 +194,22 @@ canvas 支持统一的全局背景色（`clear()` / 构造函数参数），通�
 
 ### 内置主题
 
-**opencode**（默认，Catppuccin Mocha 衍生）：
+**opencode**（默认，OpenCode 官方深色：深黑背景 + 暖橙主色）：
 
 | 名称 | 色值 | 用途 |
 |------|------|------|
-| `colors::opencode::bg` | `#1e1e2e` | 深蓝黑背景 |
-| `colors::opencode::fg` | `#cdd6f4` | 暖白前景 |
-| `colors::opencode::accent` | `#89b4fa` | 淡蓝强调 |
-| `colors::opencode::success` | `#a6e3a1` | 淡绿成功 |
-| `colors::opencode::warning` | `#f9e2af` | 淡黄警告 |
-| `colors::opencode::error` | `#f38ba8` | 淡红错误 |
-| `colors::opencode::title` | `#cba6f7` | 淡紫标题 |
-| `colors::opencode::dim` | `#6c7086` | 灰色暗淡 |
-| `colors::opencode::border` | `#45475a` | 面板边框 |
+| `colors::opencode::bg` | `#0a0a0a` | 深黑背景 |
+| `colors::opencode::fg` | `#eeeeee` | 亮灰前景 |
+| `colors::opencode::accent` | `#fab283` | 暖橙强调（primary） |
+| `colors::opencode::success` | `#7fd88f` | 绿 |
+| `colors::opencode::warning` | `#f5a742` | 橙黄 |
+| `colors::opencode::error` | `#e06c75` | 红 |
+| `colors::opencode::title` | `#fab283` | 标题（暖橙） |
+| `colors::opencode::dim` | `#808080` | 灰（textMuted） |
+| `colors::opencode::border` | `#484848` | 边框 |
+| `colors::opencode::input_bg` | `#141414` | 面板背景 |
+| `colors::opencode::link` | `#5c9cf5` | 次级蓝 |
+| `colors::opencode::highlight` | `#9d7cd8` | 紫 |
 
 另有 `colors::minimal`（简洁 16 色）和 `colors::light`（浅色主题）。
 
@@ -236,8 +239,10 @@ canvas 支持统一的全局背景色（`clear()` / 构造函数参数），通�
 | `shutdown()` | 关闭终端（恢复原始模式） |
 | `create_canvas(w, h)` / `create_canvas(size)` | 创建画布 |
 | `create_full_screen_canvas()` | 全屏画布 |
-| `enable_raw_mode()` / `disable_raw_mode()` | 终端原始模式管理（消除 6 处重复） |
-| `read_key()` / `kbhit()` | 按键读取（方向键/功能键统一映射） |
+| `enable_raw_mode()` / `disable_raw_mode()` | 终端原始模式管理（消除 6 处重复，显式启用鼠标输入） |
+| `read_key()` / `read_key_nowait()` / `kbhit()` | 按键读取（方向键/功能键统一映射） |
+| `poll_event_nowait()` | 统一输入事件轮询（按键/鼠标），交互控件优先使用 |
+| `read_mouse_nowait()` | 读取暂存的鼠标事件 |
 | `get_terminal_width()` / `get_terminal_height()` | 终端尺寸 |
 
 ## control 交互控件
@@ -288,6 +293,7 @@ terminal_widget
 | 回调 | `on_change` / `on_complete` |
 | 光标闪烁 | `cursor_blink_interval_ms` 控制闪烁频率，差异渲染只重绘光标单元格 |
 | 相对坐标渲染 | `run()` 局部画布以 area_ 左上角为原点作图，再由 `render_at` 定位到屏幕 |
+| 鼠标点击定位 | `handle_mouse()` 支持左键点击定位光标，屏幕坐标自动换算到字符位置 |
 
 > **与 Window UI API 对齐**：终端 `text_input` 也实现了 `get_text()` / `set_text()` 接口，
 > 与 Window UI v3.0 的 `control_base` 虚函数签名保持一致，便于跨平台控件迁移。
@@ -304,7 +310,8 @@ terminal_widget
 | 背景色自定义 | `set_background_color(bg)` 方法 |
 | 标题/副标题/页脚 | 自定义文本 |
 | 画布复用 | 成员 canvas 跨帧差异渲染，移动高亮仅重绘变化行 |
-| 非阻塞轮询 | `read_key_nowait` + 短休眠，可实时响应终端 resize |
+| 非阻塞统一事件轮询 | `poll_event_nowait()` 统一分发按键/鼠标 + 短休眠，可实时响应终端 resize |
+| 鼠标交互 | 悬停高亮（`MOUSE_MOVED`→移动选中）、左键点击激活、右键取消（返回）、滚轮滚动 |
 
 ## theme 主题系统（theme.h）
 

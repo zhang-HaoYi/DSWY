@@ -2,8 +2,23 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.8
+**最新版本**: 1.14.9
 **更新日期**: 2026-08-24
+
+---
+
+## [1.14.9] - 2026-08-24
+
+### 🎨 终端 UI 默认主题向 OpenCode 靠拢 + 鼠标点击支持
+
+- **默认主题切换为 OpenCode 官方配色**（`color.h` / `theme.h`）：`colors::opencode` 由原 Catppuccin Mocha 衍生（深蓝黑 + 淡蓝）改为 **OpenCode 官方深色**——深黑背景 `#0a0a0a`、亮灰前景 `#eeeeee`、暖橙主色 `#fab283`、灰阶 `dim #808080`、边框 `#484848`、面板背景 `#141414`、次级蓝 `#5c9cf5`、紫 `#9d7cd8`，与 opencode TUI 视觉风格一致。
+- **终端鼠标点击支持**（`terminal_ui.h`）：
+  - 新增 `terminal_mouse_event` / `input_event` 统一输入事件模型与 `poll_event_nowait()` 统一轮询（按键/鼠标），`read_mouse_nowait()` 读取暂存鼠标事件；
+  - `enable_raw_mode()` 显式启用 `ENABLE_MOUSE_INPUT` 并**关闭快速编辑模式**（`ENABLE_QUICK_EDIT_MODE` + `ENABLE_EXTENDED_FLAGS`）——否则鼠标点击被控制台当作文本选择（工字形光标）而不产生 `MOUSE_EVENT`；
+  - 修复 `read_key()` 在输入句柄无效时因 `poll_event_blocking()` 返回空事件导致的无限空转隐患。
+- **interactive_menu 鼠标交互**（`interactive_menu.h`）：新增 `handle_mouse()`——**悬停高亮**（`MOUSE_MOVED`→`move` 事件→将选中移动到悬停项）、左键点击选中并激活对应项、右键取消（返回）、滚轮上下滚动；`run()` 主循环改用 `poll_event_nowait()` 统一分发按键/鼠标。
+- **text_input 鼠标交互**（`text_input.h`）：新增 `handle_mouse()` 支持左键点击定位光标（屏幕坐标自动换算字符位置，兼容横向滚动与 CJK 宽字符）。
+- ✅ **验证**：`test_terminal_ui` 新增鼠标事件/菜单鼠标/输入框鼠标 3 组测试全部通过（11/11）；`ai_cli` 编译链接通过。
 
 ---
 
@@ -115,8 +130,9 @@
   - **COM 生命周期**：池以裸指针持有 `dx12_staging_buffer`（GPU DEFAULT + UPLOAD + READBACK 三缓冲），销毁由析构释放 `ID3D12Resource`
   - `stats_summary()`：`created/reused/pending/free/bytes` 摘要串（供训练健康输出融合）
 - **gpu_backend.cpp 接入**（`#ifdef _WIN32` directx12 分支，与 GL 分支对称）：`dynamic_cast<dx12_context*>` 取 `ID3D12Device*` 创建池并 `set_pool_linkage` 挂载 advance/retire 回调；上下文无设备时告警回退直接创建
-- **测试**：新增 `tests/test_dx12_buffer_pool.cpp`（3 用例：acquire→release→retire→acquire 命中同指针 / 未 retire 不复用 / 多尺寸各归各组），无窗口初始化（GPU 失败自动回退 WARP），初始化失败 SKIP 而非失败；`tests/CMakeLists.txt` 注册（WIN32 + WHOLE_ARCHIVE mylib_rhi_dx12）
-- ✅ **验证**：`ctest -C Release -R test_dx12_buffer_pool` 1/1 Passed（3/3 用例，NVIDIA RTX 5060 Laptop）；`test_all_gpu --dx12` matmul/elementwise_add/conv2d 经池化路径 PASS；GL 侧零改动（test_rhi_buffer_pool 3/3、`test_all_gpu --opengl` 回归通过）
+- **测试**：新增 `tests/test_dx12_buffer_pool.cpp`（4 用例：acquire→release→retire→acquire 命中同指针 / 未 retire 不复用 / 多尺寸各归各组 / 显式 release + 统计口径守恒），无窗口初始化（GPU 失败自动回退 WARP），初始化失败 SKIP 而非失败；`tests/CMakeLists.txt` 注册（WIN32 + WHOLE_ARCHIVE mylib_rhi_dx12）
+- 🔧 **质量修复**（审查驱动）：`obtain_raw` 包 try/catch(rhi_error) 使 acquire OOM 告警分支变活代码（显存耗尽不再未处理异常终止）；池设备句柄改 `ComPtr<ID3D12Device>` 自持（不再依赖成员声明顺序）
+- ✅ **验证**：`ctest -C Release -R test_dx12_buffer_pool` 1/1 Passed（4/4 用例，NVIDIA RTX 5060 Laptop）；`test_all_gpu --dx12` matmul/elementwise_add/conv2d 经池化路径 PASS；GL 侧零改动（test_rhi_buffer_pool 3/3、`test_all_gpu --opengl` 回归通过）
 
 ### 📋 备注
 

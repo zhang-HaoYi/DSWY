@@ -8,7 +8,7 @@
  * 使终端控件可以像 Window UI 一样运行时切换主题，对齐 Window 的 theme_manager。
  *
  * 内置主题：
- *   - opencode  （默认，Catppuccin Mocha 衍生深色）
+ *   - opencode  （默认，OpenCode 官方深色：深黑背景 + 暖橙主色）
  *   - minimal   （简洁 16 色）
  *   - light     （浅色主题）
  *   - ocean     （深海蓝主题）

@@ -273,21 +273,21 @@ namespace colors {
     constexpr auto silver = terminal_color::from_rgb(192, 192, 192);
     constexpr auto fuchsia = terminal_color::from_rgb(255, 0, 255);
 
-    // OpenCode 风格主题（Catppuccin Mocha 衍生配色）
+    // OpenCode 官方主题配色（深色：暖橙主色 + 深黑背景）
     namespace opencode {
-        constexpr auto bg         = terminal_color::from_hex(0x1e1e2e); // 深蓝黑背景
-        constexpr auto fg         = terminal_color::from_hex(0xcdd6f4); // 暖白前景
-        constexpr auto accent     = terminal_color::from_hex(0x89b4fa); // 淡蓝强调
-        constexpr auto success    = terminal_color::from_hex(0xa6e3a1); // 淡绿成功
-        constexpr auto warning    = terminal_color::from_hex(0xf9e2af); // 淡黄警告
-        constexpr auto error      = terminal_color::from_hex(0xf38ba8); // 淡红错误
-        constexpr auto info       = terminal_color::from_hex(0x89dceb); // 淡青信息
-        constexpr auto dim        = terminal_color::from_hex(0x6c7086); // 灰色暗淡
-        constexpr auto border     = terminal_color::from_hex(0x45475a); // 面板边框
-        constexpr auto input_bg   = terminal_color::from_hex(0x313244); // 输入框背景
-        constexpr auto title      = terminal_color::from_hex(0xcba6f7); // 淡紫标题
-        constexpr auto link       = terminal_color::from_hex(0x94e2d5); // 青绿链接
-        constexpr auto highlight  = terminal_color::from_hex(0xf5c2e7); // 粉红高亮
+        constexpr auto bg         = terminal_color::from_hex(0x0a0a0a); // 深黑背景
+        constexpr auto fg         = terminal_color::from_hex(0xeeeeee); // 亮灰前景
+        constexpr auto accent     = terminal_color::from_hex(0xfab283); // 暖橙强调（primary）
+        constexpr auto success    = terminal_color::from_hex(0x7fd88f); // 绿
+        constexpr auto warning    = terminal_color::from_hex(0xf5a742); // 橙黄
+        constexpr auto error      = terminal_color::from_hex(0xe06c75); // 红
+        constexpr auto info       = terminal_color::from_hex(0x56b6c2); // 青
+        constexpr auto dim        = terminal_color::from_hex(0x808080); // 灰（textMuted）
+        constexpr auto border     = terminal_color::from_hex(0x484848); // 边框
+        constexpr auto input_bg   = terminal_color::from_hex(0x141414); // 面板背景
+        constexpr auto title      = terminal_color::from_hex(0xfab283); // 标题（暖橙）
+        constexpr auto link       = terminal_color::from_hex(0x5c9cf5); // 次级蓝
+        constexpr auto highlight  = terminal_color::from_hex(0x9d7cd8); // 紫
     }
 
     // 备用简洁主题

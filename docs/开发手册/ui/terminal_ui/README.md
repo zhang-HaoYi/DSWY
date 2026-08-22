@@ -83,8 +83,11 @@ namespace screen_state { inline const void* owner = nullptr; ... }
 
 - 全屏控件（菜单）持有**成员 canvas**，`run()` 主循环每次 `check_terminal_resize()`，
   resize 时重建画布并清屏一次；
-- 交互循环**采用非阻塞 `read_key_nowait()` + 短休眠**轮询，而非阻塞 `read_key()`，
-  否则 resize 期间无法感知，直到按键才触发重建（画面短暂错乱）。
+- 交互循环**采用非阻塞统一事件轮询 `poll_event_nowait()` + 短休眠**，而非阻塞
+  `read_key()`，否则 resize 期间无法感知，直到按键才触发重建（画面短暂错乱）；
+- `enable_raw_mode()` 会**启用 `ENABLE_MOUSE_INPUT` 并关闭快速编辑模式**
+  （`QUICK_EDIT_MODE`）：否则鼠标点击被控制台当作文本选择（工字形光标），
+  不会产生 `MOUSE_EVENT`；关闭后点击坐标即字符格屏幕坐标，可直接映射到画布。
 
 ## 核心架构：Mixin 组合 + CRTP
 
@@ -149,7 +152,8 @@ terminal_theme_manager::instance().set_theme(terminal_palette::ocean());
 terminal_theme_manager::instance().set_theme_by_name("monokai");
 ```
 
-内置：`opencode`（默认）/ `minimal` / `light` / `ocean` / `monokai`。
+内置：`opencode`（默认，OpenCode 官方深色：深黑背景 + 暖橙主色）/
+`minimal` / `light` / `ocean` / `monokai`。
 控件默认从 `palette()` 取色，可用 `set_theme_override()` 覆盖单个控件。
 
 ## 动画系统

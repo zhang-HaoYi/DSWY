@@ -121,6 +121,41 @@ public:
         return false;
     }
 
+    /**
+     * @brief 处理鼠标点击：将光标定位到点击的字符位置
+     * @param m 鼠标事件（屏幕字符格坐标）
+     * @param draw_x 局部画布在屏幕上的 x 起点（run() 的 draw_x）
+     * @param draw_y 局部画布在屏幕上的 y 起点
+     */
+    void handle_mouse(const terminal_mouse_event& m, int draw_x = 0, int draw_y = 0) {
+        if (m.type != terminal_mouse_event::kind::press || m.button != 1) return;
+
+        rect ca = get_content_area();
+        if (ca.is_empty()) return;
+
+        // 屏幕坐标 → 局部画布坐标（局部画布原点即 (draw_x, draw_y)）
+        int lx = m.x - draw_x;
+        int ly = m.y - draw_y;
+        int cx = ca.x - area_.x;  // 内容区在局部画布中的 x
+        int cy = ca.y - area_.y;  // 内容区在局部画布中的 y
+
+        if (ly < cy || ly >= cy + ca.height) return;
+        if (lx < cx || lx >= cx + ca.width) return;
+
+        // 局部列 → 文本偏移（叠加横向滚动量），再逐字符累加宽度找到字符位置
+        int rel_x = lx - cx + scroll_offset_;
+        size_t pos = 0;
+        int w = 0;
+        for (; pos < text_.size(); ++pos) {
+            int cw = text_utils::char_width(text_[pos]);
+            if (w + cw > rel_x) break;
+            w += cw;
+        }
+        cursor_pos_ = pos;
+        adjust_scroll();
+        cursor_visible_ = true;
+    }
+
     text_input_result run(int screen_x = 0, int screen_y = 0) {
         auto& ui = terminal_ui_manager::instance();
 
@@ -161,8 +196,16 @@ public:
             render_impl(cvs, true);
             cvs.render_at(draw_x, draw_y);
 
-            int key = ui.read_key_nowait();
-            if (key != ui.KEY_NONE) {
+            input_event ev = ui.poll_event_nowait();
+            if (ev.type == input_event::kind::mouse) {
+                if (ev.mouse.type == terminal_mouse_event::kind::press &&
+                    ev.mouse.button == 1) {
+                    handle_mouse(ev.mouse, draw_x, draw_y);
+                    cursor_visible_ = true;
+                    last_blink = now;
+                }
+            } else if (ev.type == input_event::kind::key && ev.key != ui.KEY_NONE) {
+                int key = ev.key;
                 if (key == KEY_ENTER) {
                     result.confirmed = true;
                     result.text = get_text();

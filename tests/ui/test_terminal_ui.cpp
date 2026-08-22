@@ -204,29 +204,29 @@ DEBUG_TEST(terminal_ui, colors) {
         CHECK(colors::default_color == terminal_color::default_color(), "colors::default_color");
     }
 
-    // opencode theme values
+    // opencode theme values（OpenCode 官方深色：深黑 + 暖橙）
     {
-        CHECK(colors::opencode::bg == terminal_color::from_hex(0x1e1e2e),
+        CHECK(colors::opencode::bg == terminal_color::from_hex(0x0a0a0a),
               "opencode::bg hex");
-        CHECK(colors::opencode::fg == terminal_color::from_hex(0xcdd6f4),
+        CHECK(colors::opencode::fg == terminal_color::from_hex(0xeeeeee),
               "opencode::fg hex");
-        CHECK(colors::opencode::accent == terminal_color::from_hex(0x89b4fa),
+        CHECK(colors::opencode::accent == terminal_color::from_hex(0xfab283),
               "opencode::accent hex");
-        CHECK(colors::opencode::success == terminal_color::from_hex(0xa6e3a1),
+        CHECK(colors::opencode::success == terminal_color::from_hex(0x7fd88f),
               "opencode::success hex");
-        CHECK(colors::opencode::warning == terminal_color::from_hex(0xf9e2af),
+        CHECK(colors::opencode::warning == terminal_color::from_hex(0xf5a742),
               "opencode::warning hex");
-        CHECK(colors::opencode::error == terminal_color::from_hex(0xf38ba8),
+        CHECK(colors::opencode::error == terminal_color::from_hex(0xe06c75),
               "opencode::error hex");
-        CHECK(colors::opencode::info == terminal_color::from_hex(0x89dceb),
+        CHECK(colors::opencode::info == terminal_color::from_hex(0x56b6c2),
               "opencode::info hex");
-        CHECK(colors::opencode::dim == terminal_color::from_hex(0x6c7086),
+        CHECK(colors::opencode::dim == terminal_color::from_hex(0x808080),
               "opencode::dim hex");
-        CHECK(colors::opencode::border == terminal_color::from_hex(0x45475a),
+        CHECK(colors::opencode::border == terminal_color::from_hex(0x484848),
               "opencode::border hex");
-        CHECK(colors::opencode::input_bg == terminal_color::from_hex(0x313244),
+        CHECK(colors::opencode::input_bg == terminal_color::from_hex(0x141414),
               "opencode::input_bg hex");
-        CHECK(colors::opencode::title == terminal_color::from_hex(0xcba6f7),
+        CHECK(colors::opencode::title == terminal_color::from_hex(0xfab283),
               "opencode::title hex");
     }
 
@@ -1271,6 +1271,226 @@ DEBUG_TEST(terminal_ui, interactive_menu) {
         // Press '2' key -> selects item at index 1
         menu.handle_key('2');
         CHECK(menu.get_selected_index() == 1, "numeric key selects index 1");
+    }
+}
+
+// ============================================================
+// 8b. 鼠标事件与鼠标交互测试
+// ============================================================
+DEBUG_TEST(terminal_ui, mouse_events) {
+    // terminal_mouse_event 构造默认值
+    {
+        terminal_mouse_event m;
+        CHECK(m.type == terminal_mouse_event::kind::none, "mouse default none");
+        CHECK(m.button == 0, "mouse default button 0");
+        CHECK(m.x == 0 && m.y == 0, "mouse default pos");
+    }
+
+    // input_event 统一事件
+    {
+        input_event ev;
+        CHECK(ev.type == input_event::kind::none, "input default none");
+
+        input_event kev;
+        kev.type = input_event::kind::key;
+        kev.key = 65;  // 'A'
+        CHECK(kev.type == input_event::kind::key && kev.key == 65, "input key");
+
+        input_event mev;
+        mev.type = input_event::kind::mouse;
+        mev.mouse.type = terminal_mouse_event::kind::press;
+        mev.mouse.button = 1;
+        mev.mouse.x = 5;
+        mev.mouse.y = 7;
+        CHECK(mev.type == input_event::kind::mouse, "input mouse");
+        CHECK(mev.mouse.x == 5 && mev.mouse.y == 7, "input mouse pos");
+    }
+}
+
+// ============================================================
+// 8c. 菜单鼠标交互测试
+// ============================================================
+DEBUG_TEST(terminal_ui, menu_mouse) {
+    using ui::menu_item;
+    using ui::interactive_menu;
+    using terminal::terminal_mouse_event;
+
+    // 左键点击选中某项
+    {
+        interactive_menu menu;
+        menu.add_item(menu_item(1, "One"));
+        menu.add_item(menu_item(2, "Two"));
+        menu.add_item(menu_item(3, "Three"));
+
+        // 项区从 y=HEADER_LINES(3) 开始；点击第 3 行 → 索引 2
+        terminal_mouse_event m;
+        m.type = terminal_mouse_event::kind::press;
+        m.button = 1;
+        m.x = 5;
+        m.y = 3 + 2;  // HEADER_LINES + row
+
+        menu_action action = menu.handle_mouse(m);
+        CHECK(action == menu_action::selected, "mouse click selects item");
+        CHECK(menu.get_selected_index() == 2, "mouse click index");
+    }
+
+    // 点击禁用项不应选中
+    {
+        interactive_menu menu;
+        menu.add_item(menu_item(1, "One", "", true));
+        menu.add_item(menu_item(2, "Disabled", "", false));
+        menu.add_item(menu_item(3, "Three", "", true));
+
+        terminal_mouse_event m;
+        m.type = terminal_mouse_event::kind::press;
+        m.button = 1;
+        m.x = 5;
+        m.y = 3 + 1;  // 指向禁用项（索引 1）
+
+        menu_action action = menu.handle_mouse(m);
+        CHECK(action != menu_action::selected, "click disabled not selected");
+        CHECK(menu.get_selected_index() == 0, "disabled not selected");
+    }
+
+    // 右键 = 取消
+    {
+        interactive_menu menu;
+        menu.add_item(menu_item(1, "One"));
+
+        terminal_mouse_event m;
+        m.type = terminal_mouse_event::kind::press;
+        m.button = 2;
+        m.x = 1;
+        m.y = 1;
+        CHECK(menu.handle_mouse(m) == menu_action::cancelled, "right click cancels");
+    }
+
+    // 标题区点击不选中
+    {
+        interactive_menu menu;
+        menu.add_item(menu_item(1, "One"));
+        menu.add_item(menu_item(2, "Two"));
+
+        terminal_mouse_event m;
+        m.type = terminal_mouse_event::kind::press;
+        m.button = 1;
+        m.x = 5;
+        m.y = 0;  // 标题区
+
+        menu_action action = menu.handle_mouse(m);
+        CHECK(action == menu_action::none, "title area no op");
+    }
+
+    // 滚轮滚动选择
+    {
+        interactive_menu menu;
+        menu.add_item(menu_item(1, "One"));
+        menu.add_item(menu_item(2, "Two"));
+        menu.add_item(menu_item(3, "Three"));
+
+        // 初始索引 0；向下滚动 → 索引 1
+        terminal_mouse_event w;
+        w.type = terminal_mouse_event::kind::wheel;
+        w.wheel_delta = -120;
+        menu.handle_mouse(w);
+        CHECK(menu.get_selected_index() == 1, "wheel down moves selection");
+
+        // 向上滚动 → 索引 0
+        terminal_mouse_event w2;
+        w2.type = terminal_mouse_event::kind::wheel;
+        w2.wheel_delta = 120;
+        menu.handle_mouse(w2);
+        CHECK(menu.get_selected_index() == 0, "wheel up moves selection");
+    }
+
+    // 悬停高亮：移动鼠标到某项即高亮（移动选中）
+    {
+        interactive_menu menu;
+        menu.add_item(menu_item(1, "One"));
+        menu.add_item(menu_item(2, "Two"));
+        menu.add_item(menu_item(3, "Three"));
+
+        terminal_mouse_event mv;
+        mv.type = terminal_mouse_event::kind::move;
+        mv.x = 5;
+        mv.y = 3 + 2;  // 悬停到第 3 项
+
+        menu_action action = menu.handle_mouse(mv);
+        CHECK(action == menu_action::none, "hover does not activate");
+        CHECK(menu.get_selected_index() == 2, "hover highlights item");
+    }
+
+    // 悬停标题区不改变选中
+    {
+        interactive_menu menu;
+        menu.add_item(menu_item(1, "One"));
+        menu.add_item(menu_item(2, "Two"));
+
+        terminal_mouse_event mv;
+        mv.type = terminal_mouse_event::kind::move;
+        mv.x = 5;
+        mv.y = 0;  // 标题区
+
+        menu.handle_mouse(mv);
+        CHECK(menu.get_selected_index() == 0, "hover title no change");
+    }
+}
+
+// ============================================================
+// 8d. 文本输入框鼠标点击定位测试
+// ============================================================
+DEBUG_TEST(terminal_ui, text_input_mouse) {
+    // 点击定位光标
+    {
+        // area(0,0,20,3)，无边框绘制区域检查逻辑层光标定位
+        text_input ti(rect{0, 0, 20, 3});
+        ti.set_text("Hello");  // 5 个字符
+
+        // 点击到文本第 2 列（局部画布原点 0,0；有边框时内容区 x 从 1 开始）
+        terminal_mouse_event m;
+        m.type = terminal_mouse_event::kind::press;
+        m.button = 1;
+        m.x = 3;  // 内容区 x=1，rel_x = 3-1 = 2 → 光标定位到字符 2
+        m.y = 1;  // 内容区行（边框顶行下方）
+        ti.handle_mouse(m);
+        CHECK(ti.get_cursor_position() == 2, "mouse click positions cursor");
+    }
+
+    // 点击末尾（越界文本右侧）定位到末尾
+    {
+        text_input ti(rect{0, 0, 20, 3});
+        ti.set_text("Hi");
+        terminal_mouse_event m;
+        m.type = terminal_mouse_event::kind::press;
+        m.button = 1;
+        m.x = 18;  // 远离文本
+        m.y = 1;
+        ti.handle_mouse(m, 0, 0);
+        CHECK(ti.get_cursor_position() == 2, "mouse click at end");
+    }
+
+    // 点击输入框外部不改变光标
+    {
+        text_input ti(rect{10, 10, 15, 3});
+        ti.set_text("ABC");
+        terminal_mouse_event m;
+        m.type = terminal_mouse_event::kind::press;
+        m.button = 1;
+        m.x = 0;  // 框外
+        m.y = 0;
+        ti.handle_mouse(m, 10, 10);
+        CHECK(ti.get_cursor_position() == 3, "click outside unchanged");
+    }
+
+    // 非左键 / 非按下事件忽略
+    {
+        text_input ti(rect{0, 0, 10, 3});
+        ti.set_text("ABC");
+        terminal_mouse_event m;
+        m.type = terminal_mouse_event::kind::wheel;  // 非按下
+        m.button = 1;
+        ti.handle_mouse(m);
+        CHECK(ti.get_cursor_position() == 3, "wheel ignored by text_input");
     }
 }
 

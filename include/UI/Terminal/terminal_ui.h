@@ -47,6 +47,30 @@ struct terminal_config {
 };
 
 /**
+ * @brief 鼠标事件（Windows 控制台 MOUSE_EVENT 精简模型，坐标为字符格）
+ *
+ * 注意：命名带 terminal_ 前缀以避免与 Win32 API 全局函数 mouse_event 冲突。
+ */
+struct terminal_mouse_event {
+    enum class kind : uint8_t { none, press, double_click, wheel, move };
+    kind type = kind::none;      ///< 事件类型
+    uint8_t button = 0;          ///< 1=左键 2=右键 3=左右同按
+    int x = 0;                   ///< 字符格列（屏幕坐标，0 起始）
+    int y = 0;                   ///< 字符格行（屏幕坐标，0 起始）
+    int wheel_delta = 0;         ///< 滚轮滚动量（>0 向上，<0 向下）
+};
+
+/**
+ * @brief 统一输入事件（按键或鼠标）
+ */
+struct input_event {
+    enum class kind : uint8_t { none, key, mouse };
+    kind type = kind::none;
+    int key = -1;                    ///< 按键码（type==key 时有效）
+    terminal_mouse_event mouse;      ///< 鼠标事件（type==mouse 时有效）
+};
+
+/**
  * @brief 终端UI管理器
  *
  * 单例类，提供终端UI库的初始化、配置、全局功能
@@ -188,7 +212,14 @@ public:
 
         DWORD new_mode = original_console_mode_;
         new_mode &= ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT
-                       | ENABLE_MOUSE_INPUT | ENABLE_WINDOW_INPUT);
+                       | ENABLE_WINDOW_INPUT);
+        // 显式启用鼠标输入：以收到 MOUSE_EVENT 支持鼠标点击（点击坐标即字符格屏幕坐标），
+        // 由 poll_event_nowait() 统一分发按键/鼠标事件
+        new_mode |= ENABLE_MOUSE_INPUT;
+        // 关闭快速编辑模式（需配合 ENABLE_EXTENDED_FLAGS 才会生效），
+        // 否则鼠标点击会被控制台用于文本选择（工字形光标），不会产生 MOUSE_EVENT
+        new_mode |= ENABLE_EXTENDED_FLAGS;
+        new_mode &= ~ENABLE_QUICK_EDIT_MODE;
         // 不启用 ENABLE_VIRTUAL_TERMINAL_INPUT，因为 _getch() 使用传统扫描码
         // 启用 VT 输入会导致方向键产生 \x1b[A 序列，与 _getch() 的 0/0xE0 前缀冲突
         return SetConsoleMode(h_stdin_, new_mode) != 0;
@@ -229,26 +260,54 @@ public:
     }
 
     /**
+     * @brief 非阻塞读取一个统一输入事件（按键或鼠标）
+     * @return input_event；无事件时 type == none
+     *
+     * 交互控件（菜单/输入框）应优先使用本接口统一分发按键与鼠标事件。
+     */
+    input_event poll_event_nowait() {
+#ifdef _WIN32
+        if (h_stdin_ == INVALID_HANDLE_VALUE) return {};
+        INPUT_RECORD rec;
+        while (read_input_record_nowait(rec)) {
+            input_event ev = translate_record(rec);
+            // 无意义事件（鼠标移动、按键释放等）：继续读取下一条
+            if (ev.type != input_event::kind::none)
+                return ev;
+        }
+#endif
+        return {};
+    }
+
+    /**
      * @brief 非阻塞读取一个按键
      * @return 按键码，无按键时返回 KEY_NONE
+     *
+     * 读取到的鼠标事件会暂存，可用 read_mouse_nowait() 单独取用。
      */
     int read_key_nowait() {
-#ifdef _WIN32
-        if (h_stdin_ == INVALID_HANDLE_VALUE) return KEY_NONE;
-        INPUT_RECORD rec;
-        DWORD read = 0;
-        while (PeekConsoleInput(h_stdin_, &rec, 1, &read) && read > 0) {
-            // 消费该事件
-            ReadConsoleInput(h_stdin_, &rec, 1, &read);
-            if (rec.EventType != KEY_EVENT) continue;
-            if (!rec.Event.KeyEvent.bKeyDown) continue;
-            return translate_key(rec.Event.KeyEvent.uChar.AsciiChar,
-                                 rec.Event.KeyEvent.wVirtualScanCode);
+        for (;;) {
+            input_event ev = poll_event_nowait();
+            if (ev.type == input_event::kind::none) return KEY_NONE;
+            if (ev.type == input_event::kind::mouse) {
+                pending_mouse_ = ev.mouse;  // 暂存鼠标事件，供 read_mouse_nowait 取用
+                continue;
+            }
+            return ev.key;
         }
-        return KEY_NONE;
-#else
-        return KEY_NONE;
-#endif
+    }
+
+    /**
+     * @brief 读取暂存的鼠标事件（非阻塞）
+     * @return 最近一次鼠标事件；无事件时返回 nullopt
+     */
+    std::optional<terminal_mouse_event> read_mouse_nowait() {
+        if (pending_mouse_) {
+            auto m = *pending_mouse_;
+            pending_mouse_.reset();
+            return m;
+        }
+        return std::nullopt;
     }
 
     /**
@@ -261,16 +320,14 @@ public:
         int key = read_key_nowait();
         if (key != KEY_NONE) return key;
         // 回退到阻塞读取
-        INPUT_RECORD rec;
-        DWORD read = 0;
-        while (true) {
-            if (ReadConsoleInput(h_stdin_, &rec, 1, &read) && read > 0) {
-                if (rec.EventType != KEY_EVENT) continue;
-                if (!rec.Event.KeyEvent.bKeyDown) continue;
-                return translate_key(rec.Event.KeyEvent.uChar.AsciiChar,
-                                     rec.Event.KeyEvent.wVirtualScanCode);
+        for (;;) {
+            input_event ev = poll_event_blocking();
+            if (ev.type == input_event::kind::mouse) {
+                pending_mouse_ = ev.mouse;
+                continue;
             }
-            return 0;
+            if (ev.type == input_event::kind::key) return ev.key;
+            return 0;  // 句柄无效等异常：避免无限空转
         }
 #else
         return std::cin.get();
@@ -278,6 +335,107 @@ public:
     }
 
 private:
+    /**
+     * @brief 阻塞读取一个统一输入事件（按键或鼠标）
+     * @return input_event；无事件时返回 type == none
+     *
+     * 用于 read_key() 的阻塞回退；无意义事件（鼠标移动等）会循环等待下一条。
+     */
+    input_event poll_event_blocking() {
+#ifdef _WIN32
+        if (h_stdin_ == INVALID_HANDLE_VALUE) return {};
+        INPUT_RECORD rec;
+        while (read_input_record_blocking(rec)) {
+            input_event ev = translate_record(rec);
+            if (ev.type != input_event::kind::none)
+                return ev;
+        }
+#else
+        (void)0;
+#endif
+        return {};
+    }
+
+    /**
+     * @brief 非阻塞读取一条 INPUT_RECORD（不阻塞等待）
+     */
+    bool read_input_record_nowait(INPUT_RECORD& rec) {
+#ifdef _WIN32
+        DWORD read = 0;
+        if (PeekConsoleInput(h_stdin_, &rec, 1, &read) && read > 0) {
+            ReadConsoleInput(h_stdin_, &rec, 1, &read);
+            return read > 0;
+        }
+#else
+        (void)rec;
+#endif
+        return false;
+    }
+
+    /**
+     * @brief 阻塞读取一条 INPUT_RECORD（无事件时挂起等待）
+     */
+    bool read_input_record_blocking(INPUT_RECORD& rec) {
+#ifdef _WIN32
+        DWORD read = 0;
+        return ReadConsoleInput(h_stdin_, &rec, 1, &read) && read > 0;
+#else
+        (void)rec;
+        return false;
+#endif
+    }
+
+    /**
+     * @brief 将 INPUT_RECORD 翻译为统一输入事件
+     */
+    static input_event translate_record(const INPUT_RECORD& rec) {
+        input_event ev;
+        if (rec.EventType == KEY_EVENT) {
+            if (!rec.Event.KeyEvent.bKeyDown) return ev;  // 按键释放：忽略
+            ev.type = input_event::kind::key;
+            ev.key = translate_key(rec.Event.KeyEvent.uChar.AsciiChar,
+                                   rec.Event.KeyEvent.wVirtualScanCode);
+            return ev;
+        }
+        if (rec.EventType == MOUSE_EVENT) {
+            const MOUSE_EVENT_RECORD& me = rec.Event.MouseEvent;
+            ev.type = input_event::kind::mouse;
+            ev.mouse.x = me.dwMousePosition.X;
+            ev.mouse.y = me.dwMousePosition.Y;
+
+            const DWORD flags = me.dwEventFlags;
+            if (flags & DOUBLE_CLICK) {
+                ev.mouse.type = terminal_mouse_event::kind::double_click;
+                ev.mouse.button = mouse_button_from_state(me.dwButtonState);
+            } else if (flags & MOUSE_WHEELED) {
+                ev.mouse.type = terminal_mouse_event::kind::wheel;
+                ev.mouse.wheel_delta = static_cast<short>(HIWORD(me.dwButtonState));
+            } else if (flags == 0 && mouse_button_from_state(me.dwButtonState) != 0) {
+                // 按钮按下（flags==0 且当前有按键按下）
+                ev.mouse.type = terminal_mouse_event::kind::press;
+                ev.mouse.button = mouse_button_from_state(me.dwButtonState);
+            } else if (flags & MOUSE_MOVED) {
+                // 鼠标移动（悬停）：供菜单等控件高亮当前悬停项
+                ev.mouse.type = terminal_mouse_event::kind::move;
+            } else {
+                // 按钮释放等其他事件：对 UI 无意义，忽略
+                ev.type = input_event::kind::none;
+            }
+            return ev;
+        }
+        return ev;  // 其他事件（窗口尺寸、菜单等）：忽略
+    }
+
+    /**
+     * @brief 从按钮状态位提取按钮掩码（1=左 2=右 3=左右）
+     */
+    static uint8_t mouse_button_from_state(DWORD state) {
+        uint8_t b = 0;
+        if (state & FROM_LEFT_1ST_BUTTON_PRESSED) b |= 1;
+        if (state & RIGHTMOST_BUTTON_PRESSED)    b |= 2;
+        return b;
+    }
+
     /**
      * @brief 将 INPUT_RECORD 翻译为内部键码
      */
@@ -313,6 +471,7 @@ private:
     terminal_config config_;
     int terminal_width_ = 80;
     int terminal_height_ = 24;
+    std::optional<terminal_mouse_event> pending_mouse_;  // 最近一次暂存的鼠标事件
 
 #ifdef _WIN32
     HANDLE h_stdin_ = INVALID_HANDLE_VALUE;

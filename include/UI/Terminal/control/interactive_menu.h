@@ -4,8 +4,8 @@
  * @file interactive_menu.h
  * @brief 交互式菜单控件
  *
- * 提供终端全屏交互菜单，支持方向键导航、快捷键选择
- * 终端原始模式和按键读取委托给 terminal_ui_manager 统一管理
+ * 提供终端全屏交互菜单，支持方向键导航、快捷键选择、鼠标点击选择/滚轮滚动
+ * 终端原始模式、按键/鼠标读取委托给 terminal_ui_manager 统一管理
  */
 
 #include "../terminal_ui.h"
@@ -90,20 +90,24 @@ public:
             ui_man.check_terminal_resize();
             render();
 
-            // 非阻塞轮询按键：阻塞读键期间无法感知终端 resize，
+            // 非阻塞轮询统一输入事件（按键/鼠标）：阻塞读键期间无法感知终端 resize，
             // 改为轮询 + 短休眠，使 resize 能及时检测并重建画布
-            int key = ui_man.read_key_nowait();
-            if (key != ui_man.KEY_NONE) {
-                menu_action action = handle_key(key);
+            terminal::input_event ev = ui_man.poll_event_nowait();
+            menu_action action = menu_action::none;
 
-                if (action == menu_action::selected) {
-                    result = {menu_action::selected, items_[selected_index_].id};
-                    break;
-                }
-                if (action == menu_action::cancelled) {
-                    result = {menu_action::cancelled, -1};
-                    break;
-                }
+            if (ev.type == terminal::input_event::kind::key && ev.key != ui_man.KEY_NONE) {
+                action = handle_key(ev.key);
+            } else if (ev.type == terminal::input_event::kind::mouse) {
+                action = handle_mouse(ev.mouse);
+            }
+
+            if (action == menu_action::selected) {
+                result = {menu_action::selected, items_[selected_index_].id};
+                break;
+            }
+            if (action == menu_action::cancelled) {
+                result = {menu_action::cancelled, -1};
+                break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
@@ -132,6 +136,45 @@ public:
      */
     menu_action handle_key(int key) {
         return process_key(key);
+    }
+
+    /**
+     * @brief 处理鼠标输入（屏幕字符格坐标 → 菜单项）
+     *
+     * - 悬停移动：将选中高亮移动到悬停项（返回 none）
+     * - 左键点击：选中并激活对应菜单项（返回 selected）
+     * - 右键点击：取消（返回 cancelled）
+     * - 滚轮：上下滚动选择
+     * 菜单全屏渲染于屏幕 (0,0)，项区从 content_y = HEADER_LINES 开始。
+     */
+    menu_action handle_mouse(const terminal::terminal_mouse_event& m) {
+        if (m.type == terminal::terminal_mouse_event::kind::move) {
+            hover_select(m.x, m.y);  // 悬停高亮：将选中移动到悬停项
+            return menu_action::none;
+        }
+        if (m.type == terminal::terminal_mouse_event::kind::wheel) {
+            if (m.wheel_delta > 0) move_selection(-1);
+            else if (m.wheel_delta < 0) move_selection(1);
+            return menu_action::none;
+        }
+        if (m.type != terminal::terminal_mouse_event::kind::press)
+            return menu_action::none;  // double_click 前必有 press，仅处理 press
+
+        if (m.button == 2)            // 右键 = 返回
+            return menu_action::cancelled;
+        if (m.button != 1)            // 仅响应左键
+            return menu_action::none;
+
+        // 点击行 → 菜单项（考虑滚动偏移）
+        int item_idx = item_index_at(m.x, m.y);
+        if (item_idx >= 0 && item_idx < static_cast<int>(items_.size())) {
+            const auto& item = items_[item_idx];
+            if (!item.enabled) return menu_action::none;
+            selected_index_ = item_idx;
+            adjust_scroll();
+            return menu_action::selected;
+        }
+        return menu_action::none;
     }
 
     void set_background_color(const terminal::terminal_color& bg) { bg_color_ = bg; }
@@ -205,6 +248,30 @@ private:
             ++attempts;
         } while (!items_[new_index].enabled && attempts < static_cast<int>(items_.size()));
         selected_index_ = new_index;
+        adjust_scroll();
+    }
+
+    /**
+     * @brief 屏幕坐标 → 菜单项索引（考虑滚动偏移；标题区/空白区返回 -1）
+     */
+    int item_index_at(int mx, int my) const {
+        int row = my - HEADER_LINES;
+        if (row < 0) return -1;  // 标题区
+        int item_idx = scroll_offset_ + row;
+        if (item_idx < 0 || item_idx >= static_cast<int>(items_.size()))
+            return -1;
+        return item_idx;
+    }
+
+    /**
+     * @brief 鼠标悬停：将选中高亮移动到悬停项（仅在悬停在有效可选项行时更新）
+     */
+    void hover_select(int mx, int my) {
+        int item_idx = item_index_at(mx, my);
+        if (item_idx < 0) return;
+        if (!items_[item_idx].enabled) return;
+        if (item_idx == selected_index_) return;  // 已在悬停项，避免无谓重绘
+        selected_index_ = item_idx;
         adjust_scroll();
     }
 
