@@ -10,6 +10,11 @@
 #include <wrl/client.h>
 #include <memory>
 #include <cstring>
+#include <cstdint>
+#include <deque>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace rhi {
 namespace directx12 {
@@ -381,26 +386,170 @@ namespace directx12 {
         std::vector<std::shared_ptr<dx12_staging_buffer>> m_buffers;
     };
 
-    // DX12 显存缓冲池（rhi::buffer_pool 接口对齐占位实现）
-    // 落地延后：acquire 返回空缓冲并告警，调用方需回退"直接创建"路径；
-    // 后续接入可复用现有 dx12_staging_buffer_pool 的分配/复用逻辑
-    class dx12_buffer_pool : public rhi::buffer_pool {
+    // DX12 显存缓冲池（rhi::buffer_pool 接口实现）
+    //
+    // 设计要点（使用 DX12 原生机制，不照搬 GL 的分桶/LRU/溢出卸载/代次标记）：
+    //   - 精确尺寸分组：空闲表按「缓冲字节数（4 字节对齐）」分组，同尺寸请求
+    //     稳定复用、跨尺寸不互借（无 2 幂取整分桶；D3D12 缓冲宽度要求 4 字节对齐）
+    //   - 延迟退役：release 不立即销毁，而是进入 pending 队列并标记当前提交序号；
+    //     retire_until(submit_seq) 由调用方在 GPU 提交确认完成后调用（dispatcher
+    //     联动，与 GL 一致），把 release_seq <= submit_seq 的缓冲退回空闲表可复用。
+    //     GPU 完成确认的精确手段（ID3D12Fence::GetCompletedValue / wait_for_gpu）
+    //     在调用方，池本身不持有 fence，不重复设计。
+    //   - COM 生命周期：缓冲对象由池以裸指针持有，销毁时由 dx12_staging_buffer
+    //     析构释放 ID3D12Resource（ComPtr 引用计数）；池销毁物理回收全部缓冲
+    //   - 归还路径挂在 shared_ptr<rhi::buffer> 自定义删除器上：gpu_tensor 析构
+    //     （最后引用释放）即自动回池，无需显式调用 release
+    class dx12_buffer_pool : public rhi::buffer_pool,
+                             public std::enable_shared_from_this<dx12_buffer_pool> {
     public:
+        explicit dx12_buffer_pool(ID3D12Device* device)
+            : m_device(device) {
+            print(MES::_inf, "<DX12_Buffer_Pool> 创建DX12显存缓冲池");
+        }
+
+        ~dx12_buffer_pool() override {
+            // 池销毁：物理回收全部未归还缓冲（dx12_staging_buffer 析构释放 COM 资源）
+            for (auto& [key, list] : m_free) {
+                for (dx12_staging_buffer* b : list) delete b;
+            }
+            for (auto& e : m_pending) delete e.buf;
+            m_free.clear();
+            m_pending.clear();
+            print(MES::_inf, "<DX12_Buffer_Pool> 销毁DX12显存缓冲池");
+        }
+
+        // ---- rhi::buffer_pool 接口实现 ----
+
         AI::network::gpu::gpu_tensor acquire(size_t size_bytes) override {
-            (void)size_bytes;
-            print(MES::_war, "<DX12_Buffer_Pool> 缓冲池未实现（落地延后），返回空缓冲，调用方回退直接创建");
-            return AI::network::gpu::gpu_tensor{};
+            AI::network::gpu::gpu_tensor t;
+            t.element_count = size_bytes / sizeof(float);
+            t.host_data.resize(t.element_count, 0.0f);
+
+            dx12_staging_buffer* raw = obtain_raw(size_bytes);
+            if (!raw) {
+                // 显存分配失败：返回空 buffer 并显式告警，不得静默继续
+                print(MES::_war, "<DX12_Buffer_Pool> acquire 失败：{} 字节显存分配失败，返回空 buffer",
+                      size_bytes);
+                return t;
+            }
+            // 自定义删除器：最后引用析构时归还池（进 pending），而非销毁 COM 资源；
+            // 捕获 shared_ptr 保证池生命周期不短于任何在途缓冲
+            std::shared_ptr<dx12_buffer_pool> self = shared_from_this();
+            t.buffer = std::shared_ptr<rhi::buffer>(raw, [self](rhi::buffer* b) {
+                self->retire_raw(static_cast<dx12_staging_buffer*>(b));
+            });
+            return t;
         }
 
-        void release(AI::network::gpu::gpu_tensor /*buf*/) override {
-            // 未实现：空操作
+        void release(AI::network::gpu::gpu_tensor buf) override {
+            // 显式归还：与 gpu_tensor 析构触发的删除器语义一致
+            // （若仍有其他副本共享 buffer，仅在最后引用释放时真正回池）
+            if (buf.buffer) {
+                buf.buffer.reset();
+            }
         }
 
-        void retire_until(uint64_t /*submit_seq*/) override {
-            // 未实现：空操作
+        void retire_until(uint64_t submit_seq) override {
+            while (!m_pending.empty() && m_pending.front().release_seq <= submit_seq) {
+                dx12_staging_buffer* buf = m_pending.front().buf;
+                m_pending.pop_front();
+                m_free[buf->get_size()].push_back(buf);
+            }
         }
 
         uint64_t current_submit_seq() const override { return m_submit_seq; }
+
+        // 紧凑统计摘要（供训练每 epoch 健康输出融合）：created/reused/pending/free
+        std::string stats_summary() override {
+            return "created=" + std::to_string(m_created_count)
+                + " reused=" + std::to_string(m_reused_count)
+                + " pending=" + std::to_string(m_pending.size())
+                + " free=" + std::to_string(free_count())
+                + " bytes=" + std::to_string(total_bytes());
+        }
+
+        // ---- 诊断/测试访问器 ----
+
+        // 累计新建的 dx12_staging_buffer 对象数（池空时新建）
+        size_t created_count() const { return m_created_count; }
+        // 累计命中空闲表复用的次数
+        size_t reused_count() const { return m_reused_count; }
+        // 当前空闲表缓冲总数（可复用）
+        size_t free_count() const {
+            size_t n = 0;
+            for (auto& [key, list] : m_free) n += list.size();
+            return n;
+        }
+        // 当前 pending 延迟退役队列长度（未确认，不可复用）
+        size_t pending_count() const { return m_pending.size(); }
+        // 池内全部缓冲总字节数（空闲 + pending）
+        size_t total_bytes() const {
+            size_t total = 0;
+            for (auto& [key, list] : m_free) total += key * list.size();
+            for (auto& e : m_pending) total += e.buf->get_size();
+            return total;
+        }
+        // 清空池内全部缓冲并复位统计（测试隔离 / 重建用）
+        // 注：仍在用户侧存活的缓冲不受影响（其删除器持有池 shared_ptr，归还时正常入队）
+        void reset() {
+            for (auto& [key, list] : m_free) {
+                for (dx12_staging_buffer* b : list) delete b;
+            }
+            for (auto& e : m_pending) delete e.buf;
+            m_free.clear();
+            m_pending.clear();
+            m_created_count = 0;
+            m_reused_count = 0;
+            m_submit_seq = 0;
+        }
+
+    private:
+        // D3D12 缓冲宽度要求 4 字节对齐：请求尺寸向上对齐后作为分组键
+        static size_t align_size(size_t size_bytes) {
+            return (size_bytes + 3u) & ~size_t{3u};
+        }
+
+        // 池内取缓冲：空闲表命中则复用，否则新建双向暂存缓冲
+        dx12_staging_buffer* obtain_raw(size_t size_bytes) {
+            const size_t key = align_size(size_bytes);
+            auto& free_list = m_free[key];
+            if (!free_list.empty()) {
+                dx12_staging_buffer* buf = free_list.back();
+                free_list.pop_back();
+                ++m_reused_count;
+                return buf;
+            }
+            // 池空：新建双向暂存缓冲（GPU DEFAULT + UPLOAD + READBACK，可上传下载）
+            staging_buffer_desc desc;
+            desc.size = key;
+            desc.type = buffer_type::storage;
+            desc.usage = buffer_usage::storage_buffer;
+            desc.staging_type = staging_buffer_type::bidirectional;
+            auto* buf = new dx12_staging_buffer(m_device, desc);
+            ++m_created_count;
+            return buf;
+        }
+
+        // 归还底层缓冲到 pending 延迟退役队列（标记当前提交序号）
+        void retire_raw(dx12_staging_buffer* raw) {
+            // 归还前解除映射，保证池内缓冲状态干净（未 map 时 unmap 为幂等空操作）
+            raw->unmap();
+            m_pending.push_back({raw, m_submit_seq});
+        }
+
+        ID3D12Device* m_device;
+        // 空闲表：key = 缓冲字节数（4 字节对齐），同尺寸复用、跨尺寸不互借
+        std::unordered_map<size_t, std::vector<dx12_staging_buffer*>> m_free;
+        // pending 延迟退役队列：release_seq 为归还时的提交序号
+        struct pending_entry {
+            dx12_staging_buffer* buf;
+            uint64_t release_seq;
+        };
+        std::deque<pending_entry> m_pending;
+
+        size_t m_created_count = 0;
+        size_t m_reused_count = 0;
     };
 
 }

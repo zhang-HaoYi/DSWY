@@ -11,6 +11,10 @@
 #include "AI/network/gpu/gpu_backend.h"
 #include "rhi/buffer_pool.h"
 #include "rhi/opengl/gl_buffer_pool.h"
+#ifdef _WIN32
+#include "rhi/directx12/dx12_staging_buffer.h"
+#include "rhi/directx12/dx12_context.h"
+#endif
 #include <cstring>
 
 namespace AI {
@@ -74,6 +78,27 @@ result<void> gpu_backend::initialize(gpu_backend_type preferred) {
                 if (seq > 0) pool->retire_until(seq - 1);
             });
     }
+#ifdef _WIN32
+    // DX12 后端：同样创建显存缓冲池并联动 dispatcher（与 GL 分支对称）。
+    // 从 DX12 上下文取 ID3D12Device* 传给池；GPU 完成确认仍由 dispatcher 的
+    // submit_and_wait（内部 wait_for_gpu）保证，retire 语义与 GL 一致。
+    else if (m_backend_type == gpu_backend_type::directx12) {
+        auto* dx12_ctx = dynamic_cast<rhi::directx12::dx12_context*>(m_context.get());
+        if (dx12_ctx && dx12_ctx->get_dx12_device()) {
+            m_buffer_pool = std::make_shared<rhi::directx12::dx12_buffer_pool>(
+                dx12_ctx->get_dx12_device());
+            m_dispatcher->set_pool_linkage(
+                [pool = m_buffer_pool]() { pool->advance_submit_seq(); },
+                [pool = m_buffer_pool]() { pool->retire_until(pool->current_submit_seq()); },
+                [pool = m_buffer_pool]() {
+                    uint64_t seq = pool->current_submit_seq();
+                    if (seq > 0) pool->retire_until(seq - 1);
+                });
+        } else {
+            print(MES::_war, "<AI_GPU_Backend> DX12 上下文无可用设备，缓冲池未创建，回退直接创建");
+        }
+    }
+#endif
 
     m_initialized = true;
 

@@ -1006,3 +1006,31 @@ gpu_tensor 的 host_data 全 0 镜像随 batch 线性放大（fwd cache/BN 状�
 
 - 剩余性能项：C2F split 下载+重传（c2f_layer.h:781/796-797，~60MB/前向+6 拆批）、DETECT 权重每前向 12 次上传+9 拆批、SPPF sync_bn 5 拆批（改 defer_task）
 - 缓冲池存储替换残留（release→重分配）仍 ~40MB/轮驱动侧增长，由 85% 溢出阈值兜底；长跑观察 vram 收敛性
+
+---
+
+## DX12 显存缓冲池落地（2026-08-21，T14）
+
+AI 模块最终接入 DX12 的 RHI 基础设施铺路：DX12 侧 `dx12_buffer_pool` 从占位（acquire 返回空缓冲告警）升级为真实实现。
+
+### 设计原则（用户明确要求）
+
+**不照搬 GL 机制**——DX12 与 GL 天生不一致，RHI 的作用是抹除差异、提供统一 API，后端内部实现由后端自己决定。GL 的 2 幂分桶/LRU 驻留预算/release_storage 溢出/代次标记不复制；保留的只是接口语义（release 后 GPU 确认完成才可复用）。
+
+### 实现要点
+
+- **精确尺寸分组**：按 4 字节对齐字节数分组（D3D12 缓冲宽度对齐要求），同尺寸复用、跨尺寸不互借
+- **延迟退役**：自定义删除器（捕获池 shared_ptr）→ pending 队列标记提交序号 → `retire_until` 门控回空闲表；GPU 完成确认由 dispatcher 联动保证（池不持有 fence，避免过度设计）
+- **COM 生命周期**：池持有 dx12_staging_buffer 裸指针（GPU DEFAULT + UPLOAD + READBACK），析构释放 ID3D12Resource
+- **接入**：gpu_backend.cpp `#ifdef _WIN32` directx12 分支建池 + `set_pool_linkage`（与 GL 对称），上下文无设备告警回退
+
+### 验证
+
+- test_dx12_buffer_pool 3/3 真实 RTX 5060 通过；test_all_gpu --dx12 matmul/elementwise/conv2d 经池化路径 PASS
+- GL 侧零改动（test_rhi_buffer_pool 3/3、--opengl 回归通过）
+
+### 已知
+
+- **DX12 GLSL→HLSL 翻译器不完善**（uniform/std430 行报 DXC X3000）——DX12 计算着色器直接写 HLSL
+- 静态库改动需显式重建消费测试目标（否则 exe 链接旧 lib 验证假象）
+- acquire OOM 分支不可达（check_hresult 异常穿出，obtain_raw 不返回 nullptr）——潜在死代码，后续可清理

@@ -13,8 +13,8 @@
 //
 // 后端实现：
 //   - OpenGL: include/rhi/opengl/gl_buffer_pool.h（已实现）
-//   - DX12  : include/rhi/directx12/dx12_staging_buffer.h 中声明同款接口，
-//             落地暂未实现（返回空缓冲并告警，路径回退直接创建）
+//   - DX12  : include/rhi/directx12/dx12_staging_buffer.h 中 dx12_buffer_pool
+//             （精确尺寸分组 + pending 延迟退役，GPU 完成确认由调用方联动）
 
 #pragma once
 

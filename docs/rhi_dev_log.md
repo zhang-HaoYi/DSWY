@@ -323,3 +323,40 @@ D3D12 调试层无任何 validation error。
 - **created_count 增长 ≠ 引用泄漏**：配合 held（池外存活）/pending/free 分桶区分 churn 与滞留——held 恒定证明是 churn
 - **GL 显存增长三来源**：① 对象 churn（gen/delete 往返）② 存储替换残留（release→ensure 的 glBufferData 重分配）③ 真实工作集（随 batch 线性，需减 batch/缩放模型/溢出卸载）
 - **诊断**：`dump_stats(label)` + held 分桶计数（gl_buffer_pool.h，临时诊断保留）
+
+---
+
+## DX12 显存缓冲池落地（2026-08-21，T14）
+
+### 背景
+
+GL 侧 `gl_buffer_pool` 已完整实现 `rhi::buffer_pool` 统一接口（分桶/LRU/溢出卸载），AI 训练 GL 路径受益。DX12 侧此前是占位（acquire 返回空缓冲并告警，回退直接创建）。AI 模块最终接入 DX12，需要 DX12 侧真正实现同一接口。
+
+### 设计原则（用户明确要求）
+
+**不照搬 GL 机制**。DX12 与 GL 天生不一致，RHI 的作用是抹除差异、提供统一 API；后端内部实现由后端自己决定。GL 的 2 幂分桶/LRU 驻留预算/release_storage 溢出模式/代次标记是 GL 特有的，DX12 不复制。保留的只是接口语义：release 后缓冲不可立即复用，GPU 确认完成（提交序号门控）后才回空闲表。
+
+### 实现（dx12_buffer_pool，dx12_staging_buffer.h）
+
+- **精确尺寸分组**：空闲表按「4 字节对齐后的缓冲字节数」分组（D3D12 缓冲宽度要求 4 字节对齐），同尺寸复用、跨尺寸不互借
+- **延迟退役**：release/gpu_tensor 析构 → 自定义删除器（捕获池 shared_ptr，池寿命不短于在途缓冲）→ 入 pending 队列标记 release_seq；`retire_until(submit_seq)` 把 `release_seq <= submit_seq` 的退回空闲表。GPU 完成确认由调用方（dispatcher 联动）保证，池不持有 fence（避免过度设计）
+- **COM 生命周期**：池以裸指针持有 dx12_staging_buffer（GPU DEFAULT + UPLOAD + READBACK），销毁由析构释放 ID3D12Resource
+- `stats_summary()`：created/reused/pending/free/bytes 摘要串
+
+### 接入（gpu_backend.cpp）
+
+`#ifdef _WIN32` directx12 分支（与 GL 分支对称）：`dynamic_cast<dx12_context*>` 取 `ID3D12Device*` 建池 + `set_pool_linkage`（advance / retire_until(current) / retire_until(seq-1) 三回调）；上下文无设备时告警回退直接创建。
+
+### 测试与验证
+
+- `tests/test_dx12_buffer_pool.cpp`：3 用例（acquire→release→retire→acquire 命中同指针 / 未 retire 不复用 / 多尺寸各归各组）；无窗口初始化（GPU 失败回退 WARP），初始化失败 SKIP 而非失败
+- `ctest -C Release -R test_dx12_buffer_pool`：1/1 Passed（3/3 用例，NVIDIA RTX 5060 Laptop GPU）
+- `test_all_gpu --dx12` matmul/elementwise_add/conv2d 经池化路径 PASS
+- GL 侧零改动：test_rhi_buffer_pool 3/3、`test_all_gpu --opengl` 回归通过
+
+### 已知 / 坑
+
+- **DX12 GLSL→HLSL 翻译器不完善**：`uniform`/`layout(std430...)` 行报 DXC error X3000（test_rhi_dx12 的 vector_add/grayscale 两个既有用例因比失败）。DX12 计算着色器测试应直接写 HLSL（RWStructuredBuffer + [numthreads] + SV_DispatchThreadID，参照 test_rhi_dx12 的 direct_hlsl/write_constant_only）
+- **静态库改动需显式重建消费目标**：只重建 test_dx12_buffer_pool 后 test_all_gpu.exe 仍链接旧 lib，看不到池创建日志——验证前显式重建消费目标
+- **acquire OOM 分支不可达**（潜在死代码）：`new dx12_staging_buffer` 内部 check_hresult 在资源创建失败时 throw rhi_error 直接穿出，obtain_raw 从不返回 nullptr——acquire 的空 buffer 告警分支实际不可达（GL 侧是 OOM 返回空 buffer，语义不一致，规格未强制，后续可清理）
+- **析构顺序约定**：池持有裸 `ID3D12Device*`，当前所有销毁路径安全（gpu_backend 成员声明顺序 m_buffer_pool 最后→最先析构；shutdown 先 reset 池再释放上下文；测试 teardown 先 pool 后 context）。若未来把池成员提到 context 之前声明会悬垂，注意保持

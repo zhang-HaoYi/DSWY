@@ -103,6 +103,14 @@ build/tests/Debug/training_results/<backend>/
 | 最小Loss | 0.012 (Epoch 27) |
 | 总耗时 | 7.5秒 |
 
+### test_rhi_buffer_pool - RHI 显存缓冲池测试（OpenGL）
+
+验证 GL 缓冲池三要素：acquire→release→retire→acquire 复用同一 buffer（代次递增）；release 未 retire 不得复用（提交序号门控）；1KB/1MB/16MB 多尺寸各归各桶。GPU 不可用时用例 SKIP。
+
+### test_dx12_buffer_pool - RHI 显存缓冲池测试（DirectX12）
+
+验证 DX12 缓冲池三要素：acquire→release→retire→acquire 复用同一 buffer；release 未 retire 不得复用（提交序号门控）；多尺寸各归各组（精确尺寸分组，4 字节对齐）。直接初始化 DX12 上下文（无窗口，GPU 失败自动回退 WARP），初始化失败用例 SKIP 而非失败。真实 GPU 上 3/3 通过。
+
 ### test_ndjson - NDJSON 数据集加载测试
 
 测试 NDJSON 格式训练数据加载、COCO 格式转换、图像下载功能。

@@ -6,9 +6,9 @@ DirectX 12 RHI（Render Hardware Interface）模块是 My_lib 渲染抽象层的
 
 ### 版本信息
 
-- 主版本：1.1.0
+- 主版本：1.2.0
 - 目标平台：Windows（仅限 `_WIN32`）
-- 最后更新：2026-07-15
+- 最后更新：2026-08-21
 
 ### 支持的功能特性
 
@@ -131,6 +131,16 @@ class dx12_staging_buffer : public buffer {
     void download_from_gpu(ID3D12GraphicsCommandList*); // 从 GPU 下载
 };
 ```
+
+### 6. dx12_buffer_pool - 显存缓冲池（rhi::buffer_pool 实现）
+
+实现统一 `rhi::buffer_pool` 接口（`buffer_pool.h`），用 DX12 原生机制：
+
+- **精确尺寸分组**：空闲表按「4 字节对齐后的缓冲字节数」分组（D3D12 缓冲宽度要求 4 字节对齐），同尺寸稳定复用、跨尺寸不互借（不照搬 GL 的 2 幂分桶/LRU/溢出卸载/代次标记）
+- **延迟退役**：release/gpu_tensor 析构 → 自定义删除器 → 入 pending 队列标记提交序号；`retire_until(submit_seq)` 由调用方（compute dispatcher 联动）在 GPU 提交确认完成后调用，把 `release_seq <= submit_seq` 的缓冲退回空闲表可复用
+- **COM 生命周期**：池以裸指针持有 `dx12_staging_buffer`，销毁时由析构释放 `ID3D12Resource`
+- `stats_summary()`：`created/reused/pending/free/bytes` 摘要串
+- 接入：`gpu_backend::initialize` directx12 分支创建池并 `set_pool_linkage`（与 GL 分支对称）
 
 ---
 
@@ -464,6 +474,7 @@ dx12_command.h
 5. **同步**：使用 Fence 机制进行 GPU 同步，`wait_for_gpu` 提供超时保护
 6. **staging buffer 读写方向**：`bidirectional` 类型 staging buffer 的 `map()` 返回 upload buffer 指针，仅适用于 CPU→GPU 上传。GPU→CPU 读回必须使用 `readback_data()` 方法。`download_buffer_from_gpu()` 内部已使用 `readback_data()`（见 `dx12_device.h`）。
 7. **根常量对齐**：HLSL `cbuffer` 按 16 字节对齐（4 × 32-bit），`SetComputeRoot32BitConstants` 必须传入完整 4 个值。无 cbuffer 的着色器不应调用 `SetComputeRoot32BitConstants`。
+8. **GLSL→HLSL 自动翻译器不完善**（2026-08-21 确认）：`uniform` / `layout(std430...)` 等行翻译报 DXC error X3000（`test_rhi_dx12` 的 `vector_add`/`grayscale_conversion` 因比失败）。DX12 计算着色器**直接写 HLSL**（`RWStructuredBuffer` + `[numthreads(...)]` + `SV_DispatchThreadID`，参照 `tests/test_rhi_dx12.cpp` 的 `direct_hlsl` / `write_constant_only`）。
 
 ---
 

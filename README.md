@@ -2,12 +2,18 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.0
+**版本**: 1.14.1
 **更新日期**: 2026-08-21
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-21] - DX12 显存缓冲池落地（RHI 基础设施铺路）
+- 🚀 **DX12 `rhi::buffer_pool` 真实实现**：`dx12_buffer_pool`（dx12_staging_buffer.h）——精确尺寸分组（4 字节对齐）+ pending 延迟退役 + gpu_tensor 自定义删除器自动回池；用 **DX12 原生机制**（COM 生命周期、调用方驱动 GPU 完成确认）实现统一接口，**不照搬 GL 的分桶/LRU/溢出卸载**
+- 🔄 **gpu_backend 接入**：directx12 分支创建池并 `set_pool_linkage`（与 GL 分支对称），AI 训练 DX12 路径分配走池化
+- ✅ **验证**：test_dx12_buffer_pool 3/3 用例真实 RTX 5060 通过；test_all_gpu --dx12 matmul/elementwise/conv2d 经池化路径 PASS；GL 侧零改动
+- ⚠️ **已知**：DX12 GLSL→HLSL 翻译器不完善（uniform/std430 行报 X3000）——DX12 计算着色器直接写 HLSL；test_rhi_dx12 两个既有失败源于此，与本次无关
 
 ### [2026-08-21] - UI 统一控件树（控件文本）模块 + 终端 UI 丰富化
 - 🚀 **统一控件树（控件文本）模块** `ui::widget`（include/UI/Widget/）：后端无关控件树 + HTML 控件文本 parse/serialize + `ui_target` 目标路由；**同空间树 -> 两套 UI 构型**（一份文本可解析为窗口 UI 或终端 UI）

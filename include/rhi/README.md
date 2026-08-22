@@ -17,9 +17,9 @@ RHI（Render Hardware Interface）模块是 My_lib 的渲染抽象层，提供�
 
 ### 版本信息
 
-- 版本：1.2.0
+- 版本：1.2.1
 - C++ 标准：C++20
-- 最后更新：2026-07-15
+- 最后更新：2026-08-21
 
 ---
 
@@ -281,8 +281,8 @@ rhi::backend_registry::instance().register_backend(
 
 | 后端 | 枚举值 | 平台 | 状态 |
 |------|--------|------|------|
-| OpenGL 4.6 | `backend_type::opengl` | 跨平台 | ✅ 完整支持 |
-| DirectX 12 | `backend_type::directx12` | Windows | ✅ 完整支持 |
+| OpenGL 4.6 | `backend_type::opengl` | 跨平台 | ✅ 完整支持（含显存缓冲池） |
+| DirectX 12 | `backend_type::directx12` | Windows | ✅ 完整支持（含显存缓冲池） |
 | Vulkan | `backend_type::vulkan` | 跨平台 | 🔧 规划中 |
 | Metal | `backend_type::metal` | macOS/iOS | 🔧 规划中 |
 
@@ -417,6 +417,13 @@ RHI 模块持续推进头文件依赖瘦身，减少编译时间与模块耦合�
 ---
 
 ## 更新日志
+
+### v1.2.1 (2026-08-21) — DX12 显存缓冲池落地
+
+- **`dx12_buffer_pool` 真实实现**（`directx12/dx12_staging_buffer.h`）：用 DX12 原生机制实现统一 `rhi::buffer_pool` 接口——精确尺寸分组（4 字节对齐）、pending 延迟退役（提交序号门控，GPU 完成确认由调用方 dispatcher 联动保证）、gpu_tensor 自定义删除器自动回池、`stats_summary()` 统计摘要。**不照搬 GL 的分桶/LRU/溢出卸载/代次标记**
+- **gpu_backend 接入**：`src/ai_network_gpu/gpu_backend.cpp` directx12 分支创建池并 `set_pool_linkage`（与 GL 分支对称）
+- **测试**：`tests/test_dx12_buffer_pool.cpp` 3/3 用例真实 GPU 通过（无窗口初始化，失败回退 WARP/SKIP）
+- **已知**：DX12 GLSL→HLSL 自动翻译器不完善（`uniform`/`layout(std430...)` 行报 DXC X3000）——DX12 计算着色器测试直接写 HLSL
 
 ### v1.1.0 — RHI 架构优化 Phase 4b (2026-06-05)
 

@@ -2,8 +2,28 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.0
+**最新版本**: 1.14.1
 **更新日期**: 2026-08-21
+
+---
+
+## [1.14.1] - 2026-08-21
+
+### 🚀 新功能 — DX12 显存缓冲池落地（RHI 基础设施铺路）
+
+- **`dx12_buffer_pool` 真实实现**（`include/rhi/directx12/dx12_staging_buffer.h`，替换占位）：用 DX12 原生机制实现统一 `rhi::buffer_pool` 接口——
+  - **精确尺寸分组**：空闲表按「4 字节对齐后的缓冲字节数」分组（D3D12 缓冲宽度要求 4 字节对齐），同尺寸稳定复用、跨尺寸不互借（**不照搬 GL 的 2 幂分桶/LRU/溢出卸载/代次标记**，后端实现按 DX12 自身语义）
+  - **延迟退役**：release/gpu_tensor 析构 → 自定义删除器（捕获池 shared_ptr）→ 入 pending 队列标记提交序号；`retire_until` 由调用方（dispatcher 联动）在 GPU 提交确认完成后把可复用缓冲退回空闲表
+  - **COM 生命周期**：池以裸指针持有 `dx12_staging_buffer`（GPU DEFAULT + UPLOAD + READBACK 三缓冲），销毁由析构释放 `ID3D12Resource`
+  - `stats_summary()`：`created/reused/pending/free/bytes` 摘要串（供训练健康输出融合）
+- **gpu_backend.cpp 接入**（`#ifdef _WIN32` directx12 分支，与 GL 分支对称）：`dynamic_cast<dx12_context*>` 取 `ID3D12Device*` 创建池并 `set_pool_linkage` 挂载 advance/retire 回调；上下文无设备时告警回退直接创建
+- **测试**：新增 `tests/test_dx12_buffer_pool.cpp`（3 用例：acquire→release→retire→acquire 命中同指针 / 未 retire 不复用 / 多尺寸各归各组），无窗口初始化（GPU 失败自动回退 WARP），初始化失败 SKIP 而非失败；`tests/CMakeLists.txt` 注册（WIN32 + WHOLE_ARCHIVE mylib_rhi_dx12）
+- ✅ **验证**：`ctest -C Release -R test_dx12_buffer_pool` 1/1 Passed（3/3 用例，NVIDIA RTX 5060 Laptop）；`test_all_gpu --dx12` matmul/elementwise_add/conv2d 经池化路径 PASS；GL 侧零改动（test_rhi_buffer_pool 3/3、`test_all_gpu --opengl` 回归通过）
+
+### 📋 备注
+
+- **已知**：`test_rhi_dx12` 的 `vector_add`/`grayscale_conversion` 两个既有用例失败，根因是 **GLSL→HLSL 自动翻译器缺陷**（DXC error X3000，`uniform`/`layout(std430...)` 行翻译错误），与本次改动无关；raw HLSL 用例（`direct_hlsl`/`write_constant_only`/`upload_download_roundtrip`）均通过——DX12 计算着色器测试应直接写 HLSL（`RWStructuredBuffer` + `[numthreads]` + `SV_DispatchThreadID`）
+- **DX12 GLSL 翻译器不完善**：后续 DX12 计算着色器开发/测试一律直接写 HLSL，不依赖自动翻译
 
 ---
 

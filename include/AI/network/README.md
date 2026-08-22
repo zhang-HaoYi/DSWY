@@ -263,6 +263,7 @@ auto result = t1.matmul(t2);  // 矩阵乘法
 - **加速操作**：矩阵乘法、卷积运算、激活函数、池化运算
 - **自动回退**：GPU 不可用时自动切换到 CPU
 - **RHI 调度器集成**：支持计算着色器 GPU 加速
+- **显存缓冲池（RHI buffer_pool）**：GL 与 DX12 后端均已实现统一 `rhi::buffer_pool` 接口（`include/rhi/buffer_pool.h`）——gpu_tensor 分配走池化（acquire 复用空闲缓冲，释放进延迟退役队列，GPU 确认完成后可复用），避免每 dispatch 新建/释放显存。GL 侧为 2 幂分桶 + LRU + 溢出卸载（`gl_buffer_pool.h`）；DX12 侧为精确尺寸分组 + pending 延迟退役（`dx12_buffer_pool`，2026-08-21 落地）
 - **GPU dispatch 前向**：
   - 池化操作（MaxPool2d Same）
   - 拼接操作（Concat2）
@@ -962,6 +963,11 @@ A: 继承 `layer_base` 类并实现：
 5. **编译要求**：需要 C++20 标准，CMake 3.20+，以及 nlohmann/json 库
 
 ## 更新日志
+
+### v2.7 (2026-08-21) — DX12 显存缓冲池接入
+- **gpu_backend DX12 分支接入缓冲池**：`initialize()` 为 `gpu_backend_type::directx12` 创建 `dx12_buffer_pool` 并 `set_pool_linkage`（与 GL 分支对称），AI 训练 DX12 路径的 `create_buffer` 走池化分配（不再回退直接创建）
+- **新增测试**：`tests/test_dx12_buffer_pool.cpp`（3 用例，真实 NVIDIA GPU 通过）
+- **已知**：DX12 GLSL→HLSL 翻译器不完善，DX12 计算着色器直接写 HLSL
 
 ### v2.6 (2026-07-21) — YOLOv8 线程架构重构：单调度器 + 算子内并行
 - **废除"一个样本一个线程"外层分发**：删除旧 `train()` 中为每个样本提交 `thread::pool` 任务的逻辑，避免与算子内通道级并行叠加导致线程数倍数膨胀

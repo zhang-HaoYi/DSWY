@@ -1,7 +1,7 @@
 # AI/network 模块开发手册
 
-**版本**: 1.18.0  
-**最后更新**: 2026-08-20  
+**版本**: 1.19.0  
+**最后更新**: 2026-08-21  
 **对应代码**: `include/AI/network/` + `src/AI/`
 
 ---
@@ -19,6 +19,7 @@ AI/network 是 My_lib 的神经网络计算核心模块，提供从张量运算�
 - **统一 API**: `AI::network::network` 链式构建 + `fit()`/`predict()`/`save()`/`load()`
 - **GPU 加速**: 基于 RHI 计算管线的 matmul/conv2d/elementwise/activation；真 GEMM（im2col+tile shader）+ 16M 统一分块大图保护
 - **GL 链优化**: C2F/SPPF 显存驻留（GPU 层不下载）、命令批处理（glFinish 每算子→每批）、Buffer/Descriptor 池 + 延迟释放、层间梯度裁剪 GPU 化——GL loss 与 CPU 对齐（差距 ≤5%）
+- **DX12 基础设施**: 显存缓冲池 `dx12_buffer_pool`（精确尺寸分组 + 延迟退役，2026-08-21 落地），AI 训练 DX12 路径分配走池化
 - **兼容层**: YOLOv8、GGUF 模型格式支持
 - **强化学习**: Q-learning Agent 模板实现
 - **训练可视化**: 实时 loss 曲线 + 精度曲线图表
@@ -165,6 +166,7 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.19.0 | 2026-08-21 | DX12 显存缓冲池落地：`dx12_buffer_pool` 真实实现统一 `rhi::buffer_pool`（精确尺寸分组 + pending 延迟退役，不照搬 GL 机制）；gpu_backend directx12 分支建池并 set_pool_linkage；test_dx12_buffer_pool 3/3 用例真实 GPU 通过；DX12 GLSL→HLSL 翻译器不完善确认（直接写 HLSL）（详见第 6 章 6.8） |
 | 1.18.0 | 2026-08-20 | GL 加速链优化收官：真 GEMM（im2col+tile shader + 16M 统一分块大图保护）、RHI Buffer/Descriptor 池 + 延迟释放、命令批处理（glFinish 每算子→每批）；P0 修复（批处理空批次丢 recorder，GL loss 22.30→7.30）；新增 test_gl_command_batch 隔离测试（详见第 6 章 6.6） |
 | 1.17.0 | 2026-08-19 | bitmap_manager 滑动窗口平滑：`pending_intra_avg()` 5次采样均值平滑削减决策，恢复仍用瞬时值；dag_scheduler 同步改用窗口均值 |
 | 1.16.0 | 2026-08-17 | 32字节内存对齐重构：aligned_allocator分配器模板、aligned_vector类型别名、全面替换所有计算向量（conv/dense/norm/loss/optimizer + YOLOv8兼容层）、GEMM/im2col AVX运行时对齐检测兜底 |
