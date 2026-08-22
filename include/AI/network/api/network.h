@@ -1031,13 +1031,20 @@ inline api::training_history api::full_trainer::train_loop(
                 auto batch_end = std::chrono::high_resolution_clock::now();
                 float batch_sec = std::chrono::duration<float>(batch_end - batch_start).count();
                 batch_start = batch_end;
-                // 融合缓冲池健康摘要（GL 后端显示 created/reused/free/VRAM%，非 GL 后端为空省略）
+                if(cfg.device!="cpu"){
+                // 融合缓冲池健康摘要（GL 后端显示 created/reused/free/VRAM%，非 GL 后端为空省略）                
                 std::string pool_stats = compatible::rhi_pool_stats_summary();
                 if (!pool_stats.empty()) pool_stats = " | pool[" + pool_stats + "]";
                 print(MES::_inf, "Epoch {}/{} | batch {}/{} | Loss {:.6f} (box={:.4f} x={:.4f} y={:.4f} cls={:.4f} dfl={:.4f}) | {:.1f}s | lr {:.6f}{}",
                       epoch + 1, cfg.epochs, batch_idx, total_batches, train_loss,
                       res.box_loss, res.box_x_loss, res.box_y_loss, res.cls_loss, res.dfl_loss,
                       batch_sec, current_lr, pool_stats);
+                }else{
+                    print(MES::_inf, "Epoch {}/{} | batch {}/{} | Loss {:.6f} (box={:.4f} x={:.4f} y={:.4f} cls={:.4f} dfl={:.4f}) | {:.1f}s | lr {:.6f}",
+                          epoch + 1, cfg.epochs, batch_idx, total_batches, train_loss,
+                          res.box_loss, res.box_x_loss, res.box_y_loss, res.cls_loss, res.dfl_loss,
+                          batch_sec, current_lr);
+                }
             }
         }
 
