@@ -188,7 +188,8 @@ public:
 
         DWORD new_mode = original_console_mode_;
         new_mode &= ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
-        new_mode |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+        // 不启用 ENABLE_VIRTUAL_TERMINAL_INPUT，因为 _getch() 使用传统扫描码
+        // 启用 VT 输入会导致方向键产生 \x1b[A 序列，与 _getch() 的 0/0xE0 前缀冲突
         return SetConsoleMode(h_stdin_, new_mode) != 0;
 #else
         // POSIX raw mode could be added here
@@ -216,8 +217,13 @@ public:
 #ifdef _WIN32
         if (h_stdin_ == INVALID_HANDLE_VALUE) return false;
         DWORD events = 0;
-        GetNumberOfConsoleInputEvents(h_stdin_, &events);
-        return events > 0;
+        if (!GetNumberOfConsoleInputEvents(h_stdin_, &events)) return false;
+        // 使用 PeekConsoleInput 检查是否有键盘事件，避免鼠标/窗口事件误触发
+        if (events == 0) return false;
+        INPUT_RECORD rec;
+        DWORD read = 0;
+        if (!PeekConsoleInput(h_stdin_, &rec, 1, &read) || read == 0) return false;
+        return rec.EventType == KEY_EVENT;
 #else
         return false;
 #endif
@@ -229,7 +235,7 @@ public:
      */
     int read_key() {
 #ifdef _WIN32
-        // 使用 _getch() 替代 ReadConsoleInputW，避免方向键读取异常
+        // 使用 _getch() 读取按键，兼容传统扫描码模式
         int ch = _getch();
         if (ch == 0 || ch == 0xE0) {
             int ext = _getch();
@@ -243,10 +249,16 @@ public:
                 case 79: return 0x0106;  // End
                 case 73: return 0x0107;  // Page Up
                 case 81: return 0x0108;  // Page Down
-                default: return 0;
+                default: return 0;       // 未知扩展键，忽略
             }
         }
-        return ch;
+        // 过滤掉控制字符中不可打印的（保留 \r \b \t \n 和可打印字符）
+        if (ch == '\r' || ch == '\b' || ch == '\t' || ch == '\n')
+            return ch;
+        if (ch >= 32 && ch < 127)
+            return ch;
+        // 其他控制字符忽略（如鼠标滚轮等残留事件）
+        return 0;
 #else
         return std::cin.get();
 #endif

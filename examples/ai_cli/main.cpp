@@ -1090,6 +1090,24 @@ static void frontend_send_train(uint16_t port) {
         {"model_format",    "auto"},
     };
 
+    // 从持久化文件加载上次配置
+    fs::path config_file = get_exe_dir() / "res" / "train_models.config";
+    if (fs::exists(config_file)) {
+        auto read_result = file::read_text(config_file);
+        if (read_result.ok()) {
+            json saved = json::parse(read_result.value());
+            if (saved.is_object()) {
+                const auto& obj = saved.as_object();
+                for (auto& [key, val] : params) {
+                    auto it = obj.find(key);
+                    if (it != obj.end() && it->second.is_string()) {
+                        val = it->second.as_string();
+                    }
+                }
+            }
+        }
+    }
+
     // 参数显示标签
     auto param_label = [](const std::string& key, const std::string& val) -> std::string {
         if (val.empty()) return key + " = (空)";
@@ -1128,10 +1146,34 @@ static void frontend_send_train(uint16_t port) {
             auto it = params.begin();
             std::advance(it, result.selected_id - 1);
             if (it != params.end()) {
-                std::string new_val = ui::terminal::input_text(
-                    "编辑 " + it->first, it->second);
-                if (!new_val.empty()) {
-                    it->second = new_val;
+                // 如果是 device 参数，提供选择列表
+                if (it->first == "device") {
+                    std::vector<std::string> options = {"cpu", "rhi-gl", "rhi-dx"};
+                    ui::interactive_menu select_menu;
+                    select_menu.set_title("选择设备");
+                    select_menu.set_subtitle("使用方向键选择，回车确认");
+                    for (size_t i = 0; i < options.size(); ++i) {
+                        select_menu.add_item(ui::menu_item(i, options[i], ""));
+                    }
+                    // 设置当前值对应的索引
+                    int current_idx = 0;
+                    for (size_t i = 0; i < options.size(); ++i) {
+                        if (options[i] == it->second) {
+                            current_idx = i;
+                            break;
+                        }
+                    }
+                    select_menu.set_selected_index(current_idx);
+                    auto select_result = select_menu.run();
+                    if (select_result.action == ui::menu_action::selected) {
+                        it->second = options[select_result.selected_id];
+                    }
+                } else {
+                    std::string new_val = ui::terminal::input_text(
+                        "编辑 " + it->first, it->second);
+                    if (!new_val.empty()) {
+                        it->second = new_val;
+                    }
                 }
             }
         }
@@ -1139,6 +1181,16 @@ static void frontend_send_train(uint16_t port) {
 
     // 映射特殊值
     if (params["model_category"] == "yolo") params["model_category"] = "yolov8";
+
+    // 保存当前配置到持久化文件
+    json save_json(json::object_type{});
+    for (const auto& [key, val] : params) {
+        save_json[key] = val;
+    }
+    fs::path save_dir = get_exe_dir() / "res";
+    file::mkdir(save_dir, true);
+    fs::path save_path = save_dir / "train_models.config";
+    file::write_text(save_path, save_json.serialize());
 
     // 构建 JSON body
     json body(json::object_type{});
