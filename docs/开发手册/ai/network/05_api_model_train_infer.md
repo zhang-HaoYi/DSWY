@@ -778,10 +778,15 @@ struct full_training_config {
 
 | 格式 | 扩展名 | 说明 |
 |------|--------|------|
-| `AUTO` | - | 自动检测：YOLOv8→.pt，其他→.json |
-| `JSON` | `.json` | JSON格式（仅元数据） |
-| `PYTORCH` | `.pt` | PyTorch风格（魔数+元数据+权重二进制） |
-| `BINARY` | `.bin` | 二进制格式 |
+| `AUTO` | - | 自动解析：YOLOv8→.pt，其他→.json（`resolve_auto_save_format`） |
+| `JSON` | `.json` | json 主文件（元数据 + 结构 config + 权重引用）+ 伴生 `.weights.bin`（`model_serializer::save_weights_binary` 二进制权重） |
+| `PYTORCH` | `.pt` | PyTorch风格（魔数+元数据[含config结构]+权重二进制，自包含） |
+| `BINARY` | `.bin` | 二进制格式（复合网络走 json 伴生 .weights.bin 路径） |
+
+**黑盒训练器保存规则**（`full_trainer::train_loop`）：
+- `cfg.model_format` 为 `AUTO` 时按网络类型解析：YOLOv8→`.pt`，其他→`.json`。
+- 保存格式列表 = 主格式 + `cfg.save_formats`（去重；`ALL` 展开为 JSON+PYTORCH）。
+- 训练产出：`{model_name}_best.{ext}` / `{model_name}_final.{ext}`（每种配置格式各一份），保存于 `res/models/{model_name}/`。
 
 **YOLOv8 .pt 文件格式**:
 ```
@@ -794,11 +799,24 @@ struct full_training_config {
 │  - type: "yolov8"               │
 │  - num_classes, input_size      │
 │  - num_layers, parameter_count  │
+│  - config: 网络结构(backbone/head)│ ← 自包含：加载时无需外部 YAML
 ├─────────────────────────────────┤
 │  Parameter Count (8 bytes)      │
 ├─────────────────────────────────┤
 │  Weight Data (binary float)     │
 └─────────────────────────────────┘
+```
+
+**YOLOv8 .json 文件格式**（AI 模块原生 `model_serializer` 特化）:
+```
+model.json                     model.weights.bin（伴生）
+┌─────────────────────────┐   ┌──────────────────────┐
+│ type/num_classes/输入尺寸 │   │ Magic: MLWT          │
+│ config: 网络结构          │   │ Version: 1           │
+│ weights_file: 引用        │   │ ModelType: "yolov8"  │
+└─────────────────────────┘   │ ParameterCount        │
+                              │ Weight Data (float)   │
+                              └──────────────────────┘
 ```
 
 ### 学习率调度器选择逻辑

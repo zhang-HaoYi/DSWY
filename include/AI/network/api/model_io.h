@@ -203,6 +203,93 @@ public:
 
         return result<void>::success();
     }
+
+    // 保存展平权重块为二进制（复合网络特化：yolov8 等无逐层 weights/biases 二维结构）
+    // 由原 save_binary 改造而来，配合 JSON 主文件保存网络原生模型
+    static result<void> save_weights_binary(
+        const std::string& path,
+        const float* data, size_t count,
+        const std::string& model_type = "yolov8"
+    ) {
+        std::ofstream file(path, std::ios::binary);
+        if (!file.is_open()) {
+            return result<void>::failure(
+                network_error::file_write_error,
+                "无法打开权重文件: " + path);
+        }
+
+        // 写入魔数 "MLWT"
+        uint32_t magic = 0x4D4C5754;
+        file.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+
+        // 写入版本
+        uint32_t version = 1;
+        file.write(reinterpret_cast<const char*>(&version), sizeof(version));
+
+        // 写入模型类型（供加载时校验）
+        uint32_t type_len = static_cast<uint32_t>(model_type.size());
+        file.write(reinterpret_cast<const char*>(&type_len), sizeof(type_len));
+        file.write(model_type.data(), static_cast<std::streamsize>(type_len));
+
+        // 写入参数数量与数据
+        uint64_t num = count;
+        file.write(reinterpret_cast<const char*>(&num), sizeof(num));
+        if (count > 0) {
+            file.write(reinterpret_cast<const char*>(data),
+                       static_cast<std::streamsize>(count * sizeof(float)));
+        }
+
+        return result<void>::success();
+    }
+
+    // 加载展平权重块（与 save_weights_binary 配对）
+    static result<void> load_weights_binary(
+        const std::string& path,
+        std::vector<float>& out,
+        const std::string& expected_type = "yolov8"
+    ) {
+        std::ifstream file(path, std::ios::binary);
+        if (!file.is_open()) {
+            return result<void>::failure(
+                network_error::file_not_found,
+                "无法打开权重文件: " + path);
+        }
+
+        // 读取魔数
+        uint32_t magic;
+        file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+        if (magic != 0x4D4C5754) {
+            return result<void>::failure(
+                network_error::serialization_error,
+                "权重文件魔数不匹配");
+        }
+
+        // 读取版本
+        uint32_t version;
+        file.read(reinterpret_cast<char*>(&version), sizeof(version));
+
+        // 读取模型类型并校验
+        uint32_t type_len;
+        file.read(reinterpret_cast<char*>(&type_len), sizeof(type_len));
+        std::string type(type_len, '\0');
+        file.read(&type[0], static_cast<std::streamsize>(type_len));
+        if (!expected_type.empty() && type != expected_type) {
+            return result<void>::failure(
+                network_error::serialization_error,
+                "权重文件类型不匹配: " + type);
+        }
+
+        // 读取参数数量与数据
+        uint64_t num;
+        file.read(reinterpret_cast<char*>(&num), sizeof(num));
+        out.resize(static_cast<size_t>(num));
+        if (num > 0) {
+            file.read(reinterpret_cast<char*>(out.data()),
+                      static_cast<std::streamsize>(num * sizeof(float)));
+        }
+
+        return result<void>::success();
+    }
     
     // 从二进制加载
     static result<void> load_binary(

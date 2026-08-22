@@ -941,11 +941,9 @@ A: 建议检查：
 
 ### Q: 模型保存格式是什么？
 
-A: 使用JSON格式保存，包含：
-- 网络结构信息
-- 权重参数
-- 优化器状态
-- 训练配置
+A: YOLOv8 支持 `.pt` 与 `.json` 两种格式（按扩展名路由），均自包含（含网络结构 + 权重）：
+- **`.pt`（PyTorch 风格）**：魔数 `YOLOV8PT` + 元数据 JSON（含 `model_config` 结构）+ 权重二进制。加载时无需外部 YAML，空网络直接 load 即可就地重建。
+- **`.json`（AI 模块原生序列化）**：json 主文件（元数据 + 结构 config + 权重文件引用）+ 伴生 `.weights.bin`（`model_serializer::save_weights_binary` 二进制权重）。
 
 ### Q: 如何扩展自定义层？
 
@@ -963,6 +961,13 @@ A: 继承 `layer_base` 类并实现：
 5. **编译要求**：需要 C++20 标准，CMake 3.20+，以及 nlohmann/json 库
 
 ## 更新日志
+
+### v2.8 (2026-08-22) — 模型保存逻辑重构
+- **`.pt` 自包含化**：`yolov8_network::save_pytorch` 元数据内嵌 `model_config` 结构；`load_pytorch` 网络未构建时经 `init_from_config()` 就地重建（无需外部 YAML）。
+- **`.json` 配套二进制权重**：`model_serializer` 新增 `save_weights_binary`/`load_weights_binary`；YOLOv8 `.json` = json 主文件（元数据+config+权重引用）+ 伴生 `.weights.bin`。
+- **黑盒训练器多格式保存**：`train_loop` 实际使用 `cfg.model_format`/`cfg.save_formats`（此前硬编码 `.json` 且无权重）；AUTO 按网络类型解析（YOLOv8→`.pt`/其他→`.json`）。
+- **修复**：`save_pytorch` 跨容器迭代器断言（get_parameters() 双调用）。
+- **验证**：test_model_save 4/4（含 4700 万参数权重一致回环）；test_yolov8/test_network_minimal 编译通过。
 
 ### v2.7 (2026-08-21) — DX12 显存缓冲池接入
 - **gpu_backend DX12 分支接入缓冲池**：`initialize()` 为 `gpu_backend_type::directx12` 创建 `dx12_buffer_pool` 并 `set_pool_linkage`（与 GL 分支对称），AI 训练 DX12 路径的 `create_buffer` 走池化分配（不再回退直接创建）

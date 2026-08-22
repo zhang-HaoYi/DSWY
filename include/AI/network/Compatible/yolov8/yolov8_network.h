@@ -11,6 +11,7 @@
 #include "debug_config.h"
 #include "../../api/network_base.h"
 #include "../../api/training_types.h"
+#include "../../api/model_io.h"   // model_serializer：二进制权重保留函数（配合 JSON 保存原生模型）
 #include "../../layers/conv_layer.h"
 #include "../../core/scheduler.h"
 #include "../../core/dag_scheduler.h"
@@ -86,6 +87,14 @@ public:
     
     // 从 model_config 构建网络
     static mylib::result<yolov8_network, AI::network::network_error> build_from_config(
+        const parser::model_config& cfg,
+        int input_height = 640,
+        int input_width = 640
+    );
+
+    // 从 model_config 就地重建网络（加载时无需外部 YAML）
+    // 清空现有层与运行时状态后重新构建，供 save/load 的自包含回环使用
+    mylib::result<void, AI::network::network_error> init_from_config(
         const parser::model_config& cfg,
         int input_height = 640,
         int input_width = 640
@@ -524,6 +533,110 @@ yolov8_network::build_from_config(
     network.state_ = network_state::CREATED;
     
     return mylib::result<yolov8_network, AI::network::network_error>::success(std::move(network));
+}
+
+// ========== model_config 的 JSON 序列化辅助（保存/加载自包含网络结构用） ==========
+
+inline nlohmann::json layer_config_to_json(const parser::layer_config& lc) {
+    nlohmann::json j;
+    j["index"] = lc.index;
+    j["type"] = lc.type;
+    j["from"] = lc.from;
+    j["repeats"] = lc.repeats;
+    j["args"] = lc.args;
+    for (const auto& [k, v] : lc.params) j["params"][k] = v;
+    return j;
+}
+
+inline parser::layer_config layer_config_from_json(const nlohmann::json& j) {
+    parser::layer_config lc;
+    lc.index = j.value("index", -1);
+    lc.type = j.value("type", std::string());
+    if (j.contains("from")) lc.from = j["from"].get<std::vector<std::string>>();
+    lc.repeats = j.value("repeats", 1);
+    if (j.contains("args")) lc.args = j["args"].get<std::vector<int>>();
+    if (j.contains("params") && j["params"].is_object()) {
+        for (auto& [k, v] : j["params"].items()) lc.params[k] = v.get<int>();
+    }
+    return lc;
+}
+
+inline nlohmann::json model_config_to_json(const parser::model_config& mc) {
+    nlohmann::json j;
+    j["nc"] = mc.nc;
+    j["depth_multiple"] = mc.depth_multiple;
+    j["width_multiple"] = mc.width_multiple;
+    j["backbone"] = nlohmann::json::array();
+    for (const auto& lc : mc.backbone) j["backbone"].push_back(layer_config_to_json(lc));
+    j["head"] = nlohmann::json::array();
+    for (const auto& lc : mc.head) j["head"].push_back(layer_config_to_json(lc));
+    return j;
+}
+
+inline parser::model_config model_config_from_json(const nlohmann::json& j) {
+    parser::model_config mc;
+    mc.nc = j.value("nc", 80);
+    mc.depth_multiple = j.value("depth_multiple", 1.0f);
+    mc.width_multiple = j.value("width_multiple", 1.0f);
+    if (j.contains("backbone")) {
+        for (const auto& lc : j["backbone"]) mc.backbone.push_back(layer_config_from_json(lc));
+    }
+    if (j.contains("head")) {
+        for (const auto& lc : j["head"]) mc.head.push_back(layer_config_from_json(lc));
+    }
+    return mc;
+}
+
+// ========== init_from_config：就地重建（供加载自包含模型文件） ==========
+
+inline mylib::result<void, AI::network::network_error> 
+yolov8_network::init_from_config(
+    const parser::model_config& cfg,
+    int input_height,
+    int input_width
+) {
+    // 清空现有层与运行时状态，避免残留影响重建结果
+    layers_.clear();
+    workspace_.clear();
+    saved_layer_outputs_.clear();
+    last_batch_output_.clear();
+    grad_buffers_.clear();
+    velocity_w_.clear();
+    velocity_b_.clear();
+    weights_gpu_cache_.clear();
+    fwd_input_gpu_cache_.clear();
+    fwd_output_gpu_cache_.clear();
+    c2f_gpu_weights_.clear();
+    sppf_gpu_weights_.clear();
+    if (forward_token_) {
+        forward_token_.reset();
+    }
+
+    config_ = cfg;
+    input_height_ = input_height;
+    input_width_ = input_width;
+    num_classes_ = cfg.nc;
+
+    // 与 build_from_config 相同的构建流程
+    auto backbone_result = build_backbone();
+    if (!backbone_result.ok()) {
+        return mylib::result<void, AI::network::network_error>::failure(
+            backbone_result.error());
+    }
+    auto head_result = build_head();
+    if (!head_result.ok()) {
+        return mylib::result<void, AI::network::network_error>::failure(
+            head_result.error());
+    }
+    auto init_result = init_layers();
+    if (!init_result.ok()) {
+        return mylib::result<void, AI::network::network_error>::failure(
+            init_result.error());
+    }
+    compute_layer_shapes();
+
+    state_ = network_state::CREATED;
+    return mylib::result<void, AI::network::network_error>::success();
 }
 
 inline mylib::result<void, AI::network::network_error> 
@@ -4859,7 +4972,25 @@ inline AI::network::result<void> yolov8_network::save(const std::string& path) {
             // PyTorch格式：保存权重+元数据
             return save_pytorch(path);
         } else {
-            // JSON格式：仅保存元数据（保持向后兼容）
+            // JSON 主文件 + 伴生二进制权重文件（配合 model_serializer 二进制保留函数）
+            // json 保存：元数据 + 网络结构 config + 权重文件引用（轻量、可读）
+            // 权重保存：model_serializer::save_weights_binary → 伴生 .weights.bin（高效，特化展平权重）
+            std::filesystem::path p(path);
+            std::string weights_file = p.stem().string() + ".weights.bin";
+            std::filesystem::path weights_path = p.has_parent_path()
+                ? (p.parent_path() / weights_file) : std::filesystem::path(weights_file);
+
+            // 1. 二进制权重（AI 模块原生 model_serializer 改造版）
+            auto params = get_parameters();
+            auto wres = AI::network::api::model_serializer::save_weights_binary(
+                weights_path.string(), params.data(), params.size());
+            if (!wres.ok()) {
+                return AI::network::result<void>::failure(
+                    AI::network::network_error::file_write_error,
+                    "保存权重文件失败: " + weights_path.string());
+            }
+
+            // 2. JSON 主文件
             std::ofstream ofs(path);
             if (!ofs.is_open()) {
                 return AI::network::result<void>::failure(
@@ -4872,8 +5003,11 @@ inline AI::network::result<void> yolov8_network::save(const std::string& path) {
             j["input_height"] = input_height_;
             j["input_width"] = input_width_;
             j["num_layers"] = layers_.size();
+            j["parameter_count"] = params.size();
+            j["weights_file"] = weights_file;   // 伴生二进制权重文件引用
+            j["config"] = model_config_to_json(config_);
 
-            ofs << j.dump(4);
+            ofs << j.dump(2);
             ofs.close();
 
             return AI::network::result<void>::success();
@@ -4886,8 +5020,9 @@ inline AI::network::result<void> yolov8_network::save(const std::string& path) {
 
 inline AI::network::result<void> yolov8_network::save_pytorch(const std::string& path) {
     try {
-        // 收集所有层的权重参数
-        aligned_vector<float> all_params(get_parameters().begin(), get_parameters().end());
+        // 收集所有层的权重参数（先存局部变量：避免两次 get_parameters() 得到不同临时容器的迭代器）
+        std::vector<float> all_params = get_parameters();
+        const aligned_vector<float> aligned_params(all_params.begin(), all_params.end());
 
         // 构建元数据JSON
         nlohmann::json metadata;
@@ -4897,6 +5032,8 @@ inline AI::network::result<void> yolov8_network::save_pytorch(const std::string&
         metadata["input_width"] = input_width_;
         metadata["num_layers"] = layers_.size();
         metadata["parameter_count"] = all_params.size();
+        // 网络结构（YOLOv8 特化字段）：保存后加载时无需外部 YAML 即可重建网络
+        metadata["config"] = model_config_to_json(config_);
 
         // 写入.pt文件（二进制格式）
         std::ofstream ofs(path, std::ios::binary);
@@ -4918,10 +5055,10 @@ inline AI::network::result<void> yolov8_network::save_pytorch(const std::string&
         ofs.write(meta_str.c_str(), meta_len);
 
         // 写入参数数据
-        uint64_t param_count = all_params.size();
+        uint64_t param_count = aligned_params.size();
         ofs.write(reinterpret_cast<const char*>(&param_count), sizeof(param_count));
-        ofs.write(reinterpret_cast<const char*>(all_params.data()),
-                  all_params.size() * sizeof(float));
+        ofs.write(reinterpret_cast<const char*>(aligned_params.data()),
+                  aligned_params.size() * sizeof(float));
 
         ofs.close();
         return AI::network::result<void>::success();
@@ -4956,9 +5093,35 @@ inline AI::network::result<void> yolov8_network::load(const std::string& path) {
                     AI::network::network_error::invalid_dimension, "不是 YOLOv8 模型文件");
             }
 
-            num_classes_ = j["num_classes"];
-            input_height_ = j["input_height"];
-            input_width_ = j["input_width"];
+            num_classes_ = j.value("num_classes", 80);
+            input_height_ = j.value("input_height", 640);
+            input_width_ = j.value("input_width", 640);
+
+            // 新版自包含 JSON：含网络结构 config + 伴生二进制权重 → 就地重建并加载
+            if (j.contains("config")) {
+                auto cfg = model_config_from_json(j["config"]);
+                auto rebuild = init_from_config(cfg, input_height_, input_width_);
+                if (!rebuild.ok()) {
+                    return AI::network::result<void>::failure(
+                        AI::network::network_error::invalid_dimension,
+                        "从 JSON config 重建网络失败");
+                }
+                // 从伴生二进制权重文件加载（AI 模块原生 model_serializer 改造版）
+                if (j.contains("weights_file")) {
+                    std::string weights_file = j["weights_file"].get<std::string>();
+                    auto weights_path = std::filesystem::path(path).parent_path() / weights_file;
+                    std::vector<float> params;
+                    auto wres = AI::network::api::model_serializer::load_weights_binary(
+                        weights_path.string(), params);
+                    if (!wres.ok()) {
+                        return AI::network::result<void>::failure(
+                            AI::network::network_error::file_not_found,
+                            "加载权重文件失败: " + weights_path.string());
+                    }
+                    set_parameters(params);
+                }
+            }
+            // 旧版 JSON：仅元数据，保持向后兼容（网络结构需外部构建）
 
             return AI::network::result<void>::success();
         }
@@ -5000,9 +5163,21 @@ inline AI::network::result<void> yolov8_network::load_pytorch(const std::string&
         }
 
         // 读取元数据字段
-        num_classes_ = metadata["num_classes"].get<int>();
-        input_height_ = metadata["input_height"].get<int>();
-        input_width_ = metadata["input_width"].get<int>();
+        num_classes_ = metadata.value("num_classes", 80);
+        input_height_ = metadata.value("input_height", 640);
+        input_width_ = metadata.value("input_width", 640);
+
+        // 新版自包含 .pt：含网络结构 config → 网络未构建时直接就地重建（无需外部 YAML）
+        if (layers_.empty() && metadata.contains("config")) {
+            auto cfg = model_config_from_json(metadata["config"]);
+            auto rebuild = init_from_config(cfg, input_height_, input_width_);
+            if (!rebuild.ok()) {
+                return AI::network::result<void>::failure(
+                    AI::network::network_error::invalid_dimension,
+                    "从 .pt config 重建网络失败");
+            }
+            print(MES::_inf, "  已从 .pt 内嵌 config 重建网络: {} 层", layers_.size());
+        }
 
         // 读取参数数量
         uint64_t param_count = 0;

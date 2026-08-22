@@ -244,6 +244,116 @@ DEBUG_TEST(model_save, save_and_load_roundtrip) {
     print(MES::_inf, "========================================");
 }
 
+// ── 测试：.pt 自包含回环（空网络直接加载，无需外部 YAML） ──
+DEBUG_TEST(model_save, pt_self_contained_roundtrip) {
+    print(MES::_inf, "========================================");
+    print(MES::_inf, "  [TEST] .pt 自包含回环（空网络直接加载）");
+    print(MES::_inf, "========================================");
+
+    // 1. 加载YAML并构建网络
+    auto model_cfg = load_yaml_config(DEFAULT_YAML);
+    auto build_result = yolov8_network::build_from_config(model_cfg, 640, 640);
+    if (!build_result.ok()) {
+        print(MES::_err, "  网络构建失败");
+        DEBUG_EXPECT_TRUE(false);
+        return;
+    }
+    auto net = std::move(build_result.value());
+    print(MES::_inf, "  原始网络参数数量: {}", net.get_parameter_count());
+
+    // 2. 保存为 .pt
+    auto output_dir = std::filesystem::temp_directory_path() / "model_pt_self_test";
+    std::filesystem::create_directories(output_dir);
+    auto pt_path = output_dir / "self.pt";
+    DEBUG_EXPECT_TRUE(net.save(pt_path.string()).ok());
+
+    // 3. 使用默认构造的【空网络】直接加载（不先构建结构，验证内嵌 config 重建）
+    yolov8_network empty_net;
+    auto load_result = empty_net.load(pt_path.string());
+    DEBUG_EXPECT_TRUE(load_result.ok());
+    print(MES::_inf, "  空网络加载后层数: {}, 参数数量: {}",
+          empty_net.get_layers().size(), empty_net.get_parameter_count());
+    DEBUG_EXPECT_GT(empty_net.get_layers().size(), 0u);
+    DEBUG_EXPECT_EQ(empty_net.get_parameter_count(), net.get_parameter_count());
+
+    // 4. 权重一致
+    auto orig_params = net.get_parameters();
+    auto loaded_params = empty_net.get_parameters();
+    bool weights_match = (orig_params == loaded_params);
+    DEBUG_EXPECT_TRUE(weights_match);
+    print(MES::_inf, "  权重验证: {}", weights_match ? "一致" : "不一致");
+
+    // 5. 清理
+    std::filesystem::remove_all(output_dir);
+
+    print(MES::_inf, "========================================");
+    print(MES::_inf, "  [TEST] 全部通过");
+    print(MES::_inf, "========================================");
+}
+
+// ── 测试：.json 完整权重回环（含 config + weights 自包含） ──
+DEBUG_TEST(model_save, json_full_roundtrip) {
+    print(MES::_inf, "========================================");
+    print(MES::_inf, "  [TEST] .json 完整权重回环（空网络直接加载）");
+    print(MES::_inf, "========================================");
+
+    // 1. 加载YAML并构建网络
+    auto model_cfg = load_yaml_config(DEFAULT_YAML);
+    auto build_result = yolov8_network::build_from_config(model_cfg, 640, 640);
+    if (!build_result.ok()) {
+        print(MES::_err, "  网络构建失败");
+        DEBUG_EXPECT_TRUE(false);
+        return;
+    }
+    auto net = std::move(build_result.value());
+
+    // 2. 保存为 .json
+    auto output_dir = std::filesystem::temp_directory_path() / "model_json_full_test";
+    std::filesystem::create_directories(output_dir);
+    auto json_path = output_dir / "full.json";
+    DEBUG_EXPECT_TRUE(net.save(json_path.string()).ok());
+
+    // 3. 检查 JSON 含 config 与 weights_file 引用，且伴生二进制权重文件存在
+    {
+        std::ifstream jfs(json_path);
+        nlohmann::json j;
+        jfs >> j;
+        jfs.close();
+        DEBUG_EXPECT_TRUE(j.contains("config"));
+        DEBUG_EXPECT_TRUE(j.contains("weights_file"));
+        auto weights_file = j["weights_file"].get<std::string>();
+        auto weights_path = json_path.parent_path() / weights_file;
+        DEBUG_EXPECT_TRUE(std::filesystem::exists(weights_path));
+        DEBUG_EXPECT_EQ(j["parameter_count"].get<size_t>(), net.get_parameter_count());
+        print(MES::_inf, "  JSON 自包含验证通过: config + weights_file({}) + 伴生文件{}",
+              j["weights_file"].get<std::string>(),
+              std::filesystem::exists(weights_path) ? "存在" : "缺失");
+    }
+
+    // 4. 使用默认构造的【空网络】直接加载（验证从 config 重建 + 权重恢复）
+    yolov8_network empty_net;
+    auto load_result = empty_net.load(json_path.string());
+    DEBUG_EXPECT_TRUE(load_result.ok());
+    print(MES::_inf, "  空网络加载后层数: {}, 参数数量: {}",
+          empty_net.get_layers().size(), empty_net.get_parameter_count());
+    DEBUG_EXPECT_GT(empty_net.get_layers().size(), 0u);
+    DEBUG_EXPECT_EQ(empty_net.get_parameter_count(), net.get_parameter_count());
+
+    // 5. 权重一致
+    auto orig_params = net.get_parameters();
+    auto loaded_params = empty_net.get_parameters();
+    bool weights_match = (orig_params == loaded_params);
+    DEBUG_EXPECT_TRUE(weights_match);
+    print(MES::_inf, "  权重验证: {}", weights_match ? "一致" : "不一致");
+
+    // 6. 清理
+    std::filesystem::remove_all(output_dir);
+
+    print(MES::_inf, "========================================");
+    print(MES::_inf, "  [TEST] 全部通过");
+    print(MES::_inf, "========================================");
+}
+
 // ── 主函数 ──
 int main(int argc, char** argv) {
     auto config = init(&argc, argv);

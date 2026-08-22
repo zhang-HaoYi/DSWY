@@ -2,8 +2,22 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.3
+**最新版本**: 1.14.4
 **更新日期**: 2026-08-22
+
+---
+
+## [1.14.4] - 2026-08-22
+
+### 🚀 模型保存逻辑重构 — 完善 pt/json + 黑盒训练器多格式 + AUTO 解析
+
+- **`.pt` 保存自包含化**（`yolov8_network`）：元数据内嵌 `model_config` 网络结构（backbone/head 层配置），加载时无需外部 YAML 即可就地重建网络 + 恢复权重；新增 `init_from_config()` 就地重建方法（清空运行时状态后重建）。
+- **`.json` 保存配套二进制权重**：AI 模块原生 `model_serializer` 新增 `save_weights_binary`/`load_weights_binary`（由 `save_binary` 改造，支持展平权重块 + 魔数/版本/类型校验）；YOLOv8 的 `.json` 保存 = json 主文件（元数据 + 结构 config + 权重引用）+ 伴生 `.weights.bin`，避免 4700 万参数内嵌 JSON 文本。
+- **黑盒训练器真正使用保存配置**（`full_trainer::train_loop`）：此前 `cfg.model_format`/`cfg.save_formats` 完全被忽略、路径硬编码 `.json`（产物无权重）；现按配置多格式保存 `_best`/`_final` 模型（去重 + `ALL` 展开），`run()` 的 `result.model_path` 同步解析。
+- **AUTO 解析落地**：新增 `resolve_auto_save_format(is_yolov8)`（YOLOv8→`.pt`、其他→`.json`），`get_save_format_extension` 对 AUTO 显式返回空串；train_loop 与 run() 统一按网络类型解析。
+- **修复既有 bug**：`save_pytorch` 中 `aligned_vector<float>(get_parameters().begin(), get_parameters().end())` 对 `get_parameters()` 调用两次产生不同临时容器的迭代器（Debug 断言崩溃）。
+- ✅ **验证**：`test_model_save` 4/4 通过（新增 `.pt` 自包含回环 + `.json` 完整权重回环，4700 万参数权重一致）；`test_network_minimal`/`test_yolov8` 编译通过。
+- 📌 **ai_cli tools/train**（`train_models.cpp`）无需修改：使用 ann_network（MLP）、训练后仅输出结构化日志、无模型保存调用，与本次 YOLOv8 保存逻辑无交集。
 
 ---
 

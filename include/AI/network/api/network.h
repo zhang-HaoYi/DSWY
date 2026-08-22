@@ -749,7 +749,16 @@ inline api::full_train_result api::full_trainer::run(const api::full_training_co
     auto end_time = std::chrono::high_resolution_clock::now();
     result.total_time_seconds = std::chrono::duration<float>(end_time - start_time).count();
 
-    auto best_model_path = output_dir / (config.model_name + "_best.json");
+    // 与 train_loop 保持一致的格式解析：AUTO → 按网络类型（YOLOv8 → .pt，其他 → .json）
+    bool is_yolov8 = net.get_impl<AI::network::compatible::yolov8::yolov8_network>() != nullptr;
+    api::save_format best_fmt = (config.model_format == api::save_format::AUTO)
+        ? api::resolve_auto_save_format(is_yolov8) : config.model_format;
+    auto best_model_path = output_dir /
+        (config.model_name + "_best" + api::get_save_format_extension(best_fmt));
+    if (!std::filesystem::exists(best_model_path)) {
+        // 回退：旧版统一 .json 或主格式缺失时尝试其他格式
+        best_model_path = output_dir / (config.model_name + "_best.json");
+    }
     if (std::filesystem::exists(best_model_path)) {
         result.model_path = best_model_path.string();
     }
@@ -828,7 +837,55 @@ inline api::training_history api::full_trainer::train_loop(
 
     auto model_dir = out_dir;
     std::filesystem::create_directories(model_dir);
-    auto best_model_path = model_dir / (cfg.model_name + "_best.json");
+
+    // ── 解析模型保存格式（黑盒训练器实际使用 cfg.model_format / cfg.save_formats） ──
+    // AUTO：按网络类型自动解析 —— YOLOv8 → .pt（自包含结构+权重），其他网络 → .json
+    bool is_yolov8 = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>() != nullptr;
+    api::save_format default_format = api::resolve_auto_save_format(is_yolov8);
+    api::save_format main_format = (cfg.model_format == api::save_format::AUTO)
+        ? default_format : cfg.model_format;
+
+    // 构建去重后的保存格式列表（主格式 + 额外格式）
+    std::vector<api::save_format> formats_to_save;
+    auto add_save_format = [&](api::save_format f) {
+        if (f == api::save_format::AUTO) f = default_format;   // 列表中的 AUTO 同样按网络类型解析
+        if (std::find(formats_to_save.begin(), formats_to_save.end(), f) == formats_to_save.end()) {
+            formats_to_save.push_back(f);
+        }
+    };
+    // ALL = 展开当前全部受支持格式（JSON + PYTORCH）；内联展开避免 lambda 自引用
+    auto add_all_formats = [&]() {
+        add_save_format(api::save_format::JSON);
+        add_save_format(api::save_format::PYTORCH);
+    };
+    if (main_format == api::save_format::ALL) {
+        add_all_formats();
+    } else {
+        add_save_format(main_format);
+    }
+    for (auto f : cfg.save_formats) {
+        if (f == api::save_format::ALL) add_all_formats();
+        else add_save_format(f);
+    }
+    if (formats_to_save.empty()) formats_to_save.push_back(default_format);
+
+    // 各格式的 最佳/最终 模型路径
+    std::vector<std::filesystem::path> best_model_paths, final_model_paths;
+    for (auto fmt : formats_to_save) {
+        std::string ext = api::get_save_format_extension(fmt);
+        best_model_paths.push_back(model_dir / (cfg.model_name + "_best" + ext));
+        final_model_paths.push_back(model_dir / (cfg.model_name + "_final" + ext));
+    }
+    auto best_model_path = best_model_paths.front();
+    {
+        std::string fmt_desc;
+        for (size_t fi = 0; fi < formats_to_save.size(); ++fi) {
+            fmt_desc += std::string(fi > 0 ? ", " : "") +
+                        api::get_save_format_extension(formats_to_save[fi]);
+        }
+        print(MES::_inf, "  模型保存格式: {} (主格式{})", fmt_desc,
+              cfg.model_format == api::save_format::AUTO ? "AUTO 已解析" : "显式指定");
+    }
 
     // 准备CSV文件路径（训练日志，作为数据记录的权威来源）
     // 列说明：
@@ -1006,10 +1063,13 @@ inline api::training_history api::full_trainer::train_loop(
                 best_loss = val_result.val_loss;
                 best_epoch = epoch;
 
-                auto save_res = net_ref.save(best_model_path.string());
-                if (save_res.ok()) {
-                    print(MES::_log, "  [模型] 最佳模型已更新: epoch={}, val_loss={:.6f}",
-                          best_epoch + 1, best_loss);
+                // 按所有配置格式保存最佳模型
+                for (const auto& bp : best_model_paths) {
+                    auto save_res = net_ref.save(bp.string());
+                    if (save_res.ok()) {
+                        print(MES::_log, "  [模型] 最佳模型已更新: epoch={}, val_loss={:.6f} → {}",
+                              best_epoch + 1, best_loss, bp.filename().string());
+                    }
                 }
             }
         } else {
@@ -1043,19 +1103,22 @@ inline api::training_history api::full_trainer::train_loop(
 
     train_mgr.on_train_end();
 
-    // 训练结束，保存最终模型
-    auto final_model_path = model_dir / (cfg.model_name + "_final.json");
-    auto save_res = net_ref.save(final_model_path.string());
-    if (save_res.ok()) {
-        print(MES::_inf, "  [模型] 最终模型已保存: {}", final_model_path.string());
+    // 训练结束，按所有配置格式保存最终模型
+    for (const auto& fp : final_model_paths) {
+        auto save_res = net_ref.save(fp.string());
+        if (save_res.ok()) {
+            print(MES::_inf, "  [模型] 最终模型已保存: {}", fp.string());
+        }
     }
 
     // 确保最佳模型存在（如果未通过验证保存）
-    if (!std::filesystem::exists(best_model_path)) {
-        save_res = net_ref.save(best_model_path.string());
-        if (save_res.ok()) {
-            print(MES::_inf, "  [模型] 最佳模型已保存: epoch={}, loss={:.6f}",
-                  best_epoch + 1, best_loss);
+    for (const auto& bp : best_model_paths) {
+        if (!std::filesystem::exists(bp)) {
+            auto save_res = net_ref.save(bp.string());
+            if (save_res.ok()) {
+                print(MES::_inf, "  [模型] 最佳模型已保存: epoch={}, loss={:.6f}",
+                      best_epoch + 1, best_loss);
+            }
         }
     }
 

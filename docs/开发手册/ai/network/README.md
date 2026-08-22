@@ -145,10 +145,10 @@ tensor_data input({1, 3});
 tensor_data output = net.predict(input);
 
 // 5. 保存/加载
-// 支持多种格式：.pt (PyTorch风格), .json, .bin
-net.save("model.pt");      // 保存为.pt格式（包含权重+元数据）
-net.save("model.json");    // 保存为JSON格式（仅元数据）
-network net2 = network::load("model.pt");  // 从.pt加载
+// 支持多种格式：.pt (PyTorch风格), .json（AI模块原生序列化）
+net.save("model.pt");      // .pt：元数据(含config结构)+权重二进制，自包含，无需外部YAML
+net.save("model.json");    // .json：json主文件(元数据+config+权重引用)+伴生.weights.bin
+network net2 = network::load("model.pt");  // 从.pt加载（空网络自动重建结构）
 ```
 
 ### 测试
@@ -166,6 +166,7 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.20.0 | 2026-08-22 | 模型保存逻辑重构：`.pt` 自包含化（元数据内嵌 config，空网络 load 自动重建）；`.json` 配套 `model_serializer::save_weights_binary` 伴生 `.weights.bin`（AI 模块原生二进制保留函数）；黑盒训练器 `train_loop` 实际使用 `cfg.model_format`/`cfg.save_formats` 多格式保存；AUTO 解析落地（YOLOv8→`.pt`/其他→`.json`）；修复 `save_pytorch` 跨容器迭代器断言；test_model_save 4/4 |
 | 1.19.0 | 2026-08-21 | DX12 显存缓冲池落地：`dx12_buffer_pool` 真实实现统一 `rhi::buffer_pool`（精确尺寸分组 + pending 延迟退役，不照搬 GL 机制）；gpu_backend directx12 分支建池并 set_pool_linkage；test_dx12_buffer_pool 3/3 用例真实 GPU 通过；DX12 GLSL→HLSL 翻译器不完善确认（直接写 HLSL）（详见第 6 章 6.8） |
 | 1.18.0 | 2026-08-20 | GL 加速链优化收官：真 GEMM（im2col+tile shader + 16M 统一分块大图保护）、RHI Buffer/Descriptor 池 + 延迟释放、命令批处理（glFinish 每算子→每批）；P0 修复（批处理空批次丢 recorder，GL loss 22.30→7.30）；新增 test_gl_command_batch 隔离测试（详见第 6 章 6.6） |
 | 1.17.0 | 2026-08-19 | bitmap_manager 滑动窗口平滑：`pending_intra_avg()` 5次采样均值平滑削减决策，恢复仍用瞬时值；dag_scheduler 同步改用窗口均值 |

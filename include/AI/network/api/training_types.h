@@ -197,12 +197,20 @@ enum class save_format {
 // 获取格式对应的文件扩展名
 inline std::string get_save_format_extension(save_format fmt) {
     switch (fmt) {
+        case save_format::AUTO:     return "";      // AUTO 需先经 resolve_auto_save_format 解析
         case save_format::JSON:     return ".json";
         case save_format::BINARY:   return ".bin";
         case save_format::ONNX:     return ".onnx";
         case save_format::PYTORCH:  return ".pt";
         default:                    return ".json";
     }
+}
+
+// 解析 AUTO 保存格式：根据网络类型自动选择默认格式
+// is_yolov8=true  → YOLOv8（原生自包含 .pt，含结构+权重）
+// is_yolov8=false → 其他网络（MLP 等，原生 .json）
+inline save_format resolve_auto_save_format(bool is_yolov8) {
+    return is_yolov8 ? save_format::PYTORCH : save_format::JSON;
 }
 
 // 完整训练配置（黑盒式 API 的输入参数）

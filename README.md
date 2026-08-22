@@ -2,12 +2,19 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.3
+**版本**: 1.14.4
 **更新日期**: 2026-08-22
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-22] - 模型保存逻辑重构（完善 pt/json + 黑盒训练器多格式 + AUTO 解析）
+- 🚀 **`.pt` 自包含化**：元数据内嵌网络结构 config，空网络 load 直接就地重建（无需外部 YAML），`yolov8_network` 新增 `init_from_config()`
+- 🚀 **`.json` 配套二进制权重**：`model_serializer` 新增 `save_weights_binary`/`load_weights_binary`（AI 模块原生二进制保留函数改造），json 主文件 + 伴生 `.weights.bin`，避免 4700 万参数内嵌 JSON 文本
+- 🚀 **黑盒训练器真正使用保存配置**：`train_loop` 按 `cfg.model_format`/`cfg.save_formats` 多格式保存 `_best`/`_final`（此前硬编码 `.json` 且产物无权重）；AUTO 按网络类型解析（YOLOv8→`.pt`/其他→`.json`）
+- 🐛 **修复**：`save_pytorch` 跨容器迭代器断言（`get_parameters()` 双调用）
+- ✅ **验证**：test_model_save 4/4（含 4700 万参数权重一致回环）；test_yolov8/test_network_minimal 编译通过
 
 ### [2026-08-22] - 🏆 GL 训练端到端提速（test_yolov8 实测）
 - 🏆 **单图**：GL **9.7s/轮**，逼近 CPU **7.2s/轮**
