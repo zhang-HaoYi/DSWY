@@ -578,6 +578,30 @@ dispatcher.end_batch_submit();     // 提交 → 队列消费线程执行 → �
 
 ---
 
+## 6.8 GL 链三方向优化（2026-08-22）
+
+### 6.8.1 BN γ/β 梯度 GPU 化（`gpu_backward_dispatcher.h` + `c2f_layer.h` + `yolov8_network.h`）
+
+**此前问题**：GPU 常驻反传链 `dispatch_bn_backward_gpu` 在 GPU 上算出 `grad_gamma_buf`/`grad_beta_buf` 后直接析构丢弃；业务层只消费 `grad_input` → `conv->bn->dgamma/dbeta` 恒 0、BN 缩放/偏移**冻结**。
+
+**修复**：`dispatch_bn_backward_gpu` 新增可选输出 `gpu_tensor* out_grad_gamma/out_grad_beta`（默认 nullptr 向后兼容），经 `decomposed_conv_backward_gpu_result.grad_gamma/grad_beta` 透传出；`backward_sequential` 的 CONV 分支、C2F 顶层 cv1/cv2、bottleneck block cv1/cv2 GPU 反传就地 `download_tensor` 累加到 `conv->bn->dgamma/dbeta`（与 CPU `bn->backward` 的「清零+累加」语义对齐）。BN 参数恢复随步更新。
+
+### 6.8.2 池化反传 same-padding 偏移（`shaders/pool_backward_gl.h`）
+
+**此前的坑**：`MAXPOOL_BACKWARD_GL`/`AVGPOOL_BACKWARD_GL` 用 `in = out*S + k`（无 pad），而 forward 池化用 `in = out*S + k - pad`（pad=pool_size/2）。反传 argmax 定位与 forward 渐变域不一致 → 梯度写错位置。已补 `pad = pool_size/2`。
+
+**约束**：反传池化输入必须与 forward 池化**窗口对称**（same-padding 偏移一致），否则梯度定位错位。any 反传算子标注了会前/后向，都要核对窗口语义。
+
+### 6.8.3 统一 forward 输入自获取（`yolov8_network.h`）
+
+C2F/UPSAMPLE 在 `!gpu_data.ok()` 时原直接回退 CPU；现与 CONV/SPPF 一致——先复用前层 `fwd_output_gpu_cache_`（零上传零下载），缺失才回退。消除「前层已是 GPU 却回退 CPU 重上传」的浪费。
+
+### 6.8.4 中止经验：SPPF backward 全 GPU 化对拍失败
+
+尝试新增 `dispatch_split_channels_gpu` + `sppf::backward_gpu_resident`（CV2 decomposed → concat split → 三级 maxpool backward → CV1 decomposed，全程 GPU），与 CPU 参考对拍 `max_diff≈26`（数值不匹配，量级差 ~20 倍）。已整体回退，SPPF backward 保持原下载式 `backward_gpu`。
+
+**未决根因（供后续排查）**：量级差大、非小误差，疑似 CV1 分解链梯度叠加或通道拼接错位；`dispatch_conv_backward_decomposed_gpu` 单点本身对 1x1 正确（C2F/Bottleneck 用例通过）。后续若重启，建议先隔离对拍「CV2 → grad_concat」与「maxpool 三级反传」单段，再进 CV1。
+
 ## 6.7 GL 加速链修复系列（2026-08-21，6011ad5 / 0336c3c / cdfbfbd / 6f07a7c / 6bab33a）
 
 ### 6.7.1 GEMM_ONLY push constants 索引错位（loss 恒定根因）

@@ -2,8 +2,24 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.1
-**更新日期**: 2026-08-21
+**最新版本**: 1.14.2
+**更新日期**: 2026-08-22
+
+---
+
+## [1.14.2] - 2026-08-22
+
+### 🚀 优化 — GL 链三方向优化（2 落地 + 1 中止）
+
+- **① BN γ/β 梯度 GPU 化并落地**（`gpu_backward_dispatcher.h` + `yolov8_network.h` + `c2f_layer.h`）：
+  - `dispatch_bn_backward_gpu` 新增可选 `out_grad_gamma/out_grad_beta` 输出参数（向后兼容），并透传进 `decomposed_conv_backward_gpu_result.grad_gamma/grad_beta`。
+  - `backward_sequential` 的 CONV 分支、C2F 顶层 cv1/cv2、bottleneck block 的 cv1/cv2 GPU 反传路径，就地下载并累加到 `conv->bn->dgamma/dbeta`（与 CPU `bn->backward` 语义对齐）。
+  - **修复**：GPU 常驻反传链此前 γ/β 梯度被丢弃、BN 缩放/偏移冻结（dgamma/dbeta 恒 0）。
+- **② 统一 forward 输入自获取**（`yolov8_network.h`）：default 分支（C2F/UPSAMPLE）在 `!gpu_data.ok()` 时补齐「复用前层 `fwd_output_gpu_cache_`」逻辑，与 CONV/SPPF 一致，消除「前层 GPU 却回退 CPU 重上传」的浪费。
+- **③ 中止**：SPPF backward 全 GPU 化（新增 `backward_gpu_resident` + `dispatch_split_channels_gpu`）与 CPU 参考对拍数值不匹配（max_diff≈26），已整体回退，SPPF backward 继续使用原下载式 `backward_gpu`。**根因未明**（疑 CV1 分解链梯度叠加/通道错位）。
+- **附带修复**（独立 bug）：`shaders/pool_backward_gl.h` 的 `MAXPOOL_BACKWARD_GL`/`AVGPOOL_BACKWARD_GL` 反传定位缺 same-padding 偏移（backward 窗口未减 `pad=pool_size/2`，与 forward shader `in=out*S+k-pad` 不一致），已修正。
+- ✅ **验证**：`test_gl_layer_consistency` **14/14 PASSED**（含 SPPF/C2F/Bottleneck/conv 常驻反传 vs CPU <1e-4）。
+- 📌 注：误改的待删除文件 `compute_shaders.h` 已完全还原（无人引用的弃用 GLSL 存档，后续 DX 重构另起）；回归测试文件已还原。
 
 ---
 

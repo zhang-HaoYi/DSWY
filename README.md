@@ -2,12 +2,19 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.1
-**更新日期**: 2026-08-21
+**版本**: 1.14.2
+**更新日期**: 2026-08-22
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-22] - GL 链三方向优化（2 落地 + 1 中止）
+- 🚀 **① BN γ/β 梯度 GPU 化**：`dispatch_bn_backward_gpu` 新增可选 `out_grad_gamma/beta` 透传 `decomposed_conv_backward_gpu_result`，CONV/C2F 顶层/bottleneck 的 GPU 常驻反传就地累加 `conv->bn->dgamma/dbeta`——解除 GPU 纯反传链 BN 缩放/偏移冻结（此前 dgamma/dbeta 恒 0）
+- 🔄 **② 统一 forward 输入自获取**：C2F/UPSAMPLE 在 GPU 输入缺失时复用前层 `fwd_output_gpu_cache_`（与 CONV/SPPF 一致），消除「前层 GPU 却回退 CPU 重上传」
+- ⏸️ **③ 中止 SPPF backward 全 GPU 化**：新增 decomposed+split 全 GPU 反传与 CPU 参考对拍数值不匹配（max_diff≈26），已回退保留原下载式 `backward_gpu`，根因未明
+- 🐛 **附带修复**：`shaders/pool_backward_gl.h` maxpool/avgpool 反传缺 same-padding 偏移（backward 窗口未减 `pad`，与 forward 不一致）
+- ✅ **验证**：`test_gl_layer_consistency` 14/14 PASSED
 
 ### [2026-08-21] - DX12 显存缓冲池落地（RHI 基础设施铺路）
 - 🚀 **DX12 `rhi::buffer_pool` 真实实现**：`dx12_buffer_pool`（dx12_staging_buffer.h）——精确尺寸分组（4 字节对齐）+ pending 延迟退役 + gpu_tensor 自定义删除器自动回池；用 **DX12 原生机制**（COM 生命周期、调用方驱动 GPU 完成确认）实现统一接口，**不照搬 GL 的分桶/LRU/溢出卸载**
