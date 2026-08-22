@@ -11,6 +11,9 @@
  */
 
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -20,6 +23,7 @@
 #include "AI/network/api/network.h"
 #include "AI/network/api/full_trainer.h"
 #include "parser/argparse/argparse.hpp"
+#include "parser/json/json_value.h"
 #include "message/print.hpp"
 
 namespace {
@@ -65,6 +69,72 @@ std::string str_field(const std::string& key, const std::string& value) {
 }
 
 } // namespace
+
+/// 从环境变量读取字符串（备用）
+static std::string env_or(const char* env_key, const std::string& fallback) {
+    const char* val = std::getenv(env_key);
+    return (val && val[0] != '\0') ? std::string(val) : fallback;
+}
+
+/// 从 JSON 配置文件加载参数（绕过 Windows Unicode 传参问题）
+static bool load_config_from_file(const std::string& path,
+                                  AI::network::api::full_training_config& cfg) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    std::string content((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+    auto jv = parser::json::json_value::parse(content);
+    if (jv.is_null() || !jv.is_object()) return false;
+
+    auto& obj = jv.as_object();
+    auto str = [&](const char* k, const std::string& def) -> std::string {
+        auto it = obj.find(k);
+        return (it != obj.end() && it->second.is_string()) ? it->second.as_string() : def;
+    };
+    auto num = [&](const char* k, int def) -> int {
+        auto it = obj.find(k);
+        return (it != obj.end() && it->second.is_number()) ? static_cast<int>(it->second.as_number()) : def;
+    };
+    auto fl = [&](const char* k, float def) -> float {
+        auto it = obj.find(k);
+        return (it != obj.end() && it->second.is_number()) ? static_cast<float>(it->second.as_number()) : def;
+    };
+    auto bl = [&](const char* k, bool def) -> bool {
+        auto it = obj.find(k);
+        return (it != obj.end() && it->second.is_boolean()) ? it->second.as_bool() : def;
+    };
+
+    cfg.model_name      = str("model_name", cfg.model_name);
+    cfg.model_category  = str("model_category", cfg.model_category);
+    cfg.yaml_path       = str("yaml_path", cfg.yaml_path);
+    cfg.dataset_path    = str("dataset_path", cfg.dataset_path);
+    cfg.output_dir      = str("output_dir", cfg.output_dir);
+    cfg.device          = str("device", cfg.device);
+    cfg.num_classes     = num("num_classes", cfg.num_classes);
+    cfg.img_size        = num("img_size", cfg.img_size);
+    cfg.epochs          = num("epochs", cfg.epochs);
+    cfg.batch_size      = num("batch_size", cfg.batch_size);
+    cfg.max_samples     = num("max_samples", cfg.max_samples);
+    cfg.warmup_epochs   = num("warmup_epochs", cfg.warmup_epochs);
+    cfg.max_detections  = num("max_detections", cfg.max_detections);
+    cfg.validation_freq = num("validation_freq", cfg.validation_freq);
+    cfg.val_images      = num("val_images", cfg.val_images);
+    cfg.learning_rate   = fl("learning_rate", cfg.learning_rate);
+    cfg.grad_clip_norm  = fl("grad_clip_norm", cfg.grad_clip_norm);
+    cfg.conf_threshold  = fl("conf_threshold", cfg.conf_threshold);
+    cfg.iou_threshold   = fl("iou_threshold", cfg.iou_threshold);
+    cfg.download_images = bl("download_images", cfg.download_images);
+    cfg.cosine_annealing = bl("cosine_annealing", cfg.cosine_annealing);
+
+    std::string fmt_str = str("model_format", "auto");
+    if (fmt_str == "json")       cfg.model_format = AI::network::api::save_format::JSON;
+    else if (fmt_str == "binary")   cfg.model_format = AI::network::api::save_format::BINARY;
+    else if (fmt_str == "pytorch")  cfg.model_format = AI::network::api::save_format::PYTORCH;
+    else if (fmt_str == "all")      cfg.model_format = AI::network::api::save_format::ALL;
+    else                            cfg.model_format = AI::network::api::save_format::AUTO;
+
+    return true;
+}
 
 /**
  * @brief 训练主流程（调用黑盒训练器 full_trainer::run）
@@ -204,6 +274,11 @@ int main(int argc, char* argv[]) {
     parser.add_argument("--help", "-help")
         .set_boolean().set_help("显示帮助信息");
 
+    // ═══════════════ 配置文件（绕过 Unicode 传参问题） ═══════════════
+    parser.add_argument("--config")
+        .set_type<std::string>().set_default("")
+        .set_help("JSON 配置文件路径（覆盖所有命令行参数）");
+
     // ── 解析参数 ──
     parser::argparse::Args args;
     try {
@@ -217,40 +292,42 @@ int main(int argc, char* argv[]) {
     // ── 构建 full_training_config ──
     AI::network::api::full_training_config config;
 
-    // 模型
-    config.model_name      = args.get_or<std::string>("--model-name", "mlp");
-    config.model_category  = args.get_or<std::string>("--model-category", "auto");
-    config.yaml_path       = args.get_or<std::string>("--yaml-path", "");
-    config.num_classes     = args.get_or<int>("--num-classes", 0);
-    config.img_size        = args.get_or<int>("--img-size", 640);
+    // 优先从配置文件加载（绕过 Windows Unicode 传参问题）
+    std::string config_file = args.get_or<std::string>("--config", "");
+    if (!config_file.empty()) {
+        if (!load_config_from_file(config_file, config)) {
+            std::cerr << "配置文件加载失败: " << config_file << "\n";
+            return 1;
+        }
+        // 读取完毕，删除临时配置文件
+        std::error_code ec;
+        std::filesystem::remove(config_file, ec);
+    }
 
-    // 数据集
-    config.dataset_path    = args.get_or<std::string>("--dataset-path", "");
-    config.download_images = args.has("--download-images");
-
-    // 训练
-    config.epochs           = args.get_or<int>("--epochs", 50);
-    config.batch_size       = args.get_or<int>("--batch-size", 16);
-    config.learning_rate    = static_cast<float>(args.get_or<double>("--learning-rate", 0.01));
-    config.max_samples      = args.get_or<int>("--max-samples", 0);
-    config.warmup_epochs    = args.get_or<int>("--warmup-epochs", 0);
-    config.cosine_annealing = args.has("--cosine-annealing");
-    config.grad_clip_norm   = static_cast<float>(args.get_or<double>("--grad-clip-norm", 100.0));
-
-    // 设备
-    config.device = args.get_or<std::string>("--device", "cpu");
-
-    // 后处理
-    config.conf_threshold  = static_cast<float>(args.get_or<double>("--conf-threshold", 0.25));
-    config.iou_threshold   = static_cast<float>(args.get_or<double>("--iou-threshold", 0.45));
-    config.max_detections  = args.get_or<int>("--max-detections", 300);
-
-    // 验证
-    config.validation_freq = args.get_or<int>("--validation-freq", 5);
-    config.val_images      = args.get_or<int>("--val-images", 0);
-
-    // 输出
-    config.output_dir = args.get_or<std::string>("--output-dir", "");
+    // CLI 参数覆盖配置文件（仅 --config 未使用时生效，避免默认值覆盖配置文件）
+    if (config_file.empty()) {
+        if (args.has("--model-name"))       config.model_name      = args.get_or<std::string>("--model-name", "mlp");
+        if (args.has("--model-category"))   config.model_category  = args.get_or<std::string>("--model-category", "auto");
+        if (args.has("--yaml-path"))        config.yaml_path       = args.get_or<std::string>("--yaml-path", "");
+        if (args.has("--num-classes"))      config.num_classes     = args.get_or<int>("--num-classes", 0);
+        if (args.has("--img-size"))         config.img_size        = args.get_or<int>("--img-size", 640);
+        if (args.has("--dataset-path"))     config.dataset_path    = args.get_or<std::string>("--dataset-path", "");
+        if (args.has("--download-images"))  config.download_images = true;
+        if (args.has("--epochs"))           config.epochs          = args.get_or<int>("--epochs", 50);
+        if (args.has("--batch-size"))       config.batch_size      = args.get_or<int>("--batch-size", 16);
+        if (args.has("--learning-rate"))    config.learning_rate   = static_cast<float>(args.get_or<double>("--learning-rate", 0.01));
+        if (args.has("--max-samples"))      config.max_samples     = args.get_or<int>("--max-samples", 0);
+        if (args.has("--warmup-epochs"))    config.warmup_epochs   = args.get_or<int>("--warmup-epochs", 0);
+        if (args.has("--cosine-annealing")) config.cosine_annealing = true;
+        if (args.has("--grad-clip-norm"))   config.grad_clip_norm  = static_cast<float>(args.get_or<double>("--grad-clip-norm", 100.0));
+        if (args.has("--device"))           config.device          = args.get_or<std::string>("--device", "cpu");
+        if (args.has("--conf-threshold"))   config.conf_threshold  = static_cast<float>(args.get_or<double>("--conf-threshold", 0.25));
+        if (args.has("--iou-threshold"))    config.iou_threshold   = static_cast<float>(args.get_or<double>("--iou-threshold", 0.45));
+        if (args.has("--max-detections"))   config.max_detections  = args.get_or<int>("--max-detections", 300);
+        if (args.has("--validation-freq"))  config.validation_freq = args.get_or<int>("--validation-freq", 5);
+        if (args.has("--val-images"))       config.val_images      = args.get_or<int>("--val-images", 0);
+        if (args.has("--output-dir"))       config.output_dir      = args.get_or<std::string>("--output-dir", "");
+    }
 
     // 模型保存格式
     std::string fmt_str = args.get_or<std::string>("--model-format", "auto");

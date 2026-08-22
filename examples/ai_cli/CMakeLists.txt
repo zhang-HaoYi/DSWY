@@ -119,12 +119,11 @@ endforeach()
     )
 endif()
 
-# 输出目录：ai_cli 主程序与配套工具均输出到 examples/ai_cli/ 下
-# train_models.exe 输出至 ai_cli/tools/ 子目录，与 get_training_tool_path() 查找路径一致
+# 输出目录：ai_cli 输出到 bin/<配置>/ai_cli/，配套工具输出到 bin/<配置>/ai_cli/tools/
 set_target_properties(ai_cli PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/examples/ai_cli"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/examples/ai_cli/Debug"
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/examples/ai_cli/Release"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/ai_cli"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/bin/Debug/ai_cli"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin/Release/ai_cli"
 )
 
 # ============================================================================

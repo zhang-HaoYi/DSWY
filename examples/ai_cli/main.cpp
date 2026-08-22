@@ -31,6 +31,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -265,13 +266,14 @@ static LogRing g_log_ring;
 
 /// 训练任务状态（线程安全），供 POST /tools/train_models 与 GET /tools/train_models_log 访问
 struct TrainingState {
-    std::mutex mtx;                            ///< 互斥：训练互斥 + 状态读写保护
-    bool running = false;                      ///< 是否有训练任务在执行（互斥关键标志）
-    int task_id = 0;                           ///< 当前任务 ID
-    std::string model_name;                    ///< 当前训练模型名称
-    std::vector<json> history;                 ///< 已解析的结构化训练日志（按时间顺序）
-    json current;                              ///< 最近一次合并后的训练状态
-    json last_start;                           ///< 最近一次 start 配置
+    std::mutex mtx;
+    bool running = false;
+    int task_id = 0;
+    std::string model_name;
+    std::vector<json> history;
+    json current;
+    json last_start;
+    std::string config_path;             ///< 临时配置文件路径（训练结束后清理）
 };
 
 /// 全局训练状态
@@ -396,7 +398,7 @@ static void handle_train_output(const std::string& output) {
     }
 }
 
-/// 训练进程退出回调（释放互斥锁）
+/// 训练进程退出回调（释放互斥锁 + 清理临时配置文件）
 static void on_train_exit(unsigned long /*exit_code*/) {
     {
         std::lock_guard<std::mutex> lock(g_training.mtx);
@@ -405,6 +407,12 @@ static void on_train_exit(unsigned long /*exit_code*/) {
             g_training.current["status"] = "finished";
         }
         g_training.history.push_back(g_training.current);
+        // 清理临时配置文件
+        if (!g_training.config_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(g_training.config_path, ec);
+            g_training.config_path.clear();
+        }
     }
     g_train_pipe.reset();
     g_log_ring.add("INFO", "train", "训练进程已退出");
@@ -434,65 +442,24 @@ static bool start_training_task(const json& config) {
         return (config.is_object() && config[key].is_number()) ? config[key].as_number() : def;
     };
 
+    // 写临时配置文件到 tools 目录（用相对路径传参，绕过 Windows Unicode 传参问题）
+    auto tools_dir = get_exe_dir() / "tools";
+    auto config_path = tools_dir / ("train_config_" + std::to_string(g_training.task_id) + ".json");
+    {
+        std::ofstream ofs(config_path, std::ios::binary);
+        ofs << config.serialize();
+        ofs.close();
+    }
+
+    // 用相对路径传参（工作目录设为 tools/，train_models 从相对路径读取配置）
+    std::string config_rel = "train_config_" + std::to_string(g_training.task_id) + ".json";
     std::vector<std::string> args;
-    auto add_str = [&](const char* key, const std::string& val) {
-        args.push_back(key);
-        args.push_back(val);
-    };
-    auto add_int = [&](const char* key, int val) {
-        args.push_back(key);
-        args.push_back(std::to_string(val));
-    };
-    auto add_dbl = [&](const char* key, double val) {
-        args.push_back(key);
-        args.push_back(std::to_string(val));
-    };
+    args.push_back("--config");
+    args.push_back(config_rel);
 
-    // 模型
-    add_str("--model-name", str_opt("model_name", "mlp"));
-    add_str("--model-category", str_opt("model_category", "auto"));
-    add_str("--yaml-path", str_opt("yaml_path", ""));
-    add_int("--num-classes", int_opt("num_classes", 0));
-    add_int("--img-size", int_opt("img_size", 640));
-
-    // 数据集
-    add_str("--dataset-path", str_opt("dataset_path", ""));
-    if (config.is_object() && config["download_images"].is_boolean() && config["download_images"].as_bool()) {
-        args.push_back("--download-images");
-    }
-
-    // 训练
-    add_int("--epochs", int_opt("epochs", 50));
-    add_int("--batch-size", int_opt("batch_size", 16));
-    add_dbl("--learning-rate", dbl_opt("learning_rate", 0.01));
-    add_int("--max-samples", int_opt("max_samples", 0));
-    add_int("--warmup-epochs", int_opt("warmup_epochs", 0));
-    if (config.is_object() && config["cosine_annealing"].is_boolean() && config["cosine_annealing"].as_bool()) {
-        args.push_back("--cosine-annealing");
-    }
-    add_dbl("--grad-clip-norm", dbl_opt("grad_clip_norm", 100.0));
-
-    // 设备
-    add_str("--device", str_opt("device", "cpu"));
-
-    // 后处理
-    add_dbl("--conf-threshold", dbl_opt("conf_threshold", 0.25));
-    add_dbl("--iou-threshold", dbl_opt("iou_threshold", 0.45));
-    add_int("--max-detections", int_opt("max_detections", 300));
-
-    // 验证
-    add_int("--validation-freq", int_opt("validation_freq", 5));
-    add_int("--val-images", int_opt("val_images", 0));
-
-    // 输出
-    add_str("--output-dir", str_opt("output_dir", ""));
-
-    // 模型保存
-    add_str("--model-format", str_opt("model_format", "auto"));
-
-    // 创建并启动进程
+    // 创建并启动进程（工作目录设为 tools/，使 train_models 的相对路径正确解析）
     auto pipe = std::make_shared<comm::ProcessPipe>();
-    pipe->init(tool_path.string(), args, get_exe_dir().string());
+    pipe->init(tool_path.string(), args, tools_dir.string());
     pipe->set_output_callback(handle_train_output);
     pipe->set_exit_callback(on_train_exit);
 
@@ -510,6 +477,7 @@ static bool start_training_task(const json& config) {
     g_training.current = json(json::object_type{});
     g_training.current["task_id"] = g_training.task_id;
     g_training.current["status"] = "running";
+    g_training.config_path = config_path.string();
     g_train_pipe = pipe;
 
     g_log_ring.add("INFO", "train", "训练任务 #" + std::to_string(g_training.task_id) +
