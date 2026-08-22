@@ -201,9 +201,8 @@ public:
             cvs.render_at(screen_x, screen_y);
             std::cout.flush();
 
-            if (ui.kbhit()) {
-                int key = ui.read_key();
-
+            int key = ui.read_key_nowait();
+            if (key != ui.KEY_NONE) {
                 if (key == KEY_ENTER) {
                     result.confirmed = true;
                     result.text = get_text();

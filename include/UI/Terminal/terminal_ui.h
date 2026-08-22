@@ -187,7 +187,8 @@ public:
         if (!GetConsoleMode(h_stdin_, &original_console_mode_)) return false;
 
         DWORD new_mode = original_console_mode_;
-        new_mode &= ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
+        new_mode &= ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT
+                       | ENABLE_MOUSE_INPUT | ENABLE_WINDOW_INPUT);
         // 不启用 ENABLE_VIRTUAL_TERMINAL_INPUT，因为 _getch() 使用传统扫描码
         // 启用 VT 输入会导致方向键产生 \x1b[A 序列，与 _getch() 的 0/0xE0 前缀冲突
         return SetConsoleMode(h_stdin_, new_mode) != 0;
@@ -210,6 +211,9 @@ public:
 #endif
     }
 
+    /// 无按键
+    static constexpr int KEY_NONE = -1;
+
     /**
      * @brief 检查是否有按键输入
      */
@@ -218,14 +222,32 @@ public:
         if (h_stdin_ == INVALID_HANDLE_VALUE) return false;
         DWORD events = 0;
         if (!GetNumberOfConsoleInputEvents(h_stdin_, &events)) return false;
-        // 使用 PeekConsoleInput 检查是否有键盘事件，避免鼠标/窗口事件误触发
-        if (events == 0) return false;
-        INPUT_RECORD rec;
-        DWORD read = 0;
-        if (!PeekConsoleInput(h_stdin_, &rec, 1, &read) || read == 0) return false;
-        return rec.EventType == KEY_EVENT;
+        return events > 0;
 #else
         return false;
+#endif
+    }
+
+    /**
+     * @brief 非阻塞读取一个按键
+     * @return 按键码，无按键时返回 KEY_NONE
+     */
+    int read_key_nowait() {
+#ifdef _WIN32
+        if (h_stdin_ == INVALID_HANDLE_VALUE) return KEY_NONE;
+        INPUT_RECORD rec;
+        DWORD read = 0;
+        while (PeekConsoleInput(h_stdin_, &rec, 1, &read) && read > 0) {
+            // 消费该事件
+            ReadConsoleInput(h_stdin_, &rec, 1, &read);
+            if (rec.EventType != KEY_EVENT) continue;
+            if (!rec.Event.KeyEvent.bKeyDown) continue;
+            return translate_key(rec.Event.KeyEvent.uChar.AsciiChar,
+                                 rec.Event.KeyEvent.wVirtualScanCode);
+        }
+        return KEY_NONE;
+#else
+        return KEY_NONE;
 #endif
     }
 
@@ -235,11 +257,33 @@ public:
      */
     int read_key() {
 #ifdef _WIN32
-        // 使用 _getch() 读取按键，兼容传统扫描码模式
-        int ch = _getch();
-        if (ch == 0 || ch == 0xE0) {
-            int ext = _getch();
-            switch (ext) {
+        // 优先使用非阻塞方式读取（兼容渲染循环）
+        int key = read_key_nowait();
+        if (key != KEY_NONE) return key;
+        // 回退到阻塞读取
+        INPUT_RECORD rec;
+        DWORD read = 0;
+        while (true) {
+            if (ReadConsoleInput(h_stdin_, &rec, 1, &read) && read > 0) {
+                if (rec.EventType != KEY_EVENT) continue;
+                if (!rec.Event.KeyEvent.bKeyDown) continue;
+                return translate_key(rec.Event.KeyEvent.uChar.AsciiChar,
+                                     rec.Event.KeyEvent.wVirtualScanCode);
+            }
+            return 0;
+        }
+#else
+        return std::cin.get();
+#endif
+    }
+
+private:
+    /**
+     * @brief 将 INPUT_RECORD 翻译为内部键码
+     */
+    static int translate_key(char ascii, WORD scan_code) {
+        if (ascii == 0 || ascii == 0xE0) {
+            switch (scan_code) {
                 case 72: return 0x0100;  // ↑
                 case 80: return 0x0101;  // ↓
                 case 75: return 0x0102;  // ←
@@ -249,19 +293,14 @@ public:
                 case 79: return 0x0106;  // End
                 case 73: return 0x0107;  // Page Up
                 case 81: return 0x0108;  // Page Down
-                default: return 0;       // 未知扩展键，忽略
+                default: return 0;
             }
         }
-        // 过滤掉控制字符中不可打印的（保留 \r \b \t \n 和可打印字符）
-        if (ch == '\r' || ch == '\b' || ch == '\t' || ch == '\n')
-            return ch;
-        if (ch >= 32 && ch < 127)
-            return ch;
-        // 其他控制字符忽略（如鼠标滚轮等残留事件）
+        if (ascii == '\r' || ascii == '\b' || ascii == '\t' || ascii == '\n')
+            return ascii;
+        if (static_cast<unsigned char>(ascii) >= 32)
+            return ascii;
         return 0;
-#else
-        return std::cin.get();
-#endif
     }
 
 private:
