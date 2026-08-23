@@ -17,7 +17,7 @@ include/UI/Terminal/
 ├── animation.h       # 动画系统：easing 缓动 + tween 补间
 ├── terminal_ui.h     # 终端UI管理器: 初始化/原始模式/统一按键读取
 ├── control/
-│   ├── control.h           # 控件入口（聚合头文件）
+│   ├── control.h           # 控件入口（聚合头文件，包含所有控件）
 │   ├── mixin/              # Mixin 组合（对齐 Window control/mixin/）
 │   │   ├── property_mixin.h   # 基础属性（text/name/bounds/visible/enabled/focused）
 │   │   ├── style_mixin.h      # 样式管理（背景色/文本色/边框）
@@ -27,12 +27,21 @@ include/UI/Terminal/
 │   │   ├── animation_mixin.h  # 帧驱动动画（tween 容器）
 │   │   └── mixin_entry.h      # Mixin 组合入口
 │   ├── widget.h          # 统一控件基类 terminal_widget（Mixin+CRTP）+ terminal_panel 容器
-│   ├── widgets.h         # 控件集：label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view
+│   ├── widgets.h         # 基础控件集：label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view
 │   ├── text_input.h      # 文本输入控件（独立模式：密码/验证器/光标）
 │   ├── spinner.h         # 加载指示器（帧动画）
 │   ├── list_view.h       # 列表视图
 │   ├── tree_view_terminal.h # 树形视图
-│   └── interactive_menu.h   # 交互式菜单（方向键/快捷键/Tab 导航）
+│   ├── interactive_menu.h   # 交互式菜单（方向键/快捷键/Tab 导航）
+│   ├── container.h       # 通用容器（无标题栏，支持滚动裁剪）
+│   ├── split_panel.h     # 分割面板（可拖拽分割条）
+│   ├── scroll_view.h     # 滚动视图（带滚动条和键盘导航）
+│   ├── popup_menu.h      # 弹出菜单（支持键盘/鼠标选择）
+│   ├── text_editor.h     # 文本编辑器（多行编辑，语法高亮）
+│   ├── code_renderer.h   # 代码渲染器（多语言语法高亮）
+│   ├── markdown_renderer.h # Markdown渲染器（标题/粗体/代码块）
+│   ├── console_output.h  # 控制台输出（ANSI颜色，环形缓冲）
+│   └── i18n_label.h      # 国际化标签（多语言支持）
 └── html/
     └── terminal_html.h   # HTML 控件文本 -> 终端控件树解析（渲染/焦点/按键）
 ```
@@ -267,6 +276,8 @@ terminal_widget
 `set_enabled/is_enabled`、`set_focused/is_focused`、`set_background_color/set_text_color`），
 便于跨端控件迁移与统一认知。控件集：
 
+### 基础控件
+
 | 控件 | 类 | 说明 |
 |------|----|----|
 | 面板/容器 | `terminal_panel` | 可选边框+标题，absolute/vertical/horizontal 布局，递归渲染子控件 |
@@ -280,6 +291,35 @@ terminal_widget
 | 文本输入 | `terminal_text_input` | 光标/编辑键，placeholder/password |
 | 列表 | `terminal_list_view` | 包装现有 `list_view` |
 | 树 | `terminal_tree_view` | 包装现有 `tree_view_terminal` |
+
+### 容器与布局控件
+
+| 控件 | 类 | 说明 |
+|------|----|----|
+| 通用容器 | `terminal_container` | 无标题栏，支持滚动裁剪、自定义背景色、滚动条 |
+| 分割面板 | `terminal_split_panel` | 水平/垂直分割，可拖拽分割条，支持两个子面板 |
+| 滚动视图 | `terminal_scroll_view` | 内容滚动、视口裁剪、键盘导航（Page Up/Down/Home/End） |
+
+### 菜单与编辑器控件
+
+| 控件 | 类 | 说明 |
+|------|----|----|
+| 弹出菜单 | `terminal_popup_menu` | 模态弹出，支持键盘导航（Up/Down/Enter/Escape）和鼠标点击 |
+| 文本编辑器 | `terminal_text_editor` | 多行编辑、光标导航、语法高亮、行号、只读模式 |
+
+### 渲染与显示控件
+
+| 控件 | 类 | 说明 |
+|------|----|----|
+| 代码渲染器 | `terminal_code_renderer` | 多语言语法高亮（C++/Python/JavaScript）、行号、滚动 |
+| Markdown渲染器 | `terminal_markdown_renderer` | 标题/粗体/代码块/引用/列表/分隔线渲染 |
+| 控制台输出 | `terminal_console_output` | ANSI颜色、环形缓冲、时间戳、日志级别、搜索高亮 |
+
+### 国际化控件
+
+| 控件 | 类 | 说明 |
+|------|----|----|
+| 国际化标签 | `terminal_i18n_label` | 键值翻译、参数化翻译、语言切换自动更新 |
 
 ### text_input — 文本输入
 
@@ -425,6 +465,142 @@ build/examples/Debug/test_terminal_ui.exe
 build/examples/Debug/demo_terminal_ui.exe
 ```
 
+## 新控件使用示例
+
+### 通用容器 (terminal_container)
+
+```cpp
+terminal_container container;
+container.set_bounds({0, 0, 80, 20});
+container.set_content_height(100);  // 设置内容高度
+container.set_bg_color(colors::opencode::input_bg);
+
+// 添加子控件
+auto label = std::make_shared<terminal_label>(rect{0, 0, 20, 1});
+label->set_text("Scrollable content");
+container.add_child(label);
+
+// 渲染
+container.render(cvs);
+
+// 滚动控制
+container.scroll_down(5);
+container.scroll_to_top();
+```
+
+### 分割面板 (terminal_split_panel)
+
+```cpp
+terminal_split_panel panel;
+panel.set_bounds({0, 0, 80, 24});
+panel.set_direction(terminal_split_panel::split_direction::vertical);
+panel.set_split_ratio(0.4f);  // 左侧占40%
+
+auto left = std::make_shared<terminal_panel>(rect{0, 0, 30, 22});
+left->set_title("文件浏览器");
+auto right = std::make_shared<terminal_panel>(rect{33, 0, 45, 22});
+right->set_title("编辑器");
+
+panel.set_first_panel(left.get());
+panel.set_second_panel(right.get());
+panel.render(cvs);
+```
+
+### 弹出菜单 (terminal_popup_menu)
+
+```cpp
+terminal_popup_menu menu;
+menu.add_item("新建", []() { /* 新建文件 */ }, "Ctrl+N");
+menu.add_item("打开", []() { /* 打开文件 */ }, "Ctrl+O");
+menu.add_separator();
+menu.add_item("保存", []() { /* 保存文件 */ }, "Ctrl+S");
+
+// 在鼠标位置显示菜单
+menu.show(mouse_x, mouse_y);
+menu.render(cvs);
+
+// 处理键盘事件
+if (key == key::up) menu.select_prev();
+if (key == key::enter) menu.activate_selected();
+```
+
+### 文本编辑器 (terminal_text_editor)
+
+```cpp
+terminal_text_editor editor;
+editor.set_bounds({0, 0, 60, 20});
+editor.set_text("#include <iostream>\n\nint main() {\n    return 0;\n}");
+editor.set_highlight_language(highlight_language::cpp);
+editor.set_show_line_numbers(true);
+
+// 渲染
+editor.render(cvs);
+
+// 处理键盘事件
+editor.handle_key(key_code);
+```
+
+### 代码渲染器 (terminal_code_renderer)
+
+```cpp
+terminal_code_renderer renderer;
+renderer.set_bounds({0, 0, 70, 15});
+renderer.set_code(R"(
+#include <iostream>
+#include <vector>
+
+int main() {
+    std::vector<int> nums = {1, 2, 3, 4, 5};
+    for (int n : nums) {
+        std::cout << n << " ";
+    }
+    return 0;
+})", code_language::cpp);
+
+renderer.set_show_line_numbers(true);
+renderer.render(cvs);
+```
+
+### 控制台输出 (terminal_console_output)
+
+```cpp
+terminal_console_output console;
+console.set_bounds({0, 0, 80, 10});
+console.set_show_timestamps(true);
+console.set_auto_scroll(true);
+
+// 添加日志
+console.append("系统启动", log_level::info);
+console.append("连接数据库...", log_level::info);
+console.append("连接成功", log_level::success);
+console.append("警告：内存使用率 85%", log_level::warning);
+console.append("错误：文件未找到", log_level::error);
+
+// 搜索高亮
+console.set_search_query("错误");
+
+console.render(cvs);
+```
+
+### 国际化标签 (terminal_i18n_label)
+
+```cpp
+terminal_i18n_label label;
+label.set_bounds({0, 0, 30, 3});
+
+// 使用翻译键
+label.set_i18n_key("welcome_message");
+
+// 或设置直接文本
+label.set_text("直接文本");
+
+// 参数化翻译
+label.set_param("name", "用户");
+label.set_i18n_key("hello_user");
+
+label.render(cvs);
+```
+
 ## 设计说明
 
 1. **纯头文件**：所有模板/内联函数，无需编译链接
@@ -435,3 +611,23 @@ build/examples/Debug/demo_terminal_ui.exe
    10 个命令的交互式主菜单 + 参数表单，无参数启动 `ai_cli` 自动进入 UI 模式，
    支持方向键导航、Tab 切换表单焦点、数字快捷键快速选择。
    详见 `include/AI/network/Compatible/ui_mode.h`。
+
+## 更新记录
+
+- **v3.11.0 (2026-08-23)**：补全缺失核心控件（9 个新控件）
+  - **容器与布局控件**：
+    - `terminal_container`：通用容器，支持滚动裁剪、自定义背景色、滚动条
+    - `terminal_split_panel`：分割面板，水平/垂直分割，可拖拽分割条
+    - `terminal_scroll_view`：滚动视图，带滚动条和键盘导航
+  - **菜单与编辑器控件**：
+    - `terminal_popup_menu`：弹出菜单，支持键盘/鼠标选择
+    - `terminal_text_editor`：文本编辑器，多行编辑、语法高亮、行号
+  - **渲染与显示控件**：
+    - `terminal_code_renderer`：代码渲染器，多语言语法高亮
+    - `terminal_markdown_renderer`：Markdown渲染器，支持标题/粗体/代码块
+    - `terminal_console_output`：控制台输出，ANSI颜色、环形缓冲、搜索高亮
+  - **国际化控件**：
+    - `terminal_i18n_label`：国际化标签，多语言支持
+  - 更新 `control.h` 聚合头文件，包含所有 16 个控件
+  - 新增 `test_terminal_new_controls.cpp` 单元测试
+  - 新增 `test_canvas_diff.cpp` 双缓冲差异渲染验证测试

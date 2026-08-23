@@ -23,6 +23,9 @@ mylib_add_simple_test(test_terminal_tree_view  debug_test message)
 # code_renderer, markdown_renderer, console_output, i18n_label）
 mylib_add_simple_test(test_terminal_new_controls ui_core debug_test message)
 
+# Canvas双缓冲和差异渲染验证测试
+mylib_add_simple_test(test_canvas_diff ui_core debug_test message)
+
 # 统一控件树（控件文本）模块测试
 mylib_add_executable(
     NAME test_ui_widget_tree
