@@ -622,6 +622,18 @@ private:
     // SPPF 内部 cv1/cv2 conv 的 GPU 权重缓存（index 0=cv1, 1=cv2，复用 c2f_gpu_weight_set 结构）
     std::unordered_map<int, c2f_gpu_weight_set> sppf_gpu_weights_;
 
+    // DETECT 头 cv2/cv3 各 scale 的 GPU 权重缓存（device-consistency + 最少传输 L2-B）
+    // index 顺序对应 num_scales() 的 scale 序，每 scale 存 [cv2_w, cv3_w, cv2_b, cv3_b]
+    // 语义与 c2f/sppf_gpu_weights_ 一致：每步更新权重后随 backward 清理，避免复用旧权重
+    struct detect_gpu_weight_set {
+        std::vector<AI::network::gpu::gpu_tensor> cv2_weights;  // 每 scale 一个
+        std::vector<AI::network::gpu::gpu_tensor> cv3_weights;
+        std::vector<AI::network::gpu::gpu_tensor> cv2_biases;
+        std::vector<AI::network::gpu::gpu_tensor> cv3_biases;
+        bool built = false;  // 是否已按 scale 数构建好（防首次半构建）
+    };
+    std::unordered_map<int, detect_gpu_weight_set> detect_gpu_weights_;
+
     // 内部方法
     mylib::result<void, AI::network::network_error> build_backbone();
     mylib::result<void, AI::network::network_error> build_head();
@@ -892,6 +904,7 @@ yolov8_network::init_from_config(
     fwd_output_gpu_cache_.clear();
     c2f_gpu_weights_.clear();
     sppf_gpu_weights_.clear();
+    detect_gpu_weights_.clear();
     if (forward_token_) {
         forward_token_.reset();
     }
@@ -3218,8 +3231,16 @@ yolov8_network::forward_gpu_sequential(
                         for (int from_idx : layer.from) {
                             int resolved = resolve_from_index(from_idx, li);
                             int layer_idx = resolved - 1;  // saved_layer_outputs_[0]=输入, [li+1]=layer li输出
-                            // 优先从GPU cache读取（GPU成功层保存在这里）
-                            if (layer_idx >= 0) {
+                            // 去重下载：若 CPU forward 层已把数据写进 saved_layer_outputs_（前层是 CPU），
+                            // 直接用，避免对同一输入既下 GPU cache 又用 saved 造成重复传输。
+                            bool from_saved = false;
+                            if (resolved >= 0 && static_cast<size_t>(resolved) < saved_layer_outputs_.size()
+                                && !saved_layer_outputs_[static_cast<size_t>(resolved)].empty()) {
+                                feature_maps.push_back(saved_layer_outputs_[static_cast<size_t>(resolved)]);
+                                from_saved = true;
+                            }
+                            // saved 无数据（前层是 GPU 常驻层）才从 GPU cache 下载
+                            if (!from_saved && layer_idx >= 0) {
                                 auto gpu_it = fwd_output_gpu_cache_.find(layer_idx);
                                 if (gpu_it != fwd_output_gpu_cache_.end()) {
                                     std::vector<float> tmp;
@@ -3227,11 +3248,6 @@ yolov8_network::forward_gpu_sequential(
                                     feature_maps.emplace_back(tmp.begin(), tmp.end());
                                     continue;
                                 }
-                            }
-                            // 回退到saved_layer_outputs_（CPU成功层保存在这里）
-                            if (resolved >= 0 && static_cast<size_t>(resolved) < saved_layer_outputs_.size()
-                                && !saved_layer_outputs_[static_cast<size_t>(resolved)].empty()) {
-                                feature_maps.push_back(saved_layer_outputs_[static_cast<size_t>(resolved)]);
                             }
                         }
                         if (!feature_maps.empty()) {
@@ -3253,10 +3269,11 @@ yolov8_network::forward_gpu_sequential(
                                 auto gpu_it = fwd_output_gpu_cache_.find(layer_idx);
                                 if (gpu_it != fwd_output_gpu_cache_.end()) {
                                     gpu_fms.push_back(gpu_it->second);
-                                    // CPU 副本供 backward（save_feature_maps）使用
-                                    std::vector<float> tmp;
-                                    fwd_disp.download_tensor(gpu_it->second, tmp);
-                                    feature_maps.emplace_back(tmp.begin(), tmp.end());
+                                    // 惰性读回（L2-B）：全 GPU 成功链路上不在此下载 CPU 特征图——
+                                    // GPU 1x1 GEMM 直接消费 gpu_fms，CPU 副本仅供 backward 的
+                                    // save_feature_maps；backward 在 has_saved_feature_maps() 为假时
+                                    // 自行从 cache 重下（见 backward DETECT 分支兜底），因此全 GPU 路径
+                                    // 无需重复构造。仅混合路径（非全 GPU）才需要 CPU 副本。
                                     continue;
                                 }
                             }
@@ -3282,17 +3299,44 @@ yolov8_network::forward_gpu_sequential(
                                 int h = std::get<1>(detect->get_input_shapes()[si]);
                                 int w = std::get<2>(detect->get_input_shapes()[si]);
                                 int spatial = h * w;
-                                // 上传该 scale 的 cv2/cv3 权重（detect 头算子量小，每次前向直接上传）
-                                auto w2 = fwd_disp.upload_tensor(detect->cv2_weights(si));
-                                auto b2 = fwd_disp.upload_tensor(detect->cv2_bias(si));
-                                auto w3 = fwd_disp.upload_tensor(detect->cv3_weights(si));
-                                auto b3 = fwd_disp.upload_tensor(detect->cv3_bias(si));
-                                if (!w2.ok() || !b2.ok() || !w3.ok() || !b3.ok()) { detect_gpu_ok = false; break; }
+                                // DETECT 头 cv2/cv3 权重 GPU 常驻缓存（device-consistency + 最少传输 L2-B）
+                                // 首次前向按 scale 数构建并上传；backward 随步 clear 后下次重新上传
+                                // （与 C2F/SPPF 权重缓存语义一致，避免复用每步更新的旧权重导致 loss 震荡）
+                                auto& dgw = detect_gpu_weights_[li];
+                                size_t nscale = static_cast<size_t>(detect->num_scales());
+                                if (!dgw.built) {
+                                    dgw.cv2_weights.clear(); dgw.cv3_weights.clear();
+                                    dgw.cv2_biases.clear(); dgw.cv3_biases.clear();
+                                    dgw.cv2_weights.reserve(nscale);
+                                    dgw.cv3_weights.reserve(nscale);
+                                    dgw.cv2_biases.reserve(nscale);
+                                    dgw.cv3_biases.reserve(nscale);
+                                    bool build_ok = true;
+                                    for (size_t bi = 0; bi < nscale; ++bi) {
+                                        auto w2 = fwd_disp.upload_tensor(detect->cv2_weights(bi));
+                                        auto b2 = fwd_disp.upload_tensor(detect->cv2_bias(bi));
+                                        auto w3 = fwd_disp.upload_tensor(detect->cv3_weights(bi));
+                                        auto b3 = fwd_disp.upload_tensor(detect->cv3_bias(bi));
+                                        if (!w2.ok() || !b2.ok() || !w3.ok() || !b3.ok()) { build_ok = false; break; }
+                                        dgw.cv2_weights.push_back(w2.value());
+                                        dgw.cv2_biases.push_back(b2.value());
+                                        dgw.cv3_weights.push_back(w3.value());
+                                        dgw.cv3_biases.push_back(b3.value());
+                                    }
+                                    dgw.built = build_ok;
+                                    if (!build_ok) { detect_gpu_ok = false; break; }
+                                }
+                                // 复用缓存（仅当 scale 数匹配；若不匹配强制重建）
+                                if (dgw.cv2_weights.size() != nscale) { detect_gpu_ok = false; break; }
+                                auto& w2 = dgw.cv2_weights[si];
+                                auto& b2 = dgw.cv2_biases[si];
+                                auto& w3 = dgw.cv3_weights[si];
+                                auto& b3 = dgw.cv3_biases[si];
                                 auto reg_gpu = fwd_disp.dispatch_conv2d_forward_gpu(
-                                    gpu_fms[si], w2.value(), b2.value(),
+                                    gpu_fms[si], w2, b2,
                                     batch_size, c, reg_out, h, w, 1, 1, 0, h, w);
                                 auto cls_gpu = fwd_disp.dispatch_conv2d_forward_gpu(
-                                    gpu_fms[si], w3.value(), b3.value(),
+                                    gpu_fms[si], w3, b3,
                                     batch_size, c, cls_out, h, w, 1, 1, 0, h, w);
                                 if (!reg_gpu.ok() || !cls_gpu.ok()) { detect_gpu_ok = false; break; }
                                 std::vector<float> reg_cpu, cls_cpu;
@@ -4013,6 +4057,10 @@ conv_cpu_fallback:
     // 与每轮更新的 CPU 权重错位，导致 loss 震荡不收敛（22→44）
     if (!c2f_gpu_weights_.empty()) {
         c2f_gpu_weights_.clear();
+    }
+    // DETECT 头 GPU 权重随步清除（与 C2F 同理：每步更新权重，须下次前向重新上传）
+    if (!detect_gpu_weights_.empty()) {
+        detect_gpu_weights_.clear();
     }
     fwd_input_gpu_cache_.clear();
     fwd_output_gpu_cache_.clear();
