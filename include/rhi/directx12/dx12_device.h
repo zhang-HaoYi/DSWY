@@ -404,7 +404,13 @@ namespace directx12 {
             return staging;
         }
 
-        // ===== 新增：上传数据到 GPU =====
+        // ===== 新增：上传数据到 GPU（L2-A：改走 COPY 硬件队列） =====
+        // 两段式（官方注水上传模式）：
+        //   1. DIRECT 队列把 m_gpu_buffer 从 UNORDERED_ACCESS 转 COPY_DEST
+        //   2. COPY 队列仅 CopyBufferRegion（COPY 列表禁止 TRANSITION，见 dx12_staging_buffer.h）
+        //   3. DIRECT 队列把 m_gpu_buffer 转回 UNORDERED_ACCESS
+        // COPY 队列与计算派发（DIRECT/COMPUTE）分属不同硬件队列，具备与计算并行重叠机会。
+        // 本阶段每次传输仍独立 wait（正确性优先），异步 fence 变体留作后续优化。
         bool upload_buffer_to_gpu(
             buffer* staging,
             const void* data,
@@ -420,24 +426,45 @@ namespace directx12 {
             
             std::memcpy(mapped, data, size);
             dx12_staging->unmap();
-            
-            auto cmd_pool = create_command_pool();
-            auto cmd_buf = cmd_pool->create_command_buffer();
-            auto* dx12_cmd = dynamic_cast<dx12_command_buffer*>(cmd_buf.get());
-            
-            if (!dx12_cmd) return false;
-            
-            dx12_cmd->begin();
-            dx12_staging->upload_to_gpu(dx12_cmd->get_command_list());
-            dx12_cmd->end();
-            
-            ID3D12CommandList* cmd_lists[] = { dx12_cmd->get_command_list() };
-            m_context->get_command_queue()->ExecuteCommandLists(1, cmd_lists);
-            
+
+            // 阶段1：DIRECT 队列转 COPY_DEST
+            auto direct_pool = create_command_pool();
+            auto direct_buf = direct_pool->create_command_buffer();
+            auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
+            if (!dx12_direct) return false;
+            dx12_direct->begin();
+            dx12_staging->transition_upload(dx12_direct->get_command_list());
+            dx12_direct->end();
+            ID3D12CommandList* t_lists[] = { dx12_direct->get_command_list() };
+            m_context->get_command_queue()->ExecuteCommandLists(1, t_lists);
+            if (!m_context->wait_for_gpu(5000)) return false;
+
+            // 阶段2：COPY 队列仅搬数据（无 TRANSITION）
+            dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
+            auto copy_buf = copy_pool.create_command_buffer();
+            auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
+            if (!dx12_copy) return false;
+            dx12_copy->begin();
+            dx12_staging->upload_to_gpu_copy_only(dx12_copy->get_command_list());
+            dx12_copy->end();
+            ID3D12CommandList* c_lists[] = { dx12_copy->get_command_list() };
+            m_context->get_copy_command_queue()->ExecuteCommandLists(1, c_lists);
+            if (!m_context->wait_for_copy_gpu(5000)) return false;
+
+            // 阶段3：DIRECT 队列转回 UNORDERED_ACCESS
+            auto back_pool = create_command_pool();
+            auto back_buf = back_pool->create_command_buffer();
+            auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
+            if (!dx12_back) return false;
+            dx12_back->begin();
+            dx12_staging->transition_back_uav_from_copy_dest(dx12_back->get_command_list());
+            dx12_back->end();
+            ID3D12CommandList* b_lists[] = { dx12_back->get_command_list() };
+            m_context->get_command_queue()->ExecuteCommandLists(1, b_lists);
             return m_context->wait_for_gpu(5000);
         }
 
-        // ===== 新增：从 GPU 读回数据 =====
+        // ===== 新增：从 GPU 读回数据（L2-A：改走 COPY 硬件队列，两段式） =====
         bool download_buffer_from_gpu(
             buffer* staging,
             void* out_data,
@@ -447,20 +474,41 @@ namespace directx12 {
             
             auto* dx12_staging = dynamic_cast<dx12_staging_buffer*>(staging);
             if (!dx12_staging) return false;
-            
-            auto cmd_pool = create_command_pool();
-            auto cmd_buf = cmd_pool->create_command_buffer();
-            auto* dx12_cmd = dynamic_cast<dx12_command_buffer*>(cmd_buf.get());
-            
-            if (!dx12_cmd) return false;
-            
-            dx12_cmd->begin();
-            dx12_staging->download_from_gpu(dx12_cmd->get_command_list());
-            dx12_cmd->end();
-            
-            ID3D12CommandList* cmd_lists[] = { dx12_cmd->get_command_list() };
-            m_context->get_command_queue()->ExecuteCommandLists(1, cmd_lists);
-            
+
+            // 阶段1：DIRECT 队列把 m_gpu_buffer 从 UNORDERED_ACCESS 转 COPY_SOURCE
+            auto direct_pool = create_command_pool();
+            auto direct_buf = direct_pool->create_command_buffer();
+            auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
+            if (!dx12_direct) return false;
+            dx12_direct->begin();
+            dx12_staging->transition_readback(dx12_direct->get_command_list());
+            dx12_direct->end();
+            ID3D12CommandList* t_lists[] = { dx12_direct->get_command_list() };
+            m_context->get_command_queue()->ExecuteCommandLists(1, t_lists);
+            if (!m_context->wait_for_gpu(5000)) return false;
+
+            // 阶段2：COPY 队列仅搬数据（无 TRANSITION）
+            dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
+            auto copy_buf = copy_pool.create_command_buffer();
+            auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
+            if (!dx12_copy) return false;
+            dx12_copy->begin();
+            dx12_staging->download_from_gpu_copy_only(dx12_copy->get_command_list());
+            dx12_copy->end();
+            ID3D12CommandList* c_lists[] = { dx12_copy->get_command_list() };
+            m_context->get_copy_command_queue()->ExecuteCommandLists(1, c_lists);
+            if (!m_context->wait_for_copy_gpu(5000)) return false;
+
+            // 阶段3：DIRECT 队列转回 UNORDERED_ACCESS
+            auto back_pool = create_command_pool();
+            auto back_buf = back_pool->create_command_buffer();
+            auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
+            if (!dx12_back) return false;
+            dx12_back->begin();
+            dx12_staging->transition_back_uav_from_copy_source(dx12_back->get_command_list());
+            dx12_back->end();
+            ID3D12CommandList* b_lists[] = { dx12_back->get_command_list() };
+            m_context->get_command_queue()->ExecuteCommandLists(1, b_lists);
             if (!m_context->wait_for_gpu(5000)) return false;
             
             return dx12_staging->readback_data(out_data, size, 0);

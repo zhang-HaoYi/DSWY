@@ -18,6 +18,16 @@ namespace rhi {
         webui
     };
 
+    // 命令队列类型（描述后端能力的"最大值"，即 DX 的主形态）
+    // DX12：三条真实硬件队列，graphics/compute/copy 各自独立可并行；
+    // GL：单上下文单队列，三个枚举值多对一软映射到同一个软实现队列，
+    //     按提交顺序执行、无并行（符合"就繁原则"，DX 直接实现，GL 软/空位实现）。
+    enum class command_queue_type {
+        graphics,   // DIRECT：图形 + 计算（渲染/计算默认队列）
+        compute,    // COMPUTE：纯计算，可与 graphics/copy 并行（DX 计算队列）
+        copy        // COPY：上传/读回（DX 原生 COPY 队列）
+    };
+
     // 着色器阶段
     enum class shader_stage {
         vertex,

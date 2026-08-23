@@ -23,15 +23,21 @@ namespace directx12 {
     public:
         dx12_command_buffer(ID3D12Device* device, ID3D12CommandAllocator* allocator,
                            dx12_context* context = nullptr,
-                           std::function<void()> on_destroy = {})
+                           std::function<void()> on_destroy = {},
+                           D3D12_COMMAND_LIST_TYPE list_type = D3D12_COMMAND_LIST_TYPE_DIRECT)
             : m_device(device), m_allocator(allocator), m_context(context),
               m_on_destroy(std::move(on_destroy)),
+              m_list_type(list_type),
               m_is_recording(false),
               m_current_pipeline(nullptr), m_current_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
             
-            print(MES::_log, "<DX12_Command_Buffer> 创建命令缓冲区");
+            print(MES::_log, "<DX12_Command_Buffer> 创建命令缓冲区, 列表类型={}",
+                  list_type == D3D12_COMMAND_LIST_TYPE_DIRECT ? "DIRECT" :
+                  list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "COMPUTE" : "COPY");
 
-            HRESULT hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, 
+            // L2-A：命令列表类型参数化（DIRECT/COMPUTE/COPY）。COPY 列表仅承载
+            // copy/barrier 命令（上传/读回路径）；图形与计算列表走 DIRECT/COMPUTE。
+            HRESULT hr = device->CreateCommandList(0, m_list_type, 
                                                    allocator, nullptr, 
                                                    IID_PPV_ARGS(&m_command_list));
             dx12_utils::check_hresult(hr, "创建命令列表");
@@ -663,6 +669,7 @@ namespace directx12 {
         dx12_context* m_context;
         std::function<void()> m_on_destroy;  ///< 销毁回调（归还命令分配器到命令池）
         ComPtr<ID3D12GraphicsCommandList> m_command_list;
+        D3D12_COMMAND_LIST_TYPE m_list_type;   ///< 命令列表类型（DIRECT/COMPUTE/COPY，L2-A）
         bool m_is_recording;
         dx12_graphics_pipeline* m_current_pipeline;
         D3D12_PRIMITIVE_TOPOLOGY m_current_primitive_topology;
@@ -676,9 +683,12 @@ namespace directx12 {
 
     class dx12_command_pool : public command_pool {
     public:
-        dx12_command_pool(ID3D12Device* device, dx12_context* context = nullptr) 
-            : m_device(device), m_context(context) {
-            print(MES::_log, "<DX12_Command_Pool> 创建命令池");
+        dx12_command_pool(ID3D12Device* device, dx12_context* context = nullptr,
+                          D3D12_COMMAND_LIST_TYPE list_type = D3D12_COMMAND_LIST_TYPE_DIRECT)
+            : m_device(device), m_context(context), m_list_type(list_type) {
+            print(MES::_log, "<DX12_Command_Pool> 创建命令池, 列表类型={}",
+                  list_type == D3D12_COMMAND_LIST_TYPE_DIRECT ? "DIRECT" :
+                  list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "COMPUTE" : "COPY");
         }
 
         ~dx12_command_pool() override {
@@ -690,12 +700,18 @@ namespace directx12 {
         // 避免多帧并行录制时共享 allocator 的 Reset 冲突；分配器在 command_buffer
         // 析构时归还池内复用）
         std::unique_ptr<command_buffer> create_command_buffer() override {
+            return create_command_buffer_of_type(m_list_type);
+        }
+
+        // L2-A：按目标队列类型创建命令缓冲区（DIRECT/COMPUTE/COPY）。
+        // COPY 列表仅承载复制/屏障命令（上传/读回走 COPY 队列专用）。
+        std::unique_ptr<command_buffer> create_command_buffer_of_type(D3D12_COMMAND_LIST_TYPE list_type) {
             ComPtr<ID3D12CommandAllocator> allocator;
             if (!m_allocator_pool.empty()) {
                 allocator = std::move(m_allocator_pool.back());
                 m_allocator_pool.pop_back();
             } else {
-                HRESULT hr = m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                HRESULT hr = m_device->CreateCommandAllocator(list_type,
                                                               IID_PPV_ARGS(&allocator));
                 dx12_utils::check_hresult(hr, "创建命令分配器");
             }
@@ -705,7 +721,8 @@ namespace directx12 {
             auto self = this;
             return std::make_unique<dx12_command_buffer>(
                 m_device, allocator.Get(), m_context,
-                [self, allocator]() { self->m_allocator_pool.push_back(allocator); });
+                [self, allocator]() { self->m_allocator_pool.push_back(allocator); },
+                list_type);
         }
 
         // 空闲分配器数量（诊断/测试用）
@@ -717,7 +734,7 @@ namespace directx12 {
         void preallocate(size_t count) {
             for (size_t i = 0; i < count; ++i) {
                 ComPtr<ID3D12CommandAllocator> allocator;
-                HRESULT hr = m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                HRESULT hr = m_device->CreateCommandAllocator(m_list_type,
                                                               IID_PPV_ARGS(&allocator));
                 dx12_utils::check_hresult(hr, "预分配命令分配器");
                 m_allocator_pool.push_back(std::move(allocator));
@@ -727,6 +744,7 @@ namespace directx12 {
     private:
         ID3D12Device* m_device;
         dx12_context* m_context;
+        D3D12_COMMAND_LIST_TYPE m_list_type;    ///< 命令池默认命令列表类型（L2-A）
         std::vector<ComPtr<ID3D12CommandAllocator>> m_allocator_pool;  ///< 空闲命令分配器池
     };
 

@@ -293,7 +293,16 @@ namespace directx12 {
             for (auto& buffer : m_render_targets) {
                 buffer.Reset();
             }
+            // L2-A：释放三队列及各自 fence（DIRECT / COMPUTE / COPY）
             m_command_queue.Reset();
+            m_compute_queue.Reset();
+            m_copy_queue.Reset();
+            if (m_fence_event) { CloseHandle(m_fence_event); m_fence_event = nullptr; }
+            if (m_fence_event_compute) { CloseHandle(m_fence_event_compute); m_fence_event_compute = nullptr; }
+            if (m_fence_event_copy) { CloseHandle(m_fence_event_copy); m_fence_event_copy = nullptr; }
+            m_fence.Reset();
+            m_fence_compute.Reset();
+            m_fence_copy.Reset();
             m_device.Reset();
             m_factory.Reset();
 
@@ -317,6 +326,17 @@ namespace directx12 {
 
         ID3D12CommandQueue* get_command_queue() const {
             return m_command_queue.Get();
+        }
+
+        // ===== L2-A 三硬件队列扩展 =====
+        // DIRECT（graphics+compute，兼容既有调用）、COMPUTE（纯计算）、COPY（上传/读回）
+        // 各配独立 fence。get_command_queue() 保持指向 DIRECT，现有调用零改动。
+        ID3D12CommandQueue* get_compute_command_queue() const {
+            return m_compute_queue.Get();
+        }
+
+        ID3D12CommandQueue* get_copy_command_queue() const {
+            return m_copy_queue.Get();
         }
 
         IDXGISwapChain3* get_swap_chain() const {
@@ -377,50 +397,19 @@ namespace directx12 {
         }
 
         bool wait_for_gpu(DWORD timeout_ms = 5000) {
-            if (!m_command_queue || !m_fence) {
-                print(MES::_err, "<DX12_Context> wait_for_gpu: 命令队列或fence为空");
-                return false;
-            }
+            return wait_for_queue(m_command_queue.Get(), m_fence.Get(), m_fence_value,
+                                  m_fence_event, timeout_ms, "Direct");
+        }
 
-            // 原子递增 fence 值，确保每个 Signal 调用使用唯一值（线程安全）
-            const UINT64 fence_value = m_fence_value.fetch_add(1);
-            HRESULT hr = m_command_queue->Signal(m_fence.Get(), fence_value);
-            if (FAILED(hr)) {
-                print(MES::_err, "<DX12_Context> wait_for_gpu: Signal失败, HR=" +
-                      std::to_string(static_cast<unsigned long>(hr)));
-                return false;
-            }
+        // ===== L2-A：按队列等待（COMPUTE / COPY 硬件队列独立 fence） =====
+        bool wait_for_compute_gpu(DWORD timeout_ms = 5000) {
+            return wait_for_queue(m_compute_queue.Get(), m_fence_compute.Get(), m_fence_value_compute,
+                                  m_fence_event_compute, timeout_ms, "Compute");
+        }
 
-            // 检查 fence 是否已完成（快速路径：无需等待）
-            if (m_fence->GetCompletedValue() >= fence_value) {
-                return true;
-            }
-
-            // 重置事件状态，然后设置 fence 完成回调
-            // 手动重置事件不会在 Wait 成功后自动清除，必须显式 Reset
-            ResetEvent(m_fence_event);
-            hr = m_fence->SetEventOnCompletion(fence_value, m_fence_event);
-            if (FAILED(hr)) {
-                print(MES::_err, "<DX12_Context> wait_for_gpu: SetEventOnCompletion失败");
-                return false;
-            }
-
-            DWORD ret = WaitForSingleObject(m_fence_event, timeout_ms);
-            if (ret != WAIT_OBJECT_0) {
-                if (FAILED(m_device->GetDeviceRemovedReason())) {
-                    print(MES::_err, "<DX12_Context> GPU设备已被移除(TDR)，等待GPU超时");
-                } else if (ret == WAIT_TIMEOUT) {
-                    print(MES::_err, "<DX12_Context> 等待GPU fence超时(" +
-                          std::to_string(timeout_ms) + "ms), fence_value=" +
-                          std::to_string(fence_value) + ", completed=" +
-                          std::to_string(m_fence->GetCompletedValue()));
-                } else {
-                    print(MES::_err, "<DX12_Context> WaitForSingleObject失败, ret=" +
-                          std::to_string(static_cast<unsigned long>(ret)));
-                }
-                return false;
-            }
-            return true;
+        bool wait_for_copy_gpu(DWORD timeout_ms = 5000) {
+            return wait_for_queue(m_copy_queue.Get(), m_fence_copy.Get(), m_fence_value_copy,
+                                  m_fence_event_copy, timeout_ms, "Copy");
         }
 
         uint32_t get_current_frame_index() const {
@@ -535,29 +524,108 @@ namespace directx12 {
                 return false;
             }
 
+            // ===== L2-A：创建三硬件队列（DIRECT/COMPUTE/COPY）各配独立 fence =====
+            if (!create_queue_and_fence(D3D12_COMMAND_LIST_TYPE_DIRECT, "直接队列",
+                                        m_command_queue, m_fence, m_fence_value, m_fence_event)) {
+                return false;
+            }
+            if (!create_queue_and_fence(D3D12_COMMAND_LIST_TYPE_COMPUTE, "计算队列",
+                                        m_compute_queue, m_fence_compute, m_fence_value_compute, m_fence_event_compute)) {
+                return false;
+            }
+            if (!create_queue_and_fence(D3D12_COMMAND_LIST_TYPE_COPY, "拷贝队列",
+                                        m_copy_queue, m_fence_copy, m_fence_value_copy, m_fence_event_copy)) {
+                return false;
+            }
+
+            return true;
+        }
+
+    private:
+
+        // 泛化按队列等待：对指定硬件队列插入 Signal，再 CPU 等待其 fence 完成。
+        // 用于 wait_for_gpu / wait_for_compute_gpu / wait_for_copy_gpu（三队列独立同步）。
+        bool wait_for_queue(ID3D12CommandQueue* queue, ID3D12Fence* fence,
+                            std::atomic<UINT64>& fence_value, HANDLE fence_event,
+                            DWORD timeout_ms, const char* name) {
+            if (!queue || !fence) {
+                print(MES::_err, std::string("<DX12_Context> wait_for_") + name + ": 命令队列或fence为空");
+                return false;
+            }
+
+            // 原子递增 fence 值，确保每个 Signal 调用使用唯一值（线程安全）
+            const UINT64 fence_value_now = fence_value.fetch_add(1);
+            HRESULT hr = queue->Signal(fence, fence_value_now);
+            if (FAILED(hr)) {
+                print(MES::_err, std::string("<DX12_Context> wait_for_") + name + ": Signal失败, HR=" +
+                      std::to_string(static_cast<unsigned long>(hr)));
+                return false;
+            }
+
+            // 检查 fence 是否已完成（快速路径：无需等待）
+            if (fence->GetCompletedValue() >= fence_value_now) {
+                return true;
+            }
+
+            // 重置事件状态，然后设置 fence 完成回调
+            // 手动重置事件不会在 Wait 成功后自动清除，必须显式 Reset
+            ResetEvent(fence_event);
+            hr = fence->SetEventOnCompletion(fence_value_now, fence_event);
+            if (FAILED(hr)) {
+                print(MES::_err, std::string("<DX12_Context> wait_for_") + name + ": SetEventOnCompletion失败");
+                return false;
+            }
+
+            DWORD ret = WaitForSingleObject(fence_event, timeout_ms);
+            if (ret != WAIT_OBJECT_0) {
+                if (FAILED(m_device->GetDeviceRemovedReason())) {
+                    print(MES::_err, "<DX12_Context> GPU设备已被移除(TDR)，等待GPU超时");
+                } else if (ret == WAIT_TIMEOUT) {
+                    print(MES::_err, std::string("<DX12_Context> 等待") + name + " fence超时(" +
+                          std::to_string(timeout_ms) + "ms), fence_value=" +
+                          std::to_string(fence_value_now) + ", completed=" +
+                          std::to_string(fence->GetCompletedValue()));
+                } else {
+                    print(MES::_err, "<DX12_Context> WaitForSingleObject失败, ret=" +
+                          std::to_string(static_cast<unsigned long>(ret)));
+                }
+                return false;
+            }
+            return true;
+        }
+
+        // 创建指定类型的硬件队列 + 其独立 fence + 同步事件（三队列共用）
+        bool create_queue_and_fence(D3D12_COMMAND_LIST_TYPE type, const char* name,
+                                    ComPtr<ID3D12CommandQueue>& queue,
+                                    ComPtr<ID3D12Fence>& fence,
+                                    std::atomic<UINT64>& fence_value,
+                                    HANDLE& fence_event) {
             D3D12_COMMAND_QUEUE_DESC queue_desc = {};
-            queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            queue_desc.Type = type;
             queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
             queue_desc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
             queue_desc.NodeMask = 0;
 
-            HRESULT hr = m_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&m_command_queue));
+            HRESULT hr = m_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue));
+            if (FAILED(hr)) {
+                print(MES::_err, std::string("<DX12_Context> 创建") + name + "失败, HR=" +
+                      std::to_string(static_cast<unsigned long>(hr)));
+                return false;
+            }
+
+            fence_value = 1;
+            hr = m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
             if (FAILED(hr)) {
                 return false;
             }
 
-            hr = m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence));
-            if (FAILED(hr)) {
-                return false;
-            }
-            m_fence_value = 1;
-
-            // 使用手动重置事件（TRUE），避免 wait_for_gpu 中 SetEventOnCompletion 与 WaitForSingleObject 之间的竞态
-            m_fence_event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-            if (!m_fence_event) {
+            // 使用手动重置事件（TRUE），避免 wait 中 SetEventOnCompletion 与 WaitForSingleObject 之间的竞态
+            fence_event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+            if (!fence_event) {
                 return false;
             }
 
+            print(MES::_inf, std::string("<DX12_Context> 已创建") + name);
             return true;
         }
 
@@ -656,6 +724,9 @@ namespace directx12 {
         ComPtr<IDXGIFactory4> m_factory;
         ComPtr<ID3D12Device> m_device;
         ComPtr<ID3D12CommandQueue> m_command_queue;
+        // L2-A：三硬件队列扩展（COMPUTE / COPY 各配独立 fence）
+        ComPtr<ID3D12CommandQueue> m_compute_queue;
+        ComPtr<ID3D12CommandQueue> m_copy_queue;
         ComPtr<IDXGISwapChain3> m_swap_chain;
         ComPtr<ID3D12DescriptorHeap> m_rtv_heap;
         ComPtr<ID3D12DescriptorHeap> m_dsv_heap;
@@ -663,9 +734,16 @@ namespace directx12 {
 
         UINT m_rtv_descriptor_size = 0;
 
+        // L2-A：DIRECT / COMPUTE / COPY 各自独立 fence + 值 + 事件
         ComPtr<ID3D12Fence> m_fence;
         std::atomic<UINT64> m_fence_value{0};
         HANDLE m_fence_event = nullptr;
+        ComPtr<ID3D12Fence> m_fence_compute;
+        std::atomic<UINT64> m_fence_value_compute{0};
+        HANDLE m_fence_event_compute = nullptr;
+        ComPtr<ID3D12Fence> m_fence_copy;
+        std::atomic<UINT64> m_fence_value_copy{0};
+        HANDLE m_fence_event_copy = nullptr;
         std::string m_selected_gpu_name;
     };
 

@@ -53,6 +53,25 @@ if(WIN32 AND TARGET mylib_rhi_dx12)
     add_test(NAME test_dx12_buffer_pool COMMAND test_dx12_buffer_pool)
 endif()
 
+# DX12 三硬件队列重叠专项测试（L2-A：DIRECT/COMPUTE/COPY 队列 + 独立 fence + 衔接）
+if(WIN32 AND TARGET mylib_rhi_dx12)
+    mylib_add_executable(
+        NAME test_command_queue_triple
+        SOURCES test_command_queue_triple.cpp
+        DEPENDS rhi rhi_dx12 debug_test message
+    )
+    add_test(NAME test_command_queue_triple COMMAND test_command_queue_triple)
+endif()
+
+# DX12 COPY vs DIRECT 上传/读回最小隔离实验（定位 DEVICE_REMOVED 根因，手工运行用）
+if(WIN32 AND TARGET mylib_rhi_dx12)
+    mylib_add_executable(
+        NAME test_copy_isolate
+        SOURCES test_copy_isolate.cpp
+        DEPENDS rhi rhi_dx12 debug_test message
+    )
+endif()
+
 # HLSL 编译工具（开发辅助程序，不注册 CTest）
 if(WIN32 AND MSVC)
     add_executable(test_hlsl_compile test_hlsl_compile.cpp)

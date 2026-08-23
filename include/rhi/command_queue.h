@@ -12,22 +12,33 @@
  *        ↓ extract_commands()
  * command_batch（命令批次）
  *        ↓ submit()
- * command_queue（队列调度）
- *        ↓ dequeue()
- * command_executor（命令执行）
- *        ↓ execute_command()
- * command_buffer（GPU 命令缓冲）
+ * command_queue（队列调度｜抽象门面，内部持有 submitter）
+ *        ↓ submitter（提交通道：按后端路由 gl_submitter / dx12_submitter）
+ *              ↓ dequeue()/执行
+ * command_executor / command_buffer（GPU 命令执行）
  * ```
  *
- * ## 线程安全模型
+ * ## 抽象化说明（L2-A）
+ *
+ * - `command_queue` 升级为【抽象门面】：其语义 = 「提交一批命令并交由后端执行」，
+ *   本身不含具体 GPU/CPU 排队逻辑，内部链式持有 `submitter`（实际提交通道）转发调用。
+ * - `submitter` 为抽象提交通道基类；`gl_submitter` 是软实现（现行 CPU 优先级队列 +
+ *   批尾同步），DX 端 `dx12_submitter`（见 directx12/dx12_command_queue.h）为硬实现。
+ * - command_queue 默认构造路由到软实现 `gl_submitter`（可值持有、后端无关），
+ *   保证 dispatcher（compute_shader）与 GL 批处理行为零回归；DX 三队列重叠
+ *   不依赖 dispatcher 批次（上传/读回直接走 COPY 队列）。
+ *
+ * ### 线程安全模型
  *
  * - command_recorder：线程独占（建议每线程一个实例）
- * - command_queue：线程安全，支持多线程提交
+ * - command_queue/submitter：线程安全，支持多线程提交
  * - command_executor：通常在渲染线程中调用
  * - threaded_renderer：封装了工作线程录制 + 主线程执行的模式
  *
  * @see rhi::command_recorder
  * @see rhi::command_queue
+ * @see rhi::submitter
+ * @see rhi::gl_submitter
  * @see rhi::command_executor
  * @see rhi::threaded_renderer
  */
@@ -134,7 +145,7 @@ namespace rhi {
 
         /**
          * @brief 检查是否正在录制
-         * @return true  正在录制中
+         * @return true  正在录制
          * @return false 未在录制
          */
         bool is_recording() const { return is_recording_; }
@@ -278,20 +289,105 @@ namespace rhi {
     };
 
     /**
-     * @brief 命令队列
-     *
-     * 线程安全的优先级命令队列。录制的命令批次提交到此队列后，
-     * 由渲染线程取出并按优先级 + FIFO 顺序执行。
-     *
-     * 支持以下调度模式：
-     * - 非阻塞取出（try_dequeue）
-     * - 阻塞等待取出（wait_dequeue，可设置超时）
-     * - 清空队列（clear）
-     * - 等待所有批次执行完毕（wait_all）
+     * @brief 队列统计信息（独立为顶层类型，供 submitter 接口与 command_queue 共用）
      */
-    class command_queue {
+    struct queue_statistics {
+        size_t pending_count;       ///< 待处理批次数
+        uint64_t total_submitted;   ///< 累计提交数
+        uint64_t total_executed;    ///< 累计执行数
+        uint64_t next_batch_id;     ///< 下一个批次 ID
+    };
+
+    /**
+     * @brief 提交者（提交通道）抽象基类
+     *
+     * 语义 = 「提交一批命令并交由后端执行」。command_queue 抽象门面链式持有
+     * 一个 submitter，将后端无关的调用转发给它。具体提交逻辑按后端实现：
+     * - gl_submitter：软实现（CPU 优先级队列 + 批尾同步），渲染/DX 共存可用
+     * - dx12_submitter：硬实现（DIRECT/COMPUTE/COPY 三硬件队列 + 独立 fence）
+     *
+     * 现有纯 CPU 优先级队列的全部逻辑已抽象为 gl_submitter（保留线程安全排队 +
+     * 优先级队列 + batch_id + 批次提交回调），command_queue 不再内含队列存储。
+     */
+    class submitter {
     public:
-        command_queue(size_t max_pending = 64)
+        submitter() = default;
+        virtual ~submitter() = default;
+        submitter(const submitter&) = delete;
+        submitter& operator=(const submitter&) = delete;
+
+        /**
+         * @brief 提交命令批次（线程安全）
+         * @param batch 命令批次
+         * @return true  提交成功
+         * @return false 队列已满，批次被丢弃
+         */
+        virtual bool submit(command_batch batch) = 0;
+
+        /**
+         * @brief 便捷方法：提交录制器中的命令为一批次
+         * @param recorder 命令录制器（调用后其内部命令列表被转移）
+         * @param label    批次标签（空字符串时自动生成）
+         * @param priority 批次优先级
+         * @return submit() 的返回值
+         */
+        virtual bool submit_recorder(command_recorder& recorder, const std::string& label = "",
+                                     int priority = 0) = 0;
+
+        /**
+         * @brief 尝试获取下一个待执行的批次（非阻塞）
+         * @return 包含批次的 optional，队列为空时返回 nullopt
+         */
+        virtual std::optional<command_batch> try_dequeue() = 0;
+
+        /**
+         * @brief 阻塞等待并获取下一个待执行的批次
+         * @param timeout 超时时间（默认 100ms）
+         * @return 包含批次的 optional，超时或队列为空时返回 nullopt
+         */
+        virtual std::optional<command_batch> wait_dequeue(
+            std::chrono::milliseconds timeout = std::chrono::milliseconds(100)) = 0;
+
+        /**
+         * @brief 清空队列中所有待处理的批次
+         */
+        virtual void clear() = 0;
+
+        /**
+         * @brief 获取待处理批次数
+         * @return 队列中等待执行的批次数量
+         */
+        virtual size_t get_pending_count() const = 0;
+
+        /**
+         * @brief 获取队列统计信息（线程安全）
+         * @return queue_statistics 结构体
+         */
+        virtual queue_statistics get_statistics() const = 0;
+
+        /**
+         * @brief 等待所有已提交的批次执行完毕
+         */
+        virtual void wait_all() = 0;
+
+        /**
+         * @brief 注册"批次已提交"回调（Task 10 与 buffer_pool 退役联动）
+         */
+        virtual void set_batch_submit_callback(std::function<void()> cb) = 0;
+    };
+
+    /**
+     * @brief 软实现提交者（GL 端 / 后端无关默认实现）
+     *
+     * 继承自原 command_queue 的纯 CPU 异步命令队列：线程安全、优先级 + FIFO 排序、
+     * batch_id 自动分配、批次提交回调（缓冲池退役联动）。
+     *
+     * GL 端「就繁原则」映射：三个 command_queue_type（graphics/compute/copy）多对一
+     * 全部路由到同一个 gl_submitter（单实例），按提交顺序执行、无并行。
+     */
+    class gl_submitter : public submitter {
+    public:
+        gl_submitter(size_t max_pending = 64)
             : max_pending_batches_(max_pending) {}
 
         /**
@@ -299,9 +395,9 @@ namespace rhi {
          *
          * 每成功提交一个批次调用一次，由 compute 批处理路径注册为
          * 显存缓冲池的 advance_submit_seq()（每批提交推进提交序号）。
-         * 用 std::function 解耦，避免 command_queue 头文件依赖 AI 模块。
+         * 用 std::function 解耦，避免命令队列头文件依赖 AI 模块。
          */
-        void set_batch_submit_callback(std::function<void()> cb) {
+        void set_batch_submit_callback(std::function<void()> cb) override {
             std::lock_guard lock(mutex_);
             batch_submit_cb_ = std::move(cb);
         }
@@ -316,11 +412,11 @@ namespace rhi {
          * 若队列已达最大容量，丢弃批次并记录警告。
          * 提交成功后触发 batch_submit_cb_（推进缓冲池提交序号）。
          */
-        bool submit(command_batch batch) {
+        bool submit(command_batch batch) override {
             std::lock_guard lock(mutex_);
 
             if (pending_batches_.size() >= max_pending_batches_) {
-                print(MES::_war, "<CommandQueue> 队列已满，丢弃批次: " + batch.label);
+                print(MES::_war, "<GL_CommandQueue> 队列已满，丢弃批次: " + batch.label);
                 return false;
             }
 
@@ -345,7 +441,7 @@ namespace rhi {
          * @return submit() 的返回值
          */
         bool submit_recorder(command_recorder& recorder, const std::string& label = "",
-                             int priority = 0) {
+                             int priority = 0) override {
             command_batch batch;
             batch.commands = recorder.extract_commands();
             batch.label = label.empty() ? "batch_" + std::to_string(next_batch_id_) : label;
@@ -357,7 +453,7 @@ namespace rhi {
          * @brief 尝试获取下一个待执行的批次（非阻塞）
          * @return 包含批次的 optional，队列为空时返回 nullopt
          */
-        std::optional<command_batch> try_dequeue() {
+        std::optional<command_batch> try_dequeue() override {
             std::lock_guard lock(mutex_);
             if (pending_batches_.empty()) {
                 return std::nullopt;
@@ -375,7 +471,7 @@ namespace rhi {
          *
          * 使用条件变量等待，仅在有新批次提交时唤醒。
          */
-        std::optional<command_batch> wait_dequeue(std::chrono::milliseconds timeout = std::chrono::milliseconds(100)) {
+        std::optional<command_batch> wait_dequeue(std::chrono::milliseconds timeout = std::chrono::milliseconds(100)) override {
             std::unique_lock lock(mutex_);
             if (!cv_.wait_for(lock, timeout, [this] { return !pending_batches_.empty(); })) {
                 return std::nullopt;
@@ -391,7 +487,7 @@ namespace rhi {
          *
          * 丢弃所有尚未被取出的批次。已在执行中的批次不受影响。
          */
-        void clear() {
+        void clear() override {
             std::lock_guard lock(mutex_);
             while (!pending_batches_.empty()) {
                 pending_batches_.pop();
@@ -402,26 +498,16 @@ namespace rhi {
          * @brief 获取待处理批次数
          * @return 队列中等待执行的批次数量
          */
-        size_t get_pending_count() const {
+        size_t get_pending_count() const override {
             std::lock_guard lock(mutex_);
             return pending_batches_.size();
         }
 
         /**
-         * @brief 队列统计信息
-         */
-        struct queue_statistics {
-            size_t pending_count;       ///< 待处理批次数
-            uint64_t total_submitted;   ///< 累计提交数
-            uint64_t total_executed;    ///< 累计执行数
-            uint64_t next_batch_id;     ///< 下一个批次 ID
-        };
-
-        /**
          * @brief 获取队列统计信息（线程安全）
          * @return queue_statistics 结构体
          */
-        queue_statistics get_statistics() const {
+        queue_statistics get_statistics() const override {
             std::lock_guard lock(mutex_);
             return {
                 pending_batches_.size(),
@@ -437,7 +523,7 @@ namespace rhi {
          * 忙等待轮询 pending_batches_ 直到队列为空。
          * 适用于同步点，如帧结束或资源销毁前的等待。
          */
-        void wait_all() {
+        void wait_all() override {
             while (true) {
                 {
                     std::lock_guard lock(mutex_);
@@ -469,6 +555,122 @@ namespace rhi {
         std::atomic<uint64_t> total_executed_{0};            ///< 累计执行数
         uint64_t next_batch_id_ = 1;                         ///< 下一个批次 ID
         std::function<void()> batch_submit_cb_;              ///< 批次提交回调（Task 10 缓冲池联动）
+    };
+
+    /**
+     * @brief 命令队列（抽象门面）
+     *
+     * 升级自原"纯软件异步命令队列"。语义 = 「提交一批命令并交由后端执行」。
+     * 本身不内含队列存储，而是链式持有一个 `submitter`（提交通道）并转发调用：
+     * 默认构造路由到软实现 `gl_submitter`（可值持有、后端无关），其余后端
+     * （如 DX 三队列）通过显式构造注入对应 submitter。
+     *
+     * 值持有友好：因 command_queue 仅持有 submitter 指针，compute_shader 等
+     * 使用者可继续以值类型持有（batch_queue_），无需后端化改造，GL/DX 批处理零回归。
+     */
+    class command_queue {
+    public:
+        /**
+         * @brief 默认构造：路由到软实现 gl_submitter（CPU 优先级队列）
+         *
+         * 供值类型持有使用（如 compute_shader 的 batch_queue_）。软实现线程安全、
+         * 后端无关，适用于同步训练模型的"提交即消费"批处理路径。
+         * @param max_pending 队列最大容量
+         */
+        command_queue(size_t max_pending = 64)
+            : submitter_(std::make_unique<gl_submitter>(max_pending)) {}
+
+        /**
+         * @brief 显式构造：注入后端 submitter（如 dx12_submitter 三队列封装）
+         * @param sub 具体提交通道
+         */
+        explicit command_queue(std::unique_ptr<submitter> sub)
+            : submitter_(std::move(sub)) {}
+
+        // 值持有：支持 move（submitter 为 unique_ptr，不可复制）、不支持整对象 copy
+        command_queue(command_queue&&) = default;
+        command_queue& operator=(command_queue&&) = default;
+        command_queue(const command_queue&) = delete;
+        command_queue& operator=(const command_queue&) = delete;
+
+        /// 访问底层提交通道（诊断/扩展用）
+        submitter* get_submitter() const { return submitter_.get(); }
+
+        /**
+         * @brief 提交命令批次（线程安全）
+         */
+        bool submit(command_batch batch) {
+            if (!submitter_) {
+                print(MES::_err, "<RHI_CommandQueue> 无有效 submitter，提交被丢弃: " + batch.label);
+                return false;
+            }
+            return submitter_->submit(std::move(batch));
+        }
+
+        /**
+         * @brief 便捷方法：提交录制器中的命令为一批次
+         */
+        bool submit_recorder(command_recorder& recorder, const std::string& label = "",
+                             int priority = 0) {
+            if (!submitter_) return false;
+            return submitter_->submit_recorder(recorder, label, priority);
+        }
+
+        /**
+         * @brief 尝试获取下一个待执行的批次（非阻塞）
+         */
+        std::optional<command_batch> try_dequeue() {
+            if (!submitter_) return std::nullopt;
+            return submitter_->try_dequeue();
+        }
+
+        /**
+         * @brief 阻塞等待并获取下一个待执行的批次
+         */
+        std::optional<command_batch> wait_dequeue(std::chrono::milliseconds timeout = std::chrono::milliseconds(100)) {
+            if (!submitter_) return std::nullopt;
+            return submitter_->wait_dequeue(timeout);
+        }
+
+        /**
+         * @brief 清空队列中所有待处理的批次
+         */
+        void clear() {
+            if (submitter_) submitter_->clear();
+        }
+
+        /**
+         * @brief 获取待处理批次数
+         */
+        size_t get_pending_count() const {
+            if (!submitter_) return 0;
+            return submitter_->get_pending_count();
+        }
+
+        /**
+         * @brief 获取队列统计信息（线程安全）
+         */
+        queue_statistics get_statistics() const {
+            if (!submitter_) return {};
+            return submitter_->get_statistics();
+        }
+
+        /**
+         * @brief 等待所有已提交的批次执行完毕
+         */
+        void wait_all() {
+            if (submitter_) submitter_->wait_all();
+        }
+
+        /**
+         * @brief 注册"批次已提交"回调（Task 10 缓冲池联动）
+         */
+        void set_batch_submit_callback(std::function<void()> cb) {
+            if (submitter_) submitter_->set_batch_submit_callback(std::move(cb));
+        }
+
+    private:
+        std::unique_ptr<submitter> submitter_;              ///< 实际提交通道（按后端注入）
     };
 
     /**

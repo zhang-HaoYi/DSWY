@@ -178,6 +178,74 @@ namespace directx12 {
             cmd_list->ResourceBarrier(1, &barrier);
         }
 
+        // ===== L2-A：COPY 队列专用无屏障变体 =====
+        // DX12 规范：COPY 命令列表（D3D12_COMMAND_LIST_TYPE_COPY）禁止录制
+        // D3D12_RESOURCE_BARRIER_TYPE_TRANSITION 资源状态转换屏障（只允许 ALIASING/UAV）。
+        // 若在 COPY 列表内做 UA→COPY_DEST/SOURCE 状态转换，驱动会移除设备（DEVICE_REMOVED）。
+        // 正确做法（就繁原则封装的官方「注水上传」模式）：状态转换由 DIRECT/COMPUTE 队列
+        // 负责（见 dx12_device 的 transition_upload / transition_readback），COPY 队列只搬运数据。
+        // 本变体【不录制任何 TRANSITION 屏障】，仅录制 CopyBufferRegion，前提是调用方已保证
+        // m_gpu_buffer 处于 COPY_DEST（上传）/ COPY_SOURCE（读回）状态。
+        void upload_to_gpu_copy_only(ID3D12GraphicsCommandList* cmd_list) {
+            if (!m_upload_buffer || !m_gpu_buffer) return;
+            cmd_list->CopyBufferRegion(m_gpu_buffer.Get(), 0,
+                                       m_upload_buffer.Get(), 0, m_size);
+        }
+
+        void download_from_gpu_copy_only(ID3D12GraphicsCommandList* cmd_list) {
+            if (!m_readback_buffer || !m_gpu_buffer) return;
+            cmd_list->CopyBufferRegion(m_readback_buffer.Get(), 0,
+                                       m_gpu_buffer.Get(), 0, m_size);
+        }
+
+        // ===== L2-A：显式状态转换（由 DIRECT/COMPUTE 队列执行）=====
+        // 供上传/读回前把 m_gpu_buffer 从 UNORDERED_ACCESS 转到可复制状态。
+        void transition_upload(ID3D12GraphicsCommandList* cmd_list) {
+            if (!m_gpu_buffer) return;
+            D3D12_RESOURCE_BARRIER barrier = {};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = m_gpu_buffer.Get();
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            barrier.Transition.Subresource = 0;
+            cmd_list->ResourceBarrier(1, &barrier);
+        }
+
+        void transition_readback(ID3D12GraphicsCommandList* cmd_list) {
+            if (!m_gpu_buffer) return;
+            D3D12_RESOURCE_BARRIER barrier = {};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = m_gpu_buffer.Get();
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            barrier.Transition.Subresource = 0;
+            cmd_list->ResourceBarrier(1, &barrier);
+        }
+
+        // 上传传输完成后把 m_gpu_buffer 从 COPY_DEST 转回 UNORDERED_ACCESS（DIRECT/COMPUTE 队列执行）
+        void transition_back_uav_from_copy_dest(ID3D12GraphicsCommandList* cmd_list) {
+            if (!m_gpu_buffer) return;
+            D3D12_RESOURCE_BARRIER barrier = {};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = m_gpu_buffer.Get();
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            barrier.Transition.Subresource = 0;
+            cmd_list->ResourceBarrier(1, &barrier);
+        }
+
+        // 读回传输完成后把 m_gpu_buffer 从 COPY_SOURCE 转回 UNORDERED_ACCESS（DIRECT/COMPUTE 队列执行）
+        void transition_back_uav_from_copy_source(ID3D12GraphicsCommandList* cmd_list) {
+            if (!m_gpu_buffer) return;
+            D3D12_RESOURCE_BARRIER barrier = {};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = m_gpu_buffer.Get();
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            barrier.Transition.Subresource = 0;
+            cmd_list->ResourceBarrier(1, &barrier);
+        }
+
         void transition_to_uav(ID3D12GraphicsCommandList* cmd_list) {
             if (!m_gpu_buffer) {
                 return;
