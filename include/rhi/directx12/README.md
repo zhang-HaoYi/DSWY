@@ -172,6 +172,24 @@ SV_* 签名 → vertex/fragment 输入输出、push_constant_size）。
 - 负载分配：`distribute_work_by_vram`（按显存占比切分工作单元）
 - GL 端（`gl_explicit_multi_gpu`）维持单显卡占位（不支持跨 GPU 共享，明确告警）
 
+### 11. DX12 三硬件队列重叠（RHI v1.4.0, 2026-08-24）
+
+- **`dx12_context` 三硬件队列**：创建 `DIRECT/COMPUTE/COPY` 三条 `ID3D12CommandQueue` +
+  各自独立 `ID3D12Fence`/事件，暴露 `get_command_queue()`(DIRECT)/`get_compute_command_queue()`/
+  `get_copy_command_queue()`；`wait_for_gpu`/`wait_for_compute_gpu`/`wait_for_copy_gpu` 按队列等待。
+- **命令列表类型参数化**（`dx12_command.h`）：`dx12_command_buffer`/`dx12_command_pool` 支持
+  `D3D12_COMMAND_LIST_TYPE_DIRECT/COMPUTE/COPY`，新增 `create_command_buffer_of_type()`。
+- **上传/读回走 COPY 队列**（`dx12_device.h`）：`upload_buffer_to_gpu`/`download_buffer_from_gpu`
+  两段式传输——DIRECT 队列做 `UA→COPY_DEST/COPY_SOURCE→UA` 状态转换，COPY 队列仅 `CopyBufferRegion`
+  （COPY 命令列表禁止录制 `TRANSITION` 屏障，见下方坑）。
+- **`dx12_command_queue.h`（新增）**：`dx12_submitter` 封装三队列，提供 `submit_transfer_compute_readback`
+  （COPY signal → COMPUTE wait → 计算 signal → COPY wait 的跨队列 fence 衔接）。
+- ⚠️ **坑：COPY 列表内排列 TRANSITION 屏障非法**——`D3D12_COMMAND_LIST_TYPE_COPY` 禁止录制
+  `D3D12_RESOURCE_BARRIER_TYPE_TRANSITION`（仅 ALIASING/UAV），否则 `DEVICE_REMOVED`。状态转换必须
+  由 DIRECT/COMPUTE 队列负责；COPY 列表只做 `CopyBufferRegion`。
+- RHI 侧 `command_queue` 已抽象接口化（`command_queue.h`）+ `submitter` 提交通道按 active backend 自动路由，
+  纯 CPU 排队逻辑沉入 `gl_submitter` 软实现（就繁原则：DX 直接实现，GL 软映射）。
+
 ---
 
 ## 使用示例

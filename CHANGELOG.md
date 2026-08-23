@@ -2,7 +2,7 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.9
+**最新版本**: 1.14.10
 **更新日期**: 2026-08-24
 
 ---
@@ -17,6 +17,33 @@
 - **DX12 异构交火增强**（`dx12_explicit_multi_gpu`）：按「厂商+设备ID」分组检测异构设备组、每设备 node mask/command_queue/共享 fence、跨设备共享资源与 fence 创建/打开（CreateSharedHandle/OpenSharedHandle）、跨设备 wait/signal、按显存占比负载分配；`initialize_dx12_for_crossfire` 接入分组统计
 - **GL 端维持单显卡占位**：`gl_explicit_multi_gpu`/`gl_gpu_selector` 保持占位模拟，跨 GPU 共享明确告警不支持
 - ✅ **验证**：`test_rhi_dx12` 反射用例通过（4/6，另 2 例为既有 GLSL→HLSL 翻译器缺陷 X3000）；`test_dx12_buffer_pool` 4/4 通过；`test_rhi_opengl`/`test_rhi` 编译通过
+
+---
+
+## [RHI v1.4.0] - 2026-08-24
+
+### 🚀 command_queue 抽象化 + DX12 三硬件队列重叠（L2-A）
+
+- **`rhi::command_queue` 抽象接口化**（`command_queue.h`）：从纯 CPU 优先级队列升级为「提交一批命令并交由后端执行」抽象接口；新增 `submitter`（提交通道）概念，`command_queue` 链式持有 submitter 并按 active backend 自动路由；纯 CPU 排队逻辑沉入 `gl_submitter` 软实现
+- **`command_queue_type` 枚举**（`types.h`）：`graphics/compute/copy`，描述后端能力最大值（DX 主形态）；GL 端三枚举值多对一软映射到单一软队列，按序执行无并行（就繁原则）
+- **DX12 三硬件队列**（`dx12_context.h`）：创建 `DIRECT/COMPUTE/COPY` 三条硬件队列 + 各自独立 `ID3D12Fence`/事件；新增 `wait_for_compute_gpu`/`wait_for_copy_gpu`；`get_compute_command_queue()`/`get_copy_command_queue()` getter
+- **命令列表类型参数化**（`dx12_command.h`）：`dx12_command_buffer`/`dx12_command_pool` 支持 `D3D12_COMMAND_LIST_TYPE_DIRECT/COMPUTE/COPY`；新增 `create_command_buffer_of_type()`
+- **上传/读回走 COPY 队列**（`dx12_device.h`）：`upload_buffer_to_gpu`/`download_buffer_from_gpu` 改为**两段式**——DIRECT 队列做状态转换（UA→COPY_DEST/COPY_SOURCE→UA），COPY 队列仅 `CopyBufferRegion`（无 TRANSITION）
+- **`dx12_command_queue.h`（新增）**：`dx12_submitter` 封装三队列，提供 `submit_transfer_compute_readback`（COPY signal → COMPUTE wait → 计算 signal → COPY wait 的 fence 衔接）
+- 🔧 **修复关键缺陷**：COPY 命令列表内录制 `D3D12_RESOURCE_BARRIER_TYPE_TRANSITION` 屏障非法（DX12 规范：COPY 列表仅允许 ALIASING/UAV），导致 `DXGI_ERROR_DEVICE_REMOVED`。修复为两段式传输（状态转换由 DIRECT/COMPUTE 队列负责，COPY 列表仅搬运数据）
+- ✅ **验证**：`test_command_queue_triple` 3/3 通过（三队列创建/COPY 上传读回/fence 衔接）；`test_copy_isolate` 隔离实验确证根因；`test_all_gpu --dx12` 16/16、`--opengl` 16/16 双臂回归通过；`test_rhi_dx12` 4/6（剩 2 为历史 GLSL→HLSL 翻译器缺陷 X3000）
+
+---
+
+## [1.14.10] - 2026-08-24
+
+### 🚀 yolov8 GPU 路由完善 — 设备一致性 + 最少传输（L2-B）
+
+- **DETECT 头权重 GPU 常驻缓存**（`yolov8_network.h`）：新增 `detect_gpu_weights_`，cv2/cv3 各 scale 权重/偏置首次前向构建上传、后续复用；backward 随步清除（与 C2F/SPPF 权重缓存语义一致，避免复用每步更新的旧权重导致 loss 震荡）
+- **DETECT 特征图惰性读回**：全 GPU 成功链路上不重复下载 CPU 特征图副本（GPU 1x1 GEMM 直接消费 GPU 特征图），backward 在 `has_saved_feature_maps()` 为假时自行从 cache 重下兜底
+- **CONCAT CPU 回退去重下载**：前层为 CPU 时优先用 `saved_layer_outputs_` 已存数据，避免对同一输入既下 GPU cache 又用 saved 造成重复传输
+- ✅ **验证**：`test_yolov8_variant` 4/4 通过（GPU 训练冒烟 loss=0.0072）；`test_gpu_data_flow` 5/5 通过（退出期栈溢出为既有问题，改动前同存）
+- 改点4（统一路由辅助）本轮跳过，后续另开重构任务
 
 ---
 

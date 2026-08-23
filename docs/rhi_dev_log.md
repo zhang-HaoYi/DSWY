@@ -400,3 +400,30 @@ GL 侧 `gl_buffer_pool` 已完整实现 `rhi::buffer_pool` 统一接口（分桶
 - **静态库改动需显式重建消费目标**：只重建 test_dx12_buffer_pool 后 test_all_gpu.exe 仍链接旧 lib，看不到池创建日志——验证前显式重建消费目标
 - **acquire OOM 分支修复**：`new dx12_staging_buffer` 资源创建失败时 `check_hresult` 抛 `rhi_error` 异常直接穿出（obtain_raw 原不返回 nullptr，acquire 告警分支为死代码）——已包 try/catch 转成返回 nullptr，显存耗尽时走可诊断的空 buffer 告警路径而非未处理异常终止；池设备句柄改 `ComPtr<ID3D12Device>` 自持（不再依赖成员声明顺序）；新增显式 release + 统计口径测试用例（4/4 通过）
 - **析构顺序约定**：池持有裸 `ID3D12Device*`，当前所有销毁路径安全（gpu_backend 成员声明顺序 m_buffer_pool 最后→最先析构；shutdown 先 reset 池再释放上下文；测试 teardown 先 pool 后 context）。若未来把池成员提到 context 之前声明会悬垂，注意保持
+
+---
+
+## command_queue 抽象化 + DX12 三硬件队列重叠（2026-08-24，RHI v1.4.0）
+
+### 动机
+`rhi::command_queue` 原是纯 CPU 软件优先级队列，承载 dispatcher 的 Task10 批处理。DX12 硬件原生支持 DIRECT/COMPUTE/COPY 三队列并行，但本库仅用了 1 条 DIRECT 队列，上传/读回每次独立 submit+wait，闲置了多队列重叠优势。
+
+### 设计（就繁原则）
+- **`command_queue` 抽象接口化**：语义 = 「提交一批命令并交由后端执行」；新增 `submitter` 提交通道，`command_queue` 链式持有并按 active backend（`get_active_backend_type()`）自动路由；纯 CPU 排队逻辑沉入 `gl_submitter` 软实现。
+- **`command_queue_type{graphics,compute,copy}`**：描述后端能力最大值（DX 主形态）。GL 端三枚举值多对一软映射到单一软队列，按序执行无并行。
+- **DX12 三硬件队列**：`dx12_context` 创建 DIRECT/COMPUTE/COPY 三条队列 + 各自独立 `ID3D12Fence`；`dx12_command_buffer/pool` 命令列表类型参数化。
+- **上传/读回走 COPY 队列**（两段式）：DIRECT 队列做 `UA→COPY_DEST(SOURCE)→UA` 状态转换，COPY 队列仅 `CopyBufferRegion`。
+- **`dx12_submitter::submit_transfer_compute_readback`**：COPY signal → COMPUTE wait → 计算 signal → COPY wait 的 fence 跨队列衔接。
+
+### 根因修复：COPY 列表内 TRANSITION 屏障非法
+- **症状**：改走 COPY 队列后，上传/读回在真实 GPU（RTX 5060）触发 `DXGI_ERROR_DEVICE_REMOVED`（`test_command_queue_triple` 用例2/3、`test_rhi_dx12` 上传/HLSL 用例）。
+- **排查**：`test_copy_isolate` 三种模式对照——`direct`（DIRECT 队列，同样录 TRANSITION）**PASS**、`copy_hand`（COPY 队列，同样代码）**崩溃 0xC0000409**、`copy`（device COPY 路径）上传返回 true 但 `DeviceRemovedReason≠0`。铁证 COPY 列表触发问题。
+- **根因**：DX12 规范 `D3D12_COMMAND_LIST_TYPE_COPY` 禁止录制 `D3D12_RESOURCE_BARRIER_TYPE_TRANSITION` 状态转换屏障（仅允许 ALIASING/UAV）。原 `dx12_staging_buffer::upload_to_gpu/download_from_gpu` 内部录制 `UA→COPY_DEST/COPY_SOURCE→UA` TRANSITION，进入 COPY 列表即设备移除。
+- **修复**：新增无屏障 COPY 变体 `upload_to_gpu_copy_only/download_from_gpu_copy_only`（仅 `CopyBufferRegion`）+ 显式状态转换 `transition_upload/transition_readback/transition_back_*`；`dx12_device` 的 upload/download 改为两段式（DIRECT 转状态 → COPY 搬运 → DIRECT 转回）。
+- **坑**：纯移除 TRANSITION 不解决状态不匹配问题——GPU buffer 初始为 UA（staging_buffer.h:262），COPY 队列不能转换它，须由 DIRECT/COMPUTE 队列先转 COPY 状态再 COPY 搬运。
+
+### 验证
+- `test_command_queue_triple` 3/3（三队列创建/COPY 上传读回/fence 衔接）✅
+- `test_copy_isolate`（最小隔离实验，手工运行）direct/copy 对照 ✅
+- `test_all_gpu --dx12` 16/16、`--opengl` 16/16 双臂回归 ✅
+- `test_rhi_dx12` 4/6（剩 2 = 历史 GLSL→HLSL 翻译器 X3000，与本次无关）✅

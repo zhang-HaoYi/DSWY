@@ -2,12 +2,23 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.5
-**更新日期**: 2026-08-23
+**版本**: 1.14.10
+**更新日期**: 2026-08-24
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-24] - command_queue 抽象化 + DX12 三硬件队列（RHI v1.4.0, L2-A）
+- 🚀 **`command_queue` 抽象接口化 + `submitter`**（command_queue.h）：从纯 CPU 优先级队列升级为「提交一批命令并交由后端执行」抽象接口，新增 `submitter` 提交通道并按 active backend 自动路由；纯 CPU 排队逻辑沉入 `gl_submitter` 软实现（就繁原则）
+- 🚀 **`command_queue_type{graphics,compute,copy}`**（types.h）：GL 三枚举值多对一软映射到单一软队列；DX 端 DIRECT/COMPUTE/COPY 三硬件队列 + 各自独立 fence
+- 🚀 **上传/读回走 COPY 队列**（dx12_device.h）：两段式传输（DIRECT 转状态 + COPY 仅 CopyBufferRegion），`dx12_submitter::submit_transfer_compute_readback` 跨队列 fence 衔接
+- 🔧 **修复 COPY 列表内 TRANSITION 屏障非法致 DEVICE_REMOVED**（test_copy_isolate 隔离实验铁证）
+- ✅ 验证：test_command_queue_triple 3/3、test_all_gpu --dx12/--opengl 双臂 16/16
+
+### [2026-08-24] - YOLOv8 GPU 路由完善（1.14.10, L2-B）
+- 🚀 **DETECT 头权重 GPU 常驻缓存**（detect_gpu_weights_，backward 随步清理）+ **DETECT 特征图惰性读回**（全 GPU 链不重复下载 CPU 副本）+ **CONCAT CPU 回退去重下载**（saved 有数据优先用）
+- ✅ 验证：test_yolov8_variant 4/4、test_gpu_data_flow 5/5
 
 ### [2026-08-24] - DX12 基础组件补齐 + 异构交火（RHI v1.3.0）
 - 🚀 **`dx12_shader_reflection.h`（新增）**：独立着色器反射，对齐 `gl_shader_reflector`，D3DReflect 反射 HLSL 字节码产出统一 `shader_reflection_data`；`dx12_shader` 接入 `get_reflection()`/`get_compute_reflection()`
