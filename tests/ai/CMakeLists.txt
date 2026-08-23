@@ -8,16 +8,13 @@
 #   # 按测试名称选择性编译单个测试
 #   cmake --build build --target test_yolov8
 #
-# 可执行程序统一输出至 tests/release/ai
+# 可执行程序统一输出至 build/tests/<构建类型>/
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 统一输出至 tests/release/ai
+# 统一输出至 build/tests/<构建类型>/ai
 # ------------------------------------------------------------------------------
-foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_SOURCE_DIR}/tests/release/ai")
-endforeach()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/release/ai")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/ai")
 
 # ------------------------------------------------------------------------------
 # AI 网络基础测试

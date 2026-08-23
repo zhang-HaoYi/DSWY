@@ -1,15 +1,12 @@
 # ==============================================================================
 # 计算机视觉模块测试
-# 可执行程序统一输出至 tests/release/cv
+# 可执行程序统一输出至 build/tests/<构建类型>/
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 统一输出至 tests/release/cv
+# 统一输出至 build/tests/<构建类型>/cv
 # ------------------------------------------------------------------------------
-foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_SOURCE_DIR}/tests/release/cv")
-endforeach()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/release/cv")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/cv")
 
 mylib_add_simple_test(test_image_hash     CV_frame id)
 

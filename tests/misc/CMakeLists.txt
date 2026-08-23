@@ -1,15 +1,12 @@
 # ==============================================================================
 # 独立测试（无特殊模块依赖）
-# 可执行程序统一输出至 tests/release/misc
+# 可执行程序统一输出至 build/tests/<构建类型>/
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 统一输出至 tests/release/misc
+# 统一输出至 build/tests/<构建类型>/misc
 # ------------------------------------------------------------------------------
-foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_SOURCE_DIR}/tests/release/misc")
-endforeach()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/release/misc")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/misc")
 
 # 框架自身示例测试
 mylib_add_executable(

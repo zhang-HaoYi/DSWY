@@ -1,15 +1,12 @@
 # ==============================================================================
 # 解析器测试
-# 可执行程序统一输出至 tests/release/parser
+# 可执行程序统一输出至 build/tests/<构建类型>/
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 统一输出至 tests/release/parser
+# 统一输出至 build/tests/<构建类型>/parser
 # ------------------------------------------------------------------------------
-foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_SOURCE_DIR}/tests/release/parser")
-endforeach()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/release/parser")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/parser")
 
 mylib_add_simple_test(test_parser       parser debug_test)
 mylib_add_simple_test(test_json_parser  parser debug_test)

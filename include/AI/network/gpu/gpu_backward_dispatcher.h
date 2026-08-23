@@ -1359,7 +1359,7 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
             print(MES::_log, "<GPU_BWD_GPU> grad_input tiling: {} tiles", tiles.size());
         }
         for (const auto& t : tiles) {
-            auto ok = execute_shader(shaders::get_conv2d_backward_input_shader(), "conv2d_backward_input_tile" + std::to_string(t.offset),
+            auto ok = execute_shader(shaders::get_conv2d_backward_input_shader(backend_type_), "conv2d_backward_input_tile" + std::to_string(t.offset),
                 {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(out_channels),
                  static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
                  static_cast<uint32_t>(out_width), static_cast<uint32_t>(KK),
@@ -1395,7 +1395,7 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
             print(MES::_log, "<GPU_BWD_GPU> grad_weights tiling: {} tiles", tiles.size());
         }
         for (const auto& t : tiles) {
-            auto ok = execute_shader(shaders::get_conv2d_backward_weights_shader(), "conv2d_backward_weights_tile" + std::to_string(t.offset),
+            auto ok = execute_shader(shaders::get_conv2d_backward_weights_shader(backend_type_), "conv2d_backward_weights_tile" + std::to_string(t.offset),
                 {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
                  static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
                  static_cast<uint32_t>(out_width), static_cast<uint32_t>(IC_KK),
@@ -1425,7 +1425,7 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
         print(MES::_log, "<GPU_BWD_GPU> [3/3] g_ref buffer={} host_size={}", g_ref.buffer?(void*)g_ref.buffer.get():nullptr, g_ref.host_data.size());
         print(MES::_log, "<GPU_BWD_GPU> [3/3] grad_b_buf buffer={} host_size={}", grad_b_buf.buffer?(void*)grad_b_buf.buffer.get():nullptr, grad_b_buf.host_data.size());
 
-        auto ok = execute_shader(shaders::get_conv2d_backward_bias_shader(), "conv2d_backward_bias_batched",
+        auto ok = execute_shader(shaders::get_conv2d_backward_bias_shader(backend_type_), "conv2d_backward_bias_batched",
             {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(out_height),
              static_cast<uint32_t>(out_width), static_cast<uint32_t>(B_OH_OW)},
             bindings, {&g_mut, &grad_b_buf},

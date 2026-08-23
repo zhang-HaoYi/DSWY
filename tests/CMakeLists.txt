@@ -16,7 +16,7 @@
 #   ├── mycloud/       # my-cloud 私有云系统测试
 #   ├── core/          # 基础模块测试（config/argparse/id/file）
 #   ├── misc/          # 独立测试
-#   └── release/       # 测试可执行程序输出目录（按模块分子目录）
+#   └── (输出至 build/tests/<构建类型>/<模块名>/)
 #
 # 编译方式：
 #   # 一键编译 AI 模块全部测试

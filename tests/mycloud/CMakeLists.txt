@@ -1,16 +1,13 @@
 # ==============================================================================
 # my-cloud 私有云系统测试（源文件位于 examples/my-cloud/src）
 # 公共配置（MYCLOUD_* 变量与 _mycloud_link_ui_backend 函数）在顶层 tests/CMakeLists.txt 定义
-# 可执行程序统一输出至 tests/release/mycloud
+# 可执行程序统一输出至 build/tests/<构建类型>/
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 统一输出至 tests/release/mycloud
+# 统一输出至 build/tests/<构建类型>/mycloud
 # ------------------------------------------------------------------------------
-foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_SOURCE_DIR}/tests/release/mycloud")
-endforeach()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/release/mycloud")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/mycloud")
 
 # 集成测试
 mylib_add_executable(

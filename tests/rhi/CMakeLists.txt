@@ -1,15 +1,12 @@
 # ==============================================================================
 # RHI 渲染后端 / WebUI 测试
-# 可执行程序统一输出至 tests/release/rhi
+# 可执行程序统一输出至 build/tests/<构建类型>/rhi
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 统一输出至 tests/release/rhi
+# 统一输出至 build/tests/<构建类型>/rhi
 # ------------------------------------------------------------------------------
-foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_SOURCE_DIR}/tests/release/rhi")
-endforeach()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/release/rhi")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/rhi")
 
 mylib_add_simple_test(test_rhi              rhi)
 mylib_add_simple_test(test_resource_manager rhi)

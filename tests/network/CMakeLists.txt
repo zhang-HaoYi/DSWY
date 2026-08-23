@@ -1,15 +1,12 @@
 # ==============================================================================
 # 网络库测试
-# 可执行程序统一输出至 tests/release/network
+# 可执行程序统一输出至 build/tests/<构建类型>/network
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 统一输出至 tests/release/network
+# 统一输出至 build/tests/<构建类型>/network
 # ------------------------------------------------------------------------------
-foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_SOURCE_DIR}/tests/release/network")
-endforeach()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/release/network")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/network")
 
 mylib_add_simple_test(test_network        network)
 mylib_add_simple_test(test_network_api    network)

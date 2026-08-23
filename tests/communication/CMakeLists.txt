@@ -1,15 +1,12 @@
 # ==============================================================================
 # 通信模块测试（adb/python/ffmpeg/docker/aria2/whisper）
-# 可执行程序统一输出至 tests/release/communication
+# 可执行程序统一输出至 build/tests/<构建类型>/
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 统一输出至 tests/release/communication
+# 统一输出至 build/tests/<构建类型>/communication
 # ------------------------------------------------------------------------------
-foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_SOURCE_DIR}/tests/release/communication")
-endforeach()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/release/communication")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/communication")
 
 mylib_add_simple_test(test_communication  communication)
 mylib_add_simple_test(test_adb            adb)

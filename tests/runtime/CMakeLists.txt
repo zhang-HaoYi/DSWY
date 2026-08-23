@@ -1,15 +1,12 @@
 # ==============================================================================
 # 运行时/线程池/内存池测试
-# 可执行程序统一输出至 tests/release/runtime
+# 可执行程序统一输出至 build/tests/<构建类型>/
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 统一输出至 tests/release/runtime
+# 统一输出至 build/tests/<构建类型>/runtime
 # ------------------------------------------------------------------------------
-foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_SOURCE_DIR}/tests/release/runtime")
-endforeach()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/release/runtime")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/runtime")
 
 # 线程 / 线程池测试
 mylib_add_simple_test(test_thread       runtime)

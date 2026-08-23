@@ -1,15 +1,12 @@
 # ==============================================================================
 # UI 模块测试（终端 UI + Window UI + HTML 布局）
-# 可执行程序统一输出至 tests/release/ui
+# 可执行程序统一输出至 build/tests/<构建类型>/
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 统一输出至 tests/release/ui
+# 统一输出至 build/tests/<构建类型>/ui
 # ------------------------------------------------------------------------------
-foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_SOURCE_DIR}/tests/release/ui")
-endforeach()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/release/ui")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/ui")
 
 # 终端 UI 测试
 mylib_add_simple_test(test_terminal_ui debug_test message)

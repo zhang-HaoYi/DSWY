@@ -24,7 +24,7 @@ namespace directx12 {
             : m_vertex_shader(nullptr), m_pixel_shader(nullptr), m_geometry_shader(nullptr),
               m_compute_shader(nullptr), m_is_valid(false) {
             
-            print(MES::_inf, "<DX12_Shader> 开始编译着色器...");
+            print(MES::_log, "<DX12_Shader> 开始编译着色器...");
 
             std::vector<std::pair<shader_stage, std::string>> shader_sources = parse_shader_code(shader_code);
 
@@ -37,7 +37,7 @@ namespace directx12 {
             }
 
             m_is_valid = true;
-            print(MES::_inf, "<DX12_Shader> 着色器编译成功");
+            print(MES::_log, "<DX12_Shader> 着色器编译成功");
         }
 
         ~dx12_shader() override {

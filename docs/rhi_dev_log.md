@@ -427,3 +427,9 @@ GL 侧 `gl_buffer_pool` 已完整实现 `rhi::buffer_pool` 统一接口（分桶
 - `test_copy_isolate`（最小隔离实验，手工运行）direct/copy 对照 ✅
 - `test_all_gpu --dx12` 16/16、`--opengl` 16/16 双臂回归 ✅
 - `test_rhi_dx12` 4/6（剩 2 = 历史 GLSL→HLSL 翻译器 X3000，与本次无关）✅
+
+### 记录：X3000 范围确认（2026-08-24，**不修复**，忠实记录）
+- **来源**：`test_rhi_dx12` 的 `vector_add`/`grayscale_conversion` 两个测试**内联 GLSL**（`#version 430` + `layout(local_size_x...)` + `layout(std430, binding = N)`），经 `dx12_shader::convert_glsl_to_hlsl` 内置翻译器转 HLSL。翻译器未覆盖 `layout(std430, binding = N)`，整行保留进 HLSL → DXC 报 `error X3000: unexpected token ':'`。D3DCompile 第 6 参（pSourceName）传 `nullptr`，编译器回退默认源名 "Shader"（`@0x...` 为 `&source` 内存地址），故错误路径形如 `...\My_lib\Shader@0x...`。
+- **不属回归**：历史已知、范围明确，仅限这两个 GLSL 源测试用例；rhi_dev_log 已多次记载。DX 计算着色器规范已定为「直接写 HLSL」，故**不修**（补翻译器投入产出比低，且 DX 路径已弃用翻译器）。
+- **生产 DX 着色器来源核实**：AI GPU 算子着色器为**内嵌 C++ 头文件字符串常量**（非磁盘 .hlsl 文件）——GLSL 版 `include/AI/network/gpu/shaders/*_gl.h`、HLSL 版同名单 `*_dx.h`，经 `shaders::pick_shader(glsl, hlsl, backend)` 按 `backend==directx12` 选 HLSL。`*_dx.h` 为纯 HLSL（`RWStructuredBuffer...register(uN)`/`cbuffer...register(b0)`/`SV_DispatchThreadID`），无 `#version`/`layout(...)`，`dx12_shader::parse_shader_code` 判定为 HLSL 直接编译、**不经翻译器**，生产 DX 链路不会触发 X3000。
+- **无 `res/shader` 磁盘目录**：`shader_loader` 默认目录为 `res/shader`，但仓库 `res/` 下无 `shader/` 子目录（仅 bin/dataset/README.txt/apple_1.jpg/config.json），且 AI GPU 调度不走盘面加载。
