@@ -3,6 +3,7 @@
 #include "../resources.h"
 #include "../types.h"
 #include "dx12_utils.h"
+#include "dx12_shader_reflection.h"
 #include "../../message/print.hpp"
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -98,6 +99,32 @@ namespace directx12 {
             print(MES::_log, "<DX12_Shader> [DEBUG] has_compute_shader=" + 
                   std::to_string(m_compute_shader != nullptr));
             return m_compute_shader != nullptr; 
+        }
+
+        // ===== 着色器反射（对齐 gl_shader::get_reflection，跨后端统一接口）=====
+        // 反射所有已编译阶段的字节码，合并为统一 shader_reflection_data。
+        // 返回空结构表示未编译任何阶段（无反射内容）。
+        shader_reflection_data get_reflection() const {
+            shader_reflection_data data;
+            if (m_vertex_shader) {
+                dx12_shader_reflector::reflect_into(get_vertex_bytecode(), data);
+            }
+            if (m_pixel_shader) {
+                dx12_shader_reflector::reflect_into(get_pixel_bytecode(), data);
+            }
+            if (m_compute_shader) {
+                dx12_shader_reflector::reflect_into(get_compute_bytecode(), data);
+            }
+            return data;
+        }
+
+        // 便捷：仅反射计算着色器阶段（DX12 计算路径常用）
+        shader_reflection_data get_compute_reflection() const {
+            shader_reflection_data data;
+            if (m_compute_shader) {
+                data = dx12_shader_reflector::reflect(get_compute_bytecode());
+            }
+            return data;
         }
 
     private:

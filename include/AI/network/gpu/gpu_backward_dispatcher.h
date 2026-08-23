@@ -381,11 +381,11 @@ inline bool gpu_backward_dispatcher::precompile_shaders() {
     std::vector<uint32_t> dummy_pc(12, 0u);
 
     // 先存储 shader 字符串，避免临时 string 的 c_str() 悬空
-    std::string input_src = shaders::get_conv2d_backward_input_shader();
-    std::string weights_src = shaders::get_conv2d_backward_weights_shader();
-    std::string bias_src = shaders::get_conv2d_backward_bias_shader();
-    std::string clip_reduce_src = shaders::get_clip_gpu_reduce_shader();
-    std::string clip_scale_src = shaders::get_clip_gpu_scale_shader();
+    std::string input_src = shaders::get_conv2d_backward_input_shader(backend_type_);
+    std::string weights_src = shaders::get_conv2d_backward_weights_shader(backend_type_);
+    std::string bias_src = shaders::get_conv2d_backward_bias_shader(backend_type_);
+    std::string clip_reduce_src = shaders::get_clip_gpu_reduce_shader(backend_type_);
+    std::string clip_scale_src = shaders::get_clip_gpu_scale_shader(backend_type_);
 
     int ok_count = 0;
     if (compile_one("conv2d_backward_input_fused", input_src.c_str(), dummy_pc, three_buf)) ok_count++;
@@ -547,7 +547,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
     //    着色器内融合 im2col: iG[flat_k][n] = G[oc * B_OH_OW + n]
     //    统一分块器：IC 行维按 16M 元素切分（每行 IH*IW 元素，大图防 TDR）
     {
-        std::string shader = shaders::get_conv2d_backward_input_shader();
+        std::string shader = shaders::get_conv2d_backward_input_shader(backend_type_);
         std::vector<rhi::descriptor_binding> bindings = {
             {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -583,7 +583,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
     //    着色器内融合 im2col: iXT[n][flat_k] = X[ic][oy*S+ky-P][ox*S+kx-P]
     //    统一分块器：列维（IC*K*K）按 16M 元素切分（每列 OH*OW 元素）
     {
-        std::string shader = shaders::get_conv2d_backward_weights_shader();
+        std::string shader = shaders::get_conv2d_backward_weights_shader(backend_type_);
         std::vector<rhi::descriptor_binding> bindings = {
             {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -614,7 +614,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward(
 
     // 3. grad_bias（不变）
     {
-        std::string shader = shaders::get_conv2d_backward_bias_shader();
+        std::string shader = shaders::get_conv2d_backward_bias_shader(backend_type_);
         std::vector<rhi::descriptor_binding> bindings = {
             {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
@@ -696,7 +696,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
     //    着色器内融合 im2col: iG[flat_k][n] = G[oc * B_OH_OW + n]
     //    统一分块器：IC 行维按 16M 元素切分（每行 IH*IW 元素，大图防 TDR）
     {
-        std::string shader = shaders::get_conv2d_backward_input_shader();
+        std::string shader = shaders::get_conv2d_backward_input_shader(backend_type_);
         std::vector<rhi::descriptor_binding> bindings = {
             {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -729,7 +729,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
     //    着色器内融合 im2col: iXT[n][flat_k] = X[ic][oy*S+ky-P][ox*S+kx-P]
     //    统一分块器：列维（IC*K*K）按 16M 元素切分（每列 OH*OW 元素）
     {
-        std::string shader = shaders::get_conv2d_backward_weights_shader();
+        std::string shader = shaders::get_conv2d_backward_weights_shader(backend_type_);
         std::vector<rhi::descriptor_binding> bindings = {
             {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -760,7 +760,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_conv2d_backward_batched(
 
     // 3. grad_bias（不变）
     {
-        std::string shader = shaders::get_conv2d_backward_bias_shader();
+        std::string shader = shaders::get_conv2d_backward_bias_shader(backend_type_);
         std::vector<rhi::descriptor_binding> bindings = {
             {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
@@ -816,7 +816,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_maxpool_backward(
     std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
     if (auto r = device_mgr_->upload_to_gpu(grad_in_buf); !r.ok()) return r;
     
-    std::string shader_code = shaders::get_pool_backward_shader(true);
+    std::string shader_code = shaders::get_pool_backward_shader(true, backend_type_);
     
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -887,7 +887,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_avgpool_backward(
     std::fill(grad_in_buf.host_data.begin(), grad_in_buf.host_data.end(), 0.0f);
     if (auto r = device_mgr_->upload_to_gpu(grad_in_buf); !r.ok()) return r;
     
-    std::string shader_code = shaders::get_pool_backward_shader(false);
+    std::string shader_code = shaders::get_pool_backward_shader(false, backend_type_);
     
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -958,7 +958,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_activation_backward(
     
     gpu_tensor grad_in_buf = device_mgr_->create_buffer(element_count);
     
-    std::string shader_code = shaders::get_activation_backward_shader();
+    std::string shader_code = shaders::get_activation_backward_shader(backend_type_);
     
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -1037,7 +1037,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_batchnorm_backward(
     gpu_tensor grad_gamma_buf = device_mgr_->create_buffer(num_features);
     gpu_tensor grad_beta_buf = device_mgr_->create_buffer(num_features);
     
-    std::string shader_code = shaders::get_norm_backward_shader(true);
+    std::string shader_code = shaders::get_norm_backward_shader(true, backend_type_);
     
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -1164,7 +1164,7 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_elementwise_add_gpu(
     gpu_tensor& a_mut = const_cast<gpu_tensor&>(a);
     gpu_tensor& b_mut = const_cast<gpu_tensor&>(b);
 
-    auto ok = execute_shader(shaders::get_elementwise_add_shader(), "elementwise_add_gpu",
+    auto ok = execute_shader(shaders::get_elementwise_add_shader(backend_type_), "elementwise_add_gpu",
         {static_cast<uint32_t>(output_size)},
         bindings,
         {&a_mut, &b_mut, &output_buf},
@@ -1209,7 +1209,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_clip_gpu(
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
         {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
     };
-    auto ok = execute_shader(shaders::get_clip_gpu_reduce_shader(), "clip_gpu_reduce",
+    auto ok = execute_shader(shaders::get_clip_gpu_reduce_shader(backend_type_), "clip_gpu_reduce",
         {static_cast<uint32_t>(n)},
         two_buf, {&data, &partial},
         rhi::compute_dispatch_dims::from_global(static_cast<uint32_t>(n), 256),
@@ -1242,7 +1242,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_clip_gpu(
     std::vector<rhi::descriptor_binding> one_buf = {
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
     };
-    auto ok2 = execute_shader(shaders::get_clip_gpu_scale_shader(), "clip_gpu_scale",
+    auto ok2 = execute_shader(shaders::get_clip_gpu_scale_shader(backend_type_), "clip_gpu_scale",
         {static_cast<uint32_t>(n), scale_bits},
         one_buf, {&data},
         rhi::compute_dispatch_dims::from_global(static_cast<uint32_t>(n), 256),
@@ -1478,7 +1478,7 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_maxpool_backward_gpu
 
     gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
     gpu_tensor& g_mut = const_cast<gpu_tensor&>(grad_output);
-    auto ok = execute_shader(shaders::get_pool_backward_shader(true), "maxpool_backward",
+    auto ok = execute_shader(shaders::get_pool_backward_shader(true, backend_type_), "maxpool_backward",
         {static_cast<uint32_t>(channels), static_cast<uint32_t>(height),
          static_cast<uint32_t>(width), static_cast<uint32_t>(pool_size),
          static_cast<uint32_t>(stride), static_cast<uint32_t>(out_height),
@@ -1542,7 +1542,7 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_activation_backward_
         print(MES::_log, "<GPU_ActBWD> tiling: {} tiles", tiles.size());
     }
     for (const auto& t : tiles) {
-        auto ok = execute_shader(shaders::get_activation_backward_shader(), "activation_backward",
+        auto ok = execute_shader(shaders::get_activation_backward_shader(backend_type_), "activation_backward",
             {t.count, static_cast<uint32_t>(act_type), alpha_bits, t.offset},
             bindings, {&in_mut, &g_mut, &grad_in_buf},
             rhi::compute_dispatch_dims::from_global(t.count, 256, 1, 1, 1, 1), 256);
@@ -1636,7 +1636,7 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_bn_backward_gpu(
         print(MES::_log, "<GPU_BNBWD> tiling: {} tiles", tiles.size());
     }
     for (const auto& t : tiles) {
-        auto ok = execute_shader(shaders::get_norm_backward_shader(true), "batchnorm_backward",
+        auto ok = execute_shader(shaders::get_norm_backward_shader(true, backend_type_), "batchnorm_backward",
             {t.count, static_cast<uint32_t>(element_count), epsilon_bits,
              static_cast<uint32_t>(spatial_size),
              static_cast<uint32_t>(channels), t.offset},

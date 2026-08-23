@@ -46,6 +46,8 @@ RHI（Render Hardware Interface）模块是 My_lib 的渲染抽象层，提供�
 ```
 rhi/
 ├── directx12/              # DirectX 12 后端
+│   ├── dx12_shader_reflection.h  # 着色器反射独立封装（对齐 gl_shader_reflector）
+│   └── dx12_vram_monitor.h       # 显存监视器（DXGI，对齐 gl_vram_monitor）
 ├── opengl/                 # OpenGL 后端
 ├── material/               # 材质系统
 ├── scene/                  # 场景图
@@ -417,6 +419,14 @@ RHI 模块持续推进头文件依赖瘦身，减少编译时间与模块耦合�
 ---
 
 ## 更新日志
+
+### v1.3.0 (2026-08-22) — DX12 基础组件补齐 + 异构交火
+
+- **`dx12_shader_reflection.h`（新增）**：独立着色器反射封装，对齐 `gl_shader_reflector`，用 D3DReflect + ID3D11ShaderReflection 反射 HLSL 字节码，产出统一 `shader_reflection_data`（cbuffer/Texture/RW*/签名/push_constant_size）；`dx12_shader` 接入 `get_reflection()`/`get_compute_reflection()`；新增 `shader_reflection` 测试用例
+- **`dx12_vram_monitor.h`（新增）**：DXGI QueryVideoMemoryInfo 显存监视，对齐 `gl_vram_monitor` 接口
+- **`dx12_command_pool` 多分配器改造**：命令池改为 `ID3D12CommandAllocator` 池化复用，每个 command_buffer 独占 allocator（消除多帧并行录制的 Reset 冲突），析构归还池内复用；新增 `preallocate()`/`free_allocator_count()`
+- **DX12 异构交火增强**：`dx12_explicit_multi_gpu` 新增按「厂商+设备ID」分组检测、每设备 node mask/command_queue/共享 fence、跨设备共享资源与 fence 创建/打开、跨设备 wait/signal、按显存占比负载分配；GL 端维持单显卡占位
+- **测试**：`test_rhi_dx12` 反射用例通过（既有 GLSL→HLSL 翻译器缺陷 2 例仍失败，已记录）；`test_dx12_buffer_pool` 4/4 通过
 
 ### v1.2.1 (2026-08-21) — DX12 显存缓冲池落地
 

@@ -17,7 +17,7 @@
 #include "../core/parallel.h"
 #include "../core/error.h"
 #include "../../../message/print.hpp"
-#include "compute_shaders.h"
+#include "shaders/shader_registry.h"  // 双后端统一 getter（GLSL/HLSL）；gpu_backend_type 定义于其顶层命名空间
 #include <memory>
 #include <vector>
 #include <string>

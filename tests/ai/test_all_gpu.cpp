@@ -7,7 +7,7 @@
 //   --dx12    强制使用DirectX12后端（默认）
 
 #include "rhi/force_register_all.h"
-#include "AI/network/gpu/compute_shaders.h"
+#include "AI/network/gpu/shaders/shader_registry.h"
 #include "AI/network/gpu/gpu_backend.h"
 #include <debug/test.hpp>
 #include <iostream>

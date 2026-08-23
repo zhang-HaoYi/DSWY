@@ -10,7 +10,6 @@
 
 // GPU计算后端
 #include "gpu/gpu_backend.h"
-#include "gpu/compute_shaders.h"
 
 // 网络层（统一使用dense_layer，layer是兼容别名）
 #include "layers/dense_layer.h"

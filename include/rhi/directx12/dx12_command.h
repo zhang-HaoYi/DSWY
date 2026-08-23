@@ -14,6 +14,7 @@
 #include <wrl/client.h>
 #include <memory>
 #include <vector>
+#include <functional>
 
 namespace rhi {
 namespace directx12 {
@@ -21,8 +22,10 @@ namespace directx12 {
     class dx12_command_buffer : public command_buffer {
     public:
         dx12_command_buffer(ID3D12Device* device, ID3D12CommandAllocator* allocator,
-                           dx12_context* context = nullptr)
+                           dx12_context* context = nullptr,
+                           std::function<void()> on_destroy = {})
             : m_device(device), m_allocator(allocator), m_context(context),
+              m_on_destroy(std::move(on_destroy)),
               m_is_recording(false),
               m_current_pipeline(nullptr), m_current_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
             
@@ -37,6 +40,11 @@ namespace directx12 {
         }
 
         ~dx12_command_buffer() override {
+            // 归还命令分配器到命令池（多分配器复用：每个 buffer 独立 allocator，
+            // 避免多帧并行录制时共享 allocator 的 Reset 冲突）
+            if (m_on_destroy) {
+                m_on_destroy();
+            }
             print(MES::_log, "<DX12_Command_Buffer> 销毁命令缓冲区");
         }
 
@@ -653,6 +661,7 @@ namespace directx12 {
         ID3D12Device* m_device;
         ComPtr<ID3D12CommandAllocator> m_allocator;
         dx12_context* m_context;
+        std::function<void()> m_on_destroy;  ///< 销毁回调（归还命令分配器到命令池）
         ComPtr<ID3D12GraphicsCommandList> m_command_list;
         bool m_is_recording;
         dx12_graphics_pipeline* m_current_pipeline;
@@ -670,28 +679,55 @@ namespace directx12 {
         dx12_command_pool(ID3D12Device* device, dx12_context* context = nullptr) 
             : m_device(device), m_context(context) {
             print(MES::_log, "<DX12_Command_Pool> 创建命令池");
-
-            HRESULT hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                        IID_PPV_ARGS(&m_allocator));
-            dx12_utils::check_hresult(hr, "创建命令分配器");
         }
 
         ~dx12_command_pool() override {
-            print(MES::_log, "<DX12_Command_Pool> 销毁命令池");
+            print(MES::_log, "<DX12_Command_Pool> 销毁命令池，回收 {} 个命令分配器",
+                  m_allocator_pool.size());
         }
 
+        // 创建命令缓冲区：从池中复用空闲 ID3D12CommandAllocator（每个 buffer 独占，
+        // 避免多帧并行录制时共享 allocator 的 Reset 冲突；分配器在 command_buffer
+        // 析构时归还池内复用）
         std::unique_ptr<command_buffer> create_command_buffer() override {
-            return std::make_unique<dx12_command_buffer>(m_device, m_allocator.Get(), m_context);
+            ComPtr<ID3D12CommandAllocator> allocator;
+            if (!m_allocator_pool.empty()) {
+                allocator = std::move(m_allocator_pool.back());
+                m_allocator_pool.pop_back();
+            } else {
+                HRESULT hr = m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                              IID_PPV_ARGS(&allocator));
+                dx12_utils::check_hresult(hr, "创建命令分配器");
+            }
+
+            // 归还回调：command_buffer 析构时把 allocator 归还池（生命周期：池必须
+            // 比其创建的 buffer 存活更久——device 生命周期约束保证这一点）
+            auto self = this;
+            return std::make_unique<dx12_command_buffer>(
+                m_device, allocator.Get(), m_context,
+                [self, allocator]() { self->m_allocator_pool.push_back(allocator); });
         }
 
-        ID3D12CommandAllocator* get_allocator() const {
-            return m_allocator.Get();
+        // 空闲分配器数量（诊断/测试用）
+        size_t free_allocator_count() const {
+            return m_allocator_pool.size();
+        }
+
+        // 预分配命令分配器（可选：提前建好 N 个避免运行时创建开销）
+        void preallocate(size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                ComPtr<ID3D12CommandAllocator> allocator;
+                HRESULT hr = m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                              IID_PPV_ARGS(&allocator));
+                dx12_utils::check_hresult(hr, "预分配命令分配器");
+                m_allocator_pool.push_back(std::move(allocator));
+            }
         }
 
     private:
         ID3D12Device* m_device;
         dx12_context* m_context;
-        ComPtr<ID3D12CommandAllocator> m_allocator;
+        std::vector<ComPtr<ID3D12CommandAllocator>> m_allocator_pool;  ///< 空闲命令分配器池
     };
 
 }

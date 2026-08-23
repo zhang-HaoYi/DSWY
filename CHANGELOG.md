@@ -7,6 +7,19 @@
 
 ---
 
+## [RHI v1.3.0] - 2026-08-24
+
+### 🚀 DX12 基础组件补齐 + 异构交火（rhi/directx12）
+
+- **`dx12_shader_reflection.h`（新增）**：独立着色器反射封装，对齐 `gl_shader_reflector`，用 D3DReflect + ID3D11ShaderReflection 反射 HLSL 字节码，产出统一 `shader_reflection_data`（cbuffer→uniform_buffer、Texture→texture、RW*→storage_buffer、SV_* 签名→vertex/fragment 输入输出、push_constant_size）；`dx12_shader` 接入 `get_reflection()`/`get_compute_reflection()`；新增 `shader_reflection` 测试用例
+- **`dx12_vram_monitor.h`（新增）**：DXGI `IDXGIAdapter3::QueryVideoMemoryInfo` 显存监视，对齐 `gl_vram_monitor` 接口
+- **`dx12_command_pool` 多分配器改造**：命令池改为 `ID3D12CommandAllocator` 池化复用——每个 command_buffer 独占 allocator（消除多帧并行录制时共享 allocator 的 Reset 冲突），析构归还池内复用；新增 `preallocate()`/`free_allocator_count()`
+- **DX12 异构交火增强**（`dx12_explicit_multi_gpu`）：按「厂商+设备ID」分组检测异构设备组、每设备 node mask/command_queue/共享 fence、跨设备共享资源与 fence 创建/打开（CreateSharedHandle/OpenSharedHandle）、跨设备 wait/signal、按显存占比负载分配；`initialize_dx12_for_crossfire` 接入分组统计
+- **GL 端维持单显卡占位**：`gl_explicit_multi_gpu`/`gl_gpu_selector` 保持占位模拟，跨 GPU 共享明确告警不支持
+- ✅ **验证**：`test_rhi_dx12` 反射用例通过（4/6，另 2 例为既有 GLSL→HLSL 翻译器缺陷 X3000）；`test_dx12_buffer_pool` 4/4 通过；`test_rhi_opengl`/`test_rhi` 编译通过
+
+---
+
 ## [1.14.9] - 2026-08-24
 
 ### 🎨 终端 UI 默认主题向 OpenCode 靠拢 + 鼠标点击支持
@@ -229,7 +242,7 @@
 - `examples/ai_cli/main.cpp` 补齐训练任务管理、进程 IPC、日志解析、训练 API、终端 UI 前端
 - `examples/ai_cli/tools/CMakeLists.txt` 新增 tools 独立构建配置
 - `examples/ai_cli/CMakeLists.txt` 挂载 tools 子工程；链接由 `mylib_thread` 修正为 `mylib_runtime`
-- 开发重点调整：**暂时剥离网页 UI 组件，专注核心功能完善与优化**
+- 开发重点调整：**暂时剥离网页HTML开发，专注核心功能完善与优化**
 
 ---
 

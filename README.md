@@ -9,6 +9,13 @@
 
 ## 最新更新
 
+### [2026-08-24] - DX12 基础组件补齐 + 异构交火（RHI v1.3.0）
+- 🚀 **`dx12_shader_reflection.h`（新增）**：独立着色器反射，对齐 `gl_shader_reflector`，D3DReflect 反射 HLSL 字节码产出统一 `shader_reflection_data`；`dx12_shader` 接入 `get_reflection()`/`get_compute_reflection()`
+- 🚀 **`dx12_vram_monitor.h`（新增）**：DXGI QueryVideoMemoryInfo 显存监视，对齐 `gl_vram_monitor`
+- 🔄 **`dx12_command_pool` 多分配器改造**：allocator 池化复用、每 buffer 独占（消除并行录制 Reset 冲突），新增 `preallocate()`/`free_allocator_count()`
+- 🔄 **DX12 异构交火增强**：`dx12_explicit_multi_gpu` 按厂商+设备ID分组、每设备 node mask/queue/共享 fence、跨设备共享资源与 fence、跨设备 wait/signal、按显存负载分配；GL 端维持单显卡占位
+- ✅ **验证**：test_rhi_dx12 反射用例通过（4/6，另 2 例为既有 GLSL→HLSL 翻译器缺陷）；test_dx12_buffer_pool 4/4；test_rhi_opengl/test_rhi 编译通过
+
 ### [2026-08-23] - YOLOv8 yaml scales 变体加载与构建
 - 🚀 **yaml 加载器支持 scales 变体**：`load_config_from_yaml(path, variant)` 解析 `scales:` 命名变体映射（`n/s/m/l/x: [depth,width,max]`）与独立单一缩放（`[d,w,m]`），默认选第一个变体（保序）
 - 🚀 **构建传参支持变体选择**：`build_from_config`/`init_from_config` 新增 `variant_name` 参数，`build_backbone`/`build_head` 经 `scale_ch`/`scale_depth` 应用宽度/深度缩放（通道对齐 8 倍、上限 max_channels）

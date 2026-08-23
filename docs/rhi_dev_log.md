@@ -326,9 +326,49 @@ D3D12 调试层无任何 validation error。
 
 ---
 
-## DX12 显存缓冲池落地（2026-08-21，T14）
+## DX12 基础组件补齐 + 异构交火（2026-08-24，RHI v1.3.0）
 
 ### 背景
+
+以 DX12 为完整参考模板盘点 GL/DX 两端基础组件：DX 缺「独立着色器反射」「显存监视器」（GL 有而 DX 无）；命令池为单一 allocator 全局共享（多帧并行录制冲突）；多 GPU 交火仅有共享资源骨架（无真异构分组/node mask/跨设备同步/负载分配）。按用户要求「DX 用 DX 写法完成、差异用 RHI 抽象接口抹平」。
+
+### 1. dx12_shader_reflection.h（新增）
+
+- 对齐 `gl_shader_reflector`：D3DReflect + ID3D11ShaderReflection 反射 HLSL 字节码，产出统一 `shader_reflection_data`
+- CBV（cbuffer）→ uniform_buffer_info（含成员 offset/type/array_size）；SRV（Texture）→ texture_info；UAV（RWStructuredBuffer/RWByteAddressBuffer）→ storage_buffer_info；RWTexture → images；SV_* 签名 → vertex_inputs/fragment_outputs（跳过系统值，对齐 GL 的 gl_ 过滤）；单 cbuffer 大小作为 push_constant_size
+- `dx12_shader` 接入 `get_reflection()`（全阶段合并）/ `get_compute_reflection()`（仅计算阶段）
+- 测试：`test_rhi_dx12` 新增 `shader_reflection` 用例（cbuffer 成员/绑定/大小、storage buffer 绑定、find_storage_buffer），通过
+
+### 2. dx12_vram_monitor.h（新增）
+
+- 对齐 `gl_vram_monitor` 接口：`query_usage(total, used)` / `total_bytes()` / `used_bytes()` / `available()`
+- DXGI 1.6 `IDXGIAdapter3::QueryVideoMemoryInfo`（LOCAL 段），适配器选显存最大的非软件卡（与 GL 回退路径选择一致）；header-only 惰性初始化
+
+### 3. dx12_command_pool 多分配器改造
+
+- 原：池持单个 `ID3D12CommandAllocator`，所有 command_buffer 共享 → 多帧并行录制时 allocator Reset 与未完成 command list 冲突
+- 现：池持空闲 allocator 池，每 buffer 独占一个（`create_command_buffer` 从池取/新建），buffer 析构经 `on_destroy` 回调归还池内复用；新增 `preallocate(n)` / `free_allocator_count()`
+- 生命周期：池必须比其创建的 buffer 存活更久（device 生命周期约束保证）
+
+### 4. DX12 异构交火增强（dx12_explicit_multi_gpu）
+
+- `linked_gpu_group` 扩展：每设备 node_masks/fences/fence_values/device_names，`device_count()`/`is_single()`
+- `detect_linked_groups()`：按「厂商 + 设备ID」分组（同型号可交火），每组异构设备各自创建 device/command_queue/共享 fence，分配 node mask（位索引=组内设备序）；单设备退化为单卡组
+- 跨设备共享：`create_shared_resource/open_shared_resource`（共享堆 + 共享句柄）、`create_shared_fence/open_shared_fence`
+- 跨设备同步：`wait_device_fence/signal_device_fence/wait_for_other_device`（从设备队列 Wait 主设备 fence）
+- 负载分配：`distribute_work_by_vram(total_units)` 按显存占比切分（未知显存均分，最后设备承接余量）
+- `initialize_dx12_for_crossfire` 接入分组统计输出
+- GL 端（gl_explicit_multi_gpu）维持单显卡占位：跨 GPU 共享/交火明确告警不支持
+
+### 验证
+
+- `test_rhi_dx12`：反射用例通过；4/6（另 2 例 vector_add/grayscale 为既有 GLSL→HLSL 翻译器缺陷 X3000，与本次无关）
+- `test_dx12_buffer_pool`：4/4 通过（命令池改造未破坏缓冲池路径）
+- `test_rhi_opengl` / `test_rhi`：编译通过（DX 改动不引入 GL 回归）
+
+---
+
+## DX12 显存缓冲池落地（2026-08-21，T14）
 
 GL 侧 `gl_buffer_pool` 已完整实现 `rhi::buffer_pool` 统一接口（分桶/LRU/溢出卸载），AI 训练 GL 路径受益。DX12 侧此前是占位（acquire 返回空缓冲并告警，回退直接创建）。AI 模块最终接入 DX12，需要 DX12 侧真正实现同一接口。
 

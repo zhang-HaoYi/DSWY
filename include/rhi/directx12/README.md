@@ -142,6 +142,36 @@ class dx12_staging_buffer : public buffer {
 - `stats_summary()`：`created/reused/pending/free/bytes` 摘要串
 - 接入：`gpu_backend::initialize` directx12 分支创建池并 `set_pool_linkage`（与 GL 分支对称）
 
+### 7. dx12_shader_reflection - 着色器反射独立封装
+
+对齐 `gl_shader_reflector` 的职责，用 D3DReflect + ID3D11ShaderReflection 反射 HLSL 字节码，
+产出统一 `shader_reflection_data`（cbuffer → uniform_buffer、Texture → texture、RW* → storage buffer、
+SV_* 签名 → vertex/fragment 输入输出、push_constant_size）。
+
+`dx12_shader` 提供 `get_reflection()`（全阶段合并）与 `get_compute_reflection()`（仅计算阶段）。
+
+### 8. dx12_vram_monitor - 显存监视器
+
+对齐 `gl_vram_monitor` 的接口，用 DXGI 1.4 `IDXGIAdapter3::QueryVideoMemoryInfo`（LOCAL 段）
+查询显存总量/当前使用量；适配器选显存最大的非软件卡。供训练健康输出、显存告警独立使用。
+
+### 9. dx12_command_pool - 多分配器命令池
+
+命令池持有空闲 `ID3D12CommandAllocator` 池：每个 command_buffer 独占一个 allocator（避免多帧
+并行录制时共享 allocator 的 Reset 冲突），析构时归还池内复用；提供 `preallocate(n)` 预分配与
+`free_allocator_count()` 诊断。
+
+### 10. dx12 异构交火（multi-GPU crossfire）
+
+`dx12_explicit_multi_gpu` 提供异构设备交火能力：
+- `detect_linked_groups()`：按「厂商 + 设备 ID」分组，每组异构设备各自创建 device/command_queue/
+  共享 fence，并分配 node mask（单设备退化为单卡组）
+- 跨 GPU 共享：`create_shared_resource/open_shared_resource`（共享堆 + 共享句柄）、
+  `create_shared_fence/open_shared_fence`（跨设备 fence 同步）
+- 跨设备依赖：`wait_device_fence/signal_device_fence/wait_for_other_device`
+- 负载分配：`distribute_work_by_vram`（按显存占比切分工作单元）
+- GL 端（`gl_explicit_multi_gpu`）维持单显卡占位（不支持跨 GPU 共享，明确告警）
+
 ---
 
 ## 使用示例

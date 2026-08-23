@@ -342,7 +342,7 @@ inline bool gpu_forward_dispatcher::precompile_shaders() {
         {3, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
     };
     
-    std::string src = shaders::get_conv2d_forward_shader();
+    std::string src = shaders::get_conv2d_forward_shader(backend_type_);
     
     rhi::compute_shader_config config;
     config.shader_source = src;
@@ -447,7 +447,7 @@ inline result<void> gpu_forward_dispatcher::dispatch_conv2d_forward(
     
     // from_global(全局线程数, local_size) 自动算 group_count = ceil(global/local)
     // 一次 dispatch 覆盖整个 batch（z 维 = batch*OC，shader 内 b=z/OC, oc=z%OC）
-    auto ok = execute_shader(shaders::get_conv2d_forward_shader(), "conv2d_forward",
+    auto ok = execute_shader(shaders::get_conv2d_forward_shader(backend_type_), "conv2d_forward",
         {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
          static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
          static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
@@ -561,7 +561,7 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_direct
     gpu_tensor& b_mut = const_cast<gpu_tensor&>(bias);
     gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
     
-    auto ok = execute_shader(shaders::get_conv2d_forward_shader(), "conv2d_forward",
+    auto ok = execute_shader(shaders::get_conv2d_forward_shader(backend_type_), "conv2d_forward",
         {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
          static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
          static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
@@ -642,7 +642,7 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_tiled_
         {1, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
     };
     for (const auto& t : tiles) {
-        auto ok = execute_shader(shaders::get_conv2d_im2col_shader(), "conv2d_im2col",
+        auto ok = execute_shader(shaders::get_conv2d_im2col_shader(backend_type_), "conv2d_im2col",
             {static_cast<uint32_t>(in_channels), static_cast<uint32_t>(K),
              static_cast<uint32_t>(height), static_cast<uint32_t>(width),
              static_cast<uint32_t>(out_height), static_cast<uint32_t>(out_width),
@@ -670,7 +670,7 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_tiled_
     };
     const uint32_t has_bias = (bias.element_count > 0 || !bias.host_data.empty()) ? 1u : 0u;
     for (const auto& t : tiles) {
-        auto ok = execute_shader(shaders::get_conv2d_gemm_tiled_shader(), "conv2d_gemm_tiled",
+        auto ok = execute_shader(shaders::get_conv2d_gemm_tiled_shader(backend_type_), "conv2d_gemm_tiled",
             {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(s_total),
              static_cast<uint32_t>(col_rows),
              t.offset, t.count, has_bias, static_cast<uint32_t>(plane)},
@@ -760,7 +760,7 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_fused_
     uint32_t eps_bits;
     memcpy(&eps_bits, &epsilon, sizeof(float));
 
-    auto ok = execute_shader(shaders::get_conv2d_forward_fused_shader(), "conv2d_forward_fused",
+    auto ok = execute_shader(shaders::get_conv2d_forward_fused_shader(backend_type_), "conv2d_forward_fused",
         {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
          static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
          static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
@@ -799,7 +799,7 @@ inline result<void> gpu_forward_dispatcher::dispatch_activation_gpu(
         {0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
     };
     
-    auto ok = execute_shader(shaders::get_activation_forward_shader(), "activation_forward",
+    auto ok = execute_shader(shaders::get_activation_forward_shader(backend_type_), "activation_forward",
         {static_cast<uint32_t>(elem_count), static_cast<uint32_t>(act_type), 0u, 0u},
         bindings,
         {&tensor},
@@ -833,7 +833,7 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_maxpool_forward_gpu(
 
     gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
 
-    auto ok = execute_shader(shaders::get_maxpool_forward_shader(), "maxpool_forward",
+    auto ok = execute_shader(shaders::get_maxpool_forward_shader(backend_type_), "maxpool_forward",
         {static_cast<uint32_t>(channels), static_cast<uint32_t>(in_h),
          static_cast<uint32_t>(in_w), static_cast<uint32_t>(out_h),
          static_cast<uint32_t>(out_w), static_cast<uint32_t>(pool_size),
@@ -876,7 +876,7 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_concat2_forward_gpu(
     gpu_tensor& in0_mut = const_cast<gpu_tensor&>(input0);
     gpu_tensor& in1_mut = const_cast<gpu_tensor&>(input1);
 
-    auto ok = execute_shader(shaders::get_concat_forward_shader(), "concat2_forward",
+    auto ok = execute_shader(shaders::get_concat_forward_shader(backend_type_), "concat2_forward",
         {static_cast<uint32_t>(output_size), static_cast<uint32_t>(h),
          static_cast<uint32_t>(w), static_cast<uint32_t>(c0),
          static_cast<uint32_t>(c1), static_cast<uint32_t>(batch)},
@@ -920,7 +920,7 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_elementwise_add_gpu(
     gpu_tensor& a_mut = const_cast<gpu_tensor&>(a);
     gpu_tensor& b_mut = const_cast<gpu_tensor&>(b);
 
-    auto ok = execute_shader(shaders::get_elementwise_add_shader(), "elementwise_add_gpu",
+    auto ok = execute_shader(shaders::get_elementwise_add_shader(backend_type_), "elementwise_add_gpu",
         {static_cast<uint32_t>(output_size)},
         bindings,
         {&a_mut, &b_mut, &output_buf},
@@ -954,7 +954,7 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_upsample_forward_gpu(
 
     gpu_tensor& in_mut = const_cast<gpu_tensor&>(input);
 
-    auto ok = execute_shader(shaders::get_upsample_forward_shader(), "upsample_forward",
+    auto ok = execute_shader(shaders::get_upsample_forward_shader(backend_type_), "upsample_forward",
         {static_cast<uint32_t>(channels), static_cast<uint32_t>(in_h),
          static_cast<uint32_t>(in_w), static_cast<uint32_t>(out_h),
          static_cast<uint32_t>(out_w), static_cast<uint32_t>(scale_factor),
@@ -1050,7 +1050,7 @@ gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
     // 分块 dispatch GEMM-only shader
     auto dispatch_gemm_only_tiled = [&](gpu_tensor& gemm_out) -> result<void> {
         for (const auto& t : z_tiles) {
-            auto ok = execute_shader(shaders::get_conv2d_gemm_only_dual_output_shader(), "conv2d_gemm_only_dual_output",
+            auto ok = execute_shader(shaders::get_conv2d_gemm_only_dual_output_shader(backend_type_), "conv2d_gemm_only_dual_output",
                 {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
                  static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
                  static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
@@ -1091,7 +1091,7 @@ gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
             {6, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
         };
         for (const auto& t : z_tiles) {
-            auto ok = execute_shader(shaders::get_conv2d_bn_act_fused_shader(), "conv2d_bn_act_fused",
+            auto ok = execute_shader(shaders::get_conv2d_bn_act_fused_shader(backend_type_), "conv2d_bn_act_fused",
                 {static_cast<uint32_t>(out_channels),
                  static_cast<uint32_t>(out_height),
                  static_cast<uint32_t>(out_width),
@@ -1155,7 +1155,7 @@ gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
         gpu_tensor& mean_mut = const_cast<gpu_tensor&>(mean);
         gpu_tensor& var_mut = const_cast<gpu_tensor&>(var);
         for (const auto& t : z_tiles) {
-            auto ok = execute_shader(shaders::get_conv2d_forward_fused_dual_output_shader(), "conv2d_forward_fused_dual_output",
+            auto ok = execute_shader(shaders::get_conv2d_forward_fused_dual_output_shader(backend_type_), "conv2d_forward_fused_dual_output",
                 {static_cast<uint32_t>(out_channels), static_cast<uint32_t>(in_channels),
                  static_cast<uint32_t>(kernel_size), static_cast<uint32_t>(out_height),
                  static_cast<uint32_t>(out_width), static_cast<uint32_t>(height),
@@ -1216,7 +1216,7 @@ gpu_forward_dispatcher::dispatch_batch_stats_forward(
     gpu_tensor& std_mut = const_cast<gpu_tensor&>(std_dev_out);
     gpu_tensor& norm_mut = const_cast<gpu_tensor&>(normalized_out);
 
-    auto ok = execute_shader(shaders::get_batch_stats_forward_shader(), "batch_stats_forward",
+    auto ok = execute_shader(shaders::get_batch_stats_forward_shader(backend_type_), "batch_stats_forward",
         {static_cast<uint32_t>(num_features), static_cast<uint32_t>(element_count),
          static_cast<uint32_t>(spatial_size), static_cast<uint32_t>(batch_size), eps_bits},
         bindings,
@@ -1258,7 +1258,7 @@ gpu_forward_dispatcher::dispatch_bn_output_gpu(
     gpu_tensor& beta_mut = const_cast<gpu_tensor&>(beta);
     gpu_tensor& out_mut = const_cast<gpu_tensor&>(output);
 
-    auto ok = execute_shader(shaders::get_bn_output_shader(), "bn_output",
+    auto ok = execute_shader(shaders::get_bn_output_shader(backend_type_), "bn_output",
         {static_cast<uint32_t>(num_features), static_cast<uint32_t>(element_count),
          static_cast<uint32_t>(spatial_size)},
         bindings,

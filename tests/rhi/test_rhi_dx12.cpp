@@ -7,6 +7,7 @@
 #include "rhi/context.h"
 #include "rhi/compute_shader.h"
 #include "rhi/backend_registry.h"
+#include "rhi/directx12/dx12_shader.h"
 #include "message/print.hpp"
 
 #include <cmath>
@@ -327,6 +328,70 @@ DEBUG_TEST_F(dx12_compute_fixture, upload_download_roundtrip) {
     // 验证
     for (uint32_t i = 0; i < count; ++i) {
         DEBUG_EXPECT_FLOAT_EQ(dst[i], src[i], 1e-5f);
+    }
+}
+
+// ==============================================================================
+// 测试：着色器反射（dx12_shader_reflector，独立封装）
+// 验证 cbuffer → uniform_buffer_info、RWStructuredBuffer → storage_buffer_info、
+// push_constant_size 的反射结果
+// ==============================================================================
+DEBUG_TEST_F(dx12_compute_fixture, shader_reflection) {
+    // 带 cbuffer + 3 个 UAV 的计算着色器（与 direct_hlsl 同构）
+    auto shader = device_->create_shader(R"(
+cbuffer Constants {
+    uint element_count;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+}
+
+RWStructuredBuffer<float> InputA : register(u0);
+RWStructuredBuffer<float> InputB : register(u1);
+RWStructuredBuffer<float> Output : register(u2);
+
+[numthreads(256, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint idx = tid.x;
+    if (idx >= element_count) return;
+    Output[idx] = InputA[idx] + InputB[idx];
+}
+)", "main");
+    DEBUG_ASSERT_TRUE(shader != nullptr);
+
+    auto* dx12_sh = dynamic_cast<rhi::directx12::dx12_shader*>(shader.get());
+    DEBUG_ASSERT_TRUE(dx12_sh != nullptr);
+
+    auto reflection = dx12_sh->get_compute_reflection();
+
+    // cbuffer Constants → uniform_buffer_info（binding=0, size=16）
+    DEBUG_ASSERT_TRUE(reflection.uniform_buffers.size() == 1);
+    if (reflection.uniform_buffers.size() == 1) {
+        const auto& ub = reflection.uniform_buffers[0];
+        DEBUG_EXPECT_EQ(ub.name, std::string("Constants"));
+        DEBUG_EXPECT_EQ(ub.binding, 0u);
+        DEBUG_EXPECT_EQ(ub.size, 16u);
+        // element_count 成员偏移 0，类型 uint
+        DEBUG_ASSERT_TRUE(!ub.members.empty());
+        if (!ub.members.empty()) {
+            DEBUG_EXPECT_EQ(ub.members[0].name, std::string("element_count"));
+            DEBUG_EXPECT_EQ(ub.members[0].offset, 0u);
+        }
+    }
+
+    // push_constant_size = cbuffer 大小
+    DEBUG_EXPECT_EQ(reflection.push_constant_size, 16u);
+
+    // 3 个 RWStructuredBuffer → storage_buffer_info
+    DEBUG_EXPECT_EQ(reflection.storage_buffers.size(), 3u);
+    DEBUG_EXPECT_EQ(reflection.storage_buffers[2].name, std::string("Output"));
+    DEBUG_EXPECT_EQ(reflection.storage_buffers[2].binding, 2u);
+
+    // find_storage_buffer 便捷查询
+    const auto* found = reflection.find_storage_buffer("Output");
+    DEBUG_ASSERT_TRUE(found != nullptr);
+    if (found) {
+        DEBUG_EXPECT_EQ(found->binding, 2u);
     }
 }
 
