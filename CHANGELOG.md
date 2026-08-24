@@ -12,6 +12,7 @@
 ### 🎨 ai_cli 训练参数页原生控件重写 + 多项修正（示例）
 
 - **训练参数页原生控件重写**（main.cpp `frontend_send_train`）：自绘参数列表改为 `terminal_panel` + `terminal_label` 行 + `terminal_button` + `terminal_popup_menu` 原生控件（shared_ptr 统一持有实例）；**完整鼠标支持**：悬停高亮（MOUSE_MOVED→move）、**点击参数行直接编辑**（不再先选后回车）、点击底部按钮直接触发、滚轮滚动
+- **修复参数页布局（按钮不可见 + 画面撕裂）**：操作按钮不再紧贴终端底部（原 `term_h-3` 被 conhost 末行裁剪遮挡），改为仿主页面风格用 `content_rect()` 定位、固定于 3/5 高度处，始终可见；循环内补 `panel.update(delta_ms)` 驱动按钮补间动画，消除渲染撕裂
 - **修复底部操作行不可见 bug**：原 `op_y < term_h - 4` 条件恒 false，导致「▶ 开始训练」「← 返回主菜单」两个标识从不绘制（即此前界面上"看不见的两个标识"）；改用原生按钮控件后始终可见
 - **移除 `num_classes` 参数**：由模型 yaml / 数据集内涵决定，无需用户配置（同步清理提交 body 的数值字段分支）
 - **`dataset_path` 默认值**：空 → `res/datasets/puss-anime.ndjson`（对齐 `tools/res/datasets/` 下示例数据集，train_models 工作目录为 tools/）

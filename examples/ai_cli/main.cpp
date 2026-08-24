@@ -1459,15 +1459,8 @@ static void frontend_send_train(uint16_t port) {
     btn_start->set_on_click([&]() { start_training = true; });
     btn_back->set_on_click([&]() { back_requested = true; });
 
-    // 命中参数行索引（body 区内，考虑滚动窗口），未命中返回 -1
-    auto hit_row_index = [&](int my) -> int {
-        const int body_y = 2;
-        const int btn_y  = (std::max)(body_y + 1, term_h - 3);
-        const int vis    = (std::max)(1, btn_y - body_y);
-        if (my < body_y || my >= body_y + vis) return -1;
-        int idx = top + (my - body_y);
-        return (idx < (int)keys.size()) ? idx : -1;
-    };
+    // 帧间隔（驱动按钮/进度动画）
+    auto frame_start = std::chrono::steady_clock::now();
 
     while (g_running && !start_training && !back_requested) {
         // 终端尺寸检测：变化则重建画布
@@ -1479,24 +1472,33 @@ static void frontend_send_train(uint16_t port) {
             std::cout << "\033[2J\033[H" << std::flush;
         }
 
+        auto frame_end = std::chrono::steady_clock::now();
+        int delta_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 frame_end - frame_start).count();
+        frame_start = frame_end;
+
         cvs.clear();
 
-        // ---- 布局：面板铺满全屏，参数行自顶向下，底部两行操作按钮 ----
+        // ---- 布局：仿主页面风格，用 content_rect 定位，按钮固定在中下部（不贴底） ----
+        // 面板铺满全屏（含边框）；参数列表位于上半区，两个操作按钮固定于 3/5 高度处，
+        // 使其始终可见且不被终端底部裁剪遮挡
         panel.set_bounds({0, 0, term_w, term_h});
-        const int body_y = 2;                                   // 首个参数行 y
-        const int btn_y  = (std::max)(body_y + 1, term_h - 3);  // 「开始训练」按钮 y
-        const int vis    = (std::max)(1, btn_y - body_y);       // 可见参数行数
+        const auto content = panel.content_rect();              // 扣除边框的内容区
+        const int list_top = content.y + 1;                     // 首个参数行（标题下方）
+        const int btn_y    = (std::max)(list_top + 2,
+                                        content.y + (content.height * 3) / 5);
+        const int vis      = (std::max)(1, btn_y - list_top - 1);  // 参数可见行数（按钮前留空一行）
         // 滚动窗口：保证 focus 可见
         if (focus < top) top = focus;
         if (focus >= top + vis) top = focus - vis + 1;
         top = (std::clamp)(top, 0, (std::max)(0, (int)keys.size() - vis));
 
-        const int max_w = (std::max)(1, term_w - 2);
+        const int max_w = (std::max)(1, content.width - 2);
         for (int i = 0; i < (int)keys.size(); ++i) {
             auto& lbl = rows[i];
             if (i < top || i >= top + vis) { lbl->set_visible(false); continue; }
             lbl->set_visible(true);
-            lbl->set_bounds({1, body_y + (i - top), max_w, 1});
+            lbl->set_bounds({content.x + 1, list_top + (i - top), max_w, 1});
             std::string text = param_label(keys[i], params[keys[i]]);
             if ((int)text.size() > max_w) text.resize(max_w);
             lbl->set_text(text);
@@ -1510,12 +1512,14 @@ static void frontend_send_train(uint16_t port) {
             }
         }
 
-        // 底部操作按钮
-        btn_start->set_bounds({1, btn_y,     max_w, 1});
-        btn_back ->set_bounds({1, btn_y + 1, max_w, 1});
+        // 操作按钮：固定于中下部（btn_y / btn_y+1），始终可见
+        btn_start->set_bounds({content.x + 1, btn_y,     max_w, 1});
+        btn_back ->set_bounds({content.x + 1, btn_y + 1, max_w, 1});
         btn_start->set_text("▶ 开始训练");
         btn_back ->set_text("← 返回主菜单");
 
+        // 更新动画（按钮按下补间）并渲染
+        panel.update(delta_ms);
         panel.render(cvs);
         // 若 device 弹窗打开，叠加绘制在最上层
         if (device_popup.is_showing()) device_popup.render(cvs);
@@ -1549,14 +1553,20 @@ static void frontend_send_train(uint16_t port) {
                 device_popup.handle_mouse(m.x, m.y, pressed);
             } else if (m.type == ui::terminal::terminal_mouse_event::kind::move) {
                 // 悬停：命中参数行 → 临时高亮（不改变选中）
-                hover = hit_row_index(m.y);
+                hover = -1;
+                if (m.y >= list_top && m.y < list_top + vis) {
+                    int idx = top + (m.y - list_top);
+                    if (idx >= 0 && idx < (int)keys.size()) hover = idx;
+                }
             } else if (m.type == ui::terminal::terminal_mouse_event::kind::press &&
                        m.button == 1) {
-                // 左键点击：命中参数行 → 立即编辑；命中底部按钮 → 直接触发
-                int idx = hit_row_index(m.y);
-                if (idx >= 0) {
-                    focus = idx;
-                    edit_param(idx);       // 点击行直接编辑（不再先选后回车）
+                // 左键点击：命中参数行 → 立即编辑；命中操作按钮 → 直接触发
+                if (m.y >= list_top && m.y < list_top + vis) {
+                    int idx = top + (m.y - list_top);
+                    if (idx >= 0 && idx < (int)keys.size()) {
+                        focus = idx;
+                        edit_param(idx);       // 点击行直接编辑（不再先选后回车）
+                    }
                 } else if (m.y == btn_y) {
                     btn_start->trigger();  // 点击「开始训练」
                     break;
