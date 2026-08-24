@@ -1394,201 +1394,61 @@ static void frontend_send_train(uint16_t port) {
         return key + " = " + val;
     };
 
-    // ===== 原生控件参数编辑页（terminal_panel + label 行 + button + popup_menu） =====
-    // 参数行用 terminal_label 渲染，支持鼠标悬停高亮、点击行直接编辑、滚轮滚动；
-    // 底部两个 terminal_button 支持鼠标点击直接触发「开始训练 / 返回主菜单」；
-    // device 等枚举参数用 terminal_popup_menu 弹出可选值，其余参数用 input_text 模态输入。
-
-    // 参数有序键数组（保持 map 的字典序，用于上下导航）
+    // ===== 参数编辑页：直接用库原生 interactive_menu（原生鼠标悬停/点击 + 键盘定位） =====
+    // interactive_menu.run() 自含全屏循环，原生处理方向键 ↑↓ / 回车 / Esc，
+    // 以及鼠标悬停高亮、左键选中、右键取消、滚轮滚动。参数行与「开始训练」
+    // 「返回主菜单」均作为菜单文本项渲染——彻底避免手写鼠标定位与自然键盘
+    // 焦点偏移的冲突，且两个操作项天然可见（不再依赖按钮行布局）。
     std::vector<std::string> keys;
     keys.reserve(params.size());
     for (const auto& [k, v] : params) keys.push_back(k);
 
-    auto& ui_man = ui::terminal::terminal_ui_manager::instance();
-    ui_man.enable_raw_mode();
-    int term_w = ui_man.get_terminal_width();
-    int term_h = ui_man.get_terminal_height();
-    ui::terminal::canvas cvs(term_w, term_h);
+    // 特殊操作项 id（不与参数索引 0..N-1 冲突）
+    constexpr int ID_START = -1;   // 「开始训练」
+    constexpr int ID_BACK  = -2;   // 「返回主菜单」
 
-    // ---- 原生控件构建 ----
-    // 注意：子控件须用 shared_ptr 统一持有同一实例（panel 的 add_child 只存指针不复制），
-    // 否则后续 set_bounds/set_text 只改局部副本，panel 渲染的是拷贝对象 → 空白
-    std::vector<std::shared_ptr<ui::terminal::terminal_label>> rows;
-    rows.reserve(keys.size());
-    for (size_t i = 0; i < keys.size(); ++i)
-        rows.push_back(std::make_shared<ui::terminal::terminal_label>());
-
-    auto btn_start = std::make_shared<ui::terminal::terminal_button>();
-    auto btn_back  = std::make_shared<ui::terminal::terminal_button>();
-
-    ui::terminal::terminal_panel panel;
-    panel.set_title("训练参数配置");
-    for (auto& r : rows) panel.add_child(r);
-    panel.add_child(btn_start);
-    panel.add_child(btn_back);
-
-    ui::terminal::terminal_popup_menu device_popup;    // device 参数弹窗
-
-    // 编辑指定参数行（device 弹菜单，其余模态输入框）
+    // 编辑指定参数：device 用二级菜单选择，其余参数用模态输入框
     auto edit_param = [&](int idx) {
         const std::string& key = keys[idx];
         if (key == "device") {
             const std::vector<std::string> options = {"cpu", "rhi-gl", "rhi-dx"};
-            device_popup.clear_items();
-            for (const auto& opt : options) {
-                device_popup.add_item(opt, [&, keyv = key, val = opt]() { params[keyv] = val; });
-            }
-            // 让弹窗选中项对齐当前值
+            ui::interactive_menu dm;
+            dm.set_title("选择训练设备");
+            for (int oi = 0; oi < (int)options.size(); ++oi)
+                dm.add_item({oi, options[oi]});
             int cur = 0;
             for (size_t oi = 0; oi < options.size(); ++oi)
                 if (params[key] == options[oi]) { cur = (int)oi; break; }
-            device_popup.set_selected_index(cur);
-            device_popup.show((std::max)(1, term_w / 2 - 8), (std::max)(2, term_h / 2 - 3));
+            dm.set_selected_index(cur);
+            auto dr = dm.run();
+            if (dr.action == ui::menu_action::selected && dr.selected_id >= 0)
+                params[key] = options[dr.selected_id];
         } else {
             std::string new_val = ui::terminal::input_text("编辑 " + key, params[key]);
             if (!new_val.empty()) params[key] = new_val;
         }
     };
 
-    int focus = 0;         // 键盘选中行（keys.size() 表示底部「开始训练」虚拟项）
-    int hover = -1;        // 鼠标悬停行（临时高亮，不改变选中）
-    int top = 0;           // 可见窗口起点（滚轮滚动）
-    bool start_training = false;
-    bool back_requested = false;
+    bool started = false;
+    while (g_running) {
+        // 每轮重建菜单：参数值即时反映最新状态
+        ui::interactive_menu menu;
+        menu.set_title("训练参数配置");
+        menu.set_subtitle("↑/↓ 或鼠标选择，Enter 编辑参数或执行操作，Esc 返回");
+        menu.set_footer("鼠标悬停即高亮选中；滚轮滚动更多参数");
+        for (int i = 0; i < (int)keys.size(); ++i)
+            menu.add_item({i, param_label(keys[i], params[keys[i]])});
+        menu.add_item({ID_START, "开始训练"});
+        menu.add_item({ID_BACK,  "返回主菜单"});
 
-    btn_start->set_on_click([&]() { start_training = true; });
-    btn_back->set_on_click([&]() { back_requested = true; });
-
-    // 帧间隔（驱动按钮/进度动画）
-    auto frame_start = std::chrono::steady_clock::now();
-
-    while (g_running && !start_training && !back_requested) {
-        // 终端尺寸检测：变化则重建画布
-        if (ui_man.check_terminal_resize() ||
-            term_w != ui_man.get_terminal_width() || term_h != ui_man.get_terminal_height()) {
-            term_w = ui_man.get_terminal_width();
-            term_h = ui_man.get_terminal_height();
-            cvs = ui::terminal::canvas(term_w, term_h);
-            std::cout << "\033[2J\033[H" << std::flush;
-        }
-
-        auto frame_end = std::chrono::steady_clock::now();
-        int delta_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 frame_end - frame_start).count();
-        frame_start = frame_end;
-
-        cvs.clear();
-
-        // ---- 布局：仿主页面风格，用 content_rect 定位，按钮固定在中下部（不贴底） ----
-        // 面板铺满全屏（含边框）；参数列表位于上半区，两个操作按钮固定于 3/5 高度处，
-        // 使其始终可见且不被终端底部裁剪遮挡
-        panel.set_bounds({0, 0, term_w, term_h});
-        const auto content = panel.content_rect();              // 扣除边框的内容区
-        const int list_top = content.y + 1;                     // 首个参数行（标题下方）
-        const int btn_y    = (std::max)(list_top + 2,
-                                        content.y + (content.height * 3) / 5);
-        const int vis      = (std::max)(1, btn_y - list_top - 1);  // 参数可见行数（按钮前留空一行）
-        // 滚动窗口：保证 focus 可见
-        if (focus < top) top = focus;
-        if (focus >= top + vis) top = focus - vis + 1;
-        top = (std::clamp)(top, 0, (std::max)(0, (int)keys.size() - vis));
-
-        const int max_w = (std::max)(1, content.width - 2);
-        for (int i = 0; i < (int)keys.size(); ++i) {
-            auto& lbl = rows[i];
-            if (i < top || i >= top + vis) { lbl->set_visible(false); continue; }
-            lbl->set_visible(true);
-            lbl->set_bounds({content.x + 1, list_top + (i - top), max_w, 1});
-            std::string text = param_label(keys[i], params[keys[i]]);
-            if ((int)text.size() > max_w) text.resize(max_w);
-            lbl->set_text(text);
-            // 高亮：键盘选中(focus)或鼠标悬停(hover)
-            if (i == focus || i == hover) {
-                lbl->set_background_color(ui::terminal::colors::opencode::accent);
-                lbl->set_text_color(ui::terminal::colors::opencode::bg);
-            } else {
-                lbl->set_background_color(ui::terminal::terminal_color::default_color());
-                lbl->set_text_color(ui::terminal::colors::opencode::fg);
-            }
-        }
-
-        // 操作按钮：固定于中下部（btn_y / btn_y+1），始终可见
-        // 注意：文字勿加 ▶/● 等双宽或 Emoji 字符——控制台字体下 draw_button
-        // 按字符宽度裁剪会导致整行异常消失（此前 "▶ 开始训练" 那行不可见）
-        btn_start->set_bounds({content.x + 1, btn_y,     max_w, 1});
-        btn_back ->set_bounds({content.x + 1, btn_y + 1, max_w, 1});
-        btn_start->set_text("[ 开始训练 ]");
-        btn_back ->set_text("[ 返回主菜单 ]");
-
-        // 更新动画（按钮按下补间）并渲染
-        panel.update(delta_ms);
-        panel.render(cvs);
-        // 若 device 弹窗打开，叠加绘制在最上层
-        if (device_popup.is_showing()) device_popup.render(cvs);
-
-        cvs.render_at(0, 0);
-
-        // ---- 非阻塞输入分发（键盘 + 鼠标悬停/点击/滚轮） ----
-        auto ev = ui_man.poll_event_nowait();
-        if (ev.type == ui::terminal::input_event::kind::key) {
-            int k = ev.key;
-            if (device_popup.is_showing()) {
-                // 弹窗优先消费按键（上下选择 / 回车确认 / Esc 关闭）
-                device_popup.handle_key(k);
-            } else if (k == ui::terminal::key::up) {
-                --focus; if (focus < 0) focus = (int)keys.size();
-            } else if (k == ui::terminal::key::down) {
-                ++focus; if (focus > (int)keys.size()) focus = 0;
-            } else if (k == '\r' || k == '\n') {
-                if (focus == (int)keys.size()) { btn_start->trigger(); break; }
-                else edit_param(focus);
-            } else if (k == '\x1b') {
-                // Esc：返回主菜单（放弃改动）
-                back_requested = true;
-                break;
-            }
-        } else if (ev.type == ui::terminal::input_event::kind::mouse) {
-            const auto& m = ev.mouse;
-            if (device_popup.is_showing()) {
-                // 弹窗优先消费鼠标（点击选中项 / 滚轮滚动）
-                bool pressed = (m.type == ui::terminal::terminal_mouse_event::kind::press);
-                device_popup.handle_mouse(m.x, m.y, pressed);
-            } else if (m.type == ui::terminal::terminal_mouse_event::kind::move) {
-                // 悬停：命中参数行 → 临时高亮（不改变选中）
-                hover = -1;
-                if (m.y >= list_top && m.y < list_top + vis) {
-                    int idx = top + (m.y - list_top);
-                    if (idx >= 0 && idx < (int)keys.size()) hover = idx;
-                }
-            } else if (m.type == ui::terminal::terminal_mouse_event::kind::press &&
-                       m.button == 1) {
-                // 左键点击：命中参数行 → 立即编辑；命中操作按钮 → 直接触发
-                if (m.y >= list_top && m.y < list_top + vis) {
-                    int idx = top + (m.y - list_top);
-                    if (idx >= 0 && idx < (int)keys.size()) {
-                        focus = idx;
-                        edit_param(idx);       // 点击行直接编辑（不再先选后回车）
-                    }
-                } else if (m.y == btn_y) {
-                    btn_start->trigger();  // 点击「开始训练」
-                    break;
-                } else if (m.y == btn_y + 1) {
-                    btn_back->trigger();   // 点击「返回主菜单」
-                    break;
-                }
-            } else if (m.type == ui::terminal::terminal_mouse_event::kind::wheel) {
-                // 滚轮滚动：向上滚动窗口
-                int dy = (m.wheel_delta > 0) ? -1 : 1;
-                top = (std::clamp)(top + dy, 0, (std::max)(0, (int)keys.size() - vis));
-                focus = (std::clamp)(focus, top, (std::min)(top + vis - 1, (int)keys.size()));
-            }
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        auto res = menu.run();
+        if (res.action == ui::menu_action::cancelled) break;      // Esc：返回主菜单（放弃改动）
+        if (res.selected_id == ID_BACK) break;                    // 返回主菜单
+        if (res.selected_id == ID_START) { started = true; break; } // 开始训练
+        if (res.selected_id >= 0 && res.selected_id < (int)keys.size())
+            edit_param(res.selected_id);                          // 编辑选中参数，随后重建菜单
     }
-
-    ui_man.disable_raw_mode();
-    ui_man.show_cursor();
-    if (!start_training) return;
+    if (!started) return;
 
     // 映射特殊值
     if (params["model_category"] == "yolo") params["model_category"] = "yolov8";
