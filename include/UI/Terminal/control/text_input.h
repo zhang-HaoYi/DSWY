@@ -508,7 +508,7 @@ inline std::string input_text(const std::string& prompt,
     input.render(cvs);
     // 中文输入法(IME)在 raw 模式下会拦截 `\`/`|` 等标点键致界面卡死，给出警示
     cvs.draw_text(bx + 1, by + 3,
-                  "⚠ 请勿开启中文输入法，会导致程序卡死",
+                  "⚠ 请勿开启中文输入法或粘贴含中文内容，会导致程序卡死",
                   terminal_color::from_hex(0xff5555), terminal_color::default_color(),
                   cell_flags::dim);
     cvs.render();
@@ -542,7 +542,7 @@ inline std::string input_password(const std::string& prompt) {
     text_input input(rect{bx, by, bw, 3}, config);
     input.render(cvs);
     cvs.draw_text(bx + 1, by + 3,
-                  "⚠ 请勿开启中文输入法，会导致程序卡死",
+                  "⚠ 请勿开启中文输入法或粘贴含中文内容，会导致程序卡死",
                   terminal_color::from_hex(0xff5555), terminal_color::default_color(),
                   cell_flags::dim);
     cvs.render();

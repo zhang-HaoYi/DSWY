@@ -1345,6 +1345,7 @@ static bool terminal_key_pressed() {
 /// 通过 /tools/train_models 提交训练配置（列表式参数编辑）
 static void frontend_send_train(uint16_t port) {
     // 所有可配置参数（键 → 默认值）
+    // 注意：num_classes 由模型 yaml / 数据集内涵决定，无需用户配置，故不在此列出
     std::map<std::string, std::string> params = {
         {"model_name",      "mlp"},
         {"model_category",  "auto"},
@@ -1352,9 +1353,8 @@ static void frontend_send_train(uint16_t port) {
         {"epochs",          "50"},
         {"batch_size",      "16"},
         {"learning_rate",   "0.01"},
-        {"dataset_path",    ""},
+        {"dataset_path",    "res/datasets/puss-anime.ndjson"},
         {"yaml_path",       "res/yaml/yolov8.yaml"},
-        {"num_classes",     "0"},
         {"max_samples",     "0"},
         {"warmup_epochs",   "0"},
         {"cosine_annealing","true"},
@@ -1391,11 +1391,10 @@ static void frontend_send_train(uint16_t port) {
         return key + " = " + val;
     };
 
-    // ===== 自绘参数编辑页（弹窗编辑，替代原嵌套子菜单界面） =====
-    // 使用 terminal_popup_menu 作为弹出窗口：
-    //   - device 等枚举参数：弹出可选值列表供选择
-    //   - 其余参数：调用 input_text（自带模态弹窗输入框）
-    // 参数列表以 focus 高亮标识当前选中项，底部提供「开始训练 / 返回主菜单」操作。
+    // ===== 原生控件参数编辑页（terminal_panel + label 行 + button + popup_menu） =====
+    // 参数行用 terminal_label 渲染，支持鼠标悬停高亮、点击行直接编辑、滚轮滚动；
+    // 底部两个 terminal_button 支持鼠标点击直接触发「开始训练 / 返回主菜单」；
+    // device 等枚举参数用 terminal_popup_menu 弹出可选值，其余参数用 input_text 模态输入。
 
     // 参数有序键数组（保持 map 的字典序，用于上下导航）
     std::vector<std::string> keys;
@@ -1408,13 +1407,66 @@ static void frontend_send_train(uint16_t port) {
     int term_h = ui_man.get_terminal_height();
     ui::terminal::canvas cvs(term_w, term_h);
 
-    int op_start = static_cast<int>(keys.size());      // 底部："开始训练"
-    int op_back  = static_cast<int>(keys.size()) + 1;  // 底部："返回主菜单"
-    int focus = 0;
-    bool start_training = false;
+    // ---- 原生控件构建 ----
+    // 注意：子控件须用 shared_ptr 统一持有同一实例（panel 的 add_child 只存指针不复制），
+    // 否则后续 set_bounds/set_text 只改局部副本，panel 渲染的是拷贝对象 → 空白
+    std::vector<std::shared_ptr<ui::terminal::terminal_label>> rows;
+    rows.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i)
+        rows.push_back(std::make_shared<ui::terminal::terminal_label>());
+
+    auto btn_start = std::make_shared<ui::terminal::terminal_button>();
+    auto btn_back  = std::make_shared<ui::terminal::terminal_button>();
+
+    ui::terminal::terminal_panel panel;
+    panel.set_title("训练参数配置");
+    for (auto& r : rows) panel.add_child(r);
+    panel.add_child(btn_start);
+    panel.add_child(btn_back);
+
     ui::terminal::terminal_popup_menu device_popup;    // device 参数弹窗
 
-    while (g_running && !start_training) {
+    // 编辑指定参数行（device 弹菜单，其余模态输入框）
+    auto edit_param = [&](int idx) {
+        const std::string& key = keys[idx];
+        if (key == "device") {
+            const std::vector<std::string> options = {"cpu", "rhi-gl", "rhi-dx"};
+            device_popup.clear_items();
+            for (const auto& opt : options) {
+                device_popup.add_item(opt, [&, keyv = key, val = opt]() { params[keyv] = val; });
+            }
+            // 让弹窗选中项对齐当前值
+            int cur = 0;
+            for (size_t oi = 0; oi < options.size(); ++oi)
+                if (params[key] == options[oi]) { cur = (int)oi; break; }
+            device_popup.set_selected_index(cur);
+            device_popup.show((std::max)(1, term_w / 2 - 8), (std::max)(2, term_h / 2 - 3));
+        } else {
+            std::string new_val = ui::terminal::input_text("编辑 " + key, params[key]);
+            if (!new_val.empty()) params[key] = new_val;
+        }
+    };
+
+    int focus = 0;         // 键盘选中行（keys.size() 表示底部「开始训练」虚拟项）
+    int hover = -1;        // 鼠标悬停行（临时高亮，不改变选中）
+    int top = 0;           // 可见窗口起点（滚轮滚动）
+    bool start_training = false;
+    bool back_requested = false;
+
+    btn_start->set_on_click([&]() { start_training = true; });
+    btn_back->set_on_click([&]() { back_requested = true; });
+
+    // 命中参数行索引（body 区内，考虑滚动窗口），未命中返回 -1
+    auto hit_row_index = [&](int my) -> int {
+        const int body_y = 2;
+        const int btn_y  = (std::max)(body_y + 1, term_h - 3);
+        const int vis    = (std::max)(1, btn_y - body_y);
+        if (my < body_y || my >= body_y + vis) return -1;
+        int idx = top + (my - body_y);
+        return (idx < (int)keys.size()) ? idx : -1;
+    };
+
+    while (g_running && !start_training && !back_requested) {
         // 终端尺寸检测：变化则重建画布
         if (ui_man.check_terminal_resize() ||
             term_w != ui_man.get_terminal_width() || term_h != ui_man.get_terminal_height()) {
@@ -1425,58 +1477,49 @@ static void frontend_send_train(uint16_t port) {
         }
 
         cvs.clear();
-        // 标题
-        ui::terminal::rect title{2, 0, (std::max)(0, term_w - 4), 1};
-        ui::terminal::primitives::draw_aligned_text(
-            cvs, title, "训练参数配置（Enter 编辑参数，Esc 返回）",
-            ui::terminal::horizontal_align::center, ui::terminal::vertical_align::top,
-            ui::terminal::colors::opencode::title, ui::terminal::colors::opencode::bg,
-            ui::terminal::cell_flags::bold);
-        cvs.draw_horizontal_line(1, 1, term_w - 2, U'─', ui::terminal::colors::opencode::dim);
 
-        // 参数列表（支持行数不足时的滚动窗口）
-        const int body_y = 2;
-        int visible = (std::max)(1, term_h - body_y - 5);  // 扣除标题/操作/提示行
-        int top = 0;
-        size_t n = keys.size();
-        if (focus < (int)n && focus >= visible) top = focus - visible + 1;
+        // ---- 布局：面板铺满全屏，参数行自顶向下，底部两行操作按钮 ----
+        panel.set_bounds({0, 0, term_w, term_h});
+        const int body_y = 2;                                   // 首个参数行 y
+        const int btn_y  = (std::max)(body_y + 1, term_h - 3);  // 「开始训练」按钮 y
+        const int vis    = (std::max)(1, btn_y - body_y);       // 可见参数行数
+        // 滚动窗口：保证 focus 可见
         if (focus < top) top = focus;
+        if (focus >= top + vis) top = focus - vis + 1;
+        top = (std::clamp)(top, 0, (std::max)(0, (int)keys.size() - vis));
 
-        int max_w = (std::max)(1, term_w - 6);
-        for (int i = top; i < (int)n && (i - top) < visible; ++i) {
-            std::string text = " " + param_label(keys[i], params[keys[i]]);
+        const int max_w = (std::max)(1, term_w - 2);
+        for (int i = 0; i < (int)keys.size(); ++i) {
+            auto& lbl = rows[i];
+            if (i < top || i >= top + vis) { lbl->set_visible(false); continue; }
+            lbl->set_visible(true);
+            lbl->set_bounds({1, body_y + (i - top), max_w, 1});
+            std::string text = param_label(keys[i], params[keys[i]]);
             if ((int)text.size() > max_w) text.resize(max_w);
-            int row = body_y + (i - top);
-            if (i == focus)
-                cvs.draw_text(2, row, text, ui::terminal::colors::opencode::bg,
-                              ui::terminal::colors::opencode::accent, ui::terminal::cell_flags::bold);
-            else
-                cvs.draw_text(2, row, text, ui::terminal::colors::opencode::fg);
+            lbl->set_text(text);
+            // 高亮：键盘选中(focus)或鼠标悬停(hover)
+            if (i == focus || i == hover) {
+                lbl->set_background_color(ui::terminal::colors::opencode::accent);
+                lbl->set_text_color(ui::terminal::colors::opencode::bg);
+            } else {
+                lbl->set_background_color(ui::terminal::terminal_color::default_color());
+                lbl->set_text_color(ui::terminal::colors::opencode::fg);
+            }
         }
 
-        // 底部操作
-        auto draw_op = [&](int id, int y, const std::string& label) {
-            std::string text = " " + label;
-            if (focus == id)
-                cvs.draw_text(2, y, text, ui::terminal::colors::opencode::bg,
-                              ui::terminal::colors::opencode::accent, ui::terminal::cell_flags::bold);
-            else
-                cvs.draw_text(2, y, text, ui::terminal::colors::opencode::fg);
-        };
-        int op_y = body_y + visible + 1;
-        if (op_y < term_h - 4) {
-            draw_op(op_start, op_y,     "▶ 开始训练");
-            draw_op(op_back,  op_y + 1, "← 返回主菜单");
-            cvs.draw_text(2, op_y + 3, "  ↑/↓ 选择   Enter 编辑/确定   Esc 返回",
-                          ui::terminal::colors::opencode::dim);
-        }
+        // 底部操作按钮
+        btn_start->set_bounds({1, btn_y,     max_w, 1});
+        btn_back ->set_bounds({1, btn_y + 1, max_w, 1});
+        btn_start->set_text("▶ 开始训练");
+        btn_back ->set_text("← 返回主菜单");
 
+        panel.render(cvs);
         // 若 device 弹窗打开，叠加绘制在最上层
         if (device_popup.is_showing()) device_popup.render(cvs);
 
         cvs.render_at(0, 0);
 
-        // 非阻塞输入
+        // ---- 非阻塞输入分发（键盘 + 鼠标悬停/点击/滚轮） ----
         auto ev = ui_man.poll_event_nowait();
         if (ev.type == ui::terminal::input_event::kind::key) {
             int k = ev.key;
@@ -1484,49 +1527,46 @@ static void frontend_send_train(uint16_t port) {
                 // 弹窗优先消费按键（上下选择 / 回车确认 / Esc 关闭）
                 device_popup.handle_key(k);
             } else if (k == ui::terminal::key::up) {
-                --focus; if (focus < 0) focus = op_back;
+                --focus; if (focus < 0) focus = (int)keys.size();
             } else if (k == ui::terminal::key::down) {
-                ++focus; if (focus > op_back) focus = 0;
+                ++focus; if (focus > (int)keys.size()) focus = 0;
             } else if (k == '\r' || k == '\n') {
-                if (focus == op_back) {
-                    // 返回主菜单（放弃改动）
-                    ui_man.disable_raw_mode();
-                    ui_man.show_cursor();
-                    return;
-                } else if (focus == op_start) {
-                    start_training = true;
-                    break;
-                } else {
-                    const std::string& key = keys[focus];
-                    if (key == "device") {
-                        // 弹出设备选择窗口
-                        const std::vector<std::string> options = {"cpu", "rhi-gl", "rhi-dx"};
-                        device_popup.clear_items();
-                        for (const auto& opt : options) {
-                            device_popup.add_item(opt, [&, keyv = std::string(key), val = opt]() {
-                                params[keyv] = val;
-                            });
-                        }
-                        // 让弹窗选中项对齐当前值
-                        int cur = 0;
-                        for (size_t oi = 0; oi < options.size(); ++oi)
-                            if (params[key] == options[oi]) { cur = (int)oi; break; }
-                        device_popup.set_selected_index(cur);
-                        device_popup.show((std::max)(1, term_w / 2 - 8), (std::max)(2, term_h / 2 - 3));
-                    } else {
-                        std::string new_val = ui::terminal::input_text("编辑 " + key, params[key]);
-                        if (!new_val.empty()) params[key] = new_val;
-                    }
-                }
+                if (focus == (int)keys.size()) { btn_start->trigger(); break; }
+                else edit_param(focus);
             } else if (k == '\x1b') {
                 // Esc：返回主菜单（放弃改动）
-                ui_man.disable_raw_mode();
-                ui_man.show_cursor();
-                return;
+                back_requested = true;
+                break;
             }
-        } else if (ev.type == ui::terminal::input_event::kind::mouse && device_popup.is_showing()) {
-            bool pressed = (ev.mouse.type == ui::terminal::terminal_mouse_event::kind::press);
-            device_popup.handle_mouse(ev.mouse.x, ev.mouse.y, pressed);
+        } else if (ev.type == ui::terminal::input_event::kind::mouse) {
+            const auto& m = ev.mouse;
+            if (device_popup.is_showing()) {
+                // 弹窗优先消费鼠标（点击选中项 / 滚轮滚动）
+                bool pressed = (m.type == ui::terminal::terminal_mouse_event::kind::press);
+                device_popup.handle_mouse(m.x, m.y, pressed);
+            } else if (m.type == ui::terminal::terminal_mouse_event::kind::move) {
+                // 悬停：命中参数行 → 临时高亮（不改变选中）
+                hover = hit_row_index(m.y);
+            } else if (m.type == ui::terminal::terminal_mouse_event::kind::press &&
+                       m.button == 1) {
+                // 左键点击：命中参数行 → 立即编辑；命中底部按钮 → 直接触发
+                int idx = hit_row_index(m.y);
+                if (idx >= 0) {
+                    focus = idx;
+                    edit_param(idx);       // 点击行直接编辑（不再先选后回车）
+                } else if (m.y == btn_y) {
+                    btn_start->trigger();  // 点击「开始训练」
+                    break;
+                } else if (m.y == btn_y + 1) {
+                    btn_back->trigger();   // 点击「返回主菜单」
+                    break;
+                }
+            } else if (m.type == ui::terminal::terminal_mouse_event::kind::wheel) {
+                // 滚轮滚动：向上滚动窗口
+                int dy = (m.wheel_delta > 0) ? -1 : 1;
+                top = (std::clamp)(top + dy, 0, (std::max)(0, (int)keys.size() - vis));
+                focus = (std::clamp)(focus, top, (std::min)(top + vis - 1, (int)keys.size()));
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
@@ -1553,7 +1593,7 @@ static void frontend_send_train(uint16_t port) {
     for (const auto& [key, val] : params) {
         if (val.empty()) continue;
         // 数值类型字段
-        if (key == "epochs" || key == "batch_size" || key == "num_classes" ||
+        if (key == "epochs" || key == "batch_size" ||
             key == "max_samples" || key == "warmup_epochs" || key == "max_detections" ||
             key == "validation_freq" || key == "val_images" || key == "img_size") {
             body[key] = std::atoi(val.c_str());

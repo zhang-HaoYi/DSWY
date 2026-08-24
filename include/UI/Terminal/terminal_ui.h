@@ -205,6 +205,9 @@ public:
      */
     bool enable_raw_mode() {
 #ifdef _WIN32
+        // 嵌套调用：已处于 raw 模式时仅递增深度，避免句柄/原始模式被二次保存，
+        // 否则内层 disable_raw_mode 会把 h_stdin_ 置无效，导致外层事件轮询失效（卡死）
+        if (raw_depth_ > 0) { ++raw_depth_; return true; }
         h_stdin_ = GetStdHandle(STD_INPUT_HANDLE);
         if (h_stdin_ == INVALID_HANDLE_VALUE) return false;
 
@@ -222,7 +225,9 @@ public:
         new_mode &= ~ENABLE_QUICK_EDIT_MODE;
         // 不启用 ENABLE_VIRTUAL_TERMINAL_INPUT，因为 _getch() 使用传统扫描码
         // 启用 VT 输入会导致方向键产生 \x1b[A 序列，与 _getch() 的 0/0xE0 前缀冲突
-        return SetConsoleMode(h_stdin_, new_mode) != 0;
+        bool ok = SetConsoleMode(h_stdin_, new_mode) != 0;
+        if (ok) raw_depth_ = 1;
+        return ok;
 #else
         // POSIX raw mode could be added here
         return false;
@@ -234,6 +239,8 @@ public:
      */
     void disable_raw_mode() {
 #ifdef _WIN32
+        if (raw_depth_ == 0) return;
+        if (--raw_depth_ > 0) return;  // 仍有外层调用者保持 raw，不真正恢复
         if (h_stdin_ != INVALID_HANDLE_VALUE && original_console_mode_ != 0) {
             SetConsoleMode(h_stdin_, original_console_mode_);
             h_stdin_ = INVALID_HANDLE_VALUE;
@@ -479,6 +486,7 @@ private:
 #ifdef _WIN32
     HANDLE h_stdin_ = INVALID_HANDLE_VALUE;
     DWORD original_console_mode_ = 0;
+    int raw_depth_ = 0;  ///< raw 模式嵌套深度（外层保持 raw，内层 disable 不恢复）
 #endif
 };
 

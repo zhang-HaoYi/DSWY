@@ -135,3 +135,8 @@ set_target_properties(ai_cli PROPERTIES
 # train_models.exe 输出至主程序生成目录下的 tools 子目录
 # ============================================================================
 add_subdirectory(tools)
+
+# 构建 ai_cli 时连带全量编译配套工具（train_models.exe）
+# 仅 add_subdirectory 时，单独构建 ai_cli 目标不会连带构建 tools 子目标；
+# 通过 add_dependencies 建立依赖，保证 tools 目标随 ai_cli 一起构建。
+add_dependencies(ai_cli tools_train_models)

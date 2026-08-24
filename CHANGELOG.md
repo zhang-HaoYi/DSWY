@@ -2,8 +2,21 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.13
+**最新版本**: 1.14.14
 **更新日期**: 2026-08-24
+
+---
+
+## [1.14.14] - 2026-08-24
+
+### 🎨 ai_cli 训练参数页原生控件重写 + 多项修正（示例）
+
+- **训练参数页原生控件重写**（main.cpp `frontend_send_train`）：自绘参数列表改为 `terminal_panel` + `terminal_label` 行 + `terminal_button` + `terminal_popup_menu` 原生控件（shared_ptr 统一持有实例）；**完整鼠标支持**：悬停高亮（MOUSE_MOVED→move）、**点击参数行直接编辑**（不再先选后回车）、点击底部按钮直接触发、滚轮滚动
+- **修复底部操作行不可见 bug**：原 `op_y < term_h - 4` 条件恒 false，导致「▶ 开始训练」「← 返回主菜单」两个标识从不绘制（即此前界面上"看不见的两个标识"）；改用原生按钮控件后始终可见
+- **移除 `num_classes` 参数**：由模型 yaml / 数据集内涵决定，无需用户配置（同步清理提交 body 的数值字段分支）
+- **`dataset_path` 默认值**：空 → `res/datasets/puss-anime.ndjson`（对齐 `tools/res/datasets/` 下示例数据集，train_models 工作目录为 tools/）
+- **CMake 连带编译 tools**（examples/ai_cli/CMakeLists.txt）：`add_dependencies(ai_cli tools_train_models)`，单独构建 ai_cli 时连带全量编译配套 `train_models.exe`
+- ✅ **验证**：`ai_cli` 编译通过（MSVC Release），`train_models.exe` 随主程序一并产出
 
 ---
 
