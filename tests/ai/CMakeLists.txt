@@ -477,6 +477,24 @@ mylib_add_executable(
 )
 add_test(NAME test_batch_slice COMMAND test_batch_slice)
 
+# Conv2d backward batch>1 切分一致性测试（GPU batch split vs CPU reference）
+mylib_add_executable(
+    NAME test_backward_batch_split
+    SOURCES test_backward_batch_split.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug
+)
+target_link_libraries(test_backward_batch_split PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_backward_batch_split PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_backward_batch_split PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_backward_batch_split PRIVATE USE_GLFW)
+add_test(NAME test_backward_batch_split COMMAND test_backward_batch_split)
+
 # AI调度器测试
 mylib_add_executable(
     NAME test_scheduler
@@ -544,6 +562,7 @@ add_custom_target(test_ai DEPENDS
     test_conv_cache_blocking
     test_conv_weight_reorder
     test_batch_slice
+    test_backward_batch_split
     test_one_step_train
     test_ciou_gradient
     test_scheduler

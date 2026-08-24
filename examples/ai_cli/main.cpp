@@ -1348,12 +1348,12 @@ static void frontend_send_train(uint16_t port) {
     std::map<std::string, std::string> params = {
         {"model_name",      "mlp"},
         {"model_category",  "auto"},
-        {"device",          "cpu"},
+        {"device",          "rhi-gl"},
         {"epochs",          "50"},
         {"batch_size",      "16"},
         {"learning_rate",   "0.01"},
         {"dataset_path",    ""},
-        {"yaml_path",       ""},
+        {"yaml_path",       "res/yaml/yolov8.yaml"},
         {"num_classes",     "0"},
         {"max_samples",     "0"},
         {"warmup_epochs",   "0"},
@@ -1660,25 +1660,34 @@ static void sysinfo_poll() {
     float gpu_u = 0.0f, gpu_mu = 0.0f, gpu_mt = 0.0f;
     int gpu_count = 0;
     try {
+        // 注意：comm::shell 外层已是 powershell.exe /c "..."，命令内若出现双引号会与外壳
+        // 引号冲突致 PowerShell 语法错误、输出为空。故 kSmi 与显存调用一律不含双引号，
+        // 仅用单引号字符串 / 变量拼接构造带空格路径。探测优先级：NVSMI → System32，
+        // 均找不到再在 DriverStore 哈希目录内按文件名递归搜索 nvidia-smi.exe。
         static const char* kSmi =
-            "powershell -NoProfile -Command "
-            "'$cands=@("
-            "\"C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe\","
-            "\"C:\\Windows\\System32\\nvidia-smi.exe\");"
-            "$cands | ForEach-Object { if (Test-Path $_) { $_; break } }'";
+            "$cands=@("
+            "'C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe',"
+            "'C:\\Windows\\System32\\nvidia-smi.exe'"
+            ");"
+            "$found='';"
+            "$cands | ForEach-Object { if (!$found -and (Test-Path $_)) { $found=$_ } };"
+            "if (!$found) { "
+            "$d=Get-ChildItem -Path 'C:\\Windows\\System32\\DriverStore\\FileRepository' "
+            "-Filter 'nvidia-smi.exe' -Recurse -ErrorAction SilentlyContinue | "
+            "Select-Object -First 1; if ($d) { $found=$d.FullName } };"
+            "$found";
         std::string smi_path = trim_text(comm::shell(kSmi));
         std::string gpu;
         if (!smi_path.empty())
-            gpu = comm::shell(smi_path +
-                " --query-gpu=utilization.gpu,memory.used,memory.total "
+            // 用调用运算符 & 以单引号包裹含空格的完整路径再执行，避免被外层引号拆解
+            gpu = comm::shell("& '" + smi_path + "' --query-gpu=utilization.gpu,memory.used,memory.total "
                 "--format=csv,noheader,nounits");
         if (trim_text(gpu).empty()) {
             // 无可执行 nvidia-smi → 回退 CIM 探测物理显卡，仅汇总显存
             std::string cim = comm::shell(
-                "powershell -NoProfile -Command "
-                "'Get-CimInstance Win32_VideoController | "
-                "Where-Object { $_.Name -notmatch \"Virtual|Remote|Basic Display|Microsoft\" } | "
-                "ForEach-Object { [int]($_.AdapterRAM/1048576) }'");
+                "Get-CimInstance Win32_VideoController | "
+                "Where-Object { $_.Name -notmatch 'Virtual|Remote|Basic Display|Microsoft' } | "
+                "ForEach-Object { [int]($_.AdapterRAM/1048576) }");
             std::istringstream ciss(cim);
             std::string n;
             while (std::getline(ciss, n)) {

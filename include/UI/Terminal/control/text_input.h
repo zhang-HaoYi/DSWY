@@ -20,6 +20,9 @@
 #include <vector>
 #include <chrono>
 #include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace ui {
 namespace terminal {
@@ -128,6 +131,11 @@ public:
      * @param draw_y 局部画布在屏幕上的 y 起点
      */
     void handle_mouse(const terminal_mouse_event& m, int draw_x = 0, int draw_y = 0) {
+        // 插件支持：右键(button == 2)粘贴剪贴板最新文本到光标处
+        if (m.type == terminal_mouse_event::kind::press && m.button == 2) {
+            paste_clipboard();
+            return;
+        }
         if (m.type != terminal_mouse_event::kind::press || m.button != 1) return;
 
         rect ca = get_content_area();
@@ -198,8 +206,8 @@ public:
 
             input_event ev = ui.poll_event_nowait();
             if (ev.type == input_event::kind::mouse) {
-                if (ev.mouse.type == terminal_mouse_event::kind::press &&
-                    ev.mouse.button == 1) {
+                if (ev.mouse.type == terminal_mouse_event::kind::press) {
+                    // 全部按钮转发给 handle_mouse：左键(1)定位光标，右键(2)粘贴剪贴板
                     handle_mouse(ev.mouse, draw_x, draw_y);
                     cursor_visible_ = true;
                     last_blink = now;
@@ -370,6 +378,37 @@ private:
         for (size_t i = 0; i < cursor_pos_ && i < text_.size(); ++i)
             w += text_utils::char_width(text_[i]);
         return w - scroll_offset_;
+    }
+
+    void paste_clipboard() {
+#ifdef _WIN32
+        // 读取剪贴板最新文本（CF_UNICODETEXT = UTF-16），转 UTF-8 后逐字插入
+        if (!OpenClipboard(nullptr)) return;
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (h) {
+            LPCWSTR ws = static_cast<LPCWSTR>(GlobalLock(h));
+            if (ws) {
+                std::string utf8;
+                int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+                if (n > 1) {
+                    utf8.resize(n - 1);
+                    WideCharToMultiByte(CP_UTF8, 0, ws, -1, utf8.data(), n, nullptr, nullptr);
+                }
+                GlobalUnlock(h);
+                // UTF-8 → UTF-32（text_ 内部存储），逐字符插入
+                std::u32string u32 = text_utils::to_utf32(utf8);
+                for (char32_t ch : u32) {
+                    if (text_.size() >= config_.max_length) break;
+                    if (config_.validator && !config_.validator(ch)) continue;
+                    text_.insert(cursor_pos_, 1, ch);
+                    ++cursor_pos_;
+                }
+                adjust_scroll();
+                if (!u32.empty() && config_.on_change) config_.on_change(get_text());
+            }
+        }
+        CloseClipboard();
+#endif  // _WIN32
     }
 
     void insert_char(char32_t ch) {

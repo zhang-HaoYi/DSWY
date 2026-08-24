@@ -629,9 +629,16 @@ namespace rhi {
                                                        pc_snapshot.data());
                     }
                     cb->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
-                    // UAV 屏障：GL 后端对缓冲参数忽略（glMemoryBarrier ALL），
-                    // resource_barrier 等价且无需缓冲引用
-                    if (needs_barrier) cb->resource_barrier();
+                    // UAV 屏障：对每个 storage buffer 插入 UAV barrier，确保后续 dispatch
+                    // 能看到前一次的写入结果。DX12 的 resource_barrier() 是空操作
+                    // （ResourceBarrier(0, nullptr)），必须逐缓冲插入真实 UAV 屏障。
+                    // GL 后端的 uav_barrier 也是空操作（glMemoryBarrier ALL 在 end 时统一调用），
+                    // 因此该路径对 GL 无副作用。
+                    if (needs_barrier) {
+                        for (auto* buf : bound_storage_buffers_) {
+                            if (buf) cb->uav_barrier(*buf);
+                        }
+                    }
                 });
         }
 

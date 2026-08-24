@@ -462,6 +462,47 @@ DEBUG_TEST_F(cmd_batch_fixture, batch_release_reacquire) {
     DEBUG_EXPECT_TRUE(expect_close(out2.host_data, e2, 1e-5f, "f B 输出（批内 re-acquire 新缓冲, scale=3）"));
 }
 
+// ==================== g. DX12 批次 UAV 屏障回归测试 ====================
+//
+// 回归目标：修复 compute_shader.h record_batch_dispatch 中
+//   cb->resource_barrier()  // DX12 空操作!
+// 改为逐缓冲 cb->uav_barrier(*buf) 的 bug。
+//
+// 场景：A 全 1.0，B 全 0.0；同一批次内两次 dispatch（同一 shader，B[i]=input[i]*2）：
+//   1) B = A * 2   → B 应为 2.0
+//   2) B = B * 3   → B 应为 6.0（依赖第 1 次的输出，需要 UAV 屏障）
+// 无有效 UAV 屏障时，第 2 次 dispatch 读到 B 的初始值 0.0 → 输出 0.0，断言失败。
+
+DEBUG_TEST_F(cmd_batch_fixture, dx12_batch_uav_barrier) {
+    if (!gpu_ready_) return;
+
+    constexpr uint32_t N = 4096;
+
+    // A 全 1.0
+    auto A = device_mgr_.create_buffer(N);
+    std::fill(A.host_data.begin(), A.host_data.end(), 1.0f);
+    DEBUG_EXPECT_TRUE(device_mgr_.upload_to_gpu(A).ok());
+
+    // B 全 0.0（哨兵：预填充 0.0 之外的值，验证 GPU 确实写入了）
+    auto B = device_mgr_.create_buffer(N);
+    std::fill(B.host_data.begin(), B.host_data.end(), -999.0f);
+    DEBUG_EXPECT_TRUE(device_mgr_.upload_to_gpu(B).ok());
+
+    dispatcher_->begin_batch();
+    // 第 1 次：B = A * 2.0 → B 应为 2.0
+    DEBUG_EXPECT_TRUE(run_scale(*dispatcher_, A, B, N, 2.0f, "uav_b1"));
+    // 第 2 次：B = B * 3.0 → B 应为 6.0（依赖第 1 次的输出，需 UAV 屏障）
+    DEBUG_EXPECT_TRUE(run_scale(*dispatcher_, B, B, N, 3.0f, "uav_b2"));
+    auto end_r = dispatcher_->end_batch_submit();
+    DEBUG_EXPECT_TRUE(end_r.is_valid());
+    if (!end_r.is_valid()) return;
+
+    DEBUG_EXPECT_TRUE(device_mgr_.download_from_gpu(B).ok());
+    std::vector<float> expected(N, 6.0f);
+    DEBUG_EXPECT_TRUE(expect_close(B.host_data, expected, 1e-5f,
+        "g DX12 批次 UAV 屏障 (A→B*2, B→B*3, 期望 B=6.0)"));
+}
+
 // ==================== 主函数 ====================
 
 int main(int argc, char** argv) {

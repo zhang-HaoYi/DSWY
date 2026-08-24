@@ -1278,6 +1278,151 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
     int height, int width, int kernel_size, int stride, int padding,
     int out_height, int out_width) {
 
+    // ============ batch<=0 保护 ============
+    if (batch <= 0) {
+        print(MES::_war, "<GPU_BWD_GPU> conv2d_backward_gpu batch={} <= 0, 返回空结果", batch);
+        conv2d_backward_gpu_result empty;
+        return ::AI::network::result<conv2d_backward_gpu_result>::success(std::move(empty));
+    }
+
+    // ============ Batch > 1 切分：逐 batch 调用 batch=1 路径，累加结果 ============
+    // 着色器（conv2d_backward_dx / conv2d_backward_weights）只处理 B=1 数据布局。
+    // 当 batch > 1 时，从 GPU 下载 input/grad_output → 按样本切片 → 逐 batch 递归调用
+    // （batch=1 走下方原始路径）→ 累加 dw/db → 平均后上传返回。
+    if (batch > 1) {
+        print(MES::_log, "<GPU_BWD_GPU> conv2d_backward_gpu batch={} > 1, 按 batch=1 切分循环", batch);
+
+        const int per_sample_in  = in_channels * height * width;
+        const int per_sample_out = out_channels * out_height * out_width;
+        const size_t grad_w_size = static_cast<size_t>(out_channels) * in_channels * kernel_size * kernel_size;
+
+        // --- 1. 确保 host_data 可用（从 GPU 下载） ---
+        // input
+        const gpu_tensor* in_ptr = &input;
+        gpu_tensor in_download;
+        if (input.host_data.empty() || input.host_data.size() < static_cast<size_t>(batch) * per_sample_in) {
+            in_download = input;
+            in_download.host_data.resize(static_cast<size_t>(batch) * per_sample_in);
+            if (auto r = device_mgr_->download_from_gpu(in_download); !r.ok()) {
+                print(MES::_err, "<GPU_BWD_GPU> batch_split: input 下载失败: {}", r.error_string());
+                return result<conv2d_backward_gpu_result>::failure(r.error());
+            }
+            in_ptr = &in_download;
+        }
+        // grad_output
+        const gpu_tensor* gout_ptr = &grad_output;
+        gpu_tensor gout_download;
+        if (grad_output.host_data.empty() || grad_output.host_data.size() < static_cast<size_t>(batch) * per_sample_out) {
+            gout_download = grad_output;
+            gout_download.host_data.resize(static_cast<size_t>(batch) * per_sample_out);
+            if (auto r = device_mgr_->download_from_gpu(gout_download); !r.ok()) {
+                print(MES::_err, "<GPU_BWD_GPU> batch_split: grad_output 下载失败: {}", r.error_string());
+                return result<conv2d_backward_gpu_result>::failure(r.error());
+            }
+            gout_ptr = &gout_download;
+        }
+
+        // --- 2. 累积 buffer（CPU） ---
+        std::vector<float> acc_din(static_cast<size_t>(batch) * per_sample_in, 0.0f);
+        std::vector<float> acc_dw(grad_w_size, 0.0f);
+        std::vector<float> acc_db(out_channels, 0.0f);
+
+        // --- 3. 逐 batch 调用 ---
+        for (int b = 0; b < batch; ++b) {
+            // 切片 input 第 b 个样本
+            gpu_tensor single_input = device_mgr_->create_buffer(per_sample_in);
+            std::copy(in_ptr->host_data.begin() + static_cast<size_t>(b) * per_sample_in,
+                      in_ptr->host_data.begin() + static_cast<size_t>(b + 1) * per_sample_in,
+                      single_input.host_data.begin());
+            if (auto r = device_mgr_->upload_to_gpu(single_input); !r.ok()) {
+                print(MES::_err, "<GPU_BWD_GPU> batch_split: sample {} input upload 失败", b);
+                return result<conv2d_backward_gpu_result>::failure(r.error());
+            }
+
+            // 切片 grad_output 第 b 个样本
+            gpu_tensor single_grad = device_mgr_->create_buffer(per_sample_out);
+            std::copy(gout_ptr->host_data.begin() + static_cast<size_t>(b) * per_sample_out,
+                      gout_ptr->host_data.begin() + static_cast<size_t>(b + 1) * per_sample_out,
+                      single_grad.host_data.begin());
+            if (auto r = device_mgr_->upload_to_gpu(single_grad); !r.ok()) {
+                print(MES::_err, "<GPU_BWD_GPU> batch_split: sample {} grad_output upload 失败", b);
+                return result<conv2d_backward_gpu_result>::failure(r.error());
+            }
+
+            // 递归调用 batch=1（走下方原始路径，不会无限递归）
+            auto r = dispatch_conv2d_backward_gpu(
+                single_input, weights, single_grad,
+                1, in_channels, out_channels,
+                height, width, kernel_size, stride, padding,
+                out_height, out_width);
+
+            if (!r.ok()) {
+                print(MES::_war, "<GPU_BWD_GPU> batch_split: sample {} backward 失败: {}", b, r.error_string());
+                return result<conv2d_backward_gpu_result>::failure(r.error());
+            }
+
+            // 下载并累加结果
+            {
+                std::vector<float> din_tmp;
+                device_mgr_->download_from_gpu(r.value().grad_input);
+                din_tmp = std::move(r.value().grad_input.host_data);
+                size_t copy_n = std::min(din_tmp.size(), static_cast<size_t>(per_sample_in));
+                std::copy(din_tmp.begin(), din_tmp.begin() + copy_n,
+                          acc_din.begin() + static_cast<size_t>(b) * per_sample_in);
+            }
+            {
+                std::vector<float> dw_tmp;
+                device_mgr_->download_from_gpu(r.value().grad_weights);
+                dw_tmp = std::move(r.value().grad_weights.host_data);
+                for (size_t k = 0; k < acc_dw.size() && k < dw_tmp.size(); ++k)
+                    acc_dw[k] += dw_tmp[k];
+            }
+            {
+                std::vector<float> db_tmp;
+                device_mgr_->download_from_gpu(r.value().grad_bias);
+                db_tmp = std::move(r.value().grad_bias.host_data);
+                for (size_t k = 0; k < acc_db.size() && k < db_tmp.size(); ++k)
+                    acc_db[k] += db_tmp[k];
+            }
+        }
+
+        // --- 4. 平均 dw/db ---
+        for (auto& v : acc_dw) v /= static_cast<float>(batch);
+        for (auto& v : acc_db) v /= static_cast<float>(batch);
+
+        // --- 5. 上传最终结果到 GPU ---
+        conv2d_backward_gpu_result result_out;
+        {
+            gpu_tensor gi = device_mgr_->create_buffer(acc_din.size());
+            gi.host_data = acc_din;
+            if (auto r = device_mgr_->upload_to_gpu(gi); !r.ok()) {
+                return result<conv2d_backward_gpu_result>::failure(r.error());
+            }
+            result_out.grad_input = std::move(gi);
+        }
+        {
+            gpu_tensor gw = device_mgr_->create_buffer(acc_dw.size());
+            gw.host_data = acc_dw;
+            if (auto r = device_mgr_->upload_to_gpu(gw); !r.ok()) {
+                return result<conv2d_backward_gpu_result>::failure(r.error());
+            }
+            result_out.grad_weights = std::move(gw);
+        }
+        {
+            gpu_tensor gb = device_mgr_->create_buffer(acc_db.size());
+            gb.host_data = acc_db;
+            if (auto r = device_mgr_->upload_to_gpu(gb); !r.ok()) {
+                return result<conv2d_backward_gpu_result>::failure(r.error());
+            }
+            result_out.grad_bias = std::move(gb);
+        }
+
+        print(MES::_log, "<GPU_BWD_GPU> conv2d_backward_gpu batch={} 切分完成", batch);
+        return ::AI::network::result<conv2d_backward_gpu_result>::success(std::move(result_out));
+    }
+
+    // ============ 原始 batch=1 路径（不变） ============
+
     int KK = out_channels * kernel_size * kernel_size;
     int OH_OW = out_height * out_width;
     int IC_KK = in_channels * kernel_size * kernel_size;
