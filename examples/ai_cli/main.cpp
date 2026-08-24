@@ -1377,7 +1377,10 @@ static void frontend_send_train(uint16_t port) {
                 const auto& obj = saved.as_object();
                 for (auto& [key, val] : params) {
                     auto it = obj.find(key);
-                    if (it != obj.end() && it->second.is_string()) {
+                    // 仅用持久化的非空字符串覆盖默认值：历史配置中的空值
+                    // （如旧版 dataset_path）不得顶掉当前版本新加入的默认值
+                    if (it != obj.end() && it->second.is_string() &&
+                        !it->second.as_string().empty()) {
                         val = it->second.as_string();
                     }
                 }
