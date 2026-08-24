@@ -34,6 +34,29 @@ namespace AI {
 namespace network {
 namespace gpu {
 
+// ═══════════════════════════════════════════════════════════════════════════
+// GPU/CPU对拍调试开关
+// ═══════════════════════════════════════════════════════════════════════════
+// 使用方式：
+//   AI::network::gpu::set_gpu_cpu_debug(true);   // 开启调试对拍
+//   AI::network::gpu::set_gpu_cpu_debug(false);  // 关闭调试对拍（默认）
+//
+// 开启后，GPU路径每个算子运算完成后会立即进行CPU运算对拍，
+// 输出max_diff和mean_diff日志，max_diff应在2以下。
+
+inline bool& gpu_cpu_debug_enabled() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline void set_gpu_cpu_debug(bool enabled) {
+    gpu_cpu_debug_enabled() = enabled;
+}
+
+inline bool is_gpu_cpu_debug_enabled() {
+    return gpu_cpu_debug_enabled();
+}
+
 // 计算后端类型
 enum class compute_backend {
     CPU,

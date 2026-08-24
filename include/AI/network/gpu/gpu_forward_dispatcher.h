@@ -23,10 +23,39 @@
 #include <chrono>
 #include <tuple>
 #include <unordered_map>
+#include <cmath>
+#include <numeric>
 
 namespace AI {
 namespace network {
 namespace gpu {
+
+// ═══════════════════════════════════════════════════════════════════════════
+// GPU/CPU对拍日志辅助（Forward）
+// ═══════════════════════════════════════════════════════════════════════════
+inline void log_gpu_cpu_diff_fwd(const char* layer_name,
+                                  const std::vector<float>& gpu_out,
+                                  const std::vector<float>& cpu_out) {
+    if (gpu_out.size() != cpu_out.size()) {
+        print(MES::_war, "<GPU_Fwd_{}> 对拍失败: GPU大小({}) != CPU大小({})",
+              layer_name, gpu_out.size(), cpu_out.size());
+        return;
+    }
+    if (gpu_out.empty()) {
+        print(MES::_inf, "<GPU_Fwd_{}> 对拍: 输出为空，跳过", layer_name);
+        return;
+    }
+    float max_diff = 0.0f;
+    float sum_diff = 0.0f;
+    for (size_t i = 0; i < gpu_out.size(); ++i) {
+        float diff = std::abs(gpu_out[i] - cpu_out[i]);
+        max_diff = std::max(max_diff, diff);
+        sum_diff += diff;
+    }
+    float mean_diff = sum_diff / static_cast<float>(gpu_out.size());
+    print(MES::_inf, "<GPU_Fwd_{}> max_diff={:.6f}", layer_name, max_diff);
+    print(MES::_inf, "<GPU_Fwd_{}> mean_diff={:.6f}", layer_name, mean_diff);
+}
 
 class gpu_forward_dispatcher {
 public:
@@ -853,6 +882,43 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_maxpool_forward_gpu(
         return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
     }
 
+    // GPU/CPU对拍调试
+    if (is_gpu_cpu_debug_enabled()) {
+        // 下载GPU结果和输入
+        std::vector<float> gpu_out;
+        download_tensor(output_buf, gpu_out);
+        // 下载输入到host_data
+        device_mgr_->download_from_gpu(in_mut);
+        // CPU参考实现
+        std::vector<float> cpu_out;
+        size_t spatial_in = in_h * in_w;
+        size_t spatial_out = out_h * out_w;
+        cpu_out.resize(batch * channels * spatial_out);
+        int pad = pool_size / 2;
+        for (int b = 0; b < batch; ++b) {
+            for (int c = 0; c < channels; ++c) {
+                for (int oh = 0; oh < out_h; ++oh) {
+                    for (int ow = 0; ow < out_w; ++ow) {
+                        float max_val = -1e30f;
+                        for (int kh = 0; kh < pool_size; ++kh) {
+                            for (int kw = 0; kw < pool_size; ++kw) {
+                                int ih = oh * stride + kh - pad;
+                                int iw = ow * stride + kw - pad;
+                                ih = std::max(0, std::min(ih, in_h - 1));
+                                iw = std::max(0, std::min(iw, in_w - 1));
+                                size_t idx = b * channels * spatial_in + c * spatial_in + ih * in_w + iw;
+                                max_val = std::max(max_val, in_mut.host_data[idx]);
+                            }
+                        }
+                        size_t out_idx = b * channels * spatial_out + c * spatial_out + oh * out_w + ow;
+                        cpu_out[out_idx] = max_val;
+                    }
+                }
+            }
+        }
+        log_gpu_cpu_diff_fwd("MaxPool", gpu_out, cpu_out);
+    }
+
     stats_.total_dispatches++;
     return result<gpu_tensor>::success(std::move(output_buf));
 }
@@ -890,6 +956,35 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_concat2_forward_gpu(
         print(MES::_war, "<GPU_Forward_Dispatcher> concat2_forward_gpu失败: {}", ok.error_string());
         stats_.cpu_fallbacks++;
         return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+
+    // GPU/CPU对拍调试
+    if (is_gpu_cpu_debug_enabled()) {
+        // 下载GPU结果
+        std::vector<float> gpu_out;
+        download_tensor(output_buf, gpu_out);
+        // 下载输入
+        device_mgr_->download_from_gpu(in0_mut);
+        device_mgr_->download_from_gpu(in1_mut);
+        // CPU参考实现
+        std::vector<float> cpu_out;
+        size_t spatial = h * w;
+        cpu_out.resize(batch * total_c * spatial);
+        for (int b = 0; b < batch; ++b) {
+            for (int c = 0; c < total_c; ++c) {
+                for (size_t s = 0; s < spatial; ++s) {
+                    size_t out_idx = b * total_c * spatial + c * spatial + s;
+                    if (c < c0) {
+                        size_t src_idx = b * c0 * spatial + c * spatial + s;
+                        cpu_out[out_idx] = in0_mut.host_data[src_idx];
+                    } else {
+                        size_t src_idx = b * c1 * spatial + (c - c0) * spatial + s;
+                        cpu_out[out_idx] = in1_mut.host_data[src_idx];
+                    }
+                }
+            }
+        }
+        log_gpu_cpu_diff_fwd("Concat2", gpu_out, cpu_out);
     }
 
     stats_.total_dispatches++;

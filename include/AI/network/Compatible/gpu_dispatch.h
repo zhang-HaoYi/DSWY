@@ -34,24 +34,12 @@ namespace compatible {
 using ::AI::network::gpu::gpu_backend;
 using ::AI::network::gpu::gpu_buffer;
 using ::AI::network::gpu::gpu_backend_type;
+using ::AI::network::gpu::is_gpu_cpu_debug_enabled;
+using ::AI::network::gpu::set_gpu_cpu_debug;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // GPU/CPU对拍调试层
 // ═══════════════════════════════════════════════════════════════════════════
-
-// 全局调试开关（线程安全的静态变量）
-inline bool& gpu_cpu_debug_enabled() {
-    static bool enabled = false;
-    return enabled;
-}
-
-inline void set_gpu_cpu_debug(bool enabled) {
-    gpu_cpu_debug_enabled() = enabled;
-}
-
-inline bool is_gpu_cpu_debug_enabled() {
-    return gpu_cpu_debug_enabled();
-}
 
 // 对拍日志辅助：计算max_diff和mean_diff并输出
 inline void log_gpu_cpu_diff(const char* layer_name,

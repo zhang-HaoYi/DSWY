@@ -314,7 +314,7 @@ int main(int argc, char** argv) {
     AI::network::compatible::yolov8::yolov8_network::set_show_all_debug(false);
 
     // 开启GPU/CPU对拍调试（验证GPU计算精度）
-    AI::network::compatible::set_gpu_cpu_debug(true);
+    AI::network::gpu::set_gpu_cpu_debug(true);
     print(MES::_inf, "[DEBUG] GPU/CPU对拍调试已开启");
 
     // 运行所有测试
