@@ -13,6 +13,7 @@
 #include "../../message/print.hpp"
 #include <memory>
 #include <string>
+#include <mutex>
 
 namespace rhi {
 namespace directx12 {
@@ -417,51 +418,61 @@ namespace directx12 {
             size_t size
         ) override {
             if (!staging || !data || !m_context) return false;
-            
             auto* dx12_staging = dynamic_cast<dx12_staging_buffer*>(staging);
             if (!dx12_staging) return false;
-            
-            void* mapped = dx12_staging->map();
-            if (!mapped) return false;
-            
-            std::memcpy(mapped, data, size);
-            dx12_staging->unmap();
 
-            // 阶段1：DIRECT 队列转 COPY_DEST
+            ensure_staging_pools();
+            if (!m_upload_staging_pool) return false;
+
+            // 从独立有界上传池取一块 UPLOAD 暂存（常驻映射），用完归还
+            auto* up = m_upload_staging_pool->acquire(size);
+            if (!up) {
+                print(MES::_err, "<DX12_Device> 上传暂存池无可用 UPLOAD 暂存 ({}B), 上传失败", size);
+                return false;
+            }
+            std::memcpy(up->mapped, data, size);
+
+            // 阶段1：DIRECT 队列把 m_gpu_buffer 从 UNORDERED_ACCESS 转 COPY_DEST
             auto direct_pool = create_command_pool();
             auto direct_buf = direct_pool->create_command_buffer();
             auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
-            if (!dx12_direct) return false;
+            if (!dx12_direct) { m_upload_staging_pool->release(up); return false; }
             dx12_direct->begin();
             dx12_staging->transition_upload(dx12_direct->get_command_list());
             dx12_direct->end();
             ID3D12CommandList* t_lists[] = { dx12_direct->get_command_list() };
             m_context->get_command_queue()->ExecuteCommandLists(1, t_lists);
-            if (!m_context->wait_for_gpu(5000)) return false;
+            if (!m_context->wait_for_gpu(5000)) { m_upload_staging_pool->release(up); return false; }
 
-            // 阶段2：COPY 队列仅搬数据（无 TRANSITION）
+            // 阶段2：COPY 队列仅搬数据（无 TRANSITION；从池暂存拷入计算 buffer）
             dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
             auto copy_buf = copy_pool.create_command_buffer();
             auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
-            if (!dx12_copy) return false;
-            dx12_copy->begin();
-            dx12_staging->upload_to_gpu_copy_only(dx12_copy->get_command_list());
-            dx12_copy->end();
-            ID3D12CommandList* c_lists[] = { dx12_copy->get_command_list() };
-            m_context->get_copy_command_queue()->ExecuteCommandLists(1, c_lists);
-            if (!m_context->wait_for_copy_gpu(5000)) return false;
+            bool ok = dx12_copy != nullptr;
+            if (ok) {
+                dx12_copy->begin();
+                dx12_staging->copy_from_upload(dx12_copy->get_command_list(), up->res.Get());
+                dx12_copy->end();
+                ID3D12CommandList* c_lists[] = { dx12_copy->get_command_list() };
+                m_context->get_copy_command_queue()->ExecuteCommandLists(1, c_lists);
+                ok = m_context->wait_for_copy_gpu(5000);
+            }
 
             // 阶段3：DIRECT 队列转回 UNORDERED_ACCESS
             auto back_pool = create_command_pool();
             auto back_buf = back_pool->create_command_buffer();
             auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
-            if (!dx12_back) return false;
-            dx12_back->begin();
-            dx12_staging->transition_back_uav_from_copy_dest(dx12_back->get_command_list());
-            dx12_back->end();
-            ID3D12CommandList* b_lists[] = { dx12_back->get_command_list() };
-            m_context->get_command_queue()->ExecuteCommandLists(1, b_lists);
-            return m_context->wait_for_gpu(5000);
+            if (ok && dx12_back) {
+                dx12_back->begin();
+                dx12_staging->transition_back_uav_from_copy_dest(dx12_back->get_command_list());
+                dx12_back->end();
+                ID3D12CommandList* b_lists[] = { dx12_back->get_command_list() };
+                m_context->get_command_queue()->ExecuteCommandLists(1, b_lists);
+                ok = m_context->wait_for_gpu(5000);
+            }
+
+            m_upload_staging_pool->release(up);
+            return ok;
         }
 
         // ===== 新增：从 GPU 读回数据（L2-A：改走 COPY 硬件队列，两段式） =====
@@ -471,47 +482,63 @@ namespace directx12 {
             size_t size
         ) override {
             if (!staging || !out_data || !m_context) return false;
-            
             auto* dx12_staging = dynamic_cast<dx12_staging_buffer*>(staging);
             if (!dx12_staging) return false;
+
+            ensure_staging_pools();
+            if (!m_readback_staging_pool) return false;
+
+            // 从独立有界读回池取一块 READBACK 暂存（常驻映射），用完归还
+            auto* rb = m_readback_staging_pool->acquire(size);
+            if (!rb) {
+                print(MES::_err, "<DX12_Device> 读回暂存池无可用 READBACK 暂存 ({}B), 读回失败", size);
+                return false;
+            }
 
             // 阶段1：DIRECT 队列把 m_gpu_buffer 从 UNORDERED_ACCESS 转 COPY_SOURCE
             auto direct_pool = create_command_pool();
             auto direct_buf = direct_pool->create_command_buffer();
             auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
-            if (!dx12_direct) return false;
+            if (!dx12_direct) { m_readback_staging_pool->release(rb); return false; }
             dx12_direct->begin();
             dx12_staging->transition_readback(dx12_direct->get_command_list());
             dx12_direct->end();
             ID3D12CommandList* t_lists[] = { dx12_direct->get_command_list() };
             m_context->get_command_queue()->ExecuteCommandLists(1, t_lists);
-            if (!m_context->wait_for_gpu(5000)) return false;
+            if (!m_context->wait_for_gpu(5000)) { m_readback_staging_pool->release(rb); return false; }
 
-            // 阶段2：COPY 队列仅搬数据（无 TRANSITION）
+            // 阶段2：COPY 队列仅搬数据（无 TRANSITION；计算 buffer 拷入池暂存）
             dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
             auto copy_buf = copy_pool.create_command_buffer();
             auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
-            if (!dx12_copy) return false;
-            dx12_copy->begin();
-            dx12_staging->download_from_gpu_copy_only(dx12_copy->get_command_list());
-            dx12_copy->end();
-            ID3D12CommandList* c_lists[] = { dx12_copy->get_command_list() };
-            m_context->get_copy_command_queue()->ExecuteCommandLists(1, c_lists);
-            if (!m_context->wait_for_copy_gpu(5000)) return false;
+            bool ok = dx12_copy != nullptr;
+            if (ok) {
+                dx12_copy->begin();
+                dx12_staging->copy_to_readback(dx12_copy->get_command_list(), rb->res.Get());
+                dx12_copy->end();
+                ID3D12CommandList* c_lists[] = { dx12_copy->get_command_list() };
+                m_context->get_copy_command_queue()->ExecuteCommandLists(1, c_lists);
+                ok = m_context->wait_for_copy_gpu(5000);
+            }
 
             // 阶段3：DIRECT 队列转回 UNORDERED_ACCESS
             auto back_pool = create_command_pool();
             auto back_buf = back_pool->create_command_buffer();
             auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
-            if (!dx12_back) return false;
-            dx12_back->begin();
-            dx12_staging->transition_back_uav_from_copy_source(dx12_back->get_command_list());
-            dx12_back->end();
-            ID3D12CommandList* b_lists[] = { dx12_back->get_command_list() };
-            m_context->get_command_queue()->ExecuteCommandLists(1, b_lists);
-            if (!m_context->wait_for_gpu(5000)) return false;
-            
-            return dx12_staging->readback_data(out_data, size, 0);
+            if (ok && dx12_back) {
+                dx12_back->begin();
+                dx12_staging->transition_back_uav_from_copy_source(dx12_back->get_command_list());
+                dx12_back->end();
+                ID3D12CommandList* b_lists[] = { dx12_back->get_command_list() };
+                m_context->get_command_queue()->ExecuteCommandLists(1, b_lists);
+                ok = m_context->wait_for_gpu(5000);
+            }
+
+            if (ok) {
+                std::memcpy(out_data, rb->mapped, size);
+            }
+            m_readback_staging_pool->release(rb);
+            return ok;
         }
 
         dx12_context* get_context() const {
@@ -523,7 +550,24 @@ namespace directx12 {
         }
 
     private:
+        // 独立有界暂存池（上传/读回），惰性初始化一次：计算 buffer 只持 DEFAULT 显存，
+        // 上传/读回暂存不内建于 buffer，由这两个池按尺寸复接管。
+        void ensure_staging_pools() {
+            std::call_once(m_staging_pool_once, [this]() {
+                auto* dev = m_context ? m_context->get_dx12_device() : nullptr;
+                if (dev) {
+                    m_upload_staging_pool =
+                        std::make_unique<dx12_transfer_staging_pool>(dev, D3D12_HEAP_TYPE_UPLOAD);
+                    m_readback_staging_pool =
+                        std::make_unique<dx12_transfer_staging_pool>(dev, D3D12_HEAP_TYPE_READBACK);
+                }
+            });
+        }
+
         dx12_context* m_context;
+        std::unique_ptr<dx12_transfer_staging_pool> m_upload_staging_pool;
+        std::unique_ptr<dx12_transfer_staging_pool> m_readback_staging_pool;
+        std::once_flag m_staging_pool_once;
     };
 
     inline std::unique_ptr<device> dx12_context::get_device() {

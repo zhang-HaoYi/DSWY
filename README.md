@@ -2,12 +2,18 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.10
+**版本**: 1.14.11
 **更新日期**: 2026-08-24
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-24] - DX12 计算 buffer 原生化 + 独立有界暂存池 + 生产反向 X3000 修复（1.14.11）
+- 🚀 **计算 buffer 原生化**（dx12_staging_buffer.h）：新增 `staging_buffer_type::device`（仅 DEFAULT-heap 一份），`dx12_buffer_pool` 计算 buffer 不再内建 UPLOAD/READBACK——消除训练启动 READBACK E_OUTOFMEMORY（旧 bidirectional 每块白搭 2 倍系统内存）
+- 🚀 **独立有界暂存池**（`dx12_transfer_staging_pool`）：UPLOAD/READBACK 单角色、常驻映射、按尺寸分桶复用、软上限 256MB 驱逐释放、互斥锁并发安全；`dx12_device` 上传/读回改走暂存池（保持三队列两段式）
+- 🔧 **修复生产反向路径 X3000**：`gpu_backward_dispatcher` batched 反向 3 处 conv2d_backward getter 漏传 `backend_type_`（DX12 误拿 GLSL 进翻译器），补参改走 `*_dx.h`
+- ✅ 验证：test_all_gpu --dx12 通过；test_yolov8（rhi-dx12）训练启动不再 OOM 且反向正常，真机（RTX 5060）验证通过
 
 ### [2026-08-24] - command_queue 抽象化 + DX12 三硬件队列（RHI v1.4.0, L2-A）
 - 🚀 **`command_queue` 抽象接口化 + `submitter`**（command_queue.h）：从纯 CPU 优先级队列升级为「提交一批命令并交由后端执行」抽象接口，新增 `submitter` 提交通道并按 active backend 自动路由；纯 CPU 排队逻辑沉入 `gl_submitter` 软实现（就繁原则）

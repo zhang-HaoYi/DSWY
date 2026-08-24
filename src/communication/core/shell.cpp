@@ -34,7 +34,7 @@ std::string shell(const std::string& cmd) {
         result += buffer.data();
     }
 
-    print(MES::_inf, "<shell>命令" + command + "执行成功");
+    print(MES::_log, "<shell>命令" + command + "执行成功");
 
 #if defined(_WIN32) || defined(_WIN64)
     int return_code = _pclose(pipe);

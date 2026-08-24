@@ -433,3 +433,23 @@ GL 侧 `gl_buffer_pool` 已完整实现 `rhi::buffer_pool` 统一接口（分桶
 - **不属回归**：历史已知、范围明确，仅限这两个 GLSL 源测试用例；rhi_dev_log 已多次记载。DX 计算着色器规范已定为「直接写 HLSL」，故**不修**（补翻译器投入产出比低，且 DX 路径已弃用翻译器）。
 - **生产 DX 着色器来源核实**：AI GPU 算子着色器为**内嵌 C++ 头文件字符串常量**（非磁盘 .hlsl 文件）——GLSL 版 `include/AI/network/gpu/shaders/*_gl.h`、HLSL 版同名单 `*_dx.h`，经 `shaders::pick_shader(glsl, hlsl, backend)` 按 `backend==directx12` 选 HLSL。`*_dx.h` 为纯 HLSL（`RWStructuredBuffer...register(uN)`/`cbuffer...register(b0)`/`SV_DispatchThreadID`），无 `#version`/`layout(...)`，`dx12_shader::parse_shader_code` 判定为 HLSL 直接编译、**不经翻译器**，生产 DX 链路不会触发 X3000。
 - **无 `res/shader` 磁盘目录**：`shader_loader` 默认目录为 `res/shader`，但仓库 `res/` 下无 `shader/` 子目录（仅 bin/dataset/README.txt/apple_1.jpg/config.json），且 AI GPU 调度不走盘面加载。
+
+---
+
+## DX12 计算 buffer 原生化 + 独立有界暂存池 + 反向路径 X3000 修复（2026-08-24，v1.14.11）
+
+### 生产 X3000 真源定位（非历史测试翻译器问题）
+- **症状**：test_yolov8（rhi-dx12）训练前向 10 个着色器编译成功后，`DX12_Shader` 编译失败 `X3000: unexpected token ':' (4,35)`。
+- **排查**：`_log` 日志打印崩溃前那条 HLSL 源码——是**残缺 HLSL**（`Weights/GradOut/GradInput` 声明对不上 `W/G/C` 使用、`GTid/WGid` 未声明、`#define TILE 16` + `push_constant_1_N`），即 GLSL 过翻译器的产物。
+- **根因**：`gpu_backward_dispatcher.h` batched 反向路径 3 处 `get_conv2d_backward_{input,weights,bias}_shader()` **漏传 `backend_type_`**，getter 默认回落 `opengl`，DX12 下拿回 `*_GL`（GLSL）→ `dx12_shader` 翻译器产出残缺 HLSL → X3000。同文件 tiled 路径（550-768 行）传了 `backend_type_`，两路径不一致。
+- **修复**：3 处补 `(backend_type_)`，DX12 改走健全 `*_dx.h`。
+
+### DX12 计算 buffer 原生化（DX 写法，差异 RHI 抹平）
+- **动机**：`dx12_buffer_pool` 给计算 buffer 用 `bidirectional`，每个计算 buffer 一次性提交 DEFAULT+UPLOAD+READBACK 三份资源（其中 2 份系统内存），训练伊始多个 buffer 同时物化 → 系统提交配额先顶爆 → `创建READBACK缓冲区 E_OUTOFMEMORY`（GL 仅 1 份显存，故富足）。
+- **改动**（`dx12_staging_buffer.h`）：
+  - 新增 `staging_buffer_type::device`（仅 DEFAULT-heap，不建 upload/readback）；`map()` 对 device 角色返回空。
+  - `dx12_buffer_pool::obtain_raw` 建计算 buffer 改用 `device`。
+  - 新增 `dx12_transfer_staging_pool`（独立有界暂存池）：UPLOAD/READBACK 单角色、**常驻映射**、按尺寸分桶（512 对齐）最小适配复用；**池满**：软上限 256MB，超限逐驱最大空闲桶释放内存，空闲全在途返空（调用方优雅降级）；**并发**：互斥锁保护 acquire/release/驱逐/析构。
+- **传输**（`dx12_device.h`）：`upload/download_buffer_from_gpu` 惰性取/还池暂存（`call_once` 初始化两池），保持三队列两段式（DIRECT 转状态 → COPY 搬运 → DIRECT 转回）；计算 buffer 上新增 `copy_from_upload/copy_to_readback`（外部暂存搬运）。
+- **并发安全**：暂存池传输同步 wait 后归还，杜绝"GPU 未读完即复用"；独立池与计算缓冲池解耦，避免跨池锁竞争。
+- ✅ **验证**：编译通过；`test_dx12_buffer_pool`/`test_all_gpu --dx12` 通过；`test_yolov8`（rhi-dx12）训练启动不再 OOM、反向正常，真机（RTX 5060）验证通过。

@@ -15,6 +15,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <map>
+#include <mutex>
 
 namespace rhi {
 namespace directx12 {
@@ -22,9 +24,10 @@ namespace directx12 {
     using namespace Microsoft::WRL;
 
     enum class staging_buffer_type {
-        upload,
-        readback,
-        bidirectional
+        upload,          // DEFAULT + UPLOAD（仅上传）
+        readback,        // DEFAULT + READBACK（仅读回）
+        bidirectional,   // DEFAULT + UPLOAD + READBACK（自包含，兼容旧路径/测试）
+        device           // 仅 DEFAULT 显存（计算/存储 buffer 的 DX 原生形态，不内置暂存）
     };
 
     struct staging_buffer_desc {
@@ -55,6 +58,11 @@ namespace directx12 {
         void* map() override {
             if (m_mapped_data) {
                 return m_mapped_data;
+            }
+
+            // 仅 DEFAULT 的计算/存储 buffer 不内置暂存，无可映射内存，返回空
+            if (m_staging_type == staging_buffer_type::device) {
+                return nullptr;
             }
 
             if (m_staging_type == staging_buffer_type::readback) {
@@ -196,6 +204,21 @@ namespace directx12 {
             if (!m_readback_buffer || !m_gpu_buffer) return;
             cmd_list->CopyBufferRegion(m_readback_buffer.Get(), 0,
                                        m_gpu_buffer.Get(), 0, m_size);
+        }
+
+        // ===== 独立暂存池搬运（计算 buffer 为 device 角色，不含内置暂存）=====
+        // 上传：把外部 UPLOAD 暂存（转移池持有）拷入本 DEFAULT 计算 buffer。
+        // 前提：m_gpu_buffer 已由 DIRECT 队列转 COPY_DEST。
+        void copy_from_upload(ID3D12GraphicsCommandList* cmd_list, ID3D12Resource* up) {
+            if (!m_gpu_buffer || !up) return;
+            cmd_list->CopyBufferRegion(m_gpu_buffer.Get(), 0, up, 0, m_size);
+        }
+
+        // 读回：把本 DEFAULT 计算 buffer 拷入外部 READBACK 暂存（转移池持有）。
+        // 前提：m_gpu_buffer 已由 DIRECT 队列转 COPY_SOURCE。
+        void copy_to_readback(ID3D12GraphicsCommandList* cmd_list, ID3D12Resource* rb) {
+            if (!m_gpu_buffer || !rb) return;
+            cmd_list->CopyBufferRegion(rb, 0, m_gpu_buffer.Get(), 0, m_size);
         }
 
         // ===== L2-A：显式状态转换（由 DIRECT/COMPUTE 队列执行）=====
@@ -588,12 +611,14 @@ namespace directx12 {
                 ++m_reused_count;
                 return buf;
             }
-            // 池空：新建双向暂存缓冲（GPU DEFAULT + UPLOAD + READBACK，可上传下载）
+            // 池空：新建计算/存储 buffer —— DX 原生形态仅建 DEFAULT 显存一份，
+            // 不再内建 UPLOAD/READBACK（旧 bidirectional 每个 buffer 白搭 2 倍系统内存，
+            // 训练伊始即触发 READBACK E_OUTOFMEMORY）；上传/读回由独立有界暂存池承接。
             staging_buffer_desc desc;
             desc.size = key;
             desc.type = buffer_type::storage;
             desc.usage = buffer_usage::storage_buffer;
-            desc.staging_type = staging_buffer_type::bidirectional;
+            desc.staging_type = staging_buffer_type::device;
             try {
                 auto* buf = new dx12_staging_buffer(m_device.Get(), desc);
                 ++m_created_count;
@@ -630,5 +655,182 @@ namespace directx12 {
         size_t m_reused_count = 0;
     };
 
+    // =====================================================================
+    // 独立有界暂存池（UPLOAD / READBACK 单角色）
+    // =====================================================================
+    // 与 dx12_buffer_pool 解耦，承接计算 buffer（device 角色，仅 DEFAULT 显存）
+    // 的上传/读回暂存。设计（DX 原生）：
+    //   - 只持有 UPLOAD 或 READBACK 一种 heap 资源（不建计算 DEFAULT）
+    //   - 常驻映射：创建即 map 并保留指针，复用零 map/unmap 开销
+    //   - 按尺寸分桶（512 字节对齐）最小适配复用
+    //   - 有界：软上限控制驻留总字节；池满且无空闲可驱逐时驱逐最大空闲桶释放内存；
+    //     若空闲全空（并发全在途）则返回 nullptr，由调用方优雅降级
+    //   - 并发：互斥锁保护 acquire/release/驱逐/析构；传输同步 wait 后释放，故
+    //     归还直接回空闲表（无需延迟退役）
+    class dx12_transfer_staging_pool {
+    public:
+        dx12_transfer_staging_pool(ID3D12Device* device, D3D12_HEAP_TYPE heap_type,
+                                   size_t soft_cap_bytes = 256 * 1024 * 1024)
+            : m_device(device), m_heap_type(heap_type), m_soft_cap_bytes(soft_cap_bytes) {}
+
+        ~dx12_transfer_staging_pool() { shutdown(); }
+
+        struct staging {
+            ComPtr<ID3D12Resource> res;
+            void* mapped = nullptr;
+            size_t size = 0;
+        };
+
+        // 取一块 ≥ bytes 的暂存（最小适配）；池满且无可驱逐/在途占满时返回 nullptr
+        staging* acquire(size_t bytes) {
+            const size_t key = align512(bytes);
+            std::lock_guard<std::mutex> lock(m_mutex);
+
+            // 1) 空闲表最小适配复用
+            auto eq = m_free.find(key);
+            staging* s = nullptr;
+            if (eq != m_free.end() && !eq->second.empty()) {
+                s = eq->second.back();
+                eq->second.pop_back();
+                if (eq->second.empty()) m_free.erase(eq);
+            } else {
+                auto it = m_free.upper_bound(key);
+                if (it != m_free.end()) {
+                    s = it->second.back();
+                    it->second.pop_back();
+                    if (it->second.empty()) m_free.erase(it);
+                }
+            }
+            if (s) { ++m_reuse_count; return s; }
+
+            // 2) 未超上限：新建（常驻映射）
+            if (m_total_bytes + key <= m_soft_cap_bytes || m_free.empty()) {
+                staging* ns = create(key);
+                if (ns) { m_total_bytes += key; ++m_created_count; ++m_count; }
+                return ns;
+            }
+
+            // 3) 池满：驱逐空闲表最大桶释放内存，为新尺寸腾空间
+            if (m_free.empty()) return nullptr; // 并发全在途，无可驱逐
+            size_t need = (m_total_bytes + key) > m_soft_cap_bytes ? (m_total_bytes + key) - m_soft_cap_bytes : 0;
+            size_t freed = 0;
+            while (!m_free.empty() && freed < need) {
+                auto largest = std::prev(m_free.end()); // std::map 最大 key
+                staging* b = largest->second.back();
+                largest->second.pop_back();
+                freed += largest->first;
+                m_total_bytes -= largest->first;
+                --m_count;
+                if (largest->second.empty()) m_free.erase(largest);
+                destroy(b);
+            }
+            // 驱逐后空间充裕则新建
+            if (m_total_bytes + key <= m_soft_cap_bytes) {
+                staging* ns = create(key);
+                if (ns) { m_total_bytes += key; ++m_created_count; ++m_count; }
+                return ns;
+            }
+            return nullptr;
+        }
+
+        // 归还暂存：传输已同步 wait，可直接回空闲表复用
+        void release(staging* s) {
+            if (!s) return;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_free[s->size].push_back(s);
+        }
+
+        // 驱逐所有空闲暂存并释放其资源（显存/系统内存回收），在途的除外
+        void evict_free() {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& [k, list] : m_free) {
+                for (staging* b : list) { m_total_bytes -= b->size; --m_count; destroy(b); }
+            }
+            m_free.clear();
+        }
+
+        void shutdown() {
+            evict_free();
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_total_bytes = 0;
+            m_count = 0;
+        }
+
+        // 健康统计
+        size_t total_bytes() const { return m_total_bytes; }
+        size_t count() const { return m_count; }
+        size_t created_count() const { return m_created_count; }
+        size_t reuse_count() const { return m_reuse_count; }
+        size_t free_count() const {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            size_t n = 0;
+            for (auto& [k, list] : m_free) n += list.size();
+            return n;
+        }
+
+    private:
+        static size_t align512(size_t bytes) { return (bytes + 511u) & ~size_t{511u}; }
+
+        staging* create(size_t bytes) {
+            D3D12_HEAP_PROPERTIES hp = {};
+            hp.Type = m_heap_type;
+            hp.CreationNodeMask = 1;
+            hp.VisibleNodeMask = 1;
+
+            D3D12_RESOURCE_DESC desc = {};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Alignment = 0;
+            desc.Width = bytes;
+            desc.Height = 1;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.Format = DXGI_FORMAT_UNKNOWN;
+            desc.SampleDesc.Count = 1;
+            desc.SampleDesc.Quality = 0;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+            D3D12_RESOURCE_STATES init_state =
+                (m_heap_type == D3D12_HEAP_TYPE_UPLOAD) ? D3D12_RESOURCE_STATE_GENERIC_READ
+                                                        : D3D12_RESOURCE_STATE_COPY_DEST;
+
+            ComPtr<ID3D12Resource> res;
+            HRESULT hr = m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
+                                                           init_state, nullptr, IID_PPV_ARGS(&res));
+            if (FAILED(hr)) return nullptr;
+
+            auto s = new staging;
+            s->res = res;
+            s->size = bytes;
+            s->mapped = nullptr;
+            // 常驻映射：UPLOAD 无读（{0,0}），READBACK 全范围读
+            D3D12_RANGE range = { 0, 0 };
+            if (m_heap_type == D3D12_HEAP_TYPE_READBACK) {
+                range = { 0, bytes };
+            }
+            if (FAILED(res->Map(0, &range, &s->mapped))) {
+                delete s;
+                return nullptr;
+            }
+            return s;
+        }
+
+        static void destroy(staging* s) {
+            if (s && s->res) s->res->Unmap(0, nullptr);
+            delete s;
+        }
+
+        ID3D12Device* m_device;
+        D3D12_HEAP_TYPE m_heap_type;
+        size_t m_soft_cap_bytes;
+        mutable std::mutex m_mutex;
+        std::map<size_t, std::vector<staging*>> m_free; // key = 512 对齐尺寸
+        size_t m_total_bytes = 0;
+        size_t m_count = 0;
+        size_t m_created_count = 0;
+        size_t m_reuse_count = 0;
+    };
+
 }
+
 }

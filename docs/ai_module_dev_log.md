@@ -1034,3 +1034,17 @@ AI 模块最终接入 DX12 的 RHI 基础设施铺路：DX12 侧 `dx12_buffer_po
 - **DX12 GLSL→HLSL 翻译器不完善**（uniform/std430 行报 DXC X3000）——DX12 计算着色器直接写 HLSL
 - 静态库改动需显式重建消费测试目标（否则 exe 链接旧 lib 验证假象）
 - acquire OOM 分支已修复（try/catch 转返回 nullptr）+ 池设备句柄 ComPtr 自持 + 新增显式 release 测试用例（4/4 通过）
+
+---
+
+## 生产反向路径 X3000 修复 + DX12 计算 buffer 原生化（2026-08-24，1.14.11）
+
+### 生产 X3000（非历史测试翻译器问题）
+- **症状**：test_yolov8（rhi-dx12）训练前向 10 个 shader 编译成功后，`DX12_Shader` 编译失败 X3000 (4,35) `unexpected token ':'`。
+- **根因**：`gpu_backward_dispatcher.h` batched 反向 3 处 `get_conv2d_backward_{input,weights,bias}_shader()` 漏传 `backend_type_`，默认回落 `opengl`，DX12 拿回 `*_GL`（GLSL）进 `dx12_shader` 翻译器 → 残缺 HLSL → X3000。同文件 tiled 路径（550-768 行）传参，两路径不一致。
+- **修复**：3 处补 `(backend_type_)`，DX12 改走健全 `*_dx.h`。
+
+### DX12 计算 buffer 原生化（消训练启动 READBACK E_OUTOFMEMORY）
+- **动机**：`dx12_buffer_pool` 计算 buffer 用 `bidirectional`，每块一次性提交 DEFAULT+UPLOAD+READBACK 三份（2 份系统内存），训练伊始多 buffer 同时物化 → 系统提交配额顶爆 → `创建READBACK E_OUTOFMEMORY`；GL 仅 1 份显存故富足。
+- **修复**（rhi/directx12）：新增 `staging_buffer_type::device`（计算 buffer 仅 DEFAULT）+ `dx12_transfer_staging_pool`（独立有界暂存池，UPLOAD/READBACK 单角色、常驻映射、512 对齐分桶复用、软上限 256MB 驱逐、互斥锁并发安全）；`dx12_device` 上传/读回改走暂存池（保持三队列两段式）。AI 层 API 不变（gpu_tensor / buffer_pool 语义由 RHI 抹平）。
+- **验证**：编译通过；test_all_gpu --dx12 通过；test_yolov8（rhi-dx12）训练启动不再 OOM、反向正常，真机（RTX 5060）验证通过。

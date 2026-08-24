@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.14.10 (2026-08-24) |
-| 活跃开发 | **RHI command_queue 抽象化 + DX12 三硬件队列重叠（RHI v1.4.0）**：`command_queue` 升级为抽象接口 + `submitter` 提交通道（按 active backend 自动路由，纯 CPU 排队沉入 gl_submitter 软实现）；`command_queue_type{graphics,compute,copy}` 枚举（GL 三枚举值多对一软映射）；`dx12_context` 创建 DIRECT/COMPUTE/COPY 三硬件队列 + 各自独立 fence；`dx12_command_buffer/pool` 命令列表类型参数化；上传/读回走 COPY 队列（两段式：DIRECT 转状态 + COPY 仅 CopyBufferRegion）；`dx12_submitter::submit_transfer_compute_readback` 跨队列 fence 衔接。**YOLOv8 GPU 路由完善（L2-B）**：DETECT 头权重 GPU 常驻缓存（detect_gpu_weights_，backward 随步清理）+ DETECT 特征图惰性读回（全 GPU 链不重复下载 CPU 副本）+ CONCAT CPU 回退去重下载。验证：test_all_gpu --dx12/--opengl 双臂 16/16、test_command_queue_triple 3/3、test_yolov8_variant 4/4、test_gpu_data_flow 5/5 |
+| 最新版本 | 1.14.12 (2026-08-24) |
+| 活跃开发 | **ai_cli 前端终端 UI 交互优化（1.14.12）**：主界面新增「视觉检测 / LLM 对话 / TTS 合成」入口；训练状态与日志页重构为四象限终端 UI（左上系统资源 CPU/内存/显存、右侧网络+双进度条、底部实时日志）；训练参数改用弹窗编辑（`terminal_popup_menu` / `input_text`）；服务端新增库内 `[PID] |INF|` 日志解析（网络结构 / 开始训练 / epoch / 验证）并入 `g_training` |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | `test_theme_animation` 的 `multiple_tweens_with_theme_switch` 用例存在**既有**窗口动画 crash（UI/Window/core/animation.h，未改动）；**DX12 GLSL→HLSL 翻译器不完善**（`uniform`/`layout(std430...)` 行报 DXC X3000——test_rhi_dx12 的 vector_add/grayscale 两个既有用例因比失败；DX12 计算着色器一律直接写 HLSL）；batch=8/16 显存容量超 8GB（全尺度模型 ~49M 参数，res/yolov8.yaml 默认加载 n 变体 ~1.8M 参数可显著缓解；全量 l/x 仍可能超限，由 RHI 溢出机制兜底）；缓冲池存储替换残留 ~40MB/轮（驱动侧，85% 阈值兜底，长跑观察 vram 收敛性）；剩余性能项：C2F split 下载+重传 / SPPF sync_bn 5 拆批 / SPPF backward 仍为下载式；DETECT 权重常驻已解决（L2-B）；test_gpu_data_flow/test_yolov8 退出阶段 teardown 栈溢出为**既有**问题（改动前同存，0xC0000409，析构期清理链路） |
 
@@ -15,6 +15,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **DX12 计算 buffer 原生化 + 独立有界暂存池（1.14.11）** | ✅ | 新增 `staging_buffer_type::device`（计算 buffer 仅 DEFAULT-heap 一份）+ `dx12_transfer_staging_pool`（独立有界暂存池：UPLOAD/READBACK 单角色、常驻映射、512 对齐分桶复用、软上限 256MB 驱逐、互斥锁并发安全）；`dx12_device` 上传/读回改走暂存池（保持三队列两段式）。**修复生产反向路径 X3000**：batched 反向 3 处 conv2d_backward getter 漏传 `backend_type_` 补参。验证：编译通过、test_all_gpu --dx12 通过、test_yolov8（rhi-dx12）训练启动不再 E_OUTOFMEMORY 且反向正常，真机（RTX 5060）验证通过 |
 | **RHI command_queue 抽象化 + DX12 三队列（RHI v1.4.0, L2-A）** | ✅ | `command_queue` 升级为抽象接口 + `submitter`（按 active backend 自动路由，纯 CPU 排队沉入 gl_submitter）；`command_queue_type{graphics,compute,copy}`（GL 三枚举值多对一软映射）；`dx12_context` 创建 DIRECT/COMPUTE/COPY 三硬件队列 + 独立 fence；`dx12_command_buffer/pool` 命令列表类型参数化；上传/读回走 COPY 队列（两段式：DIRECT 转状态 + COPY 仅 CopyBufferRegion）；`dx12_submitter::submit_transfer_compute_readback` fence 跨队列衔接；**修复 COPY 列表内 TRANSITION 屏障非法致 DEVICE_REMOVED**（test_copy_isolate 隔离实验铁证）。验证：test_command_queue_triple 3/3、test_all_gpu --dx12/--opengl 双臂 16/16 |
 | **YOLOv8 GPU 路由完善（1.14.10, L2-B）** | ✅ | DETECT 头权重 GPU 常驻缓存（detect_gpu_weights_，backward 随步清理）+ DETECT 特征图惰性读回（全 GPU 链不重复下载 CPU 副本，backward 兜底重下）+ CONCAT CPU 回退去重下载（saved 有数据优先用）。验证：test_yolov8_variant 4/4、test_gpu_data_flow 5/5 |
 | **终端 UI 主题 + 鼠标交互（1.14.9）** | ✅ | **主题向 OpenCode 官方靠拢**：`colors::opencode` 改为深黑背景 `#0a0a0a` + 暖橙主色 `#fab283` + 灰阶/边框/面板背景/次级蓝/紫，与 opencode TUI 视觉一致（color.h/theme.h）；**鼠标点击支持**（terminal_ui.h）：`terminal_mouse_event`/`input_event` 统一事件模型 + `poll_event_nowait()` 统一轮询（按键/鼠标）+ `read_mouse_nowait()`；`enable_raw_mode()` 启用 `ENABLE_MOUSE_INPUT` 并关闭 `QUICK_EDIT_MODE`（配合 `ENABLE_EXTENDED_FLAGS`），否则点击变文本选择工字形光标；修复 `read_key()` 句柄无效无限空转；**interactive_menu**（interactive_menu.h）：`handle_mouse()` 左键点击激活/右键取消/滚轮滚动/**悬停高亮**（MOUSE_MOVED→move 事件→`hover_select` 移动选中）；**text_input**（text_input.h）：左键点击定位光标；验证：test_terminal_ui 11/11 通过（新增鼠标事件/菜单鼠标/悬停/输入框鼠标用例）、ai_cli 编译链接通过 |

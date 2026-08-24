@@ -1619,17 +1619,20 @@ static void sysinfo_poll() {
         g_sys.cpu = static_cast<float>(std::atof(trim_text(cpu).c_str()));
     } catch (...) {}
     try {
-        // 内存：TotalVisibleMemorySize / FreePhysicalMemory（单位 KB）
+        // 内存：TotalVisibleMemorySize / FreePhysicalMemory（单位 KB → MB）
+        // 注意：comm::shell 外层已是 powershell.exe /c "..."，命令内不得再嵌套转义双引号，
+        // 否则两层引号冲突致 PowerShell 语法错误、输出为空（曾导致 0/0）。
+        // 用单引号包裹脚本避免 $ 变量被外层展开。
         std::string mem = comm::shell(
             "powershell -NoProfile -Command "
-            "\"$m=Get-CimInstance Win32_OperatingSystem; "
-            "[math]::Round(($m.TotalVisibleMemorySize-$m.FreePhysicalMemory)/1024); "
-            "[math]::Round($m.TotalVisibleMemorySize/1024)\"");
+            "'(Get-CimInstance Win32_OperatingSystem) | ForEach-Object { "
+            "[int]($_.TotalVisibleMemorySize/1024); "
+            "[int](($_.TotalVisibleMemorySize-$_.FreePhysicalMemory)/1024) }'");
         std::istringstream iss(mem);
         std::string a, b;
         iss >> a >> b;
-        g_sys.mem_used_mb = static_cast<float>(std::atof(a.c_str()));
-        g_sys.mem_total_mb = static_cast<float>(std::atof(b.c_str()));
+        g_sys.mem_total_mb = static_cast<float>(std::atof(a.c_str()));
+        g_sys.mem_used_mb = static_cast<float>(std::atof(b.c_str()));
     } catch (...) {}
 #else
     try {
@@ -1650,28 +1653,60 @@ static void sysinfo_poll() {
     } catch (...) {}
 #endif
 
-    // 显卡信息（nvidia-smi 通用）
+    // 显卡信息：多卡加权汇总（NVIDIA / AMD / 虚拟适配器均适用）
+    // 不再依赖 nvidia-smi 位于 PATH——其在 DriverStore 的哈希目录下，直接调用会失败。
+    // 改为用 PowerShell 在常见位置定位 nvidia-smi.exe 完整路径后调用；找不到时回退到
+    // Win32_VideoController 汇总物理显卡。多张物理卡时逐行累加利用率并求和显存。
+    float gpu_u = 0.0f, gpu_mu = 0.0f, gpu_mt = 0.0f;
+    int gpu_count = 0;
     try {
-        std::string gpu = comm::shell(
-            "nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total "
-            "--format=csv,noheader,nounits");
-        std::string line;
-        std::istringstream iss(gpu);
-        if (std::getline(iss, line) && !trim_text(line).empty()) {
-            // 形如：65, 1536, 8192
-            float u = 0, mu = 0, mt = 0;
-            if (std::sscanf(line.c_str(), "%f, %f, %f", &u, &mu, &mt) == 3) {
-                g_sys.gpu = u;
-                g_sys.gpu_mem_used_mb = mu;
-                g_sys.gpu_mem_total_mb = mt;
+        static const char* kSmi =
+            "powershell -NoProfile -Command "
+            "'$cands=@("
+            "\"C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe\","
+            "\"C:\\Windows\\System32\\nvidia-smi.exe\");"
+            "$cands | ForEach-Object { if (Test-Path $_) { $_; break } }'";
+        std::string smi_path = trim_text(comm::shell(kSmi));
+        std::string gpu;
+        if (!smi_path.empty())
+            gpu = comm::shell(smi_path +
+                " --query-gpu=utilization.gpu,memory.used,memory.total "
+                "--format=csv,noheader,nounits");
+        if (trim_text(gpu).empty()) {
+            // 无可执行 nvidia-smi → 回退 CIM 探测物理显卡，仅汇总显存
+            std::string cim = comm::shell(
+                "powershell -NoProfile -Command "
+                "'Get-CimInstance Win32_VideoController | "
+                "Where-Object { $_.Name -notmatch \"Virtual|Remote|Basic Display|Microsoft\" } | "
+                "ForEach-Object { [int]($_.AdapterRAM/1048576) }'");
+            std::istringstream ciss(cim);
+            std::string n;
+            while (std::getline(ciss, n)) {
+                size_t v = std::strtoul(trim_text(n).c_str(), nullptr, 10);
+                gpu_mt += static_cast<float>(v);
+            }
+            gpu_count = gpu_mt > 0 ? 1 : 0;
+        } else {
+            std::istringstream iss(gpu);
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (trim_text(line).empty()) continue;
+                // 形如：65, 1536, 8192（每张卡一行）
+                float u = 0, mu = 0, mt = 0;
+                if (std::sscanf(line.c_str(), "%f, %f, %f", &u, &mu, &mt) == 3) {
+                    gpu_u += u;
+                    gpu_mu += mu;
+                    gpu_mt += mt;
+                    ++gpu_count;
+                }
             }
         }
-        g_sys.valid = true;
-    } catch (...) {
-        g_sys.gpu = 0.0f;
-        g_sys.gpu_mem_used_mb = 0.0f;
-        g_sys.gpu_mem_total_mb = 0.0f;
-    }
+    } catch (...) {}
+    // 多卡时取利用率均值，显存求和
+    g_sys.gpu = gpu_count > 0 ? gpu_u / gpu_count : 0.0f;
+    g_sys.gpu_mem_used_mb = gpu_mu;
+    g_sys.gpu_mem_total_mb = gpu_mt;
+    g_sys.valid = true;
 }
 
 /// 单次轮询 /tools/train_models_log 拉取日志文本并入缓存（线程池工作线程执行）
@@ -1728,37 +1763,39 @@ static void frontend_view_logs(uint16_t port) {
     ui::terminal::canvas cvs(term_w, term_h);
 
     // 系统信息面板（左上）
+    // 注意：子控件须用 shared_ptr 统一持有同一实例（add_child 只持有指针不复制），
+    // 否则后续 set_bounds/set_text 只改局部副本，panel 渲染的是拷贝对象 → 空白
     ui::terminal::terminal_panel sys_panel;
     sys_panel.set_title("系统资源");
-    ui::terminal::terminal_label sys_cpu;
-    ui::terminal::terminal_label sys_mem;
-    ui::terminal::terminal_label sys_gpu;
-    ui::terminal::terminal_label sys_vram;
-    sys_panel.add_child(std::make_shared<ui::terminal::terminal_label>(sys_cpu));
-    sys_panel.add_child(std::make_shared<ui::terminal::terminal_label>(sys_mem));
-    sys_panel.add_child(std::make_shared<ui::terminal::terminal_label>(sys_gpu));
-    sys_panel.add_child(std::make_shared<ui::terminal::terminal_label>(sys_vram));
+    auto sys_cpu  = std::make_shared<ui::terminal::terminal_label>();
+    auto sys_mem  = std::make_shared<ui::terminal::terminal_label>();
+    auto sys_gpu  = std::make_shared<ui::terminal::terminal_label>();
+    auto sys_vram = std::make_shared<ui::terminal::terminal_label>();
+    sys_panel.add_child(sys_cpu);
+    sys_panel.add_child(sys_mem);
+    sys_panel.add_child(sys_gpu);
+    sys_panel.add_child(sys_vram);
 
     // 网络与进度面板（右上）
     ui::terminal::terminal_panel net_panel;
     net_panel.set_title("网络与训练进度");
-    ui::terminal::terminal_label net_name;
-    ui::terminal::terminal_label net_size;
-    ui::terminal::terminal_progress_bar bar_epoch;
-    ui::terminal::terminal_progress_bar bar_batch;
-    net_panel.add_child(std::make_shared<ui::terminal::terminal_label>(net_name));
-    net_panel.add_child(std::make_shared<ui::terminal::terminal_label>(net_size));
-    net_panel.add_child(std::make_shared<ui::terminal::terminal_progress_bar>(bar_epoch));
-    net_panel.add_child(std::make_shared<ui::terminal::terminal_progress_bar>(bar_batch));
+    auto net_name  = std::make_shared<ui::terminal::terminal_label>();
+    auto net_size  = std::make_shared<ui::terminal::terminal_label>();
+    auto bar_epoch = std::make_shared<ui::terminal::terminal_progress_bar>();
+    auto bar_batch = std::make_shared<ui::terminal::terminal_progress_bar>();
+    net_panel.add_child(net_name);
+    net_panel.add_child(net_size);
+    net_panel.add_child(bar_epoch);
+    net_panel.add_child(bar_batch);
 
     // 实时日志面板（底部）
     ui::terminal::terminal_panel log_panel;
     log_panel.set_title("实时日志");
-    ui::terminal::terminal_console_output log_cv;
-    log_cv.set_max_lines(800);
-    log_cv.set_auto_scroll(true);
-    log_cv.set_show_line_numbers(false);
-    log_panel.add_child(std::make_shared<ui::terminal::terminal_console_output>(log_cv));
+    auto log_cv = std::make_shared<ui::terminal::terminal_console_output>();
+    log_cv->set_max_lines(800);
+    log_cv->set_auto_scroll(true);
+    log_cv->set_show_line_numbers(false);
+    log_panel.add_child(log_cv);
 
     auto frame_start = std::chrono::steady_clock::now();
     bool exit = false;
@@ -1790,23 +1827,23 @@ static void frontend_view_logs(uint16_t port) {
         auto sys_content = sys_panel.content_rect();
         int sy = sys_content.y + 1, sx = sys_content.x + 2;
         int lab_w = sys_content.width - 4;
-        sys_cpu .set_bounds({sx, sy,     lab_w, 1});
-        sys_mem .set_bounds({sx, sy + 1, lab_w, 1});
-        sys_gpu .set_bounds({sx, sy + 2, lab_w, 1});
-        sys_vram.set_bounds({sx, sy + 3, lab_w, 1});
+        sys_cpu ->set_bounds({sx, sy,     lab_w, 1});
+        sys_mem ->set_bounds({sx, sy + 1, lab_w, 1});
+        sys_gpu ->set_bounds({sx, sy + 2, lab_w, 1});
+        sys_vram->set_bounds({sx, sy + 3, lab_w, 1});
 
         // 网络面板子控件（网络名称/大小 + 两条进度条）
         auto net_content = net_panel.content_rect();
         int ny = net_content.y + 1, nx = net_content.x + 2;
         int lab_nw = net_content.width - 4;
-        net_name.set_bounds({nx, ny,     lab_nw, 1});
-        net_size.set_bounds({nx, ny + 1, lab_nw, 1});
-        bar_epoch.set_bounds({nx, ny + 2, lab_nw, 1});
-        bar_batch.set_bounds({nx, ny + 3, lab_nw, 1});
+        net_name ->set_bounds({nx, ny,     lab_nw, 1});
+        net_size ->set_bounds({nx, ny + 1, lab_nw, 1});
+        bar_epoch->set_bounds({nx, ny + 2, lab_nw, 1});
+        bar_batch->set_bounds({nx, ny + 3, lab_nw, 1});
 
         // 日志面板子控件
         auto log_content = log_panel.content_rect();
-        log_cv.set_bounds({log_content.x + 1, log_content.y + 1,
+        log_cv->set_bounds({log_content.x + 1, log_content.y + 1,
                            log_content.width - 2, log_content.height - 2});
 
         // —— 从共享状态刷新文本 ——
@@ -1814,27 +1851,27 @@ static void frontend_view_logs(uint16_t port) {
         {
             char buf[160];
             std::snprintf(buf, sizeof(buf), "CPU: %.0f%%", g_sys.cpu.load());
-            sys_cpu.set_text(buf);
+            sys_cpu->set_text(buf);
             float mu = g_sys.mem_used_mb.load(), mt = g_sys.mem_total_mb.load();
             std::snprintf(buf, sizeof(buf), "内存: %.0f MB / %.0f MB (%.0f%%)",
                           mu, mt, mt > 0 ? mu / mt * 100.0f : 0.0f);
-            sys_mem.set_text(buf);
+            sys_mem->set_text(buf);
             std::snprintf(buf, sizeof(buf), "显卡占用: %.0f%%", g_sys.gpu.load());
-            sys_gpu.set_text(buf);
+            sys_gpu->set_text(buf);
             float gu = g_sys.gpu_mem_used_mb.load(), gt = g_sys.gpu_mem_total_mb.load();
             std::snprintf(buf, sizeof(buf), "显存: %.0f MB / %.0f MB", gu, gt);
-            sys_vram.set_text(buf);
+            sys_vram->set_text(buf);
         }
         // 网络名称 / 大小 / 进度条（读自 g_training）
-        net_name.set_text("网络名称: -");
-        net_size.set_text("网络大小: -");
+        net_name->set_text("网络名称: -");
+        net_size->set_text("网络大小: -");
         float epoch_f = 0.0f, batch_f = 0.0f;
         {
             std::lock_guard<std::mutex> lock(g_training.mtx);
             const json& cur = g_training.current;
             if (cur.is_object()) {
                 if (cur["model"].is_string())
-                    net_name.set_text("网络名称: " + cur["model"].as_string());
+                    net_name->set_text("网络名称: " + cur["model"].as_string());
                 if (cur["network"].is_object()) {
                     const json& net = cur["network"];
                     std::string sz = "网络大小: -";
@@ -1847,7 +1884,7 @@ static void frontend_view_logs(uint16_t port) {
                     if (net["layers_count"].is_number()) {
                         sz += "  层数: " + std::to_string(net["layers_count"].as_int());
                     }
-                    net_size.set_text(sz);
+                    net_size->set_text(sz);
                 }
                 if (cur["progress_percent"].is_number())
                     epoch_f = std::max(0.0f, std::min(1.0f,
@@ -1857,8 +1894,8 @@ static void frontend_view_logs(uint16_t port) {
                              static_cast<float>(cur["batch_progress_percent"].as_int()) / 100.0f));
             }
         }
-        bar_epoch.set_progress(epoch_f);
-        bar_batch.set_progress(batch_f);
+        bar_epoch->set_progress(epoch_f);
+        bar_batch->set_progress(batch_f);
 
         // 日志缓存 → 追加到 console
         {
@@ -1868,7 +1905,7 @@ static void frontend_view_logs(uint16_t port) {
                 pending.swap(g_log_view_lines);
             }
             for (const auto& ln : pending)
-                log_cv.append(ln);
+                log_cv->append(ln);
         }
 
         // —— 更新动画并渲染 ——
