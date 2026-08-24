@@ -1513,10 +1513,12 @@ static void frontend_send_train(uint16_t port) {
         }
 
         // 操作按钮：固定于中下部（btn_y / btn_y+1），始终可见
+        // 注意：文字勿加 ▶/● 等双宽或 Emoji 字符——控制台字体下 draw_button
+        // 按字符宽度裁剪会导致整行异常消失（此前 "▶ 开始训练" 那行不可见）
         btn_start->set_bounds({content.x + 1, btn_y,     max_w, 1});
         btn_back ->set_bounds({content.x + 1, btn_y + 1, max_w, 1});
-        btn_start->set_text("▶ 开始训练");
-        btn_back ->set_text("← 返回主菜单");
+        btn_start->set_text("[ 开始训练 ]");
+        btn_back ->set_text("[ 返回主菜单 ]");
 
         // 更新动画（按钮按下补间）并渲染
         panel.update(delta_ms);
