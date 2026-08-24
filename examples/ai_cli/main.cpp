@@ -691,7 +691,10 @@ static void on_train_exit(unsigned long /*exit_code*/) {
             g_training.config_path.clear();
         }
     }
-    g_train_pipe.reset();
+    // 注意：此回调运行在 ProcessPipe 的读线程内部，不能在这里 g_train_pipe.reset()——
+    // 那会从读线程自身析构该管道，触发 self-join 导致 std::terminate 使服务端崩溃。
+    // 旧管道交由下一次训练任务（start_training_task 末尾 g_train_pipe = pipe）或进程退出时释放，
+    // 届时读线程已结束，可安全析构。
     g_log_ring.add("INFO", "train", "训练进程已退出");
 }
 
@@ -1342,6 +1345,14 @@ static bool terminal_key_pressed() {
 #endif
 }
 
+/// 后台采集到的训练日志文本缓存（线程安全，UI 帧读取后清空）
+/// 前置声明于此，供提交训练后预填服务端回文（frontend_send_train）与监控页共用
+static std::mutex g_log_view_mtx;
+static std::vector<std::string> g_log_view_lines;
+
+// 训练状态与日志监控页（定义于本文件后方，供提交训练后直接跳转）
+static void frontend_view_logs(uint16_t port);
+
 /// 通过 /tools/train_models 提交训练配置（列表式参数编辑）
 static void frontend_send_train(uint16_t port) {
     // 所有可配置参数（键 → 默认值）
@@ -1489,17 +1500,22 @@ static void frontend_send_train(uint16_t port) {
         network::api::http_client client(config);
         auto resp = client.post("/tools/train_models", body.serialize(), "application/json");
         LOG_INFO("POST /tools/train_models 状态码: {}", resp.status_code);
-        std::cout << "服务端响应: " << resp.body << "\n";
-        if (resp.status_code == 409) {
-            std::cout << "提示: 已有训练任务在执行，请稍后再试。\n";
+
+        // 将服务端回文作为实时日志的首条内容填入实时日志区（清空历史残留，确保本次回文置顶）
+        {
+            std::lock_guard<std::mutex> lk(g_log_view_mtx);
+            g_log_view_lines.clear();
+            g_log_view_lines.push_back("[服务端响应 " + std::to_string(resp.status_code) + "]: " +
+                                       resp.body);
+            if (resp.status_code == 409) {
+                g_log_view_lines.push_back("[提示]: 已有训练任务在执行，请稍后再试。");
+            }
         }
+        // 提交完成后直接跳转到训练监控界面，实时日志区展示上面的回文与后续训练输出
+        frontend_view_logs(port);
     } catch (const std::exception& e) {
         LOG_ERROR("提交训练任务异常: {}", e.what());
     }
-
-    std::cout << "按回车返回菜单..."; std::cout.flush();
-    std::string dummy;
-    std::getline(std::cin, dummy);
 }
 
 // ==================== 训练状态与日志页（四象限终端 UI） ====================
@@ -1519,10 +1535,6 @@ struct SysInfo {
     std::atomic<float> gpu_mem_total_mb{0.0f}; // 显存总量 MB
 };
 static SysInfo g_sys;
-
-/// 后台采集到的训练日志文本缓存（线程安全，UI 帧读取后清空）
-static std::mutex g_log_view_mtx;
-static std::vector<std::string> g_log_view_lines;
 
 /// 执行单次系统信息采集（Windows PowerShell / Linux 命令）
 static void sysinfo_poll() {
