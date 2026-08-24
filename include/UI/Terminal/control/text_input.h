@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <functional>
+#include <cstdint>
 #include <vector>
 #include <chrono>
 #include <thread>
@@ -382,29 +383,45 @@ private:
 
     void paste_clipboard() {
 #ifdef _WIN32
-        // 读取剪贴板最新文本（CF_UNICODETEXT = UTF-16），转 UTF-8 后逐字插入
+        // 流式解码剪贴板 UTF-16 为 UTF-32，按剩余容量截断后逐字插入。
+        // 不做全量 UTF-16→UTF-8→UTF-32 转换，避免超长剪贴板阻塞 run() 线程
+        // 导致 ESC/回车无法响应。
         if (!OpenClipboard(nullptr)) return;
         HANDLE h = GetClipboardData(CF_UNICODETEXT);
         if (h) {
             LPCWSTR ws = static_cast<LPCWSTR>(GlobalLock(h));
             if (ws) {
-                std::string utf8;
-                int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
-                if (n > 1) {
-                    utf8.resize(n - 1);
-                    WideCharToMultiByte(CP_UTF8, 0, ws, -1, utf8.data(), n, nullptr, nullptr);
+                size_t src_len = wcslen(ws);
+                size_t remaining = config_.max_length > text_.size()
+                                       ? config_.max_length - text_.size()
+                                       : 0;
+                size_t inserted = 0;
+                size_t i = 0;
+                while (i < src_len && inserted < remaining) {
+                    uint32_t cp = ws[i++];
+                    // 处理 UTF-16 代理对，避免截断后产生非法码点
+                    if (cp >= 0xD800 && cp <= 0xDBFF && i < src_len) {
+                        uint32_t lo = ws[i];
+                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            ++i;
+                        }
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        // 孤立低代理单元，跳过
+                        continue;
+                    }
+                    if (config_.validator &&
+                        !config_.validator(static_cast<char32_t>(cp)))
+                        continue;
+                    text_.insert(cursor_pos_, 1, static_cast<char32_t>(cp));
+                    ++cursor_pos_;
+                    ++inserted;
                 }
                 GlobalUnlock(h);
-                // UTF-8 → UTF-32（text_ 内部存储），逐字符插入
-                std::u32string u32 = text_utils::to_utf32(utf8);
-                for (char32_t ch : u32) {
-                    if (text_.size() >= config_.max_length) break;
-                    if (config_.validator && !config_.validator(ch)) continue;
-                    text_.insert(cursor_pos_, 1, ch);
-                    ++cursor_pos_;
+                if (inserted > 0) {
+                    adjust_scroll();
+                    if (config_.on_change) config_.on_change(get_text());
                 }
-                adjust_scroll();
-                if (!u32.empty() && config_.on_change) config_.on_change(get_text());
             }
         }
         CloseClipboard();
@@ -489,6 +506,11 @@ inline std::string input_text(const std::string& prompt,
 
     text_input input(rect{bx, by, bw, 3}, config);
     input.render(cvs);
+    // 中文输入法(IME)在 raw 模式下会拦截 `\`/`|` 等标点键致界面卡死，给出警示
+    cvs.draw_text(bx + 1, by + 3,
+                  "⚠ 请勿开启中文输入法，会导致程序卡死",
+                  terminal_color::from_hex(0xff5555), terminal_color::default_color(),
+                  cell_flags::dim);
     cvs.render();
     auto result = input.run(bx, by);
     return result.confirmed ? result.text : "";
@@ -519,6 +541,10 @@ inline std::string input_password(const std::string& prompt) {
 
     text_input input(rect{bx, by, bw, 3}, config);
     input.render(cvs);
+    cvs.draw_text(bx + 1, by + 3,
+                  "⚠ 请勿开启中文输入法，会导致程序卡死",
+                  terminal_color::from_hex(0xff5555), terminal_color::default_color(),
+                  cell_flags::dim);
     cvs.render();
     auto result = input.run(bx, by);
     return result.confirmed ? result.text : "";
