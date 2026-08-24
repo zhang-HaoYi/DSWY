@@ -640,19 +640,19 @@ namespace directx12 {
             switch (stage) {
                 case shader_stage::vertex:
                     shader_blob.CopyTo(&m_vertex_shader);
-                    print(MES::_inf, "<DX12_Shader> 顶点着色器编译成功");
+                    print(MES::_log, "<DX12_Shader> 顶点着色器编译成功");
                     break;
                 case shader_stage::fragment:
                     shader_blob.CopyTo(&m_pixel_shader);
-                    print(MES::_inf, "<DX12_Shader> 像素着色器编译成功");
+                    print(MES::_log, "<DX12_Shader> 像素着色器编译成功");
                     break;
                 case shader_stage::geometry:
                     shader_blob.CopyTo(&m_geometry_shader);
-                    print(MES::_inf, "<DX12_Shader> 几何着色器编译成功");
+                    print(MES::_log, "<DX12_Shader> 几何着色器编译成功");
                     break;
                 case shader_stage::compute:
                     shader_blob.CopyTo(&m_compute_shader);
-                    print(MES::_inf, "<DX12_Shader> 计算着色器编译成功");
+                    print(MES::_log, "<DX12_Shader> 计算着色器编译成功");
                     break;
                 default:
                     break;

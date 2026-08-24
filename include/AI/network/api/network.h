@@ -837,7 +837,14 @@ inline api::training_history api::full_trainer::train_loop(
 
     api::training_config train_cfg;
     train_cfg.epochs = 1;
-    train_cfg.learning_rate = cfg.learning_rate;
+    // 线性学习率缩放：base_lr=0.01 对应 batch_size=64（对齐 Ultralytics 官方）
+    // scaled_lr = base_lr * (batch_size / base_batch_size)
+    constexpr float BASE_LR = 0.01f;
+    constexpr int BASE_BATCH_SIZE = 64;
+    train_cfg.learning_rate = BASE_LR * static_cast<float>(cfg.batch_size)
+                            / static_cast<float>(BASE_BATCH_SIZE);
+    print(MES::_inf, "  学习率线性缩放: base_lr={:.4f} * (batch={} / base_batch={}) = {:.6f}",
+          BASE_LR, cfg.batch_size, BASE_BATCH_SIZE, train_cfg.learning_rate);
     train_cfg.optimizer = api::optimizer_type::ADAM;
     train_cfg.verbose = false;
     // 学习率调度器选择
@@ -856,8 +863,9 @@ inline api::training_history api::full_trainer::train_loop(
         // 固定学习率
         train_cfg.lr_scheduler.type = api::lr_scheduler_type::CONSTANT;
     }
-    train_cfg.lr_scheduler.initial_lr = cfg.learning_rate;
-    train_cfg.lr_scheduler.final_lr = cfg.learning_rate * 0.01f;
+    // 调度器使用缩放后的学习率（与 train_cfg.learning_rate 一致）
+    train_cfg.lr_scheduler.initial_lr = train_cfg.learning_rate;
+    train_cfg.lr_scheduler.final_lr = train_cfg.learning_rate * 0.01f;
     train_cfg.lr_scheduler.total_epochs = cfg.epochs;
     train_cfg.random_seed = 42;
 
@@ -961,7 +969,7 @@ inline api::training_history api::full_trainer::train_loop(
             lr_plan = "CONSTANT";
         print(MES::_inf, "  LR方案: {} (warmup={}, cosine={}, final_lr={:.6f})",
               lr_plan, cfg.warmup_epochs, cfg.cosine_annealing ? "是" : "否",
-              cfg.learning_rate * 0.01f);
+              train_cfg.learning_rate * 0.01f);
     }
     print(MES::_inf, "  梯度裁剪: {}", cfg.grad_clip_norm);
     print(MES::_inf, "  后处理: conf={}, iou={}, max_det={}",
