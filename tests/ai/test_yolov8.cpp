@@ -187,9 +187,9 @@ DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
 
     std::vector<result_summary> results;
     //std::vector<std::string> devices = {"cpu", "rhi-gl", "rhi-dx12"};
-    std::vector<std::string> devices = {"cpu"};
+    //std::vector<std::string> devices = {"cpu"};
     //std::vector<std::string> devices = {"rhi-gl"};
-    //std::vector<std::string> devices = {"rhi-dx12"};
+    std::vector<std::string> devices = {"rhi-dx12"};
     //std::vector<std::string> devices = {"cpu", "rhi-gl"};
 
 

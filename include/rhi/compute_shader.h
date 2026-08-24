@@ -160,6 +160,11 @@ namespace rhi {
             batch_active_ = true;
             batch_recorder_.begin();
             batch_cmd_buffer_ = command_pool_->create_command_buffer();
+            // DX12: 命令缓冲区必须 begin() 进入录制状态才能记录 Dispatch 等命令；
+            // GL: begin() 是空操作（立即模式，dispatch 直接执行，无需录制）
+            if (batch_cmd_buffer_) {
+                batch_cmd_buffer_->begin();
+            }
             print(MES::_log, "<ComputeDispatcher> 开始批次录制");
         }
 
@@ -615,11 +620,15 @@ namespace rhi {
             // 管线/布局为裸指针——shader_cache_ 持有其所有权直至调度器销毁，批内安全
             std::shared_ptr<descriptor_set> set_snapshot = descriptor_set_;
             const std::vector<uint32_t> pc_snapshot = push_constant_data_;
-            const bool needs_barrier = !bound_storage_buffers_.empty();
+            // 必须在录制时快照 bound_storage_buffers_：lambda 执行时 this->bound_storage_buffers_
+            // 已被后续 dispatch 的 set_buffer() 覆盖（set_buffer 先 clear 再 push_back），
+            // 不快照会导致所有 dispatch 的 UAV 屏障都指向最后一个 dispatch 的 buffer。
+            const std::vector<buffer*> barrier_buffers_snapshot = bound_storage_buffers_;
 
             batch_recorder_.record_custom(
                 shader_config_.name.empty() ? "compute_dispatch" : shader_config_.name,
-                [this, pipeline_to_use, layout_to_use, set_snapshot, pc_snapshot, dims, needs_barrier]() {
+                [this, pipeline_to_use, layout_to_use, set_snapshot, pc_snapshot, dims,
+                 barrier_buffers_snapshot]() {
                     if (!batch_cmd_buffer_) return;
                     auto* cb = batch_cmd_buffer_.get();
                     cb->bind_compute_pipeline(pipeline_to_use, layout_to_use);
@@ -629,13 +638,12 @@ namespace rhi {
                                                        pc_snapshot.data());
                     }
                     cb->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
-                    // UAV 屏障：对每个 storage buffer 插入 UAV barrier，确保后续 dispatch
-                    // 能看到前一次的写入结果。DX12 的 resource_barrier() 是空操作
-                    // （ResourceBarrier(0, nullptr)），必须逐缓冲插入真实 UAV 屏障。
-                    // GL 后端的 uav_barrier 也是空操作（glMemoryBarrier ALL 在 end 时统一调用），
-                    // 因此该路径对 GL 无副作用。
-                    if (needs_barrier) {
-                        for (auto* buf : bound_storage_buffers_) {
+                    // UAV 屏障：对录制时快照的 storage buffer 插入 UAV barrier，
+                    // 确保后续 dispatch 能看到前一次的写入结果。
+                    // DX12: uav_barrier 插入真实 D3D12_RESOURCE_BARRIER_TYPE_UAV 屏障。
+                    // GL: uav_barrier 是空操作（glMemoryBarrier ALL 在 end 时统一调用）。
+                    if (!barrier_buffers_snapshot.empty()) {
+                        for (auto* buf : barrier_buffers_snapshot) {
                             if (buf) cb->uav_barrier(*buf);
                         }
                     }
@@ -694,8 +702,14 @@ namespace rhi {
                 batch_active_ = false;
                 batch_recorder_.reset();
             } else {
-                // 继续录制（flush 语义）：重建 recorder，批次上下文保持
+                // 继续录制（flush 语义）：重建 recorder + 命令缓冲区
                 batch_recorder_.begin();
+                // DX12: 需要新的命令缓冲区并 begin() 进入录制状态
+                // GL: create_command_buffer/begin 是空操作
+                batch_cmd_buffer_ = command_pool_->create_command_buffer();
+                if (batch_cmd_buffer_) {
+                    batch_cmd_buffer_->begin();
+                }
             }
             print(MES::_log, "<ComputeDispatcher> 批次提交完成, 命令数={}, keep={}",
                   batch.get_command_count(), keep_recording);
@@ -711,6 +725,9 @@ namespace rhi {
                     cmd.custom_executor();
                 }
             }
+            // DX12: 录制完毕必须 end() 关闭命令列表才能提交；
+            // GL: end() 是空操作（立即模式无录制状态）
+            batch_cmd_buffer_->end();
             // 批尾一次同步：GL 后端 glFinish / DX12 fence 等待
             return batch_cmd_buffer_->submit_and_wait();
         }

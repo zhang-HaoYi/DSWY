@@ -59,7 +59,7 @@ add_custom_command(TARGET ai_cli POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ai_cli>/res/audio"
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ai_cli>/res/yaml"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/res/yolov8.yaml"
+        "${CMAKE_SOURCE_DIR}/res/yolov8.yaml"
         "$<TARGET_FILE_DIR:ai_cli>/res/yaml/yolov8.yaml"
     COMMENT "复制 ai_cli 资源文件到输出目录"
 )
