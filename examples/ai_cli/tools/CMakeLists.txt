@@ -76,12 +76,15 @@ set_target_properties(${TRAIN_TOOLS_NAME} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin/Release/ai_cli/tools"
 )
 
-# 复制 tools/res/ 运行时目录结构到输出目录
-# 训练工具运行时需要 res/bin/、res/datasets/、res/models/、res/tmp/ 等子目录
+# 复制 tools/res/ 资源到输出目录
+# - 训练工具运行时通过 cwd=tools/ 下的相对路径解析资源（res/...），
+#   故必须把源 tools/res 的实际内容（datasets/*.ndjson、models/ 等）一并复制，
+#   而非仅创建空目录结构（此前只建目录导致数据集/模型未被复制，训练启动即失败）。
 add_custom_command(TARGET ${TRAIN_TOOLS_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res/bin"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res/datasets"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res/models"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res/tmp"
-    COMMENT "创建 tools/res/ 运行时目录结构"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res/yaml"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/res"
+        "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res"
+    COMMENT "复制 tools/res/ 资源到输出目录（数据集/模型等）"
 )
