@@ -281,6 +281,7 @@ struct TrainingState {
     json current;
     json last_start;
     std::string config_path;             ///< 临时配置文件路径（训练结束后清理）
+    std::vector<std::string> raw_lines;  ///< 工具进程原始输出行（按行累积，供实时日志透传）
 };
 
 /// 全局训练状态
@@ -671,6 +672,16 @@ static void handle_train_output(const std::string& output) {
     std::istringstream iss(output);
     std::string line;
     while (std::getline(iss, line)) {
+        // 始终保留工具原始输出行（供前端“实时日志”区透传展示，而非仅解析后的结构化日志）
+        if (!line.empty()) {
+            std::lock_guard<std::mutex> lock(g_training.mtx);
+            g_training.raw_lines.push_back(line);
+            if (g_training.raw_lines.size() > 1000) {
+                g_training.raw_lines.erase(g_training.raw_lines.begin(),
+                                           g_training.raw_lines.begin() +
+                                               (g_training.raw_lines.size() - 1000));
+            }
+        }
         handle_train_output_line(line);
     }
 }
@@ -1113,8 +1124,8 @@ static network::http::response handle_train_models(const network::http::request&
     return json_response(200, resp);
 }
 
-/// GET /tools/train_models_log —— 实时获取训练结构化状态（前端轮询广播）
-/// 查询参数：?since=N 可选，仅返回 since 之后的新纪录
+/// GET /tools/train_models_log —— 实时获取训练原始输出（前端轮询广播）
+/// 查询参数：?since=N 可选，仅返回 since 之后的新开记录（原始输出行）
 static network::http::response handle_train_models_log(const network::http::request& req) {
     json logs(json::array_type{});
     json current(json::object_type{});
@@ -1128,9 +1139,10 @@ static network::http::response handle_train_models_log(const network::http::requ
     {
         std::lock_guard<std::mutex> lock(g_training.mtx);
         size_t start = static_cast<size_t>(std::max(0, since));
-        if (start < g_training.history.size()) {
-            for (size_t i = start; i < g_training.history.size(); ++i) {
-                logs[static_cast<size_t>(logs.size())] = g_training.history[i];
+        if (start < g_training.raw_lines.size()) {
+            for (size_t i = start; i < g_training.raw_lines.size(); ++i) {
+                // 逐行透传工具原始输出（字节流），前端实时日志区直接展示
+                logs[static_cast<size_t>(logs.size())] = g_training.raw_lines[i];
             }
         }
         if (g_training.current.is_object()) {
@@ -1147,10 +1159,10 @@ static network::http::response handle_train_models_log(const network::http::requ
     return json_response(200, result);
 }
 
-/// 返回当前已解析训练日志条数（供 /tools/train_models_log 增量拉取）
+/// 返回当前已累积的工具原始输出行数（供 /tools/train_models_log 增量拉取）
 static size_t log_count() {
     std::lock_guard<std::mutex> lock(g_training.mtx);
-    return g_training.history.size();
+    return g_training.raw_lines.size();
 }
 
 /// GET / 或 /index.html —— 返回主页 main.html
@@ -1661,7 +1673,8 @@ static void log_poll_once(uint16_t port, int& since) {
                 std::lock_guard<std::mutex> lk(g_log_view_mtx);
                 const auto& arr = r["logs"].as_array();
                 for (const auto& lg : arr) {
-                    g_log_view_lines.push_back(lg.serialize());
+                    // 逐行透传工具原始输出到实时日志区
+                    g_log_view_lines.push_back(lg.is_string() ? lg.as_string() : lg.serialize());
                 }
                 // 限制缓存行数，避免无限增长
                 if (g_log_view_lines.size() > 500) {
