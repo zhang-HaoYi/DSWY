@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.14.12 (2026-08-24) |
-| 活跃开发 | **ai_cli 前端终端 UI 交互优化（1.14.12）**：主界面新增「视觉检测 / LLM 对话 / TTS 合成」入口；训练状态与日志页重构为四象限终端 UI（左上系统资源 CPU/内存/显存、右侧网络+双进度条、底部实时日志）；训练参数改用弹窗编辑（`terminal_popup_menu` / `input_text`）；服务端新增库内 `[PID] |INF|` 日志解析（网络结构 / 开始训练 / epoch / 验证）并入 `g_training` |
+| 最新版本 | 1.14.13 (2026-08-24) |
+| 活跃开发 | **ai_cli / 终端 UI 修复（1.14.13）**：`text_input` 右键粘贴改为流式解码+容量截断（正确处理 UTF-16 代理对，防超长剪贴板阻塞 ESC/回车）；输入框下方红字警示中文输入法（raw 模式 IME 拦截 `\`/`|` 致卡死，暂以 UI 警示规避，未做进程级 IME 禁用以免残留） |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | `test_theme_animation` 的 `multiple_tweens_with_theme_switch` 用例存在**既有**窗口动画 crash（UI/Window/core/animation.h，未改动）；**DX12 GLSL→HLSL 翻译器不完善**（`uniform`/`layout(std430...)` 行报 DXC X3000——test_rhi_dx12 的 vector_add/grayscale 两个既有用例因比失败；DX12 计算着色器一律直接写 HLSL）；batch=8/16 显存容量超 8GB（全尺度模型 ~49M 参数，res/yolov8.yaml 默认加载 n 变体 ~1.8M 参数可显著缓解；全量 l/x 仍可能超限，由 RHI 溢出机制兜底）；缓冲池存储替换残留 ~40MB/轮（驱动侧，85% 阈值兜底，长跑观察 vram 收敛性）；剩余性能项：C2F split 下载+重传 / SPPF sync_bn 5 拆批 / SPPF backward 仍为下载式；DETECT 权重常驻已解决（L2-B）；test_gpu_data_flow/test_yolov8 退出阶段 teardown 栈溢出为**既有**问题（改动前同存，0xC0000409，析构期清理链路） |
 
