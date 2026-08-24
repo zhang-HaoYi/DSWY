@@ -637,16 +637,28 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_tiled_
 
     // col buffer：[R, S_total]，im2col 显存放大 K² 倍
     // T3：col_buf 按尺寸键缓存复用——批内同尺寸层共享，避免每 dispatch 新建大 buffer；
-    // im2col Stage A 按 tiles 全覆盖写出，Stage B 读同一 buffer，缓存内容无需清零
+    // 关键：每次 im2col 前必须清零 col buffer，防止不同层复用同一 buffer 时残留脏数据
     const int64_t col_elements = static_cast<int64_t>(col_rows) * s_total;
     const size_t col_key = static_cast<size_t>(col_elements);
     auto col_it = col_buf_cache_.find(col_key);
     if (col_it == col_buf_cache_.end()) {
         col_it = col_buf_cache_.emplace(col_key, device_mgr_->create_buffer(col_key)).first;
-        // D4 瘦身：缓存创建后清空 CPU 全 0 镜像（im2col/GEMM 仅消费 GPU buffer）
         col_it->second.host_data.clear();
     }
     gpu_tensor& col_buf = col_it->second;
+
+    // 清零 col buffer（防止跨层复用时残留脏数据导致精度问题）
+    {
+        auto zero_ok = execute_shader(shaders::get_fill_zero_shader(backend_type_), "fill_zero",
+            {static_cast<uint32_t>(col_elements)},
+            {{0, rhi::descriptor_type::storage_buffer, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}},
+            {&col_buf},
+            rhi::compute_dispatch_dims::from_global(static_cast<uint32_t>(col_elements), 256),
+            256);
+        if (!zero_ok.ok()) {
+            print(MES::_war, "<GPU_Forward_Dispatcher> col buffer 清零失败: {}", zero_ok.error_string());
+        }
+    }
 
     size_t output_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
     // T2：输出 buffer 由 gemm_tiled Stage B 按 tiles 全覆盖写出，无需全 0 预上传
