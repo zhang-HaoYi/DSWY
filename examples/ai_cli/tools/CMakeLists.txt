@@ -86,5 +86,8 @@ add_custom_command(TARGET ${TRAIN_TOOLS_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/res"
         "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/res/yolov8.yaml"
+        "$<TARGET_FILE_DIR:${TRAIN_TOOLS_NAME}>/res/yaml/yolov8.yaml"
     COMMENT "复制 tools/res/ 资源到输出目录（数据集/模型等）"
 )
