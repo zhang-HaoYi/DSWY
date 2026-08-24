@@ -49,6 +49,20 @@ inline std::string gpu_backend_type_to_string(gpu_backend_type type) {
     }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// GPU/CPU对拍调试API（实现在gpu_dispatch.h中）
+// ═══════════════════════════════════════════════════════════════════════════
+// 使用方式：
+//   set_gpu_cpu_debug(true);   // 开启调试对拍
+//   set_gpu_cpu_debug(false);  // 关闭调试对拍（默认）
+//
+// 开启后，GPU路径每个算子运算完成后会立即进行CPU运算对拍，
+// 输出max_diff和mean_diff日志，max_diff应在2以下。
+//
+// 函数声明位于 gpu_dispatch.h 中：
+//   void set_gpu_cpu_debug(bool enabled);
+//   bool is_gpu_cpu_debug_enabled();
+
 // 兼容模块GPU配置
 struct compatible_gpu_config {
     gpu_backend_type preferred_backend = gpu_backend_type::none;
