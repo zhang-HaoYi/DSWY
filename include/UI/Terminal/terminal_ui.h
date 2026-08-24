@@ -456,6 +456,9 @@ private:
         }
         if (ascii == '\r' || ascii == '\b' || ascii == '\t' || ascii == '\n')
             return ascii;
+        // ESC（0x1b）必须显式返回，否则上层 ev.key == '\x1b' 判断永远不成立
+        if (ascii == '\x1b')
+            return ascii;
         if (static_cast<unsigned char>(ascii) >= 32)
             return ascii;
         return 0;

@@ -61,6 +61,13 @@
 #include "UI/Terminal/terminal_ui.h"
 #include "UI/Terminal/control/interactive_menu.h"
 #include "UI/Terminal/control/text_input.h"
+#include "UI/Terminal/control/widgets.h"
+#include "UI/Terminal/control/container.h"
+#include "UI/Terminal/control/console_output.h"
+#include "UI/Terminal/control/popup_menu.h"
+
+// 通信模块：执行系统命令获取硬件占用信息（Windows PowerShell / Linux）
+#include "communication/shell.hpp"
 
 namespace fs = std::filesystem;
 using json = parser::json::json_value;
@@ -296,6 +303,14 @@ static fs::path get_training_tool_path() {
     return get_exe_dir() / "tools" / ("train_models" + exe_suffix());
 }
 
+/// 去除首尾空白字符
+static std::string trim_text(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
 /// 解析服务端可解析的训练日志行：`[train][事件] {json}`
 /// 返回 false 表示该行不是结构化训练日志（直接忽略）
 static bool parse_train_line(const std::string& line, std::string& event, json& data) {
@@ -317,6 +332,264 @@ static bool parse_train_line(const std::string& line, std::string& event, json& 
     return true;
 }
 
+// ==================== 库内输出解析（[PID] |LEVEL| 格式） ====================
+// 训练工具的绝大部分日志由库内 AI 模块(MES)直接输出到 stdout，
+// 格式统一为 `[进程PID] |级别| 正文`，例如：
+//   [46708] |INF|===== YOLOv8 网络结构 =====
+//   [46708] |INF|Epoch 1/20 | batch 1/1 | Loss 24.23 (...) | 1.0s | lr 0.0005
+// 服务端需逐行解析这些内容并写入 g_training，供前端 UI 实时消费。
+
+/// 当前是否正在解析 YOLOv8 网络结构块（跨行状态）
+static bool g_in_net_block = false;
+
+/// 剥离库日志前缀 `[PID] |LEVEL| `；若匹配则返回正文并填充级别
+static bool strip_lib_log_prefix(const std::string& line, std::string& level,
+                                 std::string& body) {
+    if (line.empty() || line[0] != '[') return false;
+    size_t close = line.find(']');
+    if (close == std::string::npos) return false;
+    size_t bar1 = line.find('|', close);
+    if (bar1 == std::string::npos) return false;
+    size_t lv_start = bar1 + 1;
+    size_t lv_end = line.find('|', lv_start);
+    if (lv_end == std::string::npos) return false;
+    level = trim_text(line.substr(lv_start, lv_end - lv_start));
+    if (level.empty()) return false;
+    // 仅处理库内 INF/LOG/WAR/ERR 级别；正文为 '| ' 之后的部分
+    body = trim_text(line.substr(lv_end + 1));
+    return true;
+}
+
+/// 解析网络结构块的单行：`输入:`/`类别数:`/`层数:`/`参数量:`/`[i] Conv (from: -1)`
+static void parse_net_block_line(const std::string& t, json& net) {
+    // 以冒号分隔的键值对
+    size_t colon = t.find(':');
+    if (colon != std::string::npos) {
+        std::string key = trim_text(t.substr(0, colon));
+        std::string val = trim_text(t.substr(colon + 1));
+        if (key == "输入")       net["input"] = val;
+        else if (key == "类别数") net["classes"] = std::atoi(val.c_str());
+        else if (key == "层数")   net["layers_count"] = std::atoi(val.c_str());
+        else if (key == "参数量") net["params"] = static_cast<double>(std::atoll(val.c_str()));
+        return;
+    }
+    // 层级列表：[i] 名称 (from: 层)
+    if (!t.empty() && t[0] == '[') {
+        json& layers = net["layers"];
+        layers[layers.size()] = t;   // 下标赋值自动扩容追加
+    }
+}
+
+/// 解析训练起始信息的单行（"开始训练"块内的键值对）
+static void parse_start_block_line(const std::string& t, json& cfg) {
+    // 轮数/批次/学习率
+    if (t.find("轮数") != std::string::npos && t.find("批次") != std::string::npos) {
+        // 轮数: 20, 批次: 16, 学习率: 0.010000
+        auto kv_of = [&](const std::string& key) -> std::string {
+            size_t p = t.find(key);
+            if (p == std::string::npos) return "";
+            size_t v = t.find(':', p);
+            if (v == std::string::npos) return "";
+            size_t comma = t.find(',', v);
+            return trim_text(t.substr(v + 1, comma == std::string::npos ? std::string::npos : comma - v - 1));
+        };
+        cfg["epochs"]  = std::atoi(kv_of("轮数").c_str());
+        cfg["batch_size"] = std::atoi(kv_of("批次").c_str());
+        std::string lr = kv_of("学习率");
+        if (!lr.empty()) cfg["learning_rate"] = std::atof(lr.c_str());
+        return;
+    }
+    // 其余单值键：`键: 值`
+    size_t colon = t.find(':');
+    if (colon == std::string::npos) return;
+    std::string key = trim_text(t.substr(0, colon));
+    std::string val = trim_text(t.substr(colon + 1));
+    // 优先用语义化键名存储
+    if (key == "LR方案")       cfg["lr_scheme"] = val;
+    else if (key == "梯度裁剪")  cfg["grad_clip_norm"] = val;
+    else if (key == "后处理")    cfg["postprocess"] = val;
+    else if (key == "样本数")    cfg["max_samples"] = std::atoi(val.c_str());
+    else if (key == "验证间隔")  cfg["validation_freq"] = val;
+    else if (key == "输出目录")  cfg["output_dir"] = val;
+    else if (key == "GEMM 后端") cfg["gemm_backend"] = val;
+    else if (key == "并行度")    cfg["parallelism"] = val;
+}
+
+/// 解析单条 Epoch 行，返回是否成功；成功时写入 provided 快照 json
+/// 格式：Epoch 1/20 | batch 1/1 | Loss 24.233665 (box=... x=... ) | 1.0s | lr 0.000500
+static bool parse_epoch_line(const std::string& t, json& snap) {
+    // Epoch X/Y
+    size_t ep = t.find("Epoch ");
+    if (ep == std::string::npos) return false;
+    int epoch = 0, total = 0;
+    if (std::sscanf(t.c_str() + ep, "Epoch %d/%d", &epoch, &total) != 2) return false;
+    snap["epoch"] = epoch;               // 1 基
+    snap["total_epochs"] = total;
+    if (total > 0)
+        snap["progress_percent"] = static_cast<int>((static_cast<double>(epoch) / total) * 100.0);
+
+    // batch a/b
+    size_t bm = t.find("batch ");
+    if (bm != std::string::npos) {
+        int b = 0, bt = 0;
+        if (std::sscanf(t.c_str() + bm, "batch %d/%d", &b, &bt) == 2) {
+            snap["batch"] = b;
+            snap["total_batches"] = (bt > 0 ? bt : 1);
+            if (bt > 0)
+                snap["batch_progress_percent"] =
+                    static_cast<int>((static_cast<double>(b) / bt) * 100.0);
+        }
+    }
+
+    // Loss 数值
+    size_t lm = t.find("Loss ");
+    if (lm != std::string::npos) {
+        double loss = 0.0;
+        if (std::sscanf(t.c_str() + lm, "Loss %lf", &loss) == 1)
+            snap["loss"] = loss;
+        // 括号内的分项损失
+        size_t lb = t.find('(', lm);
+        size_t rb = t.rfind(')', lm);
+        if (lb != std::string::npos && rb != std::string::npos && rb > lb) {
+            json comp(json::object_type{});
+            std::istringstream iss(t.substr(lb + 1, rb - lb - 1));
+            std::string item;
+            while (iss >> item) {
+                size_t eq = item.find('=');
+                if (eq != std::string::npos)
+                    comp[item.substr(0, eq)] = std::atof(item.substr(eq + 1).c_str());
+            }
+            snap["loss_components"] = std::move(comp);
+        }
+    }
+
+    // lr 数值
+    size_t lr = t.find("lr ");
+    if (lr != std::string::npos) {
+        double v = 0.0;
+        if (std::sscanf(t.c_str() + lr, "lr %lf", &v) == 1)
+            snap["lr"] = v;
+    }
+    return true;
+}
+
+/// 解析验证行：[已完成 10/20 轮] val_loss: 13.788260  耗时: 0.23s
+static bool parse_validation_line(const std::string& t, json& snap) {
+    if (t.find("已完成") == std::string::npos) return false;
+    int epoch = 0, total = 0;
+    size_t p = t.find("已完成 ");
+    if (p == std::string::npos) return false;
+    if (std::sscanf(t.c_str() + p, "已完成 %d/%d", &epoch, &total) != 2) return false;
+    snap["epoch"] = epoch;
+    snap["total_epochs"] = total ? total : epoch;
+    if (total > 0)
+        snap["progress_percent"] = static_cast<int>((static_cast<double>(epoch) / total) * 100.0);
+
+    size_t vl = t.find("val_loss:");
+    if (vl != std::string::npos) {
+        double val = 0.0;
+        if (std::sscanf(t.c_str() + vl, "val_loss: %lf", &val) == 1)
+            snap["val_loss"] = val;
+    }
+    size_t tm = t.find("耗时:");
+    if (tm != std::string::npos) {
+        double sec = 0.0;
+        if (std::sscanf(t.c_str() + tm, "耗时: %lf", &sec) == 1)
+            snap["val_time_s"] = sec;
+    }
+    return true;
+}
+
+/// 解析库内一行 `[PID] |LEVEL| 正文`，并入训练状态
+static void handle_library_output_line(const std::string& line) {
+    std::string level, body;
+    if (!strip_lib_log_prefix(line, level, body)) return;
+    if (body.empty()) return;
+
+    std::lock_guard<std::mutex> lock(g_training.mtx);
+
+    json& cur = g_training.current;
+    if (!cur.is_object()) cur = json(json::object_type{});
+    if (cur["status"].is_string() == false) cur["status"] = "running";
+
+    // —— 网络结构块（跨行） ——
+    if (body.find("YOLOv8 网络结构") != std::string::npos) {
+        g_in_net_block = true;
+        if (!cur["network"].is_object()) cur["network"] = json(json::object_type{});
+        if (!cur["network"]["layers"].is_array()) cur["network"]["layers"] = json(json::array_type{});
+        return;
+    }
+    if (g_in_net_block) {
+        // 结束分隔线 ====... ====
+        if (body.find("=====") != std::string::npos) { g_in_net_block = false; return; }
+        if (cur["network"].is_object())
+            parse_net_block_line(body, cur["network"]);
+        return;
+    }
+
+    // —— 开始训练块：建立 config 子对象 ——
+    if (body.find("开始训练") != std::string::npos) {
+        if (!cur["config"].is_object()) cur["config"] = json(json::object_type{});
+        // 模型网络名称（若结构化 start 未设置）
+        if (!cur["model"].is_string() && g_training.model_name.empty() == false)
+            cur["model"] = g_training.model_name;
+        return;
+    }
+    if (cur["config"].is_object() && body.find("Epoch ") != std::string::npos) {
+        // epoch 行可能在 config 设置后出现，交给下方统一解析，避免提前返回
+    }
+
+    // —— 单条关键点日志 ——
+    if (body.find("缓存命中，直接加载已转换数据集") != std::string::npos) {
+        cur["dataset_status"] = body;
+        return;
+    }
+    if (body.find("COCO 加载完成") != std::string::npos) {
+        cur["coco_status"] = body;
+        return;
+    }
+    if (body.find("模型保存格式") != std::string::npos) {
+        cur["save_format"] = body;
+        return;
+    }
+    if (body.find("调度器已初始化") != std::string::npos) {
+        cur["scheduler_status"] = body;
+        return;
+    }
+
+    // —— epoch / 验证 行 ——
+    json snap(json::object_type{});
+    if (parse_epoch_line(body, snap)) {
+        // 记录到历史，并更新 current 实时字段
+        if (snap["loss"].is_number()) cur["loss"] = snap["loss"];
+        if (snap["loss_components"].is_object()) cur["loss_components"] = snap["loss_components"];
+        if (snap["lr"].is_number()) cur["lr"] = snap["lr"];
+        for (const char* k : {"epoch", "total_epochs", "progress_percent",
+                              "batch", "total_batches", "batch_progress_percent"}) {
+            if (snap[k].is_number()) cur[k] = snap[k];
+        }
+        // 历史快照：附加当前损失分项供 UI 可选用
+        if (!cur["model"].is_string() && !g_training.model_name.empty())
+            snap["model"] = g_training.model_name;
+        g_training.history.push_back(std::move(snap));
+        return;
+    }
+    if (parse_validation_line(body, snap)) {
+        for (const char* k : {"epoch", "total_epochs", "progress_percent",
+                              "val_loss", "val_time_s"}) {
+            if (snap[k].is_number()) cur[k] = snap[k];
+        }
+        cur["status"] = "validating";
+        g_training.history.push_back(std::move(snap));
+        return;
+    }
+
+    // —— "开始训练"块内的参数行（需在 epoch 解析之后，避免误判） ——
+    if (cur["config"].is_object()) {
+        parse_start_block_line(body, cur["config"]);
+    }
+}
+
 /// 处理一条结构化训练输出：解析并入状态库（含字段依赖派生）
 /// 字段依赖示例：
 ///   - progress_percent 依赖 epoch / total_epochs
@@ -324,7 +597,11 @@ static bool parse_train_line(const std::string& line, std::string& event, json& 
 static void handle_train_output_line(const std::string& line) {
     std::string event;
     json data;
-    if (!parse_train_line(line, event, data)) return;
+    // 优先解析结构化 `[train][事件] {json}`；否则回退解析库内 `[PID] |LEVEL|` 输出
+    if (!parse_train_line(line, event, data)) {
+        handle_library_output_line(line);
+        return;
+    }
 
     std::lock_guard<std::mutex> lock(g_training.mtx);
 
@@ -1114,71 +1391,149 @@ static void frontend_send_train(uint16_t port) {
         return key + " = " + val;
     };
 
-    // 构建菜单项
-    ui::interactive_menu menu;
-    menu.set_title("训练参数配置");
-    menu.set_subtitle("选择参数进行编辑，完成后选「开始训练」");
+    // ===== 自绘参数编辑页（弹窗编辑，替代原嵌套子菜单界面） =====
+    // 使用 terminal_popup_menu 作为弹出窗口：
+    //   - device 等枚举参数：弹出可选值列表供选择
+    //   - 其余参数：调用 input_text（自带模态弹窗输入框）
+    // 参数列表以 focus 高亮标识当前选中项，底部提供「开始训练 / 返回主菜单」操作。
 
-    // 菜单 id 映射：-2=返回, 0=开始训练, 1..N=参数项
-    auto build_menu = [&]() {
-        menu.clear_items();
-        menu.add_item(ui::menu_item(-2, "← 返回主菜单", "放弃当前配置并返回"));
-        menu.add_item(ui::menu_item(0, "▶ 开始训练", "使用当前参数提交训练任务"));
-        menu.add_item(ui::menu_item(-1, "──── 参数列表 ────", ""));
+    // 参数有序键数组（保持 map 的字典序，用于上下导航）
+    std::vector<std::string> keys;
+    keys.reserve(params.size());
+    for (const auto& [k, v] : params) keys.push_back(k);
 
-        int id = 1;
-        for (const auto& [key, val] : params) {
-            std::string label = param_label(key, val);
-            menu.add_item(ui::menu_item(id++, label, "编辑 " + key));
+    auto& ui_man = ui::terminal::terminal_ui_manager::instance();
+    ui_man.enable_raw_mode();
+    int term_w = ui_man.get_terminal_width();
+    int term_h = ui_man.get_terminal_height();
+    ui::terminal::canvas cvs(term_w, term_h);
+
+    int op_start = static_cast<int>(keys.size());      // 底部："开始训练"
+    int op_back  = static_cast<int>(keys.size()) + 1;  // 底部："返回主菜单"
+    int focus = 0;
+    bool start_training = false;
+    ui::terminal::terminal_popup_menu device_popup;    // device 参数弹窗
+
+    while (g_running && !start_training) {
+        // 终端尺寸检测：变化则重建画布
+        if (ui_man.check_terminal_resize() ||
+            term_w != ui_man.get_terminal_width() || term_h != ui_man.get_terminal_height()) {
+            term_w = ui_man.get_terminal_width();
+            term_h = ui_man.get_terminal_height();
+            cvs = ui::terminal::canvas(term_w, term_h);
+            std::cout << "\033[2J\033[H" << std::flush;
         }
-    };
 
-    while (true) {
-        build_menu();
-        auto result = menu.run();
+        cvs.clear();
+        // 标题
+        ui::terminal::rect title{2, 0, (std::max)(0, term_w - 4), 1};
+        ui::terminal::primitives::draw_aligned_text(
+            cvs, title, "训练参数配置（Enter 编辑参数，Esc 返回）",
+            ui::terminal::horizontal_align::center, ui::terminal::vertical_align::top,
+            ui::terminal::colors::opencode::title, ui::terminal::colors::opencode::bg,
+            ui::terminal::cell_flags::bold);
+        cvs.draw_horizontal_line(1, 1, term_w - 2, U'─', ui::terminal::colors::opencode::dim);
 
-        if (result.action == ui::menu_action::cancelled || result.selected_id <= 0) {
-            return;  // Esc / 返回主菜单 / 开始训练(下面单独处理)
+        // 参数列表（支持行数不足时的滚动窗口）
+        const int body_y = 2;
+        int visible = (std::max)(1, term_h - body_y - 5);  // 扣除标题/操作/提示行
+        int top = 0;
+        size_t n = keys.size();
+        if (focus < (int)n && focus >= visible) top = focus - visible + 1;
+        if (focus < top) top = focus;
+
+        int max_w = (std::max)(1, term_w - 6);
+        for (int i = top; i < (int)n && (i - top) < visible; ++i) {
+            std::string text = " " + param_label(keys[i], params[keys[i]]);
+            if ((int)text.size() > max_w) text.resize(max_w);
+            int row = body_y + (i - top);
+            if (i == focus)
+                cvs.draw_text(2, row, text, ui::terminal::colors::opencode::bg,
+                              ui::terminal::colors::opencode::accent, ui::terminal::cell_flags::bold);
+            else
+                cvs.draw_text(2, row, text, ui::terminal::colors::opencode::fg);
         }
-        if (result.selected_id == 0) break;  // 开始训练
 
-        // 找到对应参数并编辑
-        if (result.selected_id > 0) {
-            auto it = params.begin();
-            std::advance(it, result.selected_id - 1);
-            if (it != params.end()) {
-                // 如果是 device 参数，提供选择列表
-                if (it->first == "device") {
-                    std::vector<std::string> options = {"cpu", "rhi-gl", "rhi-dx"};
-                    ui::interactive_menu select_menu;
-                    select_menu.set_title("选择设备");
-                    select_menu.set_subtitle("使用方向键选择，回车确认");
-                    for (size_t i = 0; i < options.size(); ++i) {
-                        select_menu.add_item(ui::menu_item(i, options[i], ""));
-                    }
-                    // 设置当前值对应的索引
-                    int current_idx = 0;
-                    for (size_t i = 0; i < options.size(); ++i) {
-                        if (options[i] == it->second) {
-                            current_idx = i;
-                            break;
-                        }
-                    }
-                    select_menu.set_selected_index(current_idx);
-                    auto select_result = select_menu.run();
-                    if (select_result.action == ui::menu_action::selected) {
-                        it->second = options[select_result.selected_id];
-                    }
+        // 底部操作
+        auto draw_op = [&](int id, int y, const std::string& label) {
+            std::string text = " " + label;
+            if (focus == id)
+                cvs.draw_text(2, y, text, ui::terminal::colors::opencode::bg,
+                              ui::terminal::colors::opencode::accent, ui::terminal::cell_flags::bold);
+            else
+                cvs.draw_text(2, y, text, ui::terminal::colors::opencode::fg);
+        };
+        int op_y = body_y + visible + 1;
+        if (op_y < term_h - 4) {
+            draw_op(op_start, op_y,     "▶ 开始训练");
+            draw_op(op_back,  op_y + 1, "← 返回主菜单");
+            cvs.draw_text(2, op_y + 3, "  ↑/↓ 选择   Enter 编辑/确定   Esc 返回",
+                          ui::terminal::colors::opencode::dim);
+        }
+
+        // 若 device 弹窗打开，叠加绘制在最上层
+        if (device_popup.is_showing()) device_popup.render(cvs);
+
+        cvs.render_at(0, 0);
+
+        // 非阻塞输入
+        auto ev = ui_man.poll_event_nowait();
+        if (ev.type == ui::terminal::input_event::kind::key) {
+            int k = ev.key;
+            if (device_popup.is_showing()) {
+                // 弹窗优先消费按键（上下选择 / 回车确认 / Esc 关闭）
+                device_popup.handle_key(k);
+            } else if (k == ui::terminal::key::up) {
+                --focus; if (focus < 0) focus = op_back;
+            } else if (k == ui::terminal::key::down) {
+                ++focus; if (focus > op_back) focus = 0;
+            } else if (k == '\r' || k == '\n') {
+                if (focus == op_back) {
+                    // 返回主菜单（放弃改动）
+                    ui_man.disable_raw_mode();
+                    ui_man.show_cursor();
+                    return;
+                } else if (focus == op_start) {
+                    start_training = true;
+                    break;
                 } else {
-                    std::string new_val = ui::terminal::input_text(
-                        "编辑 " + it->first, it->second);
-                    if (!new_val.empty()) {
-                        it->second = new_val;
+                    const std::string& key = keys[focus];
+                    if (key == "device") {
+                        // 弹出设备选择窗口
+                        const std::vector<std::string> options = {"cpu", "rhi-gl", "rhi-dx"};
+                        device_popup.clear_items();
+                        for (const auto& opt : options) {
+                            device_popup.add_item(opt, [&, keyv = std::string(key), val = opt]() {
+                                params[keyv] = val;
+                            });
+                        }
+                        // 让弹窗选中项对齐当前值
+                        int cur = 0;
+                        for (size_t oi = 0; oi < options.size(); ++oi)
+                            if (params[key] == options[oi]) { cur = (int)oi; break; }
+                        device_popup.set_selected_index(cur);
+                        device_popup.show((std::max)(1, term_w / 2 - 8), (std::max)(2, term_h / 2 - 3));
+                    } else {
+                        std::string new_val = ui::terminal::input_text("编辑 " + key, params[key]);
+                        if (!new_val.empty()) params[key] = new_val;
                     }
                 }
+            } else if (k == '\x1b') {
+                // Esc：返回主菜单（放弃改动）
+                ui_man.disable_raw_mode();
+                ui_man.show_cursor();
+                return;
             }
+        } else if (ev.type == ui::terminal::input_event::kind::mouse && device_popup.is_showing()) {
+            bool pressed = (ev.mouse.type == ui::terminal::terminal_mouse_event::kind::press);
+            device_popup.handle_mouse(ev.mouse.x, ev.mouse.y, pressed);
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+
+    ui_man.disable_raw_mode();
+    ui_man.show_cursor();
+    if (!start_training) return;
 
     // 映射特殊值
     if (params["model_category"] == "yolo") params["model_category"] = "yolov8";
@@ -1232,68 +1587,347 @@ static void frontend_send_train(uint16_t port) {
     std::getline(std::cin, dummy);
 }
 
-/// 通过 GET /tools/train_models_log 实时监听训练状态并展示
-static void frontend_view_logs(uint16_t port) {
-    int since = 0;
-    std::cout << "========== 训练日志监听（实时） ==========\n";
-    std::cout << "按任意键随时结束监听...\n\n";
+// ==================== 训练状态与日志页（四象限终端 UI） ====================
+// 布局：
+//   左上 —— 系统资源：CPU / 内存 / 显卡占用 / 显卡显存（comm::shell 执行系统命令获取）
+//   右侧 —— 网络与进度：网络名称、网络大小、batch 与 epoch 两条进度条（来自 /tools/train_models_log）
+//   底部 —— 实时日志：terminal_console_output 滚动展示解析后的训练日志
 
-    for (int i = 0; i < 600 && g_running; ++i) {  // 最多约 120 秒
-        // 任意键退出监听
-        if (terminal_key_pressed()) {
+/// 系统硬件信息快照（后台采集线程写入，UI 线程读取）
+struct SysInfo {
+    std::atomic<bool> valid{false};
+    std::atomic<float> cpu{0.0f};              // CPU 使用率 %
+    std::atomic<float> mem_used_mb{0.0f};      // 内存已用 MB
+    std::atomic<float> mem_total_mb{0.0f};     // 内存总量 MB
+    std::atomic<float> gpu{0.0f};              // 显卡利用率 %
+    std::atomic<float> gpu_mem_used_mb{0.0f};  // 显存已用 MB
+    std::atomic<float> gpu_mem_total_mb{0.0f}; // 显存总量 MB
+};
+static SysInfo g_sys;
+
+/// 后台采集到的训练日志文本缓存（线程安全，UI 帧读取后清空）
+static std::mutex g_log_view_mtx;
+static std::vector<std::string> g_log_view_lines;
+
+/// 执行单次系统信息采集（Windows PowerShell / Linux 命令）
+static void sysinfo_poll() {
 #ifdef _WIN32
-            _getch();
-#endif
-            break;
+    try {
+        // CPU 使用率：Win32_Processor.LoadPercentage（多核平均）
+        std::string cpu = comm::shell(
+            "powershell -NoProfile -Command \"(Get-CimInstance Win32_Processor).LoadPercentage\"");
+        g_sys.cpu = static_cast<float>(std::atof(trim_text(cpu).c_str()));
+    } catch (...) {}
+    try {
+        // 内存：TotalVisibleMemorySize / FreePhysicalMemory（单位 KB）
+        std::string mem = comm::shell(
+            "powershell -NoProfile -Command "
+            "\"$m=Get-CimInstance Win32_OperatingSystem; "
+            "[math]::Round(($m.TotalVisibleMemorySize-$m.FreePhysicalMemory)/1024); "
+            "[math]::Round($m.TotalVisibleMemorySize/1024)\"");
+        std::istringstream iss(mem);
+        std::string a, b;
+        iss >> a >> b;
+        g_sys.mem_used_mb = static_cast<float>(std::atof(a.c_str()));
+        g_sys.mem_total_mb = static_cast<float>(std::atof(b.c_str()));
+    } catch (...) {}
+#else
+    try {
+        // Linux 内存：free -m（单位 MB），Mem: 行第 2/3 列为总量/已用
+        std::string mem = comm::shell("free -m");
+        std::istringstream iss(mem);
+        std::string l;
+        while (std::getline(iss, l)) {
+            if (l.rfind("Mem:", 0) == 0) {
+                std::istringstream ls(l.substr(4));
+                std::string tag, t, u;
+                ls >> tag >> t >> u;
+                g_sys.mem_total_mb = static_cast<float>(std::atof(t.c_str()));
+                g_sys.mem_used_mb = static_cast<float>(std::atof(u.c_str()));
+                break;
+            }
         }
+    } catch (...) {}
+#endif
 
-        if (!check_backend_alive(port)) break;
+    // 显卡信息（nvidia-smi 通用）
+    try {
+        std::string gpu = comm::shell(
+            "nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total "
+            "--format=csv,noheader,nounits");
+        std::string line;
+        std::istringstream iss(gpu);
+        if (std::getline(iss, line) && !trim_text(line).empty()) {
+            // 形如：65, 1536, 8192
+            float u = 0, mu = 0, mt = 0;
+            if (std::sscanf(line.c_str(), "%f, %f, %f", &u, &mu, &mt) == 3) {
+                g_sys.gpu = u;
+                g_sys.gpu_mem_used_mb = mu;
+                g_sys.gpu_mem_total_mb = mt;
+            }
+        }
+        g_sys.valid = true;
+    } catch (...) {
+        g_sys.gpu = 0.0f;
+        g_sys.gpu_mem_used_mb = 0.0f;
+        g_sys.gpu_mem_total_mb = 0.0f;
+    }
+}
 
-        try {
-            network::api::http_client_config config;
-            config.base_url = "http://127.0.0.1:" + std::to_string(port);
-            config.connect_timeout_ms = 2000;
-            config.read_timeout_ms = 2000;
-            network::api::http_client client(config);
-            std::string q = "/tools/train_models_log?since=" + std::to_string(since);
-            auto resp = client.get(q);
-            if (resp.is_success()) {
-                json r = json::parse(resp.body);
-                if (!r.is_null() && r["logs"].is_array()) {
-                    const auto& arr = r["logs"].as_array();
-                    for (const auto& lg : arr) {
-                        std::cout << "  " << lg.serialize() << "\n";
-                    }
-                    // 从 current 展示实时汇总
-                    if (r["current"].is_object()) {
-                        const auto& cur = r["current"];
-                        std::string ev =
-                            cur["status"].is_string() ? cur["status"].as_string() : "";
-                        if (ev == "running" && cur["progress_percent"].is_number()) {
-                            std::cout << "\r  [进度] " << cur["progress_percent"].as_int()
-                                      << "%  当前准确率: "
-                                      << (cur["accuracy"].is_number() ? cur["accuracy"].as_int() : 0)
-                                      << "%  最佳: "
-                                      << (cur["best_accuracy"].is_number() ? cur["best_accuracy"].as_int() : 0)
-                                      << "%      ";
-                        }
-                    }
+/// 单次轮询 /tools/train_models_log 拉取日志文本并入缓存（线程池工作线程执行）
+static void log_poll_once(uint16_t port, int& since) {
+    try {
+        network::api::http_client_config config;
+        config.base_url = "http://127.0.0.1:" + std::to_string(port);
+        config.connect_timeout_ms = 1500;
+        config.read_timeout_ms = 1500;
+        network::api::http_client client(config);
+        std::string q = "/tools/train_models_log?since=" + std::to_string(since);
+        auto resp = client.get(q);
+        if (resp.is_success()) {
+            json r = json::parse(resp.body);
+            if (!r.is_null() && r["logs"].is_array()) {
+                std::lock_guard<std::mutex> lk(g_log_view_mtx);
+                const auto& arr = r["logs"].as_array();
+                for (const auto& lg : arr) {
+                    g_log_view_lines.push_back(lg.serialize());
                 }
-                int next = r["next_since"].is_number() ? r["next_since"].as_int() : since;
-                since = std::max(since, next);
-                bool running = r["running"].is_boolean() ? r["running"].as_bool() : false;
-                if (!running && since > 0) {
-                    std::cout << "\n[训练已结束]\n";
-                    break;
+                // 限制缓存行数，避免无限增长
+                if (g_log_view_lines.size() > 500) {
+                    g_log_view_lines.erase(g_log_view_lines.begin(),
+                                           g_log_view_lines.begin() +
+                                               (g_log_view_lines.size() - 500));
                 }
             }
-        } catch (...) {
-            // 网络异常时继续尝试
+            int next = r["next_since"].is_number() ? r["next_since"].as_int() : since;
+            since = std::max(since, next);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    } catch (...) {
+        // 网络异常时忽略，下一轮继续
+    }
+}
+
+/// 通过 GET /tools/train_models_log + 系统命令，渲染全屏"训练状态与日志"页
+static void frontend_view_logs(uint16_t port) {
+    auto& ui_man = ui::terminal::terminal_ui_manager::instance();
+    ui_man.enable_raw_mode();
+
+    // 后台采集改用库内线程池：系统信息采集与日志轮询均提交为工作线程，
+    // 主渲染线程只负责实时渲染与输入分发，避免独立 std::thread 占用线程。
+    // AI CLI 主线程已 thread::get_pool().init()（见 main），此处直接复用。
+    auto& pool = thread::get_pool();
+    std::atomic<bool> sys_info_busy{false};
+    std::atomic<bool> log_poll_busy{false};
+    std::atomic<int> poll_since{0};
+    auto last_info_at = std::chrono::steady_clock::now();
+    auto last_poll_at = std::chrono::steady_clock::now();
+
+    // 画布与控件（跨帧差异渲染；终端 resize 时重建）
+    int term_w = ui_man.get_terminal_width();
+    int term_h = ui_man.get_terminal_height();
+    ui::terminal::canvas cvs(term_w, term_h);
+
+    // 系统信息面板（左上）
+    ui::terminal::terminal_panel sys_panel;
+    sys_panel.set_title("系统资源");
+    ui::terminal::terminal_label sys_cpu;
+    ui::terminal::terminal_label sys_mem;
+    ui::terminal::terminal_label sys_gpu;
+    ui::terminal::terminal_label sys_vram;
+    sys_panel.add_child(std::make_shared<ui::terminal::terminal_label>(sys_cpu));
+    sys_panel.add_child(std::make_shared<ui::terminal::terminal_label>(sys_mem));
+    sys_panel.add_child(std::make_shared<ui::terminal::terminal_label>(sys_gpu));
+    sys_panel.add_child(std::make_shared<ui::terminal::terminal_label>(sys_vram));
+
+    // 网络与进度面板（右上）
+    ui::terminal::terminal_panel net_panel;
+    net_panel.set_title("网络与训练进度");
+    ui::terminal::terminal_label net_name;
+    ui::terminal::terminal_label net_size;
+    ui::terminal::terminal_progress_bar bar_epoch;
+    ui::terminal::terminal_progress_bar bar_batch;
+    net_panel.add_child(std::make_shared<ui::terminal::terminal_label>(net_name));
+    net_panel.add_child(std::make_shared<ui::terminal::terminal_label>(net_size));
+    net_panel.add_child(std::make_shared<ui::terminal::terminal_progress_bar>(bar_epoch));
+    net_panel.add_child(std::make_shared<ui::terminal::terminal_progress_bar>(bar_batch));
+
+    // 实时日志面板（底部）
+    ui::terminal::terminal_panel log_panel;
+    log_panel.set_title("实时日志");
+    ui::terminal::terminal_console_output log_cv;
+    log_cv.set_max_lines(800);
+    log_cv.set_auto_scroll(true);
+    log_cv.set_show_line_numbers(false);
+    log_panel.add_child(std::make_shared<ui::terminal::terminal_console_output>(log_cv));
+
+    auto frame_start = std::chrono::steady_clock::now();
+    bool exit = false;
+    while (g_running && !exit) {
+        // 终端尺寸检测：变化则重建画布并清屏
+        if (ui_man.check_terminal_resize() ||
+            term_w != ui_man.get_terminal_width() || term_h != ui_man.get_terminal_height()) {
+            term_w = ui_man.get_terminal_width();
+            term_h = ui_man.get_terminal_height();
+            cvs = ui::terminal::canvas(term_w, term_h);
+            std::cout << "\033[2J\033[H" << std::flush;
+        }
+
+        // 帧间隔
+        auto frame_end = std::chrono::steady_clock::now();
+        int delta_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            frame_end - frame_start).count());
+        frame_start = frame_end;
+
+        // —— 布局：重设各面板及子控件 bounds ——
+        int pW = term_w, pH = term_h;
+        int leftW = pW / 2;
+        int topH = (pH * 3) / 5;
+        sys_panel.set_bounds({0, 0, leftW, topH});
+        net_panel.set_bounds({leftW, 0, pW - leftW, topH});
+        log_panel.set_bounds({0, topH, pW, pH - topH});
+
+        // 系统面板子控件（标题 + 4 行信息）
+        auto sys_content = sys_panel.content_rect();
+        int sy = sys_content.y + 1, sx = sys_content.x + 2;
+        int lab_w = sys_content.width - 4;
+        sys_cpu .set_bounds({sx, sy,     lab_w, 1});
+        sys_mem .set_bounds({sx, sy + 1, lab_w, 1});
+        sys_gpu .set_bounds({sx, sy + 2, lab_w, 1});
+        sys_vram.set_bounds({sx, sy + 3, lab_w, 1});
+
+        // 网络面板子控件（网络名称/大小 + 两条进度条）
+        auto net_content = net_panel.content_rect();
+        int ny = net_content.y + 1, nx = net_content.x + 2;
+        int lab_nw = net_content.width - 4;
+        net_name.set_bounds({nx, ny,     lab_nw, 1});
+        net_size.set_bounds({nx, ny + 1, lab_nw, 1});
+        bar_epoch.set_bounds({nx, ny + 2, lab_nw, 1});
+        bar_batch.set_bounds({nx, ny + 3, lab_nw, 1});
+
+        // 日志面板子控件
+        auto log_content = log_panel.content_rect();
+        log_cv.set_bounds({log_content.x + 1, log_content.y + 1,
+                           log_content.width - 2, log_content.height - 2});
+
+        // —— 从共享状态刷新文本 ——
+        // 系统信息
+        {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "CPU: %.0f%%", g_sys.cpu.load());
+            sys_cpu.set_text(buf);
+            float mu = g_sys.mem_used_mb.load(), mt = g_sys.mem_total_mb.load();
+            std::snprintf(buf, sizeof(buf), "内存: %.0f MB / %.0f MB (%.0f%%)",
+                          mu, mt, mt > 0 ? mu / mt * 100.0f : 0.0f);
+            sys_mem.set_text(buf);
+            std::snprintf(buf, sizeof(buf), "显卡占用: %.0f%%", g_sys.gpu.load());
+            sys_gpu.set_text(buf);
+            float gu = g_sys.gpu_mem_used_mb.load(), gt = g_sys.gpu_mem_total_mb.load();
+            std::snprintf(buf, sizeof(buf), "显存: %.0f MB / %.0f MB", gu, gt);
+            sys_vram.set_text(buf);
+        }
+        // 网络名称 / 大小 / 进度条（读自 g_training）
+        net_name.set_text("网络名称: -");
+        net_size.set_text("网络大小: -");
+        float epoch_f = 0.0f, batch_f = 0.0f;
+        {
+            std::lock_guard<std::mutex> lock(g_training.mtx);
+            const json& cur = g_training.current;
+            if (cur.is_object()) {
+                if (cur["model"].is_string())
+                    net_name.set_text("网络名称: " + cur["model"].as_string());
+                if (cur["network"].is_object()) {
+                    const json& net = cur["network"];
+                    std::string sz = "网络大小: -";
+                    if (net["params"].is_number()) {
+                        long long p = static_cast<long long>(net["params"].as_number());
+                        char b[64];
+                        std::snprintf(b, sizeof(b), "网络大小: %lld 参数量", p);
+                        sz = b;
+                    }
+                    if (net["layers_count"].is_number()) {
+                        sz += "  层数: " + std::to_string(net["layers_count"].as_int());
+                    }
+                    net_size.set_text(sz);
+                }
+                if (cur["progress_percent"].is_number())
+                    epoch_f = std::max(0.0f, std::min(1.0f,
+                             static_cast<float>(cur["progress_percent"].as_int()) / 100.0f));
+                if (cur["batch_progress_percent"].is_number())
+                    batch_f = std::max(0.0f, std::min(1.0f,
+                             static_cast<float>(cur["batch_progress_percent"].as_int()) / 100.0f));
+            }
+        }
+        bar_epoch.set_progress(epoch_f);
+        bar_batch.set_progress(batch_f);
+
+        // 日志缓存 → 追加到 console
+        {
+            std::vector<std::string> pending;
+            {
+                std::lock_guard<std::mutex> lk(g_log_view_mtx);
+                pending.swap(g_log_view_lines);
+            }
+            for (const auto& ln : pending)
+                log_cv.append(ln);
+        }
+
+        // —— 更新动画并渲染 ——
+        sys_panel.update(delta_ms);
+        net_panel.update(delta_ms);
+        log_panel.update(delta_ms);
+
+        cvs.clear();
+        sys_panel.render(cvs);
+        net_panel.render(cvs);
+        log_panel.render(cvs);
+        // 顶部提示栏
+        int w = (std::max)(0, term_w - 20);
+        cvs.draw_text((std::max)(0, term_w - w) / 2, 0,
+                      "Esc 退出监控", ui::terminal::colors::opencode::dim);
+        cvs.render_at(0, 0);
+
+        // —— 非阻塞处理输入 ——
+        auto ev = ui_man.poll_event_nowait();
+        if (ev.type == ui::terminal::input_event::kind::key) {
+            if (ev.key == '\x1b' || ev.key == 'q' || ev.key == 'Q') exit = true;
+        }
+
+        // —— 实时提交采集任务到线程池（系统信息 1s / 日志轮询 500ms） ——
+        // 用 busy 标志防止上一任务未完成时重复堆积；同一次采集未结束则顺延到下一帧
+        auto now_c = std::chrono::steady_clock::now();
+        if (now_c - last_info_at >= std::chrono::milliseconds(1000) && !sys_info_busy.exchange(true)) {
+            last_info_at = now_c;
+            pool.submit_lightweight([&sys_info_busy]() {
+                sysinfo_poll();
+                sys_info_busy = false;
+            });
+        }
+        if (now_c - last_poll_at >= std::chrono::milliseconds(500) && !log_poll_busy.exchange(true)) {
+            last_poll_at = now_c;
+            pool.submit_lightweight([&log_poll_busy, &poll_since, port]() {
+                int since = poll_since.load();
+                log_poll_once(port, since);
+                poll_since.store(since);
+                log_poll_busy = false;
+            });
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
 
-    std::cout << "\n按回车返回菜单..."; std::cout.flush();
+    // 收尾：等待在途采集任务完成，再恢复终端模式（避免后台线程写入已废弃buf）
+    while (sys_info_busy.load() || log_poll_busy.load())
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ui_man.disable_raw_mode();
+    ui_man.show_cursor();
+}
+
+/// 主界面新增功能（视觉检测 / LLM 对话 / TTS 合成）的占位入口
+/// 当前阶段仅提示尚未实现，后续迭代再接入真实子界面与后端 API
+static void frontend_mock_placeholder(const std::string& name) {
+    std::cout << "\n===== " << name << " =====\n";
+    std::cout << "该功能为规划入口，子界面将在后续迭代实现。\n";
+    std::cout << "按回车返回菜单..."; std::cout.flush();
     std::string dummy;
     std::getline(std::cin, dummy);
 }
@@ -1366,13 +2000,16 @@ static int run_frontend(uint16_t port, bool persist) {
         std::string sub = "后端端口: " + std::to_string(port) +
                           "   |   退出策略: " + (persist_backend ? "常驻后端" : "退出自动关闭后端");
         menu.set_subtitle(sub);
-        menu.add_item({1, "查看后端状态", "检测后端是否运行"});
-        menu.add_item({2, "开始模型训练", "配置训练参数并提交训练任务"});
-        menu.add_item({3, "训练状态与日志", "实时监听训练进度与结构化日志"});
-        menu.add_item({4, persist_backend ? "切换为：退出时关闭后端" : "切换为：常驻后端",
+        menu.add_item({1, "视觉检测", "目标检测推理（子界面规划中）"});
+        menu.add_item({2, "LLM 对话", "大语言模型对话（子界面规划中）"});
+        menu.add_item({3, "TTS 合成", "语音合成（子界面规划中）"});
+        menu.add_item({4, "查看后端状态", "检测后端是否运行"});
+        menu.add_item({5, "开始模型训练", "配置训练参数并提交训练任务"});
+        menu.add_item({6, "训练状态与日志", "实时监听训练进度与结构化日志"});
+        menu.add_item({7, persist_backend ? "切换为：退出时关闭后端" : "切换为：常驻后端",
                        "调整退出后端的去向"});
-        menu.add_item({5, "在浏览器打开", "打开 Web 界面"});
-        menu.add_item({6, "退出", persist_backend ? "退出（保留后端运行）" : "关闭后端并退出"});
+        menu.add_item({8, "在浏览器打开", "打开 Web 界面"});
+        menu.add_item({9, "退出", persist_backend ? "退出（保留后端运行）" : "关闭后端并退出"});
 
         auto res = menu.run();
         // 按键取消（Esc/q）视为退出
@@ -1383,27 +2020,36 @@ static int run_frontend(uint16_t port, bool persist) {
 
         std::string dummy;
         switch (res.selected_id) {
-            case 1: {
+            case 1:
+                frontend_mock_placeholder("视觉检测");
+                break;
+            case 2:
+                frontend_mock_placeholder("LLM 对话");
+                break;
+            case 3:
+                frontend_mock_placeholder("TTS 合成");
+                break;
+            case 4: {
                 bool alive = check_backend_alive(port);
                 std::cout << "后端状态: " << (alive ? "运行中" : "未运行") << "\n";
                 std::cout << "按回车返回菜单..."; std::cout.flush();
                 std::getline(std::cin, dummy);
                 break;
             }
-            case 2:
+            case 5:
                 frontend_send_train(port);
                 break;
-            case 3:
+            case 6:
                 frontend_view_logs(port);
                 break;
-            case 4:
+            case 7:
                 persist_backend = !persist_backend;
                 show_hint = true;
                 break;
-            case 5:
+            case 8:
                 frontend_open_browser(port);
                 break;
-            case 6:
+            case 9:
             default:
                 g_running = false;
                 break;
