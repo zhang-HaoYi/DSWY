@@ -418,6 +418,91 @@ public:
         csv_file.close();
     }
 
+    // ===== Batch 训练集预览 =====
+    // 将当前 batch 中的所有图片动态排列到固定大小窗口内显示
+    // @param batch_inputs  当前 batch 的输入图像（CHW float [0,1] 格式）
+    // @param batch_targets 当前 batch 的标注（cls, cx, cy, w, h 归一化）
+    // @param img_size      单张图像尺寸（正方形，如 640）
+    // @param window_size   预览窗口大小（如 640）
+    static void draw_batch_preview(
+        const std::vector<std::vector<float>>& batch_inputs,
+        const std::vector<std::vector<float>>& batch_targets,
+        int img_size,
+        int window_size = 640
+    ) {
+#ifdef USE_OPENCV
+        size_t count = batch_inputs.size();
+        if (count == 0) return;
+
+        // 动态计算网格：rows x cols 使所有图片紧凑排列
+        int cols = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(count))));
+        int rows = static_cast<int>(std::ceil(static_cast<double>(count) / cols));
+
+        // 每个单元格的大小
+        int cell_w = window_size / cols;
+        int cell_h = window_size / rows;
+
+        // 创建画布，灰色背景
+        cv::Mat canvas(window_size, window_size, CV_8UC3, cv::Scalar(114, 114, 114));
+
+        for (size_t i = 0; i < count; ++i) {
+            const auto& img = batch_inputs[i];
+            if ((int)img.size() < 3 * img_size * img_size) continue;
+
+            // 计算网格位置
+            int row = static_cast<int>(i / cols);
+            int col = static_cast<int>(i % cols);
+            int offset_x = col * cell_w;
+            int offset_y = row * cell_h;
+
+            // CHW float [0,1] → BGR uint8，同时缩放到单元格大小
+            cv::Mat single(img_size, img_size, CV_8UC3);
+            for (int y = 0; y < img_size; ++y) {
+                for (int x = 0; x < img_size; ++x) {
+                    float r = img[0 * img_size * img_size + y * img_size + x];
+                    float g = img[1 * img_size * img_size + y * img_size + x];
+                    float b = img[2 * img_size * img_size + y * img_size + x];
+                    single.at<cv::Vec3b>(y, x) = cv::Vec3b(
+                        static_cast<uint8_t>(std::clamp(b * 255.0f, 0.0f, 255.0f)),
+                        static_cast<uint8_t>(std::clamp(g * 255.0f, 0.0f, 255.0f)),
+                        static_cast<uint8_t>(std::clamp(r * 255.0f, 0.0f, 255.0f))
+                    );
+                }
+            }
+
+            // 绘制标注框（target: cls, cx, cy, w, h 归一化 [0,1]）
+            if (i < batch_targets.size() && !batch_targets[i].empty()) {
+                const auto& tgt = batch_targets[i];
+                int cls_id = static_cast<int>(tgt[0]);
+                float cx = tgt[1] * img_size, cy = tgt[2] * img_size;
+                float bw = tgt[3] * img_size, bh = tgt[4] * img_size;
+                int x1 = std::max(0, static_cast<int>(cx - bw / 2));
+                int y1 = std::max(0, static_cast<int>(cy - bh / 2));
+                int x2 = std::min(img_size - 1, static_cast<int>(cx + bw / 2));
+                int y2 = std::min(img_size - 1, static_cast<int>(cy + bh / 2));
+                cv::rectangle(single, cv::Point(x1, y1), cv::Point(x2, y2),
+                              cv::Scalar(0, 255, 0), 2);
+                cv::putText(single, "cls=" + std::to_string(cls_id),
+                            cv::Point(x1, std::max(0, y1 - 5)),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.6,
+                            cv::Scalar(0, 255, 0), 2);
+            }
+
+            // 缩放到单元格大小并放置到画布
+            cv::Mat resized;
+            cv::resize(single, resized, cv::Size(cell_w, cell_h));
+            // 边界裁剪，防止溢出
+            int paste_w = std::min(cell_w, window_size - offset_x);
+            int paste_h = std::min(cell_h, window_size - offset_y);
+            resized(cv::Rect(0, 0, paste_w, paste_h))
+                .copyTo(canvas(cv::Rect(offset_x, offset_y, paste_w, paste_h)));
+        }
+
+        cv::imshow("Dataset Preview - batch", canvas);
+        cv::waitKey(1);
+#endif
+    }
+
 private:
     // ===== YOLOv8兼容层路径：保存BMP =====
     static bool save_bmp_via_yolov8(

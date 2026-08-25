@@ -698,6 +698,9 @@ for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
     // 流式 batch 训练
     for (size_t bi = 0; bi < dataset_size; bi += cfg.batch_size) {
         auto batch = streaming_ds.get(shuffled_indices[bi]);
+        // 每个 batch 加载后刷新训练集预览（动态网格布局）
+        core::image_save_router::draw_batch_preview(
+            batch_inputs, batch_targets, cfg.img_size);
         res = yolo->train_batch(batch.inputs, batch.targets, current_lr);
         // 日志：[1/15] Epoch 1/6 loss=24.28 fwd=41.0s bwd=51.9s
     }
@@ -706,6 +709,15 @@ for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
     // 日志：Epoch 1/6 | avg_loss=... | 93.0s | lr=0.01
 }
 ```
+
+**Batch 预览（`image_save_router::draw_batch_preview`）**：
+
+每个 batch 数据加载后、训练前，通过 `core::image_save_router::draw_batch_preview()` 在 OpenCV 窗口中动态展示当前 batch 的所有图片：
+
+- 网格布局：根据 batch 实际图片数量 N 动态计算 `cols = ceil(sqrt(N))`，`rows = ceil(N / cols)`
+- 窗口固定 640×640，灰色背景，每张图缩放到单元格大小
+- 标注框跟随绘制（cls, cx, cy, w, h 归一化 → 像素坐标）
+- OpenCV 不可用时静默跳过（`#ifdef USE_OPENCV`）
 
 **状态管理**：
 - `train_loop` 在 epoch 循环前设 `set_training_mode(true)`

@@ -35,7 +35,8 @@ network/
 │   ├── task.h             # AI调度器任务结构体（uid生成器、task_tag）
 │   ├── stealing_deque.h   # Work-Stealing双端队列（无锁并发）
 │   ├── bitmap_manager.h   # 位图管理器（事件驱动线程角色调整）
-│   └── scheduler.h        # AI调度器（Inter-op/Intra-op分离）
+│   ├── scheduler.h        # AI调度器（Inter-op/Intra-op分离）
+│   └── image_save_router.h # 图像保存路由（BMP/损失曲线/Batch训练集预览）
 ├── client/                # HTTP客户端工具
 │   └── http_connection_pool.h  # HTTP连接池（线程安全、健康检查、自动重连）
 ├── gpu/                   # GPU 加速

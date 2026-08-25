@@ -3316,6 +3316,10 @@ yolov8_network::forward_gpu_sequential(
                             && gpu_fms.size() == detect->num_scales()
                             && detect->num_scales() == detect->get_input_shapes().size();
                         aligned_vector<float> gpu_output;
+                        // 按 sample 分组收集 detect 输出：每个 sample 内 scale 外层 [reg,cls]，
+                        // 产出 "sample 外层" 布局，使末尾 per_sample=size/batch 连续均分与样本对齐
+                        // （原 "scale 外层 + scale 内 sample" 与 per_sample 均分冲突，batch>1 时样本错位）
+                        std::vector<aligned_vector<float>> per_sample_detect(static_cast<size_t>(batch_size));
                         if (detect_gpu_ok) {
                             int reg_out = detect->get_config().reg_max * 4;
                             int cls_out = detect->get_config().num_classes;
@@ -3368,14 +3372,46 @@ yolov8_network::forward_gpu_sequential(
                                 std::vector<float> reg_cpu, cls_cpu;
                                 fwd_disp.download_tensor(reg_gpu.value(), reg_cpu);
                                 fwd_disp.download_tensor(cls_gpu.value(), cls_cpu);
-                                // 组装输出布局与 forward_training 完全一致：
-                                // 每 scale 内按 batch 输出 [reg, cls]（detect_head.h:869-875）
+                                // 组装输出布局：每 sample 内 [scale0 reg cls, scale1 reg cls, ...]
+                                // （对齐 detect_head.h forward_training 的逐样本尺度拼接；sample 外层）
                                 for (int b = 0; b < batch_size; ++b) {
                                     const float* r = reg_cpu.data() + static_cast<size_t>(b) * reg_out * spatial;
                                     const float* cl = cls_cpu.data() + static_cast<size_t>(b) * cls_out * spatial;
-                                    gpu_output.insert(gpu_output.end(), r, r + reg_out * spatial);
-                                    gpu_output.insert(gpu_output.end(), cl, cl + cls_out * spatial);
+                                    auto& target = per_sample_detect[static_cast<size_t>(b)];
+                                    target.insert(target.end(), r, r + reg_out * spatial);
+                                    target.insert(target.end(), cl, cl + cls_out * spatial);
                                 }
+                            }
+                        }
+                        // 把所有 sample 的 [scale reg cls] 拼接为 "sample 外层" gpu_output，
+                        // 使末尾 per_sample=size/batch 连续均分与样本正确对齐
+                        if (detect_gpu_ok) {
+                            for (int b = 0; b < batch_size; ++b) {
+                                auto& src = per_sample_detect[static_cast<size_t>(b)];
+                                gpu_output.insert(gpu_output.end(), src.begin(), src.end());
+                            }
+                        }
+                        // === 诊断：detect batch>1 per-sample 组装验证 ===
+                        if (AI::network::gpu::is_gpu_cpu_debug_enabled() && !gpu_output.empty()) {
+                            size_t sample_bytes = gpu_output.size() / batch_size;
+                            print(MES::_inf, "<DET-FWD> batch={} gpu_out_total={} per_sample={}",
+                                  batch_size, gpu_output.size(), sample_bytes);
+                            for (int b = 0; b < batch_size; ++b) {
+                                size_t off = static_cast<size_t>(b) * sample_bytes;
+                                float s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+                                if (off + 5 <= gpu_output.size()) {
+                                    s0 = gpu_output[off]; s1 = gpu_output[off+1]; s2 = gpu_output[off+2];
+                                    s3 = gpu_output[off+3]; s4 = gpu_output[off+4];
+                                }
+                                print(MES::_inf, "<DET-FWD> sample[{}] off={} [0:5]={:.4f} {:.4f} {:.4f} {:.4f} {:.4f}",
+                                      b, off, s0, s1, s2, s3, s4);
+                            }
+                            // 检查相邻样本边界是否出现对方数据（错位标志）
+                            if (batch_size > 1 && gpu_output.size() >= sample_bytes + 5) {
+                                float b0_last = gpu_output[sample_bytes - 1];
+                                float b1_first = gpu_output[sample_bytes];
+                                print(MES::_inf, "<DET-FWD> 边界检测: sample[0]末尾={:.4f} sample[1]开头={:.4f} 差值={:.6f}",
+                                      b0_last, b1_first, std::abs(b0_last - b1_first));
                             }
                         }
                         if (detect_gpu_ok && !gpu_output.empty()) {
@@ -3422,6 +3458,47 @@ yolov8_network::forward_gpu_sequential(
         for (int i = 0; i < batch_size; ++i) {
             size_t offset = static_cast<size_t>(i) * per_sample;
             results.emplace_back(final_output.begin() + offset, final_output.begin() + offset + per_sample);
+        }
+
+        // === 诊断：per-sample 连续切分 vs detect scale 外层布局 ===
+        // detect 的 gpu_output 布局是 [scale0_batch0, scale0_batch1, ..., scale1_batch0, ...]
+        // 而 per_sample = size/batch 连续均分假设布局是 [batch0_all, batch1_all, ...]
+        // 如果两者不匹配，per_sample 切分就会把不同样本的数据混在一起
+        if (AI::network::gpu::is_gpu_cpu_debug_enabled() && batch_size > 1 && !results.empty()) {
+            print(MES::_inf, "<SPLIT-DIAG> batch={} final_size={} per_sample={}", batch_size, final_output.size(), per_sample);
+            // 打印每个样本的前5个float，与 per-sample 组装阶段的 gpu_output 对比
+            for (int i = 0; i < batch_size && i < 4; ++i) {
+                const auto& r = results[i];
+                size_t n = std::min<size_t>(5, r.size());
+                std::string vals;
+                for (size_t j = 0; j < n; ++j) {
+                    char buf[32]; snprintf(buf, sizeof(buf), "%.4f ", r[j]);
+                    vals += buf;
+                }
+                print(MES::_inf, "<SPLIT-DIAG> results[{}] [0:5]={} size={}", i, vals, r.size());
+            }
+            // 关键检测：如果 sample[0] 的 [0:5] 与 gpu_output 的 [0:5] 不同
+            // → 说明 per_sample 连续均分把 scale 外层布局切错了
+            if (!saved_layer_outputs_.empty()) {
+                const auto& full = saved_layer_outputs_.back();
+                size_t full_per_sample = full.size() / batch_size;
+                // gpu_output 布局: 每 scale 内 [b0_reg, b0_cls, b1_reg, b1_cls, ...]
+                // per_sample 连续切: 每样本 = full_per_sample 连续内存
+                // 检查：full[0:5] 应该等于 results[0][0:5]（如果 gpu_output[0] = batch0 scale0 reg）
+                // 但 gpu_output 布局实际是 scale 外层: [s0_b0_reg, s0_b0_cls, s0_b1_reg, ...]
+                // 所以 per_sample 连续切会把 s0_b1 的数据切到 results[0] 的尾部！
+                float full0 = full.size() > 0 ? full[0] : 0;
+                float res0 = results[0].size() > 0 ? results[0][0] : 0;
+                print(MES::_inf, "<SPLIT-DIAG> full[0]={:.4f} results[0][0]={:.4f} match={}",
+                      full0, res0, std::abs(full0 - res0) < 1e-6f ? "YES" : "NO");
+                if (full_per_sample > 0 && full.size() >= full_per_sample + 5) {
+                    print(MES::_inf, "<SPLIT-DIAG> full[0:5]={:.4f} {:.4f} {:.4f} {:.4f} {:.4f} | full[{}:{}+5]={:.4f} {:.4f} {:.4f} {:.4f} {:.4f}",
+                          full[0], full[1], full[2], full[3], full[4],
+                          full_per_sample, full_per_sample,
+                          full[full_per_sample], full[full_per_sample+1], full[full_per_sample+2],
+                          full[full_per_sample+3], full[full_per_sample+4]);
+                }
+            }
         }
     }
     

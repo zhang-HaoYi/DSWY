@@ -320,9 +320,27 @@ target_compile_definitions(test_gpu_sppf_conflict PRIVATE USE_GLFW)
 add_test(NAME test_gpu_sppf_conflict COMMAND test_gpu_sppf_conflict)
 
 # ------------------------------------------------------------------------------
-# YOLOv8 反向传播 / 梯度验证测试
+# YOLOv8 多图 batch>1 前向对拍插桩（定位 NaN/布局错位）
+# 对比"一次性 batch=N 前向"与"逐张 batch=1 前向"的 detect 输出
 # ------------------------------------------------------------------------------
-# YOLOv8 backward_dag 反向传播 DAG 并行调度测试
+mylib_add_executable(
+    NAME test_yolov8_batch_nan
+    SOURCES test_yolov8_batch_nan.cpp
+    DEPENDS ai_network ai_network_gpu rhi debug_test network parser
+)
+target_link_libraries(test_yolov8_batch_nan PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_yolov8_batch_nan PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_yolov8_batch_nan PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+target_compile_definitions(test_yolov8_batch_nan PRIVATE USE_GLFW)
+add_test(NAME test_yolov8_batch_nan COMMAND test_yolov8_batch_nan)
+
+# YOLOv8 back endd 反向传播 DAG 并行调度测试
 mylib_add_executable(
     NAME test_yolov8_backward_dag
     SOURCES test_yolov8_backward_dag.cpp
@@ -536,6 +554,7 @@ add_custom_target(test_ai DEPENDS
     test_streaming_dataset
     test_yolov8
     test_yolov8_memory
+    test_yolov8_batch_nan
     test_yolov8_backward_dag
     test_yolov8_backward_check
     test_yolov8_weight_update_dag

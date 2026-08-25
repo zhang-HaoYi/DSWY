@@ -837,14 +837,13 @@ inline api::training_history api::full_trainer::train_loop(
 
     api::training_config train_cfg;
     train_cfg.epochs = 1;
-    // 线性学习率缩放：base_lr=0.01 对应 batch_size=64（对齐 Ultralytics 官方）
-    // scaled_lr = base_lr * (batch_size / base_batch_size)
-    constexpr float BASE_LR = 0.01f;
+    // 线性学习率缩放：使用用户配置的学习率作为基准，对齐 batch_size=64
+    // scaled_lr = learning_rate * (batch_size / base_batch_size)
     constexpr int BASE_BATCH_SIZE = 64;
-    train_cfg.learning_rate = BASE_LR * static_cast<float>(cfg.batch_size)
+    train_cfg.learning_rate = cfg.learning_rate * static_cast<float>(cfg.batch_size)
                             / static_cast<float>(BASE_BATCH_SIZE);
     print(MES::_inf, "  学习率线性缩放: base_lr={:.4f} * (batch={} / base_batch={}) = {:.6f}",
-          BASE_LR, cfg.batch_size, BASE_BATCH_SIZE, train_cfg.learning_rate);
+          cfg.learning_rate, cfg.batch_size, BASE_BATCH_SIZE, train_cfg.learning_rate);
     train_cfg.optimizer = api::optimizer_type::ADAM;
     train_cfg.verbose = false;
     // 学习率调度器选择
@@ -988,54 +987,6 @@ inline api::training_history api::full_trainer::train_loop(
     int val_saved_images = 0;
     std::string val_labels;
 
-    // === CV 窗口：预处理后显示加载的图像和标注框（最多4张横向拼接）===
-#ifdef HAS_OPENCV
-    {
-        const int H = cfg.img_size, W = cfg.img_size;
-        const int preview_count = std::min(static_cast<size_t>(4), streaming_ds.size());
-        if (preview_count > 0) {
-            // 横向拼接最多4张图像
-            cv::Mat combined(H, W * preview_count, CV_8UC3, cv::Scalar(114, 114, 114));
-            for (int pi = 0; pi < preview_count; ++pi) {
-                auto sample = streaming_ds.get(pi);
-                const auto& img = sample.input;
-                if ((int)img.size() < 3 * H * W) continue;
-                // CHW float [0,1] → BGR uint8
-                cv::Mat single(H, W, CV_8UC3);
-                for (int y = 0; y < H; ++y) {
-                    for (int x = 0; x < W; ++x) {
-                        float r = img[0 * H * W + y * W + x];
-                        float g = img[1 * H * W + y * W + x];
-                        float b = img[2 * H * W + y * W + x];
-                        single.at<cv::Vec3b>(y, x) = cv::Vec3b(
-                            static_cast<uint8_t>(std::clamp(b * 255.0f, 0.0f, 255.0f)),
-                            static_cast<uint8_t>(std::clamp(g * 255.0f, 0.0f, 255.0f)),
-                            static_cast<uint8_t>(std::clamp(r * 255.0f, 0.0f, 255.0f))
-                        );
-                    }
-                }
-                // 画标注框（target: cls, cx, cy, w, h 归一化 [0,1]）
-                if (!sample.target.empty()) {
-                    int cls_id = static_cast<int>(sample.target[0]);
-                    float cx = sample.target[1] * W, cy = sample.target[2] * H;
-                    float bw = sample.target[3] * W, bh = sample.target[4] * H;
-                    int x1 = std::max(0, static_cast<int>(cx - bw / 2));
-                    int y1 = std::max(0, static_cast<int>(cy - bh / 2));
-                    int x2 = std::min(W - 1, static_cast<int>(cx + bw / 2));
-                    int y2 = std::min(H - 1, static_cast<int>(cy + bh / 2));
-                    cv::rectangle(single, cv::Point(x1, y1), cv::Point(x2, y2), cv::Scalar(0, 255, 0), 2);
-                    cv::putText(single, "cls=" + std::to_string(cls_id),
-                                cv::Point(x1, std::max(0, y1 - 5)),
-                                cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2);
-                }
-                single.copyTo(combined(cv::Rect(pi * W, 0, W, H)));
-            }
-            cv::imshow("Dataset Preview - streaming", combined);
-            cv::waitKey(1);
-        }
-    }
-#endif
-
     for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
         train_mgr.on_epoch_begin(epoch);
         auto epoch_start = std::chrono::high_resolution_clock::now();
@@ -1069,6 +1020,9 @@ inline api::training_history api::full_trainer::train_loop(
                     batch_inputs.push_back(std::move(s.input));
                     batch_targets.push_back(std::move(s.target));
                 }
+                // 刷新训练集预览：每次新 batch 加载后动态排列显示
+                core::image_save_router::draw_batch_preview(
+                    batch_inputs, batch_targets, cfg.img_size);
                 if (yolo) {
                     // 临时抑制 yolov8_network::train 内部的 Epoch 日志（由 full_trainer 统一输出）
                     auto prev_verbose = yolo->get_state();
