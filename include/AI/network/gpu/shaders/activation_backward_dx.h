@@ -31,8 +31,8 @@ cbuffer ActivationBackwardParams : register(b0) {
 // conv_layer.cpp backward 传 full_output）。ReLU6 单调，y 语义与 x 语义等价。
 
 float relu_grad(float x, float g) {
-    // ReLU6 上界语义：CPU activate.h:38 导数 (y>0 && y<6)?1:0，y>=6 时梯度为 0
-    return (x > 0.0 && x < 6.0) ? g : 0.0;
+    // 官方普通 ReLU 导数：(x>0)?1:0，无 6 上界（与 CPU activate.h 一致）
+    return (x > 0.0) ? g : 0.0;
 }
 
 float leaky_relu_grad(float x, float g, float a) {

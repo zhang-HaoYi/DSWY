@@ -3490,12 +3490,43 @@ inline void yolov8_network::backward_sequential(
                 }
                 std::vector<aligned_vector<float>> grad_inputs;
                 detect->backward(aligned_grad, grad_inputs, batch_size);
+
+                // ========== 对拍诊断：detect backward 后 grad_inputs[0] + full_batch_grad ==========
+                if (AI::network::gpu::is_gpu_cpu_debug_enabled()) {
+                    if (!grad_inputs.empty() && !grad_inputs[0].empty()) {
+                        float gmax = 0.0f;
+                        size_t gnonzero = 0;
+                        for (float v : grad_inputs[0]) {
+                            float a = std::abs(v);
+                            if (a > gmax) gmax = a;
+                            if (v != 0.0f) gnonzero++;
+                        }
+                        print(MES::_inf, "<BWD_DIAG> grad_inputs[0] max={:.6f} nonzero={}/{}",
+                              gmax, gnonzero, grad_inputs[0].size());
+                    }
+                    {
+                        float fbmax = 0.0f;
+                        for (float v : current_grad) {
+                            float a = std::abs(v);
+                            if (a > fbmax) fbmax = a;
+                        }
+                        print(MES::_inf, "<BWD_DIAG> full_batch_grad max={:.6f} size={}",
+                              fbmax, current_grad.size());
+                    }
+                }
+
                 for (size_t si = 0; si < layer.from.size() && si < grad_inputs.size(); ++si) {
                     int from_idx = layer.from[si];
                     int resolved = resolve_from_index(from_idx, li);
                     if (resolved > 0) {
                         int c2f_li = resolved - 1;
                         grad_buffers_[static_cast<size_t>(c2f_li)] = aligned_vector<float>(grad_inputs[si].begin(), grad_inputs[si].end());
+                        if (AI::network::gpu::is_gpu_cpu_debug_enabled()) {
+                            float rmax = 0.0f;
+                            for (float v : grad_inputs[si]) { float a = std::abs(v); if (a > rmax) rmax = a; }
+                            print(MES::_inf, "<BWD_DIAG> route grad_inputs[{}] -> li={} max={:.6f} size={}",
+                                  si, c2f_li, rmax, grad_inputs[si].size());
+                        }
                     }
                 }
                 break;
@@ -3885,6 +3916,15 @@ conv_cpu_fallback:
                 aligned_vector<float> dout = collect_backward_gradient(li, batch_size);
                 clip_gradient_inplace(dout);
 
+                // C2F 诊断
+                if (AI::network::gpu::is_gpu_cpu_debug_enabled()) {
+                    float dout_max = 0.0f;
+                    for (float v : dout) { float a = std::abs(v); if (a > dout_max) dout_max = a; }
+                    printf("[C2F-DIAG] li=%d dout_max=%.6f has_state=%d gpu_avail=%d use_gpu=%d\n",
+                           li, dout_max, c2f->has_cpu_backward_state(),
+                           (c2f_gpu_weights_.find(li) != c2f_gpu_weights_.end()), use_gpu_backward());
+                }
+
                 // 尝试 GPU backward
                 auto c2f_wit = c2f_gpu_weights_.find(li);
                 if (c2f_wit != c2f_gpu_weights_.end() && use_gpu_backward()) {
@@ -4098,6 +4138,13 @@ inline aligned_vector<float> yolov8_network::collect_backward_gradient(
     //   多输入消费者（CONCAT/DETECT）：manual routing 写入
     // 因此直接返回 grad_buffers_[li] 即可，无需拼接或二次累加
     if (li < static_cast<int>(grad_buffers_.size())) {
+        if (AI::network::gpu::is_gpu_cpu_debug_enabled()) {
+            const auto& gbuf = grad_buffers_[static_cast<size_t>(li)];
+            float _max = 0.0f;
+            for (auto& g : gbuf) _max = std::max(_max, std::abs(g));
+            print(MES::_inf, "[GRAD-FLOW] li={} type={} size={} dout_max={:.6f}",
+                  li, static_cast<int>(layers_[li].type), gbuf.size(), _max);
+        }
         return grad_buffers_[static_cast<size_t>(li)];
     }
     return aligned_vector<float>();
@@ -4814,8 +4861,25 @@ inline train_result yolov8_network::train(
               epoch + 1, epochs, epoch_loss, result.box_loss, result.box_x_loss, result.box_y_loss, result.cls_loss, result.dfl_loss,
               epoch_sec, actual_lr);
         result.loss_history.push_back(epoch_loss);
+
+        // ========== 对拍诊断：打印第一个conv层的 weight[0] / dw / db ==========
+        if (AI::network::gpu::is_gpu_cpu_debug_enabled()) {
+            for (const auto& lyr : layers_) {
+                if (lyr.type == layer_type::CONV) {
+                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                    if (!conv->weights.empty()) {
+                        float w0 = conv->weights[0];
+                        float dw0 = conv->dw.empty() ? 0.0f : conv->dw[0];
+                        float db0 = conv->db.empty() ? 0.0f : conv->db[0];
+                        print(MES::_inf, "<EPOCH_DIAG> conv weight[0]={:.8f} dw[0]={:.8f} db[0]={:.8f}",
+                              w0, dw0, db0);
+                    }
+                    break;
+                }
+            }
+        }
     }
-    
+
     result.final_loss = result.loss_history.empty() ? 0.0f : result.loss_history.back();
     result.actual_lr = lr_scheduler_ ? lr_scheduler_->get_lr(current_epoch_, current_epoch_ + 1) : learning_rate;
     state_ = network_state::TRAINED;
@@ -5141,6 +5205,23 @@ inline train_result yolov8_network::train(
               epoch + 1, epochs, epoch_loss, epoch_box_loss, epoch_box_x_loss, epoch_box_y_loss, epoch_cls_loss, epoch_dfl_loss,
               total_fwd_time, total_bwd_time, epoch_sec, actual_lr);
         result.loss_history.push_back(epoch_loss);
+
+        // ========== 对拍诊断：打印第一个conv层的 weight[0] / dw / db ==========
+        if (AI::network::gpu::is_gpu_cpu_debug_enabled()) {
+            for (const auto& lyr : layers_) {
+                if (lyr.type == layer_type::CONV) {
+                    auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
+                    if (!conv->weights.empty()) {
+                        float w0 = conv->weights[0];
+                        float dw0 = conv->dw.empty() ? 0.0f : conv->dw[0];
+                        float db0 = conv->db.empty() ? 0.0f : conv->db[0];
+                        print(MES::_inf, "<EPOCH_DIAG> conv weight[0]={:.8f} dw[0]={:.8f} db[0]={:.8f}",
+                              w0, dw0, db0);
+                    }
+                    break;
+                }
+            }
+        }
 
         // ========== 验证（采集 raw feature map + 实际 YOLOv8 loss）==========
         float val_loss = -1.0f;

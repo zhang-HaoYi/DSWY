@@ -120,7 +120,7 @@ uniform int push_constant_1_12;  // N (batch size)
 float activate(float x, int act) {
     if (act == 0) {
         // ReLU6：与 CPU activate.h:22 一致
-        return clamp(x, 0.0, 6.0);
+        return max(x, 0.0);
     } else if (act == 1) {
         // Sigmoid
         return 1.0 / (1.0 + exp(-x));
@@ -245,7 +245,7 @@ uniform int push_constant_1_13;  // z_offset（plan_tiles 分块起始偏移，p
 uniform int push_constant_1_14;  // z_count（plan_tiles 分块大小，plane 数量）
 
 float activate(float x, int act) {
-    if (act == 0) return clamp(x, 0.0, 6.0);           // ReLU6
+    if (act == 0) return max(x, 0.0);           // ReLU6
     else if (act == 1) return 1.0 / (1.0 + exp(-x));   // Sigmoid
     else if (act == 2) return tanh(x);                  // Tanh
     else if (act == 3) return x > 0.0 ? x : 0.01 * x;  // LeakyReLU
@@ -431,7 +431,7 @@ uniform int push_constant_1_7;   // z_offset
 uniform int push_constant_1_8;   // z_count
 
 float activate(float x, int act) {
-    if (act == 0) return clamp(x, 0.0, 6.0);
+    if (act == 0) return max(x, 0.0);
     else if (act == 1) return 1.0 / (1.0 + exp(-x));
     else if (act == 2) return tanh(x);
     else if (act == 3) return x > 0.0 ? x : 0.01 * x;

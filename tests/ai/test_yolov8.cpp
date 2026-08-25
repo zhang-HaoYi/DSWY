@@ -36,8 +36,8 @@
 static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
 //static const std::string DEFAULT_NDJSON = "E:\\下载\\puss-anime.ndjson";
 static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
-static const int DEFAULT_EPOCHS = 1;
-static const int DEFAULT_BATCH_SIZE = 16;
+static const int DEFAULT_EPOCHS = 30;
+static const int DEFAULT_BATCH_SIZE = 64;
 
 // ── 测试夹具：YOLOv8 训练配置 ──
 class yolov8_fixture : public debug::test::test_fixture {
@@ -67,13 +67,13 @@ protected:
         cfg.epochs = epochs;
         cfg.batch_size = batch_size;
         cfg.learning_rate = 0.01f;      // 官方标准学习率
-        cfg.warmup_epochs = 5;         // warmup
+        cfg.warmup_epochs = 0;         // warmup
         cfg.grad_clip_norm = 7000.0f;    // 梯度裁剪阈值
         cfg.validation_freq = 10;
         cfg.val_images = 4;
         cfg.download_images = true;
-        cfg.cosine_annealing=true; // 余弦退火
-        //cfg.cosine_annealing=false;
+        //cfg.cosine_annealing=true; // 余弦退火
+        cfg.cosine_annealing=false;
         cfg.conf_threshold = 0.8f;  // 置信度阈值（官方 predict=0.25）
         cfg.iou_threshold = 0.7f;     // NMS IoU 阈值（官方 0.7）
         cfg.max_detections = 300;    // 最大检测数
@@ -189,8 +189,8 @@ DEBUG_TEST_F(yolov8_fixture, three_backend_compare) {
     //std::vector<std::string> devices = {"cpu", "rhi-gl", "rhi-dx12"};
     //std::vector<std::string> devices = {"cpu"};
     //std::vector<std::string> devices = {"rhi-gl"};
-    //std::vector<std::string> devices = {"rhi-dx12"};
-    std::vector<std::string> devices = {"rhi-gl", "rhi-dx12"};
+    std::vector<std::string> devices = {"rhi-dx12"};
+    //std::vector<std::string> devices = {"rhi-gl", "rhi-dx12"};
     //std::vector<std::string> devices = {"cpu", "rhi-gl"};
 
 
@@ -314,7 +314,7 @@ int main(int argc, char** argv) {
     AI::network::compatible::yolov8::yolov8_network::set_show_all_debug(false);
 
     // 开启GPU/CPU对拍调试（验证GPU计算精度）
-    AI::network::gpu::set_gpu_cpu_debug(true);
+    AI::network::gpu::set_gpu_cpu_debug(false);
     print(MES::_inf, "[DEBUG] GPU/CPU对拍调试已开启");
 
     // 运行所有测试

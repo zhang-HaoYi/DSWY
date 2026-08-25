@@ -34,330 +34,6 @@ namespace compatible {
 using ::AI::network::gpu::gpu_backend;
 using ::AI::network::gpu::gpu_buffer;
 using ::AI::network::gpu::gpu_backend_type;
-using ::AI::network::gpu::is_gpu_cpu_debug_enabled;
-using ::AI::network::gpu::set_gpu_cpu_debug;
-
-// ═══════════════════════════════════════════════════════════════════════════
-// GPU/CPU对拍调试层
-// ═══════════════════════════════════════════════════════════════════════════
-
-// 对拍日志辅助：计算max_diff和mean_diff并输出
-inline void log_gpu_cpu_diff(const char* layer_name,
-                              const std::vector<float>& gpu_out,
-                              const std::vector<float>& cpu_out) {
-    if (gpu_out.size() != cpu_out.size()) {
-        print(MES::_war, "<GPU_Dispatcher_{}> 对拍失败: GPU输出大小({}) != CPU输出大小({})",
-              layer_name, gpu_out.size(), cpu_out.size());
-        return;
-    }
-    if (gpu_out.empty()) {
-        print(MES::_inf, "<GPU_Dispatcher_{}> 对拍: 输出为空，跳过比较", layer_name);
-        return;
-    }
-    float max_diff = 0.0f;
-    float sum_diff = 0.0f;
-    for (size_t i = 0; i < gpu_out.size(); ++i) {
-        float diff = std::abs(gpu_out[i] - cpu_out[i]);
-        max_diff = std::max(max_diff, diff);
-        sum_diff += diff;
-    }
-    float mean_diff = sum_diff / static_cast<float>(gpu_out.size());
-    print(MES::_inf, "<GPU_Dispatcher_{}> max_diff={:.6f}", layer_name, max_diff);
-    print(MES::_inf, "<GPU_Dispatcher_{}> mean_diff={:.6f}", layer_name, mean_diff);
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// CPU参考实现（用于对拍验证）
-// ═══════════════════════════════════════════════════════════════════════════
-namespace cpu_ref {
-
-// MaxPool2d Same Padding CPU参考实现
-inline void run_max_pool(const std::vector<float>& input, std::vector<float>& output,
-                          int batch_size, int channels, int height, int width, int pool_size) {
-    output.resize(input.size());
-    int pad = pool_size / 2;
-    int spatial_size = height * width;
-    for (int b = 0; b < batch_size; ++b) {
-        for (int c = 0; c < channels; ++c) {
-            for (int h = 0; h < height; ++h) {
-                for (int w = 0; w < width; ++w) {
-                    float max_val = -1e30f;
-                    for (int kh = 0; kh < pool_size; ++kh) {
-                        for (int kw = 0; kw < pool_size; ++kw) {
-                            int ih = std::max(0, std::min(h + kh - pad, height - 1));
-                            int iw = std::max(0, std::min(w + kw - pad, width - 1));
-                            int idx = b * channels * spatial_size + c * spatial_size + ih * width + iw;
-                            max_val = std::max(max_val, input[idx]);
-                        }
-                    }
-                    int out_idx = b * channels * spatial_size + c * spatial_size + h * width + w;
-                    output[out_idx] = max_val;
-                }
-            }
-        }
-    }
-}
-
-// Concat 2个张量 CPU参考实现
-inline void run_concat_2(const std::vector<float>& tensor_a, const std::vector<float>& tensor_b,
-                          std::vector<float>& output, int batch_size,
-                          int channels_a, int channels_b, int height, int width) {
-    int total_channels = channels_a + channels_b;
-    int spatial_size = height * width;
-    output.resize(batch_size * total_channels * spatial_size);
-    for (int b = 0; b < batch_size; ++b) {
-        for (int c = 0; c < total_channels; ++c) {
-            for (int s = 0; s < spatial_size; ++s) {
-                int out_idx = b * total_channels * spatial_size + c * spatial_size + s;
-                int src_idx = b * (c < channels_a ? channels_a : channels_b) * spatial_size +
-                             (c % (c < channels_a ? channels_a : channels_b)) * spatial_size + s;
-                output[out_idx] = (c < channels_a) ? tensor_a[src_idx] : tensor_b[src_idx];
-            }
-        }
-    }
-}
-
-// DFL解码 CPU参考实现
-inline void run_dfl_decode(const std::vector<float>& feature_map, std::vector<float>& decoded,
-                            int batch_size, int height, int width, int channels,
-                            int reg_max, int stride) {
-    int spatial_size = height * width;
-    int num_boxes = batch_size * spatial_size;
-    decoded.resize(num_boxes * 4);
-    for (int b = 0; b < batch_size; ++b) {
-        for (int h = 0; h < height; ++h) {
-            for (int w = 0; w < width; ++w) {
-                int spatial_idx = b * spatial_size + h * width + w;
-                for (int box_dim = 0; box_dim < 4; ++box_dim) {
-                    float max_val = -1e30f;
-                    for (int i = 0; i < reg_max; ++i) {
-                        int fm_idx = b * channels * spatial_size +
-                                    (box_dim * reg_max + i) * spatial_size +
-                                    h * width + w;
-                        max_val = std::max(max_val, feature_map[fm_idx]);
-                    }
-                    float sum_exp = 0.0f;
-                    float weighted_sum = 0.0f;
-                    for (int i = 0; i < reg_max; ++i) {
-                        int fm_idx = b * channels * spatial_size +
-                                    (box_dim * reg_max + i) * spatial_size +
-                                    h * width + w;
-                        float exp_val = std::exp(feature_map[fm_idx] - max_val);
-                        sum_exp += exp_val;
-                        weighted_sum += exp_val * static_cast<float>(i);
-                    }
-                    float value = weighted_sum / sum_exp;
-                    if (box_dim >= 2) {
-                        value = std::exp(value) * stride;
-                    } else {
-                        value = (value + (box_dim == 0 ? w : h)) * stride;
-                    }
-                    decoded[spatial_idx * 4 + box_dim] = value;
-                }
-            }
-        }
-    }
-}
-
-// Sigmoid CPU参考实现
-inline void run_sigmoid(const std::vector<float>& input, std::vector<float>& output) {
-    output.resize(input.size());
-    for (size_t i = 0; i < input.size(); ++i) {
-        output[i] = 1.0f / (1.0f + std::exp(-input[i]));
-    }
-}
-
-// SiLU CPU参考实现
-inline void run_silu(const std::vector<float>& input, std::vector<float>& output) {
-    output.resize(input.size());
-    for (size_t i = 0; i < input.size(); ++i) {
-        float x = input[i];
-        output[i] = x / (1.0f + std::exp(-x));
-    }
-}
-
-// 逐元素加法 CPU参考实现
-inline void run_elementwise_add(const std::vector<float>& a, const std::vector<float>& b,
-                                 std::vector<float>& output) {
-    output.resize(a.size());
-    for (size_t i = 0; i < a.size(); ++i) {
-        output[i] = a[i] + b[i];
-    }
-}
-
-// Conv2d反向传播 CPU参考实现
-inline void run_conv2d_backward(
-    const std::vector<float>& input,
-    const std::vector<float>& weights,
-    const std::vector<float>& grad_output,
-    std::vector<float>& grad_input,
-    std::vector<float>& grad_weights,
-    std::vector<float>& grad_bias,
-    int batch, int in_channels, int out_channels,
-    int height, int width, int kernel_size, int stride, int padding,
-    int out_height, int out_width)
-{
-    grad_input.assign(input.size(), 0.0f);
-    grad_weights.assign(weights.size(), 0.0f);
-    grad_bias.assign(out_channels, 0.0f);
-    for (int b = 0; b < batch; b++) {
-        for (int oc = 0; oc < out_channels; oc++) {
-            for (int oy = 0; oy < out_height; oy++) {
-                for (int ox = 0; ox < out_width; ox++) {
-                    int go_idx = ((b * out_channels + oc) * out_height + oy) * out_width + ox;
-                    float g = grad_output[go_idx];
-                    grad_bias[oc] += g;
-                    for (int ic = 0; ic < in_channels; ic++) {
-                        for (int ky = 0; ky < kernel_size; ky++) {
-                            for (int kx = 0; kx < kernel_size; kx++) {
-                                int in_y = oy * stride + ky - padding;
-                                int in_x = ox * stride + kx - padding;
-                                if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
-                                    int in_idx = ((b * in_channels + ic) * height + in_y) * width + in_x;
-                                    int w_idx = ((oc * in_channels + ic) * kernel_size + ky) * kernel_size + kx;
-                                    grad_input[in_idx] += g * weights[w_idx];
-                                    grad_weights[w_idx] += input[in_idx] * g;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MaxPool反向传播 CPU参考实现
-inline void run_maxpool_backward(
-    const std::vector<float>& input,
-    const std::vector<float>& grad_output,
-    std::vector<float>& grad_input,
-    int channels, int height, int width,
-    int pool_size, int stride, int out_height, int out_width)
-{
-    grad_input.assign(input.size(), 0.0f);
-    for (int c = 0; c < channels; c++) {
-        for (int oy = 0; oy < out_height; oy++) {
-            for (int ox = 0; ox < out_width; ox++) {
-                float max_val = -1e38f;
-                int max_idx = -1;
-                for (int py = 0; py < pool_size; py++) {
-                    for (int px = 0; px < pool_size; px++) {
-                        int in_y = oy * stride + py;
-                        int in_x = ox * stride + px;
-                        if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
-                            int in_idx = (c * height + in_y) * width + in_x;
-                            if (input[in_idx] > max_val) {
-                                max_val = input[in_idx];
-                                max_idx = in_idx;
-                            }
-                        }
-                    }
-                }
-                if (max_idx >= 0) {
-                    grad_input[max_idx] += grad_output[(c * out_height + oy) * out_width + ox];
-                }
-            }
-        }
-    }
-}
-
-// AvgPool反向传播 CPU参考实现
-inline void run_avgpool_backward(
-    const std::vector<float>& grad_output,
-    std::vector<float>& grad_input,
-    int channels, int height, int width,
-    int pool_size, int stride, int out_height, int out_width)
-{
-    grad_input.assign(channels * height * width, 0.0f);
-    for (int c = 0; c < channels; c++) {
-        for (int oy = 0; oy < out_height; oy++) {
-            for (int ox = 0; ox < out_width; ox++) {
-                float g = grad_output[(c * out_height + oy) * out_width + ox];
-                for (int py = 0; py < pool_size; py++) {
-                    for (int px = 0; px < pool_size; px++) {
-                        int in_y = oy * stride + py;
-                        int in_x = ox * stride + px;
-                        if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
-                            grad_input[(c * height + in_y) * width + in_x] += g / (pool_size * pool_size);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// BatchNorm反向传播 CPU参考实现
-inline void run_batchnorm_backward(
-    const std::vector<float>& input,
-    const std::vector<float>& grad_output,
-    const std::vector<float>& gamma,
-    const std::vector<float>& mean,
-    const std::vector<float>& variance,
-    std::vector<float>& grad_input,
-    std::vector<float>& grad_gamma,
-    std::vector<float>& grad_beta,
-    int num_features, int element_count)
-{
-    grad_input.resize(element_count);
-    grad_gamma.resize(num_features);
-    grad_beta.resize(num_features);
-    float epsilon = 1e-5f;
-    int elements_per_channel = element_count / num_features;
-    for (int c = 0; c < num_features; c++) {
-        float m = mean[c];
-        float v = variance[c];
-        float inv_std = 1.0f / std::sqrt(v + epsilon);
-        // dgamma, dbeta
-        float dg = 0.0f, db = 0.0f;
-        for (int i = 0; i < elements_per_channel; i++) {
-            int idx = c * elements_per_channel + i;
-            float xhat = (input[idx] - m) * inv_std;
-            dg += grad_output[idx] * xhat;
-            db += grad_output[idx];
-        }
-        grad_gamma[c] = dg;
-        grad_beta[c] = db;
-        // grad_input: dx = (1/N) * gamma * inv_std * (N*dx_hat - sum(dx_hat) - xhat * sum(dx_hat * xhat))
-        float sum_dh = 0.0f, sum_dh_xh = 0.0f;
-        for (int i = 0; i < elements_per_channel; i++) {
-            int idx = c * elements_per_channel + i;
-            float xhat = (input[idx] - m) * inv_std;
-            float dh = grad_output[idx] * gamma[c];
-            sum_dh += dh;
-            sum_dh_xh += dh * xhat;
-        }
-        for (int i = 0; i < elements_per_channel; i++) {
-            int idx = c * elements_per_channel + i;
-            float xhat = (input[idx] - m) * inv_std;
-            float dh = grad_output[idx] * gamma[c];
-            grad_input[idx] = (dh - sum_dh / elements_per_channel - xhat * sum_dh_xh / elements_per_channel) * inv_std;
-        }
-    }
-}
-
-// Activation反向传播 CPU参考实现
-inline void run_activation_backward(
-    const std::vector<float>& input,
-    const std::vector<float>& grad_output,
-    std::vector<float>& grad_input,
-    int element_count, int act_type, float alpha = 0.01f)
-{
-    grad_input.resize(element_count);
-    for (int i = 0; i < element_count; i++) {
-        float x = input[i];
-        float g = grad_output[i];
-        float grad = g;
-        if (act_type == 0) grad = (x > 0) ? g : 0;           // ReLU
-        else if (act_type == 3) grad = (x > 0) ? g : alpha * g; // LeakyReLU
-        else if (act_type == 6) { float s = 1.0f/(1.0f+std::exp(-x)); grad = s*(1-s)*g; } // Sigmoid
-        else if (act_type == 2) { float t = std::tanh(x); grad = (1-t*t)*g; } // Tanh
-        grad_input[i] = grad;
-    }
-}
-
-} // namespace cpu_ref
 
 // GPU dispatch辅助类
 // 封装RHI调度器的使用，提供便捷的GPU计算接口
@@ -471,13 +147,6 @@ public:
                 return r;
             }
             output = output_buf.host_data;
-
-            // GPU/CPU对拍调试
-            if (is_gpu_cpu_debug_enabled()) {
-                std::vector<float> cpu_output;
-                cpu_ref::run_max_pool(input, cpu_output, batch_size, channels, height, width, pool_size);
-                log_gpu_cpu_diff("MaxPool", output, cpu_output);
-            }
         }
 
         auto end = std::chrono::high_resolution_clock::now();
@@ -571,13 +240,6 @@ public:
                 return r;
             }
             output = output_buf.host_data;
-
-            // GPU/CPU对拍调试
-            if (is_gpu_cpu_debug_enabled()) {
-                std::vector<float> cpu_output;
-                cpu_ref::run_concat_2(tensor_a, tensor_b, cpu_output, batch_size, channels_a, channels_b, height, width);
-                log_gpu_cpu_diff("Concat2", output, cpu_output);
-            }
         }
 
         auto end = std::chrono::high_resolution_clock::now();
@@ -665,13 +327,6 @@ public:
                 return r;
             }
             decoded = output_buf.host_data;
-
-            // GPU/CPU对拍调试
-            if (is_gpu_cpu_debug_enabled()) {
-                std::vector<float> cpu_decoded;
-                cpu_ref::run_dfl_decode(feature_map, cpu_decoded, batch_size, height, width, channels, reg_max, stride);
-                log_gpu_cpu_diff("DFL_Decode", decoded, cpu_decoded);
-            }
         }
 
         auto end = std::chrono::high_resolution_clock::now();
@@ -745,13 +400,6 @@ public:
                 return r;
             }
             output = output_buf.host_data;
-
-            // GPU/CPU对拍调试
-            if (is_gpu_cpu_debug_enabled()) {
-                std::vector<float> cpu_output;
-                cpu_ref::run_sigmoid(input, cpu_output);
-                log_gpu_cpu_diff("Sigmoid", output, cpu_output);
-            }
         }
 
         auto end = std::chrono::high_resolution_clock::now();
@@ -823,13 +471,6 @@ public:
                 return r;
             }
             output = output_buf.host_data;
-
-            // GPU/CPU对拍调试
-            if (is_gpu_cpu_debug_enabled()) {
-                std::vector<float> cpu_output;
-                cpu_ref::run_silu(input, cpu_output);
-                log_gpu_cpu_diff("SiLU", output, cpu_output);
-            }
         }
 
         auto end = std::chrono::high_resolution_clock::now();
@@ -911,13 +552,6 @@ public:
                 return r;
             }
             output = output_buf.host_data;
-
-            // GPU/CPU对拍调试
-            if (is_gpu_cpu_debug_enabled()) {
-                std::vector<float> cpu_output;
-                cpu_ref::run_elementwise_add(a, b, cpu_output);
-                log_gpu_cpu_diff("ElementwiseAdd", output, cpu_output);
-            }
         }
 
         auto end = std::chrono::high_resolution_clock::now();
@@ -1091,18 +725,6 @@ public:
             }
         }
 
-        // GPU/CPU对拍调试
-        if (is_gpu_cpu_debug_enabled()) {
-            std::vector<float> cpu_grad_input, cpu_grad_weights, cpu_grad_bias;
-            cpu_ref::run_conv2d_backward(input, weights, grad_output,
-                cpu_grad_input, cpu_grad_weights, cpu_grad_bias,
-                batch, in_channels, out_channels, height, width,
-                kernel_size, stride, padding, out_height, out_width);
-            log_gpu_cpu_diff("Conv2d_Backward_grad_input", grad_input, cpu_grad_input);
-            log_gpu_cpu_diff("Conv2d_Backward_grad_weights", grad_weights, cpu_grad_weights);
-            log_gpu_cpu_diff("Conv2d_Backward_grad_bias", grad_bias, cpu_grad_bias);
-        }
-
         return result<void>::success();
     }
 
@@ -1163,14 +785,6 @@ public:
         if (ok.ok()) {
             if (auto r = backend_->download_from_gpu(grad_in_buf); !r.ok()) return r;
             grad_input = grad_in_buf.host_data;
-
-            // GPU/CPU对拍调试
-            if (is_gpu_cpu_debug_enabled()) {
-                std::vector<float> cpu_grad_input;
-                cpu_ref::run_maxpool_backward(input, grad_output, cpu_grad_input,
-                    channels, height, width, pool_size, stride, out_height, out_width);
-                log_gpu_cpu_diff("MaxPool_Backward", grad_input, cpu_grad_input);
-            }
         }
         return ok;
     }
@@ -1226,14 +840,6 @@ public:
         if (ok.ok()) {
             if (auto r = backend_->download_from_gpu(grad_in_buf); !r.ok()) return r;
             grad_input = grad_in_buf.host_data;
-
-            // GPU/CPU对拍调试
-            if (is_gpu_cpu_debug_enabled()) {
-                std::vector<float> cpu_grad_input;
-                cpu_ref::run_avgpool_backward(grad_output, cpu_grad_input,
-                    channels, height, width, pool_size, stride, out_height, out_width);
-                log_gpu_cpu_diff("AvgPool_Backward", grad_input, cpu_grad_input);
-            }
         }
         return ok;
     }
@@ -1317,16 +923,6 @@ public:
             grad_input = grad_in_buf.host_data;
             grad_gamma = grad_gamma_buf.host_data;
             grad_beta = grad_beta_buf.host_data;
-
-            // GPU/CPU对拍调试
-            if (is_gpu_cpu_debug_enabled()) {
-                std::vector<float> cpu_grad_input, cpu_grad_gamma, cpu_grad_beta;
-                cpu_ref::run_batchnorm_backward(input, grad_output, gamma, mean, variance,
-                    cpu_grad_input, cpu_grad_gamma, cpu_grad_beta, num_features, element_count);
-                log_gpu_cpu_diff("BatchNorm_Backward_grad_input", grad_input, cpu_grad_input);
-                log_gpu_cpu_diff("BatchNorm_Backward_grad_gamma", grad_gamma, cpu_grad_gamma);
-                log_gpu_cpu_diff("BatchNorm_Backward_grad_beta", grad_beta, cpu_grad_beta);
-            }
         }
         return ok;
     }
@@ -1381,14 +977,6 @@ public:
         if (ok.ok()) {
             if (auto r = backend_->download_from_gpu(grad_in_buf); !r.ok()) return r;
             grad_input = grad_in_buf.host_data;
-
-            // GPU/CPU对拍调试
-            if (is_gpu_cpu_debug_enabled()) {
-                std::vector<float> cpu_grad_input;
-                cpu_ref::run_activation_backward(input, grad_output, cpu_grad_input,
-                    element_count, act_type, alpha);
-                log_gpu_cpu_diff("Activation_Backward", grad_input, cpu_grad_input);
-            }
         }
         return ok;
     }

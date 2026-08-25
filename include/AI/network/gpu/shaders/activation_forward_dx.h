@@ -33,8 +33,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float x = data[idx];
 
     if (act_type == 0) {
-        // ReLU6：与 CPU activate.h:22 一致
-        data[idx] = clamp(x, 0.0, 6.0);
+        // 官方普通 ReLU：正半轴直通，无 6 上界（与 CPU activate.h 一致）
+        data[idx] = max(x, 0.0);
     } else if (act_type == 1) {
         // Sigmoid
         data[idx] = 1.0 / (1.0 + exp(-x));

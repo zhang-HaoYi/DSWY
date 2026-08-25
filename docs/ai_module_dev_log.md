@@ -959,7 +959,8 @@ GL loss 收敛差距缩小到 < 3%（22.5 vs 21.9）。速度变慢（33.4s vs 2
 2. 隔离测试（test_gl_command_batch，RHI 批处理 6 用例）GL 全 PASS → RHI 批处理核心正确
 3. 层输出诊断：li=10 起全零 → SPPF 输出正常 → **UPSAMPLE 输出全零**（断点）
 
-**根因**：compute_shader.h 命令批处理空批次快速路径在 flush（keep_recording）场景未重建 recorder——atch_recorder_.end() 后 is_recording_ 停在 false。SPPF 连续 6 次 download 触发多次 flush，第 2 次起为空批次直接 return，之后 UPSAMPLE/CONCAT/head C2F 的 ecord_custom 被 is_recording_ 检查**全部静默丢弃** → head 输出全零 → 梯度失效 → loss 恒定。
+**根因**：compute_shader.h 命令批处理空批次快速路径在 flush（keep_recording）场景未重建 recorder——atch_recorder_.end() 后 is_recording_ 停在 false。SPPF 连续 6 次 download 触发多次 flush，第 2 次起为空批次直接 return，之后 UPSAMPLE/CONCAT/head C2F 的 
+ecord_custom 被 is_recording_ 检查**全部静默丢弃** → head 输出全零 → 梯度失效 → loss 恒定。
 
 **修复**：空批次 flush 场景 atch_recorder_.begin() 重建 recorder + batch 执行后清空 descriptor_set 缓存（池化缓冲退役复用需失效）。
 

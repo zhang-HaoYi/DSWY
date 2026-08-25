@@ -19,7 +19,7 @@ namespace AI {
 		// 激活函数
 		inline float activate(float x, activate_type& act_type){
 			switch (act_type) {
-			case _RELU:    return x > 0 ? (std::min)(x, 6.0f) : 0;  // ReLU6：正半轴 clamp(max=6)
+			case _RELU:    return x > 0 ? x : 0;  // 官方普通 ReLU：正半轴直通，无 6 上界
 			case _SIGMOID: return 1.0f / (1.0f + std::exp(-x));
 			case _TANH:    return std::tanh(x);
 			case _LEAKY_RELU: return x > 0 ? x : 0.01f * x;
@@ -35,7 +35,7 @@ namespace AI {
 		// 求导（y 为 post-activation 值）
 		inline float activate_der(float y, activate_type& act_type) {
 			switch (act_type) {
-			case _RELU:    return (y > 0.0f && y < 6.0f) ? 1.0f : 0.0f;  // ReLU6：x>=6 时导数=0
+			case _RELU:    return y > 0.0f ? 1.0f : 0.0f;  // 官方普通 ReLU 导数：正半轴传 1，无 6 上界
 			case _SIGMOID: return y * (1.0f - y);
 			case _TANH:    return 1.0f - y * y;
 			case _LEAKY_RELU: return y > 0 ? 1.0f : 0.01f;

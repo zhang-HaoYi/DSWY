@@ -6,15 +6,16 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.14.14 (2026-08-24) |
+| 最新版本 | 1.14.15 (2026-08-24) |
 | 活跃开发 | **ai_cli 训练参数页原生控件重写（1.14.14）**：`frontend_send_train` 由自绘列表改为 `terminal_panel`+`terminal_label` 行+`terminal_button`+`terminal_popup_menu` 原生控件，支持鼠标悬停高亮/点击行直接编辑/点按钮直接触发/滚轮滚动；修复底部操作行 `op_y < term_h - 4` 恒 false 致「开始训练/返回主菜单」两标识从不绘制；移除 `num_classes`（由 yaml/数据集内涵决定）；`dataset_path` 默认 `res/datasets/puss-anime.ndjson`；CMake `add_dependencies(ai_cli tools_train_models)` 连带全量编译 tools |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
-| 已知问题 | `test_theme_animation` 的 `multiple_tweens_with_theme_switch` 用例存在**既有**窗口动画 crash（UI/Window/core/animation.h，未改动）；**DX12 GLSL→HLSL 翻译器不完善**（`uniform`/`layout(std430...)` 行报 DXC X3000——test_rhi_dx12 的 vector_add/grayscale 两个既有用例因比失败；DX12 计算着色器一律直接写 HLSL）；batch=8/16 显存容量超 8GB（全尺度模型 ~49M 参数，res/yolov8.yaml 默认加载 n 变体 ~1.8M 参数可显著缓解；全量 l/x 仍可能超限，由 RHI 溢出机制兜底）；缓冲池存储替换残留 ~40MB/轮（驱动侧，85% 阈值兜底，长跑观察 vram 收敛性）；剩余性能项：C2F split 下载+重传 / SPPF sync_bn 5 拆批 / SPPF backward 仍为下载式；DETECT 权重常驻已解决（L2-B）；test_gpu_data_flow/test_yolov8 退出阶段 teardown 栈溢出为**既有**问题（改动前同存，0xC0000409，析构期清理链路） |
+| 已知问题 | `test_theme_animation` 的 `multiple_tweens_with_theme_switch` 用例存在**既有**窗口动画 crash（UI/Window/core/animation.h，未改动）；**DX12 GLSL→HLSL 翻译器不完善**（`uniform`/`layout(std430...)` 行报 DXC X3000——test_rhi_dx12 的 vector_add/grayscale 两个既有用例因比失败；DX12 计算着色器一律直接写 HLSL）；batch=8/16 显存容量超 8GB（全尺度模型 ~49M 参数，res/yolov8.yaml 默认加载 n 变体 ~1.8M 参数可显著缓解；全量 l/x 仍可能超限，由 RHI 溢出机制兜底）；缓冲池存储替换残留 ~40MB/轮（驱动侧，85% 阈值兜底，长跑观察 vram 收敛性）；**GPU 多图大 batch 收敛差距待缩小**：batch>1 梯度断链已修复，但 loss 仍高位震荡（dx12 best=22.75 vs CPU best=17.78），需进一步调参/数据量验证；test_gpu_data_flow/test_yolov8 退出阶段 teardown 栈溢出为**既有**问题（改动前同存，0xC0000409，析构期清理链路） |
 
 ## 当前里程碑
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **YOLOv8 GPU batch>1 梯度断链修复（1.14.15）** | ✅ | **根因定位**：`dispatch_activation_backward_gpu` 和 `dispatch_bn_backward_gpu` 在 Task 10 批量命令处理下 shader 录制但未同步执行，下游读取输出缓冲为全 0；主干反向梯度在 C2F(15)→CONCAT(14) 断链，stem conv 权重冻结，loss 恒在 22-26 震荡（单图 batch=1 时序凑巧正常）**修复 1**：两处反向 dispatcher 返回前补 `flush_batch_if_active()`，对齐 conv backward 既有 flush 语义。**修复 2**：ReLU6→官方普通 ReLU（7 处：activate.h + 4 shader + 2 个 conv fused shader），消除 batch>1 时 BN batch stats 放大 pre-act 到 ≥6 导致神经元饱和假死。**修复 3**：conv2d backward batch>1 分块改为 GPU buffer 有效则强制 download 刷新 host（不再信任上传镜像）+ 删除重复 `/= batch`。验证：batch=4 GRAD-FLOW 全链非零（C2F(15)=0.13→stem=3.5），梯度断链修复确认 |
 | **DX12 计算 buffer 原生化 + 独立有界暂存池（1.14.11）** | ✅ | 新增 `staging_buffer_type::device`（计算 buffer 仅 DEFAULT-heap 一份）+ `dx12_transfer_staging_pool`（独立有界暂存池：UPLOAD/READBACK 单角色、常驻映射、512 对齐分桶复用、软上限 256MB 驱逐、互斥锁并发安全）；`dx12_device` 上传/读回改走暂存池（保持三队列两段式）。**修复生产反向路径 X3000**：batched 反向 3 处 conv2d_backward getter 漏传 `backend_type_` 补参。验证：编译通过、test_all_gpu --dx12 通过、test_yolov8（rhi-dx12）训练启动不再 E_OUTOFMEMORY 且反向正常，真机（RTX 5060）验证通过 |
 | **RHI command_queue 抽象化 + DX12 三队列（RHI v1.4.0, L2-A）** | ✅ | `command_queue` 升级为抽象接口 + `submitter`（按 active backend 自动路由，纯 CPU 排队沉入 gl_submitter）；`command_queue_type{graphics,compute,copy}`（GL 三枚举值多对一软映射）；`dx12_context` 创建 DIRECT/COMPUTE/COPY 三硬件队列 + 独立 fence；`dx12_command_buffer/pool` 命令列表类型参数化；上传/读回走 COPY 队列（两段式：DIRECT 转状态 + COPY 仅 CopyBufferRegion）；`dx12_submitter::submit_transfer_compute_readback` fence 跨队列衔接；**修复 COPY 列表内 TRANSITION 屏障非法致 DEVICE_REMOVED**（test_copy_isolate 隔离实验铁证）。验证：test_command_queue_triple 3/3、test_all_gpu --dx12/--opengl 双臂 16/16 |
 | **YOLOv8 GPU 路由完善（1.14.10, L2-B）** | ✅ | DETECT 头权重 GPU 常驻缓存（detect_gpu_weights_，backward 随步清理）+ DETECT 特征图惰性读回（全 GPU 链不重复下载 CPU 副本，backward 兜底重下）+ CONCAT CPU 回退去重下载（saved 有数据优先用）。验证：test_yolov8_variant 4/4、test_gpu_data_flow 5/5 |

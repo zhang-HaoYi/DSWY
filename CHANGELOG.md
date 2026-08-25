@@ -2,8 +2,20 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.14
+**最新版本**: 1.14.15
 **更新日期**: 2026-08-24
+
+---
+
+## [1.14.15] - 2026-08-24
+
+### 🐛 YOLOv8 GPU 多图 batch>1 训练梯度断链修复（DX12/OpenGL）
+
+- **根因**：`dispatch_activation_backward_gpu` 和 `dispatch_bn_backward_gpu` 在 Task 10 批量命令处理（`begin_batch`/`end_batch_submit`）下，shader 被录制进批但未同步执行，下游读取输出缓冲时仍为全 0——导致主干反向梯度在 C2F(15)→CONCAT(14) 处断链，stem conv 梯度全 0、权重冻结，loss 恒在 22-26 震荡
+- **修复 1：反向批处理同步**（`gpu_backward_dispatcher.h`）：`dispatch_activation_backward_gpu` 和 `dispatch_bn_backward_gpu` 返回前补 `flush_batch_if_active()`，对齐 `dispatch_conv2d_backward_gpu` 既有 flush 语义，确保录制的 shader 在返回前真正执行
+- **修复 2：ReLU6→官方普通 ReLU**（7 处）：GPU 前向融合 shader（`conv2d_forward_dx/gl.h`）内嵌激活 `clamp(x,0,6)`→`max(x,0)`；独立激活前向（`activation_forward_dx/gl.h`）同改；反向导数（`activation_backward_dx/gl.h`、`activation_backward_gl.h`）`relu_grad` `(x>0&&x<6)?g:0`→`(x>0)?g:0`；CPU（`activate.h`）前向 `min(x,6)`→`x`、导数 `(y>0&&y<6)`→`(y>0)`。消除 batch>1 时 BN batch stats 放大 pre-act 到 ≥6 导致神经元饱和假死的隐患
+- **修复 3：conv2d backward batch>1 分块鲁棒性**（`gpu_backward_dispatcher.h`）：`dispatch_conv2d_backward_gpu` batch>1 分块入口改为"GPU buffer 有效则强制 download 刷新 host"（不再信任上传镜像）；删除分块末尾重复 `/= batch`（loss 已在 detect_head 按 batch 归一化，重复除导致参数梯度比 CPU 小 batch 倍）
+- ✅ **验证**：修复后 batch=4 对拍 GRAD-FLOW 梯度全链非零（C2F(15)→CONCAT(14) 0.13→stem 3.5），梯度断链修复确认；单图/多图 dx12/gl 三后端编译通过
 
 ---
 

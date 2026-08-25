@@ -12,6 +12,7 @@
 #include "gpu_backend.h"
 #include "tiling_dispatcher.h"
 #include "shaders/shader_registry.h"
+#include "cpu_reference.h"
 #include "../core/error.h"
 #include "../../../rhi/compute_shader.h"
 #include "../../../rhi/buffer_pool.h"
@@ -610,7 +611,26 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_direct
         stats_.cpu_fallbacks++;
         return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
     }
-    
+
+    // GPU/CPU对拍调试：复用cpu_reference已验证的Conv2d参考实现
+    if (is_gpu_cpu_debug_enabled()) {
+        std::vector<float> gpu_out;
+        download_tensor(output_buf, gpu_out);
+        device_mgr_->download_from_gpu(in_mut);
+        device_mgr_->download_from_gpu(w_mut);
+        device_mgr_->download_from_gpu(b_mut);
+
+        size_t out_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+        std::vector<float> cpu_out(out_size);
+        cpu_reference::conv2d_forward(
+            in_mut.host_data.data(), w_mut.host_data.data(),
+            b_mut.element_count > 0 ? b_mut.host_data.data() : nullptr,
+            cpu_out.data(),
+            batch, in_channels, out_channels, height, width,
+            kernel_size, stride, padding, out_height, out_width);
+        log_gpu_cpu_diff_fwd("Conv2d_Direct", gpu_out, cpu_out);
+    }
+
     stats_.total_dispatches++;
     return result<gpu_tensor>::success(std::move(output_buf));
 }
@@ -728,6 +748,25 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_tiled_
         }
     }
 
+    // GPU/CPU对拍调试：复用cpu_reference已验证的Conv2d参考实现
+    if (is_gpu_cpu_debug_enabled()) {
+        std::vector<float> gpu_out;
+        download_tensor(output_buf, gpu_out);
+        device_mgr_->download_from_gpu(in_mut);
+        device_mgr_->download_from_gpu(w_mut);
+        device_mgr_->download_from_gpu(b_mut);
+
+        size_t out_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+        std::vector<float> cpu_out(out_size);
+        cpu_reference::conv2d_forward(
+            in_mut.host_data.data(), w_mut.host_data.data(),
+            b_mut.element_count > 0 ? b_mut.host_data.data() : nullptr,
+            cpu_out.data(),
+            batch, in_channels, out_channels, height, width,
+            kernel_size, stride, padding, out_height, out_width);
+        log_gpu_cpu_diff_fwd("Conv2d_GEMM", gpu_out, cpu_out);
+    }
+
     stats_.total_dispatches += static_cast<size_t>(tiles.size()) * 2;  // Stage A + B
     return result<gpu_tensor>::success(std::move(output_buf));
 }
@@ -823,6 +862,32 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_conv2d_forward_fused_
         return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
     }
 
+    // GPU/CPU对拍调试：复用cpu_reference已验证的Conv2d+BN+Activation融合参考实现
+    if (is_gpu_cpu_debug_enabled()) {
+        std::vector<float> gpu_out;
+        download_tensor(output_buf, gpu_out);
+        device_mgr_->download_from_gpu(in_mut);
+        device_mgr_->download_from_gpu(w_mut);
+        device_mgr_->download_from_gpu(b_mut);
+        device_mgr_->download_from_gpu(g_mut);
+        device_mgr_->download_from_gpu(bt_mut);
+        device_mgr_->download_from_gpu(rm_mut);
+        device_mgr_->download_from_gpu(rv_mut);
+
+        size_t out_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+        std::vector<float> cpu_out(out_size);
+        cpu_reference::conv2d_bn_activation_forward(
+            in_mut.host_data.data(), w_mut.host_data.data(),
+            b_mut.element_count > 0 ? b_mut.host_data.data() : nullptr,
+            g_mut.host_data.data(), bt_mut.host_data.data(),
+            rm_mut.host_data.data(), rv_mut.host_data.data(),
+            cpu_out.data(),
+            batch, in_channels, out_channels, height, width,
+            kernel_size, stride, padding, out_height, out_width,
+            use_bn, act_type, epsilon);
+        log_gpu_cpu_diff_fwd("Conv2d_Fused", gpu_out, cpu_out);
+    }
+
     stats_.total_dispatches++;
     return result<gpu_tensor>::success(std::move(output_buf));
 }
@@ -894,40 +959,18 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_maxpool_forward_gpu(
         return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
     }
 
-    // GPU/CPU对拍调试
+    // GPU/CPU对拍调试：复用cpu_reference已验证的CPU回退路径
     if (is_gpu_cpu_debug_enabled()) {
-        // 下载GPU结果和输入
         std::vector<float> gpu_out;
         download_tensor(output_buf, gpu_out);
-        // 下载输入到host_data
         device_mgr_->download_from_gpu(in_mut);
-        // CPU参考实现
-        std::vector<float> cpu_out;
-        size_t spatial_in = in_h * in_w;
-        size_t spatial_out = out_h * out_w;
-        cpu_out.resize(batch * channels * spatial_out);
-        int pad = pool_size / 2;
-        for (int b = 0; b < batch; ++b) {
-            for (int c = 0; c < channels; ++c) {
-                for (int oh = 0; oh < out_h; ++oh) {
-                    for (int ow = 0; ow < out_w; ++ow) {
-                        float max_val = -1e30f;
-                        for (int kh = 0; kh < pool_size; ++kh) {
-                            for (int kw = 0; kw < pool_size; ++kw) {
-                                int ih = oh * stride + kh - pad;
-                                int iw = ow * stride + kw - pad;
-                                ih = std::max(0, std::min(ih, in_h - 1));
-                                iw = std::max(0, std::min(iw, in_w - 1));
-                                size_t idx = b * channels * spatial_in + c * spatial_in + ih * in_w + iw;
-                                max_val = std::max(max_val, in_mut.host_data[idx]);
-                            }
-                        }
-                        size_t out_idx = b * channels * spatial_out + c * spatial_out + oh * out_w + ow;
-                        cpu_out[out_idx] = max_val;
-                    }
-                }
-            }
-        }
+
+        size_t spatial_out = static_cast<size_t>(out_h) * out_w;
+        std::vector<float> cpu_out(batch * channels * spatial_out);
+        cpu_reference::maxpool_forward(
+            in_mut.host_data.data(), cpu_out.data(),
+            batch, channels, in_h, in_w,
+            pool_size, stride, out_h, out_w, pad);
         log_gpu_cpu_diff_fwd("MaxPool", gpu_out, cpu_out);
     }
 
@@ -970,32 +1013,18 @@ inline result<gpu_tensor> gpu_forward_dispatcher::dispatch_concat2_forward_gpu(
         return result<gpu_tensor>::failure(network_error::gpu_unavailable, ok.error_string());
     }
 
-    // GPU/CPU对拍调试
+    // GPU/CPU对拍调试：复用cpu_reference已验证的CPU回退路径
     if (is_gpu_cpu_debug_enabled()) {
-        // 下载GPU结果
         std::vector<float> gpu_out;
         download_tensor(output_buf, gpu_out);
-        // 下载输入
         device_mgr_->download_from_gpu(in0_mut);
         device_mgr_->download_from_gpu(in1_mut);
-        // CPU参考实现
-        std::vector<float> cpu_out;
-        size_t spatial = h * w;
-        cpu_out.resize(batch * total_c * spatial);
-        for (int b = 0; b < batch; ++b) {
-            for (int c = 0; c < total_c; ++c) {
-                for (size_t s = 0; s < spatial; ++s) {
-                    size_t out_idx = b * total_c * spatial + c * spatial + s;
-                    if (c < c0) {
-                        size_t src_idx = b * c0 * spatial + c * spatial + s;
-                        cpu_out[out_idx] = in0_mut.host_data[src_idx];
-                    } else {
-                        size_t src_idx = b * c1 * spatial + (c - c0) * spatial + s;
-                        cpu_out[out_idx] = in1_mut.host_data[src_idx];
-                    }
-                }
-            }
-        }
+
+        std::vector<float> cpu_out(batch * total_c * h * w);
+        cpu_reference::concat2_forward(
+            in0_mut.host_data.data(), c0,
+            in1_mut.host_data.data(), c1,
+            cpu_out.data(), h, w, batch);
         log_gpu_cpu_diff_fwd("Concat2", gpu_out, cpu_out);
     }
 
@@ -1292,6 +1321,32 @@ gpu_forward_dispatcher::dispatch_conv2d_forward_fused_dual_output(
         print(MES::_war, "<GPU_Forward_Dispatcher> conv2d_forward_fused_dual_output_gpu失败: {}", ok.error_string());
         stats_.cpu_fallbacks++;
         return result<std::tuple<gpu_tensor, gpu_tensor>>::failure(network_error::gpu_unavailable, ok.error_string());
+    }
+
+    // GPU/CPU对拍调试：仅推理路径（训练路径用GPU计算的batch stats，CPU参考不等价）
+    if (is_gpu_cpu_debug_enabled() && !training_bn) {
+        std::vector<float> gpu_out;
+        download_tensor(output_buf, gpu_out);
+        device_mgr_->download_from_gpu(in_mut);
+        device_mgr_->download_from_gpu(w_mut);
+        device_mgr_->download_from_gpu(b_mut);
+        device_mgr_->download_from_gpu(g_mut);
+        device_mgr_->download_from_gpu(bt_mut);
+        device_mgr_->download_from_gpu(rm_mut);
+        device_mgr_->download_from_gpu(rv_mut);
+
+        size_t out_size = static_cast<size_t>(batch) * out_channels * out_height * out_width;
+        std::vector<float> cpu_out(out_size);
+        cpu_reference::conv2d_bn_activation_forward(
+            in_mut.host_data.data(), w_mut.host_data.data(),
+            b_mut.element_count > 0 ? b_mut.host_data.data() : nullptr,
+            g_mut.host_data.data(), bt_mut.host_data.data(),
+            rm_mut.host_data.data(), rv_mut.host_data.data(),
+            cpu_out.data(),
+            batch, in_channels, out_channels, height, width,
+            kernel_size, stride, padding, out_height, out_width,
+            use_bn, act_type, epsilon);
+        log_gpu_cpu_diff_fwd("Conv2d_DualOutput", gpu_out, cpu_out);
     }
 
     return result<std::tuple<gpu_tensor, gpu_tensor>>::success(std::make_tuple(std::move(output_buf), std::move(gemm_buf)));

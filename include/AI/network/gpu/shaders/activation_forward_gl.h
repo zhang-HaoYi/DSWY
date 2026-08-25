@@ -26,8 +26,8 @@ void main() {
     int act = push_constant_1_1;
 
     if (act == 0) {
-        // ReLU6：与 CPU activate.h:22 一致
-        data[idx] = clamp(x, 0.0, 6.0);
+        // 官方普通 ReLU：正半轴直通，无 6 上界（与 CPU activate.h 一致）
+        data[idx] = max(x, 0.0);
     } else if (act == 1) {
         // Sigmoid
         data[idx] = 1.0 / (1.0 + exp(-x));

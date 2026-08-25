@@ -14,6 +14,7 @@
 #include "gpu_backend.h"  // gpu_device_manager, gpu_tensor
 #include "tiling_dispatcher.h"  // plan_tiles 统一分块调度器
 #include "shaders/shader_registry.h"  // 着色器注册表
+#include "cpu_reference.h"  // CPU参考实现（对拍用）
 #include "../core/error.h"  // network_error
 #include "../../../rhi/compute_shader.h"
 #include "../../../rhi/buffer_pool.h"
@@ -1278,6 +1279,9 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
     int height, int width, int kernel_size, int stride, int padding,
     int out_height, int out_width) {
 
+
+    if (is_gpu_cpu_debug_enabled()) print(MES::_inf, "<BWD-ENTRY> batch={} in_buf={} grad_buf={}", batch,
+      input.buffer!=0, grad_output.buffer!=0);
     // ============ batch<=0 保护 ============
     if (batch <= 0) {
         print(MES::_war, "<GPU_BWD_GPU> conv2d_backward_gpu batch={} <= 0, 返回空结果", batch);
@@ -1290,36 +1294,69 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
     // 当 batch > 1 时，从 GPU 下载 input/grad_output → 按样本切片 → 逐 batch 递归调用
     // （batch=1 走下方原始路径）→ 累加 dw/db → 平均后上传返回。
     if (batch > 1) {
+        if (is_gpu_cpu_debug_enabled()) {
+            print(MES::_inf, "<GPU_BWD_GPU> conv2d_backward_batched entry: batch={} in_buf={} grad_out_buf={}",
+                  batch, input.buffer != nullptr, grad_output.buffer != nullptr);
+        }
         print(MES::_log, "<GPU_BWD_GPU> conv2d_backward_gpu batch={} > 1, 按 batch=1 切分循环", batch);
 
         const int per_sample_in  = in_channels * height * width;
         const int per_sample_out = out_channels * out_height * out_width;
         const size_t grad_w_size = static_cast<size_t>(out_channels) * in_channels * kernel_size * kernel_size;
 
-        // --- 1. 确保 host_data 可用（从 GPU 下载） ---
-        // input
+        // --- 1. 确保 host_data 可用 ---
+        // 本分支为"CPU 主导的 GPU/CPU 聚合算子"：batch>1 需在 CPU 侧按样本切分、
+        // 逐样本跑 B=1 shader、再在 CPU 聚合。因此以 GPU buffer 为唯一真相——
+        // 凡 buffer 有效一律 download 刷新 host；buffer 无效（纯 CPU 输入）才用已有 host。
+        // 原因：多数反向生产者（Act/BN backward 等）只维护 GPU buffer，其 host 是"上传镜像"
+        // 未经 download 回填；若直接信任该镜像当真实梯度，会读成全 0 导致本层梯度清零。
         const gpu_tensor* in_ptr = &input;
         gpu_tensor in_download;
-        if (input.host_data.empty() || input.host_data.size() < static_cast<size_t>(batch) * per_sample_in) {
-            in_download = input;
-            in_download.host_data.resize(static_cast<size_t>(batch) * per_sample_in);
-            if (auto r = device_mgr_->download_from_gpu(in_download); !r.ok()) {
-                print(MES::_err, "<GPU_BWD_GPU> batch_split: input 下载失败: {}", r.error_string());
-                return result<conv2d_backward_gpu_result>::failure(r.error());
+        {
+            const size_t in_need = static_cast<size_t>(batch) * per_sample_in;
+            if (input.buffer && input.buffer != 0) {
+                in_download = input;
+                in_download.host_data.resize(in_need);
+                if (auto r = device_mgr_->download_from_gpu(in_download); !r.ok()) {
+                    print(MES::_err, "<GPU_BWD_GPU> batch_split: input 下载失败: {}", r.error_string());
+                    return result<conv2d_backward_gpu_result>::failure(r.error());
+                }
+                in_ptr = &in_download;
+            } else {
+                if (input.host_data.size() < in_need) {
+                    print(MES::_err, "<GPU_BWD_GPU> batch_split: input 仅 host 态但尺寸不足");
+                    return result<conv2d_backward_gpu_result>::failure(network_error::gpu_error,
+                        "batch_split: input 仅 host 态但尺寸不足");
+                }
+                in_ptr = &input;
             }
-            in_ptr = &in_download;
         }
         // grad_output
         const gpu_tensor* gout_ptr = &grad_output;
         gpu_tensor gout_download;
-        if (grad_output.host_data.empty() || grad_output.host_data.size() < static_cast<size_t>(batch) * per_sample_out) {
-            gout_download = grad_output;
-            gout_download.host_data.resize(static_cast<size_t>(batch) * per_sample_out);
-            if (auto r = device_mgr_->download_from_gpu(gout_download); !r.ok()) {
-                print(MES::_err, "<GPU_BWD_GPU> batch_split: grad_output 下载失败: {}", r.error_string());
-                return result<conv2d_backward_gpu_result>::failure(r.error());
+        if (is_gpu_cpu_debug_enabled()){ 
+            float m=0; 
+            for(auto&v:gout_download.host_data) if(std::abs(v)>m) m=std::abs(v);
+            print(MES::_inf,"<BWD-SPLIT> 下载后 grad_output max={}", m);
+        }
+        {
+            const size_t out_need = static_cast<size_t>(batch) * per_sample_out;
+            if (grad_output.buffer && grad_output.buffer != 0) {
+                gout_download = grad_output;
+                gout_download.host_data.resize(out_need);
+                if (auto r = device_mgr_->download_from_gpu(gout_download); !r.ok()) {
+                    print(MES::_err, "<GPU_BWD_GPU> batch_split: grad_output 下载失败: {}", r.error_string());
+                    return result<conv2d_backward_gpu_result>::failure(r.error());
+                }
+                gout_ptr = &gout_download;
+            } else {
+                if (grad_output.host_data.size() < out_need) {
+                    print(MES::_err, "<GPU_BWD_GPU> batch_split: grad_output 仅 host 态但尺寸不足");
+                    return result<conv2d_backward_gpu_result>::failure(network_error::gpu_error,
+                        "batch_split: grad_output 仅 host 态但尺寸不足");
+                }
+                gout_ptr = &grad_output;
             }
-            gout_ptr = &gout_download;
         }
 
         // --- 2. 累积 buffer（CPU） ---
@@ -1386,9 +1423,10 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
             }
         }
 
-        // --- 4. 平均 dw/db ---
-        for (auto& v : acc_dw) v /= static_cast<float>(batch);
-        for (auto& v : acc_db) v /= static_cast<float>(batch);
+        // --- 4. 汇总 dw/db ---
+        // 不再对 dw/db 除以 batch：前向 loss 已在 detect_head 按 batch 归一化
+        // （1/batch），上游 grad_output 每样本已含该因子；CPU conv_layer 对 dw/db
+        // 为纯累加不除 batch。此处再除 batch 会令参数梯度比 CPU 小 batch 倍。
 
         // --- 5. 上传最终结果到 GPU ---
         conv2d_backward_gpu_result result_out;
@@ -1593,6 +1631,40 @@ gpu_backward_dispatcher::dispatch_conv2d_backward_gpu(
     print(MES::_log, "<GPU_BWD_GPU> 下载 grad_b_buf (size={})", grad_b_buf.host_data.size());
     device_mgr_->download_from_gpu(grad_b_buf);
 
+    // GPU/CPU对拍调试
+    if (is_gpu_cpu_debug_enabled()) {
+        device_mgr_->download_from_gpu(const_cast<gpu_tensor&>(in_ref));
+        device_mgr_->download_from_gpu(const_cast<gpu_tensor&>(w_ref));
+        device_mgr_->download_from_gpu(const_cast<gpu_tensor&>(g_ref));
+        // GPU结果
+        std::vector<float> gpu_grad_in = grad_in_buf.host_data;
+        std::vector<float> gpu_grad_w = grad_w_buf.host_data;
+        std::vector<float> gpu_grad_b = grad_b_buf.host_data;
+        // CPU参考
+        std::vector<float> cpu_grad_in(grad_in_buf.host_data.size(), 0.0f);
+        std::vector<float> cpu_grad_w(grad_w_buf.host_data.size(), 0.0f);
+        std::vector<float> cpu_grad_b(grad_b_buf.host_data.size(), 0.0f);
+        cpu_reference::conv2d_backward(
+            in_ref.host_data.data(), w_ref.host_data.data(), g_ref.host_data.data(),
+            cpu_grad_in.data(), cpu_grad_w.data(), cpu_grad_b.data(),
+            batch, in_channels, out_channels, height, width,
+            kernel_size, stride, padding, out_height, out_width);
+        auto compare = [](const std::vector<float>& a, const std::vector<float>& b, const char* name) {
+            float max_diff = 0.0f, sum_diff = 0.0f;
+            size_t n = std::min(a.size(), b.size());
+            for (size_t i = 0; i < n; ++i) {
+                float d = std::abs(a[i] - b[i]);
+                max_diff = std::max(max_diff, d);
+                sum_diff += d;
+            }
+            print(MES::_inf, "<GPU_BWD_Conv2d_{}> max_diff={:.6f} mean_diff={:.6f}",
+                  name, max_diff, sum_diff / std::max(1.0f, static_cast<float>(n)));
+        };
+        compare(gpu_grad_in, cpu_grad_in, "grad_input");
+        compare(gpu_grad_w, cpu_grad_w, "grad_weights");
+        compare(gpu_grad_b, cpu_grad_b, "grad_bias");
+    }
+
     stats_.total_dispatches += 3;
 
     conv2d_backward_gpu_result gpu_result;
@@ -1638,6 +1710,34 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_maxpool_backward_gpu
     if (!ok.ok()) { print(MES::_war, "<GPU_BWD_GPU> maxpool_backward失败: {}", ok.error_string()); }
     stats_.total_dispatches++;
 
+    // GPU/CPU对拍调试
+    if (is_gpu_cpu_debug_enabled()) {
+        device_mgr_->download_from_gpu(in_mut);
+        device_mgr_->download_from_gpu(g_mut);
+        device_mgr_->download_from_gpu(grad_in_buf);
+        // 保存GPU结果到独立buffer
+        std::vector<float> gpu_result = grad_in_buf.host_data;
+        // CPU参考计算到grad_in_buf.host_data（覆盖）
+        cpu_reference::maxpool_backward(
+            in_mut.host_data.data(), g_mut.host_data.data(), grad_in_buf.host_data.data(),
+            channels, height, width, pool_size, stride, out_height, out_width);
+        // 比较
+        float max_diff = 0.0f, sum_diff = 0.0f;
+        for (size_t i = 0; i < gpu_result.size(); ++i) {
+            float d = std::abs(gpu_result[i] - grad_in_buf.host_data[i]);
+            max_diff = std::max(max_diff, d);
+            sum_diff += d;
+        }
+        print(MES::_inf, "<GPU_BWD_MaxPool> max_diff={:.6f} mean_diff={:.6f}",
+              max_diff, sum_diff / std::max(1.0f, static_cast<float>(gpu_result.size())));
+    }
+
+    if (is_gpu_cpu_debug_enabled()) {
+        device_mgr_->download_from_gpu(grad_in_buf);
+        float m=0; for(auto&v:grad_in_buf.host_data) m=std::max(m,std::abs(v));
+        print(MES::_inf,"<ACT-OUT> grad_act_max=%.6f elem=%zu", m, grad_in_buf.host_data.size());
+    }
+
     return result<gpu_tensor>::success(std::move(grad_in_buf));
 }
 
@@ -1657,6 +1757,18 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_activation_backward_
     };
     const gpu_tensor& in_ref = upload_if_needed(input, input_local);
     const gpu_tensor& g_ref = upload_if_needed(grad_output, grad_out_local);
+
+    // Activation backward 输入诊断
+    if (is_gpu_cpu_debug_enabled()) {
+        gpu_tensor in_dl = in_ref, g_dl = g_ref;
+        if (in_ref.buffer) device_mgr_->download_from_gpu(in_dl);
+        if (g_ref.buffer) device_mgr_->download_from_gpu(g_dl);
+        float a = 0.0f, g = 0.0f;
+        for (auto& v : in_dl.host_data) { float ab = std::abs(v); if (ab > a) a = ab; }
+        for (auto& v : g_dl.host_data) { float ab = std::abs(v); if (ab > g) g = ab; }
+        print(MES::_inf, "<ACT-INPUT> act_out_max={:.6f} grad_out_max={:.6f} elem={} act_type={}",
+              a, g, element_count, act_type);
+    }
 
     size_t elem = static_cast<size_t>(element_count);
     gpu_tensor grad_in_buf = device_mgr_->create_buffer(elem);
@@ -1697,6 +1809,35 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_activation_backward_
     print(MES::_log, "<GPU_ActBWD> dispatch 完成");
     stats_.total_tiles += tiles.size();
     stats_.total_dispatches += tiles.size();
+
+    // GPU/CPU对拍调试
+    if (is_gpu_cpu_debug_enabled()) {
+        device_mgr_->download_from_gpu(in_mut);
+        device_mgr_->download_from_gpu(g_mut);
+        device_mgr_->download_from_gpu(grad_in_buf);
+        std::vector<float> gpu_result = grad_in_buf.host_data;
+        cpu_reference::activation_backward(
+            in_mut.host_data.data(), g_mut.host_data.data(), grad_in_buf.host_data.data(),
+            element_count, act_type, alpha);
+        float max_diff = 0.0f, sum_diff = 0.0f;
+        for (size_t i = 0; i < gpu_result.size(); ++i) {
+            float d = std::abs(gpu_result[i] - grad_in_buf.host_data[i]);
+            max_diff = std::max(max_diff, d);
+            sum_diff += d;
+        }
+        print(MES::_inf, "<GPU_BWD_Activation> max_diff={:.6f} mean_diff={:.6f}",
+              max_diff, sum_diff / std::max(1.0f, static_cast<float>(gpu_result.size())));
+    }
+
+    if (is_gpu_cpu_debug_enabled()){
+        device_mgr_->download_from_gpu(grad_in_buf);
+        float m=0; for(auto&v:grad_in_buf.host_data) m=std::max(m,std::abs(v));
+        print(MES::_inf,"<ACT-OUT> grad_act_max={} elem={}", m, grad_in_buf.host_data.size());
+    }
+
+    // Task 10：Activation 反向 shader 已录制进批，须先在批次边界同步，否则下游/下载读到未执行结果(=0)
+    // 对齐 dispatch_conv2d_backward_gpu 的 flush_batch_if_active 同款语义
+    flush_batch_if_active();
 
     return result<gpu_tensor>::success(std::move(grad_in_buf));
 }
@@ -1797,14 +1938,65 @@ inline result<gpu_tensor> gpu_backward_dispatcher::dispatch_bn_backward_gpu(
             return result<gpu_tensor>::failure(network_error::gpu_error);
         }
     }
+
+
     print(MES::_log, "<GPU_BNBWD> dispatch 完成");
     stats_.total_tiles += tiles.size();
     stats_.total_dispatches += tiles.size();
+
+    // GPU/CPU对拍调试
+    if (is_gpu_cpu_debug_enabled()) {
+        device_mgr_->download_from_gpu(in_mut);
+        device_mgr_->download_from_gpu(g_mut);
+        device_mgr_->download_from_gpu(gamma_mut);
+        device_mgr_->download_from_gpu(mean_mut);
+        device_mgr_->download_from_gpu(var_mut);
+        device_mgr_->download_from_gpu(grad_in_buf);
+        device_mgr_->download_from_gpu(grad_gamma_buf);
+        device_mgr_->download_from_gpu(grad_beta_buf);
+        // BN backward 输入诊断
+        if (is_gpu_cpu_debug_enabled()){
+            float in_max = 0.0f, g_max = 0.0f;
+            for (float v : in_mut.host_data) { float a = std::abs(v); if (a > in_max) in_max = a; }
+            for (float v : g_mut.host_data) { float a = std::abs(v); if (a > g_max) g_max = a; }
+            print(MES::_inf, "<GPU_BNBWD> inputs: gemm_pre_bn max={:.6f} (size={}) grad_act max={:.6f} (size={})",
+                  in_max, in_mut.host_data.size(), g_max, g_mut.host_data.size());
+        }
+        std::vector<float> gpu_grad_in = grad_in_buf.host_data;
+        std::vector<float> gpu_grad_gamma = grad_gamma_buf.host_data;
+        std::vector<float> gpu_grad_beta = grad_beta_buf.host_data;
+        std::vector<float> cpu_grad_in(element_count, 0.0f);
+        std::vector<float> cpu_grad_gamma(channels, 0.0f);
+        std::vector<float> cpu_grad_beta(channels, 0.0f);
+        cpu_reference::batchnorm_backward(
+            in_mut.host_data.data(), g_mut.host_data.data(), gamma_mut.host_data.data(),
+            mean_mut.host_data.data(), var_mut.host_data.data(),
+            cpu_grad_in.data(), cpu_grad_gamma.data(), cpu_grad_beta.data(),
+            channels, element_count, epsilon);
+        auto compare = [](const std::vector<float>& a, const std::vector<float>& b, const char* name) {
+            float max_diff = 0.0f, sum_diff = 0.0f;
+            size_t n = std::min(a.size(), b.size());
+            for (size_t i = 0; i < n; ++i) {
+                float d = std::abs(a[i] - b[i]);
+                max_diff = std::max(max_diff, d);
+                sum_diff += d;
+            }
+            print(MES::_inf, "<GPU_BWD_BN_{}> max_diff={:.6f} mean_diff={:.6f}",
+                  name, max_diff, sum_diff / std::max(1.0f, static_cast<float>(n)));
+        };
+        compare(gpu_grad_in, cpu_grad_in, "grad_input");
+        compare(gpu_grad_gamma, cpu_grad_gamma, "grad_gamma");
+        compare(gpu_grad_beta, cpu_grad_beta, "grad_beta");
+    }
 
     // 返回到调用方：仅当调用方通过 out_grad_gamma/out_grad_beta 请求时才移出，
     // 否则保持原行为（γ/β buffer 随之析构，不额外下载）。
     if (out_grad_gamma) *out_grad_gamma = std::move(grad_gamma_buf);
     if (out_grad_beta)  *out_grad_beta  = std::move(grad_beta_buf);
+
+    // Task 10：BN 反向 shader 已录制进批，须先在批次边界同步，否则下游/下载读到未执行结果(=0)
+    // 对齐 dispatch_conv2d_backward_gpu 的 flush_batch_if_active（conv_layer.cpp/旧路径同款语义）
+    flush_batch_if_active();
 
     return result<gpu_tensor>::success(std::move(grad_in_buf));
 }
