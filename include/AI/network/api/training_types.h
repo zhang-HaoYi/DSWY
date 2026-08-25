@@ -207,10 +207,10 @@ inline std::string get_save_format_extension(save_format fmt) {
 }
 
 // 解析 AUTO 保存格式：根据网络类型自动选择默认格式
-// is_yolov8=true  → YOLOv8（原生自包含 .pt，含结构+权重）
+// is_yolov8=true  → YOLOv8（ONNX 格式，含结构+权重）
 // is_yolov8=false → 其他网络（MLP 等，原生 .json）
 inline save_format resolve_auto_save_format(bool is_yolov8) {
-    return is_yolov8 ? save_format::PYTORCH : save_format::JSON;
+    return is_yolov8 ? save_format::ONNX : save_format::JSON;
 }
 
 // 完整训练配置（黑盒式 API 的输入参数）

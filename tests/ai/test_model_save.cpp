@@ -119,20 +119,20 @@ DEBUG_TEST(model_save, yaml_load_and_save_pt) {
     auto net = std::move(build_result.value());
     print(MES::_inf, "  网络构建成功, 参数数量: {}", net.get_parameter_count());
 
-    // 3. 保存为.pt格式
+    // 3. 保存为.onnx格式
     auto output_dir = std::filesystem::temp_directory_path() / "model_save_test";
     std::filesystem::create_directories(output_dir);
 
-    auto pt_path = output_dir / "test_model.pt";
-    auto save_result = net.save(pt_path.string());
+    auto onnx_path = output_dir / "test_model.onnx";
+    auto save_result = net.save(onnx_path.string());
     DEBUG_EXPECT_TRUE(save_result.ok());
-    DEBUG_EXPECT_TRUE(std::filesystem::exists(pt_path));
+    DEBUG_EXPECT_TRUE(std::filesystem::exists(onnx_path));
 
-    auto file_size = std::filesystem::file_size(pt_path);
-    print(MES::_inf, "  .pt保存成功: {}, 大小: {} bytes", pt_path.string(), file_size);
+    auto file_size = std::filesystem::file_size(onnx_path);
+    print(MES::_inf, "  .onnx保存成功: {}, 大小: {} bytes", onnx_path.string(), file_size);
 
-    // 4. 验证.pt文件内容（ONNX 格式）
-    std::ifstream ifs(pt_path, std::ios::binary);
+    // 4. 验证.onnx文件内容
+    std::ifstream ifs(onnx_path, std::ios::binary);
     char magic[4];
     ifs.read(magic, 4);
     bool magic_ok = (std::string(magic, 4) == "ONNX");
@@ -212,8 +212,8 @@ DEBUG_TEST(model_save, save_and_load_roundtrip) {
     auto output_dir = std::filesystem::temp_directory_path() / "model_roundtrip_test";
     std::filesystem::create_directories(output_dir);
 
-    auto pt_path = output_dir / "roundtrip.pt";
-    auto save_result = net.save(pt_path.string());
+    auto onnx_path = output_dir / "roundtrip.onnx";
+    auto save_result = net.save(onnx_path.string());
     DEBUG_EXPECT_TRUE(save_result.ok());
 
     // 3. 构建新的空网络，然后加载权重
@@ -227,7 +227,7 @@ DEBUG_TEST(model_save, save_and_load_roundtrip) {
     print(MES::_inf, "  加载前网络参数数量: {}", loaded_net.get_parameter_count());
 
     // 4. 加载权重
-    auto load_result = loaded_net.load(pt_path.string());
+    auto load_result = loaded_net.load(onnx_path.string());
     DEBUG_EXPECT_TRUE(load_result.ok());
 
     // 5. 验证参数数量一致
@@ -266,15 +266,15 @@ DEBUG_TEST(model_save, pt_self_contained_roundtrip) {
     auto net = std::move(build_result.value());
     print(MES::_inf, "  原始网络参数数量: {}", net.get_parameter_count());
 
-    // 2. 保存为 .pt
-    auto output_dir = std::filesystem::temp_directory_path() / "model_pt_self_test";
+    // 2. 保存为 .onnx
+    auto output_dir = std::filesystem::temp_directory_path() / "model_onnx_self_test";
     std::filesystem::create_directories(output_dir);
-    auto pt_path = output_dir / "self.pt";
-    DEBUG_EXPECT_TRUE(net.save(pt_path.string()).ok());
+    auto onnx_path = output_dir / "self.onnx";
+    DEBUG_EXPECT_TRUE(net.save(onnx_path.string()).ok());
 
     // 3. 使用默认构造的【空网络】直接加载（不先构建结构，验证内嵌 config 重建）
     yolov8_network empty_net;
-    auto load_result = empty_net.load(pt_path.string());
+    auto load_result = empty_net.load(onnx_path.string());
     DEBUG_EXPECT_TRUE(load_result.ok());
     print(MES::_inf, "  空网络加载后层数: {}, 参数数量: {}",
           empty_net.get_layers().size(), empty_net.get_parameter_count());

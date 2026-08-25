@@ -1,10 +1,11 @@
 ---
 feature: yolov8-pt-save-format
-status: analysis
+status: delivered
 specs:
   - docs/compose/specs/2026-08-11-yolov8-model-save-format-design.md
 plans:
   - docs/compose/plans/2026-08-11-yolov8-model-save-format.md
+  - docs/compose/plans/2026-08-25-yolov8-model-save-core-refactor.md
 ---
 
 # YOLOv8 PT 保存格式兼容性优化报告

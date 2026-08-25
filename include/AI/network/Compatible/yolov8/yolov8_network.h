@@ -5304,7 +5304,7 @@ inline AI::network::result<void> yolov8_network::save(const std::string& path) {
         // 根据文件扩展名路由到对应保存格式
         auto ext = std::filesystem::path(path).extension().string();
 
-        if (ext == ".pt" || ext == ".onnx") {
+        if (ext == ".onnx") {
             return export_onnx(path);
         } else {
             // JSON 主文件 + 伴生二进制权重文件（配合 model_serializer 二进制保留函数）
@@ -5412,7 +5412,7 @@ inline AI::network::result<void> yolov8_network::load(const std::string& path) {
         // 根据文件扩展名路由到对应加载格式
         auto ext = std::filesystem::path(path).extension().string();
 
-        if (ext == ".pt" || ext == ".onnx") {
+        if (ext == ".onnx") {
             return load_onnx(path);
         } else {
             // JSON格式加载（保持向后兼容）

@@ -791,7 +791,7 @@ inline api::full_train_result api::full_trainer::run(const api::full_training_co
     auto end_time = std::chrono::high_resolution_clock::now();
     result.total_time_seconds = std::chrono::duration<float>(end_time - start_time).count();
 
-    // 与 train_loop 保持一致的格式解析：AUTO → 按网络类型（YOLOv8 → .pt，其他 → .json）
+    // 与 train_loop 保持一致的格式解析：AUTO → 按网络类型（YOLOv8 → .onnx，其他 → .json）
     api::save_format best_fmt = (config.model_format == api::save_format::AUTO)
         ? api::resolve_auto_save_format(effective_category == "yolov8") : config.model_format;
     auto best_model_path = output_dir /
@@ -887,7 +887,7 @@ inline api::training_history api::full_trainer::train_loop(
     std::filesystem::create_directories(model_dir);
 
     // ── 解析模型保存格式（黑盒训练器实际使用 cfg.model_format / cfg.save_formats） ──
-    // AUTO：按网络类型自动解析 —— YOLOv8 → .pt（自包含结构+权重），其他网络 → .json
+    // AUTO：按网络类型自动解析 —— YOLOv8 → .onnx（自包含结构+权重），其他网络 → .json
     bool is_yolov8 = net_ref.get_impl<AI::network::compatible::yolov8::yolov8_network>() != nullptr;
     api::save_format default_format = api::resolve_auto_save_format(is_yolov8);
     api::save_format main_format = (cfg.model_format == api::save_format::AUTO)
@@ -901,10 +901,10 @@ inline api::training_history api::full_trainer::train_loop(
             formats_to_save.push_back(f);
         }
     };
-    // ALL = 展开当前全部受支持格式（JSON + PYTORCH）；内联展开避免 lambda 自引用
+    // ALL = 展开当前全部受支持格式（JSON + ONNX）；内联展开避免 lambda 自引用
     auto add_all_formats = [&]() {
         add_save_format(api::save_format::JSON);
-        add_save_format(api::save_format::PYTORCH);
+        add_save_format(api::save_format::ONNX);
     };
     if (main_format == api::save_format::ALL) {
         add_all_formats();
