@@ -20,6 +20,7 @@
 - **新增测试集评估**：`full_trainer::run` 中训练完成后（`run_test=true` 且存在 `split=="test"` 时），用 `streaming_dataset::load_from_ndjson(dataset,"test")` 流式加载 + 按 `cfg.batch_size` 分批推理，计算平均 `test_loss` 并写入 `result.test_loss` / `history.test_loss`；无 test split 或 run_test=false 时跳过（test_loss=-1）
 - **修复 train_loop 中 load_from_ndjson 参数误用**：原调用将 `max_samples` 误传为 `split_filter` 参数，修正为 `load_from_ndjson(dataset_path, "", max_samples)`（训练集保持全量）
 - ✅ 编译验证通过：`mylib_ai_network.lib`、`test_ai_network.exe`、`ai_cli.exe`、`train_models.exe`（Release / MSVC）
+- **NDJSON 无 split 字段自动分流**：`ndjson_converter` 解析后若检测不到任何 split 字段，样本数 ≥30 时用固定 seed 42 打乱后按 7/1/2 划分 train/val/test 并写入 COCO `images[].split`（下游 val/test 分流逻辑复用，零改动）；样本数 <30 时不划分，保持全量并沿用现有 fallback（全量训练 + 随机抽全量验证 + 无 test）；带 split 字段的数据集不受影响
 
 ---
 

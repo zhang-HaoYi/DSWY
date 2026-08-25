@@ -35,6 +35,8 @@
 #include <algorithm>
 #include <chrono>
 #include <ctime>
+#include <numeric>
+#include <random>
 #include <utility>
 
 #include "AI/network/api/dataset_paths.h"
@@ -144,6 +146,10 @@ public:
                 ndjson_error::no_images, "NDJSON 中未找到图像记录");
         }
 
+        // 3.5 自动分流：NDJSON 无 split 字段时，按 7/1/2 自动划分 train/val/test
+        // （仅当数据集足够大时才分流；小数据集保持全量，下游走现有 fallback）
+        auto_split_images(images);
+
         // 4. 创建目录结构
         if (!dataset_paths::ensure_dataset_dirs(dataset_name)) {
             print(MES::_err, "无法创建数据集目录: " +
@@ -189,6 +195,55 @@ public:
     }
 
 private:
+    // 自动分流：当 NDJSON 未提供任何 split 字段时，为图像划分 train/val/test
+    //
+    // 规则：
+    // - 若存在任一非空 split 字段（train/val/test 等）→ 尊重原始划分，不做改动
+    // - 否则按数据量分档：
+    //     N >= 30：固定 seed 42 打乱后按 7/1/2 划分（70% train / 10% val / 20% test）
+    //     N <  30：不划分（保持 split 全空），下游沿用现有 fallback
+    //               （全量训练 + run_validation 随机抽全量验证 + 无 test）
+    // - 固定 seed 保证多次转换/训练划分一致、可复现
+    static void auto_split_images(std::vector<coco_image_info>& images) {
+        // 存在任一非空 split 字段则跳过自动分流
+        bool has_any_split = false;
+        for (const auto& img : images) {
+            if (!img.split.empty()) { has_any_split = true; break; }
+        }
+        if (has_any_split) return;
+
+        const size_t MIN_AUTO_SPLIT = 30;  // 至少 30 张才分流，保证 val/test 样本量
+        if (images.size() < MIN_AUTO_SPLIT) {
+            print(MES::_inf, "数据集未标注 split 且样本数 {} < {}，不自动分流（保持全量，走 fallback）",
+                  images.size(), MIN_AUTO_SPLIT);
+            return;
+        }
+
+        // 固定 seed 42 打乱索引，保证可复现
+        std::vector<size_t> idx(images.size());
+        std::iota(idx.begin(), idx.end(), 0);
+        std::mt19937 rng(42);
+        std::shuffle(idx.begin(), idx.end(), rng);
+
+        // 7/1/2：val = 10%，test = 20%，剩余为 train
+        size_t n_val  = images.size() / 10;             // 10%
+        size_t n_test = images.size() * 2 / 10;         // 20%
+        size_t n_train = images.size() - n_val - n_test; // 70%
+
+        for (size_t i = 0; i < idx.size(); ++i) {
+            if (i < n_train) {
+                images[idx[i]].split = "train";
+            } else if (i < n_train + n_val) {
+                images[idx[i]].split = "val";
+            } else {
+                images[idx[i]].split = "test";
+            }
+        }
+
+        print(MES::_inf, "数据集未标注 split，按 7/1/2 自动分流: train={}, val={}, test={}",
+              n_train, n_val, n_test);
+    }
+
     // 解析 NDJSON 文件
     // annotations_raw 每项为 [image_id, category_id, x_min, y_min, width, height]（像素坐标）
     static mylib::result<void, ndjson_error> parse_ndjson(

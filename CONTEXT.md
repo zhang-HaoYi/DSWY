@@ -7,7 +7,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 | 维度 | 状态 |
 |------|------|
 | 最新版本 | 1.14.19 (2026-08-25) |
-| 活跃开发 | **full_trainer 头/源分离 + 训练 val/test 分流（1.14.19）**：full_trainer 全部方法实现从 network.h 迁移至 src/ai_network/api/full_trainer.cpp（去 inline）；CMakeLists 登记 streaming_dataset.cpp + full_trainer.cpp；训练类型扩展（test_loss / run_test / to_csv 加列）；修复 add_epoch 级联 bug 与 CSV 列不匹配；run_validation 支持 val split 分流、新增 run_test 测试集评估 |
+| 活跃开发 | **full_trainer 头/源分离 + 训练 val/test 分流（1.14.19）**：full_trainer 全部方法实现从 network.h 迁移至 src/ai_network/api/full_trainer.cpp（去 inline）；CMakeLists 登记 streaming_dataset.cpp + full_trainer.cpp；训练类型扩展（test_loss / run_test / to_csv 加列）；修复 add_epoch 级联 bug 与 CSV 列不匹配；run_validation 支持 val split 分流、新增 run_test 测试集评估；ndjson_converter 无 split 字段自动 7/1/2 分流（≥30 张 seed42） |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | `conv2d_forward_dx.h:124/238` 与 `gl.h:248` 遗留 3 处 "ReLU6" 过时注释（代码已是普通 ReLU）。其余为既有问题：`test_theme_animation` 窗口动画 crash（未改动）、DX12 GLSL→HLSL 翻译器不完善（X3000，DX12 一律直接写 HLSL）、batch=8/16 显存容量超 8GB、缓冲池存储替换残留 ~40MB/轮、test_gpu_data_flow/test_yolov8 退出期 teardown 栈溢出为既有问题 |
 
