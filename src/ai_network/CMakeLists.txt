@@ -21,6 +21,7 @@ add_library(mylib_ai_network STATIC
     layers/norm_layer.cpp      # 归一化层（从header-only拆分）
     layers/detect_head.cpp     # 检测头（从header-only拆分）
     models/ann_network.cpp
+    api/model_io.cpp           # model_exporter 方法实现（从header-only拆分）
 )
 
 target_include_directories(mylib_ai_network

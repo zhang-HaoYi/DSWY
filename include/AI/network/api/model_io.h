@@ -11,6 +11,7 @@
 
 #include "network_base.h"
 #include "../core/error.h"
+#include "model_config_loader.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <sstream>
@@ -514,60 +515,21 @@ enum class export_format {
 // 模型导出器
 class model_exporter {
 public:
-    // 导出模型到指定格式
+    // 导出模型到指定格式（实现见 model_io.cpp）
     static result<void> export_model(
         const std::string& path,
         const std::vector<std::vector<float>>& weights,
         const std::vector<std::vector<float>>& biases,
         const model_metadata& metadata,
         export_format format = export_format::JSON
-    ) {
-        switch (format) {
-            case export_format::JSON:
-                return model_serializer::save_json(path, weights, biases, metadata);
-            case export_format::BINARY:
-                return model_serializer::save_binary(path, weights, biases, metadata);
-            case export_format::ONNX:
-                return export_onnx(path, weights, biases, metadata);
-            default:
-                return result<void>::failure(
-                    network_error::invalid_argument,
-                    "不支持的导出格式");
-        }
-    }
+    );
 
-    // 格式转换（加载 → 再保存为新格式）
+    // 格式转换（加载 → 再保存为新格式）（实现见 model_io.cpp）
     static result<void> convert(
         const std::string& src_path,
         const std::string& dst_path,
         export_format target_format
-    ) {
-        std::vector<std::vector<float>> weights, biases;
-        model_metadata metadata;
-
-        // 自动检测源格式并加载
-        auto src_format = model_serializer::detect_format(src_path);
-
-        switch (src_format) {
-            case model_format::JSON: {
-                auto r = model_serializer::load_json(src_path, weights, biases, metadata);
-                if (!r.ok()) return r;
-                break;
-            }
-            case model_format::BINARY: {
-                auto r = model_serializer::load_binary(src_path, weights, biases, metadata);
-                if (!r.ok()) return r;
-                break;
-            }
-            default:
-                return result<void>::failure(
-                    network_error::invalid_argument,
-                    "不支持的源格式");
-        }
-
-        // 导出为目标格式
-        return export_model(dst_path, weights, biases, metadata, target_format);
-    }
+    );
 
     // 获取导出格式的文件扩展名
     static std::string get_extension(export_format format) {
@@ -582,37 +544,13 @@ public:
     }
 
 private:
-    // ONNX 导出（基础骨架）
+    // ONNX 导出（实现见 model_io.cpp）
     static result<void> export_onnx(
         const std::string& path,
         const std::vector<std::vector<float>>& weights,
         const std::vector<std::vector<float>>& biases,
         const model_metadata& metadata
-    ) {
-        // ONNX 格式使用 protobuf 序列化
-        // 当前仅输出占位文件，完整实现需要 protobuf 库
-        std::ofstream file(path, std::ios::binary);
-        if (!file.is_open()) {
-            return result<void>::failure(
-                network_error::file_write_error,
-                "无法打开ONNX文件: " + path);
-        }
-
-        // 写入 ONNX 魔数
-        const char onnx_magic[] = "ONNX\x00\x00\x00\x08";
-        file.write(onnx_magic, 8);
-
-        // 写入模型版本
-        uint64_t ir_version = 7;
-        file.write(reinterpret_cast<const char*>(&ir_version), sizeof(ir_version));
-
-        // 写入层数
-        uint64_t num_layers = weights.size();
-        file.write(reinterpret_cast<const char*>(&num_layers), sizeof(num_layers));
-
-        file.close();
-        return result<void>::success();
-    }
+    );
 };
 
 } // namespace api
