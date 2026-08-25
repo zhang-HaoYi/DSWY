@@ -716,9 +716,29 @@ private:
     // 收集层 li 的反向传播输入梯度（从所有消费该层输出的层累积）
     aligned_vector<float> collect_backward_gradient(int li, int batch_size) const;
 
-    // 层间梯度裁剪：按 max_abs 缩放，防止梯度在反向传播中指数爆炸
+    // NaN/inf 防御：就地替换为 0（与 conv_layer.cpp:886-891 同款语义）
+    static void sanitize_nan_inplace(aligned_vector<float>& data) {
+        for (float& v : data) { if (!std::isfinite(v)) v = 0.0f; }
+    }
+    static void sanitize_nan_inplace(std::vector<float>& data) {
+        for (float& v : data) { if (!std::isfinite(v)) v = 0.0f; }
+    }
+
+    // 层间梯度裁剪：NaN 防御 + max_abs 缩放，防止梯度在反向传播中指数爆炸
     static void clip_gradient_inplace(aligned_vector<float>& grad, float max_norm = 10.0f) {
         if (grad.empty()) return;
+        sanitize_nan_inplace(grad);
+        float max_abs = 0.0f;
+        for (float g : grad) { float a = std::abs(g); if (a > max_abs) max_abs = a; }
+        if (max_abs > max_norm) {
+            float scale = max_norm / max_abs;
+            for (float& g : grad) g *= scale;
+        }
+    }
+    // std::vector<float> 重载（GPU 链下载后使用）
+    static void clip_gradient_inplace(std::vector<float>& grad, float max_norm = 10.0f) {
+        if (grad.empty()) return;
+        sanitize_nan_inplace(grad);
         float max_abs = 0.0f;
         for (float g : grad) { float a = std::abs(g); if (a > max_abs) max_abs = a; }
         if (max_abs > max_norm) {
@@ -727,9 +747,11 @@ private:
         }
     }
 
-    // 权重梯度裁剪：dw/db 联合 max_abs 超过 max_norm 时整体缩放
-    // 与 conv_layer.cpp:894-906（conv backward 内部裁剪）同款语义
+    // 权重梯度裁剪：NaN 防御 + dw/db 联合 max_abs 缩放
+    // 与 conv_layer.cpp:886-906（conv backward 内部 NaN 防御 + 裁剪）同款语义
     static void clip_weight_grads_inplace(aligned_vector<float>& dw, aligned_vector<float>& db, float max_norm = 10.0f) {
+        sanitize_nan_inplace(dw);
+        sanitize_nan_inplace(db);
         float max_abs = 0.0f;
         for (float v : dw) { float a = std::abs(v); if (a > max_abs) max_abs = a; }
         for (float v : db) { float a = std::abs(v); if (a > max_abs) max_abs = a; }
@@ -3541,6 +3563,7 @@ inline void yolov8_network::backward_sequential(
                     std::vector<float> downloaded;
                     auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                     bwd_disp.download_tensor(pending_gpu_grad, downloaded);
+                    clip_gradient_inplace(downloaded);  // NaN 防御 + 裁剪
                     {
                         auto& target = grad_buffers_[static_cast<size_t>(li)];
                         if (target.empty()) {
@@ -3803,6 +3826,9 @@ inline void yolov8_network::backward_sequential(
                                 std::vector<float> dw_tmp, db_tmp;
                                 bwd_disp.download_tensor(res.grad_weights, dw_tmp);
                                 bwd_disp.download_tensor(res.grad_bias, db_tmp);
+                                // NaN 防御（与 conv_layer.cpp:886-891 一致）+ 裁剪
+                                clip_gradient_inplace(dw_tmp);
+                                clip_gradient_inplace(db_tmp);
                                 // CPU 路径 conv->backward 每 pass 开头清零 dw/db（conv_layer.cpp:667）；
                                 // GPU 常驻路径不走 backward，必须在此清零再累加，否则跨 epoch 叠加
                                 std::fill(conv->dw.begin(), conv->dw.end(), 0.0f);
@@ -3900,6 +3926,7 @@ conv_cpu_fallback:
                     std::vector<float> downloaded;
                     auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                     bwd_disp.download_tensor(pending_gpu_grad, downloaded);
+                    clip_gradient_inplace(downloaded);  // NaN 防御 + 裁剪
                     {
                         auto& target = grad_buffers_[static_cast<size_t>(li)];
                         if (target.empty()) {
@@ -3985,6 +4012,7 @@ conv_cpu_fallback:
                     std::vector<float> downloaded;
                     auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                     bwd_disp.download_tensor(pending_gpu_grad, downloaded);
+                    clip_gradient_inplace(downloaded);  // NaN 防御 + 裁剪
                     {
                         auto& target = grad_buffers_[static_cast<size_t>(li)];
                         if (target.empty()) {
@@ -4049,6 +4077,7 @@ conv_cpu_fallback:
                     std::vector<float> downloaded;
                     auto& bwd_disp = AI::network::compatible::compatible_gpu_manager::instance().get_backward_dispatcher();
                     bwd_disp.download_tensor(pending_gpu_grad, downloaded);
+                    clip_gradient_inplace(downloaded);  // NaN 防御 + 裁剪
                     {
                         auto& target = grad_buffers_[static_cast<size_t>(li)];
                         if (target.empty()) {

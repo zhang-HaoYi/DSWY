@@ -1229,6 +1229,7 @@ inline result<void> gpu_backward_dispatcher::dispatch_clip_gpu(
     }
     float max_abs = 0.0f;
     for (float v : partial.host_data) {
+        if (!std::isfinite(v)) v = 0.0f;  // NaN 防御
         if (v > max_abs) max_abs = v;
     }
 

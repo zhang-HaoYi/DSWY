@@ -33,7 +33,10 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     float v = 0.0;
     if (gid < uint(push_constant_1_0)) {
-        v = abs(data[gid]);
+        v = data[gid];
+        // NaN/inf 防御：替换为 0，防止污染 max 归约
+        if (isnan(v) || isinf(v)) v = 0.0;
+        v = abs(v);
     }
     sdata[lid] = v;
     barrier();
@@ -61,7 +64,10 @@ uniform int push_constant_1_1; // scale (float 的 uint32 位)
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     if (gid < uint(push_constant_1_0)) {
-        data[gid] *= intBitsToFloat(push_constant_1_1);
+        float v = data[gid];
+        // NaN/inf 防御：替换为 0，防止 NaN 传播
+        if (isnan(v) || isinf(v)) v = 0.0;
+        data[gid] = v * intBitsToFloat(push_constant_1_1);
     }
 }
 )";

@@ -40,7 +40,10 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
     uint lid = gtid.x;
     float v = 0.0;
     if (gid_ < uint(element_count)) {
-        v = abs(data[gid_]);
+        v = data[gid_];
+        // NaN/inf 防御：替换为 0，防止污染 max 归约
+        if (isnan(v) || isinf(v)) v = 0.0;
+        v = abs(v);
     }
     sdata[lid] = v;
     GroupMemoryBarrierWithGroupSync();
@@ -77,7 +80,10 @@ cbuffer ClipGpuScaleParams : register(b0) {
 void main(uint3 tid : SV_DispatchThreadID) {
     uint gid = tid.x;
     if (gid < uint(element_count)) {
-        data[gid] *= asfloat(scale);
+        float v = data[gid];
+        // NaN/inf 防御：替换为 0，防止 NaN 传播
+        if (isnan(v) || isinf(v)) v = 0.0;
+        data[gid] = v * asfloat(scale);
     }
 }
 )";
