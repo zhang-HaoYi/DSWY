@@ -32,6 +32,10 @@
 | 训练日志库内解析 | ✅ 已实现 | 服务端解析库内 `[PID] |INF|` 输出（网络结构 / 开始训练 / epoch / 验证）并入状态库 |
 | 终端交互修复 | ✅ 已修复 | 修复 `translate_key` 未返回 ESC 致界面按 Esc 无响应；训练状态页改用库内线程池实时采集系统信息与日志，主线程渲染 |
 | 训练参数持久化 | ✅ 已实现 | 配置自动保存至 `res/train_models.config`，下次进入自动加载 |
+| 前后端职责划分 | ✅ 已重构 | 前端只读+只发送；性能监控转移服务端，经 `GET /api/sysinfo` 定时缓存 |
+| 系统性能监控 | ✅ 服务端化 | 采集从前端迁至服务端定时采集线程，前端轮询取回，不再自执行系统命令 |
+| 训练回传数据源 | ✅ 已修复 | 前端网络/进度/实时日志统一消费 `GET /tools/train_models_log` 响应的 `current{}` 与 `logs[]` |
+| 训练日志表驱动解析 | ✅ 已重构 | 每个 tool 一张解析 map（正文特征→事件令牌），支持 network/batch/epoch/耗时规范化字段 |
 
 ---
 
@@ -162,11 +166,16 @@ cmake --build build --config Release --target ai_cli
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api/status` | 后端状态 |
+| GET | `/api/sysinfo` | 系统信息（CPU/内存/GPU/显存，服务端定时采集缓存） |
 | POST | `/api/vision` | 目标检测（模拟） |
 | POST | `/api/chat` | LLM 对话（模拟） |
 | POST | `/api/tts` | 语音合成（模拟） |
 | GET | `/api/logs?level=INFO,WARN` | 日志查询 |
+| POST | `/tools/train_models` | 提交训练任务 |
+| GET | `/tools/train_models_log?since=N` | 训练原始行 + 结构化 `current{}`（前端监控页数据源） |
 | POST | `/shutdown` | 关闭后端 |
+
+完整字段契约见 [docs/API.md](docs/API.md)。
 
 ---
 
@@ -174,15 +183,33 @@ cmake --build build --config Release --target ai_cli
 
 ```text
 examples/ai_cli/
-├── main.cpp              # 主程序（后端 + 前端启动器 + 训练任务管理）
-├── CMakeLists.txt        # 构建脚本（挂载 tools 子工程）
+├── main.cpp              # 主入口（瘦身：仅前后端区分 + 信分手)
+├── CMakeLists.txt        # 构建脚本（挂载 src/ 拆分模块与 tools 子工程）
 ├── README.md             # 本文档
+├── docs/
+│   └── API.md            # 后端 HTTP API 接口文档（职责 / 输入 / 输出）
 ├── res/
 │   └── main.html         # 网页界面（当前非重点，辅助入口）
+├── src/                  # 拆分后的模块源码（按职责归档）
+│   ├── common/           # 平台工具 + 日志环（前端/后端共享）
+│   ├── server/           # 服务端：表驱动解析 / 训练IPC / 系统采集 / HTTP路由
+│   └── frontend/         # 前端客户端（只读 + 只发送）
 └── tools/                # 独立编译的命令行工具集
     ├── CMakeLists.txt    # tools 独立 CMake 配置
     └── train_models.cpp  # 模型训练工具
 ```
+
+模块职责：
+
+| 文件 | 职责 |
+|------|------|
+| `src/common/common.h/cpp` | JSON 别名、可执行目录/资源路径/PID/时间格式化等共享工具 |
+| `src/common/log_ring.h/cpp` | 线程安全内存日志环 + 全局 `g_log_ring` |
+| `src/server/training_parser.h/cpp` | 训练状态库 + 表驱动解析 map（每 tool 一张）+ 残尾缓冲回传入口 |
+| `src/server/training_ipc.h/cpp` | `ProcessPipe` 拉起 `tools/train_models`、任务生命周期、退出回调 |
+| `src/server/sysinfo.h/cpp` | 系统性能采集 + 服务端定时缓存 + `sysinfo_snapshot()` |
+| `src/server/server_http.h/cpp` | HTTP 路由 handler、模拟 AI、`run_server` |
+| `src/frontend/frontend.h/cpp` | 前端菜单 / 训练配置提交 / 轮询(训练+sysinfo) / 监控页 / `run_frontend` |
 
 编译后自动部署：
 ```text
@@ -229,10 +256,12 @@ build/bin/Release/
 ### 架构要点
 
 - **单二进制**：前端与后端共用同一可执行文件，通过 `--server` 区分模式
+- **职责划分**：前端只读+只发送；服务端全权执行（含系统采集、训练 IPC、日志解析）
+- **系统性能监控**：采集移至服务端定时线程缓存，前端经 `GET /api/sysinfo` 轮询，不再本地跑系统命令
 - **训练任务互斥**：`TrainingState.running` 标志 + 全局互斥锁，保证同一时间仅一个训练任务
-- **训练 IPC**：服务端经 `file` 定位 `tools/train_models(.exe)` → `ProcessPipe` 拉起 → 输出回调逐行解析 → 写回线程安全状态库
-- **日志派生解析**：解析 `[train][start/epoch/done/error]` 结构，自动派生 `progress_percent`、`best_accuracy` 等依赖字段
-- **实时广播**：前端轮询 `GET /tools/train_models_log?since=N` 增量拉取并实时展示
+- **训练 IPC**：服务端定位 `tools/train_models(.exe)` → `ProcessPipe` 拉起 → 输出回调残尾缓冲 → 表驱动解析 → 写回线程安全状态库
+- **表驱动日志解析**：每个 tool 注册一张「正文特征→事件令牌」解析 map，主解析器查表路由（network/batch/epoch/耗时规范化字段）
+- **实时回传**：前端轮询 `GET /tools/train_models_log?since=N`，消费响应中的 `logs[]` 与 `current{}`（网络/进度数据源）
 - **前端退出策略**：默认退出自动关闭后端；`--persist` / 菜单切换可保留后端常驻
 
 ---

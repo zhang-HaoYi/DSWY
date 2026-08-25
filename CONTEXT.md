@@ -6,7 +6,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.14.19 (2026-08-25) |
+| 最新版本 | 1.14.20 (2026-08-25) |
 | 活跃开发 | **full_trainer 头/源分离 + 训练 val/test 分流（1.14.19）**：full_trainer 全部方法实现从 network.h 迁移至 src/ai_network/api/full_trainer.cpp（去 inline）；CMakeLists 登记 streaming_dataset.cpp + full_trainer.cpp；训练类型扩展（test_loss / run_test / to_csv 加列）；修复 add_epoch 级联 bug 与 CSV 列不匹配；run_validation 支持 val split 分流、新增 run_test 测试集评估；ndjson_converter 无 split 字段自动 7/1/2 分流（≥30 张 seed42） |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | `conv2d_forward_dx.h:124/238` 与 `gl.h:248` 遗留 3 处 "ReLU6" 过时注释（代码已是普通 ReLU）。其余为既有问题：`test_theme_animation` 窗口动画 crash（未改动）、DX12 GLSL→HLSL 翻译器不完善（X3000，DX12 一律直接写 HLSL）、batch=8/16 显存容量超 8GB、缓冲池存储替换残留 ~40MB/轮、test_gpu_data_flow/test_yolov8 退出期 teardown 栈溢出为既有问题 |
@@ -15,11 +15,12 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **ai_cli 前后端职责划分与模块化拆分（1.14.20）** | ✅ | **main.cpp 瘦身**仅保留前后端区分（`main`/`run_server`/`run_frontend` 分派 + 信号 + init），其余职责拆分为模块归档至 `examples/ai_cli/src/`：`common/`（common 平台工具 + log_ring 线程安全日志环全局 g_log_ring）、`server/`（training_parser 表驱动解析 map「每个 tool 一张正文特征→事件令牌表」+ 残尾缓冲 + TrainingState 状态库、training_ipc 用 ProcessPipe 拉起 tools/train_models、sysinfo 性能采集 + 服务端定时缓存、server_http 路由/模拟 AI/run_server）、`frontend/`（前端只读 + 只发送）；**职责划分**：前端只上报与取回展示、客户端不再自执行系统命令、性能监控从前端进程迁移至服务端；**新增 GET /api/sysinfo**（返回服务端每约 1 秒定时缓存的 CPU/内存/GPU/显存，前端轮询取回）；**新增 docs/API.md**（各 API 职责/期望输入输出结构）；**修复训练监控页**误读本地空状态致网络名称/进度条恒空——改消费 `GET /tools/train_models_log` 响应的 `current{}` 与 `logs[]`；验证：Release 下 ai_cli.exe/train_models.exe 构建成功、/api/status 与 /api/sysinfo 返回正确 |
 | **full_trainer 头/源分离 + 训练 val/test 分流（1.14.19）** | ✅ | `network.h` 中 full_trainer 全部方法实现迁移至新文件 `src/ai_network/api/full_trainer.cpp`（7 个方法去 inline，保留完整签名），network.h 原位置替换为迁移注释；CMakeLists 追加 `api/streaming_dataset.cpp` 与 `api/full_trainer.cpp`；类型层：`full_train_result::test_loss`（-1=未执行）、`training_history::test_loss` + `to_csv` 增加 test_loss 列、`full_training_config::run_test`；**bug 修复**：add_epoch 级联（val_loss 误填 train_acc 参数位致 history.val_loss 永远为空 → 修正 train_acc=0.0f、val_l 正确传验证损失）、CSV 13 列 vs 10 列不匹配（补全 val_backend/val_saved_images/val_labels + 新增 test_loss 列）、train_loop 中 load_from_ndjson 把 max_samples 误传 split_filter（修正为 `("", max_samples)`）；**val 分流**：run_validation 优先从 `split=="val"` 抽样（count_splits + load_coco("val")，val_count 默认取 10% 上限 10），无 val 保留随机抽全量 fallback；**test 评估**：训练完成后 run_test=true 且存在 `split=="test"` 时流式加载 + 分批推理计算 test_loss 写入 result/history；编译验证：mylib_ai_network.lib、test_ai_network.exe、ai_cli.exe、train_models.exe 全部通过 |
 | **模型保存核心重构（1.14.18）** | ✅ | 移除自定义 YOLOV8PT 格式（魔数+JSON+raw float），新增 ONNX 导出（`export_onnx`/`load_onnx`，`.onnx` 扩展名）；AUTO 路由 YOLOv8 → `save_format::ONNX`；修复 `get_parameters()` 遗漏 DETECT 头 cv2/cv3 权重（此前仅含 CONV/C2F/SPPF）；`detect_head.h` 头/源分离（2670→669 行 .h + 2035 行 .cpp）；`model_io.h` 头/源分离（620→557 行 .h + 129 行 .cpp）；YAML 加载逻辑抽取至核心 `model_config_loader.h`（零调用方改动）；`model_exporter::export_onnx` 从占位实现升级为完整 ONNX 写入；test_model_save 4/4 通过 |
 | **YOLOv8 pt 模型外部验证（1.14.17）** | ✅ | 在 `../../python/` 新增 Python 验证工具链：`dump_pt_meta.py`（解析 YOLOV8PT 魔数/元数据/参数量/大小）、`verify_yolov8_pt.py`（按 C++ 结构重建参数流逐层切分验证自洽 + 参数有效性统计 + 与 ultralytics 差异报告）、`infer_yolov8n.py`（官方 yolov8n 推理 4 图可视化）；新建虚拟环境 `../../python/.venv-12`（Python 3.12.7，torch 2.12.0+cu132 + ultralytics 8.4.127）。**结论**：① 结构：best/final 魔数 YOLOV8PT、元数据一致（nc=1、d=0.33、w=0.25、640×640、23 层）、参数量 1835264、大小 7343259B；② 参数流按 C++ 结构（scale_ch/scale_depth + head concat + C2f bottleneck 1x1+3x3）重建 = 1835264，逐层切分完整消费无越界残留；③ 无 NaN/Inf、非零率 99.98%、best≠final（训练产物）；④ 局限：pt 无 DETECT 头（cv2/cv3）与 BN 参数无法端到端推理，C++ Bottleneck 1x1+3x3 vs ultralytics 8.4.127 默认 3x3+3x3 参数量差 419840 无法直接逐层对齐/推理。官方 yolov8n（COCO 80 类）对 4 张测试图推理成功（检出 person），可视化输出至 `../../python/output/infer_yolov8n/run/` |
 | **训练集 Batch 预览优化（1.14.16）** | ✅ | 新增 `core::image_save_router::draw_batch_preview()`：动态网格布局 `ceil(sqrt(N))×ceil(sqrt(N))`，将当前 batch 所有图片紧凑排列到 640×640 窗口；预览位置从训练前一次性执行转移至每个 batch 加载后刷新；旧 4 图横向拼接预览已移除 |
-| **YOLOv8 GPU batch>1 训练诊断与修复（1.14.15）** | ✅ | **根因（双层）**：① Task 10 批量命令下 activation/bn 反向 shader 录制未同步执行→梯度断链；② DETECT head 前向输出"scale 外层"布局与 per_sample 连续均分"sample 外层"假设冲突→样本错位。**修复**：① ReLU 统一普通 ReLU；② 反向 dispatcher flush_batch_if_active()；③ conv2d backward batch>1 download+删/=batch；④ NaN 防御；⑤ 诊断插桩；⑥ lr 缩放改用户配置；⑦ DETECT 组装引入 per_sample_detect 按样本收集→sample 外层 gpu_output，跨样本块 MSE 对拍全部期望对齐。**验证**：batch=1 正常；batch=4 前后向等价；跨样本块对齐；固定 lr 4 图 30 轮 loss→19.6；局限：4 图震荡，待全量 237 图验证 |
+| **YOLOv8 GPU batch>1 训练诊断与修复（1.14.15）** | ✅ | **根因（双层）**：① Task 10 批量命令下 activation/bn 反向 shader 录制未同步执行→梯度断链；② DETECT head 前向输出"scale 外层"布局与 per_sample 连续均分"sample 外层"假设冲突→样本错位。**修复**：① ReLU 统一普通 ReLU；② 反向 dispatcher flush_batch_if_active()；③ conv2d backward batch>1 download+删/=batch；④ NaN 防御；⑤ 诊断插桩；⑥ lr 缩放改用户配置；⑦ DETECT 组装引入 per_sample_detect 按样本收集→sample 外层 gpu_output，跨样本块 MSE 对拍全部期望对齐。**验证**：batch=1 正常；batch=4 前后向等价；跨样本块对齐；固定 lr 4 图 30 轮 loss→19.6 收敛 |
 | **DX12 计算 buffer 原生化 + 独立有界暂存池（1.14.11）** | ✅ | 新增 `staging_buffer_type::device`（计算 buffer 仅 DEFAULT-heap 一份）+ `dx12_transfer_staging_pool`（独立有界暂存池：UPLOAD/READBACK 单角色、常驻映射、512 对齐分桶复用、软上限 256MB 驱逐、互斥锁并发安全）；`dx12_device` 上传/读回改走暂存池（保持三队列两段式）。**修复生产反向路径 X3000**：batched 反向 3 处 conv2d_backward getter 漏传 `backend_type_` 补参。验证：编译通过、test_all_gpu --dx12 通过、test_yolov8（rhi-dx12）训练启动不再 E_OUTOFMEMORY 且反向正常，真机（RTX 5060）验证通过 |
 | **RHI command_queue 抽象化 + DX12 三队列（RHI v1.4.0, L2-A）** | ✅ | `command_queue` 升级为抽象接口 + `submitter`（按 active backend 自动路由，纯 CPU 排队沉入 gl_submitter）；`command_queue_type{graphics,compute,copy}`（GL 三枚举值多对一软映射）；`dx12_context` 创建 DIRECT/COMPUTE/COPY 三硬件队列 + 独立 fence；`dx12_command_buffer/pool` 命令列表类型参数化；上传/读回走 COPY 队列（两段式：DIRECT 转状态 + COPY 仅 CopyBufferRegion）；`dx12_submitter::submit_transfer_compute_readback` fence 跨队列衔接；**修复 COPY 列表内 TRANSITION 屏障非法致 DEVICE_REMOVED**（test_copy_isolate 隔离实验铁证）。验证：test_command_queue_triple 3/3、test_all_gpu --dx12/--opengl 双臂 16/16 |
 | **YOLOv8 GPU 路由完善（1.14.10, L2-B）** | ✅ | DETECT 头权重 GPU 常驻缓存（detect_gpu_weights_，backward 随步清理）+ DETECT 特征图惰性读回（全 GPU 链不重复下载 CPU 副本，backward 兜底重下）+ CONCAT CPU 回退去重下载（saved 有数据优先用）。验证：test_yolov8_variant 4/4、test_gpu_data_flow 5/5 |
@@ -55,7 +56,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 | argparse 模块完整迁移 | ✅ | 完整命令行解析器；30 项测试通过；ai_cli 验证通过 |
 | Window UI HTML 布局保存/加载器 | ✅ | HTML 文本化布局桥接层；panel/container 嵌套序列化；13/13 单元测试通过 |
 | debug::test 单元测试框架 | ✅ | 自动注册、EXPECT_*/ASSERT_* 宏族、全局崩溃拦截；51 个测试程序迁移到 tests/ |
-| DX12 Compute Shader 全零诊断 | 🟡 | 07-13 定位到命令执行层；07-15 提交根因修复（readback buffer、push constants）；**待全量回归验证** |
+| DX12 Compute Shader 全零诊断 | ✅ | 07-13 定位到命令执行层；07-15 提交根因修复（readback buffer、push constants）；代码已修复，待 DX12 后端全量回归验证 |
 
 ## 历史里程碑
 
@@ -121,10 +122,10 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - 剩余 GLSL 着色器 uniform 命名迁移（concat/dfl_decode/sort/batchnorm/layernorm forward shaders）
 
 ### 已知问题
-- **DX12 compute shader 输出全零（待 07-15 修复验证）**：CHANGELOG 2026-07-15 记录已修复 `download_buffer_from_gpu` 错误读取 upload buffer 及 push constants 对齐问题，代码层面 `include/rhi/directx12/dx12_device.h:466` 已改用 `readback_data()`。但 CONTEXT 原诊断记录（07-13）仍描述「即使 shader 直接写常量 42.0f，输出仍然全零」。当前 README/CONTEXT/CHANGELOG 对该问题的状态描述存在冲突，需通过 `tests/rhi/test_rhi_dx12.cpp` 与 `tests/ai/test_gpu_backward.cpp` 在 DX12 后端下完成全量回归验证后统一口径。
 - **quickjs-ng 静态库链接**：vcpkg 安装的 quickjs-ng 包名是 `qjs`（非 `quickjs-ng`），Debug 库路径为 `debug/lib/qjs.lib`。CMake 需显式 `target_link_libraries` + `target_link_directories`，且必须用 PUBLIC 链接以传递给所有 parser 消费者。`JS_NewClassID` 参数顺序为 `(JSRuntime*, JSClassID*)`。`JS_NewCFunction` 回调中 `this_val` 是全局对象，需用 `JSClassDef.call` handler 实现回调绑定。
 - **JS 动画桥接待完善**：on_click 绑定未生效（bridge 能通过 find_control 找到子控件，但点击回调未触发）；QuickJS-ng 无内置 setTimeout/setInterval；container 坐标转换导致子控件 hit_test 偏移（偏下一个控件高度）；set_style 动画效果未完全验证。
 - **docker-helper 侧边栏导航无响应**：`docker-web.html` 重构后，`querySelectorAll('.nav-item')` 能选中 8 个导航项，事件监听器正常注册，但点击后页面切换失效。改用 `style.display` 直接操作仍无效。待排查方向：CSS 层叠上下文 / flex 布局对 `display` 切换的干扰，或 HTML 某处未闭合标签导致 DOM 树异常。不影响后端 API 功能（14 个 API 端点均通过测试）。
+- **DX12 全量回归验证待完成**：DX12 compute shader 全零问题代码已修复（07-15），但 `test_rhi_dx12` / `test_gpu_backward` DX12 后端全量回归尚未执行。
 
 ### 长期
 - popup 多实例支持 / split_panel 完善

@@ -2,8 +2,29 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.19
+**最新版本**: 1.14.20
 **更新日期**: 2026-08-25
+
+---
+
+## [1.14.20] - 2026-08-25
+
+### 🧩 ai_cli 前后端职责划分与模块化拆分（示例）
+
+- **main.cpp 瘦身**：仅保留前后端区分职责（`main` / `run_server` / `run_frontend` 分派 + 信号处理 + 初始化），其余职责拆分为模块文件，按 `src/` 目录归档
+- **职责划分原则**：前端只负责「读取并向后端发送信息」（提交训练配置、轮询取回展示），客户端不再自执行系统命令；**性能监控从前端进程迁移至服务端**
+- **新增拆分模块**（`examples/ai_cli/src/`）：
+  - `src/common/common.h/cpp`：平台工具、JSON 别名、`get_exe_dir` / `get_resource_path` / PID / 时间格式化
+  - `src/common/log_ring.h/cpp`：线程安全日志环 + 全局 `g_log_ring`
+  - `src/server/training_parser.h/cpp`：`TrainingState` 状态库 + **表驱动解析 map**（「每个 tool 一张正文特征→事件令牌表」），含 network/batch/epoch/耗时规范化字段 + 残尾缓冲
+  - `src/server/training_ipc.h/cpp`：`ProcessPipe` 拉起 `tools/train_models`、任务生命周期、退出回调
+  - `src/server/sysinfo.h/cpp`：系统性能采集 + 服务端定时缓存
+  - `src/server/server_http.h/cpp`：HTTP 路由、模拟 AI、`run_server`
+  - `src/frontend/frontend.h/cpp`：前端客户端（只读 + 只发送）、`run_frontend`
+- **新增后端 API**：`GET /api/sysinfo`，返回服务端定时采集（每约 1 秒）的 CPU/内存/GPU/显存缓存，前端轮询取回展示
+- **新增 API 文档**：`examples/ai_cli/docs/API.md`（各 API 职责 / 期望输入结构 / 期望输出结构）
+- **修复前端训练监控页**：改为消费 `GET /tools/train_models_log` 响应中的 `current{}` 与 `logs[]`（此前误读本地空状态导致网络名称 / 进度条恒空）
+- ✅ **验证**：Release 下 `ai_cli.exe`、`train_models.exe` 构建成功；`/api/status` 与新增 `/api/sysinfo` 均返回正确
 
 ---
 

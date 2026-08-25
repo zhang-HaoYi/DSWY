@@ -2,201 +2,14 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.18
+**版本**: 1.14.20
 **更新日期**: 2026-08-25
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
 
-### [2026-08-25] - 模型保存核心重构：ONNX 格式 + 头/源分离 + 核心抽取（1.14.18）
-- 🔧 **移除自定义 PT 格式**：删除 `YOLOV8PT` 魔数自定义二进制格式（`save_pytorch` / `load_pytorch`），`.pt` 路由已移除
-- 🚀 **新增 ONNX 导出**：`yolov8_network::export_onnx()` / `load_onnx()` 替代原 PT 格式，文件扩展名 `.onnx`；格式：`ONNX` 魔数(4B) + 版本(4B) + JSON 元数据 + float 权重
-- 🔧 **修复参数遗漏**：`get_parameters()` / `set_parameters()` / `get_parameter_count()` 新增 DETECT case，收集 DETECT 头 cv2/cv3 权重（此前仅含 CONV/C2F/SPPF，DETECT 头参数丢失）
-- 🔨 **detect_head.h 头/源分离**：2670 行拆分为 `detect_head.h`（669 行）+ `detect_head.cpp`（2035 行）；新增 `load_parameters()` 方法
-- 🔨 **model_io.h 头/源分离**：`model_exporter` 大方法迁移至 `model_io.cpp`（129 行）
-- 🔨 **YAML 加载逻辑抽取至核心层**：`load_config_from_yaml()` 从 `yolov8_network.h` 迁移至 `model_config_loader.h`，零调用方改动
-- ✅ `test_model_save` 4/4 通过；`test_yolov8` Release 编译通过
-
-### [2026-08-25] - YOLOv8 pt 模型外部验证（Python 工具链）（1.14.17）
-- 🐍 **新增 Python 验证工具链**（`../../python/`，非 C++ 源码改动）：`dump_pt_meta.py` 解析 YOLOV8PT 自定义格式 pt 的魔数/元数据/参数量/文件大小；`verify_yolov8_pt.py` 按 C++ 自身结构重建参数流逐层切分验证自洽性 + 参数有效性统计 + 与 ultralytics 结构差异报告；`infer_yolov8n.py` 用官方 YOLOv8n(COCO) 权重对 4 张测试图推理并保存可视化
-- 🐍 **Python 虚拟环境**：`../../python/.venv-12`（Python 3.12.7，uv 创建，阿里云镜像源安装 torch 2.12.0+cu132 + ultralytics 8.4.127）
-- ✅ **验证**：`build/tests/Release/ai/res/models/yolov8_rhi-dx12/` 下 best/final 两文件魔数 YOLOV8PT、元数据一致（nc=1、d=0.33、w=0.25、640×640、23 层）、参数量 1835264、文件大小 7343259B；按 C++ 结构重建参数流完整消费无越界；无 NaN/Inf、非零率 99.98%；已知局限：pt 无 DETECT 头与 BN 参数无法端到端推理，C++ Bottleneck(1x1+3x3) 与 ultralytics 8.4.127 默认(3x3+3x3) 参数量差 419840 无法直接逐层对齐；官方 yolov8n 对 4 张测试图推理成功（检出 person），可视化输出至 `../../python/output/infer_yolov8n/run/`
-
-### [2026-08-24] - DX12 计算 buffer 原生化 + 独立有界暂存池 + 生产反向 X3000 修复（1.14.11）
-- 🚀 **计算 buffer 原生化**（dx12_staging_buffer.h）：新增 `staging_buffer_type::device`（仅 DEFAULT-heap 一份），`dx12_buffer_pool` 计算 buffer 不再内建 UPLOAD/READBACK——消除训练启动 READBACK E_OUTOFMEMORY（旧 bidirectional 每块白搭 2 倍系统内存）
-- 🚀 **独立有界暂存池**（`dx12_transfer_staging_pool`）：UPLOAD/READBACK 单角色、常驻映射、按尺寸分桶复用、软上限 256MB 驱逐释放、互斥锁并发安全；`dx12_device` 上传/读回改走暂存池（保持三队列两段式）
-- 🔧 **修复生产反向路径 X3000**：`gpu_backward_dispatcher` batched 反向 3 处 conv2d_backward getter 漏传 `backend_type_`（DX12 误拿 GLSL 进翻译器），补参改走 `*_dx.h`
-- ✅ 验证：test_all_gpu --dx12 通过；test_yolov8（rhi-dx12）训练启动不再 OOM 且反向正常，真机（RTX 5060）验证通过
-
-### [2026-08-24] - command_queue 抽象化 + DX12 三硬件队列（RHI v1.4.0, L2-A）
-- 🚀 **`command_queue` 抽象接口化 + `submitter`**（command_queue.h）：从纯 CPU 优先级队列升级为「提交一批命令并交由后端执行」抽象接口，新增 `submitter` 提交通道并按 active backend 自动路由；纯 CPU 排队逻辑沉入 `gl_submitter` 软实现（就繁原则）
-- 🚀 **`command_queue_type{graphics,compute,copy}`**（types.h）：GL 三枚举值多对一软映射到单一软队列；DX 端 DIRECT/COMPUTE/COPY 三硬件队列 + 各自独立 fence
-- 🚀 **上传/读回走 COPY 队列**（dx12_device.h）：两段式传输（DIRECT 转状态 + COPY 仅 CopyBufferRegion），`dx12_submitter::submit_transfer_compute_readback` 跨队列 fence 衔接
-- 🔧 **修复 COPY 列表内 TRANSITION 屏障非法致 DEVICE_REMOVED**（test_copy_isolate 隔离实验铁证）
-- ✅ 验证：test_command_queue_triple 3/3、test_all_gpu --dx12/--opengl 双臂 16/16
-
-### [2026-08-24] - YOLOv8 GPU 路由完善（1.14.10, L2-B）
-- 🚀 **DETECT 头权重 GPU 常驻缓存**（detect_gpu_weights_，backward 随步清理）+ **DETECT 特征图惰性读回**（全 GPU 链不重复下载 CPU 副本）+ **CONCAT CPU 回退去重下载**（saved 有数据优先用）
-- ✅ 验证：test_yolov8_variant 4/4、test_gpu_data_flow 5/5
-
-### [2026-08-24] - DX12 基础组件补齐 + 异构交火（RHI v1.3.0）
-- 🚀 **`dx12_shader_reflection.h`（新增）**：独立着色器反射，对齐 `gl_shader_reflector`，D3DReflect 反射 HLSL 字节码产出统一 `shader_reflection_data`；`dx12_shader` 接入 `get_reflection()`/`get_compute_reflection()`
-- 🚀 **`dx12_vram_monitor.h`（新增）**：DXGI QueryVideoMemoryInfo 显存监视，对齐 `gl_vram_monitor`
-- 🔄 **`dx12_command_pool` 多分配器改造**：allocator 池化复用、每 buffer 独占（消除并行录制 Reset 冲突），新增 `preallocate()`/`free_allocator_count()`
-- 🔄 **DX12 异构交火增强**：`dx12_explicit_multi_gpu` 按厂商+设备ID分组、每设备 node mask/queue/共享 fence、跨设备共享资源与 fence、跨设备 wait/signal、按显存负载分配；GL 端维持单显卡占位
-- ✅ **验证**：test_rhi_dx12 反射用例通过（4/6，另 2 例为既有 GLSL→HLSL 翻译器缺陷）；test_dx12_buffer_pool 4/4；test_rhi_opengl/test_rhi 编译通过
-
-### [2026-08-23] - YOLOv8 yaml scales 变体加载与构建
-- 🚀 **yaml 加载器支持 scales 变体**：`load_config_from_yaml(path, variant)` 解析 `scales:` 命名变体映射（`n/s/m/l/x: [depth,width,max]`）与独立单一缩放（`[d,w,m]`），默认选第一个变体（保序）
-- 🚀 **构建传参支持变体选择**：`build_from_config`/`init_from_config` 新增 `variant_name` 参数，`build_backbone`/`build_head` 经 `scale_ch`/`scale_depth` 应用宽度/深度缩放（通道对齐 8 倍、上限 max_channels）
-- 🔄 **config 结构扩展**：`model_config` 新增 `variant_scaling`/`scales`/`max_channels`/`variant_name`/`get_variant()`，JSON 序列化同步写入（自包含保存/加载保留变体）
-- 🔧 **解决头文件命名冲突**：`load_config_from_yaml` 从 `yolov8.h` 移入 `yolov8_network.h`（与 `inference_result` 冲突解耦）
-- ✅ **验证**：新增 `test_yolov8_variant` 4/4 通过（变体解析 + 各变体算子构建 + 独立缩放 + 变体 n 前向/反向冒烟 loss=0.0107）；test_model_save 4/4 回归通过
-- 🛠️ **ai_cli tools**：`add_subdirectory(tools)` 随主工程编译，`train_models.exe` 编译并传参运行通过（MLP 变体配置暂未接入，YOLOv8 变体留待后续）
-
-### [2026-08-22] - 模型保存逻辑重构（完善 pt/json + 黑盒训练器多格式 + AUTO 解析）
-- 🚀 **`.pt` 自包含化**：元数据内嵌网络结构 config，空网络 load 直接就地重建（无需外部 YAML），`yolov8_network` 新增 `init_from_config()`
-- 🚀 **`.json` 配套二进制权重**：`model_serializer` 新增 `save_weights_binary`/`load_weights_binary`（AI 模块原生二进制保留函数改造），json 主文件 + 伴生 `.weights.bin`，避免 4700 万参数内嵌 JSON 文本
-- 🚀 **黑盒训练器真正使用保存配置**：`train_loop` 按 `cfg.model_format`/`cfg.save_formats` 多格式保存 `_best`/`_final`（此前硬编码 `.json` 且产物无权重）；AUTO 按网络类型解析（YOLOv8→`.pt`/其他→`.json`）
-- 🐛 **修复**：`save_pytorch` 跨容器迭代器断言（`get_parameters()` 双调用）
-- ✅ **验证**：test_model_save 4/4（含 4700 万参数权重一致回环）；test_yolov8/test_network_minimal 编译通过
-
-### [2026-08-22] - 🏆 GL 训练端到端提速（test_yolov8 实测）
-- 🏆 **单图**：GL **9.7s/轮**，逼近 CPU **7.2s/轮**
-- 🚀 **4 batch**：GL **27s/轮**，**反超** CPU **40s/轮**（~32% 提速）
-- 📊 批量（≥4）场景 GL 相对 CPU 加速比优势显现，配合 BN γ/β GPU 化 + forward 输入自获取优化，GPU 常驻链收敛了传输开销
-
-### [2026-08-22] - GL 链三方向优化（2 落地 + 1 中止）
-- 🚀 **① BN γ/β 梯度 GPU 化**：`dispatch_bn_backward_gpu` 新增可选 `out_grad_gamma/beta` 透传 `decomposed_conv_backward_gpu_result`，CONV/C2F 顶层/bottleneck 的 GPU 常驻反传就地累加 `conv->bn->dgamma/dbeta`——解除 GPU 纯反传链 BN 缩放/偏移冻结（此前 dgamma/dbeta 恒 0）
-- 🔄 **② 统一 forward 输入自获取**：C2F/UPSAMPLE 在 GPU 输入缺失时复用前层 `fwd_output_gpu_cache_`（与 CONV/SPPF 一致），消除「前层 GPU 却回退 CPU 重上传」
-- ⏸️ **③ 中止 SPPF backward 全 GPU 化**：新增 decomposed+split 全 GPU 反传与 CPU 参考对拍数值不匹配（max_diff≈26），已回退保留原下载式 `backward_gpu`，根因未明
-- 🐛 **附带修复**：`shaders/pool_backward_gl.h` maxpool/avgpool 反传缺 same-padding 偏移（backward 窗口未减 `pad`，与 forward 不一致）
-- ✅ **验证**：`test_gl_layer_consistency` 14/14 PASSED
-
-### [2026-08-21] - DX12 显存缓冲池落地（RHI 基础设施铺路）
-- 🚀 **DX12 `rhi::buffer_pool` 真实实现**：`dx12_buffer_pool`（dx12_staging_buffer.h）——精确尺寸分组（4 字节对齐）+ pending 延迟退役 + gpu_tensor 自定义删除器自动回池；用 **DX12 原生机制**（COM 生命周期、调用方驱动 GPU 完成确认）实现统一接口，**不照搬 GL 的分桶/LRU/溢出卸载**
-- 🔄 **gpu_backend 接入**：directx12 分支创建池并 `set_pool_linkage`（与 GL 分支对称），AI 训练 DX12 路径分配走池化
-- ✅ **验证**：test_dx12_buffer_pool 3/3 用例真实 RTX 5060 通过；test_all_gpu --dx12 matmul/elementwise/conv2d 经池化路径 PASS；GL 侧零改动
-- ⚠️ **已知**：DX12 GLSL→HLSL 翻译器不完善（uniform/std430 行报 X3000）——DX12 计算着色器直接写 HLSL；test_rhi_dx12 两个既有失败源于此，与本次无关
-
-### [2026-08-21] - UI 统一控件树（控件文本）模块 + 终端 UI 丰富化
-- 🚀 **统一控件树（控件文本）模块** `ui::widget`（include/UI/Widget/）：后端无关控件树 + HTML 控件文本 parse/serialize + `ui_target` 目标路由；**同空间树 -> 两套 UI 构型**（一份文本可解析为窗口 UI 或终端 UI）
-- 🔄 **Window UI 接入**：`ui_html_loader/serializer` 重构为经统一控件树工作，`ui_html_mapping` 新增 widget 提取重载（原 13 项回归测试全通过）
-- 🚀 **终端 UI 丰富化**：theme 主题系统（opencode/minimal/light/ocean/monokai）+ animation 动画系统（easing+tween）+ 统一控件基类 `terminal_widget` 重构为 **Mixin 组合 + CRTP**（对齐 Window `control_base`，`control/mixin/` 六 Mixin 职责拆分，属性命名完全对齐）+ 控件集（label/button/checkbox/progress_bar/slider/dropdown/status_bar/text_input/list_view/tree_view/panel）+ 帧动画接入
-- 🚀 **终端 UI HTML 解析**：`ui::terminal::html::load_terminal()` 将统一控件树翻译为终端控件树（渲染/焦点 Tab/按键/按名查找），支持把**编写为 window 的布局解析为终端 UI**
-- 🎨 **可视化验证**：`test_terminal_html_visual`（3 项，渲染为文本快照输出并断言）+ `example_terminal_html_visual`（非交互，ANSI 真彩渲染 + 文本快照 + `--theme` 主题切换）
-- ✅ **ai_cli 兼容确认**：ai_cli 终端 UI 基于独立控件 `interactive_menu`/`text_input`（未被重构波及），编译链接通过，行为经 `test_terminal_ui` 8/8 回归验证
-- ✅ 测试：test_ui_widget_tree 6 项 + test_terminal_html 7 项 + test_terminal_html_visual 3 项 + test_ui_html_layout 回归 13 项全通过；示例 `demo_terminal_html` / `visual_terminal_html`
-
-### [2026-08-21] - GL 加速链修复系列：loss 恒定/震荡根因 + 显存泄漏 + 反超 CPU
-- 🐛 **GEMM_ONLY push constants 索引错位**（6011ad5）：训练 2-pass pass1 数组与 shader uniform 索引错位 → N/z_offset/z_count 恒 0 → GEMM 恒输出 0 → conv forward 退化为通道常数 → **GL loss 恒定 7.30 的真正根因**（P0 bb68a44 未覆盖）
-- 🐛 **C2F GPU 权重缓存永不失效**（cdfbfbd）：forward/backward 恒用第一轮旧权重，与每轮更新的 CPU 权重错位 → **loss 震荡 22→44**；随步清除修复
-- 🐛 **host_data 全 0 镜像随 batch 线性放大**（0336c3c）：batch=16 时 8-10GB CPU 堆 → `bad_alloc`；6 类保存点清空 + 判断迁移 `element_count`
-- 🐛 **缓冲池 churn 泄漏**（6bab33a）：超限即 delete 导致每轮新建+销毁 654 个 GL buffer → 显存净增 40MB/轮；改 `release_storage` 保留对象复用，created 增量归零
-- 🚀 **RHI 显存溢出机制**（6f07a7c）：`gl_vram_monitor` 真实 VRAM 查询（NVX→DXGI 回退，实测 8151MB）+ 缓冲池 85% 阈值溢出卸载 + `<rhi_buffer>` 告警
-- 🚀 **缓冲池健康统计融合**（6bab33a）：每 batch 输出 `| pool[created=.. reused=.. free=.. vram=..%]`
-- ⚡ **性能**：删除 10 处输出 buffer 全 0 预上传 + col_buf 尺寸键缓存复用 → **GL batch=4 反超 CPU（32s vs 40s+）**
-- ⚠️ **已知**：batch=8/16 显存容量超 8GB（全尺度模型 ~49M 参数），由 RHI 溢出机制兜底，模型缩放为后续方向
-
-### [2026-08-20] - GL 加速链优化收官：真 GEMM + RHI 资源池 + 命令批处理 + P0 修复
-- 🚀 **T13 真 GEMM**（6c2a79d）：im2col + tile GEMM 两阶段 shader，小特征图/1x1 直卷特判，统一 16M 元素分块调度器（大图/TDR 保护全覆盖 forward/backward）
-- 🚀 **T14 RHI Buffer 池**（02ce2eb）：2 幂分桶复用 + 提交序号退役队列 + 延迟释放，gpu_tensor 分配走池（GL 落地，DX12 接口对齐延后）
-- 🚀 **T15 Descriptor 池 + 绑定缓存**（c678612）：GL 绑定状态镜像缓存（跨 dispatch 跳过重复 bind）、descriptor_set 按指纹复用、DX12 视图脏检查
-- 🚀 **T16 命令批处理**（22888d1）：compute 路径接入 command_queue，训练链 forward/backward/参数更新三分批，批尾统一同步（glFinish 每算子→每批）
-- 🐛 **P0 修复**（bb68a44）：GL 训练 loss 恒定（22.30）根因 = 命令批处理空批次 flush 丢失 recorder 录制状态（SPPF 多次 download 后 head 层 dispatch 静默丢弃）——修复后 **GL loss 7.30 收敛**（用户大学习率配置基线 7.22）
-- ✅ 回归：test_gl_layer_consistency 12/12、test_all_gpu GL/DX12 16/16、test_gl_command_batch（新隔离测试）6/6、test_rhi_buffer_pool 3/3
-
-### [2026-08-19] - bitmap_manager 滑动窗口平滑
-- 🚀 **动态负载平滑**：`bitmap_manager::pending_intra_avg()` 5次采样环形缓冲，削减决策用均值（稳），恢复用瞬时值（快）
-- 🐛 **切片数波动修复**：原方案负载稍变就触发减半/减25%，现需累积5次采样均值超阈值才削减，过滤毛刺
-- 🔧 **dag_scheduler 同步**：`submit_node` 动态微调改用 `pending_intra_avg()` 做削减判断
-
-### [2026-07-30] - 推理后处理配置化 + Loss 三分类拆分
-- 🚀 **推理后处理参数可配置**：`full_training_config` 新增 `conf_threshold=0.25`、`iou_threshold=0.45`、`max_detections=300`；`detect_head` NMS 后自动 Top-K 截断
-- 🚀 **训练 Loss 三分类拆分**：epoch/batch 日志打印 `Box / Cls / Dfl / Total`，CSV 表头新增 `box_loss,cls_loss,dfl_loss`
-
-### [2026-07-30] - 梯度裁剪配置化 + DFL 诊断修复 + Warmup 余弦退火
-- 🔧 **梯度裁剪统一配置**：`full_training_config` 新增 `grad_clip_norm = 100.0f`；`train_loop` 通过 `set_max_grad_norm()` 传递到 `yolov8_network`；两个 `train()` 函数统一使用 `max_grad_norm_`
-- 🐛 **DFL 梯度诊断修复**：`[Grad Debug]` 中 `dfl_grad_sum`/`dfl_grad_max` 初始化后从未更新，导致 DFL 梯度永远显示 0。改为在 DFL CE 梯度写入前直接累积
-- 🔧 **`get_current_lr` 余弦退火分母修复**：从硬编码 `100.0f` 改为 `total_epochs - warmup_epochs`
-- 🔧 **训练参数对齐官方 YOLOv8**：`learning_rate=0.01`、`warmup_epochs=50`、`epochs=200`
-
-### [2026-07-28] - DAG 动态切片优化 + 线程池初始化规范
-- 🚀 **性能优化**：DAG 调度器动态切片（batch 感知 + 实时负载微调）
-  - `bitmap_manager::decide_subtask_count` 新增 `batch_size` 和 `spatial_size` 参数
-  - 静态约束：小批次/大批次尾部自动减少切片数，避免调度开销 > 计算收益
-  - 动态微调：`dag_scheduler::submit_node` 中每 8 次提交检查一次 `pending_intra_tasks`
-  - 去中心化：每个节点独立决策，`submit_count` + `effective_subtasks` 原子字段
-- 🔧 **架构修复**：AI 模块不再自动初始化线程池
-  - `ai_scheduler::init()` 和 `dag_scheduler::execute()` 改为检查线程池状态，未初始化时报错返回
-  - 线程池由应用层统一管理，避免双重初始化问题
-  - 更新所有测试夹具：先初始化线程池，再初始化 AI 调度器
-- ✅ **测试**：新增 `test_dag_adaptive_slicing` 6 项测试（bitmap 约束、采样机制、动态微调）
-
-### [2026-07-27] - YOLOv8 训练 Pipeline 修复与优化
-- 🐛 **P0 修复**：route_gradient_to_prereqs 梯度覆盖
-  - backward 函数先写 `grad_buffers_[li]=grad_input`，再调路由函数读取，此时 grad_buffers_[li] 已是 grad_input（in_channels 维度），与消费者梯度（out_channels 维度）size 不匹配，前一个消费者的梯度被覆盖丢失
-  - 修复为新增 `route_gradient_to_prereqs(li, batch_size, grad)` 重载，CONV/C2F/SPPF/UPSAMPLE backward 直接传 grad_input 路由
-- 🐛 **P0 修复**：thread_pool submit_lightweight 并发竞争
-  - `temp_workers_.push_back()` 在 `lock.unlock()` 之后执行，多线程并发 push_back 破坏 vector 内部状态导致 use-after-free
-  - 修复为将 `lock.unlock()` 移到 push_back 之后
-- 🐛 **P0 修复**：Bottleneck 残差梯度丢失 + C2F backward merge 数据布局错误
-- ⚡ **性能**：C2F forward_batch_slice 消除冗余拷贝（~1GB），bottleneck 循环改用引用
-- 🔧 **改进**：SPPF/C2F backward 10 处 printf→print 统一日志接口
-
-### [2026-07-26] - Runtime 模块：内存池 + 线程池统一架构
-- 🚀 **架构升级**：将线程池与内存池合并为统一的 `runtime` 模块
-  - **MemoryToken**：分层令牌，预算控制，uid::UID 唯一标识
-  - **MemoryAllocator**：核心分配器，管理全局内存池
-  - **BufferPool**：固定大小块池，适用于 AI 训练缓冲区
-  - **Arena**：作用域分配器，批量分配-批量释放
-  - **TypedPool<T>**：类型安全的固定大小对象池
-  - **Runtime**：统一入口，协调线程池和内存池
-- 🔄 **向后兼容**：`thread::thread_pool` 接口保持不变，通过转发头文件支持
-- ✅ 16 项测试通过（ASAN 无内存错误）
-
-### [2026-07-22] - YOLOv8 损失函数修复：DFL + TAA + 完整 CIoU 梯度
-- 🎯 **P0 修复**：DFL 损失从硬编码 `0.1f` 占位改为实际分布训练，梯度非零
-  - 新增 `compute_yolov8_loss_with_raw()` 统一 decode+loss 流程，消除两阶段数据割裂
-  - DFL 分布训练（Softmax + Dirac Delta CE）对齐官方实现，reg_max=16 桶获得真实梯度信号
-- 🎯 **P0 修复**：TaskAlignedAssigner 替代简单 IoU 阈值分配
-  - 使用 `sqrt(IoU × cls_score)` 对齐度、Top-K=13、归一化权重
-  - 修复多 GT 竞争同一预测框时的覆盖 Bug
-- 🎯 **P1 修复**：验证 Loss 从均值 MSE 改为实际 YOLOv8 多任务损失，与训练 Loss 完全对齐
-  - 验证阶段保持 `training_=true` 获取原始特征图，复用统一损失函数
-- 🔧 **改进**：CIoU 梯度增加 αv 宽高比完整解析项（∂v/∂w + ∂v/∂h 链式求导）
-- 🔧 **改进**：梯度归一化（box/DFL 除以 num_pos，cls 除以 total_anchors）
-- 📐 设计文档：`docs/yolov8_loss_fix_plan.md`
-
-### [2026-07-22] - AI调度器：Inter-op/Intra-op分离架构
-- 🚀 **架构升级**：在AI网络模块中实现Inter-op/Intra-op分离调度器
-  - **任务结构体 (ai_task)**：支持任务标签化和唯一ID生成
-  - **Work-Stealing双端队列 (stealing_deque)**：无锁并发访问，支持动态扩展
-  - **位图管理器 (bitmap_manager)**：事件驱动的线程角色动态调整
-  - **AI调度器 (ai_scheduler)**：包装物理线程池，管理Inter-op/Intra-op任务分配
-  - **避免嵌套死锁**：Inter-op线程绝不阻塞等待Intra-op子任务
-- 🎯 **设计原则**：主体静态分配（80% Intra-op / 20% Inter-op）、事件驱动动态调整、Work-Stealing负载均衡
-- ✅ 单元测试通过（stealing_deque、bitmap_manager、ai_scheduler）
-- 📐 架构设计文档：`docs/compose/specs/2026-07-22-inter-intra-op-scheduler-design.md`
-
-### [2026-07-21] - YOLOv8 线程架构重构：单调度器 + 算子内并行
-- 🚀 **架构重构**：废除"一个样本一个线程"外层线程分发模式，建立"单调度器 + 算子内并行"架构
-  - 新增 `forward_batch()` 单调度器入口：N 个 [C,H,W] 拼接为 [N,C,H,W] 连续内存
-  - 主线程按拓扑序逐层调用算子 `forward(batch_input, batch_size, num_threads)`
-  - 算子内部通过库内 `thread::thread_pool` 做通道级切片 GEMM（Intra-op 并行）
-- 🎯 **设计原则**：接口不变（`network_base::train()`/`predict_batch()` 签名保持）、最小侵入（仅修改 `yolov8_network`）、库内 API 优先
-- ✅ `test_yolov8.cpp` 编译通过；网络构建正常（23层/922万参数/Batch=16）；线程池初始化正常（32核心线程）
-- 📐 架构设计文档：`docs/compose/plans/2026-07-21-thread-architecture-refactor.md`
-
-### [2026-07-20] - 关键修复：AI模块bias Broadcasting错误
-- 🐛 **严重Bug修复**：修复 `add_bias_to_matrix` 函数中的bias Broadcasting错误
-  - 错误实现：`matrix[i*ldc+j] += bias[j]`（导致heap-buffer-overflow）
-  - 正确实现：`matrix[i*ldc+j] += bias[i]`（正确的Broadcasting语义）
-- ✅ 通过AddressSanitizer验证，解决程序崩溃问题
-- 🔧 相关修复：col_buffer预分配、im2col索引统一、日志优化
-
-详细变更见 [CHANGELOG.md](CHANGELOG.md)
+最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.20）。
 
 ## 快速开始
 
@@ -376,16 +189,6 @@ cmake --preset x64-debug-manifest
 | `mylib_whisper` | Whisper 语音识别 | STATIC |
 | `mylib_docker` | Docker IPC：命令透传与容器/镜像/网络封装 | STATIC |
 
-## 示例程序
-
-利用本库核心功能完成一个完整且独立的工具应用，用于全面验证并直观展示库的各项功能特性、使用方法及性能表现。
-
-| 示例 | 说明 | 路径 |
-|------|------|------|
-| [docker-helper](examples/docker-helper/README.md) | Docker 容器管理平台：前后端分离架构，HTTP 服务托管 Web 管理界面。Docker IPC 方向——为所有需维护 Docker 环境的开发者提供开箱即用的容器管理方案 | `examples/docker-helper/` |
-| [ai_cli](examples/ai_cli/README.md) | **重新开题** — AI 统一命令行工具（准备重启） | `examples/ai_cli/` |
-| [my-cloud](examples/my-cloud/README.md) | **已搁置** — 私有云系统客户端/服务器示例 | `examples/my-cloud/` |
-
 ## 模块列表
 
 ### 基础模块
@@ -560,16 +363,17 @@ My_lib/
 │   ├── window_ui_dev_log.md
 │   └── 项目开发统合文档.md
 ├── examples/                       # 示例程序
-│   ├── ai_cli/                     # AI 命令行示例（重新开题）
-│   │   ├── commands/
-│   │   ├── bench_mode.h
-│   │   ├── chat_mode.h
-│   │   ├── gpu_mode.h
-│   │   ├── main.cpp
-│   │   ├── README.md
-│   │   ├── train_mode.h
-│   │   ├── ui_mode.h
-│   │   └── yolov8_mode.h
+│   ├── ai_cli/                     # AI 命令行示例
+│   │   ├── src/                    # 前后端职责拆分模块
+│   │   │   ├── common/             # 平台工具 + 线程安全日志环
+│   │   │   ├── frontend/           # 前端客户端（只读 + 只发送）
+│   │   │   └── server/             # 后端服务（路由/解析/IPC/性能采集）
+│   │   ├── docs/
+│   │   │   └── API.md              # 后端 API 文档
+│   │   ├── tools/                  # train_models 训练工具
+│   │   ├── CMakeLists.txt
+│   │   ├── main.cpp                # 前后端分派入口（瘦身）
+│   │   └── README.md
 │   ├── docker-helper/              # Docker 容器管理平台示例
 │   │   ├── core/
 │   │   ├── res/
@@ -744,10 +548,18 @@ My_lib/
 
 ### ai-cli — AI 统一命令行工具
 
-> **状态：重新开题**
->
-> 因外部开发交付压力，内部工具 docker-helper 开发进程延期，ai-cli 项目重新启动。
-> 现有代码已清空，保留目录结构，待新设计明确后重新实现。
+采用**前后端职责划分 + 模块化拆分**架构：`main.cpp` 仅保留前后端区分（`main` / `run_server` / `run_frontend` 分派 + 信号 + 初始化），其余职责拆分为 `src/` 模块文件归档。
+
+**职责划分原则**：前端只负责「读取并向后端发送信息」（提交训练配置、轮询取回展示），前端进程不再自执行系统命令；性能监控从前端进程迁移至服务端。
+
+**模块结构**（`examples/ai_cli/src/`）：
+- `src/common/`：平台工具（`common.h/cpp`，`get_exe_dir`/`get_resource_path`/PID/时间格式化）+ 线程安全日志环（`log_ring.h/cpp`，全局 `g_log_ring`）
+- `src/server/`：`training_parser`（表驱动解析 map「每个 tool 一张正文特征→事件令牌表」+ `TrainingState` 状态库）、`training_ipc`（ProcessPipe 拉起 `tools/train_models`、任务生命周期）、`sysinfo`（系统性能采集 + 服务端定时缓存）、`server_http`（HTTP 路由 / 模拟 AI / `run_server`）
+- `src/frontend/`：前端客户端（只读 + 只发送、`run_frontend`）
+
+**后端 API**：`GET /api/sysinfo` 返回服务端每约 1 秒定时缓存的 CPU/内存/GPU/显存，前端轮询取回；各 API 职责与期望输入/输出结构见 [API 文档](examples/ai_cli/docs/API.md)。
+
+**详细文档：** [ai-cli 示例程序文档](examples/ai_cli/README.md)
 
 ### my-cloud — 私有云存储系统
 
@@ -878,39 +690,9 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.13.12 (2026-08-20)
+**最新版本**: 1.14.20 (2026-08-25)
 
-| 日期 | 更新内容 |
-|------|----------|
-| 2026-08-20 | **GL 加速链优化收官（T13-T16 + P0 修复）** — 真 GEMM（im2col+tile shader + 16M 统一分块）、RHI Buffer 池 + Descriptor 池 + 绑定缓存、命令批处理（glFinish 每算子→每批）；修复批处理空批次丢失 recorder 录制状态导致的 GL 训练 loss 恒定（22.30→7.30 收敛）；新增 test_gl_command_batch 隔离测试 |
-| 2026-08-19 | **bitmap_manager 滑动窗口平滑 v1.17.0** — pending_intra_avg() 5 次采样均值削减/瞬时恢复，dag_scheduler 同步平滑 |
-| 2026-07-18 | **Docker IPC 设计与实现** — 新增 `mylib_docker` 库，实现 Docker 命令构建、传输与执行，Linux 完整实现，Windows 空 API 桩，统一接口；新增命令注入防护与 sudo 危险命令过滤 |
-| 2026-07-15 | **DX12 Compute Shader 全零输出根因修复** — `download_buffer_from_gpu` 改从 readback buffer 读取，`set_push_constants` 补齐 4 个值，无 cbuffer 时不传根常量；新增 `test_rhi_dx12.cpp` 集成测试 |
-| 2026-07-13 | **DX12 Compute Shader 全零问题诊断** — fence 同步竞争修复、shader 边界保护、GPU 诊断日志系统；问题缩小到命令列表提交/GPU fence 同步执行层 |
-| 2026-07-13 | **Window UI HTML 文本化布局保存/加载器** — 新增 `ui::html` 桥接层，panel/container 子控件正确嵌套序列化；修复 `panel` 错误强转 `container*` 导致的加载崩溃 |
-| 2026-07-07 | **debug::test 单元测试框架** — 自动注册、断言失败附带调用栈、全局崩溃拦截；51 个测试程序从 `examples/` 迁移到 `tests/` |
-| 2026-07-02 | **技术债务清理 v1.6.1** — 统一 `mylib::result<T, E>` 错误处理，解除头文件循环依赖，RHI `shader_loader` Pimpl 化，CMake 变量 `MYLIB_*` 统一 |
-
-更多历史更新见 [CHANGELOG.md](./CHANGELOG.md)。
-
-## 已知冲突与状态待核实项
-
-### DX12 GPU backward 全量回归验证冲突
-
-**冲突表现**：
-- 变更记录 [CHANGELOG.md](./CHANGELOG.md) 2026-07-15 条目声称已完成 **DX12 Compute Shader 全零输出根因修复**，修复点包括 `download_buffer_from_gpu` 改从 readback buffer 读取、`set_push_constants` 补齐 4 个值、无 cbuffer 时不传根常量。
-- 然而 [CONTEXT.md](./CONTEXT.md)「已知问题」中仍记录 **DX12 compute shader 输出全零**，描述与 07-13 诊断结论一致：即使 shader 直接写常量 `42.0f`，输出仍为 0，问题缩小到命令列表提交/GPU fence 同步执行层。
-- 里程碑表将「DX12 Compute Shader 全零诊断」标记为 ✅ 完成，但上下文文档中同一问题仍以「已知问题」形式存在。
-
-**可能原因**：
-1. **文档更新滞后**：07-15 修复已合入代码（`include/rhi/directx12/dx12_device.h:466` 已改用 `readback_data()`），但 CONTEXT.md 的「已知问题」未同步移除或标注为「待回归验证」。
-2. **修复未覆盖完整路径**：RHI 底层 readback 已修复，但 `compatible_gpu_manager` → `gpu_dispatch_helper` → DX12 调度路径中，仍可能存在描述符绑定顺序、`max_pool2d_same` UAV 数量不匹配、push constants 对齐等残留问题，导致 GPU backward 全量回归未通过。
-3. **状态定义不一致**：里程碑表中的「✅ 完成」仅表示「诊断完成/代码修复提交」，不等同于「全量回归验证通过」，造成任务记录与问题清单的语义冲突。
-
-**初步分析结果**：
-- 代码层面：`dx12_device::download_buffer_from_gpu` 已按 07-15 记录改用 `readback_data()`，readback 路径本身与 07-13 之前的错误实现不同。
-- 测试层面：`tests/rhi/test_rhi_dx12.cpp` 包含 vector_add、grayscale、direct_hlsl、write_constant_only、upload_download_roundtrip 等用例，可直接验证修复是否生效；`tests/ai/test_gpu_backward.cpp` 通过 `compatible_gpu_manager` 运行 DX12 backward 正确性对比，是「全量回归验证」的关键依据。
-- 文档层面：README/CONTEXT/CHANGELOG 三者对 DX12 compute shader 状态的描述存在矛盾，需统一口径。当前建议将里程碑状态从「✅ 完成」调整为「🟡 已修复/待全量回归验证」，并在 CONTEXT.md 已知问题中明确标注「待 07-15 修复验证」。
+详细变更记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 技术债务与工程规范
 
@@ -921,8 +703,7 @@ ctest -C Debug --test-dir build --output-on-failure
 - 统一类型：`mylib::result<T, E>`（定义于 [`include/mylib/result.hpp`](include/mylib/result.hpp)）
 - 默认错误码：`mylib::error_code`
 - 模块可保留领域错误枚举（如 `AI::network::network_error`、`file::mkdir_error`），通过 `mylib::result<T, 模块错误枚举>` 返回
-- 已完成迁移：`file/path.hpp` 的 `mkdir` / `where`
-- 待迁移模块：`network/platform`、`config`、`ai_network`、`AI/client`、`communication` 子模块等（详见 [CHANGELOG.md](./CHANGELOG.md)）
+- 已完成迁移：config、network/platform、AI/network、AI/client、communication（详见上方[已迁移模块表](#已迁移模块)）
 
 ### 头文件依赖规范
 
@@ -1076,31 +857,26 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 ## 项目里程碑
 
+### 当前活跃方向
+
 | 阶段 | 状态 | 说明 |
 |------|------|------|
-| GL 加速链优化（11 任务计划） | ✅ 完成 | T1-T11 全落地：逐层一致性测试基建、BN batch stats、激活导数对齐、SPPF/DETECT 数据流、开销清扫、C2F/SPPF 显存驻留（GL loss 5.80 vs CPU 5.88 1.4%）、真 GEMM+大图保护、Buffer/Descriptor 池、命令批处理；**P0 修复**（批处理空批次丢 recorder，GL loss 22.30→7.30）；回归 43+6 用例全绿 |
-| AI 客户端框架 v2 | ✅ 完成 | 5 后端统一 HTTPS、SSE 解析器、LRU 缓存、并发池、注册式工厂 |
-| RHI 抽象去后端词汇 | ✅ 完成 | Step 9-10：GPU 后端隔离、字形图集、公有头 GL 泄漏修复 |
-| Window UI 审查修复 | ✅ 完成 | P0-P3 共 20+ 项：布局引擎、Sidebar、控件 API 重构、Mock 渲染器 |
-| Window UI 动画引擎 | ✅ 完成 | 阶段 C：easing 函数、tween 补间、animation_manager，6 项引导式测试 |
-| Window UI 控制台输出 | ✅ 完成 | 阶段 D：console_output 控件、环形缓冲、ANSI 色、精确搜索高亮 |
-| Window UI Markdown 优化 | ✅ 完成 | 阶段 E：代码块渲染优化、块展开动画、标题装饰线/阴影/引用块 |
-| Window UI 控件动画增强 | ✅ 完成 | 阶段 F：button/checkbox/slider/progress_bar/popup/text_editor 动画 |
-| Window UI TreeView 控件 | ✅ 完成 | Sidebar 阶段 3：tree_view 控件、多级节点、键盘导航、搜索过滤 |
-| Window UI 测试优化 | ✅ 完成 | 30 项验收测试、导航跳转界面、Sidebar/TreeView 测试 |
-| 终端 UI 重构 | ✅ 完成 | 代码量 -53%，Canvas 差异渲染，8 组单元测试 |
-| CV 图像哈希子模块 | ✅ 完成 | 4 种哈希算法、二进制持久化、并行搜索、素材库管理 |
-| AI CLI 终端 UI 模式 | ✅ 完成 | 交互式主菜单 + 参数表单，方向键导航 |
-| YOLOv8 功能完善 | ✅ 完成 | 真实数据集训练、推理接口、GPU 后端 |
-| RHI 文本渲染增强 | ✅ 完成 | text_metrics wrap_text/align_x、字体 fallback 链、SDF 圆角矩形 + 文本渲染 |
-| GPU 反向传播完整实现 | ✅ 完成 | 7 种 backward 着色器、dispatch 调用、CPU/GPU 基准测试、编译修复 |
-| GPU 后端链接修复 | ✅ 完成 | AI_GPU_ENABLED 宏、RHI OpenGL 链接、BOM 修复 |
-| RHI 描述符集修复 | ✅ 完成 | gpu_dispatch.h create_and_bind_descriptor_set，GPU dispatch 不再回退 CPU |
-| RHI WebUI 后端重写 | ✅ 完成 | 分层架构(core/protocol/bridge/resources)、网络模块集成、WebGL 2.0命令翻译、可视化测试 |
-| Message Node 第三方库剥离 | ✅ 完成 | httplib 替换为自实现网络库、组播发现、跨进程通信、14 项测试通过 |
-| my-cloud 私有云系统 | ✅ 完成 | 分离架构(客户端+服务器)、自定义轻量级数据库、文件系统存储、仿百度网盘UI |
-| debug::test 单元测试框架 | ✅ 完成 | 自动注册、EXPECT_*/ASSERT_* 宏族、断言失败附带调用栈、全局崩溃拦截、死亡测试；51 个测试程序迁移到 tests/ |
-| Windows 编译修复 | ✅ 完成 | platform.hpp 添加 Windows socklen_t typedef，result.hpp/parser_error.hpp 添加 MSVC 警告抑制；docker-helper Windows 构建零 error 零 warning |
+| full_trainer 头/源分离 + 训练 val/test 分流 | ✅ | network.h → full_trainer.cpp 迁移；val/test split 分流；ONNX 导出；1.14.19 |
+| YOLOv8 GPU batch>1 训练 | ✅ | DX12/OpenGL 双后端 batch=4 正常收敛，loss 从 22→19.6 趋势向下 |
+| DX12 三硬件队列 + 暂存池 | ✅ | RHI v1.4.0：DIRECT/COMPUTE/COPY 队列 + 256MB 有界暂存池 |
+| GL 加速链优化 | ✅ | 真 GEMM + Buffer/Descriptor 池 + 命令批处理；GL batch=4 反超 CPU |
+
+### 已完成里程碑
+
+| 阶段 | 说明 |
+|------|------|
+| GL 加速链 11 任务 | T1-T16 落地 + P0 修复（loss 22.30→7.30） |
+| AI 客户端框架 v2 | 5 后端统一 HTTPS、SSE、LRU 缓存、并发池 |
+| Window UI 审查修复 | P0-P3 共 20+ 项：布局引擎、Sidebar、控件重构 |
+| 终端 UI 重构 | 代码量 -53%，Canvas 差异渲染 |
+| debug::test 框架 | 自动注册、断言宏族、崩溃拦截；51 个测试迁移 |
+| YOLOv8 功能完善 | 真实数据集训练、推理接口、GPU 后端 |
+| GPU 反向传播 | 7 种 backward 着色器、dispatch 调用、CPU/GPU 基准测试 |
 
 ## 已知限制与未来扩展
 
@@ -1108,13 +884,12 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 | 维度 | 当前状态 | 未来扩展方向 |
 |------|----------|-------------|
-| **模型支持** | 仅支持 MLP（ann_network），从 YAML 加载配置参数 | 支持 CNN、Transformer 等更多模型种类；支持自定义网络结构注册 |
-| **数据集格式** | 仅支持 NDJSON（自动转换为 COCO） | 支持 COCO、VOC、YOLO 等更多数据集格式直接加载 |
-| **验证策略** | 无测试集时自动随机抽取训练图片绘制检测框 | 支持自定义验证策略、mAP 计算、混淆矩阵等评估指标 |
-| **模型输出** | 仅输出 MLP 模型 | 输出 AI 网络模组支持的所有种类模型（CNN、RNN 等） |
-| **GPU 训练** | 设备字符串指定，CPU/DX12/GL 三后端 | 混合精度训练、多 GPU 数据并行、分布式训练 |
-| **可视化** | BMP 损失曲线 + 标定图 | 支持 PNG（需 OpenCV）、TensorBoard 日志、交互式可视化 |
-| **模型格式** | JSON 序列化（ann_network 原生格式） | ONNX 导出、PyTorch 权重转换、TensorRT 加速 |
+| **模型支持** | MLP（ann_network）+ YOLOv8（CNN），从 YAML 加载配置 | Transformer 等更多模型；自定义网络结构注册 |
+| **数据集格式** | NDJSON（自动转换为 COCO） | COCO、VOC、YOLO 等格式直接加载 |
+| **验证策略** | val split 分流 + 随机抽全量 fallback | mAP 计算、混淆矩阵等评估指标 |
+| **GPU 训练** | CPU/DX12/GL 三后端，batch>1 已验证 | 混合精度训练、多 GPU 数据并行、分布式训练 |
+| **模型格式** | ONNX 导出（1.14.18）+ JSON 序列化 | PyTorch 权重转换、TensorRT 加速 |
+| **可视化** | BMP 损失曲线 + 标定图 | PNG（OpenCV）、TensorBoard 日志、交互式可视化 |
 
 ## 许可证
 
