@@ -5773,7 +5773,7 @@ inline std::vector<float> yolov8_network::get_parameters() const {
                 break;
             }
             case layer_type::DETECT: {
-                auto detect = std::static_pointer_cast<AI::network::layers::detect_head>(layer.layer_ptr);
+                auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
                 detect->collect_parameters(params);
                 break;
             }
@@ -5815,7 +5815,7 @@ inline void yolov8_network::set_parameters(const std::vector<float>& params) {
                 break;
             }
             case layer_type::DETECT: {
-                auto detect = std::static_pointer_cast<AI::network::layers::detect_head>(layer.layer_ptr);
+                auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
                 detect->load_parameters(aligned_params, offset);
                 break;
             }
@@ -5848,7 +5848,7 @@ inline size_t yolov8_network::get_parameter_count() const {
                 break;
             }
             case layer_type::DETECT: {
-                auto detect = std::static_pointer_cast<AI::network::layers::detect_head>(layer.layer_ptr);
+                auto detect = std::static_pointer_cast<layers::detect_head>(layer.layer_ptr);
                 count += detect->get_total_param_count();
                 break;
             }

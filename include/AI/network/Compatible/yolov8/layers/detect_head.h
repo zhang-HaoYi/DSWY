@@ -1,4 +1,4 @@
-﻿// detect_head.h - 检测头
+// detect_head.h - 检测头
 // YOLOv8检测输出头
 //
 // 功能：
@@ -302,7 +302,7 @@ public:
 
     // ========== 权重管理方法（供 weight_update_dag 调用）==========
 
-    void collect_parameters(std::vector<float>& out) const {
+    void collect_parameters(aligned_vector<float>& out) const {
         for (size_t si = 0; si < cv2_w_.size(); ++si) {
             out.insert(out.end(), cv2_w_[si].begin(), cv2_w_[si].end());
             out.insert(out.end(), cv2_b_[si].begin(), cv2_b_[si].end());
