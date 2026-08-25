@@ -22,6 +22,8 @@ add_library(mylib_ai_network STATIC
     layers/detect_head.cpp     # 检测头（从header-only拆分）
     models/ann_network.cpp
     api/model_io.cpp           # model_exporter 方法实现（从header-only拆分）
+    api/streaming_dataset.cpp  # 流式数据集（按需加载+LRU缓存）
+    api/full_trainer.cpp       # full_trainer 方法实现（从header-only拆分）
 )
 
 target_include_directories(mylib_ai_network

@@ -57,6 +57,7 @@ struct full_train_result {
     bool success = false;
     float final_loss = 0.0f;
     float best_loss = 0.0f;
+    float test_loss = -1.0f;            // 测试集损失（-1=未执行测试）
     int best_epoch = 0;
     int epochs_completed = 0;
     float total_time_seconds = 0.0f;
@@ -69,7 +70,7 @@ struct full_train_result {
 
 class full_trainer {
 public:
-    // 运行完整训练流程（黑盒式入口）- 实现在 network.h 中
+    // 运行完整训练流程（黑盒式入口）- 实现在 full_trainer.cpp 中
     static full_train_result run(const full_training_config& config);
 
 private:
@@ -130,10 +131,10 @@ private:
         return true;
     }
 
-    // 加载 NDJSON 数据集（实现在 network.h 中）
+    // 加载 NDJSON 数据集（实现在 full_trainer.cpp 中）
     static std::shared_ptr<dataset_base> load_dataset(const full_training_config& config);
 
-    // 从 YAML 配置和数据集构建网络（实现在 network.h 中）
+    // 从 YAML 配置和数据集构建网络（实现在 full_trainer.cpp 中）
     static AI::network::network build_network(
         const AI::network::compatible::yolov8::parser::model_config& model_cfg,
         dataset_base* ds_ptr,
@@ -316,7 +317,7 @@ private:
         }
     }
 
-    // 训练主循环（前向声明，在 network.h 中实现）
+    // 训练主循环（前向声明，在 full_trainer.cpp 中实现）
     static training_history train_loop(
         AI::network::network& net_ref,
         dataset_base* ds_ptr,
@@ -477,7 +478,7 @@ private:
         std::string labels_summary;    // 标签摘要（class_id:name;...，用于CSV记录）
     };
 
-    // 运行验证（声明，实现在 network.h 中，需要完整的 network 类定义）
+    // 运行验证（声明，实现在 full_trainer.cpp 中，需要完整的 network 类定义）
     static validation_result run_validation(
         AI::network::network& net_ref,
         AI::network::api::dataset_base* ds_ptr,

@@ -2,8 +2,24 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.18
+**最新版本**: 1.14.19
 **更新日期**: 2026-08-25
+
+---
+
+## [1.14.19] - 2026-08-25
+
+### full_trainer 头/源分离 + 训练 val/test 分流
+
+- **full_trainer 头/源分离**：`network.h` 中 full_trainer 全部方法实现（`load_dataset`/`build_network`/`run`/`train_loop`/`generate_mlp_synthetic_data`/`train_loop_mlp`/`run_validation`）迁移至新文件 `src/ai_network/api/full_trainer.cpp`（去掉 `inline`，保留完整签名），`network.h` 原位置替换为迁移说明注释
+- **CMake 登记**：`src/ai_network/CMakeLists.txt` 的 `add_library` 追加 `api/streaming_dataset.cpp` 与 `api/full_trainer.cpp`
+- **类型层扩展（training_types.h / full_trainer.h）**：`full_train_result` 新增 `test_loss`（默认 -1）；`training_history` 新增 `test_loss` 向量并在 `to_csv` 中增加 `test_loss` 列（val_accuracy 之后、learning_rate 之前）；`full_training_config` 新增 `run_test`（默认 true）
+- **修复 add_epoch 级联 bug**：原调用把 val_loss 误填到 train_acc 参数位且 val_l 传 -1 导致 history.val_loss 永远为空；修正为 train_acc=0.0f（YOLO 无 accuracy）、val_l 正确传验证损失（验证轮传 val_result.val_loss，非验证轮传 last_val_loss）
+- **修复 CSV 级联 bug**：训练日志表头 13 列 vs 写入 10 列不匹配，补全 `val_backend`/`val_saved_images`/`val_labels` 三列，并新增 `test_loss` 列（训练期间 -1 占位）
+- **验证集 val split 分流**：`run_validation` 优先使用数据集的 `split=="val"` 图像抽样验证（`count_splits` 判断 + `load_coco(coco_p,"val")` 加载，val_count 默认取 val 图像数 10% 上限 10）；无 val split 时保留"随机抽全量" fallback
+- **新增测试集评估**：`full_trainer::run` 中训练完成后（`run_test=true` 且存在 `split=="test"` 时），用 `streaming_dataset::load_from_ndjson(dataset,"test")` 流式加载 + 按 `cfg.batch_size` 分批推理，计算平均 `test_loss` 并写入 `result.test_loss` / `history.test_loss`；无 test split 或 run_test=false 时跳过（test_loss=-1）
+- **修复 train_loop 中 load_from_ndjson 参数误用**：原调用将 `max_samples` 误传为 `split_filter` 参数，修正为 `load_from_ndjson(dataset_path, "", max_samples)`（训练集保持全量）
+- ✅ 编译验证通过：`mylib_ai_network.lib`、`test_ai_network.exe`、`ai_cli.exe`、`train_models.exe`（Release / MSVC）
 
 ---
 

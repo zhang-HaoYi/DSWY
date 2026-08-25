@@ -114,6 +114,7 @@ struct training_history {
     std::vector<float> train_accuracy;
     std::vector<float> val_loss;
     std::vector<float> val_accuracy;
+    std::vector<float> test_loss;       // 测试集损失（训练完成后一次评估；未执行时为空）
     std::vector<float> learning_rates;
     std::vector<float> epoch_times;
     
@@ -157,7 +158,7 @@ struct training_history {
     // 导出为CSV
     std::string to_csv() const {
         std::ostringstream oss;
-        oss << "epoch,box_loss,box_x_loss,box_y_loss,cls_loss,dfl_loss,train_loss,train_accuracy,val_loss,val_accuracy,learning_rate,time\n";
+        oss << "epoch,box_loss,box_x_loss,box_y_loss,cls_loss,dfl_loss,train_loss,train_accuracy,val_loss,val_accuracy,test_loss,learning_rate,time\n";
         for (size_t i = 0; i < train_loss.size(); ++i) {
             oss << i;
             if (i < box_loss.size()) oss << "," << box_loss[i];
@@ -174,6 +175,8 @@ struct training_history {
             if (i < val_loss.size()) oss << "," << val_loss[i];
             else oss << ",";
             if (i < val_accuracy.size()) oss << "," << val_accuracy[i];
+            else oss << ",";
+            if (i < test_loss.size()) oss << "," << test_loss[i];
             else oss << ",";
             if (i < learning_rates.size()) oss << "," << learning_rates[i];
             else oss << ",";
@@ -246,6 +249,9 @@ struct full_training_config {
     // === 验证 ===
     int validation_freq = 5;                // 验证间隔（每 N 轮验证一次，0=不验证）
     int val_images = 0;                     // 验证图片数量（0=自动随机抽取）
+
+    // === 测试 ===
+    bool run_test = true;                   // 训练完成后是否运行测试集评估（无 test split 时自动跳过）
 
     // === 输出 ===
     int num_classes = 0;                    // 类别数（由 YAML 的 nc 动态设置，0=未设置）
