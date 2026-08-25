@@ -19,6 +19,7 @@ add_library(mylib_ai_network STATIC
     layers/dense_layer.cpp
     layers/conv_layer.cpp      # 卷积层（从header-only拆分）
     layers/norm_layer.cpp      # 归一化层（从header-only拆分）
+    layers/detect_head.cpp     # 检测头（从header-only拆分）
     models/ann_network.cpp
 )
 
