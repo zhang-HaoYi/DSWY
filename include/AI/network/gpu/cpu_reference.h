@@ -180,7 +180,7 @@ inline void conv2d_bn_activation_forward(
         switch (act_type) {
             case 0: output[i] = (x > 0) ? x : 0; break;                            // ReLU
             case 3: output[i] = (x > 0) ? x : 0.01f * x; break;                    // LeakyReLU
-            case 6: { float s = 1.0f / (1.0f + std::exp(-x)); output[i] = x * s; } break; // SiLU
+            case 5: { float s = 1.0f / (1.0f + std::exp(-x)); output[i] = x * s; } break; // SiLU(_SWISH=5)
             case 2: output[i] = std::tanh(x); break;                                 // Tanh
             default: output[i] = x; break;                                           // 无激活
         }
@@ -295,7 +295,7 @@ inline void activation_backward(
         float grad = g;
         if (act_type == 0) grad = (x > 0) ? g : 0;             // ReLU
         else if (act_type == 3) grad = (x > 0) ? g : alpha * g; // LeakyReLU
-        else if (act_type == 6) { float s = 1.0f/(1.0f+std::exp(-x)); grad = s*(1-s)*g; } // SiLU
+        else if (act_type == 5) { float s = 1.0f/(1.0f+std::exp(-x)); grad = g*s*(1.0f+x*(1.0f-s)); } // SiLU精确导数(_SWISH=5)
         else if (act_type == 2) { float t = std::tanh(x); grad = (1-t*t)*g; } // Tanh
         grad_input[i] = grad;
     }

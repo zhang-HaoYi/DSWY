@@ -1682,6 +1682,17 @@ public:
             }
             w_off += conv->weights.size();
             b_off += conv->bias.size();
+            // BN 参数更新（修复：此前 BN gamma/beta 未更新导致冻结）
+            if (conv->use_bn && conv->bn) {
+                for (size_t i = 0; i < conv->bn->gamma.size(); ++i) {
+                    conv->bn->gamma[i] -= learning_rate * conv->bn->dgamma[i];
+                    conv->bn->gamma[i] = std::clamp(conv->bn->gamma[i], -10.0f, 10.0f);
+                }
+                for (size_t i = 0; i < conv->bn->beta.size(); ++i) {
+                    conv->bn->beta[i] -= learning_rate * conv->bn->dbeta[i];
+                    conv->bn->beta[i] = std::clamp(conv->bn->beta[i], -10.0f, 10.0f);
+                }
+            }
         };
         apply(cv1_.get(), true);
         for (auto& blk : blocks_) {

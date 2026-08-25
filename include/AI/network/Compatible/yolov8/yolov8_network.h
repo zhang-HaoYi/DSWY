@@ -562,6 +562,8 @@ private:
     // SGD momentum 缓冲区（每层的权重/偏置 velocity）
     std::vector<aligned_vector<float>> velocity_w_;  // velocity_w_[i] = 第 i 层 conv 的权重 velocity
     std::vector<aligned_vector<float>> velocity_b_;  // velocity_b_[i] = 第 i 层 conv 的偏置 velocity
+    std::vector<aligned_vector<float>> velocity_bn_gamma_;  // BN gamma velocity（每层独立）
+    std::vector<aligned_vector<float>> velocity_bn_beta_;   // BN beta velocity（每层独立）
     float momentum_ = 0.937f;     // 对齐 ultralytics 默认值
     float weight_decay_ = 0.0005f; // 对齐 ultralytics 默认值
 
@@ -899,6 +901,8 @@ yolov8_network::init_from_config(
     grad_buffers_.clear();
     velocity_w_.clear();
     velocity_b_.clear();
+    velocity_bn_gamma_.clear();
+    velocity_bn_beta_.clear();
     weights_gpu_cache_.clear();
     fwd_input_gpu_cache_.clear();
     fwd_output_gpu_cache_.clear();
@@ -4427,12 +4431,18 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
     if (velocity_w_.size() != layers_.size()) {
         velocity_w_.resize(layers_.size());
         velocity_b_.resize(layers_.size());
+        velocity_bn_gamma_.resize(layers_.size());
+        velocity_bn_beta_.resize(layers_.size());
         for (int wi = 0; wi < static_cast<int>(layers_.size()); ++wi) {
             auto& lyr = layers_[static_cast<size_t>(wi)];
             if (lyr.type == layer_type::CONV) {
                 auto conv = std::static_pointer_cast<AI::network::layers::conv2d_layer>(lyr.layer_ptr);
                 velocity_w_[wi].resize(conv->weights.size(), 0.0f);
                 velocity_b_[wi].resize(conv->bias.size(), 0.0f);
+                if (conv->use_bn && conv->bn) {
+                    velocity_bn_gamma_[wi].resize(conv->bn->gamma.size(), 0.0f);
+                    velocity_bn_beta_[wi].resize(conv->bn->beta.size(), 0.0f);
+                }
             } else if (lyr.type == layer_type::C2F) {
                 auto c2f = std::static_pointer_cast<layers::c2f_layer>(lyr.layer_ptr);
                 size_t total = c2f->get_total_param_count();
@@ -4464,9 +4474,11 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
                 // momentum 无需切片并行（直接遍历即可），单子任务
                 auto* vw = &velocity_w_[wi];
                 auto* vb = &velocity_b_[wi];
+                auto* vbg = &velocity_bn_gamma_[wi];
+                auto* vbb = &velocity_bn_beta_[wi];
                 float wd = this->weight_decay_;
                 dag_scheduler_.set_node_fn(wi, nullptr,
-                    [conv, learning_rate, mom, wd, vw, vb](int /*sid*/, int /*total*/) {
+                    [conv, learning_rate, mom, wd, vw, vb, vbg, vbb](int /*sid*/, int /*total*/) {
                         // 权重: v = mom*v + dw + wd*w（L2正则）；w -= lr * v
                         for (size_t i = 0; i < conv->weights.size(); ++i) {
                             (*vw)[i] = mom * (*vw)[i] + conv->dw[i] + wd * conv->weights[i];
@@ -4478,6 +4490,19 @@ inline void yolov8_network::weight_update_dag(float learning_rate, int num_threa
                             (*vb)[i] = mom * (*vb)[i] + conv->db[i];
                             conv->bias[i] -= learning_rate * (*vb)[i];
                             conv->bias[i] = std::clamp(conv->bias[i], -10.0f, 10.0f);
+                        }
+                        // BN 参数 momentum 更新（修复：此前 BN 参数未更新导致冻结）
+                        if (conv->use_bn && conv->bn && !vbg->empty()) {
+                            for (size_t i = 0; i < conv->bn->gamma.size(); ++i) {
+                                (*vbg)[i] = mom * (*vbg)[i] + conv->bn->dgamma[i];
+                                conv->bn->gamma[i] -= learning_rate * (*vbg)[i];
+                                conv->bn->gamma[i] = std::clamp(conv->bn->gamma[i], -10.0f, 10.0f);
+                            }
+                            for (size_t i = 0; i < conv->bn->beta.size(); ++i) {
+                                (*vbb)[i] = mom * (*vbb)[i] + conv->bn->dbeta[i];
+                                conv->bn->beta[i] -= learning_rate * (*vbb)[i];
+                                conv->bn->beta[i] = std::clamp(conv->bn->beta[i], -10.0f, 10.0f);
+                            }
                         }
                     },
                     1);  // momentum 更新不需切片

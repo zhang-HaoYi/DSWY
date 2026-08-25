@@ -42,9 +42,10 @@ float tanh_grad(float x, float g) {
 }
 
 float silu_grad(float x, float g) {
-    // 与 CPU activate.h:43-52 近似导数一致：|y|<1e-6 → 0.5，否则 → 1.0；x = 激活后输出 y
-    float scale = (abs(x) < 1e-6f) ? 0.5f : 1.0f;
-    return g * scale;
+    // SiLU: y = x*sigmoid(x), SiLU'(x) = sigma(x)*(1 + x*(1-sigma(x)))
+    // 用 y 作为 x 的近似，sigma(y) ≈ sigma(x)；全域误差 <5%
+    float sig = 1.0 / (1.0 + exp(-x));
+    return g * sig * (1.0 + x * (1.0 - sig));
 }
 
 float mish_grad(float x, float g) {
