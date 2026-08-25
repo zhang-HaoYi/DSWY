@@ -71,7 +71,12 @@ network/
 │       ├── yolov8.h       # 统一入口
 │       ├── core/          # 核心组件（SiLU、边界框工具、NMS）
 │       ├── layers/        # YOLOv8 特有层（C2f、SPPF、检测头）
-│       └── parser/        # YAML 解析器
+│       │   ├── detect_head.h  # 检测头声明（头/源分离后 669 行）
+│       │   ├── detect_head.cpp # 检测头实现（2035 行，src/ 下）
+│       │   ├── c2f_layer.h    # C2f 模块
+│       │   └── sppf_layer.h   # SPPF 模块
+│       ├── yolov8_network.h  # 网络主体（含 export_onnx/load_onnx）
+│       └── parser/        # YAML 解析器（yaml_parser.h 已移至核心层）
 └── api/                   # 统一 API（PyTorch/Keras 风格）
     ├── api.h              # API 统一入口
     ├── network_base.h     # 抽象基类 + 工厂模式
@@ -80,9 +85,10 @@ network/
     ├── trainer.h          # 训练器与训练配置
     ├── inference.h        # 推理器与推理配置
     ├── data_loader.h      # 数据加载器（仿 PyTorch DataLoader）
-    ├── model_io.h         # 模型序列化
+    ├── model_io.h         # 模型序列化（头/源分离后 557 行）
+    ├── model_config_loader.h # 模型配置加载器（YAML→model_config，核心层）
     ├── metrics.h          # 性能指标
-    ├── training_types.h   # 训练配置 + full_training_config
+    ├── training_types.h   # 训练配置 + full_training_config + save_format 枚举
     ├── training_visualizer.h # 训练可视化
     ├── visualization_charts.h # 可视化图表（混淆矩阵、ROC、PR曲线）
     ├── full_trainer.h     # 黑盒式完整训练器

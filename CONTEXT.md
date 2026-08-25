@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.14.17 (2026-08-25) |
-| 活跃开发 | **YOLOv8 pt 模型外部验证（Python 工具链，1.14.17）**：在 `../../python/` 新增 `dump_pt_meta.py` / `verify_yolov8_pt.py` / `infer_yolov8n.py` 验证工具链 + 虚拟环境 `.venv-12`，对 `build/tests/Release/ai/res/models/yolov8_rhi-dx12/` 的 best/final pt 完成结构、参数流自洽、参数有效性验证，并用官方 yolov8n 对 4 张测试图推理 |
+| 最新版本 | 1.14.18 (2026-08-25) |
+| 活跃开发 | **模型保存核心重构（ONNX 格式 + 头/源分离，1.14.18）**：移除自定义 YOLOV8PT 格式，新增 ONNX 导出（`.onnx` 扩展名）；修复 `get_parameters()` 遗漏 DETECT 头参数；`detect_head.h` 头/源分离（2670→669+.cpp）；YAML 加载逻辑抽取至核心 `model_config_loader.h`；`model_io.h` 头/源分离 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | `conv2d_forward_dx.h:124/238` 与 `gl.h:248` 遗留 3 处 "ReLU6" 过时注释（代码已是普通 ReLU）。其余为既有问题：`test_theme_animation` 窗口动画 crash（未改动）、DX12 GLSL→HLSL 翻译器不完善（X3000，DX12 一律直接写 HLSL）、batch=8/16 显存容量超 8GB、缓冲池存储替换残留 ~40MB/轮、test_gpu_data_flow/test_yolov8 退出期 teardown 栈溢出为既有问题 |
 
@@ -15,6 +15,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **模型保存核心重构（1.14.18）** | ✅ | 移除自定义 YOLOV8PT 格式（魔数+JSON+raw float），新增 ONNX 导出（`export_onnx`/`load_onnx`，`.onnx` 扩展名）；AUTO 路由 YOLOv8 → `save_format::ONNX`；修复 `get_parameters()` 遗漏 DETECT 头 cv2/cv3 权重（此前仅含 CONV/C2F/SPPF）；`detect_head.h` 头/源分离（2670→669 行 .h + 2035 行 .cpp）；`model_io.h` 头/源分离（620→557 行 .h + 129 行 .cpp）；YAML 加载逻辑抽取至核心 `model_config_loader.h`（零调用方改动）；`model_exporter::export_onnx` 从占位实现升级为完整 ONNX 写入；test_model_save 4/4 通过 |
 | **YOLOv8 pt 模型外部验证（1.14.17）** | ✅ | 在 `../../python/` 新增 Python 验证工具链：`dump_pt_meta.py`（解析 YOLOV8PT 魔数/元数据/参数量/大小）、`verify_yolov8_pt.py`（按 C++ 结构重建参数流逐层切分验证自洽 + 参数有效性统计 + 与 ultralytics 差异报告）、`infer_yolov8n.py`（官方 yolov8n 推理 4 图可视化）；新建虚拟环境 `../../python/.venv-12`（Python 3.12.7，torch 2.12.0+cu132 + ultralytics 8.4.127）。**结论**：① 结构：best/final 魔数 YOLOV8PT、元数据一致（nc=1、d=0.33、w=0.25、640×640、23 层）、参数量 1835264、大小 7343259B；② 参数流按 C++ 结构（scale_ch/scale_depth + head concat + C2f bottleneck 1x1+3x3）重建 = 1835264，逐层切分完整消费无越界残留；③ 无 NaN/Inf、非零率 99.98%、best≠final（训练产物）；④ 局限：pt 无 DETECT 头（cv2/cv3）与 BN 参数无法端到端推理，C++ Bottleneck 1x1+3x3 vs ultralytics 8.4.127 默认 3x3+3x3 参数量差 419840 无法直接逐层对齐/推理。官方 yolov8n（COCO 80 类）对 4 张测试图推理成功（检出 person），可视化输出至 `../../python/output/infer_yolov8n/run/` |
 | **训练集 Batch 预览优化（1.14.16）** | ✅ | 新增 `core::image_save_router::draw_batch_preview()`：动态网格布局 `ceil(sqrt(N))×ceil(sqrt(N))`，将当前 batch 所有图片紧凑排列到 640×640 窗口；预览位置从训练前一次性执行转移至每个 batch 加载后刷新；旧 4 图横向拼接预览已移除 |
 | **YOLOv8 GPU batch>1 训练诊断与修复（1.14.15）** | ✅ | **根因（双层）**：① Task 10 批量命令下 activation/bn 反向 shader 录制未同步执行→梯度断链；② DETECT head 前向输出"scale 外层"布局与 per_sample 连续均分"sample 外层"假设冲突→样本错位。**修复**：① ReLU 统一普通 ReLU；② 反向 dispatcher flush_batch_if_active()；③ conv2d backward batch>1 download+删/=batch；④ NaN 防御；⑤ 诊断插桩；⑥ lr 缩放改用户配置；⑦ DETECT 组装引入 per_sample_detect 按样本收集→sample 外层 gpu_output，跨样本块 MSE 对拍全部期望对齐。**验证**：batch=1 正常；batch=4 前后向等价；跨样本块对齐；固定 lr 4 图 30 轮 loss→19.6；局限：4 图震荡，待全量 237 图验证 |

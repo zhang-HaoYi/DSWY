@@ -2,12 +2,21 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.17
+**版本**: 1.14.18
 **更新日期**: 2026-08-25
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-25] - 模型保存核心重构：ONNX 格式 + 头/源分离 + 核心抽取（1.14.18）
+- 🔧 **移除自定义 PT 格式**：删除 `YOLOV8PT` 魔数自定义二进制格式（`save_pytorch` / `load_pytorch`），`.pt` 路由已移除
+- 🚀 **新增 ONNX 导出**：`yolov8_network::export_onnx()` / `load_onnx()` 替代原 PT 格式，文件扩展名 `.onnx`；格式：`ONNX` 魔数(4B) + 版本(4B) + JSON 元数据 + float 权重
+- 🔧 **修复参数遗漏**：`get_parameters()` / `set_parameters()` / `get_parameter_count()` 新增 DETECT case，收集 DETECT 头 cv2/cv3 权重（此前仅含 CONV/C2F/SPPF，DETECT 头参数丢失）
+- 🔨 **detect_head.h 头/源分离**：2670 行拆分为 `detect_head.h`（669 行）+ `detect_head.cpp`（2035 行）；新增 `load_parameters()` 方法
+- 🔨 **model_io.h 头/源分离**：`model_exporter` 大方法迁移至 `model_io.cpp`（129 行）
+- 🔨 **YAML 加载逻辑抽取至核心层**：`load_config_from_yaml()` 从 `yolov8_network.h` 迁移至 `model_config_loader.h`，零调用方改动
+- ✅ `test_model_save` 4/4 通过；`test_yolov8` Release 编译通过
 
 ### [2026-08-25] - YOLOv8 pt 模型外部验证（Python 工具链）（1.14.17）
 - 🐍 **新增 Python 验证工具链**（`../../python/`，非 C++ 源码改动）：`dump_pt_meta.py` 解析 YOLOV8PT 自定义格式 pt 的魔数/元数据/参数量/文件大小；`verify_yolov8_pt.py` 按 C++ 自身结构重建参数流逐层切分验证自洽性 + 参数有效性统计 + 与 ultralytics 结构差异报告；`infer_yolov8n.py` 用官方 YOLOv8n(COCO) 权重对 4 张测试图推理并保存可视化

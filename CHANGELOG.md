@@ -2,8 +2,25 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.17
+**最新版本**: 1.14.18
 **更新日期**: 2026-08-25
+
+---
+
+## [1.14.18] - 2026-08-25
+
+### 模型保存核心重构（ONNX 格式 + 头/源分离 + 核心抽取）
+
+- **移除自定义 PT 格式**：删除 `YOLOV8PT` 魔数自定义二进制格式（`save_pytorch` / `load_pytorch`），`.pt` 路由已移除
+- **新增 ONNX 导出**：`yolov8_network::export_onnx()` / `load_onnx()` 替代原 PT 格式，文件扩展名 `.onnx`；格式：`ONNX` 魔数(4B) + 版本(4B) + JSON 元数据 + float 权重
+- **AUTO 路由更新**：`resolve_auto_save_format()` 对 YOLOv8 返回 `save_format::ONNX`（不再返回 `PYTORCH`）；`train_loop` 中 `ALL` 格式展开为 JSON + ONNX
+- **修复参数遗漏**：`get_parameters()` / `set_parameters()` / `get_parameter_count()` 新增 `DETECT` case，收集 DETECT 头 cv2/cv3 权重（此前仅含 CONV/C2F/SPPF，DETECT 头参数丢失）
+- **detect_head.h 头/源分离**：2670 行拆分为 `detect_head.h`（669 行声明+内联）+ `detect_head.cpp`（2035 行实现）；新增 `load_parameters()` 方法配合 `set_parameters()`
+- **model_io.h 头/源分离**：`model_exporter` 大方法（`export_model`/`convert`/`export_onnx`）迁移至 `model_io.cpp`（129 行）
+- **YAML 加载逻辑抽取至核心层**：`load_config_from_yaml()` 和 `parse_scale_node()` 从 `yolov8_network.h` 迁移至新文件 `model_config_loader.h`，原处保留转发包装，零调用方改动
+- **model_exporter::export_onnx 实现**：替换原占位代码，写入完整 ONNX 元数据 + 扁平化权重
+- ✅ `test_model_save` 4/4 通过（yaml_load_and_save_onnx、save_and_load_roundtrip、onnx_self_contained_roundtrip、json_full_roundtrip）
+- ✅ `test_yolov8` Release 编译通过
 
 ---
 
