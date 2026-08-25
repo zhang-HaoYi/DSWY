@@ -1,7 +1,7 @@
 // test_model_save.cpp - 模型保存格式独立测试
 //
 // 功能：
-//   加载YOLOv8 yaml配置，构建网络后立即保存，验证.pt格式保存功能
+//   加载YOLOv8 yaml配置，构建网络后立即保存，验证.onnx格式保存功能
 //
 // 用法：
 //   test_model_save
@@ -97,10 +97,10 @@ static parser::model_config load_yaml_config(const std::string& yaml_path) {
     return config;
 }
 
-// ── 测试：加载yaml后保存为.pt格式 ──
-DEBUG_TEST(model_save, yaml_load_and_save_pt) {
+// ── 测试：加载yaml后保存为.onnx格式 ──
+DEBUG_TEST(model_save, yaml_load_and_save_onnx) {
     print(MES::_inf, "========================================");
-    print(MES::_inf, "  [TEST] YAML加载 + .pt保存");
+    print(MES::_inf, "  [TEST] YAML加载 + .onnx保存");
     print(MES::_inf, "========================================");
 
     // 1. 加载YAML配置
@@ -249,10 +249,10 @@ DEBUG_TEST(model_save, save_and_load_roundtrip) {
     print(MES::_inf, "========================================");
 }
 
-// ── 测试：.pt 自包含回环（空网络直接加载，无需外部 YAML） ──
-DEBUG_TEST(model_save, pt_self_contained_roundtrip) {
+// ── 测试：.onnx 自包含回环（空网络直接加载，无需外部 YAML） ──
+DEBUG_TEST(model_save, onnx_self_contained_roundtrip) {
     print(MES::_inf, "========================================");
-    print(MES::_inf, "  [TEST] .pt 自包含回环（空网络直接加载）");
+    print(MES::_inf, "  [TEST] .onnx 自包含回环（空网络直接加载）");
     print(MES::_inf, "========================================");
 
     // 1. 加载YAML并构建网络

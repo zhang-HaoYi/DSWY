@@ -5516,9 +5516,9 @@ inline AI::network::result<void> yolov8_network::load_onnx(const std::string& pa
             if (!rebuild.ok()) {
                 return AI::network::result<void>::failure(
                     AI::network::network_error::invalid_dimension,
-                    "从 .pt config 重建网络失败");
+                    "从 ONNX config 重建网络失败");
             }
-            print(MES::_inf, "  已从 .pt 内嵌 config 重建网络: {} 层", layers_.size());
+            print(MES::_inf, "  已从 ONNX 内嵌 config 重建网络: {} 层", layers_.size());
         }
 
         // 读取参数数量
