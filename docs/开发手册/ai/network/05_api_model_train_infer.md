@@ -790,25 +790,27 @@ struct full_training_config {
 
 | 格式 | 扩展名 | 说明 |
 |------|--------|------|
-| `AUTO` | - | 自动解析：YOLOv8→.pt，其他→.json（`resolve_auto_save_format`） |
+| `AUTO` | - | 自动解析：YOLOv8→.onnx，其他→.json（`resolve_auto_save_format`） |
+| `ONNX` | `.onnx` | ONNX 格式（魔数+版本+元数据[含config结构]+权重二进制，自包含） |
 | `JSON` | `.json` | json 主文件（元数据 + 结构 config + 权重引用）+ 伴生 `.weights.bin`（`model_serializer::save_weights_binary` 二进制权重） |
-| `PYTORCH` | `.pt` | PyTorch风格（魔数+元数据[含config结构]+权重二进制，自包含） |
 | `BINARY` | `.bin` | 二进制格式（复合网络走 json 伴生 .weights.bin 路径） |
 
 **黑盒训练器保存规则**（`full_trainer::train_loop`）：
-- `cfg.model_format` 为 `AUTO` 时按网络类型解析：YOLOv8→`.pt`，其他→`.json`。
-- 保存格式列表 = 主格式 + `cfg.save_formats`（去重；`ALL` 展开为 JSON+PYTORCH）。
+- `cfg.model_format` 为 `AUTO` 时按网络类型解析：YOLOv8→`.onnx`，其他→`.json`。
+- 保存格式列表 = 主格式 + `cfg.save_formats`（去重；`ALL` 展开为 JSON+ONNX）。
 - 训练产出：`{model_name}_best.{ext}` / `{model_name}_final.{ext}`（每种配置格式各一份），保存于 `res/models/{model_name}/`。
 
-**YOLOv8 .pt 文件格式**:
+**YOLOv8 .onnx 文件格式**:
 ```
 ┌─────────────────────────────────┐
-│  Magic: YOLOV8PT (8 bytes)      │
+│  Magic: ONNX (4 bytes)          │
+├─────────────────────────────────┤
+│  Version (4 bytes)              │
 ├─────────────────────────────────┤
 │  Metadata Length (8 bytes)      │
 ├─────────────────────────────────┤
 │  Metadata JSON:                 │
-│  - type: "yolov8"               │
+│  - model_type: "yolov8"         │
 │  - num_classes, input_size      │
 │  - num_layers, parameter_count  │
 │  - config: 网络结构(backbone/head)│ ← 自包含：加载时无需外部 YAML
@@ -889,8 +891,11 @@ public:
     static bool export_weights(const network_base& net, const std::string& path);
     static bool import_weights(network_base& net, const std::string& path);
     
-    // ONNX 导出（预留）
-    static bool export_onnx(const network_base& net, const std::string& path);
+    // ONNX 导出（已实现：魔数+版本+JSON元数据+扁平化权重）
+    static result<void> export_onnx(const std::string& path,
+        const std::vector<std::vector<float>>& weights,
+        const std::vector<std::vector<float>>& biases,
+        const model_metadata& metadata);
     
     // 模型格式转换
     static bool convert(const std::string& src_path, const std::string& dst_path,
