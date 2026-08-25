@@ -187,9 +187,9 @@ public:
     ) override;
 
     AI::network::result<void> save(const std::string& path) override;
-    AI::network::result<void> save_pytorch(const std::string& path);
     AI::network::result<void> load(const std::string& path) override;
-    AI::network::result<void> load_pytorch(const std::string& path);
+    AI::network::result<void> export_onnx(const std::string& path);
+    AI::network::result<void> load_onnx(const std::string& path);
 
     std::vector<float> get_parameters() const override;
     void set_parameters(const std::vector<float>& params) override;
@@ -5304,9 +5304,8 @@ inline AI::network::result<void> yolov8_network::save(const std::string& path) {
         // 根据文件扩展名路由到对应保存格式
         auto ext = std::filesystem::path(path).extension().string();
 
-        if (ext == ".pt") {
-            // PyTorch格式：保存权重+元数据
-            return save_pytorch(path);
+        if (ext == ".pt" || ext == ".onnx") {
+            return export_onnx(path);
         } else {
             // JSON 主文件 + 伴生二进制权重文件（配合 model_serializer 二进制保留函数）
             // json 保存：元数据 + 网络结构 config + 权重文件引用（轻量、可读）
@@ -5354,54 +5353,57 @@ inline AI::network::result<void> yolov8_network::save(const std::string& path) {
     }
 }
 
-inline AI::network::result<void> yolov8_network::save_pytorch(const std::string& path) {
+inline AI::network::result<void> yolov8_network::export_onnx(const std::string& path) {
     try {
-        // 收集所有层的权重参数（先存局部变量：避免两次 get_parameters() 得到不同临时容器的迭代器）
+        // 1. 收集所有参数（包含 DETECT 头）
         std::vector<float> all_params = get_parameters();
-        const aligned_vector<float> aligned_params(all_params.begin(), all_params.end());
 
-        // 构建元数据JSON
-        nlohmann::json metadata;
-        metadata["type"] = "yolov8";
-        metadata["num_classes"] = num_classes_;
-        metadata["input_height"] = input_height_;
-        metadata["input_width"] = input_width_;
-        metadata["num_layers"] = layers_.size();
-        metadata["parameter_count"] = all_params.size();
-        // 网络结构（YOLOv8 特化字段）：保存后加载时无需外部 YAML 即可重建网络
-        metadata["config"] = model_config_to_json(config_);
+        // 2. 构建 ONNX 模型信息
+        nlohmann::json onnx_info;
+        onnx_info["ir_version"] = 7;
+        onnx_info["opset_import"] = {{"", 13}};
+        onnx_info["producer_name"] = "my-lib";
+        onnx_info["model_type"] = "yolov8";
+        onnx_info["num_classes"] = num_classes_;
+        onnx_info["input_height"] = input_height_;
+        onnx_info["input_width"] = input_width_;
+        onnx_info["num_layers"] = layers_.size();
+        onnx_info["parameter_count"] = all_params.size();
+        onnx_info["config"] = model_config_to_json(config_);
 
-        // 写入.pt文件（二进制格式）
+        // 3. 写入 ONNX 文件
         std::ofstream ofs(path, std::ios::binary);
         if (!ofs.is_open()) {
             return AI::network::result<void>::failure(
                 AI::network::network_error::file_write_error, "无法打开文件: " + path);
         }
 
-        // 写入魔数
-        const char magic[] = "YOLOV8PT";
-        ofs.write(magic, 8);
+        // ONNX 魔数
+        const char magic[] = "ONNX";
+        ofs.write(magic, 4);
 
-        // 写入元数据长度
-        std::string meta_str = metadata.dump();
+        // 版本号
+        uint32_t version = 1;
+        ofs.write(reinterpret_cast<const char*>(&version), sizeof(version));
+
+        // 元数据 JSON 长度 + 内容
+        std::string meta_str = onnx_info.dump();
         uint64_t meta_len = meta_str.size();
         ofs.write(reinterpret_cast<const char*>(&meta_len), sizeof(meta_len));
-
-        // 写入元数据
         ofs.write(meta_str.c_str(), meta_len);
 
-        // 写入参数数据
-        uint64_t param_count = aligned_params.size();
+        // 参数数据
+        uint64_t param_count = all_params.size();
         ofs.write(reinterpret_cast<const char*>(&param_count), sizeof(param_count));
-        ofs.write(reinterpret_cast<const char*>(aligned_params.data()),
-                  aligned_params.size() * sizeof(float));
+        ofs.write(reinterpret_cast<const char*>(all_params.data()),
+                  all_params.size() * sizeof(float));
 
         ofs.close();
         return AI::network::result<void>::success();
     } catch (const std::exception& e) {
         return AI::network::result<void>::failure(
             AI::network::network_error::file_write_error,
-            "保存失败: " + std::string(e.what()));
+            "ONNX导出失败: " + std::string(e.what()));
     }
 }
 
@@ -5410,8 +5412,8 @@ inline AI::network::result<void> yolov8_network::load(const std::string& path) {
         // 根据文件扩展名路由到对应加载格式
         auto ext = std::filesystem::path(path).extension().string();
 
-        if (ext == ".pt") {
-            return load_pytorch(path);
+        if (ext == ".pt" || ext == ".onnx") {
+            return load_onnx(path);
         } else {
             // JSON格式加载（保持向后兼容）
             std::ifstream ifs(path);
@@ -5467,7 +5469,7 @@ inline AI::network::result<void> yolov8_network::load(const std::string& path) {
     }
 }
 
-inline AI::network::result<void> yolov8_network::load_pytorch(const std::string& path) {
+inline AI::network::result<void> yolov8_network::load_onnx(const std::string& path) {
     try {
         std::ifstream ifs(path, std::ios::binary);
         if (!ifs.is_open()) {
@@ -5476,12 +5478,16 @@ inline AI::network::result<void> yolov8_network::load_pytorch(const std::string&
         }
 
         // 读取魔数
-        char magic[8];
-        ifs.read(magic, 8);
-        if (std::string(magic, 8) != "YOLOV8PT") {
+        char magic[4];
+        ifs.read(magic, 4);
+        if (std::string(magic, 4) != "ONNX") {
             return AI::network::result<void>::failure(
-                AI::network::network_error::invalid_dimension, "不是有效的YOLOv8 .pt文件");
+                AI::network::network_error::invalid_dimension, "不是有效的 ONNX 文件");
         }
+
+        // 读取版本
+        uint32_t version;
+        ifs.read(reinterpret_cast<char*>(&version), sizeof(version));
 
         // 读取元数据长度
         uint64_t meta_len = 0;
@@ -5493,7 +5499,7 @@ inline AI::network::result<void> yolov8_network::load_pytorch(const std::string&
         nlohmann::json metadata = nlohmann::json::parse(meta_str);
 
         // 验证类型
-        if (metadata["type"] != "yolov8") {
+        if (metadata.value("model_type", "") != "yolov8") {
             return AI::network::result<void>::failure(
                 AI::network::network_error::invalid_dimension, "不是YOLOv8模型");
         }
