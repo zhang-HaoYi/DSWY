@@ -2,8 +2,28 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.16
+**最新版本**: 1.14.17
 **更新日期**: 2026-08-25
+
+---
+
+## [1.14.17] - 2026-08-25
+
+### 🔬 YOLOv8 pt 模型外部验证（Python 工具链）
+
+- **验证对象**：`build/tests/Release/ai/res/models/yolov8_rhi-dx12/` 下 `yolov8_rhi-dx12_best.pt` 与 `yolov8_rhi-dx12_final.pt`
+- **新增 Python 验证工具链**（`../../python/` 下，非 C++ 源码改动）：
+  - `dump_pt_meta.py`：解析 YOLOV8PT 自定义格式 pt 文件的魔数/元数据/参数数量/文件大小
+  - `verify_yolov8_pt.py`：按 C++ 自身结构重建参数流，逐层切分验证自洽性 + 参数有效性统计 + 与 ultralytics 结构差异报告
+  - `infer_yolov8n.py`：用官方 YOLOv8n(COCO) 权重对 4 张测试图推理并保存可视化
+- **Python 虚拟环境**：`../../python/.venv-12`（Python 3.12.7，uv 创建，阿里云镜像源安装 torch 2.12.0+cu132 + ultralytics 8.4.127）
+- ✅ **① 结构验证 OK**：两文件魔数 `YOLOV8PT`、元数据一致（`nc=1, depth_multiple=0.33, width_multiple=0.25, 输入 640×640, 23 层`）、参数数量 1835264、文件大小 7343259 字节，均一致
+- ✅ **② 参数流自洽 OK**：按 C++ 结构（`scale_ch/scale_depth` + head concat 通道传播 + C2f bottleneck 为 cv1(1x1)+cv2(3x3)）重建参数量 = 1835264，逐层切分二进制参数流完整消费、无越界无残留
+- ✅ **③ 参数有效性 OK**：无 NaN/Inf，非零率 99.98%，best 与 final 权重确实不同（训练产物）
+- ⚠️ **④ 已知差异/局限**：
+  - pt 文件不含 DETECT 头（cv2/cv3）与 BN 参数，无法端到端推理
+  - C++ Bottleneck 为 1x1+3x3（旧版 YOLOv8 结构），而 ultralytics 8.4.127 默认 Bottleneck 为 3x3+3x3，参数量差异 419840（=所有 C2f 块 hidden²×8），故 C++ 模型无法直接加载进当前 ultralytics 官方模型逐层对齐/推理
+- 🔬 **推理验证**：用官方 `yolov8n.pt`（COCO 80 类）对 `res/datasets/4/images` 下 4 张图推理成功（均检出 person，数据集为动漫人像/猫娘），可视化输出至 `../../python/output/infer_yolov8n/run/`
 
 ---
 

@@ -2,12 +2,17 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.11
-**更新日期**: 2026-08-24
+**版本**: 1.14.17
+**更新日期**: 2026-08-25
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
+
+### [2026-08-25] - YOLOv8 pt 模型外部验证（Python 工具链）（1.14.17）
+- 🐍 **新增 Python 验证工具链**（`../../python/`，非 C++ 源码改动）：`dump_pt_meta.py` 解析 YOLOV8PT 自定义格式 pt 的魔数/元数据/参数量/文件大小；`verify_yolov8_pt.py` 按 C++ 自身结构重建参数流逐层切分验证自洽性 + 参数有效性统计 + 与 ultralytics 结构差异报告；`infer_yolov8n.py` 用官方 YOLOv8n(COCO) 权重对 4 张测试图推理并保存可视化
+- 🐍 **Python 虚拟环境**：`../../python/.venv-12`（Python 3.12.7，uv 创建，阿里云镜像源安装 torch 2.12.0+cu132 + ultralytics 8.4.127）
+- ✅ **验证**：`build/tests/Release/ai/res/models/yolov8_rhi-dx12/` 下 best/final 两文件魔数 YOLOV8PT、元数据一致（nc=1、d=0.33、w=0.25、640×640、23 层）、参数量 1835264、文件大小 7343259B；按 C++ 结构重建参数流完整消费无越界；无 NaN/Inf、非零率 99.98%；已知局限：pt 无 DETECT 头与 BN 参数无法端到端推理，C++ Bottleneck(1x1+3x3) 与 ultralytics 8.4.127 默认(3x3+3x3) 参数量差 419840 无法直接逐层对齐；官方 yolov8n 对 4 张测试图推理成功（检出 person），可视化输出至 `../../python/output/infer_yolov8n/run/`
 
 ### [2026-08-24] - DX12 计算 buffer 原生化 + 独立有界暂存池 + 生产反向 X3000 修复（1.14.11）
 - 🚀 **计算 buffer 原生化**（dx12_staging_buffer.h）：新增 `staging_buffer_type::device`（仅 DEFAULT-heap 一份），`dx12_buffer_pool` 计算 buffer 不再内建 UPLOAD/READBACK——消除训练启动 READBACK E_OUTOFMEMORY（旧 bidirectional 每块白搭 2 倍系统内存）
@@ -211,6 +216,7 @@ cmake --build build
 - **CMake**: 3.20 或更高版本
 - **C++ 标准**: C++20
 - **包管理器**: vcpkg（可选，不传入工具链文件则跳过vcpkg）
+- **Python 虚拟环境（YOLOv8 pt 验证工具链）**: `../../python/.venv-12`（Python 3.12.7，uv 创建，阿里云镜像源安装 torch 2.12.0+cu132 + ultralytics 8.4.127），供 `../../python/` 下的 pt 解析/验证/推理工具使用
 
 ### Linux 系统依赖
 
@@ -936,6 +942,14 @@ ctest -C Debug --test-dir build --output-on-failure
 | [变更日志](./CHANGELOG.md) | 详细变更记录（按日期倒序） |
 | [项目开发统合文档](./docs/项目开发统合文档.md) | 全局开发规划与技术决策 |
 | [AI 模块开发记录](./docs/ai_module_dev_log.md) | AI模块开发进度、阻断性问题、重构计划（整合10个离散文件） |
+
+**YOLOv8 pt 外部验证工具**（位于 `../../python/`，非本仓库源码，依赖 `../../python/.venv-12`）：
+
+| 工具 | 说明 |
+|------|------|
+| [dump_pt_meta.py](../../python/dump_pt_meta.py) | 解析 YOLOV8PT 自定义格式 pt 文件的魔数/元数据/参数数量/文件大小 |
+| [verify_yolov8_pt.py](../../python/verify_yolov8_pt.py) | 按 C++ 自身结构重建参数流，逐层切分验证自洽性 + 参数有效性统计 + 与 ultralytics 结构差异报告 |
+| [infer_yolov8n.py](../../python/infer_yolov8n.py) | 用官方 YOLOv8n(COCO) 权重对测试图推理并保存可视化 |
 
 ### AI — Client 模块 (`docs/ai/client/`)
 
