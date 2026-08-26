@@ -140,6 +140,7 @@ override `children()`，否则所有子控件会写入同一静态向量导致�
 | 文本输入 | `terminal_text_input` | 光标/编辑键/placeholder/password |
 | 列表 | `terminal_list_view` | 包装 `list_view` |
 | 树 | `terminal_tree_view` | 包装 `tree_view_terminal` |
+| 控制台输出 | `terminal_console_output` | 滚动日志列表：`append`/`clear`/自动滚动/级别着色/滚动条；附 `set_bounds` 同步内部滚动视口、`scroll_up/scroll_down` 供滚轮
 
 独立控件（不依赖 `terminal_widget`）：`interactive_menu`、`text_input`（raw 模式）、
 `spinner`、`list_view`、`tree_view_terminal`。ai_cli 等既有使用者基于这些独立控件，
@@ -155,6 +156,11 @@ terminal_theme_manager::instance().set_theme_by_name("monokai");
 内置：`opencode`（默认，OpenCode 官方深色：深黑背景 + 暖橙主色）/
 `minimal` / `light` / `ocean` / `monokai`。
 控件默认从 `palette()` 取色，可用 `set_theme_override()` 覆盖单个控件。
+
+**主题背景传播**：为保证整站背景一致，`terminal_ui_manager::create_canvas` /
+`create_full_screen_canvas` 创建画布时**默认携带当前主题背景色**
+（`theme_manager.palette().bg`），`interactive_menu` 默认底色亦取主题背景——
+画布、菜单、面板背景统一为主题底色，不再各自透明（露出终端原生底色）或硬编码不一致。
 
 ## 动画系统
 
@@ -216,5 +222,6 @@ if (result.ok()) {
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
-| **v1.0.0** | 2026-08-21 | 终端控件体系重构为 **Mixin 组合 + CRTP**（对齐 Window `control_base`）；属性命名完全对齐；HTML 控件文本解析（`ui::terminal::html::load_terminal`）；主题（5 套）+ 动画（easing+tween）+ 控件集（11 种）+ 文本快照可视化验证；ai_cli 兼容确认 |
+| **v1.0.2** | 2026-08-26 | **主题背景传播**：`terminal_ui_manager` 画布工厂（`create_canvas`/`create_full_screen_canvas`）与 `interactive_menu` 默认底色统一取当前主题背景色，画布/菜单/面板背景一致；**console_output 滚动修复**：内部 `scroll_` 同步视口 bounds（此前 height=0 致 `scroll_to_bottom` 钳到全文高→首行越界→整页空白/黑屏），改用手动绘制右缘滚动条避免清填充覆盖日志，文本宽度预留滚动条列，新增 `scroll_up/scroll_down` 供滚轮/外部翻页 |
 | **v1.0.1** | 2026-08-22 | **高频刷新渲染修复**：canvas 升级为**双缓冲差异渲染**（逐格 diff + 单次写入 + 无变化零 I/O），消除光标闪烁/滚动/动画的整幅重绘与闪烁；修复宽字符占位列输出 NUL 的显示缺陷；新增**屏幕归属协调**解决嵌套画布返回时画面残留/丢失；text_input 修复局部画布绝对坐标 bug（内容画到左上角）并采用相对坐标渲染；interactive_menu 改为成员画布复用 + 非阻塞轮询，光标选择仅局部刷新、resize 实时重建 |
+| **v1.0.0** | 2026-08-21 | 终端控件体系重构为 **Mixin 组合 + CRTP**（对齐 Window `control_base`）；属性命名完全对齐；HTML 控件文本解析（`ui::terminal::html::load_terminal`）；主题（5 套）+ 动画（easing+tween）+ 控件集（11 种）+ 文本快照可视化验证；ai_cli 兼容确认 |
