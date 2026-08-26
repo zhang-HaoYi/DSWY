@@ -297,13 +297,13 @@ network::http::response handle_logs(const network::http::request& req) {
     return json_response(200, result);
 }
 
-/// 返回当前已累积的工具原始输出行数（供 /tools/train_models_log 增量拉取）
+/// 返回当前已累积的工具原始输出行数（供 GET /api/train_models 增量拉取）
 size_t log_count() {
     std::lock_guard<std::mutex> lock(g_training.mtx);
     return g_training.raw_lines.size();
 }
 
-/// POST /tools/train_models —— 提交训练任务（互斥，同一时间仅一个任务）
+/// POST /api/train_models —— 提交训练任务（互斥，同一时间仅一个任务）
 network::http::response handle_train_models(const network::http::request& req) {
     json body = parse_request_body(req);
     bool busy = false;
@@ -332,12 +332,12 @@ network::http::response handle_train_models(const network::http::request& req) {
             body["model_category"].is_string() ? body["model_category"].as_string() : "auto";
     }
     g_log_ring.add("INFO", "api:train",
-                   "POST /tools/train_models — 训练任务 #" +
+                   "POST /api/train_models — 训练任务 #" +
                        std::to_string(resp["task_id"].as_int()) + " 已提交");
     return json_response(200, resp);
 }
 
-/// GET /tools/train_models_log —— 实时获取训练原始输出 + 结构化当前状态
+/// GET /api/train_models —— 实时获取训练原始输出 + 结构化当前状态
 network::http::response handle_train_models_log(const network::http::request& req) {
     json logs(json::array_type{});
     json current(json::object_type{});
@@ -449,9 +449,9 @@ int run_server(uint16_t port) {
     server.post("/api/tts", handle_tts);
     server.get("/api/logs", handle_logs);
 
-    // 训练任务路由
-    server.post("/tools/train_models", handle_train_models);
-    server.get("/tools/train_models_log", handle_train_models_log);
+    // 训练任务路由（POST=提交，GET=取训练日志，同一路径）
+    server.post("/api/train_models", handle_train_models);
+    server.get("/api/train_models", handle_train_models_log);
 
     // CORS 预检
     server.route("*", network::http::method::options, handle_options,

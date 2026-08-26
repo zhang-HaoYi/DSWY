@@ -4,7 +4,7 @@
  *
  * 职责边界：
  *   - 只向后端发送信息（探测存活、拉起后端、提交训练配置、退出时关闭后端）
- *   - 只读取后端数据并展示（轮询 /tools/train_models_log 与 /api/sysinfo）
+ *   - 只读取后端数据并展示（轮询 GET /api/train_models、/api/sysinfo 与 /api/logs）
  *   - 不执行任何系统命令采集（性能监控已转移至服务端）
  *
  * 拆分依据（从 main.cpp 上移）：前端/后端区分逻辑交由 main.cpp，其余客户端交互

@@ -3,7 +3,7 @@
  * @brief ai-cli 前端（客户端）实现：只读 + 只发（从 main.cpp 上移）
  *
  * 监控页数据来源（本次修复问题 1）：
- *   网络名称/大小/两条进度条 ← 轮询 /tools/train_models_log 响应中的 current{}
+ *   网络名称/大小/两条进度条 ← 轮询 GET /api/train_models 响应中的 current{}
  *   系统资源面板          ← 轮询 /api/sysinfo（服务端定时采集缓存）
  *   实时日志区            ← 轮询响应中的 logs[]
  * 前端不再直接访问服务端进程内的 g_training，也不再自执行系统命令采集。
@@ -47,6 +47,7 @@ using json = ::json;
 
 // 前向声明：frontend_send_train 提交后跳转到监控页（定义于文件后方）
 void frontend_view_logs(uint16_t port);
+void frontend_view_backend_logs(uint16_t port);
 
 // ==================== 监控页共享状态（前端进程本地） ====================
 
@@ -56,6 +57,20 @@ json  g_mon_sysinfo;                     ///< 服务端 sysinfo（系统资源�
 std::vector<std::string> g_mon_lines;    ///< 原始日志行（实时日志区）
 
 constexpr size_t kMaxMonLines = 500;     ///< 日志行缓存上限
+
+// ==================== 后台日志页共享状态（轮询 /api/logs） ====================
+
+/// 单条后台日志展示行（文本 + 级别着色）
+struct BackendLogLine {
+    std::string text;
+    ui::terminal::log_level level = ui::terminal::log_level::info;
+    bool operator==(const BackendLogLine& o) const {
+        return text == o.text && level == o.level;
+    }
+};
+
+std::mutex g_backlog_mtx;                    ///< 保护后台日志缓存
+std::vector<BackendLogLine> g_backlog_lines; ///< 已格式化的后台日志行
 
 // ==================== 基础客户端工具 ====================
 
@@ -105,7 +120,7 @@ void frontend_send_shutdown(uint16_t port) {
 
 // ==================== 训练配置提交（前端只发送） ====================
 
-/// 提交训练配置到 /tools/train_models（列表式参数编辑）
+/// 提交训练配置到 /api/train_models（列表式参数编辑）
 void frontend_send_train(uint16_t port) {
     // 所有可配置参数（键 → 默认值）；num_classes 由模型 yaml/数据集决定，不需用户配置
     std::map<std::string, std::string> params = {
@@ -232,8 +247,8 @@ void frontend_send_train(uint16_t port) {
         config.base_url = "http://127.0.0.1:" + std::to_string(port);
         config.connect_timeout_ms = 5000;
         network::api::http_client client(config);
-        auto resp = client.post("/tools/train_models", body.serialize(), "application/json");
-        LOG_INFO("POST /tools/train_models 状态码: {}", resp.status_code);
+        auto resp = client.post("/api/train_models", body.serialize(), "application/json");
+        LOG_INFO("POST /api/train_models 状态码: {}", resp.status_code);
 
         // 服务端回文作为实时日志首条（清空历史残留，确保本次回文置顶）
         {
@@ -253,7 +268,7 @@ void frontend_send_train(uint16_t port) {
 
 // ==================== 监控页轮询（前端只读取） ====================
 
-/// 单次轮询 /tools/train_models_log：拉新 raw_lines 与 current{}
+/// 单次轮询 GET /api/train_models：拉新 raw_lines 与 current{}
 void poll_train_once(uint16_t port, int& since) {
     try {
         network::api::http_client_config config;
@@ -261,7 +276,7 @@ void poll_train_once(uint16_t port, int& since) {
         config.connect_timeout_ms = 1500;
         config.read_timeout_ms = 1500;
         network::api::http_client client(config);
-        std::string q = "/tools/train_models_log?since=" + std::to_string(since);
+        std::string q = "/api/train_models?since=" + std::to_string(since);
         auto resp = client.get(q);
         if (resp.is_success()) {
             json r = json::parse(resp.body);
@@ -306,6 +321,143 @@ void poll_sysinfo_once(uint16_t port) {
             }
         }
     } catch (...) {}
+}
+
+/// 将服务端日志级别字符串映射为终端着色级别
+ui::terminal::log_level map_backend_level(const std::string& lv) {
+    if (lv == "DEBUG") return ui::terminal::log_level::debug;
+    if (lv == "WARN")  return ui::terminal::log_level::warning;
+    if (lv == "ERROR" || lv == "FATAL") return ui::terminal::log_level::error;
+    return ui::terminal::log_level::info;
+}
+
+/// 单次轮询 GET /api/logs：取回服务端全量日志并格式化为展示行
+void poll_backend_logs_once(uint16_t port) {
+    try {
+        network::api::http_client_config config;
+        config.base_url = "http://127.0.0.1:" + std::to_string(port);
+        config.connect_timeout_ms = 1500;
+        config.read_timeout_ms = 1500;
+        network::api::http_client client(config);
+        auto resp = client.get("/api/logs");
+        if (!resp.is_success()) return;
+        json r = json::parse(resp.body);
+        if (r.is_null() || !r["logs"].is_array()) return;
+        std::vector<BackendLogLine> lines;
+        const auto& arr = r["logs"].as_array();
+        lines.reserve(arr.size());
+        for (const auto& lg : arr) {
+            if (!lg.is_object()) continue;
+            const auto& obj = lg.as_object();
+            auto gs = [&](const char* k) -> std::string {
+                auto it = obj.find(k);
+                if (it == obj.end()) return "";
+                return it->second.is_string() ? it->second.as_string() : "";
+            };
+            std::string ts = gs("timestamp"), level = gs("level");
+            std::string src = gs("source"), msg = gs("message");
+            if (msg.empty()) continue;
+            std::string line = "[" + ts + "] [" + level + "] [" + src + "] " + msg;
+            lines.push_back({std::move(line), map_backend_level(level)});
+        }
+        std::lock_guard<std::mutex> lk(g_backlog_mtx);
+        g_backlog_lines.swap(lines);
+    } catch (...) {
+        // 网络/解析异常时忽略，下一轮继续
+    }
+}
+
+/// 渲染全屏「后台日志」页：轮询 /api/logs 实时展示服务端日志
+void frontend_view_backend_logs(uint16_t port) {
+    auto& ui_man = ui::terminal::terminal_ui_manager::instance();
+    ui_man.enable_raw_mode();
+
+    auto& pool = thread::get_pool();
+    std::atomic<bool> log_busy{false};
+    auto last_log_at = std::chrono::steady_clock::now();
+
+    int term_w = ui_man.get_terminal_width();
+    int term_h = ui_man.get_terminal_height();
+    ui::terminal::canvas cvs(term_w, term_h);
+
+    // 全屏日志面板
+    ui::terminal::terminal_panel panel;
+    panel.set_title("后台日志");
+    auto log_cv = std::make_shared<ui::terminal::terminal_console_output>();
+    log_cv->set_max_lines(1000);
+    log_cv->set_auto_scroll(true);
+    log_cv->set_show_line_numbers(false);
+    panel.add_child(log_cv);
+
+    // 上次渲染内容（仅在有变化时重绘，避免逐帧闪烁）
+    std::vector<BackendLogLine> last_lines;
+
+    auto frame_start = std::chrono::steady_clock::now();
+    bool exit = false;
+    while (g_running && !exit) {
+        // 终端尺寸变化检测：变化则重建画布
+        if (ui_man.check_terminal_resize() ||
+            term_w != ui_man.get_terminal_width() || term_h != ui_man.get_terminal_height()) {
+            term_w = ui_man.get_terminal_width();
+            term_h = ui_man.get_terminal_height();
+            cvs = ui::terminal::canvas(term_w, term_h);
+            std::cout << "\033[2J\033[H" << std::flush;
+        }
+
+        auto frame_end = std::chrono::steady_clock::now();
+        int delta_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            frame_end - frame_start).count());
+        frame_start = frame_end;
+
+        panel.set_bounds({0, 0, term_w, term_h});
+        auto content = panel.content_rect();
+        log_cv->set_bounds({content.x + 1, content.y + 1,
+                           content.width - 2, content.height - 2});
+
+        // 有变化才重绘日志内容
+        std::vector<BackendLogLine> cur;
+        {
+            std::lock_guard<std::mutex> lk(g_backlog_mtx);
+            cur = g_backlog_lines;
+        }
+        if (cur != last_lines) {
+            log_cv->clear();
+            for (const auto& ln : cur) log_cv->append(ln.text, ln.level);
+            last_lines = std::move(cur);
+        }
+
+        panel.update(delta_ms);
+        cvs.clear();
+        panel.render(cvs);
+        int w = (std::max)(0, term_w - 20);
+        cvs.draw_text((std::max)(0, term_w - w) / 2, 0,
+                      "Esc 退出日志 | 后台日志（GET /api/logs）",
+                      ui::terminal::colors::opencode::dim);
+        cvs.render_at(0, 0);
+
+        auto ev = ui_man.poll_event_nowait();
+        if (ev.type == ui::terminal::input_event::kind::key) {
+            if (ev.key == '\x1b' || ev.key == 'q' || ev.key == 'Q') exit = true;
+        }
+
+        // 日志轮询 500ms（busy 标志防重复堆积）
+        auto now_c = std::chrono::steady_clock::now();
+        if (now_c - last_log_at >= std::chrono::milliseconds(500) && !log_busy.exchange(true)) {
+            last_log_at = now_c;
+            pool.submit_lightweight([&log_busy, port]() {
+                poll_backend_logs_once(port);
+                log_busy = false;
+            });
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+
+    // 等待在途采集任务完成，再恢复终端模式
+    while (log_busy.load())
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ui_man.disable_raw_mode();
+    ui_man.show_cursor();
 }
 
 /// 渲染全屏"训练状态与日志"页（四象限终端 UI）
@@ -589,10 +741,11 @@ int run_frontend(uint16_t port, bool persist) {
         menu.add_item({4, "查看后端状态", "检测后端是否运行"});
         menu.add_item({5, "开始模型训练", "配置训练参数并提交训练任务"});
         menu.add_item({6, "训练状态与日志", "实时监听训练进度与结构化日志"});
-        menu.add_item({7, persist_backend ? "切换为：退出时关闭后端" : "切换为：常驻后端",
+        menu.add_item({7, "后台日志", "实时查看后端日志（GET /api/logs）"});
+        menu.add_item({8, persist_backend ? "切换为：退出时关闭后端" : "切换为：常驻后端",
                        "调整退出后端的去向"});
-        menu.add_item({8, "在浏览器打开", "打开 Web 界面"});
-        menu.add_item({9, "退出", persist_backend ? "退出（保留后端运行）" : "关闭后端并退出"});
+        menu.add_item({9, "在浏览器打开", "打开 Web 界面"});
+        menu.add_item({10, "退出", persist_backend ? "退出（保留后端运行）" : "关闭后端并退出"});
 
         auto res = menu.run();
         if (res.action != ui::menu_action::selected) {
@@ -614,9 +767,10 @@ int run_frontend(uint16_t port, bool persist) {
             }
             case 5: frontend_send_train(port); break;
             case 6: frontend_view_logs(port); break;
-            case 7: persist_backend = !persist_backend; show_hint = true; break;
-            case 8: frontend_open_browser(port); break;
-            case 9:
+            case 7: frontend_view_backend_logs(port); break;
+            case 8: persist_backend = !persist_backend; show_hint = true; break;
+            case 9: frontend_open_browser(port); break;
+            case 10:
             default: g_running = false; break;
         }
     }

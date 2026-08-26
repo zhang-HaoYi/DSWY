@@ -23,7 +23,7 @@
 
 namespace app {
 
-/// 线程安全的训练任务状态（供 POST /tools/train_models 与 GET /tools/train_models_log 访问）
+/// 线程安全的训练任务状态（供 POST /api/train_models 与 GET /api/train_models 访问）
 struct TrainingState {
     std::mutex mtx;
     bool running = false;

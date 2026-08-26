@@ -23,6 +23,25 @@
 
 ---
 
+## [Unreleased] - 2026-08-26
+
+### ai_cli API 前缀统一 + 终端「后台日志」界面（示例）
+
+**Changed**
+
+- **训练接口迁移 `/tools/*` → `/api/*`**：`POST /tools/train_models`（提交）与 `GET /tools/train_models_log?since=N`（拉取日志）统一改为同一路径 `POST/GET /api/train_models`（方法区分语义）。涉及服务端路由注册（`src/server/server_http.cpp`）、日志标签、终端前端调用 URL（`src/frontend/frontend.cpp`）及注释（`server_http.h` / `training_parser.h` / `frontend.h`）
+- **web 界面（`res/main.html`）保持不变**：仅服务端路由与终端前端适配，Web 端既有页面不受影响
+
+**Added**
+
+- **终端「后台日志」页**：`run_frontend` 菜单新增第 7 项「后台日志」，`frontend_view_backend_logs()` 以全屏终端日志面板轮询 `GET /api/logs` 实时渲染服务端日志环；日志级别（DEBUG/INFO/WARN/ERROR）映射为终端着色；仅内容变化时重绘避免闪烁
+
+**Fixed**
+
+- 遗留旧路径引用清理：`docs/API.md`、`README.md` 中 `/tools/train_models(_log)` 均已改为 `/api/train_models`
+
+---
+
 ## [1.14.20] - 2026-08-25
 
 ### 🧩 ai_cli 前后端职责划分与模块化拆分（示例）

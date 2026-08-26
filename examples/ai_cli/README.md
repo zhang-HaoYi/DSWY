@@ -34,8 +34,10 @@
 | 训练参数持久化 | ✅ 已实现 | 配置自动保存至 `res/train_models.config`，下次进入自动加载 |
 | 前后端职责划分 | ✅ 已重构 | 前端只读+只发送；性能监控转移服务端，经 `GET /api/sysinfo` 定时缓存 |
 | 系统性能监控 | ✅ 服务端化 | 采集从前端迁至服务端定时采集线程，前端轮询取回，不再自执行系统命令 |
-| 训练回传数据源 | ✅ 已修复 | 前端网络/进度/实时日志统一消费 `GET /tools/train_models_log` 响应的 `current{}` 与 `logs[]` |
+| 训练回传数据源 | ✅ 已修复 | 前端网络/进度/实时日志统一消费 `GET /api/train_models` 响应的 `current{}` 与 `logs[]` |
 | 训练日志表驱动解析 | ✅ 已重构 | 每个 tool 一张解析 map（正文特征→事件令牌），支持 network/batch/epoch/耗时规范化字段 |
+| 后台日志页 | ✅ 已新增 | 终端前端新增「后台日志」界面，轮询 `GET /api/logs` 实时渲染服务端日志环（按级别着色） |
+| API 前缀统一 | ✅ 已重构 | 训练接口由 `/tools/*` 迁移至 `/api/*`：`POST/GET /api/train_models`（提交/取日志） |
 
 ---
 
@@ -137,7 +139,7 @@ cmake --build build --config Release --target ai_cli
 
 ### 模型训练
 
-**POST `/tools/train_models`** — 提交训练任务（互斥：同一时间仅一个任务）
+**POST `/api/train_models`** — 提交训练任务（互斥：同一时间仅一个任务）
 
 请求体（缺省字段使用默认值）：
 ```json
@@ -153,7 +155,7 @@ cmake --build build --config Release --target ai_cli
 成功返回 `200`：`{"task_id":1,"status":"started","model":"mlp"}`
 已有任务时返回 `409`：`{"error":true,"code":"TRAIN_BUSY","message":"..."}`
 
-**GET `/tools/train_models_log?since=N`** — 增量获取训练结构化状态（实时广播）
+**GET `/api/train_models?since=N`** — 增量获取训练结构化状态（实时广播）
 
 响应：
 ```json
@@ -180,8 +182,8 @@ cmake --build build --config Release --target ai_cli
 | POST | `/api/chat` | LLM 对话（模拟） |
 | POST | `/api/tts` | 语音合成（模拟） |
 | GET | `/api/logs?level=INFO,WARN` | 日志查询 |
-| POST | `/tools/train_models` | 提交训练任务 |
-| GET | `/tools/train_models_log?since=N` | 训练原始行 + 结构化 `current{}`（前端监控页数据源） |
+| POST | `/api/train_models` | 提交训练任务（同一路径，POST 语义） |
+| GET | `/api/train_models?since=N` | 训练原始行 + 结构化 `current{}`（前端监控页数据源） |
 | POST | `/shutdown` | 关闭后端 |
 
 完整字段契约见 [docs/API.md](docs/API.md)。
@@ -270,7 +272,8 @@ build/bin/Release/
 - **训练任务互斥**：`TrainingState.running` 标志 + 全局互斥锁，保证同一时间仅一个训练任务
 - **训练 IPC**：服务端定位 `tools/train_models(.exe)` → `ProcessPipe` 拉起 → 输出回调残尾缓冲 → 表驱动解析 → 写回线程安全状态库
 - **表驱动日志解析**：每个 tool 注册一张「正文特征→事件令牌」解析 map，主解析器查表路由（network/batch/epoch/耗时规范化字段）
-- **实时回传**：前端轮询 `GET /tools/train_models_log?since=N`，消费响应中的 `logs[]` 与 `current{}`（网络/进度数据源）
+- **实时回传**：前端轮询 `GET /api/train_models?since=N`，消费响应中的 `logs[]` 与 `current{}`（网络/进度数据源）
+- **后台日志**：终端前端「后台日志」页轮询 `GET /api/logs`，实时渲染服务端日志环（按级别着色）
 - **前端退出策略**：默认退出自动关闭后端；`--persist` / 菜单切换可保留后端常驻
 
 ---

@@ -123,7 +123,9 @@
 
 ## 5. 训练任务接口
 
-### POST `/tools/train_models` — 提交训练任务
+> 提交与实时拉取共享同一路径 `POST/GET /api/train_models`（方法区分：POST=提交，GET=取日志）。
+
+### POST `/api/train_models` — 提交训练任务
 
 | 项 | 说明 |
 |----|------|
@@ -159,7 +161,7 @@
 | `409` | 已有任务 | `{"error":true,"code":"TRAIN_BUSY","message":"已有训练任务正在执行，请等待其完成"}` |
 | `409` | 工具不可用 | `{"error":true,"code":"TRAIN_UNAVAILABLE","message":"训练工具不可用、损坏或已有任务在执行"}` |
 
-### GET `/tools/train_models_log` — 实时获取训练回传（原始行 + 结构化状态）
+### GET `/api/train_models` — 实时获取训练回传（原始行 + 结构化状态）
 
 | 项 | 说明 |
 |----|------|
@@ -236,9 +238,10 @@
 
 ```
 前端进程(run_frontend)                服务端进程(run_server)
-   │  POST /tools/train_models (提交配置)        │  拉起 tools/train_models.exe
-   │  GET  /tools/train_models_log?since=N ◀─────│  原始行 + current{} 回传
+   │  POST /api/train_models (提交配置)          │  拉起 tools/train_models.exe
+   │  GET  /api/train_models?since=N ◀───────────│  原始行 + current{} 回传
    │  GET  /api/sysinfo (轮询) ◀─────────────────│  定时采集缓存
+   │  GET  /api/logs (后台日志轮询) ◀────────────│  服务端日志环（终端「后台日志」页）
    └─────────────────────────────────────────────┘
 ```
 
