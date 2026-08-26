@@ -34,7 +34,11 @@
 
 **Added**
 
-- **终端「后台日志」页**：`run_frontend` 菜单新增第 7 项「后台日志」，`frontend_view_backend_logs()` 以全屏终端日志面板轮询 `GET /api/logs` 实时渲染服务端日志环；日志级别（DEBUG/INFO/WARN/ERROR）映射为终端着色；仅内容变化时重绘避免闪烁
+- **终端「后台日志」页**：`run_frontend` 菜单新增第 7 项「后台日志」，`frontend_view_backend_logs()` 以全屏终端日志面板轮询 `GET /api/logs` 实时渲染服务端日志环；日志级别（DEBUG/INFO/WARN/ERROR）映射为终端着色；增量追加新行并自动滚动
+
+**Fixed**
+
+- **后台日志滚动刷新**：原实现每次轮询 `clear()`+全量重刷，导致滚动位置被重置、视觉上退化为单行原地更新；改为与已展示行尾缀比对、仅增量追加新日志行并依赖自动滚动翻页
 
 **Fixed**
 

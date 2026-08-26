@@ -389,8 +389,8 @@ void frontend_view_backend_logs(uint16_t port) {
     log_cv->set_show_line_numbers(false);
     panel.add_child(log_cv);
 
-    // 上次渲染内容（仅在有变化时重绘，避免逐帧闪烁）
-    std::vector<BackendLogLine> last_lines;
+    // 已展示行的最新快照（用于与下次轮询取回的全量做增量对比，仅追加新行以保持滚动）
+    std::vector<BackendLogLine> shown;
 
     auto frame_start = std::chrono::steady_clock::now();
     bool exit = false;
@@ -414,16 +414,25 @@ void frontend_view_backend_logs(uint16_t port) {
         log_cv->set_bounds({content.x + 1, content.y + 1,
                            content.width - 2, content.height - 2});
 
-        // 有变化才重绘日志内容
+        // 增量追加：与已展示行的尾缀对比，仅把新增日志行追加到末尾，依赖自动滚动翻页
+        //（不做 clear()+全量重刷，否则滚动位置被重置、视觉上退化为单行原地更新）
         std::vector<BackendLogLine> cur;
         {
             std::lock_guard<std::mutex> lk(g_backlog_mtx);
             cur = g_backlog_lines;
         }
-        if (cur != last_lines) {
-            log_cv->clear();
-            for (const auto& ln : cur) log_cv->append(ln.text, ln.level);
-            last_lines = std::move(cur);
+        if (!cur.empty()) {
+            // 从尾部找出与已展示行的公共后缀，前缀即服务端新增的日志
+            size_t match = 0;
+            size_t m = (std::min)(shown.size(), cur.size());
+            while (match < m && shown[shown.size() - 1 - match] == cur[cur.size() - 1 - match])
+                ++match;
+            size_t newCount = cur.size() - match;
+            if (newCount > 0) {
+                for (size_t i = 0; i < newCount; ++i)
+                    log_cv->append(cur[i].text, cur[i].level);
+                shown = cur;   // 记录最新已展示全量，供下轮算增量
+            }
         }
 
         panel.update(delta_ms);
