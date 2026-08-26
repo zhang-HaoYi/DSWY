@@ -26,6 +26,7 @@ endif()
 # ==============================================================================
 add_library(mylib_ui_terminal STATIC
     Terminal/console_writer.cpp
+    Terminal/ansi_optimizer.cpp
 )
 
 target_include_directories(mylib_ui_terminal

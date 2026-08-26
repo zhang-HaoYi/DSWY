@@ -19,6 +19,14 @@ mylib_add_executable(
 )
 add_test(NAME test_console_writer COMMAND test_console_writer)
 
+# ANSI 转义序列优化器测试
+mylib_add_executable(
+    NAME test_ansi_optimizer
+    SOURCES test_ansi_optimizer.cpp
+    DEPENDS ui_terminal debug_test
+)
+add_test(NAME test_ansi_optimizer COMMAND test_ansi_optimizer)
+
 # 终端 UI 控件测试（重构后使用 debug::test 框架）
 mylib_add_simple_test(test_terminal_spinner  debug_test message)
 mylib_add_simple_test(test_terminal_list_view  debug_test message)
