@@ -44,6 +44,13 @@ public:
     terminal_console_output() = default;
     explicit terminal_console_output(const rect& r) { set_bounds(r); }
 
+    // 让内部滚动条感知视口尺寸：否则其 bounds 高度为 0，
+    // scroll_to_bottom 会把滚动量钳到全文高度（首行越界→visible_h=0→整页空白/黑屏）
+    void set_bounds(const rect& r) override {
+        terminal_widget::set_bounds(r);
+        scroll_.set_bounds(r);
+    }
+
     // ===== 日志操作 =====
 
     void append(const std::string& text, log_level level = log_level::info) {
@@ -144,14 +151,33 @@ public:
                 cvs.draw_text(b.x, line_y, num, pal.dim, pal.bg);
             }
 
-            // 日志文本
-            int max_chars = b.width - line_num_width;
-            cvs.draw_text_bounded(b.x + line_num_width, line_y, max_chars,
+            // 日志文本（右侧预留一列给滚动条，避免被滚动条覆盖）
+            int has_scrollbar = scroll_.content_height() > b.height ? 1 : 0;
+            int max_chars = b.width - line_num_width - has_scrollbar;
+            cvs.draw_text_bounded(b.x + line_num_width, line_y,
+                                  (std::max)(0, max_chars),
                                   line.text, fg, pal.bg);
         }
 
-        // 滚动条
-        scroll_.render(cvs);
+        // 手动绘制右缘滚动条（不调用 scroll_.render：它会整区清填充，抹掉下方日志文本）
+        if (scroll_.content_height() > b.height) {
+            int track_h = b.height;
+            int thumb_h = (std::max)(1, static_cast<int>(
+                static_cast<long long>(track_h) * std::min(track_h, scroll_.content_height()) /
+                scroll_.content_height()));
+            int max_sy = (std::max)(0, scroll_.content_height() - track_h);
+            int thumb_y = max_sy > 0
+                ? static_cast<int>(static_cast<long long>(scroll_.scroll_y()) *
+                                   static_cast<long long>(track_h - thumb_h) / max_sy)
+                : 0;
+            int sx = b.x + b.width - 1;
+            for (int yy = 0; yy < track_h; ++yy) {
+                bool is_thumb = yy >= thumb_y && yy < thumb_y + thumb_h;
+                cvs.set_cell(sx, b.y + yy,
+                             cell{is_thumb ? U'\u2588' : U'\u2502',
+                                  is_thumb ? pal.accent : pal.dim, pal.bg});
+            }
+        }
     }
 
     // ===== 键盘事件 =====
