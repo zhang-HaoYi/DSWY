@@ -11,6 +11,7 @@
 #include "types.h"
 #include "color.h"
 #include "canvas.h"
+#include "theme.h"
 #include "primitives.h"
 #include "i18n.h"
 #include "text_utils.h"
@@ -154,12 +155,19 @@ public:
     }
 
     // ---- 画布工厂 ----
+    // 创建画布时默认带当前主题背景色，实现「主题色传递」：
+    // 否则画布默认背景透明，露出终端原生底色，与主题/控件背景不一致
 
-    canvas create_canvas(int width, int height) { return canvas(width, height); }
-    canvas create_canvas(const size& sz) { return canvas(sz); }
+    canvas create_canvas(int width, int height) {
+        return canvas(width, height, terminal_theme_manager::instance().palette().bg);
+    }
+    canvas create_canvas(const size& sz) {
+        return canvas(sz.width, sz.height, terminal_theme_manager::instance().palette().bg);
+    }
 
     canvas create_full_screen_canvas() {
-        return canvas(get_terminal_width(), get_terminal_height());
+        return canvas(get_terminal_width(), get_terminal_height(),
+                      terminal_theme_manager::instance().palette().bg);
     }
 
     // ---- 终端尺寸 ----

@@ -187,7 +187,7 @@ private:
     int selected_index_ = 0;
     int scroll_offset_ = 0;
     bool restored_ = false;
-    terminal::terminal_color bg_color_;
+    terminal::terminal_color bg_color_ = terminal::terminal_theme_manager::instance().palette().bg;
     terminal::canvas cvs_;      // 复用画布：跨帧差异渲染，避免每次按键整幅重绘
     int cvs_width_ = 0;         // 当前画布尺寸（用于终端 resize 时重建）
     int cvs_height_ = 0;
