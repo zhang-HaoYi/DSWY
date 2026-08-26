@@ -42,6 +42,7 @@ set(MYLIB_ALL_TARGETS
     mylib_ui_sdl2
     mylib_ui_rhi
     mylib_ui_core
+    mylib_ui_terminal
     mylib
 )
 

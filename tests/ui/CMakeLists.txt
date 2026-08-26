@@ -11,6 +11,14 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/ui")
 # 终端 UI 测试
 mylib_add_simple_test(test_terminal_ui debug_test message)
 
+# 跨平台控制台写入器测试
+mylib_add_executable(
+    NAME test_console_writer
+    SOURCES test_console_writer.cpp
+    DEPENDS ui_terminal debug_test
+)
+add_test(NAME test_console_writer COMMAND test_console_writer)
+
 # 终端 UI 控件测试（重构后使用 debug::test 框架）
 mylib_add_simple_test(test_terminal_spinner  debug_test message)
 mylib_add_simple_test(test_terminal_list_view  debug_test message)
