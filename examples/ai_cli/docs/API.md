@@ -151,6 +151,8 @@
 }
 ```
 
+> **说明（`train_models` 工具侧处理）**：`device` 取值支持 `cpu` / `rhi-gl` / `rhi-dx`，工具侧会把 `rhi-dx` 归一化为训练器契约要求的 `rhi-dx12`；`model_format` 取值支持 `json` / `binary` / `onnx` / `pytorch` / `all`（缺省 `auto` 按模型自动路由）。
+
 | 响应码 | 场景 | 示例 |
 |--------|------|------|
 | `200` | 启动成功 | `{"task_id":1,"status":"started","model":"yolov8","model_category":"yolov8"}` |

@@ -72,7 +72,7 @@ cmake --build build --config Release --target ai_cli
 
 ### 2a. 训练参数持久化
 
-配置的训练参数会自动保存至 `res/train_models.config`（JSON 格式），下次进入训练配置时自动加载上次的值，无需从头配置。`device` 参数提供选择列表（`cpu` / `rhi-gl` / `rhi-dx`），无需手动输入。
+配置的训练参数会自动保存至 `res/train_models.config`（JSON 格式），下次进入训练配置时自动加载上次的值，无需从头配置。`device` 参数提供选择列表（`cpu` / `rhi-gl` / `rhi-dx`），无需手动输入——工具侧会把 `rhi-dx` 归一化为训练器契约要求的 `rhi-dx12`。
 
 ### 3. 退出策略
 
@@ -95,6 +95,15 @@ cmake --build build --config Release --target ai_cli
 ## 模型训练子工具（tools/train_models）
 
 `tools/train_models.cpp` 为独立命令行训练工具，由服务端通过 `ProcessPipe` 拉起调用，也可独立运行。
+
+该工具是 `AI/network` 黑盒训练器（`full_trainer`）的命令行封装，训练入口统一为
+`AI::network::network::train_from_config(config)`（`full_trainer::run` 的纯转发封装，与 `tests/ai/test_yolov8.cpp` 对齐）。
+
+### 运行约束
+
+- **图像下载强制开启**：数据集以 NDJSON 提供图像地址，`run_training` 内无条件将 `download_images` 置 `true`——避免关闭时加载数据集不下载照片，导致训练无数据可依。
+- **设备名归一化**：计算设备支持 `cpu` / `rhi-gl` / `rhi-dx`。工具侧将前端下拉提供的 `rhi-dx` 统一归一化为训练器契约要求的 `rhi-dx12`（覆盖前端 / JSON / CLI 全部来源），避免因"未知设备"导致训练失败。
+- **保存格式（model-format）**：`json` / `binary` / `onnx` / `pytorch` / `all`，缺省 `auto`（由训练器按模型自动路由）。
 
 ### 命令行参数（均含合理默认值）
 

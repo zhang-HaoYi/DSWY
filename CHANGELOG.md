@@ -7,6 +7,22 @@
 
 ---
 
+## [Unreleased] - 2026-08-26
+
+### ai_cli train_models 训练入口统一与适配性修复（示例）
+
+**Changed**
+
+- **训练入口统一**：`examples/ai_cli/tools/train_models.cpp` 的 `run_training` 调用点改为 `AI::network::network::train_from_config(config)`（`full_trainer::run` 的纯转发封装），与 `tests/ai/test_yolov8.cpp` 对齐
+
+**Fixed**
+
+- **device 归一化**：`run_training` 内新增 `if (config.device == "rhi-dx") config.device = "rhi-dx12"`，解决前端下拉的 `rhi-dx` 与训练器契约 `rhi-dx12` 不一致导致 `init_device` 报"未知设备"训练失败（覆盖前端 / JSON / CLI 全部来源）
+- **model_format 配置分支补 onnx**：`load_config_from_file` 解析新增 `else if (fmt_str == "onnx") cfg.model_format = save_format::ONNX`，使 JSON 侧 json/binary/onnx/pytorch/all 与 CLI 分支完全对齐（此前缺 onnx 会静默落 AUTO）
+- **download_images 强制开启**：`run_training` 内无条件置 `true`，规避 NDJSON 数据集加载时不下载图像导致训练无数据
+
+---
+
 ## [1.14.20] - 2026-08-25
 
 ### 🧩 ai_cli 前后端职责划分与模块化拆分（示例）

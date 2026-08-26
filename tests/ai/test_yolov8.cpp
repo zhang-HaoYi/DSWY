@@ -33,11 +33,12 @@
 
 // 默认配置
 //static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
-static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
+//static const std::string DEFAULT_NDJSON = "E:\\下载\\4.ndjson";
+static const std::string DEFAULT_NDJSON = "E:\\下载\\apple-forked-on-8-25-2026coco.ndjson";
 //static const std::string DEFAULT_NDJSON = "E:\\下载\\puss-anime.ndjson";
 static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
-static const int DEFAULT_EPOCHS = 3;
-static const int DEFAULT_BATCH_SIZE = 16;
+static const int DEFAULT_EPOCHS = 10;
+static const int DEFAULT_BATCH_SIZE = 20;
 
 // ── 测试夹具：YOLOv8 训练配置 ──
 class yolov8_fixture : public debug::test::test_fixture {
@@ -69,7 +70,7 @@ protected:
         cfg.learning_rate = 0.01f;      // 官方标准学习率
         cfg.warmup_epochs = 3;         // warmup
         cfg.grad_clip_norm = 7000.0f;    // 梯度裁剪阈值
-        cfg.validation_freq = 10;
+        cfg.validation_freq = 1;
         cfg.val_images = 4;
         cfg.download_images = true;
         cfg.cosine_annealing=true; // 余弦退火

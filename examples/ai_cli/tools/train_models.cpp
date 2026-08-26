@@ -129,6 +129,7 @@ static bool load_config_from_file(const std::string& path,
     std::string fmt_str = str("model_format", "auto");
     if (fmt_str == "json")       cfg.model_format = AI::network::api::save_format::JSON;
     else if (fmt_str == "binary")   cfg.model_format = AI::network::api::save_format::BINARY;
+    else if (fmt_str == "onnx")      cfg.model_format = AI::network::api::save_format::ONNX;
     else if (fmt_str == "pytorch")  cfg.model_format = AI::network::api::save_format::PYTORCH;
     else if (fmt_str == "all")      cfg.model_format = AI::network::api::save_format::ALL;
     else                            cfg.model_format = AI::network::api::save_format::AUTO;
@@ -137,9 +138,16 @@ static bool load_config_from_file(const std::string& path,
 }
 
 /**
- * @brief 训练主流程（调用黑盒训练器 full_trainer::run）
+ * @brief 训练主流程（经 network::train_from_config 转发到黑盒训练器 full_trainer::run）
  */
-static int run_training(const AI::network::api::full_training_config& config) {
+static int run_training(AI::network::api::full_training_config config) {
+    // 图像下载强制开启：数据集以 NDJSON 提供图像地址，若关闭则加载数据集不下载照片，训练无数据可依
+    config.download_images = true;
+
+    // 设备名归一化：前端下拉提供的 "rhi-dx" 与训练器契约 "rhi-dx12" 不一致，统一到标准名
+    // （覆盖前端/json/CLI 全部来源，避免 init_device 因"未知设备"导致训练失败）
+    if (config.device == "rhi-dx") config.device = "rhi-dx12";
+
     // 输出训练开始信息（保持结构化日志格式）
     std::cout << TAG_START << json_object({
         str_field("model", config.model_name),
@@ -153,8 +161,8 @@ static int run_training(const AI::network::api::full_training_config& config) {
         str_field("yaml", config.yaml_path)
     }) << std::endl;
 
-    // 调用黑盒训练器
-    auto result = AI::network::api::full_trainer::run(config);
+    // 调用黑盒训练器（network::train_from_config 为 full_trainer::run 的转发封装）
+    auto result = AI::network::network::train_from_config(config);
 
     if (!result.success) {
         std::cout << TAG_ERROR << json_object({
