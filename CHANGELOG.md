@@ -69,6 +69,8 @@
 - **修复 MES 输出回调失效（核心 message 模块）**：`print.cpp` 的 `set_output_callback` 与 `get_output_callback` 各自声明独立局部 static，设与读不是同一变量→回调从未触发、日志环收不到任何 `LOG_*` 输出（此前 `/api/logs` 只有手动 `g_log_ring.add` 的 boot 一条）。改为同一文件级 static；后台日志用 `message` 系统、经全局回调追加进 logs 环的机制自此真正生效
 - **后台日志背景色**：`cvs.clear` 由硬编码 `opencode::bg`(黑) 改为实际主题调色板 `panel.palette().bg`，与主题灰背景一致
 - **主题背景传播到画布（terminal_ui）**：修复「主题色未传递」——`terminal_ui_manager::create_canvas`/`create_full_screen_canvas` 创建画布时默认带当前主题背景色，`interactive_menu` 默认底色取 `theme_manager.palette().bg`；后台日志页与菜单等终端 UI 统一用主题底色（默认 opencode 近黑），不再各自透明/硬编码不一致
+- **修复优化渲染丢失主题色**：`canvas::render_segment_optimized` 对普通单元格(flags=0)也调用 `append_style(0)`，输出 `\033[0m` 把刚设置的主题前景/背景复位成终端默认 → 主题色整体失效。改为仅在样式标志变化时才输出 style 序列，与旧差异渲染路径一致
+- **ai_cli/终端测试补链 `mylib_ui_terminal`**：console_writer/ansi_optimizer 拆入静态库后，ai_cli 与 test_terminal_html(_visual) 未链接该库导致 `LNK2001` 无法解析符号；补上链接依赖
 
 **Fixed**
 

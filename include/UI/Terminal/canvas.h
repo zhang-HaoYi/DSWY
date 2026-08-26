@@ -871,6 +871,10 @@ private:
         optimizer_.append_raw(ansi::reset);
         append_bg_opt(default_bg_);
 
+        // 仅在样式标志真正变化时才发 style 序列：普通单元格(flags=0)若也发 append_style(0)，
+        // 会输出 \033[0m 把刚设的主题前景/背景整体复位成终端默认，导致主题色丢失
+        cell_flags current_flags = cell_flags::none;
+
         for (int x = x_start; x < x_end; ++x) {
             const cell& c = buffer_[static_cast<size_t>(y) * width_ + x];
 
@@ -880,8 +884,11 @@ private:
             // 背景色：仅非默认非透明时输出
             append_bg_opt(c.background);
 
-            // 样式标志
-            append_style_opt(c.flags);
+            // 样式标志（仅变化时输出，避免 \033[0m 复位冲掉主题色）
+            if (c.flags != current_flags) {
+                append_style_opt(c.flags);
+                current_flags = c.flags;
+            }
 
             // 宽字符占位列（U'\0'）不额外输出字符：主字符在终端已占满 2 列
             if (c.character != U'\0') {

@@ -49,6 +49,7 @@ target_link_libraries(ai_cli PRIVATE
     mylib_file
     mylib_parser
     mylib_runtime
+    mylib_ui_terminal
 )
 
 # MSVC 下单文件较大，启用 /bigobj 避免对象文件格式限制

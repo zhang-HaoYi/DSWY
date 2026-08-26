@@ -51,7 +51,7 @@ add_test(NAME test_ui_widget_tree COMMAND test_ui_widget_tree)
 mylib_add_executable(
     NAME test_terminal_html
     SOURCES test_terminal_html.cpp
-    DEPENDS ui_core message debug_test
+    DEPENDS ui_core ui_terminal message debug_test
 )
 add_test(NAME test_terminal_html COMMAND test_terminal_html)
 
@@ -59,7 +59,7 @@ add_test(NAME test_terminal_html COMMAND test_terminal_html)
 mylib_add_executable(
     NAME test_terminal_html_visual
     SOURCES test_terminal_html_visual.cpp
-    DEPENDS ui_core message debug_test
+    DEPENDS ui_core ui_terminal message debug_test
 )
 add_test(NAME test_terminal_html_visual COMMAND test_terminal_html_visual)
 
