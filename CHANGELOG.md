@@ -34,6 +34,7 @@
 
 - **full_trainer 头/源分离**：`network.h` 中 full_trainer 全部方法实现（`load_dataset`/`build_network`/`run`/`train_loop`/`generate_mlp_synthetic_data`/`train_loop_mlp`/`run_validation`）迁移至新文件 `src/ai_network/api/full_trainer.cpp`（去掉 `inline`，保留完整签名），`network.h` 原位置替换为迁移说明注释
 - **CMake 登记**：`src/ai_network/CMakeLists.txt` 的 `add_library` 追加 `api/streaming_dataset.cpp` 与 `api/full_trainer.cpp`
+- **streaming_dataset 头/源分离 + split 支持**：`streaming_dataset.h` 由 header-only 改为纯声明，实现迁移至 `src/ai_network/api/streaming_dataset.cpp`；`coco_image_entry` 新增 `split` 字段（train/val/test/空）；`load_from_ndjson`/`load_coco` 新增 `split_filter` 参数（空串=不过滤返回全部）；新增 `count_splits(coco_path)` 返回 `std::map<std::string,size_t>` 统计各 split 图像数（供训练器判断 val/test 划分）
 - **类型层扩展（training_types.h / full_trainer.h）**：`full_train_result` 新增 `test_loss`（默认 -1）；`training_history` 新增 `test_loss` 向量并在 `to_csv` 中增加 `test_loss` 列（val_accuracy 之后、learning_rate 之前）；`full_training_config` 新增 `run_test`（默认 true）
 - **修复 add_epoch 级联 bug**：原调用把 val_loss 误填到 train_acc 参数位且 val_l 传 -1 导致 history.val_loss 永远为空；修正为 train_acc=0.0f（YOLO 无 accuracy）、val_l 正确传验证损失（验证轮传 val_result.val_loss，非验证轮传 last_val_loss）
 - **修复 CSV 级联 bug**：训练日志表头 13 列 vs 写入 10 列不匹配，补全 `val_backend`/`val_saved_images`/`val_labels` 三列，并新增 `test_loss` 列（训练期间 -1 占位）
@@ -42,6 +43,8 @@
 - **修复 train_loop 中 load_from_ndjson 参数误用**：原调用将 `max_samples` 误传为 `split_filter` 参数，修正为 `load_from_ndjson(dataset_path, "", max_samples)`（训练集保持全量）
 - ✅ 编译验证通过：`mylib_ai_network.lib`、`test_ai_network.exe`、`ai_cli.exe`、`train_models.exe`（Release / MSVC）
 - **NDJSON 无 split 字段自动分流**：`ndjson_converter` 解析后若检测不到任何 split 字段，样本数 ≥30 时用固定 seed 42 打乱后按 7/1/2 划分 train/val/test 并写入 COCO `images[].split`（下游 val/test 分流逻辑复用，零改动）；样本数 <30 时不划分，保持全量并沿用现有 fallback（全量训练 + 随机抽全量验证 + 无 test）；带 split 字段的数据集不受影响
+- **训练集仅用 train split**：`train_loop` 优先按 `count_splits` 检测 `"train"` 划分，存在则 `load_from_ndjson(path,"train",max_samples)` 仅加载 train 照片训练（val/test 隔离，不混入训练）；无 split 字段（小数据集）回退全量；`load_coco` 加载完成后日志追加各 split 照片数（`COCO 加载完成: {} 张图像，{}张train，{}张val，{}张test`）
+- **自动分流日志格式**：触发自动分流时输出 `<AI_ndjson>未检测到分流标签，自动分流，{}张train，{}张val，{}张test。`
 
 ---
 

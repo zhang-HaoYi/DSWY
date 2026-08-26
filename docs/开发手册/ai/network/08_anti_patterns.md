@@ -498,3 +498,6 @@ for (int epoch = 0; epoch < 100; ++epoch) {
 5. [ ] 训练配置默认值与文档一致？
 6. [ ] GPU 路径和 CPU 路径输出数值一致（精度 ε < 1e-5）？
 7. [ ] `eval()` / `train()` 模式切换了所有相关层？
+8. [ ] 数据集带 split 划分时，训练集仅加载 `split=="train"` 的样本（val/test 隔离，避免数据泄漏进训练集）？
+9. [ ] 新增的 `full_training_config` 字段（如 `run_test`）与 `full_train_result`/`training_history` 新增指标（如 `test_loss`）在 `to_csv` 输出与序列化中均已处理？
+10. [ ] `load_from_ndjson`/`load_coco` 使用 `split_filter` 时，空串=不过滤、非空=精确匹配的语义与调用方一致？

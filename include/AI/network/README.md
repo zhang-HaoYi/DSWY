@@ -85,6 +85,7 @@ network/
     ├── trainer.h          # 训练器与训练配置
     ├── inference.h        # 推理器与推理配置
     ├── data_loader.h      # 数据加载器（仿 PyTorch DataLoader）
+    ├── streaming_dataset.h # 流式数据集（按需加载+LRU缓存，支持按 split 字段过滤；头/源分离，实现见 src/ai_network/api/streaming_dataset.cpp）
     ├── model_io.h         # 模型序列化（头/源分离后 557 行）
     ├── model_config_loader.h # 模型配置加载器（YAML→model_config，核心层）
     ├── metrics.h          # 性能指标
@@ -799,7 +800,7 @@ model.load("my_model.json");
 
 ## 黑盒式统一训练 API（推荐）
 
-`network::train_from_config()` 提供一站式训练入口，调用者只需传入配置，网络内部自动完成数据加载、网络构建、训练循环、验证、模型保存、损失曲线生成等全部流程。
+`network::train_from_config()` 提供一站式训练入口，调用者只需传入配置，网络内部自动完成数据加载、网络构建、训练循环、验证、测试集评估、模型保存、损失曲线生成等全部流程。数据集按 COCO `images[].split` 字段（train/val/test）自动分流：**训练集仅用 train 划分**（无 split 时回退全量）；**验证优先用 val 划分**（无 val 时随机抽全量 fallback）；训练完成后按 `run_test` 在 **test 划分**上流式分批评估（无 test 时跳过，`test_loss=-1`）。NDJSON 未标注 split 且样本数 ≥30 时自动按 7/1/2 划分写入 split 字段。
 
 ```cpp
 #include "AI/network/api/network.h"
@@ -826,6 +827,7 @@ if (result.success) {
     std::cout << "最终损失: " << result.final_loss << std::endl;
     std::cout << "最佳损失: " << result.best_loss
               << " (epoch " << result.best_epoch + 1 << ")" << std::endl;
+    std::cout << "测试集损失: " << result.test_loss << std::endl;  // -1=未执行测试
     std::cout << "模型路径: " << result.model_path << std::endl;
 }
 ```
@@ -842,7 +844,8 @@ if (result.success) {
 | `batch_size` | int | 16 | 批次大小 |
 | `learning_rate` | float | 0.001 | 学习率 |
 | `validation_freq` | int | 5 | 验证间隔（每N轮），0=不验证 |
-| `val_images` | int | 0 | 验证图片数量，0=自动随机抽取 |
+| `val_images` | int | 0 | 验证图片数量，0=自动随机抽取（存在 val split 时取 val 图像数 10%，上限 10） |
+| `run_test` | bool | true | 训练完成后是否运行测试集评估（无 test split 时自动跳过，test_loss=-1） |
 | `download_images` | bool | true | 是否下载远程图像 |
 | `max_samples` | int | 0 | 最大训练样本数，0=不限制 |
 
@@ -968,6 +971,16 @@ A: 继承 `layer_base` 类并实现：
 5. **编译要求**：需要 C++20 标准，CMake 3.20+，以及 nlohmann/json 库
 
 ## 更新日志
+
+### v2.9 (2026-08-25) — full_trainer 头/源分离 + 训练 val/test 分流 + NDJSON 自动分流
+- **full_trainer 头/源分离**：`network.h` 中 full_trainer 全部方法实现（`load_dataset`/`build_network`/`run`/`train_loop`/`generate_mlp_synthetic_data`/`train_loop_mlp`/`run_validation`）迁移至新文件 `src/ai_network/api/full_trainer.cpp`（去 inline，保留完整签名），原位置替换为迁移说明注释；CMakeLists 登记 `api/streaming_dataset.cpp` + `api/full_trainer.cpp`
+- **streaming_dataset 头/源分离 + split 支持**：`streaming_dataset.h` 改纯声明，实现迁移至 `src/ai_network/api/streaming_dataset.cpp`；`coco_image_entry` 新增 `split` 字段；`load_from_ndjson`/`load_coco` 新增 `split_filter` 参数（空串=不过滤）；新增 `count_splits()` 统计各 split 图像数
+- **类型扩展（training_types.h / full_trainer.h）**：`full_train_result::test_loss`（-1=未执行）；`training_history::test_loss` + `to_csv` 新增 test_loss 列；`full_training_config::run_test`（默认 true）
+- **修复**：add_epoch 级联 bug（val_loss 误填 train_acc 参数位致 history.val_loss 永远为空）；CSV 表头 13 列 vs 写入 10 列不匹配（补全 `val_backend`/`val_saved_images`/`val_labels` + 新增 test_loss 列）
+- **val 分流**：`run_validation` 存在 `split=="val"` 时仅从 val 图像抽样（val_count 默认取 val 图像数 10% 上限 10），无 val 保留随机抽全量 fallback
+- **test 评估**：训练完成后 `run_test=true` 且存在 `split=="test"` 时流式加载 + 分批推理计算 `test_loss`，写入 result/history；无 test 或 run_test=false 时跳过（-1）
+- **NDJSON 自动分流**：`ndjson_converter` 无 split 字段且样本数 ≥30 时固定 seed 42 打乱按 7/1/2 划分 train/val/test 写入 COCO `images[].split`；<30 不划分走 fallback；触发日志 `<AI_ndjson>未检测到分流标签，自动分流，{}张train，{}张val，{}张test。`
+- **训练集仅用 train split**：`train_loop` 检测到 `"train"` 划分时仅加载 train 照片训练（val/test 隔离，不混入训练）；无 split（小数据集）回退全量；`load_coco` 加载完成后日志追加各 split 照片数（`COCO 加载完成: {} 张图像，{}张train，{}张val，{}张test`）
 
 ### v2.8 (2026-08-22) — 模型保存逻辑重构
 - **`.pt` 自包含化**：`yolov8_network::save_pytorch` 元数据内嵌 `model_config` 结构；`load_pytorch` 网络未构建时经 `init_from_config()` 就地重建（无需外部 YAML）。

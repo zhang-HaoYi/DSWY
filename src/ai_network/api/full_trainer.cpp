@@ -400,9 +400,19 @@ training_history full_trainer::train_loop(
     const std::filesystem::path& out_dir
 ) {
     // 流式数据集：按需加载+预处理，避免一次性加载全量图像到内存
-    // 训练集保持全量：split_filter 传空串不过滤；cfg.max_samples 作为 max_count 限制（0=不限制）
+    // 训练集：优先只用 train split（使 val/test 隔离，不参与训练）；
+    // 数据未标注 split（小数据集 fallback）时回退全量加载。
+    // cfg.max_samples 作为 max_count 限制（0=不限制）
+    std::string train_filter = "";
+    {
+        std::string dset_name = AI::network::api::dataset_paths::extract_dataset_name(cfg.dataset_path);
+        auto split_counts = AI::network::api::streaming_dataset::count_splits(
+            AI::network::api::dataset_paths::get_coco_annotations_path(dset_name));
+        auto it = split_counts.find("train");
+        if (it != split_counts.end() && it->second > 0) train_filter = "train";
+    }
     auto coco_imgs = AI::network::api::streaming_dataset::load_from_ndjson(
-        cfg.dataset_path, "", cfg.max_samples);
+        cfg.dataset_path, train_filter, cfg.max_samples);
     std::filesystem::path imgs_dir;
     {
         std::string dset_name = AI::network::api::dataset_paths::extract_dataset_name(cfg.dataset_path);

@@ -240,7 +240,7 @@ private:
             }
         }
 
-        print(MES::_inf, "数据集未标注 split，按 7/1/2 自动分流: train={}, val={}, test={}",
+        print(MES::_inf, "<AI_ndjson>未检测到分流标签，自动分流，{}张train，{}张val，{}张test。",
               n_train, n_val, n_test);
     }
 

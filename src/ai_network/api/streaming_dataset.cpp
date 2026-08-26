@@ -267,7 +267,15 @@ std::vector<coco_image_entry> streaming_dataset::load_coco(
         }
     }
 
-    print(MES::_inf, "COCO 加载完成: {} 张图像", images.size());
+    // 统计各 split 图像数，便于确认数据集划分
+    size_t n_train = 0, n_val = 0, n_test = 0;
+    for (const auto& img : images) {
+        if (img.split == "train") ++n_train;
+        else if (img.split == "val") ++n_val;
+        else if (img.split == "test") ++n_test;
+    }
+    print(MES::_inf, "COCO 加载完成: {} 张图像，{}张train，{}张val，{}张test",
+          images.size(), n_train, n_val, n_test);
     return images;
 }
 
