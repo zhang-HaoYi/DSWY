@@ -51,6 +51,10 @@ public:
         scroll_.set_bounds(r);
     }
 
+    // 滚轮/外部翻页：向上翻旧日志、向下翻新日志
+    void scroll_up(int n = 3) { scroll_.scroll_up(n); }
+    void scroll_down(int n = 3) { scroll_.scroll_down(n); }
+
     // ===== 日志操作 =====
 
     void append(const std::string& text, log_level level = log_level::info) {

@@ -414,29 +414,35 @@ void frontend_view_backend_logs(uint16_t port) {
         log_cv->set_bounds({content.x + 1, content.y + 1,
                            content.width - 2, content.height - 2});
 
-        // 增量追加：与已展示行的尾缀对比，仅把新增日志行追加到末尾，依赖自动滚动翻页
-        //（不做 clear()+全量重刷，否则滚动位置被重置、视觉上退化为单行原地更新）
+        // 增量追加：新日志由服务端追加在末尾，且日志环满(1000)时会从头部淘汰最旧日志，
+        // 故用「cur 前缀 == shown 尾缀」的最长匹配找出已展示的重叠块，新行 = cur 尾部剩余部分。
+        //（单纯前缀/后缀匹配在环回覆盖后会失效导致全量重刷）
         std::vector<BackendLogLine> cur;
         {
             std::lock_guard<std::mutex> lk(g_backlog_mtx);
             cur = g_backlog_lines;
         }
         if (!cur.empty()) {
-            // 从尾部找出与已展示行的公共后缀，前缀即服务端新增的日志
-            size_t match = 0;
-            size_t m = (std::min)(shown.size(), cur.size());
-            while (match < m && shown[shown.size() - 1 - match] == cur[cur.size() - 1 - match])
-                ++match;
-            size_t newCount = cur.size() - match;
+            size_t n = cur.size(), m = shown.size();
+            size_t L = 0;
+            for (size_t cand = (std::min)(n, m); cand > 0; --cand) {
+                bool ok = true;
+                for (size_t i = 0; i < cand; ++i) {
+                    if (cur[i] != shown[m - cand + i]) { ok = false; break; }
+                }
+                if (ok) { L = cand; break; }
+            }
+            size_t newCount = n - L;
             if (newCount > 0) {
                 for (size_t i = 0; i < newCount; ++i)
-                    log_cv->append(cur[i].text, cur[i].level);
+                    log_cv->append(cur[L + i].text, cur[L + i].level);
                 shown = cur;   // 记录最新已展示全量，供下轮算增量
             }
         }
 
         panel.update(delta_ms);
-        cvs.clear();
+        // 用主题背景清屏，避免未被控件覆盖的缝隙露出终端默认纯黑
+        cvs.clear(ui::terminal::colors::opencode::bg);
         panel.render(cvs);
         int w = (std::max)(0, term_w - 20);
         cvs.draw_text((std::max)(0, term_w - w) / 2, 0,
@@ -447,6 +453,19 @@ void frontend_view_backend_logs(uint16_t port) {
         auto ev = ui_man.poll_event_nowait();
         if (ev.type == ui::terminal::input_event::kind::key) {
             if (ev.key == '\x1b' || ev.key == 'q' || ev.key == 'Q') exit = true;
+        } else if (ev.type == ui::terminal::input_event::kind::mouse) {
+            const auto& me = ev.mouse;
+            bool left = (me.button & 1) != 0;
+            if (me.type == ui::terminal::terminal_mouse_event::kind::wheel) {
+                // 滚轮：向上翻旧日志 / 向下翻新日志
+                if (me.wheel_delta > 0) log_cv->scroll_up();
+                else                    log_cv->scroll_down();
+            } else if (me.type == ui::terminal::terminal_mouse_event::kind::press ||
+                       me.type == ui::terminal::terminal_mouse_event::kind::move) {
+                // 点击或按住拖动滚动条定位
+                log_cv->handle_mouse(me.x, me.y,
+                                     left || me.type == ui::terminal::terminal_mouse_event::kind::press);
+            }
         }
 
         // 日志轮询 500ms（busy 标志防重复堆积）

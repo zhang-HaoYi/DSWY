@@ -292,8 +292,7 @@ network::http::response handle_logs(const network::http::request& req) {
     json result(json::object_type{});
     result["logs"] = std::move(arr);
     result["total"] = static_cast<double>(logs.size());
-    g_log_ring.add("DEBUG", "api:logs",
-                   "GET /api/logs — 返回 " + std::to_string(logs.size()) + " 条日志");
+    // 不在此记录“GET /api/logs”本身——否则每次轮询都会向日志环自加一条 DEBUG 噪音，污染实时日志
     return json_response(200, result);
 }
 
