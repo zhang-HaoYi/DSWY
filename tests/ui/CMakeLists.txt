@@ -9,7 +9,7 @@
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/ui")
 
 # 终端 UI 测试
-mylib_add_simple_test(test_terminal_ui debug_test message)
+mylib_add_simple_test(test_terminal_ui ui_terminal debug_test message)
 
 # 跨平台控制台写入器测试
 mylib_add_executable(
@@ -37,7 +37,7 @@ mylib_add_simple_test(test_terminal_tree_view  debug_test message)
 mylib_add_simple_test(test_terminal_new_controls ui_core debug_test message)
 
 # Canvas双缓冲和差异渲染验证测试
-mylib_add_simple_test(test_canvas_diff ui_core debug_test message)
+mylib_add_simple_test(test_canvas_diff ui_core ui_terminal debug_test message)
 
 # 统一控件树（控件文本）模块测试
 mylib_add_executable(
@@ -118,6 +118,29 @@ if(TARGET mylib_ui_sdl2)
     )
 endif()
 add_test(NAME test_ui_html_visual COMMAND test_ui_html_visual)
+
+# ==============================================================================
+# 终端渲染性能 Benchmark（使用 Google Benchmark）
+# 编译方式：cmake --build build --target benchmark_terminal
+# 运行方式：build/tests/<构建类型>/ui/benchmark_terminal
+# ==============================================================================
+include(FetchContent)
+FetchContent_Declare(
+    googlebenchmark
+    GIT_REPOSITORY https://github.com/google/benchmark.git
+    GIT_TAG        v1.9.3
+)
+# 禁用 benchmark 的测试以节省构建时间
+set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(googlebenchmark)
+
+add_executable(benchmark_terminal
+    benchmark_terminal_render.cpp
+)
+target_link_libraries(benchmark_terminal
+    PRIVATE mylib_ui_terminal benchmark::benchmark benchmark::benchmark_main
+)
 
 # HTML + JS 动画绑定测试（条件编译）
 if(MYLIB_PARSER_ENABLE_JS)
