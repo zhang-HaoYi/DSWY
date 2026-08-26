@@ -18,6 +18,7 @@
 #include "src/server/sysinfo.h"
 #include "src/server/training_ipc.h"
 #include "src/server/training_parser.h"
+#include "src/server/vision_ipc.h"
 
 #include "file/file.hpp"
 #include "file/path.hpp"
@@ -34,6 +35,9 @@ namespace {
 
 /// 后端启动时间点（用于计算 uptime 与 started_at）
 std::chrono::system_clock::time_point g_start_time;
+
+/// 前向声明：从工具结果 JSON 构造 API detect 响应体（定义于 Vision 端点节）
+json build_vision_detect_response(int task_id, const json& tool_result);
 
 // ==================== HTTP 响应辅助 ====================
 
@@ -195,7 +199,13 @@ network::http::response handle_status(const network::http::request& /*req*/) {
     int64_t uptime = std::chrono::duration_cast<std::chrono::seconds>(now - g_start_time)
                          .count();
     json modules(json::array_type{});
-    for (const char* name : {"vision", "chat", "tts"}) {
+    modules[modules.size()] = [&] {
+        json m(json::object_type{});
+        m["name"] = std::string("vision");
+        m["available"] = vision_tool_available();
+        return m;
+    }();
+    for (const char* name : {"chat", "tts"}) {
         json m(json::object_type{});
         m["name"] = name;
         m["available"] = true;
@@ -219,19 +229,44 @@ network::http::response handle_sysinfo(const network::http::request& /*req*/) {
     return json_response(200, obj);
 }
 
-/// POST /api/vision —— 目标检测（Phase 1 模拟）
+/// POST /api/vision —— 目标检测（真实，默认/已加载模型快捷入口）
 network::http::response handle_vision(const network::http::request& req) {
     json body = parse_request_body(req);
-    double confidence = 0.5;
-    if (body.is_object()) {
-        const auto& conf = body["confidence"];
-        if (conf.is_number()) confidence = conf.as_number();
+    std::string model_path = body["model_path"].is_string() ? body["model_path"].as_string() : "";
+    std::string device = body["device"].is_string() ? body["device"].as_string() : "cpu";
+
+    // 未加载则尝试用 body 提供的模型路径
+    if (vision_current_model().empty()) {
+        if (model_path.empty()) {
+            return error_response(409, "MODEL_NOT_LOADED",
+                                  "尚未加载模型，请先调用 POST /api/vision/model");
+        }
+        double conf = body["confidence"].is_number() ? body["confidence"].as_number() : 0.5;
+        if (!start_vision(fs::path(model_path).stem().string(), device, conf)) {
+            return error_response(500, "MODEL_LOAD_FAILED", "vision 模型加载失败");
+        }
     }
-    json result = build_mock_vision_result(confidence);
-    g_log_ring.add("INFO", "api:vision",
-                   "POST /api/vision — 模拟检测返回 2 个目标 (confidence=" +
-                       std::to_string(confidence) + ")");
-    return json_response(200, result);
+
+    std::string image_b64 = body["image"].is_string() ? body["image"].as_string() : "";
+    if (image_b64.empty()) {
+        return error_response(400, "INVALID_IMAGE", "缺少图像 base64");
+    }
+    json result;
+    std::vector<std::string> raw;
+    std::string err;
+    int tid = submit_vision_detect(image_b64, result, raw, err);
+    if (tid < 0) {
+        g_log_ring.add("WARN", "api:vision", "检测失败: " + err);
+        return error_response(500, "INFERENCE_FAILED", err.empty() ? "检测失败" : err);
+    }
+    auto full = build_vision_detect_response(tid, result);
+    // 旧格式兼容：detections + inference_time（无 task_id / 标注图）
+    json legacy(json::object_type{});
+    legacy["detections"] = full["detections"];
+    legacy["inference_time"] = full["inference_time_ms"];
+    g_log_ring.add("INFO", "api:vision", "POST /api/vision — 检测完成 (task #" +
+                                             std::to_string(tid) + ")");
+    return json_response(200, legacy);
 }
 
 /// POST /api/chat —— 云端 LLM 对话（Phase 1 模拟）
@@ -404,6 +439,146 @@ network::http::response handle_options(const network::http::request& /*req*/) {
     return resp;
 }
 
+// ==================== Vision 真实检测端点 ====================
+
+/// 从工具结果 JSON 构造 API detect 响应体
+json build_vision_detect_response(int task_id, const json& tool_result) {
+    json resp(json::object_type{});
+    resp["task_id"] = std::to_string(task_id);
+
+    json dets(json::array_type{});
+    const auto& det_arr = tool_result["detections"];
+    if (det_arr.is_array()) {
+        const auto& arr = det_arr.as_array();
+        for (size_t i = 0; i < arr.size(); ++i) {
+            const auto& d = arr[i];
+            json o(json::object_type{});
+            o["id"] = static_cast<double>(i + 1);
+            o["class"] = d["class"].is_string() ? d["class"].as_string() : "";
+            o["confidence"] = d["confidence"].is_number() ? d["confidence"].as_number() : 0.0;
+            json bbox(json::array_type{});
+            const auto& b = d["bbox"];
+            if (b.is_array()) {
+                const auto& ba = b.as_array();
+                for (size_t k = 0; k < ba.size() && k < 4; ++k)
+                    bbox[static_cast<size_t>(bbox.size())] =
+                        ba[k].is_number() ? ba[k].as_number() : 0.0;
+            }
+            o["bbox"] = std::move(bbox);
+            dets[static_cast<size_t>(dets.size())] = std::move(o);
+        }
+    }
+    resp["detections"] = std::move(dets);
+
+    resp["inference_time_ms"] = tool_result["time_ms"].is_number()
+        ? tool_result["time_ms"].as_number() : 0.0;
+    // 标注图（工具未启用 OpenCV 时为空串，前端据此跳过显示）
+    std::string annot = tool_result["image"].is_string()
+        ? tool_result["image"].as_string() : std::string();
+    resp["annotated_image"] = annot;
+    resp["stdout_truncated"] = false;
+    return resp;
+}
+
+/// POST /api/vision/model —— 加载模型（启动/切换常驻 vision 进程）
+network::http::response handle_vision_model(const network::http::request& req) {
+    json body = parse_request_body(req);
+    std::string model_path = body["model_path"].is_string() ? body["model_path"].as_string() : "";
+    if (model_path.empty()) {
+        return error_response(400, "INVALID_MODEL_PATH", "模型路径为空");
+    }
+    std::string model_name = fs::path(model_path).stem().string();
+    if (model_name.empty()) {
+        return error_response(400, "INVALID_MODEL_PATH", "无法从模型路径解析模型名称: " + model_path);
+    }
+    // 校验模型目录存在：<ai_cli>/tools/res/models/<模型名>/
+    fs::path models_dir = get_exe_dir() / "tools" / "res" / "models" / model_name;
+    if (!fs::exists(models_dir) || !fs::is_directory(models_dir)) {
+        return error_response(400, "INVALID_MODEL_PATH",
+                              "模型目录不存在: " + models_dir.string());
+    }
+    std::string device = body["device"].is_string() ? body["device"].as_string() : "cpu";
+    double conf = body["confidence"].is_number() ? body["confidence"].as_number() : 0.5;
+    auto t0 = std::chrono::steady_clock::now();
+    if (!start_vision(model_name, device, conf)) {
+        g_log_ring.add("ERROR", "api:vision", "模型加载失败: " + model_name);
+        return error_response(500, "MODEL_LOAD_FAILED", "vision 模型加载失败");
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    json ok(json::object_type{});
+    ok["status"] = "loaded";
+    ok["model_id"] = model_name;
+    ok["device"] = device;
+    ok["load_time_ms"] = load_ms;
+    g_log_ring.add("INFO", "api:vision", "模型已加载: " + model_name + " device=" + device);
+    return json_response(200, ok);
+}
+
+/// POST /api/vision/detect —— 提交图像检测（同步返回）
+network::http::response handle_vision_detect(const network::http::request& req) {
+    json body = parse_request_body(req);
+    if (vision_current_model().empty()) {
+        return error_response(409, "MODEL_NOT_LOADED",
+                              "尚未加载模型，请先调用 POST /api/vision/model");
+    }
+    std::string image_b64 = body["image"].is_string() ? body["image"].as_string() : "";
+    if (image_b64.empty()) {
+        return error_response(400, "INVALID_IMAGE", "缺少图像 base64");
+    }
+    json result;
+    std::vector<std::string> raw;
+    std::string err;
+    int tid = submit_vision_detect(image_b64, result, raw, err);
+    if (tid < 0) {
+        g_log_ring.add("WARN", "api:vision", "检测失败: " + err);
+        return error_response(500, "INFERENCE_FAILED", err.empty() ? "检测失败" : err);
+    }
+    auto resp = build_vision_detect_response(tid, result);
+    g_log_ring.add("INFO", "api:vision", "POST /api/vision/detect — 完成 (task #" +
+                                             std::to_string(tid) + ")");
+    return json_response(200, resp);
+}
+
+/// GET /api/vision/result/{task_id} —— 查询检测结果
+network::http::response handle_vision_result(const network::http::request& req) {
+    std::string rest;
+    if (req.url_.size() > std::string("/api/vision/result/").size())
+        rest = req.url_.substr(std::string("/api/vision/result/").size());
+    int task_id = std::atoi(rest.c_str());
+    json result;
+    std::vector<std::string> raw;
+    if (rest.empty() || task_id <= 0 || !get_vision_task(task_id, result, raw)) {
+        return error_response(404, "TASK_NOT_FOUND", "任务不存在或已过期: " + rest);
+    }
+    auto resp = build_vision_detect_response(task_id, result);
+    resp["status"] = "completed";
+    resp["error"] = std::string("");
+    return json_response(200, resp);
+}
+
+/// GET /api/vision/stdout/{task_id} —— 获取该次推理的原始 stdout
+network::http::response handle_vision_stdout(const network::http::request& req) {
+    std::string rest;
+    if (req.url_.size() > std::string("/api/vision/stdout/").size())
+        rest = req.url_.substr(std::string("/api/vision/stdout/").size());
+    int task_id = std::atoi(rest.c_str());
+    json result;
+    std::vector<std::string> raw;
+    if (rest.empty() || task_id <= 0 || !get_vision_task(task_id, result, raw)) {
+        return error_response(404, "TASK_NOT_FOUND", "任务不存在或已过期: " + rest);
+    }
+    std::string text;
+    for (const auto& line : raw) text += line + "\n";
+    network::http::response resp;
+    resp.status_code = 200;
+    resp.reason_phrase = "OK";
+    resp.headers["Content-Type"] = "text/plain; charset=utf-8";
+    resp.headers["Access-Control-Allow-Origin"] = "*";
+    resp.body = text;
+    return resp;
+}
+
 }  // namespace
 
 // ==================== 服务端入口 ====================
@@ -448,6 +623,11 @@ int run_server(uint16_t port) {
     server.get("/api/status", handle_status);
     server.get("/api/sysinfo", handle_sysinfo);
     server.post("/api/vision", handle_vision);
+    // Vision 目标检测（Model 加载 + Detect + Result + Stdout 四个端点）
+    server.post("/api/vision/model", handle_vision_model);
+    server.post("/api/vision/detect", handle_vision_detect);
+    server.get("/api/vision/result/", handle_vision_result, network::api::route_match_type::prefix);
+    server.get("/api/vision/stdout/", handle_vision_stdout, network::api::route_match_type::prefix);
     server.post("/api/chat", handle_chat);
     server.post("/api/tts", handle_tts);
     server.get("/api/logs", handle_logs);
@@ -491,6 +671,8 @@ int run_server(uint16_t port) {
     while (g_running) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+
+    stop_vision();  // 关闭前优雅停止常驻 vision 进程
 
     LOG_INFO("正在关闭服务器...");
     server.stop();

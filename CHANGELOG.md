@@ -9,6 +9,33 @@
 
 ## [Unreleased] - 2026-08-26
 
+### 🎯 ai_cli vision 目标检测真实推理接入（vision 由 Phase 1 模拟升级为真实推理）
+
+**Added**
+
+- **常驻目标检测工具 `tools/vision.exe`**（新文件 `examples/ai_cli/tools/vision.cpp`，`tools/CMakeLists.txt` 新增 `tools_vision` 目标，`OUTPUT_NAME=vision`，输出 `tools/`，post_build 复制 `tools/res`，链 `ai_network`/`ai_network_gpu`/`message`/`parser`/`file` + RHI + OpenCV）：`--model`/`--conf`/`--device`（`cpu`/`rhi-gl`/`rhi-dx`）参数；模型目录约定 `<vision.exe 所在=tools>/res/models/<模型名>/`（内含 `.pt`/`.json`/`.onnx`，工具用 `AI::inference::from` 逐个探测可加载者）；stdin 每行=图像 base64（置信度由 `--conf` 固定），`exit`/`quit` 退出常驻循环；stdout 协议行 `[result]<JSON>[result/]`（JSON 含 `time_ms` 每帧处理耗时、`image` 标注图 base64、`detections[{bbox,class,confidence}]`），错误 `[error]<msg>[error/]`，日志一律走 stderr；推理复用统一黑盒推理框架 `AI::inference`，解码/画框用 OpenCV（未启用 OpenCV 时 `image` 为空串）
+- **服务端 vision IPC 模块**（新文件 `src/server/vision_ipc.h/cpp`，已加入 ai_cli 主 CMake SOURCES）：常驻 `ProcessPipe` 管理 `get_exe_dir()/tools/vision(.exe)`（工作目录 `tools/`）；`start_vision(model_name, device, conf)` 启动 / 按模型名切换重启、`stop_vision()`（向 stdin 写 `exit`）、`submit_vision_detect(base64)`（写 stdin 并等待结果行回填，超时 60s）、`get_vision_task(task_id)` 查询历史、`vision_tool_available()` 判断工具是否存在
+- **HTTP 端点**（`src/server/server_http.cpp`）：`POST /api/vision/model`（加载/切换常驻模型，校验 `<ai_cli>/tools/res/models/<模型名>/` 目录存在，入参 `model_path`/`device[cpu|rhi-gl|rhi-dx]`/`confidence`）；`POST /api/vision/detect`（校验已加载否则 409、需 `image` base64，同步返回 `detections`/`inference_time_ms`/`annotated_image`）；`GET /api/vision/result/{task_id}` 与 `GET /api/vision/stdout/{task_id}`（未知任务 404 `TASK_NOT_FOUND`）；保留旧 `POST /api/vision` 快捷入口（未加载且带 `model_path` 时先加载，返回旧格式 `detections`+`inference_time`）
+- **前端视觉检测子页面**（`src/frontend/frontend.cpp` `run_vision_page`）：主菜单「视觉检测」——输入模型名（默认 yolov8）→ `POST /api/vision/model` → 循环输入图片文件路径 → 读取 → base64 → `POST /api/vision/detect` → 控制台打印 detections/耗时，收到 `annotated_image` 后用 OpenCV `imshow` 显示标注图（`USE_OPENCV` 守卫，未启用时提示跳过）
+
+**Changed**
+
+- `/api/status` 的 `modules.vision.available` 改为 `vision_tool_available()`（真实判定 `tools/vision(.exe)` 是否可执行），不再为固定值
+- `run_server` 关闭前调用 `stop_vision()` 优雅停止常驻 vision 进程
+- 置信度由模型加载（`/api/vision/model` 的 `confidence` → 工具 `--conf`）固定；detect 请求的 `confidence` 暂作为参考
+- 主 `examples/ai_cli` CMake 增加 OpenCV 链接（`USE_OPENCV`）供前端显示标注图
+
+**Files**
+
+- `examples/ai_cli/tools/vision.cpp`（新增）
+- `examples/ai_cli/src/server/vision_ipc.h/cpp`（新增）
+- `examples/ai_cli/src/server/server_http.cpp`、`examples/ai_cli/src/frontend/frontend.cpp`、`examples/ai_cli/tools/CMakeLists.txt`、`examples/ai_cli/CMakeLists.txt`（修改）
+- `examples/ai_cli/docs/API.md`（版本 1.1.0→1.2.0，vision 四端点真实语义 + 4.2 子进程协议节）
+
+---
+
+## [Unreleased] - 2026-08-26
+
 ### 🧩 AI 黑盒推理框架（AI::inference 核心已实施）
 
 **Added**

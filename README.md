@@ -555,8 +555,8 @@ My_lib/
 
 **模块结构**（`examples/ai_cli/src/`）：
 - `src/common/`：平台工具（`common.h/cpp`，`get_exe_dir`/`get_resource_path`/PID/时间格式化）+ 线程安全日志环（`log_ring.h/cpp`，全局 `g_log_ring`）
-- `src/server/`：`training_parser`（表驱动解析 map「每个 tool 一张正文特征→事件令牌表」+ `TrainingState` 状态库）、`training_ipc`（ProcessPipe 拉起 `tools/train_models`、任务生命周期）、`sysinfo`（系统性能采集 + 服务端定时缓存）、`server_http`（HTTP 路由 / 模拟 AI / `run_server`）
-- `src/frontend/`：前端客户端（只读 + 只发送、`run_frontend`）
+- `src/server/`：`training_parser`（表驱动解析 map「每个 tool 一张正文特征→事件令牌表」+ `TrainingState` 状态库）、`training_ipc`（ProcessPipe 拉起 `tools/train_models`、任务生命周期）、`vision_ipc`（ProcessPipe 常驻管理 `tools/vision`，`submit_vision_detect` 提交帧检测）、`sysinfo`（系统性能采集 + 服务端定时缓存）、`server_http`（HTTP 路由 / vision 真实推理 IPC / 模拟 AI（chat/tts）/ `run_server`）
+- `src/frontend/`：前端客户端（只读 + 只发送、`run_frontend`，含 `run_vision_page` 视觉检测子界面）
 
 **后端 API**：`GET /api/sysinfo` 返回服务端每约 1 秒定时缓存的 CPU/内存/GPU/显存，前端轮询取回；各 API 职责与期望输入/输出结构见 [API 文档](examples/ai_cli/docs/API.md)。
 

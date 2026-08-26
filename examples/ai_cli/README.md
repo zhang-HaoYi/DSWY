@@ -20,13 +20,13 @@
 
 | 功能 | 状态 | 说明 |
 |------|------|------|
-| 状态监控 | ✅ 已实现 | 后端运行状态、PID、运行时长、可用模块 |
-| 目标检测 | 🔸 模拟数据 | 返回 person + car 两个固定目标 |
+| 状态监控 | ✅ 已实现 | 后端运行状态、PID、运行时长、可用模块（`modules.vision.available` 由 `vision_tool_available()` 真实判定） |
+| 目标检测 | ✅ 真实推理 | `tools/vision` 常驻工具 + `AI::inference` 黑盒推理，OpenCV 解码/画框，`/api/vision/*` 全链路 |
 | LLM 对话 | 🔸 模拟数据 | 回显用户输入 |
 | 语音合成 | 🔸 模拟数据 | 生成占位 MP3 文件 |
 | 日志查询 | ✅ 已实现 | 线程安全环形缓冲区（最多 1000 条），支持级别过滤 |
 | 模型训练 | ✅ 已实现 | `tools/train_models` 命令行工具 + 服务端 IPC 拉起 + 实时状态广播 |
-| 主界面入口 | ✅ 已重构 | 控制中心新增「视觉检测 / LLM 对话 / TTS 合成」入口（子界面规划中） |
+| 主界面入口 | ✅ 已实现 | 控制中心新增「视觉检测 / 训练状态与日志 / 后台日志」等入口，「视觉检测」子界面已接真实推理（选模型→输图片→打印结果 + OpenCV 显示标注图） |
 | 训练状态与日志页 | ✅ 四象限 UI | 全屏终端 UI：左上系统资源、右侧网络与双进度条、底部实时日志 |
 | 训练参数弹窗编辑 | ✅ 已实现 | `device` 等枚举参数用 `terminal_popup_menu` 弹窗选择，其余用 `input_text` 弹窗输入 |
 | 训练日志库内解析 | ✅ 已实现 | 服务端解析库内 `[PID] |INF|` 输出（网络结构 / 开始训练 / epoch / 验证）并入状态库 |
@@ -52,7 +52,7 @@ cmake --build build --config Release --target ai_cli
 ```
 
 主程序产物：`build/bin/Release/ai_cli.exe`
-配套工具（随主工程一并编译）：`build/bin/Release/tools/train_models.exe`
+配套工具（随主工程一并编译）：`build/bin/Release/tools/train_models.exe`、`build/bin/Release/tools/vision(.exe)`（后者经 `tools_vision` 目标，链接 AI 网络/RHI/OpenCV，post_build 复制 `tools/res`）
 
 ### 2. 运行（前端模式，推荐）
 
@@ -178,9 +178,13 @@ cmake --build build --config Release --target ai_cli
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/api/status` | 后端状态 |
+| GET | `/api/status` | 后端状态（`modules.vision.available` 真实判定工具存在） |
 | GET | `/api/sysinfo` | 系统信息（CPU/内存/GPU/显存，服务端定时采集缓存） |
-| POST | `/api/vision` | 目标检测（模拟） |
+| POST | `/api/vision` | 目标检测（真实推理快捷入口，旧格式兼容） |
+| POST | `/api/vision/model` | 加载/切换常驻模型，指定 `device`（cpu/rhi-gl/rhi-dx）与 `confidence` |
+| POST | `/api/vision/detect` | 提交图像 base64 同步检测（返回 detections/inference_time_ms/annotated_image） |
+| GET | `/api/vision/result/{task_id}` | 查询检测历史结果 |
+| GET | `/api/vision/stdout/{task_id}` | 查询该次检测的原始 stdout 协议行 |
 | POST | `/api/chat` | LLM 对话（模拟） |
 | POST | `/api/tts` | 语音合成（模拟） |
 | GET | `/api/logs?level=INFO,WARN` | 日志查询 |
@@ -208,8 +212,9 @@ examples/ai_cli/
 │   ├── server/           # 服务端：表驱动解析 / 训练IPC / 系统采集 / HTTP路由
 │   └── frontend/         # 前端客户端（只读 + 只发送）
 └── tools/                # 独立编译的命令行工具集
-    ├── CMakeLists.txt    # tools 独立 CMake 配置
-    └── train_models.cpp  # 模型训练工具
+    ├── CMakeLists.txt    # tools 独立 CMake 配置（train_models / vision 目标）
+    ├── train_models.cpp  # 模型训练工具
+    └── vision.cpp        # 目标检测常驻工具（AI::inference 黑盒推理）
 ```
 
 模块职责：
@@ -220,9 +225,10 @@ examples/ai_cli/
 | `src/common/log_ring.h/cpp` | 线程安全内存日志环 + 全局 `g_log_ring` |
 | `src/server/training_parser.h/cpp` | 训练状态库 + 表驱动解析 map（每 tool 一张）+ 残尾缓冲回传入口 |
 | `src/server/training_ipc.h/cpp` | `ProcessPipe` 拉起 `tools/train_models`、任务生命周期、退出回调 |
+| `src/server/vision_ipc.h/cpp` | `ProcessPipe` 常驻管理 `tools/vision`：启动/切换模型、`submit_vision_detect` 提交帧检测、`get_vision_task` 查询历史、`stop_vision` |
 | `src/server/sysinfo.h/cpp` | 系统性能采集 + 服务端定时缓存 + `sysinfo_snapshot()` |
-| `src/server/server_http.h/cpp` | HTTP 路由 handler、模拟 AI、`run_server` |
-| `src/frontend/frontend.h/cpp` | 前端菜单 / 训练配置提交 / 轮询(训练+sysinfo) / 监控页 / `run_frontend` |
+| `src/server/server_http.h/cpp` | HTTP 路由 handler、vision/训练 IPC、模拟 AI（chat/tts）、`run_server` |
+| `src/frontend/frontend.h/cpp` | 前端菜单 / 训练配置提交 / 轮询(训练+sysinfo) / 监控页 / `run_vision_page`（视觉检测）/ `run_frontend` |
 
 编译后自动部署：
 ```text
@@ -232,7 +238,11 @@ build/bin/Release/
 │   ├── main.html
 │   └── audio/
 └── tools/
-    └── train_models.exe   # 输出至主程序生成目录下的 tools 子目录
+    ├── train_models.exe   # 输出至主程序生成目录下的 tools 子目录
+    ├── vision.exe         # 目标检测常驻工具
+    └── res/
+        ├── models/        # 模型目录（res/models/<模型名>/，post_build 复制）
+        └── datasets/
 ```
 
 ---
@@ -286,7 +296,7 @@ build/bin/Release/
 | 阶段 | 目标 |
 |------|------|
 | 训练增强 | tools 支持真实数据集加载、多模型结构、模型权重持久化 |
-| Phase 2 | 接入 `AI/network` YOLO 检测，替换 vision 模拟数据 |
+| ~~Phase 2~~ | ~~接入 `AI/network` YOLO 检测，替换 vision 模拟数据~~ ✅ 已完成（`tools/vision` 真实推理） |
 | Phase 3 | 接入 `AI/client` LLM 多后端 |
 | Phase 4 | 接入 `AI/client` TTS 服务 |
 

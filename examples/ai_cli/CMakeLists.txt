@@ -20,6 +20,7 @@ set(SOURCES
     src/common/log_ring.cpp
     src/server/training_parser.cpp
     src/server/training_ipc.cpp
+    src/server/vision_ipc.cpp
     src/server/sysinfo.cpp
     src/server/server_http.cpp
     src/frontend/frontend.cpp
@@ -144,7 +145,14 @@ set_target_properties(ai_cli PROPERTIES
 # ============================================================================
 add_subdirectory(tools)
 
-# 构建 ai_cli 时连带全量编译配套工具（train_models.exe）
+# 构建 ai_cli 时连带全量编译配套工具（train_models.exe / vision.exe）
 # 仅 add_subdirectory 时，单独构建 ai_cli 目标不会连带构建 tools 子目标；
 # 通过 add_dependencies 建立依赖，保证 tools 目标随 ai_cli 一起构建。
-add_dependencies(ai_cli tools_train_models)
+add_dependencies(ai_cli tools_train_models tools_vision)
+
+# 前端（终端 UI）vision 检测结果经 OpenCV 显示标注图
+find_package(OpenCV QUIET)
+if(OpenCV_FOUND)
+    target_link_libraries(ai_cli PRIVATE ${OpenCV_LIBS})
+    target_compile_definitions(ai_cli PRIVATE USE_OPENCV)
+endif()

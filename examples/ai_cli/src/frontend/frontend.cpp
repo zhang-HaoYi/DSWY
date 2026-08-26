@@ -39,6 +39,12 @@
 #include "UI/Terminal/control/console_output.h"
 #include "UI/Terminal/control/popup_menu.h"
 
+// 终端前端：vision 检测结果标注图经 OpenCV 显示
+#ifdef USE_OPENCV
+#include <opencv2/highgui.hpp>
+#include <opencv2/imgcodecs.hpp>
+#endif
+
 namespace app {
 
 namespace {
@@ -706,6 +712,161 @@ void frontend_mock_placeholder(const std::string& name) {
     std::getline(std::cin, dummy);
 }
 
+// ==================== Vision 视觉检测子界面（终端前端） ====================
+
+/// base64 编码（字符串按字节处理）
+static std::string fe_base64_encode(const std::string& data) {
+    static const char* T =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < data.size(); i += 3) {
+        unsigned b0 = static_cast<unsigned char>(data[i]);
+        unsigned b1 = i + 1 < data.size() ? static_cast<unsigned char>(data[i + 1]) : 0;
+        unsigned b2 = i + 2 < data.size() ? static_cast<unsigned char>(data[i + 2]) : 0;
+        out.push_back(T[b0 >> 2]);
+        out.push_back(T[((b0 & 3) << 4) | (b1 >> 4)]);
+        out.push_back(i + 1 < data.size() ? T[((b1 & 15) << 2) | (b2 >> 6)] : '=');
+        out.push_back(i + 2 < data.size() ? T[b2 & 63] : '=');
+    }
+    return out;
+}
+
+/// base64 解码（返回二进制字节字符串）
+static std::string fe_base64_decode(const std::string& in) {
+    static const char* T =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static int lut[256];
+    static bool init = false;
+    if (!init) {
+        std::fill(lut, lut + 256, -1);
+        for (int i = 0; i < 64; ++i) lut[static_cast<unsigned char>(T[i])] = i;
+        init = true;
+    }
+    std::string out;
+    int val = 0, bits = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        if (c == '\r' || c == '\n' || c == ' ') continue;
+        int d = lut[c];
+        if (d < 0) continue;
+        val = (val << 6) | d;
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(static_cast<char>((val >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
+/// 读取二进制文件内容
+static std::string read_file_binary(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return "";
+    return std::string((std::istreambuf_iterator<char>(ifs)),
+                       std::istreambuf_iterator<char>());
+}
+
+/// 视觉检测子界面：选择模型 → 输入图片 → 检测 → 控制台打印 + OpenCV 显示标注图
+static void run_vision_page(uint16_t port) {
+    network::api::http_client_config cfg;
+    cfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+    network::api::http_client client(cfg);
+
+    std::cout << "\n========== 视觉检测 ==========\n";
+
+    // 1. 选择模型并加载（默认 yolov8）
+    std::string model = "yolov8";
+    std::cout << "  模型名（默认 yolov8，回车使用默认）: " << std::flush;
+    std::string input;
+    std::getline(std::cin, input);
+    if (!input.empty()) model = input;
+
+    json load(json::object_type{});
+    load["model_path"] = "models/" + model + ".pt";
+    load["device"] = "cpu";
+    auto resp = client.post("/api/vision/model", load.serialize(), "application/json");
+    json load_resp = json::parse(resp.body);
+    if (resp.status_code != 200 || !load_resp.is_object() ||
+        load_resp["status"].as_string() != "loaded") {
+        std::cout << "  模型加载失败: "
+                  << (load_resp.is_object() && load_resp["message"].is_string()
+                          ? load_resp["message"].as_string() : "未知错误")
+                  << "\n";
+        std::cout << "  按回车返回菜单..." << std::flush;
+        std::getline(std::cin, input);
+        return;
+    }
+    std::cout << "  模型已加载: " << model << " (device=cpu)\n";
+
+    // 2. 循环检测
+    while (true) {
+        std::cout << "  图片文件路径（输入 q 返回菜单）: " << std::flush;
+        std::string img_path;
+        std::getline(std::cin, img_path);
+        if (img_path.empty() || img_path == "q") break;
+
+        std::string file_bin = read_file_binary(img_path);
+        if (file_bin.empty()) {
+            std::cout << "  无法读取图片: " << img_path << "\n";
+            continue;
+        }
+
+        json body(json::object_type{});
+        body["image"] = fe_base64_encode(file_bin);
+        body["confidence"] = 0.5;
+        auto dr = client.post("/api/vision/detect", body.serialize(), "application/json");
+        json dj = json::parse(dr.body);
+        if (dr.status_code != 200 || !dj.is_object()) {
+            std::cout << "  检测失败: "
+                      << (dj.is_object() && dj["message"].is_string()
+                              ? dj["message"].as_string()
+                              : std::string("HTTP ") + std::to_string(dr.status_code))
+                      << "\n";
+            continue;
+        }
+
+        // detections
+        std::cout << "  ── 检测结果 ──\n";
+        const auto& dets = dj["detections"];
+        if (dets.is_array()) {
+            const auto& arr = dets.as_array();
+            if (arr.empty()) std::cout << "    （未检测到目标）\n";
+            for (size_t i = 0; i < arr.size(); ++i) {
+                const auto& d = arr[i];
+                std::string cls = d["class"].is_string() ? d["class"].as_string() : "";
+                double conf = d["confidence"].is_number() ? d["confidence"].as_number() : 0.0;
+                std::cout << "    #" << (i + 1) << " " << cls
+                          << " conf=" << conf << "\n";
+            }
+        }
+        if (dj["inference_time_ms"].is_number()) {
+            std::cout << "    耗时: " << dj["inference_time_ms"].as_number() << " ms\n";
+        }
+
+        // 标注图 OpenCV 显示
+        std::string ann = dj["annotated_image"].is_string()
+            ? dj["annotated_image"].as_string() : std::string();
+        if (!ann.empty()) {
+#ifdef USE_OPENCV
+            std::string bytes = fe_base64_decode(ann);
+            std::vector<unsigned char> buf(bytes.begin(), bytes.end());
+            cv::Mat out_img = cv::imdecode(buf, cv::IMREAD_COLOR);
+            if (!out_img.empty()) {
+                cv::imshow("vision detection", out_img);
+                cv::waitKey(1);
+                std::cout << "    已用 OpenCV 显示标注图（可拖动窗口查看）\n";
+            } else {
+                std::cout << "    标注图解码失败\n";
+            }
+#else
+            std::cout << "    本构建未启用 OpenCV，跳过标注图显示\n";
+#endif
+        }
+    }
+}
+
 }  // namespace
 
 // ==================== 前端主入口 ====================
@@ -787,7 +948,7 @@ int run_frontend(uint16_t port, bool persist) {
 
         std::string dummy;
         switch (res.selected_id) {
-            case 1: frontend_mock_placeholder("视觉检测"); break;
+            case 1: run_vision_page(port); break;
             case 2: frontend_mock_placeholder("LLM 对话"); break;
             case 3: frontend_mock_placeholder("TTS 合成"); break;
             case 4: {

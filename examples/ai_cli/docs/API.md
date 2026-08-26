@@ -1,8 +1,8 @@
 # ai-cli 后端 HTTP API 接口文档
 
-> 版本：1.1.0 ｜ 更新：重构为「前端只读+只发、性能监控转移服务端」后的接口契约
+> 版本：1.2.0 ｜ 更新：vision 目标检测已接入真实推理（tools/vision 常驻工具 + AI::inference 黑盒推理），LLM/TTS 仍为模拟
 >
-> 职责划分：**前端（客户端）只负责读取与发送**（提交配置、轮询取回并展示）；**服务端**承担全部执行（系统性能采集、训练工具拉起、日志结构化回传、AI 模拟接口）。前端不再自执行系统命令采集，改经 `GET /api/sysinfo` 取回服务端定时缓存。
+> 职责划分：**前端（客户端）只负责读取与发送**（提交配置、轮询取回并展示）；**服务端**承担全部执行（系统性能采集、训练工具拉起、日志结构化回传、vision 工具 IPC）。前端不再自执行系统命令采集，改经 `GET /api/sysinfo` 取回服务端定时缓存。
 
 ---
 
@@ -66,10 +66,12 @@
   "pid": 65196,
   "uptime": 10,
   "modules": [{"name": "vision", "available": true}],
-  "version": "1.1.0",
+  "version": "1.2.0",
   "started_at": "2026-08-25T15:44:35.341Z"
 }
 ```
+
+> `modules.vision.available` 由 `vision_tool_available()` 判定（`<exe_dir>/tools/vision(.exe)` 可执行文件是否存在），反映真实工具可用性，而非固定值。
 
 ### GET `/api/logs` — 日志查询
 
@@ -84,18 +86,220 @@
 
 ---
 
-## 4. AI 模拟接口（Phase 1 占位，未接真实模型）
+## 4. AI 推理接口（目标检测已接入真实推理；LLM/TTS 仍为模拟）
 
-### POST `/api/vision` — 目标检测
+> **vision 目标检测已由 Phase 1 模拟升级为真实推理**：服务端经 `ProcessPipe` 常驻拉起 `tools/vision(.exe)`，向其 stdin 写入图像 base64，工具复用统一黑盒推理框架 `AI::inference` 完成检测，stdout 回传结构化结果。推理与画框依赖 OpenCV（未启用 OpenCV 的构建下 `annotated_image` 为空串，前端据此跳过显示）。
+
+### 4.1 模型管理与目标检测
+
+Vision 模块拆分为四个独立端点：**模型加载、检测提交、结果查询、原始输出获取**。
+
+| 方法 | 路径 | 功能 |
+|------|------|------|
+| POST | `/api/vision/model` | 加载模型（传入模型路径） |
+| POST | `/api/vision/detect` | 提交图片进行检测 |
+| GET | `/api/vision/result/{task_id}` | 获取检测结果（含标注图片） |
+| GET | `/api/vision/stdout/{task_id}` | 获取该次推理的原始 stdout 输出 |
+
+---
+
+#### POST `/api/vision/model` — 加载模型
 
 | 项 | 说明 |
 |----|------|
-| **请求输入** | `{"image":"<base64>", "confidence": 0.5}`（`confidence` 可选，默认 0.5） |
-| **成功响应** | `200` |
+| **职责** | 显式加载指定路径的模型，加载成功后后续检测默认使用该模型；模型名经由路径 basename（不含扩展名）解析，并校验 `<ai_cli>/tools/res/models/<模型名>/` 目录存在 |
+| **请求输入** | JSON 对象 |
 
 ```json
-{ "detections": [{"id":1,"class":"person","confidence":0.92,"bbox":[100,80,220,320]}], "inference_time": 45.2 }
+{
+  "model_path": "models/yolov8.pt",
+  "device": "cpu",          // 可选，默认 cpu，可选 rhi-gl | rhi-dx
+  "confidence": 0.5         // 可选，默认 0.5，作为工具启动 --conf（见下方置信度说明）
+}
 ```
+
+> `device` 取值：`cpu` / `rhi-gl` / `rhi-dx`（不传默认 `cpu`）。该 device 会作为 `tools/vision` 启动时的 `--device` 参数传给推理框架。
+>
+> **置信度说明**：置信度由 `tools/vision` 启动时的 `--conf` 固定，模型加载（`/api/vision/model`）时才生效——因此模型加载后，detect 请求里的 `confidence` 仅作为参考/待扩展，实际以加载时工具启动的 `--conf` 为准。
+
+**成功响应** `200`：
+
+```json
+{
+  "status": "loaded",
+  "model_id": "yolov8",
+  "device": "cpu",
+  "load_time_ms": 1200
+}
+```
+
+**错误响应**：
+
+| 状态码 | 错误码 | 场景 |
+|--------|--------|------|
+| `400` | `INVALID_MODEL_PATH` | 模型路径为空、无法解析模型名，或 `<ai_cli>/tools/res/models/<模型名>/` 目录不存在 |
+| `500` | `MODEL_LOAD_FAILED` | 模型加载失败（工具缺失、启动失败、配置无效等） |
+
+---
+
+#### POST `/api/vision/detect` — 执行检测
+
+| 项 | 说明 |
+|----|------|
+| **职责** | 上传 base64 图像，触发检测，**同步返回**结果（服务端等待 `tools/vision` 常驻进程当前帧结果回填，超时 60s 判定失败） |
+| **前置条件** | 必须先通过 `/api/vision/model` 加载模型，否则返回 `409`；工具内检测顺序按任务提交先后 FIFO 匹配 |
+| **请求输入** | JSON 对象 |
+
+```json
+{
+  "image": "<base64 编码图像>",
+  "confidence": 0.5   // 可选，参考值；实际以模型加载时工具 --conf 固定（详见置信度说明）
+}
+```
+
+> 无 `return_annotated_image` 开关：标注图像是否生成由 `tools/vision` 工具侧（HAS_OPENCV）决定，随 `annotated_image` 字段返回。
+
+**成功响应** `200`（同步返回）：
+
+```json
+{
+  "task_id": "3",
+  "detections": [
+    {
+      "id": 1,
+      "class": "person",
+      "confidence": 0.92,
+      "bbox": [100, 80, 220, 320]
+    }
+  ],
+  "inference_time_ms": 45.2,
+  "annotated_image": "<base64 或空串>",
+  "stdout_truncated": false
+}
+```
+
+**错误响应**：
+
+| 状态码 | 错误码 | 场景 |
+|--------|--------|------|
+| `400` | `INVALID_IMAGE` | 图像 base64 为空 |
+| `409` | `MODEL_NOT_LOADED` | 尚未加载模型，需先调用 `/api/vision/model` |
+| `500` | `INFERENCE_FAILED` | 推理执行失败（工具未运行/写入失败/超时/工具返回错误等） |
+
+---
+
+#### GET `/api/vision/result/{task_id}` — 查询检测结果
+
+| 项 | 说明 |
+|----|------|
+| **职责** | 按 task_id 查询历史检测任务的结构化结果（detect 已同步返回，本端点用于按需回查 / 前端复用） |
+| **路径参数** | `task_id` — 检测任务 ID |
+
+**成功响应** `200`：
+
+```json
+{
+  "task_id": "3",
+  "status": "completed",
+  "detections": [
+    {
+      "id": 1,
+      "class": "person",
+      "confidence": 0.92,
+      "bbox": [100, 80, 220, 320]
+    }
+  ],
+  "inference_time_ms": 45.2,
+  "annotated_image": "<base64 或空串>",
+  "error": ""
+}
+```
+
+**错误响应**：
+
+| 状态码 | 错误码 | 场景 |
+|--------|--------|------|
+| `404` | `TASK_NOT_FOUND` | task_id 不存在或已过期 |
+
+---
+
+#### GET `/api/vision/stdout/{task_id}` — 获取原始 stdout 输出
+
+| 项 | 说明 |
+|----|------|
+| **职责** | 返回 `tools/vision` 该次检测期间打到 stdout 的原始协议行，不做解析，用于调试/日志分析 |
+| **路径参数** | `task_id` — 检测任务 ID |
+| **Content-Type** | `text/plain; charset=utf-8` |
+
+**成功响应** `200`：
+
+```text
+[result]{"time_ms":45.2,"image":"<base64>","detections":[{"bbox":[100,80,220,320],"class":"person","confidence":0.92}]}[result/]
+```
+
+**错误响应**：
+
+| 状态码 | 错误码 | 场景 |
+|--------|--------|------|
+| `404` | `TASK_NOT_FOUND` | task_id 不存在或已过期 |
+
+---
+
+#### 旧接口兼容
+
+原有的 `POST /api/vision` 保留为**快捷方式**，内部实现为：
+1. 若模型未加载且请求带 `model_path`，则先用它加载模型（`start_vision`）；仍为空返回 `409`；
+2. 执行同步检测；
+3. 返回原格式结果（`detections` + `inference_time`，不含 task_id / 标注图）。
+
+```json
+{
+  "detections": [{"id":1,"class":"person","confidence":0.92,"bbox":[100,80,220,320]}],
+  "inference_time": 45.2
+}
+```
+
+---
+
+## 4.2 vision 子进程协议（tools/vision）
+
+`tools/vision(.exe)` 为服务端经 `ProcessPipe` 常驻拉起的**服务型工具**：启动时加载模型，之后多次 `detect` 复用同一进程。模型目录约定为 `<vision.exe 所在=tools>/res/models/<模型名>/`（内含 `.pt`/`.json`/`.onnx` 等，工具用 `AI::inference::from` 逐个探测可加载者）。
+
+**命令行参数**
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `--model / -m` | 必填 | 模型名，模型目录 `<exe_dir>/res/models/<模型名>/` |
+| `--conf` | `0.5` | 置信度阈值 |
+| `--device` | `cpu` | 计算设备：`cpu` / `rhi-gl` / `rhi-dx` |
+| `--help` | — | 显示帮助 |
+
+**stdin 输入（每行一条）**
+
+| 输入 | 说明 |
+|------|------|
+| `<图像 base64>` | 单行 base64 编码图（jpg/png），置信度由 `--conf` 固定 |
+| `exit` / `quit` | 退出常驻循环 |
+
+**stdout 协议行（每帧一条，服务端解析回填）**
+
+```text
+[result]<JSON>[result/]
+```
+
+`JSON` 结构：
+
+```json
+{
+  "time_ms": 45.2,
+  "image": "<标注图 base64（未启用 OpenCV 为空串）>",
+  "detections": [
+    {"bbox": [100, 80, 220, 320], "class": "person", "confidence": 0.92}
+  ]
+}
+```
+
+错误行：`[error]<错误说明>[error/]`。工具日志一律走 stderr（避免污染 stdout 协议流），服务端把 stderr 归入日志环。
 
 ### POST `/api/chat` — 云端 LLM 对话
 
