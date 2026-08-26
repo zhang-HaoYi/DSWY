@@ -47,6 +47,10 @@ namespace MES {
     // 默认关闭 LOG 级别日志，需用户显式开启
     // 使用 static 将其彻底隐藏在 DLL 内部，外部绝对无法访问
     static std::atomic<bool> g_log_enable{false};
+
+    // 全局输出回调（供 /api/logs 之类镜像所有 print 输出）必须是同一实例，
+    // 不能各自声明局部 static，否则 set 与 get 读到两个不同的空回调，回调永远不触发
+    static std::function<void(MES::print_type, const std::string&)> g_output_callback;
     bool get_log_enable() {
         // 读取：relaxed 内存序，无内存屏障开销
         return g_log_enable.load(std::memory_order_relaxed);
@@ -77,12 +81,10 @@ namespace MES {
     }
 
     void set_output_callback(std::function<void(MES::print_type, const std::string&)> callback) {
-        static std::function<void(MES::print_type, const std::string&)> g_output_callback = nullptr;
         g_output_callback = std::move(callback);
     }
 
     std::function<void(MES::print_type, const std::string&)>& get_output_callback() {
-        static std::function<void(MES::print_type, const std::string&)> g_output_callback = nullptr;
         return g_output_callback;
     }
 

@@ -441,8 +441,9 @@ void frontend_view_backend_logs(uint16_t port) {
         }
 
         panel.update(delta_ms);
-        // 用主题背景清屏，避免未被控件覆盖的缝隙露出终端默认纯黑
-        cvs.clear(ui::terminal::colors::opencode::bg);
+        // 用实际主题背景清屏（palette().bg），避免硬编码 opencode 黑色与主题灰色不符，
+        // 也避免未被控件覆盖的缝隙露出终端默认纯黑
+        cvs.clear(panel.palette().bg);
         panel.render(cvs);
         int w = (std::max)(0, term_w - 20);
         cvs.draw_text((std::max)(0, term_w - w) / 2, 0,

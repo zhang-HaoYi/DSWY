@@ -43,6 +43,8 @@
 - **后台日志鼠标/背景**：视图内分发鼠标事件给滚动条（点击/按住拖动定位、滚轮翻页，`console_output` 新增 `scroll_up`/`scroll_down`）；`cvs.clear` 改用主题背景清屏，消除未覆盖缝隙的终端纯黑底色
 - **API /api/logs 不再自污染**：移除 `handle_logs` 中每次被轮询都会追加的 `[DEBUG][api:logs] GET /api/logs — 返回 N 条日志` 噪音（日志环满 1000 覆盖最旧，满足实时日志条数上限）
 - **服务端启动关闭 MES 级别过滤**：`run_server` 启动处调用 `MES::set_log_enable(true)`，放开 `_log`(DEBUG) 级别输出（默认被过滤），使后台日志页可见调试级别明细
+- **修复 MES 输出回调失效（核心 message 模块）**：`print.cpp` 的 `set_output_callback` 与 `get_output_callback` 各自声明独立局部 static，设与读不是同一变量→回调从未触发、日志环收不到任何 `LOG_*` 输出（此前 `/api/logs` 只有手动 `g_log_ring.add` 的 boot 一条）。改为同一文件级 static；后台日志用 `message` 系统、经全局回调追加进 logs 环的机制自此真正生效
+- **后台日志背景色**：`cvs.clear` 由硬编码 `opencode::bg`(黑) 改为实际主题调色板 `panel.palette().bg`，与主题灰背景一致
 
 **Fixed**
 
