@@ -884,10 +884,13 @@ private:
             // 背景色：仅非默认非透明时输出
             append_bg_opt(c.background);
 
-            // 样式标志（仅变化时输出，避免 \033[0m 复位冲掉主题色）
+            // 样式标志（仅变化时输出；style 序列以 \033[0m 复位开头，会冲掉颜色，
+            // 故发出后立即重设本格前景/背景，避免选中高亮的橘黄背景/文本色丢失）
             if (c.flags != current_flags) {
                 append_style_opt(c.flags);
                 current_flags = c.flags;
+                append_fg_opt(c.foreground);
+                append_bg_opt(c.background);
             }
 
             // 宽字符占位列（U'\0'）不额外输出字符：主字符在终端已占满 2 列

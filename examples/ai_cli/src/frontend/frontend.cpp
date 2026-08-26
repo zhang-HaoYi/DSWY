@@ -354,10 +354,13 @@ void poll_backend_logs_once(uint16_t port) {
                 if (it == obj.end()) return "";
                 return it->second.is_string() ? it->second.as_string() : "";
             };
+            // 仅保留时间戳 + 原始正文（正文内已含 |LOG|/|INF| 等级别标记与 ANSI 颜色），
+            // 不再额外加 [DEBUG][log] 冗余前缀
             std::string ts = gs("timestamp"), level = gs("level");
             std::string src = gs("source"), msg = gs("message");
+            (void)src;
             if (msg.empty()) continue;
-            std::string line = "[" + ts + "] [" + level + "] [" + src + "] " + msg;
+            std::string line = "[" + ts + "] " + msg;
             lines.push_back({std::move(line), map_backend_level(level)});
         }
         std::lock_guard<std::mutex> lk(g_backlog_mtx);

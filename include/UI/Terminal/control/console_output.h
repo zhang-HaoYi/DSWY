@@ -15,6 +15,10 @@
 #include "widget.h"
 #include "scroll_view.h"
 #include "../primitives.h"
+#include "../color.h"
+#include "../text_utils.h"
+#include <optional>
+#include <cstdint>
 #include <vector>
 #include <string>
 #include <deque>
@@ -32,10 +36,104 @@ enum class log_level {
     fatal
 };
 
+/// @brief 一段带颜色的可见文本（ansi_parse_to_runs 解析产物）
+struct ansi_run {
+    std::string text;                 ///< 该段可见文本（不含转义）
+    std::optional<terminal_color> fg; ///< 前景色；空=用行级别默认色
+};
+
+/// 把 SGR 参数序列映射为可选前景色（空=复位到默认/纯样式）
+inline std::optional<terminal_color> ansi_sgr_to_fg(const std::vector<int>& p) {
+    for (size_t i = 0; i < p.size(); ++i) {
+        int v = p[i];
+        if (v == 0) return std::nullopt;                                  // 复位
+        if (v >= 30 && v <= 37) return terminal_color::from_256(static_cast<uint8_t>(v - 30));
+        if (v >= 90 && v <= 97) return terminal_color::from_256(static_cast<uint8_t>(v - 90 + 8));
+        if (v == 38 && i + 3 < p.size() && p[i + 1] == 2) {              // 真彩色前景
+            uint32_t rgb = (static_cast<uint32_t>(p[i + 2]) << 16)
+                         | (static_cast<uint32_t>(p[i + 3]) << 8)
+                         | static_cast<uint32_t>(p[i + 4]);
+            return terminal_color::from_hex(rgb);
+        }
+        // 背景/样式参数忽略（仅取前景）
+    }
+    return std::nullopt;
+}
+
+/// 解析文本中的 ANSI SGR（含裸 [..m，兼容 ESC 被传输层剥掉的情况），产生分段着色与纯文本
+inline void ansi_parse_to_runs(const std::string& in,
+                               std::vector<ansi_run>& runs,
+                               std::string& plain) {
+    std::optional<terminal_color> cur;
+    std::string buf;
+    auto flush = [&]() {
+        if (!buf.empty()) { runs.push_back({std::move(buf), cur}); buf.clear(); }
+    };
+
+    size_t i = 0;
+    while (i < in.size()) {
+        unsigned char c = static_cast<unsigned char>(in[i]);
+
+        // 标准 ANSI: ESC '[' 参数... 'm'
+        if (c == 0x1B && i + 1 < in.size() && in[i + 1] == '[') {
+            size_t j = i + 2;
+            std::vector<int> p;
+            bool is_sgr = false;
+            while (j < in.size()) {
+                char cc = in[j];
+                if (cc == ';') { ++j; continue; }
+                if (cc == 'm') { is_sgr = true; ++j; break; }
+                if (cc >= '0' && cc <= '9') {
+                    int v = 0;
+                    while (j < in.size() && in[j] >= '0' && in[j] <= '9') { v = v * 10 + (in[j] - '0'); ++j; }
+                    p.push_back(v);
+                } else break;  // 未知终结符，整体跳过该转义
+            }
+            if (is_sgr) {
+                flush();
+                cur = ansi_sgr_to_fg(p);
+                i = j;
+                continue;
+            }
+        }
+
+        // 裸 SGR（ESC 被剥掉，如 [33m）：[ 数字 ; ... m
+        if (c == '[' && i + 1 < in.size() && in[i + 1] >= '0' && in[i + 1] <= '9') {
+            size_t j = i + 1;
+            std::vector<int> p;
+            bool is_sgr = false;
+            while (j < in.size()) {
+                char cc = in[j];
+                if (cc == ';') { ++j; continue; }
+                if (cc == 'm') { is_sgr = true; ++j; break; }
+                if (cc >= '0' && cc <= '9') {
+                    int v = 0;
+                    while (j < in.size() && in[j] >= '0' && in[j] <= '9') { v = v * 10 + (in[j] - '0'); ++j; }
+                    p.push_back(v);
+                } else break;
+            }
+            if (is_sgr && !p.empty()) {
+                flush();
+                cur = ansi_sgr_to_fg(p);
+                i = j;
+                continue;
+            }
+        }
+
+        buf.push_back(static_cast<char>(c));
+        ++i;
+    }
+    flush();
+
+    plain.clear();
+    for (const auto& r : runs) plain += r.text;
+}
+
 /// @brief 日志行数据
 struct log_line {
-    std::string text;
+    std::string text;       ///< 纯文本（已剥离颜色码，供搜索/行号）
     log_level level = log_level::info;
+    std::vector<ansi_run> runs;  ///< 分段着色（append 解析填充）；空=按单色 text 绘制
 };
 
 /// @brief 终端控制台输出控件
@@ -58,7 +156,11 @@ public:
     // ===== 日志操作 =====
 
     void append(const std::string& text, log_level level = log_level::info) {
-        lines_.push_back({text, level});
+        log_line ln;
+        ln.level = level;
+        // 解析消息内置的 ANSI SGR 颜色码，拆成分段着色，避免转义以字面量残留（如 [37m）
+        ansi_parse_to_runs(text, ln.runs, ln.text);
+        lines_.push_back(std::move(ln));
         while (static_cast<int>(lines_.size()) > max_lines_) {
             lines_.pop_front();
         }
@@ -162,9 +264,23 @@ public:
             // 日志文本（右侧预留一列给滚动条，避免被滚动条覆盖）
             int has_scrollbar = scroll_.content_height() > b.height ? 1 : 0;
             int max_chars = b.width - line_num_width - has_scrollbar;
-            cvs.draw_text_bounded(b.x + line_num_width, line_y,
-                                  (std::max)(0, max_chars),
-                                  line.text, fg, pal.bg);
+            max_chars = (std::max)(0, max_chars);
+
+            if (line.runs.empty()) {
+                cvs.draw_text_bounded(b.x + line_num_width, line_y,
+                                      max_chars, line.text, fg, pal.bg);
+            } else {
+                // 分段着色：按 ansi_run 依次绘制，颜色取 run.fg，缺省用行级别色
+                int col = 0;
+                for (const auto& run : line.runs) {
+                    if (col >= max_chars) break;
+                    auto txt = text_utils::truncate_utf8(run.text, max_chars - col);
+                    if (txt.empty()) continue;
+                    terminal_color rf = run.fg ? *run.fg : fg;
+                    cvs.draw_text(b.x + line_num_width + col, line_y, txt, rf, pal.bg);
+                    col += text_utils::string_width(txt);
+                }
+            }
         }
 
         // 手动绘制右缘滚动条（不调用 scroll_.render：它会整区清填充，抹掉下方日志文本）
