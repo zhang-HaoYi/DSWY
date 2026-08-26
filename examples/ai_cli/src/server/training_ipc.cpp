@@ -83,6 +83,9 @@ bool start_training_task(const json& config) {
     auto pipe = std::make_shared<comm::ProcessPipe>();
     pipe->init(tool_path.string(), args, tools_dir.string());
     pipe->set_output_callback(handle_train_output);
+    // stderr 也归入同一解析入口：防止子进程将日志打到 stderr（如 argparse 报错、库告警）
+    // 而未被 stdout 回调捕获，导致实时日志缺失、进度解析不出。
+    pipe->set_error_callback(handle_train_output);
     pipe->set_exit_callback(on_train_exit);
 
     auto res = pipe->start();

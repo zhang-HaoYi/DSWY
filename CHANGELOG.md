@@ -7,6 +7,22 @@
 
 ---
 
+## [Unreleased] - 2026-08-26
+
+### 🐛 ai_cli 训练实时日志断裂修复（ProcessPipe 读线程 EOF 误判 + stderr 回传）
+
+**Fixed**
+
+- **`ProcessPipe` 读线程「瞬时无数据≠EOF」**（`src/communication/core/process_pipe.cpp`）：原 `PeekNamedPipe` 返回 `bytes_avail==0` 的分支会把它当管道断开处理——`CloseHandle` 丢弃 stdout 读句柄并把 `handles[0]` 替换为进程句柄，导致被拉起子进程（如 train_models）后续全部输出堆积在管道 FIFO 无人读取：前端实时日志空白、Epoch/batch/网络参数解析不出、后台日志页刷「[DBG] 管道断开/EOF」、服务端空等退出标识。修复：`bytes_avail==0` 时保持句柄并返回 true，让 `WaitForMultipleObjects` 继续等待下一批数据；真正的管道断开仍以 `PeekNamedPipe` 返回 FALSE 为准
+- **训练子进程 stderr 归入统一解析入口**（`examples/ai_cli/src/server/training_ipc.cpp`）：为 train_models 管道补上 `set_error_callback(handle_train_output)`，使子进程打到 stderr 的输出（argparse 报错、库告警等）同样进入统一解析入口，避免实时日志/进度解析丢失
+
+**Files**
+
+- `src/communication/core/process_pipe.cpp`
+- `examples/ai_cli/src/server/training_ipc.cpp`
+
+---
+
 ## [Unreleased] - 2026-08-28
 
 ### Terminal UI 渲染优化（v1.1.0）

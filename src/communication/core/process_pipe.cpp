@@ -298,20 +298,12 @@ comm_result<void> ProcessPipe::start() {
                 return false;  // 管道已断开
             }
             if (bytes_avail == 0) {
-                // 管道被 signaled 但无数据 → 写端已关闭（EOF）
-                // stdout EOF（常见，可能是 ffmpeg 关闭了 stdout 句柄）：
-                //   用进程句柄替换，WFMO 变为等待 {进程退出, stderr数据}
-                // stderr EOF（进程即将退出，触发正常退出路径）
-                print(MES::_log, "<ProcessPipe> [DBG] 管道 EOF, is_stdout=" + std::to_string(is_stdout));
-                if (is_stdout) {
-                    CloseHandle(hPipe);
-                    handles[0] = impl_->process_handle;  // 进程退出时此句柄 signaled
-                    impl_->hChildStd_OUT_Rd = nullptr;
-                    return true;
-                } else {
-                    // stderr EOF → 进程即将退出，触发错误路径走退出检查
-                    return false;
-                }
+                // 无数据 ≠ EOF：写端仍可存活（train 持续 print 时短暂读空完全正常）。
+                // 真正的断开以 PeekNamedPipe 返回 FALSE（写端全部关闭）为准，由上方
+                // if 分支捕获。若在这里 CloseHandle 并丢弃 stdout 读句柄，子进程后续
+                // 所有输出都会堆积在管道 FIFO 无人读取——前端实时日志空白、进度解析
+                // 不出、后端空等退出标识。故保持句柄，返回 true 让 WFMO 等下批数据。
+                return true;
             }
             
             if (bytes_avail > impl_->max_read_size) {

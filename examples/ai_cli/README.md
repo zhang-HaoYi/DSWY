@@ -35,6 +35,7 @@
 | 前后端职责划分 | ✅ 已重构 | 前端只读+只发送；性能监控转移服务端，经 `GET /api/sysinfo` 定时缓存 |
 | 系统性能监控 | ✅ 服务端化 | 采集从前端迁至服务端定时采集线程，前端轮询取回，不再自执行系统命令 |
 | 训练回传数据源 | ✅ 已修复 | 前端网络/进度/实时日志统一消费 `GET /api/train_models` 响应的 `current{}` 与 `logs[]` |
+| 训练实时日志 | ✅ 已修复 | `ProcessPipe` 读线程「瞬时无数据≠EOF」不再误关 stdout 管道；训练子进程 stderr 也归入统一解析入口，实时日志/进度/Epoch 解析不再断裂 |
 | 训练日志表驱动解析 | ✅ 已重构 | 每个 tool 一张解析 map（正文特征→事件令牌），支持 network/batch/epoch/耗时规范化字段 |
 | 后台日志页 | ✅ 已新增 | 终端前端新增「后台日志」界面，轮询 `GET /api/logs` 实时渲染服务端日志环（按级别着色） |
 | API 前缀统一 | ✅ 已重构 | 训练接口由 `/tools/*` 迁移至 `/api/*`：`POST/GET /api/train_models`（提交/取日志） |
@@ -270,7 +271,8 @@ build/bin/Release/
 - **职责划分**：前端只读+只发送；服务端全权执行（含系统采集、训练 IPC、日志解析）
 - **系统性能监控**：采集移至服务端定时线程缓存，前端经 `GET /api/sysinfo` 轮询，不再本地跑系统命令
 - **训练任务互斥**：`TrainingState.running` 标志 + 全局互斥锁，保证同一时间仅一个训练任务
-- **训练 IPC**：服务端定位 `tools/train_models(.exe)` → `ProcessPipe` 拉起 → 输出回调残尾缓冲 → 表驱动解析 → 写回线程安全状态库
+- **训练 IPC**：服务端定位 `tools/train_models(.exe)` → `ProcessPipe` 拉起 → 输出回调（stdout + stderr 统一入口）残尾缓冲 → 表驱动解析 → 写回线程安全状态库
+- **实时日志连续性修复**（2026-08-26）：`ProcessPipe` 读线程把瞬时 `bytes_avail==0` 误判为 EOF，CloseHandle 丢弃 stdout 读句柄致子进程后续输出堆积管道无人读取（前端实时日志空白、Epoch/网络参数解析不出、后台日志页刷「管道断开/EOF」、服务端空等退出标识）。已修复为「无数据≠EOF」保持句柄、`PeekNamedPipe` 返回 FALSE 才判断开；并为此前仅挂 stdout 的 train_models 子进程管道补上 `set_error_callback(handle_train_output)`，stderr 输出同样进入统一解析入口
 - **表驱动日志解析**：每个 tool 注册一张「正文特征→事件令牌」解析 map，主解析器查表路由（network/batch/epoch/耗时规范化字段）
 - **实时回传**：前端轮询 `GET /api/train_models?since=N`，消费响应中的 `logs[]` 与 `current{}`（网络/进度数据源）
 - **后台日志**：终端前端「后台日志」页轮询 `GET /api/logs`，实时渲染服务端日志环（按级别着色）

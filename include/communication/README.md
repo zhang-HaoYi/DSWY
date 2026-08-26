@@ -200,3 +200,4 @@ communication_module.hpp
 3. **资源管理**：进程结束后会自动关闭相关句柄
 4. **编码**：`Communication` 类使用宽字符（`std::wstring`）路径，`ProcessPipe` 使用窄字符（`std::string`）
 5. **异常处理**：`shell()` 函数在命令执行失败时会抛出 `std::runtime_error` 异常
+6. **`ProcessPipe` 读线程「无数据 ≠ EOF」（Windows）**：`read_pipe_data` 中 `PeekNamedPipe` 返回 `bytes_avail==0` 仅表示写端尚未产出新数据（子进程持续输出时瞬时读空完全正常），**此时保持读句柄并返回真**，让 `WaitForMultipleObjects` 继续等待下一批数据；**真正的管道断开（写端全部关闭）以 `PeekNamedPipe` 返回 FALSE 为判据**。切勿在 `bytes_avail==0` 时 `CloseHandle` 并丢弃 stdout 读句柄（旧实现会误判 EOF），否则被拉起子进程后续所有输出会堆积在管道 FIFO 无人读取——实时日志空白、进度解析不出、服务端空等退出标识（详见 2026-08-26 修复）
