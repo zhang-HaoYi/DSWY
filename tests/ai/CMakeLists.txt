@@ -412,6 +412,17 @@ target_compile_options(test_model_save PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj
 add_test(NAME test_model_save COMMAND test_model_save)
 
 # ------------------------------------------------------------------------------
+# 黑盒推理框架测试（统一入口 from().run() + 类型安全结果 + 设备/注册表）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_inference_framework
+    SOURCES test_inference_framework.cpp
+    DEPENDS ai_network ai_network_gpu debug_test network parser
+)
+target_compile_options(test_inference_framework PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_inference_framework COMMAND test_inference_framework)
+
+# ------------------------------------------------------------------------------
 # 卷积反向传播 / 数值梯度测试
 # ------------------------------------------------------------------------------
 # C2f backward 数值梯度验证
@@ -562,6 +573,7 @@ add_custom_target(test_ai DEPENDS
     test_yolov8_variant
     test_minimal_yolov8_gradient
     test_model_save
+    test_inference_framework
     test_gpu_backward
     test_gpu_backward_tiling
     test_gpu_data_flow

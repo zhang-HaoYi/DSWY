@@ -1,8 +1,34 @@
 # AI 模块黑盒推理框架设计
 
 **日期**: 2026-08-24
-**状态**: Draft
+**状态**: 核心已实施
 **作者**: MiMoCode Compose
+
+---
+
+## [S0] 实施进度（2026-08-26 更新）
+
+**状态：核心已实施** —— 设计落地为 `include/AI/inference/`（头文件）与 `src/ai_network/inference/`（源文件；因并入现有静态库 `mylib_ai_network`，源文件归入该库的 `inference/` 子目录，而非独立的 `src/AI/inference/`）。
+
+### 已实施（对应 S11 步骤 1-3）
+- **S11-1 基础设施**：`model_adapter_base` + `model_registry` + `device_selector` 全部落地。
+- **S11-2 YOLOv8 适配器**：`yolo_adapter`（复用 `yolov8_network::load/predict` + `parse_detections`，自实现 letterbox(640) 预处理 + 逆映射回原图后处理；内含式识别 .pt/.json 的 `type="yolov8"` 与 .onnx 的 `ONNX` 魔数）。
+- **S11-3 链式 API**：`inference_builder` + `inference_result`，`from().device().conf_threshold().iou_threshold().run().output<T>()` 统一入口可用。
+- 附带落地 **S11-5 测试**：`tests/ai/test_inference_framework.cpp`（debug::test 框架，6 项全部通过：结果类型 / 设备选择 / 注册表 / can_load / 无效路径优雅失败 / YOLOv8 端到端 `from().run()`），已注册进 `tests/ai/CMakeLists.txt` 并加入 `test_ai` 聚合目标。
+
+### 与设计文档的出入（按实现校正）
+- **返回类型**：适配器 `load()` 返回 `mylib::result<std::shared_ptr<network_base>, network_error>`（不抛异常），而非设计的裸返回值。
+- **`meta()`**：适配器返回 `const model_meta&` 引用（避免按值拷贝产生悬垂），而非按值返回。
+- **编排钩子**：统一推理编排 `run()` 放入基类默认实现（preprocess → `net_->predict` → postprocess），并新增 `run_image()`（HWC 像素入口）与 `run_preprocessed()`（跳过内置预处理，供链式 API 覆盖预处理函数时调用）两个钩子；新增 `accepts_image()`、`apply_config()`（后处理阈值下发）虚函数。
+- **Builder 扩展**：新增 `max_detections()`；`from()` 采用**延迟加载**（仅做适配器探测，首次 `run()` 才真正加载模型）；新增 `ok()`/`error()`/`model_path()`。
+- **`inference_result`**：以 `std::any` 承载专用结果 `extra_`，`as<T>()` 与 `output<T>()` 等价；新增 `detections()` 便捷访问、`set<T>()`、`set_elapsed_ms()`。
+- **文件归属**：源码位于 `src/ai_network/inference/`（并入 `mylib_ai_network` STATIC 库，CMake 源列表已登记 5 个 .cpp）。
+- **注册机制**：`yolo_adapter` 的 `REGISTER_MODEL_ADAPTER` 置于头文件末尾——任何 include 本头的 TU 都会执行注册，规避静态库按需拉取 .obj 时注册对象被丢弃的链接问题。
+
+### 后续待实施（S11 步骤 4、6）
+- S11-4 **MLP 适配器**（`mlp_adapter`，复用 `native_network`）—— 待实施。
+- S11-6 **ai_cli HTTP 推理端点**（`POST /inference/predict`）—— 待实施。
+- CLI 工具 `ai_infer`（可选）—— 待实施。
 
 ---
 
@@ -378,26 +404,26 @@ include/AI/inference/
     ├── yolo_adapter.h             # YOLOv8 适配器
     └── mlp_adapter.h              # MLP 适配器
 
-src/AI/inference/
+src/ai_network/inference/          # 并入 mylib_ai_network 静态库（非独立 src/AI/inference）
 ├── inference_builder.cpp
 ├── inference_result.cpp
 ├── model_registry.cpp
 ├── device_selector.cpp
 └── adapters/
-    ├── yolo_adapter.cpp
-    └── mlp_adapter.cpp
+    ├── yolo_adapter.cpp           # ✅ 已实现
+    └── mlp_adapter.cpp            # ⏳ 待实施（S11-4）
 
 tests/ai/
-└── test_inference_framework.cpp   # 推理框架测试
+└── test_inference_framework.cpp   # 推理框架测试（✅ 已实现，6 项通过）
 ```
 
 ---
 
 ## [S11] 实施顺序
 
-1. **基础设施**：`model_adapter_base` + `model_registry` + `device_selector`
-2. **YOLOv8 适配器**：`yolo_adapter`（复用现有 `yolov8_network::load/predict`）
-3. **链式 API**：`inference_builder` + `inference_result`
-4. **MLP 适配器**：`mlp_adapter`（复用现有 `native_network`）
-5. **测试**：`test_inference_framework.cpp`
-6. **ai_cli 集成**：HTTP 推理端点
+1. **基础设施**：`model_adapter_base` + `model_registry` + `device_selector` — ✅ 已完成
+2. **YOLOv8 适配器**：`yolo_adapter`（复用现有 `yolov8_network::load/predict`）— ✅ 已完成
+3. **链式 API**：`inference_builder` + `inference_result` — ✅ 已完成
+4. **MLP 适配器**：`mlp_adapter`（复用现有 `native_network`）— ⏳ 待实施
+5. **测试**：`test_inference_framework.cpp` — ✅ 已完成（6 项通过，已入 `test_ai` 聚合）
+6. **ai_cli 集成**：HTTP 推理端点（另含可选 CLI 工具 `ai_infer`）— ⏳ 待实施

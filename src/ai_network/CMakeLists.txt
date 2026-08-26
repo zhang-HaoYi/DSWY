@@ -24,6 +24,12 @@ add_library(mylib_ai_network STATIC
     api/model_io.cpp           # model_exporter 方法实现（从header-only拆分）
     api/streaming_dataset.cpp  # 流式数据集（按需加载+LRU缓存）
     api/full_trainer.cpp       # full_trainer 方法实现（从header-only拆分）
+    # ===================== 推理框架（黑盒加载即用） =====================
+    inference/inference_result.cpp
+    inference/device_selector.cpp
+    inference/model_registry.cpp
+    inference/inference_builder.cpp
+    inference/adapters/yolo_adapter.cpp
 )
 
 target_include_directories(mylib_ai_network

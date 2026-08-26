@@ -16,6 +16,7 @@
 - **兼容层**：YOLOv8、GGUF 模型格式
 - **统一 API**：PyTorch/Keras 风格的链式接口
 - **AI 调度器**：纯策略层，封装物理线程池，Inter-op/Intra-op 并行策略管理
+- **AI 黑盒推理框架**：`AI::inference` 命名空间，`from()` 链式 API + 类型安全结果 + 文件→适配器黑盒路由（详见下方「AI 黑盒推理框架」）
 
 ## 目录结构
 
@@ -860,6 +861,41 @@ if (result.success) {
 - `"rhi-gl"` — 强制使用 OpenGL，失败则报错
 - 不允许自动回落到其他设备
 
+## AI 黑盒推理框架（AI::inference）
+
+提供「加载即用、链式调用、结果类型安全」的统一推理入口，命名空间 `AI::inference`，实现并入 `mylib_ai_network` 静态库（源码 `src/ai_network/inference/`）。设计文档见 `docs/compose/specs/2026-08-24-blackbox-inference-framework-design.md`。推理框架独立于训练模块，仅依赖 `network_base::predict()` 等推理侧能力。
+
+### 核心能力
+
+- **统一入口**：`inference::from("model.pt").run(...)` 链式一步推理；`from()` 采用延迟加载（仅做适配器探测，首次 `run()` 才真正加载模型）。
+- **黑盒路由**：`model_registry` 按 文件扩展名 → 各适配器 `can_load()`（内容式探测：JSON `type` 字段、`.onnx` 魔数、扩展名覆盖）自动路由模型类型；`REGISTER_MODEL_ADAPTER` 宏静态注册。
+- **类型安全结果**：`inference_result` 携带底层 `tensor_data` + 专用包装（`detect_result` / `classify_result`），`as<T>()` / `output<T>()` 提取。
+- **设备可选**：`.device("auto"|"cpu"|"rhi-gl"|"rhi-dx")`，自动模式自 `device_selector` 选 RHI 最优后端（Win: DX12，其他: GL）并支持 CPU 回退。
+- **预处理可插拔**：`.preprocess(fn)` 覆盖模型内嵌预处理；检测类含 `.conf_threshold()/.iou_threshold()/.max_detections()` 后处理阈值。
+
+### 使用示例（YOLOv8 目标检测）
+
+```cpp
+#include "AI/inference/inference.h"
+using namespace AI::inference;
+
+// HWC 像素数据 + 宽高
+auto res = from("yolov8n.pt")
+    .device("auto")
+    .conf_threshold(0.25f)
+    .iou_threshold(0.45f)
+    .run(image_data, w, h);
+
+if (res.ok()) {
+    auto det = res.output<detect_result>();   // 坐标已映射回原图
+    for (auto& d : det.detections)
+        std::cout << d.label << ": " << d.confidence << "\n";
+}
+
+// 直接输入模型张量
+auto out = from("model.pt").run(input_tensor).output<tensor_data>();
+```
+
 ## 快速开始
 
 1. 包含主头文件：
@@ -971,6 +1007,13 @@ A: 继承 `layer_base` 类并实现：
 5. **编译要求**：需要 C++20 标准，CMake 3.20+，以及 nlohmann/json 库
 
 ## 更新日志
+
+### v2.10 (2026-08-26) — AI 黑盒推理框架（核心已实施）
+- **新增 `AI::inference` 模块**（头文件 `include/AI/inference/` + 源码 `src/ai_network/inference/`）：`model_adapter_base` 适配器基类、`model_registry` 文件→适配器黑盒路由（`REGISTER_MODEL_ADAPTER` 宏）、`device_selector` 设备选择（auto/cpu/rhi-gl/rhi-dx，RHI 最优 + CPU 回退）、`inference_builder` 链式 API（`from()`/`device()`/`preprocess()`/`conf_threshold()`/`iou_threshold()`/`max_detections()`/`run()`/`meta()`）、`inference_result` 类型安全结果（`tensor_data`/`detect_result`/`classify_result`，`as<T>()`/`output<T>()`）
+- **`yolo_adapter`**：复用 `yolov8_network::load/predict` + `parse_detections`，自实现 letterbox(640) 预处理 + 逆映射回原图后处理；内含式识别 .pt/.json 的 `type="yolov8"` 与 .onnx 的 `ONNX` 魔数；`REGISTER_MODEL_ADAPTER` 置于头文件末尾规避静态库注册对象被丢弃的链接问题
+- **CMake**：`src/ai_network/CMakeLists.txt` 的 `mylib_ai_network` 源列表新增 5 个 .cpp（inference_result/device_selector/model_registry/inference_builder/adapters/yolo_adapter）
+- **测试**：新增 `tests/ai/test_inference_framework.cpp`（debug::test 框架，6 项全部通过），已注册入 `tests/ai/CMakeLists.txt` 并加入 `test_ai` 聚合目标
+- 设计文档状态 Draft → 核心已实施（`docs/compose/specs/2026-08-24-blackbox-inference-framework-design.md`）
 
 ### v2.9 (2026-08-25) — full_trainer 头/源分离 + 训练 val/test 分流 + NDJSON 自动分流
 - **full_trainer 头/源分离**：`network.h` 中 full_trainer 全部方法实现（`load_dataset`/`build_network`/`run`/`train_loop`/`generate_mlp_synthetic_data`/`train_loop_mlp`/`run_validation`）迁移至新文件 `src/ai_network/api/full_trainer.cpp`（去 inline，保留完整签名），原位置替换为迁移说明注释；CMakeLists 登记 `api/streaming_dataset.cpp` + `api/full_trainer.cpp`

@@ -1,8 +1,8 @@
 # AI/network 模块开发手册
 
-**版本**: 1.22.0  
-**最后更新**: 2026-08-25  
-**对应代码**: `include/AI/network/` + `src/AI/`
+**版本**: 1.23.0  
+**最后更新**: 2026-08-26  
+**对应代码**: `include/AI/network/` + `src/ai_network/`
 
 ---
 
@@ -24,6 +24,7 @@ AI/network 是 My_lib 的神经网络计算核心模块，提供从张量运算�
 - **强化学习**: Q-learning Agent 模板实现
 - **训练可视化**: 实时 loss 曲线 + 精度曲线图表
 - **模型持久化**: JSON/Binary/ONNX 三种导出格式
+- **AI 黑盒推理框架**: `AI::inference` 命名空间，`from()` 链式 API + 类型安全结果 + 文件→适配器黑盒路由（并入 `mylib_ai_network`，详见「AI 黑盒推理框架」）
 
 ### 目录结构
 
@@ -151,6 +152,52 @@ net.save("model.json");    // .json：json主文件(元数据+config+权重引�
 network net2 = network::load("model.pt");  // 从.pt加载（空网络自动重建结构）
 ```
 
+### AI 黑盒推理框架（AI::inference）
+
+「加载即用、链式调用、结果类型安全」的统一推理入口，命名空间 `AI::inference`。头文件位于 `include/AI/inference/`，源码位于 `src/ai_network/inference/`（并入 `mylib_ai_network` 静态库）。设计文档见 `docs/compose/specs/2026-08-24-blackbox-inference-framework-design.md`（状态：核心已实施，S11 步骤 1-3）。
+
+```
+include/AI/inference/
+├── inference.h                  # 统一入口（聚合 include）
+├── inference_builder.h          # 链式 API：from()/device()/preprocess()/conf_threshold()/iou_threshold()/max_detections()/run()/meta()
+├── inference_result.h           # tensor_data / detect_result / classify_result / inference_result(as<T>()/output<T>())
+├── model_adapter.h              # model_adapter_base / model_meta / device_config / inference_config
+├── model_registry.h             # 文件→适配器路由 + REGISTER_MODEL_ADAPTER 宏
+├── device_selector.h            # resolve()/normalize()/to_network_device()/is_rhi()
+└── adapters/yolo_adapter.h      # YOLOv8 适配器（注册宏置于头文件末尾）
+
+src/ai_network/inference/
+├── inference_builder.cpp
+├── inference_result.cpp
+├── model_registry.cpp
+├── device_selector.cpp
+└── adapters/yolo_adapter.cpp
+```
+
+要点：
+- **黑盒路由**：`model_registry::find()` 按 文件扩展名 → 各适配器 `can_load()`（内容式探测：自实现 JSON 主文件的 `type` 字段如 `"yolov8"`、`.onnx` 的 `ONNX` 魔数、扩展名手动覆盖）自动路由模型类型；`REGISTER_MODEL_ADAPTER(name, class)` 静态注册，`override_adapter(ext, name)` 手动覆盖。
+- **设备**：`device_selector::resolve("auto"|"cpu"|"rhi-gl"|"rhi-dx")`，自动模式选 RHI 最优后端（Win: DX12，其他: GL）并支持 CPU 回退；`to_network_device()` 映射到 `network::device_type`。
+- **编排**：基类默认 `run()` = `preprocess → net_->predict → postprocess`；另暴露 `run_image()`（HWC 像素入口）与 `run_preprocessed()`（跳过内置预处理，供链式覆盖预处理时调用）。
+- **yolo_adapter**：复用 `yolov8_network::load/predict` + `parse_detections`，自实现 letterbox(640) 预处理 + 逆映射回原图后处理；坐标映射上下文保存在适配器实例（单输入推理串行安全）。
+- **延迟加载**：`from()` 仅探测适配器，首次 `run()` 才真正加载模型；`ok()`/`error()`/`model_path()` 提供状态查询。
+
+```cpp
+#include "AI/inference/inference.h"
+using namespace AI::inference;
+
+auto res = from("yolov8n.pt")
+    .device("auto").conf_threshold(0.25f).iou_threshold(0.45f)
+    .run(image_data, w, h);                       // HWC 像素
+
+if (res.ok()) {
+    auto det = res.output<detect_result>();       // 坐标已映射回原图
+    for (auto& d : det.detections)
+        std::cout << d.label << ": " << d.confidence << "\n";
+}
+```
+
+MLP 适配器（S11-4）、ai_cli HTTP 推理端点（S11-6）、CLI 工具 `ai_infer` 为后续待实施项。
+
 ### YOLOv8 yaml scales 变体加载与构建
 
 `load_config_from_yaml(path, variant)` 解析 `scales:` 字段并返回选中的变体缩放参数（默认选 yaml 中第一个变体，保序）。`build_from_config`/`init_from_config` 支持 `variant_name` 传参选择变体：
@@ -192,6 +239,7 @@ ctest -R ai_network -V
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| 1.23.0 | 2026-08-26 | AI 黑盒推理框架（核心已实施）：新增 `AI::inference` 模块（头文件 `include/AI/inference/` + 源码 `src/ai_network/inference/` 并入 `mylib_ai_network`）。`model_adapter_base` + `model_registry`（文件→适配器黑盒路由，`REGISTER_MODEL_ADAPTER` 宏）+ `device_selector`（auto/cpu/rhi-gl/rhi-dx，RHI 最优 + CPU 回退）+ `inference_builder`（`from()` 链式 API，延迟加载）+ `inference_result`（`tensor_data`/`detect_result`/`classify_result`，`as<T>()`/`output<T>()`）；`yolo_adapter` 复用 `yolov8_network::load/predict` + `parse_detections`，自实现 letterbox(640) 预处理 + 逆映射回原图，注册宏置于头文件末尾规避静态库注册对象丢失；CMake 源列表登记 5 个 .cpp；测试 `tests/ai/test_inference_framework.cpp` 6 项通过，已入 `test_ai` 聚合；设计文档 Draft → 核心已实施。MLP 适配器 / ai_cli HTTP 端点 / CLI 工具为后续 |
 | 1.22.0 | 2026-08-25 | full_trainer 头/源分离 + 训练 val/test 分流 + NDJSON 自动分流：`network.h` 中 full_trainer 全部方法实现迁移至 `src/ai_network/api/full_trainer.cpp`（去 inline，7 方法）；`streaming_dataset.h` 头/源分离（header-only → 纯声明）+ split 支持（`coco_image_entry::split`、`load_from_ndjson`/`load_coco` 新增 `split_filter` 空串=不过滤、新增 `count_splits`）；CMakeLists 登记 `api/streaming_dataset.cpp` + `api/full_trainer.cpp`；类型扩展（`full_train_result::test_loss`、`training_history::test_loss` + `to_csv` 加列、`full_training_config::run_test`）；修复 add_epoch 级联 bug（val_loss 误填 train_acc 参数位）与 CSV 13 列 vs 10 列不匹配；`run_validation` 支持 val split 分流（存在 `split=="val"` 时仅从 val 抽样，默认取 10% 上限 10，无则随机抽全量 fallback）；新增 `run_test` 测试集评估（流式加载 test split + 分批推理计算 test_loss）；`ndjson_converter` 无 split 字段且样本数 ≥30 时固定 seed42 自动 7/1/2 分流（<30 走 fallback）；`train_loop` 训练集仅用 train split（val/test 隔离，无 split 回退全量），`load_coco` 加载日志追加各 split 照片数；编译验证通过（mylib_ai_network / test_ai_network / ai_cli / train_models） |
 | 1.21.0 | 2026-08-23 | YOLOv8 yaml scales 变体加载与构建：`load_config_from_yaml(path, variant)` 解析 `scales:`（命名变体映射 `n/s/m/l/x:[depth,width,max]` 与独立单一缩放 `[d,w,m]`，默认选第一个，保序）；`build_from_config`/`init_from_config` 新增 `variant_name` + `apply_variant()`，`build_backbone`/`build_head` 经 `scale_ch`/`scale_depth` 应用缩放；`model_config` 扩展 `variant_scaling`/`scales`/`max_channels`/`variant_name`；loader 由 `yolov8.h` 移入 `yolov8_network.h`（解 `inference_result` 命名冲突）；test_yolov8_variant 4/4；ai_cli tools 随主工程编译 |
 | 1.20.0 | 2026-08-22 | 模型保存逻辑重构：`.pt` 自包含化（元数据内嵌 config，空网络 load 自动重建）；`.json` 配套 `model_serializer::save_weights_binary` 伴生 `.weights.bin`（AI 模块原生二进制保留函数）；黑盒训练器 `train_loop` 实际使用 `cfg.model_format`/`cfg.save_formats` 多格式保存；AUTO 解析落地（YOLOv8→`.pt`/其他→`.json`）；修复 `save_pytorch` 跨容器迭代器断言；test_model_save 4/4 |

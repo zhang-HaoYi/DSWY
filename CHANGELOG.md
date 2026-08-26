@@ -9,6 +9,30 @@
 
 ## [Unreleased] - 2026-08-26
 
+### 🧩 AI 黑盒推理框架（AI::inference 核心已实施）
+
+**Added**
+
+- **AI 黑盒推理框架核心**（命名空间 `AI::inference`）：新增头文件 `include/AI/inference/`（`inference.h` 统一入口 / `inference_builder.h` 链式 API / `inference_result.h` 类型安全结果 / `model_adapter.h` 适配层 / `model_registry.h` 文件→适配器路由 / `device_selector.h` 设备选择 / `adapters/yolo_adapter.h`）与源码 `src/ai_network/inference/`（并入现有静态库 `mylib_ai_network`）——`inference::from("model.pt").run(...)` 加载即用、链式调用、结果类型安全
+- **`model_adapter_base` + `model_registry`**：统一适配器基类与黑盒路由（文件扩展名 → 各适配器 `can_load()` 内容式探测），`REGISTER_MODEL_ADAPTER` 宏静态注册、`override_adapter()` 手动覆盖
+- **`device_selector`**：设备解析（`auto`/`cpu`/`rhi-gl`/`rhi-dx`），自动模式选 RHI 最优后端（Win: DX12，其他: GL）+ CPU 回退；`to_network_device()`/`is_rhi()` 映射网络层设备
+- **`inference_builder`**：`from()` 链式 API（`device()`/`preprocess()`/`conf_threshold()`/`iou_threshold()`/`max_detections()`/`run()`/`meta()`），延迟加载模型（首次 `run()` 才真正加载）
+- **`inference_result`**：独立 `tensor_data` + 类型安全专用包装（`detect_result`/`classify_result`），`as<T>()`/`output<T>()` 提取
+- **`yolo_adapter`**：复用 `yolov8_network::load/predict` + `parse_detections`，自实现 letterbox(640) 预处理 + 逆映射回原图后处理；内含式识别 .pt/.json 的 `type="yolov8"` 与 .onnx 的 `ONNX` 魔数；注册宏置于头文件末尾，规避静态库按需拉取 .obj 时注册对象被丢弃的链接问题
+- **CMake**：`src/ai_network/CMakeLists.txt` 的 `mylib_ai_network` 源列表登记 5 个 .cpp（inference_result/device_selector/model_registry/inference_builder/adapters/yolo_adapter）
+- **测试** `tests/ai/test_inference_framework.cpp`（debug::test 框架，6 项全部通过：结果类型 / 设备选择 / 注册表 / can_load / 无效路径优雅失败 / YOLOv8 端到端 `from().run()`），已注册入 `tests/ai/CMakeLists.txt` 并加入 `test_ai` 聚合目标
+- 设计文档 `docs/compose/specs/2026-08-24-blackbox-inference-framework-design.md` 状态 Draft → 核心已实施（S11 步骤 1-3 基础/YOLOv8/链式 API）；MLP 适配器 / ai_cli HTTP 端点 / CLI 工具为后续
+
+**Files**
+
+- `include/AI/inference/inference.h`、`inference_builder.h`、`inference_result.h`、`model_adapter.h`、`model_registry.h`、`device_selector.h`、`adapters/yolo_adapter.h`（新增）
+- `src/ai_network/inference/inference_builder.cpp`、`inference_result.cpp`、`model_registry.cpp`、`device_selector.cpp`、`adapters/yolo_adapter.cpp`（新增）
+- `src/ai_network/CMakeLists.txt`、`tests/ai/CMakeLists.txt`、`tests/ai/test_inference_framework.cpp`（修改/新增）
+
+---
+
+## [Unreleased] - 2026-08-26
+
 ### 🐛 ai_cli 实时日志自动滚动偏移修复（UI v3.11.1）
 
 **Fixed**

@@ -2,14 +2,14 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.20
-**更新日期**: 2026-08-25
+**版本**: 1.14.22
+**更新日期**: 2026-08-26
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
 
-最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.20）。
+最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.22）。
 
 ## 快速开始
 
@@ -231,7 +231,7 @@ cmake --preset x64-debug-manifest
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
 | [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考、SSE 解析器（4 格式自动识别）、LRU+TTL+磁盘持久化缓存、多后端并发池 | STATIC | [docs](docs/ai/client/) |
-| [AI/network](include/AI/network/README.md) | 神经网络框架：训练/推理、GPU 加速（7 种 backward 着色器）、YOLOv8 兼容层、GGUF 解析、强化学习 | STATIC | [docs](docs/ai/network/) |
+| [AI/network](include/AI/network/README.md) | 神经网络框架：训练/推理、GPU 加速（7 种 backward 着色器）、YOLOv8 兼容层、GGUF 解析、强化学习、AI 黑盒推理框架（`AI::inference`，见 [推理头文件](include/AI/inference/inference.h)） | STATIC | [docs](docs/ai/network/) |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
 | [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端，多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
 
@@ -400,6 +400,7 @@ My_lib/
 │   │   │   ├── layers/             # 网络层实现
 │   │   │   ├── models/             # 网络模型
 │   │   │   └── rl/                 # 强化学习
+│   │   ├── inference/              # AI 黑盒推理框架（AI::inference，from()链式API）
 │   │   ├── tts/                    # 语音合成接口
 │   │   └── README.md
 │   ├── audio/                      # 音频系统（SDL2 后端、多轨道混音）
@@ -654,6 +655,7 @@ ctest -C Debug --test-dir build --output-on-failure
 | `tests/ai/test_yolov8.cpp` | YOLOv8 GPU 训练完整测试 |
 | `tests/ai/test_yolov8_variant.cpp` | YOLOv8 yaml scales 变体加载与构建 |
 | `tests/ai/test_model_save.cpp` | 模型保存格式（.pt/.json）测试 |
+| `tests/ai/test_inference_framework.cpp` | AI 黑盒推理框架测试（debug::test，结果类型/设备/注册表/can_load/YOLOv8 端到端，6 项） |
 | `tests/ai/test_ai_network.cpp` | AI 网络兼容层测试 |
 | `tests/ai/test_gpu_backward.cpp` | GPU 反向传播正确性测试 |
 | `tests/ai/test_gl_layer_consistency.cpp` | GL vs CPU 逐层一致性对拍 |
@@ -690,7 +692,7 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.14.20 (2026-08-25)
+**最新版本**: 1.14.22 (2026-08-26)
 
 详细变更记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
