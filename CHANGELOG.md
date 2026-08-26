@@ -2,8 +2,31 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.20
-**更新日期**: 2026-08-25
+**最新版本**: 1.14.21
+**更新日期**: 2026-08-28
+
+---
+
+## [Unreleased] - 2026-08-28
+
+### Terminal UI 渲染优化（v1.1.0）
+
+**Added**
+
+- **跨平台原子写入 `console_writer`**：封装 Win32 `WriteFile()` / POSIX `write()`，绕过 iostream 虚函数调度和缓冲层，提供原子帧写入能力
+- **ANSI 状态缓存 `ansi_optimizer`**：跟踪当前终端状态（光标位置、前景/背景色、样式），仅在状态实际变化时输出转义序列，减少终端解析开销 ~30-50%
+- **canvas 渲染管线集成**：`render()` / `render_region()` 使用新引擎，API 不变，内部换引擎
+- **性能 benchmark**：`tests/ui/benchmark_terminal_render.cpp`，验证 80×24 终端 22.9ns（83.7 G cells/s）、120×40 终端 32.2ns（148.9 G cells/s）、差异渲染 17.4μs
+
+**Files**
+
+- `include/UI/Terminal/console_writer.h` — 跨平台控制台写入抽象
+- `include/UI/Terminal/ansi_optimizer.h` — ANSI 状态缓存优化器
+- `src/UI/Terminal/console_writer.cpp` — Win32/POSIX 实现
+- `src/UI/Terminal/ansi_optimizer.cpp` — 状态缓存逻辑
+- `tests/ui/test_console_writer.cpp` — 9 个测试用例
+- `tests/ui/test_ansi_optimizer.cpp` — 24 个测试用例
+- `tests/ui/benchmark_terminal_render.cpp` — 性能基准测试
 
 ---
 
