@@ -412,6 +412,10 @@ int run_server(uint16_t port) {
     g_start_time = std::chrono::system_clock::now();
     LOG_INFO("ai-cli 后端模式启动，监听端口: {}", port);
 
+    // 关闭 MES 级别过滤：使 _log(DEBUG) 级别日志得以输出（默认被过滤），
+    // 否则后台日志页看不到调试级别明细
+    MES::set_log_enable(true);
+
     // 注册日志输出回调：所有 LOG_* 都会镜像写入环形缓冲区供 /api/logs 查询
     MES::set_output_callback([](MES::print_type type, const std::string& msg) {
         g_log_ring.add(LogRing::level_str(type), "log", msg);
