@@ -39,6 +39,7 @@
 | 训练日志表驱动解析 | ✅ 已重构 | 每个 tool 一张解析 map（正文特征→事件令牌），支持 network/batch/epoch/耗时规范化字段 |
 | 后台日志页 | ✅ 已新增 | 终端前端新增「后台日志」界面，轮询 `GET /api/logs` 实时渲染服务端日志环（按级别着色） |
 | API 前缀统一 | ✅ 已重构 | 训练接口由 `/tools/*` 迁移至 `/api/*`：`POST/GET /api/train_models`（提交/取日志） |
+| 实时日志自动滚动 | ✅ 已修复 | `terminal_console_output::append()` 在 `scroll_to_bottom()` 前先 `set_content_height`（基于最新行数贴底），最新行始终在视口内，实时日志区不再停在历史/中间位置 |
 
 ---
 

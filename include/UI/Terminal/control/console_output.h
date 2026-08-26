@@ -62,6 +62,10 @@ public:
         while (static_cast<int>(lines_.size()) > max_lines_) {
             lines_.pop_front();
         }
+        // 先同步内容高度再贴底：否则 scroll_to_bottom 基于 append 前的旧行数计算，
+        // 追加越多 offset 越不准（视口停在历史/中间，最新行不在屏内）。
+        // update() 才刷新 content_height_，故此处必须先 set_content_height。
+        scroll_.set_content_height(static_cast<int>(lines_.size()));
         if (auto_scroll_) {
             scroll_.scroll_to_bottom();
         }

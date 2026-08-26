@@ -2,8 +2,22 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.21
-**更新日期**: 2026-08-28
+**最新版本**: 1.14.22
+**更新日期**: 2026-08-26
+
+---
+
+## [Unreleased] - 2026-08-26
+
+### 🐛 ai_cli 实时日志自动滚动偏移修复（UI v3.11.1）
+
+**Fixed**
+
+- **`terminal_console_output::append()` 贴底使用旧行数**（`include/UI/Terminal/control/console_output.h`）：原实现在追加新日志行后直接调 `scroll_.scroll_to_bottom()`，而 `scroll_to_bottom` 使用的是尚未刷新的旧 `content_height_`（该值只在 render 循环处理 `update()` 阶段才被 `set_content_height(lines_.size())` 刷新），导致追加行数越多滚动偏移越偏低，auto_scroll 停在历史/中间位置、最新行不在视口内——使 ai_cli 前端"实时日志"区滚动不正确（后台日志页因增量小、视口大不明显）。修复：在 `scroll_to_bottom()` 之前先 `scroll_.set_content_height(lines_.size())`，保证贴底基于最新行数。代码已编译通过
+
+**Files**
+
+- `include/UI/Terminal/control/console_output.h`
 
 ---
 

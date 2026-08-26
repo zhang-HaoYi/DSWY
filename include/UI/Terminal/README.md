@@ -582,6 +582,12 @@ console.set_search_query("错误");
 console.render(cvs);
 ```
 
+> **自动滚动修复（2026-08-26）**：`append()` 增加新行后，若 `auto_scroll_` 开启，先在
+> `scroll_to_bottom()` **之前**调用 `scroll_.set_content_height(lines_.size())` 同步内容高度。
+> 否则 `scroll_to_bottom` 会基于 append 前的**旧** `content_height_`（该值仅在 render 循环的
+> `update()` 阶段才被刷新）计算贴底偏移——追加行数越多滚动偏移越偏低，auto_scroll 停在历史/中间
+> 位置、最新行不在视口内（ai_cli 前端"实时日志"区滚动不正确；后台日志页因增量小、视口大不明显）。
+
 ### 国际化标签 (terminal_i18n_label)
 
 ```cpp
@@ -614,6 +620,10 @@ label.render(cvs);
 
 ## 更新记录
 
+- **v3.11.1 (2026-08-26)**：修复 `terminal_console_output` 自动滚动偏移偏低
+  - `append()` 在 `scroll_to_bottom()` 之前先 `scroll_.set_content_height(lines_.size())`，
+    避免贴底基于刷新的旧 `content_height_`（`update()` 才刷新），使 ai_cli 前端"实时日志"区
+    始终停在最新行（后台日志页增量小、视口大，此前不明显）
 - **v3.11.0 (2026-08-23)**：补全缺失核心控件（9 个新控件）
   - **容器与布局控件**：
     - `terminal_container`：通用容器，支持滚动裁剪、自定义背景色、滚动条
