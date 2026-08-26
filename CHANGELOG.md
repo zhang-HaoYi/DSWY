@@ -101,7 +101,7 @@
 - **主题背景传播到画布（terminal_ui）**：修复「主题色未传递」——`terminal_ui_manager::create_canvas`/`create_full_screen_canvas` 创建画布时默认带当前主题背景色，`interactive_menu` 默认底色取 `theme_manager.palette().bg`；后台日志页与菜单等终端 UI 统一用主题底色（默认 opencode 近黑），不再各自透明/硬编码不一致
 - **修复优化渲染丢失主题色**：`canvas::render_segment_optimized` 对普通单元格(flags=0)也调用 `append_style(0)`，输出 `\033[0m` 把刚设置的主题前景/背景复位成终端默认 → 主题色整体失效。改为仅在样式标志变化时才输出 style 序列，与旧差异渲染路径一致
 - **ai_cli/终端测试补链 `mylib_ui_terminal`**：console_writer/ansi_optimizer 拆入静态库后，ai_cli 与 test_terminal_html(_visual) 未链接该库导致 `LNK2001` 无法解析符号；补上链接依赖
-- **修复菜单选中高亮变透明**：`render_segment_optimized` 对带样式(bold)单元格经 `make_style()` 输出 `\033[0m` 复位，把选中项 fg=深色+bg=accent(橘黄) 冲掉→透明；改为发出样式后立即重设本格前景/背景
+- **修复菜单选中高亮变透明**：`render_segment_optimized` 对带样式(bold)单元格经 `make_style()` 输出 `\033[0m` 复位，把选中项 fg=深色+bg=accent(橘黄) 冲掉→透明；改为发出样式后立即重设本格前景/背景，且 `ansi_optimizer::append_style` 发出复位后**使 fg/bg 缓存失效**（否则紧随的重设被去重跳过）
 - **后台日志行去冗余前缀**：`frontend::poll_backend_logs_once` 只保留 `[时间戳] 正文`（正文已含 `|LOG|` 等标记），去掉多余的 `[DEBUG][log]`
 - **console_output 解析 ANSI 颜色**：`terminal_console_output::append` 解析消息内置 SGR 颜色码（`\x1b[...m` 及 ESC 被剥掉的裸 `[..m`），拆成分段着色渲染（30-37/90-97 标准色、38;2 真彩色、0 复位），不再以 `[37m` 字面量残留
 

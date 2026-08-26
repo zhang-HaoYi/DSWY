@@ -174,6 +174,11 @@ void ansi_optimizer::append_style(uint8_t flags) {
         buffer_.append(make_style(flags));
         last_style_ = static_cast<int>(flags);
         cache_valid_ = true;
+        // make_style 总是以 SGR Reset(\033[0m) 开头，会复位前景/背景到终端默认：
+        // 必须同时使 fg/bg 缓存失效，否则后续 append_fg_color/append_bg_color 被去重
+        // 跳过，导致带样式格子（如菜单选中高亮的 bold+橙底）颜色丢失而显示透明
+        last_fg_r_ = last_fg_g_ = last_fg_b_ = -1;
+        last_bg_r_ = last_bg_g_ = last_bg_b_ = -1;
     }
 }
 
