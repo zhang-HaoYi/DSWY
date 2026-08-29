@@ -37,6 +37,23 @@ public:
     void set_training(bool training) { training_ = training; }
     bool training() const { return training_; }
 
+    // 运行统计访问：供推理复现（从训练链拷贝 running 均值/方差后切换推理态）
+    const std::vector<float>& running_mean() const { return running_mean_; }
+    const std::vector<float>& running_var() const { return running_var_; }
+
+    // 覆盖 running 统计（长度须与特征数一致）
+    mylib::result<void> set_running(const std::vector<float>& mean,
+                                    const std::vector<float>& var) {
+        if (mean.size() != num_features_ || var.size() != num_features_) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "BatchNormOperator::set_running: 统计长度与特征数不一致");
+        }
+        running_mean_ = mean;
+        running_var_ = var;
+        return mylib::result<void>::success();
+    }
+
     // 前向传播：归一化 + 仿射变换
     mylib::result<Tensor> forward(const Tensor& input) override;
 

@@ -114,4 +114,12 @@ mylib::result<void> InferenceEngine::load(const std::string& path) {
     return CheckpointIO::load_into(path, ops_);
 }
 
+void InferenceEngine::set_training(bool training) {
+    for (auto& op : ops_) {
+        if (auto* b = dynamic_cast<operators::BatchNormOperator*>(op.get())) {
+            b->set_training(training);
+        }
+    }
+}
+
 } // namespace AI::neural_network::inference

@@ -97,16 +97,26 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
             mylib::error_code::invalid_argument,
             "BatchNormOperator::forward: 输入须至少 2D [N,C,...]");
     }
-    size_t C = input.dim(1);
+
+    // ── 布局识别 ──
+    // 3D [C,H,W]：conv 单样本输出（NCHW，无 batch 维），通道在 dim0
+    // 其余（如 2D [N,C] / 4D [N,C,H,W]）：通道在 dim1
+    const bool is3d = (input.ndim() == 3);
+    const size_t C = is3d ? input.dim(0) : input.dim(1);
     if (C != num_features_) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument,
             "BatchNormOperator::forward: 通道数不匹配");
     }
 
-    size_t N = input.dim(0);                 // batch 数
-    size_t spatial = input.size() / (N * C); // 每通道空间元素数
-    size_t per_chan = N * spatial;           // 每通道统计元素总数
+    const size_t N = is3d ? 1 : input.dim(0);       // batch 数（3D 视作 1）
+    const size_t spatial = input.size() / (N * C);  // 每通道空间元素数
+    const size_t per_chan = input.size() / C;       // 每通道统计元素总数 = N*spatial
+
+    // 通道归属：3D → c = idx/spatial；NCHW → c = (idx/spatial)%C
+    auto channel_of = [&](size_t idx) -> size_t {
+        return is3d ? (idx / spatial) : ((idx / spatial) % C);
+    };
 
     const float* x = input.data();
     cached_xhat_ = Tensor(input.shape());    // 保存归一化结果，供反向使用
@@ -117,29 +127,22 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
     float* xhat = cached_xhat_.data();
 
     // 确定使用的归一化统计（均值/方差）
+    std::vector<float> batch_mean(C, 0.0f), batch_var(C, 0.0f);
     const std::vector<float>* use_mean = nullptr;
     const std::vector<float>* use_var = nullptr;
-    std::vector<float> batch_mean, batch_var;
 
     if (training_) {
         // 计算每通道 batch 均值/方差（有偏）
-        batch_mean.assign(C, 0.0f);
-        batch_var.assign(C, 0.0f);
-        for (size_t c = 0; c < C; ++c) {
-            double m = 0.0;
-            for (size_t i = 0; i < per_chan; ++i) {
-                m += x[i * C + c];
-            }
-            m /= static_cast<double>(per_chan);
-            batch_mean[c] = static_cast<float>(m);
-            double v = 0.0;
-            for (size_t i = 0; i < per_chan; ++i) {
-                double d = x[i * C + c] - m;
-                v += d * d;
-            }
-            v /= static_cast<double>(per_chan);
-            batch_var[c] = static_cast<float>(v);
+        for (size_t idx = 0; idx < input.size(); ++idx) {
+            batch_mean[channel_of(idx)] += x[idx];
         }
+        for (size_t c = 0; c < C; ++c) batch_mean[c] /= static_cast<float>(per_chan);
+        for (size_t idx = 0; idx < input.size(); ++idx) {
+            size_t c = channel_of(idx);
+            float d = x[idx] - batch_mean[c];
+            batch_var[c] += d * d;
+        }
+        for (size_t c = 0; c < C; ++c) batch_var[c] /= static_cast<float>(per_chan);
         use_mean = &batch_mean;
         use_var = &batch_var;
     } else {
@@ -155,8 +158,8 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
         cached_inv_std_[c] = inv_std;
         float mc = (*use_mean)[c];
         float gc = gamma[c], bc = beta[c];
-        for (size_t i = 0; i < per_chan; ++i) {
-            size_t idx = i * C + c;
+        for (size_t idx = 0; idx < input.size(); ++idx) {
+            if (channel_of(idx) != c) continue;
             float xh = (x[idx] - mc) * inv_std;
             xhat[idx] = xh;
             y[idx] = gc * xh + bc;
@@ -180,10 +183,13 @@ mylib::result<Tensor> BatchNormOperator::backward(const Tensor& grad_output) {
             mylib::error_code::invalid_argument,
             "BatchNormOperator::backward: 梯度形状不匹配");
     }
-    size_t C = num_features_;
-    size_t N = grad_output.dim(0);
-    size_t spatial = grad_output.size() / (N * C);
-    size_t per_chan = N * spatial;
+    const bool is3d = (grad_output.ndim() == 3);
+    const size_t C = num_features_;
+    const size_t N = is3d ? 1 : grad_output.dim(0);
+    const size_t spatial = grad_output.size() / (N * C);
+    auto channel_of = [&](size_t idx) -> size_t {
+        return is3d ? (idx / spatial) : ((idx / spatial) % C);
+    };
 
     const float* g = grad_output.data();
     const float* xhat = cached_xhat_.data();
@@ -193,25 +199,21 @@ mylib::result<Tensor> BatchNormOperator::backward(const Tensor& grad_output) {
     std::vector<float> dbeta(C, 0.0f);
     Tensor dx(grad_output.shape());
 
-    // 每通道统计
-    for (size_t c = 0; c < C; ++c) {
-        // 累加（不除以 batch 数）
-        double sum_g = 0.0, sum_gx = 0.0;
-        for (size_t i = 0; i < per_chan; ++i) {
-            size_t idx = i * C + c;
-            sum_g += g[idx];
-            sum_gx += static_cast<double>(g[idx]) * xhat[idx];
-        }
-        dbeta[c] = static_cast<float>(sum_g);
-        dgamma[c] = static_cast<float>(sum_gx);
+    // 每通道统计（累加，不除以 batch 数）
+    for (size_t idx = 0; idx < grad_output.size(); ++idx) {
+        size_t c = channel_of(idx);
+        dbeta[c] += g[idx];
+        dgamma[c] += g[idx] * xhat[idx];
+    }
 
+    for (size_t c = 0; c < C; ++c) {
         float inv_std = cached_inv_std_[c];
         float gc = gamma[c];
-        // dx = gamma*inv_std*(g - sum_g - xhat*sum_gx)，不除以 batch 数
-        for (size_t i = 0; i < per_chan; ++i) {
-            size_t idx = i * C + c;
+        float sum_g = dbeta[c], sum_gx = dgamma[c];
+        for (size_t idx = 0; idx < grad_output.size(); ++idx) {
+            if (channel_of(idx) != c) continue;
             dx.data()[idx] = gc * inv_std *
-                (g[idx] - static_cast<float>(sum_g) - xhat[idx] * static_cast<float>(sum_gx));
+                (g[idx] - sum_g - xhat[idx] * sum_gx);
         }
     }
 

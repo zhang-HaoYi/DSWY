@@ -251,9 +251,20 @@ if(nlohmann_json_FOUND)
             ${CMAKE_SOURCE_DIR}/src/AI/neural_network/builder/network_builder.cpp
             ${CMAKE_SOURCE_DIR}/src/AI/neural_network/registry/operator_registry.cpp
             ${CMAKE_SOURCE_DIR}/src/AI/neural_network/registry/loss_registry.cpp
-        DEPENDS debug_test
+        DEPENDS debug_test runtime
     )
     target_link_libraries(new_test_yolov8 PRIVATE nlohmann_json::nlohmann_json)
     target_include_directories(new_test_yolov8 PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME new_test_yolov8 COMMAND new_test_yolov8)
 endif()
+
+# ------------------------------------------------------------------------------
+# YOLOv8 兼容配置端到端测试（conv2d+batch_norm+relu 顺序链：训练→检查点→推理）
+# 依赖 AI 库（含 trainer、inference_engine、checkpoint_io、batch_norm_operator）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_train
+    SOURCES test_yolov8_train.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_yolov8_train COMMAND test_yolov8_train)

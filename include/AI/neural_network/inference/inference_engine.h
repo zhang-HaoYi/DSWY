@@ -52,6 +52,9 @@ public:
     // 访问内部算子链（只读）
     const std::vector<std::shared_ptr<OperatorBase>>& operators() const { return ops_; }
 
+    // 设置内部 BatchNorm 算子的训练/推理模式（推理态用 running 统计，输出更稳定）
+    void set_training(bool training);
+
 private:
     std::vector<std::shared_ptr<OperatorBase>> ops_;   // 内部算子链
 };
