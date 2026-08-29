@@ -46,6 +46,13 @@ set(AI_NEURAL_NETWORK_SOURCES
     neural_network/config/config_parser.cpp
     neural_network/basic/basic_network.cpp
     neural_network/builder/network_builder.cpp
+    neural_network/training/optimizer.cpp
+    neural_network/training/lr_scheduler.cpp
+    neural_network/training/trainer.cpp
+    neural_network/inference/inference_engine.cpp
+    neural_network/data/dataset.cpp
+    neural_network/data/ndjson_dataset.cpp
+    neural_network/versioning/checkpoint_io.cpp
 )
 
 mylib_add_library(

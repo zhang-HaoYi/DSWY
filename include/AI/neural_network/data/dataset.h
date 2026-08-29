@@ -1,0 +1,75 @@
+// dataset.h - 数据集与批处理加载器抽象
+//
+// 功能：
+// - Sample / Batch：单样本与批量数据结构
+// - Dataset：数据集抽象接口（按索引取样本）
+// - Augmentor：数据增强接口（可选）
+// - DataLoader：批处理 + 可选 shuffle + 可选增强，遍历整个数据集
+//
+// 设计约束：
+// - 全程 mylib::result，不抛异常，无裸 new 持有
+
+#pragma once
+
+#include <vector>
+#include <cstddef>
+#include <random>
+
+#include "mylib/result.hpp"
+#include "AI/neural_network/core/tensor.h"
+
+namespace AI::neural_network::data {
+
+// 单个样本：输入 + 目标输出
+struct Sample {
+    Tensor input;
+    Tensor target;
+};
+
+// 一个批次：逐样本的输入/目标张量向量
+struct Batch {
+    std::vector<Tensor> inputs;   // 输入张量列表
+    std::vector<Tensor> targets;  // 目标张量列表（与 inputs 一一对应）
+};
+
+// 数据集抽象接口
+class Dataset {
+public:
+    virtual ~Dataset() = default;
+    virtual size_t size() const = 0;
+    virtual mylib::result<Sample> get(size_t index) const = 0;
+};
+
+// 数据增强接口（apply 对样本做变换，默认恒等）
+class Augmentor {
+public:
+    virtual ~Augmentor() = default;
+    virtual Sample apply(const Sample& sample) const = 0;
+};
+
+// 批量加载器：封装批处理 + 可选 shuffle + 可选增强
+class DataLoader {
+public:
+    // batch_size：批大小；shuffle：是否打乱；seed：shuffle 随机种子
+    DataLoader(size_t batch_size, bool shuffle, unsigned seed);
+
+    // 遍历整个数据集，返回按批划分的批次列表
+    mylib::result<std::vector<Batch>> load_batches(const Dataset& ds) const;
+
+    // 批大小访问
+    size_t batch_size() const { return batch_size_; }
+
+    // 是否打乱
+    bool shuffle() const { return shuffle_; }
+
+    // 设置可选增强器（传入 nullptr 表示关闭增强）
+    void set_augmentor(const Augmentor* augmentor) { augmentor_ = augmentor; }
+
+private:
+    size_t batch_size_;
+    bool shuffle_;
+    unsigned seed_;
+    const Augmentor* augmentor_ = nullptr;   // 可选，默认无
+};
+
+} // namespace AI::neural_network::data

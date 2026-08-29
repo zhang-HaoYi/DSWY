@@ -138,6 +138,24 @@ if(nlohmann_json_FOUND)
 endif()
 
 # ------------------------------------------------------------------------------
+# 优化器 + 学习率调度器测试（SGD/Adam/AdamW + Step/Cosine/Exponential）
+# 依赖 AI 库（含 optimizer.cpp、lr_scheduler.cpp）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_optimizer
+    SOURCES test_optimizer.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_optimizer COMMAND test_optimizer)
+
+mylib_add_executable(
+    NAME test_lr_scheduler
+    SOURCES test_lr_scheduler.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_lr_scheduler COMMAND test_lr_scheduler)
+
+# ------------------------------------------------------------------------------
 # 运行时调度器测试（RuntimeScheduler + DAGNode）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
@@ -178,6 +196,46 @@ if(nlohmann_json_FOUND)
     target_include_directories(test_network_integration PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME test_network_integration COMMAND test_network_integration)
 endif()
+
+# ------------------------------------------------------------------------------
+# 数据加载测试（Dataset / DataLoader / Augmentor / NdjsonDataset）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_dataset
+    SOURCES test_dataset.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_dataset COMMAND test_dataset)
+
+# ------------------------------------------------------------------------------
+# 训练器端到端测试（Trainer：MSE/梯度积累/保存加载）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_trainer
+    SOURCES test_trainer.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_trainer COMMAND test_trainer)
+
+# ------------------------------------------------------------------------------
+# 推理引擎测试（InferenceEngine：前向/批处理/postprocess/保存加载）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_inference
+    SOURCES test_inference.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_inference COMMAND test_inference)
+
+# ------------------------------------------------------------------------------
+# 检查点三格式回环一致性测试（CheckpointIO：json/yaml/onnx）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_checkpoint
+    SOURCES test_checkpoint.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_checkpoint COMMAND test_checkpoint)
 
 # ------------------------------------------------------------------------------
 # YOLOv8 新模块测试（使用新的 neural_network 模块）
