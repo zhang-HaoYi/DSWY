@@ -22,6 +22,12 @@ set(AI_NN_RUNTIME_SOURCES
     neural_network/runtime/dag_node.cpp
 )
 
+# Neural Network 核心计算模块（GEMM + CPU 路由）
+set(AI_NN_CORE_SOURCES
+    neural_network/core/gemm.cpp
+    neural_network/core/cpu_dispatch.cpp
+)
+
 # Neural Network 版本路由模块
 set(NN_VERSIONING_SOURCES
     neural_network/versioning/version_router.cpp
@@ -45,7 +51,7 @@ mylib_add_library(
     NAME AI
     TYPE STATIC
     DEPENDS message config file network runtime
-    SOURCES ${AI_CLIENT_SOURCES} ${AI_NEURAL_NETWORK_SOURCES} ${AI_NN_RUNTIME_SOURCES} ${NN_VERSIONING_SOURCES}
+    SOURCES ${AI_CLIENT_SOURCES} ${AI_NEURAL_NETWORK_SOURCES} ${AI_NN_CORE_SOURCES} ${AI_NN_RUNTIME_SOURCES} ${NN_VERSIONING_SOURCES}
 )
 
 # LLM 客户端所需的外部依赖
@@ -66,4 +72,25 @@ if(OpenSSL_FOUND)
     mylib_log_status("AI模块: OpenSSL已找到，HTTPS支持已启用")
 else()
     message(FATAL_ERROR "AI模块: OpenSSL未找到！llm_http_client 强制要求 HTTPS (CPPHTTPLIB_OPENSSL_SUPPORT)")
+endif()
+
+# ==============================================================================
+# SIMD 加速（GEMM 核心计算模块）
+# MSVC: /arch:AVX2 定义 __AVX__ __AVX2__ __FMA__ 宏
+# GCC/Clang: -mavx2 -mfma 启用编译器 SIMD 支持
+# 注意：Debug 模式也需要启用，否则 SIMD intrinsics 生成的代码可能不正确
+# ==============================================================================
+if(MYLIB_ENABLE_AVX)
+    if(MSVC)
+        # MSVC: 所有配置启用 /arch:AVX2（确保 SIMD intrinsics 正确生成）
+        target_compile_options(mylib_AI PUBLIC /arch:AVX2)
+        target_compile_definitions(mylib_AI PUBLIC MYLIB_HAS_AVX)
+        message(STATUS "AI模块: AVX2 SIMD加速已启用 (MSVC)")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(mylib_AI PUBLIC -mavx2 -mfma)
+        target_compile_definitions(mylib_AI PUBLIC MYLIB_HAS_AVX)
+        message(STATUS "AI模块: AVX2+FMA SIMD加速已启用 (GCC/Clang)")
+    endif()
+else()
+    message(STATUS "AI模块: AVX2 加速未启用，使用标量 + 缓存分块 GEMM")
 endif()

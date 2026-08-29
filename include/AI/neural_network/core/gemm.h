@@ -1,0 +1,949 @@
+// gemm.h - 高性能通用矩阵乘法（GEMM）核心组件
+//
+// 从旧 AI::network::core::gemm 迁移至 AI::neural_network::core，
+// 并扩展为支持多级 SIMD 自动路由（AVX-512 / AVX2 / SSE / NAIVE）。
+//
+// 优化策略（单线程，手写，无第三方库）：
+// 1. SIMD 向量化（AVX-512 / AVX2 / SSE）- 利用处理器向量指令集
+// 2. 循环展开 - 减少循环开销，提高指令级并行
+// 3. 缓存分块 - 提高缓存命中率，减少内存延迟
+// 4. 数据预取 - 减少内存访问延迟
+// 5. 内存布局优化 - 连续访问提高带宽利用率
+// 6. 运行时对齐检测 - 根据数据对齐状态选择 load/store 指令
+//
+// 路由机制：
+//   通过 CPUDispatch::instance().best_gemm_impl() 获取初始化时选定的
+//   最佳实现，自动路由到对应的 SIMD 版本。
+
+#pragma once
+
+#include <string>
+#include <cstdint>
+#include <cstring>
+#include <cassert>
+#include <algorithm>
+#include <cmath>
+
+// SIMD 编译器检测（用于编译时条件编译各实现）
+// SSE2 在 x64 平台上始终可用，作为最低回退
+// AVX2 / AVX-512 需要编译器选项支持
+
+// SSE 始终定义（x64 baseline 是 SSE2）
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) || defined(__SSE4_2__) || defined(__SSE4_1__)
+    #define NN_GEMM_HAS_SSE 1
+    #include <emmintrin.h>  // SSE2
+    #include <pmmintrin.h>  // SSE3
+    #if defined(__SSE4_2__) || defined(__SSE4_1__)
+        #include <smmintrin.h>  // SSE4.1/4.2
+    #endif
+#endif
+
+// AVX2 + FMA
+#if defined(__AVX2__) || defined(__AVX__)
+    #define NN_GEMM_HAS_AVX2 1
+    #include <immintrin.h>
+#endif
+
+// AVX-512
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+    #define NN_GEMM_HAS_AVX512 1
+    #include <immintrin.h>
+#endif
+
+namespace AI::neural_network::core {
+
+// ==============================================================================
+// GEMM 配置参数
+// ==============================================================================
+
+// 缓存分块大小（根据 L1/L2 缓存大小调优）
+// L1 缓存：32KB → 分块大小 32
+// L2 缓存：256KB → 分块大小 128（沿 M/N 方向的大分块）
+constexpr int GEMM_BLOCK_L1 = 32;     // L1 缓存分块
+constexpr int GEMM_BLOCK_L2 = 128;    // L2 缓存分块
+
+// 微核尺寸
+// AVX-512：8x16（8行 x 16列，16个float = 512位）
+// AVX2：4x8（4行 x 8列，8个float = 256位）
+// SSE：2x4（2行 x 4列，4个float = 128位）
+constexpr int GEMM_MICRO_M_AVX512 = 8;
+constexpr int GEMM_MICRO_N_AVX512 = 16;
+constexpr int GEMM_MICRO_M_AVX2   = 4;
+constexpr int GEMM_MICRO_N_AVX2   = 8;
+constexpr int GEMM_MICRO_M_SSE    = 2;
+constexpr int GEMM_MICRO_N_SSE    = 4;
+
+// ==============================================================================
+// GEMM 结果结构
+// ==============================================================================
+
+struct gemm_result {
+    bool success = false;
+    std::string error_msg;
+
+    static gemm_result ok() { return {true, ""}; }
+    static gemm_result error(const std::string& msg) { return {false, msg}; }
+    bool is_ok() const { return success; }
+    operator bool() const { return success; }
+};
+
+// ==============================================================================
+// 朴素 GEMM（参考基准）
+// ==============================================================================
+
+namespace detail {
+
+inline void gemm_naive(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f, float beta = 0.0f,
+    const char* phase = "")
+{
+    (void)phase;
+
+    // 处理 beta
+    if (beta == 0.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] = 0.0f;
+    } else if (beta != 1.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] *= beta;
+    }
+
+    // 核心计算：C = alpha * A * B + beta * C
+    for (int i = 0; i < M; ++i) {
+        for (int k = 0; k < K; ++k) {
+            float a_ik = alpha * A[i * lda + k];
+            for (int j = 0; j < N; ++j) {
+                C[i * ldc + j] += a_ik * B[k * ldb + j];
+            }
+        }
+    }
+}
+
+// ==============================================================================
+// 缓存分块 GEMM（无 SIMD，但缓存友好）
+// ==============================================================================
+
+inline void gemm_blocked(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f, float beta = 0.0f)
+{
+    // 处理 beta
+    if (beta == 0.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] = 0.0f;
+    } else if (beta != 1.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] *= beta;
+    }
+
+    // 分块计算（沿 M/N/K 三维度分块）
+    for (int i0 = 0; i0 < M; i0 += GEMM_BLOCK_L1) {
+        int i1 = (std::min)(i0 + GEMM_BLOCK_L1, M);
+        for (int j0 = 0; j0 < N; j0 += GEMM_BLOCK_L1) {
+            int j1 = (std::min)(j0 + GEMM_BLOCK_L1, N);
+            for (int k0 = 0; k0 < K; k0 += GEMM_BLOCK_L1) {
+                int k1 = (std::min)(k0 + GEMM_BLOCK_L1, K);
+
+                // 计算小块
+                for (int i = i0; i < i1; ++i) {
+                    for (int k = k0; k < k1; ++k) {
+                        float a_ik = alpha * A[i * lda + k];
+                        for (int j = j0; j < j1; ++j) {
+                            C[i * ldc + j] += a_ik * B[k * ldb + j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ==============================================================================
+// SSE 实现（128位，4个float并行，2x4微核）
+// ==============================================================================
+
+#ifdef NN_GEMM_HAS_SSE
+
+inline void gemm_micro_kernel_sse(
+    int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc)
+{
+    // 运行时对齐检测
+    const bool b_aligned = (reinterpret_cast<uintptr_t>(&B[0]) % 16 == 0);
+    const bool c_aligned = (reinterpret_cast<uintptr_t>(&C[0]) % 16 == 0);
+
+    // 初始化累加器（2行 x 4列）
+    __m128 c0 = _mm_setzero_ps();
+    __m128 c1 = _mm_setzero_ps();
+
+    // 展开K循环（每次处理4个元素）
+    int k = 0;
+    constexpr int UNROLL = 4;
+
+    for (; k <= K - UNROLL; k += UNROLL) {
+        // 加载B矩阵的4列（4个float = 128位）
+        __m128 b0 = b_aligned ? _mm_load_ps(&B[k * ldb])     : _mm_loadu_ps(&B[k * ldb]);
+        __m128 b1 = b_aligned ? _mm_load_ps(&B[(k + 1) * ldb]) : _mm_loadu_ps(&B[(k + 1) * ldb]);
+        __m128 b2 = b_aligned ? _mm_load_ps(&B[(k + 2) * ldb]) : _mm_loadu_ps(&B[(k + 2) * ldb]);
+        __m128 b3 = b_aligned ? _mm_load_ps(&B[(k + 3) * ldb]) : _mm_loadu_ps(&B[(k + 3) * ldb]);
+
+        // 广播A矩阵元素并FMA
+        __m128 a0 = _mm_set1_ps(A[0 * lda + k]);
+        __m128 a1 = _mm_set1_ps(A[1 * lda + k]);
+        c0 = _mm_add_ps(_mm_mul_ps(a0, b0), c0);
+        c1 = _mm_add_ps(_mm_mul_ps(a1, b0), c1);
+
+        a0 = _mm_set1_ps(A[0 * lda + k + 1]);
+        a1 = _mm_set1_ps(A[1 * lda + k + 1]);
+        c0 = _mm_add_ps(_mm_mul_ps(a0, b1), c0);
+        c1 = _mm_add_ps(_mm_mul_ps(a1, b1), c1);
+
+        a0 = _mm_set1_ps(A[0 * lda + k + 2]);
+        a1 = _mm_set1_ps(A[1 * lda + k + 2]);
+        c0 = _mm_add_ps(_mm_mul_ps(a0, b2), c0);
+        c1 = _mm_add_ps(_mm_mul_ps(a1, b2), c1);
+
+        a0 = _mm_set1_ps(A[0 * lda + k + 3]);
+        a1 = _mm_set1_ps(A[1 * lda + k + 3]);
+        c0 = _mm_add_ps(_mm_mul_ps(a0, b3), c0);
+        c1 = _mm_add_ps(_mm_mul_ps(a1, b3), c1);
+    }
+
+    // 处理剩余的K
+    for (; k < K; ++k) {
+        __m128 b_vec = b_aligned ? _mm_load_ps(&B[k * ldb]) : _mm_loadu_ps(&B[k * ldb]);
+        __m128 a0 = _mm_set1_ps(A[0 * lda + k]);
+        __m128 a1 = _mm_set1_ps(A[1 * lda + k]);
+        c0 = _mm_add_ps(_mm_mul_ps(a0, b_vec), c0);
+        c1 = _mm_add_ps(_mm_mul_ps(a1, b_vec), c1);
+    }
+
+    // 存储结果
+    if (c_aligned) {
+        _mm_store_ps(&C[0 * ldc], c0);
+        _mm_store_ps(&C[1 * ldc], c1);
+    } else {
+        _mm_storeu_ps(&C[0 * ldc], c0);
+        _mm_storeu_ps(&C[1 * ldc], c1);
+    }
+}
+
+inline void gemm_sse(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f, float beta = 0.0f)
+{
+    assert(A != nullptr && B != nullptr && C != nullptr);
+    assert(M > 0 && N > 0 && K > 0);
+    assert(lda >= K && ldb >= N && ldc >= N);
+
+    // 初始化C
+    if (beta == 0.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] = 0.0f;
+    } else if (beta != 1.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] *= beta;
+    }
+
+    // 主循环：沿 M×N 做 2×4 分块
+    int i = 0;
+    for (; i <= M - GEMM_MICRO_M_SSE; i += GEMM_MICRO_M_SSE) {
+        const float* A_tile = A + i * lda;
+        float* C_tile = C + i * ldc;
+
+        int j = 0;
+        for (; j <= N - GEMM_MICRO_N_SSE; j += GEMM_MICRO_N_SSE) {
+            gemm_micro_kernel_sse(K, A_tile, lda, B + j, ldb, C_tile + j, ldc);
+        }
+
+        // N 方向余数
+        for (int ii = 0; ii < GEMM_MICRO_M_SSE; ++ii) {
+            for (int jj = j; jj < N; ++jj) {
+                float sum = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    sum += A_tile[ii * lda + k] * B[k * ldb + jj];
+                }
+                C_tile[ii * ldc + jj] += sum;
+            }
+        }
+    }
+
+    // M 方向余数
+    for (; i < M; ++i) {
+        for (int j = 0; j < N; ++j) {
+            float sum = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                sum += A[i * lda + k] * B[k * ldb + j];
+            }
+            C[i * ldc + j] += sum;
+        }
+    }
+
+    // 处理 alpha
+    if (alpha != 1.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] *= alpha;
+    }
+}
+
+#endif // NN_GEMM_HAS_SSE
+
+// ==============================================================================
+// AVX2 + FMA 实现（256位，8个float并行，4x8微核）
+// ==============================================================================
+
+#ifdef NN_GEMM_HAS_AVX2
+
+inline void gemm_micro_kernel_avx2(
+    int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc)
+{
+    // 运行时对齐检测
+    const bool b_aligned = (reinterpret_cast<uintptr_t>(&B[0]) % 32 == 0);
+    const bool c_aligned = (reinterpret_cast<uintptr_t>(&C[0]) % 32 == 0);
+
+    // 初始化累加器（4行 x 8列）
+    __m256 c0 = _mm256_setzero_ps();
+    __m256 c1 = _mm256_setzero_ps();
+    __m256 c2 = _mm256_setzero_ps();
+    __m256 c3 = _mm256_setzero_ps();
+
+    // 展开K循环（每次处理4个元素）
+    int k = 0;
+    constexpr int UNROLL = 4;
+
+    for (; k <= K - UNROLL; k += UNROLL) {
+        // 加载B矩阵的4行（每行8个float = 256位）
+        __m256 b0 = b_aligned ? _mm256_load_ps(&B[k * ldb])         : _mm256_loadu_ps(&B[k * ldb]);
+        __m256 b1 = b_aligned ? _mm256_load_ps(&B[(k + 1) * ldb])   : _mm256_loadu_ps(&B[(k + 1) * ldb]);
+        __m256 b2 = b_aligned ? _mm256_load_ps(&B[(k + 2) * ldb])   : _mm256_loadu_ps(&B[(k + 2) * ldb]);
+        __m256 b3 = b_aligned ? _mm256_load_ps(&B[(k + 3) * ldb])   : _mm256_loadu_ps(&B[(k + 3) * ldb]);
+
+        // 第0行 FMA
+        __m256 a0 = _mm256_set1_ps(A[0 * lda + k]);
+        c0 = _mm256_fmadd_ps(a0, b0, c0);
+        a0 = _mm256_set1_ps(A[0 * lda + k + 1]);
+        c0 = _mm256_fmadd_ps(a0, b1, c0);
+        a0 = _mm256_set1_ps(A[0 * lda + k + 2]);
+        c0 = _mm256_fmadd_ps(a0, b2, c0);
+        a0 = _mm256_set1_ps(A[0 * lda + k + 3]);
+        c0 = _mm256_fmadd_ps(a0, b3, c0);
+
+        // 第1行 FMA
+        __m256 a1 = _mm256_set1_ps(A[1 * lda + k]);
+        c1 = _mm256_fmadd_ps(a1, b0, c1);
+        a1 = _mm256_set1_ps(A[1 * lda + k + 1]);
+        c1 = _mm256_fmadd_ps(a1, b1, c1);
+        a1 = _mm256_set1_ps(A[1 * lda + k + 2]);
+        c1 = _mm256_fmadd_ps(a1, b2, c1);
+        a1 = _mm256_set1_ps(A[1 * lda + k + 3]);
+        c1 = _mm256_fmadd_ps(a1, b3, c1);
+
+        // 第2行 FMA
+        __m256 a2 = _mm256_set1_ps(A[2 * lda + k]);
+        c2 = _mm256_fmadd_ps(a2, b0, c2);
+        a2 = _mm256_set1_ps(A[2 * lda + k + 1]);
+        c2 = _mm256_fmadd_ps(a2, b1, c2);
+        a2 = _mm256_set1_ps(A[2 * lda + k + 2]);
+        c2 = _mm256_fmadd_ps(a2, b2, c2);
+        a2 = _mm256_set1_ps(A[2 * lda + k + 3]);
+        c2 = _mm256_fmadd_ps(a2, b3, c2);
+
+        // 第3行 FMA
+        __m256 a3 = _mm256_set1_ps(A[3 * lda + k]);
+        c3 = _mm256_fmadd_ps(a3, b0, c3);
+        a3 = _mm256_set1_ps(A[3 * lda + k + 1]);
+        c3 = _mm256_fmadd_ps(a3, b1, c3);
+        a3 = _mm256_set1_ps(A[3 * lda + k + 2]);
+        c3 = _mm256_fmadd_ps(a3, b2, c3);
+        a3 = _mm256_set1_ps(A[3 * lda + k + 3]);
+        c3 = _mm256_fmadd_ps(a3, b3, c3);
+    }
+
+    // 处理剩余的K
+    for (; k < K; ++k) {
+        __m256 b_vec = b_aligned ? _mm256_load_ps(&B[k * ldb]) : _mm256_loadu_ps(&B[k * ldb]);
+        __m256 a0 = _mm256_set1_ps(A[0 * lda + k]);
+        __m256 a1 = _mm256_set1_ps(A[1 * lda + k]);
+        __m256 a2 = _mm256_set1_ps(A[2 * lda + k]);
+        __m256 a3 = _mm256_set1_ps(A[3 * lda + k]);
+        c0 = _mm256_fmadd_ps(a0, b_vec, c0);
+        c1 = _mm256_fmadd_ps(a1, b_vec, c1);
+        c2 = _mm256_fmadd_ps(a2, b_vec, c2);
+        c3 = _mm256_fmadd_ps(a3, b_vec, c3);
+    }
+
+    // 存储结果
+    if (c_aligned) {
+        _mm256_store_ps(&C[0 * ldc], c0);
+        _mm256_store_ps(&C[1 * ldc], c1);
+        _mm256_store_ps(&C[2 * ldc], c2);
+        _mm256_store_ps(&C[3 * ldc], c3);
+    } else {
+        _mm256_storeu_ps(&C[0 * ldc], c0);
+        _mm256_storeu_ps(&C[1 * ldc], c1);
+        _mm256_storeu_ps(&C[2 * ldc], c2);
+        _mm256_storeu_ps(&C[3 * ldc], c3);
+    }
+}
+
+inline void gemm_avx2(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f, float beta = 0.0f)
+{
+    assert(A != nullptr && B != nullptr && C != nullptr);
+    assert(M > 0 && N > 0 && K > 0);
+    assert(lda >= K && ldb >= N && ldc >= N);
+
+    // 初始化C
+    if (beta == 0.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] = 0.0f;
+    } else if (beta != 1.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] *= beta;
+    }
+
+    // 主循环：沿 M×N 做 4×8 分块
+    int i = 0;
+    for (; i <= M - GEMM_MICRO_M_AVX2; i += GEMM_MICRO_M_AVX2) {
+        const float* A_tile = A + i * lda;
+        float* C_tile = C + i * ldc;
+
+        int j = 0;
+        for (; j <= N - GEMM_MICRO_N_AVX2; j += GEMM_MICRO_N_AVX2) {
+            gemm_micro_kernel_avx2(K, A_tile, lda, B + j, ldb, C_tile + j, ldc);
+        }
+
+        // N 方向余数
+        for (int ii = 0; ii < GEMM_MICRO_M_AVX2; ++ii) {
+            for (int jj = j; jj < N; ++jj) {
+                float sum = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    sum += A_tile[ii * lda + k] * B[k * ldb + jj];
+                }
+                C_tile[ii * ldc + jj] += sum;
+            }
+        }
+    }
+
+    // M 方向余数
+    for (; i < M; ++i) {
+        for (int j = 0; j < N; ++j) {
+            float sum = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                sum += A[i * lda + k] * B[k * ldb + j];
+            }
+            C[i * ldc + j] += sum;
+        }
+    }
+
+    // 处理 alpha
+    if (alpha != 1.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] *= alpha;
+    }
+}
+
+#endif // NN_GEMM_HAS_AVX2
+
+// ==============================================================================
+// AVX-512 实现（512位，16个float并行，8x16微核）
+// ==============================================================================
+
+#ifdef NN_GEMM_HAS_AVX512
+
+inline void gemm_micro_kernel_avx512(
+    int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc)
+{
+    // 运行时对齐检测
+    const bool b_aligned = (reinterpret_cast<uintptr_t>(&B[0]) % 64 == 0);
+    const bool c_aligned = (reinterpret_cast<uintptr_t>(&C[0]) % 64 == 0);
+
+    // 初始化累加器（8行 x 16列）
+    __m512 c0  = _mm512_setzero_ps();
+    __m512 c1  = _mm512_setzero_ps();
+    __m512 c2  = _mm512_setzero_ps();
+    __m512 c3  = _mm512_setzero_ps();
+    __m512 c4  = _mm512_setzero_ps();
+    __m512 c5  = _mm512_setzero_ps();
+    __m512 c6  = _mm512_setzero_ps();
+    __m512 c7  = _mm512_setzero_ps();
+
+    // 展开K循环（每次处理4个元素）
+    int k = 0;
+    constexpr int UNROLL = 4;
+
+    for (; k <= K - UNROLL; k += UNROLL) {
+        // 加载B矩阵的4行（每行16个float = 512位）
+        __m512 b0 = b_aligned ? _mm512_load_ps(&B[k * ldb])         : _mm512_loadu_ps(&B[k * ldb]);
+        __m512 b1 = b_aligned ? _mm512_load_ps(&B[(k + 1) * ldb])   : _mm512_loadu_ps(&B[(k + 1) * ldb]);
+        __m512 b2 = b_aligned ? _mm512_load_ps(&B[(k + 2) * ldb])   : _mm512_loadu_ps(&B[(k + 2) * ldb]);
+        __m512 b3 = b_aligned ? _mm512_load_ps(&B[(k + 3) * ldb])   : _mm512_loadu_ps(&B[(k + 3) * ldb]);
+
+        // 第0行 FMA
+        __m512 a0 = _mm512_set1_ps(A[0 * lda + k]);
+        c0 = _mm512_fmadd_ps(a0, b0, c0);
+        a0 = _mm512_set1_ps(A[0 * lda + k + 1]);
+        c0 = _mm512_fmadd_ps(a0, b1, c0);
+        a0 = _mm512_set1_ps(A[0 * lda + k + 2]);
+        c0 = _mm512_fmadd_ps(a0, b2, c0);
+        a0 = _mm512_set1_ps(A[0 * lda + k + 3]);
+        c0 = _mm512_fmadd_ps(a0, b3, c0);
+
+        // 第1行 FMA
+        __m512 a1 = _mm512_set1_ps(A[1 * lda + k]);
+        c1 = _mm512_fmadd_ps(a1, b0, c1);
+        a1 = _mm512_set1_ps(A[1 * lda + k + 1]);
+        c1 = _mm512_fmadd_ps(a1, b1, c1);
+        a1 = _mm512_set1_ps(A[1 * lda + k + 2]);
+        c1 = _mm512_fmadd_ps(a1, b2, c1);
+        a1 = _mm512_set1_ps(A[1 * lda + k + 3]);
+        c1 = _mm512_fmadd_ps(a1, b3, c1);
+
+        // 第2行 FMA
+        __m512 a2 = _mm512_set1_ps(A[2 * lda + k]);
+        c2 = _mm512_fmadd_ps(a2, b0, c2);
+        a2 = _mm512_set1_ps(A[2 * lda + k + 1]);
+        c2 = _mm512_fmadd_ps(a2, b1, c2);
+        a2 = _mm512_set1_ps(A[2 * lda + k + 2]);
+        c2 = _mm512_fmadd_ps(a2, b2, c2);
+        a2 = _mm512_set1_ps(A[2 * lda + k + 3]);
+        c2 = _mm512_fmadd_ps(a2, b3, c2);
+
+        // 第3行 FMA
+        __m512 a3 = _mm512_set1_ps(A[3 * lda + k]);
+        c3 = _mm512_fmadd_ps(a3, b0, c3);
+        a3 = _mm512_set1_ps(A[3 * lda + k + 1]);
+        c3 = _mm512_fmadd_ps(a3, b1, c3);
+        a3 = _mm512_set1_ps(A[3 * lda + k + 2]);
+        c3 = _mm512_fmadd_ps(a3, b2, c3);
+        a3 = _mm512_set1_ps(A[3 * lda + k + 3]);
+        c3 = _mm512_fmadd_ps(a3, b3, c3);
+
+        // 第4行 FMA
+        __m512 a4 = _mm512_set1_ps(A[4 * lda + k]);
+        c4 = _mm512_fmadd_ps(a4, b0, c4);
+        a4 = _mm512_set1_ps(A[4 * lda + k + 1]);
+        c4 = _mm512_fmadd_ps(a4, b1, c4);
+        a4 = _mm512_set1_ps(A[4 * lda + k + 2]);
+        c4 = _mm512_fmadd_ps(a4, b2, c4);
+        a4 = _mm512_set1_ps(A[4 * lda + k + 3]);
+        c4 = _mm512_fmadd_ps(a4, b3, c4);
+
+        // 第5行 FMA
+        __m512 a5 = _mm512_set1_ps(A[5 * lda + k]);
+        c5 = _mm512_fmadd_ps(a5, b0, c5);
+        a5 = _mm512_set1_ps(A[5 * lda + k + 1]);
+        c5 = _mm512_fmadd_ps(a5, b1, c5);
+        a5 = _mm512_set1_ps(A[5 * lda + k + 2]);
+        c5 = _mm512_fmadd_ps(a5, b2, c5);
+        a5 = _mm512_set1_ps(A[5 * lda + k + 3]);
+        c5 = _mm512_fmadd_ps(a5, b3, c5);
+
+        // 第6行 FMA
+        __m512 a6 = _mm512_set1_ps(A[6 * lda + k]);
+        c6 = _mm512_fmadd_ps(a6, b0, c6);
+        a6 = _mm512_set1_ps(A[6 * lda + k + 1]);
+        c6 = _mm512_fmadd_ps(a6, b1, c6);
+        a6 = _mm512_set1_ps(A[6 * lda + k + 2]);
+        c6 = _mm512_fmadd_ps(a6, b2, c6);
+        a6 = _mm512_set1_ps(A[6 * lda + k + 3]);
+        c6 = _mm512_fmadd_ps(a6, b3, c6);
+
+        // 第7行 FMA
+        __m512 a7 = _mm512_set1_ps(A[7 * lda + k]);
+        c7 = _mm512_fmadd_ps(a7, b0, c7);
+        a7 = _mm512_set1_ps(A[7 * lda + k + 1]);
+        c7 = _mm512_fmadd_ps(a7, b1, c7);
+        a7 = _mm512_set1_ps(A[7 * lda + k + 2]);
+        c7 = _mm512_fmadd_ps(a7, b2, c7);
+        a7 = _mm512_set1_ps(A[7 * lda + k + 3]);
+        c7 = _mm512_fmadd_ps(a7, b3, c7);
+    }
+
+    // 处理剩余的K
+    for (; k < K; ++k) {
+        __m512 b_vec = b_aligned ? _mm512_load_ps(&B[k * ldb]) : _mm512_loadu_ps(&B[k * ldb]);
+        __m512 a0 = _mm512_set1_ps(A[0 * lda + k]);
+        __m512 a1 = _mm512_set1_ps(A[1 * lda + k]);
+        __m512 a2 = _mm512_set1_ps(A[2 * lda + k]);
+        __m512 a3 = _mm512_set1_ps(A[3 * lda + k]);
+        __m512 a4 = _mm512_set1_ps(A[4 * lda + k]);
+        __m512 a5 = _mm512_set1_ps(A[5 * lda + k]);
+        __m512 a6 = _mm512_set1_ps(A[6 * lda + k]);
+        __m512 a7 = _mm512_set1_ps(A[7 * lda + k]);
+        c0 = _mm512_fmadd_ps(a0, b_vec, c0);
+        c1 = _mm512_fmadd_ps(a1, b_vec, c1);
+        c2 = _mm512_fmadd_ps(a2, b_vec, c2);
+        c3 = _mm512_fmadd_ps(a3, b_vec, c3);
+        c4 = _mm512_fmadd_ps(a4, b_vec, c4);
+        c5 = _mm512_fmadd_ps(a5, b_vec, c5);
+        c6 = _mm512_fmadd_ps(a6, b_vec, c6);
+        c7 = _mm512_fmadd_ps(a7, b_vec, c7);
+    }
+
+    // 存储结果
+    if (c_aligned) {
+        _mm512_store_ps(&C[0 * ldc], c0);
+        _mm512_store_ps(&C[1 * ldc], c1);
+        _mm512_store_ps(&C[2 * ldc], c2);
+        _mm512_store_ps(&C[3 * ldc], c3);
+        _mm512_store_ps(&C[4 * ldc], c4);
+        _mm512_store_ps(&C[5 * ldc], c5);
+        _mm512_store_ps(&C[6 * ldc], c6);
+        _mm512_store_ps(&C[7 * ldc], c7);
+    } else {
+        _mm512_storeu_ps(&C[0 * ldc], c0);
+        _mm512_storeu_ps(&C[1 * ldc], c1);
+        _mm512_storeu_ps(&C[2 * ldc], c2);
+        _mm512_storeu_ps(&C[3 * ldc], c3);
+        _mm512_storeu_ps(&C[4 * ldc], c4);
+        _mm512_storeu_ps(&C[5 * ldc], c5);
+        _mm512_storeu_ps(&C[6 * ldc], c6);
+        _mm512_storeu_ps(&C[7 * ldc], c7);
+    }
+}
+
+inline void gemm_avx512(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f, float beta = 0.0f)
+{
+    assert(A != nullptr && B != nullptr && C != nullptr);
+    assert(M > 0 && N > 0 && K > 0);
+    assert(lda >= K && ldb >= N && ldc >= N);
+
+    // 初始化C
+    if (beta == 0.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] = 0.0f;
+    } else if (beta != 1.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] *= beta;
+    }
+
+    // 主循环：沿 M×N 做 8×16 分块
+    int i = 0;
+    for (; i <= M - GEMM_MICRO_M_AVX512; i += GEMM_MICRO_M_AVX512) {
+        const float* A_tile = A + i * lda;
+        float* C_tile = C + i * ldc;
+
+        int j = 0;
+        for (; j <= N - GEMM_MICRO_N_AVX512; j += GEMM_MICRO_N_AVX512) {
+            gemm_micro_kernel_avx512(K, A_tile, lda, B + j, ldb, C_tile + j, ldc);
+        }
+
+        // N 方向余数
+        for (int ii = 0; ii < GEMM_MICRO_M_AVX512; ++ii) {
+            for (int jj = j; jj < N; ++jj) {
+                float sum = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    sum += A_tile[ii * lda + k] * B[k * ldb + jj];
+                }
+                C_tile[ii * ldc + jj] += sum;
+            }
+        }
+    }
+
+    // M 方向余数
+    for (; i < M; ++i) {
+        for (int j = 0; j < N; ++j) {
+            float sum = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                sum += A[i * lda + k] * B[k * ldb + j];
+            }
+            C[i * ldc + j] += sum;
+        }
+    }
+
+    // 处理 alpha
+    if (alpha != 1.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] *= alpha;
+    }
+}
+
+#endif // NN_GEMM_HAS_AVX512
+
+// ==============================================================================
+// AVX 实现（256位，无FMA，使用旧的AVX指令）
+// ==============================================================================
+
+// 当有AVX2但没有FMA时的回退，或者只有AVX时使用
+#if defined(NN_GEMM_HAS_AVX2) && !defined(__FMA__)
+
+inline void gemm_micro_kernel_avx_no_fma(
+    int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc)
+{
+    const bool b_aligned = (reinterpret_cast<uintptr_t>(&B[0]) % 32 == 0);
+    const bool c_aligned = (reinterpret_cast<uintptr_t>(&C[0]) % 32 == 0);
+
+    __m256 c0 = _mm256_setzero_ps();
+    __m256 c1 = _mm256_setzero_ps();
+    __m256 c2 = _mm256_setzero_ps();
+    __m256 c3 = _mm256_setzero_ps();
+
+    int k = 0;
+    constexpr int UNROLL = 4;
+
+    for (; k <= K - UNROLL; k += UNROLL) {
+        __m256 b0 = b_aligned ? _mm256_load_ps(&B[k * ldb])       : _mm256_loadu_ps(&B[k * ldb]);
+        __m256 b1 = b_aligned ? _mm256_load_ps(&B[(k+1)*ldb])     : _mm256_loadu_ps(&B[(k+1)*ldb]);
+        __m256 b2 = b_aligned ? _mm256_load_ps(&B[(k+2)*ldb])     : _mm256_loadu_ps(&B[(k+2)*ldb]);
+        __m256 b3 = b_aligned ? _mm256_load_ps(&B[(k+3)*ldb])     : _mm256_loadu_ps(&B[(k+3)*ldb]);
+
+        // 使用 _mm256_mul_ps + _mm256_add_ps 代替 FMA
+        __m256 a0 = _mm256_set1_ps(A[0*lda+k]);
+        c0 = _mm256_add_ps(c0, _mm256_mul_ps(a0, b0));
+        a0 = _mm256_set1_ps(A[0*lda+k+1]);
+        c0 = _mm256_add_ps(c0, _mm256_mul_ps(a0, b1));
+        a0 = _mm256_set1_ps(A[0*lda+k+2]);
+        c0 = _mm256_add_ps(c0, _mm256_mul_ps(a0, b2));
+        a0 = _mm256_set1_ps(A[0*lda+k+3]);
+        c0 = _mm256_add_ps(c0, _mm256_mul_ps(a0, b3));
+
+        __m256 a1 = _mm256_set1_ps(A[1*lda+k]);
+        c1 = _mm256_add_ps(c1, _mm256_mul_ps(a1, b0));
+        a1 = _mm256_set1_ps(A[1*lda+k+1]);
+        c1 = _mm256_add_ps(c1, _mm256_mul_ps(a1, b1));
+        a1 = _mm256_set1_ps(A[1*lda+k+2]);
+        c1 = _mm256_add_ps(c1, _mm256_mul_ps(a1, b2));
+        a1 = _mm256_set1_ps(A[1*lda+k+3]);
+        c1 = _mm256_add_ps(c1, _mm256_mul_ps(a1, b3));
+
+        __m256 a2 = _mm256_set1_ps(A[2*lda+k]);
+        c2 = _mm256_add_ps(c2, _mm256_mul_ps(a2, b0));
+        a2 = _mm256_set1_ps(A[2*lda+k+1]);
+        c2 = _mm256_add_ps(c2, _mm256_mul_ps(a2, b1));
+        a2 = _mm256_set1_ps(A[2*lda+k+2]);
+        c2 = _mm256_add_ps(c2, _mm256_mul_ps(a2, b2));
+        a2 = _mm256_set1_ps(A[2*lda+k+3]);
+        c2 = _mm256_add_ps(c2, _mm256_mul_ps(a2, b3));
+
+        __m256 a3 = _mm256_set1_ps(A[3*lda+k]);
+        c3 = _mm256_add_ps(c3, _mm256_mul_ps(a3, b0));
+        a3 = _mm256_set1_ps(A[3*lda+k+1]);
+        c3 = _mm256_add_ps(c3, _mm256_mul_ps(a3, b1));
+        a3 = _mm256_set1_ps(A[3*lda+k+2]);
+        c3 = _mm256_add_ps(c3, _mm256_mul_ps(a3, b2));
+        a3 = _mm256_set1_ps(A[3*lda+k+3]);
+        c3 = _mm256_add_ps(c3, _mm256_mul_ps(a3, b3));
+    }
+
+    for (; k < K; ++k) {
+        __m256 b_vec = b_aligned ? _mm256_load_ps(&B[k*ldb]) : _mm256_loadu_ps(&B[k*ldb]);
+        __m256 a0 = _mm256_set1_ps(A[0*lda+k]);
+        __m256 a1 = _mm256_set1_ps(A[1*lda+k]);
+        __m256 a2 = _mm256_set1_ps(A[2*lda+k]);
+        __m256 a3 = _mm256_set1_ps(A[3*lda+k]);
+        c0 = _mm256_add_ps(c0, _mm256_mul_ps(a0, b_vec));
+        c1 = _mm256_add_ps(c1, _mm256_mul_ps(a1, b_vec));
+        c2 = _mm256_add_ps(c2, _mm256_mul_ps(a2, b_vec));
+        c3 = _mm256_add_ps(c3, _mm256_mul_ps(a3, b_vec));
+    }
+
+    if (c_aligned) {
+        _mm256_store_ps(&C[0*ldc], c0);
+        _mm256_store_ps(&C[1*ldc], c1);
+        _mm256_store_ps(&C[2*ldc], c2);
+        _mm256_store_ps(&C[3*ldc], c3);
+    } else {
+        _mm256_storeu_ps(&C[0*ldc], c0);
+        _mm256_storeu_ps(&C[1*ldc], c1);
+        _mm256_storeu_ps(&C[2*ldc], c2);
+        _mm256_storeu_ps(&C[3*ldc], c3);
+    }
+}
+
+inline void gemm_avx(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f, float beta = 0.0f)
+{
+    assert(A != nullptr && B != nullptr && C != nullptr);
+    assert(M > 0 && N > 0 && K > 0);
+
+    if (beta == 0.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] = 0.0f;
+    } else if (beta != 1.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] *= beta;
+    }
+
+    int i = 0;
+    for (; i <= M - GEMM_MICRO_M_AVX2; i += GEMM_MICRO_M_AVX2) {
+        const float* A_tile = A + i * lda;
+        float* C_tile = C + i * ldc;
+
+        int j = 0;
+        for (; j <= N - GEMM_MICRO_N_AVX2; j += GEMM_MICRO_N_AVX2) {
+            gemm_micro_kernel_avx_no_fma(K, A_tile, lda, B + j, ldb, C_tile + j, ldc);
+        }
+
+        for (int ii = 0; ii < GEMM_MICRO_M_AVX2; ++ii) {
+            for (int jj = j; jj < N; ++jj) {
+                float sum = 0.0f;
+                for (int k = 0; k < K; ++k)
+                    sum += A_tile[ii * lda + k] * B[k * ldb + jj];
+                C_tile[ii * ldc + jj] += sum;
+            }
+        }
+    }
+
+    for (; i < M; ++i) {
+        for (int j = 0; j < N; ++j) {
+            float sum = 0.0f;
+            for (int k = 0; k < K; ++k)
+                sum += A[i * lda + k] * B[k * ldb + j];
+            C[i * ldc + j] += sum;
+        }
+    }
+
+    if (alpha != 1.0f) {
+        for (int i = 0; i < M; ++i)
+            for (int j = 0; j < N; ++j)
+                C[i * ldc + j] *= alpha;
+    }
+}
+
+#endif // NN_GEMM_HAS_AVX2 && !__FMA__
+
+} // namespace detail
+
+// ==============================================================================
+// 高级 GEMM 接口（带自动路由）
+// ==============================================================================
+
+// 前向声明
+enum class GemmImpl;
+class CPUDispatch;
+
+// 主入口：C[M x N] = alpha * A[M x K] * B[K x N] + beta * C[M x N]
+// 使用 CPUDispatch 缓存的路由结果自动选择实现
+gemm_result gemm(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f,
+    float beta = 0.0f,
+    const char* phase = "");
+
+// 指定实现的 GEMM（可用于测试或强制选择）
+gemm_result gemm_with_impl(
+    GemmImpl impl,
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f,
+    float beta = 0.0f);
+
+// 各实现版本的独立入口（可直接调用，用于测试）
+gemm_result gemm_naive(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f,
+    float beta = 0.0f);
+
+gemm_result gemm_sse(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f,
+    float beta = 0.0f);
+
+gemm_result gemm_avx2(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f,
+    float beta = 0.0f);
+
+gemm_result gemm_avx512(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f,
+    float beta = 0.0f);
+
+// ==============================================================================
+// 辅助矩阵运算
+// ==============================================================================
+
+// 矩阵转置
+void transpose_matrix(
+    int rows, int cols,
+    const float* src, int src_stride,
+    float* dst, int dst_stride);
+
+// 矩阵逐元素加法
+void matrix_add(
+    int M, int N,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc);
+
+// 广播偏置加法（bias[i] 加到第 i 行所有列）
+void add_bias_to_matrix(
+    int M, int N,
+    float* matrix, int ldc,
+    const float* bias);
+
+// 矩阵标量乘法
+void matrix_scale(
+    int M, int N,
+    const float* A, int lda,
+    float alpha,
+    float* C, int ldc);
+
+} // namespace AI::neural_network::core

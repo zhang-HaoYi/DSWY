@@ -297,6 +297,12 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // 初始化物理线程池
+    auto& pool = thread::get_pool();
+    if (!pool.is_initialized()) {
+            pool.init();  // 使用默认参数：hardware_concurrency() 核心线程，allow_expand=true
+            print(MES::_inf, "<test_yolov8> 物理线程池已初始化，核心线程数: {}", pool.core_threads());
+    }
     // ── 构建 full_training_config ──
     AI::network::api::full_training_config config;
 
@@ -310,6 +316,10 @@ int main(int argc, char* argv[]) {
         // 读取完毕，删除临时配置文件
         std::error_code ec;
         std::filesystem::remove(config_file, ec);
+
+        // 固定值
+        config.grad_clip_norm = 7000.0f;
+
     }
 
     // CLI 参数覆盖配置文件（仅 --config 未使用时生效，避免默认值覆盖配置文件）
@@ -327,7 +337,7 @@ int main(int argc, char* argv[]) {
         if (args.has("--max-samples"))      config.max_samples     = args.get_or<int>("--max-samples", 0);
         if (args.has("--warmup-epochs"))    config.warmup_epochs   = args.get_or<int>("--warmup-epochs", 0);
         if (args.has("--cosine-annealing")) config.cosine_annealing = true;
-        if (args.has("--grad-clip-norm"))   config.grad_clip_norm  = static_cast<float>(args.get_or<double>("--grad-clip-norm", 100.0));
+        if (args.has("--grad-clip-norm"))   config.grad_clip_norm  = static_cast<float>(args.get_or<double>("--grad-clip-norm", 7000.0));
         if (args.has("--device"))           config.device          = args.get_or<std::string>("--device", "cpu");
         if (args.has("--conf-threshold"))   config.conf_threshold  = static_cast<float>(args.get_or<double>("--conf-threshold", 0.25));
         if (args.has("--iou-threshold"))    config.iou_threshold   = static_cast<float>(args.get_or<double>("--iou-threshold", 0.45));

@@ -205,9 +205,9 @@ network::http::response handle_status(const network::http::request& /*req*/) {
         m["available"] = vision_tool_available();
         return m;
     }();
-    for (const char* name : {"chat", "tts"}) {
+    {
         json m(json::object_type{});
-        m["name"] = name;
+        m["name"] = std::string("train");
         m["available"] = true;
         modules[modules.size()] = std::move(m);
     }
@@ -375,6 +375,8 @@ network::http::response handle_train_models(const network::http::request& req) {
 network::http::response handle_train_models_log(const network::http::request& req) {
     json logs(json::array_type{});
     json current(json::object_type{});
+    bool running;
+    int task_id;
     int since = 0;
     for (const auto& kv : req.query_params) {
         if (kv.first == "since") since = std::atoi(kv.second.c_str());
@@ -388,10 +390,12 @@ network::http::response handle_train_models_log(const network::http::request& re
             }
         }
         if (g_training.current.is_object()) current = g_training.current;
+        running = g_training.running;
+        task_id = g_training.task_id;
     }
     json result(json::object_type{});
-    result["running"] = g_training.running;
-    result["task_id"] = g_training.task_id;
+    result["running"] = running;
+    result["task_id"] = task_id;
     result["logs"] = std::move(logs);
     result["current"] = std::move(current);
     result["next_since"] = static_cast<double>(log_count());

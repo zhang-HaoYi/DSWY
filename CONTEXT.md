@@ -6,15 +6,17 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.14.23 (2026-08-29) |
+| 最新版本 | 1.14.25 (2026-08-29) |
 | 活跃开发 | **parser 模块新增通用 YAML 解析分支（parser::yaml）**：自研通用 YAML 解析器（`include/parser/yaml/` + `src/parser/yaml_parser.cpp`，并入 `mylib_parser`，零第三方依赖）：`yaml_value`（std::variant，`null/boolean/number/string/sequence/mapping`，映射保序容器保留源键顺序）+ `yaml_parser`（`parse`/`parse_file` 返回 `parser_result<yaml_value>`，失败带行号不抛异常）；支持标量自动类型识别、映射/序列、缩进嵌套块、内联 `[...]`/`{...}`、注释/空行/文档标记跳过、引号与行内注释剥离；CMake SOURCES/HEADERS 登记，test_yaml_parser 18/18 通过（Debug/MSVC）。此前为**标准 ONNX 通用解析落地（parser/onnx + AI 模块后端全线接入，1.14.23）**：parser 模块新增自研标准 ONNX protobuf 解析/序列化（`include/parser/onnx/` + `src/parser/onnx_parser.cpp`/`onnx_writer.cpp`，并入 `mylib_parser`，零第三方依赖，完整解析 Model/Graph/Node/Tensor/Attribute/ValueInfo/Type/Shape，支持 raw/packed 数据与 metadata_props，测试 3/3）；model_io 的 `export_onnx` 升级为真实标准 ONNX、新增 `load_onnx` 通用加载、`convert()` 补齐 ONNX 源分支（json/bin↔onnx 对称互转）；YOLOv8 ONNX 改标准格式（实现移至 `src/ai_network/Compatible/yolov8/yolov8_onnx_io.cpp`，config 存 metadata_props、权重存 initializer，自包含重建）；推理统一加载新增 `onnx_adapter`（注册 model_registry，yuniform 识别标准 ONNX，yolov8 委托、其它架构指引走 model_io），`yolo_adapter::can_load` 改标准 ONNX 识别；`mylib_ai_network` 增加 mylib_parser 依赖与 /bigobj；test_onnx/test_model_save(4)/test_inference_framework(6)/test_ai_network/ai_cli+tools 全部通过 ；**mylib runtime 新增 device / registry 两个子模块（runtime v1.1.0）**：device（设备能力检测，编译目标 mylib_runtime_device）：CPU 指令集特性检测（x86 CPUID 含 SSE~AVX2~AVX-512 并校验 OS XCR0；ARM 编译宏 + Linux /proc/cpuinfo 运行时特征；物理核心数尽力而为）、GPU 可插拔探测（GpuProbe/GpuProbeService，默认无后端不探测、跨平台不依赖 RHI）、PerformanceMonitor 性能监视（std::chrono 全平台）、`query_device()`/`cached_device()` 统一入口；registry（通用注册表，编译目标 mylib_runtime_registry，header-only + 占位 TU）：RegistryValue（std::variant 多态值）+ KeyValueRegistry（线程安全 set_*/get/has_key/remove/clear/size/keys/dump + 全局 registry(pattern)/thread_registry()）、TypeRegistry（register_creator/create/unregister/has/names/clear/size + register_type<T>/create_typed<T> 模板 + 全局 type_registry_index()）；CMake 集成：src/runtime/CMakeLists.txt add_subdirectory(device/registry)、InstallRules 导出 mylib_runtime_device/mylib_runtime_registry；测试 test_device 6/6、test_registry 12/12 通过（Release/MSVC） |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
+| 新模块 | **neural_network 模块（模块化神经网络架构）**：在 `ai/neural_network/` 下创建新模块，替代原有的 `ai_network` 模块，提供模块化、可插拔的神经网络架构。核心组件：① 核心接口（OperatorBase/LossBase/Network）；② 注册表系统（基于 runtime::TypeRegistry）；③ 基础算子（Conv2d/Dense/Activation）；④ 配置解析器（JSON 配置驱动）；⑤ 网络构建器（NetworkBuilder）；⑥ 版本管理（VersionRouter）；⑦ 运行时调度（RuntimeScheduler + DAG 执行）；⑧ **GEMM优化**（AVX-512/AVX2/SSE/NAIVE自动路由）；⑨ **CPU能力检测**（集成 runtime::device::CpuProbe，网络初始化时完成定性）。开发手册已创建：`docs/开发手册/ai/neural_network/`（10 个文档）。当前状态：核心接口、注册表、配置解析、网络构建、版本管理、运行时调度、GEMM优化、CPU能力检测已完成（150 个测试通过）；**待实现**：训练循环、前向/反向传播实际实现、优化器、数据加载、GPU 算子迁移 |
 | 已知问题 | `conv2d_forward_dx.h:124/238` 与 `gl.h:248` 遗留 3 处 "ReLU6" 过时注释（代码已是普通 ReLU）。其余为既有问题：`test_theme_animation` 窗口动画 crash（未改动）、DX12 GLSL→HLSL 翻译器不完善（X3000，DX12 一律直接写 HLSL）、batch=8/16 显存容量超 8GB、缓冲池存储替换残留 ~40MB/轮、test_gpu_data_flow/test_yolov8 退出期 teardown 栈溢出为既有问题 |
 
 ## 当前里程碑
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **neural_network 模块化神经网络架构** | 🟡 | **新模块创建**：在 `ai/neural_network/` 下创建模块化神经网络架构，替代旧的 `ai_network` 模块。**已完成**：① 核心接口定义（OperatorBase/LossBase/Network/Config）；② 注册表系统（基于 runtime::TypeRegistry，OperatorRegistry/LossRegistry）；③ 基础算子（Conv2dOperator/DenseOperator/ActivationOperator）；④ 配置解析器（JSON 配置驱动）；⑤ 网络构建器（NetworkBuilder + BasicNetwork）；⑥ 版本管理（VersionRouter + V1Handler/V2Handler）；⑦ 运行时调度（RuntimeScheduler + DAGNode）。**测试**：128 个测试全部通过。**开发手册**：`docs/开发手册/ai/neural_network/`（10 个文档）。**待实现**：训练循环、前向/反向传播实际实现、优化器（SGD/Adam/AdamW）、数据加载、GPU 算子迁移、YAML 配置支持（parser::yaml 已就绪）。**设计文档**：`docs/compose/specs/2026-01-27-neural-network-modularization-design.md` + `docs/compose/plans/2026-01-27-neural-network-modularization-plan.md` |
 | **mylib runtime 设备能力检测 + 通用注册表子模块（runtime v1.1.0）** | ✅ | 新增 `include/runtime/device/`（types/cpu_info/gpu_info/performance_monitor/device）+ `src/runtime/device/`（编译目标 `mylib_runtime_device`）：CPU 指令集跨平台检测（x86 CPUID 含 AVX-512并校验 XCR0、ARM 编译宏+Linux /proc/cpuinfo）、`CpuProbe::query()/supports()`；GPU 可插拔探测抽象 `GpuProbe`/`GpuProbeService`（默认无后端不探测、不依赖 RHI）；`PerformanceMonitor`（std::chrono 帧时间/均值最值/帧率 + `register_gpu_timer` 扩展点）；`query_device()`/`cached_device()` 统一入口。新增 `include/runtime/registry/`（registry/type_registry，header-only + `src/runtime/registry/registry.cpp` 占位 TU，编译目标 `mylib_runtime_registry`）：`RegistryValue`（std::variant 多态值）+ `KeyValueRegistry`（线程安全 set_int/set_double/set_string/set_bool/set_blob/get_value/get<T>/has_key/remove/clear/size/keys/dump + 全局 `registry(pattern)`/线程局部 `thread_registry()`）+ `TypeRegistry`（`register_type<T>`/`create_typed<T>` 模板 + 全局 `type_registry_index()`）。CMake：src/runtime 挂载 device/registry、InstallRules 导出两目标；tests 链接 debug_test；test_device 6/6、test_registry 12/12 通过（Release/MSVC） |
 | **ai_cli vision 目标检测真实推理接入** | ✅ | 新增常驻工具 `examples/ai_cli/tools/vision.cpp`（`tools_vision` 目标，`OUTPUT_NAME=vision`，输出 `tools/`，post_build 复制 `tools/res`，链 ai_network/ai_network_gpu/message/parser/file + RHI + OpenCV）：`--model/--conf/--device`（cpu/rhi-gl/rhi-dx）；模型目录 `tools/res/models/<模型名>/`，工具用 `AI::inference::from` 逐个探测 `.pt/.json/.onnx`；stdin 每行=图像 base64（置信度由 `--conf` 固定），`exit/quit` 退出；stdout 协议行 `[result]<JSON>[result/]`（JSON 含 `time_ms`/`image` 标注图 base64/`detections[{bbox,class,confidence}]`），错误 `[error]<msg>[error/]`，日志走 stderr；推理复用 `AI::inference`，解码/画框用 OpenCV；服务端 `src/server/vision_ipc.h/cpp`（已入主 CMake SOURCES）：`get_exe_dir()/tools/vision(.exe)`、工作目录 `tools/`，`start_vision`（按模型切换重启）、`stop_vision`（stdin 写 exit）、`submit_vision_detect`（写屏并等待结果行回填，超时 60s）、`get_vision_task` 查询历史、`vision_tool_available`；`server_http`：`POST /api/vision/model`（加载/切换常驻模型，校验 `<ai_cli>/tools/res/models/<模型名>/` 存在，入参 model_path/device[cpu|rhi-gl|rhi-dx]/confidence）、`POST /api/vision/detect`（校验已加载否则 409、需 image base64、同步返回 detections/inference_time_ms/annotated_image）、`GET /api/vision/result|stdout/{task_id}`（404 TASK_NOT_FOUND）、保留旧 `POST /api/vision`（未加载且带 model_path 先加载，返回旧格式 detections+inference_time）；`/api/status` 的 `modules.vision.available` 改用 `vision_tool_available()`；`run_server` 关闭前 `stop_vision()`；前端 `run_vision_page`（`frontend.cpp`）：选模型(默认 yolov8)→POST /api/vision/model→循环输图片路径→读取→base64→POST /api/vision/detect→控制台打印 detections/耗时，`annotated_image` 非空时用 OpenCV imshow 显示（USE_OPENCV 守卫）；文档 API.md 版本 1.1.0→1.2.0 |
 | **AI 黑盒推理框架（核心已实施）** | ✅ | 新增 `include/AI/inference/` + `src/ai_network/inference/`（并入 `mylib_ai_network`）：`model_adapter_base` + `model_registry`（文件→适配器黑盒路由，`REGISTER_MODEL_ADAPTER`）+ `device_selector`（auto/cpu/rhi-gl/rhi-dx，RHI 最优 + CPU 回退）+ `inference_builder`（`from()` 链式 API，延迟加载）+ `inference_result`（`tensor_data`/`detect_result`/`classify_result`，`as<T>()`/`output<T>()`）；`yolo_adapter` 复用 `yolov8_network::load/predict` + `parse_detections`，自实现 letterbox(640) 预处理 + 逆映射回原图，注册宏置于头文件末尾规避静态库注册对象丢失；CMake 源列表登记 5 个 .cpp；测试 `tests/ai/test_inference_framework.cpp` 6 项通过，已入 `test_ai` 聚合；设计文档 Draft → 核心已实施（S11 步骤 1-3）；MLP 适配器为后续（ai_cli HTTP 端点 / CLI 工具已随 vision 真实推理接入落地） |
@@ -108,6 +110,12 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 ## 进行中
 
+- **neural_network 模块化神经网络架构**：核心接口和框架已完成，训练/推理功能待实现
+  - 已完成：核心接口、注册表系统、基础算子、配置解析、网络构建、版本管理、运行时调度
+  - 测试：128 个测试全部通过
+  - 开发手册：`docs/开发手册/ai/neural_network/`（10 个文档）
+  - **待实现**：训练循环、前向/反向传播实际实现、优化器、数据加载、GPU 算子迁移
+
 - **bitmap_manager 负载感知全线接入**：已完成，dag_scheduler 集成 bitmap、decide_subtask_count 全线启用（forward/backward/权重更新）
   - 解决了 dag_scheduler 跳过 ai_scheduler 导致 bitmap 无感知的问题
   - 从"死代码"变为核心切片决策函数，根据 pending_intra 堆积自动削减切片数
@@ -124,9 +132,11 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 ## 待完成
 
 ### 高优先
-- 无
+- **neural_network 模块训练/推理功能**：实现训练循环、前向/反向传播实际实现、优化器（SGD/Adam/AdamW）、数据加载
 
 ### 中优先
+- **neural_network 模块 GPU 算子迁移**：从 ai_network_gpu 迁移 GPU 加速算子（Conv2d/Dense/Activation）
+- **neural_network 模块 YAML 配置支持**：集成 parser::yaml 解析器，支持 YAML 格式配置文件
 - 剩余 GLSL 着色器 uniform 命名迁移（concat/dfl_decode/sort/batchnorm/layernorm forward shaders）
 
 ### 已知问题
@@ -168,6 +178,12 @@ ai-cli Training: HTTP请求 → training_task_manager → unified_trainer → AI
 | AI 客户端 | `include/AI/client/client.h`, `include/AI/client/llm_http_client.h` |
 | AI 黑盒推理 | `include/AI/inference/inference.h`, `inference_builder.h`, `model_registry.h`, `device_selector.h`, `src/ai_network/inference/*.cpp` |
 | ai-cli vision | `examples/ai_cli/tools/vision.cpp`, `examples/ai_cli/src/server/vision_ipc.h/cpp`, `examples/ai_cli/src/server/server_http.cpp`（/api/vision/*）, `examples/ai_cli/src/frontend/frontend.cpp`（`run_vision_page`）, `tools/res/models/<模型名>/` |
+| **neural_network 模块** | `include/AI/neural_network/core/operator.h`, `loss.h`, `network.h`, `config.h`, `tensor.h` |
+| neural_network 注册表 | `include/AI/neural_network/registry/operator_registry.h`, `loss_registry.h`, `src/AI/neural_network/registry/*.cpp` |
+| neural_network 算子 | `include/AI/neural_network/operators/conv2d_operator.h`, `dense_operator.h`, `activation_operator.h`, `src/AI/neural_network/operators/*.cpp` |
+| neural_network 构建器 | `include/AI/neural_network/builder/network_builder.h`, `src/AI/neural_network/builder/network_builder.cpp` |
+| neural_network 版本管理 | `include/AI/neural_network/versioning/version_router.h`, `model_handler.h`, `v1_handler.h`, `v2_handler.h`, `src/AI/neural_network/versioning/*.cpp` |
+| neural_network 运行时 | `include/AI/neural_network/runtime/runtime_scheduler.h`, `dag_node.h`, `src/AI/neural_network/runtime/*.cpp` |
 | AI 调度器 | `include/AI/network/core/scheduler.h`, `include/AI/network/core/bitmap_manager.h`, `include/AI/network/core/dag_scheduler.h` |
 | GPU 兼容层 | `include/AI/network/Compatible/gpu_dispatch.h`, `compatible_gpu_backend.h` |
 | GPU backward | `include/AI/network/gpu/compute_shaders.h` |
@@ -181,6 +197,7 @@ ai-cli Training: HTTP请求 → training_task_manager → unified_trainer → AI
 | CV Concepts | `include/CV_frame/concepts/image_concepts.h`, `cv_mat_adapter.h`, `gpu_image.h` |
 | Message Node | `include/message/node/http_transport.h`, `src/message/node/http_transport.cpp`, `include/network/core/multicast_discovery.hpp` |
 | Parser | `include/parser/parser_error.hpp`, `include/parser/core/text_stream.h`, `include/parser/html/dom_node.h`, `html_parser.h`, `js_bridge.h`, `serializer.h` |
+| Parser YAML | `include/parser/yaml/yaml_parser.h`, `yaml_value.h`, `src/parser/yaml_parser.cpp` |
 | Parser JS | `include/parser/html/js_bridge.h`, `include/parser/html/quickjs_ng_context.h`, `include/UI/Window/html/js_animation_bridge.h` |
 | Runtime 设备能力 | `include/runtime/device/types.hpp`, `cpu_info.hpp`, `gpu_info.hpp`, `performance_monitor.hpp`, `device.hpp`, `src/runtime/device/*.cpp` |
 | Runtime 通用注册表 | `include/runtime/registry/registry.hpp`, `type_registry.hpp`, `src/runtime/registry/registry.cpp` |

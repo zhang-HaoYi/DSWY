@@ -1,0 +1,104 @@
+// cpu_dispatch.h - CPU 能力检测和 GEMM 实现路由
+//
+// 功能：
+// - 集成 runtime::device::CpuProbe 进行 CPU 架构/指令集检测
+// - 在网络初始化时（单次）完成检测并缓存结果
+// - 根据 CPU 能力自动选择最佳 GEMM 实现路径
+//   优先级：AVX-512 → AVX2+FMA → AVX → SSE4.2 → SSE2 → 朴素
+//
+// 设计原则：
+// - 检测结果在 init() 时缓存到成员变量，后续调用直接读缓存
+// - 不在每次 GEMM 调用时重复检测
+// - 单例模式，确保全局唯一实例
+
+#pragma once
+
+#include <string>
+#include <cstddef>
+
+namespace AI::neural_network::core {
+
+// ==============================================================================
+// GEMM 实现类型枚举
+// ==============================================================================
+
+enum class GemmImpl {
+    AUTO,      // 自动选择（默认，由 init() 决定）
+    AVX512,    // AVX-512 实现（512位，16个float并行）
+    AVX2,      // AVX2 + FMA 实现（256位，8个float并行）
+    AVX,       // AVX 实现（256位，8个float并行，无FMA）
+    SSE,       // SSE 实现（128位，4个float并行）
+    NAIVE      // 朴素实现（纯标量，fallback）
+};
+
+// GemmImpl 转字符串
+const char* gemm_impl_to_string(GemmImpl impl);
+
+// ==============================================================================
+// CPU 能力检测和路由（单例）
+// ==============================================================================
+
+class CPUDispatch {
+public:
+    // 获取单例实例
+    static CPUDispatch& instance();
+
+    // 初始化（网络初始化时调用一次）
+    // 调用 runtime::device::CpuProbe 检测 CPU 能力并缓存结果
+    void init();
+
+    // 获取当前最佳 GEMM 实现
+    GemmImpl best_gemm_impl() const;
+
+    // 强制设置 GEMM 实现（用于测试或手动覆盖）
+    void set_gemm_impl(GemmImpl impl);
+
+    // ---- CPU 指令集检测查询 ----
+
+    bool has_avx512() const;    // AVX-512F + VL + BW + DQ
+    bool has_avx2() const;      // AVX2
+    bool has_avx() const;       // AVX
+    bool has_sse42() const;     // SSE4.2
+    bool has_sse2() const;      // SSE2
+    bool has_fma() const;       // FMA3
+
+    // ---- CPU 信息查询 ----
+
+    // CPU 品牌字符串
+    std::string cpu_brand() const;
+
+    // 硬件线程数
+    size_t hw_thread_count() const;
+
+    // 物理核心数
+    size_t physical_core_count() const;
+
+    // 是否已初始化
+    bool is_initialized() const { return initialized_; }
+
+private:
+    CPUDispatch() = default;
+    ~CPUDispatch() = default;
+    CPUDispatch(const CPUDispatch&) = delete;
+    CPUDispatch& operator=(const CPUDispatch&) = delete;
+
+    // 根据缓存的 CPU 能力选择最佳实现
+    void select_best_impl();
+
+    bool initialized_ = false;
+    GemmImpl best_impl_ = GemmImpl::NAIVE;
+
+    // CPU 特性缓存（由 init() 填充）
+    bool has_avx512_ = false;
+    bool has_avx2_ = false;
+    bool has_avx_ = false;
+    bool has_sse42_ = false;
+    bool has_sse2_ = false;
+    bool has_fma_ = false;
+
+    std::string cpu_brand_;
+    size_t hw_threads_ = 0;
+    size_t physical_cores_ = 0;
+};
+
+} // namespace AI::neural_network::core

@@ -79,7 +79,11 @@
 | GET | `/` 或 `/index.html` | 静态文件 | 返回 `./res/main.html` |
 | GET | `/res/*` | 静态文件 | 返回 `./res/` 下的其他资源 |
 | GET | `/api/status` | `handle_status` | 返回运行状态、可用模块列表 |
-| POST | `/api/vision` | `handle_vision` | 本地图像检测（未来接入 `AI/network`） |
+| POST | `/api/vision` | `handle_vision` | 快捷方式：同步检测（兼容旧客户端） |
+| POST | `/api/vision/model` | `handle_vision_model` | 加载指定模型 |
+| POST | `/api/vision/detect` | `handle_vision_detect` | 提交图片检测（同步/异步） |
+| GET | `/api/vision/result/{task_id}` | `handle_vision_result` | 获取异步检测结果 |
+| GET | `/api/vision/stdout/{task_id}` | `handle_vision_stdout` | 获取推理原始 stdout |
 | POST | `/api/chat` | `handle_chat` | 云端 LLM 对话（未来接入 `AI/client`） |
 | POST | `/api/tts` | `handle_tts` | 云端 TTS（未来接入 `AI/client`） |
 | GET | `/api/logs` | `handle_logs` | 获取日志记录 |
@@ -123,44 +127,46 @@
 
 ---
 
-### 5.2 POST `/api/vision`
-**描述**：执行本地图像目标检测（模拟，后续接入 `AI/network` YOLO）。
+### 5.2 Vision 模块接口
 
-**请求体**（JSON）：
-```json
-{
-  "image": "base64编码的图像数据（不含前缀）",
-  "options": {
-    "confidence_threshold": 0.5,
-    "model": "yolov8n"
-  }
-}
-```
-- `image`：必需的字符串。
-- `options`：可选，当前模拟阶段忽略。
+Vision 模块拆分为四个独立端点（模型管理、检测提交、结果查询、原始输出），另保留旧 `/api/vision` 作为兼容快捷方式。
 
-**成功响应**：
+#### 5.2.1 POST `/api/vision/model` — 加载模型
 ```json
-{
-  "success": true,
-  "detections": [
-    {
-      "class": "person",
-      "confidence": 0.92,
-      "bbox": [100, 200, 300, 400]   // [x1, y1, x2, y2]
-    }
-  ],
-  "inference_time_ms": 45.2
-}
+// 请求
+{ "model_path": "/models/yolov8n.pt", "device": "cuda:0" }
+// 响应 200
+{ "status": "loaded", "model_id": "yolov8n_20240826_153000", "device": "cuda:0", "load_time_ms": 1200 }
+// 错误 400
+{ "error": true, "code": "INVALID_MODEL_PATH", "message": "模型路径无效或不存在" }
 ```
-**错误响应**（如解码失败）：
+
+#### 5.2.2 POST `/api/vision/detect` — 执行检测
 ```json
-{
-  "error": true,
-  "code": "INVALID_IMAGE",
-  "message": "无法解码 base64 图像数据"
-}
+// 请求
+{ "image": "<base64>", "confidence": 0.5, "return_annotated_image": true }
+// 同步响应 200
+{ "task_id": "det_xxx", "detections": [{"id":1,"class":"person","confidence":0.92,"bbox":[100,80,220,320]}], "inference_time_ms": 45.2, "annotated_image": "<base64 或 null>", "stdout_truncated": false }
+// 异步响应 202
+{ "task_id": "det_xxx", "status": "processing" }
+// 错误 409（未加载模型）
+{ "error": true, "code": "MODEL_NOT_LOADED", "message": "尚未加载模型，需先调用 /api/vision/model" }
 ```
+
+#### 5.2.3 GET `/api/vision/result/{task_id}` — 获取检测结果
+```json
+// 响应 200
+{ "task_id": "det_xxx", "status": "completed", "detections": [...], "inference_time_ms": 45.2, "annotated_image": "<base64 或 null>", "error": null }
+// 处理中 202
+{ "task_id": "det_xxx", "status": "processing" }
+```
+
+#### 5.2.4 GET `/api/vision/stdout/{task_id}` — 获取原始 stdout
+- 查询参数 `?max_bytes=1024` 可选
+- 返回 `Content-Type: text/plain; charset=utf-8`
+
+#### 5.2.5 旧接口兼容（`POST /api/vision`）
+保留为快捷方式：自动加载默认模型 → 同步检测 → 返回原格式结果（不含 task_id 和标注图像）。
 
 ---
 
@@ -310,7 +316,11 @@ message::set_global_log_callback([](const message::LogRecord& rec) {
 
 ## 9. 模拟数据处理行为（Phase 1）
 
-- `/api/vision`：返回固定的检测结果（如一个人、一辆车）。
+- `/api/vision`（快捷方式）：返回固定的检测结果（如一个人、一辆车）。
+- `/api/vision/model`：模拟加载成功，返回固定 model_id 和 load_time_ms。
+- `/api/vision/detect`：同步模式返回固定检测结果 + 随机 inference_time_ms；异步模式返回 task_id 后需轮询。
+- `/api/vision/result/{task_id}`：返回对应任务的检测结果（含标注图像占位）。
+- `/api/vision/stdout/{task_id}`：返回固定的模拟 stdout 文本。
 - `/api/chat`：根据最后一条用户消息，回显 `"你说了: {content}"` 或返回固定回复。
 - `/api/tts`：生成一个空 MP3 文件或复制预先准备的音频，返回下载链接。
 - 所有模拟数据格式与最终真实输出一致。
@@ -321,7 +331,7 @@ message::set_global_log_callback([](const message::LogRecord& rec) {
 
 | 阶段 | 任务 | 使用的模块 |
 |------|------|------------|
-| Phase 2 | `/api/vision` 接入 YOLO 推理 | `AI/network` |
+| Phase 2 | `/api/vision/*` 接入 YOLO 推理（模型管理 + 检测 + 结果查询） | `AI/network` |
 | Phase 3 | `/api/chat` 接入 LLM 客户端 | `AI/client` |
 | Phase 4 | `/api/tts` 接入 TTS 接口 | `AI/client` 或 `AI/tts` |
 | Phase 5 | 增加流式对话（WebSocket/SSE） | `AI/client` 流式支持 |

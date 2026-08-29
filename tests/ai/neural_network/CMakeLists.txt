@@ -127,6 +127,17 @@ mylib_add_executable(
 add_test(NAME test_runtime_scheduler COMMAND test_runtime_scheduler)
 
 # ------------------------------------------------------------------------------
+# GEMM 核心组件测试（各 SIMD 实现正确性 + 自动路由 + 性能对比）
+# 依赖 AI 库（包含 gemm.cpp、cpu_dispatch.cpp）和 debug_test 框架
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gemm
+    SOURCES test_gemm.cpp
+    DEPENDS debug_test AI
+)
+add_test(NAME test_gemm COMMAND test_gemm)
+
+# ------------------------------------------------------------------------------
 # 集成测试（ConfigParser + NetworkBuilder + OperatorRegistry + LossRegistry + BasicNetwork）
 # 验证所有组件协同工作的端到端流水线
 # ------------------------------------------------------------------------------
@@ -145,4 +156,25 @@ if(nlohmann_json_FOUND)
     target_link_libraries(test_network_integration PRIVATE nlohmann_json::nlohmann_json)
     target_include_directories(test_network_integration PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME test_network_integration COMMAND test_network_integration)
+endif()
+
+# ------------------------------------------------------------------------------
+# YOLOv8 新模块测试（使用新的 neural_network 模块）
+# 验证网络构建、配置解析、注册表等功能
+# ------------------------------------------------------------------------------
+if(nlohmann_json_FOUND)
+    mylib_add_executable(
+        NAME new_test_yolov8
+        SOURCES
+            new_test_yolov8.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/config/config_parser.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/basic/basic_network.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/builder/network_builder.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/registry/operator_registry.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/registry/loss_registry.cpp
+        DEPENDS debug_test
+    )
+    target_link_libraries(new_test_yolov8 PRIVATE nlohmann_json::nlohmann_json)
+    target_include_directories(new_test_yolov8 PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME new_test_yolov8 COMMAND new_test_yolov8)
 endif()

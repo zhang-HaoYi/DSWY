@@ -3,6 +3,8 @@
 
 #include "AI/neural_network/runtime/runtime_scheduler.h"
 #include "AI/neural_network/core/network.h"
+#include "AI/neural_network/core/cpu_dispatch.h"
+#include "AI/neural_network/core/gemm.h"
 #include "thread/pool.hpp"
 
 namespace AI::neural_network::runtime {
@@ -21,6 +23,14 @@ void RuntimeScheduler::init(ExecutionMode mode, size_t core_threads) {
         core_threads_ = core_threads;
     }
 
+    // 初始化 CPU 能力检测（只执行一次，检测结果缓存到 CPUDispatch 单例）
+    // 根据检测结果自动选择最佳 GEMM 实现（AVX-512 → AVX2 → AVX → SSE → NAIVE）
+    core::CPUDispatch::instance().init();
+
+    auto best_impl = core::CPUDispatch::instance().best_gemm_impl();
+    print(MES::_inf, "<RuntimeScheduler> CPU GEMM实现: {}",
+          core::gemm_impl_to_string(best_impl));
+
     initialized_ = true;
 }
 
@@ -31,6 +41,7 @@ void RuntimeScheduler::build_dag(const Network& network) {
 
 void RuntimeScheduler::forward(Network& network, const Tensor& input) {
     if (!initialized_) {
+        print(MES::_war, "<RuntimeScheduler> forward 调用失败：调度器未初始化");
         return;
     }
 
@@ -40,6 +51,7 @@ void RuntimeScheduler::forward(Network& network, const Tensor& input) {
 
 void RuntimeScheduler::backward(Network& network, const Tensor& grad) {
     if (!initialized_) {
+        print(MES::_war, "<RuntimeScheduler> backward 调用失败：调度器未初始化");
         return;
     }
 

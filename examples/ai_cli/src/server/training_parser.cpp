@@ -201,7 +201,34 @@ bool parse_epoch_line(const std::string& t, json& snap) {
     // 规范化耗时字段：epoch 单轮耗时（秒）
     double dur = 0.0;
     if (extract_duration_seconds(t, dur)) snap["epoch_duration_s"] = dur;
+
+    // 解析行尾内存池统计：pool[created=.. reused=.. pending=.. free=.. bytes=..]
+    // （瞬时内存池日志仅做透传保存，供客户端展示/诊断，不纳入 loss/进度）
+    size_t pm = t.find("pool[");
+    if (pm != std::string::npos) {
+        size_t pend = t.find(']', pm);
+        snap["mem_pool"] = t.substr(pm, pend == std::string::npos ? std::string::npos
+                                                                  : pend - pm + 1);
+    }
     return true;
+}
+
+/// 解析 COCO 加载行，提取 train/val/test 张数到结构化字段。
+/// 格式：`COCO 加载完成: 192 张图像，192张train，0张val，0张test`
+void parse_coco_counts(const std::string& body, json& cur) {
+    json c(json::object_type{});
+    bool any = false;
+    auto dump = [&](const char* needle, const char* key) {
+        size_t p = body.find(needle);
+        if (p == std::string::npos) return;
+        size_t s = p;
+        while (s > 0 && (std::isdigit(static_cast<unsigned char>(body[s - 1])))) --s;
+        if (s < p) { c[key] = std::atoi(body.c_str() + s); any = true; }
+    };
+    dump("张train", "train");
+    dump("张val",   "val");
+    dump("张test",  "test");
+    if (any) cur["coco"] = std::move(c);
 }
 
 /// 解析验证行：[已完成 10/20 轮] val_loss: 13.788 耗时: 0.23s
@@ -237,6 +264,7 @@ void commit_epoch(json& cur, json& snap) {
     if (snap["loss"].is_number())            cur["loss"] = snap["loss"];
     if (snap["loss_components"].is_object()) cur["loss_components"] = snap["loss_components"];
     if (snap["lr"].is_number())              cur["lr"] = snap["lr"];
+    if (snap["mem_pool"].is_string())        cur["mem_pool"] = snap["mem_pool"];
     for (const char* k : {"epoch", "total_epochs", "progress_percent",
                           "batch", "total_batches", "batch_progress_percent",
                           "epoch_duration_s"}) {
@@ -295,7 +323,11 @@ void handle_library_output_line(const std::string& line) {
             return;
         }
         case TraceToken::DatasetCache: cur["dataset_status"] = body; return;
-        case TraceToken::CocoLoaded:   cur["coco_status"] = body;   return;
+        case TraceToken::CocoLoaded: {
+            cur["coco_status"] = body;
+            parse_coco_counts(body, cur);  // 提取 train/val/test 张数到 cur["coco"]
+            return;
+        }
         case TraceToken::SaveFormat:   cur["save_format"] = body;   return;
         case TraceToken::SchedulerInit:cur["scheduler_status"] = body; return;
         case TraceToken::EpochLine: {

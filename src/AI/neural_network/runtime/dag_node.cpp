@@ -24,6 +24,9 @@ void DAGNode::set_weight(int weight) {
 }
 
 void DAGNode::add_dependency(int node_index) {
+    if (node_index < 0) {
+        return; // 忽略无效的负索引
+    }
     dependencies_.push_back(node_index);
 }
 

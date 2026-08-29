@@ -1,6 +1,6 @@
 # ai-cli 后端 HTTP API 接口文档
 
-> 版本：1.2.0 ｜ 更新：vision 目标检测已接入真实推理（tools/vision 常驻工具 + AI::inference 黑盒推理），LLM/TTS 仍为模拟
+> 版本：1.3.0 ｜ 更新：训练 `current{}` 新增 COCO 计数（`coco{...,train,val,test}`）与内存池统计（`mem_pool`）透传字段（服务端表驱动解析增强）；此前 vision 目标检测已接入真实推理（tools/vision 常驻工具 + AI::inference 黑盒推理），LLM/TTS 仍为模拟
 >
 > 职责划分：**前端（客户端）只负责读取与发送**（提交配置、轮询取回并展示）；**服务端**承担全部执行（系统性能采集、训练工具拉起、日志结构化回传、vision 工具 IPC）。前端不再自执行系统命令采集，改经 `GET /api/sysinfo` 取回服务端定时缓存。
 
@@ -343,6 +343,7 @@ Vision 模块拆分为四个独立端点：**模型加载、检测提交、结�
   "device": "rhi-gl",
   "epochs": 50,
   "batch_size": 16,
+  "warmup_epochs": 0,
   "learning_rate": 0.01,
   "dataset_path": "res/datasets/puss-anime.ndjson",
   "yaml_path": "res/yaml/yolov8.yaml",
@@ -358,6 +359,7 @@ Vision 模块拆分为四个独立端点：**模型加载、检测提交、结�
 ```
 
 > **说明（`train_models` 工具侧处理）**：`device` 取值支持 `cpu` / `rhi-gl` / `rhi-dx`，工具侧会把 `rhi-dx` 归一化为训练器契约要求的 `rhi-dx12`；`model_format` 取值支持 `json` / `binary` / `onnx` / `pytorch` / `all`（缺省 `auto` 按模型自动路由）。
+> `warmup_epochs`（预热轮数，0=不预热，默认 0）可由 Web `res/main.html` 表单与终端前端 `frontend_send_train` 配置，经服务端透传至 `train_models` 的 `full_training_config.warmup_epochs`。
 
 | 响应码 | 场景 | 示例 |
 |--------|------|------|
@@ -387,6 +389,8 @@ Vision 模块拆分为四个独立端点：**模型加载、检测提交、结�
     "loss": 24.23, "loss_components": {"box": 12, "cls": 10, "dfl": 3},
     "lr": 0.0005, "epoch_duration_s": 1.0,
     "network": {"input": "[3,640,640]", "classes": 1, "layers_count": 62, "params": 2468704, "layers": []},
+    "coco": {"train": 192, "val": 0, "test": 0},
+    "mem_pool": "pool[created=32 reused=64 bytes=1024]",
     "config": {"epochs": 20, "batch_size": 16, "learning_rate": 0.01},
     "dataset_status": "...", "coco_status": "...", "save_format": "...", "scheduler_status": "..."
   },
@@ -412,6 +416,8 @@ Vision 模块拆分为四个独立端点：**模型加载、检测提交、结�
 | 损失/学习率 | `loss`、`loss_components`（`box/cls/dfl...` 分项）、`lr` |
 | 耗时 | `epoch_duration_s`（单轮耗时，规范化键）、`val_time_s`（验证耗时） |
 | 网络 | `network.input/classes/layers_count/params/layers[]` |
+| 数据集拆分 | `coco`（`train/val/test` 张数，源自 `COCO 加载完成` 行 `parse_coco_counts()`） |
+| 内存池统计 | `mem_pool`（epoch 行尾 `pool[created=.. reused=.. bytes=..]`，`commit_epoch` 透传） |
 | 训练配置 | `config`（epochs/batch_size/learning_rate/lr_scheme/grad_clip_norm/postprocess/max_samples/validation_freq/output_dir/gemm_backend/parallelism） |
 | 关键点 | `dataset_status`、`coco_status`、`save_format`、`scheduler_status` |
 

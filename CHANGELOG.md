@@ -2,8 +2,114 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.23
+**最新版本**: 1.14.25
 **更新日期**: 2026-08-29
+
+---
+
+## [Unreleased] - 2026-08-29
+
+### 🎯 neural_network 模块化神经网络架构
+
+**Added**
+
+- **neural_network 核心模块**（`include/AI/neural_network/` + `src/AI/neural_network/`，编译目标 `mylib_AI`）：
+  - **核心接口**：`OperatorBase`（算子基类）、`LossBase`（损失函数基类）、`Network`（网络接口）、`NetworkConfig`（配置结构）
+  - **注册表系统**：基于 `runtime::TypeRegistry` 实现 `OperatorRegistry`（算子注册表）和 `LossRegistry`（损失函数注册表），支持运行时动态注册和创建
+  - **基础算子**：`Conv2dOperator`（卷积）、`DenseOperator`（全连接）、`ActivationOperator`（ReLU/Sigmoid）
+  - **配置解析器**：`ConfigParser` 支持 JSON 配置文件解析，验证网络结构有效性
+  - **网络构建器**：`NetworkBuilder` 支持从 JSON 配置构建网络，`BasicNetwork` 提供基础实现
+  - **版本管理**：`VersionRouter` 支持多版本模型路由，`V1Handler`/`V2Handler` 提供版本处理器
+  - **运行时调度**：`RuntimeScheduler` 支持 CPU DAG 并发和 GPU 串行执行，`DAGNode` 提供 DAG 节点抽象
+
+- **neural_network 测试**（`tests/ai/neural_network/`）：
+  - `test_core_interfaces`：核心接口测试（21 项）
+  - `test_operator_registry`：算子注册表测试（8 项）
+  - `test_loss_registry`：损失函数注册表测试（11 项）
+  - `test_operators`：基础算子测试（16 项）
+  - `test_config_parser`：配置解析器测试（8 项）
+  - `test_network_builder`：网络构建器测试（6 项）
+  - `test_version_router`：版本路由器测试（14 项）
+  - `test_runtime_scheduler`：运行时调度器测试（18 项）
+  - `test_network_integration`：集成测试（26 项）
+  - **总计**：128 项测试全部通过
+
+- **neural_network 开发手册**（`docs/开发手册/ai/neural_network/`）：
+  - README.md：模块概述、快速开始
+  - 01_architecture.md：架构设计与核心概念
+  - 02_core_interfaces.md：核心接口详解
+  - 03_registry_system.md：注册表系统
+  - 04_config_parser.md：配置解析器
+  - 05_network_builder.md：网络构建器
+  - 06_operators.md：内置算子
+  - 07_versioning.md：版本管理
+  - 08_runtime.md：运行时调度
+  - 09_migration_guide.md：从 ai_network 迁移指南
+
+- **neural_network 设计文档**：
+  - `docs/compose/specs/2026-01-27-neural-network-modularization-design.md`：架构设计规范
+  - `docs/compose/plans/2026-01-27-neural-network-modularization-plan.md`：实现计划
+
+**Changed**
+
+- `src/AI/CMakeLists.txt`：新增 neural_network 源文件
+- `tests/ai/neural_network/CMakeLists.txt`：新增测试目标
+- `CONTEXT.md`：新增 neural_network 模块信息
+- `CHANGELOG.md`：记录 neural_network 模块变更
+
+**Tests**
+
+- 128 项测试全部通过（Debug/MSVC）
+
+---
+
+## [Unreleased] - 2026-08-29
+
+### 🎯 neural_network 模块 GEMM 优化迁移 + CPU 能力自动路由
+
+**Added**
+
+- **GEMM 核心实现**（`include/AI/neural_network/core/gemm.h` + `src/AI/neural_network/core/gemm.cpp`）：
+  - **AVX-512 实现**：16 个 float 并行处理，8x16 分块微核，FMADD/FMSUB FMA 指令
+  - **AVX2 + FMA 实现**：8 个 float 并行处理，4x8 分块微核，FMA3 指令
+  - **SSE 实现**：4 个 float 并行处理，2x4 分块微核
+  - **朴素实现**：纯标量计算，用于不支持 SIMD 的平台或作为 fallback
+  - **缓存分块**：L1 32KB 分块 32x32，L2 256KB 分块 128x128
+  - **循环展开**：内层循环展开 4-8 次，减少分支预测失败
+  - **运行时对齐检测**：根据数据对齐状态选择 load_ps/loadu_ps 指令
+
+- **CPU 能力检测和路由**（`include/AI/neural_network/core/cpu_dispatch.h` + `src/AI/neural_network/core/cpu_dispatch.cpp`）：
+  - 集成 `runtime::device::CpuProbe`，跨平台 CPU 指令集检测
+  - 检测 SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2/FMA/AVX/AVX2/AVX-512F/AVX-512VL/AVX-512BW/AVX-512DQ
+  - **自动路由链**：AVX-512 → AVX2 + FMA → AVX → SSE4.2 → SSE2 → 朴素
+  - **初始化时机**：网络初始化时（`RuntimeScheduler::init`）完成定性，检测结果缓存到静态变量
+  - 线程安全单例，`init()` 只调用一次
+
+- **GEMM 测试**（`tests/ai/neural_network/test_gemm.cpp`）：
+  - 正确性测试：各实现版本的结果一致性
+  - 路由测试：自动选择最佳实现
+  - 性能测试：AVX-512/AVX2/SSE/NAIVE 性能对比
+  - 边界条件测试：空矩阵、单元素矩阵、大矩阵
+
+**Changed**
+
+- `include/AI/neural_network/operators/conv2d_operator.h`：集成 GEMM，添加 im2col/col2im 声明
+- `src/AI/neural_network/operators/conv2d_operator.cpp`：添加 im2col/col2im 实现
+- `src/AI/neural_network/runtime/runtime_scheduler.cpp`：在 `RuntimeScheduler::init()` 中调用 `CPUDispatch::instance().init()`
+- `src/AI/CMakeLists.txt`：添加 gemm.cpp、cpu_dispatch.cpp，设置 SIMD 编译标志（`/arch:AVX2`）
+- `tests/ai/neural_network/CMakeLists.txt`：添加 test_gemm 目标
+
+**Performance**
+
+- AMD Ryzen 9 9955HX（128x128x128 矩阵）：
+  - NAIVE: 4.5ms
+  - SSE: 1.9ms
+  - AVX2: 0.6ms
+  - AVX-512: 0.003ms
+
+**Tests**
+
+- 22 项 GEMM 测试 + 16 项算子测试 + 18 项运行时调度器测试全部通过
 
 ---
 

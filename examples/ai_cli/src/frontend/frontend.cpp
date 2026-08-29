@@ -526,17 +526,29 @@ void frontend_view_logs(uint16_t port) {
     sys_panel.add_child(sys_gpu);
     sys_panel.add_child(sys_vram);
 
-    // 网络与进度面板(右上)
+    // 网络与进度面板(右上)——信息密度对齐 HTML「网络信息/训练卡片/状态」三块
     ui::terminal::terminal_panel net_panel;
     net_panel.set_title("网络与训练进度");
-    auto net_name  = std::make_shared<ui::terminal::terminal_label>();
-    auto net_size  = std::make_shared<ui::terminal::terminal_label>();
-    auto bar_epoch = std::make_shared<ui::terminal::terminal_progress_bar>();
-    auto bar_batch = std::make_shared<ui::terminal::terminal_progress_bar>();
+    auto net_name   = std::make_shared<ui::terminal::terminal_label>();
+    auto net_size   = std::make_shared<ui::terminal::terminal_label>();
+    auto net_info   = std::make_shared<ui::terminal::terminal_label>();
+    auto bar_epoch  = std::make_shared<ui::terminal::terminal_progress_bar>();
+    auto bar_batch  = std::make_shared<ui::terminal::terminal_progress_bar>();
+    auto net_loss   = std::make_shared<ui::terminal::terminal_label>();
+    auto net_metric = std::make_shared<ui::terminal::terminal_label>();
+    auto net_format = std::make_shared<ui::terminal::terminal_label>();
+    auto net_status = std::make_shared<ui::terminal::terminal_label>();
+    auto net_config = std::make_shared<ui::terminal::terminal_label>();
     net_panel.add_child(net_name);
     net_panel.add_child(net_size);
+    net_panel.add_child(net_info);
     net_panel.add_child(bar_epoch);
     net_panel.add_child(bar_batch);
+    net_panel.add_child(net_loss);
+    net_panel.add_child(net_metric);
+    net_panel.add_child(net_format);
+    net_panel.add_child(net_status);
+    net_panel.add_child(net_config);
 
     // 实时日志面板(底部)
     ui::terminal::terminal_panel log_panel;
@@ -583,10 +595,16 @@ void frontend_view_logs(uint16_t port) {
         auto net_content = net_panel.content_rect();
         int ny = net_content.y + 1, nx = net_content.x + 2;
         int lab_nw = net_content.width - 4;
-        net_name ->set_bounds({nx, ny,     lab_nw, 1});
-        net_size ->set_bounds({nx, ny + 1, lab_nw, 1});
-        bar_epoch->set_bounds({nx, ny + 2, lab_nw, 1});
-        bar_batch->set_bounds({nx, ny + 3, lab_nw, 1});
+        net_name  ->set_bounds({nx, ny,     lab_nw, 1});
+        net_size  ->set_bounds({nx, ny + 1, lab_nw, 1});
+        net_info  ->set_bounds({nx, ny + 2, lab_nw, 1});
+        bar_epoch ->set_bounds({nx, ny + 3, lab_nw, 1});
+        bar_batch ->set_bounds({nx, ny + 4, lab_nw, 1});
+        net_loss  ->set_bounds({nx, ny + 5, lab_nw, 1});
+        net_metric->set_bounds({nx, ny + 6, lab_nw, 1});
+        net_format->set_bounds({nx, ny + 7, lab_nw, 1});
+        net_status->set_bounds({nx, ny + 8, lab_nw, 1});
+        net_config->set_bounds({nx, ny + 9, lab_nw, 1});
 
         auto log_content = log_panel.content_rect();
         log_cv->set_bounds({log_content.x + 1, log_content.y + 1,
@@ -620,32 +638,136 @@ void frontend_view_logs(uint16_t port) {
                 sys_vram->set_text("显存: -");
             }
 
-            // 网络名称 / 大小 / 进度条（来自 current{}）
-            net_name->set_text("网络名称: -");
-            net_size->set_text("网络大小: -");
+            // 网络信息 / 进度 / 训练指标 / 状态（来自 current{}，对齐 HTML 信息密度）
             float epoch_f = 0.0f, batch_f = 0.0f;
+            net_name  ->set_text("网络名称: -");
+            net_size  ->set_text("网络大小: -");
+            net_info  ->set_text("网络信息: -");
+            net_loss  ->set_text("Loss: -");
+            net_metric->set_text("lr - · 单轮 -");
+            net_format->set_text("保存格式: -");
+            net_status->set_text("数据集: - | COCO: - | 调度: -");
+            net_config->set_text("训练配置: -");
             const json& cur = g_mon_current;
             if (cur.is_object()) {
-                if (cur["model"].is_string()) net_name->set_text("网络名称: " + cur["model"].as_string());
+                if (cur["model"].is_string())
+                    net_name->set_text("网络名称: " + cur["model"].as_string());
+
                 if (cur["network"].is_object()) {
                     const json& net = cur["network"];
-                    std::string sz = "网络大小: -";
+                    std::string sz = "网络大小: ";
                     if (net["params"].is_number()) {
                         long long p = static_cast<long long>(net["params"].as_number());
                         char b[64];
-                        std::snprintf(b, sizeof(b), "网络大小: %lld 参数量", p);
+                        std::snprintf(b, sizeof(b), "参数量: %lld", p);
                         sz = b;
+                    } else {
+                        sz += "-";
                     }
                     if (net["layers_count"].is_number())
                         sz += "  层数: " + std::to_string(net["layers_count"].as_int());
                     net_size->set_text(sz);
+
+                    std::string info = "网络信息: ";
+                    info += "输入[" +
+                            (net["input"].is_string() ? net["input"].as_string() : "-") + "]";
+                    if (net["classes"].is_number())
+                        info += "  类别: " + std::to_string(net["classes"].as_int());
+                    if (net["params"].is_number())
+                        info += "  参数量: " +
+                                std::to_string(static_cast<long long>(net["params"].as_number()));
+                    net_info->set_text(info);
                 }
+
+                // Loss + 各分量（对齐 HTML tf-losscomp）
+                if (cur["loss"].is_number()) {
+                    char lb[160];
+                    std::snprintf(lb, sizeof(lb), "Loss: %.4f", cur["loss"].as_number());
+                    std::string loss_txt = lb;
+                    if (cur["loss_components"].is_object()) {
+                        const auto& comp = cur["loss_components"].as_object();
+                        std::string parts;
+                        for (const auto& [key, val] : comp) {
+                            if (!val.is_number()) continue;
+                            char cb[64];
+                            std::snprintf(cb, sizeof(cb), "%s=%.4g",
+                                          key.c_str(), val.as_number());
+                            if (!parts.empty()) parts += " ";
+                            parts += cb;
+                        }
+                        if (!parts.empty()) loss_txt += " (" + parts + ")";
+                    }
+                    net_loss->set_text(loss_txt);
+                }
+
+                // lr / 单轮耗时 / 进度（对齐 HTML tf-lr/tf-dur/tf-progress）
+                {
+                    std::string m;
+                    if (cur["lr"].is_number()) {
+                        char b[64];
+                        std::snprintf(b, sizeof(b), "lr %.4f", cur["lr"].as_number());
+                        m = b;
+                    } else {
+                        m = "lr -";
+                    }
+                    if (cur["epoch_duration_s"].is_number()) {
+                        char b[64];
+                        std::snprintf(b, sizeof(b), " · 单轮 %.1fs",
+                                      cur["epoch_duration_s"].as_number());
+                        m += b;
+                    }
+                    if (cur["progress_percent"].is_number()) {
+                        char b[64];
+                        std::snprintf(b, sizeof(b), " · 进度 %d%%",
+                                      cur["progress_percent"].as_int());
+                        m += b;
+                    }
+                    net_metric->set_text(m);
+                }
+
+                if (cur["save_format"].is_string())
+                    net_format->set_text("保存格式: " + cur["save_format"].as_string());
+
+                // 状态：数据集 / COCO / 调度（对齐 HTML sk-*）
+                {
+                    std::string s = "数据集: " +
+                            (cur["dataset_status"].is_string()
+                                 ? cur["dataset_status"].as_string() : "-");
+                    s += " | COCO: " +
+                            (cur["coco_status"].is_string()
+                                 ? cur["coco_status"].as_string() : "-");
+                    if (cur["scheduler_status"].is_string())
+                        s += " | 调度: " + cur["scheduler_status"].as_string();
+                    net_status->set_text(s);
+                }
+
+                // 训练配置：epochs / batch / lr（对齐 HTML sk-config）
+                {
+                    std::string c = "训练配置: ";
+                    if (cur["config"].is_object()) {
+                        const json& cfg = cur["config"];
+                        c += "轮数 " + (cfg["epochs"].is_number()
+                                            ? std::to_string(cfg["epochs"].as_int()) : "-");
+                        c += " / 批次 " + (cfg["batch_size"].is_number()
+                                            ? std::to_string(cfg["batch_size"].as_int()) : "-");
+                        if (cfg["learning_rate"].is_number()) {
+                            char b[64];
+                            std::snprintf(b, sizeof(b), " / lr %.4f",
+                                          cfg["learning_rate"].as_number());
+                            c += b;
+                        }
+                    } else {
+                        c += "-";
+                    }
+                    net_config->set_text(c);
+                }
+
                 if (cur["progress_percent"].is_number())
                     epoch_f = (std::max)(0.0f, (std::min)(1.0f,
-                                 static_cast<float>(cur["progress_percent"].as_int()) / 100.0f));
+                                static_cast<float>(cur["progress_percent"].as_int()) / 100.0f));
                 if (cur["batch_progress_percent"].is_number())
                     batch_f = (std::max)(0.0f, (std::min)(1.0f,
-                                  static_cast<float>(cur["batch_progress_percent"].as_int()) / 100.0f));
+                                static_cast<float>(cur["batch_progress_percent"].as_int()) / 100.0f));
             }
             bar_epoch->set_progress(epoch_f);
             bar_batch->set_progress(batch_f);

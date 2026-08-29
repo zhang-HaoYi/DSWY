@@ -20,7 +20,37 @@ mylib::result<std::unique_ptr<Network>> NetworkBuilder::from_config(const std::s
             config_result.error(), config_result.message());
     }
 
-    return from_json("{}"); // 简化实现：后续可对接文件解析
+    auto& config = config_result.value();
+
+    // 验证配置
+    auto validate_result = ConfigParser::validate(config);
+    if (!validate_result.ok()) {
+        return mylib::result<std::unique_ptr<Network>>::failure(
+            validate_result.error(), validate_result.message());
+    }
+
+    // 创建网络
+    auto network = std::make_unique<BasicNetwork>(config.name, config.version);
+
+    // 添加算子
+    for (const auto& op_config : config.operators) {
+        auto add_result = network->add_operator(op_config);
+        if (!add_result.ok()) {
+            return mylib::result<std::unique_ptr<Network>>::failure(
+                add_result.error(), add_result.message());
+        }
+    }
+
+    // 设置损失函数
+    if (!config.loss.type.empty()) {
+        auto loss_result = network->set_loss(config.loss);
+        if (!loss_result.ok()) {
+            return mylib::result<std::unique_ptr<Network>>::failure(
+                loss_result.error(), loss_result.message());
+        }
+    }
+
+    return mylib::result<std::unique_ptr<Network>>::success(std::move(network));
 }
 
 mylib::result<std::unique_ptr<Network>> NetworkBuilder::from_json(const std::string& json_str) {

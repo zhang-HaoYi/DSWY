@@ -34,6 +34,10 @@ static mylib::result<NetworkConfig> json_to_config(const nlohmann::json& j) {
             OperatorConfig op;
             if (op_json.contains("type") && op_json["type"].is_string()) {
                 op.type = op_json["type"].get<std::string>();
+            } else {
+                // 算子类型是必填的
+                return mylib::result<NetworkConfig>::failure(
+                    mylib::error_code::parse_error, "算子缺少 type 字段或类型错误");
             }
             if (op_json.contains("name") && op_json["name"].is_string()) {
                 op.name = op_json["name"].get<std::string>();

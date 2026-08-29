@@ -27,9 +27,9 @@
 | 日志查询 | ✅ 已实现 | 线程安全环形缓冲区（最多 1000 条），支持级别过滤 |
 | 模型训练 | ✅ 已实现 | `tools/train_models` 命令行工具 + 服务端 IPC 拉起 + 实时状态广播 |
 | 主界面入口 | ✅ 已实现 | 控制中心新增「视觉检测 / 训练状态与日志 / 后台日志」等入口，「视觉检测」子界面已接真实推理（选模型→输图片→打印结果 + OpenCV 显示标注图） |
-| 训练状态与日志页 | ✅ 四象限 UI | 全屏终端 UI：左上系统资源、右侧网络与双进度条、底部实时日志 |
+| 训练状态与日志页 | ✅ 四象限 UI | 全屏终端 UI：左上系统资源、右侧网络与训练进度、底部实时日志；右侧面板**信息密度对齐 Web(main.html) 网络展示**：输入[..]/类别/参数量、Loss+各损失分量、lr/单轮耗时/进度、保存格式、数据集/COCO/调度状态、训练配置 轮数/批次/lr |
 | 训练参数弹窗编辑 | ✅ 已实现 | `device` 等枚举参数用 `terminal_popup_menu` 弹窗选择，其余用 `input_text` 弹窗输入 |
-| 训练日志库内解析 | ✅ 已实现 | 服务端解析库内 `[PID] |INF|` 输出（网络结构 / 开始训练 / epoch / 验证）并入状态库 |
+| 训练日志库内解析 | ✅ 已实现 | 服务端表驱动解析库内 `[PID] |INF|` 输出（网络结构 / 开始训练 / epoch / 验证 / COCO 计数 / 内存池统计 / 保存格式 / 调度状态）并入状态库 |
 | 终端交互修复 | ✅ 已修复 | 修复 `translate_key` 未返回 ESC 致界面按 Esc 无响应；训练状态页改用库内线程池实时采集系统信息与日志，主线程渲染 |
 | 训练参数持久化 | ✅ 已实现 | 配置自动保存至 `res/train_models.config`，下次进入自动加载 |
 | 前后端职责划分 | ✅ 已重构 | 前端只读+只发送；性能监控转移服务端，经 `GET /api/sysinfo` 定时缓存 |
@@ -76,7 +76,7 @@ cmake --build build --config Release --target ai_cli
 
 ### 2a. 训练参数持久化
 
-配置的训练参数会自动保存至 `res/train_models.config`（JSON 格式），下次进入训练配置时自动加载上次的值，无需从头配置。`device` 参数提供选择列表（`cpu` / `rhi-gl` / `rhi-dx`），无需手动输入——工具侧会把 `rhi-dx` 归一化为训练器契约要求的 `rhi-dx12`。
+配置的训练参数会自动保存至 `res/train_models.config`（JSON 格式），下次进入训练配置时自动加载上次的值，无需从头配置。`device` 参数提供选择列表（`cpu` / `rhi-gl` / `rhi-dx`），无需手动输入——工具侧会把 `rhi-dx` 归一化为训练器契约要求的 `rhi-dx12`。`warmup_epochs`（预热轮数，0=不预热）与上述参数一并配置与持久化，可在终端前端与 Web 表单（`res/main.html`）中调整。
 
 ### 3. 退出策略
 
@@ -135,6 +135,13 @@ cmake --build build --config Release --target ai_cli
 [train][done]  {"status":"success","best_accuracy":15,...}
 ```
 
+### 训练日志解析能力补充
+
+服务端 `training_parser` 在表驱动解析基础上再增强两项字段派生，供监控页展示：
+
+- **COCO 计数**：新增 `parse_coco_counts()`，解析 `COCO 加载完成: ... 192张train，0张val，0张test` 行，把 train/val/test 张数写入 `current["coco"]{train,val,test}`。该数据源自 `AI/network` 训练器的各 split 图像数日志。
+- **内存池统计**：`parse_epoch_line()` 解析 epoch 行尾的 `pool[created=.. reused=.. bytes=..]`，保存到 `current["mem_pool"]`，由 `commit_epoch` 透传到 `current{}`，供前端展示/诊断（瞬时内存池日志，不影响 loss/进度）。
+
 ---
 
 ## API 接口
@@ -173,6 +180,8 @@ cmake --build build --config Release --target ai_cli
 解析服务会派生依赖字段：
 - `progress_percent` ← 依赖 `epoch` / `total_epochs`
 - `best_accuracy` ← 依赖历史各轮 `accuracy` 的最大值
+- `coco` ← 依赖 `COCO 加载完成` 行的 train/val/test 张数（`parse_coco_counts`）
+- `mem_pool` ← 依赖 epoch 行尾的内存池统计 `pool[created=.. reused=.. bytes=..]`（`commit_epoch` 透传）
 
 ### 其他 API
 
