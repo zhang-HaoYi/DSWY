@@ -1,0 +1,49 @@
+// gpu_info.hpp - GPU 能力检测接口
+//
+// 说明：
+//   runtime 层不希望引入重型 RHI/图形 API 依赖，因此这里提供“可插拔”的 GPU 探测
+//   (GpuProbe) 抽象接口。默认无任何探测后端，返回空 GPU 列表（available=false）。
+//   上层（如 RHI 模块）可实现并注册一个 GpuProbe，即可复用本模块统一的数据结构
+//   与查询入口，避免 runtime 与具体图形后端耦合，从而保证跨平台。
+//
+//   同时该接口天然预留“后期跨平台性能监视”的扩展点：可在 probe 中附带性能采样。
+
+#pragma once
+
+#include "runtime/device/types.hpp"
+
+#include <string>
+#include <vector>
+
+namespace runtime::device {
+
+// GPU 探测抽象接口（扩展点）
+class GpuProbe {
+public:
+    virtual ~GpuProbe() = default;
+
+    // 探测所支持 GPU 的能力列表
+    virtual std::vector<gpu_info> query() const = 0;
+
+    // 探测后端名称（便于调试，如 "d3d12"、"vulkan"、"none"）
+    virtual std::string backend_name() const = 0;
+};
+
+// GPU 能力探测的服务入口（管理 probe 注册与统一查询）
+class GpuProbeService {
+public:
+    // 注册一个后端探测器；重复注册同名后端返回 already_exists
+    static mylib::result<void> register_probe(std::string backend_name,
+                                              GpuProbe* probe);
+
+    // 注销指定后端探测器，返回是否注销成功
+    static bool unregister_probe(const std::string& backend_name);
+
+    // 查询所有已注册后端探测到的 GPU 列表
+    static std::vector<gpu_info> query_all();
+
+    // 查询当前已注册的探测后端名称
+    static std::vector<std::string> registered_backends();
+};
+
+}  // namespace runtime::device

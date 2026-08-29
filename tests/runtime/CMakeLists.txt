@@ -30,3 +30,9 @@ mylib_add_executable(
     DEPENDS runtime debug_test
 )
 add_test(NAME test_runtime_integration COMMAND test_runtime_integration)
+
+# 设备能力检测测试
+mylib_add_simple_test(test_device runtime runtime_device debug_test)
+
+# 通用注册表测试
+mylib_add_simple_test(test_registry runtime_registry debug_test)

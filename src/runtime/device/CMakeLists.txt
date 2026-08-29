@@ -1,0 +1,19 @@
+# 设备子模块 CMake 配置（runtime/device：设备能力检测 + 性能监视预留接口）
+
+set(MYLIB_DEVICE_SOURCES
+    cpu_info.cpp
+    gpu_info.cpp
+    performance_monitor.cpp
+    device.cpp
+)
+
+mylib_add_library(
+    NAME runtime_device
+    SOURCES ${MYLIB_DEVICE_SOURCES}
+    HEADERS
+        ${CMAKE_SOURCE_DIR}/include/runtime/device/device.hpp
+        ${CMAKE_SOURCE_DIR}/include/runtime/device/cpu_info.hpp
+        ${CMAKE_SOURCE_DIR}/include/runtime/device/gpu_info.hpp
+        ${CMAKE_SOURCE_DIR}/include/runtime/device/performance_monitor.hpp
+        ${CMAKE_SOURCE_DIR}/include/runtime/device/types.hpp
+)

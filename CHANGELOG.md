@@ -9,6 +9,35 @@
 
 ## [Unreleased] - 2026-08-29
 
+### 🎛️ mylib runtime 设备能力检测 + 通用注册表子模块（runtime v1.1.0）
+
+**Added**
+
+- **device 设备能力检测子模块**（`include/runtime/device/` + `src/runtime/device/`，编译目标 `mylib_runtime_device`）：
+  - `types.hpp`：枚举 `cpu_arch`（x86_32/x86_64/arm_32/arm_64/riscv_64/wasm…）、`cpu_feature`（SSE~AVX2~AVX-512、NEON/SVE/DotProd、BMI/POPCNT 等 23 项）、`gpu_kind`、`gpu_backend`；结构体 `cpu_info`（arch/vendor/brand/hw_threads/physical_cores/base_freq_ghz/features + `supports()`/`to_string()`）、`gpu_info`（name/vendor/kind/backend/vram_bytes/has_compute/available）、`device_info`（cpu/gpus/os_name/os_version + `to_string()`）
+  - `cpu_info.hpp` 类 `CpuProbe`：`static query()` 跨平台 CPU 指令集检测（x86 经 CPUID 探测 SSE~AVX2~AVX-512 并校验 OS XCR0 位；ARM 编译宏 + Linux `/proc/cpuinfo` 运行时特征；其它架构尽力而为）+ `static supports(feature)`（内部缓存）；物理核心数/基准频率尽力而为
+  - `gpu_info.hpp` 抽象 `GpuProbe`（`query()`/`backend_name()` 扩展点）+ `GpuProbeService`（静态 `register_probe`/`unregister_probe`/`query_all`/`registered_backends`，可插拔注册探测器，默认无后端不探测，跨平台不依赖 RHI）
+  - `performance_monitor.hpp` 类 `PerformanceMonitor`（header：基于 `std::chrono` 全平台可用）：`begin_frame`/`end_frame`/`add_sample`、`average_ms`/`min_ms`/`max_ms`/`fps`/`sample_count`、`reset`、滑动窗口 `window_size`/`set_window_size`，并预留 `register_gpu_timer`/`last_gpu_ms` GPU 计时扩展点（线程安全）
+  - `device.hpp`：`query_device()` 产出完整设备画像 + `cached_device()` 线程安全惰性缓存
+- **registry 通用注册表子模块**（`include/runtime/registry/` + `src/runtime/registry/registry.cpp` 占位 TU，编译目标 `mylib_runtime_registry`，主体 header-only）：
+  - `registry.hpp`：值枚举 `value_type`（null/boolean/integer/number/string/blob）；类 `RegistryValue`（基于 `std::variant` 的多态值容器，便捷构造 + `from_*` 静态工厂 + `type()`/`is_null()`/`get_t<T>()`/`to_string()` + `operator==`；错误统一 `mylib::result`）；类 `KeyValueRegistry`（线程安全：`set_value`/`set_int`/`set_double`/`set_string`/`set_bool`/`set_blob`、`get_value`/`get<T>`、`has_key`/`contains`、`remove`、`clear`、`size`、`keys`、`dump` 文本序列化）；全局 `registry(pattern)`（按名懒创建，默认 "default"）+ 线程局部 `thread_registry()`
+  - `type_registry.hpp` 类 `TypeRegistry`（线程安全类型/工厂注册表）：`register_creator`/`create`/`unregister`/`has`/`names`/`clear`/`size` + 便捷模板 `register_type<T>`/`create_typed<T>`；全局单例 `type_registry_index()`
+
+**Changed**
+
+- `src/runtime/CMakeLists.txt`：新增 `add_subdirectory(device)`、`add_subdirectory(registry)`；`mylib_runtime` 依赖新增 `runtime_device`、`runtime_registry`
+- `cmake/InstallRules.cmake`：导出目标列表新增 `mylib_runtime_device`、`mylib_runtime_registry`
+- `tests/runtime/CMakeLists.txt`：新增 `test_device`（链 runtime + runtime_device + debug_test）、`test_registry`（链 runtime_registry + debug_test）
+
+**Tests**
+
+- `tests/runtime/test_device.cpp`（debug::test 风格）6/6 通过（Release/MSVC）
+- `tests/runtime/test_registry.cpp`（debug::test 风格）12/12 通过（Release/MSVC）
+
+---
+
+## [Unreleased] - 2026-08-29
+
 ### 标准 ONNX 通用解析落地（parser/onnx + AI 模块后端全线接入，1.14.23）
 
 **Added**

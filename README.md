@@ -165,8 +165,10 @@ cmake --preset x64-debug-manifest
 | `mylib_file` | 文件操作 | STATIC |
 | `mylib_argparse` | 命令行解析 | HEADER_ONLY |
 | `mylib_parser` | 文本解析统一模块 | STATIC |
-| `mylib_runtime` | 运行时基础设施（线程池 + 内存池） | STATIC |
+| `mylib_runtime` | 运行时基础设施（线程池 + 内存池 + 设备 + 注册表） | STATIC |
 | `mylib_runtime_memory` | 内存池子模块 | STATIC |
+| `mylib_runtime_device` | 设备能力检测子模块（CPU/GPU/性能监视） | STATIC |
+| `mylib_runtime_registry` | 通用注册表子模块（键值 + 类型注册） | STATIC |
 | `mylib_network` | 网络通信 | STATIC |
 | `mylib_communication` | IPC/Python/aria2/FFmpeg/Whisper/Docker | STATIC |
 | `mylib_adb` | ADB 设备管理 | STATIC |
@@ -205,7 +207,7 @@ cmake --preset x64-debug-manifest
 | [config](include/config/README.md) | JSON 配置管理：单例模式、嵌套键查询、线程安全读写锁 | STATIC | — |
 | [parser](include/parser/README.md) | 文本解析统一模块：HTML 解析/DOM 树/序列化、JS 桥接（QuickJS 条件编译）、命令行参数、JSON（预留）、通用文本流 | STATIC | [docs](docs/development/parser/) |
 | [file](include/file/README.md) | 跨平台文件/路径操作，多编码读取（GBK/UTF-8/UTF-16）、目录遍历、文件搜索 | STATIC | — |
-| [runtime](include/runtime/) | 运行时基础设施：线程池（动态扩展、任务令牌）+ 内存池（预算控制、BufferPool、Arena、TypedPool） | STATIC | [docs](docs/开发手册/runtime/) |
+| [runtime](include/runtime/) | 运行时基础设施：线程池（动态扩展、任务令牌）+ 内存池（预算控制、BufferPool、Arena、TypedPool）+ **设备能力检测**（CPU 指令集/GPU 可插拔探测/性能监视）+ **通用注册表**（线程安全键值存储 + 类型/工厂注册） | STATIC | [docs](docs/开发手册/runtime/) |
 | [module_loader](include/module_loader/README.md) | 动态模块加载、依赖拓扑排序、循环检测、生命周期管理 | STATIC | — |
 | [version](include/version.hpp) | 版本号定义 | HEADER_ONLY | — |
 | [mylib_modules](include/mylib_modules.h) | 模块列表枚举 | HEADER_ONLY | — |
@@ -454,8 +456,17 @@ My_lib/
 │   │   ├── webui/                  # WebUI 后端（HTTP/WebSocket/WebGL）
 │   │   └── window/                 # 窗口抽象
 │   ├── thread/                     # 高性能线程池（已迁移到 runtime，转发头文件）
-│   ├── runtime/                    # 运行时基础设施（线程池 + 内存池）
+│   ├── runtime/                    # 运行时基础设施（线程池 + 内存池 + 设备 + 注册表）
+│   │   ├── device/                 # 设备能力检测子模块（CPU/GPU/性能监视）
+│   │   │   ├── types.hpp           # cpu_arch / cpu_feature / gpu_kind / gpu_backend、cpu_info / gpu_info / device_info
+│   │   │   ├── cpu_info.hpp        # CpuProbe：CPU 指令集特性的跨平台查询/检测
+│   │   │   ├── gpu_info.hpp        # GpuProbe / GpuProbeService：可插拔 GPU 探测抽象
+│   │   │   ├── performance_monitor.hpp # PerformanceMonitor：帧时间/帧率/均值最值
+│   │   │   └── device.hpp          # query_device() / cached_device() 统一入口
 │   │   ├── memory/                 # 内存池子模块
+│   │   ├── registry/               # 通用注册表子模块（header-only + 占位 TU）
+│   │   │   ├── registry.hpp        # RegistryValue / KeyValueRegistry / registry() / thread_registry()
+│   │   │   └── type_registry.hpp   # TypeRegistry / register_type<T> / type_registry_index()
 │   │   ├── thread_pool.hpp         # 线程池（新位置）
 │   │   ├── task_token.hpp          # 任务令牌
 │   │   ├── runtime.hpp             # 统一入口
@@ -668,6 +679,8 @@ ctest -C Debug --test-dir build --output-on-failure
 | `tests/ui/test_terminal_ui.cpp` | 终端 UI 单元测试（40 项） |
 | `tests/ui/test_window_ui.cpp` | 窗口 UI 单元测试（91 项） |
 | `tests/runtime/test_thread.cpp` | 线程池测试 |
+| `tests/runtime/test_device.cpp` | 设备能力检测测试（CPU 指令集/GPU 服务/性能监视，6 项） |
+| `tests/runtime/test_registry.cpp` | 通用注册表测试（键值/类型注册，12 项） |
 | `tests/core/test_config.cpp` | 配置管理测试 |
 | `tests/core/test_file.cpp` | 文件操作测试 |
 | `tests/core/test_id.cpp` | UID 测试 |
@@ -792,7 +805,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 ### Runtime 模块 (`docs/开发手册/runtime/`)
 
-运行时基础设施（线程池 + 内存池）开发者手册。
+运行时基础设施（线程池 + 内存池 + 设备能力检测 + 通用注册表）开发者手册。
 
 | 文档 | 内容概要 |
 |------|----------|
@@ -801,6 +814,8 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | [02 — 内存池 API](docs/开发手册/runtime/02_api_memory.md) | MemoryToken / MemoryAllocator / BufferPool / Arena / TypedPool |
 | [03 — 线程池 API](docs/开发手册/runtime/03_api_thread_pool.md) | thread_pool 单例完整接口 |
 | [04 — 集成指南](docs/开发手册/runtime/04_integration_guide.md) | 模块依赖、CMake 配置、向后兼容 |
+| [05 — 设备能力检测 API](docs/开发手册/runtime/05_api_device.md) | cpu_info / gpu_info / device_info / CpuProbe / GpuProbe / PerformanceMonitor |
+| [06 — 通用注册表 API](docs/开发手册/runtime/06_api_registry.md) | RegistryValue / KeyValueRegistry / TypeRegistry / registry() / thread_registry() |
 
 > **注意**：原 `docs/thread/` 文档仍可参考，但推荐使用 `docs/开发手册/runtime/`。
 
