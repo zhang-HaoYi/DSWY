@@ -1,0 +1,57 @@
+// config.h - 神经网络配置结构定义
+// 提供网络配置、连接关系和配置解析器
+//
+// 功能：
+// - Connection 网络连接（DAG节点连接关系）
+// - NetworkConfig 网络完整配置（算子列表、连接、损失、训练参数）
+// - ConfigParser 配置解析器（文件/JSON解析 + 验证）
+
+#pragma once
+
+#include <string>
+#include <vector>
+#include <map>
+#include <any>
+#include "operator.h"
+#include "loss.h"
+#include "mylib/result.hpp"
+
+namespace AI::neural_network {
+
+// 网络连接
+struct Connection {
+    std::string from;   // 源节点名称
+    std::string to;     // 目标节点名称
+};
+
+// 网络配置
+struct NetworkConfig {
+    std::string name;                               // 网络名称
+    std::string version;                            // 网络版本
+    std::vector<OperatorConfig> operators;          // 算子配置列表
+    std::vector<Connection> connections;            // 连接配置
+    LossConfig loss;                                // 损失函数配置
+    std::map<std::string, std::any> training;       // 训练配置
+};
+
+// 配置解析器接口
+class ConfigParser {
+public:
+    // 解析网络配置文件
+    static mylib::result<NetworkConfig> parse_network(const std::string& config_path);
+
+    // 解析JSON字符串
+    static mylib::result<NetworkConfig> parse_json(const std::string& json_str);
+
+    // 验证配置
+    static mylib::result<void> validate(const NetworkConfig& config);
+};
+
+// 模型版本信息（版本路由器使用）
+struct ModelVersion {
+    int major;
+    int minor;
+    int patch;
+};
+
+} // namespace AI::neural_network
