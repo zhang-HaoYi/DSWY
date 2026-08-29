@@ -3,7 +3,6 @@
 //
 // 功能：
 // - Network 网络抽象基类（添加算子/设置损失/序列化）
-// - NetworkBuilder 网络构建器（从配置/JSON构建网络）
 
 #pragma once
 
@@ -41,14 +40,6 @@ public:
 
     // 反序列化网络配置
     virtual mylib::result<void> deserialize(const std::string& data) = 0;
-};
-
-// 网络构建器
-class NetworkBuilder {
-public:
-    static mylib::result<std::unique_ptr<Network>> from_config(const std::string& config_path);
-    static mylib::result<std::unique_ptr<Network>> from_json(const std::string& json_str);
-    static mylib::result<void> validate_config(const std::string& config_path);
 };
 
 } // namespace AI::neural_network
