@@ -9,6 +9,28 @@
 
 ## [Unreleased] - 2026-08-29
 
+### 🎛️ parser 模块新增通用 YAML 解析分支（parser::yaml）
+
+**Added**
+
+- **yaml 子模块**（`include/parser/yaml/yaml_value.h` + `yaml_parser.h` + `src/parser/yaml_parser.cpp`，并入 `mylib_parser`，自研无第三方依赖）：
+  - `yaml_value`：与 `json_value` 风格一致的通用值类型（`std::variant` 存 `null/boolean/number/string/sequence/mapping`），映射采用**保序容器**保留源文件键顺序；提供 `type()`/`is_*`/`as_*`/`operator[]`/`has`/`keys`/`size`/`operator==`
+  - `yaml_parser`：`parse(text)` / `parse_file(path)` 返回 `parser_result<yaml_value>`，失败返回 `parser::error` + 行号，不抛异常
+  - 解析能力：标量自动类型识别（int/float/bool/null/string，引号与行内注释剥离）、映射（`key: value`）、序列（`- item`）、缩进嵌套块、内联 `[...]`/`{...}`、注释/空行/`---`/`...` 跳过
+
+**Changed**
+
+- `src/parser/CMakeLists.txt`：SOURCES 新增 `yaml_parser.cpp`；HEADERS 新增 `yaml/yaml_value.h`、`yaml/yaml_parser.h`
+- `tests/parser/CMakeLists.txt`：新增 `test_yaml_parser`
+
+**Tests**
+
+- `tests/parser/test_yaml_parser.cpp`（debug::test 风格）：值类型 / 标量类型 / 嵌套映射 / 内联与块序列 / 序列映射（YOLOv8 风格）/ 注释 / 引号 / 文件往返 / 容错，18/18 通过（Debug/MSVC）
+
+---
+
+## [Unreleased] - 2026-08-29
+
 ### 🎛️ mylib runtime 设备能力检测 + 通用注册表子模块（runtime v1.1.0）
 
 **Added**

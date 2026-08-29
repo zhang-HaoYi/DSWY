@@ -18,8 +18,40 @@ parser/
 ├── json/
 │   ├── json_value.h         # JSON 值类型（预留，未来替换 nlohmann-json）
 │   └── json_parser.h        # JSON 解析器（预留接口）
+├── yaml/
+│   ├── yaml_value.h         # 通用 YAML 值类型（保序映射）
+│   └── yaml_parser.h        # 通用 YAML 解析器
 └── parser_error.hpp         # 统一错误类型 + parser_result<T>
 ```
+
+## yaml 子模块
+
+自研、纯 C++ 的**通用 YAML 解析器**（`parser::yaml`），Zero 第三方依赖。
+
+- `yaml_value`：与 `json_value` 风格一致，`std::variant` 存储 `null/boolean/number/string/sequence/mapping`；映射用保序容器保留源文件键顺序。
+- `yaml_parser`：`parse(text)` / `parse_file(path)` 返回 `parser_result<yaml_value>`，失败返回 `parser::error` 与行号提示，不抛异常。
+- 支持：标量自动类型识别、映射、序列、缩进嵌套块、内联 `[...]`/`{...}`、注释/空行/文档标记（`---`/`...`）跳过、引号字符串与行内注释剥离。
+
+### 使用示例
+
+```cpp
+#include <parser/yaml/yaml_parser.h>
+
+auto r = parser::yaml::parse_file("res/model.yaml");
+if (r.is_success()) {
+    const auto& root = r.value();
+    auto name = root["name"].as_string();      // 标量
+    auto layers = root["head"];                // 序列
+    auto nc = root["model"]["nc"].as_int();    // 嵌套映射
+}
+```
+
+### 相关文件
+
+| 文件 | 职责 |
+|------|------|
+| `yaml_value.h` | YAML 值类型：类型查询/访问器/运算符 |
+| `yaml_parser.cpp` | 行级缩进解析 + 内联流解析实现 |
 
 ## argparse 子模块
 

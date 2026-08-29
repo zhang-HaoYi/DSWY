@@ -13,6 +13,7 @@ set(MYLIB_PARSER_SOURCES
     quickjs_ng_context.cpp
     onnx_parser.cpp    # ONNX protobuf 解析（自研，无第三方依赖）
     onnx_writer.cpp    # ONNX protobuf 序列化（自研）
+    yaml_parser.cpp    # 通用 YAML 解析（自研，无第三方依赖）
 )
 
 set(MYLIB_PARSER_HEADERS
@@ -29,6 +30,8 @@ set(MYLIB_PARSER_HEADERS
     ${PROJECT_SOURCE_DIR}/include/parser/onnx/onnx_proto.h
     ${PROJECT_SOURCE_DIR}/include/parser/onnx/onnx_parser.h
     ${PROJECT_SOURCE_DIR}/include/parser/onnx/onnx_writer.h
+    ${PROJECT_SOURCE_DIR}/include/parser/yaml/yaml_value.h
+    ${PROJECT_SOURCE_DIR}/include/parser/yaml/yaml_parser.h
     # argparse 仍为 HEADER_ONLY，不参与编译
 )
 

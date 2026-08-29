@@ -205,7 +205,7 @@ cmake --preset x64-debug-manifest
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
 | [config](include/config/README.md) | JSON 配置管理：单例模式、嵌套键查询、线程安全读写锁 | STATIC | — |
-| [parser](include/parser/README.md) | 文本解析统一模块：HTML 解析/DOM 树/序列化、JS 桥接（QuickJS 条件编译）、命令行参数、JSON（预留）、通用文本流 | STATIC | [docs](docs/development/parser/) |
+| [parser](include/parser/README.md) | 文本解析统一模块：HTML 解析/DOM 树/序列化、JS 桥接（QuickJS 条件编译）、命令行参数、JSON、YAML（通用，自研）、标准 ONNX（protobuf）、通用文本流 | STATIC | [docs](docs/development/parser/) |
 | [file](include/file/README.md) | 跨平台文件/路径操作，多编码读取（GBK/UTF-8/UTF-16）、目录遍历、文件搜索 | STATIC | — |
 | [runtime](include/runtime/) | 运行时基础设施：线程池（动态扩展、任务令牌）+ 内存池（预算控制、BufferPool、Arena、TypedPool）+ **设备能力检测**（CPU 指令集/GPU 可插拔探测/性能监视）+ **通用注册表**（线程安全键值存储 + 类型/工厂注册） | STATIC | [docs](docs/开发手册/runtime/) |
 | [module_loader](include/module_loader/README.md) | 动态模块加载、依赖拓扑排序、循环检测、生命周期管理 | STATIC | — |
@@ -441,7 +441,9 @@ My_lib/
 │   │   ├── argparse/               # 命令行参数解析
 │   │   ├── core/                   # 通用文本流
 │   │   ├── html/                   # HTML 解析/DOM/序列化/JS 桥接
-│   │   └── json/                   # JSON 解析
+│   │   ├── json/                   # JSON 解析
+│   │   ├── onnx/                   # 标准 ONNX protobuf 解析/序列化
+│   │   └── yaml/                   # 通用 YAML 解析
 │   ├── rhi/                        # 渲染硬件接口
 │   │   ├── asset/                  # 资产加载
 │   │   ├── debug/                  # 调试与性能分析

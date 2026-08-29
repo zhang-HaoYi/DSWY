@@ -8,9 +8,35 @@
 |--------|------|------|
 | `core/` | 文本流 | `text_stream` 底层流读取 |
 | `json/` | JSON 解析 | `json_value`/`json_parser`，可作 nlohmann 兼容 |
+| `yaml/` | **通用 YAML 解析** | `yaml_value`（保序映射）/`yaml_parser`，自研无第三方依赖 |
 | `html/` | HTML DOM/JS 桥 | `html_parser`/`dom_node`/`serializer`/`js_bridge`（QuickJS-ng 可选） |
 | `argparse/` | 命令行解析 | header-only |
 | `onnx/` | **标准 ONNX 解析/序列化** | 自研 protobuf wire-format，零第三方依赖 |
+
+## YAML 模块（yaml/）
+
+自研、纯 C++ 的**通用 YAML 解析器**（`parser::yaml`），不从 yaml-cpp 等引入第三方依赖。
+
+- `yaml_value.h`：值与 JSON 的 `json_value` 风格一致，用 `std::variant` 存储 `null/boolean/number/string/sequence/mapping`；映射采用**保序容器**，保留 YAML 源文件键顺序。
+- `yaml_parser.h`：`parse(text)` / `parse_file(path)` 返回 `parser_result<yaml_value>`（不抛异常，错误返回 `parser::error`）。
+- 特性：标量自动类型识别（int/float/bool/null/string，含引号与行内注释剥离）、映射（`key: value`）、序列（`- item`）、嵌套缩进块、内联 `[...]`/`{...}`、注释与空行/文档标记跳过。
+
+### 使用示例
+
+```cpp
+#include <parser/yaml/yaml_parser.h>
+
+auto r = parser::yaml::parse("name: my_lib\nitems:\n  - a\n  - b\n");
+if (r.is_success()) {
+    const auto& root = r.value();
+    // root["name"].as_string() == "my_lib"
+    // root["items"].is_sequence()，root["items"].size() == 2
+}
+```
+
+### 测试
+
+`tests/parser/test_yaml_parser.cpp`：值类型 / 标量类型识别 / 嵌套映射 / 内联与块序列 / 序列映射（YOLOv8 风格）/ 注释 / 引号 / 文件往返 / 容错，18 用例通过。
 
 ## ONNX 模块（onnx/）
 
