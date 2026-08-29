@@ -9,6 +9,30 @@
 
 ## [Unreleased] - 2026-08-29
 
+### 🎯 neural_network 训练/推理框架落地（有状态算子，1.14.26）
+
+**Added**
+
+- **Tensor 增强**（`core/tensor.h`）：新增 `grad_` 梯度字段（`set_grad` / `add_grad_inplace`）、形状重排（`reshape` / `flatten`）、逐元素与归约运算（`add` / `mul` / `scale` / `dot` / `sum`）、数值稳定辅助（`abs` / `clip` / `reciprocal_safe` / `sqrt_add_eps`）
+- **Parameter 容器**（`basic/parameter.h`）：可训练参数（权重 Tensor + 累计梯度），`add_grad_inplace` / `zero_grad` / `dec_inplace`，供反向传播与优化器共享
+- **算子有状态化契约**（`core/operator.h`）：`OperatorBase` 改为 `forward(input)` / `backward(grad_output)` / `parameters()` / `init_params(rng)`，**废弃旧签名 `forward(input, config)`**；权重内建于算子、不再由 config 传入
+- **算子真实前反向**（`operators/`）：`dense_operator` / `conv2d_operator` 重写为有状态真实前后向（conv 用 `im2col + core::gemm`）；`activation_operator` 真实 ReLU/Sigmoid 前后向；**新增 `batch_norm_operator`**（3D/2D 布局自适应，训练/推理两态）；算子注册新增 `batch_norm`
+- **Optimizer + LRScheduler**（`training/optimizer.{h,cpp}` + `training/lr_scheduler.h`）：`Optimizer`（SGD 可选动量 / Adam / AdamW + 权重衰减[解耦/耦合] + 梯度裁剪 + NaN/inf 置零防御 + state 外部 map）；`LRScheduler`（Step/Cosine/Exponential，依 epoch 写入 Optimizer）
+- **Trainer**（`training/trainer.{h,cpp}`）：训练循环 + 梯度积累 + MSE 损失 + 检查点保存（json/yaml/onnx）
+- **数据加载**（`data/dataset.{h,cpp}` + `data/ndjson_dataset.{h,cpp}`）：`Dataset` / `Sample` / `Batch` / `Augmentor` / `DataLoader`（批处理 + shuffle） + `NdjsonDataset`（逐行 JSON，`{input,target}` 或纯数组两种行格式）
+- **InferenceEngine**（`inference/inference_engine.{h,cpp}`）：前向 / 批量前向 / softmax+topk 后处理 / `set_training` 透传 / save/load
+- **CheckpointIO**（`versioning/checkpoint_io.{h,cpp}`）：JSON / YAML / 轻量 `MYONNX` 三格式检查点，`save→load` 回环一致
+- **测试**（`tests/ai/neural_network/`）：新增 `test_optimizer` / `test_lr_scheduler` / `test_dataset` / `test_trainer` / `test_inference` / `test_checkpoint` / `test_conv2d_op` / `test_bn_op` / `test_yolov8_train`；适配 `test_core_interfaces` / `test_integration` / `test_operator_registry` / `test_operators`（弃占位 Tensor、改新签名）
+
+**Fixed**
+
+- **im2col/col2im 步长 bug**：`row_stride` 误用导致步长计算错误，修正为 `col_h * col_w`
+- **new_test_yolov8 缺 runtime 链接依赖**：补齐编译目标对 runtime 库的链接依赖
+
+---
+
+## [Unreleased] - 2026-08-29
+
 ### 🎯 neural_network 模块化神经网络架构
 
 **Added**

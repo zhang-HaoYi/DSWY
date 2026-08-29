@@ -33,16 +33,29 @@ neural_network/
 ├── config/                 # 配置解析
 │   └── config_parser.h     # JSON 配置解析
 ├── basic/                  # 基础实现
+│   ├── parameter.h         # 可训练参数容器（权重 + 梯度）
 │   └── basic_network.h     # 基础网络实现
-├── versioning/             # 版本管理
+├── versioning/             # 版本管理 + 检查点
 │   ├── version_router.h    # 版本路由器
 │   ├── model_handler.h     # 模型处理器接口
 │   ├── v1_handler.h        # 旧版本处理器
-│   └── v2_handler.h        # 新版本处理器
+│   ├── v2_handler.h        # 新版本处理器
+│   └── checkpoint_io.h     # JSON / YAML / ONNX 三格式检查点
+├── training/               # 训练框架
+│   ├── optimizer.h         # SGD / Adam / AdamW（权重衰减 + 梯度裁剪 + NaN 防御）
+│   ├── lr_scheduler.h      # Step / Cosine / Exponential 学习率调度
+│   └── trainer.h           # 训练器（梯度积累 + MSE + 检查点）
+├── data/                   # 数据加载
+│   ├── dataset.h           # Dataset / Sample / Batch / DataLoader
+│   └── ndjson_dataset.h    # NDJSON 文本数据集
+├── inference/
+│   └── inference_engine.h  # 推理引擎（前向 / 批量 / softmax+topk / set_training）
 └── runtime/                # 运行时
     ├── runtime_scheduler.h # 运行时调度器
     └── dag_node.h          # DAG 节点
 ```
+
+> 算子已迁移为**有状态可训练**契约（`forward(input)` / `backward(grad_output)` / `parameters()` / `init_params`），Tensor 增强梯度与逐元素/归约运算，详见 [10_training_inference.md](10_training_inference.md)。
 
 ## 快速开始
 
@@ -117,6 +130,7 @@ static MyOperatorRegistrar registrar;
 | [07_versioning.md](07_versioning.md) | 版本管理 |
 | [08_runtime.md](08_runtime.md) | 运行时调度 |
 | [09_migration_guide.md](09_migration_guide.md) | 从 ai_network 迁移指南 |
+| [10_training_inference.md](10_training_inference.md) | 训练与推理框架（Optimizer/Trainer/DataLoader/InferenceEngine/CheckpointIO 与有状态化改造） |
 
 ## 依赖关系
 

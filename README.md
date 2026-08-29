@@ -234,6 +234,7 @@ cmake --preset x64-debug-manifest
 |------|------|--------|------|
 | [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考、SSE 解析器（4 格式自动识别）、LRU+TTL+磁盘持久化缓存、多后端并发池 | STATIC | [docs](docs/ai/client/) |
 | [AI/network](include/AI/network/README.md) | 神经网络框架：训练/推理、GPU 加速（7 种 backward 着色器）、YOLOv8 兼容层、GGUF 解析、强化学习、AI 黑盒推理框架（`AI::inference`，见 [推理头文件](include/AI/inference/inference.h)） | STATIC | [docs](docs/ai/network/) |
+| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络框架（模块化，替代 AI/network）：核心/注册表/算子/运行时/GEMM 优化，并新增**训练/推理框架**——Tensor 增强（梯度/reshape/逐元素与归约）、有状态算子（forward(input)/backward(grad_output)）、Parameter 容器、Optimizer（SGD/Adam/AdamW）、LRScheduler、Trainer、DataLoader + NDJSON 数据集、InferenceEngine、CheckpointIO（JSON/YAML/ONNX 三格式检查点） | STATIC | [docs](docs/开发手册/ai/neural_network/) |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
 | [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端，多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
 
