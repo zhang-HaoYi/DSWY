@@ -32,6 +32,12 @@
 - **ConfigParser 不解析 training 字段**：`json_to_config` 现在解析 `training` 对象（epochs / batch_size / learning_rate 等任意标量）
 - **new_test_yolov8 3 个既有失败用例**：改为 `DEPENDS AI`（去掉手动 cpp 列表）、测试内强制触发算子/损失静态注册；`operator_registry_has_all_operators` / `loss_registry_has_required_losses` / `training_config_validation` 全部通过（6/6）
 
+**Added**
+
+- **LRScheduler 线性 Warmup**（`training/lr_scheduler.{h,cpp}`）：`LRSchedulerConfig` 新增 `warmup_epochs` / `warmup_initial_lr`（默认关闭，向后兼容）；warmup 阶段线性插值 `warmup_initial_lr→initial_lr`，之后余弦/指数/步进正常退火并衔接无跳变
+- **配置驱动检测损失**（`registry/loss_operators.{h,cpp}`）：新增 `CiouLoss`（注册 `ciou`，1-CIoU 边界框回归，前向 + 中心差分梯度校验）、`DflLoss`（注册 `dfl`，分布焦点损失 softmax 加权交叉熵）；`Trainer` 支持按 `TrainConfig.loss.type` 经 `LossRegistry` 声明式创建损失（type 为空回退 MSE 兜底），实现配置驱动网络约束
+- **测试**（`tests/ai/neural_network/`）：新增 `test_detection_loss`（CIoU/DFL 前向与数值梯度校验 + Trainer 配置 `ciou`/`dfl` 训练）；`test_lr_scheduler` 增 warmup 用例
+
 ---
 
 ## [Unreleased] - 2026-08-29

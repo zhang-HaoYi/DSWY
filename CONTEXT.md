@@ -136,7 +136,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 ## 待完成
 
 ### 高优先
-- **neural_network 模块训练/推理功能**：✅ 已完成（1.14.26，Optimizer/Trainer/DataLoader/InferenceEngine/CheckpointIO）
+- **neural_network 模块训练/推理功能**：✅ 已完成（1.14.26，Optimizer/Trainer/DataLoader/InferenceEngine/CheckpointIO）；含 YOLOv8 检测损失（ciou/dfl，配置驱动）与 LRScheduler 线性 warmup
 - **new_test_yolov8 既有 3 个失败用例**：✅ 已修复（2026-08-29）——算子/损失实现并入 AI 库、ConfigParser 补解析 training 字段、测试内强制触发静态注册；6 用例全过
 
 ### 中优先
