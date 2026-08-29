@@ -53,6 +53,8 @@ set(AI_NEURAL_NETWORK_SOURCES
     neural_network/inference/inference_engine.cpp
     neural_network/data/dataset.cpp
     neural_network/data/ndjson_dataset.cpp
+    neural_network/data/ndjson_converter.cpp
+    neural_network/data/detect_dataset.cpp
     neural_network/versioning/checkpoint_io.cpp
 )
 

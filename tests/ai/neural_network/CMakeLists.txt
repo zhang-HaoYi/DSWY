@@ -273,3 +273,24 @@ mylib_add_executable(
     DEPENDS AI debug_test
 )
 add_test(NAME test_yolov8_train COMMAND test_yolov8_train)
+
+# ------------------------------------------------------------------------------
+# 单图过拟合测试（真实检测数据集：NDJSON→COCO 缓存 + DetectDataset 懒加载 + 密度网络）
+# 说明：
+# - 经 ndjson_converter::load_or_convert 命中旧分支已有缓存（共享 res/datasets）
+# - 为命中缓存，本目标输出目录设为 ${CMAKE_BINARY_DIR}/tests/$<CONFIG>（即 exe 的
+#   parent_path == build/tests/<CONFIG>），使路径逻辑 produce 相同缓存根目录
+# - stb_image 实现宏 STB_IMAGE_IMPLEMENTATION 在测试源文件 test_overfit_single_image.cpp
+#   内定义一次，故需保证该源文件被独立编译（见 SOURCES）
+# - 依赖 parser（ndjson_converter 解析 NDJSON）与 network（由 AI 传递，用于下载）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_overfit_single_image
+    SOURCES test_overfit_single_image.cpp
+    DEPENDS AI debug_test parser
+)
+# 覆盖默认的 neural_network 子目录输出，改为输出到 tests/<CONFIG> 根目录（共享缓存）
+set_target_properties(test_overfit_single_image PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>"
+)
+add_test(NAME test_overfit_single_image COMMAND test_overfit_single_image)
