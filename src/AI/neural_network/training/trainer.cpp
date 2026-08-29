@@ -7,6 +7,7 @@
 #include "AI/neural_network/training/trainer.h"
 #include "AI/neural_network/training/optimizer.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/registry/loss_registry.h"
 #include "AI/neural_network/versioning/checkpoint_io.h"
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/operators/conv2d_operator.h"
@@ -153,6 +154,18 @@ mylib::result<TrainResult> Trainer::run(
         }
     }
 
+    // 配置驱动损失：cfg.loss.type 非空时经 LossRegistry 创建；否则回退内置 MSE
+    std::shared_ptr<LossBase> loss_fn;
+    if (!config_.loss.type.empty()) {
+        auto created = registry::LossRegistry::create(config_.loss.type);
+        if (!created.ok()) {
+            result.message = "Trainer: 损失类型未注册 '" + config_.loss.type +
+                             "'，回退 MSE（" + created.message() + "）";
+        } else {
+            loss_fn = created.value();
+        }
+    }
+
     const int grad_acc = config_.gradient_accumulation > 0 ? config_.gradient_accumulation : 1;
     int step_counter = 0;
     const size_t batch_count = batches.size();
@@ -173,14 +186,33 @@ mylib::result<TrainResult> Trainer::run(
                 }
                 const Tensor& out = fwd.value();
                 const Tensor& target = batch.targets[s];
-                if (target.size() != out.size()) {
+                // MSE 兜底路径须校验尺寸一致；配置驱动损失自行校验其输入约定
+                if (!loss_fn && target.size() != out.size()) {
                     result.message = "Trainer: 样本输出与目标尺寸不一致";
                     return mylib::result<TrainResult>::success(std::move(result));
                 }
-                epoch_loss += mse_loss(out, target);
+
+                Tensor gout;
+                if (loss_fn) {
+                    // 配置驱动损失：compute + gradient
+                    auto lc = loss_fn->compute(out, target);
+                    if (!lc.ok()) {
+                        result.message = "Trainer: 损失计算失败（" + lc.message() + "）";
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    epoch_loss += lc.value();
+                    auto lg = loss_fn->gradient(out, target);
+                    if (!lg.ok()) {
+                        result.message = "Trainer: 损失梯度失败（" + lg.message() + "）";
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    gout = std::move(lg.value());
+                } else {
+                    epoch_loss += mse_loss(out, target);
+                    gout = mse_grad(out, target);
+                }
                 ++n_samples;
 
-                Tensor gout = mse_grad(out, target);
                 auto bwd = backward_chain_(gout);
                 if (!bwd.ok()) {
                     result.message = bwd.message();

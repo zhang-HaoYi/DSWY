@@ -19,6 +19,7 @@
 #include "mylib/result.hpp"
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/data/dataset.h"
+#include "AI/neural_network/core/loss.h"
 
 namespace AI::neural_network {
 namespace training {
@@ -36,6 +37,7 @@ struct TrainConfig {
     std::string checkpoint_format = "json";  // 格式：json/yaml/onnx
     bool shuffle = true;                // 训练前是否打乱数据
     unsigned seed = 42;                 // 随机种子（参数初始化 + shuffle）
+    LossConfig loss;                    // 配置驱动损失（type 非空时经 LossRegistry 创建；为空回退 MSE）
 };
 
 // 训练结果

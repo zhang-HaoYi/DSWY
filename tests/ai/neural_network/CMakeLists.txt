@@ -218,6 +218,17 @@ mylib_add_executable(
 add_test(NAME test_trainer COMMAND test_trainer)
 
 # ------------------------------------------------------------------------------
+# YOLOv8 检测损失测试（CiouLoss / DflLoss：前向 + 梯度有限差分 + Trainer 配置驱动）
+# 依赖 AI 库（含 loss_operators.cpp 的实现与注册）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_detection_loss
+    SOURCES test_detection_loss.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_detection_loss COMMAND test_detection_loss)
+
+# ------------------------------------------------------------------------------
 # 推理引擎测试（InferenceEngine：前向/批处理/postprocess/保存加载）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
