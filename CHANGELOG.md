@@ -37,6 +37,8 @@
 - **LRScheduler 线性 Warmup**（`training/lr_scheduler.{h,cpp}`）：`LRSchedulerConfig` 新增 `warmup_epochs` / `warmup_initial_lr`（默认关闭，向后兼容）；warmup 阶段线性插值 `warmup_initial_lr→initial_lr`，之后余弦/指数/步进正常退火并衔接无跳变
 - **配置驱动检测损失**（`registry/loss_operators.{h,cpp}`）：新增 `CiouLoss`（注册 `ciou`，1-CIoU 边界框回归，前向 + 中心差分梯度校验）、`DflLoss`（注册 `dfl`，分布焦点损失 softmax 加权交叉熵）；`Trainer` 支持按 `TrainConfig.loss.type` 经 `LossRegistry` 声明式创建损失（type 为空回退 MSE 兜底），实现配置驱动网络约束
 - **测试**（`tests/ai/neural_network/`）：新增 `test_detection_loss`（CIoU/DFL 前向与数值梯度校验 + Trainer 配置 `ciou`/`dfl` 训练）；`test_lr_scheduler` 增 warmup 用例
+- **NDJSON 转换/缓存/下载逻辑搬迁 + 检测数据集**（`data/ndjson_converter.{h,cpp}` + `data/detect_dataset.{h,cpp}`）：将旧分支 `ndjson_converter` 的解析→COCO 转换→镜像下载→缓存检测逻辑复制到新分支（`AI::neural_network::data`），路径约定与旧分支一致从而**共享 `res/datasets/<name>/` 缓存**（命中不重复下载）；新增 `DetectDataset`（懒加载：只解析 instances.json 元数据，`get(index)` 时按需解码 jpg→缩放归一化→`[C,H,W]` NCHW 张量，target 为归一化框）
+- **单图过拟合测试**（`tests/ai/neural_network/test_overfit_single_image.cpp`）：在真实单图缓存数据（`123.ndjson`，尺寸 1024，1 目标框）上多轮训练，验证数据管线 + 网络真实可收敛（缓存命中，loss 0.6679 → 0.0）
 
 ---
 
