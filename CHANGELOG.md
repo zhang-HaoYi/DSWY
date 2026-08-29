@@ -28,6 +28,9 @@
 
 - **im2col/col2im 步长 bug**：`row_stride` 误用导致步长计算错误，修正为 `col_h * col_w`
 - **new_test_yolov8 缺 runtime 链接依赖**：补齐编译目标对 runtime 库的链接依赖
+- **内置损失实现缺失**（`registry/loss_operators.{h,cpp}`）：新增 `MseLoss`、`CrossEntropyLoss` 并注册 `mse` / `cross_entropy` 到 `LossRegistry`
+- **ConfigParser 不解析 training 字段**：`json_to_config` 现在解析 `training` 对象（epochs / batch_size / learning_rate 等任意标量）
+- **new_test_yolov8 3 个既有失败用例**：改为 `DEPENDS AI`（去掉手动 cpp 列表）、测试内强制触发算子/损失静态注册；`operator_registry_has_all_operators` / `loss_registry_has_required_losses` / `training_config_validation` 全部通过（6/6）
 
 ---
 
