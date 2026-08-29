@@ -4,6 +4,7 @@
 #include "AI/inference/model_registry.h"
 #include "AI/inference/device_selector.h"
 
+#include "parser/onnx/onnx_parser.h"
 #include "AI/network/Compatible/yolov8/yolov8.h"              // parse_detections
 #include "AI/network/Compatible/yolov8/utils/image_utils.h"
 #include <nlohmann/json.hpp>
@@ -21,14 +22,21 @@ bool yolo_adapter::can_load(const std::string& path) const {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) return false;
 
-    // 1. ONNX 魔数（YOLOv8 ONNX 导出）
+    // 1. 标准 ONNX protobuf：首字节为 ir_version 的 varint tag（0x08），
+    //    或旧版自定义 "ONNX" 魔数；命中后进一步确认 model_type == "yolov8"
     {
         std::ifstream f(path, std::ios::binary);
         if (f) {
             char magic[8] = {0};
             f.read(magic, 4);
-            std::string head(magic, 4);
-            if (head.size() >= 4 && head.compare(0, 4, "ONNX") == 0) return true;
+            bool onnx_like = (static_cast<unsigned char>(magic[0]) == 0x08) ||
+                             (std::string(magic, 4) == "ONNX");
+            if (onnx_like) {
+                auto r = ::parser::onnx::parse_from_file(path);
+                if (!r.ok()) return false;
+                const auto* mt = r.value().get_metadata("model_type");
+                return mt && *mt == "yolov8";
+            }
         }
     }
 

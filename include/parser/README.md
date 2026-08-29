@@ -1,0 +1,37 @@
+# parser 模块
+
+文本/数据结构统一解析模块，归属于 `mylib_parser` 库。
+
+## 组成
+
+| 子目录 | 能力 | 说明 |
+|--------|------|------|
+| `core/` | 文本流 | `text_stream` 底层流读取 |
+| `json/` | JSON 解析 | `json_value`/`json_parser`，可作 nlohmann 兼容 |
+| `html/` | HTML DOM/JS 桥 | `html_parser`/`dom_node`/`serializer`/`js_bridge`（QuickJS-ng 可选） |
+| `argparse/` | 命令行解析 | header-only |
+| `onnx/` | **标准 ONNX 解析/序列化** | 自研 protobuf wire-format，零第三方依赖 |
+
+## ONNX 模块（onnx/）
+
+自研、纯 C++ 的**标准 ONNX（onnx.proto）读写**，不从 protobuf/onnxruntime 引入第三方依赖。
+
+- `onnx_proto.h`：与官方 onnx.proto 字段编号一致的 C++ 数据结构
+  `ModelProto`/`GraphProto`/`NodeProto`/`TensorProto`/`AttributeProto`/`ValueInfoProto`/`TypeProto`/`TensorShapeProto`，含 `data_type`/`attribute_type` 枚举。
+- `onnx_parser.h/.cpp`：wire-format 读取。`parse_from_buffer`/`parse_from_file` 解析为标准中间表示；支持 raw/packed 数据、metadata_props、稀疏张量与属性序列；越界保护（恶意文件安全失败而非越界）。
+- `onnx_writer.h/.cpp`：`to_buffer`/`to_file` 标准导出。
+- 通用 API：`parser::onnx::model` 提供便捷查询（`get_metadata`、`get_initializer`、`find_attribute`）。
+
+### 用途（AI 模块）
+
+- `model_io`：`model_exporter::export_onnx` 标准导出、`load_onnx` 通用权重提取、`convert` 的 json/bin↔onnx 互转。
+- YOLOv8：`yolov8_network::export_onnx/load_onnx`（实现于 `src/ai_network/Compatible/yolov8/yolov8_onnx_io.cpp`），导出自包含标准 ONNX（config 存 metadata、权重存 initializer）。
+- 推理：`onnx_adapter` 统一识别标准 ONNX；`yolo_adapter::can_load` 识别标准 ONNX。
+
+### 测试
+
+`tests/parser/test_onnx.cpp`：解析↔序列化往返、健壮性（非法输入拒斥）、文件读写往返，3/3 通过。
+
+## 用途
+- 各类数据文件与文本格式的统一解析入口
+- AI 模型（JSON/ONNX）的结构化读写基础

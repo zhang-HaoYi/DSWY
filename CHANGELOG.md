@@ -2,8 +2,58 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.22
-**更新日期**: 2026-08-26
+**最新版本**: 1.14.23
+**更新日期**: 2026-08-29
+
+---
+
+## [Unreleased] - 2026-08-29
+
+### 标准 ONNX 通用解析落地（parser/onnx + AI 模块后端全线接入，1.14.23）
+
+**Added**
+
+- **parser 模块新增标准 ONNX 解析/序列化**（`include/parser/onnx/` + `src/parser/onnx_parser.cpp`/`onnx_writer.cpp`，并入 `mylib_parser`）：纯 C++ 手写 protobuf wire-format，零第三方依赖，完整解析 `ModelProto/GraphProto/NodeProto/TensorProto/AttributeProto/ValueInfoProto/TypeProto/TensorShapeProto`（含 raw/packed 数据、metadata_props、子图）；`onnx_proto.h` 定义了与官方 onnx.proto 字段编号一致的数据结构，`to_buffer/to_file` 支持标准导出；`is_onnx_buffer` 轻量识别。测试 `tests/parser/test_onnx.cpp`（往返/健壮性/文件）3/3 通过
+- **model_io 标准 ONNX 导出 + onnx 源格式互转**（`src/ai_network/api/model_io.cpp`）：`model_exporter::export_onnx` 由原"伪 ONNX 自定义容器"升级为真实标准 ONNX ModelProto（initializer 存权重/偏置 `weights_i`/`biases_i`，模型信息入 metadata_props）；新增 `load_onnx` 通用加载（提取全部 initializer → weights/biases，支持 `weights_i`/`biases_i` 布局还原与通用 bias 语义分组）；`convert()` 补齐 ONNX 源分支，实现 `json/bin↔onnx` 对称互转
+
+**Changed**
+
+- **YOLOv8 ONNX 改为标准格式**：`yolov8_network::export_onnx/load_onnx` 实现由 header 移至新文件 `src/ai_network/Compatible/yolov8/yolov8_onnx_io.cpp`（避免在 header 暴露顶层 `parser` 命名空间、消除与 yolo 内部 `parser` 的歧义）；导出为真实标准 ONNX（结构 config 存 `metadata_props["mylib_config"]`、权重存 initializer `params`），加载时内嵌 config 自包含重建 + initializer 权重恢复；`test_model_save` 4/4 通过（含标准 ONNX 自包含往返）
+- **推理统一加载标准 ONNX**：新增 `onnx_adapter`（`include/AI/inference/adapters/onnx_adapter.h` + `src/ai_network/inference/adapters/onnx_adapter.cpp`），`REGISTER_MODEL_ADAPTER(onnx, ...)` 注册 model_registry，统一识别任何合法标准 ONNX（yolov8 委托 `yolov8_network`，其它架构返回明确指引走 model_io 转格式）；`yolo_adapter::can_load` 改用标准 ONNX 识别（stub 探测 + metadata model_type=yolov8）；`test_inference_framework` 6/6 通过
+- **CMake**：`mylib_ai_network` 增加 `mylib_parser` 依赖与 MSVC `/bigobj`（Debug 大翻译单元）；`src/ai_network/CMakeLists.txt`、`src/parser/CMakeLists.txt` 源/头登记
+
+---
+
+## 历史 - 2026-08-26
+
+### ai_cli 训练 warmup 配置显式补齐（Web 表单）
+
+**Added**
+
+- **Web 训练表单新增 Warmup 预热轮数**（`examples/ai_cli/res/main.html`）：表单新增 `tr-warmup` 数字输入（默认 0，0=不预热），`collectTrainConfig()` 提交 `warmup_epochs` 整数；字段名与终端前端（`frontend.cpp`）、服务端透传（`training_ipc.cpp` → `train_models.cpp` `load_config_from_file`）的既有 `warmup_epochs` 完全对齐，三层命名统一
+
+**Changed**
+
+- `examples/ai_cli/res/main.html`：训练配置「学习率」行补 Warmup 预热轮数，梯度裁剪下移单列，提交体含 `warmup_epochs`（类型 int）
+
+---
+
+## [Unreleased] - 2026-08-27
+
+### 🎛️ ai_cli 训练监控 UI 对齐 Web 信息密度 + 服务端 COCO 计数/内存池解析增强
+
+**Added**
+
+- **前端监控页信息密度增强**（`examples/ai_cli/src/frontend/frontend.cpp` `frontend_view_logs` 右侧"网络与训练进度"面板）：对齐 Web 界面（`res/main.html`）网络信息展示，新增多块标签——网络信息（`net_info`：输入 `[..]` / 类别 / 参数量）、Loss + 各损失分量（`net_loss`，对齐 HTML tf-losscomp）、lr / 单轮耗时 / 进度（`net_metric`，对齐 tf-lr/tf-dur/tf-progress）、保存格式（`net_format`）、数据集 / COCO / 调度状态（`net_status`，对齐 sk-*）、训练配置 轮数 / 批次 / lr（`net_config`，对齐 sk-config）
+
+- **服务端 COCO 计数解析**（`examples/ai_cli/src/server/training_parser.cpp`）：新增 `parse_coco_counts()`，解析 `COCO 加载完成: ... 192张train，0张val，0张test` 行，把 train/val/test 张数写入 `current["coco"]{train,val,test}`
+- **epoch 行尾内存池统计解析**（`training_parser.cpp` `parse_epoch_line()`）：解析行尾 `pool[created=.. reused=.. bytes=..]` 保存到 `current["mem_pool"]`（`commit_epoch` 透传，仅展示/诊断，不影响 loss/进度）
+
+**Files**
+
+- `examples/ai_cli/src/frontend/frontend.cpp`
+- `examples/ai_cli/src/server/training_parser.cpp`
+- `examples/ai_cli/README.md`、`examples/ai_cli/docs/API.md`（版本 1.2.0→1.3.0，`current{}` 补充 `coco`/`mem_pool` 字段）
 
 ---
 

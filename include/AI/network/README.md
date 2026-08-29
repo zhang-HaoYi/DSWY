@@ -987,8 +987,8 @@ A: 建议检查：
 
 ### Q: 模型保存格式是什么？
 
-A: YOLOv8 支持 `.pt` 与 `.json` 两种格式（按扩展名路由），均自包含（含网络结构 + 权重）：
-- **`.pt`（PyTorch 风格）**：魔数 `YOLOV8PT` + 元数据 JSON（含 `model_config` 结构）+ 权重二进制。加载时无需外部 YAML，空网络直接 load 即可就地重建。
+A: YOLOv8 支持 `.onnx` 与 `.json` 两种格式（按扩展名路由），均自包含（含网络结构 + 权重）：
+- **`.onnx`（标准 ONNX protobuf）**：真实 ONNX ModelProto，结构内嵌 `metadata_props["mylib_config"]`、权重存 `graph.initializer("params")`（raw float）。加载时无需外部 YAML，空网络直接 load 即可就地重建；标准格式可被外部 ONNX 生态解析（通用解析/序列化见 `parser/onnx` 模块，`model_io` 亦支持标准 ONNX 导出与 `json/bin↔onnx` 互转）。
 - **`.json`（AI 模块原生序列化）**：json 主文件（元数据 + 结构 config + 权重文件引用）+ 伴生 `.weights.bin`（`model_serializer::save_weights_binary` 二进制权重）。
 
 ### Q: 如何扩展自定义层？

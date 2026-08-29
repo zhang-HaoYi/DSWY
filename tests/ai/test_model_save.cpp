@@ -131,39 +131,14 @@ DEBUG_TEST(model_save, yaml_load_and_save_onnx) {
     auto file_size = std::filesystem::file_size(onnx_path);
     print(MES::_inf, "  .onnx保存成功: {}, 大小: {} bytes", onnx_path.string(), file_size);
 
-    // 4. 验证.onnx文件内容
+    // 4. 验证.onnx 为标准 ONNX protobuf（首字节为 ir_version 的 varint tag，区别于旧伪 "ONNX" 魔数）
     std::ifstream ifs(onnx_path, std::ios::binary);
     char magic[4];
     ifs.read(magic, 4);
-    bool magic_ok = (std::string(magic, 4) == "ONNX");
-    DEBUG_EXPECT_TRUE(magic_ok);
-    print(MES::_inf, "  魔数验证通过: ONNX");
-
-    // 读取版本
-    uint32_t version;
-    ifs.read(reinterpret_cast<char*>(&version), sizeof(version));
-    print(MES::_inf, "  版本: {}", version);
-
-    // 读取元数据长度
-    uint64_t meta_len = 0;
-    ifs.read(reinterpret_cast<char*>(&meta_len), sizeof(meta_len));
-    print(MES::_inf, "  元数据长度: {} bytes", meta_len);
-
-    // 读取元数据
-    std::string meta_str(meta_len, '\0');
-    ifs.read(&meta_str[0], meta_len);
-    nlohmann::json metadata = nlohmann::json::parse(meta_str);
-    print(MES::_inf, "  元数据: model_type={}, num_classes={}, layers={}",
-          metadata["model_type"].get<std::string>(),
-          metadata["num_classes"].get<int>(),
-          metadata["num_layers"].get<int>());
-
-    // 读取参数数量
-    uint64_t param_count = 0;
-    ifs.read(reinterpret_cast<char*>(&param_count), sizeof(param_count));
-    print(MES::_inf, "  参数数量: {}", param_count);
-    DEBUG_EXPECT_EQ(param_count, net.get_parameter_count());
-    print(MES::_inf, "  参数数量验证通过");
+    bool proto_ok = (!ifs.fail() && static_cast<unsigned char>(magic[0]) == 0x08);
+    DEBUG_EXPECT_TRUE(proto_ok);
+    print(MES::_inf, "  标准 ONNX protobuf 头验证通过（ir_version tag=0x{:02X}）",
+          static_cast<unsigned char>(magic[0]));
     ifs.close();
 
     // 5. 保存为.json格式（验证路由功能）

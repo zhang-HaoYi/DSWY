@@ -24,12 +24,14 @@ add_library(mylib_ai_network STATIC
     api/model_io.cpp           # model_exporter 方法实现（从header-only拆分）
     api/streaming_dataset.cpp  # 流式数据集（按需加载+LRU缓存）
     api/full_trainer.cpp       # full_trainer 方法实现（从header-only拆分）
+    Compatible/yolov8/yolov8_onnx_io.cpp  # YOLOv8 标准 ONNX 导出/加载（复用 parser/onnx）
     # ===================== 推理框架（黑盒加载即用） =====================
     inference/inference_result.cpp
     inference/device_selector.cpp
     inference/model_registry.cpp
     inference/inference_builder.cpp
     inference/adapters/yolo_adapter.cpp
+    inference/adapters/onnx_adapter.cpp   # 标准 ONNX 通用加载适配器
 )
 
 target_include_directories(mylib_ai_network
@@ -40,7 +42,7 @@ target_include_directories(mylib_ai_network
 )
 
 target_link_libraries(mylib_ai_network
-    PUBLIC mylib_message mylib_rhi
+    PUBLIC mylib_message mylib_rhi mylib_parser
 )
 
 # 查找 nlohmann_json
@@ -114,3 +116,8 @@ set_target_properties(mylib_ai_network PROPERTIES
 target_compile_definitions(mylib_ai_network
     PRIVATE MYLIB_EXPORTS
 )
+
+# Debug 下 full_trainer.cpp 等大翻译单元触发 COFF 节数限制，启用 /bigobj
+if(MSVC)
+    target_compile_options(mylib_ai_network PRIVATE /bigobj)
+endif()

@@ -551,6 +551,15 @@ private:
         const std::vector<std::vector<float>>& biases,
         const model_metadata& metadata
     );
+
+    // ONNX 通用加载（实现见 model_io.cpp）：解析标准 ONNX protobuf
+    // 提取全部初始权重（initializer）为 weights/biases，供格式互转使用
+    static result<void> load_onnx(
+        const std::string& path,
+        std::vector<std::vector<float>>& weights,
+        std::vector<std::vector<float>>& biases,
+        model_metadata& metadata
+    );
 };
 
 } // namespace api

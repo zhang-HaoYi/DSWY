@@ -185,9 +185,21 @@ DEBUG_TEST(inference_framework, can_load) {
     { std::ofstream ofs(junk_file); ofs << "hello world not a model"; }
     DEBUG_EXPECT_FALSE(adapter.can_load(junk_file.string()));
 
-    // ONNX 魔数 → true
+    // 标准 ONNX protobuf（最小合法 ModelProto，metadata model_type=yolov8）→ true
     auto onnx_file = dir / "m.onnx";
-    { std::ofstream ofs(onnx_file, std::ios::binary); ofs.write("ONNX", 4); ofs << "some data"; }
+    {
+        const std::vector<uint8_t> bytes = {
+            0x08, 0x07,                                             // ir_version=7
+            0x12, 0x06, 'm', 'y', '-', 'l', 'i', 'b',              // producer "my-lib"
+            0x3a, 0x00,                                            // graph {}
+            0x72, 0x14,                                            // metadata_props
+            0x0a, 0x0a, 'm', 'o', 'd', 'e', 'l', '_', 't', 'y', 'p', 'e',
+            0x12, 0x06, 'y', 'o', 'l', 'o', 'v', '8'
+        };
+        std::ofstream ofs(onnx_file, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
     DEBUG_EXPECT_TRUE(adapter.can_load(onnx_file.string()));
 
     std::filesystem::remove_all(dir);

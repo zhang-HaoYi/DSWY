@@ -5353,59 +5353,9 @@ inline AI::network::result<void> yolov8_network::save(const std::string& path) {
     }
 }
 
-inline AI::network::result<void> yolov8_network::export_onnx(const std::string& path) {
-    try {
-        // 1. 收集所有参数（包含 DETECT 头）
-        std::vector<float> all_params = get_parameters();
-
-        // 2. 构建 ONNX 模型信息
-        nlohmann::json onnx_info;
-        onnx_info["ir_version"] = 7;
-        onnx_info["opset_import"] = {{"", 13}};
-        onnx_info["producer_name"] = "my-lib";
-        onnx_info["model_type"] = "yolov8";
-        onnx_info["num_classes"] = num_classes_;
-        onnx_info["input_height"] = input_height_;
-        onnx_info["input_width"] = input_width_;
-        onnx_info["num_layers"] = layers_.size();
-        onnx_info["parameter_count"] = all_params.size();
-        onnx_info["config"] = model_config_to_json(config_);
-
-        // 3. 写入 ONNX 文件
-        std::ofstream ofs(path, std::ios::binary);
-        if (!ofs.is_open()) {
-            return AI::network::result<void>::failure(
-                AI::network::network_error::file_write_error, "无法打开文件: " + path);
-        }
-
-        // ONNX 魔数
-        const char magic[] = "ONNX";
-        ofs.write(magic, 4);
-
-        // 版本号
-        uint32_t version = 1;
-        ofs.write(reinterpret_cast<const char*>(&version), sizeof(version));
-
-        // 元数据 JSON 长度 + 内容
-        std::string meta_str = onnx_info.dump();
-        uint64_t meta_len = meta_str.size();
-        ofs.write(reinterpret_cast<const char*>(&meta_len), sizeof(meta_len));
-        ofs.write(meta_str.c_str(), meta_len);
-
-        // 参数数据
-        uint64_t param_count = all_params.size();
-        ofs.write(reinterpret_cast<const char*>(&param_count), sizeof(param_count));
-        ofs.write(reinterpret_cast<const char*>(all_params.data()),
-                  all_params.size() * sizeof(float));
-
-        ofs.close();
-        return AI::network::result<void>::success();
-    } catch (const std::exception& e) {
-        return AI::network::result<void>::failure(
-            AI::network::network_error::file_write_error,
-            "ONNX导出失败: " + std::string(e.what()));
-    }
-}
+// export_onnx / load_onnx 实现已移至 src/ai_network/Compatible/yolov8/yolov8_onnx_io.cpp
+// 采用标准 ONNX protobuf（复用 parser/onnx）：此处不在 header 引入顶层 parser 命名空间，
+// 避免与 yolov8 内部 parser 命名空间在消费方造成歧义。
 
 inline AI::network::result<void> yolov8_network::load(const std::string& path) {
     try {
@@ -5463,82 +5413,6 @@ inline AI::network::result<void> yolov8_network::load(const std::string& path) {
 
             return AI::network::result<void>::success();
         }
-    } catch (const std::exception& e) {
-        return AI::network::result<void>::failure(
-            AI::network::network_error::file_not_found, "加载失败: " + std::string(e.what()));
-    }
-}
-
-inline AI::network::result<void> yolov8_network::load_onnx(const std::string& path) {
-    try {
-        std::ifstream ifs(path, std::ios::binary);
-        if (!ifs.is_open()) {
-            return AI::network::result<void>::failure(
-                AI::network::network_error::file_not_found, "无法打开文件: " + path);
-        }
-
-        // 读取魔数
-        char magic[4];
-        ifs.read(magic, 4);
-        if (std::string(magic, 4) != "ONNX") {
-            return AI::network::result<void>::failure(
-                AI::network::network_error::invalid_dimension, "不是有效的 ONNX 文件");
-        }
-
-        // 读取版本
-        uint32_t version;
-        ifs.read(reinterpret_cast<char*>(&version), sizeof(version));
-
-        // 读取元数据长度
-        uint64_t meta_len = 0;
-        ifs.read(reinterpret_cast<char*>(&meta_len), sizeof(meta_len));
-
-        // 读取元数据
-        std::string meta_str(meta_len, '\0');
-        ifs.read(&meta_str[0], meta_len);
-        nlohmann::json metadata = nlohmann::json::parse(meta_str);
-
-        // 验证类型
-        if (metadata.value("model_type", "") != "yolov8") {
-            return AI::network::result<void>::failure(
-                AI::network::network_error::invalid_dimension, "不是YOLOv8模型");
-        }
-
-        // 读取元数据字段
-        num_classes_ = metadata.value("num_classes", 80);
-        input_height_ = metadata.value("input_height", 640);
-        input_width_ = metadata.value("input_width", 640);
-
-        // 新版自包含 .pt：含网络结构 config → 网络未构建时直接就地重建（无需外部 YAML）
-        if (layers_.empty() && metadata.contains("config")) {
-            auto cfg = model_config_from_json(metadata["config"]);
-            auto rebuild = init_from_config(cfg, input_height_, input_width_);
-            if (!rebuild.ok()) {
-                return AI::network::result<void>::failure(
-                    AI::network::network_error::invalid_dimension,
-                    "从 ONNX config 重建网络失败");
-            }
-            print(MES::_inf, "  已从 ONNX 内嵌 config 重建网络: {} 层", layers_.size());
-        }
-
-        // 读取参数数量
-        uint64_t param_count = 0;
-        ifs.read(reinterpret_cast<char*>(&param_count), sizeof(param_count));
-
-        // 如果网络层已构建，读取并设置权重
-        if (!layers_.empty()) {
-            std::vector<float> params(param_count);
-            ifs.read(reinterpret_cast<char*>(params.data()), param_count * sizeof(float));
-            set_parameters(params);
-            print(MES::_inf, "  已加载 {} 个参数", param_count);
-        } else {
-            // 网络层未构建，跳过权重数据（需要先调用 build_from_config）
-            print(MES::_war, "  网络层未构建，跳过权重加载（请先构建网络结构）");
-        }
-
-        ifs.close();
-
-        return AI::network::result<void>::success();
     } catch (const std::exception& e) {
         return AI::network::result<void>::failure(
             AI::network::network_error::file_not_found, "加载失败: " + std::string(e.what()));
