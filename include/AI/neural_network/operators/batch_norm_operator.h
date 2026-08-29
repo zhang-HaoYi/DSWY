@@ -1,0 +1,81 @@
+// batch_norm_operator.h - 批归一化算子声明
+// 提供 BatchNormOperator 类声明，继承 OperatorBase 接口
+//
+// 设计说明（有状态可训练）：
+// - 内建 gamma/beta 两个 Parameter；running_mean/running_var 为推理统计存储
+// - 输入按通道维（dim 1）做归一化：shape [N, C, ...] 单样本/批均可
+// - 训练态用 batch 统计归一化并更新 running 统计；推理态用 running 统计
+// - 反向梯度纯累积，不除以 batch 数（本项目 GPU 经验纪律）
+// - 全程 mylib::result，不抛异常
+
+#pragma once
+
+#include "AI/neural_network/core/operator.h"
+#include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/basic/parameter.h"
+
+#include <vector>
+#include <random>
+
+namespace AI::neural_network::operators {
+
+// 批归一化算子
+class BatchNormOperator : public OperatorBase {
+public:
+    // 默认构造：参数为空，需经 setup 或带参构造设置结构
+    BatchNormOperator();
+
+    // 直接指定特征数（通道数）构造
+    explicit BatchNormOperator(size_t num_features);
+
+    ~BatchNormOperator() override = default;
+
+    // 从算子配置读取特征数并分配参数张量
+    mylib::result<void> setup(const OperatorConfig& config);
+
+    // 设置训练/推理模式（训练态用 batch 统计并更新 running）
+    void set_training(bool training) { training_ = training; }
+    bool training() const { return training_; }
+
+    // 前向传播：归一化 + 仿射变换
+    mylib::result<Tensor> forward(const Tensor& input) override;
+
+    // 反向传播：计算 dx/dgamma/dbeta（不除以 batch 数）
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+
+    // 参数列表（gamma、beta）
+    const std::vector<Parameter*>& parameters() override;
+
+    // 获取算子类型
+    std::string type() const override;
+
+    // 参数初始化（gamma=1, beta=0）
+    mylib::result<void> init_params(std::mt19937& rng) override;
+
+    // 序列化/反序列化（结构参数，不含权重——权重走参数接口）
+    mylib::result<std::string> serialize() const override;
+    mylib::result<void> deserialize(const std::string& data) override;
+
+private:
+    // 分配 gamma/beta 参数并初始化 running 统计（带参构造或 setup 中调用）
+    void allocate_params(size_t num_features);
+
+    size_t num_features_ = 0;               // 通道数（结构参数）
+    Parameter gamma_;                       // 可学习缩放 [C]
+    Parameter beta_;                        // 可学习偏移 [C]
+    std::vector<Parameter*> parameters_;    // 参数指针列表
+
+    // 推理统计（非可训练存储）
+    std::vector<float> running_mean_;       // [C]
+    std::vector<float> running_var_;        // [C]
+
+    bool training_ = true;                  // 训练模式开关
+    float momentum_ = 0.1f;                 // running 统计更新动量
+    float eps_ = 1e-5f;                     // 数值稳定项
+
+    // 反向缓存
+    Tensor cached_xhat_;                    // 归一化后的输入（与输入同形状）
+    std::vector<float> cached_inv_std_;     // 每通道 1/sqrt(var+eps)
+};
+
+} // namespace AI::neural_network::operators

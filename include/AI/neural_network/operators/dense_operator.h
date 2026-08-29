@@ -1,34 +1,71 @@
 // dense_operator.h - 全连接算子声明
 // 提供 DenseOperator 类声明，继承 OperatorBase 接口
+//
+// 设计说明（有状态可训练）：
+// - 内建 weight/bias 两个 Parameter（不再由 config 传入权重）
+// - 结构参数（in_features/out_features）经构造或 setup(OperatorConfig) 提供
+// - 前向按 [batch, in_features] 处理；若输入为 1D 则视作单样本 [1, in_features]
+// - 全程 mylib::result，不抛异常
 
 #pragma once
 
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/basic/parameter.h"
+
+#include <vector>
+#include <random>
 
 namespace AI::neural_network::operators {
 
 // 全连接算子
 class DenseOperator : public OperatorBase {
 public:
+    // 默认构造：参数为空，需经 setup 或带参构造设置结构
     DenseOperator();
+
+    // 直接指定输入/输出维度构造（分配权重/偏置参数）
+    DenseOperator(size_t in_features, size_t out_features);
+
     ~DenseOperator() override = default;
 
-    // 前向传播
-    mylib::result<Tensor> forward(const Tensor& input, const OperatorConfig& config) override;
+    // 从算子配置读取结构参数（in_features/out_features）并分配参数张量
+    mylib::result<void> setup(const OperatorConfig& config);
 
-    // 反向传播
-    mylib::result<Tensor> backward(const Tensor& grad, const OperatorConfig& config) override;
+    // 前向传播：y = input * W^T + b
+    mylib::result<Tensor> forward(const Tensor& input) override;
+
+    // 反向传播：计算 dw/db 并累积到参数梯度，返回输入侧 dx
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+
+    // 参数列表（weight、bias）
+    const std::vector<Parameter*>& parameters() override;
 
     // 获取算子类型
     std::string type() const override;
 
-    // 获取参数数量
-    size_t param_count() const override;
+    // 参数初始化（He/Xavier 随机，bias 归零）
+    mylib::result<void> init_params(std::mt19937& rng) override;
 
-    // 序列化/反序列化
+    // 序列化/反序列化（结构参数，不含权重——权重走参数接口）
     mylib::result<std::string> serialize() const override;
     mylib::result<void> deserialize(const std::string& data) override;
+
+    // 已配置结构参数访问
+    size_t in_features() const { return in_features_; }
+    size_t out_features() const { return out_features_; }
+
+private:
+    // 分配权重/偏置参数（带参构造或 setup 中调用）
+    void allocate_params(size_t in_features, size_t out_features);
+
+    size_t in_features_ = 0;        // 输入特征数
+    size_t out_features_ = 0;       // 输出特征数
+    Parameter weight_;              // 权重 [out, in]
+    Parameter bias_;                // 偏置 [out]
+    std::vector<Parameter*> parameters_;   // 参数指针列表
+
+    Tensor cached_input_;           // 缓存前向输入（扩展为 [batch, in]）
 };
 
 } // namespace AI::neural_network::operators

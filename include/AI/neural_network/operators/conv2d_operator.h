@@ -1,40 +1,70 @@
 // conv2d_operator.h - 卷积算子声明
 // 提供 Conv2dOperator 类声明，继承 OperatorBase 接口
 //
-// 集成了优化的 GEMM 核心（来自 neural_network::core::gemm），
-// 用于卷积 im2col + GEMM 实现中的矩阵乘法。
+// 设计说明（有状态可训练）：
+// - 内建 weight/bias 两个 Parameter，卷积实现为 im2col + core::gemm
+// - weight 形状 [out_channels, in_channels*k*k]，bias 形状 [out_channels]
+// - 结构参数（in/out_channels、kernel/stride/padding）经构造或 setup 提供
+// - 输入为单样本 [C,H,W]（NCHW），输出 [Cout,Hout,Wout]
+// - 全程 mylib::result，不抛异常
 
 #pragma once
 
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
-#include "AI/neural_network/core/gemm.h"
+#include "AI/neural_network/basic/parameter.h"
+
+#include <vector>
+#include <random>
 
 namespace AI::neural_network::operators {
 
-// 卷积算子
+// 卷积算子（正方形卷积核）
 class Conv2dOperator : public OperatorBase {
 public:
+    // 默认构造：参数为空，需经 setup 或带参构造设置结构
     Conv2dOperator();
+
+    // 直接指定结构参数构造（分配权重/偏置参数）
+    Conv2dOperator(size_t in_channels, size_t out_channels,
+                   size_t kernel_size, size_t stride, size_t padding);
+
     ~Conv2dOperator() override = default;
 
-    // 前向传播（使用优化的 GEMM）
-    mylib::result<Tensor> forward(const Tensor& input, const OperatorConfig& config) override;
+    // 从算子配置读取结构参数并分配参数张量
+    mylib::result<void> setup(const OperatorConfig& config);
 
-    // 反向传播（使用优化的 GEMM）
-    mylib::result<Tensor> backward(const Tensor& grad, const OperatorConfig& config) override;
+    // 前向传播：im2col -> gemm -> +bias
+    mylib::result<Tensor> forward(const Tensor& input) override;
+
+    // 反向传播：计算 dw/db，col2im 回传 dx
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+
+    // 参数列表（weight、bias）
+    const std::vector<Parameter*>& parameters() override;
 
     // 获取算子类型
     std::string type() const override;
 
-    // 获取参数数量
-    size_t param_count() const override;
+    // 参数初始化（He 初始化，对 ReLU）
+    mylib::result<void> init_params(std::mt19937& rng) override;
 
-    // 序列化/反序列化
+    // 序列化/反序列化（结构参数，不含权重——权重走参数接口）
     mylib::result<std::string> serialize() const override;
     mylib::result<void> deserialize(const std::string& data) override;
 
+    // 已配置结构参数访问
+    size_t in_channels() const { return in_channels_; }
+    size_t out_channels() const { return out_channels_; }
+    size_t kernel_size() const { return kernel_size_; }
+    size_t stride() const { return stride_; }
+    size_t padding() const { return padding_; }
+
 private:
+    // 分配权重/偏置参数（带参构造或 setup 中调用）
+    void allocate_params(size_t in_channels, size_t out_channels,
+                         size_t kernel_size, size_t stride, size_t padding);
+
     // im2col 变换：将输入特征图展开为列矩阵，供 GEMM 使用
     static void im2col(
         const float* data_im, int channels, int height, int width,
@@ -48,6 +78,21 @@ private:
         int ksize_h, int ksize_w, int pad_h, int pad_w,
         int stride_h, int stride_w,
         float* data_im);
+
+    size_t in_channels_ = 0;    // 输入通道数
+    size_t out_channels_ = 0;   // 输出通道数
+    size_t kernel_size_ = 0;    // 卷积核边长（正方形 k×k）
+    size_t stride_ = 1;         // 卷积步长
+    size_t padding_ = 0;        // 零填充（单边）
+
+    Parameter weight_;          // 权重 [out, in*k*k]
+    Parameter bias_;            // 偏置 [out]
+    std::vector<Parameter*> parameters_;  // 参数指针列表
+
+    Tensor cached_input_;       // 缓存前向输入 [C,H,W]
+    std::vector<float> cached_col_;  // im2col 后的列缓冲 [in*k*k, Hout*Wout]
+    int out_h_ = 0;             // 输出高
+    int out_w_ = 0;             // 输出宽
 };
 
 } // namespace AI::neural_network::operators

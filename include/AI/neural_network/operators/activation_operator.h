@@ -17,23 +17,28 @@ enum class ActivationType {
     LEAKY_RELU
 };
 
-// 激活函数算子
+// 激活函数算子（无参数）
 class ActivationOperator : public OperatorBase {
 public:
     explicit ActivationOperator(ActivationType type);
     ~ActivationOperator() override = default;
 
     // 前向传播
-    mylib::result<Tensor> forward(const Tensor& input, const OperatorConfig& config) override;
+    mylib::result<Tensor> forward(const Tensor& input) override;
 
     // 反向传播
-    mylib::result<Tensor> backward(const Tensor& grad, const OperatorConfig& config) override;
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+
+    // 参数列表（激活无参数，返回空）
+    const std::vector<Parameter*>& parameters() override;
 
     // 获取算子类型
     std::string type() const override;
 
-    // 获取参数数量
-    size_t param_count() const override;
+    // 参数初始化（无参数，直接成功）
+    mylib::result<void> init_params(std::mt19937& /*rng*/) override {
+        return mylib::result<void>::success();
+    }
 
     // 序列化/反序列化
     mylib::result<std::string> serialize() const override;
@@ -44,6 +49,8 @@ public:
 
 private:
     ActivationType activation_type_;
+    std::vector<Parameter*> parameters_;  // 空参数列表
+    Tensor cached_input_;                 // 缓存前向输入，供反向求导
 };
 
 } // namespace AI::neural_network::operators

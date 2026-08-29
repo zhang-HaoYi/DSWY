@@ -97,6 +97,27 @@ mylib_add_executable(
 add_test(NAME test_operators COMMAND test_operators)
 
 # ------------------------------------------------------------------------------
+# Conv2d 有状态算子数值测试（真实前反向，对标朴素卷积）
+# 依赖 AI 库（含 conv2d_operator + gemm 实现）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_conv2d_op
+    SOURCES test_conv2d_op.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_conv2d_op COMMAND test_conv2d_op)
+
+# ------------------------------------------------------------------------------
+# BatchNorm 有状态算子数值测试（前反向 + 训练/推理模式）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_bn_op
+    SOURCES test_bn_op.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_bn_op COMMAND test_bn_op)
+
+# ------------------------------------------------------------------------------
 # 网络构建器测试（NetworkBuilder + ConfigParser + BasicNetwork）
 # 验证从 JSON 配置驱动的网络构建流程
 # 需要 nlohmann/json 解析配置 + config_parser.cpp + basic_network.cpp + network_builder.cpp

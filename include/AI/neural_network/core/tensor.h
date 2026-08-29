@@ -1,12 +1,15 @@
 // tensor.h - 神经网络模块 Tensor 基础类型
-// 提供最小化的张量表示，供算子接口和注册表使用
+// 提供神经网络训练/推理所需的通用张量表示
 //
 // 功能：
-// - Tensor 类（维度管理、基本数据存储）
-// - 供 OperatorBase 接口和算子实现使用的通用张量类型
+// - Tensor 类（维度管理、数据存储、梯度字段）
+// - 形状操作：reshape / flatten
+// - 基础数学运算：逐元素 / 点积 / 归约 / 剪裁 / 倒数 / 开方（供优化器与损失使用）
+// - 全程 mylib::result，不抛异常
 //
-// 注：完整的张量操作（reshape、transpose 等）在后续任务中实现
-// 当前仅提供算子接口编译所需的最小类型定义
+// 设计约束：
+// - 极简、覆盖优化器（clip/sqrt/reciprocal）与损失（sum/dot/逐元素）所需即可
+// - 不引入惰性求值/自动微分；梯度由 Trainer/算子显式写入 grad_
 
 #pragma once
 
@@ -16,6 +19,8 @@
 #include <string>
 #include <numeric>
 #include <algorithm>
+#include <cmath>
+#include "mylib/result.hpp"
 
 namespace AI::neural_network {
 
@@ -38,31 +43,190 @@ public:
         }
     }
 
-    // 获取维度
+    // ─── 维度访问 ───
     const std::vector<size_t>& shape() const { return shape_; }
-
-    // 获取维度数
     size_t ndim() const { return shape_.size(); }
-
-    // 获取元素总数
     size_t size() const { return data_.size(); }
-
-    // 获取指定维度的大小
     size_t dim(size_t index) const {
         return index < shape_.size() ? shape_[index] : 0;
     }
 
-    // 数据访问（const）
+    // ─── 数据访问 ───
     const float* data() const { return data_.data(); }
-
-    // 数据访问（非 const）
     float* data() { return data_.data(); }
-
-    // 获取底层数据向量（const）
     const std::vector<float>& values() const { return data_; }
-
-    // 获取底层数据向量（非 const）
     std::vector<float>& values() { return data_; }
+
+    // ─── 梯度字段 ───
+    bool has_grad() const { return !grad_.empty(); }
+    // 清空梯度
+    void zero_grad() { grad_.clear(); }
+    // 设置梯度（要求 grad 元数与本张量一致，不一致则截断/补零）
+    mylib::result<void> set_grad(const Tensor& g) {
+        if (g.shape() != shape_) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "set_grad: 梯度形状与张量不一致");
+        }
+        grad_ = g.values();
+        return mylib::result<void>::success();
+    }
+    // 设置梯度（从扁平数组）
+    void set_grad(const std::vector<float>& g) {
+        grad_ = g;
+        if (grad_.size() != data_.size()) {
+            grad_.resize(data_.size(), 0.0f);
+        }
+    }
+    const std::vector<float>& grad() const { return grad_; }
+    std::vector<float>& grad() { return grad_; }
+    // 原地累加梯度（bias 到累加，供多训练批/分块反向使用）
+    void add_grad_inplace(const std::vector<float>& dw) {
+        if (grad_.size() != data_.size()) {
+            grad_.resize(data_.size(), 0.0f);
+        }
+        size_t n = std::min(grad_.size(), dw.size());
+        for (size_t i = 0; i < n; ++i) {
+            grad_[i] += dw[i];
+        }
+    }
+
+    // ─── 形状操作 ───
+    // 改变形状（元数必须不变）
+    mylib::result<void> reshape(const std::vector<size_t>& shape) {
+        size_t new_n = compute_size(shape);
+        if (new_n != data_.size()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "reshape: 元数不一致");
+        }
+        shape_ = shape;
+        return mylib::result<void>::success();
+    }
+
+    // 展平成一维张量
+    Tensor flatten() const {
+        return Tensor({data_.size()}, data_);
+    }
+
+    // ─── 基础数学运算 ───
+    // 逐元素加法（形状必须广播一致，本轮要求完全相同）
+    mylib::result<Tensor> add(const Tensor& rhs) const {
+        if (shape_ != rhs.shape_) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::invalid_argument,
+                "add: 形状不一致");
+        }
+        Tensor out(shape_);
+        for (size_t i = 0; i < data_.size(); ++i) {
+            out.data_[i] = data_[i] + rhs.data_[i];
+        }
+        return mylib::result<Tensor>::success(std::move(out));
+    }
+
+    // 逐元素乘法（形状必须一致）
+    mylib::result<Tensor> mul(const Tensor& rhs) const {
+        if (shape_ != rhs.shape_) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::invalid_argument,
+                "mul: 形状不一致");
+        }
+        Tensor out(shape_);
+        for (size_t i = 0; i < data_.size(); ++i) {
+            out.data_[i] = data_[i] * rhs.data_[i];
+        }
+        return mylib::result<Tensor>::success(std::move(out));
+    }
+
+    // 标量缩放
+    Tensor scale(float s) const {
+        Tensor out(shape_);
+        for (size_t i = 0; i < data_.size(); ++i) {
+            out.data_[i] = data_[i] * s;
+        }
+        return out;
+    }
+
+    // 逐元素加法（原地）
+    mylib::result<void> add_inplace(const Tensor& rhs) {
+        if (shape_ != rhs.shape_ && data_.size() != rhs.data_.size()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "add_inplace: 形状不一致");
+        }
+        for (size_t i = 0; i < data_.size(); ++i) {
+            data_[i] += rhs.data_[i];
+        }
+        return mylib::result<void>::success();
+    }
+
+    // 逐元素乘法（原地）
+    mylib::result<void> mul_inplace(const Tensor& rhs) {
+        if (shape_ != rhs.shape_ && data_.size() != rhs.data_.size()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "mul_inplace: 形状不一致");
+        }
+        for (size_t i = 0; i < data_.size(); ++i) {
+            data_[i] *= rhs.data_[i];
+        }
+        return mylib::result<void>::success();
+    }
+
+    // 一维点积（形状必须是长度相等的向量）
+    mylib::result<float> dot(const Tensor& rhs) const {
+        if (data_.size() != rhs.data_.size()) {
+            return mylib::result<float>::failure(
+                mylib::error_code::invalid_argument,
+                "dot: 长度不一致");
+        }
+        float acc = 0.0f;
+        for (size_t i = 0; i < data_.size(); ++i) {
+            acc += data_[i] * rhs.data_[i];
+        }
+        return mylib::result<float>::success(acc);
+    }
+
+    // 求和
+    float sum() const {
+        return std::accumulate(data_.begin(), data_.end(), 0.0f);
+    }
+
+    // 逐元素绝对值
+    Tensor abs() const {
+        Tensor out(shape_);
+        for (size_t i = 0; i < data_.size(); ++i) {
+            out.data_[i] = std::fabs(data_[i]);
+        }
+        return out;
+    }
+
+    // 逐元素剪裁到 [lo, hi]
+    Tensor clip(float lo, float hi) const {
+        Tensor out(shape_);
+        for (size_t i = 0; i < data_.size(); ++i) {
+            out.data_[i] = std::fmax(lo, std::fmin(hi, data_[i]));
+        }
+        return out;
+    }
+
+    // 安全倒数：1/(x+eps)，避免除以 0
+    Tensor reciprocal_safe(float eps = 1e-8f) const {
+        Tensor out(shape_);
+        for (size_t i = 0; i < data_.size(); ++i) {
+            out.data_[i] = 1.0f / (data_[i] + eps);
+        }
+        return out;
+    }
+
+    // 逐元素 sqrt(x+eps)，避免负值/0 导致 NaN
+    Tensor sqrt_add_eps(float eps = 1e-8f) const {
+        Tensor out(shape_);
+        for (size_t i = 0; i < data_.size(); ++i) {
+            out.data_[i] = std::sqrt(std::fmax(0.0f, data_[i]) + eps);
+        }
+        return out;
+    }
 
     // 计算元素总数
     static size_t compute_size(const std::vector<size_t>& shape) {
@@ -75,6 +239,7 @@ public:
 private:
     std::vector<size_t> shape_;   // 维度
     std::vector<float> data_;     // 数据
+    std::vector<float> grad_;     // 梯度（与 data_ 同长；为空表示无梯度）
 };
 
 } // namespace AI::neural_network

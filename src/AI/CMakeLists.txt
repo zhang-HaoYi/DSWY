@@ -42,6 +42,7 @@ set(AI_NEURAL_NETWORK_SOURCES
     neural_network/operators/conv2d_operator.cpp
     neural_network/operators/dense_operator.cpp
     neural_network/operators/activation_operator.cpp
+    neural_network/operators/batch_norm_operator.cpp
     neural_network/config/config_parser.cpp
     neural_network/basic/basic_network.cpp
     neural_network/builder/network_builder.cpp

@@ -15,26 +15,15 @@
 #include "AI/neural_network/registry/loss_registry.h"
 #include "AI/neural_network/config/config_parser.h"
 #include "AI/neural_network/basic/basic_network.h"
+#include "AI/neural_network/core/tensor.h"
 
 #include <string>
 #include <memory>
 #include <algorithm>
 #include <vector>
+#include <random>
 
 using namespace AI::neural_network;
-
-// ==============================================================================
-// 测试用 Tensor 占位类型（真正的 Tensor 实现在后续任务中定义）
-// ==============================================================================
-namespace AI::neural_network {
-
-class Tensor {
-public:
-    Tensor() = default;
-    explicit Tensor(int /*unused*/) {}
-};
-
-} // namespace AI::neural_network
 
 // ==============================================================================
 // 测试用 Mock 算子实现
@@ -42,14 +31,21 @@ public:
 
 class MockConv2dOperator : public OperatorBase {
 public:
-    mylib::result<Tensor> forward(const Tensor& input, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> forward(const Tensor& input) override {
         return mylib::result<Tensor>::success(input);
     }
-    mylib::result<Tensor> backward(const Tensor& grad, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> backward(const Tensor& grad) override {
         return mylib::result<Tensor>::success(grad);
+    }
+    const std::vector<Parameter*>& parameters() override {
+        static std::vector<Parameter*> empty;
+        return empty;
     }
     std::string type() const override { return "conv2d"; }
     size_t param_count() const override { return 5; }
+    mylib::result<void> init_params(std::mt19937& /*rng*/) override {
+        return mylib::result<void>::success();
+    }
     mylib::result<std::string> serialize() const override {
         return mylib::result<std::string>::success(R"({"type":"conv2d"})");
     }
@@ -60,14 +56,21 @@ public:
 
 class MockReluOperator : public OperatorBase {
 public:
-    mylib::result<Tensor> forward(const Tensor& input, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> forward(const Tensor& input) override {
         return mylib::result<Tensor>::success(input);
     }
-    mylib::result<Tensor> backward(const Tensor& grad, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> backward(const Tensor& grad) override {
         return mylib::result<Tensor>::success(grad);
+    }
+    const std::vector<Parameter*>& parameters() override {
+        static std::vector<Parameter*> empty;
+        return empty;
     }
     std::string type() const override { return "relu"; }
     size_t param_count() const override { return 0; }
+    mylib::result<void> init_params(std::mt19937& /*rng*/) override {
+        return mylib::result<void>::success();
+    }
     mylib::result<std::string> serialize() const override {
         return mylib::result<std::string>::success(R"({"type":"relu"})");
     }
@@ -78,14 +81,21 @@ public:
 
 class MockDenseOperator : public OperatorBase {
 public:
-    mylib::result<Tensor> forward(const Tensor& input, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> forward(const Tensor& input) override {
         return mylib::result<Tensor>::success(input);
     }
-    mylib::result<Tensor> backward(const Tensor& grad, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> backward(const Tensor& grad) override {
         return mylib::result<Tensor>::success(grad);
+    }
+    const std::vector<Parameter*>& parameters() override {
+        static std::vector<Parameter*> empty;
+        return empty;
     }
     std::string type() const override { return "dense"; }
     size_t param_count() const override { return 2; }
+    mylib::result<void> init_params(std::mt19937& /*rng*/) override {
+        return mylib::result<void>::success();
+    }
     mylib::result<std::string> serialize() const override {
         return mylib::result<std::string>::success(R"({"type":"dense"})");
     }
@@ -96,14 +106,21 @@ public:
 
 class MockSigmoidOperator : public OperatorBase {
 public:
-    mylib::result<Tensor> forward(const Tensor& input, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> forward(const Tensor& input) override {
         return mylib::result<Tensor>::success(input);
     }
-    mylib::result<Tensor> backward(const Tensor& grad, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> backward(const Tensor& grad) override {
         return mylib::result<Tensor>::success(grad);
+    }
+    const std::vector<Parameter*>& parameters() override {
+        static std::vector<Parameter*> empty;
+        return empty;
     }
     std::string type() const override { return "sigmoid"; }
     size_t param_count() const override { return 0; }
+    mylib::result<void> init_params(std::mt19937& /*rng*/) override {
+        return mylib::result<void>::success();
+    }
     mylib::result<std::string> serialize() const override {
         return mylib::result<std::string>::success(R"({"type":"sigmoid"})");
     }

@@ -41,8 +41,10 @@ DEBUG_TEST_F(operators_fixture, conv2d_creation) {
 }
 
 DEBUG_TEST_F(operators_fixture, conv2d_param_count) {
-    operators::Conv2dOperator op;
-    DEBUG_EXPECT_EQ(op.param_count(), static_cast<size_t>(0));
+    // 有状态算子应内建 weight/bias 两个参数
+    operators::Conv2dOperator op(3, 8, 3, 1, 1);
+    DEBUG_EXPECT_TRUE(op.param_count() > 0);
+    DEBUG_EXPECT_EQ(op.param_count(), static_cast<size_t>(2));
 }
 
 DEBUG_TEST_F(operators_fixture, conv2d_serialize) {
@@ -73,8 +75,10 @@ DEBUG_TEST_F(operators_fixture, dense_creation) {
 }
 
 DEBUG_TEST_F(operators_fixture, dense_param_count) {
-    operators::DenseOperator op;
-    DEBUG_EXPECT_EQ(op.param_count(), static_cast<size_t>(0));
+    // 有状态算子应内建 weight/bias 两个参数
+    operators::DenseOperator op(4, 8);
+    DEBUG_EXPECT_TRUE(op.param_count() > 0);
+    DEBUG_EXPECT_EQ(op.param_count(), static_cast<size_t>(2));
 }
 
 DEBUG_TEST_F(operators_fixture, dense_serialize) {

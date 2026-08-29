@@ -10,26 +10,15 @@
 #include "debug/test.hpp"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/core/operator.h"
+#include "AI/neural_network/core/tensor.h"
 
 #include <algorithm>
 #include <string>
 #include <memory>
+#include <vector>
+#include <random>
 
 using namespace AI::neural_network;
-
-// ==============================================================================
-// 测试用 Tensor 定义（operator.h 仅前向声明）
-// ==============================================================================
-
-namespace AI::neural_network {
-
-class Tensor {
-public:
-    Tensor() = default;
-    explicit Tensor(int /*unused*/) {}
-};
-
-} // namespace AI::neural_network
 
 // ==============================================================================
 // 测试用 Mock 算子
@@ -37,16 +26,25 @@ public:
 
 class TestOperator : public OperatorBase {
 public:
-    mylib::result<Tensor> forward(const Tensor& input, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> forward(const Tensor& input) override {
         return mylib::result<Tensor>::success(input);
     }
 
-    mylib::result<Tensor> backward(const Tensor& grad, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> backward(const Tensor& grad) override {
         return mylib::result<Tensor>::success(grad);
     }
 
+    const std::vector<Parameter*>& parameters() override {
+        static std::vector<Parameter*> empty;
+        return empty;
+    }
+
     std::string type() const override { return "test"; }
-    size_t param_count() const override { return 0; }
+
+    mylib::result<void> init_params(std::mt19937& /*rng*/) override {
+        return mylib::result<void>::success();
+    }
+
     mylib::result<std::string> serialize() const override {
         return mylib::result<std::string>::success("{}");
     }
@@ -58,16 +56,26 @@ public:
 // 第二种测试算子，用于多类型注册测试
 class TestOperator2 : public OperatorBase {
 public:
-    mylib::result<Tensor> forward(const Tensor& input, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> forward(const Tensor& input) override {
         return mylib::result<Tensor>::success(input);
     }
 
-    mylib::result<Tensor> backward(const Tensor& grad, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> backward(const Tensor& grad) override {
         return mylib::result<Tensor>::success(grad);
+    }
+
+    const std::vector<Parameter*>& parameters() override {
+        static std::vector<Parameter*> empty;
+        return empty;
     }
 
     std::string type() const override { return "test2"; }
     size_t param_count() const override { return 42; }
+
+    mylib::result<void> init_params(std::mt19937& /*rng*/) override {
+        return mylib::result<void>::success();
+    }
+
     mylib::result<std::string> serialize() const override {
         return mylib::result<std::string>::success("{}");
     }

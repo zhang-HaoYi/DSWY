@@ -9,6 +9,7 @@
 
 #include "debug/test.hpp"
 #include "AI/neural_network/core/operator.h"
+#include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/core/loss.h"
 #include "AI/neural_network/core/network.h"
 #include "AI/neural_network/core/config.h"
@@ -17,6 +18,8 @@
 #include <memory>
 #include <map>
 #include <any>
+#include <vector>
+#include <random>
 
 using namespace AI::neural_network;
 
@@ -24,34 +27,32 @@ using namespace AI::neural_network;
 // 测试用 Mock 实现
 // ==============================================================================
 
-// 用于测试的 Tensor 占位类型（真正的 Tensor 实现在后续任务中定义）
-// 这里仅提供接口测试所需的最小类型
-namespace AI::neural_network {
-
-class Tensor {
-public:
-    Tensor() = default;
-    explicit Tensor(int /*unused*/) {}
-};
-
-} // namespace AI::neural_network
-
-// Mock 算子：验证 OperatorBase 接口契约
+// Mock 算子：验证 OperatorBase 接口契约（有状态全接口）
 class MockOperator : public OperatorBase {
 public:
-    mylib::result<Tensor> forward(const Tensor& input, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> forward(const Tensor& input) override {
         return mylib::result<Tensor>::success(input);
     }
 
-    mylib::result<Tensor> backward(const Tensor& grad, const OperatorConfig& /*config*/) override {
+    mylib::result<Tensor> backward(const Tensor& grad) override {
         return mylib::result<Tensor>::success(grad);
     }
 
+    const std::vector<Parameter*>& parameters() override {
+        static std::vector<Parameter*> empty;
+        return empty;
+    }
+
     std::string type() const override { return "mock"; }
-    size_t param_count() const override { return 0; }
+
+    mylib::result<void> init_params(std::mt19937& /*rng*/) override {
+        return mylib::result<void>::success();
+    }
+
     mylib::result<std::string> serialize() const override {
         return mylib::result<std::string>::success("{}");
     }
+
     mylib::result<void> deserialize(const std::string& /*data*/) override {
         return mylib::result<void>::success();
     }
@@ -155,21 +156,17 @@ DEBUG_TEST_F(core_interfaces_fixture, mock_operator_deserialize) {
 
 DEBUG_TEST_F(core_interfaces_fixture, mock_operator_forward) {
     MockOperator op;
-    Tensor input(42);
-    OperatorConfig config;
-    config.type = "mock";
+    Tensor input({4});
 
-    auto result = op.forward(input, config);
+    auto result = op.forward(input);
     DEBUG_EXPECT_TRUE(result.ok());
 }
 
 DEBUG_TEST_F(core_interfaces_fixture, mock_operator_backward) {
     MockOperator op;
-    Tensor grad(1);
-    OperatorConfig config;
-    config.type = "mock";
+    Tensor grad({1});
 
-    auto result = op.backward(grad, config);
+    auto result = op.backward(grad);
     DEBUG_EXPECT_TRUE(result.ok());
 }
 
