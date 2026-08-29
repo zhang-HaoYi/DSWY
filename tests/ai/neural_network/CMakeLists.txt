@@ -125,3 +125,24 @@ mylib_add_executable(
     DEPENDS debug_test AI
 )
 add_test(NAME test_runtime_scheduler COMMAND test_runtime_scheduler)
+
+# ------------------------------------------------------------------------------
+# 集成测试（ConfigParser + NetworkBuilder + OperatorRegistry + LossRegistry + BasicNetwork）
+# 验证所有组件协同工作的端到端流水线
+# ------------------------------------------------------------------------------
+if(nlohmann_json_FOUND)
+    mylib_add_executable(
+        NAME test_network_integration
+        SOURCES
+            test_integration.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/config/config_parser.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/basic/basic_network.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/builder/network_builder.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/registry/operator_registry.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/registry/loss_registry.cpp
+        DEPENDS debug_test
+    )
+    target_link_libraries(test_network_integration PRIVATE nlohmann_json::nlohmann_json)
+    target_include_directories(test_network_integration PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME test_network_integration COMMAND test_network_integration)
+endif()
