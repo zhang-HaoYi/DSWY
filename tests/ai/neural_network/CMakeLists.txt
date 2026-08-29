@@ -1,6 +1,6 @@
 # ==============================================================================
 # Neural Network 核心接口测试
-# 覆盖：OperatorBase、LossBase、Network、Config 等接口定义 + 配置解析器 + 版本路由
+# 覆盖：OperatorBase、LossBase、Network、Config 等接口定义 + 配置解析器 + 版本路由 + 算子实现 + 集成测试
 #
 # 编译方式：
 #   cmake --build build --target test_neural_network_core
@@ -8,6 +8,8 @@
 #   cmake --build build --target test_loss_registry
 #   cmake --build build --target test_config_parser
 #   cmake --build build --target test_version_router
+#   cmake --build build --target test_operators
+#   cmake --build build --target test_network_integration
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -82,3 +84,44 @@ if(nlohmann_json_FOUND)
     target_include_directories(test_version_router PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME test_version_router COMMAND test_version_router)
 endif()
+
+# ------------------------------------------------------------------------------
+# 基础算子测试（Conv2dOperator、DenseOperator、ActivationOperator）
+# 验证算子创建、注册和基本接口
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_operators
+    SOURCES test_operators.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_operators COMMAND test_operators)
+
+# ------------------------------------------------------------------------------
+# 网络构建器测试（NetworkBuilder + ConfigParser + BasicNetwork）
+# 验证从 JSON 配置驱动的网络构建流程
+# 需要 nlohmann/json 解析配置 + config_parser.cpp + basic_network.cpp + network_builder.cpp
+# ------------------------------------------------------------------------------
+if(nlohmann_json_FOUND)
+    mylib_add_executable(
+        NAME test_network_builder
+        SOURCES
+            test_network_builder.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/config/config_parser.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/basic/basic_network.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/builder/network_builder.cpp
+        DEPENDS debug_test
+    )
+    target_link_libraries(test_network_builder PRIVATE nlohmann_json::nlohmann_json)
+    target_include_directories(test_network_builder PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME test_network_builder COMMAND test_network_builder)
+endif()
+
+# ------------------------------------------------------------------------------
+# 运行时调度器测试（RuntimeScheduler + DAGNode）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_runtime_scheduler
+    SOURCES test_runtime_scheduler.cpp
+    DEPENDS debug_test AI
+)
+add_test(NAME test_runtime_scheduler COMMAND test_runtime_scheduler)
