@@ -1,0 +1,142 @@
+// config_parser.cpp - 配置解析器实现
+// 从 JSON 字符串或文件解析网络配置并验证
+
+#include "AI/neural_network/core/config.h"
+#include <fstream>
+#include <sstream>
+#include <nlohmann/json.hpp>
+
+namespace AI::neural_network {
+
+// ──────────────────────────────────────────────
+// 内部辅助：将 nlohmann::json 转为 NetworkConfig
+// ──────────────────────────────────────────────
+static mylib::result<NetworkConfig> json_to_config(const nlohmann::json& j) {
+    NetworkConfig config;
+
+    // name（必填）
+    if (!j.contains("name") || !j["name"].is_string()) {
+        return mylib::result<NetworkConfig>::failure(
+            mylib::error_code::parse_error, "配置缺少 name 字段或类型错误");
+    }
+    config.name = j["name"].get<std::string>();
+
+    // version（可选，默认 "1.0.0"）
+    if (j.contains("version") && j["version"].is_string()) {
+        config.version = j["version"].get<std::string>();
+    } else {
+        config.version = "1.0.0";
+    }
+
+    // operators（可选，默认空列表）
+    if (j.contains("operators") && j["operators"].is_array()) {
+        for (const auto& op_json : j["operators"]) {
+            OperatorConfig op;
+            if (op_json.contains("type") && op_json["type"].is_string()) {
+                op.type = op_json["type"].get<std::string>();
+            }
+            if (op_json.contains("name") && op_json["name"].is_string()) {
+                op.name = op_json["name"].get<std::string>();
+            }
+            if (op_json.contains("params") && op_json["params"].is_object()) {
+                for (auto& [key, val] : op_json["params"].items()) {
+                    if (val.is_number_integer()) {
+                        op.params[key] = val.get<int>();
+                    } else if (val.is_number_float()) {
+                        op.params[key] = val.get<double>();
+                    } else if (val.is_string()) {
+                        op.params[key] = val.get<std::string>();
+                    } else if (val.is_boolean()) {
+                        op.params[key] = val.get<bool>();
+                    }
+                }
+            }
+            config.operators.push_back(std::move(op));
+        }
+    }
+
+    // connections（可选）
+    if (j.contains("connections") && j["connections"].is_array()) {
+        for (const auto& conn_json : j["connections"]) {
+            Connection conn;
+            if (conn_json.contains("from") && conn_json["from"].is_string()) {
+                conn.from = conn_json["from"].get<std::string>();
+            }
+            if (conn_json.contains("to") && conn_json["to"].is_string()) {
+                conn.to = conn_json["to"].get<std::string>();
+            }
+            config.connections.push_back(std::move(conn));
+        }
+    }
+
+    // loss（可选）
+    if (j.contains("loss") && j["loss"].is_object()) {
+        const auto& loss_json = j["loss"];
+        if (loss_json.contains("type") && loss_json["type"].is_string()) {
+            config.loss.type = loss_json["type"].get<std::string>();
+        }
+        if (loss_json.contains("params") && loss_json["params"].is_object()) {
+            for (auto& [key, val] : loss_json["params"].items()) {
+                if (val.is_string()) {
+                    config.loss.params[key] = val.get<std::string>();
+                } else if (val.is_number()) {
+                    config.loss.params[key] = val.get<double>();
+                }
+            }
+        }
+    }
+
+    return mylib::result<NetworkConfig>::success(std::move(config));
+}
+
+// ──────────────────────────────────────────────
+// ConfigParser 实现
+// ──────────────────────────────────────────────
+
+mylib::result<NetworkConfig> ConfigParser::parse_network(const std::string& config_path) {
+    std::ifstream file(config_path);
+    if (!file.is_open()) {
+        return mylib::result<NetworkConfig>::failure(
+            mylib::error_code::io_error, "无法打开配置文件: " + config_path);
+    }
+
+    nlohmann::json j;
+    try {
+        file >> j;
+    } catch (const nlohmann::json::exception& e) {
+        return mylib::result<NetworkConfig>::failure(
+            mylib::error_code::parse_error, "JSON 解析失败: " + std::string(e.what()));
+    }
+
+    return json_to_config(j);
+}
+
+mylib::result<NetworkConfig> ConfigParser::parse_json(const std::string& json_str) {
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(json_str);
+    } catch (const nlohmann::json::exception& e) {
+        return mylib::result<NetworkConfig>::failure(
+            mylib::error_code::parse_error, "JSON 解析失败: " + std::string(e.what()));
+    }
+
+    return json_to_config(j);
+}
+
+mylib::result<void> ConfigParser::validate(const NetworkConfig& config) {
+    // 名称不能为空
+    if (config.name.empty()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, "网络名称不能为空");
+    }
+
+    // 至少需要一个算子
+    if (config.operators.empty()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, "网络至少需要一个算子");
+    }
+
+    return mylib::result<void>::success();
+}
+
+} // namespace AI::neural_network
