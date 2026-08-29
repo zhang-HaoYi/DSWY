@@ -38,6 +38,7 @@ set(NN_VERSIONING_SOURCES
 # Neural network 模块源文件（注册表、构建器、基础网络实现）
 set(AI_NEURAL_NETWORK_SOURCES
     neural_network/registry/loss_registry.cpp
+    neural_network/registry/loss_operators.cpp
     neural_network/registry/operator_registry.cpp
     neural_network/operators/conv2d_operator.cpp
     neural_network/operators/dense_operator.cpp

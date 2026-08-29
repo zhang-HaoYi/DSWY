@@ -55,3 +55,4 @@ tmp_ckpt.*
 tmp_test_dataset.*
 tmp_trainer_ckpt.*
 tmp_inference_ckpt.*
+tmp_yolov8_ckpt.*

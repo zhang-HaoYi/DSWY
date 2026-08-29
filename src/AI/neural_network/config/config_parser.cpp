@@ -90,6 +90,23 @@ static mylib::result<NetworkConfig> json_to_config(const nlohmann::json& j) {
         }
     }
 
+    // training（可选）：训练配置（epochs / batch_size / learning_rate / optimizer 等）
+    if (j.contains("training") && j["training"].is_object()) {
+        for (auto& [key, val] : j["training"].items()) {
+            if (val.is_number_integer()) {
+                config.training[key] = val.get<int>();
+            } else if (val.is_number_unsigned()) {
+                config.training[key] = static_cast<int>(val.get<uint64_t>());
+            } else if (val.is_number_float()) {
+                config.training[key] = val.get<double>();
+            } else if (val.is_string()) {
+                config.training[key] = val.get<std::string>();
+            } else if (val.is_boolean()) {
+                config.training[key] = val.get<bool>();
+            }
+        }
+    }
+
     return mylib::result<NetworkConfig>::success(std::move(config));
 }
 

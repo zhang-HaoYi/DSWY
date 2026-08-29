@@ -240,21 +240,15 @@ add_test(NAME test_checkpoint COMMAND test_checkpoint)
 # ------------------------------------------------------------------------------
 # YOLOv8 新模块测试（使用新的 neural_network 模块）
 # 验证网络构建、配置解析、注册表等功能
+# 依赖 AI 库（含全部算子/损失实现与注册框架），无需手动编入 cpp
 # ------------------------------------------------------------------------------
 if(nlohmann_json_FOUND)
     mylib_add_executable(
         NAME new_test_yolov8
-        SOURCES
-            new_test_yolov8.cpp
-            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/config/config_parser.cpp
-            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/basic/basic_network.cpp
-            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/builder/network_builder.cpp
-            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/registry/operator_registry.cpp
-            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/registry/loss_registry.cpp
-        DEPENDS debug_test runtime
+        SOURCES new_test_yolov8.cpp
+        DEPENDS AI debug_test
     )
     target_link_libraries(new_test_yolov8 PRIVATE nlohmann_json::nlohmann_json)
-    target_include_directories(new_test_yolov8 PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME new_test_yolov8 COMMAND new_test_yolov8)
 endif()
 

@@ -12,6 +12,11 @@
 #include "AI/neural_network/builder/network_builder.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/registry/loss_registry.h"
+#include "AI/neural_network/operators/conv2d_operator.h"
+#include "AI/neural_network/operators/dense_operator.h"
+#include "AI/neural_network/operators/activation_operator.h"
+#include "AI/neural_network/operators/batch_norm_operator.h"
+#include "AI/neural_network/registry/loss_operators.h"
 #include "message/print.hpp"
 #include "thread/pool.hpp"
 
@@ -19,6 +24,21 @@
 #include <fstream>
 #include <filesystem>
 #include <string>
+
+// 静态库按需拉取 .obj：链接 AI 库时，若本 TU 不引用算子/损失实现源符号，
+// 其全局静态注册对象（驱动 OperatorRegistry/LossRegistry 注册的构造器）不会被执行。
+// 这里通过 include 这些实现头 + 实例化无害符号，强制拉入对应 .obj，使注册生效。
+namespace {
+void force_register_neural_network() {
+    using namespace AI::neural_network::operators;
+    Conv2dOperator c;         (void)c;
+    DenseOperator d;          (void)d;
+    ActivationOperator a(AI::neural_network::operators::ActivationType::RELU); (void)a;
+    BatchNormOperator b;      (void)b;
+    MseLoss ml;               (void)ml;
+    CrossEntropyLoss ce;      (void)ce;
+}
+}
 
 // 默认配置（与旧 test_yolov8 保持一致）
 static const std::string DEFAULT_YAML = "E:\\文档\\work_space\\C++\\My_lib\\res\\yolov8.yaml";
@@ -384,6 +404,9 @@ DEBUG_TEST_F(new_yolov8_fixture, training_config_validation) {
 // ── 主函数：初始化框架并运行测试 ──
 int main(int argc, char** argv) {
     auto config = debug::test::init(&argc, argv);
+
+    // 强制触发算子/损失实现的静态注册对象被执行（绕开静态库按需拉取）
+    force_register_neural_network();
 
     print(MES::_inf, "================================================");
     print(MES::_inf, "  YOLOv8 新模块测试（neural_network）");
