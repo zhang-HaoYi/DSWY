@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 #include "dag_node.h"
 
@@ -124,16 +125,38 @@ public:
      */
     const std::vector<std::shared_ptr<DAGNode>>& nodes() const { return nodes_; }
 
+    /**
+     * @brief 获取最近一次执行（build_dag/forward/backward）的错误信息
+     * @return 错误描述；空串表示无错误
+     */
+    std::string last_error() const;
+
 private:
+    // PIMPL 私有实现（依赖图 + 并发执行状态）
+    struct scheduler_state;
+    std::shared_ptr<scheduler_state> st_;
+
     bool initialized_ = false;
     ExecutionMode mode_ = ExecutionMode::CPU_DAG;
     size_t core_threads_ = 0;
     std::vector<std::shared_ptr<DAGNode>> nodes_;
 
-    // wait() 同步机制
-    std::mutex wait_mutex_;
-    std::condition_variable wait_cv_;
-    std::atomic<int> pending_tasks_{0};
+    // 记录执行错误（仅记录首个错误，便于定位）
+    std::string last_error_;
+    mutable std::mutex error_mutex_;
+
+    // 从 nodes_ 编译依赖图（校验依赖索引合法性，失败返回 nullptr 并设置 last_error_）
+    std::shared_ptr<scheduler_state> compile_graph();
+    // 记录错误信息（只保留第一条）
+    void set_error(const std::string& msg);
+    // 触发一次 DAG 执行（CPU_DAG/AUTO 异步提交，GPU_SERIAL 串行同步）
+    void execute();
+    // 串行执行（GPU 模式：拓扑序顺序执行每个节点的 prepare + 子任务）
+    void execute_serial();
+    // 提交单个节点：inter-op 执行 prepare，分发 intra-op 子任务到线程池
+    static void submit_node(std::shared_ptr<scheduler_state> st, int index);
+    // 节点完成回调（Continuation）：派生就绪下游依赖 + 完成计数递减
+    static void on_node_complete(std::shared_ptr<scheduler_state> st, int index);
 };
 
 } // namespace runtime

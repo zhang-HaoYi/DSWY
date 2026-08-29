@@ -10,6 +10,11 @@
 #include "debug/test.hpp"
 #include "AI/neural_network/runtime/runtime_scheduler.h"
 #include "AI/neural_network/runtime/dag_node.h"
+#include "AI/neural_network/basic/basic_network.h"
+#include "AI/neural_network/core/tensor.h"
+
+#include <mutex>
+#include <vector>
 
 using namespace AI::neural_network;
 
@@ -202,6 +207,177 @@ DEBUG_TEST_F(runtime_scheduler_fixture, dag_node_move_semantics) {
     DEBUG_EXPECT_EQ(moved_node.num_subtasks(), 4);
     DEBUG_EXPECT_EQ(moved_node.weight(), 5);
     DEBUG_EXPECT_EQ(moved_node.dependencies().size(), static_cast<size_t>(1));
+}
+
+// ==============================================================================
+// DAG 并发执行测试（验证 build_dag + forward 的实际调度与拓扑正确性）
+// ==============================================================================
+
+DEBUG_TEST_F(runtime_scheduler_fixture, dag_execution_chain_forward) {
+    runtime::RuntimeScheduler scheduler;
+    scheduler.init(runtime::ExecutionMode::CPU_DAG, 4);
+
+    std::vector<int> order;
+    std::mutex m;
+
+    // 链式依赖：0 <- 1 <- 2（2 依赖 1，1 依赖 0）
+    auto n0 = std::make_shared<runtime::DAGNode>();
+    n0->set_subtask_fn([&](int /*s*/, int /*tot*/) { std::lock_guard<std::mutex> lk(m); order.push_back(0); });
+    n0->set_num_subtasks(1);
+
+    auto n1 = std::make_shared<runtime::DAGNode>();
+    n1->add_dependency(0);
+    n1->set_subtask_fn([&](int /*s*/, int /*tot*/) { std::lock_guard<std::mutex> lk(m); order.push_back(1); });
+    n1->set_num_subtasks(1);
+
+    auto n2 = std::make_shared<runtime::DAGNode>();
+    n2->add_dependency(1);
+    n2->set_subtask_fn([&](int /*s*/, int /*tot*/) { std::lock_guard<std::mutex> lk(m); order.push_back(2); });
+    n2->set_num_subtasks(1);
+
+    scheduler.add_node(n0);
+    scheduler.add_node(n1);
+    scheduler.add_node(n2);
+
+    BasicNetwork net("test", "1");
+    Tensor input;
+    scheduler.build_dag(net);
+    scheduler.forward(net, input);
+
+    // 链式执行必须严格按拓扑序 0,1,2
+    DEBUG_EXPECT_EQ(order.size(), static_cast<size_t>(3));
+    if (order.size() == 3) {
+        DEBUG_EXPECT_EQ(order[0], 0);
+        DEBUG_EXPECT_EQ(order[1], 1);
+        DEBUG_EXPECT_EQ(order[2], 2);
+    }
+}
+
+DEBUG_TEST_F(runtime_scheduler_fixture, dag_execution_diamond_order) {
+    runtime::RuntimeScheduler scheduler;
+    scheduler.init(runtime::ExecutionMode::CPU_DAG, 4);
+
+    std::vector<int> order;
+    std::mutex m;
+    auto record = [&](int idx) {
+        return [&, idx](int /*s*/, int /*tot*/) { std::lock_guard<std::mutex> lk(m); order.push_back(idx); };
+    };
+
+    // 菱形：0 根 -> 1、2（并行）；3 依赖 1 与 2
+    auto n0 = std::make_shared<runtime::DAGNode>();
+    n0->set_subtask_fn(record(0));
+    n0->set_num_subtasks(1);
+
+    auto n1 = std::make_shared<runtime::DAGNode>();
+    n1->add_dependency(0);
+    n1->set_subtask_fn(record(1));
+    n1->set_num_subtasks(1);
+
+    auto n2 = std::make_shared<runtime::DAGNode>();
+    n2->add_dependency(0);
+    n2->set_subtask_fn(record(2));
+    n2->set_num_subtasks(1);
+
+    auto n3 = std::make_shared<runtime::DAGNode>();
+    n3->add_dependency(1);
+    n3->add_dependency(2);
+    n3->set_subtask_fn(record(3));
+    n3->set_num_subtasks(1);
+
+    scheduler.add_node(n0);
+    scheduler.add_node(n1);
+    scheduler.add_node(n2);
+    scheduler.add_node(n3);
+
+    BasicNetwork net("test", "1");
+    Tensor input;
+    scheduler.forward(net, input);
+
+    DEBUG_EXPECT_EQ(order.size(), static_cast<size_t>(4));
+    if (order.size() == 4) {
+        // 根节点 0 必须先执行，汇聚节点 3 必须最后执行
+        DEBUG_EXPECT_EQ(order[0], 0);
+        DEBUG_EXPECT_EQ(order[3], 3);
+        // 1、2 必须在 3 之前
+        DEBUG_EXPECT_TRUE(order[1] == 1 || order[1] == 2);
+        DEBUG_EXPECT_TRUE(order[2] == 1 || order[2] == 2);
+        DEBUG_EXPECT_TRUE(order[1] != order[2]);
+    }
+}
+
+DEBUG_TEST_F(runtime_scheduler_fixture, dag_prepare_and_subtasks_run_once) {
+    runtime::RuntimeScheduler scheduler;
+    scheduler.init(runtime::ExecutionMode::CPU_DAG, 4);
+
+    std::atomic<int> prepare_count{0};
+    std::atomic<int> subtask_count{0};
+
+    auto node = std::make_shared<runtime::DAGNode>();
+    node->set_prepare_fn([&](int /*idx*/) { ++prepare_count; });
+    node->set_subtask_fn([&](int /*s*/, int /*tot*/) { ++subtask_count; });
+    node->set_num_subtasks(3);
+
+    scheduler.add_node(node);
+
+    BasicNetwork net("test", "1");
+    Tensor input;
+    scheduler.forward(net, input);
+
+    // prepare 恰好 1 次，子任务 3 次
+    DEBUG_EXPECT_EQ(prepare_count.load(), 1);
+    DEBUG_EXPECT_EQ(subtask_count.load(), 3);
+}
+
+DEBUG_TEST_F(runtime_scheduler_fixture, dag_serial_chain_execution) {
+    runtime::RuntimeScheduler scheduler;
+    scheduler.init(runtime::ExecutionMode::GPU_SERIAL, 2);
+
+    std::vector<int> order;
+    std::mutex m;
+
+    auto n0 = std::make_shared<runtime::DAGNode>();
+    n0->set_subtask_fn([&](int /*s*/, int /*tot*/) { std::lock_guard<std::mutex> lk(m); order.push_back(0); });
+    n0->set_num_subtasks(1);
+
+    auto n1 = std::make_shared<runtime::DAGNode>();
+    n1->add_dependency(0);
+    n1->set_subtask_fn([&](int /*s*/, int /*tot*/) { std::lock_guard<std::mutex> lk(m); order.push_back(1); });
+    n1->set_num_subtasks(1);
+
+    auto n2 = std::make_shared<runtime::DAGNode>();
+    n2->add_dependency(1);
+    n2->set_subtask_fn([&](int /*s*/, int /*tot*/) { std::lock_guard<std::mutex> lk(m); order.push_back(2); });
+    n2->set_num_subtasks(1);
+
+    scheduler.add_node(n0);
+    scheduler.add_node(n1);
+    scheduler.add_node(n2);
+
+    BasicNetwork net("test", "1");
+    Tensor input;
+    scheduler.forward(net, input);
+
+    DEBUG_EXPECT_EQ(order.size(), static_cast<size_t>(3));
+    if (order.size() == 3) {
+        DEBUG_EXPECT_EQ(order[0], 0);
+        DEBUG_EXPECT_EQ(order[1], 1);
+        DEBUG_EXPECT_EQ(order[2], 2);
+    }
+}
+
+DEBUG_TEST_F(runtime_scheduler_fixture, dag_invalid_dependency_reports_error) {
+    runtime::RuntimeScheduler scheduler;
+    scheduler.init(runtime::ExecutionMode::CPU_DAG, 4);
+
+    // 依赖索引越界，build_dag 应报错并记录 last_error
+    auto node = std::make_shared<runtime::DAGNode>();
+    node->add_dependency(5);
+    scheduler.add_node(node);
+
+    BasicNetwork net("test", "1");
+    scheduler.build_dag(net);
+
+    DEBUG_EXPECT_FALSE(scheduler.last_error().empty());
 }
 
 // ==============================================================================

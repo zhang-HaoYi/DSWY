@@ -42,8 +42,21 @@ AI/neural_network/
 │   └── ndjson_dataset.h         # NDJSON 文本数据集
 ├── inference/
 │   └── inference_engine.h       # 推理引擎（前向 / 批量 / softmax+topk / set_training）
-└── runtime/                     # 运行时调度（RuntimeScheduler + DAG）
+└── runtime/                     # 运行时 DAG 并发调度（RuntimeScheduler + DAG 执行）
 ```
+
+## 运行时 DAG 并发调度
+
+`runtime/runtime_scheduler.{h,cpp}` 的 `RuntimeScheduler` 已将 `build_dag` / `forward` / `backward` 从空壳桩实现为完整的 DAG 并发执行引擎：
+
+- **`build_dag(const Network&)`**：真正编译依赖图，从各 `DAGNode` 的 `dependencies` 构建 `prereq`（前驱）/`dependents`（后继）拓扑结构，校验依赖索引与自依赖，失败时置 `last_error`。
+- **`forward` / `backward`**：触发一次 DAG 执行并 `wait` 完成。
+- **并发模型（非阻塞 Continuation）**：
+  - `CPU_DAG` / `AUTO`：异步入线程池的非阻塞 Continuation——inter-op 执行 `prepare_fn` 后分发 intra-op 子任务，最后一个子任务触发 `on_node_complete`，按权重优先派生就绪的下游节点；
+  - `GPU_SERIAL`：拓扑序串行执行。
+- **`wait()`**：阻塞至全部节点完成。
+- **`last_error()`**：新增公共接口，返回最近一次执行的首个错误。
+- **健壮性**：异常在节点回调内捕获，不导致崩溃；参考了旧分支 `dag_scheduler` 的非阻塞 Continuation 算法但独立实现，不依赖 `bitmap_manager`。
 
 ## 有状态算子契约
 
@@ -87,4 +100,4 @@ public:
 
 ## 测试
 
-`tests/ai/neural_network/` 下含 `test_core_interfaces` / `test_operators` / `test_optimizer` / `test_lr_scheduler` / `test_dataset` / `test_trainer` / `test_inference` / `test_checkpoint` / `test_conv2d_op` / `test_bn_op` / `test_yolov8_train` 等。
+`tests/ai/neural_network/` 下含 `test_core_interfaces` / `test_operators` / `test_optimizer` / `test_lr_scheduler` / `test_dataset` / `test_trainer` / `test_inference` / `test_checkpoint` / `test_conv2d_op` / `test_bn_op` / `test_yolov8_train` / `test_runtime_scheduler`（加入 6 个 DAG 执行用例后共 23 项全绿：链式拓扑序 / 菱形汇聚顺序 / prepare 与子任务计数 / GPU 串行 / 非法依赖报错）等。

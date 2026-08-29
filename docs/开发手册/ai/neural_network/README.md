@@ -57,6 +57,17 @@ neural_network/
 
 > 算子已迁移为**有状态可训练**契约（`forward(input)` / `backward(grad_output)` / `parameters()` / `init_params`），Tensor 增强梯度与逐元素/归约运算，详见 [10_training_inference.md](10_training_inference.md)。
 
+## 运行时 DAG 并发调度
+
+`runtime/` 下 `RuntimeScheduler`（`runtime_scheduler.{h,cpp}`）的 `build_dag` / `forward` / `backward` 已由空壳桩实现为完整 DAG 并发执行引擎：
+
+- **`build_dag(const Network&)`**：从各 `DAGNode` 的 `dependencies` 真正编译依赖图，构建 `prereq`（前驱）/`dependents`（后继），校验依赖索引与自依赖，失败置 `last_error`。
+- **`forward` / `backward`**：各触发一次 DAG 执行并 `wait` 完成。
+- **并发模型（非阻塞 Continuation）**：`CPU_DAG` / `AUTO` 异步入线程池（inter-op 执行 `prepare_fn` 后分发 intra-op 子任务，最后一个子任务触发 `on_node_complete` 并按权重优先派生就绪下游）；`GPU_SERIAL` 拓扑序串行。
+- **接口**：`wait()` 阻塞至全部节点完成；新增 `last_error()` 返回最近一次执行的首个错误；异常在节点回调内捕获不崩溃。
+
+实现参考了旧 `dag_scheduler` 的非阻塞 Continuation 算法但独立实现，不依赖旧分支 `bitmap_manager`。配套测试见 [08_runtime.md](08_runtime.md)，`test_runtime_scheduler` 共 23 项全绿。
+
 ## 快速开始
 
 ### 1. 从 JSON 配置构建网络

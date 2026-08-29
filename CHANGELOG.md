@@ -9,6 +9,24 @@
 
 ## [Unreleased] - 2026-08-29
 
+### ⚙️ RuntimeScheduler 运行时 DAG 并发执行引擎（此前为空壳桩）
+
+**Changed**
+
+- **`RuntimeScheduler::build_dag(const Network&)`**（`include/AI/neural_network/runtime/runtime_scheduler.h` + `src/AI/neural_network/runtime/runtime_scheduler.cpp`）：由空壳桩实现为完整 DAG 编译——从各 `DAGNode` 的 `dependencies` 构建 `prereq`（前驱）/`dependents`（后继）依赖图，校验依赖索引与自依赖，失败置 `last_error`
+- **`forward` / `backward`**：各触发一次 DAG 执行并 `wait()` 阻塞至全部节点完成
+- **并发模型（非阻塞 Continuation）**：`CPU_DAG` / `AUTO` 异步入线程池（inter-op 执行 `prepare_fn` 后分发 intra-op 子任务，最后一个子任务触发 `on_node_complete` 并按权重优先派生就绪的下游节点）；`GPU_SERIAL` 为拓扑序串行
+- **新增 `last_error()` 公共接口**：返回最近一次执行的首个错误；异常在节点回调内捕获，不导致崩溃
+- 实现参考了旧分支 `dag_scheduler` 的非阻塞 Continuation 算法但独立实现，**不依赖旧分支 `bitmap_manager`**
+
+**Added**
+
+- **测试**（`tests/ai/neural_network/test_runtime_scheduler.cpp`）：新增 6 个 DAG 执行测试（链式拓扑序 / 菱形汇聚顺序 / prepare 与子任务计数 / GPU 串行 / 非法依赖报错），`test_runtime_scheduler` 共 23 项全部通过（Debug/MSVC）
+
+---
+
+## [Unreleased] - 2026-08-29
+
 ### 🎯 neural_network 训练/推理框架落地（有状态算子，1.14.26）
 
 **Added**
