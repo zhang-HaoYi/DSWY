@@ -18,6 +18,12 @@
 - **取消训练代码类型特化**：`DAGBuilder::build` 的 prepare_fn 与 `DAGTrainer::run` 前向/反向，由 `dynamic_cast` 分派统一改为 `forward_multi` / `backward_multi` 多态调用；删除 Concat/DetectHead 的临时形状诊断 `fprintf`
 - **方案文档**：新增 `docs/开发手册/ai/neural_network/11_yolov8_4d_config_driven.md`（Phase0-4 实施蓝图，含配置 schema 增量）
 
+**Changed（DetectHead 配置化 + 4D，Phase1-2）**
+
+- **检测头配置化**（`operators/detect_head_operator.{h,cpp}`）：新增 `strides` / `block_order` 配置项，与 `Yolov8Loss` 同读单一事实源，布局由配置驱动
+- **检测头 forward 整批 4D**：前向改为整 batch `[N,C,H,W]`，去掉逐样本外层与维度翻译
+- **检测头 backward_multi 重写**：通过子头 `Conv2dOperator::backward` 回传各子头（cls/reg）权重梯度，并缓存前向输入形状供反向使用
+
 > 注：`test_dag_trainer` 的 `multi_epoch_loss_recorded` 为**基线既有崩溃**（0xC0000005；已通过 stash 对照基线确认，与本次改动无关），待独立修复。
 
 **Changed（backbone 复合算子 4D 化，YOLOv8 端到端跑通）**

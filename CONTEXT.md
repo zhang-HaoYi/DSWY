@@ -16,6 +16,9 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 - [2026-08-29] **neural_network 算子改为有状态可训练模型**：废弃旧签名 `forward(input, config)`，改为 `forward(input)` / `backward(grad_output)`，权重内建于算子（Parameter）并经 `parameters()` 暴露，供优化器与检查点统一访问；→ 原因：配置驱动权重导致自动微分/优化器无法持有梯度与状态；→ 影响：优化器状态（Adam m/v/t、SGD 动量）由 Optimizer 在外部 map 维护，不写入算子；Tensor 增加 grad_ 字段与 reshape/逐元素/归约运算。
 - [2026-08-29] **RuntimeScheduler 采用非阻塞 Continuation DAG 并发模型**：`build_dag` 从各 DAGNode 依赖编译 prereq/dependents 依赖图并校验依赖索引/自依赖；`CPU_DAG`/`AUTO` 异步入线程池（inter-op 执行 prepare_fn 后分发 intra-op 子任务，末个子任务触发 on_node_complete 按权重优先派生就绪下游），`GPU_SERIAL` 拓扑序串行；`forward`/`backward` 触发一次执行并 `wait` 完成，新增 `last_error()` 返回最近首个错误；→ 原因：最大化节点间并行、避免忙等轮询，异常隔离在节点回调内；→ 影响：CPU 路径非阻塞可背压、错误可查询且不崩溃；参考旧 `dag_scheduler` 非阻塞算法但独立实现，不依赖旧分支 `bitmap_manager`。
+- [2026-08-30] **算子多输入契约化**：`OperatorBase` 新增非纯虚默认 `forward_multi(vector<Tensor>)` / `backward_multi(Tensor)`，concat/detect_head 显式 `override`；→ 原因：训练代码取消 `dynamic_cast` 类型特化、统一多态调用，新增/配置化算子零改训练循环，符合配置驱动；→ 影响：基类确立多输入协议，DAGBuilder/DAGTrainer 不再感知具体算子类型（Phase0）。
+- [2026-08-30] **变点进配置**：检测头 `strides/block_order` 等布局变点收敛进配置，检测头与损失函数同读单一事实源；→ 原因：布局可配置、消除硬编码复制；→ 影响：DetectHead 与 Yolov8Loss 共享同一 `block_order`，Layout 由配置驱动（Phase1-2）。
+- [2026-08-30] **损失数学移植旧分支**：CIoU 完整解析梯度与 DFL 真值损失梯度移植自生产验证的旧分支 `detect_head::ciou_loss`；→ 原因：复用已验证实现，避免重造验证成本；→ 影响：Yolov8Loss 真实 box/DFL 分支替代占位 `+=0.1`（Phase3 部分1-2）。
 
 ## 当前里程碑
 
@@ -118,8 +121,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - **neural_network 模块化神经网络架构**：核心接口与训练/推理框架已完成
   - 已完成：核心接口、注册表、算子（含有状态化改造）、配置解析、网络构建、版本管理、运行时调度、GEMM、训练/推理框架（Optimizer/Trainer/DataLoader/InferenceEngine/CheckpointIO）
   - 测试：核心/算子/优化器/调度/训练/推理/检查点等测试编译通过
-  - 开发手册：`docs/开发手册/ai/neural_network/`（11 个文档）
-  - **待实现**：GPU 算子迁移、YAML 配置支持
+  - 开发手册：`docs/开发手册/ai/neural_network/`（11 个文档 + 方案 11_yolov8_4d_config_driven.md）
+  - **YOLOv8 训练路径 4D+配置驱动化（Phase0-2、Phase3 部分1-2 已落地，2026-08-30）**：算子多输入契约（forward_multi/backward_multi，取消训练代码 dynamic_cast）、检测头 strides/block_order 配置化 + 整批 4D 前向 + backward_multi 重写、backbone（C2f/SPPF）4D 化——YOLOv8 端到端训练跑通（`test_yolov8_real_train` 收敛）；Yolov8Loss 接入 CIoU 完整解析梯度与 DFL 真值损失梯度。**待实现**：TaskAlignedAssigner 接入（Phase3 部分3）、Phase4 数据流 [B,C,H,W] 批化、GPU 算子迁移、YAML 配置支持
 
 - **bitmap_manager 负载感知全线接入**：已完成，dag_scheduler 集成 bitmap、decide_subtask_count 全线启用（forward/backward/权重更新）
   - 解决了 dag_scheduler 跳过 ai_scheduler 导致 bitmap 无感知的问题
@@ -139,6 +142,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 ### 高优先
 - **neural_network 模块训练/推理功能**：✅ 已完成（1.14.26，Optimizer/Trainer/DataLoader/InferenceEngine/CheckpointIO）；含 YOLOv8 检测损失（ciou/dfl，配置驱动）与 LRScheduler 线性 warmup；NDJSON 转换/缓存/下载逻辑已复制搬迁并共享旧分支缓存（`data/ndjson_converter.{h,cpp}` + `DetectDataset` 懒加载，单图过拟合测试通过）
 - **new_test_yolov8 既有 3 个失败用例**：✅ 已修复（2026-08-29）——算子/损失实现并入 AI 库、ConfigParser 补解析 training 字段、测试内强制触发静态注册；6 用例全过
+- **YOLOv8 接入 TaskAlignedAssigner（Phase3 部分3，下一步最高优先级）**：当前 `test_yolov8_real_train`（1图1框）贪心 IoU 分配 num_pos=0，box/DFL 分支未触发、loss 全来自负样本 cls；TAA 按 分数^α·IoU^β 选 topk 后 box/DFL 才能生效
+- **YOLOv8 Phase4 数据流批化**：数据流统一 [B,C,H,W] 批化，训练循环删逐样本 `si` 与维度翻译
 
 ### 中优先
 - **neural_network 模块 GPU 算子迁移**：从 ai_network_gpu 迁移 GPU 加速算子（Conv2d/Dense/Activation）
@@ -146,6 +151,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - 剩余 GLSL 着色器 uniform 命名迁移（concat/dfl_decode/sort/batchnorm/layernorm forward shaders）
 
 ### 已知问题
+- **test_dag_trainer 的 `multi_epoch_loss_recorded` 基线既有崩溃（0xC0000005）**：经 stash 对照基线确认与 YOLOv8 4D 化改动无关，待独立修复。
 - **quickjs-ng 静态库链接**：vcpkg 安装的 quickjs-ng 包名是 `qjs`（非 `quickjs-ng`），Debug 库路径为 `debug/lib/qjs.lib`。CMake 需显式 `target_link_libraries` + `target_link_directories`，且必须用 PUBLIC 链接以传递给所有 parser 消费者。`JS_NewClassID` 参数顺序为 `(JSRuntime*, JSClassID*)`。`JS_NewCFunction` 回调中 `this_val` 是全局对象，需用 `JSClassDef.call` handler 实现回调绑定。
 - **JS 动画桥接待完善**：on_click 绑定未生效（bridge 能通过 find_control 找到子控件，但点击回调未触发）；QuickJS-ng 无内置 setTimeout/setInterval；container 坐标转换导致子控件 hit_test 偏移（偏下一个控件高度）；set_style 动画效果未完全验证。
 - **docker-helper 侧边栏导航无响应**：`docker-web.html` 重构后，`querySelectorAll('.nav-item')` 能选中 8 个导航项，事件监听器正常注册，但点击后页面切换失效。改用 `style.display` 直接操作仍无效。待排查方向：CSS 层叠上下文 / flex 布局对 `display` 切换的干扰，或 HTML 某处未闭合标签导致 DOM 树异常。不影响后端 API 功能（14 个 API 端点均通过测试）。

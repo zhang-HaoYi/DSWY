@@ -41,9 +41,9 @@ neural_network/
 │   ├── upsample_operator.h # 上采样算子（nearest / bilinear）
 │   ├── concat_operator.h   # 通道拼接算子（多输入支持）
 │   ├── composite_operator.h # 复合算子基类（子算子链管理）
-│   ├── c2f_operator.h      # YOLOv8 C2f 复合算子
-│   ├── sppf_operator.h     # YOLOv8 SPPF 复合算子（空间金字塔池化 - Fast）
-│   └── detect_head_operator.h # YOLOv8 检测头（cls + reg 1x1 Conv2d）
+│   ├── c2f_operator.h      # YOLOv8 C2f 复合算子（forward/backward 整批 4D）
+│   ├── sppf_operator.h     # YOLOv8 SPPF 复合算子（空间金字塔池化 - Fast；整批 4D 反向缓存）
+│   └── detect_head_operator.h # YOLOv8 检测头（cls + reg 1x1 Conv2d；strides/block_order 配置化，整批 4D 前向 + backward_multi 重写）
 ├── builder/                # 网络构建器
 │   └── network_builder.h   # 配置驱动的网络构建
 ├── config/                 # 配置解析
