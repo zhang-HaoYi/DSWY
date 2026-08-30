@@ -7,6 +7,21 @@
 
 ---
 
+## [Unreleased] - 2026-08-30
+
+### 🔧 neural_network：训练多输入契约化 + 统一4D 实施方案（Phase 0 落地）
+
+**Changed/Added**
+
+- **算子多输入契约**（`core/operator.h`）：`OperatorBase` 新增非纯虚 `forward_multi(vector<Tensor>)`（默认退化为 `forward(inputs[0])`）与 `backward_multi(Tensor)`（默认退化为 `backward` 单元素序列），从基类确立配置驱动的多输入协议
+- **Concat / DetectHead 显式 `override`**（`operators/concat_operator.h`、`operators/detect_head_operator.h`）其多输入前向/反向
+- **取消训练代码类型特化**：`DAGBuilder::build` 的 prepare_fn 与 `DAGTrainer::run` 前向/反向，由 `dynamic_cast` 分派统一改为 `forward_multi` / `backward_multi`《多态调用；删除 Concat/DetectHead 的临时形状诊断 `fprintf`
+- **方案文档**：新增 `docs/开发手册/ai/neural_network/11_yolov8_4d_config_driven.md`（Phase0-4 实施蓝图，含配置 schema 增量）
+
+> 注：`test_dag_trainer` 的 `multi_epoch_loss_recorded` 为**基线既有崩溃**（0xC0000005；已通过 stash 对照基线确认，与本次改动无关），待独立修复。
+
+---
+
 ## [Unreleased] - 2026-08-29
 
 ### ⚙️ RuntimeScheduler 运行时 DAG 并发执行引擎（此前为空壳桩）
