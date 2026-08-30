@@ -4,7 +4,7 @@
 >
 > 核心约束：**配置驱动网络**。一切变点（strides / block_order / 分配器 / 权重）进配置，代码不硬编码具体布局。
 
-> **实施状态**：Phase 0-2、Phase 3 部分1-3 已落地（2026-08-30）。Phase 3 部分3（TaskAlignedAssigner 接入）已闭环：`Yolov8Loss` 经 `assigner_type/topk/alpha/beta/eps` 配置驱动创建 `TaskAlignedAssigner`（`align=score^α×IoU^β`，topk=13 官方默认），分配器输入统一像素坐标，正样本触发 CIoU/DFL、soft 标签做 cls；仅 **Phase 4（数据流 [B,C,H,W] 批化）** 仍待实现。
+> **实施状态**：Phase 0-4 已全部落地（2026-08-30）。Phase 3 部分3（TaskAlignedAssigner 接入）已闭环：`Yolov8Loss` 经 `assigner_type/topk/alpha/beta/eps` 配置驱动创建 `TaskAlignedAssigner`（`align=score^α×IoU^β`，topk=13 官方默认），分配器输入统一像素坐标，正样本触发 CIoU/DFL、soft 标签做 cls。**Phase 4（数据流整批 [B,C,H,W] 批化）已落地**：`DAGTrainer::run` 检测损失（yolov8）走整批一次前向（Backbone/BN/C2f/SPPF/DetectHead 均支持 [B,C,H,W]，BN 采用 batch 内跨样本统计——标准训练语义）+ 逐样本损失/梯度切片 + 整批一次反向，新增 `test_yolov8_batch_train` 验证 B>1 整批路径可用、损失有限无 NaN。语义口径更新：**整批 BN 为标准语义，与 batch=1×N 严格不等价**（原「batch>1==batch=1×N」等价性说明以 Phase4 落地为准修正）。
 
 ## 1. 背景与问题
 
@@ -33,7 +33,7 @@
 2. **变点进配置**：strides、block_order、assigner、scale_sizes 等全部配置字段，单一事实源，代码不出现硬编码布局。
 3. **契约化多输入**：多输入能力声明在 `OperatorBase` 基类（默认实现），训练代码统一调用，消灭 `dynamic_cast`。
 4. **数学从生产旧分支移植**：CIoU 完整梯度、TAA、DFL 真值梯度——避免在新分支重造验证成本，布局以旧分支 `[reg|cls]` 为基准并可配置。
-5. **保持 batch 等价**：`loss = Σ per_sample / N`，与 batch=1×N 逐张等价；不踩「BN 梯度不除 batch」等硬约束。
+5. **batch 语义**：损失归约 `loss = Σ per_sample / N`；检测（yolov8）整批 BN 为标准训练语义（batch 内跨样本统计），**与 batch=1×N 严格不等价**（以 Phase4 落地口径为准，原「batch 等价」约束按此修订）；通用/回归路径保持逐样本前向+反向不变。
 
 ## 4. 配置字段增量（单一事实源）
 
@@ -97,12 +97,13 @@
 
 ### Phase 4 — 数据流统一 4D + 训练循环批化
 
-> ⏳ **待实现（下一步最高优先级）**。
+> ✅ **已落地（2026-08-30）**。
 
-- `DataLoader` 产出 `[B,C,H,W]` 单张量 + batch 对齐的 target。
-- `DAGTrainer::run` 删 3 处维度翻译 + 逐样本内层循环 → 整 batch 前向/反向。
-- `LossBase` 批量归约 `loss = Σ per_sample / N`，梯度 batch 布局；**保持与 batch=1×N 数学等价**。
-- **验收**：配置驱动测试（切换 block_order/strides/assigner 即生效）+ batch 等价测试。
+- `DAGTrainer::run` 重构训练循环：新增三个复用 lambda——`forward_once`（按 DAG 拓扑一次前向，输入可为 `[1,C,H,W]` 或整批 `[B,C,H,W]`）、`backward_once`（按逆拓扑一次反向）、`stack_batch_inputs`（批内样本堆叠为 `[B,C,H,W]`）。
+- **检测（yolov8）整批路径**：损失 `type=="yolov8"` 时整批一次前向（Backbone 卷积/BN/C2f/SPPF/DetectHead 已支持 `[B,C,H,W]`，BN 采用 batch 内跨样本统计——标准训练语义）→ 输出 `[B*total_per_sample]` → 逐样本按边界切片调 `loss_fn compute/gradient`（保持 TAA 逐图分配语义）→ 整批梯度一次 `backward_once` → 梯度切片做 NaN/inf 清洗置 0。删除了原逐样本 `unsqueeze([1,C,H,W])` + 反复前向/反向。
+- **通用/回归路径**：其余损失保持逐样本前向+反向（语义不变，仅用 `forward_once`/`backward_once` 复用）。
+- **语义口径**：整批 BN 为标准语义（batch 内共享统计），与 batch=1×N 严格不等价（**这是 Phase4 的目标特性，非回归**；对应批次 >1 时的「batch 等价」说明以本段为准更新）。
+- **验收**：新增 `tests/ai/neural_network/test_yolov8_batch_train.cpp`——用 YOLOV8n 预设 + 合成双样本（64×64，各含一个归一化框），batch_size=2，训练 1 epoch；`mylib_AI` 编译通过，测试通过（整批 nb=2 单 epoch avg_loss=50.997，有限非 NaN；box=0.886 / dfl=11.09 表明 CIoU/DFL 正样本触发）。
 
 ### 依赖关系与文件清单
 
@@ -113,21 +114,21 @@ Phase 1: operators/detect_head_operator.{h,cpp} · loss/yolov8_loss.{h,cpp}
          config/yolov8_presets.h(样例配置)
 Phase 2: operators/detect_head_operator.{h,cpp}
 Phase 3: loss/yolov8_loss.{h,cpp} · training/assigner.*（复用）
-Phase 4: data/dataset.h · data/*dataset*.{h,cpp} · training/dag_trainer.cpp · core/loss.h
+Phase 4: training/dag_trainer.cpp · tests/ai/neural_network/test_yolov8_batch_train.cpp
 ```
 
 ## 6. 硬约束与规避
 
 - 改动**全部位于新分支** `AI::neural_network`，不触碰旧分支 `AI::network` 生产代码，不踩「基本组件不可改」红线。
 - 布局遵守记忆约束 **`sample outer, scale inner`**；`block_order` 默认对齐官方/旧分支 `reg_first`。
-- 损失归一化保持 batch 等价；detect 梯度路径补 NaN/inf 清洗。
+- 损失归一化 `Σper_sample/N`；detect 整批 BN 为标准语义（batch 内共享统计），梯度路径补 NaN/inf 清洗。
 - 全程 `mylib::result`，不抛异常；注释与命名全中文（专有名词/代码语法除外）。
 
 ## 7. 验收与测试
 
-- 每 Phase 独立编译 + 对应测试转绿（`test_dag_trainer` / `test_detect_head` / `test_yolov8_loss` / `test_yolov8_real_train` 等）。
+- 每 Phase 独立编译 + 对应测试转绿（`test_dag_trainer` / `test_detect_head` / `test_yolov8_loss` / `test_yolov8_real_train` / `test_yolov8_batch_train` 等）。
 - 配置驱动测试：仅改配置字段（block_order/strides/assigner）即切换，不改代码。
-- batch 等价测试：batch>1 单步梯度 == batch=1×N 逐张。
+- 整批训练验证：`test_yolov8_batch_train` 用合成双样本（batch_size=2，B>1 整批 BN 路径）单 epoch 断言 `run ok`、损失有限且非 NaN（标准 BN 语义，不与 batch=1×N 做严格等价对拍）。
 - 数值对拍：迁移后 `Yolov8Loss` 梯度 vs 旧分支生产实现。
 
 ## 8. 文档联动

@@ -234,7 +234,7 @@ cmake --preset x64-debug-manifest
 |------|------|--------|------|
 | [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考、SSE 解析器（4 格式自动识别）、LRU+TTL+磁盘持久化缓存、多后端并发池 | STATIC | [docs](docs/ai/client/) |
 | [AI/network](include/AI/network/README.md) | 神经网络框架：训练/推理、GPU 加速（7 种 backward 着色器）、YOLOv8 兼容层、GGUF 解析、强化学习、AI 黑盒推理框架（`AI::inference`，见 [推理头文件](include/AI/inference/inference.h)） | STATIC | [docs](docs/ai/network/) |
-| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络框架（模块化，配置驱动）：13 种注册算子（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）、YoloV8 联合损失（CIoU+BCE+DFL）、DAG 构建器（connections→拓扑序+张量路由）、DAGTrainer（按 connections 拓扑执行前向/反向，支持 skip connection）、TaskAlignedAssigner 目标分配（`align=score^α×IoU^β`，topk=13，已接入损失令 CIoU/DFL 真值梯度在正样本生效）、Optimizer（SGD/Adam/AdamW）、LRScheduler、DataLoader + DetectDataset（COCO 多框 target）、InferenceEngine DAG 模式+DFL decode+NMS、CheckpointIO（JSON/YAML/ONNX）、YOLOv8n/s/m/l/x 预设配置、VersionRouter + V1/V2 Handler | STATIC | [docs](docs/开发手册/ai/neural_network/) |
+| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络框架（模块化，配置驱动）：13 种注册算子（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）、YoloV8 联合损失（CIoU+BCE+DFL）、DAG 构建器（connections→拓扑序+张量路由）、DAGTrainer（按 connections 拓扑执行前向/反向，支持 skip connection，检测损失走 **整批 [B,C,H,W] 一次前向（标准 BN 语义）+ 逐样本损失/梯度切片 + 整批一次反向**，Phase4 批化）、TaskAlignedAssigner 目标分配（`align=score^α×IoU^β`，topk=13，已接入损失令 CIoU/DFL 真值梯度在正样本生效）、Optimizer（SGD/Adam/AdamW）、LRScheduler、DataLoader + DetectDataset（COCO 多框 target）、InferenceEngine DAG 模式+DFL decode+NMS、CheckpointIO（JSON/YAML/ONNX）、YOLOv8n/s/m/l/x 预设配置、VersionRouter + V1/V2 Handler | STATIC | [docs](docs/开发手册/ai/neural_network/) |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
 | [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端，多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
 
@@ -704,6 +704,7 @@ ctest -C Debug --test-dir build --output-on-failure
 | `tests/communication/test_whisper.cpp` | Whisper 语音识别测试 |
 | `tests/misc/test_simple.cpp` | 简单功能测试 |
 | `tests/ai/test_train_debug.cpp` | 训练调试测试 |
+| `tests/ai/neural_network/test_yolov8_batch_train.cpp` | YOLOv8 整批 [B,C,H,W] 训练路径测试（Phase4，B>1 标准 BN 语义，验证有限无 NaN） |
 | `examples/demo_terminal_ui.cpp` | 终端 UI 可视化演示（示例程序） |
 
 ## 最近更新

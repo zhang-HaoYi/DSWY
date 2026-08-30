@@ -255,7 +255,7 @@ const char* json2 = AI::neural_network::yolov8::presets::get_preset("m");
 | [08_runtime.md](08_runtime.md) | 运行时调度 |
 | [09_migration_guide.md](09_migration_guide.md) | 从 ai_network 迁移指南 |
 | [10_training_inference.md](10_training_inference.md) | 训练与推理框架（Optimizer/Trainer/DAGTrainer/DataLoader/InferenceEngine/CheckpointIO/Assigner/Yolov8Loss 与有状态化改造） |
-| [11_yolov8_4d_config_driven.md](11_yolov8_4d_config_driven.md) | YOLOv8 训练路径统一 4D + 配置驱动化实施方案（Phase0-4：基类多输入契约 / 布局配置化 / DetectHead 反向重写 / 损失数学移植+TAA接入 / 数据流批化；Phase0-2、Phase3 部分1-3 已落地，Phase4 待实现） |
+| [11_yolov8_4d_config_driven.md](11_yolov8_4d_config_driven.md) | YOLOv8 训练路径统一 4D + 配置驱动化实施方案（Phase0-4 已全部落地：基类多输入契约 / 布局配置化 / DetectHead 反向重写 / 损失数学移植+TAA接入 / 整批 [B,C,H,W] 批化+标准 BN 语义） |
 
 ## 依赖关系
 
@@ -292,4 +292,5 @@ cmake --build build --config Release --target test_detect_head     # 检测头
 cmake --build build --config Release --target test_assigner        # 目标分配器
 cmake --build build --config Release --target test_yolov8_loss     # YOLOv8 损失
 cmake --build build --config Release --target test_yolov8_real_train  # 真实训练
+cmake --build build --config Release --target test_yolov8_batch_train  # 整批 [B,C,H,W] 训练（Phase4）
 ```

@@ -390,3 +390,14 @@ mylib_add_executable(
     DEPENDS AI debug_test parser
 )
 add_test(NAME test_yolov8_real_train COMMAND test_yolov8_real_train)
+
+# ------------------------------------------------------------------------------
+# YOLOv8 整批 [B,C,H,W] 训练路径验证（Phase4：整批前向 + 标准 BN 语义 + 逐样本损失切片）
+# 用 YOLOV8n 预设 + 合成双样本，验证 B>1 整批训练可用、损失有限无 NaN
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_batch_train
+    SOURCES test_yolov8_batch_train.cpp
+    DEPENDS AI debug_test parser
+)
+add_test(NAME test_yolov8_batch_train COMMAND test_yolov8_batch_train)

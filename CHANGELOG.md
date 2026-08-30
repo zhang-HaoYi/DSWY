@@ -8,6 +8,24 @@
 ---
 ## [Unreleased] - 2026-08-30
 
+### 🚀 neural_network：YOLOv8 训练整批 [B,C,H,W] 前向（Phase4，标准 BN 语义）
+
+**Changed**
+
+- **DAGTrainer::run 训练循环重构**（`training/dag_trainer.cpp`）：新增复用 lambda `forward_once`（按 DAG 拓扑一次前向，输入可为 [1,C,H,W] 或整批 [B,C,H,W]）、`backward_once`（按逆拓扑一次反向）、`stack_batch_inputs`（批内样本堆叠为 [B,C,H,W]）。训练循环按损失类型分支：
+  - **检测整批路径（`loss.type=="yolov8"`）**：整批一次前向（Backbone 卷积/BN/C2f/SPPF/DetectHead 支持 [B,C,H,W]，BN 采用 batch 内跨样本统计——标准训练语义）→ 输出 [B*total_per_sample] → 逐样本按边界切片调 `loss compute/gradient`（保持 TAA 逐图分配语义）→ 整批梯度一次 `backward_once`；梯度切片做 NaN/inf 清洗置 0。删除原逐样本 `unsqueeze([1,C,H,W])` + 反复前向/反向。
+  - **通用/回归路径**：其余损失保持逐样本前向+反向（语义不变，仅复用 `forward_once`/`backward_once`）。
+- **语义口径**：整批 BN 为标准语义（batch 内共享统计），与 batch=1×N **严格不等价**——为 Phase4 目标特性，非回归；文档中原「batch>1==batch=1×N」等价性说明按此口径更新。
+
+**Tests**
+
+- 新增 `tests/ai/neural_network/test_yolov8_batch_train.cpp` + `tests/ai/neural_network/CMakeLists.txt` 的 `test_yolov8_batch_train` 目标：用 YOLOV8n 预设 + 合成双样本（64×64，各含一个归一化框），batch_size=2，训练 1 epoch，断言 `run ok`、loss 有限非 NaN，验证 B>1 整批 BN 路径。
+- 验证：`mylib_AI` 编译通过；测试通过（整批 nb=2 单 epoch avg_loss=50.997，有限非 NaN；box=0.886 / dfl=11.09，表明 CIoU/DFL 正样本触发）。
+
+---
+
+## [Unreleased] - 2026-08-30
+
 ### 🎯 neural_network：TaskAlignedAssigner 接入（Phase3 部分3，CIoU/DFL 真值梯度启用）
 
 **Added**

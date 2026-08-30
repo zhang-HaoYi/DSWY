@@ -9,7 +9,7 @@
 - **算子**：13 种已注册（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）
 - **损失函数**：MSE/CrossEntropy/BinaryCrossEntropy/Focal/Huber/CIoU/DFL/Yolov8Loss（联合）
 - **DAG 构建器**：从配置的 connections 构建拓扑序 + 张量路由表
-- **DAGTrainer**：按 DAG 拓扑执行前向/反向，支持 skip connection 多输入
+- **DAGTrainer**：按 DAG 拓扑执行前向/反向，支持 skip connection 多输入；检测损失（yolov8）走整批 [B,C,H,W] 一次前向（标准 BN 语义）+ 逐样本损失/梯度切片 + 整批一次反向（Phase4 批化）
 - **目标分配器**：AssignerBase + TaskAlignedAssigner（配置驱动注册；TAA `align=score^α×IoU^β`，α=0.5/β=6.0/topk=13 官方默认，已接入 Yolov8Loss 令 CIoU/DFL 真值梯度在正样本生效）
 - **训练/推理框架**：Optimizer/LRScheduler/DataLoader/InferenceEngine DAG 模式+DFL decode+NMS
 - **版本路由与运行时调度**、GEMM 优化与 CPU 能力检测
@@ -150,4 +150,5 @@ cmake --build build --config Debug --target test_yolov8_e2e
 cmake --build build --config Debug --target test_detect_head
 cmake --build build --config Debug --target test_assigner
 cmake --build build --config Debug --target test_yolov8_loss
+cmake --build build --config Debug --target test_yolov8_batch_train
 ```

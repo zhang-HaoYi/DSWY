@@ -32,6 +32,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cmath>
 #include <random>
 #include <algorithm>
 #include <map>
@@ -181,6 +182,108 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         return mylib::result<TrainResult>::success(std::move(result));
     }
 
+    // ── 复用步骤：按 DAG 拓扑执行一次前向（输入可为 [1,C,H,W] 或整批 [B,C,H,W]）──
+    auto forward_once = [&](const Tensor& input_4d, std::string& out_last) -> bool {
+        dag_state_->dag->router.clear();
+        dag_state_->grad_router.clear();
+        for (size_t oi = 0; oi < operators.size(); ++oi) {
+            const std::string& op_name = dag_state_->dag->operator_names[oi];
+            auto& op = operators[oi];
+            auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+            Tensor fwd_input;
+            if (deps.empty()) {
+                fwd_input = input_4d;
+            } else if (deps.size() == 1) {
+                if (!dag_state_->dag->router.has(deps[0])) {
+                    result.message = "DAGTrainer::run: 前向路由缺失 '" + deps[0] + "'";
+                    return false;
+                }
+                fwd_input = dag_state_->dag->router.get(deps[0]);
+            } else {
+                std::vector<Tensor> multi_inputs;
+                for (auto& d : deps) {
+                    if (!dag_state_->dag->router.has(d)) {
+                        result.message = "DAGTrainer::run: 前向路由缺失 '" + d + "'";
+                        return false;
+                    }
+                    multi_inputs.push_back(dag_state_->dag->router.get(d));
+                }
+                auto r = op->forward_multi(multi_inputs);
+                if (!r.ok()) {
+                    result.message = "DAGTrainer::run: " + op_name + " forward 失败: " + r.message();
+                    return false;
+                }
+                dag_state_->dag->router.store(op_name, r.value());
+                continue;
+            }
+            auto fwd = op->forward(fwd_input);
+            if (!fwd.ok()) {
+                result.message = "DAGTrainer::run: " + op_name + " 前向传播失败（" + fwd.message() + "）";
+                return false;
+            }
+            dag_state_->dag->router.store(op_name, fwd.value());
+        }
+        out_last = dag_state_->dag->operator_names.back();
+        return dag_state_->dag->router.has(out_last);
+    };
+
+    // ── 复用步骤：按逆拓扑执行一次反向（整批或单样本梯度，由 grad_router[终端] 决定）──
+    auto backward_once = [&](const std::string& last_name) -> bool {
+        for (int oi = static_cast<int>(operators.size()) - 1; oi >= 0; --oi) {
+            const std::string& op_name = dag_state_->dag->operator_names[oi];
+            auto& op = operators[oi];
+            if (!dag_state_->grad_router.has(op_name)) continue;
+            const Tensor& grad_in = dag_state_->grad_router.get(op_name);
+            auto multi_bwd = op->backward_multi(grad_in);
+            if (!multi_bwd.ok()) {
+                result.message = "DAGTrainer::run: " + op_name + " 反向传播失败（" + multi_bwd.message() + "）";
+                return false;
+            }
+            auto upstream_deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+            size_t n_parts = std::min(multi_bwd.value().size(), upstream_deps.size());
+            for (size_t pi = 0; pi < n_parts; ++pi) {
+                const std::string& upstream_name = upstream_deps[pi];
+                if (dag_state_->grad_router.has(upstream_name)) {
+                    auto add_r = dag_state_->grad_router.get(upstream_name).add(multi_bwd.value()[pi]);
+                    if (add_r.ok()) {
+                        dag_state_->grad_router.store(upstream_name, add_r.value());
+                    }
+                } else {
+                    dag_state_->grad_router.store(upstream_name, multi_bwd.value()[pi]);
+                }
+            }
+        }
+        (void)last_name;
+        return true;
+    };
+
+    // ── 复用步骤：批内样本堆叠为整批 4D [B,C,H,W]（各样本须同 [C,H,W]）──
+    auto stack_batch_inputs = [&](const data::Batch& batch, Tensor& out) -> bool {
+        const size_t B = batch.inputs.size();
+        if (B == 0) { out = Tensor(); return true; }
+        const Tensor& first = batch.inputs[0];
+        if (first.ndim() != 3) {
+            result.message = "DAGTrainer::run: 整批前向要求输入为 3D [C,H,W]";
+            return false;
+        }
+        const size_t C = first.dim(0), H = first.dim(1), W = first.dim(2);
+        const size_t chw = C * H * W;
+        for (size_t s = 0; s < B; ++s) {
+            const Tensor& t = batch.inputs[s];
+            if (t.ndim() != 3 || t.dim(0) != C || t.dim(1) != H || t.dim(2) != W) {
+                result.message = "DAGTrainer::run: 批内输入形状不一致，无法整批堆叠";
+                return false;
+            }
+        }
+        core::aligned_vector<float> buf(B * chw);
+        for (size_t s = 0; s < B; ++s) {
+            std::copy(batch.inputs[s].data(), batch.inputs[s].data() + chw,
+                      buf.data() + s * chw);
+        }
+        out = Tensor({B, C, H, W}, std::move(buf));
+        return true;
+    };
+
     // ── 训练循环 ──
     for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
         auto epoch_start = std::chrono::steady_clock::now();
@@ -195,148 +298,110 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             auto batch_start = std::chrono::steady_clock::now();
             const auto& batch = batches[bi];
 
-            // 逐样本前向 + 反向（按 DAG 拓扑执行）
-            for (size_t si = 0; si < batch.inputs.size(); ++si) {
-                const Tensor& input = batch.inputs[si];
-                const Tensor& target = batch.targets[si];
+            // 检测损失（yolov8）：整批一次前向（标准 BN 语义）→ 逐样本损失/梯度切片 → 整批反向
+            const bool is_detect = (loss_fn_ && loss_fn_->type() == "yolov8");
 
-                // ── 输入 unsqueeze：3D [C,H,W] → 4D [1,C,H,W] ──
-                Tensor fwd_input_4d;
-                if (input.ndim() == 3) {
-                    fwd_input_4d = input.unsqueeze(0);
-                } else {
-                    fwd_input_4d = input;
+            if (is_detect) {
+                // ── 整批输入堆叠 [B,C,H,W]，DAG 一次前向 ──
+                Tensor batch_4d;
+                if (!stack_batch_inputs(batch, batch_4d)) {
+                    return mylib::result<TrainResult>::success(std::move(result));
                 }
+                std::string last_name;
+                if (!forward_once(batch_4d, last_name)) {
+                    return mylib::result<TrainResult>::success(std::move(result));
+                }
+                const Tensor& pred_all = dag_state_->dag->router.get(last_name);
+                const size_t total_all = pred_all.size();
+                const size_t nb = batch.inputs.size();
+                if (nb == 0 || total_all % nb != 0) {
+                    result.message = "DAGTrainer::run: 整批输出无法按样本边界切分";
+                    return mylib::result<TrainResult>::success(std::move(result));
+                }
+                const size_t total_per = total_all / nb;
 
-                // ── 清空路由表 ──
-                dag_state_->dag->router.clear();
-                dag_state_->grad_router.clear();
+                // ── 逐样本损失 + 梯度切片（TAA 逐图分配语义；按样本聚合，严格等价逐图）──
+                core::aligned_vector<float> grad_all(total_all, 0.0f);
+                for (size_t s = 0; s < nb; ++s) {
+                    core::aligned_vector<float> slice_pred(total_per);
+                    std::copy(pred_all.data() + s * total_per,
+                              pred_all.data() + (s + 1) * total_per, slice_pred.data());
+                    Tensor pred_slice({total_per}, std::move(slice_pred));
+                    const Tensor& target = batch.targets[s];
 
-                // ── 前向：按拓扑序，用 connections 查依赖，从 router 取多输入 ──
-                for (size_t oi = 0; oi < operators.size(); ++oi) {
-                    const std::string& op_name = dag_state_->dag->operator_names[oi];
-                    auto& op = operators[oi];
-
-                    // 获取该算子的所有输入依赖
-                    auto deps = runtime::DAGBuilder::get_dependencies(
-                        op_name, dag_state_->connections);
-
-                    Tensor fwd_input;
-                    if (deps.empty()) {
-                        // 无依赖：使用 unsqueeze 后的输入张量
-                        fwd_input = fwd_input_4d;
-                    } else if (deps.size() == 1) {
-                        // 单输入：从 router 取
-                        if (!dag_state_->dag->router.has(deps[0])) {
-                            result.message = "DAGTrainer::run: 前向路由缺失 '" + deps[0] + "'";
-                            return mylib::result<TrainResult>::success(std::move(result));
-                        }
-                        fwd_input = dag_state_->dag->router.get(deps[0]);
-                    } else {
-                        // 多输入：统一走 forward_multi
-                        // （基类默认对单输入算子退化为 forward(inputs[0])，Concat/DetectHead override）
-                        std::vector<Tensor> multi_inputs;
-                        for (auto& d : deps) {
-                            if (!dag_state_->dag->router.has(d)) {
-                                result.message = "DAGTrainer::run: 前向路由缺失 '" + d + "'";
-                                return mylib::result<TrainResult>::success(std::move(result));
-                            }
-                            multi_inputs.push_back(dag_state_->dag->router.get(d));
-                        }
-                        auto r = op->forward_multi(multi_inputs);
-                        if (!r.ok()) {
-                            result.message = "DAGTrainer::run: " + op_name + " forward 失败: " + r.message();
-                            return mylib::result<TrainResult>::success(std::move(result));
-                        }
-                        dag_state_->dag->router.store(op_name, r.value());
-                        continue;
-                    }
-
-                    auto fwd = op->forward(fwd_input);
-                    if (!fwd.ok()) {
-                        result.message = "DAGTrainer::run: " + op_name + " 前向传播失败（" + fwd.message() + "）";
+                    auto lv = loss_fn_->compute(pred_slice, target);
+                    if (!lv.ok()) {
+                        result.message = "DAGTrainer::run: 损失计算失败（" + lv.message() + "）";
                         return mylib::result<TrainResult>::success(std::move(result));
                     }
-                    dag_state_->dag->router.store(op_name, fwd.value());
-                }
+                    epoch_loss += lv.value();
+                    ++total_samples;
 
-                // 获取最后一个算子的输出作为预测
-                const std::string& last_name = dag_state_->dag->operator_names.back();
-                if (!dag_state_->dag->router.has(last_name)) {
-                    result.message = "DAGTrainer::run: 路由表中无输出";
-                    return mylib::result<TrainResult>::success(std::move(result));
-                }
-                const Tensor& predictions_raw = dag_state_->dag->router.get(last_name);
-
-                // ── 适配预测形状以匹配目标 ──
-                // 如果 predictions 是 4D [1,C,H,W] 且 target 是 3D [C,H,W]，squeeze
-                Tensor loss_pred = predictions_raw;
-                if (predictions_raw.ndim() == 4 && predictions_raw.dim(0) == 1
-                    && target.ndim() == 3) {
-                    loss_pred = predictions_raw.squeeze(0);
-                }
-
-                // ── 损失计算 ──
-                auto loss_val = loss_fn_->compute(loss_pred, target);
-                if (!loss_val.ok()) {
-                    result.message = "DAGTrainer::run: 损失计算失败（" + loss_val.message() + "）";
-                    return mylib::result<TrainResult>::success(std::move(result));
-                }
-                epoch_loss += loss_val.value();
-                ++total_samples;
-
-                // ── 梯度计算 ──
-                auto grad_result = loss_fn_->gradient(loss_pred, target);
-                if (!grad_result.ok()) {
-                    result.message = "DAGTrainer::run: 梯度计算失败（" + grad_result.message() + "）";
-                    return mylib::result<TrainResult>::success(std::move(result));
-                }
-
-                // 如果做了 squeeze，梯度需要 unsqueeze 回 4D
-                Tensor grad_4d = grad_result.value();
-                if (predictions_raw.ndim() == 4 && predictions_raw.dim(0) == 1
-                    && target.ndim() == 3 && grad_4d.ndim() == 3) {
-                    grad_4d = grad_result.value().unsqueeze(0);
-                }
-
-                dag_state_->grad_router.store(last_name, grad_4d);
-
-                // ── 反向：按逆拓扑序，用 connections 查依赖，路由梯度 ──
-                for (int oi = static_cast<int>(operators.size()) - 1; oi >= 0; --oi) {
-                    const std::string& op_name = dag_state_->dag->operator_names[oi];
-                    auto& op = operators[oi];
-
-                    if (!dag_state_->grad_router.has(op_name)) {
-                        continue;  // 无梯度输入（非终端节点，跳过）
-                    }
-                    const Tensor& grad_in = dag_state_->grad_router.get(op_name);
-
-                    // 统一走 backward_multi：对单输入算子基类默认退化为 backward 单元素，
-                    // Concat/DetectHead override 返回各输入梯度；按输入顺序分发给上游依赖。
-                    auto multi_bwd = op->backward_multi(grad_in);
-                    if (!multi_bwd.ok()) {
-                        result.message = "DAGTrainer::run: " + op_name + " 反向传播失败（" + multi_bwd.message() + "）";
+                    auto gs = loss_fn_->gradient(pred_slice, target);
+                    if (!gs.ok()) {
+                        result.message = "DAGTrainer::run: 梯度计算失败（" + gs.message() + "）";
                         return mylib::result<TrainResult>::success(std::move(result));
                     }
+                    const Tensor& gv = gs.value();
+                    if (gv.size() != total_per) {
+                        result.message = "DAGTrainer::run: 样本梯度尺寸与输出不匹配";
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    // NaN/inf 清洗：非法梯度置 0，防污染整批参数更新
+                    for (size_t k = 0; k < total_per; ++k) {
+                        float v = gv.data()[k];
+                        if (!std::isfinite(v)) v = 0.0f;
+                        grad_all[s * total_per + k] = v;
+                    }
+                }
 
-                    // 该节点输入端的梯度须分发给其依赖上游
-                    // （get_dependencies 与 forward_multi 的输入顺序一致）
-                    auto upstream_deps = runtime::DAGBuilder::get_dependencies(
-                        op_name, dag_state_->connections);
-                    size_t n_parts = std::min(multi_bwd.value().size(), upstream_deps.size());
-                    for (size_t pi = 0; pi < n_parts; ++pi) {
-                        const std::string& upstream_name = upstream_deps[pi];
-                        if (dag_state_->grad_router.has(upstream_name)) {
-                            auto add_r = dag_state_->grad_router.get(upstream_name).add(multi_bwd.value()[pi]);
-                            if (add_r.ok()) {
-                                dag_state_->grad_router.store(upstream_name, add_r.value());
-                            }
-                        } else {
-                            dag_state_->grad_router.store(upstream_name, multi_bwd.value()[pi]);
-                        }
+                // ── 整批梯度一次反向（参数梯度纯累积，不除 batch）──
+                dag_state_->grad_router.store(last_name, Tensor({total_all}, std::move(grad_all)));
+                if (!backward_once(last_name)) {
+                    return mylib::result<TrainResult>::success(std::move(result));
+                }
+            } else {
+                // 通用/回归：逐样本前向 + 反向（保持原语义）
+                for (size_t si = 0; si < batch.inputs.size(); ++si) {
+                    const Tensor& input = batch.inputs[si];
+                    const Tensor& target = batch.targets[si];
+
+                    Tensor fwd_in = (input.ndim() == 3) ? input.unsqueeze(0) : input;
+                    std::string last_name;
+                    if (!forward_once(fwd_in, last_name)) {
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    const Tensor& predictions_raw = dag_state_->dag->router.get(last_name);
+
+                    // target 3D 而预测 [1,C,H,W] 时 squeeze
+                    Tensor loss_pred = predictions_raw;
+                    if (predictions_raw.ndim() == 4 && predictions_raw.dim(0) == 1
+                        && target.ndim() == 3) {
+                        loss_pred = predictions_raw.squeeze(0);
                     }
 
-                    // 输入节点（无上游依赖）梯度自然不回传（输入层不训练）
+                    auto lv = loss_fn_->compute(loss_pred, target);
+                    if (!lv.ok()) {
+                        result.message = "DAGTrainer::run: 损失计算失败（" + lv.message() + "）";
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    epoch_loss += lv.value();
+                    ++total_samples;
+
+                    auto gs = loss_fn_->gradient(loss_pred, target);
+                    if (!gs.ok()) {
+                        result.message = "DAGTrainer::run: 梯度计算失败（" + gs.message() + "）";
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    Tensor grad_4d = gs.value();
+                    if (predictions_raw.ndim() == 4 && predictions_raw.dim(0) == 1
+                        && target.ndim() == 3 && grad_4d.ndim() == 3) {
+                        grad_4d = gs.value().unsqueeze(0);
+                    }
+                    dag_state_->grad_router.store(last_name, grad_4d);
+                    if (!backward_once(last_name)) {
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
                 }
             }
 
