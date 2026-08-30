@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include "mylib/result.hpp"
+#include "AI/neural_network/core/aligned_allocator.h"
 
 namespace AI::neural_network {
 
@@ -33,10 +34,19 @@ public:
     explicit Tensor(const std::vector<size_t>& shape)
         : shape_(shape), data_(compute_size(shape), 0.0f) {}
 
-    // 从维度和数据创建张量
-    Tensor(const std::vector<size_t>& shape, const std::vector<float>& data)
-        : shape_(shape), data_(data) {
-        // 确保数据大小与维度匹配
+    // 从维度和数据创建张量（兼容 std::vector 和 aligned_vector）
+    template <typename Alloc>
+    Tensor(const std::vector<size_t>& shape, const std::vector<float, Alloc>& data)
+        : shape_(shape), data_(data.begin(), data.end()) {
+        size_t expected = compute_size(shape);
+        if (data_.size() != expected) {
+            data_.resize(expected, 0.0f);
+        }
+    }
+
+    // 从维度和 initializer_list 创建张量（模板构造函数无法从 initializer_list 推导类型）
+    Tensor(const std::vector<size_t>& shape, std::initializer_list<float> data)
+        : shape_(shape), data_(data.begin(), data.end()) {
         size_t expected = compute_size(shape);
         if (data_.size() != expected) {
             data_.resize(expected, 0.0f);
@@ -54,8 +64,8 @@ public:
     // ─── 数据访问 ───
     const float* data() const { return data_.data(); }
     float* data() { return data_.data(); }
-    const std::vector<float>& values() const { return data_; }
-    std::vector<float>& values() { return data_; }
+    const core::aligned_vector<float>& values() const { return data_; }
+    core::aligned_vector<float>& values() { return data_; }
 
     // ─── 梯度字段 ───
     bool has_grad() const { return !grad_.empty(); }
@@ -71,17 +81,19 @@ public:
         grad_ = g.values();
         return mylib::result<void>::success();
     }
-    // 设置梯度（从扁平数组）
-    void set_grad(const std::vector<float>& g) {
-        grad_ = g;
+    // 设置梯度（从扁平数组，兼容 std::vector 和 aligned_vector）
+    template <typename Alloc>
+    void set_grad(const std::vector<float, Alloc>& g) {
+        grad_ = core::aligned_vector<float>(g.begin(), g.end());
         if (grad_.size() != data_.size()) {
             grad_.resize(data_.size(), 0.0f);
         }
     }
-    const std::vector<float>& grad() const { return grad_; }
-    std::vector<float>& grad() { return grad_; }
+    const core::aligned_vector<float>& grad() const { return grad_; }
+    core::aligned_vector<float>& grad() { return grad_; }
     // 原地累加梯度（bias 到累加，供多训练批/分块反向使用）
-    void add_grad_inplace(const std::vector<float>& dw) {
+    template <typename Alloc>
+    void add_grad_inplace(const std::vector<float, Alloc>& dw) {
         if (grad_.size() != data_.size()) {
             grad_.resize(data_.size(), 0.0f);
         }
@@ -237,9 +249,9 @@ public:
     }
 
 private:
-    std::vector<size_t> shape_;   // 维度
-    std::vector<float> data_;     // 数据
-    std::vector<float> grad_;     // 梯度（与 data_ 同长；为空表示无梯度）
+    std::vector<size_t> shape_;                    // 维度
+    core::aligned_vector<float> data_;             // 数据（动态对齐）
+    core::aligned_vector<float> grad_;             // 梯度（动态对齐）
 };
 
 } // namespace AI::neural_network

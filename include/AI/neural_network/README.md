@@ -1,14 +1,19 @@
 # neural_network 模块
 
-> AI 模块下的模块化神经网络架构，提供模块化、可插拔的神经网络实现与完整的训练/推理闭环。
+> AI 模块下的模块化神经网络架构，提供配置驱动的可插拔神经网络实现，支持 YOLOv8 端到端训练/推理。
 
 ## 职责
 
-- 核心接口：算子（OperatorBase）、损失、网络、张量（Tensor）、可训练参数（Parameter）
-- 注册表：基于 `runtime::TypeRegistry` 的算子 / 损失函数动态注册
-- 算子：Conv2d / Dense / Activation / BatchNorm，均迁移为**有状态可训练**契约
-- 训练/推理框架：优化器、学习率调度、训练器、数据加载、推理引擎、检查点导入导出
-- 版本路由与运行时调度、GEMM 优化与 CPU 能力检测
+- **核心接口**：算子（OperatorBase）、损失（LossBase + format_loss）、网络、张量（Tensor）、可训练参数（Parameter）
+- **注册表**：基于 `runtime::TypeRegistry` 的算子/损失/优化器/分配器动态注册
+- **算子**：13 种已注册（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）
+- **损失函数**：MSE/CrossEntropy/BinaryCrossEntropy/Focal/Huber/CIoU/DFL/Yolov8Loss（联合）
+- **DAG 构建器**：从配置的 connections 构建拓扑序 + 张量路由表
+- **DAGTrainer**：按 DAG 拓扑执行前向/反向，支持 skip connection 多输入
+- **目标分配器**：AssignerBase + TaskAlignedAssigner（配置驱动注册）
+- **训练/推理框架**：Optimizer/LRScheduler/DataLoader/InferenceEngine DAG 模式+DFL decode+NMS
+- **版本路由与运行时调度**、GEMM 优化与 CPU 能力检测
+- **YOLOv8 预设**：yolov8n/s/m/l/x 五种规模的 JSON 配置（含 connections）
 
 开发手册见 [docs/开发手册/ai/neural_network/](../../../docs/开发手册/ai/neural_network/)。
 
@@ -20,84 +25,117 @@ AI/neural_network/
 │   ├── tensor.h                 # 张量（含 grad_ 梯度、reshape/flatten、逐元素/归约运算）
 │   ├── operator.h               # 算子基类（有状态可训练契约）
 │   ├── network.h                # 网络接口
-│   ├── loss.h                   # 损失函数基类
-│   ├── config.h                 # 配置结构
-│   ├── gemm.h / cpu_dispatch.h  # GEMM 实现与 CPU 指令集自动路由
+│   ├── loss.h                   # 损失函数基类（含 format_loss）
+│   ├── config.h                 # 配置结构（含 connections + input_index）
+│   └── gemm.h / cpu_dispatch.h  # GEMM 实现与 CPU 指令集自动路由
 ├── basic/
 │   ├── parameter.h              # 可训练参数容器（权重 + 梯度）
 │   └── basic_network.h          # 基础网络实现
-├── registry/                    # 算子 / 损失函数注册表
-├── operators/                   # 算子实现（conv2d / dense / activation / batch_norm）
+├── registry/                    # 注册表
+│   ├── operator_registry.h      # 算子注册表
+│   ├── loss_registry.h          # 损失函数注册表
+│   ├── assigner_registry.h      # 目标分配器注册表
+│   └── optimizer_registry.h     # 优化器注册表
+├── operators/                   # 算子实现
+│   ├── conv2d_operator.h        # 卷积（im2col + gemm）
+│   ├── batch_norm_operator.h    # 批归一化（3D/2D 自适应）
+│   ├── dense_operator.h         # 全连接
+│   ├── activation_operator.h    # ReLU/Sigmoid/Tanh/LeakyReLU
+│   ├── silu_operator.h          # SiLU（YOLOv8 backbone 用）
+│   ├── pooling_operator.h       # MaxPool/AvgPool
+│   ├── upsample_operator.h      # 上采样（nearest/bilinear）
+│   ├── concat_operator.h        # 通道拼接（多输入 forward_multi/backward_multi）
+│   ├── composite_operator.h     # 复合算子基类
+│   ├── c2f_operator.h           # YOLOv8 C2f（分支拓扑 backward）
+│   ├── sppf_operator.h          # YOLOv8 SPPF（4路分支 backward）
+│   └── detect_head_operator.h   # YOLOv8 检测头（DFL decode + NMS）
+├── loss/
+│   └── yolov8_loss.h            # YOLOv8 联合损失（CIoU+BCE+DFL + format_loss）
 ├── builder/                     # 配置驱动的网络构建器
-├── config/                      # JSON 配置解析
-├── versioning/                  # 版本管理 + 检查点导入导出
-│   ├── version_router.h / model_handler.h / v1_handler.h / v2_handler.h
-│   └── checkpoint_io.h          # JSON / YAML / ONNX 三格式检查点
+├── config/                      # 配置解析 + YOLOv8 预设
+│   ├── config_parser.h          # JSON 配置解析（含 connections 验证）
+│   └── yolov8_presets.h         # YOLOv8n/s/m/l/x 五种规模预设配置
 ├── training/                    # 训练框架
-│   ├── optimizer.h              # SGD / Adam / AdamW（权重衰减 + 梯度裁剪 + NaN 防御）
-│   ├── lr_scheduler.h           # Step / Cosine / Exponential 学习率调度
-│   └── trainer.h                # 训练器（梯度积累 + MSE + 检查点）
+│   ├── optimizer.h              # SGD / Adam / AdamW
+│   ├── lr_scheduler.h           # Step / Cosine / Exponential
+│   ├── trainer.h                # 线性链训练器
+│   ├── dag_trainer.h            # DAG 训练器（按 connections 拓扑执行 + 日志 + 耗时）
+│   └── assigner.h               # 目标分配器基类 + TaskAlignedAssigner
 ├── data/                        # 数据加载
-│   ├── dataset.h                # Dataset / Sample / Batch / DataLoader（批处理 + shuffle）
-│   └── ndjson_dataset.h         # NDJSON 文本数据集
+│   ├── dataset.h                # Dataset / Sample / Batch / DataLoader
+│   ├── ndjson_dataset.h         # NDJSON 文本数据集
+│   ├── detect_dataset.h         # 检测数据集（COCO 多框 target [N,5]）
+│   └── ndjson_converter.h       # NDJSON → COCO 格式转换
 ├── inference/
-│   └── inference_engine.h       # 推理引擎（前向 / 批量 / softmax+topk / set_training）
-└── runtime/                     # 运行时 DAG 并发调度（RuntimeScheduler + DAG 执行）
+│   └── inference_engine.h       # 推理引擎（线性链 + DAG 模式 + DFL decode + NMS）
+├── runtime/                     # 运行时
+│   ├── runtime_scheduler.h      # DAG 并发调度器
+│   ├── dag_node.h               # DAG 节点
+│   ├── tensor_router.h          # 张量路由表
+│   └── dag_builder.h            # Config → DAG 构建器
+└── versioning/                  # 版本管理 + 检查点
+    ├── version_router.h / model_handler.h / v1_handler.h / v2_handler.h
+    └── checkpoint_io.h          # JSON / YAML / ONNX 三格式检查点
 ```
 
-## 运行时 DAG 并发调度
+## 配置驱动架构
 
-`runtime/runtime_scheduler.{h,cpp}` 的 `RuntimeScheduler` 已将 `build_dag` / `forward` / `backward` 从空壳桩实现为完整的 DAG 并发执行引擎：
+网络结构完全由 JSON 配置定义，connections 表达 DAG 拓扑（含 skip connection）：
 
-- **`build_dag(const Network&)`**：真正编译依赖图，从各 `DAGNode` 的 `dependencies` 构建 `prereq`（前驱）/`dependents`（后继）拓扑结构，校验依赖索引与自依赖，失败时置 `last_error`。
-- **`forward` / `backward`**：触发一次 DAG 执行并 `wait` 完成。
-- **并发模型（非阻塞 Continuation）**：
-  - `CPU_DAG` / `AUTO`：异步入线程池的非阻塞 Continuation——inter-op 执行 `prepare_fn` 后分发 intra-op 子任务，最后一个子任务触发 `on_node_complete`，按权重优先派生就绪的下游节点；
-  - `GPU_SERIAL`：拓扑序串行执行。
-- **`wait()`**：阻塞至全部节点完成。
-- **`last_error()`**：新增公共接口，返回最近一次执行的首个错误。
-- **健壮性**：异常在节点回调内捕获，不导致崩溃；参考了旧分支 `dag_scheduler` 的非阻塞 Continuation 算法但独立实现，不依赖 `bitmap_manager`。
+```json
+{
+  "name": "yolov8n",
+  "operators": [
+    {"type": "conv2d", "name": "stem_conv", "params": {...}},
+    {"type": "c2f", "name": "stage2", "params": {...}},
+    {"type": "sppf", "name": "sppf", "params": {...}},
+    {"type": "upsample", "name": "upsample1", "params": {...}},
+    {"type": "concat", "name": "neck_concat1", "params": {...}},
+    {"type": "detect_head", "name": "detect", "params": {...}}
+  ],
+  "connections": [
+    {"from": "stage4", "to": "neck_concat1"},
+    {"from": "upsample1", "to": "neck_concat1"}
+  ],
+  "loss": {"type": "yolov8", "params": {...}}
+}
+```
+
+训练参数由 C++ 结构体传入（脱离 JSON）：
+
+```cpp
+TrainConfig cfg;
+cfg.epochs = 100;
+cfg.batch_size = 16;
+cfg.log_every = 10;
+
+DAGTrainer trainer;
+trainer.build(config);
+trainer.run(dataset, cfg);
+```
 
 ## 有状态算子契约
 
-算子在 `core/operator.h` 中定义为**有状态可训练模型**，废弃旧的 `forward(input, config)` 签名：
-
 ```cpp
 class OperatorBase {
-public:
-    virtual mylib::result<Tensor> forward(const Tensor& input);              // 前向（用内部参数）
-    virtual mylib::result<Tensor> backward(const Tensor& grad_output);       // 反向（回填参数梯度）
-    virtual const std::vector<Parameter*>& parameters();                     // 参数统一访问
-    virtual mylib::result<void> init_params(std::mt19937& rng);             // 参数初始化
-    virtual std::string type() const;
-    virtual size_t param_count() const;
-    virtual mylib::result<std::string> serialize() const;
-    virtual mylib::result<void> deserialize(const std::string& data);
+    virtual mylib::result<Tensor> forward(const Tensor& input) = 0;
+    virtual mylib::result<Tensor> backward(const Tensor& grad_output) = 0;
+    virtual const std::vector<Parameter*>& parameters() = 0;
+    virtual mylib::result<void> init_params(std::mt19937& rng) = 0;
 };
 ```
 
-- 权重/偏置内建于算子（`Parameter`，含 `grad()`），不再由 config 传入
-- `parameters()` 暴露可训练参数，供 Optimizer 与 CheckpointIO 使用
-- 优化器状态（Adam 的 m/v/t、SGD 动量）由 Optimizer 在**外部 map** 维护，不写入算子
-
-## 训练/推理闭环关键接口
-
-| 组件 | 头文件 | 关键接口 |
-|------|--------|----------|
-| 优化器 | `training/optimizer.h` | `Optimizer`：`add_parameters` / `step` / `zero_grad` / `set_learning_rate`；`OptimizerKind{ SGD, Adam, AdamW }` |
-| 学习率调度 | `training/lr_scheduler.h` | `LRScheduler`：`step(opt, epoch)` / `current_lr()`；`LRSchedulerKind{ None, Step, Cosine, Exponential }` |
-| 训练器 | `training/trainer.h` | `Trainer`：`run(ops, batches)` / `save` / `load`；含梯度积累与 MSE 损失 |
-| 数据集/加载器 | `data/dataset.h` | `Dataset` / `Sample` / `Batch` / `Augmentor` / `DataLoader::load_batches` |
-| NDJSON 数据集 | `data/ndjson_dataset.h` | `NdjsonDataset(path)`（逐行 `{input,target}` 或纯数组两种行格式） |
-| 推理引擎 | `inference/inference_engine.h` | `InferenceEngine`：`forward` / `forward_batch` / `postprocess` / `save` / `load` / `set_training` |
-| 检查点 | `versioning/checkpoint_io.h` | `CheckpointIO`：`save_json/yaml/onnx` / `save` / `load_into`（三格式回环一致） |
-
-## 依赖
-
-- `runtime` 模块：`TypeRegistry`、`result<T>`、`CpuProbe`
-- `nlohmann/json`：JSON 解析（NDJSON / 检查点 JSON）
-- 编译目标并入 `mylib_AI`
+- 权重/偏置内建于算子，不再由 config 传入
+- 复合算子（C2f/SPPF）实现正确的分支拓扑 backward
+- 所有算子通过静态 relay 自动注册到 OperatorRegistry
 
 ## 测试
 
-`tests/ai/neural_network/` 下含 `test_core_interfaces` / `test_operators` / `test_optimizer` / `test_lr_scheduler` / `test_dataset` / `test_trainer` / `test_inference` / `test_checkpoint` / `test_conv2d_op` / `test_bn_op` / `test_yolov8_train` / `test_runtime_scheduler`（加入 6 个 DAG 执行用例后共 23 项全绿：链式拓扑序 / 菱形汇聚顺序 / prepare 与子任务计数 / GPU 串行 / 非法依赖报错）等。
+```bash
+cmake --build build --config Debug --target test_operators
+cmake --build build --config Debug --target test_dag_trainer
+cmake --build build --config Debug --target test_yolov8_e2e
+cmake --build build --config Debug --target test_detect_head
+cmake --build build --config Debug --target test_assigner
+cmake --build build --config Debug --target test_yolov8_loss
+```

@@ -4,6 +4,7 @@
 // 在 init() 时完成检测并缓存结果，供后续 GEMM 路由使用。
 
 #include "AI/neural_network/core/cpu_dispatch.h"
+#include "AI/neural_network/core/aligned_allocator.h"
 #include "runtime/device/cpu_info.hpp"
 #include "message/message.h"
 
@@ -66,6 +67,15 @@ void CPUDispatch::init() {
     // 选择最佳实现
     select_best_impl();
 
+    // 设置 SIMD 对齐值（供 aligned_allocator 使用）
+    if (has_avx512_) {
+        core::set_current_alignment(64);
+    } else if (has_avx2_) {
+        core::set_current_alignment(32);
+    } else {
+        core::set_current_alignment(16);
+    }
+
     initialized_ = true;
 
     // 打印检测结果
@@ -73,7 +83,8 @@ void CPUDispatch::init() {
           cpu_brand_, physical_cores_, hw_threads_);
     print(MES::_inf, "<CPUDispatch> 指令集: SSE2={}, SSE4.2={}, AVX={}, FMA={}, AVX2={}, AVX-512={}",
           has_sse2_, has_sse42_, has_avx_, has_fma_, has_avx2_, has_avx512_);
-    print(MES::_inf, "<CPUDispatch> 最佳 GEMM 实现: {}", gemm_impl_to_string(best_impl_));
+    print(MES::_inf, "<CPUDispatch> 最佳 GEMM 实现: {}, 对齐: {} 字节",
+          gemm_impl_to_string(best_impl_), core::current_alignment());
 }
 
 // ==============================================================================

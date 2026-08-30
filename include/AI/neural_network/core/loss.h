@@ -42,6 +42,12 @@ public:
 
     // 序列化配置
     virtual mylib::result<std::string> serialize_config() const = 0;
+
+    // 格式化最近一次损失值
+    virtual std::string format_loss() const = 0;
+
+protected:
+    float last_value_ = 0.0f;
 };
 
 // 损失函数工厂函数类型

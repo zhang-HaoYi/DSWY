@@ -12,6 +12,15 @@
 | `dense` | 全连接算子 | in_size, out_size, use_bias |
 | `relu` | ReLU 激活函数 | 无 |
 | `sigmoid` | Sigmoid 激活函数 | 无 |
+| `batch_norm` | 批归一化（训练/推理两态） | num_features, epsilon, momentum |
+| `max_pool` | 最大池化 | pool_size, stride, padding |
+| `avg_pool` | 平均池化 | pool_size, stride, padding |
+| `silu` | SiLU 激活函数（yolov8 backbone 用） | 无 |
+| `upsample` | 上采样（nearest / bilinear） | scale_factor, mode |
+| `concat` | 通道拼接（多输入） | dim |
+| `c2f` | YOLOv8 C2f 复合算子 | in_channels, out_channels, n, shortcut |
+| `sppf` | YOLOv8 SPPF 复合算子 | in_channels, out_channels, kernel_size |
+| `detect_head` | YOLOv8 检测头 | in_channels_list, num_classes, reg_max |
 
 ## 卷积算子 (Conv2dOperator)
 
@@ -227,6 +236,313 @@ private:
         "stride": 2
     }
 }
+```
+
+## SiLU 激活函数 (SiluOperator)
+
+SiLU（Sigmoid Linear Unit）激活函数，公式为 `SiLU(x) = x * sigmoid(x)`，是 YOLOv8 backbone 中的标准激活函数。
+
+### 参数
+
+无额外参数。
+
+### 使用示例
+
+```json
+{
+    "type": "silu",
+    "name": "silu1"
+}
+```
+
+### 实现
+
+```cpp
+class SiluOperator : public OperatorBase {
+public:
+    // 前向传播：y = x * sigmoid(x)
+    mylib::result<Tensor> forward(const Tensor& input) override;
+
+    // 反向传播：dx = dy * (sig + y * (1 - sig))
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+
+    std::string type() const override;
+
+private:
+    Tensor cached_sigmoid_;  // 缓存前向 sigmoid(x)
+    Tensor cached_output_;   // 缓存前向输出 y = x * sig
+};
+```
+
+## 上采样算子 (UpsampleOperator)
+
+支持最近邻（nearest）和双线性（bilinear）两种上采样模式，用于 YOLOv8 FPN neck 中的特征图放大。
+
+### 参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `scale_factor` | int | 2 | 上采样倍数 |
+| `mode` | string | "nearest" | 上采样模式："nearest" 或 "bilinear" |
+
+### 使用示例
+
+```json
+{
+    "type": "upsample",
+    "name": "upsample1",
+    "params": {
+        "scale_factor": 2,
+        "mode": "nearest"
+    }
+}
+```
+
+### 实现
+
+```cpp
+class UpsampleOperator : public OperatorBase {
+public:
+    UpsampleOperator();
+    UpsampleOperator(int scale_factor, const std::string& mode = "nearest");
+
+    // 前向传播：nearest 模式下按 scale_factor 上采样
+    mylib::result<Tensor> forward(const Tensor& input) override;
+
+    // 反向传播：nearest 模式下将 scale_factor x scale_factor 块的梯度求和还原
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+
+private:
+    int scale_factor_ = 2;
+    std::string mode_ = "nearest";
+    std::vector<size_t> cached_input_shape_;  // 缓存输入形状供 backward
+};
+```
+
+## 通道拼接算子 (ConcatOperator)
+
+沿指定维度拼接多个输入张量，用于 YOLOv8 FPN neck 中 FPN 特征融合。支持 `forward_multi` / `backward_multi` 多输入接口。
+
+### 参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `dim` | int | 1 | 拼接维度（默认 1 = 通道维） |
+
+### 使用示例
+
+```json
+{
+    "type": "concat",
+    "name": "neck_concat1",
+    "params": {
+        "dim": 1
+    }
+}
+```
+
+### 实现
+
+```cpp
+class ConcatOperator : public OperatorBase {
+public:
+    ConcatOperator();
+    explicit ConcatOperator(int dim);
+
+    // 兼容接口（仅处理第一个输入）
+    mylib::result<Tensor> forward(const Tensor& input) override;
+
+    // 多输入前向：沿 dim 拼接多个输入张量
+    mylib::result<Tensor> forward_multi(const std::vector<Tensor>& inputs);
+
+    // 反向传播：按原尺寸沿 dim split 梯度
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+
+    // 多输出反向：返回所有输入的梯度
+    mylib::result<std::vector<Tensor>> backward_multi(const Tensor& grad_output);
+
+private:
+    int dim_ = 1;
+    std::vector<size_t> cached_split_sizes_;  // 各输入在 dim 维的大小
+};
+```
+
+## 复合算子基类 (CompositeOperator)
+
+复合算子基类，管理子算子链并提供默认的按序 forward 和逆序 backward。C2f、SPPF、DetectHead 均继承此类。
+
+### 设计说明
+
+- 子类在 `setup()` 中通过 `add_sub_operator` / `create_sub` 构建子算子链
+- `parameters()` 递归收集所有子算子的参数（首次调用时缓存）
+- 复合算子不直接序列化（`serialize` / `deserialize` 返回 failure）
+
+```cpp
+class CompositeOperator : public OperatorBase {
+public:
+    // 默认 forward：按序执行子算子链
+    mylib::result<Tensor> forward(const Tensor& input) override;
+    // 默认 backward：逆序执行子算子链
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+    // 递归收集所有子算子参数
+    const std::vector<Parameter*>& parameters() override;
+
+protected:
+    void add_sub_operator(std::shared_ptr<OperatorBase> op);
+    mylib::result<std::shared_ptr<OperatorBase>> create_sub(
+        const std::string& type, const OperatorConfig& config);
+};
+```
+
+## C2f 复合算子 (C2fOperator)
+
+YOLOv8 C2f 模块，结构为：`cv1(1x1 Conv+BN+SiLU) → chunk(2) → n × Bottleneck(带可选 shortcut) → concat → cv2(1x1 Conv+BN+SiLU)`。是 YOLOv8 backbone 和 neck 中的核心模块。
+
+### 参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `in_channels` | int | - | 输入通道数 |
+| `out_channels` | int | - | 输出通道数 |
+| `n` | int | - | Bottleneck 数量 |
+| `shortcut` | bool | true | 是否使用残差连接 |
+
+### 使用示例
+
+```json
+{
+    "type": "c2f",
+    "name": "stage2",
+    "params": {
+        "in_channels": 32,
+        "out_channels": 32,
+        "n": 1,
+        "shortcut": true
+    }
+}
+```
+
+### 实现
+
+```cpp
+class C2fOperator : public CompositeOperator {
+public:
+    mylib::result<void> setup(const OperatorConfig& config);
+    mylib::result<Tensor> forward(const Tensor& input) override;
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+
+private:
+    // cv1 = Conv2d + BN + SiLU
+    std::vector<std::shared_ptr<OperatorBase>> cv1_ops_;
+    // n 个 Bottleneck，每个 = Conv2d + BN + SiLU + Conv2d + BN + SiLU
+    std::vector<std::vector<std::shared_ptr<OperatorBase>>> bottleneck_ops_;
+    // cv2 = Conv2d + BN + SiLU
+    std::vector<std::shared_ptr<OperatorBase>> cv2_ops_;
+};
+```
+
+## SPPF 复合算子 (SPPFOperator)
+
+YOLOv8 SPPF（Spatial Pyramid Pooling - Fast）模块。结构为：`cv1(1x1 Conv+BN+SiLU) → 3 × MaxPool → concat → cv2(1x1 Conv+BN+SiLU)`。通过多尺度最大池化捕获不同尺度的上下文信息。
+
+### 参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `in_channels` | int | - | 输入通道数 |
+| `out_channels` | int | - | 输出通道数 |
+| `kernel_size` | int | 5 | MaxPool 窗口大小 |
+
+### 使用示例
+
+```json
+{
+    "type": "sppf",
+    "name": "sppf",
+    "params": {
+        "in_channels": 256,
+        "out_channels": 128,
+        "kernel_size": 5
+    }
+}
+```
+
+### 实现
+
+```cpp
+class SPPFOperator : public CompositeOperator {
+public:
+    mylib::result<void> setup(const OperatorConfig& config);
+    mylib::result<Tensor> forward(const Tensor& input) override;
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+
+private:
+    // cv1: Conv + BN + SiLU
+    // mp1, mp2, mp3: MaxPool2d(kernel_size, stride=1, padding=kernel_size/2)
+    // cv2: Conv + BN + SiLU
+};
+```
+
+### Forward 逻辑
+
+```
+x0 = cv1(input)
+x1 = mp1(x0), x2 = mp2(x1), x3 = mp3(x2)
+output = cv2(cat([x0, x1, x2, x3]))
+```
+
+## YOLOv8 检测头 (DetectHeadOperator)
+
+YOLOv8 检测头复合算子，管理 3 个分类头（cls_heads）和 3 个回归头（reg_heads），均为 1x1 Conv2d。训练模式 `forward_multi` 返回原始 logits（cls + reg 拼接）；推理模式提供 `dfl_decode` 和 `nms` 静态方法。
+
+### 参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `in_channels_list` | int[] | - | 各尺度输入通道数（如 [64, 128, 256]） |
+| `num_classes` | int | - | 类别数（如 80） |
+| `reg_max` | int | 16 | DFL 回归分布维度 |
+
+### 使用示例
+
+```json
+{
+    "type": "detect_head",
+    "name": "detect",
+    "params": {
+        "in_channels_list": [64, 128, 256],
+        "num_classes": 80,
+        "reg_max": 16
+    }
+}
+```
+
+### 实现
+
+```cpp
+class DetectHeadOperator : public CompositeOperator {
+public:
+    mylib::result<void> setup(const OperatorConfig& config);
+
+    // 训练模式：返回所有尺度的 cls/reg 原始 logits
+    mylib::result<Tensor> forward_multi(const std::vector<Tensor>& inputs);
+
+    // 推理辅助方法
+    static std::vector<float> dfl_decode(
+        const std::vector<float>& distribution, int reg_max);
+    static std::vector<Detection> nms(
+        const std::vector<Detection>& detections, float iou_threshold);
+
+    struct Detection {
+        float cx, cy, w, h;
+        int class_id;
+        float score;
+    };
+
+private:
+    std::vector<std::shared_ptr<Conv2dOperator>> cls_heads_;  // 分类头
+    std::vector<std::shared_ptr<Conv2dOperator>> reg_heads_;  // 回归头
+};
 ```
 
 ## 添加自定义算子

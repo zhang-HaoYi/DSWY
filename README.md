@@ -234,7 +234,7 @@ cmake --preset x64-debug-manifest
 |------|------|--------|------|
 | [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考、SSE 解析器（4 格式自动识别）、LRU+TTL+磁盘持久化缓存、多后端并发池 | STATIC | [docs](docs/ai/client/) |
 | [AI/network](include/AI/network/README.md) | 神经网络框架：训练/推理、GPU 加速（7 种 backward 着色器）、YOLOv8 兼容层、GGUF 解析、强化学习、AI 黑盒推理框架（`AI::inference`，见 [推理头文件](include/AI/inference/inference.h)） | STATIC | [docs](docs/ai/network/) |
-| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络框架（模块化，替代 AI/network）：核心/注册表/算子/运行时/GEMM 优化，并新增**训练/推理框架**——Tensor 增强（梯度/reshape/逐元素与归约）、有状态算子（forward(input)/backward(grad_output)）、Parameter 容器、Optimizer（SGD/Adam/AdamW）、LRScheduler、Trainer、DataLoader + NDJSON 数据集、InferenceEngine、CheckpointIO（JSON/YAML/ONNX 三格式）；（2026-08-29）**运行时 DAG 并发调度已落地**，RuntimeScheduler 的 `build_dag`/`forward`/`backward` 实现为 DAG 并发执行引擎（非阻塞 Continuation + GPU_SERIAL，参考旧 dag_scheduler 独立实现，新增 `last_error()`，23 项测试全绿） | STATIC | [docs](docs/开发手册/ai/neural_network/) |
+| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络框架（模块化，配置驱动）：13 种注册算子（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）、YoloV8 联合损失（CIoU+BCE+DFL）、DAG 构建器（connections→拓扑序+张量路由）、DAGTrainer（按 connections 拓扑执行前向/反向，支持 skip connection）、TaskAlignedAssigner 目标分配、Optimizer（SGD/Adam/AdamW）、LRScheduler、DataLoader + DetectDataset（COCO 多框 target）、InferenceEngine DAG 模式+DFL decode+NMS、CheckpointIO（JSON/YAML/ONNX）、YOLOv8n/s/m/l/x 预设配置、VersionRouter + V1/V2 Handler | STATIC | [docs](docs/开发手册/ai/neural_network/) |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
 | [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端，多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
 

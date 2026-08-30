@@ -48,6 +48,16 @@ mylib_add_executable(
 add_test(NAME test_loss_registry COMMAND test_loss_registry)
 
 # ------------------------------------------------------------------------------
+# 目标分配器测试（AssignerRegistry + TaskAlignedAssigner）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_assigner
+    SOURCES test_assigner.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_assigner COMMAND test_assigner)
+
+# ------------------------------------------------------------------------------
 # 配置解析器测试（需要 nlohmann/json + config_parser.cpp）
 # 编译 config_parser.cpp 源码并链接 nlohmann_json
 # ------------------------------------------------------------------------------
@@ -166,6 +176,16 @@ mylib_add_executable(
 add_test(NAME test_runtime_scheduler COMMAND test_runtime_scheduler)
 
 # ------------------------------------------------------------------------------
+# DAG构建器测试（DAGBuilder：拓扑排序 + 算子创建 + DAGNode构建 + 环检测）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_dag_builder
+    SOURCES test_dag_builder.cpp
+    DEPENDS debug_test AI
+)
+add_test(NAME test_dag_builder COMMAND test_dag_builder)
+
+# ------------------------------------------------------------------------------
 # GEMM 核心组件测试（各 SIMD 实现正确性 + 自动路由 + 性能对比）
 # 依赖 AI 库（包含 gemm.cpp、cpu_dispatch.cpp）和 debug_test 框架
 # ------------------------------------------------------------------------------
@@ -218,6 +238,16 @@ mylib_add_executable(
 add_test(NAME test_trainer COMMAND test_trainer)
 
 # ------------------------------------------------------------------------------
+# DAG 训练器端到端测试（DAGTrainer：build DAG + Conv→BN→ReLU 训练 + 损失验证）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_dag_trainer
+    SOURCES test_dag_trainer.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_dag_trainer COMMAND test_dag_trainer)
+
+# ------------------------------------------------------------------------------
 # YOLOv8 检测损失测试（CiouLoss / DflLoss：前向 + 梯度有限差分 + Trainer 配置驱动）
 # 依赖 AI 库（含 loss_operators.cpp 的实现与注册）
 # ------------------------------------------------------------------------------
@@ -229,6 +259,17 @@ mylib_add_executable(
 add_test(NAME test_detection_loss COMMAND test_detection_loss)
 
 # ------------------------------------------------------------------------------
+# Yolov8Loss 联合损失测试（format_loss / type / serialize / compute / gradient）
+# 依赖 AI 库（含 yolov8_loss.cpp 的实现与注册）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_loss
+    SOURCES test_yolov8_loss.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_yolov8_loss COMMAND test_yolov8_loss)
+
+# ------------------------------------------------------------------------------
 # 推理引擎测试（InferenceEngine：前向/批处理/postprocess/保存加载）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
@@ -237,6 +278,17 @@ mylib_add_executable(
     DEPENDS AI debug_test
 )
 add_test(NAME test_inference COMMAND test_inference)
+
+# ------------------------------------------------------------------------------
+# DetectHeadOperator 检测头复合算子测试
+# 验证 forward_multi、dfl_decode、nms、setup 等功能
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_detect_head
+    SOURCES test_detect_head.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_detect_head COMMAND test_detect_head)
 
 # ------------------------------------------------------------------------------
 # 检查点三格式回环一致性测试（CheckpointIO：json/yaml/onnx）
@@ -275,6 +327,27 @@ mylib_add_executable(
 add_test(NAME test_yolov8_train COMMAND test_yolov8_train)
 
 # ------------------------------------------------------------------------------
+# YOLOv8-S 配置驱动端到端测试（ConfigParser + NetworkBuilder + OperatorRegistry + 前向传播）
+# 验证 yolov8s_config.json 解析、网络构建、算子注册和算子链前向传播
+# 依赖 nlohmann/json 解析配置 + config_parser.cpp + basic_network.cpp + network_builder.cpp
+# ------------------------------------------------------------------------------
+if(nlohmann_json_FOUND)
+    mylib_add_executable(
+        NAME test_yolov8_config
+        SOURCES
+            test_yolov8_config.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/config/config_parser.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/basic/basic_network.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/builder/network_builder.cpp
+        DEPENDS debug_test AI
+    )
+    target_link_libraries(test_yolov8_config PRIVATE nlohmann_json::nlohmann_json)
+    target_include_directories(test_yolov8_config PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_definitions(test_yolov8_config PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    add_test(NAME test_yolov8_config COMMAND test_yolov8_config)
+endif()
+
+# ------------------------------------------------------------------------------
 # 单图过拟合测试（真实检测数据集：NDJSON→COCO 缓存 + DetectDataset 懒加载 + 密度网络）
 # 说明：
 # - 经 ndjson_converter::load_or_convert 命中旧分支已有缓存（共享 res/datasets）
@@ -294,3 +367,26 @@ set_target_properties(test_overfit_single_image PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>"
 )
 add_test(NAME test_overfit_single_image COMMAND test_overfit_single_image)
+
+# ------------------------------------------------------------------------------
+# YOLOv8 端到端测试（ConfigParser + DAGBuilder + TensorRouter + DAGTrainer + InferenceEngine）
+# 验证完整流水线：解析 YOLOv8n/s/m/l/x 配置（含 connections）→ 构建 DAG → 路由验证 → 训练构建 → 前向验证
+# 依赖 AI 库（含 config_parser、dag_builder、tensor_router、dag_trainer、inference_engine、全部算子）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_e2e
+    SOURCES test_yolov8_e2e.cpp
+    DEPENDS AI debug_test
+)
+add_test(NAME test_yolov8_e2e COMMAND test_yolov8_e2e)
+
+# ------------------------------------------------------------------------------
+# YOLOv8 真实数据集训练流水线验证（NDJSON→DetectDataset→DAGBuilder→DAGTrainer→训练循环）
+# 使用小型检测数据集做 smoke test，验证管道不崩溃、损失可计算
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_real_train
+    SOURCES test_yolov8_real_train.cpp
+    DEPENDS AI debug_test parser
+)
+add_test(NAME test_yolov8_real_train COMMAND test_yolov8_real_train)

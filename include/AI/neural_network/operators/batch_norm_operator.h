@@ -38,12 +38,12 @@ public:
     bool training() const { return training_; }
 
     // 运行统计访问：供推理复现（从训练链拷贝 running 均值/方差后切换推理态）
-    const std::vector<float>& running_mean() const { return running_mean_; }
-    const std::vector<float>& running_var() const { return running_var_; }
+    const core::aligned_vector<float>& running_mean() const { return running_mean_; }
+    const core::aligned_vector<float>& running_var() const { return running_var_; }
 
     // 覆盖 running 统计（长度须与特征数一致）
-    mylib::result<void> set_running(const std::vector<float>& mean,
-                                    const std::vector<float>& var) {
+    mylib::result<void> set_running(const core::aligned_vector<float>& mean,
+                                    const core::aligned_vector<float>& var) {
         if (mean.size() != num_features_ || var.size() != num_features_) {
             return mylib::result<void>::failure(
                 mylib::error_code::invalid_argument,
@@ -83,8 +83,8 @@ private:
     std::vector<Parameter*> parameters_;    // 参数指针列表
 
     // 推理统计（非可训练存储）
-    std::vector<float> running_mean_;       // [C]
-    std::vector<float> running_var_;        // [C]
+    core::aligned_vector<float> running_mean_;       // [C]
+    core::aligned_vector<float> running_var_;        // [C]
 
     bool training_ = true;                  // 训练模式开关
     float momentum_ = 0.1f;                 // running 统计更新动量
@@ -92,7 +92,7 @@ private:
 
     // 反向缓存
     Tensor cached_xhat_;                    // 归一化后的输入（与输入同形状）
-    std::vector<float> cached_inv_std_;     // 每通道 1/sqrt(var+eps)
+    core::aligned_vector<float> cached_inv_std_;     // 每通道 1/sqrt(var+eps)
 };
 
 } // namespace AI::neural_network::operators

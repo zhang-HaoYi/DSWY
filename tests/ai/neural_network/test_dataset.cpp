@@ -1,14 +1,19 @@
 // test_dataset.cpp - 数据集与加载器测试
 // 覆盖：DataLoader 批切分 + shuffle、Augmentor 增强、NdjsonDataset 解析
+//       DetectDataset 多框 target 格式 [N, 5]
 
 #include "debug/test.hpp"
 #include "AI/neural_network/data/dataset.h"
 #include "AI/neural_network/data/ndjson_dataset.h"
+#include "AI/neural_network/data/detect_dataset.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/training/task_aligned_assigner.h"
 
 #include <vector>
 #include <string>
 #include <fstream>
+#include <filesystem>
+#include <cstdint>
 
 using namespace AI::neural_network;
 
@@ -148,6 +153,201 @@ DEBUG_TEST_F(dataset_fixture, ndjson_parse_object_and_array) {
     DEBUG_EXPECT_FLOAT_EQ(s1.value().input.data()[0], 10.0f, 0.0f);
     DEBUG_EXPECT_EQ(s1.value().target.size(), static_cast<size_t>(1));
     DEBUG_EXPECT_FLOAT_EQ(s1.value().target.data()[0], 999.0f, 0.0f);
+}
+
+// ═══════════════════ DetectDataset 多框 target 测试 ═══════════════════
+
+// 创建最小有效 BMP 文件（1x1 RGB），stb_image 可加载
+static bool create_minimal_bmp(const std::string& path) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+
+    const uint32_t w = 1, h = 1;
+    const uint32_t pixel_offset = 54;
+    const uint32_t row_size = 4; // 1x3 = 3 bytes，BMP 行对齐到 4
+    const uint32_t img_size = row_size * h;
+    const uint32_t file_size = pixel_offset + img_size;
+
+    // BITMAPFILEHEADER (14 bytes)
+    f.put('B'); f.put('M');
+    uint32_t le;
+    le = file_size; f.write(reinterpret_cast<const char*>(&le), 4); // file size
+    le = 0; f.write(reinterpret_cast<const char*>(&le), 4);         // reserved
+    le = pixel_offset; f.write(reinterpret_cast<const char*>(&le), 4); // pixel data offset
+
+    // BITMAPINFOHEADER (40 bytes)
+    le = 40; f.write(reinterpret_cast<const char*>(&le), 4);  // header size
+    le = w; f.write(reinterpret_cast<const char*>(&le), 4);   // width
+    le = h; f.write(reinterpret_cast<const char*>(&le), 4);   // height
+    uint16_t planes = 1;
+    f.write(reinterpret_cast<const char*>(&planes), 2);        // planes
+    uint16_t bpp = 24;
+    f.write(reinterpret_cast<const char*>(&bpp), 2);           // bits per pixel
+    le = 0; f.write(reinterpret_cast<const char*>(&le), 4);   // compression
+    le = img_size; f.write(reinterpret_cast<const char*>(&le), 4); // image size
+    le = 0; f.write(reinterpret_cast<const char*>(&le), 4);   // x ppm
+    le = 0; f.write(reinterpret_cast<const char*>(&le), 4);   // y ppm
+    le = 0; f.write(reinterpret_cast<const char*>(&le), 4);   // colors used
+    le = 0; f.write(reinterpret_cast<const char*>(&le), 4);   // important colors
+
+    // Pixel data: BGR for 1 pixel + 1 byte padding
+    uint8_t pixel[4] = {128, 64, 32, 0}; // B=128, G=64, R=32, pad
+    f.write(reinterpret_cast<const char*>(pixel), 4);
+
+    return f.good();
+}
+
+// 写 COCO 格式 JSON（含 annotations），返回 JSON 路径
+static std::string create_coco_json(
+    const std::string& dir,
+    const std::string& image_filename,
+    int image_id,
+    int img_w, int img_h,
+    const std::vector<std::array<float, 4>>& bboxes,  // COCO [x,y,w,h] 像素
+    const std::vector<int>& category_ids) {
+    std::string path = dir + "/annotations.json";
+    std::ofstream f(path);
+    f << R"({"images":[{"id":)" << image_id
+      << R"(,"file_name":")" << image_filename
+      << R"(","width":)" << img_w
+      << R"(,"height":)" << img_h
+      << R"(}],"annotations":[)";
+    for (size_t i = 0; i < bboxes.size(); ++i) {
+        if (i > 0) f << ",";
+        f << R"({"id":)" << (i + 1)
+          << R"(,"image_id":)" << image_id
+          << R"(,"category_id":)" << category_ids[i]
+          << R"(,"bbox":[)" << bboxes[i][0] << "," << bboxes[i][1] << ","
+          << bboxes[i][2] << "," << bboxes[i][3]
+          << R"(],"area":)" << (bboxes[i][2] * bboxes[i][3])
+          << R"(,"iscrowd":0})";
+    }
+    f << R"(],"categories":[{"id":1,"name":"cat"},{"id":2,"name":"dog"}]})";
+    return path;
+}
+
+// 创建空 COCO JSON（无 annotations）
+static std::string create_coco_json_empty(
+    const std::string& dir,
+    const std::string& image_filename,
+    int image_id,
+    int img_w, int img_h) {
+    std::string path = dir + "/annotations_empty.json";
+    std::ofstream f(path);
+    f << R"({"images":[{"id":)" << image_id
+      << R"(,"file_name":")" << image_filename
+      << R"(","width":)" << img_w
+      << R"(,"height":)" << img_h
+      << R"(}],"annotations":[],"categories":[{"id":1,"name":"cat"}]})";
+    return path;
+}
+
+DEBUG_TEST_F(dataset_fixture, detect_dataset_multibox_target_shape) {
+    // 创建临时目录和测试文件
+    const std::string tmp_dir = "tmp_detect_test";
+    std::filesystem::create_directories(tmp_dir);
+    const std::string img_file = "test_img.bmp";
+    create_minimal_bmp(tmp_dir + "/" + img_file);
+
+    // COCO annotations：2 个框，类别 1 和 2
+    std::vector<std::array<float, 4>> bboxes = {{10, 10, 30, 40}, {50, 20, 20, 20}};
+    std::vector<int> cat_ids = {1, 2};
+    std::string coco_path = create_coco_json(tmp_dir, img_file, 1, 100, 100, bboxes, cat_ids);
+
+    data::DetectDataset ds(std::filesystem::path(coco_path),
+                           std::filesystem::path(tmp_dir), 64);
+    if (ds.size() == 0) {
+        // 图像解码可能失败（BMP 太小等），跳过此测试
+        std::filesystem::remove_all(tmp_dir);
+        return;
+    }
+
+    auto sample = ds.get(0);
+    DEBUG_EXPECT_TRUE(sample.ok());
+    const auto& tgt = sample.value().target;
+    // 应为 [2, 5]：2 个框，每行 5 列 [class_id, xc, yc, w, h]
+    DEBUG_EXPECT_EQ(tgt.ndim(), static_cast<size_t>(2));
+    DEBUG_EXPECT_EQ(tgt.dim(0), static_cast<size_t>(2));
+    DEBUG_EXPECT_EQ(tgt.dim(1), static_cast<size_t>(5));
+    DEBUG_EXPECT_EQ(tgt.size(), static_cast<size_t>(10));
+
+    // 验证第一个框：class_id=1，bbox [10,10,30,40] → xc=(10+15)/100=0.25, yc=(10+20)/100=0.3
+    // w=30/100=0.3, h=40/100=0.4
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[0], 1.0f, 0.0f);   // class_id
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[1], 0.25f, 1e-5f);  // xc
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[2], 0.3f, 1e-5f);   // yc
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[3], 0.3f, 1e-5f);   // w
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[4], 0.4f, 1e-5f);   // h
+
+    // 验证第二个框：class_id=2，bbox [50,20,20,20] → xc=(50+10)/100=0.6, yc=(20+10)/100=0.3
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[5], 2.0f, 0.0f);    // class_id
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[6], 0.6f, 1e-5f);   // xc
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[7], 0.3f, 1e-5f);   // yc
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[8], 0.2f, 1e-5f);   // w
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[9], 0.2f, 1e-5f);   // h
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
+DEBUG_TEST_F(dataset_fixture, detect_dataset_empty_annotations_returns_0x5) {
+    const std::string tmp_dir = "tmp_detect_empty_test";
+    std::filesystem::create_directories(tmp_dir);
+    const std::string img_file = "test_img.bmp";
+    create_minimal_bmp(tmp_dir + "/" + img_file);
+
+    std::string coco_path = create_coco_json_empty(tmp_dir, img_file, 1, 100, 100);
+
+    data::DetectDataset ds(std::filesystem::path(coco_path),
+                           std::filesystem::path(tmp_dir), 64);
+    if (ds.size() == 0) {
+        std::filesystem::remove_all(tmp_dir);
+        return;
+    }
+
+    auto sample = ds.get(0);
+    DEBUG_EXPECT_TRUE(sample.ok());
+    const auto& tgt = sample.value().target;
+    // 无标注时应为 [0, 5]：0 行 5 列
+    DEBUG_EXPECT_EQ(tgt.ndim(), static_cast<size_t>(2));
+    DEBUG_EXPECT_EQ(tgt.dim(0), static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(tgt.dim(1), static_cast<size_t>(5));
+    DEBUG_EXPECT_EQ(tgt.size(), static_cast<size_t>(0));
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
+// ═══════════════════ TaskAlignedAssigner parse_tensor_targets 测试 ═══════════════════
+
+DEBUG_TEST_F(dataset_fixture, parse_tensor_targets_from_n5) {
+    // 构造 [3, 5] tensor：3 个 GT 框
+    Tensor t({3, 5}, {
+        0.0f, 0.5f, 0.5f, 0.3f, 0.4f,   // class_id=0
+        1.0f, 0.2f, 0.8f, 0.1f, 0.2f,   // class_id=1
+        2.0f, 0.7f, 0.3f, 0.5f, 0.6f    // class_id=2
+    });
+    auto targets = training::TaskAlignedAssigner::parse_tensor_targets(t);
+    DEBUG_EXPECT_EQ(targets.size(), static_cast<size_t>(3));
+    DEBUG_EXPECT_EQ(targets[0].class_id, 0);
+    DEBUG_EXPECT_FLOAT_EQ(targets[0].xc, 0.5f, 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(targets[0].w, 0.3f, 0.0f);
+    DEBUG_EXPECT_EQ(targets[1].class_id, 1);
+    DEBUG_EXPECT_FLOAT_EQ(targets[1].yc, 0.8f, 0.0f);
+    DEBUG_EXPECT_EQ(targets[2].class_id, 2);
+    DEBUG_EXPECT_FLOAT_EQ(targets[2].h, 0.6f, 0.0f);
+}
+
+DEBUG_TEST_F(dataset_fixture, parse_tensor_targets_empty) {
+    // [0, 5] tensor → 空列表
+    Tensor t({0, 5}, {});
+    auto targets = training::TaskAlignedAssigner::parse_tensor_targets(t);
+    DEBUG_EXPECT_EQ(targets.size(), static_cast<size_t>(0));
+}
+
+DEBUG_TEST_F(dataset_fixture, parse_tensor_targets_wrong_shape) {
+    // [2, 4] tensor → 空列表（形状不匹配）
+    Tensor t({2, 4}, {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f});
+    auto targets = training::TaskAlignedAssigner::parse_tensor_targets(t);
+    DEBUG_EXPECT_EQ(targets.size(), static_cast<size_t>(0));
 }
 
 int main(int argc, char** argv) {

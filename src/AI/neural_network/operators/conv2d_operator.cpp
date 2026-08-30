@@ -135,8 +135,8 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
     int N = Hout * Wout;
     int K = static_cast<int>(cnk);
 
-    // 输出缓冲 [Cout, Hout*Wout]
-    std::vector<float> out_buf(static_cast<size_t>(M) * static_cast<size_t>(N), 0.0f);
+    // 输出缓冲 [Cout, Hout*Wout]（对齐分配，供 GEMM 使用）
+    core::aligned_vector<float> out_buf(static_cast<size_t>(M) * static_cast<size_t>(N), 0.0f);
 
     // core::gemm 计算 out = W * col + bias（C = alpha*A*B + beta*C）
     auto gr = core::gemm(M, N, K,
@@ -187,7 +187,7 @@ mylib::result<Tensor> Conv2dOperator::backward(const Tensor& grad_output) {
     const float* Wmat = weight_.value().data(); // [Cout, Cin*k*k]
 
     // ---- 计算 db：沿空间求和 ----
-    std::vector<float> db(out_channels_, 0.0f);
+    core::aligned_vector<float> db(out_channels_, 0.0f);
     for (int co = 0; co < M; ++co) {
         float sum = 0.0f;
         for (int n = 0; n < N; ++n) {
@@ -198,14 +198,14 @@ mylib::result<Tensor> Conv2dOperator::backward(const Tensor& grad_output) {
 
     // ---- 计算 dw = grad * col^T，形状 [Cout, Cin*k*k] ----
     // 先构造 col^T：[Hout*Wout, Cin*k*k]
-    std::vector<float> colT(static_cast<size_t>(N) * static_cast<size_t>(K), 0.0f);
+    core::aligned_vector<float> colT(static_cast<size_t>(N) * static_cast<size_t>(K), 0.0f);
     for (int r = 0; r < K; ++r) {
         for (int sp = 0; sp < N; ++sp) {
             colT[sp * K + r] = col[r * N + sp];
         }
     }
     // gemm: dw[M,K] = grad[M,N] * colT[N,K]
-    std::vector<float> dw(static_cast<size_t>(M) * static_cast<size_t>(K), 0.0f);
+    core::aligned_vector<float> dw(static_cast<size_t>(M) * static_cast<size_t>(K), 0.0f);
     auto gr_dw = core::gemm(M, K, N,
                             grad, N,           // A: [Cout, Hout*Wout], lda=N
                             colT.data(), K,    // B: [Hout*Wout, Cin*k*k], ldb=K
@@ -218,14 +218,14 @@ mylib::result<Tensor> Conv2dOperator::backward(const Tensor& grad_output) {
 
     // ---- 计算 grad_col = W^T * grad，形状 [Cin*k*k, Hout*Wout] ----
     // 构造 W^T：[Cin*k*k, Cout]
-    std::vector<float> Wt(static_cast<size_t>(K) * static_cast<size_t>(M), 0.0f);
+    core::aligned_vector<float> Wt(static_cast<size_t>(K) * static_cast<size_t>(M), 0.0f);
     for (int co = 0; co < M; ++co) {
         for (int r = 0; r < K; ++r) {
             Wt[r * M + co] = Wmat[co * K + r];
         }
     }
     // gemm: grad_col[K,N] = Wt[K,M] * grad[M,N]
-    std::vector<float> grad_col(static_cast<size_t>(K) * static_cast<size_t>(N), 0.0f);
+    core::aligned_vector<float> grad_col(static_cast<size_t>(K) * static_cast<size_t>(N), 0.0f);
     auto gr_dx = core::gemm(K, N, M,
                             Wt.data(), M,      // A: [Cin*k*k, Cout], lda=M
                             grad, N,           // B: [Cout, Hout*Wout], ldb=N

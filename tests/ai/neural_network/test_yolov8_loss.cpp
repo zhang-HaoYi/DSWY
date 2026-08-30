@@ -1,0 +1,233 @@
+// test_yolov8_loss.cpp - Yolov8Loss 联合损失函数单元测试
+// 验证：
+//   - format_loss 输出包含 "box=" "cls=" "dfl="
+//   - type() 返回 "yolov8"
+//   - serialize/deserialize
+//   - compute 返回有限正数
+//   - gradient 返回有限值
+//   - setup() 读取参数
+//   - 注册表可创建
+
+#include "debug/test.hpp"
+#include "AI/neural_network/loss/yolov8_loss.h"
+#include "AI/neural_network/registry/loss_registry.h"
+#include "AI/neural_network/core/tensor.h"
+
+#include <string>
+#include <memory>
+#include <vector>
+#include <cmath>
+
+using namespace AI::neural_network;
+using namespace AI::neural_network::loss;
+
+class yolov8_loss_fixture : public debug::test::test_fixture {
+protected:
+    void set_up() override {}
+    void tear_down() override {}
+};
+
+// ═══════════════════ format_loss 输出 ═══════════════════
+
+DEBUG_TEST_F(yolov8_loss_fixture, format_loss_contains_parts) {
+    Yolov8Loss loss;
+    // 先调用 compute 以设置 last_* 值
+    Tensor pred({8}, {1.0f, 2.0f, 3.0f, 4.0f, 0.5f, 0.6f, 0.7f, 0.8f});
+    Tensor target({8}, {1.1f, 2.1f, 3.1f, 4.1f, 0.6f, 0.5f, 0.8f, 0.7f});
+    auto r = loss.compute(pred, target);
+    // compute 可能因子损失不匹配失败，但 format_loss 仍应包含所需子串
+    std::string formatted = loss.format_loss();
+
+    // 验证包含 "box=" "cls=" "dfl="
+    DEBUG_EXPECT_TRUE(formatted.find("box=") != std::string::npos);
+    DEBUG_EXPECT_TRUE(formatted.find("cls=") != std::string::npos);
+    DEBUG_EXPECT_TRUE(formatted.find("dfl=") != std::string::npos);
+}
+
+// ═══════════════════ type() 返回 "yolov8" ═══════════════════
+
+DEBUG_TEST_F(yolov8_loss_fixture, type_returns_yolov8) {
+    Yolov8Loss loss;
+    DEBUG_EXPECT_STREQ(loss.type().c_str(), "yolov8");
+}
+
+// ═══════════════════ serialize_config ═══════════════════
+
+DEBUG_TEST_F(yolov8_loss_fixture, serialize_config_contains_type) {
+    Yolov8Loss loss;
+    auto result = loss.serialize_config();
+    DEBUG_EXPECT_TRUE(result.ok());
+    std::string json = result.value();
+    // 应包含 type: yolov8
+    DEBUG_EXPECT_TRUE(json.find("yolov8") != std::string::npos);
+    // 应包含权重
+    DEBUG_EXPECT_TRUE(json.find("box_weight") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("cls_weight") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("dfl_weight") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("balance") != std::string::npos);
+}
+
+// ═══════════════════ setup 读取参数 ═══════════════════
+
+DEBUG_TEST_F(yolov8_loss_fixture, setup_reads_params) {
+    Yolov8Loss loss;
+    std::map<std::string, std::any> params;
+    params["box_weight"] = 10.0f;
+    params["cls_weight"] = 1.0f;
+    params["dfl_weight"] = 2.0f;
+    std::vector<float> bal = {3.0f, 0.5f};
+    params["balance"] = bal;
+
+    auto r = loss.setup(params);
+    DEBUG_EXPECT_TRUE(r.ok());
+
+    // 序列化验证参数已更新
+    auto ser = loss.serialize_config();
+    DEBUG_EXPECT_TRUE(ser.ok());
+    std::string json = ser.value();
+    // box_weight=10 应出现在序列化中（MSVC std::to_string(10.0f) -> "10.000000"）
+    DEBUG_EXPECT_TRUE(json.find("10") != std::string::npos);
+}
+
+// ═══════════════════ compute 返回有限值 ═══════════════════
+
+DEBUG_TEST_F(yolov8_loss_fixture, compute_returns_finite) {
+    Yolov8Loss loss;
+    // 简化实现中 pred/target 同时传给 CIoU/BCE/DFL 三个子损失
+    // 使用 [0,1] 范围值保证 BCE 有效（CIoU 也可处理小坐标值）
+    Tensor pred({8}, {0.50f, 0.60f, 0.40f, 0.30f, 0.50f, 0.70f, 0.30f, 0.80f});
+    Tensor target({8}, {0.52f, 0.61f, 0.42f, 0.32f, 0.60f, 0.50f, 0.40f, 0.70f});
+    auto r = loss.compute(pred, target);
+    DEBUG_EXPECT_TRUE(r.ok());
+    DEBUG_EXPECT_TRUE(std::isfinite(r.value()));
+    // 损失应为非负数
+    DEBUG_EXPECT_TRUE(r.value() >= 0.0f);
+}
+
+// ═══════════════════ gradient 返回有限值 ═══════════════════
+
+DEBUG_TEST_F(yolov8_loss_fixture, gradient_returns_finite) {
+    Yolov8Loss loss;
+    Tensor pred({8}, {0.50f, 0.60f, 0.40f, 0.30f, 0.50f, 0.70f, 0.30f, 0.80f});
+    Tensor target({8}, {0.52f, 0.61f, 0.42f, 0.32f, 0.60f, 0.50f, 0.40f, 0.70f});
+    auto g = loss.gradient(pred, target);
+    DEBUG_EXPECT_TRUE(g.ok());
+    DEBUG_EXPECT_EQ(g.value().size(), pred.size());
+    // 每个梯度值应为有限数
+    for (size_t i = 0; i < g.value().size(); ++i) {
+        DEBUG_EXPECT_TRUE(std::isfinite(g.value().values()[i]));
+    }
+}
+
+// ═══════════════════ 注册表可创建 ═══════════════════
+
+DEBUG_TEST_F(yolov8_loss_fixture, registry_can_create) {
+    // 检查 yolov8 是否已注册（由 yolov8_loss.cpp 的静态初始化注册）
+    DEBUG_EXPECT_TRUE(registry::LossRegistry::is_registered("yolov8"));
+
+    auto result = registry::LossRegistry::create("yolov8");
+    DEBUG_EXPECT_TRUE(result.ok());
+    DEBUG_EXPECT_STREQ(result.value()->type().c_str(), "yolov8");
+}
+
+// ═══════════════════ 空输入错误处理 ═══════════════════
+
+DEBUG_TEST_F(yolov8_loss_fixture, compute_empty_input_fails) {
+    Yolov8Loss loss;
+    Tensor pred({0}, {});
+    Tensor target({0}, {});
+    auto r = loss.compute(pred, target);
+    DEBUG_EXPECT_TRUE(!r.ok());
+}
+
+DEBUG_TEST_F(yolov8_loss_fixture, gradient_empty_input_fails) {
+    Yolov8Loss loss;
+    Tensor pred({0}, {});
+    Tensor target({0}, {});
+    auto g = loss.gradient(pred, target);
+    DEBUG_EXPECT_TRUE(!g.ok());
+}
+
+// ═══════════════════ serialize 完整性 ═══════════════════
+
+DEBUG_TEST_F(yolov8_loss_fixture, serialize_valid_json) {
+    Yolov8Loss loss;
+    auto r = loss.serialize_config();
+    DEBUG_EXPECT_TRUE(r.ok());
+    std::string json = r.value();
+    // 基本 JSON 格式验证：以 { 开头，以 } 结尾
+    DEBUG_EXPECT_TRUE(json.front() == '{');
+    DEBUG_EXPECT_TRUE(json.back() == '}');
+    // 包含所有必要字段
+    DEBUG_EXPECT_TRUE(json.find("\"type\"") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("\"box_weight\"") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("\"cls_weight\"") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("\"dfl_weight\"") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("\"balance\"") != std::string::npos);
+}
+
+// ═══════════════════ [N, 5] 多框 target 适配 ═══════════════════
+
+DEBUG_TEST_F(yolov8_loss_fixture, compute_multibox_target_no_crash) {
+    Yolov8Loss loss;
+    // pred 与 target 形状不同：pred=[8]，target=[2,5] → 使用 MSE 兜底
+    Tensor pred({8}, {0.5f, 0.6f, 0.4f, 0.3f, 0.5f, 0.7f, 0.3f, 0.8f});
+    Tensor target({2, 5}, {
+        0.0f, 0.5f, 0.5f, 0.3f, 0.4f,   // class_id=0, xc, yc, w, h
+        1.0f, 0.2f, 0.8f, 0.1f, 0.2f    // class_id=1, xc, yc, w, h
+    });
+    auto r = loss.compute(pred, target);
+    DEBUG_EXPECT_TRUE(r.ok());
+    DEBUG_EXPECT_TRUE(std::isfinite(r.value()));
+    DEBUG_EXPECT_TRUE(r.value() >= 0.0f);
+}
+
+DEBUG_TEST_F(yolov8_loss_fixture, compute_multibox_empty_target) {
+    Yolov8Loss loss;
+    // [0, 5] 空 target → 损失为 0
+    Tensor pred({8}, {0.5f, 0.6f, 0.4f, 0.3f, 0.5f, 0.7f, 0.3f, 0.8f});
+    Tensor target({0, 5}, {});
+    auto r = loss.compute(pred, target);
+    DEBUG_EXPECT_TRUE(r.ok());
+    DEBUG_EXPECT_FLOAT_EQ(r.value(), 0.0f, 0.0f);
+}
+
+DEBUG_TEST_F(yolov8_loss_fixture, compute_multibox_format_loss) {
+    Yolov8Loss loss;
+    // 先调用 compute 触发 [N,5] 路径
+    Tensor pred({8}, {0.5f, 0.6f, 0.4f, 0.3f, 0.5f, 0.7f, 0.3f, 0.8f});
+    Tensor target({2, 5}, {
+        0.0f, 0.5f, 0.5f, 0.3f, 0.4f,
+        1.0f, 0.2f, 0.8f, 0.1f, 0.2f
+    });
+    loss.compute(pred, target);
+
+    // format_loss 应正常输出
+    std::string formatted = loss.format_loss();
+    DEBUG_EXPECT_TRUE(formatted.find("box=") != std::string::npos);
+    DEBUG_EXPECT_TRUE(formatted.find("cls=") != std::string::npos);
+    DEBUG_EXPECT_TRUE(formatted.find("dfl=") != std::string::npos);
+}
+
+DEBUG_TEST_F(yolov8_loss_fixture, gradient_multibox_target_no_crash) {
+    Yolov8Loss loss;
+    Tensor pred({8}, {0.5f, 0.6f, 0.4f, 0.3f, 0.5f, 0.7f, 0.3f, 0.8f});
+    Tensor target({2, 5}, {
+        0.0f, 0.5f, 0.5f, 0.3f, 0.4f,
+        1.0f, 0.2f, 0.8f, 0.1f, 0.2f
+    });
+    auto g = loss.gradient(pred, target);
+    DEBUG_EXPECT_TRUE(g.ok());
+    DEBUG_EXPECT_EQ(g.value().size(), pred.size());
+    for (size_t i = 0; i < g.value().size(); ++i) {
+        DEBUG_EXPECT_TRUE(std::isfinite(g.value().values()[i]));
+    }
+}
+
+// ==============================================================================
+// main 入口
+// ==============================================================================
+int main(int argc, char** argv) {
+    debug::test::init(&argc, argv);
+    return debug::test::run_all_tests();
+}

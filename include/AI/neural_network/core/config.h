@@ -20,8 +20,9 @@ namespace AI::neural_network {
 
 // 网络连接
 struct Connection {
-    std::string from;   // 源节点名称
-    std::string to;     // 目标节点名称
+    std::string from;       // 源节点名称
+    std::string to;         // 目标节点名称
+    int input_index = -1;   // 多输入时的输入索引（-1 = 自动按出现顺序）
 };
 
 // 网络配置

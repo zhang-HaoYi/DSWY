@@ -13,7 +13,7 @@ namespace AI::neural_network::data {
 namespace {
 
 // 把 json 数值数组转换为 vector<float>
-bool read_float_array(const nlohmann::json& j, std::vector<float>& out) {
+bool read_float_array(const nlohmann::json& j, core::aligned_vector<float>& out) {
     if (!j.is_array()) return false;
     out.clear();
     for (const auto& e : j) {
@@ -48,7 +48,7 @@ mylib::result<Sample> NdjsonDataset::parse_line(const std::string& line) {
                 mylib::error_code::parse_error,
                 "NdjsonDataset: 对象行缺少 input/target 键");
         }
-        std::vector<float> x, t;
+        core::aligned_vector<float> x, t;
         if (!read_float_array(j["input"], x) || !read_float_array(j["target"], t)) {
             return mylib::result<Sample>::failure(
                 mylib::error_code::parse_error,
@@ -58,14 +58,14 @@ mylib::result<Sample> NdjsonDataset::parse_line(const std::string& line) {
         sample.target = Tensor({t.size()}, t);
     } else if (j.is_array()) {
         // 纯数组：[features..., label]，末元素为 target
-        std::vector<float> flat;
+        core::aligned_vector<float> flat;
         if (!read_float_array(j, flat) || flat.size() < 2) {
             return mylib::result<Sample>::failure(
                 mylib::error_code::parse_error,
                 "NdjsonDataset: 纯数组行至少需 2 个元素");
         }
-        std::vector<float> x(flat.begin(), flat.end() - 1);
-        std::vector<float> t(flat.begin() + static_cast<std::ptrdiff_t>(flat.size()) - 1, flat.end());
+        core::aligned_vector<float> x(flat.begin(), flat.end() - 1);
+        core::aligned_vector<float> t(flat.begin() + static_cast<std::ptrdiff_t>(flat.size()) - 1, flat.end());
         sample.input = Tensor({x.size()}, x);
         sample.target = Tensor({t.size()}, t);
     } else {

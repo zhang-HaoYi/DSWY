@@ -127,9 +127,9 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
     float* xhat = cached_xhat_.data();
 
     // 确定使用的归一化统计（均值/方差）
-    std::vector<float> batch_mean(C, 0.0f), batch_var(C, 0.0f);
-    const std::vector<float>* use_mean = nullptr;
-    const std::vector<float>* use_var = nullptr;
+    core::aligned_vector<float> batch_mean(C, 0.0f), batch_var(C, 0.0f);
+    const core::aligned_vector<float>* use_mean = nullptr;
+    const core::aligned_vector<float>* use_var = nullptr;
 
     if (training_) {
         // 计算每通道 batch 均值/方差（有偏）
@@ -195,8 +195,11 @@ mylib::result<Tensor> BatchNormOperator::backward(const Tensor& grad_output) {
     const float* xhat = cached_xhat_.data();
     const float* gamma = gamma_.value().data();
 
-    std::vector<float> dgamma(C, 0.0f);
-    std::vector<float> dbeta(C, 0.0f);
+    const size_t per_chan = grad_output.size() / C;  // N * spatial
+    const float inv_per_chan = 1.0f / static_cast<float>(per_chan);
+
+    core::aligned_vector<float> dgamma(C, 0.0f);
+    core::aligned_vector<float> dbeta(C, 0.0f);
     Tensor dx(grad_output.shape());
 
     // 每通道统计（累加，不除以 batch 数）
@@ -209,7 +212,8 @@ mylib::result<Tensor> BatchNormOperator::backward(const Tensor& grad_output) {
     for (size_t c = 0; c < C; ++c) {
         float inv_std = cached_inv_std_[c];
         float gc = gamma[c];
-        float sum_g = dbeta[c], sum_gx = dgamma[c];
+        float sum_g = dbeta[c] * inv_per_chan;   // (1/N·spatial) * Σg
+        float sum_gx = dgamma[c] * inv_per_chan;  // (1/N·spatial) * Σ(g·x̂)
         for (size_t idx = 0; idx < grad_output.size(); ++idx) {
             if (channel_of(idx) != c) continue;
             dx.data()[idx] = gc * inv_std *

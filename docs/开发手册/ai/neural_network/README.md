@@ -19,19 +19,34 @@ neural_network/
 │   ├── operator.h          # 算子基类
 │   ├── loss.h              # 损失函数基类
 │   ├── network.h           # 网络接口
-│   ├── config.h            # 配置结构
-│   └── tensor.h            # 张量类
+│   ├── config.h            # 配置结构（NetworkConfig / OperatorConfig / Connection）
+│   ├── tensor.h            # 张量类（含 grad_ 梯度、逐元素运算）
+│   ├── gemm.h              # 通用矩阵乘法
+│   └── cpu_dispatch.h      # CPU 运算分发
 ├── registry/               # 注册表
 │   ├── operator_registry.h # 算子注册表
-│   └── loss_registry.h     # 损失函数注册表
+│   ├── loss_registry.h     # 损失函数注册表
+│   ├── loss_operators.h    # 损失算子组合注册
+│   ├── assigner_registry.h # 目标分配器注册表
+│   └── optimizer_registry.h# 优化器注册表
 ├── operators/              # 算子实现
-│   ├── conv2d_operator.h   # 卷积算子
+│   ├── conv2d_operator.h   # 2D 卷积算子
 │   ├── dense_operator.h    # 全连接算子
-│   └── activation_operator.h # 激活函数算子
+│   ├── activation_operator.h # 激活函数算子（ReLU / Sigmoid / Tanh / LeakyReLU）
+│   ├── batch_norm_operator.h # 批归一化算子（训练/推理两态）
+│   ├── pooling_operator.h  # 池化算子（MaxPool / AvgPool）
+│   ├── silu_operator.h     # SiLU 激活函数（x * sigmoid(x)）
+│   ├── upsample_operator.h # 上采样算子（nearest / bilinear）
+│   ├── concat_operator.h   # 通道拼接算子（多输入支持）
+│   ├── composite_operator.h # 复合算子基类（子算子链管理）
+│   ├── c2f_operator.h      # YOLOv8 C2f 复合算子
+│   ├── sppf_operator.h     # YOLOv8 SPPF 复合算子（空间金字塔池化 - Fast）
+│   └── detect_head_operator.h # YOLOv8 检测头（cls + reg 1x1 Conv2d）
 ├── builder/                # 网络构建器
 │   └── network_builder.h   # 配置驱动的网络构建
 ├── config/                 # 配置解析
-│   └── config_parser.h     # JSON 配置解析
+│   ├── config_parser.h     # JSON 配置解析
+│   └── yolov8_presets.h    # YOLOv8n/s/m/l/x 预设网络配置
 ├── basic/                  # 基础实现
 │   ├── parameter.h         # 可训练参数容器（权重 + 梯度）
 │   └── basic_network.h     # 基础网络实现
@@ -44,15 +59,24 @@ neural_network/
 ├── training/               # 训练框架
 │   ├── optimizer.h         # SGD / Adam / AdamW（权重衰减 + 梯度裁剪 + NaN 防御）
 │   ├── lr_scheduler.h      # Step / Cosine / Exponential 学习率调度
-│   └── trainer.h           # 训练器（梯度积累 + MSE + 检查点）
+│   ├── trainer.h           # 训练器（梯度积累 + MSE + 检查点）
+│   ├── dag_trainer.h       # DAG 训练器（DAGBuilder 构建 + DAG 训练循环）
+│   ├── assigner.h          # 目标分配器基类（GT→预测框 正负样本分配）
+│   └── task_aligned_assigner.h # Task-Aligned 分配器（TOOD / RTMDet 风格）
+├── loss/                   # 损失函数
+│   └── yolov8_loss.h       # YOLOv8 联合损失（CIoU + BCE + DFL 加权求和）
 ├── data/                   # 数据加载
 │   ├── dataset.h           # Dataset / Sample / Batch / DataLoader
-│   └── ndjson_dataset.h    # NDJSON 文本数据集
+│   ├── ndjson_dataset.h    # NDJSON 文本数据集
+│   ├── ndjson_converter.h  # NDJSON → COCO 格式资源准备器
+│   └── detect_dataset.h    # 检测图像数据集（懒加载真实图像）
 ├── inference/
-│   └── inference_engine.h  # 推理引擎（前向 / 批量 / softmax+topk / set_training）
+│   └── inference_engine.h  # 推理引擎（前向 / 批量 / softmax+topk / set_training / DAG 模式）
 └── runtime/                # 运行时
-    ├── runtime_scheduler.h # 运行时调度器
-    └── dag_node.h          # DAG 节点
+    ├── runtime_scheduler.h # 运行时调度器（DAG 并发执行引擎）
+    ├── dag_node.h          # DAG 节点
+    ├── dag_builder.h       # DAG 构建器（拓扑排序 + 算子实例化 + 调度器初始化）
+    └── tensor_router.h     # 张量路由表（节点间数据传递）
 ```
 
 > 算子已迁移为**有状态可训练**契约（`forward(input)` / `backward(grad_output)` / `parameters()` / `init_params`），Tensor 增强梯度与逐元素/归约运算，详见 [10_training_inference.md](10_training_inference.md)。
@@ -107,7 +131,51 @@ if (result.ok()) {
 }
 ```
 
-### 2. 注册自定义算子
+### 2. 使用 DAGTrainer 训练检测模型
+
+```cpp
+#include "AI/neural_network/training/dag_trainer.h"
+#include "AI/neural_network/config/yolov8_presets.h"
+
+using namespace AI::neural_network;
+
+// 1. 加载预设配置（也可使用自定义 JSON）
+auto* json = yolov8::presets::get_preset("s");  // YOLOv8s
+
+// 2. 解析为 NetworkConfig
+auto cfg_result = builder::ConfigParser::parse(json);
+if (!cfg_result.ok()) return;
+auto& net_cfg = cfg_result.value();
+
+// 3. 构建 DAG（拓扑排序 + 算子实例化 + 损失函数创建）
+training::DAGTrainer trainer;
+auto build_result = trainer.build(net_cfg);
+if (!build_result.ok()) return;
+
+// 4. 配置训练参数
+training::TrainConfig train_cfg;
+train_cfg.epochs = 100;
+train_cfg.batch_size = 16;
+train_cfg.optimizer = "sgd";
+train_cfg.learning_rate = 0.01f;
+train_cfg.momentum = 0.937f;
+train_cfg.weight_decay = 0.0005f;
+train_cfg.lr_scheduler_type = "cosine";
+train_cfg.warmup_epochs = 3;
+train_cfg.save_every = 10;
+train_cfg.checkpoint_dir = "checkpoints/";
+
+// 5. 准备数据集
+data::DetectDataset dataset(
+    coco_annotations_path, images_dir, /*img_size=*/640);
+
+// 6. 执行训练循环
+auto result = trainer.run(dataset, train_cfg).value();
+// result.final_loss  → 最终平均损失
+// result.losses      → 每 epoch 损失序列
+```
+
+### 3. 注册自定义算子
 
 ```cpp
 #include "AI/neural_network/registry/operator_registry.h"
@@ -128,6 +196,21 @@ struct MyOperatorRegistrar {
 static MyOperatorRegistrar registrar;
 ```
 
+### 4. 使用 YOLOv8 预设配置
+
+```cpp
+#include "AI/neural_network/config/yolov8_presets.h"
+
+// 直接使用预设 JSON 构建网络
+const char* json = AI::neural_network::yolov8::presets::YOLOV8N_JSON;
+auto result = AI::neural_network::builder::NetworkBuilder::from_json(json);
+
+// 或通过规模名获取
+const char* json2 = AI::neural_network::yolov8::presets::get_preset("m");
+
+// 支持的规模: "n"(nano), "s"(small), "m"(medium), "l"(large), "x"(xlarge)
+```
+
 ## 文档列表
 
 | 文档 | 说明 |
@@ -141,7 +224,7 @@ static MyOperatorRegistrar registrar;
 | [07_versioning.md](07_versioning.md) | 版本管理 |
 | [08_runtime.md](08_runtime.md) | 运行时调度 |
 | [09_migration_guide.md](09_migration_guide.md) | 从 ai_network 迁移指南 |
-| [10_training_inference.md](10_training_inference.md) | 训练与推理框架（Optimizer/Trainer/DataLoader/InferenceEngine/CheckpointIO 与有状态化改造） |
+| [10_training_inference.md](10_training_inference.md) | 训练与推理框架（Optimizer/Trainer/DAGTrainer/DataLoader/InferenceEngine/CheckpointIO/Assigner/Yolov8Loss 与有状态化改造） |
 
 ## 依赖关系
 

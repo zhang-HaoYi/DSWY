@@ -49,6 +49,9 @@ public:
     mylib::result<std::string> serialize_config() const override {
         return mylib::result<std::string>::success("{}");
     }
+    std::string format_loss() const override {
+        return "loss " + std::to_string(last_value_) + " (test_mse)";
+    }
 };
 
 class TestCrossEntropyLoss : public LossBase {
@@ -64,6 +67,9 @@ public:
     std::string type() const override { return "cross_entropy"; }
     mylib::result<std::string> serialize_config() const override {
         return mylib::result<std::string>::success("{\"type\":\"cross_entropy\"}");
+    }
+    std::string format_loss() const override {
+        return "loss " + std::to_string(last_value_) + " (test_ce)";
     }
 };
 

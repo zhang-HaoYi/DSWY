@@ -147,8 +147,8 @@ mylib::result<Tensor> DenseOperator::backward(const Tensor& grad_output) {
     const float* W = weight_.value().data();
 
     // 计算 dw（[out, in]）与 dx（[batch, in]）
-    std::vector<float> dw(out_features_ * in_features_, 0.0f);
-    std::vector<float> db(out_features_, 0.0f);
+    core::aligned_vector<float> dw(out_features_ * in_features_, 0.0f);
+    core::aligned_vector<float> db(out_features_, 0.0f);
     Tensor dx({batch, in_features_});
     float* pdx = dx.data();
     std::fill(pdx, pdx + dx.size(), 0.0f);

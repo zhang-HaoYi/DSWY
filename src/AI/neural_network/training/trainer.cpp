@@ -12,6 +12,12 @@
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/operators/conv2d_operator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
+#include "AI/neural_network/operators/silu_operator.h"
+#include "AI/neural_network/operators/upsample_operator.h"
+#include "AI/neural_network/operators/concat_operator.h"
+#include "AI/neural_network/operators/c2f_operator.h"
+#include "AI/neural_network/operators/sppf_operator.h"
+#include "AI/neural_network/operators/detect_head_operator.h"
 
 #include <random>
 #include <memory>
@@ -26,7 +32,21 @@ mylib::result<void> configure_operator(const std::shared_ptr<OperatorBase>& op,
     if (auto* d = dynamic_cast<operators::DenseOperator*>(op.get())) return d->setup(cfg);
     if (auto* c = dynamic_cast<operators::Conv2dOperator*>(op.get())) return c->setup(cfg);
     if (auto* b = dynamic_cast<operators::BatchNormOperator*>(op.get())) return b->setup(cfg);
-    // 激活等无独立 setup 的算子无需配置
+    if (auto* s = dynamic_cast<operators::SiluOperator*>(op.get())) {
+        (void)s; // 无 setup，直接成功
+        return mylib::result<void>::success();
+    }
+    if (auto* u = dynamic_cast<operators::UpsampleOperator*>(op.get())) {
+        (void)u; // 无 setup，通过构造函数配置
+        return mylib::result<void>::success();
+    }
+    if (auto* co = dynamic_cast<operators::ConcatOperator*>(op.get())) {
+        (void)co; // 无 setup，通过构造函数配置
+        return mylib::result<void>::success();
+    }
+    if (auto* c2 = dynamic_cast<operators::C2fOperator*>(op.get())) return c2->setup(cfg);
+    if (auto* sp = dynamic_cast<operators::SPPFOperator*>(op.get())) return sp->setup(cfg);
+    if (auto* dh = dynamic_cast<operators::DetectHeadOperator*>(op.get())) return dh->setup(cfg);
     return mylib::result<void>::success();
 }
 
@@ -47,7 +67,7 @@ float mse_loss(const Tensor& out, const Tensor& target) {
 // MSE 梯度：对 out 的梯度 = 2*(out - target)/N
 Tensor mse_grad(const Tensor& out, const Tensor& target) {
     const size_t n = out.size();
-    std::vector<float> g(n > 0 ? n : 0);
+    core::aligned_vector<float> g(n > 0 ? n : 0);
     if (n > 0) {
         const float* o = out.data();
         const float* t = target.data();

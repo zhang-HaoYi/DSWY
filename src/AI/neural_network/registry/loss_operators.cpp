@@ -1,11 +1,14 @@
 // loss_operators.cpp - 内置损失函数实现
-// 实现 MSE、CrossEntropy、Ciou、Dfl 四个损失函数并注册到 LossRegistry
+// 实现 MSE、CrossEntropy、Ciou、Dfl、BinaryCrossEntropy、Focal、Huber 七个损失函数
 //
 // 功能：
 // - MseLoss：均方误差，compute 返回 mean((pred-target)^2)，gradient 返回 2*(pred-target)/N
 // - CrossEntropyLoss：多分类交叉熵（配合 softmax 使用，pred 为各类 logits）
 // - CiouLoss：YOLOv8 边界框回归（1-CIoU），pred/target 为 [N,4] 或 [4]（cx,cy,w,h）
 // - DflLoss：YOLOv8 分布聚焦损失，pred [N,reg_max]，target [N,1]（连续位置）
+// - BinaryCrossEntropyLoss：二元交叉熵，eps 可配置（默认 1e-7）
+// - FocalLoss：Focal 损失，alpha/gamma 可配置（默认 0.25/2.0）
+// - HuberLoss：Huber 平滑 L1 损失，delta 可配置（默认 1.0）
 //
 // 全程 mylib::result，不抛异常
 
@@ -35,7 +38,9 @@ mylib::result<float> MseLoss::compute(const Tensor& pred, const Tensor& target) 
         double d = static_cast<double>(p[i]) - static_cast<double>(t[i]);
         acc += d * d;
     }
-    return mylib::result<float>::success(static_cast<float>(acc / static_cast<double>(n)));
+    float result = static_cast<float>(acc / static_cast<double>(n));
+    last_value_ = result;
+    return mylib::result<float>::success(result);
 }
 
 mylib::result<Tensor> MseLoss::gradient(const Tensor& pred, const Tensor& target) {
@@ -45,7 +50,7 @@ mylib::result<Tensor> MseLoss::gradient(const Tensor& pred, const Tensor& target
             mylib::error_code::invalid_argument,
             "MseLoss::gradient: pred 与 target 尺寸不一致");
     }
-    std::vector<float> g((n > 0) ? n : 0, 0.0f);
+    core::aligned_vector<float> g((n > 0) ? n : 0, 0.0f);
     if (n > 0) {
         const float* p = pred.data();
         const float* t = target.data();
@@ -59,6 +64,10 @@ mylib::result<Tensor> MseLoss::gradient(const Tensor& pred, const Tensor& target
 
 mylib::result<std::string> MseLoss::serialize_config() const {
     return mylib::result<std::string>::success(R"({"type":"mse"})");
+}
+
+std::string MseLoss::format_loss() const {
+    return "loss " + std::to_string(last_value_) + " (mse)";
 }
 
 // ─────────────── CrossEntropy 交叉熵（配合 softmax）───────────────
@@ -80,7 +89,9 @@ mylib::result<float> CrossEntropyLoss::compute(const Tensor& pred, const Tensor&
     long label = static_cast<long>(target.size() > 0 ? target.data()[0] : 0.0f);
     label = std::clamp<long>(label, 0, static_cast<long>(n) - 1);
     double log_softmax = (p[label] - maxv) - std::log(sum_exp);
-    return mylib::result<float>::success(static_cast<float>(-log_softmax));
+    float result = static_cast<float>(-log_softmax);
+    last_value_ = result;
+    return mylib::result<float>::success(result);
 }
 
 mylib::result<Tensor> CrossEntropyLoss::gradient(const Tensor& pred, const Tensor& target) {
@@ -98,7 +109,7 @@ mylib::result<Tensor> CrossEntropyLoss::gradient(const Tensor& pred, const Tenso
     long label = static_cast<long>(target.size() > 0 ? target.data()[0] : 0.0f);
     label = std::clamp<long>(label, 0, static_cast<long>(n) - 1);
     // dL/dp = softmax(p) - onehot(label)
-    std::vector<float> g(n, 0.0f);
+    core::aligned_vector<float> g(n, 0.0f);
     for (size_t i = 0; i < n; ++i) {
         float soft = static_cast<float>(std::exp(static_cast<double>(p[i]) - maxv) / sum_exp);
         g[i] = soft - (i == static_cast<size_t>(label) ? 1.0f : 0.0f);
@@ -108,6 +119,10 @@ mylib::result<Tensor> CrossEntropyLoss::gradient(const Tensor& pred, const Tenso
 
 mylib::result<std::string> CrossEntropyLoss::serialize_config() const {
     return mylib::result<std::string>::success(R"({"type":"cross_entropy"})");
+}
+
+std::string CrossEntropyLoss::format_loss() const {
+    return "loss " + std::to_string(last_value_) + " (cross_entropy)";
 }
 
 // ─────────────── Ciou 边界框回归损失（YOLOv8）───────────────
@@ -201,7 +216,9 @@ mylib::result<float> CiouLoss::compute(const Tensor& pred, const Tensor& target)
         acc += ciou_forward(pt[4*i], pt[4*i+1], pt[4*i+2], pt[4*i+3],
                             tt[4*i], tt[4*i+1], tt[4*i+2], tt[4*i+3]);
     }
-    return mylib::result<float>::success(static_cast<float>(acc / static_cast<double>(n)));
+    float result = static_cast<float>(acc / static_cast<double>(n));
+    last_value_ = result;
+    return mylib::result<float>::success(result);
 }
 
 mylib::result<Tensor> CiouLoss::gradient(const Tensor& pred, const Tensor& target) {
@@ -213,7 +230,7 @@ mylib::result<Tensor> CiouLoss::gradient(const Tensor& pred, const Tensor& targe
             "CiouLoss::gradient: pred 与 target 元数须相等且为 4 的倍数");
     }
     const size_t n = p / 4;
-    std::vector<float> g(p, 0.0f);
+    core::aligned_vector<float> g(p, 0.0f);
     const float inv_n = 1.0f / static_cast<float>(n);
     if (n > 0) {
         for (size_t i = 0; i < n; ++i) {
@@ -227,6 +244,10 @@ mylib::result<Tensor> CiouLoss::gradient(const Tensor& pred, const Tensor& targe
 
 mylib::result<std::string> CiouLoss::serialize_config() const {
     return mylib::result<std::string>::success(R"({"type":"ciou"})");
+}
+
+std::string CiouLoss::format_loss() const {
+    return "loss " + std::to_string(last_value_) + " (ciou)";
 }
 
 // ─────────────── Dfl 分布聚焦损失（YOLOv8）───────────────
@@ -245,7 +266,7 @@ mylib::result<float> DflLoss::compute(const Tensor& pred, const Tensor& target) 
     }
     const float* pt = pred.data();
     const float* tt = target.data();
-    std::vector<float> probs(reg_max);
+    core::aligned_vector<float> probs(reg_max);
     double acc = 0.0;
     for (size_t i = 0; i < n; ++i) {
         const float* row = pt + i * reg_max;
@@ -266,7 +287,9 @@ mylib::result<float> DflLoss::compute(const Tensor& pred, const Tensor& target) 
         acc += -((1.0 - static_cast<double>(frac)) * std::log(std::fmax(ps0, 1e-10)) +
                  static_cast<double>(frac) * std::log(std::fmax(ps1, 1e-10)));
     }
-    return mylib::result<float>::success(static_cast<float>(acc / static_cast<double>(n)));
+    float result = static_cast<float>(acc / static_cast<double>(n));
+    last_value_ = result;
+    return mylib::result<float>::success(result);
 }
 
 mylib::result<Tensor> DflLoss::gradient(const Tensor& pred, const Tensor& target) {
@@ -284,9 +307,9 @@ mylib::result<Tensor> DflLoss::gradient(const Tensor& pred, const Tensor& target
     }
     const float* pt = pred.data();
     const float* tt = target.data();
-    std::vector<float> g(total, 0.0f);
+    core::aligned_vector<float> g(total, 0.0f);
     const float inv_n = 1.0f / static_cast<float>(n);
-    std::vector<float> probs(reg_max);
+    core::aligned_vector<float> probs(reg_max);
     for (size_t i = 0; i < n; ++i) {
         const size_t base = i * reg_max;
         const float* row = pt + base;
@@ -301,7 +324,7 @@ mylib::result<Tensor> DflLoss::gradient(const Tensor& pred, const Tensor& target
         fl = std::clamp<long>(fl, 0, static_cast<long>(reg_max) - 1);
         long fr = std::min<long>(fl + 1, static_cast<long>(reg_max) - 1);
         const float frac = std::fmin(1.0f, std::fmax(0.0f, tl - static_cast<float>(fl)));
-        std::vector<float> target_p(reg_max, 0.0f);
+        core::aligned_vector<float> target_p(reg_max, 0.0f);
         target_p[static_cast<size_t>(fl)] += (1.0f - frac);
         target_p[static_cast<size_t>(fr)] += frac;
         // 交叉熵梯度：softmax - target_distribution
@@ -317,6 +340,224 @@ mylib::result<std::string> DflLoss::serialize_config() const {
     return mylib::result<std::string>::success(R"({"type":"dfl"})");
 }
 
+std::string DflLoss::format_loss() const {
+    return "loss " + std::to_string(last_value_) + " (dfl)";
+}
+
+// ─────────────── BinaryCrossEntropy 二元交叉熵 ───────────────
+mylib::result<float> BinaryCrossEntropyLoss::compute(const Tensor& pred, const Tensor& target) {
+    const size_t n = pred.size();
+    const size_t tn = target.size();
+    if (n == 0 || tn != n) {
+        return mylib::result<float>::failure(
+            mylib::error_code::invalid_argument,
+            "BinaryCrossEntropyLoss::compute: pred 与 target 尺寸不一致");
+    }
+    const float* p = pred.data();
+    const float* t = target.data();
+    const double eps = static_cast<double>(eps_);
+    double acc = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double pi = static_cast<double>(p[i]);
+        const double ti = static_cast<double>(t[i]);
+        acc += -(ti * std::log(pi + eps) + (1.0 - ti) * std::log(1.0 - pi + eps));
+    }
+    float result = static_cast<float>(acc / static_cast<double>(n));
+    last_value_ = result;
+    return mylib::result<float>::success(result);
+}
+
+mylib::result<Tensor> BinaryCrossEntropyLoss::gradient(const Tensor& pred, const Tensor& target) {
+    const size_t n = pred.size();
+    if (target.size() != n) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument,
+            "BinaryCrossEntropyLoss::gradient: pred 与 target 尺寸不一致");
+    }
+    core::aligned_vector<float> g(n, 0.0f);
+    if (n > 0) {
+        const float* p = pred.data();
+        const float* t = target.data();
+        const float inv_n = 1.0f / static_cast<float>(n);
+        for (size_t i = 0; i < n; ++i) {
+            const float pi = p[i] + eps_;
+            const float one_minus_pi = 1.0f - p[i] + eps_;
+            g[i] = -(t[i] / pi - (1.0f - t[i]) / one_minus_pi) * inv_n;
+        }
+    }
+    return mylib::result<Tensor>::success(Tensor(pred.shape(), g));
+}
+
+mylib::result<std::string> BinaryCrossEntropyLoss::serialize_config() const {
+    // eps 默认 1e-7，非默认时序列化
+    if (std::fabs(eps_ - 1e-7f) > 1e-10f) {
+        return mylib::result<std::string>::success(
+            R"({"type":"binary_cross_entropy","eps":)" + std::to_string(eps_) + "}");
+    }
+    return mylib::result<std::string>::success(R"({"type":"binary_cross_entropy"})");
+}
+
+std::string BinaryCrossEntropyLoss::format_loss() const {
+    return "loss " + std::to_string(last_value_) + " (bce)";
+}
+
+// ─────────────── Focal Loss ───────────────
+mylib::result<float> FocalLoss::compute(const Tensor& pred, const Tensor& target) {
+    const size_t n = pred.size();
+    const size_t tn = target.size();
+    if (n == 0 || tn != n) {
+        return mylib::result<float>::failure(
+            mylib::error_code::invalid_argument,
+            "FocalLoss::compute: pred 与 target 尺寸不一致");
+    }
+    const float* p = pred.data();
+    const float* t = target.data();
+    const double alpha = static_cast<double>(alpha_);
+    const double gamma = static_cast<double>(gamma_);
+    constexpr double kEpsFocal = 1e-7;
+    double acc = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double pi = std::fmax(static_cast<double>(p[i]), kEpsFocal);
+        const double ti = static_cast<double>(t[i]);
+        // p_t: 目标类别的预测概率
+        // 对于二元标签，p_t = t * pred + (1 - t) * (1 - pred)
+        const double pt = ti * pi + (1.0 - ti) * (1.0 - pi);
+        const double focal_weight = alpha * std::pow(1.0 - pt, gamma);
+        // 标准二元交叉熵项：-(t*log(p) + (1-t)*log(1-p))
+        const double bce = -(ti * std::log(pi) + (1.0 - ti) * std::log(1.0 - pi));
+        acc += focal_weight * bce;
+    }
+    float result = static_cast<float>(acc / static_cast<double>(n));
+    last_value_ = result;
+    return mylib::result<float>::success(result);
+}
+
+mylib::result<Tensor> FocalLoss::gradient(const Tensor& pred, const Tensor& target) {
+    const size_t n = pred.size();
+    if (target.size() != n) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument,
+            "FocalLoss::gradient: pred 与 target 尺寸不一致");
+    }
+    core::aligned_vector<float> g(n, 0.0f);
+    if (n > 0) {
+        const float* p = pred.data();
+        const float* t = target.data();
+        const float inv_n = 1.0f / static_cast<float>(n);
+        constexpr float kEpsFocal = 1e-7f;
+        for (size_t i = 0; i < n; ++i) {
+            const float pi = std::fmax(p[i], kEpsFocal);
+            const float one_minus_pi = std::fmax(1.0f - p[i], kEpsFocal);
+            // p_t
+            const float pt = t[i] * pi + (1.0f - t[i]) * one_minus_pi;
+            const float focal_weight = alpha_ * std::pow(1.0f - pt, gamma_);
+            // dFL/dp = alpha * (1-pt)^gamma * [ -gamma * log(p_t) * dpt/dp + (1-pt)^(-1) * dpt/dp * bce ]
+            // 简化：对 pred 的导数
+            // dpt/dp = t - (1-t)（当 target=1 时 dpt/dp=1，当 target=0 时 dpt/dp=-1）
+            const float dpt_dp = t[i] - (1.0f - t[i]);
+            // dFL/dp = focal_weight * [ -gamma * log(pt) * dpt_dp / pt ... ]
+            // 实际上更精确的推导：
+            // FL = alpha * (1-pt)^gamma * BCE
+            // dFL/dp = alpha * [ gamma * (1-pt)^(gamma-1) * (-dpt/dp) * BCE + (1-pt)^gamma * dBCE/dp ]
+            // dBCE/dp = (t/p) - ((1-t)/(1-p)) = -(t/p - (1-t)/(1-p))（注意BCE = -(t*log(p)+(1-t)*log(1-p))）
+            // dBCE/dp = -t/p + (1-t)/(1-p) ... 实际上 dBCE/dp = -t/p + (1-t)/(1-p) 不对
+            // BCE = -(t*log(p) + (1-t)*log(1-p))
+            // dBCE/dp = -t/p + (1-t)/(1-p)
+            // 但我们定义的BCE里已经有了负号，所以：
+            // dFL/dp = alpha * (1-pt)^gamma * [ gamma * (-dpt/dp) * log(1-pt) + (-t/p + (1-t)/(1-p)) ]
+            // 其中 log(1-pt) 是从 (1-pt)^gamma 的导数来的
+            // 简化：
+            const float log_one_minus_pt = std::log(std::fmax(1.0f - pt, 1e-10f));
+            const float dBCE_dp = -t[i] / pi + (1.0f - t[i]) / one_minus_pi;
+            g[i] = focal_weight * (gamma_ * dpt_dp * log_one_minus_pt + dBCE_dp) * inv_n;
+            if (!std::isfinite(g[i])) g[i] = 0.0f;
+        }
+    }
+    return mylib::result<Tensor>::success(Tensor(pred.shape(), g));
+}
+
+mylib::result<std::string> FocalLoss::serialize_config() const {
+    // alpha 默认 0.25，gamma 默认 2.0，非默认时序列化
+    bool alpha_non_default = std::fabs(alpha_ - 0.25f) > 1e-10f;
+    bool gamma_non_default = std::fabs(gamma_ - 2.0f) > 1e-10f;
+    if (alpha_non_default || gamma_non_default) {
+        std::string json = R"({"type":"focal")";
+        if (alpha_non_default) json += R"(,"alpha":)" + std::to_string(alpha_);
+        if (gamma_non_default) json += R"(,"gamma":)" + std::to_string(gamma_);
+        json += "}";
+        return mylib::result<std::string>::success(json);
+    }
+    return mylib::result<std::string>::success(R"({"type":"focal"})");
+}
+
+std::string FocalLoss::format_loss() const {
+    return "loss " + std::to_string(last_value_) + " (focal)";
+}
+
+// ─────────────── Huber 平滑 L1 损失 ───────────────
+mylib::result<float> HuberLoss::compute(const Tensor& pred, const Tensor& target) {
+    const size_t n = pred.size();
+    const size_t tn = target.size();
+    if (n == 0 || tn != n) {
+        return mylib::result<float>::failure(
+            mylib::error_code::invalid_argument,
+            "HuberLoss::compute: pred 与 target 尺寸不一致");
+    }
+    const float* p = pred.data();
+    const float* t = target.data();
+    const double d = static_cast<double>(delta_);
+    double acc = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double diff = static_cast<double>(p[i]) - static_cast<double>(t[i]);
+        const double abs_diff = std::fabs(diff);
+        if (abs_diff <= d) {
+            acc += 0.5 * diff * diff;
+        } else {
+            acc += d * (abs_diff - 0.5 * d);
+        }
+    }
+    float result = static_cast<float>(acc / static_cast<double>(n));
+    last_value_ = result;
+    return mylib::result<float>::success(result);
+}
+
+mylib::result<Tensor> HuberLoss::gradient(const Tensor& pred, const Tensor& target) {
+    const size_t n = pred.size();
+    if (target.size() != n) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument,
+            "HuberLoss::gradient: pred 与 target 尺寸不一致");
+    }
+    core::aligned_vector<float> g(n, 0.0f);
+    if (n > 0) {
+        const float* p = pred.data();
+        const float* t = target.data();
+        const float inv_n = 1.0f / static_cast<float>(n);
+        for (size_t i = 0; i < n; ++i) {
+            const float diff = p[i] - t[i];
+            if (std::fabs(diff) <= delta_) {
+                g[i] = diff * inv_n;
+            } else {
+                g[i] = delta_ * std::copysign(1.0f, diff) * inv_n;
+            }
+        }
+    }
+    return mylib::result<Tensor>::success(Tensor(pred.shape(), g));
+}
+
+mylib::result<std::string> HuberLoss::serialize_config() const {
+    // delta 默认 1.0，非默认时序列化
+    if (std::fabs(delta_ - 1.0f) > 1e-10f) {
+        return mylib::result<std::string>::success(
+            R"({"type":"huber","delta":)" + std::to_string(delta_) + "}");
+    }
+    return mylib::result<std::string>::success(R"({"type":"huber"})");
+}
+
+std::string HuberLoss::format_loss() const {
+    return "loss " + std::to_string(last_value_) + " (huber)";
+}
+
 // ─────────────── 静态注册 ───────────────
 struct LossRegistrar {
     LossRegistrar() {
@@ -328,6 +569,12 @@ struct LossRegistrar {
             []() { return std::make_unique<CiouLoss>(); });
         registry::LossRegistry::register_loss("dfl",
             []() { return std::make_unique<DflLoss>(); });
+        registry::LossRegistry::register_loss("binary_cross_entropy",
+            []() { return std::make_unique<BinaryCrossEntropyLoss>(); });
+        registry::LossRegistry::register_loss("focal",
+            []() { return std::make_unique<FocalLoss>(); });
+        registry::LossRegistry::register_loss("huber",
+            []() { return std::make_unique<HuberLoss>(); });
     }
 };
 

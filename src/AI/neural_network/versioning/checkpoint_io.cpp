@@ -9,6 +9,7 @@
 // - 全程 mylib::result，不抛异常
 
 #include "AI/neural_network/versioning/checkpoint_io.h"
+#include "AI/neural_network/core/aligned_allocator.h"
 
 #include <fstream>
 #include <sstream>

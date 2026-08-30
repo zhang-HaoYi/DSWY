@@ -2,7 +2,7 @@
 
 ## 概述
 
-在核心接口（算子 / 张量 / 注册表 / 运行时）之上，`neural_network` 补齐了从数据到训练到部署的完整闭环，包括：`Optimizer`（优化器）、`LRScheduler`（学习率调度）、`Trainer`（训练器）、`DataLoader`（数据加载）、`NdjsonDataset`（数据集合集）、`InferenceEngine`（推理引擎）、`CheckpointIO`（检查点导入导出）。
+在核心接口（算子 / 张量 / 注册表 / 运行时）之上，`neural_network` 补齐了从数据到训练到部署的完整闭环，包括：`Optimizer`（优化器）、`LRScheduler`（学习率调度）、`Trainer`（训练器）、`DAGTrainer`（DAG 训练器）、`DataLoader`（数据加载）、`NdjsonDataset`（数据集合集）、`DetectDataset`（检测数据集）、`InferenceEngine`（推理引擎）、`CheckpointIO`（检查点导入导出）、`Yolov8Loss`（YOLOv8 联合损失）、`AssignerBase` / `TaskAlignedAssigner`（目标分配器）。
 
 所有组件遵循统一约束：全程 `mylib::result`、不抛异常、无裸 `new` 持有、全中文注释与命名。
 
@@ -115,3 +115,231 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 - `CheckpointIO` 提供统一的**权重持久化**通道，`Trainer.save/load` 与 `InferenceEngine.save/load` 复用同一实现，保证「训练落盘 → 推理加载」的格式一致。
 - 检查点格式覆盖 json / yaml / onnx，`load_into` 按扩展名/魔数自动路由，`save→load` 回环一致便于回归验证。
 - 结构信息（算子配置 `seritalize/deserialize`）与权重信息（`parameters()`）分离：配置描述图结构，权重描述可训练数值，两者分工使版本路由（`VersionRouter`）可按结构版本迁移、检查点仅依赖权重字段。
+
+---
+
+## DAG 训练流水线
+
+### DAGTrainer（`training/dag_trainer.h`）
+
+`DAGTrainer` 是面向检测任务的训练器，基于 DAG 构建流水线（`DAGBuilder`）构建计算图，支持 YOLOv8 等复杂多输入/多输出拓扑结构。
+
+**核心流程**：
+1. `build(config)`：调用 `DAGBuilder::build()` 进行拓扑排序 + 算子实例化 + 调度器初始化
+2. `run(dataset, cfg)`：执行训练循环——前向 → 损失 → 手动逆序 backward → 优化器更新
+
+**关键结构**：
+
+| 结构 | 说明 |
+|------|------|
+| `TrainConfig` | DAG 训练配置（epochs/batch_size/optimizer/lr_scheduler/assigner/NMS 等） |
+| `NMSConfig` | NMS 配置（conf_threshold/iou_threshold/max_detections） |
+| `TrainResult` | 训练结果（final_loss + 每 epoch 损失序列） |
+
+**TrainConfig 关键字段**：
+
+| 字段 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `epochs` | int | 100 | 训练轮数 |
+| `batch_size` | size_t | 16 | 批大小 |
+| `optimizer` | string | "sgd" | 优化器类型（sgd/adam/adamw） |
+| `learning_rate` | float | 0.01 | 初始学习率 |
+| `momentum` | float | 0.937 | SGD 动量系数 |
+| `weight_decay` | float | 0.0005 | 权重衰减 |
+| `max_grad_norm` | float | 10.0 | 梯度裁剪阈值 |
+| `lr_scheduler_type` | string | "cosine" | 学习率调度器（cosine/step/exponential/none） |
+| `warmup_epochs` | int | 3 | Warmup 轮数 |
+| `warmup_lr` | float | 0.001 | Warmup 起始学习率 |
+| `final_lr` | float | 0.0001 | 余弦退火最终学习率 |
+| `assigner` | string | "task_aligned" | 目标分配器类型 |
+| `nms` | NMSConfig | - | NMS 配置 |
+
+### 使用示例
+
+```cpp
+#include "AI/neural_network/training/dag_trainer.h"
+#include "AI/neural_network/config/yolov8_presets.h"
+
+using namespace AI::neural_network;
+
+// 1. 加载预设配置
+const char* json = yolov8::presets::get_preset("s");
+
+// 2. 解析为 NetworkConfig
+auto cfg_result = builder::ConfigParser::parse(json);
+auto& net_cfg = cfg_result.value();
+
+// 3. 构建 DAG
+training::DAGTrainer trainer;
+trainer.build(net_cfg).value();
+
+// 4. 配置训练参数
+training::TrainConfig train_cfg;
+train_cfg.epochs = 50;
+train_cfg.batch_size = 8;
+train_cfg.optimizer = "adamw";
+train_cfg.learning_rate = 0.001f;
+train_cfg.lr_scheduler_type = "cosine";
+train_cfg.warmup_epochs = 5;
+train_cfg.save_every = 10;
+train_cfg.checkpoint_dir = "checkpoints/";
+
+// 5. 训练
+data::DetectDataset dataset(coco_path, images_dir, 640);
+auto result = trainer.run(dataset, train_cfg).value();
+```
+
+## YOLOv8 损失函数
+
+### Yolov8Loss（`loss/yolov8_loss.h`）
+
+YOLOv8 联合损失函数，组合 CIoU + BCE + DFL 三个子损失，通过权重系数加权求和：
+
+```
+Loss = box_weight × CIoU + cls_weight × BCE + dfl_weight × DFL
+```
+
+| 子损失 | 默认权重 | 说明 |
+|--------|----------|------|
+| CIoU | 7.5 | 边界框回归损失（完整 IoU + 中心距离 + 宽高比） |
+| BCE | 0.5 | 二元交叉熵分类损失 |
+| DFL | 1.5 | 分布聚焦损失（Distribution Focal Loss） |
+
+**关键接口**：
+
+```cpp
+class Yolov8Loss : public LossBase {
+public:
+    // 从参数 map 读取 box_weight, cls_weight, dfl_weight, balance
+    mylib::result<void> setup(const std::map<std::string, std::any>& params);
+
+    // 计算联合损失
+    mylib::result<float> compute(const Tensor& pred, const Tensor& target) override;
+
+    // 计算梯度
+    mylib::result<Tensor> gradient(const Tensor& pred, const Tensor& target) override;
+
+    // 格式化损失详情（含子损失信息）
+    std::string format_loss() const override;
+};
+```
+
+## 目标分配器
+
+### AssignerBase（`training/assigner.h`）
+
+检测训练中 GT→预测框 的正负样本分配抽象接口。为每个预测锚点分配目标类别、GT 框和分数。
+
+**核心数据结构**：
+
+```cpp
+// GT 目标框（xcycwh 归一化格式）
+struct Target {
+    int class_id = -1;
+    float xc = 0, yc = 0, w = 0, h = 0;
+};
+
+// 分配结果
+struct AssignerResult {
+    std::vector<int> target_classes;   // 每个锚点分配到的类别（-1 = 负样本）
+    std::vector<Target> target_boxes;  // 每个锚点分配到的 GT 框
+    std::vector<float> target_scores;  // 每个锚点分配到的分数（0.0f = 负样本）
+};
+```
+
+### TaskAlignedAssigner（`training/task_aligned_assigner.h`）
+
+基于 Task-Aligned Assigner（TOOD / RTMDet）的分配策略。
+
+**分配策略**：
+1. 计算每个 (anchor, gt) 对的匹配分数：`score^alpha × IoU^beta`
+2. 按匹配分数降序选取 topk 个正样本
+3. IoU 使用标准框 IoU（xcycwh → xyxy 后计算）
+
+**参数**：
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `topk` | 10 | 每个 GT 选取的 top-k 正样本数 |
+| `alpha` | 0.5 | 分类分数指数 |
+| `beta` | 6.0 | IoU 指数 |
+
+```cpp
+class TaskAlignedAssigner : public AssignerBase {
+public:
+    TaskAlignedAssigner(int topk = 10, float alpha = 0.5f, float beta = 6.0f);
+
+    AssignerResult assign(
+        const std::vector<Tensor>& pred_boxes,
+        const std::vector<Tensor>& pred_scores,
+        const std::vector<Target>& gt_targets) const override;
+
+    // 从 [N, 5] Tensor 解析 Target 列表
+    static std::vector<Target> parse_tensor_targets(const Tensor& target_tensor);
+};
+```
+
+## 扩展的注册表
+
+### AssignerRegistry（`registry/assigner_registry.h`）
+
+目标分配器注册表，基于 `TypeRegistry` 实现插件化注册和创建：
+
+```cpp
+// 注册分配器
+registry::AssignerRegistry::register_assigner("task_aligned",
+    []() { return std::make_unique<training::TaskAlignedAssigner>(); });
+
+// 创建分配器
+auto assigner = registry::AssignerRegistry::create("task_aligned").value();
+```
+
+### OptimizerRegistry（`registry/optimizer_registry.h`）
+
+优化器注册表，支持按类型名创建优化器实例（接收 `OptimizerConfig` 参数）：
+
+```cpp
+// 注册优化器
+registry::OptimizerRegistry::register_optimizer("adamw", [](const training::OptimizerConfig& cfg) {
+    return std::make_unique<training::Optimizer>(training::OptimizerKind::AdamW, cfg);
+});
+
+// 创建优化器
+auto opt = registry::OptimizerRegistry::create("adamw", config).value();
+```
+
+## 扩展的数据加载
+
+### DetectDataset（`data/detect_dataset.h`）
+
+检测图像数据集，读取 COCO 格式 instances.json（元数据）构建检测数据集。
+
+- **懒加载**：构造时只解析标注元数据，`get(index)` 时才解码对应 jpg
+- **图像解码**：使用 stb_image，缩放到目标尺寸后归一化，输出 `[C,H,W]` Tensor
+- **target 格式**：`[N, 5]`（每行 `[class_id, xc, yc, w, h]`，归一化中心框）
+- **便捷工厂**：`DetectDataset::create(ndjson_path)` 经 `ndjson_converter` 自动准备数据
+
+### NdjsonConverter（`data/ndjson_converter.h`）
+
+NDJSON 数据集到 COCO 格式的资源准备器。
+
+- 解析 Ultralytics 风格的 NDJSON 数据集
+- YOLO 归一化边界框 → COCO 像素坐标
+- 下载图像到本地 + 生成标准 COCO 格式 instances.json
+- 智能缓存：优先加载已转换数据集（缓存命中直接返回）
+
+## InferenceEngine 扩展
+
+`InferenceEngine` 已扩展支持 DAG 模式，可配合 `DAGTrainer` 使用：
+
+```cpp
+// 1. 训练
+training::DAGTrainer trainer;
+trainer.build(net_cfg).value();
+auto result = trainer.run(dataset, train_cfg).value();
+
+// 2. 推理（复用训练后的网络配置）
+inference::InferenceEngine engine(net_cfg);
+auto out = engine.forward(input).value();
+auto post = engine.postprocess(out).value();  // softmax + top-k
+```

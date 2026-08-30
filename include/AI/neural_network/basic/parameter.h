@@ -9,6 +9,7 @@
 #pragma once
 
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/core/aligned_allocator.h"
 
 namespace AI::neural_network {
 
@@ -26,14 +27,15 @@ public:
     Tensor& value() { return value_; }
 
     // 访问梯度（与 value 同长）
-    const std::vector<float>& grad() const { return value_.grad(); }
-    std::vector<float>& grad() { return value_.grad(); }
+    const core::aligned_vector<float>& grad() const { return value_.grad(); }
+    core::aligned_vector<float>& grad() { return value_.grad(); }
 
     // 判断是否有梯度（已累积）
     bool has_grad() const { return value_.has_grad(); }
 
     // 累积梯度（反向传播调用）
-    void add_grad_inplace(const std::vector<float>& dw) {
+    template <typename Alloc>
+    void add_grad_inplace(const std::vector<float, Alloc>& dw) {
         value_.add_grad_inplace(dw);
     }
 
@@ -43,7 +45,8 @@ public:
     }
 
     // 更新权重（优化器回调）：param -= delta
-    void dec_inplace(const std::vector<float>& delta) {
+    template <typename Alloc>
+    void dec_inplace(const std::vector<float, Alloc>& delta) {
         auto& v = value_.values();
         size_t n = std::min(v.size(), delta.size());
         for (size_t i = 0; i < n; ++i) {

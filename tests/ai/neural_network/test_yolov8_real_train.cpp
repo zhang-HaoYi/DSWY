@@ -1,0 +1,173 @@
+// test_yolov8_real_train.cpp - YOLOv8 真实数据集训练流水线验证
+//
+// 验证完整链路：NDJSON → DetectDataset → DAGBuilder → DAGTrainer → 训练循环
+// 使用小型检测数据集做 smoke test，验证管道不崩溃、损失可计算
+
+#include <debug/test.hpp>
+#include "AI/neural_network/config/yolov8_presets.h"
+#include "AI/neural_network/core/config.h"
+
+// 注意：operator_registry.h 和 loss_registry.h 必须在 dag_builder.h 之前
+// 否则 AI::neural_network::runtime 命名空间会导致 runtime::registry::TypeRegistry 解析失败
+#include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/registry/loss_registry.h"
+#include "AI/neural_network/builder/network_builder.h"
+#include "AI/neural_network/runtime/dag_builder.h"
+#include "AI/neural_network/training/dag_trainer.h"
+#include "AI/neural_network/data/detect_dataset.h"
+#include "AI/neural_network/data/ndjson_converter.h"
+
+// 强制链接静态库中的算子注册对象
+#include "AI/neural_network/operators/conv2d_operator.h"
+#include "AI/neural_network/operators/batch_norm_operator.h"
+#include "AI/neural_network/operators/silu_operator.h"
+#include "AI/neural_network/operators/c2f_operator.h"
+#include "AI/neural_network/operators/sppf_operator.h"
+#include "AI/neural_network/operators/upsample_operator.h"
+#include "AI/neural_network/operators/concat_operator.h"
+#include "AI/neural_network/operators/detect_head_operator.h"
+#include "AI/neural_network/operators/dense_operator.h"
+#include "AI/neural_network/operators/activation_operator.h"
+#include "AI/neural_network/operators/pooling_operator.h"
+#include "AI/neural_network/registry/loss_operators.h"
+
+#include "message/print.hpp"
+#include "thread/pool.hpp"
+
+// stb_image 实现宏（仅在本源文件定义一次）
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+
+#include <iostream>
+#include <string>
+
+namespace {
+void force_register() {
+    using namespace AI::neural_network::operators;
+    Conv2dOperator c; (void)c;
+    BatchNormOperator b; (void)b;
+    SiluOperator s; (void)s;
+    DenseOperator d; (void)d;
+    ActivationOperator a(ActivationType::RELU); (void)a;
+    MseLoss ml; (void)ml;
+    CrossEntropyLoss ce; (void)ce;
+    CiouLoss ciou; (void)ciou;
+    DflLoss dfl; (void)dfl;
+    BinaryCrossEntropyLoss bce; (void)bce;
+    FocalLoss focal; (void)focal;
+    HuberLoss huber; (void)huber;
+}
+}
+
+static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
+
+class yolov8_real_train_fixture : public debug::test::test_fixture {
+protected:
+    void set_up() override {
+        auto& pool = thread::get_pool();
+        if (!pool.is_initialized()) pool.init();
+        force_register();
+        ndjson_path = DEFAULT_NDJSON;
+    }
+    std::string ndjson_path;
+};
+
+// ── 测试 1: 加载数据集 ──
+DEBUG_TEST_F(yolov8_real_train_fixture, load_dataset) {
+    auto ds = AI::neural_network::data::DetectDataset::create(
+        std::filesystem::path(ndjson_path), 640, true);  // download_images=true
+    DEBUG_EXPECT_TRUE(ds.ok());
+    if (ds.ok()) {
+        print(MES::_inf, "数据集加载成功，样本数: {}", ds.value().size());
+        auto sample = ds.value().get(0);
+        if (sample.ok()) {
+            print(MES::_inf, "输入: [{}, {}, {}] 目标: [{}, {}]",
+                sample.value().input.dim(0), sample.value().input.dim(1), sample.value().input.dim(2),
+                sample.value().target.dim(0), sample.value().target.dim(1));
+        }
+    }
+}
+
+// ── 测试 2: 构建 DAG ──
+DEBUG_TEST_F(yolov8_real_train_fixture, build_dag) {
+    auto config = AI::neural_network::ConfigParser::parse_json(
+        AI::neural_network::yolov8::presets::YOLOV8N_JSON);
+    DEBUG_EXPECT_TRUE(config.ok());
+    if (!config.ok()) return;
+
+    auto dag = AI::neural_network::runtime::DAGBuilder::build(config.value());
+    DEBUG_EXPECT_TRUE(dag.ok());
+    if (dag.ok()) {
+        print(MES::_inf, "DAG 构建成功，算子数: {}", dag.value()->operators.size());
+    }
+}
+
+// ── 测试 3: 构建 DAGTrainer ──
+DEBUG_TEST_F(yolov8_real_train_fixture, build_dag_trainer) {
+    auto config = AI::neural_network::ConfigParser::parse_json(
+        AI::neural_network::yolov8::presets::YOLOV8N_JSON);
+    DEBUG_EXPECT_TRUE(config.ok());
+    if (!config.ok()) return;
+
+    AI::neural_network::training::DAGTrainer trainer;
+    auto build_result = trainer.build(config.value());
+    DEBUG_EXPECT_TRUE(build_result.ok());
+}
+
+// ── 测试 4: 训练 1 epoch（简化网络 + 真实数据集）──
+DEBUG_TEST_F(yolov8_real_train_fixture, train_1_epoch) {
+    auto ds = AI::neural_network::data::DetectDataset::create(
+        std::filesystem::path(ndjson_path), 640, true);  // download_images=true
+    DEBUG_EXPECT_TRUE(ds.ok());
+    if (!ds.ok()) return;
+
+    // 简化网络：conv→bn→silu→conv→bn→silu
+    std::string simple_json = R"({
+        "name": "test_detection",
+        "version": "1.0",
+        "operators": [
+            {"type": "conv2d", "name": "conv1", "params": {"in_channels": 3, "out_channels": 16, "kernel_size": 3, "stride": 2, "padding": 1}},
+            {"type": "batch_norm", "name": "bn1", "params": {"num_features": 16}},
+            {"type": "silu", "name": "silu1"},
+            {"type": "conv2d", "name": "conv2", "params": {"in_channels": 16, "out_channels": 32, "kernel_size": 3, "stride": 2, "padding": 1}},
+            {"type": "batch_norm", "name": "bn2", "params": {"num_features": 32}},
+            {"type": "silu", "name": "silu2"}
+        ],
+        "connections": [
+            {"from": "silu1", "to": "conv2"}
+        ],
+        "loss": {"type": "mse"}
+    })";
+
+    auto config = AI::neural_network::ConfigParser::parse_json(simple_json);
+    DEBUG_EXPECT_TRUE(config.ok());
+    if (!config.ok()) return;
+
+    AI::neural_network::training::DAGTrainer trainer;
+    auto build_result = trainer.build(config.value());
+    DEBUG_EXPECT_TRUE(build_result.ok());
+    if (!build_result.ok()) return;
+
+    AI::neural_network::training::TrainConfig train_cfg;
+    train_cfg.epochs = 2;
+    train_cfg.batch_size = 1;
+    train_cfg.log_every = 1;
+    train_cfg.learning_rate = 0.001f;
+    train_cfg.seed = 42;
+
+    print(MES::_inf, "开始训练...");
+    auto result = trainer.run(ds.value(), train_cfg);
+    print(MES::_inf, "训练结果: ok={} losses_size={} final_loss={} message={}",
+        result.ok(), result.value().losses.size(), result.value().final_loss, result.value().message);
+    DEBUG_EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+        print(MES::_inf, "训练完成，final_loss={}", result.value().final_loss);
+        // 验证损失记录非空
+        DEBUG_EXPECT_TRUE(result.value().losses.size() > 0);
+    }
+}
+
+int main(int argc, char** argv) {
+    debug::test::init(&argc, argv);
+    return debug::test::run_all_tests();
+}

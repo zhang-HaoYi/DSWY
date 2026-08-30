@@ -23,6 +23,7 @@
 #include "mylib/result.hpp"
 #include "AI/neural_network/data/dataset.h"
 #include "AI/neural_network/data/ndjson_converter.h"
+#include "AI/neural_network/core/aligned_allocator.h"
 
 namespace AI::neural_network::data {
 
@@ -80,20 +81,20 @@ private:
     };
 
     // LRU 缓存类型
-    using cache_list_t = std::list<std::pair<size_t, std::vector<float>>>;
+    using cache_list_t = std::list<std::pair<size_t, core::aligned_vector<float>>>;
     using cache_map_t = std::unordered_map<size_t, cache_list_t::iterator>;
 
     // 解析 COCO annotations
     mylib::result<void> load_annotations_(const std::filesystem::path& coco_path);
 
     // 加载图像并执行 YOLOv8 letterbox 预处理（对齐旧分支）
-    std::vector<float> load_and_letterbox(size_t index) const;
+    core::aligned_vector<float> load_and_letterbox(size_t index) const;
 
     // 生成确定性占位噪声（图像缺失时使用）
-    std::vector<float> generate_placeholder(size_t index) const;
+    core::aligned_vector<float> generate_placeholder(size_t index) const;
 
     // 从缓存数据构建 Sample
-    Sample build_sample(size_t index, const std::vector<float>& pixel_data) const;
+    Sample build_sample(size_t index, const core::aligned_vector<float>& pixel_data) const;
 
     std::vector<ImageEntry> images_;
     std::filesystem::path images_dir_;

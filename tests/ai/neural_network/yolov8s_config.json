@@ -1,0 +1,28 @@
+{
+  "name": "yolov8s",
+  "version": "1.0",
+  "operators": [
+    {"type": "conv2d", "name": "stem_conv", "params": {"in_channels": 3, "out_channels": 32, "kernel_size": 3, "stride": 2, "padding": 1}},
+    {"type": "batch_norm", "name": "stem_bn", "params": {"num_features": 32}},
+    {"type": "silu", "name": "stem_silu"},
+
+    {"type": "c2f", "name": "stage2", "params": {"in_channels": 32, "out_channels": 64, "n": 1, "shortcut": true}},
+    {"type": "c2f", "name": "stage3", "params": {"in_channels": 64, "out_channels": 128, "n": 2, "shortcut": true}},
+    {"type": "c2f", "name": "stage4", "params": {"in_channels": 128, "out_channels": 256, "n": 2, "shortcut": true}},
+    {"type": "c2f", "name": "stage5", "params": {"in_channels": 256, "out_channels": 512, "n": 1, "shortcut": true}},
+
+    {"type": "sppf", "name": "sppf", "params": {"in_channels": 512, "out_channels": 256, "kernel_size": 5}},
+
+    {"type": "upsample", "name": "upsample1", "params": {"scale_factor": 2, "mode": "nearest"}},
+    {"type": "concat", "name": "neck_concat1", "params": {"dim": 1}},
+    {"type": "c2f", "name": "neck_c2f1", "params": {"in_channels": 384, "out_channels": 128, "n": 1, "shortcut": false}},
+
+    {"type": "upsample", "name": "upsample2", "params": {"scale_factor": 2, "mode": "nearest"}},
+    {"type": "concat", "name": "neck_concat2", "params": {"dim": 1}},
+    {"type": "c2f", "name": "neck_c2f2", "params": {"in_channels": 192, "out_channels": 64, "n": 1, "shortcut": false}},
+
+    {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [64, 128, 256], "num_classes": 80, "reg_max": 16}}
+  ],
+  "loss": {"type": "ciou"},
+  "training": {"epochs": 10, "batch_size": 4, "learning_rate": 0.01}
+}

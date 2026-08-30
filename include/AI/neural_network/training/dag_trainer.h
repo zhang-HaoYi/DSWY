@@ -1,0 +1,93 @@
+// dag_trainer.h - DAG 训练流水线接口定义
+//
+// 功能：
+// - NMSConfig NMS 配置（置信度/IOU 阈值、最大检测数）
+// - TrainConfig DAG 训练配置（epochs/batch_size/optimizer/lr_scheduler/assigner/NMS 等）
+// - TrainResult 训练结果（最终损失 + 每 epoch 损失序列）
+// - DAGTrainer 训练器（build 构建 DAG + run 执行训练循环）
+//
+// 设计说明：
+// - DAGTrainer 先通过 DAGBuilder::build() 构建 DAG（拓扑排序 + 算子实例化 + 调度器初始化）
+// - 训练循环中手动逆序调用 op->backward()（不走 DAG 的 backward）
+// - 全程 mylib::result，不抛异常
+// - 使用前向声明避免 dag_builder.h 的 namespace AI::neural_network::runtime
+//   与 loss_registry.h 中 runtime::registry::TypeRegistry 产生命名空间冲突
+
+#pragma once
+
+#include <string>
+#include <vector>
+#include <memory>
+#include <map>
+#include <any>
+
+#include "mylib/result.hpp"
+#include "AI/neural_network/core/config.h"
+#include "AI/neural_network/core/loss.h"
+#include "AI/neural_network/data/dataset.h"
+
+// 关键：loss_registry.h 必须在任何可能引入 AI::neural_network::runtime 命名空间的 include 之前
+#include "AI/neural_network/registry/loss_registry.h"
+
+namespace AI::neural_network::training {
+
+// NMS 配置
+struct NMSConfig {
+    float conf_threshold = 0.25f;       ///< 置信度阈值
+    float iou_threshold = 0.45f;        ///< IoU 阈值
+    int max_detections = 300;           ///< 最大检测数
+};
+
+// DAG 训练配置
+struct TrainConfig {
+    int epochs = 100;                   ///< 训练轮数
+    size_t batch_size = 16;             ///< 批大小
+    int log_every = 10;                 ///< 每 N 批打印日志（0 关闭）
+    int save_every = 0;                 ///< 每 N epoch 保存检查点（0 关闭）
+    std::string checkpoint_dir;         ///< 检查点保存目录
+    unsigned seed = 42;                 ///< 随机种子
+    std::string optimizer = "sgd";      ///< 优化器类型（sgd/adam/adamw）
+    float learning_rate = 0.01f;        ///< 初始学习率
+    float momentum = 0.937f;            ///< SGD 动量系数
+    float weight_decay = 0.0005f;       ///< 权重衰减
+    float max_grad_norm = 10.0f;        ///< 梯度裁剪阈值
+    std::string lr_scheduler_type = "cosine";  ///< 学习率调度器（cosine/step/exponential/none）
+    int warmup_epochs = 3;              ///< Warmup 轮数
+    float warmup_lr = 0.001f;           ///< Warmup 起始学习率
+    float final_lr = 0.0001f;           ///< 余弦退火最终学习率
+    std::string assigner = "task_aligned";  ///< 目标分配器类型
+    std::map<std::string, std::any> assigner_params;  ///< 分配器参数
+    NMSConfig nms;                      ///< NMS 配置
+};
+
+// DAG 训练结果
+struct TrainResult {
+    bool ok = false;                    ///< 是否成功
+    float final_loss = 0.0f;            ///< 最终（最后 epoch）平均损失
+    std::vector<float> losses;          ///< 每 epoch 的平均损失
+    std::string message;                ///< 错误/状态信息
+};
+
+// DAG 训练器
+class DAGTrainer {
+public:
+    DAGTrainer();   // 定义在 .cpp（PIMPL 需要完整类型）
+    ~DAGTrainer();  // 定义在 .cpp（需要完整 DAGState 类型来销毁）
+
+    // 禁止拷贝（unique_ptr<DAGState> 不可拷贝）
+    DAGTrainer(const DAGTrainer&) = delete;
+    DAGTrainer& operator=(const DAGTrainer&) = delete;
+
+    // 从 NetworkConfig 构建 DAG（拓扑排序 + 算子实例化 + 损失函数创建）
+    mylib::result<void> build(const NetworkConfig& config);
+
+    // 执行训练循环（前向 → 损失 → 反向 → 优化器更新）
+    mylib::result<TrainResult> run(const data::Dataset& dataset, const TrainConfig& cfg);
+
+private:
+    struct DAGState;  // 不透明结构（避免在头文件中引入 dag_builder.h 的命名空间冲突）
+    std::unique_ptr<DAGState> dag_state_;   ///< DAG 构建结果
+    std::shared_ptr<LossBase> loss_fn_;     ///< 损失函数
+};
+
+} // namespace AI::neural_network::training

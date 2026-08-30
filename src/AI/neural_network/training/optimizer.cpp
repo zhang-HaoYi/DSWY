@@ -32,7 +32,7 @@ mylib::result<void> Optimizer::add_parameters(const std::vector<Parameter*>& par
 float Optimizer::compute_clip_scale_() {
     // 1. NaN/inf 防御：将含非有限元素的参数梯度整体置零
     for (auto* p : params_) {
-        std::vector<float>& g = p->grad();
+        core::aligned_vector<float>& g = p->grad();
         bool bad = false;
         for (float x : g) {
             if (!std::isfinite(x)) { bad = true; break; }
@@ -71,8 +71,8 @@ mylib::result<void> Optimizer::step() {
     const bool decoupled = config_.decoupled_weight_decay;
 
     for (auto* p : params_) {
-        const std::vector<float>& g = p->grad();
-        std::vector<float>& param = p->value().values();
+        const core::aligned_vector<float>& g = p->grad();
+        core::aligned_vector<float>& param = p->value().values();
         const size_t n = param.size();
         if (n == 0) continue;
 
@@ -85,7 +85,7 @@ mylib::result<void> Optimizer::step() {
             return i < gn ? g[i] : 0.0f;
         };
 
-        std::vector<float> delta(n, 0.0f);
+        core::aligned_vector<float> delta(n, 0.0f);
 
         if (config_.kind == OptimizerKind::SGD) {
             if (config_.momentum > 0.0f && config_.momentum < 1.0f) {

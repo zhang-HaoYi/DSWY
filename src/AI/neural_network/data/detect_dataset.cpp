@@ -128,7 +128,7 @@ void DetectDataset::clear_cache() const {
 // - 返回 NCHW 布局 float [0,1]
 // - 图像缺失或加载失败时生成确定性占位噪声
 
-std::vector<float> DetectDataset::load_and_letterbox(size_t index) const {
+core::aligned_vector<float> DetectDataset::load_and_letterbox(size_t index) const {
     const auto& img_info = images_[index];
     size_t flat_size = 3u * img_size_ * img_size_;
 
@@ -148,7 +148,7 @@ std::vector<float> DetectDataset::load_and_letterbox(size_t index) const {
                 int pad_x = static_cast<int>((img_size_ - new_w) / 2);
                 int pad_y = static_cast<int>((img_size_ - new_h) / 2);
 
-                std::vector<float> resized(flat_size, 114.0f / 255.0f);  // 灰色 padding
+                core::aligned_vector<float> resized(flat_size, 114.0f / 255.0f);  // 灰色 padding
                 const unsigned char* px = img.data;
                 for (int c = 0; c < 3; ++c) {
                     for (int nh = 0; nh < new_h; ++nh) {
@@ -181,9 +181,9 @@ std::vector<float> DetectDataset::load_and_letterbox(size_t index) const {
 
 // ========== 确定性占位噪声 ==========
 
-std::vector<float> DetectDataset::generate_placeholder(size_t index) const {
+core::aligned_vector<float> DetectDataset::generate_placeholder(size_t index) const {
     size_t flat_size = 3u * img_size_ * img_size_;
-    std::vector<float> placeholder(flat_size, 0.0f);
+    core::aligned_vector<float> placeholder(flat_size, 0.0f);
     for (size_t c = 0; c < 3; ++c) {
         for (size_t th = 0; th < img_size_; ++th) {
             for (size_t tw = 0; tw < img_size_; ++tw) {
@@ -200,12 +200,12 @@ std::vector<float> DetectDataset::generate_placeholder(size_t index) const {
 
 // ========== 从缓存数据构建 Sample ==========
 
-Sample DetectDataset::build_sample(size_t index, const std::vector<float>& pixel_data) const {
+Sample DetectDataset::build_sample(size_t index, const core::aligned_vector<float>& pixel_data) const {
     Sample sample;
     sample.input = Tensor({3, img_size_, img_size_}, pixel_data);
 
     const auto& img = images_[index];
-    std::vector<float> tgt;
+    core::aligned_vector<float> tgt;
     if (!img.boxes.empty()) {
         tgt.reserve(img.boxes.size() * 5);
         for (const auto& b : img.boxes) {
