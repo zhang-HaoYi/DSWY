@@ -35,6 +35,8 @@
 #include "AI/neural_network/operators/sppf_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
 #include "AI/neural_network/registry/loss_operators.h"
+#include "AI/neural_network/loss/yolov8_loss.h"
+#include "AI/neural_network/registry/loss_registry.h"
 
 #include "message/print.hpp"
 #include "thread/pool.hpp"
@@ -67,6 +69,12 @@ void force_register() {
     BinaryCrossEntropyLoss bce; (void)bce;
     FocalLoss focal; (void)focal;
     HuberLoss huber; (void)huber;
+
+    // 手动注册 yolov8 损失函数
+    AI::neural_network::registry::LossRegistry::register_loss("yolov8",
+        []() -> std::unique_ptr<AI::neural_network::LossBase> {
+            return std::make_unique<AI::neural_network::loss::Yolov8Loss>();
+        });
 }
 }
 

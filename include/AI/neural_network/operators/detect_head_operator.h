@@ -40,6 +40,9 @@ public:
     // 反向传播：简化版不实现（梯度由 Trainer 处理）
     mylib::result<Tensor> backward(const Tensor& grad_output) override;
 
+    // 反向传播多输入：将 1D flat 梯度拆分回各尺度特征图的 4D 梯度
+    mylib::result<std::vector<Tensor>> backward_multi(const Tensor& grad_output);
+
     // 算子类型
     std::string type() const override;
 

@@ -476,7 +476,8 @@ mylib::result<Tensor> C2fOperator::backward(const Tensor& grad_output) {
             auto bwd = (*it)->backward(g_residual);
             if (!bwd.ok()) {
                 return mylib::result<Tensor>::failure(bwd.error(),
-                    "C2fOperator::backward: bottleneck[" + std::to_string(i) + "] backward 失败");
+                    "C2fOperator::backward: bottleneck[" + std::to_string(i) + "] backward 失败: "
+                    + bwd.error_string() + " grad_shape=" + std::to_string(g_residual.ndim()) + "D");
             }
             g_residual = std::move(bwd.value());
         }

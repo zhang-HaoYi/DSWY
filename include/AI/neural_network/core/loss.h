@@ -47,7 +47,7 @@ public:
     virtual std::string format_loss() const = 0;
 
 protected:
-    float last_value_ = 0.0f;
+    mutable float last_value_ = 0.0f;
 };
 
 // 损失函数工厂函数类型

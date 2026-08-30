@@ -355,6 +355,28 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         }
                     }
 
+                    // DetectHead 多输入：用 backward_multi 将 1D 梯度拆分回各尺度特征图
+                    if (auto* detect = dynamic_cast<operators::DetectHeadOperator*>(op.get())) {
+                        auto multi_bwd = detect->backward_multi(grad_in);
+                        if (multi_bwd.ok()) {
+                            auto upstream_deps = runtime::DAGBuilder::get_dependencies(
+                                op_name, dag_state_->connections);
+                            size_t n_parts = std::min(multi_bwd.value().size(), upstream_deps.size());
+                            for (size_t pi = 0; pi < n_parts; ++pi) {
+                                const std::string& upstream_name = upstream_deps[pi];
+                                if (dag_state_->grad_router.has(upstream_name)) {
+                                    auto add_r = dag_state_->grad_router.get(upstream_name).add(multi_bwd.value()[pi]);
+                                    if (add_r.ok()) {
+                                        dag_state_->grad_router.store(upstream_name, add_r.value());
+                                    }
+                                } else {
+                                    dag_state_->grad_router.store(upstream_name, multi_bwd.value()[pi]);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
                     // 将梯度存入路由表，供上游节点使用
                     // 查找该节点的所有输入连接（我依赖谁 → 谁是我的上游）
                     // conn.to == op_name 表示 op_name 依赖 conn.from（上游）

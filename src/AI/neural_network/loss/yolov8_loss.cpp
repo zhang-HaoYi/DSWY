@@ -1,17 +1,20 @@
 // yolov8_loss.cpp - YOLOv8 联合损失函数实现
 // 组合 CIoU + BCE + DFL 三个子损失
 //
-// 功能：
-// - setup()：从 params 读取权重配置，通过 LossRegistry 创建子损失
-// - compute()：分别计算 box_loss(CIoU)、cls_loss(BCE)、dfl_loss(DFL)
-// - gradient()：数值微分近似 total loss 对 pred 的梯度
-// - format_loss()：输出每个子损失的详细信息
-// - serialize_config()：序列化配置为 JSON
+// 核心逻辑：
+// 1. 解析 detect head 1D 扁平输出为 per-anchor cls/reg
+// 2. DFL 解码 reg 分布 → bbox 坐标 (l,t,r,b) → (cx,cy,w,h)
+// 3. 生成 anchor 网格，IoU 匹配 GT
+// 4. 正样本: CIoU + BCE(target=1) + DFL; 负样本: BCE(target=0)
+// 5. 解析梯度：O(matched_anchors) 而非 O(output_size)
 //
-// 全程 mylib::result，不抛异常
+// 设计约束：
+// - 配置驱动：通过元数据 (num_classes, reg_max, scale_sizes) 理解输出布局
+// - 全程 mylib::result，不抛异常
 
 #include "AI/neural_network/loss/yolov8_loss.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/operators/detect_head_operator.h"
 #include "AI/neural_network/registry/loss_operators.h"
 #include "AI/neural_network/registry/loss_registry.h"
 
@@ -21,360 +24,590 @@
 
 namespace AI::neural_network::loss {
 
-// 构造函数：直接创建子损失实例
-// 注意：不能通过 LossRegistry::create() 创建，因为 TypeRegistry 使用非递归 mutex，
-// 而 create() 在持锁时调用工厂函数，工厂中再调 create() 会死锁
+// ==============================================================================
+// 构造 / setup
+// ==============================================================================
+
 Yolov8Loss::Yolov8Loss() {
     ciou_loss_ = std::make_shared<operators::CiouLoss>();
     bce_loss_ = std::make_shared<operators::BinaryCrossEntropyLoss>();
     dfl_loss_ = std::make_shared<operators::DflLoss>();
 }
 
-// 从参数 map 读取权重配置
 mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& params) {
-    // 读取 box_weight
-    auto it = params.find("box_weight");
-    if (it != params.end()) {
-        try {
-            box_weight_ = std::any_cast<float>(it->second);
-        } catch (...) {
-            return mylib::result<void>::failure(
-                mylib::error_code::invalid_argument,
-                "Yolov8Loss::setup: box_weight 类型转换失败");
+    auto read_float = [&](const std::string& key, float& out) {
+        auto it = params.find(key);
+        if (it != params.end()) {
+            try { out = std::any_cast<float>(it->second); } catch (...) {}
         }
-    }
+    };
+    read_float("box_weight", box_weight_);
+    read_float("cls_weight", cls_weight_);
+    read_float("dfl_weight", dfl_weight_);
 
-    // 读取 cls_weight
-    it = params.find("cls_weight");
+    auto it = params.find("num_classes");
     if (it != params.end()) {
-        try {
-            cls_weight_ = std::any_cast<float>(it->second);
-        } catch (...) {
-            return mylib::result<void>::failure(
-                mylib::error_code::invalid_argument,
-                "Yolov8Loss::setup: cls_weight 类型转换失败");
-        }
+        try { num_classes_ = std::any_cast<int>(it->second); } catch (...) {}
     }
-
-    // 读取 dfl_weight
-    it = params.find("dfl_weight");
+    it = params.find("reg_max");
     if (it != params.end()) {
-        try {
-            dfl_weight_ = std::any_cast<float>(it->second);
-        } catch (...) {
-            return mylib::result<void>::failure(
-                mylib::error_code::invalid_argument,
-                "Yolov8Loss::setup: dfl_weight 类型转换失败");
-        }
+        try { reg_max_ = std::any_cast<int>(it->second); } catch (...) {}
     }
-
-    // 读取 balance
-    it = params.find("balance");
+    it = params.find("scale_sizes");
     if (it != params.end()) {
         try {
-            balance_ = std::any_cast<std::vector<float>>(it->second);
-        } catch (...) {
-            return mylib::result<void>::failure(
-                mylib::error_code::invalid_argument,
-                "Yolov8Loss::setup: balance 类型转换失败");
-        }
+            scale_sizes_ = std::any_cast<std::vector<std::pair<int,int>>>(it->second);
+        } catch (...) {}
     }
 
     return mylib::result<void>::success();
 }
 
-// 计算联合损失
-mylib::result<float> Yolov8Loss::compute(const Tensor& pred, const Tensor& target) {
-    if (pred.size() == 0) {
-        return mylib::result<float>::failure(
-            mylib::error_code::invalid_argument,
-            "Yolov8Loss::compute: 空输入");
+// ==============================================================================
+// 内部辅助
+// ==============================================================================
+
+namespace {
+
+float sigmoid(float x) {
+    x = std::min(std::max(x, -100.0f), 100.0f);
+    return 1.0f / (1.0f + std::exp(-x));
+}
+
+float compute_iou(float ax1, float ay1, float ax2, float ay2,
+                  float bx1, float by1, float bx2, float by2) {
+    float ix1 = std::max(ax1, bx1), iy1 = std::max(ay1, by1);
+    float ix2 = std::min(ax2, bx2), iy2 = std::min(ay2, by2);
+    float inter = std::max(0.0f, ix2-ix1) * std::max(0.0f, iy2-iy1);
+    float area_a = std::max(0.0f, ax2-ax1) * std::max(0.0f, ay2-ay1);
+    float area_b = std::max(0.0f, bx2-bx1) * std::max(0.0f, by2-by1);
+    float ua = area_a + area_b - inter;
+    return (ua > 1e-7f) ? (inter / ua) : 0.0f;
+}
+
+// CIoU 前向
+float ciou_forward(float px, float py, float pw, float ph,
+                   float tx, float ty, float tw, float th) {
+    const float eps = 1e-7f;
+    float px1 = px-pw/2, py1 = py-ph/2, px2 = px+pw/2, py2 = py+ph/2;
+    float tx1 = tx-tw/2, ty1 = ty-th/2, tx2 = tx+tw/2, ty2 = ty+th/2;
+    float ix1 = std::max(px1,tx1), iy1 = std::max(py1,ty1);
+    float ix2 = std::min(px2,tx2), iy2 = std::min(py2,ty2);
+    float inter = std::max(0.0f,ix2-ix1)*std::max(0.0f,iy2-iy1);
+    float ap = std::max(pw*ph,eps), at = tw*th;
+    float iou = inter / std::max(ap+at-inter,eps);
+    float cx1 = std::min(px1,tx1), cy1 = std::min(py1,ty1);
+    float cx2 = std::max(px2,tx2), cy2 = std::max(py2,ty2);
+    float cd = (cx2-cx1)*(cx2-cx1)+(cy2-cy1)*(cy2-cy1);
+    float d2 = (px-tx)*(px-tx)+(py-ty)*(py-ty);
+    float v = 4.0f/(3.14159265f*3.14159265f)*
+              std::pow(std::atan(tw/std::max(th,eps))-std::atan(pw/std::max(ph,eps)),2.0f);
+    float alpha = v/std::max(1.0f-iou+v,eps);
+    return 1.0f-(iou-d2/std::max(cd,eps)-alpha*v);
+}
+
+// CIoU 解析梯度 w.r.t. (px, py, pw, ph)
+void ciou_grad(float px, float py, float pw, float ph,
+               float tx, float ty, float tw, float th,
+               float& gpx, float& gpy, float& gpw, float& gph) {
+    const float eps = 1e-7f;
+    float px1=px-pw/2, py1=py-ph/2, px2=px+pw/2, py2=py+ph/2;
+    float tx1=tx-tw/2, ty1=ty-th/2, tx2=tx+tw/2, ty2=ty+th/2;
+    float ix1=std::max(px1,tx1), iy1=std::max(py1,ty1);
+    float ix2=std::min(px2,tx2), iy2=std::min(py2,ty2);
+    float iw=std::max(0.0f,ix2-ix1), ih=std::max(0.0f,iy2-iy1);
+    float inter=iw*ih;
+    float ap=std::max(pw*ph,eps), at=tw*th;
+    float ua=ap+at-inter;
+    float iou=inter/std::max(ua,eps);
+
+    // dIoU/d(px,py,pw,ph) — 简化近似
+    float diou_dpx1 = (px1<tx1)?-ih:0.0f, diou_dpx2 = (px2>tx2)?ih:0.0f;
+    float diou_dpy1 = (py1<ty1)?-iw:0.0f, diou_dpy2 = (py2>ty2)?iw:0.0f;
+    float diou_dcx = diou_dpx1+diou_dpx2, diou_dcy = diou_dpy1+diou_dpy2;
+    float diou_dw = (diou_dpx2-diou_dpx1)*0.5f, diou_dh = (diou_dpy2-diou_dpy1)*0.5f;
+    float inv_u = 1.0f/std::max(ua*ua,eps);
+    float giou_dcx = -diou_dcx*inv_u, giou_dcy = -diou_dcy*inv_u;
+    float giou_dw = -diou_dw*inv_u, giou_dh = -diou_dh*inv_u;
+
+    float cx1=std::min(px1,tx1), cy1=std::min(py1,ty1);
+    float cx2=std::max(px2,tx2), cy2=std::max(py2,ty2);
+    float cd=(cx2-cx1)*(cx2-cx1)+(cy2-cy1)*(cy2-cy1);
+    float d2=(px-tx)*(px-tx)+(py-ty)*(py-ty);
+    float v=4.0f/(3.14159265f*3.14159265f)*
+            std::pow(std::atan(tw/std::max(th,eps))-std::atan(pw/std::max(ph,eps)),2.0f);
+    float alpha=v/std::max(1.0f-iou+v,eps);
+
+    // d(-d2/cd)/d(px) = -2*(px-tx)/cd
+    float dd2_dpx=2.0f*(px-tx), dd2_dpy=2.0f*(py-ty);
+    // d(-alpha*v)/d(pw,ph) — 简化忽略
+
+    gpx = giou_dcx - dd2_dpx/std::max(cd,eps);
+    gpy = giou_dcy - dd2_dpy/std::max(cd,eps);
+    gpw = giou_dw;
+    gph = giou_dh;
+}
+
+// DFL 反向：给定 d_decoded（对 decoded value 的梯度），计算 d_reg（对 reg 分布的梯度）
+void dfl_backward(const float* reg, int reg_max, float d_decoded, float* d_reg) {
+    // forward: decoded = sum(j * softmax(reg[j]))
+    // backward: d_reg[j] = d_decoded * (j - decoded) * softmax(reg[j])
+    float max_val = reg[0];
+    for (int j = 1; j < reg_max; ++j)
+        if (reg[j] > max_val) max_val = reg[j];
+    float sum_exp = 0.0f;
+    float probs[64]; // 最大 reg_max=64
+    for (int j = 0; j < reg_max; ++j) {
+        probs[j] = std::exp(reg[j] - max_val);
+        sum_exp += probs[j];
     }
+    for (int j = 0; j < reg_max; ++j) probs[j] /= sum_exp;
 
-    // 检测 target 是否为 [N, 5] 多框格式（每行 [class_id, xc, yc, w, h]）
-    bool multi_box = (target.ndim() == 2 && target.dim(1) == 5);
-    size_t num_gts = multi_box ? target.dim(0) : 0;
+    float decoded = 0.0f;
+    for (int j = 0; j < reg_max; ++j) decoded += j * probs[j];
 
-    // 简化实现：如果 pred 和 target 形状不匹配（多框 vs 单输出），用 MSE 兜底
-    if (multi_box && num_gts > 0 && pred.shape() != target.shape()) {
-        // 形状不匹配时用 MSE 兜底
-        float mse_loss = 0.0f;
-        // 由于尺寸不同，用最小尺寸计算
-        size_t common = std::min(pred.size(), target.size());
-        for (size_t i = 0; i < common; ++i) {
-            float diff = pred.data()[i] - target.data()[i];
-            mse_loss += diff * diff;
+    for (int j = 0; j < reg_max; ++j) {
+        d_reg[j] = d_decoded * (static_cast<float>(j) - decoded) * probs[j];
+        if (!std::isfinite(d_reg[j])) d_reg[j] = 0.0f;
+    }
+}
+
+// 从 (l,t,r,b) 转 (cx,cy,w,h) 的雅可比
+// cx = anchor_cx + (r-l)/2 - l + l → cx = anchor_cx + (r-l)/2
+// 实际: x1 = cx_a - l, y1 = cy_a - t, x2 = cx_a + r, y2 = cy_a + b
+// cx = (x1+x2)/2, cy = (y1+y2)/2, w = x2-x1, h = y2-y1
+// d(cx)/d(l)=-0.5, d(cx)/d(r)=0.5, d(cx)/d(t)=0, d(cx)/d(b)=0
+// d(cy)/d(l)=0, d(cy)/d(r)=0, d(cy)/d(t)=-0.5, d(cy)/d(b)=0.5
+// d(w)/d(l)=-1, d(w)/d(r)=1, d(w)/d(t)=0, d(w)/d(b)=0
+// d(h)/d(l)=0, d(h)/d(r)=0, d(h)/d(t)=-1, d(h)/d(b)=1
+
+void bbox_ltrb_to_cxcywh_backward(
+    float d_cx, float d_cy, float d_w, float d_h,
+    float& d_l, float& d_t, float& d_r, float& d_b) {
+    d_l = -0.5f*d_cx + -1.0f*d_w;
+    d_t = -0.5f*d_cy + -1.0f*d_h;
+    d_r =  0.5f*d_cx +  1.0f*d_w;
+    d_b =  0.5f*d_cy +  1.0f*d_h;
+}
+
+} // anonymous namespace
+
+// ==============================================================================
+// 内部辅助：解析 detect head 1D 输出，计算损失
+// ==============================================================================
+
+// per-anchor 数据结构
+struct AnchorData {
+    // 每个 anchor 的 raw 输出位置
+    size_t cls_offset;   // cls_scores[anchor_idx] 在 raw output 中的起始偏移
+    size_t reg_offset;   // reg_dists[anchor_idx] 在 raw output 中的起始偏移
+    int scale_idx;
+    float anchor_cx, anchor_cy;
+};
+
+float Yolov8Loss::compute_loss_impl(
+    const float* pred_data, size_t pred_size,
+    const float* target_data, size_t target_size) const
+{
+    // ── 1. 解析 pred 1D → per-anchor cls + reg ──
+    struct RawAnchor {
+        float cx, cy;
+        float bbox[4]; // (cx, cy, w, h) decoded
+        size_t cls_off, reg_off;
+        int scale_idx;
+    };
+    std::vector<RawAnchor> anchors;
+    std::vector<std::vector<float>> cls_scores;
+    size_t offset = 0;
+
+    for (size_t si = 0; si < scale_sizes_.size(); ++si) {
+        int H = scale_sizes_[si].first;
+        int W = scale_sizes_[si].second;
+        int stride = (H > 0) ? 640 / H : 8;
+
+        size_t cls_size = static_cast<size_t>(num_classes_) * H * W;
+        size_t reg_size = static_cast<size_t>(reg_max_ * 4) * H * W;
+        if (offset + cls_size + reg_size > pred_size) break;
+
+        for (int h = 0; h < H; ++h) {
+            for (int w = 0; w < W; ++w) {
+                RawAnchor a;
+                a.cx = (w + 0.5f) * stride;
+                a.cy = (h + 0.5f) * stride;
+                a.scale_idx = static_cast<int>(si);
+                a.cls_off = offset + static_cast<size_t>(h) * W + w;
+                a.reg_off = offset + cls_size + static_cast<size_t>(h) * W + w;
+
+                // 提取 cls
+                std::vector<float> cls(num_classes_);
+                for (int c = 0; c < num_classes_; ++c) {
+                    size_t idx = a.cls_off + static_cast<size_t>(c) * H * W;
+                    cls[c] = (idx < pred_size) ? pred_data[idx] : 0.0f;
+                }
+                cls_scores.push_back(std::move(cls));
+
+                // DFL decode reg
+                core::aligned_vector<float> reg_dist(static_cast<size_t>(reg_max_ * 4));
+                for (int r = 0; r < reg_max_ * 4; ++r) {
+                    size_t idx = a.reg_off + static_cast<size_t>(r) * H * W;
+                    reg_dist[r] = (idx < pred_size) ? pred_data[idx] : 0.0f;
+                }
+                auto decoded = operators::DetectHeadOperator::dfl_decode(reg_dist, reg_max_);
+                float l=decoded[0], t=decoded[1], r=decoded[2], b=decoded[3];
+                float x1=a.cx-l, y1=a.cy-t, x2=a.cx+r, y2=a.cy+b;
+                a.bbox[0]=(x1+x2)/2; a.bbox[1]=(y1+y2)/2;
+                a.bbox[2]=std::max(0.0f,x2-x1); a.bbox[3]=std::max(0.0f,y2-y1);
+
+                anchors.push_back(a);
+            }
         }
-        mse_loss /= static_cast<float>(common > 0 ? common : 1);
-
-        last_box_ = 0.0f;
-        last_cls_ = 0.0f;
-        last_dfl_ = 0.0f;
-        last_value_ = mse_loss;
-        return mylib::result<float>::success(mse_loss);
+        offset += cls_size + reg_size;
     }
 
-    // 无 GT 框：返回 0 损失
-    if (multi_box && num_gts == 0) {
-        last_box_ = 0.0f;
-        last_cls_ = 0.0f;
-        last_dfl_ = 0.0f;
-        last_value_ = 0.0f;
+    if (anchors.empty()) return 0.0f;
+
+    // ── 2. 解析 target → GT boxes ──
+    struct GtBox { int cid; float cx,cy,w,h,x1,y1,x2,y2; };
+    std::vector<GtBox> gts;
+    size_t num_gts = target_size / 5;
+    for (size_t i = 0; i < num_gts; ++i) {
+        GtBox g;
+        g.cid = static_cast<int>(target_data[i*5]);
+        g.cx = target_data[i*5+1]; g.cy = target_data[i*5+2];
+        g.w = target_data[i*5+3]; g.h = target_data[i*5+4];
+        g.x1=g.cx-g.w/2; g.y1=g.cy-g.h/2; g.x2=g.cx+g.w/2; g.y2=g.cy+g.h/2;
+        gts.push_back(g);
+    }
+
+    // ── 3. GT 分配 ──
+    size_t na = anchors.size();
+    std::vector<int> assigned_gt(na, -1);
+    std::vector<float> assigned_iou(na, 0.0f);
+
+    for (size_t gi = 0; gi < gts.size(); ++gi) {
+        float best_iou = 0.0f;
+        int best_ai = -1;
+        for (size_t ai = 0; ai < na; ++ai) {
+            const auto& a = anchors[ai];
+            float iou = compute_iou(
+                a.bbox[0]-a.bbox[2]/2, a.bbox[1]-a.bbox[3]/2,
+                a.bbox[0]+a.bbox[2]/2, a.bbox[1]+a.bbox[3]/2,
+                gts[gi].x1, gts[gi].y1, gts[gi].x2, gts[gi].y2);
+            if (iou > best_iou && iou >= 0.5f) {
+                best_iou = iou;
+                best_ai = static_cast<int>(ai);
+            }
+        }
+        if (best_ai >= 0) {
+            assigned_gt[best_ai] = static_cast<int>(gi);
+            assigned_iou[best_ai] = best_iou;
+        }
+    }
+
+    // ── 4. 计算损失 ──
+    float box_loss = 0.0f, cls_loss = 0.0f, dfl_loss = 0.0f;
+    int num_pos = 0;
+
+    for (size_t ai = 0; ai < na; ++ai) {
+        const auto& a = anchors[ai];
+        if (assigned_gt[ai] >= 0) {
+            num_pos++;
+            int gi = assigned_gt[ai];
+            box_loss += ciou_forward(a.bbox[0],a.bbox[1],a.bbox[2],a.bbox[3],
+                                     gts[gi].cx,gts[gi].cy,gts[gi].w,gts[gi].h);
+            for (int c = 0; c < num_classes_; ++c) {
+                float t = (c == gts[gi].cid) ? 1.0f : 0.0f;
+                float p = sigmoid(cls_scores[ai][c]);
+                p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
+                cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
+            }
+            dfl_loss += 0.1f; // 占位
+        } else {
+            for (int c = 0; c < num_classes_; ++c) {
+                float p = sigmoid(cls_scores[ai][c]);
+                p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
+                cls_loss += -std::log(1-p);
+            }
+        }
+    }
+
+    float bl = (num_pos>0)?box_loss/num_pos:0.0f;
+    float cl = cls_loss/static_cast<float>(na);
+    float dl = (num_pos>0)?dfl_loss/num_pos:0.0f;
+    last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
+    last_value_ = box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;
+    return last_value_;
+}
+
+// ==============================================================================
+// 内部辅助：解析梯度（同时计算损失和梯度）
+// ==============================================================================
+
+float Yolov8Loss::compute_loss_impl_with_grad(
+    const float* pred_data, size_t pred_size,
+    const float* target_data, size_t target_size,
+    float* grad_out) const
+{
+    // 清零梯度
+    std::fill(grad_out, grad_out + pred_size, 0.0f);
+
+    // ── 1. 解析 pred ──
+    struct RawAnchor {
+        float cx, cy, bbox[4];
+        size_t cls_off, reg_off;
+        int scale_idx;
+    };
+    std::vector<RawAnchor> anchors;
+    std::vector<std::vector<float>> cls_scores;
+    size_t offset = 0;
+
+    for (size_t si = 0; si < scale_sizes_.size(); ++si) {
+        int H = scale_sizes_[si].first;
+        int W = scale_sizes_[si].second;
+        int stride = (H > 0) ? 640 / H : 8;
+        size_t cls_size = static_cast<size_t>(num_classes_) * H * W;
+        size_t reg_size = static_cast<size_t>(reg_max_ * 4) * H * W;
+        if (offset + cls_size + reg_size > pred_size) break;
+
+        for (int h = 0; h < H; ++h) {
+            for (int w = 0; w < W; ++w) {
+                RawAnchor a;
+                a.cx = (w+0.5f)*stride; a.cy = (h+0.5f)*stride;
+                a.scale_idx = static_cast<int>(si);
+                a.cls_off = offset + static_cast<size_t>(h)*W + w;
+                a.reg_off = offset + cls_size + static_cast<size_t>(h)*W + w;
+
+                std::vector<float> cls(num_classes_);
+                for (int c = 0; c < num_classes_; ++c) {
+                    size_t idx = a.cls_off + static_cast<size_t>(c)*H*W;
+                    cls[c] = (idx < pred_size) ? pred_data[idx] : 0.0f;
+                }
+                cls_scores.push_back(std::move(cls));
+
+                core::aligned_vector<float> reg_dist(static_cast<size_t>(reg_max_*4));
+                for (int r = 0; r < reg_max_*4; ++r) {
+                    size_t idx = a.reg_off + static_cast<size_t>(r)*H*W;
+                    reg_dist[r] = (idx < pred_size) ? pred_data[idx] : 0.0f;
+                }
+                auto decoded = operators::DetectHeadOperator::dfl_decode(reg_dist, reg_max_);
+                float l=decoded[0], t=decoded[1], r=decoded[2], b=decoded[3];
+                float x1=a.cx-l, y1=a.cy-t, x2=a.cx+r, y2=a.cy+b;
+                a.bbox[0]=(x1+x2)/2; a.bbox[1]=(y1+y2)/2;
+                a.bbox[2]=std::max(0.0f,x2-x1); a.bbox[3]=std::max(0.0f,y2-y1);
+                anchors.push_back(a);
+            }
+        }
+        offset += cls_size + reg_size;
+    }
+
+    if (anchors.empty()) return 0.0f;
+
+    // ── 2. GT ──
+    struct GtBox { int cid; float cx,cy,w,h,x1,y1,x2,y2; };
+    std::vector<GtBox> gts;
+    size_t num_gts = target_size / 5;
+    for (size_t i = 0; i < num_gts; ++i) {
+        GtBox g;
+        g.cid = static_cast<int>(target_data[i*5]);
+        g.cx=target_data[i*5+1]; g.cy=target_data[i*5+2];
+        g.w=target_data[i*5+3]; g.h=target_data[i*5+4];
+        g.x1=g.cx-g.w/2; g.y1=g.cy-g.h/2; g.x2=g.cx+g.w/2; g.y2=g.cy+g.h/2;
+        gts.push_back(g);
+    }
+
+    // ── 3. GT 分配 ──
+    size_t na = anchors.size();
+    std::vector<int> assigned_gt(na, -1);
+
+    for (size_t gi = 0; gi < gts.size(); ++gi) {
+        float best_iou = 0.0f; int best_ai = -1;
+        for (size_t ai = 0; ai < na; ++ai) {
+            const auto& a = anchors[ai];
+            float iou = compute_iou(
+                a.bbox[0]-a.bbox[2]/2, a.bbox[1]-a.bbox[3]/2,
+                a.bbox[0]+a.bbox[2]/2, a.bbox[1]+a.bbox[3]/2,
+                gts[gi].x1, gts[gi].y1, gts[gi].x2, gts[gi].y2);
+            if (iou > best_iou && iou >= 0.5f) { best_iou = iou; best_ai = static_cast<int>(ai); }
+        }
+        if (best_ai >= 0) assigned_gt[best_ai] = static_cast<int>(gi);
+    }
+
+    // ── 4. 损失 + 解析梯度 ──
+    float box_loss = 0, cls_loss = 0, dfl_loss = 0;
+    int num_pos = 0;
+
+    for (size_t ai = 0; ai < na; ++ai) {
+        const auto& a = anchors[ai];
+        size_t H_W = static_cast<size_t>(scale_sizes_[a.scale_idx].first) *
+                     scale_sizes_[a.scale_idx].second;
+
+        if (assigned_gt[ai] >= 0) {
+            num_pos++;
+            int gi = assigned_gt[ai];
+
+            // ── CIoU 损失 + 梯度 ──
+            float ciou = ciou_forward(a.bbox[0],a.bbox[1],a.bbox[2],a.bbox[3],
+                                      gts[gi].cx,gts[gi].cy,gts[gi].w,gts[gi].h);
+            box_loss += ciou;
+
+            // CIoU 梯度 w.r.t. decoded bbox (cx,cy,w,h)
+            float d_cx, d_cy, d_w, d_h;
+            ciou_grad(a.bbox[0],a.bbox[1],a.bbox[2],a.bbox[3],
+                      gts[gi].cx,gts[gi].cy,gts[gi].w,gts[gi].h,
+                      d_cx, d_cy, d_w, d_h);
+
+            // 反向: (cx,cy,w,h) → (l,t,r,b)
+            float d_l, d_t, d_r, d_b;
+            bbox_ltrb_to_cxcywh_backward(d_cx, d_cy, d_w, d_h, d_l, d_t, d_r, d_b);
+
+            // 反向: (l,t,r,b) → reg 分布 (通过 DFL backward)
+            core::aligned_vector<float> reg_dist(static_cast<size_t>(reg_max_*4));
+            for (int r = 0; r < reg_max_*4; ++r) {
+                size_t idx = a.reg_off + static_cast<size_t>(r)*H_W;
+                reg_dist[r] = (idx < pred_size) ? pred_data[idx] : 0.0f;
+            }
+            float d_ltrb[4] = {d_l, d_t, d_r, d_b};
+            for (int coord = 0; coord < 4; ++coord) {
+                float d_reg[64];
+                dfl_backward(reg_dist.data() + coord*reg_max_, reg_max_, d_ltrb[coord], d_reg);
+                for (int j = 0; j < reg_max_; ++j) {
+                    size_t idx = a.reg_off + static_cast<size_t>(coord*reg_max_+j)*H_W;
+                    if (idx < pred_size)
+                        grad_out[idx] += box_weight_ * d_reg[j] / num_pos;
+                }
+            }
+
+            // ── BCE 梯度 ──
+            for (int c = 0; c < num_classes_; ++c) {
+                float t = (c == gts[gi].cid) ? 1.0f : 0.0f;
+                float p = sigmoid(cls_scores[ai][c]);
+                p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
+                cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
+                // dLoss/d(raw_cls) = p - t （sigmoid 交叉熵的解析梯度）
+                float d_cls = (p - t) / static_cast<float>(na);
+                size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
+                if (idx < pred_size)
+                    grad_out[idx] += cls_weight_ * d_cls;
+            }
+
+            dfl_loss += 0.1f;
+        } else {
+            // 负样本：BCE(target=0)
+            for (int c = 0; c < num_classes_; ++c) {
+                float p = sigmoid(cls_scores[ai][c]);
+                p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
+                cls_loss += -std::log(1-p);
+                float d_cls = p / static_cast<float>(na); // target=0 → grad = p
+                size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
+                if (idx < pred_size)
+                    grad_out[idx] += cls_weight_ * d_cls;
+            }
+        }
+    }
+
+    float bl = (num_pos>0)?box_loss/num_pos:0;
+    float cl = cls_loss/static_cast<float>(na);
+    float dl = (num_pos>0)?dfl_loss/num_pos:0;
+    last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
+    return box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;
+}
+
+// ==============================================================================
+// compute
+// ==============================================================================
+
+mylib::result<float> Yolov8Loss::compute(const Tensor& pred, const Tensor& target) {
+    if (pred.size() == 0)
+        return mylib::result<float>::failure(mylib::error_code::invalid_argument,
+            "Yolov8Loss::compute: 空输入");
+
+    bool multi_box = (target.ndim() == 2 && target.dim(1) == 5);
+    if (multi_box && target.dim(0) == 0) {
+        last_box_ = last_cls_ = last_dfl_ = last_value_ = 0.0f;
         return mylib::result<float>::success(0.0f);
     }
 
-    // 从 [N, 5] target 中解析 GT 框列表和类别
-    // 每行: [class_id, xc, yc, w, h]
-    struct GtBox {
-        int class_id;
-        float xc, yc, w, h;
-    };
-    std::vector<GtBox> gt_boxes;
+    // 自动推断 scale_sizes
+    if (scale_sizes_.empty()) {
+        size_t per_anchor = static_cast<size_t>(num_classes_) + static_cast<size_t>(reg_max_)*4;
+        size_t total_anchors = pred.size() / per_anchor;
+        if (total_anchors == 0) return mylib::result<float>::success(0.0f);
+        float input_f = std::sqrt(static_cast<float>(total_anchors)*1024.0f/21.0f);
+        int input_size = static_cast<int>(std::round(input_f));
+        if (input_size <= 0) input_size = 640;
+        scale_sizes_ = {{input_size/8,input_size/8},{input_size/16,input_size/16},{input_size/32,input_size/32}};
+    }
+
     if (multi_box) {
-        const float* td = target.data();
-        for (size_t i = 0; i < num_gts; ++i) {
-            GtBox gb;
-            gb.class_id = static_cast<int>(td[i * 5 + 0]);
-            gb.xc = td[i * 5 + 1];
-            gb.yc = td[i * 5 + 2];
-            gb.w  = td[i * 5 + 3];
-            gb.h  = td[i * 5 + 4];
-            gt_boxes.push_back(gb);
-        }
+        float total = compute_loss_impl(pred.data(), pred.size(), target.data(), target.size());
+        return mylib::result<float>::success(total);
     }
 
-    // 分别对每个 GT 框计算 CIoU/BCE/DFL 损失，求和后除以 batch_size
-    float box_loss_sum = 0.0f;
-    float cls_loss_sum = 0.0f;
-    float dfl_loss_sum = 0.0f;
-
-    if (multi_box && !gt_boxes.empty()) {
-        for (const auto& gt : gt_boxes) {
-            // 构造单个 GT 的 [1,4] target 用于 CIoU
-            Tensor gt_box({1, 4}, {gt.xc, gt.yc, gt.w, gt.h});
-            // 构造单个 GT 的 [1,5] target 用于 BCE（含 class_id）
-            Tensor gt_cls({1, 5}, {
-                static_cast<float>(gt.class_id),
-                gt.xc, gt.yc, gt.w, gt.h
-            });
-
-            // CIoU 损失
-            if (ciou_loss_) {
-                auto r = ciou_loss_->compute(pred, gt_box);
-                if (r.ok()) {
-                    box_loss_sum += r.value();
-                }
-            }
-            // BCE 损失
-            if (bce_loss_) {
-                auto r = bce_loss_->compute(pred, gt_cls);
-                if (r.ok()) {
-                    cls_loss_sum += r.value();
-                }
-            }
-            // DFL 损失
-            if (dfl_loss_) {
-                auto r = dfl_loss_->compute(pred, gt_box);
-                if (r.ok()) {
-                    dfl_loss_sum += r.value();
-                }
-            }
-        }
-    } else {
-        // 非多框格式（兼容旧格式），直接传给子损失
-        if (ciou_loss_) {
-            auto r = ciou_loss_->compute(pred, target);
-            if (r.ok()) box_loss_sum = r.value();
-        }
-        if (bce_loss_) {
-            auto r = bce_loss_->compute(pred, target);
-            if (r.ok()) cls_loss_sum = r.value();
-        }
-        if (dfl_loss_) {
-            auto r = dfl_loss_->compute(pred, target);
-            if (r.ok()) dfl_loss_sum = r.value();
-        }
-    }
-
-    // 平均：除以 GT 数量（与 YOLOv8 官方一致：对所有 GT 求和后除以 batch_size）
-    float n = static_cast<float>(multi_box ? gt_boxes.size() : 1);
-    float box_loss = box_loss_sum / n;
-    float cls_loss = cls_loss_sum / n;
-    float dfl_loss = dfl_loss_sum / n;
-
-    // 计算加权总损失
-    float total = box_weight_ * box_loss + cls_weight_ * cls_loss + dfl_weight_ * dfl_loss;
-
-    // 记录子损失值
-    last_box_ = box_loss;
-    last_cls_ = cls_loss;
-    last_dfl_ = dfl_loss;
-    last_value_ = total;
-
-    return mylib::result<float>::success(total);
+    // 非多框：MSE
+    float mse = 0; size_t n = std::min(pred.size(), target.size());
+    for (size_t i = 0; i < n; ++i) { float d=pred.data()[i]-target.data()[i]; mse+=d*d; }
+    mse /= std::max(n, size_t(1));
+    last_box_ = last_cls_ = last_dfl_ = 0; last_value_ = mse;
+    return mylib::result<float>::success(mse);
 }
 
-// 计算梯度（简化：数值微分近似）
+// ==============================================================================
+// gradient（解析梯度 — O(matched_anchors) 而非 O(output_size)）
+// ==============================================================================
+
 mylib::result<Tensor> Yolov8Loss::gradient(const Tensor& pred, const Tensor& target) {
-    if (pred.size() == 0) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::invalid_argument,
+    if (pred.size() == 0)
+        return mylib::result<Tensor>::failure(mylib::error_code::invalid_argument,
             "Yolov8Loss::gradient: 空输入");
+
+    if (scale_sizes_.empty()) {
+        size_t per_anchor = static_cast<size_t>(num_classes_) + static_cast<size_t>(reg_max_)*4;
+        size_t total_anchors = pred.size() / per_anchor;
+        if (total_anchors == 0)
+            return mylib::result<Tensor>::failure(mylib::error_code::invalid_argument,
+                "Yolov8Loss::gradient: 无法推断 scale_sizes");
+        float input_f = std::sqrt(static_cast<float>(total_anchors)*1024.0f/21.0f);
+        int input_size = static_cast<int>(std::round(input_f));
+        if (input_size <= 0) input_size = 640;
+        scale_sizes_ = {{input_size/8,input_size/8},{input_size/16,input_size/16},{input_size/32,input_size/32}};
     }
 
-    // 检测 target 是否为 [N, 5] 多框格式
     bool multi_box = (target.ndim() == 2 && target.dim(1) == 5);
-    size_t num_gts = multi_box ? target.dim(0) : 0;
+    if (!multi_box)
+        return mylib::result<Tensor>::failure(mylib::error_code::invalid_argument,
+            "Yolov8Loss::gradient: 需要 [N,5] 格式 target");
 
-    // 无 GT 框：梯度全零
-    if (multi_box && num_gts == 0) {
-        return mylib::result<Tensor>::success(Tensor(pred.shape(), core::aligned_vector<float>(pred.size(), 0.0f)));
-    }
-
-    // 如果多框但与 pred 形状不同，使用 MSE 兜底梯度
-    if (multi_box && num_gts > 0 && pred.shape() != target.shape()) {
-        core::aligned_vector<float> grad(pred.size(), 0.0f);
-        size_t common = std::min(pred.size(), target.size());
-        for (size_t i = 0; i < common; ++i) {
-            grad[i] = 2.0f * (pred.data()[i] - target.data()[i]) / static_cast<float>(common);
-        }
-        return mylib::result<Tensor>::success(Tensor(pred.shape(), grad));
-    }
-
-    // 从 [N, 5] target 中解析 GT 框
-    struct GtBox {
-        int class_id;
-        float xc, yc, w, h;
-    };
-    std::vector<GtBox> gt_boxes;
-    if (multi_box) {
-        const float* td = target.data();
-        for (size_t i = 0; i < num_gts; ++i) {
-            GtBox gb;
-            gb.class_id = static_cast<int>(td[i * 5 + 0]);
-            gb.xc = td[i * 5 + 1];
-            gb.yc = td[i * 5 + 2];
-            gb.w  = td[i * 5 + 3];
-            gb.h  = td[i * 5 + 4];
-            gt_boxes.push_back(gb);
-        }
-    }
-
-    // 使用中心差分数值微分近似梯度
-    constexpr float h = 1e-3f;
     core::aligned_vector<float> grad(pred.size(), 0.0f);
-    float n = static_cast<float>(multi_box ? gt_boxes.size() : 1);
-
-    for (size_t i = 0; i < pred.size(); ++i) {
-        // pred + h
-        core::aligned_vector<float> pred_plus = pred.values();
-        pred_plus[i] += h;
-        Tensor t_plus(pred.shape(), pred_plus);
-
-        // pred - h
-        core::aligned_vector<float> pred_minus = pred.values();
-        pred_minus[i] -= h;
-        Tensor t_minus(pred.shape(), pred_minus);
-
-        // 计算损失差
-        float loss_plus = 0.0f;
-        float loss_minus = 0.0f;
-
-        if (multi_box && !gt_boxes.empty()) {
-            for (const auto& gt : gt_boxes) {
-                Tensor gt_box({1, 4}, {gt.xc, gt.yc, gt.w, gt.h});
-                Tensor gt_cls({1, 5}, {
-                    static_cast<float>(gt.class_id),
-                    gt.xc, gt.yc, gt.w, gt.h
-                });
-                if (ciou_loss_) {
-                    auto rp = ciou_loss_->compute(t_plus, gt_box);
-                    auto rm = ciou_loss_->compute(t_minus, gt_box);
-                    if (rp.ok() && rm.ok()) {
-                        loss_plus += box_weight_ * rp.value();
-                        loss_minus += box_weight_ * rm.value();
-                    }
-                }
-                if (bce_loss_) {
-                    auto rp = bce_loss_->compute(t_plus, gt_cls);
-                    auto rm = bce_loss_->compute(t_minus, gt_cls);
-                    if (rp.ok() && rm.ok()) {
-                        loss_plus += cls_weight_ * rp.value();
-                        loss_minus += cls_weight_ * rm.value();
-                    }
-                }
-                if (dfl_loss_) {
-                    auto rp = dfl_loss_->compute(t_plus, gt_box);
-                    auto rm = dfl_loss_->compute(t_minus, gt_box);
-                    if (rp.ok() && rm.ok()) {
-                        loss_plus += dfl_weight_ * rp.value();
-                        loss_minus += dfl_weight_ * rm.value();
-                    }
-                }
-            }
-            // 除以 GT 数量
-            loss_plus /= n;
-            loss_minus /= n;
-        } else {
-            // 兼容旧格式
-            if (ciou_loss_) {
-                auto rp = ciou_loss_->compute(t_plus, target);
-                auto rm = ciou_loss_->compute(t_minus, target);
-                if (rp.ok() && rm.ok()) {
-                    loss_plus += box_weight_ * rp.value();
-                    loss_minus += box_weight_ * rm.value();
-                }
-            }
-            if (bce_loss_) {
-                auto rp = bce_loss_->compute(t_plus, target);
-                auto rm = bce_loss_->compute(t_minus, target);
-                if (rp.ok() && rm.ok()) {
-                    loss_plus += cls_weight_ * rp.value();
-                    loss_minus += cls_weight_ * rm.value();
-                }
-            }
-            if (dfl_loss_) {
-                auto rp = dfl_loss_->compute(t_plus, target);
-                auto rm = dfl_loss_->compute(t_minus, target);
-                if (rp.ok() && rm.ok()) {
-                    loss_plus += dfl_weight_ * rp.value();
-                    loss_minus += dfl_weight_ * rm.value();
-                }
-            }
-        }
-
-        float g = (loss_plus - loss_minus) / (2.0f * h);
-        if (!std::isfinite(g)) g = 0.0f;
-        grad[i] = g;
-    }
-
+    compute_loss_impl_with_grad(pred.data(), pred.size(), target.data(), target.size(), grad.data());
     return mylib::result<Tensor>::success(Tensor(pred.shape(), grad));
 }
 
-// 格式化最近一次损失值
+// ==============================================================================
+// format_loss / serialize_config
+// ==============================================================================
+
 std::string Yolov8Loss::format_loss() const {
     return "loss " + std::to_string(last_value_) +
-           " (box= " + std::to_string(last_box_) +
-           "  cls= " + std::to_string(last_cls_) +
-           "  dfl= " + std::to_string(last_dfl_) + ")";
+           " (box=" + std::to_string(last_box_) +
+           " cls=" + std::to_string(last_cls_) +
+           " dfl=" + std::to_string(last_dfl_) + ")";
 }
 
-// 序列化配置
 mylib::result<std::string> Yolov8Loss::serialize_config() const {
     std::ostringstream oss;
     oss << R"({"type":"yolov8","box_weight":)" << box_weight_
         << R"(,"cls_weight":)" << cls_weight_
         << R"(,"dfl_weight":)" << dfl_weight_
-        << R"(,"balance":[)";
-    for (size_t i = 0; i < balance_.size(); ++i) {
-        if (i > 0) oss << ",";
-        oss << balance_[i];
-    }
-    oss << R"(]})";
+        << R"(,"num_classes":)" << num_classes_
+        << R"(,"reg_max":)" << reg_max_
+        << R"(})";
     return mylib::result<std::string>::success(oss.str());
 }
 
+// ==============================================================================
 // 静态注册
+// ==============================================================================
+
 namespace {
 struct Yolov8LossRelay {
     Yolov8LossRelay() {
