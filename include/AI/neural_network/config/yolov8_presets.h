@@ -48,6 +48,8 @@ inline constexpr char YOLOV8N_JSON[] = R"({
   ],
   "loss": {"type": "ciou"},
   "connections": [
+    {"from": "stem_conv", "to": "stem_bn"},
+    {"from": "stem_bn", "to": "stem_silu"},
     {"from": "stem_silu", "to": "stage2"},
     {"from": "stage2", "to": "stage3"},
     {"from": "stage3", "to": "stage4"},
@@ -64,8 +66,7 @@ inline constexpr char YOLOV8N_JSON[] = R"({
     {"from": "neck_c2f2", "to": "detect"},
     {"from": "neck_c2f1", "to": "detect"},
     {"from": "stage5", "to": "detect"}
-  ],
-  "training": {"epochs": 100, "batch_size": 16, "optimizer": "sgd", "learning_rate": 0.01}
+  ]
 })";
 
 // ============================================================================
@@ -98,6 +99,8 @@ inline constexpr char YOLOV8S_JSON[] = R"({
   ],
   "loss": {"type": "ciou"},
   "connections": [
+    {"from": "stem_conv", "to": "stem_bn"},
+    {"from": "stem_bn", "to": "stem_silu"},
     {"from": "stem_silu", "to": "stage2"},
     {"from": "stage2", "to": "stage3"},
     {"from": "stage3", "to": "stage4"},
@@ -114,8 +117,7 @@ inline constexpr char YOLOV8S_JSON[] = R"({
     {"from": "neck_c2f2", "to": "detect"},
     {"from": "neck_c2f1", "to": "detect"},
     {"from": "stage5", "to": "detect"}
-  ],
-  "training": {"epochs": 100, "batch_size": 16, "optimizer": "sgd", "learning_rate": 0.01}
+  ]
 })";
 
 // ============================================================================
@@ -148,6 +150,8 @@ inline constexpr char YOLOV8M_JSON[] = R"({
   ],
   "loss": {"type": "ciou"},
   "connections": [
+    {"from": "stem_conv", "to": "stem_bn"},
+    {"from": "stem_bn", "to": "stem_silu"},
     {"from": "stem_silu", "to": "stage2"},
     {"from": "stage2", "to": "stage3"},
     {"from": "stage3", "to": "stage4"},
@@ -164,8 +168,7 @@ inline constexpr char YOLOV8M_JSON[] = R"({
     {"from": "neck_c2f2", "to": "detect"},
     {"from": "neck_c2f1", "to": "detect"},
     {"from": "stage5", "to": "detect"}
-  ],
-  "training": {"epochs": 100, "batch_size": 16, "optimizer": "sgd", "learning_rate": 0.01}
+  ]
 })";
 
 // ============================================================================
@@ -198,6 +201,8 @@ inline constexpr char YOLOV8L_JSON[] = R"({
   ],
   "loss": {"type": "ciou"},
   "connections": [
+    {"from": "stem_conv", "to": "stem_bn"},
+    {"from": "stem_bn", "to": "stem_silu"},
     {"from": "stem_silu", "to": "stage2"},
     {"from": "stage2", "to": "stage3"},
     {"from": "stage3", "to": "stage4"},
@@ -214,8 +219,7 @@ inline constexpr char YOLOV8L_JSON[] = R"({
     {"from": "neck_c2f2", "to": "detect"},
     {"from": "neck_c2f1", "to": "detect"},
     {"from": "stage5", "to": "detect"}
-  ],
-  "training": {"epochs": 100, "batch_size": 16, "optimizer": "sgd", "learning_rate": 0.01}
+  ]
 })";
 
 // ============================================================================
@@ -248,6 +252,8 @@ inline constexpr char YOLOV8X_JSON[] = R"({
   ],
   "loss": {"type": "ciou"},
   "connections": [
+    {"from": "stem_conv", "to": "stem_bn"},
+    {"from": "stem_bn", "to": "stem_silu"},
     {"from": "stem_silu", "to": "stage2"},
     {"from": "stage2", "to": "stage3"},
     {"from": "stage3", "to": "stage4"},
@@ -264,8 +270,7 @@ inline constexpr char YOLOV8X_JSON[] = R"({
     {"from": "neck_c2f2", "to": "detect"},
     {"from": "neck_c2f1", "to": "detect"},
     {"from": "stage5", "to": "detect"}
-  ],
-  "training": {"epochs": 100, "batch_size": 16, "optimizer": "sgd", "learning_rate": 0.01}
+  ]
 })";
 
 // ============================================================================

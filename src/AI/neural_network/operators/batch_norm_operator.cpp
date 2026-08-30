@@ -106,7 +106,12 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
     if (C != num_features_) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument,
-            "BatchNormOperator::forward: 通道数不匹配");
+            "BatchNormOperator::forward: 通道数不匹配 (C=" + std::to_string(C)
+            + ", num_features=" + std::to_string(num_features_)
+            + ", ndim=" + std::to_string(input.ndim())
+            + ", shape=[" + std::to_string(input.dim(0))
+            + "," + std::to_string(input.dim(1))
+            + "," + (input.ndim() > 2 ? std::to_string(input.dim(2)) : "?") + "])");
     }
 
     const size_t N = is3d ? 1 : input.dim(0);       // batch 数（3D 视作 1）

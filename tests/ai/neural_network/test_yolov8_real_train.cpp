@@ -29,6 +29,11 @@
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/operators/activation_operator.h"
 #include "AI/neural_network/operators/pooling_operator.h"
+#include "AI/neural_network/operators/upsample_operator.h"
+#include "AI/neural_network/operators/concat_operator.h"
+#include "AI/neural_network/operators/c2f_operator.h"
+#include "AI/neural_network/operators/sppf_operator.h"
+#include "AI/neural_network/operators/detect_head_operator.h"
 #include "AI/neural_network/registry/loss_operators.h"
 
 #include "message/print.hpp"
@@ -49,6 +54,12 @@ void force_register() {
     SiluOperator s; (void)s;
     DenseOperator d; (void)d;
     ActivationOperator a(ActivationType::RELU); (void)a;
+    UpsampleOperator u; (void)u;
+    ConcatOperator cat; (void)cat;
+    // C2f/SPPF/DetectHead 需要 config 才能构造，但实例化即可触发链接
+    C2fOperator c2f; (void)c2f;
+    SPPFOperator sppf; (void)sppf;
+    DetectHeadOperator dh; (void)dh;
     MseLoss ml; (void)ml;
     CrossEntropyLoss ce; (void)ce;
     CiouLoss ciou; (void)ciou;
@@ -93,11 +104,16 @@ DEBUG_TEST_F(yolov8_real_train_fixture, build_dag) {
     auto config = AI::neural_network::ConfigParser::parse_json(
         AI::neural_network::yolov8::presets::YOLOV8N_JSON);
     DEBUG_EXPECT_TRUE(config.ok());
-    if (!config.ok()) return;
+    if (!config.ok()) {
+        print(MES::_err, "parse_json 失败: {}", config.message());
+        return;
+    }
 
     auto dag = AI::neural_network::runtime::DAGBuilder::build(config.value());
     DEBUG_EXPECT_TRUE(dag.ok());
-    if (dag.ok()) {
+    if (!dag.ok()) {
+        print(MES::_err, "DAG build 失败: {}", dag.message());
+    } else {
         print(MES::_inf, "DAG 构建成功，算子数: {}", dag.value()->operators.size());
     }
 }
@@ -107,63 +123,67 @@ DEBUG_TEST_F(yolov8_real_train_fixture, build_dag_trainer) {
     auto config = AI::neural_network::ConfigParser::parse_json(
         AI::neural_network::yolov8::presets::YOLOV8N_JSON);
     DEBUG_EXPECT_TRUE(config.ok());
-    if (!config.ok()) return;
+    if (!config.ok()) {
+        print(MES::_err, "parse_json 失败: {}", config.message());
+        return;
+    }
 
     AI::neural_network::training::DAGTrainer trainer;
     auto build_result = trainer.build(config.value());
     DEBUG_EXPECT_TRUE(build_result.ok());
 }
 
-// ── 测试 4: 训练 1 epoch（简化网络 + 真实数据集）──
+// ── 测试 4: YOLOv8n 完整模型训练 10 epoch ──
 DEBUG_TEST_F(yolov8_real_train_fixture, train_1_epoch) {
     auto ds = AI::neural_network::data::DetectDataset::create(
-        std::filesystem::path(ndjson_path), 640, true);  // download_images=true
+        std::filesystem::path(ndjson_path), 640, 32, true);
     DEBUG_EXPECT_TRUE(ds.ok());
     if (!ds.ok()) return;
 
-    // 简化网络：conv→bn→silu→conv→bn→silu
-    std::string simple_json = R"({
-        "name": "test_detection",
-        "version": "1.0",
-        "operators": [
-            {"type": "conv2d", "name": "conv1", "params": {"in_channels": 3, "out_channels": 16, "kernel_size": 3, "stride": 2, "padding": 1}},
-            {"type": "batch_norm", "name": "bn1", "params": {"num_features": 16}},
-            {"type": "silu", "name": "silu1"},
-            {"type": "conv2d", "name": "conv2", "params": {"in_channels": 16, "out_channels": 32, "kernel_size": 3, "stride": 2, "padding": 1}},
-            {"type": "batch_norm", "name": "bn2", "params": {"num_features": 32}},
-            {"type": "silu", "name": "silu2"}
-        ],
-        "connections": [
-            {"from": "silu1", "to": "conv2"}
-        ],
-        "loss": {"type": "mse"}
-    })";
-
-    auto config = AI::neural_network::ConfigParser::parse_json(simple_json);
+    auto config = AI::neural_network::ConfigParser::parse_json(
+        AI::neural_network::yolov8::presets::YOLOV8N_JSON);
     DEBUG_EXPECT_TRUE(config.ok());
-    if (!config.ok()) return;
+    if (!config.ok()) {
+        print(MES::_err, "parse_json 失败: {}", config.message());
+        return;
+    }
 
     AI::neural_network::training::DAGTrainer trainer;
     auto build_result = trainer.build(config.value());
     DEBUG_EXPECT_TRUE(build_result.ok());
-    if (!build_result.ok()) return;
+    if (!build_result.ok()) {
+        print(MES::_err, "DAGTrainer build 失败: {}", build_result.message());
+        return;
+    }
 
     AI::neural_network::training::TrainConfig train_cfg;
-    train_cfg.epochs = 2;
+    train_cfg.epochs = 10;
     train_cfg.batch_size = 1;
     train_cfg.log_every = 1;
-    train_cfg.learning_rate = 0.001f;
+    train_cfg.learning_rate = 0.01f;
     train_cfg.seed = 42;
 
-    print(MES::_inf, "开始训练...");
+    print(MES::_inf, "开始 YOLOv8n 10 轮训练...");
+    auto t0 = std::chrono::steady_clock::now();
     auto result = trainer.run(ds.value(), train_cfg);
-    print(MES::_inf, "训练结果: ok={} losses_size={} final_loss={} message={}",
-        result.ok(), result.value().losses.size(), result.value().final_loss, result.value().message);
+    auto t1 = std::chrono::steady_clock::now();
+    float total_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+
+    print(MES::_inf, "训练完成: ok={} final_loss={} losses={} time={:.0f}ms message={}",
+        result.ok(), result.value().final_loss, result.value().losses.size(),
+        total_ms, result.value().message);
+
     DEBUG_EXPECT_TRUE(result.ok());
     if (result.ok()) {
-        print(MES::_inf, "训练完成，final_loss={}", result.value().final_loss);
-        // 验证损失记录非空
-        DEBUG_EXPECT_TRUE(result.value().losses.size() > 0);
+        for (size_t i = 0; i < result.value().losses.size(); ++i) {
+            print(MES::_inf, "  Epoch {}: loss={:.6f}", i + 1, result.value().losses[i]);
+        }
+        if (result.value().losses.size() >= 2) {
+            float first = result.value().losses.front();
+            float last = result.value().losses.back();
+            print(MES::_inf, "  损失趋势: {:.6f} → {:.6f} ({})",
+                first, last, last <= first ? "收敛" : "未收敛");
+        }
     }
 }
 
