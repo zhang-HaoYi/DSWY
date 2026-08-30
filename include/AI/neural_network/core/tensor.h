@@ -240,6 +240,43 @@ public:
         return out;
     }
 
+    // ─── 形状变换：unsqueeze / squeeze ───
+    // 在指定维度插入大小为 1 的维度（不移动数据，仅改变形状）
+    Tensor unsqueeze(size_t dim) const {
+        std::vector<size_t> new_shape;
+        for (size_t i = 0; i <= shape_.size(); ++i) {
+            if (i == dim) {
+                new_shape.push_back(1);
+            }
+            if (i < shape_.size()) {
+                new_shape.push_back(shape_[i]);
+            }
+        }
+        Tensor out(new_shape);
+        if (!data_.empty()) {
+            std::copy(data_.begin(), data_.end(), out.data());
+        }
+        return out;
+    }
+
+    // 移除指定维度（该维度大小必须为 1，否则返回自身）
+    Tensor squeeze(size_t dim) const {
+        if (dim < shape_.size() && shape_[dim] == 1) {
+            std::vector<size_t> new_shape;
+            for (size_t i = 0; i < shape_.size(); ++i) {
+                if (i != dim) {
+                    new_shape.push_back(shape_[i]);
+                }
+            }
+            Tensor out(new_shape);
+            if (!data_.empty()) {
+                std::copy(data_.begin(), data_.end(), out.data());
+            }
+            return out;
+        }
+        return *this;
+    }
+
     // 计算元素总数
     static size_t compute_size(const std::vector<size_t>& shape) {
         if (shape.empty()) return 0;

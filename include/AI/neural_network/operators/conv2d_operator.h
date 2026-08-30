@@ -89,10 +89,11 @@ private:
     Parameter bias_;            // 偏置 [out]
     std::vector<Parameter*> parameters_;  // 参数指针列表
 
-    Tensor cached_input_;       // 缓存前向输入 [C,H,W]
-    core::aligned_vector<float> cached_col_;  // im2col 后的列缓冲 [in*k*k, Hout*Wout]
+    Tensor cached_input_;       // 缓存前向输入 [N,C,H,W] 或 [C,H,W]
+    core::aligned_vector<float> cached_col_;  // im2col 缓冲 [N * Cin*k*k * Hout*Wout]
     int out_h_ = 0;             // 输出高
     int out_w_ = 0;             // 输出宽
+    size_t cached_batch_n_ = 1; // 缓存的 batch 大小
 };
 
 } // namespace AI::neural_network::operators

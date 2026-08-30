@@ -191,6 +191,14 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 const Tensor& input = batch.inputs[si];
                 const Tensor& target = batch.targets[si];
 
+                // ── 输入 unsqueeze：3D [C,H,W] → 4D [1,C,H,W] ──
+                Tensor fwd_input_4d;
+                if (input.ndim() == 3) {
+                    fwd_input_4d = input.unsqueeze(0);
+                } else {
+                    fwd_input_4d = input;
+                }
+
                 // ── 清空路由表 ──
                 dag_state_->dag->router.clear();
                 dag_state_->grad_router.clear();
@@ -206,8 +214,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
                     Tensor fwd_input;
                     if (deps.empty()) {
-                        // 无依赖：使用输入张量
-                        fwd_input = input;
+                        // 无依赖：使用 unsqueeze 后的输入张量
+                        fwd_input = fwd_input_4d;
                     } else if (deps.size() == 1) {
                         // 单输入：从 router 取
                         if (!dag_state_->dag->router.has(deps[0])) {
@@ -262,10 +270,18 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     result.message = "DAGTrainer::run: 路由表中无输出";
                     return mylib::result<TrainResult>::success(std::move(result));
                 }
-                const Tensor& predictions = dag_state_->dag->router.get(last_name);
+                const Tensor& predictions_raw = dag_state_->dag->router.get(last_name);
+
+                // ── 适配预测形状以匹配目标 ──
+                // 如果 predictions 是 4D [1,C,H,W] 且 target 是 3D [C,H,W]，squeeze
+                Tensor loss_pred = predictions_raw;
+                if (predictions_raw.ndim() == 4 && predictions_raw.dim(0) == 1
+                    && target.ndim() == 3) {
+                    loss_pred = predictions_raw.squeeze(0);
+                }
 
                 // ── 损失计算 ──
-                auto loss_val = loss_fn_->compute(predictions, target);
+                auto loss_val = loss_fn_->compute(loss_pred, target);
                 if (!loss_val.ok()) {
                     result.message = "DAGTrainer::run: 损失计算失败（" + loss_val.message() + "）";
                     return mylib::result<TrainResult>::success(std::move(result));
@@ -274,12 +290,20 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 ++total_samples;
 
                 // ── 梯度计算 ──
-                auto grad_result = loss_fn_->gradient(predictions, target);
+                auto grad_result = loss_fn_->gradient(loss_pred, target);
                 if (!grad_result.ok()) {
                     result.message = "DAGTrainer::run: 梯度计算失败（" + grad_result.message() + "）";
                     return mylib::result<TrainResult>::success(std::move(result));
                 }
-                dag_state_->grad_router.store(last_name, grad_result.value());
+
+                // 如果做了 squeeze，梯度需要 unsqueeze 回 4D
+                Tensor grad_4d = grad_result.value();
+                if (predictions_raw.ndim() == 4 && predictions_raw.dim(0) == 1
+                    && target.ndim() == 3 && grad_4d.ndim() == 3) {
+                    grad_4d = grad_result.value().unsqueeze(0);
+                }
+
+                dag_state_->grad_router.store(last_name, grad_4d);
 
                 // ── 反向：按逆拓扑序，用 connections 查依赖，路由梯度 ──
                 for (int oi = static_cast<int>(operators.size()) - 1; oi >= 0; --oi) {

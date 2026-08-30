@@ -98,33 +98,29 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
             "BatchNormOperator::forward: 输入须至少 2D [N,C,...]");
     }
 
-    // ── 布局识别 ──
-    // 3D [C,H,W]：conv 单样本输出（NCHW，无 batch 维），通道在 dim0
-    // 其余（如 2D [N,C] / 4D [N,C,H,W]）：通道在 dim1
-    const bool is3d = (input.ndim() == 3);
-    const size_t C = is3d ? input.dim(0) : input.dim(1);
+    // ── 统一为 4D [N,C,H,W] 处理 ──
+    // 3D [C,H,W] → 视作 N=1，包装为 [1,C,H,W]
+    const bool was_3d = (input.ndim() == 3);
+    Tensor x_4d = was_3d ? input.unsqueeze(0) : input;
+
+    const size_t N = x_4d.dim(0);
+    const size_t C = x_4d.dim(1);
+    const size_t H = x_4d.dim(2);
+    const size_t W = x_4d.dim(3);
+
     if (C != num_features_) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument,
             "BatchNormOperator::forward: 通道数不匹配 (C=" + std::to_string(C)
             + ", num_features=" + std::to_string(num_features_)
-            + ", ndim=" + std::to_string(input.ndim())
-            + ", shape=[" + std::to_string(input.dim(0))
-            + "," + std::to_string(input.dim(1))
-            + "," + (input.ndim() > 2 ? std::to_string(input.dim(2)) : "?") + "])");
+            + ", ndim=" + std::to_string(input.ndim()) + ")");
     }
 
-    const size_t N = is3d ? 1 : input.dim(0);       // batch 数（3D 视作 1）
-    const size_t spatial = input.size() / (N * C);  // 每通道空间元素数
-    const size_t per_chan = input.size() / C;       // 每通道统计元素总数 = N*spatial
+    const size_t spatial = H * W;            // 每通道空间元素数
+    const size_t per_chan = N * spatial;     // 每通道统计元素总数
 
-    // 通道归属：3D → c = idx/spatial；NCHW → c = (idx/spatial)%C
-    auto channel_of = [&](size_t idx) -> size_t {
-        return is3d ? (idx / spatial) : ((idx / spatial) % C);
-    };
-
-    const float* x = input.data();
-    cached_xhat_ = Tensor(input.shape());    // 保存归一化结果，供反向使用
+    const float* x = x_4d.data();
+    cached_xhat_ = Tensor(x_4d.shape());    // 保存归一化结果，供反向使用
     cached_inv_std_.resize(C);
 
     const float* gamma = gamma_.value().data();
@@ -138,12 +134,15 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
 
     if (training_) {
         // 计算每通道 batch 均值/方差（有偏）
-        for (size_t idx = 0; idx < input.size(); ++idx) {
-            batch_mean[channel_of(idx)] += x[idx];
+        // 4D [N,C,H,W]: 通道 c 的数据在 (n, c, h, w) → flat_idx = ((n*C + c)*H + h)*W + w
+        // 每通道的 flat_idx 满足：(idx / spatial) % C == c
+        for (size_t idx = 0; idx < x_4d.size(); ++idx) {
+            size_t c = (idx / spatial) % C;
+            batch_mean[c] += x[idx];
         }
         for (size_t c = 0; c < C; ++c) batch_mean[c] /= static_cast<float>(per_chan);
-        for (size_t idx = 0; idx < input.size(); ++idx) {
-            size_t c = channel_of(idx);
+        for (size_t idx = 0; idx < x_4d.size(); ++idx) {
+            size_t c = (idx / spatial) % C;
             float d = x[idx] - batch_mean[c];
             batch_var[c] += d * d;
         }
@@ -156,15 +155,15 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
     }
 
     // 归一化 + 仿射变换：out = gamma * ((x - mean)/sqrt(var+eps)) + beta
-    Tensor out(input.shape());
+    Tensor out(x_4d.shape());
     float* y = out.data();
     for (size_t c = 0; c < C; ++c) {
         float inv_std = 1.0f / std::sqrt((*use_var)[c] + eps_);
         cached_inv_std_[c] = inv_std;
         float mc = (*use_mean)[c];
         float gc = gamma[c], bc = beta[c];
-        for (size_t idx = 0; idx < input.size(); ++idx) {
-            if (channel_of(idx) != c) continue;
+        for (size_t idx = 0; idx < x_4d.size(); ++idx) {
+            if ((idx / spatial) % C != c) continue;
             float xh = (x[idx] - mc) * inv_std;
             xhat[idx] = xh;
             y[idx] = gc * xh + bc;
@@ -179,37 +178,49 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
         }
     }
 
+    // 如果输入是 3D，输出也 squeeze 回 3D
+    if (was_3d) {
+        return mylib::result<Tensor>::success(out.squeeze(0));
+    }
     return mylib::result<Tensor>::success(std::move(out));
 }
 
 mylib::result<Tensor> BatchNormOperator::backward(const Tensor& grad_output) {
     if (grad_output.shape() != cached_xhat_.shape()) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::invalid_argument,
-            "BatchNormOperator::backward: 梯度形状不匹配");
+        // 3D backward 兼容：将 3D 梯度 unsqueeze 为 4D 匹配 cached_xhat_
+        if (grad_output.ndim() == 3 && cached_xhat_.ndim() == 4) {
+            // 通过下面的 unsqueeze 逻辑处理
+        } else {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::invalid_argument,
+                "BatchNormOperator::backward: 梯度形状不匹配");
+        }
     }
-    const bool is3d = (grad_output.ndim() == 3);
-    const size_t C = num_features_;
-    const size_t N = is3d ? 1 : grad_output.dim(0);
-    const size_t spatial = grad_output.size() / (N * C);
-    auto channel_of = [&](size_t idx) -> size_t {
-        return is3d ? (idx / spatial) : ((idx / spatial) % C);
-    };
 
-    const float* g = grad_output.data();
+    // ── 统一为 4D 处理 ──
+    const bool was_3d = (grad_output.ndim() == 3);
+    Tensor g_4d = was_3d ? grad_output.unsqueeze(0) : grad_output;
+
+    const size_t C = num_features_;
+    const size_t N = g_4d.dim(0);
+    const size_t H = g_4d.dim(2);
+    const size_t W = g_4d.dim(3);
+    const size_t spatial = H * W;
+
+    const float* g = g_4d.data();
     const float* xhat = cached_xhat_.data();
     const float* gamma = gamma_.value().data();
 
-    const size_t per_chan = grad_output.size() / C;  // N * spatial
+    const size_t per_chan = N * spatial;
     const float inv_per_chan = 1.0f / static_cast<float>(per_chan);
 
     core::aligned_vector<float> dgamma(C, 0.0f);
     core::aligned_vector<float> dbeta(C, 0.0f);
-    Tensor dx(grad_output.shape());
+    Tensor dx(g_4d.shape());
 
     // 每通道统计（累加，不除以 batch 数）
-    for (size_t idx = 0; idx < grad_output.size(); ++idx) {
-        size_t c = channel_of(idx);
+    for (size_t idx = 0; idx < g_4d.size(); ++idx) {
+        size_t c = (idx / spatial) % C;
         dbeta[c] += g[idx];
         dgamma[c] += g[idx] * xhat[idx];
     }
@@ -219,8 +230,8 @@ mylib::result<Tensor> BatchNormOperator::backward(const Tensor& grad_output) {
         float gc = gamma[c];
         float sum_g = dbeta[c] * inv_per_chan;   // (1/N·spatial) * Σg
         float sum_gx = dgamma[c] * inv_per_chan;  // (1/N·spatial) * Σ(g·x̂)
-        for (size_t idx = 0; idx < grad_output.size(); ++idx) {
-            if (channel_of(idx) != c) continue;
+        for (size_t idx = 0; idx < g_4d.size(); ++idx) {
+            if ((idx / spatial) % C != c) continue;
             dx.data()[idx] = gc * inv_std *
                 (g[idx] - sum_g - xhat[idx] * sum_gx);
         }
@@ -230,6 +241,9 @@ mylib::result<Tensor> BatchNormOperator::backward(const Tensor& grad_output) {
     gamma_.add_grad_inplace(dgamma);
     beta_.add_grad_inplace(dbeta);
 
+    if (was_3d) {
+        return mylib::result<Tensor>::success(dx.squeeze(0));
+    }
     return mylib::result<Tensor>::success(std::move(dx));
 }
 

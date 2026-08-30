@@ -41,18 +41,22 @@ std::string MaxPoolOperator::type() const {
 }
 
 mylib::result<Tensor> MaxPoolOperator::forward(const Tensor& input) {
-    // 输入必须是 [C, H, W]
-    if (input.ndim() != 3) {
+    // 支持 [C, H, W] 和 [N, C, H, W]
+    if (input.ndim() != 3 && input.ndim() != 4) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument,
-            "MaxPoolOperator::forward: 输入维度必须为 3 [C, H, W]");
+            "MaxPoolOperator::forward: 输入维度必须为 3 [C, H, W] 或 4 [N, C, H, W]");
     }
 
-    cached_input_ = input;
+    const bool was_3d = (input.ndim() == 3);
+    Tensor x_4d = was_3d ? input.unsqueeze(0) : input;
 
-    size_t C = input.dim(0);
-    size_t H = input.dim(1);
-    size_t W = input.dim(2);
+    cached_input_ = input;  // 缓存原始输入（保持原始维度）
+
+    size_t N = x_4d.dim(0);
+    size_t C = x_4d.dim(1);
+    size_t H = x_4d.dim(2);
+    size_t W = x_4d.dim(3);
     size_t k = kernel_size_;
     size_t s = stride_;
     size_t p = padding_;
@@ -69,58 +73,62 @@ mylib::result<Tensor> MaxPoolOperator::forward(const Tensor& input) {
             "MaxPoolOperator::forward: 输出尺寸无效（输入太小或参数不匹配）");
     }
 
-    Tensor output({C, static_cast<size_t>(out_h), static_cast<size_t>(out_w)});
+    Tensor output({N, C, static_cast<size_t>(out_h), static_cast<size_t>(out_w)});
 
-    // 预分配最大值索引缓存：C * out_h * out_w
-    cached_max_indices_.resize(C * out_h * out_w);
+    // 预分配最大值索引缓存：N * C * out_h * out_w
+    cached_max_indices_.resize(N * C * static_cast<size_t>(out_h) * static_cast<size_t>(out_w));
 
-    const float* in_data = input.data();
+    const float* in_data = x_4d.data();
     float* out_data = output.data();
 
-    for (size_t c = 0; c < C; ++c) {
-        for (int oh = 0; oh < out_h; ++oh) {
-            for (int ow = 0; ow < out_w; ++ow) {
-                // 窗口左上角在原始输入中的坐标（考虑 padding 后的坐标）
-                int h_start = static_cast<int>(oh * s) - static_cast<int>(p);
-                int w_start = static_cast<int>(ow * s) - static_cast<int>(p);
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t c = 0; c < C; ++c) {
+            for (int oh = 0; oh < out_h; ++oh) {
+                for (int ow = 0; ow < out_w; ++ow) {
+                    int h_start = static_cast<int>(oh * s) - static_cast<int>(p);
+                    int w_start = static_cast<int>(ow * s) - static_cast<int>(p);
 
-                float max_val = -std::numeric_limits<float>::max();
-                size_t max_idx = SIZE_MAX;  // SENTINEL: 全 padding 窗口时保持 SIZE_MAX
+                    float max_val = -std::numeric_limits<float>::max();
+                    size_t max_idx = SIZE_MAX;
 
-                for (size_t kh = 0; kh < k; ++kh) {
-                    for (size_t kw = 0; kw < k; ++kw) {
-                        int ih = h_start + static_cast<int>(kh);
-                        int iw = w_start + static_cast<int>(kw);
+                    for (size_t kh = 0; kh < k; ++kh) {
+                        for (size_t kw = 0; kw < k; ++kw) {
+                            int ih = h_start + static_cast<int>(kh);
+                            int iw = w_start + static_cast<int>(kw);
 
-                        // 跳过 padding 区域
-                        if (ih < 0 || ih >= static_cast<int>(H) ||
-                            iw < 0 || iw >= static_cast<int>(W)) {
-                            continue;
-                        }
+                            if (ih < 0 || ih >= static_cast<int>(H) ||
+                                iw < 0 || iw >= static_cast<int>(W)) {
+                                continue;
+                            }
 
-                        size_t flat_idx = c * H * W + static_cast<size_t>(ih) * W + static_cast<size_t>(iw);
-                        float val = in_data[flat_idx];
-                        if (val > max_val) {
-                            max_val = val;
-                            max_idx = flat_idx;
+                            size_t flat_idx = (n * C + c) * H * W
+                                            + static_cast<size_t>(ih) * W
+                                            + static_cast<size_t>(iw);
+                            float val = in_data[flat_idx];
+                            if (val > max_val) {
+                                max_val = val;
+                                max_idx = flat_idx;
+                            }
                         }
                     }
-                }
 
-                // 全 padding 窗口：输出 0，不记录有效索引
-                if (max_idx == SIZE_MAX) {
-                    max_val = 0.0f;
-                }
+                    if (max_idx == SIZE_MAX) {
+                        max_val = 0.0f;
+                    }
 
-                size_t out_idx = c * static_cast<size_t>(out_h) * static_cast<size_t>(out_w)
-                               + static_cast<size_t>(oh) * static_cast<size_t>(out_w)
-                               + static_cast<size_t>(ow);
-                out_data[out_idx] = max_val;
-                cached_max_indices_[out_idx] = max_idx;
+                    size_t out_idx = (n * C + c) * static_cast<size_t>(out_h) * static_cast<size_t>(out_w)
+                                   + static_cast<size_t>(oh) * static_cast<size_t>(out_w)
+                                   + static_cast<size_t>(ow);
+                    out_data[out_idx] = max_val;
+                    cached_max_indices_[out_idx] = max_idx;
+                }
             }
         }
     }
 
+    if (was_3d) {
+        return mylib::result<Tensor>::success(output.squeeze(0));
+    }
     return mylib::result<Tensor>::success(std::move(output));
 }
 
@@ -131,31 +139,42 @@ mylib::result<Tensor> MaxPoolOperator::backward(const Tensor& grad_output) {
             "MaxPoolOperator::backward: 未执行前向传播或缓存已失效");
     }
 
-    // 初始化梯度为与缓存输入同形状的零张量
-    Tensor grad_input(cached_input_.shape());
+    // 统一为 4D 处理
+    const bool was_3d = (cached_input_.ndim() == 3);
+    Tensor g_4d = was_3d ? grad_output.unsqueeze(0) : grad_output;
 
-    size_t C = cached_input_.dim(0);
+    size_t N = g_4d.dim(0);
+    size_t C = g_4d.dim(1);
     size_t out_h = static_cast<size_t>(out_h_);
     size_t out_w = static_cast<size_t>(out_w_);
 
-    const float* grad_out_data = grad_output.data();
+    // 使用 cached_input_ 的 4D 形状信息
+    size_t H = was_3d ? cached_input_.dim(1) : cached_input_.dim(2);
+    size_t W = was_3d ? cached_input_.dim(2) : cached_input_.dim(3);
+
+    Tensor grad_input({N, C, H, W});
+
+    const float* grad_out_data = g_4d.data();
     float* grad_in_data = grad_input.data();
 
-    for (size_t c = 0; c < C; ++c) {
-        for (size_t oh = 0; oh < out_h; ++oh) {
-            for (size_t ow = 0; ow < out_w; ++ow) {
-                size_t out_idx = c * out_h * out_w + oh * out_w + ow;
-                size_t in_idx = cached_max_indices_[out_idx];
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t c = 0; c < C; ++c) {
+            for (size_t oh = 0; oh < out_h; ++oh) {
+                for (size_t ow = 0; ow < out_w; ++ow) {
+                    size_t out_idx = (n * C + c) * out_h * out_w + oh * out_w + ow;
+                    size_t in_idx = cached_max_indices_[out_idx];
 
-                // 跳过全 padding 窗口（SENTINEL）
-                if (in_idx == SIZE_MAX) continue;
+                    if (in_idx == SIZE_MAX) continue;
 
-                // 将梯度回传到最大值所在的位置
-                grad_in_data[in_idx] += grad_out_data[out_idx];
+                    grad_in_data[in_idx] += grad_out_data[out_idx];
+                }
             }
         }
     }
 
+    if (was_3d) {
+        return mylib::result<Tensor>::success(grad_input.squeeze(0));
+    }
     return mylib::result<Tensor>::success(std::move(grad_input));
 }
 
@@ -202,18 +221,22 @@ std::string AvgPoolOperator::type() const {
 }
 
 mylib::result<Tensor> AvgPoolOperator::forward(const Tensor& input) {
-    // 输入必须是 [C, H, W]
-    if (input.ndim() != 3) {
+    // 支持 [C, H, W] 和 [N, C, H, W]
+    if (input.ndim() != 3 && input.ndim() != 4) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument,
-            "AvgPoolOperator::forward: 输入维度必须为 3 [C, H, W]");
+            "AvgPoolOperator::forward: 输入维度必须为 3 [C, H, W] 或 4 [N, C, H, W]");
     }
 
-    cached_input_ = input;
+    const bool was_3d = (input.ndim() == 3);
+    Tensor x_4d = was_3d ? input.unsqueeze(0) : input;
 
-    size_t C = input.dim(0);
-    size_t H = input.dim(1);
-    size_t W = input.dim(2);
+    cached_input_ = input;  // 缓存原始输入（保持原始维度）
+
+    size_t N = x_4d.dim(0);
+    size_t C = x_4d.dim(1);
+    size_t H = x_4d.dim(2);
+    size_t W = x_4d.dim(3);
     size_t k = kernel_size_;
     size_t s = stride_;
     size_t p = padding_;
@@ -230,44 +253,51 @@ mylib::result<Tensor> AvgPoolOperator::forward(const Tensor& input) {
             "AvgPoolOperator::forward: 输出尺寸无效（输入太小或参数不匹配）");
     }
 
-    Tensor output({C, static_cast<size_t>(out_h), static_cast<size_t>(out_w)});
+    Tensor output({N, C, static_cast<size_t>(out_h), static_cast<size_t>(out_w)});
 
-    const float* in_data = input.data();
+    const float* in_data = x_4d.data();
     float* out_data = output.data();
 
-    for (size_t c = 0; c < C; ++c) {
-        for (int oh = 0; oh < out_h; ++oh) {
-            for (int ow = 0; ow < out_w; ++ow) {
-                int h_start = static_cast<int>(oh * s) - static_cast<int>(p);
-                int w_start = static_cast<int>(ow * s) - static_cast<int>(p);
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t c = 0; c < C; ++c) {
+            for (int oh = 0; oh < out_h; ++oh) {
+                for (int ow = 0; ow < out_w; ++ow) {
+                    int h_start = static_cast<int>(oh * s) - static_cast<int>(p);
+                    int w_start = static_cast<int>(ow * s) - static_cast<int>(p);
 
-                float sum = 0.0f;
-                int count = 0;
+                    float sum = 0.0f;
+                    int count = 0;
 
-                for (size_t kh = 0; kh < k; ++kh) {
-                    for (size_t kw = 0; kw < k; ++kw) {
-                        int ih = h_start + static_cast<int>(kh);
-                        int iw = w_start + static_cast<int>(kw);
+                    for (size_t kh = 0; kh < k; ++kh) {
+                        for (size_t kw = 0; kw < k; ++kw) {
+                            int ih = h_start + static_cast<int>(kh);
+                            int iw = w_start + static_cast<int>(kw);
 
-                        if (ih < 0 || ih >= static_cast<int>(H) ||
-                            iw < 0 || iw >= static_cast<int>(W)) {
-                            continue;
+                            if (ih < 0 || ih >= static_cast<int>(H) ||
+                                iw < 0 || iw >= static_cast<int>(W)) {
+                                continue;
+                            }
+
+                            size_t flat_idx = (n * C + c) * H * W
+                                            + static_cast<size_t>(ih) * W
+                                            + static_cast<size_t>(iw);
+                            sum += in_data[flat_idx];
+                            count++;
                         }
-
-                        size_t flat_idx = c * H * W + static_cast<size_t>(ih) * W + static_cast<size_t>(iw);
-                        sum += in_data[flat_idx];
-                        count++;
                     }
-                }
 
-                size_t out_idx = c * static_cast<size_t>(out_h) * static_cast<size_t>(out_w)
-                               + static_cast<size_t>(oh) * static_cast<size_t>(out_w)
-                               + static_cast<size_t>(ow);
-                out_data[out_idx] = (count > 0) ? (sum / static_cast<float>(count)) : 0.0f;
+                    size_t out_idx = (n * C + c) * static_cast<size_t>(out_h) * static_cast<size_t>(out_w)
+                                   + static_cast<size_t>(oh) * static_cast<size_t>(out_w)
+                                   + static_cast<size_t>(ow);
+                    out_data[out_idx] = (count > 0) ? (sum / static_cast<float>(count)) : 0.0f;
+                }
             }
         }
     }
 
+    if (was_3d) {
+        return mylib::result<Tensor>::success(output.squeeze(0));
+    }
     return mylib::result<Tensor>::success(std::move(output));
 }
 
@@ -278,53 +308,63 @@ mylib::result<Tensor> AvgPoolOperator::backward(const Tensor& grad_output) {
             "AvgPoolOperator::backward: 未执行前向传播或缓存已失效");
     }
 
-    Tensor grad_input(cached_input_.shape());
+    // 统一为 4D 处理
+    const bool was_3d = (cached_input_.ndim() == 3);
+    Tensor g_4d = was_3d ? grad_output.unsqueeze(0) : grad_output;
 
-    size_t C = cached_input_.dim(0);
-    size_t H = cached_input_.dim(1);
-    size_t W = cached_input_.dim(2);
+    size_t N = g_4d.dim(0);
+    size_t C = g_4d.dim(1);
+
+    size_t H = was_3d ? cached_input_.dim(1) : cached_input_.dim(2);
+    size_t W = was_3d ? cached_input_.dim(2) : cached_input_.dim(3);
     size_t k = kernel_size_;
     size_t s = stride_;
     size_t p = padding_;
     size_t out_h = static_cast<size_t>(out_h_);
     size_t out_w = static_cast<size_t>(out_w_);
 
-    const float* grad_out_data = grad_output.data();
+    Tensor grad_input({N, C, H, W});
+
+    const float* grad_out_data = g_4d.data();
     float* grad_in_data = grad_input.data();
 
-    for (size_t c = 0; c < C; ++c) {
-        for (size_t oh = 0; oh < out_h; ++oh) {
-            for (size_t ow = 0; ow < out_w; ++ow) {
-                int h_start = static_cast<int>(oh * s) - static_cast<int>(p);
-                int w_start = static_cast<int>(ow * s) - static_cast<int>(p);
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t c = 0; c < C; ++c) {
+            for (size_t oh = 0; oh < out_h; ++oh) {
+                for (size_t ow = 0; ow < out_w; ++ow) {
+                    int h_start = static_cast<int>(oh * s) - static_cast<int>(p);
+                    int w_start = static_cast<int>(ow * s) - static_cast<int>(p);
 
-                // 统计该窗口内有效元素个数
-                int count = 0;
-                for (size_t kh = 0; kh < k; ++kh) {
-                    for (size_t kw = 0; kw < k; ++kw) {
-                        int ih = h_start + static_cast<int>(kh);
-                        int iw = w_start + static_cast<int>(kw);
-                        if (ih >= 0 && ih < static_cast<int>(H) &&
-                            iw >= 0 && iw < static_cast<int>(W)) {
-                            count++;
+                    // 统计该窗口内有效元素个数
+                    int count = 0;
+                    for (size_t kh = 0; kh < k; ++kh) {
+                        for (size_t kw = 0; kw < k; ++kw) {
+                            int ih = h_start + static_cast<int>(kh);
+                            int iw = w_start + static_cast<int>(kw);
+                            if (ih >= 0 && ih < static_cast<int>(H) &&
+                                iw >= 0 && iw < static_cast<int>(W)) {
+                                count++;
+                            }
                         }
                     }
-                }
 
-                if (count == 0) continue;
+                    if (count == 0) continue;
 
-                float grad_val = grad_out_data[c * out_h * out_w + oh * out_w + ow];
-                float share = grad_val / static_cast<float>(count);
+                    float grad_val = grad_out_data[(n * C + c) * out_h * out_w + oh * out_w + ow];
+                    float share = grad_val / static_cast<float>(count);
 
-                // 将梯度均匀分回窗口内的每个有效位置
-                for (size_t kh = 0; kh < k; ++kh) {
-                    for (size_t kw = 0; kw < k; ++kw) {
-                        int ih = h_start + static_cast<int>(kh);
-                        int iw = w_start + static_cast<int>(kw);
-                        if (ih >= 0 && ih < static_cast<int>(H) &&
-                            iw >= 0 && iw < static_cast<int>(W)) {
-                            size_t flat_idx = c * H * W + static_cast<size_t>(ih) * W + static_cast<size_t>(iw);
-                            grad_in_data[flat_idx] += share;
+                    // 将梯度均匀分回窗口内的每个有效位置
+                    for (size_t kh = 0; kh < k; ++kh) {
+                        for (size_t kw = 0; kw < k; ++kw) {
+                            int ih = h_start + static_cast<int>(kh);
+                            int iw = w_start + static_cast<int>(kw);
+                            if (ih >= 0 && ih < static_cast<int>(H) &&
+                                iw >= 0 && iw < static_cast<int>(W)) {
+                                size_t flat_idx = (n * C + c) * H * W
+                                                + static_cast<size_t>(ih) * W
+                                                + static_cast<size_t>(iw);
+                                grad_in_data[flat_idx] += share;
+                            }
                         }
                     }
                 }
@@ -332,6 +372,9 @@ mylib::result<Tensor> AvgPoolOperator::backward(const Tensor& grad_output) {
         }
     }
 
+    if (was_3d) {
+        return mylib::result<Tensor>::success(grad_input.squeeze(0));
+    }
     return mylib::result<Tensor>::success(std::move(grad_input));
 }
 
