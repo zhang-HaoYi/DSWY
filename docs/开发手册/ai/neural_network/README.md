@@ -255,6 +255,7 @@ const char* json2 = AI::neural_network::yolov8::presets::get_preset("m");
 | [08_runtime.md](08_runtime.md) | 运行时调度 |
 | [09_migration_guide.md](09_migration_guide.md) | 从 ai_network 迁移指南 |
 | [10_training_inference.md](10_training_inference.md) | 训练与推理框架（Optimizer/Trainer/DAGTrainer/DataLoader/InferenceEngine/CheckpointIO/Assigner/Yolov8Loss 与有状态化改造） |
+| [11_yolov8_4d_config_driven.md](11_yolov8_4d_config_driven.md) | YOLOv8 训练路径统一 4D + 配置驱动化实施方案（Phase0-4：基类多输入契约 / 布局配置化 / DetectHead 反向重写 / 损失数学移植 / 数据流批化） |
 
 ## 依赖关系
 

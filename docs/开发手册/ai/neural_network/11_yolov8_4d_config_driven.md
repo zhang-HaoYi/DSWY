@@ -1,0 +1,128 @@
+# YOLOv8 训练路径统一 4D + 配置驱动化 实施方案
+
+> 目标：将 `neural_network` 分支的 YOLOv8 训练路径改造为「全程 NCHW 4D 契约 + 彻底配置驱动」，并移植旧分支 `AI::network::compatible::yolov8` 已验证的生产数学（损失梯度 + 检测头反向），替换当前占位实现。
+>
+> 核心约束：**配置驱动网络**。一切变点（strides / block_order / 分配器 / 权重）进配置，代码不硬编码具体布局。
+
+## 1. 背景与问题
+
+新分支 `AI::neural_network` 的 YOLOv8 训练当前存在三类特化/占位，与「配置驱动 + 4D」的主线相悖：
+
+1. **维度翻译特化**：`DAGTrainer::run` 在 3D/4D 间来回 `unsqueeze/squeeze/unsqueeze`（输入喂算子前升 4D、预测对齐 target 压缩回 3D、梯度再升 4D），训练循环成了"维度翻译器"。
+2. **类型特化（dynamic_cast）**：多输入算子（Concat/DetectHead）的 `forward_multi`/`backward_multi` 分派靠 `dynamic_cast` 硬编码，且分布在**两处**——`dag_builder.cpp` 的 prepare_fn 与 `dag_trainer.cpp` 的 run 循环；新增多输入算子必须改训练代码。
+3. **占位/硬编码实现**：
+   - `DetectHeadOperator::backward_multi`：强制假设 `batch_size=1`、靠 `grad_size` 反推 `input_size`、硬编码 `strides={8,16,32}`、**不回传子头权重梯度**（检测头卷积权重永远不更新）。
+   - `Yolov8Loss`：CIoU 梯度为简化近似、DFL 损失 `+=0.1` 占位、GT 分配为贪心 IoU、`stride = 640/H` 反推。
+
+## 2. 事实基座（现状确认）
+
+| 项 | 结论 | 依据 |
+|---|---|---|
+| 配置管道 | 已通：文件 → `ConfigParser`(静态) → `NetworkConfig` → `DAGBuilder::build` → `DAGTrainer::run` | `core/config.h` `ConfigParser` |
+| Conv2d 批处理 | `Conv2dOperator::forward/backward` 均支持 4D `[N,C,H,W]` | `conv2d_operator.cpp` forward L145-186 / backward L189-213 |
+| 多输入分派 | 存在两处 `dynamic_cast`（dag_builder + dag_trainer） | `dag_builder.cpp` L291-323、`dag_trainer.cpp` L237-264 |
+| 布局顺序 | 新分支 `[cls..., reg...]`；旧分支 `[reg..., cls...]` | `detect_head_operator.cpp` fwd/L232-241；旧 detect_head.cpp fwd_training L620-691 |
+| 损失数学 | 新分支已有 CIoU/BCE/DFL 解析梯度骨架；缺完整 CIoU 梯度、DFL 真值、TAA | `yolov8_loss.cpp` L346-513 |
+| TAA | `TaskAlignedAssigner` + `AssignerRegistry` 已存在，经配置可接 | `training/assigner.h`、`task_aligned_assigner.h`、`registry/assigner_registry.h` |
+
+## 3. 总体原则
+
+1. **全程 NCHW 4D 契约**：算子、损失、数据统一 4D（batch 维一等公民）；只有 DetectHead 的内部 1D flatten 输出例外（由损失按配置解析）。
+2. **变点进配置**：strides、block_order、assigner、scale_sizes 等全部配置字段，单一事实源，代码不出现硬编码布局。
+3. **契约化多输入**：多输入能力声明在 `OperatorBase` 基类（默认实现），训练代码统一调用，消灭 `dynamic_cast`。
+4. **数学从生产旧分支移植**：CIoU 完整梯度、TAA、DFL 真值梯度——避免在新分支重造验证成本，布局以旧分支 `[reg|cls]` 为基准并可配置。
+5. **保持 batch 等价**：`loss = Σ per_sample / N`，与 batch=1×N 逐张等价；不踩「BN 梯度不除 batch」等硬约束。
+
+## 4. 配置字段增量（单一事实源）
+
+### 检测头（`OperatorConfig.params`，type=detect_head）
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `in_channels_list` | `[int]` | 各尺度输入通道（已有） |
+| `num_classes` | `int` | 类别数（已有） |
+| `reg_max` | `int` | DFL 分布桶数（已有） |
+| `strides` | `[int]` | 各尺度步长，**替代硬编码 `[8,16,32]`** |
+| `block_order` | `"reg_first"\|"cls_first"` | raw 输出块顺序，`forward_multi` 拼序与损失解析同读 |
+
+### 损失（`LossConfig.params`，type=yolov8）
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `box_weight`/`cls_weight`/`dfl_weight` | `float` | 子损失权重（已有） |
+| `num_classes`/`reg_max` | `int` | 元数据（已有） |
+| `scale_sizes` | `[[int,int]]` | 各尺度 H×W（已有，改由配置/Builder 显式算） |
+| `block_order` | `string` | 与检测头一致的块顺序（新增） |
+| `strides` | `[int]` | 各尺度步长（新增，替代 `640/H` 反推） |
+| `assigner` | `string` | 目标分配器类型，走 `AssignerRegistry`（新，默认 `task_aligned`） |
+| `assigner_params` | `map` | 分配器参数（topk/alpha/beta） |
+
+> 检测头与损失**必须同读同一 `block_order`/`strides`**，否则解析错位。两者由 `NetworkConfig` 提取并注入。
+
+## 5. 分阶段实施（顺序依赖，可独立验收）
+
+### Phase 0 — 基类多输入契约（去类型特化）
+
+- `OperatorBase`（`core/operator.h`）新增两个**非纯虚**默认实现：
+  - `virtual result<Tensor> forward_multi(const vector<Tensor>& inputs)`：默认 `return forward(inputs[0]);`
+  - `virtual result<vector<Tensor>> backward_multi(const Tensor& g)`：默认 `backward(g)` → 单元素序列
+- `ConcatOperator` / `DetectHeadOperator` 以现有 `forward_multi`/`backward_multi` 为 `override`。
+- 清理两处分布的多输入分派：`dag_builder.cpp`（prepare_fn L291-323）与 `dag_trainer.cpp`（run 循环 L237-264 及反向 L335-378）统一改调 `forward_multi`/`backward_multi`，删除全部 `dynamic_cast` 与临时 `fprintf` 诊断。
+- **验收**：编译通过，`test_dag_trainer` 现有用例转绿；前向/反向行为与现状一致。
+
+### Phase 1 — 布局配置化
+
+- `DetectHeadOperator::setup` 增读 `strides`、`block_order`（替代硬编码 stride 与写死拼序）。
+- `DetectHeadOperator::forward_multi` 按 `block_order` 拼序，**并缓存各尺度输入形状 + 子头输出布局**（消灭 backward 的 `grad_size` 反推）。
+- `Yolov8Loss::setup` 增读 `block_order`、`strides`，不再 `640/H` 反推 `scale_sizes`。
+- **验收**：改 `strides`/`block_order` 配置即切换行为，无需改码。
+
+### Phase 2 — DetectHead 反向重写（4D 批处理 + 权重梯度回传）
+
+- 删除占位 `backward_multi`（batch=1/反推/不回传权重）。
+- 重写为：按 4D grad 块对**每个尺度**调用子 `Conv2dOperator::backward`，得子头权重梯度（子头自身 `Parameter` 累积）+ 上游 4D 特征图梯度，按 `block_order` 拆分分发上游。依赖 Phase 0 的 `backward_multi` 被 `DAGTrainer` 调用的契约。
+- **验收**：子头参数梯度非零；新增单尺度+多尺度梯度数值对拍；batch>1 与 batch=1×N 单步梯度等价。
+
+### Phase 3 — 损失数学移植
+
+- `Yolov8Loss` CIoU 梯度由「简化」替换为旧分支完整解析梯度推导（旧 `detect_head.cpp` `ciou_loss`，L931-1029）。
+- GT 分配由贪心 IoU 替换为 `TaskAlignedAssigner`（`AssignerRegistry` 按配置创建，默认 `task_aligned`）。
+- 修掉 DFL 占位 `+=0.1`，接入真实 DFL 梯度（复用算子 `DflLoss`）。
+- **验收**：loss 从初值明显下降；NaN/inf 守卫；单图数值对拍旧分支人工/自动测试。
+
+### Phase 4 — 数据流统一 4D + 训练循环批化
+
+- `DataLoader` 产出 `[B,C,H,W]` 单张量 + batch 对齐的 target。
+- `DAGTrainer::run` 删 3 处维度翻译 + 逐样本内层循环 → 整 batch 前向/反向。
+- `LossBase` 批量归约 `loss = Σ per_sample / N`，梯度 batch 布局；**保持与 batch=1×N 数学等价**。
+- **验收**：配置驱动测试（切换 block_order/strides/assigner 即生效）+ batch 等价测试。
+
+### 依赖关系与文件清单
+
+```
+Phase 0: core/operator.h · operators/concat_operator.h · operators/detect_head_operator.h
+         runtime/dag_builder.cpp · training/dag_trainer.cpp · 对应 .cpp
+Phase 1: operators/detect_head_operator.{h,cpp} · loss/yolov8_loss.{h,cpp}
+         config/yolov8_presets.h(样例配置)
+Phase 2: operators/detect_head_operator.{h,cpp}
+Phase 3: loss/yolov8_loss.{h,cpp} · training/assigner.*（复用）
+Phase 4: data/dataset.h · data/*dataset*.{h,cpp} · training/dag_trainer.cpp · core/loss.h
+```
+
+## 6. 硬约束与规避
+
+- 改动**全部位于新分支** `AI::neural_network`，不触碰旧分支 `AI::network` 生产代码，不踩「基本组件不可改」红线。
+- 布局遵守记忆约束 **`sample outer, scale inner`**；`block_order` 默认对齐官方/旧分支 `reg_first`。
+- 损失归一化保持 batch 等价；detect 梯度路径补 NaN/inf 清洗。
+- 全程 `mylib::result`，不抛异常；注释与命名全中文（专有名词/代码语法除外）。
+
+## 7. 验收与测试
+
+- 每 Phase 独立编译 + 对应测试转绿（`test_dag_trainer` / `test_detect_head` / `test_yolov8_loss` / `test_yolov8_real_train` 等）。
+- 配置驱动测试：仅改配置字段（block_order/strides/assigner）即切换，不改代码。
+- batch 等价测试：batch>1 单步梯度 == batch=1×N 逐张。
+- 数值对拍：迁移后 `Yolov8Loss` 梯度 vs 旧分支生产实现。
+
+## 8. 文档联动
+
+落地过程中同步更新 `README.md`（模块文档列表 + 本方案条目）、根 `CONTEXT.md`、`CHANGELOG.md`。
