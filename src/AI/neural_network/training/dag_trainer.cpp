@@ -235,9 +235,19 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         }
                         // Concat / DetectHead 等多输入算子
                         if (auto* concat = dynamic_cast<operators::ConcatOperator*>(op.get())) {
+                            // 临时诊断：打印 concat 输入形状
+                            for (size_t di = 0; di < deps.size(); ++di) {
+                                const auto& t = multi_inputs[di];
+                                fprintf(stderr, "concat '%s' input[%zu]='%s' shape=", op_name.c_str(), di, deps[di].c_str());
+                                for (size_t d = 0; d < t.ndim(); ++d) {
+                                    if (d > 0) fprintf(stderr, "x");
+                                    fprintf(stderr, "%zu", t.dim(d));
+                                }
+                                fprintf(stderr, "\n");
+                            }
                             auto r = concat->forward_multi(multi_inputs);
                             if (!r.ok()) {
-                                result.message = "DAGTrainer::run: " + op_name + " forward 失败";
+                                result.message = "DAGTrainer::run: " + op_name + " forward 失败: " + r.message();
                                 return mylib::result<TrainResult>::success(std::move(result));
                             }
                             dag_state_->dag->router.store(op_name, r.value());
@@ -246,7 +256,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         if (auto* detect = dynamic_cast<operators::DetectHeadOperator*>(op.get())) {
                             auto r = detect->forward_multi(multi_inputs);
                             if (!r.ok()) {
-                                result.message = "DAGTrainer::run: " + op_name + " forward 失败";
+                                result.message = "DAGTrainer::run: " + op_name + " forward 失败: " + r.message();
                                 return mylib::result<TrainResult>::success(std::move(result));
                             }
                             dag_state_->dag->router.store(op_name, r.value());

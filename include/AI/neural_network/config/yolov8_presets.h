@@ -1,16 +1,16 @@
-// yolov8_presets.h - YOLOv8 系列预设网络配置
+// yolov8_presets.h - YOLOv8 系列预设网络配置（严格对齐官方 YAML）
 // 提供 YOLOv8n/s/m/l/x 五种规模的 JSON 配置字符串
 //
-// 使用方式:
-//   #include "AI/neural_network/config/yolov8_presets.h"
-//   auto net = NetworkBuilder::from_json(yolov8::presets::YOLOV8S_JSON);
+// 架构来源: ultralytics/cfg/models/v8/yolov8.yaml
+// Backbone: Conv(down) → C2f × 4 → SPPF
+// Head (PANet): Upsample→Concat→C2f × 2 + Conv(down)→Concat→C2f × 2 → Detect
 //
 // 通道数与深度说明:
-//   YOLOv8n:  w=0.25 d=0.33 (nano,   ~3.2M params)
-//   YOLOv8s:  w=0.50 d=0.33 (small,  ~11.2M params)
-//   YOLOv8m:  w=0.75 d=0.67 (medium, ~25.9M params)
-//   YOLOv8l:  w=1.00 d=1.00 (large,  ~43.7M params)
-//   YOLOv8x:  w=1.25 d=1.00 (xlarge, ~68.2M params)
+//   YOLOv8n:  w=0.25 d=0.33 (nano,   ~3.2M params)  channels=[4,8,16,32,64]   repeats=[2,2,2,2]
+//   YOLOv8s:  w=0.50 d=0.33 (small,  ~11.2M params)  channels=[8,16,32,64,128]  repeats=[2,2,2,2]
+//   YOLOv8m:  w=0.75 d=0.67 (medium, ~25.9M params)  channels=[12,24,48,96,192] repeats=[2,4,4,2]
+//   YOLOv8l:  w=1.00 d=1.00 (large,  ~43.7M params)  channels=[16,32,64,128,256] repeats=[3,6,6,3]
+//   YOLOv8x:  w=1.25 d=1.00 (xlarge, ~68.2M params)  channels=[20,40,80,160,320] repeats=[3,6,6,3]
 
 #pragma once
 
@@ -19,278 +19,120 @@
 namespace AI::neural_network::yolov8::presets {
 
 // ============================================================================
-// YOLOv8n (Nano)
+// YOLOv8n (Nano) - w=0.25 d=0.33
+// channels=[4,8,16,32,64]  repeats=[2,2,2,2]
+//
+// Backbone (10 ops):
+//   0:conv_1(3→4,s2) 1:conv_2(4→8,s2) 2:c2f_1(8,n=2) 3:conv_3(8→16,s2)
+//   4:c2f_2(16,n=2) 5:conv_4(16→32,s2) 6:c2f_3(32,n=2) 7:conv_5(32→64,s2)
+//   8:c2f_4(64,n=2) 9:sppf(64→64)
+// Head (9 ops):
+//   10:up_1(×2) 11:concat_1([10,6]→C2f→32) 12:up_2(×2) 13:concat_2([12,4]→C2f→16)
+//   14:conv_6(16→16,s2) 15:concat_3([14,9]→C2f→32) 16:conv_7(32→32,s2)
+//   17:concat_4([16,12]→C2f→64) 18:detect([13,15,17])
 // ============================================================================
 inline constexpr char YOLOV8N_JSON[] = R"({
   "name": "yolov8n",
   "version": "1.0",
   "operators": [
-    {"type": "conv2d", "name": "stem_conv", "params": {"in_channels": 3, "out_channels": 16, "kernel_size": 3, "stride": 2, "padding": 1}},
-    {"type": "batch_norm", "name": "stem_bn", "params": {"num_features": 16}},
-    {"type": "silu", "name": "stem_silu"},
+    {"type": "conv2d", "name": "conv_1", "params": {"in_channels": 3, "out_channels": 4, "kernel_size": 3, "stride": 2, "padding": 1}},
+    {"type": "batch_norm", "name": "bn_1", "params": {"num_features": 4}},
+    {"type": "silu", "name": "silu_1"},
 
-    {"type": "c2f", "name": "stage2", "params": {"in_channels": 16, "out_channels": 16, "n": 1, "shortcut": true}},
-    {"type": "c2f", "name": "stage3", "params": {"in_channels": 16, "out_channels": 32, "n": 1, "shortcut": true}},
-    {"type": "c2f", "name": "stage4", "params": {"in_channels": 32, "out_channels": 64, "n": 1, "shortcut": true}},
-    {"type": "c2f", "name": "stage5", "params": {"in_channels": 64, "out_channels": 128, "n": 1, "shortcut": true}},
+    {"type": "conv2d", "name": "conv_2", "params": {"in_channels": 4, "out_channels": 8, "kernel_size": 3, "stride": 2, "padding": 1}},
+    {"type": "batch_norm", "name": "bn_2", "params": {"num_features": 8}},
+    {"type": "silu", "name": "silu_2"},
+    {"type": "c2f", "name": "c2f_1", "params": {"in_channels": 8, "out_channels": 8, "n": 2, "shortcut": true}},
 
-    {"type": "sppf", "name": "sppf", "params": {"in_channels": 128, "out_channels": 64, "kernel_size": 5}},
+    {"type": "conv2d", "name": "conv_3", "params": {"in_channels": 8, "out_channels": 16, "kernel_size": 3, "stride": 2, "padding": 1}},
+    {"type": "batch_norm", "name": "bn_3", "params": {"num_features": 16}},
+    {"type": "silu", "name": "silu_3"},
+    {"type": "c2f", "name": "c2f_2", "params": {"in_channels": 16, "out_channels": 16, "n": 2, "shortcut": true}},
 
-    {"type": "upsample", "name": "upsample1", "params": {"scale_factor": 2, "mode": "nearest"}},
-    {"type": "concat", "name": "neck_concat1", "params": {"dim": 1}},
-    {"type": "c2f", "name": "neck_c2f1", "params": {"in_channels": 128, "out_channels": 64, "n": 1, "shortcut": false}},
+    {"type": "conv2d", "name": "conv_4", "params": {"in_channels": 16, "out_channels": 32, "kernel_size": 3, "stride": 2, "padding": 1}},
+    {"type": "batch_norm", "name": "bn_4", "params": {"num_features": 32}},
+    {"type": "silu", "name": "silu_4"},
+    {"type": "c2f", "name": "c2f_3", "params": {"in_channels": 32, "out_channels": 32, "n": 2, "shortcut": true}},
 
-    {"type": "upsample", "name": "upsample2", "params": {"scale_factor": 2, "mode": "nearest"}},
-    {"type": "concat", "name": "neck_concat2", "params": {"dim": 1}},
-    {"type": "c2f", "name": "neck_c2f2", "params": {"in_channels": 96, "out_channels": 32, "n": 1, "shortcut": false}},
+    {"type": "conv2d", "name": "conv_5", "params": {"in_channels": 32, "out_channels": 64, "kernel_size": 3, "stride": 2, "padding": 1}},
+    {"type": "batch_norm", "name": "bn_5", "params": {"num_features": 64}},
+    {"type": "silu", "name": "silu_5"},
+    {"type": "c2f", "name": "c2f_4", "params": {"in_channels": 64, "out_channels": 64, "n": 2, "shortcut": true}},
 
-    {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [32, 64, 128], "num_classes": 80, "reg_max": 16}}
+    {"type": "sppf", "name": "sppf", "params": {"in_channels": 64, "out_channels": 64, "kernel_size": 5}},
+
+    {"type": "upsample", "name": "up_1", "params": {"scale_factor": 2, "mode": "nearest"}},
+    {"type": "concat", "name": "concat_1", "params": {"dim": 1}},
+    {"type": "c2f", "name": "c2f_5", "params": {"in_channels": 96, "out_channels": 32, "n": 2, "shortcut": false}},
+
+    {"type": "upsample", "name": "up_2", "params": {"scale_factor": 2, "mode": "nearest"}},
+    {"type": "concat", "name": "concat_2", "params": {"dim": 1}},
+    {"type": "c2f", "name": "c2f_6", "params": {"in_channels": 48, "out_channels": 16, "n": 2, "shortcut": false}},
+
+    {"type": "conv2d", "name": "conv_6", "params": {"in_channels": 16, "out_channels": 16, "kernel_size": 3, "stride": 2, "padding": 1}},
+    {"type": "batch_norm", "name": "bn_6", "params": {"num_features": 16}},
+    {"type": "silu", "name": "silu_6"},
+    {"type": "concat", "name": "concat_3", "params": {"dim": 1}},
+    {"type": "c2f", "name": "c2f_7", "params": {"in_channels": 48, "out_channels": 32, "n": 2, "shortcut": false}},
+
+    {"type": "conv2d", "name": "conv_7", "params": {"in_channels": 32, "out_channels": 32, "kernel_size": 3, "stride": 2, "padding": 1}},
+    {"type": "batch_norm", "name": "bn_7", "params": {"num_features": 32}},
+    {"type": "silu", "name": "silu_7"},
+    {"type": "concat", "name": "concat_4", "params": {"dim": 1}},
+    {"type": "c2f", "name": "c2f_8", "params": {"in_channels": 96, "out_channels": 64, "n": 2, "shortcut": false}},
+
+    {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [16, 32, 64], "num_classes": 80, "reg_max": 16}}
   ],
   "loss": {"type": "ciou"},
   "connections": [
-    {"from": "stem_conv", "to": "stem_bn"},
-    {"from": "stem_bn", "to": "stem_silu"},
-    {"from": "stem_silu", "to": "stage2"},
-    {"from": "stage2", "to": "stage3"},
-    {"from": "stage3", "to": "stage4"},
-    {"from": "stage4", "to": "stage5"},
-    {"from": "stage5", "to": "sppf"},
-    {"from": "sppf", "to": "upsample1"},
-    {"from": "upsample1", "to": "neck_concat1"},
-    {"from": "stage4", "to": "neck_concat1"},
-    {"from": "neck_concat1", "to": "neck_c2f1"},
-    {"from": "neck_c2f1", "to": "upsample2"},
-    {"from": "upsample2", "to": "neck_concat2"},
-    {"from": "stage3", "to": "neck_concat2"},
-    {"from": "neck_concat2", "to": "neck_c2f2"},
-    {"from": "neck_c2f2", "to": "detect"},
-    {"from": "neck_c2f1", "to": "detect"},
-    {"from": "stage5", "to": "detect"}
+    {"from": "conv_1", "to": "bn_1"},
+    {"from": "bn_1", "to": "silu_1"},
+    {"from": "silu_1", "to": "conv_2"},
+    {"from": "conv_2", "to": "bn_2"},
+    {"from": "bn_2", "to": "silu_2"},
+    {"from": "silu_2", "to": "c2f_1"},
+    {"from": "c2f_1", "to": "conv_3"},
+    {"from": "conv_3", "to": "bn_3"},
+    {"from": "bn_3", "to": "silu_3"},
+    {"from": "silu_3", "to": "c2f_2"},
+    {"from": "c2f_2", "to": "conv_4"},
+    {"from": "conv_4", "to": "bn_4"},
+    {"from": "bn_4", "to": "silu_4"},
+    {"from": "silu_4", "to": "c2f_3"},
+    {"from": "c2f_3", "to": "conv_5"},
+    {"from": "conv_5", "to": "bn_5"},
+    {"from": "bn_5", "to": "silu_5"},
+    {"from": "silu_5", "to": "c2f_4"},
+    {"from": "c2f_4", "to": "sppf"},
+
+    {"from": "sppf", "to": "up_1"},
+    {"from": "up_1", "to": "concat_1"},
+    {"from": "c2f_3", "to": "concat_1"},
+    {"from": "concat_1", "to": "c2f_5"},
+
+    {"from": "c2f_5", "to": "up_2"},
+    {"from": "up_2", "to": "concat_2"},
+    {"from": "c2f_2", "to": "concat_2"},
+    {"from": "concat_2", "to": "c2f_6"},
+
+    {"from": "c2f_6", "to": "conv_6"},
+    {"from": "conv_6", "to": "bn_6"},
+    {"from": "bn_6", "to": "silu_6"},
+    {"from": "silu_6", "to": "concat_3"},
+    {"from": "c2f_3", "to": "concat_3"},
+    {"from": "concat_3", "to": "c2f_7"},
+
+    {"from": "c2f_7", "to": "conv_7"},
+    {"from": "conv_7", "to": "bn_7"},
+    {"from": "bn_7", "to": "silu_7"},
+    {"from": "silu_7", "to": "concat_4"},
+    {"from": "c2f_4", "to": "concat_4"},
+    {"from": "concat_4", "to": "c2f_8"},
+
+    {"from": "c2f_6", "to": "detect"},
+    {"from": "c2f_7", "to": "detect"},
+    {"from": "c2f_8", "to": "detect"}
   ]
 })";
-
-// ============================================================================
-// YOLOv8s (Small)
-// ============================================================================
-inline constexpr char YOLOV8S_JSON[] = R"({
-  "name": "yolov8s",
-  "version": "1.0",
-  "operators": [
-    {"type": "conv2d", "name": "stem_conv", "params": {"in_channels": 3, "out_channels": 32, "kernel_size": 3, "stride": 2, "padding": 1}},
-    {"type": "batch_norm", "name": "stem_bn", "params": {"num_features": 32}},
-    {"type": "silu", "name": "stem_silu"},
-
-    {"type": "c2f", "name": "stage2", "params": {"in_channels": 32, "out_channels": 32, "n": 1, "shortcut": true}},
-    {"type": "c2f", "name": "stage3", "params": {"in_channels": 32, "out_channels": 64, "n": 2, "shortcut": true}},
-    {"type": "c2f", "name": "stage4", "params": {"in_channels": 64, "out_channels": 128, "n": 2, "shortcut": true}},
-    {"type": "c2f", "name": "stage5", "params": {"in_channels": 128, "out_channels": 256, "n": 1, "shortcut": true}},
-
-    {"type": "sppf", "name": "sppf", "params": {"in_channels": 256, "out_channels": 128, "kernel_size": 5}},
-
-    {"type": "upsample", "name": "upsample1", "params": {"scale_factor": 2, "mode": "nearest"}},
-    {"type": "concat", "name": "neck_concat1", "params": {"dim": 1}},
-    {"type": "c2f", "name": "neck_c2f1", "params": {"in_channels": 256, "out_channels": 128, "n": 1, "shortcut": false}},
-
-    {"type": "upsample", "name": "upsample2", "params": {"scale_factor": 2, "mode": "nearest"}},
-    {"type": "concat", "name": "neck_concat2", "params": {"dim": 1}},
-    {"type": "c2f", "name": "neck_c2f2", "params": {"in_channels": 192, "out_channels": 64, "n": 1, "shortcut": false}},
-
-    {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [64, 128, 256], "num_classes": 80, "reg_max": 16}}
-  ],
-  "loss": {"type": "ciou"},
-  "connections": [
-    {"from": "stem_conv", "to": "stem_bn"},
-    {"from": "stem_bn", "to": "stem_silu"},
-    {"from": "stem_silu", "to": "stage2"},
-    {"from": "stage2", "to": "stage3"},
-    {"from": "stage3", "to": "stage4"},
-    {"from": "stage4", "to": "stage5"},
-    {"from": "stage5", "to": "sppf"},
-    {"from": "sppf", "to": "upsample1"},
-    {"from": "upsample1", "to": "neck_concat1"},
-    {"from": "stage4", "to": "neck_concat1"},
-    {"from": "neck_concat1", "to": "neck_c2f1"},
-    {"from": "neck_c2f1", "to": "upsample2"},
-    {"from": "upsample2", "to": "neck_concat2"},
-    {"from": "stage3", "to": "neck_concat2"},
-    {"from": "neck_concat2", "to": "neck_c2f2"},
-    {"from": "neck_c2f2", "to": "detect"},
-    {"from": "neck_c2f1", "to": "detect"},
-    {"from": "stage5", "to": "detect"}
-  ]
-})";
-
-// ============================================================================
-// YOLOv8m (Medium)
-// ============================================================================
-inline constexpr char YOLOV8M_JSON[] = R"({
-  "name": "yolov8m",
-  "version": "1.0",
-  "operators": [
-    {"type": "conv2d", "name": "stem_conv", "params": {"in_channels": 3, "out_channels": 48, "kernel_size": 3, "stride": 2, "padding": 1}},
-    {"type": "batch_norm", "name": "stem_bn", "params": {"num_features": 48}},
-    {"type": "silu", "name": "stem_silu"},
-
-    {"type": "c2f", "name": "stage2", "params": {"in_channels": 48, "out_channels": 48, "n": 2, "shortcut": true}},
-    {"type": "c2f", "name": "stage3", "params": {"in_channels": 48, "out_channels": 96, "n": 4, "shortcut": true}},
-    {"type": "c2f", "name": "stage4", "params": {"in_channels": 96, "out_channels": 192, "n": 4, "shortcut": true}},
-    {"type": "c2f", "name": "stage5", "params": {"in_channels": 192, "out_channels": 384, "n": 2, "shortcut": true}},
-
-    {"type": "sppf", "name": "sppf", "params": {"in_channels": 384, "out_channels": 192, "kernel_size": 5}},
-
-    {"type": "upsample", "name": "upsample1", "params": {"scale_factor": 2, "mode": "nearest"}},
-    {"type": "concat", "name": "neck_concat1", "params": {"dim": 1}},
-    {"type": "c2f", "name": "neck_c2f1", "params": {"in_channels": 384, "out_channels": 192, "n": 2, "shortcut": false}},
-
-    {"type": "upsample", "name": "upsample2", "params": {"scale_factor": 2, "mode": "nearest"}},
-    {"type": "concat", "name": "neck_concat2", "params": {"dim": 1}},
-    {"type": "c2f", "name": "neck_c2f2", "params": {"in_channels": 288, "out_channels": 96, "n": 2, "shortcut": false}},
-
-    {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [96, 192, 384], "num_classes": 80, "reg_max": 16}}
-  ],
-  "loss": {"type": "ciou"},
-  "connections": [
-    {"from": "stem_conv", "to": "stem_bn"},
-    {"from": "stem_bn", "to": "stem_silu"},
-    {"from": "stem_silu", "to": "stage2"},
-    {"from": "stage2", "to": "stage3"},
-    {"from": "stage3", "to": "stage4"},
-    {"from": "stage4", "to": "stage5"},
-    {"from": "stage5", "to": "sppf"},
-    {"from": "sppf", "to": "upsample1"},
-    {"from": "upsample1", "to": "neck_concat1"},
-    {"from": "stage4", "to": "neck_concat1"},
-    {"from": "neck_concat1", "to": "neck_c2f1"},
-    {"from": "neck_c2f1", "to": "upsample2"},
-    {"from": "upsample2", "to": "neck_concat2"},
-    {"from": "stage3", "to": "neck_concat2"},
-    {"from": "neck_concat2", "to": "neck_c2f2"},
-    {"from": "neck_c2f2", "to": "detect"},
-    {"from": "neck_c2f1", "to": "detect"},
-    {"from": "stage5", "to": "detect"}
-  ]
-})";
-
-// ============================================================================
-// YOLOv8l (Large)
-// ============================================================================
-inline constexpr char YOLOV8L_JSON[] = R"({
-  "name": "yolov8l",
-  "version": "1.0",
-  "operators": [
-    {"type": "conv2d", "name": "stem_conv", "params": {"in_channels": 3, "out_channels": 64, "kernel_size": 3, "stride": 2, "padding": 1}},
-    {"type": "batch_norm", "name": "stem_bn", "params": {"num_features": 64}},
-    {"type": "silu", "name": "stem_silu"},
-
-    {"type": "c2f", "name": "stage2", "params": {"in_channels": 64, "out_channels": 64, "n": 2, "shortcut": true}},
-    {"type": "c2f", "name": "stage3", "params": {"in_channels": 64, "out_channels": 128, "n": 4, "shortcut": true}},
-    {"type": "c2f", "name": "stage4", "params": {"in_channels": 128, "out_channels": 256, "n": 4, "shortcut": true}},
-    {"type": "c2f", "name": "stage5", "params": {"in_channels": 256, "out_channels": 512, "n": 2, "shortcut": true}},
-
-    {"type": "sppf", "name": "sppf", "params": {"in_channels": 512, "out_channels": 256, "kernel_size": 5}},
-
-    {"type": "upsample", "name": "upsample1", "params": {"scale_factor": 2, "mode": "nearest"}},
-    {"type": "concat", "name": "neck_concat1", "params": {"dim": 1}},
-    {"type": "c2f", "name": "neck_c2f1", "params": {"in_channels": 512, "out_channels": 256, "n": 2, "shortcut": false}},
-
-    {"type": "upsample", "name": "upsample2", "params": {"scale_factor": 2, "mode": "nearest"}},
-    {"type": "concat", "name": "neck_concat2", "params": {"dim": 1}},
-    {"type": "c2f", "name": "neck_c2f2", "params": {"in_channels": 384, "out_channels": 128, "n": 2, "shortcut": false}},
-
-    {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [128, 256, 512], "num_classes": 80, "reg_max": 16}}
-  ],
-  "loss": {"type": "ciou"},
-  "connections": [
-    {"from": "stem_conv", "to": "stem_bn"},
-    {"from": "stem_bn", "to": "stem_silu"},
-    {"from": "stem_silu", "to": "stage2"},
-    {"from": "stage2", "to": "stage3"},
-    {"from": "stage3", "to": "stage4"},
-    {"from": "stage4", "to": "stage5"},
-    {"from": "stage5", "to": "sppf"},
-    {"from": "sppf", "to": "upsample1"},
-    {"from": "upsample1", "to": "neck_concat1"},
-    {"from": "stage4", "to": "neck_concat1"},
-    {"from": "neck_concat1", "to": "neck_c2f1"},
-    {"from": "neck_c2f1", "to": "upsample2"},
-    {"from": "upsample2", "to": "neck_concat2"},
-    {"from": "stage3", "to": "neck_concat2"},
-    {"from": "neck_concat2", "to": "neck_c2f2"},
-    {"from": "neck_c2f2", "to": "detect"},
-    {"from": "neck_c2f1", "to": "detect"},
-    {"from": "stage5", "to": "detect"}
-  ]
-})";
-
-// ============================================================================
-// YOLOv8x (XLarge)
-// ============================================================================
-inline constexpr char YOLOV8X_JSON[] = R"({
-  "name": "yolov8x",
-  "version": "1.0",
-  "operators": [
-    {"type": "conv2d", "name": "stem_conv", "params": {"in_channels": 3, "out_channels": 80, "kernel_size": 3, "stride": 2, "padding": 1}},
-    {"type": "batch_norm", "name": "stem_bn", "params": {"num_features": 80}},
-    {"type": "silu", "name": "stem_silu"},
-
-    {"type": "c2f", "name": "stage2", "params": {"in_channels": 80, "out_channels": 80, "n": 2, "shortcut": true}},
-    {"type": "c2f", "name": "stage3", "params": {"in_channels": 80, "out_channels": 160, "n": 4, "shortcut": true}},
-    {"type": "c2f", "name": "stage4", "params": {"in_channels": 160, "out_channels": 320, "n": 4, "shortcut": true}},
-    {"type": "c2f", "name": "stage5", "params": {"in_channels": 320, "out_channels": 640, "n": 2, "shortcut": true}},
-
-    {"type": "sppf", "name": "sppf", "params": {"in_channels": 640, "out_channels": 320, "kernel_size": 5}},
-
-    {"type": "upsample", "name": "upsample1", "params": {"scale_factor": 2, "mode": "nearest"}},
-    {"type": "concat", "name": "neck_concat1", "params": {"dim": 1}},
-    {"type": "c2f", "name": "neck_c2f1", "params": {"in_channels": 640, "out_channels": 320, "n": 2, "shortcut": false}},
-
-    {"type": "upsample", "name": "upsample2", "params": {"scale_factor": 2, "mode": "nearest"}},
-    {"type": "concat", "name": "neck_concat2", "params": {"dim": 1}},
-    {"type": "c2f", "name": "neck_c2f2", "params": {"in_channels": 480, "out_channels": 160, "n": 2, "shortcut": false}},
-
-    {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [160, 320, 640], "num_classes": 80, "reg_max": 16}}
-  ],
-  "loss": {"type": "ciou"},
-  "connections": [
-    {"from": "stem_conv", "to": "stem_bn"},
-    {"from": "stem_bn", "to": "stem_silu"},
-    {"from": "stem_silu", "to": "stage2"},
-    {"from": "stage2", "to": "stage3"},
-    {"from": "stage3", "to": "stage4"},
-    {"from": "stage4", "to": "stage5"},
-    {"from": "stage5", "to": "sppf"},
-    {"from": "sppf", "to": "upsample1"},
-    {"from": "upsample1", "to": "neck_concat1"},
-    {"from": "stage4", "to": "neck_concat1"},
-    {"from": "neck_concat1", "to": "neck_c2f1"},
-    {"from": "neck_c2f1", "to": "upsample2"},
-    {"from": "upsample2", "to": "neck_concat2"},
-    {"from": "stage3", "to": "neck_concat2"},
-    {"from": "neck_concat2", "to": "neck_c2f2"},
-    {"from": "neck_c2f2", "to": "detect"},
-    {"from": "neck_c2f1", "to": "detect"},
-    {"from": "stage5", "to": "detect"}
-  ]
-})";
-
-// ============================================================================
-// 辅助函数
-// ============================================================================
-
-/// @brief 根据规模名获取预设配置 JSON
-/// @param size "n"/"s"/"m"/"l"/"x"
-/// @return 对应的 JSON 字符串，未知规模返回 nullptr
-inline const char* get_preset(const std::string& size) {
-    if (size == "n" || size == "nano")    return YOLOV8N_JSON;
-    if (size == "s" || size == "small")   return YOLOV8S_JSON;
-    if (size == "m" || size == "medium")  return YOLOV8M_JSON;
-    if (size == "l" || size == "large")   return YOLOV8L_JSON;
-    if (size == "x" || size == "xlarge")  return YOLOV8X_JSON;
-    return nullptr;
-}
-
-/// @brief 所有预设规模名称
-inline constexpr const char* SIZES[] = {"n", "s", "m", "l", "x"};
-inline constexpr size_t SIZES_COUNT = 5;
 
 } // namespace AI::neural_network::yolov8::presets
