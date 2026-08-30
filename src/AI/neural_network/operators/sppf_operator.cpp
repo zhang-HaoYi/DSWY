@@ -4,9 +4,10 @@
 // 实现要点：
 // - setup: 从 params 读取 in_channels, out_channels, kernel_size，构建子算子链
 // - forward: override CompositeOperator 的默认 forward，处理分支逻辑和 batch 维度
-//   - 逐样本处理（Conv2d/MaxPool 仅支持3D [C,H,W]）
+//   - 统一 4D [N,C,H,W] 整批处理（Conv2d/BN/SiLU/MaxPool 原生支持 4D）
 //   - cv1 → x0; mp1(x0)→x1; mp2(x1)→x2; mp3(x2)→x3
-//   - cat([x0,x1,x2,x3]) → cv2 → output
+//   - cat([x0,x1,x2,x3]) 沿通道维 → cv2 → output
+// - backward: 接收并回传 4D 梯度，经 cv2 → 拆分4路 → 逆序 maxpool → cv1
 // - 静态注册 "sppf" 类型到 OperatorRegistry
 // - 全程 mylib::result，不抛异常
 
@@ -18,6 +19,7 @@
 #include "AI/neural_network/registry/operator_registry.h"
 
 #include <any>
+#include <cmath>
 #include <cstring>
 #include <string>
 
@@ -46,6 +48,50 @@ size_t get_int_param(const OperatorConfig& config, const std::string& key, size_
         }
     } catch (...) {}
     return default_val;
+}
+
+// 沿通道维（dim 1）提取 4D [N,C,H,W] 的第 [c0, c0+len_c) 通道 → [N, len_c, H, W]
+Tensor slice_4d_channels(const Tensor& t, size_t c0, size_t len_c) {
+    const size_t N = t.dim(0);
+    const size_t C = t.dim(1);
+    const size_t spatial = t.dim(2) * t.dim(3);
+    Tensor out({N, len_c, t.dim(2), t.dim(3)});
+    for (size_t n = 0; n < N; ++n) {
+        std::copy(t.data() + (n * C + c0) * spatial,
+                  t.data() + (n * C + c0 + len_c) * spatial,
+                  out.data() + n * len_c * spatial);
+    }
+    return out;
+}
+
+// 沿通道维（dim 1）拼接多个 4D [N,Ci,H,W] → [N, ΣCi, H, W]
+Tensor cat_4d_channels(const std::vector<Tensor>& ts) {
+    const size_t N = ts[0].dim(0);
+    const size_t H = ts[0].dim(2);
+    const size_t W = ts[0].dim(3);
+    const size_t spatial = H * W;
+    size_t total_c = 0;
+    for (auto& t : ts) total_c += t.dim(1);
+    Tensor out({N, total_c, H, W});
+    for (size_t n = 0; n < N; ++n) {
+        size_t offset = 0;
+        for (auto& t : ts) {
+            const size_t ci = t.dim(1);
+            std::copy(t.data() + n * ci * spatial,
+                      t.data() + (n + 1) * ci * spatial,
+                      out.data() + (n * total_c + offset) * spatial);
+            offset += ci;
+        }
+    }
+    return out;
+}
+
+// 梯度 NaN/inf 防护：将 NaN/inf 元素原地置 0
+void sanitize_grad(Tensor& g) {
+    float* d = g.data();
+    for (size_t i = 0; i < g.size(); ++i) {
+        if (!std::isfinite(d[i])) d[i] = 0.0f;
+    }
 }
 
 } // anonymous namespace
@@ -155,7 +201,7 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
 std::string SPPFOperator::type() const { return "sppf"; }
 
 // ==============================================================================
-// forward：逐样本处理，分支拓扑
+// forward：统一 4D [N,C,H,W] 整批处理，分支拓扑
 // ==============================================================================
 
 mylib::result<Tensor> SPPFOperator::forward(const Tensor& input) {
@@ -166,108 +212,61 @@ mylib::result<Tensor> SPPFOperator::forward(const Tensor& input) {
             "SPPFOperator::forward: 输入须为 4D [N, C, H, W]");
     }
 
-    size_t N = input.dim(0);
-    size_t C = input.dim(1);
-    size_t H = input.dim(2);
-    size_t W = input.dim(3);
-    size_t oc = static_cast<size_t>(out_channels_);
-    size_t spatial = H * W;
-    size_t sample_in_size = C * spatial;
-    size_t sample_out_size = oc * spatial;
+    // ── cv1: Conv2d → BN → SiLU（整批 4D） → x0 [N, oc, H, W] ──
+    auto r = cv1_conv_->forward(input);
+    if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
+        "SPPFOperator::forward: cv1 conv 失败: " + r.error_string());
+    r = cv1_bn_->forward(r.value());
+    if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
+        "SPPFOperator::forward: cv1 bn 失败: " + r.error_string());
+    r = cv1_silu_->forward(r.value());
+    if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
+        "SPPFOperator::forward: cv1 silu 失败: " + r.error_string());
+    Tensor x0 = std::move(r.value());
 
-    const float* in_data = input.data();
-    Tensor output({N, oc, H, W});
-    float* out_data = output.data();
+    // ── 缓存 x0 供 backward 判定前向已完成 ──
+    cached_x0_ = x0;
 
-    for (size_t n = 0; n < N; ++n) {
-        // ── 提取第 n 个样本 [C, H, W] ──
-        Tensor sample({C, H, W});
-        std::memcpy(sample.data(), in_data + n * sample_in_size,
-                    sample_in_size * sizeof(float));
+    // ── mp1: MaxPool(x0) → x1 ──
+    r = mp1_->forward(x0);
+    if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
+        "SPPFOperator::forward: mp1 失败: " + r.error_string());
+    Tensor x1 = std::move(r.value());
+    cached_x1_ = x1;
 
-        // ── cv1: Conv2d → BN → SiLU ──
-        auto r = cv1_conv_->forward(sample);
-        if (!r.ok()) {
-            return mylib::result<Tensor>::failure(
-                r.error(), "SPPFOperator::forward: cv1 conv 失败: " + r.error_string());
-        }
-        r = cv1_bn_->forward(r.value());
-        if (!r.ok()) {
-            return mylib::result<Tensor>::failure(
-                r.error(), "SPPFOperator::forward: cv1 bn 失败: " + r.error_string());
-        }
-        r = cv1_silu_->forward(r.value());
-        if (!r.ok()) {
-            return mylib::result<Tensor>::failure(
-                r.error(), "SPPFOperator::forward: cv1 silu 失败: " + r.error_string());
-        }
-        Tensor x0 = std::move(r.value());  // [out_channels, H, W]
+    // ── mp2: MaxPool(x1) → x2 ──
+    r = mp2_->forward(x1);
+    if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
+        "SPPFOperator::forward: mp2 失败: " + r.error_string());
+    Tensor x2 = std::move(r.value());
+    cached_x2_ = x2;
 
-        // 缓存第一个样本的中间结果供 backward 使用
-        if (n == 0) cached_x0_ = x0;
+    // ── mp3: MaxPool(x2) → x3 ──
+    r = mp3_->forward(x2);
+    if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
+        "SPPFOperator::forward: mp3 失败: " + r.error_string());
+    Tensor x3 = std::move(r.value());
+    cached_x3_ = x3;
 
-        // ── mp1: MaxPool(x0) → x1 ──
-        r = mp1_->forward(x0);
-        if (!r.ok()) {
-            return mylib::result<Tensor>::failure(
-                r.error(), "SPPFOperator::forward: mp1 失败: " + r.error_string());
-        }
-        Tensor x1 = std::move(r.value());
-        if (n == 0) cached_x1_ = x1;
+    // ── cat([x0, x1, x2, x3]) 沿通道维 → [N, 4*oc, H, W] ──
+    Tensor cat = cat_4d_channels({x0, x1, x2, x3});
 
-        // ── mp2: MaxPool(x1) → x2 ──
-        r = mp2_->forward(x1);
-        if (!r.ok()) {
-            return mylib::result<Tensor>::failure(
-                r.error(), "SPPFOperator::forward: mp2 失败: " + r.error_string());
-        }
-        Tensor x2 = std::move(r.value());
-        if (n == 0) cached_x2_ = x2;
+    // ── cv2: Conv2d → BN → SiLU（整批 4D）→ [N, oc, H, W] ──
+    r = cv2_conv_->forward(cat);
+    if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
+        "SPPFOperator::forward: cv2 conv 失败: " + r.error_string());
+    r = cv2_bn_->forward(r.value());
+    if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
+        "SPPFOperator::forward: cv2 bn 失败: " + r.error_string());
+    r = cv2_silu_->forward(r.value());
+    if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
+        "SPPFOperator::forward: cv2 silu 失败: " + r.error_string());
 
-        // ── mp3: MaxPool(x2) → x3 ──
-        r = mp3_->forward(x2);
-        if (!r.ok()) {
-            return mylib::result<Tensor>::failure(
-                r.error(), "SPPFOperator::forward: mp3 失败: " + r.error_string());
-        }
-        Tensor x3 = std::move(r.value());
-        if (n == 0) cached_x3_ = x3;
-
-        // ── cat([x0, x1, x2, x3]) 沿通道维 ──
-        Tensor cat({oc * 4, H, W});
-        float* cat_data = cat.data();
-        std::memcpy(cat_data, x0.data(), sample_out_size * sizeof(float));
-        std::memcpy(cat_data + sample_out_size, x1.data(), sample_out_size * sizeof(float));
-        std::memcpy(cat_data + 2 * sample_out_size, x2.data(), sample_out_size * sizeof(float));
-        std::memcpy(cat_data + 3 * sample_out_size, x3.data(), sample_out_size * sizeof(float));
-
-        // ── cv2: Conv2d → BN → SiLU ──
-        r = cv2_conv_->forward(cat);
-        if (!r.ok()) {
-            return mylib::result<Tensor>::failure(
-                r.error(), "SPPFOperator::forward: cv2 conv 失败: " + r.error_string());
-        }
-        r = cv2_bn_->forward(r.value());
-        if (!r.ok()) {
-            return mylib::result<Tensor>::failure(
-                r.error(), "SPPFOperator::forward: cv2 bn 失败: " + r.error_string());
-        }
-        r = cv2_silu_->forward(r.value());
-        if (!r.ok()) {
-            return mylib::result<Tensor>::failure(
-                r.error(), "SPPFOperator::forward: cv2 silu 失败: " + r.error_string());
-        }
-
-        // ── 写入输出的第 n 个样本 ──
-        std::memcpy(out_data + n * sample_out_size, r.value().data(),
-                    sample_out_size * sizeof(float));
-    }
-
-    return mylib::result<Tensor>::success(std::move(output));
+    return r;
 }
 
 // ==============================================================================
-// backward: SPPF 反向传播（4路分支梯度正确实现）
+// backward: SPPF 反向传播（统一 4D 梯度，4路分支梯度正确实现）
 // ==============================================================================
 
 mylib::result<Tensor> SPPFOperator::backward(const Tensor& grad_output) {
@@ -278,11 +277,8 @@ mylib::result<Tensor> SPPFOperator::backward(const Tensor& grad_output) {
     }
 
     const size_t oc = static_cast<size_t>(out_channels_);
-    const size_t H = cached_x0_.dim(1);
-    const size_t W = cached_x0_.dim(2);
-    const size_t sample_out_size = oc * H * W;
 
-    // 1. cv2 backward: grad_output [out_channels, H, W] → grad_cat [4*out_channels, H, W]
+    // 1. cv2 逆序 backward: grad_output 4D → grad_cat [N, 4*oc, H, W]
     Tensor g = grad_output;
     // cv2 = conv → bn → silu
     auto r = cv2_silu_->backward(g);
@@ -294,19 +290,13 @@ mylib::result<Tensor> SPPFOperator::backward(const Tensor& grad_output) {
     r = cv2_conv_->backward(g);
     if (!r.ok()) return mylib::result<Tensor>::failure(r.error(), "SPPF backward: cv2 conv");
     g = std::move(r.value());
-    // g = grad_cat [4*out_channels, H, W]
+    // g = grad_cat [N, 4*oc, H, W]
 
-    // 2. 拆分 grad_cat 为 4 路: grad_x0, grad_x1, grad_x2, grad_x3
-    const float* gc = g.data();
-    core::aligned_vector<float> gx0_data(gc, gc + sample_out_size);
-    core::aligned_vector<float> gx1_data(gc + sample_out_size, gc + 2 * sample_out_size);
-    core::aligned_vector<float> gx2_data(gc + 2 * sample_out_size, gc + 3 * sample_out_size);
-    core::aligned_vector<float> gx3_data(gc + 3 * sample_out_size, gc + 4 * sample_out_size);
-
-    Tensor grad_x0({oc, H, W}, std::move(gx0_data));
-    Tensor grad_x1({oc, H, W}, std::move(gx1_data));
-    Tensor grad_x2({oc, H, W}, std::move(gx2_data));
-    Tensor grad_x3({oc, H, W}, std::move(gx3_data));
+    // 2. 拆分 grad_cat 为 4 路（沿通道维）: grad_x0, grad_x1, grad_x2, grad_x3
+    Tensor grad_x0 = slice_4d_channels(g, 0, oc);
+    Tensor grad_x1 = slice_4d_channels(g, oc, oc);
+    Tensor grad_x2 = slice_4d_channels(g, 2 * oc, oc);
+    Tensor grad_x3 = slice_4d_channels(g, 3 * oc, oc);
 
     // 3. mp3 backward: grad_x3 → grad_x2 增量
     r = mp3_->backward(grad_x3);
@@ -326,7 +316,7 @@ mylib::result<Tensor> SPPFOperator::backward(const Tensor& grad_output) {
     auto add0 = grad_x0.add(r.value());
     if (add0.ok()) grad_x0 = std::move(add0.value());
 
-    // 6. cv1 backward: grad_x0 → grad_input
+    // 6. cv1 逆序 backward: grad_x0 → grad_input (4D)
     r = cv1_silu_->backward(grad_x0);
     if (!r.ok()) return mylib::result<Tensor>::failure(r.error(), "SPPF backward: cv1 silu");
     g = std::move(r.value());
@@ -336,6 +326,8 @@ mylib::result<Tensor> SPPFOperator::backward(const Tensor& grad_output) {
     r = cv1_conv_->backward(g);
     if (!r.ok()) return mylib::result<Tensor>::failure(r.error(), "SPPF backward: cv1 conv");
 
+    // 7. 梯度 NaN/inf 防护
+    sanitize_grad(r.value());
     return r;
 }
 

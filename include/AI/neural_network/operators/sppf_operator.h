@@ -14,7 +14,8 @@
 // 设计说明：
 // - 由于 forward 涉及分支（x0 同时进入 mp1 和 concat），
 //   需要 override forward() 而非使用 CompositeOperator 的默认按序执行
-// - 输入为4D [N, C, H, W]，内部按样本循环处理3D [C, H, W]
+// - 统一 4D [N, C, H, W] 处理：forward 整批 4D，backward 接收并回传 4D 梯度，
+//   子算子（Conv2d/BN/SiLU/MaxPool）原生支持 4D batch
 // - MaxPool 使用 same padding（stride=1, padding=kernel_size/2）
 // - 全程 mylib::result，不抛异常
 
@@ -57,8 +58,8 @@ private:
     std::shared_ptr<OperatorBase> cv2_bn_;
     std::shared_ptr<OperatorBase> cv2_silu_;
 
-    // backward 缓存
-    Tensor cached_x0_;  // cv1 输出 [out_channels, H, W]
+    // backward 判定缓存（前向各层输出，4D [N,·,H,W]）
+    Tensor cached_x0_;  // cv1 输出 [N, out_channels, H, W]
     Tensor cached_x1_;  // mp1 输出
     Tensor cached_x2_;  // mp2 输出
     Tensor cached_x3_;  // mp3 输出

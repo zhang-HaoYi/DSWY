@@ -4,13 +4,14 @@
 // 实现要点（YOLOv8 C2f 模块）：
 // - setup: 从 OperatorConfig 读取 in_channels/out_channels/n/shortcut，
 //          创建 cv1(Conv2d+BN+SiLU)、n 个 Bottleneck、cv2(Conv2d+BN+SiLU)
-// - forward: 逐样本处理（Conv2d 要求3D输入）：
-//   1. cv1 → [out_channels, H, W]
-//   2. chunk(2) → 2 个 [hidden, H, W]（hidden = out_channels/2）
+// - forward: 统一 4D [N,C,H,W] 整批处理（子算子 Conv2d/BN/SiLU 原生支持 4D）：
+//   1. cv1 → [N, out_channels, H, W]
+//   2. chunk(2) 沿通道维 → 2 个 [N, hidden, H, W]（hidden = out_channels/2）
 //   3. n 个 Bottleneck 各自处理 + shortcut（如有）
-//   4. cat(flows) → [(n+2)*hidden, H, W]
-//   5. cv2 → [out_channels, H, W]
-// - Split/Concat 在 forward 中用 Tensor 数据操作实现
+//   4. cat 沿通道维 → [N, (n+2)*hidden, H, W]
+//   5. cv2 → [N, out_channels, H, W]
+// - backward: 接收 4D 梯度并回传 4D 梯度，经 cv2 → 拆分 → bottleneck 分支 → merge → cv1
+// - Split/Concat 在 forward/backward 中用 Tensor 数据操作实现
 // - 全程 mylib::result，不抛异常
 
 #include "AI/neural_network/operators/c2f_operator.h"
@@ -20,6 +21,7 @@
 #include "AI/neural_network/operators/silu_operator.h"
 
 #include <any>
+#include <cmath>
 #include <random>
 #include <string>
 
@@ -220,64 +222,72 @@ mylib::result<void> C2fOperator::setup(const OperatorConfig& config) {
 }
 
 // ==============================================================================
-// 辅助函数: extract_sample — 从4D [N,C,H,W] 提取第 i 个样本为3D [C,H,W]
-// ==============================================================================
-
-Tensor C2fOperator::extract_sample(const Tensor& t, size_t batch_idx) {
-    const size_t C = t.dim(1);
-    const size_t H = t.dim(2);
-    const size_t W = t.dim(3);
-    const size_t sample_size = C * H * W;
-    const size_t offset = batch_idx * sample_size;
-
-    core::aligned_vector<float> sample_data(sample_size);
-    std::copy(t.data() + offset, t.data() + offset + sample_size, sample_data.begin());
-    return Tensor({C, H, W}, std::move(sample_data));
-}
-
-// ==============================================================================
-// 辅助函数: chunk_along_channels — 沿 dim0 将 [C,H,W] 等分为 n_chunks 份
+// 辅助函数: chunk_along_channels — 沿通道维（dim 1）将4D [N,C,H,W] 等分为 n_chunks 份
 // ==============================================================================
 
 std::vector<Tensor> C2fOperator::chunk_along_channels(const Tensor& t, size_t n_chunks) {
-    const size_t C = t.dim(0);
-    const size_t H = t.dim(1);
-    const size_t W = t.dim(2);
-    const size_t chunk_c = C / n_chunks;
+    const size_t N = t.dim(0);
+    const size_t C = t.dim(1);
+    const size_t H = t.dim(2);
+    const size_t W = t.dim(3);
     const size_t spatial = H * W;
+    const size_t chunk_c = C / n_chunks;
 
     std::vector<Tensor> result;
     result.reserve(n_chunks);
-    for (size_t c = 0; c < n_chunks; ++c) {
-        core::aligned_vector<float> chunk_data(chunk_c * spatial);
-        std::copy(t.data() + c * chunk_c * spatial,
-                  t.data() + (c + 1) * chunk_c * spatial,
-                  chunk_data.begin());
-        result.emplace_back(Tensor({chunk_c, H, W}, std::move(chunk_data)));
+    for (size_t i = 0; i < n_chunks; ++i) {
+        Tensor out({N, chunk_c, H, W});
+        float* dst = out.data();
+        // 每个样本内取连续 chunk_c 个通道（内存连续，可直接批量复制）
+        for (size_t n = 0; n < N; ++n) {
+            std::copy(t.data() + (n * C + i * chunk_c) * spatial,
+                      t.data() + (n * C + (i + 1) * chunk_c) * spatial,
+                      dst + n * chunk_c * spatial);
+        }
+        result.push_back(std::move(out));
     }
     return result;
 }
 
 // ==============================================================================
-// 辅助函数: cat_along_channels — 沿 dim0 cat 多个 [Ci,H,W] 为一个
+// 辅助函数: cat_along_channels — 沿通道维（dim 1）将多个4D [N,Ci,H,W] 拼接为一个
 // ==============================================================================
 
 Tensor C2fOperator::cat_along_channels(const std::vector<Tensor>& tensors) {
     if (tensors.empty()) return Tensor();
 
-    const size_t H = tensors[0].dim(1);
-    const size_t W = tensors[0].dim(2);
+    const size_t N = tensors[0].dim(0);
+    const size_t H = tensors[0].dim(2);
+    const size_t W = tensors[0].dim(3);
+    const size_t spatial = H * W;
     size_t total_c = 0;
-    for (auto& t : tensors) total_c += t.dim(0);
+    for (auto& t : tensors) total_c += t.dim(1);
 
-    core::aligned_vector<float> result_data(total_c * H * W);
-    size_t offset = 0;
-    for (auto& t : tensors) {
-        const size_t n = t.size();
-        std::copy(t.data(), t.data() + n, result_data.begin() + offset);
-        offset += n;
+    Tensor out({N, total_c, H, W});
+    float* dst = out.data();
+    // 逐样本拼接各张量的通道块
+    for (size_t n = 0; n < N; ++n) {
+        size_t offset = 0;
+        for (auto& t : tensors) {
+            const size_t ci = t.dim(1);
+            std::copy(t.data() + n * ci * spatial,
+                      t.data() + (n + 1) * ci * spatial,
+                      dst + (n * total_c + offset) * spatial);
+            offset += ci;
+        }
     }
-    return Tensor({total_c, H, W}, std::move(result_data));
+    return out;
+}
+
+// ==============================================================================
+// 辅助函数: sanitize_grad — 梯度 NaN/inf 防护（原地置 0）
+// ==============================================================================
+
+void C2fOperator::sanitize_grad(Tensor& g) {
+    float* d = g.data();
+    for (size_t i = 0; i < g.size(); ++i) {
+        if (!std::isfinite(d[i])) d[i] = 0.0f;
+    }
 }
 
 // ==============================================================================
@@ -302,7 +312,7 @@ mylib::result<Tensor> C2fOperator::run_chain(
 }
 
 // ==============================================================================
-// forward: C2f 前向传播（支持4D [N,C,H,W] 输入）
+// forward: C2f 前向传播（统一 4D [N,C,H,W] 整批处理）
 // ==============================================================================
 
 mylib::result<Tensor> C2fOperator::forward(const Tensor& input) {
@@ -317,13 +327,7 @@ mylib::result<Tensor> C2fOperator::forward(const Tensor& input) {
             mylib::error_code::not_initialized,
             "C2fOperator::forward: 未调用 setup 或子算子为空");
     }
-
-    const size_t N = input.dim(0);
-    const size_t C_in = input.dim(1);
-    const size_t H = input.dim(2);
-    const size_t W = input.dim(3);
-
-    if (C_in != in_channels_) {
+    if (input.dim(1) != in_channels_) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument,
             "C2fOperator::forward: 输入通道数不匹配");
@@ -331,96 +335,70 @@ mylib::result<Tensor> C2fOperator::forward(const Tensor& input) {
 
     const size_t hidden = out_channels_ / 2;
 
-    // 逐样本处理，结果收集到 output_data
-    core::aligned_vector<float> output_data(N * out_channels_ * H * W);
+    // 1. cv1: Conv2d + BN + SiLU，整批 4D 输入 → [N, out_channels, H, W]
+    auto cv1_result = run_chain(cv1_ops_, input);
+    if (!cv1_result.ok()) {
+        return mylib::result<Tensor>::failure(
+            cv1_result.error(),
+            "C2fOperator::forward: cv1 失败: " + cv1_result.error_string());
+    }
+    Tensor cv1_out = std::move(cv1_result.value());
 
-    // 仅缓存第一个样本的中间结果供 backward 使用
-    bool cached = false;
+    // 2. chunk(2): 沿通道维等分 → 2 × [N, hidden, H, W]
+    auto chunks = chunk_along_channels(cv1_out, 2);
 
-    for (size_t sample = 0; sample < N; ++sample) {
-        // 1. 提取当前样本 [C, H, W]
-        Tensor sample_input = extract_sample(input, sample);
+    // 3. flows = [chunk[0], chunk[1]]
+    std::vector<Tensor> flows;
+    flows.push_back(std::move(chunks[0]));
+    flows.push_back(std::move(chunks[1]));
 
-        // 2. cv1: Conv2d + BN + SiLU → [out_channels, H, W]
-        auto cv1_result = run_chain(cv1_ops_, sample_input);
-        if (!cv1_result.ok()) {
+    // 4. n 个 Bottleneck: 整批处理 flows[-1]，可选 shortcut
+    for (size_t i = 0; i < n_; ++i) {
+        const Tensor& residual = flows.back();
+
+        auto bn_result = run_chain(bottleneck_ops_[i], residual);
+        if (!bn_result.ok()) {
             return mylib::result<Tensor>::failure(
-                cv1_result.error(),
-                "C2fOperator::forward: cv1 失败: " + cv1_result.error_string());
+                bn_result.error(),
+                "C2fOperator::forward: bottleneck[" + std::to_string(i) + "] 失败: "
+                + bn_result.error_string());
         }
+        Tensor bn_out = std::move(bn_result.value());
 
-        // 3. chunk(2): 沿通道维等分 → 2 × [hidden, H, W]
-        auto chunks = chunk_along_channels(cv1_result.value(), 2);
-
-        // 4. flows = [chunk[0], chunk[1]]
-        std::vector<Tensor> flows;
-        flows.push_back(std::move(chunks[0]));
-        flows.push_back(std::move(chunks[1]));
-
-        // 5. n 个 Bottleneck: 每个处理 flows[-1]，可选 shortcut
-        for (size_t i = 0; i < n_; ++i) {
-            const Tensor& residual = flows.back();
-
-            auto bn_result = run_chain(bottleneck_ops_[i], residual);
-            if (!bn_result.ok()) {
+        // shortcut: 残差连接（4D 逐元素相加）
+        if (shortcut_) {
+            auto add_result = bn_out.add(residual);
+            if (!add_result.ok()) {
                 return mylib::result<Tensor>::failure(
-                    bn_result.error(),
-                    "C2fOperator::forward: bottleneck[" + std::to_string(i) + "] 失败: "
-                    + bn_result.error_string());
+                    add_result.error(),
+                    "C2fOperator::forward: bottleneck shortcut add 失败: "
+                    + add_result.error_string());
             }
-
-            // shortcut: 残差连接
-            if (shortcut_) {
-                auto add_result = bn_result.value().add(residual);
-                if (!add_result.ok()) {
-                    return mylib::result<Tensor>::failure(
-                        add_result.error(),
-                        "C2fOperator::forward: bottleneck shortcut add 失败: "
-                        + add_result.error_string());
-                }
-                flows.push_back(std::move(add_result.value()));
-            } else {
-                flows.push_back(std::move(bn_result.value()));
-            }
+            flows.push_back(std::move(add_result.value()));
+        } else {
+            flows.push_back(std::move(bn_out));
         }
-
-        // 缓存中间结果（仅第一个样本，backward 目前只支持单样本）
-        if (!cached) {
-            cached_input_3d_ = sample_input;
-            cached_cv1_out_ = cv1_result.value();
-            cached_flows_ = flows;
-            cached = true;
-        }
-
-        // 6. cat: 沿通道维拼接 (n+2) 个 [hidden, H, W] → [(n+2)*hidden, H, W]
-        Tensor cat_result = cat_along_channels(flows);
-
-        // 缓存 cat 输出
-        if (sample == 0) {
-            cached_cat_out_ = cat_result;
-        }
-
-        // 7. cv2: Conv2d + BN + SiLU → [out_channels, H, W]
-        auto cv2_result = run_chain(cv2_ops_, cat_result);
-        if (!cv2_result.ok()) {
-            return mylib::result<Tensor>::failure(
-                cv2_result.error(),
-                "C2fOperator::forward: cv2 失败: " + cv2_result.error_string());
-        }
-
-        // 8. 将当前样本结果写入 output_data
-        const size_t sample_out_size = out_channels_ * H * W;
-        std::copy(cv2_result.value().data(),
-                  cv2_result.value().data() + sample_out_size,
-                  output_data.begin() + sample * sample_out_size);
     }
 
-    return mylib::result<Tensor>::success(
-        Tensor({N, out_channels_, H, W}, std::move(output_data)));
+    // 缓存 flows（4D）供 backward 判定前向已完成
+    cached_flows_ = flows;
+
+    // 5. cat: 沿通道维拼接 (n+2) 个 [N, hidden, H, W] → [N, (n+2)*hidden, H, W]
+    Tensor cat_result = cat_along_channels(flows);
+
+    // 6. cv2: Conv2d + BN + SiLU → [N, out_channels, H, W]
+    auto cv2_result = run_chain(cv2_ops_, cat_result);
+    if (!cv2_result.ok()) {
+        return mylib::result<Tensor>::failure(
+            cv2_result.error(),
+            "C2fOperator::forward: cv2 失败: " + cv2_result.error_string());
+    }
+
+    return cv2_result;
 }
 
 // ==============================================================================
-// backward: C2f 反向传播（分支拓扑梯度正确实现）
+// backward: C2f 反向传播（统一 4D 梯度，分支拓扑梯度正确实现）
 // ==============================================================================
 
 mylib::result<Tensor> C2fOperator::backward(const Tensor& grad_output) {
@@ -430,13 +408,14 @@ mylib::result<Tensor> C2fOperator::backward(const Tensor& grad_output) {
             mylib::error_code::not_initialized,
             "C2fOperator::backward: 未执行前向或缓存失效");
     }
+    // 上游梯度须为 4D [N, out_channels, H, W]
+    if (grad_output.ndim() != 4) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument,
+            "C2fOperator::backward: 期望 4D [N,C,H,W] 梯度");
+    }
 
-    const size_t hidden = out_channels_ / 2;
-    const size_t H = cached_cv1_out_.dim(1);
-    const size_t W = cached_cv1_out_.dim(2);
-
-    // 1. cv2 backward: grad_output [out_channels, H, W] → grad_cat [(n+2)*hidden, H, W]
-    // cv2 是 Conv2d + BN + SiLU 链，逆序执行 backward
+    // 1. cv2 逆序 backward: grad_output [N, out, H, W] → grad_cat [N, (n+2)*hidden, H, W]
     Tensor g = grad_output;
     for (auto it = cv2_ops_.rbegin(); it != cv2_ops_.rend(); ++it) {
         auto bwd = (*it)->backward(g);
@@ -446,57 +425,54 @@ mylib::result<Tensor> C2fOperator::backward(const Tensor& grad_output) {
         }
         g = std::move(bwd.value());
     }
-    // g 现在是 grad_cat [(n+2)*hidden, H, W]
+    // g 现在是 grad_cat，4D [(n+2)*hidden, H, W]
 
-    // 2. 拆分 grad_cat 为 (n+2) 个 [hidden, H, W]
+    // 2. 拆分 grad_cat 为 (n+2) 个 [N, hidden, H, W]
     auto grad_chunks = chunk_along_channels(g, n_ + 2);
-
-    // 3. 逆序遍历 bottleneck，处理 shortcut 梯度
-    // flows = [flows[0], flows[1], flows[2], ..., flows[n+1]]
-    // flows[0], flows[1] = chunk 的两半
-    // flows[i+2] = bottleneck[i](flows[i+1]) + flows[i+1] (if shortcut)
-    //             = bottleneck[i](flows[i+1])             (if no shortcut)
-
-    // grad_flows[i+2] 对应 bottleneck[i] 的输出梯度
-    // 初始化: grad_flows 从 grad_chunks 复制
     std::vector<Tensor> grad_flows;
-    for (auto& gc : grad_chunks) {
-        grad_flows.push_back(std::move(gc));
-    }
+    grad_flows.reserve(n_ + 2);
+    for (auto& gc : grad_chunks) grad_flows.push_back(std::move(gc));
 
-    // 逆序处理 bottleneck
+    // 3. 逆序遍历 bottleneck，处理 shortcut 恒等分支梯度
+    // flows = [flows[0], flows[1], ..., flows[n+1]]
+    // flows[0], flows[1] = chunk 的两半
+    // flows[i+2] = bottleneck[i](flows[i+1]) + flows[i+1]  (shortcut)
+    //            = bottleneck[i](flows[i+1])              (no shortcut)
+    // grad_flows[i+2] 是 flows[i+2] 的梯度；由下游（i+1..n-1）处理累积完整。
+    // flows[i+1] 的梯度 = 经 bottleneck 路径反传 g_residual
+    //                   + (shortcut 时) 经恒等分支直接等于 grad_flows[i+2]
     for (int i = static_cast<int>(n_) - 1; i >= 0; --i) {
-        // flows[i+2] = bn_out + flows[i+1] (shortcut) 或 bn_out (no shortcut)
-        // 所以 bn_out 的梯度 = grad_flows[i+2]
-        Tensor& g_bn_out = grad_flows[i + 2];
+        const Tensor& g_out = grad_flows[i + 2];   // flows[i+2] 的总梯度（下游累积完成）
 
-        // bottleneck backward
-        Tensor g_residual = g_bn_out;
+        // 经 bottleneck 路径反传
+        Tensor g_residual = g_out;
         for (auto it = bottleneck_ops_[i].rbegin(); it != bottleneck_ops_[i].rend(); ++it) {
             auto bwd = (*it)->backward(g_residual);
             if (!bwd.ok()) {
                 return mylib::result<Tensor>::failure(bwd.error(),
                     "C2fOperator::backward: bottleneck[" + std::to_string(i) + "] backward 失败: "
-                    + bwd.error_string() + " grad_shape=" + std::to_string(g_residual.ndim()) + "D");
+                    + bwd.error_string());
             }
             g_residual = std::move(bwd.value());
         }
+        auto add_bn = grad_flows[i + 1].add(g_residual);
+        if (add_bn.ok()) grad_flows[i + 1] = std::move(add_bn.value());
 
-        // shortcut: grad_flows[i+1] += g_residual (残差连接梯度累加)
-        auto add_result = grad_flows[i + 1].add(g_residual);
-        if (add_result.ok()) {
-            grad_flows[i + 1] = std::move(add_result.value());
+        // shortcut 恒等分支：flows[i+1] 梯度还需累加 grad_flows[i+2]
+        if (shortcut_) {
+            auto add_id = grad_flows[i + 1].add(g_out);
+            if (add_id.ok()) grad_flows[i + 1] = std::move(add_id.value());
         }
     }
 
-    // 4. 合并 grad_flows[0] 和 grad_flows[1] → grad_cv1 [out_channels, H, W]
+    // 4. 合并 grad_flows[0] 和 grad_flows[1] → grad_cv1 [N, out_channels, H, W]
     std::vector<Tensor> merge_grads;
     merge_grads.push_back(std::move(grad_flows[0]));
     merge_grads.push_back(std::move(grad_flows[1]));
     Tensor grad_cv1 = cat_along_channels(merge_grads);
 
-    // 5. cv1 backward: grad_cv1 [out_channels, H, W] → grad_input [C_in, H, W]
-    Tensor g_cv1 = grad_cv1;
+    // 5. cv1 逆序 backward: grad_cv1 → grad_input [N, C_in, H, W]
+    Tensor g_cv1 = std::move(grad_cv1);
     for (auto it = cv1_ops_.rbegin(); it != cv1_ops_.rend(); ++it) {
         auto bwd = (*it)->backward(g_cv1);
         if (!bwd.ok()) {
@@ -506,6 +482,8 @@ mylib::result<Tensor> C2fOperator::backward(const Tensor& grad_output) {
         g_cv1 = std::move(bwd.value());
     }
 
+    // 6. 梯度 NaN/inf 防护
+    sanitize_grad(g_cv1);
     return mylib::result<Tensor>::success(std::move(g_cv1));
 }
 

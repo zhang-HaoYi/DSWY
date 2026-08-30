@@ -7,7 +7,9 @@
 // - chunk(2) 沿通道维 split 为两半，各 hidden 通道
 // - n 个 Bottleneck 串行处理，每个含两个 Conv2d + BN + SiLU，带 residual shortcut
 // - cv2: Conv2d + BN + SiLU，将 (n+2)*hidden 聚合到 out_channels
-// - Split 和 Concat 在 forward 中用 Tensor 数据操作实现（不依赖 ConcatOperator）
+// - 统一 4D [N,C,H,W] DAG 约束：forward 整批 4D 输入，backward 接收并回传 4D 梯度，
+//   子算子（Conv2d/BN/SiLU）原生支持 4D batch，保证 batch>1 与逐张等价
+// - Split 和 Concat 在 forward/backward 中用 Tensor 数据操作实现（不依赖 ConcatOperator）
 // - 全程 mylib::result，不抛异常
 
 #pragma once
@@ -44,19 +46,19 @@ public:
 private:
     // ─── 辅助函数 ───
 
-    // 从4D [N,C,H,W] 提取第 batch_idx 个样本为3D [C,H,W]
-    static Tensor extract_sample(const Tensor& t, size_t batch_idx);
-
-    // 沿通道维（dim 0）将3D [C,H,W] chunk 为 n_chunks 个等分
+    // 沿通道维（dim 1）将4D [N,C,H,W] 等分为 n_chunks 个 [N, C/n_chunks, H, W]
     static std::vector<Tensor> chunk_along_channels(const Tensor& t, size_t n_chunks);
 
-    // 沿通道维（dim 0）将多个3D [C,H,W] cat 为一个
+    // 沿通道维（dim 1）将多个 4D [N,Ci,H,W] 拼接为一个 [N, ΣCi, H, W]
     static Tensor cat_along_channels(const std::vector<Tensor>& tensors);
 
     // 顺序执行算子链（如 conv → bn → silu）
     mylib::result<Tensor> run_chain(
         const std::vector<std::shared_ptr<OperatorBase>>& ops,
         const Tensor& input);
+
+    // 梯度 NaN/inf 防护：将 NaN/inf 元素原地置 0，避免污染上游梯度
+    static void sanitize_grad(Tensor& g);
 
     // ─── 结构参数 ───
     size_t in_channels_  = 0;
@@ -72,11 +74,8 @@ private:
     // cv2 = Conv2d + BN + SiLU
     std::vector<std::shared_ptr<OperatorBase>> cv2_ops_;
 
-    // ─── backward 缓存 ───
-    Tensor cached_input_3d_;           // 单样本输入 [C, H, W]
-    Tensor cached_cv1_out_;            // cv1 输出 [out_channels, H, W]
-    std::vector<Tensor> cached_flows_; // chunk + bottleneck 输出
-    Tensor cached_cat_out_;            // cat 输出
+    // ─── backward 判定缓存（保存前向各流输出，4D [N,·,H,W]） ───
+    std::vector<Tensor> cached_flows_;
 };
 
 } // namespace AI::neural_network::operators
