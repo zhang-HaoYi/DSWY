@@ -26,7 +26,6 @@ enum class GemmImpl {
     AUTO,      // 自动选择（默认，由 init() 决定）
     AVX512,    // AVX-512 实现（512位，16个float并行）
     AVX2,      // AVX2 + FMA 实现（256位，8个float并行）
-    AVX,       // AVX 实现（256位，8个float并行，无FMA）
     SSE,       // SSE 实现（128位，4个float并行）
     NAIVE      // 朴素实现（纯标量，fallback）
 };

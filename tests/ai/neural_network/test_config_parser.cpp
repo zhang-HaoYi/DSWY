@@ -13,6 +13,7 @@
 
 #include "debug/test.hpp"
 #include "AI/neural_network/config/config_parser.h"
+#include "AI/neural_network/registry/operator_registry.h"
 
 #include <string>
 
@@ -181,6 +182,140 @@ DEBUG_TEST_F(config_parser_fixture, parse_float_and_bool_params) {
     DEBUG_EXPECT_EQ(config.operators.size(), static_cast<size_t>(1));
     // 验证参数 map 包含正确的键数量（5个参数）
     DEBUG_EXPECT_EQ(config.operators[0].params.size(), static_cast<size_t>(5));
+}
+
+// ==============================================================================
+// 连接解析测试
+// ==============================================================================
+
+DEBUG_TEST_F(config_parser_fixture, parse_connections_with_input_index) {
+    std::string json = R"({
+        "name": "conn_net",
+        "version": "1.0",
+        "operators": [
+            {"type": "conv2d", "name": "conv1"},
+            {"type": "conv2d", "name": "conv2"}
+        ],
+        "connections": [
+            {"from": "conv1", "to": "conv2", "input_index": 0}
+        ]
+    })";
+
+    auto result = ConfigParser::parse_json(json);
+    DEBUG_EXPECT_TRUE(result.ok());
+
+    auto& config = result.value();
+    DEBUG_EXPECT_EQ(config.connections.size(), static_cast<size_t>(1));
+    DEBUG_EXPECT_STREQ(config.connections[0].from.c_str(), "conv1");
+    DEBUG_EXPECT_STREQ(config.connections[0].to.c_str(), "conv2");
+    DEBUG_EXPECT_EQ(config.connections[0].input_index, 0);
+}
+
+DEBUG_TEST_F(config_parser_fixture, parse_connections_input_index_optional) {
+    std::string json = R"({
+        "name": "conn_net_no_idx",
+        "version": "1.0",
+        "operators": [
+            {"type": "conv2d", "name": "conv1"},
+            {"type": "relu", "name": "relu1"}
+        ],
+        "connections": [
+            {"from": "conv1", "to": "relu1"}
+        ]
+    })";
+
+    auto result = ConfigParser::parse_json(json);
+    DEBUG_EXPECT_TRUE(result.ok());
+
+    auto& config = result.value();
+    DEBUG_EXPECT_EQ(config.connections.size(), static_cast<size_t>(1));
+    // input_index 应为默认值 -1
+    DEBUG_EXPECT_EQ(config.connections[0].input_index, -1);
+}
+
+// ==============================================================================
+// 连接验证测试
+// ==============================================================================
+
+DEBUG_TEST_F(config_parser_fixture, validate_connection_nonexistent_operator) {
+    NetworkConfig config;
+    config.name = "bad_conn_net";
+    config.operators.push_back(OperatorConfig{"conv2d", {}, "conv1"});
+
+    Connection conn;
+    conn.from = "conv1";
+    conn.to = "nonexistent_op";
+    config.connections.push_back(conn);
+
+    auto result = ConfigParser::validate(config);
+    DEBUG_EXPECT_FALSE(result.ok());
+}
+
+DEBUG_TEST_F(config_parser_fixture, validate_connection_self_loop) {
+    NetworkConfig config;
+    config.name = "self_loop_net";
+    config.operators.push_back(OperatorConfig{"conv2d", {}, "conv1"});
+
+    Connection conn;
+    conn.from = "conv1";
+    conn.to = "conv1";
+    config.connections.push_back(conn);
+
+    auto result = ConfigParser::validate(config);
+    DEBUG_EXPECT_FALSE(result.ok());
+}
+
+DEBUG_TEST_F(config_parser_fixture, validate_connection_valid) {
+    NetworkConfig config;
+    config.name = "valid_conn_net";
+    config.operators.push_back(OperatorConfig{"conv2d", {}, "conv1"});
+    config.operators.push_back(OperatorConfig{"relu", {}, "relu1"});
+
+    Connection conn;
+    conn.from = "conv1";
+    conn.to = "relu1";
+    config.connections.push_back(conn);
+
+    auto result = ConfigParser::validate(config);
+    DEBUG_EXPECT_TRUE(result.ok());
+}
+
+// ==============================================================================
+// input/output 保留节点测试
+// ==============================================================================
+
+DEBUG_TEST_F(config_parser_fixture, validate_connection_input_output_nodes) {
+    NetworkConfig config;
+    config.name = "io_net";
+    config.operators.push_back(OperatorConfig{"conv2d", {}, "conv1"});
+    config.operators.push_back(OperatorConfig{"dense", {}, "fc1"});
+
+    // input -> conv1 -> fc1 -> output 是合法的 DAG
+    config.connections.push_back(Connection{"input", "conv1", -1});
+    config.connections.push_back(Connection{"conv1", "fc1", -1});
+    config.connections.push_back(Connection{"fc1", "output", -1});
+
+    auto result = ConfigParser::validate(config);
+    DEBUG_EXPECT_TRUE(result.ok());
+}
+
+// ==============================================================================
+// 算子类型注册校验测试
+// ==============================================================================
+
+DEBUG_TEST_F(config_parser_fixture, validate_unregistered_operator_type) {
+    // 确保注册表已初始化（通过注册一个临时类型触发）
+    // 注意：如果注册表为空则跳过此测试（registry 尚未初始化）
+    auto& registry = registry::OperatorRegistry::get_registry();
+    auto registered = registry.names();
+    if (registered.empty()) return;
+
+    NetworkConfig config;
+    config.name = "bad_type_net";
+    config.operators.push_back(OperatorConfig{"nonexistent_op", {}, "op1"});
+
+    auto result = ConfigParser::validate(config);
+    DEBUG_EXPECT_FALSE(result.ok());
 }
 
 // ==============================================================================

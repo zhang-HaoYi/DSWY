@@ -1,13 +1,11 @@
-// detect_dataset.h - 检测图像数据集（懒加载真实图像）
+// detect_dataset.h - 检测图像数据集（流式加载 + LRU 缓存）
 //
-// 功能：
-// - 读取 COCO 格式 instances.json（元数据）构建检测数据集
-// - 流式/懒加载：构造时只解析标注元数据，get(index) 时才解码对应 jpg
-// - 图像解码用 stb_image（实现宏在测试侧或单个源文件内定义一次），缩放到目标
-//   尺寸后归一化，输出 [C,H,W]（NCHW）Tensor，与 conv2d 算子一致
-// - target 为归一化边界框 [xc, yc, w, h]（中心 xywh，用于 MSE 回归过拟合）
-// - 便捷工厂 create(ndjson_path)：经 ndjson_converter::load_or_convert 得到
-//   COCO 路径与 images 目录（命中缓存则共享旧分支资源，不重新下载）
+// 对齐旧分支 AI::network::api::streaming_dataset 的设计：
+// - 构造时仅解析 COCO 元数据，get() 时按需加载图像 + letterbox 预处理
+// - LRU 缓存避免重复磁盘 I/O，内存峰值与 cache_size 成正比
+// - 图像加载使用 image_save_router（OpenCV 驱动），与旧分支一致
+// - 支持按 split 字段（train/val/test）过滤加载
+// - 图像缺失时生成确定性占位噪声，保证训练流程不中断
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -17,7 +15,9 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <list>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "mylib/result.hpp"
@@ -26,57 +26,83 @@
 
 namespace AI::neural_network::data {
 
-// 检测图像数据集
+// 检测图像数据集（流式加载 + LRU 缓存）
 class DetectDataset : public Dataset {
 public:
     // 归一化边界框（中心 xywh，0~1）
     struct Box {
-        float xc = 0.0f;   // 中心 x
-        float yc = 0.0f;   // 中心 y
-        float w = 0.0f;    // 宽
-        float h = 0.0f;    // 高
+        int class_id = -1;
+        float xc = 0.0f;
+        float yc = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
     };
 
-    // 构造：coco_annotations_path 指向 instances.json，images_dir 为图像目录，
-    // img_size 为目标输入边长（宽高相等，如 224）。解析失败时 images_ 为空（size()==0）。
-    DetectDataset(const std::filesystem::path& coco_annotations_path,
+    // 构造：从 COCO annotations + 图像目录构建
+    // @param coco_path    instances.json 路径
+    // @param images_dir   图像文件目录
+    // @param img_size     letterbox 目标尺寸（正方形，如 640）
+    // @param cache_size   LRU 缓存容量（最大缓存图像数）
+    DetectDataset(const std::filesystem::path& coco_path,
                   const std::filesystem::path& images_dir,
-                  size_t img_size = 224);
-
-    // 便捷工厂：从 NDJSON 数据集路径构造。
-    // 内部经 ndjson_converter::load_or_convert 得到 COCO 路径与 images 目录，
-    // 若缓存命中则直接共享旧分支缓存（不会重新下载）。失败返回错误 result。
-    static mylib::result<DetectDataset> create(
-        const std::filesystem::path& ndjson_path,
-        size_t img_size = 224,
-        bool download_images = true);
+                  size_t img_size = 640,
+                  size_t cache_size = 32);
 
     ~DetectDataset() override = default;
 
-    // 样本数（= 图像数）
+    // 便捷工厂：从 NDJSON 数据集路径构造
+    static mylib::result<DetectDataset> create(
+        const std::filesystem::path& ndjson_path,
+        size_t img_size = 640,
+        size_t cache_size = 32,
+        bool download_images = true);
+
     size_t size() const override;
-    // 取第 index 个样本：input 为 [3,img_size,img_size]，target 为 [1,4]（归一化框）
     mylib::result<Sample> get(size_t index) const override;
 
-    // 目标输入边长
-    size_t img_size() const { return img_size_; }
+    // 按 split 过滤后获取图像索引列表
+    std::vector<size_t> indices_by_split(const std::string& split) const;
+
+    // 清空缓存
+    void clear_cache() const;
+
+    // 当前缓存大小
+    size_t cached_count() const { return cache_list_.size(); }
 
 private:
-    // 解析 instances.json，填充 images_ 元数据与归一化框
-    mylib::result<void> load_annotations_(
-        const std::filesystem::path& coco_annotations_path);
-
-    // 图像内部条目：文件名 + 尺寸 + 归一化框
+    // 图像内部条目
     struct ImageEntry {
         std::string file_name;
-        int width = 0;    // 原图宽（像素）
-        int height = 0;   // 原图高（像素）
-        std::vector<Box> boxes;  // 归一化中心 xywh 框
+        int width = 0;
+        int height = 0;
+        std::string split;
+        std::vector<Box> boxes;
     };
 
-    std::vector<ImageEntry> images_;   // 元数据（不持有像素）
-    std::filesystem::path images_dir_; // 图像目录
-    size_t img_size_ = 224;            // 目标输入边长
+    // LRU 缓存类型
+    using cache_list_t = std::list<std::pair<size_t, std::vector<float>>>;
+    using cache_map_t = std::unordered_map<size_t, cache_list_t::iterator>;
+
+    // 解析 COCO annotations
+    mylib::result<void> load_annotations_(const std::filesystem::path& coco_path);
+
+    // 加载图像并执行 YOLOv8 letterbox 预处理（对齐旧分支）
+    std::vector<float> load_and_letterbox(size_t index) const;
+
+    // 生成确定性占位噪声（图像缺失时使用）
+    std::vector<float> generate_placeholder(size_t index) const;
+
+    // 从缓存数据构建 Sample
+    Sample build_sample(size_t index, const std::vector<float>& pixel_data) const;
+
+    std::vector<ImageEntry> images_;
+    std::filesystem::path images_dir_;
+    size_t img_size_;
+    size_t cache_size_;
+
+    // LRU 缓存（mutable 允许 const get() 修改）
+    mutable cache_list_t cache_list_;
+    mutable cache_map_t cache_map_;
 };
 
 } // namespace AI::neural_network::data

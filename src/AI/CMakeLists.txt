@@ -20,6 +20,8 @@ set(AI_CLIENT_SOURCES
 set(AI_NN_RUNTIME_SOURCES
     neural_network/runtime/runtime_scheduler.cpp
     neural_network/runtime/dag_node.cpp
+    neural_network/runtime/tensor_router.cpp
+    neural_network/runtime/dag_builder.cpp
 )
 
 # Neural Network 核心计算模块（GEMM + CPU 路由）
@@ -39,17 +41,30 @@ set(NN_VERSIONING_SOURCES
 set(AI_NEURAL_NETWORK_SOURCES
     neural_network/registry/loss_registry.cpp
     neural_network/registry/loss_operators.cpp
+    neural_network/loss/yolov8_loss.cpp
     neural_network/registry/operator_registry.cpp
+    neural_network/registry/optimizer_registry.cpp
+    neural_network/registry/assigner_registry.cpp
+    neural_network/training/task_aligned_assigner.cpp
     neural_network/operators/conv2d_operator.cpp
     neural_network/operators/dense_operator.cpp
     neural_network/operators/activation_operator.cpp
+    neural_network/operators/silu_operator.cpp
+    neural_network/operators/pooling_operator.cpp
     neural_network/operators/batch_norm_operator.cpp
+    neural_network/operators/upsample_operator.cpp
+    neural_network/operators/concat_operator.cpp
+    neural_network/operators/composite_operator.cpp
+    neural_network/operators/c2f_operator.cpp
+    neural_network/operators/sppf_operator.cpp
+    neural_network/operators/detect_head_operator.cpp
     neural_network/config/config_parser.cpp
     neural_network/basic/basic_network.cpp
     neural_network/builder/network_builder.cpp
     neural_network/training/optimizer.cpp
     neural_network/training/lr_scheduler.cpp
     neural_network/training/trainer.cpp
+    neural_network/training/dag_trainer.cpp
     neural_network/inference/inference_engine.cpp
     neural_network/data/dataset.cpp
     neural_network/data/ndjson_dataset.cpp
@@ -83,6 +98,16 @@ if(OpenSSL_FOUND)
     mylib_log_status("AI模块: OpenSSL已找到，HTTPS支持已启用")
 else()
     message(FATAL_ERROR "AI模块: OpenSSL未找到！llm_http_client 强制要求 HTTPS (CPPHTTPLIB_OPENSSL_SUPPORT)")
+endif()
+
+# OpenCV：detect_dataset 图像加载依赖
+find_package(OpenCV QUIET)
+if(OpenCV_FOUND)
+    target_link_libraries(mylib_AI PUBLIC ${OpenCV_LIBS})
+    target_compile_definitions(mylib_AI PUBLIC USE_OPENCV)
+    message(STATUS "[Mylib] AI模块: OpenCV ${OpenCV_VERSION} 已找到，图像加载已启用")
+else()
+    message(STATUS "[Mylib] AI模块: OpenCV 未找到 - detect_dataset 将无法加载真实图像")
 endif()
 
 # ==============================================================================

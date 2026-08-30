@@ -1,93 +1,50 @@
-// detect_dataset.cpp - 检测图像数据集实现（懒加载 + COCO 标注解析）
+// detect_dataset.cpp - 检测图像数据集实现（流式加载 + LRU 缓存）
 //
-// 实现要点：
-// - load_annotations_ 用 nlohmann::json 解析 COCO instances.json（仅元数据，不读像素）
-// - get(index) 按需用 stb_image 解码 jpg → 双线性缩放 → 归一化 → 构造 [C,H,W]
-// - stb_image 实现宏 STB_IMAGE_IMPLEMENTATION 不在本单元定义，只在测试/单个源文件
-//   定义一次，避免与 ui_rhi::stb_impl.cpp 的实现重复链接冲突
-// - target 为归一化中心框 [xc, yc, w, h]（1x4），供 MSE 回归过拟合
+// 对齐旧分支 AI::network::api::streaming_dataset 的设计：
+// - get() 按需加载 + LRU 缓存（避免重复磁盘 I/O）
+// - load_and_letterbox 执行 YOLOv8 风格 letterbox 预处理（BGR→RGB + 灰色 padding）
+// - 图像加载使用 image_save_router（OpenCV 驱动），与旧分支一致
+// - 图像缺失时生成确定性占位噪声，保证训练流程不中断
+// - 支持按 split 字段（train/val/test）过滤加载
 
 #include "AI/neural_network/data/detect_dataset.h"
 
-#include <fstream>
-#include <cmath>
-#include <cstdint>
-#include <nlohmann/json.hpp>
+#include "message/print.hpp"
+#include "parser/json/json_value.h"
 
-#include "stb_image.h"   // 仅声明 stbi_load/stbi_image_free（实现宏在别处定义一次）
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <numeric>
+#include <random>
+
+#ifdef USE_OPENCV
+#include <opencv2/imgcodecs.hpp>
+#endif
 
 namespace AI::neural_network::data {
 
-namespace {
+// ========== 构造 / 工厂 ==========
 
-// 读整个文件为字符串（读取 instances.json）
-mylib::result<std::string> read_text_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        return mylib::result<std::string>::failure(
-            mylib::error_code::io_error, "DetectDataset: 无法打开文件: " + path.string());
+DetectDataset::DetectDataset(const std::filesystem::path& coco_path,
+                             const std::filesystem::path& images_dir,
+                             size_t img_size,
+                             size_t cache_size)
+    : images_dir_(images_dir)
+    , img_size_(img_size)
+    , cache_size_(cache_size) {
+    auto lr = load_annotations_(coco_path);
+    if (!lr.ok()) {
+        images_.clear();
     }
-    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    return mylib::result<std::string>::success(std::move(content));
 }
-
-// 双线性缩放 + 通道拆分为 NCHW + 归一化到 [0,1]，输出 [3,out_size,out_size]
-// src: RGB 8bit 连续像素 [h][w][3]（stb 默认 bottom-left-first 顺序，此处仅需内容无关）
-mylib::result<std::vector<float>> decode_and_preprocess(
-    const std::filesystem::path& image_path, size_t out_size) {
-    int w = 0, h = 0, ch = 0;
-    unsigned char* src = stbi_load(image_path.string().c_str(), &w, &h, &ch, 3);
-    if (!src || w <= 0 || h <= 0 || out_size < 1) {
-        if (src) stbi_image_free(src);
-        return mylib::result<std::vector<float>>::failure(
-            mylib::error_code::io_error,
-            "DetectDataset: 图像解码失败: " + image_path.string());
-    }
-
-    const size_t S = out_size;
-    std::vector<float> out(3u * S * S, 0.0f);
-
-    // 缩放比例（映射目标格子到源像素连续坐标）
-    // 当 S==1 时取中心像素，避免除零
-    const float sx = (S > 1) ? static_cast<float>(w - 1) / static_cast<float>(S - 1) : 0.0f;
-    const float sy = (S > 1) ? static_cast<float>(h - 1) / static_cast<float>(S - 1) : 0.0f;
-
-    for (size_t y = 0; y < S; ++y) {
-        for (size_t x = 0; x < S; ++x) {
-            float fx = (S > 1) ? static_cast<float>(x) * sx : 0.0f;
-            float fy = (S > 1) ? static_cast<float>(y) * sy : 0.0f;
-            int x0 = static_cast<int>(std::floor(fx));
-            int y0 = static_cast<int>(std::floor(fy));
-            int x1 = (x0 + 1 < w) ? x0 + 1 : x0;
-            int y1 = (y0 + 1 < h) ? y0 + 1 : y0;
-            float tx = fx - static_cast<float>(x0);
-            float ty = fy - static_cast<float>(y0);
-
-            // 三通道分别做双线性插值，并写入 NCHW 布局 [c][y][x]
-            for (int c = 0; c < 3; ++c) {
-                float v00 = static_cast<float>(src[(static_cast<size_t>(y0) * w + x0) * 3 + c]);
-                float v10 = static_cast<float>(src[(static_cast<size_t>(y0) * w + x1) * 3 + c]);
-                float v01 = static_cast<float>(src[(static_cast<size_t>(y1) * w + x0) * 3 + c]);
-                float v11 = static_cast<float>(src[(static_cast<size_t>(y1) * w + x1) * 3 + c]);
-                float top = v00 + (v10 - v00) * tx;
-                float bot = v01 + (v11 - v01) * tx;
-                float val = top + (bot - top) * ty;
-                out[(static_cast<size_t>(c) * S + y) * S + x] = val / 255.0f;
-            }
-        }
-    }
-
-    stbi_image_free(src);
-    return mylib::result<std::vector<float>>::success(std::move(out));
-}
-
-} // namespace
 
 mylib::result<DetectDataset> DetectDataset::create(
     const std::filesystem::path& ndjson_path,
     size_t img_size,
+    size_t cache_size,
     bool download_images) {
-    // 经 ndjson_converter 加载/转换：缓存命中则共享旧分支缓存，不重新下载
     auto coco_res = ndjson_converter::load_or_convert(ndjson_path, download_images);
     if (!coco_res.ok()) {
         return mylib::result<DetectDataset>::failure(
@@ -96,7 +53,8 @@ mylib::result<DetectDataset> DetectDataset::create(
     }
 
     const std::string dataset_name = ndjson_converter::extract_dataset_name(ndjson_path);
-    DetectDataset ds(coco_res.value(), ndjson_converter::get_images_dir(dataset_name), img_size);
+    DetectDataset ds(coco_res.value(), ndjson_converter::get_images_dir(dataset_name),
+                     img_size, cache_size);
     if (ds.size() == 0) {
         return mylib::result<DetectDataset>::failure(
             mylib::error_code::parse_error,
@@ -105,20 +63,13 @@ mylib::result<DetectDataset> DetectDataset::create(
     return mylib::result<DetectDataset>::success(std::move(ds));
 }
 
-DetectDataset::DetectDataset(const std::filesystem::path& coco_annotations_path,
-                             const std::filesystem::path& images_dir,
-                             size_t img_size)
-    : images_dir_(images_dir), img_size_(img_size) {
-    // 构造仅解析元数据；失败时 images_ 为空（size()==0 作为失败标记）
-    auto lr = load_annotations_(coco_annotations_path);
-    if (!lr.ok()) {
-        images_.clear();
-    }
-}
+// ========== 基础接口 ==========
 
 size_t DetectDataset::size() const {
     return images_.size();
 }
+
+// ========== 核心：按需加载 + LRU 缓存 ==========
 
 mylib::result<Sample> DetectDataset::get(size_t index) const {
     if (index >= images_.size()) {
@@ -126,90 +77,227 @@ mylib::result<Sample> DetectDataset::get(size_t index) const {
             mylib::error_code::out_of_range, "DetectDataset: 索引越界");
     }
 
-    const ImageEntry& img = images_[index];
-
-    // 按需解码 + 缩放 + 归一化 → [C,H,W]
-    auto feat_res = decode_and_preprocess(images_dir_ / img.file_name, img_size_);
-    if (!feat_res.ok()) {
-        return mylib::result<Sample>::failure(feat_res.error(), feat_res.message());
+    // 1. 查 LRU 缓存
+    auto it = cache_map_.find(index);
+    if (it != cache_map_.end()) {
+        // 缓存命中：移到链表头部（最近使用）
+        cache_list_.splice(cache_list_.begin(), cache_list_, it->second);
+        return mylib::result<Sample>::success(
+            build_sample(index, it->second->second));
     }
 
-    Sample sample;
-    sample.input = Tensor({3, img_size_, img_size_}, std::move(feat_res.value()));
+    // 2. 缓存未命中：加载 + letterbox
+    auto pixel_data = load_and_letterbox(index);
 
-    // target：归一化中心框 [xc, yc, w, h]（取第一个框；无框则填 0）
-    std::vector<float> tgt(4, 0.0f);
-    if (!img.boxes.empty()) {
-        const Box& b = img.boxes.front();
-        tgt[0] = b.xc;
-        tgt[1] = b.yc;
-        tgt[2] = b.w;
-        tgt[3] = b.h;
+    // 3. 插入缓存（容量满时淘汰最久未使用）
+    if (cache_list_.size() >= cache_size_) {
+        auto& back = cache_list_.back();
+        cache_map_.erase(back.first);
+        cache_list_.pop_back();
     }
-    sample.target = Tensor({1, 4}, tgt);
-    return mylib::result<Sample>::success(std::move(sample));
+    cache_list_.emplace_front(index, std::move(pixel_data));
+    cache_map_[index] = cache_list_.begin();
+
+    return mylib::result<Sample>::success(
+        build_sample(index, cache_list_.front().second));
 }
 
+// ========== split 过滤 ==========
+
+std::vector<size_t> DetectDataset::indices_by_split(const std::string& split) const {
+    std::vector<size_t> result;
+    for (size_t i = 0; i < images_.size(); ++i) {
+        if (images_[i].split == split) {
+            result.push_back(i);
+        }
+    }
+    return result;
+}
+
+// ========== 缓存管理 ==========
+
+void DetectDataset::clear_cache() const {
+    cache_list_.clear();
+    cache_map_.clear();
+}
+
+// ========== 图像加载 + letterbox 预处理 ==========
+// 对齐旧分支 streaming_dataset::load_and_letterbox：
+// - YOLOv8 标准 letterbox：保持宽高比缩放 + 灰色 padding（114/255）
+// - OpenCV BGR → RGB 通道交换
+// - 返回 NCHW 布局 float [0,1]
+// - 图像缺失或加载失败时生成确定性占位噪声
+
+std::vector<float> DetectDataset::load_and_letterbox(size_t index) const {
+    const auto& img_info = images_[index];
+    size_t flat_size = 3u * img_size_ * img_size_;
+
+    if (!img_info.file_name.empty()) {
+        auto ip = images_dir_ / img_info.file_name;
+        if (std::filesystem::exists(ip)) {
+#ifdef USE_OPENCV
+            cv::Mat img = cv::imread(ip.string(), cv::IMREAD_COLOR);
+            if (!img.empty()) {
+                int w = img.cols;
+                int h = img.rows;
+
+                // letterbox：等比缩放后居中，四周灰色 padding
+                float lb_scale = static_cast<float>(img_size_) / static_cast<float>(std::max(w, h));
+                int new_w = static_cast<int>(w * lb_scale);
+                int new_h = static_cast<int>(h * lb_scale);
+                int pad_x = static_cast<int>((img_size_ - new_w) / 2);
+                int pad_y = static_cast<int>((img_size_ - new_h) / 2);
+
+                std::vector<float> resized(flat_size, 114.0f / 255.0f);  // 灰色 padding
+                const unsigned char* px = img.data;
+                for (int c = 0; c < 3; ++c) {
+                    for (int nh = 0; nh < new_h; ++nh) {
+                        int sh = nh * h / new_h;  // 最近邻采样源行
+                        for (int nw = 0; nw < new_w; ++nw) {
+                            int sw = nw * w / new_w;  // 最近邻采样源列
+                            // OpenCV BGR → RGB 通道交换
+                            int src_c = 2 - c;
+                            int src_idx = (sh * w + sw) * 3 + src_c;
+                            size_t dst_idx = static_cast<size_t>(c) * img_size_ * img_size_
+                                           + static_cast<size_t>(nh + pad_y) * img_size_
+                                           + static_cast<size_t>(nw + pad_x);
+                            if (src_idx < w * h * 3) {
+                                resized[dst_idx] = px[src_idx] / 255.0f;
+                            }
+                        }
+                    }
+                }
+                return resized;
+            }
+#else
+            print(MES::_war, "OpenCV 未启用，无法加载图像: {}", ip.string());
+#endif
+        }
+    }
+
+    // 图像加载失败：生成确定性占位噪声（依赖 index，保证可复现）
+    return generate_placeholder(index);
+}
+
+// ========== 确定性占位噪声 ==========
+
+std::vector<float> DetectDataset::generate_placeholder(size_t index) const {
+    size_t flat_size = 3u * img_size_ * img_size_;
+    std::vector<float> placeholder(flat_size, 0.0f);
+    for (size_t c = 0; c < 3; ++c) {
+        for (size_t th = 0; th < img_size_; ++th) {
+            for (size_t tw = 0; tw < img_size_; ++tw) {
+                size_t idx = c * img_size_ * img_size_ + th * img_size_ + tw;
+                placeholder[idx] = static_cast<float>(
+                    ((index * 31 + c * 17 + th * 7 + tw * 3) % 256)) / 255.0f;
+            }
+        }
+    }
+    print(MES::_war, "使用占位图像（样本 {}/{}，源图像缺失）",
+          index + 1, images_.size());
+    return placeholder;
+}
+
+// ========== 从缓存数据构建 Sample ==========
+
+Sample DetectDataset::build_sample(size_t index, const std::vector<float>& pixel_data) const {
+    Sample sample;
+    sample.input = Tensor({3, img_size_, img_size_}, pixel_data);
+
+    const auto& img = images_[index];
+    std::vector<float> tgt;
+    if (!img.boxes.empty()) {
+        tgt.reserve(img.boxes.size() * 5);
+        for (const auto& b : img.boxes) {
+            tgt.push_back(static_cast<float>(b.class_id));
+            tgt.push_back(b.xc);
+            tgt.push_back(b.yc);
+            tgt.push_back(b.w);
+            tgt.push_back(b.h);
+        }
+    }
+    size_t num_boxes = img.boxes.size();
+    sample.target = Tensor({num_boxes, 5}, std::move(tgt));
+    return sample;
+}
+
+// ========== COCO annotations 解析 ==========
+
 mylib::result<void> DetectDataset::load_annotations_(
-    const std::filesystem::path& coco_annotations_path) {
+    const std::filesystem::path& coco_path) {
     images_.clear();
 
-    auto txt_res = read_text_file(coco_annotations_path);
-    if (!txt_res.ok()) {
-        return mylib::result<void>::failure(txt_res.error(), txt_res.message());
+    if (!std::filesystem::exists(coco_path)) {
+        return mylib::result<void>::failure(
+            mylib::error_code::io_error,
+            "DetectDataset: COCO 文件不存在: " + coco_path.string());
     }
 
-    nlohmann::json root;
-    try {
-        root = nlohmann::json::parse(txt_res.value());
-    } catch (const std::exception& e) {
+    // 读取整个文件
+    std::ifstream ifs(coco_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::io_error,
+            "DetectDataset: 无法打开 COCO 文件: " + coco_path.string());
+    }
+    std::string content((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+
+    // 使用项目自研 JSON 解析器（与旧分支一致）
+    auto root = parser::json::json_value::parse(content);
+    if (root.is_null() || !root.is_object()) {
         return mylib::result<void>::failure(
             mylib::error_code::parse_error,
-            std::string("DetectDataset: COCO JSON 解析失败: ") + e.what());
+            "DetectDataset: COCO JSON 解析失败");
     }
 
-    // 先读 images 段（id -> 条目索引），预留给分量
-    if (!root.contains("images") || !root["images"].is_array()) {
+    // 解析 images 数组
+    const auto& images_arr = root["images"];
+    if (!images_arr.is_array()) {
         return mylib::result<void>::failure(
-            mylib::error_code::parse_error, "DetectDataset: COCO 缺少 images 数组");
+            mylib::error_code::parse_error,
+            "DetectDataset: COCO 缺少 images 数组");
     }
 
-    // 按 images 数组顺序建立条目，并用 id -> index 建立映射
-    std::vector<std::pair<int, size_t>> id_to_index;
-    for (const auto& im : root["images"]) {
+    // 建立 id -> index 映射
+    std::unordered_map<int, size_t> id_to_index;
+    for (const auto& im : images_arr.as_array()) {
         if (!im.is_object()) continue;
         ImageEntry e;
-        e.file_name = im.value("file_name", std::string());
-        e.width = im.value("width", 0);
-        e.height = im.value("height", 0);
+        e.file_name = im["file_name"].is_string() ? im["file_name"].as_string() : "";
+        e.width = im["width"].is_number() ? static_cast<int>(im["width"].as_number()) : 0;
+        e.height = im["height"].is_number() ? static_cast<int>(im["height"].as_number()) : 0;
+        e.split = im["split"].is_string() ? im["split"].as_string() : "";
         if (e.file_name.empty() || e.width <= 0 || e.height <= 0) continue;
 
-        id_to_index.emplace_back(im.value("id", 0), images_.size());
+        int id = im["id"].is_number() ? static_cast<int>(im["id"].as_number()) : 0;
+        id_to_index[id] = images_.size();
         images_.push_back(std::move(e));
     }
 
-    // 读 annotations，把像素框转成归一化中心框并挂到对应条目
-    if (root.contains("annotations") && root["annotations"].is_array()) {
-        for (const auto& ann : root["annotations"]) {
+    // 解析 annotations，像素框转归一化中心框
+    const auto& anns = root["annotations"];
+    if (anns.is_array()) {
+        for (const auto& ann : anns.as_array()) {
             if (!ann.is_object()) continue;
-            int image_id = ann.value("image_id", -1);
-            // 定位条目
-            auto it = std::find_if(id_to_index.begin(), id_to_index.end(),
-                                   [&](const auto& p) { return p.first == image_id; });
+            int image_id = ann["image_id"].is_number()
+                ? static_cast<int>(ann["image_id"].as_number()) : -1;
+
+            auto it = id_to_index.find(image_id);
             if (it == id_to_index.end()) continue;
 
             ImageEntry& e = images_[it->second];
-            if (!ann.contains("bbox") || !ann["bbox"].is_array() ||
-                ann["bbox"].size() < 4) {
-                continue;
-            }
-            float x = ann["bbox"][0].get<float>();
-            float y = ann["bbox"][1].get<float>();
-            float w = ann["bbox"][2].get<float>();
-            float h = ann["bbox"][3].get<float>();
+            if (!ann["bbox"].is_array() || ann["bbox"].size() < 4) continue;
+
+            float x = static_cast<float>(ann["bbox"][0].as_number());
+            float y = static_cast<float>(ann["bbox"][1].as_number());
+            float w = static_cast<float>(ann["bbox"][2].as_number());
+            float h = static_cast<float>(ann["bbox"][3].as_number());
             if (w <= 0.0f || h <= 0.0f) continue;
 
             Box b;
+            b.class_id = ann["category_id"].is_number()
+                ? static_cast<int>(ann["category_id"].as_number()) : -1;
             b.xc = (x + w / 2.0f) / static_cast<float>(e.width);
             b.yc = (y + h / 2.0f) / static_cast<float>(e.height);
             b.w = w / static_cast<float>(e.width);
@@ -217,6 +305,16 @@ mylib::result<void> DetectDataset::load_annotations_(
             e.boxes.push_back(b);
         }
     }
+
+    // 统计 split 分布
+    size_t n_train = 0, n_val = 0, n_test = 0;
+    for (const auto& img : images_) {
+        if (img.split == "train") ++n_train;
+        else if (img.split == "val") ++n_val;
+        else if (img.split == "test") ++n_test;
+    }
+    print(MES::_inf, "DetectDataset 加载完成: {} 张图像，{}张train，{}张val，{}张test",
+          images_.size(), n_train, n_val, n_test);
 
     return mylib::result<void>::success();
 }

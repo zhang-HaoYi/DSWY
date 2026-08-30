@@ -24,31 +24,14 @@
 #include <algorithm>
 #include <cmath>
 
-// SIMD 编译器检测（用于编译时条件编译各实现）
-// SSE2 在 x64 平台上始终可用，作为最低回退
-// AVX2 / AVX-512 需要编译器选项支持
-
-// SSE 始终定义（x64 baseline 是 SSE2）
-#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) || defined(__SSE4_2__) || defined(__SSE4_1__)
-    #define NN_GEMM_HAS_SSE 1
-    #include <emmintrin.h>  // SSE2
-    #include <pmmintrin.h>  // SSE3
-    #if defined(__SSE4_2__) || defined(__SSE4_1__)
-        #include <smmintrin.h>  // SSE4.1/4.2
-    #endif
-#endif
-
-// AVX2 + FMA
-#if defined(__AVX2__) || defined(__AVX__)
-    #define NN_GEMM_HAS_AVX2 1
-    #include <immintrin.h>
-#endif
-
-// AVX-512
-#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
-    #define NN_GEMM_HAS_AVX512 1
-    #include <immintrin.h>
-#endif
+// SIMD 头文件（x64 平台始终包含，运行时由 CPUDispatch 路由）
+// MSVC x64: immintrin.h 包含所有 SIMD 类型（SSE/AVX/AVX-512），
+// 编译器在调用点生成对应指令，无需 /arch 标志。
+// 运行时通过 CPUDispatch 检测 CPU 能力，选择最优路径。
+#include <emmintrin.h>  // SSE2
+#include <pmmintrin.h>  // SSE3
+#include <smmintrin.h>  // SSE4.1/4.2
+#include <immintrin.h>  // AVX/AVX2/FMA/AVX-512
 
 namespace AI::neural_network::core {
 
@@ -172,8 +155,6 @@ inline void gemm_blocked(
 // ==============================================================================
 // SSE 实现（128位，4个float并行，2x4微核）
 // ==============================================================================
-
-#ifdef NN_GEMM_HAS_SSE
 
 inline void gemm_micro_kernel_sse(
     int K,
@@ -305,13 +286,9 @@ inline void gemm_sse(
     }
 }
 
-#endif // NN_GEMM_HAS_SSE
-
 // ==============================================================================
 // AVX2 + FMA 实现（256位，8个float并行，4x8微核）
 // ==============================================================================
-
-#ifdef NN_GEMM_HAS_AVX2
 
 inline void gemm_micro_kernel_avx2(
     int K,
@@ -472,13 +449,9 @@ inline void gemm_avx2(
     }
 }
 
-#endif // NN_GEMM_HAS_AVX2
-
 // ==============================================================================
 // AVX-512 实现（512位，16个float并行，8x16微核）
 // ==============================================================================
-
-#ifdef NN_GEMM_HAS_AVX512
 
 inline void gemm_micro_kernel_avx512(
     int K,
@@ -698,159 +671,6 @@ inline void gemm_avx512(
                 C[i * ldc + j] *= alpha;
     }
 }
-
-#endif // NN_GEMM_HAS_AVX512
-
-// ==============================================================================
-// AVX 实现（256位，无FMA，使用旧的AVX指令）
-// ==============================================================================
-
-// 当有AVX2但没有FMA时的回退，或者只有AVX时使用
-#if defined(NN_GEMM_HAS_AVX2) && !defined(__FMA__)
-
-inline void gemm_micro_kernel_avx_no_fma(
-    int K,
-    const float* A, int lda,
-    const float* B, int ldb,
-    float* C, int ldc)
-{
-    const bool b_aligned = (reinterpret_cast<uintptr_t>(&B[0]) % 32 == 0);
-    const bool c_aligned = (reinterpret_cast<uintptr_t>(&C[0]) % 32 == 0);
-
-    __m256 c0 = _mm256_setzero_ps();
-    __m256 c1 = _mm256_setzero_ps();
-    __m256 c2 = _mm256_setzero_ps();
-    __m256 c3 = _mm256_setzero_ps();
-
-    int k = 0;
-    constexpr int UNROLL = 4;
-
-    for (; k <= K - UNROLL; k += UNROLL) {
-        __m256 b0 = b_aligned ? _mm256_load_ps(&B[k * ldb])       : _mm256_loadu_ps(&B[k * ldb]);
-        __m256 b1 = b_aligned ? _mm256_load_ps(&B[(k+1)*ldb])     : _mm256_loadu_ps(&B[(k+1)*ldb]);
-        __m256 b2 = b_aligned ? _mm256_load_ps(&B[(k+2)*ldb])     : _mm256_loadu_ps(&B[(k+2)*ldb]);
-        __m256 b3 = b_aligned ? _mm256_load_ps(&B[(k+3)*ldb])     : _mm256_loadu_ps(&B[(k+3)*ldb]);
-
-        // 使用 _mm256_mul_ps + _mm256_add_ps 代替 FMA
-        __m256 a0 = _mm256_set1_ps(A[0*lda+k]);
-        c0 = _mm256_add_ps(c0, _mm256_mul_ps(a0, b0));
-        a0 = _mm256_set1_ps(A[0*lda+k+1]);
-        c0 = _mm256_add_ps(c0, _mm256_mul_ps(a0, b1));
-        a0 = _mm256_set1_ps(A[0*lda+k+2]);
-        c0 = _mm256_add_ps(c0, _mm256_mul_ps(a0, b2));
-        a0 = _mm256_set1_ps(A[0*lda+k+3]);
-        c0 = _mm256_add_ps(c0, _mm256_mul_ps(a0, b3));
-
-        __m256 a1 = _mm256_set1_ps(A[1*lda+k]);
-        c1 = _mm256_add_ps(c1, _mm256_mul_ps(a1, b0));
-        a1 = _mm256_set1_ps(A[1*lda+k+1]);
-        c1 = _mm256_add_ps(c1, _mm256_mul_ps(a1, b1));
-        a1 = _mm256_set1_ps(A[1*lda+k+2]);
-        c1 = _mm256_add_ps(c1, _mm256_mul_ps(a1, b2));
-        a1 = _mm256_set1_ps(A[1*lda+k+3]);
-        c1 = _mm256_add_ps(c1, _mm256_mul_ps(a1, b3));
-
-        __m256 a2 = _mm256_set1_ps(A[2*lda+k]);
-        c2 = _mm256_add_ps(c2, _mm256_mul_ps(a2, b0));
-        a2 = _mm256_set1_ps(A[2*lda+k+1]);
-        c2 = _mm256_add_ps(c2, _mm256_mul_ps(a2, b1));
-        a2 = _mm256_set1_ps(A[2*lda+k+2]);
-        c2 = _mm256_add_ps(c2, _mm256_mul_ps(a2, b2));
-        a2 = _mm256_set1_ps(A[2*lda+k+3]);
-        c2 = _mm256_add_ps(c2, _mm256_mul_ps(a2, b3));
-
-        __m256 a3 = _mm256_set1_ps(A[3*lda+k]);
-        c3 = _mm256_add_ps(c3, _mm256_mul_ps(a3, b0));
-        a3 = _mm256_set1_ps(A[3*lda+k+1]);
-        c3 = _mm256_add_ps(c3, _mm256_mul_ps(a3, b1));
-        a3 = _mm256_set1_ps(A[3*lda+k+2]);
-        c3 = _mm256_add_ps(c3, _mm256_mul_ps(a3, b2));
-        a3 = _mm256_set1_ps(A[3*lda+k+3]);
-        c3 = _mm256_add_ps(c3, _mm256_mul_ps(a3, b3));
-    }
-
-    for (; k < K; ++k) {
-        __m256 b_vec = b_aligned ? _mm256_load_ps(&B[k*ldb]) : _mm256_loadu_ps(&B[k*ldb]);
-        __m256 a0 = _mm256_set1_ps(A[0*lda+k]);
-        __m256 a1 = _mm256_set1_ps(A[1*lda+k]);
-        __m256 a2 = _mm256_set1_ps(A[2*lda+k]);
-        __m256 a3 = _mm256_set1_ps(A[3*lda+k]);
-        c0 = _mm256_add_ps(c0, _mm256_mul_ps(a0, b_vec));
-        c1 = _mm256_add_ps(c1, _mm256_mul_ps(a1, b_vec));
-        c2 = _mm256_add_ps(c2, _mm256_mul_ps(a2, b_vec));
-        c3 = _mm256_add_ps(c3, _mm256_mul_ps(a3, b_vec));
-    }
-
-    if (c_aligned) {
-        _mm256_store_ps(&C[0*ldc], c0);
-        _mm256_store_ps(&C[1*ldc], c1);
-        _mm256_store_ps(&C[2*ldc], c2);
-        _mm256_store_ps(&C[3*ldc], c3);
-    } else {
-        _mm256_storeu_ps(&C[0*ldc], c0);
-        _mm256_storeu_ps(&C[1*ldc], c1);
-        _mm256_storeu_ps(&C[2*ldc], c2);
-        _mm256_storeu_ps(&C[3*ldc], c3);
-    }
-}
-
-inline void gemm_avx(
-    int M, int N, int K,
-    const float* A, int lda,
-    const float* B, int ldb,
-    float* C, int ldc,
-    float alpha = 1.0f, float beta = 0.0f)
-{
-    assert(A != nullptr && B != nullptr && C != nullptr);
-    assert(M > 0 && N > 0 && K > 0);
-
-    if (beta == 0.0f) {
-        for (int i = 0; i < M; ++i)
-            for (int j = 0; j < N; ++j)
-                C[i * ldc + j] = 0.0f;
-    } else if (beta != 1.0f) {
-        for (int i = 0; i < M; ++i)
-            for (int j = 0; j < N; ++j)
-                C[i * ldc + j] *= beta;
-    }
-
-    int i = 0;
-    for (; i <= M - GEMM_MICRO_M_AVX2; i += GEMM_MICRO_M_AVX2) {
-        const float* A_tile = A + i * lda;
-        float* C_tile = C + i * ldc;
-
-        int j = 0;
-        for (; j <= N - GEMM_MICRO_N_AVX2; j += GEMM_MICRO_N_AVX2) {
-            gemm_micro_kernel_avx_no_fma(K, A_tile, lda, B + j, ldb, C_tile + j, ldc);
-        }
-
-        for (int ii = 0; ii < GEMM_MICRO_M_AVX2; ++ii) {
-            for (int jj = j; jj < N; ++jj) {
-                float sum = 0.0f;
-                for (int k = 0; k < K; ++k)
-                    sum += A_tile[ii * lda + k] * B[k * ldb + jj];
-                C_tile[ii * ldc + jj] += sum;
-            }
-        }
-    }
-
-    for (; i < M; ++i) {
-        for (int j = 0; j < N; ++j) {
-            float sum = 0.0f;
-            for (int k = 0; k < K; ++k)
-                sum += A[i * lda + k] * B[k * ldb + j];
-            C[i * ldc + j] += sum;
-        }
-    }
-
-    if (alpha != 1.0f) {
-        for (int i = 0; i < M; ++i)
-            for (int j = 0; j < N; ++j)
-                C[i * ldc + j] *= alpha;
-    }
-}
-
-#endif // NN_GEMM_HAS_AVX2 && !__FMA__
 
 } // namespace detail
 

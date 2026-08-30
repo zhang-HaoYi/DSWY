@@ -410,7 +410,6 @@ DEBUG_TEST_F(gemm_fixture, gemm_impl_to_string_test) {
     DEBUG_EXPECT_STREQ(gemm_impl_to_string(GemmImpl::AUTO), "AUTO");
     DEBUG_EXPECT_STREQ(gemm_impl_to_string(GemmImpl::AVX512), "AVX-512");
     DEBUG_EXPECT_STREQ(gemm_impl_to_string(GemmImpl::AVX2), "AVX2+FMA");
-    DEBUG_EXPECT_STREQ(gemm_impl_to_string(GemmImpl::AVX), "AVX");
     DEBUG_EXPECT_STREQ(gemm_impl_to_string(GemmImpl::SSE), "SSE");
     DEBUG_EXPECT_STREQ(gemm_impl_to_string(GemmImpl::NAIVE), "NAIVE");
 }

@@ -77,7 +77,6 @@ gemm_result gemm_sse(
     float* C, int ldc,
     float alpha, float beta)
 {
-#ifdef NN_GEMM_HAS_SSE
     gemm_result validate_result;
     if (!validate_gemm_params(M, N, K, A, lda, B, ldb, C, ldc, validate_result)) {
         return validate_result;
@@ -85,9 +84,6 @@ gemm_result gemm_sse(
 
     detail::gemm_sse(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
     return gemm_result::ok();
-#else
-    return gemm_result::error("SSE 实现不可用（当前平台未编译 SSE 支持）");
-#endif
 }
 
 gemm_result gemm_avx2(
@@ -97,7 +93,6 @@ gemm_result gemm_avx2(
     float* C, int ldc,
     float alpha, float beta)
 {
-#ifdef NN_GEMM_HAS_AVX2
     gemm_result validate_result;
     if (!validate_gemm_params(M, N, K, A, lda, B, ldb, C, ldc, validate_result)) {
         return validate_result;
@@ -105,9 +100,6 @@ gemm_result gemm_avx2(
 
     detail::gemm_avx2(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
     return gemm_result::ok();
-#else
-    return gemm_result::error("AVX2 实现不可用（当前平台未编译 AVX2 支持）");
-#endif
 }
 
 gemm_result gemm_avx512(
@@ -117,7 +109,6 @@ gemm_result gemm_avx512(
     float* C, int ldc,
     float alpha, float beta)
 {
-#ifdef NN_GEMM_HAS_AVX512
     gemm_result validate_result;
     if (!validate_gemm_params(M, N, K, A, lda, B, ldb, C, ldc, validate_result)) {
         return validate_result;
@@ -125,9 +116,6 @@ gemm_result gemm_avx512(
 
     detail::gemm_avx512(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
     return gemm_result::ok();
-#else
-    return gemm_result::error("AVX-512 实现不可用（当前平台未编译 AVX-512 支持）");
-#endif
 }
 
 // ==============================================================================
@@ -143,41 +131,12 @@ gemm_result gemm_with_impl(
     float alpha, float beta)
 {
     switch (impl) {
-        case GemmImpl::AVX512: {
-            auto r = gemm_avx512(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
-            if (r.is_ok()) return r;
-            // AVX-512 不可用，回退到 AVX2
-            return gemm_with_impl(GemmImpl::AVX2, M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
-        }
-        case GemmImpl::AVX2: {
-            auto r = gemm_avx2(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
-            if (r.is_ok()) return r;
-            // AVX2 不可用，回退到 SSE
-            return gemm_with_impl(GemmImpl::SSE, M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
-        }
-        case GemmImpl::AVX: {
-#ifdef NN_GEMM_HAS_AVX2
-            gemm_result validate_result;
-            if (!validate_gemm_params(M, N, K, A, lda, B, ldb, C, ldc, validate_result)) {
-                return validate_result;
-            }
-#if defined(__FMA__)
-            detail::gemm_avx2(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
-#else
-            detail::gemm_avx(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
-#endif
-            return gemm_result::ok();
-#else
-            // AVX 不可用，回退到 SSE
-            return gemm_with_impl(GemmImpl::SSE, M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
-#endif
-        }
-        case GemmImpl::SSE: {
-            auto r = gemm_sse(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
-            if (r.is_ok()) return r;
-            // SSE 不可用，回退到 NAIVE
-            return gemm_naive(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
-        }
+        case GemmImpl::AVX512:
+            return gemm_avx512(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
+        case GemmImpl::AVX2:
+            return gemm_avx2(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
+        case GemmImpl::SSE:
+            return gemm_sse(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);
         case GemmImpl::NAIVE:
         default:
             return gemm_naive(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta);

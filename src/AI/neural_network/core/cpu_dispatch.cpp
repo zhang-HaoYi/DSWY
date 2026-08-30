@@ -20,7 +20,6 @@ const char* gemm_impl_to_string(GemmImpl impl) {
         case GemmImpl::AUTO:   return "AUTO";
         case GemmImpl::AVX512: return "AVX-512";
         case GemmImpl::AVX2:   return "AVX2+FMA";
-        case GemmImpl::AVX:    return "AVX";
         case GemmImpl::SSE:    return "SSE";
         case GemmImpl::NAIVE:  return "NAIVE";
     }
@@ -83,21 +82,15 @@ void CPUDispatch::init() {
 
 void CPUDispatch::select_best_impl() {
     // 路由策略（优先级从高到低）：
-    // 1. AVX-512（如果 CPU 支持 avx512f + avx512vl + avx512bw + avx512dq）
-    // 2. AVX2 + FMA（如果 CPU 支持 avx2 + fma）
-    // 3. AVX（如果 CPU 支持 avx）
-    // 4. SSE4.2（如果 CPU 支持 sse4_2）
-    // 5. SSE2（如果 CPU 支持 sse2）
-    // 6. 朴素实现（fallback）
+    // 1. AVX-512（avx512f + avx512vl + avx512bw + avx512dq）
+    // 2. AVX2 + FMA（avx2 + fma）
+    // 3. SSE（sse2/sse4.2，x64 baseline）
+    // 4. 朴素实现（理论 fallback，x64 平台不会到达）
 
     if (has_avx512_) {
         best_impl_ = GemmImpl::AVX512;
     } else if (has_avx2_ && has_fma_) {
         best_impl_ = GemmImpl::AVX2;
-    } else if (has_avx_) {
-        best_impl_ = GemmImpl::AVX;
-    } else if (has_sse42_) {
-        best_impl_ = GemmImpl::SSE;
     } else if (has_sse2_) {
         best_impl_ = GemmImpl::SSE;
     } else {

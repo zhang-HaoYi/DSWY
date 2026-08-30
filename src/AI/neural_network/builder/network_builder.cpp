@@ -17,7 +17,7 @@ mylib::result<std::unique_ptr<Network>> NetworkBuilder::from_config(const std::s
     auto config_result = ConfigParser::parse_network(config_path);
     if (!config_result.ok()) {
         return mylib::result<std::unique_ptr<Network>>::failure(
-            config_result.error(), config_result.message());
+            config_result.error(), "解析配置文件失败: " + config_result.message());
     }
 
     auto& config = config_result.value();
@@ -26,7 +26,7 @@ mylib::result<std::unique_ptr<Network>> NetworkBuilder::from_config(const std::s
     auto validate_result = ConfigParser::validate(config);
     if (!validate_result.ok()) {
         return mylib::result<std::unique_ptr<Network>>::failure(
-            validate_result.error(), validate_result.message());
+            validate_result.error(), "配置验证失败: " + validate_result.message());
     }
 
     // 创建网络
@@ -37,7 +37,7 @@ mylib::result<std::unique_ptr<Network>> NetworkBuilder::from_config(const std::s
         auto add_result = network->add_operator(op_config);
         if (!add_result.ok()) {
             return mylib::result<std::unique_ptr<Network>>::failure(
-                add_result.error(), add_result.message());
+                add_result.error(), "添加算子 \"" + op_config.name + "\" 失败: " + add_result.message());
         }
     }
 
@@ -46,7 +46,7 @@ mylib::result<std::unique_ptr<Network>> NetworkBuilder::from_config(const std::s
         auto loss_result = network->set_loss(config.loss);
         if (!loss_result.ok()) {
             return mylib::result<std::unique_ptr<Network>>::failure(
-                loss_result.error(), loss_result.message());
+                loss_result.error(), "设置损失函数 \"" + config.loss.type + "\" 失败: " + loss_result.message());
         }
     }
 
@@ -58,7 +58,7 @@ mylib::result<std::unique_ptr<Network>> NetworkBuilder::from_json(const std::str
     auto config_result = ConfigParser::parse_json(json_str);
     if (!config_result.ok()) {
         return mylib::result<std::unique_ptr<Network>>::failure(
-            config_result.error(), config_result.message());
+            config_result.error(), "解析 JSON 配置失败: " + config_result.message());
     }
 
     auto& config = config_result.value();
@@ -67,7 +67,7 @@ mylib::result<std::unique_ptr<Network>> NetworkBuilder::from_json(const std::str
     auto validate_result = ConfigParser::validate(config);
     if (!validate_result.ok()) {
         return mylib::result<std::unique_ptr<Network>>::failure(
-            validate_result.error(), validate_result.message());
+            validate_result.error(), "配置验证失败: " + validate_result.message());
     }
 
     // 创建网络
@@ -78,7 +78,7 @@ mylib::result<std::unique_ptr<Network>> NetworkBuilder::from_json(const std::str
         auto add_result = network->add_operator(op_config);
         if (!add_result.ok()) {
             return mylib::result<std::unique_ptr<Network>>::failure(
-                add_result.error(), add_result.message());
+                add_result.error(), "添加算子 \"" + op_config.name + "\" 失败: " + add_result.message());
         }
     }
 
@@ -87,7 +87,7 @@ mylib::result<std::unique_ptr<Network>> NetworkBuilder::from_json(const std::str
         auto loss_result = network->set_loss(config.loss);
         if (!loss_result.ok()) {
             return mylib::result<std::unique_ptr<Network>>::failure(
-                loss_result.error(), loss_result.message());
+                loss_result.error(), "设置损失函数 \"" + config.loss.type + "\" 失败: " + loss_result.message());
         }
     }
 

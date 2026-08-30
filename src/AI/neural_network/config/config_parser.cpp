@@ -2,8 +2,10 @@
 // 从 JSON 字符串或文件解析网络配置并验证
 
 #include "AI/neural_network/core/config.h"
+#include "AI/neural_network/registry/operator_registry.h"
 #include <fstream>
 #include <sstream>
+#include <set>
 #include <nlohmann/json.hpp>
 
 namespace AI::neural_network {
@@ -52,6 +54,18 @@ static mylib::result<NetworkConfig> json_to_config(const nlohmann::json& j) {
                         op.params[key] = val.get<std::string>();
                     } else if (val.is_boolean()) {
                         op.params[key] = val.get<bool>();
+                    } else if (val.is_array()) {
+                        // 支持 JSON 数组参数（如 in_channels_list）
+                        std::vector<int> vec;
+                        vec.reserve(val.size());
+                        for (const auto& elem : val) {
+                            if (elem.is_number_integer()) {
+                                vec.push_back(elem.get<int>());
+                            } else if (elem.is_number_float()) {
+                                vec.push_back(static_cast<int>(elem.get<double>()));
+                            }
+                        }
+                        op.params[key] = vec;
                     }
                 }
             }
@@ -68,6 +82,9 @@ static mylib::result<NetworkConfig> json_to_config(const nlohmann::json& j) {
             }
             if (conn_json.contains("to") && conn_json["to"].is_string()) {
                 conn.to = conn_json["to"].get<std::string>();
+            }
+            if (conn_json.contains("input_index") && conn_json["input_index"].is_number_integer()) {
+                conn.input_index = conn_json["input_index"].get<int>();
             }
             config.connections.push_back(std::move(conn));
         }
@@ -155,6 +172,81 @@ mylib::result<void> ConfigParser::validate(const NetworkConfig& config) {
     if (config.operators.empty()) {
         return mylib::result<void>::failure(
             mylib::error_code::invalid_argument, "网络至少需要一个算子");
+    }
+
+    // 检查算子类型是否已注册（registry 可能尚未初始化，此时跳过此检查）
+    auto& registry = registry::OperatorRegistry::get_registry();
+    auto registered = registry.names();
+    if (!registered.empty()) {
+        std::set<std::string> registered_set(registered.begin(), registered.end());
+        for (const auto& op : config.operators) {
+            if (!op.type.empty() && registered_set.find(op.type) == registered_set.end()) {
+                std::string msg = "算子类型未注册: \"" + op.type + "\"";
+                if (!op.name.empty()) {
+                    msg += " (算子名称: \"" + op.name + "\")";
+                }
+                msg += "。已注册的算子类型: ";
+                bool first = true;
+                for (const auto& r : registered) {
+                    if (!first) msg += ", ";
+                    msg += r;
+                    first = false;
+                }
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument, msg);
+            }
+        }
+    }
+
+    // 收集所有算子名称（仅 name，不含 type）
+    // connections 引用的是算子的 name 字段，不是 type
+    std::set<std::string> operator_names;
+    for (const auto& op : config.operators) {
+        if (!op.name.empty()) {
+            operator_names.insert(op.name);
+        }
+    }
+
+    // DAG 保留节点：input/output 是网络的输入输出端点，不是算子
+    static const std::set<std::string> reserved_nodes = {"input", "output"};
+
+    // 构建可用名称列表（用于错误提示）
+    auto build_available_names = [&]() -> std::string {
+        std::string msg = "可用的算子名称: ";
+        bool first = true;
+        for (const auto& name : operator_names) {
+            if (!first) msg += ", ";
+            msg += name;
+            first = false;
+        }
+        msg += "（以及保留节点: input, output）";
+        return msg;
+    };
+
+    // 验证连接
+    for (const auto& conn : config.connections) {
+        // 检查自连接
+        if (conn.from == conn.to) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "连接不能自连: " + conn.from + " -> " + conn.to);
+        }
+
+        // 检查 from 引用的节点是否存在（算子名称 或 保留节点）
+        if (reserved_nodes.find(conn.from) == reserved_nodes.end() &&
+            operator_names.find(conn.from) == operator_names.end()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "连接引用的源节点不存在: " + conn.from + "。" + build_available_names());
+        }
+
+        // 检查 to 引用的节点是否存在（算子名称 或 保留节点）
+        if (reserved_nodes.find(conn.to) == reserved_nodes.end() &&
+            operator_names.find(conn.to) == operator_names.end()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "连接引用的目标节点不存在: " + conn.to + "。" + build_available_names());
+        }
     }
 
     return mylib::result<void>::success();
