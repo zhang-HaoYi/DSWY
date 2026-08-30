@@ -81,6 +81,11 @@ private:
     int num_classes_ = 0;
     int reg_max_ = 16;
     std::vector<int> in_channels_list_;
+    // 配置驱动变点：各尺度步长与 raw 输出块顺序（forward_multi 拼序与损失解析同读）
+    std::vector<int> strides_;                 // 各尺度 stride（默认 {8,16,32}）
+    std::string block_order_ = "cls_first";    // "reg_first"|"cls_first"：raw 块顺序
+    // 前向缓存的各尺度输入形状 [N,C,H,W]（供 backward 拆分 4D 梯度，消灭尺寸反推）
+    std::vector<std::vector<size_t>> cached_input_shapes_;
 
     // 子算子指针（同时注册到 CompositeOperator 基类）
     std::vector<std::shared_ptr<Conv2dOperator>> cls_heads_;

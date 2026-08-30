@@ -58,6 +58,8 @@ private:
     // detect head 元数据（配置驱动，从网络配置提取）
     int num_classes_ = 80;
     int reg_max_ = 16;
+    // 配置驱动：raw 输出块顺序（与 detect_head 的 block_order 同读，单一事实源）
+    std::string block_order_ = "cls_first";     // "reg_first"|"cls_first"：raw 块顺序
     mutable std::vector<std::pair<int,int>> scale_sizes_;  // {(H,W)} per scale（mutable 允许 compute/gradient 自动推断）
 
     // 最近一次损失值（mutable 允许 const 方法中更新）

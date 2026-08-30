@@ -59,6 +59,15 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
             scale_sizes_ = std::any_cast<std::vector<std::pair<int,int>>>(it->second);
         } catch (...) {}
     }
+    it = params.find("block_order");
+    if (it != params.end()) {
+        try {
+            if (auto s = std::any_cast<std::string>(&it->second)) block_order_ = *s;
+        } catch (...) {}
+    }
+    if (block_order_ != "reg_first" && block_order_ != "cls_first") {
+        block_order_ = "cls_first";  // 未知顺序回退为历史布局
+    }
 
     return mylib::result<void>::success();
 }
@@ -218,6 +227,7 @@ float Yolov8Loss::compute_loss_impl(
     };
     std::vector<RawAnchor> anchors;
     std::vector<std::vector<float>> cls_scores;
+    const bool reg_first = (block_order_ == "reg_first");
     size_t offset = 0;
 
     for (size_t si = 0; si < scale_sizes_.size(); ++si) {
@@ -235,8 +245,8 @@ float Yolov8Loss::compute_loss_impl(
                 a.cx = (w + 0.5f) * stride;
                 a.cy = (h + 0.5f) * stride;
                 a.scale_idx = static_cast<int>(si);
-                a.cls_off = offset + static_cast<size_t>(h) * W + w;
-                a.reg_off = offset + cls_size + static_cast<size_t>(h) * W + w;
+                a.cls_off = offset + (reg_first ? reg_size : 0) + static_cast<size_t>(h) * W + w;
+                a.reg_off = offset + (reg_first ? 0 : cls_size) + static_cast<size_t>(h) * W + w;
 
                 // 提取 cls
                 std::vector<float> cls(num_classes_);
@@ -359,6 +369,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     };
     std::vector<RawAnchor> anchors;
     std::vector<std::vector<float>> cls_scores;
+    const bool reg_first = (block_order_ == "reg_first");
     size_t offset = 0;
 
     for (size_t si = 0; si < scale_sizes_.size(); ++si) {

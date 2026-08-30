@@ -71,6 +71,18 @@ mylib::result<void> DetectHeadOperator::setup(const OperatorConfig& config) {
     num_classes_ = get_int_param(config, "num_classes", 0);
     reg_max_ = get_int_param(config, "reg_max", 16);
 
+    // 配置驱动：各尺度步长与 raw 输出块顺序（与 Yolov8Loss 解析同读，单一事实源）
+    strides_ = get_int_vector_param(config, "strides", {8, 16, 32});
+    auto bo_it = config.params.find("block_order");
+    if (bo_it != config.params.end()) {
+        try {
+            if (auto s = std::any_cast<std::string>(&bo_it->second)) block_order_ = *s;
+        } catch (...) {}
+    }
+    if (block_order_ != "reg_first" && block_order_ != "cls_first") {
+        block_order_ = "cls_first";  // 未知顺序回退为历史布局
+    }
+
     // 验证参数
     if (in_channels_list_.empty()) {
         return mylib::result<void>::failure(
@@ -168,81 +180,63 @@ mylib::result<Tensor> DetectHeadOperator::forward_multi(
     }
 
     size_t batch_size = inputs[0].dim(0);
+    const bool reg_first = (block_order_ == "reg_first");
+    const size_t cls_out = static_cast<size_t>(num_classes_);
+    const size_t reg_out = static_cast<size_t>(reg_max_) * 4;
 
-    // 验证所有输入 batch 一致
-    for (size_t i = 1; i < inputs.size(); ++i) {
-        if (inputs[i].dim(0) != batch_size) {
-            return mylib::result<Tensor>::failure(
-                mylib::error_code::invalid_argument,
-                "DetectHeadOperator::forward_multi: 所有输入 batch 大小不一致");
-        }
+    // 缓存各尺度输入形状 [N,C,H,W]（供 backward 拆分 4D 梯度，消灭尺寸反推）
+    cached_input_shapes_.clear();
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        cached_input_shapes_.push_back({inputs[i].dim(0), inputs[i].dim(1),
+                                        inputs[i].dim(2), inputs[i].dim(3)});
     }
 
-    // 计算总输出大小
-    // 每个样本：sum_i (num_classes + reg_max*4) * H_i * W_i
+    // 1) 逐尺度整 batch 子头前向（子头 Conv2dOperator 支持 4D）：
+    //    [N, C_in, H, W] → cls[N, num_classes, H, W] 与 reg[N, reg_max*4, H, W]
+    std::vector<Tensor> cls_fwd(inputs.size()), reg_fwd(inputs.size());
+    std::vector<size_t> spatial_per_scale(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        spatial_per_scale[i] = inputs[i].dim(2) * inputs[i].dim(3);
+        auto c = cls_heads_[i]->forward(inputs[i]);
+        if (!c.ok()) {
+            return mylib::result<Tensor>::failure(c.error(),
+                "DetectHeadOperator::forward_multi: cls_heads[" + std::to_string(i) +
+                "] forward 失败: " + c.error_string());
+        }
+        cls_fwd[i] = std::move(c.value());
+        auto r = reg_heads_[i]->forward(inputs[i]);
+        if (!r.ok()) {
+            return mylib::result<Tensor>::failure(r.error(),
+                "DetectHeadOperator::forward_multi: reg_heads[" + std::to_string(i) +
+                "] forward 失败: " + r.error_string());
+        }
+        reg_fwd[i] = std::move(r.value());
+    }
+
+    // 2) 按「样本外层 + 尺度内层 + [reg|cls]（按块顺序）」组装 1D 输出
+    const size_t per_scale_total = reg_out + cls_out;
     size_t total_per_sample = 0;
     for (size_t i = 0; i < inputs.size(); ++i) {
-        size_t H = inputs[i].dim(2);
-        size_t W = inputs[i].dim(3);
-        size_t spatial = H * W;
-        total_per_sample += static_cast<size_t>(num_classes_) * spatial;
-        total_per_sample += static_cast<size_t>(reg_max_ * 4) * spatial;
+        total_per_sample += per_scale_total * spatial_per_scale[i];
     }
-    size_t total_size = batch_size * total_per_sample;
-
-    core::aligned_vector<float> all_outputs;
-    all_outputs.reserve(total_size);
-
-    // 对每个 batch 样本处理所有尺度
-    for (size_t n = 0; n < batch_size; ++n) {
+    core::aligned_vector<float> out_buf(static_cast<size_t>(batch_size) * total_per_sample);
+    float* ob = out_buf.data();
+    for (size_t n = 0; n < static_cast<size_t>(batch_size); ++n) {
         for (size_t i = 0; i < inputs.size(); ++i) {
-            size_t C = inputs[i].dim(1);
-            size_t H = inputs[i].dim(2);
-            size_t W = inputs[i].dim(3);
-            size_t sample_bytes = C * H * W;
-
-            // 从 [N,C,H,W] 中提取第 n 个样本的 [C,H,W]
-            Tensor sample({C, H, W});
-            size_t offset = n * sample_bytes;
-            std::memcpy(sample.data(),
-                        inputs[i].data() + offset,
-                        sample_bytes * sizeof(float));
-
-            // 分类头前向：[C,H,W] → [num_classes, H, W]
-            auto cls_result = cls_heads_[i]->forward(sample);
-            if (!cls_result.ok()) {
-                return mylib::result<Tensor>::failure(
-                    cls_result.error(),
-                    "DetectHeadOperator::forward_multi: cls_heads[" +
-                    std::to_string(i) + "] forward 失败: " +
-                    cls_result.error_string());
+            size_t sp = spatial_per_scale[i];
+            const float* cs = cls_fwd[i].data() + n * cls_out * sp;
+            const float* rs = reg_fwd[i].data() + n * reg_out * sp;
+            if (reg_first) {
+                std::copy(rs, rs + reg_out * sp, ob); ob += reg_out * sp;
+                std::copy(cs, cs + cls_out * sp, ob); ob += cls_out * sp;
+            } else {
+                std::copy(cs, cs + cls_out * sp, ob); ob += cls_out * sp;
+                std::copy(rs, rs + reg_out * sp, ob); ob += reg_out * sp;
             }
-
-            // 回归头前向：[C,H,W] → [reg_max*4, H, W]
-            auto reg_result = reg_heads_[i]->forward(sample);
-            if (!reg_result.ok()) {
-                return mylib::result<Tensor>::failure(
-                    reg_result.error(),
-                    "DetectHeadOperator::forward_multi: reg_heads[" +
-                    std::to_string(i) + "] forward 失败: " +
-                    reg_result.error_string());
-            }
-
-            // flatten 并拼接 cls 输出：[num_classes * H * W]
-            Tensor cls_flat = cls_result.value().flatten();
-            all_outputs.insert(all_outputs.end(),
-                               cls_flat.data(),
-                               cls_flat.data() + cls_flat.size());
-
-            // flatten 并拼接 reg 输出：[reg_max*4 * H * W]
-            Tensor reg_flat = reg_result.value().flatten();
-            all_outputs.insert(all_outputs.end(),
-                               reg_flat.data(),
-                               reg_flat.data() + reg_flat.size());
         }
     }
 
-    Tensor output({all_outputs.size()}, all_outputs);
+    Tensor output({out_buf.size()}, out_buf);
     return mylib::result<Tensor>::success(std::move(output));
 }
 
@@ -257,7 +251,9 @@ mylib::result<Tensor> DetectHeadOperator::backward(
 }
 
 // ==============================================================================
-// backward_multi：将 1D flat 梯度拆分回各尺度特征图的 4D 梯度
+// backward_multi：按块顺序将 1D flat 梯度拆分回各尺度特征图的 4D 梯度
+// 依赖 forward_multi 缓存的各尺度输入形状（cached_input_shapes_），不再尺寸反推。
+// 通过子头 Conv2dOperator::backward 整 batch 回传子头权重梯度 + 上游 4D 梯度。
 // ==============================================================================
 
 mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
@@ -268,140 +264,87 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
             mylib::error_code::invalid_argument,
             "DetectHeadOperator::backward_multi: 算子未 setup");
     }
+    if (cached_input_shapes_.empty()) {
+        return mylib::result<std::vector<Tensor>>::failure(
+            mylib::error_code::invalid_argument,
+            "DetectHeadOperator::backward_multi: 需先调用 forward_multi（未缓存输入形状）");
+    }
 
-    const float* grad_data = grad_output.data();
-    size_t grad_size = grad_output.size();
+    const size_t num_scales = cached_input_shapes_.size();
+    const size_t N = cached_input_shapes_[0][0];
+    const size_t cls_out = static_cast<size_t>(num_classes_);
+    const size_t reg_out = static_cast<size_t>(reg_max_) * 4;
+    const bool reg_first = (block_order_ == "reg_first");
+    const float* gd = grad_output.data();
+    const size_t grad_size = grad_output.size();
+
+    // 各尺度空间大小与期望梯度总长（与 forward_multi 组装布局一致）
+    std::vector<size_t> sp(num_scales);
+    size_t total = 0;
+    for (size_t s = 0; s < num_scales; ++s) {
+        sp[s] = cached_input_shapes_[s][2] * cached_input_shapes_[s][3];
+        total += N * (cls_out + reg_out) * sp[s];
+    }
+    if (grad_size < total) {
+        return mylib::result<std::vector<Tensor>>::failure(
+            mylib::error_code::invalid_argument,
+            "DetectHeadOperator::backward_multi: 梯度规模不一致（" +
+            std::to_string(grad_size) + " < " + std::to_string(total) + "）");
+    }
+
     std::vector<Tensor> result;
+    result.reserve(num_scales);
+    for (size_t s = 0; s < num_scales; ++s) {
+        const size_t H = cached_input_shapes_[s][2];
+        const size_t W = cached_input_shapes_[s][3];
+        const size_t sps = sp[s];
+        core::aligned_vector<float> cls_g(N * cls_out * sps, 0.0f);
+        core::aligned_vector<float> reg_g(N * reg_out * sps, 0.0f);
 
-    // forward_multi 的布局：对每个 batch 样本，按尺度顺序
-    //   [cls_scale0_flat | reg_scale0_flat | cls_scale1_flat | reg_scale1_flat | ...]
-    // 但 batch_size=1（训练模式），所以只需要拆分一次
-
-    // 需要知道每个尺度输入的形状 (C, H, W)
-    // 这些信息在 setup 时没有保存，需要从 in_channels_list_ 推断
-    // 但 H, W 未知——需要在 forward_multi 时记录，或从 grad_size 反推
-
-    // 方案：从 in_channels_list_ 和 grad_size 反推各尺度的 H, W
-    // grad_per_scale[i] = (num_classes + reg_max*4) * H_i * W_i
-    // 总 grad_size = sum_i grad_per_scale[i]
-
-    // 由于训练模式 batch_size=1，每个尺度的梯度大小可以直接从 grad_size 分配
-    // 但需要知道各尺度的空间大小
-
-    // 简化方案：记录 forward_multi 时的各尺度 (H, W) 到成员变量
-    // 或者从 in_channels_list_ 和 grad_size 反推
-
-    // 反推方案：
-    // grad_size = sum_i [(num_classes + reg_max*4) * H_i * W_i]
-    // 对于 YOLOv8，H_i = W_i = input_size / stride_i
-    // stride_i = [8, 16, 32]
-    // 所以 grad_size / (num_classes + reg_max*4) = sum_i (input_size/stride_i)^2
-    // = input_size^2 * (1/64 + 1/256 + 1/1024) = input_size^2 * 21/1024
-
-    size_t per_anchor = static_cast<size_t>(num_classes_) + static_cast<size_t>(reg_max_) * 4;
-    if (per_anchor == 0) {
-        return mylib::result<std::vector<Tensor>>::failure(
-            mylib::error_code::invalid_argument,
-            "DetectHeadOperator::backward_multi: per_anchor=0");
-    }
-
-    size_t total_anchors = grad_size / per_anchor;
-    if (total_anchors == 0) {
-        return mylib::result<std::vector<Tensor>>::failure(
-            mylib::error_code::invalid_argument,
-            "DetectHeadOperator::backward_multi: total_anchors=0");
-    }
-
-    // 反推 input_size
-    float input_f = std::sqrt(static_cast<float>(total_anchors) * 1024.0f / 21.0f);
-    int input_size = static_cast<int>(std::round(input_f));
-    if (input_size <= 0) input_size = 640;
-
-    // 计算各尺度的 (H, W)
-    int strides[] = {8, 16, 32};
-    size_t offset = 0;
-
-    for (size_t i = 0; i < in_channels_list_.size() && i < 3; ++i) {
-        int H = input_size / strides[i];
-        int W = H; // 正方形
-        size_t cls_size = static_cast<size_t>(num_classes_) * H * W;
-        size_t reg_size = static_cast<size_t>(reg_max_ * 4) * H * W;
-        size_t scale_elements = cls_size + reg_size;
-
-        if (offset + scale_elements > grad_size) {
-            // 不够空间，返回零梯度
-            core::aligned_vector<float> zero(static_cast<size_t>(in_channels_list_[i]) * H * W, 0.0f);
-            result.push_back(Tensor({1, static_cast<size_t>(in_channels_list_[i]), static_cast<size_t>(H), static_cast<size_t>(W)}, std::move(zero)));
-            continue;
-        }
-
-        // 从 1D 梯度中提取该尺度的 cls 和 reg 梯度
-        // forward 布局：[cls, reg] 各自 flatten
-        // 梯度也按同样布局
-        const float* cls_grad = grad_data + offset;
-        const float* reg_grad = grad_data + offset + cls_size;
-
-        // 重建 4D 梯度 [1, C, H, W]
-        // forward 时每个样本的输出 layout：
-        //   cls: [num_classes, H, W] flatten → num_classes * H * W
-        //   reg: [reg_max*4, H, W] flatten → reg_max*4 * H * W
-        // 梯度需要 reshape 回 [1, C, H, W]
-        // 但这里的梯度是 w.r.t. detect head 的输出，不是 w.r.t. 输入特征图
-        // detect head 的 backward 需要将梯度传递给上游特征图
-        // 由于 detect head 内部有 1x1 Conv（cls/reg heads），梯度需要通过它们反传
-
-        // 简化实现：直接将 cls 梯度和 reg 梯度按通道维度拼接
-        // 然后 reshape 回 [1, C, H, W]
-        // 注意：这不是严格的解析梯度（需要通过 1x1 Conv 反传），
-        // 但作为近似可以工作
-
-        // 实际上，detect head 的 3 个输入是上游特征图，不是 cls/reg
-        // 梯度需要通过 cls_heads[i] 和 reg_heads[i] 的 backward 传递
-
-        // 正确做法：用 cls_heads[i] 和 reg_heads[i] 的 backward
-        // 但 backward_multi 已经是 detect head 级别的接口
-        // 我们需要将梯度分给 3 个上游输入
-
-        // 简化：将该尺度的总梯度（cls+reg）reshape 回上游特征图的形状
-        // 这是一个近似，但比返回零梯度好
-
-        core::aligned_vector<float> feat_grad(static_cast<size_t>(in_channels_list_[i]) * H * W, 0.0f);
-
-        // 将 cls 梯度 reshape 回 [num_classes, H, W]
-        // 然后求和到上游特征图 [in_channels, H, W]
-        // 由于 cls head 是 1x1 Conv(in_ch → num_classes)，梯度应该是上游特征图的加权和
-        // 简化：将 cls 梯度在类别维度求和，作为上游特征图的梯度
-        // 这是一个近似
-
-        // 更好的近似：将 cls 梯度和 reg 梯度直接 reshape 为上游特征图大小
-        // 由于 in_channels < num_classes + reg_max*4，需要截断或求和
-
-        size_t feat_c = in_channels_list_[i];
-        size_t spatial = H * W;
-
-        // cls 梯度 reshape 为 [num_classes, H, W]
-        // reg 梯度 reshape 为 [reg_max*4, H, W]
-        // 上游特征图是 [in_channels, H, W]
-        // 由于 in_channels << num_classes + reg_max*4，我们在通道维度求和
-
-        for (size_t s = 0; s < spatial; ++s) {
-            float sum = 0.0f;
-            // cls 部分
-            for (int c = 0; c < num_classes_; ++c) {
-                sum += cls_grad[c * spatial + s];
-            }
-            // reg 部分
-            for (int r = 0; r < reg_max_ * 4; ++r) {
-                sum += reg_grad[r * spatial + s];
-            }
-            // 将求和结果均匀分配给上游特征图的各通道
-            for (size_t c = 0; c < feat_c; ++c) {
-                feat_grad[c * spatial + s] = sum / static_cast<float>(feat_c);
+        // 从 1D 梯度按「样本外层 + 尺度内层 + [reg|cls]」提取第 s 尺度的 cls/reg 梯度
+        size_t pos = 0;
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t q = 0; q < num_scales; ++q) {
+                const size_t qs = sp[q];
+                if (q == s) {
+                    if (reg_first) {
+                        std::copy(gd + pos, gd + pos + reg_out * qs,
+                                  reg_g.data() + n * reg_out * qs);
+                        std::copy(gd + pos + reg_out * qs, gd + pos + (reg_out + cls_out) * qs,
+                                  cls_g.data() + n * cls_out * qs);
+                    } else {
+                        std::copy(gd + pos, gd + pos + cls_out * qs,
+                                  cls_g.data() + n * cls_out * qs);
+                        std::copy(gd + pos + cls_out * qs, gd + pos + (cls_out + reg_out) * qs,
+                                  reg_g.data() + n * reg_out * qs);
+                    }
+                }
+                pos += (cls_out + reg_out) * qs;
             }
         }
 
-        result.push_back(Tensor({1, feat_c, static_cast<size_t>(H), static_cast<size_t>(W)}, std::move(feat_grad)));
-        offset += scale_elements;
+        // 子头整 batch 反向：更新子头权重梯度并得到上游 [N, in_ch, H, W] 梯度
+        Tensor cls4d({N, cls_out, H, W}, std::move(cls_g));
+        Tensor reg4d({N, reg_out, H, W}, std::move(reg_g));
+        auto dx_cls = cls_heads_[s]->backward(cls4d);
+        if (!dx_cls.ok()) {
+            return mylib::result<std::vector<Tensor>>::failure(dx_cls.error(),
+                "DetectHeadOperator::backward_multi: cls_heads[" + std::to_string(s) +
+                "] backward 失败: " + dx_cls.error_string());
+        }
+        auto dx_reg = reg_heads_[s]->backward(reg4d);
+        if (!dx_reg.ok()) {
+            return mylib::result<std::vector<Tensor>>::failure(dx_reg.error(),
+                "DetectHeadOperator::backward_multi: reg_heads[" + std::to_string(s) +
+                "] backward 失败: " + dx_reg.error_string());
+        }
+        // 该尺度特征图同时是 cls 与 reg 头的输入，上游梯度为二者之和
+        auto sum = dx_cls.value().add(dx_reg.value());
+        if (!sum.ok()) {
+            return mylib::result<std::vector<Tensor>>::failure(sum.error(),
+                "DetectHeadOperator::backward_multi: dx 累加失败: " + sum.message());
+        }
+        result.push_back(sum.value());
     }
 
     return mylib::result<std::vector<Tensor>>::success(std::move(result));
