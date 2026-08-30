@@ -21,6 +21,7 @@
 #include <random>
 #include <functional>
 #include "mylib/result.hpp"
+#include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/basic/parameter.h"
 
 namespace AI::neural_network {
@@ -45,6 +46,29 @@ public:
 
     // 反向传播（回填内部参数梯度，返回输入侧梯度）
     virtual mylib::result<Tensor> backward(const Tensor& grad_output) = 0;
+
+    // ── 多输入契约（配置驱动，消灭训练代码的 dynamic_cast 类型特化）──
+    // 多输入前向：默认退化为单输入前向（取第一个输入）。多输入算子 override。
+    virtual mylib::result<Tensor> forward_multi(const std::vector<Tensor>& inputs) {
+        if (inputs.empty()) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::invalid_argument,
+                "OperatorBase::forward_multi: 输入为空");
+        }
+        return forward(inputs[0]);
+    }
+
+    // 多输出反向：默认退化为单输入反向，返回单元素梯度序列。多输入算子 override。
+    // 返回序列与 forward_multi 的输入顺序一一对应，供上游梯度分发。
+    virtual mylib::result<std::vector<Tensor>> backward_multi(const Tensor& grad_output) {
+        auto g = backward(grad_output);
+        if (!g.ok()) {
+            return mylib::result<std::vector<Tensor>>::failure(g.error(), g.message());
+        }
+        std::vector<Tensor> out;
+        out.push_back(g.value());
+        return mylib::result<std::vector<Tensor>>::success(std::move(out));
+    }
 
     // 参数统一访问：可训练参数列表（含权重+偏置）
     virtual const std::vector<Parameter*>& parameters() = 0;

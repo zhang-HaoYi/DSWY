@@ -287,40 +287,15 @@ mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
                 }
             });
         } else {
-            // 多输入：尝试 forward_multi（Concat, DetectHead 等）
-            bool is_concat = (dynamic_cast<operators::ConcatOperator*>(op.get()) != nullptr);
-            bool is_detect = (dynamic_cast<operators::DetectHeadOperator*>(op.get()) != nullptr);
-
-            if (is_concat) {
-                auto concat_ptr = std::static_pointer_cast<operators::ConcatOperator>(op);
-                node->set_prepare_fn([router_ptr, concat_ptr, node_name, deps](int) {
-                    std::vector<Tensor> inputs = router_ptr->get_multi(deps);
-                    auto fwd_result = concat_ptr->forward_multi(inputs);
-                    if (fwd_result.ok()) {
-                        router_ptr->store(node_name, fwd_result.value());
-                    }
-                });
-            } else if (is_detect) {
-                auto detect_ptr = std::static_pointer_cast<operators::DetectHeadOperator>(op);
-                node->set_prepare_fn([router_ptr, detect_ptr, node_name, deps](int) {
-                    std::vector<Tensor> inputs = router_ptr->get_multi(deps);
-                    auto fwd_result = detect_ptr->forward_multi(inputs);
-                    if (fwd_result.ok()) {
-                        router_ptr->store(node_name, fwd_result.value());
-                    }
-                });
-            } else {
-                // 其他多输入算子：取第一个输入使用 forward
-                node->set_prepare_fn([router_ptr, op, node_name, deps](int) {
-                    if (!deps.empty()) {
-                        const Tensor& input = router_ptr->get(deps[0]);
-                        auto fwd_result = op->forward(input);
-                        if (fwd_result.ok()) {
-                            router_ptr->store(node_name, fwd_result.value());
-                        }
-                    }
-                });
-            }
+            // 多输入：统一走 forward_multi（基类默认对单输入算子退化为 forward(inputs[0])）
+            // 配置驱动：不再用 dynamic_cast 按具体类型特化，算子显式声明多输入能力
+            node->set_prepare_fn([router_ptr, op, node_name, deps](int) {
+                std::vector<Tensor> inputs = router_ptr->get_multi(deps);
+                auto fwd_result = op->forward_multi(inputs);
+                if (fwd_result.ok()) {
+                    router_ptr->store(node_name, fwd_result.value());
+                }
+            });
         }
 
         result->scheduler->add_node(node);

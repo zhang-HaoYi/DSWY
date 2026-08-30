@@ -224,7 +224,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         }
                         fwd_input = dag_state_->dag->router.get(deps[0]);
                     } else {
-                        // 多输入：从 router 取多个，尝试 forward_multi
+                        // 多输入：统一走 forward_multi
+                        // （基类默认对单输入算子退化为 forward(inputs[0])，Concat/DetectHead override）
                         std::vector<Tensor> multi_inputs;
                         for (auto& d : deps) {
                             if (!dag_state_->dag->router.has(d)) {
@@ -233,37 +234,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             }
                             multi_inputs.push_back(dag_state_->dag->router.get(d));
                         }
-                        // Concat / DetectHead 等多输入算子
-                        if (auto* concat = dynamic_cast<operators::ConcatOperator*>(op.get())) {
-                            // 临时诊断：打印 concat 输入形状
-                            for (size_t di = 0; di < deps.size(); ++di) {
-                                const auto& t = multi_inputs[di];
-                                fprintf(stderr, "concat '%s' input[%zu]='%s' shape=", op_name.c_str(), di, deps[di].c_str());
-                                for (size_t d = 0; d < t.ndim(); ++d) {
-                                    if (d > 0) fprintf(stderr, "x");
-                                    fprintf(stderr, "%zu", t.dim(d));
-                                }
-                                fprintf(stderr, "\n");
-                            }
-                            auto r = concat->forward_multi(multi_inputs);
-                            if (!r.ok()) {
-                                result.message = "DAGTrainer::run: " + op_name + " forward 失败: " + r.message();
-                                return mylib::result<TrainResult>::success(std::move(result));
-                            }
-                            dag_state_->dag->router.store(op_name, r.value());
-                            continue;
+                        auto r = op->forward_multi(multi_inputs);
+                        if (!r.ok()) {
+                            result.message = "DAGTrainer::run: " + op_name + " forward 失败: " + r.message();
+                            return mylib::result<TrainResult>::success(std::move(result));
                         }
-                        if (auto* detect = dynamic_cast<operators::DetectHeadOperator*>(op.get())) {
-                            auto r = detect->forward_multi(multi_inputs);
-                            if (!r.ok()) {
-                                result.message = "DAGTrainer::run: " + op_name + " forward 失败: " + r.message();
-                                return mylib::result<TrainResult>::success(std::move(result));
-                            }
-                            dag_state_->dag->router.store(op_name, r.value());
-                            continue;
-                        }
-                        // 其他多输入：取第一个（降级为单输入）
-                        fwd_input = std::move(multi_inputs[0]);
+                        dag_state_->dag->router.store(op_name, r.value());
+                        continue;
                     }
 
                     auto fwd = op->forward(fwd_input);
@@ -325,77 +302,32 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     }
                     const Tensor& grad_in = dag_state_->grad_router.get(op_name);
 
-                    auto bwd = op->backward(grad_in);
-                    if (!bwd.ok()) {
-                        result.message = "DAGTrainer::run: " + op_name + " 反向传播失败（" + bwd.message() + "）";
+                    // 统一走 backward_multi：对单输入算子基类默认退化为 backward 单元素，
+                    // Concat/DetectHead override 返回各输入梯度；按输入顺序分发给上游依赖。
+                    auto multi_bwd = op->backward_multi(grad_in);
+                    if (!multi_bwd.ok()) {
+                        result.message = "DAGTrainer::run: " + op_name + " 反向传播失败（" + multi_bwd.message() + "）";
                         return mylib::result<TrainResult>::success(std::move(result));
                     }
 
-                    // Concat 多输入：用 backward_multi 正确分割梯度
-                    if (auto* concat = dynamic_cast<operators::ConcatOperator*>(op.get())) {
-                        auto multi_bwd = concat->backward_multi(grad_in);
-                        if (multi_bwd.ok()) {
-                            // 获取该节点的所有输入依赖（上游节点）
-                            auto upstream_deps = runtime::DAGBuilder::get_dependencies(
-                                op_name, dag_state_->connections);
-                            // 将分割后的梯度分别存给对应上游
-                            size_t n_parts = std::min(multi_bwd.value().size(), upstream_deps.size());
-                            for (size_t pi = 0; pi < n_parts; ++pi) {
-                                const std::string& upstream_name = upstream_deps[pi];
-                                if (dag_state_->grad_router.has(upstream_name)) {
-                                    auto add_r = dag_state_->grad_router.get(upstream_name).add(multi_bwd.value()[pi]);
-                                    if (add_r.ok()) {
-                                        dag_state_->grad_router.store(upstream_name, add_r.value());
-                                    }
-                                } else {
-                                    dag_state_->grad_router.store(upstream_name, multi_bwd.value()[pi]);
-                                }
+                    // 该节点输入端的梯度须分发给其依赖上游
+                    // （get_dependencies 与 forward_multi 的输入顺序一致）
+                    auto upstream_deps = runtime::DAGBuilder::get_dependencies(
+                        op_name, dag_state_->connections);
+                    size_t n_parts = std::min(multi_bwd.value().size(), upstream_deps.size());
+                    for (size_t pi = 0; pi < n_parts; ++pi) {
+                        const std::string& upstream_name = upstream_deps[pi];
+                        if (dag_state_->grad_router.has(upstream_name)) {
+                            auto add_r = dag_state_->grad_router.get(upstream_name).add(multi_bwd.value()[pi]);
+                            if (add_r.ok()) {
+                                dag_state_->grad_router.store(upstream_name, add_r.value());
                             }
-                            continue;  // 已处理完梯度分发，跳过下面的通用逻辑
+                        } else {
+                            dag_state_->grad_router.store(upstream_name, multi_bwd.value()[pi]);
                         }
                     }
 
-                    // DetectHead 多输入：用 backward_multi 将 1D 梯度拆分回各尺度特征图
-                    if (auto* detect = dynamic_cast<operators::DetectHeadOperator*>(op.get())) {
-                        auto multi_bwd = detect->backward_multi(grad_in);
-                        if (multi_bwd.ok()) {
-                            auto upstream_deps = runtime::DAGBuilder::get_dependencies(
-                                op_name, dag_state_->connections);
-                            size_t n_parts = std::min(multi_bwd.value().size(), upstream_deps.size());
-                            for (size_t pi = 0; pi < n_parts; ++pi) {
-                                const std::string& upstream_name = upstream_deps[pi];
-                                if (dag_state_->grad_router.has(upstream_name)) {
-                                    auto add_r = dag_state_->grad_router.get(upstream_name).add(multi_bwd.value()[pi]);
-                                    if (add_r.ok()) {
-                                        dag_state_->grad_router.store(upstream_name, add_r.value());
-                                    }
-                                } else {
-                                    dag_state_->grad_router.store(upstream_name, multi_bwd.value()[pi]);
-                                }
-                            }
-                            continue;
-                        }
-                    }
-
-                    // 将梯度存入路由表，供上游节点使用
-                    // 查找该节点的所有输入连接（我依赖谁 → 谁是我的上游）
-                    // conn.to == op_name 表示 op_name 依赖 conn.from（上游）
-                    // bwd 是 op_name 输入端的梯度，应存给 conn.from（上游）
-                    for (auto& conn : dag_state_->connections) {
-                        if (conn.to == op_name) {
-                            const std::string& upstream_name = conn.from;
-                            if (dag_state_->grad_router.has(upstream_name)) {
-                                auto add_r = dag_state_->grad_router.get(upstream_name).add(bwd.value());
-                                if (add_r.ok()) {
-                                    dag_state_->grad_router.store(upstream_name, add_r.value());
-                                }
-                            } else {
-                                dag_state_->grad_router.store(upstream_name, bwd.value());
-                            }
-                        }
-                    }
-
-                    // 如果是输入节点（无 from 连接），梯度不回传（输入层不训练）
+                    // 输入节点（无上游依赖）梯度自然不回传（输入层不训练）
                 }
             }
 

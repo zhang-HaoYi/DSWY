@@ -36,13 +36,13 @@ public:
     mylib::result<Tensor> forward(const Tensor& input) override;
 
     // 多输入前向传播：沿 dim 拼接多个输入张量
-    mylib::result<Tensor> forward_multi(const std::vector<Tensor>& inputs);
+    mylib::result<Tensor> forward_multi(const std::vector<Tensor>& inputs) override;
 
     // 反向传播：按原尺寸沿 dim split 梯度（返回第一个输入的梯度）
     mylib::result<Tensor> backward(const Tensor& grad_output) override;
 
     // 多输出反向传播：按原尺寸沿 dim split 梯度，返回所有输入的梯度
-    mylib::result<std::vector<Tensor>> backward_multi(const Tensor& grad_output);
+    mylib::result<std::vector<Tensor>> backward_multi(const Tensor& grad_output) override;
 
     // 参数列表（concat 无参数，返回空）
     const std::vector<Parameter*>& parameters() override;

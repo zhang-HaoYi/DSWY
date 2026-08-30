@@ -35,13 +35,13 @@ public:
     mylib::result<Tensor> forward(const Tensor& input) override;
 
     // 多输入前向：训练模式，返回所有尺度的 cls/reg 原始 logits
-    mylib::result<Tensor> forward_multi(const std::vector<Tensor>& inputs);
+    mylib::result<Tensor> forward_multi(const std::vector<Tensor>& inputs) override;
 
     // 反向传播：简化版不实现（梯度由 Trainer 处理）
     mylib::result<Tensor> backward(const Tensor& grad_output) override;
 
     // 反向传播多输入：将 1D flat 梯度拆分回各尺度特征图的 4D 梯度
-    mylib::result<std::vector<Tensor>> backward_multi(const Tensor& grad_output);
+    mylib::result<std::vector<Tensor>> backward_multi(const Tensor& grad_output) override;
 
     // 算子类型
     std::string type() const override;
