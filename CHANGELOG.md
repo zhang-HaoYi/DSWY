@@ -15,10 +15,15 @@
 
 - **算子多输入契约**（`core/operator.h`）：`OperatorBase` 新增非纯虚 `forward_multi(vector<Tensor>)`（默认退化为 `forward(inputs[0])`）与 `backward_multi(Tensor)`（默认退化为 `backward` 单元素序列），从基类确立配置驱动的多输入协议
 - **Concat / DetectHead 显式 `override`**（`operators/concat_operator.h`、`operators/detect_head_operator.h`）其多输入前向/反向
-- **取消训练代码类型特化**：`DAGBuilder::build` 的 prepare_fn 与 `DAGTrainer::run` 前向/反向，由 `dynamic_cast` 分派统一改为 `forward_multi` / `backward_multi`《多态调用；删除 Concat/DetectHead 的临时形状诊断 `fprintf`
+- **取消训练代码类型特化**：`DAGBuilder::build` 的 prepare_fn 与 `DAGTrainer::run` 前向/反向，由 `dynamic_cast` 分派统一改为 `forward_multi` / `backward_multi` 多态调用；删除 Concat/DetectHead 的临时形状诊断 `fprintf`
 - **方案文档**：新增 `docs/开发手册/ai/neural_network/11_yolov8_4d_config_driven.md`（Phase0-4 实施蓝图，含配置 schema 增量）
 
 > 注：`test_dag_trainer` 的 `multi_epoch_loss_recorded` 为**基线既有崩溃**（0xC0000005；已通过 stash 对照基线确认，与本次改动无关），待独立修复。
+
+**Changed（backbone 复合算子 4D 化，YOLOv8 端到端跑通）**
+
+- **C2f / SPPF 复合算子 4D 化**（`operators/c2f_operator.{h,cpp}`、`operators/sppf_operator.{h,cpp}`）：backward 缓存由「单样本 3D」改为整批 4D，forward 整批 `[N,C,H,W]` 走子算子链，补全 shortcut 恒等分支梯度与 SPPF 多级池化梯度累加，`sanitize_grad` 做 NaN/inf 置 0
+- **验收**：`test_yolov8_real_train` 端到端跑通（`ok=true`，10 轮 loss 27.571→26.842 收敛，4 tests 全过），修复原 `Conv2dOperator::backward: 3D 梯度形状不匹配`
 
 ---
 
