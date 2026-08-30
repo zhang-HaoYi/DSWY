@@ -25,6 +25,8 @@
 - **C2f / SPPF 复合算子 4D 化**（`operators/c2f_operator.{h,cpp}`、`operators/sppf_operator.{h,cpp}`）：backward 缓存由「单样本 3D」改为整批 4D，forward 整批 `[N,C,H,W]` 走子算子链，补全 shortcut 恒等分支梯度与 SPPF 多级池化梯度累加，`sanitize_grad` 做 NaN/inf 置 0
 - **验收**：`test_yolov8_real_train` 端到端跑通（`ok=true`，10 轮 loss 27.571→26.842 收敛，4 tests 全过），修复原 `Conv2dOperator::backward: 3D 梯度形状不匹配`
 - **Yolov8Loss CIoU 完整解析梯度**（`src/AI/neural_network/loss/yolov8_loss.cpp`）：由简化近似替换为移植自旧分支 `detect_head::ciou_loss` 的完整梯度（IoU 项 + 中心距离最小外接矩形对角线全导数 + 形状惩罚项 d(alpha·v)），NaN/inf 置 0（Phase3 部分1）
+- **Yolov8Loss DFL 真值损失梯度**（同上）：替换占位 `+=0.1`，对每个正样本回归分布施加到 GT 偏移的 Cross-Entropy（含 `dfl_true_grad` helper，梯度 = softmax 概率 − 目标分布），with_grad 写回 reg 分布梯度（Phase3 部分2）
+- **注**：当前 `test_yolov8_real_train`（1 图 1 框）在贪心 IoU 分配下无正样本（num_pos=0），故 CIoU/DFL 分支未被触发、loss 全来自负样本 cls；需接入 Task-Aligned 分配（Phase3 部分3）后才启用 box/DFL 训练
 
 ---
 
