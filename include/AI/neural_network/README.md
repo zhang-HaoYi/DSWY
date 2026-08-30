@@ -14,6 +14,7 @@
 - **训练/推理框架**：Optimizer/LRScheduler/DataLoader/InferenceEngine DAG 模式+DFL decode+NMS
 - **版本路由与运行时调度**、GEMM 优化与 CPU 能力检测
 - **YOLOv8 预设**：yolov8n/s/m/l/x 五种规模的 JSON 配置（含 connections）
+- **内存对齐**：运行时动态对齐分配器（AVX-512=64B, AVX2=32B, SSE=16B），Tensor 全面使用 `aligned_vector<float>`
 
 开发手册见 [docs/开发手册/ai/neural_network/](../../../docs/开发手册/ai/neural_network/)。
 
@@ -22,12 +23,13 @@
 ```
 AI/neural_network/
 ├── core/                        # 核心接口
-│   ├── tensor.h                 # 张量（含 grad_ 梯度、reshape/flatten、逐元素/归约运算）
+│   ├── tensor.h                 # 张量（aligned_vector<float> 动态对齐存储，含 grad_、reshape/flatten、逐元素/归约运算）
 │   ├── operator.h               # 算子基类（有状态可训练契约）
 │   ├── network.h                # 网络接口
 │   ├── loss.h                   # 损失函数基类（含 format_loss）
 │   ├── config.h                 # 配置结构（含 connections + input_index）
-│   └── gemm.h / cpu_dispatch.h  # GEMM 实现与 CPU 指令集自动路由
+│   ├── aligned_allocator.h      # 运行时动态对齐分配器（AVX-512=64B / AVX2=32B / SSE=16B）
+│   └── gemm.h / cpu_dispatch.h  # GEMM 实现与 CPU 指令集自动路由（纯运行时，无条件编译）
 ├── basic/
 │   ├── parameter.h              # 可训练参数容器（权重 + 梯度）
 │   └── basic_network.h          # 基础网络实现
@@ -64,7 +66,7 @@ AI/neural_network/
 ├── data/                        # 数据加载
 │   ├── dataset.h                # Dataset / Sample / Batch / DataLoader
 │   ├── ndjson_dataset.h         # NDJSON 文本数据集
-│   ├── detect_dataset.h         # 检测数据集（COCO 多框 target [N,5]）
+│   ├── detect_dataset.h         # 检测数据集（OpenCV 流式加载 + LRU 缓存 + YOLOv8 letterbox + split 过滤）
 │   └── ndjson_converter.h       # NDJSON → COCO 格式转换
 ├── inference/
 │   └── inference_engine.h       # 推理引擎（线性链 + DAG 模式 + DFL decode + NMS）
@@ -77,6 +79,16 @@ AI/neural_network/
     ├── version_router.h / model_handler.h / v1_handler.h / v2_handler.h
     └── checkpoint_io.h          # JSON / YAML / ONNX 三格式检查点
 ```
+
+## GEMM 架构
+
+所有 SIMD 实现（SSE/AVX2/AVX-512）始终编译，无条件编译守卫。`CPUDispatch::init()` 在网络初始化时检测 CPU 指令集并缓存最佳路径，每次 GEMM 调用直接路由到对应实现：
+
+```
+AVX-512 (64B对齐, 8×16微核) → AVX2+FMA (32B对齐, 4×8微核) → SSE (16B对齐, 2×4微核) → NAIVE (标量)
+```
+
+内存对齐由 `aligned_allocator` 在运行时动态设置（`current_alignment()`），确保 GEMM 微核的 `_mm*_load_ps` 对齐 fast path 被命中。
 
 ## 配置驱动架构
 
