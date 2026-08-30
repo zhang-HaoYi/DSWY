@@ -24,6 +24,7 @@
 
 - **C2f / SPPF 复合算子 4D 化**（`operators/c2f_operator.{h,cpp}`、`operators/sppf_operator.{h,cpp}`）：backward 缓存由「单样本 3D」改为整批 4D，forward 整批 `[N,C,H,W]` 走子算子链，补全 shortcut 恒等分支梯度与 SPPF 多级池化梯度累加，`sanitize_grad` 做 NaN/inf 置 0
 - **验收**：`test_yolov8_real_train` 端到端跑通（`ok=true`，10 轮 loss 27.571→26.842 收敛，4 tests 全过），修复原 `Conv2dOperator::backward: 3D 梯度形状不匹配`
+- **Yolov8Loss CIoU 完整解析梯度**（`src/AI/neural_network/loss/yolov8_loss.cpp`）：由简化近似替换为移植自旧分支 `detect_head::ciou_loss` 的完整梯度（IoU 项 + 中心距离最小外接矩形对角线全导数 + 形状惩罚项 d(alpha·v)），NaN/inf 置 0（Phase3 部分1）
 
 ---
 
