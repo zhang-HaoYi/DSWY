@@ -115,46 +115,105 @@ float ciou_forward(float px, float py, float pw, float ph,
     return 1.0f-(iou-d2/std::max(cd,eps)-alpha*v);
 }
 
-// CIoU 解析梯度 w.r.t. (px, py, pw, ph)
+// CIoU 完整解析梯度 w.r.t. (px, py, pw, ph)
+// 移植自旧分支 AI::network::compatible::yolov8 detect_head::ciou_loss（生产验证）。
+// 包含 IoU 项、中心距离项（含最小外接矩形对角线的全导数）与形状惩罚项 d(alpha*v)。
 void ciou_grad(float px, float py, float pw, float ph,
                float tx, float ty, float tw, float th,
                float& gpx, float& gpy, float& gpw, float& gph) {
     const float eps = 1e-7f;
-    float px1=px-pw/2, py1=py-ph/2, px2=px+pw/2, py2=py+ph/2;
-    float tx1=tx-tw/2, ty1=ty-th/2, tx2=tx+tw/2, ty2=ty+th/2;
-    float ix1=std::max(px1,tx1), iy1=std::max(py1,ty1);
-    float ix2=std::min(px2,tx2), iy2=std::min(py2,ty2);
-    float iw=std::max(0.0f,ix2-ix1), ih=std::max(0.0f,iy2-iy1);
-    float inter=iw*ih;
-    float ap=std::max(pw*ph,eps), at=tw*th;
-    float ua=ap+at-inter;
-    float iou=inter/std::max(ua,eps);
 
-    // dIoU/d(px,py,pw,ph) — 简化近似
-    float diou_dpx1 = (px1<tx1)?-ih:0.0f, diou_dpx2 = (px2>tx2)?ih:0.0f;
-    float diou_dpy1 = (py1<ty1)?-iw:0.0f, diou_dpy2 = (py2>ty2)?iw:0.0f;
-    float diou_dcx = diou_dpx1+diou_dpx2, diou_dcy = diou_dpy1+diou_dpy2;
-    float diou_dw = (diou_dpx2-diou_dpx1)*0.5f, diou_dh = (diou_dpy2-diou_dpy1)*0.5f;
-    float inv_u = 1.0f/std::max(ua*ua,eps);
-    float giou_dcx = -diou_dcx*inv_u, giou_dcy = -diou_dcy*inv_u;
-    float giou_dw = -diou_dw*inv_u, giou_dh = -diou_dh*inv_u;
+    float p_x1 = px - pw / 2.0f, p_y1 = py - ph / 2.0f;
+    float p_x2 = px + pw / 2.0f, p_y2 = py + ph / 2.0f;
+    float t_x1 = tx - tw / 2.0f, t_y1 = ty - th / 2.0f;
+    float t_x2 = tx + tw / 2.0f, t_y2 = ty + th / 2.0f;
 
-    float cx1=std::min(px1,tx1), cy1=std::min(py1,ty1);
-    float cx2=std::max(px2,tx2), cy2=std::max(py2,ty2);
-    float cd=(cx2-cx1)*(cx2-cx1)+(cy2-cy1)*(cy2-cy1);
-    float d2=(px-tx)*(px-tx)+(py-ty)*(py-ty);
-    float v=4.0f/(3.14159265f*3.14159265f)*
-            std::pow(std::atan(tw/std::max(th,eps))-std::atan(pw/std::max(ph,eps)),2.0f);
-    float alpha=v/std::max(1.0f-iou+v,eps);
+    float i_x1 = std::max(p_x1, t_x1), i_y1 = std::max(p_y1, t_y1);
+    float i_x2 = std::min(p_x2, t_x2), i_y2 = std::min(p_y2, t_y2);
+    float inter_w = std::max(0.0f, i_x2 - i_x1), inter_h = std::max(0.0f, i_y2 - i_y1);
+    float inter = inter_w * inter_h;
+    float p_area = std::max(pw * ph, eps), t_area = tw * th;
+    float union_area = p_area + t_area - inter;
+    float iou = inter / std::max(union_area, eps);
 
-    // d(-d2/cd)/d(px) = -2*(px-tx)/cd
-    float dd2_dpx=2.0f*(px-tx), dd2_dpy=2.0f*(py-ty);
-    // d(-alpha*v)/d(pw,ph) — 简化忽略
+    float c_x1 = std::min(p_x1, t_x1), c_y1 = std::min(p_y1, t_y1);
+    float c_x2 = std::max(p_x2, t_x2), c_y2 = std::max(p_y2, t_y2);
+    float c_w = std::max(c_x2 - c_x1, eps), c_h = std::max(c_y2 - c_y1, eps);
+    float c_diag = c_w * c_w + c_h * c_h;
+    float d2 = (px - tx) * (px - tx) + (py - ty) * (py - ty);
+    float v = 4.0f / (3.14159265f * 3.14159265f) *
+              std::pow(std::atan(tw / std::max(th, eps)) - std::atan(pw / std::max(ph, eps)), 2.0f);
+    float alpha = v / std::max(1.0f - iou + v, eps);
 
-    gpx = giou_dcx - dd2_dpx/std::max(cd,eps);
-    gpy = giou_dcy - dd2_dpy/std::max(cd,eps);
-    gpw = giou_dw;
-    gph = giou_dh;
+    // ── IoU 项梯度 ──
+    float inv_union = 1.0f / std::max(union_area, eps);
+    float iou_grad_factor = inv_union * inv_union;
+    float diou_dpx1 = (p_x1 < t_x1) ? -inter_h : 0.0f;
+    float diou_dpx2 = (p_x2 > t_x2) ?  inter_h : 0.0f;
+    float diou_dpy1 = (p_y1 < t_y1) ? -inter_w : 0.0f;
+    float diou_dpy2 = (p_y2 > t_y2) ?  inter_w : 0.0f;
+    float diou_dcx = diou_dpx1 + diou_dpx2;
+    float diou_dcy = diou_dpy1 + diou_dpy2;
+    float diou_dw = (diou_dpx2 - diou_dpx1) * 0.5f;
+    float diou_dh = (diou_dpy2 - diou_dpy1) * 0.5f;
+    float giou_dcx = -diou_dcx * iou_grad_factor;
+    float giou_dcy = -diou_dcy * iou_grad_factor;
+    float giou_dw  = -diou_dw  * iou_grad_factor;
+    float giou_dh  = -diou_dh  * iou_grad_factor;
+
+    // ── 中心距离项 d(-d2/c_diag) 的全导数（对 cx/cy/w/h）──
+    float dcw_dpx1 = (p_x1 < t_x1) ? -1.0f : 0.0f;
+    float dcw_dpx2 = (p_x2 > t_x2) ? 1.0f : 0.0f;
+    float dch_dpy1 = (p_y1 < t_y1) ? -1.0f : 0.0f;
+    float dch_dpy2 = (p_y2 > t_y2) ? 1.0f : 0.0f;
+    float dc2_dpx1 = 2.0f * c_w * dcw_dpx1;
+    float dc2_dpx2 = 2.0f * c_w * dcw_dpx2;
+    float dc2_dpy1 = 2.0f * c_h * dch_dpy1;
+    float dc2_dpy2 = 2.0f * c_h * dch_dpy2;
+    float dc2_dcx = dc2_dpx1 + dc2_dpx2;
+    float dc2_dcy = dc2_dpy1 + dc2_dpy2;
+    float dc2_dw = (dc2_dpx2 - dc2_dpx1) * 0.5f;
+    float dc2_dh = (dc2_dpy2 - dc2_dpy1) * 0.5f;
+
+    float dd2_dcx = 2.0f * (px - tx);
+    float dd2_dcy = 2.0f * (py - ty);
+    float inv_c2 = 1.0f / std::max(c_diag, eps);
+    float d2_over_c4 = d2 * inv_c2 * inv_c2;
+    float dd2c2_dcx = dd2_dcx * inv_c2 - d2_over_c4 * dc2_dcx;
+    float dd2c2_dcy = dd2_dcy * inv_c2 - d2_over_c4 * dc2_dcy;
+    float dd2c2_dw = -d2_over_c4 * dc2_dw;
+    float dd2c2_dh = -d2_over_c4 * dc2_dh;
+
+    // ── 形状惩罚项 d(alpha*v) 对 (pw, ph) ──
+    float atan_t = std::atan2(tw, th);
+    float atan_p = std::atan2(pw, ph);
+    float theta_diff = atan_p - atan_t;
+    float two_div_pi2 = 2.0f / (3.14159265f * 3.14159265f);
+    float div_w2h2 = 1.0f / std::max(pw * pw + ph * ph, eps);
+    float dv_dw = 2.0f * two_div_pi2 * theta_diff * ph * div_w2h2;
+    float dv_dh = -2.0f * two_div_pi2 * theta_diff * pw * div_w2h2;
+    float one_m_iou = std::max(1.0f - iou, 0.0f);
+    float alpha_denom = std::max(one_m_iou + v, eps);
+    float alpha_denom2 = alpha_denom * alpha_denom;
+    float dalpha_dw = dv_dw * one_m_iou / alpha_denom2;
+    float dalpha_dh = dv_dh * one_m_iou / alpha_denom2;
+    float dav_dw = alpha * dv_dw + v * dalpha_dw;
+    float dav_dh = alpha * dv_dh + v * dalpha_dh;
+
+    // ── 汇总（loss = 1 - CIoU，符号已在变量名中含负）──
+    gpx = giou_dcx + dd2c2_dcx;
+    gpy = giou_dcy + dd2c2_dcy;
+    gpw = giou_dw + dd2c2_dw + dav_dw;
+    gph = giou_dh + dd2c2_dh + dav_dh;
+
+    gpx = std::max(-100.0f, std::min(100.0f, gpx));
+    gpy = std::max(-100.0f, std::min(100.0f, gpy));
+    gpw = std::max(-100.0f, std::min(100.0f, gpw));
+    gph = std::max(-100.0f, std::min(100.0f, gph));
+    if (!std::isfinite(gpx)) gpx = 0.0f;
+    if (!std::isfinite(gpy)) gpy = 0.0f;
+    if (!std::isfinite(gpw)) gpw = 0.0f;
+    if (!std::isfinite(gph)) gph = 0.0f;
 }
 
 // DFL 反向：给定 d_decoded（对 decoded value 的梯度），计算 d_reg（对 reg 分布的梯度）
