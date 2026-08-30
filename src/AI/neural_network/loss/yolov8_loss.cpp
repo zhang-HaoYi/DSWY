@@ -240,6 +240,34 @@ void dfl_backward(const float* reg, int reg_max, float d_decoded, float* d_reg) 
     }
 }
 
+// DFL 真值损失（对回归分布施加到目标连续位置 target 的 Cross-Entropy）
+// 返回损失并填充 out_grad（CE 解析梯度 = softmax 概率 - 目标分布）
+float dfl_true_grad(const float* pred, int reg_max, float target, float* out_grad) {
+    float max_val = pred[0];
+    for (int i = 1; i < reg_max; ++i) if (pred[i] > max_val) max_val = pred[i];
+    float sum = 0.0f;
+    float probs[64];
+    for (int i = 0; i < reg_max; ++i) { probs[i] = std::exp(pred[i] - max_val); sum += probs[i]; }
+    for (int i = 0; i < reg_max; ++i) probs[i] /= std::max(sum, 1e-10f);
+
+    int tl = static_cast<int>(std::floor(target));
+    int tr = std::min(tl + 1, reg_max - 1);
+    tl = std::max(0, std::min(tl, reg_max - 1));
+    float r = target - tl;
+
+    float loss = -((1.0f - r) * std::log(std::max(probs[tl], 1e-10f)) +
+                   r * std::log(std::max(probs[tr], 1e-10f)));
+    for (int i = 0; i < reg_max; ++i) {
+        float tp = 0.0f;
+        if (i == tl) tp += (1.0f - r);
+        if (i == tr) tp += r;
+        out_grad[i] = probs[i] - tp;
+        if (!std::isfinite(out_grad[i])) out_grad[i] = 0.0f;
+    }
+    if (!std::isfinite(loss)) loss = 0.0f;
+    return loss;
+}
+
 // 从 (l,t,r,b) 转 (cx,cy,w,h) 的雅可比
 // cx = anchor_cx + (r-l)/2 - l + l → cx = anchor_cx + (r-l)/2
 // 实际: x1 = cx_a - l, y1 = cy_a - t, x2 = cx_a + r, y2 = cy_a + b
@@ -390,7 +418,23 @@ float Yolov8Loss::compute_loss_impl(
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
             }
-            dfl_loss += 0.1f; // 占位
+            // ── DFL 真值损失（对回归分布施加到 GT 偏移的 CE，替换占位）──
+            size_t chw = static_cast<size_t>(scale_sizes_[a.scale_idx].first) *
+                         scale_sizes_[a.scale_idx].second;
+            core::aligned_vector<float> reg_dist2(static_cast<size_t>(reg_max_ * 4));
+            for (int r = 0; r < reg_max_ * 4; ++r) {
+                size_t ridx = a.reg_off + static_cast<size_t>(r) * chw;
+                reg_dist2[r] = (ridx < pred_size) ? pred_data[ridx] : 0.0f;
+            }
+            float dfl_gt2[4] = { a.cx - gts[gi].x1, a.cy - gts[gi].y1,
+                                 gts[gi].x2 - a.cx, gts[gi].y2 - a.cy };
+            float dg2[64];
+            for (int coord = 0; coord < 4; ++coord) {
+                float target_pos = std::max(0.0f, std::min(static_cast<float>(reg_max_ - 1),
+                                                           dfl_gt2[coord]));
+                dfl_loss += dfl_true_grad(reg_dist2.data() + coord * reg_max_, reg_max_,
+                                          target_pos, dg2);
+            }
         } else {
             for (int c = 0; c < num_classes_; ++c) {
                 float p = sigmoid(cls_scores[ai][c]);
@@ -560,7 +604,23 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                     grad_out[idx] += cls_weight_ * d_cls;
             }
 
-            dfl_loss += 0.1f;
+            // ── DFL 真值损失 + 梯度（对回归分布施加到 GT 偏移的 CE，替换占位）──
+            // GT 偏移 = 相对该 anchor 中心的 (l,t,r,b)
+            float dfl_gt[4] = { a.cx - gts[gi].x1, a.cy - gts[gi].y1,
+                                gts[gi].x2 - a.cx, gts[gi].y2 - a.cy };
+            for (int coord = 0; coord < 4; ++coord) {
+                float target_pos = std::max(0.0f, std::min(static_cast<float>(reg_max_ - 1),
+                                                           dfl_gt[coord]));
+                float d_reg2[64];
+                float dfl_v = dfl_true_grad(reg_dist.data() + coord * reg_max_, reg_max_,
+                                            target_pos, d_reg2);
+                dfl_loss += dfl_v;
+                for (int j = 0; j < reg_max_; ++j) {
+                    size_t idx = a.reg_off + static_cast<size_t>(coord * reg_max_ + j) * H_W;
+                    if (idx < pred_size)
+                        grad_out[idx] += dfl_weight_ * d_reg2[j] / num_pos;
+                }
+            }
         } else {
             // 负样本：BCE(target=0)
             for (int c = 0; c < num_classes_; ++c) {
