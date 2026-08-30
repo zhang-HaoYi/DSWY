@@ -1,19 +1,17 @@
 // task_aligned_assigner.cpp - Task-Aligned 目标分配器实现
-// 基于 Task-Aligned Assigner（TOOD / RTMDet）的分配策略
+// 语义对齐旧分支 AI::network::compatible::yolov8::task_aligned_assigner（生产验证）
 //
 // 分配流程：
-// 1. 展平所有 batch 预测框/分数
-// 2. 对每个 GT，计算与所有 anchor 的 IoU 和分类分数
-// 3. 匹配分数 = score^alpha * IoU^beta
-// 4. 降序排序，选取 topk 个正样本
-// 5. 未被选中的 anchor 标记为负样本（class_id = -1）
+// 1. 对每个 (anchor, GT) 计算 IoU：align = sigmoid(score)^α × IoU^β
+// 2. anchor 网格中心落在 GT 内的候选才参与分配（select_candidates_in_gts）
+// 3. 每个 GT 按对齐度降序选取 topk 个正样本（先到先得，高对齐优先）
+// 4. 正样本 soft 标签按该 GT 的最大对齐度归一化到 [0,1]
+// 5. 未被分配者标记负样本（class_id = -1，score = 0）
 
 #include "AI/neural_network/training/task_aligned_assigner.h"
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
-#include <numeric>
 
 namespace AI::neural_network::training {
 
@@ -22,166 +20,168 @@ namespace AI::neural_network::training {
 TaskAlignedAssigner::TaskAlignedAssigner(int topk, float alpha, float beta)
     : topk_(topk), alpha_(alpha), beta_(beta) {}
 
-// ─── xcycwh → xyxy ───
+// ─── configure：从参数 map 读取配置 ───
 
-void TaskAlignedAssigner::xcycwh_to_xyxy(float xc, float yc, float w, float h,
-                                           float& x1, float& y1, float& x2, float& y2) {
-    x1 = xc - w * 0.5f;
-    y1 = yc - h * 0.5f;
-    x2 = xc + w * 0.5f;
-    y2 = yc + h * 0.5f;
+void TaskAlignedAssigner::configure(const std::map<std::string, std::any>& params) {
+    auto read_int = [&](const std::string& key, int& out) {
+        auto it = params.find(key);
+        if (it != params.end()) {
+            try {
+                if (auto p = std::any_cast<int>(&it->second)) out = *p;
+            } catch (...) {}
+        }
+    };
+    auto read_float = [&](const std::string& key, float& out) {
+        auto it = params.find(key);
+        if (it != params.end()) {
+            try { out = std::any_cast<float>(it->second); } catch (...) {}
+        }
+    };
+    read_int("topk", topk_);
+    read_float("alpha", alpha_);
+    read_float("beta", beta_);
+    read_float("eps", eps_);
 }
 
-// ─── IoU 计算 ───
+// ─── 内部 sigmoid（数值稳定）───
 
-float TaskAlignedAssigner::compute_iou(const Target& a, const Target& b) {
-    float ax1, ay1, ax2, ay2;
-    xcycwh_to_xyxy(a.xc, a.yc, a.w, a.h, ax1, ay1, ax2, ay2);
+float TaskAlignedAssigner::sigmoid_(float x) {
+    x = std::min(std::max(x, -100.0f), 100.0f);
+    return 1.0f / (1.0f + std::exp(-x));
+}
 
-    float bx1, by1, bx2, by2;
-    xcycwh_to_xyxy(b.xc, b.yc, b.w, b.h, bx1, by1, bx2, by2);
+// ─── 计算两个 xcycwh 框的 IoU ───
 
-    float ix1 = std::max(ax1, bx1);
-    float iy1 = std::max(ay1, by1);
-    float ix2 = std::min(ax2, bx2);
-    float iy2 = std::min(ay2, by2);
+float TaskAlignedAssigner::compute_iou(float axc, float ayc, float aw, float ah,
+                                       float bxc, float byc, float bw, float bh) {
+    float ax1 = axc - aw * 0.5f, ay1 = ayc - ah * 0.5f, ax2 = axc + aw * 0.5f, ay2 = ayc + ah * 0.5f;
+    float bx1 = bxc - bw * 0.5f, by1 = byc - bh * 0.5f, bx2 = bxc + bw * 0.5f, by2 = byc + bh * 0.5f;
 
-    float inter_area = std::max(0.0f, ix2 - ix1) * std::max(0.0f, iy2 - iy1);
-    float area_a = a.w * a.h;
-    float area_b = b.w * b.h;
-    float union_area = area_a + area_b - inter_area;
-
-    if (union_area <= 0.0f) {
-        return 0.0f;
-    }
-    return inter_area / union_area;
+    float ix1 = std::max(ax1, bx1), iy1 = std::max(ay1, by1);
+    float ix2 = std::min(ax2, bx2), iy2 = std::min(ay2, by2);
+    float inter = std::max(0.0f, ix2 - ix1) * std::max(0.0f, iy2 - iy1);
+    float area_a = std::max(aw * ah, 1e-9f), area_b = std::max(bw * bh, 1e-9f);
+    float union_a = area_a + area_b - inter;
+    return (union_a > 1e-9f) ? (inter / union_a) : 0.0f;
 }
 
 // ─── 分配主流程 ───
 
-AssignerResult TaskAlignedAssigner::assign(
-    const std::vector<Tensor>& pred_boxes,
-    const std::vector<Tensor>& pred_scores,
+mylib::result<AssignerResult> TaskAlignedAssigner::assign(
+    const std::vector<std::pair<float, float>>& anchor_centers,
+    const std::vector<std::array<float, 4>>& pred_boxes,
+    const std::vector<std::vector<float>>& pred_scores,
     const std::vector<Target>& gt_targets) const {
 
-    // 计算总 anchor 数
-    size_t total_anchors = 0;
-    for (const auto& boxes : pred_boxes) {
-        // boxes 形状 [num_anchors, 4]
-        if (boxes.size() >= 4) {
-            total_anchors += boxes.size() / 4;
-        }
-    }
-
-    // 初始化结果：所有 anchor 默认为负样本
     AssignerResult result;
-    result.target_classes.assign(total_anchors, -1);
-    result.target_boxes.resize(total_anchors, Target{-1, 0, 0, 0, 0});
-    result.target_scores.assign(total_anchors, 0.0f);
+    const size_t num_pred = pred_boxes.size();
+    const size_t num_gt = gt_targets.size();
+    const size_t num_classes = pred_scores.empty() || pred_scores[0].empty()
+                               ? 0 : pred_scores[0].size();
 
-    // 如果没有 GT，直接返回全负样本
-    if (gt_targets.empty()) {
-        return result;
+    result.target_gt_inds.assign(num_pred, -1);
+    result.target_classes.assign(num_pred, -1);
+    result.target_boxes.assign(num_pred, Target{-1, 0, 0, 0, 0});
+    result.target_scores.assign(num_pred, 0.0f);
+
+    // 空 GT 或空预测：全部为负样本
+    if (num_gt == 0 || num_pred == 0 || num_classes == 0) {
+        result.num_pos = 0;
+        result.num_neg = static_cast<int>(num_pred);
+        return mylib::result<AssignerResult>::success(std::move(result));
     }
 
-    // 获取预测分数的类别数（假设 pred_scores[0] 形状 [num_anchors, num_classes]）
-    size_t num_classes = 0;
-    if (!pred_scores.empty() && pred_scores[0].size() > 0) {
-        // 假设 shape 是 [N, C]，data.size() = N * C
-        // 我们需要推断 C，这里从第一个 pred_scores 获取
-        // 由于 Tensor 不直接暴露 shape 的第二维，我们用 total_anchors 推断
-        num_classes = pred_scores[0].size() / (pred_scores[0].size() / (pred_scores[0].dim(0) > 0 ? pred_scores[0].dim(0) : 1));
-        // 简化：取每个 pred_scores tensor 的第二个维度
-        // Tensor shape 是 [N, C]，所以 data.size() = N * C
-        // N = boxes.size() / 4 (来自对应的 pred_boxes)
-        if (!pred_boxes.empty() && pred_boxes[0].size() >= 4) {
-            size_t n = pred_boxes[0].size() / 4;
-            if (n > 0) {
-                num_classes = pred_scores[0].size() / n;
+    // ── 1. 对各 (anchor, GT) 计算 IoU、center-in-GT 掩码与对齐度 ──
+    std::vector<std::vector<bool>> in_gt(num_pred, std::vector<bool>(num_gt, false));
+    std::vector<std::vector<float>> align(num_pred, std::vector<float>(num_gt, 0.0f));
+    std::vector<float> best_align_per_gt(num_gt, 0.0f);
+
+    for (size_t j = 0; j < num_gt; ++j) {
+        const Target& gt = gt_targets[j];
+        const float gx1 = gt.xc - gt.w * 0.5f, gy1 = gt.yc - gt.h * 0.5f;
+        const float gx2 = gt.xc + gt.w * 0.5f, gy2 = gt.yc + gt.h * 0.5f;
+
+        for (size_t i = 0; i < num_pred; ++i) {
+            // center-in-GT：优先用 anchor 网格中心（固定几何位置，对齐官方），
+            // anchor_centers 为空时回退到预测框中心
+            float cx, cy;
+            if (i < anchor_centers.size()) {
+                cx = anchor_centers[i].first;
+                cy = anchor_centers[i].second;
+            } else {
+                cx = pred_boxes[i][0];
+                cy = pred_boxes[i][1];
+            }
+            if (cx >= gx1 && cx <= gx2 && cy >= gy1 && cy <= gy2) {
+                in_gt[i][j] = true;
+            }
+
+            const float pw = pred_boxes[i][2], ph = pred_boxes[i][3];
+            float iou = compute_iou(pred_boxes[i][0], pred_boxes[i][1], pw, ph, gt.xc, gt.yc, gt.w, gt.h);
+            if (iou <= 0.0f) continue;   // 无交叠不参与
+
+            // 分类得分（对该 GT 类别 sigmoid 后的概率）
+            float score = 0.0f;
+            if (gt.class_id >= 0 && static_cast<size_t>(gt.class_id) < pred_scores[i].size()) {
+                score = sigmoid_(pred_scores[i][static_cast<size_t>(gt.class_id)]);
+            }
+
+            // 对齐度 = score^α × IoU^β
+            float a = std::pow(score + eps_, alpha_) * std::pow(iou + eps_, beta_);
+            align[i][j] = a;
+            if (a > best_align_per_gt[j]) best_align_per_gt[j] = a;
+        }
+    }
+
+    // ── 2. 每个 GT 按对齐度降序选取 topk 个（仅限 center-in-GT）──
+    std::vector<bool> is_assigned(num_pred, false);
+    for (size_t j = 0; j < num_gt; ++j) {
+        std::vector<std::pair<float, size_t>> cand;
+        cand.reserve(num_pred);
+        for (size_t i = 0; i < num_pred; ++i) {
+            if (in_gt[i][j] && align[i][j] > 0.0f) {
+                cand.emplace_back(align[i][j], i);
+            }
+        }
+        // 对齐度降序
+        std::sort(cand.begin(), cand.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+
+        int taken = 0;
+        for (const auto& [a, i] : cand) {
+            if (taken >= topk_) break;
+            if (is_assigned[i]) continue;   // 已分配给更高对齐度的 GT
+            is_assigned[i] = true;
+            result.target_gt_inds[i] = static_cast<int>(j);
+            result.target_classes[i] = gt_targets[j].class_id;
+            result.target_boxes[i] = gt_targets[j];
+            result.target_scores[i] = a;
+            ++taken;
+        }
+    }
+
+    // ── 3. 统计正负样本 + 按该 GT 最大对齐度归一化 soft 标签到 [0,1] ──
+    result.num_pos = 0;
+    for (size_t i = 0; i < num_pred; ++i) {
+        if (is_assigned[i]) {
+            ++result.num_pos;
+        } else {
+            ++result.num_neg;
+        }
+    }
+    if (result.num_pos > 0) {
+        for (size_t i = 0; i < num_pred; ++i) {
+            int gi = result.target_gt_inds[i];
+            if (gi < 0) continue;
+            // 该 GT 最大对齐度非零才归一化（最佳 anchor → 1.0）
+            float best = best_align_per_gt[static_cast<size_t>(gi)];
+            if (best > eps_ && result.target_scores[i] > 0.0f) {
+                result.target_scores[i] = std::min(1.0f, result.target_scores[i] / best);
             }
         }
     }
 
-    if (num_classes == 0) {
-        return result;
-    }
-
-    // 展平所有预测框和分数到连续数组
-    // flat_boxes: [total_anchors * 4]
-    // flat_scores: [total_anchors * num_classes]
-    core::aligned_vector<float> flat_boxes(total_anchors * 4, 0.0f);
-    core::aligned_vector<float> flat_scores(total_anchors * num_classes, 0.0f);
-
-    size_t offset = 0;
-    for (size_t b = 0; b < pred_boxes.size(); ++b) {
-        size_t n = pred_boxes[b].size() / 4;
-        std::copy(pred_boxes[b].data(), pred_boxes[b].data() + n * 4,
-                  flat_boxes.data() + offset * 4);
-
-        if (b < pred_scores.size()) {
-            size_t sc = pred_scores[b].size();
-            size_t copy_len = std::min(sc, n * num_classes);
-            std::copy(pred_scores[b].data(), pred_scores[b].data() + copy_len,
-                      flat_scores.data() + offset * num_classes);
-        }
-        offset += n;
-    }
-
-    // 对每个 GT，计算匹配分数并选取 topk
-    for (const auto& gt : gt_targets) {
-        if (gt.class_id < 0) {
-            continue;
-        }
-
-        // 计算每个 anchor 与该 GT 的匹配分数
-        std::vector<std::pair<size_t, float>> anchor_scores;
-        anchor_scores.reserve(total_anchors);
-
-        for (size_t i = 0; i < total_anchors; ++i) {
-            // 从 flat_boxes 提取预测框
-            Target pred_box;
-            pred_box.xc = flat_boxes[i * 4 + 0];
-            pred_box.yc = flat_boxes[i * 4 + 1];
-            pred_box.w  = flat_boxes[i * 4 + 2];
-            pred_box.h  = flat_boxes[i * 4 + 3];
-
-            // IoU
-            float iou = compute_iou(pred_box, gt);
-
-            // 分类分数（取 GT 类别的分数）
-            float cls_score = flat_scores[i * num_classes + gt.class_id];
-
-            // 匹配分数 = score^alpha * IoU^beta
-            float match_score = std::pow(cls_score + 1e-8f, alpha_) *
-                                std::pow(iou + 1e-8f, beta_);
-
-            anchor_scores.emplace_back(i, match_score);
-        }
-
-        // 降序排序（分数高的优先）
-        std::sort(anchor_scores.begin(), anchor_scores.end(),
-                  [](const auto& a, const auto& b) {
-                      return a.second > b.second;
-                  });
-
-        // 选取 topk 个正样本
-        int k = std::min(topk_, static_cast<int>(anchor_scores.size()));
-        for (int j = 0; j < k; ++j) {
-            size_t anchor_idx = anchor_scores[j].first;
-
-            // 如果该 anchor 已被分配给另一个 GT，检查当前 GT 是否更好
-            if (result.target_classes[anchor_idx] >= 0) {
-                // 已分配，跳过（先到先得，简化实现）
-                continue;
-            }
-
-            result.target_classes[anchor_idx] = gt.class_id;
-            result.target_boxes[anchor_idx] = gt;
-            result.target_scores[anchor_idx] = 1.0f;
-        }
-    }
-
-    return result;
+    return mylib::result<AssignerResult>::success(std::move(result));
 }
 
 // ─── 从 [N, 5] Tensor 解析 Target 列表 ───

@@ -15,8 +15,12 @@
 #pragma once
 
 #include "AI/neural_network/core/loss.h"
+#include "AI/neural_network/training/assigner.h"
 #include <vector>
+#include <memory>
 #include <utility>
+#include <map>
+#include <any>
 
 namespace AI::neural_network::loss {
 
@@ -61,6 +65,9 @@ private:
     // 配置驱动：raw 输出块顺序（与 detect_head 的 block_order 同读，单一事实源）
     std::string block_order_ = "cls_first";     // "reg_first"|"cls_first"：raw 块顺序
     mutable std::vector<std::pair<int,int>> scale_sizes_;  // {(H,W)} per scale（mutable 允许 compute/gradient 自动推断）
+
+    // 目标分配器（配置驱动：assigner_type 经 AssignerRegistry 创建，默认 task_aligned）
+    std::shared_ptr<training::AssignerBase> assigner_;
 
     // 最近一次损失值（mutable 允许 const 方法中更新）
     mutable float last_box_ = 0.0f;

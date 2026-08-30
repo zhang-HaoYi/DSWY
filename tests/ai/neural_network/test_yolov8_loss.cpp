@@ -16,6 +16,8 @@
 #include <string>
 #include <memory>
 #include <vector>
+#include <map>
+#include <any>
 #include <cmath>
 
 using namespace AI::neural_network;
@@ -227,6 +229,76 @@ DEBUG_TEST_F(yolov8_loss_fixture, gradient_multibox_target_no_crash) {
 // ==============================================================================
 // main 入口
 // ==============================================================================
+// ==============================================================================
+// 集成：Task-Aligned 分配下 CIoU/DFL 触发（num_pos>0，box/dfl 非零）
+// ==============================================================================
+
+namespace {
+// 从 format_loss "loss X (box=B cls=C dfl=D)" 中解析某子项前缀后的浮点值
+float parse_sub_loss(const std::string& formatted, const std::string& key) {
+    auto pos = formatted.find(key);
+    if (pos == std::string::npos) return -1.0f;
+    pos += key.size();
+    while (pos < formatted.size() && (formatted[pos] == ' ' || formatted[pos] == '=')) ++pos;
+    size_t end = pos;
+    while (end < formatted.size() &&
+           (std::isdigit(static_cast<unsigned char>(formatted[end])) || formatted[end] == '.' ||
+            formatted[end] == '-' || formatted[end] == 'e' || formatted[end] == '+')) {
+        ++end;
+    }
+    try { return std::stof(formatted.substr(pos, end - pos)); }
+    catch (...) { return -1.0f; }
+}
+}
+
+DEBUG_TEST_F(yolov8_loss_fixture, task_aligned_assigner_triggers_ciou_dfl) {
+    Yolov8Loss loss;
+    // 配置：1 类、reg_max=16、输入 S=64（尺度 8/4/2）
+    std::map<std::string, std::any> params;
+    params["num_classes"] = 1;
+    params["reg_max"] = 16;
+    params["scale_sizes"] = std::vector<std::pair<int,int>>{{8,8},{4,4},{2,2}};
+    params["block_order"] = std::string("cls_first");
+    auto st = loss.setup(params);
+    DEBUG_EXPECT_TRUE(st.ok());
+
+    // 构造合法 detect 输出：3 尺度，per-anchor = 1(cls) + 64(reg)
+    const size_t S = 64;
+    const int per_anchor = 1 + 16 * 4;
+    std::vector<size_t> hw = { (S/8)*(S/8), (S/4)*(S/4), (S/2)*(S/2) };
+    size_t total = 0;
+    for (size_t h : hw) total += h * static_cast<size_t>(per_anchor);
+    std::vector<float> pred(total, 0.0f);
+    for (size_t i = 0; i < pred.size(); ++i) {
+        pred[i] = 0.1f * std::sin(static_cast<float>(i) * 0.01f);  // 确定性小值
+    }
+    Tensor predict({total}, pred);
+
+    // 目标：单框，覆盖大部分网格中心 → 产生正样本
+    Tensor target({1, 5}, {0.0f, 0.5f, 0.5f, 0.8f, 0.8f});  // class, cx, cy, w, h（归一化）
+
+    auto c = loss.compute(predict, target);
+    DEBUG_EXPECT_TRUE(c.ok());
+    float value = c.value();
+    DEBUG_EXPECT_TRUE(std::isfinite(value));
+    DEBUG_EXPECT_TRUE(value > 0.0f);
+
+    // box / dfl 子损失非零 ⇒ TAA 产生了正样本，CIoU/DFL 真正触发
+    std::string formatted = loss.format_loss();
+    float box = parse_sub_loss(formatted, "box=");
+    float dfl = parse_sub_loss(formatted, "dfl=");
+    DEBUG_EXPECT_TRUE(box > 0.0f);
+    DEBUG_EXPECT_TRUE(dfl > 0.0f);
+
+    // 梯度路径同步返回有限梯度（多框 target 走正样本梯度回传）
+    auto g = loss.gradient(predict, target);
+    DEBUG_EXPECT_TRUE(g.ok());
+    DEBUG_EXPECT_EQ(g.value().size(), pred.size());
+    for (size_t i = 0; i < g.value().size(); ++i) {
+        DEBUG_EXPECT_TRUE(std::isfinite(g.value().values()[i]));
+    }
+}
+
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
     return debug::test::run_all_tests();

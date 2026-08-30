@@ -4,6 +4,8 @@
 >
 > 核心约束：**配置驱动网络**。一切变点（strides / block_order / 分配器 / 权重）进配置，代码不硬编码具体布局。
 
+> **实施状态**：Phase 0-2、Phase 3 部分1-3 已落地（2026-08-30）。Phase 3 部分3（TaskAlignedAssigner 接入）已闭环：`Yolov8Loss` 经 `assigner_type/topk/alpha/beta/eps` 配置驱动创建 `TaskAlignedAssigner`（`align=score^α×IoU^β`，topk=13 官方默认），分配器输入统一像素坐标，正样本触发 CIoU/DFL、soft 标签做 cls；仅 **Phase 4（数据流 [B,C,H,W] 批化）** 仍待实现。
+
 ## 1. 背景与问题
 
 新分支 `AI::neural_network` 的 YOLOv8 训练当前存在三类特化/占位，与「配置驱动 + 4D」的主线相悖：
@@ -85,12 +87,17 @@
 
 ### Phase 3 — 损失数学移植
 
+> ✅ **已全部落地（2026-08-30）**，部分1（CIoU 完整梯度）、部分2（DFL 真值梯度）、部分3（TaskAlignedAssigner 接入）均完成。
+
 - `Yolov8Loss` CIoU 梯度由「简化」替换为旧分支完整解析梯度推导（旧 `detect_head.cpp` `ciou_loss`，L931-1029）。
 - GT 分配由贪心 IoU 替换为 `TaskAlignedAssigner`（`AssignerRegistry` 按配置创建，默认 `task_aligned`）。
 - 修掉 DFL 占位 `+=0.1`，接入真实 DFL 梯度（复用算子 `DflLoss`）。
+- **部分3 落地细节**：`AssignerBase::assign` 改为 `vector` 输入（`anchor_centers`/`pred_boxes`/`pred_scores`/`gt_targets`），`AssignerResult` 新增 `target_gt_inds`；`TaskAlignedAssigner`（topk=13、α=0.5、β=6.0，`align=sigmoid(score)^α×IoU^β`，center-in-GT 过滤 `select_candidates_in_gts`，soft 标签按该 GT 最大对齐度归一化）；`Yolov8Loss` 新增 `assigner_` 成员，`setup()` 由 `assigner_type`/`topk`/`alpha`/`beta`/`eps` 配置驱动创建；`compute_loss_impl(_with_grad)` 统一像素坐标（由最粗尺度推导输入边长 S 替代硬编码 640、`stride=S/H`、GT 归一化 [0,1] 缩放像素与 anchor 同系）、soft 标签做 cls、正样本触发 CIoU/DFL，修复 with_grad 分支 `block_order` 忽略 `reg_first` 的 bug，无正样本时贪心 IoU 兜底；`DAGTrainer::run` 下发 `cfg.assigner/assigner_params`。
 - **验收**：loss 从初值明显下降；NaN/inf 守卫；单图数值对拍旧分支人工/自动测试。
 
 ### Phase 4 — 数据流统一 4D + 训练循环批化
+
+> ⏳ **待实现（下一步最高优先级）**。
 
 - `DataLoader` 产出 `[B,C,H,W]` 单张量 + batch 对齐的 target。
 - `DAGTrainer::run` 删 3 处维度翻译 + 逐样本内层循环 → 整 batch 前向/反向。

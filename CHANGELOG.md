@@ -6,7 +6,26 @@
 **更新日期**: 2026-08-29
 
 ---
+## [Unreleased] - 2026-08-30
 
+### 🎯 neural_network：TaskAlignedAssigner 接入（Phase3 部分3，CIoU/DFL 真值梯度启用）
+
+**Added**
+
+- **忠实 Task-Aligned 分配器**（`include/AI/neural_network/training/assigner.h` + `task_aligned_assigner.{h,cpp}`）：`AssignerBase` 接口改为 `vector` 输入（`anchor_centers`/`pred_boxes`/`pred_scores`/`gt_targets`），`AssignerResult` 新增 `target_gt_inds`；`TaskAlignedAssigner`（TOOD/RTMDet/Ultralytics YOLOv8 语义，对齐生产旧分支）：`align = sigmoid(score)^α × IoU^β`（α=0.5、β=6.0 官方默认）、`topk=13`、`select_candidates_in_gts` 的 center-in-GT 过滤、soft 标签按该 GT 最大对齐度归一化
+
+**Changed**
+
+- **Yolov8Loss 接入分配器**（`loss/yolov8_loss.{h,cpp}`）：新增 `assigner_` 成员；`setup()` 支持 `assigner_type`/`topk`/`alpha`/`beta`/`eps` 配置驱动经 `AssignerRegistry` 创建；`compute_loss_impl` 与 `compute_loss_impl_with_grad` 统一**像素坐标**（由最粗尺度推导输入边长 S 替代硬编码 640，`stride=S/H`，GT 归一化 [0,1] 缩放至像素并与 anchor 同坐标系），接入分配器并用 soft 标签做 cls 项，正样本触发 CIoU/DFL；修复 with_grad 分支 `block_order` 忽略 `reg_first` 的潜在 bug；新增无正样本时的贪心 IoU 兜底
+- **DAGTrainer 配置下发**（`training/dag_trainer.cpp`）：`DAGTrainer::run` 将 `cfg.assigner`/`cfg.assigner_params` 下发至 `Yolov8Loss::setup`
+
+**Tests**
+
+- `tests/ai/neural_network/test_assigner.cpp`：适配新签名、默认 topk=13，9/9 通过（Debug/MSVC）
+- `tests/ai/neural_network/test_yolov8_loss.cpp`：新增 `task_aligned_assigner_triggers_ciou_dfl` 集成测试，验证 `num_pos>0` 且 CIoU/DFL 被触发
+- `test_yolov8_loss` 现 11/14 通过；4 个失败为**基线既有遗留**（`serialize` 断言要求 balance 字段但实现从不输出、`gradient` 对 1D target 必失败、对 `total_anchors==0` 极小 pred 必失败），均非本次改动引入，未修改；`test_yolov8_e2e`（引用不存在的 `presets::get_preset`/`SIZES_COUNT`）与 `test_dataset`（缺 parser 链接依赖）为基线既有编译/链接问题，亦非本次改动引入
+
+---
 ## [Unreleased] - 2026-08-30
 
 ### 🔧 neural_network：训练多输入契约化 + 统一4D 实施方案（Phase 0 落地）

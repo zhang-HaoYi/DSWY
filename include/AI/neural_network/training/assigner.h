@@ -3,9 +3,16 @@
 //
 // 功能：
 // - Target 结构体（GT 框表示，xcycwh 格式）
-// - AssignerResult 结构体（分配结果：类别/框/分数）
-// - AssignerBase 抽象基类（纯虚 assign / type）
+// - AssignerResult 结构体（分配结果：类别/框/软标签分数）
+// - AssignerBase 抽象基类（纯虚 assign / type / configure）
 // - AssignerFactory 工厂函数类型（用于插件注册）
+//
+// 分配器输入约定：
+// - anchor_centers: 每个 anchor 的固定网格中心（与 pred_boxes/gt_targets 处于同一坐标系，
+//   通常为像素空间；用于 center-in-GT 过滤，对齐官方 select_candidates_in_gts）
+// - pred_boxes:     每个 anchor DFL 解码后的预测框（xcycwh）
+// - pred_scores:    每个 anchor 的各类别得分（可为 sigmoid 概率或原始 logits，实现内 sigmoid）
+// - gt_targets:     GT 框列表（xcycwh，与预测框同坐标系）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -14,14 +21,19 @@
 #pragma once
 
 #include <vector>
+#include <array>
+#include <utility>
 #include <string>
 #include <functional>
 #include <memory>
-#include "AI/neural_network/core/tensor.h"
+#include <map>
+#include <any>
+
+#include "mylib/result.hpp"
 
 namespace AI::neural_network::training {
 
-// ─── GT 目标框（xcycwh 归一化格式）───
+// ─── GT 目标框（xcycwh，与预测框同坐标系）───
 struct Target {
     int class_id = -1;
     float xc = 0, yc = 0, w = 0, h = 0;
@@ -29,9 +41,12 @@ struct Target {
 
 // ─── 分配结果 ───
 struct AssignerResult {
-    std::vector<int> target_classes;    // 每个预测锚点分配到的类别（-1 = 负样本）
-    std::vector<Target> target_boxes;   // 每个预测锚点分配到的 GT 框
-    std::vector<float> target_scores;   // 每个预测锚点分配到的 GT 分数（0.0f = 负样本）
+    std::vector<int> target_gt_inds;      // 每个预测锚点分配到的 GT 索引（-1 = 负样本）
+    std::vector<int> target_classes;      // 每个预测锚点分配到的类别（-1 = 负样本）
+    std::vector<Target> target_boxes;     // 每个预测锚点分配到的 GT 框
+    std::vector<float> target_scores;     // 每个预测锚点的软标签（[0,1]，0.0f = 负样本）
+    int num_pos = 0;                      // 正样本数量
+    int num_neg = 0;                      // 负样本数量
 };
 
 // ─── 目标分配器抽象基类 ───
@@ -40,14 +55,14 @@ public:
     virtual ~AssignerBase() = default;
 
     // 执行目标分配
-    // pred_boxes: 预测框（每个 Tensor 形状 [num_anchors, 4]，xcycwh）
-    // pred_scores: 预测分数（每个 Tensor 形状 [num_anchors, num_classes]）
-    // gt_targets: GT 目标列表
-    // 返回: 分配结果
-    virtual AssignerResult assign(
-        const std::vector<Tensor>& pred_boxes,
-        const std::vector<Tensor>& pred_scores,
+    virtual mylib::result<AssignerResult> assign(
+        const std::vector<std::pair<float, float>>& anchor_centers,
+        const std::vector<std::array<float, 4>>& pred_boxes,
+        const std::vector<std::vector<float>>& pred_scores,
         const std::vector<Target>& gt_targets) const = 0;
+
+    // 从参数 map 读取配置（可重写；默认无操作）
+    virtual void configure(const std::map<std::string, std::any>& /*params*/) {}
 
     // 获取分配器类型字符串
     virtual std::string type() const = 0;

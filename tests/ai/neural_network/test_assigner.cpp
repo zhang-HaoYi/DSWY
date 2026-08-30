@@ -16,6 +16,7 @@
 #include "AI/neural_network/core/tensor.h"
 
 #include <vector>
+#include <array>
 #include <string>
 #include <memory>
 #include <algorithm>
@@ -118,26 +119,23 @@ DEBUG_TEST_F(assigner_fixture, registry_initial_empty) {
 DEBUG_TEST_F(assigner_fixture, assigner_empty_gt) {
     TaskAlignedAssigner assigner;
 
-    // 创建 1 个 batch 的预测：3 个 anchor
-    // pred_boxes: [3, 4]
-    Tensor boxes({3, 4}, {
-        0.5f, 0.5f, 0.2f, 0.2f,
-        0.3f, 0.3f, 0.1f, 0.1f,
-        0.7f, 0.7f, 0.3f, 0.3f
-    });
-
-    // pred_scores: [3, 2]（2 个类别）
-    Tensor scores({3, 2}, {
-        0.8f, 0.2f,
-        0.3f, 0.7f,
-        0.5f, 0.5f
-    });
-
-    std::vector<Tensor> pred_boxes = {boxes};
-    std::vector<Tensor> pred_scores = {scores};
+    // 3 个 anchor：anchor 网格中心 + 预测框(xcycwh)
+    std::vector<std::pair<float, float>> centers = {{0.5f,0.5f}, {0.3f,0.3f}, {0.7f,0.7f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.5f,0.5f,0.2f,0.2f},
+        {0.3f,0.3f,0.1f,0.1f},
+        {0.7f,0.7f,0.3f,0.3f}
+    };
+    std::vector<std::vector<float>> scores = {
+        {0.8f,0.2f},
+        {0.3f,0.7f},
+        {0.5f,0.5f}
+    };
     std::vector<Target> gt_targets;  // 空 GT
 
-    auto result = assigner.assign(pred_boxes, pred_scores, gt_targets);
+    auto r = assigner.assign(centers, boxes, scores, gt_targets);
+    DEBUG_EXPECT_TRUE(r.ok());
+    const auto& result = r.value();
 
     // 全部应为负样本
     DEBUG_EXPECT_EQ(static_cast<int>(result.target_classes.size()), 3);
@@ -157,33 +155,22 @@ DEBUG_TEST_F(assigner_fixture, assigner_simple_case) {
     // topk=2，alpha=0.5, beta=6.0
     TaskAlignedAssigner assigner(2, 0.5f, 6.0f);
 
-    // 创建 1 个 batch 的预测：4 个 anchor
-    // pred_boxes: [4, 4]
-    Tensor boxes({4, 4}, {
-        // anchor 0: 接近 GT[0]
-        0.5f, 0.5f, 0.2f, 0.2f,
-        // anchor 1: 远离所有 GT
-        0.1f, 0.1f, 0.05f, 0.05f,
-        // anchor 2: 接近 GT[1]
-        0.8f, 0.8f, 0.2f, 0.2f,
-        // anchor 3: 中等距离
-        0.5f, 0.5f, 0.1f, 0.1f
-    });
-
-    // pred_scores: [4, 3]（3 个类别）
-    Tensor scores({4, 3}, {
-        // anchor 0: 类别 0 高分
-        0.9f, 0.05f, 0.05f,
-        // anchor 1: 类别 1 高分
-        0.05f, 0.9f, 0.05f,
-        // anchor 2: 类别 2 高分
-        0.05f, 0.05f, 0.9f,
-        // anchor 3: 类别 0 中分
-        0.5f, 0.3f, 0.2f
-    });
-
-    std::vector<Tensor> pred_boxes = {boxes};
-    std::vector<Tensor> pred_scores = {scores};
+    // 4 个 anchor：网格中心 + 预测框(xcycwh)
+    std::vector<std::pair<float, float>> centers = {
+        {0.5f,0.5f}, {0.1f,0.1f}, {0.8f,0.8f}, {0.5f,0.5f}
+    };
+    std::vector<std::array<float, 4>> boxes = {
+        {0.5f,0.5f,0.2f,0.2f},
+        {0.1f,0.1f,0.05f,0.05f},
+        {0.8f,0.8f,0.2f,0.2f},
+        {0.5f,0.5f,0.1f,0.1f}
+    };
+    std::vector<std::vector<float>> scores = {
+        {0.9f,0.05f,0.05f},
+        {0.05f,0.9f,0.05f},
+        {0.05f,0.05f,0.9f},
+        {0.5f,0.3f,0.2f}
+    };
 
     // 2 个 GT
     std::vector<Target> gt_targets = {
@@ -191,29 +178,21 @@ DEBUG_TEST_F(assigner_fixture, assigner_simple_case) {
         Target{2, 0.8f, 0.8f, 0.2f, 0.2f},    // 类别 2，与 anchor 2 完美重合
     };
 
-    auto result = assigner.assign(pred_boxes, pred_scores, gt_targets);
+    auto r = assigner.assign(centers, boxes, scores, gt_targets);
+    DEBUG_EXPECT_TRUE(r.ok());
+    const auto& result = r.value();
 
-    // 验证 anchor 0 被分配给 GT[0]（类别 0）
+    // 验证 anchor 0 被分配给 GT[0]（类别 0），soft 标签 1.0
     DEBUG_EXPECT_EQ(result.target_classes[0], 0);
     DEBUG_EXPECT_TRUE(std::fabs(result.target_scores[0] - 1.0f) < 1e-6f);
 
-    // 验证 anchor 2 被分配给 GT[1]（类别 2）
+    // 验证 anchor 2 被分配给 GT[1]（类别 2），soft 标签 1.0
     DEBUG_EXPECT_EQ(result.target_classes[2], 2);
     DEBUG_EXPECT_TRUE(std::fabs(result.target_scores[2] - 1.0f) < 1e-6f);
 
-    // anchor 1 和 anchor 3 的分配取决于 topk 排序
-    // anchor 1 对 GT[0] 的匹配分数较低（IoU 小），但类别 1 分数高
-    // anchor 3 对 GT[0] 的匹配分数中等（IoU 中等，类别 0 分数中等）
-    // 由于 topk=2，每个 GT 选 2 个，但总共只有 4 个 anchor
-    // GT[0] 选 2 个：anchor 0 (IoU=1.0, score=0.9) 和 anchor 3 (IoU≈0.25, score=0.5)
-    // GT[1] 选 2 个：anchor 2 (IoU=1.0, score=0.9) 和 ...
-    // 但 anchor 0 和 2 已被占用，所以 GT[1] 只能选 anchor 1 或 3
-
-    // 至少验证 anchor 0 和 2 是正样本
-    bool anchor0_positive = result.target_classes[0] >= 0;
-    bool anchor2_positive = result.target_classes[2] >= 0;
-    DEBUG_EXPECT_TRUE(anchor0_positive);
-    DEBUG_EXPECT_TRUE(anchor2_positive);
+    // anchor 0 和 anchor 2 均为正样本
+    DEBUG_EXPECT_TRUE(result.target_classes[0] >= 0);
+    DEBUG_EXPECT_TRUE(result.target_classes[2] >= 0);
 }
 
 // ==============================================================================
@@ -222,7 +201,7 @@ DEBUG_TEST_F(assigner_fixture, assigner_simple_case) {
 
 DEBUG_TEST_F(assigner_fixture, assigner_default_params) {
     TaskAlignedAssigner assigner;
-    DEBUG_EXPECT_EQ(assigner.topk(), 10);
+    DEBUG_EXPECT_EQ(assigner.topk(), 13);   // 官方默认值
     DEBUG_EXPECT_TRUE(std::fabs(assigner.alpha() - 0.5f) < 1e-6f);
     DEBUG_EXPECT_TRUE(std::fabs(assigner.beta() - 6.0f) < 1e-6f);
     DEBUG_EXPECT_STREQ(assigner.type().c_str(), "task_aligned");

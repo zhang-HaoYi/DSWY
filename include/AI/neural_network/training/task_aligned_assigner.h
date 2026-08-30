@@ -1,15 +1,17 @@
 // task_aligned_assigner.h - Task-Aligned 目标分配器
-// 基于 Task-Aligned Assigner（TOOD / RTMDet）的分配策略
+// 基于 Task-Aligned Assigner（TOOD / RTMDet / Ultralytics YOLOv8）的分配策略
+// 语义对齐旧分支 AI::network::compatible::yolov8::task_aligned_assigner（生产验证）
 //
 // 分配策略：
-// - 计算每个 (anchor, gt) 对的匹配分数：score^alpha * IoU^beta
-// - 按匹配分数降序选取 topk 个正样本
-// - IoU 使用标准框 IoU（xcycwh 转 xyxy 后计算）
+// - 对齐度 align = sigmoid(score)^α × IoU^β（α=0.5, β=6.0，官方默认）
+// - anchor 网格中心落在 GT 内的候选才参与分配（select_candidates_in_gts）
+// - 每个 GT 按对齐度降序选取 topk 个正样本；正样本 soft 标签按该 GT 最大对齐度归一化
 //
 // 参数：
-// - topk: 每个 GT 选取的 top-k 正样本数（默认 10）
-// - alpha: 分类分数指数（默认 0.5）
-// - beta: IoU 指数（默认 6.0）
+// - topk:   每个 GT 选取的 top-k 正样本数（默认 13，官方值）
+// - alpha:  分类分数指数（默认 0.5）
+// - beta:   IoU 指数（默认 6.0）
+// - eps:    数值稳定常量（默认 1e-9）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -18,26 +20,30 @@
 #pragma once
 
 #include <vector>
-#include <string>
-#include <memory>
+#include <array>
 #include <utility>
+#include <string>
+#include <map>
+#include <any>
+
 #include "AI/neural_network/training/assigner.h"
+#include "AI/neural_network/core/tensor.h"
 
 namespace AI::neural_network::training {
 
 class TaskAlignedAssigner : public AssignerBase {
 public:
-    // 构造函数（使用默认参数）
-    TaskAlignedAssigner() = default;
-
-    // 构造函数（指定参数）
-    TaskAlignedAssigner(int topk, float alpha, float beta);
+    // 构造函数（默认参数对齐官方：topk=13, alpha=0.5, beta=6.0）
+    TaskAlignedAssigner(int topk = 13, float alpha = 0.5f, float beta = 6.0f);
 
     // ─── AssignerBase 接口 ───
-    AssignerResult assign(
-        const std::vector<Tensor>& pred_boxes,
-        const std::vector<Tensor>& pred_scores,
+    mylib::result<AssignerResult> assign(
+        const std::vector<std::pair<float, float>>& anchor_centers,
+        const std::vector<std::array<float, 4>>& pred_boxes,
+        const std::vector<std::vector<float>>& pred_scores,
         const std::vector<Target>& gt_targets) const override;
+
+    void configure(const std::map<std::string, std::any>& params) override;
 
     std::string type() const override;
 
@@ -50,16 +56,17 @@ public:
     static std::vector<Target> parse_tensor_targets(const Tensor& target_tensor);
 
 private:
-    int topk_ = 10;      // 每个 GT 选取的 top-k 正样本数
+    int topk_ = 13;      // 每个 GT 选取的 top-k 正样本数
     float alpha_ = 0.5f; // 分类分数指数
     float beta_ = 6.0f;  // IoU 指数
+    float eps_ = 1e-9f;  // 数值稳定常量
 
-    // 计算两个框的 IoU（xcycwh → xyxy → IoU）
-    static float compute_iou(const Target& a, const Target& b);
+    // 计算两个 xcycwh 框的 IoU
+    static float compute_iou(float axc, float ayc, float aw, float ah,
+                             float bxc, float byc, float bw, float bh);
 
-    // xcycwh → xyxy 转换
-    static void xcycwh_to_xyxy(float xc, float yc, float w, float h,
-                                float& x1, float& y1, float& x2, float& y2);
+    // 内部 sigmoid（数值稳定）
+    static float sigmoid_(float x);
 };
 
 } // namespace AI::neural_network::training

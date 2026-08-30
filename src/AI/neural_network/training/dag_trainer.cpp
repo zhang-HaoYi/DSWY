@@ -28,6 +28,7 @@
 // ConcatOperator 有多输入接口
 #include "AI/neural_network/operators/concat_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
+#include "AI/neural_network/loss/yolov8_loss.h"
 
 #include <chrono>
 #include <cstdio>
@@ -129,6 +130,14 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     }
 
     auto& operators = dag_state_->dag->operators;
+
+    // 配置驱动分配器：将 cfg.assigner/assigner_params 下发到 Yolov8Loss
+    if (auto* yl = dynamic_cast<loss::Yolov8Loss*>(loss_fn_.get())) {
+        std::map<std::string, std::any> p;
+        p["assigner_type"] = cfg.assigner;
+        for (const auto& kv : cfg.assigner_params) p[kv.first] = kv.second;
+        yl->setup(p);
+    }
 
     // ── 创建 Optimizer ──
     OptimizerConfig ocfg;

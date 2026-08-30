@@ -10,7 +10,7 @@
 - **损失函数**：MSE/CrossEntropy/BinaryCrossEntropy/Focal/Huber/CIoU/DFL/Yolov8Loss（联合）
 - **DAG 构建器**：从配置的 connections 构建拓扑序 + 张量路由表
 - **DAGTrainer**：按 DAG 拓扑执行前向/反向，支持 skip connection 多输入
-- **目标分配器**：AssignerBase + TaskAlignedAssigner（配置驱动注册）
+- **目标分配器**：AssignerBase + TaskAlignedAssigner（配置驱动注册；TAA `align=score^α×IoU^β`，α=0.5/β=6.0/topk=13 官方默认，已接入 Yolov8Loss 令 CIoU/DFL 真值梯度在正样本生效）
 - **训练/推理框架**：Optimizer/LRScheduler/DataLoader/InferenceEngine DAG 模式+DFL decode+NMS
 - **版本路由与运行时调度**、GEMM 优化与 CPU 能力检测
 - **YOLOv8 预设**：yolov8n/s/m/l/x 五种规模的 JSON 配置（含 connections）
