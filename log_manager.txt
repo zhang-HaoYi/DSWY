@@ -1,5 +1,0 @@
-[2026-08-25 10:55:04] [LOG_MANAGER] 归档日志: log_2026-08-25.txt -> log_2026-08-25_10-55-04_0073.log
-[2026-08-29 22:12:05] [LOG_MANAGER] 初始化失败: directory_iterator::directory_iterator: The system cannot find the file specified.: ""
-[2026-08-29 22:41:10] [LOG_MANAGER] 初始化失败: directory_iterator::directory_iterator: The system cannot find the file specified.: ""
-[2026-08-30 18:22:38] [LOG_MANAGER] 初始化失败: directory_iterator::directory_iterator: The system cannot find the file specified.: ""
-[2026-08-30 18:24:51] [LOG_MANAGER] 初始化失败: directory_iterator::directory_iterator: The system cannot find the file specified.: ""
