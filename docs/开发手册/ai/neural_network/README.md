@@ -1,4 +1,4 @@
-# 神经网络模块 (neural_network) 开发手册
+# 神经网络模块 (neural\_network) 开发手册
 
 ## 模块概述
 
@@ -12,7 +12,7 @@
 4. **版本路由**：支持多版本模型的加载和转换
 5. **内存对齐**：运行时动态对齐分配器，根据 CPU 指令集自动选择 64B/32B/16B 对齐
 6. **可视化辅助**：`batch_visualizer` 配置驱动的训练批预览，非图片数据集安全跳过
-7. **val/test 评估去特化**：loss 评估走 Dataset 基类统一 `indices_by_split` 接口（no_grad 纯推理取 val_loss/test_loss，不 backward、不更新参数），可视化保留在 image 数据集（`DetectDataset` 分支）
+7. **val/test 评估去特化**：loss 评估走 Dataset 基类统一 `indices_by_split` 接口（no\_grad 纯推理取 val\_loss/test\_loss，不 backward、不更新参数），可视化保留在 image 数据集（`DetectDataset` 分支）
 
 ## 目录结构
 
@@ -84,18 +84,18 @@ neural_network/
     └── tensor_router.h     # 张量路由表（节点间数据传递）
 ```
 
-> 算子已迁移为**有状态可训练**契约（`forward(input)` / `backward(grad_output)` / `parameters()` / `init_params`），Tensor 增强梯度与逐元素/归约运算，详见 [10_training_inference.md](10_training_inference.md)。
+> 算子已迁移为**有状态可训练**契约（`forward(input)` / `backward(grad_output)` / `parameters()` / `init_params`），Tensor 增强梯度与逐元素/归约运算，详见 [10\_training\_inference.md](10_training_inference.md)。
 
 ## 运行时 DAG 并发调度
 
 `runtime/` 下 `RuntimeScheduler`（`runtime_scheduler.{h,cpp}`）的 `build_dag` / `forward` / `backward` 已由空壳桩实现为完整 DAG 并发执行引擎：
 
 - **`build_dag(const Network&)`**：从各 `DAGNode` 的 `dependencies` 真正编译依赖图，构建 `prereq`（前驱）/`dependents`（后继），校验依赖索引与自依赖，失败置 `last_error`。
-- **`forward` / `backward`**：各触发一次 DAG 执行并 `wait` 完成。
+- **`forward`** **/** **`backward`**：各触发一次 DAG 执行并 `wait` 完成。
 - **并发模型（非阻塞 Continuation）**：`CPU_DAG` / `AUTO` 异步入线程池（inter-op 执行 `prepare_fn` 后分发 intra-op 子任务，最后一个子任务触发 `on_node_complete` 并按权重优先派生就绪下游）；`GPU_SERIAL` 拓扑序串行。
 - **接口**：`wait()` 阻塞至全部节点完成；新增 `last_error()` 返回最近一次执行的首个错误；异常在节点回调内捕获不崩溃。
 
-实现参考了旧 `dag_scheduler` 的非阻塞 Continuation 算法但独立实现，不依赖旧分支 `bitmap_manager`。配套测试见 [08_runtime.md](08_runtime.md)，`test_runtime_scheduler` 共 23 项全绿。
+实现参考了旧 `dag_scheduler` 的非阻塞 Continuation 算法但独立实现，不依赖旧分支 `bitmap_manager`。配套测试见 [08\_runtime.md](08_runtime.md)，`test_runtime_scheduler` 共 23 项全绿。
 
 ## GEMM 运行时路由与内存对齐
 
@@ -156,7 +156,7 @@ flowchart TB
     end
 
     subgraph V["④ val/test 评估（no_grad 纯推理）"]
-        VI["indices_by_split(\"val\" / \"test\")<br/>基类统一划分接口，空则回退 train"]
+        VI["indices_by_split('val'/'test')<br/>基类统一划分接口，空则回退 train"]
         E["evaluate_loss<br/>逐样本前向 + loss 累加平均<br/>不 backward、不更新参数"]
     end
 
@@ -197,13 +197,13 @@ flowchart TB
 
 ### 可插拔组件（配置驱动选择）
 
-| 可插拔组件 | 注册表 | 配置字段 | 作用 |
-|-----------|--------|---------|------|
-| 算子 | `OperatorRegistry` | `operators[].type` | DAG 节点实例化（conv2d/bn/relu/c2f/sppf/detect_head 等） |
-| 损失 | `LossRegistry` | `loss.type` | 训练/val/test 的损失计算与评估 |
-| 目标分配器 | `AssignerRegistry` | `assigner` | GT→预测框 正负样本分配（task_aligned 等） |
-| 优化器 | `OptimizerRegistry` | `optimizer` | 参数更新（sgd/adam/adamw） |
-| 数据集 | `DatasetRegistry` | `dataset.type` | 数据加载与划分（ndjson/coco 等，均落到 `Dataset` 基类） |
+| 可插拔组件 | 注册表                 | 配置字段               | 作用                                                |
+| ----- | ------------------- | ------------------ | ------------------------------------------------- |
+| 算子    | `OperatorRegistry`  | `operators[].type` | DAG 节点实例化（conv2d/bn/relu/c2f/sppf/detect\_head 等） |
+| 损失    | `LossRegistry`      | `loss.type`        | 训练/val/test 的损失计算与评估                              |
+| 目标分配器 | `AssignerRegistry`  | `assigner`         | GT→预测框 正负样本分配（task\_aligned 等）                    |
+| 优化器   | `OptimizerRegistry` | `optimizer`        | 参数更新（sgd/adam/adamw）                              |
+| 数据集   | `DatasetRegistry`   | `dataset.type`     | 数据加载与划分（ndjson/coco 等，均落到 `Dataset` 基类）           |
 
 > 新增数据集只需继承 `Dataset` 基类并实现 `indices_by_split`，即可零改动接入 DAGTrainer 的 val/test 评估。
 
@@ -328,19 +328,19 @@ const char* json2 = AI::neural_network::yolov8::presets::get_preset("m");
 
 ## 文档列表
 
-| 文档 | 说明 |
-|------|------|
-| [01_architecture.md](01_architecture.md) | 架构设计与核心概念 |
-| [02_core_interfaces.md](02_core_interfaces.md) | 核心接口详解 |
-| [03_registry_system.md](03_registry_system.md) | 注册表系统 |
-| [04_config_parser.md](04_config_parser.md) | 配置解析器 |
-| [05_network_builder.md](05_network_builder.md) | 网络构建器 |
-| [06_operators.md](06_operators.md) | 内置算子 |
-| [07_versioning.md](07_versioning.md) | 版本管理 |
-| [08_runtime.md](08_runtime.md) | 运行时调度 |
-| [09_migration_guide.md](09_migration_guide.md) | 从 ai_network 迁移指南 |
-| [10_training_inference.md](10_training_inference.md) | 训练与推理框架（Optimizer/Trainer/DAGTrainer/DataLoader/InferenceEngine/CheckpointIO/Assigner/Yolov8Loss 与有状态化改造） |
-| [11_yolov8_4d_config_driven.md](11_yolov8_4d_config_driven.md) | YOLOv8 训练路径统一 4D + 配置驱动化实施方案（Phase0-4 已全部落地：基类多输入契约 / 布局配置化 / DetectHead 反向重写 / 损失数学移植+TAA接入 / 整批 [B,C,H,W] 批化+标准 BN 语义） |
+| 文档                                                                 | 说明                                                                                                                        |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| [01\_architecture.md](01_architecture.md)                          | 架构设计与核心概念                                                                                                                 |
+| [02\_core\_interfaces.md](02_core_interfaces.md)                   | 核心接口详解                                                                                                                    |
+| [03\_registry\_system.md](03_registry_system.md)                   | 注册表系统                                                                                                                     |
+| [04\_config\_parser.md](04_config_parser.md)                       | 配置解析器                                                                                                                     |
+| [05\_network\_builder.md](05_network_builder.md)                   | 网络构建器                                                                                                                     |
+| [06\_operators.md](06_operators.md)                                | 内置算子                                                                                                                      |
+| [07\_versioning.md](07_versioning.md)                              | 版本管理                                                                                                                      |
+| [08\_runtime.md](08_runtime.md)                                    | 运行时调度                                                                                                                     |
+| [09\_migration\_guide.md](09_migration_guide.md)                   | 从 ai\_network 迁移指南                                                                                                        |
+| [10\_training\_inference.md](10_training_inference.md)             | 训练与推理框架（Optimizer/Trainer/DAGTrainer/DataLoader/InferenceEngine/CheckpointIO/Assigner/Yolov8Loss 与有状态化改造）                 |
+| [11\_yolov8\_4d\_config\_driven.md](11_yolov8_4d_config_driven.md) | YOLOv8 训练路径统一 4D + 配置驱动化实施方案（Phase0-4 已全部落地：基类多输入契约 / 布局配置化 / DetectHead 反向重写 / 损失数学移植+TAA接入 / 整批 \[B,C,H,W] 批化+标准 BN 语义） |
 
 ## 依赖关系
 
@@ -379,3 +379,4 @@ cmake --build build --config Release --target test_yolov8_loss     # YOLOv8 损�
 cmake --build build --config Release --target test_yolov8_real_train  # 真实训练
 cmake --build build --config Release --target test_yolov8_batch_train  # 整批 [B,C,H,W] 训练（Phase4）
 ```
+
