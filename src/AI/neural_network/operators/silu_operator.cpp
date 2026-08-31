@@ -60,17 +60,4 @@ mylib::result<void> SiluOperator::deserialize(const std::string& /*data*/) {
     return mylib::result<void>::success();
 }
 
-// 静态注册 SiLU 算子
-namespace {
-struct SiluRelay {
-    SiluRelay() {
-        registry::OperatorRegistry::register_operator("silu",
-            []() -> std::unique_ptr<OperatorBase> {
-                return std::make_unique<SiluOperator>();
-            });
-    }
-};
-static SiluRelay silu_relay;
-}
-
 } // namespace AI::neural_network::operators

@@ -275,16 +275,4 @@ mylib::result<void> BatchNormOperator::deserialize(const std::string& /*data*/) 
     return mylib::result<void>::success();
 }
 
-// ------------------------------------------------------------------------------
-// 静态注册算子
-// ------------------------------------------------------------------------------
-struct BatchNormRegistrar {
-    BatchNormRegistrar() {
-        registry::OperatorRegistry::register_operator("batch_norm",
-            []() { return std::make_unique<BatchNormOperator>(); });
-    }
-};
-
-static BatchNormRegistrar batch_norm_registrar;
-
 } // namespace AI::neural_network::operators

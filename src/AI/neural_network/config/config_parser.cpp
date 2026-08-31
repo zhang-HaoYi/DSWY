@@ -3,6 +3,7 @@
 
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/registry/builtin_registry.h"
 #include <fstream>
 #include <sstream>
 #include <set>
@@ -162,6 +163,7 @@ static mylib::result<NetworkConfig> json_to_config(const nlohmann::json& j) {
 // ──────────────────────────────────────────────
 
 mylib::result<NetworkConfig> ConfigParser::parse_network(const std::string& config_path) {
+    ensure_built_in_registered();
     std::ifstream file(config_path);
     if (!file.is_open()) {
         return mylib::result<NetworkConfig>::failure(
@@ -180,6 +182,7 @@ mylib::result<NetworkConfig> ConfigParser::parse_network(const std::string& conf
 }
 
 mylib::result<NetworkConfig> ConfigParser::parse_json(const std::string& json_str) {
+    ensure_built_in_registered();
     nlohmann::json j;
     try {
         j = nlohmann::json::parse(json_str);

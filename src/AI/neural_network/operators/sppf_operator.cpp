@@ -337,20 +337,4 @@ mylib::result<Tensor> SPPFOperator::backward(const Tensor& grad_output) {
     return r;
 }
 
-// ==============================================================================
-// 静态注册
-// ==============================================================================
-
-namespace {
-struct SPPFRelay {
-    SPPFRelay() {
-        registry::OperatorRegistry::register_operator("sppf",
-            []() -> std::unique_ptr<OperatorBase> {
-                return std::make_unique<SPPFOperator>();
-            });
-    }
-};
-static SPPFRelay sppf_relay;
-}
-
 } // namespace AI::neural_network::operators

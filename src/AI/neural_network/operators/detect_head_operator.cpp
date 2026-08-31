@@ -480,19 +480,4 @@ std::vector<DetectHeadOperator::Detection> DetectHeadOperator::nms(
 }
 
 // ==============================================================================
-// 静态注册
-// ==============================================================================
-
-namespace {
-struct DetectHeadRelay {
-    DetectHeadRelay() {
-        registry::OperatorRegistry::register_operator("detect_head",
-            []() -> std::unique_ptr<OperatorBase> {
-                return std::make_unique<DetectHeadOperator>();
-            });
-    }
-};
-static DetectHeadRelay detect_head_relay;
-}
-
 } // namespace AI::neural_network::operators

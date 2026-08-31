@@ -204,16 +204,4 @@ mylib::result<void> DenseOperator::deserialize(const std::string& /*data*/) {
     return mylib::result<void>::success();
 }
 
-// ------------------------------------------------------------------------------
-// 静态注册算子
-// ------------------------------------------------------------------------------
-struct DenseRegistrar {
-    DenseRegistrar() {
-        registry::OperatorRegistry::register_operator("dense",
-            []() { return std::make_unique<DenseOperator>(); });
-    }
-};
-
-static DenseRegistrar dense_registrar;
-
 } // namespace AI::neural_network::operators

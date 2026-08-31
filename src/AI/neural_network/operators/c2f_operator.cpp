@@ -494,19 +494,4 @@ mylib::result<Tensor> C2fOperator::backward(const Tensor& grad_output) {
 std::string C2fOperator::type() const { return "c2f"; }
 
 // ==============================================================================
-// 静态注册
-// ==============================================================================
-
-namespace {
-struct C2fRelay {
-    C2fRelay() {
-        registry::OperatorRegistry::register_operator("c2f",
-            []() -> std::unique_ptr<OperatorBase> {
-                return std::make_unique<C2fOperator>();
-            });
-    }
-};
-static C2fRelay c2f_relay;
-}
-
 } // namespace AI::neural_network::operators

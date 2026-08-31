@@ -33,7 +33,7 @@ add_test(NAME test_neural_network_core COMMAND test_neural_network_core)
 mylib_add_executable(
     NAME test_operator_registry
     SOURCES test_operator_registry.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_operator_registry COMMAND test_operator_registry)
 
@@ -43,7 +43,7 @@ add_test(NAME test_operator_registry COMMAND test_operator_registry)
 mylib_add_executable(
     NAME test_loss_registry
     SOURCES test_loss_registry.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_loss_registry COMMAND test_loss_registry)
 
@@ -53,7 +53,7 @@ add_test(NAME test_loss_registry COMMAND test_loss_registry)
 mylib_add_executable(
     NAME test_assigner
     SOURCES test_assigner.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_assigner COMMAND test_assigner)
 
@@ -102,7 +102,7 @@ endif()
 mylib_add_executable(
     NAME test_operators
     SOURCES test_operators.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_operators COMMAND test_operators)
 
@@ -113,7 +113,7 @@ add_test(NAME test_operators COMMAND test_operators)
 mylib_add_executable(
     NAME test_conv2d_op
     SOURCES test_conv2d_op.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_conv2d_op COMMAND test_conv2d_op)
 
@@ -123,7 +123,7 @@ add_test(NAME test_conv2d_op COMMAND test_conv2d_op)
 mylib_add_executable(
     NAME test_bn_op
     SOURCES test_bn_op.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_bn_op COMMAND test_bn_op)
 
@@ -154,14 +154,14 @@ endif()
 mylib_add_executable(
     NAME test_optimizer
     SOURCES test_optimizer.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_optimizer COMMAND test_optimizer)
 
 mylib_add_executable(
     NAME test_lr_scheduler
     SOURCES test_lr_scheduler.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_lr_scheduler COMMAND test_lr_scheduler)
 
@@ -171,7 +171,7 @@ add_test(NAME test_lr_scheduler COMMAND test_lr_scheduler)
 mylib_add_executable(
     NAME test_runtime_scheduler
     SOURCES test_runtime_scheduler.cpp
-    DEPENDS debug_test AI
+    DEPENDS debug_test ai_neural_network
 )
 add_test(NAME test_runtime_scheduler COMMAND test_runtime_scheduler)
 
@@ -181,7 +181,7 @@ add_test(NAME test_runtime_scheduler COMMAND test_runtime_scheduler)
 mylib_add_executable(
     NAME test_dag_builder
     SOURCES test_dag_builder.cpp
-    DEPENDS debug_test AI
+    DEPENDS debug_test ai_neural_network
 )
 add_test(NAME test_dag_builder COMMAND test_dag_builder)
 
@@ -192,7 +192,7 @@ add_test(NAME test_dag_builder COMMAND test_dag_builder)
 mylib_add_executable(
     NAME test_gemm
     SOURCES test_gemm.cpp
-    DEPENDS debug_test AI
+    DEPENDS debug_test ai_neural_network
 )
 add_test(NAME test_gemm COMMAND test_gemm)
 
@@ -223,7 +223,7 @@ endif()
 mylib_add_executable(
     NAME test_dataset
     SOURCES test_dataset.cpp
-    DEPENDS AI debug_test parser
+    DEPENDS ai_neural_network debug_test parser
 )
 add_test(NAME test_dataset COMMAND test_dataset)
 
@@ -233,7 +233,7 @@ add_test(NAME test_dataset COMMAND test_dataset)
 mylib_add_executable(
     NAME test_trainer
     SOURCES test_trainer.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_trainer COMMAND test_trainer)
 
@@ -243,7 +243,7 @@ add_test(NAME test_trainer COMMAND test_trainer)
 mylib_add_executable(
     NAME test_dag_trainer
     SOURCES test_dag_trainer.cpp
-    DEPENDS AI debug_test parser
+    DEPENDS ai_neural_network debug_test parser
 )
 add_test(NAME test_dag_trainer COMMAND test_dag_trainer)
 
@@ -254,7 +254,7 @@ add_test(NAME test_dag_trainer COMMAND test_dag_trainer)
 mylib_add_executable(
     NAME test_detection_loss
     SOURCES test_detection_loss.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_detection_loss COMMAND test_detection_loss)
 
@@ -265,7 +265,7 @@ add_test(NAME test_detection_loss COMMAND test_detection_loss)
 mylib_add_executable(
     NAME test_yolov8_loss
     SOURCES test_yolov8_loss.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_yolov8_loss COMMAND test_yolov8_loss)
 
@@ -275,7 +275,7 @@ add_test(NAME test_yolov8_loss COMMAND test_yolov8_loss)
 mylib_add_executable(
     NAME test_inference
     SOURCES test_inference.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_inference COMMAND test_inference)
 
@@ -286,7 +286,7 @@ add_test(NAME test_inference COMMAND test_inference)
 mylib_add_executable(
     NAME test_detect_head
     SOURCES test_detect_head.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_detect_head COMMAND test_detect_head)
 
@@ -296,7 +296,7 @@ add_test(NAME test_detect_head COMMAND test_detect_head)
 mylib_add_executable(
     NAME test_checkpoint
     SOURCES test_checkpoint.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_checkpoint COMMAND test_checkpoint)
 
@@ -309,7 +309,7 @@ if(nlohmann_json_FOUND)
     mylib_add_executable(
         NAME new_test_yolov8
         SOURCES new_test_yolov8.cpp
-        DEPENDS AI debug_test
+        DEPENDS ai_neural_network debug_test
     )
     target_link_libraries(new_test_yolov8 PRIVATE nlohmann_json::nlohmann_json)
     add_test(NAME new_test_yolov8 COMMAND new_test_yolov8)
@@ -322,7 +322,7 @@ endif()
 mylib_add_executable(
     NAME test_yolov8_train
     SOURCES test_yolov8_train.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_yolov8_train COMMAND test_yolov8_train)
 
@@ -339,7 +339,7 @@ if(nlohmann_json_FOUND)
             ${CMAKE_SOURCE_DIR}/src/AI/neural_network/config/config_parser.cpp
             ${CMAKE_SOURCE_DIR}/src/AI/neural_network/basic/basic_network.cpp
             ${CMAKE_SOURCE_DIR}/src/AI/neural_network/builder/network_builder.cpp
-        DEPENDS debug_test AI
+        DEPENDS debug_test ai_neural_network
     )
     target_link_libraries(test_yolov8_config PRIVATE nlohmann_json::nlohmann_json)
     target_include_directories(test_yolov8_config PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -349,20 +349,12 @@ endif()
 
 # ------------------------------------------------------------------------------
 # 单图过拟合测试（真实检测数据集：NDJSON→COCO 缓存 + DetectDataset 懒加载 + 密度网络）
-# 说明：
-# - 经 ndjson_converter::load_or_convert 命中旧分支已有缓存（共享 res/datasets）
-# - 为命中缓存，本目标输出目录设为 ${CMAKE_BINARY_DIR}/tests/$<CONFIG>（即 exe 的
-#   parent_path == build/tests/<CONFIG>），使路径逻辑 produce 相同缓存根目录
-# - stb_image 实现宏 STB_IMAGE_IMPLEMENTATION 在测试源文件 test_overfit_single_image.cpp
-#   内定义一次，故需保证该源文件被独立编译（见 SOURCES）
-# - 依赖 parser（ndjson_converter 解析 NDJSON）与 network（由 AI 传递，用于下载）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
     NAME test_overfit_single_image
     SOURCES test_overfit_single_image.cpp
-    DEPENDS AI debug_test parser
+    DEPENDS ai_neural_network debug_test parser
 )
-# 覆盖默认的 neural_network 子目录输出，改为输出到 tests/<CONFIG> 根目录（共享缓存）
 set_target_properties(test_overfit_single_image PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>"
 )
@@ -370,34 +362,30 @@ add_test(NAME test_overfit_single_image COMMAND test_overfit_single_image)
 
 # ------------------------------------------------------------------------------
 # YOLOv8 端到端测试（ConfigParser + DAGBuilder + TensorRouter + DAGTrainer + InferenceEngine）
-# 验证完整流水线：解析 YOLOv8n/s/m/l/x 配置（含 connections）→ 构建 DAG → 路由验证 → 训练构建 → 前向验证
-# 依赖 AI 库（含 config_parser、dag_builder、tensor_router、dag_trainer、inference_engine、全部算子）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
     NAME test_yolov8_e2e
     SOURCES test_yolov8_e2e.cpp
-    DEPENDS AI debug_test
+    DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_yolov8_e2e COMMAND test_yolov8_e2e)
 
 # ------------------------------------------------------------------------------
 # YOLOv8 真实数据集训练流水线验证（NDJSON→DetectDataset→DAGBuilder→DAGTrainer→训练循环）
-# 使用小型检测数据集做 smoke test，验证管道不崩溃、损失可计算
 # ------------------------------------------------------------------------------
 mylib_add_executable(
     NAME test_yolov8_real_train
     SOURCES test_yolov8_real_train.cpp
-    DEPENDS AI debug_test parser
+    DEPENDS ai_neural_network debug_test parser
 )
 add_test(NAME test_yolov8_real_train COMMAND test_yolov8_real_train)
 
 # ------------------------------------------------------------------------------
 # YOLOv8 整批 [B,C,H,W] 训练路径验证（Phase4：整批前向 + 标准 BN 语义 + 逐样本损失切片）
-# 用 YOLOV8n 预设 + 合成双样本，验证 B>1 整批训练可用、损失有限无 NaN
 # ------------------------------------------------------------------------------
 mylib_add_executable(
     NAME test_yolov8_batch_train
     SOURCES test_yolov8_batch_train.cpp
-    DEPENDS AI debug_test parser
+    DEPENDS ai_neural_network debug_test parser
 )
 add_test(NAME test_yolov8_batch_train COMMAND test_yolov8_batch_train)

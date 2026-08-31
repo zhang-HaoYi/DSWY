@@ -400,26 +400,4 @@ mylib::result<void> AvgPoolOperator::deserialize(const std::string& data) {
     return mylib::result<void>::success();
 }
 
-// ==============================================================================
-// 静态注册
-// ==============================================================================
-
-struct MaxPoolRelay {
-    MaxPoolRelay() {
-        registry::OperatorRegistry::register_operator("max_pool2d",
-            []() { return std::make_unique<MaxPoolOperator>(); });
-    }
-};
-
-static MaxPoolRelay max_pool_relay;
-
-struct AvgPoolRelay {
-    AvgPoolRelay() {
-        registry::OperatorRegistry::register_operator("avg_pool2d",
-            []() { return std::make_unique<AvgPoolOperator>(); });
-    }
-};
-
-static AvgPoolRelay avg_pool_relay;
-
 } // namespace AI::neural_network::operators

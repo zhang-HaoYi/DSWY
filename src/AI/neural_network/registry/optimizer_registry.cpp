@@ -50,43 +50,4 @@ bool OptimizerRegistry::is_registered(const std::string& type) {
     return get_registry().has(type);
 }
 
-// ==============================================================================
-// 内置优化器静态注册
-// ==============================================================================
-
-namespace {
-// 通过 OptimizerKind 枚举创建对应的 Optimizer 实例
-std::unique_ptr<training::Optimizer> create_optimizer_by_kind(
-        training::OptimizerKind kind,
-        const training::OptimizerConfig& config) {
-    training::OptimizerConfig cfg = config;
-    cfg.kind = kind;
-    return std::make_unique<training::Optimizer>(cfg);
-}
-
-// 静态注册器：确保内置优化器在程序启动时注册
-struct BuiltInOptimizerRegistrar {
-    BuiltInOptimizerRegistrar() {
-        // "sgd" -> SGD
-        OptimizerRegistry::register_optimizer("sgd",
-            [](const training::OptimizerConfig& config) -> std::unique_ptr<training::Optimizer> {
-                return create_optimizer_by_kind(training::OptimizerKind::SGD, config);
-            });
-
-        // "adam" -> Adam
-        OptimizerRegistry::register_optimizer("adam",
-            [](const training::OptimizerConfig& config) -> std::unique_ptr<training::Optimizer> {
-                return create_optimizer_by_kind(training::OptimizerKind::Adam, config);
-            });
-
-        // "adamw" -> AdamW
-        OptimizerRegistry::register_optimizer("adamw",
-            [](const training::OptimizerConfig& config) -> std::unique_ptr<training::Optimizer> {
-                return create_optimizer_by_kind(training::OptimizerKind::AdamW, config);
-            });
-    }
-} built_in_optimizer_registrar;  // NOLINT
-
-} // anonymous namespace
-
 } // namespace AI::neural_network::registry

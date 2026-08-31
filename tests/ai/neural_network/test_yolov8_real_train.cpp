@@ -17,27 +17,7 @@
 #include "AI/neural_network/data/detect_dataset.h"
 #include "AI/neural_network/data/ndjson_converter.h"
 #include "AI/neural_network/registry/dataset_registry.h"
-
-// 强制链接静态库中的算子注册对象
-#include "AI/neural_network/operators/conv2d_operator.h"
-#include "AI/neural_network/operators/batch_norm_operator.h"
-#include "AI/neural_network/operators/silu_operator.h"
-#include "AI/neural_network/operators/c2f_operator.h"
-#include "AI/neural_network/operators/sppf_operator.h"
-#include "AI/neural_network/operators/upsample_operator.h"
-#include "AI/neural_network/operators/concat_operator.h"
-#include "AI/neural_network/operators/detect_head_operator.h"
-#include "AI/neural_network/operators/dense_operator.h"
-#include "AI/neural_network/operators/activation_operator.h"
-#include "AI/neural_network/operators/pooling_operator.h"
-#include "AI/neural_network/operators/upsample_operator.h"
-#include "AI/neural_network/operators/concat_operator.h"
-#include "AI/neural_network/operators/c2f_operator.h"
-#include "AI/neural_network/operators/sppf_operator.h"
-#include "AI/neural_network/operators/detect_head_operator.h"
-#include "AI/neural_network/registry/loss_operators.h"
-#include "AI/neural_network/loss/yolov8_loss.h"
-#include "AI/neural_network/registry/loss_registry.h"
+#include "AI/neural_network/registry/builtin_registry.h"
 
 #include "message/print.hpp"
 #include "thread/pool.hpp"
@@ -49,36 +29,6 @@
 #include <iostream>
 #include <string>
 
-namespace {
-void force_register() {
-    using namespace AI::neural_network::operators;
-    Conv2dOperator c; (void)c;
-    BatchNormOperator b; (void)b;
-    SiluOperator s; (void)s;
-    DenseOperator d; (void)d;
-    ActivationOperator a(ActivationType::RELU); (void)a;
-    UpsampleOperator u; (void)u;
-    ConcatOperator cat; (void)cat;
-    // C2f/SPPF/DetectHead 需要 config 才能构造，但实例化即可触发链接
-    C2fOperator c2f; (void)c2f;
-    SPPFOperator sppf; (void)sppf;
-    DetectHeadOperator dh; (void)dh;
-    MseLoss ml; (void)ml;
-    CrossEntropyLoss ce; (void)ce;
-    CiouLoss ciou; (void)ciou;
-    DflLoss dfl; (void)dfl;
-    BinaryCrossEntropyLoss bce; (void)bce;
-    FocalLoss focal; (void)focal;
-    HuberLoss huber; (void)huber;
-
-    // 手动注册 yolov8 损失函数
-    AI::neural_network::registry::LossRegistry::register_loss("yolov8",
-        []() -> std::unique_ptr<AI::neural_network::LossBase> {
-            return std::make_unique<AI::neural_network::loss::Yolov8Loss>();
-        });
-}
-}
-
 static const std::string DEFAULT_NDJSON = "E:\\下载\\123.ndjson";
 
 class yolov8_real_train_fixture : public debug::test::test_fixture {
@@ -86,7 +36,7 @@ protected:
     void set_up() override {
         auto& pool = thread::get_pool();
         if (!pool.is_initialized()) pool.init();
-        force_register();
+        ensure_built_in_registered();
         ndjson_path = DEFAULT_NDJSON;
 
         // 设置数据集配置（config.dataset 驱动）

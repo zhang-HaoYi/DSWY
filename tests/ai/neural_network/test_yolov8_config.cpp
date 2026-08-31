@@ -11,6 +11,7 @@
 #include "AI/neural_network/config/config_parser.h"
 #include "AI/neural_network/builder/network_builder.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/operators/conv2d_operator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/silu_operator.h"
@@ -35,24 +36,6 @@ using namespace AI::neural_network;
 using namespace AI::neural_network::operators;
 using namespace AI::neural_network::registry;
 using namespace AI::neural_network::builder;
-
-// 静态库按需拉取 .obj：链接 AI 库时，若本 TU 不引用算子/损失实现源符号，
-// 其全局静态注册对象（驱动 OperatorRegistry 注册的构造器）不会被执行。
-// 这里通过 include 这些实现头 + 实例化无害符号，强制拉入对应 .obj，使注册生效。
-namespace {
-void force_register_neural_network() {
-    using namespace AI::neural_network::operators;
-    Conv2dOperator c;           (void)c;
-    DenseOperator d;            (void)d;
-    ActivationOperator a(AI::neural_network::operators::ActivationType::RELU); (void)a;
-    BatchNormOperator b;        (void)b;
-    SiluOperator s;             (void)s;
-    UpsampleOperator u;         (void)u;
-    ConcatOperator ct;          (void)ct;
-    MaxPoolOperator mp;         (void)mp;
-    AvgPoolOperator ap;         (void)ap;
-}
-}
 
 // ==============================================================================
 // 辅助：从 __FILE__ 推导项目根目录，构建配置文件绝对路径
@@ -355,8 +338,8 @@ DEBUG_TEST_F(yolov8_config_fixture, forward_propagation_detect_head) {
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
 
-    // 强制触发算子实现的静态注册对象被执行（绕开静态库按需拉取）
-    force_register_neural_network();
+    // 一次性注册全部内置算子/损失/优化器/分配器（幂等）
+    ensure_built_in_registered();
 
     print(MES::_inf, "============================================");
     print(MES::_inf, "  YOLOv8-S 配置驱动端到端测试");

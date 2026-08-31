@@ -558,26 +558,4 @@ std::string HuberLoss::format_loss() const {
     return "loss " + std::to_string(last_value_) + " (huber)";
 }
 
-// ─────────────── 静态注册 ───────────────
-struct LossRegistrar {
-    LossRegistrar() {
-        registry::LossRegistry::register_loss("mse",
-            []() { return std::make_unique<MseLoss>(); });
-        registry::LossRegistry::register_loss("cross_entropy",
-            []() { return std::make_unique<CrossEntropyLoss>(); });
-        registry::LossRegistry::register_loss("ciou",
-            []() { return std::make_unique<CiouLoss>(); });
-        registry::LossRegistry::register_loss("dfl",
-            []() { return std::make_unique<DflLoss>(); });
-        registry::LossRegistry::register_loss("binary_cross_entropy",
-            []() { return std::make_unique<BinaryCrossEntropyLoss>(); });
-        registry::LossRegistry::register_loss("focal",
-            []() { return std::make_unique<FocalLoss>(); });
-        registry::LossRegistry::register_loss("huber",
-            []() { return std::make_unique<HuberLoss>(); });
-    }
-};
-
-static LossRegistrar loss_registrar;
-
 } // namespace AI::neural_network::operators

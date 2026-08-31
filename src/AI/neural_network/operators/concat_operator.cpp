@@ -234,19 +234,4 @@ mylib::result<std::vector<Tensor>> ConcatOperator::backward_multi(const Tensor& 
 }
 
 // ==============================================================================
-// 静态注册
-// ==============================================================================
-
-namespace {
-struct ConcatRelay {
-    ConcatRelay() {
-        registry::OperatorRegistry::register_operator("concat",
-            []() -> std::unique_ptr<OperatorBase> {
-                return std::make_unique<ConcatOperator>();
-            });
-    }
-};
-static ConcatRelay concat_relay;
-}
-
 } // namespace AI::neural_network::operators

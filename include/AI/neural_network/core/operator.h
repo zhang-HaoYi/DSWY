@@ -22,6 +22,7 @@
 #include <functional>
 #include "mylib/result.hpp"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/core/layout.h"
 #include "AI/neural_network/basic/parameter.h"
 
 namespace AI::neural_network {
@@ -75,6 +76,9 @@ public:
 
     // 获取算子类型
     virtual std::string type() const = 0;
+
+    // 获取算子声明的布局类型（默认 image；LLM 算子 override 为 sequence）
+    virtual LayoutKind layout() const { return LayoutKind::image; }
 
     // 设置训练/推理模式（BatchNormOperator override 切换统计模式；默认空实现）
     virtual void set_training(bool /*training*/) {}

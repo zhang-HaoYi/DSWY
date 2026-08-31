@@ -838,25 +838,4 @@ mylib::result<std::string> Yolov8Loss::serialize_config() const {
     return mylib::result<std::string>::success(oss.str());
 }
 
-// ==============================================================================
-// 静态注册
-// ==============================================================================
-
-namespace {
-struct Yolov8LossRelay {
-    Yolov8LossRelay() {
-        registry::LossRegistry::register_loss("yolov8",
-            []() -> std::unique_ptr<LossBase> {
-                return std::make_unique<Yolov8Loss>();
-            });
-        // 注册目标分配器（配置驱动：assigner_type 经 AssignerRegistry 创建）
-        registry::AssignerRegistry::register_assigner("task_aligned",
-            []() -> std::unique_ptr<training::AssignerBase> {
-                return std::make_unique<training::TaskAlignedAssigner>();
-            });
-    }
-};
-static Yolov8LossRelay yolov8_loss_relay;
-}
-
 } // namespace AI::neural_network::loss

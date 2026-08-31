@@ -1,0 +1,142 @@
+// builtin_registry.cpp - 内置算子/损失/优化器/数据集/分配器统一注册
+// 收敛所有静态 registrar 为配置引擎入口的一次性注册
+// 替代各算子 .cpp 中分散的静态 registrar + 各调用方手写 force_register()
+
+#include "AI/neural_network/registry/builtin_registry.h"
+#include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/registry/loss_registry.h"
+#include "AI/neural_network/registry/optimizer_registry.h"
+#include "AI/neural_network/registry/dataset_registry.h"
+#include "AI/neural_network/registry/assigner_registry.h"
+
+// 算子头文件
+#include "AI/neural_network/operators/conv2d_operator.h"
+#include "AI/neural_network/operators/dense_operator.h"
+#include "AI/neural_network/operators/activation_operator.h"
+#include "AI/neural_network/operators/silu_operator.h"
+#include "AI/neural_network/operators/pooling_operator.h"
+#include "AI/neural_network/operators/batch_norm_operator.h"
+#include "AI/neural_network/operators/upsample_operator.h"
+#include "AI/neural_network/operators/concat_operator.h"
+#include "AI/neural_network/operators/composite_operator.h"
+#include "AI/neural_network/operators/c2f_operator.h"
+#include "AI/neural_network/operators/sppf_operator.h"
+#include "AI/neural_network/operators/detect_head_operator.h"
+
+// 损失函数头文件
+#include "AI/neural_network/registry/loss_operators.h"
+#include "AI/neural_network/loss/yolov8_loss.h"
+
+// 优化器头文件
+#include "AI/neural_network/training/optimizer.h"
+
+// 分配器头文件
+#include "AI/neural_network/training/task_aligned_assigner.h"
+
+#include <mutex>
+
+namespace AI::neural_network {
+
+void ensure_built_in_registered() {
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        using registry::OperatorRegistry;
+        using registry::LossRegistry;
+        using registry::OptimizerRegistry;
+        using registry::AssignerRegistry;
+
+        // ── 内置算子注册（全部声明 image 布局）──
+        OperatorRegistry::register_operator("conv2d",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::Conv2dOperator>(); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("dense",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::DenseOperator>(); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("relu",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::ActivationOperator>(operators::ActivationType::RELU); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("sigmoid",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::ActivationOperator>(operators::ActivationType::SIGMOID); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("silu",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::SiluOperator>(); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("max_pool2d",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::MaxPoolOperator>(); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("avg_pool2d",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::AvgPoolOperator>(); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("batch_norm",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::BatchNormOperator>(); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("upsample",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::UpsampleOperator>(); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("concat",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::ConcatOperator>(); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("composite",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::CompositeOperator>(); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("c2f",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::C2fOperator>(); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("sppf",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::SPPFOperator>(); },
+            LayoutKind::image);
+        OperatorRegistry::register_operator("detect_head",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::DetectHeadOperator>(); },
+            LayoutKind::image);
+
+        // ── 内置损失函数注册 ──
+        LossRegistry::register_loss("mse",
+            []() { return std::make_unique<operators::MseLoss>(); });
+        LossRegistry::register_loss("cross_entropy",
+            []() { return std::make_unique<operators::CrossEntropyLoss>(); });
+        LossRegistry::register_loss("ciou",
+            []() { return std::make_unique<operators::CiouLoss>(); });
+        LossRegistry::register_loss("dfl",
+            []() { return std::make_unique<operators::DflLoss>(); });
+        LossRegistry::register_loss("binary_cross_entropy",
+            []() { return std::make_unique<operators::BinaryCrossEntropyLoss>(); });
+        LossRegistry::register_loss("focal",
+            []() { return std::make_unique<operators::FocalLoss>(); });
+        LossRegistry::register_loss("huber",
+            []() { return std::make_unique<operators::HuberLoss>(); });
+        LossRegistry::register_loss("yolov8",
+            []() -> std::unique_ptr<LossBase> { return std::make_unique<loss::Yolov8Loss>(); });
+
+        // ── 内置优化器注册 ──
+        OptimizerRegistry::register_optimizer("sgd",
+            [](const training::OptimizerConfig& config) -> std::unique_ptr<training::Optimizer> {
+                training::OptimizerConfig cfg = config;
+                cfg.kind = training::OptimizerKind::SGD;
+                return std::make_unique<training::Optimizer>(cfg);
+            });
+        OptimizerRegistry::register_optimizer("adam",
+            [](const training::OptimizerConfig& config) -> std::unique_ptr<training::Optimizer> {
+                training::OptimizerConfig cfg = config;
+                cfg.kind = training::OptimizerKind::Adam;
+                return std::make_unique<training::Optimizer>(cfg);
+            });
+        OptimizerRegistry::register_optimizer("adamw",
+            [](const training::OptimizerConfig& config) -> std::unique_ptr<training::Optimizer> {
+                training::OptimizerConfig cfg = config;
+                cfg.kind = training::OptimizerKind::AdamW;
+                return std::make_unique<training::Optimizer>(cfg);
+            });
+
+        // ── 内置数据集注册 ──
+        // ndjson 和 coco 的工厂函数涉及 DetectDataset 和 ndjson_converter 的复杂逻辑，
+        // 保留在 dataset_registry.cpp 的静态 Registrar 中（已保留）。
+
+        // ── 内置分配器注册 ──
+        AssignerRegistry::register_assigner("task_aligned",
+            []() -> std::unique_ptr<training::AssignerBase> {
+                return std::make_unique<training::TaskAlignedAssigner>();
+            });
+    });
+}
+
+} // namespace AI::neural_network

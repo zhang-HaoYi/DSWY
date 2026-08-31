@@ -12,6 +12,7 @@
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/runtime/dag_builder.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/core/layout.h"
 
 // 具体算子头文件（供 dynamic_cast + setup / forward_multi 调用）
 #include "AI/neural_network/operators/conv2d_operator.h"
@@ -250,6 +251,34 @@ mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
         }
 
         result->operators.push_back(std::move(op));
+    }
+
+    // ── Step 2.5: 布局兼容性校验 ──
+    // 从注册表获取每个算子声明的布局，校验相邻节点布局一致
+    {
+        std::map<std::string, LayoutKind> node_layouts;
+        // input 节点默认 image 布局
+        node_layouts["input"] = LayoutKind::image;
+        for (const auto& name : sorted_names) {
+            auto config_it = name_to_config.find(name);
+            if (config_it != name_to_config.end()) {
+                auto layout_result = registry::OperatorRegistry::get_layout(config_it->second->type);
+                node_layouts[name] = layout_result.ok() ? layout_result.value() : LayoutKind::image;
+            }
+        }
+
+        for (const auto& conn : config.connections) {
+            auto from_it = node_layouts.find(conn.from);
+            auto to_it = node_layouts.find(conn.to);
+            if (from_it != node_layouts.end() && to_it != node_layouts.end()) {
+                if (!layouts_compatible(from_it->second, to_it->second)) {
+                    return mylib::result<std::unique_ptr<DAGBuildResult>>::failure(
+                        mylib::error_code::invalid_argument,
+                        layout_mismatch_error(conn.from, from_it->second,
+                                              conn.to, to_it->second));
+                }
+            }
+        }
     }
 
     // ── Step 3: 创建 DAGNode ──

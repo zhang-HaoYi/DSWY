@@ -426,16 +426,4 @@ void Conv2dOperator::col2im(
     }
 }
 
-// ------------------------------------------------------------------------------
-// 静态注册算子
-// ------------------------------------------------------------------------------
-struct Conv2dRegistrar {
-    Conv2dRegistrar() {
-        registry::OperatorRegistry::register_operator("conv2d",
-            []() { return std::make_unique<Conv2dOperator>(); });
-    }
-};
-
-static Conv2dRegistrar conv2d_registrar;
-
 } // namespace AI::neural_network::operators

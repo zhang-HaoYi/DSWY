@@ -32,7 +32,8 @@ set(MYLIB_ALL_TARGETS
     mylib_aria2
     mylib_ffmpeg
     mylib_docker
-    mylib_AI
+    mylib_ai_client
+    mylib_ai_neural_network
     mylib_ai_network
     mylib_ai_network_gpu
     mylib_CV_frame

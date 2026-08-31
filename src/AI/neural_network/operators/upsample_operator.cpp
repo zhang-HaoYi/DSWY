@@ -247,19 +247,4 @@ mylib::result<void> UpsampleOperator::deserialize(const std::string& data) {
     return mylib::result<void>::success();
 }
 
-// ==============================================================================
-// 静态注册
-// ==============================================================================
-namespace {
-struct UpsampleRelay {
-    UpsampleRelay() {
-        registry::OperatorRegistry::register_operator("upsample",
-            []() -> std::unique_ptr<OperatorBase> {
-                return std::make_unique<UpsampleOperator>();
-            });
-    }
-};
-static UpsampleRelay upsample_relay;
-}
-
 } // namespace AI::neural_network::operators

@@ -82,24 +82,4 @@ mylib::result<void> ActivationOperator::deserialize(const std::string& /*data*/)
     return mylib::result<void>::success();
 }
 
-// 静态注册ReLU算子
-struct ReLURelay {
-    ReLURelay() {
-        registry::OperatorRegistry::register_operator("relu",
-            []() { return std::make_unique<ActivationOperator>(ActivationType::RELU); });
-    }
-};
-
-static ReLURelay relu_relay;
-
-// 静态注册Sigmoid算子
-struct SigmoidRelay {
-    SigmoidRelay() {
-        registry::OperatorRegistry::register_operator("sigmoid",
-            []() { return std::make_unique<ActivationOperator>(ActivationType::SIGMOID); });
-    }
-};
-
-static SigmoidRelay sigmoid_relay;
-
 } // namespace AI::neural_network::operators

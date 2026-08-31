@@ -21,6 +21,7 @@
 #include "mylib/result.hpp"
 #include "runtime/registry/type_registry.hpp"
 #include "AI/neural_network/core/operator.h"
+#include "AI/neural_network/core/layout.h"
 
 namespace AI::neural_network::registry {
 
@@ -30,9 +31,14 @@ public:
     // 获取全局算子注册表
     static runtime::registry::TypeRegistry& get_registry();
 
-    // 注册算子工厂
+    // 注册算子工厂（无布局声明，回退为 image）
     static mylib::result<void> register_operator(const std::string& type,
                                                 OperatorFactory factory);
+
+    // 注册算子工厂 + 显式布局声明（定稿方案：注册时声明布局为硬约束元信息）
+    static mylib::result<void> register_operator(const std::string& type,
+                                                OperatorFactory factory,
+                                                LayoutKind layout);
 
     // 创建算子（返回 shared_ptr，与 TypeRegistry 的 shared_ptr 模型一致）
     static mylib::result<std::shared_ptr<OperatorBase>> create(const std::string& type);
@@ -42,6 +48,9 @@ public:
 
     // 检查算子是否已注册
     static bool is_registered(const std::string& type);
+
+    // 获取算子在注册时声明的布局类型（注册表为唯一可信来源）
+    static mylib::result<LayoutKind> get_layout(const std::string& type);
 };
 
 } // namespace AI::neural_network::registry
