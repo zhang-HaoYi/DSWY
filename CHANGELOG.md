@@ -8,6 +8,26 @@
 ---
 ## [Unreleased] - 2026-08-31
 
+### 神经网络：BN eval + 检测 per-sample 分组 + DAGTrainer 推理可视化
+
+**Changed**
+
+- **BN eval 模式**：OperatorBase 加 virtual set_training(bool) + CompositeOperator 级联到 subs_；修复 SPPFOperator 缺失 add_sub_operator 导致 BN 参数未收集 bug。
+- **检测接口 per-sample 分组**：InferenceResult.detections 改为 vector<vector<Detection>>；DetectDflNmsDecoder 改为逐样本 NMS（修正全局 NMS 语义 bug）；detect() flatten 向后兼容。
+- **DAGTrainer 推理可视化**：inference_mode_ 开关复用 forward_once；val/test 推理可视化；vis_dir 默认 <dataset_root>/vis/。
+- **fill_detect_config 独立函数** + yolov8_decode 别名注册。
+- **DetectDataset 对齐旧分支**：count_splits/load_coco/split_counts。
+- **ndjson 工厂 images_dir 自动推导**。
+- **draw_inference_preview**：GT+预测框动态网格拼图。
+
+**Tests**
+
+- test_inference 17/17, test_dataset 17/17, test_dag_trainer 5/5, test_yolov8_real_train 4/4。
+
+---
+
+## [Unreleased] - 2026-08-31
+
 ### 🎯 neural_network：配置驱动数据集 + 统一返回契约 + 可插拔解码器
 
 **Changed**

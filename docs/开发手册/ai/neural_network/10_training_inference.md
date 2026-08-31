@@ -156,6 +156,13 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 | `visualize` | bool | false | 是否在训练中可视化预览（需数据集支持） |
 | `visualize_every` | int | 1 | 每 N epoch 可视化一次（0 关闭） |
 | `visualize_count` | int | 4 | 每次可视化几张图（0 全部） |
+| `val_interval` | int | 0 | 每 N epoch 做一次 val 推理可视化（0=关闭） |
+| `val_samples` | int | 4 | val 随机抽样数（0=全部 val） |
+| `val_conf` | float | 0.25 | val 推理置信度阈值 |
+| `test_on_finish` | bool | false | 训练结束后自动跑 test 评估 |
+| `test_samples` | int | 0 | test 抽样数（0=全部） |
+| `test_conf` | float | 0.25 | test 推理置信度阈值 |
+| `vis_dir` | string | "" | 可视化保存目录（空=默认 `<dataset_root>/vis/`） |
 
 ### 使用示例
 
@@ -321,17 +328,21 @@ auto opt = registry::OptimizerRegistry::create("adamw", config).value();
 - **图像解码**：使用 stb_image / OpenCV，缩放到目标尺寸后归一化，输出 `[C,H,W]` Tensor
 - **target 格式**：`[N, 5]`（每行 `[class_id, xc, yc, w, h]`，归一化中心框）
 - **便捷工厂**：`DetectDataset::create(ndjson_path)` 经 `ndjson_converter` 自动准备数据
+- **按 split 加载**：`DetectDataset::load_coco(coco_path, images_dir, split_filter)` 按 split 过滤加载
+- **split 统计**：`count_splits(coco_path)` 静态方法统计各 split 图像数；`split_counts()` 实例方法统计已加载数据
 - **类别数推断**：`num_classes()` 返回 unique class_id 数量（用于 `num_classes: "auto"` 配置）
 - **可视化支持**：`supports_visualization()` 返回 true（`Dataset` 基类默认 false）
+- **图像路径自动推导**：`DatasetRegistry` 的 ndjson 工厂在 `images_dir` 为空时，从 COCO 路径自动推导 `images` 目录
 
 ### BatchVisualizer（`data/batch_visualizer.h`）
 
 训练批可视化辅助，对齐旧分支 `image_save_router::draw_batch_preview` 接口。
 
 - `to_batch_inputs(inputs)` / `to_batch_targets(targets)`：从 Tensor 转换为 CHW float 格式
-- `draw_batch_preview(batch_inputs, batch_targets, img_size, window_size)`：将 batch 内所有图片 + **所有** GT 框动态排列到画布（`ceil(sqrt(N))×ceil(sqrt(N))` 网格）
+- `draw_batch_preview(batch_inputs, batch_targets, img_size, canvas_size)`：GT 框（绿）动态网格拼图
+- `draw_inference_preview(batch_inputs, batch_targets, batch_detections, img_size, canvas_size)`：GT 框（绿）+ 预测框（红）动态网格拼图
+- 内部共享 `compose_grid` 动态拼图逻辑 + `chw_to_bgr` 格式转换
 - 仅在 `USE_OPENCV` 宏定义时生效，否则返回空 Mat
-- DAGTrainer epoch 结束条件调用，不含绘制逻辑
 
 ### NdjsonConverter（`data/ndjson_converter.h`）
 
@@ -356,4 +367,65 @@ auto result = trainer.run(dataset, train_cfg).value();
 inference::InferenceEngine engine(net_cfg);
 auto out = engine.forward(input).value();
 auto post = engine.postprocess(out).value();  // softmax + top-k
+```
+
+## 检测解码器（PostProcessor）
+
+### 接口
+
+```cpp
+class PostProcessor {
+public:
+    virtual mylib::result<InferenceResult> decode(
+        const std::vector<Tensor>& raw,
+        const PostProcessConfig& config) const = 0;
+};
+```
+
+### InferenceResult（per-sample 分组）
+
+```cpp
+struct InferenceResult {
+    std::vector<Tensor>                    outputs;     // 原始网络输出
+    std::vector<std::vector<Detection>>    detections;  // 按样本分组：detections[i] = 第 i 张图的检测结果
+    float  elapsed_ms = 0.0f;
+    bool   ok = false;
+    std::string error;
+};
+```
+
+### 内建解码器
+
+| 解码器类型 | 注册名 | 说明 |
+|-----------|--------|------|
+| NoneDecoder | `"none"` | 直接返回原始输出，不做解码 |
+| ClassifySoftmaxTopkDecoder | `"classify_softmax_topk"` | softmax + top-k 分类 |
+| DetectDflNmsDecoder | `"yolov8_decode"` / `"detect_dfl_nms"` | DFL decode + softmax 分类 + **逐样本 NMS** |
+
+### fill_detect_config
+
+从网络配置 + 运行时特征图自动填充检测解码器所需的元数据：
+
+```cpp
+inference::PostProcessConfig pcfg;
+pcfg.decoder = "yolov8_decode";
+pcfg.conf_threshold = 0.25f;
+inference::fill_detect_config(pcfg, net_config, operators, names, get_tensor, inputs);
+```
+
+### DAGTrainer 推理可视化
+
+DAGTrainer 内置 `inference_mode_` 开关，复用 `forward_once` 进行推理：
+
+```cpp
+training::TrainConfig cfg;
+cfg.val_interval = 5;      // 每 5 epoch 验证一次
+cfg.val_samples = 4;        // 随机抽 4 张 val 图
+cfg.val_conf = 0.25f;
+cfg.test_on_finish = true;  // 训练后跑 test
+cfg.vis_dir = "";            // 默认 <dataset_root>/vis/
+
+auto result = trainer.run(dataset, cfg);
+// 自动在 val_interval 时生成 val_epoch_5_val.png
+// 训练结束后生成 test_final_test.png
 ```

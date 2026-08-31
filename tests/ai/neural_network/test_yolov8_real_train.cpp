@@ -186,8 +186,14 @@ DEBUG_TEST_F(yolov8_real_train_fixture, train_1_epoch) {
     train_cfg.seed = 42;
     train_cfg.visualize = true;
     train_cfg.visualize_every = 1;
+    // 学习率调度：warmup 3 轮 + 余弦退火
+    train_cfg.lr_scheduler_type = "cosine";
+    train_cfg.warmup_epochs = 3;
+    train_cfg.warmup_lr = 0.001f;
+    train_cfg.final_lr = 0.0001f;
 
-    print(MES::_inf, "开始 YOLOv8n 10 轮训练...");
+    print(MES::_inf, "开始 YOLOv8n 10 轮训练（warmup=3, cosine, lr={}→{}）...",
+        train_cfg.warmup_lr, train_cfg.final_lr);
     auto t0 = std::chrono::steady_clock::now();
     auto result = trainer.run(*ds.value(), train_cfg);
     auto t1 = std::chrono::steady_clock::now();

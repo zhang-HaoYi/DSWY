@@ -154,6 +154,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - **TensorResult 通用返回体落地**：NetworkConfig 加 outputs 字段（name/layout/channels），TensorResult 结构化输出，DAGTrainer 按 layout 自动切片，loss 按 config 解析，消灭 YOLO 专属 1D flat 逻辑
 - **num_classes auto 功能**：✅ 已完成——配置 "auto" → 从 DetectDataset（unique class_id count）推断 → 注入 detect head + loss
 - **训练批可视化辅助函数（batch_visualizer）**：✅ 已完成——`data::draw_batch_preview` 对齐旧分支接口（CHW float + flat GT，全量绘制所有框，动态网格）；`to_batch_inputs/to_batch_targets` Tensor 转换；`Dataset::supports_visualization()` 虚方法（DetectDataset override）；`TrainConfig.visualize` 配置驱动；DAGTrainer epoch 结束条件调用，不含绘制逻辑
+- **BN eval 模式 + 检测接口改造 + DAGTrainer 推理可视化**：✅ 已完成（2026-08-31）——① OperatorBase 加 `set_training` 虚函数 + CompositeOperator 级联 + SPPF `add_sub_operator` bug 修复；② `InferenceResult.detections` 改为 `vector<vector<Detection>>` per-sample 分组 + DetectDflNmsDecoder 逐样本 NMS（修正全局 NMS 语义 bug）；③ DAGTrainer `inference_mode_` 开关复用 forward_once + val/test 推理可视化（val_interval/test_on_finish + draw_inference_preview）；④ `fill_detect_config` 独立函数 + `yolov8_decode` 别名；⑤ DetectDataset 新增 `count_splits/load_coco/split_counts` 对齐旧分支；⑥ ndjson 工厂 `images_dir` 为空时自动从 COCO 路径推导。验证：test_inference 17/17, test_dataset 17/17, test_dag_trainer 5/5, test_yolov8_real_train 4/4（loss 24.56→19.00 收敛，warmup+cosine 调度正常）
 - **neural_network 模块 GPU 算子迁移**：从 ai_network_gpu 迁移 GPU 加速算子（Conv2d/Dense/Activation）
 - **neural_network 模块 YAML 配置支持**：集成 parser::yaml 解析器，支持 YAML 格式配置文件
 - 剩余 GLSL 着色器 uniform 命名迁移（concat/dfl_decode/sort/batchnorm/layernorm forward shaders）
