@@ -27,6 +27,36 @@
 
 namespace AI::neural_network::data {
 
+// ========== 坐标映射辅助 ==========
+
+namespace {
+
+// COCO 像素框 [x,y,w,h]（相对原图）→ 画布系归一化 ltrb（0~1）
+// 施加与 load_and_letterbox 完全一致的 letterbox 正映射：
+//   等比缩放（scale = img_size / max(w,h)）后居中 padding，再归一化到 [0,img_size]
+// 这是「内部统一 ltrb + 画布系」的关键：保证 GT 盒与神经网络输入（letterbox 后）同坐标系
+DetectDataset::Box coco_bbox_to_canvas_ltrb(
+    float x, float y, float bw, float bh,
+    int img_width, int img_height, float img_size) {
+    DetectDataset::Box b;
+    if (img_width <= 0 || img_height <= 0 || img_size <= 0.0f) {
+        b.l = x; b.t = y; b.r = x + bw; b.b = y + bh;
+        return b;
+    }
+    const float scale = img_size / static_cast<float>(std::max(img_width, img_height));
+    const float new_w = static_cast<float>(img_width) * scale;
+    const float new_h = static_cast<float>(img_height) * scale;
+    const float pad_x = (img_size - new_w) * 0.5f;
+    const float pad_y = (img_size - new_h) * 0.5f;
+    b.l = (x * scale + pad_x) / img_size;
+    b.t = (y * scale + pad_y) / img_size;
+    b.r = ((x + bw) * scale + pad_x) / img_size;
+    b.b = ((y + bh) * scale + pad_y) / img_size;
+    return b;
+}
+
+} // anonymous namespace
+
 // ========== 构造 / 工厂 ==========
 
 DetectDataset::DetectDataset(const std::filesystem::path& coco_path,
@@ -206,11 +236,9 @@ mylib::result<DetectDataset> DetectDataset::load_coco(
             Box b;
             b.class_id = ann["category_id"].is_number()
                 ? static_cast<int>(ann["category_id"].as_number()) : -1;
-            // COCO 像素框 [x,y,w,h] → 归一化中心框（保持与 load_annotations_ 一致）
-            b.xc = (x + w / 2.0f) / static_cast<float>(e.width);
-            b.yc = (y + h / 2.0f) / static_cast<float>(e.height);
-            b.w = w / static_cast<float>(e.width);
-            b.h = h / static_cast<float>(e.height);
+            // COCO 像素框 [x,y,w,h] → 画布系归一化 ltrb（含 letterbox 映射，与 load_annotations_ 一致）
+            b = coco_bbox_to_canvas_ltrb(x, y, w, h, e.width, e.height,
+                                         static_cast<float>(img_size));
             e.boxes.push_back(b);
         }
     }
@@ -386,10 +414,10 @@ Sample DetectDataset::build_sample(size_t index, const core::aligned_vector<floa
         tgt.reserve(img.boxes.size() * 5);
         for (const auto& b : img.boxes) {
             tgt.push_back(static_cast<float>(b.class_id));
-            tgt.push_back(b.xc);
-            tgt.push_back(b.yc);
-            tgt.push_back(b.w);
-            tgt.push_back(b.h);
+            tgt.push_back(b.l);
+            tgt.push_back(b.t);
+            tgt.push_back(b.r);
+            tgt.push_back(b.b);
         }
     }
     size_t num_boxes = img.boxes.size();
@@ -474,10 +502,9 @@ mylib::result<void> DetectDataset::load_annotations_(
             Box b;
             b.class_id = ann["category_id"].is_number()
                 ? static_cast<int>(ann["category_id"].as_number()) : -1;
-            b.xc = (x + w / 2.0f) / static_cast<float>(e.width);
-            b.yc = (y + h / 2.0f) / static_cast<float>(e.height);
-            b.w = w / static_cast<float>(e.width);
-            b.h = h / static_cast<float>(e.height);
+            // 像素框转画布系归一化 ltrb（含 letterbox 等比缩放 + padding 映射）
+            b = coco_bbox_to_canvas_ltrb(x, y, w, h, e.width, e.height,
+                                         static_cast<float>(img_size_));
             e.boxes.push_back(b);
         }
     }

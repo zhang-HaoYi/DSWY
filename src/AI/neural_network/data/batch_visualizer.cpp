@@ -101,14 +101,11 @@ void draw_gt_boxes(cv::Mat& img, const std::vector<float>& tgt, int img_size) {
     size_t num_boxes = tgt.size() / 5;
     for (size_t b = 0; b < num_boxes; ++b) {
         int cls_id = static_cast<int>(tgt[b * 5 + 0]);
-        float cx = tgt[b * 5 + 1] * img_size;
-        float cy = tgt[b * 5 + 2] * img_size;
-        float bw = tgt[b * 5 + 3] * img_size;
-        float bh = tgt[b * 5 + 4] * img_size;
-        int x1 = std::max(0, static_cast<int>(cx - bw / 2));
-        int y1 = std::max(0, static_cast<int>(cy - bh / 2));
-        int x2 = std::min(img_size - 1, static_cast<int>(cx + bw / 2));
-        int y2 = std::min(img_size - 1, static_cast<int>(cy + bh / 2));
+        // target [N,5] 为画布系归一化 ltrb：[cls,l,t,r,b]
+        int x1 = std::max(0, static_cast<int>(tgt[b * 5 + 1] * img_size));
+        int y1 = std::max(0, static_cast<int>(tgt[b * 5 + 2] * img_size));
+        int x2 = std::min(img_size - 1, static_cast<int>(tgt[b * 5 + 3] * img_size));
+        int y2 = std::min(img_size - 1, static_cast<int>(tgt[b * 5 + 4] * img_size));
         cv::rectangle(img, cv::Point(x1, y1), cv::Point(x2, y2),
                       cv::Scalar(0, 255, 0), 2);
         cv::putText(img, "cls=" + std::to_string(cls_id),
@@ -124,16 +121,13 @@ void draw_pred_boxes(cv::Mat& img,
                      const std::vector<std::array<float, 6>>& dets,
                      int img_size) {
     for (const auto& d : dets) {
-        float cx = d[0] * img_size;
-        float cy = d[1] * img_size;
-        float bw = d[2] * img_size;
-        float bh = d[3] * img_size;
         int cls_id = static_cast<int>(d[4]);
         float conf = d[5];
-        int x1 = std::max(0, static_cast<int>(cx - bw / 2));
-        int y1 = std::max(0, static_cast<int>(cy - bh / 2));
-        int x2 = std::min(img_size - 1, static_cast<int>(cx + bw / 2));
-        int y2 = std::min(img_size - 1, static_cast<int>(cy + bh / 2));
+        // detections 格式：画布系归一化 ltrb [l,t,r,b,class_id,confidence]
+        int x1 = std::max(0, static_cast<int>(d[0] * img_size));
+        int y1 = std::max(0, static_cast<int>(d[1] * img_size));
+        int x2 = std::min(img_size - 1, static_cast<int>(d[2] * img_size));
+        int y2 = std::min(img_size - 1, static_cast<int>(d[3] * img_size));
         cv::rectangle(img, cv::Point(x1, y1), cv::Point(x2, y2),
                       cv::Scalar(0, 0, 255), 2);
         char label[64];

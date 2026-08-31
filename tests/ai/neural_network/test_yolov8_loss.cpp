@@ -11,6 +11,7 @@
 #include "debug/test.hpp"
 #include "AI/neural_network/loss/yolov8_loss.h"
 #include "AI/neural_network/registry/loss_registry.h"
+#include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/core/tensor.h"
 
 #include <string>
@@ -109,7 +110,8 @@ DEBUG_TEST_F(yolov8_loss_fixture, gradient_returns_finite) {
     // per_anchor = 80 + 64 = 144, 需要 8400 anchors → 8400*144 = 1209600
     const size_t total = 1209600;
     std::vector<float> pred_data(total, 0.01f);
-    std::vector<float> target_data = {0.0f, 0.5f, 0.5f, 0.3f, 0.4f};
+    // [class_id, l, t, r, b]（画布系归一化，几何有效：l<r 且 t<b）
+    std::vector<float> target_data = {0.0f, 0.2f, 0.2f, 0.8f, 0.8f};
     Tensor pred({total}, pred_data);
     Tensor target({1, 5}, target_data);
     auto g = loss.gradient(pred, target);
@@ -174,9 +176,10 @@ DEBUG_TEST_F(yolov8_loss_fixture, compute_multibox_target_no_crash) {
     Yolov8Loss loss;
     // pred 与 target 形状不同：pred=[8]，target=[2,5] → 使用 MSE 兜底
     Tensor pred({8}, {0.5f, 0.6f, 0.4f, 0.3f, 0.5f, 0.7f, 0.3f, 0.8f});
+    // [class_id, l, t, r, b]（画布系归一化，几何有效）
     Tensor target({2, 5}, {
-        0.0f, 0.5f, 0.5f, 0.3f, 0.4f,   // class_id=0, xc, yc, w, h
-        1.0f, 0.2f, 0.8f, 0.1f, 0.2f    // class_id=1, xc, yc, w, h
+        0.0f, 0.2f, 0.2f, 0.8f, 0.8f,   // class_id=0, l, t, r, b
+        1.0f, 0.1f, 0.1f, 0.3f, 0.3f    // class_id=1, l, t, r, b
     });
     auto r = loss.compute(pred, target);
     DEBUG_EXPECT_TRUE(r.ok());
@@ -199,8 +202,8 @@ DEBUG_TEST_F(yolov8_loss_fixture, compute_multibox_format_loss) {
     // 先调用 compute 触发 [N,5] 路径
     Tensor pred({8}, {0.5f, 0.6f, 0.4f, 0.3f, 0.5f, 0.7f, 0.3f, 0.8f});
     Tensor target({2, 5}, {
-        0.0f, 0.5f, 0.5f, 0.3f, 0.4f,
-        1.0f, 0.2f, 0.8f, 0.1f, 0.2f
+        0.0f, 0.2f, 0.2f, 0.8f, 0.8f,
+        1.0f, 0.1f, 0.1f, 0.3f, 0.3f
     });
     loss.compute(pred, target);
 
@@ -218,8 +221,8 @@ DEBUG_TEST_F(yolov8_loss_fixture, gradient_multibox_target_no_crash) {
     std::vector<float> pred_data(total, 0.01f);
     Tensor pred({total}, pred_data);
     Tensor target({2, 5}, {
-        0.0f, 0.5f, 0.5f, 0.3f, 0.4f,
-        1.0f, 0.2f, 0.8f, 0.1f, 0.2f
+        0.0f, 0.2f, 0.2f, 0.8f, 0.8f,
+        1.0f, 0.1f, 0.1f, 0.3f, 0.3f
     });
     auto g = loss.gradient(pred, target);
     DEBUG_EXPECT_TRUE(g.ok());
@@ -277,8 +280,9 @@ DEBUG_TEST_F(yolov8_loss_fixture, task_aligned_assigner_triggers_ciou_dfl) {
     }
     Tensor predict({total}, pred);
 
-    // 目标：单框，覆盖大部分网格中心 → 产生正样本
-    Tensor target({1, 5}, {0.0f, 0.5f, 0.5f, 0.8f, 0.8f});  // class, cx, cy, w, h（归一化）
+    // 目标：单框 ltrb，覆盖大部分网格中心 → 产生正样本
+    // [class_id, l, t, r, b]（画布系归一化，覆盖 [0.1,0.9]×[0.1,0.9]）
+    Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});
 
     auto c = loss.compute(predict, target);
     DEBUG_EXPECT_TRUE(c.ok());
@@ -304,5 +308,7 @@ DEBUG_TEST_F(yolov8_loss_fixture, task_aligned_assigner_triggers_ciou_dfl) {
 
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
+    // 注册内置损失（yolov8 等在 builtin_registry 中，幂等）
+    AI::neural_network::ensure_built_in_registered();
     return debug::test::run_all_tests();
 }

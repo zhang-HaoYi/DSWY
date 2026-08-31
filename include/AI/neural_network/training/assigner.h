@@ -33,10 +33,10 @@
 
 namespace AI::neural_network::training {
 
-// ─── GT 目标框（xcycwh，与预测框同坐标系）───
+// ─── GT 目标框（ltrb，与预测框同坐标系）───
 struct Target {
     int class_id = -1;
-    float xc = 0, yc = 0, w = 0, h = 0;
+    float l = 0, t = 0, r = 0, b = 0;   // 左/上/右/下
 };
 
 // ─── 分配结果 ───

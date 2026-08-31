@@ -15,6 +15,7 @@
 #include "AI/neural_network/training/trainer.h"
 #include "AI/neural_network/inference/inference_engine.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/activation_operator.h"
 #include "AI/neural_network/operators/conv2d_operator.h"
@@ -272,5 +273,7 @@ DEBUG_TEST_F(yolov8_train_fixture, end_to_end_train_checkpoint_infer) {
 
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
+    // 注册内置算子（conv2d/batch_norm/relu/sigmoid 等在 builtin_registry 中，幂等）
+    AI::neural_network::ensure_built_in_registered();
     return debug::test::run_all_tests();
 }

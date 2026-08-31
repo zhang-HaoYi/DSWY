@@ -85,10 +85,13 @@ public:
 
         nn::data::Sample s;
         s.input = nn::Tensor({3, kImg, kImg}, in);
-        // 单框：居中，宽高 0.6（归一化 [0,1]），中心随样本略偏
-        float cx = (index == 0) ? 0.5f : 0.45f;
-        float cy = (index == 0) ? 0.5f : 0.55f;
-        s.target = nn::Tensor({1, 5}, {0.0f, cx, cy, 0.6f, 0.6f});
+        // 单框：[class_id, l, t, r, b]（画布系归一化，几何有效：l<r 且 t<b）
+        // 宽高 0.6，中心随样本略偏：index0 中心(0.5,0.5)，index1 中心(0.45,0.55)
+        if (index == 0) {
+            s.target = nn::Tensor({1, 5}, {0.0f, 0.2f, 0.2f, 0.8f, 0.8f});
+        } else {
+            s.target = nn::Tensor({1, 5}, {0.0f, 0.15f, 0.25f, 0.75f, 0.85f});
+        }
         return mylib::result<nn::data::Sample>::success(std::move(s));
     }
 };
@@ -110,6 +113,14 @@ DEBUG_TEST_F(yolov8_batch_train_fixture, batched_forward_train_1_epoch) {
     }
     // 损失须为 yolov8 才会走检测整批路径
     DEBUG_EXPECT_STREQ(config_result.value().loss.type.c_str(), "yolov8");
+
+    // detect head 的 num_classes 预设为 "auto"，但 build 无 DetectDataset 时无法推断，
+    // 此处显式指定为 1（本测试只有 class 0 目标），使 DetectHeadOperator::setup 可成功。
+    for (auto& op : config_result.value().operators) {
+        if (op.type == "detect_head") {
+            op.params["num_classes"] = 1;
+        }
+    }
 
     nn::training::DAGTrainer trainer;
     auto build_res = trainer.build(config_result.value());

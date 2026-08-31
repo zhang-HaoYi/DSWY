@@ -888,11 +888,11 @@ void DAGTrainer::run_inference_vis_(
         all_inputs.push_back(data::to_batch_inputs({sample.value().input})[0]);
         all_targets.push_back(data::to_batch_targets({sample.value().target})[0]);
 
-        // detections[0] 是单样本结果，转为 array<float,6> 格式
+        // detections[0] 是单样本结果，转为 array<float,6> 格式（归一化 ltrb）
         std::vector<std::array<float,6>> dets;
         if (!result.value().detections.empty()) {
             for (const auto& det : result.value().detections[0]) {
-                dets.push_back({det.xc, det.yc, det.w, det.h,
+                dets.push_back({det.l, det.t, det.r, det.b,
                     static_cast<float>(det.class_id), det.confidence});
             }
         }

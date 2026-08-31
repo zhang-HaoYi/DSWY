@@ -28,9 +28,9 @@ namespace inference {
 
 // 检测结果
 struct Detection {
-    float xc, yc, w, h;     // bbox 中心坐标和宽高
-    int class_id;            // 类别 ID
-    float confidence;        // 置信度分数
+    float l, t, r, b;   // bbox 左/上/右/下（归一化 0~1，画布系）
+    int class_id;        // 类别 ID
+    float confidence;    // 置信度分数
 };
 
 // NMS 配置

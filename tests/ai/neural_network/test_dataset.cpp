@@ -266,26 +266,28 @@ DEBUG_TEST_F(dataset_fixture, detect_dataset_multibox_target_shape) {
     auto sample = ds.get(0);
     DEBUG_EXPECT_TRUE(sample.ok());
     const auto& tgt = sample.value().target;
-    // 应为 [2, 5]：2 个框，每行 5 列 [class_id, xc, yc, w, h]
+    // 应为 [2, 5]：2 个框，每行 5 列 [class_id, l, t, r, b]
     DEBUG_EXPECT_EQ(tgt.ndim(), static_cast<size_t>(2));
     DEBUG_EXPECT_EQ(tgt.dim(0), static_cast<size_t>(2));
     DEBUG_EXPECT_EQ(tgt.dim(1), static_cast<size_t>(5));
     DEBUG_EXPECT_EQ(tgt.size(), static_cast<size_t>(10));
 
-    // 验证第一个框：class_id=1，bbox [10,10,30,40] → xc=(10+15)/100=0.25, yc=(10+20)/100=0.3
-    // w=30/100=0.3, h=40/100=0.4
+    // 验证第一个框：class_id=1，bbox [10,10,30,40]（图片 100x100，img_size=64）
+    // letterbox scale=64/100, pad=0 → 画布归一化 ltrb = 像素/100
+    // l=10/100=0.1, t=10/100=0.1, r=40/100=0.4, b=50/100=0.5
     DEBUG_EXPECT_FLOAT_EQ(tgt.data()[0], 1.0f, 0.0f);   // class_id
-    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[1], 0.25f, 1e-5f);  // xc
-    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[2], 0.3f, 1e-5f);   // yc
-    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[3], 0.3f, 1e-5f);   // w
-    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[4], 0.4f, 1e-5f);   // h
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[1], 0.1f, 1e-5f);  // l
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[2], 0.1f, 1e-5f);  // t
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[3], 0.4f, 1e-5f);  // r
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[4], 0.5f, 1e-5f);  // b
 
-    // 验证第二个框：class_id=2，bbox [50,20,20,20] → xc=(50+10)/100=0.6, yc=(20+10)/100=0.3
+    // 验证第二个框：class_id=2，bbox [50,20,20,20]
+    // l=50/100=0.5, t=20/100=0.2, r=70/100=0.7, b=40/100=0.4
     DEBUG_EXPECT_FLOAT_EQ(tgt.data()[5], 2.0f, 0.0f);    // class_id
-    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[6], 0.6f, 1e-5f);   // xc
-    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[7], 0.3f, 1e-5f);   // yc
-    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[8], 0.2f, 1e-5f);   // w
-    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[9], 0.2f, 1e-5f);   // h
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[6], 0.5f, 1e-5f);   // l
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[7], 0.2f, 1e-5f);   // t
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[8], 0.7f, 1e-5f);   // r
+    DEBUG_EXPECT_FLOAT_EQ(tgt.data()[9], 0.4f, 1e-5f);   // b
 
     std::filesystem::remove_all(tmp_dir);
 }
@@ -329,12 +331,12 @@ DEBUG_TEST_F(dataset_fixture, parse_tensor_targets_from_n5) {
     auto targets = training::TaskAlignedAssigner::parse_tensor_targets(t);
     DEBUG_EXPECT_EQ(targets.size(), static_cast<size_t>(3));
     DEBUG_EXPECT_EQ(targets[0].class_id, 0);
-    DEBUG_EXPECT_FLOAT_EQ(targets[0].xc, 0.5f, 0.0f);
-    DEBUG_EXPECT_FLOAT_EQ(targets[0].w, 0.3f, 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(targets[0].l, 0.5f, 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(targets[0].r, 0.3f, 0.0f);
     DEBUG_EXPECT_EQ(targets[1].class_id, 1);
-    DEBUG_EXPECT_FLOAT_EQ(targets[1].yc, 0.8f, 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(targets[1].t, 0.8f, 0.0f);
     DEBUG_EXPECT_EQ(targets[2].class_id, 2);
-    DEBUG_EXPECT_FLOAT_EQ(targets[2].h, 0.6f, 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(targets[2].b, 0.6f, 0.0f);
 }
 
 DEBUG_TEST_F(dataset_fixture, parse_tensor_targets_empty) {

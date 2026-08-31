@@ -52,7 +52,7 @@ public:
     float alpha() const { return alpha_; }
     float beta() const { return beta_; }
 
-    // 从 [N, 5] Tensor（每行 [class_id, xc, yc, w, h]）解析出 Target 列表
+    // 从 [N, 5] Tensor（每行 [class_id, l, t, r, b]）解析出 Target 列表
     static std::vector<Target> parse_tensor_targets(const Tensor& target_tensor);
 
 private:
@@ -61,9 +61,9 @@ private:
     float beta_ = 6.0f;  // IoU 指数
     float eps_ = 1e-9f;  // 数值稳定常量
 
-    // 计算两个 xcycwh 框的 IoU
-    static float compute_iou(float axc, float ayc, float aw, float ah,
-                             float bxc, float byc, float bw, float bh);
+    // 计算两个 ltrb 框的 IoU（al,at,ar,ab 与 bl,bt,br,bb 同名坐标）
+    static float compute_iou(float al, float at, float ar, float ab,
+                             float bl, float bt, float br, float bb);
 
     // 内部 sigmoid（数值稳定）
     static float sigmoid_(float x);

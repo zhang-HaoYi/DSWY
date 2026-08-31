@@ -119,12 +119,13 @@ DEBUG_TEST_F(assigner_fixture, registry_initial_empty) {
 DEBUG_TEST_F(assigner_fixture, assigner_empty_gt) {
     TaskAlignedAssigner assigner;
 
-    // 3 个 anchor：anchor 网格中心 + 预测框(xcycwh)
+    // 3 个 anchor：anchor 网格中心 + 预测框(ltrb)
     std::vector<std::pair<float, float>> centers = {{0.5f,0.5f}, {0.3f,0.3f}, {0.7f,0.7f}};
+    // pred_boxes 为 ltrb（左/上/右/下，几何有效）
     std::vector<std::array<float, 4>> boxes = {
-        {0.5f,0.5f,0.2f,0.2f},
-        {0.3f,0.3f,0.1f,0.1f},
-        {0.7f,0.7f,0.3f,0.3f}
+        {0.4f,0.4f,0.6f,0.6f},
+        {0.25f,0.25f,0.35f,0.35f},
+        {0.55f,0.55f,0.85f,0.85f}
     };
     std::vector<std::vector<float>> scores = {
         {0.8f,0.2f},
@@ -155,15 +156,16 @@ DEBUG_TEST_F(assigner_fixture, assigner_simple_case) {
     // topk=2，alpha=0.5, beta=6.0
     TaskAlignedAssigner assigner(2, 0.5f, 6.0f);
 
-    // 4 个 anchor：网格中心 + 预测框(xcycwh)
+    // 4 个 anchor：网格中心 + 预测框(ltrb)
     std::vector<std::pair<float, float>> centers = {
         {0.5f,0.5f}, {0.1f,0.1f}, {0.8f,0.8f}, {0.5f,0.5f}
     };
+    // pred_boxes 为 ltrb；anchor1 中心 (0.1,0.1) 的小框，anchor3 与 anchor0 同中心更小框
     std::vector<std::array<float, 4>> boxes = {
-        {0.5f,0.5f,0.2f,0.2f},
-        {0.1f,0.1f,0.05f,0.05f},
-        {0.8f,0.8f,0.2f,0.2f},
-        {0.5f,0.5f,0.1f,0.1f}
+        {0.4f,0.4f,0.6f,0.6f},
+        {0.05f,0.05f,0.15f,0.15f},
+        {0.7f,0.7f,0.9f,0.9f},
+        {0.45f,0.45f,0.55f,0.55f}
     };
     std::vector<std::vector<float>> scores = {
         {0.9f,0.05f,0.05f},
@@ -172,10 +174,10 @@ DEBUG_TEST_F(assigner_fixture, assigner_simple_case) {
         {0.5f,0.3f,0.2f}
     };
 
-    // 2 个 GT
+    // 2 个 GT（ltrb，几何有效：l<r 且 t<b）
     std::vector<Target> gt_targets = {
-        Target{0, 0.5f, 0.5f, 0.2f, 0.2f},   // 类别 0，与 anchor 0 完美重合
-        Target{2, 0.8f, 0.8f, 0.2f, 0.2f},    // 类别 2，与 anchor 2 完美重合
+        Target{0, 0.4f, 0.4f, 0.6f, 0.6f},   // 类别 0，覆盖 anchor 0/3 的中心 (0.5,0.5)
+        Target{2, 0.7f, 0.7f, 0.9f, 0.9f},   // 类别 2，覆盖 anchor 2 的中心 (0.8,0.8)
     };
 
     auto r = assigner.assign(centers, boxes, scores, gt_targets);

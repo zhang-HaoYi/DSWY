@@ -451,22 +451,18 @@ std::vector<DetectHeadOperator::Detection> DetectHeadOperator::nms(
             // 只对同一类别做 NMS
             if (sorted[i].class_id != sorted[j].class_id) continue;
 
-            // 计算 IoU
-            float x1 = std::max(sorted[i].cx - sorted[i].w * 0.5f,
-                                sorted[j].cx - sorted[j].w * 0.5f);
-            float y1 = std::max(sorted[i].cy - sorted[i].h * 0.5f,
-                                sorted[j].cy - sorted[j].h * 0.5f);
-            float x2 = std::min(sorted[i].cx + sorted[i].w * 0.5f,
-                                sorted[j].cx + sorted[j].w * 0.5f);
-            float y2 = std::min(sorted[i].cy + sorted[i].h * 0.5f,
-                                sorted[j].cy + sorted[j].h * 0.5f);
+            // 计算 IoU（两框均为 ltrb）
+            float x1 = std::max(sorted[i].l, sorted[j].l);
+            float y1 = std::max(sorted[i].t, sorted[j].t);
+            float x2 = std::min(sorted[i].r, sorted[j].r);
+            float y2 = std::min(sorted[i].b, sorted[j].b);
 
             float inter_w = std::max(0.0f, x2 - x1);
             float inter_h = std::max(0.0f, y2 - y1);
             float inter = inter_w * inter_h;
 
-            float area_i = sorted[i].w * sorted[i].h;
-            float area_j = sorted[j].w * sorted[j].h;
+            float area_i = (sorted[i].r - sorted[i].l) * (sorted[i].b - sorted[i].t);
+            float area_j = (sorted[j].r - sorted[j].l) * (sorted[j].b - sorted[j].t);
             float union_area = area_i + area_j - inter;
             float iou = (union_area > 1e-7f) ? (inter / union_area) : 0.0f;
 

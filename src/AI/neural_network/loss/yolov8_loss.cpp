@@ -336,7 +336,7 @@ float Yolov8Loss::compute_loss_impl(
     // ── 1. 解析 pred 1D → per-anchor cls + reg ──
     struct RawAnchor {
         float cx, cy;
-        float bbox[4]; // (cx, cy, w, h) decoded
+        float bbox[4]; // (l, t, r, b) decoded，绝对像素
         size_t cls_off, reg_off;
         int scale_idx;
     };
@@ -384,10 +384,13 @@ float Yolov8Loss::compute_loss_impl(
                     reg_dist[r] = (idx < pred_size) ? pred_data[idx] : 0.0f;
                 }
                 auto decoded = operators::DetectHeadOperator::dfl_decode(reg_dist, reg_max_);
-                float l=decoded[0], t=decoded[1], r=decoded[2], b=decoded[3];
-                float x1=a.cx-l, y1=a.cy-t, x2=a.cx+r, y2=a.cy+b;
-                a.bbox[0]=(x1+x2)/2; a.bbox[1]=(y1+y2)/2;
-                a.bbox[2]=std::max(0.0f,x2-x1); a.bbox[3]=std::max(0.0f,y2-y1);
+                // DFL 输出为「格单位·锚点相对 ltrb」→ ×stride 得像素偏移 → 绝对像素 ltrb
+                const float l_px = decoded[0] * stride, t_px = decoded[1] * stride;
+                const float r_px = decoded[2] * stride, b_px = decoded[3] * stride;
+                a.bbox[0] = a.cx - l_px;   // 左
+                a.bbox[1] = a.cy - t_px;   // 上
+                a.bbox[2] = a.cx + r_px;   // 右
+                a.bbox[3] = a.cy + b_px;   // 下
 
                 anchors.push_back(a);
             }
@@ -397,17 +400,18 @@ float Yolov8Loss::compute_loss_impl(
 
     if (anchors.empty()) return 0.0f;
 
-    // ── 2. 解析 target → GT boxes ──
-    struct GtBox { int cid; float cx,cy,w,h,x1,y1,x2,y2; };
+    // ── 2. 解析 target → GT boxes（画布系归一化 ltrb [cls,l,t,r,b]）──
+    // 目标框统一缩放到像素 [0,S_px]，与 anchor 同坐标系
+    struct GtBox { int cid; float l,t,r,b; };
     std::vector<GtBox> gts;
     size_t num_gts = target_size / 5;
-    // 目标框为归一化 [0,1]，统一缩放到像素 [0,S_px] 与 anchor 同坐标系
     for (size_t i = 0; i < num_gts; ++i) {
         GtBox g;
         g.cid = static_cast<int>(target_data[i*5]);
-        g.cx = target_data[i*5+1] * S_px; g.cy = target_data[i*5+2] * S_px;
-        g.w = target_data[i*5+3] * S_px; g.h = target_data[i*5+4] * S_px;
-        g.x1=g.cx-g.w/2; g.y1=g.cy-g.h/2; g.x2=g.cx+g.w/2; g.y2=g.cy+g.h/2;
+        g.l = target_data[i*5+1] * S_px;
+        g.t = target_data[i*5+2] * S_px;
+        g.r = target_data[i*5+3] * S_px;
+        g.b = target_data[i*5+4] * S_px;
         gts.push_back(g);
     }
 
@@ -419,11 +423,11 @@ float Yolov8Loss::compute_loss_impl(
     pred_boxes.reserve(na);
     for (const auto& a : anchors) {
         anchor_centers.emplace_back(a.cx, a.cy);
-        pred_boxes.push_back({a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]});
+        pred_boxes.push_back({a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]});  // 绝对像素 ltrb
     }
     std::vector<training::Target> gt_targets;
     gt_targets.reserve(gts.size());
-    for (const auto& g : gts) gt_targets.push_back({g.cid, g.cx, g.cy, g.w, g.h});
+    for (const auto& g : gts) gt_targets.push_back({g.cid, g.l, g.t, g.r, g.b});
 
     training::AssignerResult res;
     if (assigner_) {
@@ -442,9 +446,8 @@ float Yolov8Loss::compute_loss_impl(
             int best = -1; float best_iou = 0.0f;
             for (size_t ai = 0; ai < na; ++ai) {
                 const auto& a = anchors[ai];
-                float iou = compute_iou(a.bbox[0]-a.bbox[2]/2, a.bbox[1]-a.bbox[3]/2,
-                                        a.bbox[0]+a.bbox[2]/2, a.bbox[1]+a.bbox[3]/2,
-                                        gts[gi].x1, gts[gi].y1, gts[gi].x2, gts[gi].y2);
+                float iou = compute_iou(a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3],
+                                        gts[gi].l, gts[gi].t, gts[gi].r, gts[gi].b);
                 if (iou > best_iou) { best_iou = iou; best = static_cast<int>(ai); }
             }
             if (best >= 0 && !used[static_cast<size_t>(best)]) {
@@ -452,7 +455,7 @@ float Yolov8Loss::compute_loss_impl(
                 res.target_gt_inds[static_cast<size_t>(best)] = static_cast<int>(gi);
                 res.target_classes[static_cast<size_t>(best)] = gts[gi].cid;
                 res.target_boxes[static_cast<size_t>(best)] =
-                    {gts[gi].cid, gts[gi].cx, gts[gi].cy, gts[gi].w, gts[gi].h};
+                    {gts[gi].cid, gts[gi].l, gts[gi].t, gts[gi].r, gts[gi].b};
                 res.target_scores[static_cast<size_t>(best)] = 1.0f;
                 res.num_pos++;
             }
@@ -468,21 +471,25 @@ float Yolov8Loss::compute_loss_impl(
         const auto& a = anchors[ai];
         int cls_t = res.target_classes[ai];
         if (cls_t >= 0) {
-            // 正样本：CIoU + 软标签 BCE + DFL
+            // 正样本：CIoU + 软标签 BCE + DFL（统一 ltrb，DFL 为目标格单位）
             num_pos++;
-            const training::Target& tb = res.target_boxes[ai];
+            const training::Target& tb = res.target_boxes[ai];   // 绝对像素 ltrb
             float soft = res.target_scores[ai];
-            box_loss += ciou_forward(a.bbox[0],a.bbox[1],a.bbox[2],a.bbox[3],
-                                     tb.xc, tb.yc, tb.w, tb.h);
+            // CIoU 由 ltrb 派生中心/宽高（预测框与 GT 框统一绝对像素 ltrb）
+            const float pa_cx=(a.bbox[0]+a.bbox[2])*0.5f, pa_cy=(a.bbox[1]+a.bbox[3])*0.5f;
+            const float pa_w=std::max(0.0f,a.bbox[2]-a.bbox[0]), pa_h=std::max(0.0f,a.bbox[3]-a.bbox[1]);
+            const float t_cx=(tb.l+tb.r)*0.5f, t_cy=(tb.t+tb.b)*0.5f;
+            const float t_w=std::max(0.0f,tb.r-tb.l), t_h=std::max(0.0f,tb.b-tb.t);
+            box_loss += ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
             for (int c = 0; c < num_classes_; ++c) {
                 float t = (c == cls_t) ? soft : 0.0f;
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
             }
-            // ── DFL 真值损失（对回归分布施加到 GT 偏移的 CE，替换占位）──
-            float tb_x1 = tb.xc - tb.w*0.5f, tb_y1 = tb.yc - tb.h*0.5f;
-            float tb_x2 = tb.xc + tb.w*0.5f, tb_y2 = tb.yc + tb.h*0.5f;
+            // ── DFL 真值损失：目标为「格单位·锚点相对 ltrb」，与推理解码同约定 ──
+            const float stride = (a.scale_idx >= 0 && a.scale_idx < (int)scale_sizes_.size())
+                ? S_px / (float)scale_sizes_[a.scale_idx].first : 8.0f;
             size_t chw = static_cast<size_t>(scale_sizes_[a.scale_idx].first) *
                          scale_sizes_[a.scale_idx].second;
             core::aligned_vector<float> reg_dist2(static_cast<size_t>(reg_max_ * 4));
@@ -490,7 +497,8 @@ float Yolov8Loss::compute_loss_impl(
                 size_t ridx = a.reg_off + static_cast<size_t>(r) * chw;
                 reg_dist2[r] = (ridx < pred_size) ? pred_data[ridx] : 0.0f;
             }
-            float dfl_gt2[4] = { a.cx - tb_x1, a.cy - tb_y1, tb_x2 - a.cx, tb_y2 - a.cy };
+            float dfl_gt2[4] = { (a.cx - tb.l)/stride, (a.cy - tb.t)/stride,
+                                 (tb.r - a.cx)/stride, (tb.b - a.cy)/stride };
             float dg2[64];
             for (int coord = 0; coord < 4; ++coord) {
                 float target_pos = std::max(0.0f, std::min(static_cast<float>(reg_max_ - 1),
@@ -573,10 +581,13 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                     reg_dist[r] = (idx < pred_size) ? pred_data[idx] : 0.0f;
                 }
                 auto decoded = operators::DetectHeadOperator::dfl_decode(reg_dist, reg_max_);
-                float l=decoded[0], t=decoded[1], r=decoded[2], b=decoded[3];
-                float x1=a.cx-l, y1=a.cy-t, x2=a.cx+r, y2=a.cy+b;
-                a.bbox[0]=(x1+x2)/2; a.bbox[1]=(y1+y2)/2;
-                a.bbox[2]=std::max(0.0f,x2-x1); a.bbox[3]=std::max(0.0f,y2-y1);
+                // DFL 输出为「格单位·锚点相对 ltrb」→ ×stride 得像素偏移 → 绝对像素 ltrb
+                const float l_px = decoded[0] * stride, t_px = decoded[1] * stride;
+                const float r_px = decoded[2] * stride, b_px = decoded[3] * stride;
+                a.bbox[0] = a.cx - l_px;   // 左
+                a.bbox[1] = a.cy - t_px;   // 上
+                a.bbox[2] = a.cx + r_px;   // 右
+                a.bbox[3] = a.cy + b_px;   // 下
                 anchors.push_back(a);
             }
         }
@@ -585,16 +596,17 @@ float Yolov8Loss::compute_loss_impl_with_grad(
 
     if (anchors.empty()) return 0.0f;
 
-    // ── 2. GT ──
-    struct GtBox { int cid; float cx,cy,w,h,x1,y1,x2,y2; };
+    // ── 2. GT（画布系归一化 ltrb [cls,l,t,r,b] → 像素）──
+    struct GtBox { int cid; float l,t,r,b; };
     std::vector<GtBox> gts;
     size_t num_gts = target_size / 5;
     for (size_t i = 0; i < num_gts; ++i) {
         GtBox g;
         g.cid = static_cast<int>(target_data[i*5]);
-        g.cx=target_data[i*5+1]*S_px; g.cy=target_data[i*5+2]*S_px;
-        g.w=target_data[i*5+3]*S_px; g.h=target_data[i*5+4]*S_px;
-        g.x1=g.cx-g.w/2; g.y1=g.cy-g.h/2; g.x2=g.cx+g.w/2; g.y2=g.cy+g.h/2;
+        g.l = target_data[i*5+1] * S_px;
+        g.t = target_data[i*5+2] * S_px;
+        g.r = target_data[i*5+3] * S_px;
+        g.b = target_data[i*5+4] * S_px;
         gts.push_back(g);
     }
 
@@ -606,11 +618,11 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     pred_boxes.reserve(na);
     for (const auto& a : anchors) {
         anchor_centers.emplace_back(a.cx, a.cy);
-        pred_boxes.push_back({a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]});
+        pred_boxes.push_back({a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]});  // 绝对像素 ltrb
     }
     std::vector<training::Target> gt_targets;
     gt_targets.reserve(gts.size());
-    for (const auto& g : gts) gt_targets.push_back({g.cid, g.cx, g.cy, g.w, g.h});
+    for (const auto& g : gts) gt_targets.push_back({g.cid, g.l, g.t, g.r, g.b});
 
     training::AssignerResult res;
     if (assigner_) {
@@ -629,9 +641,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
             int best = -1; float best_iou = 0.0f;
             for (size_t ai = 0; ai < na; ++ai) {
                 const auto& a = anchors[ai];
-                float iou = compute_iou(a.bbox[0]-a.bbox[2]/2, a.bbox[1]-a.bbox[3]/2,
-                                        a.bbox[0]+a.bbox[2]/2, a.bbox[1]+a.bbox[3]/2,
-                                        gts[gi].x1, gts[gi].y1, gts[gi].x2, gts[gi].y2);
+                float iou = compute_iou(a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3],
+                                        gts[gi].l, gts[gi].t, gts[gi].r, gts[gi].b);
                 if (iou > best_iou) { best_iou = iou; best = static_cast<int>(ai); }
             }
             if (best >= 0 && !used[static_cast<size_t>(best)]) {
@@ -639,7 +650,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 res.target_gt_inds[static_cast<size_t>(best)] = static_cast<int>(gi);
                 res.target_classes[static_cast<size_t>(best)] = gts[gi].cid;
                 res.target_boxes[static_cast<size_t>(best)] =
-                    {gts[gi].cid, gts[gi].cx, gts[gi].cy, gts[gi].w, gts[gi].h};
+                    {gts[gi].cid, gts[gi].l, gts[gi].t, gts[gi].r, gts[gi].b};
                 res.target_scores[static_cast<size_t>(best)] = 1.0f;
                 res.num_pos++;
             }
@@ -659,36 +670,42 @@ float Yolov8Loss::compute_loss_impl_with_grad(
         int cls_t = res.target_classes[ai];
         if (cls_t >= 0) {
             num_pos++;
-            const training::Target& tb = res.target_boxes[ai];
+            const training::Target& tb = res.target_boxes[ai];   // 绝对像素 ltrb
             float soft = res.target_scores[ai];
-            const float tb_x1 = tb.xc - tb.w*0.5f, tb_y1 = tb.yc - tb.h*0.5f;
-            const float tb_x2 = tb.xc + tb.w*0.5f, tb_y2 = tb.yc + tb.h*0.5f;
+
+            // CIoU 由 ltrb 派生中心/宽高（预测框与 GT 框统一绝对像素 ltrb）
+            const float pa_cx=(a.bbox[0]+a.bbox[2])*0.5f, pa_cy=(a.bbox[1]+a.bbox[3])*0.5f;
+            const float pa_w=std::max(0.0f,a.bbox[2]-a.bbox[0]), pa_h=std::max(0.0f,a.bbox[3]-a.bbox[1]);
+            const float t_cx=(tb.l+tb.r)*0.5f, t_cy=(tb.t+tb.b)*0.5f;
+            const float t_w=std::max(0.0f,tb.r-tb.l), t_h=std::max(0.0f,tb.b-tb.t);
 
             // ── CIoU 损失 + 梯度 ──
-            float ciou = ciou_forward(a.bbox[0],a.bbox[1],a.bbox[2],a.bbox[3],
-                                      tb.xc,tb.yc,tb.w,tb.h);
+            float ciou = ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
             box_loss += ciou;
 
-            // CIoU 梯度 w.r.t. decoded bbox (cx,cy,w,h)
+            // CIoU 梯度 w.r.t. (cx,cy,w,h)
             float d_cx, d_cy, d_w, d_h;
-            ciou_grad(a.bbox[0],a.bbox[1],a.bbox[2],a.bbox[3],
-                      tb.xc,tb.yc,tb.w,tb.h,
+            ciou_grad(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h,
                       d_cx, d_cy, d_w, d_h);
 
-            // 反向: (cx,cy,w,h) → (l,t,r,b)
-            float d_l, d_t, d_r, d_b;
-            bbox_ltrb_to_cxcywh_backward(d_cx, d_cy, d_w, d_h, d_l, d_t, d_r, d_b);
+            // 反向: (cx,cy,w,h) → 绝对像素 ltrb 梯度
+            float d_abs_l, d_abs_t, d_abs_r, d_abs_b;
+            bbox_ltrb_to_cxcywh_backward(d_cx, d_cy, d_w, d_h, d_abs_l, d_abs_t, d_abs_r, d_abs_b);
 
-            // 反向: (l,t,r,b) → reg 分布 (通过 DFL backward)
+            // DFL 反向：绝对 ltrb → 格单位锚点相对 (dec) → reg 分布
+            const float stride = (a.scale_idx >= 0 && a.scale_idx < (int)scale_sizes_.size())
+                ? S_px / (float)scale_sizes_[a.scale_idx].first : 8.0f;
             core::aligned_vector<float> reg_dist(static_cast<size_t>(reg_max_*4));
             for (int r = 0; r < reg_max_*4; ++r) {
                 size_t idx = a.reg_off + static_cast<size_t>(r)*H_W;
                 reg_dist[r] = (idx < pred_size) ? pred_data[idx] : 0.0f;
             }
-            float d_ltrb[4] = {d_l, d_t, d_r, d_b};
+            // abs_l = anchor_cx - dec_l*stride ⇒ d_dec_l = -d_abs_l*stride；右/下为 +stride
+            const float d_dec[4] = { -d_abs_l*stride, -d_abs_t*stride,
+                                      d_abs_r*stride,  d_abs_b*stride };
             for (int coord = 0; coord < 4; ++coord) {
                 float d_reg[64];
-                dfl_backward(reg_dist.data() + coord*reg_max_, reg_max_, d_ltrb[coord], d_reg);
+                dfl_backward(reg_dist.data() + coord*reg_max_, reg_max_, d_dec[coord], d_reg);
                 for (int j = 0; j < reg_max_; ++j) {
                     size_t idx = a.reg_off + static_cast<size_t>(coord*reg_max_+j)*H_W;
                     if (idx < pred_size)
@@ -709,9 +726,9 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                     grad_out[idx] += cls_weight_ * d_cls;
             }
 
-            // ── DFL 真值损失 + 梯度（对回归分布施加到 GT 偏移的 CE，替换占位）──
-            // GT 偏移 = 相对该 anchor 中心的 (l,t,r,b)
-            float dfl_gt[4] = { a.cx - tb_x1, a.cy - tb_y1, tb_x2 - a.cx, tb_y2 - a.cy };
+            // ── DFL 真值损失 + 梯度：目标为「格单位·锚点相对 ltrb」，与推理解码同约定 ──
+            float dfl_gt[4] = { (a.cx - tb.l)/stride, (a.cy - tb.t)/stride,
+                                (tb.r - a.cx)/stride, (tb.b - a.cy)/stride };
             for (int coord = 0; coord < 4; ++coord) {
                 float target_pos = std::max(0.0f, std::min(static_cast<float>(reg_max_ - 1),
                                                            dfl_gt[coord]));

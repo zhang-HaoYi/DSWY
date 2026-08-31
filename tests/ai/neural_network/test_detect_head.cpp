@@ -107,10 +107,11 @@ DEBUG_TEST_F(detect_head_fixture, backward_returns_failure) {
     cfg.params["reg_max"] = 4;
     head.setup(cfg);
 
-    // backward 应返回 failure（简化版不实现）
+    // backward 单输入：DetectHead 是多输入算子，返回零梯度（success），尺寸与输入一致
     Tensor grad({100});
     auto result = head.backward(grad);
-    DEBUG_EXPECT_TRUE(!result.ok());
+    DEBUG_EXPECT_TRUE(result.ok());
+    DEBUG_EXPECT_EQ(result.value().size(), grad.size());
 }
 
 // ==============================================================================
@@ -264,7 +265,7 @@ DEBUG_TEST_F(detect_head_fixture, init_params) {
 DEBUG_TEST_F(detect_head_fixture, dfl_decode_uniform) {
     // 均匀分布 → 加权求和 ≈ (reg_max - 1) / 2
     int reg_max = 8;
-    std::vector<float> dist(4 * reg_max, 0.0f);
+    core::aligned_vector<float> dist(4 * reg_max, 0.0f);
     // 均匀分布：所有值相等，softmax 后概率均为 1/reg_max
     // 加权求和 = sum(j * 1/reg_max) = (reg_max-1)/2 = 3.5
     auto result = DetectHeadOperator::dfl_decode(dist, reg_max);
@@ -279,7 +280,7 @@ DEBUG_TEST_F(detect_head_fixture, dfl_decode_uniform) {
 DEBUG_TEST_F(detect_head_fixture, dfl_decode_peaked) {
     // 峰值分布：某个位置概率集中 → 接近该位置索引
     int reg_max = 4;
-    std::vector<float> dist(4 * reg_max, -10.0f);
+    core::aligned_vector<float> dist(4 * reg_max, -10.0f);
 
     // 对于 coord=0，在位置 2 处设高峰值
     dist[2] = 10.0f;
@@ -318,9 +319,10 @@ DEBUG_TEST_F(detect_head_fixture, nms_empty) {
 }
 
 DEBUG_TEST_F(detect_head_fixture, nms_no_overlap) {
+    // Detection{l, t, r, b, class_id, score}：两框为 ltrb，相距较远不重叠
     std::vector<DetectHeadOperator::Detection> dets;
     dets.push_back({0.0f, 0.0f, 10.0f, 10.0f, 0, 0.9f});
-    dets.push_back({100.0f, 100.0f, 10.0f, 10.0f, 0, 0.8f});
+    dets.push_back({100.0f, 100.0f, 110.0f, 110.0f, 0, 0.8f});
 
     auto result = DetectHeadOperator::nms(dets, 0.5f);
     // 不重叠，两个都保留
@@ -329,25 +331,26 @@ DEBUG_TEST_F(detect_head_fixture, nms_no_overlap) {
 
 DEBUG_TEST_F(detect_head_fixture, nms_suppress_overlapping) {
     std::vector<DetectHeadOperator::Detection> dets;
-    // 同一类别，高度重叠
-    dets.push_back({5.0f, 5.0f, 10.0f, 10.0f, 0, 0.9f});
-    dets.push_back({5.5f, 5.5f, 10.0f, 10.0f, 0, 0.8f});
-    // 不同类别，高度重叠
-    dets.push_back({5.0f, 5.0f, 10.0f, 10.0f, 1, 0.7f});
+    // Detection{l, t, r, b, class_id, score}
+    // 同一类别（class 0），高度重叠：A[0,10]x[0,10] 与 B[1,11]x[1,11]（IoU≈0.68>0.5）
+    dets.push_back({0.0f, 0.0f, 10.0f, 10.0f, 0, 0.9f});
+    dets.push_back({1.0f, 1.0f, 11.0f, 11.0f, 0, 0.8f});
+    // 不同类别（class 1），与 A 完全重叠但不参与抑制
+    dets.push_back({0.0f, 0.0f, 10.0f, 10.0f, 1, 0.7f});
 
     auto result = DetectHeadOperator::nms(dets, 0.5f);
-    // 第二个被第一个抑制（同类别），第三个保留（不同类别）
+    // B 被 A 抑制（同类别高 IoU）；C 不同类别保留 → 保留 A 与 C
     DEBUG_EXPECT_EQ(result.size(), static_cast<size_t>(2));
-    // 分数最高的排在前面
+    // 分数最高的排在前面（A=0.9 → C=0.7）
     DEBUG_EXPECT_TRUE(result[0].score >= result[1].score);
 }
 
 DEBUG_TEST_F(detect_head_fixture, nms_keep_highest_score) {
     std::vector<DetectHeadOperator::Detection> dets;
-    // 三个高度重叠，同类别
-    dets.push_back({5.0f, 5.0f, 10.0f, 10.0f, 0, 0.5f});  // 分数最低
-    dets.push_back({5.0f, 5.0f, 10.0f, 10.0f, 0, 0.9f});  // 分数最高
-    dets.push_back({5.0f, 5.0f, 10.0f, 10.0f, 0, 0.7f});  // 中间
+    // Detection{l, t, r, b, class_id, score}：三框为同一 category 的同一 ltrb → IoU=1
+    dets.push_back({0.0f, 0.0f, 10.0f, 10.0f, 0, 0.5f});  // 分数最低
+    dets.push_back({0.0f, 0.0f, 10.0f, 10.0f, 0, 0.9f});  // 分数最高
+    dets.push_back({0.0f, 0.0f, 10.0f, 10.0f, 0, 0.7f});  // 中间
 
     auto result = DetectHeadOperator::nms(dets, 0.3f);
     // 只保留分数最高的

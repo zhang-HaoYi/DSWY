@@ -3,6 +3,7 @@
 
 #include "debug/test.hpp"
 #include "AI/neural_network/training/dag_trainer.h"
+#include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/data/dataset.h"
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/registry/loss_operators.h"
@@ -238,5 +239,7 @@ DEBUG_TEST_F(dag_trainer_fixture, run_without_build_fails) {
 // ==============================================================================
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
+    // 注册内置算子/损失（conv2d/batch_norm/silu/mse 等在 builtin_registry 中，幂等）
+    AI::neural_network::ensure_built_in_registered();
     return debug::test::run_all_tests();
 }

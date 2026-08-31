@@ -27,7 +27,7 @@ namespace AI::neural_network::data {
 std::vector<std::vector<float>> to_batch_inputs(
     const std::vector<Tensor>& inputs);
 
-// 从 Sample 提取 batch_targets（每图所有 GT 框，每行 cls,cx,cy,w,h）
+// 从 Sample 提取 batch_targets（每图所有 GT 框，每行 cls,l,t,r,b 画布系归一化）
 std::vector<std::vector<float>> to_batch_targets(
     const std::vector<Tensor>& targets);
 
@@ -39,7 +39,7 @@ cv::Mat draw_batch_preview(
     int canvas_size = 1024);
 
 // 将 batch 内 CHW float [0,1] 图像 + GT 框（绿）+ 预测框（红）排列到画布
-// batch_detections[i] = 该图的检测结果，每行 {xc,yc,w,h,class_id,confidence}（归一化）
+// batch_detections[i] = 该图的检测结果，每行 {l,t,r,b,class_id,confidence}（画布系归一化）
 cv::Mat draw_inference_preview(
     const std::vector<std::vector<float>>& batch_inputs,
     const std::vector<std::vector<float>>& batch_targets,

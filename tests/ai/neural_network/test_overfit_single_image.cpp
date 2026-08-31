@@ -21,6 +21,7 @@
 #include "AI/neural_network/data/ndjson_converter.h"
 #include "AI/neural_network/training/trainer.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/registry/dataset_registry.h"
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/operators/activation_operator.h"
@@ -40,7 +41,7 @@ constexpr size_t kImgSize = 64;
 // 密度网络结构
 constexpr size_t kInFeatures = 3u * kImgSize * kImgSize;   // 3*64*64 = 12288
 constexpr size_t kHidden = 256;
-constexpr size_t kOutFeatures = 4;                         // 归一化框 [xc,yc,w,h]
+constexpr size_t kOutFeatures = 5;                         // 检测目标 [class_id, l, t, r, b]
 constexpr int kEpochs = 200;
 constexpr float kLr = 0.02f;
 // 样例 NDJSON（真实单图检测数据集，相对仓库根目录）
@@ -101,7 +102,7 @@ DEBUG_TEST_F(overfit_single_image_fixture, real_image_overfit) {
     DEBUG_EXPECT_EQ(ds->size(), static_cast<size_t>(1));
     print(MES::_inf, "[OVERFIT] 数据集样本数 size() = {}", ds->size());
 
-    // ── 2. 校验 get(0)：input 为 [C,H,W]，target 为 [1,4] 归一化框 ──
+    // ── 2. 校验 get(0)：input 为 [C,H,W]，target 为 [N,5] 归一化框 [class_id, l, t, r, b] ──
     auto sample_res = ds->get(0);
     DEBUG_EXPECT_TRUE(sample_res.ok());
     if (!sample_res.ok()) {
@@ -114,10 +115,10 @@ DEBUG_TEST_F(overfit_single_image_fixture, real_image_overfit) {
     DEBUG_EXPECT_EQ(sample.input.dim(1), kImgSize);
     DEBUG_EXPECT_EQ(sample.input.dim(2), kImgSize);
     DEBUG_EXPECT_EQ(sample.target.size(), kOutFeatures);
-    print(MES::_inf, "[OVERFIT] input 形状 [{},{},{}], target = [{}, {}, {}, {}]",
+    print(MES::_inf, "[OVERFIT] input 形状 [{},{},{}], target = [{}, {}, {}, {}, {}]",
           sample.input.dim(0), sample.input.dim(1), sample.input.dim(2),
           sample.target.data()[0], sample.target.data()[1],
-          sample.target.data()[2], sample.target.data()[3]);
+          sample.target.data()[2], sample.target.data()[3], sample.target.data()[4]);
 
     // ── 3. 用 DataLoader 装载批次，并把 input 展平为 1D 供密度网络 ──
     data::DataLoader loader(1, /*shuffle=*/false, 42);
@@ -132,7 +133,8 @@ DEBUG_TEST_F(overfit_single_image_fixture, real_image_overfit) {
         data::Batch fb;
         for (size_t s = 0; s < b.inputs.size(); ++s) {
             fb.inputs.push_back(b.inputs[s].flatten());
-            fb.targets.push_back(b.targets[s]);
+            // 网络输出为扁平 ltrb（[class_id,l,t,r,b]），target 也展平为 5 值以对齐输出
+            fb.targets.push_back(b.targets[s].flatten());
         }
         batches.push_back(std::move(fb));
     }
@@ -172,5 +174,7 @@ DEBUG_TEST_F(overfit_single_image_fixture, real_image_overfit) {
 
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
+    // 注册内置算子（dense/relu 等在 builtin_registry 中，幂等）
+    AI::neural_network::ensure_built_in_registered();
     return debug::test::run_all_tests();
 }

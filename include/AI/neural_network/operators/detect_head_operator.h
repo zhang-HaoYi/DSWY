@@ -59,11 +59,11 @@ public:
     static core::aligned_vector<float> dfl_decode(
         const core::aligned_vector<float>& distribution, int reg_max);
 
-    // 检测结果结构
+    // 检测结果结构（统一 ltrb 绝对坐标）
     struct Detection {
-        float cx, cy, w, h;     // bbox 中心坐标和宽高
-        int class_id;            // 类别 ID
-        float score;             // 置信度分数
+        float l, t, r, b;   // bbox 左/上/右/下
+        int class_id;        // 类别 ID
+        float score;         // 置信度分数
     };
 
     // NMS 后处理：非极大值抑制

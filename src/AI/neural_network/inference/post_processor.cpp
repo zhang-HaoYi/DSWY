@@ -228,10 +228,10 @@ public:
         result.detections[0].reserve(static_cast<size_t>(k));
         for (int i = 0; i < k; ++i) {
             Detection det;
-            det.xc = 0.0f;
-            det.yc = 0.0f;
-            det.w = 0.0f;
-            det.h = 0.0f;
+            det.l = 0.0f;
+            det.t = 0.0f;
+            det.r = 0.0f;
+            det.b = 0.0f;
             det.class_id = indices[static_cast<size_t>(i)];
             det.confidence = probs[indices[static_cast<size_t>(i)]];
             result.detections[0].push_back(det);
@@ -361,15 +361,18 @@ public:
                             flat.begin() + static_cast<ptrdiff_t>(anchor_reg_start + reg_max * 4));
                         auto bbox = operators::DetectHeadOperator::dfl_decode(dist, reg_max);
 
-                        // 网格坐标 → 图像坐标
+                        // 网格坐标 → 图像坐标（锚点统一 (grid+0.5)*stride，与训练一致；
+                        // DFL 输出为「格单位·锚点相对 ltrb」，×stride 得像素偏移）
                         size_t col = j % W;
                         size_t row = j / W;
-                        float xc = (static_cast<float>(col) + bbox[0]) * stride_w;
-                        float yc = (static_cast<float>(row) + bbox[1]) * stride_h;
-                        float bw = bbox[2] * stride_w;
-                        float bh = bbox[3] * stride_h;
+                        const float acx = (static_cast<float>(col) + 0.5f) * stride_w;
+                        const float acy = (static_cast<float>(row) + 0.5f) * stride_h;
+                        float l = acx - bbox[0] * stride_w;
+                        float t = acy - bbox[1] * stride_h;
+                        float r = acx + bbox[2] * stride_w;
+                        float b = acy + bbox[3] * stride_h;
 
-                        sample_dets.push_back({xc, yc, bw, bh, best_c, best_score});
+                        sample_dets.push_back({l, t, r, b, best_c, best_score});
                     }
 
                     flat_offset += cls_size + reg_size;
@@ -380,7 +383,7 @@ public:
                 std::vector<operators::DetectHeadOperator::Detection> dh_dets;
                 dh_dets.reserve(sample_dets.size());
                 for (const auto& d : sample_dets) {
-                    dh_dets.push_back({d.xc, d.yc, d.w, d.h, d.class_id, d.confidence});
+                    dh_dets.push_back({d.l, d.t, d.r, d.b, d.class_id, d.confidence});
                 }
 
                 auto nms_result = operators::DetectHeadOperator::nms(dh_dets, config.iou_threshold);
@@ -393,7 +396,7 @@ public:
                 // 转回 inference::Detection，写入本样本结果
                 result.detections[n].reserve(nms_result.size());
                 for (const auto& d : nms_result) {
-                    result.detections[n].push_back({d.cx, d.cy, d.w, d.h, d.class_id, d.score});
+                    result.detections[n].push_back({d.l, d.t, d.r, d.b, d.class_id, d.score});
                 }
             }
         }

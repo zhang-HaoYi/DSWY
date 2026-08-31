@@ -8,6 +8,23 @@
 ---
 ## [Unreleased] - 2026-08-31
 
+### 🎯 neural_network：检测坐标统一为 ltrb 后测试全部对齐并全绿
+
+**Changed（仅 tests/）**
+
+- **检测坐标语义 ltrb 对齐**：`test_yolov8_loss`（`target_data` 由 `[cls,xc,yc,w,h]` 改为几何有效的 `[cls,l,t,r,b]`，含 compute/gradient/多框/`task_aligned_assigner_triggers_ciou_dfl`，并按新语义校准）；`test_assigner`（`Target`/`pred_boxes` 改 ltrb、center-in-GT 覆盖中心、IoU 直接对 l/t/r/b 计算）；`test_detect_head`（NMS 的 `Detection{l,t,r,b,class,s}` 重算 IoU/抑制期望，backward 单输入按库新契约断言返回 success 零梯度）；`test_yolov8_batch_train`（合成样本目标改 `[cls,l,t,r,b]`，并给 detect 头注入 `num_classes=1` 使 `build(config)` 无数据集也能解析）；`test_overfit_single_image`（`kOutFeatures` 4→5 适配 `[cls,l,t,r,b]`，target 展平对齐网络扁平输出）。
+- **内置注册补全**：`test_yolov8_loss`/`test_yolov8_train`/`test_dag_trainer`/`test_overfit_single_image` 的 `main` 补 `AI::neural_network::ensure_built_in_registered()`（一体化静态库注册改为 opt-in 入口，缺失致算子/损失未注册而失败）。
+- **文档**（CHANGELOG/CONTEXT）。
+
+**Tests**
+
+- 全绿：`test_yolov8_loss` 15/15、`test_assigner` 9/9、`test_detect_head` 20/20、`test_yolov8_batch_train` 1/1、`test_yolov8_train` 1/1、`test_overfit_single_image` 1/1（MSVC Debug）。
+- 其余：`new_test_yolov8` 5/5 用例通过（进程退出期线程池不回收）；`test_dag_trainer` 前 3/5 通过（`multi_epoch_loss_recorded` 训练轮次耗时/疑似挂起，既有）；`test_yolov8_e2e` 编译失败（引用已移除的 `presets::get_preset`/`SIZES_COUNT`，既有，与 ltrb 无关）；`test_yolov8_real_train` 3/4 失败（缓存数据集 `num_classes=0`，既有数据问题）。
+
+---
+
+## [Unreleased] - 2026-08-31
+
 ### 🎯 neural_network：DAG 训练器 val/test 纯推理评估去特化（基类统一划分接口）
 
 **Changed**

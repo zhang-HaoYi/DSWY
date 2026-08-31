@@ -50,18 +50,16 @@ float TaskAlignedAssigner::sigmoid_(float x) {
     return 1.0f / (1.0f + std::exp(-x));
 }
 
-// ─── 计算两个 xcycwh 框的 IoU ───
+// ─── 计算两个 ltrb 框的 IoU ───
 
-float TaskAlignedAssigner::compute_iou(float axc, float ayc, float aw, float ah,
-                                       float bxc, float byc, float bw, float bh) {
-    float ax1 = axc - aw * 0.5f, ay1 = ayc - ah * 0.5f, ax2 = axc + aw * 0.5f, ay2 = ayc + ah * 0.5f;
-    float bx1 = bxc - bw * 0.5f, by1 = byc - bh * 0.5f, bx2 = bxc + bw * 0.5f, by2 = byc + bh * 0.5f;
-
-    float ix1 = std::max(ax1, bx1), iy1 = std::max(ay1, by1);
-    float ix2 = std::min(ax2, bx2), iy2 = std::min(ay2, by2);
-    float inter = std::max(0.0f, ix2 - ix1) * std::max(0.0f, iy2 - iy1);
-    float area_a = std::max(aw * ah, 1e-9f), area_b = std::max(bw * bh, 1e-9f);
-    float union_a = area_a + area_b - inter;
+float TaskAlignedAssigner::compute_iou(float al, float at, float ar, float ab,
+                                       float bl, float bt, float br, float bb) {
+    const float ix1 = std::max(al, bl), iy1 = std::max(at, bt);
+    const float ix2 = std::min(ar, br), iy2 = std::min(ab, bb);
+    const float inter = std::max(0.0f, ix2 - ix1) * std::max(0.0f, iy2 - iy1);
+    const float area_a = std::max((ar - al) * (ab - at), 1e-9f);
+    const float area_b = std::max((br - bl) * (bb - bt), 1e-9f);
+    const float union_a = area_a + area_b - inter;
     return (union_a > 1e-9f) ? (inter / union_a) : 0.0f;
 }
 
@@ -98,26 +96,27 @@ mylib::result<AssignerResult> TaskAlignedAssigner::assign(
 
     for (size_t j = 0; j < num_gt; ++j) {
         const Target& gt = gt_targets[j];
-        const float gx1 = gt.xc - gt.w * 0.5f, gy1 = gt.yc - gt.h * 0.5f;
-        const float gx2 = gt.xc + gt.w * 0.5f, gy2 = gt.yc + gt.h * 0.5f;
+        const float gx1 = gt.l, gy1 = gt.t, gx2 = gt.r, gy2 = gt.b;
 
         for (size_t i = 0; i < num_pred; ++i) {
             // center-in-GT：优先用 anchor 网格中心（固定几何位置，对齐官方），
-            // anchor_centers 为空时回退到预测框中心
+            // anchor_centers 为空时回退到预测框中心（ltrb 的中心）
             float cx, cy;
             if (i < anchor_centers.size()) {
                 cx = anchor_centers[i].first;
                 cy = anchor_centers[i].second;
             } else {
-                cx = pred_boxes[i][0];
-                cy = pred_boxes[i][1];
+                const float& pl = pred_boxes[i][0], pt = pred_boxes[i][1];
+                const float pr = pred_boxes[i][2], pb = pred_boxes[i][3];
+                cx = (pl + pr) * 0.5f;
+                cy = (pt + pb) * 0.5f;
             }
             if (cx >= gx1 && cx <= gx2 && cy >= gy1 && cy <= gy2) {
                 in_gt[i][j] = true;
             }
 
-            const float pw = pred_boxes[i][2], ph = pred_boxes[i][3];
-            float iou = compute_iou(pred_boxes[i][0], pred_boxes[i][1], pw, ph, gt.xc, gt.yc, gt.w, gt.h);
+            float iou = compute_iou(pred_boxes[i][0], pred_boxes[i][1], pred_boxes[i][2], pred_boxes[i][3],
+                                    gt.l, gt.t, gt.r, gt.b);
             if (iou <= 0.0f) continue;   // 无交叠不参与
 
             // 分类得分（对该 GT 类别 sigmoid 后的概率）
@@ -188,7 +187,7 @@ mylib::result<AssignerResult> TaskAlignedAssigner::assign(
 
 std::vector<Target> TaskAlignedAssigner::parse_tensor_targets(const Tensor& target_tensor) {
     std::vector<Target> targets;
-    // 期望形状 [N, 5]，每行 [class_id, xc, yc, w, h]
+    // 期望形状 [N, 5]，每行 [class_id, l, t, r, b]
     if (target_tensor.ndim() != 2 || target_tensor.dim(1) != 5) {
         return targets;  // 形状不匹配，返回空
     }
@@ -201,10 +200,10 @@ std::vector<Target> TaskAlignedAssigner::parse_tensor_targets(const Tensor& targ
     for (size_t i = 0; i < n; ++i) {
         Target t;
         t.class_id = static_cast<int>(data[i * 5 + 0]);
-        t.xc = data[i * 5 + 1];
-        t.yc = data[i * 5 + 2];
-        t.w  = data[i * 5 + 3];
-        t.h  = data[i * 5 + 4];
+        t.l = data[i * 5 + 1];
+        t.t = data[i * 5 + 2];
+        t.r = data[i * 5 + 3];
+        t.b = data[i * 5 + 4];
         targets.push_back(t);
     }
     return targets;

@@ -31,13 +31,14 @@ namespace AI::neural_network::data {
 // 检测图像数据集（流式加载 + LRU 缓存）
 class DetectDataset : public Dataset {
 public:
-    // 归一化边界框（中心 xywh，0~1）
+    // 归一化边界框（ltrb，画布系 0~1；画布 = letterbox 后图像）
+    // 坐标已含 letterbox 等比缩放 + padding 映射，与神经网络输入同坐标系
     struct Box {
         int class_id = -1;
-        float xc = 0.0f;
-        float yc = 0.0f;
-        float w = 0.0f;
-        float h = 0.0f;
+        float l = 0.0f;   // 左
+        float t = 0.0f;   // 上
+        float r = 0.0f;   // 右
+        float b = 0.0f;   // 下
     };
 
     // 构造：从 COCO annotations + 图像目录构建
