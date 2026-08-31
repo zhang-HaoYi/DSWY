@@ -234,11 +234,11 @@ mylib::result<DetectDataset> DetectDataset::load_coco(
             if (w <= 0.0f || h <= 0.0f) continue;
 
             Box b;
-            b.class_id = ann["category_id"].is_number()
-                ? static_cast<int>(ann["category_id"].as_number()) : -1;
             // COCO 像素框 [x,y,w,h] → 画布系归一化 ltrb（含 letterbox 映射，与 load_annotations_ 一致）
             b = coco_bbox_to_canvas_ltrb(x, y, w, h, e.width, e.height,
                                          static_cast<float>(img_size));
+            b.class_id = ann["category_id"].is_number()
+                ? static_cast<int>(ann["category_id"].as_number()) : -1;
             e.boxes.push_back(b);
         }
     }
@@ -500,11 +500,11 @@ mylib::result<void> DetectDataset::load_annotations_(
             if (w <= 0.0f || h <= 0.0f) continue;
 
             Box b;
-            b.class_id = ann["category_id"].is_number()
-                ? static_cast<int>(ann["category_id"].as_number()) : -1;
             // 像素框转画布系归一化 ltrb（含 letterbox 等比缩放 + padding 映射）
             b = coco_bbox_to_canvas_ltrb(x, y, w, h, e.width, e.height,
                                          static_cast<float>(img_size_));
+            b.class_id = ann["category_id"].is_number()
+                ? static_cast<int>(ann["category_id"].as_number()) : -1;
             e.boxes.push_back(b);
         }
     }
