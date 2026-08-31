@@ -171,7 +171,7 @@ public:
     {
         InferenceResult result;
         result.outputs = raw;   // 原样拷贝
-        result.detections.clear();
+        result.detections.resize(1);  // 单样本，返回空 vector
         result.ok = true;
         return mylib::result<InferenceResult>::success(std::move(result));
     }
@@ -224,7 +224,8 @@ public:
             [&probs](int a, int b) { return probs[a] > probs[b]; });
 
         // 填充 detections（用 class_id 存 top-k 索引，confidence 存概率）
-        result.detections.reserve(static_cast<size_t>(k));
+        result.detections.resize(1);
+        result.detections[0].reserve(static_cast<size_t>(k));
         for (int i = 0; i < k; ++i) {
             Detection det;
             det.xc = 0.0f;
@@ -233,7 +234,7 @@ public:
             det.h = 0.0f;
             det.class_id = indices[static_cast<size_t>(i)];
             det.confidence = probs[indices[static_cast<size_t>(i)]];
-            result.detections.push_back(det);
+            result.detections[0].push_back(det);
         }
 
         return mylib::result<InferenceResult>::success(std::move(result));
@@ -279,6 +280,9 @@ public:
         const bool reg_first = (config.block_order == "reg_first");
         size_t batch_size = config.batch_size;
 
+        // 按样本分组：每个样本独立收集 + 独立 NMS
+        result.detections.resize(batch_size);
+
         // 遍历所有 raw tensors（可能多个 detect head）
         for (const auto& flat_tensor : raw) {
             const auto& flat = flat_tensor.values();
@@ -286,6 +290,8 @@ public:
 
             size_t flat_offset = 0;
             for (size_t n = 0; n < batch_size; ++n) {
+                std::vector<Detection> sample_dets;  // 本样本的检测结果
+
                 for (size_t s = 0; s < config.feat_h_list.size(); ++s) {
                     size_t H = config.feat_h_list[s];
                     size_t W = config.feat_w_list[s];
@@ -363,34 +369,33 @@ public:
                         float bw = bbox[2] * stride_w;
                         float bh = bbox[3] * stride_h;
 
-                        result.detections.push_back({xc, yc, bw, bh, best_c, best_score});
+                        sample_dets.push_back({xc, yc, bw, bh, best_c, best_score});
                     }
 
                     flat_offset += cls_size + reg_size;
                 }
+
+                // ── 按样本 NMS ──
+                // 将 inference::Detection 转为 DetectHeadOperator::Detection 用于 NMS
+                std::vector<operators::DetectHeadOperator::Detection> dh_dets;
+                dh_dets.reserve(sample_dets.size());
+                for (const auto& d : sample_dets) {
+                    dh_dets.push_back({d.xc, d.yc, d.w, d.h, d.class_id, d.confidence});
+                }
+
+                auto nms_result = operators::DetectHeadOperator::nms(dh_dets, config.iou_threshold);
+
+                // 截断到最大检测数
+                if (static_cast<int>(nms_result.size()) > config.max_detections) {
+                    nms_result.resize(static_cast<size_t>(config.max_detections));
+                }
+
+                // 转回 inference::Detection，写入本样本结果
+                result.detections[n].reserve(nms_result.size());
+                for (const auto& d : nms_result) {
+                    result.detections[n].push_back({d.cx, d.cy, d.w, d.h, d.class_id, d.score});
+                }
             }
-        }
-
-        // NMS
-        // 将 inference::Detection 转为 DetectHeadOperator::Detection 用于 NMS
-        std::vector<operators::DetectHeadOperator::Detection> dh_dets;
-        dh_dets.reserve(result.detections.size());
-        for (const auto& d : result.detections) {
-            dh_dets.push_back({d.xc, d.yc, d.w, d.h, d.class_id, d.confidence});
-        }
-
-        auto nms_result = operators::DetectHeadOperator::nms(dh_dets, config.iou_threshold);
-
-        // 截断到最大检测数
-        if (static_cast<int>(nms_result.size()) > config.max_detections) {
-            nms_result.resize(static_cast<size_t>(config.max_detections));
-        }
-
-        // 转回 inference::Detection
-        result.detections.clear();
-        result.detections.reserve(nms_result.size());
-        for (const auto& d : nms_result) {
-            result.detections.push_back({d.cx, d.cy, d.w, d.h, d.class_id, d.score});
         }
 
         return mylib::result<InferenceResult>::success(std::move(result));

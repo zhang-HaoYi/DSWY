@@ -61,8 +61,8 @@ struct PostProcessConfig {
 
 // 推理结果（统一结构：原始输出 + 解码后结果 + 计时 + 状态）
 struct InferenceResult {
-    std::vector<Tensor>        outputs;     // 原始网络输出（raw）
-    std::vector<Detection>     detections;  // 解码后检测结果
+    std::vector<Tensor>                    outputs;     // 原始网络输出（raw）
+    std::vector<std::vector<Detection>>    detections;  // 按样本分组：detections[i] = 第 i 张图的检测结果
     float  elapsed_ms = 0.0f;              // 推理耗时（毫秒）
     bool   ok = false;                     // 是否成功
     std::string error;                     // 错误信息（失败时填充）

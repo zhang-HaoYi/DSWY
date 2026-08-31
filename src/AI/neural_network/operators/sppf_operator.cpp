@@ -129,6 +129,7 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
             r.error(), "SPPFOperator::setup: 创建 cv1 conv 失败: " + r.error_string());
     }
     cv1_conv_ = r.value();
+    add_sub_operator(r.value());
 
     OperatorConfig bn1_cfg;
     bn1_cfg.params["out_channels"] = out_channels_;
@@ -138,6 +139,7 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
             r.error(), "SPPFOperator::setup: 创建 cv1 bn 失败: " + r.error_string());
     }
     cv1_bn_ = r.value();
+    add_sub_operator(r.value());
 
     OperatorConfig silu1_cfg;
     r = create_sub("silu", silu1_cfg);
@@ -146,6 +148,7 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
             r.error(), "SPPFOperator::setup: 创建 cv1 silu 失败: " + r.error_string());
     }
     cv1_silu_ = r.value();
+    add_sub_operator(r.value());
 
     // ── mp1, mp2, mp3: MaxPool2d(kernel_size, stride=1, padding=kernel_size/2) ──
     auto mp = std::make_shared<MaxPoolOperator>(static_cast<size_t>(kernel_size_), 1, static_cast<size_t>(kernel_size_ / 2));
@@ -173,6 +176,7 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
             r.error(), "SPPFOperator::setup: 创建 cv2 conv 失败: " + r.error_string());
     }
     cv2_conv_ = r.value();
+    add_sub_operator(r.value());
 
     OperatorConfig bn2_cfg;
     bn2_cfg.params["out_channels"] = out_channels_;
@@ -182,6 +186,7 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
             r.error(), "SPPFOperator::setup: 创建 cv2 bn 失败: " + r.error_string());
     }
     cv2_bn_ = r.value();
+    add_sub_operator(r.value());
 
     OperatorConfig silu2_cfg;
     r = create_sub("silu", silu2_cfg);
@@ -190,6 +195,7 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
             r.error(), "SPPFOperator::setup: 创建 cv2 silu 失败: " + r.error_string());
     }
     cv2_silu_ = r.value();
+    add_sub_operator(r.value());
 
     return mylib::result<void>::success();
 }

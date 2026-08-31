@@ -267,9 +267,9 @@ DEBUG_TEST_F(inference_fixture, predict_returns_inference_result) {
     auto result = eng.predict(input);
     DEBUG_EXPECT_TRUE(result.ok());
     DEBUG_EXPECT_TRUE(result.value().ok);
-    // none 解码器：应有 raw 输出，无 detections
+    // none 解码器：应有 raw 输出，detections 为空（"none" 解码器在 predict 中被跳过）
     DEBUG_EXPECT_EQ(result.value().outputs.size(), static_cast<size_t>(1));
-    DEBUG_EXPECT_EQ(result.value().detections.size(), static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(result.value().detections.empty());
     // 计时应 >= 0
     DEBUG_EXPECT_TRUE(result.value().elapsed_ms >= 0.0f);
     DEBUG_EXPECT_TRUE(result.value().error.empty());
@@ -290,9 +290,9 @@ DEBUG_TEST_F(inference_fixture, predict_batch_returns_results) {
     auto result = eng.predict_batch(inputs);
     DEBUG_EXPECT_TRUE(result.ok());
     DEBUG_EXPECT_TRUE(result.value().ok);
-    // none 解码器：两个样本各一个 raw 输出
+    // none 解码器：两个样本各一个 raw 输出，detections 为空（"none" 解码器在 predict 中被跳过）
     DEBUG_EXPECT_EQ(result.value().outputs.size(), static_cast<size_t>(2));
-    DEBUG_EXPECT_EQ(result.value().detections.size(), static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(result.value().detections.empty());
 }
 
 // 测试：classify_softmax_topk 解码器
@@ -313,14 +313,14 @@ DEBUG_TEST_F(inference_fixture, predict_classify_softmax_topk) {
     auto result = eng.predict(input);
     DEBUG_EXPECT_TRUE(result.ok());
     DEBUG_EXPECT_TRUE(result.value().ok);
-    // softmax_topk：应有 raw 输出 + detections（top-k 结果）
+    // softmax_topk：应有 raw 输出 + detections（top-k 结果，按样本分组：1 个样本）
     DEBUG_EXPECT_EQ(result.value().outputs.size(), static_cast<size_t>(1));
-    DEBUG_EXPECT_TRUE(result.value().detections.size() > 0);
-    DEBUG_EXPECT_TRUE(result.value().detections.size() <= 3);  // top_k=3
+    DEBUG_EXPECT_TRUE(result.value().detections.size() >= 1);
+    DEBUG_EXPECT_TRUE(result.value().detections[0].size() <= 3);  // top_k=3
     // 检查 detections 按 confidence 降序排列
-    for (size_t i = 1; i < result.value().detections.size(); ++i) {
-        DEBUG_EXPECT_TRUE(result.value().detections[i].confidence <=
-                          result.value().detections[i - 1].confidence);
+    for (size_t i = 1; i < result.value().detections[0].size(); ++i) {
+        DEBUG_EXPECT_TRUE(result.value().detections[0][i].confidence <=
+                          result.value().detections[0][i - 1].confidence);
     }
 }
 

@@ -378,8 +378,12 @@ mylib::result<std::vector<Detection>> InferenceEngine::detect(
             predict_result.error(), predict_result.message());
     }
 
-    return mylib::result<std::vector<Detection>>::success(
-        std::move(predict_result.value().detections));
+    // 将按样本分组的 detections 扁平化为单个 vector（保持 detect() 返回类型兼容）
+    std::vector<Detection> flat;
+    for (const auto& sample : predict_result.value().detections) {
+        flat.insert(flat.end(), sample.begin(), sample.end());
+    }
+    return mylib::result<std::vector<Detection>>::success(std::move(flat));
 }
 
 // ==============================================================================

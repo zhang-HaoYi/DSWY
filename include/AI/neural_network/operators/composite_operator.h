@@ -41,6 +41,9 @@ public:
     // 获取算子类型
     std::string type() const override;
 
+    // 级联设置训练/推理模式到所有子算子
+    void set_training(bool training) override;
+
     // 参数初始化：递归调用所有子算子的 init_params
     mylib::result<void> init_params(std::mt19937& rng) override;
 

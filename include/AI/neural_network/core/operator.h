@@ -76,6 +76,9 @@ public:
     // 获取算子类型
     virtual std::string type() const = 0;
 
+    // 设置训练/推理模式（BatchNormOperator override 切换统计模式；默认空实现）
+    virtual void set_training(bool /*training*/) {}
+
     // 获取参数个数（等价于 parameters().size()）
     virtual size_t param_count() const {
         return const_cast<OperatorBase*>(this)->parameters().size();

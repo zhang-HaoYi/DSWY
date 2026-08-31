@@ -31,6 +31,7 @@
 #include "AI/neural_network/data/detect_dataset.h"
 #include "AI/neural_network/data/batch_visualizer.h"
 #include "AI/neural_network/registry/dataset_registry.h"
+#include "AI/neural_network/inference/post_processor.h"
 
 #ifdef USE_OPENCV
 #include <opencv2/highgui.hpp>
@@ -43,6 +44,7 @@
 #include <random>
 #include <algorithm>
 #include <map>
+#include <filesystem>
 
 namespace AI::neural_network::training {
 
@@ -254,8 +256,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
     // ── 复用步骤：按 DAG 拓扑执行一次前向（输入可为 [1,C,H,W] 或整批 [B,C,H,W]）──
     auto forward_once = [&](const Tensor& input_4d, std::string& out_last) -> bool {
-        dag_state_->dag->router.clear();
-        dag_state_->grad_router.clear();
+        if (!inference_mode_) {
+            dag_state_->dag->router.clear();
+            dag_state_->grad_router.clear();
+        }
         for (size_t oi = 0; oi < operators.size(); ++oi) {
             const std::string& op_name = dag_state_->dag->operator_names[oi];
             auto& op = operators[oi];
@@ -518,6 +522,30 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             }
         }
 
+        // ── val 推理可视化 ──
+        if (cfg.val_interval > 0 && (epoch + 1) % cfg.val_interval == 0) {
+            if (auto* dds = dynamic_cast<const data::DetectDataset*>(&dataset)) {
+                auto val_idx = dds->indices_by_split("val");
+                if (!val_idx.empty()) {
+                    std::mt19937 rng(cfg.seed + static_cast<unsigned>(epoch));
+                    std::shuffle(val_idx.begin(), val_idx.end(), rng);
+                    if (cfg.val_samples > 0 && val_idx.size() > static_cast<size_t>(cfg.val_samples))
+                        val_idx.resize(static_cast<size_t>(cfg.val_samples));
+
+                    // 确定保存路径
+                    std::string save_dir = cfg.vis_dir;
+                    if (save_dir.empty()) {
+                        auto ds_root = std::filesystem::path(config_.dataset.path).parent_path().parent_path();
+                        save_dir = (ds_root / "vis").string();
+                    }
+                    std::filesystem::create_directories(save_dir);
+                    std::string save_path = save_dir + "/val_epoch_" + std::to_string(epoch + 1);
+
+                    run_inference_vis_(*dds, val_idx, cfg.val_conf, save_path, "val", epoch + 1);
+                }
+            }
+        }
+
         // ── 可视化（配置驱动，非图片数据集安全跳过）──
         if (cfg.visualize && cfg.visualize_every > 0
             && (epoch + 1) % cfg.visualize_every == 0
@@ -554,6 +582,29 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
     result.ok = true;
     result.final_loss = result.losses.empty() ? 0.0f : result.losses.back();
+
+    // ── test 推理评估 ──
+    if (cfg.test_on_finish) {
+        if (auto* dds = dynamic_cast<const data::DetectDataset*>(&dataset)) {
+            auto test_idx = dds->indices_by_split("test");
+            if (!test_idx.empty()) {
+                if (cfg.test_samples > 0 && test_idx.size() > static_cast<size_t>(cfg.test_samples)) {
+                    std::mt19937 rng(cfg.seed);
+                    std::shuffle(test_idx.begin(), test_idx.end(), rng);
+                    test_idx.resize(static_cast<size_t>(cfg.test_samples));
+                }
+                std::string save_dir = cfg.vis_dir;
+                if (save_dir.empty()) {
+                    auto ds_root = std::filesystem::path(config_.dataset.path).parent_path().parent_path();
+                    save_dir = (ds_root / "vis").string();
+                }
+                std::filesystem::create_directories(save_dir);
+                std::string save_path = save_dir + "/test_final";
+                run_inference_vis_(*dds, test_idx, cfg.test_conf, save_path, "test", 0);
+            }
+        }
+    }
+
     return mylib::result<TrainResult>::success(std::move(result));
 }
 
@@ -624,6 +675,125 @@ mylib::result<TrainResult> DAGTrainer::run(const TrainConfig& cfg) {
 
     // 4. 调用原有的 run(dataset, cfg) 执行训练循环
     return run(*owned_ds, cfg);
+}
+
+// ==============================================================================
+// DAGTrainer::run_inference_vis_ — 推理可视化（batch 前向 → 解码 → 画图 → 保存）
+// ==============================================================================
+void DAGTrainer::run_inference_vis_(
+    const data::DetectDataset& ds,
+    const std::vector<size_t>& indices,
+    float conf_threshold,
+    const std::string& save_path_prefix,
+    const std::string& split_name,
+    int epoch)
+{
+    auto& ops = dag_state_->dag->operators;
+
+    // 内联前向逻辑（与 run() 中 forward_once 等价，但在成员函数中独立实现）
+    auto forward_once_impl = [&](const Tensor& input_4d, std::string& out_last) -> bool {
+        if (!inference_mode_) {
+            dag_state_->dag->router.clear();
+            dag_state_->grad_router.clear();
+        }
+        for (size_t oi = 0; oi < ops.size(); ++oi) {
+            const std::string& op_name = dag_state_->dag->operator_names[oi];
+            auto& op = ops[oi];
+            auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+            Tensor fwd_input;
+            if (deps.empty()) {
+                fwd_input = input_4d;
+            } else if (deps.size() == 1) {
+                if (!dag_state_->dag->router.has(deps[0])) return false;
+                fwd_input = dag_state_->dag->router.get(deps[0]);
+            } else {
+                std::vector<Tensor> multi_inputs;
+                for (auto& d : deps) {
+                    if (!dag_state_->dag->router.has(d)) return false;
+                    multi_inputs.push_back(dag_state_->dag->router.get(d));
+                }
+                auto r = op->forward_multi(multi_inputs);
+                if (!r.ok()) return false;
+                dag_state_->dag->router.store(op_name, r.value());
+                continue;
+            }
+            auto fwd = op->forward(fwd_input);
+            if (!fwd.ok()) return false;
+            dag_state_->dag->router.store(op_name, fwd.value());
+        }
+        out_last = dag_state_->dag->operator_names.back();
+        return dag_state_->dag->router.has(out_last);
+    };
+
+    // 构造 PostProcessConfig
+    inference::PostProcessConfig pcfg;
+    pcfg.decoder = "yolov8_decode";
+    pcfg.conf_threshold = conf_threshold;
+    pcfg.iou_threshold = 0.45f;
+    pcfg.max_detections = 300;
+
+    // 收集推理结果
+    std::vector<std::vector<float>> all_inputs;
+    std::vector<std::vector<float>> all_targets;
+    std::vector<std::vector<std::array<float,6>>> all_dets;
+
+    inference_mode_ = true;
+    for (auto idx : indices) {
+        auto sample = ds.get(idx);
+        if (!sample.ok()) continue;
+
+        Tensor input_4d = sample.value().input.unsqueeze(0);
+        std::string last_name;
+        if (!forward_once_impl(input_4d, last_name)) continue;
+
+        const Tensor& raw = dag_state_->dag->router.get(last_name);
+
+        // 填充 detect 元数据
+        auto get_tensor = [&](const std::string& name, Tensor& t) -> bool {
+            if (!dag_state_->dag->router.has(name)) return false;
+            t = dag_state_->dag->router.get(name);
+            return true;
+        };
+        pcfg.batch_size = 1;
+        inference::fill_detect_config(pcfg, config_, ops,
+            dag_state_->dag->operator_names, get_tensor, {input_4d});
+
+        // 解码
+        auto dec = inference::PostProcessorRegistry::instance().create("yolov8_decode", pcfg);
+        if (!dec.ok()) continue;
+        auto result = dec.value()->decode({raw}, pcfg);
+        if (!result.ok()) continue;
+
+        // 收集 input/target/detections
+        all_inputs.push_back(data::to_batch_inputs({sample.value().input})[0]);
+        all_targets.push_back(data::to_batch_targets({sample.value().target})[0]);
+
+        // detections[0] 是单样本结果，转为 array<float,6> 格式
+        std::vector<std::array<float,6>> dets;
+        if (!result.value().detections.empty()) {
+            for (const auto& det : result.value().detections[0]) {
+                dets.push_back({det.xc, det.yc, det.w, det.h,
+                    static_cast<float>(det.class_id), det.confidence});
+            }
+        }
+        all_dets.push_back(std::move(dets));
+    }
+    inference_mode_ = false;
+    dag_state_->dag->router.clear();
+
+    // 画图 → 保存
+    if (!all_inputs.empty()) {
+        int flat_per_ch = static_cast<int>(all_inputs[0].size() / 3);
+        int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
+        auto canvas = data::draw_inference_preview(all_inputs, all_targets, all_dets, img_size, 1024);
+        if (!canvas.empty()) {
+            std::string path = save_path_prefix + "_" + split_name + ".png";
+#ifdef USE_OPENCV
+            cv::imwrite(path, canvas);
+            print(MES::_inf, "DAGTrainer: 推理可视化已保存: {}", path);
+#endif
+        }
+    }
 }
 
 } // namespace AI::neural_network::training

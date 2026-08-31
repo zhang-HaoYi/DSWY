@@ -34,7 +34,7 @@ public:
     mylib::result<void> setup(const OperatorConfig& config);
 
     // 设置训练/推理模式（训练态用 batch 统计并更新 running）
-    void set_training(bool training) { training_ = training; }
+    void set_training(bool training) override { training_ = training; }
     bool training() const { return training_; }
 
     // 运行统计访问：供推理复现（从训练链拷贝 running 均值/方差后切换推理态）

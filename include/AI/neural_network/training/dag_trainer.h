@@ -29,6 +29,8 @@
 // 关键：loss_registry.h 必须在任何可能引入 AI::neural_network::runtime 命名空间的 include 之前
 #include "AI/neural_network/registry/loss_registry.h"
 
+namespace AI::neural_network::data { class DetectDataset; }
+
 namespace AI::neural_network::training {
 
 // NMS 配置
@@ -61,6 +63,13 @@ struct TrainConfig {
     bool visualize = false;             ///< 是否在训练中可视化预览（需数据集支持）
     int visualize_every = 1;            ///< 每 N epoch 可视化一次（0 关闭）
     int visualize_count = 4;            ///< 每次可视化几张图（0 全部）
+    int val_interval = 0;               ///< 每 N epoch val 推理可视化（0=关闭）
+    int val_samples = 4;                ///< val 抽样数（0=全部 val）
+    float val_conf = 0.25f;             ///< val 置信度阈值
+    bool test_on_finish = false;        ///< 训练后 test 评估
+    int test_samples = 0;               ///< test 抽样数（0=全部）
+    float test_conf = 0.25f;            ///< test 置信度阈值
+    std::string vis_dir;                ///< 可视化保存目录（空=默认 <dataset_root>/vis/）
 };
 
 // DAG 训练结果
@@ -97,6 +106,16 @@ private:
     std::unique_ptr<DAGState> dag_state_;   ///< DAG 构建结果
     std::shared_ptr<LossBase> loss_fn_;     ///< 损失函数
     NetworkConfig config_;                  ///< 保存的网络配置（供 run(cfg) 自动创建数据集）
+    bool inference_mode_ = false;           ///< 推理模式开关（控制 forward_once 是否清 router）
+
+    // 推理可视化：batch 前向 → 解码 → 画图 → 保存
+    void run_inference_vis_(
+        const data::DetectDataset& ds,
+        const std::vector<size_t>& indices,
+        float conf_threshold,
+        const std::string& save_path,
+        const std::string& split_name,
+        int epoch);
 };
 
 } // namespace AI::neural_network::training
