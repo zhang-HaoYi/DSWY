@@ -56,3 +56,8 @@ tmp_test_dataset.*
 tmp_trainer_ckpt.*
 tmp_inference_ckpt.*
 tmp_yolov8_ckpt.*
+
+# Runtime logs / counters generated at workspace root (LogFileManager etc.)
+log_manager.txt
+startup_count.txt
+log_*.log
