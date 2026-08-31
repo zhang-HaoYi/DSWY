@@ -16,6 +16,8 @@
 #include "message/print.hpp"
 #include "thread/pool.hpp"
 
+using namespace AI::neural_network;
+
 #include <iostream>
 #include <fstream>
 #include <filesystem>

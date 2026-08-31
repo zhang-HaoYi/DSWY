@@ -22,6 +22,8 @@
 #include "message/print.hpp"
 #include "thread/pool.hpp"
 
+using namespace AI::neural_network;
+
 // stb_image 实现宏（仅在本源文件定义一次）
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
