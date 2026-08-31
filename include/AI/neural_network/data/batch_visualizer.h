@@ -12,6 +12,7 @@
 #pragma once
 
 #include <vector>
+#include <array>
 #include <cstddef>
 #include "AI/neural_network/core/tensor.h"
 
@@ -30,12 +31,21 @@ std::vector<std::vector<float>> to_batch_inputs(
 std::vector<std::vector<float>> to_batch_targets(
     const std::vector<Tensor>& targets);
 
-// 将 batch 内 CHW float [0,1] 图像 + 所有 GT 框排列到画布
+// 将 batch 内 CHW float [0,1] 图像 + 所有 GT 框（绿）排列到画布
 cv::Mat draw_batch_preview(
     const std::vector<std::vector<float>>& batch_inputs,
     const std::vector<std::vector<float>>& batch_targets,
     int img_size,
-    int window_size = 640);
+    int canvas_size = 1024);
+
+// 将 batch 内 CHW float [0,1] 图像 + GT 框（绿）+ 预测框（红）排列到画布
+// batch_detections[i] = 该图的检测结果，每行 {xc,yc,w,h,class_id,confidence}（归一化）
+cv::Mat draw_inference_preview(
+    const std::vector<std::vector<float>>& batch_inputs,
+    const std::vector<std::vector<float>>& batch_targets,
+    const std::vector<std::vector<std::array<float, 6>>>& batch_detections,
+    int img_size,
+    int canvas_size = 1024);
 
 } // namespace AI::neural_network::data
 
@@ -52,7 +62,13 @@ inline std::vector<std::vector<float>> to_batch_targets(
 inline cv::Mat draw_batch_preview(
     const std::vector<std::vector<float>>&,
     const std::vector<std::vector<float>>&,
-    int, int = 640) { return cv::Mat(); }
+    int, int = 1024) { return cv::Mat(); }
+
+inline cv::Mat draw_inference_preview(
+    const std::vector<std::vector<float>>&,
+    const std::vector<std::vector<float>>&,
+    const std::vector<std::vector<std::array<float, 6>>>&,
+    int, int = 1024) { return cv::Mat(); }
 
 } // namespace AI::neural_network::data
 

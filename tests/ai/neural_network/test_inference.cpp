@@ -393,6 +393,13 @@ DEBUG_TEST_F(inference_fixture, post_processor_registry_not_found) {
     DEBUG_EXPECT_TRUE(!result.ok());
 }
 
+// 测试：yolov8_decode 别名已注册（与 detect_dfl_nms 等价）
+DEBUG_TEST_F(inference_fixture, yolov8_decode_alias_registered) {
+    auto& registry = inference::PostProcessorRegistry::instance();
+    DEBUG_EXPECT_TRUE(registry.is_registered("yolov8_decode"));
+    DEBUG_EXPECT_TRUE(registry.is_registered("detect_dfl_nms"));
+}
+
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
     return debug::test::run_all_tests();

@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <list>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -70,6 +71,22 @@ public:
     // 当前缓存大小
     size_t cached_count() const { return cache_list_.size(); }
 
+    // 统计各 split 图像数量（如 {"train": 70, "val": 10, "test": 20}）
+    // 供训练器判断是否存在 val/test 划分
+    static std::map<std::string, size_t> count_splits(
+        const std::filesystem::path& coco_path);
+
+    // 从 COCO JSON 加载（按 split 过滤，split_filter 为空则不过滤）
+    static mylib::result<DetectDataset> load_coco(
+        const std::filesystem::path& coco_path,
+        const std::filesystem::path& images_dir,
+        const std::string& split_filter = "",
+        size_t img_size = 640,
+        size_t cache_size = 32);
+
+    // 获取已加载数据中各 split 的图像数
+    std::map<std::string, size_t> split_counts() const;
+
     // 数据集类别数（从 annotations 中 max(class_id) + 1）
     int num_classes() const { return num_classes_; }
 
@@ -89,6 +106,12 @@ private:
     // LRU 缓存类型
     using cache_list_t = std::list<std::pair<size_t, core::aligned_vector<float>>>;
     using cache_map_t = std::unordered_map<size_t, cache_list_t::iterator>;
+
+    // 私有构造：从已解析的图像条目直接构建（供 load_coco 使用）
+    DetectDataset(std::vector<ImageEntry> images,
+                  const std::filesystem::path& images_dir,
+                  size_t img_size,
+                  size_t cache_size);
 
     // 解析 COCO annotations
     mylib::result<void> load_annotations_(const std::filesystem::path& coco_path);

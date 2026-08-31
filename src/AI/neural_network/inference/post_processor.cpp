@@ -2,7 +2,7 @@
 //
 // 实现要点：
 // - PostProcessorRegistry 单例注册表（线程安全）
-// - 内建 3 种解码器：none / classify_softmax_topk / detect_dfl_nms
+// - 内建解码器：none / classify_softmax_topk / detect_dfl_nms（+ yolov8_decode 别名）
 // - detect_dfl_nms 从 InferenceEngine::detect() 提取的完整解码逻辑
 // - 静态自注册：匿名命名空间结构体在翻译单元加载时自动注册
 //
@@ -18,6 +18,82 @@
 #include <set>
 
 namespace AI::neural_network::inference {
+
+// ==============================================================================
+// fill_detect_config 实现：从网络配置 + 运行时状态填充检测解码器元数据
+// ==============================================================================
+
+void fill_detect_config(
+    inference::PostProcessConfig& cfg,
+    const NetworkConfig& net_config,
+    const std::vector<std::shared_ptr<OperatorBase>>& operators,
+    const std::vector<std::string>& operator_names,
+    TensorGetter get_tensor,
+    const std::vector<Tensor>& inputs)
+{
+    // 遍历算子列表，找到第一个 DetectHeadOperator
+    for (size_t i = 0; i < operator_names.size(); ++i) {
+        auto* dh = dynamic_cast<operators::DetectHeadOperator*>(operators[i].get());
+        if (!dh) continue;
+
+        // 提取 detect head 基本元数据
+        cfg.num_classes = dh->num_classes();
+        cfg.reg_max = dh->reg_max();
+
+        const std::string& head_name = operator_names[i];
+
+        // 获取 detect_head 的输入依赖名称（按 input_index 排序）
+        std::vector<std::pair<int, std::string>> indexed_deps;
+        for (const auto& conn : net_config.connections) {
+            if (conn.to == head_name) {
+                indexed_deps.emplace_back(conn.input_index, conn.from);
+            }
+        }
+        std::stable_sort(indexed_deps.begin(), indexed_deps.end(),
+            [](const auto& a, const auto& b) {
+                if (a.first == -1 && b.first == -1) return false;
+                if (a.first == -1) return false;
+                if (b.first == -1) return true;
+                return a.first < b.first;
+            });
+
+        // 从 TensorGetter 获取各尺度特征图空间尺寸
+        cfg.feat_h_list.clear();
+        cfg.feat_w_list.clear();
+        for (const auto& [idx, from] : indexed_deps) {
+            Tensor feat;
+            if (get_tensor(from, feat) && feat.ndim() == 4) {
+                cfg.feat_h_list.push_back(feat.dim(2));
+                cfg.feat_w_list.push_back(feat.dim(3));
+            }
+        }
+
+        // 输入图像空间尺寸
+        cfg.input_h = (inputs.empty() || inputs[0].ndim() < 3)
+            ? 0 : inputs[0].dim(1);
+        cfg.input_w = (inputs.empty() || inputs[0].ndim() < 3)
+            ? 0 : inputs[0].dim(2);
+        cfg.batch_size = inputs.empty() ? 1 : inputs[0].dim(0);
+        cfg.block_order = dh->type();  // detect_head 默认 block_order
+
+        // 从配置中读取 block_order（如果显式配置了的话）
+        for (const auto& op_cfg : net_config.operators) {
+            if (op_cfg.name == head_name) {
+                auto bo_it = op_cfg.params.find("block_order");
+                if (bo_it != op_cfg.params.end()) {
+                    try {
+                        if (auto s = std::any_cast<std::string>(&bo_it->second)) {
+                            cfg.block_order = *s;
+                        }
+                    } catch (...) {}
+                }
+                break;
+            }
+        }
+
+        break;  // 只取第一个 detect head 的元数据
+    }
+}
 
 // ==============================================================================
 // PostProcessorRegistry 实现
@@ -322,7 +398,7 @@ public:
 };
 
 // ==============================================================================
-// 静态自注册：3 种内建解码器
+// 静态自注册：内建解码器 + yolov8_decode 别名
 // ==============================================================================
 
 struct NoneDecoderRelay {
@@ -354,6 +430,20 @@ struct DetectDflNmsRelay {
     }
 };
 static DetectDflNmsRelay detect_relay;
+
+// ==============================================================================
+// yolov8_decode 别名：与 detect_dfl_nms 完全相同的解码器，使用新名称
+// ==============================================================================
+
+struct Yolov8DecodeRelay {
+    Yolov8DecodeRelay() {
+        PostProcessorRegistry::instance().register_decoder("yolov8_decode",
+            [](const PostProcessConfig&) -> std::unique_ptr<PostProcessor> {
+                return std::make_unique<DetectDflNmsDecoder>();
+            });
+    }
+};
+static Yolov8DecodeRelay yolov8_decode_relay;
 
 } // anonymous namespace
 

@@ -350,82 +350,25 @@ mylib::result<std::vector<Detection>> InferenceEngine::detect(
     const std::vector<Tensor>& inputs,
     const NMSConfig& nms_cfg)
 {
-    // 委托给 predict_batch，使用 detect_dfl_nms 解码器
     // 构造临时 PostProcessConfig，从 NMSConfig 填充基本参数
     PostProcessConfig detect_cfg;
-    detect_cfg.decoder = "detect_dfl_nms";
+    detect_cfg.decoder = "yolov8_decode";
     detect_cfg.conf_threshold = nms_cfg.conf_threshold;
     detect_cfg.iou_threshold = nms_cfg.iou_threshold;
     detect_cfg.max_detections = nms_cfg.max_detections;
 
-    // 填充 DAG 模式下的 detect 元数据
+    // 填充 DAG 模式下的 detect 元数据（委托给 fill_detect_config）
     if (dag_state_ && dag_state_->dag) {
-        // 从 DAG 状态提取 detect head 元数据
-        for (size_t i = 0; i < dag_state_->dag->operator_names.size(); ++i) {
-            auto* dh = dynamic_cast<operators::DetectHeadOperator*>(
-                dag_state_->dag->operators[i].get());
-            if (!dh) continue;
-
-            detect_cfg.num_classes = dh->num_classes();
-            detect_cfg.reg_max = dh->reg_max();
-
-            const std::string& head_name = dag_state_->dag->operator_names[i];
-
-            // 获取 detect_head 的输入依赖名称
-            std::vector<std::pair<int, std::string>> indexed_deps;
-            for (const auto& conn : dag_state_->config.connections) {
-                if (conn.to == head_name) {
-                    indexed_deps.emplace_back(conn.input_index, conn.from);
-                }
+        auto get_tensor = [&](const std::string& name, Tensor& out) -> bool {
+            if (dag_state_->dag->router.has(name)) {
+                out = dag_state_->dag->router.get(name);
+                return true;
             }
-            std::stable_sort(indexed_deps.begin(), indexed_deps.end(),
-                [](const auto& a, const auto& b) {
-                    if (a.first == -1 && b.first == -1) return false;
-                    if (a.first == -1) return false;
-                    if (b.first == -1) return true;
-                    return a.first < b.first;
-                });
-
-            // 从 router 获取各尺度特征图空间尺寸
-            detect_cfg.feat_h_list.clear();
-            detect_cfg.feat_w_list.clear();
-            for (const auto& [idx, from] : indexed_deps) {
-                if (dag_state_->dag->router.has(from)) {
-                    const Tensor& feat = dag_state_->dag->router.get(from);
-                    if (feat.ndim() == 4) {
-                        detect_cfg.feat_h_list.push_back(feat.dim(2));
-                        detect_cfg.feat_w_list.push_back(feat.dim(3));
-                    }
-                }
-            }
-
-            // 输入图像空间尺寸
-            detect_cfg.input_h = (inputs.empty() || inputs[0].ndim() < 3)
-                ? 0 : inputs[0].dim(1);
-            detect_cfg.input_w = (inputs.empty() || inputs[0].ndim() < 3)
-                ? 0 : inputs[0].dim(2);
-            detect_cfg.batch_size = inputs.empty() ? 1 : inputs[0].dim(0);
-            detect_cfg.block_order = dh->type();  // detect_head 固定 cls_first
-
-            // 从配置中读取 block_order
-            // 尝试从 detect head 的算子配置中获取
-            // （实际 block_order 存储在 DetectHeadOperator 内部，这里通过 DAG config 获取）
-            for (const auto& op_cfg : dag_state_->config.operators) {
-                if (op_cfg.name == head_name) {
-                    auto bo_it = op_cfg.params.find("block_order");
-                    if (bo_it != op_cfg.params.end()) {
-                        try {
-                            if (auto s = std::any_cast<std::string>(&bo_it->second)) {
-                                detect_cfg.block_order = *s;
-                            }
-                        } catch (...) {}
-                    }
-                    break;
-                }
-            }
-
-            break;  // 只取第一个 detect head 的元数据
-        }
+            return false;
+        };
+        fill_detect_config(detect_cfg, dag_state_->config,
+            dag_state_->dag->operators, dag_state_->dag->operator_names,
+            get_tensor, inputs);
     }
 
     // 执行前向 + 解码

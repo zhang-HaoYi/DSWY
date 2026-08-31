@@ -25,6 +25,20 @@
 
 namespace AI::neural_network::inference {
 
+// 张量获取器：按名称从运行时路由表获取张量，成功返回 true 并写入 out
+using TensorGetter = std::function<bool(const std::string& name, Tensor& out)>;
+
+// 从网络配置 + 运行时状态，填充检测解码器所需的元数据到 PostProcessConfig
+// 调用者只需设置 decoder/conf_threshold/iou_threshold/max_detections，此函数填充其余检测专用字段
+// 实现位于 post_processor.cpp
+void fill_detect_config(
+    inference::PostProcessConfig& cfg,
+    const NetworkConfig& net_config,
+    const std::vector<std::shared_ptr<OperatorBase>>& operators,
+    const std::vector<std::string>& operator_names,
+    TensorGetter get_tensor,
+    const std::vector<Tensor>& inputs);
+
 // 后处理器抽象基类
 class PostProcessor {
 public:

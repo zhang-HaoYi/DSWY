@@ -42,13 +42,13 @@ struct NMSConfig {
 
 // 后处理配置（通用：所有 PostProcessor 共用）
 struct PostProcessConfig {
-    std::string decoder = "none";  // 解码器类型：none / detect_dfl_nms / classify_softmax_topk
+    std::string decoder = "none";  // 解码器类型：none / yolov8_decode / detect_dfl_nms / classify_softmax_topk
     float conf_threshold = 0.25f;
     float iou_threshold = 0.45f;
     int max_detections = 300;
     int top_k = 5;                 // classify_softmax_topk 专用
 
-    // detect_dfl_nms 专用元数据（由 InferenceEngine 自动填充）
+    // 检测专用字段（由 fill_detect_config 填充，或调用者手动设置）
     int num_classes = 0;
     int reg_max = 16;
     std::vector<size_t> feat_h_list;   // 各尺度特征图 H

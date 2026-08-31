@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <numeric>
 #include <random>
 #include <set>
@@ -62,6 +63,180 @@ mylib::result<DetectDataset> DetectDataset::create(
             "DetectDataset::create: COCO annotations 解析为空/失败");
     }
     return mylib::result<DetectDataset>::success(std::move(ds));
+}
+
+// 私有构造：从已解析的图像条目直接构建（供 load_coco 使用）
+DetectDataset::DetectDataset(std::vector<ImageEntry> images,
+                             const std::filesystem::path& images_dir,
+                             size_t img_size,
+                             size_t cache_size)
+    : images_(std::move(images))
+    , images_dir_(images_dir)
+    , img_size_(img_size)
+    , cache_size_(cache_size)
+    , num_classes_(0) {
+    // 计算类别数（与 load_annotations_ 逻辑一致）
+    std::set<int> class_ids;
+    for (const auto& img : images_) {
+        for (const auto& box : img.boxes) {
+            if (box.class_id >= 0) class_ids.insert(box.class_id);
+        }
+    }
+    num_classes_ = static_cast<int>(class_ids.size());
+}
+
+// ========== 静态工具方法 ==========
+
+// 统计 COCO JSON 中各 split 的图像数量
+// 键为 split 值（如 "train"/"val"/"test"/""），值为对应图像数
+// 供训练器判断数据集是否包含 val / test 划分
+std::map<std::string, size_t> DetectDataset::count_splits(
+    const std::filesystem::path& coco_path) {
+    std::map<std::string, size_t> result;
+    if (!std::filesystem::exists(coco_path)) return result;
+
+    std::ifstream ifs(coco_path, std::ios::binary);
+    if (!ifs.is_open()) return result;
+    std::string content((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+
+    auto root = parser::json::json_value::parse(content);
+    if (!root.is_object()) return result;
+
+    const auto& images_arr = root["images"];
+    if (!images_arr.is_array()) return result;
+
+    // 遍历 images 数组，按 split 值累计数量（缺失视为空串）
+    for (const auto& im : images_arr.as_array()) {
+        if (!im.is_object()) continue;
+        std::string split;
+        if (im["split"].is_string()) split = im["split"].as_string();
+        ++result[split];
+    }
+    return result;
+}
+
+// 从 COCO JSON 加载（按 split 过滤，split_filter 为空则不过滤）
+// 解析 JSON → 按 split 过滤图像 → 仅保留过滤后图像的标注 → 转归一化中心框 → 构建 DetectDataset
+mylib::result<DetectDataset> DetectDataset::load_coco(
+    const std::filesystem::path& coco_path,
+    const std::filesystem::path& images_dir,
+    const std::string& split_filter,
+    size_t img_size,
+    size_t cache_size) {
+    if (!std::filesystem::exists(coco_path)) {
+        return mylib::result<DetectDataset>::failure(
+            mylib::error_code::io_error,
+            "DetectDataset::load_coco: COCO 文件不存在: " + coco_path.string());
+    }
+
+    std::ifstream ifs(coco_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return mylib::result<DetectDataset>::failure(
+            mylib::error_code::io_error,
+            "DetectDataset::load_coco: 无法打开 COCO 文件: " + coco_path.string());
+    }
+    std::string content((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+
+    auto root = parser::json::json_value::parse(content);
+    if (root.is_null() || !root.is_object()) {
+        return mylib::result<DetectDataset>::failure(
+            mylib::error_code::parse_error,
+            "DetectDataset::load_coco: COCO JSON 解析失败");
+    }
+
+    const auto& images_arr = root["images"];
+    if (!images_arr.is_array()) {
+        return mylib::result<DetectDataset>::failure(
+            mylib::error_code::parse_error,
+            "DetectDataset::load_coco: COCO 缺少 images 数组");
+    }
+
+    // 第一遍：解析 images，按 split_filter 过滤
+    std::unordered_map<int, size_t> id_to_index;
+    std::vector<ImageEntry> images;
+    for (const auto& im : images_arr.as_array()) {
+        if (!im.is_object()) continue;
+
+        // 解析 split 字段
+        std::string split = im["split"].is_string() ? im["split"].as_string() : "";
+
+        // split 过滤：split_filter 非空时，仅保留匹配的图像
+        if (!split_filter.empty() && split != split_filter) continue;
+
+        ImageEntry e;
+        e.file_name = im["file_name"].is_string() ? im["file_name"].as_string() : "";
+        e.width = im["width"].is_number() ? static_cast<int>(im["width"].as_number()) : 0;
+        e.height = im["height"].is_number() ? static_cast<int>(im["height"].as_number()) : 0;
+        e.split = std::move(split);
+        if (e.file_name.empty() || e.width <= 0 || e.height <= 0) continue;
+
+        int id = im["id"].is_number() ? static_cast<int>(im["id"].as_number()) : 0;
+        id_to_index[id] = images.size();
+        images.push_back(std::move(e));
+    }
+
+    if (images.empty()) {
+        return mylib::result<DetectDataset>::failure(
+            mylib::error_code::parse_error,
+            "DetectDataset::load_coco: 过滤后无图像（split_filter=\"" + split_filter + "\")");
+    }
+
+    // 第二遍：解析 annotations，仅保留过滤后图像的标注
+    const auto& anns = root["annotations"];
+    if (anns.is_array()) {
+        for (const auto& ann : anns.as_array()) {
+            if (!ann.is_object()) continue;
+            int image_id = ann["image_id"].is_number()
+                ? static_cast<int>(ann["image_id"].as_number()) : -1;
+
+            auto it = id_to_index.find(image_id);
+            if (it == id_to_index.end()) continue;
+
+            ImageEntry& e = images[it->second];
+            if (!ann["bbox"].is_array() || ann["bbox"].size() < 4) continue;
+
+            float x = static_cast<float>(ann["bbox"][0].as_number());
+            float y = static_cast<float>(ann["bbox"][1].as_number());
+            float w = static_cast<float>(ann["bbox"][2].as_number());
+            float h = static_cast<float>(ann["bbox"][3].as_number());
+            if (w <= 0.0f || h <= 0.0f) continue;
+
+            Box b;
+            b.class_id = ann["category_id"].is_number()
+                ? static_cast<int>(ann["category_id"].as_number()) : -1;
+            // COCO 像素框 [x,y,w,h] → 归一化中心框（保持与 load_annotations_ 一致）
+            b.xc = (x + w / 2.0f) / static_cast<float>(e.width);
+            b.yc = (y + h / 2.0f) / static_cast<float>(e.height);
+            b.w = w / static_cast<float>(e.width);
+            b.h = h / static_cast<float>(e.height);
+            e.boxes.push_back(b);
+        }
+    }
+
+    // 统计 split 分布
+    size_t n_train = 0, n_val = 0, n_test = 0;
+    for (const auto& img : images) {
+        if (img.split == "train") ++n_train;
+        else if (img.split == "val") ++n_val;
+        else if (img.split == "test") ++n_test;
+    }
+    print(MES::_inf, "DetectDataset::load_coco 加载完成: {} 张图像，{}张train，{}张val，{}张test",
+          images.size(), n_train, n_val, n_test);
+
+    // 使用私有构造函数直接构建（避免重复解析 JSON）
+    return mylib::result<DetectDataset>::success(
+        DetectDataset(std::move(images), images_dir, img_size, cache_size));
+}
+
+// 获取已加载数据中各 split 的图像数
+std::map<std::string, size_t> DetectDataset::split_counts() const {
+    std::map<std::string, size_t> result;
+    for (const auto& img : images_) {
+        ++result[img.split];
+    }
+    return result;
 }
 
 // ========== 基础接口 ==========
