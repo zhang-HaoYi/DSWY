@@ -272,10 +272,11 @@ public:
 **核心数据结构**：
 
 ```cpp
-// GT 目标框（xcycwh 归一化格式）
+// GT 目标框（ltrb，画布系归一化 0~1，相对 letterbox 后输入画布）
+// 宽 = r-l，高 = b-t，中心 = ((l+r)/2, (t+b)/2)
 struct Target {
     int class_id = -1;
-    float xc = 0, yc = 0, w = 0, h = 0;
+    float l = 0, t = 0, r = 0, b = 0;   // 左/上/右/下
 };
 
 // 分配结果
@@ -293,7 +294,7 @@ struct AssignerResult {
 **分配策略**：
 1. 计算每个 (anchor, gt) 对的匹配分数：`score^alpha × IoU^beta`
 2. 按匹配分数降序选取 topk 个正样本
-3. IoU 使用标准框 IoU（xcycwh → xyxy 后计算）
+3. IoU 使用标准框 IoU（ltrb 直接按 l/t/r/b 四值相交面积计算）
 
 **参数**：
 
@@ -355,7 +356,7 @@ auto opt = registry::OptimizerRegistry::create("adamw", config).value();
 
 - **懒加载**：构造时只解析标注元数据，`get(index)` 时才解码对应 jpg
 - **图像解码**：使用 stb_image / OpenCV，缩放到目标尺寸后归一化，输出 `[C,H,W]` Tensor
-- **target 格式**：`[N, 5]`（每行 `[class_id, xc, yc, w, h]`，归一化中心框）
+- **target 格式**：`[N, 5]`（每行 `[class_id, l, t, r, b]`，画布系归一化 0~1，相对 letterbox 后输入画布；宽 = r-l，高 = b-t，中心 = ((l+r)/2, (t+b)/2)）
 - **便捷工厂**：`DetectDataset::create(ndjson_path)` 经 `ndjson_converter` 自动准备数据
 - **按 split 加载**：`DetectDataset::load_coco(coco_path, images_dir, split_filter)` 按 split 过滤加载
 - **split 统计**：`count_splits(coco_path)` 静态方法统计各 split 图像数；`split_counts()` 实例方法统计已加载数据

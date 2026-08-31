@@ -527,14 +527,16 @@ public:
     // 训练模式：返回所有尺度的 cls/reg 原始 logits
     mylib::result<Tensor> forward_multi(const std::vector<Tensor>& inputs);
 
-    // 推理辅助方法
+    // 推理辅助方法：dfl_decode 输出「格单位·锚点相关 ltrb」
+    // 绝对像素 ltrb = anchor 中心 ± dec*stride（anchor 中心 = (grid+0.5)*stride）
     static std::vector<float> dfl_decode(
         const std::vector<float>& distribution, int reg_max);
     static std::vector<Detection> nms(
         const std::vector<Detection>& detections, float iou_threshold);
 
+    // 检测结果（绝对像素 ltrb，像素坐标系）
     struct Detection {
-        float cx, cy, w, h;
+        float l, t, r, b;    // 左/上/右/下
         int class_id;
         float score;
     };
