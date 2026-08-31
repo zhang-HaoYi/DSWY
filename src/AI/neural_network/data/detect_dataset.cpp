@@ -18,6 +18,7 @@
 #include <fstream>
 #include <numeric>
 #include <random>
+#include <set>
 
 #ifdef USE_OPENCV
 #include <opencv2/imgcodecs.hpp>
@@ -305,6 +306,15 @@ mylib::result<void> DetectDataset::load_annotations_(
             e.boxes.push_back(b);
         }
     }
+
+    // 计算类别数（unique class_id 数量，非 max+1，兼容非0起始的 category_id）
+    std::set<int> class_ids;
+    for (const auto& img : images_) {
+        for (const auto& box : img.boxes) {
+            if (box.class_id >= 0) class_ids.insert(box.class_id);
+        }
+    }
+    num_classes_ = static_cast<int>(class_ids.size());
 
     // 统计 split 分布
     size_t n_train = 0, n_val = 0, n_test = 0;

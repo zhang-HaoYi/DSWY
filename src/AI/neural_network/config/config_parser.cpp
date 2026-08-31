@@ -124,6 +124,36 @@ static mylib::result<NetworkConfig> json_to_config(const nlohmann::json& j) {
         }
     }
 
+    // dataset（可选）：数据集配置（type / fallback / path / images_dir 等）
+    if (j.contains("dataset") && j["dataset"].is_object()) {
+        const auto& ds_json = j["dataset"];
+        if (ds_json.contains("type") && ds_json["type"].is_string()) {
+            config.dataset.type = ds_json["type"].get<std::string>();
+        }
+        if (ds_json.contains("fallback") && ds_json["fallback"].is_array()) {
+            for (const auto& fb : ds_json["fallback"]) {
+                if (fb.is_string()) {
+                    config.dataset.fallback.push_back(fb.get<std::string>());
+                }
+            }
+        }
+        if (ds_json.contains("path") && ds_json["path"].is_string()) {
+            config.dataset.path = ds_json["path"].get<std::string>();
+        }
+        if (ds_json.contains("images_dir") && ds_json["images_dir"].is_string()) {
+            config.dataset.images_dir = ds_json["images_dir"].get<std::string>();
+        }
+        if (ds_json.contains("img_size") && ds_json["img_size"].is_number_integer()) {
+            config.dataset.img_size = ds_json["img_size"].get<int>();
+        }
+        if (ds_json.contains("cache_size") && ds_json["cache_size"].is_number_integer()) {
+            config.dataset.cache_size = ds_json["cache_size"].get<int>();
+        }
+        if (ds_json.contains("download_images") && ds_json["download_images"].is_boolean()) {
+            config.dataset.download_images = ds_json["download_images"].get<bool>();
+        }
+    }
+
     return mylib::result<NetworkConfig>::success(std::move(config));
 }
 

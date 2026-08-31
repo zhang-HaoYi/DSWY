@@ -223,7 +223,7 @@ endif()
 mylib_add_executable(
     NAME test_dataset
     SOURCES test_dataset.cpp
-    DEPENDS AI debug_test
+    DEPENDS AI debug_test parser
 )
 add_test(NAME test_dataset COMMAND test_dataset)
 
@@ -243,7 +243,7 @@ add_test(NAME test_trainer COMMAND test_trainer)
 mylib_add_executable(
     NAME test_dag_trainer
     SOURCES test_dag_trainer.cpp
-    DEPENDS AI debug_test
+    DEPENDS AI debug_test parser
 )
 add_test(NAME test_dag_trainer COMMAND test_dag_trainer)
 

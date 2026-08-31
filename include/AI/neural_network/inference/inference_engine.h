@@ -40,6 +40,34 @@ struct NMSConfig {
     int max_detections = 300;       // 最大检测数
 };
 
+// 后处理配置（通用：所有 PostProcessor 共用）
+struct PostProcessConfig {
+    std::string decoder = "none";  // 解码器类型：none / detect_dfl_nms / classify_softmax_topk
+    float conf_threshold = 0.25f;
+    float iou_threshold = 0.45f;
+    int max_detections = 300;
+    int top_k = 5;                 // classify_softmax_topk 专用
+
+    // detect_dfl_nms 专用元数据（由 InferenceEngine 自动填充）
+    int num_classes = 0;
+    int reg_max = 16;
+    std::vector<size_t> feat_h_list;   // 各尺度特征图 H
+    std::vector<size_t> feat_w_list;   // 各尺度特征图 W
+    size_t input_h = 0;                // 输入图像 H（用于计算 stride）
+    size_t input_w = 0;                // 输入图像 W（用于计算 stride）
+    std::string block_order = "cls_first";  // 原始输出块顺序：cls_first / reg_first
+    size_t batch_size = 1;                  // 批次大小（detect_dfl_nms 用于迭代各样本）
+};
+
+// 推理结果（统一结构：原始输出 + 解码后结果 + 计时 + 状态）
+struct InferenceResult {
+    std::vector<Tensor>        outputs;     // 原始网络输出（raw）
+    std::vector<Detection>     detections;  // 解码后检测结果
+    float  elapsed_ms = 0.0f;              // 推理耗时（毫秒）
+    bool   ok = false;                     // 是否成功
+    std::string error;                     // 错误信息（失败时填充）
+};
+
 // 推理引擎
 class InferenceEngine {
 public:
@@ -92,13 +120,26 @@ public:
     // DAG 前向（支持多输入算子）
     mylib::result<std::vector<Tensor>> forward_dag(const std::vector<Tensor>& inputs);
 
-    // 检测后处理（DFL decode + NMS）
+    // 检测后处理（DFL decode + NMS）— 便捷接口，内部委托 detect_dfl_nms 解码器
     mylib::result<std::vector<Detection>> detect(
         const std::vector<Tensor>& inputs,
         const NMSConfig& nms_cfg);
 
+    // ─── 统一预测接口（前向 + 后处理解码） ───
+
+    // 设置后处理配置（decoder 类型 + 解码参数）
+    void set_postprocess_config(const PostProcessConfig& config);
+    const PostProcessConfig& postprocess_config() const { return post_config_; }
+
+    // 单样本预测：前向 → 获取 raw → 查找解码器 → 解码 → 返回 InferenceResult
+    mylib::result<InferenceResult> predict(const Tensor& input);
+
+    // 批量预测：forward_batch → 获取 raw → 解码 → 返回 InferenceResult
+    mylib::result<InferenceResult> predict_batch(const std::vector<Tensor>& inputs);
+
 private:
     std::vector<std::shared_ptr<OperatorBase>> ops_;   // 内部算子链（线性链模式）
+    PostProcessConfig post_config_;                     // 后处理配置
 
     // DAG 模式（使用不透明指针，避免在头文件中引入 dag_builder.h 的命名空间冲突）
     struct DAGState;
@@ -106,6 +147,11 @@ private:
 
     // DAG 内部：按拓扑序执行全部算子前向（将 inputs 存入 router 后依次执行）
     mylib::result<void> execute_dag_forward_(const std::vector<Tensor>& inputs);
+
+    // 内部实现：带配置的批量预测（detect() 和 predict_batch() 共用）
+    mylib::result<InferenceResult> predict_batch_with_config(
+        const std::vector<Tensor>& inputs,
+        const PostProcessConfig& config);
 };
 
 } // namespace inference

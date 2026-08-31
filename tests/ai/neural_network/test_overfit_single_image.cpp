@@ -21,6 +21,7 @@
 #include "AI/neural_network/data/ndjson_converter.h"
 #include "AI/neural_network/training/trainer.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/registry/dataset_registry.h"
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/operators/activation_operator.h"
 #include "message/print.hpp"
@@ -82,21 +83,26 @@ DEBUG_TEST_F(overfit_single_image_fixture, real_image_overfit) {
     DEBUG_EXPECT_TRUE(registry::OperatorRegistry::is_registered("dense"));
     DEBUG_EXPECT_TRUE(registry::OperatorRegistry::is_registered("relu"));
 
-    // ── 1. 经 ndjson_converter 命中缓存构造 DetectDataset（不重新下载） ──
+    // ── 1. 经 DatasetRegistry 命中缓存构造 DetectDataset（不重新下载） ──
     print(MES::_inf, "[OVERFIT] 从 NDJSON 加载真实检测数据集: {}", kNdjsonPath);
-    auto ds_res = data::DetectDataset::create(kNdjsonPath, kImgSize, /*download=*/true);
+    data::DatasetConfig ds_cfg;
+    ds_cfg.type = "ndjson";
+    ds_cfg.path = kNdjsonPath;
+    ds_cfg.img_size = static_cast<int>(kImgSize);
+    ds_cfg.download_images = true;
+    auto ds_res = registry::DatasetRegistry::create(ds_cfg);
     DEBUG_EXPECT_TRUE(ds_res.ok());
     if (!ds_res.ok()) {
-        print(MES::_err, "[OVERFIT] DetectDataset::create 失败: {}", ds_res.message());
+        print(MES::_err, "[OVERFIT] DatasetRegistry::create 失败: {}", ds_res.message());
         return;
     }
     auto ds = std::move(ds_res.value());
 
-    DEBUG_EXPECT_EQ(ds.size(), static_cast<size_t>(1));
-    print(MES::_inf, "[OVERFIT] 数据集样本数 size() = {}", ds.size());
+    DEBUG_EXPECT_EQ(ds->size(), static_cast<size_t>(1));
+    print(MES::_inf, "[OVERFIT] 数据集样本数 size() = {}", ds->size());
 
     // ── 2. 校验 get(0)：input 为 [C,H,W]，target 为 [1,4] 归一化框 ──
-    auto sample_res = ds.get(0);
+    auto sample_res = ds->get(0);
     DEBUG_EXPECT_TRUE(sample_res.ok());
     if (!sample_res.ok()) {
         print(MES::_err, "[OVERFIT] get(0) 失败: {}", sample_res.message());
@@ -115,7 +121,7 @@ DEBUG_TEST_F(overfit_single_image_fixture, real_image_overfit) {
 
     // ── 3. 用 DataLoader 装载批次，并把 input 展平为 1D 供密度网络 ──
     data::DataLoader loader(1, /*shuffle=*/false, 42);
-    auto batches_res = loader.load_batches(ds);
+    auto batches_res = loader.load_batches(*ds);
     DEBUG_EXPECT_TRUE(batches_res.ok());
     if (!batches_res.ok()) return;
     auto raw_batches = std::move(batches_res.value());

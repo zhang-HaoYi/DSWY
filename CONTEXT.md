@@ -22,6 +22,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - [2026-08-30] **Task-Aligned 目标分配接入损失**：Yolov8Loss 经 `assigner_type/topk/alpha/beta/eps` 配置驱动创建 `TaskAlignedAssigner`（`align=score^α×IoU^β`，topk=13 官方默认），分配器输入统一像素坐标，配置下发走 `cfg.assigner/assigner_params`；→ 原因：原贪心 IoU 在 1 图 1 框场景常得 num_pos=0 使 CIoU/DFL 分支永不触发，TAA 选 topk 后真值梯度才在正样本上生效；→ 影响：正样本触发 box/DFL 训练，无正样本时新增贪心 IoU 兜底（Phase3 部分3）。
 - [2026-08-30] **检测训练整批 [B,C,H,W] + 标准 BN 语义**：`DAGTrainer::run` 检测损失（yolov8）整批一次前向（BN 采用 batch 内跨样本统计）→ 逐样本按边界切片 compute/gradient（保持 TAA 逐图分配语义）→ 整批梯度一次 backward_once，梯度切片 NaN/inf 置 0；→ 原因：Backbone 卷积/BN/C2f/SPPF/DetectHead 均已支持 [B,C,H,W]，从逐样本 `unsqueeze([1,C,H,W])`+反复前向/反向收敛为整批执行，符合 4D 契约；→ 影响：整批 BN 为标准训练语义，与 batch=1×N **严格不等价**（Phase4 目标特性，非回归；原「batch 等价」口径按此修订），通用/回归路径保持逐样本前向+反向不变（Phase4）。
 - [2026-08-30] **DAGTrainer::run 训练循环复用 lambda**：新增 `forward_once`/`backward_once`/`stack_batch_inputs` 三个复用 lambda，训练循环按损失类型分支（yolov8 整批路径 / 通用逐样本路径）；→ 原因：消除训练循环反复前向/反向与维度翻译的重复代码；→ 影响：检测整批路径与通用路径共享同一拓扑执行入口，行为对齐（Phase4）。
+- [2026-04-06] **TensorResult 通用返回体设计（待落地）**：当前 DetectHead 返回1D flat tensor，DAGTrainer 手动切片，loss 手动解析，全是 YOLO 专属逻辑。设计方案：NetworkConfig 加 `outputs` 字段声明输出规格（name/layout/channels），TensorResult 结构化输出（data + output_names + shape metadata），各层按 config outputs 的 layout 字段（per_anchor/per_class/sequence）自动切片/路由，换模型只改 config 不改代码。→ 原因：框架日后不止跑 YOLO（可能 LLM），需通用返回体；→ 影响：DetectHead/DAGTrainer/Yolov8Loss 均需适配，较大架构改动。
+- [2026-04-06] **num_classes auto 配置驱动**：配置 `"num_classes": "auto"` → DAGTrainer::build() 从 DetectDataset.num_classes() 推断实际类别数 → 注入 detect head + loss params（LossBase 新增虚 setup()）。→ 原因：换数据集不改配置；→ 影响：cls_loss 从55→0.69（正确 ln2），总 loss 与旧分支对齐。
 
 ## 当前里程碑
 
@@ -149,6 +151,9 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - **YOLOv8 Phase4 数据流整批 [B,C,H,W] 批化**：✅ 已完成（2026-08-30）——`DAGTrainer::run` 检测损失走整批一次前向（标准 BN 语义）+ 逐样本损失/梯度切片（保持 TAA 逐图分配）+ 整批一次反向；验证 `test_yolov8_batch_train` 通过（`mylib_AI` 编译通过；nb=2 单 epoch avg_loss=50.997 有限非 NaN，box=0.886/dfl=11.09 正样本触发）。语义：整批 BN 为标准语义，与 batch=1×N 严格不等价（Phase4 目标特性，非回归）。下一步：GPU 算子迁移 / YAML 配置支持
 
 ### 中优先
+- **TensorResult 通用返回体落地**：NetworkConfig 加 outputs 字段（name/layout/channels），TensorResult 结构化输出，DAGTrainer 按 layout 自动切片，loss 按 config 解析，消灭 YOLO 专属 1D flat 逻辑
+- **num_classes auto 功能**：✅ 已完成——配置 "auto" → 从 DetectDataset（unique class_id count）推断 → 注入 detect head + loss
+- **训练批可视化辅助函数（batch_visualizer）**：✅ 已完成——`data::draw_batch_preview` 对齐旧分支接口（CHW float + flat GT，全量绘制所有框，动态网格）；`to_batch_inputs/to_batch_targets` Tensor 转换；`Dataset::supports_visualization()` 虚方法（DetectDataset override）；`TrainConfig.visualize` 配置驱动；DAGTrainer epoch 结束条件调用，不含绘制逻辑
 - **neural_network 模块 GPU 算子迁移**：从 ai_network_gpu 迁移 GPU 加速算子（Conv2d/Dense/Activation）
 - **neural_network 模块 YAML 配置支持**：集成 parser::yaml 解析器，支持 YAML 格式配置文件
 - 剩余 GLSL 着色器 uniform 命名迁移（concat/dfl_decode/sort/batchnorm/layernorm forward shaders）

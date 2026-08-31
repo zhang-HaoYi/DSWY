@@ -16,6 +16,7 @@
 #include "AI/neural_network/training/dag_trainer.h"
 #include "AI/neural_network/data/detect_dataset.h"
 #include "AI/neural_network/data/ndjson_converter.h"
+#include "AI/neural_network/registry/dataset_registry.h"
 
 // 强制链接静态库中的算子注册对象
 #include "AI/neural_network/operators/conv2d_operator.h"
@@ -87,18 +88,25 @@ protected:
         if (!pool.is_initialized()) pool.init();
         force_register();
         ndjson_path = DEFAULT_NDJSON;
+
+        // 设置数据集配置（config.dataset 驱动）
+        dataset_config.type = "ndjson";
+        dataset_config.path = ndjson_path;
+        dataset_config.img_size = 640;
+        dataset_config.cache_size = 32;
+        dataset_config.download_images = true;
     }
     std::string ndjson_path;
+    AI::neural_network::data::DatasetConfig dataset_config;
 };
 
 // ── 测试 1: 加载数据集 ──
 DEBUG_TEST_F(yolov8_real_train_fixture, load_dataset) {
-    auto ds = AI::neural_network::data::DetectDataset::create(
-        std::filesystem::path(ndjson_path), 640, true);  // download_images=true
+    auto ds = AI::neural_network::registry::DatasetRegistry::create(dataset_config);
     DEBUG_EXPECT_TRUE(ds.ok());
     if (ds.ok()) {
-        print(MES::_inf, "数据集加载成功，样本数: {}", ds.value().size());
-        auto sample = ds.value().get(0);
+        print(MES::_inf, "数据集加载成功，样本数: {}", ds.value()->size());
+        auto sample = ds.value()->get(0);
         if (sample.ok()) {
             print(MES::_inf, "输入: [{}, {}, {}] 目标: [{}, {}]",
                 sample.value().input.dim(0), sample.value().input.dim(1), sample.value().input.dim(2),
@@ -107,8 +115,10 @@ DEBUG_TEST_F(yolov8_real_train_fixture, load_dataset) {
     }
 }
 
-// ── 测试 2: 构建 DAG ──
+// ── 测试 2: 构建 DAG（通过 DAGTrainer 解析 auto num_classes）──
 DEBUG_TEST_F(yolov8_real_train_fixture, build_dag) {
+    auto ds = AI::neural_network::registry::DatasetRegistry::create(dataset_config);
+
     auto config = AI::neural_network::ConfigParser::parse_json(
         AI::neural_network::yolov8::presets::YOLOV8N_JSON);
     DEBUG_EXPECT_TRUE(config.ok());
@@ -117,17 +127,19 @@ DEBUG_TEST_F(yolov8_real_train_fixture, build_dag) {
         return;
     }
 
-    auto dag = AI::neural_network::runtime::DAGBuilder::build(config.value());
-    DEBUG_EXPECT_TRUE(dag.ok());
-    if (!dag.ok()) {
-        print(MES::_err, "DAG build 失败: {}", dag.message());
-    } else {
-        print(MES::_inf, "DAG 构建成功，算子数: {}", dag.value()->operators.size());
+    // 使用 DAGTrainer 解析 auto num_classes
+    AI::neural_network::training::DAGTrainer trainer;
+    auto build_result = trainer.build(config.value(), ds.ok() ? ds.value().get() : nullptr);
+    DEBUG_EXPECT_TRUE(build_result.ok());
+    if (!build_result.ok()) {
+        print(MES::_err, "DAG build 失败: {}", build_result.message());
     }
 }
 
 // ── 测试 3: 构建 DAGTrainer ──
 DEBUG_TEST_F(yolov8_real_train_fixture, build_dag_trainer) {
+    auto ds = AI::neural_network::registry::DatasetRegistry::create(dataset_config);
+
     auto config = AI::neural_network::ConfigParser::parse_json(
         AI::neural_network::yolov8::presets::YOLOV8N_JSON);
     DEBUG_EXPECT_TRUE(config.ok());
@@ -137,14 +149,13 @@ DEBUG_TEST_F(yolov8_real_train_fixture, build_dag_trainer) {
     }
 
     AI::neural_network::training::DAGTrainer trainer;
-    auto build_result = trainer.build(config.value());
+    auto build_result = trainer.build(config.value(), ds.ok() ? ds.value().get() : nullptr);
     DEBUG_EXPECT_TRUE(build_result.ok());
 }
 
 // ── 测试 4: YOLOv8n 完整模型训练 10 epoch ──
 DEBUG_TEST_F(yolov8_real_train_fixture, train_1_epoch) {
-    auto ds = AI::neural_network::data::DetectDataset::create(
-        std::filesystem::path(ndjson_path), 640, 32, true);
+    auto ds = AI::neural_network::registry::DatasetRegistry::create(dataset_config);
     DEBUG_EXPECT_TRUE(ds.ok());
     if (!ds.ok()) return;
 
@@ -156,8 +167,11 @@ DEBUG_TEST_F(yolov8_real_train_fixture, train_1_epoch) {
         return;
     }
 
+    // 将 dataset_config 注入 config（演示 config.dataset 驱动模式）
+    config.value().dataset = dataset_config;
+
     AI::neural_network::training::DAGTrainer trainer;
-    auto build_result = trainer.build(config.value());
+    auto build_result = trainer.build(config.value(), ds.value().get());
     DEBUG_EXPECT_TRUE(build_result.ok());
     if (!build_result.ok()) {
         print(MES::_err, "DAGTrainer build 失败: {}", build_result.message());
@@ -170,10 +184,12 @@ DEBUG_TEST_F(yolov8_real_train_fixture, train_1_epoch) {
     train_cfg.log_every = 1;
     train_cfg.learning_rate = 0.01f;
     train_cfg.seed = 42;
+    train_cfg.visualize = true;
+    train_cfg.visualize_every = 1;
 
     print(MES::_inf, "开始 YOLOv8n 10 轮训练...");
     auto t0 = std::chrono::steady_clock::now();
-    auto result = trainer.run(ds.value(), train_cfg);
+    auto result = trainer.run(*ds.value(), train_cfg);
     auto t1 = std::chrono::steady_clock::now();
     float total_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
 

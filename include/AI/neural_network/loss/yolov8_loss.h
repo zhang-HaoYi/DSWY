@@ -32,7 +32,7 @@ public:
     // 从参数 map 读取：
     // - 权重: box_weight, cls_weight, dfl_weight
     // - detect head 元数据: num_classes, reg_max, scale_sizes (vector of {H,W})
-    mylib::result<void> setup(const std::map<std::string, std::any>& params);
+    mylib::result<void> setup(const std::map<std::string, std::any>& params) override;
 
     // 计算联合损失
     mylib::result<float> compute(const Tensor& pred, const Tensor& target) override;

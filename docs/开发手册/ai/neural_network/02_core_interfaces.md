@@ -84,6 +84,14 @@ public:
     
     // 序列化配置
     virtual mylib::result<std::string> serialize_config() const = 0;
+    
+    // 格式化最近一次损失值
+    virtual std::string format_loss() const = 0;
+    
+    // 配置参数（可选 override：子类从 params 读取权重、num_classes 等）
+    virtual mylib::result<void> setup(const std::map<std::string, std::any>& params) {
+        return mylib::result<void>::success();
+    }
 };
 ```
 

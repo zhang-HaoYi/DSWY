@@ -6,6 +6,26 @@
 **更新日期**: 2026-08-29
 
 ---
+## [Unreleased] - 2026-08-31
+
+### 🎯 neural_network：配置驱动数据集 + 统一返回契约 + 可插拔解码器
+
+**Changed**
+
+- **DatasetConfig + NetworkConfig.dataset**：新增 data::DatasetConfig（type/fallback/path/images_dir/img_size/cache_size/download_images），并入 NetworkConfig.dataset，数据加载配置化。
+- **DatasetRegistry**（新建）：TypeRegistry 封装，支持 [type]+fallback 回退；静态注册 coco 和 ndjson。
+- **ConfigParser 支持 dataset 段**：解析 network.dataset 为 DatasetConfig。
+- **DAGTrainer 消费数据集配置**：新增 run(cfg) 无参重载，自动从 config_.dataset 创建数据集；num_classes 推断下沉。
+- **InferenceResult 落地**：统一推理返回（outputs raw + detections + elapsed_ms + ok/error）。
+- **PostProcessor + PostProcessorRegistry**：抽象解码器 + 配置驱动；内建 none/classify_softmax_topk/detect_dfl_nms。
+- **detect_dfl_nms 解码器**：从 detect() 硬编码抽取，消除 cls_first 硬编码，支持 cls_first/reg_first。
+- **predict/predict_batch 入口**：前向→raw→配置解码器→InferenceResult；detect() 收敛为便捷委托。
+
+**Tests**
+
+- 新增 test_dataset_registry（7 用例）+ test_inference 扩展（6 用例）；回归 test_dataset 17/17、test_dag_trainer 5/5、test_inference 16/16 全通过。
+
+
 ## [Unreleased] - 2026-08-30
 
 ### 🚀 neural_network：YOLOv8 训练整批 [B,C,H,W] 前向（Phase4，标准 BN 语义）

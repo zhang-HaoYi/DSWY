@@ -39,7 +39,7 @@
 ### DataLoader / Dataset（`data/dataset.h`）
 
 - `Sample{ input, target }`、`Batch{ inputs, targets }` 基础数据结构。
-- `Dataset`（`size()` / `get(index)`）抽象 + `Augmentor`（可选增强接口）。
+- `Dataset`（`size()` / `get(index)`）抽象 + `supports_visualization()` 虚方法（默认 false，DetectDataset override 返回 true）。
 - `DataLoader(batch_size, shuffle, seed)`：`load_batches(ds)` 依批划分全数据集，可选打乱与增强。
 
 ### NdjsonDataset（`data/ndjson_dataset.h`）
@@ -125,14 +125,14 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 `DAGTrainer` 是面向检测任务的训练器，基于 DAG 构建流水线（`DAGBuilder`）构建计算图，支持 YOLOv8 等复杂多输入/多输出拓扑结构。
 
 **核心流程**：
-1. `build(config)`：调用 `DAGBuilder::build()` 进行拓扑排序 + 算子实例化 + 调度器初始化
+1. `build(config, dataset=nullptr)`：调用 `DAGBuilder::build()` 进行拓扑排序 + 算子实例化 + 调度器初始化；传入 dataset 时自动解析 `num_classes: "auto"`
 2. `run(dataset, cfg)`：执行训练循环——前向 → 损失 → 手动逆序 backward → 优化器更新
 
 **关键结构**：
 
 | 结构 | 说明 |
 |------|------|
-| `TrainConfig` | DAG 训练配置（epochs/batch_size/optimizer/lr_scheduler/assigner/NMS 等） |
+| `TrainConfig` | DAG 训练配置（epochs/batch_size/optimizer/lr_scheduler/assigner/NMS/可视化 等） |
 | `NMSConfig` | NMS 配置（conf_threshold/iou_threshold/max_detections） |
 | `TrainResult` | 训练结果（final_loss + 每 epoch 损失序列） |
 
@@ -153,6 +153,9 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 | `final_lr` | float | 0.0001 | 余弦退火最终学习率 |
 | `assigner` | string | "task_aligned" | 目标分配器类型 |
 | `nms` | NMSConfig | - | NMS 配置 |
+| `visualize` | bool | false | 是否在训练中可视化预览（需数据集支持） |
+| `visualize_every` | int | 1 | 每 N epoch 可视化一次（0 关闭） |
+| `visualize_count` | int | 4 | 每次可视化几张图（0 全部） |
 
 ### 使用示例
 
@@ -162,31 +165,31 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 
 using namespace AI::neural_network;
 
-// 1. 加载预设配置
-const char* json = yolov8::presets::get_preset("s");
+// 1. 加载预设配置（num_classes 设为 "auto"）
+const char* json = yolov8::presets::YOLOV8N_JSON;
 
 // 2. 解析为 NetworkConfig
 auto cfg_result = builder::ConfigParser::parse(json);
 auto& net_cfg = cfg_result.value();
 
-// 3. 构建 DAG
-training::DAGTrainer trainer;
-trainer.build(net_cfg).value();
+// 3. 准备数据集
+auto ds = data::DetectDataset::create(ndjson_path, 640, 32, true);
 
-// 4. 配置训练参数
+// 4. 构建 DAG（传入 dataset 自动解析 auto num_classes + loss params）
+training::DAGTrainer trainer;
+trainer.build(net_cfg, &ds.value()).value();
+
+// 5. 配置训练参数
 training::TrainConfig train_cfg;
 train_cfg.epochs = 50;
 train_cfg.batch_size = 8;
 train_cfg.optimizer = "adamw";
 train_cfg.learning_rate = 0.001f;
-train_cfg.lr_scheduler_type = "cosine";
-train_cfg.warmup_epochs = 5;
-train_cfg.save_every = 10;
-train_cfg.checkpoint_dir = "checkpoints/";
+train_cfg.visualize = true;        // 启用训练可视化
+train_cfg.visualize_every = 5;     // 每 5 epoch 保存预览
 
-// 5. 训练
-data::DetectDataset dataset(coco_path, images_dir, 640);
-auto result = trainer.run(dataset, train_cfg).value();
+// 6. 训练
+auto result = trainer.run(ds.value(), train_cfg).value();
 ```
 
 ## YOLOv8 损失函数
@@ -315,9 +318,20 @@ auto opt = registry::OptimizerRegistry::create("adamw", config).value();
 检测图像数据集，读取 COCO 格式 instances.json（元数据）构建检测数据集。
 
 - **懒加载**：构造时只解析标注元数据，`get(index)` 时才解码对应 jpg
-- **图像解码**：使用 stb_image，缩放到目标尺寸后归一化，输出 `[C,H,W]` Tensor
+- **图像解码**：使用 stb_image / OpenCV，缩放到目标尺寸后归一化，输出 `[C,H,W]` Tensor
 - **target 格式**：`[N, 5]`（每行 `[class_id, xc, yc, w, h]`，归一化中心框）
 - **便捷工厂**：`DetectDataset::create(ndjson_path)` 经 `ndjson_converter` 自动准备数据
+- **类别数推断**：`num_classes()` 返回 unique class_id 数量（用于 `num_classes: "auto"` 配置）
+- **可视化支持**：`supports_visualization()` 返回 true（`Dataset` 基类默认 false）
+
+### BatchVisualizer（`data/batch_visualizer.h`）
+
+训练批可视化辅助，对齐旧分支 `image_save_router::draw_batch_preview` 接口。
+
+- `to_batch_inputs(inputs)` / `to_batch_targets(targets)`：从 Tensor 转换为 CHW float 格式
+- `draw_batch_preview(batch_inputs, batch_targets, img_size, window_size)`：将 batch 内所有图片 + **所有** GT 框动态排列到画布（`ceil(sqrt(N))×ceil(sqrt(N))` 网格）
+- 仅在 `USE_OPENCV` 宏定义时生效，否则返回空 Mat
+- DAGTrainer epoch 结束条件调用，不含绘制逻辑
 
 ### NdjsonConverter（`data/ndjson_converter.h`）
 

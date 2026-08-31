@@ -18,6 +18,19 @@
 
 namespace AI::neural_network {
 
+// 数据集配置（用于 DatasetRegistry 驱动数据集创建）
+namespace data {
+struct DatasetConfig {
+    std::string type = "ndjson";                       // 数据集类型（ndjson / coco）
+    std::vector<std::string> fallback;                 // 回退类型列表（主类型失败时依次尝试）
+    std::string path;                                  // 数据集文件路径（NDJSON 或 COCO JSON）
+    std::string images_dir;                            // 图像目录
+    int img_size = 1024;                               // letterbox 目标尺寸
+    int cache_size = 8;                                // LRU 缓存容量
+    bool download_images = false;                      // 是否自动下载图像
+};
+} // namespace data
+
 // 网络连接
 struct Connection {
     std::string from;       // 源节点名称
@@ -33,6 +46,7 @@ struct NetworkConfig {
     std::vector<Connection> connections;            // 连接配置
     LossConfig loss;                                // 损失函数配置
     std::map<std::string, std::any> training;       // 训练配置
+    data::DatasetConfig dataset;                    // 数据集配置
 };
 
 // 配置解析器接口

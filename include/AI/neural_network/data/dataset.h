@@ -38,6 +38,9 @@ public:
     virtual ~Dataset() = default;
     virtual size_t size() const = 0;
     virtual mylib::result<Sample> get(size_t index) const = 0;
+
+    // 可视化支持（子类 override 返回 true 后，训练循环可安全调用可视化）
+    virtual bool supports_visualization() const { return false; }
 };
 
 // 数据增强接口（apply 对样本做变换，默认恒等）

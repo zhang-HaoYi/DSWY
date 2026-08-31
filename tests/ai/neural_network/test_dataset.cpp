@@ -8,6 +8,7 @@
 #include "AI/neural_network/data/detect_dataset.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/training/task_aligned_assigner.h"
+#include "AI/neural_network/registry/dataset_registry.h"
 
 #include <vector>
 #include <string>
@@ -348,6 +349,128 @@ DEBUG_TEST_F(dataset_fixture, parse_tensor_targets_wrong_shape) {
     Tensor t({2, 4}, {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f});
     auto targets = training::TaskAlignedAssigner::parse_tensor_targets(t);
     DEBUG_EXPECT_EQ(targets.size(), static_cast<size_t>(0));
+}
+
+// ═══════════════════ DatasetRegistry 测试 ═══════════════════
+
+namespace {
+// 注册一个总是成功的测试数据集类型
+class TestOkDataset : public data::Dataset {
+public:
+    explicit TestOkDataset(size_t n) : n_(n) {}
+    size_t size() const override { return n_; }
+    mylib::result<data::Sample> get(size_t index) const override {
+        if (index >= n_) {
+            return mylib::result<data::Sample>::failure(
+                mylib::error_code::out_of_range, "越界");
+        }
+        data::Sample s;
+        s.input = Tensor({2}, {1.0f, 2.0f});
+        s.target = Tensor({1}, {0.0f});
+        return mylib::result<data::Sample>::success(std::move(s));
+    }
+private:
+    size_t n_;
+};
+
+// 注册测试类型（每个测试前重新注册）
+void register_test_dataset_types() {
+    // "test_ok"：返回有 5 个样本的数据集
+    registry::DatasetRegistry::register_dataset("test_ok",
+        [](const data::DatasetConfig&) -> std::shared_ptr<data::Dataset> {
+            return std::make_shared<TestOkDataset>(5);
+        });
+
+    // "test_empty"：返回空数据集（size()==0）
+    registry::DatasetRegistry::register_dataset("test_empty",
+        [](const data::DatasetConfig&) -> std::shared_ptr<data::Dataset> {
+            return std::make_shared<TestOkDataset>(0);
+        });
+
+    // "test_null"：返回 nullptr
+    registry::DatasetRegistry::register_dataset("test_null",
+        [](const data::DatasetConfig&) -> std::shared_ptr<data::Dataset> {
+            return nullptr;
+        });
+}
+} // anonymous namespace
+
+// ── 测试：已注册类型成功创建 ──
+DEBUG_TEST_F(dataset_fixture, dataset_registry_create_success) {
+    register_test_dataset_types();
+    data::DatasetConfig cfg;
+    cfg.type = "test_ok";
+    auto result = registry::DatasetRegistry::create(cfg);
+    DEBUG_EXPECT_TRUE(result.ok());
+    DEBUG_EXPECT_TRUE(result.ok() && result.value() != nullptr);
+    DEBUG_EXPECT_EQ(result.value()->size(), static_cast<size_t>(5));
+}
+
+// ── 测试：空数据集（size()==0）返回失败 ──
+DEBUG_TEST_F(dataset_fixture, dataset_registry_empty_returns_failure) {
+    register_test_dataset_types();
+    data::DatasetConfig cfg;
+    cfg.type = "test_empty";
+    auto result = registry::DatasetRegistry::create(cfg);
+    DEBUG_EXPECT_FALSE(result.ok());
+}
+
+// ── 测试：nullptr 返回失败 ──
+DEBUG_TEST_F(dataset_fixture, dataset_registry_nullptr_returns_failure) {
+    register_test_dataset_types();
+    data::DatasetConfig cfg;
+    cfg.type = "test_null";
+    auto result = registry::DatasetRegistry::create(cfg);
+    DEBUG_EXPECT_FALSE(result.ok());
+}
+
+// ── 测试：未注册类型返回失败 ──
+DEBUG_TEST_F(dataset_fixture, dataset_registry_unregistered_type_fails) {
+    data::DatasetConfig cfg;
+    cfg.type = "nonexistent_type_xyz";
+    auto result = registry::DatasetRegistry::create(cfg);
+    DEBUG_EXPECT_FALSE(result.ok());
+}
+
+// ── 测试：fallback 机制 — 主类型失败，回退到备用类型成功 ──
+DEBUG_TEST_F(dataset_fixture, dataset_registry_fallback_succeeds) {
+    register_test_dataset_types();
+    data::DatasetConfig cfg;
+    cfg.type = "test_empty";       // 主类型：空数据集（失败）
+    cfg.fallback = {"test_ok"};    // 回退：有数据（成功）
+    auto result = registry::DatasetRegistry::create(cfg);
+    DEBUG_EXPECT_TRUE(result.ok());
+    DEBUG_EXPECT_TRUE(result.ok() && result.value() != nullptr);
+    DEBUG_EXPECT_EQ(result.value()->size(), static_cast<size_t>(5));
+}
+
+// ── 测试：fallback 全部失败 ──
+DEBUG_TEST_F(dataset_fixture, dataset_registry_all_fallback_fail) {
+    register_test_dataset_types();
+    data::DatasetConfig cfg;
+    cfg.type = "test_null";                      // nullptr
+    cfg.fallback = {"test_empty", "test_null"};  // 空 + nullptr
+    auto result = registry::DatasetRegistry::create(cfg);
+    DEBUG_EXPECT_FALSE(result.ok());
+}
+
+// ── 测试：fallback 跳过已尝试的类型 ──
+DEBUG_TEST_F(dataset_fixture, dataset_registry_fallback_dedup) {
+    register_test_dataset_types();
+    data::DatasetConfig cfg;
+    cfg.type = "test_ok";
+    cfg.fallback = {"test_ok", "test_ok"};  // 重复，应去重
+    auto result = registry::DatasetRegistry::create(cfg);
+    DEBUG_EXPECT_TRUE(result.ok());
+    DEBUG_EXPECT_EQ(result.value()->size(), static_cast<size_t>(5));
+}
+
+// ── 测试：空类型 + 空 fallback 返回错误 ──
+DEBUG_TEST_F(dataset_fixture, dataset_registry_empty_type_fails) {
+    data::DatasetConfig cfg;
+    // type 和 fallback 都为空
+    auto result = registry::DatasetRegistry::create(cfg);
+    DEBUG_EXPECT_FALSE(result.ok());
 }
 
 int main(int argc, char** argv) {

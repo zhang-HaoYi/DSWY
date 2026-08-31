@@ -70,6 +70,12 @@ public:
     // 当前缓存大小
     size_t cached_count() const { return cache_list_.size(); }
 
+    // 数据集类别数（从 annotations 中 max(class_id) + 1）
+    int num_classes() const { return num_classes_; }
+
+    // 可视化支持
+    bool supports_visualization() const override { return true; }
+
 private:
     // 图像内部条目
     struct ImageEntry {
@@ -100,6 +106,7 @@ private:
     std::filesystem::path images_dir_;
     size_t img_size_;
     size_t cache_size_;
+    int num_classes_ = 0;
 
     // LRU 缓存（mutable 允许 const get() 修改）
     mutable cache_list_t cache_list_;

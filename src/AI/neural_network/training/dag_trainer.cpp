@@ -28,6 +28,13 @@
 // ConcatOperator 有多输入接口
 #include "AI/neural_network/operators/concat_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
+#include "AI/neural_network/data/detect_dataset.h"
+#include "AI/neural_network/data/batch_visualizer.h"
+#include "AI/neural_network/registry/dataset_registry.h"
+
+#ifdef USE_OPENCV
+#include <opencv2/highgui.hpp>
+#endif
 #include "AI/neural_network/loss/yolov8_loss.h"
 
 #include <chrono>
@@ -76,9 +83,46 @@ DAGTrainer::~DAGTrainer() = default;
 // ==============================================================================
 // DAGTrainer::build
 // ==============================================================================
-mylib::result<void> DAGTrainer::build(const NetworkConfig& config) {
+mylib::result<void> DAGTrainer::build(const NetworkConfig& config,
+                                      const data::Dataset* dataset) {
+    // 0. 保存原始配置（供 run(cfg) 自动创建数据集 + num_classes 推断）
+    config_ = config;
+    NetworkConfig resolved_config = config;
+    if (dataset) {
+        // 尝试从 dataset 获取 num_classes（通过 dynamic_cast）
+        if (auto* detect_ds = dynamic_cast<const data::DetectDataset*>(dataset)) {
+            int actual_nc = detect_ds->num_classes();
+            if (actual_nc <= 0) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "DAGTrainer::build: 数据集类别数为 0");
+            }
+            // 遍历算子配置，替换 detect_head 的 num_classes="auto" → 实际值
+            for (auto& op : resolved_config.operators) {
+                if (op.type == "detect_head") {
+                    auto it = op.params.find("num_classes");
+                    if (it != op.params.end()) {
+                        bool needs_resolve = false;
+                        // 检查是否为 string "auto"
+                        if (auto* s = std::any_cast<std::string>(&it->second)) {
+                            needs_resolve = (*s == "auto");
+                        }
+                        // 检查是否为 int -1
+                        if (auto* i = std::any_cast<int>(&it->second)) {
+                            needs_resolve = (*i == -1);
+                        }
+                        if (needs_resolve) {
+                            it->second = actual_nc;
+                            print(MES::_inf, "DAGTrainer: num_classes 'auto' → {} (从数据集推断)", actual_nc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 1. 调用 DAGBuilder::build 创建 DAG
-    auto dag_result = runtime::DAGBuilder::build(config);
+    auto dag_result = runtime::DAGBuilder::build(resolved_config);
     if (!dag_result.ok()) {
         return mylib::result<void>::failure(dag_result.error(),
             "DAGTrainer::build: DAG 构建失败（" + dag_result.message() + "）");
@@ -87,24 +131,50 @@ mylib::result<void> DAGTrainer::build(const NetworkConfig& config) {
     dag_state_->dag = std::move(dag_result.value());
 
     // 2. 保存 connections 和 name→index 映射
-    dag_state_->connections = config.connections;
+    dag_state_->connections = resolved_config.connections;
     for (int i = 0; i < static_cast<int>(dag_state_->dag->operator_names.size()); ++i) {
         dag_state_->name_to_index[dag_state_->dag->operator_names[i]] = i;
     }
 
     // 3. 从 config.loss 通过 LossRegistry 创建 loss_fn
-    if (config.loss.type.empty()) {
+    if (resolved_config.loss.type.empty()) {
         return mylib::result<void>::failure(
             mylib::error_code::invalid_argument,
             "DAGTrainer::build: 损失函数类型为空");
     }
-    auto loss_result = registry::LossRegistry::create(config.loss.type);
+    auto loss_result = registry::LossRegistry::create(resolved_config.loss.type);
     if (!loss_result.ok()) {
         return mylib::result<void>::failure(loss_result.error(),
-            "DAGTrainer::build: 损失函数创建失败 '" + config.loss.type +
+            "DAGTrainer::build: 损失函数创建失败 '" + resolved_config.loss.type +
             "'（" + loss_result.message() + "）");
     }
     loss_fn_ = loss_result.value();
+
+    // 4. 传递损失函数参数（从 config.loss.params + detect head 的 num_classes）
+    auto setup_params = resolved_config.loss.params;
+    // 自动将 detect head 的 num_classes 注入 loss params
+    for (const auto& op : resolved_config.operators) {
+        if (op.type == "detect_head") {
+            auto it = op.params.find("num_classes");
+            if (it != op.params.end()) {
+                if (auto* i = std::any_cast<int>(&it->second)) {
+                    setup_params["num_classes"] = *i;
+                }
+            }
+            auto it2 = op.params.find("reg_max");
+            if (it2 != op.params.end()) {
+                if (auto* i = std::any_cast<int>(&it2->second)) {
+                    setup_params["reg_max"] = *i;
+                }
+            }
+            break;
+        }
+    }
+    auto setup_result = loss_fn_->setup(setup_params);
+    if (!setup_result.ok()) {
+        return mylib::result<void>::failure(setup_result.error(),
+            "DAGTrainer::build: 损失函数 setup 失败（" + setup_result.message() + "）");
+    }
 
     return mylib::result<void>::success();
 }
@@ -434,11 +504,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
         auto epoch_end = std::chrono::steady_clock::now();
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
-        std::printf("Epoch %d/%d avg_loss= %.3f %s | lr= %.6f | %.1fs\n",
-            epoch, cfg.epochs, avg_loss,
-            loss_fn_->format_loss().c_str(),
-            optimizer.learning_rate(),
-            epoch_sec);
+        // epoch 汇总已在 batch 循环的 log_every 中输出，此处不再重复
 
         // ── 保存检查点 ──
         if (cfg.save_every > 0 && (epoch + 1) % cfg.save_every == 0
@@ -451,11 +517,113 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 return mylib::result<TrainResult>::success(std::move(result));
             }
         }
+
+        // ── 可视化（配置驱动，非图片数据集安全跳过）──
+        if (cfg.visualize && cfg.visualize_every > 0
+            && (epoch + 1) % cfg.visualize_every == 0
+            && dataset.supports_visualization()) {
+            // 从数据集取样本，用 helper 转换 + 绘制
+            size_t vis_count = (cfg.visualize_count > 0)
+                ? static_cast<size_t>(cfg.visualize_count)
+                : batch_count;
+            vis_count = std::min(vis_count, dataset.size());
+
+            std::vector<Tensor> vis_inputs, vis_targets;
+            for (size_t vi = 0; vi < vis_count; ++vi) {
+                auto sample = dataset.get(vi);
+                if (sample.ok()) {
+                    vis_inputs.push_back(std::move(sample.value().input));
+                    vis_targets.push_back(std::move(sample.value().target));
+                }
+            }
+            if (!vis_inputs.empty()) {
+                auto inputs = data::to_batch_inputs(vis_inputs);
+                auto targets = data::to_batch_targets(vis_targets);
+                int flat_per_ch = static_cast<int>(inputs[0].size() / 3);
+                int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
+                auto preview = data::draw_batch_preview(inputs, targets, img_size);
+                if (!preview.empty()) {
+#ifdef USE_OPENCV
+                    cv::imshow("可视化", preview);
+                    cv::waitKey(1);
+#endif
+                }
+            }
+        }
     }
 
     result.ok = true;
     result.final_loss = result.losses.empty() ? 0.0f : result.losses.back();
     return mylib::result<TrainResult>::success(std::move(result));
+}
+
+// ==============================================================================
+// DAGTrainer::run(cfg) - 自动从 config.dataset 创建数据集
+// ==============================================================================
+mylib::result<TrainResult> DAGTrainer::run(const TrainConfig& cfg) {
+    TrainResult result;
+
+    // 前置检查
+    if (!dag_state_ || !dag_state_->dag) {
+        result.message = "DAGTrainer::run(cfg): DAG 未构建，请先调用 build()";
+        return mylib::result<TrainResult>::success(std::move(result));
+    }
+
+    // 1. 从 config_.dataset 通过 DatasetRegistry 创建数据集
+    if (config_.dataset.type.empty()) {
+        result.message = "DAGTrainer::run(cfg): 未指定数据集类型（config.dataset.type 为空），"
+                         "请使用 run(dataset, cfg) 显式传入数据集";
+        return mylib::result<TrainResult>::success(std::move(result));
+    }
+
+    auto ds_result = registry::DatasetRegistry::create(config_.dataset);
+    if (!ds_result.ok()) {
+        result.message = "DAGTrainer::run(cfg): 数据集创建失败（" + ds_result.message() + "）";
+        return mylib::result<TrainResult>::success(std::move(result));
+    }
+    auto owned_ds = std::move(ds_result.value());
+
+    // 2. num_classes 推断：如果 detect_head.num_classes 为 auto/-1，从数据集推断并重建 DAG
+    bool needs_rebuild = false;
+    NetworkConfig resolved_config = config_;
+    if (auto* detect_ds = dynamic_cast<const data::DetectDataset*>(owned_ds.get())) {
+        int actual_nc = detect_ds->num_classes();
+        if (actual_nc > 0) {
+            for (auto& op : resolved_config.operators) {
+                if (op.type == "detect_head") {
+                    auto it = op.params.find("num_classes");
+                    if (it != op.params.end()) {
+                        bool auto_nc = false;
+                        if (auto* s = std::any_cast<std::string>(&it->second)) {
+                            auto_nc = (*s == "auto");
+                        }
+                        if (auto* i = std::any_cast<int>(&it->second)) {
+                            auto_nc = (*i == -1);
+                        }
+                        if (auto_nc) {
+                            it->second = actual_nc;
+                            needs_rebuild = true;
+                            print(MES::_inf,
+                                  "DAGTrainer: num_classes 'auto' → {} (从数据集推断)",
+                                  actual_nc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 如果 num_classes 需要推断，重建 DAG
+    if (needs_rebuild) {
+        auto build_ok = build(resolved_config, owned_ds.get());
+        if (!build_ok.ok()) {
+            result.message = "DAGTrainer::run(cfg): 重建 DAG 失败（" + build_ok.message() + "）";
+            return mylib::result<TrainResult>::success(std::move(result));
+        }
+    }
+
+    // 4. 调用原有的 run(dataset, cfg) 执行训练循环
+    return run(*owned_ds, cfg);
 }
 
 } // namespace AI::neural_network::training

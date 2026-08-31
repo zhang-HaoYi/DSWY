@@ -66,7 +66,6 @@ DEBUG_TEST_F(yolov8_loss_fixture, serialize_config_contains_type) {
     DEBUG_EXPECT_TRUE(json.find("box_weight") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("cls_weight") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("dfl_weight") != std::string::npos);
-    DEBUG_EXPECT_TRUE(json.find("balance") != std::string::npos);
 }
 
 // ═══════════════════ setup 读取参数 ═══════════════════
@@ -77,17 +76,13 @@ DEBUG_TEST_F(yolov8_loss_fixture, setup_reads_params) {
     params["box_weight"] = 10.0f;
     params["cls_weight"] = 1.0f;
     params["dfl_weight"] = 2.0f;
-    std::vector<float> bal = {3.0f, 0.5f};
-    params["balance"] = bal;
 
     auto r = loss.setup(params);
     DEBUG_EXPECT_TRUE(r.ok());
 
-    // 序列化验证参数已更新
     auto ser = loss.serialize_config();
     DEBUG_EXPECT_TRUE(ser.ok());
     std::string json = ser.value();
-    // box_weight=10 应出现在序列化中（MSVC std::to_string(10.0f) -> "10.000000"）
     DEBUG_EXPECT_TRUE(json.find("10") != std::string::npos);
 }
 
@@ -110,12 +105,16 @@ DEBUG_TEST_F(yolov8_loss_fixture, compute_returns_finite) {
 
 DEBUG_TEST_F(yolov8_loss_fixture, gradient_returns_finite) {
     Yolov8Loss loss;
-    Tensor pred({8}, {0.50f, 0.60f, 0.40f, 0.30f, 0.50f, 0.70f, 0.30f, 0.80f});
-    Tensor target({8}, {0.52f, 0.61f, 0.42f, 0.32f, 0.60f, 0.50f, 0.40f, 0.70f});
+    // 使用可推断 scale_sizes 的 tensor 大小（num_classes=80, reg_max=16）
+    // per_anchor = 80 + 64 = 144, 需要 8400 anchors → 8400*144 = 1209600
+    const size_t total = 1209600;
+    std::vector<float> pred_data(total, 0.01f);
+    std::vector<float> target_data = {0.0f, 0.5f, 0.5f, 0.3f, 0.4f};
+    Tensor pred({total}, pred_data);
+    Tensor target({1, 5}, target_data);
     auto g = loss.gradient(pred, target);
     DEBUG_EXPECT_TRUE(g.ok());
     DEBUG_EXPECT_EQ(g.value().size(), pred.size());
-    // 每个梯度值应为有限数
     for (size_t i = 0; i < g.value().size(); ++i) {
         DEBUG_EXPECT_TRUE(std::isfinite(g.value().values()[i]));
     }
@@ -165,7 +164,8 @@ DEBUG_TEST_F(yolov8_loss_fixture, serialize_valid_json) {
     DEBUG_EXPECT_TRUE(json.find("\"box_weight\"") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"cls_weight\"") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"dfl_weight\"") != std::string::npos);
-    DEBUG_EXPECT_TRUE(json.find("\"balance\"") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("\"num_classes\"") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("\"reg_max\"") != std::string::npos);
 }
 
 // ═══════════════════ [N, 5] 多框 target 适配 ═══════════════════
@@ -213,7 +213,10 @@ DEBUG_TEST_F(yolov8_loss_fixture, compute_multibox_format_loss) {
 
 DEBUG_TEST_F(yolov8_loss_fixture, gradient_multibox_target_no_crash) {
     Yolov8Loss loss;
-    Tensor pred({8}, {0.5f, 0.6f, 0.4f, 0.3f, 0.5f, 0.7f, 0.3f, 0.8f});
+    // 使用可推断 scale_sizes 的 tensor 大小
+    const size_t total = 1209600;
+    std::vector<float> pred_data(total, 0.01f);
+    Tensor pred({total}, pred_data);
     Tensor target({2, 5}, {
         0.0f, 0.5f, 0.5f, 0.3f, 0.4f,
         1.0f, 0.2f, 0.8f, 0.1f, 0.2f

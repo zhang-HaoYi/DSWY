@@ -44,6 +44,7 @@ set(AI_NEURAL_NETWORK_SOURCES
     neural_network/loss/yolov8_loss.cpp
     neural_network/registry/operator_registry.cpp
     neural_network/registry/optimizer_registry.cpp
+    neural_network/registry/dataset_registry.cpp
     neural_network/registry/assigner_registry.cpp
     neural_network/training/task_aligned_assigner.cpp
     neural_network/operators/conv2d_operator.cpp
@@ -66,10 +67,12 @@ set(AI_NEURAL_NETWORK_SOURCES
     neural_network/training/trainer.cpp
     neural_network/training/dag_trainer.cpp
     neural_network/inference/inference_engine.cpp
+    neural_network/inference/post_processor.cpp
     neural_network/data/dataset.cpp
     neural_network/data/ndjson_dataset.cpp
     neural_network/data/ndjson_converter.cpp
     neural_network/data/detect_dataset.cpp
+    neural_network/data/batch_visualizer.cpp
     neural_network/versioning/checkpoint_io.cpp
 )
 

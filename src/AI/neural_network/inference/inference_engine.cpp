@@ -8,6 +8,7 @@
 // - 检测后处理：从 DAG 输出解析 flat logits → softmax 分类 + DFL decode 回归 + NMS
 
 #include "AI/neural_network/inference/inference_engine.h"
+#include "AI/neural_network/inference/post_processor.h"
 // 注意：operator_registry.h 必须在 dag_builder.h 之前包含（命名空间冲突）
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/runtime/dag_builder.h"
@@ -28,6 +29,7 @@
 #include <set>
 #include <map>
 #include <functional>
+#include <chrono>
 
 namespace AI::neural_network::inference {
 
@@ -348,166 +350,195 @@ mylib::result<std::vector<Detection>> InferenceEngine::detect(
     const std::vector<Tensor>& inputs,
     const NMSConfig& nms_cfg)
 {
-    // 1. 执行 DAG 前向，获取 raw 输出
-    auto fwd = forward_dag(inputs);
+    // 委托给 predict_batch，使用 detect_dfl_nms 解码器
+    // 构造临时 PostProcessConfig，从 NMSConfig 填充基本参数
+    PostProcessConfig detect_cfg;
+    detect_cfg.decoder = "detect_dfl_nms";
+    detect_cfg.conf_threshold = nms_cfg.conf_threshold;
+    detect_cfg.iou_threshold = nms_cfg.iou_threshold;
+    detect_cfg.max_detections = nms_cfg.max_detections;
+
+    // 填充 DAG 模式下的 detect 元数据
+    if (dag_state_ && dag_state_->dag) {
+        // 从 DAG 状态提取 detect head 元数据
+        for (size_t i = 0; i < dag_state_->dag->operator_names.size(); ++i) {
+            auto* dh = dynamic_cast<operators::DetectHeadOperator*>(
+                dag_state_->dag->operators[i].get());
+            if (!dh) continue;
+
+            detect_cfg.num_classes = dh->num_classes();
+            detect_cfg.reg_max = dh->reg_max();
+
+            const std::string& head_name = dag_state_->dag->operator_names[i];
+
+            // 获取 detect_head 的输入依赖名称
+            std::vector<std::pair<int, std::string>> indexed_deps;
+            for (const auto& conn : dag_state_->config.connections) {
+                if (conn.to == head_name) {
+                    indexed_deps.emplace_back(conn.input_index, conn.from);
+                }
+            }
+            std::stable_sort(indexed_deps.begin(), indexed_deps.end(),
+                [](const auto& a, const auto& b) {
+                    if (a.first == -1 && b.first == -1) return false;
+                    if (a.first == -1) return false;
+                    if (b.first == -1) return true;
+                    return a.first < b.first;
+                });
+
+            // 从 router 获取各尺度特征图空间尺寸
+            detect_cfg.feat_h_list.clear();
+            detect_cfg.feat_w_list.clear();
+            for (const auto& [idx, from] : indexed_deps) {
+                if (dag_state_->dag->router.has(from)) {
+                    const Tensor& feat = dag_state_->dag->router.get(from);
+                    if (feat.ndim() == 4) {
+                        detect_cfg.feat_h_list.push_back(feat.dim(2));
+                        detect_cfg.feat_w_list.push_back(feat.dim(3));
+                    }
+                }
+            }
+
+            // 输入图像空间尺寸
+            detect_cfg.input_h = (inputs.empty() || inputs[0].ndim() < 3)
+                ? 0 : inputs[0].dim(1);
+            detect_cfg.input_w = (inputs.empty() || inputs[0].ndim() < 3)
+                ? 0 : inputs[0].dim(2);
+            detect_cfg.batch_size = inputs.empty() ? 1 : inputs[0].dim(0);
+            detect_cfg.block_order = dh->type();  // detect_head 固定 cls_first
+
+            // 从配置中读取 block_order
+            // 尝试从 detect head 的算子配置中获取
+            // （实际 block_order 存储在 DetectHeadOperator 内部，这里通过 DAG config 获取）
+            for (const auto& op_cfg : dag_state_->config.operators) {
+                if (op_cfg.name == head_name) {
+                    auto bo_it = op_cfg.params.find("block_order");
+                    if (bo_it != op_cfg.params.end()) {
+                        try {
+                            if (auto s = std::any_cast<std::string>(&bo_it->second)) {
+                                detect_cfg.block_order = *s;
+                            }
+                        } catch (...) {}
+                    }
+                    break;
+                }
+            }
+
+            break;  // 只取第一个 detect head 的元数据
+        }
+    }
+
+    // 执行前向 + 解码
+    auto predict_result = predict_batch_with_config(inputs, detect_cfg);
+    if (!predict_result.ok()) {
+        return mylib::result<std::vector<Detection>>::failure(
+            predict_result.error(), predict_result.message());
+    }
+
+    return mylib::result<std::vector<Detection>>::success(
+        std::move(predict_result.value().detections));
+}
+
+// ==============================================================================
+// 统一预测接口
+// ==============================================================================
+
+void InferenceEngine::set_postprocess_config(const PostProcessConfig& config) {
+    post_config_ = config;
+}
+
+mylib::result<InferenceResult> InferenceEngine::predict(const Tensor& input) {
+    // 前向（DAG 模式用 forward_dag，线性链模式用 forward）
+    auto t0 = std::chrono::high_resolution_clock::now();
+    InferenceResult result;
+
+    if (dag_state_ && dag_state_->dag) {
+        std::vector<Tensor> input_vec = {input};
+        auto fwd = forward_dag(input_vec);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        result.elapsed_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+
+        if (!fwd.ok()) {
+            result.ok = false;
+            result.error = fwd.message();
+            return mylib::result<InferenceResult>::failure(fwd.error(), result.error);
+        }
+        result.outputs = std::move(fwd.value());
+    } else {
+        auto fwd = forward(input);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        result.elapsed_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+
+        if (!fwd.ok()) {
+            result.ok = false;
+            result.error = fwd.message();
+            return mylib::result<InferenceResult>::failure(fwd.error(), result.error);
+        }
+        result.outputs.push_back(std::move(fwd.value()));
+    }
+    result.ok = true;
+
+    // 查找并调用解码器
+    const auto& cfg = post_config_;
+    if (cfg.decoder != "none") {
+        auto decoder_result = PostProcessorRegistry::instance().create(cfg.decoder, cfg);
+        if (decoder_result.ok()) {
+            auto decode_result = decoder_result.value()->decode(result.outputs, cfg);
+            if (decode_result.ok()) {
+                result.detections = std::move(decode_result.value().detections);
+            }
+        }
+    }
+
+    return mylib::result<InferenceResult>::success(std::move(result));
+}
+
+mylib::result<InferenceResult> InferenceEngine::predict_batch(
+    const std::vector<Tensor>& inputs)
+{
+    return predict_batch_with_config(inputs, post_config_);
+}
+
+// 内部实现：带配置的批量预测
+mylib::result<InferenceResult> InferenceEngine::predict_batch_with_config(
+    const std::vector<Tensor>& inputs,
+    const PostProcessConfig& config)
+{
+    // 批量前向（DAG 模式用 forward_dag，线性链模式用 forward_batch）
+    auto t0 = std::chrono::high_resolution_clock::now();
+    mylib::result<std::vector<Tensor>> fwd;
+    if (dag_state_ && dag_state_->dag) {
+        fwd = forward_dag(inputs);
+    } else {
+        fwd = forward_batch(inputs);
+    }
+    auto t1 = std::chrono::high_resolution_clock::now();
+
+    InferenceResult result;
+    result.elapsed_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+
     if (!fwd.ok()) {
-        return mylib::result<std::vector<Detection>>::failure(fwd.error(), fwd.message());
+        result.ok = false;
+        result.error = fwd.message();
+        return mylib::result<InferenceResult>::failure(fwd.error(), result.error);
     }
 
-    std::vector<Detection> all_detections;
+    result.outputs = std::move(fwd.value());
+    result.ok = true;
 
-    // 2. 对每个 detect_head 输出解析并后处理
-    for (size_t i = 0; i < dag_state_->dag->operator_names.size(); ++i) {
-        auto* dh = dynamic_cast<operators::DetectHeadOperator*>(dag_state_->dag->operators[i].get());
-        if (!dh) continue;
-
-        const std::string& head_name = dag_state_->dag->operator_names[i];
-        if (!dag_state_->dag->router.has(head_name)) continue;
-
-        const Tensor& flat_tensor = dag_state_->dag->router.get(head_name);
-        const auto& flat = flat_tensor.values();
-
-        int num_classes = dh->num_classes();
-        int reg_max = dh->reg_max();
-
-        // 获取 detect_head 的输入依赖名称，用于提取各尺度特征图的空间尺寸
-        std::vector<std::pair<int, std::string>> indexed_deps;
-        for (const auto& conn : dag_state_->config.connections) {
-            if (conn.to == head_name) {
-                indexed_deps.emplace_back(conn.input_index, conn.from);
-            }
-        }
-        std::stable_sort(indexed_deps.begin(), indexed_deps.end(),
-            [](const auto& a, const auto& b) {
-                if (a.first == -1 && b.first == -1) return false;
-                if (a.first == -1) return false;
-                if (b.first == -1) return true;
-                return a.first < b.first;
-            });
-
-        std::vector<std::string> dep_names;
-        for (const auto& [idx, from] : indexed_deps) {
-            dep_names.push_back(from);
-        }
-
-        // 从 router 中获取各尺度特征图的空间尺寸 [N, C, H, W]
-        std::vector<size_t> H_list, W_list;
-        for (const auto& dep : dep_names) {
-            if (dag_state_->dag->router.has(dep)) {
-                const Tensor& feat = dag_state_->dag->router.get(dep);
-                if (feat.ndim() == 4) {
-                    H_list.push_back(feat.dim(2));
-                    W_list.push_back(feat.dim(3));
-                }
-            }
-        }
-
-        if (H_list.empty()) continue;
-
-        // 批次大小
-        size_t batch_size = inputs.empty() ? 1 : inputs[0].ndim() >= 1 ? inputs[0].dim(0) : 1;
-
-        // 输入图像空间尺寸（用于计算 stride）
-        size_t input_h = (inputs.empty() || inputs[0].ndim() < 3) ? 0 : inputs[0].dim(1);
-        size_t input_w = (inputs.empty() || inputs[0].ndim() < 3) ? 0 : inputs[0].dim(2);
-
-        // 3. 按样本、按尺度解析 flat 输出
-        size_t flat_offset = 0;
-        for (size_t n = 0; n < batch_size; ++n) {
-            for (size_t s = 0; s < H_list.size(); ++s) {
-                size_t H = H_list[s];
-                size_t W = W_list[s];
-                size_t num_anchors = H * W;
-                size_t cls_size = static_cast<size_t>(num_classes) * num_anchors;
-                size_t reg_size = static_cast<size_t>(reg_max * 4) * num_anchors;
-
-                if (flat_offset + cls_size + reg_size > flat.size()) break;
-
-                // 计算 stride：输入空间 / 特征图空间
-                float stride_h = (H > 0 && input_h > 0)
-                    ? static_cast<float>(input_h) / static_cast<float>(H) : 1.0f;
-                float stride_w = (W > 0 && input_w > 0)
-                    ? static_cast<float>(input_w) / static_cast<float>(W) : 1.0f;
-
-                // 逐 anchor 解析
-                for (size_t j = 0; j < num_anchors; ++j) {
-                    // ── 分类 softmax ──
-                    // flat layout: [num_classes, num_anchors] (column-major)
-                    // anchor j 的第 c 类 logit = flat[offset + c * num_anchors + j]
-                    float max_val = flat[flat_offset + j];
-                    for (int c = 1; c < num_classes; ++c) {
-                        float v = flat[flat_offset + static_cast<size_t>(c) * num_anchors + j];
-                        if (v > max_val) max_val = v;
-                    }
-                    float sum_exp = 0.0f;
-                    for (int c = 0; c < num_classes; ++c) {
-                        sum_exp += std::exp(
-                            flat[flat_offset + static_cast<size_t>(c) * num_anchors + j]
-                            - max_val);
-                    }
-
-                    // 找最大类别分数
-                    int best_c = 0;
-                    float best_score = 0.0f;
-                    for (int c = 0; c < num_classes; ++c) {
-                        float score = std::exp(
-                            flat[flat_offset + static_cast<size_t>(c) * num_anchors + j]
-                            - max_val) / sum_exp;
-                        if (score > best_score) {
-                            best_score = score;
-                            best_c = c;
-                        }
-                    }
-
-                    if (best_score < nms_cfg.conf_threshold) continue;
-
-                    // ── 回归 DFL decode ──
-                    size_t reg_start = flat_offset + cls_size
-                                     + j * static_cast<size_t>(reg_max * 4);
-                    core::aligned_vector<float> dist(
-                        flat.begin() + static_cast<ptrdiff_t>(reg_start),
-                        flat.begin() + static_cast<ptrdiff_t>(reg_start + reg_max * 4));
-                    auto bbox = operators::DetectHeadOperator::dfl_decode(dist, reg_max);
-
-                    // 网格坐标 → 图像坐标
-                    size_t col = j % W;
-                    size_t row = j / W;
-                    float xc = (static_cast<float>(col) + bbox[0]) * stride_w;
-                    float yc = (static_cast<float>(row) + bbox[1]) * stride_h;
-                    float bw = bbox[2] * stride_w;
-                    float bh = bbox[3] * stride_h;
-
-                    all_detections.push_back({xc, yc, bw, bh, best_c, best_score});
-                }
-
-                flat_offset += cls_size + reg_size;
+    // 查找并调用解码器
+    if (config.decoder != "none") {
+        auto decoder_result = PostProcessorRegistry::instance().create(
+            config.decoder, config);
+        if (decoder_result.ok()) {
+            auto decode_result = decoder_result.value()->decode(result.outputs, config);
+            if (decode_result.ok()) {
+                result.detections = std::move(decode_result.value().detections);
             }
         }
     }
 
-    // 4. NMS
-    // 将 inference::Detection 转为 DetectHeadOperator::Detection 用于 NMS
-    std::vector<operators::DetectHeadOperator::Detection> dh_dets;
-    dh_dets.reserve(all_detections.size());
-    for (const auto& d : all_detections) {
-        dh_dets.push_back({d.xc, d.yc, d.w, d.h, d.class_id, d.confidence});
-    }
-
-    auto nms_result = operators::DetectHeadOperator::nms(dh_dets, nms_cfg.iou_threshold);
-
-    // 5. 截断到最大检测数
-    if (static_cast<int>(nms_result.size()) > nms_cfg.max_detections) {
-        nms_result.resize(static_cast<size_t>(nms_cfg.max_detections));
-    }
-
-    // 6. 转回 inference::Detection
-    std::vector<Detection> results;
-    results.reserve(nms_result.size());
-    for (const auto& d : nms_result) {
-        results.push_back({d.cx, d.cy, d.w, d.h, d.class_id, d.score});
-    }
-
-    return mylib::result<std::vector<Detection>>::success(std::move(results));
+    return mylib::result<InferenceResult>::success(std::move(result));
 }
 
 } // namespace AI::neural_network::inference

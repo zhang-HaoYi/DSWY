@@ -1,8 +1,10 @@
 // test_inference.cpp - 推理引擎测试
 // 覆盖：单样本前向维度、批处理、softmax 后处理、保存/加载、DAG 构建、DAG 前向
+//       InferenceResult 结构、PostProcessorRegistry、predict/predict_batch 接口
 
 #include "debug/test.hpp"
 #include "AI/neural_network/inference/inference_engine.h"
+#include "AI/neural_network/inference/post_processor.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/registry/operator_registry.h"
@@ -246,6 +248,149 @@ DEBUG_TEST_F(inference_fixture, forward_dag_without_build) {
 
     auto fwd = eng.forward_dag(inputs);
     DEBUG_EXPECT_TRUE(!fwd.ok());
+}
+
+// ==============================================================================
+// InferenceResult + predict/predict_batch 测试
+// ==============================================================================
+
+// 测试：predict 返回 InferenceResult，none 解码器只返回 raw 输出
+DEBUG_TEST_F(inference_fixture, predict_returns_inference_result) {
+    inference::InferenceEngine eng(make_dense_configs());
+
+    // 设置 none 解码器
+    inference::PostProcessConfig cfg;
+    cfg.decoder = "none";
+    eng.set_postprocess_config(cfg);
+
+    Tensor input({3}, {1.0f, 2.0f, 3.0f});
+    auto result = eng.predict(input);
+    DEBUG_EXPECT_TRUE(result.ok());
+    DEBUG_EXPECT_TRUE(result.value().ok);
+    // none 解码器：应有 raw 输出，无 detections
+    DEBUG_EXPECT_EQ(result.value().outputs.size(), static_cast<size_t>(1));
+    DEBUG_EXPECT_EQ(result.value().detections.size(), static_cast<size_t>(0));
+    // 计时应 >= 0
+    DEBUG_EXPECT_TRUE(result.value().elapsed_ms >= 0.0f);
+    DEBUG_EXPECT_TRUE(result.value().error.empty());
+}
+
+// 测试：predict_batch 返回多样本 InferenceResult
+DEBUG_TEST_F(inference_fixture, predict_batch_returns_results) {
+    inference::InferenceEngine eng(make_dense_configs());
+
+    inference::PostProcessConfig cfg;
+    cfg.decoder = "none";
+    eng.set_postprocess_config(cfg);
+
+    std::vector<Tensor> inputs;
+    inputs.emplace_back(Tensor({3}, {1.0f, 2.0f, 3.0f}));
+    inputs.emplace_back(Tensor({3}, {-1.0f, 0.5f, 4.0f}));
+
+    auto result = eng.predict_batch(inputs);
+    DEBUG_EXPECT_TRUE(result.ok());
+    DEBUG_EXPECT_TRUE(result.value().ok);
+    // none 解码器：两个样本各一个 raw 输出
+    DEBUG_EXPECT_EQ(result.value().outputs.size(), static_cast<size_t>(2));
+    DEBUG_EXPECT_EQ(result.value().detections.size(), static_cast<size_t>(0));
+}
+
+// 测试：classify_softmax_topk 解码器
+DEBUG_TEST_F(inference_fixture, predict_classify_softmax_topk) {
+    // 构造 dense 链：3 → 5（模拟 5 类分类）
+    OperatorConfig c1;
+    c1.type = "dense";
+    c1.params["in_features"] = 3;
+    c1.params["out_features"] = 5;
+    inference::InferenceEngine eng({c1});
+
+    inference::PostProcessConfig cfg;
+    cfg.decoder = "classify_softmax_topk";
+    cfg.top_k = 3;
+    eng.set_postprocess_config(cfg);
+
+    Tensor input({3}, {1.0f, 2.0f, 3.0f});
+    auto result = eng.predict(input);
+    DEBUG_EXPECT_TRUE(result.ok());
+    DEBUG_EXPECT_TRUE(result.value().ok);
+    // softmax_topk：应有 raw 输出 + detections（top-k 结果）
+    DEBUG_EXPECT_EQ(result.value().outputs.size(), static_cast<size_t>(1));
+    DEBUG_EXPECT_TRUE(result.value().detections.size() > 0);
+    DEBUG_EXPECT_TRUE(result.value().detections.size() <= 3);  // top_k=3
+    // 检查 detections 按 confidence 降序排列
+    for (size_t i = 1; i < result.value().detections.size(); ++i) {
+        DEBUG_EXPECT_TRUE(result.value().detections[i].confidence <=
+                          result.value().detections[i - 1].confidence);
+    }
+}
+
+// ==============================================================================
+// PostProcessorRegistry 测试
+// ==============================================================================
+
+// 测试：注册表已注册 3 种内建解码器
+DEBUG_TEST_F(inference_fixture, post_processor_registry_has_builtins) {
+    auto& registry = inference::PostProcessorRegistry::instance();
+    DEBUG_EXPECT_TRUE(registry.is_registered("none"));
+    DEBUG_EXPECT_TRUE(registry.is_registered("classify_softmax_topk"));
+    DEBUG_EXPECT_TRUE(registry.is_registered("detect_dfl_nms"));
+
+    auto types = registry.registered_types();
+    DEBUG_EXPECT_TRUE(types.size() >= 3);
+}
+
+// 测试：注册自定义解码器
+DEBUG_TEST_F(inference_fixture, post_processor_registry_custom_decoder) {
+    auto& registry = inference::PostProcessorRegistry::instance();
+
+    // 注册一个自定义解码器
+    bool decoder_called = false;
+    auto result = registry.register_decoder("test_custom",
+        [&decoder_called](const inference::PostProcessConfig&) ->
+            std::unique_ptr<inference::PostProcessor>
+        {
+            // 返回一个简单的 lambda 包装的 PostProcessor
+            struct CustomDecoder : public inference::PostProcessor {
+                bool& called;
+                explicit CustomDecoder(bool& c) : called(c) {}
+                mylib::result<inference::InferenceResult> decode(
+                    const std::vector<Tensor>& raw,
+                    const inference::PostProcessConfig&) const override
+                {
+                    called = true;
+                    inference::InferenceResult ir;
+                    ir.outputs = raw;
+                    ir.ok = true;
+                    return mylib::result<inference::InferenceResult>::success(std::move(ir));
+                }
+            };
+            return std::make_unique<CustomDecoder>(decoder_called);
+        });
+    // 可能已注册（多次运行时），忽略 already_exists 错误
+    (void)result;
+
+    DEBUG_EXPECT_TRUE(registry.is_registered("test_custom"));
+
+    // 创建并调用
+    inference::PostProcessConfig cfg;
+    auto decoder = registry.create("test_custom", cfg);
+    DEBUG_EXPECT_TRUE(decoder.ok());
+
+    std::vector<Tensor> raw_outputs;
+    raw_outputs.emplace_back(Tensor({3}, {1.0f, 2.0f, 3.0f}));
+    auto decode_result = decoder.value()->decode(raw_outputs, cfg);
+    DEBUG_EXPECT_TRUE(decode_result.ok());
+    DEBUG_EXPECT_TRUE(decoder_called);
+}
+
+// 测试：查找未注册的解码器返回失败
+DEBUG_TEST_F(inference_fixture, post_processor_registry_not_found) {
+    auto& registry = inference::PostProcessorRegistry::instance();
+    DEBUG_EXPECT_TRUE(!registry.is_registered("nonexistent_decoder"));
+
+    inference::PostProcessConfig cfg;
+    auto result = registry.create("nonexistent_decoder", cfg);
+    DEBUG_EXPECT_TRUE(!result.ok());
 }
 
 int main(int argc, char** argv) {

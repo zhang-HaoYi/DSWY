@@ -1,0 +1,360 @@
+// post_processor.cpp - 推理后处理器实现
+//
+// 实现要点：
+// - PostProcessorRegistry 单例注册表（线程安全）
+// - 内建 3 种解码器：none / classify_softmax_topk / detect_dfl_nms
+// - detect_dfl_nms 从 InferenceEngine::detect() 提取的完整解码逻辑
+// - 静态自注册：匿名命名空间结构体在翻译单元加载时自动注册
+//
+// 全程 mylib::result，不抛异常
+
+#include "AI/neural_network/inference/post_processor.h"
+#include "AI/neural_network/operators/detect_head_operator.h"
+#include "AI/neural_network/core/tensor.h"
+
+#include <cmath>
+#include <algorithm>
+#include <numeric>
+#include <set>
+
+namespace AI::neural_network::inference {
+
+// ==============================================================================
+// PostProcessorRegistry 实现
+// ==============================================================================
+
+PostProcessorRegistry& PostProcessorRegistry::instance() {
+    static PostProcessorRegistry reg;
+    return reg;
+}
+
+mylib::result<void> PostProcessorRegistry::register_decoder(
+    const std::string& type, PostProcessorFactory factory)
+{
+    if (!factory) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "PostProcessorRegistry::register_decoder: 工厂函数不能为空");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (factories_.find(type) != factories_.end()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::already_exists,
+            "PostProcessorRegistry: 解码器已注册: " + type);
+    }
+    factories_[type] = std::move(factory);
+    return mylib::result<void>::success();
+}
+
+mylib::result<std::unique_ptr<PostProcessor>> PostProcessorRegistry::create(
+    const std::string& type, const PostProcessConfig& config) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = factories_.find(type);
+    if (it == factories_.end()) {
+        return mylib::result<std::unique_ptr<PostProcessor>>::failure(
+            mylib::error_code::not_found,
+            "PostProcessorRegistry: 未知解码器类型: " + type);
+    }
+    auto processor = it->second(config);
+    if (!processor) {
+        return mylib::result<std::unique_ptr<PostProcessor>>::failure(
+            mylib::error_code::internal_error,
+            "PostProcessorRegistry: 工厂函数返回空指针: " + type);
+    }
+    return mylib::result<std::unique_ptr<PostProcessor>>::success(std::move(processor));
+}
+
+std::vector<std::string> PostProcessorRegistry::registered_types() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> types;
+    types.reserve(factories_.size());
+    for (const auto& [name, fn] : factories_) {
+        (void)fn;
+        types.push_back(name);
+    }
+    return types;
+}
+
+bool PostProcessorRegistry::is_registered(const std::string& type) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return factories_.find(type) != factories_.end();
+}
+
+// ==============================================================================
+// 内建解码器 1：none —— 直接返回原始输出，不做任何解码
+// ==============================================================================
+
+namespace {
+
+class NoneDecoder : public PostProcessor {
+public:
+    mylib::result<InferenceResult> decode(
+        const std::vector<Tensor>& raw,
+        const PostProcessConfig& /*config*/) const override
+    {
+        InferenceResult result;
+        result.outputs = raw;   // 原样拷贝
+        result.detections.clear();
+        result.ok = true;
+        return mylib::result<InferenceResult>::success(std::move(result));
+    }
+};
+
+// ==============================================================================
+// 内建解码器 2：classify_softmax_topk —— softmax + top-k 分类
+// ==============================================================================
+
+class ClassifySoftmaxTopkDecoder : public PostProcessor {
+public:
+    mylib::result<InferenceResult> decode(
+        const std::vector<Tensor>& raw,
+        const PostProcessConfig& config) const override
+    {
+        InferenceResult result;
+        result.outputs = raw;
+        result.ok = true;
+
+        if (raw.empty()) {
+            return mylib::result<InferenceResult>::success(std::move(result));
+        }
+
+        // 对第一个输出做 softmax + top-k
+        const Tensor& output = raw[0];
+        core::aligned_vector<float> vals(output.values());
+
+        if (vals.empty()) {
+            return mylib::result<InferenceResult>::success(std::move(result));
+        }
+
+        // 数值稳定 softmax
+        float m = *std::max_element(vals.begin(), vals.end());
+        std::vector<float> probs(vals.size());
+        double sum = 0.0;
+        for (size_t i = 0; i < vals.size(); ++i) {
+            float e = std::exp(vals[i] - m);
+            probs[i] = e;
+            sum += e;
+        }
+        for (auto& p : probs) {
+            p = static_cast<float>(p / sum);
+        }
+
+        // top-k：构建索引并按概率降序排列
+        int k = std::min(config.top_k, static_cast<int>(probs.size()));
+        std::vector<int> indices(probs.size());
+        std::iota(indices.begin(), indices.end(), 0);
+        std::partial_sort(indices.begin(), indices.begin() + k, indices.end(),
+            [&probs](int a, int b) { return probs[a] > probs[b]; });
+
+        // 填充 detections（用 class_id 存 top-k 索引，confidence 存概率）
+        result.detections.reserve(static_cast<size_t>(k));
+        for (int i = 0; i < k; ++i) {
+            Detection det;
+            det.xc = 0.0f;
+            det.yc = 0.0f;
+            det.w = 0.0f;
+            det.h = 0.0f;
+            det.class_id = indices[static_cast<size_t>(i)];
+            det.confidence = probs[indices[static_cast<size_t>(i)]];
+            result.detections.push_back(det);
+        }
+
+        return mylib::result<InferenceResult>::success(std::move(result));
+    }
+};
+
+// ==============================================================================
+// 内建解码器 3：detect_dfl_nms —— DFL decode + softmax 分类 + NMS
+// 从 InferenceEngine::detect() 提取的完整检测后处理逻辑
+// ==============================================================================
+
+class DetectDflNmsDecoder : public PostProcessor {
+public:
+    mylib::result<InferenceResult> decode(
+        const std::vector<Tensor>& raw,
+        const PostProcessConfig& config) const override
+    {
+        InferenceResult result;
+        result.outputs = raw;
+        result.ok = true;
+
+        if (raw.empty()) {
+            return mylib::result<InferenceResult>::success(std::move(result));
+        }
+
+        // 如果元数据不完整，无法解码
+        if (config.num_classes <= 0 || config.reg_max <= 0) {
+            result.error = "DetectDflNmsDecoder: num_classes 或 reg_max 未配置";
+            result.ok = false;
+            return mylib::result<InferenceResult>::failure(
+                mylib::error_code::invalid_argument, result.error);
+        }
+
+        if (config.feat_h_list.empty() || config.feat_w_list.empty()) {
+            result.error = "DetectDflNmsDecoder: 特征图尺寸信息未配置";
+            result.ok = false;
+            return mylib::result<InferenceResult>::failure(
+                mylib::error_code::invalid_argument, result.error);
+        }
+
+        int num_classes = config.num_classes;
+        int reg_max = config.reg_max;
+        const bool reg_first = (config.block_order == "reg_first");
+        size_t batch_size = config.batch_size;
+
+        // 遍历所有 raw tensors（可能多个 detect head）
+        for (const auto& flat_tensor : raw) {
+            const auto& flat = flat_tensor.values();
+            if (flat.empty()) continue;
+
+            size_t flat_offset = 0;
+            for (size_t n = 0; n < batch_size; ++n) {
+                for (size_t s = 0; s < config.feat_h_list.size(); ++s) {
+                    size_t H = config.feat_h_list[s];
+                    size_t W = config.feat_w_list[s];
+                    size_t num_anchors = H * W;
+
+                    // 计算 cls 和 reg 块大小（根据 block_order 确定在 flat 中的布局）
+                    size_t cls_size = static_cast<size_t>(num_classes) * num_anchors;
+                    size_t reg_size = static_cast<size_t>(reg_max * 4) * num_anchors;
+
+                    if (flat_offset + cls_size + reg_size > flat.size()) break;
+
+                    // 计算 stride
+                    float stride_h = (H > 0 && config.input_h > 0)
+                        ? static_cast<float>(config.input_h) / static_cast<float>(H) : 1.0f;
+                    float stride_w = (W > 0 && config.input_w > 0)
+                        ? static_cast<float>(config.input_w) / static_cast<float>(W) : 1.0f;
+
+                    // 确定 cls 和 reg 在 flat 中的起始偏移
+                    size_t cls_offset, reg_offset;
+                    if (reg_first) {
+                        reg_offset = flat_offset;
+                        cls_offset = flat_offset + reg_size;
+                    } else {
+                        cls_offset = flat_offset;
+                        reg_offset = flat_offset + cls_size;
+                    }
+
+                    // 逐 anchor 解析
+                    for (size_t j = 0; j < num_anchors; ++j) {
+                        // ── 分类 softmax ──
+                        // flat layout: [num_classes, num_anchors] (column-major)
+                        // anchor j 的第 c 类 logit = cls_offset + c * num_anchors + j
+                        float max_val = flat[cls_offset + j];
+                        for (int c = 1; c < num_classes; ++c) {
+                            float v = flat[cls_offset + static_cast<size_t>(c) * num_anchors + j];
+                            if (v > max_val) max_val = v;
+                        }
+                        float sum_exp = 0.0f;
+                        for (int c = 0; c < num_classes; ++c) {
+                            sum_exp += std::exp(
+                                flat[cls_offset + static_cast<size_t>(c) * num_anchors + j]
+                                - max_val);
+                        }
+
+                        // 找最大类别分数
+                        int best_c = 0;
+                        float best_score = 0.0f;
+                        for (int c = 0; c < num_classes; ++c) {
+                            float score = std::exp(
+                                flat[cls_offset + static_cast<size_t>(c) * num_anchors + j]
+                                - max_val) / sum_exp;
+                            if (score > best_score) {
+                                best_score = score;
+                                best_c = c;
+                            }
+                        }
+
+                        if (best_score < config.conf_threshold) continue;
+
+                        // ── 回归 DFL decode ──
+                        // reg 块布局: [reg_max*4, num_anchors] (column-major)
+                        // anchor j 的 reg 数据 = reg_offset + j * reg_max * 4
+                        size_t anchor_reg_start = reg_offset
+                                                 + j * static_cast<size_t>(reg_max * 4);
+                        core::aligned_vector<float> dist(
+                            flat.begin() + static_cast<ptrdiff_t>(anchor_reg_start),
+                            flat.begin() + static_cast<ptrdiff_t>(anchor_reg_start + reg_max * 4));
+                        auto bbox = operators::DetectHeadOperator::dfl_decode(dist, reg_max);
+
+                        // 网格坐标 → 图像坐标
+                        size_t col = j % W;
+                        size_t row = j / W;
+                        float xc = (static_cast<float>(col) + bbox[0]) * stride_w;
+                        float yc = (static_cast<float>(row) + bbox[1]) * stride_h;
+                        float bw = bbox[2] * stride_w;
+                        float bh = bbox[3] * stride_h;
+
+                        result.detections.push_back({xc, yc, bw, bh, best_c, best_score});
+                    }
+
+                    flat_offset += cls_size + reg_size;
+                }
+            }
+        }
+
+        // NMS
+        // 将 inference::Detection 转为 DetectHeadOperator::Detection 用于 NMS
+        std::vector<operators::DetectHeadOperator::Detection> dh_dets;
+        dh_dets.reserve(result.detections.size());
+        for (const auto& d : result.detections) {
+            dh_dets.push_back({d.xc, d.yc, d.w, d.h, d.class_id, d.confidence});
+        }
+
+        auto nms_result = operators::DetectHeadOperator::nms(dh_dets, config.iou_threshold);
+
+        // 截断到最大检测数
+        if (static_cast<int>(nms_result.size()) > config.max_detections) {
+            nms_result.resize(static_cast<size_t>(config.max_detections));
+        }
+
+        // 转回 inference::Detection
+        result.detections.clear();
+        result.detections.reserve(nms_result.size());
+        for (const auto& d : nms_result) {
+            result.detections.push_back({d.cx, d.cy, d.w, d.h, d.class_id, d.score});
+        }
+
+        return mylib::result<InferenceResult>::success(std::move(result));
+    }
+};
+
+// ==============================================================================
+// 静态自注册：3 种内建解码器
+// ==============================================================================
+
+struct NoneDecoderRelay {
+    NoneDecoderRelay() {
+        PostProcessorRegistry::instance().register_decoder("none",
+            [](const PostProcessConfig&) -> std::unique_ptr<PostProcessor> {
+                return std::make_unique<NoneDecoder>();
+            });
+    }
+};
+static NoneDecoderRelay none_relay;
+
+struct ClassifySoftmaxTopkRelay {
+    ClassifySoftmaxTopkRelay() {
+        PostProcessorRegistry::instance().register_decoder("classify_softmax_topk",
+            [](const PostProcessConfig&) -> std::unique_ptr<PostProcessor> {
+                return std::make_unique<ClassifySoftmaxTopkDecoder>();
+            });
+    }
+};
+static ClassifySoftmaxTopkRelay classify_relay;
+
+struct DetectDflNmsRelay {
+    DetectDflNmsRelay() {
+        PostProcessorRegistry::instance().register_decoder("detect_dfl_nms",
+            [](const PostProcessConfig&) -> std::unique_ptr<PostProcessor> {
+                return std::make_unique<DetectDflNmsDecoder>();
+            });
+    }
+};
+static DetectDflNmsRelay detect_relay;
+
+} // anonymous namespace
+
+} // namespace AI::neural_network::inference

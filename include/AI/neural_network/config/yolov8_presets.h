@@ -81,7 +81,7 @@ inline constexpr char YOLOV8N_JSON[] = R"({
     {"type": "concat", "name": "concat_4", "params": {"dim": 1}},
     {"type": "c2f", "name": "c2f_8", "params": {"in_channels": 96, "out_channels": 64, "n": 2, "shortcut": false}},
 
-    {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [16, 32, 64], "num_classes": 80, "reg_max": 16}}
+    {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [16, 32, 64], "num_classes": "auto", "reg_max": 16}}
   ],
   "loss": {"type": "yolov8"},
   "connections": [

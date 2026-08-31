@@ -7,10 +7,11 @@
 ## 架构特点
 
 1. **模块化设计**：算子、损失函数、优化器均为独立模块
-2. **配置驱动**：通过 JSON 配置文件定义网络结构
+2. **配置驱动**：通过 JSON 配置文件定义网络结构（含 `num_classes: "auto"` 自动推断）
 3. **插件化架构**：基于 `runtime::TypeRegistry` 实现算子和损失函数的动态注册
 4. **版本路由**：支持多版本模型的加载和转换
 5. **内存对齐**：运行时动态对齐分配器，根据 CPU 指令集自动选择 64B/32B/16B 对齐
+6. **可视化辅助**：`batch_visualizer` 配置驱动的训练批预览，非图片数据集安全跳过
 
 ## 目录结构
 
@@ -62,16 +63,17 @@ neural_network/
 │   ├── optimizer.h         # SGD / Adam / AdamW（权重衰减 + 梯度裁剪 + NaN 防御）
 │   ├── lr_scheduler.h      # Step / Cosine / Exponential 学习率调度
 │   ├── trainer.h           # 训练器（梯度积累 + MSE + 检查点）
-│   ├── dag_trainer.h       # DAG 训练器（DAGBuilder 构建 + DAG 训练循环）
+│   ├── dag_trainer.h       # DAG 训练器（build 支持 dataset 参数自动解析 num_classes auto）
 │   ├── assigner.h          # 目标分配器基类（GT→预测框 正负样本分配）
 │   └── task_aligned_assigner.h # Task-Aligned 分配器（TOOD / RTMDet 风格）
 ├── loss/                   # 损失函数
 │   └── yolov8_loss.h       # YOLOv8 联合损失（CIoU + BCE + DFL 加权求和）
 ├── data/                   # 数据加载
-│   ├── dataset.h           # Dataset / Sample / Batch / DataLoader
+│   ├── dataset.h           # Dataset / Sample / Batch / DataLoader（含 supports_visualization 虚方法）
 │   ├── ndjson_dataset.h    # NDJSON 文本数据集
 │   ├── ndjson_converter.h  # NDJSON → COCO 格式资源准备器
-│   └── detect_dataset.h    # 检测图像数据集（懒加载真实图像）
+│   ├── detect_dataset.h    # 检测图像数据集（懒加载真实图像，supports_visualization=true）
+│   └── batch_visualizer.h  # 训练批可视化辅助（对齐旧分支 draw_batch_preview，全量 GT 框绘制）
 ├── inference/
 │   └── inference_engine.h  # 推理引擎（前向 / 批量 / softmax+topk / set_training / DAG 模式）
 └── runtime/                # 运行时
@@ -169,40 +171,34 @@ if (result.ok()) {
 
 using namespace AI::neural_network;
 
-// 1. 加载预设配置（也可使用自定义 JSON）
-auto* json = yolov8::presets::get_preset("s");  // YOLOv8s
+// 1. 加载预设配置（num_classes 设为 "auto" 自动推断）
+auto* json = yolov8::presets::YOLOV8N_JSON;
 
 // 2. 解析为 NetworkConfig
 auto cfg_result = builder::ConfigParser::parse(json);
 if (!cfg_result.ok()) return;
 auto& net_cfg = cfg_result.value();
 
-// 3. 构建 DAG（拓扑排序 + 算子实例化 + 损失函数创建）
+// 3. 准备数据集（num_classes 从 annotations 推断）
+auto ds = data::DetectDataset::create(ndjson_path, 640, 32, true);
+if (!ds.ok()) return;
+
+// 4. 构建 DAG（传入 dataset 自动解析 auto num_classes）
 training::DAGTrainer trainer;
-auto build_result = trainer.build(net_cfg);
+auto build_result = trainer.build(net_cfg, &ds.value());
 if (!build_result.ok()) return;
 
-// 4. 配置训练参数
+// 5. 配置训练参数
 training::TrainConfig train_cfg;
 train_cfg.epochs = 100;
 train_cfg.batch_size = 16;
 train_cfg.optimizer = "sgd";
 train_cfg.learning_rate = 0.01f;
-train_cfg.momentum = 0.937f;
-train_cfg.weight_decay = 0.0005f;
-train_cfg.lr_scheduler_type = "cosine";
-train_cfg.warmup_epochs = 3;
-train_cfg.save_every = 10;
-train_cfg.checkpoint_dir = "checkpoints/";
-
-// 5. 准备数据集
-data::DetectDataset dataset(
-    coco_annotations_path, images_dir, /*img_size=*/640);
+train_cfg.visualize = true;        // 启用训练可视化
+train_cfg.visualize_every = 5;     // 每 5 epoch 保存预览
 
 // 6. 执行训练循环
-auto result = trainer.run(dataset, train_cfg).value();
-// result.final_loss  → 最终平均损失
-// result.losses      → 每 epoch 损失序列
+auto result = trainer.run(ds.value(), train_cfg).value();
 ```
 
 ### 3. 注册自定义算子

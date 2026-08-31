@@ -58,6 +58,9 @@ struct TrainConfig {
     std::string assigner = "task_aligned";  ///< 目标分配器类型
     std::map<std::string, std::any> assigner_params;  ///< 分配器参数
     NMSConfig nms;                      ///< NMS 配置
+    bool visualize = false;             ///< 是否在训练中可视化预览（需数据集支持）
+    int visualize_every = 1;            ///< 每 N epoch 可视化一次（0 关闭）
+    int visualize_count = 4;            ///< 每次可视化几张图（0 全部）
 };
 
 // DAG 训练结果
@@ -79,15 +82,21 @@ public:
     DAGTrainer& operator=(const DAGTrainer&) = delete;
 
     // 从 NetworkConfig 构建 DAG（拓扑排序 + 算子实例化 + 损失函数创建）
-    mylib::result<void> build(const NetworkConfig& config);
+    // dataset 可选：如果 config 中 num_classes="auto"，从 dataset 获取实际类别数
+    mylib::result<void> build(const NetworkConfig& config,
+                              const data::Dataset* dataset = nullptr);
 
     // 执行训练循环（前向 → 损失 → 反向 → 优化器更新）
     mylib::result<TrainResult> run(const data::Dataset& dataset, const TrainConfig& cfg);
+
+    // 执行训练循环（自动从 config.dataset 创建数据集，支持 num_classes 自动推断）
+    mylib::result<TrainResult> run(const TrainConfig& cfg);
 
 private:
     struct DAGState;  // 不透明结构（避免在头文件中引入 dag_builder.h 的命名空间冲突）
     std::unique_ptr<DAGState> dag_state_;   ///< DAG 构建结果
     std::shared_ptr<LossBase> loss_fn_;     ///< 损失函数
+    NetworkConfig config_;                  ///< 保存的网络配置（供 run(cfg) 自动创建数据集）
 };
 
 } // namespace AI::neural_network::training
