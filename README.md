@@ -898,6 +898,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | debug::test 框架 | 自动注册、断言宏族、崩溃拦截；51 个测试迁移 |
 | YOLOv8 功能完善 | 真实数据集训练、推理接口、GPU 后端 |
 | GPU 反向传播 | 7 种 backward 着色器、dispatch 调用、CPU/GPU 基准测试 |
+| 配置驱动数据加载 + 统一推理契约 | DatasetConfig 并入 NetworkConfig.dataset；数据集注册（[type]+fallback 回退）；统一 InferenceResult + 可插拔 PostProcessor 解码器 |
 
 ## 已知限制与未来扩展
 

@@ -37,7 +37,8 @@ AI/neural_network/
 │   ├── operator_registry.h      # 算子注册表
 │   ├── loss_registry.h          # 损失函数注册表
 │   ├── assigner_registry.h      # 目标分配器注册表
-│   └── optimizer_registry.h     # 优化器注册表
+│   ├── optimizer_registry.h     # 优化器注册表
+│   └── dataset_registry.h       # 数据集注册表（[type]+fallback 回退，coco/ndjson 静态注册）
 ├── operators/                   # 算子实现
 │   ├── conv2d_operator.h        # 卷积（im2col + gemm）
 │   ├── batch_norm_operator.h    # 批归一化（3D/2D 自适应）
@@ -67,9 +68,11 @@ AI/neural_network/
 │   ├── dataset.h                # Dataset / Sample / Batch / DataLoader
 │   ├── ndjson_dataset.h         # NDJSON 文本数据集
 │   ├── detect_dataset.h         # 检测数据集（OpenCV 流式加载 + LRU 缓存 + YOLOv8 letterbox + split 过滤）
-│   └── ndjson_converter.h       # NDJSON → COCO 格式转换
+│   ├── ndjson_converter.h       # NDJSON → COCO 格式转换
+│   └── dataset_registry.h       # 配置驱动数据集注册（见 registry/）
 ├── inference/
-│   └── inference_engine.h       # 推理引擎（线性链 + DAG 模式 + DFL decode + NMS）
+│   ├── inference_engine.h       # 推理引擎（线性链 + DAG 模式 + DFL decode + NMS + InferenceResult 统一返回 + predict/predict_batch）
+│   └── post_processor.h         # PostProcessor 抽象 + PostProcessorRegistry（none/classify_softmax_topk/detect_dfl_nms 可插拔解码）
 ├── runtime/                     # 运行时
 │   ├── runtime_scheduler.h      # DAG 并发调度器
 │   ├── dag_node.h               # DAG 节点
@@ -125,6 +128,21 @@ DAGTrainer trainer;
 trainer.build(config);
 trainer.run(dataset, cfg);
 ```
+
+## 配置驱动数据加载
+
+数据集由配置驱动装配，`NetworkConfig.dataset`（`data::DatasetConfig`）支持 `type`/`fallback`/`path`/`images_dir`/`img_size`/`cache_size`/`download_images`：
+
+- `registry/dataset_registry.h`：`DatasetRegistry` 是 `TypeRegistry` 的封装，按 `[type]+fallback` 回退加载（`error` 或 `size()==0` 即判失败回退）；静态注册 `coco=加载器`、`ndjson=转换层→coco 加载器`
+- `ConfigParser` 解析 `network.dataset`，实现配置驱动的数据集加载
+
+## 统一推理返回 + 可插拔解码器
+
+推理统一返回契约并支持可插拔解码：
+
+- `inference/InferenceResult`：`outputs`（原始 raw）+ `detections`（解码负载）+ `elapsed_ms` + `ok/error`
+- `inference/post_processor.h`：`PostProcessor` 抽象 + `PostProcessorRegistry`，内建 `none` / `classify_softmax_topk` / `detect_dfl_nms`（检测头硬编码解码抽出，消除 `cls_first` 硬编码）
+- `inference_engine.h` 提供 `predict` / `predict_batch` 推理入口
 
 ## 有状态算子契约
 
