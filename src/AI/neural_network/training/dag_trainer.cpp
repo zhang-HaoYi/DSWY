@@ -522,16 +522,33 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             }
         }
 
-        // ── val 推理可视化 ──
+        // ── val 纯推理评估（val_loss）+ 可视化（image 数据集）──
         if (cfg.val_interval > 0 && (epoch + 1) % cfg.val_interval == 0) {
-            if (auto* dds = dynamic_cast<const data::DetectDataset*>(&dataset)) {
-                auto val_idx = dds->indices_by_split("val");
-                if (!val_idx.empty()) {
-                    std::mt19937 rng(cfg.seed + static_cast<unsigned>(epoch));
-                    std::shuffle(val_idx.begin(), val_idx.end(), rng);
-                    if (cfg.val_samples > 0 && val_idx.size() > static_cast<size_t>(cfg.val_samples))
-                        val_idx.resize(static_cast<size_t>(cfg.val_samples));
+            // 走数据集基类统一接口取划分索引，不特化具体数据集类型
+            auto val_idx = dataset.indices_by_split("val");
+            // val 为空时回退到训练集抽样
+            if (val_idx.empty()) {
+                val_idx = dataset.indices_by_split("train");
+            }
+            if (!val_idx.empty()) {
+                std::mt19937 rng(cfg.seed + static_cast<unsigned>(epoch));
+                std::shuffle(val_idx.begin(), val_idx.end(), rng);
+                if (cfg.val_samples > 0 && val_idx.size() > static_cast<size_t>(cfg.val_samples))
+                    val_idx.resize(static_cast<size_t>(cfg.val_samples));
 
+                // 纯推理评估（no_grad）取 val_loss
+                auto ev = evaluate_loss(dataset, val_idx);
+                if (ev.ok()) {
+                    result.val_losses.push_back(ev.value());
+                    result.val_epochs.push_back(epoch + 1);
+                    std::printf("[val] Epoch %d | val_loss= %.6f | %zu samples\n",
+                        epoch + 1, ev.value(), val_idx.size());
+                } else {
+                    result.message = "DAGTrainer::run: val 评估失败（" + ev.message() + "）";
+                }
+
+                // 可视化：绑死 image（检测）数据集，其余类型安全跳过
+                if (auto* dds = dynamic_cast<const data::DetectDataset*>(&dataset)) {
                     // 确定保存路径
                     std::string save_dir = cfg.vis_dir;
                     if (save_dir.empty()) {
@@ -583,16 +600,32 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     result.ok = true;
     result.final_loss = result.losses.empty() ? 0.0f : result.losses.back();
 
-    // ── test 推理评估 ──
+    // ── test 纯推理评估（test_loss）+ 可视化（image 数据集）──
     if (cfg.test_on_finish) {
-        if (auto* dds = dynamic_cast<const data::DetectDataset*>(&dataset)) {
-            auto test_idx = dds->indices_by_split("test");
-            if (!test_idx.empty()) {
-                if (cfg.test_samples > 0 && test_idx.size() > static_cast<size_t>(cfg.test_samples)) {
-                    std::mt19937 rng(cfg.seed);
-                    std::shuffle(test_idx.begin(), test_idx.end(), rng);
-                    test_idx.resize(static_cast<size_t>(cfg.test_samples));
-                }
+        // 走数据集基类统一接口取划分索引，不特化具体数据集类型
+        auto test_idx = dataset.indices_by_split("test");
+        // test 为空时回退到训练集
+        if (test_idx.empty()) {
+            test_idx = dataset.indices_by_split("train");
+        }
+        if (!test_idx.empty()) {
+            if (cfg.test_samples > 0 && test_idx.size() > static_cast<size_t>(cfg.test_samples)) {
+                std::mt19937 rng(cfg.seed);
+                std::shuffle(test_idx.begin(), test_idx.end(), rng);
+                test_idx.resize(static_cast<size_t>(cfg.test_samples));
+            }
+            // 纯推理评估（no_grad）取 test_loss
+            auto ev = evaluate_loss(dataset, test_idx);
+            if (ev.ok()) {
+                result.test_loss = ev.value();
+                std::printf("[test] final test_loss= %.6f | %zu samples\n",
+                    ev.value(), test_idx.size());
+            } else {
+                result.message = "DAGTrainer::run: test 评估失败（" + ev.message() + "）";
+            }
+
+            // 可视化：绑死 image（检测）数据集，其余类型安全跳过
+            if (auto* dds = dynamic_cast<const data::DetectDataset*>(&dataset)) {
                 std::string save_dir = cfg.vis_dir;
                 if (save_dir.empty()) {
                     auto ds_root = std::filesystem::path(config_.dataset.path).parent_path().parent_path();
@@ -606,6 +639,93 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     }
 
     return mylib::result<TrainResult>::success(std::move(result));
+}
+
+// ==============================================================================
+// DAGTrainer::forward_impl_ — 纯推理前向（no_grad），供 val/test loss 评估复用
+// 与 run() 中 forward_once / run_inference_vis_ 内联逻辑等价，但作为成员方法可复用
+// ==============================================================================
+bool DAGTrainer::forward_impl_(const Tensor& input_4d, std::string& out_last) {
+    auto& ops = dag_state_->dag->operators;
+    if (!inference_mode_) {
+        dag_state_->dag->router.clear();
+        dag_state_->grad_router.clear();
+    }
+    for (size_t oi = 0; oi < ops.size(); ++oi) {
+        const std::string& op_name = dag_state_->dag->operator_names[oi];
+        auto& op = ops[oi];
+        auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+        Tensor fwd_input;
+        if (deps.empty()) {
+            fwd_input = input_4d;
+        } else if (deps.size() == 1) {
+            if (!dag_state_->dag->router.has(deps[0])) return false;
+            fwd_input = dag_state_->dag->router.get(deps[0]);
+        } else {
+            std::vector<Tensor> multi_inputs;
+            for (auto& d : deps) {
+                if (!dag_state_->dag->router.has(d)) return false;
+                multi_inputs.push_back(dag_state_->dag->router.get(d));
+            }
+            auto r = op->forward_multi(multi_inputs);
+            if (!r.ok()) return false;
+            dag_state_->dag->router.store(op_name, r.value());
+            continue;
+        }
+        auto fwd = op->forward(fwd_input);
+        if (!fwd.ok()) return false;
+        dag_state_->dag->router.store(op_name, fwd.value());
+    }
+    out_last = dag_state_->dag->operator_names.back();
+    return dag_state_->dag->router.has(out_last);
+}
+
+// ==============================================================================
+// DAGTrainer::evaluate_loss — 纯推理评估（no_grad）：逐样本前向 + loss 累加平均
+// 走 Dataset 基类统一接口，不特化具体数据集类型；不调用 backward、不更新参数
+// ==============================================================================
+mylib::result<float> DAGTrainer::evaluate_loss(
+    const data::Dataset& dataset,
+    const std::vector<size_t>& indices) {
+    if (indices.empty()) {
+        return mylib::result<float>::failure(mylib::error_code::invalid_argument,
+            "evaluate_loss: 评估索引为空");
+    }
+    const bool is_detect = (loss_fn_ && loss_fn_->type() == "yolov8");
+    double sum = 0.0;
+    size_t count = 0;
+
+    inference_mode_ = true;  // no_grad：不清 router，前向不累积梯度
+    for (auto idx : indices) {
+        auto sample = dataset.get(idx);
+        if (!sample.ok()) continue;
+        const Tensor& input = sample.value().input;
+        Tensor input_4d = (input.ndim() == 3) ? input.unsqueeze(0) : input;
+
+        std::string last_name;
+        if (!forward_impl_(input_4d, last_name)) continue;
+        const Tensor& raw = dag_state_->dag->router.get(last_name);
+
+        // pred/target 维度对齐（与 run() 训练循环口径一致）
+        Tensor pred = raw;
+        if (!is_detect && raw.ndim() == 4 && raw.dim(0) == 1
+            && sample.value().target.ndim() == 3) {
+            pred = raw.squeeze(0);
+        }
+
+        auto lv = loss_fn_->compute(pred, sample.value().target);
+        if (!lv.ok()) continue;
+        sum += lv.value();
+        ++count;
+    }
+    inference_mode_ = false;
+    dag_state_->dag->router.clear();
+
+    if (count == 0) {
+        return mylib::result<float>::failure(mylib::error_code::invalid_argument,
+            "evaluate_loss: 无有效样本可评估");
+    }
+    return mylib::result<float>::success(static_cast<float>(sum / count));
 }
 
 // ==============================================================================

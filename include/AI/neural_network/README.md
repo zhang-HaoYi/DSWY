@@ -9,7 +9,7 @@
 - **算子**：13 种已注册（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）
 - **损失函数**：MSE/CrossEntropy/BinaryCrossEntropy/Focal/Huber/CIoU/DFL/Yolov8Loss（联合）
 - **DAG 构建器**：从配置的 connections 构建拓扑序 + 张量路由表
-- **DAGTrainer**：按 DAG 拓扑执行前向/反向，支持 skip connection 多输入；检测损失（yolov8）走整批 [B,C,H,W] 一次前向（标准 BN 语义）+ 逐样本损失/梯度切片 + 整批一次反向（Phase4 批化）
+- **DAGTrainer**：按 DAG 拓扑执行前向/反向，支持 skip connection 多输入；检测损失（yolov8）走整批 [B,C,H,W] 一次前向（标准 BN 语义）+ 逐样本损失/梯度切片 + 整批一次反向（Phase4 批化）；val/test 纯推理评估（no_grad `forward_impl_` + `evaluate_loss` 取 val_loss/test_loss，索引走 Dataset 基类统一 `indices_by_split`，空则回退 train）
 - **目标分配器**：AssignerBase + TaskAlignedAssigner（配置驱动注册；TAA `align=score^α×IoU^β`，α=0.5/β=6.0/topk=13 官方默认，已接入 Yolov8Loss 令 CIoU/DFL 真值梯度在正样本生效）
 - **训练/推理框架**：Optimizer/LRScheduler/DataLoader/InferenceEngine DAG 模式+DFL decode+NMS
 - **版本路由与运行时调度**、GEMM 优化与 CPU 能力检测
@@ -62,12 +62,12 @@ AI/neural_network/
 │   ├── optimizer.h              # SGD / Adam / AdamW
 │   ├── lr_scheduler.h           # Step / Cosine / Exponential
 │   ├── trainer.h                # 线性链训练器
-│   ├── dag_trainer.h            # DAG 训练器（按 connections 拓扑执行 + 日志 + 耗时）
+│   ├── dag_trainer.h            # DAG 训练器（按 connections 拓扑执行 + 日志 + 耗时 + val/test 纯推理评估）
 │   └── assigner.h               # 目标分配器基类 + TaskAlignedAssigner
 ├── data/                        # 数据加载
-│   ├── dataset.h                # Dataset / Sample / Batch / DataLoader
+│   ├── dataset.h                # Dataset / Sample / Batch / DataLoader（含 indices_by_split 统一划分接口）
 │   ├── ndjson_dataset.h         # NDJSON 文本数据集
-│   ├── detect_dataset.h         # 检测数据集（OpenCV 流式加载 + LRU 缓存 + YOLOv8 letterbox + split 过滤）
+│   ├── detect_dataset.h         # 检测数据集（OpenCV 流式加载 + LRU 缓存 + YOLOv8 letterbox + split 过滤 + indices_by_split override）
 │   ├── ndjson_converter.h       # NDJSON → COCO 格式转换
 │   └── dataset_registry.h       # 配置驱动数据集注册（见 registry/）
 ├── inference/
@@ -136,6 +136,15 @@ trainer.run(dataset, cfg);
 - `registry/dataset_registry.h`：`DatasetRegistry` 是 `TypeRegistry` 的封装，按 `[type]+fallback` 回退加载（`error` 或 `size()==0` 即判失败回退）；静态注册 `coco=加载器`、`ndjson=转换层→coco 加载器`
 - `ConfigParser` 解析 `network.dataset`，实现配置驱动的数据集加载
 
+## 统一划分接口（val/test 评估）
+
+`Dataset` 基类新增虚方法 `indices_by_split(split)`，默认返回空（无划分概念的数据集安全跳过），`DetectDataset` override 按 split 过滤返回图像索引。DAGTrainer 的 val/test 评估**只调用该基类统一接口取索引**（空则回退 `"train"`），不再 `dynamic_cast` 特化具体数据集类型：
+
+- **val 评估**：按 `TrainConfig.val_interval` 每个验证间隔做一次纯推理评估，结果写入 `TrainResult.val_losses` / `val_epochs`
+- **test 评估**：`test_on_finish=true` 时训练结束后评估一次，结果写入 `TrainResult.test_loss`
+- **纯推理评估**：私有 `forward_impl_`（no_grad 按 DAG 拓扑一次前向）+ `evaluate_loss`（no_grad 遍历索引逐样本前向 + `loss_fn_->compute` 累加平均，**不 backward、不更新参数**）
+- **可视化保留在 image 数据集**：`run_inference_vis_` 仍绑定 `DetectDataset` 分支（绑死 image 数据集），与 loss 评估去特化互不干扰
+
 ## 统一推理返回 + 可插拔解码器
 
 推理统一返回契约并支持可插拔解码：
@@ -168,5 +177,6 @@ cmake --build build --config Debug --target test_yolov8_e2e
 cmake --build build --config Debug --target test_detect_head
 cmake --build build --config Debug --target test_assigner
 cmake --build build --config Debug --target test_yolov8_loss
+cmake --build build --config Debug --target test_yolov8_real_train
 cmake --build build --config Debug --target test_yolov8_batch_train
 ```

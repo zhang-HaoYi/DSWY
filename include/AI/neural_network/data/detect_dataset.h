@@ -62,8 +62,8 @@ public:
     size_t size() const override;
     mylib::result<Sample> get(size_t index) const override;
 
-    // 按 split 过滤后获取图像索引列表
-    std::vector<size_t> indices_by_split(const std::string& split) const;
+    // 按 split 过滤后获取图像索引列表（实现 Dataset 基类的统一划分接口）
+    std::vector<size_t> indices_by_split(const std::string& split) const override;
 
     // 清空缓存
     void clear_cache() const;

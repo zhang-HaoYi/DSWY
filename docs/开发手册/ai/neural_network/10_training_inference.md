@@ -134,7 +134,7 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 |------|------|
 | `TrainConfig` | DAG 训练配置（epochs/batch_size/optimizer/lr_scheduler/assigner/NMS/可视化 等） |
 | `NMSConfig` | NMS 配置（conf_threshold/iou_threshold/max_detections） |
-| `TrainResult` | 训练结果（final_loss + 每 epoch 损失序列） |
+| `TrainResult` | 训练结果（final_loss + 每 epoch 损失序列 + val_losses/val_epochs/test_loss） |
 
 **TrainConfig 关键字段**：
 
@@ -429,3 +429,10 @@ auto result = trainer.run(dataset, cfg);
 // 自动在 val_interval 时生成 val_epoch_5_val.png
 // 训练结束后生成 test_final_test.png
 ```
+
+**val/test loss 评估（2026-08-31 去特化）**：val/test 段除了推理可视化外，还做 **no_grad 纯推理 loss 评估**：
+
+- **统一划分接口**：`Dataset` 基类新增虚方法 `indices_by_split(split)`（默认返回空，无划分概念的数据集安全跳过），`DetectDataset` override 按 split 过滤返回图像索引；训练器只调用该基类接口取索引（空则回退 `"train"`），**不再 `dynamic_cast` 特化数据集类型**
+- **纯推理评估**：私有 `forward_impl_`（no_grad 按 DAG 拓扑一次前向）+ `evaluate_loss`（no_grad 遍历索引逐样本前向 + `loss_fn_->compute` 累加平均，**不 backward、不更新参数**）
+- **结果字段**：`TrainResult.val_losses`（每 val 间隔平均损失，与 `val_epochs` 对应，epoch 1-based）、`TrainResult.test_loss`（训练结束 test 集平均损失，未评估为 0）
+- **可视化职责分离**：`run_inference_vis_` 保留在 `DetectDataset` 分支（绑死 image 数据集），与 loss 评估的去特化互不干扰

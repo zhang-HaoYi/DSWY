@@ -12,6 +12,7 @@
 4. **版本路由**：支持多版本模型的加载和转换
 5. **内存对齐**：运行时动态对齐分配器，根据 CPU 指令集自动选择 64B/32B/16B 对齐
 6. **可视化辅助**：`batch_visualizer` 配置驱动的训练批预览，非图片数据集安全跳过
+7. **val/test 评估去特化**：loss 评估走 Dataset 基类统一 `indices_by_split` 接口（no_grad 纯推理取 val_loss/test_loss，不 backward、不更新参数），可视化保留在 image 数据集（`DetectDataset` 分支）
 
 ## 目录结构
 
@@ -63,16 +64,16 @@ neural_network/
 │   ├── optimizer.h         # SGD / Adam / AdamW（权重衰减 + 梯度裁剪 + NaN 防御）
 │   ├── lr_scheduler.h      # Step / Cosine / Exponential 学习率调度
 │   ├── trainer.h           # 训练器（梯度积累 + MSE + 检查点）
-│   ├── dag_trainer.h       # DAG 训练器（build 支持 dataset 参数自动解析 num_classes auto）
+│   ├── dag_trainer.h       # DAG 训练器（build 支持 dataset 参数自动解析 num_classes auto；val/test no_grad 纯推理评估 val_loss/test_loss）
 │   ├── assigner.h          # 目标分配器基类（GT→预测框 正负样本分配）
 │   └── task_aligned_assigner.h # Task-Aligned 分配器（TOOD / RTMDet 风格）
 ├── loss/                   # 损失函数
 │   └── yolov8_loss.h       # YOLOv8 联合损失（CIoU + BCE + DFL 加权求和）
 ├── data/                   # 数据加载
-│   ├── dataset.h           # Dataset / Sample / Batch / DataLoader（含 supports_visualization 虚方法）
+│   ├── dataset.h           # Dataset / Sample / Batch / DataLoader（含 supports_visualization 与 indices_by_split 虚方法）
 │   ├── ndjson_dataset.h    # NDJSON 文本数据集
 │   ├── ndjson_converter.h  # NDJSON → COCO 格式资源准备器
-│   ├── detect_dataset.h    # 检测图像数据集（懒加载真实图像，supports_visualization=true）
+│   ├── detect_dataset.h    # 检测图像数据集（懒加载真实图像，supports_visualization=true，indices_by_split override）
 │   └── batch_visualizer.h  # 训练批可视化辅助（对齐旧分支 draw_batch_preview，全量 GT 框绘制）
 ├── inference/
 │   └── inference_engine.h  # 推理引擎（前向 / 批量 / softmax+topk / set_training / DAG 模式）
@@ -123,6 +124,88 @@ core::aligned_vector<float> data_;  // 每次 allocate 查询 current_alignment(
 ```
 
 GEMM 微核的 `_mm*_load_ps` 对齐 fast path 命中率从 0% 提升到 100%，AVX-512 性能提升约 13%。
+
+## 训练数据流与可插拔架构
+
+### 总体训练流程图
+
+DAG 训练器是配置驱动的端到端流水线：**配置 → 注册表选择实现 → DAG 构建 → 数据流转 → 前向/损失/反向/优化 → val/test 评估 → 结果**。其中算子、损失、目标分配器、优化器、数据集均为可插拔组件，由配置文本决定具体实现，训练器本身不特化任何具体类型。
+
+```mermaid
+flowchart TB
+    subgraph C["① 配置驱动（JSON 文本）"]
+        NC["NetworkConfig<br/>operators / connections / loss / assigner / nms"]
+        TC["TrainConfig<br/>epochs / batch_size / lr / optimizer /<br/>val_interval / test_on_finish / ..."]
+        DC["DatasetConfig<br/>type / path / ..."]
+    end
+
+    subgraph B["② build() 构建阶段"]
+        R["runtime::TypeRegistry 注册表（可插拔）<br/>OperatorRegistry / LossRegistry / AssignerRegistry<br/>OptimizerRegistry / DatasetRegistry"]
+        D["DAGBuilder::build()<br/>拓扑排序 + 算子实例化 + 调度器"]
+        L["loss_fn_ = LossRegistry::create(loss.type)"]
+        DS["dataset = DatasetRegistry::create(ds.type)<br/>num_classes 'auto' 从数据集推断"]
+    end
+
+    subgraph T["③ run() 训练循环（每 epoch × 每 batch）"]
+        DL["DataLoader::load_batches<br/>batch + shuffle"]
+        F["forward_once<br/>整批 [B,C,H,W] DAG 一次前向"]
+        LC["loss_fn_->compute<br/>yolov8: 整批前向 + 逐样本损失切片<br/>通用: 逐样本前向"]
+        BW["backward_once<br/>逆拓扑反向（手动梯度累加）"]
+        O["Optimizer.step / zero_grad"]
+        LR["LRScheduler.step（warmup + 退火）"]
+    end
+
+    subgraph V["④ val/test 评估（no_grad 纯推理）"]
+        VI["indices_by_split(\"val\" / \"test\")<br/>基类统一划分接口，空则回退 train"]
+        E["evaluate_loss<br/>逐样本前向 + loss 累加平均<br/>不 backward、不更新参数"]
+    end
+
+    subgraph R2["⑤ 输出"]
+        Res["TrainResult<br/>losses / val_losses / val_epochs / test_loss"]
+    end
+
+    NC --> R
+    DC --> R
+    TC --> R
+    R --> D
+    R --> L
+    R --> DS
+    D --> F
+    L --> LC
+    L --> E
+    DS --> DL
+    DS --> VI
+    DL --> F
+    F --> LC --> BW --> O
+    TC --> LR
+    TC --> O
+    TC --> V
+    VI --> E
+    F --> E
+    O --> Res
+    E --> Res
+    LR --> O
+```
+
+### 数据流转说明
+
+1. **数据加载**：`DetectDataset`/`NdjsonDataset` 继承 `Dataset` 基类，提供统一的 `size()/get()/indices_by_split()` 接口。训练时 `DataLoader` 按 `batch_size` + shuffle 切分批次；`indices_by_split` 负责取 train/val/test 划分索引（val 数量为 0 时由加载器内部回退到 train）。
+2. **前向**：`forward_once` 按 DAG 拓扑序执行一次前向，yolov8 路径把 batch 内样本堆叠为 `[B,C,H,W]` 整批一次前向（标准 BN 语义）。
+3. **损失**：`loss_fn_->compute` 由 `LossRegistry` 按 `loss.type` 可插拔选择（Mse / CrossEntropy / Ciou+Dfl / Yolov8 联合），yolov8 逐样本切片计算并累加 epoch loss。
+4. **反向与更新**：`backward_once` 逆拓扑手动累加梯度 → `Optimizer.step`（可插拔 sgd/adam/adamw）→ `zero_grad`；学习率由 `LRScheduler` 按配置调度。
+5. **val/test 评估**：按 `val_interval`/`test_on_finish` 触发，走基类 `indices_by_split` 取划分索引，`evaluate_loss` 在 `no_grad`（`inference_mode_`）下逐样本前向 + loss 平均，分别写入 `val_losses`/`test_loss`，全程不特化数据集类型。
+
+### 可插拔组件（配置驱动选择）
+
+| 可插拔组件 | 注册表 | 配置字段 | 作用 |
+|-----------|--------|---------|------|
+| 算子 | `OperatorRegistry` | `operators[].type` | DAG 节点实例化（conv2d/bn/relu/c2f/sppf/detect_head 等） |
+| 损失 | `LossRegistry` | `loss.type` | 训练/val/test 的损失计算与评估 |
+| 目标分配器 | `AssignerRegistry` | `assigner` | GT→预测框 正负样本分配（task_aligned 等） |
+| 优化器 | `OptimizerRegistry` | `optimizer` | 参数更新（sgd/adam/adamw） |
+| 数据集 | `DatasetRegistry` | `dataset.type` | 数据加载与划分（ndjson/coco 等，均落到 `Dataset` 基类） |
+
+> 新增数据集只需继承 `Dataset` 基类并实现 `indices_by_split`，即可零改动接入 DAGTrainer 的 val/test 评估。
 
 ## 快速开始
 
@@ -196,9 +279,15 @@ train_cfg.optimizer = "sgd";
 train_cfg.learning_rate = 0.01f;
 train_cfg.visualize = true;        // 启用训练可视化
 train_cfg.visualize_every = 5;     // 每 5 epoch 保存预览
+train_cfg.val_interval = 5;        // 每 5 epoch 做一次 val 纯推理评估（val_loss）
+train_cfg.val_samples = 4;         // val 抽样数（0=全部 val）
+train_cfg.test_on_finish = true;   // 训练结束后做 test 纯推理评估（test_loss）
+train_cfg.test_samples = 0;        // test 抽样数（0=全部 test）
 
 // 6. 执行训练循环
 auto result = trainer.run(ds.value(), train_cfg).value();
+// result.val_losses / result.val_epochs：每个验证间隔的 val_loss 与对应 epoch（1-based）
+// result.test_loss：训练结束后的 test 集平均损失（未评估为 0）
 ```
 
 ### 3. 注册自定义算子

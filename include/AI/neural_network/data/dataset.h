@@ -41,6 +41,11 @@ public:
 
     // 可视化支持（子类 override 返回 true 后，训练循环可安全调用可视化）
     virtual bool supports_visualization() const { return false; }
+
+    // 按划分（split）获取样本索引列表。
+    // 配置驱动：具体划分逻辑由各数据集内部实现（如检测数据集按 train/val/test 过滤），
+    // 训练器只调用此统一接口，不做类型特化。默认返回空（无划分概念的数据集安全跳过）。
+    virtual std::vector<size_t> indices_by_split(const std::string& /*split*/) const { return {}; }
 };
 
 // 数据增强接口（apply 对样本做变换，默认恒等）

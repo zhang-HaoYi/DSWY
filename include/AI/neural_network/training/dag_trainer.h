@@ -77,6 +77,9 @@ struct TrainResult {
     bool ok = false;                    ///< 是否成功
     float final_loss = 0.0f;            ///< 最终（最后 epoch）平均损失
     std::vector<float> losses;          ///< 每 epoch 的平均损失
+    std::vector<float> val_losses;      ///< 每个验证间隔的 val 平均损失（与 val_epochs 对应）
+    std::vector<int> val_epochs;        ///< 每个验证间隔对应的 epoch（1-based）
+    float test_loss = 0.0f;             ///< 训练结束后 test 集平均损失（未评估为 0）
     std::string message;                ///< 错误/状态信息
 };
 
@@ -107,6 +110,15 @@ private:
     std::shared_ptr<LossBase> loss_fn_;     ///< 损失函数
     NetworkConfig config_;                  ///< 保存的网络配置（供 run(cfg) 自动创建数据集）
     bool inference_mode_ = false;           ///< 推理模式开关（控制 forward_once 是否清 router）
+    std::string dataset_root_;              ///< 数据集根目录（COCO 路径推导，供 vis_dir 默认值使用）
+
+    // 纯推理前向（no_grad）：按 DAG 拓扑执行一次前向，供 val/test loss 评估复用
+    bool forward_impl_(const Tensor& input_4d, std::string& out_last);
+
+    // 纯推理评估（no_grad）：遍历 indices，逐样本前向 + loss_fn_->compute，返回平均 loss
+    // 走 Dataset 基类统一接口，不特化具体数据集类型
+    mylib::result<float> evaluate_loss(const data::Dataset& dataset,
+                                       const std::vector<size_t>& indices);
 
     // 推理可视化：batch 前向 → 解码 → 画图 → 保存
     void run_inference_vis_(

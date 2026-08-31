@@ -8,6 +8,23 @@
 ---
 ## [Unreleased] - 2026-08-31
 
+### 🎯 neural_network：DAG 训练器 val/test 纯推理评估去特化（基类统一划分接口）
+
+**Changed**
+
+- **Dataset 基类统一划分接口**（`include/AI/neural_network/data/dataset.h`）：新增虚方法 `indices_by_split(split)`，默认返回空（无划分概念的数据集安全跳过）；`DetectDataset` 现有 `indices_by_split` 补 `override`。
+- **DAGTrainer val/test loss 评估去特化**（`training/dag_trainer.{h,cpp}`）：新增私有 `forward_impl_`（no_grad 按 DAG 拓扑纯推理前向）与 `evaluate_loss`（no_grad 遍历索引逐样本前向 + `loss_fn_->compute` 累加平均，**不 backward、不更新参数**）；`run()` 的 val 段与 test 段由 `dynamic_cast<DetectDataset>` 改为走基类 `dataset.indices_by_split("val"/"test")`（空则回退 `"train"`）取索引并记录 val_loss/test_loss；可视化 `run_inference_vis_` 保留在 DetectDataset 分支（绑死 image 数据集）。
+- **TrainResult 新字段**（`training/dag_trainer.h`）：`val_losses`（每 val 间隔 val_loss）、`val_epochs`（对应 epoch，1-based）、`test_loss`（训练结束 test_loss，未评估为 0）。
+- **设计**：loss 评估走基类统一接口彻底去特化；纯推理天然 no_grad；配置驱动字段复用已有 `TrainConfig.val_interval`/`val_samples`/`test_on_finish`/`test_samples`。
+
+**Tests**
+
+- `mylib_AI` 编译通过；`test_dag_trainer` 5/5 通过；`test_yolov8_real_train` 正常输出 `[val] Epoch 5/10 val_loss` 与 `[test] final test_loss` 且训练收敛（loss 24.56→19.00）。
+
+---
+
+## [Unreleased] - 2026-08-31
+
 ### 神经网络：BN eval + 检测 per-sample 分组 + DAGTrainer 推理可视化
 
 **Changed**
