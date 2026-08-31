@@ -126,11 +126,22 @@ std::shared_ptr<data::Dataset> create_ndjson_dataset(
         return nullptr;
     }
 
-    // 2. 用 COCO 路径创建 DetectDataset
+    // 2. 确定 images_dir：为空时从数据集名自动推导
+    std::filesystem::path images_dir;
+    if (!config.images_dir.empty()) {
+        images_dir = std::filesystem::path(config.images_dir);
+    } else {
+        // 对齐旧分支：从 COCO 路径推导 images 目录
+        // coco_path = <dataset_root>/annotations/instances.json
+        // images_dir = <dataset_root>/images
+        images_dir = coco_result.value().parent_path().parent_path() / "images";
+    }
+
+    // 3. 用 COCO 路径创建 DetectDataset
     try {
         auto ds = std::make_shared<data::DetectDataset>(
             coco_result.value(),
-            std::filesystem::path(config.images_dir),
+            images_dir,
             static_cast<size_t>(config.img_size),
             static_cast<size_t>(config.cache_size));
         return ds;
