@@ -220,6 +220,13 @@ DEBUG_TEST_F(yolov8_real_train_fixture, train_1_epoch) {
             print(MES::_inf, "  损失趋势: {:.6f} → {:.6f} ({})",
                 first, last, last <= first ? "收敛" : "未收敛");
         }
+        // 验证 val/test 评估结果
+        print(MES::_inf, "  val_losses: {} 个, test_loss: {:.6f}",
+            result.value().val_losses.size(), result.value().test_loss);
+        for (size_t i = 0; i < result.value().val_losses.size(); ++i) {
+            print(MES::_inf, "  Epoch {}: val_loss={:.6f}",
+                result.value().val_epochs[i], result.value().val_losses[i]);
+        }
     }
 }
 

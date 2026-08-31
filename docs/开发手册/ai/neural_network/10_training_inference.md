@@ -39,7 +39,7 @@
 ### DataLoader / Dataset（`data/dataset.h`）
 
 - `Sample{ input, target }`、`Batch{ inputs, targets }` 基础数据结构。
-- `Dataset`（`size()` / `get(index)`）抽象 + `supports_visualization()` 虚方法（默认 false，DetectDataset override 返回 true）。
+- `Dataset`（`size()` / `get(index)`）抽象 + `supports_visualization()` 虚方法（默认 false，DetectDataset override 返回 true）+ `indices_by_split(split)` 虚方法（默认返回空，DetectDataset override 按 split 字段过滤索引）。
 - `DataLoader(batch_size, shuffle, seed)`：`load_batches(ds)` 依批划分全数据集，可选打乱与增强。
 
 ### NdjsonDataset（`data/ndjson_dataset.h`）
@@ -132,9 +132,9 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 
 | 结构 | 说明 |
 |------|------|
-| `TrainConfig` | DAG 训练配置（epochs/batch_size/optimizer/lr_scheduler/assigner/NMS/可视化 等） |
+| `TrainConfig` | DAG 训练配置（epochs/batch_size/optimizer/lr_scheduler/assigner/NMS/可视化/验证 等） |
 | `NMSConfig` | NMS 配置（conf_threshold/iou_threshold/max_detections） |
-| `TrainResult` | 训练结果（final_loss + 每 epoch 损失序列 + val_losses/val_epochs/test_loss） |
+| `TrainResult` | 训练结果（final_loss + losses + val_losses/val_epochs + test_loss） |
 
 **TrainConfig 关键字段**：
 
@@ -156,13 +156,13 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 | `visualize` | bool | false | 是否在训练中可视化预览（需数据集支持） |
 | `visualize_every` | int | 1 | 每 N epoch 可视化一次（0 关闭） |
 | `visualize_count` | int | 4 | 每次可视化几张图（0 全部） |
-| `val_interval` | int | 0 | 每 N epoch 做一次 val 推理可视化（0=关闭） |
+| `val_interval` | int | 0 | 每 N epoch 做一次 val 评估（0=关闭） |
 | `val_samples` | int | 4 | val 随机抽样数（0=全部 val） |
-| `val_conf` | float | 0.25 | val 推理置信度阈值 |
+| `val_conf` | float | 0.25 | val 推理置信度阈值（仅检测数据集可视化用） |
 | `test_on_finish` | bool | false | 训练结束后自动跑 test 评估 |
 | `test_samples` | int | 0 | test 抽样数（0=全部） |
-| `test_conf` | float | 0.25 | test 推理置信度阈值 |
-| `vis_dir` | string | "" | 可视化保存目录（空=默认 `<dataset_root>/vis/`） |
+| `test_conf` | float | 0.25 | test 推理置信度阈值（仅检测数据集可视化用） |
+| `vis_dir` | string | "" | 可视化保存目录（空=不保存；检测数据集可从 COCO 路径推导） |
 
 ### 使用示例
 
@@ -197,7 +197,36 @@ train_cfg.visualize_every = 5;     // 每 5 epoch 保存预览
 
 // 6. 训练
 auto result = trainer.run(ds.value(), train_cfg).value();
+// result.val_losses  → 每个验证间隔的 val 平均损失
+// result.val_epochs  → 对应的 epoch 编号（1-based）
+// result.test_loss   → 训练结束后 test 集平均损失（未评估为 0）
 ```
+
+### 验证与测试评估
+
+`DAGTrainer` 支持训练中验证和训练后测试，通过 `Dataset` 基类的 `indices_by_split` 统一接口获取划分索引：
+
+- **验证（val）**：`val_interval > 0` 时，每 N epoch 从 val split 抽样，计算 `val_loss`（纯推理 no_grad，不更新参数）；val 为空时自动回退到 train split。检测数据集额外生成推理可视化图（GT 框绿 + 预测框红）。
+- **测试（test）**：`test_on_finish = true` 时，训练结束后从 test split 全量/抽样评估 `test_loss`；test 为空时回退到 train split。检测数据集额外生成推理可视化图。
+
+```cpp
+training::TrainConfig cfg;
+cfg.val_interval = 5;       // 每 5 epoch 验证
+cfg.val_samples = 4;         // 随机抽 4 张
+cfg.test_on_finish = true;   // 训练后评估 test
+cfg.vis_dir = "output/vis";  // 可视化保存目录
+
+auto result = trainer.run(dataset, cfg);
+for (size_t i = 0; i < result.val_losses.size(); ++i) {
+    std::cout << "Epoch " << result.val_epochs[i]
+              << " val_loss=" << result.val_losses[i] << std::endl;
+}
+std::cout << "test_loss=" << result.test_loss << std::endl;
+```
+
+**通用评估路径**：`evaluate_loss()` 走 `Dataset` 基类统一接口（`get(index)` + `loss_fn_->compute()`），不特化具体数据集类型，适用于任何可计算损失的数据集。
+
+**可视化路径**：仅 `DetectDataset` 支持（`dynamic_cast` 安全跳过），通过 `PostProcessorRegistry` 解码 + `draw_inference_preview` 拼图保存。
 
 ## YOLOv8 损失函数
 
