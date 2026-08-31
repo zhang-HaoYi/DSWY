@@ -384,9 +384,9 @@ float Yolov8Loss::compute_loss_impl(
                     reg_dist[r] = (idx < pred_size) ? pred_data[idx] : 0.0f;
                 }
                 auto decoded = operators::DetectHeadOperator::dfl_decode(reg_dist, reg_max_);
-                // DFL 输出为「格单位·锚点相对 ltrb」→ ×stride 得像素偏移 → 绝对像素 ltrb
-                const float l_px = decoded[0] * stride, t_px = decoded[1] * stride;
-                const float r_px = decoded[2] * stride, b_px = decoded[3] * stride;
+                // DFL 输出为「像素·锚点相对 ltrb」，量级与 DFL 真值匹配（回归语义，非格单位）
+                const float l_px = decoded[0], t_px = decoded[1];
+                const float r_px = decoded[2], b_px = decoded[3];
                 a.bbox[0] = a.cx - l_px;   // 左
                 a.bbox[1] = a.cy - t_px;   // 上
                 a.bbox[2] = a.cx + r_px;   // 右
@@ -487,9 +487,7 @@ float Yolov8Loss::compute_loss_impl(
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
             }
-            // ── DFL 真值损失：目标为「格单位·锚点相对 ltrb」，与推理解码同约定 ──
-            const float stride = (a.scale_idx >= 0 && a.scale_idx < (int)scale_sizes_.size())
-                ? S_px / (float)scale_sizes_[a.scale_idx].first : 8.0f;
+            // ── DFL 真值损失：目标为「像素·锚点相对 ltrb」，与推理解码同约定 ──
             size_t chw = static_cast<size_t>(scale_sizes_[a.scale_idx].first) *
                          scale_sizes_[a.scale_idx].second;
             core::aligned_vector<float> reg_dist2(static_cast<size_t>(reg_max_ * 4));
@@ -497,8 +495,8 @@ float Yolov8Loss::compute_loss_impl(
                 size_t ridx = a.reg_off + static_cast<size_t>(r) * chw;
                 reg_dist2[r] = (ridx < pred_size) ? pred_data[ridx] : 0.0f;
             }
-            float dfl_gt2[4] = { (a.cx - tb.l)/stride, (a.cy - tb.t)/stride,
-                                 (tb.r - a.cx)/stride, (tb.b - a.cy)/stride };
+            float dfl_gt2[4] = { a.cx - tb.l, a.cy - tb.t,
+                                 tb.r - a.cx, tb.b - a.cy };
             float dg2[64];
             for (int coord = 0; coord < 4; ++coord) {
                 float target_pos = std::max(0.0f, std::min(static_cast<float>(reg_max_ - 1),
@@ -581,9 +579,9 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                     reg_dist[r] = (idx < pred_size) ? pred_data[idx] : 0.0f;
                 }
                 auto decoded = operators::DetectHeadOperator::dfl_decode(reg_dist, reg_max_);
-                // DFL 输出为「格单位·锚点相对 ltrb」→ ×stride 得像素偏移 → 绝对像素 ltrb
-                const float l_px = decoded[0] * stride, t_px = decoded[1] * stride;
-                const float r_px = decoded[2] * stride, b_px = decoded[3] * stride;
+                // DFL 输出为「像素·锚点相对 ltrb」，量级与 DFL 真值匹配（回归语义，非格单位）
+                const float l_px = decoded[0], t_px = decoded[1];
+                const float r_px = decoded[2], b_px = decoded[3];
                 a.bbox[0] = a.cx - l_px;   // 左
                 a.bbox[1] = a.cy - t_px;   // 上
                 a.bbox[2] = a.cx + r_px;   // 右
@@ -692,17 +690,15 @@ float Yolov8Loss::compute_loss_impl_with_grad(
             float d_abs_l, d_abs_t, d_abs_r, d_abs_b;
             bbox_ltrb_to_cxcywh_backward(d_cx, d_cy, d_w, d_h, d_abs_l, d_abs_t, d_abs_r, d_abs_b);
 
-            // DFL 反向：绝对 ltrb → 格单位锚点相对 (dec) → reg 分布
-            const float stride = (a.scale_idx >= 0 && a.scale_idx < (int)scale_sizes_.size())
-                ? S_px / (float)scale_sizes_[a.scale_idx].first : 8.0f;
+            // DFL 反向：绝对 ltrb → 锚点相对（像素）→ reg 分布
             core::aligned_vector<float> reg_dist(static_cast<size_t>(reg_max_*4));
             for (int r = 0; r < reg_max_*4; ++r) {
                 size_t idx = a.reg_off + static_cast<size_t>(r)*H_W;
                 reg_dist[r] = (idx < pred_size) ? pred_data[idx] : 0.0f;
             }
-            // abs_l = anchor_cx - dec_l*stride ⇒ d_dec_l = -d_abs_l*stride；右/下为 +stride
-            const float d_dec[4] = { -d_abs_l*stride, -d_abs_t*stride,
-                                      d_abs_r*stride,  d_abs_b*stride };
+            // abs_l = anchor_cx - dec_l（像素）⇒ d_dec_l = -d_abs_l；右/下为 +d_abs
+            const float d_dec[4] = { -d_abs_l, -d_abs_t,
+                                      d_abs_r,  d_abs_b };
             for (int coord = 0; coord < 4; ++coord) {
                 float d_reg[64];
                 dfl_backward(reg_dist.data() + coord*reg_max_, reg_max_, d_dec[coord], d_reg);
@@ -727,8 +723,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
             }
 
             // ── DFL 真值损失 + 梯度：目标为「格单位·锚点相对 ltrb」，与推理解码同约定 ──
-            float dfl_gt[4] = { (a.cx - tb.l)/stride, (a.cy - tb.t)/stride,
-                                (tb.r - a.cx)/stride, (tb.b - a.cy)/stride };
+            float dfl_gt[4] = { a.cx - tb.l, a.cy - tb.t,
+                                tb.r - a.cx, tb.b - a.cy };
             for (int coord = 0; coord < 4; ++coord) {
                 float target_pos = std::max(0.0f, std::min(static_cast<float>(reg_max_ - 1),
                                                            dfl_gt[coord]));

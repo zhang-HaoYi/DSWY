@@ -6,6 +6,22 @@
 **更新日期**: 2026-08-29
 
 ---
+
+## [Unreleased] - 2026-08-31
+
+### 🐛 neural_network：DFL 回归单位由「格单位」回退为「像素单位」，修复回归收敛缓慢
+
+**Fixed**
+
+- **DFL 回归单位回退为像素**（`src/AI/neural_network/loss/yolov8_loss.cpp` + `inference/post_processor.cpp`）：decode、`dfl_gt` 目标、`d_dec` 反传链去掉 `×stride`/`÷stride`，DFL 分布直接学「像素·锚点相对 ltrb」（绝对 ltrb = anchor ± dec）；→ 原因：格单位使 CIoU→DFL 反传 reg 梯度被放大 stride（8~32）倍、与 DFL 真值量级失衡导致回归几乎不收敛（30 轮 loss 仅 22→14.8）；回退像素后回归学习效率恢复。
+- **权重初始化修复**（`src/AI/neural_network/training/dag_trainer.cpp`）：检测头/主干权重随机初始化生效，前向输出不再全 0（此前 `regraw` 全 0 致回归无信号）。
+- **训练验证拉到 30 轮**（`tests/ai/neural_network/test_yolov8_real_train.cpp`）：`train_cfg.epochs=30`。
+- **内部坐标 ltrb 不变**：`target`/`Detection` 画布系归一化 ltrb、anchor `(grid+0.5)*stride` 等约定全部保留，仅 DFL 内部单位语义改回像素。
+
+**验证**：Release `test_yolov8_real_train` 30 轮 loss 22.85→8.68（val@30 8.67，10 轮即 14.1）。
+
+---
+
 ## [Unreleased] - 2026-08-31
 
 ### 🎯 neural_network：检测坐标统一为 ltrb 后测试全部对齐并全绿

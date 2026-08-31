@@ -362,15 +362,16 @@ public:
                         auto bbox = operators::DetectHeadOperator::dfl_decode(dist, reg_max);
 
                         // 网格坐标 → 图像坐标（锚点统一 (grid+0.5)*stride，与训练一致；
-                        // DFL 输出为「格单位·锚点相对 ltrb」，×stride 得像素偏移）
+                        // DFL 输出为「像素·锚点相对 ltrb」，直接与锚点合成绝对像素 ltrb）
                         size_t col = j % W;
                         size_t row = j / W;
                         const float acx = (static_cast<float>(col) + 0.5f) * stride_w;
                         const float acy = (static_cast<float>(row) + 0.5f) * stride_h;
-                        float l = acx - bbox[0] * stride_w;
-                        float t = acy - bbox[1] * stride_h;
-                        float r = acx + bbox[2] * stride_w;
-                        float b = acy + bbox[3] * stride_h;
+                        // DFL 输出为「像素·锚点相对 ltrb」，与训练同语义
+                        float l = acx - bbox[0];
+                        float t = acy - bbox[1];
+                        float r = acx + bbox[2];
+                        float b = acy + bbox[3];
 
                         sample_dets.push_back({l, t, r, b, best_c, best_score});
                     }
