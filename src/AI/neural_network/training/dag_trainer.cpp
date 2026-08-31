@@ -212,6 +212,21 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         yl->setup(p);
     }
 
+    // ── 权重初始化（根因修复） ──
+    // DAGBuilder/DAGTrainer 构建网络时，各算子 setup() 仅分配结构参数，不会填随机权重；
+    // Tensor(shape) 默认全 0，导致 conv2d/c2f/sppf/detect 头权重恒 0 → backbone 输出全 0
+    // → 检测头输入全 0 → DFL 恒 uniform，回归损失无法下降。此处训练前统一随机初始化。
+    {
+        std::mt19937 init_rng(static_cast<unsigned>(cfg.seed));
+        for (auto& op : operators) {
+            auto ir = op->init_params(init_rng);
+            if (!ir.ok()) {
+                result.message = "DAGTrainer::run: 权重初始化失败（" + ir.message() + "）";
+                return mylib::result<TrainResult>::success(std::move(result));
+            }
+        }
+    }
+
     // ── 创建 Optimizer ──
     OptimizerConfig ocfg;
     ocfg.kind = resolve_optimizer_kind(cfg.optimizer);

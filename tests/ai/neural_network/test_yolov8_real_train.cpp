@@ -105,7 +105,7 @@ DEBUG_TEST_F(yolov8_real_train_fixture, build_dag_trainer) {
     DEBUG_EXPECT_TRUE(build_result.ok());
 }
 
-// ── 测试 4: YOLOv8n 完整模型训练 10 epoch ──
+// ── 测试 4: YOLOv8n 完整模型训练 30 epoch ──
 DEBUG_TEST_F(yolov8_real_train_fixture, train_1_epoch) {
     auto ds = AI::neural_network::registry::DatasetRegistry::create(dataset_config);
     DEBUG_EXPECT_TRUE(ds.ok());
@@ -131,7 +131,7 @@ DEBUG_TEST_F(yolov8_real_train_fixture, train_1_epoch) {
     }
 
     AI::neural_network::training::TrainConfig train_cfg;
-    train_cfg.epochs = 10;
+    train_cfg.epochs = 30;
     train_cfg.batch_size = 1;
     train_cfg.log_every = 1;
     train_cfg.learning_rate = 0.01f;
@@ -150,7 +150,7 @@ DEBUG_TEST_F(yolov8_real_train_fixture, train_1_epoch) {
     train_cfg.test_on_finish = true;
     train_cfg.test_samples = 0;
 
-    print(MES::_inf, "开始 YOLOv8n 10 轮训练（warmup=3, cosine, lr={}→{}）...",
+    print(MES::_inf, "开始 YOLOv8n 30 轮训练（warmup=3, cosine, lr={}→{}）...",
         train_cfg.warmup_lr, train_cfg.final_lr);
     auto t0 = std::chrono::steady_clock::now();
     auto result = trainer.run(*ds.value(), train_cfg);
