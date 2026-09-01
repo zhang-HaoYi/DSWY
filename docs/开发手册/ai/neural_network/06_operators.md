@@ -654,3 +654,36 @@ static MyCustomRegistrar registrar;
     ]
 }
 ```
+
+## GPU 算子（2026-09-01）
+
+### 概述
+
+首批 5 个算子支持 GPU 快路径，基于 RHI compute shader dispatcher 实现。遵循**设备一致性 + 最少传输**原则：同链零传输、跨边界 ≤1 次上传、GPU 不可用/超显存预算静默回退 CPU。
+
+### 架构
+
+- `OperatorBase` 仅新增默认回退钩子 `supports_gpu()`（默认 false）与 `forward_device()`（默认回退 forward）
+- GPU 核经独立 `GpuOperator` 基类承载（多继承 `OperatorBase + GpuOperator`），不污染算子抽象层
+- GLSL 约束：`【约束】uniform必须命名为push_constant_1_N，全部为int类型`
+
+### 已 GPU 化算子
+
+| 算子 | forward | backward | shader 文件 |
+|------|---------|----------|-------------|
+| 激活（ReLU/Sigmoid/Tanh/LeakyReLU） | `elementwise_shader.h` | `elementwise_shader.h`（backward） | `elementwise_shader.h` |
+| Pooling（Max/Avg，限 2×2/stride2/偶数 H/W） | `pooling_shader.h` | CPU 回退 | `pooling_shader.h` |
+| Dense 全连接 | `dense_shader.h` | `dense_shader.h`（grad_input/weights/bias） | `dense_shader.h` |
+| BatchNorm 批归一化 | `batch_norm_shader.h`（训练态 2-pass） | `batch_norm_shader.h`（backward） | `batch_norm_shader.h` |
+| Conv2d 卷积（直卷） | `conv2d_shader.h` | `conv2d_shader.h`（grad_input/weights/bias） | `conv2d_shader.h` |
+
+### 接入方式
+
+- `DAGTrainer::forward_once`：device=RHI 时逐层调 `forward_device`，失败回退 CPU
+- `DAGTrainer::backward_once`：device=RHI 时尝试 GPU backward（激活/Dense/Conv2d/BN），失败回退 CPU
+- `InferenceEngine::forward`：线性链模式 GPU 前向路径
+- `InferenceEngine::execute_dag_forward_`：DAG 模式 GPU 前向路径
+
+### 对拍验证
+
+14 项 GPU 对拍全通过（max_diff < 5e-7）；CPU 回归 batch_train PASSED。

@@ -27,12 +27,25 @@
 AI/neural_network/
 ├── core/                        # 核心接口
 │   ├── tensor.h                 # 张量（aligned_vector<float> 动态对齐存储，含 grad_、reshape/flatten、逐元素/归约运算）
-│   ├── operator.h               # 算子基类（有状态可训练契约）
+│   ├── operator.h               # 算子基类（有状态可训练契约 + GPU 钩子 supports_gpu/forward_device）
 │   ├── network.h                # 网络接口
 │   ├── loss.h                   # 损失函数基类（含 format_loss）
 │   ├── config.h                 # 配置结构（含 connections + input_index）
 │   ├── aligned_allocator.h      # 运行时动态对齐分配器（AVX-512=64B / AVX2=32B / SSE=16B）
 │   └── gemm.h / cpu_dispatch.h  # GEMM 实现与 CPU 指令集自动路由（纯运行时，无条件编译）
+├── compute/                     # GPU 计算基础设施
+│   ├── compute_device.h         # enum compute_device { CPU, RHI }
+│   └── compute_context.h        # 单例：RHI 后端自动最优/上传读回/显存预算大图保护
+├── gpu/                         # GPU 算子层
+│   ├── gpu_tensor.h             # 显存缓冲 + 主机镜像 + LayoutKind 布局标记
+│   ├── compute_io.h             # 设备感知 IO（ComputeInput/ComputeOutput）
+│   ├── gpu_operator.h           # GPU 算子基类（forward_device + backward_device + 内嵌分发）
+│   └── shaders/                 # GLSL 430 compute shader（独立文件，不写入弃用 compute_shader.h）
+│       ├── elementwise_shader.h # 激活 forward + backward
+│       ├── pooling_shader.h     # 池化 2×2 forward
+│       ├── dense_shader.h       # 全连接 forward + backward（4 shader）
+│       ├── batch_norm_shader.h  # BN stats + output + backward（3 shader）
+│       └── conv2d_shader.h      # 卷积 forward + backward（4 shader）
 ├── basic/
 │   ├── parameter.h              # 可训练参数容器（权重 + 梯度）
 │   └── basic_network.h          # 基础网络实现
@@ -42,13 +55,13 @@ AI/neural_network/
 │   ├── assigner_registry.h      # 目标分配器注册表
 │   ├── optimizer_registry.h     # 优化器注册表
 │   └── dataset_registry.h       # 数据集注册表（[type]+fallback 回退，coco/ndjson 静态注册）
-├── operators/                   # 算子实现
-│   ├── conv2d_operator.h        # 卷积（im2col + gemm）
-│   ├── batch_norm_operator.h    # 批归一化（3D/2D 自适应）
-│   ├── dense_operator.h         # 全连接
-│   ├── activation_operator.h    # ReLU/Sigmoid/Tanh/LeakyReLU
+├── operators/                   # 算子实现（激活/池化/Dense/BN/Conv2d 继承 GpuOperator）
+│   ├── conv2d_operator.h        # 卷积（im2col + gemm + GPU forward/backward）
+│   ├── batch_norm_operator.h    # 批归一化（3D/2D 自适应 + GPU forward/backward）
+│   ├── dense_operator.h         # 全连接（GPU forward/backward）
+│   ├── activation_operator.h    # ReLU/Sigmoid/Tanh/LeakyReLU（GPU forward/backward）
 │   ├── silu_operator.h          # SiLU（YOLOv8 backbone 用）
-│   ├── pooling_operator.h       # MaxPool/AvgPool
+│   ├── pooling_operator.h       # MaxPool/AvgPool（GPU forward）
 │   ├── upsample_operator.h      # 上采样（nearest/bilinear）
 │   ├── concat_operator.h        # 通道拼接（多输入 forward_multi/backward_multi）
 │   ├── composite_operator.h     # 复合算子基类
@@ -61,11 +74,11 @@ AI/neural_network/
 ├── config/                      # 配置解析 + YOLOv8 预设
 │   ├── config_parser.h          # JSON 配置解析（含 connections 验证）
 │   └── yolov8_presets.h         # YOLOv8n/s/m/l/x 五种规模预设配置
-├── training/                    # 训练框架
+├── training/                    # 训练框架（GPU 前向/反向接入）
 │   ├── optimizer.h              # SGD / Adam / AdamW
 │   ├── lr_scheduler.h           # Step / Cosine / Exponential
 │   ├── trainer.h                # 线性链训练器
-│   ├── dag_trainer.h            # DAG 训练器（按 connections 拓扑执行 + 日志 + 耗时 + val/test 纯推理评估）
+│   ├── dag_trainer.h            # DAG 训练器（GPU forward/backward 接入 + 命令批录）
 │   └── assigner.h               # 目标分配器基类 + TaskAlignedAssigner
 ├── data/                        # 数据加载
 │   ├── dataset.h                # Dataset / Sample / Batch / DataLoader（含 indices_by_split 统一划分接口）
@@ -74,7 +87,7 @@ AI/neural_network/
 │   ├── ndjson_converter.h       # NDJSON → COCO 格式转换
 │   └── dataset_registry.h       # 配置驱动数据集注册（见 registry/）
 ├── inference/
-│   ├── inference_engine.h       # 推理引擎（线性链 + DAG 模式 + DFL decode + NMS + InferenceResult 统一返回 + predict/predict_batch）
+│   ├── inference_engine.h       # 推理引擎（GPU forward 接入 + 线性链 + DAG 模式 + DFL decode + NMS）
 │   └── post_processor.h         # PostProcessor 抽象 + PostProcessorRegistry（none/classify_softmax_topk/detect_dfl_nms 可插拔解码）
 ├── runtime/                     # 运行时
 │   ├── runtime_scheduler.h      # DAG 并发调度器
@@ -86,15 +99,22 @@ AI/neural_network/
     └── checkpoint_io.h          # JSON / YAML / ONNX 三格式检查点
 ```
 
-## GPU 算子（首批，2026-09-01）
+## GPU 算子（2026-09-01，首批 5 算子 forward + backward 全部完成）
 
 基于 RHI 计算着色器的 GPU 算子构建，遵循**布局(Layout)约束**（GPU buffer/shader 排布随 `LayoutKind` 而定）与**设备一致性 + 最少传输**（同链零传输、跨边界 ≤1 次上传、GPU 不可用/超显存预算静默回退 CPU）：
 
 - **基础设施**：`compute/`（`compute_device` 枚举 + `compute_context` 单例：RHI 后端自动最优 DX12→GL、上传/读回、显存预算大图保护、CPU/GPU 对拍开关）+ `gpu/`（`gpu_tensor` 含布局标记 / `ComputeInput/ComputeOutput` 设备感知 IO / `GpuOperator` 内嵌分发基类）
 - **算子抽象**：`OperatorBase` 仅新增默认回退钩子 `supports_gpu()`（默认 false）与 `forward_device()`（默认回退 forward），GPU 核经独立 `GpuOperator` 承载，不污染抽象层
 - **设备接入**：计算设备只入训练/推理结构体（`TrainConfig.device`、`InferenceEngine::set_device`），不进入 NetworkConfig；`dag_trainer`/`inference_engine` 下发设备到算子
-- **已 GPU 化**：激活算子（ReLU/Sigmoid/Tanh/LeakyReLU）、Pooling（Max/Avg，限 2×2/stride2/偶数 H/W，否则回退 CPU）前向核 + 独立 GLSL shader（`gpu/shaders/`，不写入弃用 compute_shader.h）
-- **待续**：Conv2d/Dense/BN GPU 核、端到端 GPU 训练接入 + 命令批录
+- **已 GPU 化（forward + backward）**：
+  - 激活算子（ReLU/Sigmoid/Tanh/LeakyReLU）— `elementwise_shader.h`（forward + backward）
+  - Pooling（Max/Avg，限 2×2/stride2/偶数 H/W，否则回退 CPU）— `pooling_shader.h`（forward）
+  - Dense 全连接 — `dense_shader.h`（forward + grad_input/grad_weights/grad_bias）
+  - BatchNorm 批归一化 — `batch_norm_shader.h`（batch_stats_forward + bn_output + backward）
+  - Conv2d 卷积 — `conv2d_shader.h`（forward direct + grad_input/grad_weights/grad_bias）
+- **端到端接入**：`DAGTrainer::forward_once` 与 `InferenceEngine::forward`/`execute_dag_forward_` 在 device=RHI 时逐层调 `forward_device`；`DAGTrainer::backward_once` 在 device=RHI 时尝试 GPU backward（激活/Dense/Conv2d/BN），失败自动回退 CPU
+- **GLSL 约束**：`【约束】uniform必须命名为push_constant_1_N，全部为int类型`（旧框架硬约束）
+- **对拍验证**：14 项 GPU 对拍全通过（max_diff < 5e-7）；CPU 回归 batch_train PASSED
 
 详见设计 spec：`docs/compose/specs/2026-09-01-neural-network-gpu-operators.md`。
 
