@@ -113,6 +113,7 @@ AI/neural_network/
   - BatchNorm 批归一化 — `batch_norm_shader.h`（batch_stats_forward + bn_output + backward）
   - Conv2d 卷积 — `conv2d_shader.h`（forward direct + grad_input/grad_weights/grad_bias）
 - **端到端接入**：`DAGTrainer::forward_once` 与 `InferenceEngine::forward`/`execute_dag_forward_` 在 device=RHI 时逐层调 `forward_device`；`DAGTrainer::backward_once` 在 device=RHI 时尝试 GPU backward（激活/Dense/Conv2d/BN），失败自动回退 CPU
+- **最少传输架构**：TensorRouter 支持 ComputeOutput（GPU/CPU 混合），GPU 链内数据常驻显存，仅跨设备边界传输（GPU→GPU 零传输、CPU→GPU 1 次上传、GPU→CPU 1 次下载）
 - **GLSL 约束**：`【约束】uniform必须命名为push_constant_1_N，全部为int类型`（旧框架硬约束）
 - **对拍验证**：14 项 GPU 对拍全通过（max_diff < 5e-7）；CPU 回归 batch_train PASSED
 
