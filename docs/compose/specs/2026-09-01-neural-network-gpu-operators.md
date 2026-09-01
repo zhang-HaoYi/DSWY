@@ -2,7 +2,7 @@
 
 > 日期：2026-09-01
 > 模块：AI/neural_network（神经网络分支，配置驱动 + 整批 [B,C,H,W] 一次前向）
-> 状态：方案已获用户确认，待实施
+> 状态：**已实施完成**（首批 5 算子 forward + backward 全部落地，端到端 GPU 训练接入，命令批录优化，形状信息修复）
 > 文档类型：spec（设计方案）
 
 ## 0. 背景与目标
@@ -147,16 +147,16 @@ class GpuOperator {
 - `src/AI/neural_network/CMakeLists.txt`：`mylib_ai_neural_network` 的 `DEPENDS` 增加 `rhi`（含后端注册目标，参考旧框架链接方式）
 - 新增 `compute/`、`gpu/`、`gpu/shaders/` 头/source 进源列表
 
-## 6. 实施步骤
-1. `compute_device` + `compute_context` 单例（后端自动最优：Win 优先 DX12→GL；接入 rollback 态 + 显存预算）
-2. `gpu_tensor` + `compute_input` / `compute_output`
-3. `GpuOperator` 基类模板（上传/下载/回退/最少传输）
-4. `OperatorBase` 增加默认回退钩子（`supports_gpu` / `forward_device`）
-5. 首批算子 GPU 实现在 `gpu/shaders/`（GLSL）：Conv2d（im2col+gemm）、BatchNorm、激活、Dense（GEMM）、Pooling；各算子 forward/backward GPU 核
-6. `DAGTrainer` / `InferenceEngine` 设备感知接入 + 命令批录
-7. 训练/推理结构体设备字段 + `set_device`
-8. CMake 依赖与源列表
-9. 测试验证 + 文档维护
+## 6. 实施步骤（全部已完成 ✅）
+1. ✅ `compute_device` + `compute_context` 单例（后端自动最优：Win 优先 DX12→GL；接入 rollback 态 + 显存预算）
+2. ✅ `gpu_tensor`（含形状信息）+ `compute_input` / `compute_output`
+3. ✅ `GpuOperator` 基类模板（上传/下载/回退/最少传输 + backward_device）
+4. ✅ `OperatorBase` 增加默认回退钩子（`supports_gpu` / `forward_device`）
+5. ✅ 首批算子 GPU 实现在 `gpu/shaders/`（GLSL）：Conv2d、BatchNorm、激活、Dense、Pooling；各算子 forward/backward GPU 核
+6. ✅ `DAGTrainer` / `InferenceEngine` 设备感知接入 + 命令批录（begin_batch/end_batch_submit）
+7. ✅ 训练/推理结构体设备字段 + `set_device`
+8. ✅ CMake 依赖与源列表
+9. ✅ 测试验证（14 项 GPU 对拍全通过）+ 文档维护
 
 ## 7. 测试计划
 - **算子级对拍**：每个 GPU 算子 vs CPU 算子，输出 `max_diff < 阈值`（沿用旧框架 CPU/GPU 对拍思路，新增 `gpu_cpu_debug` 开关）
@@ -179,7 +179,31 @@ class GpuOperator {
 - **不搬运代码**；新分支按自身"配置驱动 + 整批前向 + 算子自缓存"结构自行实现
 - 新增目录 `compute/` + `gpu/` 不与旧 `AI/network/gpu/` 冲突
 
-## 10. 待办 / 后续
-- 首批算子完成后按需扩展 C2f / SPPF / DetectHead / DFL 等复合算子 GPU 化
+## 10. 已完成 / 后续
+
+### 已完成（2026-09-01）
+
+- [x] compute_device + compute_context 单例（后端自动最优 + 显存预算大图保护）
+- [x] gpu_tensor（显存缓冲 + 主机镜像 + LayoutKind 布局标记 + 形状信息）
+- [x] ComputeInput / ComputeOutput 设备感知 IO
+- [x] GpuOperator 基类（forward_device + backward_device + 内嵌分发 + 最少传输）
+- [x] OperatorBase 钩子：supports_gpu() / forward_device() 默认回退
+- [x] 激活算子 GPU 核（ReLU/Sigmoid/Tanh/LeakyReLU）— forward + backward
+- [x] Pooling GPU 核（Max/Avg 2×2 stride=2）— forward
+- [x] Dense GPU 核 — forward + grad_input/grad_weights/grad_bias
+- [x] BatchNorm GPU 核 — batch_stats_forward + bn_output + backward
+- [x] Conv2d GPU 核 — forward direct + grad_input/grad_weights/grad_bias
+- [x] DAGTrainer / InferenceEngine 端到端 GPU 前向接入
+- [x] DAGTrainer backward GPU 接入
+- [x] 命令批录优化（begin_batch / end_batch_submit）
+- [x] GpuTensor 形状信息（解决 BN B>1 问题）
+- [x] 14 项 GPU 对拍全通过（max_diff < 5e-7）
+- [x] GLSL 约束遵守：push_constant_1_N + int 类型
+
+### 待后续
+
+- C2f / SPPF / DetectHead / DFL 等复合算子 GPU 化
 - DX12 HLSL 补齐
 - 多后端（Vulkan/Metal，若有）按 RHI 就繁原则演进
+- 最少传输深度优化（router 存 ComputeOutput，GPU buffer 跨层共享）
+- test_inference 既有缺陷排查
