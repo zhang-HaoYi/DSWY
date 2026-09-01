@@ -399,6 +399,25 @@ target_compile_options(test_gpu_pooling PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigob
 add_test(NAME test_gpu_pooling COMMAND test_gpu_pooling)
 
 # ------------------------------------------------------------------------------
+# 全连接算子 GPU/CPU 数值对拍
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_dense
+    SOURCES test_gpu_dense.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_dense PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_dense PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_dense PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_dense COMMAND test_gpu_dense)
+
+# ------------------------------------------------------------------------------
 #  YOLOv8 端到端测试（ConfigParser + DAGBuilder + TensorRouter + DAGTrainer + InferenceEngine）
 # ------------------------------------------------------------------------------
 mylib_add_executable(

@@ -12,6 +12,8 @@
 
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/gpu/shaders/dense_shader.h"
 
 #include <cmath>
 #include <any>
@@ -202,6 +204,113 @@ mylib::result<std::string> DenseOperator::serialize() const {
 
 mylib::result<void> DenseOperator::deserialize(const std::string& /*data*/) {
     return mylib::result<void>::success();
+}
+
+// ── GPU 快路径 ──
+
+bool DenseOperator::gpu_kernel_supported() const {
+    return true;
+}
+
+// GPU 核：Dense forward Y = X * W^T + bias
+// 输入已持 GPU 缓冲，输出保持在 GPU（不下载）
+mylib::result<gpu::GpuTensor> DenseOperator::forward_gpu_impl(
+    const gpu::GpuTensor& input) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    // 分配输出 GPU 缓冲 [batch, out_features]
+    gpu::GpuTensor out;
+    size_t batch = input.element_count() / in_features_;
+    if (!ctx.allocate_gpu_tensor(out, batch * out_features_, input.layout())) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    // 上传权重和偏置到 GPU（每次 forward 上传，简单但正确）
+    gpu::GpuTensor gpu_weight;
+    if (!ctx.allocate_gpu_tensor(gpu_weight, weight_.value().size(), input.layout())) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    gpu_weight.set_host(weight_.value().values(), input.layout());
+    if (!ctx.upload_to_gpu(gpu_weight)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    gpu::GpuTensor gpu_bias;
+    if (!ctx.allocate_gpu_tensor(gpu_bias, bias_.value().size(), input.layout())) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    gpu_bias.set_host(bias_.value().values(), input.layout());
+    if (!ctx.upload_to_gpu(gpu_bias)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = gpu::shaders::k_dense_forward_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "dense_forward";
+    cfg.push_constants = {
+        static_cast<uint32_t>(batch),
+        static_cast<uint32_t>(out_features_),
+        static_cast<uint32_t>(in_features_)
+    };
+
+    auto* disp = ctx.dispatcher();
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},
+        {2, rhi::descriptor_type::storage_buffer, 1, 0},
+        {3, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "设置 Dense 着色器失败");
+    }
+    if (!disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "创建 Dense 描述符集失败");
+    }
+    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &gpu_weight.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &gpu_bias.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(3, &out.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(batch * out_features_), 1, 1);
+    if (!dr.success) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "Dense GPU 调度失败: " + dr.error_message);
+    }
+    return mylib::result<gpu::GpuTensor>::success(std::move(out));
+}
+
+// 设备感知入口
+mylib::result<gpu::ComputeOutput> DenseOperator::forward_device(
+    const gpu::ComputeInput& in) {
+    auto gout = gpu::GpuOperator::run_gpu_forward(in);
+    if (gout.ok()) {
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::gpu_result(gout.value(), in.layout));
+    }
+    if (!in.has_cpu()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error, "Dense GPU 回退缺少 CPU 输入");
+    }
+    auto r = forward(in.cpu);
+    if (!r.ok()) {
+        return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+    }
+    return mylib::result<gpu::ComputeOutput>::success(
+        gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
 } // namespace AI::neural_network::operators

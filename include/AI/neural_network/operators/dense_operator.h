@@ -12,14 +12,15 @@
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/basic/parameter.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
 
 #include <vector>
 #include <random>
 
 namespace AI::neural_network::operators {
 
-// 全连接算子
-class DenseOperator : public OperatorBase {
+// 全连接算子（具备 GPU 快路径）
+class DenseOperator : public OperatorBase, public gpu::GpuOperator {
 public:
     // 默认构造：参数为空，需经 setup 或带参构造设置结构
     DenseOperator();
@@ -50,6 +51,14 @@ public:
     // 序列化/反序列化（结构参数，不含权重——权重走参数接口）
     mylib::result<std::string> serialize() const override;
     mylib::result<void> deserialize(const std::string& data) override;
+
+    // ── GPU 快路径 ──
+    bool supports_gpu() const override { return true; }
+    mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
+
+protected:
+    bool gpu_kernel_supported() const override;
+    mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
 
     // 已配置结构参数访问
     size_t in_features() const { return in_features_; }
