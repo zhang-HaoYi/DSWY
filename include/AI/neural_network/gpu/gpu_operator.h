@@ -85,6 +85,17 @@ public:
     const GpuTensor& gpu_input_cache() const { return gpu_input_cache_; }
     const GpuTensor& gpu_output_cache() const { return gpu_output_cache_; }
 
+    // ── backward GPU 入口（与 forward_device 对称）──
+    // 输入 grad_output（CPU），输出 grad_input（CPU Tensor）
+    mylib::result<Tensor>
+    run_gpu_backward(const Tensor& grad_output) {
+        if (!gpu_enabled()) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::unavailable, "GPU backward 路径不可用");
+        }
+        return backward_gpu_impl(grad_output);
+    }
+
 protected:
     // 子类是否提供 GPU 核
     virtual bool gpu_kernel_supported() const { return false; }
@@ -94,6 +105,12 @@ protected:
     virtual mylib::result<GpuTensor> forward_gpu_impl(const GpuTensor& /*input*/) {
         return mylib::result<GpuTensor>::failure(
             mylib::error_code::unavailable, "算子无 GPU 核实现");
+    }
+
+    // 子类 GPU backward 核（默认不实现，回退 CPU）
+    virtual mylib::result<Tensor> backward_gpu_impl(const Tensor& /*grad_output*/) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, "算子无 GPU backward 核实现");
     }
 
     compute::compute_device device_ = compute::compute_device::CPU;  // 目标设备

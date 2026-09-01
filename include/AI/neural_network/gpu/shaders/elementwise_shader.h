@@ -41,4 +41,45 @@ void main() {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 激活函数逐元素反向着色器：dX = dY * activation_derivative(X)
+// ═══════════════════════════════════════════════════════════════════════════
+// binding: [0]=cached_input(前向输入), [1]=grad_output, [2]=grad_input
+// push_constants: [0]=n, [1]=act_type
+inline const char* k_elementwise_activation_backward_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer CachedInput { float x[]; };
+layout(std430, binding = 1) buffer GradOut     { float dy[]; };
+layout(std430, binding = 2) buffer GradIn      { float dx[]; };
+
+uniform int push_constant_1_0;  // n：元素总数
+uniform int push_constant_1_1;  // act：激活类型
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = x[i];
+    float g = dy[i];
+    float d = 0.0;
+    if (push_constant_1_1 == 0) {
+        // ReLU: d = v > 0 ? 1 : 0
+        d = v > 0.0 ? 1.0 : 0.0;
+    } else if (push_constant_1_1 == 1) {
+        // Sigmoid: d = s * (1 - s)，s = 1/(1+exp(-v))
+        float s = 1.0 / (1.0 + exp(-v));
+        d = s * (1.0 - s);
+    } else if (push_constant_1_1 == 2) {
+        // Tanh: d = 1 - t^2
+        float t = tanh(v);
+        d = 1.0 - t * t;
+    } else {
+        // LeakyReLU: d = v > 0 ? 1 : 0.01
+        d = v > 0.0 ? 1.0 : 0.01;
+    }
+    dx[i] = g * d;
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

@@ -365,21 +365,49 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     };
 
     // ── 复用步骤：按逆拓扑执行一次反向（整批或单样本梯度，由 grad_router[终端] 决定）──
+    // device=RHI 时尝试 GPU backward（仅单输入、有 backward_gpu_impl 的算子）
     auto backward_once = [&](const std::string& last_name) -> bool {
         for (int oi = static_cast<int>(operators.size()) - 1; oi >= 0; --oi) {
             const std::string& op_name = dag_state_->dag->operator_names[oi];
             auto& op = operators[oi];
             if (!dag_state_->grad_router.has(op_name)) continue;
             const Tensor& grad_in = dag_state_->grad_router.get(op_name);
+
+            // GPU backward 路径：单输入算子 + 设备=RHI + 算子有 GPU backward 核
+            auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+            if (use_gpu && deps.size() <= 1 && op->supports_gpu()) {
+                auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get());
+                if (gop) {
+                    auto gpu_bwd = gop->run_gpu_backward(grad_in);
+                    if (gpu_bwd.ok()) {
+                        // GPU backward 成功，结果已下载为 CPU Tensor
+                        auto grad_input = gpu_bwd.value();
+                        if (deps.size() == 1) {
+                            const std::string& upstream_name = deps[0];
+                            if (dag_state_->grad_router.has(upstream_name)) {
+                                auto add_r = dag_state_->grad_router.get(upstream_name).add(grad_input);
+                                if (add_r.ok()) {
+                                    dag_state_->grad_router.store(upstream_name, add_r.value());
+                                }
+                            } else {
+                                dag_state_->grad_router.store(upstream_name, grad_input);
+                            }
+                        }
+                        continue;
+                    }
+                    // GPU backward 失败 → 回退到 CPU
+                }
+            }
+
+            // CPU backward 路径
             auto multi_bwd = op->backward_multi(grad_in);
             if (!multi_bwd.ok()) {
                 result.message = "DAGTrainer::run: " + op_name + " 反向传播失败（" + multi_bwd.message() + "）";
                 return false;
             }
-            auto upstream_deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
-            size_t n_parts = std::min(multi_bwd.value().size(), upstream_deps.size());
+            size_t n_parts = std::min(multi_bwd.value().size(), deps.size());
             for (size_t pi = 0; pi < n_parts; ++pi) {
-                const std::string& upstream_name = upstream_deps[pi];
+                const std::string& upstream_name = deps[pi];
                 if (dag_state_->grad_router.has(upstream_name)) {
                     auto add_r = dag_state_->grad_router.get(upstream_name).add(multi_bwd.value()[pi]);
                     if (add_r.ok()) {

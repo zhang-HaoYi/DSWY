@@ -165,4 +165,81 @@ mylib::result<void> ActivationOperator::deserialize(const std::string& /*data*/)
     return mylib::result<void>::success();
 }
 
+// GPU backward：dX = dY * activation_derivative(X)
+// 输入 cached_input_（前向缓存）和 grad_output，输出 grad_input
+mylib::result<Tensor> ActivationOperator::backward_gpu_impl(const Tensor& grad_output) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    size_t n = grad_output.size();
+
+    // 上传 cached_input_ 和 grad_output 到 GPU
+    gpu::GpuTensor gpu_x, gpu_dy;
+    if (!ctx.allocate_gpu_tensor(gpu_x, n, LayoutKind::image) ||
+        !ctx.allocate_gpu_tensor(gpu_dy, n, LayoutKind::image)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 缓冲分配失败");
+    }
+    gpu_x.set_host(cached_input_.values(), LayoutKind::image);
+    gpu_dy.set_host(grad_output.values(), LayoutKind::image);
+    if (!ctx.upload_to_gpu(gpu_x) || !ctx.upload_to_gpu(gpu_dy)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 上传失败");
+    }
+
+    // 分配输出 grad_input
+    gpu::GpuTensor gpu_dx;
+    if (!ctx.allocate_gpu_tensor(gpu_dx, n, LayoutKind::image)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 输出分配失败");
+    }
+
+    auto* disp = ctx.dispatcher();
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = gpu::shaders::k_elementwise_activation_backward_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "activation_backward";
+    cfg.push_constants = {
+        static_cast<uint32_t>(n),
+        static_cast<uint32_t>(activation_type_)
+    };
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},
+        {2, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "设置 backward 着色器失败");
+    }
+    if (!disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "创建 backward 描述符集失败");
+    }
+    disp->bind_buffer(0, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(n), 1, 1);
+    if (!dr.success) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 调度失败: " + dr.error_message);
+    }
+
+    // 下载 grad_input
+    if (!ctx.download_from_gpu(gpu_dx)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 下载失败");
+    }
+
+    Tensor result(grad_output.shape());
+    std::copy(gpu_dx.host_data().begin(), gpu_dx.host_data().end(), result.data());
+    return mylib::result<Tensor>::success(std::move(result));
+}
+
 } // namespace AI::neural_network::operators

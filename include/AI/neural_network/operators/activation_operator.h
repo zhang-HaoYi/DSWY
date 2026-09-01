@@ -56,6 +56,7 @@ protected:
     // GpuOperator 核接口（在 .cpp 实现）
     bool gpu_kernel_supported() const override;
     mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
+    mylib::result<Tensor> backward_gpu_impl(const Tensor& grad_output) override;
 
 private:
     ActivationType activation_type_;
