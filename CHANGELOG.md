@@ -34,7 +34,7 @@
 
 - 激活/池化/Dense/BN/Conv2d 算子类多重继承 `gpu::GpuOperator`；CPU forward/backward 行为不变
 
-**验证**：Debug 编译通过；14 项 GPU 对拍全通过（max_diff < 5e-7）；`test_yolov8_batch_train` CPU 回归 PASSED（avg_loss=25.97）。test_inference 既有缺陷（vector 越界）非本次引入，单独排查。
+**验证**：Debug 编译通过；14 项 GPU 对拍全通过（max_diff < 5e-7）；`test_yolov8_batch_train` CPU 回归 PASSED（avg_loss=25.97）。5 算子 backward GPU 核全部实现（激活/Dense/Conv2d/BN + DAGTrainer 反向路径）。test_inference 既有缺陷（vector 越界）非本次引入，单独排查。
 
 ---
 
