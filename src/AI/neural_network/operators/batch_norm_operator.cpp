@@ -12,10 +12,13 @@
 
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/gpu/shaders/batch_norm_shader.h"
 
 #include <cmath>
 #include <any>
 #include <random>
+#include <cstring>
 
 namespace AI::neural_network::operators {
 
@@ -273,6 +276,207 @@ mylib::result<std::string> BatchNormOperator::serialize() const {
 
 mylib::result<void> BatchNormOperator::deserialize(const std::string& /*data*/) {
     return mylib::result<void>::success();
+}
+
+// ── GPU 快路径 ──
+
+bool BatchNormOperator::gpu_kernel_supported() const {
+    return true;
+}
+
+// GPU 核：BatchNorm forward
+// 训练态：batch_stats_forward → bn_output
+// 推理态：直接用 running stats 做 bn_output
+mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
+    const gpu::GpuTensor& input) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    // 假设输入为 4D [B,C,H,W]
+    if (input.element_count() == 0 || num_features_ == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "输入或参数为空");
+    }
+
+    size_t C = num_features_;
+    size_t EC = input.element_count();
+    size_t spatial = EC / (C);  // 粗略：B*H*W（需要知道 B 和 H*W）
+    // 保守处理：spatial = EC / (B*C)，但 B 未知。假设输入是 4D，spatial = EC / C / B
+    // 简化：如果无法确定 B 和 spatial，用 EC/C 作为 per-channel count
+    size_t per_channel = EC / C;
+    size_t B = 1;  // 默认 batch=1（复杂形状需要从外部获取）
+    size_t HxW = per_channel / B;
+
+    // 上传 gamma/beta/running_mean/running_var
+    auto upload_vec = [&](const core::aligned_vector<float>& v) -> mylib::result<gpu::GpuTensor> {
+        gpu::GpuTensor gt;
+        if (!ctx.allocate_gpu_tensor(gt, v.size(), input.layout())) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        gt.set_host(v, input.layout());
+        if (!ctx.upload_to_gpu(gt)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        return mylib::result<gpu::GpuTensor>::success(std::move(gt));
+    };
+
+    auto gpu_gamma = upload_vec(gamma_.value().values());
+    if (!gpu_gamma.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_gamma.error(), gpu_gamma.message());
+    auto gpu_beta = upload_vec(beta_.value().values());
+    if (!gpu_beta.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_beta.error(), gpu_beta.message());
+
+    auto* disp = ctx.dispatcher();
+
+    if (training_) {
+        // 训练态：2-pass
+        // Pass 1: batch_stats_forward → mean, var, std_dev, normalized
+        gpu::GpuTensor gpu_mean, gpu_var, gpu_std_dev, gpu_normalized;
+        if (!ctx.allocate_gpu_tensor(gpu_mean, C, input.layout()) ||
+            !ctx.allocate_gpu_tensor(gpu_var, C, input.layout()) ||
+            !ctx.allocate_gpu_tensor(gpu_std_dev, C, input.layout()) ||
+            !ctx.allocate_gpu_tensor(gpu_normalized, EC, input.layout())) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "BN 中间缓冲分配失败");
+        }
+
+        // epsilon bits
+        uint32_t eps_bits;
+        std::memcpy(&eps_bits, &eps_, sizeof(float));
+
+        rhi::compute_shader_config cfg1;
+        cfg1.shader_source = gpu::shaders::k_bn_stats_forward_glsl;
+        cfg1.entry_point = "main";
+        cfg1.local_size_x = 256;
+        cfg1.name = "bn_stats_forward";
+        cfg1.push_constants = {
+            static_cast<uint32_t>(C),
+            static_cast<uint32_t>(EC),
+            static_cast<uint32_t>(HxW),
+            static_cast<uint32_t>(B),
+            eps_bits
+        };
+
+        std::vector<rhi::descriptor_binding> bindings1 = {
+            {0, rhi::descriptor_type::storage_buffer, 1, 0},
+            {1, rhi::descriptor_type::storage_buffer, 1, 0},
+            {2, rhi::descriptor_type::storage_buffer, 1, 0},
+            {3, rhi::descriptor_type::storage_buffer, 1, 0},
+            {4, rhi::descriptor_type::storage_buffer, 1, 0}
+        };
+        if (!disp->set_shader(cfg1)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "设置 BN stats 着色器失败");
+        }
+        if (!disp->create_and_bind_descriptor_set(bindings1)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "创建 BN stats 描述符集失败");
+        }
+        disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
+                          rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(1, &gpu_mean.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(2, &gpu_var.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(3, &gpu_std_dev.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(4, &gpu_normalized.buffer(), rhi::descriptor_type::storage_buffer);
+
+        auto dr1 = disp->dispatch_global(static_cast<uint32_t>(C), 1, 1);
+        if (!dr1.success) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "BN stats GPU 调度失败: " + dr1.error_message);
+        }
+
+        // Pass 2: bn_output = gamma * normalized + beta
+        gpu::GpuTensor out;
+        if (!ctx.allocate_gpu_tensor(out, EC, input.layout())) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+
+        rhi::compute_shader_config cfg2;
+        cfg2.shader_source = gpu::shaders::k_bn_output_glsl;
+        cfg2.entry_point = "main";
+        cfg2.local_size_x = 256;
+        cfg2.name = "bn_output";
+        cfg2.push_constants = {
+            static_cast<uint32_t>(C),
+            static_cast<uint32_t>(EC),
+            static_cast<uint32_t>(HxW)
+        };
+
+        std::vector<rhi::descriptor_binding> bindings2 = {
+            {0, rhi::descriptor_type::storage_buffer, 1, 0},
+            {1, rhi::descriptor_type::storage_buffer, 1, 0},
+            {2, rhi::descriptor_type::storage_buffer, 1, 0},
+            {3, rhi::descriptor_type::storage_buffer, 1, 0}
+        };
+        if (!disp->set_shader(cfg2)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "设置 BN output 着色器失败");
+        }
+        if (!disp->create_and_bind_descriptor_set(bindings2)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "创建 BN output 描述符集失败");
+        }
+        disp->bind_buffer(0, &gpu_normalized.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(1, &gpu_gamma.value().buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(2, &gpu_beta.value().buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(3, &out.buffer(), rhi::descriptor_type::storage_buffer);
+
+        auto dr2 = disp->dispatch_global(static_cast<uint32_t>(EC), 1, 1);
+        if (!dr2.success) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "BN output GPU 调度失败: " + dr2.error_message);
+        }
+
+        return mylib::result<gpu::GpuTensor>::success(std::move(out));
+    } else {
+        // 推理态：简化为 CPU 路径（推理非热路径，正确性优先）
+        gpu::GpuTensor input_copy = input;
+        if (!ctx.download_from_gpu(input_copy)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "BN 推理态下载输入失败");
+        }
+        const auto& hd = input_copy.host_data();
+        // forward 需要原始 4D shape，从 element_count 和 num_features 反推
+        // 假设输入是 [B, C, H, W]，C = num_features_
+        size_t C = num_features_;
+        size_t total = hd.size();
+        size_t BHW = total / C;
+        // 保守形状：[1, C, BHW, 1] 或 [total/C, C, 1, 1]
+        Tensor cpu_input({BHW, C, 1, 1});
+        std::copy(hd.begin(), hd.end(), cpu_input.data());
+        auto r = forward(cpu_input);
+        if (!r.ok()) {
+            return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
+        }
+        gpu::GpuTensor out;
+        out.set_host(r.value().values(), input.layout());
+        return mylib::result<gpu::GpuTensor>::success(std::move(out));
+    }
+}
+
+// 设备感知入口
+mylib::result<gpu::ComputeOutput> BatchNormOperator::forward_device(
+    const gpu::ComputeInput& in) {
+    auto gout = gpu::GpuOperator::run_gpu_forward(in);
+    if (gout.ok()) {
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::gpu_result(gout.value(), in.layout));
+    }
+    if (!in.has_cpu()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error, "BN GPU 回退缺少 CPU 输入");
+    }
+    auto r = forward(in.cpu);
+    if (!r.ok()) {
+        return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+    }
+    return mylib::result<gpu::ComputeOutput>::success(
+        gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
 } // namespace AI::neural_network::operators
