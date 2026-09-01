@@ -1,183 +1,239 @@
-# My_lib 变更日志
+# My\_lib 变更日志
 
-本文档记录 My_lib 项目的重要变更和里程碑。
+本文档记录 My\_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.25
 **更新日期**: 2026-08-29
 
----
+***
 
-## [Unreleased] - 2026-09-01
+## \[Unreleased] - 2026-09-01
 
-### 🚀 neural_network：GPU 算子全量 forward + 端到端训练接入
+### 🚀 neural\_network：GPU 算子全量 forward + 端到端训练接入
 
 **Added**
 
 - **GPU 计算基础设施**：`compute_device` 枚举 + `compute_context` 单例（RHI 后端自动最优、GPU 缓冲上传/读回、显存预算大图保护）
+
 - **GPU 张量层**：`gpu_tensor`（显存缓冲 + 主机镜像 + `LayoutKind` 布局标记）、`ComputeInput/ComputeOutput`（设备感知 IO）、`GpuOperator`（内嵌分发基类：最少传输 + CPU 回退）
+
 - **算子抽象 GPU 钩子**：`OperatorBase` 新增 `supports_gpu()` 与 `forward_device()`（默认回退 forward）
+
 - **首批 5 算子 GPU 核**（GLSL 430，uniform 命名 `push_constant_1_N` + `int` 类型）：
+
   - 激活算子（ReLU/Sigmoid/Tanh/LeakyReLU）— `elementwise_shader.h`
+
   - 池化算子（MaxPool/AvgPool 2×2 stride=2）— `pooling_shader.h`
-  - Dense 全连接 — `dense_shader.h`（forward + grad_input + grad_weights + grad_bias）
-  - BatchNorm 批归一化 — `batch_norm_shader.h`（batch_stats_forward + bn_output + backward）
-  - Conv2d 卷积 — `conv2d_shader.h`（forward direct + grad_input + grad_weights + grad_bias）
+
+  - Dense 全连接 — `dense_shader.h`（forward + grad\_input + grad\_weights + grad\_bias）
+
+  - BatchNorm 批归一化 — `batch_norm_shader.h`（batch\_stats\_forward + bn\_output + backward）
+
+  - Conv2d 卷积 — `conv2d_shader.h`（forward direct + grad\_input + grad\_weights + grad\_bias）
+
 - **设备字段**：`TrainConfig.device` / `InferenceEngine::set_device()`；`dag_trainer.cpp`/`inference_engine.cpp` 设备下发到算子
+
 - **端到端 GPU 前向接入**：`DAGTrainer::forward_once` 与 `InferenceEngine::forward`/`execute_dag_forward_` 在 device=RHI 时逐层调 `forward_device`，失败自动回退 CPU
+
 - **GPU 对拍测试**：`test_gpu_activation`（3/3）、`test_gpu_pooling`（4/4）、`test_gpu_dense`（2/2）、`test_gpu_batch_norm`（2/2）、`test_gpu_conv2d`（3/3）共 14 项全通过
 
 **Fixed**
 
 - GLSL shader uniform 类型修正：旧框架硬约束 `【约束】uniform必须命名为push_constant_1_N，全部为int类型`，`uint` → `int` 修复 GPU 值传递失败
 
-### 🔧 neural_network：端到端 GPU 路径正确性修复（代码审查后）
+### 🔧 neural\_network：端到端 GPU 路径正确性修复（代码审查后）
 
 **Fixed**
 
 - **批内读回陈旧数据**：`compute_context::download_from_gpu` 若处批次录制，先 `flush_batch_if_active()` 再下载，杜绝反向梯度/CPU 回退读到未提交命令的残留值（H1/H2）
+
 - **Conv2d 反向 batch/IC 支持**：`grad_input`/`grad_weights` shader 增加 batch 分解并正确解出 IC 维度；host 前向改由 `input.shape()` 解析 B/H/W（H3/H6）
+
 - **BatchNorm 反向**：改用前向持久化的 **batch 统计**（非 running），并修正 spatial=H·W、batch 由 shader 反推（H4）；推理态回退 CPU，消除"仅 host 无 GPU buffer + 通道错位"的伪 GPU 输出（H5）
+
 - **GPU→GPU 链形状传播**：`GpuTensor::share_buffer` 复制 shape，Conv/BN 输出携带 shape（H4/H6）
+
 - **路由反解**：`TensorRouter::get_as_cpu` 用 GPU 携带 shape（退化一维），DAG 终端输出改 `get_as_cpu`，GPU 终端算子不再丢输出（H7）
 
-**验证**：编译全通过；`test_dag_trainer`（CPU）5/5 PASSED；**真 GPU（OpenGL）对拍**：conv2d 4/4（含 backward：grad_input 9.5e-7 / grad_weights 2.4e-6 / grad_bias 2.9e-6，B=2,IC=3）、BN 3/3（含 backward：grad_input 2.4e-7 / dgamma 4.8e-7 / dbeta 0，B=2）、activation 3/3、pooling 4/4、dense 2/2。补充：BN GPU 前向持久化 `cached_xhat_`、BN/Conv backward shader 改用批量索引与 batch-major 布局；新增 conv/BN 的 backward GPU 对拍用例。`test_yolov8_batch_train` 的 detect head `num_classes=0` 为既有构建问题（与本次 GPU 修复无关，见遗留）。
+**验证**：编译全通过；`test_dag_trainer`（CPU）5/5 PASSED；**真 GPU（OpenGL）对拍**：conv2d 4/4（含 backward：grad\_input 9.5e-7 / grad\_weights 2.4e-6 / grad\_bias 2.9e-6，B=2,IC=3）、BN 3/3（含 backward：grad\_input 2.4e-7 / dgamma 4.8e-7 / dbeta 0，B=2）、activation 3/3、pooling 4/4、dense 2/2。补充：BN GPU 前向持久化 `cached_xhat_`、BN/Conv backward shader 改用批量索引与 batch-major 布局；新增 conv/BN 的 backward GPU 对拍用例。`test_yolov8_batch_train` 的 detect head `num_classes=0` 为既有构建问题（与本次 GPU 修复无关，见遗留）。
+
+### ⚙️ 两端(CPU/OpenGL)基准与 GPU 全 DAG 待修（test\_gpu\_cpu\_benchmark）
+
+**Added**
+
+- **新增基准测试** **`test_gpu_cpu_benchmark`**：真实单图检测数据集（`examples/ai_cli/tools/res/datasets/123.ndjson`，1 类），30 轮训练对比时间+loss、30 轮推理对比时间（空白模型），CPU vs OpenGL 两端。当前 **CPU 基线**：训练 30 轮 219ms（loss 25.06→19.12 收敛）、推理 30 轮 88ms（2.93ms/轮）。
+
+**Known (待修)**
+
+- **GPU 完整 YOLOv8 DAG 路径崩溃**：单算子 GPU 核（conv/bn/act/dense/pool）在 OpenGL 上对拍全通过，但**整条 DAG（GPU 核 + C2f/SPPF/Concat/DetectHead CPU 复合算子的混合链路）走 GPU 时 OpenGL 报** **`GL_INVALID_OPERATION(0x1282)`** **并崩溃**。基准测试中 GPU 端暂置"跳过(待修)"，仅提供 CPU 基线。GPU→CPU 复合算子跨 buffer 混合链路的 GL 状态/缓冲复用问题需单独排查（待办，独立任务）。
 
 **Changed**
 
 - 激活/池化/Dense/BN/Conv2d 算子类多重继承 `gpu::GpuOperator`；CPU forward/backward 行为不变
 
-**验证**：Debug 编译通过；14 项 GPU 对拍全通过（max_diff < 5e-7）；`test_yolov8_batch_train` CPU 回归 PASSED（avg_loss=25.97）。5 算子 backward GPU 核全部实现（激活/Dense/Conv2d/BN + DAGTrainer 反向路径）。命令批录优化（begin_batch/end_batch_submit）减少同步次数。GpuTensor 增加形状信息解决 BN B>1 问题。**最少传输架构**：TensorRouter 扩展 ComputeOutput 接口，GPU 链内数据常驻显存，仅跨设备边界传输（GPU→GPU 零传输、CPU→GPU 1 次上传、GPU→CPU 1 次下载）。test_inference 既有缺陷（vector 越界）非本次引入，单独排查。
+**验证**：Debug 编译通过；14 项 GPU 对拍全通过（max\_diff < 5e-7）；`test_yolov8_batch_train` CPU 回归 PASSED（avg\_loss=25.97）。5 算子 backward GPU 核全部实现（激活/Dense/Conv2d/BN + DAGTrainer 反向路径）。命令批录优化（begin\_batch/end\_batch\_submit）减少同步次数。GpuTensor 增加形状信息解决 BN B>1 问题。**最少传输架构**：TensorRouter 扩展 ComputeOutput 接口，GPU 链内数据常驻显存，仅跨设备边界传输（GPU→GPU 零传输、CPU→GPU 1 次上传、GPU→CPU 1 次下载）。test\_inference 既有缺陷（vector 越界）非本次引入，单独排查。
 
----
+***
 
-## [Unreleased] - 2026-08-31
+## \[Unreleased] - 2026-08-31
 
-### 🎯 neural_network：布局抽象 + CMake 拆分 + 注册根治
+### 🎯 neural\_network：布局抽象 + CMake 拆分 + 注册根治
 
 **Added**
 
 - **布局抽象（R1）**：`core/layout.h` — `LayoutKind { image, sequence }` 枚举 + 兼容性校验；`operator.h` — `OperatorBase` 新增 `virtual LayoutKind layout() const`；`operator_registry` — `register_operator(type, factory, layout)` 三参数重载 + `get_layout(type)` 查询
+
 - **DAG 布局校验**（`dag_builder.cpp`）：构建后遍历 connections 校验相邻节点布局兼容性
+
 - **内置组件统一注册**（`registry/builtin_registry.h/cpp`）：`ensure_built_in_registered()` 幂等入口，一次性注册 14 种算子 + 8 种损失 + 3 种优化器 + 1 种分配器
+
 - **CMake 目标拆分（R2）**：`mylib_ai_neural_network` 独立目标，LLM 客户端独立为 `mylib_ai_client`
 
 **Changed**
 
 - **注册根治（R3）**：`ConfigParser` 入口自动调用 `ensure_built_in_registered()`，消除 45+ 处 `force_register()` 冗余
+
 - **移除静态 registrar**：12 个算子 .cpp + loss/optimizer 注册器的静态 registrar 全部移除，收敛为 `builtin_registry.cpp` 一次性注册
+
 - 测试 CMakeLists 依赖名 `AI` → `ai_neural_network`；根 CMakeLists 伞状目标 + `InstallRules.cmake` 导出集同步更新
 
 **验证**：CMake 配置通过，`test_operator_registry` / `test_yolov8_config` / `test_yolov8_real_train` / `test_dag_builder` / `new_test_yolov8` 全部 exit 0。
 
----
-### 🐛 neural_network：DFL 回归单位由「格单位」回退为「像素单位」，修复回归收敛缓慢
+***
+
+### 🐛 neural\_network：DFL 回归单位由「格单位」回退为「像素单位」，修复回归收敛缓慢
 
 **Fixed**
 
-- **DFL 回归单位回退为像素**（`src/AI/neural_network/loss/yolov8_loss.cpp` + `inference/post_processor.cpp`）：decode、`dfl_gt` 目标、`d_dec` 反传链去掉 `×stride`/`÷stride`，DFL 分布直接学「像素·锚点相对 ltrb」（绝对 ltrb = anchor ± dec）；→ 原因：格单位使 CIoU→DFL 反传 reg 梯度被放大 stride（8~32）倍、与 DFL 真值量级失衡导致回归几乎不收敛（30 轮 loss 仅 22→14.8）；回退像素后回归学习效率恢复。
+- **DFL 回归单位回退为像素**（`src/AI/neural_network/loss/yolov8_loss.cpp` + `inference/post_processor.cpp`）：decode、`dfl_gt` 目标、`d_dec` 反传链去掉 `×stride`/`÷stride`，DFL 分布直接学「像素·锚点相对 ltrb」（绝对 ltrb = anchor ± dec）；→ 原因：格单位使 CIoU→DFL 反传 reg 梯度被放大 stride（8\~32）倍、与 DFL 真值量级失衡导致回归几乎不收敛（30 轮 loss 仅 22→14.8）；回退像素后回归学习效率恢复。
+
 - **权重初始化修复**（`src/AI/neural_network/training/dag_trainer.cpp`）：检测头/主干权重随机初始化生效，前向输出不再全 0（此前 `regraw` 全 0 致回归无信号）。
+
 - **训练验证拉到 30 轮**（`tests/ai/neural_network/test_yolov8_real_train.cpp`）：`train_cfg.epochs=30`。
+
 - **内部坐标 ltrb 不变**：`target`/`Detection` 画布系归一化 ltrb、anchor `(grid+0.5)*stride` 等约定全部保留，仅 DFL 内部单位语义改回像素。
 
-**验证**：Release `test_yolov8_real_train` 30 轮 loss 22.85→8.68（val@30 8.67，10 轮即 14.1）。
+**验证**：Release `test_yolov8_real_train` 30 轮 loss 22.85→8.68（val\@30 8.67，10 轮即 14.1）。
 
----
+***
 
-## [Unreleased] - 2026-08-31
+## \[Unreleased] - 2026-08-31
 
-### 🎯 neural_network：检测坐标统一为 ltrb 后测试全部对齐并全绿
+### 🎯 neural\_network：检测坐标统一为 ltrb 后测试全部对齐并全绿
 
 **Changed（仅 tests/）**
 
 - **检测坐标语义 ltrb 对齐**：`test_yolov8_loss`（`target_data` 由 `[cls,xc,yc,w,h]` 改为几何有效的 `[cls,l,t,r,b]`，含 compute/gradient/多框/`task_aligned_assigner_triggers_ciou_dfl`，并按新语义校准）；`test_assigner`（`Target`/`pred_boxes` 改 ltrb、center-in-GT 覆盖中心、IoU 直接对 l/t/r/b 计算）；`test_detect_head`（NMS 的 `Detection{l,t,r,b,class,s}` 重算 IoU/抑制期望，backward 单输入按库新契约断言返回 success 零梯度）；`test_yolov8_batch_train`（合成样本目标改 `[cls,l,t,r,b]`，并给 detect 头注入 `num_classes=1` 使 `build(config)` 无数据集也能解析）；`test_overfit_single_image`（`kOutFeatures` 4→5 适配 `[cls,l,t,r,b]`，target 展平对齐网络扁平输出）。
+
 - **内置注册补全**：`test_yolov8_loss`/`test_yolov8_train`/`test_dag_trainer`/`test_overfit_single_image` 的 `main` 补 `AI::neural_network::ensure_built_in_registered()`（一体化静态库注册改为 opt-in 入口，缺失致算子/损失未注册而失败）。
+
 - **文档**（CHANGELOG/CONTEXT）。
 
 **Tests**
 
 - 全绿：`test_yolov8_loss` 15/15、`test_assigner` 9/9、`test_detect_head` 20/20、`test_yolov8_batch_train` 1/1、`test_yolov8_train` 1/1、`test_overfit_single_image` 1/1（MSVC Debug）。
+
 - 其余：`new_test_yolov8` 5/5 用例通过（进程退出期线程池不回收）；`test_dag_trainer` 前 3/5 通过（`multi_epoch_loss_recorded` 训练轮次耗时/疑似挂起，既有）；`test_yolov8_e2e` 编译失败（引用已移除的 `presets::get_preset`/`SIZES_COUNT`，既有，与 ltrb 无关）；`test_yolov8_real_train` 3/4 失败（缓存数据集 `num_classes=0`，既有数据问题）。
 
----
+***
 
-## [Unreleased] - 2026-08-31
+## \[Unreleased] - 2026-08-31
 
-### 🎯 neural_network：DAG 训练器 val/test 纯推理评估去特化（基类统一划分接口）
+### 🎯 neural\_network：DAG 训练器 val/test 纯推理评估去特化（基类统一划分接口）
 
 **Changed**
 
 - **Dataset 基类统一划分接口**（`include/AI/neural_network/data/dataset.h`）：新增虚方法 `indices_by_split(split)`，默认返回空（无划分概念的数据集安全跳过）；`DetectDataset` 现有 `indices_by_split` 补 `override`。
-- **DAGTrainer val/test loss 评估去特化**（`training/dag_trainer.{h,cpp}`）：新增私有 `forward_impl_`（no_grad 按 DAG 拓扑纯推理前向）与 `evaluate_loss`（no_grad 遍历索引逐样本前向 + `loss_fn_->compute` 累加平均，**不 backward、不更新参数**）；`run()` 的 val 段与 test 段由 `dynamic_cast<DetectDataset>` 改为走基类 `dataset.indices_by_split("val"/"test")`（空则回退 `"train"`）取索引并记录 val_loss/test_loss；可视化 `run_inference_vis_` 保留在 DetectDataset 分支（绑死 image 数据集）。
-- **TrainResult 新字段**（`training/dag_trainer.h`）：`val_losses`（每 val 间隔 val_loss）、`val_epochs`（对应 epoch，1-based）、`test_loss`（训练结束 test_loss，未评估为 0）。
-- **设计**：loss 评估走基类统一接口彻底去特化；纯推理天然 no_grad；配置驱动字段复用已有 `TrainConfig.val_interval`/`val_samples`/`test_on_finish`/`test_samples`。
+
+- **DAGTrainer val/test loss 评估去特化**（`training/dag_trainer.{h,cpp}`）：新增私有 `forward_impl_`（no\_grad 按 DAG 拓扑纯推理前向）与 `evaluate_loss`（no\_grad 遍历索引逐样本前向 + `loss_fn_->compute` 累加平均，**不 backward、不更新参数**）；`run()` 的 val 段与 test 段由 `dynamic_cast<DetectDataset>` 改为走基类 `dataset.indices_by_split("val"/"test")`（空则回退 `"train"`）取索引并记录 val\_loss/test\_loss；可视化 `run_inference_vis_` 保留在 DetectDataset 分支（绑死 image 数据集）。
+
+- **TrainResult 新字段**（`training/dag_trainer.h`）：`val_losses`（每 val 间隔 val\_loss）、`val_epochs`（对应 epoch，1-based）、`test_loss`（训练结束 test\_loss，未评估为 0）。
+
+- **设计**：loss 评估走基类统一接口彻底去特化；纯推理天然 no\_grad；配置驱动字段复用已有 `TrainConfig.val_interval`/`val_samples`/`test_on_finish`/`test_samples`。
 
 **Tests**
 
 - `mylib_AI` 编译通过；`test_dag_trainer` 5/5 通过；`test_yolov8_real_train` 正常输出 `[val] Epoch 5/10 val_loss` 与 `[test] final test_loss` 且训练收敛（loss 24.56→19.00）。
 
----
+***
 
-## [Unreleased] - 2026-08-31
+## \[Unreleased] - 2026-08-31
 
 ### 神经网络：BN eval + 检测 per-sample 分组 + DAGTrainer 推理可视化
 
 **Changed**
 
-- **BN eval 模式**：OperatorBase 加 virtual set_training(bool) + CompositeOperator 级联到 subs_；修复 SPPFOperator 缺失 add_sub_operator 导致 BN 参数未收集 bug。
-- **检测接口 per-sample 分组**：InferenceResult.detections 改为 vector<vector<Detection>>；DetectDflNmsDecoder 改为逐样本 NMS（修正全局 NMS 语义 bug）；detect() flatten 向后兼容。
-- **DAGTrainer 推理可视化**：inference_mode_ 开关复用 forward_once；val/test 推理可视化；vis_dir 默认 <dataset_root>/vis/。
-- **fill_detect_config 独立函数** + yolov8_decode 别名注册。
-- **DetectDataset 对齐旧分支**：count_splits/load_coco/split_counts。
-- **ndjson 工厂 images_dir 自动推导**。
-- **draw_inference_preview**：GT+预测框动态网格拼图。
+- **BN eval 模式**：OperatorBase 加 virtual set\_training(bool) + CompositeOperator 级联到 subs\_；修复 SPPFOperator 缺失 add\_sub\_operator 导致 BN 参数未收集 bug。
+
+- **检测接口 per-sample 分组**：InferenceResult.detections 改为 vector\<vector<Detection>>；DetectDflNmsDecoder 改为逐样本 NMS（修正全局 NMS 语义 bug）；detect() flatten 向后兼容。
+
+- **DAGTrainer 推理可视化**：inference\_mode\_ 开关复用 forward\_once；val/test 推理可视化；vis\_dir 默认 \<dataset\_root>/vis/。
+
+- **fill\_detect\_config 独立函数** + yolov8\_decode 别名注册。
+
+- **DetectDataset 对齐旧分支**：count\_splits/load\_coco/split\_counts。
+
+- **ndjson 工厂 images\_dir 自动推导**。
+
+- **draw\_inference\_preview**：GT+预测框动态网格拼图。
 
 **Tests**
 
-- test_inference 17/17, test_dataset 17/17, test_dag_trainer 5/5, test_yolov8_real_train 4/4。
+- test\_inference 17/17, test\_dataset 17/17, test\_dag\_trainer 5/5, test\_yolov8\_real\_train 4/4。
 
----
+***
 
-## [Unreleased] - 2026-08-31
+## \[Unreleased] - 2026-08-31
 
-### 🎯 neural_network：配置驱动数据集 + 统一返回契约 + 可插拔解码器
+### 🎯 neural\_network：配置驱动数据集 + 统一返回契约 + 可插拔解码器
 
 **Changed**
 
-- **DatasetConfig + NetworkConfig.dataset**：新增 data::DatasetConfig（type/fallback/path/images_dir/img_size/cache_size/download_images），并入 NetworkConfig.dataset，数据加载配置化。
-- **DatasetRegistry**（新建）：TypeRegistry 封装，支持 [type]+fallback 回退；静态注册 coco 和 ndjson。
+- **DatasetConfig + NetworkConfig.dataset**：新增 data::DatasetConfig（type/fallback/path/images\_dir/img\_size/cache\_size/download\_images），并入 NetworkConfig.dataset，数据加载配置化。
+
+- **DatasetRegistry**（新建）：TypeRegistry 封装，支持 \[type]+fallback 回退；静态注册 coco 和 ndjson。
+
 - **ConfigParser 支持 dataset 段**：解析 network.dataset 为 DatasetConfig。
-- **DAGTrainer 消费数据集配置**：新增 run(cfg) 无参重载，自动从 config_.dataset 创建数据集；num_classes 推断下沉。
-- **InferenceResult 落地**：统一推理返回（outputs raw + detections + elapsed_ms + ok/error）。
-- **PostProcessor + PostProcessorRegistry**：抽象解码器 + 配置驱动；内建 none/classify_softmax_topk/detect_dfl_nms。
-- **detect_dfl_nms 解码器**：从 detect() 硬编码抽取，消除 cls_first 硬编码，支持 cls_first/reg_first。
-- **predict/predict_batch 入口**：前向→raw→配置解码器→InferenceResult；detect() 收敛为便捷委托。
+
+- **DAGTrainer 消费数据集配置**：新增 run(cfg) 无参重载，自动从 config\_.dataset 创建数据集；num\_classes 推断下沉。
+
+- **InferenceResult 落地**：统一推理返回（outputs raw + detections + elapsed\_ms + ok/error）。
+
+- **PostProcessor + PostProcessorRegistry**：抽象解码器 + 配置驱动；内建 none/classify\_softmax\_topk/detect\_dfl\_nms。
+
+- **detect\_dfl\_nms 解码器**：从 detect() 硬编码抽取，消除 cls\_first 硬编码，支持 cls\_first/reg\_first。
+
+- **predict/predict\_batch 入口**：前向→raw→配置解码器→InferenceResult；detect() 收敛为便捷委托。
 
 **Tests**
 
-- 新增 test_dataset_registry（7 用例）+ test_inference 扩展（6 用例）；回归 test_dataset 17/17、test_dag_trainer 5/5、test_inference 16/16 全通过。
+- 新增 test\_dataset\_registry（7 用例）+ test\_inference 扩展（6 用例）；回归 test\_dataset 17/17、test\_dag\_trainer 5/5、test\_inference 16/16 全通过。
 
+## \[Unreleased] - 2026-08-30
 
-## [Unreleased] - 2026-08-30
-
-### 🚀 neural_network：YOLOv8 训练整批 [B,C,H,W] 前向（Phase4，标准 BN 语义）
+### 🚀 neural\_network：YOLOv8 训练整批 \[B,C,H,W] 前向（Phase4，标准 BN 语义）
 
 **Changed**
 
-- **DAGTrainer::run 训练循环重构**（`training/dag_trainer.cpp`）：新增复用 lambda `forward_once`（按 DAG 拓扑一次前向，输入可为 [1,C,H,W] 或整批 [B,C,H,W]）、`backward_once`（按逆拓扑一次反向）、`stack_batch_inputs`（批内样本堆叠为 [B,C,H,W]）。训练循环按损失类型分支：
-  - **检测整批路径（`loss.type=="yolov8"`）**：整批一次前向（Backbone 卷积/BN/C2f/SPPF/DetectHead 支持 [B,C,H,W]，BN 采用 batch 内跨样本统计——标准训练语义）→ 输出 [B*total_per_sample] → 逐样本按边界切片调 `loss compute/gradient`（保持 TAA 逐图分配语义）→ 整批梯度一次 `backward_once`；梯度切片做 NaN/inf 清洗置 0。删除原逐样本 `unsqueeze([1,C,H,W])` + 反复前向/反向。
+- **DAGTrainer::run 训练循环重构**（`training/dag_trainer.cpp`）：新增复用 lambda `forward_once`（按 DAG 拓扑一次前向，输入可为 \[1,C,H,W] 或整批 \[B,C,H,W]）、`backward_once`（按逆拓扑一次反向）、`stack_batch_inputs`（批内样本堆叠为 \[B,C,H,W]）。训练循环按损失类型分支：
+
+  - **检测整批路径（`loss.type=="yolov8"`）**：整批一次前向（Backbone 卷积/BN/C2f/SPPF/DetectHead 支持 \[B,C,H,W]，BN 采用 batch 内跨样本统计——标准训练语义）→ 输出 \[B\*total\_per\_sample] → 逐样本按边界切片调 `loss compute/gradient`（保持 TAA 逐图分配语义）→ 整批梯度一次 `backward_once`；梯度切片做 NaN/inf 清洗置 0。删除原逐样本 `unsqueeze([1,C,H,W])` + 反复前向/反向。
+
   - **通用/回归路径**：其余损失保持逐样本前向+反向（语义不变，仅复用 `forward_once`/`backward_once`）。
+
 - **语义口径**：整批 BN 为标准语义（batch 内共享统计），与 batch=1×N **严格不等价**——为 Phase4 目标特性，非回归；文档中原「batch>1==batch=1×N」等价性说明按此口径更新。
 
 **Tests**
 
-- 新增 `tests/ai/neural_network/test_yolov8_batch_train.cpp` + `tests/ai/neural_network/CMakeLists.txt` 的 `test_yolov8_batch_train` 目标：用 YOLOV8n 预设 + 合成双样本（64×64，各含一个归一化框），batch_size=2，训练 1 epoch，断言 `run ok`、loss 有限非 NaN，验证 B>1 整批 BN 路径。
-- 验证：`mylib_AI` 编译通过；测试通过（整批 nb=2 单 epoch avg_loss=50.997，有限非 NaN；box=0.886 / dfl=11.09，表明 CIoU/DFL 正样本触发）。
+- 新增 `tests/ai/neural_network/test_yolov8_batch_train.cpp` + `tests/ai/neural_network/CMakeLists.txt` 的 `test_yolov8_batch_train` 目标：用 YOLOV8n 预设 + 合成双样本（64×64，各含一个归一化框），batch\_size=2，训练 1 epoch，断言 `run ok`、loss 有限非 NaN，验证 B>1 整批 BN 路径。
 
----
+- 验证：`mylib_AI` 编译通过；测试通过（整批 nb=2 单 epoch avg\_loss=50.997，有限非 NaN；box=0.886 / dfl=11.09，表明 CIoU/DFL 正样本触发）。
 
-## [Unreleased] - 2026-08-30
+***
 
-### 🎯 neural_network：TaskAlignedAssigner 接入（Phase3 部分3，CIoU/DFL 真值梯度启用）
+## \[Unreleased] - 2026-08-30
+
+### 🎯 neural\_network：TaskAlignedAssigner 接入（Phase3 部分3，CIoU/DFL 真值梯度启用）
 
 **Added**
 
@@ -185,275 +241,383 @@
 
 **Changed**
 
-- **Yolov8Loss 接入分配器**（`loss/yolov8_loss.{h,cpp}`）：新增 `assigner_` 成员；`setup()` 支持 `assigner_type`/`topk`/`alpha`/`beta`/`eps` 配置驱动经 `AssignerRegistry` 创建；`compute_loss_impl` 与 `compute_loss_impl_with_grad` 统一**像素坐标**（由最粗尺度推导输入边长 S 替代硬编码 640，`stride=S/H`，GT 归一化 [0,1] 缩放至像素并与 anchor 同坐标系），接入分配器并用 soft 标签做 cls 项，正样本触发 CIoU/DFL；修复 with_grad 分支 `block_order` 忽略 `reg_first` 的潜在 bug；新增无正样本时的贪心 IoU 兜底
+- **Yolov8Loss 接入分配器**（`loss/yolov8_loss.{h,cpp}`）：新增 `assigner_` 成员；`setup()` 支持 `assigner_type`/`topk`/`alpha`/`beta`/`eps` 配置驱动经 `AssignerRegistry` 创建；`compute_loss_impl` 与 `compute_loss_impl_with_grad` 统一**像素坐标**（由最粗尺度推导输入边长 S 替代硬编码 640，`stride=S/H`，GT 归一化 \[0,1] 缩放至像素并与 anchor 同坐标系），接入分配器并用 soft 标签做 cls 项，正样本触发 CIoU/DFL；修复 with\_grad 分支 `block_order` 忽略 `reg_first` 的潜在 bug；新增无正样本时的贪心 IoU 兜底
+
 - **DAGTrainer 配置下发**（`training/dag_trainer.cpp`）：`DAGTrainer::run` 将 `cfg.assigner`/`cfg.assigner_params` 下发至 `Yolov8Loss::setup`
 
 **Tests**
 
 - `tests/ai/neural_network/test_assigner.cpp`：适配新签名、默认 topk=13，9/9 通过（Debug/MSVC）
+
 - `tests/ai/neural_network/test_yolov8_loss.cpp`：新增 `task_aligned_assigner_triggers_ciou_dfl` 集成测试，验证 `num_pos>0` 且 CIoU/DFL 被触发
+
 - `test_yolov8_loss` 现 11/14 通过；4 个失败为**基线既有遗留**（`serialize` 断言要求 balance 字段但实现从不输出、`gradient` 对 1D target 必失败、对 `total_anchors==0` 极小 pred 必失败），均非本次改动引入，未修改；`test_yolov8_e2e`（引用不存在的 `presets::get_preset`/`SIZES_COUNT`）与 `test_dataset`（缺 parser 链接依赖）为基线既有编译/链接问题，亦非本次改动引入
 
----
-## [Unreleased] - 2026-08-30
+***
 
-### 🔧 neural_network：训练多输入契约化 + 统一4D 实施方案（Phase 0 落地）
+## \[Unreleased] - 2026-08-30
+
+### 🔧 neural\_network：训练多输入契约化 + 统一4D 实施方案（Phase 0 落地）
 
 **Changed/Added**
 
 - **算子多输入契约**（`core/operator.h`）：`OperatorBase` 新增非纯虚 `forward_multi(vector<Tensor>)`（默认退化为 `forward(inputs[0])`）与 `backward_multi(Tensor)`（默认退化为 `backward` 单元素序列），从基类确立配置驱动的多输入协议
-- **Concat / DetectHead 显式 `override`**（`operators/concat_operator.h`、`operators/detect_head_operator.h`）其多输入前向/反向
-- **取消训练代码类型特化**：`DAGBuilder::build` 的 prepare_fn 与 `DAGTrainer::run` 前向/反向，由 `dynamic_cast` 分派统一改为 `forward_multi` / `backward_multi` 多态调用；删除 Concat/DetectHead 的临时形状诊断 `fprintf`
+
+- **Concat / DetectHead 显式** **`override`**（`operators/concat_operator.h`、`operators/detect_head_operator.h`）其多输入前向/反向
+
+- **取消训练代码类型特化**：`DAGBuilder::build` 的 prepare\_fn 与 `DAGTrainer::run` 前向/反向，由 `dynamic_cast` 分派统一改为 `forward_multi` / `backward_multi` 多态调用；删除 Concat/DetectHead 的临时形状诊断 `fprintf`
+
 - **方案文档**：新增 `docs/开发手册/ai/neural_network/11_yolov8_4d_config_driven.md`（Phase0-4 实施蓝图，含配置 schema 增量）
 
 **Changed（DetectHead 配置化 + 4D，Phase1-2）**
 
 - **检测头配置化**（`operators/detect_head_operator.{h,cpp}`）：新增 `strides` / `block_order` 配置项，与 `Yolov8Loss` 同读单一事实源，布局由配置驱动
+
 - **检测头 forward 整批 4D**：前向改为整 batch `[N,C,H,W]`，去掉逐样本外层与维度翻译
-- **检测头 backward_multi 重写**：通过子头 `Conv2dOperator::backward` 回传各子头（cls/reg）权重梯度，并缓存前向输入形状供反向使用
+
+- **检测头 backward\_multi 重写**：通过子头 `Conv2dOperator::backward` 回传各子头（cls/reg）权重梯度，并缓存前向输入形状供反向使用
 
 > 注：`test_dag_trainer` 的 `multi_epoch_loss_recorded` 为**基线既有崩溃**（0xC0000005；已通过 stash 对照基线确认，与本次改动无关），待独立修复。
 
 **Changed（backbone 复合算子 4D 化，YOLOv8 端到端跑通）**
 
 - **C2f / SPPF 复合算子 4D 化**（`operators/c2f_operator.{h,cpp}`、`operators/sppf_operator.{h,cpp}`）：backward 缓存由「单样本 3D」改为整批 4D，forward 整批 `[N,C,H,W]` 走子算子链，补全 shortcut 恒等分支梯度与 SPPF 多级池化梯度累加，`sanitize_grad` 做 NaN/inf 置 0
+
 - **验收**：`test_yolov8_real_train` 端到端跑通（`ok=true`，10 轮 loss 27.571→26.842 收敛，4 tests 全过），修复原 `Conv2dOperator::backward: 3D 梯度形状不匹配`
+
 - **Yolov8Loss CIoU 完整解析梯度**（`src/AI/neural_network/loss/yolov8_loss.cpp`）：由简化近似替换为移植自旧分支 `detect_head::ciou_loss` 的完整梯度（IoU 项 + 中心距离最小外接矩形对角线全导数 + 形状惩罚项 d(alpha·v)），NaN/inf 置 0（Phase3 部分1）
-- **Yolov8Loss DFL 真值损失梯度**（同上）：替换占位 `+=0.1`，对每个正样本回归分布施加到 GT 偏移的 Cross-Entropy（含 `dfl_true_grad` helper，梯度 = softmax 概率 − 目标分布），with_grad 写回 reg 分布梯度（Phase3 部分2）
-- **注**：当前 `test_yolov8_real_train`（1 图 1 框）在贪心 IoU 分配下无正样本（num_pos=0），故 CIoU/DFL 分支未被触发、loss 全来自负样本 cls；需接入 Task-Aligned 分配（Phase3 部分3）后才启用 box/DFL 训练
 
----
+- **Yolov8Loss DFL 真值损失梯度**（同上）：替换占位 `+=0.1`，对每个正样本回归分布施加到 GT 偏移的 Cross-Entropy（含 `dfl_true_grad` helper，梯度 = softmax 概率 − 目标分布），with\_grad 写回 reg 分布梯度（Phase3 部分2）
 
-## [Unreleased] - 2026-08-29
+- **注**：当前 `test_yolov8_real_train`（1 图 1 框）在贪心 IoU 分配下无正样本（num\_pos=0），故 CIoU/DFL 分支未被触发、loss 全来自负样本 cls；需接入 Task-Aligned 分配（Phase3 部分3）后才启用 box/DFL 训练
+
+***
+
+## \[Unreleased] - 2026-08-29
 
 ### ⚙️ RuntimeScheduler 运行时 DAG 并发执行引擎（此前为空壳桩）
 
 **Changed**
 
 - **`RuntimeScheduler::build_dag(const Network&)`**（`include/AI/neural_network/runtime/runtime_scheduler.h` + `src/AI/neural_network/runtime/runtime_scheduler.cpp`）：由空壳桩实现为完整 DAG 编译——从各 `DAGNode` 的 `dependencies` 构建 `prereq`（前驱）/`dependents`（后继）依赖图，校验依赖索引与自依赖，失败置 `last_error`
-- **`forward` / `backward`**：各触发一次 DAG 执行并 `wait()` 阻塞至全部节点完成
+
+- **`forward`** **/** **`backward`**：各触发一次 DAG 执行并 `wait()` 阻塞至全部节点完成
+
 - **并发模型（非阻塞 Continuation）**：`CPU_DAG` / `AUTO` 异步入线程池（inter-op 执行 `prepare_fn` 后分发 intra-op 子任务，最后一个子任务触发 `on_node_complete` 并按权重优先派生就绪的下游节点）；`GPU_SERIAL` 为拓扑序串行
-- **新增 `last_error()` 公共接口**：返回最近一次执行的首个错误；异常在节点回调内捕获，不导致崩溃
-- 实现参考了旧分支 `dag_scheduler` 的非阻塞 Continuation 算法但独立实现，**不依赖旧分支 `bitmap_manager`**
+
+- **新增** **`last_error()`** **公共接口**：返回最近一次执行的首个错误；异常在节点回调内捕获，不导致崩溃
+
+- 实现参考了旧分支 `dag_scheduler` 的非阻塞 Continuation 算法但独立实现，**不依赖旧分支** **`bitmap_manager`**
 
 **Added**
 
 - **测试**（`tests/ai/neural_network/test_runtime_scheduler.cpp`）：新增 6 个 DAG 执行测试（链式拓扑序 / 菱形汇聚顺序 / prepare 与子任务计数 / GPU 串行 / 非法依赖报错），`test_runtime_scheduler` 共 23 项全部通过（Debug/MSVC）
 
----
+***
 
-## [Unreleased] - 2026-08-29
+## \[Unreleased] - 2026-08-29
 
-### 🎯 neural_network 训练/推理框架落地（有状态算子，1.14.26）
+### 🎯 neural\_network 训练/推理框架落地（有状态算子，1.14.26）
 
 **Added**
 
 - **Tensor 增强**（`core/tensor.h`）：新增 `grad_` 梯度字段（`set_grad` / `add_grad_inplace`）、形状重排（`reshape` / `flatten`）、逐元素与归约运算（`add` / `mul` / `scale` / `dot` / `sum`）、数值稳定辅助（`abs` / `clip` / `reciprocal_safe` / `sqrt_add_eps`）
+
 - **Parameter 容器**（`basic/parameter.h`）：可训练参数（权重 Tensor + 累计梯度），`add_grad_inplace` / `zero_grad` / `dec_inplace`，供反向传播与优化器共享
-- **算子有状态化契约**（`core/operator.h`）：`OperatorBase` 改为 `forward(input)` / `backward(grad_output)` / `parameters()` / `init_params(rng)`，**废弃旧签名 `forward(input, config)`**；权重内建于算子、不再由 config 传入
-- **算子真实前反向**（`operators/`）：`dense_operator` / `conv2d_operator` 重写为有状态真实前后向（conv 用 `im2col + core::gemm`）；`activation_operator` 真实 ReLU/Sigmoid 前后向；**新增 `batch_norm_operator`**（3D/2D 布局自适应，训练/推理两态）；算子注册新增 `batch_norm`
-- **Optimizer + LRScheduler**（`training/optimizer.{h,cpp}` + `training/lr_scheduler.h`）：`Optimizer`（SGD 可选动量 / Adam / AdamW + 权重衰减[解耦/耦合] + 梯度裁剪 + NaN/inf 置零防御 + state 外部 map）；`LRScheduler`（Step/Cosine/Exponential，依 epoch 写入 Optimizer）
+
+- **算子有状态化契约**（`core/operator.h`）：`OperatorBase` 改为 `forward(input)` / `backward(grad_output)` / `parameters()` / `init_params(rng)`，**废弃旧签名** **`forward(input, config)`**；权重内建于算子、不再由 config 传入
+
+- **算子真实前反向**（`operators/`）：`dense_operator` / `conv2d_operator` 重写为有状态真实前后向（conv 用 `im2col + core::gemm`）；`activation_operator` 真实 ReLU/Sigmoid 前后向；**新增** **`batch_norm_operator`**（3D/2D 布局自适应，训练/推理两态）；算子注册新增 `batch_norm`
+
+- **Optimizer + LRScheduler**（`training/optimizer.{h,cpp}` + `training/lr_scheduler.h`）：`Optimizer`（SGD 可选动量 / Adam / AdamW + 权重衰减\[解耦/耦合] + 梯度裁剪 + NaN/inf 置零防御 + state 外部 map）；`LRScheduler`（Step/Cosine/Exponential，依 epoch 写入 Optimizer）
+
 - **Trainer**（`training/trainer.{h,cpp}`）：训练循环 + 梯度积累 + MSE 损失 + 检查点保存（json/yaml/onnx）
+
 - **数据加载**（`data/dataset.{h,cpp}` + `data/ndjson_dataset.{h,cpp}`）：`Dataset` / `Sample` / `Batch` / `Augmentor` / `DataLoader`（批处理 + shuffle） + `NdjsonDataset`（逐行 JSON，`{input,target}` 或纯数组两种行格式）
+
 - **InferenceEngine**（`inference/inference_engine.{h,cpp}`）：前向 / 批量前向 / softmax+topk 后处理 / `set_training` 透传 / save/load
+
 - **CheckpointIO**（`versioning/checkpoint_io.{h,cpp}`）：JSON / YAML / 轻量 `MYONNX` 三格式检查点，`save→load` 回环一致
+
 - **测试**（`tests/ai/neural_network/`）：新增 `test_optimizer` / `test_lr_scheduler` / `test_dataset` / `test_trainer` / `test_inference` / `test_checkpoint` / `test_conv2d_op` / `test_bn_op` / `test_yolov8_train`；适配 `test_core_interfaces` / `test_integration` / `test_operator_registry` / `test_operators`（弃占位 Tensor、改新签名）
 
 **Fixed**
 
 - **im2col/col2im 步长 bug**：`row_stride` 误用导致步长计算错误，修正为 `col_h * col_w`
-- **new_test_yolov8 缺 runtime 链接依赖**：补齐编译目标对 runtime 库的链接依赖
+
+- **new\_test\_yolov8 缺 runtime 链接依赖**：补齐编译目标对 runtime 库的链接依赖
+
 - **内置损失实现缺失**（`registry/loss_operators.{h,cpp}`）：新增 `MseLoss`、`CrossEntropyLoss` 并注册 `mse` / `cross_entropy` 到 `LossRegistry`
-- **ConfigParser 不解析 training 字段**：`json_to_config` 现在解析 `training` 对象（epochs / batch_size / learning_rate 等任意标量）
-- **new_test_yolov8 3 个既有失败用例**：改为 `DEPENDS AI`（去掉手动 cpp 列表）、测试内强制触发算子/损失静态注册；`operator_registry_has_all_operators` / `loss_registry_has_required_losses` / `training_config_validation` 全部通过（6/6）
+
+- **ConfigParser 不解析 training 字段**：`json_to_config` 现在解析 `training` 对象（epochs / batch\_size / learning\_rate 等任意标量）
+
+- **new\_test\_yolov8 3 个既有失败用例**：改为 `DEPENDS AI`（去掉手动 cpp 列表）、测试内强制触发算子/损失静态注册；`operator_registry_has_all_operators` / `loss_registry_has_required_losses` / `training_config_validation` 全部通过（6/6）
 
 **Added**
 
 - **LRScheduler 线性 Warmup**（`training/lr_scheduler.{h,cpp}`）：`LRSchedulerConfig` 新增 `warmup_epochs` / `warmup_initial_lr`（默认关闭，向后兼容）；warmup 阶段线性插值 `warmup_initial_lr→initial_lr`，之后余弦/指数/步进正常退火并衔接无跳变
+
 - **配置驱动检测损失**（`registry/loss_operators.{h,cpp}`）：新增 `CiouLoss`（注册 `ciou`，1-CIoU 边界框回归，前向 + 中心差分梯度校验）、`DflLoss`（注册 `dfl`，分布焦点损失 softmax 加权交叉熵）；`Trainer` 支持按 `TrainConfig.loss.type` 经 `LossRegistry` 声明式创建损失（type 为空回退 MSE 兜底），实现配置驱动网络约束
+
 - **测试**（`tests/ai/neural_network/`）：新增 `test_detection_loss`（CIoU/DFL 前向与数值梯度校验 + Trainer 配置 `ciou`/`dfl` 训练）；`test_lr_scheduler` 增 warmup 用例
-- **NDJSON 转换/缓存/下载逻辑搬迁 + 检测数据集**（`data/ndjson_converter.{h,cpp}` + `data/detect_dataset.{h,cpp}`）：将旧分支 `ndjson_converter` 的解析→COCO 转换→镜像下载→缓存检测逻辑复制到新分支（`AI::neural_network::data`），路径约定与旧分支一致从而**共享 `res/datasets/<name>/` 缓存**（命中不重复下载）；新增 `DetectDataset`（懒加载：只解析 instances.json 元数据，`get(index)` 时按需解码 jpg→缩放归一化→`[C,H,W]` NCHW 张量，target 为归一化框）
+
+- **NDJSON 转换/缓存/下载逻辑搬迁 + 检测数据集**（`data/ndjson_converter.{h,cpp}` + `data/detect_dataset.{h,cpp}`）：将旧分支 `ndjson_converter` 的解析→COCO 转换→镜像下载→缓存检测逻辑复制到新分支（`AI::neural_network::data`），路径约定与旧分支一致从而**共享** **`res/datasets/<name>/`** **缓存**（命中不重复下载）；新增 `DetectDataset`（懒加载：只解析 instances.json 元数据，`get(index)` 时按需解码 jpg→缩放归一化→`[C,H,W]` NCHW 张量，target 为归一化框）
+
 - **单图过拟合测试**（`tests/ai/neural_network/test_overfit_single_image.cpp`）：在真实单图缓存数据（`123.ndjson`，尺寸 1024，1 目标框）上多轮训练，验证数据管线 + 网络真实可收敛（缓存命中，loss 0.6679 → 0.0）
 
----
+***
 
-## [Unreleased] - 2026-08-29
+## \[Unreleased] - 2026-08-29
 
-### 🎯 neural_network 模块化神经网络架构
+### 🎯 neural\_network 模块化神经网络架构
 
 **Added**
 
-- **neural_network 核心模块**（`include/AI/neural_network/` + `src/AI/neural_network/`，编译目标 `mylib_AI`）：
+- **neural\_network 核心模块**（`include/AI/neural_network/` + `src/AI/neural_network/`，编译目标 `mylib_AI`）：
+
   - **核心接口**：`OperatorBase`（算子基类）、`LossBase`（损失函数基类）、`Network`（网络接口）、`NetworkConfig`（配置结构）
+
   - **注册表系统**：基于 `runtime::TypeRegistry` 实现 `OperatorRegistry`（算子注册表）和 `LossRegistry`（损失函数注册表），支持运行时动态注册和创建
+
   - **基础算子**：`Conv2dOperator`（卷积）、`DenseOperator`（全连接）、`ActivationOperator`（ReLU/Sigmoid）
+
   - **配置解析器**：`ConfigParser` 支持 JSON 配置文件解析，验证网络结构有效性
+
   - **网络构建器**：`NetworkBuilder` 支持从 JSON 配置构建网络，`BasicNetwork` 提供基础实现
+
   - **版本管理**：`VersionRouter` 支持多版本模型路由，`V1Handler`/`V2Handler` 提供版本处理器
+
   - **运行时调度**：`RuntimeScheduler` 支持 CPU DAG 并发和 GPU 串行执行，`DAGNode` 提供 DAG 节点抽象
 
-- **neural_network 测试**（`tests/ai/neural_network/`）：
+- **neural\_network 测试**（`tests/ai/neural_network/`）：
+
   - `test_core_interfaces`：核心接口测试（21 项）
+
   - `test_operator_registry`：算子注册表测试（8 项）
+
   - `test_loss_registry`：损失函数注册表测试（11 项）
+
   - `test_operators`：基础算子测试（16 项）
+
   - `test_config_parser`：配置解析器测试（8 项）
+
   - `test_network_builder`：网络构建器测试（6 项）
+
   - `test_version_router`：版本路由器测试（14 项）
+
   - `test_runtime_scheduler`：运行时调度器测试（18 项）
+
   - `test_network_integration`：集成测试（26 项）
+
   - **总计**：128 项测试全部通过
 
-- **neural_network 开发手册**（`docs/开发手册/ai/neural_network/`）：
-  - README.md：模块概述、快速开始
-  - 01_architecture.md：架构设计与核心概念
-  - 02_core_interfaces.md：核心接口详解
-  - 03_registry_system.md：注册表系统
-  - 04_config_parser.md：配置解析器
-  - 05_network_builder.md：网络构建器
-  - 06_operators.md：内置算子
-  - 07_versioning.md：版本管理
-  - 08_runtime.md：运行时调度
-  - 09_migration_guide.md：从 ai_network 迁移指南
+- **neural\_network 开发手册**（`docs/开发手册/ai/neural_network/`）：
 
-- **neural_network 设计文档**：
+  - README.md：模块概述、快速开始
+
+  - 01\_architecture.md：架构设计与核心概念
+
+  - 02\_core\_interfaces.md：核心接口详解
+
+  - 03\_registry\_system.md：注册表系统
+
+  - 04\_config\_parser.md：配置解析器
+
+  - 05\_network\_builder.md：网络构建器
+
+  - 06\_operators.md：内置算子
+
+  - 07\_versioning.md：版本管理
+
+  - 08\_runtime.md：运行时调度
+
+  - 09\_migration\_guide.md：从 ai\_network 迁移指南
+
+- **neural\_network 设计文档**：
+
   - `docs/compose/specs/2026-01-27-neural-network-modularization-design.md`：架构设计规范
+
   - `docs/compose/plans/2026-01-27-neural-network-modularization-plan.md`：实现计划
 
 **Changed**
 
-- `src/AI/CMakeLists.txt`：新增 neural_network 源文件
+- `src/AI/CMakeLists.txt`：新增 neural\_network 源文件
+
 - `tests/ai/neural_network/CMakeLists.txt`：新增测试目标
-- `CONTEXT.md`：新增 neural_network 模块信息
-- `CHANGELOG.md`：记录 neural_network 模块变更
+
+- `CONTEXT.md`：新增 neural\_network 模块信息
+
+- `CHANGELOG.md`：记录 neural\_network 模块变更
 
 **Tests**
 
 - 128 项测试全部通过（Debug/MSVC）
 
----
+***
 
-## [Unreleased] - 2026-08-29
+## \[Unreleased] - 2026-08-29
 
-### 🎯 neural_network 模块 GEMM 优化迁移 + CPU 能力自动路由
+### 🎯 neural\_network 模块 GEMM 优化迁移 + CPU 能力自动路由
 
 **Added**
 
 - **GEMM 核心实现**（`include/AI/neural_network/core/gemm.h` + `src/AI/neural_network/core/gemm.cpp`）：
+
   - **AVX-512 实现**：16 个 float 并行处理，8x16 分块微核，FMADD/FMSUB FMA 指令
+
   - **AVX2 + FMA 实现**：8 个 float 并行处理，4x8 分块微核，FMA3 指令
+
   - **SSE 实现**：4 个 float 并行处理，2x4 分块微核
+
   - **朴素实现**：纯标量计算，用于不支持 SIMD 的平台或作为 fallback
+
   - **缓存分块**：L1 32KB 分块 32x32，L2 256KB 分块 128x128
+
   - **循环展开**：内层循环展开 4-8 次，减少分支预测失败
-  - **运行时对齐检测**：根据数据对齐状态选择 load_ps/loadu_ps 指令
+
+  - **运行时对齐检测**：根据数据对齐状态选择 load\_ps/loadu\_ps 指令
 
 - **CPU 能力检测和路由**（`include/AI/neural_network/core/cpu_dispatch.h` + `src/AI/neural_network/core/cpu_dispatch.cpp`）：
+
   - 集成 `runtime::device::CpuProbe`，跨平台 CPU 指令集检测
+
   - 检测 SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2/FMA/AVX/AVX2/AVX-512F/AVX-512VL/AVX-512BW/AVX-512DQ
+
   - **自动路由链**：AVX-512 → AVX2 + FMA → AVX → SSE4.2 → SSE2 → 朴素
+
   - **初始化时机**：网络初始化时（`RuntimeScheduler::init`）完成定性，检测结果缓存到静态变量
+
   - 线程安全单例，`init()` 只调用一次
 
 - **GEMM 测试**（`tests/ai/neural_network/test_gemm.cpp`）：
+
   - 正确性测试：各实现版本的结果一致性
+
   - 路由测试：自动选择最佳实现
+
   - 性能测试：AVX-512/AVX2/SSE/NAIVE 性能对比
+
   - 边界条件测试：空矩阵、单元素矩阵、大矩阵
 
 **Changed**
 
 - `include/AI/neural_network/operators/conv2d_operator.h`：集成 GEMM，添加 im2col/col2im 声明
+
 - `src/AI/neural_network/operators/conv2d_operator.cpp`：添加 im2col/col2im 实现
+
 - `src/AI/neural_network/runtime/runtime_scheduler.cpp`：在 `RuntimeScheduler::init()` 中调用 `CPUDispatch::instance().init()`
-- `src/AI/CMakeLists.txt`：添加 gemm.cpp、cpu_dispatch.cpp，设置 SIMD 编译标志（`/arch:AVX2`）
-- `tests/ai/neural_network/CMakeLists.txt`：添加 test_gemm 目标
+
+- `src/AI/CMakeLists.txt`：添加 gemm.cpp、cpu\_dispatch.cpp，设置 SIMD 编译标志（`/arch:AVX2`）
+
+- `tests/ai/neural_network/CMakeLists.txt`：添加 test\_gemm 目标
 
 **Performance**
 
 - AMD Ryzen 9 9955HX（128x128x128 矩阵）：
+
   - NAIVE: 4.5ms
+
   - SSE: 1.9ms
+
   - AVX2: 0.6ms
+
   - AVX-512: 0.003ms
 
 **Tests**
 
 - 22 项 GEMM 测试 + 16 项算子测试 + 18 项运行时调度器测试全部通过
 
----
+***
 
-## [Unreleased] - 2026-08-29
+## \[Unreleased] - 2026-08-29
 
 ### 🎛️ parser 模块新增通用 YAML 解析分支（parser::yaml）
 
 **Added**
 
 - **yaml 子模块**（`include/parser/yaml/yaml_value.h` + `yaml_parser.h` + `src/parser/yaml_parser.cpp`，并入 `mylib_parser`，自研无第三方依赖）：
+
   - `yaml_value`：与 `json_value` 风格一致的通用值类型（`std::variant` 存 `null/boolean/number/string/sequence/mapping`），映射采用**保序容器**保留源文件键顺序；提供 `type()`/`is_*`/`as_*`/`operator[]`/`has`/`keys`/`size`/`operator==`
+
   - `yaml_parser`：`parse(text)` / `parse_file(path)` 返回 `parser_result<yaml_value>`，失败返回 `parser::error` + 行号，不抛异常
+
   - 解析能力：标量自动类型识别（int/float/bool/null/string，引号与行内注释剥离）、映射（`key: value`）、序列（`- item`）、缩进嵌套块、内联 `[...]`/`{...}`、注释/空行/`---`/`...` 跳过
 
 **Changed**
 
 - `src/parser/CMakeLists.txt`：SOURCES 新增 `yaml_parser.cpp`；HEADERS 新增 `yaml/yaml_value.h`、`yaml/yaml_parser.h`
+
 - `tests/parser/CMakeLists.txt`：新增 `test_yaml_parser`
 
 **Tests**
 
 - `tests/parser/test_yaml_parser.cpp`（debug::test 风格）：值类型 / 标量类型 / 嵌套映射 / 内联与块序列 / 序列映射（YOLOv8 风格）/ 注释 / 引号 / 文件往返 / 容错，18/18 通过（Debug/MSVC）
 
----
+***
 
-## [Unreleased] - 2026-08-29
+## \[Unreleased] - 2026-08-29
 
 ### 🎛️ mylib runtime 设备能力检测 + 通用注册表子模块（runtime v1.1.0）
 
 **Added**
 
 - **device 设备能力检测子模块**（`include/runtime/device/` + `src/runtime/device/`，编译目标 `mylib_runtime_device`）：
-  - `types.hpp`：枚举 `cpu_arch`（x86_32/x86_64/arm_32/arm_64/riscv_64/wasm…）、`cpu_feature`（SSE~AVX2~AVX-512、NEON/SVE/DotProd、BMI/POPCNT 等 23 项）、`gpu_kind`、`gpu_backend`；结构体 `cpu_info`（arch/vendor/brand/hw_threads/physical_cores/base_freq_ghz/features + `supports()`/`to_string()`）、`gpu_info`（name/vendor/kind/backend/vram_bytes/has_compute/available）、`device_info`（cpu/gpus/os_name/os_version + `to_string()`）
-  - `cpu_info.hpp` 类 `CpuProbe`：`static query()` 跨平台 CPU 指令集检测（x86 经 CPUID 探测 SSE~AVX2~AVX-512 并校验 OS XCR0 位；ARM 编译宏 + Linux `/proc/cpuinfo` 运行时特征；其它架构尽力而为）+ `static supports(feature)`（内部缓存）；物理核心数/基准频率尽力而为
+
+  - `types.hpp`：枚举 `cpu_arch`（x86\_32/x86\_64/arm\_32/arm\_64/riscv\_64/wasm…）、`cpu_feature`（SSE~~AVX2~~AVX-512、NEON/SVE/DotProd、BMI/POPCNT 等 23 项）、`gpu_kind`、`gpu_backend`；结构体 `cpu_info`（arch/vendor/brand/hw\_threads/physical\_cores/base\_freq\_ghz/features + `supports()`/`to_string()`）、`gpu_info`（name/vendor/kind/backend/vram\_bytes/has\_compute/available）、`device_info`（cpu/gpus/os\_name/os\_version + `to_string()`）
+
+  - `cpu_info.hpp` 类 `CpuProbe`：`static query()` 跨平台 CPU 指令集检测（x86 经 CPUID 探测 SSE~~AVX2~~AVX-512 并校验 OS XCR0 位；ARM 编译宏 + Linux `/proc/cpuinfo` 运行时特征；其它架构尽力而为）+ `static supports(feature)`（内部缓存）；物理核心数/基准频率尽力而为
+
   - `gpu_info.hpp` 抽象 `GpuProbe`（`query()`/`backend_name()` 扩展点）+ `GpuProbeService`（静态 `register_probe`/`unregister_probe`/`query_all`/`registered_backends`，可插拔注册探测器，默认无后端不探测，跨平台不依赖 RHI）
+
   - `performance_monitor.hpp` 类 `PerformanceMonitor`（header：基于 `std::chrono` 全平台可用）：`begin_frame`/`end_frame`/`add_sample`、`average_ms`/`min_ms`/`max_ms`/`fps`/`sample_count`、`reset`、滑动窗口 `window_size`/`set_window_size`，并预留 `register_gpu_timer`/`last_gpu_ms` GPU 计时扩展点（线程安全）
+
   - `device.hpp`：`query_device()` 产出完整设备画像 + `cached_device()` 线程安全惰性缓存
+
 - **registry 通用注册表子模块**（`include/runtime/registry/` + `src/runtime/registry/registry.cpp` 占位 TU，编译目标 `mylib_runtime_registry`，主体 header-only）：
+
   - `registry.hpp`：值枚举 `value_type`（null/boolean/integer/number/string/blob）；类 `RegistryValue`（基于 `std::variant` 的多态值容器，便捷构造 + `from_*` 静态工厂 + `type()`/`is_null()`/`get_t<T>()`/`to_string()` + `operator==`；错误统一 `mylib::result`）；类 `KeyValueRegistry`（线程安全：`set_value`/`set_int`/`set_double`/`set_string`/`set_bool`/`set_blob`、`get_value`/`get<T>`、`has_key`/`contains`、`remove`、`clear`、`size`、`keys`、`dump` 文本序列化）；全局 `registry(pattern)`（按名懒创建，默认 "default"）+ 线程局部 `thread_registry()`
+
   - `type_registry.hpp` 类 `TypeRegistry`（线程安全类型/工厂注册表）：`register_creator`/`create`/`unregister`/`has`/`names`/`clear`/`size` + 便捷模板 `register_type<T>`/`create_typed<T>`；全局单例 `type_registry_index()`
 
 **Changed**
 
 - `src/runtime/CMakeLists.txt`：新增 `add_subdirectory(device)`、`add_subdirectory(registry)`；`mylib_runtime` 依赖新增 `runtime_device`、`runtime_registry`
+
 - `cmake/InstallRules.cmake`：导出目标列表新增 `mylib_runtime_device`、`mylib_runtime_registry`
-- `tests/runtime/CMakeLists.txt`：新增 `test_device`（链 runtime + runtime_device + debug_test）、`test_registry`（链 runtime_registry + debug_test）
+
+- `tests/runtime/CMakeLists.txt`：新增 `test_device`（链 runtime + runtime\_device + debug\_test）、`test_registry`（链 runtime\_registry + debug\_test）
 
 **Tests**
 
 - `tests/runtime/test_device.cpp`（debug::test 风格）6/6 通过（Release/MSVC）
+
 - `tests/runtime/test_registry.cpp`（debug::test 风格）12/12 通过（Release/MSVC）
 
----
+***
 
-## [Unreleased] - 2026-08-29
+## \[Unreleased] - 2026-08-29
 
 ### 标准 ONNX 通用解析落地（parser/onnx + AI 模块后端全线接入，1.14.23）
 
 **Added**
 
-- **parser 模块新增标准 ONNX 解析/序列化**（`include/parser/onnx/` + `src/parser/onnx_parser.cpp`/`onnx_writer.cpp`，并入 `mylib_parser`）：纯 C++ 手写 protobuf wire-format，零第三方依赖，完整解析 `ModelProto/GraphProto/NodeProto/TensorProto/AttributeProto/ValueInfoProto/TypeProto/TensorShapeProto`（含 raw/packed 数据、metadata_props、子图）；`onnx_proto.h` 定义了与官方 onnx.proto 字段编号一致的数据结构，`to_buffer/to_file` 支持标准导出；`is_onnx_buffer` 轻量识别。测试 `tests/parser/test_onnx.cpp`（往返/健壮性/文件）3/3 通过
-- **model_io 标准 ONNX 导出 + onnx 源格式互转**（`src/ai_network/api/model_io.cpp`）：`model_exporter::export_onnx` 由原"伪 ONNX 自定义容器"升级为真实标准 ONNX ModelProto（initializer 存权重/偏置 `weights_i`/`biases_i`，模型信息入 metadata_props）；新增 `load_onnx` 通用加载（提取全部 initializer → weights/biases，支持 `weights_i`/`biases_i` 布局还原与通用 bias 语义分组）；`convert()` 补齐 ONNX 源分支，实现 `json/bin↔onnx` 对称互转
+- **parser 模块新增标准 ONNX 解析/序列化**（`include/parser/onnx/` + `src/parser/onnx_parser.cpp`/`onnx_writer.cpp`，并入 `mylib_parser`）：纯 C++ 手写 protobuf wire-format，零第三方依赖，完整解析 `ModelProto/GraphProto/NodeProto/TensorProto/AttributeProto/ValueInfoProto/TypeProto/TensorShapeProto`（含 raw/packed 数据、metadata\_props、子图）；`onnx_proto.h` 定义了与官方 onnx.proto 字段编号一致的数据结构，`to_buffer/to_file` 支持标准导出；`is_onnx_buffer` 轻量识别。测试 `tests/parser/test_onnx.cpp`（往返/健壮性/文件）3/3 通过
+
+- **model\_io 标准 ONNX 导出 + onnx 源格式互转**（`src/ai_network/api/model_io.cpp`）：`model_exporter::export_onnx` 由原"伪 ONNX 自定义容器"升级为真实标准 ONNX ModelProto（initializer 存权重/偏置 `weights_i`/`biases_i`，模型信息入 metadata\_props）；新增 `load_onnx` 通用加载（提取全部 initializer → weights/biases，支持 `weights_i`/`biases_i` 布局还原与通用 bias 语义分组）；`convert()` 补齐 ONNX 源分支，实现 `json/bin↔onnx` 对称互转
 
 **Changed**
 
 - **YOLOv8 ONNX 改为标准格式**：`yolov8_network::export_onnx/load_onnx` 实现由 header 移至新文件 `src/ai_network/Compatible/yolov8/yolov8_onnx_io.cpp`（避免在 header 暴露顶层 `parser` 命名空间、消除与 yolo 内部 `parser` 的歧义）；导出为真实标准 ONNX（结构 config 存 `metadata_props["mylib_config"]`、权重存 initializer `params`），加载时内嵌 config 自包含重建 + initializer 权重恢复；`test_model_save` 4/4 通过（含标准 ONNX 自包含往返）
-- **推理统一加载标准 ONNX**：新增 `onnx_adapter`（`include/AI/inference/adapters/onnx_adapter.h` + `src/ai_network/inference/adapters/onnx_adapter.cpp`），`REGISTER_MODEL_ADAPTER(onnx, ...)` 注册 model_registry，统一识别任何合法标准 ONNX（yolov8 委托 `yolov8_network`，其它架构返回明确指引走 model_io 转格式）；`yolo_adapter::can_load` 改用标准 ONNX 识别（stub 探测 + metadata model_type=yolov8）；`test_inference_framework` 6/6 通过
+
+- **推理统一加载标准 ONNX**：新增 `onnx_adapter`（`include/AI/inference/adapters/onnx_adapter.h` + `src/ai_network/inference/adapters/onnx_adapter.cpp`），`REGISTER_MODEL_ADAPTER(onnx, ...)` 注册 model\_registry，统一识别任何合法标准 ONNX（yolov8 委托 `yolov8_network`，其它架构返回明确指引走 model\_io 转格式）；`yolo_adapter::can_load` 改用标准 ONNX 识别（stub 探测 + metadata model\_type=yolov8）；`test_inference_framework` 6/6 通过
+
 - **CMake**：`mylib_ai_network` 增加 `mylib_parser` 依赖与 MSVC `/bigobj`（Debug 大翻译单元）；`src/ai_network/CMakeLists.txt`、`src/parser/CMakeLists.txt` 源/头登记
 
----
+***
 
 ## 历史 - 2026-08-26
 
-### ai_cli 训练 warmup 配置显式补齐（Web 表单）
+### ai\_cli 训练 warmup 配置显式补齐（Web 表单）
 
 **Added**
 
@@ -463,134 +627,167 @@
 
 - `examples/ai_cli/res/main.html`：训练配置「学习率」行补 Warmup 预热轮数，梯度裁剪下移单列，提交体含 `warmup_epochs`（类型 int）
 
----
+***
 
-## [Unreleased] - 2026-08-27
+## \[Unreleased] - 2026-08-27
 
-### 🎛️ ai_cli 训练监控 UI 对齐 Web 信息密度 + 服务端 COCO 计数/内存池解析增强
+### 🎛️ ai\_cli 训练监控 UI 对齐 Web 信息密度 + 服务端 COCO 计数/内存池解析增强
 
 **Added**
 
-- **前端监控页信息密度增强**（`examples/ai_cli/src/frontend/frontend.cpp` `frontend_view_logs` 右侧"网络与训练进度"面板）：对齐 Web 界面（`res/main.html`）网络信息展示，新增多块标签——网络信息（`net_info`：输入 `[..]` / 类别 / 参数量）、Loss + 各损失分量（`net_loss`，对齐 HTML tf-losscomp）、lr / 单轮耗时 / 进度（`net_metric`，对齐 tf-lr/tf-dur/tf-progress）、保存格式（`net_format`）、数据集 / COCO / 调度状态（`net_status`，对齐 sk-*）、训练配置 轮数 / 批次 / lr（`net_config`，对齐 sk-config）
+- **前端监控页信息密度增强**（`examples/ai_cli/src/frontend/frontend.cpp` `frontend_view_logs` 右侧"网络与训练进度"面板）：对齐 Web 界面（`res/main.html`）网络信息展示，新增多块标签——网络信息（`net_info`：输入 `[..]` / 类别 / 参数量）、Loss + 各损失分量（`net_loss`，对齐 HTML tf-losscomp）、lr / 单轮耗时 / 进度（`net_metric`，对齐 tf-lr/tf-dur/tf-progress）、保存格式（`net_format`）、数据集 / COCO / 调度状态（`net_status`，对齐 sk-\*）、训练配置 轮数 / 批次 / lr（`net_config`，对齐 sk-config）
 
 - **服务端 COCO 计数解析**（`examples/ai_cli/src/server/training_parser.cpp`）：新增 `parse_coco_counts()`，解析 `COCO 加载完成: ... 192张train，0张val，0张test` 行，把 train/val/test 张数写入 `current["coco"]{train,val,test}`
+
 - **epoch 行尾内存池统计解析**（`training_parser.cpp` `parse_epoch_line()`）：解析行尾 `pool[created=.. reused=.. bytes=..]` 保存到 `current["mem_pool"]`（`commit_epoch` 透传，仅展示/诊断，不影响 loss/进度）
 
 **Files**
 
 - `examples/ai_cli/src/frontend/frontend.cpp`
+
 - `examples/ai_cli/src/server/training_parser.cpp`
+
 - `examples/ai_cli/README.md`、`examples/ai_cli/docs/API.md`（版本 1.2.0→1.3.0，`current{}` 补充 `coco`/`mem_pool` 字段）
 
----
+***
 
-## [Unreleased] - 2026-08-26
+## \[Unreleased] - 2026-08-26
 
-### 🎯 ai_cli vision 目标检测真实推理接入（vision 由 Phase 1 模拟升级为真实推理）
+### 🎯 ai\_cli vision 目标检测真实推理接入（vision 由 Phase 1 模拟升级为真实推理）
 
 **Added**
 
-- **常驻目标检测工具 `tools/vision.exe`**（新文件 `examples/ai_cli/tools/vision.cpp`，`tools/CMakeLists.txt` 新增 `tools_vision` 目标，`OUTPUT_NAME=vision`，输出 `tools/`，post_build 复制 `tools/res`，链 `ai_network`/`ai_network_gpu`/`message`/`parser`/`file` + RHI + OpenCV）：`--model`/`--conf`/`--device`（`cpu`/`rhi-gl`/`rhi-dx`）参数；模型目录约定 `<vision.exe 所在=tools>/res/models/<模型名>/`（内含 `.pt`/`.json`/`.onnx`，工具用 `AI::inference::from` 逐个探测可加载者）；stdin 每行=图像 base64（置信度由 `--conf` 固定），`exit`/`quit` 退出常驻循环；stdout 协议行 `[result]<JSON>[result/]`（JSON 含 `time_ms` 每帧处理耗时、`image` 标注图 base64、`detections[{bbox,class,confidence}]`），错误 `[error]<msg>[error/]`，日志一律走 stderr；推理复用统一黑盒推理框架 `AI::inference`，解码/画框用 OpenCV（未启用 OpenCV 时 `image` 为空串）
-- **服务端 vision IPC 模块**（新文件 `src/server/vision_ipc.h/cpp`，已加入 ai_cli 主 CMake SOURCES）：常驻 `ProcessPipe` 管理 `get_exe_dir()/tools/vision(.exe)`（工作目录 `tools/`）；`start_vision(model_name, device, conf)` 启动 / 按模型名切换重启、`stop_vision()`（向 stdin 写 `exit`）、`submit_vision_detect(base64)`（写 stdin 并等待结果行回填，超时 60s）、`get_vision_task(task_id)` 查询历史、`vision_tool_available()` 判断工具是否存在
+- **常驻目标检测工具** **`tools/vision.exe`**（新文件 `examples/ai_cli/tools/vision.cpp`，`tools/CMakeLists.txt` 新增 `tools_vision` 目标，`OUTPUT_NAME=vision`，输出 `tools/`，post\_build 复制 `tools/res`，链 `ai_network`/`ai_network_gpu`/`message`/`parser`/`file` + RHI + OpenCV）：`--model`/`--conf`/`--device`（`cpu`/`rhi-gl`/`rhi-dx`）参数；模型目录约定 `<vision.exe 所在=tools>/res/models/<模型名>/`（内含 `.pt`/`.json`/`.onnx`，工具用 `AI::inference::from` 逐个探测可加载者）；stdin 每行=图像 base64（置信度由 `--conf` 固定），`exit`/`quit` 退出常驻循环；stdout 协议行 `[result]<JSON>[result/]`（JSON 含 `time_ms` 每帧处理耗时、`image` 标注图 base64、`detections[{bbox,class,confidence}]`），错误 `[error]<msg>[error/]`，日志一律走 stderr；推理复用统一黑盒推理框架 `AI::inference`，解码/画框用 OpenCV（未启用 OpenCV 时 `image` 为空串）
+
+- **服务端 vision IPC 模块**（新文件 `src/server/vision_ipc.h/cpp`，已加入 ai\_cli 主 CMake SOURCES）：常驻 `ProcessPipe` 管理 `get_exe_dir()/tools/vision(.exe)`（工作目录 `tools/`）；`start_vision(model_name, device, conf)` 启动 / 按模型名切换重启、`stop_vision()`（向 stdin 写 `exit`）、`submit_vision_detect(base64)`（写 stdin 并等待结果行回填，超时 60s）、`get_vision_task(task_id)` 查询历史、`vision_tool_available()` 判断工具是否存在
+
 - **HTTP 端点**（`src/server/server_http.cpp`）：`POST /api/vision/model`（加载/切换常驻模型，校验 `<ai_cli>/tools/res/models/<模型名>/` 目录存在，入参 `model_path`/`device[cpu|rhi-gl|rhi-dx]`/`confidence`）；`POST /api/vision/detect`（校验已加载否则 409、需 `image` base64，同步返回 `detections`/`inference_time_ms`/`annotated_image`）；`GET /api/vision/result/{task_id}` 与 `GET /api/vision/stdout/{task_id}`（未知任务 404 `TASK_NOT_FOUND`）；保留旧 `POST /api/vision` 快捷入口（未加载且带 `model_path` 时先加载，返回旧格式 `detections`+`inference_time`）
+
 - **前端视觉检测子页面**（`src/frontend/frontend.cpp` `run_vision_page`）：主菜单「视觉检测」——输入模型名（默认 yolov8）→ `POST /api/vision/model` → 循环输入图片文件路径 → 读取 → base64 → `POST /api/vision/detect` → 控制台打印 detections/耗时，收到 `annotated_image` 后用 OpenCV `imshow` 显示标注图（`USE_OPENCV` 守卫，未启用时提示跳过）
 
 **Changed**
 
 - `/api/status` 的 `modules.vision.available` 改为 `vision_tool_available()`（真实判定 `tools/vision(.exe)` 是否可执行），不再为固定值
+
 - `run_server` 关闭前调用 `stop_vision()` 优雅停止常驻 vision 进程
+
 - 置信度由模型加载（`/api/vision/model` 的 `confidence` → 工具 `--conf`）固定；detect 请求的 `confidence` 暂作为参考
+
 - 主 `examples/ai_cli` CMake 增加 OpenCV 链接（`USE_OPENCV`）供前端显示标注图
 
 **Files**
 
 - `examples/ai_cli/tools/vision.cpp`（新增）
+
 - `examples/ai_cli/src/server/vision_ipc.h/cpp`（新增）
+
 - `examples/ai_cli/src/server/server_http.cpp`、`examples/ai_cli/src/frontend/frontend.cpp`、`examples/ai_cli/tools/CMakeLists.txt`、`examples/ai_cli/CMakeLists.txt`（修改）
+
 - `examples/ai_cli/docs/API.md`（版本 1.1.0→1.2.0，vision 四端点真实语义 + 4.2 子进程协议节）
 
----
+***
 
-## [Unreleased] - 2026-08-26
+## \[Unreleased] - 2026-08-26
 
 ### 🧩 AI 黑盒推理框架（AI::inference 核心已实施）
 
 **Added**
 
 - **AI 黑盒推理框架核心**（命名空间 `AI::inference`）：新增头文件 `include/AI/inference/`（`inference.h` 统一入口 / `inference_builder.h` 链式 API / `inference_result.h` 类型安全结果 / `model_adapter.h` 适配层 / `model_registry.h` 文件→适配器路由 / `device_selector.h` 设备选择 / `adapters/yolo_adapter.h`）与源码 `src/ai_network/inference/`（并入现有静态库 `mylib_ai_network`）——`inference::from("model.pt").run(...)` 加载即用、链式调用、结果类型安全
-- **`model_adapter_base` + `model_registry`**：统一适配器基类与黑盒路由（文件扩展名 → 各适配器 `can_load()` 内容式探测），`REGISTER_MODEL_ADAPTER` 宏静态注册、`override_adapter()` 手动覆盖
+
+- **`model_adapter_base`** **+** **`model_registry`**：统一适配器基类与黑盒路由（文件扩展名 → 各适配器 `can_load()` 内容式探测），`REGISTER_MODEL_ADAPTER` 宏静态注册、`override_adapter()` 手动覆盖
+
 - **`device_selector`**：设备解析（`auto`/`cpu`/`rhi-gl`/`rhi-dx`），自动模式选 RHI 最优后端（Win: DX12，其他: GL）+ CPU 回退；`to_network_device()`/`is_rhi()` 映射网络层设备
+
 - **`inference_builder`**：`from()` 链式 API（`device()`/`preprocess()`/`conf_threshold()`/`iou_threshold()`/`max_detections()`/`run()`/`meta()`），延迟加载模型（首次 `run()` 才真正加载）
+
 - **`inference_result`**：独立 `tensor_data` + 类型安全专用包装（`detect_result`/`classify_result`），`as<T>()`/`output<T>()` 提取
+
 - **`yolo_adapter`**：复用 `yolov8_network::load/predict` + `parse_detections`，自实现 letterbox(640) 预处理 + 逆映射回原图后处理；内含式识别 .pt/.json 的 `type="yolov8"` 与 .onnx 的 `ONNX` 魔数；注册宏置于头文件末尾，规避静态库按需拉取 .obj 时注册对象被丢弃的链接问题
-- **CMake**：`src/ai_network/CMakeLists.txt` 的 `mylib_ai_network` 源列表登记 5 个 .cpp（inference_result/device_selector/model_registry/inference_builder/adapters/yolo_adapter）
-- **测试** `tests/ai/test_inference_framework.cpp`（debug::test 框架，6 项全部通过：结果类型 / 设备选择 / 注册表 / can_load / 无效路径优雅失败 / YOLOv8 端到端 `from().run()`），已注册入 `tests/ai/CMakeLists.txt` 并加入 `test_ai` 聚合目标
-- 设计文档 `docs/compose/specs/2026-08-24-blackbox-inference-framework-design.md` 状态 Draft → 核心已实施（S11 步骤 1-3 基础/YOLOv8/链式 API）；MLP 适配器 / ai_cli HTTP 端点 / CLI 工具为后续
+
+- **CMake**：`src/ai_network/CMakeLists.txt` 的 `mylib_ai_network` 源列表登记 5 个 .cpp（inference\_result/device\_selector/model\_registry/inference\_builder/adapters/yolo\_adapter）
+
+- **测试** `tests/ai/test_inference_framework.cpp`（debug::test 框架，6 项全部通过：结果类型 / 设备选择 / 注册表 / can\_load / 无效路径优雅失败 / YOLOv8 端到端 `from().run()`），已注册入 `tests/ai/CMakeLists.txt` 并加入 `test_ai` 聚合目标
+
+- 设计文档 `docs/compose/specs/2026-08-24-blackbox-inference-framework-design.md` 状态 Draft → 核心已实施（S11 步骤 1-3 基础/YOLOv8/链式 API）；MLP 适配器 / ai\_cli HTTP 端点 / CLI 工具为后续
 
 **Files**
 
 - `include/AI/inference/inference.h`、`inference_builder.h`、`inference_result.h`、`model_adapter.h`、`model_registry.h`、`device_selector.h`、`adapters/yolo_adapter.h`（新增）
+
 - `src/ai_network/inference/inference_builder.cpp`、`inference_result.cpp`、`model_registry.cpp`、`device_selector.cpp`、`adapters/yolo_adapter.cpp`（新增）
+
 - `src/ai_network/CMakeLists.txt`、`tests/ai/CMakeLists.txt`、`tests/ai/test_inference_framework.cpp`（修改/新增）
 
----
+***
 
-## [Unreleased] - 2026-08-26
+## \[Unreleased] - 2026-08-26
 
-### 🐛 ai_cli 实时日志自动滚动偏移修复（UI v3.11.1）
+### 🐛 ai\_cli 实时日志自动滚动偏移修复（UI v3.11.1）
 
 **Fixed**
 
-- **`terminal_console_output::append()` 贴底使用旧行数**（`include/UI/Terminal/control/console_output.h`）：原实现在追加新日志行后直接调 `scroll_.scroll_to_bottom()`，而 `scroll_to_bottom` 使用的是尚未刷新的旧 `content_height_`（该值只在 render 循环处理 `update()` 阶段才被 `set_content_height(lines_.size())` 刷新），导致追加行数越多滚动偏移越偏低，auto_scroll 停在历史/中间位置、最新行不在视口内——使 ai_cli 前端"实时日志"区滚动不正确（后台日志页因增量小、视口大不明显）。修复：在 `scroll_to_bottom()` 之前先 `scroll_.set_content_height(lines_.size())`，保证贴底基于最新行数。代码已编译通过
+- **`terminal_console_output::append()`** **贴底使用旧行数**（`include/UI/Terminal/control/console_output.h`）：原实现在追加新日志行后直接调 `scroll_.scroll_to_bottom()`，而 `scroll_to_bottom` 使用的是尚未刷新的旧 `content_height_`（该值只在 render 循环处理 `update()` 阶段才被 `set_content_height(lines_.size())` 刷新），导致追加行数越多滚动偏移越偏低，auto\_scroll 停在历史/中间位置、最新行不在视口内——使 ai\_cli 前端"实时日志"区滚动不正确（后台日志页因增量小、视口大不明显）。修复：在 `scroll_to_bottom()` 之前先 `scroll_.set_content_height(lines_.size())`，保证贴底基于最新行数。代码已编译通过
 
 **Files**
 
 - `include/UI/Terminal/control/console_output.h`
 
----
+***
 
-## [Unreleased] - 2026-08-26
+## \[Unreleased] - 2026-08-26
 
-### 🐛 ai_cli 训练实时日志断裂修复（ProcessPipe 读线程 EOF 误判 + stderr 回传）
+### 🐛 ai\_cli 训练实时日志断裂修复（ProcessPipe 读线程 EOF 误判 + stderr 回传）
 
 **Fixed**
 
-- **`ProcessPipe` 读线程「瞬时无数据≠EOF」**（`src/communication/core/process_pipe.cpp`）：原 `PeekNamedPipe` 返回 `bytes_avail==0` 的分支会把它当管道断开处理——`CloseHandle` 丢弃 stdout 读句柄并把 `handles[0]` 替换为进程句柄，导致被拉起子进程（如 train_models）后续全部输出堆积在管道 FIFO 无人读取：前端实时日志空白、Epoch/batch/网络参数解析不出、后台日志页刷「[DBG] 管道断开/EOF」、服务端空等退出标识。修复：`bytes_avail==0` 时保持句柄并返回 true，让 `WaitForMultipleObjects` 继续等待下一批数据；真正的管道断开仍以 `PeekNamedPipe` 返回 FALSE 为准
-- **训练子进程 stderr 归入统一解析入口**（`examples/ai_cli/src/server/training_ipc.cpp`）：为 train_models 管道补上 `set_error_callback(handle_train_output)`，使子进程打到 stderr 的输出（argparse 报错、库告警等）同样进入统一解析入口，避免实时日志/进度解析丢失
+- **`ProcessPipe`** **读线程「瞬时无数据≠EOF」**（`src/communication/core/process_pipe.cpp`）：原 `PeekNamedPipe` 返回 `bytes_avail==0` 的分支会把它当管道断开处理——`CloseHandle` 丢弃 stdout 读句柄并把 `handles[0]` 替换为进程句柄，导致被拉起子进程（如 train\_models）后续全部输出堆积在管道 FIFO 无人读取：前端实时日志空白、Epoch/batch/网络参数解析不出、后台日志页刷「\[DBG] 管道断开/EOF」、服务端空等退出标识。修复：`bytes_avail==0` 时保持句柄并返回 true，让 `WaitForMultipleObjects` 继续等待下一批数据；真正的管道断开仍以 `PeekNamedPipe` 返回 FALSE 为准
+
+- **训练子进程 stderr 归入统一解析入口**（`examples/ai_cli/src/server/training_ipc.cpp`）：为 train\_models 管道补上 `set_error_callback(handle_train_output)`，使子进程打到 stderr 的输出（argparse 报错、库告警等）同样进入统一解析入口，避免实时日志/进度解析丢失
 
 **Files**
 
 - `src/communication/core/process_pipe.cpp`
+
 - `examples/ai_cli/src/server/training_ipc.cpp`
 
----
+***
 
-## [Unreleased] - 2026-08-28
+## \[Unreleased] - 2026-08-28
 
 ### Terminal UI 渲染优化（v1.1.0）
 
 **Added**
 
-- **跨平台原子写入 `console_writer`**：封装 Win32 `WriteFile()` / POSIX `write()`，绕过 iostream 虚函数调度和缓冲层，提供原子帧写入能力
-- **ANSI 状态缓存 `ansi_optimizer`**：跟踪当前终端状态（光标位置、前景/背景色、样式），仅在状态实际变化时输出转义序列，减少终端解析开销 ~30-50%
+- **跨平台原子写入** **`console_writer`**：封装 Win32 `WriteFile()` / POSIX `write()`，绕过 iostream 虚函数调度和缓冲层，提供原子帧写入能力
+
+- **ANSI 状态缓存** **`ansi_optimizer`**：跟踪当前终端状态（光标位置、前景/背景色、样式），仅在状态实际变化时输出转义序列，减少终端解析开销 \~30-50%
+
 - **canvas 渲染管线集成**：`render()` / `render_region()` 使用新引擎，API 不变，内部换引擎
+
 - **性能 benchmark**：`tests/ui/benchmark_terminal_render.cpp`，验证 80×24 终端 22.9ns（83.7 G cells/s）、120×40 终端 32.2ns（148.9 G cells/s）、差异渲染 17.4μs
 
 **Files**
 
 - `include/UI/Terminal/console_writer.h` — 跨平台控制台写入抽象
+
 - `include/UI/Terminal/ansi_optimizer.h` — ANSI 状态缓存优化器
+
 - `src/UI/Terminal/console_writer.cpp` — Win32/POSIX 实现
+
 - `src/UI/Terminal/ansi_optimizer.cpp` — 状态缓存逻辑
+
 - `tests/ui/test_console_writer.cpp` — 9 个测试用例
+
 - `tests/ui/test_ansi_optimizer.cpp` — 24 个测试用例
+
 - `tests/ui/benchmark_terminal_render.cpp` — 性能基准测试
 
----
+***
 
-## [Unreleased] - 2026-08-26
+## \[Unreleased] - 2026-08-26
 
-### ai_cli train_models 训练入口统一与适配性修复（示例）
+### ai\_cli train\_models 训练入口统一与适配性修复（示例）
 
 **Changed**
 
@@ -599,18 +796,21 @@
 **Fixed**
 
 - **device 归一化**：`run_training` 内新增 `if (config.device == "rhi-dx") config.device = "rhi-dx12"`，解决前端下拉的 `rhi-dx` 与训练器契约 `rhi-dx12` 不一致导致 `init_device` 报"未知设备"训练失败（覆盖前端 / JSON / CLI 全部来源）
-- **model_format 配置分支补 onnx**：`load_config_from_file` 解析新增 `else if (fmt_str == "onnx") cfg.model_format = save_format::ONNX`，使 JSON 侧 json/binary/onnx/pytorch/all 与 CLI 分支完全对齐（此前缺 onnx 会静默落 AUTO）
-- **download_images 强制开启**：`run_training` 内无条件置 `true`，规避 NDJSON 数据集加载时不下载图像导致训练无数据
 
----
+- **model\_format 配置分支补 onnx**：`load_config_from_file` 解析新增 `else if (fmt_str == "onnx") cfg.model_format = save_format::ONNX`，使 JSON 侧 json/binary/onnx/pytorch/all 与 CLI 分支完全对齐（此前缺 onnx 会静默落 AUTO）
 
-## [Unreleased] - 2026-08-26
+- **download\_images 强制开启**：`run_training` 内无条件置 `true`，规避 NDJSON 数据集加载时不下载图像导致训练无数据
 
-### ai_cli API 前缀统一 + 终端「后台日志」界面（示例）
+***
+
+## \[Unreleased] - 2026-08-26
+
+### ai\_cli API 前缀统一 + 终端「后台日志」界面（示例）
 
 **Changed**
 
-- **训练接口迁移 `/tools/*` → `/api/*`**：`POST /tools/train_models`（提交）与 `GET /tools/train_models_log?since=N`（拉取日志）统一改为同一路径 `POST/GET /api/train_models`（方法区分语义）。涉及服务端路由注册（`src/server/server_http.cpp`）、日志标签、终端前端调用 URL（`src/frontend/frontend.cpp`）及注释（`server_http.h` / `training_parser.h` / `frontend.h`）
+- **训练接口迁移** **`/tools/*`** **→** **`/api/*`**：`POST /tools/train_models`（提交）与 `GET /tools/train_models_log?since=N`（拉取日志）统一改为同一路径 `POST/GET /api/train_models`（方法区分语义）。涉及服务端路由注册（`src/server/server_http.cpp`）、日志标签、终端前端调用 URL（`src/frontend/frontend.cpp`）及注释（`server_http.h` / `training_parser.h` / `frontend.h`）
+
 - **web 界面（`res/main.html`）保持不变**：仅服务端路由与终端前端适配，Web 端既有页面不受影响
 
 **Added**
@@ -619,202 +819,301 @@
 
 **Fixed**
 
-- **后台日志滚动刷新（UI 根因修复）**：`terminal_console_output` 内部 `scroll_`（terminal_scroll_view）从不设置 bounds（height=0），`scroll_to_bottom()` 把滚动量钳到全文高度→首行越界→`visible_h=0`→整页空白/黑屏。修复：`set_bounds` 同步给 `scroll_` 设置视口（滚动量正确钳制到可视区），并以手动绘制右缘滚动条替代原 `scroll_.render()`（其会整区清填充抹掉日志文本）；文本宽度预留一列避免被滚动条覆盖。该修复同样惠及训练状态页的实时日志区
+- **后台日志滚动刷新（UI 根因修复）**：`terminal_console_output` 内部 `scroll_`（terminal\_scroll\_view）从不设置 bounds（height=0），`scroll_to_bottom()` 把滚动量钳到全文高度→首行越界→`visible_h=0`→整页空白/黑屏。修复：`set_bounds` 同步给 `scroll_` 设置视口（滚动量正确钳制到可视区），并以手动绘制右缘滚动条替代原 `scroll_.render()`（其会整区清填充抹掉日志文本）；文本宽度预留一列避免被滚动条覆盖。该修复同样惠及训练状态页的实时日志区
+
 - **后台日志自增匹配稳定性**：前后端日志增量改为「cur 前缀 == shown 尾缀」最长匹配；分两次修正（先前缀匹配、再覆盖日志环 1000 上限回绕时旧条目从头部淘汰导致的前缀失效），避免每次轮询/环回覆盖后全量重刷
+
 - **后台日志鼠标/背景**：视图内分发鼠标事件给滚动条（点击/按住拖动定位、滚轮翻页，`console_output` 新增 `scroll_up`/`scroll_down`）；`cvs.clear` 改用主题背景清屏，消除未覆盖缝隙的终端纯黑底色
+
 - **API /api/logs 不再自污染**：移除 `handle_logs` 中每次被轮询都会追加的 `[DEBUG][api:logs] GET /api/logs — 返回 N 条日志` 噪音（日志环满 1000 覆盖最旧，满足实时日志条数上限）
+
 - **服务端启动关闭 MES 级别过滤**：`run_server` 启动处调用 `MES::set_log_enable(true)`，放开 `_log`(DEBUG) 级别输出（默认被过滤），使后台日志页可见调试级别明细
+
 - **修复 MES 输出回调失效（核心 message 模块）**：`print.cpp` 的 `set_output_callback` 与 `get_output_callback` 各自声明独立局部 static，设与读不是同一变量→回调从未触发、日志环收不到任何 `LOG_*` 输出（此前 `/api/logs` 只有手动 `g_log_ring.add` 的 boot 一条）。改为同一文件级 static；后台日志用 `message` 系统、经全局回调追加进 logs 环的机制自此真正生效
+
 - **后台日志背景色**：`cvs.clear` 由硬编码 `opencode::bg`(黑) 改为实际主题调色板 `panel.palette().bg`，与主题灰背景一致
-- **主题背景传播到画布（terminal_ui）**：修复「主题色未传递」——`terminal_ui_manager::create_canvas`/`create_full_screen_canvas` 创建画布时默认带当前主题背景色，`interactive_menu` 默认底色取 `theme_manager.palette().bg`；后台日志页与菜单等终端 UI 统一用主题底色（默认 opencode 近黑），不再各自透明/硬编码不一致
+
+- **主题背景传播到画布（terminal\_ui）**：修复「主题色未传递」——`terminal_ui_manager::create_canvas`/`create_full_screen_canvas` 创建画布时默认带当前主题背景色，`interactive_menu` 默认底色取 `theme_manager.palette().bg`；后台日志页与菜单等终端 UI 统一用主题底色（默认 opencode 近黑），不再各自透明/硬编码不一致
+
 - **修复优化渲染丢失主题色**：`canvas::render_segment_optimized` 对普通单元格(flags=0)也调用 `append_style(0)`，输出 `\033[0m` 把刚设置的主题前景/背景复位成终端默认 → 主题色整体失效。改为仅在样式标志变化时才输出 style 序列，与旧差异渲染路径一致
-- **ai_cli/终端测试补链 `mylib_ui_terminal`**：console_writer/ansi_optimizer 拆入静态库后，ai_cli 与 test_terminal_html(_visual) 未链接该库导致 `LNK2001` 无法解析符号；补上链接依赖
+
+- **ai\_cli/终端测试补链** **`mylib_ui_terminal`**：console\_writer/ansi\_optimizer 拆入静态库后，ai\_cli 与 test\_terminal\_html(\_visual) 未链接该库导致 `LNK2001` 无法解析符号；补上链接依赖
+
 - **修复菜单选中高亮变透明**：`render_segment_optimized` 对带样式(bold)单元格经 `make_style()` 输出 `\033[0m` 复位，把选中项 fg=深色+bg=accent(橘黄) 冲掉→透明；改为发出样式后立即重设本格前景/背景，且 `ansi_optimizer::append_style` 发出复位后**使 fg/bg 缓存失效**（否则紧随的重设被去重跳过）
+
 - **后台日志行去冗余前缀**：`frontend::poll_backend_logs_once` 只保留 `[时间戳] 正文`（正文已含 `|LOG|` 等标记），去掉多余的 `[DEBUG][log]`
-- **console_output 解析 ANSI 颜色**：`terminal_console_output::append` 解析消息内置 SGR 颜色码（`\x1b[...m` 及 ESC 被剥掉的裸 `[..m`），拆成分段着色渲染（30-37/90-97 标准色、38;2 真彩色、0 复位），不再以 `[37m` 字面量残留
+
+- **console\_output 解析 ANSI 颜色**：`terminal_console_output::append` 解析消息内置 SGR 颜色码（`\x1b[...m` 及 ESC 被剥掉的裸 `[..m`），拆成分段着色渲染（30-37/90-97 标准色、38;2 真彩色、0 复位），不再以 `[37m` 字面量残留
 
 **Fixed**
 
 - 遗留旧路径引用清理：`docs/API.md`、`README.md` 中 `/tools/train_models(_log)` 均已改为 `/api/train_models`
 
----
+***
 
-## [1.14.20] - 2026-08-25
+## \[1.14.20] - 2026-08-25
 
-### 🧩 ai_cli 前后端职责划分与模块化拆分（示例）
+### 🧩 ai\_cli 前后端职责划分与模块化拆分（示例）
 
 - **main.cpp 瘦身**：仅保留前后端区分职责（`main` / `run_server` / `run_frontend` 分派 + 信号处理 + 初始化），其余职责拆分为模块文件，按 `src/` 目录归档
+
 - **职责划分原则**：前端只负责「读取并向后端发送信息」（提交训练配置、轮询取回展示），客户端不再自执行系统命令；**性能监控从前端进程迁移至服务端**
+
 - **新增拆分模块**（`examples/ai_cli/src/`）：
+
   - `src/common/common.h/cpp`：平台工具、JSON 别名、`get_exe_dir` / `get_resource_path` / PID / 时间格式化
+
   - `src/common/log_ring.h/cpp`：线程安全日志环 + 全局 `g_log_ring`
+
   - `src/server/training_parser.h/cpp`：`TrainingState` 状态库 + **表驱动解析 map**（「每个 tool 一张正文特征→事件令牌表」），含 network/batch/epoch/耗时规范化字段 + 残尾缓冲
+
   - `src/server/training_ipc.h/cpp`：`ProcessPipe` 拉起 `tools/train_models`、任务生命周期、退出回调
+
   - `src/server/sysinfo.h/cpp`：系统性能采集 + 服务端定时缓存
+
   - `src/server/server_http.h/cpp`：HTTP 路由、模拟 AI、`run_server`
+
   - `src/frontend/frontend.h/cpp`：前端客户端（只读 + 只发送）、`run_frontend`
+
 - **新增后端 API**：`GET /api/sysinfo`，返回服务端定时采集（每约 1 秒）的 CPU/内存/GPU/显存缓存，前端轮询取回展示
+
 - **新增 API 文档**：`examples/ai_cli/docs/API.md`（各 API 职责 / 期望输入结构 / 期望输出结构）
+
 - **修复前端训练监控页**：改为消费 `GET /tools/train_models_log` 响应中的 `current{}` 与 `logs[]`（此前误读本地空状态导致网络名称 / 进度条恒空）
+
 - ✅ **验证**：Release 下 `ai_cli.exe`、`train_models.exe` 构建成功；`/api/status` 与新增 `/api/sysinfo` 均返回正确
 
----
+***
 
-## [1.14.19] - 2026-08-25
+## \[1.14.19] - 2026-08-25
 
-### full_trainer 头/源分离 + 训练 val/test 分流
+### full\_trainer 头/源分离 + 训练 val/test 分流
 
-- **full_trainer 头/源分离**：`network.h` 中 full_trainer 全部方法实现（`load_dataset`/`build_network`/`run`/`train_loop`/`generate_mlp_synthetic_data`/`train_loop_mlp`/`run_validation`）迁移至新文件 `src/ai_network/api/full_trainer.cpp`（去掉 `inline`，保留完整签名），`network.h` 原位置替换为迁移说明注释
+- **full\_trainer 头/源分离**：`network.h` 中 full\_trainer 全部方法实现（`load_dataset`/`build_network`/`run`/`train_loop`/`generate_mlp_synthetic_data`/`train_loop_mlp`/`run_validation`）迁移至新文件 `src/ai_network/api/full_trainer.cpp`（去掉 `inline`，保留完整签名），`network.h` 原位置替换为迁移说明注释
+
 - **CMake 登记**：`src/ai_network/CMakeLists.txt` 的 `add_library` 追加 `api/streaming_dataset.cpp` 与 `api/full_trainer.cpp`
-- **streaming_dataset 头/源分离 + split 支持**：`streaming_dataset.h` 由 header-only 改为纯声明，实现迁移至 `src/ai_network/api/streaming_dataset.cpp`；`coco_image_entry` 新增 `split` 字段（train/val/test/空）；`load_from_ndjson`/`load_coco` 新增 `split_filter` 参数（空串=不过滤返回全部）；新增 `count_splits(coco_path)` 返回 `std::map<std::string,size_t>` 统计各 split 图像数（供训练器判断 val/test 划分）
-- **类型层扩展（training_types.h / full_trainer.h）**：`full_train_result` 新增 `test_loss`（默认 -1）；`training_history` 新增 `test_loss` 向量并在 `to_csv` 中增加 `test_loss` 列（val_accuracy 之后、learning_rate 之前）；`full_training_config` 新增 `run_test`（默认 true）
-- **修复 add_epoch 级联 bug**：原调用把 val_loss 误填到 train_acc 参数位且 val_l 传 -1 导致 history.val_loss 永远为空；修正为 train_acc=0.0f（YOLO 无 accuracy）、val_l 正确传验证损失（验证轮传 val_result.val_loss，非验证轮传 last_val_loss）
+
+- **streaming\_dataset 头/源分离 + split 支持**：`streaming_dataset.h` 由 header-only 改为纯声明，实现迁移至 `src/ai_network/api/streaming_dataset.cpp`；`coco_image_entry` 新增 `split` 字段（train/val/test/空）；`load_from_ndjson`/`load_coco` 新增 `split_filter` 参数（空串=不过滤返回全部）；新增 `count_splits(coco_path)` 返回 `std::map<std::string,size_t>` 统计各 split 图像数（供训练器判断 val/test 划分）
+
+- **类型层扩展（training\_types.h / full\_trainer.h）**：`full_train_result` 新增 `test_loss`（默认 -1）；`training_history` 新增 `test_loss` 向量并在 `to_csv` 中增加 `test_loss` 列（val\_accuracy 之后、learning\_rate 之前）；`full_training_config` 新增 `run_test`（默认 true）
+
+- **修复 add\_epoch 级联 bug**：原调用把 val\_loss 误填到 train\_acc 参数位且 val\_l 传 -1 导致 history.val\_loss 永远为空；修正为 train\_acc=0.0f（YOLO 无 accuracy）、val\_l 正确传验证损失（验证轮传 val\_result.val\_loss，非验证轮传 last\_val\_loss）
+
 - **修复 CSV 级联 bug**：训练日志表头 13 列 vs 写入 10 列不匹配，补全 `val_backend`/`val_saved_images`/`val_labels` 三列，并新增 `test_loss` 列（训练期间 -1 占位）
-- **验证集 val split 分流**：`run_validation` 优先使用数据集的 `split=="val"` 图像抽样验证（`count_splits` 判断 + `load_coco(coco_p,"val")` 加载，val_count 默认取 val 图像数 10% 上限 10）；无 val split 时保留"随机抽全量" fallback
-- **新增测试集评估**：`full_trainer::run` 中训练完成后（`run_test=true` 且存在 `split=="test"` 时），用 `streaming_dataset::load_from_ndjson(dataset,"test")` 流式加载 + 按 `cfg.batch_size` 分批推理，计算平均 `test_loss` 并写入 `result.test_loss` / `history.test_loss`；无 test split 或 run_test=false 时跳过（test_loss=-1）
-- **修复 train_loop 中 load_from_ndjson 参数误用**：原调用将 `max_samples` 误传为 `split_filter` 参数，修正为 `load_from_ndjson(dataset_path, "", max_samples)`（训练集保持全量）
+
+- **验证集 val split 分流**：`run_validation` 优先使用数据集的 `split=="val"` 图像抽样验证（`count_splits` 判断 + `load_coco(coco_p,"val")` 加载，val\_count 默认取 val 图像数 10% 上限 10）；无 val split 时保留"随机抽全量" fallback
+
+- **新增测试集评估**：`full_trainer::run` 中训练完成后（`run_test=true` 且存在 `split=="test"` 时），用 `streaming_dataset::load_from_ndjson(dataset,"test")` 流式加载 + 按 `cfg.batch_size` 分批推理，计算平均 `test_loss` 并写入 `result.test_loss` / `history.test_loss`；无 test split 或 run\_test=false 时跳过（test\_loss=-1）
+
+- **修复 train\_loop 中 load\_from\_ndjson 参数误用**：原调用将 `max_samples` 误传为 `split_filter` 参数，修正为 `load_from_ndjson(dataset_path, "", max_samples)`（训练集保持全量）
+
 - ✅ 编译验证通过：`mylib_ai_network.lib`、`test_ai_network.exe`、`ai_cli.exe`、`train_models.exe`（Release / MSVC）
+
 - **NDJSON 无 split 字段自动分流**：`ndjson_converter` 解析后若检测不到任何 split 字段，样本数 ≥30 时用固定 seed 42 打乱后按 7/1/2 划分 train/val/test 并写入 COCO `images[].split`（下游 val/test 分流逻辑复用，零改动）；样本数 <30 时不划分，保持全量并沿用现有 fallback（全量训练 + 随机抽全量验证 + 无 test）；带 split 字段的数据集不受影响
+
 - **训练集仅用 train split**：`train_loop` 优先按 `count_splits` 检测 `"train"` 划分，存在则 `load_from_ndjson(path,"train",max_samples)` 仅加载 train 照片训练（val/test 隔离，不混入训练）；无 split 字段（小数据集）回退全量；`load_coco` 加载完成后日志追加各 split 照片数（`COCO 加载完成: {} 张图像，{}张train，{}张val，{}张test`）
+
 - **自动分流日志格式**：触发自动分流时输出 `<AI_ndjson>未检测到分流标签，自动分流，{}张train，{}张val，{}张test。`
 
----
+***
 
-## [1.14.18] - 2026-08-25
+## \[1.14.18] - 2026-08-25
 
 ### 模型保存核心重构（ONNX 格式 + 头/源分离 + 核心抽取）
 
 - **移除自定义 PT 格式**：删除 `YOLOV8PT` 魔数自定义二进制格式（`save_pytorch` / `load_pytorch`），`.pt` 路由已移除
+
 - **新增 ONNX 导出**：`yolov8_network::export_onnx()` / `load_onnx()` 替代原 PT 格式，文件扩展名 `.onnx`；格式：`ONNX` 魔数(4B) + 版本(4B) + JSON 元数据 + float 权重
+
 - **AUTO 路由更新**：`resolve_auto_save_format()` 对 YOLOv8 返回 `save_format::ONNX`（不再返回 `PYTORCH`）；`train_loop` 中 `ALL` 格式展开为 JSON + ONNX
+
 - **修复参数遗漏**：`get_parameters()` / `set_parameters()` / `get_parameter_count()` 新增 `DETECT` case，收集 DETECT 头 cv2/cv3 权重（此前仅含 CONV/C2F/SPPF，DETECT 头参数丢失）
-- **detect_head.h 头/源分离**：2670 行拆分为 `detect_head.h`（669 行声明+内联）+ `detect_head.cpp`（2035 行实现）；新增 `load_parameters()` 方法配合 `set_parameters()`
-- **model_io.h 头/源分离**：`model_exporter` 大方法（`export_model`/`convert`/`export_onnx`）迁移至 `model_io.cpp`（129 行）
+
+- **detect\_head.h 头/源分离**：2670 行拆分为 `detect_head.h`（669 行声明+内联）+ `detect_head.cpp`（2035 行实现）；新增 `load_parameters()` 方法配合 `set_parameters()`
+
+- **model\_io.h 头/源分离**：`model_exporter` 大方法（`export_model`/`convert`/`export_onnx`）迁移至 `model_io.cpp`（129 行）
+
 - **YAML 加载逻辑抽取至核心层**：`load_config_from_yaml()` 和 `parse_scale_node()` 从 `yolov8_network.h` 迁移至新文件 `model_config_loader.h`，原处保留转发包装，零调用方改动
-- **model_exporter::export_onnx 实现**：替换原占位代码，写入完整 ONNX 元数据 + 扁平化权重
-- ✅ `test_model_save` 4/4 通过（yaml_load_and_save_onnx、save_and_load_roundtrip、onnx_self_contained_roundtrip、json_full_roundtrip）
+
+- **model\_exporter::export\_onnx 实现**：替换原占位代码，写入完整 ONNX 元数据 + 扁平化权重
+
+- ✅ `test_model_save` 4/4 通过（yaml\_load\_and\_save\_onnx、save\_and\_load\_roundtrip、onnx\_self\_contained\_roundtrip、json\_full\_roundtrip）
+
 - ✅ `test_yolov8` Release 编译通过
 
----
+***
 
-## [1.14.17] - 2026-08-25
+## \[1.14.17] - 2026-08-25
 
 ### 🔬 YOLOv8 pt 模型外部验证（Python 工具链）
 
 - **验证对象**：`build/tests/Release/ai/res/models/yolov8_rhi-dx12/` 下 `yolov8_rhi-dx12_best.pt` 与 `yolov8_rhi-dx12_final.pt`
+
 - **新增 Python 验证工具链**（`../../python/` 下，非 C++ 源码改动）：
+
   - `dump_pt_meta.py`：解析 YOLOV8PT 自定义格式 pt 文件的魔数/元数据/参数数量/文件大小
+
   - `verify_yolov8_pt.py`：按 C++ 自身结构重建参数流，逐层切分验证自洽性 + 参数有效性统计 + 与 ultralytics 结构差异报告
+
   - `infer_yolov8n.py`：用官方 YOLOv8n(COCO) 权重对 4 张测试图推理并保存可视化
+
 - **Python 虚拟环境**：`../../python/.venv-12`（Python 3.12.7，uv 创建，阿里云镜像源安装 torch 2.12.0+cu132 + ultralytics 8.4.127）
+
 - ✅ **① 结构验证 OK**：两文件魔数 `YOLOV8PT`、元数据一致（`nc=1, depth_multiple=0.33, width_multiple=0.25, 输入 640×640, 23 层`）、参数数量 1835264、文件大小 7343259 字节，均一致
+
 - ✅ **② 参数流自洽 OK**：按 C++ 结构（`scale_ch/scale_depth` + head concat 通道传播 + C2f bottleneck 为 cv1(1x1)+cv2(3x3)）重建参数量 = 1835264，逐层切分二进制参数流完整消费、无越界无残留
+
 - ✅ **③ 参数有效性 OK**：无 NaN/Inf，非零率 99.98%，best 与 final 权重确实不同（训练产物）
+
 - ⚠️ **④ 已知差异/局限**：
+
   - pt 文件不含 DETECT 头（cv2/cv3）与 BN 参数，无法端到端推理
+
   - C++ Bottleneck 为 1x1+3x3（旧版 YOLOv8 结构），而 ultralytics 8.4.127 默认 Bottleneck 为 3x3+3x3，参数量差异 419840（=所有 C2f 块 hidden²×8），故 C++ 模型无法直接加载进当前 ultralytics 官方模型逐层对齐/推理
+
 - 🔬 **推理验证**：用官方 `yolov8n.pt`（COCO 80 类）对 `res/datasets/4/images` 下 4 张图推理成功（均检出 person，数据集为动漫人像/猫娘），可视化输出至 `../../python/output/infer_yolov8n/run/`
 
----
+***
 
-## [1.14.16] - 2026-08-25
+## \[1.14.16] - 2026-08-25
 
 ### 🖼️ 训练集 Batch 预览优化（动态网格布局）
 
 - **移除旧预览**：删除 `full_trainer::run()` 中训练前只执行一次的静态预览块（仅显示前 4 张横向拼接）
-- **新增 `core::image_save_router::draw_batch_preview()`**：在 `core/image_save_router.h` 中新增静态方法，接收当前 batch 的图像和标注，动态计算 `ceil(sqrt(N)) × ceil(sqrt(N))` 网格，将所有图片紧凑排列到 640×640 窗口内
+
+- **新增** **`core::image_save_router::draw_batch_preview()`**：在 `core/image_save_router.h` 中新增静态方法，接收当前 batch 的图像和标注，动态计算 `ceil(sqrt(N)) × ceil(sqrt(N))` 网格，将所有图片紧凑排列到 640×640 窗口内
+
 - **位置转移**：预览刷新从训练前一次性执行 → 每个 batch 数据加载后、训练前刷新，实现每轮 batch 都能实时看到当前加载的训练集内容
+
 - **网格布局**：根据 batch 实际图片数量动态计算 rows×cols，每张图 CHW float → BGR uint8 后缩放到单元格大小，标注框跟随绘制，边界裁剪防溢出
+
 - ✅ **验证**：编译通过；OpenCV 不可用时静默跳过
 
----
+***
 
-## [1.14.15] - 2026-08-24
+## \[1.14.15] - 2026-08-24
 
 ### 🐛 YOLOv8 GPU 多图 batch>1 训练诊断与修复（DX12/OpenGL）
 
-- **根因**：Task 10 批量命令处理下 activation/bn 反向 shader 录制未同步执行（梯度断链）；DETECT head 前向输出布局"scale 外层"与 per_sample 连续均分"sample 外层"假设冲突（样本错位）——两层 bug 叠加，batch>1 时 loss 恒挂 22-26 / dfl 爆高 50-66
+- **根因**：Task 10 批量命令处理下 activation/bn 反向 shader 录制未同步执行（梯度断链）；DETECT head 前向输出布局"scale 外层"与 per\_sample 连续均分"sample 外层"假设冲突（样本错位）——两层 bug 叠加，batch>1 时 loss 恒挂 22-26 / dfl 爆高 50-66
+
 - **修复 1：反向批处理同步**（`gpu_backward_dispatcher.h`）：`dispatch_activation_backward_gpu`（L1841）与 `dispatch_bn_backward_gpu`（L2000）返回前补 `flush_batch_if_active()`
+
 - **修复 2：ReLU6→官方普通 ReLU**（全部 7 处，无 6 上界）：CPU `activate.h` + 全部 GPU shader（`activation_forward/backward_dx/gl.h`、`conv2d_forward_dx/gl.h`）统一 `max(x,0)` / `(x>0)?g:0`
+
 - **修复 3：conv2d backward batch>1 分块鲁棒性**（`gpu_backward_dispatcher.h`）：buffer 有效则强制 `download_from_gpu` 刷新 host；删除重复 `/= batch`
+
 - **修复 4：NaN 防御**（`yolov8_network.h`）：`sanitize_nan_inplace` + `clip_gradient_inplace` 先 sanitize 再裁剪 + 各 GPU 链路梯度下载后 clip
+
 - **修复 5：诊断插桩**（`yolov8_network.h` `forward_gpu_sequential`）：DET-FWD/SPLIT-DIAG 打印（`is_gpu_cpu_debug_enabled` 下）
+
 - **修复 6：学习率缩放修正**（`api/network.h` `train_loop`）：基准由硬编码 `BASE_LR=0.01` 改为用户配置 `cfg.learning_rate`
-- **修复 7：DETECT head batch>1 前向输出布局冲突**（`yolov8_network.h`，约 L3323-3393）：组装循环"scale 外层"与 per_sample 连续均分"sample 外层"假设冲突，batch>1 时样本错位。修复：引入 `per_sample_detect(batch_size)` 容器按样本收集，si 结束后拼接为 sample 外层 gpu_output；DET-FWD 诊断移至拼接后。修复前 batch=4 样本 SWAP，修复后全部对齐（test_yolov8_batch_nan 跨样本块 MSE 对拍全部"期望对齐"）
+
+- **修复 7：DETECT head batch>1 前向输出布局冲突**（`yolov8_network.h`，约 L3323-3393）：组装循环"scale 外层"与 per\_sample 连续均分"sample 外层"假设冲突，batch>1 时样本错位。修复：引入 `per_sample_detect(batch_size)` 容器按样本收集，si 结束后拼接为 sample 外层 gpu\_output；DET-FWD 诊断移至拼接后。修复前 batch=4 样本 SWAP，修复后全部对齐（test\_yolov8\_batch\_nan 跨样本块 MSE 对拍全部"期望对齐"）
+
 - **新增测试** `test_yolov8_batch_nan`（跨样本块匹配检测，加入 CMake 目标与 `test_ai` 聚合）
+
 - ✅ **验证**：batch=1 多后端正常；batch=4 dx12 单步前后向与 batch=1×4 等价；跨样本块对拍全部期望对齐；固定 lr 4 图 30 轮 loss 22-26→约 19.6 趋势向下
+
 - ⚠️ **已知局限**：`conv2d_forward_dx.h:124/238` 与 `gl.h:248` 遗留 3 处过时 "ReLU6" 注释（代码已是普通 ReLU）
 
----
+***
 
-## [1.14.14] - 2026-08-24
+## \[1.14.14] - 2026-08-24
 
-### 🎨 ai_cli 训练参数页原生控件重写 + 多项修正（示例）
+### 🎨 ai\_cli 训练参数页原生控件重写 + 多项修正（示例）
 
-- **训练参数页原生控件重写**（main.cpp `frontend_send_train`）：自绘参数列表改为 `terminal_panel` + `terminal_label` 行 + `terminal_button` + `terminal_popup_menu` 原生控件（shared_ptr 统一持有实例）；**完整鼠标支持**：悬停高亮（MOUSE_MOVED→move）、**点击参数行直接编辑**（不再先选后回车）、点击底部按钮直接触发、滚轮滚动
+- **训练参数页原生控件重写**（main.cpp `frontend_send_train`）：自绘参数列表改为 `terminal_panel` + `terminal_label` 行 + `terminal_button` + `terminal_popup_menu` 原生控件（shared\_ptr 统一持有实例）；**完整鼠标支持**：悬停高亮（MOUSE\_MOVED→move）、**点击参数行直接编辑**（不再先选后回车）、点击底部按钮直接触发、滚轮滚动
+
 - **修复参数页布局（按钮不可见 + 画面撕裂）**：操作按钮不再紧贴终端底部（原 `term_h-3` 被 conhost 末行裁剪遮挡），改为仿主页面风格用 `content_rect()` 定位、固定于 3/5 高度处，始终可见；循环内补 `panel.update(delta_ms)` 驱动按钮补间动画，消除渲染撕裂
+
 - **修复操作按钮文字**：「开始训练」按钮不可见的直接原因——按钮文字 `▶`(U+25B6) 为双宽/Emoji 字符，控制台字体下 `draw_button` 按字符宽度裁剪整行异常消失（同位置的 `←` 单宽正常，故只显示返回按钮）；改用纯文本 `[ 开始训练 ]`/`[ 返回主菜单 ]`，两按钮均可见
-- **参数页改用库原生 `interactive_menu`**：彻底替换手写 `terminal_panel`+`label` 行+`terminal_button`+手写鼠标定位。`interactive_menu.run()` 自含全屏循环，原生处理方向键 ↑↓/回车/Esc 及鼠标悬停高亮、左键选中、右键取消、滚轮滚动——消除手写鼠标定位与控件自身键盘焦点偏移的冲突；「开始训练」「返回主菜单」与所有参数同为菜单文本项渲染，操作项天然可见；device 改用二级菜单，其余参数用模态输入框，每轮重建菜单即时反映参数新值
-- **移除 `num_classes` 参数**：由模型 yaml / 数据集内涵决定，无需用户配置（同步清理提交 body 的数值字段分支）
-- **`dataset_path` 默认值**：空 → `res/datasets/puss-anime.ndjson`（对齐 `tools/res/datasets/` 下示例数据集，train_models 工作目录为 tools/）
+
+- **参数页改用库原生** **`interactive_menu`**：彻底替换手写 `terminal_panel`+`label` 行+`terminal_button`+手写鼠标定位。`interactive_menu.run()` 自含全屏循环，原生处理方向键 ↑↓/回车/Esc 及鼠标悬停高亮、左键选中、右键取消、滚轮滚动——消除手写鼠标定位与控件自身键盘焦点偏移的冲突；「开始训练」「返回主菜单」与所有参数同为菜单文本项渲染，操作项天然可见；device 改用二级菜单，其余参数用模态输入框，每轮重建菜单即时反映参数新值
+
+- **移除** **`num_classes`** **参数**：由模型 yaml / 数据集内涵决定，无需用户配置（同步清理提交 body 的数值字段分支）
+
+- **`dataset_path`** **默认值**：空 → `res/datasets/puss-anime.ndjson`（对齐 `tools/res/datasets/` 下示例数据集，train\_models 工作目录为 tools/）
+
 - **修复持久化配置覆盖默认值**：历史 `train_models.config` 中的空字符串（如旧版 `dataset_path`）不再顶掉新版本默认值——加载持久化配置时跳过空字符串，保证新默认数据集真正生效
-- **CMake 连带编译 tools**（examples/ai_cli/CMakeLists.txt）：`add_dependencies(ai_cli tools_train_models)`，单独构建 ai_cli 时连带全量编译配套 `train_models.exe`
+
+- **CMake 连带编译 tools**（examples/ai\_cli/CMakeLists.txt）：`add_dependencies(ai_cli tools_train_models)`，单独构建 ai\_cli 时连带全量编译配套 `train_models.exe`
+
 - ✅ **验证**：`ai_cli` 编译通过（MSVC Release），`train_models.exe` 随主程序一并产出
 
----
+***
 
-## [1.14.13] - 2026-08-24
+## \[1.14.13] - 2026-08-24
 
-### 🐛 ai_cli / 终端 UI 修复
+### 🐛 ai\_cli / 终端 UI 修复
 
-- **`text_input` 右键粘贴加固**（`include/UI/Terminal/control/text_input.h` `paste_clipboard`）：由"全量读剪贴板 UTF-16→UTF-8→UTF-32"改为**流式解码 + 容量截断**——按剩余容量 `max_length - text_.size()` 边解码边插入，正确处理 UTF-16 代理对，避免超长剪贴板阻塞输入线程导致 ESC/回车失灵
+- **`text_input`** **右键粘贴加固**（`include/UI/Terminal/control/text_input.h` `paste_clipboard`）：由"全量读剪贴板 UTF-16→UTF-8→UTF-32"改为**流式解码 + 容量截断**——按剩余容量 `max_length - text_.size()` 边解码边插入，正确处理 UTF-16 代理对，避免超长剪贴板阻塞输入线程导致 ESC/回车失灵
+
 - **⚠ 中文输入法(IME)卡死警示**（`text_input` `input_text` / `input_password`）：输入框下方以红色(dim)小字提示「请勿开启中文输入法，会导致程序卡死」——raw 输入模式下 IME 会拦截 `\`/`|` 等标点键致界面无响应（含 Esc/Ctrl+C），暂以 UI 警示规避（未做进程级 IME 禁用，避免非法退出后控制台残留中文输入法失效）
+
 - ✅ **验证**：`ai_cli` 编译通过（MSVC Release）；同时清理并终止了占用 `ai_cli.exe` 的卡死残留进程
 
----
+***
 
-## [1.14.12] - 2026-08-24
+## \[1.14.12] - 2026-08-24
 
-### 🎨 ai_cli 前端终端 UI 交互优化（示例）
+### 🎨 ai\_cli 前端终端 UI 交互优化（示例）
 
 - **主界面入口重构**（main.cpp `run_frontend`）：控制中心新增「视觉检测 / LLM 对话 / TTS 合成」三个独立入口，并添加 `frontend_mock_placeholder` 占位（子界面规划中）
+
 - **训练状态与日志页重构为四象限终端 UI**（`frontend_view_logs`）全屏布局：
+
   - **左上 - 系统资源面板**：CPU / 内存 / 显卡占用 / 显存（独立采集线程，经通信模块调用系统命令解析）
+
   - **右上 - 网络进度面板**：网络名称 / 大小 + 双进度条（batch + epoch）
+
   - **底部 - 实时日志面板**：实时监听滚动日志（`terminal_container`）
+
 - **训练参数弹窗编辑**（`frontend_send_train`）：`device` 等枚举参数改用 `terminal_popup_menu` 弹窗选择，其余参数用 `input_text` 弹窗输入，替代原嵌套子界面
+
 - **训练日志库内解析**（`handle_train_output_line`）：服务端新增解析库内 `[PID] |INF|` 输出——网络结构块 / 开始训练块 / epoch 行（Epoch / batch / loss / lr）/ 验证行，并入 `g_training` 状态库，与既有 `[train][事件]` 结构化日志解析共存
+
 - ✅ **验证**：`ai_cli` 编译通过（MSVC Release）
 
----
+***
 
-## [1.14.11] - 2026-08-24
+## \[1.14.11] - 2026-08-24
 
 ### 🚀 DX12 计算 buffer 原生化 + 独立有界暂存池 + 反向路径 X3000 修复
 
 - **DX12 计算 buffer 改 DX 原生形态**（`dx12_staging_buffer.h`）：新增 `staging_buffer_type::device`（仅 DEFAULT-heap 显存一份）；`dx12_buffer_pool::obtain_raw` 建计算/存储 buffer 改用该角色——**不再内建 UPLOAD/READBACK**（旧 `bidirectional` 每个 buffer 一次性提交 3 份资源、白搭 2 倍系统内存，训练伊始即触发 `READBACK E_OUTOFMEMORY`）
+
 - **独立有界暂存池**（`dx12_transfer_staging_pool`，新增）：UPLOAD/READBACK 单角色、常驻映射（零 map/unmap）、按尺寸分桶（512 对齐）最小适配复用；**池满策略**：软上限 256MB，超限逐驱最大空闲桶释放内存，空闲全在途则返空（优雅降级）；**并发**：互斥锁保护 acquire/release/驱逐/析构
+
 - **传输改走暂存池**（`dx12_device.h`）：`upload/download_buffer_from_gpu` 惰性取/还池暂存，**保持 RHI v1.4.0 三队列两段式**（DIRECT 转状态 → COPY 搬运 → DIRECT 转回）
+
 - 🔧 **修复生产反向路径 X3000**（`gpu_backward_dispatcher.h`）：batched 反向 3 处 `get_conv2d_backward_{input,weights,bias}_shader()` 漏传 `backend_type_`，默认回落 opengl，DX12 误拿 GLSL 进 `dx12_shader` 翻译器报 X3000；补 `(backend_type_)` 改走 `*_dx.h` 健全 HLSL
+
 - ✅ **验证**：`test_all_gpu --dx12` 臂回归通过；`test_yolov8`（rhi-dx12）训练启动不再 `E_OUTOFMEMORY` 且反向正常，真机（RTX 5060）验证通过；编译通过
 
----
+***
 
-## [RHI v1.3.0] - 2026-08-24
+## \[RHI v1.3.0] - 2026-08-24
 
 ### 🚀 DX12 基础组件补齐 + 异构交火（rhi/directx12）
 
-- **`dx12_shader_reflection.h`（新增）**：独立着色器反射封装，对齐 `gl_shader_reflector`，用 D3DReflect + ID3D11ShaderReflection 反射 HLSL 字节码，产出统一 `shader_reflection_data`（cbuffer→uniform_buffer、Texture→texture、RW*→storage_buffer、SV_* 签名→vertex/fragment 输入输出、push_constant_size）；`dx12_shader` 接入 `get_reflection()`/`get_compute_reflection()`；新增 `shader_reflection` 测试用例
+- **`dx12_shader_reflection.h`（新增）**：独立着色器反射封装，对齐 `gl_shader_reflector`，用 D3DReflect + ID3D11ShaderReflection 反射 HLSL 字节码，产出统一 `shader_reflection_data`（cbuffer→uniform\_buffer、Texture→texture、RW\*→storage\_buffer、SV\_\* 签名→vertex/fragment 输入输出、push\_constant\_size）；`dx12_shader` 接入 `get_reflection()`/`get_compute_reflection()`；新增 `shader_reflection` 测试用例
+
 - **`dx12_vram_monitor.h`（新增）**：DXGI `IDXGIAdapter3::QueryVideoMemoryInfo` 显存监视，对齐 `gl_vram_monitor` 接口
-- **`dx12_command_pool` 多分配器改造**：命令池改为 `ID3D12CommandAllocator` 池化复用——每个 command_buffer 独占 allocator（消除多帧并行录制时共享 allocator 的 Reset 冲突），析构归还池内复用；新增 `preallocate()`/`free_allocator_count()`
-- **DX12 异构交火增强**（`dx12_explicit_multi_gpu`）：按「厂商+设备ID」分组检测异构设备组、每设备 node mask/command_queue/共享 fence、跨设备共享资源与 fence 创建/打开（CreateSharedHandle/OpenSharedHandle）、跨设备 wait/signal、按显存占比负载分配；`initialize_dx12_for_crossfire` 接入分组统计
+
+- **`dx12_command_pool`** **多分配器改造**：命令池改为 `ID3D12CommandAllocator` 池化复用——每个 command\_buffer 独占 allocator（消除多帧并行录制时共享 allocator 的 Reset 冲突），析构归还池内复用；新增 `preallocate()`/`free_allocator_count()`
+
+- **DX12 异构交火增强**（`dx12_explicit_multi_gpu`）：按「厂商+设备ID」分组检测异构设备组、每设备 node mask/command\_queue/共享 fence、跨设备共享资源与 fence 创建/打开（CreateSharedHandle/OpenSharedHandle）、跨设备 wait/signal、按显存占比负载分配；`initialize_dx12_for_crossfire` 接入分组统计
+
 - **GL 端维持单显卡占位**：`gl_explicit_multi_gpu`/`gl_gpu_selector` 保持占位模拟，跨 GPU 共享明确告警不支持
+
 - ✅ **验证**：`test_rhi_dx12` 反射用例通过（4/6，另 2 例为既有 GLSL→HLSL 翻译器缺陷 X3000）；`test_dx12_buffer_pool` 4/4 通过；`test_rhi_opengl`/`test_rhi` 编译通过
 
----
+***
 
-## [RHI v1.4.0] - 2026-08-24
+## \[RHI v1.4.0] - 2026-08-24
 
-### 🚀 command_queue 抽象化 + DX12 三硬件队列重叠（L2-A）
+### 🚀 command\_queue 抽象化 + DX12 三硬件队列重叠（L2-A）
 
-- **`rhi::command_queue` 抽象接口化**（`command_queue.h`）：从纯 CPU 优先级队列升级为「提交一批命令并交由后端执行」抽象接口；新增 `submitter`（提交通道）概念，`command_queue` 链式持有 submitter 并按 active backend 自动路由；纯 CPU 排队逻辑沉入 `gl_submitter` 软实现
+- **`rhi::command_queue`** **抽象接口化**（`command_queue.h`）：从纯 CPU 优先级队列升级为「提交一批命令并交由后端执行」抽象接口；新增 `submitter`（提交通道）概念，`command_queue` 链式持有 submitter 并按 active backend 自动路由；纯 CPU 排队逻辑沉入 `gl_submitter` 软实现
+
