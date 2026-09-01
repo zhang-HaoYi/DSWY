@@ -303,12 +303,15 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
 
     size_t C = num_features_;
     size_t EC = input.element_count();
-    size_t spatial = EC / (C);  // 粗略：B*H*W（需要知道 B 和 H*W）
-    // 保守处理：spatial = EC / (B*C)，但 B 未知。假设输入是 4D，spatial = EC / C / B
-    // 简化：如果无法确定 B 和 spatial，用 EC/C 作为 per-channel count
-    size_t per_channel = EC / C;
-    size_t B = 1;  // 默认 batch=1（复杂形状需要从外部获取）
-    size_t HxW = per_channel / B;
+    // 从 GpuTensor 形状信息推算 B, C, H, W
+    size_t B = 1, HxW = 1;
+    if (input.has_shape() && input.shape().size() == 4) {
+        B = input.shape()[0];
+        HxW = input.shape()[2] * input.shape()[3];
+    } else {
+        // 无形状信息时的保守回退
+        HxW = EC / C;
+    }
 
     // 上传 gamma/beta/running_mean/running_var
     auto upload_vec = [&](const core::aligned_vector<float>& v) -> mylib::result<gpu::GpuTensor> {

@@ -44,6 +44,11 @@ public:
         layout_ = layout;
     }
 
+    // 形状信息（可选，供 BN 等需要 B/C/H/W 的算子使用）
+    void set_shape(const std::vector<size_t>& shape) { shape_ = shape; }
+    const std::vector<size_t>& shape() const { return shape_; }
+    bool has_shape() const { return !shape_.empty(); }
+
     // 判断当前是否持有 GPU 缓冲
     bool has_gpu_buffer() const { return static_cast<bool>(buffer_); }
     bool has_host() const { return !host_data_.empty(); }
@@ -79,6 +84,7 @@ private:
     std::vector<float> host_data_;         // 可选 CPU 镜像
     size_t element_count_ = 0;             // 元素计数
     LayoutKind layout_ = LayoutKind::image; // 布局标记（见 core/layout.h）
+    std::vector<size_t> shape_;            // 可选形状信息（供 BN 等算子使用）
 };
 
 } // namespace AI::neural_network::gpu

@@ -61,6 +61,11 @@ public:
                     mylib::error_code::internal_error, ctx.last_error());
             }
             gpu_in.set_host(in.cpu.values(), in.layout);
+            // 传递形状信息（供 BN 等需要 B/C/H/W 的算子使用）
+            if (in.cpu.ndim() > 0) {
+                std::vector<size_t> shape(in.cpu.shape().begin(), in.cpu.shape().end());
+                gpu_in.set_shape(shape);
+            }
             if (!ctx.upload_to_gpu(gpu_in)) {
                 return mylib::result<GpuTensor>::failure(
                     mylib::error_code::internal_error, ctx.last_error());
