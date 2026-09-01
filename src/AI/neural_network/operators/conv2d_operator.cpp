@@ -13,6 +13,8 @@
 #include "AI/neural_network/operators/conv2d_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/core/gemm.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/gpu/shaders/conv2d_shader.h"
 
 #include <cmath>
 #include <any>
@@ -424,6 +426,156 @@ void Conv2dOperator::col2im(
             }
         }
     }
+}
+
+// ── GPU 快路径 ──
+
+bool Conv2dOperator::gpu_kernel_supported() const {
+    return true;
+}
+
+// GPU 核：Conv2d forward direct（每线程一个输出像素）
+mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
+    const gpu::GpuTensor& input) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    // 从 element_count 推算输入形状（假设 4D [B,C,H,W]）
+    // C = in_channels_, 推算 H*W = EC / (B*C)，B 未知
+    size_t C = in_channels_;
+    size_t EC = input.element_count();
+    size_t B = cached_batch_n_ > 0 ? cached_batch_n_ : 1;
+    size_t HW = EC / (B * C);
+    // 从 HW 推算 H 和 W（假设 H=W 或用已缓存的值）
+    int H = static_cast<int>(std::sqrt(static_cast<double>(HW)));
+    int W = static_cast<int>(HW) / H;
+    if (H <= 0 || W <= 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "Conv2d GPU: 无法推算输入空间尺寸");
+    }
+
+    int k = static_cast<int>(kernel_size_);
+    int s = static_cast<int>(stride_);
+    int p = static_cast<int>(padding_);
+    int OH = (H + 2 * p - k) / s + 1;
+    int OW = (W + 2 * p - k) / s + 1;
+    int OC = static_cast<int>(out_channels_);
+    int IC = static_cast<int>(C);
+
+    if (OH <= 0 || OW <= 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "Conv2d GPU: 输出尺寸非法");
+    }
+
+    // 分配输出 GPU 缓冲 [B, OC, OH, OW]
+    gpu::GpuTensor out;
+    size_t out_elements = B * OC * OH * OW;
+    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout())) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    // 上传权重和偏置
+    auto upload_param = [&](const Parameter& p) -> mylib::result<gpu::GpuTensor> {
+        gpu::GpuTensor gt;
+        if (!ctx.allocate_gpu_tensor(gt, p.value().size(), input.layout())) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        gt.set_host(p.value().values(), input.layout());
+        if (!ctx.upload_to_gpu(gt)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        return mylib::result<gpu::GpuTensor>::success(std::move(gt));
+    };
+
+    auto gpu_weight = upload_param(weight_);
+    if (!gpu_weight.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_weight.error(), gpu_weight.message());
+    auto gpu_bias = upload_param(bias_);
+    if (!gpu_bias.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_bias.error(), gpu_bias.message());
+
+    auto* disp = ctx.dispatcher();
+
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = gpu::shaders::k_conv2d_forward_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 16;
+    cfg.local_size_y = 16;
+    cfg.name = "conv2d_forward";
+    cfg.push_constants = {
+        static_cast<uint32_t>(OC),    // [0]
+        static_cast<uint32_t>(IC),    // [1]
+        static_cast<uint32_t>(k),     // [2]
+        static_cast<uint32_t>(OH),    // [3]
+        static_cast<uint32_t>(OW),    // [4]
+        static_cast<uint32_t>(H),     // [5]
+        static_cast<uint32_t>(W),     // [6]
+        static_cast<uint32_t>(s),     // [7]
+        static_cast<uint32_t>(p),     // [8]
+        0, 0, 0,                      // [9],[10],[11] padding
+        static_cast<uint32_t>(B)      // [12]
+    };
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},
+        {2, rhi::descriptor_type::storage_buffer, 1, 0},
+        {3, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "设置 Conv2d 着色器失败");
+    }
+    if (!disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "创建 Conv2d 描述符集失败");
+    }
+    disp->bind_buffer(0, &gpu_weight.value().buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &gpu_bias.value().buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(3, &out.buffer(), rhi::descriptor_type::storage_buffer);
+
+    // dispatch: (OW, OH, B*OC) → 使用 dispatch_global
+    auto dr = disp->dispatch_global(
+        static_cast<uint32_t>(OW),
+        static_cast<uint32_t>(OH),
+        static_cast<uint32_t>(B * OC));
+    if (!dr.success) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "Conv2d GPU 调度失败: " + dr.error_message);
+    }
+
+    // 缓存形状供 backward 使用
+    out_h_ = OH;
+    out_w_ = OW;
+    cached_batch_n_ = B;
+
+    return mylib::result<gpu::GpuTensor>::success(std::move(out));
+}
+
+// 设备感知入口
+mylib::result<gpu::ComputeOutput> Conv2dOperator::forward_device(
+    const gpu::ComputeInput& in) {
+    auto gout = gpu::GpuOperator::run_gpu_forward(in);
+    if (gout.ok()) {
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::gpu_result(gout.value(), in.layout));
+    }
+    if (!in.has_cpu()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error, "Conv2d GPU 回退缺少 CPU 输入");
+    }
+    auto r = forward(in.cpu);
+    if (!r.ok()) {
+        return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+    }
+    return mylib::result<gpu::ComputeOutput>::success(
+        gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
 } // namespace AI::neural_network::operators

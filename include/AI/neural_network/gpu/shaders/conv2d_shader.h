@@ -1,0 +1,245 @@
+// conv2d_shader.h - 卷积算子 GPU 计算着色器（GLSL）
+//
+// 职责：
+// - conv2d_forward: 直卷 im2col-free（每线程一个输出像素）
+// - conv2d_grad_input: dx = W^T * dy（融合 col2im）
+// - conv2d_grad_weights: dw = dy^T * x_im2col（融合 im2col）
+// - conv2d_grad_bias: db = sum_spatial(dy)
+//
+// 参考旧框架 conv2d_forward_gl.h / conv2d_backward_gl.h
+// 【约束】uniform必须命名为push_constant_1_N，全部为int类型
+
+#pragma once
+
+#include <string>
+
+namespace AI::neural_network::gpu::shaders {
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Conv2d Forward Direct: 每线程一个输出像素，三重循环 IC*K*K
+// ═══════════════════════════════════════════════════════════════════════════
+// binding: [0]=weight(OC,IC,K,K), [1]=input(N,IC,IH,IW), [2]=bias(OC), [3]=output(N,OC,OH,OW)
+// push_constants: [0]=OC,[1]=IC,[2]=K,[3]=OH,[4]=OW,[5]=IH,[6]=IW,[7]=S,[8]=P,[12]=N
+inline const char* k_conv2d_forward_glsl = R"(
+#version 430
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) buffer Weight  { float W[]; };
+layout(std430, binding = 1) buffer Input   { float X[]; };
+layout(std430, binding = 2) buffer Bias    { float b[]; };
+layout(std430, binding = 3) buffer Output  { float Y[]; };
+
+uniform int push_constant_1_0;  // OC
+uniform int push_constant_1_1;  // IC
+uniform int push_constant_1_2;  // K
+uniform int push_constant_1_3;  // OH
+uniform int push_constant_1_4;  // OW
+uniform int push_constant_1_5;  // IH
+uniform int push_constant_1_6;  // IW
+uniform int push_constant_1_7;  // S (stride)
+uniform int push_constant_1_8;  // P (padding)
+uniform int push_constant_1_12; // N (batch)
+
+void main() {
+    int ox = int(gl_GlobalInvocationID.x);
+    int oy = int(gl_GlobalInvocationID.y);
+    int plane = int(gl_GlobalInvocationID.z);
+    int N = push_constant_1_12;
+
+    int OC = push_constant_1_0;
+    int IC = push_constant_1_1;
+    int K  = push_constant_1_2;
+    int OH = push_constant_1_3;
+    int OW = push_constant_1_4;
+    int IH = push_constant_1_5;
+    int IW = push_constant_1_6;
+    int S  = push_constant_1_7;
+    int P  = push_constant_1_8;
+
+    int bidx = plane / OC;
+    int oc = plane % OC;
+
+    if (ox >= OW || oy >= OH || bidx >= N) return;
+
+    float sum = b[oc];
+
+    for (int ic = 0; ic < IC; ic++) {
+        for (int ky = 0; ky < K; ky++) {
+            for (int kx = 0; kx < K; kx++) {
+                int in_y = oy * S + ky - P;
+                int in_x = ox * S + kx - P;
+                if (in_y >= 0 && in_y < IH && in_x >= 0 && in_x < IW) {
+                    float input_val = X[((bidx * IC + ic) * IH + in_y) * IW + in_x];
+                    float weight_val = W[((oc * IC + ic) * K + ky) * K + kx];
+                    sum += input_val * weight_val;
+                }
+            }
+        }
+    }
+
+    Y[((bidx * OC + oc) * OH + oy) * OW + ox] = sum;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Conv2d Backward grad_input: dx = W^T * dy（融合 col2im）
+// ═══════════════════════════════════════════════════════════════════════════
+// binding: [0]=W(OC,IC,K,K), [1]=G(OC,OH,OW), [2]=C(IC,IH*IW)
+// push_constants: [0]=IC,[1]=OC,[2]=K,[3]=OH,[4]=OW,[5]=OC*K*K,[6]=S,[7]=P,[8]=IH,[9]=IW
+inline const char* k_conv2d_backward_input_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Weight  { float W[]; };
+layout(std430, binding = 1) buffer GradOut { float G[]; };
+layout(std430, binding = 2) buffer GradIn  { float C[]; };
+
+uniform int push_constant_1_0;  // IC
+uniform int push_constant_1_1;  // OC
+uniform int push_constant_1_2;  // K
+uniform int push_constant_1_3;  // OH
+uniform int push_constant_1_4;  // OW
+uniform int push_constant_1_5;  // OC*K*K
+uniform int push_constant_1_6;  // S
+uniform int push_constant_1_7;  // P
+uniform int push_constant_1_8;  // IH
+uniform int push_constant_1_9;  // IW
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int IC = push_constant_1_0;
+    int OC = push_constant_1_1;
+    int K  = push_constant_1_2;
+    int OH = push_constant_1_3;
+    int OW = push_constant_1_4;
+    int KK = push_constant_1_5;
+    int S  = push_constant_1_6;
+    int P  = push_constant_1_7;
+    int IH = push_constant_1_8;
+    int IW = push_constant_1_9;
+
+    if (int(idx) >= IC * IH * IW) return;
+
+    int ic = int(idx) / (IH * IW);
+    int rem = int(idx) % (IH * IW);
+    int ih = rem / IW;
+    int iw = rem % IW;
+
+    float sum = 0.0;
+    for (int oc = 0; oc < OC; oc++) {
+        for (int ky = 0; ky < K; ky++) {
+            for (int kx = 0; kx < K; kx++) {
+                int oh = (ih + P - ky) / S;
+                int ow = (iw + P - kx) / S;
+                if ((ih + P - ky) % S == 0 && (iw + P - kx) % S == 0 &&
+                    oh >= 0 && oh < OH && ow >= 0 && ow < OW) {
+                    float g_val = G[oc * OH * OW + oh * OW + ow];
+                    float w_val = W[(oc * IC + ic) * K * K + ky * K + kx];
+                    sum += g_val * w_val;
+                }
+            }
+        }
+    }
+    C[idx] = sum;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Conv2d Backward grad_weights: dw = dy^T * x_im2col
+// ═══════════════════════════════════════════════════════════════════════════
+// binding: [0]=G(OC,OH,OW), [1]=X(IC,IH,IW), [2]=dW(OC,IC*K*K)
+// push_constants: [0]=OC,[1]=IC,[2]=K,[3]=OH,[4]=OW,[5]=IC*K*K,[6]=S,[7]=P,[8]=IH,[9]=IW
+inline const char* k_conv2d_backward_weight_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer GradOut { float G[]; };
+layout(std430, binding = 1) buffer Input  { float X[]; };
+layout(std430, binding = 2) buffer GradW   { float dW[]; };
+
+uniform int push_constant_1_0;  // OC
+uniform int push_constant_1_1;  // IC
+uniform int push_constant_1_2;  // K
+uniform int push_constant_1_3;  // OH
+uniform int push_constant_1_4;  // OW
+uniform int push_constant_1_5;  // IC*K*K
+uniform int push_constant_1_6;  // S
+uniform int push_constant_1_7;  // P
+uniform int push_constant_1_8;  // IH
+uniform int push_constant_1_9;  // IW
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int OC = push_constant_1_0;
+    int IC = push_constant_1_1;
+    int K  = push_constant_1_2;
+    int OH = push_constant_1_3;
+    int OW = push_constant_1_4;
+    int KK = push_constant_1_5;
+    int S  = push_constant_1_6;
+    int P  = push_constant_1_7;
+    int IH = push_constant_1_8;
+    int IW = push_constant_1_9;
+
+    if (int(idx) >= OC * KK) return;
+
+    int oc = int(idx) / KK;
+    int k_idx = int(idx) % KK;
+    int ky = k_idx / K;
+    int kx = k_idx % K;
+
+    float sum = 0.0;
+    for (int oh = 0; oh < OH; oh++) {
+        for (int ow = 0; ow < OW; ow++) {
+            int ih = oh * S + ky - P;
+            int iw = ow * S + kx - P;
+            if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
+                float g_val = G[oc * OH * OW + oh * OW + ow];
+                // 对所有 IC 通道累加（每个 dw[oc,ic,ky,kx] 需要遍历 IC）
+                // 但这里每个线程只处理一个 (oc,ky,kx)，需要遍历 IC
+                for (int ic = 0; ic < IC; ic++) {
+                    float x_val = X[ic * IH * IW + ih * IW + iw];
+                    sum += g_val * x_val;
+                }
+            }
+        }
+    }
+    dW[idx] = sum;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Conv2d Backward grad_bias: db = sum_spatial(dy)
+// ═══════════════════════════════════════════════════════════════════════════
+// binding: [0]=G(OC,OH,OW), [1]=db(OC)
+// push_constants: [0]=OC,[1]=OH,[2]=OW,[3]=batch*OH*OW
+inline const char* k_conv2d_backward_bias_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer GradOut { float G[]; };
+layout(std430, binding = 1) buffer GradB  { float db[]; };
+
+uniform int push_constant_1_0;  // OC
+uniform int push_constant_1_1;  // OH
+uniform int push_constant_1_2;  // OW
+uniform int push_constant_1_3;  // batch * OH * OW
+
+void main() {
+    uint oc = gl_GlobalInvocationID.x;
+    int OC = push_constant_1_0;
+    if (int(oc) >= OC) return;
+
+    int OH = push_constant_1_1;
+    int OW = push_constant_1_2;
+    int spatial = push_constant_1_3;
+
+    float sum = 0.0;
+    for (int i = 0; i < spatial; i++) {
+        sum += G[int(oc) * spatial + i];
+    }
+    db[oc] = sum;
+}
+)";
+
+} // namespace AI::neural_network::gpu::shaders
