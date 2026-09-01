@@ -282,6 +282,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     }
 
     // ── 复用步骤：按 DAG 拓扑执行一次前向（输入可为 [1,C,H,W] 或整批 [B,C,H,W]）──
+    // device=RHI 时走 forward_device（GPU 快路径），否则走 forward（CPU）
+    // 当前实现：每层 GPU→下载→存 router（正确性优先，最少传输优化待后续）
+    const bool use_gpu = (cfg.device == compute::compute_device::RHI);
     auto forward_once = [&](const Tensor& input_4d, std::string& out_last) -> bool {
         if (!inference_mode_) {
             dag_state_->dag->router.clear();
@@ -301,6 +304,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 }
                 fwd_input = dag_state_->dag->router.get(deps[0]);
             } else {
+                // 多输入：暂走 CPU forward_multi（GPU 多输入路由待后续）
                 std::vector<Tensor> multi_inputs;
                 for (auto& d : deps) {
                     if (!dag_state_->dag->router.has(d)) {
@@ -317,6 +321,38 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 dag_state_->dag->router.store(op_name, r.value());
                 continue;
             }
+
+            // GPU 路径：设备=RHI 且算子支持 GPU → forward_device
+            if (use_gpu && op->supports_gpu()) {
+                auto ci = gpu::ComputeInput::from_cpu(fwd_input, LayoutKind::image);
+                auto fwd_r = op->forward_device(ci);
+                if (fwd_r.ok()) {
+                    // 下载 GPU 结果到 CPU（存 router 需要 CPU Tensor）
+                    if (fwd_r.value().has_gpu()) {
+                        auto& ctx = compute::compute_context::instance();
+                        auto gt = fwd_r.value().gpu.share_buffer();
+                        if (ctx.available() && ctx.download_from_gpu(gt)) {
+                            dag_state_->dag->router.store(op_name,
+                                Tensor(fwd_input.shape(), gt.host_data()));
+                        } else {
+                            // 下载失败，回退到 CPU forward
+                            auto cpu_fwd = op->forward(fwd_input);
+                            if (!cpu_fwd.ok()) {
+                                result.message = "DAGTrainer::run: " + op_name + " 前向传播失败（" + cpu_fwd.message() + "）";
+                                return false;
+                            }
+                            dag_state_->dag->router.store(op_name, cpu_fwd.value());
+                        }
+                    } else {
+                        // GPU 路径返回了 CPU 结果（回退发生）
+                        dag_state_->dag->router.store(op_name, fwd_r.value().cpu);
+                    }
+                    continue;
+                }
+                // forward_device 失败 → 回退到 CPU forward
+            }
+
+            // CPU 路径
             auto fwd = op->forward(fwd_input);
             if (!fwd.ok()) {
                 result.message = "DAGTrainer::run: " + op_name + " 前向传播失败（" + fwd.message() + "）";

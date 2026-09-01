@@ -94,14 +94,34 @@ mylib::result<Tensor> InferenceEngine::forward(const Tensor& input) {
             "InferenceEngine: 无算子可执行（构建失败或为空）");
     }
     // 设备下发：将 device() 下发给线性链模式中的 GPU 算子（dynamic_cast）
-    // 位于前向入口，device 可在 set_device() 后任意时机下发；仅设置设备，不改 forward 调用
     for (auto& op : ops_) {
         if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
             gop->set_compute_device(device_);
         }
     }
+
+    const bool use_gpu = (device_ == compute::compute_device::RHI);
     Tensor x = input;
     for (auto& op : ops_) {
+        // GPU 路径：设备=RHI 且算子支持 GPU → forward_device
+        if (use_gpu && op->supports_gpu()) {
+            auto ci = gpu::ComputeInput::from_cpu(x, LayoutKind::image);
+            auto fwd_r = op->forward_device(ci);
+            if (fwd_r.ok()) {
+                if (fwd_r.value().has_gpu()) {
+                    auto& ctx = compute::compute_context::instance();
+                    auto gt = fwd_r.value().gpu.share_buffer();
+                    if (ctx.available() && ctx.download_from_gpu(gt)) {
+                        x = Tensor(x.shape(), gt.host_data());
+                        continue;
+                    }
+                } else {
+                    x = fwd_r.value().cpu;
+                    continue;
+                }
+            }
+            // forward_device 失败 → 回退到 CPU forward
+        }
         auto fwd = op->forward(x);
         if (!fwd.ok()) {
             return mylib::result<Tensor>::failure(fwd.error(), fwd.message());
@@ -260,6 +280,24 @@ mylib::result<void> InferenceEngine::execute_dag_forward_(
         if (deps.empty()) {
             // source 算子：input 已存入 router，通过 forward 生成输出并覆盖
             const Tensor& input = dag_state_->dag->router.get(name);
+            // GPU 路径
+            if (device_ == compute::compute_device::RHI && op->supports_gpu()) {
+                auto ci = gpu::ComputeInput::from_cpu(input, LayoutKind::image);
+                auto fwd_r = op->forward_device(ci);
+                if (fwd_r.ok()) {
+                    if (fwd_r.value().has_gpu()) {
+                        auto& ctx = compute::compute_context::instance();
+                        auto gt = fwd_r.value().gpu.share_buffer();
+                        if (ctx.available() && ctx.download_from_gpu(gt)) {
+                            dag_state_->dag->router.store(name, Tensor(input.shape(), gt.host_data()));
+                            continue;
+                        }
+                    } else {
+                        dag_state_->dag->router.store(name, fwd_r.value().cpu);
+                        continue;
+                    }
+                }
+            }
             auto fwd = op->forward(input);
             if (fwd.ok()) {
                 dag_state_->dag->router.store(name, fwd.value());
@@ -274,6 +312,24 @@ mylib::result<void> InferenceEngine::execute_dag_forward_(
         if (deps.size() == 1) {
             // 单输入算子：forward(input)
             const Tensor& input = dag_state_->dag->router.get(deps[0]);
+            // GPU 路径
+            if (device_ == compute::compute_device::RHI && op->supports_gpu()) {
+                auto ci = gpu::ComputeInput::from_cpu(input, LayoutKind::image);
+                auto fwd_r = op->forward_device(ci);
+                if (fwd_r.ok()) {
+                    if (fwd_r.value().has_gpu()) {
+                        auto& ctx = compute::compute_context::instance();
+                        auto gt = fwd_r.value().gpu.share_buffer();
+                        if (ctx.available() && ctx.download_from_gpu(gt)) {
+                            dag_state_->dag->router.store(name, Tensor(input.shape(), gt.host_data()));
+                            continue;
+                        }
+                    } else {
+                        dag_state_->dag->router.store(name, fwd_r.value().cpu);
+                        continue;
+                    }
+                }
+            }
             auto fwd = op->forward(input);
             if (fwd.ok()) {
                 dag_state_->dag->router.store(name, fwd.value());
