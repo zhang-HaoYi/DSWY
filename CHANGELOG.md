@@ -30,6 +30,18 @@
 
 - GLSL shader uniform 类型修正：旧框架硬约束 `【约束】uniform必须命名为push_constant_1_N，全部为int类型`，`uint` → `int` 修复 GPU 值传递失败
 
+### 🔧 neural_network：端到端 GPU 路径正确性修复（代码审查后）
+
+**Fixed**
+
+- **批内读回陈旧数据**：`compute_context::download_from_gpu` 若处批次录制，先 `flush_batch_if_active()` 再下载，杜绝反向梯度/CPU 回退读到未提交命令的残留值（H1/H2）
+- **Conv2d 反向 batch/IC 支持**：`grad_input`/`grad_weights` shader 增加 batch 分解并正确解出 IC 维度；host 前向改由 `input.shape()` 解析 B/H/W（H3/H6）
+- **BatchNorm 反向**：改用前向持久化的 **batch 统计**（非 running），并修正 spatial=H·W、batch 由 shader 反推（H4）；推理态回退 CPU，消除"仅 host 无 GPU buffer + 通道错位"的伪 GPU 输出（H5）
+- **GPU→GPU 链形状传播**：`GpuTensor::share_buffer` 复制 shape，Conv/BN 输出携带 shape（H4/H6）
+- **路由反解**：`TensorRouter::get_as_cpu` 用 GPU 携带 shape（退化一维），DAG 终端输出改 `get_as_cpu`，GPU 终端算子不再丢输出（H7）
+
+**验证**：编译全通过；`test_dag_trainer`（CPU）5/5 PASSED；5 个 GPU 对拍测试 14/14 PASSED（无崩溃、CPU 回退正确）。真实 GPU batch>1/backward 数值对拍仍受沙箱限制，需非沙箱环境复测。
+
 **Changed**
 
 - 激活/池化/Dense/BN/Conv2d 算子类多重继承 `gpu::GpuOperator`；CPU forward/backward 行为不变

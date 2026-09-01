@@ -116,6 +116,8 @@ AI/neural_network/
 - **最少传输架构**：TensorRouter 支持 ComputeOutput（GPU/CPU 混合），GPU 链内数据常驻显存，仅跨设备边界传输（GPU→GPU 零传输、CPU→GPU 1 次上传、GPU→CPU 1 次下载）
 - **GLSL 约束**：`【约束】uniform必须命名为push_constant_1_N，全部为int类型`（旧框架硬约束）
 - **对拍验证**：14 项 GPU 对拍全通过（max_diff < 5e-7）；CPU 回归 batch_train PASSED
+- **正确性修复（2026-09-01 审查后）**：修复端到端 GPU 路径缺陷——①`compute_context::download_from_gpu` 下载前若处批录先 `flush_batch_if_active()`（杜绝批内读回陈旧）；②Conv2d 反向 `grad_input`/`grad_weights` 支持 batch 分解 + 正确解 IC 维度；③BN 反向改用前向持久化的 **batch 统计**（非 running）并修正 spatial=H·W；④BN 推理态回退 CPU（消除伪 GPU 输出/通道错位）；⑤`share_buffer` 复制 shape + Conv/BN 输出打 shape（GPU→GPU 链形状正确）；⑥`get_as_cpu` 按 GPU shape 反解、DAG 终端输出改 `get_as_cpu`（GPU 终端不再丢输出）。真实 GPU batch>1/backward 数值对拍仍受沙箱限制，待非沙箱复测
+- **待续**：推理引擎 GPU 路径"每层上传+下载、无批录"的少传输优化；C2f/SPPF/DetectHead 复合算子 GPU 化；DX12 HLSL 补齐；大图保护（按算子整轮预算 + image 独立阈值）落地
 
 详见设计 spec：`docs/compose/specs/2026-09-01-neural-network-gpu-operators.md`。
 
