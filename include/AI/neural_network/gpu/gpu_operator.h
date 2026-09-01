@@ -1,0 +1,104 @@
+// gpu_operator.h - GPU 算子基类（内嵌分发层）
+//
+// 职责：
+// - 提供"设备一致性 + 最少传输"的通用 GPU 输入准备模板（run_gpu_forward）：
+//     前层 GPU → 共享 buffer（零传输）；前层 CPU → 本层自行上传（1 次）
+// - 持有双通道缓存：gpu_input_cache_ / gpu_output_cache_（供反向与读回）
+// - 由具体 GPU 算子多继承（OperatorBase + GpuOperator），override 其核接口
+//
+// 接口契约（子类实现）：
+// - gpu_kernel_supported() : 本算子是否提供 GPU 核（默认 false）
+// - forward_gpu_impl()     : GPU 核（输入已持 GPU buffer，返回 GPU 输出，不下载）
+//
+// 设计约束：
+// - 不注入 OperatorBase 抽象层；仅作为可复用模板辅助（RK：多层抽象纯净）
+// - CPU 回退由具体算子 forward_device 内决定（各算子掌握自身 shape 知识）
+// - 全程 mylib::result，不抛异常
+
+#pragma once
+
+#include "mylib/result.hpp"
+#include "AI/neural_network/compute/compute_device.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/gpu/gpu_tensor.h"
+#include "AI/neural_network/gpu/compute_io.h"
+
+namespace AI::neural_network::gpu {
+
+// GPU 算子基类（内嵌分发层模板）
+class GpuOperator {
+public:
+    virtual ~GpuOperator() = default;
+
+    // 目标设备（由执行结构体在构建时设置，见方案 1.2）
+    void set_compute_device(compute::compute_device d) { device_ = d; }
+    compute::compute_device compute_device() const { return device_; }
+
+    // 是否应走 GPU 快路径：设备=RHI && 本算子有核 && GPU 可用
+    bool gpu_enabled() const {
+        return device_ == compute::compute_device::RHI
+            && gpu_kernel_supported()
+            && compute::compute_context::instance().available();
+    }
+
+    // 通用 GPU 输入准备 + 核执行（具体算子 forward_device 内部调用）
+    // @param in 设备感知输入（GPU→共享 buffer；CPU→本层自传上传，1 次）
+    // @return success: 持有 GPU 缓冲的输出；failure: GPU 路径不可用，调用方回退 CPU
+    mylib::result<GpuTensor> run_gpu_forward(const ComputeInput& in) {
+        if (!gpu_enabled()) {
+            return mylib::result<GpuTensor>::failure(
+                mylib::error_code::unavailable, "GPU 路径不可用");
+        }
+        auto& ctx = compute::compute_context::instance();
+
+        // 1) 最低传输的准备输入：复用前层或自传上传
+        GpuTensor gpu_in;
+        if (in.has_gpu()) {
+            gpu_in = in.gpu.share_buffer();          // 前层 GPU 输出，零传输
+        } else if (in.has_cpu()) {
+            if (!ctx.allocate_gpu_tensor(gpu_in, in.cpu.size(), in.layout)) {
+                return mylib::result<GpuTensor>::failure(
+                    mylib::error_code::internal_error, ctx.last_error());
+            }
+            gpu_in.set_host(in.cpu.values(), in.layout);
+            if (!ctx.upload_to_gpu(gpu_in)) {
+                return mylib::result<GpuTensor>::failure(
+                    mylib::error_code::internal_error, ctx.last_error());
+            }
+        } else {
+            return mylib::result<GpuTensor>::failure(
+                mylib::error_code::invalid_argument, "无输入数据");
+        }
+
+        gpu_input_cache_ = gpu_in;   // 缓存输入（供反向 / 回退读回）
+
+        // 2) 执行 GPU 核
+        auto out = forward_gpu_impl(gpu_in);
+        if (!out.ok()) return out;
+
+        // 3) 缓存 GPU 输出（不下载，后层按需共享）
+        gpu_output_cache_ = out.value();
+        return out;
+    }
+
+    // 供 CPU 回退时从本层 GPU 输入读回 CPU 镜像（调用方掌握 shape 语义）
+    const GpuTensor& gpu_input_cache() const { return gpu_input_cache_; }
+    const GpuTensor& gpu_output_cache() const { return gpu_output_cache_; }
+
+protected:
+    // 子类是否提供 GPU 核
+    virtual bool gpu_kernel_supported() const { return false; }
+
+    // 子类 GPU 核：输入已持 GPU 缓冲，返回新 GPU 输出（不下载）
+    // 无 GPU 核的算子（默认）返回 failure
+    virtual mylib::result<GpuTensor> forward_gpu_impl(const GpuTensor& /*input*/) {
+        return mylib::result<GpuTensor>::failure(
+            mylib::error_code::unavailable, "算子无 GPU 核实现");
+    }
+
+    compute::compute_device device_ = compute::compute_device::CPU;  // 目标设备
+    GpuTensor gpu_input_cache_;   // 本层 GPU 输入缓存（前层 GPU 输出共享）
+    GpuTensor gpu_output_cache_;  // 本层 GPU 输出缓存（dispatch 成功，不下载）
+};
+
+} // namespace AI::neural_network::gpu

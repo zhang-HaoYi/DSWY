@@ -6,6 +6,7 @@
 
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
 
 namespace AI::neural_network::operators {
 
@@ -17,8 +18,8 @@ enum class ActivationType {
     LEAKY_RELU
 };
 
-// 激活函数算子（无参数）
-class ActivationOperator : public OperatorBase {
+// 激活函数算子（无参数，具备 GPU 快路径）
+class ActivationOperator : public OperatorBase, public gpu::GpuOperator {
 public:
     explicit ActivationOperator(ActivationType type);
     ~ActivationOperator() override = default;
@@ -28,6 +29,10 @@ public:
 
     // 反向传播
     mylib::result<Tensor> backward(const Tensor& grad_output) override;
+
+    // ── GPU 快路径（样板：首批热点算子）──
+    bool supports_gpu() const override { return true; }
+    mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
     // 参数列表（激活无参数，返回空）
     const std::vector<Parameter*>& parameters() override;
@@ -46,6 +51,11 @@ public:
 
     // 获取激活函数类型
     ActivationType activation_type() const { return activation_type_; }
+
+protected:
+    // GpuOperator 核接口（在 .cpp 实现）
+    bool gpu_kernel_supported() const override;
+    mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
 
 private:
     ActivationType activation_type_;

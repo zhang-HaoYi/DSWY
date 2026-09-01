@@ -1,0 +1,211 @@
+// compute_context.h - 神经网络分支 GPU 计算上下文（单例）
+//
+// 职责：
+// - 选择并初始化最优 RHI 后端（Win 优先 DX12 → GL，后备选已注册后端）
+// - 持有 rhi::device 与 compute_shader_dispatcher，供各 GPU 算子分发
+// - 统一封装 GPU 缓冲分配与上传/读回
+// - 显存预算检查（大图保护，见方案 1.4）
+// - GPU/CPU 对拍调试开关（旧框架思路，便于算子数值验证）
+//
+// 设计约束：
+// - 静默回退：初始化失败 / 后端不可用 → available()==false，算子自动走 CPU
+// - 不注入算子抽象层；由 GPU 算子 / 执行框架按需调用
+// - 实现内联于头，避免新增 .cpp 改动；重 RHI 头仅在需要 GPU 的翻译单元 include
+
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+#include <cstddef>
+#include <cstdint>
+
+#include "rhi/compute_shader.h"
+#include "rhi/context.h"
+#include "rhi/backend_registry.h"
+#include "AI/neural_network/compute/compute_device.h"
+#include "AI/neural_network/gpu/gpu_tensor.h"
+
+namespace AI::neural_network::compute {
+
+// 计算上下文（单例）
+class compute_context {
+public:
+    // 获取单例
+    static compute_context& instance() {
+        static compute_context ctx;
+        return ctx;
+    }
+
+    // 初始化：按 preferred 优先，否则自动选最优后端；已初始化则忽略
+    // @return true 成功且 GPU 可用；false 初始化失败（算子应回退 CPU）
+    bool initialize(rhi::backend_type preferred = rhi::backend_type::none) {
+        if (initialized_) return true;
+
+        rhi::backend_type bt = (preferred != rhi::backend_type::none)
+            ? preferred : select_best_backend();
+        if (bt == rhi::backend_type::none) {
+            last_error_ = "没有可用的 GPU 后端";
+            return false;
+        }
+
+        try {
+            context_ = rhi::context_factory::create(bt);
+        } catch (const std::exception& e) {
+            last_error_ = std::string("创建上下文失败: ") + e.what();
+            return false;
+        }
+        if (!context_ || !context_->initialize()) {
+            last_error_ = "上下文初始化失败";
+            return false;
+        }
+
+        backend_ = bt;
+        auto raw = context_->get_device();
+        if (!raw) {
+            last_error_ = "创建设备失败";
+            return false;
+        }
+        device_ = std::shared_ptr<rhi::device>(raw.release());
+
+        dispatcher_ = std::make_unique<rhi::compute_shader_dispatcher>();
+        if (!dispatcher_->initialize(device_)) {
+            last_error_ = "计算着色器调度器初始化失败";
+            return false;
+        }
+
+        // 显存预算：尽力从 device_info 读取，读取失败用默认上限
+        try {
+            auto info = device_->get_device_info();
+            // device_info 的显存字段名在各后端可能不同；读取失败则保留默认
+            (void)info;
+        } catch (...) {
+            // 忽略：维持默认预算
+        }
+
+        initialized_ = true;
+        return true;
+    }
+
+    // 关闭并释放 GPU 资源（进程退出/显式调用）
+    void shutdown() {
+        dispatcher_.reset();
+        device_.reset();
+        if (context_) context_->shutdown();
+        context_.reset();
+        initialized_ = false;
+    }
+
+    // GPU 是否可用（初始化成功且符合大图预算前置）
+    bool available() const { return initialized_ && device_ && dispatcher_; }
+
+    // 当前后端类型
+    rhi::backend_type backend() const { return backend_; }
+
+    // 访问设备与调度器
+    std::shared_ptr<rhi::device> device() const { return device_; }
+    rhi::compute_shader_dispatcher* dispatcher() const { return dispatcher_.get(); }
+
+    // 最近一次错误信息
+    const std::string& last_error() const { return last_error_; }
+
+    // ── 显存预算（大图保护，方案 1.4）──
+    // 设置显存预算上限（字节）；<=0 表示不限制
+    void set_memory_limit(size_t bytes) { memory_limit_ = bytes; }
+    size_t memory_limit() const { return memory_limit_; }
+
+    // 估算本轮所需总字节，并判定是否超预算（超预算 → 该算子改走 CPU）
+    bool exceeds_budget(size_t estimated_bytes) const {
+        if (memory_limit_ == 0) return false;
+        return estimated_bytes > memory_limit_;
+    }
+
+    // ── GPU 缓冲分配（自建存储缓冲，兼顾上传/读回/dispatch）──
+    // @return 分配失败（显存不足）返回空 shared_ptr，调用方应回退 CPU
+    std::shared_ptr<rhi::buffer> create_gpu_buffer(size_t size_bytes) {
+        if (!device_) return nullptr;
+        return device_->create_staging_buffer(
+            size_bytes,
+            rhi::buffer_type::storage,
+            rhi::staging_direction::bidirectional);
+    }
+
+    // 为主要单元分配 GPU 张量缓冲 + 布局标记
+    // @return 成功 true；失败（未初始化/显存不足）false，buf 保持空
+    bool allocate_gpu_tensor(gpu::GpuTensor& gt, size_t element_count,
+                             LayoutKind layout = LayoutKind::image) {
+        if (!available()) return false;
+        if (element_count == 0) return false;
+        if (exceeds_budget(element_count * sizeof(float))) return false;
+        auto buf = create_gpu_buffer(element_count * sizeof(float));
+        if (!buf) {
+            last_error_ = "GPU 缓冲分配失败（显存不足）";
+            return false;
+        }
+        gt.set_buffer(std::move(buf), element_count, layout);
+        return true;
+    }
+
+    // 上传 host_data → GPU buffer（GPU 缓冲必须在 host 可写/暂存）
+    bool upload_to_gpu(gpu::GpuTensor& gt) {
+        if (!device_ || !gt.buffer_ptr() || !gt.has_host()) return false;
+        if (!device_->upload_buffer_to_gpu(
+                gt.buffer_ptr(), gt.host_data().data(), gt.size_bytes())) {
+            last_error_ = "上传数据到 GPU 失败";
+            return false;
+        }
+        return true;
+    }
+
+    // 读回 GPU buffer → host_data（下载后恢复 CPU 镜像）
+    bool download_from_gpu(gpu::GpuTensor& gt) {
+        if (!device_ || !gt.buffer_ptr()) return false;
+        if (!gt.has_host() && gt.element_count() > 0) {
+            gt.host_data().resize(gt.element_count(), 0.0f);
+        }
+        if (!device_->download_buffer_from_gpu(
+                gt.buffer_ptr(), gt.host_data().data(), gt.size_bytes())) {
+            last_error_ = "从 GPU 下载数据失败";
+            return false;
+        }
+        return true;
+    }
+
+    // ── CPU/GPU 对拍调试开关（算子数值验证用）──
+    bool& cpu_gpu_debug() { return cpu_gpu_debug_; }
+    bool cpu_gpu_debug() const { return cpu_gpu_debug_; }
+
+private:
+    compute_context() = default;
+    ~compute_context() = default;
+    compute_context(const compute_context&) = delete;
+    compute_context& operator=(const compute_context&) = delete;
+
+    // 选择最优后端：Win 优先 DX12 → GL，其次按已注册顺序兜底
+    rhi::backend_type select_best_backend() {
+        std::vector<rhi::backend_type> priority;
+        const auto& reg = rhi::backend_registry::instance();
+#if defined(_WIN32) || defined(_WIN64)
+        priority = { rhi::backend_type::directx12, rhi::backend_type::opengl };
+#else
+        priority = { rhi::backend_type::opengl };
+#endif
+        for (auto bt : priority) {
+            if (reg.is_backend_registered(bt)) return bt;
+        }
+        // 兜底：取第一个已注册后端
+        auto types = reg.get_registered_types();
+        return types.empty() ? rhi::backend_type::none : types.front();
+    }
+
+    bool initialized_ = false;
+    rhi::backend_type backend_ = rhi::backend_type::none;
+    std::unique_ptr<rhi::context> context_;
+    std::shared_ptr<rhi::device> device_;
+    std::unique_ptr<rhi::compute_shader_dispatcher> dispatcher_;
+    std::string last_error_;
+    size_t memory_limit_ = 0;   // 0=不限制
+    bool cpu_gpu_debug_ = false;
+};
+
+} // namespace AI::neural_network::compute

@@ -12,6 +12,8 @@
 
 #include "AI/neural_network/operators/pooling_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/gpu/shaders/pooling_shader.h"
 
 #include <algorithm>
 #include <limits>
@@ -19,6 +21,105 @@
 #include <nlohmann/json.hpp>
 
 namespace AI::neural_network::operators {
+
+namespace {
+
+// 提取 image 布局输入的单图高/宽，兼容 [C,H,W] 与 [N,C,H,W]
+// @return false：形状不合法（无法识别）
+bool extract_spatial_shape(const Tensor& t, size_t& h_out, size_t& w_out) {
+    if (t.ndim() == 4) {
+        h_out = t.dim(2);
+        w_out = t.dim(3);
+        return true;
+    }
+    if (t.ndim() == 3) {
+        h_out = t.dim(1);
+        w_out = t.dim(2);
+        return true;
+    }
+    return false;
+}
+
+// 通用 2x2 池化前向 GPU 核（mode：0=Max 1=Avg）
+// 仅 kernel=2x2、stride=2、H/W 为偶数时触发；否则返回 failure 交由 forward_device 回退 CPU
+mylib::result<gpu::GpuTensor> pool_forward_gpu_impl(
+    const gpu::GpuTensor& input, size_t in_h, size_t in_w,
+    uint32_t mode, const char* op_name) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    // 保守正确性约束（见任务 4/约束）：
+    // 形状未记录或 H/W 非偶数 → 跳过 GPU 核，交给调用方回退 CPU
+    if (in_h == 0 || in_w == 0 || (in_h % 2) != 0 || (in_w % 2) != 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            std::string(op_name) + ": 输入尺寸非偶数，GPU 核跳过（回退 CPU）");
+    }
+
+    size_t in_spatial = in_h * in_w;
+    if (in_spatial == 0 || (input.element_count() % in_spatial) != 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "输入元素数与形状不匹配");
+    }
+
+    // 输出尺寸：out_c = B*C（按 image [B,C,H,W] 展平），out_h/out_w = in/2
+    size_t out_c = input.element_count() / in_spatial;
+    size_t out_h = in_h / 2;
+    size_t out_w = in_w / 2;
+    size_t out_elements = out_c * out_h * out_w;
+
+    // 分配输出 GPU 缓冲（大图保护：分配失败静默回退）
+    gpu::GpuTensor out;
+    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout())) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = gpu::shaders::k_pooling_2x2_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = (mode == 0u) ? "max_pool_2x2" : "avg_pool_2x2";
+    cfg.push_constants = {
+        static_cast<uint32_t>(in_h),   // in_h：输入单图高
+        static_cast<uint32_t>(in_w),   // in_w：输入单图宽
+        static_cast<uint32_t>(out_c),  // out_c：B*C 通道总数
+        static_cast<uint32_t>(mode)    // mode：0=Max 1=Avg
+    };
+
+    auto* disp = ctx.dispatcher();
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},   // 输入 x
+        {1, rhi::descriptor_type::storage_buffer, 1, 0}    // 输出 y
+    };
+    if (!disp->set_shader(cfg)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            std::string(op_name) + ": 设置池化着色器失败");
+    }
+    if (!disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            std::string(op_name) + ": 创建池化描述符集失败");
+    }
+    // 输入为 const 引用，仅绑定不修改；输出可写
+    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &out.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(out_elements), 1, 1);
+    if (!dr.success) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            std::string(op_name) + ": GPU 调度失败: " + dr.error_message);
+    }
+    return mylib::result<gpu::GpuTensor>::success(std::move(out));
+}
+
+} // namespace
 
 // ==============================================================================
 // MaxPoolOperator
@@ -198,6 +299,48 @@ mylib::result<void> MaxPoolOperator::deserialize(const std::string& data) {
             "MaxPoolOperator::deserialize: JSON 解析失败");
     }
     return mylib::result<void>::success();
+}
+
+// ── MaxPool GPU 前向快路径（仿激活算子样板）──
+// 结构上仅当 kernel=2x2、stride=2、无 padding 时才声明支持 GPU 核
+bool MaxPoolOperator::gpu_kernel_supported() const {
+    return kernel_size_ == 2 && stride_ == 2 && padding_ == 0;
+}
+
+// GPU 核：2x2 Max 池化，输入已上传至 GPU 缓冲，输出保持在 GPU
+mylib::result<gpu::GpuTensor> MaxPoolOperator::forward_gpu_impl(
+    const gpu::GpuTensor& input) {
+    return pool_forward_gpu_impl(input, gpu_in_h_, gpu_in_w_, 0u, "MaxPool");
+}
+
+// 设备感知入口：优先 GPU 最少传输；GPU 不可用/形状不符/调度失败回退 CPU
+mylib::result<gpu::ComputeOutput> MaxPoolOperator::forward_device(
+    const gpu::ComputeInput& in) {
+    // 记录输入单图 H/W（GpuTensor 仅持元素数，需据此推算 out_h/out_w）
+    if (in.has_cpu()) {
+        size_t h = 0, w = 0;
+        if (extract_spatial_shape(in.cpu, h, w)) {
+            gpu_in_h_ = h;
+            gpu_in_w_ = w;
+        }
+    }
+    auto gout = gpu::GpuOperator::run_gpu_forward(in);
+    if (gout.ok()) {
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::gpu_result(gout.value(), in.layout));
+    }
+    // CPU 回退：需 CPU 输入
+    if (!in.has_cpu()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error,
+            "MaxPool GPU 回退缺少 CPU 输入");
+    }
+    auto r = forward(in.cpu);
+    if (!r.ok()) {
+        return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+    }
+    return mylib::result<gpu::ComputeOutput>::success(
+        gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
 // ==============================================================================
@@ -398,6 +541,48 @@ mylib::result<void> AvgPoolOperator::deserialize(const std::string& data) {
             "AvgPoolOperator::deserialize: JSON 解析失败");
     }
     return mylib::result<void>::success();
+}
+
+// ── AvgPool GPU 前向快路径（仿激活算子样板）──
+// 结构上仅当 kernel=2x2、stride=2、无 padding 时才声明支持 GPU 核
+bool AvgPoolOperator::gpu_kernel_supported() const {
+    return kernel_size_ == 2 && stride_ == 2 && padding_ == 0;
+}
+
+// GPU 核：2x2 Avg 池化，输入已上传至 GPU 缓冲，输出保持在 GPU
+mylib::result<gpu::GpuTensor> AvgPoolOperator::forward_gpu_impl(
+    const gpu::GpuTensor& input) {
+    return pool_forward_gpu_impl(input, gpu_in_h_, gpu_in_w_, 1u, "AvgPool");
+}
+
+// 设备感知入口：优先 GPU 最少传输；GPU 不可用/形状不符/调度失败回退 CPU
+mylib::result<gpu::ComputeOutput> AvgPoolOperator::forward_device(
+    const gpu::ComputeInput& in) {
+    // 记录输入单图 H/W（GpuTensor 仅持元素数，需据此推算 out_h/out_w）
+    if (in.has_cpu()) {
+        size_t h = 0, w = 0;
+        if (extract_spatial_shape(in.cpu, h, w)) {
+            gpu_in_h_ = h;
+            gpu_in_w_ = w;
+        }
+    }
+    auto gout = gpu::GpuOperator::run_gpu_forward(in);
+    if (gout.ok()) {
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::gpu_result(gout.value(), in.layout));
+    }
+    // CPU 回退：需 CPU 输入
+    if (!in.has_cpu()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error,
+            "AvgPool GPU 回退缺少 CPU 输入");
+    }
+    auto r = forward(in.cpu);
+    if (!r.ok()) {
+        return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+    }
+    return mylib::result<gpu::ComputeOutput>::success(
+        gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
 } // namespace AI::neural_network::operators

@@ -20,6 +20,7 @@
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/data/dataset.h"
 #include "AI/neural_network/core/loss.h"
+#include "AI/neural_network/compute/compute_device.h"
 
 namespace AI::neural_network {
 namespace training {
@@ -28,6 +29,7 @@ namespace training {
 struct TrainConfig {
     int epochs = 10;                    // 训练轮数
     size_t batch_size = 32;             // 批大小（用于分批；实际批由 DataLoader 提供）
+    compute::compute_device device = compute::compute_device::CPU;  // 计算设备（不参与网络配置，仅本训练结构体）
     int gradient_accumulation = 1;      // 梯度积累批数（连续 N 批 backward 后 step 一次）
     float learning_rate = 1e-3f;        // 学习率
     float weight_decay = 0.0f;          // 权重衰减

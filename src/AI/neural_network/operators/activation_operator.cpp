@@ -10,6 +10,8 @@
 
 #include "AI/neural_network/operators/activation_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/gpu/shaders/elementwise_shader.h"
 #include <cmath>
 
 namespace AI::neural_network::operators {
@@ -73,6 +75,87 @@ mylib::result<Tensor> ActivationOperator::backward(const Tensor& grad_output) {
 }
 
 std::string ActivationOperator::type() const { return "activation"; }
+
+// ── GPU 快路径（样板：首批热点算子）──
+bool ActivationOperator::gpu_kernel_supported() const {
+    return true;
+}
+
+// GPU 核：逐元素激活，输入已上传至 GPU 缓冲，输出保持在 GPU（不下载）
+mylib::result<gpu::GpuTensor> ActivationOperator::forward_gpu_impl(
+    const gpu::GpuTensor& input) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    // 分配输出 GPU 缓冲（大图保护：分配失败静默回退）
+    gpu::GpuTensor out;
+    if (!ctx.allocate_gpu_tensor(out, input.element_count(), input.layout())) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = gpu::shaders::k_elementwise_activation_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "elementwise_activation";
+    cfg.push_constants = {
+        static_cast<uint32_t>(input.element_count()),        // n
+        static_cast<uint32_t>(activation_type_)              // act
+    };
+
+    auto* disp = ctx.dispatcher();
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},   // 输入 x
+        {1, rhi::descriptor_type::storage_buffer, 1, 0}    // 输出 y
+    };
+    if (!disp->set_shader(cfg)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "设置激活着色器失败");
+    }
+    if (!disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "创建激活描述符集失败");
+    }
+    // 输入为 const 引用，仅绑定不修改；输出可写
+    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &out.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(input.element_count()), 1, 1);
+    if (!dr.success) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "激活 GPU 调度失败: " + dr.error_message);
+    }
+    return mylib::result<gpu::GpuTensor>::success(std::move(out));
+}
+
+// 设备感知入口：优先 GPU 最少传输；GPU 不可用/调度失败回退 CPU
+mylib::result<gpu::ComputeOutput> ActivationOperator::forward_device(
+    const gpu::ComputeInput& in) {
+    auto gout = gpu::GpuOperator::run_gpu_forward(in);
+    if (gout.ok()) {
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::gpu_result(gout.value(), in.layout));
+    }
+
+    // CPU 回退：需 CPU 输入（前层仅 GPU 且调度失败场景暂要求调用方提供 CPU 源）
+    if (!in.has_cpu()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error,
+            "激活 GPU 回退缺少 CPU 输入");
+    }
+    auto r = forward(in.cpu);
+    if (!r.ok()) {
+        return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+    }
+    return mylib::result<gpu::ComputeOutput>::success(
+        gpu::ComputeOutput::cpu_result(r.value(), in.layout));
+}
 
 mylib::result<std::string> ActivationOperator::serialize() const {
     return mylib::result<std::string>::success("{}");

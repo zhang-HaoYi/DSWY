@@ -25,6 +25,7 @@
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/core/loss.h"
 #include "AI/neural_network/data/dataset.h"
+#include "AI/neural_network/compute/compute_device.h"
 
 // 关键：loss_registry.h 必须在任何可能引入 AI::neural_network::runtime 命名空间的 include 之前
 #include "AI/neural_network/registry/loss_registry.h"
@@ -44,6 +45,7 @@ struct NMSConfig {
 struct TrainConfig {
     int epochs = 100;                   ///< 训练轮数
     size_t batch_size = 16;             ///< 批大小
+    compute::compute_device device = compute::compute_device::CPU;  ///< 计算设备（不参与网络配置，仅本训练结构体）
     int log_every = 10;                 ///< 每 N 批打印日志（0 关闭）
     int save_every = 0;                 ///< 每 N epoch 保存检查点（0 关闭）
     std::string checkpoint_dir;         ///< 检查点保存目录

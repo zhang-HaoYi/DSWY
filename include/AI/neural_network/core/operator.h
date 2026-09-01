@@ -24,6 +24,7 @@
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/core/layout.h"
 #include "AI/neural_network/basic/parameter.h"
+#include "AI/neural_network/gpu/compute_io.h"
 
 namespace AI::neural_network {
 
@@ -69,6 +70,28 @@ public:
         std::vector<Tensor> out;
         out.push_back(g.value());
         return mylib::result<std::vector<Tensor>>::success(std::move(out));
+    }
+
+    // ── GPU 钩子（默认回退，守住布局抽象纯净，见 GPU spec 1.1）──
+    // 是否提供 GPU 快路径。纯 CPU 算子不 override（默认 false）。
+    virtual bool supports_gpu() const { return false; }
+
+    // 设备感知入口：在设备一致性 + 最少传输路径（GPU 下）由执行框架调用。
+    // 设备/布局由 ComputeInput 携带；CPU 下仍走原 forward(const Tensor&)。
+    // 默认实现：仅接受 CPU 输入，回退到 forward 并标记 CPU 结果。
+    virtual mylib::result<gpu::ComputeOutput>
+    forward_device(const gpu::ComputeInput& in) {
+        if (!in.has_cpu()) {
+            return mylib::result<gpu::ComputeOutput>::failure(
+                mylib::error_code::invalid_argument,
+                "算子不支持 GPU 输入路径（无 forward_device 实现）");
+        }
+        auto r = forward(in.cpu);
+        if (!r.ok()) {
+            return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+        }
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::cpu_result(r.value(), in.layout));
     }
 
     // 参数统一访问：可训练参数列表（含权重+偏置）

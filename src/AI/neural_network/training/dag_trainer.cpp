@@ -28,6 +28,8 @@
 // ConcatOperator 有多输入接口
 #include "AI/neural_network/operators/concat_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
+// GPU 算子基类：用于 dynamic_cast 下发计算设备（gpu::GpuOperator）
+#include "AI/neural_network/gpu/gpu_operator.h"
 #include "AI/neural_network/data/detect_dataset.h"
 #include "AI/neural_network/data/batch_visualizer.h"
 #include "AI/neural_network/registry/dataset_registry.h"
@@ -224,6 +226,16 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 result.message = "DAGTrainer::run: 权重初始化失败（" + ir.message() + "）";
                 return mylib::result<TrainResult>::success(std::move(result));
             }
+        }
+    }
+
+    // ── 设备下发：将 cfg.device 下发给可转换为 GPU 算子的算子 ──
+    // 说明：算子树已在 build() 中构建完毕，此处位于训练循环之前，每轮 run() 下发一次，
+    //       保证 run(cfg) 因 num_classes 重建 DAG 后仍生效。仅设置目标设备，
+    //       不改动任何 forward()/backward() 调用，CPU 训练行为完全不变。
+    for (auto& op : operators) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+            gop->set_compute_device(cfg.device);
         }
     }
 

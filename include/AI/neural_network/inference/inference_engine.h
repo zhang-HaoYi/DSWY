@@ -22,6 +22,7 @@
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/core/config.h"
+#include "AI/neural_network/compute/compute_device.h"
 
 namespace AI::neural_network {
 namespace inference {
@@ -112,6 +113,10 @@ public:
     // 设置内部 BatchNorm 算子的训练/推理模式（推理态用 running 统计，输出更稳定）
     void set_training(bool training);
 
+    // 设置计算设备（推理侧无独立配置结构，用 setter 承载；不参与网络配置，见方案 1.2）
+    void set_device(compute::compute_device d) { device_ = d; }
+    compute::compute_device device() const { return device_; }
+
     // ─── DAG 模式 ───
 
     // 从完整配置构建 DAG 推理引擎
@@ -140,6 +145,7 @@ public:
 private:
     std::vector<std::shared_ptr<OperatorBase>> ops_;   // 内部算子链（线性链模式）
     PostProcessConfig post_config_;                     // 后处理配置
+    compute::compute_device device_ = compute::compute_device::CPU;  // 计算设备（推理用）
 
     // DAG 模式（使用不透明指针，避免在头文件中引入 dag_builder.h 的命名空间冲突）
     struct DAGState;

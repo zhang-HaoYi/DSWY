@@ -22,6 +22,8 @@
 #include "AI/neural_network/operators/c2f_operator.h"
 #include "AI/neural_network/operators/sppf_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
+// GPU 算子基类：用于 dynamic_cast 下发计算设备（gpu::GpuOperator）
+#include "AI/neural_network/gpu/gpu_operator.h"
 
 #include <cmath>
 #include <algorithm>
@@ -90,6 +92,13 @@ mylib::result<Tensor> InferenceEngine::forward(const Tensor& input) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::not_initialized,
             "InferenceEngine: 无算子可执行（构建失败或为空）");
+    }
+    // 设备下发：将 device() 下发给线性链模式中的 GPU 算子（dynamic_cast）
+    // 位于前向入口，device 可在 set_device() 后任意时机下发；仅设置设备，不改 forward 调用
+    for (auto& op : ops_) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+            gop->set_compute_device(device_);
+        }
     }
     Tensor x = input;
     for (auto& op : ops_) {
@@ -189,6 +198,14 @@ mylib::result<void> InferenceEngine::execute_dag_forward_(
     }
 
     dag_state_->dag->router.clear();
+
+    // 设备下发：将 device() 下发给 DAG 构建的 GPU 算子（dynamic_cast）
+    // 位于 DAG 前向入口（构建/执行处），device 改变后下次前向即生效；仅设置设备，不改 forward 调用
+    for (auto& op : dag_state_->dag->operators) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+            gop->set_compute_device(device_);
+        }
+    }
 
     // 1. 识别 source 算子（无入边的节点），将 inputs 按拓扑序存入 router
     std::set<std::string> has_incoming;

@@ -13,14 +13,15 @@
 
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
 
 #include <vector>
 #include <random>
 
 namespace AI::neural_network::operators {
 
-// 最大池化算子（无训练参数）
-class MaxPoolOperator : public OperatorBase {
+// 最大池化算子（无训练参数，具备 GPU 前向快路径）
+class MaxPoolOperator : public OperatorBase, public gpu::GpuOperator {
 public:
     // 默认构造：kernel_size=2, stride=2, padding=0
     MaxPoolOperator();
@@ -36,6 +37,10 @@ public:
     // 反向传播：通过缓存的最大值位置回传梯度
     mylib::result<Tensor> backward(const Tensor& grad_output) override;
 
+    //──── GPU 前向快路径（仿激活算子样板，仅前向，反向保持 CPU）────
+    bool supports_gpu() const override { return true; }
+    mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
+
     // 参数列表（池化无参数，返回空）
     const std::vector<Parameter*>& parameters() override;
 
@@ -56,6 +61,11 @@ public:
     size_t stride() const { return stride_; }
     size_t padding() const { return padding_; }
 
+protected:
+    // GpuOperator 核接口（在 .cpp 实现）
+    bool gpu_kernel_supported() const override;
+    mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
+
 private:
     size_t kernel_size_ = 2;    // 池化核边长（正方形 k×k）
     size_t stride_ = 2;         // 池化步长（默认 = kernel_size）
@@ -68,10 +78,14 @@ private:
     std::vector<size_t> cached_max_indices_;         // 每个输出位置对应输入的最大值扁平索引
     int out_h_ = 0;                                  // 输出高
     int out_w_ = 0;                                  // 输出宽
+
+    // GPU 前向形状缓存：由 forward_device 记录输入单图 H/W（GPU 核需据此推算 out_h/out_w）
+    size_t gpu_in_h_ = 0;
+    size_t gpu_in_w_ = 0;
 };
 
-// 平均池化算子（无训练参数）
-class AvgPoolOperator : public OperatorBase {
+// 平均池化算子（无训练参数，具备 GPU 前向快路径）
+class AvgPoolOperator : public OperatorBase, public gpu::GpuOperator {
 public:
     // 默认构造：kernel_size=2, stride=2, padding=0
     AvgPoolOperator();
@@ -87,6 +101,10 @@ public:
     // 反向传播：梯度均匀分回池化窗口的每个位置
     mylib::result<Tensor> backward(const Tensor& grad_output) override;
 
+    //──── GPU 前向快路径（仿激活算子样板，仅前向，反向保持 CPU）────
+    bool supports_gpu() const override { return true; }
+    mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
+
     // 参数列表（池化无参数，返回空）
     const std::vector<Parameter*>& parameters() override;
 
@@ -107,6 +125,11 @@ public:
     size_t stride() const { return stride_; }
     size_t padding() const { return padding_; }
 
+protected:
+    // GpuOperator 核接口（在 .cpp 实现）
+    bool gpu_kernel_supported() const override;
+    mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
+
 private:
     size_t kernel_size_ = 2;    // 池化核边长（正方形 k×k）
     size_t stride_ = 2;         // 池化步长（默认 = kernel_size）
@@ -118,6 +141,10 @@ private:
     Tensor cached_input_;                           // 缓存前向输入 [C, H, W]
     int out_h_ = 0;                                  // 输出高
     int out_w_ = 0;                                  // 输出宽
+
+    // GPU 前向形状缓存：由 forward_device 记录输入单图 H/W（GPU 核需据此推算 out_h/out_w）
+    size_t gpu_in_h_ = 0;
+    size_t gpu_in_w_ = 0;
 };
 
 } // namespace AI::neural_network::operators

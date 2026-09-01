@@ -86,6 +86,18 @@ AI/neural_network/
     └── checkpoint_io.h          # JSON / YAML / ONNX 三格式检查点
 ```
 
+## GPU 算子（首批，2026-09-01）
+
+基于 RHI 计算着色器的 GPU 算子构建，遵循**布局(Layout)约束**（GPU buffer/shader 排布随 `LayoutKind` 而定）与**设备一致性 + 最少传输**（同链零传输、跨边界 ≤1 次上传、GPU 不可用/超显存预算静默回退 CPU）：
+
+- **基础设施**：`compute/`（`compute_device` 枚举 + `compute_context` 单例：RHI 后端自动最优 DX12→GL、上传/读回、显存预算大图保护、CPU/GPU 对拍开关）+ `gpu/`（`gpu_tensor` 含布局标记 / `ComputeInput/ComputeOutput` 设备感知 IO / `GpuOperator` 内嵌分发基类）
+- **算子抽象**：`OperatorBase` 仅新增默认回退钩子 `supports_gpu()`（默认 false）与 `forward_device()`（默认回退 forward），GPU 核经独立 `GpuOperator` 承载，不污染抽象层
+- **设备接入**：计算设备只入训练/推理结构体（`TrainConfig.device`、`InferenceEngine::set_device`），不进入 NetworkConfig；`dag_trainer`/`inference_engine` 下发设备到算子
+- **已 GPU 化**：激活算子（ReLU/Sigmoid/Tanh/LeakyReLU）、Pooling（Max/Avg，限 2×2/stride2/偶数 H/W，否则回退 CPU）前向核 + 独立 GLSL shader（`gpu/shaders/`，不写入弃用 compute_shader.h）
+- **待续**：Conv2d/Dense/BN GPU 核、端到端 GPU 训练接入 + 命令批录
+
+详见设计 spec：`docs/compose/specs/2026-09-01-neural-network-gpu-operators.md`。
+
 ## GEMM 架构
 
 所有 SIMD 实现（SSE/AVX2/AVX-512）始终编译，无条件编译守卫。`CPUDispatch::init()` 在网络初始化时检测 CPU 指令集并缓存最佳路径，每次 GEMM 调用直接路由到对应实现：
