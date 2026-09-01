@@ -6,20 +6,24 @@
 
 ## 架构特点
 
-1. **模块化设计**：算子、损失函数、优化器均为独立模块
-2. **配置驱动**：通过 JSON 配置文件定义网络结构（含 `num_classes: "auto"` 自动推断）
-3. **插件化架构**：基于 `runtime::TypeRegistry` 实现算子和损失函数的动态注册
-4. **版本路由**：支持多版本模型的加载和转换
-5. **内存对齐**：运行时动态对齐分配器，根据 CPU 指令集自动选择 64B/32B/16B 对齐
-6. **可视化辅助**：`batch_visualizer` 配置驱动的训练批预览，非图片数据集安全跳过
-7. **val/test 评估去特化**：loss 评估走 Dataset 基类统一 `indices_by_split` 接口（no\_grad 纯推理取 val\_loss/test\_loss，不 backward、不更新参数），可视化保留在 image 数据集（`DetectDataset` 分支）
+1. **布局抽象**：`LayoutKind`（image/sequence）在注册时声明，DAG 构建时校验相邻节点布局兼容性，为 CNN 与未来 LLM 序列算子共存铺路
+2. **模块化设计**：算子、损失函数、优化器均为独立模块
+3. **配置驱动**：通过 JSON 配置文件定义网络结构（含 `num_classes: "auto"` 自动推断）
+4. **注册根治**：`ensure_built_in_registered()` 幂等入口，ConfigParser 自动触发，消除 45+ 处 `force_register()` 冗余
+5. **CMake 拆分**：`mylib_ai_neural_network` 独立目标，与 LLM 客户端（`mylib_ai_client`）解耦
+6. **插件化架构**：基于 `runtime::TypeRegistry` 实现算子和损失函数的动态注册
+7. **版本路由**：支持多版本模型的加载和转换
+8. **内存对齐**：运行时动态对齐分配器，根据 CPU 指令集自动选择 64B/32B/16B 对齐
+9. **可视化辅助**：`batch_visualizer` 配置驱动的训练批预览，非图片数据集安全跳过
+10. **val/test 评估去特化**：loss 评估走 Dataset 基类统一 `indices_by_split` 接口（no\_grad 纯推理取 val\_loss/test\_loss，不 backward、不更新参数），可视化保留在 image 数据集（`DetectDataset` 分支）
 
 ## 目录结构
 
 ```
 neural_network/
 ├── core/                   # 核心接口定义
-│   ├── operator.h          # 算子基类
+│   ├── operator.h          # 算子基类（含 virtual LayoutKind layout() const）
+│   ├── layout.h            # 布局抽象（LayoutKind 枚举 + 兼容性校验）
 │   ├── loss.h              # 损失函数基类
 │   ├── network.h           # 网络接口
 │   ├── config.h            # 配置结构（NetworkConfig / OperatorConfig / Connection）
@@ -28,7 +32,8 @@ neural_network/
 │   ├── aligned_allocator.h # 运行时动态对齐分配器（AVX-512=64B / AVX2=32B / SSE=16B）
 │   └── cpu_dispatch.h      # CPU 运算分发（单例，init 时检测指令集并设置对齐值）
 ├── registry/               # 注册表
-│   ├── operator_registry.h # 算子注册表
+│   ├── operator_registry.h # 算子注册表（含布局声明 + get_layout 查询）
+│   ├── builtin_registry.h  # 内置组件统一注册入口（ensure_built_in_registered 幂等）
 │   ├── loss_registry.h     # 损失函数注册表
 │   ├── loss_operators.h    # 损失算子组合注册
 │   ├── assigner_registry.h # 目标分配器注册表
@@ -299,16 +304,15 @@ class MyCustomOperator : public AI::neural_network::OperatorBase {
     // 实现接口...
 };
 
-// 静态注册
-struct MyOperatorRegistrar {
-    MyOperatorRegistrar() {
-        AI::neural_network::registry::OperatorRegistry::register_operator(
-            "my_custom_op",
-            []() { return std::make_unique<MyCustomOperator>(); }
-        );
-    }
-};
-static MyOperatorRegistrar registrar;
+// 注册时显式声明布局（推荐）
+AI::neural_network::registry::OperatorRegistry::register_operator(
+    "my_custom_op",
+    []() { return std::make_unique<MyCustomOperator>(); },
+    AI::neural_network::LayoutKind::image  // 或 sequence
+);
+
+// 内置算子已通过 ensure_built_in_registered() 统一注册，
+// 无需手动调用；仅自定义算子需要手动注册。
 ```
 
 ### 4. 使用 YOLOv8 预设配置

@@ -4,7 +4,10 @@
 
 ## 职责
 
-- **核心接口**：算子（OperatorBase）、损失（LossBase + format_loss）、网络、张量（Tensor）、可训练参数（Parameter）
+- **核心接口**：算子（OperatorBase + LayoutKind 布局声明）、损失（LossBase + format_loss）、网络、张量（Tensor）、可训练参数（Parameter）
+- **布局抽象**：`LayoutKind { image, sequence }`，注册时声明布局为硬约束元信息，DAG 构建时校验相邻节点兼容性
+- **注册根治**：`ensure_built_in_registered()` 幂等入口，ConfigParser 自动触发，消除 45+ 处 `force_register()` 冗余
+- **CMake 拆分**：`mylib_ai_neural_network` 独立目标，与 LLM 客户端（`mylib_ai_client`）解耦
 - **注册表**：基于 `runtime::TypeRegistry` 的算子/损失/优化器/分配器动态注册
 - **算子**：13 种已注册（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）
 - **损失函数**：MSE/CrossEntropy/BinaryCrossEntropy/Focal/Huber/CIoU/DFL/Yolov8Loss（联合）

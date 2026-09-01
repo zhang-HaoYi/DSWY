@@ -9,6 +9,24 @@
 
 ## [Unreleased] - 2026-08-31
 
+### 🎯 neural_network：布局抽象 + CMake 拆分 + 注册根治
+
+**Added**
+
+- **布局抽象（R1）**：`core/layout.h` — `LayoutKind { image, sequence }` 枚举 + 兼容性校验；`operator.h` — `OperatorBase` 新增 `virtual LayoutKind layout() const`；`operator_registry` — `register_operator(type, factory, layout)` 三参数重载 + `get_layout(type)` 查询
+- **DAG 布局校验**（`dag_builder.cpp`）：构建后遍历 connections 校验相邻节点布局兼容性
+- **内置组件统一注册**（`registry/builtin_registry.h/cpp`）：`ensure_built_in_registered()` 幂等入口，一次性注册 14 种算子 + 8 种损失 + 3 种优化器 + 1 种分配器
+- **CMake 目标拆分（R2）**：`mylib_ai_neural_network` 独立目标，LLM 客户端独立为 `mylib_ai_client`
+
+**Changed**
+
+- **注册根治（R3）**：`ConfigParser` 入口自动调用 `ensure_built_in_registered()`，消除 45+ 处 `force_register()` 冗余
+- **移除静态 registrar**：12 个算子 .cpp + loss/optimizer 注册器的静态 registrar 全部移除，收敛为 `builtin_registry.cpp` 一次性注册
+- 测试 CMakeLists 依赖名 `AI` → `ai_neural_network`；根 CMakeLists 伞状目标 + `InstallRules.cmake` 导出集同步更新
+
+**验证**：CMake 配置通过，`test_operator_registry` / `test_yolov8_config` / `test_yolov8_real_train` / `test_dag_builder` / `new_test_yolov8` 全部 exit 0。
+
+---
 ### 🐛 neural_network：DFL 回归单位由「格单位」回退为「像素单位」，修复回归收敛缓慢
 
 **Fixed**
