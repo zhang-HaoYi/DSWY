@@ -721,7 +721,7 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
     cfg3.name = "conv2d_backward_bias";
     cfg3.push_constants = {
         static_cast<uint32_t>(OC), static_cast<uint32_t>(OH), static_cast<uint32_t>(OW),
-        static_cast<uint32_t>(B * OH * OW)
+        static_cast<uint32_t>(B)
     };
 
     std::vector<rhi::descriptor_binding> bindings3 = {

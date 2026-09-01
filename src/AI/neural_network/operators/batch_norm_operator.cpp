@@ -436,12 +436,17 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         }
 
         // 持久化 batch mean/var（供 backward 用 batch 统计；读回触发批内 flush 保证数值就绪）
-        if (!ctx.download_from_gpu(gpu_mean) || !ctx.download_from_gpu(gpu_var)) {
+        if (!ctx.download_from_gpu(gpu_mean) || !ctx.download_from_gpu(gpu_var) ||
+            !ctx.download_from_gpu(gpu_normalized)) {
             return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::internal_error, "BN 读回 batch 统计失败");
+                mylib::error_code::internal_error, "BN 读回统计/归一化失败");
         }
         cached_batch_mean_.assign(gpu_mean.host_data().begin(), gpu_mean.host_data().end());
         cached_batch_var_.assign(gpu_var.host_data().begin(), gpu_var.host_data().end());
+        // 归一回化镜像（供 backward_gpu_impl 作为 x_hat 输入；与 CPU 前向的 cached_xhat_ 对齐）
+        cached_xhat_ = Tensor(input.shape());
+        std::copy(gpu_normalized.host_data().begin(), gpu_normalized.host_data().end(),
+                  cached_xhat_.data());
 
         // 输出携带形状，供 GPU→GPU 链后算子解析
         out.set_shape(input.shape());

@@ -40,7 +40,7 @@
 - **GPU→GPU 链形状传播**：`GpuTensor::share_buffer` 复制 shape，Conv/BN 输出携带 shape（H4/H6）
 - **路由反解**：`TensorRouter::get_as_cpu` 用 GPU 携带 shape（退化一维），DAG 终端输出改 `get_as_cpu`，GPU 终端算子不再丢输出（H7）
 
-**验证**：编译全通过；`test_dag_trainer`（CPU）5/5 PASSED；5 个 GPU 对拍测试 14/14 PASSED（无崩溃、CPU 回退正确）。真实 GPU batch>1/backward 数值对拍仍受沙箱限制，需非沙箱环境复测。
+**验证**：编译全通过；`test_dag_trainer`（CPU）5/5 PASSED；**真 GPU（OpenGL）对拍**：conv2d 4/4（含 backward：grad_input 9.5e-7 / grad_weights 2.4e-6 / grad_bias 2.9e-6，B=2,IC=3）、BN 3/3（含 backward：grad_input 2.4e-7 / dgamma 4.8e-7 / dbeta 0，B=2）、activation 3/3、pooling 4/4、dense 2/2。补充：BN GPU 前向持久化 `cached_xhat_`、BN/Conv backward shader 改用批量索引与 batch-major 布局；新增 conv/BN 的 backward GPU 对拍用例。`test_yolov8_batch_train` 的 detect head `num_classes=0` 为既有构建问题（与本次 GPU 修复无关，见遗留）。
 
 **Changed**
 

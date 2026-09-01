@@ -216,10 +216,10 @@ void main() {
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Conv2d Backward grad_bias: db = sum_spatial(dy)
+// Conv2d Backward grad_bias: db = sum_batch_spatial(dy)
 // ═══════════════════════════════════════════════════════════════════════════
-// binding: [0]=G(OC,OH,OW), [1]=db(OC)
-// push_constants: [0]=OC,[1]=OH,[2]=OW,[3]=batch*OH*OW
+// binding: [0]=G(OC,OH,OW)（实为 [B,OC,OH,OW] batch-major）, [1]=db(OC)
+// push_constants: [0]=OC,[1]=OH,[2]=OW,[3]=B (batch)
 inline const char* k_conv2d_backward_bias_glsl = R"(
 #version 430
 layout(local_size_x = 256) in;
@@ -230,7 +230,7 @@ layout(std430, binding = 1) buffer GradB  { float db[]; };
 uniform int push_constant_1_0;  // OC
 uniform int push_constant_1_1;  // OH
 uniform int push_constant_1_2;  // OW
-uniform int push_constant_1_3;  // batch * OH * OW
+uniform int push_constant_1_3;  // B (batch)
 
 void main() {
     uint oc = gl_GlobalInvocationID.x;
@@ -239,11 +239,16 @@ void main() {
 
     int OH = push_constant_1_1;
     int OW = push_constant_1_2;
-    int spatial = push_constant_1_3;
+    int B  = push_constant_1_3;
 
     float sum = 0.0;
-    for (int i = 0; i < spatial; i++) {
-        sum += G[int(oc) * spatial + i];
+    // G 为 [B,OC,OH,OW]：通道 oc 数据 = (b*OC+oc)*OH*OW + oh*OW + ow
+    for (int b = 0; b < B; b++) {
+        for (int oh = 0; oh < OH; oh++) {
+            for (int ow = 0; ow < OW; ow++) {
+                sum += G[(b * OC + int(oc)) * OH * OW + oh * OW + ow];
+            }
+        }
     }
     db[oc] = sum;
 }

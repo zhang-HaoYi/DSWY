@@ -141,20 +141,22 @@ void main() {
     int N = EC / (C * S);
     float eps = intBitsToFloat(push_constant_1_2);
 
-    float m = mean[f];
+    // binding[0] X 为前向缓存的归一化 x_hat；mean/var 仅用于 inv_std（=1/sqrt(var+eps)）
     float v = variance[f];
     float g = gamma[f];
     float inv_std = 1.0 / sqrt(v + eps);
 
     // grad_gamma = sum_over_spatial_and_batch(dY * x_hat)
-    // grad_beta = sum_over_spatial_and_batch(dY)
+    // grad_beta  = sum_over_spatial_and_batch(dY)
+    // 索引按 [B,C,H,W] batch-major：通道 f 数据 = b*C*S + f*S + s
     float dg = 0.0;
     float db = 0.0;
-    for (int i = 0; i < EC / C; i++) {
-        int idx = int(f) * (EC / C) + i;
-        float x_hat = (X[idx] - m) * inv_std;
-        dg += dY[idx] * x_hat;
-        db += dY[idx];
+    for (int b = 0; b < N; b++) {
+        for (int s = 0; s < S; s++) {
+            int idx = b * C * S + int(f) * S + s;
+            dg += dY[idx] * X[idx];
+            db += dY[idx];
+        }
     }
     dgamma[f] = dg;
     dbeta[f] = db;
@@ -165,7 +167,7 @@ void main() {
     for (int b = 0; b < N; b++) {
         for (int s = 0; s < S; s++) {
             int idx = b * C * S + int(f) * S + s;
-            float x_hat = (X[idx] - m) * inv_std;
+            float x_hat = X[idx];
             sum_dy += dY[idx];
             sum_dy_xhat += dY[idx] * x_hat;
         }
@@ -174,7 +176,7 @@ void main() {
     for (int b = 0; b < N; b++) {
         for (int s = 0; s < S; s++) {
             int idx = b * C * S + int(f) * S + s;
-            float x_hat = (X[idx] - m) * inv_std;
+            float x_hat = X[idx];
             dX[idx] = scale * (float(N * S) * dY[idx] - sum_dy - x_hat * sum_dy_xhat);
         }
     }

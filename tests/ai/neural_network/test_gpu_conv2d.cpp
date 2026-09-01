@@ -10,6 +10,8 @@
 #include "debug/test.hpp"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/operators/conv2d_operator.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
+#include "AI/neural_network/basic/parameter.h"
 
 #include <iostream>
 #include <vector>
@@ -117,6 +119,68 @@ DEBUG_TEST_F(gpu_conv2d_fixture, conv2d_1x1_gpu_vs_cpu) {
     }
     std::cout << "[Conv2d 1x1] max_diff=" << max_diff << std::endl;
     DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
+}
+
+// ==============================================================================
+// Conv2d backward GPU 对拍（BC=3>1 且 B=2，验证 grad_input 批量分解 + grad_weights 解 IC）
+// ==============================================================================
+DEBUG_TEST_F(gpu_conv2d_fixture, conv2d_backward_gpu_vs_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    operators::Conv2dOperator op_c(3, 8, 3, 1, 1);  // in=3,out=8,k=3,s=1,p=1
+    operators::Conv2dOperator op_g(3, 8, 3, 1, 1);
+    std::mt19937 crng(2024);
+    op_c.init_params(crng);
+    std::mt19937 grng(2024);   // 同种子 → 参数一致
+    op_g.init_params(grng);
+
+    auto in = make_input({2, 3, 8, 8}, 55);    // B=2, C=3>1
+    auto grad = make_input({2, 8, 8, 8}, 9);   // [B,OC,OH,OW]
+
+    // CPU 参考
+    DEBUG_EXPECT_TRUE(op_c.forward(in).ok());
+    auto cpu_dx = op_c.backward(grad);
+    DEBUG_EXPECT_TRUE(cpu_dx.ok());
+
+    // GPU：先 CPU forward 填 cached_input_/cached_batch_n_，再 GPU backward
+    DEBUG_EXPECT_TRUE(op_g.forward(in).ok());
+    op_g.set_compute_device(compute::compute_device::RHI);
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op_g);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    auto gpu_dx = gop->run_gpu_backward(grad);
+    DEBUG_EXPECT_TRUE(gpu_dx.ok());
+
+    // 对比 grad_input
+    DEBUG_EXPECT_EQ(gpu_dx.value().size(), cpu_dx.value().size());
+    float max_dx = 0.0f;
+    for (size_t i = 0; i < cpu_dx.value().size(); ++i) {
+        max_dx = std::max(max_dx, std::fabs(gpu_dx.value().data()[i] - cpu_dx.value().data()[i]));
+    }
+    std::cout << "[Conv backward] grad_input max_diff=" << max_dx << std::endl;
+    DEBUG_EXPECT_TRUE(max_dx < k_diff_threshold);
+
+    // 对比 weight / bias 梯度（GPU 反向已累积到 op_g，CPU 到 op_c）
+    auto& gw = op_g.parameters()[0]->grad();   // weight
+    auto& cw = op_c.parameters()[0]->grad();
+    auto& gb = op_g.parameters()[1]->grad();   // bias
+    auto& cb = op_c.parameters()[1]->grad();
+    DEBUG_EXPECT_EQ(gw.size(), cw.size());
+    float max_dw = 0.0f, max_db = 0.0f;
+    for (size_t i = 0; i < cw.size(); ++i) {
+        max_dw = std::max(max_dw, std::fabs(gw[i] - cw[i]));
+    }
+    for (size_t i = 0; i < cb.size(); ++i) {
+        max_db = std::max(max_db, std::fabs(gb[i] - cb[i]));
+    }
+    std::cout << "[Conv backward] grad_weights max_diff=" << max_dw
+              << ", grad_bias max_diff=" << max_db << std::endl;
+    DEBUG_EXPECT_TRUE(max_dw < k_diff_threshold);
+    DEBUG_EXPECT_TRUE(max_db < k_diff_threshold);
 }
 
 // ==============================================================================
