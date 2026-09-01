@@ -112,6 +112,7 @@ neural_network/
 - **自动推导 pass `fuse_conv_bn_silu`**（`runtime/dag_builder.cpp`）：`build()` 入口自动检测单入单出的叶子链 `conv2d→batch_norm→silu` 并将其折叠为单一 `conv_bn_silu` 节点，`try_setup` 分支支持其建链；用户配置无需改动，`"conv_bn_silu"`（layout image）已登记进 `builtin_registry`。
 - **推理态级联**：`inference_engine::set_training` 遍历全部算子（线性链 + `dag_state_`）级联训练/推理态，使 DAG 推理走 BN running 统计并真正进入融合分支。
 - **测试**：`test_conv_bn_silu_fusion` 3 用例全 PASS（推理融合与原子链对拍、训练路径与子链一致、DAG 自动折叠）。
+- **性能实测与路由一致性（bf6459c）**：`DAGBuildResult` 新增 `connections`（融合后生效连接），`dag_trainer`/`inference_engine` 的 DAG 前向由原始 `config.connections` 改用 `dag->connections`——修复融合算子上线后"前向路由缺失 'silu_1'/'bn_1'"、真实训练无法执行的问题。下探性能（Release/真实单图/CPU，仅作参考）：`test_yolov8_real_train` 30 轮 loss 24.36→8.68（总 27924ms 含每 5 轮 val）基线不漂移；`test_gpu_cpu_benchmark` CPU 融合推理平均 258ms/轮，融合相对非融合净收益 <100ms/轮。
 
 详见方案 [2026-09-01-yolov8-fused-operators.md](../../../compose/specs/2026-09-01-yolov8-fused-operators.md)。
 

@@ -9,6 +9,19 @@
 
 ## \[Unreleased] - 2026-09-01
 
+### 🔧 neural_network：融合算子 DAG 运行时路由断裂修复（bf6459c）+ CPU 推理性能实测
+
+**Fixed**
+
+- **DAG 运行时路由断裂修复（commit bf6459c）**：此前 `DAGBuilder::build` 内部做 conv→bn→silu 自动融合，但 `DAGTrainer` 与 `InferenceEngine` 的 DAG 前向仍用**未融合的原始 `config.connections`** 路由，导致"前向路由缺失 'silu_1'/'bn_1'"，真实训练无法执行。现 `DAGBuildResult` 新增成员 `connections`（保存融合后的生效连接），`dag_trainer.cpp` 保存 `dag_state_->connections = dag->connections`，`inference_engine.cpp` 的 `execute_dag_forward_` 所有 `config.connections` 改用 `dag->connections`。涉及：`include/AI/neural_network/runtime/dag_builder.h`、`src/AI/neural_network/runtime/dag_builder.cpp`、`src/AI/neural_network/training/dag_trainer.cpp`、`src/AI/neural_network/inference/inference_engine.cpp`。
+
+**Perf（Release / 真实单图 / CPU，仅作参考）**
+
+- **训练基线精确复现**：`test_yolov8_real_train` 30 轮 loss 24.36→8.68（final 8.681449，test_loss 8.67），总 27924ms（含每 5 轮 val），即 CPU 训练基线不漂移。
+- **CPU 融合推理**：`test_gpu_cpu_benchmark` 训练 30 轮 CPU 16072ms（~536ms/轮，loss 24.36→8.68）；推理 30 轮 CPU 平均 258ms/轮（自动融合后的 DAG 前向）。
+- **融合 vs 非融合 CPU 推理对比**：融合相对非融合净收益 <100ms/轮。
+- **说明**：双端基准的 GPU(OpenGL) 全 DAG 仍处"待修"跳过（既有 GL_INVALID_OPERATION 问题，未修）；融合训练态走子链（推理态才融合），加速主要体现在 CPU 推理。
+
 ### 🔀 neural_network：YOLOv8 融合算子 ConvBnSiLU + DAG 自动推导（CPU 首轮）
 
 **Added**

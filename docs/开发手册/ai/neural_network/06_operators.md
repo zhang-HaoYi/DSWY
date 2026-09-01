@@ -535,6 +535,12 @@ public:
 };
 ```
 
+### 性能实测与路由一致性（2026-09-01，bf6459c）
+
+- **路由一致性**：`DAGBuilder::build()` 的 `fuse_conv_bn_silu` pass 会改写连接（conv2d→bn→silu 折叠），故 `DAGBuildResult` 新增成员 `connections`（保存融合后的生效连接）；`DAGTrainer` 保存 `dag_state_->connections = dag->connections`，`InferenceEngine::execute_dag_forward_` 的 DAG 前向由原始 `config.connections` 改用 `dag->connections`，保证前向路由与融合结果一致（否则缺 'silu_1'/'bn_1'，融合算子上线后真实训练无法执行）。
+- **CPU 推理性能（Release / 真实单图，仅作参考）**：`test_gpu_cpu_benchmark` 推理 30 轮 CPU 平均 258ms/轮（自动融合后的 DAG 前向）；融合相对非融合净收益 <100ms/轮，加速主要体现在 CPU 推理（训练态走子链，推理态才融合）。
+- **训练基线**：`test_yolov8_real_train` 30 轮 loss 24.36→8.68（final 8.681449，test_loss 8.67），总 27924ms（含每 5 轮 val），CPU 训练基线精确复现、不漂移。
+
 ## YOLOv8 检测头 (DetectHeadOperator)
 
 YOLOv8 检测头复合算子，管理 3 个分类头（cls_heads）和 3 个回归头（reg_heads），均为 1x1 Conv2d。训练模式 `forward_multi` 返回原始 logits（cls + reg 拼接）；推理模式提供 `dfl_decode` 和 `nms` 静态方法。
