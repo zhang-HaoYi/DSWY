@@ -138,7 +138,8 @@ mylib::result<void> DAGTrainer::build(const NetworkConfig& config,
     dag_state_->dag = std::move(dag_result.value());
 
     // 2. 保存 connections 和 name→index 映射
-    dag_state_->connections = resolved_config.connections;
+    // 必须以融合后的生效 connections 为准（与 DAG 算子集一致，避免"前向路由缺失"）
+    dag_state_->connections = dag_state_->dag->connections;
     for (int i = 0; i < static_cast<int>(dag_state_->dag->operator_names.size()); ++i) {
         dag_state_->name_to_index[dag_state_->dag->operator_names[i]] = i;
     }

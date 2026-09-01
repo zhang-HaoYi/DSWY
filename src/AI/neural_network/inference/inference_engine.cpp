@@ -235,7 +235,7 @@ mylib::result<void> InferenceEngine::execute_dag_forward_(
 
     // 1. 识别 source 算子（无入边的节点），将 inputs 按拓扑序存入 router
     std::set<std::string> has_incoming;
-    for (const auto& conn : dag_state_->config.connections) {
+    for (const auto& conn : dag_state_->dag->connections) {
         has_incoming.insert(conn.to);
     }
     std::vector<std::string> source_names;
@@ -264,7 +264,7 @@ mylib::result<void> InferenceEngine::execute_dag_forward_(
 
         // 获取该算子的输入依赖名称（按 input_index 排序）
         std::vector<std::pair<int, std::string>> indexed_deps;
-        for (const auto& conn : dag_state_->config.connections) {
+        for (const auto& conn : dag_state_->dag->connections) {
             if (conn.to == name) {
                 indexed_deps.emplace_back(conn.input_index, conn.from);
             }
@@ -411,7 +411,7 @@ mylib::result<std::vector<Tensor>> InferenceEngine::forward_dag(
     if (outputs.empty()) {
         // 识别叶节点（不出现在任何 connection.from 中的算子）
         std::set<std::string> has_outgoing;
-        for (const auto& conn : dag_state_->config.connections) {
+        for (const auto& conn : dag_state_->dag->connections) {
             has_outgoing.insert(conn.from);
         }
         for (const auto& name : dag_state_->dag->operator_names) {

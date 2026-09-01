@@ -37,6 +37,7 @@ struct DAGBuildResult {
     TensorRouter router;                            ///< 张量路由表
     std::vector<std::shared_ptr<OperatorBase>> operators;  ///< 算子实例（拓扑序）
     std::vector<std::string> operator_names;        ///< 算子名称（与 operators 一一对应）
+    std::vector<Connection> connections;            ///< 实际生效的连接（含自动融合后的重连；运行时路由以此为唯一准则）
 };
 
 /**

@@ -94,7 +94,7 @@ NetworkConfig fuse_conv_bn_silu(const NetworkConfig& config) {
         if (!op.name.empty()) type_of[op.name] = op.type;
     }
 
-    std::set<std::string> removed;  // 被融合移除的 bn/silu 名字
+    std::set<std::string> removed;  // 被融合移除的 conv/bn 名字（silu 名保留为融合算子名）
     std::vector<OperatorConfig> new_ops = config.operators;
     std::vector<Connection> new_conn = config.connections;
 
@@ -117,20 +117,24 @@ NetworkConfig fuse_conv_bn_silu(const NetworkConfig& config) {
         // silu 前驱唯一为 bn
         if (pred[sname].size() != 1 || pred[sname].count(bname) != 1) continue;
 
-        // 命中三连：融合
-        removed.insert(bname);
-        removed.insert(sname);
+        // 命中三连：融合算子采用 silu（末端）名，承载 conv 结构参数
+        // 末端名保留至关重要——下游/输出路由按 silu 名取张量，删除会断路由
+        removed.insert(cname);   // conv 条目移除（其参数并入融合条目）
+        removed.insert(bname);   // bn 条目移除
         for (auto& o : new_ops) {
-            if (o.name == cname) o.type = "conv_bn_silu";  // 节点名保持 conv，持有子算子
+            if (o.name == sname) {          // silu 条目 → 融合算子
+                o.type = "conv_bn_silu";
+                o.params = op.params;       // 复用 conv 结构参数（融合 setup 由此构建子算子）
+            }
         }
-        // 重连：删 conv→bn、bn→silu；silu 的下游改指向融合节点（conv 名）
+        // 重连：X→conv 改向融合(sname)；删 conv→bn 与 bn→silu；silu 下游原样保留
         std::vector<Connection> keep;
         keep.reserve(new_conn.size());
         for (auto& c : new_conn) {
-            if (c.to == bname || c.from == bname) continue;  // conv→bn 与 bn→silu
-            if (c.from == sname) {                            // silu→下游 → 融合节点→下游
+            if (c.to == bname || c.from == bname) continue;  // bn 相关连边（c→b、b→s）
+            if (c.to == cname) {                            // X→conv → X→融合(sname)
                 Connection n = c;
-                n.from = cname;
+                n.to = sname;
                 keep.push_back(std::move(n));
                 continue;
             }
@@ -419,6 +423,9 @@ mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
 
     // ── Step 4: 初始化调度器 ──
     result->scheduler->init(ExecutionMode::CPU_DAG);
+
+    // 供运行时路由使用的生效连接（含融合重连；调用方不得再用原始 config.connections）
+    result->connections = cfg.connections;
 
     return mylib::result<std::unique_ptr<DAGBuildResult>>::success(std::move(result));
 }
