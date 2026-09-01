@@ -111,9 +111,12 @@ mylib::result<void> DAGTrainer::build(const NetworkConfig& config,
                         if (auto* s = std::any_cast<std::string>(&it->second)) {
                             needs_resolve = (*s == "auto");
                         }
-                        // 检查是否为 int -1
+                        // nc=-1 意为 auto：兼容 int / double 两种存储类型（JSON 整数存 int）
                         if (auto* i = std::any_cast<int>(&it->second)) {
                             needs_resolve = (*i == -1);
+                        }
+                        if (auto* d = std::any_cast<double>(&it->second)) {
+                            needs_resolve = (*d == -1.0);
                         }
                         if (needs_resolve) {
                             it->second = actual_nc;
@@ -163,6 +166,8 @@ mylib::result<void> DAGTrainer::build(const NetworkConfig& config,
             if (it != op.params.end()) {
                 if (auto* i = std::any_cast<int>(&it->second)) {
                     setup_params["num_classes"] = *i;
+                } else if (auto* d = std::any_cast<double>(&it->second)) {
+                    setup_params["num_classes"] = static_cast<int>(*d);
                 }
             }
             auto it2 = op.params.find("reg_max");
@@ -912,8 +917,12 @@ mylib::result<TrainResult> DAGTrainer::run(const TrainConfig& cfg) {
                         if (auto* s = std::any_cast<std::string>(&it->second)) {
                             auto_nc = (*s == "auto");
                         }
+                        // nc=-1 意为 auto：兼容 int / double 两种存储类型
                         if (auto* i = std::any_cast<int>(&it->second)) {
                             auto_nc = (*i == -1);
+                        }
+                        if (auto* d = std::any_cast<double>(&it->second)) {
+                            auto_nc = (*d == -1.0);
                         }
                         if (auto_nc) {
                             it->second = actual_nc;
