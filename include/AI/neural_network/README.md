@@ -119,7 +119,15 @@ AI/neural_network/
 - **GLSL 约束**：`【约束】uniform必须命名为push_constant_1_N，全部为int类型`（旧框架硬约束）
 - **对拍验证**：14 项 GPU 对拍全通过（max_diff < 5e-7）；CPU 回归 batch_train PASSED
 - **正确性修复（2026-09-01 审查后）**：修复端到端 GPU 路径缺陷——①`compute_context::download_from_gpu` 下载前若处批录先 `flush_batch_if_active()`（杜绝批内读回陈旧）；②Conv2d 反向 `grad_input`/`grad_weights` 支持 batch 分解 + 正确解 IC 维度；③BN 反向改用前向持久化的 **batch 统计**（非 running）并修正 spatial=H·W；④BN 推理态回退 CPU（消除伪 GPU 输出/通道错位）；⑤`share_buffer` 复制 shape + Conv/BN 输出打 shape（GPU→GPU 链形状正确）；⑥`get_as_cpu` 按 GPU shape 反解、DAG 终端输出改 `get_as_cpu`（GPU 终端不再丢输出）。真实 GPU batch>1/backward 数值对拍仍受沙箱限制，待非沙箱复测
-- **待续**：推理引擎 GPU 路径"每层上传+下载、无批录"的少传输优化；C2f/SPPF/DetectHead 复合算子 GPU 化；DX12 HLSL 补齐；大图保护（按算子整轮预算 + image 独立阈值）落地
+#### 推理 DAG GPU 混合路径（设备一致性 + 最少传输，2026-09-01）
+
+`InferenceEngine::execute_dag_forward_` 的 DAG GPU 混合路径重写，逐层后层自管理路由：
+
+- **source 算子**：GPU 前向（`forward_device`）成功后 `router.store_compute(name, fwd_r.value())` 保留 GPU 数据（原先是立即 `download_from_gpu` 降回 CPU Tensor 再 store，破坏 GPU→GPU 零传输链）。
+- **单输入非 source 算子**：本层走 GPU 时，前层有 ComputeOutput 且有 GPU 数据则 `from_gpu` 零传输共享、前层仅 CPU 则 `from_cpu` 本层自上传、否则 `from_cpu`；GPU 成功 `store_compute` 保留 GPU；本层不支持 GPU 或 GPU 失败则 `get_as_cpu` 自动下载前层 GPU 再走 CPU forward。
+- **多输入算子**（Concat/DetectHead）：由 `router.get_multi(deps)`（只读 CPU `tensors_`，上游为 GPU 时取空）改为逐个 `router.get_as_cpu(deps)` 后层自下载。
+- **验证**：`test_gpu_cpu_benchmark` 推理端放开"GPU 全 DAG 待修"guard，`run_infer_bench` 捕获末轮输出、`inference_30_rounds_cpu_vs_opengl` 新增 GPU/CPU 数值对拍断言（`max_diff < 5e-2`）。实测 GPU 推理 30 轮跑通不再 `GL_INVALID_OPERATION`；GPU/CPU 输出 `max_diff=0.000000` 完全一致；GPU/CPU 推理时间比 1.01x（仅修正正确性/最少传输，GPU 化性能推进仍待办）。训练端 `train_30_epochs_cpu_vs_opengl` 仍保留"GPU 全 DAG 待修"跳过 guard，本文未涉及训练 GPU 化。
+- **待续**：命令批录式"少传输"深度优化（当前推理混合路径已落地，但尚未命令批录）；DAGTrainer 训练端 GPU 全 DAG；C2f/SPPF/DetectHead 复合算子 GPU 化；DX12 HLSL 补齐；大图保护（按算子整轮预算 + image 独立阈值）落地
 
 详见设计 spec：`docs/compose/specs/2026-09-01-neural-network-gpu-operators.md`。
 

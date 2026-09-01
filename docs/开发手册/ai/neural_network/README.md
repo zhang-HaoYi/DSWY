@@ -116,6 +116,16 @@ neural_network/
 
 详见方案 [2026-09-01-yolov8-fused-operators.md](../../../compose/specs/2026-09-01-yolov8-fused-operators.md)。
 
+## 推理 DAG GPU 混合路径（设备一致性 + 最少传输）
+
+为了在推理 DAG 混合链路（GPU 算子 + CPU 复合算子并存）中保持设备一致性并按最少传输完成转发，`InferenceEngine::execute_dag_forward_` 重写为**逐层后层自管理路由**（2026-09-01）：
+
+- **source 算子**：GPU 前向（`forward_device`）成功后 `router.store_compute(name, fwd_r.value())` 保留 GPU 数据（原先是立即 `download_from_gpu` 降回 CPU Tensor 再 store，破坏 GPU→GPU 零传输链）。
+- **单输入非 source 算子**：本层走 GPU 时，前层有 ComputeOutput 且有 GPU 数据则 `from_gpu` 零传输共享、前层仅 CPU 则 `from_cpu` 本层自上传、否则 `from_cpu`；GPU 成功 `store_compute` 保留 GPU；本层不支持 GPU 或 GPU 失败则 `get_as_cpu` 自动下载前层 GPU 再走 CPU forward。
+- **多输入算子**（Concat/DetectHead）：由 `router.get_multi(deps)`（只读 CPU `tensors_`，上游为 GPU 时取空）改为逐个 `router.get_as_cpu(deps)` 后层自下载。
+
+**验证**（`test_gpu_cpu_benchmark` 推理端放开"GPU 全 DAG 待修"guard）：GPU/OpenGL 推理 30 轮完整跑通不再 `GL_INVALID_OPERATION`/崩溃；`inference_30_rounds_cpu_vs_opengl` 捕获末轮输出并对拍 GPU/CPU 数值（断言 `max_diff < 5e-2`，实测 `max_diff=0.000000` 完全一致）；GPU/CPU 推理时间比 **1.01x**——说明本次仅修正混合路径正确性/最少传输，性能相当，GPU 化整体性能推进仍属待办。CPU 训练基线不漂移（首轮 24.3560 → 末轮 8.6814）。注意：**训练端**（`train_30_epochs_cpu_vs_opengl`）仍保留"GPU 全 DAG 待修"跳过 guard，训练 GPU 化未涉及。
+
 ## GEMM 运行时路由与内存对齐
 
 ### 路由架构

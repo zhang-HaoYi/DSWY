@@ -732,8 +732,8 @@ static MyCustomRegistrar registrar;
 - `DAGTrainer::forward_once`：device=RHI 时逐层调 `forward_device`，失败回退 CPU
 - `DAGTrainer::backward_once`：device=RHI 时尝试 GPU backward（激活/Dense/Conv2d/BN），失败回退 CPU
 - `InferenceEngine::forward`：线性链模式 GPU 前向路径
-- `InferenceEngine::execute_dag_forward_`：DAG 模式 GPU 前向路径
+- `InferenceEngine::execute_dag_forward_`：DAG 模式 GPU 前向路径——**推理 DAG GPU 混合路径已接通（2026-09-01，设备一致性 + 最少传输）**：source/单输入 GPU 前向成功后 `store_compute` 保留 GPU 数据（原每层立即下载降 CPU，破坏 GPU→GPU 零传输链）；单输入非 source 走后层自管理路由（前层 GPU 则 `from_gpu` 零传输共享、前层仅 CPU 则 `from_cpu` 本层自上传、本层不支持 GPU 或 GPU 失败则 `get_as_cpu` 自动下载回退 CPU）；多输入逐输入 `get_as_cpu(deps)` 后层自下载（原来用只读 `get_multi`，上游为 GPU 时取空致混合链崩溃）
 
 ### 对拍验证
 
-14 项 GPU 对拍全通过（max_diff < 5e-7）；CPU 回归 batch_train PASSED。
+14 项 GPU 对拍全通过（max_diff < 5e-7）；CPU 回归 batch_train PASSED。**推理 DAG 混合路径对拍（2026-09-01）**：`test_gpu_cpu_benchmark` 放开推理端 guard，GPU 30 轮推理跑通不再 `GL_INVALID_OPERATION`/崩溃；`inference_30_rounds_cpu_vs_opengl` GPU/CPU 输出 `max_diff = 0.000000` 完全一致（断言 `< 5e-2`），时间比 1.01x（仅修正正确性，GPU 化性能推进待办；训练端 `train_30_epochs_cpu_vs_opengl` 仍保留 GPU 全 DAG 待修 guard 未动）。

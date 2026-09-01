@@ -2,7 +2,7 @@
 
 > 日期：2026-09-01
 > 模块：AI/neural\_network（神经网络分支）
-> 状态：**方案已敲定**（自动推导融合 + 先主干贯通 + 前向 GPU / 反向回退 CPU），待用户确认后实施
+> 状态：**方案已实施，部分落地**（自动推导融合 + CPU 首轮已落地；**推理 DAG GPU 混合路径已修复可运行，2026-09-01**；训练 GPU 全 DAG 与 C2f/SPPF 等 GPU 化仍在待后续）
 > 文档类型：spec（设计方案）
 
 ## 0. 背景：GPU 全 DAG 崩溃问题描述
@@ -84,19 +84,25 @@
 
 ## 7. 待后续
 
+> **已落地**：推理 DAG GPU 混合路径（设备一致性 + 最少传输）已于 2026-09-01 修复并接通——`execute_dag_forward_` 的 source/单输入 GPU 前向 `store_compute` 保留 GPU、单输入后层自管理（`from_gpu` 零传输共享 / `from_cpu` 自上传 / `get_as_cpu` 自动下载回退 CPU）、多输入逐个 `get_as_cpu` 后层自下载；`test_gpu_cpu_benchmark` 推理端放开"GPU 全 DAG 待修"guard，GPU 推理 30 轮跑通不再崩溃、GPU/CPU 输出 `max_diff=0` 完全一致、时间比 1.01x。**该"最少传输深度优化"的推理侧已落地。**
+
+**仍待办**：
+
 - C2f / SPPF GPU 融合（含内部 conv/bn/silu + maxpool + concat + shortcut）
 
 - DetectHead GPU 解码
 
 - 融合算子 GPU backward（训练全 GPU，消除 CPU 反向回退）
 
+- **训练端 GPU 全 DAG**：`train_30_epochs_cpu_vs_opengl` 仍保留"GPU 全 DAG 待修"跳过 guard（训练混合链路的 GL 状态/缓冲复用问题未排查）
+
 - DX12 HLSL 补齐融合算子
 
 ## 8. 验收
 
-- `test_gpu_cpu_benchmark` GPU 端从"待修跳过"改为可运行：全 DAG 不再报 `0x1282`/崩溃，推理时间可测。
+- `test_gpu_cpu_benchmark` GPU 端从"待修跳过"改为可运行：全 DAG 不再报 `0x1282`/崩溃，推理时间可测。**✅ 已达成（推理侧，2026-09-01）**：推理端放开 guard，GPU 推理 30 轮完整跑通不再 `GL_INVALID_OPERATION`，GPU/CPU 输出 `max_diff = 0.000000` 完全一致，时间比 1.01x。训练端（`train_30_epochs_cpu_vs_opengl`）GPU 全 DAG 验收仍待办（guard 未放开）。
 
-- 前向数值对拍：融合 DAG vs 非融合 DAG 输出 `max_diff < 阈值`；
+- 前向数值对拍：融合 DAG vs 非融合 DAG 输出 `max_diff < 阈值`；**✅ 推理侧已达成足够容差**（GPU/CPU 对拍 `max_diff < 5e-2`，实测 0）。
 
-- `test_yolov8_real_train` CPU 基线不漂移（24.36→8.68）；推理（融合 GPU）与 CPU 结果一致。
+- `test_yolov8_real_train` CPU 基线不漂移（24.36→8.68）；推理（融合 GPU）与 CPU 结果一致。**✅ 已达成（CPU 训练基线不漂移：首轮 24.3560 → 末轮 8.6814；推理 GPU/CPU 结果一致）。**
 

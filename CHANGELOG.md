@@ -9,37 +9,67 @@
 
 ## \[Unreleased] - 2026-09-01
 
-### 🔧 neural_network：融合算子 DAG 运行时路由断裂修复（bf6459c）+ CPU 推理性能实测
+### 💡 neural\_network：推理 DAG GPU 混合路径修复（设备一致性 + 最少传输）
 
 **Fixed**
 
-- **DAG 运行时路由断裂修复（commit bf6459c）**：此前 `DAGBuilder::build` 内部做 conv→bn→silu 自动融合，但 `DAGTrainer` 与 `InferenceEngine` 的 DAG 前向仍用**未融合的原始 `config.connections`** 路由，导致"前向路由缺失 'silu_1'/'bn_1'"，真实训练无法执行。现 `DAGBuildResult` 新增成员 `connections`（保存融合后的生效连接），`dag_trainer.cpp` 保存 `dag_state_->connections = dag->connections`，`inference_engine.cpp` 的 `execute_dag_forward_` 所有 `config.connections` 改用 `dag->connections`。涉及：`include/AI/neural_network/runtime/dag_builder.h`、`src/AI/neural_network/runtime/dag_builder.cpp`、`src/AI/neural_network/training/dag_trainer.cpp`、`src/AI/neural_network/inference/inference_engine.cpp`。
+- **推理端 DAG GPU 混合路径（`src/AI/neural_network/inference/inference_engine.cpp`** **的** **`execute_dag_forward_`）**：
+
+  - **source 算子**：GPU 前向（`forward_device`）成功后改为 `router.store_compute(name, fwd_r.value())` 保留 GPU 数据（原先立即 `download_from_gpu` 降回 CPU Tensor 再 store，破坏 GPU→GPU 零传输链）。
+
+  - **单输入非 source 算子**：重写为后层自管理路由——本层走 GPU 时，前层有 ComputeOutput 且有 GPU 数据则 `from_gpu` 零传输共享、前层仅 CPU 则 `from_cpu` 本层自上传、否则 `from_cpu`；GPU 成功 `store_compute` 保留 GPU；本层不支持 GPU 或 GPU 失败则 `get_as_cpu` 自动下载前层 GPU 再走 CPU forward。
+
+  - **多输入算子**（Concat/DetectHead）：由 `router.get_multi(deps)`（只读 CPU `tensors_`，上游为 GPU 时取空）改为逐个 `router.get_as_cpu(deps)` 后层自下载。
+
+**Changed**
+
+- `tests/ai/neural_network/test_gpu_cpu_benchmark.cpp`：推理端原本因"GPU 全 DAG 待修"的 guard 直接跳过 GPU 推理，本次恢复为放开 guard，使 GPU 推理（OpenGL）可运行；`run_infer_bench` 增加末轮输出捕获（`out`），`inference_30_rounds_cpu_vs_opengl` 新增 GPU/CPU 输出数值对拍断言（`max_diff < 5e-2`）。**训练端**（`train_30_epochs_cpu_vs_opengl`）仍保留"GPU 全 DAG 待修"跳过 guard，**未改动**。
+
+**Perf（Release / 真实单图 / CPU+OpenGL，仅作参考）**
+
+- CPU 训练基线不变化：首轮 loss 24.3560 → 末轮 8.6814（与 real\_train 一致，不漂移）。
+
+- GPU 推理完整跑通 30 轮不再崩溃（原来 `GL_INVALID_OPERATION(0x1282)`）；GPU/CPU 输出 `max_diff = 0.000000` **完全一致**；GPU/CPU 推理时间比 **1.01x**——说明本次仅修正混合路径正确性/最少传输，性能相当；GPU 化整体推进（性能收益）仍属待办。
+
+### 🔧 neural\_network：融合算子 DAG 运行时路由断裂修复（bf6459c）+ CPU 推理性能实测
+
+**Fixed**
+
+- **DAG 运行时路由断裂修复（commit bf6459c）**：此前 `DAGBuilder::build` 内部做 conv→bn→silu 自动融合，但 `DAGTrainer` 与 `InferenceEngine` 的 DAG 前向仍用**未融合的原始** **`config.connections`** 路由，导致"前向路由缺失 'silu\_1'/'bn\_1'"，真实训练无法执行。现 `DAGBuildResult` 新增成员 `connections`（保存融合后的生效连接），`dag_trainer.cpp` 保存 `dag_state_->connections = dag->connections`，`inference_engine.cpp` 的 `execute_dag_forward_` 所有 `config.connections` 改用 `dag->connections`。涉及：`include/AI/neural_network/runtime/dag_builder.h`、`src/AI/neural_network/runtime/dag_builder.cpp`、`src/AI/neural_network/training/dag_trainer.cpp`、`src/AI/neural_network/inference/inference_engine.cpp`。
 
 **Perf（Release / 真实单图 / CPU，仅作参考）**
 
-- **训练基线精确复现**：`test_yolov8_real_train` 30 轮 loss 24.36→8.68（final 8.681449，test_loss 8.67），总 27924ms（含每 5 轮 val），即 CPU 训练基线不漂移。
-- **CPU 融合推理**：`test_gpu_cpu_benchmark` 训练 30 轮 CPU 16072ms（~536ms/轮，loss 24.36→8.68）；推理 30 轮 CPU 平均 258ms/轮（自动融合后的 DAG 前向）。
-- **融合 vs 非融合 CPU 推理对比**：融合相对非融合净收益 <100ms/轮。
-- **说明**：双端基准的 GPU(OpenGL) 全 DAG 仍处"待修"跳过（既有 GL_INVALID_OPERATION 问题，未修）；融合训练态走子链（推理态才融合），加速主要体现在 CPU 推理。
+- **训练基线精确复现**：`test_yolov8_real_train` 30 轮 loss 24.36→8.68（final 8.681449，test\_loss 8.67），总 27924ms（含每 5 轮 val），即 CPU 训练基线不漂移。
 
-### 🔀 neural_network：YOLOv8 融合算子 ConvBnSiLU + DAG 自动推导（CPU 首轮）
+- **CPU 融合推理**：`test_gpu_cpu_benchmark` 训练 30 轮 CPU 16072ms（\~536ms/轮，loss 24.36→8.68）；推理 30 轮 CPU 平均 258ms/轮（自动融合后的 DAG 前向）。
+
+- **融合 vs 非融合 CPU 推理对比**：融合相对非融合净收益 <100ms/轮。
+
+- **说明**：双端基准的 GPU(OpenGL) 全 DAG 仍处"待修"跳过（既有 GL\_INVALID\_OPERATION 问题，未修）；融合训练态走子链（推理态才融合），加速主要体现在 CPU 推理。
+
+### 🔀 neural\_network：YOLOv8 融合算子 ConvBnSiLU + DAG 自动推导（CPU 首轮）
 
 **Added**
 
-- **融合算子 `ConvBnSiLUOperator`**（`include/AI/neural_network/operators/conv_bn_silu_operator.{h}` + `src/.../conv_bn_silu_operator.cpp`）：继承 `CompositeOperator`，`type()=="conv_bn_silu"`。推理态将 `conv→bn→silu` 三连折叠为**单 pass 融合 forward**（卷积直接乘 BN 折叠权重/偏置并内联乘法，一次遍历输出已过 SiLU）；训练态走子链逐算子 forward/backward、反向委托子链，数值与原子链严格一致
-- **DAG 自动推导 pass `fuse_conv_bn_silu`**（`src/AI/neural_network/runtime/dag_builder.cpp`）：`build()` 入口自动检测 `conv2d→batch_norm→silu` 三连（单入单出叶子链），折叠为单一 `conv_bn_silu` 节点；`try_setup` 分支支持 `conv_bn_silu` 建链
+- **融合算子** **`ConvBnSiLUOperator`**（`include/AI/neural_network/operators/conv_bn_silu_operator.{h}` + `src/.../conv_bn_silu_operator.cpp`）：继承 `CompositeOperator`，`type()=="conv_bn_silu"`。推理态将 `conv→bn→silu` 三连折叠为**单 pass 融合 forward**（卷积直接乘 BN 折叠权重/偏置并内联乘法，一次遍历输出已过 SiLU）；训练态走子链逐算子 forward/backward、反向委托子链，数值与原子链严格一致
+
+- **DAG 自动推导 pass** **`fuse_conv_bn_silu`**（`src/AI/neural_network/runtime/dag_builder.cpp`）：`build()` 入口自动检测 `conv2d→batch_norm→silu` 三连（单入单出叶子链），折叠为单一 `conv_bn_silu` 节点；`try_setup` 分支支持 `conv_bn_silu` 建链
+
 - **注册**（`registry/builtin_registry.cpp`）：`register_operator` 注册 `"conv_bn_silu"`（layout=image），ConfigParser 自动触发即用
+
 - **测试** `tests/ai/neural_network/test_conv_bn_silu_fusion.cpp`（3 用例全 PASS）：①推理融合与原子链对拍；②训练路径与子链结果一致；③DAG 自动折叠生成融合算子。CMake 新增 target `test_conv_bn_silu_fusion`
 
 **Changed**
 
 - `include/AI/neural_network/operators/batch_norm_operator.h`：新增 public `eps()` / `momentum()` getter，供融合算子读取 BN 数值配置折叠权重
+
 - `src/AI/neural_network/inference/inference_engine.cpp`：`set_training` 改为**遍历全部算子**（线性链算子 + `dag_state_` 各节点算子）级联训练/推理态——含融合算子与其子 bn，使 DAG 推理走 running 统计并真正进入推理融合分支
+
 - `src/AI/neural_network/CMakeLists.txt`：源文件增加 `operators/conv_bn_silu_operator.cpp`
 
 **参考**：方案文档 `docs/compose/specs/2026-09-01-yolov8-fused-operators.md`。
 
-### 🚀 neural_network：GPU 算子全量 forward + 端到端训练接入
+### 🚀 neural\_network：GPU 算子全量 forward + 端到端训练接入
 
 **Added**
 

@@ -286,22 +286,13 @@ mylib::result<void> InferenceEngine::execute_dag_forward_(
         if (deps.empty()) {
             // source 算子：input 已存入 router，通过 forward 生成输出并覆盖
             const Tensor& input = dag_state_->dag->router.get(name);
-            // GPU 路径
+            // GPU 路径：成功后保留 GPU 数据（store_compute），供下游 GPU 算子零传输共享
             if (device_ == compute::compute_device::RHI && op->supports_gpu()) {
                 auto ci = gpu::ComputeInput::from_cpu(input, LayoutKind::image);
                 auto fwd_r = op->forward_device(ci);
                 if (fwd_r.ok()) {
-                    if (fwd_r.value().has_gpu()) {
-                        auto& ctx = compute::compute_context::instance();
-                        auto gt = fwd_r.value().gpu.share_buffer();
-                        if (ctx.available() && ctx.download_from_gpu(gt)) {
-                            dag_state_->dag->router.store(name, Tensor(input.shape(), gt.host_data()));
-                            continue;
-                        }
-                    } else {
-                        dag_state_->dag->router.store(name, fwd_r.value().cpu);
-                        continue;
-                    }
+                    dag_state_->dag->router.store_compute(name, fwd_r.value());
+                    continue;
                 }
             }
             auto fwd = op->forward(input);
@@ -316,27 +307,39 @@ mylib::result<void> InferenceEngine::execute_dag_forward_(
         }
 
         if (deps.size() == 1) {
-            // 单输入算子：forward(input)
-            const Tensor& input = dag_state_->dag->router.get(deps[0]);
-            // GPU 路径
-            if (device_ == compute::compute_device::RHI && op->supports_gpu()) {
-                auto ci = gpu::ComputeInput::from_cpu(input, LayoutKind::image);
+            // 单输入算子：后层自管理路由（设备一致性 + 最少传输）
+            const std::string& dep_name = deps[0];
+            const bool try_gpu = (device_ == compute::compute_device::RHI
+                                  && op->supports_gpu());
+
+            if (try_gpu) {
+                // 构造 ComputeInput：前层有 GPU → 零传输共享；前层仅 CPU → 本层自上传
+                gpu::ComputeInput ci;
+                if (dag_state_->dag->router.has_compute(dep_name)) {
+                    const auto& prev_co = dag_state_->dag->router.get_compute(dep_name);
+                    if (prev_co.has_gpu()) {
+                        ci = gpu::ComputeInput::from_gpu(prev_co.gpu, prev_co.layout);
+                    } else {
+                        ci = gpu::ComputeInput::from_cpu(prev_co.cpu, prev_co.layout);
+                    }
+                } else {
+                    // 前层仅 CPU 数据 → 本层自行上传（1 次）
+                    ci = gpu::ComputeInput::from_cpu(
+                        dag_state_->dag->router.get(dep_name), LayoutKind::image);
+                }
+
                 auto fwd_r = op->forward_device(ci);
                 if (fwd_r.ok()) {
-                    if (fwd_r.value().has_gpu()) {
-                        auto& ctx = compute::compute_context::instance();
-                        auto gt = fwd_r.value().gpu.share_buffer();
-                        if (ctx.available() && ctx.download_from_gpu(gt)) {
-                            dag_state_->dag->router.store(name, Tensor(input.shape(), gt.host_data()));
-                            continue;
-                        }
-                    } else {
-                        dag_state_->dag->router.store(name, fwd_r.value().cpu);
-                        continue;
-                    }
+                    // GPU 成功：保留 GPU 数据（不下载），供下游零传输共享
+                    dag_state_->dag->router.store_compute(name, fwd_r.value());
+                    continue;
                 }
+                // GPU 失败 → 回退 CPU
             }
-            auto fwd = op->forward(input);
+
+            // CPU 路径：前层是 GPU 则自动下载（后层自管理）
+            Tensor fwd_input = dag_state_->dag->router.get_as_cpu(dep_name);
+            auto fwd = op->forward(fwd_input);
             if (fwd.ok()) {
                 dag_state_->dag->router.store(name, fwd.value());
             } else {
@@ -349,7 +352,12 @@ mylib::result<void> InferenceEngine::execute_dag_forward_(
             bool is_detect = (dynamic_cast<operators::DetectHeadOperator*>(op.get()) != nullptr);
             bool is_concat = (dynamic_cast<operators::ConcatOperator*>(op.get()) != nullptr);
 
-            std::vector<Tensor> multi_inputs = dag_state_->dag->router.get_multi(deps);
+            // 多输入算子：按后层自管理取各输入（前层是 GPU 则自动下载）
+            std::vector<Tensor> multi_inputs;
+            multi_inputs.reserve(deps.size());
+            for (const auto& d : deps) {
+                multi_inputs.push_back(dag_state_->dag->router.get_as_cpu(d));
+            }
 
             if (is_detect) {
                 auto* dh = dynamic_cast<operators::DetectHeadOperator*>(op.get());

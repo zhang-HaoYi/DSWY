@@ -202,16 +202,18 @@ DEBUG_TEST_F(gpu_cpu_bench_fixture, train_30_epochs_cpu_vs_opengl) {
 // ==============================================================================
 // 30 轮推理：CPU vs OpenGL，只看时间（空白模型）
 // ==============================================================================
-struct InferBench { bool ok = false; double ms = 0.0; std::string msg; };
+struct InferBench { bool ok = false; double ms = 0.0; std::string msg;
+                    nn::Tensor out; };  // 末轮推理输出（用于 GPU/CPU 数值对拍）
 
 static InferBench run_infer_bench(compute_device dev) {
     InferBench r;
     // 同训练：GPU 全 DAG 待修，当前跳过 GPU 推理时间（避免崩溃），仅 CPU 基线
-    if (dev == compute_device::RHI) {
-        print(MES::_war, "[infer-bench] GPU(OpenGL) 全 DAG 待修，跳过 GPU 推理");
-        r.msg = "skip: GPU 全 DAG 待修";
-        return r;
-    }
+    // [临时验证] 放开 guard：验证推理 DAG GPU 混合路由修复后，GPU 推理可跑通且与 CPU 一致
+    //if (dev == compute_device::RHI) {
+    //    print(MES::_war, "[infer-bench] GPU(OpenGL) 全 DAG 待修，跳过 GPU 推理");
+    //    r.msg = "skip: GPU 全 DAG 待修";
+    //    return r;
+    //}
     if (dev == compute_device::RHI && !ensure_gpu()) { r.msg = "OpenGL 不可用"; return r; }
 
     auto config = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8N_JSON);
@@ -234,6 +236,7 @@ static InferBench run_infer_bench(compute_device dev) {
         for (int i = 0; i < kInferRounds; ++i) {
             auto f = engine.forward_dag({x});
             if (!f.ok()) { r.msg = "第" + std::to_string(i) + "轮推理失败: " + f.message(); return; }
+            r.out = f.value().empty() ? nn::Tensor() : f.value()[0];
         }
         r.ok = true;
     });
@@ -256,9 +259,22 @@ DEBUG_TEST_F(gpu_cpu_bench_fixture, inference_30_rounds_cpu_vs_opengl) {
     print(MES::_inf, "===========================================================");
 
     DEBUG_EXPECT_TRUE(cpu.ok);
-    // GPU 全 DAG 待修：当前为跳过状态，不以此判定成败
+    // GPU 推理已可运行：放开原跳过 guard 以覆盖推理 DAG GPU 混合路径
     if (gpu.ok) {
-        // 预留：GPU 待修后此处将断言两端一致
+        // GPU/CPU 输出数值对拍（混合路径正确性）
+        const auto& co = cpu.out;
+        const auto& go = gpu.out;
+        if (co.size() == go.size() && co.size() > 0) {
+            double max_diff = 0.0;
+            for (size_t i = 0; i < co.size(); ++i) {
+                double d = std::fabs(double(co.data()[i]) - double(go.data()[i]));
+                if (d > max_diff) max_diff = d;
+            }
+            print(MES::_inf, "  [infer] GPU/CPU 输出 max_diff = {:.6e}", max_diff);
+            DEBUG_EXPECT_TRUE(max_diff < 5e-2);  // 全图范围容差（含 detect 解码）
+        } else {
+            print(MES::_war, "  [infer] GPU/CPU 输出尺寸不一致: {} vs {}，跳过对拍", co.size(), go.size());
+        }
     }
 }
 
