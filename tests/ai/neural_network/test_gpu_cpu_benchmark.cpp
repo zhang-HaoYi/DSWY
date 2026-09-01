@@ -67,7 +67,7 @@ namespace {
 // 真实单图检测数据集（相对仓库根目录，测试从仓库根运行）
 const std::string kNdjsonPath = "examples/ai_cli/tools/res/datasets/123.ndjson";
 constexpr int kEpochs = 30;         // 训练轮数
-constexpr size_t kImgSize = 64;     // 数据集 letterbox 目标尺寸（与 overfit 一致）
+constexpr size_t kImgSize = 640;    // 数据集 letterbox 目标尺寸（与 test_yolov8_real_train 一致，保证 loss 基线可对比）
 constexpr int kInferRounds = 30;    // 推理轮数
 
 // 计时辅助
@@ -141,8 +141,13 @@ static TrainBench run_train_bench(compute_device dev,
     nn::training::TrainConfig cfg;
     cfg.epochs = kEpochs;
     cfg.batch_size = 1;
-    cfg.learning_rate = 0.001f;
+    // 训练超参与 test_yolov8_real_train 对齐（lr 0.01 + warmup3 + cosine → final 0.0001），以复现公认基线 ~22→8
+    cfg.learning_rate = 0.01f;
     cfg.seed = 42;
+    cfg.lr_scheduler_type = "cosine";
+    cfg.warmup_epochs = 3;
+    cfg.warmup_lr = 0.001f;
+    cfg.final_lr = 0.0001f;
     cfg.device = dev;
 
     double elapsed = ms_of([&]() {
