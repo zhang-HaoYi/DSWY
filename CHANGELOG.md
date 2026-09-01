@@ -34,7 +34,7 @@
 
 - 激活/池化/Dense/BN/Conv2d 算子类多重继承 `gpu::GpuOperator`；CPU forward/backward 行为不变
 
-**验证**：Debug 编译通过；14 项 GPU 对拍全通过（max_diff < 5e-7）；`test_yolov8_batch_train` CPU 回归 PASSED（avg_loss=25.97）。5 算子 backward GPU 核全部实现（激活/Dense/Conv2d/BN + DAGTrainer 反向路径）。命令批录优化（begin_batch/end_batch_submit）减少同步次数。GpuTensor 增加形状信息解决 BN B>1 问题。test_inference 既有缺陷（vector 越界）非本次引入，单独排查。
+**验证**：Debug 编译通过；14 项 GPU 对拍全通过（max_diff < 5e-7）；`test_yolov8_batch_train` CPU 回归 PASSED（avg_loss=25.97）。5 算子 backward GPU 核全部实现（激活/Dense/Conv2d/BN + DAGTrainer 反向路径）。命令批录优化（begin_batch/end_batch_submit）减少同步次数。GpuTensor 增加形状信息解决 BN B>1 问题。**最少传输架构**：TensorRouter 扩展 ComputeOutput 接口，GPU 链内数据常驻显存，仅跨设备边界传输（GPU→GPU 零传输、CPU→GPU 1 次上传、GPU→CPU 1 次下载）。test_inference 既有缺陷（vector 越界）非本次引入，单独排查。
 
 ---
 
