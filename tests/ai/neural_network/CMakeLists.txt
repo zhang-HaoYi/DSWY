@@ -380,6 +380,25 @@ target_compile_options(test_gpu_activation PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bi
 add_test(NAME test_gpu_activation COMMAND test_gpu_activation)
 
 # ------------------------------------------------------------------------------
+# 池化算子 GPU/CPU 数值对拍（MaxPool/AvgPool 2x2 stride=2）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_pooling
+    SOURCES test_gpu_pooling.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_pooling PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_pooling PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_pooling PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_pooling COMMAND test_gpu_pooling)
+
+# ------------------------------------------------------------------------------
 #  YOLOv8 端到端测试（ConfigParser + DAGBuilder + TensorRouter + DAGTrainer + InferenceEngine）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
