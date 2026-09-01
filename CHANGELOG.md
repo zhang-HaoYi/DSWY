@@ -9,23 +9,32 @@
 
 ## [Unreleased] - 2026-09-01
 
-### 🚀 neural_network：GPU 算子基础设施 + 首批 GPU 算子（激活/Pooling）
+### 🚀 neural_network：GPU 算子全量 forward + 端到端训练接入
 
 **Added**
 
-- **GPU 计算基础设施**：新增 `include/AI/neural_network/compute/`（`compute_device` 枚举 + `compute_context` 单例：RHI 后端自动最优 Win 优先 DX12→GL、GPU 缓冲上传/读回、显存预算大图保护、CPU/GPU 对拍开关）
-- **GPU 张量层**：`include/AI/neural_network/gpu/` — `gpu_tensor`（显存缓冲 + 主机镜像 + `LayoutKind` 布局标记）、`ComputeInput/ComputeOutput`（设备感知 IO）、`GpuOperator`（内嵌分发基类：最少传输 `run_gpu_forward` + CPU 回退）
-- **算子抽象 GPU 钩子**：`OperatorBase` 新增 `supports_gpu()`（默认 false）与 `forward_device()`（默认回退 forward），守住布局抽象纯净
-- **GPU 算子**：激活算子（ReLU/Sigmoid/Tanh/LeakyReLU）与 `PoolingOperator`（Max/Avg）前向 GPU 核 + 独立 GLSL shader（`elementwise_shader.h`/`pooling_shader.h`，不写入弃用 compute_shader.h）；Pooling 核仅限 kernel=2×2/stride=2/padding=0/偶数 H/W，否则回退 CPU
-- **设备字段**：`dag_trainer.h`/`trainer.h` 的 `TrainConfig` 新增 `compute_device device`、`InferenceEngine` 新增 `set_device()`（均不进入 NetworkConfig）；`dag_trainer.cpp`/`inference_engine.cpp` 把设备下发到各算子 `GpuOperator::set_compute_device`
-- **CMake**：`mylib_ai_neural_network` 增加 `rhi` 依赖
-- **新测试**：`tests/ai/neural_network/test_gpu_activation.cpp`（GPU/CPU 对拍 + 回退验证，需非沙箱 GPU 环境跑）
+- **GPU 计算基础设施**：`compute_device` 枚举 + `compute_context` 单例（RHI 后端自动最优、GPU 缓冲上传/读回、显存预算大图保护）
+- **GPU 张量层**：`gpu_tensor`（显存缓冲 + 主机镜像 + `LayoutKind` 布局标记）、`ComputeInput/ComputeOutput`（设备感知 IO）、`GpuOperator`（内嵌分发基类：最少传输 + CPU 回退）
+- **算子抽象 GPU 钩子**：`OperatorBase` 新增 `supports_gpu()` 与 `forward_device()`（默认回退 forward）
+- **首批 5 算子 GPU 核**（GLSL 430，uniform 命名 `push_constant_1_N` + `int` 类型）：
+  - 激活算子（ReLU/Sigmoid/Tanh/LeakyReLU）— `elementwise_shader.h`
+  - 池化算子（MaxPool/AvgPool 2×2 stride=2）— `pooling_shader.h`
+  - Dense 全连接 — `dense_shader.h`（forward + grad_input + grad_weights + grad_bias）
+  - BatchNorm 批归一化 — `batch_norm_shader.h`（batch_stats_forward + bn_output + backward）
+  - Conv2d 卷积 — `conv2d_shader.h`（forward direct + grad_input + grad_weights + grad_bias）
+- **设备字段**：`TrainConfig.device` / `InferenceEngine::set_device()`；`dag_trainer.cpp`/`inference_engine.cpp` 设备下发到算子
+- **端到端 GPU 前向接入**：`DAGTrainer::forward_once` 与 `InferenceEngine::forward`/`execute_dag_forward_` 在 device=RHI 时逐层调 `forward_device`，失败自动回退 CPU
+- **GPU 对拍测试**：`test_gpu_activation`（3/3）、`test_gpu_pooling`（4/4）、`test_gpu_dense`（2/2）、`test_gpu_batch_norm`（2/2）、`test_gpu_conv2d`（3/3）共 14 项全通过
+
+**Fixed**
+
+- GLSL shader uniform 类型修正：旧框架硬约束 `【约束】uniform必须命名为push_constant_1_N，全部为int类型`，`uint` → `int` 修复 GPU 值传递失败
 
 **Changed**
 
-- 激活算子 / Pooling 算子类多重继承 `gpu::GpuOperator` 提供 GPU 快路径；CPU forward/backward 行为不变
+- 激活/池化/Dense/BN/Conv2d 算子类多重继承 `gpu::GpuOperator`；CPU forward/backward 行为不变
 
-**验证**：Debug 编译通过；`test_yolov8_batch_train` PASSED（CPU 零回归）；`test_yolov8_real_train` 训练收敛（30 轮 24.8→7.1，val/test 正常）；API 设计 spec `docs/compose/specs/2026-09-01-neural-network-gpu-operators.md`。GPU 端到端对拍受执行沙箱限制未跑，需非沙箱环境运行验证。
+**验证**：Debug 编译通过；14 项 GPU 对拍全通过（max_diff < 5e-7）；`test_yolov8_batch_train` CPU 回归 PASSED（avg_loss=25.97）。test_inference 既有缺陷（vector 越界）非本次引入，单独排查。
 
 ---
 
