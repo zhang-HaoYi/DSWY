@@ -13,8 +13,11 @@
 #include "AI/neural_network/operators/conv_bn_silu_operator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/conv2d_operator.h"
+#include "AI/neural_network/operators/silu_operator.h"
 #include "AI/neural_network/core/aligned_allocator.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/gpu/shaders/cbs_shader.h"
 
 #include <any>
 #include <cmath>
@@ -187,6 +190,247 @@ mylib::result<Tensor> ConvBnSiLUOperator::fuse_forward(const Tensor& conv_out) {
         return mylib::result<Tensor>::success(out.squeeze(0));
     }
     return mylib::result<Tensor>::success(std::move(out));
+}
+
+// ── GPU 快路径：设备感知入口 ──
+// 训练态委托子链 forward_device（各子算子复用自身 GPU 核）；推理态走单一 CBS shader。
+// GPU 不可用 / 子算子无 GPU 核 / 调度失败 → 回退 CPU（forward）。
+mylib::result<gpu::ComputeOutput> ConvBnSiLUOperator::forward_device(
+    const gpu::ComputeInput& in) {
+    // 设备一致性 + 最少传输：目标设备=RHI 且 GPU 上下文可用才走 GPU 快路径
+    // （融合算子为自定义路由：训练态子链委托 / 推理态 CBS via run_gpu_forward）
+    const bool want_gpu = (compute_device() == compute::compute_device::RHI)
+        && compute::compute_context::instance().available();
+    if (!want_gpu) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::unavailable, "ConvBnSiLU GPU 路径不可用");
+    }
+    // 训练态判定：与 forward 分支一致（bn 子算子的 training 态）
+    bool training_mode = false;
+    if (auto* bn = dynamic_cast<BatchNormOperator*>(bn_sub_.get())) {
+        training_mode = bn->training();
+    }
+    if (training_mode) {
+        // 训练态：委托子链 forward_device（conv→bn→silu 各自 GPU 核）
+        auto r = training_gpu_forward(in);
+        if (!r.ok()) {
+            // 子链 GPU 失败 → 回退 CPU 前向
+            return fallback_forward(in, "训练态");
+        }
+        return r;
+    }
+    // 推理态：run_gpu_forward（内部完成前层 GPU 共享 / CPU 自传上传）→ forward_gpu_impl(CBS)
+    auto gout = gpu::GpuOperator::run_gpu_forward(in);
+    if (gout.ok()) {
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::gpu_result(gout.value(), in.layout));
+    }
+    return fallback_forward(in, "推理态");
+}
+
+// 训练态：逐子算子 forward_device 委托（输入 GPU 共享流转，输出保持 GPU）
+mylib::result<gpu::ComputeOutput> ConvBnSiLUOperator::training_gpu_forward(
+    const gpu::ComputeInput& in) {
+    if (!conv_sub_ || !bn_sub_ || !silu_sub_) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::invalid_argument, "ConvBnSiLU GPU: 算子未 setup");
+    }
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    // 设备一致性 + 最少传输：将目标设备下发给子算子（后层自管理传输）
+    auto push_device = [this](OperatorBase* sub) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub)) {
+            gop->set_compute_device(compute_device());
+        }
+    };
+    push_device(conv_sub_.get());
+    push_device(bn_sub_.get());
+    push_device(silu_sub_.get());
+
+    // conv：输入按后层自管理（前层 GPU→共享；前层 CPU→自上传）
+    auto conv_out = conv_sub_->forward_device(in);
+    if (!conv_out.ok()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            conv_out.error(), "ConvBnSiLU 训练态 conv 前向失败: " + conv_out.message());
+    }
+    gpu::ComputeInput in2 = gpu::ComputeInput::from_gpu(conv_out.value().gpu, conv_out.value().layout);
+    auto bn_out = bn_sub_->forward_device(in2);
+    if (!bn_out.ok()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            bn_out.error(), "ConvBnSiLU 训练态 bn 前向失败: " + bn_out.message());
+    }
+    gpu::ComputeInput in3 = gpu::ComputeInput::from_gpu(bn_out.value().gpu, bn_out.value().layout);
+    auto silu_out = silu_sub_->forward_device(in3);
+    if (!silu_out.ok()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            silu_out.error(), "ConvBnSiLU 训练态 silu 前向失败: " + silu_out.message());
+    }
+    return silu_out;
+}
+
+// 推理态 GPU 单 pass：预合成权重后对输入做 conv+SiLU，返回 GPU 缓冲（不下载）
+// 作为 GpuOperator 核接口（forward_gpu_impl），由 run_gpu_forward 在推理态调用
+mylib::result<gpu::GpuTensor> ConvBnSiLUOperator::forward_gpu_impl(
+    const gpu::GpuTensor& input) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    // 取 conv 结构参数
+    auto* conv = dynamic_cast<Conv2dOperator*>(conv_sub_.get());
+    auto* bn = dynamic_cast<BatchNormOperator*>(bn_sub_.get());
+    if (!conv || !bn) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "ConvBnSiLU GPU: 子算子类型异常");
+    }
+    const size_t IC = conv->get_in_channels();
+    const size_t OC = conv->get_out_channels();
+    const size_t K = conv->get_kernel_size();
+    const int S = static_cast<int>(conv->get_stride());
+    const int P = static_cast<int>(conv->get_padding());
+
+    // 输入形状（batch-major [B,C,H,W]，GPU→GPU 链经 share_buffer 传播）
+    size_t B = 0; int IH = 0, IW = 0;
+    if (input.has_shape() && input.shape().size() == 4) {
+        B = input.shape()[0];
+        IH = static_cast<int>(input.shape()[2]);
+        IW = static_cast<int>(input.shape()[3]);
+    } else {
+        size_t HW = input.element_count() / (B > 0 ? B : 1) / IC;
+        IW = static_cast<int>(std::sqrt(static_cast<double>(HW)));
+        IH = static_cast<int>(HW) / IW;
+    }
+    if (B == 0 || IH <= 0 || IW <= 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "ConvBnSiLU GPU: 无法推算输入空间尺寸");
+    }
+    const int OH = (IH + 2 * P - static_cast<int>(K)) / S + 1;
+    const int OW = (IW + 2 * P - static_cast<int>(K)) / S + 1;
+
+    // ── 权重预合成（推理态）：W'=γ·inv_std·W, b'=γ·inv_std·(b-μ)+β ──
+    const std::vector<Parameter*>& cp = conv->parameters();  // [0]=weight,[1]=bias
+    const std::vector<Parameter*>& bp = bn->parameters();    // [0]=gamma,[1]=beta
+    if (cp.size() < 2 || bp.size() < 2) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "ConvBnSiLU GPU: 参数缺失");
+    }
+    const float* W = cp[0]->value().data();
+    const float* b = cp[1]->value().data();
+    const float* gam = bp[0]->value().data();
+    const float* bet = bp[1]->value().data();
+    const auto& mean = bn->running_mean();
+    const auto& var = bn->running_var();
+    const float eps = bn->eps();
+
+    core::aligned_vector<float> inv_std(OC);
+    core::aligned_vector<float> Wp(OC * IC * K * K);
+    core::aligned_vector<float> bp2(OC);
+    for (size_t oc = 0; oc < OC; ++oc) {
+        inv_std[oc] = 1.0f / std::sqrt(var[oc] + eps);
+    }
+    for (size_t oc = 0; oc < OC; ++oc) {
+        bp2[oc] = gam[oc] * ((b[oc] - mean[oc]) * inv_std[oc]) + bet[oc];
+        const float scale = gam[oc] * inv_std[oc];
+        for (size_t ic = 0; ic < IC; ++ic)
+            for (size_t k = 0; k < K * K; ++k)
+                Wp[(oc * IC + ic) * K * K + k] = scale * W[(oc * IC + ic) * K * K + k];
+    }
+
+    // ── 上传 W'、b' 与输入，分配输出缓冲 ──
+    auto upload_vec = [&](const core::aligned_vector<float>& v, size_t n)
+        -> mylib::result<gpu::GpuTensor> {
+        gpu::GpuTensor gt;
+        if (!ctx.allocate_gpu_tensor(gt, n, input.layout())) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        // aligned_vector → host_data 拷贝
+        std::vector<float> tmp(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(n));
+        gt.set_host(tmp, input.layout());
+        if (!ctx.upload_to_gpu(gt)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        return mylib::result<gpu::GpuTensor>::success(std::move(gt));
+    };
+    auto w_r = upload_vec(Wp, Wp.size());
+    if (!w_r.ok()) return w_r;
+    auto bp_r = upload_vec(bp2, bp2.size());
+    if (!bp_r.ok()) return bp_r;
+
+    gpu::GpuTensor out;
+    size_t out_elements = B * OC * OH * OW;
+    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout())) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    auto* disp = ctx.dispatcher();
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = gpu::shaders::k_conv_bn_silu_forward_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 16;
+    cfg.local_size_y = 16;
+    cfg.name = "conv_bn_silu_forward";
+    cfg.push_constants = {
+        static_cast<uint32_t>(OC), static_cast<uint32_t>(IC), static_cast<uint32_t>(K),
+        static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(IH),
+        static_cast<uint32_t>(IW), static_cast<uint32_t>(S), static_cast<uint32_t>(P),
+        0, 0, 0, static_cast<uint32_t>(B)
+    };
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},  // W'
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},  // X
+        {2, rhi::descriptor_type::storage_buffer, 1, 0},  // b'
+        {3, rhi::descriptor_type::storage_buffer, 1, 0}   // Y
+    };
+    if (!disp->set_shader(cfg)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "设置 CBS 着色器失败");
+    }
+    if (!disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "创建 CBS 描述符集失败");
+    }
+    disp->bind_buffer(0, &w_r.value().buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &bp_r.value().buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(3, &out.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(
+        static_cast<uint32_t>(OW),
+        static_cast<uint32_t>(OH),
+        static_cast<uint32_t>(B * OC));
+    if (!dr.success) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "CBS GPU 调度失败: " + dr.error_message);
+    }
+    out.set_shape({B, OC, static_cast<size_t>(OH), static_cast<size_t>(OW)});
+    return mylib::result<gpu::GpuTensor>::success(std::move(out));
+}
+
+// GPU 路径失败时的 CPU 回退：调用 CPU forward 并标记 CPU 结果
+mylib::result<gpu::ComputeOutput> ConvBnSiLUOperator::fallback_forward(
+    const gpu::ComputeInput& in, const std::string& tag) {
+    if (!in.has_cpu()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error,
+            "ConvBnSiLU GPU 回退缺少 CPU 输入（" + tag + "）");
+    }
+    auto r = forward(in.cpu);
+    if (!r.ok()) {
+        return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+    }
+    return mylib::result<gpu::ComputeOutput>::success(
+        gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
 } // namespace AI::neural_network::operators

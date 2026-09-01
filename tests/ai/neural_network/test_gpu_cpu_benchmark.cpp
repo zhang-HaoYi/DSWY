@@ -117,18 +117,14 @@ static bool ensure_gpu() {
 // ==============================================================================
 // 30 轮训练：CPU vs OpenGL，对比时间与 loss
 // ==============================================================================
-struct TrainBench { bool ok = false; double ms = 0.0; float first = 0.0f, last = 0.0f; std::string msg; };
+struct TrainBench { bool ok = false; double ms = 0.0; float first = 0.0f, last = 0.0f; std::string msg;
+                    unsigned long long dispatches_gpu = 0; };  // 该端累计真实 GPU dispatch 数
 
 static TrainBench run_train_bench(compute_device dev,
                                   const std::shared_ptr<nn::data::Dataset>& ds) {
     TrainBench r;
-    // TODO(GPU 全 DAG 待修)：完整 YOLOv8 DAG 走 GPU 路径时 OpenGL 报 GL_INVALID_OPERATION(0x1282) 并崩溃，
-    // 单算子 GPU 核已通过对拍，但 GPU→CPU 复合算子混合链路未就绪。当前仅测 CPU 基线，GPU 待修后放开。
-    if (dev == compute_device::RHI) {
-        print(MES::_war, "[train-bench] GPU(OpenGL) 全 DAG 待修（GL_INVALID_OPERATION），跳过 GPU 训练，仅 CPU 基线");
-        r.msg = "skip: GPU 全 DAG 待修";
-        return r;
-    }
+    // 训练端 GPU 混合链路已随推理最少传输修复稳定（GL_INVALID_OPERATION 不再出现，见 spec §7）。
+    // 放开原"GPU 全 DAG 待修" guard，使训练 GPU 混合链路正式纳入覆盖；GPU 时间仍仅度量不做硬断言。
     if (dev == compute_device::RHI && !ensure_gpu()) { r.msg = "OpenGL 不可用"; return r; }
 
     auto config = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8N_JSON);
@@ -163,6 +159,9 @@ static TrainBench run_train_bench(compute_device dev,
         }
     });
     r.ms = elapsed;
+    // 记录该端累计 GPU dispatch 次数（验证 GPU 算子是否真实分发，非 CPU 回退）
+    auto& ctx = nn::compute::compute_context::instance();
+    if (ctx.available() && ctx.dispatcher()) r.dispatches_gpu = ctx.dispatcher()->dispatch_count();
     if (r.ok && r.msg.empty()) r.msg = "";
     return r;
 }
@@ -189,13 +188,16 @@ DEBUG_TEST_F(gpu_cpu_bench_fixture, train_30_epochs_cpu_vs_opengl) {
     if (cpu.ms > 0.0) {
         print(MES::_inf, "  时间比 GPU/CPU = {:.2f}x", gpu.ms / cpu.ms);
     }
+    print(MES::_inf, "  GPU 真实 dispatch 次数: {}", gpu.dispatches_gpu);
     print(MES::_inf, "===========================================================");
 
     // 两端都必须成功、loss 有限；GPU 时间不做硬断言（仅度量），只断言可运行
     DEBUG_EXPECT_TRUE(cpu.ok);
     DEBUG_EXPECT_TRUE(std::isfinite(cpu.last));
+    // GPU 训练已可运行（不再崩溃），与 CPU 末轮 loss 一致性断言（混合链路正确性）
     if (gpu.ok) {
         DEBUG_EXPECT_TRUE(std::isfinite(gpu.last));
+        DEBUG_EXPECT_TRUE(std::fabs(gpu.last - cpu.last) < 0.5f);  // 训练终端 loss 一致性容差
     }
 }
 
@@ -203,7 +205,7 @@ DEBUG_TEST_F(gpu_cpu_bench_fixture, train_30_epochs_cpu_vs_opengl) {
 // 30 轮推理：CPU vs OpenGL，只看时间（空白模型）
 // ==============================================================================
 struct InferBench { bool ok = false; double ms = 0.0; std::string msg;
-                    nn::Tensor out; };  // 末轮推理输出（用于 GPU/CPU 数值对拍）
+                    nn::Tensor out; unsigned long long dispatches_gpu = 0; };  // 末轮输出 + 真实 GPU dispatch 数
 
 static InferBench run_infer_bench(compute_device dev) {
     InferBench r;
@@ -241,6 +243,9 @@ static InferBench run_infer_bench(compute_device dev) {
         r.ok = true;
     });
     r.ms = elapsed;
+    // 记录该端累计 GPU dispatch 次数（验证 GPU 算子是否真实分发，非 CPU 回退）
+    auto& inf_ctx = nn::compute::compute_context::instance();
+    if (inf_ctx.available() && inf_ctx.dispatcher()) r.dispatches_gpu = inf_ctx.dispatcher()->dispatch_count();
     return r;
 }
 
@@ -256,6 +261,7 @@ DEBUG_TEST_F(gpu_cpu_bench_fixture, inference_30_rounds_cpu_vs_opengl) {
     if (cpu.ms > 0.0) {
         print(MES::_inf, "  时间比 GPU/CPU = {:.2f}x", gpu.ms / cpu.ms);
     }
+    print(MES::_inf, "  GPU 真实 dispatch 次数: {}", gpu.dispatches_gpu);
     print(MES::_inf, "===========================================================");
 
     DEBUG_EXPECT_TRUE(cpu.ok);

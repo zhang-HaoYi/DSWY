@@ -20,6 +20,7 @@
 #include <vector>
 #include <functional>
 #include <algorithm>
+#include <atomic>
 #include <glm/glm.hpp>
 #include <unordered_map>
 
@@ -523,6 +524,8 @@ namespace rhi {
 
         // 便捷调度（指定全局尺寸和本地工作组大小）
         compute_result dispatch_global(uint32_t global_x, uint32_t global_y = 1, uint32_t global_z = 1) {
+            // 观测：累计真实 dispatch 次数（诊断 GPU 算子是否真实分发）
+            dispatch_count_.fetch_add(1);
             auto dims = compute_dispatch_dims::from_global(
                 global_x, shader_config_.local_size_x,
                 global_y, shader_config_.local_size_y,
@@ -860,6 +863,14 @@ namespace rhi {
         // 缓存命中时的临时指针（不拥有所有权）
         pipeline_layout* layout_ptr_ = nullptr;
         compute_pipeline* pipeline_ptr_ = nullptr;
+
+        // ==================== Dispatch 观测计数（诊断用） ====================
+        // 记录 dispatch_global 调用次数，供验证 GPU 算子是否真实分发（非 CPU 回退）。
+        std::atomic<unsigned long long> dispatch_count_{0};
+    public:
+        // 累计的真实 GPU dispatch 次数（并发安全）
+        unsigned long long dispatch_count() const { return dispatch_count_.load(); }
+        void reset_dispatch_count() { dispatch_count_.store(0); }
     };
 
     // 内置计算着色器代码模板

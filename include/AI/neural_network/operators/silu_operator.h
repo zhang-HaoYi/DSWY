@@ -6,11 +6,12 @@
 
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
 
 namespace AI::neural_network::operators {
 
-// SiLU 激活函数算子（无参数）
-class SiluOperator : public OperatorBase {
+// SiLU 激活函数算子（无参数，具备 GPU 快路径）
+class SiluOperator : public OperatorBase, public gpu::GpuOperator {
 public:
     SiluOperator() = default;
     ~SiluOperator() override = default;
@@ -36,8 +37,19 @@ public:
     mylib::result<std::string> serialize() const override;
     mylib::result<void> deserialize(const std::string& data) override;
 
+    // ── GPU 快路径（仿激活算子样板，forward + backward）──
+    bool supports_gpu() const override { return true; }
+    mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
+
+protected:
+    // GpuOperator 核接口（在 .cpp 实现）
+    bool gpu_kernel_supported() const override;
+    mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
+    mylib::result<Tensor> backward_gpu_impl(const Tensor& grad_output) override;
+
 private:
     std::vector<Parameter*> parameters_;     // 空参数列表
+    Tensor cached_input_;                    // 缓存前向输入，供反向 / GPU backward 求导
     Tensor cached_sigmoid_;                  // 缓存前向 sigmoid(x)，供反向求导
     Tensor cached_output_;                   // 缓存前向输出 y = x * sig，供反向求导
 };

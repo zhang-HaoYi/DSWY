@@ -58,6 +58,13 @@ public:
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
+    // 结构参数公开访问（供融合算子等复合算子读取卷积结构）
+    size_t get_in_channels() const { return in_channels_; }
+    size_t get_out_channels() const { return out_channels_; }
+    size_t get_kernel_size() const { return kernel_size_; }
+    size_t get_stride() const { return stride_; }
+    size_t get_padding() const { return padding_; }
+
 protected:
     bool gpu_kernel_supported() const override;
     mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;

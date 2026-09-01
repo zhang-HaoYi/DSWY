@@ -16,14 +16,15 @@
 
 #include "AI/neural_network/operators/composite_operator.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
 
 #include <memory>
 #include <string>
 
 namespace AI::neural_network::operators {
 
-// Conv+BN+SiLU 融合算子（推理融合前向 / 训练分步）
-class ConvBnSiLUOperator : public CompositeOperator {
+// Conv+BN+SiLU 融合算子（推理融合前向 / 训练分步，GPU 快路径）
+class ConvBnSiLUOperator : public CompositeOperator, public gpu::GpuOperator {
 public:
     ConvBnSiLUOperator() = default;
     ~ConvBnSiLUOperator() override = default;
@@ -37,11 +38,24 @@ public:
     // 获取算子类型
     std::string type() const override;
 
-    // backward/set_training/parameters/init_params 等继承 CompositeOperator
+    // ── GPU 快路径 ──
+    // 训练态：委托子链 forward_device（conv2d→bn→silu 各自 GPU 核）；
+    // 推理态：forward_gpu_impl 做 BN 权重预合成 + 单一 CBS shader。GPU 不可用/失败回退 CPU。
+    bool supports_gpu() const override { return true; }
+    bool gpu_kernel_supported() const override { return true; }
+    mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
+    mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
 
 private:
     // 推理态融合：对卷积输出做 BN+SiLU 单 pass（不产生独立 BN/SiLU 中间张量）
     mylib::result<Tensor> fuse_forward(const Tensor& conv_out);
+
+    // 训练态：逐子算子 forward_device 委托（复用各自 GPU 核 / CPU 回退）
+    mylib::result<gpu::ComputeOutput> training_gpu_forward(const gpu::ComputeInput& in);
+
+    // GPU 路径失败时的 CPU 回退：调用 CPU forward 并标记 CPU 结果
+    mylib::result<gpu::ComputeOutput> fallback_forward(
+        const gpu::ComputeInput& in, const std::string& tag);
 
     std::shared_ptr<OperatorBase> conv_sub_;   // conv2d 子算子
     std::shared_ptr<OperatorBase> bn_sub_;     // batch_norm 子算子

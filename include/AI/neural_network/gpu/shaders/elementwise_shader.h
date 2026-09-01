@@ -82,4 +82,52 @@ void main() {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// SiLU 激活逐元素前向：y = x * sigmoid(x)
+// ═══════════════════════════════════════════════════════════════════════════
+// binding: [0]=输入 x, [1]=输出 y
+// push_constants: [0]=n
+inline const char* k_elementwise_silu_forward_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Input  { float x[]; };
+layout(std430, binding = 1) buffer Output { float y[]; };
+
+uniform int push_constant_1_0;  // n：元素总数
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = x[i];
+    float sig = 1.0 / (1.0 + exp(-v));
+    y[i] = v * sig;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// SiLU 激活逐元素反向：dX = dY * (sig + x*sig*(1-sig))
+// ═══════════════════════════════════════════════════════════════════════════
+// binding: [0]=cached_input(前向输入), [1]=grad_output, [2]=grad_input
+// push_constants: [0]=n
+inline const char* k_elementwise_silu_backward_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer CachedInput { float x[]; };
+layout(std430, binding = 1) buffer GradOut     { float dy[]; };
+layout(std430, binding = 2) buffer GradIn      { float dx[]; };
+
+uniform int push_constant_1_0;  // n：元素总数
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = x[i];
+    float sig = 1.0 / (1.0 + exp(-v));
+    float d = sig + v * sig * (1.0 - sig);   // d(silu)/dx
+    dx[i] = dy[i] * d;
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders
