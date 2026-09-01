@@ -529,7 +529,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 if (!forward_once(batch_4d, last_name)) {
                     return mylib::result<TrainResult>::success(std::move(result));
                 }
-                const Tensor& pred_all = dag_state_->dag->router.get(last_name);
+                const Tensor& pred_all = dag_state_->dag->router.get_as_cpu(last_name);
                 const size_t total_all = pred_all.size();
                 const size_t nb = batch.inputs.size();
                 if (nb == 0 || total_all % nb != 0) {
@@ -589,7 +589,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     if (!forward_once(fwd_in, last_name)) {
                         return mylib::result<TrainResult>::success(std::move(result));
                     }
-                    const Tensor& predictions_raw = dag_state_->dag->router.get(last_name);
+                    const Tensor& predictions_raw = dag_state_->dag->router.get_as_cpu(last_name);
 
                     // target 3D 而预测 [1,C,H,W] 时 squeeze
                     Tensor loss_pred = predictions_raw;

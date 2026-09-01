@@ -68,11 +68,13 @@ public:
     void set_layout(LayoutKind l) { layout_ = l; }
 
     // 共享同一 GPU 缓冲（不拷贝 host_data），用于多算子复用前层输出
+    // 注意需一并复制 shape_，保证 GPU→GPU 链中后算子仍可据 shape 解析 B/C/H/W
     GpuTensor share_buffer() const {
         GpuTensor r;
         r.buffer_ = buffer_;
         r.element_count_ = element_count_;
         r.layout_ = layout_;
+        r.shape_ = shape_;
         return r;
     }
 

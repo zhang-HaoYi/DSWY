@@ -66,8 +66,10 @@ Tensor TensorRouter::get_as_cpu(const std::string& name) const {
         if (ctx.available()) {
             auto gt = ci->second.gpu.share_buffer();
             if (ctx.download_from_gpu(gt)) {
-                // 下载成功，返回 CPU Tensor（注意：这是 const 方法中的副作用，仅在需要时触发）
-                Tensor result(ci->second.cpu.shape());
+                // shape：GPU→CPU 形态优先用 gpu 携带的 shape，否则退化为一维 [元素数]
+                std::vector<size_t> shape = gt.shape();
+                if (shape.empty()) shape = { gt.element_count() };
+                Tensor result(shape);
                 std::copy(gt.host_data().begin(), gt.host_data().end(), result.data());
                 return result;
             }

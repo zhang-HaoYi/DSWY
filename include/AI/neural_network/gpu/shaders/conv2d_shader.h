@@ -104,6 +104,7 @@ uniform int push_constant_1_6;  // S
 uniform int push_constant_1_7;  // P
 uniform int push_constant_1_8;  // IH
 uniform int push_constant_1_9;  // IW
+uniform int push_constant_1_10; // B (batch)
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -117,13 +118,16 @@ void main() {
     int P  = push_constant_1_7;
     int IH = push_constant_1_8;
     int IW = push_constant_1_9;
+    int B  = push_constant_1_10; // batch
 
-    if (int(idx) >= IC * IH * IW) return;
+    if (int(idx) >= B * IC * IH * IW) return;
 
-    int ic = int(idx) / (IH * IW);
-    int rem = int(idx) % (IH * IW);
-    int ih = rem / IW;
-    int iw = rem % IW;
+    int b  = int(idx) / (IC * IH * IW);
+    int rem = int(idx) % (IC * IH * IW);
+    int ic = rem / (IH * IW);
+    int r2 = rem % (IH * IW);
+    int ih = r2 / IW;
+    int iw = r2 % IW;
 
     float sum = 0.0;
     for (int oc = 0; oc < OC; oc++) {
@@ -133,14 +137,14 @@ void main() {
                 int ow = (iw + P - kx) / S;
                 if ((ih + P - ky) % S == 0 && (iw + P - kx) % S == 0 &&
                     oh >= 0 && oh < OH && ow >= 0 && ow < OW) {
-                    float g_val = G[oc * OH * OW + oh * OW + ow];
+                    float g_val = G[(b * OC + oc) * OH * OW + oh * OW + ow];
                     float w_val = W[(oc * IC + ic) * K * K + ky * K + kx];
                     sum += g_val * w_val;
                 }
             }
         }
     }
-    C[idx] = sum;
+    C[(b * IC + ic) * IH * IW + ih * IW + iw] = sum;
 }
 )";
 
@@ -167,6 +171,7 @@ uniform int push_constant_1_6;  // S
 uniform int push_constant_1_7;  // P
 uniform int push_constant_1_8;  // IH
 uniform int push_constant_1_9;  // IW
+uniform int push_constant_1_10; // B (batch)
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -180,25 +185,27 @@ void main() {
     int P  = push_constant_1_7;
     int IH = push_constant_1_8;
     int IW = push_constant_1_9;
+    int B  = push_constant_1_10;
 
-    if (int(idx) >= OC * KK) return;
+    if (int(idx) >= OC * KK) return;   // KK = IC * K * K
 
     int oc = int(idx) / KK;
     int k_idx = int(idx) % KK;
-    int ky = k_idx / K;
-    int kx = k_idx % K;
+    int ic = k_idx / (K * K);   // 正确解出 IC 维度
+    int r  = k_idx % (K * K);
+    int ky = r / K;
+    int kx = r % K;
 
     float sum = 0.0;
-    for (int oh = 0; oh < OH; oh++) {
-        for (int ow = 0; ow < OW; ow++) {
-            int ih = oh * S + ky - P;
-            int iw = ow * S + kx - P;
-            if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
-                float g_val = G[oc * OH * OW + oh * OW + ow];
-                // 对所有 IC 通道累加（每个 dw[oc,ic,ky,kx] 需要遍历 IC）
-                // 但这里每个线程只处理一个 (oc,ky,kx)，需要遍历 IC
-                for (int ic = 0; ic < IC; ic++) {
-                    float x_val = X[ic * IH * IW + ih * IW + iw];
+    // 对 batch 内所有样本累加（每层遍历 batch）
+    for (int b = 0; b < B; b++) {
+        for (int oh = 0; oh < OH; oh++) {
+            for (int ow = 0; ow < OW; ow++) {
+                int ih = oh * S + ky - P;
+                int iw = ow * S + kx - P;
+                if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
+                    float g_val = G[(b * OC + oc) * OH * OW + oh * OW + ow];
+                    float x_val = X[(b * IC + ic) * IH * IW + ih * IW + iw];
                     sum += g_val * x_val;
                 }
             }

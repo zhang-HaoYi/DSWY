@@ -103,6 +103,10 @@ private:
     // 反向缓存
     Tensor cached_xhat_;                    // 归一化后的输入（与输入同形状）
     core::aligned_vector<float> cached_inv_std_;     // 每通道 1/sqrt(var+eps)
+
+    // GPU 批统计缓存：训练态 forward 的 batch mean/var（供 backward 用 batch 而非 running 统计）
+    core::aligned_vector<float> cached_batch_mean_;  // [C] GPU 前向训练态批量均值
+    core::aligned_vector<float> cached_batch_var_;   // [C] GPU 前向训练态批量方差
 };
 
 } // namespace AI::neural_network::operators

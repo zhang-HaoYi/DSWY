@@ -435,30 +435,24 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
                 mylib::error_code::internal_error, "BN output GPU 调度失败: " + dr2.error_message);
         }
 
+        // 持久化 batch mean/var（供 backward 用 batch 统计；读回触发批内 flush 保证数值就绪）
+        if (!ctx.download_from_gpu(gpu_mean) || !ctx.download_from_gpu(gpu_var)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "BN 读回 batch 统计失败");
+        }
+        cached_batch_mean_.assign(gpu_mean.host_data().begin(), gpu_mean.host_data().end());
+        cached_batch_var_.assign(gpu_var.host_data().begin(), gpu_var.host_data().end());
+
+        // 输出携带形状，供 GPU→GPU 链后算子解析
+        out.set_shape(input.shape());
         return mylib::result<gpu::GpuTensor>::success(std::move(out));
     } else {
-        // 推理态：简化为 CPU 路径（推理非热路径，正确性优先）
-        gpu::GpuTensor input_copy = input;
-        if (!ctx.download_from_gpu(input_copy)) {
-            return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::internal_error, "BN 推理态下载输入失败");
-        }
-        const auto& hd = input_copy.host_data();
-        // forward 需要原始 4D shape，从 element_count 和 num_features 反推
-        // 假设输入是 [B, C, H, W]，C = num_features_
-        size_t C = num_features_;
-        size_t total = hd.size();
-        size_t BHW = total / C;
-        // 保守形状：[1, C, BHW, 1] 或 [total/C, C, 1, 1]
-        Tensor cpu_input({BHW, C, 1, 1});
-        std::copy(hd.begin(), hd.end(), cpu_input.data());
-        auto r = forward(cpu_input);
-        if (!r.ok()) {
-            return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
-        }
-        gpu::GpuTensor out;
-        out.set_host(r.value().values(), input.layout());
-        return mylib::result<gpu::GpuTensor>::success(std::move(out));
+        // 推理态：不做伪 GPU 输出（直接回退 CPU，由 forward_device 的 in.cpu 路径处理）。
+        // 原实现对下载的输入伪造 [BHW,C,1,1] 4D 导致通道错位，且仅填 host 无 GPU buffer，
+        // 会污染下游；改为返回 failure 走 CPU 回退（推理非热路径，正确性优先）。
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "BN 推理态 GPU 核未提供，回退 CPU（forward_device 处理）");
     }
 }
 
@@ -492,8 +486,11 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
 
     size_t C = num_features_;
     size_t EC = grad_output.size();
-    size_t spatial = EC / C;
-    size_t B = 1;  // 简化：B=1
+    // spatial = H*W（每样本每通道的空间维）；batch 由 shader 按 EC/(C*S) 反推
+    size_t spatial = EC / C;   // 默认退化为 B=1
+    if (grad_output.ndim() == 4) {
+        spatial = grad_output.dim(2) * grad_output.dim(3);
+    }
 
     // 上传所有需要的缓冲
     gpu::GpuTensor gpu_x, gpu_dy, gpu_gamma, gpu_mean, gpu_var;
@@ -508,9 +505,15 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
         return ctx.upload_to_gpu(gt);
     };
 
+    // 使用 batch 统计（由 forward 训练态缓存），而非 running 统计，保证归一化尺度与正向一致
+    if (cached_batch_mean_.size() != C || cached_batch_var_.size() != C) {
+        // GPU 前向未产生 batch 统计（如未走 GPU 前向），回退 CPU backward
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, "BN backward：缺少 GPU 前向 batch 统计，回退 CPU");
+    }
     if (!upload_tensor(gpu_x, cached_xhat_) || !upload_tensor(gpu_dy, grad_output) ||
         !upload(gpu_gamma, gamma_.value().values()) ||
-        !upload(gpu_mean, running_mean_) || !upload(gpu_var, running_var_)) {
+        !upload(gpu_mean, cached_batch_mean_) || !upload(gpu_var, cached_batch_var_)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 上传失败");
     }

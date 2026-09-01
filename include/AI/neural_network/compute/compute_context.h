@@ -160,6 +160,12 @@ public:
     // 读回 GPU buffer → host_data（下载后恢复 CPU 镜像）
     bool download_from_gpu(gpu::GpuTensor& gt) {
         if (!device_ || !gt.buffer_ptr()) return false;
+        // 批内读回：若处于批次录制（batch 尚未提交），先 flush_batch_if_active()
+        // 提交并执行已录制命令，确保目标 buffer 已被写入再下载（修复批内下载陈旧数据）。
+        // 上传(upload_to_gpu)走暂存缓冲直接写盘无需 flush，故仅下载处处理。
+        if (dispatcher_ && dispatcher_->is_batching()) {
+            dispatcher_->flush_batch_if_active();
+        }
         if (!gt.has_host() && gt.element_count() > 0) {
             gt.host_data().resize(gt.element_count(), 0.0f);
         }

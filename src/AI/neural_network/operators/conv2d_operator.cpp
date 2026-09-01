@@ -443,16 +443,24 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
 
-    // 从 element_count 推算输入形状（假设 4D [B,C,H,W]）
-    // C = in_channels_, 推算 H*W = EC / (B*C)，B 未知
+    // 形状：优先取 input 携带的 shape（[B,C,H,W]，GPU→GPU 链经 share_buffer 传播）
+    // 否则回退到 element_count + cached_batch_n_（无 shape 时退化假设 batch=1 / 方块）
     size_t C = in_channels_;
-    size_t EC = input.element_count();
-    size_t B = cached_batch_n_ > 0 ? cached_batch_n_ : 1;
-    size_t HW = EC / (B * C);
-    // 从 HW 推算 H 和 W（假设 H=W 或用已缓存的值）
-    int H = static_cast<int>(std::sqrt(static_cast<double>(HW)));
-    int W = static_cast<int>(HW) / H;
-    if (H <= 0 || W <= 0) {
+    size_t B = 0;
+    int H = 0, W = 0;
+    if (input.has_shape() && input.shape().size() == 4) {
+        B = input.shape()[0];
+        H = static_cast<int>(input.shape()[2]);
+        W = static_cast<int>(input.shape()[3]);
+    } else {
+        size_t EC = input.element_count();
+        B = cached_batch_n_ > 0 ? cached_batch_n_ : 1;
+        size_t HW = EC / (B * C);
+        // 从 HW 推算 H 和 W（假设 H=W 或用已缓存的值）
+        H = static_cast<int>(std::sqrt(static_cast<double>(HW)));
+        W = static_cast<int>(HW) / H;
+    }
+    if (B == 0 || H <= 0 || W <= 0) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::invalid_argument, "Conv2d GPU: 无法推算输入空间尺寸");
     }
@@ -554,6 +562,8 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
     out_h_ = OH;
     out_w_ = OW;
     cached_batch_n_ = B;
+    // 输出携带形状，供 GPU→GPU 链后算子（如 BN/后续 Conv/Pool）解析
+    out.set_shape({B, static_cast<size_t>(OC), static_cast<size_t>(OH), static_cast<size_t>(OW)});
 
     return mylib::result<gpu::GpuTensor>::success(std::move(out));
 }
@@ -637,7 +647,7 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
         static_cast<uint32_t>(IC), static_cast<uint32_t>(OC), static_cast<uint32_t>(k),
         static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(KK),
         static_cast<uint32_t>(S), static_cast<uint32_t>(P),
-        static_cast<uint32_t>(H), static_cast<uint32_t>(W)
+        static_cast<uint32_t>(H), static_cast<uint32_t>(W), static_cast<uint32_t>(B)
     };
 
     std::vector<rhi::descriptor_binding> bindings1 = {
@@ -675,7 +685,7 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
         static_cast<uint32_t>(OC), static_cast<uint32_t>(IC), static_cast<uint32_t>(k),
         static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(KK),
         static_cast<uint32_t>(S), static_cast<uint32_t>(P),
-        static_cast<uint32_t>(H), static_cast<uint32_t>(W)
+        static_cast<uint32_t>(H), static_cast<uint32_t>(W), static_cast<uint32_t>(B)
     };
 
     std::vector<rhi::descriptor_binding> bindings2 = {
