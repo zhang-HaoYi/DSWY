@@ -578,4 +578,177 @@ mylib::result<gpu::ComputeOutput> Conv2dOperator::forward_device(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
+// GPU backward：3 步 dispatch（grad_input / grad_weights / grad_bias）
+mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_output) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    // 形状参数（从 forward 时缓存）
+    size_t B = cached_batch_n_ > 0 ? cached_batch_n_ : 1;
+    int OC = static_cast<int>(out_channels_);
+    int IC = static_cast<int>(in_channels_);
+    int k = static_cast<int>(kernel_size_);
+    int OH = out_h_;
+    int OW = out_w_;
+    int H = 0, W = 0;
+    // 从 cached_input_ 推算 H, W
+    if (cached_input_.ndim() == 4) {
+        H = static_cast<int>(cached_input_.dim(2));
+        W = static_cast<int>(cached_input_.dim(3));
+    } else if (cached_input_.ndim() == 3) {
+        H = static_cast<int>(cached_input_.dim(1));
+        W = static_cast<int>(cached_input_.dim(2));
+    }
+    int S = static_cast<int>(stride_);
+    int P = static_cast<int>(padding_);
+    int KK = IC * k * k;
+
+    // 上传权重、grad_output、cached_input
+    gpu::GpuTensor gpu_w, gpu_dy, gpu_x;
+    auto upload = [&](gpu::GpuTensor& gt, const Tensor& t) -> bool {
+        if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image)) return false;
+        gt.set_host(t.values(), LayoutKind::image);
+        return ctx.upload_to_gpu(gt);
+    };
+    if (!upload(gpu_w, weight_.value()) || !upload(gpu_dy, grad_output) || !upload(gpu_x, cached_input_)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 上传失败");
+    }
+
+    auto* disp = ctx.dispatcher();
+    size_t grad_input_elements = B * IC * H * W;
+
+    // Step 1: grad_input（dx = W^T * dy，融合 col2im）
+    gpu::GpuTensor gpu_dx;
+    if (!ctx.allocate_gpu_tensor(gpu_dx, grad_input_elements, LayoutKind::image)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward grad_input 分配失败");
+    }
+
+    rhi::compute_shader_config cfg1;
+    cfg1.shader_source = gpu::shaders::k_conv2d_backward_input_glsl;
+    cfg1.entry_point = "main";
+    cfg1.local_size_x = 256;
+    cfg1.name = "conv2d_backward_input";
+    cfg1.push_constants = {
+        static_cast<uint32_t>(IC), static_cast<uint32_t>(OC), static_cast<uint32_t>(k),
+        static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(KK),
+        static_cast<uint32_t>(S), static_cast<uint32_t>(P),
+        static_cast<uint32_t>(H), static_cast<uint32_t>(W)
+    };
+
+    std::vector<rhi::descriptor_binding> bindings1 = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},
+        {2, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg1) || !disp->create_and_bind_descriptor_set(bindings1)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward grad_input 着色器设置失败");
+    }
+    disp->bind_buffer(0, &gpu_w.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr1 = disp->dispatch_global(static_cast<uint32_t>(grad_input_elements), 1, 1);
+    if (!dr1.success) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward grad_input 调度失败: " + dr1.error_message);
+    }
+
+    // Step 2: grad_weights（dw = dy^T * x_im2col，融合 im2col）
+    gpu::GpuTensor gpu_dw;
+    if (!ctx.allocate_gpu_tensor(gpu_dw, OC * KK, LayoutKind::image)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward grad_weights 分配失败");
+    }
+
+    rhi::compute_shader_config cfg2;
+    cfg2.shader_source = gpu::shaders::k_conv2d_backward_weight_glsl;
+    cfg2.entry_point = "main";
+    cfg2.local_size_x = 256;
+    cfg2.name = "conv2d_backward_weight";
+    cfg2.push_constants = {
+        static_cast<uint32_t>(OC), static_cast<uint32_t>(IC), static_cast<uint32_t>(k),
+        static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(KK),
+        static_cast<uint32_t>(S), static_cast<uint32_t>(P),
+        static_cast<uint32_t>(H), static_cast<uint32_t>(W)
+    };
+
+    std::vector<rhi::descriptor_binding> bindings2 = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},
+        {2, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg2) || !disp->create_and_bind_descriptor_set(bindings2)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward grad_weights 着色器设置失败");
+    }
+    disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &gpu_dw.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr2 = disp->dispatch_global(static_cast<uint32_t>(OC * KK), 1, 1);
+    if (!dr2.success) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward grad_weights 调度失败: " + dr2.error_message);
+    }
+
+    // Step 3: grad_bias（db = sum_spatial(dy)）
+    gpu::GpuTensor gpu_db;
+    if (!ctx.allocate_gpu_tensor(gpu_db, OC, LayoutKind::image)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward grad_bias 分配失败");
+    }
+
+    rhi::compute_shader_config cfg3;
+    cfg3.shader_source = gpu::shaders::k_conv2d_backward_bias_glsl;
+    cfg3.entry_point = "main";
+    cfg3.local_size_x = 256;
+    cfg3.name = "conv2d_backward_bias";
+    cfg3.push_constants = {
+        static_cast<uint32_t>(OC), static_cast<uint32_t>(OH), static_cast<uint32_t>(OW),
+        static_cast<uint32_t>(B * OH * OW)
+    };
+
+    std::vector<rhi::descriptor_binding> bindings3 = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg3) || !disp->create_and_bind_descriptor_set(bindings3)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward grad_bias 着色器设置失败");
+    }
+    disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &gpu_db.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr3 = disp->dispatch_global(static_cast<uint32_t>(OC), 1, 1);
+    if (!dr3.success) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward grad_bias 调度失败: " + dr3.error_message);
+    }
+
+    // 下载梯度，累积到 Parameter
+    if (!ctx.download_from_gpu(gpu_dw) || !ctx.download_from_gpu(gpu_db)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 下载梯度失败");
+    }
+    core::aligned_vector<float> dw_vec(gpu_dw.host_data().begin(), gpu_dw.host_data().end());
+    core::aligned_vector<float> db_vec(gpu_db.host_data().begin(), gpu_db.host_data().end());
+    weight_.add_grad_inplace(dw_vec);
+    bias_.add_grad_inplace(db_vec);
+
+    // 下载 grad_input
+    if (!ctx.download_from_gpu(gpu_dx)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 下载 grad_input 失败");
+    }
+    Tensor result({B, static_cast<size_t>(IC), static_cast<size_t>(H), static_cast<size_t>(W)});
+    std::copy(gpu_dx.host_data().begin(), gpu_dx.host_data().end(), result.data());
+    return mylib::result<Tensor>::success(std::move(result));
+}
+
 } // namespace AI::neural_network::operators

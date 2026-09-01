@@ -81,6 +81,7 @@ public:
 protected:
     bool gpu_kernel_supported() const override;
     mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
+    mylib::result<Tensor> backward_gpu_impl(const Tensor& grad_output) override;
 
 private:
     // 分配 gamma/beta 参数并初始化 running 统计（带参构造或 setup 中调用）

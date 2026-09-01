@@ -61,6 +61,7 @@ public:
 protected:
     bool gpu_kernel_supported() const override;
     mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
+    mylib::result<Tensor> backward_gpu_impl(const Tensor& grad_output) override;
 
     // 已配置结构参数访问
     size_t in_channels() const { return in_channels_; }

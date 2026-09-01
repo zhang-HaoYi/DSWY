@@ -479,4 +479,108 @@ mylib::result<gpu::ComputeOutput> BatchNormOperator::forward_device(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
+// GPU backward：使用 batchnorm_backward shader
+mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_output) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    size_t C = num_features_;
+    size_t EC = grad_output.size();
+    size_t spatial = EC / C;
+    size_t B = 1;  // 简化：B=1
+
+    // 上传所有需要的缓冲
+    gpu::GpuTensor gpu_x, gpu_dy, gpu_gamma, gpu_mean, gpu_var;
+    auto upload = [&](gpu::GpuTensor& gt, const core::aligned_vector<float>& v) -> bool {
+        if (!ctx.allocate_gpu_tensor(gt, v.size(), LayoutKind::image)) return false;
+        gt.set_host(v, LayoutKind::image);
+        return ctx.upload_to_gpu(gt);
+    };
+    auto upload_tensor = [&](gpu::GpuTensor& gt, const Tensor& t) -> bool {
+        if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image)) return false;
+        gt.set_host(t.values(), LayoutKind::image);
+        return ctx.upload_to_gpu(gt);
+    };
+
+    if (!upload_tensor(gpu_x, cached_xhat_) || !upload_tensor(gpu_dy, grad_output) ||
+        !upload(gpu_gamma, gamma_.value().values()) ||
+        !upload(gpu_mean, running_mean_) || !upload(gpu_var, running_var_)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 上传失败");
+    }
+
+    // 分配输出
+    gpu::GpuTensor gpu_dx, gpu_dgamma, gpu_dbeta;
+    if (!ctx.allocate_gpu_tensor(gpu_dx, EC, LayoutKind::image) ||
+        !ctx.allocate_gpu_tensor(gpu_dgamma, C, LayoutKind::image) ||
+        !ctx.allocate_gpu_tensor(gpu_dbeta, C, LayoutKind::image)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 输出分配失败");
+    }
+
+    auto* disp = ctx.dispatcher();
+    uint32_t eps_bits;
+    std::memcpy(&eps_bits, &eps_, sizeof(float));
+
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = gpu::shaders::k_bn_backward_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "bn_backward";
+    cfg.push_constants = {
+        static_cast<uint32_t>(C), static_cast<uint32_t>(EC), eps_bits, static_cast<uint32_t>(spatial)
+    };
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},
+        {2, rhi::descriptor_type::storage_buffer, 1, 0},
+        {3, rhi::descriptor_type::storage_buffer, 1, 0},
+        {4, rhi::descriptor_type::storage_buffer, 1, 0},
+        {5, rhi::descriptor_type::storage_buffer, 1, 0},
+        {6, rhi::descriptor_type::storage_buffer, 1, 0},
+        {7, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward BN 着色器设置失败");
+    }
+    disp->bind_buffer(0, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &gpu_gamma.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(3, &gpu_mean.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(4, &gpu_var.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(5, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(6, &gpu_dgamma.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(7, &gpu_dbeta.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(C), 1, 1);
+    if (!dr.success) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward BN 调度失败: " + dr.error_message);
+    }
+
+    // 下载 grad_gamma/grad_beta，累积到 Parameter
+    if (!ctx.download_from_gpu(gpu_dgamma) || !ctx.download_from_gpu(gpu_dbeta)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 下载梯度失败");
+    }
+    core::aligned_vector<float> dg_vec(gpu_dgamma.host_data().begin(), gpu_dgamma.host_data().end());
+    core::aligned_vector<float> db_vec(gpu_dbeta.host_data().begin(), gpu_dbeta.host_data().end());
+    gamma_.add_grad_inplace(dg_vec);
+    beta_.add_grad_inplace(db_vec);
+
+    // 下载 grad_input
+    if (!ctx.download_from_gpu(gpu_dx)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 下载 grad_input 失败");
+    }
+    Tensor result(grad_output.shape());
+    std::copy(gpu_dx.host_data().begin(), gpu_dx.host_data().end(), result.data());
+    return mylib::result<Tensor>::success(std::move(result));
+}
+
 } // namespace AI::neural_network::operators
