@@ -283,12 +283,19 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
     // ── 复用步骤：按 DAG 拓扑执行一次前向（输入可为 [1,C,H,W] 或整批 [B,C,H,W]）──
     // device=RHI 时走 forward_device（GPU 快路径），否则走 forward（CPU）
-    // 当前实现：每层 GPU→下载→存 router（正确性优先，最少传输优化待后续）
+    // 命令批录：device=RHI 时 begin_batch → 各算子 dispatch 录制 → end_batch_submit 一次同步
     const bool use_gpu = (cfg.device == compute::compute_device::RHI);
     auto forward_once = [&](const Tensor& input_4d, std::string& out_last) -> bool {
         if (!inference_mode_) {
             dag_state_->dag->router.clear();
             dag_state_->grad_router.clear();
+        }
+        // 命令批录：开始批次录制（device=RHI 时）
+        if (use_gpu) {
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available() && ctx.dispatcher()) {
+                ctx.dispatcher()->begin_batch();
+            }
         }
         for (size_t oi = 0; oi < operators.size(); ++oi) {
             const std::string& op_name = dag_state_->dag->operator_names[oi];
@@ -360,6 +367,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             }
             dag_state_->dag->router.store(op_name, fwd.value());
         }
+        // 命令批录：提交批次（device=RHI 时一次同步）
+        if (use_gpu) {
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available() && ctx.dispatcher()) {
+                ctx.dispatcher()->end_batch_submit();
+            }
+        }
         out_last = dag_state_->dag->operator_names.back();
         return dag_state_->dag->router.has(out_last);
     };
@@ -367,6 +381,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     // ── 复用步骤：按逆拓扑执行一次反向（整批或单样本梯度，由 grad_router[终端] 决定）──
     // device=RHI 时尝试 GPU backward（仅单输入、有 backward_gpu_impl 的算子）
     auto backward_once = [&](const std::string& last_name) -> bool {
+        // 命令批录：开始反向批次录制
+        if (use_gpu) {
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available() && ctx.dispatcher()) {
+                ctx.dispatcher()->begin_batch();
+            }
+        }
         for (int oi = static_cast<int>(operators.size()) - 1; oi >= 0; --oi) {
             const std::string& op_name = dag_state_->dag->operator_names[oi];
             auto& op = operators[oi];
@@ -416,6 +437,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 } else {
                     dag_state_->grad_router.store(upstream_name, multi_bwd.value()[pi]);
                 }
+            }
+        }
+        // 命令批录：提交反向批次（device=RHI 时一次同步）
+        if (use_gpu) {
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available() && ctx.dispatcher()) {
+                ctx.dispatcher()->end_batch_submit();
             }
         }
         (void)last_name;
