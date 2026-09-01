@@ -61,7 +61,7 @@
 
 **Added**
 
-- **新增基准测试 `test_gpu_cpu_benchmark`**：真实单图检测数据集（`examples/ai_cli/tools/res/datasets/123.ndjson`，1 类），30 轮训练对比时间+loss、30 轮推理对比时间（空白模型），CPU vs OpenGL 两端；训练超参与 `test_yolov8_real_train` 对齐（0.01+warmup3+cosine↑final0.0001、输入 640）。当前 **CPU 基线**：训练 30 轮 20502ms（loss 24.36→8.68，与 real_train 一致）、推理 30 轮 10807ms（360.23ms/轮）。
+- **新增基准测试** **`test_gpu_cpu_benchmark`**：真实单图检测数据集（`examples/ai_cli/tools/res/datasets/123.ndjson`，1 类），30 轮训练对比时间+loss、30 轮推理对比时间（空白模型），CPU vs OpenGL 两端；训练超参与 `test_yolov8_real_train` 对齐（0.01+warmup3+cosine↑final0.0001、输入 640）。当前 **CPU 基线**：训练 30 轮 20502ms（loss 24.36→8.68，与 real\_train 一致）、推理 30 轮 10807ms（360.23ms/轮）。
 
 **Known (待修)**
 

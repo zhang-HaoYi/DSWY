@@ -1,0 +1,102 @@
+# YOLOv8 融合算子方案（GPU 全 DAG 贯通）
+
+> 日期：2026-09-01
+> 模块：AI/neural\_network（神经网络分支）
+> 状态：**方案已敲定**（自动推导融合 + 先主干贯通 + 前向 GPU / 反向回退 CPU），待用户确认后实施
+> 文档类型：spec（设计方案）
+
+## 0. 背景：GPU 全 DAG 崩溃问题描述
+
+对真实单图数据集跑 `test_gpu_cpu_benchmark`（device=RHI/OpenGL）时，完整 YOLOv8 DAG 走 GPU 在 dispatch 处报 `GL_INVALID_OPERATION(0x1282)` 并崩溃。
+
+**根因（结构层面）**：YOLOv8 DAG = `conv2d → batch_norm → silu`（主干反复）+ `c2f` + `sppf` + `upsample` + `concat` + `detect_head`。当前仅 **conv2d / batch\_norm** 有 GPU 核；而 **silu（独立 CPU 算子，activation GPU 核只有 relu/sigmoid/tanh/leaky）、c2f、sppf、upsample、concat、detect\_head 均未 GPU 化**。于是 GPU 路径变成「GPU conv/bn ↔ CPU silu/复合算子」每层 ping-pong：GPU conv/bn 产出 → `get_as_cpu` 批内下载（触发 `flush`）→ CPU silu → 下一 GPU conv 再上传……这些往返穿插在同一 `begin_batch` 录制中，反复切换/污染 GL pipeline 状态与 buffer 生命周期，最终 dispatch 报 0x1282 并崩溃。**关键被忽视断点：silu 是每层 conv 后必有的一环，却从未 GPU 化。**
+
+## 1. 目标
+
+让 YOLOv8 **backbone+neck 前向全程驻留 GPU**，消除 GPU↔CPU 每层往返与上述 GL 状态冲突；merge/correct 推理与训练**前向**在 GPU 上跑，使全 DAG 不再崩溃、推理时间可比。detect 末段仍转 CPU 解码（少下载）。
+
+## 2. 核心决策（已与用户敲定）
+
+| 决策点      | 结论                                                                                                                                   |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| 融合算子接入方式 | **自动推导融合**：DAGBuilder 按 `connections` 拓扑序做模式匹配，把连续 `conv2d→batch_norm→silu` 三连自动降级为单一 `conv_bn_silu` 融合算子（config 不变，符合"配置驱动、不污染结构"）。 |
+| 首轮范围     | **先主干贯通**：`CBS(ConvBnSiLU+Silu GPU 核)` + `Concat GPU` + `Upsample GPU`；C2f / SPPF / DetectHead GPU 留待后续。                             |
+| 训练反向     | **暂缓 GPU**：融合算子只做前向 GPU；反向回退到保留的 CPU 子算子链（GPU 反向见"待后续"）。                                                                             |
+
+> 自动推导可行性依据：配置内算子必须按先后顺序经 connections 构成拓扑序，`conv→bn→silu` 是"单入单出叶子链"（bn 仅一个上游 conv、一个下游 silu），模式唯一、易匹配。
+
+## 3. 融合算子设计
+
+### 3.1 自动推导（构建期 pass）
+
+- 位置：`runtime/dag_builder.cpp`（或新增独立 pass，在 `DAGBuilder::build` 内、算子实例化前）。
+
+- 判定：以拓扑序扫描，匹配 `type==conv2d → type==batch_norm → type==silu` 且均为单入单出（各自上游/下游唯一）。
+
+- 命中后：合并为单个 `conv_bn_silu` 算子节点，**保留原 conv/bn/silu 三个算子对象**（供 CPU 回退 / 反向委托），DAG connections 重连（三连的输入直连融合算子、融合算子输出接管原 silu 的下游）。
+
+### 3.2 CBS（conv\_bn\_silu）融合算子
+
+- **参数**：conv 权重 `W[OC,IC,K,K]`、bias `b[OC]`；bn `γ,β,running_mean,running_var`（训练态用 batch 统计）。
+
+- **前向公式**（推理/前向，消去 BN 到 conv）：
+  `y = σ(Wx+b )` 之后再应用 BN+SiLU 简化 —— 更稳的写法是不合并权重，shader 内分步：
+
+  1. `z[oc] = conv(x, W, b)` → 2) `z' = (z - μ[oc])·inv_std[oc]·γ[oc] + β[oc]` → 3) `y = z'·σ(z')`（SiLU/σ=sigmoid）。
+     或**权重融合**（推理态可预合成 `W'=γ/σ·W, b'= (b-μ)·γ/σ + β`）只跑一步 conv+silu。训练态因 batch 统计须分步。首版建议：shader 分步（传入 W,b,γ,β,μ,var），一个线程一个输出像素，复用 conv2d 前向思路 + BN + silu。
+
+- **shader**：独立 `cbs_shader.h`（GLSL 430，`push_constant_1_N` + `int`，batch-major `[B,C,H,W]`）。
+
+- **silu GPU 核**：给 `activation_operator`（或独立）补 `act==4`（silu/swish `x·σ(x)`），消除每层断点。
+
+### 3.3 Concat GPU 核
+
+- 沿通道维（dim=1）batch-major 拼接，多输入 → 单输出 `[B, ΣCi, H, W]`。shader 按输出 (b,c,h,w) 计算源输入索引。独立 `concat_shader.h`。
+
+- 多输入 `ComputeInput`：框架需支持多输入 GPU 前向（现有 `forward_device` 为单输入，需扩展多输入路由或作为独立算子接受 vector 输入）。
+
+### 3.4 Upsample GPU 核（最近邻×2）
+
+- `y[b,c,2*hy,2*wx] = x[b,c,hy,wx]`，每线程一个输出像素。独立 `upsample_shader.h`。
+
+## 4. 训练反向策略（暂回退 CPU）
+
+- 融合算子 `forward_device` 走 GPU 前向（含缓存该层输入，供反向）。
+
+- `backward`：委托给**保留的 CPU 子算子链**（conv→bn→silu 的 CPU backward），用融合前向缓存的输入喂给子链以得到与 GPU 前向一致的梯度。逐子 CPU 反向，保证梯度正确（数值可能与前向 GPU 有微小浮点差，阈值内）。
+
+- **已知注意**：GPU 前向与 CPU 子链反向之间的缓存一致性是实现要点；若实现过复杂，首版可退化为「训练整体仍走非融合 CPU 链」、融合算子仅用于**推理** GPU 前向——二选一，实施时先保正确。
+
+## 5. 接入 / CMake
+
+- 新算子类 `operators::ConvBnSiluOperator`（复合 `GpuOperator`）+ `ConcatGpuOperator` / `UpsampleGpuOperator`，注册进 `operator_registry`；shader 独立成 `gpu/shaders/{cbs,concat,upsample}_shader.h`。
+
+- 自动推导 pass 输出 `resolved_config` 传入 `DAGBuilder`；CMake `mylib_ai_neural_network` 源列表加入新算子/shader（头为主，源若有则登记）。
+
+## 6. 风险与回退
+
+| 风险                     | 缓解                                                                |
+| ---------------------- | ----------------------------------------------------------------- |
+| 自动匹配误伤无关三连             | 仅对单入单出叶子链、类型精确匹配；保留原算子可回退                                         |
+| GPU 前向 / CPU 反向缓存不一致   | 融合 forward 显式缓存输入；不达标则训练整体退回非融合 CPU                               |
+| 多输入 GPU 前向（Concat）框架缺失 | 现有 `forward_device` 为单输入；Concat 的 GPU 多输入需扩路由或单独多输入接口             |
+| 训练损失基线漂移               | 训练路径保持 CPU 基线（24.36→8.68），融合只加速前向；回归用 `test_yolov8_real_train` 复核 |
+
+## 7. 待后续
+
+- C2f / SPPF GPU 融合（含内部 conv/bn/silu + maxpool + concat + shortcut）
+
+- DetectHead GPU 解码
+
+- 融合算子 GPU backward（训练全 GPU，消除 CPU 反向回退）
+
+- DX12 HLSL 补齐融合算子
+
+## 8. 验收
+
+- `test_gpu_cpu_benchmark` GPU 端从"待修跳过"改为可运行：全 DAG 不再报 `0x1282`/崩溃，推理时间可测。
+
+- 前向数值对拍：融合 DAG vs 非融合 DAG 输出 `max_diff < 阈值`；
+
+- `test_yolov8_real_train` CPU 基线不漂移（24.36→8.68）；推理（融合 GPU）与 CPU 结果一致。
+
