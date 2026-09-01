@@ -185,9 +185,15 @@ mylib::result<void> InferenceEngine::load(const std::string& path) {
 }
 
 void InferenceEngine::set_training(bool training) {
+    // 线性链算子（含 BatchNorm 与融合算子）
     for (auto& op : ops_) {
-        if (auto* b = dynamic_cast<operators::BatchNormOperator*>(op.get())) {
-            b->set_training(training);
+        if (op) op->set_training(training);
+    }
+    // DAG 模式算子（含融合算子及其子 bn）：逐算子级联训练/推理态。
+    // 推理态置 false 后，BatchNorm 用 running 统计，融合算子走推理融合分支。
+    if (dag_state_ && dag_state_->dag) {
+        for (auto& op : dag_state_->dag->operators) {
+            if (op) op->set_training(training);
         }
     }
 }

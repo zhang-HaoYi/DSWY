@@ -16,6 +16,7 @@
 8. **内存对齐**：运行时动态对齐分配器，根据 CPU 指令集自动选择 64B/32B/16B 对齐
 9. **可视化辅助**：`batch_visualizer` 配置驱动的训练批预览，非图片数据集安全跳过
 10. **val/test 评估去特化**：loss 评估走 Dataset 基类统一 `indices_by_split` 接口（no\_grad 纯推理取 val\_loss/test\_loss，不 backward、不更新参数），可视化保留在 image 数据集（`DetectDataset` 分支）
+11. **融合算子 + DAG 自动推导**：新增 `ConvBnSiLUOperator`（推理态把 conv2d→bn→silu 折叠为单 pass 融合 forward，训练态走子链/反向委托子链）；`dag_builder` 提供 `fuse_conv_bn_silu` 自动推导 pass，`build()` 把单入单出叶子链 `conv2d→batch_norm→silu` 自动折叠为单一融合节点（不改变用户配置自动生效）
 
 ## 目录结构
 
@@ -50,6 +51,7 @@ neural_network/
 │   ├── composite_operator.h # 复合算子基类（子算子链管理）
 │   ├── c2f_operator.h      # YOLOv8 C2f 复合算子（forward/backward 整批 4D）
 │   ├── sppf_operator.h     # YOLOv8 SPPF 复合算子（空间金字塔池化 - Fast；整批 4D 反向缓存）
+│   ├── conv_bn_silu_operator.h # 融合算子（推理态 conv→bn→silu 单 pass 融合 forward，训练态走子链）
 │   └── detect_head_operator.h # YOLOv8 检测头（cls + reg 1x1 Conv2d；strides/block_order 配置化，整批 4D 前向 + backward_multi 重写）
 ├── builder/                # 网络构建器
 │   └── network_builder.h   # 配置驱动的网络构建
@@ -101,6 +103,17 @@ neural_network/
 - **接口**：`wait()` 阻塞至全部节点完成；新增 `last_error()` 返回最近一次执行的首个错误；异常在节点回调内捕获不崩溃。
 
 实现参考了旧 `dag_scheduler` 的非阻塞 Continuation 算法但独立实现，不依赖旧分支 `bitmap_manager`。配套测试见 [08\_runtime.md](08_runtime.md)，`test_runtime_scheduler` 共 23 项全绿。
+
+## 融合算子（conv→bn→silu）
+
+为降低推理期 kernel launch 与中间张量开销，新增 YOLOv8 融合算子：
+
+- **`ConvBnSiLUOperator`**（`operators/conv_bn_silu_operator.{h,cpp}`，`type()=="conv_bn_silu"`，继承 `CompositeOperator`）：推理态把 `conv2d→bn→silu` 折叠为单 pass 融合 forward——把 BN 变换 `(x-μ)/√(σ²+ε)·γ+β` 预折叠进卷积权重/偏置形成 `w'/b'`，一次卷积遍历直接输出 `SiLU(w'·x+b')`；训练态走子链逐算子 forward/backward、反向委托子链，数值与原子链一致。`batch_norm_operator.h` 暴露 `eps()/momentum()` getter 供折叠。
+- **自动推导 pass `fuse_conv_bn_silu`**（`runtime/dag_builder.cpp`）：`build()` 入口自动检测单入单出的叶子链 `conv2d→batch_norm→silu` 并将其折叠为单一 `conv_bn_silu` 节点，`try_setup` 分支支持其建链；用户配置无需改动，`"conv_bn_silu"`（layout image）已登记进 `builtin_registry`。
+- **推理态级联**：`inference_engine::set_training` 遍历全部算子（线性链 + `dag_state_`）级联训练/推理态，使 DAG 推理走 BN running 统计并真正进入融合分支。
+- **测试**：`test_conv_bn_silu_fusion` 3 用例全 PASS（推理融合与原子链对拍、训练路径与子链一致、DAG 自动折叠）。
+
+详见方案 [2026-09-01-yolov8-fused-operators.md](../../../compose/specs/2026-09-01-yolov8-fused-operators.md)。
 
 ## GEMM 运行时路由与内存对齐
 
@@ -382,5 +395,6 @@ cmake --build build --config Release --target test_assigner        # 目标分�
 cmake --build build --config Release --target test_yolov8_loss     # YOLOv8 损失
 cmake --build build --config Release --target test_yolov8_real_train  # 真实训练
 cmake --build build --config Release --target test_yolov8_batch_train  # 整批 [B,C,H,W] 训练（Phase4）
+cmake --build build --config Release --target test_conv_bn_silu_fusion  # 融合算子（推理对拍/训练一致/DAG 自动折叠）
 ```
 

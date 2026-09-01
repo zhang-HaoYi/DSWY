@@ -9,7 +9,8 @@
 - **注册根治**：`ensure_built_in_registered()` 幂等入口，ConfigParser 自动触发，消除 45+ 处 `force_register()` 冗余
 - **CMake 拆分**：`mylib_ai_neural_network` 独立目标，与 LLM 客户端（`mylib_ai_client`）解耦
 - **注册表**：基于 `runtime::TypeRegistry` 的算子/损失/优化器/分配器动态注册
-- **算子**：13 种已注册（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）
+- **算子**：13 种已注册（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）+ 自动推导融合算子 `conv_bn_silu`（推理态 conv→bn→silu 单 pass 融合）
+- **DAG 自动推导**：`dag_builder` 的 `fuse_conv_bn_silu` pass 在 `build()` 把单入单出叶子链 `conv2d→batch_norm→silu` 自动折叠为单一 `conv_bn_silu` 节点（配置无需改动、自动生效）
 - **损失函数**：MSE/CrossEntropy/BinaryCrossEntropy/Focal/Huber/CIoU/DFL/Yolov8Loss（联合）
 - **DAG 构建器**：从配置的 connections 构建拓扑序 + 张量路由表
 - **DAGTrainer**：按 DAG 拓扑执行前向/反向，支持 skip connection 多输入；检测损失（yolov8）走整批 [B,C,H,W] 一次前向（标准 BN 语义）+ 逐样本损失/梯度切片 + 整批一次反向（Phase4 批化）；val/test 纯推理评估（no_grad `forward_impl_` + `evaluate_loss` 取 val_loss/test_loss，索引走 Dataset 基类统一 `indices_by_split`，空则回退 train）
@@ -67,6 +68,7 @@ AI/neural_network/
 │   ├── composite_operator.h     # 复合算子基类
 │   ├── c2f_operator.h           # YOLOv8 C2f（分支拓扑 backward）
 │   ├── sppf_operator.h          # YOLOv8 SPPF（4路分支 backward）
+│   ├── conv_bn_silu_operator.h  # 融合算子（推理态 conv→bn→silu 单 pass 融合，训练态走子链/反向委托）
 │   └── detect_head_operator.h   # YOLOv8 检测头（DFL decode + NMS）
 ├── loss/
 │   └── yolov8_loss.h            # YOLOv8 联合损失（CIoU+BCE+DFL + format_loss）
@@ -120,6 +122,17 @@ AI/neural_network/
 - **待续**：推理引擎 GPU 路径"每层上传+下载、无批录"的少传输优化；C2f/SPPF/DetectHead 复合算子 GPU 化；DX12 HLSL 补齐；大图保护（按算子整轮预算 + image 独立阈值）落地
 
 详见设计 spec：`docs/compose/specs/2026-09-01-neural-network-gpu-operators.md`。
+
+## 融合算子（conv→bn→silu，2026-09-01）
+
+降低推理期 kernel launch 与中间张量开销的算子级融合：
+
+- **`ConvBnSiLUOperator`**（`operators/conv_bn_silu_operator.{h,cpp}`，`type()=="conv_bn_silu"`，继承 `CompositeOperator`）：推理态把 BN 变换折叠进卷积权重/偏置（`w'=γw/√(σ²+ε)`、`b'=γ(b−μ)/√(σ²+ε)+β`）后单 pass 卷积遍历直接输出 `SiLU(w'·x+b')`；训练态走子链逐算子 forward/backward、反向委托子链，数值与原子链一致。`batch_norm_operator.h` 新增 `eps()/momentum()` getter 供折叠。
+- **自动推导**：`runtime/dag_builder.cpp` 新增 `fuse_conv_bn_silu` pass，`build()` 把单入单出叶子链 `conv2d→batch_norm→silu` 自动折叠为单一 `conv_bn_silu` 节点（用户配置无需改动）；`"conv_bn_silu"`（layout image）登记进 `builtin_registry`。
+- **推理态级联**：`inference_engine::set_training` 遍历全部算子（线性链 + `dag_state_`）级联态，使 DAG 推理走 BN running 统计并触发融合分支。
+- **测试**：`test_conv_bn_silu_fusion` 3 用例全 PASS（推理对拍 / 训练一致 / DAG 自动折叠）。
+
+方案见 [2026-09-01-yolov8-fused-operators.md](../../../docs/compose/specs/2026-09-01-yolov8-fused-operators.md)。
 
 ## GEMM 架构
 
@@ -217,4 +230,5 @@ cmake --build build --config Debug --target test_assigner
 cmake --build build --config Debug --target test_yolov8_loss
 cmake --build build --config Debug --target test_yolov8_real_train
 cmake --build build --config Debug --target test_yolov8_batch_train
+cmake --build build --config Debug --target test_conv_bn_silu_fusion
 ```

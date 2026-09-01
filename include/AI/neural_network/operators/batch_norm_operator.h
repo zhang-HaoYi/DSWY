@@ -38,6 +38,10 @@ public:
     void set_training(bool training) override { training_ = training; }
     bool training() const { return training_; }
 
+    // 数值稳定项 / 动量访问（融合算子与外部需复现 BN 的归一化尺度时使用）
+    float eps() const { return eps_; }
+    float momentum() const { return momentum_; }
+
     // 运行统计访问：供推理复现（从训练链拷贝 running 均值/方差后切换推理态）
     const core::aligned_vector<float>& running_mean() const { return running_mean_; }
     const core::aligned_vector<float>& running_var() const { return running_var_; }

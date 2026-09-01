@@ -20,6 +20,7 @@
 | `concat` | 通道拼接（多输入） | dim |
 | `c2f` | YOLOv8 C2f 复合算子 | in_channels, out_channels, n, shortcut |
 | `sppf` | YOLOv8 SPPF 复合算子 | in_channels, out_channels, kernel_size |
+| `conv_bn_silu` | 融合算子（推理态 conv→bn→silu 单 pass 融合，训练态走子链） | 自动推导生成，无需手写配置 |
 | `detect_head` | YOLOv8 检测头 | in_channels_list, num_classes, reg_max |
 
 ## 卷积算子 (Conv2dOperator)
@@ -489,6 +490,49 @@ private:
 x0 = cv1(input)
 x1 = mp1(x0), x2 = mp2(x1), x3 = mp3(x2)
 output = cv2(cat([x0, x1, x2, x3]))
+```
+
+## 融合算子 (ConvBnSiLUOperator)
+
+YOLOv8 推理优化融合算子，把 `conv2d → batch_norm → silu` 三连折叠为单 pass 融合 forward。训练态走子链逐算子、反向委托子链，数值与原子链严格一致。
+
+> 注：此算子**不通过配置手写生成**，由 `DAGBuilder::build()` 自动推导 pass `fuse_conv_bn_silu` 检测单入单出的叶子链 `conv2d→batch_norm→silu` 折叠而来，用户配置无需改动。`"conv_bn_silu"` 已登记进 `builtin_registry`（layout=image）。
+
+### 参数
+
+无独立参数；其子算子为自动推导时保留的 conv / bn / silu 配置，`type()` 返回 `"conv_bn_silu"`。
+
+### 推理态融合逻辑
+
+把 BN 变换 `y = γ·(x−μ)/√(σ²+ε) + β` 折叠进卷积权重/偏置得到 `w' = γ·w/√(σ²+ε)`、`b' = γ·(b−μ)/√(σ²+ε) + β`，一次卷积遍历叠加偏置后直接施加 SiLU：`out = silu(conv_w'(x) + b')`。单 pass 遍历即得到已过 SiLU 的输出，省去中间 BN 张量与额外激活 kernel。
+
+### 使用 / 自动触发
+
+```cpp
+// 正常构建 conv→bn→silu 的 triples，build() 会自动折叠为 conv_bn_silu 节点
+auto cfg = builder::ConfigParser::parse(yolov8_or_cnn_json).value();
+training::DAGTrainer trainer;
+trainer.build(cfg);   // 内部自动执行 fuse_conv_bn_silu pass
+```
+
+推理态需经 `InferenceEngine::set_training(false)`（现遍历线性链 + `dag_state_` 全部算子级联）进入 BN running 统计并触发融合分支。
+
+### 实现
+
+```cpp
+class ConvBnSiLUOperator : public CompositeOperator {
+public:
+    // setup 时构建 conv → bn → silu 子链
+    mylib::result<void> setup(const OperatorConfig& config);
+
+    // 训练态：走子链顺序 forward（数值与原子链一致）
+    mylib::result<Tensor> forward(const Tensor& input) override;
+    // 推理态：单 pass 融合 forward（BN 折叠进卷积 + 内联 SiLU）
+    // 反向委托子链逆序 backward
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+
+    std::string type() const override { return "conv_bn_silu"; }
+};
 ```
 
 ## YOLOv8 检测头 (DetectHeadOperator)

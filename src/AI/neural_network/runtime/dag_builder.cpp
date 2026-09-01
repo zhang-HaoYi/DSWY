@@ -22,6 +22,7 @@
 #include "AI/neural_network/operators/sppf_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
 #include "AI/neural_network/operators/concat_operator.h"
+#include "AI/neural_network/operators/conv_bn_silu_operator.h"
 
 #include <queue>
 #include <set>
@@ -64,8 +65,91 @@ mylib::result<void> try_setup_operator(
     if (auto* detect = dynamic_cast<operators::DetectHeadOperator*>(op.get())) {
         return detect->setup(config);
     }
+    if (auto* cbs = dynamic_cast<operators::ConvBnSiLUOperator*>(op.get())) {
+        return cbs->setup(config);
+    }
     // Silu, Concat, Upsample, Pooling, Activation 等无需 setup
     return mylib::result<void>::success();
+}
+
+/**
+ * @brief 自动推导融合 pass：将首尾相连的 conv2d→batch_norm→silu 三连折叠为 conv_bn_silu
+ *
+ * 判定条件（防误伤）：
+ * - conv 唯一后继为 batch_norm；bn 唯一前驱为 conv、唯一后继为 silu；silu 唯一前驱为 bn
+ * - 即"无分支的叶子链"：组内 bn/silu 均单前驱单后驱，融合输出无缝接管 silu 的全部下游
+ *
+ * 非融合算子（独立 bn/silu/其它块）一律不动；被折叠的 conv/bn/silu 原子算子仍由融合算子以
+ * 子算子持有（可回退、可用于反向委托）。仅在该 DAG 实例内做图折叠，config 结构不污染。
+ */
+NetworkConfig fuse_conv_bn_silu(const NetworkConfig& config) {
+    // 邻接表（from→tos）与前驱表（to→froms）
+    std::map<std::string, std::set<std::string>> succ, pred;
+    for (const auto& c : config.connections) {
+        succ[c.from].insert(c.to);
+        pred[c.to].insert(c.from);
+    }
+    std::map<std::string, std::string> type_of;
+    for (const auto& op : config.operators) {
+        if (!op.name.empty()) type_of[op.name] = op.type;
+    }
+
+    std::set<std::string> removed;  // 被融合移除的 bn/silu 名字
+    std::vector<OperatorConfig> new_ops = config.operators;
+    std::vector<Connection> new_conn = config.connections;
+
+    for (const auto& op : config.operators) {
+        const std::string& cname = op.name;
+        if (cname.empty() || type_of[cname] != "conv2d" || removed.count(cname)) continue;
+
+        // conv 后继唯一为 batch_norm
+        const auto& sc = succ[cname];
+        if (sc.size() != 1) continue;
+        const std::string bname = *sc.begin();
+        if (removed.count(bname) || type_of[bname] != "batch_norm") continue;
+        // bn 前驱唯一为 conv
+        if (pred[bname].size() != 1 || pred[bname].count(cname) != 1) continue;
+        // bn 后继唯一为 silu
+        const auto& sb = succ[bname];
+        if (sb.size() != 1) continue;
+        const std::string sname = *sb.begin();
+        if (removed.count(sname) || type_of[sname] != "silu") continue;
+        // silu 前驱唯一为 bn
+        if (pred[sname].size() != 1 || pred[sname].count(bname) != 1) continue;
+
+        // 命中三连：融合
+        removed.insert(bname);
+        removed.insert(sname);
+        for (auto& o : new_ops) {
+            if (o.name == cname) o.type = "conv_bn_silu";  // 节点名保持 conv，持有子算子
+        }
+        // 重连：删 conv→bn、bn→silu；silu 的下游改指向融合节点（conv 名）
+        std::vector<Connection> keep;
+        keep.reserve(new_conn.size());
+        for (auto& c : new_conn) {
+            if (c.to == bname || c.from == bname) continue;  // conv→bn 与 bn→silu
+            if (c.from == sname) {                            // silu→下游 → 融合节点→下游
+                Connection n = c;
+                n.from = cname;
+                keep.push_back(std::move(n));
+                continue;
+            }
+            keep.push_back(std::move(c));
+        }
+        new_conn = std::move(keep);
+    }
+
+    // 移除被融合的 bn/silu 算子配置
+    std::vector<OperatorConfig> ops2;
+    ops2.reserve(new_ops.size());
+    for (auto& o : new_ops) {
+        if (!removed.count(o.name)) ops2.push_back(std::move(o));
+    }
+
+    NetworkConfig out = config;
+    out.operators = std::move(ops2);
+    out.connections = std::move(new_conn);
+    return out;
 }
 
 } // anonymous namespace
@@ -193,8 +277,11 @@ mylib::result<std::vector<std::string>> DAGBuilder::topological_sort(
 mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
     const NetworkConfig& config)
 {
+    // ── Step 0: 自动推导融合 pass（conv2d→bn→silu 三连 → conv_bn_silu）──
+    const NetworkConfig cfg = fuse_conv_bn_silu(config);
+
     // ── Step 1: 拓扑排序 ──
-    auto sort_result = topological_sort(config.operators, config.connections);
+    auto sort_result = topological_sort(cfg.operators, cfg.connections);
     if (!sort_result.ok()) {
         return mylib::result<std::unique_ptr<DAGBuildResult>>::failure(
             sort_result.error(), sort_result.message());
@@ -203,7 +290,7 @@ mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
 
     // 构建 算子名 → 配置 的映射
     std::map<std::string, const OperatorConfig*> name_to_config;
-    for (const auto& op : config.operators) {
+    for (const auto& op : cfg.operators) {
         if (!op.name.empty()) {
             name_to_config[op.name] = &op;
         }
@@ -267,7 +354,7 @@ mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
             }
         }
 
-        for (const auto& conn : config.connections) {
+        for (const auto& conn : cfg.connections) {
             auto from_it = node_layouts.find(conn.from);
             auto to_it = node_layouts.find(conn.to);
             if (from_it != node_layouts.end() && to_it != node_layouts.end()) {
@@ -291,7 +378,7 @@ mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
         auto op = result->operators[i];
 
         // 获取该算子的所有输入依赖名称
-        auto deps = get_dependencies(node_name, config.connections);
+        auto deps = get_dependencies(node_name, cfg.connections);
 
         // 添加依赖节点索引
         for (const auto& dep_name : deps) {

@@ -9,7 +9,24 @@
 
 ## \[Unreleased] - 2026-09-01
 
-### 🚀 neural\_network：GPU 算子全量 forward + 端到端训练接入
+### 🔀 neural_network：YOLOv8 融合算子 ConvBnSiLU + DAG 自动推导（CPU 首轮）
+
+**Added**
+
+- **融合算子 `ConvBnSiLUOperator`**（`include/AI/neural_network/operators/conv_bn_silu_operator.{h}` + `src/.../conv_bn_silu_operator.cpp`）：继承 `CompositeOperator`，`type()=="conv_bn_silu"`。推理态将 `conv→bn→silu` 三连折叠为**单 pass 融合 forward**（卷积直接乘 BN 折叠权重/偏置并内联乘法，一次遍历输出已过 SiLU）；训练态走子链逐算子 forward/backward、反向委托子链，数值与原子链严格一致
+- **DAG 自动推导 pass `fuse_conv_bn_silu`**（`src/AI/neural_network/runtime/dag_builder.cpp`）：`build()` 入口自动检测 `conv2d→batch_norm→silu` 三连（单入单出叶子链），折叠为单一 `conv_bn_silu` 节点；`try_setup` 分支支持 `conv_bn_silu` 建链
+- **注册**（`registry/builtin_registry.cpp`）：`register_operator` 注册 `"conv_bn_silu"`（layout=image），ConfigParser 自动触发即用
+- **测试** `tests/ai/neural_network/test_conv_bn_silu_fusion.cpp`（3 用例全 PASS）：①推理融合与原子链对拍；②训练路径与子链结果一致；③DAG 自动折叠生成融合算子。CMake 新增 target `test_conv_bn_silu_fusion`
+
+**Changed**
+
+- `include/AI/neural_network/operators/batch_norm_operator.h`：新增 public `eps()` / `momentum()` getter，供融合算子读取 BN 数值配置折叠权重
+- `src/AI/neural_network/inference/inference_engine.cpp`：`set_training` 改为**遍历全部算子**（线性链算子 + `dag_state_` 各节点算子）级联训练/推理态——含融合算子与其子 bn，使 DAG 推理走 running 统计并真正进入推理融合分支
+- `src/AI/neural_network/CMakeLists.txt`：源文件增加 `operators/conv_bn_silu_operator.cpp`
+
+**参考**：方案文档 `docs/compose/specs/2026-09-01-yolov8-fused-operators.md`。
+
+### 🚀 neural_network：GPU 算子全量 forward + 端到端训练接入
 
 **Added**
 

@@ -44,6 +44,7 @@ set(AI_NEURAL_NETWORK_SOURCES
     operators/upsample_operator.cpp
     operators/concat_operator.cpp
     operators/composite_operator.cpp
+    operators/conv_bn_silu_operator.cpp
     operators/c2f_operator.cpp
     operators/sppf_operator.cpp
     operators/detect_head_operator.cpp

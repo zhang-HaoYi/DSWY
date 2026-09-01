@@ -418,6 +418,16 @@ target_compile_options(test_gpu_dense PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>
 add_test(NAME test_gpu_dense COMMAND test_gpu_dense)
 
 # ------------------------------------------------------------------------------
+# Conv+BN+SiLU 融合算子 + 自动推导对拍测试（推理融合 vs 原子链、训练路径、DAG折叠）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_conv_bn_silu_fusion
+    SOURCES test_conv_bn_silu_fusion.cpp
+    DEPENDS ai_neural_network debug_test
+)
+add_test(NAME test_conv_bn_silu_fusion COMMAND test_conv_bn_silu_fusion)
+
+# ------------------------------------------------------------------------------
 # 批归一化算子 GPU/CPU 数值对拍
 # ------------------------------------------------------------------------------
 mylib_add_executable(

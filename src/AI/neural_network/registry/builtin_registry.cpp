@@ -22,6 +22,7 @@
 #include "AI/neural_network/operators/c2f_operator.h"
 #include "AI/neural_network/operators/sppf_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
+#include "AI/neural_network/operators/conv_bn_silu_operator.h"
 
 // 损失函数头文件
 #include "AI/neural_network/registry/loss_operators.h"
@@ -87,6 +88,11 @@ void ensure_built_in_registered() {
             LayoutKind::image);
         OperatorRegistry::register_operator("detect_head",
             []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::DetectHeadOperator>(); },
+            LayoutKind::image);
+
+        // 融合算子：推理态 conv→bn+silu 单算子，训练态走内部子链
+        OperatorRegistry::register_operator("conv_bn_silu",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::ConvBnSiLUOperator>(); },
             LayoutKind::image);
 
         // ── 内置损失函数注册 ──
