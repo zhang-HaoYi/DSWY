@@ -42,11 +42,12 @@ AI/neural_network/
 │   ├── compute_io.h             # 设备感知 IO（ComputeInput/ComputeOutput）
 │   ├── gpu_operator.h           # GPU 算子基类（forward_device + backward_device + 内嵌分发）
 │   └── shaders/                 # GLSL 430 compute shader（独立文件，不写入弃用 compute_shader.h）
-│       ├── elementwise_shader.h # 激活 forward + backward
+│       ├── elementwise_shader.h # 激活 forward + backward（含 silu 前/反向）
 │       ├── pooling_shader.h     # 池化 2×2 forward
 │       ├── dense_shader.h       # 全连接 forward + backward（4 shader）
 │       ├── batch_norm_shader.h  # BN stats + output + backward（3 shader）
-│       └── conv2d_shader.h      # 卷积 forward + backward（4 shader）
+│       ├── conv2d_shader.h      # 卷积 forward + backward（4 shader）
+│       └── cbs_shader.h         # 融合算子推理态 Conv+BN(预折)+SiLU 单 pass forward
 ├── basic/
 │   ├── parameter.h              # 可训练参数容器（权重 + 梯度）
 │   └── basic_network.h          # 基础网络实现
@@ -61,14 +62,14 @@ AI/neural_network/
 │   ├── batch_norm_operator.h    # 批归一化（3D/2D 自适应 + GPU forward/backward）
 │   ├── dense_operator.h         # 全连接（GPU forward/backward）
 │   ├── activation_operator.h    # ReLU/Sigmoid/Tanh/LeakyReLU（GPU forward/backward）
-│   ├── silu_operator.h          # SiLU（YOLOv8 backbone 用）
+│   ├── silu_operator.h          # SiLU（YOLOv8 backbone 用；GPU forward/backward）
 │   ├── pooling_operator.h       # MaxPool/AvgPool（GPU forward）
 │   ├── upsample_operator.h      # 上采样（nearest/bilinear）
 │   ├── concat_operator.h        # 通道拼接（多输入 forward_multi/backward_multi）
 │   ├── composite_operator.h     # 复合算子基类
 │   ├── c2f_operator.h           # YOLOv8 C2f（分支拓扑 backward）
 │   ├── sppf_operator.h          # YOLOv8 SPPF（4路分支 backward）
-│   ├── conv_bn_silu_operator.h  # 融合算子（推理态 conv→bn→silu 单 pass 融合，训练态走子链/反向委托）
+│   ├── conv_bn_silu_operator.h  # 融合算子（推理态 conv→bn→silu 单 pass 融合 + CBS GPU；训练态走子链 forward_device 委托/反向委托）
 │   └── detect_head_operator.h   # YOLOv8 检测头（DFL decode + NMS）
 ├── loss/
 │   └── yolov8_loss.h            # YOLOv8 联合损失（CIoU+BCE+DFL + format_loss）
@@ -110,10 +111,12 @@ AI/neural_network/
 - **设备接入**：计算设备只入训练/推理结构体（`TrainConfig.device`、`InferenceEngine::set_device`），不进入 NetworkConfig；`dag_trainer`/`inference_engine` 下发设备到算子
 - **已 GPU 化（forward + backward）**：
   - 激活算子（ReLU/Sigmoid/Tanh/LeakyReLU）— `elementwise_shader.h`（forward + backward）
+  - **SiLU（YOLOv8 backbone 用）— `elementwise_shader.h`（forward + backward，前向 `y=x·σ(x)`、反向 `dX=dY·(σ+x·σ·(1−σ))`，提交 964de7b）**
   - Pooling（Max/Avg，限 2×2/stride2/偶数 H/W，否则回退 CPU）— `pooling_shader.h`（forward）
   - Dense 全连接 — `dense_shader.h`（forward + grad_input/grad_weights/grad_bias）
   - BatchNorm 批归一化 — `batch_norm_shader.h`（batch_stats_forward + bn_output + backward）
   - Conv2d 卷积 — `conv2d_shader.h`（forward direct + grad_input/grad_weights/grad_bias）
+  - **融合算子（CBS）推理态 — `cbs_shader.h`（BN 权重预合成 + Conv+SiLU 单 pass，提交 964de7b）**
 - **端到端接入**：`DAGTrainer::forward_once` 与 `InferenceEngine::forward`/`execute_dag_forward_` 在 device=RHI 时逐层调 `forward_device`；`DAGTrainer::backward_once` 在 device=RHI 时尝试 GPU backward（激活/Dense/Conv2d/BN），失败自动回退 CPU
 - **最少传输架构**：TensorRouter 支持 ComputeOutput（GPU/CPU 混合），GPU 链内数据常驻显存，仅跨设备边界传输（GPU→GPU 零传输、CPU→GPU 1 次上传、GPU→CPU 1 次下载）
 - **GLSL 约束**：`【约束】uniform必须命名为push_constant_1_N，全部为int类型`（旧框架硬约束）
@@ -127,7 +130,7 @@ AI/neural_network/
 - **单输入非 source 算子**：本层走 GPU 时，前层有 ComputeOutput 且有 GPU 数据则 `from_gpu` 零传输共享、前层仅 CPU 则 `from_cpu` 本层自上传、否则 `from_cpu`；GPU 成功 `store_compute` 保留 GPU；本层不支持 GPU 或 GPU 失败则 `get_as_cpu` 自动下载前层 GPU 再走 CPU forward。
 - **多输入算子**（Concat/DetectHead）：由 `router.get_multi(deps)`（只读 CPU `tensors_`，上游为 GPU 时取空）改为逐个 `router.get_as_cpu(deps)` 后层自下载。
 - **验证**：`test_gpu_cpu_benchmark` 推理端放开"GPU 全 DAG 待修"guard，`run_infer_bench` 捕获末轮输出、`inference_30_rounds_cpu_vs_opengl` 新增 GPU/CPU 数值对拍断言（`max_diff < 5e-2`）。实测 GPU 推理 30 轮跑通不再 `GL_INVALID_OPERATION`；GPU/CPU 输出 `max_diff=0.000000` 完全一致；GPU/CPU 推理时间比 1.01x（仅修正正确性/最少传输，GPU 化性能推进仍待办）。训练端 `train_30_epochs_cpu_vs_opengl` 仍保留"GPU 全 DAG 待修"跳过 guard，本文未涉及训练 GPU 化。
-- **待续**：命令批录式"少传输"深度优化（当前推理混合路径已落地，但尚未命令批录）；DAGTrainer 训练端 GPU 全 DAG；C2f/SPPF/DetectHead 复合算子 GPU 化；DX12 HLSL 补齐；大图保护（按算子整轮预算 + image 独立阈值）落地
+- **待续**：命令批录式"少传输"深度优化（当前推理混合路径已落地，但尚未命令批录）；**DAGTrainer 训练端 GPU 全 DAG**（推理融合 CBS GPU 已生效，训练态子链前向在跑，但训练 loss=0——反向/梯度贯通未达，见下"融合算子 GPU 接入"）；C2f/SPPF/DetectHead 复合算子 GPU 化；DX12 HLSL 补齐 CBS/silu；大图保护（按算子整轮预算 + image 独立阈值）落地
 
 详见设计 spec：`docs/compose/specs/2026-09-01-neural-network-gpu-operators.md`。
 
@@ -139,6 +142,18 @@ AI/neural_network/
 - **自动推导**：`runtime/dag_builder.cpp` 新增 `fuse_conv_bn_silu` pass，`build()` 把单入单出叶子链 `conv2d→batch_norm→silu` 自动折叠为单一 `conv_bn_silu` 节点（用户配置无需改动）；`"conv_bn_silu"`（layout image）登记进 `builtin_registry`。
 - **推理态级联**：`inference_engine::set_training` 遍历全部算子（线性链 + `dag_state_`）级联态，使 DAG 推理走 BN running 统计并触发融合分支。
 - **测试**：`test_conv_bn_silu_fusion` 3 用例全 PASS（推理对拍 / 训练一致 / DAG 自动折叠）。
+
+### 融合算子 GPU 接入（提交 964de7b，2026-09-01）
+
+`ConvBnSiLUOperator` 多继承 `gpu::GpuOperator` 接入 GPU：
+
+- **silu GPU 核**：`SiluOperator` 多继承 `OperatorBase + gpu::GpuOperator`，`supports_gpu()=true`、`gpu_kernel_supported()=true`，实现 `forward_device`（forward + backward，仿 activation 样板）；elementwise shader 增 silu 前/反向 GLSL——消除每层 conv 后 silu 断点。
+- **训练态** `forward_device → training_gpu_forward()`：逐子算子（conv2d/batch_norm/silu）调 `forward_device` 委托各自 GPU 核（设备一致性 + 最少传输，后层自管理）；GPU 失败回退 CPU。
+- **推理态** `forward_device → run_gpu_forward() → forward_gpu_impl()`：BN 权重预合成（`W'=γ·inv_std·W`、`b'=γ·inv_std·(b−μ)+β`）+ 单一 `cbs_shader.h`（每线程一个输出像素，`glDispatchCompute(OW, OH, B*OC)`）；GPU 失败回退 CPU。
+- **conv2d 访问器**：`conv2d_operator.h` 新增 `get_in/out_channels_kernel_size_stride_padding` 公开结构访问器，供 CBS 预合成读取卷积结构参数。
+- **dispatch 观测**：`rhi/compute_shader.h` 的 `compute_shader_dispatcher` 增线程安全 dispatch 计数（`dispatch_count()/reset_dispatch_count()`），`test_gpu_cpu_benchmark` 打印 "GPU 真实 dispatch 次数"（`TrainBench/InferBench.dispatches_gpu`）——判别 GPU 算子真实分发 vs CPU 回退。
+- **实测（如实）**：推理端 GPU dispatch 0→16（CBS 等 GPU 核真实运行）、GPU/CPU 输出一致（推理用例 PASSED）——**推理融合 CBS GPU 已生效**；训练端 GPU dispatch 非 0（conv2d_forward/bn_stats_forward/bn_output/silu_forward 子链在跑）但**训练端 GPU 全 DAG 尚未达成**（遗留①GL batch 录制 0x1282、遗留②训练 loss=0 反向未贯通）。
+- **误报纠正**：此前曾称"训练端 GPU 全 DAG 验收达成"——错误（当时 dispatch=0、纯 CPU 回退，"GPU 可运行"只是 CPU 回退不崩溃，不证明 GPU 生效），本轮用 dispatch 计数纠正。
 
 方案见 [2026-09-01-yolov8-fused-operators.md](../../../docs/compose/specs/2026-09-01-yolov8-fused-operators.md)。
 

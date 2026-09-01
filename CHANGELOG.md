@@ -9,6 +9,32 @@
 
 ## \[Unreleased] - 2026-09-01
 
+### 🚀 neural\_network：融合算子 GPU 化（silu GPU 核 + CBS 推理 shader + 子链委托）+ dispatch 观测（提交 964de7b）
+
+**Added**
+
+- **SiluOperator GPU 核**（`include/AI/neural_network/operators/silu_operator.h` + `elementwise_shader.h`）：多继承 `OperatorBase + gpu::GpuOperator`，`supports_gpu()=true`、`gpu_kernel_supported()=true`，实现 `forward_device`（forward + backward，仿 activation 样板）；elementwise shader 增 silu 前向 `y=x·σ(x)` / 反向 `dX=dY·(σ+x·σ·(1−σ))` 两段 GLSL——消除 YOLOv8 每层 conv 后的 silu 断点。
+
+- **ConvBnSiLUOperator GPU 化**（`conv_bn_silu_operator.{h,cpp}`）：多继承 `OperatorBase(CompositeOperator) + gpu::GpuOperator`，`supports_gpu()=true`、`gpu_kernel_supported()=true`、`forward_device()`、`forward_gpu_impl()`：
+  - **训练态** `forward_device → training_gpu_forward()`：逐子算子（conv2d/batch_norm/silu）调 `forward_device` 委托各自 GPU 核（设备一致性 + 最少传输，后层自管理）。
+  - **推理态** `forward_device → run_gpu_forward() → forward_gpu_impl()`：权重预合成（`W'=γ·inv_std·W`、`b'=γ·inv_std·(b−μ)+β`）+ 单一 CBS shader（新 `gpu/shaders/cbs_shader.h`，每线程一个输出像素，`glDispatchCompute(OW, OH, B*OC)`）。
+  - GPU 失败回退 CPU forward。
+
+- **conv2d 公开访问器**（`conv2d_operator.h`）：新增 `get_in_channels()/get_out_channels()/get_kernel_size()/get_stride()/get_padding()`，供 CBS 权重预合成读取卷积结构参数。
+
+**Changed**
+
+- **dispatch 观测**（`include/rhi/compute_shader.h`）：`compute_shader_dispatcher` 增加线程安全 dispatch 计数（`std::atomic dispatch_count_` + `dispatch_count()/reset_dispatch_count()`，`dispatch_global` 内自增）；`test_gpu_cpu_benchmark` 训练/推理用例打印 "GPU 真实 dispatch 次数"（`TrainBench/InferBench.dispatches_gpu`）——用于判别 GPU 算子是否真实分发（而非 CPU 回退）。
+
+**实测（test\_gpu\_cpu\_benchmark，如实）**
+
+- **推理端**：GPU dispatch 从 **0 → 16**（CBS 等 GPU 核真实运行），GPU/CPU 输出一致（推理用例 PASSED）——**推理融合 CBS GPU 已生效**。
+- **训练端**：GPU dispatch 非 0（conv2d\_forward / bn\_stats\_forward / bn\_output / silu\_forward 子链在跑），但**仍有两个遗留**：① 启用 batch 录制时 GL dispatch 前报 `0x1282`（GL\_INVALID\_OPERATION）崩溃，禁用 batch 后无 GL 错误（判定为 GL 后端批处理底层 bug，既有框架深层，非本方案引入，首次真走 GPU 才暴露）；② 训练 loss=0（GPU 子链前向结果/反向委托未贯通训练循环）。**训练端 GPU 全 DAG 尚未达成**。
+
+**误报纠正**
+
+- 此前文档（spec §7/§8、CHANGELOG、CONTEXT）曾声称"训练端 GPU 全 DAG 验收达成"——**该结论错误**：当时 GPU dispatch 计数=0（融合算子纯 CPU、全走 CPU 回退），"GPU 可运行"只是 CPU 回退不崩溃，并不能证明 GPU 生效。本轮用 dispatch 计数观测后纠正：推理融合 CBS GPU 已生效；训练端 GPU 全 DAG 待办（GL batch 0x1282 与反向贯通两遗留）。
+
 ### 💡 neural\_network：推理 DAG GPU 混合路径修复（设备一致性 + 最少传输）
 
 **Fixed**

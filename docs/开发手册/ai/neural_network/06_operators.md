@@ -241,7 +241,7 @@ private:
 
 ## SiLU 激活函数 (SiluOperator)
 
-SiLU（Sigmoid Linear Unit）激活函数，公式为 `SiLU(x) = x * sigmoid(x)`，是 YOLOv8 backbone 中的标准激活函数。
+SiLU（Sigmoid Linear Unit）激活函数，公式为 `SiLU(x) = x * sigmoid(x)`，是 YOLOv8 backbone 中的标准激活函数。**已具备 GPU 快路径**（提交 964de7b）：多继承 `OperatorBase + gpu::GpuOperator`，`supports_gpu()=true`、`gpu_kernel_supported()=true`，实现 `forward_device`（forward + backward，仿 activation 样板）；elementwise shader 增 silu 前向 `y=x·σ(x)` / 反向 `dX=dY·(σ+x·σ·(1−σ))` 两段 GLSL——消除每层 conv 后 silu 断点。
 
 ### 参数
 
@@ -541,6 +541,18 @@ public:
 - **CPU 推理性能（Release / 真实单图，仅作参考）**：`test_gpu_cpu_benchmark` 推理 30 轮 CPU 平均 258ms/轮（自动融合后的 DAG 前向）；融合相对非融合净收益 <100ms/轮，加速主要体现在 CPU 推理（训练态走子链，推理态才融合）。
 - **训练基线**：`test_yolov8_real_train` 30 轮 loss 24.36→8.68（final 8.681449，test_loss 8.67），总 27924ms（含每 5 轮 val），CPU 训练基线精确复现、不漂移。
 
+### 融合算子 GPU 接入（提交 964de7b，2026-09-01）
+
+`ConvBnSiLUOperator` 多继承 `CompositeOperator + gpu::GpuOperator` 接入 GPU（`supports_gpu()=true`、`gpu_kernel_supported()=true`、`forward_device()`、`forward_gpu_impl()`）：
+
+- **silu GPU 核**：`SiluOperator` 多继承 `OperatorBase + gpu::GpuOperator`，`forward_device`（forward + backward，仿 activation 样板）；elementwise shader 增 silu 前/反向 GLSL。
+- **训练态** `forward_device → training_gpu_forward()`：逐子算子（conv2d/batch_norm/silu）调 `forward_device` 委托各自 GPU 核（设备一致性 + 最少传输，后层自管理）；GPU 失败回退 CPU。
+- **推理态** `forward_device → run_gpu_forward() → forward_gpu_impl()`：权重预合成（`W'=γ·inv_std·W`、`b'=γ·inv_std·(b−μ)+β`）+ 单一 `cbs_shader.h`（每线程一个输出像素，`glDispatchCompute(OW, OH, B*OC)`）；GPU 失败回退 CPU。
+- **conv2d 访问器**：`conv2d_operator.h` 新增 `get_in_channels()/get_out_channels()/get_kernel_size()/get_stride()/get_padding()` 公开结构访问器，供 CBS 预合成读取卷积结构参数。
+- **dispatch 观测**：`rhi/compute_shader.h` 的 `compute_shader_dispatcher` 增线程安全 dispatch 计数（`std::atomic dispatch_count_` + `dispatch_count()/reset_dispatch_count()`，`dispatch_global` 内自增）；`test_gpu_cpu_benchmark` 打印 "GPU 真实 dispatch 次数"（`TrainBench/InferBench.dispatches_gpu`）。
+- **实测（如实）**：推理端 GPU dispatch **0→16**（CBS 等 GPU 核真实运行）、GPU/CPU 输出一致（推理用例 PASSED）——**推理融合 CBS GPU 已生效**；训练端 GPU dispatch 非 0（conv2d_forward / bn_stats_forward / bn_output / silu_forward 子链在跑）但**训练端 GPU 全 DAG 尚未达成**（遗留①GL batch 录制 0x1282、遗留②训练 loss=0 反向未贯通）。
+- **误报纠正**：此前曾称"训练端 GPU 全 DAG 验收达成"——**错误**（当时 dispatch=0、纯 CPU 回退，"GPU 可运行"只是 CPU 回退不崩溃，不证明 GPU 生效），本轮用 dispatch 计数观测后纠正。
+
 ## YOLOv8 检测头 (DetectHeadOperator)
 
 YOLOv8 检测头复合算子，管理 3 个分类头（cls_heads）和 3 个回归头（reg_heads），均为 1x1 Conv2d。训练模式 `forward_multi` 返回原始 logits（cls + reg 拼接）；推理模式提供 `dfl_decode` 和 `nms` 静态方法。
@@ -722,10 +734,12 @@ static MyCustomRegistrar registrar;
 | 算子 | forward | backward | shader 文件 |
 |------|---------|----------|-------------|
 | 激活（ReLU/Sigmoid/Tanh/LeakyReLU） | `elementwise_shader.h` | `elementwise_shader.h`（backward） | `elementwise_shader.h` |
+| **SiLU**（YOLOv8 backbone 用，964de7b） | `elementwise_shader.h`（`y=x·σ(x)`） | `elementwise_shader.h`（`dX=dY·(σ+x·σ·(1−σ))`） | `elementwise_shader.h` |
 | Pooling（Max/Avg，限 2×2/stride2/偶数 H/W） | `pooling_shader.h` | CPU 回退 | `pooling_shader.h` |
 | Dense 全连接 | `dense_shader.h` | `dense_shader.h`（grad_input/weights/bias） | `dense_shader.h` |
 | BatchNorm 批归一化 | `batch_norm_shader.h`（训练态 2-pass） | `batch_norm_shader.h`（backward） | `batch_norm_shader.h` |
 | Conv2d 卷积（直卷） | `conv2d_shader.h` | `conv2d_shader.h`（grad_input/weights/bias） | `conv2d_shader.h` |
+| **融合算子 CBS**（推理态，964de7b） | `cbs_shader.h`（BN 权重预合成 + Conv+SiLU 单 pass） | CPU/子链反向 | `cbs_shader.h` |
 
 ### 接入方式
 
@@ -733,6 +747,7 @@ static MyCustomRegistrar registrar;
 - `DAGTrainer::backward_once`：device=RHI 时尝试 GPU backward（激活/Dense/Conv2d/BN），失败回退 CPU
 - `InferenceEngine::forward`：线性链模式 GPU 前向路径
 - `InferenceEngine::execute_dag_forward_`：DAG 模式 GPU 前向路径——**推理 DAG GPU 混合路径已接通（2026-09-01，设备一致性 + 最少传输）**：source/单输入 GPU 前向成功后 `store_compute` 保留 GPU 数据（原每层立即下载降 CPU，破坏 GPU→GPU 零传输链）；单输入非 source 走后层自管理路由（前层 GPU 则 `from_gpu` 零传输共享、前层仅 CPU 则 `from_cpu` 本层自上传、本层不支持 GPU 或 GPU 失败则 `get_as_cpu` 自动下载回退 CPU）；多输入逐输入 `get_as_cpu(deps)` 后层自下载（原来用只读 `get_multi`，上游为 GPU 时取空致混合链崩溃）
+- **融合算子（CBS）接入（964de7b）**：`ConvBnSiLUOperator` 训练态 `forward_device→training_gpu_forward` 逐子算子（conv2d/bn/silu）委托各自 GPU 核；推理态 `forward_gpu_impl` 权重预合成 + 单一 `cbs_shader.h`；CPU 失败回退；`SiluOperator` 独立 GPU 核（silu 前/反向）。`compute_shader_dispatcher` 增 dispatch 计数观测，`test_gpu_cpu_benchmark` 打印 "GPU 真实 dispatch 次数"。**推理融合 CBS GPU 已生效**（dispatch 0→16）；训练端 GPU 全 DAG 未达（GL batch 0x1282 + 反向/loss 贯通两遗留）——详见上文"融合算子 GPU 接入"。
 
 ### 对拍验证
 
