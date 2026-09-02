@@ -16,7 +16,7 @@
 8. **内存对齐**：运行时动态对齐分配器，根据 CPU 指令集自动选择 64B/32B/16B 对齐
 9. **可视化辅助**：`batch_visualizer` 配置驱动的训练批预览，非图片数据集安全跳过
 10. **val/test 评估去特化**：loss 评估走 Dataset 基类统一 `indices_by_split` 接口（no\_grad 纯推理取 val\_loss/test\_loss，不 backward、不更新参数），可视化保留在 image 数据集（`DetectDataset` 分支）
-11. **融合算子 + DAG 自动推导**：新增 `ConvBnSiLUOperator`（推理态把 conv2d→bn→silu 折叠为单 pass 融合 forward，训练态走子链/反向委托子链）；`dag_builder` 提供 `fuse_conv_bn_silu` 自动推导 pass，`build()` 把单入单出叶子链 `conv2d→batch_norm→silu` 自动折叠为单一融合节点（不改变用户配置自动生效）
+11. **融合算子 + DAG 自动推导**：新增 `ConvBnSiLUOperator`（推理态把 conv2d→bn→silu 折叠为单 pass 融合 forward，训练态走子链/反向委托子链）；`dag_builder` 提供 `fuse_conv_bn_silu` 自动推导 pass，`build()` 把单入单出叶子链 `conv2d→batch_norm→silu` 自动折叠为单一融合节点（由 `NetworkConfig::operator_fusion` 开关控制，默认 true；不改变用户配置自动生效）
 
 ## 目录结构
 
@@ -109,10 +109,12 @@ neural_network/
 为降低推理期 kernel launch 与中间张量开销，新增 YOLOv8 融合算子：
 
 - **`ConvBnSiLUOperator`**（`operators/conv_bn_silu_operator.{h,cpp}`，`type()=="conv_bn_silu"`，继承 `CompositeOperator`）：推理态把 `conv2d→bn→silu` 折叠为单 pass 融合 forward——把 BN 变换 `(x-μ)/√(σ²+ε)·γ+β` 预折叠进卷积权重/偏置形成 `w'/b'`，一次卷积遍历直接输出 `SiLU(w'·x+b')`；训练态走子链逐算子 forward/backward、反向委托子链，数值与原子链一致。`batch_norm_operator.h` 暴露 `eps()/momentum()` getter 供折叠。
-- **自动推导 pass `fuse_conv_bn_silu`**（`runtime/dag_builder.cpp`）：`build()` 入口自动检测单入单出的叶子链 `conv2d→batch_norm→silu` 并将其折叠为单一 `conv_bn_silu` 节点，`try_setup` 分支支持其建链；用户配置无需改动，`"conv_bn_silu"`（layout image）已登记进 `builtin_registry`。
+- **自动推导 pass `fuse_conv_bn_silu`**（`runtime/dag_builder.cpp`）：`build()` 入口自动检测单入单出的叶子链 `conv2d→batch_norm→silu` 并将其折叠为单一 `conv_bn_silu` 节点，`try_setup` 分支支持其建链；用户配置无需改动（是否执行由 `NetworkConfig::operator_fusion` 开关控制，默认 `true`，关闭则保留原始独立算子），`"conv_bn_silu"`（layout image）已登记进 `builtin_registry`。
 - **推理态级联**：`inference_engine::set_training` 遍历全部算子（线性链 + `dag_state_`）级联训练/推理态，使 DAG 推理走 BN running 统计并真正进入融合分支。
 - **测试**：`test_conv_bn_silu_fusion` 3 用例全 PASS（推理融合与原子链对拍、训练路径与子链一致、DAG 自动折叠）。
 - **性能实测与路由一致性（bf6459c）**：`DAGBuildResult` 新增 `connections`（融合后生效连接），`dag_trainer`/`inference_engine` 的 DAG 前向由原始 `config.connections` 改用 `dag->connections`——修复融合算子上线后"前向路由缺失 'silu_1'/'bn_1'"、真实训练无法执行的问题。下探性能（Release/真实单图/CPU，仅作参考）：`test_yolov8_real_train` 30 轮 loss 24.36→8.68（总 27924ms 含每 5 轮 val）基线不漂移；`test_gpu_cpu_benchmark` CPU 融合推理平均 258ms/轮，融合相对非融合净收益 <100ms/轮。
+- **GPU 化（提交 964de7b）**：silu GPU 核（forward+backward）+ CBS 推理融合 shader（`cbs_shader.h`，BN 权重预合成 + Conv+SiLU 单 pass）+ 训练态子链 forward\_device 委托；推理融合 CBS GPU 已生效（dispatch 0→16 实证）；训练端 GPU 全 DAG 尚未达成（GL batch 0x1282 + 反向贯通两遗留）。
+- **DX12(HLSL) 原生（2026-09-02）**：`cbs_shader.h` 新增 `k_conv_bn_silu_forward_hlsl`（含 push\_constant\_1\_9/10/11 占位对齐 cbuffer）、`elementwise_shader.h` 新增 silu 前/反向 HLSL，按 `compute_context.backend()==directx12` 选 HLSL；新测试 `test_gpu_dx12_cbs_silu`（OpenGL+DX12 双后端 SiLU/CBS 前向反向对拍 PASSED、max\_diff~1e-7）。**silu/CBS 已领跑 DX12 原生**；conv2d/bn/dense/pooling/activation 仍仅 GLSL、DX12 下回退 CPU。
 
 详见方案 [2026-09-01-yolov8-fused-operators.md](../../../compose/specs/2026-09-01-yolov8-fused-operators.md)。
 

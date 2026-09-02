@@ -116,7 +116,9 @@ mylib::result<gpu::GpuTensor> SiluOperator::forward_gpu_impl(
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_elementwise_silu_forward_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_elementwise_silu_forward_hlsl
+        : gpu::shaders::k_elementwise_silu_forward_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
     cfg.name = "silu_forward";
@@ -238,7 +240,9 @@ mylib::result<Tensor> SiluOperator::backward_gpu_impl(const Tensor& grad_output)
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_elementwise_silu_backward_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_elementwise_silu_backward_hlsl
+        : gpu::shaders::k_elementwise_silu_backward_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
     cfg.name = "silu_backward";

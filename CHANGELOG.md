@@ -9,6 +9,12 @@
 
 ## \[Unreleased] - 2026-09-01
 
+### 🚀 neural_network：融合算子 DX12(HLSL) 补齐（silu/CBS 领跑 DX12 原生）+ 配置字段更名 operator_fusion
+- **DX12 HLSL 补齐 CBS 与 silu**：`gpu/shaders/cbs_shader.h` 新增 `k_conv_bn_silu_forward_hlsl`（DX12 原生 HLSL，含 push\_constant\_1\_9/10/11 占位对齐 cbuffer，使 cbuffer 为 13 槽与 CPU 打包一致）；算子按 `compute_context.backend()==directx12` 选 HLSL 否则 GLSL；`gpu/shaders/elementwise_shader.h` 新增 silu 前向/反向 HLSL。
+- **新测试** `test_gpu_dx12_cbs_silu`（`tests/ai/neural_network/test_gpu_dx12_cbs_silu.cpp`）：OpenGL + DX12 双后端 SiLU 与 CBS 前向/反向数值对拍，验证 PASSED（max\_diff ~1e-7），CMakeLists 已登记。
+- **状态说明**：silu 与 CBS（融合算子推理态）已 DX12 原生；conv2d / batch\_norm / dense / pooling / activation 等其他算子仍仅 GLSL、DX12 下会回退 CPU。
+- **配置字段更名**：`NetworkConfig` 专用融合开关字段 `fuse_conv_bn_silu` 更名 `operator_fusion`（是否启用算子自动融合 pass，默认 true；false 关闭则保留原始独立 conv/bn/silu 算子）。DAG 内部 pass 辅助函数 `fuse_conv_bn_silu(config)` 名不变。
+
 ### ⚡ neural_network：训练 GPU 反向缓存 lazy 重构（conv/silu bn 前向零下载 / 反向零重传）
 
 **背景（审查）**：此前为给 CPU backward 回退提供缓存，`conv2d/silu/bn` 的 `forward_gpu_impl` 在 GPU forward 内强制 `download_from_gpu` 填 `cached_input_`/`cached_col_` 等 CPU 缓存——违反「GPU 层不下载」硬约束、破坏 batch 异步（下载在批次录制触发 `flush_batch_if_active`，每算子强制同步）、造成「forward 下载 + backward 重传」双倍传输；另 conv `cached_col_` 填充无 download 失败防护（失败时 `cached_input_` 空 → im2col 越界读 UB，W2）。

@@ -380,6 +380,25 @@ target_compile_options(test_gpu_activation PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bi
 add_test(NAME test_gpu_activation COMMAND test_gpu_activation)
 
 # ------------------------------------------------------------------------------
+# SiLU + CBS 跨后端（OpenGL/DX12）GPU/CPU 数值对拍（待验证 DX12 headless compute）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_dx12_cbs_silu
+    SOURCES test_gpu_dx12_cbs_silu.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_dx12_cbs_silu PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_dx12_cbs_silu PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_dx12_cbs_silu PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_dx12_cbs_silu COMMAND test_gpu_dx12_cbs_silu)
+
+# ------------------------------------------------------------------------------
 # 池化算子 GPU/CPU 数值对拍（MaxPool/AvgPool 2x2 stride=2）
 # ------------------------------------------------------------------------------
 mylib_add_executable(

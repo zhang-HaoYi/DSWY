@@ -130,4 +130,50 @@ void main() {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// SiLU 逐元素前向 HLSL（DX12 原生，RHI 就繁：后端差异按后端最优实现）
+// 与 GLSL 版逻辑逐字对应：y = x * sigmoid(x)
+// binding/常量约定同 GLSL：u0=输入 x, u1=输出 y；push[0]=n
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_elementwise_silu_forward_hlsl = R"(
+RWStructuredBuffer<float> xbuf : register(u0);
+RWStructuredBuffer<float> ybuf : register(u1);
+
+cbuffer Constants {
+    int push_constant_1_0;  // n：元素总数
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint i = DTid.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = xbuf[i];
+    float sig = 1.0 / (1.0 + exp(-v));
+    ybuf[i] = v * sig;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// SiLU 逐元素反向 HLSL（DX12 原生）：dX = dY * (sig + x*sig*(1-sig))
+// binding：u0=输入 x, u1=grad_output, u2=grad_input；push[0]=n
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_elementwise_silu_backward_hlsl = R"(
+RWStructuredBuffer<float> xbuf  : register(u0);
+RWStructuredBuffer<float> dybuf : register(u1);
+RWStructuredBuffer<float> dxbuf : register(u2);
+
+cbuffer Constants {
+    int push_constant_1_0;  // n：元素总数
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint i = DTid.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = xbuf[i];
+    float sig = 1.0 / (1.0 + exp(-v));
+    dxbuf[i] = dybuf[i] * (sig + v * sig * (1.0 - sig));
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

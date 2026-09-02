@@ -552,6 +552,8 @@ public:
 - **dispatch 观测**：`rhi/compute_shader.h` 的 `compute_shader_dispatcher` 增线程安全 dispatch 计数（`std::atomic dispatch_count_` + `dispatch_count()/reset_dispatch_count()`，`dispatch_global` 内自增）；`test_gpu_cpu_benchmark` 打印 "GPU 真实 dispatch 次数"（`TrainBench/InferBench.dispatches_gpu`）。
 - **实测（如实）**：推理端 GPU dispatch **0→16**（CBS 等 GPU 核真实运行）、GPU/CPU 输出一致（推理用例 PASSED）——**推理融合 CBS GPU 已生效**；训练端 GPU dispatch 非 0（conv2d_forward / bn_stats_forward / bn_output / silu_forward 子链在跑）但**训练端 GPU 全 DAG 尚未达成**（遗留①GL batch 录制 0x1282、遗留②训练 loss=0 反向未贯通）。
 - **误报纠正**：此前曾称"训练端 GPU 全 DAG 验收达成"——**错误**（当时 dispatch=0、纯 CPU 回退，"GPU 可运行"只是 CPU 回退不崩溃，不证明 GPU 生效），本轮用 dispatch 计数观测后纠正。
+- **DX12(HLSL) 原生（2026-09-02）**：`cbs_shader.h` 新增 `k_conv_bn_silu_forward_hlsl`（DX12 原生 HLSL，含 push\_constant\_1\_9/10/11 占位对齐 cbuffer），算子按 `compute_context.backend()==directx12` 选 HLSL 否则 GLSL；`elementwise_shader.h` 新增 silu 前/反向 HLSL。新测试 `test_gpu_dx12_cbs_silu`（tests/ai/neural\_network/test\_gpu\_dx12\_cbs\_silu.cpp，OpenGL+DX12 双后端 SiLU/CBS 前向反向对拍 PASSED、max\_diff~1e-7），CMakeLists 已登记。**silu/CBS 已领跑 DX12 原生**；conv2d/bn/dense/pooling/activation 仍仅 GLSL、DX12 下会回退 CPU。
+- **开关字段**：是否执行自动融合由 `NetworkConfig::operator_fusion`（默认 `true`）控制——开启自动折叠（推理态 CBS 快路径），关闭则保留原始独立 conv/bn/silu 算子（供训练态走各自 GPU forward+backward）；DAG 内 pass 辅助函数 `fuse_conv_bn_silu(config)` 名不变。
 
 ## YOLOv8 检测头 (DetectHeadOperator)
 

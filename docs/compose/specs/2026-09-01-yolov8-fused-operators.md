@@ -31,6 +31,8 @@
 
 - 位置：`runtime/dag_builder.cpp`（或新增独立 pass，在 `DAGBuilder::build` 内、算子实例化前）。
 
+- **开关字段**：是否执行该自动融合 pass 由 `NetworkConfig::operator_fusion`（默认 `true`）控制——开启则自动折叠（推理态 CBS 快路径），关闭则保留原始独立的 conv/bn/silu 算子（供训练态走各自 GPU forward+backward）。底层的 pass 辅助函数名 `fuse_conv_bn_silu(config)`（DAG 内部实现函数）不随字段改名变动。
+
 - 判定：以拓扑序扫描，匹配 `type==conv2d → type==batch_norm → type==silu` 且均为单入单出（各自上游/下游唯一）。
 
 - 命中后：合并为单个 `conv_bn_silu` 算子节点，**保留原 conv/bn/silu 三个算子对象**（供 CPU 回退 / 反向委托），DAG connections 重连（三连的输入直连融合算子、融合算子输出接管原 silu 的下游）。
@@ -106,6 +108,8 @@
 
 > **已落地（提交 964de7b，2026-09-01）——推理融合 CBS GPU 已生效**：silu GPU 核（forward+backward，`elementwise_shader.h` 增 silu 前/反向 GLSL）+ CBS 推理 GPU 路径（BN 权重预合成 `W'=γ·inv_std·W, b'=γ·inv_std·(b−μ)+β` + 单一 `cbs_shader.h`，`glDispatchCompute(OW,OH,B*OC)`）+ 训练态子链 forward\_device 委托 + dispatch 计数观测。**实测（test\_gpu\_cpu\_benchmark）**：推理端 GPU dispatch 从 0 → 16（CBS 等 GPU 核真实运行），GPU/CPU 输出一致（推理用例 PASSED），推理融合 CBS GPU 已生效。**训练端** GPU dispatch 非 0（conv2d\_forward/bn\_stats\_forward/bn\_output/silu\_forward 子链在跑），但**训练端 GPU 全 DAG 尚未达成**（见下述两遗留）。
 
+> **已落地（2026-09-02）——DX12(HLSL) 补齐 CBS 与 silu（silu/CBS 已领跑 DX12 原生支持）**：`gpu/shaders/cbs_shader.h` 新增 `k_conv_bn_silu_forward_hlsl`（DX12 原生 HLSL，含 push\_constant\_1\_9/10/11 占位对齐 cbuffer），算子按 `compute_context.backend()==directx12` 选 HLSL 否则 GLSL；`gpu/shaders/elementwise_shader.h` 新增 silu 前向/反向 HLSL。新增测试 `test_gpu_dx12_cbs_silu`（tests/ai/neural\_network/test\_gpu\_dx12\_cbs\_silu.cpp，OpenGL+DX12 双后端 SiLU/CBS 前向反向对拍，验证 PASSED，max\_diff~1e-7），CMakeLists 已登记。**说明**：silu 与 CBS（融合算子推理态）已 DX12 原生；而 conv2d / batch\_norm / dense / pooling / activation 等其他算子仍仅 GLSL，DX12 下会回退 CPU。
+
 **仍待办**：
 
 - C2f / SPPF GPU 融合（含内部 conv/bn/silu + maxpool + concat + shortcut）
@@ -116,7 +120,7 @@
 
 - **GL 后端 batch 录制 0x1282 修复（训练端 GPU 遗留①）**：启用 batch 录制时 GL dispatch 前报 `GL_INVALID_OPERATION(0x1282)` 崩溃（疑似描述符集/管线 bind、pipeline 裸指针），禁用 batch 后无 GL 错误；`train_30_epochs_cpu_vs_opengl` 训练态 GPU 混合链路仍受此阻
 
-- DX12 HLSL 补齐 CBS / silu GPU 核
+- 其余算子 DX12 HLSL：conv2d / dense / pooling / activation 仍仅 GLSL，DX12 下回退 CPU（silu 与 CBS 已 DX12 原生，见上）
 
 ## 8. 验收
 

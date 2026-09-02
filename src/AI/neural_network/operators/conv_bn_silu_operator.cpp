@@ -212,7 +212,7 @@ mylib::result<gpu::ComputeOutput> ConvBnSiLUOperator::forward_device(
     }
     if (training_mode) {
         // 训练态：委托子链 forward_device（conv→bn→silu 各自 GPU 核）。
-        // 注意：DAG 侧是否折叠融合由 fuse_conv_bn_silu 开关控制——若关闭融合，
+        // 注意：DAG 侧是否折叠融合由 config.operator_fusion 控制——若关闭融合，
         // 本融合算子不会出现在 DAG，训练走独立 conv/bn/silu（各自完整 GPU forward+backward）。
         // 此处仅当 DAG 因其它原因保留下 fusion 节点时，训练态仍委托子链 GPU。
         auto r = training_gpu_forward(in);
@@ -376,7 +376,9 @@ mylib::result<gpu::GpuTensor> ConvBnSiLUOperator::forward_gpu_impl(
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_conv_bn_silu_forward_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_conv_bn_silu_forward_hlsl
+        : gpu::shaders::k_conv_bn_silu_forward_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 16;
     cfg.local_size_y = 16;

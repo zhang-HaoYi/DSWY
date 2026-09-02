@@ -203,7 +203,7 @@ class GpuOperator {
 ### 待后续
 
 - C2f / SPPF / DetectHead / DFL 等复合算子 GPU 化
-- DX12 HLSL 补齐
+- 其余算子 DX12 HLSL：conv2d / dense / pooling / activation 仍仅 GLSL、DX12 下回退 CPU（**silu 与 CBS 已 DX12 原生落地，2026-09-02**：`cbs_shader.h` 新增 `k_conv_bn_silu_forward_hlsl`、`elementwise_shader.h` 新增 silu 前/反向 HLSL，新增双后端测试 `test_gpu_dx12_cbs_silu`）
 - 多后端（Vulkan/Metal，若有）按 RHI 就繁原则演进
 - 最少传输深度优化（router 存 ComputeOutput，GPU buffer 跨层共享）
 - test_inference 既有缺陷排查

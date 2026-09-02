@@ -129,10 +129,10 @@ static TrainBench run_train_bench(compute_device dev,
 
     auto config = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8N_JSON);
     if (!config.ok()) { r.msg = "配置解析失败: " + config.message(); return r; }
-    // 训练端 GPU：关闭 conv_bn_silu 融合，保留独立 conv/bn/silu 算子，
+    // 训练端 GPU：关闭算子自动融合，保留独立 conv/bn/silu 算子，
     // 使其各自的 GPU forward+backward 全链贯通（融合算子尚无配套 GPU backward）。
     if (dev == compute_device::RHI) {
-        config.value().fuse_conv_bn_silu = false;
+        config.value().operator_fusion = false;
     }
 
     nn::training::DAGTrainer trainer;
