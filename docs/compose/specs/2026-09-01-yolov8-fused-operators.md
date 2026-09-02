@@ -108,7 +108,7 @@
 
 > **已落地（提交 964de7b，2026-09-01）——推理融合 CBS GPU 已生效**：silu GPU 核（forward+backward，`elementwise_shader.h` 增 silu 前/反向 GLSL）+ CBS 推理 GPU 路径（BN 权重预合成 `W'=γ·inv_std·W, b'=γ·inv_std·(b−μ)+β` + 单一 `cbs_shader.h`，`glDispatchCompute(OW,OH,B*OC)`）+ 训练态子链 forward\_device 委托 + dispatch 计数观测。**实测（test\_gpu\_cpu\_benchmark）**：推理端 GPU dispatch 从 0 → 16（CBS 等 GPU 核真实运行），GPU/CPU 输出一致（推理用例 PASSED），推理融合 CBS GPU 已生效。**训练端** GPU dispatch 非 0（conv2d\_forward/bn\_stats\_forward/bn\_output/silu\_forward 子链在跑），但**训练端 GPU 全 DAG 尚未达成**（见下述两遗留）。
 
-> **已落地（2026-09-02）——DX12(HLSL) 补齐 CBS 与 silu（silu/CBS 已领跑 DX12 原生支持）**：`gpu/shaders/cbs_shader.h` 新增 `k_conv_bn_silu_forward_hlsl`（DX12 原生 HLSL，含 push\_constant\_1\_9/10/11 占位对齐 cbuffer），算子按 `compute_context.backend()==directx12` 选 HLSL 否则 GLSL；`gpu/shaders/elementwise_shader.h` 新增 silu 前向/反向 HLSL。新增测试 `test_gpu_dx12_cbs_silu`（tests/ai/neural\_network/test\_gpu\_dx12\_cbs\_silu.cpp，OpenGL+DX12 双后端 SiLU/CBS 前向反向对拍，验证 PASSED，max\_diff~1e-7），CMakeLists 已登记。**说明**：silu 与 CBS（融合算子推理态）已 DX12 原生；而 conv2d / batch\_norm / dense / pooling / activation 等其他算子仍仅 GLSL，DX12 下会回退 CPU。
+> **已落地（2026-09-02）——DX12(HLSL) 补齐 CBS 与 silu（silu/CBS 已领跑 DX12 原生支持）**：`gpu/shaders/cbs_shader.h` 新增 `k_conv_bn_silu_forward_hlsl`（DX12 原生 HLSL，含 push\_constant\_1\_9/10/11 占位对齐 cbuffer），算子按 `compute_context.backend()==directx12` 选 HLSL 否则 GLSL；`gpu/shaders/elementwise_shader.h` 新增 silu 前向/反向 HLSL。新增测试 `test_gpu_dx12_cbs_silu`（tests/ai/neural\_network/test\_gpu\_dx12\_cbs\_silu.cpp，OpenGL+DX12 双后端 SiLU/CBS 前向反向对拍，验证 PASSED，max\_diff\~1e-7），CMakeLists 已登记。**说明**：silu 与 CBS（融合算子推理态）已 DX12 原生；而 conv2d / batch\_norm / dense / pooling / activation 等其他算子仍仅 GLSL，DX12 下会回退 CPU。
 
 **仍待办**：
 
@@ -135,4 +135,27 @@
 - 前向数值对拍：融合 DAG vs 非融合 DAG 输出 `max_diff < 阈值`；**✅ 推理侧已达成足够容差**（GPU/CPU 对拍 `max_diff < 5e-2`，实测 0）。
 
 - `test_yolov8_real_train` CPU 基线不漂移（24.36→8.68）；推理（融合 GPU）与 CPU 结果一致。**✅ 已达成（CPU 训练基线不漂移：首轮 24.3560 → 末轮 8.6814；推理 GPU/CPU 结果一致）。**
+
+### 8.1 推理融合双模式性能对拍（实测，2026-09-02）
+
+为量化「融合开/关」在推理端的时间与 dispatch 差异，`test_gpu_cpu_benchmark` 推理基准扩展为双模式 × 双端（CPU/OpenGL）四组对拍，实测通过（benchmark 2 PASSED，GPU/CPU 输出 `max_diff=0.000000`）。
+
+**实测环境**：真实单图检测数据集；推理 30 轮、空白模型（YOLOV8N，输入 640×640，显式 1 类）；CPU 为 AVX-512。
+
+| 推理模式                                                  | 端           | 总耗时           | 平均每轮                | GPU dispatch | GPU/CPU 时间比   |
+| ----------------------------------------------------- | ----------- | ------------- | ------------------- | ------------ | ------------- |
+| 融合开（`operator_fusion=true`，conv\_bn\_silu/CBS 单 pass） | CPU         | 7694\~7710 ms | 约 256.5\~257.0 ms/轮 | -            | -             |
+| 融合开                                                   | OpenGL(GPU) | 约 8522 ms     | 约 284.1 ms/轮        | 2730         | 约 1.09\~1.11x |
+| 融合关（`operator_fusion=false`，独立 conv/bn/silu 算子）       | CPU         | 7679\~7742 ms | 约 256\~258 ms/轮     | -            | -             |
+| 融合关                                                   | OpenGL(GPU) | 约 8401 ms     | 约 280.0 ms/轮        | 3570         | 约 1.09x       |
+
+**结论**
+
+- **融合确实减少了 dispatch 次数**：融合关 GPU dispatch（3570）高于融合开（2730）。
+
+- 但整体推理时间两者相当（GPU 端融合开仅略慢约 1.09x）——融合的推理加速收益在「空白模型/小图」下不明显，与既有 CHANGELOG 记载的「CPU 融合推理净收益 <100ms/轮」一致。
+
+- GPU 端此时比 CPU 略慢（\~1.1x），因 GPU 小图推理仍受每轮同步/多算子开销主导。
+
+- 两端 GPU/CPU 输出 `max_diff=0.000000`，数值完全一致。
 

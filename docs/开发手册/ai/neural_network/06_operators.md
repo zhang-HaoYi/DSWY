@@ -554,6 +554,16 @@ public:
 - **误报纠正**：此前曾称"训练端 GPU 全 DAG 验收达成"——**错误**（当时 dispatch=0、纯 CPU 回退，"GPU 可运行"只是 CPU 回退不崩溃，不证明 GPU 生效），本轮用 dispatch 计数观测后纠正。
 - **DX12(HLSL) 原生（2026-09-02）**：`cbs_shader.h` 新增 `k_conv_bn_silu_forward_hlsl`（DX12 原生 HLSL，含 push\_constant\_1\_9/10/11 占位对齐 cbuffer），算子按 `compute_context.backend()==directx12` 选 HLSL 否则 GLSL；`elementwise_shader.h` 新增 silu 前/反向 HLSL。新测试 `test_gpu_dx12_cbs_silu`（tests/ai/neural\_network/test\_gpu\_dx12\_cbs\_silu.cpp，OpenGL+DX12 双后端 SiLU/CBS 前向反向对拍 PASSED、max\_diff~1e-7），CMakeLists 已登记。**silu/CBS 已领跑 DX12 原生**；conv2d/bn/dense/pooling/activation 仍仅 GLSL、DX12 下会回退 CPU。
 - **开关字段**：是否执行自动融合由 `NetworkConfig::operator_fusion`（默认 `true`）控制——开启自动折叠（推理态 CBS 快路径），关闭则保留原始独立 conv/bn/silu 算子（供训练态走各自 GPU forward+backward）；DAG 内 pass 辅助函数 `fuse_conv_bn_silu(config)` 名不变。
+- **推理融合双模式性能对拍（实测，2026-09-02）**：`test_gpu_cpu_benchmark` 推理基准扩展为融合开/关 × CPU/OpenGL 四组（真实单图数据集、推理 30 轮、空白模型 YOLOV8N 640×640/1 类、CPU AVX-512）：
+
+  | 推理模式 | 端 | 总耗时 | 平均每轮 | GPU dispatch | GPU/CPU 时间比 |
+  |----------|----|--------|----------|--------------|----------------|
+  | 融合开（conv_bn_silu/CBS 单 pass） | CPU | 7694~7710 ms | 约 256.5~257.0 ms/轮 | - | - |
+  | 融合开 | OpenGL(GPU) | 约 8522 ms | 约 284.1 ms/轮 | 2730 | 约 1.09~1.11x |
+  | 融合关（独立 conv/bn/silu 算子） | CPU | 7679~7742 ms | 约 256~258 ms/轮 | - | - |
+  | 融合关 | OpenGL(GPU) | 约 8401 ms | 约 280.0 ms/轮 | 3570 | 约 1.09x |
+
+  结论：融合关 GPU dispatch（3570）高于融合开（2730）——融合确实减少 dispatch 次数；但整体推理时间两者相当（GPU 端融合开仅略慢约 1.09x），融合推理加速收益在「空白模型/小图」下不明显（与既有「CPU 融合推理净收益 <100ms/轮」一致）；GPU 端此时比 CPU 略慢（~1.1x），因 GPU 小图推理仍受每轮同步/多算子开销主导；两端 GPU/CPU 输出 `max_diff=0.000000` 数值完全一致。
 
 ## YOLOv8 检测头 (DetectHeadOperator)
 

@@ -29,6 +29,25 @@
 
 **验证**（`test_gpu_cpu_benchmark`，Release / RTX 5060）：训练 GPU 30 轮不崩溃，真实 dispatch **1890**（conv/bn/silu GPU forward+backward 全贯通）；GPU 末轮 loss **8.9057** 明显收敛（首轮 24.3560），GPU/CPU 相对差 0.026；推理 30 轮 PASSED、max_diff=0、dispatch 2730；无 GL 0x1282。达成「conv/silu forward 零下载 / GPU backward 复用 `gpu_input_cache_` 零重传 / 回退 CPU 才 sync 一次取回」。
 
+### ⚡ neural_network：推理融合双模式性能对拍（融合开/关 × CPU/OpenGL，实测）
+
+`test_gpu_cpu_benchmark` 的推理基准增加「融合开/关」双模式 × 双端（CPU/OpenGL）对比并实测通过（benchmark 2 PASSED，GPU/CPU 输出 `max_diff=0.000000`）。
+
+**实测环境**：真实单图检测数据集；推理 30 轮、空白模型（YOLOV8N，输入 640×640，显式 1 类）；CPU 为 AVX-512。
+
+| 推理模式 | 端 | 总耗时 | 平均每轮 | GPU dispatch | GPU/CPU 时间比 |
+|----------|----|--------|----------|--------------|----------------|
+| 融合开（`operator_fusion=true`，conv_bn_silu/CBS 单 pass） | CPU | 7694~7710 ms | 约 256.5~257.0 ms/轮 | - | - |
+| 融合开 | OpenGL(GPU) | 约 8522 ms | 约 284.1 ms/轮 | 2730 | 约 1.09~1.11x |
+| 融合关（`operator_fusion=false`，独立 conv/bn/silu 算子） | CPU | 7679~7742 ms | 约 256~258 ms/轮 | - | - |
+| 融合关 | OpenGL(GPU) | 约 8401 ms | 约 280.0 ms/轮 | 3570 | 约 1.09x |
+
+**关键观察**
+- **融合确实减少了 dispatch 次数**：融合关的 GPU dispatch（3570）高于融合开（2730）。
+- 但整体推理时间两者相当（GPU 端融合开仅略慢约 1.09x），融合的推理加速收益在「空白模型/小图」下不明显（与既有「CPU 融合推理净收益 <100ms/轮」结论一致）。
+- GPU 端此时比 CPU 略慢（~1.1x），因 GPU 小图推理仍受每轮同步/多算子开销主导。
+- 两端 GPU/CPU 输出 `max_diff=0.000000`，数值完全一致。
+
 ### 🐛 neural_network：训练 GPU 端 loss=0 修复（融合算子训练态回退 CPU + silu GPU 形状传播）
 - 根因1：`SiluOperator::forward_gpu_impl` 输出的 GPU 张量未传播 4D 形状，
   训练融合算子子链末端 silu 输出经 `TensorRouter::get_as_cpu` 下载退化为一维，

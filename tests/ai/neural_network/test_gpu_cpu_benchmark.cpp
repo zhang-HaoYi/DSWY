@@ -219,19 +219,14 @@ DEBUG_TEST_F(gpu_cpu_bench_fixture, train_30_epochs_cpu_vs_opengl) {
 struct InferBench { bool ok = false; double ms = 0.0; std::string msg;
                     nn::Tensor out; unsigned long long dispatches_gpu = 0; };  // 末轮输出 + 真实 GPU dispatch 数
 
-static InferBench run_infer_bench(compute_device dev) {
+static InferBench run_infer_bench(compute_device dev, bool fusion) {
     InferBench r;
-    // 同训练：GPU 全 DAG 待修，当前跳过 GPU 推理时间（避免崩溃），仅 CPU 基线
-    // [临时验证] 放开 guard：验证推理 DAG GPU 混合路由修复后，GPU 推理可跑通且与 CPU 一致
-    //if (dev == compute_device::RHI) {
-    //    print(MES::_war, "[infer-bench] GPU(OpenGL) 全 DAG 待修，跳过 GPU 推理");
-    //    r.msg = "skip: GPU 全 DAG 待修";
-    //    return r;
-    //}
     if (dev == compute_device::RHI && !ensure_gpu()) { r.msg = "OpenGL 不可用"; return r; }
 
     auto config = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8N_JSON);
     if (!config.ok()) { r.msg = "配置解析失败: " + config.message(); return r; }
+    // 推理融合模式：开=自动折叠 conv→bn→silu 走 CBS GPU 单 pass；关=保留独立 conv/bn/silu 算子
+    config.value().operator_fusion = fusion;
     // 空白模型推理：build_dag 无数据集，无法 auto 解析 → 显式设为 1 类
     for (auto& op : config.value().operators) {
         if (op.type == "detect_head") op.params["num_classes"] = 1;
@@ -262,36 +257,58 @@ static InferBench run_infer_bench(compute_device dev) {
 }
 
 DEBUG_TEST_F(gpu_cpu_bench_fixture, inference_30_rounds_cpu_vs_opengl) {
-    auto cpu = run_infer_bench(compute_device::CPU);
-    auto gpu = run_infer_bench(compute_device::RHI);
+    // 推理双模式（开融合 CBS / 关融合独立算子）× 双端（CPU/GPU）
+    auto cpu_on  = run_infer_bench(compute_device::CPU, /*fusion=*/true);
+    auto gpu_on  = run_infer_bench(compute_device::RHI, /*fusion=*/true);
+    auto cpu_off = run_infer_bench(compute_device::CPU, /*fusion=*/false);
+    auto gpu_off = run_infer_bench(compute_device::RHI, /*fusion=*/false);
 
-    print(MES::_inf, "================ {} 轮推理对比（空白模型）================", kInferRounds);
-    print(MES::_inf, "  CPU:         {:12.1f} ms  平均 {:10.2f} ms/轮",
-          cpu.ms, cpu.ms / kInferRounds);
-    print(MES::_inf, "  OpenGL(GPU): {:12.1f} ms  平均 {:10.2f} ms/轮",
-          gpu.ms, gpu.ms / kInferRounds);
-    if (cpu.ms > 0.0) {
-        print(MES::_inf, "  时间比 GPU/CPU = {:.2f}x", gpu.ms / cpu.ms);
-    }
-    print(MES::_inf, "  GPU 真实 dispatch 次数: {}", gpu.dispatches_gpu);
+    print(MES::_inf, "============ {} 轮推理对比（空白模型）============", kInferRounds);
+    print(MES::_inf, "  【融合开(conv_bn_silu/CBS)】");
+    print(MES::_inf, "    CPU:         {:11.1f} ms  平均 {:9.2f} ms/轮", cpu_on.ms,  cpu_on.ms / kInferRounds);
+    print(MES::_inf, "    OpenGL(GPU): {:11.1f} ms  平均 {:9.2f} ms/轮 dispatch={}",
+          gpu_on.ms, gpu_on.ms / kInferRounds, gpu_on.dispatches_gpu);
+    if (cpu_on.ms > 0.0) print(MES::_inf, "    时间比 GPU/CPU = {:.2f}x", gpu_on.ms / cpu_on.ms);
+    print(MES::_inf, "  【融合关(独立 conv/bn/silu)】");
+    print(MES::_inf, "    CPU:         {:11.1f} ms  平均 {:9.2f} ms/轮", cpu_off.ms, cpu_off.ms / kInferRounds);
+    print(MES::_inf, "    OpenGL(GPU): {:11.1f} ms  平均 {:9.2f} ms/轮 dispatch={}",
+          gpu_off.ms, gpu_off.ms / kInferRounds, gpu_off.dispatches_gpu);
+    if (cpu_off.ms > 0.0) print(MES::_inf, "    时间比 GPU/CPU = {:.2f}x", gpu_off.ms / cpu_off.ms);
+    print(MES::_inf, "  【融合收益(共享 GPU 端)】融合开 vs 独立 = {:.2f}x",
+          gpu_off.ms > 0.0 ? gpu_off.ms / cpu_off.ms : 0.0);
     print(MES::_inf, "===========================================================");
 
-    DEBUG_EXPECT_TRUE(cpu.ok);
+    DEBUG_EXPECT_TRUE(cpu_on.ok);
     // GPU 推理已可运行：放开原跳过 guard 以覆盖推理 DAG GPU 混合路径
-    if (gpu.ok) {
-        // GPU/CPU 输出数值对拍（混合路径正确性）
-        const auto& co = cpu.out;
-        const auto& go = gpu.out;
+    if (gpu_on.ok) {
+        // GPU/CPU 输出数值对拍（融合开路径正确性）
+        const auto& co = cpu_on.out;
+        const auto& go = gpu_on.out;
         if (co.size() == go.size() && co.size() > 0) {
             double max_diff = 0.0;
             for (size_t i = 0; i < co.size(); ++i) {
                 double d = std::fabs(double(co.data()[i]) - double(go.data()[i]));
                 if (d > max_diff) max_diff = d;
             }
-            print(MES::_inf, "  [infer] GPU/CPU 输出 max_diff = {:.6e}", max_diff);
+            print(MES::_inf, "  [infer-融合开] GPU/CPU 输出 max_diff = {:.6e}", max_diff);
             DEBUG_EXPECT_TRUE(max_diff < 5e-2);  // 全图范围容差（含 detect 解码）
         } else {
-            print(MES::_war, "  [infer] GPU/CPU 输出尺寸不一致: {} vs {}，跳过对拍", co.size(), go.size());
+            print(MES::_war, "  [infer-融合开] GPU/CPU 输出尺寸不一致: {} vs {}，跳过对拍", co.size(), go.size());
+        }
+    }
+    if (gpu_off.ok) {
+        const auto& co = cpu_off.out;
+        const auto& go = gpu_off.out;
+        if (co.size() == go.size() && co.size() > 0) {
+            double max_diff = 0.0;
+            for (size_t i = 0; i < co.size(); ++i) {
+                double d = std::fabs(double(co.data()[i]) - double(go.data()[i]));
+                if (d > max_diff) max_diff = d;
+            }
+            print(MES::_inf, "  [infer-融合关] GPU/CPU 输出 max_diff = {:.6e}", max_diff);
+            DEBUG_EXPECT_TRUE(max_diff < 5e-2);
+        } else {
+            print(MES::_war, "  [infer-融合关] GPU/CPU 输出尺寸不一致: {} vs {}，跳过对拍", co.size(), go.size());
         }
     }
 }
