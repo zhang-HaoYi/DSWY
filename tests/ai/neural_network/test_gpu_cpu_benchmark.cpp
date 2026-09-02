@@ -217,7 +217,7 @@ DEBUG_TEST_F(gpu_cpu_bench_fixture, train_30_epochs_cpu_vs_opengl) {
 // 30 轮推理：CPU vs OpenGL，只看时间（空白模型）
 // ==============================================================================
 struct InferBench { bool ok = false; double ms = 0.0; std::string msg;
-                    nn::Tensor out; unsigned long long dispatches_gpu = 0; };  // 末轮输出 + 真实 GPU dispatch 数
+                    nn::Tensor out; unsigned long long dispatches_gpu = 0, dispatch_success_gpu = 0; };
 
 static InferBench run_infer_bench(compute_device dev, bool fusion) {
     InferBench r;
@@ -252,7 +252,10 @@ static InferBench run_infer_bench(compute_device dev, bool fusion) {
     r.ms = elapsed;
     // 记录该端累计 GPU dispatch 次数（验证 GPU 算子是否真实分发，非 CPU 回退）
     auto& inf_ctx = nn::compute::compute_context::instance();
-    if (inf_ctx.available() && inf_ctx.dispatcher()) r.dispatches_gpu = inf_ctx.dispatcher()->dispatch_count();
+    if (inf_ctx.available() && inf_ctx.dispatcher()) {
+        r.dispatches_gpu = inf_ctx.dispatcher()->dispatch_count();
+        r.dispatch_success_gpu = inf_ctx.dispatcher()->dispatch_success();
+    }
     return r;
 }
 
@@ -266,13 +269,13 @@ DEBUG_TEST_F(gpu_cpu_bench_fixture, inference_30_rounds_cpu_vs_opengl) {
     print(MES::_inf, "============ {} 轮推理对比（空白模型）============", kInferRounds);
     print(MES::_inf, "  【融合开(conv_bn_silu/CBS)】");
     print(MES::_inf, "    CPU:         {:11.1f} ms  平均 {:9.2f} ms/轮", cpu_on.ms,  cpu_on.ms / kInferRounds);
-    print(MES::_inf, "    OpenGL(GPU): {:11.1f} ms  平均 {:9.2f} ms/轮 dispatch={}",
-          gpu_on.ms, gpu_on.ms / kInferRounds, gpu_on.dispatches_gpu);
+    print(MES::_inf, "    OpenGL(GPU): {:11.1f} ms  平均 {:9.2f} ms/轮 dispatch={}/成功={}",
+          gpu_on.ms, gpu_on.ms / kInferRounds, gpu_on.dispatches_gpu, gpu_on.dispatch_success_gpu);
     if (cpu_on.ms > 0.0) print(MES::_inf, "    时间比 GPU/CPU = {:.2f}x", gpu_on.ms / cpu_on.ms);
     print(MES::_inf, "  【融合关(独立 conv/bn/silu)】");
     print(MES::_inf, "    CPU:         {:11.1f} ms  平均 {:9.2f} ms/轮", cpu_off.ms, cpu_off.ms / kInferRounds);
-    print(MES::_inf, "    OpenGL(GPU): {:11.1f} ms  平均 {:9.2f} ms/轮 dispatch={}",
-          gpu_off.ms, gpu_off.ms / kInferRounds, gpu_off.dispatches_gpu);
+    print(MES::_inf, "    OpenGL(GPU): {:11.1f} ms  平均 {:9.2f} ms/轮 dispatch={}/成功={}",
+          gpu_off.ms, gpu_off.ms / kInferRounds, gpu_off.dispatches_gpu, gpu_off.dispatch_success_gpu);
     if (cpu_off.ms > 0.0) print(MES::_inf, "    时间比 GPU/CPU = {:.2f}x", gpu_off.ms / cpu_off.ms);
     print(MES::_inf, "  【融合收益(共享 GPU 端)】融合开 vs 独立 = {:.2f}x",
           gpu_off.ms > 0.0 ? gpu_off.ms / cpu_off.ms : 0.0);
