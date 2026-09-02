@@ -148,7 +148,7 @@ AI/neural_network/
 `ConvBnSiLUOperator` 多继承 `gpu::GpuOperator` 接入 GPU：
 
 - **silu GPU 核**：`SiluOperator` 多继承 `OperatorBase + gpu::GpuOperator`，`supports_gpu()=true`、`gpu_kernel_supported()=true`，实现 `forward_device`（forward + backward，仿 activation 样板）；elementwise shader 增 silu 前/反向 GLSL——消除每层 conv 后 silu 断点。
-- **训练态** `forward_device → training_gpu_forward()`：逐子算子（conv2d/batch_norm/silu）调 `forward_device` 委托各自 GPU 核（设备一致性 + 最少传输，后层自管理）；GPU 失败回退 CPU。
+- **训练态** `forward_device`：因融合算子尚无配套 GPU backward（缺 `backward_gpu_impl`），训练态统一回退 CPU 子链（`CompositeOperator::forward/backward`），与 CPU 基线一致、保证参数梯度可累积；原 `training_gpu_forward()`（逐子算子 `forward_device` 委托）保留供后续接入 GPU backward 时启用（若启用需一并实现融合算子 GPU 反向与 CPU 缓存就位）。
 - **推理态** `forward_device → run_gpu_forward() → forward_gpu_impl()`：BN 权重预合成（`W'=γ·inv_std·W`、`b'=γ·inv_std·(b−μ)+β`）+ 单一 `cbs_shader.h`（每线程一个输出像素，`glDispatchCompute(OW, OH, B*OC)`）；GPU 失败回退 CPU。
 - **conv2d 访问器**：`conv2d_operator.h` 新增 `get_in/out_channels_kernel_size_stride_padding` 公开结构访问器，供 CBS 预合成读取卷积结构参数。
 - **dispatch 观测**：`rhi/compute_shader.h` 的 `compute_shader_dispatcher` 增线程安全 dispatch 计数（`dispatch_count()/reset_dispatch_count()`），`test_gpu_cpu_benchmark` 打印 "GPU 真实 dispatch 次数"（`TrainBench/InferBench.dispatches_gpu`）——判别 GPU 算子真实分发 vs CPU 回退。

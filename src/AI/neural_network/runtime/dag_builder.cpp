@@ -282,7 +282,9 @@ mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
     const NetworkConfig& config)
 {
     // ── Step 0: 自动推导融合 pass（conv2d→bn→silu 三连 → conv_bn_silu）──
-    const NetworkConfig cfg = fuse_conv_bn_silu(config);
+    // 由 config.fuse_conv_bn_silu 控制：开启则折叠（推理态 CBS 快路径）；
+    // 关闭则保留独立 conv/bn/silu 算子（训练态走各自完整 GPU forward+backward）。
+    const NetworkConfig cfg = config.fuse_conv_bn_silu ? fuse_conv_bn_silu(config) : config;
 
     // ── Step 1: 拓扑排序 ──
     auto sort_result = topological_sort(cfg.operators, cfg.connections);

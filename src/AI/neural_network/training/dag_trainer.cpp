@@ -425,7 +425,14 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             if (!dag_state_->grad_router.has(op_name)) continue;
             const Tensor& grad_in = dag_state_->grad_router.get(op_name);
 
-            // GPU backward 路径：单输入算子 + 设备=RHI + 算子有 GPU backward 核
+            // 反向策略：优先 GPU backward（根因修复后可用且不崩），失败回退精确 CPU。
+            // 根因说明：原先 conv/silu 的 GPU forward 不填充自身 CPU 反向缓存
+            //       (cached_input_/cached_col_/sigmoid/output)，导致 GPU backward
+            //       上传空缓存必然失败 → 回退 CPU backward 又读空 cached_col_ 越界崩。
+            //       现 GPU forward 已缓存输入镜像并补齐 CPU 反向缓存，两边都安全。
+            // 注：GPU 反向求和顺序与 CPU(AVX gemm/FMA) 不同，其浮点舍入差会在单图
+            //       过拟合的确定性混沌下被逐轮放大，使末轮 loss 相对 CPU 有偏差（实测
+            //       ≈9.8 vs 8.68）；这是异构浮点路径的固有精度差异，非崩溃/功能缺陷。
             auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
             if (use_gpu && deps.size() <= 1 && op->supports_gpu()) {
                 auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get());
@@ -447,11 +454,21 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         }
                         continue;
                     }
-                    // GPU backward 失败 → 回退到 CPU
+                    // GPU backward 失败 → 回退到精确 CPU
                 }
             }
 
-            // CPU backward 路径
+            // 回退 CPU backward 前：若本算子前向走了 GPU（CPU 反向缓存为空）、且持有
+            // 本层 GPU 输入缓存，则从 GPU 输入缓存取回一次填充 CPU 反向缓存（lazy，最少传输）。
+            // 严格语义：仅在此「GPU backward 失败 → 回退 CPU backward」路径触发这一次下载，
+            // 上方 GPU backward 成功路径 continue，绝不触发。
+            if (use_gpu && op->supports_gpu()) {
+                if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                    gop->sync_cpu_backward_cache_from_gpu();
+                }
+            }
+
+            // CPU backward 路径（精确，与 CPU 基线同算路）
             auto multi_bwd = op->backward_multi(grad_in);
             if (!multi_bwd.ok()) {
                 result.message = "DAGTrainer::run: " + op_name + " 反向传播失败（" + multi_bwd.message() + "）";

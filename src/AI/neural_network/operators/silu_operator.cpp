@@ -41,6 +41,12 @@ mylib::result<Tensor> SiluOperator::forward(const Tensor& input) {
 }
 
 mylib::result<Tensor> SiluOperator::backward(const Tensor& grad_output) {
+    // 越界防护：CPU backward 依赖 cached_sigmoid_/cached_output_，任一无则无法反向
+    if (cached_sigmoid_.size() == 0 || cached_output_.size() == 0) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable,
+            "SiluOperator::backward: 缺少前向缓存（cached_sigmoid_/cached_output_），无法反向");
+    }
     Tensor dx(grad_output.shape());
 
     for (size_t i = 0; i < grad_output.size(); ++i) {
@@ -104,6 +110,10 @@ mylib::result<gpu::GpuTensor> SiluOperator::forward_gpu_impl(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
+    // 逐元素算子输出形状与输入一致（供下载时保持 4D [N,C,H,W]，兼容 CPU 下游算子读取）
+    if (input.has_shape()) {
+        out.set_shape(input.shape());
+    }
 
     rhi::compute_shader_config cfg;
     cfg.shader_source = gpu::shaders::k_elementwise_silu_forward_glsl;
@@ -134,7 +144,62 @@ mylib::result<gpu::GpuTensor> SiluOperator::forward_gpu_impl(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "SiLU GPU 调度失败: " + dr.error_message);
     }
+
+    // ── 最少传输：GPU forward 零下载 ──
+    // CPU 反向缓存仅在「不下载即可获得」时填充：
+    //   - from_cpu：run_gpu_forward 已把 CPU 数据存入 gpu_input_cache_ 的 host_data
+    //     （天然 CPU 镜像），本处直接拷贝，免费。
+    //   - from_gpu：前层 GPU 共享，无 host 镜像 → 本轮不填 cached_input_（保持空），
+    //     GPU backward 复用 gpu_input_cache_；仅真正回退 CPU backward 时 sync 一次下载。
+    if (input.has_host()) {
+        cached_input_ = Tensor(input.has_shape() ? input.shape()
+                                                 : std::vector<size_t>{input.element_count()});
+        const size_t n_in = std::min(cached_input_.size(), input.host_data().size());
+        std::copy(input.host_data().begin(),
+                  input.host_data().begin() + static_cast<std::ptrdiff_t>(n_in),
+                  cached_input_.data());
+        build_cpu_backward_cache_();   // 补齐 CPU backward 的 sigmoid/output 缓存
+    } else {
+        cached_input_ = Tensor();
+        cached_sigmoid_ = Tensor();
+        cached_output_ = Tensor();
+    }
     return mylib::result<gpu::GpuTensor>::success(std::move(out));
+}
+
+// 基于 cached_input_（非空）重建 CPU 反向缓存 cached_sigmoid_/cached_output_
+void SiluOperator::build_cpu_backward_cache_() {
+    // 越界防护：空输入不填充（仿照源实现对空容量的安全检查）
+    if (cached_input_.size() == 0) return;
+    cached_sigmoid_ = Tensor(cached_input_.shape());
+    cached_output_ = Tensor(cached_input_.shape());
+    for (size_t i = 0; i < cached_input_.size(); ++i) {
+        float x = cached_input_.data()[i];
+        float sig = 1.0f / (1.0f + std::exp(-x));
+        cached_sigmoid_.data()[i] = sig;
+        cached_output_.data()[i] = x * sig;
+    }
+}
+
+// 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，仅回退时这一次下载）
+bool SiluOperator::sync_cpu_backward_cache_from_gpu() {
+    // 已有 CPU 反向缓存（from_cpu 免费填充 / 本层 CPU 前向填充）→ 无需取回
+    if (cached_input_.size() > 0) return true;
+    if (!gpu_input_cache_.has_gpu_buffer()) return false;   // 无 GPU 输入源
+
+    auto& ctx = compute::compute_context::instance();
+    gpu::GpuTensor copy = gpu_input_cache_.share_buffer();
+    if (!ctx.download_from_gpu(copy)) return false;          // 仅回退路径这一次下载
+
+    cached_input_ = Tensor(gpu_input_cache_.has_shape()
+                               ? gpu_input_cache_.shape()
+                               : std::vector<size_t>{gpu_input_cache_.element_count()});
+    const size_t n_in = std::min(cached_input_.size(), copy.host_data().size());
+    std::copy(copy.host_data().begin(),
+              copy.host_data().begin() + static_cast<std::ptrdiff_t>(n_in),
+              cached_input_.data());
+    build_cpu_backward_cache_();   // 重建 sigmoid/output
+    return true;
 }
 
 // GPU 反向：dX = dY * (sig + x*sig*(1-sig))
@@ -153,11 +218,22 @@ mylib::result<Tensor> SiluOperator::backward_gpu_impl(const Tensor& grad_output)
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 缓冲分配失败");
     }
-    gpu_x.set_host(cached_input_.values(), LayoutKind::image);
     gpu_dy.set_host(grad_output.values(), LayoutKind::image);
-    if (!ctx.upload_to_gpu(gpu_x) || !ctx.upload_to_gpu(gpu_dy)) {
+    if (!ctx.upload_to_gpu(gpu_dy)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 上传失败");
+    }
+
+    // 输入优先复用本算子前向的 GPU 输入缓存（零重传）；仅无 GPU 输入缓存时
+    // 才从 cached_input_ 上传一次（CPU 单设备回退场景）。
+    if (gpu_input_cache_.has_gpu_buffer()) {
+        gpu_x = gpu_input_cache_;   // 共享前向 GPU 输入 buffer，零上传
+    } else {
+        gpu_x.set_host(cached_input_.values(), LayoutKind::image);
+        if (!ctx.upload_to_gpu(gpu_x)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, "backward GPU 输入上传失败");
+        }
     }
 
     auto* disp = ctx.dispatcher();

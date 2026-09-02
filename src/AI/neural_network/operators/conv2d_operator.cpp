@@ -189,6 +189,12 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
 }
 
 mylib::result<Tensor> Conv2dOperator::backward(const Tensor& grad_output) {
+    // 越界防护（W2）：CPU backward 依赖 cached_input_/cached_col_，任一无则无法反向
+    if (cached_input_.size() == 0 || cached_col_.size() == 0) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable,
+            "Conv2dOperator::backward: 缺少前向缓存（cached_input_/cached_col_），无法反向");
+    }
     // 接受 4D [N,Cout,Hout,Wout] 或 3D [Cout,Hout,Wout]（向后兼容）
     const bool is3d = (grad_output.ndim() == 3);
     const size_t batch_n = is3d ? 1 : grad_output.dim(0);
@@ -565,7 +571,92 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
     // 输出携带形状，供 GPU→GPU 链后算子（如 BN/后续 Conv/Pool）解析
     out.set_shape({B, static_cast<size_t>(OC), static_cast<size_t>(OH), static_cast<size_t>(OW)});
 
+    // ── 最少传输：GPU forward 零下载 ──
+    // CPU 反向缓存（cached_input_/cached_col_）仅在「不下载即可获得」时填充：
+    //   - from_cpu：run_gpu_forward 在 upload 前已把 CPU 数据存入 gpu_input_cache_
+    //     的 host_data（天然有 CPU 镜像），此处直接拷贝，免费、不下载。
+    //   - from_gpu：前层 GPU 共享，无 host 镜像，本轮不填 cached_input_（保持空），
+    //     GPU backward 直接复用 gpu_input_cache_（零重传）；仅当真正回退 CPU backward
+    //     时才由 sync_cpu_backward_cache_from_gpu() 下载一次重建。
+    if (input.has_host()) {
+        cached_input_ = Tensor({B, (size_t)IC, (size_t)H, (size_t)W});
+        const size_t n_in = std::min(cached_input_.size(), input.host_data().size());
+        std::copy(input.host_data().begin(),
+                  input.host_data().begin() + static_cast<std::ptrdiff_t>(n_in),
+                  cached_input_.data());
+        // 补齐 CPU backward 需要 im2col 列缓存（越界防护见 build_cached_col_）
+        build_cached_col_();
+    } else {
+        // 无 CPU 镜像：清空 CPU 反向缓存，防止上轮陈旧数据污染本轮回退/反向
+        cached_input_ = Tensor();
+        cached_col_.clear();
+    }
+
     return mylib::result<gpu::GpuTensor>::success(std::move(out));
+}
+
+// 基于 cached_input_（非空）重建 im2col 列缓存；空输入不填充，杜绝越界（W2）
+void Conv2dOperator::build_cached_col_() {
+    cached_col_.clear();
+    if (cached_input_.size() == 0) return;   // 越界防护：无输入绝不填充
+
+    // 从 cached_input_ 推算空间尺寸（兼容 4D [B,C,H,W] 与 3D [C,H,W]）
+    int H = 0, W = 0;
+    if (cached_input_.ndim() == 4) {
+        H = static_cast<int>(cached_input_.dim(2));
+        W = static_cast<int>(cached_input_.dim(3));
+    } else if (cached_input_.ndim() == 3) {
+        H = static_cast<int>(cached_input_.dim(1));
+        W = static_cast<int>(cached_input_.dim(2));
+    } else {
+        return;
+    }
+    const size_t B = cached_batch_n_ > 0 ? cached_batch_n_
+                    : (cached_input_.ndim() == 4 ? cached_input_.dim(0) : 1);
+    const size_t C = in_channels_;
+    const int k = static_cast<int>(kernel_size_);
+    int OH = out_h_ > 0 ? out_h_ : 0;
+    int OW = out_w_ > 0 ? out_w_ : 0;
+    if (OH <= 0 || OW <= 0) return;
+
+    const size_t col_size = C * static_cast<size_t>(k) * static_cast<size_t>(k)
+                            * static_cast<size_t>(OH) * static_cast<size_t>(OW);
+    const int p = static_cast<int>(padding_);
+    const int s = static_cast<int>(stride_);
+    cached_col_.resize(B * col_size);
+    core::aligned_vector<float> col_buf(col_size, 0.0f);
+    for (size_t n = 0; n < B; ++n) {
+        const float* sample_in = cached_input_.data()
+            + n * C * static_cast<size_t>(H) * static_cast<size_t>(W);
+        im2col(sample_in, static_cast<int>(C), H, W,
+               k, k, p, p, s, s, col_buf.data(), OH, OW);
+        std::memcpy(cached_col_.data() + n * col_size,
+                    col_buf.data(), col_size * sizeof(float));
+    }
+}
+
+// 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，仅回退时这一次下载）
+bool Conv2dOperator::sync_cpu_backward_cache_from_gpu() {
+    // 已有 CPU 反向缓存（from_cpu 免费填充 / 本层 CPU 前向填充）→ 无需取回
+    if (cached_input_.size() > 0) return true;
+    // 无 GPU 输入源或形状信息 → 无法取回（CPU 回退不安全）
+    if (!gpu_input_cache_.has_gpu_buffer() || !gpu_input_cache_.has_shape()
+        || gpu_input_cache_.shape().size() != 4) return false;
+
+    auto& ctx = compute::compute_context::instance();
+    gpu::GpuTensor copy = gpu_input_cache_.share_buffer();  // 共享 GPU buffer，不拷贝 host
+    // 从 GPU 输入缓存取回一次（仅在回退 CPU backward 路径执行）
+    if (!ctx.download_from_gpu(copy)) return false;
+
+    const auto& shp = gpu_input_cache_.shape();
+    cached_batch_n_ = shp[0];
+    cached_input_ = Tensor({shp[0], shp[1], shp[2], shp[3]});
+    const size_t n_in = std::min(cached_input_.size(), copy.host_data().size());
+    std::copy(copy.host_data().begin(),
+              copy.host_data().begin() + static_cast<std::ptrdiff_t>(n_in),
+              cached_input_.data());
+    build_cached_col_();   // 重建 CPU 反向所需的 im2col 列缓存
+    return true;
 }
 
 // 设备感知入口
@@ -596,7 +687,7 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
 
-    // 形状参数（从 forward 时缓存）
+    // 形状参数（从 forward 时缓存；输入空间尺寸优先取 GPU 输入缓存携带的 shape）
     size_t B = cached_batch_n_ > 0 ? cached_batch_n_ : 1;
     int OC = static_cast<int>(out_channels_);
     int IC = static_cast<int>(in_channels_);
@@ -604,8 +695,13 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
     int OH = out_h_;
     int OW = out_w_;
     int H = 0, W = 0;
-    // 从 cached_input_ 推算 H, W
-    if (cached_input_.ndim() == 4) {
+    // 取回输入空间尺寸（兼容 gpu_input_cache_ 携带 shape 与 CPU 缓存两种来源）
+    if (gpu_input_cache_.has_shape() && gpu_input_cache_.shape().size() == 4) {
+        B = gpu_input_cache_.shape()[0];
+        H = static_cast<int>(gpu_input_cache_.shape()[2]);
+        W = static_cast<int>(gpu_input_cache_.shape()[3]);
+    } else if (cached_input_.ndim() == 4) {
+        B = cached_input_.dim(0);
         H = static_cast<int>(cached_input_.dim(2));
         W = static_cast<int>(cached_input_.dim(3));
     } else if (cached_input_.ndim() == 3) {
@@ -616,16 +712,29 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
     int P = static_cast<int>(padding_);
     int KK = IC * k * k;
 
-    // 上传权重、grad_output、cached_input
+    if (B == 0 || H <= 0 || W <= 0) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable,
+            "backward GPU：缺少卷积输入 shape，回退 CPU");
+    }
+
+    // 上传权重与 grad_output；输入优先复用本算子前向的 GPU 输入缓存（零重传），
+    // 仅当无 GPU 输入缓存时才从 cached_input_ 上传一次（CPU 单设备回退场景）。
     gpu::GpuTensor gpu_w, gpu_dy, gpu_x;
     auto upload = [&](gpu::GpuTensor& gt, const Tensor& t) -> bool {
         if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image)) return false;
         gt.set_host(t.values(), LayoutKind::image);
         return ctx.upload_to_gpu(gt);
     };
-    if (!upload(gpu_w, weight_.value()) || !upload(gpu_dy, grad_output) || !upload(gpu_x, cached_input_)) {
+    if (!upload(gpu_w, weight_.value()) || !upload(gpu_dy, grad_output)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 上传失败");
+    }
+    if (gpu_input_cache_.has_gpu_buffer()) {
+        gpu_x = gpu_input_cache_;   // 共享前向 GPU 输入 buffer，零上传
+    } else if (!upload(gpu_x, cached_input_)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 输入上传失败");
     }
 
     auto* disp = ctx.dispatcher();

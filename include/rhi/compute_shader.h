@@ -514,6 +514,14 @@ namespace rhi {
                     if (on_pool_retire_all_) on_pool_retire_all_();
                 }
 
+                // 单算子路径统一失效描述符集缓存：
+                // 缓存 set 内保存的是资源裸指针（gl_buffer*），其持有者（GpuTensor/调用方）在本算子
+                // 返回后即释放缓冲（glDeleteBuffers）。若不清除缓存，后续 dispatch 因分配器复用了相同
+                // 对象地址而命中旧 set，glBindBufferBase 将绑定已销毁的缓冲对象 → GL_INVALID_OPERATION(0x1282)。
+                // 与批处理路径（end_batch_submit 内 descriptor_set_cache_.clear()）的语义保持一致：
+                // 在任何 CPU 可能释放被引用缓冲的同步点之后，缓存一律失效。
+                descriptor_set_cache_.clear();
+
             } catch (const std::exception& e) {
                 result.error_message = std::string("调度异常: ") + e.what();
                 print(MES::_err, "<ComputeDispatcher> " + result.error_message);

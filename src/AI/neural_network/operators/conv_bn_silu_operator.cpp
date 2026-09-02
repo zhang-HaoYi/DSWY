@@ -211,7 +211,10 @@ mylib::result<gpu::ComputeOutput> ConvBnSiLUOperator::forward_device(
         training_mode = bn->training();
     }
     if (training_mode) {
-        // 训练态：委托子链 forward_device（conv→bn→silu 各自 GPU 核）
+        // 训练态：委托子链 forward_device（conv→bn→silu 各自 GPU 核）。
+        // 注意：DAG 侧是否折叠融合由 fuse_conv_bn_silu 开关控制——若关闭融合，
+        // 本融合算子不会出现在 DAG，训练走独立 conv/bn/silu（各自完整 GPU forward+backward）。
+        // 此处仅当 DAG 因其它原因保留下 fusion 节点时，训练态仍委托子链 GPU。
         auto r = training_gpu_forward(in);
         if (!r.ok()) {
             // 子链 GPU 失败 → 回退 CPU 前向

@@ -47,6 +47,7 @@ struct NetworkConfig {
     LossConfig loss;                                // 损失函数配置
     std::map<std::string, std::any> training;       // 训练配置
     data::DatasetConfig dataset;                    // 数据集配置
+    bool fuse_conv_bn_silu = true;                  // 是否自动折叠 conv2d→bn→silu 为融合算子（默认开；关闭则保留独立算子，供训练态走各自 GPU forward+backward）
 };
 
 // 配置解析器接口

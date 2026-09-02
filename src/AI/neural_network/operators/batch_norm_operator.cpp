@@ -447,6 +447,12 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         cached_xhat_ = Tensor(input.shape());
         std::copy(gpu_normalized.host_data().begin(), gpu_normalized.host_data().end(),
                   cached_xhat_.data());
+        // 补齐 CPU backward 需要的每通道 inv_std 缓存（CPU backward 依赖 cached_inv_std_）
+        // GPU forward 不调用 CPU forward()，故此处基于 batch var 显式计算，避免读取为空。
+        cached_inv_std_.resize(C);
+        for (size_t c = 0; c < C; ++c) {
+            cached_inv_std_[c] = 1.0f / std::sqrt(cached_batch_var_[c] + eps_);
+        }
 
         // 输出携带形状，供 GPU→GPU 链后算子解析
         out.set_shape(input.shape());

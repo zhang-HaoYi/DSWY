@@ -41,11 +41,18 @@ public:
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
+    // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
+    bool sync_cpu_backward_cache_from_gpu() override;
+
 protected:
     // GpuOperator 核接口（在 .cpp 实现）
     bool gpu_kernel_supported() const override;
     mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
     mylib::result<Tensor> backward_gpu_impl(const Tensor& grad_output) override;
+
+private:
+    // 基于 cached_input_（非空）重建 CPU 反向缓存 cached_sigmoid_/cached_output_
+    void build_cpu_backward_cache_();
 
 private:
     std::vector<Parameter*> parameters_;     // 空参数列表

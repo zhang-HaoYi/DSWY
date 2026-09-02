@@ -99,10 +99,16 @@ namespace opengl {
                     }
                 }
                 // shared_ptr 版本：用于 forward/backward 共用 GPU buffer 的场景
+                // 同时保活缓冲：这是 batch 路径正确性的关键——验收时 operator 返回后其局部缓冲
+                // 可能被释放，而 recorder 快照的 descriptor_set 需在批尾重放时才绑定；若只存
+                // 裸指针则 data.buffer 悬垂，glBindBufferBase 绑定已销毁对象 → GL_INVALID_OPERATION(0x1282)。
+                // 持有 shared_ptr 使缓冲生命周期覆盖到该 set 存活期（批内快照→批尾重放），
+                // 批尾同步后 set 释放，缓冲随之释放，语义与既有同步点退役一致。
                 else if (std::holds_alternative<std::shared_ptr<buffer>*>(write.resource)) {
                     auto* buf_ptr = std::get<std::shared_ptr<buffer>*>(write.resource);
                     if (buf_ptr && *buf_ptr) {
-                        data.buffer = dynamic_cast<gl_buffer*>(buf_ptr->get());
+                        data.captured_buffer = *buf_ptr;   // 共享所有权，保活缓冲
+                        data.buffer = dynamic_cast<gl_buffer*>(data.captured_buffer.get());
                     }
                 }
                 else if (std::holds_alternative<std::unique_ptr<texture>*>(write.resource)) {
@@ -236,7 +242,8 @@ namespace opengl {
             descriptor_type type;
             uint32_t binding;
             uint32_t array_element;
-            gl_buffer* buffer = nullptr;
+            gl_buffer* buffer = nullptr;                     // 指向 buffer 对应 gl_buffer（可能被转成 shared_data 捕获）
+            std::shared_ptr<rhi::buffer> captured_buffer;      // shared_ptr 写入时保活缓冲（batch 批尾重放仍需存活）
             gl_texture* texture = nullptr;
             gl_sampler* sampler = nullptr;
         };

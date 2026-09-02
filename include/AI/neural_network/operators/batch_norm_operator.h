@@ -82,6 +82,11 @@ public:
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
+    // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
+    // BN 的 CPU 反向缓存（cached_xhat_/cached_inv_std_/batch 统计）在其 GPU 前向训练态
+    // 已作为运行统计更新 / 归一化尺度的必要结果就绪，故无需额外取回，直接可用。
+    bool sync_cpu_backward_cache_from_gpu() override { return true; }
+
 protected:
     bool gpu_kernel_supported() const override;
     mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;

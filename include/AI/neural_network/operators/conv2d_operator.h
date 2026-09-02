@@ -58,6 +58,9 @@ public:
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
+    // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
+    bool sync_cpu_backward_cache_from_gpu() override;
+
     // 结构参数公开访问（供融合算子等复合算子读取卷积结构）
     size_t get_in_channels() const { return in_channels_; }
     size_t get_out_channels() const { return out_channels_; }
@@ -95,6 +98,9 @@ private:
         int ksize_h, int ksize_w, int pad_h, int pad_w,
         int stride_h, int stride_w,
         float* data_im);
+
+    // 基于 cached_input_（非空）重建 im2col 列缓存 cached_col_（越界防护：空输入不填充）
+    void build_cached_col_();
 
     size_t in_channels_ = 0;    // 输入通道数
     size_t out_channels_ = 0;   // 输出通道数

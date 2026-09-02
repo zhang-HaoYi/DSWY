@@ -90,6 +90,14 @@ public:
     const GpuTensor& gpu_input_cache() const { return gpu_input_cache_; }
     const GpuTensor& gpu_output_cache() const { return gpu_output_cache_; }
 
+    // ── CPU 反向缓存按需取回（lazy 方案，最少传输）──
+    // DAG 训练器在「GPU backward 失败 → 回退 CPU backward」前调用：
+    // 若本算子前向走了 GPU（cached_input_ 等 CPU 反向缓存为空）、且本层 GPU 输入缓存
+    // 持有 GPU buffer，则从 GPU buffer 取回一次填充 CPU 反向缓存，供 CPU backward 使用。
+    // 严格语义：仅在真正回退 CPU backward 时才发生这一次下载；GPU backward 成功路径不触发。
+    // 默认实现返回 true（算子无需 CPU 反向缓存同步）。返回 false 表示无法取回（CPU 回退不安全）。
+    virtual bool sync_cpu_backward_cache_from_gpu() { return true; }
+
     // ── backward GPU 入口（与 forward_device 对称）──
     // 输入 grad_output（CPU），输出 grad_input（CPU Tensor）
     mylib::result<Tensor>
