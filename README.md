@@ -257,7 +257,7 @@ cmake --preset x64-debug-manifest
 | [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎、动画引擎（easing/tween/animation_manager）、console_output 控件（ANSI 色/环形缓冲）、TreeView
 控件、Markdown 渲染器、Dock 停靠系统（旧坐标快照 HTML 已移除）、**声明式+无阻塞重构**：主题令牌（theme_tokens 解析 `${pal.xxx}` 与切换订阅，S0）＋
 声明式地基（`ui_node` IR＋代码内联 DSL＋数据绑定骨架＋声明式编译器，S1）＋ 声明式布局引擎（约束＋两趟求解 box_solver，S2）＋
-无阻塞异步（后台调度+回投+主循环去忙等，S3）＋ HTML 语义声明＋JS 声明式绑定（与 DSL 同 IR，S4）＋ 无边框外壳（frameless_window 声明式工厂，S4.5）｜ STATIC | [docs](docs/ui/window_ui/) |
+无阻塞异步（后台调度+回投+主循环去忙等，S3）＋ HTML 语义声明＋JS 声明式绑定（与 DSL 同 IR，S4）＋ 无边框外壳（frameless_window 声明式工厂，S4.5）＋ 验收修补 T1–T3：声明式 view 视图（`declarative/view`，挂载 scene + resize 重排 + 扣除自绘标题栏高抹除占画布 + `lifetime_token`）、sdl2 资源析构安全（`m_owns_renderer` 防二次释放 / device 悬垂消除）、`window_ui_demo` 交互式验收程序（`tests/ui/window_ui_demo.cpp`）｜ STATIC | [docs](docs/ui/window_ui/) |
 | [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 双缓冲差异渲染（逐格 diff + 单次写入 + 无变化零 I/O）+ 屏幕归属协调（多画布叠加处理）、UTF-8/CJK 支持、交互控件（TextInput/Spinner/ListView/TreeView/InteractiveMenu）、OpenCode 主题 | HEADER_ONLY | — |
 
 ## 统一错误处理

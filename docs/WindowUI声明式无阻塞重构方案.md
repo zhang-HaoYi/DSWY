@@ -183,3 +183,15 @@
 
 - **回滚**：每阶段独立提交，回归失败即回退该阶段。
 
+## 9. 验收修补 T1–T3 状态（2026-09-03）
+
+S0–S4.5 交付后，补齐「声明式 UI 真正上屏」「双后端资源析构安全」并落地交互式验收程序：
+
+- **T1 声明式 view 视图**：新增 `declarative/view`（`ui::declarative::view`）——编译完成的 `ui_node` 挂载到 scene 可视、`relayout(viewport)` 复用 box\_solver 重算回填 bounds、窗口 resize 自动重排、`content_viewport` 扣除自绘标题栏高（代码层抹除占画布）、scene 钩子 + `lifetime_token` 防悬垂、`unmount()`；compiler `compile` 增可选 `node_control_list` 快照出口、`window_titlebar::height()`。==交付==（`test_window_ui_declarative` 17 用）。
+
+- **T2 sdl2 资源析构安全**：`sdl2_context` `m_owns_renderer` 消 renderer 二次释放、`sdl2_device` 捕获共享 stats 消 device 悬垂、`window_context` 先 reset scene 再 shutdown、`set_borderless` owns 守卫 + re-init 不泄漏。==交付==（`test_sdl2_destructor_safety`，未注册 CTest）。
+
+- **T3 window\_ui\_demo 验收程序**：`tests/ui/window_ui_demo.cpp` + CMake 目标，终端选后端（SDL2/OpenGL/DX12），端到端体现 view+布局+resize 重排+标题栏抹除+frameless+控件+主题令牌+T 键切换+async 回投+数据绑定+干净退出。==交付==（SDL2 进主循环、OpenGL 干净退出(0)、DX12 见遗留优雅退出）。
+
+- **遗留（重要）**：① **DX12 后端 UI 覆盖层仍为 OpenGL 实现**——`rhi_ui_context`/`rhi_ui_renderer` 依赖 OpenGL 上下文、DX12 窗口无 GL 上下文 → 无法真正渲染 UI；demo 的 DX12 分支用 SEH 检测到该限制后**优雅提示并干净退出（不崩溃）**，**不作为 DX12 UI 渲染验收**，真正的 DX12 UI 渲染器/覆盖层改造留待后续，避免误判 DX12 已支持 UI 渲染；② 无害尾端崩溃：进程收尾时线程池访问早析构日志管理所致（最末端静态析构），已明确不改。
+

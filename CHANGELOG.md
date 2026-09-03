@@ -7,7 +7,20 @@
 
 ***
 
-## \[Unreleased] - 2026-09-03
+## \[Unreleased\] - 2026-09-03
+
+### 🎁 WindowUI：声明式重构验收修补 T1–T3（声明式 view 视图 + sdl2 析构安全 + window_ui_demo 验收程序）
+
+在 S0–S4.5 声明式 + 无阻塞重构交付之上做验收修补，完善「声明式 UI 真正上屏」与「资源析构安全」，并落地交互式验收程序。
+
+- **T1（dev 只声明式视图 resize 重排 + 标题栏占用抹除）**：新增 `ui::declarative::view`（`include/UI/declarative/view.h` + `src/ui_core/declarative/view.cpp`）——把声明式 `ui_node` 挂载到 scene 上可视、`relayout(viewport)` 复用 `box_solver` 重算并回填控件 bounds、窗口 resize 自动重排；`content_viewport` 扣除自绘标题栏高（代码层抹除占画布）；scene 新增 `add_declarative_relayout/remove` 钩子 + `lifetime_token`（防 scene 先析构悬垂）；`unmount()` 卸载。compiler 的 `compile` 增加可选 `node_control_list` 快照出口；`window_titlebar` 新增 `height()`。测试 `tests/ui/test_window_ui_declarative.cpp`（17 用）。
+- **T2（sdl2 资源析构安全）**：消除 renderer 二次释放——`sdl2_context` 新增 `m_owns_renderer`，宿主复用 renderer 不重复销毁、`initialize` 成功显式 owns；消除 device 悬垂——`sdl2_device` 析构回调改捕获共享 `sdl2_device_stats`（shared_ptr + atomic 计数），font/texture 晚于 device 析构仍安全；`window_context` 析构先 `m_scene.reset()` 再 `adapter->shutdown()`，保证 SDL 资源在 renderer 存活时释放；`set_borderless` 加 owns 守卫（宿主路径拒绝重建不触摸句柄）；re-init 不泄漏 renderer。测试 `tests/ui/test_sdl2_destructor_safety.cpp`（命令行真后端 init+shutdown 集成验证，未注册 CTest）。
+- **T3（window_ui_demo 验收程序）**：新增 `tests/ui/window_ui_demo.cpp`——终端选后端（1 SDL2 / 2 RHI-OpenGL / 3 RHI-DX12，非法输入回退 SDL2），体现声明式 UI（view + 布局 + resize 重排 + 标题栏抹除）、`frameless_window` 无边框外壳、控件（button/label/text_input/进度）、主题令牌 + T 键切换、async 后台任务 + 回投、数据绑定、干净退出。CMake 注册目标；`tests/ui/README.md` 说明。修复：进度 worker 防重复启动、text_input 聚焦时不误触主题快捷键、RHI 平台窗口 RAII 所有权恰好释放、apply_theme 刷新 text_input、失败路径统一清理。实测：SDL2 启动进入主循环、OpenGL 干净退出(0)、DX12 之前 ACCESS_VIOLATION。
+
+### ⚠️ WindowUI：已知遗留——DX12 后端 UI 覆盖层仍为 OpenGL 实现（不作为 DX12 UI 渲染验收）
+
+- **DX12 后端 UI 覆盖层仍为 OpenGL 实现**：`rhi_ui_context`/`rhi_ui_renderer` 依赖 OpenGL 上下文，DX12 窗口无 GL 上下文 → 无法真正渲染 UI。`window_ui_demo` 的 DX12 分支现用 SEH 检测到该限制后**优雅提示并干净退出（不崩溃）**，**不作为 DX12 UI 渲染验收**；真正的 DX12 UI 渲染器/覆盖层改造超出本次范围，留待后续。请明确此遗留，避免误判 DX12 已支持 UI 渲染。
+- **无害尾端崩溃**：程序进程收尾时线程池访问早析构日志管理所致（最末端静态析构），已明确不改。
 
 ### 🗑 WindowUI：删除被取代的旧「坐标快照」HTML 机制（迁移至语义声明）
 

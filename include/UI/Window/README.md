@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.11.0 · **最后更新**: 2026-09-03
+**版本**: v3.11.1 · **最后更新**: 2026-09-03
 
 ---
 
@@ -508,6 +508,12 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.11.1 (2026-09-03)**：声明式重构验收修补 T1–T3
+  - **T1 声明式 view 视图**：新增 `include/UI/declarative/view.h` + `src/ui_core/declarative/view.cpp`（`ui::declarative::view`）——把编译完成的声明式 `ui_node` 挂载到 scene 上可视、`relayout(viewport)` 复用 S2 `box_solver` 重算并回填控件 bounds、窗口 resize 自动重排；`content_viewport` 扣除自绘标题栏高（代码层抹除占画布）；scene 新增 `add_declarative_relayout`/`remove` 钩子 + `lifetime_token`（防 scene 先析构悬垂）；`unmount()` 卸载；compiler 的 `compile` 增加可选 `node_control_list` 快照出口、`window_titlebar` 新增 `height()`；`tests/ui/test_window_ui_declarative.cpp`（17 用）
+  - **T2 sdl2 资源析构安全**：`sdl2_context` 新增 `m_owns_renderer`（消 renderer 二次释放，宿主复用不重复销毁、initialize 成功显式 owns）；`sdl2_device` 析构回调改捕获共享 `sdl2_device_stats`（shared_ptr + atomic，消 device 悬垂、font/texture 晚析构仍安全）；`window_context` 析构先 `m_scene.reset()` 再 `adapter->shutdown()`；`set_borderless` owns 守卫 + re-init 不泄漏；`tests/ui/test_sdl2_destructor_safety.cpp`（命令行真后端集成验证，未注册 CTest）
+  - **T3 window_ui_demo 验收程序**：新增 `tests/ui/window_ui_demo.cpp`（终端选后端 SDL2/OpenGL/DX12），端到端体现声明式 UI（view+布局+resize 重排+标题栏抹除）、frameless 无边框外壳、控件、主题令牌+T 键切换、async 后台任务+回投、数据绑定、干净退出
+  - **遗留**：DX12 后端 UI 覆盖层仍为 OpenGL 实现（`rhi_ui_context`/`rhi_ui_renderer` 依赖 GL 上下文，DX12 窗口无 GL → 无法真正渲染 UI，demo 的 DX12 分支 SEH 检测后优雅退出、不作为 DX12 UI 渲染验收，改造留待后续）；尾端线程池访问早析构日志的无害静态析构崩溃不改
 
 - **v3.11.0 (2026-09-03)**：声明式 + 无阻塞重构（S0–S4.5 交付，详 `docs/开发手册/ui/window_ui/10_declarative.md`）
   - **S0 主题令牌**：`declarative/theme_tokens.h` + `src/ui_core/declarative/theme_resolver.cpp`——`resolve(token)→token_resolve{color,hit}`、未知令牌透明回退、主题切换订阅 `add_theme_listener`；`test_theme_tokens` 通过
