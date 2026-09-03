@@ -18,6 +18,18 @@
 10. **val/test 评估去特化**：loss 评估走 Dataset 基类统一 `indices_by_split` 接口（no\_grad 纯推理取 val\_loss/test\_loss，不 backward、不更新参数），可视化保留在 image 数据集（`DetectDataset` 分支）
 11. **融合算子 + DAG 自动推导**：新增 `ConvBnSiLUOperator`（推理态把 conv2d→bn→silu 折叠为单 pass 融合 forward，训练态走子链/反向委托子链）；`dag_builder` 提供 `fuse_conv_bn_silu` 自动推导 pass，`build()` 把单入单出叶子链 `conv2d→batch_norm→silu` 自动折叠为单一融合节点（由 `NetworkConfig::operator_fusion` 开关控制，默认 true；不改变用户配置自动生效）
 
+### 配置驱动约束审计（2026-09-02，仅记录未改代码）
+
+对「配置驱动网络、无特化区域」约束的架构审计：网络结构完全由 `NetworkConfig` 定义；新增算子应经注册表自动接入，无需改 Builder/执行框架。审计确认约束两大支柱成立，但存在 2 个特化缺口 + 2 个可接受的特化点。
+
+**符合点**：算子按名称经注册表实例化（`builtin_registry.cpp` 的 `register_operator`），新增原子/复合算子接入注册表即可被配置驱动创建；网络拓扑由 `NetworkConfig.connections` 推导（DAGTopo），非硬编码；GPU 设备下发用 `dynamic_cast<gpu::GpuOperator*>`（抽象接口，非具体算子）；`dag_builder.cpp` 的 `fuse_conv_bn_silu` pass 在配置拷贝上做图折叠，不污染原始 config 结构。
+
+**特化缺口 1（主要风险）——算子 setup 的类型分派**：`inference_engine.cpp` 的 `configure_operator()`（约 L41-62）、`trainer.cpp` 的 `configure_operator()`（约 L30-49）、`dag_builder.cpp` 的 `try_setup_operator()`（约 L46-73）三处各按具体类型 dynamic_cast 分派 setup（Dense/Conv2d/BatchNorm/Silu/Upsample/Concat/C2f/SPPF/DetectHead），`try_setup_operator` 并以 fallback「无需 setup 直接成功」覆盖 Silu/Concat/Upsample/Pooling/Activation。影响：新增需要 setup 的算子须在这 3 处各加一个 dynamic_cast 分支，违背「注册表即用、无需改 Builder」；根因是 setup 不在 `OperatorBase` 公共接口（setup 签名类型特定）。潜在改进：把 setup 抽象进 `OperatorBase` 虚函数（如 `virtual mylib::result<void> setup(const OperatorConfig&)`）+ 注册表携带「是否需要 setup」元数据，收敛 3 处特化。
+
+**特化缺口 2——多输入算子的执行特化**：`inference_engine.cpp` 约 L352-373 用 `dynamic_cast<DetectHeadOperator/ConcatOperator>` 识别多输入算子走 `forward_multi`；`dag_trainer.cpp` 约 L543、L861 用 `is_detect = (loss_fn_->type()=="yolov8")` 决定整批前向/逐样本损失。影响：新增多输入算子或新损失需框架层硬编码识别，非配置驱动；若误按单输入 forward 会取空多输入。潜在改进：注册表携带「输入数量/多输入」元数据 + 算子暴露统一 `forward_dispatch(inputs)` 接口。
+
+**可接受的类型特化（不算破坏约束）**：`composite_operator.cpp` 的 `create_sub`（约 L168-218）按 type 字符串创建 + 按名 dynamic_cast setup，与注册表模式一致；`inference/post_processor.cpp` L36 `dynamic_cast<DetectHeadOperator>` 做检测头后处理；`dag_builder.cpp` fuse pass 匹配 `conv2d→bn→silu` 模式串。后三点均属有意的领域优化，非通用框架逻辑。
+
 ## 目录结构
 
 ```
