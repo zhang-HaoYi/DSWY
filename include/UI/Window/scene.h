@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <functional>
 #include <unordered_map>
 
 #include "control/model.h"
@@ -114,12 +115,32 @@ public:
     int width() const { return m_width; }
     int height() const { return m_height; }
 
-    /// 窗口 resize 时触发：更新场景尺寸 + 传播布局给所有 stretch 控件
+    /// 窗口 resize 时触发：更新场景尺寸 + 传播布局给所有 stretch 控件，
+    /// 并回调声明式视图的重排钩子（使挂载的声明式视图随窗口尺寸重排）。
     void on_resize(int w, int h) {
         m_width = w;
         m_height = h;
         layout_all_controls();
+        dispatch_declarative_relayout(w, h);
     }
+
+    // ===== 声明式视图 resize 重排钩子（T1）=====
+    // 让挂载的声明式视图在窗口尺寸变化时自动用「标题栏之下」的可用视口重排。
+    // key 为注册方标识（视图 this 指针），保证按 key 可移除、避免悬垂。
+    // 约束：钩子回调须保持简短——不要在回调内增删钩子或抛出异常（本场景未做
+    // 防御性异常捕获；回调内增删同类钩子会改变正在遍历的容器导致行为未定义）。
+    void add_declarative_relayout(const void* key, std::function<void(int, int)> hook) {
+        m_decl_relayouts[key] = std::move(hook);
+    }
+
+    void remove_declarative_relayout(const void* key) {
+        m_decl_relayouts.erase(key);
+    }
+
+    // 返回场景存续令牌：scene 析构期间该 shared_ptr 的弱引用随之失效；
+    // declarative::view 用它判读 scene 是否仍存活，避免对已析构的裸 scene*
+    // 解引用（多窗口下 scene 先于 view 析构时安全移除钩子）。
+    std::weak_ptr<void> lifetime_token() const { return m_lifetime; }
 
     // ===== Phase 4 新增：标题栏集成 =====
     void init_titlebar(const window_theme& wtheme, const std::string& title, window_context* ctx = nullptr) {
@@ -135,6 +156,7 @@ public:
     }
 
     window_titlebar* get_titlebar() { return m_titlebar.get(); }
+    window_titlebar* get_titlebar() const { return m_titlebar.get(); }
 
     // ===== 生命周期 =====
     virtual void on_enter() {
@@ -352,6 +374,19 @@ protected:
     // === Phase 4 新增 ===
     std::unique_ptr<window_titlebar> m_titlebar;
     window_context* m_window_context = nullptr;
+
+    // === T1：声明式视图 resize 重排钩子的触发与登记表 ===
+    void dispatch_declarative_relayout(int w, int h) {
+        for (auto& [key, hook] : m_decl_relayouts) {
+            (void)key;
+            if (hook) hook(w, h);
+        }
+    }
+    std::unordered_map<const void*, std::function<void(int, int)>> m_decl_relayouts;
+
+    // 场景存续令牌：scene 析构时该 shared_ptr 被释放，使持有其弱引用的
+    // declarative::view 能于 scene 先于自身析构时安全跳过挂断钩子的移除。
+    std::shared_ptr<void> m_lifetime = std::make_shared<int>(0);
 };
 
 } // namespace ui

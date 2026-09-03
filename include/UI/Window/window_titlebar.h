@@ -26,6 +26,10 @@ public:
 
     void set_theme(const window_titlebar_theme& theme);
     void set_title(const std::string& title);
+
+    // 自绘标题栏的占用高度（自窗口画布顶部向下的像素数），由主题 height 决定。
+    // 供声明式布局计算“标题栏之下”的可用视口（避免顶层内容被标题栏遮挡）。
+    int height() const { return m_theme.height; }
     void set_window_id(window_id id);
     void set_window_context(window_context* ctx) { m_window_context = ctx; }
     void set_icon(void* surface) { m_icon_surface = surface; }

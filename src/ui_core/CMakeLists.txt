@@ -13,6 +13,7 @@ add_library(mylib_ui_core STATIC
     declarative/compiler.cpp
     declarative/layout_solver.cpp
     declarative/async.cpp
+    declarative/view.cpp
     declarative/html_semantic.cpp
     declarative/js_binding.cpp
     declarative/frameless_window.cpp

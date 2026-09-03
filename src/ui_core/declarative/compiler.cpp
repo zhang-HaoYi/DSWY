@@ -190,7 +190,8 @@ namespace declarative {
 
         // 递归编译：根节点创建 model 并挂载其所有子节点
         std::unique_ptr<control::model> compile_impl(const ui_node& n, const state_env& env,
-                                                     const box_solver::bounds_map* solved) {
+                                                     const box_solver::bounds_map* solved,
+                                                     node_control_list* snapshot) {
             const control_type ctype = resolve_control_type(n.type);
             if (ctype == control_type::none) {
                 LOG_WARN("声明式编译失败: 未识别的节点类型 '{}'", n.type_name.empty() ? node_type_name(n.type) : n.type_name);
@@ -206,13 +207,17 @@ namespace declarative {
                 return nullptr;
             }
 
+            // T1：记录 node → 控件 快照（指针指向传入的同一棵 ui_node 树），
+            // 供 view::relayout 依据节点指针重新求解布局并回填控件 bounds。
+            if (snapshot) snapshot->emplace_back(&n, ctrl);
+
             apply_properties(m.get(), n, env);
             // S2：若有布局求解结果，用其覆盖硬编码坐标（仅当节点声明了布局）
             apply_layout_to_control(ctrl, n, solved);
 
             // 递归编译子节点并挂载
             for (const auto& child : n.children) {
-                auto child_m = compile_impl(child, env, solved);
+                auto child_m = compile_impl(child, env, solved, snapshot);
                 if (child_m) {
                     attach_child(ctrl, std::move(child_m));
                 }
@@ -259,13 +264,14 @@ namespace declarative {
         // 确保内置控件工厂已注册
         control::register_builtin_controls();
         const auto solved = solve_declared(n);
-        return compile_impl(n, env, &solved);
+        return compile_impl(n, env, &solved, nullptr);
     }
 
-    std::unique_ptr<control::model> compile(const ui_node& root, const state_env& env) {
+    std::unique_ptr<control::model> compile(const ui_node& root, const state_env& env,
+                                            node_control_list* out_snapshot) {
         control::register_builtin_controls();
         const auto solved = solve_declared(root);
-        return compile_impl(root, env, &solved);
+        return compile_impl(root, env, &solved, out_snapshot);
     }
 
     control::model* materialize(scene& sc, const ui_node& root, const state_env& env) {

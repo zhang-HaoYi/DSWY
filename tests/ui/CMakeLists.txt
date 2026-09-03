@@ -102,6 +102,18 @@ mylib_add_simple_test(test_declarative_layout ui_core debug_test message)
 # 声明式异步调度与回投测试（S3）：post / post_to_ui / drain / mount_view
 mylib_add_simple_test(test_declarative_async ui_core debug_test message)
 
+# 声明式可重排视图测试（T1）：mount + relayout + 标题栏抹除（无窗口）
+mylib_add_simple_test(test_window_ui_declarative ui_core debug_test message)
+# 测试经 scene::init_titlebar 引用 window_titlebar，其 obj 可能联动 window_manager，
+# 后者依赖 SDL_image / SDL_ttf 符号，需补链（与 test_frameless_window 相同处理）。
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_link_libraries(test_window_ui_declarative PRIVATE
+        SDL2::SDL2
+        $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,>
+        $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,>
+    )
+endif()
+
 # 声明式 HTML 语义声明 + JS 声明式绑定测试（S4）
 mylib_add_executable(
     NAME test_html_semantic
