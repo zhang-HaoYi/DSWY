@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.10.0 · **最后更新**: 2026-07-13
+**版本**: v3.11.0 · **最后更新**: 2026-09-03
 
 ---
 
@@ -558,6 +558,15 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.11.0 (2026-09-03)**：声明式 + 无阻塞重构（S0–S4.5 交付，详 `docs/开发手册/ui/window_ui/10_declarative.md`）
+  - **S0 主题令牌**：`declarative/theme_tokens.h` + `src/ui_core/declarative/theme_resolver.cpp`——`resolve(token)→token_resolve{color,hit}`、未知令牌透明回退、主题切换订阅 `add_theme_listener`；`test_theme_tokens` 通过
+  - **S1 声明式地基**：`declarative/ui_node.h`（IR）+ `dsl.h`（代码内联 builder）+ `data_binding.h`（绑定骨架）+ `compiler.{h,cpp}`（`compile`/`materialize`），编译为现有控件树；`test_declarative_basic` 通过
+  - **S2 声明式布局引擎**：`declarative/layout.h` + `layout_solver.{h,cpp}`（`box_solver` 约束+两趟求解）替代绝对坐标硬编码；`test_declarative_layout` 通过
+  - **S3 无阻塞异步**：`declarative/async.h` + `src/ui_core/declarative/async.cpp`——后台调度（解析/编译/布局）+ 线程安全回投 `post_to_ui`/`drain_ui_tasks` + `mount_view`/`mount_async`，主循环去忙等；`test_declarative_async` 通过
+  - **S4 HTML 语义＋JS 绑定**：`declarative/html_semantic.h`（语义 HTML → IR，与 DSL 同 IR 同编译器）+ `declarative/js_binding.h`（JS 声明式绑定 `js:expr`）；`test_html_semantic` 通过
+  - **S4.5 无边框外壳**：`declarative/frameless_window.h` + `src/ui_core/declarative/frameless_window.cpp`（窗口壳/无边框布局声明式工厂 + RHI 窗口属性补齐）；`test_frameless_window` 通过
+  - 控件库对外接口零改动；旧坐标快照 HTML（`html/ui_html_loader.h` 等）暂保留为「待迁移」（旧测试仍引用）
 
 - **v3.10.0 (2026-07-13)**：HTML 文本化布局保存/加载器
   - 新增 `ui::html` 桥接层：`ui_html_mapping.h`、`ui_html_serializer.h/.cpp`、`ui_html_loader.h/.cpp`

@@ -1,6 +1,6 @@
 # Window UI 模块开发手册
 
-> **版本**: v4.8.0 | **最后更新**: 2026-09-03 | **状态**: 生产就绪
+> **版本**: v4.9.0 | **最后更新**: 2026-09-03 | **状态**: 生产就绪
 
 ## 概述
 
@@ -22,6 +22,9 @@ Window UI 是一个**无外部GUI框架依赖**的纯C++窗口化UI系统，支�
 - **HTML文本化布局保存/加载器**：控件树 ↔ HTML 双向转换，支持容器子控件嵌套序列化
 - **声明式地基（S1）**：声明式节点 IR `ui_node` + 代码内联 DSL（`dsl::node()` 链式/嵌套）+ 数据绑定骨架 + 声明式编译器（`compile`/`materialize`），将声明树编译为现有控件树，支持主题令牌 `${pal.primary}` 与数据绑定 `@{state}`
 - **声明式布局引擎（S2）**：约束驱动 + 两趟（measure + layout）求解的 flex 布局——`layout_descriptor`（row/column、主/次轴对齐、gap/padding、flex 权重、min/max、百分比）+ `box_solver` 纯函数求解「节点→bounds」映射，编译器 `set_bounds` 写回控件，替代绝对坐标硬编码；未声明布局节点保留绝对坐标
+- **无阻塞异步（S3）**：`declarative/async`——后台线程池调度（解析/编译/布局，复用 `box_solver` 纯函数）+ `post_to_ui` 线程安全回投 + `drain_ui_tasks` UI 线程统一消费 + `mount_view`/`mount_async`；`window_manager`/`window_context` 主循环去忙等（事件驱动，非忙轮询）
+- **HTML 语义声明 + JS 声明式绑定（S4）**：`declarative/html_semantic` 把语义 HTML（`<column>/<row>/<button>/<label>/...`）解析为 `ui_node` 声明树，与代码内联 DSL 走同一 IR/同一编译器+`box_solver`（殊途同归）；`declarative/js_binding` 提供 `js:expr` 声明式 JS 绑定（`bind`/`bind_shared`）
+- **无边框外壳（S4.5）**：`declarative/frameless_window`——`frame_spec`（无边框/自绘标题栏/最小最大化/透明度/尺寸约束）声明式工厂 `compile_frame`/`materialize_frame` 直接生成窗口壳，RHI 窗口属性补齐
 
 **典型用途**: IDE、游戏编辑器、数据可视化面板、工具应用等。
 
@@ -119,7 +122,7 @@ include/UI/Window/
 | 07 | [advanced_guides.md](07_advanced_guides.md) | 高级使用指南 |
 | 08 | [anti_patterns.md](08_anti_patterns.md) | 反模式与最佳实践 |
 | 09 | [html_layout.md](09_html_layout.md) | HTML 文本化布局保存/加载器 |
-| 10 | [declarative.md](10_declarative.md) | 声明式重构：ui_node IR / DSL / 数据绑定 / 编译器 / 布局引擎（S0+S1+S2） |
+| 10 | [declarative.md](10_declarative.md) | 声明式重构：ui_node IR / DSL / 数据绑定 / 编译器 / 布局引擎 + 无阻塞异步 + HTML 语义 + JS 绑定 + 无边框外壳（S0+S1+S2+S3+S4+S4.5） |
 
 ## 构建配置
 
@@ -211,11 +214,16 @@ while (running) {
 - `test_ui_html_visual` (HTML 布局可视化 + 自绘制标题栏): 1/1 通过
 - `test_declarative_basic` (声明式地基：DSL 建树 / 编译映射 / token 颜色 / 绑定 / scene 挂载): 9/9 通过
 - `test_declarative_layout` (声明式布局引擎：flex 弹性 / gap/margin / 对齐 / 百分比与 min-max / 嵌套 / 编译器写回 bounds): 10/10 通过
+- `test_theme_tokens` (主题令牌：`${pal.xxx}` 解析 / 未命中回退 / 切换监听刷新): 7/7 通过
+- `test_declarative_async` (无阻塞异步：post / post_to_ui / drain / mount_view / 主循环去忙等): 通过
+- `test_html_semantic` (HTML 语义声明 + JS 绑定，与 DSL 同 IR): 通过
+- `test_frameless_window` (无边框外壳 frame_spec 声明式工厂 + RHI 窗口属性): 通过
 
 ## 版本历史
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
+| **v4.9.0** | 2026-09-03 | **声明式重构 S3+S4+S4.5+S5**：无阻塞异步（`declarative/async`——后台调度+`post_to_ui` 回投+`drain_ui_tasks` 消费+`mount_view`/`mount_async`，主循环去忙等）；HTML 语义声明（`declarative/html_semantic`，语义 HTML→`ui_node` 与代码 DSL 同 IR）+ JS 声明式绑定（`declarative/js_binding`，`js:expr`）；无边框外壳（`declarative/frameless_window`——`frame_spec` 声明式工厂 + RHI 窗口属性补齐）；S5 文档收尾 + 归档评估（旧坐标快照 HTML 因遗留测试引用保留为待迁移）；新增 `test_declarative_async`/`test_html_semantic`/`test_frameless_window`；控件库对外接口零改动 |
 | **v4.8.0** | 2026-09-03 | **声明式重构 S2「布局引擎」**：新增 `include/UI/declarative/layout.h` + `layout_solver.{h,cpp}`——`layout_descriptor`（容器 flex 方向/主次轴对齐/gap/padding/flex 权重/min-max/百分比 + 叶子尺寸/弹性/margin/align_self）+ `box_solver` 两趟（measure + layout）纯函数求解「节点→bounds」映射；`ui_node.layout_slot` 扩展进 `desc`；编译器 `compile`/`compile_node` 先 `box_solver::solve` 再对声明布局节点 `set_bounds` 写回（未声明保留绝对坐标）；`test_declarative_layout` 10/10 通过；控件库对外接口零改动 |
 | **v4.7.0** | 2026-09-03 | **声明式重构 S1「声明式地基」**：新增 `include/UI/declarative/`——`ui_node`(IR)、`dsl.h`(代码内联 builder)、`data_binding.h`(骨架)、`compiler.{h,cpp}`（`compile`/`materialize`），DSL 编译为现有控件树（label/button/container/panel/text_input），支持 `${pal.xxx}` 主题令牌与 `@{state}` 数据绑定求值、递归父子挂载；`test_declarative_basic` 5/5 通过；控件库对外接口零改动 |
 | **v4.6.0** | 2026-07-13 | **HTML 文本化布局保存/加载器**: `ui::html` 桥接层, 控件树 ↔ HTML 双向转换, 容器子控件嵌套序列化, 样式同步机制, 自绘制标题栏可视化测试, 13/13 单元测试通过 |

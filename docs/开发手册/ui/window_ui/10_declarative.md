@@ -1,11 +1,11 @@
-# 声明式重构：ui_node IR / DSL / 数据绑定 / 编译器 / 布局引擎（S0 + S1 + S2）
+# 声明式重构：ui_node IR / DSL / 数据绑定 / 编译器 / 布局引擎 / 无阻塞异步 / HTML 语义 / JS 绑定 / 无边框外壳（S0–S4.5）
 
 > **模块**: Window UI | **范围**: `include/UI/declarative/` + `src/ui_core/declarative/`
-> **状态**: S0（主题令牌）与 S1（声明式地基）、S2（布局引擎）已交付 · 设计文档见 [docs/WindowUI声明式无阻塞重构方案.md](../../WindowUI声明式无阻塞重构方案.md)
+> **状态**: S0（主题令牌）、S1（声明式地基）、S2（布局引擎）、S3（无阻塞异步）、S4（HTML 语义+JS 绑定）、S4.5（无边框外壳）已交付 · S5 收尾 · 设计文档见 [docs/WindowUI声明式无阻塞重构方案.md](../../WindowUI声明式无阻塞重构方案.md)
 
 ## 目标
 
-将命令式控件组装（`new` + `set_xxx` + `add_child`）升级为**声明式描述 → 编译为现有控件树**的最小可行闭环。S2 进一步以 「约束 + 两趟求解」的声明式布局引擎替代旧 `layout.h` 的绝对坐标硬编码，为 S3（无阻塞异步）/ S4（HTML 语义）预埋接口。**不修改控件库对外接口**。
+将命令式控件组装（`new` + `set_xxx` + `add_child`）升级为**声明式描述 → 编译为现有控件树**的最小可行闭环，并将布局与执行链路队阻塞化。S1 落地声明式地基（IR/DSL/编译器），S2 以「约束 + 两趟求解」的声明式布局引擎替代旧 `layout.h` 绝对坐标硬编码，S3 无阻塞异步（后台调度+回投+主循环去忙等），S4 语义 HTML 与代码内联 DSL 走同一 IR 并含 JS 声明式绑定，S4.5 无边框外壳声明式工厂。**不修改控件库对外接口**。
 
 ## 架构
 
@@ -95,6 +95,37 @@ auto tree = dsl::node("container")
 - `src/ui_core/CMakeLists.txt`：`declarative/compiler.cpp`、`declarative/layout_solver.cpp`
 - `tests/ui/CMakeLists.txt`：`mylib_add_simple_test(test_declarative_basic ...)`、`mylib_add_simple_test(test_declarative_layout ...)`
 
+### 6. 无阻塞异步执行（S3，`async.h` + `src/ui_core/declarative/async.cpp`）
+
+命名空间 `ui::declarative::async`。把「解析/编译/布局求解/资源/JS 求值」下沉后台线程池，结果经线程安全队列回投 UI 线程，消除主线程忙等。
+
+- `post_async`：后台任务提交；`post_to_ui(wid, fn)`：向指定 `window_id`（或全局）定向回投任务，UI 线程 `drain_ui_tasks()` 统一消费（同一回调只跑一次，杜绝重复执行）。
+- `mount_view(scene, ui_node, env)`：独立声明树同步编译 + 挂载；`mount_async(wid, html/ui_node, on_mounted)`：后台「HTML→IR→编译→`box_solver` 求解」冒烟装配，完成后回投 `on_mounted`。
+- 主循环去忙等：`window_manager`/`window_context` 由 `SDL_PollEvent` 忙轮询改为 `SDL_WaitEventTimeout`（事件驱动，空转让出 CPU）。
+- **异步契约**：异步路径不做数据（`@{...}` 空环境求值）/ JS（`js:...`）绑定，`on_mounted` 之后按需调用 `js_binding::bind`/`bind_shared` 接线；回调捕获的外部对象须在窗口存活期内有效。
+- `register_ui_core_job`/`call_once` 硬化注册与一次性初始化。
+- 测试 `tests/ui/test_declarative_async.cpp`（post / post_to_ui / drain / mount_view / 主循环去忙等）通过。
+
+### 7. HTML 语义声明 + JS 声明式绑定（S4，`html_semantic.h/.cpp` + `js_binding.h/.cpp`）
+
+命名空间 `ui::declarative::semantic`。把「语义声明式 HTML」解析为 S1 `ui_node` 声明树，与代码内联 DSL 走**同一棵 IR / 同一 `compiler` + `box_solver`**（HTML 与代码内联殊途同归），替代旧「坐标快照」loader 的硬编码坐标。
+
+- 语义标签：`<column>/<row>` → container 并映射 flex 方向/间隙/内边距/对齐；`<button>/<label>/<container>/<panel>/<text-input>`（别名 textbox/input）→ 对应 S1 factory 类型。
+- 属性：`id`/`text`（含内联文本）、主题令牌 `${pal.xxx}` 与绑定标记 `@{state}` 原样保留在 attrs/text，由 compiler 求值；布局属性（gap/padding/flex/align/margin/minmax/百分比/像素尺寸）解析进 `layout.layout_descriptor` 交 `box_solver`。
+- 入口：`load`（HTML→IR）/`build`（HTML→控件树）/`mount`（编译并挂 scene）/`mount_async`（走 S3 异步通道，回投 on_mounted）。
+- **JS 声明式绑定（`js_binding.h`)**：`js:expr` 表达式经 `js_binding::bind`/`bind_shared` 接线，DOM 引用默认 root；事件 / 样式 / 数据绑定既可用 C++ lambda 也可用 JS 表达式，统一进 IR 绑定声明。
+- 旧 loader `ui_html_loader`/`ui_html_serializer` **暂不删除**（运行时逐步迁移，归档留 S5；经评估仍被旧测试引用，保守保留为「待迁移」）。
+- 测试 `tests/ui/test_html_semantic.cpp` 通过。
+
+### 8. 无边框外壳（S4.5，`frameless_window.h` + `src/ui_core/declarative/frameless_window.cpp`）
+
+命名空间 `ui::declarative::frame`。把窗口壳（无边框 / 自绘标题栏 / 最小最大化 / 透明度 / 尺寸约束）声明化表达，编译期直接生成闭环窗口壳。
+
+- `frame_spec`：窗口壳声明结构（`borderless`、`title_bar`/自绘标题栏、`minimizable/maximizable`、`opacity`、尺寸约束等）。
+- `compile_frame`/`materialize_frame`：把 `frame_spec` 编译为可运行的 Frame，复用 `rhi_ui_context` 的窗口属性并规避旧 `window_titlebar` 的强依赖。
+- RHI 窗口属性补齐：`rhi_ui_context` 支持窗口状态查询 / set_position / set_size / 最大化 / 还原等。
+- 测试 `tests/ui/test_frameless_window.cpp` 通过。
+
 ```bash
 cmake --build build --target test_declarative_basic --config Debug
 build/tests/Debug/ui/test_declarative_basic.exe   # 9/9 通过
@@ -106,8 +137,12 @@ build/tests/Debug/ui/test_declarative_layout.exe  # 10/10 通过
 
 声明式布局测试（`test_declarative_layout`，10 用例）覆盖：① column/row 弹性分配（flex 权重不等）；② gap 与 margin 计算；③ 主/次轴对齐（start/center/end/stretch）；④ 百分比尺寸与 min/max 约束；⑤ 嵌套容器（outer column 内嵌 inner row）递推 bounds；⑥ 编译器把求解结果写回控件 bounds；⑦ 未声明布局节点保留绝对坐标。
 
-## 后续阶段（预埋）
+## 阶段进度总览
 
-- **S2 布局**（已交付）：`ui_node::layout.desc`（`layout_descriptor`，见上文）由 `box_solver` 两趟求解并 `set_bounds` 写回；
-- **S3 无阻塞**：`bound` 标记 + 数据绑定求值接口扩展为响应式异步链路（布局求解器已为纯函数、无窗口依赖，可直接后台线程复用）；
-- **S4 HTML+JS**：`type_name` 保留原始类型字符串，作为 HTML 语义解析回退兜底。
+- **S0 主题令牌**（已交付）：`theme_tokens.h` + `theme_resolver.cpp`，`${pal.xxx}` 解析 + 切换订阅；
+- **S1 声明式地基**（已交付）：`ui_node` IR + `dsl.h` + `data_binding.h` + `compiler.{h,cpp}`；
+- **S2 布局引擎**（已交付）：`ui_node::layout.desc`（`layout_descriptor`，见上文）由 `box_solver` 两趟求解并 `set_bounds` 写回；
+- **S3 无阻塞异步**（已交付）：`async.h` + `async.cpp`——后台调度 + `post_to_ui` 回投 + `drain_ui_tasks` 消费 + 主循环去忙等（`bound` 标记 + 数据绑定响应式异步链路为后续增强项）；
+- **S4 HTML 语义 + JS 绑定**（已交付）：`html_semantic.h`（语义 HTML→IR 与 DSL 同构，`type_name` 保留原始类型字符串作回退兜底）+ `js_binding.h`（`js:expr`）；
+- **S4.5 无边框外壳**（已交付）：`frameless_window.h` + `frameless_window.cpp`（`frame_spec` 声明式工厂 + RHI 窗口属性补齐）；
+- **待迁移**：旧坐标快照 HTML（`ui_html_loader/serializer` 等）仍被旧测试引用，保留待迁移后归档（见 S5 归档评估）。

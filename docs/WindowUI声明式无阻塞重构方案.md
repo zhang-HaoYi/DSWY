@@ -151,13 +151,17 @@
 
 - **~~S1 声明式地基~~**~~（✅ 已交付，2026-09-03）~~：`ui_node`(IR) + `dsl.h`(builder) + `data_binding.h`(骨架) + `compiler.{h,cpp}`（`compile`/`materialize`），DSL 编译为现有控件树（label/button/container/panel/text\_input），支持 `${pal.xxx}` 颜色令牌与 `@{state}` 绑定求值、递归父子挂载并托管子 model 所有权；新增 `tests/ui/test_declarative_basic.cpp` 5 用例全过；控件库对外接口零改动。
 
-- **S2 布局重构**：box/constraint 求解器全量重构，接入 IR 布局节点，替换硬编码布局，出布局单测。
+- **~~S2 布局重构~~**~~（✅ 已交付，2026-09-03）~~：box/constraint 求解器全量重构，接入 IR 布局节点，替换硬编码布局，出布局单测（`layout.h` + `layout_solver.{h,cpp}`，`box_solver` 约束 + 两趟 measure/layout 求解，编译器 `set_bounds` 写回；`test_declarative_layout` 通过，并经历一轮审查修复 F1/W1-W4）。
 
-- **S3 无阻塞**：主循环去忙等 + thread\_pool 异步链路（解析/编译/布局/资源/JS 求值）+ 事件回投，出异步单测。
+- **实施状态（2026-09-03）**：本方案各阶段已全部落地交付 —— **S0 主题令牌** ✅、**S1 声明式地基** ✅、**S2 布局重构** ✅、**S3 无阻塞** ✅、**S4 HTML+JS** ✅、**S4.5 无边框外壳** ✅（在 S4 之外增设，`declarative/frameless_window`），**S5 收尾** ✅（本轮落实：文档同步 README/CONTEXT/CHANGELOG/开发手册 window\_ui/本方案；归档评估——旧坐标快照 HTML 机制经引用核查仍被 3 个遗留测试与 Widget 文档引用 → 保守保留记录「待迁移」，未归档以避免破坏构建；命令式控件库保留）。各阶段独立提交 S0→S1→S2→S3→S4→S4.5（分支 AI/neural\_network，含 S5 收尾到 ad8ee41），控件库对外接口零改动，双后端（SDL2/RHI）并行不变。
 
-- **S4 HTML+JS**：`load_scene` 升级语义解析，接 DSL/HTML 同一 IR；JS 声明式绑定。
+- **~~S3 无阻塞~~**~~（✅ 已交付，2026-09-03）~~：主循环去忙等（`SDL_WaitEventTimeout` 事件驱动）+ thread\_pool 异步链路（解析/编译/布局/资源/JS 求值）+ `post_to_ui` 事件回投 + `drain_ui_tasks` 统一消费，出异步单测（`declarative/async.{h,cpp}`；`test_declarative_async` 通过）。
 
-- **S5 收尾**：双后端各跑验证、遗留代码归档、更新文档（README/CONTEXT/CHANGELOG/开发手册 window\_ui）。
+- **~~S4 HTML+JS~~**~~（✅ 已交付，2026-09-03）~~：`load_scene` 由坐标快照升级为语义 HTML 解析，与 DSL/HTML 走同一 IR（`declarative/html_semantic.{h,cpp}`）；JS 声明式绑定（`declarative/js_binding.{h,cpp}`，`js:expr`）。
+
+- **~~S4.5 无边框外壳~~**~~（✅ 新增阶段，2026-09-03）~~：窗口壳声明式工厂 `frame_spec`/`compile_frame`/`materialize_frame`（`declarative/frameless_window.{h,cpp}`）+ RHI 窗口属性补齐；`test_frameless_window` 通过。
+
+- **~~S5 收尾~~**~~（✅ 已交付，2026-09-03）~~：双后端各跑验证、遗留代码归档评估、更新文档（README/CONTEXT/CHANGELOG/开发手册 window\_ui/本方案）。归档结论：旧坐标快照 HTML（`ui_html_loader/serializer` 等）仍被 3 个遗留测试与 Widget 文档引用，**保守保留记录「待迁移」**，未归档以避免破坏构建。
 
 ## 7. 测试计划
 
