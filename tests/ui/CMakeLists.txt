@@ -110,6 +110,28 @@ mylib_add_executable(
 )
 add_test(NAME test_html_semantic COMMAND test_html_semantic)
 
+# 声明式无边框窗口外壳 + RHI 窗口属性测试（S4.5）
+mylib_add_simple_test(test_frameless_window ui_core debug_test message)
+# frame窗口工厂引用 window_manager，其 obj 依赖 SDL_image / SDL_ttf 符号，需补链
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_link_libraries(test_frameless_window PRIVATE
+        SDL2::SDL2
+        $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,>
+        $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,>
+    )
+endif()
+if(TARGET mylib_ui_rhi)
+    target_link_libraries(test_frameless_window PRIVATE mylib_ui_rhi)
+    target_compile_definitions(test_frameless_window PRIVATE MYLIB_UI_RHI_ENABLED)
+    # rhi_ui_context 翻译单元引用 OpenGL/GLEW（ui_rhi 中为 PRIVATE 链接，需在此补链）
+    if(TARGET OpenGL::GL)
+        target_link_libraries(test_frameless_window PRIVATE OpenGL::GL)
+    endif()
+    if(TARGET GLEW::GLEW)
+        target_link_libraries(test_frameless_window PRIVATE GLEW::GLEW)
+    endif()
+endif()
+
 # Dock 停靠系统测试
 mylib_add_executable(
     NAME test_dock_system

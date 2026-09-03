@@ -18,6 +18,7 @@ add_library(mylib_ui_core STATIC
     declarative/async.cpp
     declarative/html_semantic.cpp
     declarative/js_binding.cpp
+    declarative/frameless_window.cpp
 )
 
 target_include_directories(mylib_ui_core

@@ -198,18 +198,31 @@ namespace ui {
         void set_clear_color(const color& c) override { m_clear_color = c; }
         color get_clear_color() const override { return m_clear_color; }
 
-        // ===== Phase 1 新增：窗口属性（RHI 存根）=====
-        void set_position(int x, int y) override { /* RHI 暂不支持 */ }
-        void get_position(int& x, int& y) const override { x = 0; y = 0; }
-        void set_min_size(int w, int h) override { /* RHI 暂不支持 */ }
-        void set_max_size(int w, int h) override { /* RHI 暂不支持 */ }
-        void set_fullscreen(bool enable) override { /* RHI 暂不支持 */ }
-        void set_opacity(float opacity) override { /* RHI 暂不支持 */ }
-        float get_opacity() const override { return 1.0f; }
-        void set_always_on_top(bool enable) override { /* RHI 暂不支持 */ }
-        void set_borderless(bool enable) override { /* RHI 暂不支持 */ }
-        void minimize() override { /* RHI 暂不支持 */ }
-        uint32_t get_native_window_id() const override { return 0; }
+        // ===== Phase 1 新增：窗口属性（S4.5 补齐）=====
+        // 实现对上层隐藏外部窗口句柄类型与 SDL 依赖细节：
+        //   * 仅当外部句柄「确凿为 SDL_Window*」时（调用方先 set_external_sdl_semantics(true)，
+        //     且 SDL 编译期可用）⇒ 窗口属性由 SDL API 下放到真实窗口，getter 以系统实际值为准；
+        //   * 无外部窗口 / 非 SDL 句柄 / 未声明 SDL 语义 / SDL 不可用 ⇒ 仅记录缓存 + 安全空转
+        //     （getter 读取缓存）。绝不把未知类型句柄强转 SDL_Window* 调 SDL，避免崩溃；
+        //     「记录该缓存 + getter 读缓存」保证 setter 不崩溃、语义可回读。
+        void set_position(int x, int y) override;
+        void get_position(int& x, int& y) const override;
+        void set_min_size(int w, int h) override;
+        void set_max_size(int w, int h) override;
+        void set_fullscreen(bool enable) override;
+        void set_opacity(float opacity) override;
+        float get_opacity() const override;
+        void set_always_on_top(bool enable) override;
+        void set_borderless(bool enable) override;
+        void minimize() override;
+        uint32_t get_native_window_id() const override;
+
+        /** @brief 显式声明外部窗口句柄为 SDL_Window* 语义。
+         *  initialize_from_native(void*) 只接收裸指针，无法判定真实类型；为避免把裸 HWND 等
+         *  非 SDL 句柄强转 SDL_Window* 调 SDL 造成崩溃，仅当调用方链路确能稳定提供
+         *  SDL_Window* 时，才应先 set_external_sdl_semantics(true) 启用 SDL 下发路径；
+         *  默认 false ⇒ 一律「记录缓存 + 空转」，SDL 分支不触发。 */
+        void set_external_sdl_semantics(bool is_sdl) { m_external_is_sdl = is_sdl; }
 
     private:
         bool m_initialized;
@@ -226,6 +239,29 @@ namespace ui {
         void* m_external_window;
         /** @brief 外部设备/上下文句柄，由 initialize_from_native() 传入，可为 nullptr */
         void* m_external_context;
+
+        /** @brief 外部窗口句柄是否确为 SDL_Window*（保守默认 false ⇒ 视为非 SDL/未知）。
+         *  详见 set_external_sdl_semantics()；默认路径不触发任何 SDL API。 */
+        bool m_external_is_sdl = false;
+
+        // ===== Phase 1 窗口属性缓存（S4.5 补齐）=====
+        // 「记录缓存 + 无窗口安全空转」软实现依赖这些字段：
+        //   setter 先写缓存（即使无窗口也可被 getter 读回）；有真实窗口时再由 .cpp
+        //   通过 SDL API 下发到外部窗口，getter 有实窗时以系统实际值为准。
+        int m_pos_x = -1;          // 窗口位置（-1 表示居中/未设置）
+        int m_pos_y = -1;
+        int m_min_w = 0;           // 最小尺寸（0 = 未约束）
+        int m_min_h = 0;
+        int m_max_w = 0;           // 最大尺寸（0 = 未约束）
+        int m_max_h = 0;
+        bool m_fullscreen = false; // 全屏态
+        float m_opacity = 1.0f;    // 不透明度
+        bool m_always_on_top = false;
+        bool m_borderless = false;
+
+        // 返回可按 SDL_Window* 使用的句柄；仅当调用方已声明 SDL 语义（m_external_is_sdl）
+        // 且 SDL 编译期可用、句柄非空时返回非 nullptr，否则返回 nullptr ⇒ SDL 分支不触发。
+        void* external_sdl_window() const;
 
         std::unique_ptr<rhi_ui_renderer> m_renderer;
         std::unique_ptr<rhi_ui_device> m_device;

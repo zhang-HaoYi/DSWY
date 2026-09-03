@@ -2,6 +2,16 @@
 #include "../../include/rhi/device.h"
 #include "../../include/rhi/command_queue.h"
 
+// 窗口属性补齐（S4.5）：有外部窗口且 SDL 可用时用 SDL 原生 API 下发；
+// 否则走「记录缓存 + 安全空转」软实现。SDL 依赖仅在编译期可用时引入，
+// 不在此处新增任何第三方平台 API 依赖（SDL 本就在项目依赖内）。
+#ifdef MYLIB_SDL2_FOUND
+    #ifndef SDL_MAIN_HANDLED
+    #define SDL_MAIN_HANDLED
+    #endif
+    #include <SDL2/SDL.h>
+#endif
+
 #ifdef _WIN32
     #include <GL/glew.h>
 #elif defined(__APPLE__)
@@ -11,6 +21,140 @@
 #endif
 
 namespace ui {
+
+// 返回可直接按 SDL_Window* 使用的外部窗口句柄。
+// 结论：rhi_ui_context 由 initialize_from_native(void* window_handle, ...) 接入外部窗口，
+// 但 void* 无法判定真实类型。因此仅当调用方链路确能保证传入 SDL_Window*，并先行
+// set_external_sdl_semantics(true) 声明后，才可能返回该句柄。
+// 取舍：宁可保守返回 nullptr（软实现仅记录缓存 + 空转），也绝不把裸 HWND 等未知句柄
+// 强转 SDL_Window* 调 SDL 造成崩溃。见 rhi_ui_context.h 顶部注释。
+void* rhi_ui_context::external_sdl_window() const {
+    // 未显式声明 SDL 语义 ⇒ 视为非 SDL/未知，SDL 分支不触发（安全兜底）。
+    if (!m_external_is_sdl) {
+        return nullptr;
+    }
+#ifdef MYLIB_SDL2_FOUND
+    return m_external_window;   // 仅当使用方按 SDL_Window* 接入并显式声明时安全
+#else
+    return nullptr;
+#endif
+}
+
+// ========================================================================
+// Phase 1 窗口属性（S4.5 补齐）—— 统一「记录缓存 + 有实窗时下放 SDL」模式
+// ========================================================================
+void rhi_ui_context::set_position(int x, int y) {
+    m_pos_x = x;
+    m_pos_y = y;
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* w = static_cast<SDL_Window*>(external_sdl_window())) {
+        SDL_SetWindowPosition(w,
+            x < 0 ? SDL_WINDOWPOS_CENTERED : x,
+            y < 0 ? SDL_WINDOWPOS_CENTERED : y);
+    }
+#endif
+}
+
+void rhi_ui_context::get_position(int& x, int& y) const {
+    x = m_pos_x;
+    y = m_pos_y;
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* w = static_cast<SDL_Window*>(external_sdl_window())) {
+        int rx = 0, ry = 0;
+        SDL_GetWindowPosition(w, &rx, &ry);   // 有实窗时以系统实际位置为准
+        x = rx;
+        y = ry;
+    }
+#endif
+}
+
+void rhi_ui_context::set_min_size(int w, int h) {
+    m_min_w = w;
+    m_min_h = h;
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
+        SDL_SetWindowMinimumSize(sdl_win, w, h);
+    }
+#endif
+}
+
+void rhi_ui_context::set_max_size(int w, int h) {
+    m_max_w = w;
+    m_max_h = h;
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
+        SDL_SetWindowMaximumSize(sdl_win, w, h);
+    }
+#endif
+}
+
+void rhi_ui_context::set_fullscreen(bool enable) {
+    m_fullscreen = enable;
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
+        SDL_SetWindowFullscreen(sdl_win, enable ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    }
+#endif
+}
+
+void rhi_ui_context::set_opacity(float opacity) {
+    // 夹取到合法区间 [0,1]，避免透传非法值损坏窗口
+    m_opacity = opacity < 0.0f ? 0.0f : (opacity > 1.0f ? 1.0f : opacity);
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
+        SDL_SetWindowOpacity(sdl_win, m_opacity);
+    }
+#endif
+}
+
+float rhi_ui_context::get_opacity() const {
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
+        float real = m_opacity;
+        if (SDL_GetWindowOpacity(sdl_win, &real) == 0) {
+            return real;                          // 有实窗时读取系统实际值
+        }
+    }
+#endif
+    return m_opacity;                             // 无窗时返回缓存
+}
+
+void rhi_ui_context::set_always_on_top(bool enable) {
+    m_always_on_top = enable;
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
+        SDL_SetWindowAlwaysOnTop(sdl_win, enable ? SDL_TRUE : SDL_FALSE);
+    }
+#endif
+}
+
+void rhi_ui_context::set_borderless(bool enable) {
+    m_borderless = enable;
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
+        // SDL 语义相反：SetWindowBordered(SDL_FALSE) = 无边框
+        SDL_SetWindowBordered(sdl_win, enable ? SDL_FALSE : SDL_TRUE);
+    }
+#endif
+}
+
+void rhi_ui_context::minimize() {
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
+        SDL_MinimizeWindow(sdl_win);
+    }
+    // 无外部窗口：最小化无意义，安全空转
+#endif
+}
+
+uint32_t rhi_ui_context::get_native_window_id() const {
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
+        return SDL_GetWindowID(sdl_win);
+    }
+#endif
+    return 0;   // 无外部窗口时无原生 ID
+}
 
 // present() 实现：提交当前帧到 GPU
 // 优先通过 RHI 抽象接口提交（跨后端），无 RHI 设备时降级到 glFlush

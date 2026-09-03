@@ -36,6 +36,13 @@ target_link_libraries(mylib_ui_rhi
     PRIVATE mylib_message OpenGL::GL GLEW::GLEW
 )
 
+# S4.5 窗口属性补齐：有 SDL2 时允许 rhi_ui_context 通过 SDL 原生 API 下发窗口属性
+find_package(SDL2 QUIET)
+if(SDL2_FOUND)
+    target_link_libraries(mylib_ui_rhi PRIVATE SDL2::SDL2)
+    target_compile_definitions(mylib_ui_rhi PRIVATE MYLIB_SDL2_FOUND)
+endif()
+
 set_target_properties(mylib_ui_rhi PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
