@@ -117,46 +117,6 @@
 
 `ui_renderer/ui_context/ui_device` 抽象与 backend(sdl2/rhi) 保持不变，声明式层不感知后端差异，同步支持并验证。
 
-### 4.9 无边框窗口（核心组件）
-
-无标题栏（自绘无边框）窗口是库的核心能力——在无边框窗口上绘制 UI。现状痛点（勘察结论）：
-
-- **调用分散**：需手动在 `ui_config` 拼齐 `borderless/custom_titlebar/opacity/fullscreen/resizable`，无强约束联动（`window_manager::create_window`）。
-
-- **外壳交互自拼**：拖拽、双击最大化、边缘缩放、最小/最大/关闭全埋在 `scene::init_titlebar` + `window_titlebar::handle_event`，API 零散。
-
-- **双后端不对等**：SDL 完整实现窗口属性，`rhi_ui_context` 为占位实现，无边框能力缺失。
-
-- **壳与内容割裂**：窗口壳主题（`window_theme`）与控件栈分离，无声明式表达，缺统一入口。
-
-重构方向：
-
-- 收敛为**声明式、开箱即用的窗口壳声明**：`ui_view` 外壳声明（`frameless_window { titlebar, shadow, opacity, is_main }`），一次声明自动设 SDL 无边框、建自绘标题栏、接通拖拽/双击最大化/边缘缩放/最小最大关闭、双后端一致实现。
-
-- 提供高内聚 `frameless_window` 工厂，缺省合理（默认 32px 标题栏、阴影、双击最大化），可覆盖。
-
-- 壳与内容统一到同一棵声明式树（窗口壳 + 标题栏 + 内容控件），与主题令牌、无阻塞动画（壳淡入淡出）自然整合。
-
-- 双后端按 RHI "就繁原则"逐后端实现无边框交互（DX 直接实现，GL soft/no-op 兜底），能力对齐。
-
-### 4.10 RHI 着色器命名规范
-
-着色器按后端拆分放置，名称规范化，便于 RHI 按后端选用：
-
-- **位置**：具体后端渲染器目录下的 `shader/` 子目录（如 `backend/rhi/shader/`、`backend/sdl2/shader/`）。
-
-- **命名**：`<着色器名称>_<着色器类型>_<具体后端>.hlsl`
-
-  - 着色器名称：语义化命名，如 `SimpleVertexShader`。
-
-  - 着色器类型：`VertexShader` / `FragmentShader`(像素) / `ComputeShader` / `GeometryShader` 等。
-
-  - 具体后端：`dx12` / `opengl` / `sdl2` 等。
-
-- **示例**：`SimpleVertexShader_VertexShader_dx12.hlsl`。
-
-- 各后端持有各自实现（延续 RHI "就繁原则"），RHI 按当前后端选择对应着色器文件。
-
 ## 5. 改动范围
 
 - **新增**：
@@ -181,17 +141,15 @@
 
   - `theme_manager`（token 解析 + 广播）
 
-  - 无边框外壳：新增 `declarative/frameless_window.h` 高内聚工厂；`rhi_ui_context` 补齐窗口属性（无边框/透明/置顶）实现，双后端能力对齐
-
-- **不改**：控件库、`ui_renderer` 抽象、现有 sdl2/rhi 渲染能力（仅 `rhi_ui_context` 窗口属性补齐属无边框能力对齐，见 4.9）。
+- **不动**：backend(sdl2/rhi)、控件库、`ui_renderer` 抽象。
 
 - **归档**：废弃命令式/旧 HTML 快照接口与遗留测试 → `old/`（按版本归类）。
 
 ## 6. 实施步骤
 
-- **S0 主题令牌**：IR 支持 token，后台 token 解析 + 主题切换失效广播。
+- **~~S0 主题令牌~~**~~（✅ 已交付）~~：IR 支持 token，后台 token 解析 + 主题切换失效广播。交付：`theme_tokens.h` + `theme_resolver.cpp`（`ui::declarative`），`resolve(token)`→`token_resolve{color,hit}`、未知令牌透明回退、主题切换订阅 `add_theme_listener`；`test_theme_tokens` 通过。
 
-- **S1 声明式地基**：`ui_node` + DSL builder + 数据绑定骨架 + 声明式编译器（生成现有控件树），出基础单测。
+- **~~S1 声明式地基~~**~~（✅ 已交付，2026-09-03）~~：`ui_node`(IR) + `dsl.h`(builder) + `data_binding.h`(骨架) + `compiler.{h,cpp}`（`compile`/`materialize`），DSL 编译为现有控件树（label/button/container/panel/text\_input），支持 `${pal.xxx}` 颜色令牌与 `@{state}` 绑定求值、递归父子挂载并托管子 model 所有权；新增 `tests/ui/test_declarative_basic.cpp` 5 用例全过；控件库对外接口零改动。
 
 - **S2 布局重构**：box/constraint 求解器全量重构，接入 IR 布局节点，替换硬编码布局，出布局单测。
 
@@ -199,9 +157,7 @@
 
 - **S4 HTML+JS**：`load_scene` 升级语义解析，接 DSL/HTML 同一 IR；JS 声明式绑定。
 
-- **S4.5 无边框外壳**：`frameless_window` 声明式工厂 + 开箱即用交互（拖拽/双击最大化/边缘缩放/最小最大关闭）+ `rhi_ui_context` 窗口属性补齐。
-
-- **S5 收尾**：双后端各跑验证（含无边框）、遗留代码归档、更新文档（README/CONTEXT/CHANGELOG/开发手册 window\_ui）。
+- **S5 收尾**：双后端各跑验证、遗留代码归档、更新文档（README/CONTEXT/CHANGELOG/开发手册 window\_ui）。
 
 ## 7. 测试计划
 
@@ -214,8 +170,6 @@
 - 主题：token 解析 + 切换刷新断言
 
 - 异步：耗时加载/JS 求值不阻塞主线程（mock）
-
-- 无边框：声明即用（标题栏/拖拽/双击最大化/边缘缩放/最小最大关闭）断言 + sdl2/rhi 双后端一致
 
 - 双后端：sdl2 / rhi 各跑通过
 

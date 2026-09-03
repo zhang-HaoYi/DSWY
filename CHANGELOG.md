@@ -2,10 +2,27 @@
 
 本文档记录 My\_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.25
-**更新日期**: 2026-08-29
+**最新版本**: 1.14.26
+**更新日期**: 2026-09-03
 
 ***
+
+## \[Unreleased] - 2026-09-03
+
+### 🚀 WindowUI：声明式重构 S1 阶段「声明式地基」交付完成
+
+新增头文件（全在 `include/UI/declarative/`，命名空间 `ui::declarative`，控件库零修改）：
+- `ui_node.h`：纯数据 IR 节点（type/id/text/attrs/children），含 S2 布局预留字段与 S3 绑定标记，可深拷贝。支持 5 种基础控件类型 label/button/container/panel/text_input。
+- `dsl.h`：C++ 代码内联 DSL builder，链式/嵌套建树：`dsl::node("container").id("root").attr("w", "300").child(dsl::node("label").text("Hello")).build()`，无需 HTML，纯编译期语法。
+- `data_binding.h`：数据绑定骨架，`binding` 结构 + `state_env` 键值环境 + `evaluate_value` 同步求值（绑定标记 `@{state_name}` → 环境中回填，未命中保留原值）。
+- `compiler.h` + `src/ui_core/declarative/compiler.cpp`：声明式编译器，接口：
+  - `compile(ui_node, [env]) → unique_ptr<control::model>`：按 factory_registry 创建、属性映射、递归建树；
+  - `materialize(scene, ui_node, [env]) → model*`：编译并挂载到 scene。
+  属性映射规则：`text`/`id` → set_text/set_name；`x/y/w/h` → set_position/set_size；`bg/background/background_color` → 经 S0 theme_tokens 解析 `{pal.primary}` 后 set_background_color；`color/text_color` → set_text_color；绑定标记由 `evaluate_value` 回填。
+  父子挂载：容器/面板的 `add_child` + `adopt_child_model` → 子 model 所有权由父容器托管，保证生命周期安全。
+- `tests/ui/test_declarative_basic.cpp`：5 个测试用例（DSL 建树断言、编译字段映射、令牌颜色解析、绑定求值、scene 挂载查询），全部通过。
+
+**验证**：`cmake` 重新配置增量构建成功，单测 5/5 全过，控件库对外接口无改动。S1 交付闭环完成。S2（布局）与 S3（无阻塞异步）、S4（HTML）预留接口已预埋。
 
 ## \[Unreleased] - 2026-09-01
 

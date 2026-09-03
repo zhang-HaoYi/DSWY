@@ -13,6 +13,7 @@ add_library(mylib_ui_core STATIC
     js_animation_bridge.cpp
     widget_parser.cpp
     declarative/theme_resolver.cpp
+    declarative/compiler.cpp
 )
 
 target_include_directories(mylib_ui_core

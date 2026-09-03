@@ -93,6 +93,9 @@ add_test(NAME test_window_ui COMMAND test_window_ui)
 # 声明式主题令牌（theme tokens）解析与失效订阅测试（S0）
 mylib_add_simple_test(test_theme_tokens ui_core debug_test message)
 
+# 声明式地基测试（S1）：ui_node IR / DSL / 数据绑定 / 声明式编译器
+mylib_add_simple_test(test_declarative_basic ui_core debug_test message)
+
 # Dock 停靠系统测试
 mylib_add_executable(
     NAME test_dock_system

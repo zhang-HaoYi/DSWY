@@ -1,6 +1,6 @@
 # Window UI 模块开发手册
 
-> **版本**: v4.6.0 | **最后更新**: 2026-07-13 | **状态**: 生产就绪
+> **版本**: v4.7.0 | **最后更新**: 2026-09-03 | **状态**: 生产就绪
 
 ## 概述
 
@@ -20,6 +20,7 @@ Window UI 是一个**无外部GUI框架依赖**的纯C++窗口化UI系统，支�
 - **动画引擎**：easing缓动函数、tween补间对象、animation_manager，按需创建零开销
 - **Dock停靠系统**：可拖拽停靠面板、4方向停靠区域、浮动窗口、JSON布局持久化
 - **HTML文本化布局保存/加载器**：控件树 ↔ HTML 双向转换，支持容器子控件嵌套序列化
+- **声明式地基（S1）**：声明式节点 IR `ui_node` + 代码内联 DSL（`dsl::node()` 链式/嵌套）+ 数据绑定骨架 + 声明式编译器（`compile`/`materialize`），将声明树编译为现有控件树，支持主题令牌 `${pal.primary}` 与数据绑定 `@{state}`
 
 **典型用途**: IDE、游戏编辑器、数据可视化面板、工具应用等。
 
@@ -117,6 +118,7 @@ include/UI/Window/
 | 07 | [advanced_guides.md](07_advanced_guides.md) | 高级使用指南 |
 | 08 | [anti_patterns.md](08_anti_patterns.md) | 反模式与最佳实践 |
 | 09 | [html_layout.md](09_html_layout.md) | HTML 文本化布局保存/加载器 |
+| 10 | [declarative.md](10_declarative.md) | 声明式重构：ui_node IR / DSL / 数据绑定 / 编译器（S0+S1） |
 
 ## 构建配置
 
@@ -206,11 +208,13 @@ while (running) {
 - `test_theme_window` (控件可视化渲染测试): 多场景
 - `test_ui_html_layout` (HTML 布局序列化/反序列化): 13/13 通过
 - `test_ui_html_visual` (HTML 布局可视化 + 自绘制标题栏): 1/1 通过
+- `test_declarative_basic` (声明式地基：DSL 建树 / 编译映射 / token 颜色 / 绑定 / scene 挂载): 5/5 通过
 
 ## 版本历史
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
+| **v4.7.0** | 2026-09-03 | **声明式重构 S1「声明式地基」**：新增 `include/UI/declarative/`——`ui_node`(IR)、`dsl.h`(代码内联 builder)、`data_binding.h`(骨架)、`compiler.{h,cpp}`（`compile`/`materialize`），DSL 编译为现有控件树（label/button/container/panel/text_input），支持 `${pal.xxx}` 主题令牌与 `@{state}` 数据绑定求值、递归父子挂载；`test_declarative_basic` 5/5 通过；控件库对外接口零改动 |
 | **v4.6.0** | 2026-07-13 | **HTML 文本化布局保存/加载器**: `ui::html` 桥接层, 控件树 ↔ HTML 双向转换, 容器子控件嵌套序列化, 样式同步机制, 自绘制标题栏可视化测试, 13/13 单元测试通过 |
 | **v4.5.0** | 2026-07-09 | **Dock停靠系统**: dock_system可拖拽面板(4方向停靠+浮动窗口), dock_layout JSON布局持久化(自动保存/多方案); 23个内置控件类 |
 | **v4.4.0** | 2026-07-02 | **control_base 职责拆分**: Mixin 组合模式重构, 6个独立职责模块(property/style/layout/event/hierarchy/animation), 单一职责原则, 向后兼容, 编译测试通过 |

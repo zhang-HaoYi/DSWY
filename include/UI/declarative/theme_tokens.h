@@ -23,7 +23,8 @@
 
 #include "../Window/theme.h"   // ui::theme_manager / ui::theme_palette / ui::color
 
-namespace ui::declarative {
+namespace ui {
+namespace declarative {
 
     // ========================================================================
     // 设计令牌枚举 —— 与 theme_palette 全部字段对齐
@@ -126,4 +127,5 @@ namespace ui::declarative {
     // 按订阅 id 退订；成功返回 true，id 不存在返回 false
     bool remove_theme_listener(uint64_t id);
 
-} // namespace ui::declarative
+} // namespace declarative
+} // namespace ui
