@@ -9,6 +9,42 @@
 
 ## \[Unreleased] - 2026-09-03
 
+### 🔧 WindowUI 声明式 S2 布局引擎审查修复（F1/W1-W4 缺陷 + S1 削减 + S5 补测）
+
+对 S2 布局引擎 `box_solver` 做审查修复，控件库对外接口零改动；全中文注释，函数/类命名风格不变。
+
+- **F1（致命）根解耦**（`layout_solver.cpp` `solve()`）：修复「根非 flex 容器时整棵子树被 `layout()` 首行判定静默跳过」。`solve()` 现在无条件把根 bounds 写为 viewport，按根是否 flex 决定分发：flex 根走容器分配；非 flex 根以其 padding 内缩区作为子级初始 bound 逐 child 递归，使「根非 flex 但其子为声明式容器」的子树也能布局。
+- **W1 flex 整数分配余数**（`layout()`）：从「各 flex 子 × `free/Σ`向下取整丢余数」改为「逐项向下取整 + 余数补给靠前 flex 子项」，保证未触发子项自身 min/max 时 `Σ(alloc) == free_main`。
+- **W2 百分比基准统一**（`compute_content()`）：measure 与 layout 两趟百分比基准统一为「内缩 padding 后的内容区」，修复此前 measure 用外层 `avail` 的基准不一致。
+- **W3 默认视口**（`solve()`）：无显式尺寸的 flex 根，viewport 逐轴 ≤0 时按内容自然包裹尺寸回退，避免 flex 子项被压 0 叠左上。
+- **W4 已知限制明示**（`layout_solver.h` 顶部注释 + `layout()`）：显式声明 **flex-shrink（主轴空间不足时的收缩）为已知限制**，空间不足时固定子不压缩、flex 子分配 0，留待 S3/S4 补齐；flex 权重分配为像素级整数取整。
+- **S1 削减私有 SIG**：`box_solver::measure` 简化为 `(n, avail, depth)`、`layout` 简化为 `(n, bound, out, depth)`，删除每次临时构造即丢弃的参数 `bounds_map`，同步头文件与所有调用，为 S3 异步留干净接口。
+- **compiler.cpp**：`solve_declared()`/`infer_viewport()` 注释与 F1/W3 对齐（0 视口由 `solve()` 按内容回退）。
+
+**测试**（`tests/ui/test_declarative_layout.cpp`，由 14 增至 18 组，覆盖 S5 缺口）：新增「根非 flex 容器加载声明式子容器（F1）」「flex 不可整除余数不漏（W1，断言 sum==free）」「无显式尺寸 flex 根自动包裹（W3）」「三层最浅嵌套链 bounds 递推」。
+
+**验证**：Debug 增量构建通过；`test_declarative_layout` 20/20、回归 `test_declarative_basic` 9/9、`test_theme_tokens` 7/7 全过无回归。
+
+## \[Unreleased] - 2026-09-03
+
+### 🚀 WindowUI：声明式重构 S2 阶段「布局引擎全量功能性重构」交付完成
+
+**背景**：S1 声明式层完成节点 IR / DSL / 编译器，但布局仍为旧 layout.h 的一次性 `apply` 改 bounds（绝对坐标硬编码、无约束/权重/测量）。S2 落地约束驱动 + 两趟（measure + layout）求解的声明式布局引擎。
+
+新增/扩展（全在 `include/UI/declarative/` 与 `src/ui_core/declarative/`，命名空间 `ui::declarative`，控件库对外接口零改动）：
+- `layout.h`：声明式布局描述符 `layout_descriptor` —— 容器级（`flex_direction` row/column、`flex_align` 主/次轴对齐、`gap`、`padding`、子级 `flex` 权重、`min/max` 尺寸约束、百分比尺寸）+ 叶子级（尺寸/弹性/`margin`/`align_self`），并提供链式便捷工厂 `row()/column()/size_px()/with_flex()/with_margin()/self_align()`。
+- `layout_solver.h` + `src/ui_core/declarative/layout_solver.cpp`：两趟纯函数求解器 `box_solver` —— `measure`（内容/声明尺寸 + min/max + 百分比 → 期望尺寸）与 `layout`（按方向/权重/gap/对齐递归分配子节点 bounds），输出「节点指针 → rect」映射。无窗口依赖，可后台线程复用（S3）。
+- `ui_node.h`：`layout_slot` 扩展，新增完整 `layout_descriptor desc`（旧 `stretch/margin/flex` 保留为约束层 sugar），`has_layout()`/`has_declared()` 判定。
+- `compiler.cpp`：编译入口先 `box_solver::solve` 求整树 bounds，再递归编译时对「声明了布局的节点」`set_bounds` 写回控件并递归子容器；未声明布局节点继续走绝对坐标（向后兼容）。
+
+**关键语义**：flex 主轴按权重分配剩余（含 margin/gap 消耗）；次轴 stretch 仅在子项未显式声明次轴尺寸时生效；flex 子分配结果施加自身 min/max 约束。
+
+**测试**：新增 `tests/ui/test_declarative_layout.cpp`（10 用例全过）覆盖：column/row 弹性分配（权重不等）、gap 与 margin、主/次轴对齐（start/center/end/stretch）、百分比尺寸与 min/max、嵌套容器（outer column 内嵌 inner row）递推 bounds、编译器写回控件 bounds、未声明布局节点保留绝对坐标。
+
+**验证**：Debug 增量构建通过；`test_declarative_layout` 10/10、回归 `test_declarative_basic` 9/9、`test_theme_tokens` 7/7 全过。S2 闭环完成，S3（异步无阻塞）接口已预埋。
+
+## \[Unreleased] - 2026-09-03
+
 ### 🚀 WindowUI：声明式重构 S1 阶段「声明式地基」交付完成
 
 新增头文件（全在 `include/UI/declarative/`，命名空间 `ui::declarative`，控件库零修改）：

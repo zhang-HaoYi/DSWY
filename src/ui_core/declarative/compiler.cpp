@@ -19,6 +19,7 @@
 
 #include "UI/declarative/ui_node.h"
 #include "UI/declarative/data_binding.h"
+#include "UI/declarative/layout_solver.h"
 #include "UI/declarative/theme_tokens.h"
 #include "UI/Window/scene.h"               // register_builtin_controls / model / scene / container / panel
 #include "UI/Window/theme.h"
@@ -143,6 +144,20 @@ namespace declarative {
             ctrl->set_size(pw, ph);
         }
 
+        // 把布局求解放到控件上：若节点声明了布局，用求解结果 set_bounds 写回。
+        // 收到 nullopt（未求解/未声明布局）时保持 compile 路径的绝对坐标不变。
+        void apply_layout_to_control(control::control_base* ctrl,
+                                     const ui_node& n,
+                                     const box_solver::bounds_map* solved) {
+            if (!ctrl) return;
+            // 仅当节点有布局声明且求解器给出了该节点的 bounds 时写回
+            if (!n.layout.has_declared()) return;
+            if (!solved) return;
+            const auto it = solved->find(&n);
+            if (it == solved->end()) return;
+            ctrl->set_bounds(it->second);
+        }
+
         // 向父控件挂载一个已编译的子 model，
         // 同时托管子 model 所有权（container/panel 的 child_models_）。
         void attach_child(control::control_base* parent, std::unique_ptr<control::model> child) {
@@ -174,7 +189,8 @@ namespace declarative {
         }
 
         // 递归编译：根节点创建 model 并挂载其所有子节点
-        std::unique_ptr<control::model> compile_impl(const ui_node& n, const state_env& env) {
+        std::unique_ptr<control::model> compile_impl(const ui_node& n, const state_env& env,
+                                                     const box_solver::bounds_map* solved) {
             const control_type ctype = resolve_control_type(n.type);
             if (ctype == control_type::none) {
                 LOG_WARN("声明式编译失败: 未识别的节点类型 '{}'", n.type_name.empty() ? node_type_name(n.type) : n.type_name);
@@ -191,15 +207,46 @@ namespace declarative {
             }
 
             apply_properties(m.get(), n, env);
+            // S2：若有布局求解结果，用其覆盖硬编码坐标（仅当节点声明了布局）
+            apply_layout_to_control(ctrl, n, solved);
 
             // 递归编译子节点并挂载
             for (const auto& child : n.children) {
-                auto child_m = compile_impl(child, env);
+                auto child_m = compile_impl(child, env, solved);
                 if (child_m) {
                     attach_child(ctrl, std::move(child_m));
                 }
             }
             return m;
+        }
+
+        // 依据节点声明的尺寸/属性推断根节点可用的 viewport 矩形。
+        // 逻辑：优先用节点显式声明的固定尺寸（desc.width/height 或 attrs["w"]/["h"]），
+        // 否则以 0,0 为左上角、尺寸取缺省值（未声明时按 0）。
+        // 注：对「无显式尺寸的 flex 根」，0 视口由求解器在 solve() 内按内容
+        //     自然尺寸回退为合理默认（F1/W3 保证），故此处无需再额外推断。
+        ui::rect infer_viewport(const ui_node& n) {
+            int w = 0, h = 0;
+            const auto& d = n.layout.desc;
+            if (d.width_set && !d.width_percent) w = d.width;
+            else if (auto it = n.attrs.find("w"); it != n.attrs.end()) w = to_int(it->second, w);
+            if (d.height_set && !d.height_percent) h = d.height;
+            else if (auto it = n.attrs.find("h"); it != n.attrs.end()) h = to_int(it->second, h);
+            return ui::rect(0, 0, w, h);
+        }
+
+        // 入口封装：对整棵 ui_node 树求解布局（若任一节点声明了布局），
+        // 返回 bounds 映射，供递归编译写回。求解器从根开始即可承载
+        // 「根非 flex 容器、但其子级为声明式容器」的子树（F1 解耦）。
+        box_solver::bounds_map solve_declared(const ui_node& root) {
+            box_solver::bounds_map solved;
+            const ui::rect vp = infer_viewport(root);
+            // 无条件求解：即使根未声明，children 亦可携带布局声明；
+            // 求解器对未声明布局的节点不做布局分配（保留绝对坐标），故向后兼容。
+            if (root.layout.has_declared() || !root.children.empty()) {
+                box_solver::solve(root, vp, solved);
+            }
+            return solved;
         }
 
     } // namespace
@@ -211,12 +258,14 @@ namespace declarative {
     std::unique_ptr<control::model> compile_node(const ui_node& n, const state_env& env) {
         // 确保内置控件工厂已注册
         control::register_builtin_controls();
-        return compile_impl(n, env);
+        const auto solved = solve_declared(n);
+        return compile_impl(n, env, &solved);
     }
 
     std::unique_ptr<control::model> compile(const ui_node& root, const state_env& env) {
         control::register_builtin_controls();
-        return compile_impl(root, env);
+        const auto solved = solve_declared(root);
+        return compile_impl(root, env, &solved);
     }
 
     control::model* materialize(scene& sc, const ui_node& root, const state_env& env) {

@@ -1,11 +1,11 @@
-# 声明式重构：ui_node IR / DSL / 数据绑定 / 编译器（S0 + S1）
+# 声明式重构：ui_node IR / DSL / 数据绑定 / 编译器 / 布局引擎（S0 + S1 + S2）
 
 > **模块**: Window UI | **范围**: `include/UI/declarative/` + `src/ui_core/declarative/`
-> **状态**: S0（主题令牌）与 S1（声明式地基）已交付 · 设计文档见 [docs/WindowUI声明式无阻塞重构方案.md](../../WindowUI声明式无阻塞重构方案.md)
+> **状态**: S0（主题令牌）与 S1（声明式地基）、S2（布局引擎）已交付 · 设计文档见 [docs/WindowUI声明式无阻塞重构方案.md](../../WindowUI声明式无阻塞重构方案.md)
 
 ## 目标
 
-将命令式控件组装（`new` + `set_xxx` + `add_child`）升级为**声明式描述 → 编译为现有控件树**的最小可行闭环，为后续 S2（布局）/ S3（无阻塞异步）/ S4（HTML 语义）预埋接口。**不修改控件库对外接口**。
+将命令式控件组装（`new` + `set_xxx` + `add_child`）升级为**声明式描述 → 编译为现有控件树**的最小可行闭环。S2 进一步以 「约束 + 两趟求解」的声明式布局引擎替代旧 `layout.h` 的绝对坐标硬编码，为 S3（无阻塞异步）/ S4（HTML 语义）预埋接口。**不修改控件库对外接口**。
 
 ## 架构
 
@@ -16,7 +16,8 @@
          │                         ▼
          │  声明式编译器 (compiler.h/.cpp)
          │         │ factory_registry 实例化 → control_base.set_xxx
-         │         ▼
+         │         │ 布局引擎 (layout.h + layout_solver.h/.cpp)
+         │         ▼            set_bounds 写回（S2）
     现有控件树 (scene + control::model)
 ```
 
@@ -65,21 +66,48 @@ auto tree = dsl::node("container")
 
 父子挂载：经 `container`/`panel` 的 `add_child(control_base*)` 建立结构，并以 `adopt_child_model(unique_ptr<model>)` 托管子 model 所有权，保证整树生命周期与 scene 同步。无法挂载的容器类型子节点会安全释放（不悬空）。
 
+### 5. 声明式布局引擎（S2，`layout.h` + `layout_solver.h/.cpp`）
+
+约束驱动 + 两趟（measure 测量 + layout 布局）求解，替代旧 `layout.h` 的一次性 `apply` 改 bounds 与绝对坐标硬编码。
+
+**布局描述符 `layout_descriptor`（`layout.h`）**：纯数据、无窗口依赖，同时承载容器级与叶子级布局意图：
+- 容器级：`is_flex_container`、`direction`（`flex_direction::row/column`）、`gap`、`padding`、`align_items`（次轴对齐 `flex_align::start/center/end/stretch`）、`justify`（主轴对齐）；
+- 叶子级：`flex`（主轴弹性权重）、`margin`、`align_self`（覆盖父 `align_items`）、`width/height`（固定 px / 百分比 / auto）、`min_w/min_h/max_w/max_h` 约束；
+- 便捷工厂：`layout_descriptor::row()/column()`、链式 `size_px()/with_flex()/with_margin()/self_align()`。
+
+**求解器 `box_solver`（`layout_solver.h/.cpp`）**：
+- `solve(root, viewport, bounds_map&)`：`bounds_map` 为 `unordered_map<const ui_node*, rect>`，把整棵子树求解为绝对 bounds；
+- `measure(n, avail, ...)`：基于声明尺寸（+min/max 约束 + 百分比）或子级内容包裹计算期望尺寸；
+- `layout(n, bound, ...)`：按方向/权重/gap/对齐递归分配每个子节点 bounds，并填充 bounds_map。
+
+关键语义：
+- 主轴 flex 分配：`free = content_main − 固定子主轴 − margin − gap`，flex 子按权重 `flex_i/total` 共分剩余，对分配结果施加该子自身 min/max；
+- 次轴 stretch 仅在子项**未显式声明次轴尺寸**时填满（符合 flex 语义）；显式声明则尊重声明尺寸并对齐定位；
+- 主轴 justify（start/center/end）与次轴 align（start/center/end/stretch，含 `align_self` 覆盖）均支持。
+
+**编译器接入**：编译入口（`compile`/`compile_node`）先 `box_solver::solve` 求整树 bounds，再在递归编译时对「声明了布局的节点」（`layout.has_declared()`）`set_bounds` 写回控件并递归子容器；未声明布局的节点继续走 S1 的绝对坐标（`set_position`/`set_size`）路径，向后兼容。
+
+**兼容性**：`ui_node::layout_slot` 扩展进完整 `layout_descriptor desc`；旧便捷字段 `stretch/margin/flex` 保留，作为「旧 stretch_mode 语义在约束层的 sugar」（合并进求解）。控件库对外接口零改动。
+
 ## 构建与测试
 
-新增文件已登记：
-- `src/ui_core/CMakeLists.txt`：`declarative/compiler.cpp`
-- `tests/ui/CMakeLists.txt`：`mylib_add_simple_test(test_declarative_basic ui_core debug_test message)`
+新增/修改文件已登记：
+- `src/ui_core/CMakeLists.txt`：`declarative/compiler.cpp`、`declarative/layout_solver.cpp`
+- `tests/ui/CMakeLists.txt`：`mylib_add_simple_test(test_declarative_basic ...)`、`mylib_add_simple_test(test_declarative_layout ...)`
 
 ```bash
 cmake --build build --target test_declarative_basic --config Debug
-build/tests/Debug/ui/test_declarative_basic.exe   # 5/5 通过
+build/tests/Debug/ui/test_declarative_basic.exe   # 9/9 通过
+cmake --build build --target test_declarative_layout --config Debug
+build/tests/Debug/ui/test_declarative_layout.exe  # 10/10 通过
 ```
 
-测试覆盖：① DSL 建树断言；② 编译字段映射（text/position/size/name）；③ `${pal.primary}` → 背景色等于当前 palette.primary；④ `@{state}` 绑定求值回填；⑤ 编译后挂到 scene 可查询。
+声明式地基测试覆盖：① DSL 建树断言；② 编译字段映射（text/position/size/name）；③ `${pal.primary}` → 背景色等于当前 palette.primary；④ `@{state}` 绑定求值回填；⑤ 编译后挂到 scene 可查询。
+
+声明式布局测试（`test_declarative_layout`，10 用例）覆盖：① column/row 弹性分配（flex 权重不等）；② gap 与 margin 计算；③ 主/次轴对齐（start/center/end/stretch）；④ 百分比尺寸与 min/max 约束；⑤ 嵌套容器（outer column 内嵌 inner row）递推 bounds；⑥ 编译器把求解结果写回控件 bounds；⑦ 未声明布局节点保留绝对坐标。
 
 ## 后续阶段（预埋）
 
-- **S2 布局**：`ui_node::layout` 预留字段（stretch/margin/flex）供求解器使用；
-- **S3 无阻塞**：`bound` 标记 + 数据绑定求值接口扩展为响应式异步链路；
+- **S2 布局**（已交付）：`ui_node::layout.desc`（`layout_descriptor`，见上文）由 `box_solver` 两趟求解并 `set_bounds` 写回；
+- **S3 无阻塞**：`bound` 标记 + 数据绑定求值接口扩展为响应式异步链路（布局求解器已为纯函数、无窗口依赖，可直接后台线程复用）；
 - **S4 HTML+JS**：`type_name` 保留原始类型字符串，作为 HTML 语义解析回退兜底。

@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "layout.h"   // S2：声明式布局描述 layout_descriptor
+
 namespace ui {
 namespace declarative {
 
@@ -53,11 +55,21 @@ namespace declarative {
         //   * 数据绑定标记 @{state_name}（编译期经 data_binding 求值回填）
         std::map<std::string, std::string> attrs;
 
-        // ---- 布局预留字段（S2 布局阶段实现求解，本阶段仅声明）----
+        // ---- 布局声明（S2 布局引擎驱动：填充 layout_descriptor 后由 box_solver 求解）----
+        // 为向后兼容保留旧便捷字段 stretch/margin/flex，它们作为
+        // "旧 stretch_mode 语义在约束层的 sugar"，可被布局引擎额外识别。
         struct layout_slot {
-            bool stretch = false;   // 是否参与父容器拉伸布局
-            int  margin  = 0;       // 外边距（预留）
-            int  flex    = 0;       // flex 比例权重（预留）
+            bool stretch = false;   // 是否参与父容器拉伸布局（旧语义 sugar）
+            int  margin  = 0;       // 外边距（旧便捷语义）
+            int  flex    = 0;       // flex 比例权重（旧便捷语义）
+
+            // S2：完整声明式布局描述（推荐方式，见 layout.h）
+            layout_descriptor desc;
+
+            // 便捷：判断是否包含实际布局声明（新描述或旧便捷字段）
+            bool has_declared() const {
+                return desc.has_layout() || stretch || margin != 0 || flex != 0;
+            }
         } layout;
 
         std::vector<ui_node> children;   // 子节点（递归；深拷贝随默认拷贝构造）

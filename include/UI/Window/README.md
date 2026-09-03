@@ -27,6 +27,11 @@ WindowUI 是 My_lib 的跨平台窗口 GUI 子系统，采用四层架构：
 - **控件组合**: 支持 `panel` 嵌套任意子控件
 - **双主题**: Fluent Design + Material Design 开箱即用
 - **事件统一**: `ui_event` 统一封装鼠标/键盘/窗口事件，携带 `source_window_id` 溯源
+- **声明式布局引擎 (S2)**: `include/UI/declarative/layout.h` + `layout_solver.h`（`src/ui_core/declarative/layout_solver.cpp`）
+  提供约束驱动、两趟（measure + layout）求解的 flex 布局引擎——`layout_descriptor` 描述容器（row/column、主/次轴
+  对齐、gap、padding、子级 flex 权重、min/max、百分比）与叶子（尺寸/弹性/边距/align_self）；`box_solver` 纯函数
+  求解整棵 `ui_node` 树为「节点 → bounds」映射，编译期由编译器 `set_bounds` 写回控件，替代绝对坐标硬编码。
+  未声明布局的节点保留绝对坐标路径（向后兼容）。
 
 ---
 

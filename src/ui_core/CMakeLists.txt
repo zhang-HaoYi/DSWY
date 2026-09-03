@@ -14,6 +14,7 @@ add_library(mylib_ui_core STATIC
     widget_parser.cpp
     declarative/theme_resolver.cpp
     declarative/compiler.cpp
+    declarative/layout_solver.cpp
 )
 
 target_include_directories(mylib_ui_core
