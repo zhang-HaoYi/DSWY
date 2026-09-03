@@ -138,7 +138,7 @@ std::string text = doc.to_html();   // 控件文本保存
 - `tests/ui/test_terminal_html.cpp`：window 布局 -> 终端解析 / 渲染 / 焦点 / 按键（7 项）
 - `tests/ui/test_terminal_html_visual.cpp`：可视化（文本快照）验证——渲染到离屏 canvas 并输出
   文本快照，断言关键内容 / 主题切换 / 布局一致（3 项）
-- `tests/ui/test_ui_html_layout.cpp`：Window HTML 布局回归（13 项）
+- `tests/ui/test_ui_html_layout.cpp`：~~Window HTML 布局回归（13 项）~~（旧坐标快照机制已移除，测试已删，由 `tests/ui/test_html_semantic.cpp` 取代）
 
 ## 可视化验证
 

@@ -81,11 +81,14 @@
 
 ---
 
-## 七、HTML 文本化布局保存/加载器（已完成 🟢）
+## 七、HTML 文本化布局保存/加载器（旧坐标快照机制，已移除 🗑）
+
+> **状态更新（2026-09-03）**：以下旧坐标快照机制已被 `ui::declarative::semantic`（`html_semantic`）
+> + `js_binding` 取代并**全部删除**（源码/头文件/测试/CMake 注册），本节仅作历史记录保留。
 
 **设计文档**: `docs/windo ui html文本化.txt`
 
-实现 `ui::html` 命名空间下的双向桥接层：
+实现 `ui::html` 命名空间下的双向桥接层（已删除）：
 - `ui_html_mapping.h`：HTML 标签 ↔ `control_type` 映射、颜色/stretch/布尔值字符串转换、样式同步
 - `ui_html_serializer.h/.cpp`：控件树 → HTML 字符串/文件
 - `ui_html_loader.h/.cpp`：HTML 字符串/文件 → 控件树

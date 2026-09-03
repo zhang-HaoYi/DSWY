@@ -11,7 +11,8 @@
  *   - 调用方显式传入 ui_target 覆盖（例如把编写为 window 的布局解析为终端 UI）
  *
  * 由于 窗口 与 终端 的控件类型不同，各后端各自实现 build_*：
- *   - 窗口：  ui::html::load_scene / load_control（见 UI/Window/html/ui_html_loader.h）
+ *   - 窗口：  经 ui::declarative::semantic 语义声明解析（见 UI/declarative/html_semantic.h）；
+ *             旧坐标快照 HTML（ui_html_loader/serializer 等）已移除
  *   - 终端：  ui::terminal::html::load_terminal（见 UI/Terminal/html/terminal_html.h）
  * 本文件仅提供统一的目标解析辅助，供两类调用方共享。
  */

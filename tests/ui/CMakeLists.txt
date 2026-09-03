@@ -140,27 +140,6 @@ mylib_add_executable(
 )
 add_test(NAME test_dock_system COMMAND test_dock_system)
 
-# Window UI HTML 文本化布局保存/加载器测试
-mylib_add_executable(
-    NAME test_ui_html_layout
-    SOURCES test_ui_html_layout.cpp
-    DEPENDS ui_core debug_test
-)
-add_test(NAME test_ui_html_layout COMMAND test_ui_html_layout)
-
-# Window UI HTML 布局可视化测试（默认命令行，--visual 打开真实窗口）
-mylib_add_executable(
-    NAME test_ui_html_visual
-    SOURCES test_ui_html_visual.cpp
-    DEPENDS ui_core debug_test
-)
-if(TARGET mylib_ui_sdl2)
-    target_link_libraries(test_ui_html_visual PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
-    )
-endif()
-add_test(NAME test_ui_html_visual COMMAND test_ui_html_visual)
-
 # ==============================================================================
 # 终端渲染性能 Benchmark（使用 Google Benchmark）
 # 编译方式：cmake --build build --target benchmark_terminal
@@ -184,19 +163,5 @@ target_link_libraries(benchmark_terminal
     PRIVATE mylib_ui_terminal benchmark::benchmark benchmark::benchmark_main
 )
 
-# HTML + JS 动画绑定测试（条件编译）
-if(MYLIB_PARSER_ENABLE_JS)
-    mylib_add_executable(
-        NAME test_ui_html_js_animation
-        SOURCES test_ui_html_js_animation.cpp
-        DEPENDS parser ui_core debug_test
-    )
-    if(TARGET mylib_ui_sdl2)
-        target_link_libraries(test_ui_html_js_animation PRIVATE
-            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
-        )
-    endif()
-    target_link_directories(test_ui_html_js_animation PRIVATE "E:/Environment/c++/vcpkg/installed/x64-windows/debug/lib")
-    target_link_libraries(test_ui_html_js_animation PRIVATE qjs)
-    add_test(NAME test_ui_html_js_animation COMMAND test_ui_html_js_animation)
-endif()
+# 说明：旧坐标快照 HTML 机制及其测试（test_ui_html_layout / test_ui_html_visual /
+# test_ui_html_js_animation）已移除，由 ui::declarative::semantic（html_semantic）+ js_binding 取代。

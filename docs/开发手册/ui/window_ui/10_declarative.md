@@ -114,7 +114,7 @@ auto tree = dsl::node("container")
 - 属性：`id`/`text`（含内联文本）、主题令牌 `${pal.xxx}` 与绑定标记 `@{state}` 原样保留在 attrs/text，由 compiler 求值；布局属性（gap/padding/flex/align/margin/minmax/百分比/像素尺寸）解析进 `layout.layout_descriptor` 交 `box_solver`。
 - 入口：`load`（HTML→IR）/`build`（HTML→控件树）/`mount`（编译并挂 scene）/`mount_async`（走 S3 异步通道，回投 on_mounted）。
 - **JS 声明式绑定（`js_binding.h`)**：`js:expr` 表达式经 `js_binding::bind`/`bind_shared` 接线，DOM 引用默认 root；事件 / 样式 / 数据绑定既可用 C++ lambda 也可用 JS 表达式，统一进 IR 绑定声明。
-- 旧 loader `ui_html_loader`/`ui_html_serializer` **暂不删除**（运行时逐步迁移，归档留 S5；经评估仍被旧测试引用，保守保留为「待迁移」）。
+- 旧 loader `ui_html_loader`/`ui_html_serializer`/`js_animation_bridge`（旧坐标快照 HTML）**已移除**（迁移至声明式，S5 归档完成）。
 - 测试 `tests/ui/test_html_semantic.cpp` 通过。
 
 ### 8. 无边框外壳（S4.5，`frameless_window.h` + `src/ui_core/declarative/frameless_window.cpp`）
@@ -145,4 +145,4 @@ build/tests/Debug/ui/test_declarative_layout.exe  # 10/10 通过
 - **S3 无阻塞异步**（已交付）：`async.h` + `async.cpp`——后台调度 + `post_to_ui` 回投 + `drain_ui_tasks` 消费 + 主循环去忙等（`bound` 标记 + 数据绑定响应式异步链路为后续增强项）；
 - **S4 HTML 语义 + JS 绑定**（已交付）：`html_semantic.h`（语义 HTML→IR 与 DSL 同构，`type_name` 保留原始类型字符串作回退兜底）+ `js_binding.h`（`js:expr`）；
 - **S4.5 无边框外壳**（已交付）：`frameless_window.h` + `frameless_window.cpp`（`frame_spec` 声明式工厂 + RHI 窗口属性补齐）；
-- **待迁移**：旧坐标快照 HTML（`ui_html_loader/serializer` 等）仍被旧测试引用，保留待迁移后归档（见 S5 归档评估）。
+- **S5 已移除**：旧坐标快照 HTML（`ui_html_loader/serializer`、`js_animation_bridge` 等）已删除（迁移至语义声明，S5 归档完成）。

@@ -3,15 +3,15 @@
 // ----------------------------------------------------------------------------
 // 让声明式 ui_node 能把「事件属性（如 onclick）」或「值属性（如 text / bg /
 // x / color 等）」声明为一段 JS 表达式，执行环境为内嵌的 parser::html::js_context
-// （非浏览器 webui）。模块不重建、不改动 js_animation_bridge 现有能力。
+// （非浏览器 webui）。模块不重建内嵌引擎；旧 js_animation_bridge（坐标快照动画桥）已移除。
 //
 // 绑定标记（写在 ui_node.attrs 中，经 HTML 语义层 / DSL 落地）：
 //   * 事件绑定：  onclick="js:handleClick()"           → 接线控件点击事件
 //   * 值属性绑定：text="js:getTitle()" / bg="js:getColor()" / x="js:getLeft()" …
 //     → 接线时立即 evaluate 求值并写回控件（样式/文本/坐标）。
 //
-// 与内嵌引擎的交互方式（保持 js_animation_bridge 一致的『全局参数/变量桥』
-// 套路，不重构引擎）：
+// 与内嵌引擎的交互方式（保持『全局参数/变量桥』套路，不重构引擎；
+// 旧 js_animation_bridge 已移除）：
 //   * 事件绑定：直接 evaluate_script(表达式)（表达式为 JS 函数调用串）；
 //   * 值属性绑定：evaluate_script("__declarative_binding_value = (表达式);")
 //     后再 get_global_string("__declarative_binding_value") 取回字符串结果。

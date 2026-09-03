@@ -9,9 +9,26 @@
 
 ## \[Unreleased] - 2026-09-03
 
+### 🗑 WindowUI：删除被取代的旧「坐标快照」HTML 机制（迁移至语义声明）
+
+按 S5 归档最终决策，删除已被 `ui::declarative::semantic`（`html_semantic`）+ `js_binding`
+取代的旧「坐标快照」HTML 机制（该机制基于硬编码 `x/y/width/height`，已无使用方）：
+- 删除源码：`src/ui_core/ui_html_loader.cpp`、`ui_html_serializer.cpp`、`js_animation_bridge.cpp`
+- 删除头文件：`include/UI/Window/html/` 下全部 `ui_html_loader.h`、`ui_html_serializer.h`、
+  `ui_html_error.hpp`、`ui_html_mapping.h`、`js_animation_bridge.h`
+- 删除测试：`tests/ui/test_ui_html_layout.cpp`、`test_ui_html_visual.cpp`、
+  `test_ui_html_js_animation.cpp` 及对应 CMake 注册
+- 清理编译引用：`src/ui_core/CMakeLists.txt`（移除 3 个源文件条目）、`tests/ui/CMakeLists.txt`
+  （移除 3 个测试注册）
+- 同步文档：根 README、CONTEXT、CHANGELOG、`docs/开发手册/ui/window_ui/`、
+  `docs/WindowUI声明式无阻塞重构方案.md`（旧 HTML 由「待迁移」改为「已移除」）
+- 验证：cmake 重新 configure + build 通过，回归测试（test_theme_tokens / test_declarative_* /
+  test_html_semantic / test_theme_animation / test_frameless_window / test_ui_widget_tree 等）全过，
+  无残留编译引用
+
 ### 🎁 WindowUI：声明式 + 无阻塞重构 S5 收尾（文档同步 + 归档评估，分支 AI/neural_network，提交 ad8ee41）
 
-声明式 + 无阻塞重构 S0–S4.5 全部交付并通过测试，S5 做文档收尾与归档评估。**归档评估结论**：旧「坐标快照型」HTML 机制（`src/ui_core/ui_html_loader.cpp`、`ui_html_serializer.cpp` 及 `include/UI/Window/html/ui_html_loader.h`、`ui_html_serializer.h`、`ui_html_error.hpp`、`ui_html_mapping.h`）经全库引用核查，**仍被 3 个遗留测试（`test_ui_html_layout`/`test_ui_html_visual`/`test_ui_html_js_animation`）与 `include/UI/Widget` 文档注释引用**，主动删除会破坏构建 → **保守保留，记录「待迁移」**（待相关测试/文档迁移至 `ui::declarative::semantic` 后再归档，不属本阶段破坏性变更）；命令式控件库（control_base/factory/model）与旧 `window_ui` 命令式 API **不予归档**（声明式编译器仍依赖 `factory_registry`/`model`）。文档：根 README、CONTEXT.md、CHANGELOG、`docs/开发手册/ui/window_ui/`、`docs/WindowUI声明式无阻塞重构方案.md` 已同步。预存已知风险（非本阶段引入，仅登记）：`test_ui_html_js_animation` 的 QuickJS 间歇崩溃。
+声明式 + 无阻塞重构 S0–S4.5 全部交付并通过测试，S5 做文档收尾与归档评估。**归档评估结论**：旧「坐标快照型」HTML 机制（`src/ui_core/ui_html_loader.cpp`、`ui_html_serializer.cpp` 及 `include/UI/Window/html/ui_html_loader.h`、`ui_html_serializer.h`、`ui_html_error.hpp`、`ui_html_mapping.h`）经全库引用核查，被 3 个遗留测试（`test_ui_html_layout`/`test_ui_html_visual`/`test_ui_html_js_animation`）与 `include/UI/Widget` 文档注释引用，评估时暂不立删；**后继应用户决定已完成全部迁移并删除**（见下方删除条目：旧 `test_ui_html_*` 已移除、`UI/Widget` 注释已更新）；命令式控件库（control_base/factory/model）与旧 `window_ui` 命令式 API **不予归档**（声明式编译器仍依赖 `factory_registry`/`model`）。文档：根 README、CONTEXT.md、CHANGELOG、`docs/开发手册/ui/window_ui/`、`docs/WindowUI声明式无阻塞重构方案.md` 已同步。预存已知风险（非本阶段引入，仅登记）：`test_ui_html_js_animation` 的 QuickJS 间歇崩溃（该测试已随旧机制移除）。
 
 ### 🚀 WindowUI：声明式重构 S4.5 阶段「无边框外壳（frameless_window 声明式工厂）+ RHI 窗口属性补齐」交付完成
 
@@ -19,7 +36,7 @@
 
 ### 🚀 WindowUI：声明式重构 S4 阶段「HTML 语义声明 + JS 声明式绑定（同 IR）」交付完成
 
-新增 `include/UI/declarative/html_semantic.h` + `src/ui_core/declarative/html_semantic.cpp`（命名空间 `ui::declarative::semantic`）：语义 HTML（`<column>/<row>/<button>/<label>/<container>/<panel>/<text-input>` 等标签，`gap/padding/flex/align/margin/minmax/百分比/像素尺寸` 布局属性，`${pal.xxx}` 主题令牌与 `@{state}` 绑定标记原样保留）解析为 S1 `ui_node` 声明树，与代码内联 DSL 走同一 IR / 同一 `compiler` + `box_solver`，「HTML 与代码内联殊途同归」；入口 `load`/`build`/`mount`/`mount_async`（异步冒烟走 S3 通道，回投 on_mounted）。新增 `include/UI/declarative/js_binding.h` + `src/ui_core/declarative/js_binding.cpp`：JS 声明式绑定 `js:expr` 表达式、`bind`/`bind_shared` 接线、默认 root DOM 引用。测试 `tests/ui/test_html_semantic.cpp` 通过。旧坐标快照 loader 不在本阶段删除（运行时逐步迁移）。控件库对外接口零改动。
+新增 `include/UI/declarative/html_semantic.h` + `src/ui_core/declarative/html_semantic.cpp`（命名空间 `ui::declarative::semantic`）：语义 HTML（`<column>/<row>/<button>/<label>/<container>/<panel>/<text-input>` 等标签，`gap/padding/flex/align/margin/minmax/百分比/像素尺寸` 布局属性，`${pal.xxx}` 主题令牌与 `@{state}` 绑定标记原样保留）解析为 S1 `ui_node` 声明树，与代码内联 DSL 走同一 IR / 同一 `compiler` + `box_solver`，「HTML 与代码内联殊途同归」；入口 `load`/`build`/`mount`/`mount_async`（异步冒烟走 S3 通道，回投 on_mounted）。新增 `include/UI/declarative/js_binding.h` + `src/ui_core/declarative/js_binding.cpp`：JS 声明式绑定 `js:expr` 表达式、`bind`/`bind_shared` 接线、默认 root DOM 引用。测试 `tests/ui/test_html_semantic.cpp` 通过。旧坐标快照 loader 不在本阶段删除（迁移至语义声明，其后完成删除）。控件库对外接口零改动。
 
 ### 🚀 WindowUI：声明式重构 S3 阶段「无阻塞执行（async 后台调度 + 回投 + 主循环去忙等）」交付完成
 

@@ -415,64 +415,14 @@ console->clear();
 
 ---
 
-## HTML 文本化布局（v3.10.0）
+## HTML 文本化布局
 
-Window UI 支持将控件树保存为 HTML 文件，并从 HTML 文件加载还原布局。该机制用于：
-- 可视化设计器导出/导入界面
-- 运行时动态加载界面配置
-- 主题无关的布局持久化
-
-### 保存场景
-
-```cpp
-#include "UI/Window/html/ui_html_serializer.h"
-
-ui::scene sc;
-// ... 添加控件 ...
-
-auto result = ui::html::save_scene(sc);
-if (result.ok()) {
-    std::cout << result.value();
-}
-
-// 保存到文件
-ui::html::save_to_file(sc, "layout.html");
-```
-
-### 加载场景
-
-```cpp
-#include "UI/Window/html/ui_html_loader.h"
-
-ui::scene sc;
-auto result = ui::html::load_scene(sc, R"(
-    <window width="900" height="650">
-        <container id="root" x="0" y="32" width="900" height="618" bg-color="#F5F5F5">
-            <label id="title" text="HTML 布局" x="30" y="30" width="300" height="40"
-                   text-color="#333333"/>
-            <button id="ok" text="确定" x="30" y="90" width="120" height="40"
-                    bg-color="#4080FF" text-color="#FFFFFF"/>
-        </container>
-    </window>
-)");
-```
-
-### 支持的标签与属性
-
-| 标签 | 控件 | 说明 |
-|------|------|------|
-| `<window>` | 场景根 | `width`、`height` |
-| `<container>` | `container` | 通用容器，支持嵌套子控件 |
-| `<panel>` | `panel` | 可折叠面板，支持嵌套子控件 |
-| `<button>` | `button` | 按钮 |
-| `<label>` | `label` | 文本标签 |
-| `<split-panel>` | `split_panel` | 分割面板，`split-ratio` |
-
-通用属性：`id`、`text`、`x`、`y`、`width`、`height`、`visible`、`enabled`、`stretch`、`anchor-x`、`anchor-y`、`bg-color`、`text-color`、`border-color`、`border-width`。
-
-### 自绘制标题栏注意事项
-
-当 `ui_config.custom_titlebar = true` 且 `ui_config.borderless = true` 时，窗口使用自绘制标题栏，默认高度 32。顶层容器应设置 `y="32"`，避免控件被标题栏遮挡。
+> **已移除（2026-09-03）**：旧「坐标快照」HTML 文本化布局机制（`include/UI/Window/html/`：
+> `ui_html_loader.h/.cpp`、`ui_html_serializer.h/.cpp`、`ui_html_error.hpp`、`ui_html_mapping.h`、
+> `js_animation_bridge.h/.cpp` 及其测试 `test_ui_html_layout/visual/js_animation`）已被升级到
+> `ui::declarative::semantic`（`UI/declarative/html_semantic.h`，语义声明 HTML → ui_node IR）
+> + `UI/declarative/js_binding.h`（JS 声明式绑定）取代，相关文件与接口已删除，不再提供硬编码坐标的
+> 保存/加载；请改用语义声明式入口（详见 `docs/开发手册/ui/window_ui/10_declarative.md`）。
 
 ---
 
@@ -566,7 +516,7 @@ scene.init(sdl_adapter);
   - **S3 无阻塞异步**：`declarative/async.h` + `src/ui_core/declarative/async.cpp`——后台调度（解析/编译/布局）+ 线程安全回投 `post_to_ui`/`drain_ui_tasks` + `mount_view`/`mount_async`，主循环去忙等；`test_declarative_async` 通过
   - **S4 HTML 语义＋JS 绑定**：`declarative/html_semantic.h`（语义 HTML → IR，与 DSL 同 IR 同编译器）+ `declarative/js_binding.h`（JS 声明式绑定 `js:expr`）；`test_html_semantic` 通过
   - **S4.5 无边框外壳**：`declarative/frameless_window.h` + `src/ui_core/declarative/frameless_window.cpp`（窗口壳/无边框布局声明式工厂 + RHI 窗口属性补齐）；`test_frameless_window` 通过
-  - 控件库对外接口零改动；旧坐标快照 HTML（`html/ui_html_loader.h` 等）暂保留为「待迁移」（旧测试仍引用）
+  - 控件库对外接口零改动；旧坐标快照 HTML（`html/ui_html_loader.h`、`ui_html_serializer.h`、`js_animation_bridge.h` 等）已移除（迁移至语义声明 `html_semantic` + JS 声明式绑定）
 
 - **v3.10.0 (2026-07-13)**：HTML 文本化布局保存/加载器
   - 新增 `ui::html` 桥接层：`ui_html_mapping.h`、`ui_html_serializer.h/.cpp`、`ui_html_loader.h/.cpp`

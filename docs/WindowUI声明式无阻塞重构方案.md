@@ -22,7 +22,7 @@
 
 - 控件体系命令式组装：`new` + `set_xxx()` + `add_child()`（`control/base.h`、`control/model.h`、`scene.h`）。
 
-- HTML 仅是"坐标快照"而非声明式：`ui::html::load_scene` 产出硬编码 `x/y/width/height`（`html/ui_html_loader.h`、README v3.10）。
+- HTML 仅是"坐标快照"而非声明式：`ui::html::load_scene` 产出硬编码 `x/y/width/height`（旧 `html/ui_html_loader.h`，README v3.10；**该机制已删除**，迁移至语义声明）。
 
 - 布局为一次性堆叠求解：`layout.h` 的 `horizontal/vertical/grid/border/anchor` 均一次性 `apply` 改 bounds，无约束/权重/测量，绝对坐标硬编码。
 
@@ -34,7 +34,7 @@
 
 - 主题：`theme_manager` 单例 + `theme_palette`（Fluent/Material × Dark/Light）+ `window_theme`（窗口壳）+ 运行时切换，颜色已开始 token 化。
 
-- JS 通道为**内嵌脚本引擎**（非浏览器）：`js_context` + `js_animation_bridge` 暴露 `set_style/animate/on_click/update_animations`，按 `#selector` 操作控件。
+- JS 通道为**内嵌脚本引擎**（非浏览器）：`js_context` + 旧 `js_animation_bridge` 暴露 `set_style/animate/on_click/update_animations`，按 `#selector` 操作控件（旧桥已移除，改由 `js_binding` 声明式绑定）。
 
 ## 3. 目标架构
 
@@ -101,7 +101,7 @@
 
 - JS 求值后台化到 `thread_pool`，结果回投刷新，不阻塞主线程。
 
-- 保留 `js_animation_bridge` 的动画/点击/style 能力，改以声明式绑定呈现。
+- 旧 `js_animation_bridge` 的动画/点击/style 能力已移除，改以声明式绑定（`js_binding`）呈现。
 
 - 边界：弃用浏览器 webui，**保留**内嵌 `js_context`。
 
@@ -135,33 +135,29 @@
 
   - `scene.h`（`add_view` 声明式挂载 + 主题失效广播）
 
-  - `ui_html_loader`（语义解析）
+  - `html_semantic`（语义解析）
 
-  - `js_animation_bridge`（声明式绑定）
+  - `js_binding`（声明式绑定）
 
   - `theme_manager`（token 解析 + 广播）
 
 - **不动**：backend(sdl2/rhi)、控件库、`ui_renderer` 抽象。
 
-- **归档**：废弃命令式/旧 HTML 快照接口与遗留测试 → `old/`（按版本归类）。
+- **归档/移除**：废弃命令式/旧 HTML 快照接口与遗留测试 → 已删除（迁移至语义声明），命令式控件库保留。
 
 ## 6. 实施步骤
 
-- **~~S0 主题令牌~~**~~（✅ 已交付）~~：IR 支持 token，后台 token 解析 + 主题切换失效广播。交付：`theme_tokens.h` + `theme_resolver.cpp`（`ui::declarative`），`resolve(token)`→`token_resolve{color,hit}`、未知令牌透明回退、主题切换订阅 `add_theme_listener`；`test_theme_tokens` 通过。
+- **S0 主题令牌**：IR 支持 token，后台 token 解析 + 主题切换失效广播。
 
-- **~~S1 声明式地基~~**~~（✅ 已交付，2026-09-03）~~：`ui_node`(IR) + `dsl.h`(builder) + `data_binding.h`(骨架) + `compiler.{h,cpp}`（`compile`/`materialize`），DSL 编译为现有控件树（label/button/container/panel/text\_input），支持 `${pal.xxx}` 颜色令牌与 `@{state}` 绑定求值、递归父子挂载并托管子 model 所有权；新增 `tests/ui/test_declarative_basic.cpp` 5 用例全过；控件库对外接口零改动。
+- **S1 声明式地基**：`ui_node` + DSL builder + 数据绑定骨架 + 声明式编译器（生成现有控件树），出基础单测。
 
-- **~~S2 布局重构~~**~~（✅ 已交付，2026-09-03）~~：box/constraint 求解器全量重构，接入 IR 布局节点，替换硬编码布局，出布局单测（`layout.h` + `layout_solver.{h,cpp}`，`box_solver` 约束 + 两趟 measure/layout 求解，编译器 `set_bounds` 写回；`test_declarative_layout` 通过，并经历一轮审查修复 F1/W1-W4）。
+- **S2 布局重构**：box/constraint 求解器全量重构，接入 IR 布局节点，替换硬编码布局，出布局单测。
 
-- **实施状态（2026-09-03）**：本方案各阶段已全部落地交付 —— **S0 主题令牌** ✅、**S1 声明式地基** ✅、**S2 布局重构** ✅、**S3 无阻塞** ✅、**S4 HTML+JS** ✅、**S4.5 无边框外壳** ✅（在 S4 之外增设，`declarative/frameless_window`），**S5 收尾** ✅（本轮落实：文档同步 README/CONTEXT/CHANGELOG/开发手册 window\_ui/本方案；归档评估——旧坐标快照 HTML 机制经引用核查仍被 3 个遗留测试与 Widget 文档引用 → 保守保留记录「待迁移」，未归档以避免破坏构建；命令式控件库保留）。各阶段独立提交 S0→S1→S2→S3→S4→S4.5（分支 AI/neural\_network，含 S5 收尾到 ad8ee41），控件库对外接口零改动，双后端（SDL2/RHI）并行不变。
+- **S3 无阻塞**：主循环去忙等 + thread\_pool 异步链路（解析/编译/布局/资源/JS 求值）+ 事件回投，出异步单测。
 
-- **~~S3 无阻塞~~**~~（✅ 已交付，2026-09-03）~~：主循环去忙等（`SDL_WaitEventTimeout` 事件驱动）+ thread\_pool 异步链路（解析/编译/布局/资源/JS 求值）+ `post_to_ui` 事件回投 + `drain_ui_tasks` 统一消费，出异步单测（`declarative/async.{h,cpp}`；`test_declarative_async` 通过）。
+- **S4 HTML+JS**：`load_scene` 升级语义解析，接 DSL/HTML 同一 IR；JS 声明式绑定。
 
-- **~~S4 HTML+JS~~**~~（✅ 已交付，2026-09-03）~~：`load_scene` 由坐标快照升级为语义 HTML 解析，与 DSL/HTML 走同一 IR（`declarative/html_semantic.{h,cpp}`）；JS 声明式绑定（`declarative/js_binding.{h,cpp}`，`js:expr`）。
-
-- **~~S4.5 无边框外壳~~**~~（✅ 新增阶段，2026-09-03）~~：窗口壳声明式工厂 `frame_spec`/`compile_frame`/`materialize_frame`（`declarative/frameless_window.{h,cpp}`）+ RHI 窗口属性补齐；`test_frameless_window` 通过。
-
-- **~~S5 收尾~~**~~（✅ 已交付，2026-09-03）~~：双后端各跑验证、遗留代码归档评估、更新文档（README/CONTEXT/CHANGELOG/开发手册 window\_ui/本方案）。归档结论：旧坐标快照 HTML（`ui_html_loader/serializer` 等）仍被 3 个遗留测试与 Widget 文档引用，**保守保留记录「待迁移」**，未归档以避免破坏构建。
+- **S5 收尾**：双后端各跑验证、遗留代码归档、更新文档（README/CONTEXT/CHANGELOG/开发手册 window\_ui）。
 
 ## 7. 测试计划
 

@@ -419,7 +419,7 @@ if (result.ok()) {
 
 ### 可视化验证
 
-终端是文本渲染，"可视化验证"以**文本快照**形式提供（对齐 Window 的 `test_ui_html_visual`）：
+终端是文本渲染，"可视化验证"以**文本快照**形式提供（对齐 Window 已移除的旧 `test_ui_html_visual`）：
 
 - `tests/ui/test_terminal_html_visual.cpp`：把 window 写法布局解析为终端 UI 并渲染到离屏
   canvas，序列化为文本快照输出（跳过宽字符第二格占位，保持 CJK 文本连续），
