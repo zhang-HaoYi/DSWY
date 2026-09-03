@@ -102,6 +102,14 @@ mylib_add_simple_test(test_declarative_layout ui_core debug_test message)
 # 声明式异步调度与回投测试（S3）：post / post_to_ui / drain / mount_view
 mylib_add_simple_test(test_declarative_async ui_core debug_test message)
 
+# 声明式 HTML 语义声明 + JS 声明式绑定测试（S4）
+mylib_add_executable(
+    NAME test_html_semantic
+    SOURCES test_html_semantic.cpp
+    DEPENDS ui_core debug_test message parser
+)
+add_test(NAME test_html_semantic COMMAND test_html_semantic)
+
 # Dock 停靠系统测试
 mylib_add_executable(
     NAME test_dock_system

@@ -16,6 +16,8 @@ add_library(mylib_ui_core STATIC
     declarative/compiler.cpp
     declarative/layout_solver.cpp
     declarative/async.cpp
+    declarative/html_semantic.cpp
+    declarative/js_binding.cpp
 )
 
 target_include_directories(mylib_ui_core
