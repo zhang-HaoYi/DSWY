@@ -117,6 +117,48 @@
 
 `ui_renderer/ui_context/ui_device` 抽象与 backend(sdl2/rhi) 保持不变，声明式层不感知后端差异，同步支持并验证。
 
+### 4.9 无边框窗口（核心组件）
+
+无标题栏（自绘无边框）窗口是库的核心能力——在无边框窗口上绘制 UI。现状痛点（勘察结论）：
+
+- **调用分散**：需手动在 `ui_config` 拼齐 `borderless/custom_titlebar/opacity/fullscreen/resizable`，无强约束联动（`window_manager::create_window`）。
+
+- **外壳交互自拼**：拖拽、双击最大化、边缘缩放、最小/最大/关闭全埋在 `scene::init_titlebar` + `window_titlebar::handle_event`，API 零散。
+
+- **双后端不对等**：SDL 完整实现窗口属性，`rhi_ui_context` 为占位实现，无边框能力缺失。
+
+- **壳与内容割裂**：窗口壳主题（`window_theme`）与控件栈分离，无声明式表达，缺统一入口。
+
+重构方向：
+
+- 收敛为**声明式、开箱即用的窗口壳声明**：`ui_view` 外壳声明（`frameless_window { titlebar, shadow, opacity, is_main }`），一次声明自动设 SDL 无边框、建自绘标题栏、接通拖拽/双击最大化/边缘缩放/最小最大关闭、双后端一致实现。
+
+- 提供高内聚 `frameless_window` 工厂，缺省合理（默认 32px 标题栏、阴影、双击最大化），可覆盖。
+
+- 壳与内容统一到同一棵声明式树（窗口壳 + 标题栏 + 内容控件），与主题令牌、无阻塞动画（壳淡入淡出）自然整合。
+
+- 双后端按 RHI "就繁原则"逐后端实现无边框交互（DX 直接实现，GL soft/no-op 兜底），能力对齐。
+
+> 落地：S4.5 交付 `declarative/frameless_window`（`frame_spec` 声明式工厂 + `rhi_ui_context` 窗口属性补齐），验收见 §9 T3。
+
+### 4.10 RHI 着色器命名规范
+
+着色器按后端拆分放置，名称规范化，便于 RHI 按后端选用：
+
+- **位置**：具体后端渲染器目录下的 `shader/` 子目录（如 `backend/rhi/shader/`、`backend/sdl2/shader/`）。
+
+- **命名**：`<着色器名称>_<着色器类型>_<具体后端>.hlsl`
+
+  - 着色器名称：语义化命名，如 `SimpleVertexShader`。
+
+  - 着色器类型：`VertexShader` / `FragmentShader`(像素) / `ComputeShader` / `GeometryShader` 等。
+
+  - 具体后端：`dx12` / `opengl` / `sdl2` 等。
+
+- **示例**：`SimpleVertexShader_VertexShader_dx12.hlsl`。
+
+- 各后端持有各自实现（延续 RHI "就繁原则"），RHI 按当前后端选择对应着色器文件。
+
 ## 5. 改动范围
 
 - **新增**：

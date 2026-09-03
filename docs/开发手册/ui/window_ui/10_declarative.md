@@ -126,6 +126,18 @@ auto tree = dsl::node("container")
 - RHI 窗口属性补齐：`rhi_ui_context` 支持窗口状态查询 / set_position / set_size / 最大化 / 还原等。
 - 测试 `tests/ui/test_frameless_window.cpp` 通过。
 
+### 9. 声明式 view 视图（T1，`view.h` + `src/ui_core/declarative/view.cpp`）
+
+上文 S0–S4.5 的编译产物只挂载到控件树，未与 scene 渲染/resize 生命周期打通。T1 补齐「声明式 UI 真正上屏」：
+
+- `ui::declarative::view`：把编译完成的声明式 `ui_node` 挂载到 scene 上可视；`relayout(viewport)` 复用 S2 `box_solver` 重算并回填控件 bounds，窗口 resize 自动重排。
+- `content_viewport`：扣除自绘标题栏高（代码层抹除占画布，避免声明内容被壳标题栏遮挡）。
+- scene 新增 `add_declarative_relayout`/`remove` 钩子 + `lifetime_token`（防 scene 先于 view 析构导致悬垂）；`unmount()` 卸载。
+- compiler 的 `compile` 增加可选 `node_control_list` 快照出口；`window_titlebar` 新增 `height()`。
+- 测试 `tests/ui/test_window_ui_declarative.cpp`（17 用例）。
+
+配套 T2（sdl2 析构安全）/ T3（`tests/ui/window_ui_demo` 交互式验收，终端选后端 SDL2/OpenGL/DX12）见手册主 README 版本历史 v4.10.0。
+
 ```bash
 cmake --build build --target test_declarative_basic --config Debug
 build/tests/Debug/ui/test_declarative_basic.exe   # 9/9 通过
@@ -145,4 +157,7 @@ build/tests/Debug/ui/test_declarative_layout.exe  # 10/10 通过
 - **S3 无阻塞异步**（已交付）：`async.h` + `async.cpp`——后台调度 + `post_to_ui` 回投 + `drain_ui_tasks` 消费 + 主循环去忙等（`bound` 标记 + 数据绑定响应式异步链路为后续增强项）；
 - **S4 HTML 语义 + JS 绑定**（已交付）：`html_semantic.h`（语义 HTML→IR 与 DSL 同构，`type_name` 保留原始类型字符串作回退兜底）+ `js_binding.h`（`js:expr`）；
 - **S4.5 无边框外壳**（已交付）：`frameless_window.h` + `frameless_window.cpp`（`frame_spec` 声明式工厂 + RHI 窗口属性补齐）；
+- **T1 声明式 view**（已交付）：`view.h`（挂载 scene + `relayout(viewport)` 复用 `box_solver` 重算回填 + resize 自动重排 + `content_viewport` 标题栏抹除 + `lifetime_token` + `unmount()`），compiler 增 `node_control_list`、`window_titlebar::height()`；`test_window_ui_declarative` 17 用；
+- **T2 sdl2 析构安全**（已交付）：`sdl2_context` `m_owns_renderer` + `sdl2_device` 共享 `sdl2_device_stats` + `window_context` 析构序 + `set_borderless` 守卫；`test_sdl2_destructor_safety`（未注册 CTest）；
+- **T3 window_ui_demo 验收程序**（已交付）：`tests/ui/window_ui_demo.cpp`（终端选 SDL2/OpenGL/DX12，端到端体现 view+布局+frameless+主题令牌+async 回投+数据绑定+干净退出）；
 - **S5 已移除**：旧坐标快照 HTML（`ui_html_loader/serializer`、`js_animation_bridge` 等）已删除（迁移至语义声明，S5 归档完成）。

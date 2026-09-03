@@ -2,14 +2,14 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.22
-**更新日期**: 2026-08-26
+**版本**: 1.14.26
+**更新日期**: 2026-09-03
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
 
-最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.22）。
+最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.26）。
 
 ## 快速开始
 
@@ -478,6 +478,7 @@ My_lib/
 │   │   ├── runtime.hpp             # 统一入口
 │   │   └── runtime_config.hpp      # 配置结构
 │   ├── UI/
+│   │   ├── declarative/            # 声明式重构（S0–S4.5）：ui_node IR / DSL / 编译器 / 布局引擎 / 异步 / 语义HTML / JS 绑定 / 无边框外壳
 │   │   ├── Terminal/               # 终端 UI
 │   │   └── Window/                 # 窗口 UI
 │   │       ├── adapter/            # 窗口适配器（SDL2/OpenGL/DX12/RHI）
@@ -486,7 +487,6 @@ My_lib/
 │   │       │   ├── mixin/          # 6 个职责 Mixin 模块
 │   │       │   └── model/          # 内置控件实现
 │   │       ├── core/               # 窗口核心抽象
-│   │       ├── html/               # HTML 文本化布局保存/加载
 │   │       └── utils/
 │   ├── config.hpp
 │   ├── mylib_modules.h
@@ -712,7 +712,9 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.14.22 (2026-08-26)
+**最新版本**: 1.14.26 (2026-09-03)
+
+**2026-09-03（WindowUI 声明式 + 无阻塞重构 S0–S4.5 + 验收修补 T1–T3）**：声明式重构全流程交付（详见 [UI/Window 模块文档](include/UI/Window/README.md) 与 [CHANGELOG](CHANGELOG.md)）——S0 主题令牌（`theme_tokens` `${pal.xxx}` + 切换订阅）、S1 声明式地基（`ui_node` IR + 内联 DSL + `data_binding` + `compiler`）、S2 布局引擎（`box_solver` 两趟求解替代硬编码坐标）、S3 无阻塞异步（后台调度 + `post_to_ui` 回投 + 主循环去忙等）、S4 HTML 语义声明 + JS 声明式绑定（与 DSL 同 IR）、S4.5 无边框外壳（`frameless_window` 声明式工厂 + RHI 窗口属性补齐）；旧坐标快照 HTML 机制已移除；T1 声明式 view 视图（挂载 scene + resize 重排 + 标题栏抹除 + `lifetime_token`）、T2 sdl2 析构安全、T3 `window_ui_demo` 交互式验收程序（终端选 SDL2/OpenGL/DX12 后端）。
 
 **2026-09-01（neural_network）**：融合算子 GPU 化（提交 964de7b）——silu GPU 核（forward+backward）+ CBS 推理单一 shader（BN 权重预合成）+ 训练态子链 forward_device 委托 + dispatch 计数观测（`rhi/compute_shader.h` `compute_shader_dispatcher::dispatch_count`）。**推理融合 CBS GPU 已生效**（dispatch 0→16 实证，GPU/CPU 输出一致）；**训练端 GPU 全 DAG 尚未达成**（GL batch 录制 0x1282 与训练态 GPU 反向/loss 贯通两遗留待办）。同时**纠正此前"训练端 GPU 全 DAG 验收达成"的误报**（当时融合算子纯 CPU 全走 CPU 回退，GPU dispatch 计数=0）。
 
