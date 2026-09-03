@@ -7,6 +7,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
 #include <SDL2/SDL_ttf.h>
+#include <atomic>
 #include <memory>
 #include <unordered_map>
 #include <fstream>
@@ -60,14 +61,17 @@ namespace ui {
             // 显式设置混合模式，确保透明度效果正常工作
             SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
 
-            m_texture_count++;
-            m_memory_usage += static_cast<size_t>(width) * height * 4;
+            m_stats->texture_count++;
+            m_stats->memory_usage += static_cast<size_t>(width) * height * 4;
 
             auto result = std::make_unique<sdl2_texture>(m_renderer, texture, width, height);
-            // P2-2: 注入析构回调，纹理销毁时递减计数器
-            result->set_destroy_callback([this, mem = static_cast<size_t>(width) * height * 4]() {
-                if (m_texture_count > 0) m_texture_count--;
-                if (m_memory_usage >= mem) m_memory_usage -= mem;
+            // S: 析构回调捕获共享统计块（而非 device 的 this）。
+            // 纹理可能被控件/静态缓存持有到 device 与渲染上下文销毁之后才析构，
+            // 捕获本 device 的裸 this 会在回调执行时访问已释放内存 → 悬垂解引用崩溃。
+            // 改为捕获 m_stats（shared_ptr），使计数递减与 device 生命周期解耦、安全可控。
+            result->set_destroy_callback([stats = m_stats, mem = static_cast<size_t>(width) * height * 4]() {
+                if (stats->texture_count > 0) stats->texture_count--;
+                if (stats->memory_usage >= mem) stats->memory_usage -= mem;
             });
             return result;
         }
@@ -78,11 +82,11 @@ namespace ui {
                 throw ui_error("Failed to load font: " + path + " - " + TTF_GetError());
             }
 
-            m_font_count++;
+            m_stats->font_count++;
             auto result = std::make_unique<sdl2_font>(font, path, size);
-            // P2-2: 注入析构回调，字体销毁时递减计数器
-            result->set_destroy_callback([this]() {
-                if (m_font_count > 0) m_font_count--;
+            // S: 同 load_texture，捕获共享统计块而非 device 的 this，避免悬垂解引用。
+            result->set_destroy_callback([stats = m_stats]() {
+                if (stats->font_count > 0) stats->font_count--;
             });
             return result;
         }
@@ -147,11 +151,11 @@ namespace ui {
                 }
                 
                 if (font) {
-                    m_font_count++;
+                    m_stats->font_count++;
                     auto result = std::make_unique<sdl2_font>(font, font_path, size);
-                    // P2-2: 注入析构回调
-                    result->set_destroy_callback([this]() {
-                        if (m_font_count > 0) m_font_count--;
+                    // S: 同 create_font，捕获共享统计块而非 device 的 this。
+                    result->set_destroy_callback([stats = m_stats]() {
+                        if (stats->font_count > 0) stats->font_count--;
                     });
                     return result;
                 }
@@ -165,15 +169,15 @@ namespace ui {
         }
 
         size_t get_texture_count() const override {
-            return m_texture_count;
+            return m_stats->texture_count;
         }
 
         size_t get_font_count() const override {
-            return m_font_count;
+            return m_stats->font_count;
         }
 
         size_t get_memory_usage() const override {
-            return m_memory_usage;
+            return m_stats->memory_usage;
         }
 
         std::string get_device_name() const override {
@@ -202,9 +206,20 @@ namespace ui {
     private:
         SDL_Renderer* m_renderer = nullptr;
         std::unique_ptr<sdl2_renderer> m_ui_renderer;
-        size_t m_texture_count = 0;
-        size_t m_font_count = 0;
-        size_t m_memory_usage = 0;
+
+        // 纹理/字体计数与内存占用统计（生命周期独立于 device）。
+        // 由 shared_ptr 持有并被各资源析构回调捕获：即使资源在 device 销毁之后才被释放
+        //（例如 font_manager / sdl2_font_cache 等进程静态缓存跨窗口存活），回调仍能安全递减，
+        // 不会通过 device 的裸 this 访问已释放内存。
+        // 计数用 std::atomic：各资源的析构回调可能由非主线程执行
+        //（async/静态缓存可能在异步线程释放资源），原子类型避免多线程
+        // 并发增减时产生数据竞争 / 计数错乱。
+        struct sdl2_device_stats {
+            std::atomic<size_t> texture_count { 0 };
+            std::atomic<size_t> font_count { 0 };
+            std::atomic<size_t> memory_usage { 0 };
+        };
+        std::shared_ptr<sdl2_device_stats> m_stats = std::make_shared<sdl2_device_stats>();
     };
 
 }

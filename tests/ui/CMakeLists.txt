@@ -144,6 +144,38 @@ if(TARGET mylib_ui_rhi)
     endif()
 endif()
 
+# T2 SDL2 资源析构安全集成验证（命令行触发真实后端 init+shutdown）。
+# 创建真实（可隐藏）SDL 窗口验证 m_owns_renderer / 共享 stats 块不再二次释放，
+# 不作为依赖图形环境的常规 CTest 注册（避免无头环境失败），仅手动/CI 显式运行。
+if(TARGET mylib_ui_core AND SDL2_FOUND)
+    mylib_add_executable(
+        NAME test_sdl2_destructor_safety
+        SOURCES test_sdl2_destructor_safety.cpp
+    )
+    target_include_directories(test_sdl2_destructor_safety PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/lib
+    )
+    # 注意：sdl2_context/sdl2_device 均为头文件实现（无 mylib_ui_sdl2 必要符号）。
+    # 仅链接 SDL2（不含 SDL2main，避免其 WinMain→SDL_main 与测试自带 main 冲突，
+    # sdl2_context.h 已定义 SDL_MAIN_HANDLED）。
+    target_link_libraries(test_sdl2_destructor_safety PRIVATE
+        SDL2::SDL2
+    )
+    # SDL2_image / SDL2_ttf 目标名兼容（vcpkg 静态库使用 -static 后缀）。
+    # 测试 TU 直接引用 IMG_* / TTF_* 符号，需在本目标显式补链。
+    if(TARGET SDL2_image::SDL2_image)
+        target_link_libraries(test_sdl2_destructor_safety PRIVATE SDL2_image::SDL2_image)
+    elseif(TARGET SDL2_image::SDL2_image-static)
+        target_link_libraries(test_sdl2_destructor_safety PRIVATE SDL2_image::SDL2_image-static)
+    endif()
+    if(TARGET SDL2_ttf::SDL2_ttf)
+        target_link_libraries(test_sdl2_destructor_safety PRIVATE SDL2_ttf::SDL2_ttf)
+    elseif(TARGET SDL2_ttf::SDL2_ttf-static)
+        target_link_libraries(test_sdl2_destructor_safety PRIVATE SDL2_ttf::SDL2_ttf-static)
+    endif()
+endif()
+
 # Dock 停靠系统测试
 mylib_add_executable(
     NAME test_dock_system

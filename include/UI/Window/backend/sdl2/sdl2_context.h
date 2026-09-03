@@ -13,6 +13,7 @@
 #include <SDL2/SDL_ttf.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <unordered_map>
 #include <vector>
 
@@ -98,6 +99,10 @@ namespace ui {
                 throw ui_error("SDL_CreateRenderer failed: " + std::string(SDL_GetError()));
             }
 
+            // W2 修复：SDL_CreateRenderer 成功后显式标记本上下文拥有该渲染器。
+            // 此前重初始化（init→shutdown→init 循环）后 m_owns_renderer 未恢复为 true，
+            // 导致 shutdown 时不再销毁重建的渲染器，造成 renderer 句柄泄漏。
+            m_owns_renderer = true;
             m_device = std::make_unique<sdl2_device>(m_renderer);
 
             // Phase 1: 应用额外窗口属性
@@ -130,7 +135,10 @@ namespace ui {
 
             m_device.reset();
 
-            if (m_renderer) {
+            // 仅当本上下文自建渲染器时才销毁它；若渲染器来自宿主窗口
+            //（initialize_from_native 共享 renderer），由宿主 sdl2::window 负责释放，
+            // 避免同一渲染器被重复 DestroyRenderer 导致二次释放/堆损坏崩溃。
+            if (m_renderer && m_owns_renderer) {
                 SDL_DestroyRenderer(m_renderer);
                 m_renderer = nullptr;
             }
@@ -148,6 +156,7 @@ namespace ui {
 
             m_initialized = false;
             m_owns_window = false;
+            m_owns_renderer = false;
         }
 
         bool is_initialized() const override {
@@ -167,9 +176,13 @@ namespace ui {
             m_window = static_cast<SDL_Window*>(window_handle);
             
             if (context_handle) {
+                // 复用宿主窗口已创建的渲染器：本上下文不拥有它，析构时不得销毁
+                //（避免与宿主 sdl2::window 析构时对该渲染器的销毁发生二次释放）。
                 m_renderer = static_cast<SDL_Renderer*>(context_handle);
+                m_owns_renderer = false;
             } else {
                 m_renderer = SDL_CreateRenderer(m_window, -1, SDL_RENDERER_ACCELERATED);
+                m_owns_renderer = true;
                 if (!m_renderer) {
                     m_window = nullptr;
                     return false;
@@ -383,7 +396,20 @@ namespace ui {
         }
 
         void set_borderless(bool enable) override {
-            // SDL2 不支持动态切换 borderless，重建窗口
+            // SDL2 不支持动态切换 borderless，需要重建窗口。
+            // W1 修复：仅当 window 与 renderer 均由本上下文自建（m_owns_window &&
+            // m_owns_renderer 同时为 true）时才可就地重建；若句柄来自宿主窗口
+            //（initialize_from_native 复用宿主 window/renderer），就地重建会释放
+            // 宿主资源，随后宿主再次释放即导致二次释放/悬垂崩溃，故拒绝重建、
+            // 仅记录警告并保持既有状态不变，任何情况下都不触碰宿主持有的句柄。
+            if (!(m_owns_window && m_owns_renderer)) {
+                std::fprintf(stderr,
+                    "[WARN] sdl2_context::set_borderless 拒绝重建：窗口/渲染器由宿主持有"
+                    "（owns_window=%d owns_renderer=%d），不释放或重建任何宿主资源\n",
+                    static_cast<int>(m_owns_window), static_cast<int>(m_owns_renderer));
+                return;
+            }
+
             std::string title = SDL_GetWindowTitle(m_window);
             int x, y, w, h;
             SDL_GetWindowPosition(m_window, &x, &y);
@@ -514,6 +540,10 @@ namespace ui {
 
         SDL_Window* m_window = nullptr;
         SDL_Renderer* m_renderer = nullptr;
+        // 标记渲染器是否由本上下文自建（true）或复用宿主窗口（false）。
+        // initialize() 自建渲染器 → 拥有，析构时销毁；initialize_from_native 传入共享
+        // renderer → 不拥有，由宿主 sdl2::window 释放，避免二次释放崩溃。
+        bool m_owns_renderer = true;
         std::unique_ptr<sdl2_device> m_device;
         bool m_always_on_top = false;
 

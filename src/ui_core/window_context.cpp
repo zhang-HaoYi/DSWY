@@ -19,6 +19,13 @@ window_context::window_context(window_id id,
 }
 
 window_context::~window_context() {
+    // 重要：先释放场景（含控件与自绘标题栏可能持有的纹理等 SDL 资源），
+    // 再关闭底层渲染适配器。若先调用 m_adapter->shutdown()，其会销毁 device/renderer/
+    // window 并调用 TTF/IMG/SDL Quit；而 m_scene 作为成员要到析构体之后才被析构，
+    // 此时控件持有的纹理将访问已销毁的 renderer/device —— 即为“窗口句柄析构后仍
+    // 访问已销毁上下文”的崩溃根因。先 reset 场景使 SDL 资源在 device/renderer 存活时释放。
+    m_scene.reset();
+
     if (m_adapter) {
         m_adapter->shutdown();
     }
