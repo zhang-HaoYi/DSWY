@@ -99,6 +99,9 @@ mylib_add_simple_test(test_declarative_basic ui_core debug_test message)
 # 声明式布局引擎测试（S2）：box_solver 两趟求解 + 编译器写回 bounds
 mylib_add_simple_test(test_declarative_layout ui_core debug_test message)
 
+# 声明式异步调度与回投测试（S3）：post / post_to_ui / drain / mount_view
+mylib_add_simple_test(test_declarative_async ui_core debug_test message)
+
 # Dock 停靠系统测试
 mylib_add_executable(
     NAME test_dock_system

@@ -4,6 +4,7 @@
 // 适配新的抽象接口
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -41,38 +42,50 @@
 
 namespace ui {
 namespace control {
+    // 内置控件工厂注册（S3 线程安全改造）：
+    //   * ensure_builtin_controls() 是基于 std::call_once 的一次性注册入口，
+    //     保证「首次注册」在后台装配/UI 初始化等多线程首次并发调用时无数据竞争；
+    //   * register_builtin_controls() 为保持既有调用方（compiler/materialize/
+    //     scene/io loader）不变的向后兼容别名，语义与 ensure_builtin_controls 等价。
+    inline void ensure_builtin_controls() {
+        // std::call_once 保证注册 lambda 恰好执行一次，且多线程并发首次调用时
+        // 同步互斥，避免原来「static bool registered + 写 factory_registry 单例」
+        // 在后台/UI 线程并发首次注册时的数据竞争与未定义行为。
+        static std::once_flag g_builtin_registered;
+        std::call_once(g_builtin_registered, [] {
+            auto& reg = factory_registry::instance();
+            reg.register_factory(label::get_static_type(), new factory_impl<label>());
+            reg.register_factory(button::get_static_type(), new factory_impl<button>());
+            reg.register_factory(panel::get_static_type(), new factory_impl<panel>());
+            reg.register_factory(split_panel::get_static_type(), new factory_impl<split_panel>());
+            reg.register_factory(popup::get_static_type(), new factory_impl<popup>());
+            reg.register_factory(toolbar::get_static_type(), new factory_impl<toolbar>());
+            reg.register_factory(status_bar::get_static_type(), new factory_impl<status_bar>());
+            reg.register_factory(scroll_list::get_static_type(), new factory_impl<scroll_list>());
+            reg.register_factory(context_menu::get_static_type(), new factory_impl<context_menu>());
+            reg.register_factory(checkbox::get_static_type(), new factory_impl<checkbox>());
+            reg.register_factory(progress_bar::get_static_type(), new factory_impl<progress_bar>());
+            reg.register_factory(slider::get_static_type(), new factory_impl<slider>());
+            // reg.register_factory(image::get_static_type(), new factory_impl<image>());      // 暂时移除
+            // reg.register_factory(dropdown::get_static_type(), new factory_impl<dropdown>()); // 暂时移除
+            reg.register_factory(container::get_static_type(), new factory_impl<container>());
+            // 新增注册：text_input、text_display、text_editor、i18n_label、i18n_button
+            reg.register_factory(text_input::get_static_type(), new factory_impl<text_input>());
+            reg.register_factory(text_display::get_static_type(), new factory_impl<text_display>());
+            reg.register_factory(text_editor::get_static_type(), new factory_impl<text_editor>());
+            reg.register_factory(i18n_label::get_static_type(), new factory_impl<i18n_label>());
+            reg.register_factory(i18n_button::get_static_type(), new factory_impl<i18n_button>());
+            reg.register_factory(sidebar::get_static_type(), new factory_impl<sidebar>());
+            reg.register_factory(markdown_renderer::get_static_type(), new factory_impl<markdown_renderer>());
+            reg.register_factory(code_renderer::get_static_type(), new factory_impl<code_renderer>());
+            reg.register_factory(console_output::get_static_type(), new factory_impl<console_output>());
+            reg.register_factory(tree_view::get_static_type(), new factory_impl<tree_view>());
+        });
+    }
+
+    // 向后兼容别名：既有调用方保持不变，语义与线程安全的 ensure_builtin_controls 等价。
     inline void register_builtin_controls() {
-        static bool registered = false;
-        if (registered) return;
-        registered = true;
-        
-        auto& reg = factory_registry::instance();
-        reg.register_factory(label::get_static_type(), new factory_impl<label>());
-        reg.register_factory(button::get_static_type(), new factory_impl<button>());
-        reg.register_factory(panel::get_static_type(), new factory_impl<panel>());
-        reg.register_factory(split_panel::get_static_type(), new factory_impl<split_panel>());
-        reg.register_factory(popup::get_static_type(), new factory_impl<popup>());
-        reg.register_factory(toolbar::get_static_type(), new factory_impl<toolbar>());
-        reg.register_factory(status_bar::get_static_type(), new factory_impl<status_bar>());
-        reg.register_factory(scroll_list::get_static_type(), new factory_impl<scroll_list>());
-        reg.register_factory(context_menu::get_static_type(), new factory_impl<context_menu>());
-        reg.register_factory(checkbox::get_static_type(), new factory_impl<checkbox>());
-        reg.register_factory(progress_bar::get_static_type(), new factory_impl<progress_bar>());
-        reg.register_factory(slider::get_static_type(), new factory_impl<slider>());
-        // reg.register_factory(image::get_static_type(), new factory_impl<image>());      // 暂时移除
-        // reg.register_factory(dropdown::get_static_type(), new factory_impl<dropdown>()); // 暂时移除
-        reg.register_factory(container::get_static_type(), new factory_impl<container>());
-        // 新增注册：text_input、text_display、text_editor、i18n_label、i18n_button
-        reg.register_factory(text_input::get_static_type(), new factory_impl<text_input>());
-        reg.register_factory(text_display::get_static_type(), new factory_impl<text_display>());
-        reg.register_factory(text_editor::get_static_type(), new factory_impl<text_editor>());
-        reg.register_factory(i18n_label::get_static_type(), new factory_impl<i18n_label>());
-        reg.register_factory(i18n_button::get_static_type(), new factory_impl<i18n_button>());
-        reg.register_factory(sidebar::get_static_type(), new factory_impl<sidebar>());
-        reg.register_factory(markdown_renderer::get_static_type(), new factory_impl<markdown_renderer>());
-        reg.register_factory(code_renderer::get_static_type(), new factory_impl<code_renderer>());
-        reg.register_factory(console_output::get_static_type(), new factory_impl<console_output>());
-        reg.register_factory(tree_view::get_static_type(), new factory_impl<tree_view>());
+        ensure_builtin_controls();
     }
 }
 }

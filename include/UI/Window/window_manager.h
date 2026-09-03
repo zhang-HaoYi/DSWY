@@ -35,10 +35,31 @@ public:
     size_t window_count() const;
 
     // === 主循环集成（单事件泵 + 路由）===
-    void process_events();      // SDL_PollEvent → 按 windowID 路由
-    void update(float dt);      // drain_events + scene.update
+    void process_events();      // 事件泵 → 按 windowID 路由
+    void update(float dt);      // drain_events + scene.update + JS jobs
     void render_all();          // 遍历所有窗口 render
     void shutdown_all();        // 逆序关闭
+
+    // === 声明式回投挂接点（S3：无阻塞执行）===
+    // 消费 declarative::async 的 UI 回投任务（在 UI 线程执行，建议每帧调用）。
+    // 内部对应 update() 每帧也会调用；独立调用便于在自定义循环中聚焦消费。
+    void drain_ui_tasks();
+
+    // === 空闲等待（S3：主循环去忙等，默认关闭不破坏现有行为）===
+    // enable=true  时 process_events 无事件改用 SDL_WaitEventTimeout(timeout_ms)
+    //              让出 CPU（非忙等），timeout_ms 用于协调回投/帧驱动信号。
+    // enable=false 时保持原有 SDL_PollEvent 忙轮询（默认值，向后兼容）。
+    void set_idle_wait(bool enable, int timeout_ms = 4);
+    bool idle_wait_enabled() const { return m_idle_wait; }
+
+    // === 空闲等待事件上限（S3：防帧饿死，可配）===
+    // 非忙等模式下，事件流持续不断时会长时间停留在 inner 事件循环，饿死本帧的
+    // update()（含每帧 drain_ui_tasks 消费 UI 回投）与 render_all()。
+    // max_events 为 process_events 单次调用的处理事件数上限：超过即返回，让调用
+    // 方有机会执行 update/render，再于下一帧继续消费剩余事件。
+    // 仅在空闲等待开启时生效；默认 SDL_PollEvent 忙轮询不做此改动（非回归）。
+    void set_idle_wait_max_events(int max_events);
+    int  idle_wait_max_events() const { return m_idle_wait_max_events; }
 
     // === 焦点管理 ===
     window_id focused_window() const { return m_focused; }
@@ -65,6 +86,11 @@ private:
     std::vector<global_event_callback> m_global_listeners;
     std::unordered_map<uint32_t, window_id> m_native_id_map;
     std::unique_ptr<event_converter> m_event_converter;  // P3-2: 事件转换器
+
+    // S3 空闲等待（默认关闭维持历史 PollEvent 忙轮询，不破坏现有调用）
+    bool m_idle_wait = false;           // 是否启用 SDL_WaitEventTimeout 非忙等
+    int  m_idle_wait_timeout_ms = 4;    // 无事件时让出 CPU 的超时（毫秒）
+    int  m_idle_wait_max_events = 32;   // 非忙等下单帧最大事件处理数（防帧饿死，默认 32）
 };
 
 } // namespace ui

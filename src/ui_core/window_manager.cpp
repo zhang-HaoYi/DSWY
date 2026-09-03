@@ -6,6 +6,8 @@
 #include "ui/window/core/font_manager.h"
 #include "ui/window/backend/sdl2/sdl2_font.h"
 #include "ui/window/backend/sdl2/sdl2_event_converter.h"
+#include "ui/window/core/ui_types.h"
+#include "UI/declarative/async.h"
 #include "rhi/sdl2/window.h"
 #include "message/print.hpp"
 #include <parser/html/js_bridge.h>
@@ -188,11 +190,46 @@ void window_manager::process_events() {
         m_event_converter = std::make_unique<sdl2_event_converter>();
     }
 
-    // SDL_PollEvent 仍是唯一的 SDL 直接调用（仅在 .cpp 实现中）
+    // SDL_PollEvent / SDL_WaitEventTimeout 仍是唯一的 SDL 直接调用（仅在 .cpp 实现中）
     // 所有事件转换逻辑委托给 m_event_converter
     SDL_Event sdl_event;
+    if (m_idle_wait) {
+        // S3 非忙等模式：无事件时阻塞到 timeout_ms 让出 CPU（协调回投/帧驱动）。
+        // 有事件则立即返回并持续路由，直到事件排空、超时，或本帧事件数达到上限。
+        // event_limit 上限（默认 32）防止事件流持续不决时长时间滞留内层循环，
+        // 从而保证本帧的 update()（含每帧 drain_ui_tasks 消费 UI 回投）与
+        // render_all() 能及时返回执行，避免「帧饿死」。超过上限即 break 返回，
+        // 剩余事件留待下一帧继续消费（不丢失）。
+        int event_limit = m_idle_wait_max_events > 0 ? m_idle_wait_max_events : 32;
+        while (SDL_WaitEventTimeout(&sdl_event, m_idle_wait_timeout_ms)) {
+            route_native_event(&sdl_event);
+            if (--event_limit <= 0) break;   // 已达单帧事件上限，让出本帧
+        }
+        return;
+    }
+
+    // 默认忙轮询（保持历史行为，不破坏现有调用）
     while (SDL_PollEvent(&sdl_event)) {
         route_native_event(&sdl_event);
+    }
+}
+
+void window_manager::set_idle_wait(bool enable, int timeout_ms) {
+    m_idle_wait = enable;
+    if (timeout_ms > 0) {
+        m_idle_wait_timeout_ms = timeout_ms;
+    }
+    print(MES::_log,
+        std::string("<WindowManager> 空闲等待模式 ") +
+        (enable ? "开启" : "关闭") + "; 超时(ms)=" + std::to_string(m_idle_wait_timeout_ms));
+}
+
+void window_manager::set_idle_wait_max_events(int max_events) {
+    // 事件上限仅对非忙等模式生效且需为正数；非法值保持上次有效配置（不破坏状态）。
+    if (max_events > 0) {
+        m_idle_wait_max_events = max_events;
+        print(MES::_log, std::string("<WindowManager> 空闲等待单帧事件上限=") +
+                         std::to_string(m_idle_wait_max_events));
     }
 }
 
@@ -266,6 +303,10 @@ void window_manager::route_native_event(const void* native_event) {
 }
 
 void window_manager::update(float dt) {
+    // S3：每帧先消费声明式 UI 回投（挂载/更新控件后再进入本帧更新与渲染路径）。
+    // 独立调用 drain_ui_tasks() 亦可，此处保证「update 驱动的循环」也能自动消费。
+    declarative::async::drain_ui_tasks();
+
     for (auto& [id, ctx] : m_windows) {
         ctx->drain_events();
         ctx->get_scene().update(dt);
@@ -274,6 +315,10 @@ void window_manager::update(float dt) {
             js_ctx->execute_pending_jobs();
         }
     }
+}
+
+void window_manager::drain_ui_tasks() {
+    declarative::async::drain_ui_tasks();
 }
 
 void window_manager::render_all() {

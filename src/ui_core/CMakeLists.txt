@@ -15,6 +15,7 @@ add_library(mylib_ui_core STATIC
     declarative/theme_resolver.cpp
     declarative/compiler.cpp
     declarative/layout_solver.cpp
+    declarative/async.cpp
 )
 
 target_include_directories(mylib_ui_core
@@ -25,7 +26,7 @@ target_include_directories(mylib_ui_core
 
 target_link_libraries(mylib_ui_core
     PUBLIC mylib_UI mylib_id
-    PRIVATE mylib_message mylib_parser
+    PRIVATE mylib_message mylib_parser mylib_runtime
 )
 
 if(SDL2_FOUND)
