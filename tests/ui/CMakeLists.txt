@@ -185,6 +185,52 @@ mylib_add_executable(
 add_test(NAME test_dock_system COMMAND test_dock_system)
 
 # ==============================================================================
+# WindowUI 声明式 + 无阻塞重构 · 验收 Demo（交互式，终端先选后端）
+# -------------------------------------------------------------
+# 后端选择：1=SDL2（推荐命令行验收）、2=RHI(OpenGL)、3=RHI(DirectX12)。
+#   - SDL2 路径走 window_manager::create_window + declarative::view，命令行即可交互
+#     验收（声明式 UI / 主题令牌 / 无阻塞回投 / 无边框标题栏 / resize 重排）。
+#   - RHI 路径经 window_manager::register_window(adapter) 接入；需 GPU/图形会话，
+#     无头/CI 下打印说明优雅退出，标记手动验收。
+# 不作为常规 CTest（图形/交互依赖），按目标单独构建/运行：
+#   cmake --build build --target window_ui_demo
+# 注意：不注册 add_test，避免无头自动化失败。
+# ==============================================================================
+mylib_add_executable(
+    NAME window_ui_demo
+    SOURCES window_ui_demo.cpp
+    DEPENDS ui_core debug_test message
+)
+# SDL2 后端（WHOLE_ARCHIVE 保证 sdl2_backend_register 静态注册生效，
+# 与 test_window_ui 一致；mylib_ui_sdl2 内含 SDL2main 提供命令行入口）
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_link_libraries(window_ui_demo PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+    )
+    target_compile_definitions(window_ui_demo PRIVATE MYLIB_UI_SDL2_ENABLED)
+endif()
+# 声明式 scene 调用了 window_titlebar，其 obj 联动 window_manager；后者依赖
+# SDL_image / SDL_ttf 符号，需补链（与 test_frameless_window 相同处理）。
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_link_libraries(window_ui_demo PRIVATE
+        SDL2::SDL2
+        $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,>
+        $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,>
+    )
+endif()
+# RHI(OpenGL/DirectX12) 后端：注册窗口路径，链接 mylib_ui_rhi 并补 OpenGL/GLEW
+if(TARGET mylib_ui_rhi)
+    target_link_libraries(window_ui_demo PRIVATE mylib_ui_rhi)
+    target_compile_definitions(window_ui_demo PRIVATE MYLIB_UI_RHI_ENABLED)
+    if(TARGET OpenGL::GL)
+        target_link_libraries(window_ui_demo PRIVATE OpenGL::GL)
+    endif()
+    if(TARGET GLEW::GLEW)
+        target_link_libraries(window_ui_demo PRIVATE GLEW::GLEW)
+    endif()
+endif()
+
+# ==============================================================================
 # 终端渲染性能 Benchmark（使用 Google Benchmark）
 # 编译方式：cmake --build build --target benchmark_terminal
 # 运行方式：build/tests/<构建类型>/ui/benchmark_terminal
