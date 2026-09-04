@@ -13,7 +13,7 @@
 #include "gguf_parser.h"
 #include "gguf_gpu_backend.h"
 #include "../../api/inference.h"
-#include "../../../message/print.hpp"
+#include "../../../../message/print.hpp"
 #include <memory>
 #include <vector>
 #include <string>

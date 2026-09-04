@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include "../core/quantization.h"
+#include "../../core/quantization.h"
 #include <vector>
 #include <cstdint>
 #include <cstring>

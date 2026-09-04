@@ -12,7 +12,7 @@
 #include "gguf_parser.h"
 #include "gguf_quant.h"
 #include "../compatible_gpu_backend.h"
-#include "../../../message/print.hpp"
+#include "../../../../message/print.hpp"
 #include <memory>
 #include <vector>
 #include <string>

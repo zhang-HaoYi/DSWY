@@ -1,8 +1,8 @@
 #pragma once
 
 #include "../window/context_manager.h"
-#include "../event.h"
-#include "../event_manager.h"
+#include "../window/event.h"
+#include "../window/event_manager.h"
 #include "../types.h"
 #include "../context.h"
 #include "../backend_registry.h"

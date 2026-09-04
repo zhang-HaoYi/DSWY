@@ -15,8 +15,7 @@
  *   rhi, AI, CV_frame, UI (依赖上述模块)
  */
 
-#include "module_loader/module_loader.h"
-#include "module_loader/module_macros.h"
+#include "module_loader/module_loader.hpp"
 
 // ==================== 基础模块 ====================
 

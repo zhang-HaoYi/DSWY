@@ -7,6 +7,23 @@
 
 ***
 
+## \[Unreleased\] - 2026-09-04
+
+### 🛠 Linux include 路径适配（大小写敏感文件系统编译兼容）
+
+为 Linux（大小写敏感文件系统）适配头文件 `#include` 引用路径。经静态扫描（含 `include/` 根目录的 3287 条可解析 `#include`，其中 3280 条已大小写一致）发现 6 处引用**本身的相对路径/扩展名**错误，均会导致 Linux 编译失败（当前因这些头未参与 Windows 编译而未被发现）。本次仅逐处精确修正（未做批量替换）。
+
+- **模块范围**：`AI/network`（gguf 兼容层）、`UI/Window`、`rhi/glfw`、`module_loader`。
+- **修复内容**：
+  - `include/AI/network/Compatible/gguf/gguf_gpu_backend.h`：`#include "../../../message/print.hpp"` → `"../../../../message/print.hpp"`
+  - `include/AI/network/Compatible/gguf/gguf_inference.h`：同上 → `"../../../../message/print.hpp"`
+  - `include/AI/network/Compatible/gguf/gguf_quant.h`：`#include "../core/quantization.h"` → `"../../core/quantization.h"`
+  - `include/UI/Window/utils/event_converter.h`：`#include "../../rhi/window/event.h"` → `"../../../rhi/window/event.h"`
+  - `include/rhi/glfw/glfw_context_manager.h`：`#include "../event.h"` → `"../window/event.h"`（第4行）、`#include "../event_manager.h"` → `"../window/event_manager.h"`（第5行）
+  - `include/mylib_modules.h`：`"module_loader/module_loader.h"` → `"module_loader/module_loader.hpp"`（第18行）；删除第19行悬空引用 `#include "module_loader/module_macros.h"`（该头全仓库不存在）
+- **验证结果**：重跑大小写静态分析，可解析一致 3280→3287、库内 unresolved 归零、untracked 无 cluster 误伤。
+- **还原点**：git tag `pre-linux-casefix-restore`（指向变更前 HEAD `dee843f`）。
+
 ## \[Unreleased\] - 2026-09-03
 
 ### 🎁 WindowUI：声明式重构验收修补 T1–T3（声明式 view 视图 + sdl2 析构安全 + window_ui_demo 验收程序）
