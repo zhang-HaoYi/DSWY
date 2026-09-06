@@ -42,6 +42,7 @@ res/
 # Agent workspace
 .mimocode/
 .trae/
+.claude/
 
 # CMake generated
 CMakeCache.txt
