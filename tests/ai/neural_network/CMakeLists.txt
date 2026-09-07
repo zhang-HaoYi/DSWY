@@ -532,3 +532,13 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_cpu_benchmark PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_cpu_benchmark COMMAND test_gpu_cpu_benchmark)
+
+# ------------------------------------------------------------------------------
+# ModelManager 测试（header-only 模型管理：ONNX/JSON 保存加载 + 列表/存在/删除/验证目录）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_model_manager
+    SOURCES test_model_manager.cpp
+    DEPENDS debug_test
+)
+add_test(NAME test_model_manager COMMAND test_model_manager)
