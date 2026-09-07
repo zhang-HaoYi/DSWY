@@ -22,6 +22,7 @@
 #include "file/path.hpp"
 #include "network/network.hpp"
 #include "AI/network/Compatible/yolov8/yolov8.h"
+#include "AI/neural_network/models/model_manager.h"
 
 namespace AI {
 namespace network {
@@ -952,7 +953,8 @@ full_trainer::validation_result full_trainer::run_validation(
         }
     }
 
-    auto val_d = out_dir / "validation" / ("epoch_" + std::to_string(ep));
+    AI::neural_network::ModelManager model_mgr;
+    auto val_d = model_mgr.get_validation_dir(cfg.model_name, ep);
     std::filesystem::create_directories(val_d);
 
     // 记录当前路由后端（供主训练日志CSV汇总）
