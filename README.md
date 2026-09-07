@@ -2,8 +2,8 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.26
-**更新日期**: 2026-09-03
+**版本**: 1.14.27
+**更新日期**: 2026-09-04
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -712,7 +712,11 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.14.26 (2026-09-03)
+**最新版本**: 1.14.27 (2026-09-04)
+
+**2026-09-04（neural_network 模型管理）**：新增 `ModelManager` header-only 类（`include/AI/neural_network/models/model_manager.h`），提供模型文件管理功能：保存/加载 ONNX 和 JSON+伴生.bin 格式、模型列表、删除、验证图片目录管理。默认路径为 `程序所在目录/res/models/模型名称/`。同时新增 `ModelJsonParser`（`include/parser/json/model_json_parser.h`）支持 JSON + 伴生 .bin 文件格式。验证图片保存位置已更新为模型目录下 `validation/epoch_X`。共新增 32 个单元测试（17 ModelManager + 15 集成测试）。
+
+**2026-09-04（Linux include 路径适配）**：为 Linux（大小写敏感文件系统）修正 6 处头文件 `#include` 相对路径/扩展名错误（AI/network 的 gguf_gpu_backend.h、gguf_inference.h、gguf_quant.h，UI/Window/utils/event_converter.h，rhi/glfw/glfw_context_manager.h，mylib_modules.h），运行时/接口零改动，静态扫描可解析一致 3280→3287、库内 unresolved 归零。详见 CHANGELOG。
 
 **2026-09-04（Linux include 路径适配）**：为 Linux（大小写敏感文件系统）修正 6 处头文件 `#include` 相对路径/扩展名错误（AI/network 的 gguf_gpu_backend.h、gguf_inference.h、gguf_quant.h，UI/Window/utils/event_converter.h，rhi/glfw/glfw_context_manager.h，mylib_modules.h），运行时/接口零改动，静态扫描可解析一致 3280→3287、库内 unresolved 归零。详见 CHANGELOG。
 

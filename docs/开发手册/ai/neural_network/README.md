@@ -34,6 +34,8 @@
 
 ```
 neural_network/
+├── models/                 # 模型管理
+│   └── model_manager.h     # 模型管理器（header-only，保存/加载/列表/删除模型）
 ├── core/                   # 核心接口定义
 │   ├── operator.h          # 算子基类（含 virtual LayoutKind layout() const）
 │   ├── layout.h            # 布局抽象（LayoutKind 枚举 + 兼容性校验）
@@ -253,6 +255,42 @@ flowchart TB
 
 ## 快速开始
 
+### 0. 使用 ModelManager 管理模型
+
+```cpp
+#include "AI/neural_network/models/model_manager.h"
+
+// 创建模型管理器（默认路径：程序所在目录/res/models/）
+AI::neural_network::ModelManager mgr;
+
+// 保存 ONNX 模型
+std::vector<uint8_t> model_data = /* 模型数据 */;
+mgr.save_onnx("my_model", model_data.data(), model_data.size());
+
+// 加载 ONNX 模型
+auto loaded = mgr.load_onnx("my_model");
+
+// 保存 JSON + 伴生 .bin 模型
+nlohmann::json metadata = {{"name", "my_model"}, {"version", "1.0"}};
+std::vector<float> weights = /* 权重数据 */;
+parser::json::ModelJsonParser::save(
+    mgr.get_model_path("my_model", "json"),
+    metadata,
+    weights.data(),
+    weights.size() * sizeof(float)
+);
+
+// 列出所有模型
+auto models = mgr.list_models();
+for (const auto& m : models) {
+    std::cout << m.name << " (" << m.format << ")" << std::endl;
+}
+
+// 获取验证图片目录
+auto val_dir = mgr.get_validation_dir("my_model", 1);
+// -> 程序所在目录/res/models/my_model/validation/epoch_1
+```
+
 ### 1. 从 JSON 配置构建网络
 
 ```cpp
@@ -422,5 +460,7 @@ cmake --build build --config Release --target test_yolov8_loss     # YOLOv8 损�
 cmake --build build --config Release --target test_yolov8_real_train  # 真实训练
 cmake --build build --config Release --target test_yolov8_batch_train  # 整批 [B,C,H,W] 训练（Phase4）
 cmake --build build --config Release --target test_conv_bn_silu_fusion  # 融合算子（推理对拍/训练一致/DAG 自动折叠）
+cmake --build build --config Release --target test_model_manager   # 模型管理器（17项）
+cmake --build build --config Release --target test_model_manager_integration  # 模型管理器集成测试（15项）
 ```
 
