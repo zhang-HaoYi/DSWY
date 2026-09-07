@@ -542,3 +542,18 @@ mylib_add_executable(
     DEPENDS debug_test
 )
 add_test(NAME test_model_manager COMMAND test_model_manager)
+
+# ------------------------------------------------------------------------------
+# ModelManager + ModelJsonParser 集成测试（协同工作验证）
+# 需要 nlohmann/json 用于 ModelJsonParser
+# ------------------------------------------------------------------------------
+if(nlohmann_json_FOUND)
+    mylib_add_executable(
+        NAME test_model_manager_integration
+        SOURCES test_model_manager_integration.cpp
+        DEPENDS debug_test
+    )
+    target_link_libraries(test_model_manager_integration PRIVATE nlohmann_json::nlohmann_json)
+    target_include_directories(test_model_manager_integration PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME test_model_manager_integration COMMAND test_model_manager_integration)
+endif()
