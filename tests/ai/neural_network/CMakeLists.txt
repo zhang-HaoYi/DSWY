@@ -673,3 +673,22 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_batch_recording PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_batch_recording COMMAND test_gpu_batch_recording)
+
+# ------------------------------------------------------------------------------
+# 端到端 GPU 训练验证（Dense→ReLU→Dense 完整训练循环 + GPU dispatch 验证）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_training_e2e
+    SOURCES test_gpu_training_e2e.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_training_e2e PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_training_e2e PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_training_e2e PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_training_e2e COMMAND test_gpu_training_e2e)
