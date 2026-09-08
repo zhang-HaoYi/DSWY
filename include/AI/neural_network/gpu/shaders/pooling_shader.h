@@ -1,24 +1,37 @@
-// pooling_shader.h - 池化前向计算着色器（GLSL）
+// pooling_shader.h - 池化计算着色器（GLSL）
 //
 // 职责：
 // - 提供 MaxPool / AvgPool 的 GPU 前向快路径
-// - k_pooling_2x2_glsl：仅 kernel=2x2、stride=2 场景
-// - k_pooling_general_glsl：支持任意 kernel_size x kernel_size，任意 stride / padding
+//   - k_pooling_2x2_glsl：仅 kernel=2x2、stride=2 场景
+//   - k_pooling_general_glsl：支持任意 kernel_size x kernel_size，任意 stride / padding
+// - 提供 MaxPool / AvgPool 的 GPU 反向快路径
+//   - k_maxpool_backward_glsl：将 grad_input 散射到最大值位置
+//   - k_avgpool_backward_glsl：将 grad_output 均匀分配到 kernel 窗口
 // - 输入 SSBO x[] 按 [B,C,H,W] 展平
 // - 输出 SSBO y[] 尺寸 [B,C,OH,OW]
 // - 独立成文件，不写入弃用文件 rhi/compute_shader.h（见 GPU spec 1.5）
 //
 // push_constants 布局（int[]，【约束】全部为int类型）：
+//   前向着色器：
 //   [0] = in_h  输入单图高 H
 //   [1] = in_w  输入单图宽 W
 //   [2] = out_c 外层总数 = B * C（按 image [B,C,H,W] 展平）
 //   [3] = mode  池化模式：0=Max 1=Avg
-//   通用着色器额外：
+//   通用前向着色器额外：
 //   [4] = kernel_size  池化窗口大小 K（K×K 正方形窗口）
 //   [5] = stride       步幅 S
 //   [6] = padding      填充 P（零填充）
 //   [7] = out_h        输出单图高 OH
 //   [8] = out_w        输出单图宽 OW
+//   反向着色器：
+//   [0] = in_h        输入单图高 H
+//   [1] = in_w        输入单图宽 W
+//   [2] = out_c       外层总数 = B * C
+//   [3] = kernel_size 池化窗口大小 K
+//   [4] = stride      步幅 S
+//   [5] = padding     填充 P
+//   [6] = out_h       输出单图高 OH
+//   [7] = out_w       输出单图宽 OW
 //
 // 线程映射：每输出元素一个全局 ID（gl_GlobalInvocationID.x = 输出展平索引）
 
@@ -176,6 +189,166 @@ void main() {
 
         // 安全除法：count > 0（至少有一个有效元素）
         y[total] = sum / float(count);
+    }
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// MaxPool Backward: 将 grad_output 散射到最大值位置
+// ═══════════════════════════════════════════════════════════════════════════
+// 对每个输出位置 (oh, ow, ic)：
+//   1. 读取 forward_output 中该位置的值（即前向时的最大值）
+//   2. 在 kernel 窗口内找到输入中等于该最大值的位置
+//   3. 将 grad_output 通过 atomicAdd 累加到 grad_input 对应位置
+//
+// binding: [0]=grad_output, [1]=input(原始输入), [2]=forward_output(前向输出),
+//          [3]=grad_input(需调用方预置为零)
+// push_constants: [0]=in_h, [1]=in_w, [2]=B*C, [3]=kernel_size,
+//                 [4]=stride, [5]=padding, [6]=out_h, [7]=out_w
+//
+// 线程映射：每输出元素一个线程（gl_GlobalInvocationID.x = 输出展平索引）
+inline const char* k_maxpool_backward_glsl = R"(
+#version 430
+#extension GL_EXT_shader_atomic_float : enable
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer GradOutput  { float dy[]; };
+layout(std430, binding = 1) buffer Input       { float x[]; };
+layout(std430, binding = 2) buffer FwdOutput   { float y[]; };
+layout(std430, binding = 3) buffer GradInput   { float dx[]; };
+
+// 【约束】uniform必须命名为push_constant_1_N，全部为int类型（旧框架约束）
+uniform int push_constant_1_0;  // in_h：输入单图高 H
+uniform int push_constant_1_1;  // in_w：输入单图宽 W
+uniform int push_constant_1_2;  // out_c：外层总数 = B*C
+uniform int push_constant_1_3;  // kernel_size：池化窗口大小 K
+uniform int push_constant_1_4;  // stride：步幅 S
+uniform int push_constant_1_5;  // padding：填充 P
+uniform int push_constant_1_6;  // out_h：输出单图高 OH
+uniform int push_constant_1_7;  // out_w：输出单图宽 OW
+
+void main() {
+    uint total = gl_GlobalInvocationID.x;
+    int h  = push_constant_1_0;  // 输入高
+    int w  = push_constant_1_1;  // 输入宽
+    int oc = push_constant_1_2;  // B*C
+    int ks = push_constant_1_3;  // kernel_size
+    int st = push_constant_1_4;  // stride
+    int pd = push_constant_1_5;  // padding
+    int oh_out = push_constant_1_6;  // 输出高
+    int ow_out = push_constant_1_7;  // 输出宽
+
+    if (total >= uint(oc * oh_out * ow_out)) return;
+
+    // 输出展平索引 → (外层 ic, 行 oh, 列 ow)
+    int ow = int(total) % ow_out;
+    int t  = int(total) / ow_out;
+    int oh = t % oh_out;
+    int ic = t / oh_out;
+
+    uint ch_base_in  = uint(ic) * uint(h * w);       // 输入通道基址
+    uint ch_base_out = uint(ic) * uint(oh_out * ow_out);  // 输出通道基址
+
+    uint out_idx = ch_base_out + uint(oh) * uint(ow_out) + uint(ow);
+
+    float grad_val = dy[out_idx];
+    float max_val  = y[out_idx];  // 前向输出 = 该窗口的最大值
+
+    // 在 kernel 窗口内查找输入中与 max_val 相等的位置
+    for (int kh = 0; kh < ks; kh++) {
+        int in_row = oh * st - pd + kh;
+        if (in_row < 0 || in_row >= h) continue;
+        for (int kw = 0; kw < ks; kw++) {
+            int in_col = ow * st - pd + kw;
+            if (in_col < 0 || in_col >= w) continue;
+            uint in_idx = ch_base_in + uint(in_row) * uint(w) + uint(in_col);
+            if (x[in_idx] == max_val) {
+                atomicAdd(dx[in_idx], grad_val);
+                return;  // 散射到第一个匹配位置后退出
+            }
+        }
+    }
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AvgPool Backward: 将 grad_output 均匀分配到 kernel 窗口
+// ═══════════════════════════════════════════════════════════════════════════
+// 对每个输出位置 (oh, ow, ic)：
+//   1. 统计 kernel 窗口内有效（不越界）输入位置个数 count
+//   2. 将 grad_output / count 通过 atomicAdd 累加到每个有效输入位置
+//
+// binding: [0]=grad_output, [1]=grad_input(需调用方预置为零)
+// push_constants: [0]=in_h, [1]=in_w, [2]=B*C, [3]=kernel_size,
+//                 [4]=stride, [5]=padding, [6]=out_h, [7]=out_w
+//
+// 线程映射：每输出元素一个线程（gl_GlobalInvocationID.x = 输出展平索引）
+inline const char* k_avgpool_backward_glsl = R"(
+#version 430
+#extension GL_EXT_shader_atomic_float : enable
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer GradOutput  { float dy[]; };
+layout(std430, binding = 1) buffer GradInput   { float dx[]; };
+
+// 【约束】uniform必须命名为push_constant_1_N，全部为int类型（旧框架约束）
+uniform int push_constant_1_0;  // in_h：输入单图高 H
+uniform int push_constant_1_1;  // in_w：输入单图宽 W
+uniform int push_constant_1_2;  // out_c：外层总数 = B*C
+uniform int push_constant_1_3;  // kernel_size：池化窗口大小 K
+uniform int push_constant_1_4;  // stride：步幅 S
+uniform int push_constant_1_5;  // padding：填充 P
+uniform int push_constant_1_6;  // out_h：输出单图高 OH
+uniform int push_constant_1_7;  // out_w：输出单图宽 OW
+
+void main() {
+    uint total = gl_GlobalInvocationID.x;
+    int h  = push_constant_1_0;  // 输入高
+    int w  = push_constant_1_1;  // 输入宽
+    int oc = push_constant_1_2;  // B*C
+    int ks = push_constant_1_3;  // kernel_size
+    int st = push_constant_1_4;  // stride
+    int pd = push_constant_1_5;  // padding
+    int oh_out = push_constant_1_6;  // 输出高
+    int ow_out = push_constant_1_7;  // 输出宽
+
+    if (total >= uint(oc * oh_out * ow_out)) return;
+
+    // 输出展平索引 → (外层 ic, 行 oh, 列 ow)
+    int ow = int(total) % ow_out;
+    int t  = int(total) / ow_out;
+    int oh = t % oh_out;
+    int ic = t / oh_out;
+
+    uint ch_base = uint(ic) * uint(h * w);
+    uint out_idx = uint(ic) * uint(oh_out * ow_out) + uint(oh) * uint(ow_out) + uint(ow);
+
+    float grad_val = dy[out_idx];
+
+    // 第一遍：统计 kernel 窗口内有效位置个数
+    int count = 0;
+    for (int kh = 0; kh < ks; kh++) {
+        int in_row = oh * st - pd + kh;
+        if (in_row < 0 || in_row >= h) continue;
+        for (int kw = 0; kw < ks; kw++) {
+            int in_col = ow * st - pd + kw;
+            if (in_col < 0 || in_col >= w) continue;
+            count++;
+        }
+    }
+
+    if (count == 0) return;
+
+    // 第二遍：将 grad_output / count 均匀分配到每个有效位置
+    float share = grad_val / float(count);
+    for (int kh = 0; kh < ks; kh++) {
+        int in_row = oh * st - pd + kh;
+        if (in_row < 0 || in_row >= h) continue;
+        for (int kw = 0; kw < ks; kw++) {
+            int in_col = ow * st - pd + kw;
+            if (in_col < 0 || in_col >= w) continue;
+            atomicAdd(dx[ch_base + uint(in_row) * uint(w) + uint(in_col)], share);
+        }
     }
 }
 )";
