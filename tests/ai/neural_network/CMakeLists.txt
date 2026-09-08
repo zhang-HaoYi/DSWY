@@ -466,6 +466,25 @@ target_compile_options(test_gpu_batch_norm PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bi
 add_test(NAME test_gpu_batch_norm COMMAND test_gpu_batch_norm)
 
 # ------------------------------------------------------------------------------
+# BatchNorm 推理态 GPU 核与 CPU 对拍
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_batch_norm_inference
+    SOURCES test_gpu_batch_norm_inference.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_batch_norm_inference PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_batch_norm_inference PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_batch_norm_inference PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_batch_norm_inference COMMAND test_gpu_batch_norm_inference)
+
+# ------------------------------------------------------------------------------
 # 卷积算子 GPU/CPU 数值对拍
 # ------------------------------------------------------------------------------
 mylib_add_executable(

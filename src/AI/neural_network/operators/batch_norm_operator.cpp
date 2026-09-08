@@ -458,12 +458,70 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         out.set_shape(input.shape());
         return mylib::result<gpu::GpuTensor>::success(std::move(out));
     } else {
-        // 推理态：不做伪 GPU 输出（直接回退 CPU，由 forward_device 的 in.cpu 路径处理）。
-        // 原实现对下载的输入伪造 [BHW,C,1,1] 4D 导致通道错位，且仅填 host 无 GPU buffer，
-        // 会污染下游；改为返回 failure 走 CPU 回退（推理非热路径，正确性优先）。
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::unavailable,
-            "BN 推理态 GPU 核未提供，回退 CPU（forward_device 处理）");
+        // 推理态：单 pass 归一化 y = gamma * (x - running_mean) / sqrt(running_var + eps) + beta
+        // 上传 running_mean / running_var（gamma/beta 已在上方上传）
+        auto gpu_rm = upload_vec(running_mean_);
+        if (!gpu_rm.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_rm.error(), gpu_rm.message());
+        auto gpu_rv = upload_vec(running_var_);
+        if (!gpu_rv.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_rv.error(), gpu_rv.message());
+
+        // 分配输出 GPU 缓冲
+        gpu::GpuTensor out;
+        if (!ctx.allocate_gpu_tensor(out, EC, input.layout())) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+
+        // epsilon bits
+        uint32_t eps_bits;
+        std::memcpy(&eps_bits, &eps_, sizeof(float));
+
+        rhi::compute_shader_config cfg;
+        cfg.shader_source = gpu::shaders::k_bn_inference_forward_glsl;
+        cfg.entry_point = "main";
+        cfg.local_size_x = 256;
+        cfg.name = "bn_inference_forward";
+        cfg.push_constants = {
+            static_cast<uint32_t>(C),
+            static_cast<uint32_t>(EC),
+            static_cast<uint32_t>(HxW),
+            eps_bits
+        };
+
+        // 6 bindings: input, gamma, beta, running_mean, running_var, output
+        std::vector<rhi::descriptor_binding> bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, 0},
+            {1, rhi::descriptor_type::storage_buffer, 1, 0},
+            {2, rhi::descriptor_type::storage_buffer, 1, 0},
+            {3, rhi::descriptor_type::storage_buffer, 1, 0},
+            {4, rhi::descriptor_type::storage_buffer, 1, 0},
+            {5, rhi::descriptor_type::storage_buffer, 1, 0}
+        };
+        if (!disp->set_shader(cfg)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "设置 BN inference 着色器失败");
+        }
+        if (!disp->create_and_bind_descriptor_set(bindings)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "创建 BN inference 描述符集失败");
+        }
+        disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
+                          rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(1, &gpu_gamma.value().buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(2, &gpu_beta.value().buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(3, &gpu_rm.value().buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(4, &gpu_rv.value().buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(5, &out.buffer(), rhi::descriptor_type::storage_buffer);
+
+        auto dr = disp->dispatch_global(static_cast<uint32_t>(EC), 1, 1);
+        if (!dr.success) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "BN inference GPU 调度失败: " + dr.error_message);
+        }
+
+        // 输出携带形状，供 GPU→GPU 链后算子解析
+        out.set_shape(input.shape());
+        return mylib::result<gpu::GpuTensor>::success(std::move(out));
     }
 }
 
