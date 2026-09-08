@@ -504,6 +504,45 @@ target_compile_options(test_gpu_conv2d PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj
 add_test(NAME test_gpu_conv2d COMMAND test_gpu_conv2d)
 
 # ------------------------------------------------------------------------------
+# Conv2d GEMM 路径正确性测试（小输入朴素路径 + 大输入 GEMM 路径 + 多 batch）
+# 验证 GEMM 阈值切换（IC*K*K*OH*OW > 1024）后的 GPU 输出与 CPU 一致
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_conv2d_gemm
+    SOURCES test_gpu_conv2d_gemm.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_conv2d_gemm PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_conv2d_gemm PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_conv2d_gemm PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_conv2d_gemm COMMAND test_gpu_conv2d_gemm)
+
+# ------------------------------------------------------------------------------
+# Conv2d GEMM 性能基准（CPU im2col+gemm vs GPU GEMM shader，多尺寸对比）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_conv2d_benchmark
+    SOURCES test_gpu_conv2d_benchmark.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_conv2d_benchmark PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_conv2d_benchmark PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_conv2d_benchmark PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_conv2d_benchmark COMMAND test_gpu_conv2d_benchmark)
+
+# ------------------------------------------------------------------------------
 #  YOLOv8 端到端测试（ConfigParser + DAGBuilder + TensorRouter + DAGTrainer + InferenceEngine）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
@@ -576,3 +615,23 @@ if(nlohmann_json_FOUND)
     target_include_directories(test_model_manager_integration PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME test_model_manager_integration COMMAND test_model_manager_integration)
 endif()
+
+# ------------------------------------------------------------------------------
+# GL 批次录制崩溃诊断测试（GL_INVALID_OPERATION 0x1282）
+# 验证 begin_batch → dispatch → end_batch_submit 流程不崩溃
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_batch_recording
+    SOURCES test_gpu_batch_recording.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_batch_recording PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_batch_recording PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_batch_recording PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_batch_recording COMMAND test_gpu_batch_recording)
