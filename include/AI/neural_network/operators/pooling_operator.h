@@ -8,6 +8,10 @@
 // - MaxPool 记录最大值位置供 backward 使用
 // - AvgPool 在 backward 中均匀分回梯度
 // - 全程 mylib::result，不抛异常
+//
+// GPU 支持：
+// - 前向：2x2 快路径（k_pooling_2x2_glsl）+ 通用 kernel（k_pooling_general_glsl）
+// - 反向：MaxPool（k_maxpool_backward_glsl）/ AvgPool（k_avgpool_backward_glsl）
 
 #pragma once
 
@@ -20,7 +24,7 @@
 
 namespace AI::neural_network::operators {
 
-// 最大池化算子（无训练参数，具备 GPU 前向快路径）
+// 最大池化算子（无训练参数，具备 GPU 前向 + 反向快路径）
 class MaxPoolOperator : public OperatorBase, public gpu::GpuOperator {
 public:
     // 默认构造：kernel_size=2, stride=2, padding=0
@@ -37,9 +41,12 @@ public:
     // 反向传播：通过缓存的最大值位置回传梯度
     mylib::result<Tensor> backward(const Tensor& grad_output) override;
 
-    //──── GPU 前向快路径（仿激活算子样板，仅前向，反向保持 CPU）────
+    //──── GPU 快路径（forward + backward）────
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
+
+    // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
+    bool sync_cpu_backward_cache_from_gpu() override;
 
     // 参数列表（池化无参数，返回空）
     const std::vector<Parameter*>& parameters() override;
@@ -65,6 +72,7 @@ protected:
     // GpuOperator 核接口（在 .cpp 实现）
     bool gpu_kernel_supported() const override;
     mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
+    mylib::result<Tensor> backward_gpu_impl(const Tensor& grad_output) override;
 
 private:
     size_t kernel_size_ = 2;    // 池化核边长（正方形 k×k）
@@ -84,7 +92,7 @@ private:
     size_t gpu_in_w_ = 0;
 };
 
-// 平均池化算子（无训练参数，具备 GPU 前向快路径）
+// 平均池化算子（无训练参数，具备 GPU 前向 + 反向快路径）
 class AvgPoolOperator : public OperatorBase, public gpu::GpuOperator {
 public:
     // 默认构造：kernel_size=2, stride=2, padding=0
@@ -101,9 +109,12 @@ public:
     // 反向传播：梯度均匀分回池化窗口的每个位置
     mylib::result<Tensor> backward(const Tensor& grad_output) override;
 
-    //──── GPU 前向快路径（仿激活算子样板，仅前向，反向保持 CPU）────
+    //──── GPU 快路径（forward + backward）────
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
+
+    // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
+    bool sync_cpu_backward_cache_from_gpu() override;
 
     // 参数列表（池化无参数，返回空）
     const std::vector<Parameter*>& parameters() override;
@@ -129,6 +140,7 @@ protected:
     // GpuOperator 核接口（在 .cpp 实现）
     bool gpu_kernel_supported() const override;
     mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
+    mylib::result<Tensor> backward_gpu_impl(const Tensor& grad_output) override;
 
 private:
     size_t kernel_size_ = 2;    // 池化核边长（正方形 k×k）
