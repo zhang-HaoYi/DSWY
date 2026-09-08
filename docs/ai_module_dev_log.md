@@ -1049,3 +1049,41 @@ AI 模块最终接入 DX12 的 RHI 基础设施铺路：DX12 侧 `dx12_buffer_po
 - **动机**：`dx12_buffer_pool` 计算 buffer 用 `bidirectional`，每块一次性提交 DEFAULT+UPLOAD+READBACK 三份（2 份系统内存），训练伊始多 buffer 同时物化 → 系统提交配额顶爆 → `创建READBACK E_OUTOFMEMORY`；GL 仅 1 份显存故富足。
 - **修复**（rhi/directx12）：新增 `staging_buffer_type::device`（计算 buffer 仅 DEFAULT）+ `dx12_transfer_staging_pool`（独立有界暂存池，UPLOAD/READBACK 单角色、常驻映射、512 对齐分桶复用、软上限 256MB 驱逐、互斥锁并发安全）；`dx12_device` 上传/读回改走暂存池（保持三队列两段式）。AI 层 API 不变（gpu_tensor / buffer_pool 语义由 RHI 抹平）。
 - **验证**：编译通过；test_all_gpu --dx12 通过；test_yolov8（rhi-dx12）训练启动不再 OOM、反向正常，真机（RTX 5060）验证通过。
+
+---
+
+## 十六、AI 神经网络 GPU 加速完备性（2026-09-04）
+
+### 背景
+
+`AI/neural_network` 模块 13 种算子中仅 7 种有 GPU 加速（54%），训练链路完全不可用（GL batch 崩溃），BatchNorm 推理态回退 CPU，Pooling 仅支持 2x2，Conv2d 使用朴素直卷积无 GEMM 优化。
+
+### 实施内容
+
+**流 A：训练 GPU 基础设施**
+- 新增 GL batch 录制诊断测试（7 用例），覆盖空批次、单次/多次 dispatch、批内刷新、模拟 DAG 训练、CPU 回退 flush、连续多轮 batch
+- 新增 backward GPU 路由验证测试，确认所有单输入算子 GPU backward 路径可达
+- 新增端到端 GPU 训练验证测试（Dense→ReLU→Dense，50 轮 loss 收敛）
+
+**流 B：BatchNorm 推理态 GPU 核**
+- 新增 `k_bn_inference_forward_glsl` 着色器，单 pass per-element 推理态归一化
+- 修改 `forward_gpu_impl()` 推理态从 fallback CPU 改为 dispatch GPU kernel
+- 新增测试（3 用例），GPU vs CPU 差异 <1e-5
+
+**流 C：Pooling 通用 kernel + backward GPU**
+- 新增 `k_pooling_general_glsl`（任意 kernel_size）、`k_maxpool_backward_glsl`、`k_avgpool_backward_glsl`
+- 移除 `gpu_kernel_supported()` 的 2x2 限制，添加通用前向 + backward GPU 路径
+- 新增测试（28 用例）
+
+**流 D：Conv2d GEMM 优化**
+- 移植旧框架 im2col + 共享内存分块 GEMM（BM=BN=BK=8）
+- 阈值 `IC*K*K*OH*OW > 1024` 自动切换，保留朴素 fallback
+- 新增正确性测试（6 用例）+ 性能基准（9 种输入尺寸）
+
+### 产出文件
+
+| 类型 | 文件 |
+|------|------|
+| 着色器 | `batch_norm_shader.h`（+inference）、`pooling_shader.h`（+general+backward×2）、`conv2d_gemm_shader.h`（新建） |
+| 算子 | `batch_norm_operator.cpp`、`pooling_operator.cpp`、`conv2d_operator.cpp` |
+| 测试 | `test_gpu_batch_recording.cpp`、`test_gpu_backward_routing.cpp`、`test_gpu_training_e2e.cpp`、`test_gpu_batch_norm_inference.cpp`、`test_gpu_pooling_general.cpp`、`test_gpu_pooling_backward.cpp`、`test_gpu_conv2d_gemm.cpp`、`test_gpu_conv2d_benchmark.cpp` |

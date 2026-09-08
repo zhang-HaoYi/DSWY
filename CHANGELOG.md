@@ -9,6 +9,31 @@
 
 ## \[Unreleased\] - 2026-09-04
 
+### ⚡ AI 神经网络 GPU 加速完备性
+
+完善 `AI/neural_network` 模块的 GPU 加速覆盖，解决训练链路、推理链路、Pooling 通用化和 Conv2d 性能优化四大缺口。
+
+**流 A：训练 GPU 基础设施修复**
+- 新增 GL batch 录制诊断测试（`test_gpu_batch_recording.cpp`，7 个用例），覆盖空批次、单次/多次 dispatch、批内刷新、模拟 DAG 训练、CPU 回退 flush 路径、连续多轮 batch
+- 新增 backward GPU 路由验证测试（`test_gpu_backward_routing.cpp`），验证所有单输入算子的 GPU backward 路径可达
+- 新增端到端 GPU 训练验证测试（`test_gpu_training_e2e.cpp`），Dense→ReLU→Dense 网络 GPU 训练 50 轮 loss 收敛
+
+**流 B：BatchNorm 推理态 GPU 核**
+- 新增 `k_bn_inference_forward_glsl` 着色器（`batch_norm_shader.h`），单 pass per-element 推理态归一化
+- 修改 `batch_norm_operator.cpp`：推理态 forward_gpu_impl 从 fallback CPU 改为 dispatch GPU kernel
+- 新增测试 `test_gpu_batch_norm_inference.cpp`（3 用例），GPU vs CPU 输出差异 <1e-5
+
+**流 C：Pooling 通用 kernel + backward GPU**
+- 新增 `k_pooling_general_glsl` 着色器（`pooling_shader.h`），支持任意 kernel_size × kernel_size
+- 新增 `k_maxpool_backward_glsl` / `k_avgpool_backward_glsl` backward 着色器
+- 修改 `pooling_operator.cpp`：`gpu_kernel_supported()` 移除 2x2 限制，添加通用前向路径、backward_gpu_impl、sync_cpu_backward_cache_from_gpu
+- 新增测试 `test_gpu_pooling_general.cpp`（16 用例）+ `test_gpu_pooling_backward.cpp`（12 用例）
+
+**流 D：Conv2d GEMM 优化**
+- 新增 `conv2d_gemm_shader.h`：im2col 展开 + 共享内存分块 GEMM（BM=BN=BK=8）
+- 修改 `conv2d_operator.cpp`：阈值 `IC*K*K*OH*OW > 1024` 自动切换 GEMM 路径，保留朴素 fallback
+- 新增测试 `test_gpu_conv2d_gemm.cpp`（6 用例）+ `test_gpu_conv2d_benchmark.cpp`（9 种输入尺寸性能基准）
+
 ### 🛠 Linux include 路径适配（大小写敏感文件系统编译兼容）
 
 为 Linux（大小写敏感文件系统）适配头文件 `#include` 引用路径。经静态扫描（含 `include/` 根目录的 3287 条可解析 `#include`，其中 3280 条已大小写一致）发现 6 处引用**本身的相对路径/扩展名**错误，均会导致 Linux 编译失败（当前因这些头未参与 Windows 编译而未被发现）。本次仅逐处精确修正（未做批量替换）。

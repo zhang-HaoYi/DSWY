@@ -143,6 +143,52 @@ neural_network/
 
 **验证**（`test_gpu_cpu_benchmark` 推理端放开"GPU 全 DAG 待修"guard）：GPU/OpenGL 推理 30 轮完整跑通不再 `GL_INVALID_OPERATION`/崩溃；`inference_30_rounds_cpu_vs_opengl` 捕获末轮输出并对拍 GPU/CPU 数值（断言 `max_diff < 5e-2`，实测 `max_diff=0.000000` 完全一致）；GPU/CPU 推理时间比 **1.01x**——说明本次仅修正混合路径正确性/最少传输，性能相当，GPU 化整体性能推进仍属待办。CPU 训练基线不漂移（首轮 24.3560 → 末轮 8.6814）。注意：**训练端**（`train_30_epochs_cpu_vs_opengl`）仍保留"GPU 全 DAG 待修"跳过 guard，训练 GPU 化未涉及。
 
+## GPU 加速完备性（2026-09-04）
+
+完善 `neural_network` 模块 GPU 加速覆盖，解决四大缺口：
+
+### 算子 GPU 覆盖率
+
+| 算子 | Forward GPU | Backward GPU | GLSL | HLSL |
+|------|:-----------:|:------------:|:----:|:----:|
+| Activation (ReLU/Sigmoid/Tanh/LeakyReLU) | ✅ | ✅ | ✅ | ❌ |
+| SiLU | ✅ | ✅ | ✅ | ✅ |
+| Conv2d | ✅ | ✅ | ✅ | ❌ |
+| Dense | ✅ | ✅ | ✅ | ❌ |
+| BatchNorm | ✅（训练+推理） | ✅ | ✅ | ❌ |
+| MaxPool / AvgPool | ✅（任意 kernel） | ✅ | ✅ | ❌ |
+| ConvBnSiLU（融合） | ✅（推理态） | 委托子链 | ✅ | ✅ |
+| Upsample | ❌ | ❌ | - | - |
+| Concat | ❌ | ❌ | - | - |
+
+### 新增着色器
+
+| 着色器 | 文件 | 说明 |
+|--------|------|------|
+| `k_bn_inference_forward_glsl` | `batch_norm_shader.h` | BN 推理态单 pass per-element 归一化 |
+| `k_pooling_general_glsl` | `pooling_shader.h` | 任意 kernel_size 池化前向 |
+| `k_maxpool_backward_glsl` | `pooling_shader.h` | MaxPool backward（atomicAdd 散射） |
+| `k_avgpool_backward_glsl` | `pooling_shader.h` | AvgPool backward（均匀分配） |
+| `k_conv2d_im2col_glsl` | `conv2d_gemm_shader.h` | im2col 展开 |
+| `k_conv2d_gemm_tiled_glsl` | `conv2d_gemm_shader.h` | 共享内存分块 GEMM（BM=BN=BK=8） |
+
+### Conv2d GEMM 优化
+
+旧框架的 im2col + shared-memory tiled GEMM 已移植到新框架。阈值 `IC*K*K*OH*OW > 1024` 自动切换 GEMM 路径，小输入保留朴素 fallback。
+
+### 测试覆盖
+
+| 测试 | 用例数 | 验证内容 |
+|------|--------|---------|
+| `test_gpu_batch_recording` | 7 | GL batch 录制各种场景 |
+| `test_gpu_backward_routing` | 6+ | 所有算子 backward GPU 路径 |
+| `test_gpu_training_e2e` | 1 | 端到端训练 loss 收敛 |
+| `test_gpu_batch_norm_inference` | 3 | BN 推理态 GPU vs CPU |
+| `test_gpu_pooling_general` | 16 | 通用池化多尺寸 |
+| `test_gpu_pooling_backward` | 12 | 池化 backward 梯度 |
+| `test_gpu_conv2d_gemm` | 6 | GEMM 正确性 |
+| `test_gpu_conv2d_benchmark` | 9 | GEMM 性能基准 |
+
 ## GEMM 运行时路由与内存对齐
 
 ### 路由架构
