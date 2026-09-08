@@ -418,6 +418,44 @@ target_compile_options(test_gpu_pooling PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigob
 add_test(NAME test_gpu_pooling COMMAND test_gpu_pooling)
 
 # ------------------------------------------------------------------------------
+# 通用池化核 GPU/CPU 数值对拍（多种 kernel_size 3x3/5x5/7x7 + padding）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_pooling_general
+    SOURCES test_gpu_pooling_general.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_pooling_general PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_pooling_general PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_pooling_general PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_pooling_general COMMAND test_gpu_pooling_general)
+
+# ------------------------------------------------------------------------------
+# 池化算子 backward GPU/CPU 梯度对拍（MaxPool + AvgPool，多种 kernel_size + padding）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_pooling_backward
+    SOURCES test_gpu_pooling_backward.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_pooling_backward PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_pooling_backward PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_pooling_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_pooling_backward COMMAND test_gpu_pooling_backward)
+
+# ------------------------------------------------------------------------------
 # 全连接算子 GPU/CPU 数值对拍
 # ------------------------------------------------------------------------------
 mylib_add_executable(
