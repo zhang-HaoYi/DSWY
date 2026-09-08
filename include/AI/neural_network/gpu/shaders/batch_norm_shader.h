@@ -183,4 +183,42 @@ void main() {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// BatchNorm Inference Forward: 使用 running_mean/running_var 单 pass 归一化
+// ═══════════════════════════════════════════════════════════════════════════
+// binding: [0]=input(B,C,H,W), [1]=gamma(C), [2]=beta(C),
+//          [3]=running_mean(C), [4]=running_var(C), [5]=output(B,C,H,W)
+// push_constants: [0]=C, [1]=element_count, [2]=spatial_size(H*W), [3]=epsilon_bits
+inline const char* k_bn_inference_forward_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Input       { float X[]; };
+layout(std430, binding = 1) buffer Gamma        { float gamma[]; };
+layout(std430, binding = 2) buffer Beta         { float beta[]; };
+layout(std430, binding = 3) buffer RunningMean  { float running_mean[]; };
+layout(std430, binding = 4) buffer RunningVar   { float running_var[]; };
+layout(std430, binding = 5) buffer Output       { float Y[]; };
+
+uniform int push_constant_1_0;  // C (num_features / channels)
+uniform int push_constant_1_1;  // element_count (B*C*H*W)
+uniform int push_constant_1_2;  // spatial_size (H*W)
+uniform int push_constant_1_3;  // epsilon (float的uint32位表示)
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (int(idx) >= push_constant_1_1) return;
+
+    int C = push_constant_1_0;
+    int S = push_constant_1_2;
+    float eps = intBitsToFloat(push_constant_1_3);
+
+    // 从线性偏移计算通道索引：idx = b*C*S + c*S + s  =>  c = (idx / S) % C
+    int c = (int(idx) / S) % C;
+
+    float norm = (X[idx] - running_mean[c]) / sqrt(running_var[c] + eps);
+    Y[idx] = gamma[c] * norm + beta[c];
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders
