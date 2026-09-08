@@ -119,6 +119,232 @@ mylib::result<gpu::GpuTensor> pool_forward_gpu_impl(
     return mylib::result<gpu::GpuTensor>::success(std::move(out));
 }
 
+// 通用 kernel size 池化前向 GPU 核
+mylib::result<gpu::GpuTensor> pool_forward_general_gpu_impl(
+    const gpu::GpuTensor& input, size_t in_h, size_t in_w,
+    size_t out_h, size_t out_w, size_t kernel_size, size_t stride, size_t padding,
+    uint32_t mode) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    size_t in_spatial = in_h * in_w;
+    if (in_spatial == 0 || (input.element_count() % in_spatial) != 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "输入元素数与形状不匹配");
+    }
+
+    size_t bc = input.element_count() / in_spatial;
+    size_t out_elements = bc * out_h * out_w;
+
+    gpu::GpuTensor out;
+    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout())) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = gpu::shaders::k_pooling_general_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = (mode == 0u) ? "max_pool_general" : "avg_pool_general";
+    cfg.push_constants = {
+        static_cast<uint32_t>(in_h),
+        static_cast<uint32_t>(in_w),
+        static_cast<uint32_t>(bc),
+        static_cast<uint32_t>(mode),
+        static_cast<uint32_t>(kernel_size),
+        static_cast<uint32_t>(stride),
+        static_cast<uint32_t>(padding),
+        static_cast<uint32_t>(out_h),
+        static_cast<uint32_t>(out_w)
+    };
+
+    auto* disp = ctx.dispatcher();
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "设置通用池化着色器失败");
+    }
+    if (!disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "创建通用池化描述符集失败");
+    }
+    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &out.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(out_elements), 1, 1);
+    if (!dr.success) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "通用池化 GPU 调度失败: " + dr.error_message);
+    }
+    return mylib::result<gpu::GpuTensor>::success(std::move(out));
+}
+
+// MaxPool backward GPU 核
+mylib::result<Tensor> maxpool_backward_gpu_impl(
+    const Tensor& grad_output, const gpu::GpuTensor& input_cache,
+    const gpu::GpuTensor& forward_output_cache,
+    size_t in_h, size_t in_w, size_t out_h, size_t out_w,
+    size_t kernel_size, size_t stride, size_t padding) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    size_t bc = input_cache.element_count() / (in_h * in_w);
+    size_t in_elements = input_cache.element_count();
+
+    gpu::GpuTensor grad_input;
+    if (!ctx.allocate_gpu_tensor(grad_input, in_elements, grad_output.layout())) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    std::vector<float> zeros(in_elements, 0.0f);
+    grad_input.set_host(zeros.data(), grad_output.layout());
+    if (!ctx.upload_to_gpu(grad_input)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    gpu::GpuTensor gpu_grad_out;
+    if (!ctx.allocate_gpu_tensor(gpu_grad_out, grad_output.size(), grad_output.layout())) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    gpu_grad_out.set_host(grad_output.values(), grad_output.layout());
+    if (!ctx.upload_to_gpu(gpu_grad_out)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    auto* disp = ctx.dispatcher();
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = gpu::shaders::k_maxpool_backward_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "maxpool_backward";
+    cfg.push_constants = {
+        static_cast<uint32_t>(in_h),
+        static_cast<uint32_t>(in_w),
+        static_cast<uint32_t>(bc),
+        static_cast<uint32_t>(kernel_size),
+        static_cast<uint32_t>(stride),
+        static_cast<uint32_t>(padding),
+        static_cast<uint32_t>(out_h),
+        static_cast<uint32_t>(out_w)
+    };
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},
+        {2, rhi::descriptor_type::storage_buffer, 1, 0},
+        {3, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    disp->set_shader(cfg);
+    disp->create_and_bind_descriptor_set(bindings);
+    disp->bind_buffer(0, &gpu_grad_out.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &const_cast<std::shared_ptr<rhi::buffer>&>(input_cache.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &const_cast<std::shared_ptr<rhi::buffer>&>(forward_output_cache.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(3, &grad_input.buffer(), rhi::descriptor_type::storage_buffer);
+
+    size_t spatial_out = out_h * out_w;
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * spatial_out), 1, 1);
+    if (!dr.success) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "MaxPool backward GPU 调度失败");
+    }
+
+    ctx.download_from_gpu(grad_input);
+    return mylib::result<Tensor>::success(
+        Tensor(grad_input.host_data(), {grad_output.dim(0), grad_output.dim(1), in_h, in_w}));
+}
+
+// AvgPool backward GPU 核
+mylib::result<Tensor> avgpool_backward_gpu_impl(
+    const Tensor& grad_output,
+    size_t in_h, size_t in_w, size_t out_h, size_t out_w,
+    size_t kernel_size, size_t stride, size_t padding) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    size_t bc = grad_output.size() / (out_h * out_w);
+    size_t in_elements = bc * in_h * in_w;
+
+    gpu::GpuTensor grad_input;
+    if (!ctx.allocate_gpu_tensor(grad_input, in_elements, grad_output.layout())) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    std::vector<float> zeros(in_elements, 0.0f);
+    grad_input.set_host(zeros.data(), grad_output.layout());
+    if (!ctx.upload_to_gpu(grad_input)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    gpu::GpuTensor gpu_grad_out;
+    if (!ctx.allocate_gpu_tensor(gpu_grad_out, grad_output.size(), grad_output.layout())) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    gpu_grad_out.set_host(grad_output.values(), grad_output.layout());
+    if (!ctx.upload_to_gpu(gpu_grad_out)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    auto* disp = ctx.dispatcher();
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = gpu::shaders::k_avgpool_backward_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "avgpool_backward";
+    cfg.push_constants = {
+        static_cast<uint32_t>(in_h),
+        static_cast<uint32_t>(in_w),
+        static_cast<uint32_t>(bc),
+        static_cast<uint32_t>(kernel_size),
+        static_cast<uint32_t>(stride),
+        static_cast<uint32_t>(padding),
+        static_cast<uint32_t>(out_h),
+        static_cast<uint32_t>(out_w)
+    };
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    disp->set_shader(cfg);
+    disp->create_and_bind_descriptor_set(bindings);
+    disp->bind_buffer(0, &gpu_grad_out.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &grad_input.buffer(), rhi::descriptor_type::storage_buffer);
+
+    size_t spatial_out = out_h * out_w;
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * spatial_out), 1, 1);
+    if (!dr.success) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "AvgPool backward GPU 调度失败");
+    }
+
+    ctx.download_from_gpu(grad_input);
+    return mylib::result<Tensor>::success(
+        Tensor(grad_input.host_data(), {grad_output.dim(0), grad_output.dim(1), in_h, in_w}));
+}
+
 } // namespace
 
 // ==============================================================================
@@ -323,6 +549,10 @@ mylib::result<gpu::ComputeOutput> MaxPoolOperator::forward_device(
             gpu_in_h_ = h;
             gpu_in_w_ = w;
         }
+    } else if (gpu_input_cache_.has_buffer() && gpu_input_cache_.shape().size() >= 4) {
+        // GPU-only 链：从缓存形状恢复 H/W
+        gpu_in_h_ = gpu_input_cache_.shape()[2];
+        gpu_in_w_ = gpu_input_cache_.shape()[3];
     }
     auto gout = gpu::GpuOperator::run_gpu_forward(in);
     if (gout.ok()) {
@@ -341,6 +571,27 @@ mylib::result<gpu::ComputeOutput> MaxPoolOperator::forward_device(
     }
     return mylib::result<gpu::ComputeOutput>::success(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
+}
+
+// MaxPool backward GPU 核
+mylib::result<Tensor> MaxPoolOperator::backward_gpu_impl(const Tensor& grad_output) {
+    return maxpool_backward_gpu_impl(
+        grad_output, gpu_input_cache_, gpu_output_cache_,
+        gpu_in_h_, gpu_in_w_,
+        static_cast<size_t>(out_h_), static_cast<size_t>(out_w_),
+        kernel_size_, stride_, padding_);
+}
+
+// MaxPool lazy 下载 GPU 输入缓存到 CPU 反向缓存
+bool MaxPoolOperator::sync_cpu_backward_cache_from_gpu() {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || !gpu_input_cache_.has_buffer()) return true;
+    if (cached_input_.size() > 0) return true;  // 已有 CPU 缓存
+    ctx.download_from_gpu(const_cast<gpu::GpuTensor&>(gpu_input_cache_));
+    cached_input_ = Tensor(gpu_input_cache_.host_data(),
+        {gpu_input_cache_.shape()[0], gpu_input_cache_.shape()[1],
+         gpu_input_cache_.shape()[2], gpu_input_cache_.shape()[3]});
+    return true;
 }
 
 // ==============================================================================
@@ -543,16 +794,20 @@ mylib::result<void> AvgPoolOperator::deserialize(const std::string& data) {
     return mylib::result<void>::success();
 }
 
-// ── AvgPool GPU 前向快路径（仿激活算子样板）──
-// 结构上仅当 kernel=2x2、stride=2、无 padding 时才声明支持 GPU 核
+// ── AvgPool GPU 快路径 ──
 bool AvgPoolOperator::gpu_kernel_supported() const {
-    return kernel_size_ == 2 && stride_ == 2 && padding_ == 0;
+    return true;  // 通用 kernel 支持任意 kernel_size
 }
 
-// GPU 核：2x2 Avg 池化，输入已上传至 GPU 缓冲，输出保持在 GPU
+// GPU 核：优先 2x2 快路径，其他尺寸走通用 kernel
 mylib::result<gpu::GpuTensor> AvgPoolOperator::forward_gpu_impl(
     const gpu::GpuTensor& input) {
-    return pool_forward_gpu_impl(input, gpu_in_h_, gpu_in_w_, 1u, "AvgPool");
+    if (kernel_size_ == 2 && stride_ == 2 && padding_ == 0) {
+        return pool_forward_gpu_impl(input, gpu_in_h_, gpu_in_w_, 1u, "AvgPool");
+    }
+    return pool_forward_general_gpu_impl(input, gpu_in_h_, gpu_in_w_,
+        static_cast<size_t>(out_h_), static_cast<size_t>(out_w_),
+        kernel_size_, stride_, padding_, 1u);
 }
 
 // 设备感知入口：优先 GPU 最少传输；GPU 不可用/形状不符/调度失败回退 CPU
@@ -565,6 +820,9 @@ mylib::result<gpu::ComputeOutput> AvgPoolOperator::forward_device(
             gpu_in_h_ = h;
             gpu_in_w_ = w;
         }
+    } else if (gpu_input_cache_.has_buffer() && gpu_input_cache_.shape().size() >= 4) {
+        gpu_in_h_ = gpu_input_cache_.shape()[2];
+        gpu_in_w_ = gpu_input_cache_.shape()[3];
     }
     auto gout = gpu::GpuOperator::run_gpu_forward(in);
     if (gout.ok()) {
@@ -583,6 +841,26 @@ mylib::result<gpu::ComputeOutput> AvgPoolOperator::forward_device(
     }
     return mylib::result<gpu::ComputeOutput>::success(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
+}
+
+// AvgPool backward GPU 核
+mylib::result<Tensor> AvgPoolOperator::backward_gpu_impl(const Tensor& grad_output) {
+    return avgpool_backward_gpu_impl(
+        grad_output, gpu_in_h_, gpu_in_w_,
+        static_cast<size_t>(out_h_), static_cast<size_t>(out_w_),
+        kernel_size_, stride_, padding_);
+}
+
+// AvgPool lazy 下载 GPU 输入缓存到 CPU 反向缓存
+bool AvgPoolOperator::sync_cpu_backward_cache_from_gpu() {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || !gpu_input_cache_.has_buffer()) return true;
+    if (cached_input_.size() > 0) return true;
+    ctx.download_from_gpu(const_cast<gpu::GpuTensor&>(gpu_input_cache_));
+    cached_input_ = Tensor(gpu_input_cache_.host_data(),
+        {gpu_input_cache_.shape()[0], gpu_input_cache_.shape()[1],
+         gpu_input_cache_.shape()[2], gpu_input_cache_.shape()[3]});
+    return true;
 }
 
 } // namespace AI::neural_network::operators
