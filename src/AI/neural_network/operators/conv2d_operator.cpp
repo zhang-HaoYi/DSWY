@@ -15,6 +15,7 @@
 #include "AI/neural_network/core/gemm.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/conv2d_shader.h"
+#include "AI/neural_network/gpu/shaders/conv2d_gemm_shader.h"
 
 #include <cmath>
 #include <any>
@@ -484,6 +485,13 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
             mylib::error_code::invalid_argument, "Conv2d GPU: 输出尺寸非法");
     }
 
+    // ── GEMM 路径选择：当 IC*K*K * OH*OW > 阈值时使用 im2col + tiled GEMM ──
+    size_t compute_volume = static_cast<size_t>(IC) * k * k * OH * OW;
+    static constexpr size_t k_gemm_threshold = 1024;
+    if (compute_volume > k_gemm_threshold) {
+        return forward_gpu_gemm_impl(input, IC, OC, k, s, p, H, W, OH, OW, B);
+    }
+
     // 分配输出 GPU 缓冲 [B, OC, OH, OW]
     gpu::GpuTensor out;
     size_t out_elements = B * OC * OH * OW;
@@ -588,6 +596,182 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
         build_cached_col_();
     } else {
         // 无 CPU 镜像：清空 CPU 反向缓存，防止上轮陈旧数据污染本轮回退/反向
+        cached_input_ = Tensor();
+        cached_col_.clear();
+    }
+
+    return mylib::result<gpu::GpuTensor>::success(std::move(out));
+}
+
+// ── GPU GEMM 路径：im2col + tiled GEMM（大输入时使用） ──
+mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
+    const gpu::GpuTensor& input, int IC, int OC, int K, int S, int P,
+    int H, int W, int OH, int OW, size_t B) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    const size_t R = static_cast<size_t>(IC) * K * K;      // col 矩阵行数
+    const size_t S_total = B * OH * OW;                     // col 矩阵列数（所有 batch 展平）
+    const int OH_OW = OH * OW;
+
+    // 分配输出 GPU 缓冲 [B, OC, OH, OW]
+    gpu::GpuTensor out;
+    size_t out_elements = B * OC * OH * OW;
+    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout())) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    // 上传权重和偏置
+    auto upload_param = [&](const Parameter& p) -> mylib::result<gpu::GpuTensor> {
+        gpu::GpuTensor gt;
+        if (!ctx.allocate_gpu_tensor(gt, p.value().size(), input.layout())) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        gt.set_host(p.value().values(), input.layout());
+        if (!ctx.upload_to_gpu(gt)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        return mylib::result<gpu::GpuTensor>::success(std::move(gt));
+    };
+
+    auto gpu_weight = upload_param(weight_);
+    if (!gpu_weight.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_weight.error(), gpu_weight.message());
+    auto gpu_bias = upload_param(bias_);
+    if (!gpu_bias.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_bias.error(), gpu_bias.message());
+
+    // 分配 col GPU 缓冲 [R, S_total]
+    gpu::GpuTensor gpu_col;
+    if (!ctx.allocate_gpu_tensor(gpu_col, R * S_total, input.layout())) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    auto* disp = ctx.dispatcher();
+
+    // ── 大图保护：按 16M 元素切分空间维（batch 维保留整块） ──
+    static constexpr size_t k_max_tile_elements = 16 * 1024 * 1024;
+    size_t remaining = S_total;
+    size_t tile_offset = 0;
+
+    while (remaining > 0) {
+        size_t tile_count = (R > 0) ? std::min(remaining, k_max_tile_elements / R) : remaining;
+        if (tile_count == 0) tile_count = 1;  // 至少处理一列
+
+        // ── Stage A: im2col（input → col 矩阵本块切片） ──
+        {
+            rhi::compute_shader_config cfg;
+            cfg.shader_source = gpu::shaders::k_conv2d_im2col_glsl;
+            cfg.entry_point = "main";
+            cfg.local_size_x = 8;
+            cfg.local_size_y = 8;
+            cfg.name = "conv2d_im2col";
+            cfg.push_constants = {
+                static_cast<uint32_t>(IC),            // [0]  IC
+                static_cast<uint32_t>(K),             // [1]  K (kernel size)
+                static_cast<uint32_t>(H),             // [2]  IH
+                static_cast<uint32_t>(W),             // [3]  IW
+                static_cast<uint32_t>(OH),            // [4]  OH
+                static_cast<uint32_t>(OW),            // [5]  OW
+                static_cast<uint32_t>(S),             // [6]  stride
+                static_cast<uint32_t>(P),             // [7]  padding
+                static_cast<uint32_t>(OH_OW),         // [8]  OH*OW
+                static_cast<uint32_t>(S_total),       // [9]  S_total = N*OH*OW
+                static_cast<uint32_t>(tile_offset),   // [10] tile_offset
+                static_cast<uint32_t>(tile_count),    // [11] tile_count
+                static_cast<uint32_t>(R)              // [12] col_rows = IC*K*K
+            };
+
+            std::vector<rhi::descriptor_binding> bindings = {
+                {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                {1, rhi::descriptor_type::storage_buffer, 1, 0}
+            };
+            if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, "im2col 着色器设置失败");
+            }
+            disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
+                              rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(1, &gpu_col.buffer(), rhi::descriptor_type::storage_buffer);
+
+            // dispatch_global(tile_count, R, 1) — 每个线程写一个 col 元素
+            auto dr = disp->dispatch_global(
+                static_cast<uint32_t>(tile_count),
+                static_cast<uint32_t>(R), 1);
+            if (!dr.success) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, "im2col 调度失败: " + dr.error_message);
+            }
+        }
+
+        // ── Stage B: 共享内存分块 GEMM — C[OC, S] = W[OC, R] × col[R, S] ──
+        {
+            rhi::compute_shader_config cfg;
+            cfg.shader_source = gpu::shaders::k_conv2d_gemm_tiled_glsl;
+            cfg.entry_point = "main";
+            cfg.local_size_x = 8;
+            cfg.local_size_y = 8;
+            cfg.name = "conv2d_gemm_tiled";
+            cfg.push_constants = {
+                static_cast<uint32_t>(OC),            // [0]  M = OC
+                static_cast<uint32_t>(S_total),       // [1]  N = S_total
+                static_cast<uint32_t>(R),             // [2]  Kdim = IC*K*K
+                static_cast<uint32_t>(tile_offset),   // [3]  n_offset
+                static_cast<uint32_t>(tile_count),    // [4]  n_count
+                1,                                     // [5]  has_bias = 1
+                static_cast<uint32_t>(OH_OW)          // [6]  OH*OW（NCHW 写回用）
+            };
+
+            std::vector<rhi::descriptor_binding> bindings = {
+                {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                {1, rhi::descriptor_type::storage_buffer, 1, 0},
+                {2, rhi::descriptor_type::storage_buffer, 1, 0},
+                {3, rhi::descriptor_type::storage_buffer, 1, 0}
+            };
+            if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, "GEMM 着色器设置失败");
+            }
+            disp->bind_buffer(0, &gpu_weight.value().buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(1, &gpu_col.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(2, &gpu_bias.value().buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(3, &out.buffer(), rhi::descriptor_type::storage_buffer);
+
+            // dispatch_global(OC, tile_count, 1) — 每个线程算一个输出元素
+            auto dr = disp->dispatch_global(
+                static_cast<uint32_t>(OC),
+                static_cast<uint32_t>(tile_count), 1);
+            if (!dr.success) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, "GEMM 调度失败: " + dr.error_message);
+            }
+        }
+
+        tile_offset += tile_count;
+        remaining -= tile_count;
+    }
+
+    // 缓存形状供 backward 使用
+    out_h_ = OH;
+    out_w_ = OW;
+    cached_batch_n_ = B;
+    // 输出携带形状，供 GPU→GPU 链后算子解析
+    out.set_shape({B, static_cast<size_t>(OC), static_cast<size_t>(OH), static_cast<size_t>(OW)});
+
+    // ── 最少传输：GPU forward 零下载 ──
+    if (input.has_host()) {
+        cached_input_ = Tensor({B, static_cast<size_t>(IC), static_cast<size_t>(H), static_cast<size_t>(W)});
+        const size_t n_in = std::min(cached_input_.size(), input.host_data().size());
+        std::copy(input.host_data().begin(),
+                  input.host_data().begin() + static_cast<std::ptrdiff_t>(n_in),
+                  cached_input_.data());
+        build_cached_col_();
+    } else {
         cached_input_ = Tensor();
         cached_col_.clear();
     }

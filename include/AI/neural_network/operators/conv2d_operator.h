@@ -85,6 +85,11 @@ private:
     void allocate_params(size_t in_channels, size_t out_channels,
                          size_t kernel_size, size_t stride, size_t padding);
 
+    // GEMM 前向路径：im2col + tiled GEMM（大输入时使用）
+    mylib::result<gpu::GpuTensor> forward_gpu_gemm_impl(
+        const gpu::GpuTensor& input, int IC, int OC, int K, int S, int P,
+        int H, int W, int OH, int OW, size_t B);
+
     // im2col 变换：将输入特征图展开为列矩阵，供 GEMM 使用
     static void im2col(
         const float* data_im, int channels, int height, int width,
