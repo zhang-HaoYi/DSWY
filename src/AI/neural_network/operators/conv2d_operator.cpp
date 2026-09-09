@@ -82,6 +82,11 @@ mylib::result<void> Conv2dOperator::setup(const OperatorConfig& config) {
             mylib::error_code::invalid_argument,
             "Conv2dOperator::setup: 缺少有效的 in_channels/out_channels/kernel_size");
     }
+    if (stride == 0) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "Conv2dOperator::setup: stride 不能为 0");
+    }
     allocate_params(in, out, kernel, stride, padding);
     return mylib::result<void>::success();
 }
@@ -116,6 +121,14 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
     int p = static_cast<int>(padding_);
     int Hout = (H + 2 * p - k) / s + 1;
     int Wout = (W + 2 * p - k) / s + 1;
+
+    // P1-5：若空间尺寸不能整除（存在静默截断），打印警告但不阻断
+    if ((H + 2 * p - k) % s != 0 || (W + 2 * p - k) % s != 0) {
+        print(MES::_war, "Conv2dOperator::forward: 输出尺寸存在取整截断"
+              " (H={}, W={}, k={}, s={}, p={} → Hout={}, Wout={})",
+              H, W, k, s, p, Hout, Wout);
+    }
+
     if (Hout <= 0 || Wout <= 0) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument,
