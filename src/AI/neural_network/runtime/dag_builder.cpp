@@ -24,9 +24,12 @@
 #include "AI/neural_network/operators/concat_operator.h"
 #include "AI/neural_network/operators/conv_bn_silu_operator.h"
 
+#include "message/print.hpp"  // LOG_WARN
+
 #include <queue>
 #include <set>
 #include <algorithm>
+#include <optional>
 
 namespace AI::neural_network::runtime {
 
@@ -370,6 +373,41 @@ mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
                         layout_mismatch_error(conn.from, from_it->second,
                                               conn.to, to_it->second));
                 }
+            }
+        }
+    }
+
+    // ── Step 2.5.5: 通道匹配校验（尽力而为）──
+    // 遍历 connections，尝试从 OperatorConfig 推断 channels（如果 params 中有 out_channels/in_channels），
+    // 校验相邻算子 channels 匹配。这是尽力而为的校验，因为部分算子（如 C2f 内部构造、
+    // DetectHead 的 in_channels_list）的 channels 由内部推导或采用非标准命名。
+    {
+        // 从 params 中提取整数值的辅助 lambda（兼容 int / double / float / size_t）
+        auto extract_int_param = [](const OperatorConfig* cfg,
+                                    const std::string& key) -> std::optional<int> {
+            if (!cfg) return std::nullopt;
+            auto it = cfg->params.find(key);
+            if (it == cfg->params.end()) return std::nullopt;
+            if (auto* p = std::any_cast<int>(&it->second))     return *p;
+            if (auto* p = std::any_cast<double>(&it->second))  return static_cast<int>(*p);
+            if (auto* p = std::any_cast<float>(&it->second))   return static_cast<int>(*p);
+            if (auto* p = std::any_cast<size_t>(&it->second))  return static_cast<int>(*p);
+            return std::nullopt;
+        };
+
+        for (const auto& conn : cfg.connections) {
+            auto from_it = name_to_config.find(conn.from);
+            auto to_it = name_to_config.find(conn.to);
+            if (from_it == name_to_config.end() || to_it == name_to_config.end()) {
+                continue;  // 跳过无法匹配的节点（如 "input" 虚拟节点）
+            }
+
+            auto out_ch = extract_int_param(from_it->second, "out_channels");
+            auto in_ch  = extract_int_param(to_it->second,  "in_channels");
+
+            if (out_ch.has_value() && in_ch.has_value() && *out_ch != *in_ch) {
+                LOG_WARN("DAGBuilder::build: 通道不匹配 warning: {} (out_channels={}) -> {} (in_channels={})",
+                         conn.from, *out_ch, conn.to, *in_ch);
             }
         }
     }
