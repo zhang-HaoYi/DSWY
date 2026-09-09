@@ -30,6 +30,7 @@
 #include "AI/neural_network/operators/detect_head_operator.h"
 // GPU 算子基类：用于 dynamic_cast 下发计算设备（gpu::GpuOperator）
 #include "AI/neural_network/gpu/gpu_operator.h"
+#include "message/print.hpp"
 #include "AI/neural_network/data/detect_dataset.h"
 #include "AI/neural_network/data/batch_visualizer.h"
 #include "AI/neural_network/registry/dataset_registry.h"
@@ -464,7 +465,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             // 上方 GPU backward 成功路径 continue，绝不触发。
             if (use_gpu && op->supports_gpu()) {
                 if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
-                    gop->sync_cpu_backward_cache_from_gpu();
+                    if (!gop->sync_cpu_backward_cache_from_gpu()) {
+                        print(MES::_war, "DAGTrainer: " + op_name + " sync_cpu_backward_cache_from_gpu 失败，跳过该算子 backward");
+                        continue;
+                    }
                 }
             }
 
