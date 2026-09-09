@@ -525,8 +525,8 @@ mylib::result<void> DetectDataset::load_annotations_(
         else if (img.split == "val") ++n_val;
         else if (img.split == "test") ++n_test;
     }
-    print(MES::_inf, "DetectDataset 加载完成: {} 张图像，{}张train，{}张val，{}张test",
-          images_.size(), n_train, n_val, n_test);
+    print(MES::_inf, "DetectDataset 加载完成: {} 张图像，{}张train，{}张val，{}张test，num_classes={}",
+          images_.size(), n_train, n_val, n_test, num_classes_);
 
     return mylib::result<void>::success();
 }

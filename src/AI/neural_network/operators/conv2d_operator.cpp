@@ -128,13 +128,6 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
     int Hout = (H + 2 * p - k) / s + 1;
     int Wout = (W + 2 * p - k) / s + 1;
 
-    // P1-5：若空间尺寸不能整除（存在静默截断），打印警告但不阻断
-    if ((H + 2 * p - k) % s != 0 || (W + 2 * p - k) % s != 0) {
-        print(MES::_war, "Conv2dOperator::forward: 输出尺寸存在取整截断"
-              " (H={}, W={}, k={}, s={}, p={} → Hout={}, Wout={})",
-              H, W, k, s, p, Hout, Wout);
-    }
-
     if (Hout <= 0 || Wout <= 0) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument,

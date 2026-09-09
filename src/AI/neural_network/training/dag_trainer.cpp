@@ -28,6 +28,7 @@
 // ConcatOperator 有多输入接口
 #include "AI/neural_network/operators/concat_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
+#include "AI/neural_network/data/detect_dataset.h"
 // GPU 算子基类：用于 dynamic_cast 下发计算设备（gpu::GpuOperator）
 #include "AI/neural_network/gpu/gpu_operator.h"
 #include "message/print.hpp"
@@ -97,6 +98,7 @@ mylib::result<void> DAGTrainer::build(const NetworkConfig& config,
         // 尝试从 dataset 获取 num_classes（通过 dynamic_cast）
         if (auto* detect_ds = dynamic_cast<const data::DetectDataset*>(dataset)) {
             int actual_nc = detect_ds->num_classes();
+            print(MES::_inf, "DAGTrainer::build: dynamic_cast OK, actual_nc={}", actual_nc);
             if (actual_nc <= 0) {
                 return mylib::result<void>::failure(
                     mylib::error_code::invalid_argument,
@@ -107,12 +109,18 @@ mylib::result<void> DAGTrainer::build(const NetworkConfig& config,
                 if (op.type == "detect_head") {
                     auto it = op.params.find("num_classes");
                     if (it != op.params.end()) {
-                        // nc=-1 意为 auto：统一用 int(-1) 表达
+                        // nc="auto" 或 nc=-1 意为 auto：从数据集推断
+                        bool is_auto = false;
                         if (auto* i = std::any_cast<int>(&it->second)) {
-                            if (*i == -1) {
-                                it->second = actual_nc;
-                                print(MES::_inf, "DAGTrainer: num_classes 'auto' → {} (从数据集推断)", actual_nc);
-                            }
+                            is_auto = (*i == -1);
+                        } else if (auto* s = std::any_cast<std::string>(&it->second)) {
+                            is_auto = (*s == "auto");
+                        } else if (auto* d = std::any_cast<double>(&it->second)) {
+                            is_auto = (*d < 0);
+                        }
+                        if (is_auto) {
+                            it->second = actual_nc;
+                            print(MES::_inf, "DAGTrainer: num_classes 'auto' → {} (从数据集推断)", actual_nc);
                         }
                     }
                 }
@@ -130,6 +138,9 @@ mylib::result<void> DAGTrainer::build(const NetworkConfig& config,
                     int nc = -1;
                     if (auto* p = std::any_cast<int>(&nc_it->second)) nc = *p;
                     else if (auto* p = std::any_cast<double>(&nc_it->second)) nc = static_cast<int>(*p);
+                    else if (auto* p = std::any_cast<std::string>(&nc_it->second)) {
+                        if (*p == "auto") nc = -1; else nc = 0;
+                    }
                     if (nc <= 0) {
                         print(MES::_war, "DAGTrainer: detect_head num_classes={} 无法解析，移除该算子", nc);
                         // 移除相关 connections
@@ -1031,15 +1042,21 @@ mylib::result<TrainResult> DAGTrainer::run(const TrainConfig& cfg) {
                 if (op.type == "detect_head") {
                     auto it = op.params.find("num_classes");
                     if (it != op.params.end()) {
-                        // nc=-1 意为 auto：统一用 int(-1) 表达
+                        // nc="auto" 或 nc=-1 意为 auto：从数据集推断
+                        bool is_auto = false;
                         if (auto* i = std::any_cast<int>(&it->second)) {
-                            if (*i == -1) {
-                                it->second = actual_nc;
-                                needs_rebuild = true;
-                                print(MES::_inf,
-                                      "DAGTrainer: num_classes 'auto' → {} (从数据集推断)",
-                                      actual_nc);
-                            }
+                            is_auto = (*i == -1);
+                        } else if (auto* s = std::any_cast<std::string>(&it->second)) {
+                            is_auto = (*s == "auto");
+                        } else if (auto* d = std::any_cast<double>(&it->second)) {
+                            is_auto = (*d < 0);
+                        }
+                        if (is_auto) {
+                            it->second = actual_nc;
+                            needs_rebuild = true;
+                            print(MES::_inf,
+                                  "DAGTrainer: num_classes 'auto' → {} (从数据集推断)",
+                                  actual_nc);
                         }
                     }
                 }
