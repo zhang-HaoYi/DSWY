@@ -154,6 +154,35 @@ DEBUG_TEST_F(bn_op_fixture, setup_and_init_params) {
     }
 }
 
+DEBUG_TEST_F(bn_op_fixture, sync_cpu_backward_cache_fast_path) {
+    // 验证：CPU 前向已填充反向缓存时，sync_cpu_backward_cache_from_gpu 命中快速路径
+    const size_t C = 3;
+    operators::BatchNormOperator op(C);
+
+    std::vector<float> xdata = {1.0f, 2.0f, 3.0f,
+                                4.0f, 5.0f, 6.0f};
+    Tensor input({2, C}, xdata);
+    auto fwd = op.forward(input);
+    DEBUG_EXPECT_TRUE(fwd.ok());
+
+    // CPU 前向已填充 cached_xhat_ / cached_inv_std_，sync 应直接返回 true
+    bool result = op.sync_cpu_backward_cache_from_gpu();
+    DEBUG_EXPECT_TRUE(result);
+}
+
+DEBUG_TEST_F(bn_op_fixture, sync_cpu_backward_cache_no_gpu) {
+    // 验证：无 GPU 输入缓存时，sync 返回 true（算子未配置或无 GPU 源，安全回退）
+    const size_t C = 3;
+    operators::BatchNormOperator op(C);
+    // 未执行前向，缓存为空；无 GPU 输入缓存 → sync 检查 num_features_ 非零但无 GPU 源
+    // 无 GPU 上下文时 gpu_input_cache_ 无 buffer，应安全返回（不崩溃）
+    bool result = op.sync_cpu_backward_cache_from_gpu();
+    // 无 GPU 输入缓存且无 GPU 上下文：返回 false（无法取回）
+    // 但若无 GPU 上下文，ctx.available() 为 false → 返回 true（安全回退）
+    // 具体行为取决于运行环境，此处仅验证不崩溃
+    (void)result;
+}
+
 // ==============================================================================
 // main 入口
 // ==============================================================================

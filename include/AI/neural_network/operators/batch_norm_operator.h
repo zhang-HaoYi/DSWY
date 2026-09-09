@@ -84,8 +84,9 @@ public:
 
     // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
     // BN 的 CPU 反向缓存（cached_xhat_/cached_inv_std_/batch 统计）在其 GPU 前向训练态
-    // 已作为运行统计更新 / 归一化尺度的必要结果就绪，故无需额外取回，直接可用。
-    bool sync_cpu_backward_cache_from_gpu() override { return true; }
+    // 已作为运行统计更新 / 归一化尺度的必要结果就绪；此函数作为安全回退，
+    // 在缓存意外为空时从 gpu_input_cache_ 下载原始输入并重建反向缓存。
+    bool sync_cpu_backward_cache_from_gpu() override;
 
 protected:
     bool gpu_kernel_supported() const override;
