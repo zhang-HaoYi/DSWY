@@ -26,6 +26,7 @@
 #include "AI/neural_network/core/loss.h"
 #include "AI/neural_network/data/dataset.h"
 #include "AI/neural_network/compute/compute_device.h"
+#include "AI/neural_network/common/nms_config.h"
 
 // 关键：loss_registry.h 必须在任何可能引入 AI::neural_network::runtime 命名空间的 include 之前
 #include "AI/neural_network/registry/loss_registry.h"
@@ -34,12 +35,8 @@ namespace AI::neural_network::data { class DetectDataset; }
 
 namespace AI::neural_network::training {
 
-// NMS 配置
-struct NMSConfig {
-    float conf_threshold = 0.25f;       ///< 置信度阈值
-    float iou_threshold = 0.45f;        ///< IoU 阈值
-    int max_detections = 300;           ///< 最大检测数
-};
+// NMS 配置（引用 common/nms_config.h 中的统一定义）
+using AI::neural_network::NMSConfig;
 
 // DAG 训练配置
 struct TrainConfig {
@@ -113,6 +110,7 @@ private:
     NetworkConfig config_;                  ///< 保存的网络配置（供 run(cfg) 自动创建数据集）
     bool inference_mode_ = false;           ///< 推理模式开关（控制 forward_once 是否清 router）
     std::string dataset_root_;              ///< 数据集根目录（COCO 路径推导，供 vis_dir 默认值使用）
+    compute::compute_device device_ = compute::compute_device::CPU;  ///< 当前训练设备（供 forward_impl_ GPU 路由）
 
     // 纯推理前向（no_grad）：按 DAG 拓扑执行一次前向，供 val/test loss 评估复用
     bool forward_impl_(const Tensor& input_4d, std::string& out_last);

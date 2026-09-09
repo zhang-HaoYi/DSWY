@@ -23,6 +23,7 @@
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/compute/compute_device.h"
+#include "AI/neural_network/common/nms_config.h"
 
 namespace AI::neural_network {
 namespace inference {
@@ -34,12 +35,8 @@ struct Detection {
     float confidence;    // 置信度分数
 };
 
-// NMS 配置
-struct NMSConfig {
-    float conf_threshold = 0.25f;   // 置信度阈值
-    float iou_threshold = 0.45f;    // IoU 阈值
-    int max_detections = 300;       // 最大检测数
-};
+// NMS 配置（引用 common/nms_config.h 中的统一定义）
+using AI::neural_network::NMSConfig;
 
 // 后处理配置（通用：所有 PostProcessor 共用）
 struct PostProcessConfig {
