@@ -9,7 +9,28 @@
 
 ## \[Unreleased\] - 2026-09-04
 
-### ⚡ AI 神经网络 GPU 加速完备性
+### ⚡ AI 神经网络配置审查改进（2026-09-03 计划，2026-09-04 落地）
+
+基于 2026-09-03 全面配置审查（34 项发现），完成布局系统、注意力算子、位图调度、GPU 调度、算子约束、配置层面六大模块的改进。
+
+**已完成项（~28 项）：**
+
+- **布局系统**：Tensor 携带 `LayoutKind`（`tensor.h`）；`OperatorBase` 新增 `accepted_input_layouts()` 虚方法（`operator.h`）；DAG 构建期自动插入 `LayoutAdaptor` 适配器（`dag_builder.cpp`）；运行期 `check_layout` 断言（`operator.h`）；input 节点布局从 `NetworkConfig::input_layout` 动态读取（`config.h`）
+- **注意力算子**：新增 `AttentionOperator`（`attention_operator.h/cpp`），sequence 布局锚点，QKV 投影 + scaled dot-product attention + output 投影，前向/反向完整实现，数值对拍测试 4/4 PASSED
+- **布局转换算子**：新增 `LayoutAdaptorOperator`（`layout_adaptor_operator.h/cpp`），image→sequence（flatten spatial）和 sequence→image（reshape）双向转换，DAG 自动插入测试 6/6 PASSED
+- **位图调度统一**：`RuntimeScheduler` 接入 `bitmap_manager*` 可选指针（P0-3）；`bitmap_manager` 滑动窗口操作加 `std::mutex` 线程安全（P0-4）；`DAGNode` 新增 `set_subtasks_by_bitmap()` 便捷方法（P2-2）
+- **异步路径环检测**：`RuntimeScheduler::compile_graph()` 新增 Kahn 算法环检测（P1-3b），保护 async 和 serial 两条执行路径，5 个新测试全绿
+- **GPU 调度**：`sync_cpu_backward_cache_from_gpu` 返回值检查（P0-5）；`BatchNorm` sync 从空实现改为真实 GPU→CPU 下载（P0-6），4 测试通过
+- **算子约束**：Conv2d stride=0 校验（P0-7）；C2f NaN/inf 日志警告（P1-7）；DetectHead 单输入 fallback（P1-8）；LeakyReLU 负斜率可配置（P2-6）；Sigmoid/Tanh 数值稳定（P2-7）；BN momentum 可配置（P2-5）
+- **配置层面**：`NetworkConfig::training` 幽灵字段移除（P0-8）；`DatasetConfig::type` 默认值修复为空串（P0-9）；`download_images` 默认值统一为 true（P0-10）；`loss.params` 类型扩展支持 int/bool/数组（P1-10）；`num_classes="auto"` 支持 string/int/double 三种表达（P1-11）；NMSConfig 统一到 `common/nms_config.h`（P1-9）；input_index 合法性校验（P2-9）；DAG 构建期通道匹配校验（P1-6）
+- **测试**：`test_attention_operator`（4 项）、`test_layout_adaptor`（6 项）、`test_runtime_scheduler`（28 项，含 5 项环检测新测试）、`test_bn_op`（4 项）、`test_config_parser`（15 项）全部 PASSED；`test_yolov8_real_train` Release 4/4 PASSED（num_classes auto-detect 正常工作，final_loss=8.68）
+- **编译修复**：`tensor.h` 添加 `#include layout.h`；`dag_builder.cpp` 添加 attention/layout_adaptor 头文件；`pooling_operator.cpp` API 修正（`has_gpu_buffer`/Tensor 构造函数参数顺序/set_host 参数类型）；`ai_neural_network` 链接 `ai_network`（bitmap_manager 依赖）；`test_config_parser` CMake 链接修复
+
+**搁置项（3 项，复杂度过高）：**
+
+- **P2-1 GpuTensor 布局分支**：GPU shader 按 layout_ 选择 dispatch 维度（image=3D grid, sequence=2D grid）。需修改 15+ 个 shader 文件，每个算子的索引数学假设特定布局
+- **P2-3 多输入算子 GPU 路由**：Concat/DetectHead 的 `forward_multi` 支持 `ComputeInput` 参数版本。需新建 GPU concat kernel + `OperatorBase` 新增 `forward_multi_device` 虚方法
+- **P2-4 GPU backward 保持 GPU 链**：`GpuOperator::run_gpu_backward()` 返回 `ComputeOutput`（含 GpuTensor）而非裸 Tensor。需同时改动输入和输出接口，涉及 17+ 个文件
 
 完善 `AI/neural_network` 模块的 GPU 加速覆盖，解决训练链路、推理链路、Pooling 通用化和 Conv2d 性能优化四大缺口。
 

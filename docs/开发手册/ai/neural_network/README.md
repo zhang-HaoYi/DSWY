@@ -30,6 +30,56 @@
 
 **可接受的类型特化（不算破坏约束）**：`composite_operator.cpp` 的 `create_sub`（约 L168-218）按 type 字符串创建 + 按名 dynamic_cast setup，与注册表模式一致；`inference/post_processor.cpp` L36 `dynamic_cast<DetectHeadOperator>` 做检测头后处理；`dag_builder.cpp` fuse pass 匹配 `conv2d→bn→silu` 模式串。后三点均属有意的领域优化，非通用框架逻辑。
 
+### 配置审查改进（2026-09-03 计划，2026-09-04 落地）
+
+基于 2026-09-03 全面配置审查（34 项发现），完成布局系统、注意力算子、位图调度、GPU 调度、算子约束、配置层面六大模块的改进。
+
+**布局系统完善（image/sequence 双布局）：**
+- `Tensor` 携带 `LayoutKind layout_` 字段 + `layout()`/`set_layout()` 访问器（`tensor.h`），CPU 链路不再丢失布局信息
+- `OperatorBase` 新增 `accepted_input_layouts()` 虚方法（`operator.h`），算子声明接受的输入布局列表
+- DAG 构建期自动布局适配器插入（`dag_builder.cpp` Step 2.5→2.6）：检测相邻节点布局不匹配时自动插入 `LayoutAdaptor`（image→seq / seq→image），用户配置无需手写转换节点
+- 运行期布局断言（`operator.h` check_layout 辅助方法），构建期漏网的布局不匹配在运行期被拦截
+- input 节点布局从 `NetworkConfig::input_layout` 动态读取（默认 image，允许 sequence 模型以 [B,T,C] 输入）
+
+**注意力算子 + 布局转换算子：**
+- `AttentionOperator`（`operators/attention_operator.{h,cpp}`）：sequence 布局锚点，QKV 投影 + scaled dot-product attention + output 投影，完整前向/反向，测试 4/4 PASSED
+- `LayoutAdaptorOperator`（`operators/layout_adaptor_operator.{h,cpp}`）：image↔sequence 双向转换，IMAGE_TO_SEQ（flatten spatial）和 SEQ_TO_IMAGE（reshape），DAG 自动插入测试 6/6 PASSED
+
+**位图调度统一：**
+- `RuntimeScheduler` 持有 `bitmap_manager*`（可选），通过 `set_bitmap()` 接入位图感知（P0-3）
+- `bitmap_manager` 滑动窗口操作加 `std::mutex` 线程安全（P0-4）
+- `DAGNode` 新增 `set_subtasks_by_bitmap()` 便捷方法（P2-2），bitmap 可用时 num_subtasks 由位图动态决策
+
+**异步路径环检测：**
+- `RuntimeScheduler::compile_graph()` 新增 Kahn 算法环检测（P1-3b），保护 async（CPU_DAG/AUTO）和 serial（GPU_SERIAL）两条执行路径，5 个新测试全绿
+
+**GPU 调度完善：**
+- `sync_cpu_backward_cache_from_gpu` 返回值检查（P0-5），失败时 warning + 跳过该算子 backward
+- `BatchNorm::sync_cpu_backward_cache_from_gpu` 从空实现改为真实 GPU→CPU 下载（P0-6），4 测试通过
+
+**算子约束修复：**
+- Conv2d stride=0 校验（P0-7）
+- C2f NaN/inf 梯度置零后打印 warning（P1-7）
+- DetectHead 单输入 fallback（P1-8），forward(input) 退化为 forward_multi({input})
+- LeakyReLU 负斜率可配置（P2-6），setup() 从 params 读取 negative_slope
+- Sigmoid/Tanh 数值稳定（P2-7），避免 exp 溢出
+- BN momentum 可配置（P2-5），setup() 从 params 读取 momentum
+- DAG 构建期通道匹配校验（P1-6），尽力而为 warning（不阻断）
+
+**配置层面修复：**
+- `NetworkConfig::training` 幽灵字段移除（P0-8），训练参数完全由 TrainConfig 控制
+- `DatasetConfig::type` 默认值修复为空串（P0-9），未配置数据集时报明确错误
+- `download_images` 默认值统一为 true（P0-10）
+- `loss.params` 类型扩展支持 int/bool/数组（P1-10）
+- `num_classes="auto"` 统一为 int(-1) 表达，支持 string("auto")/int(-1)/double(<0) 三种解析（P1-11）
+- NMSConfig 统一到 `common/nms_config.h`（P1-9），消除 training/inference 重复定义
+- input_index 合法性校验（P2-9）
+
+**搁置项（3 项，复杂度过高）：**
+- P2-1 GpuTensor 布局分支：需修改 15+ 个 shader 文件
+- P2-3 多输入算子 GPU 路由：需新建 GPU concat kernel + OperatorBase 新增 forward_multi_device
+- P2-4 GPU backward 保持 GPU 链：需双向接口变更 ~17 文件
+
 ## 目录结构
 
 ```
