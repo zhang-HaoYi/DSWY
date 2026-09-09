@@ -67,8 +67,7 @@ if(nlohmann_json_FOUND)
         NAME test_config_parser
         SOURCES
             test_config_parser.cpp
-            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/config/config_parser.cpp
-        DEPENDS debug_test
+        DEPENDS ai_neural_network debug_test
     )
     target_link_libraries(test_config_parser PRIVATE nlohmann_json::nlohmann_json)
     target_include_directories(test_config_parser PRIVATE ${CMAKE_SOURCE_DIR}/include)

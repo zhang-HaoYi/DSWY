@@ -209,7 +209,7 @@ mylib::result<Tensor> maxpool_backward_gpu_impl(
             mylib::error_code::internal_error, ctx.last_error());
     }
     std::vector<float> zeros(in_elements, 0.0f);
-    grad_input.set_host(zeros.data(), grad_output.layout());
+    grad_input.set_host(zeros, grad_output.layout());
     if (!ctx.upload_to_gpu(grad_input)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
@@ -267,7 +267,7 @@ mylib::result<Tensor> maxpool_backward_gpu_impl(
 
     ctx.download_from_gpu(grad_input);
     return mylib::result<Tensor>::success(
-        Tensor(grad_input.host_data(), {grad_output.dim(0), grad_output.dim(1), in_h, in_w}));
+        Tensor({grad_output.dim(0), grad_output.dim(1), in_h, in_w}, grad_input.host_data()));
 }
 
 // AvgPool backward GPU 核
@@ -290,7 +290,7 @@ mylib::result<Tensor> avgpool_backward_gpu_impl(
             mylib::error_code::internal_error, ctx.last_error());
     }
     std::vector<float> zeros(in_elements, 0.0f);
-    grad_input.set_host(zeros.data(), grad_output.layout());
+    grad_input.set_host(zeros, grad_output.layout());
     if (!ctx.upload_to_gpu(grad_input)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
@@ -342,7 +342,7 @@ mylib::result<Tensor> avgpool_backward_gpu_impl(
 
     ctx.download_from_gpu(grad_input);
     return mylib::result<Tensor>::success(
-        Tensor(grad_input.host_data(), {grad_output.dim(0), grad_output.dim(1), in_h, in_w}));
+        Tensor({grad_output.dim(0), grad_output.dim(1), in_h, in_w}, grad_input.host_data()));
 }
 
 } // namespace
@@ -549,7 +549,7 @@ mylib::result<gpu::ComputeOutput> MaxPoolOperator::forward_device(
             gpu_in_h_ = h;
             gpu_in_w_ = w;
         }
-    } else if (gpu_input_cache_.has_buffer() && gpu_input_cache_.shape().size() >= 4) {
+    } else if (gpu_input_cache_.has_gpu_buffer() && gpu_input_cache_.shape().size() >= 4) {
         // GPU-only 链：从缓存形状恢复 H/W
         gpu_in_h_ = gpu_input_cache_.shape()[2];
         gpu_in_w_ = gpu_input_cache_.shape()[3];
@@ -585,12 +585,13 @@ mylib::result<Tensor> MaxPoolOperator::backward_gpu_impl(const Tensor& grad_outp
 // MaxPool lazy 下载 GPU 输入缓存到 CPU 反向缓存
 bool MaxPoolOperator::sync_cpu_backward_cache_from_gpu() {
     auto& ctx = compute::compute_context::instance();
-    if (!ctx.available() || !gpu_input_cache_.has_buffer()) return true;
+    if (!ctx.available() || !gpu_input_cache_.has_gpu_buffer()) return true;
     if (cached_input_.size() > 0) return true;  // 已有 CPU 缓存
     ctx.download_from_gpu(const_cast<gpu::GpuTensor&>(gpu_input_cache_));
-    cached_input_ = Tensor(gpu_input_cache_.host_data(),
+    cached_input_ = Tensor(
         {gpu_input_cache_.shape()[0], gpu_input_cache_.shape()[1],
-         gpu_input_cache_.shape()[2], gpu_input_cache_.shape()[3]});
+         gpu_input_cache_.shape()[2], gpu_input_cache_.shape()[3]},
+        gpu_input_cache_.host_data());
     return true;
 }
 
@@ -820,7 +821,7 @@ mylib::result<gpu::ComputeOutput> AvgPoolOperator::forward_device(
             gpu_in_h_ = h;
             gpu_in_w_ = w;
         }
-    } else if (gpu_input_cache_.has_buffer() && gpu_input_cache_.shape().size() >= 4) {
+    } else if (gpu_input_cache_.has_gpu_buffer() && gpu_input_cache_.shape().size() >= 4) {
         gpu_in_h_ = gpu_input_cache_.shape()[2];
         gpu_in_w_ = gpu_input_cache_.shape()[3];
     }
@@ -854,12 +855,13 @@ mylib::result<Tensor> AvgPoolOperator::backward_gpu_impl(const Tensor& grad_outp
 // AvgPool lazy 下载 GPU 输入缓存到 CPU 反向缓存
 bool AvgPoolOperator::sync_cpu_backward_cache_from_gpu() {
     auto& ctx = compute::compute_context::instance();
-    if (!ctx.available() || !gpu_input_cache_.has_buffer()) return true;
+    if (!ctx.available() || !gpu_input_cache_.has_gpu_buffer()) return true;
     if (cached_input_.size() > 0) return true;
     ctx.download_from_gpu(const_cast<gpu::GpuTensor&>(gpu_input_cache_));
-    cached_input_ = Tensor(gpu_input_cache_.host_data(),
+    cached_input_ = Tensor(
         {gpu_input_cache_.shape()[0], gpu_input_cache_.shape()[1],
-         gpu_input_cache_.shape()[2], gpu_input_cache_.shape()[3]});
+         gpu_input_cache_.shape()[2], gpu_input_cache_.shape()[3]},
+        gpu_input_cache_.host_data());
     return true;
 }
 
