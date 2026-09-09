@@ -94,6 +94,13 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
             mylib::error_code::invalid_argument,
             "BatchNormOperator::forward: 算子未配置特征数");
     }
+
+    // P1-3：运行期布局断言
+    auto layout_check = check_layout(input);
+    if (!layout_check.ok()) {
+        return mylib::result<Tensor>::failure(layout_check.error(), layout_check.message());
+    }
+
     // 输入至少 2D（[N, C]）
     if (input.ndim() < 2) {
         return mylib::result<Tensor>::failure(
@@ -656,6 +663,102 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
     Tensor result(grad_output.shape());
     std::copy(gpu_dx.host_data().begin(), gpu_dx.host_data().end(), result.data());
     return mylib::result<Tensor>::success(std::move(result));
+}
+
+// 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，仅回退时这一次下载）
+// BN 的 GPU 前向训练态已在 forward_gpu_impl 中下载 cached_xhat_/cached_inv_std_/batch 统计
+// 到 CPU（见 lines 449-466），故正常路径此函数直接命中快速返回。
+// 本实现作为安全回退：若缓存意外为空，从 gpu_input_cache_ 下载原始输入并重建反向缓存。
+bool BatchNormOperator::sync_cpu_backward_cache_from_gpu() {
+    // 已有 CPU 反向缓存 → 无需再取回（GPU 前向训练态已填充）
+    if (cached_xhat_.size() > 0 && !cached_inv_std_.empty()) return true;
+
+    // 无 GPU 输入缓存或算子未配置 → 无法取回
+    if (!gpu_input_cache_.has_gpu_buffer() || num_features_ == 0) return false;
+
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) return false;
+
+    // 下载 GPU 输入到 CPU（重建原始输入镜像，与 pooling/conv2d 模式一致）
+    gpu::GpuTensor copy = gpu_input_cache_.share_buffer();
+    if (!ctx.download_from_gpu(copy)) return false;
+
+    // 重建输入 Tensor（保持原始形状语义）
+    std::vector<size_t> shape;
+    if (gpu_input_cache_.has_shape() && gpu_input_cache_.shape().size() >= 2) {
+        shape.assign(gpu_input_cache_.shape().begin(), gpu_input_cache_.shape().end());
+    } else {
+        // 无形状信息时按 [N, C, H, W] 保守推断
+        size_t C = num_features_;
+        size_t total = copy.element_count();
+        size_t HxW = (C > 0) ? total / C : total;
+        shape = {1, C, HxW, 1};
+    }
+    Tensor cpu_input(shape);
+    const size_t n = std::min(cpu_input.size(), copy.host_data().size());
+    std::copy(copy.host_data().begin(),
+              copy.host_data().begin() + static_cast<std::ptrdiff_t>(n),
+              cpu_input.data());
+
+    // 基于下载的输入重建反向缓存（不触发 running 统计更新，避免副作用）
+    const size_t C = num_features_;
+    const size_t input_size = cpu_input.size();
+
+    // 推断空间维度（假设 [N, C, H, W] 或 [N, C]）
+    size_t N = 1, spatial = 1;
+    if (cpu_input.ndim() == 4) {
+        N = cpu_input.dim(0);
+        spatial = cpu_input.dim(2) * cpu_input.dim(3);
+    } else if (cpu_input.ndim() == 3) {
+        N = 1;
+        spatial = cpu_input.dim(1) * cpu_input.dim(2);
+    } else if (cpu_input.ndim() == 2) {
+        N = cpu_input.dim(0);
+        spatial = 1;
+    }
+    const size_t per_chan = N * spatial;
+    const float* x = cpu_input.data();
+
+    // 计算 batch 均值/方差（训练态）或使用 running 统计（推理态）
+    core::aligned_vector<float> use_mean(C), use_var(C);
+    if (training_) {
+        core::aligned_vector<float> batch_mean(C, 0.0f), batch_var(C, 0.0f);
+        for (size_t idx = 0; idx < input_size; ++idx) {
+            size_t c = (idx / spatial) % C;
+            batch_mean[c] += x[idx];
+        }
+        for (size_t c = 0; c < C; ++c) batch_mean[c] /= static_cast<float>(per_chan);
+        for (size_t idx = 0; idx < input_size; ++idx) {
+            size_t c = (idx / spatial) % C;
+            float d = x[idx] - batch_mean[c];
+            batch_var[c] += d * d;
+        }
+        for (size_t c = 0; c < C; ++c) batch_var[c] /= static_cast<float>(per_chan);
+        use_mean = batch_mean;
+        use_var = batch_var;
+        // 同步 batch 统计到 CPU 缓存（供 GPU backward 回退时使用）
+        cached_batch_mean_ = batch_mean;
+        cached_batch_var_ = batch_var;
+    } else {
+        use_mean = running_mean_;
+        use_var = running_var_;
+    }
+
+    // 重建 cached_xhat_ 和 cached_inv_std_
+    cached_xhat_ = Tensor(cpu_input.shape());
+    cached_inv_std_.resize(C);
+    float* xhat = cached_xhat_.data();
+    for (size_t c = 0; c < C; ++c) {
+        float inv_std = 1.0f / std::sqrt(use_var[c] + eps_);
+        cached_inv_std_[c] = inv_std;
+        float mc = use_mean[c];
+        for (size_t idx = 0; idx < input_size; ++idx) {
+            if ((idx / spatial) % C != c) continue;
+            xhat[idx] = (x[idx] - mc) * inv_std;
+        }
+    }
+
+    return true;
 }
 
 } // namespace AI::neural_network::operators
