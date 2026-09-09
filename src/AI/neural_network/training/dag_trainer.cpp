@@ -120,6 +120,35 @@ mylib::result<void> DAGTrainer::build(const NetworkConfig& config,
         }
     }
 
+    // 0.5 若 detect_head 仍为 num_classes<=0（无数据集或数据集非 DetectDataset），移除 detect_head
+    {
+        auto it = resolved_config.operators.begin();
+        while (it != resolved_config.operators.end()) {
+            if (it->type == "detect_head") {
+                auto nc_it = it->params.find("num_classes");
+                if (nc_it != it->params.end()) {
+                    int nc = -1;
+                    if (auto* p = std::any_cast<int>(&nc_it->second)) nc = *p;
+                    else if (auto* p = std::any_cast<double>(&nc_it->second)) nc = static_cast<int>(*p);
+                    if (nc <= 0) {
+                        print(MES::_war, "DAGTrainer: detect_head num_classes={} 无法解析，移除该算子", nc);
+                        // 移除相关 connections
+                        auto conn_it = resolved_config.connections.begin();
+                        while (conn_it != resolved_config.connections.end()) {
+                            if (conn_it->from == it->name || conn_it->to == it->name)
+                                conn_it = resolved_config.connections.erase(conn_it);
+                            else
+                                ++conn_it;
+                        }
+                        it = resolved_config.operators.erase(it);
+                        continue;
+                    }
+                }
+            }
+            ++it;
+        }
+    }
+
     // 1. 调用 DAGBuilder::build 创建 DAG
     auto dag_result = runtime::DAGBuilder::build(resolved_config);
     if (!dag_result.ok()) {
