@@ -149,6 +149,7 @@ DEBUG_TEST_F(yolov8_real_train_fixture, train_1_epoch) {
     train_cfg.val_conf = 0.25f;
     train_cfg.test_on_finish = true;
     train_cfg.test_samples = 0;
+    train_cfg.model_name = "yolov8-test";
 
     print(MES::_inf, "开始 YOLOv8n 30 轮训练（warmup=3, cosine, lr={}→{}）...",
         train_cfg.warmup_lr, train_cfg.final_lr);
