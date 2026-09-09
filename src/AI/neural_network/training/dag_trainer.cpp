@@ -32,10 +32,10 @@
 // GPU 算子基类：用于 dynamic_cast 下发计算设备（gpu::GpuOperator）
 #include "AI/neural_network/gpu/gpu_operator.h"
 #include "message/print.hpp"
-#include "AI/neural_network/data/detect_dataset.h"
 #include "AI/neural_network/data/batch_visualizer.h"
 #include "AI/neural_network/registry/dataset_registry.h"
 #include "AI/neural_network/inference/post_processor.h"
+#include "AI/neural_network/models/model_manager.h"
 
 #ifdef USE_OPENCV
 #include <opencv2/highgui.hpp>
@@ -752,16 +752,17 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
                 // 可视化：绑死 image（检测）数据集，其余类型安全跳过
                 if (auto* dds = dynamic_cast<const data::DetectDataset*>(&dataset)) {
-                    // 确定保存路径
+                    // 确定保存路径：优先用户指定，其次用 ModelManager 标准路径
                     std::string save_dir = cfg.vis_dir;
                     if (save_dir.empty()) {
-                        auto ds_root = std::filesystem::path(config_.dataset.path).parent_path().parent_path();
-                        save_dir = (ds_root / "vis").string();
+                        ModelManager mgr;
+                        std::string mname = cfg.model_name.empty() ? config_.name : cfg.model_name;
+                        save_dir = mgr.get_validation_dir(mname, epoch + 1).string();
                     }
                     std::filesystem::create_directories(save_dir);
                     std::string save_path = save_dir + "/val_epoch_" + std::to_string(epoch + 1);
 
-                    run_inference_vis_(*dds, val_idx, cfg.val_conf, save_path, "val", epoch + 1);
+                    run_inference_vis_(*dds, val_idx, cfg.val_conf, save_path, "", 0);
                 }
             }
         }
@@ -831,12 +832,14 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             if (auto* dds = dynamic_cast<const data::DetectDataset*>(&dataset)) {
                 std::string save_dir = cfg.vis_dir;
                 if (save_dir.empty()) {
-                    auto ds_root = std::filesystem::path(config_.dataset.path).parent_path().parent_path();
-                    save_dir = (ds_root / "vis").string();
+                    ModelManager mgr;
+                    std::string mname = cfg.model_name.empty() ? config_.name : cfg.model_name;
+                    // test 结果保存到模型根目录
+                    save_dir = mgr.get_model_dir(mname).string();
                 }
                 std::filesystem::create_directories(save_dir);
                 std::string save_path = save_dir + "/test_final";
-                run_inference_vis_(*dds, test_idx, cfg.test_conf, save_path, "test", 0);
+                run_inference_vis_(*dds, test_idx, cfg.test_conf, save_path, "", 0);
             }
         }
     }
@@ -1157,7 +1160,9 @@ void DAGTrainer::run_inference_vis_(
         int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
         auto canvas = data::draw_inference_preview(all_inputs, all_targets, all_dets, img_size, 1024);
         if (!canvas.empty()) {
-            std::string path = save_path_prefix + "_" + split_name + ".png";
+            std::string path = save_path_prefix;
+            if (!split_name.empty()) path += "_" + split_name;
+            path += ".png";
 #ifdef USE_OPENCV
             cv::imwrite(path, canvas);
             print(MES::_inf, "DAGTrainer: 推理可视化已保存: {}", path);
