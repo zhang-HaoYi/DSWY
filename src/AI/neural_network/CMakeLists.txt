@@ -68,7 +68,7 @@ set(AI_NEURAL_NETWORK_SOURCES
 mylib_add_library(
     NAME ai_neural_network
     TYPE STATIC
-    DEPENDS message config file network runtime rhi
+    DEPENDS message config file network runtime rhi ai_network
     SOURCES ${AI_NEURAL_NETWORK_SOURCES} ${AI_NN_CORE_SOURCES} ${AI_NN_RUNTIME_SOURCES} ${NN_VERSIONING_SOURCES}
 )
 
