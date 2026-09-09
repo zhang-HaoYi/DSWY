@@ -107,21 +107,12 @@ mylib::result<void> DAGTrainer::build(const NetworkConfig& config,
                 if (op.type == "detect_head") {
                     auto it = op.params.find("num_classes");
                     if (it != op.params.end()) {
-                        bool needs_resolve = false;
-                        // 检查是否为 string "auto"
-                        if (auto* s = std::any_cast<std::string>(&it->second)) {
-                            needs_resolve = (*s == "auto");
-                        }
-                        // nc=-1 意为 auto：兼容 int / double 两种存储类型（JSON 整数存 int）
+                        // nc=-1 意为 auto：统一用 int(-1) 表达
                         if (auto* i = std::any_cast<int>(&it->second)) {
-                            needs_resolve = (*i == -1);
-                        }
-                        if (auto* d = std::any_cast<double>(&it->second)) {
-                            needs_resolve = (*d == -1.0);
-                        }
-                        if (needs_resolve) {
-                            it->second = actual_nc;
-                            print(MES::_inf, "DAGTrainer: num_classes 'auto' → {} (从数据集推断)", actual_nc);
+                            if (*i == -1) {
+                                it->second = actual_nc;
+                                print(MES::_inf, "DAGTrainer: num_classes 'auto' → {} (从数据集推断)", actual_nc);
+                            }
                         }
                     }
                 }
@@ -240,6 +231,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     // 说明：算子树已在 build() 中构建完毕，此处位于训练循环之前，每轮 run() 下发一次，
     //       保证 run(cfg) 因 num_classes 重建 DAG 后仍生效。仅设置目标设备，
     //       不改动任何 forward()/backward() 调用，CPU 训练行为完全不变。
+    device_ = cfg.device;
     for (auto& op : operators) {
         if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
             gop->set_compute_device(cfg.device);
@@ -814,7 +806,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
 // ==============================================================================
 // DAGTrainer::forward_impl_ — 纯推理前向（no_grad），供 val/test loss 评估复用
-// 与 run() 中 forward_once / run_inference_vis_ 内联逻辑等价，但作为成员方法可复用
+// 与 run() 中 forward_once 逻辑等价，但作为成员方法可复用
+// GPU 路由：复用 forward_once 的 device-aware 路由（store_compute + 单输入后层自管理 + 多输入 get_as_cpu）
 // ==============================================================================
 bool DAGTrainer::forward_impl_(const Tensor& input_4d, std::string& out_last) {
     auto& ops = dag_state_->dag->operators;
@@ -822,31 +815,105 @@ bool DAGTrainer::forward_impl_(const Tensor& input_4d, std::string& out_last) {
         dag_state_->dag->router.clear();
         dag_state_->grad_router.clear();
     }
+
+    const bool use_gpu = (device_ == compute::compute_device::RHI);
+
+    // 命令批录：开始批次录制（device=RHI 时）
+    if (use_gpu) {
+        auto& ctx = compute::compute_context::instance();
+        if (ctx.available() && ctx.dispatcher()) {
+            ctx.dispatcher()->begin_batch();
+        }
+    }
+
     for (size_t oi = 0; oi < ops.size(); ++oi) {
         const std::string& op_name = dag_state_->dag->operator_names[oi];
         auto& op = ops[oi];
         auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
-        Tensor fwd_input;
-        if (deps.empty()) {
-            fwd_input = input_4d;
-        } else if (deps.size() == 1) {
-            if (!dag_state_->dag->router.has(deps[0])) return false;
-            fwd_input = dag_state_->dag->router.get(deps[0]);
-        } else {
+
+        // 多输入算子：暂走 CPU forward_multi（GPU 多输入路由待后续）
+        if (deps.size() > 1) {
             std::vector<Tensor> multi_inputs;
             for (auto& d : deps) {
-                if (!dag_state_->dag->router.has(d)) return false;
-                multi_inputs.push_back(dag_state_->dag->router.get(d));
+                if (!dag_state_->dag->router.has(d)) {
+                    return false;
+                }
+                multi_inputs.push_back(dag_state_->dag->router.get_as_cpu(d));
             }
             auto r = op->forward_multi(multi_inputs);
             if (!r.ok()) return false;
             dag_state_->dag->router.store(op_name, r.value());
             continue;
         }
-        auto fwd = op->forward(fwd_input);
-        if (!fwd.ok()) return false;
-        dag_state_->dag->router.store(op_name, fwd.value());
+
+        // 单输入算子
+        if (deps.empty()) {
+            // source 算子：使用初始输入
+            // GPU 路径：最少传输
+            if (use_gpu && op->supports_gpu()) {
+                auto ci = gpu::ComputeInput::from_cpu(input_4d, LayoutKind::image);
+                auto fwd_r = op->forward_device(ci);
+                if (fwd_r.ok()) {
+                    // GPU 成功：存储 ComputeOutput（保持 GPU 数据，不下载）
+                    dag_state_->dag->router.store_compute(op_name, fwd_r.value());
+                    continue;
+                }
+                // GPU 失败 → 回退 CPU
+            }
+            auto fwd = op->forward(input_4d);
+            if (!fwd.ok()) return false;
+            dag_state_->dag->router.store(op_name, fwd.value());
+        } else {
+            // 非 source 算子：从 router 获取输入
+            const std::string& dep_name = deps[0];
+            if (!dag_state_->dag->router.has(dep_name)) {
+                return false;
+            }
+
+            // GPU 路径：最少传输
+            if (use_gpu && op->supports_gpu()) {
+                // 构造 ComputeInput：优先复用前层 GPU 数据（零传输）
+                gpu::ComputeInput ci;
+                if (dag_state_->dag->router.has_compute(dep_name)) {
+                    const auto& prev_co = dag_state_->dag->router.get_compute(dep_name);
+                    if (prev_co.has_gpu()) {
+                        // 前层 GPU → 本层 GPU：零传输
+                        ci = gpu::ComputeInput::from_gpu(prev_co.gpu, prev_co.layout);
+                    } else {
+                        // 前层 CPU → 本层 GPU：本层自行上传（1 次）
+                        ci = gpu::ComputeInput::from_cpu(prev_co.cpu, prev_co.layout);
+                    }
+                } else {
+                    // 前层只有 CPU 数据 → 本层自行上传（1 次）
+                    ci = gpu::ComputeInput::from_cpu(
+                        dag_state_->dag->router.get(dep_name), LayoutKind::image);
+                }
+
+                auto fwd_r = op->forward_device(ci);
+                if (fwd_r.ok()) {
+                    // GPU 成功：存储 ComputeOutput（保持 GPU 数据，不下载）
+                    dag_state_->dag->router.store_compute(op_name, fwd_r.value());
+                    continue;
+                }
+                // GPU 失败 → 回退 CPU
+            }
+
+            // CPU 路径：获取 CPU 数据（如果前层是 GPU 则下载）
+            Tensor fwd_input = dag_state_->dag->router.get_as_cpu(dep_name);
+            auto fwd = op->forward(fwd_input);
+            if (!fwd.ok()) return false;
+            dag_state_->dag->router.store(op_name, fwd.value());
+        }
     }
+
+    // 命令批录：提交批次（device=RHI 时一次同步）
+    if (use_gpu) {
+        auto& ctx = compute::compute_context::instance();
+        if (ctx.available() && ctx.dispatcher()) {
+            ctx.dispatcher()->end_batch_submit();
+        }
+    }
+
     out_last = dag_state_->dag->operator_names.back();
     return dag_state_->dag->router.has(out_last);
 }
@@ -875,7 +942,7 @@ mylib::result<float> DAGTrainer::evaluate_loss(
 
         std::string last_name;
         if (!forward_impl_(input_4d, last_name)) continue;
-        const Tensor& raw = dag_state_->dag->router.get(last_name);
+        const Tensor raw = dag_state_->dag->router.get_as_cpu(last_name);
 
         // pred/target 维度对齐（与 run() 训练循环口径一致）
         Tensor pred = raw;
@@ -935,23 +1002,15 @@ mylib::result<TrainResult> DAGTrainer::run(const TrainConfig& cfg) {
                 if (op.type == "detect_head") {
                     auto it = op.params.find("num_classes");
                     if (it != op.params.end()) {
-                        bool auto_nc = false;
-                        if (auto* s = std::any_cast<std::string>(&it->second)) {
-                            auto_nc = (*s == "auto");
-                        }
-                        // nc=-1 意为 auto：兼容 int / double 两种存储类型
+                        // nc=-1 意为 auto：统一用 int(-1) 表达
                         if (auto* i = std::any_cast<int>(&it->second)) {
-                            auto_nc = (*i == -1);
-                        }
-                        if (auto* d = std::any_cast<double>(&it->second)) {
-                            auto_nc = (*d == -1.0);
-                        }
-                        if (auto_nc) {
-                            it->second = actual_nc;
-                            needs_rebuild = true;
-                            print(MES::_inf,
-                                  "DAGTrainer: num_classes 'auto' → {} (从数据集推断)",
-                                  actual_nc);
+                            if (*i == -1) {
+                                it->second = actual_nc;
+                                needs_rebuild = true;
+                                print(MES::_inf,
+                                      "DAGTrainer: num_classes 'auto' → {} (从数据集推断)",
+                                      actual_nc);
+                            }
                         }
                     }
                 }
@@ -985,39 +1044,9 @@ void DAGTrainer::run_inference_vis_(
 {
     auto& ops = dag_state_->dag->operators;
 
-    // 内联前向逻辑（与 run() 中 forward_once 等价，但在成员函数中独立实现）
+    // 内联前向逻辑：复用 forward_impl_（含 GPU 路由，与 run() 中 forward_once 等价）
     auto forward_once_impl = [&](const Tensor& input_4d, std::string& out_last) -> bool {
-        if (!inference_mode_) {
-            dag_state_->dag->router.clear();
-            dag_state_->grad_router.clear();
-        }
-        for (size_t oi = 0; oi < ops.size(); ++oi) {
-            const std::string& op_name = dag_state_->dag->operator_names[oi];
-            auto& op = ops[oi];
-            auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
-            Tensor fwd_input;
-            if (deps.empty()) {
-                fwd_input = input_4d;
-            } else if (deps.size() == 1) {
-                if (!dag_state_->dag->router.has(deps[0])) return false;
-                fwd_input = dag_state_->dag->router.get(deps[0]);
-            } else {
-                std::vector<Tensor> multi_inputs;
-                for (auto& d : deps) {
-                    if (!dag_state_->dag->router.has(d)) return false;
-                    multi_inputs.push_back(dag_state_->dag->router.get(d));
-                }
-                auto r = op->forward_multi(multi_inputs);
-                if (!r.ok()) return false;
-                dag_state_->dag->router.store(op_name, r.value());
-                continue;
-            }
-            auto fwd = op->forward(fwd_input);
-            if (!fwd.ok()) return false;
-            dag_state_->dag->router.store(op_name, fwd.value());
-        }
-        out_last = dag_state_->dag->operator_names.back();
-        return dag_state_->dag->router.has(out_last);
+        return forward_impl_(input_4d, out_last);
     };
 
     // 构造 PostProcessConfig
@@ -1041,12 +1070,12 @@ void DAGTrainer::run_inference_vis_(
         std::string last_name;
         if (!forward_once_impl(input_4d, last_name)) continue;
 
-        const Tensor& raw = dag_state_->dag->router.get(last_name);
+        const Tensor raw = dag_state_->dag->router.get_as_cpu(last_name);
 
         // 填充 detect 元数据
         auto get_tensor = [&](const std::string& name, Tensor& t) -> bool {
             if (!dag_state_->dag->router.has(name)) return false;
-            t = dag_state_->dag->router.get(name);
+            t = dag_state_->dag->router.get_as_cpu(name);
             return true;
         };
         pcfg.batch_size = 1;

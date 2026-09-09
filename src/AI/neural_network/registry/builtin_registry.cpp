@@ -62,6 +62,9 @@ void ensure_built_in_registered() {
         OperatorRegistry::register_operator("silu",
             []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::SiluOperator>(); },
             LayoutKind::image);
+        OperatorRegistry::register_operator("leaky_relu",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::ActivationOperator>(operators::ActivationType::LEAKY_RELU); },
+            LayoutKind::image);
         OperatorRegistry::register_operator("max_pool2d",
             []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::MaxPoolOperator>(); },
             LayoutKind::image);

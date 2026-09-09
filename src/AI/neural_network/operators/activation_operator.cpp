@@ -76,6 +76,19 @@ mylib::result<Tensor> ActivationOperator::backward(const Tensor& grad_output) {
 
 std::string ActivationOperator::type() const { return "activation"; }
 
+// P2-6：从 config 读取参数（如 negative_slope）
+mylib::result<void> ActivationOperator::setup(const OperatorConfig& config) {
+    auto it = config.params.find("negative_slope");
+    if (it != config.params.end()) {
+        try {
+            if (auto* p = std::any_cast<float>(&it->second))  negative_slope_ = *p;
+            else if (auto* p = std::any_cast<double>(&it->second)) negative_slope_ = static_cast<float>(*p);
+            else if (auto* p = std::any_cast<int>(&it->second))   negative_slope_ = static_cast<float>(*p);
+        } catch (...) {}
+    }
+    return mylib::result<void>::success();
+}
+
 // ── GPU 快路径（样板：首批热点算子）──
 bool ActivationOperator::gpu_kernel_supported() const {
     return true;

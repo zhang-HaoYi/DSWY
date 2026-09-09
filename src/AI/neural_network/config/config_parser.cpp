@@ -108,23 +108,6 @@ static mylib::result<NetworkConfig> json_to_config(const nlohmann::json& j) {
         }
     }
 
-    // training（可选）：训练配置（epochs / batch_size / learning_rate / optimizer 等）
-    if (j.contains("training") && j["training"].is_object()) {
-        for (auto& [key, val] : j["training"].items()) {
-            if (val.is_number_integer()) {
-                config.training[key] = val.get<int>();
-            } else if (val.is_number_unsigned()) {
-                config.training[key] = static_cast<int>(val.get<uint64_t>());
-            } else if (val.is_number_float()) {
-                config.training[key] = val.get<double>();
-            } else if (val.is_string()) {
-                config.training[key] = val.get<std::string>();
-            } else if (val.is_boolean()) {
-                config.training[key] = val.get<bool>();
-            }
-        }
-    }
-
     // dataset（可选）：数据集配置（type / fallback / path / images_dir 等）
     if (j.contains("dataset") && j["dataset"].is_object()) {
         const auto& ds_json = j["dataset"];
@@ -279,6 +262,15 @@ mylib::result<void> ConfigParser::validate(const NetworkConfig& config) {
             return mylib::result<void>::failure(
                 mylib::error_code::invalid_argument,
                 "连接引用的目标节点不存在: " + conn.to + "。" + build_available_names());
+        }
+
+        // 检查 input_index 合法性：非 -1 时必须 >= 0
+        if (conn.input_index != -1 && conn.input_index < 0) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "连接 input_index 非法: " + conn.from + " → " + conn.to
+                + "，input_index=" + std::to_string(conn.input_index)
+                + "（非 -1 时必须 >= 0）");
         }
     }
 

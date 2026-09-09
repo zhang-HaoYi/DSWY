@@ -23,6 +23,7 @@
 #include "AI/neural_network/operators/detect_head_operator.h"
 #include "AI/neural_network/operators/concat_operator.h"
 #include "AI/neural_network/operators/conv_bn_silu_operator.h"
+#include "AI/neural_network/operators/activation_operator.h"
 
 #include "message/print.hpp"  // LOG_WARN
 
@@ -71,7 +72,10 @@ mylib::result<void> try_setup_operator(
     if (auto* cbs = dynamic_cast<operators::ConvBnSiLUOperator*>(op.get())) {
         return cbs->setup(config);
     }
-    // Silu, Concat, Upsample, Pooling, Activation 等无需 setup
+    if (auto* act = dynamic_cast<operators::ActivationOperator*>(op.get())) {
+        return act->setup(config);
+    }
+    // Silu, Concat, Upsample, Pooling 等无需 setup
     return mylib::result<void>::success();
 }
 

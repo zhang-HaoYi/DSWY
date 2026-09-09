@@ -40,6 +40,9 @@ public:
     // 获取算子类型
     std::string type() const override;
 
+    // P2-6：从 config 读取参数（如 negative_slope）
+    mylib::result<void> setup(const OperatorConfig& config);
+
     // 参数初始化（无参数，直接成功）
     mylib::result<void> init_params(std::mt19937& /*rng*/) override {
         return mylib::result<void>::success();
@@ -60,6 +63,8 @@ protected:
 
 private:
     ActivationType activation_type_;
+    // P2-6：LeakyReLU 负斜率（可选配置，默认 0.01）
+    float negative_slope_ = 0.01f;
     std::vector<Parameter*> parameters_;  // 空参数列表
     Tensor cached_input_;                 // 缓存前向输入，供反向求导
 };

@@ -285,8 +285,12 @@ Tensor C2fOperator::cat_along_channels(const std::vector<Tensor>& tensors) {
 
 void C2fOperator::sanitize_grad(Tensor& g) {
     float* d = g.data();
+    size_t count = 0;
     for (size_t i = 0; i < g.size(); ++i) {
-        if (!std::isfinite(d[i])) d[i] = 0.0f;
+        if (!std::isfinite(d[i])) { d[i] = 0.0f; ++count; }
+    }
+    if (count > 0) {
+        print(MES::_war, "C2fOperator::sanitize_grad: 梯度中存在 {} 个 NaN/inf，已置零", count);
     }
 }
 
