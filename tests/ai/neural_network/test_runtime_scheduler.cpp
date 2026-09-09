@@ -381,6 +381,144 @@ DEBUG_TEST_F(runtime_scheduler_fixture, dag_invalid_dependency_reports_error) {
 }
 
 // ==============================================================================
+// DAG 环检测测试
+// ==============================================================================
+
+DEBUG_TEST_F(runtime_scheduler_fixture, dag_cycle_detection_two_node) {
+    runtime::RuntimeScheduler scheduler;
+    scheduler.init(runtime::ExecutionMode::CPU_DAG, 4);
+
+    // 两节点环：0 → 1 → 0
+    auto n0 = std::make_shared<runtime::DAGNode>();
+    n0->add_dependency(1);
+    n0->set_num_subtasks(1);
+
+    auto n1 = std::make_shared<runtime::DAGNode>();
+    n1->add_dependency(0);
+    n1->set_num_subtasks(1);
+
+    scheduler.add_node(n0);
+    scheduler.add_node(n1);
+
+    BasicNetwork net("test", "1");
+    Tensor input;
+    scheduler.forward(net, input);
+
+    // 环应被检测到，last_error 非空
+    DEBUG_EXPECT_FALSE(scheduler.last_error().empty());
+}
+
+DEBUG_TEST_F(runtime_scheduler_fixture, dag_cycle_detection_three_node) {
+    runtime::RuntimeScheduler scheduler;
+    scheduler.init(runtime::ExecutionMode::CPU_DAG, 4);
+
+    // 三节点环：0 → 1 → 2 → 0
+    auto n0 = std::make_shared<runtime::DAGNode>();
+    n0->add_dependency(2);
+    n0->set_num_subtasks(1);
+
+    auto n1 = std::make_shared<runtime::DAGNode>();
+    n1->add_dependency(0);
+    n1->set_num_subtasks(1);
+
+    auto n2 = std::make_shared<runtime::DAGNode>();
+    n2->add_dependency(1);
+    n2->set_num_subtasks(1);
+
+    scheduler.add_node(n0);
+    scheduler.add_node(n1);
+    scheduler.add_node(n2);
+
+    BasicNetwork net("test", "1");
+    Tensor input;
+    scheduler.forward(net, input);
+
+    DEBUG_EXPECT_FALSE(scheduler.last_error().empty());
+}
+
+DEBUG_TEST_F(runtime_scheduler_fixture, dag_cycle_detection_partial_cycle) {
+    runtime::RuntimeScheduler scheduler;
+    scheduler.init(runtime::ExecutionMode::CPU_DAG, 4);
+
+    // 部分节点有环：0 → 1 → 2 → 1（环），3 依赖 0（无环但不可达）
+    auto n0 = std::make_shared<runtime::DAGNode>();
+    n0->set_num_subtasks(1);
+
+    auto n1 = std::make_shared<runtime::DAGNode>();
+    n1->add_dependency(0);
+    n1->add_dependency(2);  // 2→1 形成环
+    n1->set_num_subtasks(1);
+
+    auto n2 = std::make_shared<runtime::DAGNode>();
+    n2->add_dependency(1);
+    n2->set_num_subtasks(1);
+
+    auto n3 = std::make_shared<runtime::DAGNode>();
+    n3->add_dependency(0);
+    n3->set_num_subtasks(1);
+
+    scheduler.add_node(n0);
+    scheduler.add_node(n1);
+    scheduler.add_node(n2);
+    scheduler.add_node(n3);
+
+    BasicNetwork net("test", "1");
+    Tensor input;
+    scheduler.forward(net, input);
+
+    DEBUG_EXPECT_FALSE(scheduler.last_error().empty());
+}
+
+DEBUG_TEST_F(runtime_scheduler_fixture, dag_cycle_detection_build_dag) {
+    runtime::RuntimeScheduler scheduler;
+    scheduler.init(runtime::ExecutionMode::CPU_DAG, 4);
+
+    // 两节点环通过 build_dag 路径检测
+    auto n0 = std::make_shared<runtime::DAGNode>();
+    n0->add_dependency(1);
+
+    auto n1 = std::make_shared<runtime::DAGNode>();
+    n1->add_dependency(0);
+
+    scheduler.add_node(n0);
+    scheduler.add_node(n1);
+
+    BasicNetwork net("test", "1");
+    scheduler.build_dag(net);
+
+    // build_dag 应检测到环并记录 last_error
+    DEBUG_EXPECT_FALSE(scheduler.last_error().empty());
+}
+
+DEBUG_TEST_F(runtime_scheduler_fixture, dag_cycle_detection_gpu_serial) {
+    runtime::RuntimeScheduler scheduler;
+    scheduler.init(runtime::ExecutionMode::GPU_SERIAL, 2);
+
+    // 三节点环在 GPU_SERIAL 模式下也应被检测
+    auto n0 = std::make_shared<runtime::DAGNode>();
+    n0->add_dependency(2);
+    n0->set_num_subtasks(1);
+
+    auto n1 = std::make_shared<runtime::DAGNode>();
+    n1->add_dependency(0);
+    n1->set_num_subtasks(1);
+
+    auto n2 = std::make_shared<runtime::DAGNode>();
+    n2->add_dependency(1);
+    n2->set_num_subtasks(1);
+
+    scheduler.add_node(n0);
+    scheduler.add_node(n1);
+    scheduler.add_node(n2);
+
+    BasicNetwork net("test", "1");
+    Tensor input;
+    scheduler.forward(net, input);
+
+    DEBUG_EXPECT_FALSE(scheduler.last_error().empty());
+}
+
+// ==============================================================================
 // main 入口
 // ==============================================================================
 

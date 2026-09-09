@@ -118,6 +118,36 @@ std::shared_ptr<RuntimeScheduler::scheduler_state> RuntimeScheduler::compile_gra
         }
     }
 
+    // ── Kahn 环检测 ──
+    // 复制入度表，将所有入度为 0 的节点入队，逐步移除边，
+    // 若最终处理的节点数 < 总节点数，则存在环。
+    std::vector<std::size_t> indegree = st->prereq;
+    std::queue<int> q;
+    for (size_t i = 0; i < n; ++i) {
+        if (indegree[i] == 0) {
+            q.push(static_cast<int>(i));
+        }
+    }
+
+    std::size_t visited = 0;
+    while (!q.empty()) {
+        int cur = q.front();
+        q.pop();
+        ++visited;
+        for (int downstream : st->dependents[static_cast<size_t>(cur)]) {
+            if (--indegree[static_cast<size_t>(downstream)] == 0) {
+                q.push(downstream);
+            }
+        }
+    }
+
+    if (visited < n) {
+        set_error("DAG 存在环，无法编译依赖图（" +
+                  std::to_string(visited) + "/" + std::to_string(n) +
+                  " 个节点可被调度）");
+        return nullptr;
+    }
+
     return st;
 }
 
@@ -325,7 +355,7 @@ void RuntimeScheduler::execute_serial() {
         return;
     }
 
-    // Kahn 拓扑排序（prereq 增删均在调用线程，无并发）
+    // Kahn 拓扑排序（compile_graph 已保证无环，此处仅排序）
     const size_t n = st->nodes.size();
     std::vector<std::size_t> cur = st->prereq;
     std::vector<char> done(n, 0);
@@ -340,6 +370,7 @@ void RuntimeScheduler::execute_serial() {
             }
         }
         if (pick < 0) {
+            // 防御性检查：compile_graph 已保证无环，此分支理论上不可达
             set_error("DAG 存在环，无法进行拓扑排序");
             print(MES::_err, "<RuntimeScheduler> 串行执行失败：DAG 存在环");
             return;
