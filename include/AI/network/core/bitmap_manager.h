@@ -8,6 +8,7 @@
 #include <vector>
 #include <atomic>
 #include <cstddef>
+#include <mutex>
 
 namespace AI {
 namespace network {
@@ -65,6 +66,7 @@ private:
 
     // 滑动窗口（仅用于削减决策，恢复仍用瞬时值）
     static constexpr size_t WINDOW_SIZE = 5;
+    mutable std::mutex window_mutex_;                       // 保护滑动窗口状态
     mutable size_t pending_history_[WINDOW_SIZE] = {};
     mutable size_t history_index_ = 0;
     mutable size_t history_sum_ = 0;

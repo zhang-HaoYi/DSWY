@@ -10,6 +10,7 @@
 #include "AI/neural_network/runtime/runtime_scheduler.h"
 #include "AI/neural_network/core/cpu_dispatch.h"
 #include "AI/neural_network/core/gemm.h"
+#include "AI/network/core/bitmap_manager.h"
 #include "thread/pool.hpp"
 
 #include <queue>
@@ -34,6 +35,9 @@ struct RuntimeScheduler::scheduler_state {
     std::vector<std::vector<int>> dependents;         // 反向依赖（index 完成 -> 通知 dependents）
     std::mutex ready_mutex;                           // ready 队列保护（提交在锁外进行，防重入死锁）
     std::priority_queue<std::pair<int, int>> ready;   // (weight, index) 权重大者优先
+
+    // 位图管理器快照（从 RuntimeScheduler::bitmap_ 复制，供 static 回调访问）
+    AI::network::core::bitmap_manager* bitmap = nullptr;
 
     // wait() 完成同步（static 回调经本状态访问，避免依赖调度器实例）
     std::atomic<int> pending_nodes{0};                // 尚未完成的节点数（归零表示全部完成）
@@ -185,6 +189,13 @@ void RuntimeScheduler::submit_node(std::shared_ptr<scheduler_state> st, int inde
     int eff = node->num_subtasks();
     if (eff < 0) eff = 0;
 
+    // 位图感知：当 bitmap_manager 可用时，动态计算子任务数以适配当前系统负载
+    // （仅在原值 > 0 时覆盖，零子任务节点不受影响）
+    if (eff > 0 && st->bitmap) {
+        eff = st->bitmap->decide_subtask_count(eff);
+        if (eff < 1) eff = 1;
+    }
+
     if (eff > 0) {
         // inter-op：prepare + 分发 intra-op 子任务（每个子任务写不相交的切片区间）
         thread::get_pool().submit_lightweight([st, index, eff]() {
@@ -313,6 +324,8 @@ void RuntimeScheduler::execute() {
     }
     // 记录本次执行状态（供 wait() 等待完成）
     st_ = st;
+    // 传播位图管理器到调度状态（供 static submit_node 动态计算子任务数）
+    st->bitmap = bitmap_;
 
     // 复位完成计数，收集根节点（prereq==0），锁内取出、锁外提交
     st->pending_nodes.store(0, std::memory_order_release);

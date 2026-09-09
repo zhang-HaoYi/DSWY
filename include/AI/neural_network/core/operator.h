@@ -103,6 +103,38 @@ public:
     // 获取算子声明的布局类型（默认 image；LLM 算子 override 为 sequence）
     virtual LayoutKind layout() const { return LayoutKind::image; }
 
+    // 算子接受的输入布局列表（默认仅自身 layout，即只接受同布局）。
+    // CNN 算子保持默认（image）；Attention 返回 { sequence } 锚定序列布局。
+    virtual std::vector<LayoutKind> accepted_input_layouts() const {
+        return { layout() };
+    }
+
+    // ── 运行期布局断言 ──
+    // 在算子 forward 入口调用，校验输入张量的 layout() 与算子声明的 accepted_input_layouts()
+    // 是否兼容。不兼容则返回 failure，避免静默在错误布局上执行计算。
+    mylib::result<void> check_layout(const Tensor& input) const {
+        LayoutKind input_layout = input.layout();
+        auto accepted = accepted_input_layouts();
+        for (auto lk : accepted) {
+            if (lk == input_layout) {
+                return mylib::result<void>::success();
+            }
+        }
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            std::string(type()) + "::forward: 输入布局为 "
+            + layout_name(input_layout) + "，但算子期望 "
+            + layout_name(layout()) + "（接受的布局: ["
+            + [&accepted]() {
+                std::string s;
+                for (size_t i = 0; i < accepted.size(); ++i) {
+                    if (i > 0) s += ", ";
+                    s += layout_name(accepted[i]);
+                }
+                return s;
+            }() + "]）");
+    }
+
     // 设置训练/推理模式（BatchNormOperator override 切换统计模式；默认空实现）
     virtual void set_training(bool /*training*/) {}
 

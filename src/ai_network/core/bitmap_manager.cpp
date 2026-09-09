@@ -18,6 +18,14 @@ void bitmap_manager::init(size_t core_threads) {
     // 重置计数器
     pending_inter_tasks_.store(0, std::memory_order_relaxed);
     pending_intra_tasks_.store(0, std::memory_order_relaxed);
+
+    // 重置滑动窗口
+    std::lock_guard<std::mutex> lock(window_mutex_);
+    for (size_t i = 0; i < WINDOW_SIZE; ++i) {
+        pending_history_[i] = 0;
+    }
+    history_index_ = 0;
+    history_sum_ = 0;
 }
 
 void bitmap_manager::on_task_completed(task_tag completed_tag) {
@@ -41,7 +49,8 @@ void bitmap_manager::on_task_submitted(task_tag submitted_tag) {
 size_t bitmap_manager::pending_intra_avg() const {
     size_t intra_pending = pending_intra_tasks_.load(std::memory_order_relaxed);
 
-    // 更新滑动窗口
+    // 更新滑动窗口（加锁保护非原子成员）
+    std::lock_guard<std::mutex> lock(window_mutex_);
     history_sum_ -= pending_history_[history_index_];
     pending_history_[history_index_] = intra_pending;
     history_sum_ += intra_pending;

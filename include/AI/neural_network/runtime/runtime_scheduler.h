@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include "dag_node.h"
+#include "AI/network/core/bitmap_manager.h"
 
 namespace AI::neural_network {
 
@@ -100,6 +101,18 @@ public:
     size_t core_threads() const { return core_threads_; }
 
     /**
+     * @brief 设置位图管理器（可选，用于动态子任务数计算）
+     * @param bm 位图管理器指针，传 nullptr 表示禁用位图感知
+     */
+    void set_bitmap(AI::network::core::bitmap_manager* bm) { bitmap_ = bm; }
+
+    /**
+     * @brief 获取位图管理器指针
+     * @return 位图管理器指针（可能为 nullptr）
+     */
+    AI::network::core::bitmap_manager* bitmap() const { return bitmap_; }
+
+    /**
      * @brief 获取DAG节点数量
      * @return DAG节点数量
      */
@@ -140,6 +153,9 @@ private:
     ExecutionMode mode_ = ExecutionMode::CPU_DAG;
     size_t core_threads_ = 0;
     std::vector<std::shared_ptr<DAGNode>> nodes_;
+
+    // 位图管理器（可选，用于动态子任务数计算）
+    AI::network::core::bitmap_manager* bitmap_ = nullptr;
 
     // 记录执行错误（仅记录首个错误，便于定位）
     std::string last_error_;

@@ -10,6 +10,7 @@
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/operators/conv2d_operator.h"
 #include "AI/neural_network/operators/dense_operator.h"
+#include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/activation_operator.h"
 #include "AI/neural_network/operators/silu_operator.h"
 #include "AI/neural_network/operators/pooling_operator.h"
@@ -727,6 +728,46 @@ DEBUG_TEST_F(operators_fixture, c2f_registry_creation) {
     DEBUG_EXPECT_TRUE(result.ok());
     DEBUG_EXPECT_TRUE(result.value() != nullptr);
     DEBUG_EXPECT_STREQ(result.value()->type().c_str(), "c2f");
+}
+
+// ==============================================================================
+// P1-3：运行期布局断言测试
+// ==============================================================================
+
+DEBUG_TEST_F(operators_fixture, check_layout_conv2d_rejects_sequence) {
+    // Conv2dOperator 声明 image 布局，输入 sequence 布局应失败
+    operators::Conv2dOperator op(3, 8, 3, 1, 1);
+    Tensor input({1, 3, 8, 8});
+    input.set_layout(LayoutKind::sequence);  // 标记为 sequence 布局
+    auto result = op.forward(input);
+    DEBUG_EXPECT_TRUE(!result.ok());
+}
+
+DEBUG_TEST_F(operators_fixture, check_layout_dense_rejects_sequence) {
+    // DenseOperator 声明 image 布局，输入 sequence 布局应失败
+    operators::DenseOperator op(4, 8);
+    Tensor input({2, 4});
+    input.set_layout(LayoutKind::sequence);
+    auto result = op.forward(input);
+    DEBUG_EXPECT_TRUE(!result.ok());
+}
+
+DEBUG_TEST_F(operators_fixture, check_layout_batchnorm_rejects_sequence) {
+    // BatchNormOperator 声明 image 布局，输入 sequence 布局应失败
+    operators::BatchNormOperator op(3);
+    Tensor input({1, 3, 4, 4});
+    input.set_layout(LayoutKind::sequence);
+    auto result = op.forward(input);
+    DEBUG_EXPECT_TRUE(!result.ok());
+}
+
+DEBUG_TEST_F(operators_fixture, check_layout_accepts_matching_layout) {
+    // image 算子接受 image 布局（默认）
+    operators::Conv2dOperator op(3, 8, 3, 1, 1);
+    Tensor input({1, 3, 8, 8});
+    // 默认就是 image 布局
+    auto result = op.forward(input);
+    DEBUG_EXPECT_TRUE(result.ok());
 }
 
 // ==============================================================================

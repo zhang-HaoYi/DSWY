@@ -99,6 +99,12 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
             "Conv2dOperator::forward: 算子未配置结构参数");
     }
 
+    // P1-3：运行期布局断言
+    auto layout_check = check_layout(input);
+    if (!layout_check.ok()) {
+        return mylib::result<Tensor>::failure(layout_check.error(), layout_check.message());
+    }
+
     // 输入须为 4D [N,C,H,W]（兼容 3D [C,H,W] 视作 N=1）
     if (input.ndim() != 3 && input.ndim() != 4) {
         return mylib::result<Tensor>::failure(

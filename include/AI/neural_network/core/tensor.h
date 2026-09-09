@@ -22,6 +22,7 @@
 #include <cmath>
 #include "mylib/result.hpp"
 #include "AI/neural_network/core/aligned_allocator.h"
+#include "AI/neural_network/core/layout.h"
 
 namespace AI::neural_network {
 
@@ -289,6 +290,13 @@ private:
     std::vector<size_t> shape_;                    // 维度
     core::aligned_vector<float> data_;             // 数据（动态对齐）
     core::aligned_vector<float> grad_;             // 梯度（动态对齐）
+    LayoutKind layout_ = LayoutKind::image;        // 布局类型（默认 image，供 CPU 链路传播布局信息）
+
+public:
+    // ─── 布局访问 ───
+    // 布局：image（[B,C,H,W]，默认）或 sequence（[B,T,C]）
+    LayoutKind layout() const { return layout_; }
+    void set_layout(LayoutKind lk) { layout_ = lk; }
 };
 
 } // namespace AI::neural_network

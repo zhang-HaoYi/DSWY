@@ -83,6 +83,12 @@ mylib::result<Tensor> DenseOperator::forward(const Tensor& input) {
             "DenseOperator::forward: 算子未配置 in_features/out_features");
     }
 
+    // P1-3：运行期布局断言
+    auto layout_check = check_layout(input);
+    if (!layout_check.ok()) {
+        return mylib::result<Tensor>::failure(layout_check.error(), layout_check.message());
+    }
+
     // 解析输入形状：1D 视作单样本
     size_t batch = 1;
     size_t features = 0;
