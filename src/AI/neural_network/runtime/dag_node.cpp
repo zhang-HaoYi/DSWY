@@ -19,6 +19,18 @@ void DAGNode::set_num_subtasks(int num) {
     num_subtasks_ = num;
 }
 
+int DAGNode::set_subtasks_by_bitmap(uint64_t bitmap) {
+    // Brian Kernighan's popcount：逐位清除最低位 1，计数循环次数
+    int count = 0;
+    uint64_t b = bitmap;
+    while (b) {
+        b &= (b - 1);  // 清除最低位的 1
+        ++count;
+    }
+    num_subtasks_ = count;
+    return count;
+}
+
 void DAGNode::set_weight(int weight) {
     weight_ = weight;
 }

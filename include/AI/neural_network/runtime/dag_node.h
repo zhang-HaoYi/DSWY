@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <vector>
 
@@ -53,6 +54,18 @@ public:
      * @param num 子任务数量
      */
     void set_num_subtasks(int num);
+
+    /**
+     * @brief 根据位图动态设置子任务数量
+     *
+     * 当 bitmap 可用时，num_subtasks 由位图中置位（set bit）的数量动态决策，
+     * 而非静态配置。适用于 intra-op 并行度随运行时可用资源（如空闲线程、
+     * 亲和掩码）变化的场景。
+     *
+     * @param bitmap 位图，每个 set bit 代表一个活跃子任务
+     * @return 实际设置的子任务数量（popcount）
+     */
+    int set_subtasks_by_bitmap(uint64_t bitmap);
 
     /**
      * @brief 设置节点权重
