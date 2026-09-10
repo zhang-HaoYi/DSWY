@@ -1,0 +1,1077 @@
+// dag_trainer.cpp - DAG 训练流水线实现
+//
+// 训练流程：
+// build(): DAGBuilder::build(config) → 算子实例化 + 拓扑排序 → LossRegistry 创建 loss_fn
+//          同时保存 connections 和 name→index 映射，供 run() 做 DAG 拓扑路由
+// run():   创建 Optimizer + LRScheduler → 逐 epoch/batch:
+//          前向：按拓扑序，用 connections 查依赖，从 router 取多输入，forward 存 router
+//          反向：按逆拓扑序，用 connections 查依赖，从 router 取梯度，backward 存 router
+//
+// 设计说明：
+// - 前向/反向完全按 DAG 拓扑执行，支持 skip connection 多输入
+// - TensorRouter 管理各算子的输出张量和梯度张量
+// - 全程 mylib::result，不抛异常
+//
+// 注意：include 顺序很重要 — loss_registry.h 已在 dag_trainer.h 中 include，
+//       在 AI::neural_network::runtime 命名空间被引入之前，确保类型正确解析。
+
+#include "AI/neural_network/training/dag_trainer.h"
+
+// dag_builder.h 定义了 AI::neural_network::runtime 命名空间 + DAGBuilder + DAGBuildResult
+// 必须在 loss_registry.h 之后 include（后者已在 dag_trainer.h 中处理）
+#include "AI/neural_network/runtime/dag_builder.h"
+
+#include "AI/neural_network/training/optimizer.h"
+#include "AI/neural_network/training/lr_scheduler.h"
+#include "AI/neural_network/versioning/checkpoint_io.h"
+
+// ConcatOperator 有多输入接口
+#include "AI/neural_network/operators/concat_operator.h"
+#include "AI/neural_network/operators/detect_head_operator.h"
+// GPU 算子基类：用于 dynamic_cast 下发计算设备（gpu::GpuOperator）
+#include "AI/neural_network/gpu/gpu_operator.h"
+#include "message/print.hpp"
+#include "AI/neural_network/data/detect_dataset.h"
+#include "AI/neural_network/data/batch_visualizer.h"
+#include "AI/neural_network/registry/dataset_registry.h"
+#include "AI/neural_network/inference/post_processor.h"
+
+#ifdef USE_OPENCV
+#include <opencv2/highgui.hpp>
+#endif
+#include "AI/neural_network/loss/yolov8_loss.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cmath>
+#include <random>
+#include <algorithm>
+#include <map>
+#include <filesystem>
+
+namespace AI::neural_network::training {
+
+// ==============================================================================
+// DAGState 定义（PIMPL：DAGBuildResult 在此处完整可见，避免头文件命名空间冲突）
+// ==============================================================================
+struct DAGTrainer::DAGState {
+    std::unique_ptr<runtime::DAGBuildResult> dag;
+    std::vector<Connection> connections;           ///< DAG 连接关系
+    std::map<std::string, int> name_to_index;     ///< 算子名 → 索引映射
+    runtime::TensorRouter grad_router;             ///< 反向传播梯度路由表
+};
+
+// ==============================================================================
+// 辅助：字符串 → OptimizerKind
+// ==============================================================================
+namespace {
+OptimizerKind resolve_optimizer_kind(const std::string& name) {
+    if (name == "adam")  return OptimizerKind::Adam;
+    if (name == "adamw") return OptimizerKind::AdamW;
+    return OptimizerKind::SGD;  // 默认 SGD
+}
+
+LRSchedulerKind resolve_lr_kind(const std::string& name) {
+    if (name == "cosine")      return LRSchedulerKind::Cosine;
+    if (name == "step")        return LRSchedulerKind::Step;
+    if (name == "exponential") return LRSchedulerKind::Exponential;
+    return LRSchedulerKind::None;  // 默认固定学习率
+}
+} // anonymous namespace
+
+// ==============================================================================
+// DAGTrainer 构造 / 析构（需要完整 DAGState 类型）
+// ==============================================================================
+DAGTrainer::DAGTrainer() = default;
+DAGTrainer::~DAGTrainer() = default;
+
+// ==============================================================================
+// DAGTrainer::build
+// ==============================================================================
+mylib::result<void> DAGTrainer::build(const NetworkConfig& config,
+                                      const data::Dataset* dataset) {
+    // 0. 保存原始配置（供 run(cfg) 自动创建数据集 + num_classes 推断）
+    config_ = config;
+    NetworkConfig resolved_config = config;
+    if (dataset) {
+        // 尝试从 dataset 获取 num_classes（通过 dynamic_cast）
+        if (auto* detect_ds = dynamic_cast<const data::DetectDataset*>(dataset)) {
+            int actual_nc = detect_ds->num_classes();
+            if (actual_nc <= 0) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "DAGTrainer::build: 数据集类别数为 0");
+            }
+            // 遍历算子配置，替换 detect_head 的 num_classes="auto" → 实际值
+            for (auto& op : resolved_config.operators) {
+                if (op.type == "detect_head") {
+                    auto it = op.params.find("num_classes");
+                    if (it != op.params.end()) {
+                        // nc=-1 意为 auto：统一用 int(-1) 表达
+                        if (auto* i = std::any_cast<int>(&it->second)) {
+                            if (*i == -1) {
+                                it->second = actual_nc;
+                                print(MES::_inf, "DAGTrainer: num_classes 'auto' → {} (从数据集推断)", actual_nc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. 调用 DAGBuilder::build 创建 DAG
+    auto dag_result = runtime::DAGBuilder::build(resolved_config);
+    if (!dag_result.ok()) {
+        return mylib::result<void>::failure(dag_result.error(),
+            "DAGTrainer::build: DAG 构建失败（" + dag_result.message() + "）");
+    }
+    dag_state_ = std::make_unique<DAGState>();
+    dag_state_->dag = std::move(dag_result.value());
+
+    // 2. 保存 connections 和 name→index 映射
+    // 必须以融合后的生效 connections 为准（与 DAG 算子集一致，避免"前向路由缺失"）
+    dag_state_->connections = dag_state_->dag->connections;
+    for (int i = 0; i < static_cast<int>(dag_state_->dag->operator_names.size()); ++i) {
+        dag_state_->name_to_index[dag_state_->dag->operator_names[i]] = i;
+    }
+
+    // 3. 从 config.loss 通过 LossRegistry 创建 loss_fn
+    if (resolved_config.loss.type.empty()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "DAGTrainer::build: 损失函数类型为空");
+    }
+    auto loss_result = registry::LossRegistry::create(resolved_config.loss.type);
+    if (!loss_result.ok()) {
+        return mylib::result<void>::failure(loss_result.error(),
+            "DAGTrainer::build: 损失函数创建失败 '" + resolved_config.loss.type +
+            "'（" + loss_result.message() + "）");
+    }
+    loss_fn_ = loss_result.value();
+
+    // 4. 传递损失函数参数（从 config.loss.params + detect head 的 num_classes）
+    auto setup_params = resolved_config.loss.params;
+    // 自动将 detect head 的 num_classes 注入 loss params
+    for (const auto& op : resolved_config.operators) {
+        if (op.type == "detect_head") {
+            auto it = op.params.find("num_classes");
+            if (it != op.params.end()) {
+                if (auto* i = std::any_cast<int>(&it->second)) {
+                    setup_params["num_classes"] = *i;
+                } else if (auto* d = std::any_cast<double>(&it->second)) {
+                    setup_params["num_classes"] = static_cast<int>(*d);
+                }
+            }
+            auto it2 = op.params.find("reg_max");
+            if (it2 != op.params.end()) {
+                if (auto* i = std::any_cast<int>(&it2->second)) {
+                    setup_params["reg_max"] = *i;
+                }
+            }
+            break;
+        }
+    }
+    auto setup_result = loss_fn_->setup(setup_params);
+    if (!setup_result.ok()) {
+        return mylib::result<void>::failure(setup_result.error(),
+            "DAGTrainer::build: 损失函数 setup 失败（" + setup_result.message() + "）");
+    }
+
+    return mylib::result<void>::success();
+}
+
+// ==============================================================================
+// DAGTrainer::run
+// ==============================================================================
+mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
+                                            const TrainConfig& cfg) {
+    TrainResult result;
+
+    // 前置检查
+    if (!dag_state_ || !dag_state_->dag) {
+        result.message = "DAGTrainer::run: DAG 未构建，请先调用 build()";
+        return mylib::result<TrainResult>::success(std::move(result));
+    }
+    if (!loss_fn_) {
+        result.message = "DAGTrainer::run: 损失函数未初始化";
+        return mylib::result<TrainResult>::success(std::move(result));
+    }
+    if (dag_state_->dag->operators.empty()) {
+        result.message = "DAGTrainer::run: DAG 无算子";
+        return mylib::result<TrainResult>::success(std::move(result));
+    }
+
+    auto& operators = dag_state_->dag->operators;
+
+    // 配置驱动分配器：将 cfg.assigner/assigner_params 下发到 Yolov8Loss
+    if (auto* yl = dynamic_cast<loss::Yolov8Loss*>(loss_fn_.get())) {
+        std::map<std::string, std::any> p;
+        p["assigner_type"] = cfg.assigner;
+        for (const auto& kv : cfg.assigner_params) p[kv.first] = kv.second;
+        yl->setup(p);
+    }
+
+    // ── 权重初始化（根因修复） ──
+    // DAGBuilder/DAGTrainer 构建网络时，各算子 setup() 仅分配结构参数，不会填随机权重；
+    // Tensor(shape) 默认全 0，导致 conv2d/c2f/sppf/detect 头权重恒 0 → backbone 输出全 0
+    // → 检测头输入全 0 → DFL 恒 uniform，回归损失无法下降。此处训练前统一随机初始化。
+    {
+        std::mt19937 init_rng(static_cast<unsigned>(cfg.seed));
+        for (auto& op : operators) {
+            auto ir = op->init_params(init_rng);
+            if (!ir.ok()) {
+                result.message = "DAGTrainer::run: 权重初始化失败（" + ir.message() + "）";
+                return mylib::result<TrainResult>::success(std::move(result));
+            }
+        }
+    }
+
+    // ── 设备下发：将 cfg.device 下发给可转换为 GPU 算子的算子 ──
+    // 说明：算子树已在 build() 中构建完毕，此处位于训练循环之前，每轮 run() 下发一次，
+    //       保证 run(cfg) 因 num_classes 重建 DAG 后仍生效。仅设置目标设备，
+    //       不改动任何 forward()/backward() 调用，CPU 训练行为完全不变。
+    for (auto& op : operators) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+            gop->set_compute_device(cfg.device);
+        }
+    }
+
+    // ── 创建 Optimizer ──
+    OptimizerConfig ocfg;
+    ocfg.kind = resolve_optimizer_kind(cfg.optimizer);
+    ocfg.learning_rate = cfg.learning_rate;
+    ocfg.momentum = cfg.momentum;
+    ocfg.weight_decay = cfg.weight_decay;
+    ocfg.max_grad_norm = cfg.max_grad_norm;
+    Optimizer optimizer(ocfg);
+
+    // 注册所有算子的可训练参数到 Optimizer
+    for (auto& op : operators) {
+        auto added = optimizer.add_parameters(op->parameters());
+        if (!added.ok()) {
+            result.message = "DAGTrainer::run: 参数注册失败（" + added.message() + "）";
+            return mylib::result<TrainResult>::success(std::move(result));
+        }
+    }
+
+    // ── 创建 LRScheduler ──
+    LRSchedulerConfig lrcfg;
+    lrcfg.kind = resolve_lr_kind(cfg.lr_scheduler_type);
+    lrcfg.initial_lr = cfg.learning_rate;
+    lrcfg.final_lr = cfg.final_lr;
+    lrcfg.total_epochs = cfg.epochs;
+    lrcfg.warmup_epochs = cfg.warmup_epochs;
+    lrcfg.warmup_initial_lr = cfg.warmup_lr;
+    LRScheduler lr_scheduler(lrcfg);
+
+    // ── 加载批次 ──
+    data::DataLoader loader(cfg.batch_size, /*shuffle=*/true, cfg.seed);
+    auto batches_result = loader.load_batches(dataset);
+    if (!batches_result.ok()) {
+        result.message = "DAGTrainer::run: 批次加载失败（" + batches_result.message() + "）";
+        return mylib::result<TrainResult>::success(std::move(result));
+    }
+    auto batches = std::move(batches_result.value());
+    const size_t batch_count = batches.size();
+    if (batch_count == 0) {
+        result.message = "DAGTrainer::run: 数据集为空";
+        return mylib::result<TrainResult>::success(std::move(result));
+    }
+
+    // ── 复用步骤：按 DAG 拓扑执行一次前向（最少传输架构）──
+    // 设备一致性 + 最少传输：
+    //   CPU 层 → 不上传，传 CPU 数据
+    //   GPU 层 → 不下载，传 GPU 数据
+    //   前层设备不同 → 后层自行管理（GPU 层自传，CPU 层自下载）
+    const bool use_gpu = (cfg.device == compute::compute_device::RHI);
+    auto forward_once = [&](const Tensor& input_4d, std::string& out_last) -> bool {
+        if (!inference_mode_) {
+            dag_state_->dag->router.clear();
+            dag_state_->grad_router.clear();
+        }
+        // 命令批录：开始批次录制（device=RHI 时）
+        if (use_gpu) {
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available() && ctx.dispatcher()) {
+                ctx.dispatcher()->begin_batch();
+            }
+        }
+        // 存储初始输入（CPU）
+        dag_state_->dag->router.store("input", input_4d);
+
+        for (size_t oi = 0; oi < operators.size(); ++oi) {
+            const std::string& op_name = dag_state_->dag->operator_names[oi];
+            auto& op = operators[oi];
+            auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+
+            // 多输入算子：暂走 CPU forward_multi（GPU 多输入路由待后续）
+            if (deps.size() > 1) {
+                std::vector<Tensor> multi_inputs;
+                for (auto& d : deps) {
+                    if (!dag_state_->dag->router.has(d)) {
+                        result.message = "DAGTrainer::run: 前向路由缺失 '" + d + "'";
+                        return false;
+                    }
+                    multi_inputs.push_back(dag_state_->dag->router.get_as_cpu(d));
+                }
+                auto r = op->forward_multi(multi_inputs);
+                if (!r.ok()) {
+                    result.message = "DAGTrainer::run: " + op_name + " forward 失败: " + r.message();
+                    return false;
+                }
+                dag_state_->dag->router.store(op_name, r.value());
+                continue;
+            }
+
+            // 单输入算子
+            if (deps.empty()) {
+                // source 算子：使用初始输入
+                // GPU 路径：最少传输
+                if (use_gpu && op->supports_gpu()) {
+                    auto ci = gpu::ComputeInput::from_cpu(input_4d, LayoutKind::image);
+                    auto fwd_r = op->forward_device(ci);
+                    if (fwd_r.ok()) {
+                        // GPU 成功：存储 ComputeOutput（保持 GPU 数据，不下载）
+                        dag_state_->dag->router.store_compute(op_name, fwd_r.value());
+                        continue;
+                    }
+                    // GPU 失败 → 回退 CPU
+                }
+                auto fwd = op->forward(input_4d);
+                if (!fwd.ok()) {
+                    result.message = "DAGTrainer::run: " + op_name + " 前向传播失败（" + fwd.message() + "）";
+                    return false;
+                }
+                dag_state_->dag->router.store(op_name, fwd.value());
+            } else {
+                // 非 source 算子：从 router 获取输入
+                const std::string& dep_name = deps[0];
+                if (!dag_state_->dag->router.has(dep_name)) {
+                    result.message = "DAGTrainer::run: 前向路由缺失 '" + dep_name + "'";
+                    return false;
+                }
+
+                // GPU 路径：最少传输
+                if (use_gpu && op->supports_gpu()) {
+                    // 构造 ComputeInput：优先复用前层 GPU 数据（零传输）
+                    gpu::ComputeInput ci;
+                    if (dag_state_->dag->router.has_compute(dep_name)) {
+                        const auto& prev_co = dag_state_->dag->router.get_compute(dep_name);
+                        if (prev_co.has_gpu()) {
+                            // 前层 GPU → 本层 GPU：零传输
+                            ci = gpu::ComputeInput::from_gpu(prev_co.gpu, prev_co.layout);
+                        } else {
+                            // 前层 CPU → 本层 GPU：本层自行上传（1 次）
+                            ci = gpu::ComputeInput::from_cpu(prev_co.cpu, prev_co.layout);
+                        }
+                    } else {
+                        // 前层只有 CPU 数据 → 本层自行上传（1 次）
+                        ci = gpu::ComputeInput::from_cpu(
+                            dag_state_->dag->router.get(dep_name), LayoutKind::image);
+                    }
+
+                    auto fwd_r = op->forward_device(ci);
+                    if (fwd_r.ok()) {
+                        // GPU 成功：存储 ComputeOutput（保持 GPU 数据，不下载）
+                        dag_state_->dag->router.store_compute(op_name, fwd_r.value());
+                        continue;
+                    }
+                    // GPU 失败 → 回退 CPU
+                }
+
+                // CPU 路径：获取 CPU 数据（如果前层是 GPU 则下载）
+                Tensor fwd_input = dag_state_->dag->router.get_as_cpu(dep_name);
+                auto fwd = op->forward(fwd_input);
+                if (!fwd.ok()) {
+                    result.message = "DAGTrainer::run: " + op_name + " 前向传播失败（" + fwd.message() + "）";
+                    return false;
+                }
+                dag_state_->dag->router.store(op_name, fwd.value());
+            }
+        }
+        // 命令批录：提交批次（device=RHI 时一次同步）
+        if (use_gpu) {
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available() && ctx.dispatcher()) {
+                ctx.dispatcher()->end_batch_submit();
+            }
+        }
+        out_last = dag_state_->dag->operator_names.back();
+        return dag_state_->dag->router.has(out_last);
+    };
+
+    // ── 复用步骤：按逆拓扑执行一次反向（整批或单样本梯度，由 grad_router[终端] 决定）──
+    // device=RHI 时尝试 GPU backward（仅单输入、有 backward_gpu_impl 的算子）
+    auto backward_once = [&](const std::string& last_name) -> bool {
+        // 命令批录：开始反向批次录制
+        if (use_gpu) {
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available() && ctx.dispatcher()) {
+                ctx.dispatcher()->begin_batch();
+            }
+        }
+        for (int oi = static_cast<int>(operators.size()) - 1; oi >= 0; --oi) {
+            const std::string& op_name = dag_state_->dag->operator_names[oi];
+            auto& op = operators[oi];
+            if (!dag_state_->grad_router.has(op_name)) continue;
+            const Tensor& grad_in = dag_state_->grad_router.get(op_name);
+
+            // 反向策略：优先 GPU backward（根因修复后可用且不崩），失败回退精确 CPU。
+            // 根因说明：原先 conv/silu 的 GPU forward 不填充自身 CPU 反向缓存
+            //       (cached_input_/cached_col_/sigmoid/output)，导致 GPU backward
+            //       上传空缓存必然失败 → 回退 CPU backward 又读空 cached_col_ 越界崩。
+            //       现 GPU forward 已缓存输入镜像并补齐 CPU 反向缓存，两边都安全。
+            // 注：GPU 反向求和顺序与 CPU(AVX gemm/FMA) 不同，其浮点舍入差会在单图
+            //       过拟合的确定性混沌下被逐轮放大，使末轮 loss 相对 CPU 有偏差（实测
+            //       ≈9.8 vs 8.68）；这是异构浮点路径的固有精度差异，非崩溃/功能缺陷。
+            auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+            if (use_gpu && deps.size() <= 1 && op->supports_gpu()) {
+                auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get());
+                if (gop) {
+                    auto gpu_bwd = gop->run_gpu_backward(grad_in);
+                    if (gpu_bwd.ok()) {
+                        // GPU backward 成功，结果已下载为 CPU Tensor
+                        auto grad_input = gpu_bwd.value();
+                        if (deps.size() == 1) {
+                            const std::string& upstream_name = deps[0];
+                            if (dag_state_->grad_router.has(upstream_name)) {
+                                auto add_r = dag_state_->grad_router.get(upstream_name).add(grad_input);
+                                if (add_r.ok()) {
+                                    dag_state_->grad_router.store(upstream_name, add_r.value());
+                                }
+                            } else {
+                                dag_state_->grad_router.store(upstream_name, grad_input);
+                            }
+                        }
+                        continue;
+                    }
+                    // GPU backward 失败 → 回退到精确 CPU
+                }
+            }
+
+            // 回退 CPU backward 前：若本算子前向走了 GPU（CPU 反向缓存为空）、且持有
+            // 本层 GPU 输入缓存，则从 GPU 输入缓存取回一次填充 CPU 反向缓存（lazy，最少传输）。
+            // 严格语义：仅在此「GPU backward 失败 → 回退 CPU backward」路径触发这一次下载，
+            // 上方 GPU backward 成功路径 continue，绝不触发。
+            if (use_gpu && op->supports_gpu()) {
+                if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                    if (!gop->sync_cpu_backward_cache_from_gpu()) {
+                        print(MES::_war, "DAGTrainer: " + op_name + " sync_cpu_backward_cache_from_gpu 失败，跳过该算子 backward");
+                        continue;
+                    }
+                }
+            }
+
+            // CPU backward 路径（精确，与 CPU 基线同算路）
+            auto multi_bwd = op->backward_multi(grad_in);
+            if (!multi_bwd.ok()) {
+                result.message = "DAGTrainer::run: " + op_name + " 反向传播失败（" + multi_bwd.message() + "）";
+                return false;
+            }
+            size_t n_parts = std::min(multi_bwd.value().size(), deps.size());
+            for (size_t pi = 0; pi < n_parts; ++pi) {
+                const std::string& upstream_name = deps[pi];
+                if (dag_state_->grad_router.has(upstream_name)) {
+                    auto add_r = dag_state_->grad_router.get(upstream_name).add(multi_bwd.value()[pi]);
+                    if (add_r.ok()) {
+                        dag_state_->grad_router.store(upstream_name, add_r.value());
+                    }
+                } else {
+                    dag_state_->grad_router.store(upstream_name, multi_bwd.value()[pi]);
+                }
+            }
+        }
+        // 命令批录：提交反向批次（device=RHI 时一次同步）
+        if (use_gpu) {
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available() && ctx.dispatcher()) {
+                ctx.dispatcher()->end_batch_submit();
+            }
+        }
+        (void)last_name;
+        return true;
+    };
+
+    // ── 复用步骤：批内样本堆叠为整批 4D [B,C,H,W]（各样本须同 [C,H,W]）──
+    auto stack_batch_inputs = [&](const data::Batch& batch, Tensor& out) -> bool {
+        const size_t B = batch.inputs.size();
+        if (B == 0) { out = Tensor(); return true; }
+        const Tensor& first = batch.inputs[0];
+        if (first.ndim() != 3) {
+            result.message = "DAGTrainer::run: 整批前向要求输入为 3D [C,H,W]";
+            return false;
+        }
+        const size_t C = first.dim(0), H = first.dim(1), W = first.dim(2);
+        const size_t chw = C * H * W;
+        for (size_t s = 0; s < B; ++s) {
+            const Tensor& t = batch.inputs[s];
+            if (t.ndim() != 3 || t.dim(0) != C || t.dim(1) != H || t.dim(2) != W) {
+                result.message = "DAGTrainer::run: 批内输入形状不一致，无法整批堆叠";
+                return false;
+            }
+        }
+        core::aligned_vector<float> buf(B * chw);
+        for (size_t s = 0; s < B; ++s) {
+            std::copy(batch.inputs[s].data(), batch.inputs[s].data() + chw,
+                      buf.data() + s * chw);
+        }
+        out = Tensor({B, C, H, W}, std::move(buf));
+        return true;
+    };
+
+    // ── 训练循环 ──
+    for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
+        auto epoch_start = std::chrono::steady_clock::now();
+
+        // 更新学习率
+        lr_scheduler.step(optimizer, epoch);
+
+        float epoch_loss = 0.0f;
+        size_t total_samples = 0;
+
+        for (size_t bi = 0; bi < batch_count; ++bi) {
+            auto batch_start = std::chrono::steady_clock::now();
+            const auto& batch = batches[bi];
+
+            // 检测损失（yolov8）：整批一次前向（标准 BN 语义）→ 逐样本损失/梯度切片 → 整批反向
+            const bool is_detect = (loss_fn_ && loss_fn_->type() == "yolov8");
+
+            if (is_detect) {
+                // ── 整批输入堆叠 [B,C,H,W]，DAG 一次前向 ──
+                Tensor batch_4d;
+                if (!stack_batch_inputs(batch, batch_4d)) {
+                    return mylib::result<TrainResult>::success(std::move(result));
+                }
+                std::string last_name;
+                if (!forward_once(batch_4d, last_name)) {
+                    return mylib::result<TrainResult>::success(std::move(result));
+                }
+                const Tensor& pred_all = dag_state_->dag->router.get_as_cpu(last_name);
+                const size_t total_all = pred_all.size();
+                const size_t nb = batch.inputs.size();
+                if (nb == 0 || total_all % nb != 0) {
+                    result.message = "DAGTrainer::run: 整批输出无法按样本边界切分";
+                    return mylib::result<TrainResult>::success(std::move(result));
+                }
+                const size_t total_per = total_all / nb;
+
+                // ── 逐样本损失 + 梯度切片（TAA 逐图分配语义；按样本聚合，严格等价逐图）──
+                core::aligned_vector<float> grad_all(total_all, 0.0f);
+                for (size_t s = 0; s < nb; ++s) {
+                    core::aligned_vector<float> slice_pred(total_per);
+                    std::copy(pred_all.data() + s * total_per,
+                              pred_all.data() + (s + 1) * total_per, slice_pred.data());
+                    Tensor pred_slice({total_per}, std::move(slice_pred));
+                    const Tensor& target = batch.targets[s];
+
+                    auto lv = loss_fn_->compute(pred_slice, target);
+                    if (!lv.ok()) {
+                        result.message = "DAGTrainer::run: 损失计算失败（" + lv.message() + "）";
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    epoch_loss += lv.value();
+                    ++total_samples;
+
+                    auto gs = loss_fn_->gradient(pred_slice, target);
+                    if (!gs.ok()) {
+                        result.message = "DAGTrainer::run: 梯度计算失败（" + gs.message() + "）";
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    const Tensor& gv = gs.value();
+                    if (gv.size() != total_per) {
+                        result.message = "DAGTrainer::run: 样本梯度尺寸与输出不匹配";
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    // NaN/inf 清洗：非法梯度置 0，防污染整批参数更新
+                    for (size_t k = 0; k < total_per; ++k) {
+                        float v = gv.data()[k];
+                        if (!std::isfinite(v)) v = 0.0f;
+                        grad_all[s * total_per + k] = v;
+                    }
+                }
+
+                // ── 整批梯度一次反向（参数梯度纯累积，不除 batch）──
+                dag_state_->grad_router.store(last_name, Tensor({total_all}, std::move(grad_all)));
+                if (!backward_once(last_name)) {
+                    return mylib::result<TrainResult>::success(std::move(result));
+                }
+            } else {
+                // 通用/回归：逐样本前向 + 反向（保持原语义）
+                for (size_t si = 0; si < batch.inputs.size(); ++si) {
+                    const Tensor& input = batch.inputs[si];
+                    const Tensor& target = batch.targets[si];
+
+                    Tensor fwd_in = (input.ndim() == 3) ? input.unsqueeze(0) : input;
+                    std::string last_name;
+                    if (!forward_once(fwd_in, last_name)) {
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    const Tensor& predictions_raw = dag_state_->dag->router.get_as_cpu(last_name);
+
+                    // target 3D 而预测 [1,C,H,W] 时 squeeze
+                    Tensor loss_pred = predictions_raw;
+                    if (predictions_raw.ndim() == 4 && predictions_raw.dim(0) == 1
+                        && target.ndim() == 3) {
+                        loss_pred = predictions_raw.squeeze(0);
+                    }
+
+                    auto lv = loss_fn_->compute(loss_pred, target);
+                    if (!lv.ok()) {
+                        result.message = "DAGTrainer::run: 损失计算失败（" + lv.message() + "）";
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    epoch_loss += lv.value();
+                    ++total_samples;
+
+                    auto gs = loss_fn_->gradient(loss_pred, target);
+                    if (!gs.ok()) {
+                        result.message = "DAGTrainer::run: 梯度计算失败（" + gs.message() + "）";
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                    Tensor grad_4d = gs.value();
+                    if (predictions_raw.ndim() == 4 && predictions_raw.dim(0) == 1
+                        && target.ndim() == 3 && grad_4d.ndim() == 3) {
+                        grad_4d = gs.value().unsqueeze(0);
+                    }
+                    dag_state_->grad_router.store(last_name, grad_4d);
+                    if (!backward_once(last_name)) {
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
+                }
+            }
+
+            // ── 优化器更新 ──
+            auto step_result = optimizer.step();
+            if (!step_result.ok()) {
+                result.message = "DAGTrainer::run: 优化器 step 失败（" + step_result.message() + "）";
+                return mylib::result<TrainResult>::success(std::move(result));
+            }
+            optimizer.zero_grad();
+
+            // ── 日志（每 N batch） ──
+            if (cfg.log_every > 0 && (bi + 1) % cfg.log_every == 0) {
+                auto batch_end = std::chrono::steady_clock::now();
+                float batch_sec = std::chrono::duration<float>(batch_end - batch_start).count();
+                float batch_loss = epoch_loss / static_cast<float>(total_samples);
+                std::printf("Epoch %d/%d | batch %zu/%zu | %s | lr= %.6f | %.1fs\n",
+                    epoch, cfg.epochs,
+                    bi + 1, batch_count,
+                    loss_fn_->format_loss().c_str(),
+                    optimizer.learning_rate(),
+                    batch_sec);
+            }
+        }
+
+        // ── epoch 汇总 ──
+        float avg_loss = (total_samples > 0)
+            ? epoch_loss / static_cast<float>(total_samples) : 0.0f;
+        result.losses.push_back(avg_loss);
+
+        auto epoch_end = std::chrono::steady_clock::now();
+        float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
+        // epoch 汇总已在 batch 循环的 log_every 中输出，此处不再重复
+
+        // ── 保存检查点 ──
+        if (cfg.save_every > 0 && (epoch + 1) % cfg.save_every == 0
+            && !cfg.checkpoint_dir.empty()) {
+            std::string path = cfg.checkpoint_dir + "/epoch_" +
+                               std::to_string(epoch + 1) + ".json";
+            auto saved = CheckpointIO::save(operators, path);
+            if (!saved.ok()) {
+                result.message = "DAGTrainer::run: 检查点保存失败（" + saved.message() + "）";
+                return mylib::result<TrainResult>::success(std::move(result));
+            }
+        }
+
+        // ── val 纯推理评估（val_loss）+ 可视化（image 数据集）──
+        if (cfg.val_interval > 0 && (epoch + 1) % cfg.val_interval == 0) {
+            // 走数据集基类统一接口取划分索引，不特化具体数据集类型
+            auto val_idx = dataset.indices_by_split("val");
+            // val 为空时回退到训练集抽样
+            if (val_idx.empty()) {
+                val_idx = dataset.indices_by_split("train");
+            }
+            if (!val_idx.empty()) {
+                std::mt19937 rng(cfg.seed + static_cast<unsigned>(epoch));
+                std::shuffle(val_idx.begin(), val_idx.end(), rng);
+                if (cfg.val_samples > 0 && val_idx.size() > static_cast<size_t>(cfg.val_samples))
+                    val_idx.resize(static_cast<size_t>(cfg.val_samples));
+
+                // 纯推理评估（no_grad）取 val_loss
+                auto ev = evaluate_loss(dataset, val_idx);
+                if (ev.ok()) {
+                    result.val_losses.push_back(ev.value());
+                    result.val_epochs.push_back(epoch + 1);
+                    std::printf("[val] Epoch %d | val_loss= %.6f | %zu samples\n",
+                        epoch + 1, ev.value(), val_idx.size());
+                } else {
+                    result.message = "DAGTrainer::run: val 评估失败（" + ev.message() + "）";
+                }
+
+                // 可视化：绑死 image（检测）数据集，其余类型安全跳过
+                if (auto* dds = dynamic_cast<const data::DetectDataset*>(&dataset)) {
+                    // 确定保存路径
+                    std::string save_dir = cfg.vis_dir;
+                    if (save_dir.empty()) {
+                        auto ds_root = std::filesystem::path(config_.dataset.path).parent_path().parent_path();
+                        save_dir = (ds_root / "vis").string();
+                    }
+                    std::filesystem::create_directories(save_dir);
+                    std::string save_path = save_dir + "/val_epoch_" + std::to_string(epoch + 1);
+
+                    run_inference_vis_(*dds, val_idx, cfg.val_conf, save_path, "val", epoch + 1);
+                }
+            }
+        }
+
+        // ── 可视化（配置驱动，非图片数据集安全跳过）──
+        if (cfg.visualize && cfg.visualize_every > 0
+            && (epoch + 1) % cfg.visualize_every == 0
+            && dataset.supports_visualization()) {
+            // 从数据集取样本，用 helper 转换 + 绘制
+            size_t vis_count = (cfg.visualize_count > 0)
+                ? static_cast<size_t>(cfg.visualize_count)
+                : batch_count;
+            vis_count = std::min(vis_count, dataset.size());
+
+            std::vector<Tensor> vis_inputs, vis_targets;
+            for (size_t vi = 0; vi < vis_count; ++vi) {
+                auto sample = dataset.get(vi);
+                if (sample.ok()) {
+                    vis_inputs.push_back(std::move(sample.value().input));
+                    vis_targets.push_back(std::move(sample.value().target));
+                }
+            }
+            if (!vis_inputs.empty()) {
+                auto inputs = data::to_batch_inputs(vis_inputs);
+                auto targets = data::to_batch_targets(vis_targets);
+                int flat_per_ch = static_cast<int>(inputs[0].size() / 3);
+                int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
+                auto preview = data::draw_batch_preview(inputs, targets, img_size);
+                if (!preview.empty()) {
+#ifdef USE_OPENCV
+                    cv::imshow("可视化", preview);
+                    cv::waitKey(1);
+#endif
+                }
+            }
+        }
+    }
+
+    result.ok = true;
+    result.final_loss = result.losses.empty() ? 0.0f : result.losses.back();
+
+    // ── test 纯推理评估（test_loss）+ 可视化（image 数据集）──
+    if (cfg.test_on_finish) {
+        // 走数据集基类统一接口取划分索引，不特化具体数据集类型
+        auto test_idx = dataset.indices_by_split("test");
+        // test 为空时回退到训练集
+        if (test_idx.empty()) {
+            test_idx = dataset.indices_by_split("train");
+        }
+        if (!test_idx.empty()) {
+            if (cfg.test_samples > 0 && test_idx.size() > static_cast<size_t>(cfg.test_samples)) {
+                std::mt19937 rng(cfg.seed);
+                std::shuffle(test_idx.begin(), test_idx.end(), rng);
+                test_idx.resize(static_cast<size_t>(cfg.test_samples));
+            }
+            // 纯推理评估（no_grad）取 test_loss
+            auto ev = evaluate_loss(dataset, test_idx);
+            if (ev.ok()) {
+                result.test_loss = ev.value();
+                std::printf("[test] final test_loss= %.6f | %zu samples\n",
+                    ev.value(), test_idx.size());
+            } else {
+                result.message = "DAGTrainer::run: test 评估失败（" + ev.message() + "）";
+            }
+
+            // 可视化：绑死 image（检测）数据集，其余类型安全跳过
+            if (auto* dds = dynamic_cast<const data::DetectDataset*>(&dataset)) {
+                std::string save_dir = cfg.vis_dir;
+                if (save_dir.empty()) {
+                    auto ds_root = std::filesystem::path(config_.dataset.path).parent_path().parent_path();
+                    save_dir = (ds_root / "vis").string();
+                }
+                std::filesystem::create_directories(save_dir);
+                std::string save_path = save_dir + "/test_final";
+                run_inference_vis_(*dds, test_idx, cfg.test_conf, save_path, "test", 0);
+            }
+        }
+    }
+
+    return mylib::result<TrainResult>::success(std::move(result));
+}
+
+// ==============================================================================
+// DAGTrainer::forward_impl_ — 纯推理前向（no_grad），供 val/test loss 评估复用
+// 与 run() 中 forward_once / run_inference_vis_ 内联逻辑等价，但作为成员方法可复用
+// ==============================================================================
+bool DAGTrainer::forward_impl_(const Tensor& input_4d, std::string& out_last) {
+    auto& ops = dag_state_->dag->operators;
+    if (!inference_mode_) {
+        dag_state_->dag->router.clear();
+        dag_state_->grad_router.clear();
+    }
+    for (size_t oi = 0; oi < ops.size(); ++oi) {
+        const std::string& op_name = dag_state_->dag->operator_names[oi];
+        auto& op = ops[oi];
+        auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+        Tensor fwd_input;
+        if (deps.empty()) {
+            fwd_input = input_4d;
+        } else if (deps.size() == 1) {
+            if (!dag_state_->dag->router.has(deps[0])) return false;
+            fwd_input = dag_state_->dag->router.get(deps[0]);
+        } else {
+            std::vector<Tensor> multi_inputs;
+            for (auto& d : deps) {
+                if (!dag_state_->dag->router.has(d)) return false;
+                multi_inputs.push_back(dag_state_->dag->router.get(d));
+            }
+            auto r = op->forward_multi(multi_inputs);
+            if (!r.ok()) return false;
+            dag_state_->dag->router.store(op_name, r.value());
+            continue;
+        }
+        auto fwd = op->forward(fwd_input);
+        if (!fwd.ok()) return false;
+        dag_state_->dag->router.store(op_name, fwd.value());
+    }
+    out_last = dag_state_->dag->operator_names.back();
+    return dag_state_->dag->router.has(out_last);
+}
+
+// ==============================================================================
+// DAGTrainer::evaluate_loss — 纯推理评估（no_grad）：逐样本前向 + loss 累加平均
+// 走 Dataset 基类统一接口，不特化具体数据集类型；不调用 backward、不更新参数
+// ==============================================================================
+mylib::result<float> DAGTrainer::evaluate_loss(
+    const data::Dataset& dataset,
+    const std::vector<size_t>& indices) {
+    if (indices.empty()) {
+        return mylib::result<float>::failure(mylib::error_code::invalid_argument,
+            "evaluate_loss: 评估索引为空");
+    }
+    const bool is_detect = (loss_fn_ && loss_fn_->type() == "yolov8");
+    double sum = 0.0;
+    size_t count = 0;
+
+    inference_mode_ = true;  // no_grad：不清 router，前向不累积梯度
+    for (auto idx : indices) {
+        auto sample = dataset.get(idx);
+        if (!sample.ok()) continue;
+        const Tensor& input = sample.value().input;
+        Tensor input_4d = (input.ndim() == 3) ? input.unsqueeze(0) : input;
+
+        std::string last_name;
+        if (!forward_impl_(input_4d, last_name)) continue;
+        const Tensor& raw = dag_state_->dag->router.get(last_name);
+
+        // pred/target 维度对齐（与 run() 训练循环口径一致）
+        Tensor pred = raw;
+        if (!is_detect && raw.ndim() == 4 && raw.dim(0) == 1
+            && sample.value().target.ndim() == 3) {
+            pred = raw.squeeze(0);
+        }
+
+        auto lv = loss_fn_->compute(pred, sample.value().target);
+        if (!lv.ok()) continue;
+        sum += lv.value();
+        ++count;
+    }
+    inference_mode_ = false;
+    dag_state_->dag->router.clear();
+
+    if (count == 0) {
+        return mylib::result<float>::failure(mylib::error_code::invalid_argument,
+            "evaluate_loss: 无有效样本可评估");
+    }
+    return mylib::result<float>::success(static_cast<float>(sum / count));
+}
+
+// ==============================================================================
+// DAGTrainer::run(cfg) - 自动从 config.dataset 创建数据集
+// ==============================================================================
+mylib::result<TrainResult> DAGTrainer::run(const TrainConfig& cfg) {
+    TrainResult result;
+
+    // 前置检查
+    if (!dag_state_ || !dag_state_->dag) {
+        result.message = "DAGTrainer::run(cfg): DAG 未构建，请先调用 build()";
+        return mylib::result<TrainResult>::success(std::move(result));
+    }
+
+    // 1. 从 config_.dataset 通过 DatasetRegistry 创建数据集
+    if (config_.dataset.type.empty()) {
+        result.message = "DAGTrainer::run(cfg): 未指定数据集类型（config.dataset.type 为空），"
+                         "请使用 run(dataset, cfg) 显式传入数据集";
+        return mylib::result<TrainResult>::success(std::move(result));
+    }
+
+    auto ds_result = registry::DatasetRegistry::create(config_.dataset);
+    if (!ds_result.ok()) {
+        result.message = "DAGTrainer::run(cfg): 数据集创建失败（" + ds_result.message() + "）";
+        return mylib::result<TrainResult>::success(std::move(result));
+    }
+    auto owned_ds = std::move(ds_result.value());
+
+    // 2. num_classes 推断：如果 detect_head.num_classes 为 auto/-1，从数据集推断并重建 DAG
+    bool needs_rebuild = false;
+    NetworkConfig resolved_config = config_;
+    if (auto* detect_ds = dynamic_cast<const data::DetectDataset*>(owned_ds.get())) {
+        int actual_nc = detect_ds->num_classes();
+        if (actual_nc > 0) {
+            for (auto& op : resolved_config.operators) {
+                if (op.type == "detect_head") {
+                    auto it = op.params.find("num_classes");
+                    if (it != op.params.end()) {
+                        // nc=-1 意为 auto：统一用 int(-1) 表达
+                        if (auto* i = std::any_cast<int>(&it->second)) {
+                            if (*i == -1) {
+                                it->second = actual_nc;
+                                needs_rebuild = true;
+                                print(MES::_inf,
+                                      "DAGTrainer: num_classes 'auto' → {} (从数据集推断)",
+                                      actual_nc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 如果 num_classes 需要推断，重建 DAG
+    if (needs_rebuild) {
+        auto build_ok = build(resolved_config, owned_ds.get());
+        if (!build_ok.ok()) {
+            result.message = "DAGTrainer::run(cfg): 重建 DAG 失败（" + build_ok.message() + "）";
+            return mylib::result<TrainResult>::success(std::move(result));
+        }
+    }
+
+    // 4. 调用原有的 run(dataset, cfg) 执行训练循环
+    return run(*owned_ds, cfg);
+}
+
+// ==============================================================================
+// DAGTrainer::run_inference_vis_ — 推理可视化（batch 前向 → 解码 → 画图 → 保存）
+// ==============================================================================
+void DAGTrainer::run_inference_vis_(
+    const data::DetectDataset& ds,
+    const std::vector<size_t>& indices,
+    float conf_threshold,
+    const std::string& save_path_prefix,
+    const std::string& split_name,
+    int epoch)
+{
+    auto& ops = dag_state_->dag->operators;
+
+    // 内联前向逻辑（与 run() 中 forward_once 等价，但在成员函数中独立实现）
+    auto forward_once_impl = [&](const Tensor& input_4d, std::string& out_last) -> bool {
+        if (!inference_mode_) {
+            dag_state_->dag->router.clear();
+            dag_state_->grad_router.clear();
+        }
+        for (size_t oi = 0; oi < ops.size(); ++oi) {
+            const std::string& op_name = dag_state_->dag->operator_names[oi];
+            auto& op = ops[oi];
+            auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+            Tensor fwd_input;
+            if (deps.empty()) {
+                fwd_input = input_4d;
+            } else if (deps.size() == 1) {
+                if (!dag_state_->dag->router.has(deps[0])) return false;
+                fwd_input = dag_state_->dag->router.get(deps[0]);
+            } else {
+                std::vector<Tensor> multi_inputs;
+                for (auto& d : deps) {
+                    if (!dag_state_->dag->router.has(d)) return false;
+                    multi_inputs.push_back(dag_state_->dag->router.get(d));
+                }
+                auto r = op->forward_multi(multi_inputs);
+                if (!r.ok()) return false;
+                dag_state_->dag->router.store(op_name, r.value());
+                continue;
+            }
+            auto fwd = op->forward(fwd_input);
+            if (!fwd.ok()) return false;
+            dag_state_->dag->router.store(op_name, fwd.value());
+        }
+        out_last = dag_state_->dag->operator_names.back();
+        return dag_state_->dag->router.has(out_last);
+    };
+
+    // 构造 PostProcessConfig
+    inference::PostProcessConfig pcfg;
+    pcfg.decoder = "yolov8_decode";
+    pcfg.conf_threshold = conf_threshold;
+    pcfg.iou_threshold = 0.45f;
+    pcfg.max_detections = 300;
+
+    // 收集推理结果
+    std::vector<std::vector<float>> all_inputs;
+    std::vector<std::vector<float>> all_targets;
+    std::vector<std::vector<std::array<float,6>>> all_dets;
+
+    inference_mode_ = true;
+    for (auto idx : indices) {
+        auto sample = ds.get(idx);
+        if (!sample.ok()) continue;
+
+        Tensor input_4d = sample.value().input.unsqueeze(0);
+        std::string last_name;
+        if (!forward_once_impl(input_4d, last_name)) continue;
+
+        const Tensor& raw = dag_state_->dag->router.get(last_name);
+
+        // 填充 detect 元数据
+        auto get_tensor = [&](const std::string& name, Tensor& t) -> bool {
+            if (!dag_state_->dag->router.has(name)) return false;
+            t = dag_state_->dag->router.get(name);
+            return true;
+        };
+        pcfg.batch_size = 1;
+        inference::fill_detect_config(pcfg, config_, ops,
+            dag_state_->dag->operator_names, get_tensor, {input_4d});
+
+        // 解码
+        auto dec = inference::PostProcessorRegistry::instance().create("yolov8_decode", pcfg);
+        if (!dec.ok()) continue;
+        auto result = dec.value()->decode({raw}, pcfg);
+        if (!result.ok()) continue;
+
+        // 收集 input/target/detections
+        all_inputs.push_back(data::to_batch_inputs({sample.value().input})[0]);
+        all_targets.push_back(data::to_batch_targets({sample.value().target})[0]);
+
+        // detections[0] 是单样本结果，转为 array<float,6> 格式（归一化 ltrb）
+        std::vector<std::array<float,6>> dets;
+        if (!result.value().detections.empty()) {
+            for (const auto& det : result.value().detections[0]) {
+                dets.push_back({det.l, det.t, det.r, det.b,
+                    static_cast<float>(det.class_id), det.confidence});
+            }
+        }
+        all_dets.push_back(std::move(dets));
+    }
+    inference_mode_ = false;
+    dag_state_->dag->router.clear();
+
+    // 画图 → 保存
+    if (!all_inputs.empty()) {
+        int flat_per_ch = static_cast<int>(all_inputs[0].size() / 3);
+        int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
+        auto canvas = data::draw_inference_preview(all_inputs, all_targets, all_dets, img_size, 1024);
+        if (!canvas.empty()) {
+            std::string path = save_path_prefix + "_" + split_name + ".png";
+#ifdef USE_OPENCV
+            cv::imwrite(path, canvas);
+            print(MES::_inf, "DAGTrainer: 推理可视化已保存: {}", path);
+#endif
+        }
+    }
+}
+
+} // namespace AI::neural_network::training

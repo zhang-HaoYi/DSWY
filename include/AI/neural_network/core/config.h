@@ -3,7 +3,7 @@
 //
 // 功能：
 // - Connection 网络连接（DAG节点连接关系）
-// - NetworkConfig 网络完整配置（算子列表、连接、损失、训练参数）
+// - NetworkConfig 网络完整配置（算子列表、连接、损失）
 // - ConfigParser 配置解析器（文件/JSON解析 + 验证）
 
 #pragma once
@@ -27,7 +27,7 @@ struct DatasetConfig {
     std::string images_dir;                            // 图像目录
     int img_size = 1024;                               // letterbox 目标尺寸
     int cache_size = 8;                                // LRU 缓存容量
-    bool download_images = false;                      // 是否自动下载图像
+    bool download_images = true;                      // 是否自动下载图像
 };
 } // namespace data
 
@@ -45,7 +45,6 @@ struct NetworkConfig {
     std::vector<OperatorConfig> operators;          // 算子配置列表
     std::vector<Connection> connections;            // 连接配置
     LossConfig loss;                                // 损失函数配置
-    std::map<std::string, std::any> training;       // 训练配置
     data::DatasetConfig dataset;                    // 数据集配置
     bool operator_fusion = true;                    // 是否启用算子自动融合 pass（默认开；关闭则保留原始独立算子，供训练态走各自 GPU forward+backward）
 };

@@ -13,6 +13,10 @@
 
 基于 2026-09-03 全面配置审查（34 项发现），完成布局系统、注意力算子、位图调度、GPU 调度、算子约束、配置层面六大模块的改进。
 
+### 🐛 vis_dir 默认路径修复 + TrainConfig.model_name
+
+`dag_trainer` 可视化保存路径从 `config_.dataset.path.parent_path().parent_path()`（推导到盘符根 `E:\vis\`）改为 `ModelManager::get_validation_dir()` 标准路径（`res/models/<name>/validation/epoch_N/`）。TrainConfig 新增 `model_name` 字段，空则使用 `NetworkConfig.name`。修复文件名双重前缀问题（`val_val.png` → `val_epoch_5.png`）。同时删除 `dag_trainer.cpp` 中重复的 `#include detect_dataset.h`。
+
 **已完成项（~28 项）：**
 
 - **布局系统**：Tensor 携带 `LayoutKind`（`tensor.h`）；`OperatorBase` 新增 `accepted_input_layouts()` 虚方法（`operator.h`）；DAG 构建期自动插入 `LayoutAdaptor` 适配器（`dag_builder.cpp`）；运行期 `check_layout` 断言（`operator.h`）；input 节点布局从 `NetworkConfig::input_layout` 动态读取（`config.h`）

@@ -74,6 +74,7 @@
 - `num_classes="auto"` 统一为 int(-1) 表达，支持 string("auto")/int(-1)/double(<0) 三种解析（P1-11）
 - NMSConfig 统一到 `common/nms_config.h`（P1-9），消除 training/inference 重复定义
 - input_index 合法性校验（P2-9）
+- **vis_dir 默认路径修复**：从 `config_.dataset.path.parent_path().parent_path()`（推导到盘符根）改为 `ModelManager::get_validation_dir()` 标准路径（`res/models/<name>/validation/epoch_N/`）；TrainConfig 新增 `model_name` 字段可选覆盖
 
 **搁置项（3 项，复杂度过高）：**
 - P2-1 GpuTensor 布局分支：需修改 15+ 个 shader 文件
@@ -135,7 +136,7 @@ neural_network/
 │   ├── optimizer.h         # SGD / Adam / AdamW（权重衰减 + 梯度裁剪 + NaN 防御）
 │   ├── lr_scheduler.h      # Step / Cosine / Exponential 学习率调度
 │   ├── trainer.h           # 训练器（梯度积累 + MSE + 检查点）
-│   ├── dag_trainer.h       # DAG 训练器（build 支持 dataset 参数自动解析 num_classes auto；val/test no_grad 纯推理评估 val_loss/test_loss）
+│   ├── dag_trainer.h       # DAG 训练器（build 支持 dataset 参数自动解析 num_classes auto；val/test no_grad 纯推理评估 val_loss/test_loss；vis_dir 默认走 ModelManager 标准路径）
 │   ├── assigner.h          # 目标分配器基类（GT→预测框 正负样本分配）
 │   └── task_aligned_assigner.h # Task-Aligned 分配器（TOOD / RTMDet 风格）
 ├── loss/                   # 损失函数

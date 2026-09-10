@@ -197,14 +197,6 @@ protected:
                 "params": {
                     "IoU_type": "ciou"
                 }
-            },
-            "training": {
-                "epochs": 10,
-                "batch_size": 20,
-                "learning_rate": 0.01,
-                "optimizer": "sgd",
-                "momentum": 0.9,
-                "weight_decay": 0.0005
             }
         })";
     }
@@ -356,32 +348,6 @@ DEBUG_TEST_F(new_yolov8_fixture, config_parse_validation) {
     auto empty_type_result = AI::neural_network::ConfigParser::parse_json(empty_type_json);
     // 注意：缺少type字段应该失败
     DEBUG_EXPECT_FALSE(empty_type_result.ok());
-}
-
-// ── 训练配置验证测试 ──
-DEBUG_TEST_F(new_yolov8_fixture, training_config_validation) {
-    print(MES::_inf, "========================================");
-    print(MES::_inf, "  [TEST] 训练配置验证");
-    print(MES::_inf, "========================================");
-
-    std::string json = create_yolov8_config();
-    auto result = AI::neural_network::ConfigParser::parse_json(json);
-
-    DEBUG_EXPECT_TRUE(result.ok());
-
-    if (result.ok()) {
-        auto& config = result.value();
-
-        // 验证训练配置
-        DEBUG_EXPECT_TRUE(config.training.count("epochs"));
-        DEBUG_EXPECT_TRUE(config.training.count("batch_size"));
-        DEBUG_EXPECT_TRUE(config.training.count("learning_rate"));
-
-        print(MES::_inf, "  [TRAINING] 训练配置验证通过");
-        print(MES::_inf, "  [TRAINING] epochs: {}", std::any_cast<int>(config.training.at("epochs")));
-        print(MES::_inf, "  [TRAINING] batch_size: {}", std::any_cast<int>(config.training.at("batch_size")));
-        print(MES::_inf, "  [TRAINING] learning_rate: {}", std::any_cast<double>(config.training.at("learning_rate")));
-    }
 }
 
 // ── 主函数：初始化框架并运行测试 ──
