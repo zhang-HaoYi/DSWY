@@ -19,6 +19,7 @@
 #include "AI/neural_network/basic/parameter.h"
 #include "AI/neural_network/gpu/compute_io.h"
 #include "AI/neural_network/gpu/gpu_tensor.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
 
 #include <vector>
 #include <random>
@@ -31,8 +32,8 @@ enum class LayoutAdaptorKind {
     SEQ_TO_IMAGE    // [B,T,C] → [B,C,H,W]
 };
 
-// 布局转换算子（无参数，不支持 GPU）
-class LayoutAdaptorOperator : public OperatorBase {
+// 布局转换算子（无参数，支持 GPU layout shader）
+class LayoutAdaptorOperator : public OperatorBase, public gpu::GpuOperator {
 public:
     // 默认构造：image→seq
     LayoutAdaptorOperator();

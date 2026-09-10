@@ -711,3 +711,22 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test
 )
 add_test(NAME test_attention_operator COMMAND test_attention_operator)
+
+# ------------------------------------------------------------------------------
+# Concat + LayoutAdaptor GPU/CPU 数值对拍测试
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_concat_layout
+    SOURCES test_gpu_concat_layout.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_concat_layout PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_concat_layout PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_concat_layout PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_concat_layout COMMAND test_gpu_concat_layout)

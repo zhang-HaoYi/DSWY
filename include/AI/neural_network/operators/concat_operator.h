@@ -16,6 +16,7 @@
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/gpu/compute_io.h"
 #include "AI/neural_network/gpu/gpu_tensor.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
 
 #include <vector>
 #include <random>
@@ -23,8 +24,8 @@
 
 namespace AI::neural_network::operators {
 
-// 通道拼接算子（无训练参数）
-class ConcatOperator : public OperatorBase {
+// 通道拼接算子（无训练参数，支持 GPU concat shader）
+class ConcatOperator : public OperatorBase, public gpu::GpuOperator {
 public:
     // 默认构造：dim=1（通道维）
     ConcatOperator();
