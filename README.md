@@ -392,6 +392,10 @@ My_lib/
 │   │   ├── src/
 │   │   ├── CMakeLists.txt
 │   │   └── README.md
+│   ├── 大庚剑阵/                   # WindowUI(SDL2) 飞剑粒子动画复刻
+│   │   ├── index.html              # three.js 原型
+│   │   ├── sword_formation.cpp     # C++ 复刻实现
+│   │   └── CMakeLists.txt
 │   ├── CMakeLists.txt
 │   └── demo_terminal_ui.cpp
 ├── include/                        # 头文件（混合库：header-only + 编译单元声明）
@@ -578,6 +582,16 @@ My_lib/
 **后端 API**：`GET /api/sysinfo` 返回服务端每约 1 秒定时缓存的 CPU/内存/GPU/显存，前端轮询取回；各 API 职责与期望输入/输出结构见 [API 文档](examples/ai_cli/docs/API.md)。
 
 **详细文档：** [ai-cli 示例程序文档](examples/ai_cli/README.md)
+
+### 大庚剑阵 — WindowUI(SDL2) 粒子动画复刻
+
+`examples/大庚剑阵/sword_formation.cpp`：用本库的 WindowUI + SDL2 复刻原 three.js 原型（`index.html`）的「青竹蜂云剑」飞剑粒子群动画，500 把剑、四种阵型（莲花 / 护盾 / 游龙 / 大庚）与全部物理参数一一对齐。
+
+- **交互替换**：MediaPipe 手势识别 → 鼠标跟随（鼠标位置 unproject 到 z=0 平面作为剑阵中心）+ 按住键切阵型（左键护盾 / 右键大庚 / 中键游龙 / 松开莲花），滚轮缩放阵型（跨阵型保持、不被相机推拉抵消），右下角滑块实时增减剑数（50~1200），ESC 退出。
+- **性能架构**：SoA 连续存储 + 无状态 system 管线（formation/steering/projection）+ 软件 framebuffer（CPU 写 RGBA，每帧仅一次纹理上传 + 一次 blit），避免逐件即时绘制的掉帧。
+- **鱼群分离**：均匀空间哈希网格做 O(n) 多邻居分离（替代原型「只比较前一柄剑」），剑群移动时保持体积、不坍缩成一条线。
+- **窗口**：走库的高级封装 `declarative::create_frameless_window`（无边框 + 自绘标题栏）。
+- **构建/运行**：`cmake --build build --config Release --target example_dageng_sword_formation`，产物在 `build/bin/Release/大庚剑阵/`。
 
 ### my-cloud — 私有云存储系统
 

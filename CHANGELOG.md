@@ -7,6 +7,20 @@
 
 ***
 
+## \[Unreleased\] - 2026-09-10
+
+### ✨ 大庚剑阵示例（WindowUI/SDL2 复刻 three.js 飞剑动画）
+
+新增 `examples/大庚剑阵/sword_formation.cpp`：用本库 WindowUI(SDL2) 复刻同目录 three.js 原型 `index.html` 的「青竹蜂云剑」飞剑粒子群动画。
+
+- **忠实复刻**：500 把剑、四种阵型（莲花 / 护盾 / 游龙 / 大庚）的物理参数与 `SwordSwarm`/`DivineLightning`/`MagicCircle`/`ShieldOrb`/`StarField`/`SpiritParticles`/`CameraController` 各组件行为逐条对齐；软件 3D 透视投影 + 深度雾。
+- **交互替换**：MediaPipe 手势识别 → 鼠标跟随（鼠标位置 unproject 到 z=0 平面作为剑阵中心）+ 按住键切阵型（左键护盾 / 右键大庚 / 中键游龙 / 松开莲花），ESC 退出。
+- **性能架构**（经评审定案，不引入 ECS）：SoA 连续存储 + 无状态 system 管线（formation / steering / projection）+ 软件 framebuffer（CPU 写 RGBA32，每帧仅一次 `ui_texture::update_data` + 一次 `draw_texture`），规避即时绘制 ~2000 draw call 的掉帧根源。
+- **增强（同日二版）**：① 滚轮改为**阵型整体缩放**（作用于目标点相对中心的偏移、跨阵型保持；相机改用未缩放本征包围盒驱动，修复「放大不明显 / 切阵型弹回」）；② 右下角**剑数滑块**（左键拖动，50~1200 实时增减，`swarm_data::set_count` 围绕质心散布新剑）；③ **鱼群分离**——均匀空间哈希网格（`spatial_grid`，每帧重建、查 27 邻格）做 O(n) 多邻居分离，替代原型「只比较前一柄剑」，剑群移动时不再坍缩成一条线（护盾球面分布自身均匀，免除外力）。
+- **窗口**：走高级封装 `declarative::create_frameless_window`（无边框 + 自绘标题栏）。
+- **构建**：新增 `examples/大庚剑阵/CMakeLists.txt`（目标 `example_dageng_sword_formation`，输出 `build/bin/<配置>/大庚剑阵/`），`examples/CMakeLists.txt` 挂接。Release 构建通过，实机截图确认渲染正常。
+- **踩坑记录**：① 自定义控件需 `factory_registry` 注册到 `control_type::custom`；② `main(int, char**)` 必须带参，否则 `SDL_main` 成 C++ mangled 符号致 LNK2001；③ `SDL2::SDL2main` 在 mylib_ui_sdl2 为 PRIVATE 不传递，示例需显式补链。
+
 ## \[Unreleased\] - 2026-09-04
 
 ### ⚡ AI 神经网络配置审查改进（2026-09-03 计划，2026-09-04 落地）

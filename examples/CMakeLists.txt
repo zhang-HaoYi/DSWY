@@ -24,3 +24,6 @@ add_subdirectory(ai_cli)
 
 # my-cloud 私有云系统（客户端/服务器示例，测试已迁出）
 add_subdirectory(my-cloud)
+
+# 大庚剑阵 —— WindowUI(SDL2) 复刻 three.js 飞剑粒子群动画
+add_subdirectory(大庚剑阵)
