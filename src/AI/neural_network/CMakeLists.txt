@@ -15,6 +15,7 @@ set(AI_NN_RUNTIME_SOURCES
 set(AI_NN_CORE_SOURCES
     core/gemm.cpp
     core/cpu_dispatch.cpp
+    core/operator_base.cpp
 )
 
 # Neural Network 版本路由模块
@@ -48,6 +49,8 @@ set(AI_NEURAL_NETWORK_SOURCES
     operators/c2f_operator.cpp
     operators/sppf_operator.cpp
     operators/detect_head_operator.cpp
+    operators/layout_adaptor_operator.cpp
+    operators/attention_operator.cpp
     config/config_parser.cpp
     basic/basic_network.cpp
     builder/network_builder.cpp

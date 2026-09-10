@@ -17,6 +17,8 @@
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/core/layout.h"
 #include "AI/neural_network/basic/parameter.h"
+#include "AI/neural_network/gpu/compute_io.h"
+#include "AI/neural_network/gpu/gpu_tensor.h"
 
 #include <vector>
 #include <random>
@@ -69,6 +71,16 @@ public:
 
     // 输出布局：image→seq 输出 sequence；seq→image 输出 image
     LayoutKind layout() const override;
+
+    // 接受的输入布局：image→seq 接受 image；seq→image 接受 sequence
+    std::vector<LayoutKind> accepted_input_layouts() const override;
+
+    // GPU 支持（layout adaptor shader 路径）
+    bool supports_gpu() const override { return true; }
+
+    // 设备感知入口：使用 layout adaptor shader 保持 GPU 零传输
+    mylib::result<gpu::ComputeOutput>
+    forward_device(const gpu::ComputeInput& in) override;
 
     // 方向访问 / 设置（供 DAGBuilder 定制）
     LayoutAdaptorKind kind() const { return kind_; }

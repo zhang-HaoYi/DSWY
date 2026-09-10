@@ -346,8 +346,37 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             auto& op = operators[oi];
             auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
 
-            // 多输入算子：暂走 CPU forward_multi（GPU 多输入路由待后续）
+            // 多输入算子：GPU 路径走 forward_multi_device，否则 CPU forward_multi
             if (deps.size() > 1) {
+                if (use_gpu && op->supports_gpu()) {
+                    // 构造 ComputeInput 列表（优先复用前层 GPU 数据）
+                    std::vector<gpu::ComputeInput> multi_ci;
+                    for (auto& d : deps) {
+                        if (!dag_state_->dag->router.has(d)) {
+                            result.message = "DAGTrainer::run: 前向路由缺失 '" + d + "'";
+                            return false;
+                        }
+                        gpu::ComputeInput ci;
+                        if (dag_state_->dag->router.has_compute(d)) {
+                            const auto& prev_co = dag_state_->dag->router.get_compute(d);
+                            if (prev_co.has_gpu()) {
+                                ci = gpu::ComputeInput::from_gpu(prev_co.gpu, prev_co.layout);
+                            } else {
+                                ci = gpu::ComputeInput::from_cpu(prev_co.cpu, prev_co.layout);
+                            }
+                        } else {
+                            ci = gpu::ComputeInput::from_cpu(
+                                dag_state_->dag->router.get(d), LayoutKind::image);
+                        }
+                        multi_ci.push_back(std::move(ci));
+                    }
+                    auto fwd_r = op->forward_multi_device(multi_ci);
+                    if (fwd_r.ok()) {
+                        dag_state_->dag->router.store_compute(op_name, fwd_r.value());
+                        continue;
+                    }
+                    // GPU 失败 → 回退 CPU
+                }
                 std::vector<Tensor> multi_inputs;
                 for (auto& d : deps) {
                     if (!dag_state_->dag->router.has(d)) {
@@ -874,8 +903,35 @@ bool DAGTrainer::forward_impl_(const Tensor& input_4d, std::string& out_last) {
         auto& op = ops[oi];
         auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
 
-        // 多输入算子：暂走 CPU forward_multi（GPU 多输入路由待后续）
+        // 多输入算子：GPU 路径走 forward_multi_device，否则 CPU forward_multi
         if (deps.size() > 1) {
+            if (use_gpu && op->supports_gpu()) {
+                std::vector<gpu::ComputeInput> multi_ci;
+                for (auto& d : deps) {
+                    if (!dag_state_->dag->router.has(d)) {
+                        return false;
+                    }
+                    gpu::ComputeInput ci;
+                    if (dag_state_->dag->router.has_compute(d)) {
+                        const auto& prev_co = dag_state_->dag->router.get_compute(d);
+                        if (prev_co.has_gpu()) {
+                            ci = gpu::ComputeInput::from_gpu(prev_co.gpu, prev_co.layout);
+                        } else {
+                            ci = gpu::ComputeInput::from_cpu(prev_co.cpu, prev_co.layout);
+                        }
+                    } else {
+                        ci = gpu::ComputeInput::from_cpu(
+                            dag_state_->dag->router.get(d), LayoutKind::image);
+                    }
+                    multi_ci.push_back(std::move(ci));
+                }
+                auto fwd_r = op->forward_multi_device(multi_ci);
+                if (fwd_r.ok()) {
+                    dag_state_->dag->router.store_compute(op_name, fwd_r.value());
+                    continue;
+                }
+                // GPU 失败 → 回退 CPU
+            }
             std::vector<Tensor> multi_inputs;
             for (auto& d : deps) {
                 if (!dag_state_->dag->router.has(d)) {

@@ -13,6 +13,8 @@
 // - 全程 mylib::result，不抛异常；不支持 GPU
 
 #include "AI/neural_network/operators/layout_adaptor_operator.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/gpu/shaders/layout_adaptor_shader.h"
 
 #include <algorithm>
 #include <any>
@@ -52,6 +54,13 @@ LayoutKind LayoutAdaptorOperator::layout() const {
     return kind_ == LayoutAdaptorKind::IMAGE_TO_SEQ
         ? LayoutKind::sequence
         : LayoutKind::image;
+}
+
+std::vector<LayoutKind> LayoutAdaptorOperator::accepted_input_layouts() const {
+    // image→seq 接受 image 输入；seq→image 接受 sequence 输入
+    return kind_ == LayoutAdaptorKind::IMAGE_TO_SEQ
+        ? std::vector<LayoutKind>{LayoutKind::image}
+        : std::vector<LayoutKind>{LayoutKind::sequence};
 }
 
 mylib::result<Tensor> LayoutAdaptorOperator::forward(const Tensor& input) {
@@ -209,6 +218,198 @@ mylib::result<Tensor> LayoutAdaptorOperator::backward(const Tensor& grad_output)
     }
     dx.set_layout(LayoutKind::sequence);
     return mylib::result<Tensor>::success(std::move(dx));
+}
+
+// ==============================================================================
+// GPU 设备感知入口：使用 layout adaptor shader 保持 GPU 零传输
+// ==============================================================================
+
+mylib::result<gpu::ComputeOutput>
+LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
+    auto& ctx = compute::compute_context::instance();
+
+    // 无 GPU 输入或 GPU 不可用 → 回退 CPU
+    if (!in.has_gpu() || !ctx.available()) {
+        if (!in.has_cpu()) {
+            return mylib::result<gpu::ComputeOutput>::failure(
+                mylib::error_code::invalid_argument, "layout_adaptor forward_device: 无输入数据");
+        }
+        auto r = forward(in.cpu);
+        if (!r.ok()) {
+            return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+        }
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::cpu_result(r.value(), in.layout));
+    }
+
+    // 从 GPU 输入获取形状
+    const auto& gpu_in = in.gpu;
+    if (!gpu_in.has_shape() || gpu_in.shape().empty()) {
+        // 无形状信息 → 回退 CPU
+        if (!in.has_cpu()) {
+            return mylib::result<gpu::ComputeOutput>::failure(
+                mylib::error_code::invalid_argument, "layout_adaptor forward_device: 缺少形状信息");
+        }
+        auto r = forward(in.cpu);
+        if (!r.ok()) {
+            return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+        }
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::cpu_result(r.value(), in.layout));
+    }
+
+    const auto& shape = gpu_in.shape();
+    auto* disp = ctx.dispatcher();
+
+    if (kind_ == LayoutAdaptorKind::IMAGE_TO_SEQ) {
+        // image→seq: [B,C,H,W] → [B, H*W, C]
+        if (shape.size() != 4) {
+            return mylib::result<gpu::ComputeOutput>::failure(
+                mylib::error_code::invalid_argument, "layout_adaptor GPU: image→seq 需要 4D 输入");
+        }
+        int B = static_cast<int>(shape[0]);
+        int C = static_cast<int>(shape[1]);
+        int H = static_cast<int>(shape[2]);
+        int W = static_cast<int>(shape[3]);
+        int T = H * W;
+        uint32_t total_elems = static_cast<uint32_t>(B * T * C);
+
+        // 分配输出
+        gpu::GpuTensor gpu_out;
+        if (!ctx.allocate_gpu_tensor(gpu_out, total_elems, LayoutKind::sequence)) {
+            return mylib::result<gpu::ComputeOutput>::failure(
+                mylib::error_code::internal_error, "layout_adaptor GPU: 输出分配失败");
+        }
+
+        // 设置 shader
+        rhi::compute_shader_config cfg;
+        cfg.shader_source = gpu::shaders::k_layout_image_to_seq_glsl;
+        cfg.entry_point = "main";
+        cfg.local_size_x = 256;
+        cfg.name = "layout_image_to_seq";
+        cfg.push_constants = {
+            static_cast<uint32_t>(B), static_cast<uint32_t>(C),
+            static_cast<uint32_t>(H), static_cast<uint32_t>(W),
+            total_elems
+        };
+
+        std::vector<rhi::descriptor_binding> bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, 0},
+            {1, rhi::descriptor_type::storage_buffer, 1, 0}
+        };
+
+        if (!disp->set_shader(cfg)) {
+            return mylib::result<gpu::ComputeOutput>::failure(
+                mylib::error_code::internal_error, "layout_adaptor GPU: 设置着色器失败");
+        }
+        if (!disp->create_and_bind_descriptor_set(bindings)) {
+            return mylib::result<gpu::ComputeOutput>::failure(
+                mylib::error_code::internal_error, "layout_adaptor GPU: 创建描述符集失败");
+        }
+
+        disp->bind_buffer(0,
+            &const_cast<std::shared_ptr<rhi::buffer>&>(gpu_in.buffer()),
+            rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(1, &gpu_out.buffer(), rhi::descriptor_type::storage_buffer);
+
+        auto dr = disp->dispatch_global(total_elems, 1, 1);
+        if (!dr.success) {
+            return mylib::result<gpu::ComputeOutput>::failure(
+                mylib::error_code::internal_error,
+                "layout_adaptor GPU: dispatch 失败: " + dr.error_message);
+        }
+
+        // 缓存形状供 backward 使用
+        cached_b_ = B;
+        cached_c_ = C;
+        cached_h_ = H;
+        cached_w_ = W;
+        cached_t_ = T;
+
+        gpu_out.set_shape({static_cast<size_t>(B), static_cast<size_t>(T), static_cast<size_t>(C)});
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::gpu_result(std::move(gpu_out), LayoutKind::sequence));
+    }
+
+    // seq→image: [B, T, C] → [B, C, H, W]
+    if (shape.size() != 3) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::invalid_argument, "layout_adaptor GPU: seq→image 需要 3D 输入");
+    }
+    int B = static_cast<int>(shape[0]);
+    int T = static_cast<int>(shape[1]);
+    int C = static_cast<int>(shape[2]);
+
+    // 需要 H、W
+    if (spatial_.size() != 2) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::invalid_argument, "layout_adaptor GPU: seq→image 缺少 spatial 尺寸");
+    }
+    int H = spatial_[0];
+    int W = spatial_[1];
+    if (H <= 0 || W <= 0 || H * W != T) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::invalid_argument, "layout_adaptor GPU: spatial 与序列长不匹配");
+    }
+
+    uint32_t total_elems = static_cast<uint32_t>(B * C * H * W);
+
+    // 分配输出
+    gpu::GpuTensor gpu_out;
+    if (!ctx.allocate_gpu_tensor(gpu_out, total_elems, LayoutKind::image)) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error, "layout_adaptor GPU: 输出分配失败");
+    }
+
+    // 设置 shader
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = gpu::shaders::k_layout_seq_to_image_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "layout_seq_to_image";
+    cfg.push_constants = {
+        static_cast<uint32_t>(B), static_cast<uint32_t>(C),
+        static_cast<uint32_t>(H), static_cast<uint32_t>(W),
+        total_elems
+    };
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+
+    if (!disp->set_shader(cfg)) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error, "layout_adaptor GPU: 设置着色器失败");
+    }
+    if (!disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error, "layout_adaptor GPU: 创建描述符集失败");
+    }
+
+    disp->bind_buffer(0,
+        &const_cast<std::shared_ptr<rhi::buffer>&>(gpu_in.buffer()),
+        rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &gpu_out.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(total_elems, 1, 1);
+    if (!dr.success) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error,
+            "layout_adaptor GPU: dispatch 失败: " + dr.error_message);
+    }
+
+    // 缓存形状
+    cached_b_ = B;
+    cached_c_ = C;
+    cached_h_ = H;
+    cached_w_ = W;
+    cached_t_ = T;
+
+    gpu_out.set_shape({static_cast<size_t>(B), static_cast<size_t>(C),
+                       static_cast<size_t>(H), static_cast<size_t>(W)});
+    return mylib::result<gpu::ComputeOutput>::success(
+        gpu::ComputeOutput::gpu_result(std::move(gpu_out), LayoutKind::image));
 }
 
 } // namespace AI::neural_network::operators

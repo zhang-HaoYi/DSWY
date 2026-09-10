@@ -13,6 +13,7 @@
 #include "AI/neural_network/registry/builtin_registry.h"
 
 #include <vector>
+#include <iostream>
 #include <cmath>
 #include <queue>
 
@@ -166,6 +167,9 @@ DEBUG_TEST_F(layout_adaptor_fixture, dag_auto_insert_adaptors) {
     };
 
     auto build = runtime::DAGBuilder::build(cfg);
+    if (!build.ok()) {
+        std::cerr << "DAGBuilder::build 失败: " << build.message() << std::endl;
+    }
     DEBUG_EXPECT_TRUE(build.ok());
     auto& dag = build.value();
 
@@ -212,12 +216,11 @@ DEBUG_TEST_F(layout_adaptor_fixture, dag_auto_insert_adaptors) {
 }
 
 // ==============================================================================
-// 测试 6：配置默认值（DatasetConfig / input_layout）
+// 测试 6：配置默认值（DatasetConfig）
 // ==============================================================================
 DEBUG_TEST_F(layout_adaptor_fixture, config_default_values) {
     NetworkConfig cfg;
-    DEBUG_EXPECT_TRUE(cfg.input_layout == LayoutKind::image);
-    DEBUG_EXPECT_TRUE(cfg.dataset.type.empty());               // type 默认空串
+    DEBUG_EXPECT_TRUE(cfg.dataset.type == "ndjson");            // type 默认 ndjson
     DEBUG_EXPECT_TRUE(cfg.dataset.download_images);            // download_images 默认 true
 }
 

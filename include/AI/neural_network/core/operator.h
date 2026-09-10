@@ -94,6 +94,12 @@ public:
             gpu::ComputeOutput::cpu_result(r.value(), in.layout));
     }
 
+    // 多输入设备感知入口：供 Concat/DetectHead 等多输入算子在 GPU 路径下执行。
+    // 默认实现：逐输入转 CPU Tensor，调用 forward_multi，标记 CPU 结果。
+    // GPU 算子 override 后可保持输入在 GPU 上零传输拼接。
+    virtual mylib::result<gpu::ComputeOutput>
+    forward_multi_device(const std::vector<gpu::ComputeInput>& inputs);
+
     // 参数统一访问：可训练参数列表（含权重+偏置）
     virtual const std::vector<Parameter*>& parameters() = 0;
 

@@ -23,6 +23,8 @@
 #include "AI/neural_network/operators/sppf_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
 #include "AI/neural_network/operators/conv_bn_silu_operator.h"
+#include "AI/neural_network/operators/attention_operator.h"
+#include "AI/neural_network/operators/layout_adaptor_operator.h"
 
 // 损失函数头文件
 #include "AI/neural_network/registry/loss_operators.h"
@@ -96,6 +98,23 @@ void ensure_built_in_registered() {
         // 融合算子：推理态 conv→bn+silu 单算子，训练态走内部子链
         OperatorRegistry::register_operator("conv_bn_silu",
             []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::ConvBnSiLUOperator>(); },
+            LayoutKind::image);
+
+        // 注意力算子（sequence 布局锚点）
+        OperatorRegistry::register_operator("attention",
+            []() -> std::unique_ptr<OperatorBase> { return std::make_unique<operators::AttentionOperator>(); },
+            LayoutKind::sequence);
+
+        // 布局适配器（内部算子，DAGBuilder 自动插入）
+        OperatorRegistry::register_operator("_layout_adaptor_image_to_seq",
+            []() -> std::unique_ptr<OperatorBase> {
+                return std::make_unique<operators::LayoutAdaptorOperator>(operators::LayoutAdaptorKind::IMAGE_TO_SEQ);
+            },
+            LayoutKind::sequence);
+        OperatorRegistry::register_operator("_layout_adaptor_seq_to_image",
+            []() -> std::unique_ptr<OperatorBase> {
+                return std::make_unique<operators::LayoutAdaptorOperator>(operators::LayoutAdaptorKind::SEQ_TO_IMAGE);
+            },
             LayoutKind::image);
 
         // ── 内置损失函数注册 ──

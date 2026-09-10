@@ -14,6 +14,8 @@
 
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/gpu/compute_io.h"
+#include "AI/neural_network/gpu/gpu_tensor.h"
 
 #include <vector>
 #include <random>
@@ -38,6 +40,10 @@ public:
     // 多输入前向传播：沿 dim 拼接多个输入张量
     mylib::result<Tensor> forward_multi(const std::vector<Tensor>& inputs) override;
 
+    // GPU 版多输入前向：保持输入在 GPU 上零传输拼接
+    mylib::result<gpu::ComputeOutput>
+    forward_multi_device(const std::vector<gpu::ComputeInput>& inputs) override;
+
     // 反向传播：按原尺寸沿 dim split 梯度（返回第一个输入的梯度）
     mylib::result<Tensor> backward(const Tensor& grad_output) override;
 
@@ -61,6 +67,9 @@ public:
 
     // 结构参数访问
     int dim() const { return dim_; }
+
+    // GPU 支持（concat shader 路径）
+    bool supports_gpu() const override { return true; }
 
 private:
     int dim_ = 1;                          // 拼接维度（默认 1 = 通道维）

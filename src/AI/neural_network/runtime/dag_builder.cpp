@@ -80,6 +80,119 @@ mylib::result<void> try_setup_operator(
 }
 
 /**
+ * @brief 自动插入布局适配器：在 image↔sequence 布局不兼容的边上自动插入 LayoutAdaptor 算子
+ *
+ * 逻辑：
+ * - 遍历 connections，检测 from→to 的布局是否不兼容
+ * - image→sequence: 插入 _layout_adaptor_image_to_seq
+ * - sequence→image: 插入 _layout_adaptor_seq_to_image
+ * - 适配器命名: "_adaptor_<from>_<to>_<index>"
+ * - seq→image 适配器需要 spatial 参数（从下游算子的 params 推断）
+ */
+NetworkConfig insert_layout_adaptors(const NetworkConfig& config) {
+    // 构建算子名→类型映射
+    std::map<std::string, std::string> type_of;
+    std::map<std::string, const OperatorConfig*> name_to_op;
+    for (const auto& op : config.operators) {
+        if (!op.name.empty()) {
+            type_of[op.name] = op.type;
+            name_to_op[op.name] = &op;
+        }
+    }
+
+    // 获取算子布局
+    auto get_layout = [&](const std::string& name) -> LayoutKind {
+        if (name == "input") return LayoutKind::image;
+        auto it = type_of.find(name);
+        if (it == type_of.end()) return LayoutKind::image;
+        auto lr = registry::OperatorRegistry::get_layout(it->second);
+        return lr.ok() ? lr.value() : LayoutKind::image;
+    };
+
+    // 检查布局是否兼容（同布局或 accepted_input_layouts 包含对方）
+    auto layouts_compatible = [](LayoutKind from, LayoutKind to) -> bool {
+        if (from == to) return true;
+        // image→sequence 或 sequence→image 需要适配器
+        return false;
+    };
+
+    std::vector<OperatorConfig> new_ops = config.operators;
+    std::vector<Connection> new_conn;
+    new_conn.reserve(config.connections.size() * 2);
+    int adaptor_idx = 0;
+
+    for (const auto& conn : config.connections) {
+        LayoutKind from_layout = get_layout(conn.from);
+        LayoutKind to_layout = get_layout(conn.to);
+
+        if (layouts_compatible(from_layout, to_layout)) {
+            new_conn.push_back(conn);
+            continue;
+        }
+
+        // 需要插入适配器
+        std::string adaptor_name;
+        std::string adaptor_type;
+
+        if (from_layout == LayoutKind::image && to_layout == LayoutKind::sequence) {
+            // image → seq
+            adaptor_type = "_layout_adaptor_image_to_seq";
+            adaptor_name = "_layout_adaptor_image_to_seq_" + std::to_string(adaptor_idx++);
+
+            OperatorConfig adaptor_cfg;
+            adaptor_cfg.type = adaptor_type;
+            adaptor_cfg.name = adaptor_name;
+            new_ops.push_back(std::move(adaptor_cfg));
+
+            new_conn.push_back({conn.from, adaptor_name});
+            new_conn.push_back({adaptor_name, conn.to});
+        } else if (from_layout == LayoutKind::sequence && to_layout == LayoutKind::image) {
+            // seq → image：需要 spatial 参数
+            adaptor_type = "_layout_adaptor_seq_to_image";
+            adaptor_name = "_layout_adaptor_seq_to_image_" + std::to_string(adaptor_idx++);
+
+            OperatorConfig adaptor_cfg;
+            adaptor_cfg.type = adaptor_type;
+            adaptor_cfg.name = adaptor_name;
+
+            // 从下游算子的 params 推断 spatial（如 conv2d 的 kernel_size/stride/padding）
+            auto target_it = name_to_op.find(conn.to);
+            if (target_it != name_to_op.end()) {
+                const auto& target_params = target_it->second->params;
+                auto get_int = [&](const std::string& key) -> int {
+                    auto it = target_params.find(key);
+                    if (it == target_params.end()) return 0;
+                    if (auto* p = std::any_cast<int>(&it->second))     return *p;
+                    if (auto* p = std::any_cast<double>(&it->second))  return static_cast<int>(*p);
+                    return 0;
+                };
+                int k = get_int("kernel_size");
+                int s = get_int("stride");
+                int p = get_int("padding");
+                if (k > 0 && s > 0) {
+                    // 输出空间尺寸 = (输入 - k + 2*p) / s + 1
+                    // 但这里我们不知道输入空间尺寸，所以先设为 {1,1}
+                    // 实际空间尺寸会在运行期从 tensor shape 推断
+                    adaptor_cfg.params["spatial"] = std::vector<int>{1, 1};
+                }
+            }
+
+            new_ops.push_back(std::move(adaptor_cfg));
+            new_conn.push_back({conn.from, adaptor_name});
+            new_conn.push_back({adaptor_name, conn.to});
+        } else {
+            // 无法处理的布局组合，保持原样（后续校验会报错）
+            new_conn.push_back(conn);
+        }
+    }
+
+    NetworkConfig out = config;
+    out.operators = std::move(new_ops);
+    out.connections = std::move(new_conn);
+    return out;
+}
+
+/**
  * @brief 自动推导融合 pass：将首尾相连的 conv2d→batch_norm→silu 三连折叠为 conv_bn_silu
  *
  * 判定条件（防误伤）：
@@ -291,7 +404,10 @@ mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
     // ── Step 0: 算子自动融合 pass（conv2d→bn→silu 三连 → conv_bn_silu）──
     // 由 config.operator_fusion 控制：开启则自动折叠（推理态 CBS 快路径）；
     // 关闭则保留原始独立 conv/bn/silu 算子（训练态走各自完整 GPU forward+backward）。
-    const NetworkConfig cfg = config.operator_fusion ? fuse_conv_bn_silu(config) : config;
+    const NetworkConfig fused_cfg = config.operator_fusion ? fuse_conv_bn_silu(config) : config;
+
+    // ── Step 0.5: 自动插入布局适配器（image↔sequence 边界转换）──
+    const NetworkConfig cfg = insert_layout_adaptors(fused_cfg);
 
     // ── Step 1: 拓扑排序 ──
     auto sort_result = topological_sort(cfg.operators, cfg.connections);
@@ -354,29 +470,42 @@ mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
     }
 
     // ── Step 2.5: 布局兼容性校验 ──
-    // 从注册表获取每个算子声明的布局，校验相邻节点布局一致
+    // 从算子实例获取布局和 accepted_input_layouts，校验相邻节点布局兼容
     {
-        std::map<std::string, LayoutKind> node_layouts;
-        // input 节点默认 image 布局
-        node_layouts["input"] = LayoutKind::image;
-        for (const auto& name : sorted_names) {
-            auto config_it = name_to_config.find(name);
-            if (config_it != name_to_config.end()) {
-                auto layout_result = registry::OperatorRegistry::get_layout(config_it->second->type);
-                node_layouts[name] = layout_result.ok() ? layout_result.value() : LayoutKind::image;
-            }
+        // 构建 算子名 → 算子实例 映射
+        std::map<std::string, std::shared_ptr<OperatorBase>> name_to_op;
+        for (size_t i = 0; i < sorted_names.size(); ++i) {
+            name_to_op[sorted_names[i]] = result->operators[i];
         }
 
         for (const auto& conn : cfg.connections) {
-            auto from_it = node_layouts.find(conn.from);
-            auto to_it = node_layouts.find(conn.to);
-            if (from_it != node_layouts.end() && to_it != node_layouts.end()) {
-                if (!layouts_compatible(from_it->second, to_it->second)) {
-                    return mylib::result<std::unique_ptr<DAGBuildResult>>::failure(
-                        mylib::error_code::invalid_argument,
-                        layout_mismatch_error(conn.from, from_it->second,
-                                              conn.to, to_it->second));
+            // 获取 from 的输出布局
+            LayoutKind from_layout = LayoutKind::image;
+            if (conn.from == "input") {
+                from_layout = LayoutKind::image;
+            } else if (auto it = name_to_op.find(conn.from); it != name_to_op.end()) {
+                from_layout = it->second->layout();
+            }
+
+            // 获取 to 的接受输入布局
+            auto to_it = name_to_op.find(conn.to);
+            if (to_it == name_to_op.end()) continue;
+            auto accepted = to_it->second->accepted_input_layouts();
+
+            // 检查 from_layout 是否在 to 的 accepted_input_layouts 中
+            bool compatible = false;
+            for (auto lk : accepted) {
+                if (lk == from_layout) {
+                    compatible = true;
+                    break;
                 }
+            }
+
+            if (!compatible) {
+                return mylib::result<std::unique_ptr<DAGBuildResult>>::failure(
+                    mylib::error_code::invalid_argument,
+                    layout_mismatch_error(conn.from, from_layout,
+                                          conn.to, to_it->second->layout()));
             }
         }
     }

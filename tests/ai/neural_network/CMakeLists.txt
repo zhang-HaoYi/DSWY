@@ -691,3 +691,23 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_training_e2e PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_training_e2e COMMAND test_gpu_training_e2e)
+
+# ------------------------------------------------------------------------------
+# 布局适配器测试（LayoutAdaptorOperator：image↔sequence 转换 + 运行期布局断言）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_layout_adaptor
+    SOURCES test_layout_adaptor.cpp
+    DEPENDS ai_neural_network debug_test
+)
+add_test(NAME test_layout_adaptor COMMAND test_layout_adaptor)
+
+# ------------------------------------------------------------------------------
+# 注意力算子测试（AttentionOperator：前反向 + 数值对拍 + 布局校验）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_attention_operator
+    SOURCES test_attention_operator.cpp
+    DEPENDS ai_neural_network debug_test
+)
+add_test(NAME test_attention_operator COMMAND test_attention_operator)
