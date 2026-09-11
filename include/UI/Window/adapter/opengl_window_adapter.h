@@ -4,7 +4,9 @@
 #include "../backend/rhi/rhi_ui_context.h"
 #include "../../../rhi/opengl/gl_context.h"
 #include "../../../rhi/opengl/gl_device.h"
+#include "../../../rhi/sdl2/window.h"
 #include "../../../rhi/window/rhi_utils.h"
+#include "../../../message/print.hpp"
 #include <GL/glew.h>
 #include <memory>
 #include <functional>
@@ -44,7 +46,11 @@ namespace ui {
                 return false;
             }
 
-            m_ui_context = std::make_unique<rhi_ui_context>();
+            // 基类 m_ui_context 是 unique_ptr<ui_context>，set_external_sdl_semantics 等
+            // RHI 专有接口需经具体类型指针调用，故另存一份裸指针（所有权仍在基类）。
+            auto ui_ctx = std::make_unique<rhi_ui_context>();
+            m_rhi_ui_context = ui_ctx.get();
+            m_ui_context = std::move(ui_ctx);
 
             ui_config ui_cfg;
             ui_cfg.width = m_window->get_width();
@@ -52,14 +58,36 @@ namespace ui {
             ui_cfg.title = m_window->get_title();
             ui_cfg.vsync = config.enable_vsync;
             ui_cfg.clear_color = config.clear_color;
+            m_clear_color = config.clear_color;
 
-            if (!m_ui_context->initialize(ui_cfg)) {
+            // 关键修复①：以「外部窗口语义」初始化 UI 上下文——传入 SDL_Window* 并声明
+            // SDL 语义，使 get_native_window_id() 返回真实 SDL windowID。
+            // 此前走 initialize(ui_cfg) 自建语义，native_id 恒为 0，SDL 事件按
+            // windowID 路由全部失配（ESC/关闭/resize 不生效），且 present() 后无人
+            // swap，画面停留在后缓冲 ⇒「黑屏一闪即超时退出」。
+            bool ui_ok = false;
+            if (auto* sdl_win = dynamic_cast<sdl2::window*>(m_window)) {
+                m_rhi_ui_context->set_external_sdl_semantics(true);
+                ui_ok = m_ui_context->initialize_from_native(
+                    static_cast<void*>(sdl_win->get_window()),
+                    static_cast<void*>(sdl_win->get_gl_context()));
+            } else {
+                // 非 SDL 平台窗口（如 GLFW）：退回自建语义（无事件路由增强）
+                ui_ok = m_ui_context->initialize(ui_cfg);
+            }
+            if (!ui_ok) {
                 m_ui_context.reset();
+                m_rhi_ui_context = nullptr;
                 m_gl_context->shutdown();
                 delete m_gl_context;
                 m_gl_context = nullptr;
                 return false;
             }
+            // initialize_from_native 不携带尺寸/标题/清屏色（接口只收裸句柄），此处补齐
+            m_ui_context->set_size(ui_cfg.width, ui_cfg.height);
+            m_ui_context->set_title(ui_cfg.title);
+            m_ui_context->set_vsync(ui_cfg.vsync);
+            m_ui_context->set_clear_color(ui_cfg.clear_color);
 
             m_initialized = true;
             return true;
@@ -71,6 +99,7 @@ namespace ui {
             }
 
             m_ui_context.reset();
+            m_rhi_ui_context = nullptr;
 
             if (m_gl_context) {
                 m_gl_context->shutdown();
@@ -90,6 +119,12 @@ namespace ui {
                 glDisable(GL_DEPTH_TEST);
             }
 
+            // 关键修复②：外部窗口模式下 rhi_ui_context::begin_frame 不会 clear
+            // （m_owns_context==false），由适配器负责清屏，否则后缓冲残留脏内容。
+            glClearColor(m_clear_color.r / 255.0f, m_clear_color.g / 255.0f,
+                         m_clear_color.b / 255.0f, m_clear_color.a / 255.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+
             m_ui_context->begin_frame();
         }
 
@@ -102,6 +137,12 @@ namespace ui {
             if (!m_initialized) return;
 
             m_ui_context->present();
+
+            // 关键修复③：present() 只做 glFlush/submit（提交命令），不含缓冲区交换。
+            // 由适配器调用平台窗口 swap_buffers()（SDL_GL_SwapWindow），画面才上屏。
+            if (m_window) {
+                m_window->swap_buffers();
+            }
 
             if (m_config.enable_depth_test) {
                 glEnable(GL_DEPTH_TEST);
@@ -162,6 +203,8 @@ namespace ui {
 
     private:
         rhi::opengl::gl_context* m_gl_context;
+        rhi_ui_context* m_rhi_ui_context = nullptr;     // RHI 专有接口用裸指针（所有权在基类 m_ui_context）
+        color m_clear_color = color(25, 25, 25, 255);   // 每帧清屏色（来自适配器 config）
     };
 
     inline std::unique_ptr<opengl_window_adapter> create_opengl_adapter(win::window* window, bool owns_window = false) {
