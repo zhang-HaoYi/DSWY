@@ -489,6 +489,21 @@ int run_rhi_demo(RhiKind kind) {
     auto& sc  = ctx.get_scene();
     sc.on_enter();
 
+    // 自绘制标题栏：复用 window_titlebar + scene::init_titlebar()，与 SDL2 路径一致。
+    // content_viewport() 会自动扣除标题栏高度，布局视口从标题栏之下开始。
+    {
+        window_theme tb_theme;
+        tb_theme.titlebar.enabled   = true;
+        tb_theme.titlebar.height    = 32;
+        tb_theme.titlebar.background= ui::color::from_hex(0x3366CC);
+        tb_theme.titlebar.text_color= ui::color::from_hex(0xFFFFFF);
+        tb_theme.borderless         = true;
+        sc.init_titlebar(tb_theme,
+            kind == RhiKind::opengl ? "WindowUI RHI(OpenGL) Demo"
+                                    : "WindowUI RHI(DirectX12) Demo",
+            &ctx);
+    }
+
     // 可选9：scene 尺寸异常（后端未上报宽高为 0）时回退到 spec 默认 880×640
     int vw = sc.width()  > 0 ? sc.width()  : 880;
     int vh = sc.height() > 0 ? sc.height() : 640;
