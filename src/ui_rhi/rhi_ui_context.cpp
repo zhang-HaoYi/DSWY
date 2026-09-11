@@ -159,6 +159,11 @@ uint32_t rhi_ui_context::get_native_window_id() const {
 // present() 实现：提交当前帧到 GPU
 // 优先通过 RHI 抽象接口提交（跨后端），无 RHI 设备时降级到 glFlush
 void rhi_ui_context::present() {
+    // RHI-only 模式（如 DX12，注入了外部设备）：渲染命令已在 flush_batch_rhi 中
+    // 通过 submit_and_wait 提交，这里不再 glFlush（DX 无 GL 上下文，触碰即 AV）。
+    if (m_rhi_device) {
+        return;
+    }
     auto* dev = rhi::get_active_device();
     if (dev) {
         // 通过 RHI command_buffer 统一提交流程

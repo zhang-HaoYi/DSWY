@@ -6,6 +6,8 @@
 #include "../backend/rhi/rhi_ui_context.h"
 #include "../../../rhi/directx12/dx12_context.h"
 #include "../../../rhi/directx12/dx12_device.h"
+#include "../../../rhi/active_device.h"
+#include "../../../rhi/sdl2/window.h"
 #include "../../../rhi/window/rhi_utils.h"
 #include <memory>
 #include <functional>
@@ -56,25 +58,60 @@ namespace ui {
                 return false;
             }
 
-            m_ui_context = std::make_unique<rhi_ui_context>();
+            // ===== 关键修复：DX12 不再走「无 device 的直接 GL 渲染器」路径 =====
+            // 旧实现调 rhi_ui_context::initialize(ui_cfg)，其内部渲染器硬编码编译
+            // GLSL / glViewport 等裸 GL 调用，而 DX12 窗口没有当前 GL 上下文 ⇒ 访问违例
+            // （demo 甚至用 SEH 吞掉）。现改为：创建 dx12_device 并注入 UI 上下文，
+            // 渲染器进入 RHI-only 模式（原生 HLSL、按后端分派），彻底不触碰 GL。
+            try {
+                m_rhi_device = m_dx12_context->get_device();
+            } catch (const std::exception& e) {
+                print(MES::_err, std::string("<DX12_Window_Adapter> 创建 RHI 设备失败: ") + e.what());
+                m_dx12_context->shutdown();
+                delete m_dx12_context;
+                m_dx12_context = nullptr;
+                return false;
+            }
+            rhi::set_active_device(m_rhi_device.get());
 
-            ui_config ui_cfg;
-            ui_cfg.width = width;
-            ui_cfg.height = height;
-            ui_cfg.title = m_window->get_title();
-            ui_cfg.vsync = config.enable_vsync;
-            ui_cfg.clear_color = config.clear_color;
+            auto ui_ctx = std::make_unique<rhi_ui_context>();
+            m_rhi_ui_context = ui_ctx.get();
+            m_ui_context = std::move(ui_ctx);
+            m_rhi_ui_context->set_rhi_device(m_rhi_device.get());
 
-            if (!m_ui_context->initialize(ui_cfg)) {
+            // 外部窗口语义：SDL 窗口传入 SDL_Window*（事件路由/窗口属性可用）；
+            // 非 SDL 窗口退回 HWND（未声明 SDL 语义 ⇒ SDL 分支不触发，安全空转）。
+            bool ui_ok = false;
+            if (auto* sdl_win = dynamic_cast<sdl2::window*>(m_window)) {
+                m_rhi_ui_context->set_external_sdl_semantics(true);
+                ui_ok = m_rhi_ui_context->initialize_from_native(
+                    static_cast<void*>(sdl_win->get_window()), nullptr);
+            } else {
+                ui_ok = m_rhi_ui_context->initialize_from_native(
+                    m_window->get_native_window_handle(), nullptr);
+            }
+
+            if (!ui_ok) {
+                // 干净失败：不崩溃、明确报错（里程碑 B；出图链路属里程碑 A）
+                print(MES::_err, "<DX12_Window_Adapter> UI 渲染器 RHI 路径初始化失败（DX12 出图链路未接通或着色器编译失败）");
                 m_ui_context.reset();
+                m_rhi_ui_context = nullptr;
+                rhi::set_active_device(nullptr);
+                m_rhi_device.reset();
                 m_dx12_context->shutdown();
                 delete m_dx12_context;
                 m_dx12_context = nullptr;
                 return false;
             }
 
+            m_ui_context->set_size(width, height);
+            m_ui_context->set_title(m_window->get_title());
+            m_ui_context->set_vsync(config.enable_vsync);
+            m_ui_context->set_clear_color(config.clear_color);
+            m_clear_color = config.clear_color;
+
             m_initialized = true;
-            print(MES::_inf, "<DX12_Window_Adapter> DirectX 12窗口适配器初始化成功");
+            print(MES::_inf, "<DX12_Window_Adapter> DirectX 12窗口适配器初始化成功（RHI-only 模式）");
             return true;
         }
 
@@ -84,6 +121,9 @@ namespace ui {
             }
 
             m_ui_context.reset();
+            m_rhi_ui_context = nullptr;
+            rhi::set_active_device(nullptr);
+            m_rhi_device.reset();
 
             if (m_dx12_context) {
                 m_dx12_context->shutdown();
@@ -161,6 +201,9 @@ namespace ui {
 
     private:
         rhi::directx12::dx12_context* m_dx12_context;
+        std::unique_ptr<rhi::device> m_rhi_device;   // DX12 RHI 设备（适配器持有，注入 UI 上下文）
+        rhi_ui_context* m_rhi_ui_context = nullptr;  // RHI 专有接口裸指针（所有权在基类 m_ui_context）
+        color m_clear_color = color(25, 25, 25, 255);
     };
 
     inline std::unique_ptr<dx12_window_adapter> create_dx12_adapter(win::window* window, bool owns_window = false) {

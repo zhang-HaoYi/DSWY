@@ -82,6 +82,11 @@ namespace ui {
         void push_scissor(const rect& r) override;
         void pop_scissor() override;
 
+        // RHI-only 模式下出图链路是否已接通。
+        // DX12 的 RTV 绑定 / 资源 barrier / 纹理 SRV 根参数属里程碑 A，尚未实现，
+        // 故 DX 下返回 false ⇒ flush 时安全短路（不录制无效命令，避免崩溃）。
+        bool rhi_output_ready() const;
+
         rect get_current_scissor() const override {
             if (m_scissor_stack.empty()) {
                 return {0, 0, m_current_width, m_current_height};
@@ -118,6 +123,10 @@ namespace ui {
         // ===== RHI 抽象路径成员 =====
         rhi::device* m_rhi_device = nullptr; // Phase 4a: RHI 设备引用（可选，nullptr 时降级为直接 GL 调用）
         rhi_rendering_resources m_rhi_res;   // Phase 4c/4d: RHI 渲染资源
+        // RHI-only 模式：由 initialize(w,h,device) 在 device 非空时置位。
+        // 该模式下渲染器不得触碰任何裸 GL 调用（DX 窗口无 GL 上下文，触碰即 AV）；
+        // 传统 GL 适配器（无 device）不受影响，仍走直接 GL 路径。
+        bool m_rhi_only_mode = false;
 
         // ===== SDF 着色器 =====
         uint32_t m_sdf_shader_program = 0;  // SDF 圆角矩形着色器程序

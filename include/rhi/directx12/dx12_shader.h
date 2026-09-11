@@ -142,16 +142,30 @@ namespace directx12 {
 
             if (is_hlsl) {
                 print(MES::_log, "<DX12_Shader> 检测到HLSL代码，直接编译");
-                
+
+                // 阶段探测顺序至关重要：
+                //   1) compute：[numthreads( 是计算着色器独有特征，最先判定；
+                //   2) fragment：FS 必然输出 SV_Target，而 VS 不会——用 SV_Target 区分 FS；
+                //   3) vertex：VS 输出 SV_Position。
+                // 注意：FS 的输入结构（PSInput）通常也带 SV_Position，故必须先于 vertex 判定，
+                // 否则 FS 会被误判为 VS（旧顺序即此 bug：先查 SV_Position 导致 FS→cs_5_1→X3084）。
+                // 语义大小写：HLSL 语义大小写不敏感，此处同时匹配 SV_Position / SV_POSITION。
+                const bool has_position =
+                    (code.find("SV_Position") != std::string::npos ||
+                     code.find("SV_POSITION") != std::string::npos);
+                const bool has_target =
+                    (code.find("SV_Target") != std::string::npos ||
+                     code.find("SV_TARGET") != std::string::npos);
+
                 shader_stage stage = shader_stage::compute;
-                if (code.find("SV_POSITION") != std::string::npos) {
-                    stage = shader_stage::vertex;
-                } else if (code.find("SV_Target") != std::string::npos) {
-                    stage = shader_stage::fragment;
-                } else if (code.find("[numthreads(") != std::string::npos) {
+                if (code.find("[numthreads(") != std::string::npos) {
                     stage = shader_stage::compute;
+                } else if (has_target) {
+                    stage = shader_stage::fragment;
+                } else if (has_position) {
+                    stage = shader_stage::vertex;
                 }
-                
+
                 result.push_back({stage, code});
                 return result;
             }

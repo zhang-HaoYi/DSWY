@@ -88,29 +88,61 @@ namespace ui {
         return true;
     }
 
-    // Phase 4a: RHI 设备感知初始化（存储设备引用，后续逐步替代直接 GL 调用）
+    // Phase 4a: RHI 设备感知初始化（后端无关，逐步替代直接 GL 调用）
     bool rhi_ui_renderer::initialize(int width, int height, rhi::device* device) {
         m_rhi_device = device;
-        // Phase 4c: 尝试初始化 RHI 资源
-        if (device) {
-            initialize_rhi_resources();
+        if (!device) {
+            // 无 device：等价于传统直接 GL 路径（OpenGL 适配器使用）
+            return initialize(width, height);
         }
-        return initialize(width, height);
+
+        // 有 device：进入 RHI-only 模式。此后本渲染器不得触碰任何裸 GL 调用
+        // （DX 窗口无当前 GL 上下文，触碰即访问违例）。
+        m_rhi_only_mode = true;
+        m_current_width = width;
+        m_current_height = height;
+        // 正交投影（屏幕像素 → NDC，Y 翻转），与 GL 路径同构
+        m_projection[0] = 2.0f / width;   m_projection[5] = -2.0f / height;
+        m_projection[10] = -1.0f;
+        m_projection[12] = -1.0f;         m_projection[13] = 1.0f;
+
+        // 仅初始化 RHI 资源（按后端选 GLSL/HLSL 源码编译）；失败即返回 false，
+        // 由适配器干净回退，绝不 fallthrough 到 GL 初始化。
+        if (!initialize_rhi_resources()) {
+            m_rhi_only_mode = false;
+            m_rhi_device = nullptr;
+            return false;
+        }
+        print(MES::_inf, "<RHI_Renderer> RHI-only 模式初始化成功");
+        return true;
     }
 
     // Phase 4c: 初始化 RHI 资源（着色器、管线、缓冲区、命令池）
     bool rhi_ui_renderer::initialize_rhi_resources() {
         if (!m_rhi_device) return false;
 
-        // 使用与 GL 路径同一真源的着色器源码（ui_main_shader.h），通过 RHI device 编译。
-        // gl_shader::parse_shader_code 按 #vertex/#fragment 标记切分阶段；
-        // 旧内联版用 #ifdef _FRAGMENT 守卫，该标记不被解析 ⇒ fragment 阶段从未编译（缺陷修正）。
-        const std::string shader_code = rhi_shaders::ui_main_combined_glsl();
+        // 按后端选择着色器源码与编译方式（ui_main_shader.h 单一真源）：
+        //   - GL/RHI：组合源码，gl_shader::parse 按 #vertex/#fragment 标记切分阶段
+        //   - DX12  ：原生 HLSL，VS/PS 分别编译（entry 固定 "main"），不经 GLSL→HLSL 翻译
+        const bool is_dx = (m_rhi_device->get_backend_type() == rhi::backend_type::directx12);
 
         try {
             // 1. 创建着色器
-            // gl_shader::parse_shader_code() 会从组合源码中检测各着色器阶段
-            m_rhi_res.vertex_shader = m_rhi_device->create_shader(shader_code, "main");
+            if (is_dx) {
+                m_rhi_res.vertex_shader   = m_rhi_device->create_shader(rhi_shaders::k_ui_main_vs_hlsl, "main");
+                m_rhi_res.fragment_shader = m_rhi_device->create_shader(rhi_shaders::k_ui_main_fs_hlsl, "main");
+                if (!m_rhi_res.vertex_shader || !m_rhi_res.fragment_shader) {
+                    print(MES::_err, "<RHI_Renderer> DX12 着色器编译失败");
+                    return false;
+                }
+            } else {
+                // gl_shader::parse_shader_code() 会从组合源码中检测各着色器阶段
+                m_rhi_res.vertex_shader = m_rhi_device->create_shader(rhi_shaders::ui_main_combined_glsl(), "main");
+                if (!m_rhi_res.vertex_shader) {
+                    print(MES::_err, "<RHI_Renderer> GL 着色器编译失败");
+                    return false;
+                }
+            }
 
             // 2. 创建渲染通道（UI 渲染输出为 RGBA8）
             rhi::render_pass_create_info rp_info;
@@ -173,7 +205,7 @@ namespace ui {
             m_rhi_res.pipeline = m_rhi_device->create_graphics_pipeline(
                 pipeline_info,
                 m_rhi_res.vertex_shader.get(),
-                nullptr,  // fragment_shader (gl_shader 已包含在 vertex_shader 中)
+                is_dx ? m_rhi_res.fragment_shader.get() : nullptr,  // GL：fragment 已含于组合源码；DX：独立 PS
                 m_rhi_res.pipeline_layout.get(),
                 m_rhi_res.render_pass.get()
             );
@@ -293,7 +325,9 @@ namespace ui {
         m_projection[0] = 2.0f / width;
         m_projection[5] = -2.0f / height;
 
-        glViewport(0, 0, width, height);
+        if (!m_rhi_only_mode) {
+            glViewport(0, 0, width, height);
+        }
     }
 
     // ============================================================
@@ -309,6 +343,9 @@ namespace ui {
             m_gl_state->current_texture = 0;
         }
 
+        if (m_rhi_only_mode) {
+            return;  // DX/RHI 无 GL 上下文，跳过所有 GL 状态设置
+        }
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND);
@@ -1361,9 +1398,25 @@ namespace ui {
         glBindTexture(GL_TEXTURE_2D, 0);
     }
 
+    // RHI-only 出图链路是否接通：DX12 的 RTV/barrier/SRV 根参数属里程碑 A，未就绪。
+    bool rhi_ui_renderer::rhi_output_ready() const {
+        if (!m_rhi_only_mode) return true;      // 传统 GL 路径不经此判断
+        if (!m_rhi_device) return false;
+        return m_rhi_device->get_backend_type() != rhi::backend_type::directx12;
+    }
+
     // Phase 4d: 通过 RHI command_buffer 刷新批次（去 GL 化）
     void rhi_ui_renderer::flush_batch_rhi() {
         if (m_vertices.empty() || !m_rhi_res.valid) return;
+
+        // 里程碑 A 之前：DX12 的 RTV 绑定 / 资源 barrier / 纹理 SRV 根参数尚未接通，
+        // 录制命令会崩溃或产出无效帧。安全短路：丢弃本批顶点，不录制。
+        // （GL/RHI 出图就绪时 rhi_output_ready() 为 true，正常走下方录制。）
+        if (!rhi_output_ready()) {
+            m_vertices.clear();
+            m_indices.clear();
+            return;
+        }
 
         auto& cmdbuf = m_rhi_res.command_buffer;
         auto& vbuf = m_rhi_res.vertex_buffer;
@@ -1406,13 +1459,14 @@ namespace ui {
         // 6. 设置混合状态
         cmdbuf->set_blend_state(true);
 
-        // 7. 绑定纹理（RHI 路径：通过 ui_texture 的 native_handle 构建 GL 绑定）
-        //    完整 RHI 纹理抽象将在 Step 7/8 实现
-        glActiveTexture(GL_TEXTURE0);
-        if (m_gl_state->current_texture != 0) {
-            glBindTexture(GL_TEXTURE_2D, m_gl_state->current_texture);
-        } else {
-            glBindTexture(GL_TEXTURE_2D, m_gl_state->white_texture);
+        // 7. 绑定纹理（RHI 抽象纹理绑定待 Step 7/8 实现；DX 无 GL 上下文，禁止触碰 GL 绑定）
+        if (!m_rhi_only_mode) {
+            glActiveTexture(GL_TEXTURE0);
+            if (m_gl_state->current_texture != 0) {
+                glBindTexture(GL_TEXTURE_2D, m_gl_state->current_texture);
+            } else {
+                glBindTexture(GL_TEXTURE_2D, m_gl_state->white_texture);
+            }
         }
 
         // 8. 绑定顶点/索引缓冲区

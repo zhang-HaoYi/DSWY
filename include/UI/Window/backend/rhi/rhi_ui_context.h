@@ -89,7 +89,12 @@ namespace ui {
             m_clear_color = {0, 0, 0, 0};
 
             m_renderer = std::make_unique<rhi_ui_renderer>();
-            if (!m_renderer->initialize(m_width, m_height)) {
+            // 若已注入外部 RHI 设备（如 DX12），走 RHI-only 路径；否则走直接 GL 路径。
+            bool rend_ok = m_rhi_device
+                ? m_renderer->initialize(m_width, m_height, m_rhi_device)
+                : m_renderer->initialize(m_width, m_height);
+            if (!rend_ok) {
+                m_renderer.reset();
                 return false;
             }
 
@@ -187,7 +192,14 @@ namespace ui {
             }
         }
 
-        ui_backend_type get_backend_type() const override { return ui_backend_type::opengl; }
+        ui_backend_type get_backend_type() const override {
+            // 注入了外部 RHI 设备时以后端为准（如 DX12）；否则为 OpenGL。
+            if (m_rhi_device &&
+                m_rhi_device->get_backend_type() == rhi::backend_type::directx12) {
+                return ui_backend_type::directx12;
+            }
+            return ui_backend_type::opengl;
+        }
 
         float get_frame_time() const override { return m_frame_time; }
         float get_fps() const override { return m_fps; }
@@ -224,6 +236,11 @@ namespace ui {
          *  默认 false ⇒ 一律「记录缓存 + 空转」，SDL 分支不触发。 */
         void set_external_sdl_semantics(bool is_sdl) { m_external_is_sdl = is_sdl; }
 
+        /** @brief 注入外部 RHI 设备（如 DX12 适配器持有的 dx12_device）。
+         *  必须在 initialize_from_native() 之前调用；置位后渲染器走 RHI-only 路径
+         *  （按设备后端选 GLSL/HLSL 源码），不再触碰裸 GL。设备生命周期由调用方管理。 */
+        void set_rhi_device(rhi::device* dev) { m_rhi_device = dev; }
+
     private:
         bool m_initialized;
         bool m_owns_context;
@@ -243,6 +260,10 @@ namespace ui {
         /** @brief 外部窗口句柄是否确为 SDL_Window*（保守默认 false ⇒ 视为非 SDL/未知）。
          *  详见 set_external_sdl_semantics()；默认路径不触发任何 SDL API。 */
         bool m_external_is_sdl = false;
+
+        /** @brief 外部注入的 RHI 设备（如 DX12）；nullptr 表示走直接 GL 路径。
+         *  生命周期由注入方（适配器）管理，本上下文仅持引用。 */
+        rhi::device* m_rhi_device = nullptr;
 
         // ===== Phase 1 窗口属性缓存（S4.5 补齐）=====
         // 「记录缓存 + 无窗口安全空转」软实现依赖这些字段：

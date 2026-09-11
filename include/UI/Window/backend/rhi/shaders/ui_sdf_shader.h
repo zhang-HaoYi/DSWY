@@ -106,7 +106,7 @@ struct PSInput {
     float4 color       : COLOR0;
 };
 
-PSInput VSMain(VSInput input) {
+PSInput main(VSInput input) {
     PSInput output;
     output.position  = mul(u_projection, float4(input.position, 0.0, 1.0));
     output.tex_coord = input.tex_coord;
@@ -137,7 +137,7 @@ float sdRoundedBox(float2 p, float2 b, float r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0, 0.0))) - r;
 }
 
-float4 PSMain(PSInput input) : SV_Target {
+float4 main(PSInput input) : SV_Target {
     float2 p = input.tex_coord * 2.0 - 1.0;
     float2 half_size = u_rect.zw * 0.5;
     float dist = sdRoundedBox(p * half_size, half_size, u_radius);

@@ -59,7 +59,7 @@ struct PSInput {
     float4 color       : COLOR0;
 };
 
-float4 PSMain(PSInput input) : SV_Target {
+float4 main(PSInput input) : SV_Target {
     float dist = u_texture.Sample(u_sampler, input.tex_coord).a;
     float alpha = smoothstep(0.5 - u_sdf_scale, 0.5 + u_sdf_scale, dist);
     return float4(input.color.rgb, input.color.a * alpha);

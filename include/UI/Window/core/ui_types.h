@@ -12,7 +12,8 @@ namespace ui {
         sdl2,       // SDL2 渲染器后端
         opengl,     // OpenGL 渲染后端
         vulkan,     // Vulkan 渲染后端（预留）
-        webui       // WebUI 渲染后端
+        webui,      // WebUI 渲染后端
+        directx12   // DirectX 12 渲染后端（经 RHI 抽象，原生 HLSL）
     };
 
     // 渲染原语类型

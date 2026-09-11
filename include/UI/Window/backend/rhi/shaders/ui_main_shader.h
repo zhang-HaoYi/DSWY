@@ -85,7 +85,7 @@ struct PSInput {
     float4 color       : COLOR0;
 };
 
-PSInput VSMain(VSInput input) {
+PSInput main(VSInput input) {
     PSInput output;
     output.position  = mul(u_projection, float4(input.position, 0.0, 1.0));
     output.tex_coord = input.tex_coord;
@@ -104,7 +104,7 @@ struct PSInput {
     float4 color       : COLOR0;
 };
 
-float4 PSMain(PSInput input) : SV_Target {
+float4 main(PSInput input) : SV_Target {
     float4 tex_color = u_texture.Sample(u_sampler, input.tex_coord);
     return input.color * tex_color;
 }
