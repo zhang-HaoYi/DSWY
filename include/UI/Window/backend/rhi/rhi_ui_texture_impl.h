@@ -55,6 +55,9 @@ namespace ui {
         void set_owns_texture(bool owns);
         const std::string& get_path() const;
 
+        // 获取底层 RHI 纹理（Step 8 RHI 路径创建时非空；纯 GL 纹理为 nullptr）
+        rhi::texture* get_rhi_texture() const { return m_rhi_tex.get(); }
+
         void bind(int slot = 0);
         void unbind(int slot = 0);
         void set_filter(bool linear);

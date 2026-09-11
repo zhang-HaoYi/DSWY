@@ -9,6 +9,14 @@
 #include "../../include/rhi/opengl/gl_shader.h"
 #include "../../include/rhi/opengl/gl_resources.h"
 
+// DX12 后端（里程碑A：UI 出图链路）：header-only 实现，仅需 include 路径，
+// d3d12/dxgi/d3dcompiler 符号经 mylib_rhi 传递依赖与 #pragma comment 在 exe 解析
+#ifdef _WIN32
+#include "../../include/rhi/directx12/dx12_device.h"
+#include "../../include/rhi/directx12/dx12_command.h"
+#include "../../include/rhi/directx12/dx12_resources.h"
+#endif
+
 #include <cmath>
 #include <algorithm>
 #include <cstring>
@@ -24,6 +32,16 @@ struct ui::ui_renderer_opengl_state {
 };
 
 namespace ui {
+
+    // 从 ui_texture 提取底层 rhi::texture（RHI 路径创建的纹理才有；纯 GL 纹理返回 nullptr）。
+    // 覆盖 rhi_ui_texture / rhi_backed_ui_texture / atlas_texture（字形图集）三种实现。
+    static rhi::texture* rhi_texture_from_ui(ui_texture* tex) {
+        if (!tex) return nullptr;
+        if (auto* r = dynamic_cast<rhi_ui_texture*>(tex)) return r->get_rhi_texture();
+        if (auto* b = dynamic_cast<rhi_backed_ui_texture*>(tex)) return b->get_rhi_texture();
+        if (auto* a = dynamic_cast<atlas_texture*>(tex)) return a->get_rhi_texture();
+        return nullptr;
+    }
 
     // ============================================================
     // 构造/析构（必须在 .cpp 定义，PIMPL 需要完整类型）
@@ -163,7 +181,9 @@ namespace ui {
             pipeline_info.vertex_input.bindings.push_back({0, sizeof(rhi_ui_vertex), false});
             pipeline_info.vertex_input.attributes.push_back({0, 0, rhi::vertex_format::float32x2, offsetof(rhi_ui_vertex, x)});
             pipeline_info.vertex_input.attributes.push_back({1, 0, rhi::vertex_format::float32x2, offsetof(rhi_ui_vertex, u)});
-            pipeline_info.vertex_input.attributes.push_back({2, 0, rhi::vertex_format::float32x4, offsetof(rhi_ui_vertex, r)});
+            // 顶点色为归一化 RGBA8（unorm8x4）：DX 输入布局据此生成 R8G8B8A8_UNORM；
+            // GL 路径由手工 VAO 设置（add_vertex_attribute），不受此声明影响
+            pipeline_info.vertex_input.attributes.push_back({2, 0, rhi::vertex_format::unorm8x4, offsetof(rhi_ui_vertex, r)});
 
             // 输入装配（三角形列表）
             pipeline_info.input_assembly.topology = rhi::primitive_topology::triangle_list;
@@ -260,6 +280,24 @@ namespace ui {
                 return false;
             }
 
+            // 7. DX12：创建 1x1 白色纹理（无纹理模式矩形/渐变/圆角采样）并注册句柄
+            if (is_dx) {
+                rhi::extents3d white_ext = {1, 1, 1};
+                m_dx_white_tex = m_rhi_device->create_texture(
+                    rhi::texture_type::texture_2d,
+                    rhi::texture_format::r8g8b8a8_unorm,
+                    white_ext, 1, 1,
+                    rhi::texture_usage::sampled | rhi::texture_usage::transfer_dst);
+                if (!m_dx_white_tex) {
+                    print(MES::_err, "<RHI_Renderer> DX12 白色纹理创建失败");
+                    return false;
+                }
+                static const uint8_t k_white_pixel[4] = {255, 255, 255, 255};
+                m_dx_white_tex->upload_data(k_white_pixel);
+                register_dx_texture(m_dx_white_tex.get());
+                print(MES::_inf, "<RHI_Renderer> DX12 白色纹理就绪");
+            }
+
             m_rhi_res.valid = true;
             print(MES::_inf, "<RHI_Renderer> RHI 资源初始化成功");
             return true;
@@ -293,6 +331,11 @@ namespace ui {
         }
 
         // Phase 4c: 清理 RHI 资源（按依赖顺序逆序清理）
+        // DX 白纹理先于 command_buffer 释放会触发 SRV 堆析构顺序问题；
+        // 白纹理由 device 的 dx12_context 支撑，随本渲染器析构早于 device，安全。
+        m_dx_white_tex.reset();
+        m_dx_tex_registry.clear();
+        m_dx_current_tex = nullptr;
         m_rhi_res.command_buffer.reset();
         m_rhi_res.command_pool.reset();
         m_rhi_res.index_buffer.reset();
@@ -305,16 +348,18 @@ namespace ui {
         m_rhi_res.valid = false;
         m_rhi_device = nullptr;
 
-        // 清理 SDF 着色器
-        if (m_sdf_shader_program != 0) {
-            glDeleteProgram(m_sdf_shader_program);
-            m_sdf_shader_program = 0;
-            m_sdf_shader_valid = false;
-        }
-        if (m_sdf_text_shader != 0) {
-            glDeleteProgram(m_sdf_text_shader);
-            m_sdf_text_shader = 0;
-            m_sdf_text_shader_valid = false;
+        // 清理 SDF 着色器（GL 专属程序对象；RHI-only 模式下从未创建，恒 0）
+        if (!m_rhi_only_mode) {
+            if (m_sdf_shader_program != 0) {
+                glDeleteProgram(m_sdf_shader_program);
+                m_sdf_shader_program = 0;
+                m_sdf_shader_valid = false;
+            }
+            if (m_sdf_text_shader != 0) {
+                glDeleteProgram(m_sdf_text_shader);
+                m_sdf_text_shader = 0;
+                m_sdf_text_shader_valid = false;
+            }
         }
     }
 
@@ -344,7 +389,10 @@ namespace ui {
         }
 
         if (m_rhi_only_mode) {
-            return;  // DX/RHI 无 GL 上下文，跳过所有 GL 状态设置
+            // DX/RHI 无 GL 上下文：重置 DX 批次纹理跟踪与本帧清色标志
+            m_dx_current_tex = nullptr;
+            m_dx_frame_cleared = false;
+            return;  // 跳过所有 GL 状态设置
         }
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
@@ -365,6 +413,11 @@ namespace ui {
             return;
         }
 
+        // RHI-only 模式（含资源未就绪的异常路径）：无 GL 上下文，禁止裸 GL
+        if (m_rhi_only_mode) {
+            return;
+        }
+
         // 检查 OpenGL 错误
         GLenum gl_err = glGetError();
         if (gl_err != GL_NO_ERROR) {
@@ -379,8 +432,22 @@ namespace ui {
     }
 
     void rhi_ui_renderer::clear(const color& c) {
+        // RHI-only（DX12）模式无 GL 上下文：清屏改由 flush_batch_rhi 的
+        // begin_ui_render_pass 用 m_dx_clear_color 完成，此处空操作。
+        if (m_rhi_only_mode) {
+            set_clear_color(c);
+            return;
+        }
         glClearColor(c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f);
         glClear(GL_COLOR_BUFFER_BIT);
+    }
+
+    // DX12 清屏色更新（GL 路径忽略）
+    void rhi_ui_renderer::set_clear_color(const color& c) {
+        m_dx_clear_color[0] = c.r / 255.0f;
+        m_dx_clear_color[1] = c.g / 255.0f;
+        m_dx_clear_color[2] = c.b / 255.0f;
+        m_dx_clear_color[3] = c.a / 255.0f;
     }
 
     // ============================================================
@@ -388,6 +455,9 @@ namespace ui {
     // ============================================================
 
     void rhi_ui_renderer::set_blend_mode(blend_mode mode) {
+        // RHI-only（DX12）模式：混合状态在 PSO 创建时预设（alpha 混合），
+        // 无 GL 上下文可切换，空操作。
+        if (m_rhi_only_mode) return;
         switch (mode) {
             case blend_mode::none:
                 glDisable(GL_BLEND);
@@ -430,7 +500,8 @@ namespace ui {
         if (font) {
             // 检查是否为 SDF 字体（通过 rhi_ui_font_impl 的 SDF 模式判断）
             auto* font_impl = dynamic_cast<class rhi_ui_font_impl*>(font);
-            bool use_sdf = (font_impl && font_impl->get_sdf_mode() && m_sdf_text_shader_valid);
+            bool use_sdf = (font_impl && font_impl->get_sdf_mode() && m_sdf_text_shader_valid
+                            && !m_rhi_only_mode);  // SDF 文本直绘属 GL 专属，DX 模式走顶点批次
 
             if (use_sdf) {
                 // SDF 文本渲染路径
@@ -582,6 +653,10 @@ namespace ui {
 
         void* native_handle = get_texture_native_handle(tex);
         if (!native_handle) return;
+        // DX 模式：注册纹理句柄，供 flush 时查表绑定 SRV（幂等）
+        if (m_rhi_only_mode) {
+            register_dx_texture(rhi_texture_from_ui(tex));
+        }
         GLuint tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(native_handle));
 
         if (src) {
@@ -606,6 +681,10 @@ namespace ui {
 
         void* native_handle = get_texture_native_handle(tex);
         if (!native_handle) return;
+        // DX 模式：把纹理注册进句柄注册表，供 flush 时查表绑定 SRV（幂等）
+        if (m_rhi_only_mode) {
+            register_dx_texture(rhi_texture_from_ui(tex));
+        }
         GLuint tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(native_handle));
 
         if (angle != 0.0f) {
@@ -643,7 +722,11 @@ namespace ui {
             m_indices.push_back(base_index + 2);
             m_indices.push_back(base_index + 3);
 
-            m_gl_state->current_texture = tex_id;
+            if (m_gl_state) {
+                m_gl_state->current_texture = tex_id;
+            } else {
+                m_dx_current_tex = native_handle;  // RHI-only（DX）批次纹理跟踪
+            }
             return;
         }
 
@@ -752,10 +835,17 @@ namespace ui {
 
         // 降级：几何方案（5 矩形 + 4 角弧三角扇）
         // 确保 white texture 模式（回退到 0，同 add_rect_quad 逻辑）
-        if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
-            flush_batch();
+        if (m_gl_state) {
+            if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
+                flush_batch();
+            }
+            m_gl_state->current_texture = 0;
+        } else {
+            if (m_dx_current_tex != nullptr && !m_vertices.empty()) {
+                flush_batch();
+            }
+            m_dx_current_tex = nullptr;
         }
-        m_gl_state->current_texture = 0;
 
         // 方案B-RHI: 三角化圆角矩形（矩形+角弧三角扇，保持批次兼容）
         if (border.a > 0 && border_width > 0) {
@@ -775,7 +865,9 @@ namespace ui {
 
     void rhi_ui_renderer::draw_sdf_rounded_rect(const rect& r, int radius, const color& fill,
         const color& border, int border_width) {
-        if (!m_sdf_shader_valid || r.width <= 0 || r.height <= 0) {
+        // RHI-only（DX12）模式：SDF 着色器未编译（m_sdf_shader_valid 恒 false），
+        // 且本函数体为 GL 直绘路径，绝不可执行 ⇒ 显式守卫降级为几何方案
+        if (!m_sdf_shader_valid || m_rhi_only_mode || r.width <= 0 || r.height <= 0) {
             // SDF 不可用，降级为几何方案
             draw_rounded_rect(r, radius, fill, border, border_width);
             return;
@@ -865,10 +957,17 @@ namespace ui {
         };
 
         // 确保 white texture 模式
-        if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
-            flush_batch();
+        if (m_gl_state) {
+            if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
+                flush_batch();
+            }
+            m_gl_state->current_texture = 0;
+        } else {
+            if (m_dx_current_tex != nullptr && !m_vertices.empty()) {
+                flush_batch();
+            }
+            m_dx_current_tex = nullptr;
         }
-        m_gl_state->current_texture = 0;
 
         int blur_span = 1 + elevation;
         for (int layer = 0; layer < 3; layer++) {
@@ -889,10 +988,17 @@ namespace ui {
         const color& bottom_left, const color& bottom_right) {
         if (r.width <= 0 || r.height <= 0) return;
         // 利用shader插值：四边形每顶点设不同颜色
-        if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
-            flush_batch();
+        if (m_gl_state) {
+            if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
+                flush_batch();
+            }
+            m_gl_state->current_texture = 0;
+        } else {
+            if (m_dx_current_tex != nullptr && !m_vertices.empty()) {
+                flush_batch();
+            }
+            m_dx_current_tex = nullptr;
         }
-        m_gl_state->current_texture = 0;
         add_gradient_quad(r, top_left, top_right, bottom_left, bottom_right);
     }
 
@@ -935,7 +1041,7 @@ namespace ui {
             m_scissor_stack.pop();
             if (!m_scissor_stack.empty()) {
                 apply_scissor(m_scissor_stack.top());
-            } else {
+            } else if (!m_rhi_only_mode) {
                 glDisable(GL_SCISSOR_TEST);
             }
         }
@@ -959,6 +1065,10 @@ namespace ui {
                 if (data) {
                     rhi_tex->upload_data(data);
                 }
+                // DX 模式：注册句柄→纹理映射（对象地址在 move 后不变）
+                if (m_rhi_only_mode) {
+                    register_dx_texture(rhi_tex.get());
+                }
                 return std::make_unique<rhi_ui_texture>(std::move(rhi_tex), width, height);
             }
         }
@@ -967,12 +1077,27 @@ namespace ui {
     }
 
     void rhi_ui_renderer::destroy_texture(ui_texture* texture) {
+        // DX 模式尽力反注册，避免注册表残留悬空指针（注册表命中失败会回退白纹理）
+        if (m_rhi_only_mode && texture) {
+            if (rhi::texture* rt = rhi_texture_from_ui(texture)) {
+                m_dx_tex_registry.erase(rt->get_native_handle());
+            }
+        }
         delete texture;
     }
 
     // ============================================================
     // 私有辅助方法
     // ============================================================
+
+    // DX 模式：把 rhi::texture 的原生句柄（ID3D12Resource*）登记进查表注册表。
+    // 幂等；空指针/空句柄安全跳过。
+    void rhi_ui_renderer::register_dx_texture(rhi::texture* tex) {
+        if (!m_rhi_only_mode || !tex) return;
+        void* handle = tex->get_native_handle();
+        if (!handle) return;
+        m_dx_tex_registry[handle] = tex;
+    }
 
     void* rhi_ui_renderer::get_texture_native_handle(ui_texture* tex) {
         // 通过统一抽象接口获取原生句柄，消除 GL 类型依赖
@@ -1189,6 +1314,9 @@ namespace ui {
     }
 
     void rhi_ui_renderer::apply_scissor(const rect& r) {
+        // RHI-only（DX12）：裁剪延后到下一迭代（DX 需在命令列表内 RSSetScissorRects，
+        // 且本批可能已提交）；此处仅维护栈供上层读取，不触碰 GL。
+        if (m_rhi_only_mode) return;
         glEnable(GL_SCISSOR_TEST);
         glScissor(static_cast<GLint>(r.x), 
                  static_cast<GLint>(m_current_height - r.y - r.height),
@@ -1198,12 +1326,18 @@ namespace ui {
 
     void rhi_ui_renderer::add_rect_quad(const rect& r, const color& c) {
         // 从纹理模式切换到无纹理模式时刷新批次
-        if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
-            flush_batch();
+        if (m_gl_state) {
+            if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
+                flush_batch();
+            }
+            // 设置为无纹理模式（使用白色纹理）
+            m_gl_state->current_texture = 0;
+        } else {
+            if (m_dx_current_tex != nullptr && !m_vertices.empty()) {
+                flush_batch();
+            }
+            m_dx_current_tex = nullptr;  // RHI-only：null 句柄 = 白纹理
         }
-        
-        // 设置为无纹理模式（使用白色纹理）
-        m_gl_state->current_texture = 0;
         
         uint32_t base_index = static_cast<uint32_t>(m_vertices.size());
 
@@ -1221,13 +1355,20 @@ namespace ui {
     }
 
     void rhi_ui_renderer::add_textured_quad(const rect& r, void* texture_id, const color& tint) {
-        GLuint gl_tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(texture_id));
         // 纹理变化时刷新批次（包括从无纹理切换到有纹理，或不同纹理之间切换）
-        if (m_gl_state->current_texture != gl_tex_id && !m_vertices.empty()) {
-            flush_batch();
+        if (m_gl_state) {
+            GLuint gl_tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(texture_id));
+            if (m_gl_state->current_texture != gl_tex_id && !m_vertices.empty()) {
+                flush_batch();
+            }
+            m_gl_state->current_texture = gl_tex_id;
+        } else {
+            // RHI-only（DX）：按原生句柄（ID3D12Resource*）比较
+            if (m_dx_current_tex != texture_id && !m_vertices.empty()) {
+                flush_batch();
+            }
+            m_dx_current_tex = texture_id;
         }
-        
-        m_gl_state->current_texture = gl_tex_id;
 
         uint32_t base_index = static_cast<uint32_t>(m_vertices.size());
 
@@ -1246,13 +1387,20 @@ namespace ui {
     
     void rhi_ui_renderer::add_textured_quad(const rect& r, void* texture_id, const color& tint,
                                               float u0, float v0, float u1, float v1) {
-        GLuint gl_tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(texture_id));
         // 纹理变化时刷新批次
-        if (m_gl_state->current_texture != gl_tex_id && !m_vertices.empty()) {
-            flush_batch();
+        if (m_gl_state) {
+            GLuint gl_tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(texture_id));
+            if (m_gl_state->current_texture != gl_tex_id && !m_vertices.empty()) {
+                flush_batch();
+            }
+            m_gl_state->current_texture = gl_tex_id;
+        } else {
+            // RHI-only（DX）：按原生句柄（ID3D12Resource*）比较
+            if (m_dx_current_tex != texture_id && !m_vertices.empty()) {
+                flush_batch();
+            }
+            m_dx_current_tex = texture_id;
         }
-
-        m_gl_state->current_texture = gl_tex_id;
 
         uint32_t base_index = static_cast<uint32_t>(m_vertices.size());
 
@@ -1361,6 +1509,14 @@ namespace ui {
             return;
         }
 
+        // RHI-only 模式但 RHI 资源未就绪（初始化中途失败的理论路径）：
+        // 绝不能进入下方裸 GL 分支（无 GL 上下文 ⇒ AV），丢弃本批顶点。
+        if (m_rhi_only_mode) {
+            m_vertices.clear();
+            m_indices.clear();
+            return;
+        }
+
         // ===== 传统 OpenGL 路径 =====
         glUseProgram(m_gl_state->shader_program);
         glUniformMatrix4fv(static_cast<GLint>(m_projection_location), 1, GL_FALSE, m_projection);
@@ -1398,20 +1554,19 @@ namespace ui {
         glBindTexture(GL_TEXTURE_2D, 0);
     }
 
-    // RHI-only 出图链路是否接通：DX12 的 RTV/barrier/SRV 根参数属里程碑 A，未就绪。
+    // RHI-only 出图链路是否接通：里程碑 A 已完成——DX12 的 RTV 绑定 / 资源 barrier /
+    // SRV 描述符表根参数 / 回缓冲 PRESENT↔RENDER_TARGET 转换全部接通。
     bool rhi_ui_renderer::rhi_output_ready() const {
         if (!m_rhi_only_mode) return true;      // 传统 GL 路径不经此判断
         if (!m_rhi_device) return false;
-        return m_rhi_device->get_backend_type() != rhi::backend_type::directx12;
+        return true;
     }
 
     // Phase 4d: 通过 RHI command_buffer 刷新批次（去 GL 化）
     void rhi_ui_renderer::flush_batch_rhi() {
         if (m_vertices.empty() || !m_rhi_res.valid) return;
 
-        // 里程碑 A 之前：DX12 的 RTV 绑定 / 资源 barrier / 纹理 SRV 根参数尚未接通，
-        // 录制命令会崩溃或产出无效帧。安全短路：丢弃本批顶点，不录制。
-        // （GL/RHI 出图就绪时 rhi_output_ready() 为 true，正常走下方录制。）
+        // 链路未接通时（理论上不再发生，保留防御）：丢弃本批顶点，不录制。
         if (!rhi_output_ready()) {
             m_vertices.clear();
             m_indices.clear();
@@ -1421,6 +1576,16 @@ namespace ui {
         auto& cmdbuf = m_rhi_res.command_buffer;
         auto& vbuf = m_rhi_res.vertex_buffer;
         auto& ibuf = m_rhi_res.index_buffer;
+
+        // DX12 后端判定（里程碑A：出图链路接通）
+#ifdef _WIN32
+        const bool is_dx = m_rhi_device &&
+            m_rhi_device->get_backend_type() == rhi::backend_type::directx12;
+        auto* dx_device = is_dx ? dynamic_cast<rhi::directx12::dx12_device*>(m_rhi_device) : nullptr;
+        auto* dx_cmdbuf = is_dx ? dynamic_cast<rhi::directx12::dx12_command_buffer*>(cmdbuf.get()) : nullptr;
+#else
+        const bool is_dx = false;
+#endif
 
         // 1. 上传顶点/索引数据到缓冲区
         {
@@ -1447,34 +1612,97 @@ namespace ui {
         cmdbuf->set_viewport(0, 0,
                              static_cast<float>(m_current_width),
                              static_cast<float>(m_current_height));
+        if (is_dx) {
+            cmdbuf->set_scissor(0, 0,
+                                static_cast<uint32_t>(m_current_width),
+                                static_cast<uint32_t>(m_current_height));
+        }
 
         // 4. 绑定图形管线（激活着色器程序）
         cmdbuf->bind_graphics_pipeline(m_rhi_res.pipeline.get(),
                                        m_rhi_res.pipeline_layout.get());
 
-        // 5. 设置着色器 uniform（通过 RHI command_buffer 抽象，不再直接调 GL）
-        cmdbuf->set_graphics_uniform_matrix4f(m_projection_location, m_projection);
+        // 5. 设置着色器 uniform（DX：根常量0=投影矩阵；GL：uniform 位置；int uniform 在 DX 为空操作）
+        cmdbuf->set_graphics_uniform_matrix4f(is_dx ? 0u : m_projection_location, m_projection);
         cmdbuf->set_graphics_uniform_int(m_texture_location, 0);
 
         // 6. 设置混合状态
         cmdbuf->set_blend_state(true);
 
-        // 7. 绑定纹理（RHI 抽象纹理绑定待 Step 7/8 实现；DX 无 GL 上下文，禁止触碰 GL 绑定）
-        if (!m_rhi_only_mode) {
-            glActiveTexture(GL_TEXTURE0);
-            if (m_gl_state->current_texture != 0) {
-                glBindTexture(GL_TEXTURE_2D, m_gl_state->current_texture);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, m_gl_state->white_texture);
+#ifdef _WIN32
+        if (is_dx && dx_device && dx_cmdbuf) {
+            // ===== DX12 出图路径（里程碑A）=====
+            ID3D12Resource* backbuffer = dx_device->get_back_buffer();
+            if (!backbuffer) {
+                cmdbuf->end();
+                m_vertices.clear();
+                m_indices.clear();
+                return;
             }
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv = dx_device->get_back_buffer_rtv();
+
+            // 每帧首批清除回缓冲；后续批次仅重绑定 RTV（load 语义，保留前序内容）
+            const bool do_clear = !m_dx_frame_cleared;
+            dx_cmdbuf->begin_ui_render_pass(backbuffer, rtv, do_clear ? m_dx_clear_color : nullptr);
+            m_dx_frame_cleared = true;
+
+            // 当前批次纹理：句柄查注册表 → dx12_texture；查不到回退白纹理
+            rhi::texture* cur_tex = nullptr;
+            if (m_dx_current_tex != nullptr) {
+                auto it = m_dx_tex_registry.find(m_dx_current_tex);
+                if (it != m_dx_tex_registry.end()) cur_tex = it->second;
+            }
+            if (!cur_tex) cur_tex = m_dx_white_tex.get();
+
+            auto* dx_tex = cur_tex ? dynamic_cast<rhi::directx12::dx12_texture*>(cur_tex) : nullptr;
+            if (dx_tex && dx_tex->get_resource()) {
+                // 采样前：COMMON → SHADER_RESOURCE（状态跟踪，避免重复 barrier）
+                const D3D12_RESOURCE_STATES sr_state =
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                if (dx_tex->get_state() != sr_state) {
+                    dx_cmdbuf->transition_resource(dx_tex->get_resource(),
+                                                   dx_tex->get_state(), sr_state);
+                    dx_tex->set_state(sr_state);
+                }
+                cmdbuf->bind_graphics_texture(0, dx_tex);
+            } else {
+                print(MES::_war, "<RHI_Renderer> DX 批次纹理不可用，回退白纹理");
+                if (m_dx_white_tex) {
+                    auto* white = dynamic_cast<rhi::directx12::dx12_texture*>(m_dx_white_tex.get());
+                    if (white) cmdbuf->bind_graphics_texture(0, white);
+                }
+            }
+
+            // 绑定顶点/索引缓冲区并绘制
+            cmdbuf->bind_vertex_buffer(0, *vbuf, 0, sizeof(rhi_ui_vertex));
+            cmdbuf->bind_index_buffer(*ibuf, 0, rhi::index_type::uint32);
+            cmdbuf->draw_indexed(static_cast<uint32_t>(m_indices.size()));
+
+            // 结束渲染通道（RENDER_TARGET → PRESENT，供随后 swapchain::present）
+            dx_cmdbuf->end_ui_render_pass(backbuffer);
+        } else
+#endif
+        {
+            // ===== GL/RHI 路径（行为保持不变）=====
+            (void)is_dx;
+            // 7. 绑定纹理（RHI 抽象纹理绑定待 Step 7/8 实现；DX 无 GL 上下文，禁止触碰 GL 绑定）
+            if (!m_rhi_only_mode) {
+                glActiveTexture(GL_TEXTURE0);
+                if (m_gl_state->current_texture != 0) {
+                    glBindTexture(GL_TEXTURE_2D, m_gl_state->current_texture);
+                } else {
+                    glBindTexture(GL_TEXTURE_2D, m_gl_state->white_texture);
+                }
+            }
+
+            // 8. 绑定顶点/索引缓冲区
+            cmdbuf->bind_vertex_buffer(0, *vbuf, 0, sizeof(rhi_ui_vertex));
+            cmdbuf->bind_index_buffer(*ibuf, 0, rhi::index_type::uint32);
+
+            // 9. 执行绘制
+            cmdbuf->draw_indexed(static_cast<uint32_t>(m_indices.size()));
         }
-
-        // 8. 绑定顶点/索引缓冲区
-        cmdbuf->bind_vertex_buffer(0, *vbuf, 0, sizeof(rhi_ui_vertex));
-        cmdbuf->bind_index_buffer(*ibuf, 0, rhi::index_type::uint32);
-
-        // 9. 执行绘制
-        cmdbuf->draw_indexed(static_cast<uint32_t>(m_indices.size()));
 
         // 10. 结束录制并提交
         cmdbuf->end();

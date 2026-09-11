@@ -3,10 +3,12 @@
 #include "../resources.h"
 #include "../types.h"
 #include "dx12_utils.h"
+#include "dx12_context.h"
 #include "../../message/print.hpp"
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -148,10 +150,11 @@ namespace directx12 {
     class dx12_texture : public texture {
     public:
         dx12_texture(ID3D12Device* device, texture_type type, texture_format format, extents3d extents,
-                     uint32_t mip_levels, uint32_t array_layers, texture_usage usage)
+                     uint32_t mip_levels, uint32_t array_layers, texture_usage usage,
+                     dx12_context* ctx = nullptr)
             : m_type(type), m_format(format), m_extents(extents),
               m_mip_levels(mip_levels), m_array_layers(array_layers), m_usage(usage),
-              m_device(device), m_rtv_heap(nullptr), m_dsv_heap(nullptr) {
+              m_device(device), m_context(ctx), m_rtv_heap(nullptr), m_dsv_heap(nullptr) {
             
             print(MES::_log, "<DX12_Texture> 创建纹理: 大小=" + 
                             std::to_string(extents.width) + "x" + std::to_string(extents.height));
@@ -237,9 +240,160 @@ namespace directx12 {
             return m_resource.Get();
         }
 
-        // 上传纹理数据（DX12: 需要有效的命令队列才能完成纹理上传）
-        void upload_data(const void* /*data*/, uint32_t /*mip_level*/) override {
-            print(MES::_war, "<DX12_Texture> upload_data: 需要有效的命令队列来完成纹理上传");
+        // ===== 资源状态跟踪（UI 出图链路：COMMON ↔ SHADER_RESOURCE）=====
+        D3D12_RESOURCE_STATES get_state() const { return m_state; }
+        void set_state(D3D12_RESOURCE_STATES state) { m_state = state; }
+
+        // ===== SRV（懒创建：单个描述符的 shader-visible CBV_SRV_UAV 堆）=====
+        void ensure_srv() {
+            if (m_srv_ready || !m_device || !m_resource) return;
+
+            D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
+            heap_desc.NumDescriptors = 1;
+            heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            heap_desc.NodeMask = 0;
+
+            HRESULT hr = m_device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&m_srv_heap));
+            if (FAILED(hr)) {
+                print(MES::_err, "<DX12_Texture> ensure_srv: 创建描述符堆失败");
+                return;
+            }
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+            srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv_desc.Format = dx12_utils::to_dxgi_format(m_format);
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv_desc.Texture2D.MipLevels = m_mip_levels;
+
+            m_device->CreateShaderResourceView(m_resource.Get(), &srv_desc,
+                m_srv_heap->GetCPUDescriptorHandleForHeapStart());
+            m_srv_ready = true;
+        }
+
+        // 获取 SRV 的 GPU 描述符句柄（供根签名描述符表绑定）
+        D3D12_GPU_DESCRIPTOR_HANDLE get_srv_gpu_handle() {
+            ensure_srv();
+            if (m_srv_ready) {
+                return m_srv_heap->GetGPUDescriptorHandleForHeapStart();
+            }
+            return {};
+        }
+
+        ID3D12DescriptorHeap* get_srv_heap() {
+            ensure_srv();
+            return m_srv_ready ? m_srv_heap.Get() : nullptr;
+        }
+
+        // 上传 RGBA8 纹理数据（里程碑A：UI 字形/白纹理路径）。
+        // 流程：UPLOAD 线性 buffer 逐行按 256B 对齐填充 → DIRECT 队列
+        // COMMON→COPY_DEST → CopyTextureRegion(PlacedFootprint) → COPY_DEST→COMMON
+        // → ExecuteCommandLists → wait_for_gpu。每次调用独立同步（正确性优先）。
+        void upload_data(const void* data, uint32_t mip_level = 0) override {
+            if (!data) return;
+            if (mip_level != 0) {
+                print(MES::_war, "<DX12_Texture> upload_data: 暂不支持 mip_level>0");
+                return;
+            }
+            if (!m_context || !m_device || !m_resource) {
+                print(MES::_war, "<DX12_Texture> upload_data: 缺少上下文/设备/资源，跳过上传");
+                return;
+            }
+
+            const UINT width = static_cast<UINT>(m_extents.width);
+            const UINT height = static_cast<UINT>(m_extents.height);
+            const UINT64 row_pitch = (static_cast<UINT64>(width) * 4 + 255) & ~255ull;  // D3D12 要求 256B 行对齐
+            const UINT64 buf_size = row_pitch * height;
+
+            // 1. UPLOAD 线性 buffer + 逐行填充
+            ComPtr<ID3D12Resource> upload_buf;
+            D3D12_HEAP_PROPERTIES heap_props = {};
+            heap_props.Type = D3D12_HEAP_TYPE_UPLOAD;
+            heap_props.CreationNodeMask = 1;
+            heap_props.VisibleNodeMask = 1;
+
+            D3D12_RESOURCE_DESC buf_desc = {};
+            buf_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            buf_desc.Alignment = 0;
+            buf_desc.Width = buf_size;
+            buf_desc.Height = 1;
+            buf_desc.DepthOrArraySize = 1;
+            buf_desc.MipLevels = 1;
+            buf_desc.Format = DXGI_FORMAT_UNKNOWN;
+            buf_desc.SampleDesc.Count = 1;
+            buf_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            HRESULT hr = m_device->CreateCommittedResource(
+                &heap_props, D3D12_HEAP_FLAG_NONE, &buf_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload_buf));
+            if (FAILED(hr)) {
+                print(MES::_err, "<DX12_Texture> upload_data: 创建上传缓冲区失败");
+                return;
+            }
+
+            {
+                void* mapped = nullptr;
+                D3D12_RANGE read_range = { 0, 0 };
+                hr = upload_buf->Map(0, &read_range, &mapped);
+                if (FAILED(hr) || !mapped) {
+                    print(MES::_err, "<DX12_Texture> upload_data: 映射上传缓冲区失败");
+                    return;
+                }
+                const uint8_t* src = static_cast<const uint8_t*>(data);
+                uint8_t* dst = static_cast<uint8_t*>(mapped);
+                const UINT64 src_pitch = static_cast<UINT64>(width) * 4;
+                for (UINT y = 0; y < height; ++y) {
+                    std::memcpy(dst + y * row_pitch, src + y * src_pitch, src_pitch);
+                }
+                D3D12_RANGE empty_range = { 0, 0 };
+                upload_buf->Unmap(0, &empty_range);
+            }
+
+            // 2. 临时命令列表执行拷贝 + 状态屏障
+            ComPtr<ID3D12CommandAllocator> allocator;
+            ComPtr<ID3D12GraphicsCommandList> cmd_list;
+            hr = m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator));
+            if (FAILED(hr)) { print(MES::_err, "<DX12_Texture> upload_data: 创建命令分配器失败"); return; }
+            hr = m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&cmd_list));
+            if (FAILED(hr)) { print(MES::_err, "<DX12_Texture> upload_data: 创建命令列表失败"); return; }
+
+            D3D12_RESOURCE_BARRIER barrier = {};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = m_resource.Get();
+            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Transition.StateBefore = m_state;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            cmd_list->ResourceBarrier(1, &barrier);
+
+            D3D12_TEXTURE_COPY_LOCATION dst_loc = {};
+            dst_loc.pResource = m_resource.Get();
+            dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst_loc.SubresourceIndex = 0;
+
+            D3D12_TEXTURE_COPY_LOCATION src_loc = {};
+            src_loc.pResource = upload_buf.Get();
+            src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src_loc.PlacedFootprint.Offset = 0;
+            src_loc.PlacedFootprint.Footprint.Format = dx12_utils::to_dxgi_format(m_format);
+            src_loc.PlacedFootprint.Footprint.Width = width;
+            src_loc.PlacedFootprint.Footprint.Height = height;
+            src_loc.PlacedFootprint.Footprint.Depth = 1;
+            src_loc.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(row_pitch);
+
+            cmd_list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            cmd_list->ResourceBarrier(1, &barrier);
+
+            cmd_list->Close();
+            ID3D12CommandList* lists[] = { cmd_list.Get() };
+            m_context->get_command_queue()->ExecuteCommandLists(1, lists);
+            if (!m_context->wait_for_gpu()) {
+                print(MES::_err, "<DX12_Texture> upload_data: 等待 GPU 完成上传失败");
+                return;
+            }
+            m_state = D3D12_RESOURCE_STATE_COMMON;  // 上传后回到 COMMON
         }
 
         // 获取原生句柄（返回 ID3D12Resource*）
@@ -310,9 +464,13 @@ namespace directx12 {
         uint32_t m_array_layers;
         texture_usage m_usage;
         ID3D12Device* m_device;
+        dx12_context* m_context = nullptr;   // 上传纹理数据所需命令队列（可为空 ⇒ upload_data 跳过）
         ComPtr<ID3D12Resource> m_resource;
         ComPtr<ID3D12DescriptorHeap> m_rtv_heap;
         ComPtr<ID3D12DescriptorHeap> m_dsv_heap;
+        ComPtr<ID3D12DescriptorHeap> m_srv_heap;   // 懒创建的 shader-visible SRV 堆（1 描述符）
+        bool m_srv_ready = false;
+        D3D12_RESOURCE_STATES m_state = D3D12_RESOURCE_STATE_COMMON;  // 当前资源状态跟踪
     };
 
     class dx12_sampler : public sampler {

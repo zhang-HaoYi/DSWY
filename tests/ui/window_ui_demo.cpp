@@ -3,11 +3,13 @@
 // @brief WindowUI 声明式 + 无阻塞重构 · 验收 Demo（交互式，可作为验收测试目标）
 // ----------------------------------------------------------------------------
 // 特性（尽力覆盖声明式层 S0-S4.5 + T1/T2）：
-//   1. 【终端选择后端】程序启动后用 std::cin 选择后端：
+//   1. 【后端选择】优先命令行参数，缺省时弹非阻塞菜单（超时默认 SDL2）：
 //        1 = SDL2 全功能后端     （走 window_manager::create_window）
 //        2 = RHI（OpenGL）        （走 window_manager::register_window(adapter)）
 //        3 = RHI（DirectX 12）    （同上；仅编译时启用 mylib_ui_rhi + Windows）
-//     某后端未编译启用时，会打印「不可用」并提示可选后端。
+//      命令行：`window_ui_demo 1|2|3` 或 `--backend=2` 或 `--gl/--dx12/--sdl2`。
+//      非阻塞菜单用 _kbhit 轮询按键，不再以 std::cin 阻塞主线程。
+//      某后端未编译启用时，会打印「不可用」并回退 SDL2。
 //
 //   2. 【SDL2 后端（推荐验收）】完整覆盖：
 //       - 声明式 UI：用内联 DSL 构建 ui_node 树 → declarative::view 挂载 →
@@ -25,12 +27,13 @@
 //
 //   3. 【RHI 后端（OpenGL / DX12）】代码路径完整：创建后端平台窗口 → 构造
 //       opengl/dx12 适配器并 initialize → window_manager::register_window 注册 →
-//       render。受图形环境限制（需 GPU/桌面会话），无头/CI 下将打印说明并优雅
-//       退出，需带图形环境手动验收。
+//       render。两条 RHI 路径均已接通出图（DX12 走 RHI-only 原生 HLSL 链路）。
+//       受图形环境限制（需 GPU/桌面会话），无头/CI 下将打印说明并优雅退出。
+//       主循环以 ESC / 关闭窗口退出（事件经 window_manager 统一 SDL 路由）。
 //
 // 运行方式：
-//   编译后执行 build/tests/<构建类型>/ui/window_ui_demo.exe ，
-//   在终端 1/2/3 选择后端；SDL2 路径即可交互验收全部声明式功能。
+//   编译后执行 build/tests/<构建类型>/ui/window_ui_demo.exe [1|2|3]，
+//   不带参数时弹非阻塞菜单（默认 SDL2）；SDL2 路径即可交互验收全部声明式功能。
 // ============================================================================
 
 // 注意：不定义 SDL_MAIN_HANDLED。本目标与 test_window_ui 一致，链接 mylib_ui_sdl2
@@ -41,15 +44,16 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
-// SEH（结构化异常处理）宏，仅在 MSVC/Win32 下用于 DX12 分支的访问违例兜底
-#if defined(_WIN32) && defined(_MSC_VER)
-#include <excpt.h>
+// 非阻塞菜单用按键探测（Win32 控制台 _kbhit/_getch）
+#if defined(_WIN32)
+#include <conio.h>
 #endif
 
 #include "UI/Window/window_manager.h"
@@ -415,27 +419,8 @@ namespace {
 
 enum class RhiKind { opengl, dx12 };
 
-// —— SEH 保护（仅 MSVC/Win32）——
-// DX12 的 UI 覆盖层当前复用 OpenGL 渲染器（rhi_ui_context / rhi_ui_renderer），而 DX12
-// 窗口路径不创建 OpenGL 上下文，适配器 initialize() 会在 GL 渲染器初始化时触发访问违例
-// （ACCESS_VIOLATION）。为满足「DX12 不崩溃、可干净退出」，用 SEH 包裹初始化与析构，
-// 把硬件异常转成优雅回退提示。注意：/EHsc 下含 __try 的函数不能存在带析构的自动对象，
-// 因此下述帮助函数只用裸指针、仅返回 bool 或直接负责释放，不在栈上承载 RAII 局部量。
-#if defined(_WIN32) && defined(_MSC_VER)
-// 包裹适配器 initialize()：正常返回其结果；发生 SEH 异常返回 false（视为初始化未成功）。
-static bool rhi_initialize_guard(ui_window_adapter* adap) noexcept {
-    __try { return adap->initialize(); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-// 安全释放适配器：DX12 半初始化的 GL 渲染器析构（~rhi_ui_renderer 内 glDelete*）在无当前
-// 上下文时也可能访问违例，这里吞掉异常，保证保洁流程走完并干净退出。
-static void rhi_fallback_release(ui_window_adapter* adap) noexcept {
-    if (!adap) return;
-    __try { delete adap; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { /* 主动忽略半初始化资源的析构异常 */ }
-}
-#define MYLIB_DEMO_HAS_SEH 1
-#endif
+// 说明：DX12 适配器已走 RHI-only 模式（原生 HLSL，不依赖 GL 上下文），
+// 初始化失败会干净回退（适配器内部自行释放半初始化资源），无需 SEH 兜底。
 
 // 构造平台 win::window（opengl 用 sdl2::window 的 GL 后端；dx12 用其获取 HWND）
 std::unique_ptr<win::window> make_platform_window(RhiKind kind) {
@@ -451,7 +436,7 @@ std::unique_ptr<win::window> make_platform_window(RhiKind kind) {
         flags, be));
 }
 
-// 注册 RHI 窗口并进入有限帧主循环（事件路由在 RHI 适配器场景未接通，采用若干帧演示）
+// 注册 RHI 窗口并进入交互主循环（ESC / 关闭窗口退出；事件经 window_manager 统一 SDL 路由）
 int run_rhi_demo(RhiKind kind) {
     theme_manager::get().init();
     theme_manager::get().set_fluent_light();
@@ -480,25 +465,11 @@ int run_rhi_demo(RhiKind kind) {
             return 1;
         }
 
-#if defined(MYLIB_DEMO_HAS_SEH)
-        initialized = rhi_initialize_guard(adapter.get());   // SEH 包裹，防 DX12 访问违例
-#else
         initialized = adapter->initialize();
-#endif
         if (!initialized) {
-            if (kind == RhiKind::dx12) {
-                std::cout << "[S-RHI] DirectX12 的 UI 覆盖层依赖 OpenGL 上下文，当前 DX12 窗口\n"
-                          << "         未建立 GL 上下文，初始化不可用 -> 已优雅回退（不崩溃）。\n";
-            } else {
-                std::cout << "[S-RHI] 后端初始化失败（需 GPU / 图形桌面会话）-> 手动验收。\n";
-            }
-#if defined(MYLIB_DEMO_HAS_SEH)
-            // DX12 半初始化的 GL 渲染器析构可能访问违例，用 SEH 包裹释放保证干净退出。
-            rhi_fallback_release(adapter.release());
-#else
+            std::cout << "[S-RHI] 后端初始化失败（需 GPU / 图形桌面会话）-> 已干净回退（不崩溃）。\n";
             adapter->shutdown();
             adapter.reset();
-#endif
             wm.shutdown_all();
             return 0;
         }
@@ -529,12 +500,12 @@ int run_rhi_demo(RhiKind kind) {
 
     decl::ui_node title(decl::node_type::label, "title");
     title.text = kind == RhiKind::opengl
-        ? "RHI(OpenGL) 声明式窗口 —— 交互需手动验收"
-        : "RHI(DirectX12) 声明式窗口 —— 交互需手动验收";
+        ? "RHI(OpenGL) 声明式窗口 —— ESC 退出"
+        : "RHI(DirectX12) 声明式窗口 —— ESC 退出";
     title.attrs["color"] = "${pal.primary}";
 
     decl::ui_node sub(decl::node_type::label, "sub");
-    sub.text = "窗口已创建并注册 · 代码路径完整 · 此路径环境受限需图形会话";
+    sub.text = "窗口已创建并注册 · 出图链路已接通 · 按 ESC 或关闭窗口退出";
     sub.attrs["color"] = "${pal.on_surface_variant}";
 
     root.children.push_back(std::move(title));
@@ -545,12 +516,23 @@ int run_rhi_demo(RhiKind kind) {
         rv.relayout_in_window(sc, vw, vh);
     }
 
-    std::cout << "[S-RHI] 已注册 " << (kind == RhiKind::opengl ? "OpenGL" : "DX12")
-              << " 窗口，开始若干帧演示（交互需手动验收）...\n";
+    // 全局键盘：ESC 退出（事件经 window_manager 统一 SDL 路由，RHI 窗口同样可达）
+    bool running = true;
+    wm.add_global_event_listener([&](window_id, const ui_event& e) -> bool {
+        if (e.type != ui_event_type::key_down) return false;
+        auto* kd = e.key();
+        if (!kd) return false;
+        if (static_cast<ui_key_code>(kd->key_code) == ui_key_code::escape) {
+            running = false;
+            return true;
+        }
+        return false;
+    });
 
-    int frames = 0;
-    const int kFrames = 180;
-    while (wm.window_count() > 0 && frames++ < kFrames) {
+    std::cout << "[S-RHI] 已注册 " << (kind == RhiKind::opengl ? "OpenGL" : "DX12")
+              << " 窗口，进入交互循环（ESC / 关闭窗口退出）...\n";
+
+    while (running && wm.window_count() > 0) {
         wm.process_events();
         wm.update(0.016f);
         wm.render_all();
@@ -566,29 +548,77 @@ int run_rhi_demo(RhiKind kind) {
 #endif // MYLIB_UI_RHI_ENABLED
 
 // ============================================================================
-// 六、入口：终端选择后端
+// 六、入口：命令行选后端；缺省时弹非阻塞菜单（超时默认 SDL2）
 // ============================================================================
-int main(int argc, char** argv) {
-    (void)argc; (void)argv;
+namespace {
 
+// 解析命令行：`1|2|3`、`--backend=N`、`--sdl2/--gl/--dx12`；返回 0 表示未指定。
+int parse_backend_arg(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "1" || a == "--sdl2") return 1;
+        if (a == "2" || a == "--gl")   return 2;
+        if (a == "3" || a == "--dx12") return 3;
+        if (a.rfind("--backend=", 0) == 0) {
+            const std::string v = a.substr(10);
+            if (v == "1" || v == "sdl2")  return 1;
+            if (v == "2" || v == "gl")    return 2;
+            if (v == "3" || v == "dx12")  return 3;
+        }
+    }
+    return 0;
+}
+
+// 非阻塞后端菜单：轮询 _kbhit 读取 1/2/3（Windows 控制台）；无按键则超时回 SDL2。
+// 非 Windows 无 <conio.h>，直接返回默认 SDL2（避免 std::cin 阻塞主线程）。
+int select_backend_menu() {
     std::cout << "==========================================================\n"
               << " WindowUI 声明式 + 无阻塞 验收 Demo\n"
               << "==========================================================\n"
-              << " 选择渲染后端：\n"
+              << " 选择渲染后端（按数字键，5 秒内未按键默认 1）：\n"
               << "   1 = SDL2（推荐，全功能，命令行即可验收）\n"
 #ifdef MYLIB_UI_RHI_ENABLED
               << "   2 = RHI（OpenGL）\n"
-#if defined(_WIN32)
+  #if defined(_WIN32)
               << "   3 = RHI（DirectX 12）\n"
-#endif
+  #endif
 #else
               << "   2 = RHI（OpenGL）       —— 未编译(mylib_ui_rhi 关闭)\n"
               << "   3 = RHI（DirectX 12）   —— 未编译(mylib_ui_rhi 关闭)\n"
 #endif
-              << " 请输入 1~3 并回车：";
+              << "   ESC = 退出程序\n"
+              << "----------------------------------------------------------\n";
 
-    int choice = 1;
-    std::cin >> choice;
+#if defined(_WIN32)
+    const int kTimeoutMs = 5000;
+    const int kPollMs = 50;
+    for (int waited = 0; waited < kTimeoutMs; waited += kPollMs) {
+        if (_kbhit()) {
+            int c = _getch();
+            if (c == '1') return 1;
+            if (c == '2') return 2;
+            if (c == '3') return 3;
+            if (c == 27)  return -1;   // ESC 退出
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kPollMs));
+    }
+    std::cout << "[菜单] 超时未选择，默认 SDL2。\n";
+    return 1;
+#else
+    // 非 Windows：无 conio 轮询，直接 SDL2（保持非阻塞）
+    return 1;
+#endif
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    // 命令行优先；缺省时弹非阻塞菜单
+    int choice = parse_backend_arg(argc, argv);
+    if (choice == 0) {
+        choice = select_backend_menu();
+        if (choice < 0) { std::cout << "已取消。\n"; return 0; }
+    }
 
     switch (choice) {
     case 1:
@@ -598,21 +628,8 @@ int main(int argc, char** argv) {
         return run_rhi_demo(RhiKind::opengl);
 #if defined(_WIN32)
     case 3:
-        // DX12 分支最外层 SEH 兜底：任何未预料的访问违例都会被拦截为优雅提示后退出，
-        // 保证「输入 3 不再崩溃」这一验收硬性要求。
-#if defined(MYLIB_DEMO_HAS_SEH)
-        {
-            int rc = 0;
-            __try { rc = run_rhi_demo(RhiKind::dx12); }
-            __except (EXCEPTION_EXECUTE_HANDLER) {
-                std::cout << "\n[S-RHI] DirectX12 分支发生不可恢复异常，已拦截并优雅退出（不崩溃）。\n";
-                rc = 0;
-            }
-            return rc;
-        }
-#else
+        // DX12 已走 RHI-only 原生 HLSL 链路，初始化失败由适配器干净回退，无需 SEH。
         return run_rhi_demo(RhiKind::dx12);
-#endif
 #endif
 #endif
     default:

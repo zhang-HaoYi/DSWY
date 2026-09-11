@@ -328,15 +328,26 @@ void rhi_ui_font_impl::fill_glyph_from_data(const glyph_data& gd, ui_glyph& glyp
     glyph.advance_x = static_cast<float>(gd.advance_x);
     glyph.advance_y = static_cast<float>(gd.advance_y);
     
+    // 图集路径仅在 DX12（无 GL 上下文，legacy 分支不可用）下启用；
+    // GL 保持既有 legacy per-glyph 纹理路径（已验证稳定），行为不变。
+    auto* active_dev = rhi::get_active_device();
+    const bool is_dx = active_dev &&
+        active_dev->get_backend_type() == rhi::backend_type::directx12;
+
     // 优先使用图集纹理
-    if (gd.in_atlas && m_atlas && m_atlas_texture) {
+    if (gd.in_atlas && m_atlas && is_dx) {
+        // 惰性创建图集包装器（旧实现从未赋值 m_atlas_texture；DX 下 legacy GL
+        // 分支不可用，故此处启用图集路径承载字形）
+        if (!m_atlas_texture) {
+            m_atlas_texture = std::make_shared<atlas_texture>();
+        }
         // 确保图集纹理已上传到 GPU
         m_atlas->flush_to_gpu();
-        
+
         // 设置图集纹理
         m_atlas_texture->set_texture(m_atlas->get_texture(), m_atlas->get_width(), m_atlas->get_height());
         glyph.texture = m_atlas_texture;
-        
+
         // 设置UV坐标
         glyph.uv_u0 = gd.atlas_entry.uv.u0;
         glyph.uv_v0 = gd.atlas_entry.uv.v0;
@@ -420,18 +431,25 @@ bool rhi_ui_font_impl::rasterize_glyph(char32_t codepoint, glyph_data& gd) {
         gd.in_atlas = true;
         gd.atlas_entry = atlas_entry;
     } else {
-        // 图集不可用或打包失败，降级为 legacy GL 纹理
+        // 图集不可用或打包失败，降级为 legacy GL 纹理。
+        // DX12（活动设备非 GL）无当前 GL 上下文，glGenTextures 即 AV ⇒ 跳过降级，
+        // 该字形 texture 为空，渲染时自然跳过（里程碑A：字形允许暂不完美）。
+        auto* active_dev = rhi::get_active_device();
+        const bool gl_available = !active_dev ||
+            active_dev->get_backend_type() == rhi::backend_type::opengl;
         gd.in_atlas = false;
-        GLuint texture_id;
-        glGenTextures(1, &texture_id);
-        glBindTexture(GL_TEXTURE_2D, texture_id);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba_data.data());
-        glBindTexture(GL_TEXTURE_2D, 0);
-        gd.legacy_gl_texture_id = reinterpret_cast<void*>(static_cast<uintptr_t>(texture_id));
+        if (gl_available) {
+            GLuint texture_id;
+            glGenTextures(1, &texture_id);
+            glBindTexture(GL_TEXTURE_2D, texture_id);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba_data.data());
+            glBindTexture(GL_TEXTURE_2D, 0);
+            gd.legacy_gl_texture_id = reinterpret_cast<void*>(static_cast<uintptr_t>(texture_id));
+        }
     }
 
     gd.width = width;

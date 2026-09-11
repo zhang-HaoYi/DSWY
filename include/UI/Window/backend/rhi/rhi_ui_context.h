@@ -207,7 +207,14 @@ namespace ui {
 
         const ui_config& get_config() const override { return m_config; }
 
-        void set_clear_color(const color& c) override { m_clear_color = c; }
+        void set_clear_color(const color& c) override {
+            m_clear_color = c;
+            // 同步到渲染器：DX12 RHI-only 模式由 flush_batch_rhi 的
+            // begin_ui_render_pass 消费（GL 路径忽略）
+            if (m_renderer) {
+                m_renderer->set_clear_color(c);
+            }
+        }
         color get_clear_color() const override { return m_clear_color; }
 
         // ===== Phase 1 新增：窗口属性（S4.5 补齐）=====

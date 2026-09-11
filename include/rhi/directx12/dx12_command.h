@@ -338,6 +338,8 @@ namespace directx12 {
                 
                 if (layout && layout->get_root_signature()) {
                     m_command_list->SetGraphicsRootSignature(layout->get_root_signature());
+                    // 同步 SRV 描述符表根参数索引（反射式根签名布局）
+                    m_srv_table_root_index = layout->get_srv_table_root_index();
                 }
 
                 D3D12_PRIMITIVE_TOPOLOGY topology = dx12_utils::to_dx12_primitive(
@@ -563,6 +565,8 @@ namespace directx12 {
                 m_command_list->SetPipelineState(dx12_pipeline->get_pipeline_state());
                 if (dx12_layout && dx12_layout->get_root_signature()) {
                     m_command_list->SetGraphicsRootSignature(dx12_layout->get_root_signature());
+                    // 同步 SRV 描述符表根参数索引（反射式根签名布局）
+                    m_srv_table_root_index = dx12_layout->get_srv_table_root_index();
                 }
                 D3D12_PRIMITIVE_TOPOLOGY topology = dx12_utils::to_dx12_primitive(
                     dx12_pipeline->get_create_info().input_assembly.topology);
@@ -625,19 +629,46 @@ namespace directx12 {
         void set_graphics_uniform_int(
             uint32_t location, int value
         ) override {
-            // DX12: 通过根常量传递单个 int
-            m_command_list->SetGraphicsRoot32BitConstant(
-                location, static_cast<UINT>(value), 0);
+            // DX12 空操作：UI 图形根签名没有对应的 int uniform 参数（纹理槽由
+            // SRV 描述符表固定），若按 location=0 写入会覆写根常量参数0（投影矩阵）。
+            (void)location;
+            (void)value;
         }
 
         void bind_graphics_texture(
             uint32_t slot, texture* tex
         ) override {
-            // DX12: 通过描述符表绑定纹理 SRV
-            // 需要从纹理中获取 SRV CPU 句柄，此处为存根实现
-            // 完整实现需要 dx12_texture 暴露其 SRV 描述符句柄
+            // DX12: 通过 SRV 描述符表绑定纹理（根参数索引由布局反射确定，默认1）
             (void)slot;
-            (void)tex;
+            auto* dx12_tex = dynamic_cast<dx12_texture*>(tex);
+            if (!dx12_tex) return;
+
+            ID3D12DescriptorHeap* heap = dx12_tex->get_srv_heap();
+            if (!heap) return;
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle = dx12_tex->get_srv_gpu_handle();
+
+            m_command_list->SetDescriptorHeaps(1, &heap);
+            m_command_list->SetGraphicsRootDescriptorTable(m_srv_table_root_index, gpu_handle);
+        }
+
+        // ===== UI 出图链路便捷封装（里程碑A）=====
+        // 回缓冲 PRESENT→RENDER_TARGET + 清色 + 设为渲染目标
+        void begin_ui_render_pass(ID3D12Resource* backbuffer, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                                  const float clear_color[4]) {
+            if (!backbuffer) return;
+            transition_resource(backbuffer, D3D12_RESOURCE_STATE_PRESENT,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET);
+            if (clear_color) {
+                clear_render_target_view(rtv, clear_color);
+            }
+            set_render_targets(1, &rtv, FALSE, nullptr);
+        }
+
+        // 渲染目标 PRESENT 归还（供 swapchain::present）
+        void end_ui_render_pass(ID3D12Resource* backbuffer) {
+            if (!backbuffer) return;
+            transition_resource(backbuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_PRESENT);
         }
 
         void set_blend_state(
@@ -673,6 +704,7 @@ namespace directx12 {
         bool m_is_recording;
         dx12_graphics_pipeline* m_current_pipeline;
         D3D12_PRIMITIVE_TOPOLOGY m_current_primitive_topology;
+        uint32_t m_srv_table_root_index = 1;  // 当前根签名中 SRV 描述符表参数索引（绑定管线时同步）
         // 混合状态缓存（DX12 PSO 动态切换用）
         bool m_blend_enabled = false;
         blend_factor m_blend_src_color = blend_factor::src_alpha;

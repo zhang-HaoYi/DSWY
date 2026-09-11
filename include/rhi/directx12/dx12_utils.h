@@ -191,6 +191,7 @@ namespace directx12 {
                 case vertex_format::uint32x2: return DXGI_FORMAT_R32G32_UINT;
                 case vertex_format::uint32x3: return DXGI_FORMAT_R32G32B32_UINT;
                 case vertex_format::uint32x4: return DXGI_FORMAT_R32G32B32A32_UINT;
+                case vertex_format::unorm8x4: return DXGI_FORMAT_R8G8B8A8_UNORM;
                 default: throw rhi_error("未知的顶点格式");
             }
         }
@@ -209,6 +210,7 @@ namespace directx12 {
                 case vertex_format::uint32x2: return 8;
                 case vertex_format::uint32x3: return 12;
                 case vertex_format::uint32x4: return 16;
+                case vertex_format::unorm8x4: return 4;
                 default: throw rhi_error("未知的顶点格式");
             }
         }

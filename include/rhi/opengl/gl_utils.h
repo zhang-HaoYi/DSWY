@@ -295,7 +295,9 @@ namespace opengl {
                 {vertex_format::uint32x1, GL_UNSIGNED_INT},
                 {vertex_format::uint32x2, GL_UNSIGNED_INT},
                 {vertex_format::uint32x3, GL_UNSIGNED_INT},
-                {vertex_format::uint32x4, GL_UNSIGNED_INT}
+                {vertex_format::uint32x4, GL_UNSIGNED_INT},
+                // 归一化 RGBA8（UI 顶点色）：GL 侧按 UNSIGNED_BYTE + normalized 消费
+                {vertex_format::unorm8x4, GL_UNSIGNED_BYTE}
             };
             auto it = type_map.find(format);
             if (it == type_map.end()) {
@@ -318,7 +320,8 @@ namespace opengl {
                 {vertex_format::uint32x1, 1},
                 {vertex_format::uint32x2, 2},
                 {vertex_format::uint32x3, 3},
-                {vertex_format::uint32x4, 4}
+                {vertex_format::uint32x4, 4},
+                {vertex_format::unorm8x4, 4}
             };
             auto it = count_map.find(format);
             if (it == count_map.end()) {
@@ -341,7 +344,8 @@ namespace opengl {
                 {vertex_format::uint32x1, 4},
                 {vertex_format::uint32x2, 8},
                 {vertex_format::uint32x3, 12},
-                {vertex_format::uint32x4, 16}
+                {vertex_format::uint32x4, 16},
+                {vertex_format::unorm8x4, 4}
             };
             auto it = size_map.find(format);
             if (it == size_map.end()) {

@@ -185,13 +185,15 @@ mylib_add_executable(
 add_test(NAME test_dock_system COMMAND test_dock_system)
 
 # ==============================================================================
-# WindowUI 声明式 + 无阻塞重构 · 验收 Demo（交互式，终端先选后端）
+# WindowUI 声明式 + 无阻塞重构 · 验收 Demo（交互式，命令行参数或菜单选后端）
 # -------------------------------------------------------------
 # 后端选择：1=SDL2（推荐命令行验收）、2=RHI(OpenGL)、3=RHI(DirectX12)。
+#   命令行 `window_ui_demo 2` / `--gl` / `--backend=3` 直接指定；无参数时弹非阻塞菜单
+#   （_kbhit 轮询，5s 超时默认 SDL2），不再以 std::cin 阻塞。
 #   - SDL2 路径走 window_manager::create_window + declarative::view，命令行即可交互
 #     验收（声明式 UI / 主题令牌 / 无阻塞回投 / 无边框标题栏 / resize 重排）。
-#   - RHI 路径经 window_manager::register_window(adapter) 接入；需 GPU/图形会话，
-#     无头/CI 下打印说明优雅退出，标记手动验收。
+#   - RHI 路径经 window_manager::register_window(adapter) 接入；DX12 走 RHI-only 原生
+#     HLSL 出图链路；需 GPU/图形会话，无头/CI 下打印说明优雅退出，标记手动验收。
 # 不作为常规 CTest（图形/交互依赖），按目标单独构建/运行：
 #   cmake --build build --target window_ui_demo
 # 注意：不注册 add_test，避免无头自动化失败。

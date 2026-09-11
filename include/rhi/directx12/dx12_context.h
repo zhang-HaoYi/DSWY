@@ -708,6 +708,35 @@ namespace directx12 {
                 rtv_handle.ptr += m_rtv_descriptor_size;
             }
 
+            // FLIP_DISCARD 回缓冲 GetBuffer 后初始状态为 COMMON；UI 渲染链路
+            // （begin_ui_render_pass）按 PRESENT→RENDER_TARGET 建模，故此处一次性
+            // 把全部回缓冲转到 PRESENT，建立与 Present 循环一致的状态机。
+            {
+                ComPtr<ID3D12CommandAllocator> allocator;
+                ComPtr<ID3D12GraphicsCommandList> cmd_list;
+                HRESULT hr = m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator));
+                if (FAILED(hr)) return false;
+                hr = m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&cmd_list));
+                if (FAILED(hr)) return false;
+
+                for (UINT i = 0; i < m_frame_count; i++) {
+                    D3D12_RESOURCE_BARRIER barrier = {};
+                    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    barrier.Transition.pResource = m_render_targets[i].Get();
+                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    cmd_list->ResourceBarrier(1, &barrier);
+                }
+                cmd_list->Close();
+
+                ID3D12CommandList* lists[] = { cmd_list.Get() };
+                m_command_queue->ExecuteCommandLists(1, lists);
+                if (!wait_for_gpu()) {
+                    print(MES::_war, "<DX12_Context> create_render_targets: 回缓冲转 PRESENT 等待超时");
+                }
+            }
+
             return true;
         }
 

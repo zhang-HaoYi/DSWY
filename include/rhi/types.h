@@ -272,7 +272,8 @@ namespace rhi {
         uint32x1,
         uint32x2,
         uint32x3,
-        uint32x4
+        uint32x4,
+        unorm8x4   // 归一化 RGBA8（UI 顶点色：4×uint8 → [0,1]）
     };
 
     // 资源状态

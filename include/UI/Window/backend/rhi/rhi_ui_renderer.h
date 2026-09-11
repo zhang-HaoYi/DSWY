@@ -10,6 +10,7 @@
 #include <vector>
 #include <stack>
 #include <string>
+#include <unordered_map>
 #include <cstdio>
 
 namespace ui {
@@ -83,9 +84,12 @@ namespace ui {
         void pop_scissor() override;
 
         // RHI-only 模式下出图链路是否已接通。
-        // DX12 的 RTV 绑定 / 资源 barrier / 纹理 SRV 根参数属里程碑 A，尚未实现，
-        // 故 DX 下返回 false ⇒ flush 时安全短路（不录制无效命令，避免崩溃）。
+        // 里程碑 A 已完成：DX12 的 RTV 绑定 / 资源 barrier / 纹理 SRV 根参数已接通，
+        // flush 时正常录制命令（GL/RHI 与 DX12 均可出图）。
         bool rhi_output_ready() const;
+
+        // DX12 清屏色（RHI-only 模式 begin_ui_render_pass 用）；GL 路径忽略
+        void set_clear_color(const color& c);
 
         rect get_current_scissor() const override {
             if (m_scissor_stack.empty()) {
@@ -128,6 +132,19 @@ namespace ui {
         // 传统 GL 适配器（无 device）不受影响，仍走直接 GL 路径。
         bool m_rhi_only_mode = false;
 
+        // ===== DX12 RHI-only 出图路径（里程碑A）=====
+        // 批次纹理跟踪去 GL 化：句柄 = 纹理原生句柄（ID3D12Resource*），null = 白纹理
+        void* m_dx_current_tex = nullptr;
+        // 原生句柄 → rhi::texture 注册表（只增不减；destroy_texture 尽力反注册。
+        // 查不到 ⇒ 回退白纹理，不崩溃）
+        std::unordered_map<void*, rhi::texture*> m_dx_tex_registry;
+        // 1x1 白色纹理（无纹理模式矩形/渐变/圆角采样）
+        std::unique_ptr<rhi::texture> m_dx_white_tex;
+        // DX 清屏色（set_clear_color 更新；begin_ui_render_pass 每帧首批清除用）
+        float m_dx_clear_color[4] = {25.0f / 255.0f, 25.0f / 255.0f, 25.0f / 255.0f, 1.0f};
+        // 本帧是否已执行过清色（多批次时仅首批 clear，避免抹除前序批次内容）
+        bool m_dx_frame_cleared = false;
+
         // ===== SDF 着色器 =====
         uint32_t m_sdf_shader_program = 0;  // SDF 圆角矩形着色器程序
         uint32_t m_sdf_projection_loc = 0;  // u_projection uniform 位置
@@ -148,6 +165,8 @@ namespace ui {
 
         // ===== 辅助方法 =====
         void* get_texture_native_handle(ui_texture* tex);
+        // DX 模式：把 RHI 纹理注册进句柄注册表（幂等；空指针安全）
+        void register_dx_texture(rhi::texture* tex);
         bool create_shader_program();
         void create_buffers();
         void apply_scissor(const rect& r);

@@ -176,7 +176,12 @@ namespace opengl {
                 }
 
                 // 根据类型设置顶点属性指针
-                if (type == GL_FLOAT) {
+                // unorm8x4：归一化字节属性，必须走 glVertexAttribPointer(normalized=GL_TRUE)，
+                // 不能进整数属性分支（glVertexAttribIPointer 不做归一化，语义不符）
+                if (attr.format == vertex_format::unorm8x4) {
+                    glVertexAttribPointer(attr.location, size, type, GL_TRUE, stride,
+                                         reinterpret_cast<void*>(static_cast<uintptr_t>(attr.offset)));
+                } else if (type == GL_FLOAT) {
                     glVertexAttribPointer(attr.location, size, type, GL_FALSE, stride, 
                                          reinterpret_cast<void*>(static_cast<uintptr_t>(attr.offset)));
                 } else {

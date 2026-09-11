@@ -16,6 +16,9 @@
 #include <memory>
 #include <vector>
 #include <unordered_map>
+#include <algorithm>
+#include <cctype>
+#include <cfloat>
 
 namespace rhi {
 namespace directx12 {
@@ -56,20 +59,105 @@ namespace directx12 {
             return m_root_signature.Get();
         }
 
-        void create_root_signature() {
+        // SRV 描述符表所在根参数索引（图形管线纹理绑定用；空根签名时无意义）
+        uint32_t get_srv_table_root_index() const {
+            return m_srv_table_root_index;
+        }
+
+        // 创建图形根签名。
+        //   refl 为空 ⇒ 保持旧行为：空根签名（仅允许 IA 输入布局），兼容无 uniform 的调用方。
+        //   refl 非空 ⇒ 按反射数据构建：
+        //     参数0 = 根常量（b0，投影矩阵，Num32BitValues 取 uniform_buffers[0].size/4，至少 16），
+        //             与 dx12_command_buffer::set_graphics_uniform_matrix4f(0, ...) 对应；
+        //     参数1 = SRV 描述符表（t0 起，数量取反射 textures 总数，至少 1），供 bind_graphics_texture；
+        //     静态采样器 s0（线性过滤 + CLAMP），匹配 HLSL `SamplerState u_sampler : register(s0)`。
+        void create_root_signature(const shader_reflection_data* refl = nullptr) {
             if (m_root_signature) return;
 
+            // 局部容器先于序列化调用存活（D3D12SerializeRootSignature 只读取指针内容）
+            std::vector<D3D12_ROOT_PARAMETER> root_params;
+            std::vector<D3D12_DESCRIPTOR_RANGE> srv_ranges;
+            std::vector<D3D12_STATIC_SAMPLER_DESC> static_samplers;
+
+            if (refl) {
+                // ---- 参数0：根常量（cbuffer b0，投影矩阵等 push constant 语义）----
+                uint32_t num_32bit = 16;  // 默认 4x4 float 矩阵
+                for (const auto& ub : refl->uniform_buffers) {
+                    // 取第一个 b0 cbuffer 的实际大小（≥64 字节 = 16×32bit）
+                    if (ub.binding == 0 && ub.size > 0) {
+                        num_32bit = (std::max)(16u, (ub.size + 3u) / 4u);
+                        break;
+                    }
+                }
+                D3D12_ROOT_PARAMETER const_param = {};
+                const_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                const_param.Constants.ShaderRegister = 0;
+                const_param.Constants.RegisterSpace = 0;
+                const_param.Constants.Num32BitValues = num_32bit;
+                const_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+                root_params.push_back(const_param);
+
+                // ---- 参数1：SRV 描述符表（纹理 t0 起）----
+                // 数量 = 反射到的纹理槽位总数（至少 1）；本项目 UI 仅 t0 单纹理
+                uint32_t srv_count = 0;
+                for (const auto& tex : refl->textures) {
+                    srv_count += (tex.array_size > 1) ? tex.array_size : 1u;
+                }
+                srv_count = (std::max)(1u, srv_count);
+
+                D3D12_DESCRIPTOR_RANGE srv_range = {};
+                srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                srv_range.NumDescriptors = srv_count;
+                srv_range.BaseShaderRegister = 0;
+                srv_range.RegisterSpace = 0;
+                srv_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+                srv_ranges.push_back(srv_range);
+
+                D3D12_ROOT_PARAMETER table_param = {};
+                table_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                table_param.DescriptorTable.NumDescriptorRanges = static_cast<UINT>(srv_ranges.size());
+                table_param.DescriptorTable.pDescriptorRanges = srv_ranges.data();
+                table_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                root_params.push_back(table_param);
+                m_srv_table_root_index = static_cast<uint32_t>(root_params.size() - 1);
+
+                // ---- 静态采样器 s0：线性过滤、CLAMP 寻址 ----
+                D3D12_STATIC_SAMPLER_DESC sampler = {};
+                sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+                sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                sampler.MipLODBias = 0.0f;
+                sampler.MaxAnisotropy = 1;
+                sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+                sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+                sampler.MinLOD = -FLT_MAX;
+                sampler.MaxLOD = FLT_MAX;
+                sampler.ShaderRegister = 0;
+                sampler.RegisterSpace = 0;
+                sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                static_samplers.push_back(sampler);
+
+                print(MES::_log, "<DX12_Pipeline_Layout> 反射式根签名: 根常量(b0," +
+                      std::to_string(num_32bit) + "x32) + SRV表(t0," +
+                      std::to_string(srv_count) + ") + 静态采样器(s0)");
+            }
+
             D3D12_ROOT_SIGNATURE_DESC desc = {};
-            desc.NumParameters = 0;
-            desc.pParameters = nullptr;
-            desc.NumStaticSamplers = 0;
-            desc.pStaticSamplers = nullptr;
+            desc.NumParameters = static_cast<UINT>(root_params.size());
+            desc.pParameters = root_params.empty() ? nullptr : root_params.data();
+            desc.NumStaticSamplers = static_cast<UINT>(static_samplers.size());
+            desc.pStaticSamplers = static_samplers.empty() ? nullptr : static_samplers.data();
             desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
             ComPtr<ID3DBlob> signature_blob;
             ComPtr<ID3DBlob> error_blob;
 
             HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &signature_blob, &error_blob);
+            if (FAILED(hr) && error_blob) {
+                print(MES::_err, "<DX12_Pipeline_Layout> 根签名序列化错误: " +
+                      std::string(static_cast<const char*>(error_blob->GetBufferPointer())));
+            }
             dx12_utils::check_hresult(hr, "序列化根签名");
 
             hr = m_device->CreateRootSignature(0, signature_blob->GetBufferPointer(), 
@@ -86,6 +174,7 @@ namespace directx12 {
         ID3D12Device* m_device;
         ComPtr<ID3D12RootSignature> m_root_signature;
         std::vector<descriptor_set*> m_descriptor_sets;
+        uint32_t m_srv_table_root_index = 1;  // 反射式根签名中 SRV 表参数索引（默认1）
     };
 
     class dx12_graphics_pipeline : public graphics_pipeline {
@@ -124,13 +213,39 @@ namespace directx12 {
         }
 
     private:
+        // 反射名规范化：转大写并剥离反射器附加的 "_<index>" 后缀，
+        // 得到 D3D12 输入布局所需的 SemanticName（如 "TEXCOORD"）
+        static std::string normalize_semantic_name(const std::string& refl_name, uint32_t location) {
+            std::string upper;
+            upper.reserve(refl_name.size());
+            for (char c : refl_name) upper.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+
+            const std::string suffix = "_" + std::to_string(location);
+            if (upper.size() > suffix.size() &&
+                upper.compare(upper.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                upper.erase(upper.size() - suffix.size());
+            }
+            return upper;
+        }
+
         void create_pipeline_state(pipeline_layout* layout,
                                   [[maybe_unused]] render_pass* render_pass) {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc = {};
 
+            // ===== 合并 VS+PS 反射（供根签名与输入布局共用）=====
+            shader_reflection_data refl;
+            if (m_vertex_shader && m_vertex_shader->has_vertex_shader()) {
+                dx12_shader_reflector::reflect_into(m_vertex_shader->get_vertex_bytecode(), refl);
+            }
+            if (m_fragment_shader && m_fragment_shader->has_pixel_shader()) {
+                dx12_shader_reflector::reflect_into(m_fragment_shader->get_pixel_bytecode(), refl);
+            }
+            const bool has_refl = !refl.uniform_buffers.empty() || !refl.textures.empty() ||
+                                  !refl.vertex_inputs.empty();
+
             auto* dx12_layout = dynamic_cast<dx12_pipeline_layout*>(layout);
             if (dx12_layout) {
-                dx12_layout->create_root_signature();
+                dx12_layout->create_root_signature(has_refl ? &refl : nullptr);
                 pso_desc.pRootSignature = dx12_layout->get_root_signature();
             }
 
@@ -146,11 +261,32 @@ namespace directx12 {
                 pso_desc.GS = m_vertex_shader->get_geometry_bytecode();
             }
 
+            // ===== 输入布局语义名：按 VS 输入签名顺序与 attributes 顺序对齐 =====
+            // 注意：HLSL 语义 POSITION0/TEXCOORD0/COLOR0 的 SemanticIndex 全为 0，
+            // 无法按 location 建唯一映射 ⇒ 按声明顺序 zip（attributes 以 location 升序
+            // 推入，与 VS 输入签名顺序一致）。vector 存活到 CreateGraphicsPipelineState，
+            // SemanticName 指针安全。
+            std::vector<std::pair<std::string, UINT>> semantic_by_order;
+            semantic_by_order.reserve(refl.vertex_inputs.size());
+            for (const auto& vin : refl.vertex_inputs) {
+                semantic_by_order.emplace_back(normalize_semantic_name(vin.name, vin.location),
+                                               vin.location);
+            }
+
             std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements;
+            size_t attr_index = 0;
             for (const auto& attr : m_create_info.vertex_input.attributes) {
                 D3D12_INPUT_ELEMENT_DESC element = {};
-                element.SemanticName = "ATTRIBUTE";
-                element.SemanticIndex = attr.location;
+                // 优先用反射语义名（POSITION/TEXCOORD/COLOR + SemanticIndex），
+                // 越界回退 "TEXCOORD"+location（D3D 语义匹配大小写不敏感）
+                if (attr_index < semantic_by_order.size()) {
+                    element.SemanticName = semantic_by_order[attr_index].first.c_str();
+                    element.SemanticIndex = semantic_by_order[attr_index].second;
+                } else {
+                    element.SemanticName = "TEXCOORD";
+                    element.SemanticIndex = attr.location;
+                }
+                ++attr_index;
                 element.Format = dx12_utils::to_dxgi_vertex_format(attr.format);
                 element.InputSlot = attr.binding;
                 element.AlignedByteOffset = attr.offset;

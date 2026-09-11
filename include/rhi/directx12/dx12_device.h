@@ -239,8 +239,9 @@ namespace directx12 {
             uint32_t array_layers,
             texture_usage usage
         ) override {
+            // 传入 m_context：dx12_texture::upload_data 需要命令队列完成纹理上传
             return std::make_unique<dx12_texture>(m_context->get_dx12_device(), type, format, 
-                                                  extents, mip_levels, array_layers, usage);
+                                                  extents, mip_levels, array_layers, usage, m_context);
         }
 
         std::unique_ptr<sampler> create_sampler(
@@ -547,6 +548,15 @@ namespace directx12 {
 
         ID3D12Device* get_d3d12_device() const {
             return m_context ? m_context->get_dx12_device() : nullptr;
+        }
+
+        // ===== UI 出图链路：暴露当前帧回缓冲（里程碑A）=====
+        ID3D12Resource* get_back_buffer() const {
+            return m_context ? m_context->get_current_render_target() : nullptr;
+        }
+
+        D3D12_CPU_DESCRIPTOR_HANDLE get_back_buffer_rtv() const {
+            return m_context->get_current_rtv_handle();
         }
 
     private:
