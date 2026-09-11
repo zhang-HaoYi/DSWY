@@ -2,7 +2,7 @@
 
 > **整合日期**: 2026-06-21
 > **来源文件**: `window_ui_code_review_2026-06-16.md`, `test_window_ui_阻断性问题.md`, `window_multi_window_plan.md`, `window_titlebar_deps.md`, `sidebar_dock_design.md`, `ui_window_layout_stretch.md`, `html_ui_loader_design.md`
-> **最后更新**: 2026-09-11 — DX12 UI 出图链路接通（里程碑A），window_ui_demo 重构（命令行/菜单选后端、删 SEH、交互主循环）
+> **最后更新**: 2026-09-11 — 字体渲染修复（GL字形消失 + DX字体null + 文本Y坐标）+ GL自绘标题栏 + on_resize传播
 
 ---
 
@@ -364,3 +364,37 @@ file_list_ = new FileListWidget();  // 不通过 scene.add_control
 
 ### 验证
 window_ui_demo 与 test_rhi_dx12 编译通过；声明式/主题/无边框/dock 等非交互回归通过；GL 路径行为逐行等价（仅加守卫分支）。
+
+## 十一、字体渲染修复 + GL自绘标题栏 + 文本坐标对齐（2026-09-11）
+
+### 字体渲染根因排查与修复
+
+**GL 字形消失**：`rasterize_glyph` 中 `pack_glyph` 在 GL 下也成功（纯 CPU 操作），但 `fill_glyph_from_data` 中 `is_dx=false` 跳过图集路径，`legacy_gl_texture_id` 也为空 → `glyph.texture=nullptr` → 字形不绘制。
+- **修复**：`rasterize_glyph` 中先判断后端类型。GL 下跳过 atlas 打包，直接创建 per-glyph GL 纹理；DX12 下走图集路径。
+
+**DX 字体 null（font=0）**：`font_manager` 是全局单例，`get_default_font()` 在 `device_` 未就绪时缓存了 null 结果，后续即使 device 已设置也永远返回 null。同时 `create_default_font` 在 `load()` 失败时仍返回非 null 的空壳对象。
+- **修复**：`get_font()`/`get_default_font()` 检测缓存中的 null 条目并清除重试；`create_default_font` 在 `load()` 失败时返回 `nullptr`。
+
+**DX12 GL UB**：`cleanup()` 无条件调用 `glDeleteTextures`（DX12 无 GL 上下文，属未定义行为）；`rasterize_glyph` preload 阶段（无设备）创建 GL 纹理（DX12 无法使用）。
+- **修复**：`cleanup()` 增加 `gl_available` 检查；`rasterize_glyph` else 分支增加 `gl_available` 检查，无设备时不创建 GL 纹理。
+
+**on_resize 未传播**：`window_context::on_resize()` 仅更新 scene，未更新 adapter → 渲染器 viewport/projection 不更新。对比 SDL2 路径有双路径更新（adapter + scene）。
+- **修复**：`on_resize` 先传播到 adapter（`m_adapter->on_resize(w, h)`），再更新 scene。
+
+### GL 自绘标题栏
+GL/RHI demo 原无标题栏（`SDL_WINDOW_BORDERLESS` 无 OS 标题栏，也未调用 `init_titlebar`）。
+- **修复**：在 `register_window` 后调用 `scene::init_titlebar()` 设置标题栏主题，复用 `window_titlebar` + `ui_renderer` 接口，零新增维护成本。`content_viewport()` 自动扣除标题栏高度。
+
+### 文本 Y 坐标对齐
+label/button/checkbox/dropdown/text_display 的 `draw_text` 使用 `font_size` 估算文本高度居中，但实际字形渲染还叠加 stb_truetype 的 `y_offset`，导致文本偏上。
+- **修复**：用 `get_ascent() + get_descent()` 计算真实文本高度，替代 `font_size` 估算。与 SDL2 的 `TTF_SizeText` + ascent 对齐行为一致。
+
+### 涉及文件
+| 文件 | 改动 |
+|------|------|
+| `rhi_ui_font_impl.cpp` | GL/DX 分支逻辑 + cleanup UB 修复 + preload GL 检查 |
+| `font_manager.h` | 缓存 null 检测 + 重试 |
+| `rhi_ui_device.h` | `create_default_font` 失败返回 nullptr |
+| `window_context.cpp` | `on_resize` 传播到 adapter |
+| `window_ui_demo.cpp` | label height 声明 + 自绘标题栏 |
+| `label.h` / `button.h` / `checkbox.h` / `dropdown.h` / `text_display.h` | 文本 Y 坐标用 ascent+descent 居中 |

@@ -7,7 +7,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 | 维度 | 状态 |
 |------|------|
 | 最新版本 | 1.14.17 (2026-09-11) |
-| 活跃开发 | **Window UI：DX12 出图链路接通（里程碑A，1.14.17）**：DX12 从 RHI-only 不出图到真正渲染 UI（反射式根签名 + 输入布局语义匹配 + 纹理 SRV/上传 + begin/end_ui_render_pass + rhi_ui_renderer 去 GL 化）；window_ui_demo 重构（命令行/非阻塞菜单选后端、删 SEH、交互主循环）。GL 路径行为逐行等价 |
+| 活跃开发 | **Window UI：字体渲染修复 + GL自绘标题栏 + 文本坐标对齐**：GL 字形消失（atlas/legacy 分支修复）、DX 字体 null（font_manager 缓存 + create_default_font）、cleanup GL UB、on_resize 未传播到 adapter、GL/RHI demo 启用自绘标题栏（复用 window_titlebar）、文本 Y 坐标用 ascent/descent 度量居中（label/button/checkbox/dropdown/text_display）。文档更新（window_ui_dev_log.md） |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | **GPU 多图大 batch 收敛差距待最终验证（1.14.15）**：梯度断链已修复，但多图大 batch 下 loss 仍有明显震荡，与 CPU 的绝对收敛差距需用全量 237 图验证（4 图样本方差大，任何方案都会震荡）；`conv2d_forward_dx.h:124/238` 与 `gl.h:248` 遗留 3 处 "ReLU6" 过时注释（代码已是普通 ReLU）。其余为既有问题：`test_theme_animation` 窗口动画 crash（未改动）、DX12 GLSL→HLSL 翻译器不完善（X3000，DX12 一律直接写 HLSL）、batch=8/16 显存容量超 8GB、缓冲池存储替换残留 ~40MB/轮、test_gpu_data_flow/test_yolov8 退出期 teardown 栈溢出为既有问题 |
 
