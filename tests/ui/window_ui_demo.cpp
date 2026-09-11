@@ -503,10 +503,14 @@ int run_rhi_demo(RhiKind kind) {
         ? "RHI(OpenGL) 声明式窗口 —— ESC 退出"
         : "RHI(DirectX12) 声明式窗口 —— ESC 退出";
     title.attrs["color"] = "${pal.primary}";
+    title.layout.desc.height_set = true;
+    title.layout.desc.height = 32;
 
     decl::ui_node sub(decl::node_type::label, "sub");
     sub.text = "窗口已创建并注册 · 出图链路已接通 · 按 ESC 或关闭窗口退出";
     sub.attrs["color"] = "${pal.on_surface_variant}";
+    sub.layout.desc.height_set = true;
+    sub.layout.desc.height = 22;
 
     root.children.push_back(std::move(title));
     root.children.push_back(std::move(sub));

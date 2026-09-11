@@ -115,6 +115,11 @@ void window_context::render() {
 }
 
 void window_context::on_resize(int w, int h) {
+    // 先更新适配器（含渲染器 viewport/projection），再更新场景（布局/声明式重排）。
+    // 顺序重要：渲染器投影必须先于布局回填，否则控件 bounds 与渲染坐标系不匹配。
+    if (m_adapter) {
+        m_adapter->on_resize(w, h);
+    }
     m_scene->on_resize(w, h);
 }
 

@@ -31,7 +31,12 @@ public:
         // 先检查 owned 缓存
         auto it = cache_.find(key);
         if (it != cache_.end()) {
-            return it->second.get();
+            // 缓存命中：若之前 device 未就绪时缓存了 null，清除并重试
+            if (it->second == nullptr) {
+                cache_.erase(it);
+            } else {
+                return it->second.get();
+            }
         }
         
         // 再检查外部引用缓存
@@ -68,7 +73,12 @@ public:
         std::string key = make_key("default", size);
         auto it = cache_.find(key);
         if (it != cache_.end()) {
-            return it->second.get();
+            // 缓存命中：若之前 device 未就绪时缓存了 null，清除并重试
+            if (it->second == nullptr) {
+                cache_.erase(it);
+            } else {
+                return it->second.get();
+            }
         }
         auto font = device_->create_default_font(size);
         if (!font) return nullptr;

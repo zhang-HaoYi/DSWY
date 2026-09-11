@@ -92,7 +92,9 @@ namespace ui {
          */
         std::unique_ptr<ui_font> create_default_font(int size) override {
             auto font = std::make_unique<rhi_ui_font_impl>();
-            font->load("", size);
+            if (!font->load("", size)) {
+                return nullptr;
+            }
             std::lock_guard lock(m_font_mutex);
             m_font_count++;
             return std::move(font);

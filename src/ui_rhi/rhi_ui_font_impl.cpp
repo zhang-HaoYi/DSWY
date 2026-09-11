@@ -183,12 +183,19 @@ int rhi_ui_font_impl::get_descent() const {
 // ==================== 私有方法 ====================
 
 void rhi_ui_font_impl::cleanup() {
-    for (auto& [ch, glyph] : m_glyphs) {
-        // 遗留 GL 纹理需要手动删除
-        if (glyph.legacy_gl_texture_id != nullptr) {
-            GLuint tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(glyph.legacy_gl_texture_id));
-            glDeleteTextures(1, &tex_id);
-            glyph.legacy_gl_texture_id = nullptr;
+    // 仅在 GL 后端（或无设备）下删除 legacy GL 纹理；
+    // DX12 无当前 GL 上下文，调用 glDeleteTextures 属未定义行为。
+    auto* active_dev = rhi::get_active_device();
+    const bool gl_available = !active_dev ||
+        active_dev->get_backend_type() == rhi::backend_type::opengl;
+
+    if (gl_available) {
+        for (auto& [ch, glyph] : m_glyphs) {
+            if (glyph.legacy_gl_texture_id != nullptr) {
+                GLuint tex_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(glyph.legacy_gl_texture_id));
+                glDeleteTextures(1, &tex_id);
+                glyph.legacy_gl_texture_id = nullptr;
+            }
         }
     }
     m_glyphs.clear();
@@ -423,20 +430,27 @@ bool rhi_ui_font_impl::rasterize_glyph(char32_t codepoint, glyph_data& gd) {
     int advance, lsb;
     stbtt_GetCodepointHMetrics(m_font_info, static_cast<int>(codepoint), &advance, &lsb);
 
-    // 尝试打包到图集（优先路径）
-    atlas_glyph_entry atlas_entry;
-    if (m_atlas && m_atlas->pack_glyph(codepoint, width, height, x_offset, y_offset,
-                                        static_cast<int>(advance * scale),
-                                        rgba_data.data(), atlas_entry)) {
-        gd.in_atlas = true;
-        gd.atlas_entry = atlas_entry;
+    auto* active_dev = rhi::get_active_device();
+    const bool is_dx = active_dev &&
+        active_dev->get_backend_type() == rhi::backend_type::directx12;
+    const bool gl_available = !active_dev ||
+        active_dev->get_backend_type() == rhi::backend_type::opengl;
+
+    if (is_dx) {
+        // DX12：打包到图集（优先路径）
+        atlas_glyph_entry atlas_entry;
+        if (m_atlas && m_atlas->pack_glyph(codepoint, width, height, x_offset, y_offset,
+                                            static_cast<int>(advance * scale),
+                                            rgba_data.data(), atlas_entry)) {
+            gd.in_atlas = true;
+            gd.atlas_entry = atlas_entry;
+        }
+        // pack_glyph 失败时 in_atlas 保持 false，DX12 无 GL 上下文无法降级，
+        // 该字形 texture 为空，渲染时自然跳过。
     } else {
-        // 图集不可用或打包失败，降级为 legacy GL 纹理。
-        // DX12（活动设备非 GL）无当前 GL 上下文，glGenTextures 即 AV ⇒ 跳过降级，
-        // 该字形 texture 为空，渲染时自然跳过（里程碑A：字形允许暂不完美）。
-        auto* active_dev = rhi::get_active_device();
-        const bool gl_available = !active_dev ||
-            active_dev->get_backend_type() == rhi::backend_type::opengl;
+        // OpenGL 或无设备（preload 阶段）：仅在 GL 上下文可用时创建 per-glyph 纹理。
+        // 无设备时跳过 GPU 纹理创建，仅保留 CPU 端 glyph_data（度量信息），
+        // 待设备注入后首次 get_glyph 时通过图集路径重建纹理。
         gd.in_atlas = false;
         if (gl_available) {
             GLuint texture_id;
