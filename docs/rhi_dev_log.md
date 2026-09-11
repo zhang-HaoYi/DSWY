@@ -453,3 +453,24 @@ GL 侧 `gl_buffer_pool` 已完整实现 `rhi::buffer_pool` 统一接口（分桶
 - **传输**（`dx12_device.h`）：`upload/download_buffer_from_gpu` 惰性取/还池暂存（`call_once` 初始化两池），保持三队列两段式（DIRECT 转状态 → COPY 搬运 → DIRECT 转回）；计算 buffer 上新增 `copy_from_upload/copy_to_readback`（外部暂存搬运）。
 - **并发安全**：暂存池传输同步 wait 后归还，杜绝"GPU 未读完即复用"；独立池与计算缓冲池解耦，避免跨池锁竞争。
 - ✅ **验证**：编译通过；`test_dx12_buffer_pool`/`test_all_gpu --dx12` 通过；`test_yolov8`（rhi-dx12）训练启动不再 OOM、反向正常，真机（RTX 5060）验证通过。
+
+## DX12 UI 出图链路接通（2026-09-11，v1.14.17，里程碑A）
+
+### 背景
+DX12 适配器此前走 RHI-only 模式但**不出图**：`rhi_output_ready()` 对 DX 返回 false、flush 时丢弃顶点（安全短路）；根签名硬编码为空（NumParameters=0），而 HLSL VS 引用 `cbuffer : register(b0)` → 图形管线创建 E_INVALIDARG。
+
+### 关键实现（RHI DX12 侧）
+- **反射式图形根签名**（`dx12_pipeline_layout::create_root_signature()`）：接收 VS+PS 合并着色器反射数据，生成「根常量(b0 投影矩阵 16×32bit) + SRV 描述符表(t0) + 静态采样器(s0)」；无反射数据时保持旧空根签名（兼容其他调用方）。
+- **输入布局语义匹配**（`dx12_graphics_pipeline`）：SemanticName 由硬编码 `"ATTRIBUTE"` 改为按 VS 反射语义（POSITION/TEXCOORD/COLOR）顺序匹配；顶点色格式新增 `rhi::vertex_format::unorm8x4`（R8G8B8A8_UNORM）。
+- **纹理 SRV + 上传**（`dx12_texture`）：懒建 SRV（shader-visible CBV_SRV_UAV 堆）+ `get_srv_gpu_handle()` + 资源状态跟踪；`upload_data()` 从空操作改真实实现（UPLOAD 堆线性 buffer、256B 行对齐、CopyTextureRegion + 屏障 + 同步）；构造函数增 `dx12_context*` 取命令队列。
+- **回缓冲状态机**（`dx12_context::create_render_targets()`）：建 RTV 后一次性 COMMON→PRESENT，与 Present 循环一致。
+- **命令缓冲**：`bind_graphics_texture` 由存根改描述符表绑定；`set_graphics_uniform_int` 改空操作（避免覆写投影根常量）；新增 `begin_ui_render_pass`/`end_ui_render_pass`（封装回缓冲 PRESENT↔RENDER_TARGET 屏障 + RTV 绑定 + 清色）。
+
+### 渲染器侧（`rhi_ui_renderer`，UI 集成层）
+RHI-only 模式下全面守卫裸 GL 调用（clear/blend/scissor/SDF 文本分支/shutdown 的 glDeleteProgram 等）；DX 批次纹理跟踪去 GL 化（ID3D12Resource* 句柄 + 注册表）；创建 1x1 白纹理；`flush_batch_rhi` 接通 DX 录制（上传→begin→pipeline→根常量→RTV→SRV barrier→绑定→draw→end→submit）；字体图集纹理路径仅 DX12 启用（GL 保持 legacy per-glyph 路径，行为逐行等价）。
+
+### 已知遗留
+- SDF 圆角矩形/SDF 文本在 DX12 未实现，降级几何三角化；DX 裁剪（push_scissor）仅维护栈未下发生效；每批次一次 submit_and_wait（正确性优先，非性能最优）；图集增长后注册表旧句柄可能悬空（命中失败回退白纹理不崩溃）。
+
+### 验证
+window_ui_demo 与 test_rhi_dx12 编译通过；非交互回归（声明式/主题/无边框/dock）通过；GL 路径逐行等价。test_rhi_dx12 的 2 个 dx12_compute_fixture 失败为既有 GLSL→HLSL 翻译器问题（X3000，已挂起），与本次无关。

@@ -2,8 +2,26 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.16
-**更新日期**: 2026-08-25
+**最新版本**: 1.14.17
+**更新日期**: 2026-09-11
+
+---
+
+## [1.14.17] - 2026-09-11
+
+### 🎨 Window UI：DX12 出图链路接通（里程碑A）+ demo 重构
+
+- **DX12 UI 出图链路接通（里程碑A）**：此前 DX12 适配器走 RHI-only 模式但**不出图**（`rhi_output_ready()` 对 DX 返回 false，flush 丢弃顶点；根签名硬编码空而 HLSL VS 引用 `b0` → 管线创建 E_INVALIDARG）。本次打通：
+  - **反射式图形根签名**（`dx12_pipeline_layout::create_root_signature()`）：接收 VS+PS 合并反射数据，生成「根常量(b0 投影矩阵 16×32bit) + SRV 描述符表(t0) + 静态采样器(s0)」；无反射数据时保持旧空根签名（兼容其他调用方）
+  - **输入布局语义匹配**（`dx12_graphics_pipeline`）：顶点 SemanticName 由硬编码 `"ATTRIBUTE"` 改为按 VS 反射语义（POSITION/TEXCOORD/COLOR）顺序匹配
+  - **纹理 SRV + 上传**（`dx12_texture`）：懒建 SRV（shader-visible CBV_SRV_UAV 堆）+ `get_srv_gpu_handle()` + 资源状态跟踪；`upload_data()` 从空操作改真实实现（UPLOAD 堆线性 buffer、256B 行对齐、CopyTextureRegion + 屏障 + 同步）；构造函数增 `dx12_context*` 取命令队列
+  - **回缓冲状态机**（`dx12_context::create_render_targets()`）：建 RTV 后一次性 COMMON→PRESENT，与 Present 循环一致
+  - **命令缓冲**：`bind_graphics_texture` 由存根改描述符表绑定；`set_graphics_uniform_int` 改空操作（避免覆写投影根常量）；新增 `begin_ui_render_pass`/`end_ui_render_pass`（封装回缓冲 PRESENT↔RENDER_TARGET 屏障 + RTV 绑定 + 清色）
+  - **渲染器**（`rhi_ui_renderer`）：RHI-only 模式下全面守卫裸 GL 调用（clear/blend/scissor/SDF 文本分支/shutdown 的 glDeleteProgram 等）；DX 批次纹理跟踪去 GL 化（ID3D12Resource* 句柄 + 注册表）；创建 1x1 白纹理；`flush_batch_rhi` 接通 DX 录制（上传→begin→pipeline→根常量→RTV→SRV barrier→绑定→draw→end→submit）；顶点色格式新增 `rhi::vertex_format::unorm8x4`（R8G8B8A8_UNORM）
+  - **字体图集**：图集纹理路径仅在 DX12 启用（GL 保持既有 legacy per-glyph 纹理路径，行为不变）
+- **demo 重构**（`tests/ui/window_ui_demo.cpp`）：后端选择从 std::cin 阻塞输入改为**命令行参数优先**（`window_ui_demo 1|2|3`、`--backend=N`、`--sdl2/--gl/--dx12`），无参数时弹**非阻塞菜单**（Windows `_kbhit`/`_getch` 轮询，5 秒超时默认 SDL2，ESC 取消）；**删除 SEH 兜底**（`__try/__except`、rhi_initialize_guard、excpt.h——DX12 已走 RHI-only 原生 HLSL，初始化失败由适配器干净回退）；RHI 主循环从有限 180 帧自动退出改为**交互循环 + ESC/关闭窗口退出**（事件经 window_manager 统一 SDL 路由）
+- ✅ **验证**：window_ui_demo 与 test_rhi_dx12 编译通过；声明式/主题/无边框/dock 等非交互回归通过；GL 路径行为逐行等价（仅加守卫分支）
+- ⚠️ **已知局限**：DX12 下 SDF 圆角矩形/SDF 文本未实现，降级为几何三角化；DX 裁剪（push_scissor）仅维护栈未下发生效；每批次一次 submit_and_wait（正确性优先，非性能最优）；图集增长后注册表旧句柄可能悬空（命中失败回退白纹理不崩溃）；test_rhi_dx12 的 2 个 dx12_compute_fixture 失败为既有 GLSL→HLSL 翻译器问题（X3000，已挂起），与本次无关
 
 ---
 

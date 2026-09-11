@@ -2,7 +2,7 @@
 
 > **整合日期**: 2026-06-21
 > **来源文件**: `window_ui_code_review_2026-06-16.md`, `test_window_ui_阻断性问题.md`, `window_multi_window_plan.md`, `window_titlebar_deps.md`, `sidebar_dock_design.md`, `ui_window_layout_stretch.md`, `html_ui_loader_design.md`
-> **最后更新**: 2026-07-13 — HTML 文本化布局保存/加载器完成，容器子控件嵌套序列化修复，自绘制标题栏可视化测试通过
+> **最后更新**: 2026-09-11 — DX12 UI 出图链路接通（里程碑A），window_ui_demo 重构（命令行/菜单选后端、删 SEH、交互主循环）
 
 ---
 
@@ -346,3 +346,21 @@ file_list_ = new FileListWidget();  // 不通过 scene.add_control
 | 9.2 font_manager 返回 nullptr | 🟢 有临时保护 | P2 |
 | 9.3 http_client 连接池状态污染 | 🟢 已规避（reset_http_client） | P2 |
 | 9.4 自定义控件工厂注册时机 | 🟢 已记录 | P3 |
+
+---
+
+## 十、DX12 UI 出图链路接通 + demo 重构（2026-09-11，里程碑A，v1.14.17）
+
+### DX12 UI 出图接通
+此前 DX12 适配器走 RHI-only 模式但不出图（`rhi_output_ready()` 对 DX 返回 false、flush 丢弃顶点；空根签名 vs HLSL `b0` → 管线创建 E_INVALIDARG）。本次接通后 DX12 能真正渲染 UI：
+- **渲染器**（`rhi_ui_renderer`）：RHI-only 模式下全面守卫裸 GL 调用；DX 批次纹理跟踪去 GL 化（ID3D12Resource* 句柄 + 注册表）；1x1 白纹理；`flush_batch_rhi` 接通 DX 录制全链路；字体图集纹理路径仅 DX12 启用（GL legacy per-glyph 路径行为不变）。
+- **DX12 侧配套**：反射式图形根签名（b0 根常量 + t0 SRV 表 + s0 采样器）、输入布局按 VS 反射语义匹配、`dx12_texture` 懒建 SRV + 真实 `upload_data()`、回缓冲 COMMON→PRESENT 状态机、`begin/end_ui_render_pass`、`bind_graphics_texture` 描述符表绑定、`rhi::vertex_format::unorm8x4`。关键文件详 `docs/rhi_dev_log.md` 同名小节。
+- **已知遗留**：SDF 圆角矩形/SDF 文本降级几何三角化；scissor 仅维护栈未下发；每批次 submit_and_wait（正确性优先）；图集增长旧句柄可能悬空（回退白纹理不崩溃）。
+
+### demo 重构（`tests/ui/window_ui_demo.cpp`）
+- 后端选择：std::cin 阻塞输入 → **命令行参数优先**（`1|2|3`、`--backend=N`、`--sdl2/--gl/--dx12`），无参数弹**非阻塞菜单**（`_kbhit`/`_getch` 轮询，5 秒超时默认 SDL2，ESC 取消）。
+- **删除 SEH 兜底**（`__try/__except`、rhi_initialize_guard、excpt.h）：DX12 已走 RHI-only 原生 HLSL，初始化失败由适配器干净回退。
+- RHI 主循环：有限 180 帧自动退出 → **交互循环 + ESC/关闭窗口退出**（事件经 window_manager 统一 SDL 路由）。
+
+### 验证
+window_ui_demo 与 test_rhi_dx12 编译通过；声明式/主题/无边框/dock 等非交互回归通过；GL 路径行为逐行等价（仅加守卫分支）。

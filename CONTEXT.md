@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.14.16 (2026-08-25) |
-| 活跃开发 | **训练集 Batch 预览优化（1.14.16）**：`image_save_router::draw_batch_preview()` 动态网格布局，每次新 batch 加载后刷新预览；旧静态 4 图横向拼接预览已移除 |
+| 最新版本 | 1.14.17 (2026-09-11) |
+| 活跃开发 | **Window UI：DX12 出图链路接通（里程碑A，1.14.17）**：DX12 从 RHI-only 不出图到真正渲染 UI（反射式根签名 + 输入布局语义匹配 + 纹理 SRV/上传 + begin/end_ui_render_pass + rhi_ui_renderer 去 GL 化）；window_ui_demo 重构（命令行/非阻塞菜单选后端、删 SEH、交互主循环）。GL 路径行为逐行等价 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | **GPU 多图大 batch 收敛差距待最终验证（1.14.15）**：梯度断链已修复，但多图大 batch 下 loss 仍有明显震荡，与 CPU 的绝对收敛差距需用全量 237 图验证（4 图样本方差大，任何方案都会震荡）；`conv2d_forward_dx.h:124/238` 与 `gl.h:248` 遗留 3 处 "ReLU6" 过时注释（代码已是普通 ReLU）。其余为既有问题：`test_theme_animation` 窗口动画 crash（未改动）、DX12 GLSL→HLSL 翻译器不完善（X3000，DX12 一律直接写 HLSL）、batch=8/16 显存容量超 8GB、缓冲池存储替换残留 ~40MB/轮、test_gpu_data_flow/test_yolov8 退出期 teardown 栈溢出为既有问题 |
 
@@ -15,6 +15,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **Window UI：DX12 出图链路接通（里程碑A）+ demo 重构（1.14.17）** | ✅ | DX12 从 RHI-only 不出图到真正渲染 UI：**反射式图形根签名**（VS+PS 合并反射→根常量 b0 + SRV 表 t0 + 静态采样器 s0）；输入布局按 VS 反射语义（POSITION/TEXCOORD/COLOR）匹配；`dx12_texture` 懒建 SRV + 真实 `upload_data()`（256B 行对齐 CopyTextureRegion）；回缓冲 COMMON→PRESENT 状态机；`begin/end_ui_render_pass` 封装屏障+RTV+清色；`rhi_ui_renderer` 全面守卫裸 GL、DX 批次纹理去 GL 化、`flush_batch_rhi` 接通 DX 录制；字体图集纹理路径仅 DX12 启用（GL 行为不变）。demo 重构：命令行参数/非阻塞菜单选后端、删 SEH 兜底、交互主循环（ESC/关窗退出）。验证：demo+test_rhi_dx12 编译通过、非交互回归通过、GL 路径逐行等价。局限：SDF 矩形/文本降级几何三角化、scissor 未下发、每批次 submit_and_wait、图集增长旧句柄可能悬空（回退白纹理不崩溃） |
 | **训练集 Batch 预览优化（1.14.16）** | ✅ | 新增 `core::image_save_router::draw_batch_preview()`：动态网格布局 `ceil(sqrt(N))×ceil(sqrt(N))`，将当前 batch 所有图片紧凑排列到 640×640 窗口；预览位置从训练前一次性执行转移至每个 batch 加载后刷新；旧 4 图横向拼接预览已移除 |
 | **YOLOv8 GPU batch>1 训练诊断与修复（1.14.15）** | ✅ | **根因（双层）**：① Task 10 批量命令下 activation/bn 反向 shader 录制未同步执行→梯度断链；② DETECT head 前向输出"scale 外层"布局与 per_sample 连续均分"sample 外层"假设冲突→样本错位。**修复**：① ReLU 统一普通 ReLU；② 反向 dispatcher flush_batch_if_active()；③ conv2d backward batch>1 download+删/=batch；④ NaN 防御；⑤ 诊断插桩；⑥ lr 缩放改用户配置；⑦ DETECT 组装引入 per_sample_detect 按样本收集→sample 外层 gpu_output，跨样本块 MSE 对拍全部期望对齐。**验证**：batch=1 正常；batch=4 前后向等价；跨样本块对齐；固定 lr 4 图 30 轮 loss→19.6；局限：4 图震荡，待全量 237 图验证 |
 | **DX12 计算 buffer 原生化 + 独立有界暂存池（1.14.11）** | ✅ | 新增 `staging_buffer_type::device`（计算 buffer 仅 DEFAULT-heap 一份）+ `dx12_transfer_staging_pool`（独立有界暂存池：UPLOAD/READBACK 单角色、常驻映射、512 对齐分桶复用、软上限 256MB 驱逐、互斥锁并发安全）；`dx12_device` 上传/读回改走暂存池（保持三队列两段式）。**修复生产反向路径 X3000**：batched 反向 3 处 conv2d_backward getter 漏传 `backend_type_` 补参。验证：编译通过、test_all_gpu --dx12 通过、test_yolov8（rhi-dx12）训练启动不再 E_OUTOFMEMORY 且反向正常，真机（RTX 5060）验证通过 |

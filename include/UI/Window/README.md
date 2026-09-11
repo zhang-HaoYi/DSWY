@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.11.1 · **最后更新**: 2026-09-03
+**版本**: v3.11.2 · **最后更新**: 2026-09-11
 
 ---
 
@@ -463,7 +463,7 @@ color surface = pal.surface;
 | 后端 | 适配器 | 状态 |
 |------|--------|------|
 | SDL2 | `sdl2_window_adapter`, `sdl2_backend` | ✅ 全功能 |
-| DirectX 12 | `dx12_window_adapter`, `rhi_backend` | ✅ 渲染+纹理 |
+| DirectX 12 | `dx12_window_adapter`, `rhi_backend` | ✅ 渲染+纹理+UI 出图（里程碑A，RHI-only 原生 HLSL） |
 | OpenGL | `opengl_window_adapter`, `rhi_backend` | ✅ 渲染+纹理 |
 
 后端通过 `backend_registry` 注册，`scene` 统一管理：
@@ -508,6 +508,11 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.11.2 (2026-09-11)**：DX12 UI 出图链路接通（里程碑A）+ demo 重构
+  - DX12 后端 UI 覆盖层不再依赖 GL：`rhi_ui_renderer` 在 RHI-only 模式下全面守卫裸 GL 调用、批次纹理去 GL 化（ID3D12Resource* 句柄 + 注册表）、`flush_batch_rhi` 接通 DX 录制（上传→render pass→pipeline→根常量→绑定→draw→submit）；DX12 侧配套反射式图形根签名（b0 根常量 + t0 SRV 表 + s0 采样器）、输入布局按 VS 反射语义匹配、`dx12_texture` 懒建 SRV + 真实 `upload_data()`、回缓冲 COMMON→PRESENT 状态机、`begin/end_ui_render_pass`；字体图集纹理路径仅 DX12 启用（GL 行为逐行等价不变）
+  - `window_ui_demo`：命令行参数优先选后端（`1|2|3`/`--backend=N`/`--sdl2/--gl/--dx12`），无参数弹非阻塞菜单（5 秒超时默认 SDL2，ESC 取消）；删除 SEH 兜底（DX12 初始化失败由适配器干净回退）；RHI 主循环改交互循环 + ESC/关闭窗口退出
+  - **遗留**：DX12 下 SDF 圆角矩形/SDF 文本降级几何三角化；scissor 仅维护栈未下发生效；每批次 submit_and_wait（正确性优先）；图集增长旧句柄可能悬空（回退白纹理不崩溃）。v3.11.1 的「DX12 UI 覆盖层仍为 OpenGL 实现、demo SEH 优雅退出」遗留项已解决
 
 - **v3.11.1 (2026-09-03)**：声明式重构验收修补 T1–T3
   - **T1 声明式 view 视图**：新增 `include/UI/declarative/view.h` + `src/ui_core/declarative/view.cpp`（`ui::declarative::view`）——把编译完成的声明式 `ui_node` 挂载到 scene 上可视、`relayout(viewport)` 复用 S2 `box_solver` 重算并回填控件 bounds、窗口 resize 自动重排；`content_viewport` 扣除自绘标题栏高（代码层抹除占画布）；scene 新增 `add_declarative_relayout`/`remove` 钩子 + `lifetime_token`（防 scene 先析构悬垂）；`unmount()` 卸载；compiler 的 `compile` 增加可选 `node_control_list` 快照出口、`window_titlebar` 新增 `height()`；`tests/ui/test_window_ui_declarative.cpp`（17 用）
