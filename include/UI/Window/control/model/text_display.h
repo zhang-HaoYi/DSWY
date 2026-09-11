@@ -258,7 +258,7 @@ private:
         int text_x = bounds_.x + m_padding_left;
         int font_ascent = m_style.font_size;
         int font_descent = 0;
-        if (auto* font = m_style.get_effective_font()) {
+        if (auto* font = font_manager::instance().get_default_font(m_style.font_size)) {
             font_ascent = font->get_ascent();
             font_descent = -font->get_descent();
         }
