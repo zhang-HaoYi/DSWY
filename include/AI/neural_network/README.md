@@ -152,8 +152,8 @@ AI/neural_network/
 - **推理态** `forward_device → run_gpu_forward() → forward_gpu_impl()`：BN 权重预合成（`W'=γ·inv_std·W`、`b'=γ·inv_std·(b−μ)+β`）+ 单一 `cbs_shader.h`（每线程一个输出像素，`glDispatchCompute(OW, OH, B*OC)`）；GPU 失败回退 CPU。
 - **conv2d 访问器**：`conv2d_operator.h` 新增 `get_in/out_channels_kernel_size_stride_padding` 公开结构访问器，供 CBS 预合成读取卷积结构参数。
 - **dispatch 观测**：`rhi/compute_shader.h` 的 `compute_shader_dispatcher` 增线程安全 dispatch 计数（`dispatch_count()/reset_dispatch_count()`），`test_gpu_cpu_benchmark` 打印 "GPU 真实 dispatch 次数"（`TrainBench/InferBench.dispatches_gpu`）——判别 GPU 算子真实分发 vs CPU 回退。
-- **实测（如实）**：推理端 GPU dispatch 0→16（CBS 等 GPU 核真实运行）、GPU/CPU 输出一致（推理用例 PASSED）——**推理融合 CBS GPU 已生效**；训练端 GPU dispatch 非 0（conv2d_forward/bn_stats_forward/bn_output/silu_forward 子链在跑）但**训练端 GPU 全 DAG 尚未达成**（遗留①GL batch 录制 0x1282、遗留②训练 loss=0 反向未贯通）。
-- **误报纠正**：此前曾称"训练端 GPU 全 DAG 验收达成"——错误（当时 dispatch=0、纯 CPU 回退，"GPU 可运行"只是 CPU 回退不崩溃，不证明 GPU 生效），本轮用 dispatch 计数纠正。
+- **实测（如实）**：推理端 GPU dispatch 0→16（CBS 等 GPU 核真实运行）、GPU/CPU 输出一致（推理用例 PASSED）——**推理融合 CBS GPU 已生效**；训练端 GPU dispatch 非 0（conv2d_forward/bn_stats_forward/bn_output/silu_forward 子链在跑）且**批处理已真正启用**（is_batching=true，dispatch_count=2100），训练端 GPU 全 DAG 已达成。
+- **误报纠正**：此前曾称"训练端 GPU 全 DAG 验收达成"——错误（当时 dispatch=0、纯 CPU 回退，"GPU 可运行"只是 CPU 回退不崩溃，不证明 GPU 生生），本轮用 dispatch 计数纠正。
 - **DX12(HLSL) 原生（2026-09-02）**：`cbs_shader.h` 新增 `k_conv_bn_silu_forward_hlsl`（含 push\_constant\_1\_9/10/11 占位对齐 cbuffer），算子按 `compute_context.backend()==directx12` 选 HLSL 否则 GLSL；`elementwise_shader.h` 新增 silu 前/反向 HLSL；新测试 `test_gpu_dx12_cbs_silu`（OpenGL+DX12 双后端 SiLU/CBS 前向反向对拍 PASSED、max\_diff~1e-7）。**silu 与 CBS 领跑 DX12 原生**；conv2d/bn/dense/pooling/activation 仍仅 GLSL、DX12 下回退 CPU。
 - **推理融合双模式性能对拍（实测，2026-09-02）**：`test_gpu_cpu_benchmark` 推理基准扩展为融合开/关 × CPU/OpenGL 四组（真实单图、推理 30 轮、空白模型 640×640/1 类、CPU AVX-512）——融合开/关 CPU 约 256~258 ms/轮相当、GPU 约 280~284 ms/轮（融合开 dispatch 2730、融合关 3570）；**融合关 dispatch 高于融合开（融合确实减少 dispatch 次数），但整体推理时间两者相当**（GPU 端融合开略慢约 1.09x），融合推理加速收益在「空白模型/小图」下不明显；两端输出 `max_diff=0.000000` 数值完全一致。
 

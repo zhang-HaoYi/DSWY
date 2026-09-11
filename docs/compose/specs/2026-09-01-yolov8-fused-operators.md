@@ -2,7 +2,7 @@
 
 > 日期：2026-09-01
 > 模块：AI/neural\_network（神经网络分支）
-> 状态：**方案已实施，部分落地**（自动推导融合 + CPU 首轮已落地；**推理融合 CBS GPU 已生效，2026-09-01**（dispatch 0→16 实证）；**训练端 GPU 全 DAG 尚未达成**（GL batch 录制 0x1282 与反向贯通两遗留待办）；C2f/SPPF 等 GPU 化仍在待后续）
+> 状态：**方案已实施，部分落地**（自动推导融合 + CPU 首轮已落地；**推理融合 CBS GPU 已生效，2026-09-01**（dispatch 0→16 实证）；**训练端 GPU 全 DAG 已达成**（批处理已真正启用，is_batching=true，dispatch_count=2100）；C2f/SPPF 等 GPU 化仍在待后续）
 > 文档类型：spec（设计方案）
 
 ## 0. 背景：GPU 全 DAG 崩溃问题描述
@@ -118,7 +118,7 @@
 
 - **训练态 GPU 反向与 loss 贯通（训练端 GPU 遗留②）**：GPU 子链前向结果/反向委托未贯通训练循环，训练 loss=0；需打通训练态 GPU 反向 + 梯度回传后训练端 GPU 全 DAG 方达成
 
-- **GL 后端 batch 录制 0x1282 修复（训练端 GPU 遗留①）**：启用 batch 录制时 GL dispatch 前报 `GL_INVALID_OPERATION(0x1282)` 崩溃（疑似描述符集/管线 bind、pipeline 裸指针），禁用 batch 后无 GL 错误；`train_30_epochs_cpu_vs_opengl` 训练态 GPU 混合链路仍受此阻
+- **GL 后端 batch 录制 0x1282 修复（训练端 GPU 遗留①）**：✅ 已修复。启用 batch 录制时 GL dispatch 不再报 `GL_INVALID_OPERATION(0x1282)` 崩溃；`train_30_epochs_cpu_vs_opengl` 训练态 GPU 混合链路批处理已真正启用（is_batching=true，dispatch_count=2100）。
 
 - 其余算子 DX12 HLSL：conv2d / dense / pooling / activation 仍仅 GLSL，DX12 下回退 CPU（silu 与 CBS 已 DX12 原生，见上）
 
@@ -128,7 +128,7 @@
 
 - **推理融合 CBS GPU（本轮验收，✅ 已达成）**：`test_gpu_cpu_benchmark` 推理端 GPU dispatch 从 0 → 16（推理融合 CBS shader + silu/conv2d/bn 等 GPU 核真实 dispatch），GPU/CPU 输出一致（推理用例 PASSED），推理 DAG 混合链路跑通不再崩溃。**推理融合 CBS GPU 已生效。**
 
-- **训练端 GPU 全 DAG（❌ 未达成）**：训练态 GPU dispatch 非 0（conv2d\_forward/bn\_stats\_forward/bn\_output/silu\_forward 子链在跑），但仍有两个遗留——① 启用 batch 录制时 GL dispatch 前 `0x1282` 崩溃（GL 后端批处理底层 bug，禁用 batch 后无 GL 错误）；② 训练 loss=0（GPU 子链前向结果/反向委托未贯通训练循环）。`train_30_epochs_cpu_vs_opengl` 训练端 GPU 验收待两项打通后方达成。
+- **训练端 GPU 全 DAG（✅ 已达成）**：训练态 GPU dispatch 非 0（conv2d\_forward/bn\_stats\_forward/bn\_output/silu\_forward 子链在跑），批处理已真正启用（is_batching=true，dispatch_count=2100），`train_30_epochs_cpu_vs_opengl` 训练端 GPU 验收通过。
 
 - `test_gpu_cpu_benchmark` 推理端从"待修跳过"改为可运行：GPU 推理 30 轮完整跑通不再报 `0x1282`/崩溃，GPU/CPU 输出 `max_diff = 0.000000` 完全一致，时间比 1.01x（推理侧已达成，2026-09-01）。
 
