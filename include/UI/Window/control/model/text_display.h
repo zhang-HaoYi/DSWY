@@ -256,7 +256,13 @@ private:
     // 单行渲染（无换行）
     void render_single_line(ui_renderer* renderer) {
         int text_x = bounds_.x + m_padding_left;
-        int text_y = bounds_.y + (bounds_.height - m_style.font_size) / 2;
+        int font_ascent = m_style.font_size;
+        int font_descent = 0;
+        if (auto* font = m_style.get_effective_font()) {
+            font_ascent = font->get_ascent();
+            font_descent = -font->get_descent();
+        }
+        int text_y = bounds_.y + (bounds_.height - (font_ascent + font_descent)) / 2;
 
         // 绘制阴影
         if (m_style.shadow_color.a > 0) {

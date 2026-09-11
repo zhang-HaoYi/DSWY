@@ -182,9 +182,18 @@ protected:
         if (!renderer) return;
 
         // 计算文本位置
+        // 使用字体度量（ascent/descent）计算真实文本高度，而非仅用 font_size。
+        // ascent: baseline 到字形顶部的距离；descent: baseline 到字形底部的距离（正值）。
         int text_width = static_cast<int>(text_.length() * 7);  // 估算宽度
-        int text_height = style_.font_size;
+        int font_ascent = style_.font_size;   // 回退值
+        int font_descent = 0;
+        if (auto* font = style_.get_effective_font()) {
+            font_ascent = font->get_ascent();
+            font_descent = -font->get_descent();  // descent 为负值，取反得到正数
+        }
+        int text_height = font_ascent + font_descent;
         int text_x = bounds_.x + 4;
+        // 垂直居中：用真实文本高度（ascent+descent）居中，baseline 在居中位置 + ascent 处
         int text_y = bounds_.y + (bounds_.height - text_height) / 2;
 
         // 根据对齐方式调整 x 坐标

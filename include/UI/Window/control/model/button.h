@@ -282,7 +282,13 @@ protected:
         if (!renderer) return;
 
         int text_width = static_cast<int>(text_.length() * 8);
-        int text_height = style_.font_size;
+        int font_ascent = style_.font_size;
+        int font_descent = 0;
+        if (auto* font = style_.get_effective_font()) {
+            font_ascent = font->get_ascent();
+            font_descent = -font->get_descent();
+        }
+        int text_height = font_ascent + font_descent;
         int text_x = bounds_.x + style_.padding.left + (bounds_.width - style_.padding.left - style_.padding.right - text_width) / 2;
         int text_y = bounds_.y + style_.padding.top + (bounds_.height - style_.padding.top - style_.padding.bottom - text_height) / 2;
 

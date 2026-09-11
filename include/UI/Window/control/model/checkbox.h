@@ -215,7 +215,13 @@ public:
         // 绘制标签文本
         if (!text_.empty()) {
             int text_x = box_rect.x + style_.box_size + 8;
-            int text_y = bounds_.y + (bounds_.height - style_.font_size) / 2;
+            int font_ascent = style_.font_size;
+            int font_descent = 0;
+            if (auto* font = style_.get_effective_font()) {
+                font_ascent = font->get_ascent();
+                font_descent = -font->get_descent();
+            }
+            int text_y = bounds_.y + (bounds_.height - (font_ascent + font_descent)) / 2;
             point text_pos(text_x, text_y);
             renderer->draw_text(text_, text_pos, style_.get_effective_font(), style_.text_color);
         }

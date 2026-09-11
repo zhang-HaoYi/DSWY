@@ -393,7 +393,13 @@ public:
         // 绘制选中/显示文本
         if (!display_text_.empty()) {
             int text_x = bounds_.x + style_.padding_left;
-            int text_y = bounds_.y + (bounds_.height - style_.font_size) / 2;
+            int font_ascent = style_.font_size;
+            int font_descent = 0;
+            if (auto* font = style_.get_effective_font()) {
+                font_ascent = font->get_ascent();
+                font_descent = -font->get_descent();
+            }
+            int text_y = bounds_.y + (bounds_.height - (font_ascent + font_descent)) / 2;
             point text_pos(text_x, text_y);
             renderer->draw_text(display_text_, text_pos, style_.get_effective_font(), style_.text_color);
         }
@@ -457,7 +463,13 @@ protected:
             color item_text_color = is_selected ? style_.selected_text_color : style_.text_color;
 
             int text_x = item_rect.x + style_.padding_left;
-            int text_y = item_rect.y + (style_.item_height - style_.font_size) / 2;
+            int item_font_ascent = style_.font_size;
+            int item_font_descent = 0;
+            if (auto* ifont = style_.get_effective_font()) {
+                item_font_ascent = ifont->get_ascent();
+                item_font_descent = -ifont->get_descent();
+            }
+            int text_y = item_rect.y + (style_.item_height - (item_font_ascent + item_font_descent)) / 2;
             renderer->draw_text(items_[i].text, point(text_x, text_y), style_.get_effective_font(), item_text_color);
         }
     }
