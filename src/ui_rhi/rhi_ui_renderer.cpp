@@ -1,5 +1,8 @@
 #include "../../include/UI/Window/backend/rhi/rhi_ui_renderer.h"
 #include "../../include/UI/Window/backend/rhi/rhi_ui_font_impl.h"
+#include "../../include/UI/Window/backend/rhi/shaders/ui_main_shader.h"
+#include "../../include/UI/Window/backend/rhi/shaders/ui_sdf_shader.h"
+#include "../../include/UI/Window/backend/rhi/shaders/ui_sdf_text_shader.h"
 #include "../../include/rhi/device.h"
 #include "../../include/rhi/resources.h"
 #include "../../include/rhi/opengl/gl_pipeline.h"
@@ -99,44 +102,10 @@ namespace ui {
     bool rhi_ui_renderer::initialize_rhi_resources() {
         if (!m_rhi_device) return false;
 
-        // 使用与 GL 路径相同的着色器源码，通过 RHI device 编译
-        // gl_shader 会从源码中解析 vertex/fragment 阶段并链接为一个程序
-        const std::string shader_code = R"(
-#version 460 core
-layout(location = 0) in vec2 a_position;
-layout(location = 1) in vec2 a_tex_coord;
-layout(location = 2) in vec4 a_color;
-
-uniform mat4 u_projection;
-uniform sampler2D u_texture;
-
-out vec2 v_tex_coord;
-out vec4 v_color;
-
-void main() {
-    gl_Position = u_projection * vec4(a_position, 0.0, 1.0);
-    v_tex_coord = a_tex_coord;
-    v_color = a_color;
-}
-
-#ifdef GL_core_profile
-#endif
-
-/* fragment stage - parsed by gl_shader */
-#ifdef _FRAGMENT
-in vec2 v_tex_coord;
-in vec4 v_color;
-
-uniform sampler2D u_texture;
-
-out vec4 frag_color;
-
-void main() {
-    vec4 tex_color = texture(u_texture, v_tex_coord);
-    frag_color = v_color * tex_color;
-}
-#endif
-)";
+        // 使用与 GL 路径同一真源的着色器源码（ui_main_shader.h），通过 RHI device 编译。
+        // gl_shader::parse_shader_code 按 #vertex/#fragment 标记切分阶段；
+        // 旧内联版用 #ifdef _FRAGMENT 守卫，该标记不被解析 ⇒ fragment 阶段从未编译（缺陷修正）。
+        const std::string shader_code = rhi_shaders::ui_main_combined_glsl();
 
         try {
             // 1. 创建着色器
@@ -977,39 +946,10 @@ void main() {
         // 确保有 OpenGL 上下文
         GLint current_program = 0;
         glGetIntegerv(GL_CURRENT_PROGRAM, &current_program);
-        
-        const char* vertex_shader_source = R"(
-#version 460 core
-layout(location = 0) in vec2 a_position;
-layout(location = 1) in vec2 a_tex_coord;
-layout(location = 2) in vec4 a_color;
 
-uniform mat4 u_projection;
-
-out vec2 v_tex_coord;
-out vec4 v_color;
-
-void main() {
-    gl_Position = u_projection * vec4(a_position, 0.0, 1.0);
-    v_tex_coord = a_tex_coord;
-    v_color = a_color;
-}
-)";
-
-        const char* fragment_shader_source = R"(
-#version 460 core
-in vec2 v_tex_coord;
-in vec4 v_color;
-
-uniform sampler2D u_texture;
-
-out vec4 frag_color;
-
-void main() {
-    vec4 tex_color = texture(u_texture, v_tex_coord);
-    frag_color = v_color * tex_color;
-}
-)";
+        // 单一真源：ui_main_shader.h（与 RHI 路径共用同一份 GLSL）
+        const char* vertex_shader_source = rhi_shaders::k_ui_main_vs_glsl;
+        const char* fragment_shader_source = rhi_shaders::k_ui_main_fs_glsl;
 
         GLuint vertex_shader = glCreateShader(GL_VERTEX_SHADER);
         glShaderSource(vertex_shader, 1, &vertex_shader_source, nullptr);
@@ -1065,67 +1005,9 @@ void main() {
     }
 
     bool rhi_ui_renderer::create_sdf_shader() {
-        const char* sdf_vertex = R"(
-#version 460 core
-layout(location = 0) in vec2 a_position;
-layout(location = 1) in vec2 a_tex_coord;
-layout(location = 2) in vec4 a_color;
-
-uniform mat4 u_projection;
-
-out vec2 v_tex_coord;
-out vec4 v_color;
-
-void main() {
-    gl_Position = u_projection * vec4(a_position, 0.0, 1.0);
-    v_tex_coord = a_tex_coord;
-    v_color = a_color;
-}
-)";
-
-        const char* sdf_fragment = R"(
-#version 460 core
-in vec2 v_tex_coord;
-in vec4 v_color;
-
-uniform vec4 u_rect;        // x, y, width, height
-uniform float u_radius;     // 圆角半径
-uniform vec4 u_color;       // 填充颜色
-uniform float u_border_width;
-uniform vec4 u_border_color;
-
-out vec4 frag_color;
-
-// 有符号距离场：圆角矩形
-float sdRoundedBox(vec2 p, vec2 b, float r) {
-    vec2 q = abs(p) - b + vec2(r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
-}
-
-void main() {
-    // 将纹理坐标映射到 [-1, 1] 范围（相对于矩形中心）
-    vec2 p = v_tex_coord * 2.0 - 1.0;
-    vec2 half_size = u_rect.zw * 0.5;
-
-    // 计算到圆角矩形边缘的距离
-    float dist = sdRoundedBox(p * half_size, half_size, u_radius);
-
-    if (u_border_width > 0.0) {
-        // 带边框模式：外部 = 边框色，内部 = 填充色
-        float inner_dist = dist + u_border_width;
-        float border_factor = smoothstep(-1.0, 0.0, dist);
-        float fill_factor = smoothstep(-1.0, 0.0, inner_dist);
-
-        vec4 final_color = mix(u_border_color, u_color, fill_factor);
-        final_color.a *= border_factor;
-        frag_color = final_color * v_color;
-    } else {
-        // 无边框模式：简单抗锯齿
-        float alpha = 1.0 - smoothstep(-1.0, 0.0, dist);
-        frag_color = vec4(u_color.rgb, u_color.a * alpha) * v_color;
-    }
-}
-)";
+        // 单一真源：ui_sdf_shader.h（顶点与主批同布局，片段为 SDF 圆角矩形）
+        const char* sdf_vertex = rhi_shaders::k_ui_sdf_vs_glsl;
+        const char* sdf_fragment = rhi_shaders::k_ui_sdf_fs_glsl;
 
         // 编译顶点着色器
         GLuint vert = glCreateShader(GL_VERTEX_SHADER);
@@ -1175,7 +1057,8 @@ void main() {
             return false;
         }
 
-        glDeleteShader(vert);
+        // 注意：vert 不能在此删除——下方 SDF 文本程序还要复用同一顶点着色器对象
+        // （旧代码先 glDeleteShader(vert) 再 attach 已删除对象，属未定义行为，一并修正）
         glDeleteShader(frag);
 
         // 缓存 uniform 位置
@@ -1189,27 +1072,11 @@ void main() {
         m_sdf_shader_valid = true;
         print(MES::_inf, "<RHI_UI_Renderer> SDF 着色器初始化成功");
 
-        // ===== SDF 文本着色器 =====
-        const char* sdf_text_frag = R"(
-#version 460 core
-in vec2 v_tex_coord;
-in vec4 v_color;
-
-uniform sampler2D u_texture;
-uniform float u_sdf_scale;  // SDF 缩放因子（控制清晰度/粗细）
-
-out vec4 frag_color;
-
-void main() {
-    float dist = texture(u_texture, v_tex_coord).a;
-    // SDF 渲染：0.5 为边缘，通过 scale 控制粗细
-    float alpha = smoothstep(0.5 - u_sdf_scale, 0.5 + u_sdf_scale, dist);
-    frag_color = vec4(v_color.rgb, v_color.a * alpha);
-}
-)";
+        // ===== SDF 文本着色器（片段单一真源：ui_sdf_text_shader.h）=====
+        const char* sdf_text_frag_src = rhi_shaders::k_ui_sdf_text_fs_glsl;
 
         GLuint text_frag = glCreateShader(GL_FRAGMENT_SHADER);
-        glShaderSource(text_frag, 1, &sdf_text_frag, nullptr);
+        glShaderSource(text_frag, 1, &sdf_text_frag_src, nullptr);
         glCompileShader(text_frag);
 
         glGetShaderiv(text_frag, GL_COMPILE_STATUS, &success);
@@ -1218,11 +1085,12 @@ void main() {
             glGetShaderInfoLog(text_frag, 512, nullptr, log);
             print(MES::_err, std::string("<RHI_UI_Renderer> SDF 文本片段着色器编译失败: ") + log);
             glDeleteShader(text_frag);
+            glDeleteShader(vert);
             // SDF 文本着色器失败不影响其他功能
         } else {
-            // 复用 SDF 圆角矩形的顶点着色器
+            // 复用 SDF 圆角矩形的顶点着色器（此时 vert 仍有效）
             GLuint text_prog = glCreateProgram();
-            glAttachShader(text_prog, vert);  // 复用顶点着色器
+            glAttachShader(text_prog, vert);
             glAttachShader(text_prog, text_frag);
             glLinkProgram(text_prog);
 
@@ -1242,6 +1110,7 @@ void main() {
                 glDeleteProgram(text_prog);
             }
             glDeleteShader(text_frag);
+            glDeleteShader(vert);
         }
 
         return true;
