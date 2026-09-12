@@ -119,7 +119,8 @@ namespace ui {
         tree_view,           // 树形视图控件
         dock_system,         // 停靠系统
         dock_layout,         // 布局持久化
-        custom
+        canvas,              // 画布控件（调用者回调自行绘制；模式A直通 / 模式B软件帧缓冲）
+        custom               // 实验槽位（单槽位，谁注册谁独占；新代码请改用 canvas）
     };
 
     // 控件状态

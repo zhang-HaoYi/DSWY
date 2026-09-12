@@ -15,6 +15,8 @@
 //        - 右下角滑块（左键拖动）  → 实时增减剑数（50~1200）
 //   3. 性能架构：SoA 连续存储 + 无状态 system 管线 + 软件 framebuffer，
 //      每帧仅一次纹理上传 + 一次 draw_texture，避免逐件即时绘制。
+//      画面托管于内置 canvas 控件（模式 B 软件帧缓冲），动画/物理逻辑在
+//      sword_painter 类（不再继承 control_base、不占用 custom 槽位）。
 //   4. 鱼群分离：均匀空间哈希网格做 O(n) 多邻居分离（替代原型「只比前一柄」），
 //      剑群移动时保持体积、不坍缩成一条线。
 //
@@ -46,6 +48,8 @@
 #include "UI/Window/core/font_manager.h"
 #include "UI/Window/control/model.h"
 #include "UI/Window/control/base.h"
+#include "UI/Window/control/canvas.h"          // 内置画布控件（模式 B：软件帧缓冲上屏）
+#include "UI/Window/control/sw_framebuffer.h"  // 公共软件帧缓冲工具（自私有实现提炼）
 #include "UI/declarative/frameless_window.h"   // 高级封装：create_frameless_window
 
 // ============================================================================
@@ -139,150 +143,12 @@ const char* mode_name_cn(formation_mode m) {
 } // namespace
 
 // ============================================================================
-// 三、软件 framebuffer：CPU 写入 RGBA，整帧一次上传纹理
-//     像素布局对齐 SDL_PIXELFORMAT_RGBA32（小端下为 0xAABBGGRR）
+// 三、软件 framebuffer
 // ============================================================================
-namespace {
-
-class sw_framebuffer {
-public:
-    int width() const { return m_w; }
-    int height() const { return m_h; }
-    const uint32_t* data() const { return m_px.data(); }
-
-    void resize(int w, int h) {
-        if (w <= 0 || h <= 0) return;
-        if (w == m_w && h == m_h) return;
-        m_w = w; m_h = h;
-        m_px.assign(static_cast<size_t>(w) * h, 0xFF000000u);
-    }
-
-    /// 清屏为不透明背景色（r,g,b 为 0-255）
-    void clear(uint8_t r, uint8_t g, uint8_t b) {
-        uint32_t v = pack(r, g, b, 255);
-        std::fill(m_px.begin(), m_px.end(), v);
-    }
-
-    /// Alpha 混合画点（src 带 alpha）
-    void blend(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-        if (x < 0 || y < 0 || x >= m_w || y >= m_h || a == 0) return;
-        uint32_t& dst = m_px[static_cast<size_t>(y) * m_w + x];
-        if (a == 255) { dst = pack(r, g, b, 255); return; }
-        uint8_t dr = dst & 0xFF, dg = (dst >> 8) & 0xFF, db = (dst >> 16) & 0xFF;
-        uint32_t na = a;
-        uint8_t nr = static_cast<uint8_t>((r * na + dr * (255 - na)) / 255);
-        uint8_t ng = static_cast<uint8_t>((g * na + dg * (255 - na)) / 255);
-        uint8_t nb = static_cast<uint8_t>((b * na + db * (255 - na)) / 255);
-        dst = pack(nr, ng, nb, 255);
-    }
-
-    /// 加色混合画点（模拟原型的 AdditiveBlending 光晕 / 天雷）
-    void add(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-        if (x < 0 || y < 0 || x >= m_w || y >= m_h || a == 0) return;
-        uint32_t& dst = m_px[static_cast<size_t>(y) * m_w + x];
-        uint8_t dr = dst & 0xFF, dg = (dst >> 8) & 0xFF, db = (dst >> 16) & 0xFF;
-        auto sat_add = [](int d, int s) { int v = d + s; return static_cast<uint8_t>(v > 255 ? 255 : v); };
-        // 按 alpha 衰减叠加强度
-        int sr = (r * a) / 255, sg = (g * a) / 255, sb = (b * a) / 255;
-        dst = pack(sat_add(dr, sr), sat_add(dg, sg), sat_add(db, sb), 255);
-    }
-
-    /// 带宽度的 alpha 直线（Bresenham，宽度沿垂直方向铺开）
-    void line(int x0, int y0, int x1, int y1,
-              uint8_t r, uint8_t g, uint8_t b, uint8_t a, int width) {
-        if (width <= 1) { line_core(x0, y0, x1, y1, r, g, b, a, false); return; }
-        int dx = std::abs(x1 - x0), dy = -std::abs(y1 - y0);
-        int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
-        int err = dx + dy;
-        // 预计算垂直偏移（沿宽度方向平移）。用栈上定长数组，避免热循环堆分配。
-        float len = std::sqrt(static_cast<float>(dx * dx + dy * dy));
-        float nx = 0, ny = 0;
-        if (len > 1e-3f) { nx = -(dy) / len; ny = dx / len; }
-        int half = std::min(width / 2, 4);
-        std::array<int, 9> ox{}, oy{};
-        int no = 0;
-        for (int o = -half; o <= half; ++o) {
-            ox[no] = static_cast<int>(std::lround(nx * o));
-            oy[no] = static_cast<int>(std::lround(ny * o));
-            ++no;
-        }
-        for (;;) {
-            for (int k = 0; k < no; ++k) blend(x0 + ox[k], y0 + oy[k], r, g, b, a);
-            if (x0 == x1 && y0 == y1) break;
-            int e2 = 2 * err;
-            if (e2 >= dy) { err += dy; x0 += sx; }
-            if (e2 <= dx) { err += dx; y0 += sy; }
-        }
-    }
-
-    /// 加色直线（天雷、光晕边缘）
-    void line_add(int x0, int y0, int x1, int y1,
-                  uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-        line_core(x0, y0, x1, y1, r, g, b, a, true);
-    }
-
-    /// 加色实心圆（剑尖光晕、法阵符文点）
-    void disc_add(int cx, int cy, int radius,
-                  uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-        if (radius <= 0) { add(cx, cy, r, g, b, a); return; }
-        for (int y = -radius; y <= radius; ++y) {
-            for (int x = -radius; x <= radius; ++x) {
-                if (x * x + y * y > radius * radius) continue;
-                // 边缘衰减，形成柔光
-                int d2 = x * x + y * y;
-                int fall = 255 - (d2 * 255) / (radius * radius + 1);
-                add(cx + x, cy + y, r, g, b, static_cast<uint8_t>((a * std::max(fall, 40)) / 255));
-            }
-        }
-    }
-
-    /// Alpha 实心圆
-    void disc(int cx, int cy, int radius, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-        for (int y = -radius; y <= radius; ++y)
-            for (int x = -radius; x <= radius; ++x)
-                if (x * x + y * y <= radius * radius) blend(cx + x, cy + y, r, g, b, a);
-    }
-
-    /// 圆环（描边圆，法阵用）
-    void ring(int cx, int cy, int radius, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-        int x = radius, y = 0, err = 1 - radius;
-        while (x >= y) {
-            add(cx + x, cy + y, r, g, b, a); add(cx - x, cy + y, r, g, b, a);
-            add(cx + x, cy - y, r, g, b, a); add(cx - x, cy - y, r, g, b, a);
-            add(cx + y, cy + x, r, g, b, a); add(cx - y, cy + x, r, g, b, a);
-            add(cx + y, cy - x, r, g, b, a); add(cx - y, cy - x, r, g, b, a);
-            ++y;
-            if (err < 0) err += 2 * y + 1;
-            else { --x; err += 2 * (y - x) + 1; }
-        }
-    }
-
-private:
-    static uint32_t pack(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-        return (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) |
-               (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(r);
-    }
-
-    void line_core(int x0, int y0, int x1, int y1,
-                   uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool additive) {
-        int dx = std::abs(x1 - x0), dy = -std::abs(y1 - y0);
-        int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
-        int err = dx + dy;
-        for (;;) {
-            if (additive) add(x0, y0, r, g, b, a);
-            else blend(x0, y0, r, g, b, a);
-            if (x0 == x1 && y0 == y1) break;
-            int e2 = 2 * err;
-            if (e2 >= dy) { err += dy; x0 += sx; }
-            if (e2 <= dx) { err += dx; y0 += sy; }
-        }
-    }
-
-    int m_w = 0, m_h = 0;
-    std::vector<uint32_t> m_px;
-};
-
-} // namespace
+// 原文件私有的 sw_framebuffer 已提炼为公共组件 ui::sw_framebuffer
+// （include/UI/Window/control/sw_framebuffer.h，内置 canvas 控件的模式 B
+//  同样基于它）。本文件直接使用公共版本，方法签名与原实现兼容
+// （仅 line 的 width 参数改为带默认值 = 1）。
 
 // ============================================================================
 // 四、SoA 剑群数据 + 无状态 system 管线
@@ -662,20 +528,24 @@ struct spirit_particles {
 } // namespace
 
 // ============================================================================
-// 六、自定义绘制控件：承载整个动画的 update / render
+// 六、剑阵绘制逻辑类：承载整个动画的 update / render
 // ============================================================================
 namespace {
 
-class sword_canvas : public ui::control::control_base {
+// 原 sword_canvas 控件已重构为普通逻辑类 sword_painter：不再继承
+// control_base、不再注册 control_type::custom 工厂（把槽位还给框架）。
+// 动画状态（星空/粒子/飞剑/天雷/法阵）与物理推进全部保留，改由内置
+// canvas 控件驱动：
+//   * update(dt)                  —— 主循环每帧调用（原控件 update 语义）
+//   * render(fb, content, dt)     —— canvas 模式 B 软件帧缓冲回调
+//                                    （纹理创建/上传/上屏/scissor 均由 canvas 负责）
+//   * render_overlay(rd, content) —— HUD/滑块文字层，经第二个 canvas
+//                                    模式 A 直通 ui_renderer（文字需 TTF，不进 framebuffer）
+class sword_painter {
 public:
-    static ui::control_type get_static_type() { return ui::control_type::custom; }
-    ui::control_type get_type() const override { return ui::control_type::custom; }
-
-    /// 由 main 注入：设备（建纹理）+ 标题栏高度（画布下移）
-    void setup(ui::ui_device* device, int titlebar_h) {
-        m_device = device;
-        m_titlebar_h = titlebar_h;
-    }
+    /// 由 main 注入 content（画布区域 = 窗口减标题栏）：
+    /// 挂载时设初始值，窗口 resize 时经 canvas::set_on_resize 持续同步
+    void set_content(const ui::rect& r) { m_content = r; }
 
     // ===== 事件：由 window_manager 全局监听器转发，避免依赖控件命中测试 =====
     void on_mouse(int x, int y, bool inside) {
@@ -694,9 +564,9 @@ public:
 
     // ===== 右下角剑数滑块几何与交互 =====
     ui::rect slider_track() const {
-        int x1 = bounds_.x + bounds_.width - 24;
+        int x1 = m_content.x + m_content.width - 24;
         int x0 = x1 - 200;
-        int y = bounds_.get_bottom() - 40;
+        int y = m_content.get_bottom() - 40;
         return ui::rect(x0, y, 200, 6);
     }
     bool slider_hit(int x, int y) const {
@@ -716,8 +586,8 @@ public:
         return formation_mode::LOTUS;
     }
 
-    // ===== 生命周期 =====
-    void update(float dt) override {
+    // ===== 生命周期：物理/动画推进（由主循环每帧驱动，节奏与原控件 update 一致）=====
+    void update(float dt) {
         if (m_time < 0.0f) {   // 首帧初始化
             m_time = 0.0f;
             std::srand(20260910);
@@ -734,10 +604,11 @@ public:
         if (m_sword_target != m_swarm.n) m_swarm.set_count(m_sword_target);
 
         // 视口先行：update 内的 unproject 与 render 内的 project 共用同一套参数
+        // （content 即动画视口：标题栏之下区域，titlebar 偏移已由挂载方折算进去）
         m_cam.vp_x = 0;
         m_cam.vp_y = 0;
-        m_cam.vp_w = std::max(1, bounds_.width);
-        m_cam.vp_h = std::max(1, bounds_.height - m_titlebar_h);
+        m_cam.vp_w = std::max(1, m_content.width);
+        m_cam.vp_h = std::max(1, m_content.height);
         m_cam.aspect = static_cast<float>(m_cam.vp_w) / static_cast<float>(m_cam.vp_h);
 
         formation_mode mode = current_mode();
@@ -745,8 +616,8 @@ public:
 
         // ---- 目标中心：鼠标 unproject 到 z=0 平面（等价手部关键点）----
         if (tracking) {
-            float lx = static_cast<float>(m_mouse_x - bounds_.x);
-            float ly = static_cast<float>(m_mouse_y - bounds_.y - m_titlebar_h);
+            float lx = static_cast<float>(m_mouse_x - m_content.x);
+            float ly = static_cast<float>(m_mouse_y - m_content.y);
             m_target = m_cam.unproject_to_z0(lx, ly);
             // 限制在合理范围，避免剑阵飞出天际
             m_target.x = clampf(m_target.x, -60.0f, 60.0f);
@@ -791,23 +662,14 @@ public:
         update_camera(mode, delta);
     }
 
-    // ===== 渲染：软件 framebuffer → 一次纹理上传 → 一次 blit =====
-    void render(ui::ui_renderer* renderer) override {
-        if (!renderer || !m_device) return;
-
-        int w = std::max(1, bounds_.width);
-        int h = std::max(1, bounds_.height - m_titlebar_h);
-        if (w != m_fb.width() || h != m_fb.height()) {
-            m_fb.resize(w, h);
-            m_tex.reset();
-        }
-        if (!m_tex) {
-            m_tex = m_device->create_texture(w, h, ui::texture_format::rgba8);
-            if (!m_tex) return;
-        }
+    // ===== 渲染（canvas 模式 B 软件帧缓冲回调）：CPU 写 framebuffer， =====
+    // 纹理创建/尺寸重建/脏标记上传/draw_texture 上屏全部由 canvas 负责
+    void render(ui::sw_framebuffer& fb, const ui::rect& content, float /*dt*/) {
+        int w = std::max(1, content.width);
+        int h = std::max(1, content.height);
 
         // 背景：深空蓝黑（原型 #030810）
-        m_fb.clear(0x03, 0x08, 0x10);
+        fb.clear(0x03, 0x08, 0x10);
 
         m_cam.vp_x = 0; m_cam.vp_y = 0; m_cam.vp_w = w; m_cam.vp_h = h;
         m_cam.aspect = static_cast<float>(w) / static_cast<float>(h);
@@ -815,20 +677,21 @@ public:
         formation_mode mode = current_mode();
         bool tracking = m_mouse_inside;
 
-        draw_stars();
-        draw_spirits();
-        if (mode == formation_mode::SHIELD && tracking) draw_shield_orb();
-        if (mode == formation_mode::DAGENG && tracking) draw_magic_circle();
-        draw_swords(mode);
-        if (mode == formation_mode::DAGENG) draw_lightning(mode, tracking);
+        draw_stars(fb);
+        draw_spirits(fb);
+        if (mode == formation_mode::SHIELD && tracking) draw_shield_orb(fb);
+        if (mode == formation_mode::DAGENG && tracking) draw_magic_circle(fb);
+        draw_swords(fb, mode);
+        if (mode == formation_mode::DAGENG) draw_lightning(fb, mode, tracking);
+    }
 
-        // 上传并一次性 blit 到窗口
-        m_tex->update_data(m_fb.data(), w, h, ui::texture_format::rgba8);
-        renderer->draw_texture(m_tex.get(), ui::rect(bounds_.x, bounds_.y + m_titlebar_h, w, h));
-
-        // HUD 直接走 ui_renderer（文字需 TTF 渲染，不进 framebuffer），绘制在画面之上
-        draw_hud(renderer, mode, tracking);
-        draw_slider(renderer);
+    // ===== HUD/滑块渲染（canvas 模式 A 直通回调）：文字需 TTF 渲染， =====
+    // 不进 framebuffer，画在动画画布之上
+    void render_overlay(ui::ui_renderer* rd, const ui::rect& content) {
+        formation_mode mode = current_mode();
+        bool tracking = m_mouse_inside;
+        draw_hud(rd, content, mode, tracking);
+        draw_slider(rd, content);
     }
 
 private:
@@ -872,47 +735,47 @@ private:
     }
 
     // ---- 星空：2000 点，绕 Y 轴缓旋 ----
-    void draw_stars() {
+    void draw_stars(ui::sw_framebuffer& fb) {
         float c = std::cos(m_stars.rot), s = std::sin(m_stars.rot);
         for (size_t i = 0; i < m_stars.x.size(); ++i) {
             float x = m_stars.x[i] * c + m_stars.z[i] * s;
             float z = -m_stars.x[i] * s + m_stars.z[i] * c;
             float sx, sy, d;
             if (!m_cam.project(vec3{x, m_stars.y[i], z}, sx, sy, d)) continue;
-            if (sx < 0 || sy < 0 || sx >= m_fb.width() || sy >= m_fb.height()) continue;
+            if (sx < 0 || sy < 0 || sx >= fb.width() || sy >= fb.height()) continue;
             uint8_t b = static_cast<uint8_t>(m_stars.br[i] * 200);
-            m_fb.blend(static_cast<int>(sx), static_cast<int>(sy), b, b,
-                       static_cast<uint8_t>(std::min(255, b + 50)), 200);
+            fb.blend(static_cast<int>(sx), static_cast<int>(sy), b, b,
+                     static_cast<uint8_t>(std::min(255, b + 50)), 200);
         }
     }
 
     // ---- 灵光粒子：200 点上浮（绿色加色）----
-    void draw_spirits() {
+    void draw_spirits(ui::sw_framebuffer& fb) {
         for (size_t i = 0; i < m_spirits.x.size(); ++i) {
             float sx, sy, d;
             if (!m_cam.project(vec3{m_spirits.x[i], m_spirits.y[i], m_spirits.z[i]}, sx, sy, d)) continue;
             uint8_t a = fog_alpha(d, 128);
             if (a == 0) continue;
-            m_fb.add(static_cast<int>(sx), static_cast<int>(sy), 0x88, 0xFF, 0xAA, a);
+            fb.add(static_cast<int>(sx), static_cast<int>(sy), 0x88, 0xFF, 0xAA, a);
         }
     }
 
     // ---- 护盾球壳：以中心为球心的半透明轮廓 ----
-    void draw_shield_orb() {
+    void draw_shield_orb(ui::sw_framebuffer& fb) {
         float sx, sy, d;
         if (!m_cam.project(m_center, sx, sy, d)) return;
         float f = m_cam.proj_f();
         int rp = static_cast<int>(g_cfg.shield_radius * f / std::max(d, 1.0f) *
-                                 m_fb.height() * 0.5f);
+                                 fb.height() * 0.5f);
         if (rp <= 0) return;
         uint8_t a = 40;
-        m_fb.ring(static_cast<int>(sx), static_cast<int>(sy), rp, 0x88, 0xCC, 0xFF, a);
-        m_fb.ring(static_cast<int>(sx), static_cast<int>(sy), static_cast<int>(rp * 1.1f),
-                  0x44, 0x88, 0xFF, a / 2);
+        fb.ring(static_cast<int>(sx), static_cast<int>(sy), rp, 0x88, 0xCC, 0xFF, a);
+        fb.ring(static_cast<int>(sx), static_cast<int>(sy), static_cast<int>(rp * 1.1f),
+                0x44, 0x88, 0xFF, a / 2);
     }
 
     // ---- 飞剑本体：剑身线段 + 剑尖点 + 金色光晕 ----
-    void draw_swords(formation_mode mode) {
+    void draw_swords(ui::sw_framebuffer& fb, formation_mode mode) {
         const int n = m_swarm.n;
         for (int i = 0; i < n; ++i) {
             vec3 pos{m_swarm.px[i], m_swarm.py[i], m_swarm.pz[i]};
@@ -943,8 +806,8 @@ private:
             uint8_t b = main_sword ? 0x88 : 0x88;
 
             int lw = main_sword ? 3 : (sc > 1.2f ? 2 : 1);
-            m_fb.line(static_cast<int>(hx), static_cast<int>(hy),
-                      static_cast<int>(tx), static_cast<int>(ty), r, g, b, a, lw);
+            fb.line(static_cast<int>(hx), static_cast<int>(hy),
+                    static_cast<int>(tx), static_cast<int>(ty), r, g, b, a, lw);
 
             // 剑尖光晕（原型 aura：加色金色，闪烁）
             float blink = std::sin(m_time * 20.0f + i * 0.7f);
@@ -954,15 +817,15 @@ private:
             if (active || main_sword) {
                 int gr = main_sword ? 10 : (sc > 1.2f ? 4 : 2);
                 uint8_t ga = static_cast<uint8_t>(active ? 150 : 90);
-                m_fb.disc_add(static_cast<int>(tx), static_cast<int>(ty), gr, 0xFF, 0xDD, 0x44, ga);
+                fb.disc_add(static_cast<int>(tx), static_cast<int>(ty), gr, 0xFF, 0xDD, 0x44, ga);
             }
             // 剑尖亮点
-            m_fb.add(static_cast<int>(tx), static_cast<int>(ty), 0xCC, 0xFF, 0xEE, a);
+            fb.add(static_cast<int>(tx), static_cast<int>(ty), 0xCC, 0xFF, 0xEE, a);
         }
     }
 
     // ---- 天雷：大庚模式下近邻飞剑间的随机电弧 ----
-    void draw_lightning(formation_mode mode, bool tracking) {
+    void draw_lightning(ui::sw_framebuffer& fb, formation_mode mode, bool tracking) {
         // 强度 lerp（原型 intensityRef 0.02）
         float target_i = (mode == formation_mode::DAGENG) ? 1.0f : 0.0f;
         m_lightning_intensity = lerpf(m_lightning_intensity, target_i, 0.02f);
@@ -992,42 +855,44 @@ private:
             if (!m_cam.project(pa, ax, ay, d1)) continue;
             if (!m_cam.project(pb, bx, by, d2)) continue;
             uint8_t a8 = fog_alpha((d1 + d2) * 0.5f, 200);
-            m_fb.line_add(static_cast<int>(ax), static_cast<int>(ay),
-                          static_cast<int>(bx), static_cast<int>(by), 0xFF, 0xDD, 0x44, a8);
+            fb.line_add(static_cast<int>(ax), static_cast<int>(ay),
+                        static_cast<int>(bx), static_cast<int>(by), 0xFF, 0xDD, 0x44, a8);
         }
     }
 
     // ---- 法阵：大庚模式下主剑上方的旋转符文环 ----
-    void draw_magic_circle() {
+    void draw_magic_circle(ui::sw_framebuffer& fb) {
         if (m_circle_opacity < 0.02f) return;
         vec3 cpos = m_center + vec3{0, 15.0f, 0};
         float sx, sy, d;
         if (!m_cam.project(cpos, sx, sy, d)) return;
 
         float f = m_cam.proj_f();
-        float k = f / std::max(d, 1.0f) * m_fb.height() * 0.5f;
+        float k = f / std::max(d, 1.0f) * fb.height() * 0.5f;
         uint8_t a = static_cast<uint8_t>(200 * m_circle_opacity);
         float rot = m_time * 0.1f;
 
         // 双环（原型 ring1/ring2）
-        m_fb.ring(static_cast<int>(sx), static_cast<int>(sy), static_cast<int>(20.0f * k),
-                  0xFF, 0xE6, 0x66, a);
-        m_fb.ring(static_cast<int>(sx), static_cast<int>(sy), static_cast<int>(17.0f * k),
-                  0xFF, 0xE6, 0x66, a);
+        fb.ring(static_cast<int>(sx), static_cast<int>(sy), static_cast<int>(20.0f * k),
+                0xFF, 0xE6, 0x66, a);
+        fb.ring(static_cast<int>(sx), static_cast<int>(sy), static_cast<int>(17.0f * k),
+                0xFF, 0xE6, 0x66, a);
         // 旋转符文点（原型 runes：sin(angle*10+time)）
         for (int t = 0; t < 10; ++t) {
             float ang = rot + t * (2.0f * kPi / 10.0f);
             float rune = std::sin(ang * 10.0f + m_time) * 0.5f + 0.5f;
             if (rune < 0.5f) continue;
             float rr = 18.5f * k;
-            m_fb.disc_add(static_cast<int>(sx + std::cos(ang) * rr),
-                          static_cast<int>(sy + std::sin(ang) * rr * 0.35f),
-                          3, 0xFF, 0xE6, 0x66, static_cast<uint8_t>(a * rune));
+            fb.disc_add(static_cast<int>(sx + std::cos(ang) * rr),
+                        static_cast<int>(sy + std::sin(ang) * rr * 0.35f),
+                        3, 0xFF, 0xE6, 0x66, static_cast<uint8_t>(a * rune));
         }
     }
 
     // ---- HUD：状态指示 + 底部标题（对应 StatusIndicator / UI）----
-    void draw_hud(ui::ui_renderer* rd, formation_mode mode, bool tracking) {
+    // 坐标改用 content（画布区域，标题栏之下），与原 bounds_+titlebar 偏移等价
+    void draw_hud(ui::ui_renderer* rd, const ui::rect& content,
+                  formation_mode mode, bool tracking) {
         auto* font = ui::font_manager::instance().get_font("default", 16);
         auto* font_big = ui::font_manager::instance().get_font("default", 26);
         if (!rd) return;
@@ -1039,22 +904,22 @@ private:
         if (tracking && mode == formation_mode::DRAGON) hex = 0x00FF88;
         if (tracking && mode == formation_mode::DAGENG) hex = 0xFFDD44;
         ui::color c = ui::color::from_hex(hex);
-        rd->draw_text(status, ui::point(bounds_.x + 14, bounds_.y + m_titlebar_h + 10), font, c);
+        rd->draw_text(status, ui::point(content.x + 14, content.y + 10), font, c);
 
         // 底部标题与操作提示
-        rd->draw_text("青竹蜂云剑", ui::point(bounds_.x + bounds_.width / 2 - 78,
-                                              bounds_.get_bottom() - 56), font_big,
+        rd->draw_text("青竹蜂云剑", ui::point(content.x + content.width / 2 - 78,
+                                              content.get_bottom() - 56), font_big,
                       ui::color::from_hex(0x00FF88));
-        rd->draw_text(mode_hint(mode), ui::point(bounds_.x + bounds_.width / 2 - 78,
-                                                 bounds_.get_bottom() - 26), font,
+        rd->draw_text(mode_hint(mode), ui::point(content.x + content.width / 2 - 78,
+                                                 content.get_bottom() - 26), font,
                       ui::color::from_hex(0xCCCCCC));
         rd->draw_text("左键·护盾  右键·大庚  中键·游龙  松开·莲花  滚轮·缩放  ESC·退出",
-                      ui::point(bounds_.x + 14, bounds_.y + m_titlebar_h + 34), font,
+                      ui::point(content.x + 14, content.y + 34), font,
                       ui::color::from_hex(0x88AACC));
     }
 
     // ---- 右下角剑数滑块 ----
-    void draw_slider(ui::ui_renderer* rd) {
+    void draw_slider(ui::ui_renderer* rd, const ui::rect& /*content*/) {
         if (!rd) return;
         auto* font = ui::font_manager::instance().get_font("default", 14);
         ui::rect t = slider_track();
@@ -1074,10 +939,9 @@ private:
     }
 
     // ===== 状态 =====
-    ui::ui_device* m_device = nullptr;
-    int m_titlebar_h = 32;
-    std::unique_ptr<ui::ui_texture> m_tex;
-    sw_framebuffer m_fb;
+    // framebuffer 与纹理由内置 canvas（模式 B）持有，painter 只做纯绘制；
+    // content 即动画视口（窗口减标题栏），挂载时注入、resize 回调持续同步
+    ui::rect m_content{0, 0, 0, 0};
 
     swarm_data m_swarm;
     spatial_grid m_grid;
@@ -1100,13 +964,6 @@ private:
     bool m_mouse_inside = false;
     bool m_left = false, m_middle = false, m_right = false;
 };
-
-/// custom 类型工厂（注册后 scene::add_control 才能创建）
-class sword_canvas_factory : public ui::control::factory {
-public:
-    ui::control::control_base* create() override { return new sword_canvas(); }
-    ui::control_type get_type() const override { return ui::control_type::custom; }
-} g_sword_canvas_factory;
 
 } // namespace
 
@@ -1158,22 +1015,66 @@ int main(int argc, char* argv[]) {
     // 标题栏高度（画布需下移让出）
     int titlebar_h = spec.titlebar.height;
 
-    // 注册 custom 控件工厂并挂载画布
-    control::factory_registry::instance().register_factory(
-        control_type::custom, &g_sword_canvas_factory);
+    // ============================================================================
+    // 挂载内置 canvas 控件（重构：不再继承 control_base / 不再占用
+    // control_type::custom 槽位，动画逻辑迁入 sword_painter）
+    // ============================================================================
 
-    auto model = std::make_unique<control::model>();
-    model->load(control_type::custom);
-    auto* canvas = model->get<sword_canvas>();
-    if (!canvas) {
-        SDL_Log("sword_canvas 创建失败");
+    // 注册内置控件工厂（含 canvas；std::call_once 语义，重复调用安全）
+    control::ensure_builtin_controls();
+
+    // 画布逻辑类：物理/动画状态与绘制逻辑都在这里，控件层只负责托管回调
+    sword_painter painter;
+    ui::rect viewport(0, titlebar_h, spec.width, std::max(1, spec.height - titlebar_h));
+    painter.set_content(viewport);   // 首帧 update 之前就拿到正确视口
+
+    // ---- 动画层：canvas 模式 B（软件帧缓冲），framebuffer/纹理生命周期由 canvas 托管 ----
+    auto model_canvas = std::make_unique<control::model>();
+    model_canvas->load(control_type::canvas);
+    auto* cv = model_canvas->get<ui::control::canvas>();
+    if (!cv) {
+        SDL_Log("canvas 控件创建失败");
         wm.shutdown_all();
         return 1;
     }
-    canvas->set_bounds(ui::rect(0, 0, spec.width, spec.height));
-    canvas->set_stretch_mode(ui::stretch_mode::fill);   // 随窗口 resize 自动铺满
-    canvas->setup(ctx.adapter()->get_ui_context()->get_device(), titlebar_h);
-    sc.add_control_model_ptr(std::move(model));
+    cv->set_device(ctx.adapter()->get_ui_context()->get_device());   // 模式 B 建纹理用
+    cv->enable_software_buffer();
+    cv->set_software_paint([&painter](ui::sw_framebuffer& fb, const ui::rect& r, float dt) {
+        painter.render(fb, r, dt);   // 每帧：CPU 写 framebuffer，canvas 负责上传上屏
+    });
+    // content 变化（窗口 resize）→ 同步给 painter 的相机视口
+    cv->set_on_resize([&painter](ui::control::canvas*, const ui::rect&, const ui::rect& now) {
+        painter.set_content(now);
+    });
+
+    // ---- HUD 层：第二个 canvas 走模式 A（renderer 直通画文字/滑块，透明不遮挡）----
+    // 文字需 TTF 渲染、无法进 framebuffer，与动画层分属两个 canvas（software/renderer 两模式互斥）
+    auto model_hud = std::make_unique<control::model>();
+    model_hud->load(control_type::canvas);
+    auto* cv_hud = model_hud->get<ui::control::canvas>();
+    if (!cv_hud) {
+        SDL_Log("HUD canvas 控件创建失败");
+        wm.shutdown_all();
+        return 1;
+    }
+    cv_hud->set_paint([&painter](ui::ui_renderer* rd, const ui::rect& r, float /*dt*/) {
+        painter.render_overlay(rd, r);
+    });
+
+    // 挂载：所有权交 scene（与原 add_control_model_ptr 方式一致）；
+    // HUD 层后挂 → 渲染顺序在动画层之上
+    cv->set_bounds(viewport);
+    cv_hud->set_bounds(viewport);
+    sc.add_control_model_ptr(std::move(model_canvas));
+    sc.add_control_model_ptr(std::move(model_hud));
+
+    // 窗口 resize 跟随：画布视口 = 标题栏之下可用区域
+    // （等价原来的 fill 拉伸 + painter 内部 titlebar 偏移，行为不变）
+    sc.add_declarative_relayout(&painter, [cv, cv_hud, titlebar_h](int w, int h) {
+        ui::rect vr(0, titlebar_h, w, std::max(1, h - titlebar_h));
+        if (cv) cv->set_bounds(vr);
+        if (cv_hud) cv_hud->set_bounds(vr);
+    });
     sc.on_enter();
 
     // ---- 事件：全局监听器直接驱动画布，返回 false 让标题栏继续处理拖拽 ----
@@ -1187,20 +1088,20 @@ int main(int argc, char* argv[]) {
                     auto* m = e.mouse();
                     if (m) {
                         bool inside = m->y >= titlebar_h;
-                        canvas->on_mouse(m->x, m->y, inside);
+                        painter.on_mouse(m->x, m->y, inside);
                     }
                     return false;
                 }
                 case ui_event_type::mouse_button_down:
                 case ui_event_type::mouse_button_up: {
                     auto* m = e.mouse();
-                    if (m) canvas->on_button(m->button, e.type == ui_event_type::mouse_button_down,
+                    if (m) painter.on_button(m->button, e.type == ui_event_type::mouse_button_down,
                                              m->x, m->y);
                     return false;
                 }
                 case ui_event_type::mouse_wheel: {
                     auto* m = e.mouse();
-                    if (m) canvas->on_wheel(m->wheel_y);
+                    if (m) painter.on_wheel(m->wheel_y);
                     return false;
                 }
                 case ui_event_type::key_down: {
@@ -1225,6 +1126,7 @@ int main(int argc, char* argv[]) {
         last = now;
 
         wm.update(dt);
+        painter.update(dt);   // 剑阵物理/动画推进（原由 scene 驱动控件 update，现挂主循环，驱动节奏不变）
         wm.render_all();
         SDL_Delay(1);
     }
