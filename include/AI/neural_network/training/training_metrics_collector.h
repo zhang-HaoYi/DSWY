@@ -112,6 +112,11 @@ private:
 
     // 累积的检测结果（跨 batch / epoch）
     std::vector<std::vector<DetectionResult>> all_detections_;
+    std::vector<std::vector<GroundTruth>> all_ground_truths_;
+
+    // 扁平化的检测结果和GT（用于 Calculator）
+    std::vector<DetectionResult> all_detections_flat_;
+    std::vector<GroundTruth> all_ground_truths_flat_;
 };
 
 } // namespace AI::neural_network::training

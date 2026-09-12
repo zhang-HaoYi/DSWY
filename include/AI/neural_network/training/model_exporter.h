@@ -55,11 +55,12 @@ public:
             std::string path = output_dir + "/" + model_name + format_extension(fmt);
             auto result = neural_network::CheckpointIO::save(ops, path);
             if (!result.ok()) {
-                return mylib::result<std::vector<std::string>>::error(result.message());
+                return mylib::result<std::vector<std::string>>::failure(
+                    mylib::error_code::io_error, result.message());
             }
             exported.push_back(path);
         }
-        return mylib::result<std::vector<std::string>>::ok(exported);
+        return mylib::result<std::vector<std::string>>::success(exported);
     }
 
     // 支持的导出格式列表

@@ -260,8 +260,6 @@ static void config_menu(TrainAppConfig& app_cfg) {
         // ---- 文本输入类参数 ----
         if (choice == 1) {
             // Model Name
-            auto& ui_mgr = terminal::terminal_ui_manager::instance();
-            auto sz = ui_mgr.get_terminal_size();
             std::string new_name = ui::terminal::input_text(
                 "Enter model name:", app_cfg.model_name);
             if (!new_name.empty()) {
@@ -647,17 +645,18 @@ static void start_training(TrainAppConfig& app_cfg) {
     auto train_result = trainer.run(train_cfg);
 
     if (train_result.ok()) {
-        LOG_INFO("Training completed! Final loss: {:.6f}", train_result.final_loss);
-        LOG_INFO("Total time: {:.1f}s", train_result.timing.total_seconds);
+        const auto& tr = train_result.value();
+        LOG_INFO("Training completed! Final loss: {:.6f}", tr.final_loss);
+        LOG_INFO("Total time: {:.1f}s", tr.timing.total_seconds);
 
-        if (!train_result.exported_files.empty()) {
+        if (!tr.exported_files.empty()) {
             LOG_INFO("Exported files:");
-            for (const auto& f : train_result.exported_files) {
+            for (const auto& f : tr.exported_files) {
                 LOG_INFO("  - {}", f);
             }
         }
     } else {
-        LOG_ERROR("Training failed: {}", train_result.message);
+        LOG_ERROR("Training failed: {}", train_result.message());
     }
 }
 

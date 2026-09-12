@@ -58,6 +58,8 @@ set(AI_NEURAL_NETWORK_SOURCES
     training/lr_scheduler.cpp
     training/trainer.cpp
     training/dag_trainer.cpp
+    training/training_metrics_collector.cpp
+    training/training_visualizer.cpp
     inference/inference_engine.cpp
     inference/post_processor.cpp
     data/dataset.cpp

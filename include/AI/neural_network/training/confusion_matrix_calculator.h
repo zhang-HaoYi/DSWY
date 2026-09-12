@@ -247,11 +247,11 @@ public:
                     if (gt_matched[g]) {
                         continue;
                     }
-                    if (gt[g].class_id != det.class_id) {
+                    if (ground_truths[g].class_id != det.class_id) {
                         continue;
                     }
                     float iou = compute_iou(det.l, det.t, det.r, det.b,
-                                            gt[g].l, gt[g].t, gt[g].r, gt[g].b);
+                                            ground_truths[g].l, ground_truths[g].t, ground_truths[g].r, ground_truths[g].b);
                     if (iou > best_iou) {
                         best_iou = iou;
                         best_gt_idx = g;
