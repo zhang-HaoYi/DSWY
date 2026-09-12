@@ -65,10 +65,10 @@ struct TrainConfig {
     int visualize_count = 4;            ///< 每次可视化几张图（0 全部）
     int val_interval = 0;               ///< 每 N epoch val 推理可视化（0=关闭）
     int val_samples = 4;                ///< val 抽样数（0=全部 val）
-    float val_conf = 0.25f;             ///< val 置信度阈值
+    float val_conf = 0.7f;              ///< val 置信度阈值
     bool test_on_finish = false;        ///< 训练后 test 评估
     int test_samples = 0;               ///< test 抽样数（0=全部）
-    float test_conf = 0.25f;            ///< test 置信度阈值
+    float test_conf = 0.7f;             ///< test 置信度阈值
     std::string vis_dir;                ///< 可视化保存目录（空=默认 ModelManager 标准路径）
     std::string model_name;             ///< 模型名称（空=使用 NetworkConfig.name，供 ModelManager 使用）
 
