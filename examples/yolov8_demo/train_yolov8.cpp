@@ -1,6 +1,6 @@
 /**
  * @file train_yolov8.cpp
- * @brief 交互式 YOLOv8 训练配置和启动程序
+ * @brief 交互式 YOLOv8 训练配置和启动程序（中文界面）
  *
  * 终端引导用户配置所有训练参数，显示可配置选项列表，用户选择修改，然后开始训练。
  * 使用 interactive_menu 和 text_input 控件进行交互。
@@ -18,10 +18,23 @@
 #include "UI/Terminal/control/text_input.h"
 #include "AI/neural_network/training/dag_trainer.h"
 #include "AI/neural_network/core/config.h"
+#include "AI/neural_network/config/yolov8_presets.h"
 #include "mylib/result.hpp"
 
 using namespace AI::neural_network;
 using namespace AI::neural_network::training;
+
+// ==================== 预设模型定义 ====================
+
+struct ModelPreset {
+    std::string name;
+    std::string description;
+    const char* json_config;
+};
+
+static const std::vector<ModelPreset> MODEL_PRESETS = {
+    {"yolov8n", "Nano (~3.2M params, 最快)", yolov8::presets::YOLOV8N_JSON},
+};
 
 // ==================== 应用配置结构 ====================
 
@@ -71,30 +84,26 @@ static std::string get_resource_path(const std::string& relative) {
 
 // ==================== 数据集扫描 ====================
 
-/// 扫描 res/datasets/ 下可用的数据集目录（含 .yaml 或 .ndjson 文件）
+/// 扫描 res/datasets/ 下可用的数据集目录
 static std::vector<std::string> scan_datasets() {
     std::vector<std::string> datasets;
     std::string datasets_dir = get_resource_path("res/datasets");
 
     if (!std::filesystem::exists(datasets_dir)) {
-        // 回退到源码树的 res/dataset
         datasets_dir = get_resource_path("res/dataset");
     }
-
     if (!std::filesystem::exists(datasets_dir)) {
         return datasets;
     }
 
     for (const auto& entry : std::filesystem::directory_iterator(datasets_dir)) {
         if (!entry.is_directory()) {
-            // 也支持直接指向 .ndjson / .yaml 文件
             auto ext = entry.path().extension().string();
             if (ext == ".ndjson" || ext == ".yaml" || ext == ".json") {
                 datasets.push_back(entry.path().string());
             }
             continue;
         }
-        // 检查目录下是否含数据集文件
         for (const auto& f : std::filesystem::directory_iterator(entry.path())) {
             auto ext = f.path().extension().string();
             if (ext == ".ndjson" || ext == ".yaml" || ext == ".json") {
@@ -108,7 +117,7 @@ static std::vector<std::string> scan_datasets() {
 
 // ==================== 网络配置扫描 ====================
 
-/// 扫描 res/ 下可用的网络结构配置文件（.json / .yaml）
+/// 扫描 res/ 下可用的网络结构配置文件
 static std::vector<std::string> scan_network_configs() {
     std::vector<std::string> configs;
     std::string res_dir = get_resource_path("res");
@@ -153,369 +162,22 @@ static std::vector<std::string> scan_projects() {
 static std::string device_to_string(compute::compute_device dev) {
     switch (dev) {
         case compute::compute_device::CPU: return "CPU";
-        case compute::compute_device::RHI:  return "RHI (GPU)";
+        case compute::compute_device::RHI: return "RHI-GPU";
         default: return "Unknown";
     }
 }
 
-/// 字符串转设备枚举
-static compute::compute_device string_to_device(const std::string& s) {
-    if (s == "1" || s == "rhi" || s == "RHI" || s == "GPU" || s == "gpu")
-        return compute::compute_device::RHI;
-    return compute::compute_device::CPU;
-}
-
-/// bool 转字符串
-static std::string bool_to_string(bool v) {
-    return v ? "[x] Yes" : "[ ] No";
-}
-
-/// 切换 bool
-static bool toggle_bool(bool v) {
-    return !v;
-}
-
-/// 路径末尾文件名
+/// 获取文件名（不含路径）
 static std::string basename_of(const std::string& path) {
-    return std::filesystem::path(path).filename().string();
+    auto pos = path.find_last_of("/\\");
+    return (pos != std::string::npos) ? path.substr(pos + 1) : path;
 }
 
-// ==================== 参数配置菜单 ====================
-
-static void config_menu(TrainAppConfig& app_cfg) {
-    while (true) {
-        ui::interactive_menu menu;
-        menu.set_title("Training Parameters Configuration");
-        menu.set_subtitle("Select a parameter to modify");
-
-        // 构建参数列表
-        menu.add_item(ui::menu_item(1, "Model Name: " + app_cfg.model_name,
-                                    "Model name for output directory"));
-        menu.add_item(ui::menu_item(2, "Network Config: " +
-                                    (app_cfg.network_config_path.empty()
-                                        ? "(not set)"
-                                        : basename_of(app_cfg.network_config_path)),
-                                    "Network architecture config file (.yaml/.json)"));
-        menu.add_item(ui::menu_item(3, "Dataset: " +
-                                    (app_cfg.dataset_path.empty()
-                                        ? "(not set)"
-                                        : basename_of(app_cfg.dataset_path)),
-                                    "Training dataset directory"));
-        menu.add_item(ui::menu_item(4, "Epochs: " + std::to_string(app_cfg.epochs),
-                                    "Training epochs (default: 100)"));
-        menu.add_item(ui::menu_item(5, "Batch Size: " + std::to_string(app_cfg.batch_size),
-                                    "Batch size (default: 16)"));
-        menu.add_item(ui::menu_item(6, "Device: " + device_to_string(app_cfg.device),
-                                    "Compute device: 0=CPU, 1=RHI(GPU)"));
-        menu.add_item(ui::menu_item(7, "Learning Rate: " + std::to_string(app_cfg.learning_rate),
-                                    "Initial learning rate (default: 0.01)"));
-        menu.add_item(ui::menu_item(8, "Weight Decay: " + std::to_string(app_cfg.weight_decay),
-                                    "Weight decay (default: 0.0005)"));
-        menu.add_item(ui::menu_item(9, "Optimizer: " + app_cfg.optimizer,
-                                    "Optimizer: sgd / adam / adamw"));
-        menu.add_item(ui::menu_item(10, "LR Scheduler: " + app_cfg.lr_scheduler_type,
-                                    "Scheduler: cosine / step / exponential / none"));
-        menu.add_item(ui::menu_item(11, "Warmup Epochs: " + std::to_string(app_cfg.warmup_epochs),
-                                    "Warmup epochs (default: 3)"));
-        menu.add_item(ui::menu_item(12, "Save Every: " + std::to_string(app_cfg.save_every) +
-                                    (app_cfg.save_every == 0 ? " (disabled)" : ""),
-                                    "Checkpoint save interval (0=disabled, default: 0)"));
-        menu.add_item(ui::menu_item(13, "Checkpoint Dir: " + app_cfg.checkpoint_dir,
-                                    "Checkpoint output directory"));
-        menu.add_item(ui::menu_item(14, "Log Every: " + std::to_string(app_cfg.log_every),
-                                    "Log print interval per N batches (default: 10)"));
-        menu.add_item(ui::menu_item(15, "Val Interval: " + std::to_string(app_cfg.val_interval) +
-                                    (app_cfg.val_interval == 0 ? " (disabled)" : ""),
-                                    "Validation interval (0=disabled, default: 0)"));
-        menu.add_item(ui::menu_item(16, "Test on Finish: " + bool_to_string(app_cfg.test_on_finish),
-                                    "Run test evaluation after training"));
-        menu.add_item(ui::menu_item(17, "Visualization: " + bool_to_string(app_cfg.vis_enabled),
-                                    "Enable training visualization"));
-        menu.add_item(ui::menu_item(18, "Loss Curve: " + bool_to_string(app_cfg.loss_curve_enabled),
-                                    "Save loss curve during visualization"));
-        menu.add_item(ui::menu_item(19, "Confusion Matrix: " + bool_to_string(app_cfg.confusion_matrix_enabled),
-                                    "Save confusion matrix"));
-        menu.add_item(ui::menu_item(20, "PR Curve: " + bool_to_string(app_cfg.pr_curve_enabled),
-                                    "Save Precision-Recall curve"));
-        menu.add_item(ui::menu_item(21, "F1 Curve: " + bool_to_string(app_cfg.f1_curve_enabled),
-                                    "Save F1 curve"));
-
-        std::string export_str;
-        export_str += app_cfg.export_onnx ? "onnx " : "";
-        export_str += app_cfg.export_json ? "json " : "";
-        export_str += app_cfg.export_yaml ? "yaml " : "";
-        if (export_str.empty()) export_str = "(none)";
-        menu.add_item(ui::menu_item(22, "Export Formats: " + export_str,
-                                    "Model export formats (multi-select)"));
-        menu.add_item(ui::menu_item(0, "[Back to Main Menu]",
-                                    "Return to main menu"));
-
-        auto result = menu.run();
-        if (result.action != ui::menu_action::selected) break;
-
-        int choice = result.selected_id;
-
-        if (choice == 0) break;
-
-        // ---- 文本输入类参数 ----
-        if (choice == 1) {
-            // Model Name
-            std::string new_name = ui::terminal::input_text(
-                "Enter model name:", app_cfg.model_name);
-            if (!new_name.empty()) {
-                app_cfg.model_name = new_name;
-                LOG_INFO("Model name set to: {}", new_name);
-            }
-        }
-        else if (choice == 2) {
-            // Network Config — 从扫描列表选择
-            auto configs = scan_network_configs();
-            ui::interactive_menu sub_menu;
-            sub_menu.set_title("Select Network Config");
-            sub_menu.set_subtitle("Choose architecture config file");
-
-            for (size_t i = 0; i < configs.size(); ++i) {
-                sub_menu.add_item(ui::menu_item(static_cast<int>(i + 1),
-                    basename_of(configs[i]), configs[i]));
-            }
-            if (configs.empty()) {
-                // 手动输入
-                sub_menu.add_item(ui::menu_item(1, "(no configs found, enter manually)"));
-            }
-            sub_menu.add_item(ui::menu_item(0, "[Back]"));
-
-            auto sub_result = sub_menu.run();
-            if (sub_result.action == ui::menu_action::selected) {
-                if (sub_result.selected_id == 0) {
-                    // back
-                } else if (configs.empty()) {
-                    auto path = ui::terminal::input_text("Enter config path:",
-                        app_cfg.network_config_path);
-                    if (!path.empty()) app_cfg.network_config_path = path;
-                } else {
-                    int idx = sub_result.selected_id - 1;
-                    if (idx >= 0 && idx < static_cast<int>(configs.size())) {
-                        app_cfg.network_config_path = configs[idx];
-                        LOG_INFO("Network config: {}", configs[idx]);
-                    }
-                }
-            }
-        }
-        else if (choice == 3) {
-            // Dataset — 从扫描列表选择
-            auto datasets = scan_datasets();
-            ui::interactive_menu sub_menu;
-            sub_menu.set_title("Select Dataset");
-            sub_menu.set_subtitle("Choose training dataset");
-
-            for (size_t i = 0; i < datasets.size(); ++i) {
-                sub_menu.add_item(ui::menu_item(static_cast<int>(i + 1),
-                    basename_of(datasets[i]), datasets[i]));
-            }
-            if (datasets.empty()) {
-                sub_menu.add_item(ui::menu_item(1, "(no datasets found, enter manually)"));
-            }
-            sub_menu.add_item(ui::menu_item(0, "[Back]"));
-
-            auto sub_result = sub_menu.run();
-            if (sub_result.action == ui::menu_action::selected) {
-                if (sub_result.selected_id == 0) {
-                    // back
-                } else if (datasets.empty()) {
-                    auto path = ui::terminal::input_text("Enter dataset path:",
-                        app_cfg.dataset_path);
-                    if (!path.empty()) app_cfg.dataset_path = path;
-                } else {
-                    int idx = sub_result.selected_id - 1;
-                    if (idx >= 0 && idx < static_cast<int>(datasets.size())) {
-                        app_cfg.dataset_path = datasets[idx];
-                        LOG_INFO("Dataset: {}", datasets[idx]);
-                    }
-                }
-            }
-        }
-        else if (choice == 4) {
-            // Epochs
-            auto val = ui::terminal::input_text("Enter epochs:",
-                std::to_string(app_cfg.epochs));
-            if (!val.empty()) {
-                try { app_cfg.epochs = std::stoi(val); }
-                catch (...) { LOG_ERROR("Invalid number: {}", val); }
-            }
-        }
-        else if (choice == 5) {
-            // Batch Size
-            auto val = ui::terminal::input_text("Enter batch size:",
-                std::to_string(app_cfg.batch_size));
-            if (!val.empty()) {
-                try { app_cfg.batch_size = std::stoi(val); }
-                catch (...) { LOG_ERROR("Invalid number: {}", val); }
-            }
-        }
-        else if (choice == 6) {
-            // Device
-            ui::interactive_menu dev_menu;
-            dev_menu.set_title("Select Device");
-            dev_menu.add_item(ui::menu_item(0, "CPU", "Pure CPU execution (SIMD GEMM)"));
-            dev_menu.add_item(ui::menu_item(1, "RHI (GPU)", "GPU via RHI compute shaders"));
-            auto dev_result = dev_menu.run();
-            if (dev_result.action == ui::menu_action::selected) {
-                app_cfg.device = (dev_result.selected_id == 1)
-                    ? compute::compute_device::RHI
-                    : compute::compute_device::CPU;
-                LOG_INFO("Device: {}", device_to_string(app_cfg.device));
-            }
-        }
-        else if (choice == 7) {
-            // Learning Rate
-            auto val = ui::terminal::input_text("Enter learning rate:",
-                std::to_string(app_cfg.learning_rate));
-            if (!val.empty()) {
-                try { app_cfg.learning_rate = std::stof(val); }
-                catch (...) { LOG_ERROR("Invalid number: {}", val); }
-            }
-        }
-        else if (choice == 8) {
-            // Weight Decay
-            auto val = ui::terminal::input_text("Enter weight decay:",
-                std::to_string(app_cfg.weight_decay));
-            if (!val.empty()) {
-                try { app_cfg.weight_decay = std::stof(val); }
-                catch (...) { LOG_ERROR("Invalid number: {}", val); }
-            }
-        }
-        else if (choice == 9) {
-            // Optimizer
-            ui::interactive_menu opt_menu;
-            opt_menu.set_title("Select Optimizer");
-            opt_menu.add_item(ui::menu_item(0, "sgd", "Stochastic Gradient Descent"));
-            opt_menu.add_item(ui::menu_item(1, "adam", "Adam optimizer"));
-            opt_menu.add_item(ui::menu_item(2, "adamw", "AdamW optimizer"));
-            auto opt_result = opt_menu.run();
-            if (opt_result.action == ui::menu_action::selected) {
-                const char* names[] = {"sgd", "adam", "adamw"};
-                int idx = opt_result.selected_id;
-                if (idx >= 0 && idx <= 2) {
-                    app_cfg.optimizer = names[idx];
-                    LOG_INFO("Optimizer: {}", app_cfg.optimizer);
-                }
-            }
-        }
-        else if (choice == 10) {
-            // LR Scheduler
-            ui::interactive_menu sched_menu;
-            sched_menu.set_title("Select LR Scheduler");
-            sched_menu.add_item(ui::menu_item(0, "cosine", "Cosine annealing"));
-            sched_menu.add_item(ui::menu_item(1, "step", "Step decay"));
-            sched_menu.add_item(ui::menu_item(2, "exponential", "Exponential decay"));
-            sched_menu.add_item(ui::menu_item(3, "none", "Constant learning rate"));
-            auto sched_result = sched_menu.run();
-            if (sched_result.action == ui::menu_action::selected) {
-                const char* names[] = {"cosine", "step", "exponential", "none"};
-                int idx = sched_result.selected_id;
-                if (idx >= 0 && idx <= 3) {
-                    app_cfg.lr_scheduler_type = names[idx];
-                    LOG_INFO("LR Scheduler: {}", app_cfg.lr_scheduler_type);
-                }
-            }
-        }
-        else if (choice == 11) {
-            // Warmup Epochs
-            auto val = ui::terminal::input_text("Enter warmup epochs:",
-                std::to_string(app_cfg.warmup_epochs));
-            if (!val.empty()) {
-                try { app_cfg.warmup_epochs = std::stoi(val); }
-                catch (...) { LOG_ERROR("Invalid number: {}", val); }
-            }
-        }
-        else if (choice == 12) {
-            // Save Every
-            auto val = ui::terminal::input_text("Enter save interval (0=disabled):",
-                std::to_string(app_cfg.save_every));
-            if (!val.empty()) {
-                try { app_cfg.save_every = std::stoi(val); }
-                catch (...) { LOG_ERROR("Invalid number: {}", val); }
-            }
-        }
-        else if (choice == 13) {
-            // Checkpoint Dir
-            auto val = ui::terminal::input_text("Enter checkpoint directory:",
-                app_cfg.checkpoint_dir);
-            if (!val.empty()) app_cfg.checkpoint_dir = val;
-        }
-        else if (choice == 14) {
-            // Log Every
-            auto val = ui::terminal::input_text("Enter log interval:",
-                std::to_string(app_cfg.log_every));
-            if (!val.empty()) {
-                try { app_cfg.log_every = std::stoi(val); }
-                catch (...) { LOG_ERROR("Invalid number: {}", val); }
-            }
-        }
-        else if (choice == 15) {
-            // Val Interval
-            auto val = ui::terminal::input_text("Enter validation interval (0=disabled):",
-                std::to_string(app_cfg.val_interval));
-            if (!val.empty()) {
-                try { app_cfg.val_interval = std::stoi(val); }
-                catch (...) { LOG_ERROR("Invalid number: {}", val); }
-            }
-        }
-        else if (choice == 16) {
-            app_cfg.test_on_finish = toggle_bool(app_cfg.test_on_finish);
-            LOG_INFO("Test on finish: {}", bool_to_string(app_cfg.test_on_finish));
-        }
-        else if (choice == 17) {
-            app_cfg.vis_enabled = toggle_bool(app_cfg.vis_enabled);
-            LOG_INFO("Visualization: {}", bool_to_string(app_cfg.vis_enabled));
-        }
-        else if (choice == 18) {
-            app_cfg.loss_curve_enabled = toggle_bool(app_cfg.loss_curve_enabled);
-            LOG_INFO("Loss curve: {}", bool_to_string(app_cfg.loss_curve_enabled));
-        }
-        else if (choice == 19) {
-            app_cfg.confusion_matrix_enabled = toggle_bool(app_cfg.confusion_matrix_enabled);
-            LOG_INFO("Confusion matrix: {}", bool_to_string(app_cfg.confusion_matrix_enabled));
-        }
-        else if (choice == 20) {
-            app_cfg.pr_curve_enabled = toggle_bool(app_cfg.pr_curve_enabled);
-            LOG_INFO("PR curve: {}", bool_to_string(app_cfg.pr_curve_enabled));
-        }
-        else if (choice == 21) {
-            app_cfg.f1_curve_enabled = toggle_bool(app_cfg.f1_curve_enabled);
-            LOG_INFO("F1 curve: {}", bool_to_string(app_cfg.f1_curve_enabled));
-        }
-        else if (choice == 22) {
-            // Export Formats — multi-select 子菜单
-            while (true) {
-                ui::interactive_menu exp_menu;
-                exp_menu.set_title("Export Formats (toggle)");
-                exp_menu.add_item(ui::menu_item(1, "ONNX: " + bool_to_string(app_cfg.export_onnx),
-                                                "ONNX model format"));
-                exp_menu.add_item(ui::menu_item(2, "JSON: " + bool_to_string(app_cfg.export_json),
-                                                "JSON model format"));
-                exp_menu.add_item(ui::menu_item(3, "YAML: " + bool_to_string(app_cfg.export_yaml),
-                                                "YAML model format"));
-                exp_menu.add_item(ui::menu_item(0, "[Done]"));
-
-                auto exp_result = exp_menu.run();
-                if (exp_result.action != ui::menu_action::selected) break;
-                if (exp_result.selected_id == 0) break;
-
-                if (exp_result.selected_id == 1) app_cfg.export_onnx = toggle_bool(app_cfg.export_onnx);
-                else if (exp_result.selected_id == 2) app_cfg.export_json = toggle_bool(app_cfg.export_json);
-                else if (exp_result.selected_id == 3) app_cfg.export_yaml = toggle_bool(app_cfg.export_yaml);
-            }
-        }
-    }
-}
-
-// ==================== 构建 TrainConfig ====================
-
+/// 构建 TrainConfig
 static TrainConfig build_train_config(const TrainAppConfig& app_cfg) {
     TrainConfig cfg;
     cfg.epochs = app_cfg.epochs;
-    cfg.batch_size = static_cast<size_t>(app_cfg.batch_size);
+    cfg.batch_size = app_cfg.batch_size;
     cfg.device = app_cfg.device;
     cfg.learning_rate = app_cfg.learning_rate;
     cfg.weight_decay = app_cfg.weight_decay;
@@ -528,18 +190,18 @@ static TrainConfig build_train_config(const TrainAppConfig& app_cfg) {
     cfg.val_interval = app_cfg.val_interval;
     cfg.test_on_finish = app_cfg.test_on_finish;
     cfg.model_name = app_cfg.model_name;
-    cfg.vis_dir = app_cfg.vis_dir;
 
     // 可视化
     cfg.vis_cfg.enabled = app_cfg.vis_enabled;
+    cfg.vis_cfg.output_dir = app_cfg.vis_dir;
     cfg.vis_cfg.loss_curve.enabled = app_cfg.loss_curve_enabled;
     cfg.vis_cfg.confusion_matrix.enabled = app_cfg.confusion_matrix_enabled;
     cfg.vis_cfg.pr_curve.enabled = app_cfg.pr_curve_enabled;
     cfg.vis_cfg.f1_curve.enabled = app_cfg.f1_curve_enabled;
 
     // 导出
-    cfg.export_cfg.enabled = app_cfg.export_enabled ||
-                             app_cfg.export_onnx || app_cfg.export_json || app_cfg.export_yaml;
+    cfg.export_cfg.enabled = app_cfg.export_enabled;
+    cfg.export_cfg.export_on_finish = true;
     if (app_cfg.export_onnx) cfg.export_cfg.formats.push_back("onnx");
     if (app_cfg.export_json) cfg.export_cfg.formats.push_back("json");
     if (app_cfg.export_yaml) cfg.export_cfg.formats.push_back("yaml");
@@ -547,116 +209,359 @@ static TrainConfig build_train_config(const TrainAppConfig& app_cfg) {
     return cfg;
 }
 
-// ==================== 配置确认摘要 ====================
-
+/// 打印配置摘要
 static void print_config_summary(const TrainAppConfig& app_cfg) {
     std::ostringstream oss;
-    oss << "\n========== Training Configuration ==========\n";
-    oss << "  Model Name      : " << app_cfg.model_name << "\n";
-    oss << "  Network Config  : "
-         << (app_cfg.network_config_path.empty() ? "(auto)" : app_cfg.network_config_path) << "\n";
-    oss << "  Dataset         : "
-         << (app_cfg.dataset_path.empty() ? "(not set)" : app_cfg.dataset_path) << "\n";
-    oss << "  Epochs          : " << app_cfg.epochs << "\n";
-    oss << "  Batch Size      : " << app_cfg.batch_size << "\n";
-    oss << "  Device          : " << device_to_string(app_cfg.device) << "\n";
-    oss << "  Learning Rate   : " << app_cfg.learning_rate << "\n";
-    oss << "  Weight Decay    : " << app_cfg.weight_decay << "\n";
-    oss << "  Optimizer       : " << app_cfg.optimizer << "\n";
-    oss << "  LR Scheduler    : " << app_cfg.lr_scheduler_type << "\n";
-    oss << "  Warmup Epochs   : " << app_cfg.warmup_epochs << "\n";
-    oss << "  Save Every      : " << app_cfg.save_every
-         << (app_cfg.save_every == 0 ? " (disabled)" : "") << "\n";
-    oss << "  Checkpoint Dir  : " << app_cfg.checkpoint_dir << "\n";
-    oss << "  Log Every       : " << app_cfg.log_every << "\n";
-    oss << "  Val Interval    : " << app_cfg.val_interval
-         << (app_cfg.val_interval == 0 ? " (disabled)" : "") << "\n";
-    oss << "  Test on Finish  : " << (app_cfg.test_on_finish ? "Yes" : "No") << "\n";
-    oss << "  Visualization   : " << (app_cfg.vis_enabled ? "Yes" : "No") << "\n";
-    oss << "  Loss Curve      : " << (app_cfg.loss_curve_enabled ? "Yes" : "No") << "\n";
-    oss << "  Confusion Matrix: " << (app_cfg.confusion_matrix_enabled ? "Yes" : "No") << "\n";
-    oss << "  PR Curve        : " << (app_cfg.pr_curve_enabled ? "Yes" : "No") << "\n";
-    oss << "  F1 Curve        : " << (app_cfg.f1_curve_enabled ? "Yes" : "No") << "\n";
-    oss << "  Export Formats  : ";
-    if (app_cfg.export_onnx) oss << "onnx ";
-    if (app_cfg.export_json) oss << "json ";
-    if (app_cfg.export_yaml) oss << "yaml ";
-    if (!app_cfg.export_onnx && !app_cfg.export_json && !app_cfg.export_yaml) oss << "(none)";
+    oss << "\n============ 训练配置摘要 ============\n";
+    oss << "模型名称:   " << app_cfg.model_name << "\n";
+    oss << "网络配置:   " << (app_cfg.network_config_path.empty() ? "(自动)" : basename_of(app_cfg.network_config_path)) << "\n";
+    oss << "数据集:     " << (app_cfg.dataset_path.empty() ? "(未设置)" : basename_of(app_cfg.dataset_path)) << "\n";
+    oss << "训练轮数:   " << app_cfg.epochs << "\n";
+    oss << "批大小:     " << app_cfg.batch_size << "\n";
+    oss << "计算设备:   " << device_to_string(app_cfg.device) << "\n";
+    oss << "学习率:     " << app_cfg.learning_rate << "\n";
+    oss << "优化器:     " << app_cfg.optimizer << "\n";
+    oss << "LR调度:     " << app_cfg.lr_scheduler_type << "\n";
+    oss << "可视化:     " << (app_cfg.vis_enabled ? "开启" : "关闭") << "\n";
+    oss << "导出格式:   ";
+    if (app_cfg.export_onnx) oss << "ONNX ";
+    if (app_cfg.export_json) oss << "JSON ";
+    if (app_cfg.export_yaml) oss << "YAML ";
+    if (!app_cfg.export_onnx && !app_cfg.export_json && !app_cfg.export_yaml) oss << "无";
     oss << "\n";
-    oss << "============================================\n";
+    oss << "========================================\n";
     LOG_INFO("{}", oss.str());
+}
+
+// ==================== 参数配置菜单 ====================
+
+static void config_menu(TrainAppConfig& app_cfg) {
+    while (true) {
+        ui::interactive_menu menu;
+        menu.set_title("训练参数配置");
+        menu.set_subtitle("选择要修改的参数，ESC 返回主菜单");
+
+        // 显示当前配置值
+        menu.add_item(ui::menu_item(1,
+            "模型名称",
+            "当前: " + app_cfg.model_name));
+        menu.add_item(ui::menu_item(2,
+            "网络配置",
+            app_cfg.network_config_path.empty() ? "当前: (未设置)" : "当前: " + basename_of(app_cfg.network_config_path)));
+        menu.add_item(ui::menu_item(3,
+            "数据集路径",
+            app_cfg.dataset_path.empty() ? "当前: (未设置)" : "当前: " + basename_of(app_cfg.dataset_path)));
+        menu.add_item(ui::menu_item(4,
+            "训练轮数 (epochs)",
+            "当前: " + std::to_string(app_cfg.epochs)));
+        menu.add_item(ui::menu_item(5,
+            "批大小 (batch_size)",
+            "当前: " + std::to_string(app_cfg.batch_size)));
+        menu.add_item(ui::menu_item(6,
+            "计算设备",
+            "当前: " + device_to_string(app_cfg.device)));
+        menu.add_item(ui::menu_item(7,
+            "学习率",
+            "当前: " + std::to_string(app_cfg.learning_rate)));
+        menu.add_item(ui::menu_item(8,
+            "权重衰减",
+            "当前: " + std::to_string(app_cfg.weight_decay)));
+        menu.add_item(ui::menu_item(9,
+            "优化器",
+            "当前: " + app_cfg.optimizer));
+        menu.add_item(ui::menu_item(10,
+            "学习率调度器",
+            "当前: " + app_cfg.lr_scheduler_type));
+        menu.add_item(ui::menu_item(11,
+            "Warmup 轮数",
+            "当前: " + std::to_string(app_cfg.warmup_epochs)));
+        menu.add_item(ui::menu_item(12,
+            "保存间隔",
+            "当前: " + std::to_string(app_cfg.save_every) + " (0=不保存)"));
+        menu.add_item(ui::menu_item(13,
+            "日志间隔",
+            "当前: " + std::to_string(app_cfg.log_every)));
+        menu.add_item(ui::menu_item(14,
+            "验证间隔",
+            "当前: " + std::to_string(app_cfg.val_interval) + " (0=关闭)"));
+        menu.add_item(ui::menu_item(15,
+            "训练后测试",
+            app_cfg.test_on_finish ? "当前: 开启" : "当前: 关闭"));
+        menu.add_item(ui::menu_item(16,
+            "可视化",
+            app_cfg.vis_enabled ? "当前: 开启" : "当前: 关闭"));
+        menu.add_item(ui::menu_item(17,
+            "导出格式",
+            "ONNX:" + std::string(app_cfg.export_onnx ? "是" : "否") +
+            " JSON:" + std::string(app_cfg.export_json ? "是" : "否") +
+            " YAML:" + std::string(app_cfg.export_yaml ? "是" : "否")));
+        menu.add_item(ui::menu_item(0, "[返回主菜单]"));
+
+        auto result = menu.run();
+        if (result.action != ui::menu_action::selected) break;
+
+        int choice = result.selected_id;
+        if (choice == 0) break;
+
+        // ---- 文本输入类参数 ----
+        if (choice == 1) {
+            std::string new_name = ui::terminal::input_text("输入模型名称:", app_cfg.model_name);
+            if (!new_name.empty()) app_cfg.model_name = new_name;
+        }
+        else if (choice == 2) {
+            // 网络配置 —— 先显示预设，再显示文件列表
+            ui::interactive_menu net_menu;
+            net_menu.set_title("选择网络配置");
+            net_menu.set_subtitle("选择预设模型或自定义配置文件");
+
+            int id = 1;
+            for (const auto& preset : MODEL_PRESETS) {
+                net_menu.add_item(ui::menu_item(id++, preset.name, preset.description));
+            }
+            net_menu.add_item(ui::menu_item(id++, "--- 从文件选择 ---", "", false));
+
+            auto configs = scan_network_configs();
+            for (size_t i = 0; i < configs.size(); ++i) {
+                net_menu.add_item(ui::menu_item(id++, basename_of(configs[i]), configs[i]));
+            }
+            net_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto net_result = net_menu.run();
+            if (net_result.action == ui::menu_action::selected && net_result.selected_id > 0) {
+                int sel = net_result.selected_id;
+                if (sel <= static_cast<int>(MODEL_PRESETS.size())) {
+                    // 预设模型
+                    app_cfg.network_config_path = "";  // 空表示使用预设
+                    app_cfg.model_name = MODEL_PRESETS[sel - 1].name;
+                    LOG_INFO("已选择预设: {} - {}", MODEL_PRESETS[sel - 1].name, MODEL_PRESETS[sel - 1].description);
+                } else {
+                    // 文件配置
+                    int file_idx = sel - static_cast<int>(MODEL_PRESETS.size()) - 1;
+                    if (file_idx >= 0 && file_idx < static_cast<int>(configs.size())) {
+                        app_cfg.network_config_path = configs[file_idx];
+                        LOG_INFO("已选择配置文件: {}", basename_of(configs[file_idx]));
+                    }
+                }
+            }
+        }
+        else if (choice == 3) {
+            auto datasets = scan_datasets();
+            if (datasets.empty()) {
+                std::string path = ui::terminal::input_text("未找到数据集，请手动输入路径:", "");
+                if (!path.empty()) app_cfg.dataset_path = path;
+            } else {
+                ui::interactive_menu ds_menu;
+                ds_menu.set_title("选择数据集");
+                for (size_t i = 0; i < datasets.size(); ++i) {
+                    ds_menu.add_item(ui::menu_item(static_cast<int>(i + 1), basename_of(datasets[i])));
+                }
+                ds_menu.add_item(ui::menu_item(0, "[返回]"));
+
+                auto ds_result = ds_menu.run();
+                if (ds_result.action == ui::menu_action::selected && ds_result.selected_id > 0) {
+                    int idx = ds_result.selected_id - 1;
+                    if (idx >= 0 && idx < static_cast<int>(datasets.size())) {
+                        app_cfg.dataset_path = datasets[idx];
+                        LOG_INFO("已选择数据集: {}", basename_of(datasets[idx]));
+                    }
+                }
+            }
+        }
+        else if (choice == 4) {
+            std::string val = ui::terminal::input_text("输入训练轮数:", std::to_string(app_cfg.epochs));
+            if (!val.empty()) app_cfg.epochs = std::stoi(val);
+        }
+        else if (choice == 5) {
+            std::string val = ui::terminal::input_text("输入批大小:", std::to_string(app_cfg.batch_size));
+            if (!val.empty()) app_cfg.batch_size = std::stoi(val);
+        }
+        else if (choice == 6) {
+            ui::interactive_menu dev_menu;
+            dev_menu.set_title("选择计算设备");
+            dev_menu.add_item(ui::menu_item(1, "CPU", "纯CPU训练"));
+            dev_menu.add_item(ui::menu_item(2, "RHI-GPU", "GPU加速训练"));
+            dev_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto dev_result = dev_menu.run();
+            if (dev_result.action == ui::menu_action::selected) {
+                if (dev_result.selected_id == 1) app_cfg.device = compute::compute_device::CPU;
+                else if (dev_result.selected_id == 2) app_cfg.device = compute::compute_device::RHI;
+            }
+        }
+        else if (choice == 7) {
+            std::string val = ui::terminal::input_text("输入学习率:", std::to_string(app_cfg.learning_rate));
+            if (!val.empty()) app_cfg.learning_rate = std::stof(val);
+        }
+        else if (choice == 8) {
+            std::string val = ui::terminal::input_text("输入权重衰减:", std::to_string(app_cfg.weight_decay));
+            if (!val.empty()) app_cfg.weight_decay = std::stof(val);
+        }
+        else if (choice == 9) {
+            ui::interactive_menu opt_menu;
+            opt_menu.set_title("选择优化器");
+            opt_menu.add_item(ui::menu_item(1, "SGD", "随机梯度下降"));
+            opt_menu.add_item(ui::menu_item(2, "Adam", "自适应矩估计"));
+            opt_menu.add_item(ui::menu_item(3, "AdamW", "Adam with Weight Decay"));
+            opt_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto opt_result = opt_menu.run();
+            if (opt_result.action == ui::menu_action::selected) {
+                if (opt_result.selected_id == 1) app_cfg.optimizer = "sgd";
+                else if (opt_result.selected_id == 2) app_cfg.optimizer = "adam";
+                else if (opt_result.selected_id == 3) app_cfg.optimizer = "adamw";
+            }
+        }
+        else if (choice == 10) {
+            ui::interactive_menu lr_menu;
+            lr_menu.set_title("选择学习率调度器");
+            lr_menu.add_item(ui::menu_item(1, "cosine", "余弦退火"));
+            lr_menu.add_item(ui::menu_item(2, "step", "阶梯衰减"));
+            lr_menu.add_item(ui::menu_item(3, "exponential", "指数衰减"));
+            lr_menu.add_item(ui::menu_item(4, "none", "固定学习率"));
+            lr_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto lr_result = lr_menu.run();
+            if (lr_result.action == ui::menu_action::selected) {
+                if (lr_result.selected_id == 1) app_cfg.lr_scheduler_type = "cosine";
+                else if (lr_result.selected_id == 2) app_cfg.lr_scheduler_type = "step";
+                else if (lr_result.selected_id == 3) app_cfg.lr_scheduler_type = "exponential";
+                else if (lr_result.selected_id == 4) app_cfg.lr_scheduler_type = "none";
+            }
+        }
+        else if (choice == 11) {
+            std::string val = ui::terminal::input_text("输入 Warmup 轮数:", std::to_string(app_cfg.warmup_epochs));
+            if (!val.empty()) app_cfg.warmup_epochs = std::stoi(val);
+        }
+        else if (choice == 12) {
+            std::string val = ui::terminal::input_text("输入保存间隔 (0=不保存):", std::to_string(app_cfg.save_every));
+            if (!val.empty()) app_cfg.save_every = std::stoi(val);
+        }
+        else if (choice == 13) {
+            std::string val = ui::terminal::input_text("输入日志间隔:", std::to_string(app_cfg.log_every));
+            if (!val.empty()) app_cfg.log_every = std::stoi(val);
+        }
+        else if (choice == 14) {
+            std::string val = ui::terminal::input_text("输入验证间隔 (0=关闭):", std::to_string(app_cfg.val_interval));
+            if (!val.empty()) app_cfg.val_interval = std::stoi(val);
+        }
+        else if (choice == 15) {
+            app_cfg.test_on_finish = !app_cfg.test_on_finish;
+            LOG_INFO("训练后测试: {}", app_cfg.test_on_finish ? "开启" : "关闭");
+        }
+        else if (choice == 16) {
+            app_cfg.vis_enabled = !app_cfg.vis_enabled;
+            LOG_INFO("可视化: {}", app_cfg.vis_enabled ? "开启" : "关闭");
+        }
+        else if (choice == 17) {
+            ui::interactive_menu exp_menu;
+            exp_menu.set_title("选择导出格式");
+            exp_menu.add_item(ui::menu_item(1, "ONNX", app_cfg.export_onnx ? "[已选]" : ""));
+            exp_menu.add_item(ui::menu_item(2, "JSON", app_cfg.export_json ? "[已选]" : ""));
+            exp_menu.add_item(ui::menu_item(3, "YAML", app_cfg.export_yaml ? "[已选]" : ""));
+            exp_menu.add_item(ui::menu_item(0, "[确认]"));
+
+            auto exp_result = exp_menu.run();
+            if (exp_result.action == ui::menu_action::selected) {
+                if (exp_result.selected_id == 1) app_cfg.export_onnx = !app_cfg.export_onnx;
+                else if (exp_result.selected_id == 2) app_cfg.export_json = !app_cfg.export_json;
+                else if (exp_result.selected_id == 3) app_cfg.export_yaml = !app_cfg.export_yaml;
+            }
+            app_cfg.export_enabled = app_cfg.export_onnx || app_cfg.export_json || app_cfg.export_yaml;
+        }
+    }
 }
 
 // ==================== 开始训练 ====================
 
 static void start_training(TrainAppConfig& app_cfg) {
     // 检查必要参数
-    if (app_cfg.network_config_path.empty()) {
-        LOG_ERROR("Network config not set! Please set it in parameters.");
+    if (app_cfg.network_config_path.empty() && MODEL_PRESETS.empty()) {
+        LOG_ERROR("未设置网络配置！请在参数中设置。");
         return;
     }
     if (app_cfg.dataset_path.empty()) {
-        LOG_ERROR("Dataset path not set! Please set it in parameters.");
+        LOG_ERROR("未设置数据集路径！请在参数中设置。");
         return;
     }
 
     // 确认对话
     print_config_summary(app_cfg);
 
-    // 确认启动
     ui::interactive_menu confirm_menu;
-    confirm_menu.set_title("Start Training?");
-    confirm_menu.add_item(ui::menu_item(1, "Start Training", "Begin YOLOv8 training"));
-    confirm_menu.add_item(ui::menu_item(2, "Back to Config", "Review parameters"));
-    confirm_menu.add_item(ui::menu_item(0, "Cancel", "Return to main menu"));
+    confirm_menu.set_title("确认开始训练");
+    confirm_menu.add_item(ui::menu_item(1, "开始训练", "启动 YOLOv8 训练"));
+    confirm_menu.add_item(ui::menu_item(2, "返回配置", "检查参数"));
+    confirm_menu.add_item(ui::menu_item(0, "取消", "返回主菜单"));
 
     auto confirm = confirm_menu.run();
     if (confirm.action != ui::menu_action::selected || confirm.selected_id != 1) {
         return;
     }
 
-    LOG_INFO("Loading network config from: {}", app_cfg.network_config_path);
-
     // 解析网络配置
-    auto config_result = ConfigParser::parse_network(app_cfg.network_config_path);
-    if (!config_result.ok()) {
-        LOG_ERROR("Failed to parse network config: {}", app_cfg.network_config_path);
-        return;
+    NetworkConfig net_config;
+    if (!app_cfg.network_config_path.empty()) {
+        LOG_INFO("从文件加载网络配置: {}", app_cfg.network_config_path);
+        auto config_result = ConfigParser::parse_network(app_cfg.network_config_path);
+        if (!config_result.ok()) {
+            LOG_ERROR("解析网络配置失败: {}", app_cfg.network_config_path);
+            return;
+        }
+        net_config = config_result.value();
+    } else {
+        // 尝试使用预设
+        bool found = false;
+        for (const auto& preset : MODEL_PRESETS) {
+            if (preset.name == app_cfg.model_name) {
+                LOG_INFO("使用预设模型: {}", preset.name);
+                auto config_result = ConfigParser::parse_json(preset.json_config);
+                if (!config_result.ok()) {
+                    LOG_ERROR("解析预设配置失败: {}", preset.name);
+                    return;
+                }
+                net_config = config_result.value();
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            LOG_ERROR("未找到匹配的预设: {}", app_cfg.model_name);
+            return;
+        }
     }
-    NetworkConfig net_config = config_result.value();
-
-    // 构建训练配置
-    TrainConfig train_cfg = build_train_config(app_cfg);
 
     // 设置数据集路径
     net_config.dataset.path = app_cfg.dataset_path;
 
-    LOG_INFO("Building DAG trainer...");
+    // 构建训练配置
+    TrainConfig train_cfg = build_train_config(app_cfg);
+
+    LOG_INFO("正在构建 DAG 训练器...");
     DAGTrainer trainer;
 
     auto build_result = trainer.build(net_config);
     if (!build_result.ok()) {
-        LOG_ERROR("Failed to build DAG trainer!");
+        LOG_ERROR("构建 DAG 训练器失败！");
         return;
     }
 
-    LOG_INFO("Starting training: {} epochs, batch_size={}", train_cfg.epochs, train_cfg.batch_size);
+    LOG_INFO("开始训练: {} 轮, 批大小={}", train_cfg.epochs, train_cfg.batch_size);
 
     auto train_result = trainer.run(train_cfg);
 
     if (train_result.ok()) {
         const auto& tr = train_result.value();
-        LOG_INFO("Training completed! Final loss: {:.6f}", tr.final_loss);
-        LOG_INFO("Total time: {:.1f}s", tr.timing.total_seconds);
+        LOG_INFO("训练完成！最终损失: {:.6f}", tr.final_loss);
+        LOG_INFO("总耗时: {:.1f}s", tr.timing.total_seconds);
 
         if (!tr.exported_files.empty()) {
-            LOG_INFO("Exported files:");
+            LOG_INFO("导出文件:");
             for (const auto& f : tr.exported_files) {
                 LOG_INFO("  - {}", f);
             }
         }
     } else {
-        LOG_ERROR("Training failed: {}", train_result.message());
+        LOG_ERROR("训练失败: {}", train_result.message());
     }
 }
 
@@ -664,51 +569,47 @@ static void start_training(TrainAppConfig& app_cfg) {
 
 static void create_new_project(TrainAppConfig& app_cfg) {
     ui::interactive_menu proj_menu;
-    proj_menu.set_title("Create New Project");
-    proj_menu.set_subtitle("Create a new model output directory");
-    proj_menu.add_item(ui::menu_item(1, "Create with custom name"));
-    proj_menu.add_item(ui::menu_item(2, "Use current model name: " + app_cfg.model_name));
-    proj_menu.add_item(ui::menu_item(0, "[Back]"));
+    proj_menu.set_title("新建项目");
+    proj_menu.set_subtitle("创建新的模型输出目录");
+    proj_menu.add_item(ui::menu_item(1, "自定义名称创建"));
+    proj_menu.add_item(ui::menu_item(2, "使用当前模型名: " + app_cfg.model_name));
+    proj_menu.add_item(ui::menu_item(0, "[返回]"));
 
     auto result = proj_menu.run();
     if (result.action != ui::menu_action::selected) return;
 
     std::string project_name;
     if (result.selected_id == 1) {
-        project_name = ui::terminal::input_text("Enter project name:", app_cfg.model_name);
-        if (project_name.empty()) return;
+        project_name = ui::terminal::input_text("输入项目名称:", app_cfg.model_name);
     } else if (result.selected_id == 2) {
         project_name = app_cfg.model_name;
-    } else {
+    }
+
+    if (project_name.empty()) return;
+
+    // 创建目录
+    std::string models_dir = get_resource_path("res/models");
+    std::string project_dir = models_dir + "/" + project_name;
+
+    if (std::filesystem::exists(project_dir)) {
+        LOG_WARN("项目目录已存在: {}", project_dir);
         return;
     }
 
-    std::string project_dir = get_resource_path("res/models/" + project_name);
-
-    if (std::filesystem::exists(project_dir)) {
-        LOG_WARN("Project directory already exists: {}", project_dir);
-        ui::interactive_menu exist_menu;
-        exist_menu.set_title("Project Exists");
-        exist_menu.add_item(ui::menu_item(1, "Use existing directory"));
-        exist_menu.add_item(ui::menu_item(0, "[Cancel]"));
-        auto exist_result = exist_menu.run();
-        if (exist_result.action != ui::menu_action::selected || exist_result.selected_id != 1) {
-            return;
-        }
-    } else {
-        std::error_code ec;
-        std::filesystem::create_directories(project_dir, ec);
-        if (ec) {
-            LOG_ERROR("Failed to create directory: {} ({})", project_dir, ec.message());
-            return;
-        }
-        LOG_INFO("Created project directory: {}", project_dir);
+    std::error_code ec;
+    std::filesystem::create_directories(project_dir, ec);
+    if (ec) {
+        LOG_ERROR("创建目录失败: {}", ec.message());
+        return;
     }
 
-    // 更新配置
-    app_cfg.model_name = project_name;
-    app_cfg.checkpoint_dir = project_dir;
-    LOG_INFO("Project '{}' ready! Checkpoint dir: {}", project_name, project_dir);
+    // 创建子目录
+    std::filesystem::create_directories(project_dir + "/checkpoints", ec);
+    std::filesystem::create_directories(project_dir + "/visualization", ec);
+
+    LOG_INFO("项目已创建: {}", project_dir);
+    LOG_INFO("  - checkpoints/     (检查点)");
+    LOG_INFO("  - visualization/   (可视化输出)");
 }
 
 // ==================== 主菜单 ====================
@@ -716,46 +617,35 @@ static void create_new_project(TrainAppConfig& app_cfg) {
 static void main_menu(TrainAppConfig& app_cfg) {
     while (true) {
         ui::interactive_menu menu;
-        menu.set_title("YOLOv8 Interactive Training");
-        menu.set_subtitle("Configure and launch YOLOv8 model training");
-        menu.add_item(ui::menu_item(1, "Start Training",
-                                    "Launch training with current configuration"));
-        menu.add_item(ui::menu_item(2, "Configure Parameters",
-                                    "Modify training hyperparameters and options"));
-        menu.add_item(ui::menu_item(3, "New Project",
-                                    "Create a new model output directory"));
-        menu.add_item(ui::menu_item(0, "Exit",
-                                    "Exit the program"));
+        menu.set_title("YOLOv8 训练工具");
+        menu.set_subtitle("选择操作");
+
+        // 显示当前配置状态
+        std::string status = "模型: " + app_cfg.model_name;
+        if (!app_cfg.dataset_path.empty()) {
+            status += " | 数据集: " + basename_of(app_cfg.dataset_path);
+        }
+        menu.add_item(ui::menu_item(1, "开始训练", status));
+        menu.add_item(ui::menu_item(2, "配置参数", "修改训练参数"));
+        menu.add_item(ui::menu_item(3, "新建项目", "创建新的模型输出目录"));
+        menu.add_item(ui::menu_item(0, "退出"));
 
         auto result = menu.run();
         if (result.action != ui::menu_action::selected) break;
 
         switch (result.selected_id) {
-            case 1:
-                start_training(app_cfg);
-                break;
-            case 2:
-                config_menu(app_cfg);
-                break;
-            case 3:
-                create_new_project(app_cfg);
-                break;
-            case 0:
-            default:
-                return;
+            case 1: start_training(app_cfg); break;
+            case 2: config_menu(app_cfg); break;
+            case 3: create_new_project(app_cfg); break;
+            case 0: return;
         }
     }
 }
 
-// ==================== main ====================
+// ==================== 主函数 ====================
 
 int main() {
-    LOG_INFO("YOLOv8 Interactive Training Program");
-    LOG_INFO("====================================");
-
     TrainAppConfig app_cfg;
     main_menu(app_cfg);
-
-    LOG_INFO("Goodbye!");
     return 0;
 }
