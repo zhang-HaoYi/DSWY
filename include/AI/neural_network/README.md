@@ -134,6 +134,17 @@ AI/neural_network/
 
 详见设计 spec：`docs/compose/specs/2026-09-01-neural-network-gpu-operators.md`。
 
+## GPU 权重驻留与传输优化（2026-09-12，1.14.17）
+
+DAG GPU 路径传输量削减，核心原则「**驻留 + 版本号置脏，未变零重传**」：
+
+- **Parameter 版本号**（`basic/parameter.h`）：新增 `version()` / `touch()`，优化器 `dec_inplace` 每次参数更新递增版本号，作为 GPU 权重缓存置脏信号；绕过 `dec_inplace` 直接改权重的场景（如外部加载）需手动调用 `invalidate_gpu_param_cache()` 显式置脏
+- **Conv2d/Dense 权重 GPU 驻留**（`ensure_params_on_gpu(layout)`）：权重/偏置常驻 GPU 成员缓存（`gpu_weight_cache_`/`gpu_bias_cache_`），版本号、尺寸、布局均未变时零重传；conv2d direct 与 GEMM 双路径均接入——推理仅首次上传一次，训练每优化器步长重传一次（此前每样本每层均重传）
+- **BatchNorm 训练态 GPU 前向零下载**：mean/var/x̂ 驻留 GPU 成员缓冲（`gpu_stats_mean_`/`gpu_stats_var_`/`gpu_xhat_` + `gpu_bwd_buffers_valid_` 标记），消除批量录制批内强制 GPU→CPU 同步；GPU backward `share_buffer` 直接绑定复用（x̂/mean/var 零重传）；CPU 反向缓存仅在回退 CPU backward 时经 `ensure_cpu_backward_cache_from_gpu_stats()` 惰性下载一次
+- **Dense GPU backward 缺陷修复**：前向 from_gpu 链路（无 host 镜像）从不填充 `cached_input_`，导致 GPU backward 必然失败回退 CPU 且读空缓存报"梯度形状不匹配"；现 backward 优先复用 `gpu_input_cache_`（零重传，batch 从驻留缓冲推算）+ 覆写 `sync_cpu_backward_cache_from_gpu()` 惰性重建 `[batch,in]` CPU 缓存 + 前向有 host 镜像时填充 `cached_input_`
+- **SPPF 整链 GPU 驻留前向**：`SPPFOperator` 改为 `CompositeOperator + GpuOperator` 多继承，`forward_device` 逐子算子委托（conv/bn/silu/maxpool/concat 各自 GPU 核），分支 x0..x3 驻留零传输（x0 GPU 缓冲同供 mp1 输入与 concat 复用）；`sync_cpu_backward_cache_from_gpu()` 下载 x0..x3 并遍历子算子惰性重建 CPU 反向缓存（backward 仍走 CPU 路径，数值行为不变）；**C2f 未 GPU 化**（需 GPU 通道等分切分 shader + 梯度拆分，待专项）
+- **验证**：test_gpu_batch_norm 3/3、test_gpu_dense 2/2、test_gpu_training_e2e 通过（loss 0.2476→0.0045）、test_yolov8 5/5（gl_train 含 SPPF GPU 链）、test_gpu_data_flow 5/5、test_gpu_cpu_benchmark 对拍通过
+
 ## 融合算子（conv→bn→silu，2026-09-01）
 
 降低推理期 kernel launch 与中间张量开销的算子级融合：
