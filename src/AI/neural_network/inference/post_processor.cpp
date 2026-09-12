@@ -367,11 +367,11 @@ public:
                         size_t row = j / W;
                         const float acx = (static_cast<float>(col) + 0.5f) * stride_w;
                         const float acy = (static_cast<float>(row) + 0.5f) * stride_h;
-                        // DFL 输出为「像素·锚点相对 ltrb」，与训练同语义
-                        float l = acx - bbox[0];
-                        float t = acy - bbox[1];
-                        float r = acx + bbox[2];
-                        float b = acy + bbox[3];
+                        // DFL 输出为格单位 [0, reg_max-1]，需要乘以 stride 转换为像素
+                        float l = acx - bbox[0] * stride_w;
+                        float t = acy - bbox[1] * stride_h;
+                        float r = acx + bbox[2] * stride_w;
+                        float b = acy + bbox[3] * stride_h;
 
                         sample_dets.push_back({l, t, r, b, best_c, best_score});
                     }
