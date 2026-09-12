@@ -324,6 +324,53 @@ auto ctx = create_context("SDL2", "Window", {1280, 720});
 auto ctx = create_context("RHI", "Window", {1280, 720});
 ```
 
+### render_backend 分发与平台适配器工厂钩子（2026-09-12 新增）
+
+`window_manager::create_window` 按 `ui_config.render_backend` 分发创建平台适配器：SDL2 为内置缺省路径，opengl/directx12 等由各后端模块注册工厂后启用，解耦 ui_core 与 GLEW/HLSL 实现。
+
+**配置字段**：
+
+```cpp
+// core/ui_types.h —— ui_config 新增字段（make_ui_config 直映）
+ui_backend_type render_backend = ui_backend_type::sdl2;
+
+// declarative/frameless_window.h —— frameless_spec 新增字段（直映 ui_config.render_backend）
+ui::ui_backend_type render_backend = ui::ui_backend_type::sdl2;
+```
+
+**工厂钩子 API**（`window_manager`）：
+
+```cpp
+// 工厂签名：platform_window 为 sdl2::window*（create_window 内创建，所有权随 owns_window 转移）
+using platform_adapter_factory =
+    std::function<std::unique_ptr<ui_window_adapter>(void* platform_window, bool owns_window)>;
+
+// 注册/查询（解耦 ui_core 与 GL/DX 后端实现）
+void window_manager::set_platform_adapter_factory(ui_backend_type type, platform_adapter_factory factory);
+bool window_manager::has_platform_adapter_factory(ui_backend_type type) const;
+```
+
+**分发与回退行为**：
+
+1. `render_backend == sdl2`（缺省）：走内置 SDL2 路径，与历史版本行为一致
+2. 其他后端（如 opengl）：若已注册工厂则调用工厂创建适配器——`mylib_ui_rhi` 通过静态注册器（`src/ui_rhi/rhi_backend_register.cpp`）注册 opengl → `create_opengl_adapter`
+3. **未注册时告警并回退 SDL2**（例如未链接对应后端模块时），不会创建失败
+
+**用法示例**（frameless_spec + 命令行 `--gl`，见 examples/大庚剑阵）：
+
+```cpp
+ui::declarative::frameless_spec spec;
+// 命令行 --gl / --opengl 切 GL 后端
+for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--gl" || std::string(argv[i]) == "--opengl") {
+        spec.render_backend = ui_backend_type::opengl;  // 直映 ui_config，create_window 分发到 GL 适配器
+        spec.title += " [OpenGL]";
+    }
+}
+```
+
+> **注意**：非 SDL2 后端依赖对应模块链接——GL 需 `mylib_ui_rhi` 且 CMake 中以 `WHOLE_ARCHIVE` 链接，否则静态注册器对象被链接器裁剪、工厂未注册而回退 SDL2。画布渲染走 `ui_device`/`ui_texture`/`ui_renderer` 抽象，本就后端无关，切换仅影响窗口适配器。
+
 ## 4. 剪贴板（Clipboard）
 
 **文件**：`control/clipboard.h`

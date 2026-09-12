@@ -2,8 +2,20 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.18
+**最新版本**: 1.14.19
 **更新日期**: 2026-09-12
+
+---
+
+## [1.14.19] - 2026-09-12
+
+### 🎨 Window UI：render_backend 分发 + 平台适配器工厂钩子
+
+- **`render_backend` 字段**：`ui_config`（`include/UI/Window/core/ui_types.h`）与 `frameless_spec`（`include/UI/declarative/frameless_window.h`）新增 `render_backend`（`ui_backend_type`，缺省 `sdl2` 保持历史行为），`make_ui_config` 直映
+- **平台适配器工厂钩子**（`window_manager`）：新增 `set_platform_adapter_factory()/has_platform_adapter_factory()`——`create_window` 按 `render_backend` 分发；SDL2 为内置缺省路径，opengl/directx12 等由后端模块注册工厂后启用，**未注册时告警回退 SDL2**（解耦 ui_core 与 GLEW/HLSL 实现；`platform_window` 为 `sdl2::window*`，所有权随 owns_window 转移）
+- **ui_rhi 静态注册器**（`src/ui_rhi/rhi_backend_register.cpp`）：静态注册 opengl 适配器工厂（`create_opengl_adapter`）；`opengl_window_adapter::shutdown` 补齐 `owns_window=true` 时销毁原生窗口的所有权语义（对齐 `sdl2_window_adapter`）
+- **examples/大庚剑阵**：命令行 `--gl`/`--opengl` 切换 GL 后端（标题栏加 `[OpenGL]` 后缀），CMakeLists 追加 WHOLE_ARCHIVE 链接 `mylib_ui_rhi`；画布渲染走 `ui_device/ui_texture/ui_renderer` 抽象本就后端无关，无需改动
+- ✅ **验证**：SDL2 与 GL 两种模式均正常运行，GL 模式 OpenGL 上下文初始化成功
 
 ---
 

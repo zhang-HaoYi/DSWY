@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.11.3 · **最后更新**: 2026-09-12
+**版本**: v3.11.4 · **最后更新**: 2026-09-12
 
 ---
 
@@ -508,6 +508,12 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.11.4 (2026-09-12)**：render_backend 分发 + 平台适配器工厂钩子
+  - `ui_config`（`core/ui_types.h`）与 `frameless_spec`（`declarative/frameless_window.h`）新增 `render_backend` 字段（`ui_backend_type`，缺省 `sdl2` 保持历史行为），`make_ui_config` 直映
+  - `window_manager` 新增平台适配器工厂钩子 `set_platform_adapter_factory()/has_platform_adapter_factory()`：`create_window` 按 `render_backend` 分发；SDL2 为内置缺省路径，opengl/directx12 等由后端模块注册工厂后启用，**未注册时告警回退 SDL2**（解耦 ui_core 与 GLEW/HLSL 实现）
+  - `ui_rhi` 静态注册器（`src/ui_rhi/rhi_backend_register.cpp`）注册 opengl 适配器工厂（`create_opengl_adapter`）；`opengl_window_adapter::shutdown` 补齐 `owns_window=true` 时销毁原生窗口的所有权语义（对齐 `sdl2_window_adapter`）
+  - examples/大庚剑阵：命令行 `--gl`/`--opengl` 切 GL 后端（标题栏加 `[OpenGL]` 后缀），CMakeLists 追加 WHOLE_ARCHIVE 链接 `mylib_ui_rhi`；画布渲染走 `ui_device/ui_texture/ui_renderer` 抽象本就后端无关，无需改动；SDL2 与 GL 两模式验证通过
 
 - **v3.11.3 (2026-09-12)**：GL/RHI 窗口缩放响应 + 文本基线修复
   - `rhi_ui_context::set_size`：由头文件内联改为 cpp 实现（`src/ui_rhi/rhi_ui_context.cpp`）——外部 SDL 窗口存在时同步调用 `SDL_SetWindowSize` 同步 OS 窗口尺寸；尺寸实际变化回投 `SDL_WINDOWEVENT_RESIZED` → window_manager 路由 → `window_context::on_resize` → 场景重排，与 SDL2 后端行为对齐（此前自绘标题栏边缘拖拽缩放只改投影、OS 窗口不动）
