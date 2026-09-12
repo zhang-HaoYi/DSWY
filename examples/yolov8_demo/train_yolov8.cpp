@@ -54,7 +54,7 @@ static const std::vector<ModelPreset> MODEL_PRESETS = {
 
 struct TrainAppConfig {
     // 基础参数
-    std::string model_name = "yolov8n_custom";
+    std::string model_name = "yolov8n";  // 默认使用 yolov8n 预设
     std::string network_config_path;    // 网络结构配置文件路径（.json / .yaml）
     std::string dataset_path;           // 数据集路径
     std::string checkpoint_dir = "checkpoints";
@@ -549,7 +549,7 @@ static void start_training(TrainAppConfig& app_cfg) {
                 LOG_INFO("使用预设模型: {}", preset.name);
                 auto config_result = ConfigParser::parse_json(preset.json_config);
                 if (!config_result.ok()) {
-                    LOG_ERROR("解析预设配置失败: {}", preset.name);
+                    LOG_ERROR("解析预设配置失败: {}", config_result.message());
                     return;
                 }
                 net_config = config_result.value();
@@ -558,8 +558,20 @@ static void start_training(TrainAppConfig& app_cfg) {
             }
         }
         if (!found) {
-            LOG_ERROR("未找到匹配的预设: {}", app_cfg.model_name);
-            return;
+            // 尝试使用第一个预设
+            if (!MODEL_PRESETS.empty()) {
+                LOG_WARN("未找到匹配的预设 '{}', 使用默认预设: {}", app_cfg.model_name, MODEL_PRESETS[0].name);
+                app_cfg.model_name = MODEL_PRESETS[0].name;
+                auto config_result = ConfigParser::parse_json(MODEL_PRESETS[0].json_config);
+                if (!config_result.ok()) {
+                    LOG_ERROR("解析默认预设配置失败: {}", config_result.message());
+                    return;
+                }
+                net_config = config_result.value();
+            } else {
+                LOG_ERROR("未找到匹配的预设: {} 且无可用预设", app_cfg.model_name);
+                return;
+            }
         }
     }
 
