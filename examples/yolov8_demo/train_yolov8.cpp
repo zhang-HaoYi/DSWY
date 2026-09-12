@@ -26,7 +26,12 @@
 #include "AI/neural_network/data/detect_dataset.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "rhi/force_register_all.h"
+#include "thread/pool.hpp"
 #include "mylib/result.hpp"
+
+// stb_image 实现宏（仅在本源文件定义一次）
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
 
 using namespace AI::neural_network;
 using namespace AI::neural_network::training;
@@ -699,6 +704,12 @@ static void main_menu(TrainAppConfig& app_cfg) {
 // ==================== 主函数 ====================
 
 int main() {
+    // 初始化线程池（自适应硬件核心数）
+    auto& pool = thread::get_pool();
+    if (!pool.is_initialized()) {
+        pool.init();  // 使用默认参数：core_threads = hardware_concurrency()
+    }
+
     TrainAppConfig app_cfg;
     main_menu(app_cfg);
     return 0;
