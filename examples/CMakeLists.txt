@@ -27,3 +27,6 @@ add_subdirectory(my-cloud)
 
 # 大庚剑阵 —— WindowUI(SDL2) 复刻 three.js 飞剑粒子群动画
 add_subdirectory(大庚剑阵)
+
+# yolov8_train —— YOLOv8 交互式训练配置和启动程序
+add_subdirectory(yolov8_demo)

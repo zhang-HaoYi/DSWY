@@ -70,6 +70,73 @@ struct TrainConfig {
     float test_conf = 0.25f;            ///< test 置信度阈值
     std::string vis_dir;                ///< 可视化保存目录（空=默认 ModelManager 标准路径）
     std::string model_name;             ///< 模型名称（空=使用 NetworkConfig.name，供 ModelManager 使用）
+
+    // 模型导出配置
+    struct ExportConfig {
+        bool enabled = false;
+        std::vector<std::string> formats;
+        bool export_best = true;
+        bool export_last = true;
+        bool export_on_finish = true;
+    } export_cfg;
+
+    // 可视化增强配置
+    struct VisualizationConfig {
+        bool enabled = false;
+        std::string output_dir;
+        struct CurveConfig {
+            bool enabled = true;
+            bool smooth = true;
+            int smooth_window = 5;
+            bool save_csv = true;
+        } loss_curve;
+        CurveConfig accuracy_curve;
+        CurveConfig lr_curve;
+        struct ConfusionMatrixConfig {
+            bool enabled = false;
+            bool normalized = true;
+            float iou_threshold = 0.5f;
+        } confusion_matrix;
+        struct PrCurveConfig {
+            bool enabled = false;
+            int num_thresholds = 101;
+        } pr_curve;
+        struct F1CurveConfig {
+            bool enabled = false;
+            int num_thresholds = 101;
+        } f1_curve;
+        struct BatchVisConfig {
+            bool enabled = false;
+            int every_n_epochs = 1;
+            int max_samples = 4;
+        } batch_vis;
+        struct InferenceVisConfig {
+            bool enabled = false;
+            int interval = 0;
+            int max_samples = 4;
+            float conf_threshold = 0.25f;
+            bool save_predictions = true;
+            bool save_comparison = false;
+        } val_vis;
+        InferenceVisConfig test_vis;
+        struct ExplainabilityConfig {
+            bool enabled = false;
+            bool grad_cam = false;
+            bool attention_map = false;
+            bool feature_map = false;
+            std::vector<std::string> target_layers;
+        } explainability;
+    } vis_cfg;
+
+    // 训练报告配置
+    struct ReportConfig {
+        bool enabled = false;
+        bool save_json = true;
+        bool save_markdown = false;
+        bool include_config = true;
+        bool include_metrics = true;
+        bool include_timing = true;
+    } report_cfg;
 };
 
 // DAG 训练结果
@@ -81,6 +148,37 @@ struct TrainResult {
     std::vector<int> val_epochs;        ///< 每个验证间隔对应的 epoch（1-based）
     float test_loss = 0.0f;             ///< 训练结束后 test 集平均损失（未评估为 0）
     std::string message;                ///< 错误/状态信息
+
+    std::vector<float> train_accuracies;
+    std::vector<float> val_accuracies;
+    std::vector<float> learning_rates;
+    struct ConfusionMatrix {
+        std::vector<std::vector<int>> matrix;
+        std::vector<std::string> class_names;
+        int true_positives = 0;
+        int false_positives = 0;
+        int false_negatives = 0;
+        int true_negatives = 0;
+    } confusion_matrix;
+    struct PrCurveData {
+        std::vector<float> precision;
+        std::vector<float> recall;
+        std::vector<float> thresholds;
+        float average_precision = 0.0f;
+    } pr_curve;
+    struct F1CurveData {
+        std::vector<float> f1_scores;
+        std::vector<float> thresholds;
+        float best_f1 = 0.0f;
+        float best_threshold = 0.0f;
+    } f1_curve;
+    struct TimingStats {
+        float total_seconds = 0.0f;
+        float avg_epoch_seconds = 0.0f;
+        float avg_batch_seconds = 0.0f;
+        std::vector<float> epoch_times;
+    } timing;
+    std::vector<std::string> exported_files;
 };
 
 // DAG 训练器

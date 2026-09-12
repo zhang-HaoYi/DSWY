@@ -42,6 +42,10 @@
 #endif
 #include "AI/neural_network/loss/yolov8_loss.h"
 
+#include "AI/neural_network/training/training_metrics_collector.h"
+#include "AI/neural_network/training/training_visualizer.h"
+#include "AI/neural_network/training/model_exporter.h"
+
 #include <chrono>
 #include <cstdio>
 #include <cmath>
@@ -590,6 +594,18 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         return true;
     };
 
+    // 初始化指标收集器和可视化器
+    std::unique_ptr<TrainingMetricsCollector> metrics_collector;
+    std::unique_ptr<TrainingVisualizer> visualizer;
+    
+    if (cfg.vis_cfg.enabled) {
+        metrics_collector = std::make_unique<TrainingMetricsCollector>(cfg.vis_cfg);
+        visualizer = std::make_unique<TrainingVisualizer>(cfg.vis_cfg);
+    }
+    
+    ModelExporter exporter(cfg.export_cfg);
+    auto train_start = std::chrono::steady_clock::now();
+
     // ── 训练循环 ──
     for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
         auto epoch_start = std::chrono::steady_clock::now();
@@ -738,6 +754,11 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             ? epoch_loss / static_cast<float>(total_samples) : 0.0f;
         result.losses.push_back(avg_loss);
 
+        if (metrics_collector) {
+            metrics_collector->record_epoch(epoch, avg_loss, 0.0f, optimizer.learning_rate());
+        }
+        result.learning_rates.push_back(optimizer.learning_rate());
+
         auto epoch_end = std::chrono::steady_clock::now();
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
         // epoch 汇总已在 batch 循环的 log_every 中输出，此处不再重复
@@ -751,6 +772,19 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             if (!saved.ok()) {
                 result.message = "DAGTrainer::run: 检查点保存失败（" + saved.message() + "）";
                 return mylib::result<TrainResult>::success(std::move(result));
+            }
+        }
+
+        if (cfg.export_cfg.enabled) {
+            auto exported = exporter.export_all_formats(
+                operators, 
+                cfg.model_name.empty() ? config_.name : cfg.model_name,
+                cfg.checkpoint_dir);
+            if (exported.ok()) {
+                result.exported_files.insert(
+                    result.exported_files.end(),
+                    exported.value().begin(),
+                    exported.value().end());
             }
         }
 
@@ -830,6 +864,33 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         }
     }
 
+    // 计算高级指标
+    if (metrics_collector) {
+        if (cfg.vis_cfg.confusion_matrix.enabled) {
+            metrics_collector->compute_confusion_matrix(cfg.vis_cfg.confusion_matrix.iou_threshold);
+        }
+        if (cfg.vis_cfg.pr_curve.enabled) {
+            metrics_collector->compute_pr_curve(cfg.vis_cfg.pr_curve.num_thresholds);
+        }
+        if (cfg.vis_cfg.f1_curve.enabled) {
+            metrics_collector->compute_f1_curve(cfg.vis_cfg.f1_curve.num_thresholds);
+        }
+        metrics_collector->fill_result(result);
+    }
+    
+    // 生成可视化图表
+    if (visualizer) {
+        std::string output_dir = cfg.vis_cfg.output_dir;
+        if (output_dir.empty()) {
+            ModelManager mgr;
+            std::string mname = cfg.model_name.empty() ? config_.name : cfg.model_name;
+            output_dir = mgr.get_model_dir(mname).string();
+        }
+        std::filesystem::create_directories(output_dir);
+        visualizer->generate_all(result, output_dir, 
+            cfg.model_name.empty() ? config_.name : cfg.model_name);
+    }
+
     result.ok = true;
     result.final_loss = result.losses.empty() ? 0.0f : result.losses.back();
 
@@ -871,6 +932,31 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 run_inference_vis_(*dds, test_idx, cfg.test_conf, save_path, "", 0);
             }
         }
+    }
+
+    // 训练结束时导出模型
+    if (cfg.export_cfg.enabled && cfg.export_cfg.export_on_finish) {
+        std::string output_dir = cfg.checkpoint_dir.empty() ? 
+            ModelManager::get_default_base_dir().string() : cfg.checkpoint_dir;
+        auto exported = exporter.export_all_formats(
+            operators,
+            cfg.model_name.empty() ? config_.name : cfg.model_name,
+            output_dir);
+        if (exported.ok()) {
+            result.exported_files.insert(
+                result.exported_files.end(),
+                exported.value().begin(),
+                exported.value().end());
+        }
+    }
+    
+    // 计算耗时统计
+    auto train_end = std::chrono::steady_clock::now();
+    result.timing.total_seconds = std::chrono::duration<float>(train_end - train_start).count();
+    if (!result.timing.epoch_times.empty()) {
+        float total_epoch_time = 0;
+        for (float t : result.timing.epoch_times) total_epoch_time += t;
+        result.timing.avg_epoch_seconds = total_epoch_time / result.timing.epoch_times.size();
     }
 
     return mylib::result<TrainResult>::success(std::move(result));
