@@ -220,6 +220,7 @@ static TrainConfig build_train_config(const TrainAppConfig& app_cfg) {
     cfg.vis_cfg.enabled = app_cfg.vis_enabled;
     cfg.vis_cfg.output_dir = app_cfg.vis_dir;
     cfg.vis_cfg.loss_curve.enabled = app_cfg.loss_curve_enabled;
+    cfg.vis_cfg.accuracy_curve.enabled = false;  // 检测任务没有简单的 accuracy 指标
     cfg.vis_cfg.confusion_matrix.enabled = app_cfg.confusion_matrix_enabled;
     cfg.vis_cfg.pr_curve.enabled = app_cfg.pr_curve_enabled;
     cfg.vis_cfg.f1_curve.enabled = app_cfg.f1_curve_enabled;
