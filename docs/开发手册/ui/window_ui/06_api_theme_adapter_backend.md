@@ -282,6 +282,11 @@ public:
 - 文本渲染：纹理图集 (bitmap glyph cache) → 四边形批处理
 - 裁剪：`glScissor` / `glEnable(GL_SCISSOR_TEST)`
 
+> **⚠ `draw_text` 基线定位约定（2026-09-12 修复）**：标准与 SDF 两条路径均按 `y = p.y + font->get_ascent()` 定位——参数 `p` 为文本**顶部**坐标，绘制基线 = `p.y + ascent`。stbtt 的 `glyph.y_offset` 为基线相对偏移（负值 = 基线上方）。此前实现未加 ascent，导致文本整体上飘约一个 ascent。
+
+**rhi_ui_context**（窗口上下文，2026-09-12 更新）：
+- `set_size`：由头文件内联改为 cpp 实现（`src/ui_rhi/rhi_ui_context.cpp`）。存在外部 SDL 窗口时**同步调用 `SDL_SetWindowSize`** 同步 OS 窗口尺寸；尺寸实际变化时回投 `SDL_WINDOWEVENT_RESIZED`，经 window_manager 路由 → `window_context::on_resize` → 场景重排，**与 SDL2 后端行为对齐**（此前自绘标题栏边缘拖拽缩放只更新投影矩阵、OS 窗口不动）
+
 **已知问题**：
 - 文本渲染在高 DPI 窗口部分缩放失真（有临时修复方案 SDF / bitmap 缩放混合）
 - RHI Phase 4d 命令抽象未完成

@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.11.2 · **最后更新**: 2026-09-11
+**版本**: v3.11.3 · **最后更新**: 2026-09-12
 
 ---
 
@@ -508,6 +508,11 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.11.3 (2026-09-12)**：GL/RHI 窗口缩放响应 + 文本基线修复
+  - `rhi_ui_context::set_size`：由头文件内联改为 cpp 实现（`src/ui_rhi/rhi_ui_context.cpp`）——外部 SDL 窗口存在时同步调用 `SDL_SetWindowSize` 同步 OS 窗口尺寸；尺寸实际变化回投 `SDL_WINDOWEVENT_RESIZED` → window_manager 路由 → `window_context::on_resize` → 场景重排，与 SDL2 后端行为对齐（此前自绘标题栏边缘拖拽缩放只改投影、OS 窗口不动）
+  - `rhi_ui_renderer::draw_text`：标准/SDF 两条路径统一 `y = p.y + font->get_ascent()`（参数 p 为文本顶部；stbtt 的 `glyph.y_offset` 为基线相对偏移、负值=基线上方），修复 GL 文本整体上飘约一个 ascent
+  - 文档：根目录新增 `DX12_已知缺损问题.md`（SDF 退化几何三角化 / scissor 未下发 / 图集 handle 悬空回退白纹理 / resize 后交换链未重建及验收方式）
 
 - **v3.11.2 (2026-09-11)**：DX12 UI 出图链路接通（里程碑A）+ demo 重构
   - DX12 后端 UI 覆盖层不再依赖 GL：`rhi_ui_renderer` 在 RHI-only 模式下全面守卫裸 GL 调用、批次纹理去 GL 化（ID3D12Resource* 句柄 + 注册表）、`flush_batch_rhi` 接通 DX 录制（上传→render pass→pipeline→根常量→绑定→draw→submit）；DX12 侧配套反射式图形根签名（b0 根常量 + t0 SRV 表 + s0 采样器）、输入布局按 VS 反射语义匹配、`dx12_texture` 懒建 SRV + 真实 `upload_data()`、回缓冲 COMMON→PRESENT 状态机、`begin/end_ui_render_pass`；字体图集纹理路径仅 DX12 启用（GL 行为逐行等价不变）

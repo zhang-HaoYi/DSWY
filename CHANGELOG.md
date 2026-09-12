@@ -2,8 +2,18 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.17
-**更新日期**: 2026-09-11
+**最新版本**: 1.14.18
+**更新日期**: 2026-09-12
+
+---
+
+## [1.14.18] - 2026-09-12
+
+### 🐛 Window UI：GL/RHI 窗口缩放响应 + 文本基线修复
+
+- **GL/RHI 后端响应窗口缩放修复**（`rhi_ui_context::set_size`）：由头文件内联改为 cpp 实现（`src/ui_rhi/rhi_ui_context.cpp`），存在外部 SDL 窗口时同步调用 `SDL_SetWindowSize` 同步 OS 窗口尺寸；尺寸实际变化时回投 `SDL_WINDOWEVENT_RESIZED` → window_manager 路由 → `window_context::on_resize` → 场景重排，与 SDL2 后端行为对齐（此前自绘标题栏边缘拖拽缩放只改投影矩阵、OS 窗口不动）
+- **GL 文本上飘修复**（`rhi_ui_renderer::draw_text`）：标准/SDF 两条路径统一改为 `y = p.y + font->get_ascent()`（参数 p 为文本**顶部**坐标；stbtt 的 `glyph.y_offset` 为基线相对偏移、负值=基线上方），消除此前整体上飘约一个 ascent 的偏差
+- **新增 `DX12_已知缺损问题.md`**（项目根目录）：记录 DX12 后端缺口及验收方式——SDF 圆角/文本退化为几何三角化、scissor 仅维护栈未下发、图集 handle 悬空静默回退白纹理、resize 后交换链未重建潜在问题
 
 ---
 

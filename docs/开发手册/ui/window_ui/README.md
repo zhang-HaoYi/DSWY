@@ -1,6 +1,6 @@
 # Window UI 模块开发手册
 
-> **版本**: v4.11.0 | **最后更新**: 2026-09-11 | **状态**: 生产就绪
+> **版本**: v4.11.1 | **最后更新**: 2026-09-12 | **状态**: 生产就绪
 
 ## 概述
 
@@ -221,6 +221,7 @@ while (running) {
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
+| **v4.11.1** | 2026-09-12 | **GL/RHI 窗口缩放响应 + 文本基线修复**：`rhi_ui_context::set_size` 由头文件内联改 cpp 实现——外部 SDL 窗口存在时同步 `SDL_SetWindowSize`，尺寸实际变化回投 `SDL_WINDOWEVENT_RESIZED` → window_manager 路由 → `window_context::on_resize` → 场景重排（对齐 SDL2 后端，修复自绘标题栏边缘拖拽缩放只改投影、OS 窗口不动）；`rhi_ui_renderer::draw_text` 标准/SDF 路径统一 `y = p.y + ascent`（p 为文本顶部）修复 GL 文本整体上飘；06 章手册补充 `set_size` SDL 同步语义与 `draw_text` 基线定位约定；根目录新增 `DX12_已知缺损问题.md` |
 | **v4.11.0** | 2026-09-11 | **DX12 UI 出图链路接通（里程碑A）+ demo 重构**：DX12 从 RHI-only 不出图到真正渲染 UI——反射式图形根签名（VS+PS 合并反射→根常量 b0 + SRV 表 t0 + 静态采样器 s0）、输入布局按 VS 反射语义匹配、`dx12_texture` 懒建 SRV + 真实 `upload_data()`、回缓冲 COMMON→PRESENT 状态机、`begin/end_ui_render_pass`、`rhi_ui_renderer` 全面守卫裸 GL + DX 批次纹理去 GL 化 + `flush_batch_rhi` 接通 DX 录制、字体图集纹理路径仅 DX12 启用（GL 行为逐行等价不变）。`window_ui_demo`：命令行参数/非阻塞菜单选后端、删 SEH 兜底、交互主循环（ESC/关窗退出）。**遗留**：DX12 下 SDF 圆角矩形/SDF 文本降级几何三角化；scissor 仅维护栈未下发；每批次 submit_and_wait（正确性优先）；图集增长旧句柄可能悬空（回退白纹理不崩溃） |
 | **v4.10.0** | 2026-09-03 | **声明式重构验收修补 T1–T3**：`declarative/view` 声明式 view 视图（挂载 scene + `relayout(viewport)` 复用 box_solver 重算回填 bounds + resize 自动重排 + `content_viewport` 扣除自绘标题栏高抹除占画布 + scene 钩子 + `lifetime_token` 防悬垂 + `unmount()`），compiler 增 `node_control_list` 快照出口、`window_titlebar::height()`；sdl2 资源析构安全（`sdl2_context` m_owns_renderer 消 renderer 二次释放、`sdl2_device` 捕获共享 stats 消 device 悬垂、window_context 先 reset scene 再 shutdown、set_borderless owns 守卫）；`window_ui_demo` 交互式验收程序（终端选后端 SDL2/OpenGL/DX12，体现 view+布局+resize+标题栏抹除+frameless+控件+主题令牌+T键+async 回投+数据绑定+干净退出）；新增 `test_window_ui_declarative` / `test_sdl2_destructor_safety` / `window_ui_demo`。**遗留**：DX12 后端 UI 覆盖层仍为 OpenGL 实现（不作为 DX12 UI 渲染验收，demo DX12 分支 SEH 优雅退出）；尾端线程池访问早析构日志的无害静态析构崩溃不改 |
 | **v4.9.0** | 2026-09-03 | **声明式重构 S3+S4+S4.5+S5**：无阻塞异步（`declarative/async`——后台调度+`post_to_ui` 回投+`drain_ui_tasks` 消费+`mount_view`/`mount_async`，主循环去忙等）；HTML 语义声明（`declarative/html_semantic`，语义 HTML→`ui_node` 与代码 DSL 同 IR）+ JS 声明式绑定（`declarative/js_binding`，`js:expr`）；无边框外壳（`declarative/frameless_window`——`frame_spec` 声明式工厂 + RHI 窗口属性补齐）；S5 归档：**旧坐标快照 HTML 机制（`ui_html_loader/serializer`、`js_animation_bridge` 及 test_ui_html_*）已移除**（迁移至语义声明）；新增 `test_html_semantic`；控件库对外接口零改动 |
