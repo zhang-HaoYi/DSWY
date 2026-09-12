@@ -62,8 +62,8 @@ struct TrainAppConfig {
     std::string model_name = "yolov8n";  // 默认使用 yolov8n 预设
     std::string network_config_path;    // 网络结构配置文件路径（.json / .yaml）
     std::string dataset_path;           // 数据集路径
-    std::string checkpoint_dir = "checkpoints";
-    std::string vis_dir;
+    std::string checkpoint_dir;         // 检查点目录（空=自动生成）
+    std::string vis_dir;                // 可视化目录（空=自动生成）
 
     // 训练超参数
     int epochs = 100;
@@ -78,18 +78,18 @@ struct TrainAppConfig {
     float final_lr = 0.0001f;
     int save_every = 0;
     int log_every = 1;  // 默认每轮输出日志
-    int val_interval = 0;
+    int val_interval = 10;  // 默认每10轮验证一次
     bool test_on_finish = false;
 
     // 可视化配置
-    bool vis_enabled = false;
+    bool vis_enabled = true;   // 默认开启可视化
     bool loss_curve_enabled = true;
-    bool confusion_matrix_enabled = false;
-    bool pr_curve_enabled = false;
-    bool f1_curve_enabled = false;
+    bool confusion_matrix_enabled = true;
+    bool pr_curve_enabled = true;
+    bool f1_curve_enabled = true;
 
     // 导出配置
-    bool export_enabled = false;
+    bool export_enabled = true;  // 默认启用导出
     bool export_onnx = true;
     bool export_json = false;
     bool export_yaml = false;
@@ -604,6 +604,23 @@ static void start_training(TrainAppConfig& app_cfg) {
         return;
     }
     LOG_INFO("数据集加载成功，样本数: {}", dataset.value()->size());
+
+    // 自动生成 checkpoint_dir 和 vis_dir（如果未指定）
+    std::string models_dir = get_resource_path("res/models");
+    if (app_cfg.checkpoint_dir.empty()) {
+        app_cfg.checkpoint_dir = models_dir + "/" + app_cfg.model_name;
+    }
+    if (app_cfg.vis_dir.empty()) {
+        app_cfg.vis_dir = models_dir + "/" + app_cfg.model_name + "/visualization";
+    }
+
+    // 确保目录存在
+    std::error_code ec;
+    std::filesystem::create_directories(app_cfg.checkpoint_dir, ec);
+    std::filesystem::create_directories(app_cfg.vis_dir, ec);
+
+    LOG_INFO("模型保存目录: {}", app_cfg.checkpoint_dir);
+    LOG_INFO("可视化目录: {}", app_cfg.vis_dir);
 
     // 构建训练配置
     TrainConfig train_cfg = build_train_config(app_cfg);
