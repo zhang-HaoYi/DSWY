@@ -456,8 +456,8 @@ train_cfg.epochs = 100;
 train_cfg.batch_size = 16;
 train_cfg.optimizer = "sgd";
 train_cfg.learning_rate = 0.01f;
-train_cfg.visualize = true;        // 启用训练可视化
-train_cfg.visualize_every = 5;     // 每 5 epoch 保存预览
+train_cfg.visualize = true;        // 启用训练可视化（cv::imshow「训练样本」窗口，原图+GT 框）
+train_cfg.visualize_every = 1;     // 可视化开关：1=每个传入网络的 batch 都可视化，0=关闭
 train_cfg.val_interval = 5;        // 每 5 epoch 做一次 val 纯推理评估（val_loss）
 train_cfg.val_samples = 4;         // val 抽样数（0=全部 val）
 train_cfg.test_on_finish = true;   // 训练结束后做 test 纯推理评估（test_loss）

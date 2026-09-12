@@ -2,64 +2,8 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.20
-**更新日期**: 2026-09-12
-
----
-
-## [1.14.20] - 2026-09-12
-
-### 🎨 Window UI：内置 canvas 控件 + sw_framebuffer 公共工具
-
-- **新增内置 `canvas` 控件**（`include/UI/Window/control/canvas.h`）：调用者自行绘制的空白画布，纯回调设计（无虚基类）；`control_type` 枚举新增 `canvas`（位于 `custom` 前），`scene` 的 `ensure_builtin_controls` 自动注册工厂；`control_type::custom` 标记为「实验槽位」（单槽位谁注册谁独占，新代码改用 canvas）
-- **两种绘制模式（同实例互斥，software 优先并 `_war` 告警）**：
-  - 模式 A：`set_paint(fn(ui_renderer*, rect, float))` renderer 直通零开销
-  - 模式 B：`enable_software_buffer()` + `set_software_paint(fn(sw_framebuffer&, rect, float))`，canvas 托管纹理生命周期（仅尺寸变化重建 + 脏标记上传）
-- **钩子**：`set_on_event` / `set_on_attach`（首帧 render 触发一次）/ `set_on_resize`（content 变化，软模式已自动重建缓冲）；`set_device` 缺省从 `font_manager` 取
-- **新增公共工具 `ui::sw_framebuffer`**（`include/UI/Window/control/sw_framebuffer.h`）：纯 CPU RGBA 帧缓冲 + 基础绘图原语（clear/blend/add/line/disc/ring），提炼自 examples/大庚剑阵
-- **语义约定**：rect 均为逻辑像素（与 ui_renderer 同坐标系）；framebuffer 尺寸=content 尺寸 1:1；上屏走标准 alpha 混合；布局建议显式 size 或 stretch（无 size 且父容器 shrink-to-fit 会塌缩为 0）；canvas 不持有回调捕获对象所有权（悬垂由调用者负责）
-- **examples/大庚剑阵重构**：删除文件私有 sw_framebuffer 与 custom 工厂注册；`sword_canvas` 控件类改为普通逻辑类 `sword_painter`（update/render 保留）；改挂两个内置 canvas——动画层模式 B、HUD 文字层模式 A（文字无法进 framebuffer 且两模式互斥，分设两 canvas，后挂在上层）；主循环 `wm.update(dt)` 后调 `painter.update(dt)`
-- ✅ **验证**：SDL2 与 GL（`--gl`）两模式均冒烟通过；手册新增 canvas 章节（`docs/开发手册/ui/window_ui/05_api_builtin_controls.md`）
-
----
-
-## [1.14.19] - 2026-09-12
-
-### 🎨 Window UI：render_backend 分发 + 平台适配器工厂钩子
-
-- **`render_backend` 字段**：`ui_config`（`include/UI/Window/core/ui_types.h`）与 `frameless_spec`（`include/UI/declarative/frameless_window.h`）新增 `render_backend`（`ui_backend_type`，缺省 `sdl2` 保持历史行为），`make_ui_config` 直映
-- **平台适配器工厂钩子**（`window_manager`）：新增 `set_platform_adapter_factory()/has_platform_adapter_factory()`——`create_window` 按 `render_backend` 分发；SDL2 为内置缺省路径，opengl/directx12 等由后端模块注册工厂后启用，**未注册时告警回退 SDL2**（解耦 ui_core 与 GLEW/HLSL 实现；`platform_window` 为 `sdl2::window*`，所有权随 owns_window 转移）
-- **ui_rhi 静态注册器**（`src/ui_rhi/rhi_backend_register.cpp`）：静态注册 opengl 适配器工厂（`create_opengl_adapter`）；`opengl_window_adapter::shutdown` 补齐 `owns_window=true` 时销毁原生窗口的所有权语义（对齐 `sdl2_window_adapter`）
-- **examples/大庚剑阵**：命令行 `--gl`/`--opengl` 切换 GL 后端（标题栏加 `[OpenGL]` 后缀），CMakeLists 追加 WHOLE_ARCHIVE 链接 `mylib_ui_rhi`；画布渲染走 `ui_device/ui_texture/ui_renderer` 抽象本就后端无关，无需改动
-- ✅ **验证**：SDL2 与 GL 两种模式均正常运行，GL 模式 OpenGL 上下文初始化成功
-
----
-
-## [1.14.18] - 2026-09-12
-
-### 🐛 Window UI：GL/RHI 窗口缩放响应 + 文本基线修复
-
-- **GL/RHI 后端响应窗口缩放修复**（`rhi_ui_context::set_size`）：由头文件内联改为 cpp 实现（`src/ui_rhi/rhi_ui_context.cpp`），存在外部 SDL 窗口时同步调用 `SDL_SetWindowSize` 同步 OS 窗口尺寸；尺寸实际变化时回投 `SDL_WINDOWEVENT_RESIZED` → window_manager 路由 → `window_context::on_resize` → 场景重排，与 SDL2 后端行为对齐（此前自绘标题栏边缘拖拽缩放只改投影矩阵、OS 窗口不动）
-- **GL 文本上飘修复**（`rhi_ui_renderer::draw_text`）：标准/SDF 两条路径统一改为 `y = p.y + font->get_ascent()`（参数 p 为文本**顶部**坐标；stbtt 的 `glyph.y_offset` 为基线相对偏移、负值=基线上方），消除此前整体上飘约一个 ascent 的偏差
-- **新增 `DX12_已知缺损问题.md`**（项目根目录）：记录 DX12 后端缺口及验收方式——SDF 圆角/文本退化为几何三角化、scissor 仅维护栈未下发、图集 handle 悬空静默回退白纹理、resize 后交换链未重建潜在问题
-
----
-
-## [1.14.17] - 2026-09-11
-
-### 🎨 Window UI：DX12 出图链路接通（里程碑A）+ demo 重构
-
-- **DX12 UI 出图链路接通（里程碑A）**：此前 DX12 适配器走 RHI-only 模式但**不出图**（`rhi_output_ready()` 对 DX 返回 false，flush 丢弃顶点；根签名硬编码空而 HLSL VS 引用 `b0` → 管线创建 E_INVALIDARG）。本次打通：
-  - **反射式图形根签名**（`dx12_pipeline_layout::create_root_signature()`）：接收 VS+PS 合并反射数据，生成「根常量(b0 投影矩阵 16×32bit) + SRV 描述符表(t0) + 静态采样器(s0)」；无反射数据时保持旧空根签名（兼容其他调用方）
-  - **输入布局语义匹配**（`dx12_graphics_pipeline`）：顶点 SemanticName 由硬编码 `"ATTRIBUTE"` 改为按 VS 反射语义（POSITION/TEXCOORD/COLOR）顺序匹配
-  - **纹理 SRV + 上传**（`dx12_texture`）：懒建 SRV（shader-visible CBV_SRV_UAV 堆）+ `get_srv_gpu_handle()` + 资源状态跟踪；`upload_data()` 从空操作改真实实现（UPLOAD 堆线性 buffer、256B 行对齐、CopyTextureRegion + 屏障 + 同步）；构造函数增 `dx12_context*` 取命令队列
-  - **回缓冲状态机**（`dx12_context::create_render_targets()`）：建 RTV 后一次性 COMMON→PRESENT，与 Present 循环一致
-  - **命令缓冲**：`bind_graphics_texture` 由存根改描述符表绑定；`set_graphics_uniform_int` 改空操作（避免覆写投影根常量）；新增 `begin_ui_render_pass`/`end_ui_render_pass`（封装回缓冲 PRESENT↔RENDER_TARGET 屏障 + RTV 绑定 + 清色）
-  - **渲染器**（`rhi_ui_renderer`）：RHI-only 模式下全面守卫裸 GL 调用（clear/blend/scissor/SDF 文本分支/shutdown 的 glDeleteProgram 等）；DX 批次纹理跟踪去 GL 化（ID3D12Resource* 句柄 + 注册表）；创建 1x1 白纹理；`flush_batch_rhi` 接通 DX 录制（上传→begin→pipeline→根常量→RTV→SRV barrier→绑定→draw→end→submit）；顶点色格式新增 `rhi::vertex_format::unorm8x4`（R8G8B8A8_UNORM）
-  - **字体图集**：图集纹理路径仅在 DX12 启用（GL 保持既有 legacy per-glyph 纹理路径，行为不变）
-- **demo 重构**（`tests/ui/window_ui_demo.cpp`）：后端选择从 std::cin 阻塞输入改为**命令行参数优先**（`window_ui_demo 1|2|3`、`--backend=N`、`--sdl2/--gl/--dx12`），无参数时弹**非阻塞菜单**（Windows `_kbhit`/`_getch` 轮询，5 秒超时默认 SDL2，ESC 取消）；**删除 SEH 兜底**（`__try/__except`、rhi_initialize_guard、excpt.h——DX12 已走 RHI-only 原生 HLSL，初始化失败由适配器干净回退）；RHI 主循环从有限 180 帧自动退出改为**交互循环 + ESC/关闭窗口退出**（事件经 window_manager 统一 SDL 路由）
-- ✅ **验证**：window_ui_demo 与 test_rhi_dx12 编译通过；声明式/主题/无边框/dock 等非交互回归通过；GL 路径行为逐行等价（仅加守卫分支）
-- ⚠️ **已知局限**：DX12 下 SDF 圆角矩形/SDF 文本未实现，降级为几何三角化；DX 裁剪（push_scissor）仅维护栈未下发生效；每批次一次 submit_and_wait（正确性优先，非性能最优）；图集增长后注册表旧句柄可能悬空（命中失败回退白纹理不崩溃）；test_rhi_dx12 的 2 个 dx12_compute_fixture 失败为既有 GLSL→HLSL 翻译器问题（X3000，已挂起），与本次无关
+**最新版本**: 1.14.16
+**更新日期**: 2026-08-25
 
 ---
 

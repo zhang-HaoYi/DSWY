@@ -25,6 +25,7 @@
 #include <cstdint>
 
 #include "mylib/result.hpp"
+#include "file/path.hpp"
 
 namespace AI::neural_network {
 
@@ -50,10 +51,10 @@ public:
         std::filesystem::create_directories(base_dir_, ec);
     }
 
-    // 获取默认基础目录：程序所在目录/res/models/
+    // 获取默认基础目录：程序所在目录（file 模块提供）/res/models/
     static std::filesystem::path get_default_base_dir() {
-        auto exe_path = std::filesystem::current_path();
-        return exe_path / "res" / "models";
+        auto exe_path = file::get_executable_path();
+        return exe_path.parent_path() / "res" / "models";
     }
 
     // 获取模型目录

@@ -11,6 +11,7 @@
 
 #include "network/tcp_client.hpp"
 #include "network/platform.hpp"
+#include "network/network.hpp"
 #include "communication/shell.hpp"
 #include <cstring>
 #include <thread>
@@ -86,6 +87,16 @@ tcp_client& tcp_client::operator=(tcp_client&& other) noexcept {
  * @return 连接结果
  */
 platform_result<void> tcp_client::connect(const std::string& host, uint16_t port) {
+    // 防御：确保 Winsock 已初始化，否则 getaddrinfo 会报 10093（被误认为 DNS 故障）
+    if (!network_init::is_initialized()) {
+        print(MES::_war, "<TCP_Client> 网络子系统未初始化，自动执行 network::init()");
+        if (!init()) {
+            print(MES::_err, "<TCP_Client> 网络子系统初始化失败，无法连接");
+            return platform_result<void>::failure(platform_error::unknown_error,
+                "network init failed: " + host);
+        }
+    }
+
     // 解析主机名：如果是 "localhost"，转换为 127.0.0.1
     std::string resolved_host = host;
     if (host == "localhost" || host == "LOCALHOST") {
@@ -125,9 +136,14 @@ platform_result<void> tcp_client::connect(const std::string& host, uint16_t port
             break;
         }
 
-        // DNS解析失败，准备重试
+        // DNS解析失败，准备重试（打印实际错误码，便于区分真 DNS 故障与 Winsock 未初始化等问题）
         print(MES::_war, "<TCP_Client> DNS解析失败 (尝试 " + std::to_string(attempt) +
-              "/" + std::to_string(max_retries) + "): " + resolved_host);
+              "/" + std::to_string(max_retries) + "): " + resolved_host +
+              " (getaddrinfo ret=" + std::to_string(ret) +
+#if NETWORK_PLATFORM_WINDOWS
+              ", WSAGetLastError=" + std::to_string(WSAGetLastError()) +
+#endif
+              ")");
 
         if (attempt < max_retries) {
             // 递增等待时间：第1次等500ms，第2次等1000ms
@@ -152,7 +168,12 @@ platform_result<void> tcp_client::connect(const std::string& host, uint16_t port
 
     if (ret != 0) {
         print(MES::_err, "<TCP_Client> DNS resolution failed for " + resolved_host +
-              " (已重试 " + std::to_string(max_retries) + " 次)");
+              " (已重试 " + std::to_string(max_retries) +
+              " 次, getaddrinfo ret=" + std::to_string(ret) +
+#if NETWORK_PLATFORM_WINDOWS
+              ", WSAGetLastError=" + std::to_string(WSAGetLastError()) +
+#endif
+              ")");
         return platform_result<void>::failure(platform_error::unknown_error,
             "DNS resolution failed: " + resolved_host);
     }

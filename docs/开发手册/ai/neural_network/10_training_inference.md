@@ -154,7 +154,7 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 | `assigner` | string | "task_aligned" | 目标分配器类型 |
 | `nms` | NMSConfig | - | NMS 配置 |
 | `visualize` | bool | false | 是否在训练中可视化预览（需数据集支持） |
-| `visualize_every` | int | 1 | 每 N epoch 可视化一次（0 关闭） |
+| `visualize_every` | int | 1 | 可视化开关（1=每次传入网络的 batch 都可视化，0=关闭） |
 | `visualize_count` | int | 4 | 每次可视化几张图（0 全部） |
 | `val_interval` | int | 0 | 每 N epoch 做一次 val 评估（0=关闭） |
 | `val_samples` | int | 4 | val 随机抽样数（0=全部 val） |
@@ -192,8 +192,8 @@ train_cfg.epochs = 50;
 train_cfg.batch_size = 8;
 train_cfg.optimizer = "adamw";
 train_cfg.learning_rate = 0.001f;
-train_cfg.visualize = true;        // 启用训练可视化
-train_cfg.visualize_every = 5;     // 每 5 epoch 保存预览
+train_cfg.visualize = true;        // 启用训练可视化（cv::imshow「训练样本」窗口，原图+GT 框）
+train_cfg.visualize_every = 1;     // 可视化开关：1=每个传入网络的 batch 都可视化，0=关闭
 
 // 6. 训练
 auto result = trainer.run(ds.value(), train_cfg).value();
