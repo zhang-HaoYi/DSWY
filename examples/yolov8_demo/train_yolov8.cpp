@@ -77,7 +77,7 @@ struct TrainAppConfig {
     float warmup_lr = 0.001f;
     float final_lr = 0.0001f;
     int save_every = 0;
-    int log_every = 10;
+    int log_every = 1;  // 默认每轮输出日志
     int val_interval = 0;
     bool test_on_finish = false;
 
@@ -495,6 +495,11 @@ static void config_menu(TrainAppConfig& app_cfg) {
 // ==================== 开始训练 ====================
 
 static void start_training(TrainAppConfig& app_cfg) {
+    LOG_INFO("start_training 被调用");
+    LOG_INFO("network_config_path: '{}'", app_cfg.network_config_path);
+    LOG_INFO("model_name: '{}'", app_cfg.model_name);
+    LOG_INFO("dataset_path: '{}'", app_cfg.dataset_path);
+
     if (app_cfg.network_config_path.empty() && MODEL_PRESETS.empty()) {
         LOG_ERROR("未设置网络配置！请在参数中设置。");
         return;
@@ -504,8 +509,10 @@ static void start_training(TrainAppConfig& app_cfg) {
         return;
     }
 
+    LOG_INFO("打印配置摘要...");
     print_config_summary(app_cfg);
 
+    LOG_INFO("显示确认菜单...");
     ui::interactive_menu confirm_menu;
     confirm_menu.set_title("确认开始训练");
     confirm_menu.add_item(ui::menu_item(1, "开始训练", "启动 YOLOv8 训练"));
@@ -513,7 +520,9 @@ static void start_training(TrainAppConfig& app_cfg) {
     confirm_menu.add_item(ui::menu_item(0, "取消", "返回主菜单"));
 
     auto confirm = confirm_menu.run();
+    LOG_INFO("用户选择: action={}, selected_id={}", static_cast<int>(confirm.action), confirm.selected_id);
     if (confirm.action != ui::menu_action::selected || confirm.selected_id != 1) {
+        LOG_INFO("用户取消训练");
         return;
     }
 
@@ -607,7 +616,9 @@ static void start_training(TrainAppConfig& app_cfg) {
         return;
     }
 
-    LOG_INFO("开始训练: {} 轮, 批大小={}", train_cfg.epochs, train_cfg.batch_size);
+    LOG_INFO("开始训练: {} 轮, 批大小={}, log_every={}", train_cfg.epochs, train_cfg.batch_size, train_cfg.log_every);
+    LOG_INFO("训练配置: lr={}, optimizer={}, device={}", train_cfg.learning_rate, train_cfg.optimizer,
+        train_cfg.device == compute::compute_device::CPU ? "CPU" : "RHI");
 
     auto train_result = trainer.run(*dataset.value(), train_cfg);
 
