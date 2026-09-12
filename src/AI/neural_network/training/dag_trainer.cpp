@@ -616,9 +616,16 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         float epoch_loss = 0.0f;
         size_t total_samples = 0;
 
+        // 保存当前epoch最后一个batch的输入和目标，用于可视化
+        std::vector<Tensor> cur_batch_inputs, cur_batch_targets;
+
         for (size_t bi = 0; bi < batch_count; ++bi) {
             auto batch_start = std::chrono::steady_clock::now();
             const auto& batch = batches[bi];
+
+            // 保存当前batch数据用于可视化
+            cur_batch_inputs = batch.inputs;
+            cur_batch_targets = batch.targets;
 
             // 检测损失（yolov8）：整批一次前向（标准 BN 语义）→ 逐样本损失/梯度切片 → 整批反向
             const bool is_detect = (loss_fn_ && loss_fn_->type() == "yolov8");
@@ -740,10 +747,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 auto batch_end = std::chrono::steady_clock::now();
                 float batch_sec = std::chrono::duration<float>(batch_end - batch_start).count();
                 float batch_loss = epoch_loss / static_cast<float>(total_samples);
-                std::printf("Epoch %d/%d | batch %zu/%zu | %s | lr= %.6f | %.1fs\n",
+                print(MES::_inf, "Epoch {}/{} | batch {}/{} | {} | lr= {:.6f} | {:.1f}s",
                     epoch, cfg.epochs,
                     bi + 1, batch_count,
-                    loss_fn_->format_loss().c_str(),
+                    loss_fn_->format_loss(),
                     optimizer.learning_rate(),
                     batch_sec);
             }
@@ -830,36 +837,20 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             }
         }
 
-        // ── 可视化（配置驱动，非图片数据集安全跳过）──
+        // ── 可视化（显示当前epoch最后一个batch的训练图片）──
         if (cfg.visualize && cfg.visualize_every > 0
             && (epoch + 1) % cfg.visualize_every == 0
-            && dataset.supports_visualization()) {
-            // 从数据集取样本，用 helper 转换 + 绘制
-            size_t vis_count = (cfg.visualize_count > 0)
-                ? static_cast<size_t>(cfg.visualize_count)
-                : batch_count;
-            vis_count = std::min(vis_count, dataset.size());
-
-            std::vector<Tensor> vis_inputs, vis_targets;
-            for (size_t vi = 0; vi < vis_count; ++vi) {
-                auto sample = dataset.get(vi);
-                if (sample.ok()) {
-                    vis_inputs.push_back(std::move(sample.value().input));
-                    vis_targets.push_back(std::move(sample.value().target));
-                }
-            }
-            if (!vis_inputs.empty()) {
-                auto inputs = data::to_batch_inputs(vis_inputs);
-                auto targets = data::to_batch_targets(vis_targets);
-                int flat_per_ch = static_cast<int>(inputs[0].size() / 3);
-                int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
-                auto preview = data::draw_batch_preview(inputs, targets, img_size);
-                if (!preview.empty()) {
+            && !cur_batch_inputs.empty()) {
+            auto inputs = data::to_batch_inputs(cur_batch_inputs);
+            auto targets = data::to_batch_targets(cur_batch_targets);
+            int flat_per_ch = static_cast<int>(inputs[0].size() / 3);
+            int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
+            auto preview = data::draw_batch_preview(inputs, targets, img_size);
+            if (!preview.empty()) {
 #ifdef USE_OPENCV
-                    cv::imshow("可视化", preview);
-                    cv::waitKey(1);
+                cv::imshow("训练样本", preview);
+                cv::waitKey(1);
 #endif
-                }
             }
         }
     }
