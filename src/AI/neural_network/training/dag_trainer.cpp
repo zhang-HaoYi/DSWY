@@ -616,16 +616,24 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         float epoch_loss = 0.0f;
         size_t total_samples = 0;
 
-        // 保存当前epoch最后一个batch的输入和目标，用于可视化
-        std::vector<Tensor> cur_batch_inputs, cur_batch_targets;
-
         for (size_t bi = 0; bi < batch_count; ++bi) {
             auto batch_start = std::chrono::steady_clock::now();
             const auto& batch = batches[bi];
 
-            // 保存当前batch数据用于可视化
-            cur_batch_inputs = batch.inputs;
-            cur_batch_targets = batch.targets;
+            // 可视化：显示每次传入网络的 batch 数据（原图 + GT 框）；visualize_every=0 关闭
+            if (cfg.visualize && cfg.visualize_every > 0 && !batch.inputs.empty()) {
+                auto inputs = data::to_batch_inputs(batch.inputs);
+                auto targets = data::to_batch_targets(batch.targets);
+                int flat_per_ch = static_cast<int>(inputs[0].size() / 3);
+                int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
+                auto preview = data::draw_batch_preview(inputs, targets, img_size);
+                if (!preview.empty()) {
+#ifdef USE_OPENCV
+                    cv::imshow("训练样本", preview);
+                    cv::waitKey(1);
+#endif
+                }
+            }
 
             // 检测损失（yolov8）：整批一次前向（标准 BN 语义）→ 逐样本损失/梯度切片 → 整批反向
             const bool is_detect = (loss_fn_ && loss_fn_->type() == "yolov8");
@@ -832,27 +840,11 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     std::filesystem::create_directories(save_dir);
                     std::string save_path = save_dir + "/val_epoch_" + std::to_string(epoch + 1);
 
-                    run_inference_vis_(*dds, val_idx, cfg.val_conf, save_path, "", 0);
+                    run_inference_vis_(*dds, val_idx, cfg.val_conf, save_path, "", 0, metrics_collector.get());
                 }
             }
         }
 
-        // ── 可视化（显示当前epoch最后一个batch的训练图片）──
-        if (cfg.visualize && cfg.visualize_every > 0
-            && (epoch + 1) % cfg.visualize_every == 0
-            && !cur_batch_inputs.empty()) {
-            auto inputs = data::to_batch_inputs(cur_batch_inputs);
-            auto targets = data::to_batch_targets(cur_batch_targets);
-            int flat_per_ch = static_cast<int>(inputs[0].size() / 3);
-            int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
-            auto preview = data::draw_batch_preview(inputs, targets, img_size);
-            if (!preview.empty()) {
-#ifdef USE_OPENCV
-                cv::imshow("训练样本", preview);
-                cv::waitKey(1);
-#endif
-            }
-        }
     }
 
     // 计算高级指标
@@ -1222,7 +1214,8 @@ void DAGTrainer::run_inference_vis_(
     float conf_threshold,
     const std::string& save_path_prefix,
     const std::string& split_name,
-    int epoch)
+    int epoch,
+    TrainingMetricsCollector* metrics_collector)
 {
     auto& ops = dag_state_->dag->operators;
 
@@ -1286,6 +1279,41 @@ void DAGTrainer::run_inference_vis_(
     }
     inference_mode_ = false;
     dag_state_->dag->router.clear();
+
+    // 收集检测指标（如果提供了 metrics_collector）
+    if (metrics_collector) {
+        std::vector<DetectionResult> det_results;
+        std::vector<GroundTruth> gt_results;
+        int num_classes = ds.num_classes();
+
+        for (size_t i = 0; i < all_dets.size(); ++i) {
+            // 转换检测结果
+            for (const auto& d : all_dets[i]) {
+                DetectionResult dr;
+                dr.l = d[0]; dr.t = d[1]; dr.r = d[2]; dr.b = d[3];
+                dr.class_id = static_cast<int>(d[4]);
+                dr.confidence = d[5];
+                det_results.push_back(dr);
+            }
+
+            // 转换 Ground Truth（从 target [cls, l, t, r, b] 格式）
+            if (i < all_targets.size()) {
+                const auto& tgt = all_targets[i];
+                size_t num_boxes = tgt.size() / 5;
+                for (size_t b = 0; b < num_boxes; ++b) {
+                    GroundTruth gt;
+                    gt.class_id = static_cast<int>(tgt[b * 5]);
+                    gt.l = tgt[b * 5 + 1];
+                    gt.t = tgt[b * 5 + 2];
+                    gt.r = tgt[b * 5 + 3];
+                    gt.b = tgt[b * 5 + 4];
+                    gt_results.push_back(gt);
+                }
+            }
+        }
+
+        metrics_collector->record_detections(det_results, gt_results, num_classes);
+    }
 
     // 画图 → 保存
     if (!all_inputs.empty()) {

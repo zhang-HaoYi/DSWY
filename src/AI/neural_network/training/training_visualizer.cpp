@@ -375,6 +375,8 @@ void TrainingVisualizer::plot_lr_curve(
     cv::putText(img, "Epoch", cv::Point(w / 2 - 20, h - 15),
         cv::FONT_HERSHEY_SIMPLEX, 0.5, colors::text, 1);
 
+    draw_legend(img, {{"Learning Rate", colors::lr_cyan}}, w - 180, margin_top + 10);
+
     cv::imwrite(output_path, img);
 #endif
 }
@@ -500,6 +502,8 @@ void TrainingVisualizer::plot_pr_curve(
     cv::putText(img, "Recall", cv::Point(w / 2 - 20, h - 15),
         cv::FONT_HERSHEY_SIMPLEX, 0.5, colors::text, 1);
 
+    draw_legend(img, {{"PR Curve", colors::pr_blue}}, w - 170, margin_top + 10);
+
     cv::imwrite(output_path, img);
 #endif
 }
@@ -544,6 +548,8 @@ void TrainingVisualizer::plot_f1_curve(
 
     cv::putText(img, "Confidence Threshold", cv::Point(w / 2 - 60, h - 15),
         cv::FONT_HERSHEY_SIMPLEX, 0.5, colors::text, 1);
+
+    draw_legend(img, {{"F1 Curve", colors::f1_green}}, w - 170, margin_top + 10);
 
     cv::imwrite(output_path, img);
 #endif

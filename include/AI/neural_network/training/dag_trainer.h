@@ -32,6 +32,7 @@
 #include "AI/neural_network/registry/loss_registry.h"
 
 namespace AI::neural_network::data { class DetectDataset; }
+namespace AI::neural_network::training { class TrainingMetricsCollector; }
 
 namespace AI::neural_network::training {
 
@@ -60,7 +61,7 @@ struct TrainConfig {
     std::map<std::string, std::any> assigner_params;  ///< 分配器参数
     NMSConfig nms;                      ///< NMS 配置
     bool visualize = false;             ///< 是否在训练中可视化预览（需数据集支持）
-    int visualize_every = 1;            ///< 每 N epoch 可视化一次（0 关闭）
+    int visualize_every = 1;            ///< 可视化开关（1=每个 batch 可视化传入网络的数据，0=关闭）
     int visualize_count = 4;            ///< 每次可视化几张图（0 全部）
     int val_interval = 0;               ///< 每 N epoch val 推理可视化（0=关闭）
     int val_samples = 4;                ///< val 抽样数（0=全部 val）
@@ -220,13 +221,15 @@ private:
                                        const std::vector<size_t>& indices);
 
     // 推理可视化：batch 前向 → 解码 → 画图 → 保存
+    // metrics_collector: 可选，用于收集检测指标（PR/F1/混淆矩阵）
     void run_inference_vis_(
         const data::DetectDataset& ds,
         const std::vector<size_t>& indices,
         float conf_threshold,
         const std::string& save_path,
         const std::string& split_name,
-        int epoch);
+        int epoch,
+        TrainingMetricsCollector* metrics_collector = nullptr);
 };
 
 } // namespace AI::neural_network::training
