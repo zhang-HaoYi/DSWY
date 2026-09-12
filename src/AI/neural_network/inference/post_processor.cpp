@@ -321,28 +321,16 @@ public:
 
                     // 逐 anchor 解析
                     for (size_t j = 0; j < num_anchors; ++j) {
-                        // ── 分类 softmax ──
+                        // ── 分类 sigmoid（与训练一致，YOLOv8 多标签分类）──
                         // flat layout: [num_classes, num_anchors] (column-major)
                         // anchor j 的第 c 类 logit = cls_offset + c * num_anchors + j
-                        float max_val = flat[cls_offset + j];
-                        for (int c = 1; c < num_classes; ++c) {
-                            float v = flat[cls_offset + static_cast<size_t>(c) * num_anchors + j];
-                            if (v > max_val) max_val = v;
-                        }
-                        float sum_exp = 0.0f;
-                        for (int c = 0; c < num_classes; ++c) {
-                            sum_exp += std::exp(
-                                flat[cls_offset + static_cast<size_t>(c) * num_anchors + j]
-                                - max_val);
-                        }
-
-                        // 找最大类别分数
                         int best_c = 0;
                         float best_score = 0.0f;
                         for (int c = 0; c < num_classes; ++c) {
-                            float score = std::exp(
-                                flat[cls_offset + static_cast<size_t>(c) * num_anchors + j]
-                                - max_val) / sum_exp;
+                            float logit = flat[cls_offset + static_cast<size_t>(c) * num_anchors + j];
+                            // 数值稳定 sigmoid
+                            logit = std::min(std::max(logit, -100.0f), 100.0f);
+                            float score = 1.0f / (1.0f + std::exp(-logit));
                             if (score > best_score) {
                                 best_score = score;
                                 best_c = c;
