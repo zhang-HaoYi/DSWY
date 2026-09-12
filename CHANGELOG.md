@@ -18,7 +18,8 @@
 - **收益**：推理时每层卷积权重（MB 级）每帧重传 → 仅上传一次；训练时每个优化器步长重传一次（此前每样本每层均重传）
 - **BatchNorm 训练态零下载**（`operators/batch_norm_operator.cpp`）：GPU 训练前向不再强制下载 mean/var/x̂（消除批量录制批内同步点）；统计驻留 GPU 成员缓冲，GPU backward 直接绑定复用（x̂/mean/var 零重传）；CPU 反向缓存改为回退 CPU backward 时惰性下载一次（`ensure_cpu_backward_cache_from_gpu_stats()`）
 - **修复 Dense GPU backward 既有缺陷**（`operators/dense_operator.cpp`）：GPU 前向 from_gpu 链路未填充 `cached_input_` 导致 backward 必然失败回退 CPU 且读空缓存报"梯度形状不匹配"。修复：① backward 优先复用前向 GPU 输入缓存（零重传，batch 从驻留缓冲推算）；② 新增 `sync_cpu_backward_cache_from_gpu()` 惰性重建 CPU 缓存；③ 前向有 host 镜像时填充 `cached_input_`（与 conv2d 模式一致）
-- ✅ **验证**：编译通过；test_gpu_batch_norm 3/3、test_gpu_dense 2/2、test_gpu_training_e2e 通过（loss 0.2476→0.0045，450 dispatch）；test_gpu_cpu_benchmark 对拍验收
+- **SPPF 整链 GPU 驻留前向**（`operators/sppf_operator.cpp`）：继承 `GpuOperator`，`forward_device` 逐子算子委托（conv/bn/silu/maxpool/concat 各自 GPU 核），分支驻留（x0 GPU 缓冲同供 mp1 与 concat，零传输），整链无 GPU→CPU 断流；`sync_cpu_backward_cache_from_gpu()` 下载 x0..x3 并遍历子算子重建 CPU 反向缓存（GPU backward 仍走 CPU 回退路径，行为不变）。C2f 待 GPU 通道切分 shader 后再做
+- ✅ **验证**：编译通过；test_gpu_batch_norm 3/3、test_gpu_dense 2/2、test_gpu_training_e2e 通过（loss 0.2476→0.0045，450 dispatch）、test_yolov8 5/5（gl_train 含 SPPF GPU 链）、test_gpu_data_flow 5/5、test_yolov8_variant 4/4；test_gpu_cpu_benchmark 对拍验收
 
 ---
 

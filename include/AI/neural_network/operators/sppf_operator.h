@@ -22,10 +22,11 @@
 #pragma once
 
 #include "AI/neural_network/operators/composite_operator.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
 
 namespace AI::neural_network::operators {
 
-class SPPFOperator : public CompositeOperator {
+class SPPFOperator : public CompositeOperator, public gpu::GpuOperator {
 public:
     SPPFOperator() = default;
     ~SPPFOperator() override = default;
@@ -41,6 +42,17 @@ public:
 
     // 获取算子类型
     std::string type() const override;
+
+    // ── GPU 快路径（设备感知入口，自定义路由）──
+    // 委托子链 forward_device（conv/bn/silu/maxpool/concat 各自 GPU 核），
+    // 分支驻留：x0 GPU 缓冲同时供 mp1 与 concat 复用（零传输）。
+    // 子链任一环节失败 → 返回 failure，由 DAG 回退整体 CPU 前向。
+    bool supports_gpu() const override { return true; }
+    mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
+
+    // 回退 CPU backward 前按需取回：下载驻留的 x0..x3 重建本层缓存，
+    // 并遍历子算子调 sync（各子算子从自身 GPU 输入缓存重建 CPU 反向缓存）
+    bool sync_cpu_backward_cache_from_gpu() override;
 
 private:
     int in_channels_ = 0;
@@ -63,6 +75,13 @@ private:
     Tensor cached_x1_;  // mp1 输出
     Tensor cached_x2_;  // mp2 输出
     Tensor cached_x3_;  // mp3 输出
+
+    // GPU 前向驻留：分支缓冲 x0..x3（供 CPU backward 回退时惰性下载重建）
+    gpu::ComputeOutput gpu_x0_;
+    gpu::ComputeOutput gpu_x1_;
+    gpu::ComputeOutput gpu_x2_;
+    gpu::ComputeOutput gpu_x3_;
+    bool gpu_forward_valid_ = false;
 };
 
 } // namespace AI::neural_network::operators

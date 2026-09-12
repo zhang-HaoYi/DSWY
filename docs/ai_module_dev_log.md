@@ -1120,3 +1120,21 @@ DAG 前向（训练/推理）已实现设备一致性+最小传输+批量录制�
 - 根因：dense 前向 from_gpu 链路（前层 GPU 共享输入，无 host 镜像）从不填充 cached_input_ → GPU backward 上传空缓存必然失败 → 回退 CPU backward 读空缓存报错（Dense 此前未覆写 sync_cpu_backward_cache_from_gpu）
 - 修复：① backward_gpu_impl 优先 share_buffer 复用 gpu_input_cache_（零重传），batch 从驻留缓冲元素数推算；② 覆写 sync_cpu_backward_cache_from_gpu() 下载一次重建 [batch,in] 缓存；③ 前向有 host 镜像时填充 cached_input_（与 conv2d 模式一致）
 - 验证：e2e loss 0.2476→0.0045（450 dispatch），dense/BN/对拍全绿
+
+### 补充（同日第三批）：SPPF 整链 GPU 驻留前向
+
+#### 背景
+SPPF 复合算子原无 GPU 核（supports_gpu=false），DAG 中整体 CPU 执行：每个 SPPF 节点断流——GPU→CPU 下载一次 + CPU 子链计算 + 后层重新上传，违背设备一致性/最小传输原则。
+
+#### 实现
+- SPPFOperator 改为 CompositeOperator + GpuOperator 多继承（模式同 ConvBnSiLU）
+- orward_device()：逐子算子委托（cv1 conv/bn/silu → mp1/mp2/mp3 → concat → cv2 conv/bn/silu），全链 GPU 缓冲流转零下载；分支驻留：x0 GPU 缓冲同时供 mp1 输入与 concat 输入复用（零传输）
+- concat 使用 ConcatOperator(dim=1) 的 orward_multi_device（4 输入 GPU shader 路径）
+- sync_cpu_backward_cache_from_gpu()：惰性下载驻留 x0..x3 重建本层 backward 缓存，并遍历子算子调用各自 sync（conv/bn/silu/maxpool 均已有惰性重建实现）
+- backward 保持 CPU 路径（SPPF 无独立 GPU backward 核），数值行为不变
+- C2f 暂不 GPU 化：bottleneck 需 GPU 通道等分切分（新 shader + 梯度拆分），待后续专项
+
+#### 验证
+- test_yolov8 5/5（gl_train 覆盖 SPPF GPU 链）、test_gpu_data_flow 5/5、test_yolov8_variant 4/4
+- test_gpu_cpu_benchmark 回归通过
+- 已知无害问题：测试退出阶段线程池/日志析构顺序崩溃（既有，与本次无关）；YOLOv8 batch=16 出现 GL error 0x1281（待查，疑似大图 buffer 尺寸相关）

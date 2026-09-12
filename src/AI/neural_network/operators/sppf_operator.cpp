@@ -16,7 +16,9 @@
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/silu_operator.h"
 #include "AI/neural_network/operators/pooling_operator.h"
+#include "AI/neural_network/operators/concat_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/compute/compute_context.h"
 
 #include <any>
 #include <cmath>
@@ -335,6 +337,120 @@ mylib::result<Tensor> SPPFOperator::backward(const Tensor& grad_output) {
     // 7. 梯度 NaN/inf 防护
     sanitize_grad(r.value());
     return r;
+}
+
+// ==============================================================================
+// GPU 快路径：子链 forward_device 委托（分支驻留，零冗余传输）
+// ==============================================================================
+
+mylib::result<gpu::ComputeOutput> SPPFOperator::forward_device(
+    const gpu::ComputeInput& in) {
+    auto& ctx = compute::compute_context::instance();
+    const bool want_gpu = (compute_device() == compute::compute_device::RHI)
+        && ctx.available();
+    if (!want_gpu || in_channels_ == 0) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::unavailable, "SPPF GPU 路径不可用");
+    }
+
+    // 设备一致性 + 最少传输：将目标设备下发给子算子（后层自管理传输）
+    auto push_device = [this](OperatorBase* sub) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub)) {
+            gop->set_compute_device(compute_device());
+        }
+    };
+    for (auto& sub : subs_) push_device(sub.get());
+
+    // ── cv1: conv → bn → silu → x0（GPU 驻留）──
+    auto r0 = cv1_conv_->forward_device(in);
+    if (!r0.ok()) return mylib::result<gpu::ComputeOutput>::failure(r0.error(),
+        "SPPF GPU: cv1 conv 失败: " + r0.message());
+    auto r1 = cv1_bn_->forward_device(gpu::ComputeInput::from_gpu(r0.value().gpu, r0.value().layout));
+    if (!r1.ok()) return mylib::result<gpu::ComputeOutput>::failure(r1.error(),
+        "SPPF GPU: cv1 bn 失败: " + r1.message());
+    auto x0 = cv1_silu_->forward_device(gpu::ComputeInput::from_gpu(r1.value().gpu, r1.value().layout));
+    if (!x0.ok()) return mylib::result<gpu::ComputeOutput>::failure(x0.error(),
+        "SPPF GPU: cv1 silu 失败: " + x0.message());
+    gpu_x0_ = x0.value();
+
+    // ── mp1→x1, mp2→x2, mp3→x3（GPU 驻留，链式共享）──
+    auto x1 = mp1_->forward_device(gpu::ComputeInput::from_gpu(gpu_x0_.gpu, gpu_x0_.layout));
+    if (!x1.ok()) return mylib::result<gpu::ComputeOutput>::failure(x1.error(),
+        "SPPF GPU: mp1 失败: " + x1.message());
+    gpu_x1_ = x1.value();
+    auto x2 = mp2_->forward_device(gpu::ComputeInput::from_gpu(gpu_x1_.gpu, gpu_x1_.layout));
+    if (!x2.ok()) return mylib::result<gpu::ComputeOutput>::failure(x2.error(),
+        "SPPF GPU: mp2 失败: " + x2.message());
+    gpu_x2_ = x2.value();
+    auto x3 = mp3_->forward_device(gpu::ComputeInput::from_gpu(gpu_x2_.gpu, gpu_x2_.layout));
+    if (!x3.ok()) return mylib::result<gpu::ComputeOutput>::failure(x3.error(),
+        "SPPF GPU: mp3 失败: " + x3.message());
+    gpu_x3_ = x3.value();
+
+    // ── cat([x0, x1, x2, x3]) 沿通道维（GPU shader 路径，零下载）──
+    ConcatOperator concat(1);  // dim=1：通道维拼接
+    std::vector<gpu::ComputeInput> cat_inputs = {
+        gpu::ComputeInput::from_gpu(gpu_x0_.gpu, gpu_x0_.layout),
+        gpu::ComputeInput::from_gpu(gpu_x1_.gpu, gpu_x1_.layout),
+        gpu::ComputeInput::from_gpu(gpu_x2_.gpu, gpu_x2_.layout),
+        gpu::ComputeInput::from_gpu(gpu_x3_.gpu, gpu_x3_.layout),
+    };
+    auto cat = concat.forward_multi_device(cat_inputs);
+    if (!cat.ok()) return mylib::result<gpu::ComputeOutput>::failure(cat.error(),
+        "SPPF GPU: concat 失败: " + cat.message());
+
+    // ── cv2: conv → bn → silu（GPU 驻留）──
+    auto r2 = cv2_conv_->forward_device(gpu::ComputeInput::from_gpu(cat.value().gpu, cat.value().layout));
+    if (!r2.ok()) return mylib::result<gpu::ComputeOutput>::failure(r2.error(),
+        "SPPF GPU: cv2 conv 失败: " + r2.message());
+    auto r3 = cv2_bn_->forward_device(gpu::ComputeInput::from_gpu(r2.value().gpu, r2.value().layout));
+    if (!r3.ok()) return mylib::result<gpu::ComputeOutput>::failure(r3.error(),
+        "SPPF GPU: cv2 bn 失败: " + r3.message());
+    auto out = cv2_silu_->forward_device(gpu::ComputeInput::from_gpu(r3.value().gpu, r3.value().layout));
+    if (!out.ok()) return mylib::result<gpu::ComputeOutput>::failure(out.error(),
+        "SPPF GPU: cv2 silu 失败: " + out.message());
+
+    gpu_forward_valid_ = true;
+    return out;
+}
+
+// ==============================================================================
+// 回退 CPU backward 前惰性取回：下载驻留 x0..x3 + 遍历子算子重建 CPU 反向缓存
+// ==============================================================================
+
+bool SPPFOperator::sync_cpu_backward_cache_from_gpu() {
+    // CPU 反向缓存已就绪（CPU 前向）→ 无需取回
+    if (cached_x0_.size() > 0) return true;
+    if (!gpu_forward_valid_ || !gpu_x0_.has_gpu() || !gpu_x1_.has_gpu() ||
+        !gpu_x2_.has_gpu() || !gpu_x3_.has_gpu()) {
+        return false;
+    }
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) return false;
+
+    // 下载分支缓冲，重建本层 backward 缓存（仅回退时这一次下载）
+    auto download = [&ctx](const gpu::ComputeOutput& co, Tensor& out) -> bool {
+        gpu::GpuTensor copy = co.gpu.share_buffer();
+        if (!copy.has_shape() || copy.shape().empty()) return false;
+        if (!ctx.download_from_gpu(copy)) return false;
+        out = Tensor(copy.shape());
+        std::copy(copy.host_data().begin(), copy.host_data().end(), out.data());
+        return true;
+    };
+    if (!download(gpu_x0_, cached_x0_) || !download(gpu_x1_, cached_x1_) ||
+        !download(gpu_x2_, cached_x2_) || !download(gpu_x3_, cached_x3_)) {
+        return false;
+    }
+
+    // 子算子 CPU 反向缓存重建：各子算子从自身 GPU 输入缓存惰性下载
+    // （conv 重建 cached_input_/cached_col_，bn 重建 xhat/统计，silu 重建 sigmoid，
+    //   maxpool 重建输入镜像）
+    for (auto& sub : subs_) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            if (!gop->sync_cpu_backward_cache_from_gpu()) return false;
+        }
+    }
+    return true;
 }
 
 } // namespace AI::neural_network::operators
