@@ -26,12 +26,23 @@ window_manager& window_manager::get() {
     return instance;
 }
 
+// 后端适配器工厂钩子实现：由后端模块（mylib_ui_rhi 等）的静态注册器调用，
+// 使 ui_core 不直接依赖 GLEW/HLSL 等后端实现（保持 SDL2 缺省路径零后端依赖）。
+void window_manager::set_platform_adapter_factory(ui_backend_type type, platform_adapter_factory factory) {
+    m_adapter_factories[type] = std::move(factory);
+    print(MES::_log, "<WindowManager> 已注册后端适配器工厂: backend=" + std::to_string(static_cast<int>(type)));
+}
+
+bool window_manager::has_platform_adapter_factory(ui_backend_type type) const {
+    return m_adapter_factories.find(type) != m_adapter_factories.end();
+}
+
 window_id window_manager::create_window(const ui_config& cfg) {
     // 生成窗口 ID
     window_id id("window_" + std::to_string(m_windows.size()));
 
     // ================================================================
-    // 步骤1：创建原生 SDL 窗口
+    // 步骤1：创建原生 SDL 窗口（按 cfg.render_backend 选择渲染后端）
     // ================================================================
     int pos_x = (cfg.x < 0) ? static_cast<int>(SDL_WINDOWPOS_CENTERED) : cfg.x;
     int pos_y = (cfg.y < 0) ? static_cast<int>(SDL_WINDOWPOS_CENTERED) : cfg.y;
@@ -41,19 +52,39 @@ window_id window_manager::create_window(const ui_config& cfg) {
     if (cfg.borderless) sdl_flags |= SDL_WINDOW_BORDERLESS;
     if (cfg.fullscreen) sdl_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 
+    // 后端 → 原生窗口渲染模式映射（sdl2=软件/SDL_Renderer，opengl=GL 上下文）
+    win::backend_rendering native_backend = win::backend_rendering::sdl2;
+    if (cfg.render_backend == ui_backend_type::opengl) {
+        native_backend = win::backend_rendering::opengl;
+    }
+
     auto sdl_win = std::make_unique<sdl2::window>(
         cfg.title, cfg.width, cfg.height,
         pos_x, pos_y,
         sdl_flags,
-        win::backend_rendering::sdl2
+        native_backend
     );
 
     // ================================================================
-    // 步骤2：创建 SDL2 窗口适配器（接管窗口所有权）
+    // 步骤2：创建窗口适配器（接管窗口所有权），按后端分发
     // ================================================================
-    auto adapter = std::make_unique<sdl2_window_adapter>(
-        sdl_win.release(), true  // owns_window = true
-    );
+    std::unique_ptr<ui_window_adapter> adapter;
+    if (cfg.render_backend != ui_backend_type::sdl2) {
+        // GL/DX 等后端：走工厂钩子（由 mylib_ui_rhi 等后端模块注册）。
+        // 未注册（未链接后端模块）时告警并回退 SDL2，保证窗口可用不崩溃。
+        auto it = m_adapter_factories.find(cfg.render_backend);
+        if (it == m_adapter_factories.end()) {
+            print(MES::_war, "<WindowManager> render_backend 未注册（需链接对应后端模块），回退 SDL2 后端");
+        } else {
+            adapter = it->second(sdl_win.release(), true);
+        }
+    }
+    if (!adapter) {
+        // SDL2 后端（缺省，历史行为；亦作为后端失败时的兜底路径）
+        adapter = std::make_unique<sdl2_window_adapter>(
+            sdl_win.release(), true  // owns_window = true
+        );
+    }
 
     // 初始化适配器（内部创建 sdl2_context、device、event_forwarding）
     ui_window_adapter_config adapter_cfg;

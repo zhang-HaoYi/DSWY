@@ -1116,7 +1116,6 @@ public:
 // 签名必须为 (int, char**)：SDL.h 会把 main 宏改写为 extern "C" 的 SDL_main，
 // 只有参数匹配才会得到 C linkage 符号，供 SDL2main.lib 解析。
 int main(int argc, char* argv[]) {
-    (void)argc; (void)argv;
     using namespace ui;
 
     theme_manager::get().init();
@@ -1136,6 +1135,16 @@ int main(int argc, char* argv[]) {
     spec.titlebar.height = 32;
     spec.titlebar.background = ui::color::from_hex(0x0A1628);   // 深空蓝，贴合剑阵氛围
     spec.titlebar.text_color = ui::color::from_hex(0x00FF88);   // 青竹绿
+
+    // ---- 渲染后端选择：命令行 --gl 切 OpenGL（RHI），缺省 SDL2 ----
+    // 画布渲染完全走 ui_device/ui_texture/ui_renderer 抽象（CPU framebuffer
+    // 逐帧 update_data 上传），与后端无关；切换仅影响窗口适配器。
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--gl" || std::string(argv[i]) == "--opengl") {
+            spec.render_backend = ui_backend_type::opengl;
+            spec.title += " [OpenGL]";
+        }
+    }
 
     window_id wid = declarative::create_frameless_window(spec);
     if (!wid.is_valid()) {

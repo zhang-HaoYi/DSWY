@@ -37,6 +37,9 @@ namespace declarative {
         // W4：opacity 夹取到 [0,1]（与 setter 保持一致），避免越界值损坏窗口
         cfg.opacity    = spec.opacity < 0.0f ? 0.0f : (spec.opacity > 1.0f ? 1.0f : spec.opacity);
 
+        // 渲染后端：直映（sdl2/opengl/...，由 window_manager::create_window 分发）
+        cfg.render_backend = spec.render_backend;
+
         return cfg;
     }
 

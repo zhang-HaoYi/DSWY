@@ -26,11 +26,13 @@ set_target_properties(example_dageng_sword_formation PROPERTIES
 )
 
 # SDL2 后端：WHOLE_ARCHIVE 保证 sdl2_backend_register 的静态注册不被链接器丢弃。
+# mylib_ui_rhi（WHOLE_ARCHIVE）：注册 OpenGL 适配器工厂，支持 --gl 切 GL 后端。
 # SDL2::SDL2main 在 mylib_ui_sdl2 中为 PRIVATE 链接、不向下传递，故本目标需显式补链：
 # 它提供真正的入口 WinMain，并回调由 SDL.h 宏改写出的 extern "C" SDL_main。
 if(TARGET SDL2::SDL2)
     target_link_libraries(example_dageng_sword_formation PRIVATE
         $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
         SDL2::SDL2
         $<IF:$<TARGET_EXISTS:SDL2::SDL2main>,SDL2::SDL2main,>
         $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,>

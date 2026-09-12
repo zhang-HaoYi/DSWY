@@ -72,6 +72,16 @@ public:
     // === 窗口查找 ===
     window_id find_window_by_native_id(uint32_t native_id) const;
 
+    // === 后端适配器工厂钩子（解耦 ui_core 与 GL/DX 等后端实现）===
+    // create_window 按 ui_config.render_backend 分发；SDL2 为内置缺省路径，
+    // opengl/directx12 等后端由各自模块（mylib_ui_rhi 等，WHOLE_ARCHIVE 链接）
+    // 通过 set_platform_adapter_factory 注册工厂后启用。未注册时回退 SDL2 并告警。
+    // platform_window 为 sdl2::window*（create_window 内创建，所有权随 owns_window 转移）。
+    using platform_adapter_factory =
+        std::function<std::unique_ptr<ui_window_adapter>(void* platform_window, bool owns_window)>;
+    void set_platform_adapter_factory(ui_backend_type type, platform_adapter_factory factory);
+    bool has_platform_adapter_factory(ui_backend_type type) const;
+
 private:
     window_manager() = default;
     ~window_manager() = default;
@@ -80,6 +90,8 @@ private:
 
     /// P3-2: 事件路由（通过 event_converter 抽象，不再直接依赖 SDL）
     void route_native_event(const void* native_event);
+
+    std::unordered_map<ui_backend_type, platform_adapter_factory> m_adapter_factories;
 
     std::unordered_map<uint64_t, std::unique_ptr<window_context>> m_windows;
     window_id m_focused;

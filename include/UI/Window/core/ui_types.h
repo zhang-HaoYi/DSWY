@@ -349,6 +349,11 @@ namespace ui {
 
         // === Phase 1 新增：自绘标题栏 ===
         bool custom_titlebar = true; // 阶段B：默认自绘标题栏
+
+        // === 渲染后端选择 ===
+        // window_manager::create_window 据此选择适配器：sdl2（默认，全功能）/
+        // opengl（RHI GL）等。缺省保持历史行为不变。
+        ui_backend_type render_backend = ui_backend_type::sdl2;
     };
 
 }

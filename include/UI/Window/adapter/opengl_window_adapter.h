@@ -112,6 +112,14 @@ namespace ui {
                 m_gl_context = nullptr;
             }
 
+            // 窗口所有权（与基类 ui_window_adapter_base::shutdown 语义一致）：
+            // owns_window=true 时由适配器负责销毁原生窗口（如 window_manager::
+            // create_window 路径）；demo 等外部 RAII 持有方走 owns_window=false，不受影响。
+            if (m_owns_window && m_window) {
+                delete m_window;
+                m_window = nullptr;
+            }
+
             m_initialized = false;
         }
 

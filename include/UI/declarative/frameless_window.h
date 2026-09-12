@@ -65,6 +65,10 @@ namespace declarative {
         // === 自绘标题栏 ===
         frameless_titlebar_spec titlebar;
 
+        // === 渲染后端 ===
+        // 直映到 ui_config.render_backend；缺省 sdl2 保持历史行为。
+        ui::ui_backend_type render_backend = ui::ui_backend_type::sdl2;
+
         // === 首窗焦点语义 ===
         // 注意：is_main 仅是调用方自用的语义标记，本接口（make_ui_config /
         // make_window_theme / create_frameless_window）【不消费】它，也不参与任何
