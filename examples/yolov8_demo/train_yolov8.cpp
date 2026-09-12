@@ -19,10 +19,24 @@
 #include "AI/neural_network/training/dag_trainer.h"
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/config/yolov8_presets.h"
+#include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/registry/loss_registry.h"
+#include "AI/neural_network/registry/dataset_registry.h"
+#include "AI/neural_network/registry/builtin_registry.h"
+#include "AI/neural_network/data/detect_dataset.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "rhi/force_register_all.h"
 #include "mylib/result.hpp"
 
 using namespace AI::neural_network;
 using namespace AI::neural_network::training;
+
+// GPU 后端类型（用于选择 GL 或 DX12）
+enum class GpuBackendType {
+    None,       // CPU
+    OpenGL,     // RHI-OpenGL
+    DirectX12   // RHI-DX12
+};
 
 // ==================== 预设模型定义 ====================
 
@@ -46,15 +60,17 @@ struct TrainAppConfig {
     std::string checkpoint_dir = "checkpoints";
     std::string vis_dir;
 
-    // 训练超参数（对应 TrainConfig 字段）
+    // 训练超参数
     int epochs = 100;
     int batch_size = 16;
-    compute::compute_device device = compute::compute_device::CPU;
+    GpuBackendType gpu_backend = GpuBackendType::None;  // GPU 后端选择
     float learning_rate = 0.01f;
     float weight_decay = 0.0005f;
     std::string optimizer = "sgd";
     std::string lr_scheduler_type = "cosine";
     int warmup_epochs = 3;
+    float warmup_lr = 0.001f;
+    float final_lr = 0.0001f;
     int save_every = 0;
     int log_every = 10;
     int val_interval = 0;
@@ -84,7 +100,7 @@ static std::string get_resource_path(const std::string& relative) {
 
 // ==================== 数据集扫描 ====================
 
-/// 扫描 res/datasets/ 下可用的数据集目录
+/// 扫描 res/datasets/ 下可用的数据集
 static std::vector<std::string> scan_datasets() {
     std::vector<std::string> datasets;
     std::string datasets_dir = get_resource_path("res/datasets");
@@ -115,8 +131,6 @@ static std::vector<std::string> scan_datasets() {
     return datasets;
 }
 
-// ==================== 网络配置扫描 ====================
-
 /// 扫描 res/ 下可用的网络结构配置文件
 static std::vector<std::string> scan_network_configs() {
     std::vector<std::string> configs;
@@ -136,8 +150,6 @@ static std::vector<std::string> scan_network_configs() {
     }
     return configs;
 }
-
-// ==================== 项目扫描 ====================
 
 /// 扫描 res/models/ 下已有项目目录
 static std::vector<std::string> scan_projects() {
@@ -159,10 +171,11 @@ static std::vector<std::string> scan_projects() {
 // ==================== 辅助工具函数 ====================
 
 /// 设备枚举转字符串
-static std::string device_to_string(compute::compute_device dev) {
-    switch (dev) {
-        case compute::compute_device::CPU: return "CPU";
-        case compute::compute_device::RHI: return "RHI-GPU";
+static std::string device_to_string(GpuBackendType backend) {
+    switch (backend) {
+        case GpuBackendType::None: return "CPU";
+        case GpuBackendType::OpenGL: return "RHI-OpenGL";
+        case GpuBackendType::DirectX12: return "RHI-DX12";
         default: return "Unknown";
     }
 }
@@ -178,18 +191,24 @@ static TrainConfig build_train_config(const TrainAppConfig& app_cfg) {
     TrainConfig cfg;
     cfg.epochs = app_cfg.epochs;
     cfg.batch_size = app_cfg.batch_size;
-    cfg.device = app_cfg.device;
+    cfg.device = (app_cfg.gpu_backend == GpuBackendType::None)
+        ? compute::compute_device::CPU
+        : compute::compute_device::RHI;
     cfg.learning_rate = app_cfg.learning_rate;
     cfg.weight_decay = app_cfg.weight_decay;
     cfg.optimizer = app_cfg.optimizer;
     cfg.lr_scheduler_type = app_cfg.lr_scheduler_type;
     cfg.warmup_epochs = app_cfg.warmup_epochs;
+    cfg.warmup_lr = app_cfg.warmup_lr;
+    cfg.final_lr = app_cfg.final_lr;
     cfg.save_every = app_cfg.save_every;
     cfg.checkpoint_dir = app_cfg.checkpoint_dir;
     cfg.log_every = app_cfg.log_every;
     cfg.val_interval = app_cfg.val_interval;
     cfg.test_on_finish = app_cfg.test_on_finish;
     cfg.model_name = app_cfg.model_name;
+    cfg.visualize = app_cfg.vis_enabled;
+    cfg.visualize_every = app_cfg.vis_enabled ? 1 : 0;
 
     // 可视化
     cfg.vis_cfg.enabled = app_cfg.vis_enabled;
@@ -214,12 +233,12 @@ static void print_config_summary(const TrainAppConfig& app_cfg) {
     std::ostringstream oss;
     oss << "\n============ 训练配置摘要 ============\n";
     oss << "模型名称:   " << app_cfg.model_name << "\n";
-    oss << "网络配置:   " << (app_cfg.network_config_path.empty() ? "(自动)" : basename_of(app_cfg.network_config_path)) << "\n";
+    oss << "网络配置:   " << (app_cfg.network_config_path.empty() ? "(预设)" : basename_of(app_cfg.network_config_path)) << "\n";
     oss << "数据集:     " << (app_cfg.dataset_path.empty() ? "(未设置)" : basename_of(app_cfg.dataset_path)) << "\n";
     oss << "训练轮数:   " << app_cfg.epochs << "\n";
     oss << "批大小:     " << app_cfg.batch_size << "\n";
-    oss << "计算设备:   " << device_to_string(app_cfg.device) << "\n";
-    oss << "学习率:     " << app_cfg.learning_rate << "\n";
+    oss << "计算设备:   " << device_to_string(app_cfg.gpu_backend) << "\n";
+    oss << "学习率:     " << app_cfg.learning_rate << " → " << app_cfg.final_lr << "\n";
     oss << "优化器:     " << app_cfg.optimizer << "\n";
     oss << "LR调度:     " << app_cfg.lr_scheduler_type << "\n";
     oss << "可视化:     " << (app_cfg.vis_enabled ? "开启" : "关闭") << "\n";
@@ -241,57 +260,56 @@ static void config_menu(TrainAppConfig& app_cfg) {
         menu.set_title("训练参数配置");
         menu.set_subtitle("选择要修改的参数，ESC 返回主菜单");
 
-        // 显示当前配置值
         menu.add_item(ui::menu_item(1,
             "模型名称",
             "当前: " + app_cfg.model_name));
         menu.add_item(ui::menu_item(2,
-            "网络配置",
-            app_cfg.network_config_path.empty() ? "当前: (未设置)" : "当前: " + basename_of(app_cfg.network_config_path)));
+            "网络配置 (Network Config)",
+            app_cfg.network_config_path.empty() ? "当前: (预设)" : "当前: " + basename_of(app_cfg.network_config_path)));
         menu.add_item(ui::menu_item(3,
-            "数据集路径",
+            "数据集路径 (Dataset)",
             app_cfg.dataset_path.empty() ? "当前: (未设置)" : "当前: " + basename_of(app_cfg.dataset_path)));
         menu.add_item(ui::menu_item(4,
-            "训练轮数 (epochs)",
+            "训练轮数 (Epochs)",
             "当前: " + std::to_string(app_cfg.epochs)));
         menu.add_item(ui::menu_item(5,
-            "批大小 (batch_size)",
+            "批大小 (Batch Size)",
             "当前: " + std::to_string(app_cfg.batch_size)));
         menu.add_item(ui::menu_item(6,
-            "计算设备",
-            "当前: " + device_to_string(app_cfg.device)));
+            "计算设备 (Device)",
+            "当前: " + device_to_string(app_cfg.gpu_backend)));
         menu.add_item(ui::menu_item(7,
-            "学习率",
+            "初始学习率 (Learning Rate)",
             "当前: " + std::to_string(app_cfg.learning_rate)));
         menu.add_item(ui::menu_item(8,
-            "权重衰减",
+            "最终权重衰减 (Weight Decay)",
             "当前: " + std::to_string(app_cfg.weight_decay)));
         menu.add_item(ui::menu_item(9,
-            "优化器",
+            "优化器 (Optimizer)",
             "当前: " + app_cfg.optimizer));
         menu.add_item(ui::menu_item(10,
-            "学习率调度器",
+            "学习率调度器 (LR Scheduler)",
             "当前: " + app_cfg.lr_scheduler_type));
         menu.add_item(ui::menu_item(11,
             "Warmup 轮数",
             "当前: " + std::to_string(app_cfg.warmup_epochs)));
         menu.add_item(ui::menu_item(12,
-            "保存间隔",
+            "保存间隔 (Save Every)",
             "当前: " + std::to_string(app_cfg.save_every) + " (0=不保存)"));
         menu.add_item(ui::menu_item(13,
-            "日志间隔",
+            "日志间隔 (Log Every)",
             "当前: " + std::to_string(app_cfg.log_every)));
         menu.add_item(ui::menu_item(14,
-            "验证间隔",
+            "验证间隔 (Val Interval)",
             "当前: " + std::to_string(app_cfg.val_interval) + " (0=关闭)"));
         menu.add_item(ui::menu_item(15,
-            "训练后测试",
+            "训练后测试 (Test on Finish)",
             app_cfg.test_on_finish ? "当前: 开启" : "当前: 关闭"));
         menu.add_item(ui::menu_item(16,
-            "可视化",
+            "可视化 (Visualization)",
             app_cfg.vis_enabled ? "当前: 开启" : "当前: 关闭"));
         menu.add_item(ui::menu_item(17,
-            "导出格式",
+            "导出格式 (Export)",
             "ONNX:" + std::string(app_cfg.export_onnx ? "是" : "否") +
             " JSON:" + std::string(app_cfg.export_json ? "是" : "否") +
             " YAML:" + std::string(app_cfg.export_yaml ? "是" : "否")));
@@ -303,13 +321,11 @@ static void config_menu(TrainAppConfig& app_cfg) {
         int choice = result.selected_id;
         if (choice == 0) break;
 
-        // ---- 文本输入类参数 ----
         if (choice == 1) {
             std::string new_name = ui::terminal::input_text("输入模型名称:", app_cfg.model_name);
             if (!new_name.empty()) app_cfg.model_name = new_name;
         }
         else if (choice == 2) {
-            // 网络配置 —— 先显示预设，再显示文件列表
             ui::interactive_menu net_menu;
             net_menu.set_title("选择网络配置");
             net_menu.set_subtitle("选择预设模型或自定义配置文件");
@@ -330,12 +346,10 @@ static void config_menu(TrainAppConfig& app_cfg) {
             if (net_result.action == ui::menu_action::selected && net_result.selected_id > 0) {
                 int sel = net_result.selected_id;
                 if (sel <= static_cast<int>(MODEL_PRESETS.size())) {
-                    // 预设模型
-                    app_cfg.network_config_path = "";  // 空表示使用预设
+                    app_cfg.network_config_path = "";
                     app_cfg.model_name = MODEL_PRESETS[sel - 1].name;
                     LOG_INFO("已选择预设: {} - {}", MODEL_PRESETS[sel - 1].name, MODEL_PRESETS[sel - 1].description);
                 } else {
-                    // 文件配置
                     int file_idx = sel - static_cast<int>(MODEL_PRESETS.size()) - 1;
                     if (file_idx >= 0 && file_idx < static_cast<int>(configs.size())) {
                         app_cfg.network_config_path = configs[file_idx];
@@ -347,7 +361,7 @@ static void config_menu(TrainAppConfig& app_cfg) {
         else if (choice == 3) {
             auto datasets = scan_datasets();
             if (datasets.empty()) {
-                std::string path = ui::terminal::input_text("未找到数据集，请手动输入路径:", "");
+                std::string path = ui::terminal::input_text("未找到数据集，请手动输入 NDJSON 路径:", "");
                 if (!path.empty()) app_cfg.dataset_path = path;
             } else {
                 ui::interactive_menu ds_menu;
@@ -377,19 +391,21 @@ static void config_menu(TrainAppConfig& app_cfg) {
         }
         else if (choice == 6) {
             ui::interactive_menu dev_menu;
-            dev_menu.set_title("选择计算设备");
-            dev_menu.add_item(ui::menu_item(1, "CPU", "纯CPU训练"));
-            dev_menu.add_item(ui::menu_item(2, "RHI-GPU", "GPU加速训练"));
+            dev_menu.set_title("选择计算设备 (Device)");
+            dev_menu.add_item(ui::menu_item(1, "CPU", "纯 CPU 训练 (SIMD GEMM)"));
+            dev_menu.add_item(ui::menu_item(2, "RHI-OpenGL", "OpenGL GPU 加速训练"));
+            dev_menu.add_item(ui::menu_item(3, "RHI-DX12", "DirectX 12 GPU 加速训练"));
             dev_menu.add_item(ui::menu_item(0, "[返回]"));
 
             auto dev_result = dev_menu.run();
             if (dev_result.action == ui::menu_action::selected) {
-                if (dev_result.selected_id == 1) app_cfg.device = compute::compute_device::CPU;
-                else if (dev_result.selected_id == 2) app_cfg.device = compute::compute_device::RHI;
+                if (dev_result.selected_id == 1) app_cfg.gpu_backend = GpuBackendType::None;
+                else if (dev_result.selected_id == 2) app_cfg.gpu_backend = GpuBackendType::OpenGL;
+                else if (dev_result.selected_id == 3) app_cfg.gpu_backend = GpuBackendType::DirectX12;
             }
         }
         else if (choice == 7) {
-            std::string val = ui::terminal::input_text("输入学习率:", std::to_string(app_cfg.learning_rate));
+            std::string val = ui::terminal::input_text("输入初始学习率:", std::to_string(app_cfg.learning_rate));
             if (!val.empty()) app_cfg.learning_rate = std::stof(val);
         }
         else if (choice == 8) {
@@ -474,7 +490,6 @@ static void config_menu(TrainAppConfig& app_cfg) {
 // ==================== 开始训练 ====================
 
 static void start_training(TrainAppConfig& app_cfg) {
-    // 检查必要参数
     if (app_cfg.network_config_path.empty() && MODEL_PRESETS.empty()) {
         LOG_ERROR("未设置网络配置！请在参数中设置。");
         return;
@@ -484,7 +499,6 @@ static void start_training(TrainAppConfig& app_cfg) {
         return;
     }
 
-    // 确认对话
     print_config_summary(app_cfg);
 
     ui::interactive_menu confirm_menu;
@@ -498,6 +512,26 @@ static void start_training(TrainAppConfig& app_cfg) {
         return;
     }
 
+    // 注册内置算子（必须在解析配置之前）
+    LOG_INFO("注册内置算子...");
+    ensure_built_in_registered();
+
+    // 初始化 GPU 后端（如果选择了 GPU）
+    if (app_cfg.gpu_backend != GpuBackendType::None) {
+        rhi::backend_type backend = (app_cfg.gpu_backend == GpuBackendType::DirectX12)
+            ? rhi::backend_type::directx12
+            : rhi::backend_type::opengl;
+
+        LOG_INFO("初始化 GPU 后端: {}...", device_to_string(app_cfg.gpu_backend));
+        auto& ctx = compute::compute_context::instance();
+        if (!ctx.initialize(backend)) {
+            LOG_WARN("GPU 后端初始化失败，回退到 CPU");
+            app_cfg.gpu_backend = GpuBackendType::None;
+        } else {
+            LOG_INFO("GPU 后端初始化成功");
+        }
+    }
+
     // 解析网络配置
     NetworkConfig net_config;
     if (!app_cfg.network_config_path.empty()) {
@@ -509,7 +543,6 @@ static void start_training(TrainAppConfig& app_cfg) {
         }
         net_config = config_result.value();
     } else {
-        // 尝试使用预设
         bool found = false;
         for (const auto& preset : MODEL_PRESETS) {
             if (preset.name == app_cfg.model_name) {
@@ -530,24 +563,36 @@ static void start_training(TrainAppConfig& app_cfg) {
         }
     }
 
-    // 设置数据集路径
+    // 设置数据集配置（通过 config.dataset 驱动）
+    net_config.dataset.type = "ndjson";
     net_config.dataset.path = app_cfg.dataset_path;
+    net_config.dataset.img_size = 640;
+    net_config.dataset.cache_size = 32;
+    net_config.dataset.download_images = true;
+
+    // 创建数据集
+    LOG_INFO("创建数据集...");
+    auto dataset = registry::DatasetRegistry::create(net_config.dataset);
+    if (!dataset.ok()) {
+        LOG_ERROR("创建数据集失败: {}", dataset.message());
+        return;
+    }
+    LOG_INFO("数据集加载成功，样本数: {}", dataset.value()->size());
 
     // 构建训练配置
     TrainConfig train_cfg = build_train_config(app_cfg);
 
     LOG_INFO("正在构建 DAG 训练器...");
     DAGTrainer trainer;
-
-    auto build_result = trainer.build(net_config);
+    auto build_result = trainer.build(net_config, dataset.value().get());
     if (!build_result.ok()) {
-        LOG_ERROR("构建 DAG 训练器失败！");
+        LOG_ERROR("构建 DAG 训练器失败: {}", build_result.message());
         return;
     }
 
     LOG_INFO("开始训练: {} 轮, 批大小={}", train_cfg.epochs, train_cfg.batch_size);
 
-    auto train_result = trainer.run(train_cfg);
+    auto train_result = trainer.run(*dataset.value(), train_cfg);
 
     if (train_result.ok()) {
         const auto& tr = train_result.value();
@@ -587,7 +632,6 @@ static void create_new_project(TrainAppConfig& app_cfg) {
 
     if (project_name.empty()) return;
 
-    // 创建目录
     std::string models_dir = get_resource_path("res/models");
     std::string project_dir = models_dir + "/" + project_name;
 
@@ -603,7 +647,6 @@ static void create_new_project(TrainAppConfig& app_cfg) {
         return;
     }
 
-    // 创建子目录
     std::filesystem::create_directories(project_dir + "/checkpoints", ec);
     std::filesystem::create_directories(project_dir + "/visualization", ec);
 
@@ -620,7 +663,6 @@ static void main_menu(TrainAppConfig& app_cfg) {
         menu.set_title("YOLOv8 训练工具");
         menu.set_subtitle("选择操作");
 
-        // 显示当前配置状态
         std::string status = "模型: " + app_cfg.model_name;
         if (!app_cfg.dataset_path.empty()) {
             status += " | 数据集: " + basename_of(app_cfg.dataset_path);
