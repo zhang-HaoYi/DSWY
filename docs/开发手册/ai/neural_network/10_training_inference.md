@@ -466,3 +466,219 @@ auto result = trainer.run(dataset, cfg);
 - **纯推理评估**：私有 `forward_impl_`（no_grad 按 DAG 拓扑一次前向）+ `evaluate_loss`（no_grad 遍历索引逐样本前向 + `loss_fn_->compute` 累加平均，**不 backward、不更新参数**）
 - **结果字段**：`TrainResult.val_losses`（每 val 间隔平均损失，与 `val_epochs` 对应，epoch 1-based）、`TrainResult.test_loss`（训练结束 test 集平均损失，未评估为 0）
 - **可视化职责分离**：`run_inference_vis_` 保留在 `DetectDataset` 分支（绑死 image 数据集），与 loss 评估的去特化互不干扰
+
+---
+
+## 配置驱动的模块化保存系统（2026-09-13）
+
+### 概述
+
+新增配置驱动的模块化保存系统，支持多格式模型导出、增强可视化、训练指标收集。所有功能通过 `TrainConfig` 中的嵌套结构体配置，遵循"配置驱动"设计原则。
+
+### 新增组件
+
+| 组件 | 头文件 | 说明 |
+|------|--------|------|
+| `TrainingMetricsCollector` | `training/training_metrics_collector.h` | 训练指标收集器 |
+| `TrainingVisualizer` | `training/training_visualizer.h` | 可视化生成器（YOLOv8 官方风格） |
+| `ConfusionMatrixCalculator` | `training/confusion_matrix_calculator.h` | 混淆矩阵/PR/F1 曲线计算 |
+| `ModelExporter` | `training/model_exporter.h` | 多格式模型导出器 |
+
+### TrainConfig 扩展
+
+```cpp
+struct TrainConfig {
+    // ... 现有字段 ...
+
+    // 模型导出配置
+    struct ExportConfig {
+        bool enabled = false;                    // 是否启用多格式导出
+        std::vector<std::string> formats;        // 导出格式列表，如 {"onnx", "json", "yaml"}
+        bool export_best = true;                 // 是否导出 best 模型
+        bool export_last = true;                 // 是否导出 last 检查点
+        bool export_on_finish = true;            // 训练结束后是否导出
+    } export_cfg;
+
+    // 可视化增强配置
+    struct VisualizationConfig {
+        bool enabled = false;                    // 总开关
+        std::string output_dir;                  // 输出目录
+
+        // 曲线图
+        struct CurveConfig {
+            bool enabled = true;
+            bool smooth = true;                  // 高斯平滑
+            int smooth_window = 5;
+            bool save_csv = true;                // 保存 CSV 数据
+        } loss_curve;
+        CurveConfig accuracy_curve;
+        CurveConfig lr_curve;
+
+        // 混淆矩阵
+        struct ConfusionMatrixConfig {
+            bool enabled = false;
+            bool normalized = true;
+            float iou_threshold = 0.5f;
+        } confusion_matrix;
+
+        // PR/F1 曲线
+        struct PrCurveConfig { bool enabled = false; int num_thresholds = 101; } pr_curve;
+        struct F1CurveConfig { bool enabled = false; int num_thresholds = 101; } f1_curve;
+
+        // 批可视化
+        struct BatchVisConfig {
+            bool enabled = false;
+            int every_n_epochs = 1;
+            int max_samples = 4;
+        } batch_vis;
+
+        // 验证/测试可视化
+        struct InferenceVisConfig {
+            bool enabled = false;
+            int interval = 0;
+            int max_samples = 4;
+            float conf_threshold = 0.25f;
+            bool save_predictions = true;
+            bool save_comparison = false;
+        } val_vis;
+        InferenceVisConfig test_vis;
+
+        // 模型可解释性（预留）
+        struct ExplainabilityConfig {
+            bool enabled = false;
+            bool grad_cam = false;
+            bool attention_map = false;
+            bool feature_map = false;
+            std::vector<std::string> target_layers;
+        } explainability;
+    } vis_cfg;
+
+    // 训练报告配置
+    struct ReportConfig {
+        bool enabled = false;
+        bool save_json = true;
+        bool save_markdown = false;
+        bool include_config = true;
+        bool include_metrics = true;
+        bool include_timing = true;
+    } report_cfg;
+};
+```
+
+### TrainResult 扩展
+
+```cpp
+struct TrainResult {
+    // ... 现有字段 ...
+
+    // 扩展指标
+    std::vector<float> train_accuracies;
+    std::vector<float> val_accuracies;
+    std::vector<float> learning_rates;
+
+    // 混淆矩阵数据
+    struct ConfusionMatrix {
+        std::vector<std::vector<int>> matrix;
+        std::vector<std::string> class_names;
+        int true_positives = 0;
+        int false_positives = 0;
+        int false_negatives = 0;
+        int true_negatives = 0;
+    } confusion_matrix;
+
+    // PR 曲线数据
+    struct PrCurveData {
+        std::vector<float> precision;
+        std::vector<float> recall;
+        std::vector<float> thresholds;
+        float average_precision = 0.0f;
+    } pr_curve;
+
+    // F1 曲线数据
+    struct F1CurveData {
+        std::vector<float> f1_scores;
+        std::vector<float> thresholds;
+        float best_f1 = 0.0f;
+        float best_threshold = 0.0f;
+    } f1_curve;
+
+    // 耗时统计
+    struct TimingStats {
+        float total_seconds = 0.0f;
+        float avg_epoch_seconds = 0.0f;
+        float avg_batch_seconds = 0.0f;
+        std::vector<float> epoch_times;
+    } timing;
+
+    std::vector<std::string> exported_files;    // 导出的文件路径列表
+};
+```
+
+### 使用示例
+
+```cpp
+#include "AI/neural_network/training/dag_trainer.h"
+
+// 配置导出和可视化
+training::TrainConfig cfg;
+cfg.epochs = 100;
+cfg.batch_size = 16;
+
+// 启用多格式导出
+cfg.export_cfg.enabled = true;
+cfg.export_cfg.formats = {"onnx", "json", "yaml"};
+
+// 启用所有可视化
+cfg.vis_cfg.enabled = true;
+cfg.vis_cfg.loss_curve.enabled = true;
+cfg.vis_cfg.confusion_matrix.enabled = true;
+cfg.vis_cfg.pr_curve.enabled = true;
+cfg.vis_cfg.f1_curve.enabled = true;
+
+// 训练
+training::DAGTrainer trainer;
+trainer.build(net_config, dataset);
+auto result = trainer.run(dataset, cfg);
+
+// 访问结果
+if (result.ok()) {
+    const auto& tr = result.value();
+    std::cout << "Final loss: " << tr.final_loss << std::endl;
+    std::cout << "Total time: " << tr.timing.total_seconds << "s" << std::endl;
+    std::cout << "AP: " << tr.pr_curve.average_precision << std::endl;
+    std::cout << "Best F1: " << tr.f1_curve.best_f1 << std::endl;
+    for (const auto& f : tr.exported_files) {
+        std::cout << "Exported: " << f << std::endl;
+    }
+}
+```
+
+### 输出目录结构
+
+```
+res/models/{model_name}/
+├── yolov8n.onnx                     # 导出的模型
+├── visualization/
+│   ├── loss_curve.png/csv           # 损失曲线
+│   ├── accuracy_curve.png/csv       # 准确率曲线
+│   ├── lr_curve.png/csv             # 学习率曲线
+│   ├── confusion_matrix.png         # 混淆矩阵热力图
+│   ├── pr_curve.png/csv             # PR 曲线
+│   ├── f1_curve.png/csv             # F1 曲线
+│   └── batch_previews/              # 训练批预览
+├── validation/
+│   └── epoch_N/                     # 验证可视化
+├── test/                            # 测试可视化
+├── checkpoints/                     # 检查点（如果 save_every > 0）
+└── training_report.json             # 训练报告
+```
+
+### 可视化风格
+
+采用 YOLOv8 官方风格：
+- 白色背景 + 网格线
+- 高斯平滑曲线
+- 抗锯齿渲染（LINE_AA）
+- 图例标注
+- 坐标轴标签
+- 混淆矩阵热力图（白色→蓝色渐变）

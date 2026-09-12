@@ -11,6 +11,17 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.20）。
 
+### 新增功能：配置驱动的模块化训练保存系统（2026-09-13）
+
+`neural_network` 模块新增配置驱动的训练保存系统，支持：
+
+- **多格式模型导出**：JSON / YAML / ONNX
+- **增强可视化**：损失曲线、准确率曲线、学习率曲线、混淆矩阵、PR 曲线、F1 曲线（YOLOv8 官方风格）
+- **训练指标收集**：混淆矩阵计算、PR/F1 曲线计算
+- **交互式训练程序**：`examples/yolov8_demo/train_yolov8.exe`
+
+详细文档见 [docs/开发手册/ai/neural_network/10_training_inference.md](docs/开发手册/ai/neural_network/10_training_inference.md)。
+
 ## 快速开始
 
 ```bash
