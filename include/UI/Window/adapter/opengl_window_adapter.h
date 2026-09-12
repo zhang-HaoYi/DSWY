@@ -2,6 +2,7 @@
 
 #include "../adapter/ui_window_adapter.h"
 #include "../backend/rhi/rhi_ui_context.h"
+#include "../core/font_manager.h"
 #include "../../../rhi/opengl/gl_context.h"
 #include "../../../rhi/opengl/gl_device.h"
 #include "../../../rhi/sdl2/window.h"
@@ -88,6 +89,10 @@ namespace ui {
             m_ui_context->set_title(ui_cfg.title);
             m_ui_context->set_vsync(ui_cfg.vsync);
             m_ui_context->set_clear_color(ui_cfg.clear_color);
+
+            // 关键修复：注入 font_manager 设备（与 SDL2 适配器对齐）。
+            // 缺失时控件 get_font() 恒为 nullptr ⇒ draw_text 退化为占位方块、字形不显示。
+            font_manager::instance().set_device(m_ui_context->get_device());
 
             m_initialized = true;
             return true;

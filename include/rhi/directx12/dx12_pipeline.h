@@ -160,9 +160,16 @@ namespace directx12 {
             }
             dx12_utils::check_hresult(hr, "序列化根签名");
 
-            hr = m_device->CreateRootSignature(0, signature_blob->GetBufferPointer(), 
-                                               signature_blob->GetBufferSize(), 
+            hr = m_device->CreateRootSignature(0, signature_blob->GetBufferPointer(),
+                                               signature_blob->GetBufferSize(),
                                                IID_PPV_ARGS(&m_root_signature));
+            if (FAILED(hr)) {
+                // 设备移除在此暴露时，真实原因发生在更早的 GPU 操作；打印诊断帮助定位
+                HRESULT removed = m_device ? m_device->GetDeviceRemovedReason() : S_OK;
+                print(MES::_err, std::string("<DX12_Pipeline_Layout> 创建根签名失败 HR=") +
+                      dx12_utils::hresult_to_string(hr) +
+                      "，设备移除原因=" + dx12_utils::hresult_to_string(removed));
+            }
             dx12_utils::check_hresult(hr, "创建根签名");
         }
 

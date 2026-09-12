@@ -70,7 +70,9 @@ inline std::string ui_main_combined_glsl() {
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_ui_main_vs_hlsl = R"(
 cbuffer UIMainVS : register(b0) {
-    row_major float4x4 u_projection;
+    // 列主序（HLSL 默认）：与 GL 端 m_projection 数组布局一致（平移在 m[12..15]）。
+    // 切勿加 row_major——那会把平移读进第 4 行而非第 4 列，mul 后内容整体偏移出屏幕。
+    float4x4 u_projection;
 };
 
 struct VSInput {

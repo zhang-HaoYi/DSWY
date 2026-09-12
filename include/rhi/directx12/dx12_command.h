@@ -652,23 +652,32 @@ namespace directx12 {
         }
 
         // ===== UI 出图链路便捷封装（里程碑A）=====
-        // 回缓冲 PRESENT→RENDER_TARGET + 清色 + 设为渲染目标
+        // 回缓冲「当前跟踪态 → RENDER_TARGET」+ 清色 + 设为渲染目标。
+        // 状态取自 dx12_context 的回缓冲状态跟踪（首帧 COMMON，后续帧 PRESENT），
+        // 与驱动实际状态严格一致，避免非法转换触发设备移除。
         void begin_ui_render_pass(ID3D12Resource* backbuffer, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
                                   const float clear_color[4]) {
             if (!backbuffer) return;
-            transition_resource(backbuffer, D3D12_RESOURCE_STATE_PRESENT,
-                                D3D12_RESOURCE_STATE_RENDER_TARGET);
+            const UINT frame = m_context ? m_context->get_current_frame_index() : 0;
+            const D3D12_RESOURCE_STATES before =
+                m_context ? m_context->get_backbuffer_state(frame) : D3D12_RESOURCE_STATE_COMMON;
+            transition_resource(backbuffer, before, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            if (m_context) m_context->set_backbuffer_state(frame, D3D12_RESOURCE_STATE_RENDER_TARGET);
             if (clear_color) {
                 clear_render_target_view(rtv, clear_color);
             }
             set_render_targets(1, &rtv, FALSE, nullptr);
         }
 
-        // 渲染目标 PRESENT 归还（供 swapchain::present）
+        // 渲染目标 PRESENT 归还（供 swapchain::present），并更新跟踪状态
         void end_ui_render_pass(ID3D12Resource* backbuffer) {
             if (!backbuffer) return;
             transition_resource(backbuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
                                 D3D12_RESOURCE_STATE_PRESENT);
+            if (m_context) {
+                m_context->set_backbuffer_state(m_context->get_current_frame_index(),
+                                                D3D12_RESOURCE_STATE_PRESENT);
+            }
         }
 
         void set_blend_state(

@@ -4,6 +4,7 @@
 
 #include "../adapter/ui_window_adapter.h"
 #include "../backend/rhi/rhi_ui_context.h"
+#include "../core/font_manager.h"
 #include "../../../rhi/directx12/dx12_context.h"
 #include "../../../rhi/directx12/dx12_device.h"
 #include "../../../rhi/active_device.h"
@@ -109,6 +110,10 @@ namespace ui {
             m_ui_context->set_vsync(config.enable_vsync);
             m_ui_context->set_clear_color(config.clear_color);
             m_clear_color = config.clear_color;
+
+            // 关键修复：注入 font_manager 设备（与 SDL2 适配器对齐）。
+            // 缺失时控件 get_font() 恒为 nullptr ⇒ draw_text 退化为占位方块、字形不显示。
+            font_manager::instance().set_device(m_ui_context->get_device());
 
             m_initialized = true;
             print(MES::_inf, "<DX12_Window_Adapter> DirectX 12窗口适配器初始化成功（RHI-only 模式）");

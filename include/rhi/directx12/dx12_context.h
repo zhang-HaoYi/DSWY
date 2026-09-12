@@ -390,6 +390,18 @@ namespace directx12 {
             return m_render_targets[m_current_frame_index].Get();
         }
 
+        // ===== 回缓冲资源状态跟踪（UI 出图链路，官方样例模式）=====
+        // 记录驱动侧每个回缓冲的当前状态；begin/end_ui_render_pass 按此做
+        // 「跟踪态→RENDER_TARGET→PRESENT」显式转换并更新，首帧（COMMON）与
+        // 后续帧（PRESENT）自动适配，无需任何一次性预转换屏障。
+        D3D12_RESOURCE_STATES get_backbuffer_state(UINT frame_index) const {
+            if (frame_index < m_backbuffer_states.size()) return m_backbuffer_states[frame_index];
+            return D3D12_RESOURCE_STATE_COMMON;
+        }
+        void set_backbuffer_state(UINT frame_index, D3D12_RESOURCE_STATES state) {
+            if (frame_index < m_backbuffer_states.size()) m_backbuffer_states[frame_index] = state;
+        }
+
         D3D12_CPU_DESCRIPTOR_HANDLE get_current_rtv_handle() const {
             D3D12_CPU_DESCRIPTOR_HANDLE handle = m_rtv_heap->GetCPUDescriptorHandleForHeapStart();
             handle.ptr += m_current_frame_index * m_rtv_descriptor_size;
@@ -708,34 +720,11 @@ namespace directx12 {
                 rtv_handle.ptr += m_rtv_descriptor_size;
             }
 
-            // FLIP_DISCARD 回缓冲 GetBuffer 后初始状态为 COMMON；UI 渲染链路
-            // （begin_ui_render_pass）按 PRESENT→RENDER_TARGET 建模，故此处一次性
-            // 把全部回缓冲转到 PRESENT，建立与 Present 循环一致的状态机。
-            {
-                ComPtr<ID3D12CommandAllocator> allocator;
-                ComPtr<ID3D12GraphicsCommandList> cmd_list;
-                HRESULT hr = m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator));
-                if (FAILED(hr)) return false;
-                hr = m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&cmd_list));
-                if (FAILED(hr)) return false;
-
-                for (UINT i = 0; i < m_frame_count; i++) {
-                    D3D12_RESOURCE_BARRIER barrier = {};
-                    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    barrier.Transition.pResource = m_render_targets[i].Get();
-                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-                    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-                    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    cmd_list->ResourceBarrier(1, &barrier);
-                }
-                cmd_list->Close();
-
-                ID3D12CommandList* lists[] = { cmd_list.Get() };
-                m_command_queue->ExecuteCommandLists(1, lists);
-                if (!wait_for_gpu()) {
-                    print(MES::_war, "<DX12_Context> create_render_targets: 回缓冲转 PRESENT 等待超时");
-                }
-            }
+            // FLIP_DISCARD 回缓冲 GetBuffer 后初始状态为 COMMON。
+            // 不做任何显式屏障（显式转屏障曾在部分驱动上触发设备移除）；
+            // 由渲染链路按「跟踪状态 → RENDER_TARGET → PRESENT」逐帧转换，
+            // 状态记录在 m_backbuffer_states（初值 COMMON，与驱动实际状态一致）。
+            m_backbuffer_states.assign(m_frame_count, D3D12_RESOURCE_STATE_COMMON);
 
             return true;
         }
@@ -760,6 +749,8 @@ namespace directx12 {
         ComPtr<ID3D12DescriptorHeap> m_rtv_heap;
         ComPtr<ID3D12DescriptorHeap> m_dsv_heap;
         std::vector<ComPtr<ID3D12Resource>> m_render_targets;
+        // 回缓冲资源状态跟踪（与 m_render_targets 一一对应；UI 出图链路用）
+        std::vector<D3D12_RESOURCE_STATES> m_backbuffer_states;
 
         UINT m_rtv_descriptor_size = 0;
 
