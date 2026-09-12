@@ -24,6 +24,7 @@
 #include "rhi/compute_shader.h"
 #include "rhi/context.h"
 #include "rhi/backend_registry.h"
+#include "../../../message/print.hpp"
 #include "AI/neural_network/compute/compute_device.h"
 #include "AI/neural_network/gpu/gpu_tensor.h"
 
@@ -90,6 +91,7 @@ public:
     void shutdown() {
         dispatcher_.reset();
         device_.reset();
+        release_vram_monitor();
         if (context_) context_->shutdown();
         context_.reset();
         initialized_ = false;
@@ -121,6 +123,19 @@ public:
         return std::min(k_fallback, by_ssbo);
     }
 
+    // ── 显存监控（自旧分支 gpu 路径迁移；实现见 compute_context_vram.cpp）──
+    struct vram_info {
+        size_t total_bytes = 0;
+        size_t used_bytes = 0;
+    };
+    // 查询当前显存使用；仅 GL 后端可用（NVX 扩展 → DXGI 回退），失败返回 false
+    bool query_vram(vram_info& out);
+
+private:
+    // 释放显存监控器（GL 上下文关闭前调用，shutdown() 转发）
+    void release_vram_monitor();
+
+public:
     // ── 显存预算（大图保护，方案 1.4）──
     // 设置显存预算上限（字节）；<=0 表示不限制
     void set_memory_limit(size_t bytes) { memory_limit_ = bytes; }
@@ -152,7 +167,23 @@ public:
         auto buf = create_gpu_buffer(element_count * sizeof(float));
         if (!buf) {
             last_error_ = "GPU 缓冲分配失败（显存不足）";
+            // 大图切分保护诊断：失败时输出当前显存水位
+            vram_info vi;
+            if (query_vram(vi)) {
+                print(MES::_war, "<NN_Compute> GPU 缓冲分配失败: 请求 ",
+                      element_count * sizeof(float) / (1024 * 1024), "MB, 显存 ",
+                      vi.used_bytes / (1024 * 1024), "/", vi.total_bytes / (1024 * 1024), "MB");
+            }
             return false;
+        }
+        // 大缓冲分配记录（≥64MB，_log 级别：写盘、默认过滤）
+        if (element_count * sizeof(float) >= 64 * 1024 * 1024) {
+            vram_info vi;
+            if (query_vram(vi)) {
+                print(MES::_log, "<NN_Compute> 大缓冲分配 ",
+                      element_count * sizeof(float) / (1024 * 1024), "MB, 显存 ",
+                      vi.used_bytes / (1024 * 1024), "/", vi.total_bytes / (1024 * 1024), "MB");
+            }
         }
         gt.set_buffer(std::move(buf), element_count, layout);
         return true;
@@ -223,6 +254,7 @@ private:
     std::unique_ptr<rhi::compute_shader_dispatcher> dispatcher_;
     std::string last_error_;
     rhi::device_info limits_;   // 初始化时缓存的设备限制（大图切分保护）
+    void* vram_mon_ = nullptr;  // 显存监控器（gl_vram_monitor*，GPU 专属 TU 内管理）
     size_t memory_limit_ = 0;   // 0=不限制
     bool cpu_gpu_debug_ = false;
 };

@@ -509,9 +509,18 @@ namespace rhi {
                 if (!result.success) {
                     result.error_message = "GPU提交并等待失败";
                 } else {
-                    // 单算子同步后：推进提交序号并全量退役（非批处理路径保持池复用）
-                    if (on_pool_advance_) on_pool_advance_();
-                    if (on_pool_retire_all_) on_pool_retire_all_();
+                    // 取走后端（GL）记录的错误细节：dispatch 组数越界 / 描述符绑定失败等
+                    // 在此回填到 result.error_message（后端无记录时保持原成功语义不变）
+                    std::string backend_error = cmd_buffer->take_last_error();
+                    if (!backend_error.empty()) {
+                        result.success = false;
+                        result.error_message = backend_error;
+                        print(MES::_err, "<ComputeDispatcher> " + result.error_message);
+                    } else {
+                        // 单算子同步后：推进提交序号并全量退役（非批处理路径保持池复用）
+                        if (on_pool_advance_) on_pool_advance_();
+                        if (on_pool_retire_all_) on_pool_retire_all_();
+                    }
                 }
 
                 // 单算子路径统一失效描述符集缓存：
@@ -694,13 +703,19 @@ namespace rhi {
                 return result;
             }
 
-            // 队列消费（同步训练模型：调用线程即队列消费线程），批尾统一同步一次
+            // 队列消费（同步训练模型：调用线程即队列消费线程），批尾统一同步一次；
+            // consume_batch 会取走批内各 dispatch/绑定阶段记录的后端错误细节
             bool executed = true;
+            std::string batch_error;
             while (auto b = batch_queue_.try_dequeue()) {
-                if (!consume_batch(*b)) executed = false;
+                std::string error_detail;
+                if (!consume_batch(*b, &error_detail)) {
+                    executed = false;
+                    if (batch_error.empty()) batch_error = error_detail;
+                }
             }
             if (!executed) {
-                result.error_message = "批次执行失败";
+                result.error_message = batch_error.empty() ? "批次执行失败" : batch_error;
             }
 
             // 批尾退役联动：本批释放的缓冲（提交序号-1 及以前）已确认完成，可安全复用
@@ -731,7 +746,8 @@ namespace rhi {
 
         // 队列消费线程执行批次：逐条执行 custom 命令（GL 立即模式，实际调用即执行），
         // 批尾调用 submit_and_wait 统一同步（GL 后端 = 一次 glFinish）
-        bool consume_batch(const command_batch& batch) {
+        // error_out 非空时取走后端（GL）记录的错误细节（多个 dispatch 的记录分号拼接累积）
+        bool consume_batch(const command_batch& batch, std::string* error_out = nullptr) {
             if (!batch_cmd_buffer_) return false;
             for (const auto& cmd : batch.commands) {
                 if (cmd.type == command_type::custom && cmd.custom_executor) {
@@ -742,7 +758,12 @@ namespace rhi {
             // GL: end() 是空操作（立即模式无录制状态）
             batch_cmd_buffer_->end();
             // 批尾一次同步：GL 后端 glFinish / DX12 fence 等待
-            return batch_cmd_buffer_->submit_and_wait();
+            bool ok = batch_cmd_buffer_->submit_and_wait();
+            // 批尾取走后端错误细节：非空说明批内存在 GL 错误，判定本批失败
+            if (error_out) {
+                *error_out = batch_cmd_buffer_->take_last_error();
+            }
+            return ok && (!error_out || error_out->empty());
         }
 
         // dispatch 前确保描述符集就绪：缓存命中复用，未命中分配 + 写入全部 pending 绑定

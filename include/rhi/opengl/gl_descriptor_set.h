@@ -3,6 +3,7 @@
 #include "../descriptor_set.h"
 #include "gl_resources.h"
 #include "gl_shader.h"
+#include "gl_utils.h"
 #include "../../message/print.hpp"
 #include "glew_init.h"
 #include <memory>
@@ -142,21 +143,33 @@ namespace opengl {
                 switch (data.type) {
                     case descriptor_type::uniform_buffer:
                         if (data.buffer) {
-                            // 镜像命中（同绑定点已绑同一缓冲）则跳过重复 bind
-                            if (!gl_bind_cached(gl_bind_kind_uniform_buffer, binding, data.buffer->get_gl_buffer())) {
-                                glBindBufferBase(GL_UNIFORM_BUFFER, binding, data.buffer->get_gl_buffer());
+                            // 绑定前置校验（纯 C++ 检查，不新增 GL 调用）；失败细节写入错误状态
+                            // 并随 dispatch 结果传播到上层 error_message（成功路径行为不变）
+                            if (validate_buffer_binding("UBO", binding, data.buffer,
+                                                        GL_MAX_UNIFORM_BUFFER_BINDINGS)) {
+                                // 镜像命中（同绑定点已绑同一缓冲）则跳过重复 bind
+                                if (!gl_bind_cached(gl_bind_kind_uniform_buffer, binding, data.buffer->get_gl_buffer())) {
+                                    glBindBufferBase(GL_UNIFORM_BUFFER, binding, data.buffer->get_gl_buffer());
+                                }
                             }
                         } else {
+                            gl_record_error_text("bind UBO binding=" + std::to_string(binding) +
+                                                 " 失败: buffer=NULL");
                             print(MES::_war, "<GL_DescSet> bind UBO binding={} buffer=NULL!", binding);
                         }
                         break;
-                        
+
                     case descriptor_type::storage_buffer:
                         if (data.buffer) {
-                            if (!gl_bind_cached(gl_bind_kind_storage_buffer, binding, data.buffer->get_gl_buffer())) {
-                                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, data.buffer->get_gl_buffer());
+                            if (validate_buffer_binding("SSBO", binding, data.buffer,
+                                                        GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS)) {
+                                if (!gl_bind_cached(gl_bind_kind_storage_buffer, binding, data.buffer->get_gl_buffer())) {
+                                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, data.buffer->get_gl_buffer());
+                                }
                             }
                         } else {
+                            gl_record_error_text("bind SSBO binding=" + std::to_string(binding) +
+                                                 " 失败: buffer=NULL");
                             print(MES::_war, "<GL_DescSet> bind SSBO binding={} buffer=NULL!", binding);
                         }
                         break;
@@ -199,11 +212,15 @@ namespace opengl {
             if (location >= 0) {
                 GLuint block_index = glGetUniformBlockIndex(program, name.c_str());
                 if (block_index != GL_INVALID_INDEX) {
-                    glUniformBlockBinding(program, block_index, m_next_binding);
-                    if (!gl_bind_cached(gl_bind_kind_uniform_buffer, m_next_binding, buffer->get_gl_buffer())) {
-                        glBindBufferBase(GL_UNIFORM_BUFFER, m_next_binding, buffer->get_gl_buffer());
+                    // 绑定前置校验：失败细节写入错误状态并随 dispatch 结果传播
+                    if (validate_buffer_binding("UBO", m_next_binding, buffer,
+                                                GL_MAX_UNIFORM_BUFFER_BINDINGS)) {
+                        glUniformBlockBinding(program, block_index, m_next_binding);
+                        if (!gl_bind_cached(gl_bind_kind_uniform_buffer, m_next_binding, buffer->get_gl_buffer())) {
+                            glBindBufferBase(GL_UNIFORM_BUFFER, m_next_binding, buffer->get_gl_buffer());
+                        }
+                        m_next_binding++;
                     }
-                    m_next_binding++;
                 }
             }
         }
@@ -229,15 +246,54 @@ namespace opengl {
         void bind_storage_buffer(const std::string& name, gl_buffer* buffer, GLuint program) {
             GLuint block_index = glGetProgramResourceIndex(program, GL_SHADER_STORAGE_BLOCK, name.c_str());
             if (block_index != GL_INVALID_INDEX) {
-                glShaderStorageBlockBinding(program, block_index, m_next_ssbo_binding);
-                if (!gl_bind_cached(gl_bind_kind_storage_buffer, m_next_ssbo_binding, buffer->get_gl_buffer())) {
-                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, m_next_ssbo_binding, buffer->get_gl_buffer());
+                // 绑定前置校验：失败细节写入错误状态并随 dispatch 结果传播
+                if (validate_buffer_binding("SSBO", m_next_ssbo_binding, buffer,
+                                            GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS)) {
+                    glShaderStorageBlockBinding(program, block_index, m_next_ssbo_binding);
+                    if (!gl_bind_cached(gl_bind_kind_storage_buffer, m_next_ssbo_binding, buffer->get_gl_buffer())) {
+                        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, m_next_ssbo_binding, buffer->get_gl_buffer());
+                    }
+                    m_next_ssbo_binding++;
                 }
-                m_next_ssbo_binding++;
             }
         }
-        
+
     private:
+        // 查询 GL 缓冲绑定点上限（进程内缓存一次，避免热路径反复 glGetIntegerv）
+        static uint32_t query_max_buffer_bindings(GLenum pname) {
+            static std::unordered_map<GLenum, uint32_t> cache;
+            auto it = cache.find(pname);
+            if (it == cache.end()) {
+                GLint value = 0;
+                glGetIntegerv(pname, &value);
+                it = cache.emplace(pname, value > 0 ? static_cast<uint32_t>(value) : 0).first;
+            }
+            return it->second;
+        }
+
+        // 缓冲绑定前置校验：GL缓冲ID=0 / 缓冲大小=0 / 绑定点超上限均视为失败，
+        // 返回 false 并把「绑定点 + 缓冲字节数 + 原因」写入线程局部错误状态
+        // （由 gl_command_buffer::take_last_error 取走，随 dispatch 结果传播到上层）
+        static bool validate_buffer_binding(const char* kind, uint32_t binding,
+                                            const gl_buffer* buffer, GLenum max_binding_pname) {
+            std::string problem;
+            if (buffer->get_gl_buffer() == 0) {
+                problem = "GL缓冲区ID=0";
+            } else if (buffer->get_size() == 0) {
+                problem = "缓冲区大小=0字节";
+            } else if (binding >= query_max_buffer_bindings(max_binding_pname)) {
+                problem = "绑定点超过 GL 上限=" +
+                          std::to_string(query_max_buffer_bindings(max_binding_pname));
+            }
+            if (problem.empty()) {
+                return true;
+            }
+            gl_record_error_text(std::string("bind ") + kind + " binding=" + std::to_string(binding) +
+                                 " 失败: " + problem +
+                                 "；缓冲区大小=" + std::to_string(buffer->get_size()) + "字节");
+            return false;
+        }
+
         struct binding_data {
             descriptor_type type;
             uint32_t binding;

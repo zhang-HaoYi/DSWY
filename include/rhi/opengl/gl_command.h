@@ -141,15 +141,31 @@ namespace opengl {
         }
 
         void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) override {
-            // DEBUG: dispatch 前检查 GL 状态
+            const std::string dims_text = "(" + std::to_string(group_count_x) + "," +
+                                          std::to_string(group_count_y) + "," +
+                                          std::to_string(group_count_z) + ")";
+            // DEBUG: dispatch 前检查 GL 状态——GL 错误会滞留到下一次 glGetError，
+            // 此处消费掉绑定阶段等产生的遗留错误并转译记录（保留原有打印）
             GLenum err = glGetError();
             if (err != GL_NO_ERROR) {
+                gl_record_error_text("glDispatchCompute" + dims_text + " 前检测到遗留 GL 错误: " + gl_error_string(err));
                 print(MES::_war, "<GL_CmdBuf> dispatch前 GL error: 0x{:04X}", err);
             }
             print(MES::_log, "<GL_CmdBuf> glDispatchCompute({},{},{})", group_count_x, group_count_y, group_count_z);
             glDispatchCompute(group_count_x, group_count_y, group_count_z);
             err = glGetError();
             if (err != GL_NO_ERROR) {
+                // 仅错误路径查询各维最大工作组数，辅助定位 0x0501（组数越界）类错误
+                GLint max_groups[3] = {0, 0, 0};
+                glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 0, &max_groups[0]);
+                glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 1, &max_groups[1]);
+                glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 2, &max_groups[2]);
+                // 错误码 + 组数 + 各维上限写入线程局部错误状态，
+                // 经 take_last_error 传递到 compute_shader_dispatcher 的 result.error_message
+                gl_record_error_text("glDispatchCompute" + dims_text + " 失败: " + gl_error_string(err) +
+                                     "；各维工作组数上限: x=" + std::to_string(max_groups[0]) +
+                                     " y=" + std::to_string(max_groups[1]) +
+                                     " z=" + std::to_string(max_groups[2]));
                 print(MES::_err, "<GL_CmdBuf> dispatch后 GL error: 0x{:04X}", err);
             }
         }
@@ -518,6 +534,11 @@ namespace opengl {
         bool submit_and_wait() override {
             glFinish();
             return true;
+        }
+
+        // 取走并清空本线程 GL 后端记录的错误细节（dispatch 组数/绑定失败等，详见 gl_utils.h）
+        std::string take_last_error() override {
+            return gl_take_error_text();
         }
 
     private:

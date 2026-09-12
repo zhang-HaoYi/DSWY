@@ -2,6 +2,7 @@
 
 #include "types.h"
 #include <memory>
+#include <string>
 
 namespace rhi {
 
@@ -206,6 +207,11 @@ namespace rhi {
         // OpenGL: glFinish()
         // DX12:   ExecuteCommandLists + fence wait
         virtual bool submit_and_wait() = 0;
+
+        // 取走并清空后端记录的最近错误描述（如 GL 错误码 + 组数/绑定点/缓冲字节数等上下文细节）
+        // 默认无记录（返回空串）；GL 后端覆写，用于把 dispatch/绑定阶段的错误细节
+        // 传递给 compute_shader_dispatcher 的 result.error_message（DX12 挂起，暂用默认实现）
+        virtual std::string take_last_error() { return {}; }
 
         // 复制命令
         virtual void copy_buffer(const buffer& src, const buffer& dst, size_t size) = 0;

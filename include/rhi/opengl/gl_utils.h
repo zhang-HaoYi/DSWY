@@ -4,6 +4,8 @@
 #include "glew_init.h"
 #include <string>
 #include <unordered_map>
+#include <cstdio>
+#include <utility>
 
 namespace rhi {
 namespace opengl {
@@ -397,6 +399,86 @@ namespace opengl {
             }
         }
     };
+
+    // ==================== GL 错误转译与传递工具（header-only） ====================
+
+    // GL 错误码 → 短名（如 "GL_INVALID_VALUE"）
+    inline const char* gl_error_name(GLenum error) {
+        switch (error) {
+            case GL_INVALID_ENUM:                   return "GL_INVALID_ENUM";
+            case GL_INVALID_VALUE:                  return "GL_INVALID_VALUE";
+            case GL_INVALID_OPERATION:              return "GL_INVALID_OPERATION";
+            case GL_STACK_OVERFLOW:                 return "GL_STACK_OVERFLOW";
+            case GL_STACK_UNDERFLOW:                return "GL_STACK_UNDERFLOW";
+            case GL_OUT_OF_MEMORY:                  return "GL_OUT_OF_MEMORY";
+            case GL_INVALID_FRAMEBUFFER_OPERATION:  return "GL_INVALID_FRAMEBUFFER_OPERATION";
+#ifdef GL_CONTEXT_LOST
+            case GL_CONTEXT_LOST:                   return "GL_CONTEXT_LOST";
+#endif
+            default: return "未知GL错误";
+        }
+    }
+
+    // GL 错误码 → 完整描述："0x0501 GL_INVALID_VALUE（常见原因: ...）"
+    inline std::string gl_error_string(GLenum error) {
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "0x%04X", static_cast<unsigned>(error));
+        std::string text = std::string(hex) + " " + gl_error_name(error);
+        switch (error) {
+            case GL_INVALID_ENUM:
+                text += "（常见原因: 传入非法枚举值）";
+                break;
+            case GL_INVALID_VALUE:
+                text += "（常见原因: 数值参数越界——dispatch 组数超 GL_MAX_COMPUTE_WORK_GROUP_COUNT、"
+                        "绑定点索引越界、缓冲区 ID=0 或大小=0、offset 不对齐）";
+                break;
+            case GL_INVALID_OPERATION:
+                text += "（常见原因: 当前状态不允许该操作——绑定已删除的缓冲对象、"
+                        "描述符与着色器接口不匹配、程序未就绪）";
+                break;
+            case GL_OUT_OF_MEMORY:
+                text += "（常见原因: 显存不足）";
+                break;
+            case GL_INVALID_FRAMEBUFFER_OPERATION:
+                text += "（常见原因: 帧缓冲不完整）";
+                break;
+#ifdef GL_CONTEXT_LOST
+            case GL_CONTEXT_LOST:
+                text += "（常见原因: GL 上下文丢失）";
+                break;
+#endif
+            default:
+                break;
+        }
+        return text;
+    }
+
+    // 线程局部 GL 错误暂存区：GL 后端各处（dispatch / 描述符绑定）将
+    // 「错误码 + 组数/绑定点/缓冲字节数等上下文细节」写入此处，由
+    // gl_command_buffer::take_last_error() 取走并清空，再经
+    // compute_shader_dispatcher::dispatch 的返回链传递到上层 result.error_message。
+    // 线程局部保证 UI / 训练等多线程各自的错误互不串扰。
+    inline std::string& gl_thread_error_text() {
+        static thread_local std::string text;
+        return text;
+    }
+
+    // 追加一条错误描述（分号拼接，拍平存储避免跨 dispatch 嵌套增长）
+    inline void gl_record_error_text(const std::string& message) {
+        auto& text = gl_thread_error_text();
+        if (!text.empty()) {
+            text += "; ";
+        }
+        text += message;
+    }
+
+    // 取走并清空错误描述（无记录返回空串）
+    inline std::string gl_take_error_text() {
+        auto& text = gl_thread_error_text();
+        std::string taken = std::move(text);
+        text.clear();
+        return taken;
+    }
 
 } // namespace opengl
 } // namespace rhi

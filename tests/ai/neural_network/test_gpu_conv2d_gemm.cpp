@@ -231,6 +231,69 @@ DEBUG_TEST_F(gpu_conv2d_gemm_fixture, medium_input_below_threshold) {
 }
 
 // ============================================================================
+// Test 7: YOLOv8 首层大图复现（B=16, 640x640, S=2）—— 大图切分保护回归
+//
+// 模拟 train_yolov8 batch=16 训练首层：IC=3, OC=16, K=3, S=2, P=1
+// col 全量大小 = R*S_total = 27*16*320*320 ≈ 1.7GB（修复前全量分配必炸）
+// 切分后 col 单块 = R*tile_max ≈ 27*(16M/27) ≈ 64MB，循环复用
+// 验证：GPU 前向成功 + 与 B=1 CPU 前向抽样对拍一致
+// ============================================================================
+DEBUG_TEST_F(gpu_conv2d_gemm_fixture, yolo_first_layer_batch16_tile) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    operators::Conv2dOperator op(3, 16, 3, 2, 1);  // IC=3, OC=16, K=3, S=2, P=1
+    std::mt19937 rng(1024);
+    op.init_params(rng);
+
+    // GPU 大图前向：B=16, 640x640 → out [16,16,320,320] ≈ 419MB
+    auto in = make_input({16, 3, 640, 640}, 2048);
+    gpu::ComputeInput ci = gpu::ComputeInput::from_cpu(in, LayoutKind::image);
+    op.set_compute_device(compute::compute_device::RHI);
+    auto gpu_r = op.forward_device(ci);
+    DEBUG_EXPECT_TRUE(gpu_r.ok());
+    if (!gpu_r.ok()) {
+        std::cout << "[FAIL] GPU forward 失败: " << gpu_r.message() << std::endl;
+        return;
+    }
+
+    auto gt = gpu_r.value().gpu.share_buffer();
+    DEBUG_EXPECT_TRUE(ctx.download_from_gpu(gt));
+    auto& gpu_out = gt.host_data();
+
+    // 抽样对拍：B=1 CPU 前向（同一算子同权重），与批输出第 0 张与最后一张对比
+    op.set_compute_device(compute::compute_device::CPU);
+    auto one = make_input({1, 3, 640, 640}, 2048);   // 与批内第 0 张同种子
+    auto cpu_r = op.forward(one);
+    DEBUG_EXPECT_TRUE(cpu_r.ok());
+    if (!cpu_r.ok()) return;
+
+    float max_diff = 0.0f;
+    const size_t plane = 16 * 320 * 320;        // 单样本输出元素数
+    for (size_t i = 0; i < cpu_r.value().size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(gpu_out[i] - cpu_r.value().data()[i]));
+    }
+    // 最后一张（批内第 15 张）：从批输入中切出该样本构造 B=1 输入，保证数据一致
+    const size_t in_plane = 3 * 640 * 640;
+    Tensor one_last({1, 3, 640, 640});
+    std::copy(in.data() + 15 * in_plane, in.data() + 16 * in_plane, one_last.data());
+    auto cpu_last = op.forward(one_last);
+    DEBUG_EXPECT_TRUE(cpu_last.ok());
+    if (cpu_last.ok()) {
+        for (size_t i = 0; i < cpu_last.value().size(); ++i) {
+            max_diff = std::max(max_diff,
+                std::fabs(gpu_out[15 * plane + i] - cpu_last.value().data()[i]));
+        }
+    }
+    std::cout << "[Yolo first layer B=16 640x640] max_diff=" << max_diff << std::endl;
+    DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
+}
+
+// ============================================================================
 // 入口
 // ============================================================================
 int main(int argc, char** argv) {
