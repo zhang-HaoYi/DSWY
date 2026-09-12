@@ -2,8 +2,24 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.19
+**最新版本**: 1.14.20
 **更新日期**: 2026-09-12
+
+---
+
+## [1.14.20] - 2026-09-12
+
+### 🎨 Window UI：内置 canvas 控件 + sw_framebuffer 公共工具
+
+- **新增内置 `canvas` 控件**（`include/UI/Window/control/canvas.h`）：调用者自行绘制的空白画布，纯回调设计（无虚基类）；`control_type` 枚举新增 `canvas`（位于 `custom` 前），`scene` 的 `ensure_builtin_controls` 自动注册工厂；`control_type::custom` 标记为「实验槽位」（单槽位谁注册谁独占，新代码改用 canvas）
+- **两种绘制模式（同实例互斥，software 优先并 `_war` 告警）**：
+  - 模式 A：`set_paint(fn(ui_renderer*, rect, float))` renderer 直通零开销
+  - 模式 B：`enable_software_buffer()` + `set_software_paint(fn(sw_framebuffer&, rect, float))`，canvas 托管纹理生命周期（仅尺寸变化重建 + 脏标记上传）
+- **钩子**：`set_on_event` / `set_on_attach`（首帧 render 触发一次）/ `set_on_resize`（content 变化，软模式已自动重建缓冲）；`set_device` 缺省从 `font_manager` 取
+- **新增公共工具 `ui::sw_framebuffer`**（`include/UI/Window/control/sw_framebuffer.h`）：纯 CPU RGBA 帧缓冲 + 基础绘图原语（clear/blend/add/line/disc/ring），提炼自 examples/大庚剑阵
+- **语义约定**：rect 均为逻辑像素（与 ui_renderer 同坐标系）；framebuffer 尺寸=content 尺寸 1:1；上屏走标准 alpha 混合；布局建议显式 size 或 stretch（无 size 且父容器 shrink-to-fit 会塌缩为 0）；canvas 不持有回调捕获对象所有权（悬垂由调用者负责）
+- **examples/大庚剑阵重构**：删除文件私有 sw_framebuffer 与 custom 工厂注册；`sword_canvas` 控件类改为普通逻辑类 `sword_painter`（update/render 保留）；改挂两个内置 canvas——动画层模式 B、HUD 文字层模式 A（文字无法进 framebuffer 且两模式互斥，分设两 canvas，后挂在上层）；主循环 `wm.update(dt)` 后调 `painter.update(dt)`
+- ✅ **验证**：SDL2 与 GL（`--gl`）两模式均冒烟通过；手册新增 canvas 章节（`docs/开发手册/ui/window_ui/05_api_builtin_controls.md`）
 
 ---
 

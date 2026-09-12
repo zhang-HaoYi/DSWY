@@ -1,6 +1,6 @@
 # Window UI 模块开发手册
 
-> **版本**: v4.11.2 | **最后更新**: 2026-09-12 | **状态**: 生产就绪
+> **版本**: v4.11.3 | **最后更新**: 2026-09-12 | **状态**: 生产就绪
 
 ## 概述
 
@@ -221,6 +221,7 @@ while (running) {
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
+| **v4.11.3** | 2026-09-12 | **内置 `canvas` 控件 + `sw_framebuffer` 公共工具**：新增 `control/canvas.h`（`control_type::canvas` 位于 `custom` 前，scene 自动注册工厂；`custom` 标记为「实验槽位」）——纯回调无虚基类，两模式同实例互斥（software 优先 `_war` 告警）：模式 A `set_paint(ui_renderer*, rect, float)` 直通零开销、模式 B `enable_software_buffer()` + `set_software_paint(sw_framebuffer&, rect, float)` canvas 托管纹理生命周期（仅尺寸变化重建+脏标记上传）；钩子 set_on_event/set_on_attach/set_on_resize，set_device 缺省从 font_manager 取；语义约定四条（rect 逻辑像素 / framebuffer=content 1:1 / 标准 alpha 混合 / 显式 size 或 stretch + 回调悬垂由调用者负责）；新增 `control/sw_framebuffer.h`（纯 CPU RGBA + 绘图原语）；examples/大庚剑阵改用双内置 canvas（动画层 B + HUD 文字层 A），sword_canvas 改普通类 sword_painter；05 章手册新增 canvas 章节；SDL2 与 GL 冒烟通过 |
 | **v4.11.2** | 2026-09-12 | **render_backend 分发 + 平台适配器工厂钩子**：`ui_config`（core/ui_types.h）/`frameless_spec`（declarative/frameless_window.h）新增 `render_backend`（`ui_backend_type`，缺省 sdl2），`make_ui_config` 直映；`window_manager` 新增 `set_platform_adapter_factory()/has_platform_adapter_factory()`——create_window 按 render_backend 分发，SDL2 为内置缺省路径，opengl/directx12 等由后端模块注册工厂后启用，未注册时告警回退 SDL2（解耦 ui_core 与 GLEW/HLSL 实现）；`ui_rhi` 静态注册器注册 opengl 适配器工厂，`opengl_window_adapter::shutdown` 补齐 owns_window=true 销毁原生窗口语义；examples/大庚剑阵 `--gl`/`--opengl` 切 GL 后端（WHOLE_ARCHIVE 链接 mylib_ui_rhi）；06 章手册补充 render_backend 分发机制、工厂钩子与 frameless_spec 用法 |
 | **v4.11.1** | 2026-09-12 | **GL/RHI 窗口缩放响应 + 文本基线修复**：`rhi_ui_context::set_size` 由头文件内联改 cpp 实现——外部 SDL 窗口存在时同步 `SDL_SetWindowSize`，尺寸实际变化回投 `SDL_WINDOWEVENT_RESIZED` → window_manager 路由 → `window_context::on_resize` → 场景重排（对齐 SDL2 后端，修复自绘标题栏边缘拖拽缩放只改投影、OS 窗口不动）；`rhi_ui_renderer::draw_text` 标准/SDF 路径统一 `y = p.y + ascent`（p 为文本顶部）修复 GL 文本整体上飘；06 章手册补充 `set_size` SDL 同步语义与 `draw_text` 基线定位约定；根目录新增 `DX12_已知缺损问题.md` |
 | **v4.11.0** | 2026-09-11 | **DX12 UI 出图链路接通（里程碑A）+ demo 重构**：DX12 从 RHI-only 不出图到真正渲染 UI——反射式图形根签名（VS+PS 合并反射→根常量 b0 + SRV 表 t0 + 静态采样器 s0）、输入布局按 VS 反射语义匹配、`dx12_texture` 懒建 SRV + 真实 `upload_data()`、回缓冲 COMMON→PRESENT 状态机、`begin/end_ui_render_pass`、`rhi_ui_renderer` 全面守卫裸 GL + DX 批次纹理去 GL 化 + `flush_batch_rhi` 接通 DX 录制、字体图集纹理路径仅 DX12 启用（GL 行为逐行等价不变）。`window_ui_demo`：命令行参数/非阻塞菜单选后端、删 SEH 兜底、交互主循环（ESC/关窗退出）。**遗留**：DX12 下 SDF 圆角矩形/SDF 文本降级几何三角化；scissor 仅维护栈未下发；每批次 submit_and_wait（正确性优先）；图集增长旧句柄可能悬空（回退白纹理不崩溃） |

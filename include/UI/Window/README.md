@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.11.4 · **最后更新**: 2026-09-12
+**版本**: v3.11.5 · **最后更新**: 2026-09-12
 
 ---
 
@@ -15,7 +15,7 @@ WindowUI 是 My_lib 的跨平台窗口 GUI 子系统，采用四层架构：
     ↓
 核心抽象: ui_renderer / ui_context / ui_event / ui_types
     ↓
-控件体系: control_base → 24 种内置控件
+控件体系: control_base → 25 种内置控件
     ↓
 主题系统: theme_manager + theme_palette + window_theme (Fluent / Material)
 ```
@@ -53,6 +53,8 @@ include/UI/Window/
 │   ├── base.h               ← 控件基类 control_base
 │   ├── model.h              ← 控件模型 + 工厂注册表 factory_registry
 │   ├── text_input.h         ← 文本输入框控件 (v3.0 重写继承 control_base)
+│   ├── canvas.h             ← canvas 画布控件 (v3.11.5: renderer 直通/软件帧缓冲两模式互斥，纯回调无虚基类)
+│   ├── sw_framebuffer.h     ← 软件帧缓冲公共工具 (v3.11.5: 纯 CPU RGBA + 绘图原语，供 canvas 模式 B 复用)
 │   ├── clipboard.h          ← 跨平台剪贴板操作
 │   ├── file_dialog.h        ← 跨平台文件对话框
 │   │
@@ -191,6 +193,7 @@ struct rect {
 | `markdown_renderer` | ✅ 已实现 | `model/markdown_renderer.h` |
 | `code_renderer` | ✅ 已实现 | `model/code_renderer.h` |
 | `console_output` | ✅ 已实现 | `model/console_output.h` |
+| `canvas` | ✅ 已实现 | `control/canvas.h` (v3.11.5) |
 
 ---
 
@@ -508,6 +511,15 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.11.5 (2026-09-12)**：内置 `canvas` 控件 + `sw_framebuffer` 公共工具
+  - 新增 `control/canvas.h`：调用者自行绘制的空白画布，**纯回调设计（无虚基类）**；`control_type` 枚举新增 `canvas`（位于 `custom` 前），`scene::ensure_builtin_controls` 自动注册工厂；`control_type::custom` 标记为「实验槽位」（单槽位谁注册谁独占，新代码改用 canvas）
+  - **两种绘制模式（同实例互斥，software 优先并 `_war` 告警）**：模式 A `set_paint(fn(ui_renderer*, rect, float))` renderer 直通零开销；模式 B `enable_software_buffer()` + `set_software_paint(fn(sw_framebuffer&, rect, float))`，canvas 托管纹理生命周期（仅尺寸变化重建 + 脏标记才 upload；`set_continuous(false)` 关闭每帧自动置脏）
+  - 新增 `control/sw_framebuffer.h`（`ui::sw_framebuffer`）：纯 CPU RGBA 帧缓冲 + 基础绘图原语（clear/blend/add/line/disc/ring），提炼自 examples/大庚剑阵
+  - 钩子：`set_on_event` / `set_on_attach`（首帧 render 触发一次）/ `set_on_resize`（content 变化，软模式已自动重建缓冲）；`set_device` 缺省从 `font_manager` 取
+  - 语义约定：rect 均为逻辑像素（与 ui_renderer 同坐标系）；framebuffer 尺寸=content 尺寸 1:1；上屏走 `draw_texture` 标准 alpha 混合；布局建议显式 size 或 stretch（无 size 且父容器 shrink-to-fit 会塌缩为 0）；canvas 不持有回调捕获对象所有权（悬垂由调用者负责）
+  - examples/大庚剑阵重构：删除文件私有 sw_framebuffer 与 custom 工厂注册；`sword_canvas` 控件类改为普通逻辑类 `sword_painter`（update/render 保留）；改挂两个内置 canvas——动画层模式 B、HUD 文字层模式 A（文字无法进 framebuffer 且两模式互斥，后挂在上层）；主循环 `wm.update(dt)` 后调 `painter.update(dt)`；SDL2 与 GL（`--gl`）两模式冒烟通过
+  - 手册：`docs/开发手册/ui/window_ui/05_api_builtin_controls.md` 新增 canvas 章节
 
 - **v3.11.4 (2026-09-12)**：render_backend 分发 + 平台适配器工厂钩子
   - `ui_config`（`core/ui_types.h`）与 `frameless_spec`（`declarative/frameless_window.h`）新增 `render_backend` 字段（`ui_backend_type`，缺省 `sdl2` 保持历史行为），`make_ui_config` 直映

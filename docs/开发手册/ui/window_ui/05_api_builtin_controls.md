@@ -33,9 +33,10 @@
 | **tree_view** | `model/tree_view.h` | ~870 | ✅ | - | - | **树形视图（多级节点+展开折叠+键盘导航+搜索过滤）** |
 | **dock_system** | `model/dock_system.h` | ~500 | ✅ | ✅ | ✅ | **Dock停靠系统（可拖拽面板/4方向停靠/浮动窗口）** |
 | **dock_layout** | `model/dock_layout.h` | ~300 | - | - | - | **布局持久化（JSON格式存储/恢复/自动保存/多方案）** |
+| **canvas** | `control/canvas.h` | ~220 | - | - | - | **画布控件（v4.11.3 新增：renderer 直通/软件帧缓冲两模式互斥，纯回调无虚基类）** |
 
 > ¹ 标记的控件与上一行同文件：`status_bar` 定义于 `toolbar.h`，`i18n_button` 定义于 `i18n_label.h`。
-> 物理文件总数 24 个，控件类总数 27 个。
+> 物理文件总数 25 个，控件类总数 28 个。
 
 ## 2. text_editor（文本编辑器）
 
@@ -929,6 +930,88 @@ tree->set_on_node_select([](int id) {
 | Home/End | 跳转到首/末节点 |
 | Space | 切换展开/折叠 |
 | Enter | 触发选中回调 |
+
+---
+
+## 16. canvas（画布控件）
+
+> **v4.11.3 / 1.14.20 新增**：调用者自行绘制的空白画布（`control/canvas.h`），配套公共软件帧缓冲工具 `ui::sw_framebuffer`（`control/sw_framebuffer.h`）。
+> **纯回调设计（无虚基类）**：业务逻辑留在调用者自己的类里，canvas 只收 `std::function`。
+> **参考实现**：`examples/大庚剑阵`（普通逻辑类 `sword_painter` + 双 canvas 分层）。
+
+### 两种绘制模式（同实例互斥，software 优先）
+
+| 模式 | 启用方式 | 回调签名 | 特点 |
+|------|----------|----------|------|
+| **A：renderer 直通** | `set_paint(fn)` | `void(ui_renderer*, const rect& content, float dt)` | 零纹理开销，每帧直接用 renderer 画（可用字体管线画文字） |
+| **B：软件帧缓冲** | `enable_software_buffer()` + `set_software_paint(fn)` | `void(sw_framebuffer& fb, const rect& content, float dt)` | canvas 托管 `sw_framebuffer` + `ui_texture` 生命周期，**仅尺寸变化重建纹理 + 脏标记才上传** |
+
+**互斥语义**：同实例同时设置两个 paint 时输出 `_war` 告警，software 优先（模式 A 回调被忽略/清除）。
+文字绘制无法进 framebuffer（需走 `ui_renderer` 字体管线），且两模式互斥——需要自绘 + 文字混合时**拆成两个 canvas 叠放**（后挂载的在上层）。
+
+### 模式 A 示例（renderer 直通，可画文字）
+
+```cpp
+#include <UI/Window/control/canvas.h>
+
+auto hud = model::create<ui::control::canvas>();
+hud->set_size(400, 80);
+hud->set_paint([](ui_renderer* r, const ui::rect& rc, float dt) {
+    r->draw_rect(rc, color::from_hex(0xCC000000));      // 半透明底
+    r->draw_text({rc.x + 12, rc.y + 12}, "HP 87/100", color::white());
+});
+scene.add_control_model(hud);
+```
+
+### 模式 B 示例（软件帧缓冲）
+
+```cpp
+auto cv = model::create<ui::control::canvas>();
+cv->set_size(640, 640);
+cv->enable_software_buffer();                            // 先启用再设回调
+cv->set_software_paint([](ui::sw_framebuffer& fb, const ui::rect& rc, float dt) {
+    fb.clear(8, 10, 16);                                 // 不透明背景 = 整块覆盖
+    fb.line_add(x0, y0, x1, y1, 180, 220, 255, 200);     // 加色直线（光效）
+    fb.disc_add(cx, cy, 24, 255, 240, 180, 220);         // 加色实心圆（光晕）
+});
+scene.add_control_model(cv);
+```
+
+- 动画画布默认**每帧自动置脏**（software 模式）；静态内容 `set_continuous(false)`，之后仅在调 `mark_dirty()` 时重传纹理
+- 尺寸变化时 canvas 自动重建缓冲与纹理，无需手动干预（`rebuild_now()` 供特殊场景强制刷新）
+
+### 钩子与设备注入
+
+```cpp
+void set_on_event(event_fn);    // bool(canvas*, ui_event&)，返回 true 表示消费（阻止默认处理）
+void set_on_attach(attach_fn);  // 首帧 render 触发一次（挂到 scene 后自然发生），可缓存字体/初始状态
+void set_on_resize(resize_fn);  // content 变化时触发（含首帧；软件模式已自动重建缓冲）
+void set_device(ui_device*);    // 模式 B 创建纹理用；缺省从 font_manager 取
+```
+
+### 语义约定（四条）
+
+1. **坐标**：rect 均为逻辑像素，与 `ui_renderer` 同坐标系；模式 B 的 framebuffer 尺寸 = content 尺寸（逻辑像素 1:1）
+2. **混合**：上屏走 `draw_texture` 标准 alpha 混合——`clear` 成不透明色等效整块覆盖；写 `alpha < 255` 即半透明画布
+3. **布局**：建议显式 `set_size` 或 stretch（fill 父容器）；无 size 且父容器 shrink-to-fit 时会塌缩为 0（预期行为）
+4. **所有权**：canvas 不持有回调捕获对象的所有权，lambda 悬垂由调用者负责
+
+### sw_framebuffer 绘图原语（ui::sw_framebuffer）
+
+纯 CPU、后端无关（SDL2 / GL / DX 上屏均由 `ui_renderer::draw_texture` 完成）；像素布局 RGBA（小端 `0xAABBGGRR`，对齐 `SDL_PIXELFORMAT_RGBA32`），默认填充不透明黑。
+
+| 原语 | 说明 |
+|------|------|
+| `clear(r,g,b)` | 清屏为不透明背景色 |
+| `blend(x,y,r,g,b,a)` | alpha 混合画点 |
+| `add(x,y,r,g,b,a)` | 加色混合画点（光晕/天雷） |
+| `line(...)` / `line_add(...)` | 带宽度 alpha 直线 / 加色直线 |
+| `disc(...)` / `disc_add(...)` | alpha 实心圆 / 加色实心圆（边缘衰减柔光） |
+| `ring(...)` | 加色圆环（描边圆） |
+
+### 参考实现
+
+`examples/大庚剑阵`：逻辑收敛到普通类 `sword_painter`（`update(dt)`/render 逻辑保留，非控件类），挂载两个内置 canvas——**动画层（模式 B**，software framebuffer 光晕/剑气）+ **HUD 文字层（模式 A**，直通画文字），后挂载的 HUD 在上层；主循环 `wm.update(dt)` 后调 `painter.update(dt)`；鼠标事件经全局监听器转发。
 
 ---
 
