@@ -237,6 +237,30 @@ GEMM 路径在大图 / 大 batch（如 YOLOv8 batch=16）下，col 全量缓冲�
 - **dispatch 组数夹紧**：每组 dispatch 数量按 `max_compute_work_group_count` 夹紧，避免超出设备可调度上限。
 - **shader 适配**：im2col / GEMM shader 的 col 索引改为块内局部 stride（配合单 tile col 缓冲布局）；`CompositeOperator::subs_` 访问权限放宽为 protected（供复合算子子链 GPU 委托访问）。
 
+### 显存监控（2026-09-12）
+
+`compute_context` 新增 `query_vram(vram_info&)` 显存监控，实现位于 GPU 专属编译单元 `compute_context_vram.cpp`——仅该 TU 引入重量级 GL 头（`gl_vram_monitor.h` → glew/dxgi），避免 `compute_context.h` 的 CPU 侧包含者（如 tensor_router）被拖入 GL 依赖。
+
+**后端支持**：
+- GL 后端：经 `gl_vram_monitor` 查询，优先 `GL_NVX_gpu_memory_info` 扩展，回退 DXGI 适配器查询，均不可用返回 false；
+- DX12 后端：真实查询挂起，当前返回不可用。
+
+**用法**：
+
+```cpp
+auto& ctx = compute::compute_context::instance();
+compute::compute_context::vram_info vi;   // total_bytes / used_bytes
+if (ctx.query_vram(vi)) {
+    // 仅 GL 后端且查询成功时进入；可用作大图前显存预算前置检查
+}
+```
+
+**日志行为**（`create_gpu_buffer` 内置，无需调用方干预）：
+- 分配 ≥64MB 大缓冲：以 `_log` 级别写盘记录缓冲大小与当前显存水位（`<NN_Compute> 大缓冲分配 N MB, 显存 used/total MB`），默认控制台过滤、日志文件可见；
+- 分配失败（显存不足）：以 `_war` 级别输出请求大小 + 当前显存水位，同时 `last_error_` 置"GPU 缓冲分配失败（显存不足）"。
+
+监控器生命周期由 `compute_context` 管理：惰性创建，`shutdown()` 转发 `release_vram_monitor()` 在 GL 上下文关闭前释放。
+
 ### 测试覆盖
 
 | 测试 | 用例数 | 验证内容 |

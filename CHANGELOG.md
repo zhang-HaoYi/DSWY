@@ -2,8 +2,19 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.18
+**最新版本**: 1.14.19
 **更新日期**: 2026-09-12
+
+---
+
+## [1.14.19] - 2026-09-12
+
+### 📊 神经网络显存监控 + RHI GL 错误捕获链路 + batch=16 大图回归
+
+- **compute_context 接入显存监控**（实现位于 `compute/compute_context_vram.cpp`，GPU 专属编译单元——仅该 TU 引入重量级 GL 头，避免 CPU 侧包含者被拖入 GL 依赖）：新增 `query_vram(vram_info&)` 经 `gl_vram_monitor` 查询；GL 后端 `GL_NVX_gpu_memory_info` 扩展 → DXGI 回退 → 均不可用返回 false；DX12 真实查询挂起，当前返回不可用。`shutdown()` 转发 `release_vram_monitor()` 释放监控器
+- **大缓冲分配可观测**：`create_gpu_buffer` 分配 ≥64MB 大缓冲时以 `_log` 级别写盘记录缓冲大小与当前显存水位（used/total MB）；分配失败（显存不足）时以 `_war` 级别输出请求大小 + 显存水位
+- **RHI GL 错误捕获与传递链路**：`gl_command` dispatch 前后 `glGetError` 错误转译记录（仅错误路径附带查询各维 `GL_MAX_COMPUTE_WORK_GROUP_COUNT` 上限，辅助定位 0x0501 组数越界类错误）；`gl_descriptor_set` 绑定前置校验；错误文本写入线程局部状态，经 `take_last_error()` 传播至 `compute_shader_dispatcher` 的 `result.error_message`
+- **新增回归测试 `yolo_first_layer_batch16_tile`**（`tests/ai/neural_network/test_gpu_conv2d_gemm.cpp`）：B=16、640×640、S=2 首层 conv GEMM（col 单块约 64MB，修复前全量分配约 1.7GB 必炸），核显上 GPU 前向成功、与 B=1 CPU 前向抽样对拍一致——确认 batch=16 大图崩溃已由 1.14.18 切分保护修复
 
 ---
 
