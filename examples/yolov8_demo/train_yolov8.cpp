@@ -598,6 +598,12 @@ static void start_training(TrainAppConfig& app_cfg) {
         }
     }
 
+    // GPU 训练：关闭算子自动融合，保留独立 conv/bn/silu 算子，
+    // 使其各自的 GPU forward+backward 全链贯通（融合算子尚无配套 GPU backward）。
+    if (app_cfg.gpu_backend != GpuBackendType::None) {
+        net_config.operator_fusion = false;
+    }
+
     // 设置数据集配置（通过 config.dataset 驱动）
     net_config.dataset.type = "ndjson";
     net_config.dataset.path = app_cfg.dataset_path;
