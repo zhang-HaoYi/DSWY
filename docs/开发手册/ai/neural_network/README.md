@@ -227,6 +227,16 @@ neural_network/
 
 旧框架的 im2col + shared-memory tiled GEMM 已移植到新框架。阈值 `IC*K*K*OH*OW > 1024` 自动切换 GEMM 路径，小输入保留朴素 fallback。
 
+### 大图切分保护（设备限制感知，2026-09-12）
+
+GEMM 路径在大图 / 大 batch（如 YOLOv8 batch=16）下，col 全量缓冲与 dispatch 组数可能超出设备上限，触发 GL `0x1281`（GL_INVALID_VALUE）。为此引入**设备限制感知**的切分保护：
+
+- **RHI 设备限制查询**：`device_info` 新增 `max_compute_work_group_count[3]` 与 `max_storage_buffer_size`。GL 后端真实查询（`GL_MAX_COMPUTE_WORK_GROUP_COUNT` / `GL_MAX_SHADER_STORAGE_BLOCK_SIZE`）；DX12 暂填保守默认（真实查询挂起）。
+- **设备限制统一出口**：`compute_context` 缓存设备限制，暴露 `device_limits()` 与 `max_tile_elements()`——按 SSBO 上限换算单 tile 元素预算，查询失败时以 16M 元素兜底。
+- **col 缓冲按 tile 分配**：conv2d GEMM 路径的 col 缓冲从全量 `R * S_total` 一次性分配改为**单 tile 复用分配**，切分预算由 `max_tile_elements()` 按设备限制推导（不再硬编码），峰值显存随 tile 数而非全量 K 维增长。
+- **dispatch 组数夹紧**：每组 dispatch 数量按 `max_compute_work_group_count` 夹紧，避免超出设备可调度上限。
+- **shader 适配**：im2col / GEMM shader 的 col 索引改为块内局部 stride（配合单 tile col 缓冲布局）；`CompositeOperator::subs_` 访问权限放宽为 protected（供复合算子子链 GPU 委托访问）。
+
 ### 测试覆盖
 
 | 测试 | 用例数 | 验证内容 |

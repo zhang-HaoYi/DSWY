@@ -2,8 +2,19 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.17
+**最新版本**: 1.14.18
 **更新日期**: 2026-09-12
+
+---
+
+## [1.14.18] - 2026-09-12
+
+### 🛡️ 神经网络 GPU 大图切分保护（设备限制感知）
+
+- **RHI device_info 扩展**：新增 `max_compute_work_group_count[3]` 与 `max_storage_buffer_size` 字段；GL 后端真实查询（`GL_MAX_COMPUTE_WORK_GROUP_COUNT` / `GL_MAX_SHADER_STORAGE_BLOCK_SIZE`），DX12 暂填保守默认（真实查询挂起待办）
+- **compute_context 设备限制缓存**：新增 `device_limits()` / `max_tile_elements()`（按 SSBO 上限换算单 tile 元素预算，查询失败时 16M 元素兜底），供调度层统一取用
+- **conv2d GEMM 路径大图保护**（`src/AI/neural_network`）：col 缓冲从全量 `R * S_total` 一次性分配改为单 tile 复用分配；切分预算按设备限制推导（不再硬编码）；dispatch 组数按 `max_compute_work_group_count` 夹紧。目标：修复 YOLOv8 batch=16 大图 GL 下 `0x1281`（GL_INVALID_VALUE）嫌疑
+- **im2col/GEMM shader 适配**：col 索引改为块内局部 stride（配合单 tile col 缓冲布局）；`CompositeOperator::subs_` 访问权限由 private 放宽为 protected（供复合算子子链 GPU 委托访问）
 
 ---
 

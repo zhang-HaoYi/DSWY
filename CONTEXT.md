@@ -6,8 +6,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 维度 | 状态 |
 |------|------|
-| 最新版本 | 1.14.16 (2026-08-25) |
-| 活跃开发 | **训练集 Batch 预览优化（1.14.16）**：`image_save_router::draw_batch_preview()` 动态网格布局，每次新 batch 加载后刷新预览；旧静态 4 图横向拼接预览已移除 |
+| 最新版本 | 1.14.18 (2026-09-12) |
+| 活跃开发 | **神经网络 GPU 大图切分保护（1.14.18）**：RHI `device_info` 新增 `max_compute_work_group_count[3]`/`max_storage_buffer_size`（GL 真实查询，DX12 保守默认），`compute_context` 缓存设备限制并暴露 `device_limits()`/`max_tile_elements()`（16M 兜底）；conv2d GEMM 路径 col 缓冲改单 tile 复用分配、切分预算按设备限制推导、dispatch 组数夹紧（目标：修复 YOLOv8 batch=16 大图 GL 0x1281 嫌疑） |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | **GPU 多图大 batch 收敛差距待最终验证（1.14.15）**：梯度断链已修复，但多图大 batch 下 loss 仍有明显震荡，与 CPU 的绝对收敛差距需用全量 237 图验证（4 图样本方差大，任何方案都会震荡）；`conv2d_forward_dx.h:124/238` 与 `gl.h:248` 遗留 3 处 "ReLU6" 过时注释（代码已是普通 ReLU）。其余为既有问题：`test_theme_animation` 窗口动画 crash（未改动）、DX12 GLSL→HLSL 翻译器不完善（X3000，DX12 一律直接写 HLSL）、batch=8/16 显存容量超 8GB、缓冲池存储替换残留 ~40MB/轮、test_gpu_data_flow/test_yolov8 退出期 teardown 栈溢出为既有问题 |
 
@@ -15,6 +15,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **神经网络 GPU 大图切分保护（1.14.18）** | ✅ | 设备限制感知三件套：① RHI `device_info` 新增 `max_compute_work_group_count[3]`/`max_storage_buffer_size`，GL 后端真实查询（`GL_MAX_COMPUTE_WORK_GROUP_COUNT`/`GL_MAX_SHADER_STORAGE_BLOCK_SIZE`），DX12 填保守默认（真实查询挂起）；② `compute_context` 缓存设备限制，新增 `device_limits()`/`max_tile_elements()`（SSBO 上限换算，16M 兜底）；③ conv2d GEMM 路径 col 缓冲从全量 `R*S_total` 改为单 tile 复用分配、切分预算按设备限制推导、dispatch 组数夹紧；im2col/GEMM shader col 索引改块内局部 stride，`CompositeOperator::subs_` 放宽为 protected。目标：修复 YOLOv8 batch=16 大图 GL 0x1281 嫌疑 |
 | **训练集 Batch 预览优化（1.14.16）** | ✅ | 新增 `core::image_save_router::draw_batch_preview()`：动态网格布局 `ceil(sqrt(N))×ceil(sqrt(N))`，将当前 batch 所有图片紧凑排列到 640×640 窗口；预览位置从训练前一次性执行转移至每个 batch 加载后刷新；旧 4 图横向拼接预览已移除 |
 | **神经网络 GPU 权重驻留缓存 + BN 零下载（1.14.17）** | ✅ | DAG 路径传输优化四件套：① `Parameter` 版本号（`version()`/`touch()`，`dec_inplace` 置脏）+ conv2d（direct+GEMM）/dense `ensure_params_on_gpu()` 权重驻留，版本未变零重传，含 `invalidate_gpu_param_cache()` 置脏入口；② BN 训练态 GPU 前向零下载（mean/var/x̂ 驻留成员缓冲，GPU backward 绑定复用零重传，CPU 缓存惰性取回 `ensure_cpu_backward_cache_from_gpu_stats()`），消除批量录制批内强制同步；③ 修复 Dense GPU backward 既有缺陷（from_gpu 链路 `cached_input_` 空导致必败回退 CPU 读空缓存）：backward 复用 GPU 输入缓存 + `sync_cpu_backward_cache_from_gpu()` 重建；④ SPPF 整链 GPU 驻留前向（`forward_device` 子链委托 + 分支 x0..x3 驻留零传输 + sync 遍历子算子惰性重建，消除 SPPF 节点断流）。验证：test_gpu_batch_norm 3/3、test_gpu_dense 2/2、test_gpu_training_e2e（0.2476→0.0045）、test_yolov8 5/5、test_gpu_data_flow 5/5、test_gpu_cpu_benchmark 对拍 max_diff=0 |
 | **YOLOv8 GPU batch>1 训练诊断与修复（1.14.15）** | ✅ | **根因（双层）**：① Task 10 批量命令下 activation/bn 反向 shader 录制未同步执行→梯度断链；② DETECT head 前向输出"scale 外层"布局与 per_sample 连续均分"sample 外层"假设冲突→样本错位。**修复**：① ReLU 统一普通 ReLU；② 反向 dispatcher flush_batch_if_active()；③ conv2d backward batch>1 download+删/=batch；④ NaN 防御；⑤ 诊断插桩；⑥ lr 缩放改用户配置；⑦ DETECT 组装引入 per_sample_detect 按样本收集→sample 外层 gpu_output，跨样本块 MSE 对拍全部期望对齐。**验证**：batch=1 正常；batch=4 前后向等价；跨样本块对齐；固定 lr 4 图 30 轮 loss→19.6；局限：4 图震荡，待全量 237 图验证 |
