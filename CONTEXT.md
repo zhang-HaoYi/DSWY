@@ -7,7 +7,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 | 维度 | 状态 |
 |------|------|
 | 最新版本 | 1.14.16 (2026-08-25) |
-| 活跃开发 | **GL 惰性驻留 + 批量提交（阶段 1 ✅，2026-09-12）**：`gpu_tensor` 新增 `residency` 三态（host_only/device_only/synced）与 `version` 字段；`gpu_device_manager` 新增 `ensure_resident()`（惰性上传，设备一致性入口）与 `sync_to_host()`（惰性回读），upload/download 成功后自动置 synced。本阶段无行为变化；方案见 `docs/compose/specs/2026-09-12-gl-lazy-residency-batch-submit-design.md`，后续：阶段2 run_* 切惰性传输 → 阶段3 dispatcher 批量录制 → 阶段4 dense 整 batch matmul |
+| 活跃开发 | **训练集 Batch 预览优化（1.14.16）**：`image_save_router::draw_batch_preview()` 动态网格布局，每次新 batch 加载后刷新预览；旧静态 4 图横向拼接预览已移除 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | **GPU 多图大 batch 收敛差距待最终验证（1.14.15）**：梯度断链已修复，但多图大 batch 下 loss 仍有明显震荡，与 CPU 的绝对收敛差距需用全量 237 图验证（4 图样本方差大，任何方案都会震荡）；`conv2d_forward_dx.h:124/238` 与 `gl.h:248` 遗留 3 处 "ReLU6" 过时注释（代码已是普通 ReLU）。其余为既有问题：`test_theme_animation` 窗口动画 crash（未改动）、DX12 GLSL→HLSL 翻译器不完善（X3000，DX12 一律直接写 HLSL）、batch=8/16 显存容量超 8GB、缓冲池存储替换残留 ~40MB/轮、test_gpu_data_flow/test_yolov8 退出期 teardown 栈溢出为既有问题 |
 
@@ -15,7 +15,6 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
-| **GL 惰性驻留阶段 1（2026-09-12）** | ✅ | `gpu_tensor` 新增 `residency` 三态 + `version` 字段（拷贝/移动同步维护）；`gpu_device_manager` 新增 `ensure_resident()` / `sync_to_host()` 惰性传输入口；upload/download 成功自动置 synced。无行为变化，`run_*` 仍全量传输。验证：mylib_ai_network / mylib_ai_network_gpu / test_gpu_dense 编译通过，test_gpu_dense 2/2 |
 | **训练集 Batch 预览优化（1.14.16）** | ✅ | 新增 `core::image_save_router::draw_batch_preview()`：动态网格布局 `ceil(sqrt(N))×ceil(sqrt(N))`，将当前 batch 所有图片紧凑排列到 640×640 窗口；预览位置从训练前一次性执行转移至每个 batch 加载后刷新；旧 4 图横向拼接预览已移除 |
 | **YOLOv8 GPU batch>1 训练诊断与修复（1.14.15）** | ✅ | **根因（双层）**：① Task 10 批量命令下 activation/bn 反向 shader 录制未同步执行→梯度断链；② DETECT head 前向输出"scale 外层"布局与 per_sample 连续均分"sample 外层"假设冲突→样本错位。**修复**：① ReLU 统一普通 ReLU；② 反向 dispatcher flush_batch_if_active()；③ conv2d backward batch>1 download+删/=batch；④ NaN 防御；⑤ 诊断插桩；⑥ lr 缩放改用户配置；⑦ DETECT 组装引入 per_sample_detect 按样本收集→sample 外层 gpu_output，跨样本块 MSE 对拍全部期望对齐。**验证**：batch=1 正常；batch=4 前后向等价；跨样本块对齐；固定 lr 4 图 30 轮 loss→19.6；局限：4 图震荡，待全量 237 图验证 |
 | **DX12 计算 buffer 原生化 + 独立有界暂存池（1.14.11）** | ✅ | 新增 `staging_buffer_type::device`（计算 buffer 仅 DEFAULT-heap 一份）+ `dx12_transfer_staging_pool`（独立有界暂存池：UPLOAD/READBACK 单角色、常驻映射、512 对齐分桶复用、软上限 256MB 驱逐、互斥锁并发安全）；`dx12_device` 上传/读回改走暂存池（保持三队列两段式）。**修复生产反向路径 X3000**：batched 反向 3 处 conv2d_backward getter 漏传 `backend_type_` 补参。验证：编译通过、test_all_gpu --dx12 通过、test_yolov8（rhi-dx12）训练启动不再 E_OUTOFMEMORY 且反向正常，真机（RTX 5060）验证通过 |

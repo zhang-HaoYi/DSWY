@@ -7,20 +7,6 @@
 
 ---
 
-## [未发布] - 2026-09-12
-
-### ⚡ GL 惰性驻留阶段 1（驻留状态模型）
-
-- **新增 `residency` 枚举**（`include/AI/network/gpu/gpu_backend.h`）：`host_only` / `device_only` / `synced` 三态，标记 `gpu_tensor` 数据当前在哪侧有效
-- **`gpu_tensor` 新增字段**：`state`（驻留状态）与 `version`（host 侧内容版本号，供后续权重脏检测），拷贝/移动构造同步维护
-- **`gpu_device_manager` 新增惰性传输入口**：
-  - `ensure_resident()`：设备一致性入口，仅当 GPU 数据不存在或 host 侧更新过时触发一次上传，否则零传输
-  - `sync_to_host()`：惰性回读，仅 `device_only` 时下载一次
-- **`upload_to_gpu` / `download_from_gpu` 成功后自动置 `synced`**
-- 本阶段无行为变化（`run_*` 仍为全量上传/下载），阶段 2 将把 `run_*` 切换到惰性传输
-- 设计方案：`docs/compose/specs/2026-09-12-gl-lazy-residency-batch-submit-design.md`
-- 验证：`mylib_ai_network` / `mylib_ai_network_gpu` / `test_gpu_dense` 编译通过，`test_gpu_dense` 2/2 通过
-
 ## [1.14.16] - 2026-08-25
 
 ### 🖼️ 训练集 Batch 预览优化（动态网格布局）

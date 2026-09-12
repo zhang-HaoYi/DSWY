@@ -176,27 +176,7 @@ result<void> gpu_backend::upload_to_gpu(gpu_buffer& buf) {
         return result<void>::failure(
             network_error::gpu_error, "上传数据到GPU失败");
     }
-    // 上传成功：两侧一致
-    buf.state = residency::synced;
     return result<void>::success();
-}
-
-result<void> gpu_backend::ensure_resident(gpu_buffer& buf) {
-    // 设备一致性：算子假定输入已在 GPU 侧。
-    // 仅当 GPU 数据不存在，或 host 侧更新过（host_only）时触发一次上传
-    if (!buf.buffer || buf.state == residency::host_only) {
-        return upload_to_gpu(buf);
-    }
-    // synced / device_only：GPU 侧数据已是最新，无传输
-    return result<void>::success();
-}
-
-result<void> gpu_backend::sync_to_host(gpu_buffer& buf) {
-    // 惰性回读：仅当数据仅存在于 GPU 侧时下载一次
-    if (!buf.buffer || buf.state != residency::device_only) {
-        return result<void>::success();
-    }
-    return download_from_gpu(buf);
 }
 
 result<void> gpu_backend::download_from_gpu(gpu_buffer& buf) {
@@ -216,8 +196,6 @@ result<void> gpu_backend::download_from_gpu(gpu_buffer& buf) {
         return result<void>::failure(
             network_error::gpu_error, "从GPU下载数据失败");
     }
-    // 下载成功：两侧一致
-    buf.state = residency::synced;
     return result<void>::success();
 }
 

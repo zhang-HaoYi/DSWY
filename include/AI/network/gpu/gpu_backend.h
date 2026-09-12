@@ -115,16 +115,6 @@ inline gpu_backend_type select_best_backend() {
     return gpu_backend_type::none;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// 驻留状态（惰性传输模型，见 docs/compose/specs/2026-09-12-gl-lazy-residency-batch-submit-design.md）
-// 核心原则：设备一致性 + 最小传输
-// ═══════════════════════════════════════════════════════════════════════════
-enum class residency {
-    host_only,    // 仅 host_data 有效（初始状态，上传前/写回后）
-    device_only,  // 仅 GPU 侧有效（算子刚写出，未回读；host_data 是旧值）
-    synced        // 两侧一致
-};
-
 // GPU 缓冲区
 // 使用 shared_ptr 支持共享 GPU buffer（forward 保存到 cache，backward 直接使用）
 class gpu_tensor {
@@ -132,10 +122,6 @@ public:
     std::shared_ptr<rhi::buffer> buffer;
     size_t element_count = 0;
     std::vector<float> host_data;
-    // 驻留状态：标记数据当前在哪侧有效，惰性上传/回读的判定依据
-    residency state = residency::host_only;
-    // host 侧内容版本号：写入 host_data 时递增，用于权重更新后触发重传
-    uint64_t version = 0;
 
     gpu_tensor() = default;
     ~gpu_tensor() = default;
@@ -143,9 +129,7 @@ public:
     gpu_tensor(gpu_tensor&& other) noexcept
         : buffer(std::move(other.buffer)),
           element_count(other.element_count),
-          host_data(std::move(other.host_data)),
-          state(other.state),
-          version(other.version)
+          host_data(std::move(other.host_data))
     {
         other.element_count = 0;
     }
@@ -155,8 +139,6 @@ public:
             buffer = std::move(other.buffer);
             element_count = other.element_count;
             host_data = std::move(other.host_data);
-            state = other.state;
-            version = other.version;
             other.element_count = 0;
         }
         return *this;
@@ -165,9 +147,7 @@ public:
     gpu_tensor(const gpu_tensor& other) noexcept
         : buffer(other.buffer),
           element_count(other.element_count),
-          host_data(other.host_data),
-          state(other.state),
-          version(other.version)
+          host_data(other.host_data)
     {
     }
 
@@ -176,8 +156,6 @@ public:
             buffer = other.buffer;
             element_count = other.element_count;
             host_data = other.host_data;
-            state = other.state;
-            version = other.version;
         }
         return *this;
     }
@@ -236,15 +214,6 @@ public:
     // 数据传输
     result<void> upload_to_gpu(gpu_tensor& buf);
     result<void> download_from_gpu(gpu_tensor& buf);
-
-    // 惰性驻留：确保缓冲数据已在 GPU 侧可用（设备一致性入口）
-    // 仅当 GPU 数据不存在或 host 侧更新过（host_only）时触发一次上传；
-    // synced / device_only 直接返回成功，不产生传输
-    result<void> ensure_resident(gpu_tensor& buf);
-
-    // 惰性回读：仅当数据仅存在于 GPU 侧（device_only）时下载一次；
-    // synced / host_only 为空操作。下载时机应收敛到边界（loss 计算 / 推理输出）
-    result<void> sync_to_host(gpu_tensor& buf);
 
     // 矩阵乘法
     result<void> run_matmul(int M, int N, int K,
