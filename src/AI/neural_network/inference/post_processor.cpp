@@ -368,10 +368,11 @@ public:
                         const float acx = (static_cast<float>(col) + 0.5f) * stride_w;
                         const float acy = (static_cast<float>(row) + 0.5f) * stride_h;
                         // DFL 输出为格单位 [0, reg_max-1]，需要乘以 stride 转换为像素
-                        float l = acx - bbox[0] * stride_w;
-                        float t = acy - bbox[1] * stride_h;
-                        float r = acx + bbox[2] * stride_w;
-                        float b = acy + bbox[3] * stride_h;
+                        // 然后除以输入尺寸归一化到 [0,1]，与 Detection 协议约定一致
+                        float l = (acx - bbox[0] * stride_w) / static_cast<float>(config.input_w);
+                        float t = (acy - bbox[1] * stride_h) / static_cast<float>(config.input_h);
+                        float r = (acx + bbox[2] * stride_w) / static_cast<float>(config.input_w);
+                        float b = (acy + bbox[3] * stride_h) / static_cast<float>(config.input_h);
 
                         sample_dets.push_back({l, t, r, b, best_c, best_score});
                     }
