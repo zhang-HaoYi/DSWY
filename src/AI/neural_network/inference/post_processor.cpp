@@ -340,13 +340,13 @@ public:
                         if (best_score < config.conf_threshold) continue;
 
                         // ── 回归 DFL decode ──
-                        // reg 块布局: [reg_max*4, num_anchors] (column-major)
-                        // anchor j 的 reg 数据 = reg_offset + j * reg_max * 4
-                        size_t anchor_reg_start = reg_offset
-                                                 + j * static_cast<size_t>(reg_max * 4);
-                        core::aligned_vector<float> dist(
-                            flat.begin() + static_cast<ptrdiff_t>(anchor_reg_start),
-                            flat.begin() + static_cast<ptrdiff_t>(anchor_reg_start + reg_max * 4));
+                        // reg 块布局: [reg_max*4, H, W] (column-major: channel-连续)
+                        // anchor j 在 channel c 的数据位于: reg_offset + c * num_anchors + j
+                        core::aligned_vector<float> dist(static_cast<size_t>(reg_max * 4));
+                        for (int c = 0; c < reg_max * 4; ++c) {
+                            size_t idx = reg_offset + static_cast<size_t>(c) * num_anchors + j;
+                            dist[c] = (idx < flat.size()) ? flat[idx] : 0.0f;
+                        }
                         auto bbox = operators::DetectHeadOperator::dfl_decode(dist, reg_max);
 
                         // 网格坐标 → 图像坐标（锚点统一 (grid+0.5)*stride，与训练一致；

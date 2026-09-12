@@ -485,10 +485,11 @@ float Yolov8Loss::compute_loss_impl(
             const float t_w=std::max(0.0f,tb.r-tb.l), t_h=std::max(0.0f,tb.b-tb.t);
             box_loss += ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
             for (int c = 0; c < num_classes_; ++c) {
-                float t = (c == cls_t) ? soft : 0.0f;
+                // 硬标签：正样本目标=1.0，TAA权重作为loss乘数（不作为标签值）
+                float t = (c == cls_t) ? 1.0f : 0.0f;
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
-                cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
+                cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p)) * soft;
             }
             // ── DFL 真值损失：目标为「像素·锚点相对 ltrb」，与推理解码同约定 ──
             size_t chw = static_cast<size_t>(scale_sizes_[a.scale_idx].first) *
@@ -718,14 +719,14 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 }
             }
 
-            // ── BCE 快硬标签（对分配类 soft，其余 0）──
+            // ── BCE 硬标签（TAA权重作为loss乘数，不作为标签值）──
             for (int c = 0; c < num_classes_; ++c) {
-                float t = (c == cls_t) ? soft : 0.0f;
+                float t = (c == cls_t) ? 1.0f : 0.0f;
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
-                cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
-                // dLoss/d(raw_cls) = p - t （sigmoid 交叉熵的解析梯度）
-                float d_cls = (p - t) / static_cast<float>(na);
+                cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p)) * soft;
+                // dLoss/d(raw_cls) = (p - t) * soft （硬标签 × TAA权重）
+                float d_cls = (p - t) * soft / static_cast<float>(na);
                 size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
                 if (idx < pred_size)
                     grad_out[idx] += cls_weight_ * d_cls;
