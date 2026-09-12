@@ -538,11 +538,20 @@ static void start_training(TrainAppConfig& app_cfg) {
 
         LOG_INFO("初始化 GPU 后端: {}...", device_to_string(app_cfg.gpu_backend));
         auto& ctx = compute::compute_context::instance();
-        if (!ctx.initialize(backend)) {
-            LOG_WARN("GPU 后端初始化失败，回退到 CPU");
-            app_cfg.gpu_backend = GpuBackendType::None;
+
+        // 如果已经初始化过，先关闭
+        if (ctx.available()) {
+            LOG_INFO("GPU 后端已初始化，跳过");
         } else {
-            LOG_INFO("GPU 后端初始化成功");
+            // 注册 RHI 后端
+            rhi::force_register_all();
+
+            if (!ctx.initialize(backend)) {
+                LOG_WARN("GPU 后端初始化失败: {}，回退到 CPU", ctx.last_error());
+                app_cfg.gpu_backend = GpuBackendType::None;
+            } else {
+                LOG_INFO("GPU 后端初始化成功: {}", device_to_string(app_cfg.gpu_backend));
+            }
         }
     }
 

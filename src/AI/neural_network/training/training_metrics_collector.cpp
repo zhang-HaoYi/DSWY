@@ -43,11 +43,22 @@ void TrainingMetricsCollector::compute_f1_curve(int num_thresholds) {
 }
 
 void TrainingMetricsCollector::fill_result(TrainResult& result) const {
-    result.train_accuracies = accuracies_;
-    result.learning_rates = learning_rates_;
-    result.confusion_matrix = confusion_matrix_;
-    result.pr_curve = pr_curve_;
-    result.f1_curve = f1_curve_;
+    // 只在数据非空时才覆盖（避免清空已有的数据）
+    if (!accuracies_.empty()) {
+        result.train_accuracies = accuracies_;
+    }
+    if (!learning_rates_.empty()) {
+        result.learning_rates = learning_rates_;
+    }
+    if (confusion_matrix_.matrix.size() > 0) {
+        result.confusion_matrix = confusion_matrix_;
+    }
+    if (!pr_curve_.precision.empty()) {
+        result.pr_curve = pr_curve_;
+    }
+    if (!f1_curve_.f1_scores.empty()) {
+        result.f1_curve = f1_curve_;
+    }
 }
 
 } // namespace AI::neural_network::training

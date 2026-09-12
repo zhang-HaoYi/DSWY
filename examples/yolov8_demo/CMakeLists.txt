@@ -17,7 +17,18 @@ target_link_libraries(yolov8_train PRIVATE
     mylib_message
     mylib_ui_terminal
     mylib_ai_neural_network
+    mylib_runtime
 )
+
+# 链接 RHI 后端（WHOLE_ARCHIVE 确保静态注册）
+target_link_libraries(yolov8_train PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(yolov8_train PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 
 if(MSVC)
     target_compile_options(yolov8_train PRIVATE /bigobj)
