@@ -162,13 +162,9 @@ namespace ui {
         const std::string& get_title() const override { return m_title; }
 
         void set_title(const std::string& title) override { m_title = title; }
-        void set_size(int width, int height) override {
-            m_width = width;
-            m_height = height;
-            if (m_renderer) {
-                m_renderer->resize(width, height);
-            }
-        }
+        // 实现在 rhi_ui_context.cpp：外部 SDL 窗口存在时同步调用 SDL_SetWindowSize，
+        // 由尺寸变化的 SDL_WINDOWEVENT_RESIZED 回投驱动场景重排（与 SDL2 后端行为对齐）。
+        void set_size(int width, int height) override;
         void set_vsync(bool enabled) override { m_vsync = enabled; }
 
         bool should_close() const override { return m_should_close; }

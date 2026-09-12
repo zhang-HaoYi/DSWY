@@ -517,8 +517,11 @@ namespace ui {
                 float sdf_scale = 0.15f;
                 glUniform1f(static_cast<GLint>(m_sdf_text_scale_loc), sdf_scale);
 
+                // p 为文本顶部（与 SDL2 后端语义一致）；stbtt 的 y_offset 是相对
+                // 基线的偏移（字形在基线上方时为负），先下移 ascent 得到基线再叠加，
+                // 否则整体上飘约一个 ascent（文本飘到控件外）。
                 int x = p.x;
-                int y = p.y;
+                int y = p.y + font->get_ascent();
 
                 size_t index = 0;
                 while (index < text.length()) {
@@ -598,8 +601,11 @@ namespace ui {
             }
 
             // 标准文本渲染路径
+            // p 为文本顶部（与 SDL2 后端语义一致）；stbtt 的 y_offset 是相对
+            // 基线的偏移（字形在基线上方时为负），先下移 ascent 得到基线再叠加，
+            // 否则整体上飘约一个 ascent（文本飘到控件外）。
             int x = p.x;
-            int y = p.y;
+            int y = p.y + font->get_ascent();
 
             // 使用 UTF-8 解码正确处理多字节字符
             size_t index = 0;

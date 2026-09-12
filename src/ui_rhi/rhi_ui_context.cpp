@@ -156,6 +156,25 @@ uint32_t rhi_ui_context::get_native_window_id() const {
     return 0;   // 无外部窗口时无原生 ID
 }
 
+// set_size 实现：除更新缓存与渲染器投影外，关键差异点是同步真实窗口尺寸。
+// 此前仅改渲染器（投影/viewport），OS 窗口纹丝不动 ⇒ 自绘标题栏边缘拖拽缩放时
+// 内容在原窗口内变形，而非窗口随内容一起变（SDL2 后端经 SDL_SetWindowSize 正常）。
+// 机制：SDL_SetWindowSize 在尺寸实际变化时回投 SDL_WINDOWEVENT_RESIZED →
+// window_manager 路由 → window_context::on_resize → 场景重排，形成与 SDL2 相同的
+// 响应链；同尺寸重复调用对 SDL 是 no-op，不会形成事件回环。
+void rhi_ui_context::set_size(int width, int height) {
+    m_width = width;
+    m_height = height;
+#ifdef MYLIB_SDL2_FOUND
+    if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
+        SDL_SetWindowSize(sdl_win, width, height);
+    }
+#endif
+    if (m_renderer) {
+        m_renderer->resize(width, height);
+    }
+}
+
 // present() 实现：提交当前帧到 GPU
 // 优先通过 RHI 抽象接口提交（跨后端），无 RHI 设备时降级到 glFlush
 void rhi_ui_context::present() {
