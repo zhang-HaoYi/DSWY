@@ -28,6 +28,7 @@
 #include "rhi/force_register_all.h"
 #include "thread/pool.hpp"
 #include "mylib/result.hpp"
+#include "network/network.hpp"
 
 // stb_image 实现宏（仅在本源文件定义一次）
 #define STB_IMAGE_IMPLEMENTATION
@@ -747,6 +748,9 @@ static void main_menu(TrainAppConfig& app_cfg) {
 // ==================== 主函数 ====================
 
 int main() {
+    // 初始化网络库（HTTP下载需要）
+    network::network_init net_init;
+
     // 初始化线程池（自适应硬件核心数）
     auto& pool = thread::get_pool();
     if (!pool.is_initialized()) {
