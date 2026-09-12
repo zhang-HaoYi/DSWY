@@ -218,6 +218,52 @@ bool DenseOperator::gpu_kernel_supported() const {
     return true;
 }
 
+// GPU 权重驻留：权重/偏置常驻 GPU，仅当版本号（优化器更新置脏）或尺寸变化时重传。
+// 首次使用或缓存失效时分配并上传一次；后续前向零传输复用。
+mylib::result<void> DenseOperator::ensure_params_on_gpu(LayoutKind layout) {
+    auto& ctx = compute::compute_context::instance();
+    const uint64_t cur_version = weight_.version() ^ (bias_.version() * 0x9E3779B97F4A7C15ULL);
+
+    // 缓存有效：版本号、尺寸、布局均未变 → 零重传
+    if (gpu_params_valid_ && gpu_params_version_ == cur_version &&
+        gpu_weight_cache_.element_count() == weight_.value().size() &&
+        gpu_bias_cache_.element_count() == bias_.value().size() &&
+        gpu_weight_cache_.layout() == layout &&
+        gpu_weight_cache_.has_gpu_buffer() && gpu_bias_cache_.has_gpu_buffer()) {
+        return mylib::result<void>::success();
+    }
+
+    // 权重上传
+    if (!ctx.allocate_gpu_tensor(gpu_weight_cache_, weight_.value().size(), layout)) {
+        gpu_params_valid_ = false;
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    gpu_weight_cache_.set_host(weight_.value().values(), layout);
+    if (!ctx.upload_to_gpu(gpu_weight_cache_)) {
+        gpu_params_valid_ = false;
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    // 偏置上传
+    if (!ctx.allocate_gpu_tensor(gpu_bias_cache_, bias_.value().size(), layout)) {
+        gpu_params_valid_ = false;
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    gpu_bias_cache_.set_host(bias_.value().values(), layout);
+    if (!ctx.upload_to_gpu(gpu_bias_cache_)) {
+        gpu_params_valid_ = false;
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+
+    gpu_params_version_ = cur_version;
+    gpu_params_valid_ = true;
+    return mylib::result<void>::success();
+}
+
 // GPU 核：Dense forward Y = X * W^T + bias
 // 输入已持 GPU 缓冲，输出保持在 GPU（不下载）
 mylib::result<gpu::GpuTensor> DenseOperator::forward_gpu_impl(
@@ -236,28 +282,14 @@ mylib::result<gpu::GpuTensor> DenseOperator::forward_gpu_impl(
             mylib::error_code::internal_error, ctx.last_error());
     }
 
-    // 上传权重和偏置到 GPU（每次 forward 上传，简单但正确）
-    gpu::GpuTensor gpu_weight;
-    if (!ctx.allocate_gpu_tensor(gpu_weight, weight_.value().size(), input.layout())) {
+    // 权重/偏置驻留 GPU：版本号未变则零重传（见 ensure_params_on_gpu）
+    auto params_r = ensure_params_on_gpu(input.layout());
+    if (!params_r.ok()) {
         return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
+            params_r.error(), params_r.message());
     }
-    gpu_weight.set_host(weight_.value().values(), input.layout());
-    if (!ctx.upload_to_gpu(gpu_weight)) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
-    }
-
-    gpu::GpuTensor gpu_bias;
-    if (!ctx.allocate_gpu_tensor(gpu_bias, bias_.value().size(), input.layout())) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
-    }
-    gpu_bias.set_host(bias_.value().values(), input.layout());
-    if (!ctx.upload_to_gpu(gpu_bias)) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
-    }
+    auto& gpu_weight = gpu_weight_cache_;
+    auto& gpu_bias = gpu_bias_cache_;
 
     rhi::compute_shader_config cfg;
     cfg.shader_source = gpu::shaders::k_dense_forward_glsl;

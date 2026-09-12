@@ -45,6 +45,7 @@ public:
     }
 
     // 更新权重（优化器回调）：param -= delta
+    // 每次更新递增版本号，供 GPU 权重驻留缓存判断是否需要重传
     template <typename Alloc>
     void dec_inplace(const std::vector<float, Alloc>& delta) {
         auto& v = value_.values();
@@ -52,10 +53,18 @@ public:
         for (size_t i = 0; i < n; ++i) {
             v[i] -= delta[i];
         }
+        ++version_;
     }
+
+    // 权重版本号（优化器更新/显式置脏时递增）
+    uint64_t version() const { return version_; }
+
+    // 显式置脏：绕过 dec_inplace 直接改写权重后调用（如外部加载权重）
+    void touch() { ++version_; }
 
 private:
     Tensor value_;  // 权重数据
+    uint64_t version_ = 0;  // 权重版本号（每次优化器更新递增）
 };
 
 } // namespace AI::neural_network

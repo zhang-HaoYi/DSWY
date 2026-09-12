@@ -61,6 +61,9 @@ public:
     // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
     bool sync_cpu_backward_cache_from_gpu() override;
 
+    // 置脏 GPU 权重驻留缓存（权重被绕过 Parameter::dec_inplace 直接改写后调用）
+    void invalidate_gpu_param_cache() { gpu_params_valid_ = false; }
+
     // 结构参数公开访问（供融合算子等复合算子读取卷积结构）
     size_t get_in_channels() const { return in_channels_; }
     size_t get_out_channels() const { return out_channels_; }
@@ -84,6 +87,9 @@ private:
     // 分配权重/偏置参数（带参构造或 setup 中调用）
     void allocate_params(size_t in_channels, size_t out_channels,
                          size_t kernel_size, size_t stride, size_t padding);
+
+    // GPU 权重驻留：检查版本号/尺寸，未变则复用缓存（零重传），变化则重传
+    mylib::result<void> ensure_params_on_gpu(LayoutKind layout);
 
     // GEMM 前向路径：im2col + tiled GEMM（大输入时使用）
     mylib::result<gpu::GpuTensor> forward_gpu_gemm_impl(
@@ -122,6 +128,12 @@ private:
     int out_h_ = 0;             // 输出高
     int out_w_ = 0;             // 输出宽
     size_t cached_batch_n_ = 1; // 缓存的 batch 大小
+
+    // GPU 权重驻留缓存（权重/偏置常驻 GPU，仅版本号或尺寸变化时重传）
+    gpu::GpuTensor gpu_weight_cache_;
+    gpu::GpuTensor gpu_bias_cache_;
+    uint64_t gpu_params_version_ = 0;   // 缓存对应的权重版本号
+    bool gpu_params_valid_ = false;     // 缓存是否有效
 };
 
 } // namespace AI::neural_network::operators

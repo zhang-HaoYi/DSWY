@@ -2,8 +2,21 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.16
-**更新日期**: 2026-08-25
+**最新版本**: 1.14.17
+**更新日期**: 2026-09-12
+
+---
+
+## [1.14.17] - 2026-09-12
+
+### ⚡ 神经网络 GPU 权重驻留缓存（DAG 路径零重传）
+
+- **Parameter 版本号**（`basic/parameter.h`）：新增 `version()` / `touch()`，优化器 `dec_inplace` 每次更新递增版本号，作为 GPU 权重缓存的置脏信号
+- **Conv2d GPU 权重驻留**（`operators/conv2d_operator.cpp`）：新增 `ensure_params_on_gpu()`，权重/偏置常驻 GPU；版本号、尺寸、布局均未变时零重传，仅优化器更新后重传一次。direct 路径与 GEMM 路径均接入
+- **Dense GPU 权重驻留**（`operators/dense_operator.cpp`）：同上，`forward_gpu_impl` 不再每次前向重新上传权重
+- **对外接口**：两算子新增 `invalidate_gpu_param_cache()`，供绕过 `dec_inplace` 直接改写权重（如外部加载）的场景显式置脏
+- **收益**：推理时每层卷积权重（MB 级）每帧重传 → 仅上传一次；训练时每个优化器步长重传一次（此前每样本每层均重传）
+- ✅ **验证**：编译通过；`test_gpu_cpu_benchmark` GPU/CPU 对拍验收
 
 ---
 

@@ -56,6 +56,9 @@ public:
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
+    // 置脏 GPU 权重驻留缓存（权重被绕过 Parameter::dec_inplace 直接改写后调用）
+    void invalidate_gpu_param_cache() { gpu_params_valid_ = false; }
+
 protected:
     bool gpu_kernel_supported() const override;
     mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
@@ -69,6 +72,9 @@ private:
     // 分配权重/偏置参数（带参构造或 setup 中调用）
     void allocate_params(size_t in_features, size_t out_features);
 
+    // GPU 权重驻留：检查版本号/尺寸，未变则复用缓存（零重传），变化则重传
+    mylib::result<void> ensure_params_on_gpu(LayoutKind layout);
+
     size_t in_features_ = 0;        // 输入特征数
     size_t out_features_ = 0;       // 输出特征数
     Parameter weight_;              // 权重 [out, in]
@@ -76,6 +82,12 @@ private:
     std::vector<Parameter*> parameters_;   // 参数指针列表
 
     Tensor cached_input_;           // 缓存前向输入（扩展为 [batch, in]）
+
+    // GPU 权重驻留缓存（权重/偏置常驻 GPU，仅版本号或尺寸变化时重传）
+    gpu::GpuTensor gpu_weight_cache_;
+    gpu::GpuTensor gpu_bias_cache_;
+    uint64_t gpu_params_version_ = 0;   // 缓存对应的权重版本号
+    bool gpu_params_valid_ = false;     // 缓存是否有效
 };
 
 } // namespace AI::neural_network::operators

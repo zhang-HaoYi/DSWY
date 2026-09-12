@@ -1087,3 +1087,23 @@ AI 模块最终接入 DX12 的 RHI 基础设施铺路：DX12 侧 `dx12_buffer_po
 | 着色器 | `batch_norm_shader.h`（+inference）、`pooling_shader.h`（+general+backward×2）、`conv2d_gemm_shader.h`（新建） |
 | 算子 | `batch_norm_operator.cpp`、`pooling_operator.cpp`、`conv2d_operator.cpp` |
 | 测试 | `test_gpu_batch_recording.cpp`、`test_gpu_backward_routing.cpp`、`test_gpu_training_e2e.cpp`、`test_gpu_batch_norm_inference.cpp`、`test_gpu_pooling_general.cpp`、`test_gpu_pooling_backward.cpp`、`test_gpu_conv2d_gemm.cpp`、`test_gpu_conv2d_benchmark.cpp` |
+
+---
+
+## 附录：GPU 权重驻留缓存（2026-09-12，v1.14.17）
+
+### 背景
+DAG 前向（训练/推理）已实现设备一致性+最小传输+批量录制，但 conv2d/dense 的权重与偏置在每次 GPU 前向中都重新上传（direct 与 GEMM 双路径均是），推理时每层权重（MB 级）每帧重传一次。
+
+### 实现
+- asic/parameter.h：新增版本号 ersion()，优化器 dec_inplace 每次更新递增；新增 	ouch() 供绕过 dec_inplace 的写权路径（如外部加载）显式置脏
+- conv2d_operator / dense_operator：新增 nsure_params_on_gpu(layout)，成员缓存 gpu_weight_cache_/gpu_bias_cache_；版本号、尺寸、布局均未变时零重传；conv2d direct 路径与 GEMM 路径均接入
+- 对外新增 invalidate_gpu_param_cache() 显式置脏入口
+
+### 语义保证
+- 训练：每个优化器步长后版本号变化 → 下一次前向重传一次（此前每样本每层均重传）
+- 推理：权重不变 → 全程仅首次上传一次
+- CPU 路径与 backward 行为不变（GL/DX12 后端无感知）
+
+### 已知注意点
+- 若外部代码绕过 dec_inplace/	ouch() 直接经 Parameter::value() 非常量引用改写权重，需手动调用 invalidate_gpu_param_cache()，否则 GPU 缓存陈旧
