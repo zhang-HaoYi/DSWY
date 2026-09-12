@@ -375,7 +375,21 @@ namespace opengl {
             GLint max_work_group_size[3];
             glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_SIZE, 0, &max_work_group_size[0]);
             info.max_compute_work_group_size = static_cast<uint32_t>(max_work_group_size[0]);
-            
+
+            // 计算调度组数上限（三维）；查询失败/为 0 时保留默认 0（调用方兜底）
+            for (int i = 0; i < 3; ++i) {
+                GLint count = 0;
+                glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, i, &count);
+                info.max_compute_work_group_count[i] = static_cast<uint32_t>(count);
+            }
+
+            // 单个 storage buffer 最大字节数（GL 4.3 核心）
+            GLint max_ssbo = 0;
+            glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &max_ssbo);
+            if (max_ssbo > 0) {
+                info.max_storage_buffer_size = static_cast<size_t>(max_ssbo);
+            }
+
             GLint memory_info[4] = {0, 0, 0, 0};
             glGetIntegerv(GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX, memory_info);
             if (memory_info[0] > 0) {

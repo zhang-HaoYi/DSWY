@@ -369,7 +369,12 @@ namespace directx12 {
             }
             
             info.max_compute_work_group_size = 1024;
-            
+            // DX12 真实限制查询暂挂起，填保守默认（与 GL Y/Z 上限对齐）
+            info.max_compute_work_group_count[0] = 65535;
+            info.max_compute_work_group_count[1] = 65535;
+            info.max_compute_work_group_count[2] = 65535;
+            info.max_storage_buffer_size = 0;  // 0 = 未知，调用方按兜底阈值处理
+
             return info;
         }
 

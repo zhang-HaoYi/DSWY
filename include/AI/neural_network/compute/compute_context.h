@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -76,11 +77,9 @@ public:
 
         // 显存预算：尽力从 device_info 读取，读取失败用默认上限
         try {
-            auto info = device_->get_device_info();
-            // device_info 的显存字段名在各后端可能不同；读取失败则保留默认
-            (void)info;
+            limits_ = device_->get_device_info();
         } catch (...) {
-            // 忽略：维持默认预算
+            // 忽略：维持默认预算与兜底限制
         }
 
         initialized_ = true;
@@ -108,6 +107,19 @@ public:
 
     // 最近一次错误信息
     const std::string& last_error() const { return last_error_; }
+
+    // ── 设备限制（大图切分保护，方案 A）──
+    // 初始化时缓存的后端设备限制；后端未上报的字段为 0（调用方兜底）
+    const rhi::device_info& device_limits() const { return limits_; }
+
+    // 切分预算（float 元素数）：单个 storage buffer 上限换算；
+    // 后端未上报（0）或异常小时用 16M 兜底
+    size_t max_tile_elements() const {
+        constexpr size_t k_fallback = 16 * 1024 * 1024;
+        if (limits_.max_storage_buffer_size == 0) return k_fallback;
+        size_t by_ssbo = limits_.max_storage_buffer_size / sizeof(float);
+        return std::min(k_fallback, by_ssbo);
+    }
 
     // ── 显存预算（大图保护，方案 1.4）──
     // 设置显存预算上限（字节）；<=0 表示不限制
@@ -210,6 +222,7 @@ private:
     std::shared_ptr<rhi::device> device_;
     std::unique_ptr<rhi::compute_shader_dispatcher> dispatcher_;
     std::string last_error_;
+    rhi::device_info limits_;   // 初始化时缓存的设备限制（大图切分保护）
     size_t memory_limit_ = 0;   // 0=不限制
     bool cpu_gpu_debug_ = false;
 };

@@ -61,8 +61,10 @@ protected:
     mylib::result<std::shared_ptr<OperatorBase>> create_sub(
         const std::string& type, const OperatorConfig& config);
 
-private:
+    // 子算子链；复合子类（如 SPPF 的 GPU 整链遍历）需要直接访问
     std::vector<std::shared_ptr<OperatorBase>> subs_;
+
+private:
     std::vector<Parameter*> all_params_;
     bool params_collected_ = false;
 };

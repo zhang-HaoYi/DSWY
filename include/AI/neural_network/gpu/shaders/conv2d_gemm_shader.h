@@ -8,8 +8,8 @@
 //   Stage A（im2col）：输入 → col 矩阵，R = IC*K*K（展开行），S_total = N*OH*OW（空间列）
 //   Stage B（GEMM）：C[OC,S] = W[OC,R] × col[R,S]，BM=BN=BK=8 共享内存分块
 //
-// 大图保护：col buffer 显存放大 K² 倍，统一分块器按 16M 元素切分空间维
-// （batch 维保留整块，plan_tiles(plane=OH*OW)），Stage A/B 均按块循环 dispatch。
+// 大图保护：col buffer 显存放大 K² 倍，按设备限制推导的切分预算切分空间维
+// （batch 维保留整块），Stage A/B 均按块循环 dispatch，col 缓冲仅分配单块大小并复用。
 //
 // 参旧框架 conv2d_gemm_tiled_gl.h (CONV2D_IM2COL_GL / CONV2D_GEMM_TILED_GL)
 // 【约束】uniform 必须命名为 push_constant_1_N，全部 int 类型
@@ -23,12 +23,12 @@ namespace AI::neural_network::gpu::shaders {
 // ═══════════════════════════════════════════════════════════════════════════
 // Stage A: im2col 展开
 // ═══════════════════════════════════════════════════════════════════════════
-// binding: [0]=input(N,IC,IH,IW), [1]=col[R, S_total]
+// binding: [0]=input(N,IC,IH,IW), [1]=col[R, tile_count]（仅本块，按 tile 复用分配）
 // push_constants: [0]=IC, [1]=K, [2]=IH, [3]=IW, [4]=OH, [5]=OW, [6]=S(stride),
 //                 [7]=P(padding), [8]=OH*OW, [9]=S_total, [10]=tile_offset,
-//                 [11]=tile_count, [12]=col_rows(R)
+//                 [11]=tile_count（本块空间列数，兼作 col 行 stride）, [12]=col_rows(R)
 // grid: x = tile_count（空间列）, y = R（展开行），local 8x8
-// 每个线程写一个 col 元素：col[row * S_total + c]，越界 padding 补 0
+// 每个线程写一个 col 元素：col[row * tile_count + (c - tile_offset)]，越界 padding 补 0
 inline const char* k_conv2d_im2col_glsl = R"(
 #version 430
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -45,9 +45,9 @@ uniform int push_constant_1_5;  // OW (output width)
 uniform int push_constant_1_6;  // S (stride)
 uniform int push_constant_1_7;  // P (padding)
 uniform int push_constant_1_8;  // OH*OW（单张图空间元素数）
-uniform int push_constant_1_9;  // S_total = N*OH*OW（col 列数/步长）
+uniform int push_constant_1_9;  // S_total = N*OH*OW（总空间列数，仅语义参考）
 uniform int push_constant_1_10; // tile_offset（本块空间列起始偏移）
-uniform int push_constant_1_11; // tile_count（本块空间列数）
+uniform int push_constant_1_11; // tile_count（本块空间列数，兼作 col 行 stride）
 uniform int push_constant_1_12; // col_rows = IC*K*K（展开行数）
 
 void main() {
@@ -88,16 +88,16 @@ void main() {
     if (in_y >= 0 && in_y < IH && in_x >= 0 && in_x < IW) {
         v = X[((b * IC + ic) * IH + in_y) * IW + in_x];
     }
-    col[row * S_total + c] = v;
+    col[row * count + (c - offset)] = v;
 }
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Stage B: 共享内存分块 GEMM — C[M=OC, N=S_total] = W[M, Kdim] × col[Kdim, N]
 // ═══════════════════════════════════════════════════════════════════════════
-// binding: [0]=weight(OC,R), [1]=col(R,S_total), [2]=bias(OC), [3]=output(N,OC,OH,OW)
+// binding: [0]=weight(OC,R), [1]=col(R,tile_count 本块), [2]=bias(OC), [3]=output(N,OC,OH,OW)
 // push_constants: [0]=M(OC), [1]=N(S_total), [2]=Kdim(IC*K*K), [3]=n_offset,
-//                 [4]=n_count, [5]=has_bias(0/1), [6]=OH*OW
+//                 [4]=n_count（本块空间列数，兼作 col 行 stride）, [5]=has_bias(0/1), [6]=OH*OW
 // grid: x = M, y = n_count（本块空间列），local 8x8；BM=BN=BK=8
 // 共享内存 sW[8][8]/sCol[8][8]，K 维按 8 分块累加；输出按 NCHW 布局写回
 inline const char* k_conv2d_gemm_tiled_glsl = R"(
@@ -110,10 +110,10 @@ layout(std430, binding = 2) buffer Bias { float bias[]; };
 layout(std430, binding = 3) buffer Output { float Y[]; };
 
 uniform int push_constant_1_0;  // M = OC
-uniform int push_constant_1_1;  // N = S_total（col 列数/步长）
+uniform int push_constant_1_1;  // N = S_total（总空间列数，仅语义参考）
 uniform int push_constant_1_2;  // Kdim = IC*K*K（GEMM K 维）
 uniform int push_constant_1_3;  // n_offset（本块空间列起始偏移）
-uniform int push_constant_1_4;  // n_count（本块空间列数）
+uniform int push_constant_1_4;  // n_count（本块空间列数，兼作 col 行 stride）
 uniform int push_constant_1_5;  // has_bias (0/1)
 uniform int push_constant_1_6;  // OH*OW（单张图空间元素数，NCHW 写回用）
 
@@ -142,8 +142,8 @@ void main() {
     for (int kk = 0; kk < Kdim; kk += 8) {
         // W tile [BM×BK]：sW[lx][ly] = W[row][kk+ly]
         sW[lx][ly] = (row_ok && kk + ly < Kdim) ? W[row * Kdim + kk + ly] : 0.0;
-        // col tile [BK×BN]：sCol[lx][ly] = col[kk+lx][col_idx]
-        sCol[lx][ly] = (col_ok && kk + lx < Kdim) ? col[(kk + lx) * N + col_idx] : 0.0;
+        // col tile [BK×BN]：sCol[lx][ly] = col[kk+lx][col_idx - offset]（本块局部索引）
+        sCol[lx][ly] = (col_ok && kk + lx < Kdim) ? col[(kk + lx) * count + (col_idx - offset)] : 0.0;
         barrier();
 
         for (int i = 0; i < 8; i++) {

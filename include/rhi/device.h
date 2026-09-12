@@ -28,6 +28,12 @@ namespace rhi {
     struct device_info {
         std::string device_name;
         uint32_t max_compute_work_group_size = 0;
+        // 计算调度组数上限（三维）；0 表示未知，调用方需按保守值兜底
+        // GL: GL_MAX_COMPUTE_WORK_GROUP_COUNT（X 可达 2^31-1，Y/Z 通常 65535）
+        uint32_t max_compute_work_group_count[3] = {0, 0, 0};
+        // 单个 storage buffer 最大字节数；0 = 未知（调用方用兜底阈值）
+        // GL: GL_MAX_SHADER_STORAGE_BLOCK_SIZE（GL 4.3 核心）
+        size_t max_storage_buffer_size = 0;
         size_t dedicated_video_memory = 0;
         size_t dedicated_system_memory = 0;
     };

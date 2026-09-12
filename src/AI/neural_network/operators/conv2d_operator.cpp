@@ -681,23 +681,49 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
     auto& gpu_weight = gpu_weight_cache_;
     auto& gpu_bias = gpu_bias_cache_;
 
-    // 分配 col GPU 缓冲 [R, S_total]
+    // ── 大图保护：col 缓冲按 tile 分配 + 按设备限制切分空间维（batch 维保留整块） ──
+    // 预算从设备限制推导（GL_MAX_SHADER_STORAGE_BLOCK_SIZE），未上报时兜底 16M
+    static constexpr size_t k_fallback_tile_elements = 16 * 1024 * 1024;
+    const size_t budget = std::min(k_fallback_tile_elements, ctx.max_tile_elements());
+    // 单个 tile 的最大空间列数（col 块占用 = R × tile_max × 4B，不得超过 SSBO 上限）
+    size_t tile_max = (R > 0) ? budget / R : S_total;
+    if (tile_max == 0) tile_max = 1;   // R 过大时至少处理一列
+    if (tile_max > S_total) tile_max = S_total;
+
+    // dispatch 组数保护：组数不得超过设备 GL_MAX_COMPUTE_WORK_GROUP_COUNT（未知按 65535）
+    const auto& limits = ctx.device_limits();
+    const size_t max_groups_x = limits.max_compute_work_group_count[0]
+        ? limits.max_compute_work_group_count[0] : 65535;
+    const size_t max_groups_y = limits.max_compute_work_group_count[1]
+        ? limits.max_compute_work_group_count[1] : 65535;
+    if (R > 0 && (R + 7) / 8 > max_groups_y) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "im2col 展开行数 R 超出设备调度组上限，无法在 GPU 执行");
+    }
+    if (OC > 0 && (static_cast<size_t>(OC) + 7) / 8 > max_groups_x) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "输出通道数 OC 超出设备调度组上限，无法在 GPU 执行");
+    }
+    // tile_count 同时作为 im2col 的 x 组源 / GEMM 的 y 组源，同样夹紧
+    const size_t max_tile_by_groups = std::min(max_groups_x, max_groups_y) * 8;
+    if (tile_max > max_tile_by_groups) tile_max = max_tile_by_groups;
+
+    // col 缓冲只分配单个 tile 大小（各 tile 循环复用），不再全量分配 R*S_total
     gpu::GpuTensor gpu_col;
-    if (!ctx.allocate_gpu_tensor(gpu_col, R * S_total, input.layout())) {
+    if (!ctx.allocate_gpu_tensor(gpu_col, R * tile_max, input.layout())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
 
     auto* disp = ctx.dispatcher();
 
-    // ── 大图保护：按 16M 元素切分空间维（batch 维保留整块） ──
-    static constexpr size_t k_max_tile_elements = 16 * 1024 * 1024;
     size_t remaining = S_total;
     size_t tile_offset = 0;
 
     while (remaining > 0) {
-        size_t tile_count = (R > 0) ? std::min(remaining, k_max_tile_elements / R) : remaining;
-        if (tile_count == 0) tile_count = 1;  // 至少处理一列
+        size_t tile_count = std::min(remaining, tile_max);
 
         // ── Stage A: im2col（input → col 矩阵本块切片） ──
         {
