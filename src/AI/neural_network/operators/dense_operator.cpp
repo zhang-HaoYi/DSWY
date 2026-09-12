@@ -291,6 +291,21 @@ mylib::result<gpu::GpuTensor> DenseOperator::forward_gpu_impl(
     auto& gpu_weight = gpu_weight_cache_;
     auto& gpu_bias = gpu_bias_cache_;
 
+    // CPU 反向缓存（cached_input_）仅在「不下载即可获得」时填充（与 conv2d 模式一致）：
+    //   - from_cpu：run_gpu_forward 的 gpu_input_cache_ 持有 host 镜像，直接拷贝（免费）
+    //   - from_gpu：前层 GPU 共享，无 host 镜像 → 清空缓存（防陈旧数据污染）；
+    //     GPU backward 直接复用 gpu_input_cache_；真正回退 CPU backward 时由
+    //     sync_cpu_backward_cache_from_gpu() 下载一次重建。
+    if (input.has_host()) {
+        cached_input_ = Tensor({batch, in_features_});
+        const size_t n_in = std::min(cached_input_.size(), input.host_data().size());
+        std::copy(input.host_data().begin(),
+                  input.host_data().begin() + static_cast<std::ptrdiff_t>(n_in),
+                  cached_input_.data());
+    } else {
+        cached_input_ = Tensor();
+    }
+
     rhi::compute_shader_config cfg;
     cfg.shader_source = gpu::shaders::k_dense_forward_glsl;
     cfg.entry_point = "main";
@@ -331,6 +346,35 @@ mylib::result<gpu::GpuTensor> DenseOperator::forward_gpu_impl(
     return mylib::result<gpu::GpuTensor>::success(std::move(out));
 }
 
+// 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，仅回退时这一次下载）：
+// GPU 前向若 from_gpu 共享输入（无 host 镜像），cached_input_ 为空；
+// 此处从 gpu_input_cache_ 下载一次重建 [batch, in] 形状的 CPU 输入缓存。
+bool DenseOperator::sync_cpu_backward_cache_from_gpu() {
+    // CPU 反向缓存已就绪 → 无需取回
+    if (cached_input_.size() > 0) return true;
+    if (!gpu_input_cache_.has_gpu_buffer()) return false;
+
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) return false;
+
+    gpu::GpuTensor copy = gpu_input_cache_.share_buffer();
+    if (!ctx.download_from_gpu(copy)) return false;
+
+    // 重建形状：优先用缓存形状，否则按 in_features 推断 [batch, in]
+    std::vector<size_t> shape;
+    if (gpu_input_cache_.has_shape() && gpu_input_cache_.shape().size() >= 2) {
+        shape.assign(gpu_input_cache_.shape().begin(), gpu_input_cache_.shape().end());
+    } else {
+        shape = {copy.element_count() / in_features_, in_features_};
+    }
+    cached_input_ = Tensor(shape);
+    const size_t n = std::min(cached_input_.size(), copy.host_data().size());
+    std::copy(copy.host_data().begin(),
+              copy.host_data().begin() + static_cast<std::ptrdiff_t>(n),
+              cached_input_.data());
+    return true;
+}
+
 // 设备感知入口
 mylib::result<gpu::ComputeOutput> DenseOperator::forward_device(
     const gpu::ComputeInput& in) {
@@ -362,16 +406,24 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
 
-    size_t batch = cached_input_.ndim() == 2 ? cached_input_.dim(0) : 1;
-
-    // 上传 grad_output 和 cached_input 到 GPU
+    // 上传 grad_output；输入优先复用本算子前向的 GPU 输入缓存（零重传），
+    // 仅当无 GPU 输入缓存时才从 cached_input_ 上传一次（CPU 单设备回退场景）。
+    // 权重也需要上传（用于 grad_input 计算）
     gpu::GpuTensor gpu_dy, gpu_x, gpu_w;
     auto upload = [&](gpu::GpuTensor& gt, const Tensor& t) -> bool {
         if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image)) return false;
         gt.set_host(t.values(), LayoutKind::image);
         return ctx.upload_to_gpu(gt);
     };
-    if (!upload(gpu_dy, grad_output) || !upload(gpu_x, cached_input_)) {
+    if (!upload(gpu_dy, grad_output)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 上传失败");
+    }
+    if (gpu_input_cache_.has_gpu_buffer() &&
+        (cached_input_.size() == 0 ||
+         gpu_input_cache_.element_count() == cached_input_.size())) {
+        gpu_x = gpu_input_cache_.share_buffer();  // 前向 GPU 输入驻留，零传输
+    } else if (!upload(gpu_x, cached_input_)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 上传失败");
     }
@@ -385,6 +437,10 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 权重上传失败");
     }
+
+    // batch 推断：优先 CPU 缓存形状，from_gpu 驻留链路则从 GPU 输入元素数推算
+    size_t batch = cached_input_.ndim() == 2 ? cached_input_.dim(0)
+                                             : gpu_x.element_count() / in_features_;
 
     auto* disp = ctx.dispatcher();
 

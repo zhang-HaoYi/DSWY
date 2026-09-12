@@ -115,8 +115,20 @@ private:
     core::aligned_vector<float> cached_inv_std_;     // 每通道 1/sqrt(var+eps)
 
     // GPU 批统计缓存：训练态 forward 的 batch mean/var（供 backward 用 batch 而非 running 统计）
-    core::aligned_vector<float> cached_batch_mean_;  // [C] GPU 前向训练态批量均值
-    core::aligned_vector<float> cached_batch_var_;   // [C] GPU 前向训练态批量方差
+    core::aligned_vector<float> cached_batch_mean_;  // [C] GPU 前向训练态批量均值（惰性填充）
+    core::aligned_vector<float> cached_batch_var_;   // [C] GPU 前向训练态批量方差（惰性填充）
+
+    // GPU 反向驻留缓冲：训练态 GPU 前向产出，GPU backward 直接绑定复用（零重传）。
+    // CPU 反向缓存（cached_xhat_/cached_batch_*/cached_inv_std_）改为惰性取回：
+    // 仅当真正回退 CPU backward 时才从这些缓冲下载一次（避免前向批内强制同步）。
+    gpu::GpuTensor gpu_stats_mean_;         // [C] batch 均值（GPU 常驻）
+    gpu::GpuTensor gpu_stats_var_;          // [C] batch 方差（GPU 常驻）
+    gpu::GpuTensor gpu_xhat_;               // 归一化输入 x̂（GPU 常驻，与输入同形状）
+    bool gpu_bwd_buffers_valid_ = false;    // 上述缓冲是否对应最近一次 GPU 训练前向
+
+    // 惰性取回 CPU 反向缓存：从 GPU 驻留统计缓冲下载 mean/var/x̂ 并补齐 inv_std。
+    // 缓存已就绪或 GPU 缓冲无效时返回 false（不产生传输）。
+    bool ensure_cpu_backward_cache_from_gpu_stats();
 };
 
 } // namespace AI::neural_network::operators

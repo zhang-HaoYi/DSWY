@@ -196,6 +196,11 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
 }
 
 mylib::result<Tensor> BatchNormOperator::backward(const Tensor& grad_output) {
+    // GPU 前向训练态不再预填充 CPU 反向缓存（避免批内强制同步）。
+    // 真正进入 CPU backward 时才从 GPU 驻留统计缓冲惰性下载一次。
+    if (cached_xhat_.size() == 0) {
+        ensure_cpu_backward_cache_from_gpu_stats();
+    }
     if (grad_output.shape() != cached_xhat_.shape()) {
         // 3D backward 兼容：将 3D 梯度 unsqueeze 为 4D 匹配 cached_xhat_
         if (grad_output.ndim() == 3 && cached_xhat_.ndim() == 4) {
@@ -345,11 +350,20 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
     if (training_) {
         // 训练态：2-pass
         // Pass 1: batch_stats_forward → mean, var, std_dev, normalized
-        gpu::GpuTensor gpu_mean, gpu_var, gpu_std_dev, gpu_normalized;
-        if (!ctx.allocate_gpu_tensor(gpu_mean, C, input.layout()) ||
-            !ctx.allocate_gpu_tensor(gpu_var, C, input.layout()) ||
-            !ctx.allocate_gpu_tensor(gpu_std_dev, C, input.layout()) ||
-            !ctx.allocate_gpu_tensor(gpu_normalized, EC, input.layout())) {
+        // 统计/归一化结果驻留 GPU 成员缓冲，前向不做任何下载（最小传输）：
+        //   GPU backward 直接绑定复用（零重传）；CPU backward 回退时才惰性下载一次。
+        if (!ctx.allocate_gpu_tensor(gpu_stats_mean_, C, input.layout()) ||
+            !ctx.allocate_gpu_tensor(gpu_stats_var_, C, input.layout()) ||
+            !ctx.allocate_gpu_tensor(gpu_xhat_, EC, input.layout())) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "BN 中间缓冲分配失败");
+        }
+        gpu::GpuTensor& gpu_mean = gpu_stats_mean_;
+        gpu::GpuTensor& gpu_var = gpu_stats_var_;
+        gpu::GpuTensor& gpu_normalized = gpu_xhat_;
+        // std_dev 仅 shader 中间产物（binding 3），无需驻留
+        gpu::GpuTensor gpu_std_dev;
+        if (!ctx.allocate_gpu_tensor(gpu_std_dev, C, input.layout())) {
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error, "BN 中间缓冲分配失败");
         }
@@ -442,24 +456,12 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
                 mylib::error_code::internal_error, "BN output GPU 调度失败: " + dr2.error_message);
         }
 
-        // 持久化 batch mean/var（供 backward 用 batch 统计；读回触发批内 flush 保证数值就绪）
-        if (!ctx.download_from_gpu(gpu_mean) || !ctx.download_from_gpu(gpu_var) ||
-            !ctx.download_from_gpu(gpu_normalized)) {
-            return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::internal_error, "BN 读回统计/归一化失败");
-        }
-        cached_batch_mean_.assign(gpu_mean.host_data().begin(), gpu_mean.host_data().end());
-        cached_batch_var_.assign(gpu_var.host_data().begin(), gpu_var.host_data().end());
-        // 归一回化镜像（供 backward_gpu_impl 作为 x_hat 输入；与 CPU 前向的 cached_xhat_ 对齐）
-        cached_xhat_ = Tensor(input.shape());
-        std::copy(gpu_normalized.host_data().begin(), gpu_normalized.host_data().end(),
-                  cached_xhat_.data());
-        // 补齐 CPU backward 需要的每通道 inv_std 缓存（CPU backward 依赖 cached_inv_std_）
-        // GPU forward 不调用 CPU forward()，故此处基于 batch var 显式计算，避免读取为空。
-        cached_inv_std_.resize(C);
-        for (size_t c = 0; c < C; ++c) {
-            cached_inv_std_[c] = 1.0f / std::sqrt(cached_batch_var_[c] + eps_);
-        }
+        // 驻留标记：mean/var/x̂ 保留在 GPU 成员缓冲，供 backward 直接绑定复用（零重传）。
+        // CPU 反向缓存（cached_xhat_/cached_batch_*/cached_inv_std_）不在前向填充，
+        // 由 backward 回退 CPU 时经 ensure_cpu_backward_cache_from_gpu_stats() 惰性下载，
+        // 避免批量录制批次中间被强制 GPU→CPU 同步打断。
+        gpu_xhat_.set_shape(input.shape());  // 形状随驻留，惰性下载后 cached_xhat_ 形状与梯度匹配
+        gpu_bwd_buffers_valid_ = true;
 
         // 输出携带形状，供 GPU→GPU 链后算子解析
         out.set_shape(input.shape());
@@ -569,7 +571,6 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
     }
 
     // 上传所有需要的缓冲
-    gpu::GpuTensor gpu_x, gpu_dy, gpu_gamma, gpu_mean, gpu_var;
     auto upload = [&](gpu::GpuTensor& gt, const core::aligned_vector<float>& v) -> bool {
         if (!ctx.allocate_gpu_tensor(gt, v.size(), LayoutKind::image)) return false;
         gt.set_host(v, LayoutKind::image);
@@ -581,17 +582,43 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
         return ctx.upload_to_gpu(gt);
     };
 
-    // 使用 batch 统计（由 forward 训练态缓存），而非 running 统计，保证归一化尺度与正向一致
-    if (cached_batch_mean_.size() != C || cached_batch_var_.size() != C) {
+    // 使用 batch 统计（由 forward 训练态驻留 GPU），而非 running 统计，保证归一化尺度与正向一致
+    // 优先复用前向驻留的 x̂/mean/var GPU 缓冲（零重传）；无效时回退上传 CPU 缓存
+    const bool resident_ok = gpu_bwd_buffers_valid_ &&
+        gpu_xhat_.element_count() == EC &&
+        gpu_stats_mean_.element_count() == C && gpu_stats_var_.element_count() == C &&
+        gpu_xhat_.has_gpu_buffer() && gpu_stats_mean_.has_gpu_buffer() &&
+        gpu_stats_var_.has_gpu_buffer();
+    if (!resident_ok && (cached_batch_mean_.size() != C || cached_batch_var_.size() != C)) {
         // GPU 前向未产生 batch 统计（如未走 GPU 前向），回退 CPU backward
         return mylib::result<Tensor>::failure(
             mylib::error_code::unavailable, "BN backward：缺少 GPU 前向 batch 统计，回退 CPU");
     }
-    if (!upload_tensor(gpu_x, cached_xhat_) || !upload_tensor(gpu_dy, grad_output) ||
-        !upload(gpu_gamma, gamma_.value().values()) ||
-        !upload(gpu_mean, cached_batch_mean_) || !upload(gpu_var, cached_batch_var_)) {
+    // grad_output 与 gamma 每次反向必须上传（外部输入）
+    gpu::GpuTensor gpu_dy, gpu_gamma;
+    if (!upload_tensor(gpu_dy, grad_output) ||
+        !upload(gpu_gamma, gamma_.value().values())) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 上传失败");
+    }
+
+    gpu::GpuTensor gpu_x, gpu_mean, gpu_var;
+    if (resident_ok) {
+        // 驻留复用：直接共享前向产出的 GPU 缓冲（零传输）
+        gpu_x = gpu_xhat_.share_buffer();
+        gpu_mean = gpu_stats_mean_.share_buffer();
+        gpu_var = gpu_stats_var_.share_buffer();
+    } else {
+        // CPU 前向链路：上传 CPU 反向缓存一次
+        gpu::GpuTensor tmp_x, tmp_mean, tmp_var;
+        if (!upload_tensor(tmp_x, cached_xhat_) ||
+            !upload(tmp_mean, cached_batch_mean_) || !upload(tmp_var, cached_batch_var_)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, "backward GPU 上传失败");
+        }
+        gpu_x = std::move(tmp_x);
+        gpu_mean = std::move(tmp_mean);
+        gpu_var = std::move(tmp_var);
     }
 
     // 分配输出
@@ -665,13 +692,53 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
     return mylib::result<Tensor>::success(std::move(result));
 }
 
-// 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，仅回退时这一次下载）
-// BN 的 GPU 前向训练态已在 forward_gpu_impl 中下载 cached_xhat_/cached_inv_std_/batch 统计
-// 到 CPU（见 lines 449-466），故正常路径此函数直接命中快速返回。
-// 本实现作为安全回退：若缓存意外为空，从 gpu_input_cache_ 下载原始输入并重建反向缓存。
-bool BatchNormOperator::sync_cpu_backward_cache_from_gpu() {
-    // 已有 CPU 反向缓存 → 无需再取回（GPU 前向训练态已填充）
+// 惰性取回 CPU 反向缓存：从 GPU 驻留统计缓冲（训练态 GPU 前向产出）下载
+// mean/var/x̂ 并补齐 inv_std。缓存已就绪或 GPU 缓冲无效时不产生传输。
+// 仅在真正回退 CPU backward 时触发这一次下载（最少传输）。
+bool BatchNormOperator::ensure_cpu_backward_cache_from_gpu_stats() {
     if (cached_xhat_.size() > 0 && !cached_inv_std_.empty()) return true;
+    if (!gpu_bwd_buffers_valid_ || !gpu_xhat_.has_gpu_buffer() ||
+        !gpu_stats_mean_.has_gpu_buffer() || !gpu_stats_var_.has_gpu_buffer()) {
+        return false;
+    }
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) return false;
+
+    gpu::GpuTensor mean_copy = gpu_stats_mean_.share_buffer();
+    gpu::GpuTensor var_copy = gpu_stats_var_.share_buffer();
+    gpu::GpuTensor xhat_copy = gpu_xhat_.share_buffer();
+    if (!ctx.download_from_gpu(mean_copy) || !ctx.download_from_gpu(var_copy) ||
+        !ctx.download_from_gpu(xhat_copy)) {
+        return false;
+    }
+
+    const size_t C = num_features_;
+    if (mean_copy.element_count() != C || var_copy.element_count() != C) return false;
+
+    cached_batch_mean_.assign(mean_copy.host_data().begin(), mean_copy.host_data().end());
+    cached_batch_var_.assign(var_copy.host_data().begin(), var_copy.host_data().end());
+    cached_xhat_ = Tensor(xhat_copy.has_shape() ? xhat_copy.shape()
+                                                : std::vector<size_t>{xhat_copy.element_count()});
+    const size_t n = std::min(cached_xhat_.size(), xhat_copy.host_data().size());
+    std::copy(xhat_copy.host_data().begin(),
+              xhat_copy.host_data().begin() + static_cast<std::ptrdiff_t>(n),
+              cached_xhat_.data());
+    cached_inv_std_.resize(C);
+    for (size_t c = 0; c < C; ++c) {
+        cached_inv_std_[c] = 1.0f / std::sqrt(cached_batch_var_[c] + eps_);
+    }
+    return true;
+}
+
+// 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，仅回退时这一次下载）
+// 优先从 GPU 驻留统计缓冲精确取回（ensure_cpu_backward_cache_from_gpu_stats），
+// 失败时作为安全回退：从 gpu_input_cache_ 下载原始输入并重建反向缓存。
+bool BatchNormOperator::sync_cpu_backward_cache_from_gpu() {
+    // 快速路径 1：CPU 反向缓存已就绪
+    if (cached_xhat_.size() > 0 && !cached_inv_std_.empty()) return true;
+
+    // 快速路径 2：训练态 GPU 前向产出的驻留统计缓冲仍在 → 精确取回一次
+    if (ensure_cpu_backward_cache_from_gpu_stats()) return true;
 
     // 无 GPU 输入缓存或算子未配置 → 无法取回
     if (!gpu_input_cache_.has_gpu_buffer() || num_features_ == 0) return false;

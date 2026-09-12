@@ -56,6 +56,9 @@ public:
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
+    // 回退 CPU backward 前按需取回 CPU 反向缓存 cached_input_（lazy，见 GpuOperator 基类注释）
+    bool sync_cpu_backward_cache_from_gpu() override;
+
     // 置脏 GPU 权重驻留缓存（权重被绕过 Parameter::dec_inplace 直接改写后调用）
     void invalidate_gpu_param_cache() { gpu_params_valid_ = false; }
 

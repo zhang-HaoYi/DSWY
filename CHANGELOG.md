@@ -16,7 +16,9 @@
 - **Dense GPU 权重驻留**（`operators/dense_operator.cpp`）：同上，`forward_gpu_impl` 不再每次前向重新上传权重
 - **对外接口**：两算子新增 `invalidate_gpu_param_cache()`，供绕过 `dec_inplace` 直接改写权重（如外部加载）的场景显式置脏
 - **收益**：推理时每层卷积权重（MB 级）每帧重传 → 仅上传一次；训练时每个优化器步长重传一次（此前每样本每层均重传）
-- ✅ **验证**：编译通过；`test_gpu_cpu_benchmark` GPU/CPU 对拍验收
+- **BatchNorm 训练态零下载**（`operators/batch_norm_operator.cpp`）：GPU 训练前向不再强制下载 mean/var/x̂（消除批量录制批内同步点）；统计驻留 GPU 成员缓冲，GPU backward 直接绑定复用（x̂/mean/var 零重传）；CPU 反向缓存改为回退 CPU backward 时惰性下载一次（`ensure_cpu_backward_cache_from_gpu_stats()`）
+- **修复 Dense GPU backward 既有缺陷**（`operators/dense_operator.cpp`）：GPU 前向 from_gpu 链路未填充 `cached_input_` 导致 backward 必然失败回退 CPU 且读空缓存报"梯度形状不匹配"。修复：① backward 优先复用前向 GPU 输入缓存（零重传，batch 从驻留缓冲推算）；② 新增 `sync_cpu_backward_cache_from_gpu()` 惰性重建 CPU 缓存；③ 前向有 host 镜像时填充 `cached_input_`（与 conv2d 模式一致）
+- ✅ **验证**：编译通过；test_gpu_batch_norm 3/3、test_gpu_dense 2/2、test_gpu_training_e2e 通过（loss 0.2476→0.0045，450 dispatch）；test_gpu_cpu_benchmark 对拍验收
 
 ---
 

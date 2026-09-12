@@ -1107,3 +1107,16 @@ DAG 前向（训练/推理）已实现设备一致性+最小传输+批量录制�
 
 ### 已知注意点
 - 若外部代码绕过 dec_inplace/	ouch() 直接经 Parameter::value() 非常量引用改写权重，需手动调用 invalidate_gpu_param_cache()，否则 GPU 缓存陈旧
+
+### 补充（同日第二批）：BN 训练态零下载 + Dense backward 修复
+
+#### BN 训练态零下载
+- 原问题：GPU 训练前向在 dispatch 后立即下载 mean/var/x̂（EC 级全量），在批量录制批次中间制造强制 GPU→CPU 同步点，削弱 end_batch_submit 一次提交的收益
+- 实现：gpu_stats_mean_/gpu_stats_var_/gpu_xhat_ 驻留成员缓冲 + gpu_bwd_buffers_valid_ 标记；GPU backward 直接 share_buffer 绑定复用（x̂/mean/var 零重传）；CPU 反向缓存（cached_xhat_/cached_batch_*/cached_inv_std_）经 nsure_cpu_backward_cache_from_gpu_stats() 仅在回退 CPU backward 时惰性下载
+- 语义保证：GPU backward 数值路径不变（同 buffer 同 shader）；running 统计更新仍只发生在 CPU 前向，行为不变
+
+#### Dense GPU backward 既有缺陷修复
+- 现象：test_gpu_training_e2e（Dense→ReLU→Dense）报 "dense2 反向传播失败（DenseOperator::backward: 梯度形状不匹配）"
+- 根因：dense 前向 from_gpu 链路（前层 GPU 共享输入，无 host 镜像）从不填充 cached_input_ → GPU backward 上传空缓存必然失败 → 回退 CPU backward 读空缓存报错（Dense 此前未覆写 sync_cpu_backward_cache_from_gpu）
+- 修复：① backward_gpu_impl 优先 share_buffer 复用 gpu_input_cache_（零重传），batch 从驻留缓冲元素数推算；② 覆写 sync_cpu_backward_cache_from_gpu() 下载一次重建 [batch,in] 缓存；③ 前向有 host 镜像时填充 cached_input_（与 conv2d 模式一致）
+- 验证：e2e loss 0.2476→0.0045（450 dispatch），dense/BN/对拍全绿
