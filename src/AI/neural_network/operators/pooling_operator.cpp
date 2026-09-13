@@ -583,6 +583,7 @@ mylib::result<gpu::ComputeOutput> MaxPoolOperator::forward_device(
 
 // MaxPool backward GPU 核
 mylib::result<Tensor> MaxPoolOperator::backward_gpu_impl(const Tensor& grad_output) {
+    print(MES::_inf, "<MaxPool> [DIAG] entering backward_gpu_impl");
     return maxpool_backward_gpu_impl(
         grad_output, gpu_input_cache_, gpu_output_cache_,
         gpu_in_h_, gpu_in_w_,
@@ -854,6 +855,7 @@ mylib::result<gpu::ComputeOutput> AvgPoolOperator::forward_device(
 
 // AvgPool backward GPU 核
 mylib::result<Tensor> AvgPoolOperator::backward_gpu_impl(const Tensor& grad_output) {
+    print(MES::_inf, "<AvgPool> [DIAG] entering backward_gpu_impl");
     return avgpool_backward_gpu_impl(
         grad_output, gpu_in_h_, gpu_in_w_,
         static_cast<size_t>(out_h_), static_cast<size_t>(out_w_),

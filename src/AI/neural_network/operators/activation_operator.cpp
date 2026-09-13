@@ -183,6 +183,7 @@ mylib::result<void> ActivationOperator::deserialize(const std::string& /*data*/)
 // GPU backward：dX = dY * activation_derivative(X)
 // 输入 cached_input_（前向缓存）和 grad_output，输出 grad_input
 mylib::result<Tensor> ActivationOperator::backward_gpu_impl(const Tensor& grad_output) {
+    print(MES::_inf, "<Activation> [DIAG] entering backward_gpu_impl");
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) {
         return mylib::result<Tensor>::failure(

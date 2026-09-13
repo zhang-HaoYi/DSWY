@@ -599,10 +599,12 @@ My_lib/
 `examples/大庚剑阵/sword_formation.cpp`：用本库的 WindowUI + SDL2 复刻原 three.js 原型（`index.html`）的「青竹蜂云剑」飞剑粒子群动画，500 把剑、四种阵型（莲花 / 护盾 / 游龙 / 大庚）与全部物理参数一一对齐。
 
 - **交互替换**：MediaPipe 手势识别 → 鼠标跟随（鼠标位置 unproject 到 z=0 平面作为剑阵中心）+ 按住键切阵型（左键护盾 / 右键大庚 / 中键游龙 / 松开莲花），滚轮缩放阵型（跨阵型保持、不被相机推拉抵消），右下角滑块实时增减剑数（50~1200），ESC 退出。
+- **炫彩剑阵**：左下角「炫彩剑阵」按钮切换 RGB 灯效模式——每把剑按黄金角分址 + 时间旋转，形成流动彩虹；关闭后恢复自定义颜色。
+- **调色盘**：左下角「调色盘」按钮展开 HSV 色盘面板（圆形色相环 + 正方形饱和度/明度方块），用户可自定义剑阵颜色；炫彩模式与自定义颜色互不干扰。
 - **性能架构**：SoA 连续存储 + 无状态 system 管线（formation/steering/projection）+ 软件 framebuffer（CPU 写 RGBA，每帧仅一次纹理上传 + 一次 blit），避免逐件即时绘制的掉帧。
 - **鱼群分离**：均匀空间哈希网格做 O(n) 多邻居分离（替代原型「只比较前一柄剑」），剑群移动时保持体积、不坍缩成一条线。
-- **窗口**：走库的高级封装 `declarative::create_frameless_window`（无边框 + 自绘标题栏）。
-- **构建/运行**：`cmake --build build --config Release --target example_dageng_sword_formation`，产物在 `build/bin/Release/大庚剑阵/`。
+- **窗口**：走库的高级封装 `declarative::create_frameless_window`（无边框 + 自绘标题栏，标题栏随窗口 resize 正确更新）。
+- **构建/运行**：`cmake --build build --config Release --target example_dageng_sword_formation`，产物在 `build/bin/Release/大庚剑阵/`；构建后自动复制 MSVC 运行时 DLL（vcruntime140.dll 等）到输出目录。
 
 ### my-cloud — 私有云存储系统
 
@@ -739,9 +741,9 @@ ctest -C Debug --test-dir build --output-on-failure
 
 **最新版本**: 1.14.27 (2026-09-04)
 
-**2026-09-04（neural_network 模型管理）**：新增 `ModelManager` header-only 类（`include/AI/neural_network/models/model_manager.h`），提供模型文件管理功能：保存/加载 ONNX 和 JSON+伴生.bin 格式、模型列表、删除、验证图片目录管理。默认路径为 `程序所在目录/res/models/模型名称/`。同时新增 `ModelJsonParser`（`include/parser/json/model_json_parser.h`）支持 JSON + 伴生 .bin 文件格式。验证图片保存位置已更新为模型目录下 `validation/epoch_X`。共新增 32 个单元测试（17 ModelManager + 15 集成测试）。
+**2026-09-12（大庚剑阵新增功能 + WindowUI 修复）**：大庚剑阵示例新增**炫彩剑阵**（RGB 流动彩虹灯效，黄金角分址 + 时间旋转）、**HSV 调色盘**（圆形色相环 + 正方形饱和度/明度方块，用户自定义剑阵颜色）；CMakeLists 新增 MSVC 运行时 DLL 构建后自动复制（vcruntime140.dll 等）；WindowUI 修复自绘标题栏随窗口 resize 未同步的问题（`scene::on_resize` + `window_context::set_size` 均更新标题栏 bounds）。
 
-**2026-09-04（Linux include 路径适配）**：为 Linux（大小写敏感文件系统）修正 6 处头文件 `#include` 相对路径/扩展名错误（AI/network 的 gguf_gpu_backend.h、gguf_inference.h、gguf_quant.h，UI/Window/utils/event_converter.h，rhi/glfw/glfw_context_manager.h，mylib_modules.h），运行时/接口零改动，静态扫描可解析一致 3280→3287、库内 unresolved 归零。详见 CHANGELOG。
+**2026-09-04（neural_network 模型管理）**：新增 `ModelManager` header-only 类（`include/AI/neural_network/models/model_manager.h`），提供模型文件管理功能：保存/加载 ONNX 和 JSON+伴生.bin 格式、模型列表、删除、验证图片目录管理。默认路径为 `程序所在目录/res/models/模型名称/`。同时新增 `ModelJsonParser`（`include/parser/json/model_json_parser.h`）支持 JSON + 伴生 .bin 文件格式。验证图片保存位置已更新为模型目录下 `validation/epoch_X`。共新增 32 个单元测试（17 ModelManager + 15 集成测试）。
 
 **2026-09-04（Linux include 路径适配）**：为 Linux（大小写敏感文件系统）修正 6 处头文件 `#include` 相对路径/扩展名错误（AI/network 的 gguf_gpu_backend.h、gguf_inference.h、gguf_quant.h，UI/Window/utils/event_converter.h，rhi/glfw/glfw_context_manager.h，mylib_modules.h），运行时/接口零改动，静态扫描可解析一致 3280→3287、库内 unresolved 归零。详见 CHANGELOG。
 
@@ -924,6 +926,30 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | YOLOv8 GPU batch>1 训练 | ✅ | DX12/OpenGL 双后端 batch=4 正常收敛，loss 从 22→19.6 趋势向下 |
 | DX12 三硬件队列 + 暂存池 | ✅ | RHI v1.4.0：DIRECT/COMPUTE/COPY 队列 + 256MB 有界暂存池 |
 | GL 加速链优化 | ✅ | 真 GEMM + Buffer/Descriptor 池 + 命令批处理；GL batch=4 反超 CPU |
+| AI 模块 Phase 1 调研 + DX12 路径启用 | 🔄 | 详见下方 |
+
+### AI 模块 Phase 1 调研与 DX12 路径启用（2026-09-13）
+
+**调研范围**：新神经网络分支内存泄漏排查 + 旧分支显存管理迁移评估 + DX12 路径启用差距分析。
+
+**已完成修复**：
+- **H1**: `compute_context` 析构函数释放 `vram_mon_` 裸指针泄漏
+- **H3**: `TensorRouter::store_compute()` 移除双重 CPU 数据存储（内存减半）
+- **H4**: Conv2d GPU backward 复用 forward 权重缓存（消除冗余上传）
+- **H5**: Conv2d CPU backward 预分配临时缓冲（减少峰值内存）
+- **T2-VRAM**: `compute_context_vram.cpp` 接入 DX12 VRAM 查询 + `vram_info.usage_pct`
+- **HLSL cbuffer**: 22 个 HLSL shader 统一添加 `register(b0)` + 16 字节对齐填充
+- **算子 DX12 分支**: 所有算子（activation/batch_norm/concat/conv2d/layout_adaptor/pooling/silu）添加 DX12 后端 shader 选择逻辑
+- **DX12 benchmark**: 新建 `test_gpu_cpu_benchmark_dx12.cpp`（CPU vs DX12 训练+推理基准）
+
+**当前阻塞问题**：
+- `test_gpu_cpu_benchmark_dx12` 运行时崩溃：`Access violation - no RTTI data!`
+- 诊断日志定位：crash 发生在 `ensure_descriptor_set()` 完成后、`bind_descriptor_set()` 调用 `layout_->bind_descriptor_set(set, set_index)` 时
+- 所有 forward 操作（conv2d_im2col → conv2d_gemm_tiled → bn_stats_forward → bn_output → silu_forward）DIAG 日志全部成功，但 crash 在最后一个 silu_forward 的 `ensure_descriptor_set` 返回后
+- 推测原因：`dx12_pipeline_layout::bind_descriptor_set` 或其调用链中存在 `dynamic_cast` 失败
+- 待排查：`dx12_descriptor_set.h` 中 `allocate` 时的 `dynamic_cast<dx12_descriptor_set_layout*>` 和 `dynamic_cast<dx12_descriptor_set*>`
+
+**详细报告**: `docs/compose/reports/2025-07-13-ai-module-phase1-report.md`
 
 ### 已完成里程碑
 

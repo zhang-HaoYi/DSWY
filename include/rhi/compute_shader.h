@@ -207,6 +207,10 @@ namespace rhi {
                 return false;
             }
 
+            print(MES::_inf, "<ComputeDispatcher> [DIAG] set_shader entry: name='{}', src_first32='{}'",
+                  config.name.empty() ? "(unnamed)" : config.name,
+                  config.shader_source.substr(0, 32));
+
             shader_config_ = config;
             push_constant_data_ = config.push_constants;
 
@@ -232,6 +236,8 @@ namespace rhi {
                 print(MES::_err, "<ComputeDispatcher> 创建计算着色器失败");
                 return false;
             }
+            print(MES::_inf, "<ComputeDispatcher> [DIAG] create_shader OK, ptr={}",
+                  reinterpret_cast<uintptr_t>(shader_unique.get()));
             shader_ = unique_to_shared(std::move(shader_unique));
 
             // 创建管线布局
@@ -240,6 +246,8 @@ namespace rhi {
                 print(MES::_err, "<ComputeDispatcher> 创建管线布局失败");
                 return false;
             }
+            print(MES::_inf, "<ComputeDispatcher> [DIAG] create_pipeline_layout OK, ptr={}",
+                  reinterpret_cast<uintptr_t>(layout_.get()));
 
             // 创建计算管线
             pipeline_ = device_->create_compute_pipeline(shader_.get(), layout_.get());
@@ -247,6 +255,8 @@ namespace rhi {
                 print(MES::_err, "<ComputeDispatcher> 创建计算管线失败");
                 return false;
             }
+            print(MES::_inf, "<ComputeDispatcher> [DIAG] create_compute_pipeline OK, ptr={}",
+                  reinterpret_cast<uintptr_t>(pipeline_.get()));
 
             // 存入缓存
             shader_cache_entry entry;
@@ -400,6 +410,8 @@ namespace rhi {
 
         // 调度计算着色器
         compute_result dispatch(const compute_dispatch_dims& dims) {
+            print(MES::_inf, "<ComputeDispatcher> [DIAG] entering dispatch: groups=({},{},{})",
+                  dims.group_count_x, dims.group_count_y, dims.group_count_z);
             compute_result result;
 
             // 使用缓存的指针或当前的 pipeline_/layout_
@@ -445,12 +457,15 @@ namespace rhi {
                 }
 
                 auto cmd_buffer = command_pool_->create_command_buffer();
+                print(MES::_inf, "<ComputeDispatcher> [DIAG] create_command_buffer OK, ptr={}",
+                      reinterpret_cast<uintptr_t>(cmd_buffer.get()));
                 if (!cmd_buffer) {
                     result.error_message = "创建命令缓冲区失败";
                     return result;
                 }
 
                 cmd_buffer->begin();
+                print(MES::_inf, "<ComputeDispatcher> [DIAG] cmd_buffer->begin() OK");
 
                 // 诊断：检查关键对象是否有效（仅调试日志开启时打印）
                 if (enable_debug_log) {
@@ -468,11 +483,13 @@ namespace rhi {
                     print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_pipeline");
                 }
                 cmd_buffer->bind_compute_pipeline(pipeline_to_use, layout_to_use);
-                
+                print(MES::_inf, "<ComputeDispatcher> [DIAG] bind_compute_pipeline OK");
+
                 if (enable_debug_log) {
                     print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_descriptor_set");
                 }
                 cmd_buffer->bind_compute_descriptor_set(descriptor_set_.get(), 0);
+                print(MES::_inf, "<ComputeDispatcher> [DIAG] bind_compute_descriptor_set OK");
 
                 if (!push_constant_data_.empty()) {
                     if (enable_debug_log) {
@@ -483,6 +500,7 @@ namespace rhi {
                         1,
                         static_cast<uint32_t>(push_constant_data_.size()),
                         push_constant_data_.data());
+                    print(MES::_inf, "<ComputeDispatcher> [DIAG] set_compute_root_constants OK");
                 } else if (enable_debug_log) {
                     print(MES::_war, "<ComputeDispatcher> [DEBUG] push_constant_data_ 为空!");
                 }
@@ -494,6 +512,8 @@ namespace rhi {
                           std::to_string(dims.group_count_z) + ")");
                 }
                 cmd_buffer->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
+                print(MES::_inf, "<ComputeDispatcher> [DIAG] dispatch OK, groups=({},{},{})",
+                      dims.group_count_x, dims.group_count_y, dims.group_count_z);
 
                 // 对 storage buffer 插入 UAV barrier，确保后续读回能看到写入结果
                 // 注意：必须在 end() 之前添加，否则 barrier 不会被录制到命令列表
@@ -504,8 +524,12 @@ namespace rhi {
                 }
 
                 cmd_buffer->end();
+                print(MES::_inf, "<ComputeDispatcher> [DIAG] cmd_buffer->end() OK");
 
+                print(MES::_inf, "<ComputeDispatcher> [DIAG] calling submit_and_wait...");
                 result.success = cmd_buffer->submit_and_wait();
+                print(MES::_inf, "<ComputeDispatcher> [DIAG] submit_and_wait returned: {}",
+                      result.success ? "true" : "false");
                 if (!result.success) {
                     result.error_message = "GPU提交并等待失败";
                 } else {
@@ -769,6 +793,7 @@ namespace rhi {
         // dispatch 前确保描述符集就绪：缓存命中复用，未命中分配 + 写入全部 pending 绑定
         void ensure_descriptor_set() {
             if (!descriptor_set_pending_) return;
+            print(MES::_inf, "<ComputeDispatcher> [DIAG] entering ensure_descriptor_set");
             descriptor_set_pending_ = false;
             if (!descriptor_pool_) {
                 print(MES::_err, "<ComputeDispatcher> 描述符池未就绪，无法创建描述符集");
@@ -796,9 +821,11 @@ namespace rhi {
                 print(MES::_err, "<ComputeDispatcher> 分配描述符集失败");
                 return;
             }
+            print(MES::_inf, "<ComputeDispatcher> [DIAG] descriptor_pool::allocate OK");
             if (!pending_writes_.empty()) {
                 set->write(pending_writes_);
             }
+            print(MES::_inf, "<ComputeDispatcher> [DIAG] descriptor set written");
             auto& entry = descriptor_set_cache_[key];
             entry.layout = layout;
             entry.set = std::shared_ptr<descriptor_set>(set.release());
