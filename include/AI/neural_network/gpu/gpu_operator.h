@@ -114,6 +114,9 @@ public:
     // 参数梯度（权重/偏置/BN 的 gamma,beta）仍在核内下载并累积到 Parameter。
     // 反向所需的输入只能来自前向的 gpu_input_cache_（零重传）；缺失时由子类返回
     // unavailable，交由调用方回退 CPU。
+    // ⚠️ 本入口**不经过** gpu_enabled()/compute_device() 门（与 run_gpu_forward/run_gpu_backward
+    // 不对称）：只由各 override 自检 ctx.available()。故 Task 4 若漏了给算子
+    // set_compute_device(RHI)，症状会是「前向失败、反向却照跑」——不是前向那样的干净回退。
     // 默认不实现 → 调用方回退 CPU 路径。
     // （不复用 run_gpu_backward：它绑定 CPU 张量边界，走它会强制一次上传+下载）
     virtual mylib::result<GpuTensor> backward_gpu_tensor(const GpuTensor& /*grad_output*/) {
@@ -140,6 +143,8 @@ protected:
 
     compute::compute_device device_ = compute::compute_device::CPU;  // 目标设备
     GpuTensor gpu_input_cache_;   // 本层 GPU 输入缓存（前层 GPU 输出共享）
+                                  // ⚠️ 可能被旧通道反向的输入补传改写（见 silu 的
+                                  // backward_gpu_impl 驻留缓存重传），Task 4/5 不要把它当纯前向产物读
     GpuTensor gpu_output_cache_;  // 本层 GPU 输出缓存（dispatch 成功，不下载）
 };
 

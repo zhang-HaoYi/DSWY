@@ -157,15 +157,21 @@ static void check_silu_backward_gpu_tensor(compute::compute_context& ctx, const 
 }
 
 // ── Conv2d：dX 对拍 + dw/db 仍累积到 Parameter ──
-static void check_conv2d_backward_gpu_tensor(compute::compute_context& ctx, const char* tag) {
-    operators::Conv2dOperator op_c(3, 8, 3, 1, 1);   // in=3,out=8,k=3,s=1,p=1
-    operators::Conv2dOperator op_g(3, 8, 3, 1, 1);
+// in_hw / stride 可参数化：默认 (8, 1) 时 H == OH、W == OW；I4 的 stride>1 用例刻意让
+// 输入空间尺寸 H=16 与输出尺寸 OH=8 **不同** —— 反向里 H/W 只能来自前向缓存、OH/OW 只能来自
+// dy，两类尺寸在那种用例下不再可混（否则「把 H 误写成 dy 的 shape()[2]」在数值、元素数、
+// 形状三处都看不出来）。
+static void check_conv2d_backward_gpu_tensor(compute::compute_context& ctx, const char* tag,
+                                             size_t stride = 1, size_t in_hw = 8) {
+    operators::Conv2dOperator op_c(3, 8, 3, stride, 1);   // in=3,out=8,k=3,p=1
+    operators::Conv2dOperator op_g(3, 8, 3, stride, 1);
     std::mt19937 r1(2024), r2(2024);                 // 同种子 → 两侧参数一致
     op_c.init_params(r1);
     op_g.init_params(r2);
 
-    auto in = make_input({2, 3, 8, 8}, 55);          // B=2, C=3>1（覆盖批量与多输入通道）
-    auto grad = make_input({2, 8, 8, 8}, 9);         // [B,OC,OH,OW]
+    const size_t out_hw = (in_hw + 2 * 1 - 3) / stride + 1;   // 输出空间尺寸（k=3,p=1）
+    auto in = make_input({2, 3, in_hw, in_hw}, 55);   // B=2, C=3>1（覆盖批量与多输入通道）
+    auto grad = make_input({2, 8, out_hw, out_hw}, 9); // [B,OC,OH,OW]
 
     DEBUG_EXPECT_TRUE(op_c.forward(in).ok());
     auto cpu_dx = op_c.backward(grad);
@@ -193,8 +199,16 @@ static void check_conv2d_backward_gpu_tensor(compute::compute_context& ctx, cons
     DEBUG_EXPECT_FALSE(gpu_dx.value().has_host());
     DEBUG_EXPECT_EQ(gpu_dx.value().element_count(), cpu_dx.value().size());
 
+    // dX 的几何必须回落到**输入**空间尺寸 H/W，而不是 dy 的 OH/OW（I4 的区分点）
+    DEBUG_EXPECT_TRUE(gpu_dx.value().has_shape());
+    if (gpu_dx.value().has_shape() && gpu_dx.value().shape().size() == 4) {
+        DEBUG_EXPECT_EQ(gpu_dx.value().shape()[2], in_hw);
+        DEBUG_EXPECT_EQ(gpu_dx.value().shape()[3], in_hw);
+    }
+
     const float md = max_diff_vs_cpu(ctx, gpu_dx.value(), cpu_dx.value());
-    std::cout << "[" << tag << "] grad_input max_diff=" << md << std::endl;
+    std::cout << "[" << tag << "] grad_input max_diff=" << md
+              << " (H in=" << in_hw << " OH out=" << out_hw << ")" << std::endl;
     DEBUG_EXPECT_TRUE(md < k_diff_threshold);
 
     // 参数梯度仍必须在核内下载并累积（dX 不出 GPU 不等于省掉参数梯度）
@@ -458,6 +472,214 @@ DEBUG_TEST_F(gpu_backward_tensor_fixture, silu_stale_resident_cache_is_reuploade
     }
     std::cout << "[SiLU 陈旧驻留缓存(重传后)] max_diff=" << md << std::endl;
     DEBUG_EXPECT_TRUE(md < k_diff_threshold);
+}
+
+// ── 用例 11：Conv2d stride=2（H(in)=16 ≠ OH(out)=8）GL 对拍 ──
+// I4：这条用例专为区分「输入空间尺寸 H/W」与「输出空间尺寸 OH/OW」而加。默认用例里 H==OH==8、
+// W==OW==8，把 H 误写成 dy 的 shape()[2] 时数值、元素数、形状三处全都看不出来；stride=2 让二者
+// 数值不同（H=16 vs OH=8），该类回归立刻变红（dX 元素数与 dX 形状断言都会先炸）。
+DEBUG_TEST_F(gpu_backward_tensor_fixture, conv2d_strided_backward_gpu_tensor_vs_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    check_conv2d_backward_gpu_tensor(ctx, "Conv2d stride=2(GL)", /*stride=*/2, /*in_hw=*/16);
+}
+
+// ── 用例 12：Conv2d stride=2 的 DX12 版本（HLSL 是独立源码文本，OH≠H 的索引同样要真跑到）──
+DEBUG_TEST_F(gpu_backward_tensor_dx12_fixture, conv2d_strided_backward_gpu_tensor_vs_cpu_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    check_conv2d_backward_gpu_tensor(ctx, "Conv2d stride=2(DX12)", /*stride=*/2, /*in_hw=*/16);
+}
+
+// ── 用例 13：Conv2d 错形梯度 → invalid_argument（I2 形状交叉校验的否定用例）──
+// 关键设计：这条梯度与「正确形状」**元素数完全相同**（2*8*4*16 = 1024 = 2*8*8*8），只是被
+// reshape 成错的 OH/OW。没有交叉校验时，旧代码会按调用方给的几何静默算出一个数值不同、
+// 体积不同的卷积反向（CPU 路径与改造前的旧通道都会拒绝）—— 去掉校验即变红。
+DEBUG_TEST_F(gpu_backward_tensor_fixture, conv2d_wrong_shaped_gradient_returns_invalid_argument) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    operators::Conv2dOperator op(3, 8, 3, 1, 1);
+    std::mt19937 rng(2024);
+    op.init_params(rng);
+    op.set_compute_device(compute::compute_device::RHI);
+
+    auto in = make_input({2, 3, 8, 8}, 61);       // 前向输出形状 [2,8,8,8]（out_h_=out_w_=8）
+    auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+
+    auto wrong = make_input({2, 8, 4, 16}, 62);   // 1024 元素（与正确形状同元素数）但 OH/OW 错
+    DEBUG_EXPECT_EQ(wrong.size(), static_cast<size_t>(2 * 8 * 8 * 8));
+    gpu::GpuTensor gpu_grad;
+    DEBUG_EXPECT_TRUE(to_gpu_tensor(ctx, gpu_grad, wrong));
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+    auto r = gop->backward_gpu_tensor(gpu_grad);
+    DEBUG_EXPECT_FALSE(r.ok());
+    if (!r.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(r.error()),
+                        static_cast<int>(mylib::error_code::invalid_argument));
+        std::cout << "[Conv2d 错形梯度] 显式失败: " << r.message() << std::endl;
+    }
+}
+
+// ── 用例 14：BatchNorm 错形梯度 → invalid_argument（I2 形状交叉校验的否定用例）──
+// 同样刻意保持元素数相同（2*3*6*4 = 144 = 2*4*6*3），只把通道维写成 3（≠ num_features_=4）。
+// 通道错位会让 shader 用错通道的统计/γ 计算梯度，静默出错值——必须在 dispatch 之前拒绝。
+DEBUG_TEST_F(gpu_backward_tensor_fixture, batch_norm_wrong_shaped_gradient_returns_invalid_argument) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    operators::BatchNormOperator op(4);
+    op.set_training(true);
+    op.set_compute_device(compute::compute_device::RHI);
+
+    auto in = make_input({2, 4, 6, 3}, 67);
+    auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+
+    auto wrong = make_input({2, 3, 6, 4}, 68);    // 144 元素但通道维 = 3 ≠ num_features_ = 4
+    DEBUG_EXPECT_EQ(wrong.size(), static_cast<size_t>(2 * 4 * 6 * 3));
+    gpu::GpuTensor gpu_grad;
+    DEBUG_EXPECT_TRUE(to_gpu_tensor(ctx, gpu_grad, wrong));
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+    auto r = gop->backward_gpu_tensor(gpu_grad);
+    DEBUG_EXPECT_FALSE(r.ok());
+    if (!r.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(r.error()),
+                        static_cast<int>(mylib::error_code::invalid_argument));
+        std::cout << "[BN 错形梯度] 显式失败: " << r.message() << std::endl;
+    }
+}
+
+// ── 用例 15：Conv2d 驻留输入缓存陈旧（元素数 ≠ 当前 cached_input_）→ 必须重传 cached_input_ ──
+// 时序：GPU 前向 {2,3,8,8}（1536 元素 → 写 gpu_input_cache_）→ CPU 前向 {2,3,6,6}（648 元素
+//      → 覆盖 cached_input_/out_h_/out_w_）→ GPU 张量反向（dy = {2,8,6,6}）。
+// 若无条件复用陈旧的驻留缓存，grad_input_elements 会拿 A 的 H/W(8,8) 配 B 的 dy 几何(6,6)，
+// 混合两种几何静默产出错值梯度；正确行为是与 dense_operator.cpp 同构地**重传 cached_input_**，
+// 使 H/W 与 gpu_x 同源，结果与 CPU 参考一致。这是 silu「陈旧驻留缓存」用例在 conv2d 上的镜像。
+DEBUG_TEST_F(gpu_backward_tensor_fixture, conv2d_stale_resident_cache_is_reuploaded) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    auto in_gpu = make_input({2, 3, 8, 8}, 79);   // 1536 元素：进 GPU 前向、写驻留缓存
+    auto in_cpu = make_input({2, 3, 6, 6}, 83);   // 648 元素：之后的 CPU 前向输入
+    auto grad   = make_input({2, 8, 6, 6}, 89);   // 576 元素：与 in_cpu 的输出几何对齐
+
+    operators::Conv2dOperator op(3, 8, 3, 1, 1);
+    std::mt19937 rng(2024);
+    op.init_params(rng);
+    op.set_compute_device(compute::compute_device::RHI);
+
+    auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(in_gpu, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+    DEBUG_EXPECT_EQ(op.gpu_input_cache().element_count(), in_gpu.size());
+
+    // CPU 前向覆盖 cached_input_/out_h_/out_w_/cached_batch_n_ → 驻留缓存相对当前输入陈旧
+    // （先断言陈旧确实成立，否则本用例会退化成与用例 2 等价的普通对拍）
+    DEBUG_EXPECT_TRUE(op.forward(in_cpu).ok());
+    DEBUG_EXPECT_NE(op.gpu_input_cache().element_count(), in_cpu.size());
+
+    operators::Conv2dOperator op_c(3, 8, 3, 1, 1);   // CPU 参考（同种子 → 参数一致）
+    std::mt19937 rng_c(2024);
+    op_c.init_params(rng_c);
+    DEBUG_EXPECT_TRUE(op_c.forward(in_cpu).ok());
+    auto cpu_dx = op_c.backward(grad);
+    DEBUG_EXPECT_TRUE(cpu_dx.ok());
+    if (!cpu_dx.ok()) return;
+
+    gpu::GpuTensor gpu_grad;
+    DEBUG_EXPECT_TRUE(to_gpu_tensor(ctx, gpu_grad, grad));
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+    auto gpu_dx = gop->backward_gpu_tensor(gpu_grad);
+    DEBUG_EXPECT_TRUE(gpu_dx.ok());
+    if (!gpu_dx.ok()) {
+        std::cout << "[Conv2d 陈旧驻留缓存] 运行失败: " << gpu_dx.message() << std::endl;
+        return;
+    }
+    DEBUG_EXPECT_EQ(gpu_dx.value().element_count(), cpu_dx.value().size());
+    const float md = max_diff_vs_cpu(ctx, gpu_dx.value(), cpu_dx.value());
+    std::cout << "[Conv2d 陈旧驻留缓存(重传后)] grad_input max_diff=" << md << std::endl;
+    DEBUG_EXPECT_TRUE(md < k_diff_threshold);
+
+    // dw/db 也必须按重传后的输入几何算：这正是「混合两种几何」无声出错的地方
+    const float mdw = max_diff_vec(op.parameters()[0]->grad(), op_c.parameters()[0]->grad());
+    const float mdb = max_diff_vec(op.parameters()[1]->grad(), op_c.parameters()[1]->grad());
+    std::cout << "[Conv2d 陈旧驻留缓存(重传后)] grad_weights max_diff=" << mdw
+              << ", grad_bias max_diff=" << mdb << std::endl;
+    DEBUG_EXPECT_TRUE(mdw < k_diff_threshold);
+    DEBUG_EXPECT_TRUE(mdb < k_diff_threshold);
+}
+
+// ── 用例 16：SiLU 「有 host 无 buffer」的 GpuTensor → invalid_argument（I3 契约校验）──
+// `set_host()` 会给出「有 host、有 element_count、无 buffer」的合法对象：放行它会让
+// bind_buffer 绑定空 shared_ptr（描述符写入空资源 → shader 读到不可预期数据）。
+// 与 conv2d/bn 的入参校验对齐；去掉 has_gpu_buffer() 判定即变红。
+DEBUG_TEST_F(gpu_backward_tensor_fixture, silu_host_only_tensor_returns_invalid_argument) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    operators::SiluOperator op;
+    op.set_compute_device(compute::compute_device::RHI);
+
+    auto in = make_input({2, 3, 4, 4}, 71);
+    auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+
+    // 刻意用 set_host 构造：element_count 非 0（不是「梯度为空」那条守卫能拦住的）
+    gpu::GpuTensor host_only;
+    auto host_grad = make_input({2, 3, 4, 4}, 73);
+    host_only.set_host(host_grad.values(), LayoutKind::image);
+    host_only.set_shape(host_grad.shape());
+    DEBUG_EXPECT_FALSE(host_only.has_gpu_buffer());
+    DEBUG_EXPECT_GT(host_only.element_count(), static_cast<size_t>(0));
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+    auto r = gop->backward_gpu_tensor(host_only);
+    DEBUG_EXPECT_FALSE(r.ok());
+    if (!r.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(r.error()),
+                        static_cast<int>(mylib::error_code::invalid_argument));
+        std::cout << "[SiLU 无 GPU 缓冲梯度] 显式失败: " << r.message() << std::endl;
+    }
 }
 
 int main(int argc, char** argv) {

@@ -676,7 +676,7 @@ git commit -m "feat(neural_network): 新增 _elementwise_add GPU 原语（NaN/in
 
 - [x] **Step 1: 在 GpuOperator 中新增虚函数**
 
-Edit `include/AI/neural_network/gpu/gpu_operator.h` — 在 `run_gpu_backward`（第 103-110 行）之后追加（真实实现 `gpu_operator.h:112-122`，逐字）：
+Edit `include/AI/neural_network/gpu/gpu_operator.h` — 在 `run_gpu_backward`（第 103-110 行）之后追加（真实实现 `gpu_operator.h:112-125`，逐字；其中标 ⚠️ 的两条约束为本轮质量审查 Minor 3/5 补充）：
 
 ```cpp
     // ── backward GPU 张量入口（与 run_gpu_backward 并存，职责分离）──
@@ -684,12 +684,25 @@ Edit `include/AI/neural_network/gpu/gpu_operator.h` — 在 `run_gpu_backward`�
     // 参数梯度（权重/偏置/BN 的 gamma,beta）仍在核内下载并累积到 Parameter。
     // 反向所需的输入只能来自前向的 gpu_input_cache_（零重传）；缺失时由子类返回
     // unavailable，交由调用方回退 CPU。
+    // ⚠️ 本入口**不经过** gpu_enabled()/compute_device() 门（与 run_gpu_forward/run_gpu_backward
+    // 不对称）：只由各 override 自检 ctx.available()。故 Task 4 若漏了给算子
+    // set_compute_device(RHI)，症状会是「前向失败、反向却照跑」——不是前向那样的干净回退。
     // 默认不实现 → 调用方回退 CPU 路径。
     // （不复用 run_gpu_backward：它绑定 CPU 张量边界，走它会强制一次上传+下载）
     virtual mylib::result<GpuTensor> backward_gpu_tensor(const GpuTensor& /*grad_output*/) {
         return mylib::result<GpuTensor>::failure(
             mylib::error_code::unavailable, "算子无 GPU 张量反向实现");
     }
+```
+
+同文件 `gpu_operator.h:144-148` 的成员注释（Minor 3，逐字）——`gpu_input_cache_` 自本轮起还可能被反向改写，Task 4/5 不得把它当纯前向产物读：
+
+```cpp
+    compute::compute_device device_ = compute::compute_device::CPU;  // 目标设备
+    GpuTensor gpu_input_cache_;   // 本层 GPU 输入缓存（前层 GPU 输出共享）
+                                  // ⚠️ 可能被旧通道反向的输入补传改写（见 silu 的
+                                  // backward_gpu_impl 驻留缓存重传），Task 4/5 不要把它当纯前向产物读
+    GpuTensor gpu_output_cache_;  // 本层 GPU 输出缓存（dispatch 成功，不下载）
 ```
 
 - [x] **Step 2: 写失败测试**
@@ -726,7 +739,7 @@ protected:
 };
 ```
 
-三个叶子算子共用同一套对拍逻辑（接收 `ctx` 与 `tag`），两个夹具的用例各调一次；对拍同时断言「返回的 dX 带 GPU 缓冲且**不带 host 镜像**」——这就是「dX 不出 GPU」的直接证据。真实文件里三者是**直接定义**（无前置声明）：`check_silu_backward_gpu_tensor` = `:118`、`check_conv2d_backward_gpu_tensor` = `:160`、`check_batch_norm_backward_gpu_tensor` = `:210`。
+三个叶子算子共用同一套对拍逻辑（接收 `ctx` 与 `tag`），两个夹具的用例各调一次；对拍同时断言「返回的 dX 带 GPU 缓冲且**不带 host 镜像**」——这就是「dX 不出 GPU」的直接证据。真实文件里三者是**直接定义**（无前置声明）：`check_silu_backward_gpu_tensor` = `:118`、`check_conv2d_backward_gpu_tensor` = `:164`（本轮 I4 起加 `stride`/`in_hw` 参数）、`check_batch_norm_backward_gpu_tensor` = `:224`。
 
 **用例清单（必须覆盖点）**：
 
@@ -739,9 +752,17 @@ protected:
 | 同上 | `silu_missing_forward_cache_returns_unavailable` | 缺前向 GPU 输入缓存 → `unavailable`（交调用方回退 CPU，不崩溃） |
 | 同上 | `silu_cache_size_mismatch_returns_invalid_argument` | **尺寸守卫（否定用例）**：前向输入 96 元素 + 梯度 72 元素 → `invalid_argument`，且**不得**跑到 shader |
 | 同上 | `silu_stale_resident_cache_is_reuploaded` | **陈旧驻留缓存（否定用例）**：GPU 前向(96) → CPU 前向(72) → `run_gpu_backward`(72)：旧通道必须**重传** `cached_input_` 而非复用陈旧缓存 |
+| 同上 | `conv2d_strided_backward_gpu_tensor_vs_cpu`（**本轮 I4 新增**，`:481`） | stride=2、in 16×16 → `H=16 ≠ OH=8`：区分「输入空间尺寸 H/W」与「输出空间尺寸 OH/OW」；另断言 dX `shape()[2/3] == in_hw` |
+| 同上 | `conv2d_wrong_shaped_gradient_returns_invalid_argument`（**本轮 I2 新增**，`:506`） | **形状交叉校验（否定用例）**：梯度元素数与正确形状**相同**（1024）但 reshape 成 `[2,8,4,16]` → `invalid_argument`，不得静默算出错体积的反向 |
+| 同上 | `batch_norm_wrong_shaped_gradient_returns_invalid_argument`（**本轮 I2 新增**，`:544`） | **形状交叉校验（否定用例）**：通道维 3 ≠ `num_features_` = 4（元素数 144 相同）→ `invalid_argument` |
+| 同上 | `conv2d_stale_resident_cache_is_reuploaded`（**本轮 I1 新增**，`:584`） | **陈旧驻留缓存（否定用例，silu 用例 10 的 conv2d 镜像）**：GPU 前向 8×8 → CPU 前向 6×6 → GPU 张量反向(dy 6×6) 必须重传 `cached_input_`，dX 与 dw/db 均须与 CPU 一致 |
+| 同上 | `silu_host_only_tensor_returns_invalid_argument`（**本轮 I3 新增**，`:649`） | **契约校验（否定用例）**：`set_host()` 造出的「有 host、有 element_count、无 buffer」GpuTensor → `invalid_argument`（不放行到 `bind_buffer`） |
 | `gpu_backward_tensor_dx12_fixture` | `conv2d_backward_gpu_tensor_vs_cpu_hlsl` | **DX12 零覆盖补齐①**（原生 HLSL 真实执行） |
 | 同上 | `batch_norm_backward_gpu_tensor_vs_cpu_hlsl` | **DX12 零覆盖补齐②** |
 | 同上 | `silu_backward_gpu_tensor_vs_cpu_hlsl` | DX12 SiLU 补一例（与 `test_gpu_dx12_cbs_silu` 互补：此处走新虚函数） |
+| 同上 | `conv2d_strided_backward_gpu_tensor_vs_cpu_hlsl`（**本轮 I4 新增**，`:492`） | DX12 的 stride=2 版本：HLSL 是独立源码文本，`OH≠H` 的索引同样要真跑到 |
+
+（本轮新增 6 例 I1/I2/I3/I4 用例 → 合计 **16 例**。）
 
 **长度断言（防真空绿）**：对拍助手 `max_diff_vs_cpu` / `max_diff_vec` 内部各自断言元素数相等
 （GPU 输出与 CPU 参考必须同长），三个 GPU 反向用例另各自断言
@@ -804,7 +825,7 @@ static void check_silu_backward_gpu_tensor(compute::compute_context& ctx, const 
 }
 ```
 
-（完整实现见本任务交付的 `tests/ai/neural_network/test_gpu_backward_tensor.cpp`；`check_conv2d_backward_gpu_tensor` = `:160`、`check_batch_norm_backward_gpu_tensor` = `:210`。）
+（完整实现见本任务交付的 `tests/ai/neural_network/test_gpu_backward_tensor.cpp`；`check_conv2d_backward_gpu_tensor` = `:164`、`check_batch_norm_backward_gpu_tensor` = `:224`。）
 
 三个共用 helper（真实实现 `test_gpu_backward_tensor.cpp:70-115`，逐字）：
 
@@ -941,7 +962,7 @@ Edit `include/AI/neural_network/operators/conv2d_operator.h` — 在 `sync_cpu_b
         const gpu::GpuTensor& grad_output) override;
 ```
 
-Edit `src/AI/neural_network/operators/conv2d_operator.cpp` — 把改造前的 `backward_gpu_impl` 拆成两个函数（落地后的真实行号：`backward_gpu_tensor` = `conv2d_operator.cpp:947-1154`，薄包装 `backward_gpu_impl` = `:1157-1191`）：
+Edit `src/AI/neural_network/operators/conv2d_operator.cpp` — 把改造前的 `backward_gpu_impl` 拆成两个函数（**本轮 I1/I2 修复后的真实行号**：`backward_gpu_tensor` = `conv2d_operator.cpp:947-1192`，薄包装 `backward_gpu_impl` = `:1195-1229`）：
 
 **(a) 新增 `backward_gpu_tensor`**：把原 `backward_gpu_impl` 的函数体整体搬入，共做**四处**改动：
 
@@ -953,11 +974,11 @@ Edit `src/AI/neural_network/operators/conv2d_operator.cpp` — 把改造前的 `
             mylib::error_code::invalid_argument, "backward_gpu_tensor: grad_output 无有效 GPU 缓冲");
     }
 ```
-3. **保留局部 lambda `upload`**（真实实现 `conv2d_operator.cpp:1010-1014`）——`gpu_x` 的 CPU 回退分支（同文件 `:1017` 的 `} else if (!upload(gpu_x, cached_input_)) {`）**仍需它**；**只删掉 `upload(gpu_dy, grad_output)` 这一处调用**（新函数的 `gpu_dy` 来自入参、无需上传），并把该处改为 `gpu_dy = grad_output.share_buffer()`；同时在其形状解析处优先用入参 shape：
+3. **保留局部 lambda `upload`**（本轮修复后真实实现 `conv2d_operator.cpp:1048-1052`）——`gpu_x` 的 CPU 回退分支（同文件 `:1055` 的 `} else if (!upload(gpu_x, cached_input_)) {`）**仍需它**；**只删掉 `upload(gpu_dy, grad_output)` 这一处调用**（新函数的 `gpu_dy` 来自入参、无需上传），并把该处改为 `gpu_dy = grad_output.share_buffer()`；同时在其形状解析处优先用入参 shape：
 
    ⚠️ 若误删整个 lambda，`gpu_x` 回退会**静默断链**（编译期不报错，只有缺形状输入时才会走到）。
 
-   真实实现 `conv2d_operator.cpp:947-1020`（逐字）：
+   真实实现 `conv2d_operator.cpp:947-1058`（逐字；含本轮 I1（输入来源一致性）与 I2（形状交叉校验）修复）：
 
 ```cpp
 mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
@@ -973,8 +994,45 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
             mylib::error_code::invalid_argument, "backward_gpu_tensor: grad_output 无有效 GPU 缓冲");
     }
 
-    // 形状参数：dy=[B,OC,OH,OW] 的形状权威给出 B/OC/OH/OW（入参已在 GPU，无需 CPU 侧解析）；
-    // 输入空间尺寸 H/W 只能来自前向缓存（dy 给不出）
+    // 张量形状交叉校验（与 CPU 路径 `Conv2dOperator::backward` 的逐维校验同构）：
+    // dy 的形状直接决定本次反向的几何（B/OC/OH/OW），错形梯度会静默算出体积与数值都不同的
+    // 反向结果（CPU 路径与改造前的旧代码都会拒绝）。成员为 0（前向从未维护）或无 shape 时
+    // 跳过校验 —— 宁可放行也不能误报打断合法调用。
+    if (grad_output.has_shape()) {
+        const auto& ds = grad_output.shape();
+        const auto mismatch = [&]() {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::invalid_argument,
+                "Conv2d backward GPU 张量反向：梯度形状与算子输出形状不匹配");
+        };
+        if (ds.size() == 4) {   // [B,OC,OH,OW]
+            if ((out_channels_ > 0 && ds[1] != out_channels_) ||
+                (out_h_ > 0 && ds[2] != static_cast<size_t>(out_h_)) ||
+                (out_w_ > 0 && ds[3] != static_cast<size_t>(out_w_)) ||
+                (cached_batch_n_ > 0 && ds[0] != cached_batch_n_)) {
+                return mismatch();
+            }
+        } else if (ds.size() == 3) {   // [OC,OH,OW]（对应 CPU 路径的 3D 兼容分支）
+            if ((out_channels_ > 0 && ds[0] != out_channels_) ||
+                (out_h_ > 0 && ds[1] != static_cast<size_t>(out_h_)) ||
+                (out_w_ > 0 && ds[2] != static_cast<size_t>(out_w_))) {
+                return mismatch();
+            }
+        }
+    }
+
+    // 输入来源选择：仅当「无 CPU 输入镜像（纯 GPU 前向路径）或驻留缓存与镜像元素数一致」时
+    // 复用驻留缓存（零传输），否则以 cached_input_ 为准重新上传；与 dense_operator.cpp 的既有
+    // 先例同构。不能无条件复用驻留缓存：GPU 前向(A 尺寸) → CPU 前向(B 尺寸) 交错后，驻留缓存
+    // 是 A 的输入而 OH/OW 来自 B 的 dy → grad_input_elements 会拿 A 的 H/W 配 B 的 OH/OW，
+    // 混合两种几何静默产出错值梯度（无处可察）。判定结果后面选 gpu_x 时复用，避免两处漂移。
+    const bool reuse_resident =
+        gpu_input_cache_.has_gpu_buffer() &&
+        (cached_input_.size() == 0 ||
+         gpu_input_cache_.element_count() == cached_input_.size());
+
+    // 形状参数：dy 给出 OC/OH/OW（其形状已在上方与算子输出形状交叉校验）；
+    // 输入空间尺寸 H/W 只能来自前向缓存，且必须与 gpu_x 的来源同源（见上）。
     size_t B = cached_batch_n_ > 0 ? cached_batch_n_ : 1;
     int OC = static_cast<int>(out_channels_);
     int IC = static_cast<int>(in_channels_);
@@ -988,8 +1046,9 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
         OH = static_cast<int>(grad_output.shape()[2]);
         OW = static_cast<int>(grad_output.shape()[3]);
     }
-    // 取回输入空间尺寸（兼容 gpu_input_cache_ 携带 shape 与 CPU 缓存两种来源）
-    if (gpu_input_cache_.has_shape() && gpu_input_cache_.shape().size() == 4) {
+    // 取回输入空间尺寸（与 gpu_x 同源：复用驻留缓存时取驻留 shape，重传时取 CPU 镜像）
+    if (reuse_resident && gpu_input_cache_.has_shape()
+        && gpu_input_cache_.shape().size() == 4) {
         B = gpu_input_cache_.shape()[0];   // 与 dy 的 B 同源，二者不一致时以前向输入为准
         H = static_cast<int>(gpu_input_cache_.shape()[2]);
         W = static_cast<int>(gpu_input_cache_.shape()[3]);
@@ -1028,15 +1087,15 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
         gt.set_host(t.values(), LayoutKind::image);
         return ctx.upload_to_gpu(gt);
     };
-    if (gpu_input_cache_.has_gpu_buffer()) {
-        gpu_x = gpu_input_cache_;   // 共享前向 GPU 输入 buffer，零上传
+    if (reuse_resident) {
+        gpu_x = gpu_input_cache_;   // 共享前向 GPU 输入 buffer，零上传（H/W 同取驻留 shape）
     } else if (!upload(gpu_x, cached_input_)) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward GPU 输入上传失败");
     }
 ```
 
-4. **保留**全部的 `ensure_params_on_gpu`、`gpu_x`（来自 `gpu_input_cache_`）、三步 dispatch；**删除**结尾对 `gpu_dx` 的 `download_from_gpu` 与 `Tensor result(...)` 构造。尾部两段（**参数梯度仍在核内下载累积** + **dX 打上自己的形状后返回**）真实实现 `conv2d_operator.cpp:1141-1153`（逐字）：
+4. **保留**全部的 `ensure_params_on_gpu`、`gpu_x`（来自 `gpu_input_cache_`）、三步 dispatch；**删除**结尾对 `gpu_dx` 的 `download_from_gpu` 与 `Tensor result(...)` 构造。尾部两段（**参数梯度仍在核内下载累积** + **dX 打上自己的形状后返回**）真实实现 `conv2d_operator.cpp:1179-1190`（逐字）：
 
 ```cpp
     // 参数梯度仍在核内下载并累积到 Parameter（dX 不出 GPU 不等于省掉它们）
@@ -1054,7 +1113,7 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
 ```
 
-**(b) `backward_gpu_impl` 重写为薄包装**（真实实现 `conv2d_operator.cpp:1157-1191`，逐字）：
+**(b) `backward_gpu_impl` 重写为薄包装**（真实实现 `conv2d_operator.cpp:1195-1229`，逐字）：
 
 ⚠️ **包装函数的返回张量形状必须取 `dl`（下载回来的 dX）自身携带的 shape，不能取 `grad_output.shape()`**：conv2d 的 dX 是 `[B,IC,H,W]`，而 `grad_output` 是 `[B,OC,OH,OW]`，二者元素数通常不同（如 `{2,3,8,8}` vs `{2,8,8,8}`）。若照 grad_output 形状构造，`result.size()` 会变成 1024 而实际只写了 384 个元素 → `test_gpu_conv2d` 的 `DEBUG_EXPECT_EQ(gpu_dx.size(), cpu_dx.size())` 立刻回归失败。
 
@@ -1107,11 +1166,13 @@ Edit `include/AI/neural_network/operators/silu_operator.h` — 在 `sync_cpu_bac
         const gpu::GpuTensor& grad_output) override;
 ```
 
-Edit `src/AI/neural_network/operators/silu_operator.cpp` — 把原 `backward_gpu_impl` 整体替换为下面两个函数（落地后：`backward_gpu_tensor` = `silu_operator.cpp:207-272`，薄包装 `backward_gpu_impl` = `:274-333`）。
+Edit `src/AI/neural_network/operators/silu_operator.cpp` — 把原 `backward_gpu_impl` 整体替换为下面两个函数（**本轮 I3 修复后的真实行号**：`backward_gpu_tensor` = `silu_operator.cpp:208-275`，薄包装 `backward_gpu_impl` = `:278-334`）。
 
-> **⚠️ 旧稿缺陷（Task 4/5 勿照抄）**：旧稿把包装函数写成"纯上传/下载"，**漏了 `silu_operator.cpp:294-316` 的输入补传段**——`backward_gpu_tensor` 要求前向 GPU 输入已驻留，而"CPU 前向 + `run_gpu_backward`"这条旧通道（`gpu_input_cache_` 为空、`cached_input_` 有值）若缺该段会直接返回 `unavailable`；而 Step 7 又要求 `test_gpu_dx12_cbs_silu`（正是走这条通道，见 `tests/ai/neural_network/test_gpu_dx12_cbs_silu.cpp:124/:131`）全 PASSED —— 即**旧稿自相矛盾**，照抄必红。
+> **⚠️ 旧稿缺陷（Task 4/5 勿照抄）**：旧稿把包装函数写成"纯上传/下载"，**漏了 `silu_operator.cpp:297-319` 的输入补传段**——`backward_gpu_tensor` 要求前向 GPU 输入已驻留，而"CPU 前向 + `run_gpu_backward`"这条旧通道（`gpu_input_cache_` 为空、`cached_input_` 有值）若缺该段会直接返回 `unavailable`；而 Step 7 又要求 `test_gpu_dx12_cbs_silu`（正是走这条通道，见 `tests/ai/neural_network/test_gpu_dx12_cbs_silu.cpp:124/:131`）全 PASSED —— 即**旧稿自相矛盾**，照抄必红。
 
-> **A5 可观测行为变更（记录）**：旧 `backward_gpu_impl` 里两条独立错误消息"设置 SiLU 反向着色器失败"/"创建 SiLU 反向描述符集失败"（两个 `if` 分支各自返回）在改造中**合并**为一个 `if (set_shader || create_and_bind_descriptor_set)` + 一条消息 `"SiLU backward 着色器设置失败"`（`silu_operator.cpp:257-259`）；同时 `"SiLU GPU 调度失败"` 更名为 `"SiLU backward 调度失败"`（`:261`）、`"backward GPU 下载失败"` 更名为 `"SiLU backward GPU 下载 grad_input 失败"`（`:325`）。合并后两条失败原因共用一条文案，属**可观测的诊断粒度下降**（真因仍可从上下文区分：着色器设置 vs 描述符集）；日志/诊断若依赖旧文案需同步。
+> **A5 可观测行为变更（记录）**：旧 `backward_gpu_impl` 里两条独立错误消息"设置 SiLU 反向着色器失败"/"创建 SiLU 反向描述符集失败"（两个 `if` 分支各自返回）在改造中**合并**为一个 `if (set_shader || create_and_bind_descriptor_set)` + 一条消息 `"SiLU backward 着色器设置失败"`（`silu_operator.cpp:260-262`）；同时 `"SiLU GPU 调度失败"` 更名为 `"SiLU backward 调度失败"`（`silu_operator.cpp:271`）、`"backward GPU 下载失败"` 更名为 `"SiLU backward GPU 下载 grad_input 失败"`（`silu_operator.cpp:328`）。合并后两条失败原因共用一条文案，属**可观测的诊断粒度下降**（真因仍可从上下文区分：着色器设置 vs 描述符集）；日志/诊断若依赖旧文案需同步。
+>
+> 行号注（本轮 Minor 1 更正）：本节初稿引用的 `:261`（调度失败消息）在**本轮 I3 之前**的真实位置是 `silu_operator.cpp:268`；本轮 I3 在该文件 `:216-220` 补了 3 行契约校验注释与判定，其后所有行号顺移 +3（`:257→260`、`:268→271`、`:325→328`）。以上均为实测行号。
 
 ```cpp
 // GPU 张量反向核（dX 不出 GPU）：复用前向的 GPU 输入缓存做零重传
@@ -1123,9 +1184,12 @@ mylib::result<gpu::GpuTensor> SiluOperator::backward_gpu_tensor(
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
     const size_t n = grad_output.element_count();
-    if (n == 0) {
+    // 契约校验与两个兄弟算子（conv2d/bn）对齐：`set_host()` 能构造出「有 host、有 element_count、
+    // 但无 buffer」的合法对象，若放行会让下面的 bind_buffer 拿到空 shared_ptr（描述符写入空资源，
+    // shader 读到不可预期数据）。
+    if (!grad_output.has_gpu_buffer() || n == 0) {
         return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::invalid_argument, "SiLU backward: 梯度为空");
+            mylib::error_code::invalid_argument, "SiLU backward: grad_output 无有效 GPU 缓冲");
     }
     // 反向所需的输入必须来自前向的 GPU 输入缓存（零重传）；缺失则交由调用方回退 CPU
     if (!gpu_input_cache_.has_gpu_buffer()) {
@@ -1251,9 +1315,9 @@ Edit `include/AI/neural_network/operators/batch_norm_operator.h` — 追加：
         const gpu::GpuTensor& grad_output) override;
 ```
 
-Edit `src/AI/neural_network/operators/batch_norm_operator.cpp` — 把改造前的 `backward_gpu_impl` 拆成两函数（落地后：`backward_gpu_tensor` = `batch_norm_operator.cpp:565-701`，薄包装 `backward_gpu_impl` = `:704-736`），**改动点下述五处**：
+Edit `src/AI/neural_network/operators/batch_norm_operator.cpp` — 把改造前的 `backward_gpu_impl` 拆成两函数（**本轮 I2 修复后的真实行号**：`backward_gpu_tensor` = `batch_norm_operator.cpp:565-724`，薄包装 `backward_gpu_impl` = `:727-759`），**改动点下述五处**：
 
-1. **签名 + 新增入参校验 + 形状解析**（真实实现 `batch_norm_operator.cpp:565-583`，逐字）：
+1. **签名 + 新增入参校验 + 形状交叉校验 + 形状解析**（真实实现 `batch_norm_operator.cpp:565-607`，逐字）：
 
 ```cpp
 mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
@@ -1268,6 +1332,29 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
             mylib::error_code::invalid_argument, "backward_gpu_tensor: grad_output 无有效 GPU 缓冲");
     }
 
+    // 张量形状交叉校验（与 CPU 路径 `BatchNormOperator::backward` 的形状校验同构）：
+    // 通道维必须与 num_features_ 一致，否则归一化统计与梯度通道错位（CPU 路径会拒绝）。
+    // GPU 前向驻留的 x̂ 形状可用时再逐维比对（dy 与 x̂ 同形是反向算子被正确编排的前提，
+    // 否则 shader 按 dy 的 EC 索引 x̂ 会静默错读）；rank 不同时跳过（3D/4D 兼容由 CPU 路径
+    // 的 unsqueeze 规则承担）。成员为 0 / 无 shape 时一并跳过——宁可放行也不能误报打断合法调用。
+    if (grad_output.has_shape()) {
+        const auto& ds = grad_output.shape();
+        const auto mismatch = [&]() {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::invalid_argument,
+                "BatchNorm backward GPU 张量反向：梯度形状与算子输出形状不匹配");
+        };
+        if (num_features_ > 0 &&
+            ((ds.size() == 4 && ds[1] != num_features_) ||
+             (ds.size() == 3 && ds[0] != num_features_))) {
+            return mismatch();
+        }
+        if (gpu_bwd_buffers_valid_ && gpu_xhat_.has_shape() &&
+            gpu_xhat_.shape().size() == ds.size() && gpu_xhat_.shape() != ds) {
+            return mismatch();
+        }
+    }
+
     size_t C = num_features_;
     size_t EC = grad_output.element_count();
     // spatial = H*W（每样本每通道的空间维）；batch 由 shader 按 EC/(C*S) 反推
@@ -1277,9 +1364,9 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
     }
 ```
 
-（入参校验与 conv2d 同构：新入口的 `grad_output` 来自 GPU 通道，无 GPU 缓冲即契约违反。）
+（入参校验与 conv2d 同构：新入口的 `grad_output` 来自 GPU 通道，无 GPU 缓冲即契约违反。形状交叉校验为本轮 I2 补入。）
 
-2. **`gpu_dy` 改为共享入参**（删除原有的 `upload_tensor(gpu_dy, grad_output)`；真实实现 `batch_norm_operator.cpp:608-609`）：
+2. **`gpu_dy` 改为共享入参**（删除原有的 `upload_tensor(gpu_dy, grad_output)`；真实实现 `batch_norm_operator.cpp:632-633`）：
 
 ```cpp
     // dy 来自入参（已在 GPU，零传输）；gamma 是外部输入，每次反向仍需上传
@@ -1288,13 +1375,13 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
 
 （`gpu_gamma` 仍按原样上传，其余 `resident_ok` 分支、`gpu_x/gpu_mean/gpu_var` 的复用与上传逻辑**原样保留**。）
 
-3. **dX 保留梯度形状**（真实实现 `batch_norm_operator.cpp:643`；BN 的 dX 与 dy 同形同元素数，但仍显式打形状，供上层/包装函数不必依赖 CPU 侧形状）：
+3. **dX 保留梯度形状**（真实实现 `batch_norm_operator.cpp:666`；BN 的 dX 与 dy 同形同元素数，但仍显式打形状，供上层/包装函数不必依赖 CPU 侧形状）：
 
 ```cpp
     if (grad_output.has_shape()) gpu_dx.set_shape(grad_output.shape());
 ```
 
-4. **保留参数梯度下载累积 + 返回 GPU 张量而非下载**（真实实现 `batch_norm_operator.cpp:689-700`，逐字；替换原函数结尾的 `download_from_gpu(gpu_dx)` + 构造 `Tensor result` 段落）：
+4. **保留参数梯度下载累积 + 返回 GPU 张量而非下载**（真实实现 `batch_norm_operator.cpp:712-723`，逐字；替换原函数结尾的 `download_from_gpu(gpu_dx)` + 构造 `Tensor result` 段落）：
 
 ```cpp
     // 参数梯度仍在核内下载并累积到 Parameter（dX 不出 GPU 不等于省掉它们）
@@ -1311,7 +1398,7 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
     return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
 ```
 
-**保留段（未改动，逐字，`batch_norm_operator.cpp:635-687`）—— 输出分配 / eps 位表示 / 着色器与 8 个 storage buffer binding / `dispatch_global(C,1,1)`**：
+**保留段（未改动，逐字，`batch_norm_operator.cpp:658-710`）—— 输出分配 / eps 位表示 / 着色器与 8 个 storage buffer binding / `dispatch_global(C,1,1)`**：
 
 ```cpp
     // 分配输出
@@ -1371,7 +1458,7 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
 
 （`download_from_gpu(gpu_dgamma)` / `download_from_gpu(gpu_dbeta)` + `gamma_.add_grad_inplace` / `beta_.add_grad_inplace` 段落**必须保留在 return 之前**。）
 
-5. **新增 `backward_gpu_impl` 包装函数**（真实实现 `batch_norm_operator.cpp:703-736`，逐字）：
+5. **新增 `backward_gpu_impl` 包装函数**（真实实现 `batch_norm_operator.cpp:727-759`，逐字）：
 
 ```cpp
 // GPU backward（CPU 梯度通道）：上传 dy → 调 GPU 张量反向核 → 下载 dX
@@ -1467,8 +1554,22 @@ git commit -m "feat(neural_network): GpuOperator::backward_gpu_tensor + conv2d/b
   - 新增两例：`[SiLU 缓存尺寸不一致] 显式失败: SiLU backward GPU: 前向输入缓存元素数与梯度不一致`、`[SiLU 陈旧驻留缓存(重传后)] max_diff=5.96046e-08`
 - 回归（与 `f21c305` 基线**逐值一致**）：`test_gpu_conv2d` → `[  PASSED  ] 4`（`Conv2d 3x3 4.76837e-07`、`Conv2d 1x1 2.38419e-07`、`Conv backward grad_input 9.53674e-07`、`grad_weights 2.38419e-06, grad_bias 2.86102e-06`）；`test_gpu_batch_norm` → `[  PASSED  ] 3`（`BN Train Forward 3.57628e-07`、`BN backward grad_input 2.38419e-07`、`dgamma 4.76837e-07, dbeta 0`）；`test_gpu_dx12_cbs_silu` → `[  PASSED  ] 1`（GL 与 DX12 各一轮：`SiLU 前向 5.96046e-08 / 1.19209e-07`、`SiLU 反向 1.19209e-07`、`CBS 前向 7.15256e-07`）——后者正是"CPU forward + `run_gpu_backward`"那条旧通道，专门校验本次缓存一致性修复未打断它。
 - 反例实验（证明守卫会红，非真空绿）：注释掉 silu 尺寸守卫 → `[  FAILED  ] gpu_backward_tensor_fixture.silu_cache_size_mismatch_returns_invalid_argument (1 failure)` + `[  FAILED  ] 1`，exit 1；还原（SHA256 一致）后 `[  PASSED  ] 10`。另一次：把包装端缓存选择退回旧判定（只判 `has_gpu_buffer()`）→ `silu_stale_resident_cache_is_reuploaded` 变红，报 `运行失败: SiLU backward GPU: 前向输入缓存元素数与梯度不一致`。
-- 计划缺陷处理汇总（本节 = 审查 C18）：① **Step 5a 补回包装端"输入补传"段**（旧稿缺失 → 旧通道必返回 `unavailable`，与 Step 7 要求 `test_gpu_dx12_cbs_silu` 全绿**自相矛盾**）；② 补 conv2d 入参校验（`conv2d_operator.cpp:955-958`）与 dX 形状（`:1152`、包装端 `:1187-1188`）、bn 入参校验（`batch_norm_operator.cpp:572-575`）与 `gpu_dx.set_shape`（`:643`）；③ 失效行号更正（`:995-999`/`:1006` → `:1010-1014`/`:1017`）；④ Step 1–8 状态勾选 + 本节交付证据补齐；⑤ silu 错误文案合并记为**可观测变更**（见 Step 5a）。
+- 计划缺陷处理汇总（本节 = 审查 C18）：① **Step 5a 补回包装端"输入补传"段**（旧稿缺失 → 旧通道必返回 `unavailable`，与 Step 7 要求 `test_gpu_dx12_cbs_silu` 全绿**自相矛盾**）；② 补 conv2d 入参校验（`conv2d_operator.cpp:955-958`）与 dX 形状（`:1152`、包装端 `:1187-1188`）、bn 入参校验（`batch_norm_operator.cpp:572-575`）与 `gpu_dx.set_shape`（`:643`）；③ 失效行号更正（`:995-999`/`:1006` → `:1010-1014`/`:1017`；**该批行号在本轮 I1/I2 修复后再次顺移**——`upload` lambda 现为 `conv2d_operator.cpp:1048-1052`、其回退分支现为 `:1055`、dX 形状现为 `:1190`、包装端现为 `:1219-1225`）；④ Step 1–8 状态勾选 + 本节交付证据补齐；⑤ silu 错误文案合并记为**可观测变更**（见 Step 5a）。
 - 用例数由 8 增至 10 的原因：新增两个**否定用例**（尺寸不一致守卫 / 陈旧驻留缓存重传），对应用户级风险"陈旧输入被静默当成本次结果"。
+
+**本轮修复（Task 3 代码质量审查 I1/I2/I3/I4 + Minor 1/3/5）交付证据（真实运行输出）**
+
+- **I2（形状交叉校验，最重要）**：`conv2d_operator.cpp:960-986` 与 `batch_norm_operator.cpp:577-599` 各补一段与 CPU 路径同构的逐维校验（成员为 0 / 无 shape 时跳过，不误报）。理由修订：本节原写的"dy 形状即权威、入参已在 GPU 无需 CPU 侧解析"**已不成立**——该措辞正是让 GPU 张量入口比 CPU 路径**校验更弱**的原因，现改为实测契约「与 CPU 路径同构的交叉校验；已知成员未就绪时跳过」。
+- **I1（conv2d 驻留输入缓存一致性）**：`:992-997` 引入 `reuse_resident`（与 `dense_operator.cpp:422-425` 同构），`:1013` 的 H/W 来源与 `:1053` 的 `gpu_x` 选择**共用同一判定**（否则重传了 x 却仍按陈旧 H/W 建几何，混合两种几何依旧静默出错）。
+- **I3（silu 契约校验）**：`silu_operator.cpp:216-222` 由 `if (n == 0)` 改为 `if (!grad_output.has_gpu_buffer() || n == 0)`，与 conv2d/bn 对齐。
+- **I4（stride>1 用例）**：`test_gpu_backward_tensor.cpp:164` 的对拍 helper 加 `stride`/`in_hw` 参数；新增 `:481`（GL）与 `:492`（DX12）两例 `Conv2dOperator(3,8,3,2,1)` + in `{2,3,16,16}` → `H=16 ≠ OH=8`。
+- 新测试：`[  PASSED  ] 16`，exit 0，GL 与 DX12 **全部真实执行**（无 `[跳过]`）。关键数值：
+  - 原有 10 例**逐值不变**：`[Silu(GL)] 5.96046e-08`、`[Conv2d(GL)] grad_input 9.53674e-07（grad_weights 2.38419e-06, grad_bias 2.86102e-06）`、`[BN(GL)] 2.38419e-07（dgamma 4.76837e-07, dbeta 0）`、`[Conv2d(DX12)] 9.53674e-07`、`[BN(DX12)] 3.57628e-07`、`[Silu(DX12)] 5.96046e-08`、`[SiLU 缓存尺寸不一致]`/`[SiLU 陈旧驻留缓存(重传后)] 5.96046e-08`。
+  - 新增：`[Conv2d stride=2(GL)] grad_input max_diff=3.57628e-07 (H in=16 OH out=8)`（`grad_weights 2.86102e-06, grad_bias 2.86102e-06`）；`[Conv2d stride=2(DX12)]` 同值；`[Conv2d 错形梯度] 显式失败: Conv2d backward GPU 张量反向：梯度形状与算子输出形状不匹配`；`[BN 错形梯度] 显式失败: BatchNorm backward GPU 张量反向：梯度形状与算子输出形状不匹配`；`[Conv2d 陈旧驻留缓存(重传后)] grad_input max_diff=4.76837e-07（grad_weights 2.38419e-06, grad_bias 1.90735e-06）`；`[SiLU 无 GPU 缓冲梯度] 显式失败: SiLU backward: grad_output 无有效 GPU 缓冲`。
+- 回归（与 `fa6fdaa` 基线**逐值一致**）：`test_gpu_conv2d` → `[  PASSED  ] 4`（`3x3 4.76837e-07`、`1x1 2.38419e-07`、`backward grad_input 9.53674e-07`、`grad_weights 2.38419e-06, grad_bias 2.86102e-06`）；`test_gpu_batch_norm` → `[  PASSED  ] 3`（`BN Train Forward 3.57628e-07`、`BN backward grad_input 2.38419e-07`、`dgamma 4.76837e-07, dbeta 0`）；`test_gpu_dx12_cbs_silu` → `[  PASSED  ] 1`（GL/DX12 各一轮，`SiLU 前向 5.96046e-08 / 1.19209e-07`、`SiLU 反向 1.19209e-07`、`CBS 前向 7.15256e-07`）。扩展回归：`test_gpu_conv2d_gemm` 7/7、`test_gpu_batch_norm_inference` 3/3、`test_gpu_batch_recording` 7/7、`test_gpu_training_e2e` 1/1（`0.247555 → 0.00450787`，与既有基线一致）。
+- 反例实验①（**四处守卫全部临时禁用**：conv2d/bn 形状校验 `#if 0`、conv2d 缓存判定退回旧形、silu 守卫退回 `n == 0`）→ `[  PASSED  ] 12` / `[  FAILED  ] 4`，exit 1，且**恰为四个新否定用例**：`conv2d_wrong_shaped_gradient_returns_invalid_argument`、`batch_norm_wrong_shaped_gradient_returns_invalid_argument`、`conv2d_stale_resident_cache_is_reuploaded`（`grad_input max_diff=3.21313`、`grad_weights max_diff=10.6399` —— 真实数值污染）、`silu_host_only_tensor_returns_invalid_argument`（旧守卫下走到 `SiLU backward 调度失败: bind SSBO binding=1 失败: buffer=NULL` —— 正是 I3 指出的"描述符写入空资源"）。还原后 SHA256 逐个一致 → `[  PASSED  ] 16`。
+- 反例实验②（I4 的区分力：把 `H/W` 误写成 `dy` 的 `shape()[2/3]`）→ **只有** stride 用例变红：`[Conv2d stride=2(GL)] grad_input max_diff=3.0593`、`grad_weights 15.8602`，`[  FAILED  ] 2`（GL+DX12 的 stride 例），而 `H==OH` 的原有 conv2d 用例仍绿 —— 这正是 I4 存在的理由（旧用例在数值/元素数/形状三处都看不出 H/OH 混淆）。还原（SHA256 一致）后 `[  PASSED  ] 16`。
+- 文档类 Minor：**Minor 1** 本节 `:261` 行号更正为实测 `silu_operator.cpp:271`（并说明 I3 导致的 +3 顺移）；**Minor 3** `gpu_operator.h:145-147` 补 `gpu_input_cache_` 可能被旧通道反向改写；**Minor 5** `gpu_operator.h:117-119` 补明本入口不过 `gpu_enabled()` 门 → Task 4 漏 `set_compute_device(RHI)` 的症状是"前向失败、反向却照跑"。
 
 验证命令：
 
@@ -2501,7 +2602,11 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 | Task 6 审计 | 计划 Task 6 内联块引用 `deps`，但 `deps` 真实声明在 `src/AI/neural_network/training/dag_trainer.cpp:508`，位于计划插入锚点（`:497/:498`）**之后** → 开工时必须在新块内自行声明，否则 C2065 | 开工 Task 6 时 |
 | Task 7 审计 | `tests/ai/CMakeLists.txt` 的 `test_ai` 聚合列表需补齐全部新测试目标 | 开工 Task 7 时 |
 | Task 3 实施发现 | `backward_gpu_impl` 包装函数的 dX 形状必须取自下载缓冲 `dl` 自身携带的 shape（conv2d 的 dX 是 `[B,IC,H,W]`，与 `grad_output` 的 `[B,OC,OH,OW]` 元素数不同）；若照 plan 初稿用 `grad_output.shape()` 会静默错形并回归失败 —— 已在 Task 3 就地修正计划 | Task 4/5 复用同一模式时注意 |
-| Task 3 实施发现 | conv2d `backward_gpu_tensor` 的输入空间尺寸仍只能来自 `gpu_input_cache_`/`cached_input_`（dy 形状给不出 H/W）；若上层仅传无 shape 的 GPU 张量链，需保证 `gpu_input_cache_` 带 shape（`run_gpu_forward` 已保证） | Task 4/5 |
+| Task 3 实施发现 | conv2d `backward_gpu_tensor` 的输入空间尺寸仍只能来自 `gpu_input_cache_`/`cached_input_`（dy 形状给不出 H/W）；若上层仅传无 shape 的 GPU 张量链，需保证 `gpu_input_cache_` 带 shape（`run_gpu_forward` 已保证）——本轮 I1 起还要求 H/W 与 `gpu_x` 的实际来源**同源**（`conv2d_operator.cpp:992-997` 的 `reuse_resident` 同时决定 `:1013` 的 H/W 与 `:1053` 的 `gpu_x`） | Task 4/5 |
+| Task 3 质量审查 Minor 2 | 新测试对拍阈值 `1e-3f` 偏松（同算子 `test_gpu_conv2d` 用 `1e-4f`，Task 1/2 用 `1e-6f`；实测最大差 ≤2.4e-6）→ 可择机收紧 | 后续 |
+| Task 3 质量审查 Minor 4 | 旧通道每次反向比重构前多一条 DIAG `_log` 写盘（包装端 + 核体各一条）→ 非缺陷，纯日志增量 | 后续 |
+| Task 3 质量审查建议 | `conv2d_operator.cpp` 的 `backward_gpu_tensor` 内部有**三段 ~25 行近重复**（仅 shader 名/push constants/绑定数不同），应抽一个局部 `run_stage` 助手。但（a）计划要求逐字搬移、（b）数值关键路径唯一哨兵是 e2e 对拍差、（c）非本次引入 → 留给 Task 5/6 再次触碰该文件时或作为独立清理项 | Task 5/6 或独立清理 |
+| Task 3 质量审查 I2 附带 | 本次已把 GPU 张量入口的形状校验对齐 CPU 路径（`conv2d_operator.cpp:960-986`、`batch_norm_operator.cpp:577-599`）；但**旧通道包装端仍会 `set_shape(grad_output.shape())`**（`conv2d_operator.cpp:1208`），若未来希望旧通道行为与改造前**逐位**一致，需重新评估 B 的来源（`cached_input_.ndim()==3` 时的分支）→ 记录为已知取舍 | 后续 |
 
 ---
 

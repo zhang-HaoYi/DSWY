@@ -574,6 +574,29 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
             mylib::error_code::invalid_argument, "backward_gpu_tensor: grad_output 无有效 GPU 缓冲");
     }
 
+    // 张量形状交叉校验（与 CPU 路径 `BatchNormOperator::backward` 的形状校验同构）：
+    // 通道维必须与 num_features_ 一致，否则归一化统计与梯度通道错位（CPU 路径会拒绝）。
+    // GPU 前向驻留的 x̂ 形状可用时再逐维比对（dy 与 x̂ 同形是反向算子被正确编排的前提，
+    // 否则 shader 按 dy 的 EC 索引 x̂ 会静默错读）；rank 不同时跳过（3D/4D 兼容由 CPU 路径
+    // 的 unsqueeze 规则承担）。成员为 0 / 无 shape 时一并跳过——宁可放行也不能误报打断合法调用。
+    if (grad_output.has_shape()) {
+        const auto& ds = grad_output.shape();
+        const auto mismatch = [&]() {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::invalid_argument,
+                "BatchNorm backward GPU 张量反向：梯度形状与算子输出形状不匹配");
+        };
+        if (num_features_ > 0 &&
+            ((ds.size() == 4 && ds[1] != num_features_) ||
+             (ds.size() == 3 && ds[0] != num_features_))) {
+            return mismatch();
+        }
+        if (gpu_bwd_buffers_valid_ && gpu_xhat_.has_shape() &&
+            gpu_xhat_.shape().size() == ds.size() && gpu_xhat_.shape() != ds) {
+            return mismatch();
+        }
+    }
+
     size_t C = num_features_;
     size_t EC = grad_output.element_count();
     // spatial = H*W（每样本每通道的空间维）；batch 由 shader 按 EC/(C*S) 反推

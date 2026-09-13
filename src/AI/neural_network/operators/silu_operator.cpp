@@ -213,9 +213,12 @@ mylib::result<gpu::GpuTensor> SiluOperator::backward_gpu_tensor(
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
     const size_t n = grad_output.element_count();
-    if (n == 0) {
+    // 契约校验与两个兄弟算子（conv2d/bn）对齐：`set_host()` 能构造出「有 host、有 element_count、
+    // 但无 buffer」的合法对象，若放行会让下面的 bind_buffer 拿到空 shared_ptr（描述符写入空资源，
+    // shader 读到不可预期数据）。
+    if (!grad_output.has_gpu_buffer() || n == 0) {
         return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::invalid_argument, "SiLU backward: 梯度为空");
+            mylib::error_code::invalid_argument, "SiLU backward: grad_output 无有效 GPU 缓冲");
     }
     // 反向所需的输入必须来自前向的 GPU 输入缓存（零重传）；缺失则交由调用方回退 CPU
     if (!gpu_input_cache_.has_gpu_buffer()) {

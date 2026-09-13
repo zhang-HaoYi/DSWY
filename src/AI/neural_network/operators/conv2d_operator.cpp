@@ -957,8 +957,45 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
             mylib::error_code::invalid_argument, "backward_gpu_tensor: grad_output 无有效 GPU 缓冲");
     }
 
-    // 形状参数：dy=[B,OC,OH,OW] 的形状权威给出 B/OC/OH/OW（入参已在 GPU，无需 CPU 侧解析）；
-    // 输入空间尺寸 H/W 只能来自前向缓存（dy 给不出）
+    // 张量形状交叉校验（与 CPU 路径 `Conv2dOperator::backward` 的逐维校验同构）：
+    // dy 的形状直接决定本次反向的几何（B/OC/OH/OW），错形梯度会静默算出体积与数值都不同的
+    // 反向结果（CPU 路径与改造前的旧代码都会拒绝）。成员为 0（前向从未维护）或无 shape 时
+    // 跳过校验 —— 宁可放行也不能误报打断合法调用。
+    if (grad_output.has_shape()) {
+        const auto& ds = grad_output.shape();
+        const auto mismatch = [&]() {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::invalid_argument,
+                "Conv2d backward GPU 张量反向：梯度形状与算子输出形状不匹配");
+        };
+        if (ds.size() == 4) {   // [B,OC,OH,OW]
+            if ((out_channels_ > 0 && ds[1] != out_channels_) ||
+                (out_h_ > 0 && ds[2] != static_cast<size_t>(out_h_)) ||
+                (out_w_ > 0 && ds[3] != static_cast<size_t>(out_w_)) ||
+                (cached_batch_n_ > 0 && ds[0] != cached_batch_n_)) {
+                return mismatch();
+            }
+        } else if (ds.size() == 3) {   // [OC,OH,OW]（对应 CPU 路径的 3D 兼容分支）
+            if ((out_channels_ > 0 && ds[0] != out_channels_) ||
+                (out_h_ > 0 && ds[1] != static_cast<size_t>(out_h_)) ||
+                (out_w_ > 0 && ds[2] != static_cast<size_t>(out_w_))) {
+                return mismatch();
+            }
+        }
+    }
+
+    // 输入来源选择：仅当「无 CPU 输入镜像（纯 GPU 前向路径）或驻留缓存与镜像元素数一致」时
+    // 复用驻留缓存（零传输），否则以 cached_input_ 为准重新上传；与 dense_operator.cpp 的既有
+    // 先例同构。不能无条件复用驻留缓存：GPU 前向(A 尺寸) → CPU 前向(B 尺寸) 交错后，驻留缓存
+    // 是 A 的输入而 OH/OW 来自 B 的 dy → grad_input_elements 会拿 A 的 H/W 配 B 的 OH/OW，
+    // 混合两种几何静默产出错值梯度（无处可察）。判定结果后面选 gpu_x 时复用，避免两处漂移。
+    const bool reuse_resident =
+        gpu_input_cache_.has_gpu_buffer() &&
+        (cached_input_.size() == 0 ||
+         gpu_input_cache_.element_count() == cached_input_.size());
+
+    // 形状参数：dy 给出 OC/OH/OW（其形状已在上方与算子输出形状交叉校验）；
+    // 输入空间尺寸 H/W 只能来自前向缓存，且必须与 gpu_x 的来源同源（见上）。
     size_t B = cached_batch_n_ > 0 ? cached_batch_n_ : 1;
     int OC = static_cast<int>(out_channels_);
     int IC = static_cast<int>(in_channels_);
@@ -972,8 +1009,9 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
         OH = static_cast<int>(grad_output.shape()[2]);
         OW = static_cast<int>(grad_output.shape()[3]);
     }
-    // 取回输入空间尺寸（兼容 gpu_input_cache_ 携带 shape 与 CPU 缓存两种来源）
-    if (gpu_input_cache_.has_shape() && gpu_input_cache_.shape().size() == 4) {
+    // 取回输入空间尺寸（与 gpu_x 同源：复用驻留缓存时取驻留 shape，重传时取 CPU 镜像）
+    if (reuse_resident && gpu_input_cache_.has_shape()
+        && gpu_input_cache_.shape().size() == 4) {
         B = gpu_input_cache_.shape()[0];   // 与 dy 的 B 同源，二者不一致时以前向输入为准
         H = static_cast<int>(gpu_input_cache_.shape()[2]);
         W = static_cast<int>(gpu_input_cache_.shape()[3]);
@@ -1012,8 +1050,8 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
         gt.set_host(t.values(), LayoutKind::image);
         return ctx.upload_to_gpu(gt);
     };
-    if (gpu_input_cache_.has_gpu_buffer()) {
-        gpu_x = gpu_input_cache_;   // 共享前向 GPU 输入 buffer，零上传
+    if (reuse_resident) {
+        gpu_x = gpu_input_cache_;   // 共享前向 GPU 输入 buffer，零上传（H/W 同取驻留 shape）
     } else if (!upload(gpu_x, cached_input_)) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward GPU 输入上传失败");
