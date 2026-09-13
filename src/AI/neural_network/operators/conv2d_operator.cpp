@@ -274,6 +274,11 @@ mylib::result<Tensor> Conv2dOperator::backward(const Tensor& grad_output) {
     int s = static_cast<int>(stride_);
     int p = static_cast<int>(padding_);
 
+    // 预分配临时缓冲，跨 batch 循环复用（H5：避免逐样本 alloc/dealloc）
+    core::aligned_vector<float> colT(static_cast<size_t>(col_spatial) * static_cast<size_t>(K));
+    core::aligned_vector<float> dw(static_cast<size_t>(M) * static_cast<size_t>(K));
+    core::aligned_vector<float> grad_col(static_cast<size_t>(K) * static_cast<size_t>(col_spatial));
+
     // 逐样本计算
     for (size_t n = 0; n < batch_n; ++n) {
         // 定位当前样本的梯度和 col
@@ -293,14 +298,13 @@ mylib::result<Tensor> Conv2dOperator::backward(const Tensor& grad_output) {
 
         // ---- 计算 dw = grad * col^T，形状 [M, K] ----
         // col^T：[col_spatial, K]
-        core::aligned_vector<float> colT(static_cast<size_t>(col_spatial) * static_cast<size_t>(K));
         for (int r = 0; r < K; ++r) {
             for (int sp = 0; sp < col_spatial; ++sp) {
                 colT[static_cast<size_t>(sp) * K + r] = col_n[static_cast<size_t>(r) * col_spatial + sp];
             }
         }
         // gemm: dw[M,K] = grad[M,col_spatial] * colT[col_spatial,K]
-        core::aligned_vector<float> dw(static_cast<size_t>(M) * static_cast<size_t>(K), 0.0f);
+        std::fill(dw.begin(), dw.end(), 0.0f);
         auto gr_dw = core::gemm(M, K, col_spatial,
                                 grad_n, col_spatial,
                                 colT.data(), K,
@@ -317,7 +321,7 @@ mylib::result<Tensor> Conv2dOperator::backward(const Tensor& grad_output) {
         }
 
         // ---- 计算 grad_col = W^T * grad，形状 [K, col_spatial] ----
-        core::aligned_vector<float> grad_col(static_cast<size_t>(K) * static_cast<size_t>(col_spatial), 0.0f);
+        std::fill(grad_col.begin(), grad_col.end(), 0.0f);
         auto gr_dx = core::gemm(K, col_spatial, M,
                                 Wt.data(), M,
                                 grad_n, col_spatial,
@@ -964,15 +968,22 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
             "backward GPU：缺少卷积输入 shape，回退 CPU");
     }
 
-    // 上传权重与 grad_output；输入优先复用本算子前向的 GPU 输入缓存（零重传），
-    // 仅当无 GPU 输入缓存时才从 cached_input_ 上传一次（CPU 单设备回退场景）。
-    gpu::GpuTensor gpu_w, gpu_dy, gpu_x;
+    // 复用前向 ensure_params_on_gpu 的版本缓存：版本号未变时零重传权重（H4）
+    auto params_r = ensure_params_on_gpu(LayoutKind::image);
+    if (!params_r.ok()) {
+        return mylib::result<Tensor>::failure(
+            params_r.error(), params_r.message());
+    }
+    auto& gpu_w = gpu_weight_cache_;
+
+    // grad_output 每轮变化，需上传
+    gpu::GpuTensor gpu_dy, gpu_x;
     auto upload = [&](gpu::GpuTensor& gt, const Tensor& t) -> bool {
         if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image)) return false;
         gt.set_host(t.values(), LayoutKind::image);
         return ctx.upload_to_gpu(gt);
     };
-    if (!upload(gpu_w, weight_.value()) || !upload(gpu_dy, grad_output)) {
+    if (!upload(gpu_dy, grad_output)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 上传失败");
     }
