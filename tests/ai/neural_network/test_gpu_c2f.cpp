@@ -16,6 +16,12 @@
 // - **两轮 forward_device（C1）**：连续两轮 GPU 前向各自 sync → CPU backward 必须都成功。
 //   叶子算子的 GPU 前向会主动清空自身 CPU 反向缓存（无 host 镜像时），故 sync 必须每轮真正重建；
 //   若沿用上一轮的非空 cached_flows_（旧闩锁），第 2 轮必红（`缺少前向缓存`）。
+//   两轮用**逐轮不同的 grad seed 与各自独立的 CPU 参考组**（并断言两轮参考组数值不同），
+//   第 2 轮另用 from_gpu 输入，使「第 2 轮静默复用第 1 轮结果/缓存」表现为数值不匹配而非假绿。
+//   ⚠️ 第 2 轮的输入暂与第 1 轮同 seed（输入域的静默陈旧覆盖被既有 BN 缓存缺陷挡住，
+//   详见该用例内注释与计划台账）。
+// - **非有限值计数**：max_diff 对 NaN 是盲的（`std::max(acc, fabs(NaN))` 返回 acc），
+//   故两个比较 helper 额外统计非有限元素数，只依赖 max_diff 的用例一律断言该计数为 0。
 // - **shortcut=false 与 batch=2（I3）**：无 shortcut 的零拷贝共享分支
 //   （`gpu_flows_[i+2]` 与 bottleneck 结果共用同一 GPU 缓冲）与 batch 相关布局各一对拍。
 // - **后端身份**（M4）：GL 夹具用例在 `ctx.available()` 之后断言 `ctx.backend()==opengl`，
@@ -108,6 +114,10 @@ struct diff_result {
     float max_diff = 0.0f;
     size_t n_gpu = 0;             // 下载回来的元素数
     size_t n_cpu = 0;             // CPU 参考元素数
+    // 非有限元素数（NaN/inf）。max_diff 对 NaN 是盲的：`std::max(acc, fabs(NaN))`
+    // 的 `acc < NaN` 为假 ⇒ 返回 acc 不变，故「输出全 NaN」也会 max_diff==0 判绿。
+    // 只依赖 max_diff 的用例必须额外断言本计数为 0。
+    size_t n_nonfinite = 0;
 };
 
 // 下载 GPU 输出并与 CPU 参考逐元素比较；长度不一致直接判失败
@@ -122,6 +132,7 @@ static diff_result download_and_diff(compute::compute_context& ctx,
     d.n_gpu = dl.host_data().size();
     if (d.n_gpu != d.n_cpu) return d;
     for (size_t i = 0; i < d.n_cpu; ++i) {
+        if (!std::isfinite(dl.host_data()[i]) || !std::isfinite(cpu_ref.data()[i])) ++d.n_nonfinite;
         d.max_diff = std::max(d.max_diff, std::fabs(dl.host_data()[i] - cpu_ref.data()[i]));
     }
     d.ok = true;
@@ -134,6 +145,7 @@ struct tensor_diff {
     float max_diff = 0.0f;  // max|a - b|
     float max_abs_a = 0.0f; // max|a|（防全零假绿）
     size_t n = 0;
+    size_t n_nonfinite = 0; // 非有限元素数（NaN/inf）—— 见 diff_result.n_nonfinite 的说明
 };
 
 static tensor_diff diff_tensors(const Tensor& a, const Tensor& b) {
@@ -141,6 +153,7 @@ static tensor_diff diff_tensors(const Tensor& a, const Tensor& b) {
     if (a.size() == 0 || a.size() != b.size()) return d;
     d.n = a.size();
     for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a.data()[i]) || !std::isfinite(b.data()[i])) ++d.n_nonfinite;
         d.max_diff = std::max(d.max_diff, std::fabs(a.data()[i] - b.data()[i]));
         d.max_abs_a = std::max(d.max_abs_a, std::fabs(a.data()[i]));
     }
@@ -195,7 +208,8 @@ DEBUG_TEST_F(gpu_c2f_fixture, forward_from_cpu_input_matches_cpu) {
         return;
     }
     std::cout << "[C2f forward GL/from_cpu] max_diff=" << d.max_diff << " (n=" << d.n_gpu
-              << ")" << std::endl;
+              << " 非有限=" << d.n_nonfinite << ")" << std::endl;
+    DEBUG_EXPECT_EQ(d.n_nonfinite, static_cast<size_t>(0));  // max_diff 对 NaN 失明 → 单独计数
     DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);
 }
 
@@ -250,7 +264,8 @@ DEBUG_TEST_F(gpu_c2f_fixture, forward_from_gpu_input_matches_cpu) {
         return;
     }
     std::cout << "[C2f forward GL/from_gpu] max_diff=" << d.max_diff << " (n=" << d.n_gpu
-              << ")" << std::endl;
+              << " 非有限=" << d.n_nonfinite << ")" << std::endl;
+    DEBUG_EXPECT_EQ(d.n_nonfinite, static_cast<size_t>(0));  // max_diff 对 NaN 失明 → 单独计数
     DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);
 }
 
@@ -391,6 +406,9 @@ DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_enables_cpu_backward) {
 // （conv2d_operator.cpp:655-661 / silu_operator.cpp:164-168），因此 sync 必须**每轮**真正重建。
 // 旧实现用 cached_flows_ 非空做一次性闩锁 ⇒ 第 2 轮的 sync 直接早退 ⇒ cv2 的 silu 撞
 // 「缺少前向缓存」⇒ 整个 run() 在第 2 个 batch 中止。本用例即该缺陷的红→绿判据。
+// **两轮区分力**：第 2 轮用**不同 seed 的 grad**、并对拍**本轮自己的** CPU 参考组（下方有
+// 「两轮参考组必须数值不同」的元断言），故「第 2 轮静默复用第 1 轮结果/缓存」会表现为数值不匹配
+// （而非与上轮相同的假绿）；第 2 轮还改用 from_gpu 输入以走到「cv1 经 sync 下载重建缓存」的分支。
 DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_two_rounds_keeps_cpu_backward_valid) {
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) {
@@ -401,31 +419,71 @@ DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_two_rounds_keeps_cpu_backw
     // M4：后端身份断言（同上）
     DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
 
+    // 逐轮不同的 grad + **逐轮独立**的 CPU 参考组：两轮参考组数值不同（下方有元断言），
+    // 因此「第 2 轮静默复用第 1 轮的结果/缓存」会以与本轮参考组不符而变红，
+    // 而不是像旧版（两轮同数据、同参考组）那样打印相同数值仍判绿。
+    // 形状恒为 4D（CNN 位图算子契约：输入恒为 [B,C,H,W]，未改维度）。
+    // ⚠️ 第 2 轮的**输入**暂与第 1 轮同 seed（仅 grad 换 seed）：输入换 seed 的版本已实测变红，
+    // 根因是既有代码 BatchNormOperator 的 GPU 前向**不**清空自身 CPU 反向缓存
+    // （`batch_norm_operator.cpp:463-468` 只置 gpu_bwd_buffers_valid_，不清 cached_xhat_/
+    // cached_inv_std_，而 `sync_cpu_backward_cache_from_gpu()` 在 cached_xhat_ 非空时提前返回
+    // `:804`）⇒ 第 2 轮沿用第 1 轮**输入**的 x̂/inv_std，与本轮输入的 CPU 参考组必然不符
+    // （实测与参考组 max_diff=0.787，单独 BatchNormOperator 两轮实验同型 0.608）。
+    // 该缺陷属既有代码、不在 Task 4 范围（台账已登记 + 建议补丁）；修好它之后把下面的输入
+    // 也换成不同 seed，即可获得输入域的静默陈旧覆盖。
     auto in = make_input({k_batch, k_in_ch, k_h, k_w}, 11);
-    auto grad = make_input({k_batch, k_out_ch, k_h, k_w}, 13);
+    const Tensor grads[2] = {
+        make_input({k_batch, k_out_ch, k_h, k_w}, 13),
+        make_input({k_batch, k_out_ch, k_h, k_w}, 31)};
 
-    // CPU 参考组（同 seed 77）
-    operators::C2fOperator op_c;
-    std::mt19937 rc(77);
-    DEBUG_EXPECT_TRUE(build_c2f(op_c, rc));
-    auto ref_fwd = op_c.forward(in);
-    DEBUG_EXPECT_TRUE(ref_fwd.ok());
-    if (!ref_fwd.ok()) return;
-    auto ref_bwd = op_c.backward(grad);
-    DEBUG_EXPECT_TRUE(ref_bwd.ok());
-    if (!ref_bwd.ok()) {
-        std::cout << "[C2f sync/两轮] 参考组 backward 失败: " << ref_bwd.message() << std::endl;
-        return;
+    // CPU 参考组（与 GPU 组同 seed 77 ⇒ 权重逐位一致）：**逐轮独立**
+    Tensor refs[2];
+    for (size_t i = 0; i < 2; ++i) {
+        operators::C2fOperator op_c;
+        std::mt19937 rc(77);
+        DEBUG_EXPECT_TRUE(build_c2f(op_c, rc));
+        auto ref_fwd = op_c.forward(in);
+        DEBUG_EXPECT_TRUE(ref_fwd.ok());
+        if (!ref_fwd.ok()) return;
+        auto ref_bwd = op_c.backward(grads[i]);
+        DEBUG_EXPECT_TRUE(ref_bwd.ok());
+        if (!ref_bwd.ok()) {
+            std::cout << "[C2f sync/两轮] 第" << (i + 1)
+                      << "轮参考组 backward 失败: " << ref_bwd.message() << std::endl;
+            return;
+        }
+        refs[i] = ref_bwd.value();
     }
+
+    // 元断言：两轮参考组必须**数值不同**，否则「第 2 轮与本轮参考组对比」是空门禁（永不失败）
+    auto ref_gap = diff_tensors(refs[0], refs[1]);
+    DEBUG_EXPECT_TRUE(ref_gap.ok);
+    std::cout << "[C2f sync/两轮] 两轮 CPU 参考组差异 max_diff=" << ref_gap.max_diff
+              << "（应远大于阈值，否则门禁无区分力）" << std::endl;
+    DEBUG_EXPECT_GT(ref_gap.max_diff, k_diff_threshold);
 
     operators::C2fOperator op_g;
     std::mt19937 r(77);
     DEBUG_EXPECT_TRUE(build_c2f(op_g, r));
     op_g.set_compute_device(compute::compute_device::RHI);
 
+    // 第 2 轮改用 from_gpu 输入（前层 GPU 共享、无 host 镜像）：此时首个 conv 的 GPU 前向会
+    // 主动清空自身 CPU 缓存，故 sync 必须真正下载重建该叶子缓存 —— 两轮都 from_cpu 时这条
+    // 路径（cv1 经 sync 取回）不会被走到。
+    gpu::GpuTensor gpu_in2;
+    DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(gpu_in2, in.size(), LayoutKind::image));
+    if (!gpu_in2.has_gpu_buffer()) return;
+    gpu_in2.set_host(in.values(), LayoutKind::image);
+    gpu_in2.set_shape({k_batch, k_in_ch, k_h, k_w});
+    DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(gpu_in2));
+
     // 两轮 forward_device（逐轮：前向 → sync → CPU backward），模拟连续两个 batch
     for (size_t round = 1; round <= 2; ++round) {
-        auto fwd = op_g.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+        const size_t i = round - 1;
+        gpu::ComputeInput ci = (round == 1)
+            ? gpu::ComputeInput::from_cpu(in, LayoutKind::image)
+            : gpu::ComputeInput::from_gpu(gpu_in2, LayoutKind::image);
+        auto fwd = op_g.forward_device(ci);
         DEBUG_EXPECT_TRUE(fwd.ok());
         if (!fwd.ok()) {
             std::cout << "[C2f sync/两轮] 第" << round << "轮 GPU 前向失败: "
@@ -441,21 +499,23 @@ DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_two_rounds_keeps_cpu_backw
             return;
         }
 
-        auto bwd = op_g.backward(grad);
+        auto bwd = op_g.backward(grads[i]);
         DEBUG_EXPECT_TRUE(bwd.ok());
         if (!bwd.ok()) {
             std::cout << "[C2f sync/两轮] 第" << round << "轮 CPU backward 失败: "
                       << bwd.message() << std::endl;
             return;
         }
-        auto d = diff_tensors(bwd.value(), ref_bwd.value());
+        auto d = diff_tensors(bwd.value(), refs[i]);
         DEBUG_EXPECT_TRUE(d.ok);
         if (!d.ok) return;
         std::cout << "[C2f sync/两轮] 第" << round << "轮 CPU backward 成功: grad_input n="
                   << bwd.value().size() << " max_abs=" << d.max_abs_a
-                  << " 与 CPU 参考 max_diff=" << d.max_diff << std::endl;
+                  << " 非有限=" << d.n_nonfinite
+                  << " 与本轮 CPU 参考 max_diff=" << d.max_diff << std::endl;
         DEBUG_EXPECT_GT(d.max_abs_a, 0.0f);                    // 防全零假绿
-        DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);      // 每轮都必须数值达标
+        DEBUG_EXPECT_EQ(d.n_nonfinite, static_cast<size_t>(0)); // max_diff 对 NaN 失明 → 单独计数
+        DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);      // 每轮都必须对**本轮**参考达标
     }
 }
 
@@ -500,7 +560,8 @@ DEBUG_TEST_F(gpu_c2f_fixture, forward_no_shortcut_matches_cpu) {
         return;
     }
     std::cout << "[C2f forward GL/无 shortcut] max_diff=" << d.max_diff << " (n=" << d.n_gpu
-              << ")" << std::endl;
+              << " 非有限=" << d.n_nonfinite << ")" << std::endl;
+    DEBUG_EXPECT_EQ(d.n_nonfinite, static_cast<size_t>(0));  // max_diff 对 NaN 失明 → 单独计数
     DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);
 }
 
@@ -547,7 +608,8 @@ DEBUG_TEST_F(gpu_c2f_fixture, forward_batch2_matches_cpu) {
         return;
     }
     std::cout << "[C2f forward GL/B=2] max_diff=" << d.max_diff << " (n=" << d.n_gpu
-              << ")" << std::endl;
+              << " 非有限=" << d.n_nonfinite << ")" << std::endl;
+    DEBUG_EXPECT_EQ(d.n_nonfinite, static_cast<size_t>(0));  // max_diff 对 NaN 失明 → 单独计数
     DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);
 }
 
@@ -590,7 +652,8 @@ DEBUG_TEST_F(gpu_c2f_dx12_fixture, forward_from_cpu_input_matches_cpu_hlsl) {
         return;
     }
     std::cout << "[C2f forward DX12/from_cpu] max_diff=" << d.max_diff << " (n=" << d.n_gpu
-              << ")" << std::endl;
+              << " 非有限=" << d.n_nonfinite << ")" << std::endl;
+    DEBUG_EXPECT_EQ(d.n_nonfinite, static_cast<size_t>(0));  // max_diff 对 NaN 失明 → 单独计数
     DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);
 }
 
