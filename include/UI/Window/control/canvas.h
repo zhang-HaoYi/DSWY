@@ -141,10 +141,12 @@ public:
     }
 
     // ===== 事件 =====
+    // canvas 是被动绘制面：默认不消费任何鼠标事件（避免整块画布吞掉点击，
+    // 遮挡同 scene 中其他控件）；需要交互时经 set_on_event 自行决定是否消费
     bool handle_event(ui_event& e) override {
         if (!enabled_ || !visible_) return false;
         if (m_on_event && m_on_event(this, e)) return true;
-        return control_base::handle_event(e);
+        return false;   // 不再走 control_base::handle_event（其默认 on_mouse_down 命中即消费）
     }
 
     // ===== 软件模式缓冲/纹理重建（供尺寸钩子后外部强制刷新场景使用）=====

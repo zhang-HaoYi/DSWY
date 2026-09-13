@@ -1,6 +1,14 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.11.5 · **最后更新**: 2026-09-12
+**版本**: v3.11.6 · **最后更新**: 2026-09-13
+
+---
+
+## v3.11.6 变更（1.14.21）
+
+- **新增控件**：`control::color_picker`（HSV 色相环+SV 选色，`on_change` 实时回调）、`control::image_popup`（弹出式图片窗口，标题栏+关闭按钮，图片等比缩放，`set_image_rgb/rgba` 实时帧上传，`on_close` 回调）——均注册进 `control_type` 与 scene 工厂，详见开发手册 §27/§28
+- **事件修复**：`window_titlebar` 不再无条件消费全窗口左键 `mouse_button_up`（此前内容区所有按钮 `on_click` 无法触发）；`canvas` 默认不消费鼠标事件（被动绘制面，交互走 `set_on_event`）
+- **渲染修复**：`label` 默认背景透明（`a==0` 哨兵不再被主题回填为不透明底）；标题栏 —/□/× 符号加宽至 3px（GL 下 1~2px 图元因半像素对齐丢失）
 
 ---
 

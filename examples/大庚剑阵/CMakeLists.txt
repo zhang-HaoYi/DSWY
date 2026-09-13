@@ -16,6 +16,7 @@ target_include_directories(example_dageng_sword_formation PRIVATE
 target_link_libraries(example_dageng_sword_formation PRIVATE
     mylib_message
     mylib_ui_core
+    mylib_CV_frame   # cv 模块 rgb 相机组件（OpenCV VideoCapture 封装）
 )
 
 # 输出目录：对齐项目约定（见 ai_cli），落到 bin/<配置>/大庚剑阵/

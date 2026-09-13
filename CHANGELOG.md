@@ -2,8 +2,23 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.20
+**最新版本**: 1.14.21
 **更新日期**: 2026-09-13
+
+---
+
+## [1.14.21] - 2026-09-13
+
+### ✨ WindowUI 原生控件扩充（color_picker / image_popup）+ 事件链路修复 + 大庚剑阵原生 UI 重做
+
+- **新增 `control::color_picker`**（`include/UI/Window/control/model/color_picker.h`）：HSV 选色控件（色相环 + SV 方块 + 预览条），纯图元绘制后端无关；`on_change(h,s,v)` 实时回调，`hsv_to_rgb` 公开静态工具；源自大庚剑阵手绘调色盘下沉
+- **新增 `control::image_popup`**（`include/UI/Window/control/model/image_popup.h`）：弹出式图片窗口（标题栏 + 关闭按钮，图片等比缩放 fit 居中）；`set_image_rgb/rgba` 喂图，内部 rgba8 纹理尺寸变化才重建、否则整块 `update_data`（相机实时帧每帧一次上传）；`on_close` 回调，仅隐藏可复用；两者均已注册进 `scene.h` 工厂与 `control_type` 枚举
+- **修复 标题栏吞左键抬起事件**（`src/ui_core/window_titlebar.cpp`）：原实现对全窗口 `mouse_button_up` 无条件返回 true，导致内容区所有按钮 `on_click` 永远无法触发（滑块等 down/move 驱动控件不受影响）；现仅在标题栏实际参与交互（拖拽/自身按钮按下）时消费
+- **修复 label 默认不透明背景**（`include/UI/Window/control/model/label.h`）：`apply_theme_defaults` 把 `a==0` 透明哨兵回填为不透明主题背景色；现渲染前判定是否显式设置过背景，默认完全透明（`bg_color` 半透明文本 alpha 混合本就支持）
+- **canvas 默认不消费鼠标事件**（`include/UI/Window/control/canvas.h`）：canvas 是被动绘制面，避免整块画布吞掉点击遮挡同 scene 其他控件；交互需求仍走 `set_on_event` 自行消费
+- **标题栏按钮符号加宽**（—/□/× 线宽 2→3、尺寸加大）：GL 后端下 1~2px 图元因半像素对齐丢失（见反模式 23）
+- **examples/大庚剑阵 原生控件重做**：HUD 全部改用原生 label/button/slider/color_picker（手绘 overlay 层删除）；动画本体保留 canvas 模式 B（`sw_framebuffer`）；新增「摄像机」按钮——扫描设备（VideoCapture 0~5 探测）→ 设备列表 → `CV::RGB_Camera` 采集（线程池驱动）→ `image_popup` 实时预览（BGR→RGB）；CMake 新增 `mylib_CV_frame` 依赖
+- ✅ **验证**：示例编译通过、运行 5 秒无崩溃；控件点击/拖动/悬浮链路经合成事件诊断程序与真机验证
 
 ---
 

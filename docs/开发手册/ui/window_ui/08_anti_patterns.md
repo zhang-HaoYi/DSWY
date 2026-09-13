@@ -443,3 +443,25 @@ toolbar->add_item({"按钮", callback});
 ---
 
 **版本历史**：v4.2 新增 19-25（yolo annotation app 开发经验）| v4.1 新增 18 | v4.1 新增 16-17 | v4.1 更新 Pattern 5(factory API) / Pattern 14(shared_ptr→raw_ptr) | v4.0 新增 14-15 | v3.5 新增 13 | v3.4 新增 4-12 | v3.0 新增 1-3
+
+## 22. 标题栏无条件消费 mouse_button_up ❌（已修复于 1.14.21）
+
+`cpp
+// ❌ 修复前（window_titlebar.cpp）
+case ui_event_type::mouse_button_up: {
+    if (mouse->button == 1) {
+        // ... 自身按钮状态复位 ...
+        return true;   // 无条件返回 true：全窗口左键抬起都被标题栏吞掉
+    }
+}
+`
+
+> **现象**：带自绘标题栏的窗口里，内容区所有 button 的 on_click 永远无法触发（click 判定发生在 mouse_button_up）；而 slider 等纯 down/move 驱动的控件不受影响——表现为"能悬浮、能拖滑块、按钮点了没反应"。
+> **根因**：标题栏 handle_event 对左键抬起无条件返回 true，事件不再进入 dispatch_to_controls。
+> **修复**：仅在标题栏实际参与交互（m_dragging/自身按钮 pressed）时返回 true，否则放行给控件层。
+
+## 23. GL 下 1px 图元因半像素对齐丢失 ❌
+
+> **现象**：rhi-gl 后端下 draw_line(p, p, c, 1)、draw_rect(r, fill, border, 1) 等线宽为 1 的图元不可见（如自绘标题栏的 —/□/× 符号）。
+> **根因**：线宽 1 的四边形中心落在整数像素坐标上，光栅化后只覆盖半个像素，混合后视觉上丢失。
+> **规则**：跨后端 UI 图元的描边/线宽**至少 2px**（推荐 3px），不要用 1px 表现关键可见元素；符号尺寸同步加大（如标题栏 X 由 6→7 半径）。SDL2 后端无此问题，但按"就繁原则"以最苛刻后端为准。

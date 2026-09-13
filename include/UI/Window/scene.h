@@ -23,6 +23,8 @@
 #include "control/model/checkbox.h"
 #include "control/model/progress_bar.h"
 #include "control/model/slider.h"
+#include "control/model/color_picker.h"
+#include "control/model/image_popup.h"
 #include "control/model/image.h"
 #include "control/model/dropdown.h"
 #include "control/model/container.h"
@@ -68,6 +70,8 @@ namespace control {
             reg.register_factory(checkbox::get_static_type(), new factory_impl<checkbox>());
             reg.register_factory(progress_bar::get_static_type(), new factory_impl<progress_bar>());
             reg.register_factory(slider::get_static_type(), new factory_impl<slider>());
+            reg.register_factory(color_picker::get_static_type(), new factory_impl<color_picker>());
+            reg.register_factory(image_popup::get_static_type(), new factory_impl<image_popup>());
             // reg.register_factory(image::get_static_type(), new factory_impl<image>());      // 暂时移除
             // reg.register_factory(dropdown::get_static_type(), new factory_impl<dropdown>()); // 暂时移除
             reg.register_factory(container::get_static_type(), new factory_impl<container>());

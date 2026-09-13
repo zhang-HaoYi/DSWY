@@ -156,10 +156,13 @@ public:
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
+        // 透明哨兵判定须在 apply_label_theme 之前：a==0 会被主题回填为
+        // 不透明背景色，导致默认 label 遮挡底层动画/画布（如大庚剑阵 HUD）
+        bool bg_explicit = style_.bg_color.a > 0;
         style_.apply_label_theme();
 
-        // 绘制背景（支持圆角）
-        if (style_.bg_color.a > 0) {
+        // 绘制背景（仅显式设置过背景色时；支持圆角）
+        if (bg_explicit && style_.bg_color.a > 0) {
             if (style_.border_radius > 0) {
                 renderer->draw_rounded_rect(bounds_, style_.border_radius,
                     style_.bg_color, color::transparent(), 0);

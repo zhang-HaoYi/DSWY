@@ -12,12 +12,15 @@
 //        - 按住鼠标右键            → DAGENG 大庚剑阵（含天雷 + 法阵）
 //        - 按住鼠标中键            → DRAGON 游龙阵（沿鼠标轨迹成龙身）
 //        - 滚轮                    → 阵型整体缩放（跨阵型保持，不被相机推拉抵消）
-//        - 右下角滑块（左键拖动）  → 实时增减剑数（50~1200）
+//        - 右下角原生 slider 控件  → 实时增减剑数（50~1200）
 //   3. 性能架构：SoA 连续存储 + 无状态 system 管线 + 软件 framebuffer，
 //      每帧仅一次纹理上传 + 一次 draw_texture，避免逐件即时绘制。
 //      画面托管于内置 canvas 控件（模式 B 软件帧缓冲），动画/物理逻辑在
 //      sword_painter 类（不再继承 control_base、不占用 custom 槽位）。
-//   4. 鱼群分离：均匀空间哈希网格做 O(n) 多邻居分离（替代原型「只比前一柄」），
+//   4. UI 架构（原生控件重做）：HUD 全部改用库原生控件——label（状态/标题/
+//      提示/剑数）、button（炫彩/调色盘开关）、slider（剑数）、color_picker
+//      （色相环+SV 选色，已下沉为原生控件），不再手绘 overlay 层。
+//   5. 鱼群分离：均匀空间哈希网格做 O(n) 多邻居分离（替代原型「只比前一柄」），
 //      剑群移动时保持体积、不坍缩成一条线。
 //
 // 运行：cmake --build build --target example_dageng_sword_formation
@@ -47,6 +50,10 @@
 #include "UI/Window/core/ui_device.h"
 #include "UI/Window/core/font_manager.h"
 #include "UI/Window/control/model.h"
+#include "UI/Window/control/model/color_picker.h"
+#include "UI/Window/control/model/image_popup.h"
+#include "CV_frame/camera/rgb_camera.h"   // cv 模块 rgb 相机组件（摄像头预览）
+#include "thread/pool.hpp"                // 相机采集线程依赖线程池
 #include "UI/Window/control/base.h"
 #include "UI/Window/control/canvas.h"          // 内置画布控件（模式 B：软件帧缓冲上屏）
 #include "UI/Window/control/sw_framebuffer.h"  // 公共软件帧缓冲工具（自私有实现提炼）
@@ -553,11 +560,11 @@ namespace {
 // control_base、不再注册 control_type::custom 工厂（把槽位还给框架）。
 // 动画状态（星空/粒子/飞剑/天雷/法阵）与物理推进全部保留，改由内置
 // canvas 控件驱动：
-//   * update(dt)                  —— 主循环每帧调用（原控件 update 语义）
-//   * render(fb, content, dt)     —— canvas 模式 B 软件帧缓冲回调
-//                                    （纹理创建/上传/上屏/scissor 均由 canvas 负责）
-//   * render_overlay(rd, content) —— HUD/滑块文字层，经第二个 canvas
-//                                    模式 A 直通 ui_renderer（文字需 TTF，不进 framebuffer）
+//   * update(dt)              —— 主循环每帧调用（原控件 update 语义）
+//   * render(fb, content, dt) —— canvas 模式 B 软件帧缓冲回调
+//                                （纹理创建/上传/上屏/scissor 均由 canvas 负责）
+// HUD（状态文字/按钮/滑块/调色盘）不再由本类绘制，全部改用库原生控件
+// （label/button/slider/color_picker），由 main 挂载到 scene 并联动回调。
 class sword_painter {
 public:
     /// 由 main 注入 content（画布区域 = 窗口减标题栏）：
@@ -565,204 +572,59 @@ public:
     void set_content(const ui::rect& r) { m_content = r; }
 
     // ===== 事件：由 window_manager 全局监听器转发，避免依赖控件命中测试 =====
+    // UI 点击抑制：main 注入谓词（指针是否落在原生控件上），落在控件上的
+    // 左键按下不再触发护盾阵（原手绘 UI 的「吞事件」逻辑等价物）
+    void set_ui_hit_test(std::function<bool(int, int)> fn) { m_ui_hit_test = std::move(fn); }
+
     void on_mouse(int x, int y, bool inside) {
         m_mouse_x = x; m_mouse_y = y; m_mouse_inside = inside;
-        if (m_drag_slider) set_slider_from_mouse(x);
-        if (m_drag_hue_ring) update_hue_from_mouse(x, y);
-        if (m_drag_sv_square) update_sv_from_mouse(x, y);
     }
     void on_button(int btn, bool down, int x, int y) {
         if (btn == 1) {
-            // 左键落在调色盘按钮上 → 切换面板展开
-            if (down && picker_button_hit(x, y)) {
-                m_picker_open = !m_picker_open;
-            }
-            // 左键落在炫彩按钮上 → 切换彩虹模式
-            else if (down && rainbow_button_hit(x, y)) {
-                m_rainbow_mode = !m_rainbow_mode;
-                if (m_rainbow_mode) {
-                    // 进入炫彩模式：关闭自定义色
-                    m_use_custom_color = false;
-                } else {
-                    // 退出炫彩模式：如果用户曾选过自定义颜色，恢复它
-                    if (m_has_custom_color) m_use_custom_color = true;
-                }
-            }
-            // 左键落在色相环上 → 开始拖动色相
-            else if (down && m_picker_open && hue_ring_hit(x, y)) {
-                m_drag_hue_ring = true;
-                update_hue_from_mouse(x, y);
-            }
-            // 左键落在 SV 方块上 → 开始拖动饱和度/明度
-            else if (down && m_picker_open && sv_square_hit(x, y)) {
-                m_drag_sv_square = true;
-                update_sv_from_mouse(x, y);
-            }
-            // 左键落在调色盘面板上 → 吞掉事件，不触发护盾
-            else if (down && m_picker_open && picker_panel_hit(x, y)) {
-                // 点击面板空白处，不做操作
-            }
-            // 左键落在滑块上 → 拖动改剑数，不触发护盾
-            else if (down && slider_hit(x, y)) { m_drag_slider = true; set_slider_from_mouse(x); }
-            else {
-                m_left = down;
-                if (!down) {
-                    m_drag_slider = false;
-                    m_drag_hue_ring = false;
-                    m_drag_sv_square = false;
-                }
-            }
+            // 左键落在原生控件（滑块/按钮/调色盘）上 → 不触发护盾
+            if (down && m_ui_hit_test && m_ui_hit_test(x, y)) return;
+            m_left = down;
         } else if (btn == 2) m_middle = down;
         else if (btn == 3) m_right = down;
     }
     void on_wheel(int wy) { m_formation_scale = clampf(m_formation_scale * (wy > 0 ? 1.1f : 0.9f), 0.4f, 3.0f); }
 
-    // ===== 右下角剑数滑块几何与交互 =====
-    ui::rect slider_track() const {
-        int x1 = m_content.x + m_content.width - 24;
-        int x0 = x1 - 200;
-        int y = m_content.get_bottom() - 40;
-        return ui::rect(x0, y, 200, 6);
-    }
-    bool slider_hit(int x, int y) const {
-        ui::rect t = slider_track();
-        return x >= t.x - 8 && x <= t.x + t.width + 8 && y >= t.y - 14 && y <= t.y + 14;
-    }
-    void set_slider_from_mouse(int x) {
-        ui::rect t = slider_track();
-        float v = clampf((x - t.x) / static_cast<float>(t.width), 0.0f, 1.0f);
-        m_sword_target = 50 + static_cast<int>(std::lround(v * 1150.0f));
-    }
-
-    // ===== 左下角调色盘按钮（在炫彩按钮上方） =====
-    ui::rect picker_button_rect() const {
-        int bw = 100, bh = 32;
-        int bx = m_content.x + 14;
-        int by = m_content.get_bottom() - 90;  // 炫彩按钮上方
-        return ui::rect(bx, by, bw, bh);
-    }
-    bool picker_button_hit(int x, int y) const {
-        ui::rect r = picker_button_rect();
-        return x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
-    }
-
-    // ===== 左下角炫彩按钮 =====
-    ui::rect rainbow_button_rect() const {
-        int bw = 100, bh = 32;
-        int bx = m_content.x + 14;
-        int by = m_content.get_bottom() - 50;
-        return ui::rect(bx, by, bw, bh);
-    }
-    bool rainbow_button_hit(int x, int y) const {
-        ui::rect r = rainbow_button_rect();
-        return x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
-    }
-
-    // ===== 调色盘面板几何 =====
-    // 色相环：外半径 60，内半径 45
-    static constexpr float kHueRingOuter = 60.0f;
-    static constexpr float kHueRingInner = 45.0f;
-    // SV 方块：边长 70，位于色相环右侧
-    static constexpr float kSVSquareSize = 70.0f;
-
-    ui::rect picker_panel_rect() const {
-        // 面板位置：调色盘按钮右侧展开，向上偏移
-        ui::rect btn = picker_button_rect();
-        int px = btn.x + btn.width + 10;
-        int py = btn.y - 120;  // 向上偏移更多
-        int pw = static_cast<int>(kHueRingOuter * 2 + kSVSquareSize + 30);
-        int ph = static_cast<int>(kHueRingOuter * 2 + 20);
-        return ui::rect(px, py, pw, ph);
-    }
-
-    // 色相环中心
-    ui::point hue_ring_center() const {
-        ui::rect panel = picker_panel_rect();
-        return ui::point(panel.x + static_cast<int>(kHueRingOuter) + 10,
-                         panel.y + static_cast<int>(kHueRingOuter) + 10);
-    }
-
-    // SV 方块左上角
-    ui::point sv_square_origin() const {
-        ui::point hc = hue_ring_center();
-        return ui::point(hc.x + static_cast<int>(kHueRingOuter) + 15,
-                         hc.y - static_cast<int>(kSVSquareSize / 2));
-    }
-
-    bool picker_panel_hit(int x, int y) const {
-        ui::rect r = picker_panel_rect();
-        return x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
-    }
-
-    bool hue_ring_hit(int x, int y) const {
-        ui::point c = hue_ring_center();
-        float dx = static_cast<float>(x - c.x);
-        float dy = static_cast<float>(y - c.y);
-        float dist = std::sqrt(dx * dx + dy * dy);
-        return dist >= kHueRingInner && dist <= kHueRingOuter;
-    }
-
-    bool sv_square_hit(int x, int y) const {
-        ui::point o = sv_square_origin();
-        return x >= o.x && x <= o.x + static_cast<int>(kSVSquareSize) &&
-               y >= o.y && y <= o.y + static_cast<int>(kSVSquareSize);
-    }
-
-    // 从鼠标位置更新色相
-    void update_hue_from_mouse(int x, int y) {
-        ui::point c = hue_ring_center();
-        float dx = static_cast<float>(x - c.x);
-        float dy = static_cast<float>(y - c.y);
-        // 与色相环绘制一致：y 向下为正
-        // atan2 返回 -PI ~ PI，需要映射到 0 ~ 1
-        // 右边=0°=红色(hue=0)，下方=90°=绿色(hue=0.25)
-        float angle = std::atan2(dy, dx);  // -PI ~ PI
-        m_hue = std::fmod(angle + 2.0f * kPi, 2.0f * kPi) / (2.0f * kPi);  // 0 ~ 1
-        m_use_custom_color = true;
-        m_has_custom_color = true;
-    }
-
-    // 从鼠标位置更新饱和度/明度
-    void update_sv_from_mouse(int x, int y) {
-        ui::point o = sv_square_origin();
-        float fx = clampf((static_cast<float>(x - o.x)) / kSVSquareSize, 0.0f, 1.0f);
-        float fy = clampf((static_cast<float>(y - o.y)) / kSVSquareSize, 0.0f, 1.0f);
-        m_saturation = fx;   // 左→右：饱和度 0→1
-        m_value = 1.0f - fy; // 上→下：明度 1→0
-        m_use_custom_color = true;
-        m_has_custom_color = true;
-    }
-
-    // HSV → RGB 转换
-    void hsv_to_rgb(float h, float s, float v, uint8_t& r, uint8_t& g, uint8_t& b) const {
-        float c = v * s;
-        float x = c * (1.0f - std::abs(std::fmod(h * 6.0f, 2.0f) - 1.0f));
-        float m = v - c;
-        float r1, g1, b1;
-        int sector = static_cast<int>(std::floor(h * 6.0f)) % 6;
-        switch (sector) {
-            case 0: r1 = c; g1 = x; b1 = 0; break;
-            case 1: r1 = x; g1 = c; b1 = 0; break;
-            case 2: r1 = 0; g1 = c; b1 = x; break;
-            case 3: r1 = 0; g1 = x; b1 = c; break;
-            case 4: r1 = x; g1 = 0; b1 = c; break;
-            default: r1 = c; g1 = 0; b1 = x; break;
-        }
-        r = static_cast<uint8_t>((r1 + m) * 255.0f);
-        g = static_cast<uint8_t>((g1 + m) * 255.0f);
-        b = static_cast<uint8_t>((b1 + m) * 255.0f);
-    }
-
-    // 获取当前自定义颜色的 RGB
-    void get_custom_color(uint8_t& r, uint8_t& g, uint8_t& b) const {
-        hsv_to_rgb(m_hue, m_saturation, m_value, r, g, b);
-    }
-
+    // ===== 供原生控件回调的公共接口 =====
     formation_mode current_mode() const {
         if (m_right) return formation_mode::DAGENG;
         if (m_left)  return formation_mode::SHIELD;
         if (m_middle) return formation_mode::DRAGON;
         return formation_mode::LOTUS;
+    }
+    bool is_tracking() const { return m_mouse_inside; }
+
+    /// 剑数滑块（原生 slider on_change）→ 目标剑数
+    void set_sword_target(int n) { m_sword_target = clampf(static_cast<float>(n), 50, 1200); }
+    int sword_target() const { return m_sword_target; }
+
+    /// 炫彩按钮（原生 button on_click）→ 彩虹灯效开关
+    void set_rainbow(bool on) {
+        m_rainbow_mode = on;
+        if (on) m_use_custom_color = false;
+        else if (m_has_custom_color) m_use_custom_color = true;  // 恢复曾选的自定义色
+    }
+    bool rainbow() const { return m_rainbow_mode; }
+
+    /// 调色盘（原生 color_picker on_change）→ 自定义剑色
+    void set_custom_color(float h, float s, float v) {
+        m_hue = h; m_saturation = s; m_value = v;
+        m_use_custom_color = true;
+        m_has_custom_color = true;
+    }
+
+    // HSV → RGB 转换（与 color_picker 控件内实现一致，复用其静态工具）
+    void hsv_to_rgb(float h, float s, float v, uint8_t& r, uint8_t& g, uint8_t& b) const {
+        ui::control::color_picker::hsv_to_rgb(h, s, v, r, g, b);
+    }
+
+    // 获取当前自定义颜色的 RGB
+    void get_custom_color(uint8_t& r, uint8_t& g, uint8_t& b) const {
+        hsv_to_rgb(m_hue, m_saturation, m_value, r, g, b);
     }
 
     // ===== 生命周期：物理/动画推进（由主循环每帧驱动，节奏与原控件 update 一致）=====
@@ -862,18 +724,6 @@ public:
         if (mode == formation_mode::DAGENG && tracking) draw_magic_circle(fb);
         draw_swords(fb, mode);
         if (mode == formation_mode::DAGENG) draw_lightning(fb, mode, tracking);
-    }
-
-    // ===== HUD/滑块渲染（canvas 模式 A 直通回调）：文字需 TTF 渲染， =====
-    // 不进 framebuffer，画在动画画布之上
-    void render_overlay(ui::ui_renderer* rd, const ui::rect& content) {
-        formation_mode mode = current_mode();
-        bool tracking = m_mouse_inside;
-        draw_hud(rd, content, mode, tracking);
-        draw_slider(rd, content);
-        draw_color_picker_button(rd, content);
-        draw_rainbow_button(rd, content);
-        if (m_picker_open) draw_color_picker_panel(rd, content);
     }
 
 private:
@@ -1081,215 +931,6 @@ private:
         }
     }
 
-    // ---- HUD：状态指示 + 底部标题（对应 StatusIndicator / UI）----
-    // 坐标改用 content（画布区域，标题栏之下），与原 bounds_+titlebar 偏移等价
-    void draw_hud(ui::ui_renderer* rd, const ui::rect& content,
-                  formation_mode mode, bool tracking) {
-        auto* font = ui::font_manager::instance().get_font("default", 16);
-        auto* font_big = ui::font_manager::instance().get_font("default", 26);
-        if (!rd) return;
-
-        // 左上状态
-        std::string status = tracking ? mode_name_cn(mode) : "移动鼠标以驱剑...";
-        uint32_t hex = tracking ? 0xFFAA44 : 0xFF6666;
-        if (tracking && mode == formation_mode::SHIELD) hex = 0x88CCFF;
-        if (tracking && mode == formation_mode::DRAGON) hex = 0x00FF88;
-        if (tracking && mode == formation_mode::DAGENG) hex = 0xFFDD44;
-        ui::color c = ui::color::from_hex(hex);
-        rd->draw_text(status, ui::point(content.x + 14, content.y + 10), font, c);
-
-        // 底部标题与操作提示
-        rd->draw_text("青竹蜂云剑", ui::point(content.x + content.width / 2 - 78,
-                                              content.get_bottom() - 56), font_big,
-                      ui::color::from_hex(0x00FF88));
-        rd->draw_text(mode_hint(mode), ui::point(content.x + content.width / 2 - 78,
-                                                 content.get_bottom() - 26), font,
-                      ui::color::from_hex(0xCCCCCC));
-        rd->draw_text("左键·护盾  右键·大庚  中键·游龙  松开·莲花  滚轮·缩放  ESC·退出",
-                      ui::point(content.x + 14, content.y + 34), font,
-                      ui::color::from_hex(0x88AACC));
-    }
-
-    // ---- 右下角剑数滑块 ----
-    void draw_slider(ui::ui_renderer* rd, const ui::rect& /*content*/) {
-        if (!rd) return;
-        auto* font = ui::font_manager::instance().get_font("default", 14);
-        ui::rect t = slider_track();
-        // 轨道底 + 已填充段
-        rd->draw_rect(ui::rect(t.x - 1, t.y - 1, t.width + 2, t.height + 2),
-                      ui::color::from_rgba(0, 0, 0, 140), ui::color::from_hex(0x334455), 1);
-        float v = (m_sword_target - 50) / 1150.0f;
-        int fill = static_cast<int>(v * t.width);
-        rd->draw_rect(ui::rect(t.x, t.y, fill, t.height), ui::color::from_hex(0x00FF88));
-        // 滑块手柄
-        int hx = t.x + fill;
-        rd->draw_circle(ui::point(hx, t.y + t.height / 2), 7,
-                        ui::color::from_hex(0xFFDD44), ui::color::from_hex(0x222222));
-        // 数值标签
-        std::string label = "剑数: " + std::to_string(m_sword_target);
-        rd->draw_text(label, ui::point(t.x, t.y - 22), font, ui::color::from_hex(0xAADDCC));
-    }
-
-    // ---- 左下角炫彩剑阵按钮 ----
-    void draw_rainbow_button(ui::ui_renderer* rd, const ui::rect& /*content*/) {
-        if (!rd) return;
-        auto* font = ui::font_manager::instance().get_font("default", 14);
-        ui::rect r = rainbow_button_rect();
-        // 按钮背景：开启时用彩虹渐变暗示，关闭时暗色
-        uint32_t bg = m_rainbow_mode ? 0x442288 : 0x1A1A2E;
-        uint32_t border = m_rainbow_mode ? 0xFF44FF : 0x444466;
-        rd->draw_rect(ui::rect(r.x - 1, r.y - 1, r.width + 2, r.height + 2),
-                      ui::color::from_rgba(0, 0, 0, 140), ui::color::from_hex(border), 1);
-        rd->draw_rect(r, ui::color::from_hex(bg));
-        // 文字
-        uint32_t text_color = m_rainbow_mode ? 0xFFFFFF : 0x8888AA;
-        rd->draw_text("炫彩剑阵", ui::point(r.x + 14, r.y + 8), font,
-                      ui::color::from_hex(text_color));
-        // 开启时在按钮右侧画一个小彩虹点
-        if (m_rainbow_mode) {
-            uint8_t rr, gg, bb;
-            rainbow_hue_to_rgb(std::fmod(m_time * 3.0f, 1.0f), rr, gg, bb);
-            rd->draw_circle(ui::point(r.x + r.width - 14, r.y + r.height / 2), 5,
-                            ui::color::from_rgba(rr, gg, bb, 255));
-        }
-    }
-
-    // ---- 左下角调色盘按钮 ----
-    void draw_color_picker_button(ui::ui_renderer* rd, const ui::rect& /*content*/) {
-        if (!rd) return;
-        auto* font = ui::font_manager::instance().get_font("default", 14);
-        ui::rect r = picker_button_rect();
-        // 按钮背景：展开时高亮，关闭时暗色
-        uint32_t bg = m_picker_open ? 0x224488 : 0x1A1A2E;
-        uint32_t border = m_picker_open ? 0x44AAFF : 0x444466;
-        rd->draw_rect(ui::rect(r.x - 1, r.y - 1, r.width + 2, r.height + 2),
-                      ui::color::from_rgba(0, 0, 0, 140), ui::color::from_hex(border), 1);
-        rd->draw_rect(r, ui::color::from_hex(bg));
-        // 文字
-        uint32_t text_color = m_picker_open ? 0xFFFFFF : 0x8888AA;
-        rd->draw_text("调色盘", ui::point(r.x + 14, r.y + 8), font,
-                      ui::color::from_hex(text_color));
-        // 按钮右侧显示当前选择的颜色小圆点
-        uint8_t cr, cg, cb;
-        get_custom_color(cr, cg, cb);
-        rd->draw_circle(ui::point(r.x + r.width - 14, r.y + r.height / 2), 5,
-                        ui::color::from_rgba(cr, cg, cb, 255));
-    }
-
-    // ---- 调色盘面板：色相环 + SV 方块 ----
-    void draw_color_picker_panel(ui::ui_renderer* rd, const ui::rect& /*content*/) {
-        if (!rd) return;
-        auto* font = ui::font_manager::instance().get_font("default", 12);
-
-        // 面板背景
-        ui::rect panel = picker_panel_rect();
-        rd->draw_rect(ui::rect(panel.x - 2, panel.y - 2, panel.width + 4, panel.height + 4),
-                      ui::color::from_rgba(10, 15, 30, 230),
-                      ui::color::from_hex(0x334466), 1);
-
-        // ---- 1. 绘制色相环 ----
-        ui::point hc = hue_ring_center();
-        int cx = hc.x, cy = hc.y;
-        int outer_r = static_cast<int>(kHueRingOuter);
-        int inner_r = static_cast<int>(kHueRingInner);
-
-        // 用扇形填充色相环（每度一个扇形）
-        for (int deg = 0; deg < 360; ++deg) {
-            float h = deg / 360.0f;
-            uint8_t hr, hg, hb;
-            hsv_to_rgb(h, 1.0f, 1.0f, hr, hg, hb);
-            // 用线段近似扇形环
-            float rad = deg * kPi / 180.0f;
-            float rad_next = (deg + 1) * kPi / 180.0f;
-            int x1 = cx + static_cast<int>(std::cos(rad) * inner_r);
-            int y1 = cy + static_cast<int>(std::sin(rad) * inner_r);
-            int x2 = cx + static_cast<int>(std::cos(rad) * outer_r);
-            int y2 = cy + static_cast<int>(std::sin(rad) * outer_r);
-            int x3 = cx + static_cast<int>(std::cos(rad_next) * outer_r);
-            int y3 = cy + static_cast<int>(std::sin(rad_next) * outer_r);
-            int x4 = cx + static_cast<int>(std::cos(rad_next) * inner_r);
-            int y4 = cy + static_cast<int>(std::sin(rad_next) * inner_r);
-            // 用 fill_rect 模拟扇形（简化：用粗线）
-            rd->draw_line(ui::point(x1, y1), ui::point(x2, y2),
-                          ui::color::from_rgba(hr, hg, hb, 255), 2);
-            rd->draw_line(ui::point(x2, y2), ui::point(x3, y3),
-                          ui::color::from_rgba(hr, hg, hb, 255), 2);
-            rd->draw_line(ui::point(x3, y3), ui::point(x4, y4),
-                          ui::color::from_rgba(hr, hg, hb, 255), 2);
-            rd->draw_line(ui::point(x4, y4), ui::point(x1, y1),
-                          ui::color::from_rgba(hr, hg, hb, 255), 2);
-        }
-
-        // 色相环指示器：当前色相位置的小圆圈
-        {
-            float rad = m_hue * 2.0f * kPi;
-            // 与色相环绘制保持一致：y 向下为正
-            int ix = cx + static_cast<int>(std::cos(rad) * (kHueRingInner + kHueRingOuter) * 0.5f);
-            int iy = cy + static_cast<int>(std::sin(rad) * (kHueRingInner + kHueRingOuter) * 0.5f);
-            uint8_t hr, hg, hb;
-            hsv_to_rgb(m_hue, 1.0f, 1.0f, hr, hg, hb);
-            rd->draw_circle(ui::point(ix, iy), 6,
-                            ui::color::from_rgba(hr, hg, hb, 255),
-                            ui::color::from_hex(0xFFFFFF));
-        }
-
-        // ---- 2. 绘制 SV 方块 ----
-        ui::point so = sv_square_origin();
-        int sv_size = static_cast<int>(kSVSquareSize);
-
-        // 背景：当前色相的纯色（饱和度=1，明度=1）
-        {
-            uint8_t br, bg, bb;
-            hsv_to_rgb(m_hue, 1.0f, 1.0f, br, bg, bb);
-            rd->draw_rect(ui::rect(so.x, so.y, sv_size, sv_size),
-                          ui::color::from_rgba(br, bg, bb, 255));
-        }
-
-        // 叠加白色→透明渐变（从左到右：白→纯色）
-        for (int x = 0; x < sv_size; ++x) {
-            float t = static_cast<float>(x) / sv_size;
-            uint8_t a = static_cast<uint8_t>(255 * (1.0f - t));
-            rd->draw_line(
-                ui::point(so.x + x, so.y),
-                ui::point(so.x + x, so.y + sv_size),
-                ui::color::from_rgba(255, 255, 255, a));
-        }
-
-        // 叠加黑色→透明渐变（从下到上：黑→纯色）
-        for (int y = 0; y < sv_size; ++y) {
-            float t = static_cast<float>(y) / sv_size;
-            uint8_t a = static_cast<uint8_t>(255 * t);  // 底部黑色，顶部透明
-            rd->draw_line(
-                ui::point(so.x, so.y + y),
-                ui::point(so.x + sv_size, so.y + y),
-                ui::color::from_rgba(0, 0, 0, a));
-        }
-
-        // SV 指示器：当前饱和度/明度位置的小圆圈
-        {
-            int sx = so.x + static_cast<int>(m_saturation * sv_size);
-            int sy = so.y + static_cast<int>((1.0f - m_value) * sv_size);
-            uint8_t sr, sg, sb;
-            get_custom_color(sr, sg, sb);
-            rd->draw_circle(ui::point(sx, sy), 5,
-                            ui::color::from_rgba(sr, sg, sb, 255),
-                            ui::color::from_hex(0xFFFFFF));
-        }
-
-        // ---- 3. 预览与标签 ----
-        // 当前颜色预览块
-        {
-            uint8_t pr, pg, pb;
-            get_custom_color(pr, pg, pb);
-            rd->draw_rect(ui::rect(so.x, so.y + sv_size + 8, sv_size, 16),
-                          ui::color::from_rgba(pr, pg, pb, 255),
-                          ui::color::from_hex(0x444466), 1);
-        }
-        // "当前颜色" 标签
-        rd->draw_text("当前颜色", ui::point(so.x, so.y + sv_size + 28), font,
-                      ui::color::from_hex(0x8888AA));
-    }
-
     // ===== 状态 =====
     // framebuffer 与纹理由内置 canvas（模式 B）持有，painter 只做纯绘制；
     // content 即动画视口（窗口减标题栏），挂载时注入、resize 回调持续同步
@@ -1309,23 +950,22 @@ private:
     float m_lightning_intensity = 0.0f;
     float m_circle_opacity = 0.0f;
 
-    int m_sword_target = 500;         // 滑块目标剑数
-    bool m_drag_slider = false;
+    int m_sword_target = 500;         // 剑数目标（原生 slider on_change 写入）
 
     int m_mouse_x = 0, m_mouse_y = 0;
     bool m_mouse_inside = false;
     bool m_left = false, m_middle = false, m_right = false;
     bool m_rainbow_mode = false;  // 炫彩剑阵模式
 
-    // ===== 调色盘状态 =====
-    bool m_picker_open = false;        // 调色盘面板是否展开
-    bool m_drag_hue_ring = false;      // 正在拖动色相环
-    bool m_drag_sv_square = false;     // 正在拖动饱和度/明度方块
+    // ===== 调色盘状态（原生 color_picker on_change 写入）=====
     float m_hue = 0.33f;              // 当前色相 (0~1)，默认绿色
     float m_saturation = 1.0f;        // 当前饱和度 (0~1)
     float m_value = 1.0f;             // 当前明度 (0~1)
     bool m_use_custom_color = false;  // 是否使用自定义颜色
     bool m_has_custom_color = false;  // 用户是否曾选择过自定义颜色
+
+    // UI 命中谓词：main 注入（指针是否落在原生控件上），用于左键点击抑制
+    std::function<bool(int, int)> m_ui_hit_test;
 };
 
 } // namespace
@@ -1410,33 +1050,255 @@ int main(int argc, char* argv[]) {
         painter.set_content(now);
     });
 
-    // ---- HUD 层：第二个 canvas 走模式 A（renderer 直通画文字/滑块，透明不遮挡）----
-    // 文字需 TTF 渲染、无法进 framebuffer，与动画层分属两个 canvas（software/renderer 两模式互斥）
-    auto model_hud = std::make_unique<control::model>();
-    model_hud->load(control_type::canvas);
-    auto* cv_hud = model_hud->get<ui::control::canvas>();
-    if (!cv_hud) {
-        SDL_Log("HUD canvas 控件创建失败");
-        wm.shutdown_all();
-        return 1;
+    // 挂载动画 canvas：所有权交 scene。
+    // 注意：scene 按挂载顺序渲染（后挂载在上层），动画 canvas 必须先挂，
+    // 其后的 HUD 原生控件才能绘制在画布之上
+    cv->set_bounds(viewport);
+    sc.add_control_model_ptr(std::move(model_canvas));
+
+    // ---- HUD 层：库原生控件（label/button/slider/color_picker）----
+    // 后挂载于动画 canvas → 渲染顺序在其上；不再手绘 overlay
+    control::label* status_label = sc.add_control_model<control::label>();   // 左上状态（每帧刷新）
+    control::label* hint_label   = sc.add_control_model<control::label>();   // 左上操作提示
+    control::label* title_label  = sc.add_control_model<control::label>();   // 底部标题
+    control::label* mode_label   = sc.add_control_model<control::label>();   // 底部阵型提示（每帧刷新）
+    control::label* count_label  = sc.add_control_model<control::label>();   // 剑数数值（滑块联动）
+    control::slider* sword_slider = sc.add_control_model<control::slider>();   // 剑数滑块
+    control::button* rainbow_btn  = sc.add_control_model<control::button>();   // 炫彩开关
+    control::button* picker_btn   = sc.add_control_model<control::button>();   // 调色盘开关
+    control::color_picker* picker = sc.add_control_model<control::color_picker>(); // 选色面板
+
+    status_label->set_font_size(16);
+    status_label->set_color(color::from_hex(0xFF6666));
+    hint_label->set_text("左键·护盾  右键·大庚  中键·游龙  松开·莲花  滚轮·缩放  ESC·退出");
+    hint_label->set_font_size(14);
+    hint_label->set_color(color::from_hex(0x88AACC));
+    title_label->set_text("青竹蜂云剑");
+    title_label->set_font_size(26);
+    title_label->set_color(color::from_hex(0x00FF88));
+    mode_label->set_font_size(14);
+    mode_label->set_color(color::from_hex(0xCCCCCC));
+    count_label->set_text("剑数: 500");
+    count_label->set_font_size(14);
+    count_label->set_color(color::from_hex(0xAADDCC));
+
+    // HUD 文字可读性：阴影描边 + 半透明文本（text_color 支持 alpha 混合，
+    // a>0 即按 alpha 与动画底层混合；bg_color 默认 transparent 不遮挡动画）
+    status_label->set_shadow_color(color::from_rgba(0, 0, 0, 180));
+    status_label->set_shadow_offset(1, 1);
+    hint_label->set_color(color::from_rgba(0x88, 0xAA, 0xCC, 210));
+    hint_label->set_shadow_color(color::from_rgba(0, 0, 0, 160));
+    hint_label->set_shadow_offset(1, 1);
+    title_label->set_shadow_color(color::from_rgba(0, 40, 20, 200));
+    title_label->set_shadow_offset(2, 2);
+    mode_label->set_color(color::from_rgba(0xCC, 0xCC, 0xCC, 220));
+    mode_label->set_shadow_color(color::from_rgba(0, 0, 0, 160));
+    mode_label->set_shadow_offset(1, 1);
+    count_label->set_shadow_color(color::from_rgba(0, 0, 0, 160));
+    count_label->set_shadow_offset(1, 1);
+
+    // 剑数滑块：范围 50~1200，拖动实时改写 painter 目标剑数并刷新数值标签
+    sword_slider->set_range(50, 1200);
+    sword_slider->set_value(painter.sword_target());
+    {
+        auto& st = sword_slider->get_style();
+        st.track_color  = color::from_hex(0x334455);
+        st.active_color = color::from_hex(0x00FF88);
+        st.thumb_color  = color::from_hex(0xFFDD44);
+        st.thumb_border = color::from_hex(0x222222);
+        st.track_height = 6;
+        st.thumb_radius = 7;
+        st.thumb_hover_scale = 9;
     }
-    cv_hud->set_paint([&painter](ui::ui_renderer* rd, const ui::rect& r, float /*dt*/) {
-        painter.render_overlay(rd, r);
+    sword_slider->on_change([&painter, count_label](int v) {
+        painter.set_sword_target(v);
+        count_label->set_text("剑数: " + std::to_string(v));
     });
 
-    // 挂载：所有权交 scene（与原 add_control_model_ptr 方式一致）；
-    // HUD 层后挂 → 渲染顺序在动画层之上
-    cv->set_bounds(viewport);
-    cv_hud->set_bounds(viewport);
-    sc.add_control_model_ptr(std::move(model_canvas));
-    sc.add_control_model_ptr(std::move(model_hud));
+    // 炫彩开关：点击切换彩虹灯效，按钮配色随状态变化
+    rainbow_btn->set_text("炫彩剑阵");
+    rainbow_btn->set_font_size(14);
+    auto sync_rainbow_btn = [rainbow_btn](bool on) {
+        rainbow_btn->set_normal_bg(color::from_hex(on ? 0x442288 : 0x1A1A2E));
+        rainbow_btn->set_hover_bg(color::from_hex(on ? 0x5533AA : 0x2A2A44));
+        rainbow_btn->set_press_bg(color::from_hex(on ? 0x331166 : 0x151528));
+        rainbow_btn->set_border_color(color::from_hex(on ? 0xFF44FF : 0x444466));
+        rainbow_btn->set_border_width(1);
+        rainbow_btn->set_text_color(color::from_hex(on ? 0xFFFFFF : 0x8888AA));
+    };
+    sync_rainbow_btn(false);
+    rainbow_btn->on_click([&painter, sync_rainbow_btn] {
+        bool on = !painter.rainbow();
+        painter.set_rainbow(on);
+        sync_rainbow_btn(on);
+    });
 
-    // 窗口 resize 跟随：画布视口 = 标题栏之下可用区域
-    // （等价原来的 fill 拉伸 + painter 内部 titlebar 偏移，行为不变）
-    sc.add_declarative_relayout(&painter, [cv, cv_hud, titlebar_h](int w, int h) {
+    // 调色盘开关：点击展开/收起原生 color_picker 面板
+    picker_btn->set_text("调色盘");
+    picker_btn->set_font_size(14);
+    auto sync_picker_btn = [picker_btn](bool open) {
+        picker_btn->set_normal_bg(color::from_hex(open ? 0x224488 : 0x1A1A2E));
+        picker_btn->set_hover_bg(color::from_hex(open ? 0x2F5BBB : 0x2A2A44));
+        picker_btn->set_press_bg(color::from_hex(open ? 0x1A3366 : 0x151528));
+        picker_btn->set_border_color(color::from_hex(open ? 0x44AAFF : 0x444466));
+        picker_btn->set_border_width(1);
+        picker_btn->set_text_color(color::from_hex(open ? 0xFFFFFF : 0x8888AA));
+    };
+    sync_picker_btn(false);
+    picker_btn->on_click([picker, sync_picker_btn] {
+        bool open = !picker->is_visible();
+        picker->set_visible(open);
+        sync_picker_btn(open);
+    });
+
+    // 选色面板：拖动色相环/SV 方块 → 实时改写剑色（painter 自定义色模式）
+    picker->on_change([&painter](float h, float s, float v) {
+        painter.set_custom_color(h, s, v);
+    });
+    picker->set_visible(false);   // 初始收起，由「调色盘」按钮展开
+
+    // ---- 摄像机预览：cv 模块 rgb 相机组件 + image_popup 弹出图片控件 ----
+    // 交互链：摄像机按钮 → 扫描设备并展开设备列表 → 点选设备 →
+    //         RGB_Camera 采集线程启动 → image_popup 实时显示帧（BGR→RGB）
+    if (!thread::get_pool().is_initialized()) thread::get_pool().init();
+
+    control::button* cam_btn = sc.add_control_model<control::button>();   // 「摄像机」开关
+    cam_btn->set_text("摄像机");
+    cam_btn->set_font_size(14);
+    cam_btn->set_normal_bg(color::from_hex(0x1A1A2E));
+    cam_btn->set_hover_bg(color::from_hex(0x2A2A44));
+    cam_btn->set_press_bg(color::from_hex(0x151528));
+    cam_btn->set_border_color(color::from_hex(0x444466));
+    cam_btn->set_border_width(1);
+    cam_btn->set_text_color(color::from_hex(0x8888AA));
+
+    // 设备列表按钮（预建 6 个，按扫描结果显示/隐藏与命名）
+    std::vector<int> cam_devices;                       // 扫描到的设备 ID
+    std::vector<control::button*> cam_dev_btns;
+    for (int i = 0; i < 6; ++i) {
+        auto* b = sc.add_control_model<control::button>();
+        b->set_font_size(13);
+        b->set_normal_bg(color::from_hex(0x16162A));
+        b->set_hover_bg(color::from_hex(0x2A3A5A));
+        b->set_press_bg(color::from_hex(0x12122A));
+        b->set_border_color(color::from_hex(0x334466));
+        b->set_border_width(1);
+        b->set_text_color(color::from_hex(0xAABBCC));
+        b->set_visible(false);
+        cam_dev_btns.push_back(b);
+    }
+
+    control::image_popup* cam_view = sc.add_control_model<control::image_popup>();   // 实时预览弹窗
+    cam_view->set_title("摄像机预览");
+    cam_view->set_visible(false);
+
+    // 相机状态（主循环使用；采集在 RGB_Camera 内部线程）
+    std::unique_ptr<CV::RGB_Camera> cam;
+    int cam_index = -1;
+    cv::Mat cam_frame_bgr, cam_frame_rgb;
+
+    // 摄像机按钮：扫描设备（探测 VideoCapture 0~5），展开/收起设备列表
+    cam_btn->on_click([&cam_devices, cam_dev_btns, cam_btn]() {
+        bool open = cam_dev_btns[0] && cam_dev_btns[0]->is_visible();
+        if (open) {
+            for (auto* b : cam_dev_btns) b->set_visible(false);
+            return;
+        }
+        cam_devices.clear();
+        for (int i = 0; i < 6; ++i) {
+            cv::VideoCapture probe(i);
+            if (probe.isOpened()) cam_devices.push_back(i);
+            probe.release();
+        }
+        for (size_t j = 0; j < cam_dev_btns.size(); ++j) {
+            if (j < cam_devices.size()) {
+                cam_dev_btns[j]->set_text("摄像头 " + std::to_string(cam_devices[j]));
+                cam_dev_btns[j]->set_visible(true);
+            } else {
+                cam_dev_btns[j]->set_visible(false);
+            }
+        }
+        if (cam_devices.empty()) cam_btn->set_text("无设备");
+        else cam_btn->set_text("摄像机");
+    });
+
+    // 设备按钮：打开对应相机并拉起预览弹窗
+    for (size_t j = 0; j < cam_dev_btns.size(); ++j) {
+        cam_dev_btns[j]->on_click([&cam, &cam_index, &cam_devices, cam_dev_btns,
+                                   cam_view, j]() {
+            if (j >= cam_devices.size()) return;
+            int dev = cam_devices[j];
+            if (cam) { cam->stop(); cam.reset(); }
+            cam = std::make_unique<CV::RGB_Camera>();
+            if (!cam->init(dev, 30, false)) {
+                print(MES::_err, "<大庚剑阵> 摄像头 ", dev, " 打开失败");
+                cam.reset();
+                return;
+            }
+            if (!cam->start()) {
+                print(MES::_err, "<大庚剑阵> 摄像头 ", dev, " 采集线程启动失败");
+                cam.reset();
+                return;
+            }
+            cam_index = dev;
+            cam_view->set_title("摄像机 " + std::to_string(dev) + " 预览");
+            cam_view->set_visible(true);
+            for (auto* b : cam_dev_btns) b->set_visible(false);   // 收起设备列表
+        });
+    }
+
+    // 预览弹窗关闭（X 按钮）→ 停止采集释放设备
+    cam_view->on_close([&cam]() {
+        if (cam) { cam->stop(); cam.reset(); }
+    });
+
+    // UI 命中谓词：指针落在任一原生控件上 → 左键不触发护盾阵
+    painter.set_ui_hit_test([sword_slider, count_label, rainbow_btn, picker_btn, picker,
+                             cam_btn, cam_dev_btns, cam_view](int x, int y) {
+        auto hit = [x, y](const control::control_base* c) {
+            return c && c->is_visible() && c->hit_test(x, y);
+        };
+        if (hit(sword_slider) || hit(count_label) || hit(rainbow_btn) ||
+            hit(picker_btn) || hit(picker) || hit(cam_btn) || hit(cam_view)) {
+            return true;
+        }
+        for (auto* b : cam_dev_btns) {
+            if (hit(b)) return true;
+        }
+        return false;
+    });
+
+    // ---- HUD 布局：按视口右/下边缘锚定（首帧 + 窗口 resize 时调用）----
+    auto layout_hud = [&](int w, int h) {
+        int ch = std::max(1, h - titlebar_h);            // 画布区高度（标题栏之下）
+        int bottom = titlebar_h + ch;                    // 视口底边（绝对坐标）
+        status_label->set_bounds(rect(14, titlebar_h + 10, 360, 24));
+        hint_label->set_bounds(rect(14, titlebar_h + 36, 640, 20));
+        title_label->set_bounds(rect(w / 2 - 120, bottom - 60, 240, 30));
+        mode_label->set_bounds(rect(w / 2 - 120, bottom - 28, 240, 20));
+        sword_slider->set_bounds(rect(w - 230, bottom - 56, 200, 28));
+        count_label->set_bounds(rect(w - 230, bottom - 80, 200, 20));
+        rainbow_btn->set_bounds(rect(14, bottom - 50, 100, 32));
+        picker_btn->set_bounds(rect(14, bottom - 90, 100, 32));
+        // 摄像机：按钮在提示文字下方，设备列表纵向展开，预览弹窗居中偏上
+        cam_btn->set_bounds(rect(14, titlebar_h + 64, 100, 32));
+        for (size_t j = 0; j < cam_dev_btns.size(); ++j) {
+            cam_dev_btns[j]->set_bounds(rect(14, titlebar_h + 100 + static_cast<int>(j) * 36, 140, 32));
+        }
+        int pv_w = 640, pv_h = 520;
+        cam_view->set_bounds(rect(std::max(0, w / 2 - pv_w / 2), titlebar_h + 90,
+                                  std::min(pv_w, w), std::min(pv_h, ch - 90)));
+        picker->set_bounds(rect(128, bottom - 90 - static_cast<int>(picker->preferred_height()) + 32,
+                                static_cast<int>(picker->preferred_width()),
+                                static_cast<int>(picker->preferred_height())));
+    };
+    layout_hud(spec.width, spec.height);
+
+    // 窗口 resize 跟随：画布视口 = 标题栏之下可用区域 + HUD 重排
+    sc.add_declarative_relayout(&painter, [cv, layout_hud, titlebar_h](int w, int h) {
         ui::rect vr(0, titlebar_h, w, std::max(1, h - titlebar_h));
         if (cv) cv->set_bounds(vr);
-        if (cv_hud) cv_hud->set_bounds(vr);
+        layout_hud(w, h);
     });
     sc.on_enter();
 
@@ -1490,6 +1352,34 @@ int main(int argc, char* argv[]) {
 
         wm.update(dt);
         painter.update(dt);   // 剑阵物理/动画推进（原由 scene 驱动控件 update，现挂主循环，驱动节奏不变）
+
+        // 状态/阵型提示标签每帧刷新（原 draw_hud 的动态部分）
+        {
+            formation_mode mode = painter.current_mode();
+            bool tracking = painter.is_tracking();
+            if (tracking) {
+                status_label->set_text(mode_name_cn(mode));
+                uint32_t hex = 0xFFAA44;
+                if (mode == formation_mode::SHIELD) hex = 0x88CCFF;
+                if (mode == formation_mode::DRAGON) hex = 0x00FF88;
+                if (mode == formation_mode::DAGENG) hex = 0xFFDD44;
+                status_label->set_color(color::from_hex(hex));
+            } else {
+                status_label->set_text("移动鼠标以驱剑...");
+                status_label->set_color(color::from_hex(0xFF6666));
+            }
+            mode_label->set_text(mode_hint(mode));
+        }
+
+        // 摄像头实时预览：弹窗可见且采集运行时，取最新帧（BGR→RGB）喂给控件
+        if (cam_view->is_visible() && cam && cam->is_running()) {
+            if (cam->get_color_image(cam_frame_bgr) && !cam_frame_bgr.empty()) {
+                cv::cvtColor(cam_frame_bgr, cam_frame_rgb, cv::COLOR_BGR2RGB);
+                cam_view->set_image_rgb(cam_frame_rgb.data,
+                                        cam_frame_rgb.cols, cam_frame_rgb.rows);
+            }
+        }
+
         wm.render_all();
         SDL_Delay(1);
     }

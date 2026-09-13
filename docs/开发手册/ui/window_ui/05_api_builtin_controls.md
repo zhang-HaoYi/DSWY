@@ -1011,7 +1011,7 @@ void set_device(ui_device*);    // 模式 B 创建纹理用；缺省从 font_man
 
 ### 参考实现
 
-`examples/大庚剑阵`：逻辑收敛到普通类 `sword_painter`（`update(dt)`/render 逻辑保留，非控件类），挂载两个内置 canvas——**动画层（模式 B**，software framebuffer 光晕/剑气）+ **HUD 文字层（模式 A**，直通画文字），后挂载的 HUD 在上层；主循环 `wm.update(dt)` 后调 `painter.update(dt)`；鼠标事件经全局监听器转发。
+`examples/大庚剑阵`：逻辑收敛到普通类 `sword_painter`（`update(dt)`/render 逻辑保留，非控件类），挂载**动画 canvas（模式 B**，software framebuffer 光晕/剑气）；HUD（状态文字/按钮/滑块/调色盘/相机预览）已改用**原生控件**（label/button/slider/color_picker/image_popup），后挂载于动画 canvas 之上；主循环 `wm.update(dt)` 后调 `painter.update(dt)`；鼠标事件经全局监听器转发给 painter，控件交互走 scene 事件分发。
 
 ---
 
@@ -1051,3 +1051,43 @@ class my_control : public control::control_base {
 ---
 
 **下一节**：[动画引擎 API 文档](06_animation_engine.md) | [主题、窗口适配器、后端实现文档](06_api_theme_adapter_backend.md)。
+
+---
+
+## 27. color_picker（颜色选择器）
+
+HSV 选色控件（v1.0，源自 examples/大庚剑阵 调色盘下沉）：色相环 + SV 方块 + 预览条 + 标签，纯 `ui_renderer` 图元绘制，后端无关。
+
+### 基本 API
+
+```cpp
+control::color_picker* p = scene.add_control_model<control::color_picker>();
+p->set_bounds(rect(100, 100, 225, 170));       // 推荐尺寸 = preferred_width/height()
+p->on_change([](float h, float s, float v) {   // 拖动选色实时回调（h/s/v 均 0~1）
+});
+p->set_hsv(0.33f, 1.0f, 1.0f);                 // 编程设值（同样触发 on_change）
+p->get_rgb(r, g, b);                           // 当前颜色 RGB（0~255）
+p->set_ring_radii(60, 45);                     // 色相环外/内半径
+p->set_sv_size(70);                            // SV 方块边长
+```
+
+要点：色相环/SV 方块支持按下拖动（拖动中可移出控件）；`color_picker::hsv_to_rgb` 为公开静态工具可复用。
+
+## 28. image_popup（弹出式图片窗口）
+
+把一张图片当弹出窗口显示（相机实时预览、截图查看等）。标题栏 + 关闭按钮（点击 X 隐藏并触发 `on_close`），图片区域等比缩放居中（fit）。
+
+### 基本 API
+
+```cpp
+control::image_popup* ip = scene.add_control_model<control::image_popup>();
+ip->set_bounds(rect(320, 120, 640, 520));
+ip->set_title("摄像机预览");
+ip->set_visible(false);                        // 初始收起
+ip->on_close([] { /* 释放底层资源，如停止相机采集 */ });
+// 喂图（内部持有 rgba8 纹理：尺寸变化重建，否则整块 update_data）
+ip->set_image_rgb(frame.data, w, h);           // RGB 3 通道（实时帧每帧一次上传）
+ip->set_image_rgba(frame.data, w, h);          // RGBA 4 通道
+```
+
+要点：设备获取同 canvas（`set_device` 显式注入优先，缺省 `font_manager`）；弹窗吞掉自身区域点击不穿透；仅隐藏不销毁，`set_visible(true)` 可复用。参考实现：`examples/大庚剑阵`（摄像机实时预览）。

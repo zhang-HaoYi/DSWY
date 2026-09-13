@@ -88,10 +88,10 @@ void window_titlebar::render_minimize_button(ui_renderer* r) {
     else if (m_hover_minimize) bg = m_theme.hover_color;
     if (bg.a > 0) r->draw_rect(m_minimize_rect, bg);
 
-    // 绘制 — 符号（简化：画一条线）
+    // 绘制 — 符号（简化：画一条线；线宽 3 保证 GL 等后端下清晰可见）
     int cx = m_minimize_rect.x + m_minimize_rect.width / 2;
     int cy = m_minimize_rect.y + m_minimize_rect.height / 2;
-    r->draw_line(point(cx - 6, cy), point(cx + 6, cy), m_theme.text_color, 2);
+    r->draw_line(point(cx - 7, cy), point(cx + 7, cy), m_theme.text_color, 3);
 }
 
 void window_titlebar::render_maximize_button(ui_renderer* r) {
@@ -110,14 +110,14 @@ void window_titlebar::render_maximize_button(ui_renderer* r) {
         int s1 = 7;
         int s2 = 5;
         r->draw_rect(rect(cx - s1, cy - s1, s1 * 2, s1 * 2),
-                     color::transparent(), m_theme.text_color, 1);
+                     color::transparent(), m_theme.text_color, 2);
         r->draw_rect(rect(cx - s2 + 2, cy - s2 + 2, s2 * 2, s2 * 2),
-                     color::transparent(), m_theme.text_color, 1);
+                     color::transparent(), m_theme.text_color, 2);
     } else {
         // 最大化图标：单个正方形
         int s = 8;
         r->draw_rect(rect(cx - s, cy - s, s * 2, s * 2),
-                     color::transparent(), m_theme.text_color, 1);
+                     color::transparent(), m_theme.text_color, 2);
     }
 }
 
@@ -127,14 +127,14 @@ void window_titlebar::render_close_button(ui_renderer* r) {
     if (m_pressed_close) bg = m_theme.close_pressed;
     if (bg.a > 0) r->draw_rect(m_close_rect, bg);
 
-    // 绘制 X 符号（两条交叉线）
+    // 绘制 X 符号（两条交叉线；线宽 3 保证 GL 等后端下清晰可见）
     int cx = m_close_rect.x + m_close_rect.width / 2;
     int cy = m_close_rect.y + m_close_rect.height / 2;
-    int s = 6;
+    int s = 7;
     r->draw_line(point(cx - s, cy - s), point(cx + s, cy + s),
-                 m_theme.close_text, 2);
+                 m_theme.close_text, 3);
     r->draw_line(point(cx + s, cy - s), point(cx - s, cy + s),
-                 m_theme.close_text, 2);
+                 m_theme.close_text, 3);
 }
 
 bool window_titlebar::handle_event(ui_event& e) {
@@ -263,6 +263,11 @@ bool window_titlebar::handle_event(ui_event& e) {
 
     case ui_event_type::mouse_button_up: {
         if (mouse->button == 1) {
+            // 仅在标题栏实际参与交互（窗口拖拽/自身按钮按下）时消费抬起事件；
+            // 否则放行给控件层——否则内容区所有按钮永远收不到 mouse_button_up，
+            // on_click 永远无法触发（滑块等纯 down/move 驱动的控件不受影响）
+            bool was_active = m_dragging || m_pressed_close ||
+                              m_pressed_minimize || m_pressed_maximize;
             if (m_pressed_close && m_hover_close) { on_close(); }
             else if (m_pressed_minimize && m_hover_minimize) { on_minimize(); }
             else if (m_pressed_maximize && m_hover_maximize) { on_maximize_toggle(); }
@@ -270,7 +275,7 @@ bool window_titlebar::handle_event(ui_event& e) {
             m_pressed_minimize = false;
             m_pressed_maximize = false;
             m_dragging = false;
-            return true;
+            return was_active;
         }
         return false;
     }
