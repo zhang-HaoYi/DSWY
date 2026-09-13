@@ -1,21 +1,23 @@
 // channel_slice_operator.cpp - 通道区间拷贝算子实现
 //
 // 语义：dst[b, dst_off + c, h, w] = src[b, src_off + c, h, w]，c ∈ [0, count)
-// - forward     ：把输入通道区间 [src_off, src_off+count) 拷入输出 [dst_off, dst_off+count)
-// - backward    ：把梯度 [dst_off, dst_off+count) 回填到输入侧 [src_off, src_off+count)，其余通道置 0
-// - forward_device：GPU 零拷贝路径（一个线程拷贝一个元素）；设备非 RHI / GPU 不可用 / 无数据 → CPU 回退
+// - forward     ：把输入通道区间 [src_off, src_off+count) 拷入输出 [dst_off, dst_off+count)，
+//                 输出通道数 = dst_off + count，其余通道（含 [0, dst_off)）为 0
+// - backward    ：把梯度 [dst_off, dst_off+count) 回填到输入侧 [src_off, src_off+count)，
+//                 宽度取前向输入通道数（缓存），其余通道置 0
+// - forward_device：GPU 零拷贝路径；线程数 = 目标缓冲全量（B*C_dst*HW），切片区间外写 0，
+//                 保证整缓冲有定义值（GPU 新分配缓冲内容未定义，见 shader 头注释）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
 // - GLSL / HLSL 双份 shader（DX12 用原生 HLSL，不经翻译器）
+// - 无 setup()：框架的 create_sub / DAGBuilder 只转发硬编码类型列表，set_slice 是唯一配置入口
 
 #include "AI/neural_network/operators/channel_slice_operator.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/channel_slice_shader.h"
-#include "message/print.hpp"
 
 #include <algorithm>
-#include <any>
 
 namespace AI::neural_network::operators {
 
@@ -27,20 +29,7 @@ void ChannelSliceOperator::set_slice(size_t src_channel_offset,
     count_ = channel_count;
 }
 
-mylib::result<void> ChannelSliceOperator::setup(const OperatorConfig& config) {
-    auto get = [&](const char* k, size_t d) -> size_t {
-        auto it = config.params.find(k);
-        if (it == config.params.end()) return d;
-        if (auto p = std::any_cast<int>(&it->second)) return static_cast<size_t>(*p);
-        return d;
-    };
-    src_off_ = get("src_offset", 0);
-    dst_off_ = get("dst_offset", 0);
-    count_ = get("count", 0);
-    return mylib::result<void>::success();
-}
-
-// CPU 路径：dst[b, dst_off+c, :, :] = src[b, src_off+c, :, :]
+// CPU 路径：dst[b, dst_off+c, :, :] = src[b, src_off+c, :, :]，其余通道为 0
 mylib::result<Tensor> ChannelSliceOperator::forward(const Tensor& input) {
     if (input.ndim() != 4) {
         return mylib::result<Tensor>::failure(
@@ -58,6 +47,7 @@ mylib::result<Tensor> ChannelSliceOperator::forward(const Tensor& input) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument, "ChannelSlice: src 通道区间越界");
     }
+    cached_src_channels_ = C_src;  // 供 backward 确定梯度宽度
     const size_t C_dst = dst_off_ + count_;
     const size_t HW = H * W;
 
@@ -74,6 +64,7 @@ mylib::result<Tensor> ChannelSliceOperator::forward(const Tensor& input) {
 }
 
 // 反向：把 grad 的 [dst_off, dst_off+count) 回填到 [src_off, src_off+count)，其余通道为 0
+// 输出宽度 = 前向输入通道数（缓存值）；未执行过前向时退化为 src_off_ + count_
 mylib::result<Tensor> ChannelSliceOperator::backward(const Tensor& grad_output) {
     if (grad_output.ndim() != 4) {
         return mylib::result<Tensor>::failure(
@@ -87,7 +78,12 @@ mylib::result<Tensor> ChannelSliceOperator::backward(const Tensor& grad_output) 
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument, "ChannelSlice::backward: dst 通道区间越界");
     }
-    const size_t C_src = src_off_ + count_;
+    const size_t C_src = (cached_src_channels_ != 0) ? cached_src_channels_
+                                                     : (src_off_ + count_);
+    if (src_off_ + count_ > C_src) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument, "ChannelSlice::backward: src 通道区间越界");
+    }
     const size_t HW = H * W;
 
     Tensor out({B, C_src, H, W});
@@ -142,10 +138,19 @@ mylib::result<gpu::ComputeOutput> ChannelSliceOperator::forward_device(
         }
     }
 
-    // 形状：取输入 GpuTensor 携带的 shape（GPU 常量链上由前层设置）
+    // 形状：取输入 GpuTensor 携带的 shape
     if (!gpu_in.has_shape() || gpu_in.shape().size() != 4) {
+        // 姊妹算子约定（layout_adaptor）：同时持有 CPU 数据时降级而非让整个前向失败
+        if (in.has_cpu()) {
+            auto r = forward(in.cpu);
+            if (!r.ok()) {
+                return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+            }
+            return mylib::result<gpu::ComputeOutput>::success(
+                gpu::ComputeOutput::cpu_result(r.value(), in.layout));
+        }
         return mylib::result<gpu::ComputeOutput>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice: GPU 输入缺少 4D shape");
+            mylib::error_code::invalid_argument, "ChannelSlice: GPU 输入缺少 4D shape 且无 CPU 数据");
     }
     const auto& shp = gpu_in.shape();
     const size_t B = shp[0];
@@ -156,16 +161,19 @@ mylib::result<gpu::ComputeOutput> ChannelSliceOperator::forward_device(
         return mylib::result<gpu::ComputeOutput>::failure(
             mylib::error_code::invalid_argument, "ChannelSlice: src 通道区间越界");
     }
+    cached_src_channels_ = C_src;  // 供 backward 确定梯度宽度
     const size_t C_dst = dst_off_ + count_;
     const size_t HW = H * W;
-    const size_t total = B * count_ * HW;
+    // 线程数 = 目标缓冲全量（非 B*count*HW）：[0, dst_off) 等切片外通道由 shader 写 0，
+    // 保证整缓冲有定义值（GPU 新分配缓冲内容未定义）
+    const size_t total = B * C_dst * HW;
     if (total == 0) {
         return mylib::result<gpu::ComputeOutput>::failure(
             mylib::error_code::invalid_argument, "ChannelSlice: 元素总数为 0");
     }
 
     gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, B * C_dst * HW, in.layout)) {
+    if (!ctx.allocate_gpu_tensor(out, total, in.layout)) {
         return mylib::result<gpu::ComputeOutput>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
