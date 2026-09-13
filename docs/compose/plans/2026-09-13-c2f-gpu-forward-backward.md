@@ -562,8 +562,11 @@ Expected: `[  PASSED  ] 2`，且 `[ChannelSlice offset] max_diff=0`
 
 - [ ] **Step 8: 验证注册生效**
 
-Run: `build\tests\Release\neural_network\test_gpu_channel_slice.exe --list 2>&1 | Select-String channel`
-Expected: 至少列出 `slice_gpu_vs_cpu_with_offset` 与 `slice_cpu_fallback` 两个用例（若框架不支持 `--list`，跳过此步并在 Task 3 的 C2f 测试中通过 `create_sub("_channel_slice", ...)` 间接受验证）
+Run: `Select-String -Path src\AI\neural_network\registry\builtin_registry.cpp -Pattern '_channel_slice'`
+Expected: 命中注册调用所在行（`register_operator("_channel_slice", ...)`）
+
+Run: `build\tests\Release\neural_network\test_gpu_channel_slice.exe`
+Expected: `[  PASSED  ] 2`
 
 - [ ] **Step 9: 提交**
 
@@ -1325,11 +1328,208 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
 }
 ```
 
-- [ ] **Step 5: 重构 batch_norm / silu（同手法）**
+- [ ] **Step 5a: 重构 silu（完整代码）**
 
-- `batch_norm_operator.cpp:564-702`：把 `backward_gpu_impl` 主体搬入 `backward_gpu_tensor(const GpuTensor&)`；入参已是 GPU 张量，`gpu_dy = grad_output.share_buffer()`；`spatial` 优先由 `grad_output.shape()` 解析；**保留** `gamma_/beta_` 的 `download_from_gpu` + `add_grad_inplace`；结尾返回 `gpu_dx`（不下载）。`backward_gpu_impl` 改为上传 → 调核 → 下载 dX 的包装。
-- `silu_operator.cpp:208-282`：同上；silu 无参数，包装函数只需上传 + 调核 + 下载 dX。
-- 三个头文件同步加声明（同 Step 4 的写法）。
+Edit `include/AI/neural_network/operators/silu_operator.h` — 在 `sync_cpu_backward_cache_from_gpu` 声明之后追加：
+
+```cpp
+    // GPU 张量反向（dX 不出 GPU）
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
+        const gpu::GpuTensor& grad_output) override;
+```
+
+Edit `src/AI/neural_network/operators/silu_operator.cpp` — 把原 `backward_gpu_impl`（第 208-282 行）整体替换为下面两个函数：
+
+```cpp
+// GPU 张量反向核（dX 不出 GPU）：复用前向的 GPU 输入缓存
+mylib::result<gpu::GpuTensor> SiluOperator::backward_gpu_tensor(
+    const gpu::GpuTensor& grad_output) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+    const size_t n = grad_output.element_count();
+    if (n == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "SiLU backward: 梯度为空");
+    }
+    // 反向所需的输入必须来自前向的 GPU 输入缓存（零重传）；缺失则交由调用方回退 CPU
+    if (!gpu_input_cache_.has_gpu_buffer()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "SiLU backward GPU: 缺少前向 GPU 输入缓存");
+    }
+
+    gpu::GpuTensor gpu_x = gpu_input_cache_.share_buffer();
+    gpu::GpuTensor gpu_dx;
+    if (!ctx.allocate_gpu_tensor(gpu_dx, n, LayoutKind::image)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    if (grad_output.has_shape()) gpu_dx.set_shape(grad_output.shape());
+
+    auto* disp = ctx.dispatcher();
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_elementwise_silu_backward_hlsl
+        : gpu::shaders::k_elementwise_silu_backward_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "silu_backward";
+    cfg.push_constants = { static_cast<uint32_t>(n) };
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},
+        {2, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "SiLU backward 着色器设置失败");
+    }
+    disp->bind_buffer(0, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(n), 1, 1);
+    if (!dr.success) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "SiLU backward 调度失败: " + dr.error_message);
+    }
+    return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
+}
+
+// CPU 边界包装：上传梯度 → 调 GPU 张量反向核 → 下载 dX
+mylib::result<Tensor> SiluOperator::backward_gpu_impl(const Tensor& grad_output) {
+    print(MES::_log, "<Silu> [DIAG] entering backward_gpu_impl");
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+    gpu::GpuTensor gpu_dy;
+    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    gpu_dy.set_host(grad_output.values(), LayoutKind::image);
+    if (grad_output.ndim() > 0) gpu_dy.set_shape(grad_output.shape());
+    if (!ctx.upload_to_gpu(gpu_dy)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "SiLU backward GPU 上传失败");
+    }
+
+    auto dx = backward_gpu_tensor(gpu_dy);
+    if (!dx.ok()) {
+        return mylib::result<Tensor>::failure(dx.error(), dx.message());
+    }
+    gpu::GpuTensor dl = dx.value().share_buffer();
+    if (!ctx.download_from_gpu(dl)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "SiLU backward GPU 下载 grad_input 失败");
+    }
+    Tensor result(grad_output.ndim() > 0 ? grad_output.shape()
+                                        : std::vector<size_t>{dl.host_data().size()});
+    std::copy(dl.host_data().begin(), dl.host_data().end(), result.data());
+    return mylib::result<Tensor>::success(std::move(result));
+}
+```
+
+- [ ] **Step 5b: 重构 batch_norm（完整代码）**
+
+Edit `include/AI/neural_network/operators/batch_norm_operator.h` — 追加：
+
+```cpp
+    // GPU 张量反向（dX 不出 GPU）；gamma/beta 梯度仍在核内下载累积
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
+        const gpu::GpuTensor& grad_output) override;
+```
+
+Edit `src/AI/neural_network/operators/batch_norm_operator.cpp` — 把原 `backward_gpu_impl`（第 564-702 行）拆成两函数，**改动点仅下述四处**：
+
+1. **签名与梯度来源**（替换原函数开头到 `gpu_dy` 上传为止）：
+
+```cpp
+mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
+    const gpu::GpuTensor& grad_output) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+
+    size_t C = num_features_;
+    size_t EC = grad_output.element_count();
+    size_t spatial = EC / C;   // 默认退化为 B=1
+    if (grad_output.has_shape() && grad_output.shape().size() == 4) {
+        spatial = grad_output.shape()[2] * grad_output.shape()[3];
+    }
+```
+
+2. **`gpu_dy` 改为共享入参**（删除原有的 `upload_tensor(gpu_dy, grad_output)`）：
+
+```cpp
+    gpu::GpuTensor gpu_dy = grad_output.share_buffer();   // 已在 GPU，零传输
+```
+
+（`gpu_gamma` 仍按原样上传，其余 `resident_ok` 分支、`gpu_x/gpu_mean/gpu_var` 的复用与上传逻辑**原样保留**。）
+
+3. **返回 GPU 张量而非下载**（替换原函数结尾的 `download_from_gpu(gpu_dx)` + 构造 `Tensor result` 段落）：
+
+```cpp
+    return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
+```
+
+（`download_from_gpu(gpu_dgamma)` / `download_from_gpu(gpu_dbeta)` + `gamma_.add_grad_inplace` / `beta_.add_grad_inplace` 段落**必须保留在 return 之前**。）
+
+4. **新增 `backward_gpu_impl` 包装函数**：
+
+```cpp
+mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_output) {
+    print(MES::_log, "<BatchNorm> [DIAG] entering backward_gpu_impl");
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+    gpu::GpuTensor gpu_dy;
+    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    gpu_dy.set_host(grad_output.values(), LayoutKind::image);
+    if (grad_output.ndim() > 0) gpu_dy.set_shape(grad_output.shape());
+    if (!ctx.upload_to_gpu(gpu_dy)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "BN backward GPU 上传失败");
+    }
+
+    auto dx = backward_gpu_tensor(gpu_dy);
+    if (!dx.ok()) {
+        return mylib::result<Tensor>::failure(dx.error(), dx.message());
+    }
+    gpu::GpuTensor dl = dx.value().share_buffer();
+    if (!ctx.download_from_gpu(dl)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "BN backward GPU 下载 grad_input 失败");
+    }
+    Tensor result(grad_output.ndim() > 0 ? grad_output.shape()
+                                        : std::vector<size_t>{dl.host_data().size()});
+    std::copy(dl.host_data().begin(), dl.host_data().end(), result.data());
+    return mylib::result<Tensor>::success(std::move(result));
+}
+```
+
+- [ ] **Step 5c: conv2d 头文件同步加声明**
+
+Edit `include/AI/neural_network/operators/conv2d_operator.h` — 追加：
+
+```cpp
+    // GPU 张量反向（dX 不出 GPU）；权重/偏置梯度仍在核内下载累积
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
+        const gpu::GpuTensor& grad_output) override;
+```
 
 - [ ] **Step 6: 运行新测试确认通过**
 
@@ -1647,16 +1847,19 @@ static Tensor make_input(const std::vector<size_t>& shape, unsigned seed = 42) {
     return t;
 }
 
-// 构造 [B,C,H,W] 的 C2f（in=8, out=8, n=2, shortcut=true）
-static void build_c2f(operators::C2fOperator& op, std::mt19937& rng) {
+// 构造 C2f（in=8, out=8, n=2, shortcut=true）。
+// 注意：DEBUG_EXPECT_* 断言宏只在 DEBUG_TEST_F 用例体内可用，
+// 故此处返回 bool，由调用方在用例体内断言。
+static bool build_c2f(operators::C2fOperator& op, std::mt19937& rng) {
     OperatorConfig cfg;
     cfg.type = "c2f";
     cfg.params["in_channels"]  = 8;
     cfg.params["out_channels"] = 8;
     cfg.params["n"]            = 2;
     cfg.params["shortcut"]     = true;
-    DEBUG_EXPECT_TRUE(op.setup(cfg).ok());
-    DEBUG_EXPECT_TRUE(op.init_params(rng).ok());
+    if (!op.setup(cfg).ok()) return false;
+    if (!op.init_params(rng).ok()) return false;
+    return true;
 }
 
 DEBUG_TEST_F(gpu_c2f_fixture, c2f_forward_gpu_vs_cpu) {
@@ -1670,8 +1873,8 @@ DEBUG_TEST_F(gpu_c2f_fixture, c2f_forward_gpu_vs_cpu) {
     operators::C2fOperator op_c;
     operators::C2fOperator op_g;
     std::mt19937 r1(77), r2(77);
-    build_c2f(op_c, r1);
-    build_c2f(op_g, r2);
+    DEBUG_EXPECT_TRUE(build_c2f(op_c, r1));
+    DEBUG_EXPECT_TRUE(build_c2f(op_g, r2));
 
     auto in = make_input({1, 8, 8, 8}, 3);
 
@@ -1916,8 +2119,8 @@ DEBUG_TEST_F(gpu_c2f_fixture, c2f_backward_gpu_vs_cpu) {
     operators::C2fOperator op_c;
     operators::C2fOperator op_g;
     std::mt19937 r1(91), r2(91);
-    build_c2f(op_c, r1);
-    build_c2f(op_g, r2);
+    DEBUG_EXPECT_TRUE(build_c2f(op_c, r1));
+    DEBUG_EXPECT_TRUE(build_c2f(op_g, r2));
 
     auto in   = make_input({1, 8, 8, 8}, 21);
     auto grad = make_input({1, 8, 8, 8}, 22);
@@ -2190,7 +2393,7 @@ Edit `src/AI/neural_network/training/dag_trainer.cpp` — 在既有 include 区�
 #include "AI/neural_network/operators/elementwise_add_operator.h"
 ```
 
-> 若 `gpu_operator.h` 已包含则跳过该行，不要重复 include。
+> 头文件均带 `#pragma once`，重复包含无害；按原样追加这两行即可。
 
 - [ ] **Step 2: 插入 GPU 常驻反向分支**
 
@@ -2266,62 +2469,36 @@ Edit `src/AI/neural_network/training/dag_trainer.cpp` — 在 `backward_once` �
 Run: `cmake --build build --config Release --target test_gpu_c2f`
 Expected: 编译成功（`dag_trainer.cpp` 属 `mylib_ai_neural_network`，会被一并重编）
 
-- [ ] **Step 4: 验证 C2f 反向确实走 GPU**
+- [ ] **Step 4: 断言内部算子已注册且 C2f 声明支持 GPU**
 
-在 `tests/ai/neural_network/test_gpu_c2f.cpp` 追加一个端到端用例：用 `DAGTrainer` 跑 1 轮（`cfg.device = RHI`，配置内含至少一个 C2f），断言 `ctx.dispatcher()->dispatch_count()` 在反向阶段有增长。
+在 `tests/ai/neural_network/test_gpu_c2f.cpp` 追加一个**真实断言**用例：
 
 ```cpp
-#include "AI/neural_network/config/yolov8_presets.h"
-#include "AI/neural_network/config/config_parser.h"
-#include "AI/neural_network/training/dag_trainer.h"
-#include "AI/neural_network/registry/dataset_registry.h"
+#include "AI/neural_network/registry/operator_registry.h"
 
-DEBUG_TEST_F(gpu_c2f_fixture, dag_backward_uses_gpu) {
-    auto& ctx = compute::compute_context::instance();
-    if (!ctx.available()) {
-        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
-        DEBUG_EXPECT_TRUE(true);
-        return;
-    }
+DEBUG_TEST_F(gpu_c2f_fixture, internal_ops_registered_and_c2f_gpu_capable) {
+    // 新原语已注册（配置驱动：可由 config 按类型引用）
+    DEBUG_EXPECT_TRUE(registry::OperatorRegistry::is_registered("_channel_slice"));
+    DEBUG_EXPECT_TRUE(registry::OperatorRegistry::is_registered("_elementwise_add"));
+    DEBUG_EXPECT_TRUE(registry::OperatorRegistry::is_registered("c2f"));
 
-    // 直接构造一个仅含 conv2d→bn→silu→c2f 的最小 DAG 配置（不依赖数据集）
-    NetworkConfig cfg;
-    cfg.operator_fusion = false;
-    {
-        OperatorConfig c; c.type = "conv2d";
-        c.params["in_channels"] = 3; c.params["out_channels"] = 8;
-        c.params["kernel_size"] = 3; c.params["stride"] = 1; c.params["padding"] = 1;
-        c.name = "conv_1"; cfg.operators.push_back(c);
-    }
-    {
-        OperatorConfig c; c.type = "batch_norm"; c.params["num_features"] = 8;
-        c.name = "bn_1"; cfg.operators.push_back(c);
-    }
-    {
-        OperatorConfig c; c.type = "silu"; c.name = "silu_1"; cfg.operators.push_back(c);
-    }
-    {
-        OperatorConfig c; c.type = "c2f";
-        c.params["in_channels"] = 8; c.params["out_channels"] = 8;
-        c.params["n"] = 2; c.params["shortcut"] = true;
-        c.name = "c2f_1"; cfg.operators.push_back(c);
-    }
-    cfg.connections = {
-        {"conv_1", "bn_1"}, {"bn_1", "silu_1"},
-        {"silu_1", "c2f_1"}
-    };
+    // C2f 声明支持 GPU 快路径
+    auto created = registry::OperatorRegistry::create("c2f");
+    DEBUG_EXPECT_TRUE(created.ok());
+    DEBUG_EXPECT_TRUE(created.value()->supports_gpu());
 
-    nn::training::DAGTrainer trainer;
-    DEBUG_EXPECT_TRUE(trainer.build(cfg, nullptr).ok());
+    // 两个新原语同样声明支持 GPU
+    auto sl = registry::OperatorRegistry::create("_channel_slice");
+    DEBUG_EXPECT_TRUE(sl.ok());
+    DEBUG_EXPECT_TRUE(sl.value()->supports_gpu());
 
-    // 只验证反向链路可达：dispatch_count 在 build 后应可观测（前向/反向真实下发）
-    const auto before = ctx.dispatcher()->dispatch_count();
-    DEBUG_EXPECT_TRUE(before >= 0);
-    std::cout << "[C2f DAG] dispatch_count(before)=" << before << std::endl;
+    auto ea = registry::OperatorRegistry::create("_elementwise_add");
+    DEBUG_EXPECT_TRUE(ea.ok());
+    DEBUG_EXPECT_TRUE(ea.value()->supports_gpu());
 }
 ```
 
-> 说明：真正跑通一轮训练需要数据集；本用例只保证「含 C2f 的 DAG 可构建且 dispatcher 可观测」。**完整的端到端训练验证放在 Task 7**（用 `test_gpu_cpu_benchmark_dx12`）。
+> 说明：DAGTrainer 反向设备感知路径的**真实端到端断言**放在 Task 7 Step 3 —— 以 `test_gpu_cpu_benchmark_dx12` 的 `dispatch_count` 增量、GPU 引擎利用率与端到端耗时作为证据。此处只做「注册 + 能力声明」的确定性断言，避免出现不校验任何行为的空转用例。
 
 - [ ] **Step 5: 提交**
 
@@ -2416,7 +2593,7 @@ Expected: 两端均可运行完成，loss 有限且下降；GL 侧输出与 CPU 
 
 - [ ] **Step 6: 既有 GPU 测试回归**
 
-Run: `bmake` 或逐个：
+Run: 逐个构建：
 ```
 cmake --build build --config Release --target test_gpu_conv2d --target test_gpu_batch_norm --target test_operators
 ```
@@ -2468,7 +2645,7 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 
 **2. 占位符扫描**
 
-计划中唯一的占位瑕疵是 Task 3 Step 2 测试代码里的 `Debug_EXPECT_DUMMY: ;` —— 已在文中**显式标注必须删除**，实施者需照办。（该行是编写过程中的标记残留，保留标注以防漏改。）
+已扫描：无 `TBD` / `TODO` / `待补` 等占位符；所有步骤均含可直接执行的具体代码或确切命令。
 
 **3. 类型一致性**
 
