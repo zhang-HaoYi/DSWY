@@ -31,13 +31,7 @@ bool TensorRouter::has(const std::string& name) const {
 
 void TensorRouter::store_compute(const std::string& name, const gpu::ComputeOutput& co) {
     compute_outputs_[name] = co;
-    // 同步到 CPU 张量（供 backward 等需要 CPU 数据的场景）
-    if (co.has_cpu()) {
-        tensors_[name] = co.cpu;
-    } else if (co.has_gpu()) {
-        // GPU 数据：下载到 CPU 镜像存入 tensors_（按需下载，不立即执行）
-        // 延迟到 get_as_cpu 时下载
-    }
+    // CPU 数据通过 get_as_cpu() 惰性访问 compute_outputs_，避免重复存储
 }
 
 bool TensorRouter::has_compute(const std::string& name) const {

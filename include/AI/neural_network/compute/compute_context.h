@@ -127,6 +127,7 @@ public:
     struct vram_info {
         size_t total_bytes = 0;
         size_t used_bytes = 0;
+        int usage_pct = -1;  // 0-100 percentage; -1 if unavailable
     };
     // 查询当前显存使用；仅 GL 后端可用（NVX 扩展 → DXGI 回退），失败返回 false
     bool query_vram(vram_info& out);
@@ -226,7 +227,7 @@ public:
 
 private:
     compute_context() = default;
-    ~compute_context() = default;
+    ~compute_context() { release_vram_monitor(); }
     compute_context(const compute_context&) = delete;
     compute_context& operator=(const compute_context&) = delete;
 
