@@ -613,4 +613,5 @@ add_custom_target(test_ai DEPENDS
     test_gpu_channel_slice
     test_gpu_elementwise_add
     test_gpu_backward_tensor
+    test_gpu_c2f
 )

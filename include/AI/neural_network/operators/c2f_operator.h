@@ -11,12 +11,23 @@
 //   子算子（Conv2d/BN/SiLU）原生支持 4D batch，保证 batch>1 与逐张等价
 // - Split 和 Concat 在 forward/backward 中用 Tensor 数据操作实现（不依赖 ConcatOperator）
 // - 全程 mylib::result，不抛异常
+//
+// GPU 快路径（spec S4）：
+// - 多继承 gpu::GpuOperator，forward_device 逐子算子委托（cv1 → chunk → bottleneck → cat → cv2），
+//   分支缓冲 f0..f_{n+1} 与 cv1_out 全程 GPU 驻留、零冗余传输；chunk 与 cat 经配置驱动的
+//   `_channel_slice` 原语（set_slice + copy_into_gpu），shortcut 经 `_elementwise_add`
+// - 输入契约（设备一致性）：GPU 数据优先、缺则本层自行上传一次，不因输入仍在 CPU 而整体回退
+// - 子链任一环节失败 → 整体 failure，由 DAG 回退 CPU forward
+// - 回退 CPU backward 前经 sync_cpu_backward_cache_from_gpu 取回驻留缓冲并重建子算子 CPU 缓存
 
 #pragma once
 
 #include "AI/neural_network/operators/composite_operator.h"
+#include "AI/neural_network/operators/channel_slice_operator.h"
+#include "AI/neural_network/operators/elementwise_add_operator.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/basic/parameter.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
 
 #include <vector>
 #include <memory>
@@ -26,7 +37,7 @@
 namespace AI::neural_network::operators {
 
 // C2f 复合算子
-class C2fOperator : public CompositeOperator {
+class C2fOperator : public CompositeOperator, public gpu::GpuOperator {
 public:
     C2fOperator() = default;
     ~C2fOperator() override = default;
@@ -42,6 +53,22 @@ public:
 
     // 获取算子类型
     std::string type() const override;
+
+    // ── GPU 快路径（设备感知入口）──
+    bool supports_gpu() const override { return true; }
+    // 委托子链 forward_device（conv/bn/silu 各自 GPU 核 + 两个编排原语），
+    // 分支驻留：f0..f_{n+1} 与 cv1_out 全程 GPU（零下载），供反向复用与回退重建。
+    // 子链任一环节失败 → 返回 failure，由 DAG 回退整体 CPU 前向。
+    mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
+
+    // 回退 CPU backward 前按需取回：下载驻留的 f0..f_{n+1} 重建本层 cached_flows_，
+    // 并遍历真实子算子调 sync（各子算子从自身 GPU 输入缓存重建 CPU 反向缓存）
+    bool sync_cpu_backward_cache_from_gpu() override;
+
+    // ⚠️ 本任务（Task 4，C2f GPU 前向）**不声明** backward_gpu_tensor —— 虚函数声明若无定义
+    // 会被 vtable 引用而触发 LNK2019。GPU 张量反向由 Task 5 交付，期间继承
+    // gpu::GpuOperator::backward_gpu_tensor 的默认实现（failure(unavailable)），
+    // 使调用方安全回退 CPU backward。
 
 private:
     // ─── 辅助函数 ───
@@ -76,6 +103,19 @@ private:
 
     // ─── backward 判定缓存（保存前向各流输出，4D [N,·,H,W]） ───
     std::vector<Tensor> cached_flows_;
+
+    // ─── GPU 编排子算子（经 create_sub 由 registry 构造，配置驱动） ───
+    // 刻意**不加入 subs_**：避免污染 parameters() / init_params / sync 的遍历语义
+    // （它们不是计算链的一部分，只是 forward_device 内的组装工具）；
+    // 设备下发由 forward_device 显式处理。
+    std::shared_ptr<ChannelSliceOperator> slice_op_;      // chunk 拆分 + cat 逐段组装
+    std::shared_ptr<ElementwiseAddOperator> add_op_;      // bottleneck shortcut（f_{i+2} = t + f_{i+1}）
+
+    // ─── GPU 前向驻留缓冲（供反向复用与 CPU 回退时重建） ───
+    gpu::ComputeOutput gpu_cv1_out_;                  // cv1 输出 [B, out_channels, H, W]
+    std::vector<gpu::ComputeOutput> gpu_flows_;       // f0..f_{n+1}，各 [B, hidden, H, W]
+    gpu::ComputeOutput gpu_cat_;                      // cat 输出 [B, (n+2)*hidden, H, W]
+    bool gpu_forward_valid_ = false;                  // GPU 前向是否成功（sync 的前置判据）
 };
 
 } // namespace AI::neural_network::operators

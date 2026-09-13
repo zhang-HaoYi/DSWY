@@ -807,3 +807,23 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_backward_tensor PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_backward_tensor COMMAND test_gpu_backward_tensor)
+
+# ------------------------------------------------------------------------------
+# C2f 复合算子 GPU 驻留前向（cv1→chunk→bottleneck→cat→cv2 全链子算子委托）对拍测试
+# from_cpu / from_gpu 两种输入形态 + CPU 设备回退 + sync 后 CPU backward 可用，GL 与 DX12 双夹具
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_c2f
+    SOURCES test_gpu_c2f.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_c2f PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_c2f PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_c2f PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_c2f COMMAND test_gpu_c2f)

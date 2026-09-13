@@ -19,6 +19,7 @@
 #include "AI/neural_network/operators/conv2d_operator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/silu_operator.h"
+#include "AI/neural_network/compute/compute_context.h"
 
 #include <any>
 #include <cmath>
@@ -216,6 +217,36 @@ mylib::result<void> C2fOperator::setup(const OperatorConfig& config) {
             "C2fOperator::setup: cv2 silu 创建失败: " + r.error_string());
         cv2_ops_.push_back(r.value());
         add_sub_operator(r.value());
+    }
+
+    // ── GPU 编排子算子：通道切片 + 逐元素加 ──
+    // 经 registry 构造（配置驱动，不硬编码 new）：两者均无 setup 通路，
+    // 配置入口分别是 set_slice() 与「恰好 2 输入」的 forward_multi_device。
+    {
+        auto r = create_sub("_channel_slice", OperatorConfig{});
+        if (!r.ok()) {
+            return mylib::result<void>::failure(r.error(),
+                "C2fOperator::setup: _channel_slice 创建失败: " + r.error_string());
+        }
+        slice_op_ = std::dynamic_pointer_cast<ChannelSliceOperator>(r.value());
+        if (!slice_op_) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                "C2fOperator::setup: _channel_slice 类型转换失败");
+        }
+    }
+    {
+        auto r = create_sub("_elementwise_add", OperatorConfig{});
+        if (!r.ok()) {
+            return mylib::result<void>::failure(r.error(),
+                "C2fOperator::setup: _elementwise_add 创建失败: " + r.error_string());
+        }
+        add_op_ = std::dynamic_pointer_cast<ElementwiseAddOperator>(r.value());
+        if (!add_op_) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                "C2fOperator::setup: _elementwise_add 类型转换失败");
+        }
     }
 
     return mylib::result<void>::success();
@@ -496,6 +527,225 @@ mylib::result<Tensor> C2fOperator::backward(const Tensor& grad_output) {
 // ==============================================================================
 
 std::string C2fOperator::type() const { return "c2f"; }
+
+// ==============================================================================
+// GPU 快路径：子链 forward_device 委托（分支驻留，零冗余传输）
+// 对应 CPU 版 forward（本文件上方）的 GPU 镜像：
+//   cv1(conv→bn→silu) → chunk 2 路 → n×(bottleneck + shortcut) → cat → cv2(conv→bn→silu)
+// 所用原语：_channel_slice（chunk 拆分 / cat 逐段组装）、_elementwise_add（shortcut）
+// ==============================================================================
+
+mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
+    const gpu::ComputeInput& in) {
+    auto& ctx = compute::compute_context::instance();
+    const bool want_gpu = (compute_device() == compute::compute_device::RHI)
+        && ctx.available() && slice_op_ && add_op_
+        && !cv1_ops_.empty() && !cv2_ops_.empty() && in_channels_ > 0;
+    if (!want_gpu) {
+        // 设备=RHI 但 GPU 不可用 / setup 未就绪 / 设备=CPU：本层回退 CPU 前向
+        // （入口条件不满足才回退；**子链任一环节失败是整体 failure**，见下方各 dispatch）
+        if (!in.has_cpu()) {
+            return mylib::result<gpu::ComputeOutput>::failure(
+                mylib::error_code::unavailable, "C2f GPU 回退缺少 CPU 输入");
+        }
+        auto r = forward(in.cpu);
+        if (!r.ok()) {
+            return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+        }
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::cpu_result(r.value(), in.layout));
+    }
+
+    // 设备一致性 + 最少传输：将目标设备下发给真实子链与两个编排子算子
+    // （后层自管理传输；这就是「gpu 算子假定前层为 gpu 算子、后传 gpu 数据」的落地）
+    auto push_device = [this](OperatorBase* sub) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub)) {
+            gop->set_compute_device(compute_device());
+        }
+    };
+    for (auto& sub : subs_) push_device(sub.get());
+    push_device(slice_op_.get());
+    push_device(add_op_.get());
+
+    // ── 输入形状解析（不得因「输入还在 CPU」而整体回退，见 spec S4 与先例
+    //    channel_slice_operator.cpp:109-162 / elementwise_add_operator.cpp:153-242）──
+    // 优先级：GPU 张量携带的 4D shape → CPU 张量的 ndim==4 shape → 两者皆无则失败。
+    // 输入若不携带 GPU 数据，本层**不自行上传**：直接把原 in 交给 cv1 的
+    // GpuOperator::run_gpu_forward，由它完成「前层 CPU → 本层上传一次」。
+    std::vector<size_t> shape;
+    if (in.has_gpu() && in.gpu.has_shape() && in.gpu.shape().size() == 4) {
+        shape.assign(in.gpu.shape().begin(), in.gpu.shape().end());
+    } else if (in.has_cpu() && in.cpu.ndim() == 4) {
+        shape.assign(in.cpu.shape().begin(), in.cpu.shape().end());
+    } else {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::invalid_argument,
+            "C2f GPU: 输入缺少 4D shape（GPU 与 CPU 两侧均无法解析 B/C/H/W）");
+    }
+    if (shape[1] != in_channels_) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::invalid_argument,
+            "C2f GPU: 输入通道数与 in_channels 不匹配（" + std::to_string(shape[1])
+            + " != " + std::to_string(in_channels_) + "）");
+    }
+    const size_t B = shape[0];
+    const size_t H = shape[2];
+    const size_t W = shape[3];
+    const size_t h = out_channels_ / 2;   // hidden：setup 已校验 out_channels_ 为偶数
+    const size_t HW = H * W;
+    if (B == 0 || HW == 0 || h == 0) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::invalid_argument, "C2f GPU: 输入尺寸为 0");
+    }
+
+    // ── cv1: conv → bn → silu → cv1_out [B, out_channels, H, W]（GPU 驻留）──
+    // 首个子算子负责「CPU 输入 → 本层上传一次」（GpuOperator::run_gpu_forward）
+    auto r0 = cv1_ops_[0]->forward_device(in);
+    if (!r0.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+        r0.error(), "C2f GPU: cv1 conv 失败: " + r0.message());
+    auto r1 = cv1_ops_[1]->forward_device(
+        gpu::ComputeInput::from_gpu(r0.value().gpu, r0.value().layout));
+    if (!r1.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+        r1.error(), "C2f GPU: cv1 bn 失败: " + r1.message());
+    auto r2 = cv1_ops_[2]->forward_device(
+        gpu::ComputeInput::from_gpu(r1.value().gpu, r1.value().layout));
+    if (!r2.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+        r2.error(), "C2f GPU: cv1 silu 失败: " + r2.message());
+    gpu_cv1_out_ = r2.value();
+    gpu_cv1_out_.gpu.set_shape({B, out_channels_, H, W});
+
+    // ── chunk(2)：f0 = 通道 [0, h)，f1 = [h, 2h)（GPU 驻留，各为独立缓冲）──
+    gpu_flows_.clear();
+    gpu_flows_.resize(n_ + 2);
+    {
+        slice_op_->set_slice(0, 0, h);
+        auto f0 = slice_op_->forward_device(
+            gpu::ComputeInput::from_gpu(gpu_cv1_out_.gpu, gpu_cv1_out_.layout));
+        if (!f0.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+            f0.error(), "C2f GPU: chunk f0 失败: " + f0.message());
+        gpu_flows_[0] = f0.value();
+        gpu_flows_[0].gpu.set_shape({B, h, H, W});
+
+        slice_op_->set_slice(h, 0, h);
+        auto f1 = slice_op_->forward_device(
+            gpu::ComputeInput::from_gpu(gpu_cv1_out_.gpu, gpu_cv1_out_.layout));
+        if (!f1.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+            f1.error(), "C2f GPU: chunk f1 失败: " + f1.message());
+        gpu_flows_[1] = f1.value();
+        gpu_flows_[1].gpu.set_shape({B, h, H, W});
+    }
+
+    // ── n 个 Bottleneck：整批处理 flows[i+1]，可选 shortcut（与 CPU 版同构）──
+    for (size_t i = 0; i < n_; ++i) {
+        const auto& bops = bottleneck_ops_[i];
+        gpu::ComputeInput cur = gpu::ComputeInput::from_gpu(
+            gpu_flows_[i + 1].gpu, gpu_flows_[i + 1].layout);
+        for (size_t k = 0; k < bops.size(); ++k) {
+            auto r = bops[k]->forward_device(cur);
+            if (!r.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+                r.error(), "C2f GPU: bottleneck[" + std::to_string(i) + "] 第"
+                + std::to_string(k) + " 子算子失败: " + r.message());
+            cur = gpu::ComputeInput::from_gpu(r.value().gpu, r.value().layout);
+        }
+        // cur.gpu = bottleneck 结果 t（= silu(bn(conv(silu(bn(conv(f_{i+1}))))))）
+        if (shortcut_) {
+            // shortcut: f_{i+2} = t + f_{i+1}（逐元素加，结果缓冲由 add 原语新分配）
+            std::vector<gpu::ComputeInput> add_in = {
+                gpu::ComputeInput::from_gpu(cur.gpu, cur.layout),
+                gpu::ComputeInput::from_gpu(gpu_flows_[i + 1].gpu, gpu_flows_[i + 1].layout)
+            };
+            auto add_r = add_op_->forward_multi_device(add_in);
+            if (!add_r.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+                add_r.error(), "C2f GPU: bottleneck[" + std::to_string(i)
+                + "] shortcut add 失败: " + add_r.message());
+            gpu_flows_[i + 2] = add_r.value();
+        } else {
+            // 无 shortcut：t 直接成为 f_{i+2}（共享同一 GPU 缓冲，零拷贝）
+            gpu::ComputeOutput t;
+            t.device = compute::compute_device::RHI;
+            t.layout = cur.layout;
+            t.gpu = cur.gpu;
+            gpu_flows_[i + 2] = std::move(t);
+        }
+        gpu_flows_[i + 2].gpu.set_shape({B, h, H, W});
+    }
+
+    // ── cat：把 f0..f_{n+1} 逐段写入 cat 缓冲的通道区间 [i*h, (i+1)*h) ──
+    // copy_into_gpu 是**部分写**（区间外保留原值），故各段偏移必须恰好铺满 [0, (n+2)*h)
+    const size_t cat_c = (n_ + 2) * h;
+    if (!ctx.allocate_gpu_tensor(gpu_cat_.gpu, B * cat_c * HW, in.layout)) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error,
+            "C2f GPU: cat 缓冲分配失败: " + ctx.last_error());
+    }
+    gpu_cat_.device = compute::compute_device::RHI;
+    gpu_cat_.layout = in.layout;
+    gpu_cat_.gpu.set_shape({B, cat_c, H, W});
+    for (size_t i = 0; i < n_ + 2; ++i) {
+        auto w = slice_op_->copy_into_gpu(gpu_flows_[i].gpu, gpu_cat_.gpu,
+                                          /*src_off=*/0, /*dst_off=*/i * h,
+                                          /*count=*/h, /*batch=*/B, /*hw=*/HW);
+        if (!w.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+            w.error(), "C2f GPU: cat 写入第 " + std::to_string(i) + " 段失败: " + w.message());
+    }
+
+    // ── cv2: conv → bn → silu → out [B, out_channels, H, W] ──
+    auto c0 = cv2_ops_[0]->forward_device(
+        gpu::ComputeInput::from_gpu(gpu_cat_.gpu, gpu_cat_.layout));
+    if (!c0.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+        c0.error(), "C2f GPU: cv2 conv 失败: " + c0.message());
+    auto c1 = cv2_ops_[1]->forward_device(
+        gpu::ComputeInput::from_gpu(c0.value().gpu, c0.value().layout));
+    if (!c1.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+        c1.error(), "C2f GPU: cv2 bn 失败: " + c1.message());
+    auto c2 = cv2_ops_[2]->forward_device(
+        gpu::ComputeInput::from_gpu(c1.value().gpu, c1.value().layout));
+    if (!c2.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+        c2.error(), "C2f GPU: cv2 silu 失败: " + c2.message());
+
+    gpu_forward_valid_ = true;
+    return c2;
+}
+
+// ==============================================================================
+// 回退 CPU backward 前惰性取回：下载驻留 f0..f_{n+1} + 遍历子算子重建 CPU 反向缓存
+// ==============================================================================
+
+bool C2fOperator::sync_cpu_backward_cache_from_gpu() {
+    // CPU 反向判定缓存已就绪（本层 CPU 前向执行过）→ 无需取回
+    if (!cached_flows_.empty()) return true;
+    // 未走过 GPU 前向 → 无可取回的驻留缓冲（CPU 回退不安全）
+    if (!gpu_forward_valid_ || gpu_flows_.size() != n_ + 2) return false;
+
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) return false;
+
+    // 下载分支缓冲 f0..f_{n+1}，重建本层 backward 的「前向已执行」判据
+    // （CPU backward 只判 cached_flows_ 非空；数值仍由梯度链重算）
+    std::vector<Tensor> flows;
+    flows.reserve(gpu_flows_.size());
+    for (auto& co : gpu_flows_) {
+        if (!co.has_gpu()) return false;
+        gpu::GpuTensor copy = co.gpu.share_buffer();   // 共享 GPU buffer，不拷贝 host
+        if (!copy.has_shape() || copy.shape().empty()) return false;
+        if (!ctx.download_from_gpu(copy)) return false;
+        Tensor t(copy.shape());
+        if (t.size() != copy.host_data().size()) return false;   // 长度守卫：形状与数据必须一致
+        std::copy(copy.host_data().begin(), copy.host_data().end(), t.data());
+        flows.push_back(std::move(t));
+    }
+
+    // 子算子 CPU 反向缓存重建：各子算子从自身 GPU 输入缓存惰性下载
+    // （conv 重建 cached_input_/cached_col_，bn 从驻留统计重建 xhat/inv_std，silu 重建 sigmoid）
+    for (auto& sub : subs_) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            if (!gop->sync_cpu_backward_cache_from_gpu()) return false;
+        }
+    }
+
+    cached_flows_ = std::move(flows);
+    return true;
+}
 
 // ==============================================================================
 } // namespace AI::neural_network::operators

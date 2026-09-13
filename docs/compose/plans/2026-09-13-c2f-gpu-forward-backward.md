@@ -1589,14 +1589,18 @@ build\tests\Release\neural_network\test_gpu_backward_tensor.exe
 - Modify: `include/AI/neural_network/operators/c2f_operator.h`
 - Modify: `src/AI/neural_network/operators/c2f_operator.cpp`
 - Test: `tests/ai/neural_network/test_gpu_c2f.cpp`（新建）
+- CMake: `tests/ai/neural_network/CMakeLists.txt`（追加 `test_gpu_c2f` 五件套）+ `tests/ai/CMakeLists.txt`（`test_ai` 聚合的 `add_custom_target(... DEPENDS ...)` 纯文本列表加一行，漏加则 `--target test_ai` 静默漏建）
+- Doc: `docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md`（本节按实施实况回写，见各 Step 内的「实施修正」注记）
 
 **Interfaces:**
 - Consumes: `ChannelSliceOperator`（`set_slice` 与 `copy_into_gpu` **均已存在**，见 Task 1 Step 1/2）、`ElementwiseAddOperator`、`cv1_ops_` / `bottleneck_ops_` / `cv2_ops_` 各子算子的 `forward_device` / `forward_multi_device`
 - Produces:
   - `bool C2fOperator::supports_gpu() const override { return true; }`
   - `mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(const gpu::ComputeInput& in) override;`
+  - `bool C2fOperator::sync_cpu_backward_cache_from_gpu() override;`（**本任务交付**，见 Step 7）
+  - **不声明** `backward_gpu_tensor`（Task 5 交付；期间继承 `gpu::GpuOperator` 的默认 `failure(unavailable)`，见 Step 2 的 D2 注记）
   - 成员 `std::shared_ptr<ChannelSliceOperator> slice_op_;` / `std::shared_ptr<ElementwiseAddOperator> add_op_;`
-  - 驻留成员 `gpu::ComputeOutput gpu_cv1_out_;` / `std::vector<gpu::ComputeOutput> gpu_flows_;` / `bool gpu_forward_valid_;`
+  - 驻留成员 `gpu::ComputeOutput gpu_cv1_out_;` / `std::vector<gpu::ComputeOutput> gpu_flows_;` / `gpu::ComputeOutput gpu_cat_;` / `bool gpu_forward_valid_;`
 
 > **关于 `subs_` 的取舍**：`slice_op_` / `add_op_` **不加入 `subs_`**。`subs_` 保持为真实计算链（cv1/各 bottleneck/cv2），以免污染 `parameters()`、`init_params` 与 `sync_cpu_backward_cache_from_gpu` 的遍历；两者的设备下发由 `forward_device` 显式处理。
 >
@@ -1660,7 +1664,7 @@ DEBUG_EXPECT_FLOAT_EQ(dl.host_data()[4 * 1],     src_cpu.data()[2 * 4],     1e-6
 DEBUG_EXPECT_FLOAT_EQ(dl.host_data()[4 * 3 + 3], src_cpu.data()[4 * 4 + 3], 1e-6f);  // b0,c3,s3 ← 19
 ```
 
-- [ ] **Step 2: 改造 C2f 头文件**
+- [x] **Step 2: 改造 C2f 头文件**
 
 Edit `include/AI/neural_network/operators/c2f_operator.h`：
 
@@ -1687,11 +1691,17 @@ class C2fOperator : public CompositeOperator, public gpu::GpuOperator {
     // ── GPU 快路径（设备感知入口）──
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
-    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
-        const gpu::GpuTensor& grad_output) override;
+
     // 回退 CPU backward 前按需取回：下载驻留 flows 重建 CPU 反向缓存，
-    // 并遍历真实子算子调 sync
+    // 并遍历真实子算子调 sync（见 Step 7）
     bool sync_cpu_backward_cache_from_gpu() override;
+
+    // ⚠️【实施修正·D2】**不声明** backward_gpu_tensor ——
+    // 虚函数「只有声明没有定义」会被 vtable 引用，MSVC 直接 LNK2019（本任务只实现 forward_device）。
+    // GPU 张量反向是 Task 5 的交付物；在那之前继承 gpu::GpuOperator::backward_gpu_tensor 的默认
+    // 实现（返回 failure(unavailable)），使调用方（DAGTrainer）安全回退 CPU backward —— 这正是
+    // Task 3 为「未实现的算子」设计的默认态。照 SPPF 头文件的 public 段写法即可：
+    // 它同样只有 supports_gpu + forward_device + sync_cpu_backward_cache_from_gpu 三项。
 ```
 
 4. 在 `private:` 段末尾加入：
@@ -1706,12 +1716,14 @@ class C2fOperator : public CompositeOperator, public gpu::GpuOperator {
     gpu::ComputeOutput gpu_cv1_out_;                 // cv1 输出 [B, out_channels, H, W]
     std::vector<gpu::ComputeOutput> gpu_flows_;      // f0..f_{n+1}，各 [B, hidden, H, W]
     gpu::ComputeOutput gpu_cat_;                     // cat 输出 [B, (n+2)*hidden, H, W]
-    bool gpu_forward_valid_ = false;
+    bool gpu_forward_valid_ = false;                 // GPU 前向是否成功（Step 7 sync 的前置判据）
 ```
 
-- [ ] **Step 3: 在 `setup` 末尾追加编排子算子构造**
+- [x] **Step 3: 在 `setup` 末尾追加编排子算子构造**
 
-Edit `src/AI/neural_network/operators/c2f_operator.cpp` — 在 `setup` 的 `return mylib::result<void>::success();`（第 221 行）之前插入：
+Edit `src/AI/neural_network/operators/c2f_operator.cpp` — 在 `setup` 的 `return mylib::result<void>::success();`
+**之前**插入（插入前该行在 `:221`，插入后为 `:252`——本任务唯一改动 `setup` 的地方；`setup` 其余逻辑与
+`forward`/`backward` 一行未动）：
 
 ```cpp
     // ── GPU 编排子算子：通道切片 + 逐元素加（经 registry 构造，配置驱动）──
@@ -1743,135 +1755,99 @@ Edit `src/AI/neural_network/operators/c2f_operator.cpp` — 在 `setup` 的 `ret
     }
 ```
 
-- [ ] **Step 4: 写失败测试**
+- [x] **Step 4: 写测试（配置 + 用例集）**
 
-Create `tests/ai/neural_network/test_gpu_c2f.cpp`：
+Create `tests/ai/neural_network/test_gpu_c2f.cpp`。
+
+> **实施修正·D1（原稿自相矛盾，已裁定）**：本计划初稿的 Step 4 用
+> `gpu::ComputeInput::from_cpu(in, LayoutKind::image)` 调用 `forward_device`（此时 `in.gpu` 为空缓冲），
+> 却同时断言 `DEBUG_EXPECT_TRUE(gpu_r.value().has_gpu())`，而初稿 Step 6 的实现首行是
+> `if (!in.gpu.has_shape() || in.gpu.shape().size() != 4) return failure(...)` —— 二者不可能同时成立：
+> 该用例在初稿下**必然失败**。更要紧的是真实训练链 `src/AI/neural_network/training/dag_trainer.cpp`
+> 在前层无 GPU 缓冲时同样传 `from_cpu`，照抄会让 C2f 的 GPU 路径**恒定失败并静默回退**，
+> GPU 覆盖率为零。裁定后的契约（用户原话）：
+> 「假定设备一致，gpu 算子假定前层与后层为 gpu 算子（cpu 同理），优先读取 gpu 数据，不存在时自行上传，
+> 后传 gpu 数据（cpu 同理）」⇒ **`!in.has_gpu()` 时不得因输入是 CPU 就整体回退**。
+> 因此 `from_cpu` 输入必须**成功**（本层上传一次），`has_gpu()` 断言是**正面证据**而非矛盾。
+
+**夹具配置（与实现一致）**：`in_channels=8, out_channels=8, n=2, shortcut=true`，输入 `[1,8,8,8]`
+→ hidden=4，4 个分支各 4 通道，cat 16 通道，cv2 in=16/out=8；CPU 对比组与 GPU 组用**同一 seed**(`mt19937(77)`)
+各自 `setup` + `init_params`，保证权重逐位一致。双夹具（GL / DX12）照
+`test_gpu_channel_slice.cpp:55-63` 的 `gpu_channel_slice_dx12_fixture` 写法（`initialize(rhi::backend_type::directx12)`）。
+
+**五个用例（实际交付，含关键断言）**：
+
+| # | 用例名（DEBUG_TEST_F） | 后端 | 关键断言 |
+|---|---|---|---|
+| 1 | `forward_from_cpu_input_matches_cpu` | GL | `forward_device(from_cpu(...))` → `ok()` + **`has_gpu()`**（D1 正面证据）→ 下载后逐元素对拍，阈值 `1e-3f`；**长度断言 `DEBUG_EXPECT_EQ(d.n_gpu, d.n_cpu)`**（防整体输出丢失的真空绿） |
+| 2 | `forward_from_gpu_input_matches_cpu` | GL | 测试自行 `allocate_gpu_tensor` + `set_host` + `set_shape` + `upload_to_gpu` 造 `gpu_in`，`from_gpu(gpu_in)` → 零传输共享链路，同样对拍 + 长度断言 |
+| 3 | `forward_device_falls_back_to_cpu` | GL | `set_compute_device(compute::compute_device::CPU)` → `ok()` + `has_cpu()` + **`!has_gpu()`**（不误用 GPU），与 CPU `forward` 对拍 |
+| 4 | `sync_cpu_backward_cache_enables_cpu_backward` | GL | GPU 前向后：① 未 sync 时 `backward(grad)` **必失败**（反例锚定）；② `sync_cpu_backward_cache_from_gpu()` 返回 `true`；③ 再 `backward(grad)` `ok()`，`ndim()==4`、`shape()[1]==in_channels`、**无非有限元素** |
+| 5 | `forward_from_cpu_input_matches_cpu_hlsl` | DX12 | 同 #1（原生 HLSL 全链真实执行），带 `[跳过] DX12 后端不可用` 保护 |
+
+**对拍骨架（helper 不用断言宏，返回结构体由用例体断言）**：
 
 ```cpp
-// test_gpu_c2f.cpp - C2f 复合算子 GPU 前向/反向对拍测试
-//
-// 验证：
-// - C2f forward_device 输出与 CPU forward 一致
-// - C2f backward_gpu_tensor 的 dX 与 CPU backward 一致（Task 5 添加）
-//
-// 编译：cmake --build build --config Release --target test_gpu_c2f
+struct diff_result { bool ok = false; float max_diff = 0.0f; size_t n_gpu = 0, n_cpu = 0; };
 
-#include "rhi/force_register_all.h"
-#include "debug/test.hpp"
-#include "AI/neural_network/compute/compute_context.h"
-#include "AI/neural_network/registry/builtin_registry.h"
-#include "AI/neural_network/operators/c2f_operator.h"
-#include "AI/neural_network/gpu/gpu_operator.h"
-#include "AI/neural_network/basic/parameter.h"
-
-#include <iostream>
-#include <vector>
-#include <random>
-#include <cmath>
-
-using namespace AI::neural_network;
-
-static constexpr float k_diff_threshold = 1e-3f;
-
-class gpu_c2f_fixture : public debug::test::test_fixture {
-protected:
-    void set_up() override {
-        ensure_built_in_registered();
-        compute::compute_context::instance().initialize(rhi::backend_type::opengl);
-    }
-    void tear_down() override {
-        compute::compute_context::instance().shutdown();
-    }
-};
-
-static Tensor make_input(const std::vector<size_t>& shape, unsigned seed = 42) {
-    Tensor t(shape);
-    std::mt19937 rng(seed);
-    for (size_t i = 0; i < t.size(); ++i) {
-        t.data()[i] = (static_cast<float>(rng() % 2000) / 1000.0f) - 1.0f;
-    }
-    return t;
-}
-
-// 构造 C2f（in=8, out=8, n=2, shortcut=true）。
-// 注意：DEBUG_EXPECT_* 断言宏只在 DEBUG_TEST_F 用例体内可用，
-// 故此处返回 bool，由调用方在用例体内断言。
-static bool build_c2f(operators::C2fOperator& op, std::mt19937& rng) {
-    OperatorConfig cfg;
-    cfg.type = "c2f";
-    cfg.params["in_channels"]  = 8;
-    cfg.params["out_channels"] = 8;
-    cfg.params["n"]            = 2;
-    cfg.params["shortcut"]     = true;
-    if (!op.setup(cfg).ok()) return false;
-    if (!op.init_params(rng).ok()) return false;
-    return true;
-}
-
-DEBUG_TEST_F(gpu_c2f_fixture, c2f_forward_gpu_vs_cpu) {
-    auto& ctx = compute::compute_context::instance();
-    if (!ctx.available()) {
-        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
-        DEBUG_EXPECT_TRUE(true);
-        return;
-    }
-
-    operators::C2fOperator op_c;
-    operators::C2fOperator op_g;
-    std::mt19937 r1(77), r2(77);
-    DEBUG_EXPECT_TRUE(build_c2f(op_c, r1));
-    DEBUG_EXPECT_TRUE(build_c2f(op_g, r2));
-
-    auto in = make_input({1, 8, 8, 8}, 3);
-
-    auto cpu_r = op_c.forward(in);
-    DEBUG_EXPECT_TRUE(cpu_r.ok());
-
-    op_g.set_compute_device(compute::compute_device::RHI);
-    auto gpu_r = op_g.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
-    DEBUG_EXPECT_TRUE(gpu_r.ok());
-    DEBUG_EXPECT_TRUE(gpu_r.value().has_gpu());
-
-    auto dl = gpu_r.value().gpu.share_buffer();
-    DEBUG_EXPECT_TRUE(ctx.download_from_gpu(dl));
-
-    DEBUG_EXPECT_EQ(dl.host_data().size(), cpu_r.value().size());
-    float max_diff = 0.0f;
-    for (size_t i = 0; i < cpu_r.value().size(); ++i) {
-        max_diff = std::max(max_diff, std::fabs(dl.host_data()[i] - cpu_r.value().data()[i]));
-    }
-    std::cout << "[C2f forward] max_diff=" << max_diff << std::endl;
-    DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
-}
-
-int main(int argc, char** argv) {
-    debug::test::init(&argc, argv);
-    return debug::test::run_all_tests();
+static diff_result download_and_diff(compute::compute_context& ctx,
+                                     const gpu::GpuTensor& gpu_out, const Tensor& cpu_ref) {
+    diff_result d;
+    d.n_cpu = cpu_ref.size();
+    gpu::GpuTensor dl = gpu_out.share_buffer();
+    if (!ctx.download_from_gpu(dl)) return d;
+    d.n_gpu = dl.host_data().size();
+    if (d.n_gpu != d.n_cpu) return d;                 // 长度不一致 → 判失败（防真空绿）
+    for (size_t i = 0; i < d.n_cpu; ++i)
+        d.max_diff = std::max(d.max_diff, std::fabs(dl.host_data()[i] - cpu_ref.data()[i]));
+    d.ok = true;
+    return d;
 }
 ```
 
-- [ ] **Step 5: 运行测试确认失败**
+用例体内（照 `test_gpu_channel_slice.cpp` 的口径：先 `ok()` 再 `value()`，失败即早退避免越界）：
+
+```cpp
+    auto d = download_and_diff(ctx, gpu_r.value().gpu, cpu_r.value());
+    DEBUG_EXPECT_EQ(d.n_gpu, d.n_cpu);                // 长度断言必须在数值比较之前
+    if (!d.ok) return;
+    std::cout << "[C2f forward GL/from_cpu] max_diff=" << d.max_diff << " (n=" << d.n_gpu << ")"
+              << std::endl;                            // 唯一能区分「真执行」与「跳过」的凭据
+    DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);
+```
+
+> 约束（沿用既有测试纪律）：断言宏只能在 `DEBUG_TEST_F` 用例体内使用（夹具成员/静态 helper 里不可用）；
+> 只有 `DEBUG_EXPECT_TRUE/FALSE/EQ/NE/LT/LE/GT/GE`、`DEBUG_EXPECT_FLOAT_EQ`、`DEBUG_EXPECT_STREQ`
+> （**无 `DEBUG_EXPECT_NEAR`**）；GPU 不可用时打印 `[跳过] GPU 上下文不可用` 后
+> `DEBUG_EXPECT_TRUE(true); return;`，故每个用例都必须打印实际数值。
+
+- [x] **Step 5: 运行测试确认失败**
 
 Run: `cmake --build build --config Release --target test_gpu_c2f`
 Expected: FAIL — `C2fOperator::forward_device` / `supports_gpu` 未实现（未 override，`supports_gpu()` 仍为 false，编译器报 `forward_device` 是新的非虚成员或链接错误）
 
-- [ ] **Step 6: 实现 `forward_device`**
+> 注：D1 修正后本步的「失败判定」依然成立（缺实现即失败）；但初稿若照抄，失败原因里还混入了
+> 「测试用 `from_cpu` 却要求 `in.gpu` 有 4D shape」的**假失败**——那与实现是否完成无关，已按 Step 4 修正。
+
+- [x] **Step 6: 实现 `forward_device`**
 
 Edit `src/AI/neural_network/operators/c2f_operator.cpp` — 在文件末尾（`} // namespace` 之前）追加：
 
 ```cpp
 // ==============================================================================
 // GPU 快路径：子链 forward_device 委托（分支驻留，零冗余传输）
-// 对应 CPU 版 forward（本文件第 322-402 行）的 GPU 镜像
+// 对应 CPU 版 forward（`src/AI/neural_network/operators/c2f_operator.cpp:353-433`，含 Task 4 新增 setup 块后的实测行号）的 GPU 镜像
 // ==============================================================================
 
 mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
     const gpu::ComputeInput& in) {
     auto& ctx = compute::compute_context::instance();
     const bool want_gpu = (compute_device() == compute::compute_device::RHI)
-        && ctx.available() && slice_op_ && add_op_ && in_channels_ > 0
-        && (out_channels_ % 2 == 0);
+        && ctx.available() && slice_op_ && add_op_
+        && !cv1_ops_.empty() && !cv2_ops_.empty() && in_channels_ > 0;
     if (!want_gpu) {
+        // 入口条件不满足（设备=CPU / ctx 不可用 / setup 未就绪）才本层回退 CPU；
+        // **子链任一环节失败必须整体 failure**（由 DAG 回退 CPU forward）
         if (!in.has_cpu()) {
             return mylib::result<gpu::ComputeOutput>::failure(
                 mylib::error_code::unavailable, "C2f GPU 回退缺少 CPU 输入");
@@ -1884,7 +1860,7 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
             gpu::ComputeOutput::cpu_result(r.value(), in.layout));
     }
 
-    // 设备下发：真实子算子链 + 编排子算子
+    // 设备下发：真实子算子链 + 编排子算子（后层自管理传输）
     auto push_device = [this](OperatorBase* sub) {
         if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub)) {
             gop->set_compute_device(compute_device());
@@ -1893,19 +1869,57 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
     for (auto& sub : subs_) push_device(sub.get());
     push_device(slice_op_.get());
     push_device(add_op_.get());
+```
 
-    // 形状：[B, C_in, H, W]，cv1 为 1x1/1/pad0 → 空间尺寸不变
+### 实施修正·D1：输入形状解析（**不得**硬要求 `in.gpu.has_shape()`）
+
+初稿此处是：
+
+```cpp
+    // ✗ 初稿（D1 缺陷，禁止照抄）
     if (!in.gpu.has_shape() || in.gpu.shape().size() != 4) {
         return mylib::result<gpu::ComputeOutput>::failure(
             mylib::error_code::invalid_argument, "C2f GPU: 输入缺少 4D shape");
     }
-    const size_t B = in.gpu.shape()[0];
-    const size_t H = in.gpu.shape()[2];
-    const size_t W = in.gpu.shape()[3];
-    const size_t h = out_channels_ / 2;
-    const size_t HW = H * W;
+```
 
+问题：真实训练链（`src/AI/neural_network/training/dag_trainer.cpp` 的 grad_router 附近）在前层无 GPU 缓冲时
+传的是 `ComputeInput::from_cpu`（`in.gpu` 为空）→ 该判定让 C2f 的 GPU 路径**恒定失败并静默回退 CPU**，
+覆盖率为零；本任务自己的 `from_cpu` 用例也会必红。正确实现按**设备一致性契约**解析（先例：
+`src/AI/neural_network/operators/channel_slice_operator.cpp:109-162`、
+`src/AI/neural_network/operators/elementwise_add_operator.cpp:153-242`）：
+
+```cpp
+    // 优先级：GPU 张量携带的 4D shape → CPU 张量的 ndim==4 shape → 两者皆无才失败。
+    // 输入不携带 GPU 数据时**本层不自行上传**：直接把原 in 交给 cv1_ops_[0]->forward_device，
+    // 由 GpuOperator::run_gpu_forward（gpu_operator.h:47-87）完成「前层 CPU → 本层上传一次」。
+    std::vector<size_t> shape;
+    if (in.has_gpu() && in.gpu.has_shape() && in.gpu.shape().size() == 4) {
+        shape.assign(in.gpu.shape().begin(), in.gpu.shape().end());
+    } else if (in.has_cpu() && in.cpu.ndim() == 4) {
+        shape.assign(in.cpu.shape().begin(), in.cpu.shape().end());
+    } else {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::invalid_argument,
+            "C2f GPU: 输入缺少 4D shape（GPU 与 CPU 两侧均无法解析 B/C/H/W）");
+    }
+    if (shape[1] != in_channels_) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::invalid_argument,
+            "C2f GPU: 输入通道数与 in_channels 不匹配");
+    }
+    const size_t B = shape[0];
+    const size_t H = shape[2];
+    const size_t W = shape[3];
+    const size_t h = out_channels_ / 2;   // hidden：setup 已校验 out_channels_ 为偶数
+    const size_t HW = H * W;
+```
+
+其余部分（初稿可直接沿用，已核实现实文件行号）：
+
+```cpp
     // ── cv1: conv → bn → silu → cv1_out [B, out_channels, H, W]（GPU 驻留）──
+    // 首个子算子负责「CPU 输入 → 本层上传一次」（GpuOperator::run_gpu_forward）
     auto r0 = cv1_ops_[0]->forward_device(in);
     if (!r0.ok()) return mylib::result<gpu::ComputeOutput>::failure(
         r0.error(), "C2f GPU: cv1 conv 失败: " + r0.message());
@@ -1920,31 +1934,31 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
     gpu_cv1_out_ = r2.value();
     gpu_cv1_out_.gpu.set_shape({B, out_channels_, H, W});
 
-    // ── chunk(2)：f0 = [0,h)，f1 = [h,2h)（GPU 驻留）──
+    // ── chunk(2)：f0 = 通道 [0, h)，f1 = [h, 2h)（GPU 驻留，各为独立缓冲）──
     gpu_flows_.clear();
     gpu_flows_.resize(n_ + 2);
     {
         slice_op_->set_slice(0, 0, h);
-        auto f = slice_op_->forward_device(
+        auto f0 = slice_op_->forward_device(
             gpu::ComputeInput::from_gpu(gpu_cv1_out_.gpu, gpu_cv1_out_.layout));
-        if (!f.ok()) return mylib::result<gpu::ComputeOutput>::failure(
-            f.error(), "C2f GPU: chunk f0 失败: " + f.message());
-        gpu_flows_[0] = f.value();
+        if (!f0.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+            f0.error(), "C2f GPU: chunk f0 失败: " + f0.message());
+        gpu_flows_[0] = f0.value();
         gpu_flows_[0].gpu.set_shape({B, h, H, W});
 
         slice_op_->set_slice(h, 0, h);
-        auto f2 = slice_op_->forward_device(
+        auto f1 = slice_op_->forward_device(
             gpu::ComputeInput::from_gpu(gpu_cv1_out_.gpu, gpu_cv1_out_.layout));
-        if (!f2.ok()) return mylib::result<gpu::ComputeOutput>::failure(
-            f2.error(), "C2f GPU: chunk f1 失败: " + f2.message());
-        gpu_flows_[1] = f2.value();
+        if (!f1.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+            f1.error(), "C2f GPU: chunk f1 失败: " + f1.message());
+        gpu_flows_[1] = f1.value();
         gpu_flows_[1].gpu.set_shape({B, h, H, W});
     }
 
-    // ── n 个 Bottleneck：整批处理 flows.back()，可选 shortcut ──
+    // ── n 个 Bottleneck：整批处理 flows[i+1]，可选 shortcut（与 CPU 版同构）──
     for (size_t i = 0; i < n_; ++i) {
-        auto& bops = bottleneck_ops_[i];
-        auto cur = gpu::ComputeInput::from_gpu(
+        const auto& bops = bottleneck_ops_[i];
+        gpu::ComputeInput cur = gpu::ComputeInput::from_gpu(
             gpu_flows_[i + 1].gpu, gpu_flows_[i + 1].layout);
         for (size_t k = 0; k < bops.size(); ++k) {
             auto r = bops[k]->forward_device(cur);
@@ -1953,16 +1967,10 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
                 + std::to_string(k) + " 子算子失败: " + r.message());
             cur = gpu::ComputeInput::from_gpu(r.value().gpu, r.value().layout);
         }
-
-        gpu::ComputeOutput bn_out;
-        bn_out.device = compute::compute_device::RHI;
-        bn_out.layout = gpu_flows_[i + 1].layout;
-        bn_out.gpu = cur.gpu;
-        bn_out.gpu.set_shape({B, h, H, W});
-
+        // cur.gpu = bottleneck 结果 t = silu(bn(conv(silu(bn(conv(f_{i+1}))))))
         if (shortcut_) {
             std::vector<gpu::ComputeInput> add_in = {
-                gpu::ComputeInput::from_gpu(bn_out.gpu, bn_out.layout),
+                gpu::ComputeInput::from_gpu(cur.gpu, cur.layout),
                 gpu::ComputeInput::from_gpu(gpu_flows_[i + 1].gpu, gpu_flows_[i + 1].layout)
             };
             auto add_r = add_op_->forward_multi_device(add_in);
@@ -1971,16 +1979,23 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
                 + "] shortcut add 失败: " + add_r.message());
             gpu_flows_[i + 2] = add_r.value();
         } else {
-            gpu_flows_[i + 2] = bn_out;
+            // 无 shortcut：t 直接成为 f_{i+2}（共享同一 GPU 缓冲，零拷贝）
+            gpu::ComputeOutput t;
+            t.device = compute::compute_device::RHI;
+            t.layout = cur.layout;
+            t.gpu = cur.gpu;
+            gpu_flows_[i + 2] = std::move(t);
         }
         gpu_flows_[i + 2].gpu.set_shape({B, h, H, W});
     }
 
-    // ── cat：把 f0..f_{n+1} 逐段写入 cat 缓冲的 [i*h, (i+1)*h) ──
+    // ── cat：把 f0..f_{n+1} 逐段写入 cat 缓冲的通道区间 [i*h, (i+1)*h) ──
+    // copy_into_gpu 是**部分写**（区间外保留原值），故各段偏移必须恰好铺满 [0, (n+2)*h)
     const size_t cat_c = (n_ + 2) * h;
     if (!ctx.allocate_gpu_tensor(gpu_cat_.gpu, B * cat_c * HW, in.layout)) {
         return mylib::result<gpu::ComputeOutput>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
+            mylib::error_code::internal_error,
+            "C2f GPU: cat 缓冲分配失败: " + ctx.last_error());
     }
     gpu_cat_.device = compute::compute_device::RHI;
     gpu_cat_.layout = in.layout;
@@ -1993,7 +2008,7 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
             w.error(), "C2f GPU: cat 写入第 " + std::to_string(i) + " 段失败: " + w.message());
     }
 
-    // ── cv2: conv → bn → silu ──
+    // ── cv2: conv → bn → silu → out [B, out_channels, H, W] ──
     auto c0 = cv2_ops_[0]->forward_device(
         gpu::ComputeInput::from_gpu(gpu_cat_.gpu, gpu_cat_.layout));
     if (!c0.ok()) return mylib::result<gpu::ComputeOutput>::failure(
@@ -2012,28 +2027,124 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
 }
 ```
 
-- [ ] **Step 7: 追加测试目标并编译运行**
+- [x] **Step 7: 实现 `sync_cpu_backward_cache_from_gpu`（本任务交付；Task 5 复用）**
 
-在 `tests/ai/neural_network/CMakeLists.txt` 末尾追加 `test_gpu_c2f` 的「五件套」（照 Task 1 Step 9 模板替换名称）。
+**为什么本任务必须交付它**：Step 6 的 GPU 前向把分支缓冲驻留在 GPU、**不填** CPU 的 `cached_flows_`。
+此后若反向回退 CPU `backward`，`c2f_operator.cpp:441` 的 `cached_flows_.empty()` 判定会直接
+`not_initialized` 失败。故 sync 既是「回退安全」的保证，也是 Task 5 的前置（Task 5 只在 GPU 反向也能用时才跳过它）。
+
+实现模板：`SPPFOperator::sync_cpu_backward_cache_from_gpu`（`src/AI/neural_network/operators/sppf_operator.cpp:421-454`）。
+注意 SPPF 头文件 public 段正是 `supports_gpu` + `forward_device` + `sync_cpu_backward_cache_from_gpu` 三项
+（**没有** `backward_gpu_tensor`），与本任务 Step 2 一致。
+
+```cpp
+// ==============================================================================
+// 回退 CPU backward 前惰性取回：下载驻留 f0..f_{n+1} + 遍历子算子重建 CPU 反向缓存
+// ==============================================================================
+
+bool C2fOperator::sync_cpu_backward_cache_from_gpu() {
+    // CPU 反向判定缓存已就绪（本层 CPU 前向执行过）→ 无需取回
+    if (!cached_flows_.empty()) return true;
+    // 未走过 GPU 前向 → 无可取回的驻留缓冲（CPU 回退不安全）
+    if (!gpu_forward_valid_ || gpu_flows_.size() != n_ + 2) return false;
+
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) return false;
+
+    // 下载分支缓冲 f0..f_{n+1}，重建本层 backward 的「前向已执行」判据
+    // （CPU backward 只判 cached_flows_ 非空；数值仍由梯度链重算）
+    std::vector<Tensor> flows;
+    flows.reserve(gpu_flows_.size());
+    for (auto& co : gpu_flows_) {
+        if (!co.has_gpu()) return false;
+        gpu::GpuTensor copy = co.gpu.share_buffer();   // 共享 GPU buffer，不拷贝 host
+        if (!copy.has_shape() || copy.shape().empty()) return false;
+        if (!ctx.download_from_gpu(copy)) return false;
+        Tensor t(copy.shape());
+        if (t.size() != copy.host_data().size()) return false;   // 长度守卫：形状与数据必须一致
+        std::copy(copy.host_data().begin(), copy.host_data().end(), t.data());
+        flows.push_back(std::move(t));
+    }
+
+    // 子算子 CPU 反向缓存重建：各子算子从自身 GPU 输入缓存惰性下载
+    // （conv 重建 cached_input_/cached_col_，bn 从驻留统计重建 xhat/inv_std，silu 重建 sigmoid）
+    for (auto& sub : subs_) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            if (!gop->sync_cpu_backward_cache_from_gpu()) return false;
+        }
+    }
+
+    cached_flows_ = std::move(flows);
+    return true;
+}
+```
+
+要点：
+- **只在真正回退 CPU backward 时发生这一次下载**；GPU backward 成功路径不触发（Task 5/6 的约定）。
+- 先判 `!cached_flows_.empty()` 早退：CPU 前向过的实例不重复下载。
+- 子算子遍历**只走 `subs_`（真实计算链）**：`slice_op_` / `add_op_` 刻意不加入 `subs_`，它们无 CPU 反向缓存需要重建。
+- `cached_flows_ = std::move(flows)` 放在子算子遍历**之后**：任一步失败即返回 false 且不留下半成品状态
+  （调用方据此判定「CPU 回退不安全」，应当保持 GPU 路径或显式报错）。
+
+- [x] **Step 8: 追加测试目标并编译运行**
+
+1. `tests/ai/neural_network/CMakeLists.txt` 末尾追加 `test_gpu_c2f` 的「五件套」（逐字仿
+   `test_gpu_channel_slice` 的块）：`mylib_add_executable(NAME test_gpu_c2f SOURCES test_gpu_c2f.cpp
+   DEPENDS ai_neural_network debug_test rhi)` + `$<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>` +
+   `if(WIN32)` 追加 `mylib_rhi_dx12` + `/bigobj` + `add_test`。
+2. `tests/ai/CMakeLists.txt` 的 `add_custom_target(test_ai DEPENDS ...)` 列表末尾（`test_gpu_backward_tensor` 之后）
+   **加一行 `test_gpu_c2f`** —— 这是纯文本 DEPENDS 列表，漏加则 `--target test_ai` 会静默漏建
+   （Task 1 漏过 `test_gpu_channel_slice`）。
 
 Run: `cmake --build build --config Release --target test_gpu_c2f`
 Expected: 编译成功
 
 Run: `build\tests\Release\neural_network\test_gpu_c2f.exe`
-Expected: `[  PASSED  ] 1`，`[C2f forward] max_diff` < 1e-3
+Expected: `[  PASSED  ] 5`，各用例打印的 `max_diff` < 1e-3（DX12 用例须真实执行，不能只见绿色）
 
-- [ ] **Step 8: 提交**
+- [x] **Step 9: 提交**
 
 ```bash
 git add include/AI/neural_network/operators/c2f_operator.h \
         src/AI/neural_network/operators/c2f_operator.cpp \
         tests/ai/neural_network/test_gpu_c2f.cpp \
-        tests/ai/neural_network/CMakeLists.txt
+        tests/ai/neural_network/CMakeLists.txt \
+        tests/ai/CMakeLists.txt \
+        docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md
 git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottleneck→cat→cv2 全链子算子委托）"
 ```
 
 > 注：`channel_slice_operator.*` 与 `test_gpu_channel_slice.cpp` **不在此提交** —— `copy_into_gpu`
 > 及其测试已在 Task 1 交付。
+
+**Task 4 交付证据（真实运行输出）**
+
+- 落点：`include/AI/neural_network/operators/c2f_operator.h`（多继承 `CompositeOperator + gpu::GpuOperator`、
+  `supports_gpu` / `forward_device` / `sync_cpu_backward_cache_from_gpu` 三项声明 + `slice_op_` / `add_op_` /
+  `gpu_cv1_out_` / `gpu_flows_` / `gpu_cat_` / `gpu_forward_valid_` 成员；**未声明 `backward_gpu_tensor`**，D2）、
+  `src/AI/neural_network/operators/c2f_operator.cpp`（`setup` 末尾两个 `create_sub` 块 +
+  `forward_device` + `sync_cpu_backward_cache_from_gpu`；CPU `forward`/`backward`/`setup` 既有逻辑一行未改）、
+  `tests/ai/neural_network/test_gpu_c2f.cpp`（新建，5 用例）、两处 CMakeLists。
+- 构建：`cmake --build build --config Release --target test_gpu_c2f` 通过（无警告级错误）。
+- 运行：`build\tests\Release\neural_network\test_gpu_c2f.exe` → `[  PASSED  ] 5`，exit 0，**四个 GPU 用例全部真实执行**
+  （无 `[跳过]`）：
+  - `[C2f forward GL/from_cpu] max_diff=8.34465e-07 (n=512)`（D1：输入在 CPU 也产出 GPU 结果）
+  - `[C2f forward GL/from_gpu] max_diff=9.53674e-07 (n=512)`
+  - `[C2f forward CPU 回退] max_diff=0 (n=512, has_gpu=0)`
+  - `[C2f sync/未 sync] CPU backward: 按预期失败: C2fOperator::backward: 未执行前向或缓存失效`
+  - `[C2f sync/已 sync] CPU backward 成功: grad_input n=512 max_abs=3.32586 非有限元素=0`
+  - `[C2f forward DX12/from_cpu] max_diff=1.07288e-06 (n=512)`（DX12 真机 RTX 5060，原生 HLSL 全链）
+- 回归（与 Task 3 记录**逐值一致**，exit 全 0）：`test_gpu_channel_slice` 10/10（`offset 0`、越界窗口 64/64）、
+  `test_gpu_elementwise_add` 10/10、`test_gpu_backward_tensor` 16/16（`Conv2d 9.53674e-07`、`BN 2.38419e-07`、
+  `Silu 5.96046e-08`、stride=2 `3.57628e-07`）、`test_gpu_conv2d` 4/4、`test_gpu_batch_norm` 3/3。
+- **反例实验（D1 的区分力）**：把 `forward_device` 的形状解析临时改回初稿的硬要求
+  `if (!in.has_gpu() || !in.gpu.has_shape() || in.gpu.shape().size() != 4) return failure(...)`
+  → `[  PASSED  ] 2 / [  FAILED  ] 3`（exit 1），红的三例恰为**传入 `from_cpu` 的三例**：
+  `forward_from_cpu_input_matches_cpu`、`sync_cpu_backward_cache_enables_cpu_backward`、
+  `forward_from_cpu_input_matches_cpu_hlsl`，失败消息均为 `C2f GPU: 输入缺少 4D shape`；
+  而 `forward_from_gpu_input_matches_cpu` 与 CPU 回退例仍绿。还原（SHA256 与实验前一致 `FB92B2EE…`）后
+  `[  PASSED  ] 5` 且数值逐位相同 —— 即 D1 若照抄初稿，训练链上 C2f 的 GPU 路径会被整体打死。
+- 说明：Step 5（fail-first）实际未分步执行——测试与实现同批落地后一次编译通过；该步的「失败方向」由上述反例实验覆盖。
 
 ---
 
@@ -2042,12 +2153,14 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 **Covers:** S5, S7
 
 **Files:**
-- Modify: `src/AI/neural_network/operators/c2f_operator.cpp`（`backward_gpu_tensor` + `sync_cpu_backward_cache_from_gpu`）
+- Modify: `src/AI/neural_network/operators/c2f_operator.cpp`（`backward_gpu_tensor`；`sync_cpu_backward_cache_from_gpu` **已在 Task 4 交付**，本任务只需复用）
 - Test: `tests/ai/neural_network/test_gpu_c2f.cpp`（追加反向用例）
 
 **Interfaces:**
 - Consumes: `cv1_ops_`/`bottleneck_ops_`/`cv2_ops_` 各子算子的 `backward_gpu_tensor`（Task 3 产出）、`slice_op_->copy_into_gpu`、`add_op_->forward_multi_device`
-- Produces: `mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(const gpu::GpuTensor&)` — 返回 GPU 上的 dX；`bool C2fOperator::sync_cpu_backward_cache_from_gpu()`
+- Produces: `mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(const gpu::GpuTensor&)` — 返回 GPU 上的 dX
+  （`bool C2fOperator::sync_cpu_backward_cache_from_gpu()` 不再由本任务交付：Task 4 为保证「GPU 前向 → CPU backward 回退」可用已实现，
+  见 Task 4 Step 7；本任务只需在 GPU 反向不可用时确认它仍返回 true）
 
 > **`copy_into_gpu` 为部分写（区间外保留原值）——本任务的两处用法必须"段铺满目标通道维"**：
 > ① Step 3 第 2 段的 `grad_f[i]` 是**新分配**缓冲，`dst_off=0, count=h` 且其通道维恰为 `h` → 全覆盖，安全；
@@ -2059,7 +2172,7 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 > **add 累加点**上的 sanitize，对 CPU 版 `C2fOperator::sanitize_grad` 并非功能等价：`grad_f[0]` 只经
 > `_channel_slice`、从不参与任何 add，cv1 反向链的输出也不经 add，而这两者恰是 CPU 版修复的张量）：
 > ① `C2fOperator::backward_gpu_tensor` **必须在返回前**对 `grad_input` 做一次**最终 sanitize**
->    （非有限值置 0，对应 CPU 版 `src/AI/neural_network/operators/c2f_operator.cpp:490` 的
+>    （非有限值置 0，对应 CPU 版 `src/AI/neural_network/operators/c2f_operator.cpp:521` 的
 >    `sanitize_grad(g_cv1)`），否则输入非有限时 GPU 反向的语义与 CPU 版不等价；
 > ② Task 5 的测试**必须包含一个 NaN 注入反向用例**：向前向输入（或反向链）注入 NaN／±inf，
 >    经 GPU `backward_gpu_tensor` 反向后下载 `grad_input`，断言其**全部元素有限**
@@ -2132,7 +2245,7 @@ DEBUG_TEST_F(gpu_c2f_fixture, c2f_backward_gpu_vs_cpu) {
 Run: `cmake --build build --config Release --target test_gpu_c2f`
 Expected: 编译通过；运行 FAIL — `backward_gpu_tensor` 走默认实现返回 `failure`
 
-- [ ] **Step 3: 实现 `backward_gpu_tensor` 与 `sync_cpu_backward_cache_from_gpu`**
+- [ ] **Step 3: 实现 `backward_gpu_tensor`（`sync_cpu_backward_cache_from_gpu` 已由 Task 4 Step 7 交付）**
 
 Edit `src/AI/neural_network/operators/c2f_operator.cpp` — 在 `forward_device` 之后追加：
 
@@ -2273,6 +2386,9 @@ mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
 
 // ==============================================================================
 // 回退 CPU backward 前惰性取回：下载驻留 flows + 遍历真实子算子重建 CPU 反向缓存
+// ⚠️ 本块**已由 Task 4 Step 7 交付**（Task 5 不重复实现；实现细节以 Task 4 Step 7 为准：
+//    长度守卫用「形状与 host 数据必须一致」而非 min() 截断，cached_flows_ 赋值放在
+//    子算子遍历**之后**以避免失败时留下半成品状态）。本块仅作设计对照保留。
 // ==============================================================================
 
 bool C2fOperator::sync_cpu_backward_cache_from_gpu() {
@@ -2607,6 +2723,9 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 | Task 3 质量审查 Minor 4 | 旧通道每次反向比重构前多一条 DIAG `_log` 写盘（包装端 + 核体各一条）→ 非缺陷，纯日志增量 | 后续 |
 | Task 3 质量审查建议 | `conv2d_operator.cpp` 的 `backward_gpu_tensor` 内部有**三段 ~25 行近重复**（仅 shader 名/push constants/绑定数不同），应抽一个局部 `run_stage` 助手。但（a）计划要求逐字搬移、（b）数值关键路径唯一哨兵是 e2e 对拍差、（c）非本次引入 → 留给 Task 5/6 再次触碰该文件时或作为独立清理项 | Task 5/6 或独立清理 |
 | Task 3 质量审查 I2 附带 | 本次已把 GPU 张量入口的形状校验对齐 CPU 路径（`conv2d_operator.cpp:960-986`、`batch_norm_operator.cpp:577-599`）；但**旧通道包装端仍会 `set_shape(grad_output.shape())`**（`conv2d_operator.cpp:1208`），若未来希望旧通道行为与改造前**逐位**一致，需重新评估 B 的来源（`cached_input_.ndim()==3` 时的分支）→ 记录为已知取舍 | 后续 |
+| Task 4 实施裁定（D1 + D2） | ① **边界裁定**：Task 4 = `forward_device` + `sync_cpu_backward_cache_from_gpu`，**不含** `backward_gpu_tensor`（虚函数声明无定义 → MSVC LNK2019；GPU 张量反向留 Task 5，期间继承 `GpuOperator` 默认 `failure(unavailable)` 安全回退 CPU）；② **D1 裁定**：`forward_device` **不得**硬要求 `in.gpu.has_shape()`（否则训练链的 `from_cpu` 输入使 C2f GPU 路径恒定失败并静默回退、覆盖率为零）；改为设备一致性契约「GPU shape 优先 → CPU shape → 两者皆无才失败」，照 `channel_slice_operator.cpp:109-162` / `elementwise_add_operator.cpp:153-242` 先例；③ **DX12 夹具已加**（`test_gpu_c2f` 五件套 + `test_ai` 聚合 DEPENDS 一行） | 已完成（Task 4） |
+| Task 4 实施发现 | `_channel_slice` / `_elementwise_add` **不加入 `subs_`**（否则污染 `parameters()`/`init_params`/`sync` 遍历），故 `sync_cpu_backward_cache_from_gpu` 的子算子遍历天然只看真实计算链；两个编排子算子的设备下发必须在 `forward_device` 内显式 `set_compute_device`（`backward_gpu_tensor` 入口**不过** `gpu_enabled()` 门，漏下发会让 Task 5 出现「前向干净回退、反向却照跑」） | Task 5/6 |
+| Task 4 实施发现 | C2f GPU 前向的瓶颈不在算子而是在**首个 conv 的输入上传**：`from_cpu` 输入由 `cv1_ops_[0]->forward_device` 经 `GpuOperator::run_gpu_forward` 自传一次即够，无需 C2f 自己写上传代码（重复上传会让「零传输」叙事与实测不符） | 已完成（Task 4） |
 
 ---
 
