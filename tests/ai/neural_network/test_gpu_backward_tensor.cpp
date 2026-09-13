@@ -12,6 +12,8 @@
 // - 【dX 不出 GPU】返回值必须 `has_gpu_buffer()` 且 `!has_host()` —— 后者是「核内没有顺手下载一次」
 //   的直接证据（任何多余的 download_from_gpu 都会给 host_data 填上镜像）。
 // - 【数值】把 dX 下载后与 CPU backward 逐元素对拍（max_diff < 1e-3）。
+// - 【长度】GPU 返回的 dX 元素数必须等于 CPU 参考的元素数（含对拍助手内置的长度断言）：
+//   逐元素比较用 min(size)，没有长度断言时「GPU 梯度整体丢失/为空」会真空通过。
 // - 【参数梯度】conv2d 的 dw/db、BN 的 dgamma/dbeta 必须与 CPU 参考一致（证明「dX 不出 GPU」没有
 //   把参数梯度一并省掉）。
 // - 【回退契约】缺省实现（未 override）与「缺前向 GPU 输入缓存」都必须返回 failure(unavailable)，
@@ -85,10 +87,12 @@ static bool to_gpu_tensor(compute::compute_context& ctx, gpu::GpuTensor& out, co
 }
 
 // 下载 GpuTensor 并逐元素对比 CPU Tensor；下载失败返回 1e30 使断言必红
+// 长度必须相等：若不相等，下面的 min() 逐元素比较会在 GPU 输出整体丢失/为空时「真空通过」
 static float max_diff_vs_cpu(compute::compute_context& ctx, const gpu::GpuTensor& g,
                              const Tensor& cpu) {
     gpu::GpuTensor dl = g.share_buffer();
     if (!ctx.download_from_gpu(dl)) return 1e30f;
+    DEBUG_EXPECT_EQ(dl.host_data().size(), cpu.size());
     float md = 0.0f;
     const size_t n = std::min(dl.host_data().size(), cpu.size());
     for (size_t i = 0; i < n; ++i) {
@@ -98,8 +102,10 @@ static float max_diff_vs_cpu(compute::compute_context& ctx, const gpu::GpuTensor
 }
 
 // 两个 Parameter 梯度向量的逐元素最大差
+// 长度必须相等：理由同上（min() 比较不能替长度断言作保）
 static float max_diff_vec(const core::aligned_vector<float>& a,
                           const core::aligned_vector<float>& b) {
+    DEBUG_EXPECT_EQ(a.size(), b.size());
     float md = 0.0f;
     const size_t n = std::min(a.size(), b.size());
     for (size_t i = 0; i < n; ++i) {
@@ -143,6 +149,7 @@ static void check_silu_backward_gpu_tensor(compute::compute_context& ctx, const 
     // 契约：dX 全程不出 GPU —— 有 GPU 缓冲、且没有被顺手下载出 host 镜像
     DEBUG_EXPECT_TRUE(gpu_dx.value().has_gpu_buffer());
     DEBUG_EXPECT_FALSE(gpu_dx.value().has_host());
+    DEBUG_EXPECT_EQ(gpu_dx.value().element_count(), cpu_dx.value().size());
 
     const float md = max_diff_vs_cpu(ctx, gpu_dx.value(), cpu_dx.value());
     std::cout << "[" << tag << "] max_diff=" << md << std::endl;
@@ -362,6 +369,95 @@ DEBUG_TEST_F(gpu_backward_tensor_dx12_fixture, silu_backward_gpu_tensor_vs_cpu_h
         return;
     }
     check_silu_backward_gpu_tensor(ctx, "Silu(DX12)");
+}
+
+// ── 用例 9：SiLU 前向输入缓存与梯度元素数不一致 → invalid_argument（尺寸守卫）──
+// silu 是逐元素算子：前向输入与梯度的元素数必须相等。这里用 96 元素的前向输入配 72 元素的梯度，
+// 守卫必须在跑 shader 之前拒绝——否则会把错配输入算出的梯度静默当成本次结果（或越界读）。
+// 这是修复「驻留缓存一致性缺失」的否定用例：去掉守卫即变红。
+DEBUG_TEST_F(gpu_backward_tensor_fixture, silu_cache_size_mismatch_returns_invalid_argument) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    operators::SiluOperator op;
+    op.set_compute_device(compute::compute_device::RHI);
+
+    auto in = make_input({2, 3, 4, 4}, 17);                    // 96 元素 → 驻留输入缓存
+    auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+
+    auto mismatch = make_input({2, 3, 4, 3}, 19);              // 72 元素 ≠ 96
+    gpu::GpuTensor gpu_grad;
+    DEBUG_EXPECT_TRUE(to_gpu_tensor(ctx, gpu_grad, mismatch));
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+    auto r = gop->backward_gpu_tensor(gpu_grad);
+    DEBUG_EXPECT_FALSE(r.ok());
+    if (!r.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(r.error()),
+                        static_cast<int>(mylib::error_code::invalid_argument));
+        std::cout << "[SiLU 缓存尺寸不一致] 显式失败: " << r.message() << std::endl;
+    }
+}
+
+// ── 用例 10：驻留输入缓存陈旧（元素数 ≠ 当前 cached_input_）→ 旧通道必须重新上传 ──
+// 时序：GPU 前向（96 元素 → 驻留缓存 96）→ CPU 前向（72 元素 → 覆盖 cached_input_）
+//      → `run_gpu_backward`(72 元素梯度)。
+// 若沿用陈旧的 96 元素驻留缓存，尺寸守卫会拒绝整个反向（旧通道被打断）；正确行为是
+// 按 `dense_operator.cpp` 既有先例「不一致就重新上传 cached_input_」，结果与 CPU 参考一致。
+DEBUG_TEST_F(gpu_backward_tensor_fixture, silu_stale_resident_cache_is_reuploaded) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    auto in_gpu = make_input({2, 3, 4, 4}, 23);   // 96 元素：进 GPU 前向、写驻留缓存
+    auto in_cpu = make_input({2, 3, 4, 3}, 29);   // 72 元素：之后的 CPU 前向输入
+    auto grad   = make_input({2, 3, 4, 3}, 31);   // 72 元素：与 in_cpu 对齐
+
+    operators::SiluOperator op;
+    op.set_compute_device(compute::compute_device::RHI);
+    auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(in_gpu, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+    DEBUG_EXPECT_EQ(op.gpu_input_cache().element_count(), in_gpu.size());
+
+    // CPU 前向覆盖 cached_input_ → 驻留缓存相对当前输入变成陈旧（先断言陈旧确实成立）
+    DEBUG_EXPECT_TRUE(op.forward(in_cpu).ok());
+    DEBUG_EXPECT_NE(op.gpu_input_cache().element_count(), in_cpu.size());
+
+    operators::SiluOperator op_c;                 // CPU 参考
+    DEBUG_EXPECT_TRUE(op_c.forward(in_cpu).ok());
+    auto cpu_dx = op_c.backward(grad);
+    DEBUG_EXPECT_TRUE(cpu_dx.ok());
+    if (!cpu_dx.ok()) return;
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+    auto got = gop->run_gpu_backward(grad);       // 旧通道（CPU 梯度进、CPU 梯度出）
+    DEBUG_EXPECT_TRUE(got.ok());
+    if (!got.ok()) {
+        std::cout << "[SiLU 陈旧驻留缓存] 运行失败: " << got.message() << std::endl;
+        return;
+    }
+    DEBUG_EXPECT_EQ(got.value().size(), cpu_dx.value().size());
+    float md = 0.0f;
+    const size_t n = std::min(got.value().size(), cpu_dx.value().size());
+    for (size_t i = 0; i < n; ++i) {
+        md = std::max(md, std::fabs(got.value().data()[i] - cpu_dx.value().data()[i]));
+    }
+    std::cout << "[SiLU 陈旧驻留缓存(重传后)] max_diff=" << md << std::endl;
+    DEBUG_EXPECT_TRUE(md < k_diff_threshold);
 }
 
 int main(int argc, char** argv) {

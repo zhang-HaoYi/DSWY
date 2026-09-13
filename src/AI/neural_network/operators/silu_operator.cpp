@@ -222,6 +222,13 @@ mylib::result<gpu::GpuTensor> SiluOperator::backward_gpu_tensor(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable, "SiLU backward GPU: 缺少前向 GPU 输入缓存");
     }
+    // 尺寸守卫：silu 是逐元素算子，前向输入与梯度的元素数必须相等——这是一条便宜且完备的
+    // 不变量。不等说明驻留缓存陈旧/误配，继续算会越界读或把陈旧输入算出的梯度静默当成本次结果。
+    if (gpu_input_cache_.element_count() != n) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "SiLU backward GPU: 前向输入缓存元素数与梯度不一致");
+    }
 
     gpu::GpuTensor gpu_x = gpu_input_cache_.share_buffer();
     gpu::GpuTensor gpu_dx;
@@ -285,8 +292,15 @@ mylib::result<Tensor> SiluOperator::backward_gpu_impl(const Tensor& grad_output)
     }
 
     // 本通道的输入可能来自 CPU 前向（cached_input_ 有值而 gpu_input_cache_ 为空）：
-    // 这里补一次上传，保持旧通道原有的可用性（GPU 张量反向核本身要求缓存已驻留）
-    if (!gpu_input_cache_.has_gpu_buffer() && cached_input_.size() > 0) {
+    // 这里补一次上传，保持旧通道原有的可用性（GPU 张量反向核本身要求缓存已驻留）。
+    // 缓存选择与 dense_operator.cpp 的既有先例同构：仅当「无 CPU 输入镜像（GPU 前向路径）
+    // 或驻留缓存与镜像元素数一致」时才复用驻留缓冲，否则重新上传 cached_input_——
+    // 把陈旧的驻留缓存当成本次输入，会让逐元素算子静默产出错梯度（无处可察）。
+    const bool can_reuse_resident =
+        gpu_input_cache_.has_gpu_buffer() &&
+        (cached_input_.size() == 0 ||
+         gpu_input_cache_.element_count() == cached_input_.size());
+    if (!can_reuse_resident && cached_input_.size() > 0) {
         gpu::GpuTensor gpu_x;
         if (!ctx.allocate_gpu_tensor(gpu_x, cached_input_.size(), LayoutKind::image)) {
             return mylib::result<Tensor>::failure(
