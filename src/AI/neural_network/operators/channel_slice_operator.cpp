@@ -4,9 +4,11 @@
 // - forward     ：把输入通道区间 [src_off, src_off+count) 拷入输出 [dst_off, dst_off+count)，
 //                 输出通道数 = dst_off + count，其余通道（含 [0, dst_off)）为 0
 // - backward    ：把梯度 [dst_off, dst_off+count) 回填到输入侧 [src_off, src_off+count)，
-//                 宽度取前向输入通道数（缓存），其余通道置 0
+//                 宽度取前向输入通道数（缓存），其余通道置 0；未执行过前向 → 显式失败
 // - forward_device：GPU 零拷贝路径；线程数 = 目标缓冲全量（B*C_dst*HW），切片区间外写 0，
 //                 保证整缓冲有定义值（GPU 新分配缓冲内容未定义，见 shader 头注释）
+// - copy_into_gpu：部分写路径（k_channel_slice_into_*）；只在目标缓冲的指定通道区间内写入，
+//                 区间外保留原值，供复合算子组装 cat 输出（目标缓冲比 src 宽）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -64,11 +66,18 @@ mylib::result<Tensor> ChannelSliceOperator::forward(const Tensor& input) {
 }
 
 // 反向：把 grad 的 [dst_off, dst_off+count) 回填到 [src_off, src_off+count)，其余通道为 0
-// 输出宽度 = 前向输入通道数（缓存值）；未执行过前向时退化为 src_off_ + count_
+// 输出宽度 = 前向输入通道数（缓存值）；未执行过前向 → 显式失败（宽度不可知，不能猜）
 mylib::result<Tensor> ChannelSliceOperator::backward(const Tensor& grad_output) {
     if (grad_output.ndim() != 4) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument, "ChannelSlice::backward: 梯度须为 4D");
+    }
+    if (cached_src_channels_ == 0) {
+        // 之前会静默退化为 src_off_ + count_：当切片不达源尾部时该宽度偏小，
+        // 会把梯度写进错误宽度的张量并静默丢失尾部通道（下游对不上形状或静默错值）
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument,
+            "ChannelSlice::backward: 前向未执行，无法确定梯度宽度");
     }
     const size_t B = grad_output.dim(0);
     const size_t C_dst = grad_output.dim(1);
@@ -78,8 +87,7 @@ mylib::result<Tensor> ChannelSliceOperator::backward(const Tensor& grad_output) 
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument, "ChannelSlice::backward: dst 通道区间越界");
     }
-    const size_t C_src = (cached_src_channels_ != 0) ? cached_src_channels_
-                                                     : (src_off_ + count_);
+    const size_t C_src = cached_src_channels_;
     if (src_off_ + count_ > C_src) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::invalid_argument, "ChannelSlice::backward: src 通道区间越界");
@@ -214,6 +222,81 @@ mylib::result<gpu::ComputeOutput> ChannelSliceOperator::forward_device(
 
     return mylib::result<gpu::ComputeOutput>::success(
         gpu::ComputeOutput::gpu_result(std::move(out), in.layout));
+}
+
+// 部分写：只把 src 的 [src_off, src_off+count) 写进 dst 的 [dst_off, dst_off+count)，
+// 区间外保留 dst 原值（用 k_channel_slice_into_*，线程数 = batch*count*hw）。
+// 与 forward_device 的关键区别：dst 由调用方持有且**比 src 宽**，因此 C_dst 由元素总数反推。
+mylib::result<void> ChannelSliceOperator::copy_into_gpu(
+    const gpu::GpuTensor& src, gpu::GpuTensor& dst,
+    size_t src_off, size_t dst_off, size_t count,
+    size_t batch, size_t hw) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::unavailable, "ChannelSlice::copy_into_gpu: GPU 上下文不可用");
+    }
+    if (!src.has_gpu_buffer() || !dst.has_gpu_buffer()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::unavailable, "ChannelSlice::copy_into_gpu: GPU 缓冲不可用");
+    }
+    if (count == 0 || batch == 0 || hw == 0) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, "ChannelSlice::copy_into_gpu: 尺寸非法");
+    }
+    if (!src.has_shape() || src.shape().size() != 4) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, "ChannelSlice::copy_into_gpu: src 缺 4D shape");
+    }
+    const size_t C_src = src.shape()[1];
+    if (src_off + count > C_src) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, "ChannelSlice::copy_into_gpu: src 通道区间越界");
+    }
+    // dst 通道数由元素总数反推（B 与 HW 已知）——不能假设 C_dst == dst_off + count
+    const size_t C_dst = dst.element_count() / (batch * hw);
+    if (dst_off + count > C_dst) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, "ChannelSlice::copy_into_gpu: dst 通道区间越界");
+    }
+    const size_t total = batch * count * hw;  // 只扫要写的区域
+
+    auto* disp = ctx.dispatcher();
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_channel_slice_into_hlsl
+        : gpu::shaders::k_channel_slice_into_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "channel_slice_into";
+    cfg.push_constants = {
+        static_cast<uint32_t>(batch), static_cast<uint32_t>(C_src),
+        static_cast<uint32_t>(C_dst), static_cast<uint32_t>(hw),
+        static_cast<uint32_t>(src_off), static_cast<uint32_t>(dst_off),
+        static_cast<uint32_t>(count), static_cast<uint32_t>(total)
+    };
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error, "ChannelSlice::copy_into_gpu 着色器设置失败");
+    }
+    // src 为 const&：bind_buffer 只借用 shared_ptr 的地址做描述符写入与保活快照，
+    // 不修改指针本身，故 const_cast 安全（与文件内既有 shared_ptr 绑定写法一致）
+    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(src.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &dst.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(total), 1, 1);
+    if (!dr.success) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error,
+            "ChannelSlice::copy_into_gpu 调度失败: " + dr.error_message);
+    }
+    return mylib::result<void>::success();
 }
 
 } // namespace AI::neural_network::operators

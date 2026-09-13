@@ -11,10 +11,11 @@
 //   setup(config) 不可达、会被静默丢弃（与 silu / concat 等同样无 setup 的内置算子一致）。
 //   调用方（C2f 编排）必须显式调 set_slice(so, do, count) 后再 forward/backward。
 // - 偏移由 set_slice 在每次调用前设定（复合算子顺序执行，可安全复用同一实例）
-// - backward() 输出宽度取"前向输入通道数"（forward/forward_device 缓存）；未执行过前向时
-//   退化为最小宽度 src_off + count（仅当切片直达源尾部时才等于真实输入通道数）
-// - 写入**调用方提供的**目标缓冲（前向 cat 写入）由 Task 4 的 copy_into_gpu 承担，本算子
-//   的 GPU 路径始终分配并返回自己的输出缓冲
+// - backward() 输出宽度取"前向输入通道数"（forward/forward_device 缓存）；**未执行过前向时
+//   显式失败**（此前会静默退化为 src_off + count，宽度可能小于真实输入通道数 → 静默错误）
+// - 写入**调用方提供的**目标缓冲（前向 cat 写入）由 copy_into_gpu 承担（使用
+//   k_channel_slice_into_* 部分写 shader，区间外保留原值）；本算子的 GPU 路径
+//   forward_device 始终分配并返回自己的输出缓冲（整缓冲覆盖，区间外写 0）
 // - CPU 路径 forward 仅用于数值对拍与 GPU 不可用时回退
 // - 无超参（serialize/deserialize 恒为空对象 "{}"）
 // - 全程 mylib::result，不抛异常
@@ -60,6 +61,16 @@ public:
 
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
+
+    // 部分写：把 src 的 [src_off, src_off+count) 通道拷贝进**已分配**的目标缓冲 dst 的
+    // [dst_off, dst_off+count) 区间；**区间外不碰**（保留 dst 原值）。
+    // dst 的通道维必须 ≥ dst_off + count；通道维由 dst.element_count() / (batch*hw) 反推，
+    // 因此 dst 可以比 src 宽（这正是与 forward_device 的区别：后者整缓冲覆盖、区间外写 0）。
+    // 供复合算子组装 cat 输出使用（逐段填充同一缓冲，而不是每段新建缓冲）。
+    // 使用 k_channel_slice_into_glsl / k_channel_slice_into_hlsl，线程数 = batch*count*hw。
+    mylib::result<void> copy_into_gpu(const gpu::GpuTensor& src, gpu::GpuTensor& dst,
+                                      size_t src_off, size_t dst_off, size_t count,
+                                      size_t batch, size_t hw);
 
 private:
     size_t src_off_ = 0;

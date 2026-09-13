@@ -6,6 +6,9 @@
 //   （GPU 新分配缓冲内容未定义，若 shader 只写切片区间则该区残留毒值 → 立即失败）
 //   GL 与 DX12（原生 HLSL）各跑一次，保证两套 shader 都被确定性覆盖
 // - backward 输出宽度 = 前向输入通道数（切片不达尾部时 ≠ src_off+count）
+// - backward 未执行过前向 → 显式失败（I2 修复：不再静默退化为宽度 src_off+count）
+// - 【部分写·确定性】copy_into_gpu（k_channel_slice_into_*）：在**两端都有保留区**的配置下，
+//   区间内 = 源对应通道，区间外仍为毒值（目标缓冲原值），GL 与 DX12 各一项
 // - 配置驱动合规（registry 注册）+ 设备=CPU 时静默回退
 // - GPU 输入缺 4D shape 时（M1）：有 CPU 数据 → 降级 CPU 路径；无兜底数据 → 显式失败
 // - DX12 后端：手写 HLSL 至少被编译并真实执行一次
@@ -266,6 +269,109 @@ DEBUG_TEST_F(gpu_channel_slice_fixture, shader_zerofills_unwritten_dst_channels)
     check_shader_covers_whole_dst(ctx, "shader-level(GL)");
 }
 
+// ── 部分写（k_channel_slice_into_*）的确定性验证 ──
+// 关键：dst_off > 0 **且** dst_off + count < C_dst（两端都有保留区）。
+// 若退化为"区间外写 0"（即误用整缓冲覆盖 shader），区间外会变成 0 而不是毒值 777 → 必失败。
+// 目标缓冲由测试持有并预置毒值，故断言是确定性的（不依赖分配器是否复用脏存储）。
+static void check_copy_into_preserves_outside(compute::compute_context& ctx, const char* tag) {
+    const size_t B = 2, C_src = 6, C_dst = 6, H = 2, W = 2, HW = H * W;
+    const size_t src_off = 2, dst_off = 1, count = 2;
+    const size_t src_elems = B * C_src * HW;
+    const size_t dst_elems = B * C_dst * HW;
+
+    // 前置条件：两端都有保留区（否则测的是退化情形，验证不了"保留其余通道"）
+    const size_t prefix = dst_off;                    // [0, dst_off)
+    const size_t suffix = C_dst - (dst_off + count);  // [dst_off+count, C_dst)
+    std::cout << "[" << tag << "] 配置：dst_off=" << dst_off << " count=" << count
+              << " C_dst=" << C_dst << " → 保留区 前缀 " << prefix << " 通道 / 后缀 "
+              << suffix << " 通道" << std::endl;
+    DEBUG_EXPECT_GT(prefix, 0);
+    DEBUG_EXPECT_GT(suffix, 0);
+
+    auto src_cpu = make_seq({B, C_src, H, W});
+
+    gpu::GpuTensor src_g, dst_g;
+    if (!ctx.allocate_gpu_tensor(src_g, src_elems, LayoutKind::image)) {
+        DEBUG_EXPECT_TRUE(false);
+        return;
+    }
+    src_g.set_host(src_cpu.values(), LayoutKind::image);
+    src_g.set_shape({B, C_src, H, W});
+    DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(src_g));
+
+    if (!ctx.allocate_gpu_tensor(dst_g, dst_elems, LayoutKind::image)) {
+        DEBUG_EXPECT_TRUE(false);
+        return;
+    }
+    dst_g.set_host(std::vector<float>(dst_elems, k_poison), LayoutKind::image);
+    dst_g.set_shape({B, C_dst, H, W});
+    DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(dst_g));
+
+    // 前提确认：调度前目标缓冲确实全是毒值（"区间外保留原值"断言的立足点）
+    {
+        gpu::GpuTensor probe = dst_g.share_buffer();
+        DEBUG_EXPECT_TRUE(ctx.download_from_gpu(probe));
+        size_t dirty = 0;
+        for (float v : probe.host_data()) if (v == k_poison) ++dirty;
+        std::cout << "[" << tag << "] copy_into 调度前毒值命中 " << dirty << "/" << dst_elems
+                  << std::endl;
+        DEBUG_EXPECT_EQ(dirty, dst_elems);
+    }
+
+    operators::ChannelSliceOperator op;
+    op.set_compute_device(compute::compute_device::RHI);
+    auto r = op.copy_into_gpu(src_g, dst_g, src_off, dst_off, count, B, HW);
+    DEBUG_EXPECT_TRUE(r.ok());
+    if (!r.ok()) {
+        std::cout << "[" << tag << "] copy_into_gpu 失败: " << r.message() << std::endl;
+        return;
+    }
+
+    DEBUG_EXPECT_TRUE(ctx.download_from_gpu(dst_g));
+    auto& got = dst_g.host_data();
+    DEBUG_EXPECT_EQ(got.size(), dst_elems);
+    if (got.size() != dst_elems) return;
+
+    // 逐元素断言：区间内 = 源 [src_off, src_off+count)；区间外仍为毒值 777
+    size_t n_in = 0, n_out = 0;
+    float max_diff_in = 0.0f;
+    size_t n_out_dirty = 0;
+    for (size_t b = 0; b < B; ++b) {
+        for (size_t c = 0; c < C_dst; ++c) {
+            for (size_t s = 0; s < HW; ++s) {
+                const size_t d = (b * C_dst + c) * HW + s;
+                if (c >= dst_off && c < dst_off + count) {
+                    const size_t src_c = src_off + (c - dst_off);
+                    const float want = src_cpu.data()[(b * C_src + src_c) * HW + s];
+                    max_diff_in = std::max(max_diff_in, std::fabs(got[d] - want));
+                    DEBUG_EXPECT_FLOAT_EQ(got[d], want, k_diff_threshold);
+                    ++n_in;
+                } else {
+                    // 保留区：必须还是毒值（若为 0 说明误用了整缓冲覆盖 shader）
+                    if (got[d] == k_poison) ++n_out_dirty;
+                    DEBUG_EXPECT_FLOAT_EQ(got[d], k_poison, k_diff_threshold);
+                    ++n_out;
+                }
+            }
+        }
+    }
+    std::cout << "[" << tag << "] 区间内写入 " << n_in << " 元素 max_diff=" << max_diff_in
+              << "；区间外保留毒值 " << n_out_dirty << "/" << n_out << std::endl;
+    DEBUG_EXPECT_EQ(n_in, B * count * HW);
+    DEBUG_EXPECT_EQ(n_out_dirty, n_out);
+}
+
+// ── 用例 2b：部分写 shader（GL）──
+DEBUG_TEST_F(gpu_channel_slice_fixture, copy_into_gpu_writes_region_only) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    check_copy_into_preserves_outside(ctx, "copy_into(GL)");
+}
+
 // ── 用例 3：backward 输出宽度 = 前向输入通道数（切片不达尾部的反例） ──
 DEBUG_TEST_F(gpu_channel_slice_fixture, backward_cpu_gradient_width) {
     operators::ChannelSliceOperator op;
@@ -296,6 +402,29 @@ DEBUG_TEST_F(gpu_channel_slice_fixture, backward_cpu_gradient_width) {
     DEBUG_EXPECT_FLOAT_EQ(g.data()[19], 15.0f, k_diff_threshold);  // ch4 ← grad ch3 s3
     DEBUG_EXPECT_FLOAT_EQ(g.data()[20], 0.0f, k_diff_threshold);   // ch5（尾部未参与）必须为 0
     DEBUG_EXPECT_FLOAT_EQ(g.data()[23], 0.0f, k_diff_threshold);
+}
+
+// ── 用例 3b：backward 未执行前向 → 显式失败（I2：不再静默按 src_off+count 猜宽度） ──
+DEBUG_TEST_F(gpu_channel_slice_fixture, backward_without_forward_fails) {
+    // 切片不达源尾部（2+3=5 < 6）：旧行为会静默产出宽度 5 的梯度，而真实输入宽度是 6
+    operators::ChannelSliceOperator op;
+    op.set_slice(/*src_off=*/2, /*dst_off=*/1, /*count=*/3);
+
+    auto grad = make_seq({1, 4, 2, 2});
+    auto bwd = op.backward(grad);
+    DEBUG_EXPECT_FALSE(bwd.ok());
+    if (!bwd.ok()) {
+        std::cout << "[backward 无前向] 显式失败: " << bwd.message() << std::endl;
+    }
+
+    // 正确用法：先跑前向（缓存输入通道数），backward 随即成功且宽度正确
+    auto in = make_seq({1, 6, 2, 2});
+    DEBUG_EXPECT_TRUE(op.forward(in).ok());
+    auto bwd2 = op.backward(grad);
+    DEBUG_EXPECT_TRUE(bwd2.ok());
+    if (bwd2.ok()) {
+        DEBUG_EXPECT_EQ(bwd2.value().shape()[1], static_cast<size_t>(6));
+    }
 }
 
 // ── 用例 4：配置驱动合规（经 registry 注册）+ 设备=CPU 时静默回退 ──
@@ -343,6 +472,17 @@ DEBUG_TEST_F(gpu_channel_slice_dx12_fixture, shader_zerofills_unwritten_dst_chan
         return;
     }
     check_shader_covers_whole_dst(ctx, "shader-level(DX12)");
+}
+
+// ── 用例 6b：部分写 shader（DX12 原生 HLSL，与 GLSL 逐行语义一致的守护） ──
+DEBUG_TEST_F(gpu_channel_slice_dx12_fixture, copy_into_gpu_writes_region_only_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    check_copy_into_preserves_outside(ctx, "copy_into(DX12)");
 }
 
 // ── 用例 7：GPU 输入缺 4D shape（M1：有 CPU 数据则降级 CPU 路径，而不是让前向失败） ──
