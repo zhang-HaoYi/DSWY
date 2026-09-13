@@ -373,7 +373,9 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         std::memcpy(&eps_bits, &eps_, sizeof(float));
 
         rhi::compute_shader_config cfg1;
-        cfg1.shader_source = gpu::shaders::k_bn_stats_forward_glsl;
+        cfg1.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+            ? gpu::shaders::k_bn_stats_forward_hlsl
+            : gpu::shaders::k_bn_stats_forward_glsl;
         cfg1.entry_point = "main";
         cfg1.local_size_x = 256;
         cfg1.name = "bn_stats_forward";
@@ -421,7 +423,9 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         }
 
         rhi::compute_shader_config cfg2;
-        cfg2.shader_source = gpu::shaders::k_bn_output_glsl;
+        cfg2.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+            ? gpu::shaders::k_bn_output_hlsl
+            : gpu::shaders::k_bn_output_glsl;
         cfg2.entry_point = "main";
         cfg2.local_size_x = 256;
         cfg2.name = "bn_output";
@@ -486,7 +490,9 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         std::memcpy(&eps_bits, &eps_, sizeof(float));
 
         rhi::compute_shader_config cfg;
-        cfg.shader_source = gpu::shaders::k_bn_inference_forward_glsl;
+        cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+            ? gpu::shaders::k_bn_inference_forward_hlsl
+            : gpu::shaders::k_bn_inference_forward_glsl;
         cfg.entry_point = "main";
         cfg.local_size_x = 256;
         cfg.name = "bn_inference_forward";
@@ -635,7 +641,9 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
     std::memcpy(&eps_bits, &eps_, sizeof(float));
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_bn_backward_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_bn_backward_hlsl
+        : gpu::shaders::k_bn_backward_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
     cfg.name = "bn_backward";

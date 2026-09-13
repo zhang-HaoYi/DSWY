@@ -574,7 +574,9 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
     auto* disp = ctx.dispatcher();
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_conv2d_forward_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_conv2d_forward_hlsl
+        : gpu::shaders::k_conv2d_forward_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 16;
     cfg.local_size_y = 16;
@@ -732,7 +734,9 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
         // ── Stage A: im2col（input → col 矩阵本块切片） ──
         {
             rhi::compute_shader_config cfg;
-            cfg.shader_source = gpu::shaders::k_conv2d_im2col_glsl;
+            cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+                ? gpu::shaders::k_conv2d_im2col_hlsl
+                : gpu::shaders::k_conv2d_im2col_glsl;
             cfg.entry_point = "main";
             cfg.local_size_x = 8;
             cfg.local_size_y = 8;
@@ -778,7 +782,9 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
         // ── Stage B: 共享内存分块 GEMM — C[OC, S] = W[OC, R] × col[R, S] ──
         {
             rhi::compute_shader_config cfg;
-            cfg.shader_source = gpu::shaders::k_conv2d_gemm_tiled_glsl;
+            cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+                ? gpu::shaders::k_conv2d_gemm_tiled_hlsl
+                : gpu::shaders::k_conv2d_gemm_tiled_glsl;
             cfg.entry_point = "main";
             cfg.local_size_x = 8;
             cfg.local_size_y = 8;
@@ -1005,7 +1011,9 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
     }
 
     rhi::compute_shader_config cfg1;
-    cfg1.shader_source = gpu::shaders::k_conv2d_backward_input_glsl;
+    cfg1.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_conv2d_backward_input_hlsl
+        : gpu::shaders::k_conv2d_backward_input_glsl;
     cfg1.entry_point = "main";
     cfg1.local_size_x = 256;
     cfg1.name = "conv2d_backward_input";
@@ -1043,7 +1051,9 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
     }
 
     rhi::compute_shader_config cfg2;
-    cfg2.shader_source = gpu::shaders::k_conv2d_backward_weight_glsl;
+    cfg2.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_conv2d_backward_weight_hlsl
+        : gpu::shaders::k_conv2d_backward_weight_glsl;
     cfg2.entry_point = "main";
     cfg2.local_size_x = 256;
     cfg2.name = "conv2d_backward_weight";
@@ -1081,7 +1091,9 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
     }
 
     rhi::compute_shader_config cfg3;
-    cfg3.shader_source = gpu::shaders::k_conv2d_backward_bias_glsl;
+    cfg3.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_conv2d_backward_bias_hlsl
+        : gpu::shaders::k_conv2d_backward_bias_glsl;
     cfg3.entry_point = "main";
     cfg3.local_size_x = 256;
     cfg3.name = "conv2d_backward_bias";

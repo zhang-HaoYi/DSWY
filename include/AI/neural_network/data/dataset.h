@@ -64,6 +64,10 @@ public:
     // 遍历整个数据集，返回按批划分的批次列表
     mylib::result<std::vector<Batch>> load_batches(const Dataset& ds) const;
 
+    // 按给定索引列表加载批次（用于 split 过滤后的子集）
+    mylib::result<std::vector<Batch>> load_batches(const Dataset& ds,
+                                                   const std::vector<size_t>& indices) const;
+
     // 批大小访问
     size_t batch_size() const { return batch_size_; }
 

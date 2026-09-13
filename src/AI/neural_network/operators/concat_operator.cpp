@@ -344,7 +344,9 @@ ConcatOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& input
     // 设置 shader
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_concat_forward_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_concat_forward_hlsl
+        : gpu::shaders::k_concat_forward_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
     cfg.name = "concat_forward";

@@ -283,7 +283,9 @@ LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
 
         // 设置 shader
         rhi::compute_shader_config cfg;
-        cfg.shader_source = gpu::shaders::k_layout_image_to_seq_glsl;
+        cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+            ? gpu::shaders::k_layout_image_to_seq_hlsl
+            : gpu::shaders::k_layout_image_to_seq_glsl;
         cfg.entry_point = "main";
         cfg.local_size_x = 256;
         cfg.name = "layout_image_to_seq";
@@ -363,7 +365,9 @@ LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
 
     // 设置 shader
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_layout_seq_to_image_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_layout_seq_to_image_hlsl
+        : gpu::shaders::k_layout_seq_to_image_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
     cfg.name = "layout_seq_to_image";

@@ -79,7 +79,9 @@ mylib::result<gpu::GpuTensor> pool_forward_gpu_impl(
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_pooling_2x2_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_pooling_2x2_hlsl
+        : gpu::shaders::k_pooling_2x2_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
     cfg.name = (mode == 0u) ? "max_pool_2x2" : "avg_pool_2x2";
@@ -146,7 +148,9 @@ mylib::result<gpu::GpuTensor> pool_forward_general_gpu_impl(
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_pooling_general_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_pooling_general_hlsl
+        : gpu::shaders::k_pooling_general_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
     cfg.name = (mode == 0u) ? "max_pool_general" : "avg_pool_general";
@@ -228,7 +232,9 @@ mylib::result<Tensor> maxpool_backward_gpu_impl(
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_maxpool_backward_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_maxpool_backward_hlsl
+        : gpu::shaders::k_maxpool_backward_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
     cfg.name = "maxpool_backward";
@@ -309,7 +315,9 @@ mylib::result<Tensor> avgpool_backward_gpu_impl(
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_avgpool_backward_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_avgpool_backward_hlsl
+        : gpu::shaders::k_avgpool_backward_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
     cfg.name = "avgpool_backward";

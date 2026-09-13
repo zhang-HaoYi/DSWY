@@ -310,9 +310,15 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     lrcfg.warmup_initial_lr = cfg.warmup_lr;
     LRScheduler lr_scheduler(lrcfg);
 
-    // ── 加载批次 ──
+    // ── 加载批次（按 train split 过滤；无 split 标记时回退全集）──
     data::DataLoader loader(cfg.batch_size, /*shuffle=*/true, cfg.seed);
-    auto batches_result = loader.load_batches(dataset);
+    auto train_idx = dataset.indices_by_split("train");
+    mylib::result<std::vector<data::Batch>> batches_result;
+    if (!train_idx.empty()) {
+        batches_result = loader.load_batches(dataset, train_idx);
+    } else {
+        batches_result = loader.load_batches(dataset);
+    }
     if (!batches_result.ok()) {
         result.message = "DAGTrainer::run: 批次加载失败（" + batches_result.message() + "）";
         return mylib::result<TrainResult>::success(std::move(result));

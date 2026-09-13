@@ -111,7 +111,9 @@ mylib::result<gpu::GpuTensor> ActivationOperator::forward_gpu_impl(
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_elementwise_activation_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_elementwise_activation_hlsl
+        : gpu::shaders::k_elementwise_activation_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
     cfg.name = "elementwise_activation";
@@ -212,7 +214,9 @@ mylib::result<Tensor> ActivationOperator::backward_gpu_impl(const Tensor& grad_o
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_elementwise_activation_backward_glsl;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_elementwise_activation_backward_hlsl
+        : gpu::shaders::k_elementwise_activation_backward_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
     cfg.name = "activation_backward";
