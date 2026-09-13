@@ -6,10 +6,15 @@
 //   2) C2f 反向的梯度累加：grad_f[i+1] += g_res / grad_f[i+1] += g_out
 //
 // 【NaN/inf 防护为何下沉到本原语（关键设计）】
-// C2f 反向的**全部**梯度累加点都经过本原语，因此把 sanitize 放在这里，
-// 就能用**零额外 kernel、零额外传输**的代价阻断 NaN 沿反向链传播：
-// 一旦某个卷积输出先出现 NaN，它随后会被累加进上层梯度；若此处不置 0，
-// NaN 会污染整条反向链（并让 MSVC 非有限算术在后续 shader 中放大成 inf）。
+// 本原语覆盖 C2f 反向的**add 累加点**（grad_f[i+1] += g_res / += g_out）；
+// 把 sanitize 放在这些累加点上，就能用**零额外 kernel、零额外传输**的代价
+// 阻断"经累加传播"的 NaN：一旦某个卷积输出先出现 NaN，它随后会被累加进上层梯度，
+// 若此处不置 0，NaN 会污染整条反向链（并让 MSVC 非有限算术在后续 shader 中放大成 inf）。
+// **注意：这不是对 CPU 版 sanitize_grad 的功能等价** —— CPU 版是在整条 cv1 反向链跑完后
+// 对 grad_input 做**一次统一置零**（c2f_operator.cpp:490 的 sanitize_grad(g_cv1)），
+// 而本原语只 sanitize"累加点上的和"。未被本原语覆盖的至少有：cv1 反向链的输出本身，
+// 以及只经 _channel_slice、从不参与任何 add 的 grad_f[0] —— 它们正是 CPU 版修复的那些张量。
+// 故对 grad_input 的**最终** sanitize（含非 add 路径）必须在 C2f 层次显式再做一次（见 plan Task 5）。
 // 代价是"前向残差相加"也一并 sanitize —— 这是刻意的语义选择：前向里的
 // NaN 同样只可能来自上游已损坏的数值，静默置 0 比让整轮训练归零更可诊断。
 //

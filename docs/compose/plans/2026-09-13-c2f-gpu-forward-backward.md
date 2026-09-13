@@ -326,10 +326,15 @@ Create `include/AI/neural_network/gpu/shaders/elementwise_add_shader.h`（已落
 //   2) C2f 反向的梯度累加：grad_f[i+1] += g_res / grad_f[i+1] += g_out
 //
 // 【NaN/inf 防护为何下沉到本原语（关键设计）】
-// C2f 反向的**全部**梯度累加点都经过本原语，因此把 sanitize 放在这里，
-// 就能用**零额外 kernel、零额外传输**的代价阻断 NaN 沿反向链传播：
-// 一旦某个卷积输出先出现 NaN，它随后会被累加进上层梯度；若此处不置 0，
-// NaN 会污染整条反向链（并让 MSVC 非有限算术在后续 shader 中放大成 inf）。
+// 本原语覆盖 C2f 反向的**add 累加点**（grad_f[i+1] += g_res / += g_out）；
+// 把 sanitize 放在这些累加点上，就能用**零额外 kernel、零额外传输**的代价
+// 阻断"经累加传播"的 NaN：一旦某个卷积输出先出现 NaN，它随后会被累加进上层梯度，
+// 若此处不置 0，NaN 会污染整条反向链（并让 MSVC 非有限算术在后续 shader 中放大成 inf）。
+// **注意：这不是对 CPU 版 sanitize_grad 的功能等价** —— CPU 版是在整条 cv1 反向链跑完后
+// 对 grad_input 做**一次统一置零**（c2f_operator.cpp:490 的 sanitize_grad(g_cv1)），
+// 而本原语只 sanitize"累加点上的和"。未被本原语覆盖的至少有：cv1 反向链的输出本身，
+// 以及只经 _channel_slice、从不参与任何 add 的 grad_f[0] —— 它们正是 CPU 版修复的那些张量。
+// 故对 grad_input 的**最终** sanitize（含非 add 路径）必须在 C2f 层次显式再做一次（见 plan Task 5）。
 // 代价是"前向残差相加"也一并 sanitize —— 这是刻意的语义选择：前向里的
 // NaN 同样只可能来自上游已损坏的数值，静默置 0 比让整轮训练归零更可诊断。
 //
@@ -407,8 +412,11 @@ Create `include/AI/neural_network/operators/elementwise_add_operator.h`（已落
 //   缺则自行下载一次、输出 CPU 数据）。**不存在"因输入还在 CPU 就整体回退 CPU"的判定**
 // - **add_gpu 为静态助手**：供 DAGTrainer 在反向循环里做 GPU 梯度累加（无需算子实例，
 //   也不需要构造 registry 对象）；全程不出 GPU（输入 GPU 缓冲进、输出 GPU 缓冲出）
-// - NaN 防护下沉在本原语（见 shader 头注释）：C2f 反向的全部梯度累加点都经过它，
-//   故以零额外 kernel/传输的代价阻断 NaN 沿反向链传播
+// - NaN 防护下沉在本原语（见 shader 头注释）：它覆盖的是 C2f 反向的**add 累加点**
+//   （grad_f[i+1] += g_res / += g_out），故以零额外 kernel/传输的代价阻断"经累加传播"的 NaN；
+//   **这不等于 CPU 版 sanitize_grad 的功能等价**：对 grad_input 的**最终** sanitize（含非 add
+//   路径：cv1 反向链的输出、只经 _channel_slice 而不参与任何 add 的 grad_f[0]）必须由 C2f
+//   层次显式再做一次（见 plan Task 5 的验收要求）
 // - 无超参（serialize/deserialize 恒为空对象 "{}"）
 // - 全程 mylib::result，不抛异常
 ```
@@ -1620,6 +1628,17 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 > ② 第 4 段 `grad_cv1` 的两次写入 `dst_off=0/ h`、`count=h`，而 `C_dst = out_channels_ = 2h` → 两段恰好铺满。
 > 若将来出现"只写一部分"的用法，未覆盖通道会保留新分配缓冲的**未定义值**（不是 0）——那种场景应改用
 > `forward_device`（整缓冲覆盖）或先自行初始化目标缓冲。
+
+> **I3 硬要求：`grad_input` 的最终 sanitize + NaN 注入反向用例**（Task 2 的 `_elementwise_add` 只覆盖
+> **add 累加点**上的 sanitize，对 CPU 版 `C2fOperator::sanitize_grad` 并非功能等价：`grad_f[0]` 只经
+> `_channel_slice`、从不参与任何 add，cv1 反向链的输出也不经 add，而这两者恰是 CPU 版修复的张量）：
+> ① `C2fOperator::backward_gpu_tensor` **必须在返回前**对 `grad_input` 做一次**最终 sanitize**
+>    （非有限值置 0，对应 CPU 版 `src/AI/neural_network/operators/c2f_operator.cpp:490` 的
+>    `sanitize_grad(g_cv1)`），否则输入非有限时 GPU 反向的语义与 CPU 版不等价；
+> ② Task 5 的测试**必须包含一个 NaN 注入反向用例**：向前向输入（或反向链）注入 NaN／±inf，
+>    经 GPU `backward_gpu_tensor` 反向后下载 `grad_input`，断言其**全部元素有限**
+>    （`std::isfinite` 全真，且按 CPU 版语义非有限值已被置 0）；GL 与 DX12 各跑一次
+>    （与 `test_gpu_c2f.cpp` 既有用例同构）。
 
 - [ ] **Step 1: 在测试中追加反向用例**
 

@@ -13,8 +13,11 @@
 //   缺则自行下载一次、输出 CPU 数据）。**不存在"因输入还在 CPU 就整体回退 CPU"的判定**
 // - **add_gpu 为静态助手**：供 DAGTrainer 在反向循环里做 GPU 梯度累加（无需算子实例，
 //   也不需要构造 registry 对象）；全程不出 GPU（输入 GPU 缓冲进、输出 GPU 缓冲出）
-// - NaN 防护下沉在本原语（见 shader 头注释）：C2f 反向的全部梯度累加点都经过它，
-//   故以零额外 kernel/传输的代价阻断 NaN 沿反向链传播
+// - NaN 防护下沉在本原语（见 shader 头注释）：它覆盖的是 C2f 反向的**add 累加点**
+//   （grad_f[i+1] += g_res / += g_out），故以零额外 kernel/传输的代价阻断"经累加传播"的 NaN；
+//   **这不等于 CPU 版 sanitize_grad 的功能等价**：对 grad_input 的**最终** sanitize（含非 add
+//   路径：cv1 反向链的输出、只经 _channel_slice 而不参与任何 add 的 grad_f[0]）必须由 C2f
+//   层次显式再做一次（见 plan Task 5 的验收要求）
 // - 无超参（serialize/deserialize 恒为空对象 "{}"）
 // - 全程 mylib::result，不抛异常
 
@@ -58,6 +61,12 @@ public:
     }
 
     bool supports_gpu() const override { return true; }
+    // **单输入的设备入口是硬失败点（I2）**：本算子是**多输入算子**，单输入时无从推断
+    // "另一个加数"，若沿用 OperatorBase 的默认 forward_device 会静默返回 sanitize(a)
+    // （形状对、值错、success、无日志），令路由失误变成难查的错值。故此处显式 override
+    // 并直接以 invalid_argument 失败，提示改走 forward_multi_device（错误码约定：
+    // unavailable = GPU 上下文不可用；invalid_argument = 契约违反）。
+    mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
     mylib::result<gpu::ComputeOutput>
     forward_multi_device(const std::vector<gpu::ComputeInput>& inputs) override;
 

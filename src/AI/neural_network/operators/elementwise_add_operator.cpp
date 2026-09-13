@@ -3,6 +3,9 @@
 // 语义：out[i] = sanitize(a[i] + b[i])，sanitize 把 NaN / ±inf 置 0（与 shader 逐行一致）
 // - forward        ：单输入退化为逐元素 sanitize（保持 OperatorBase 契约可用）
 // - forward_multi  ：两输入逐元素加（元素数必须一致）
+// - forward_device ：**硬失败**（I2）：本算子是多输入算子，单输入的设备入口无从推断
+//                    "另一个加数"；不 override 会静默返回 sanitize(a)（形状对、值错），
+//                    故直接以 invalid_argument 失败，提示改走 forward_multi_device
 // - backward       ：add 对单条输入支路的梯度 = grad_output 本身
 // - backward_multi ：两条输入支路梯度均为 grad_output（各一份独立副本，避免共享同一张量）
 // - forward_multi_device：设备感知入口。设备一致性契约（"前层与后层同设备"）：
@@ -132,6 +135,19 @@ mylib::result<gpu::GpuTensor> ElementwiseAddOperator::add_gpu(
             mylib::error_code::internal_error, "ElementwiseAdd 调度失败: " + dr.error_message);
     }
     return mylib::result<gpu::GpuTensor>::success(std::move(out));
+}
+
+mylib::result<gpu::ComputeOutput> ElementwiseAddOperator::forward_device(
+    const gpu::ComputeInput& /*in*/) {
+    // 硬失败点（I2）：本算子是多输入算子（恰好 2 个输入），单输入的设备入口无从推断
+    // "另一个加数"。OperatorBase 的默认 forward_device 会退化为 forward(in.cpu)，
+    // 而本算子的单输入 forward 语义是"逐元素 sanitize" —— 那会静默产出形状对、值错的
+    // success 结果且不留日志，让路由失误变成难查的错值。故这里显式失败：错误码用
+    // invalid_argument（契约违反），而不是 unavailable（那条留给"GPU 上下文不可用"）。
+    // 正确的设备侧入口是 forward_multi_device（下方的恰好 2 输入硬校验）。
+    return mylib::result<gpu::ComputeOutput>::failure(
+        mylib::error_code::invalid_argument,
+        "ElementwiseAdd: 本算子需恰好 2 个输入，单输入设备入口不可用，请走 forward_multi_device");
 }
 
 mylib::result<gpu::ComputeOutput> ElementwiseAddOperator::forward_multi_device(

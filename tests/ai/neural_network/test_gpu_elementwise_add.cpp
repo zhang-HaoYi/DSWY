@@ -11,8 +11,12 @@
 // - 【NaN/inf 防护】a=[NaN,+inf,2,NaN] + b=[1,0,3,1] → [0,0,5,0]（GPU 与 CPU 同源）；
 //   并断言静态助手 add_gpu(空, 空) 失败（不静默产出垃圾缓冲）
 // - 【C1 硬化·确定性】毒值模式（见下方 check_shader_covers_whole_buffer 注释）：
-//   GL 与 DX12（原生 HLSL）各跑一次，能同时揭盖"dispatch 静默未执行"与
-//   "边界保护 off-by-one 漏写尾部"两类错误
+//   GL 与 DX12（原生 HLSL）各跑一次，能同时揭盖"dispatch 静默未执行"、
+//   "边界保护 off-by-one 漏写尾部（under-write）"与"边界守卫写错方向越界写
+//   （over-write：目标缓冲多分配 64 元素，[n, n+64) 必须仍为毒值）"三类错误
+// - 【I2】多输入算子的单输入设备入口是硬失败点：forward_device(单输入) 必须 !ok()
+//   （不静默退化到 forward 的 sanitize(a)：形状对、值错、success、无日志），
+//   提示改走 forward_multi_device
 // - 【配置驱动合规 + 设备一致性契约】registry 注册 "_elementwise_add"，可由 create 构造且
 //   type() 一致；设备=CPU 时输出 CPU 结果（has_cpu()==true / has_gpu()==false）；
 //   **CPU 分支的对称语义**：输入只有 GPU 数据时本层自行下载一次后走 CPU 计算
@@ -192,8 +196,25 @@ static void check_nan_inf_guard(compute::compute_context& ctx, const char* tag) 
 // 直接以与算子同源的 shader + push constant 契约调度；目标缓冲归测试所有，故断言确定有效。
 // n=1000 刻意取非 256 倍数：4 组 × 256 = 1024 线程，尾部 24 个线程必须被边界保护挡下，
 // 且元素 999 必须被写过 —— 这同时揭盖"dispatch 静默未执行"与"off-by-one 漏写尾部"。
+//
+// 【目标缓冲额外 padding k_pad 个元素（I1 修复：补上"越界写"方向的盲区）】
+// 只断言 [0, n) 对**越界写（over-write）**方向是盲的：若边界守卫写错方向（把 `i >= n`
+// 写成 `i > n`），线程 i == n 会去写 out[n] —— 那恰好越过"恰好 n 个元素"的缓冲末尾，
+// 而 D3D12 会**丢弃**越界 UAV 写、GL 会把越界 SSBO 写 **clamp** 掉，于是 [0, n) 上的
+// 全部断言（max_diff / 残留毒值 / got[0] / got[n-1]）仍然全绿 —— 原反例实验只证明了
+// "漏写（under-write）"方向会红，没有覆盖这一方向。故把目标缓冲**分配为 n + k_pad 个元素**
+// 且全部预填毒值，而 push_constants 里的 n 仍是**真实的 n**（shader 只应写 [0, n)）：
+// 这样 out[n] 落在 padding 区，从 API 视角看是合法写入（GL 用 glBindBufferBase 绑整块缓冲、
+// DX12 的 UAV NumElements = 缓冲字节数/4），越界写因此变得**可观测**。断言分两段：
+//   ① [0, n)       ：逐元素等于手算期望、且无残留毒值（揭盖 under-write / 漏写尾部）
+//   ② [n, n+k_pad) ：逐元素必须**仍为毒值 k_poison**（揭盖 over-write / 越界写）
+// 于是 `i > n`（线程 1000 误写 out[1000]）与 `i >= n + k_pad`（越界写 [n, n+k_pad) 整段，
+// 且 a/b 缓冲只有 n 个元素、读越界只会得到 0/脏值而不会是毒值）都会被 ② 抓住。
+// 注：n 保持非 256 倍数（1000），故最后一线程组的尾部守卫仍被真实走到。
+static constexpr size_t k_pad = 64;  // 越界写检测窗口（元素）；push_constants 仍传真实 n
 static void check_shader_covers_whole_buffer(compute::compute_context& ctx, const char* tag) {
     const size_t n = 1000;
+    const size_t alloc = n + k_pad;  // 目标缓冲实际分配量（比 n 多 k_pad 个元素）
     std::vector<size_t> shape = {n};
 
     auto a_cpu = make_a(shape);
@@ -220,14 +241,15 @@ static void check_shader_covers_whole_buffer(compute::compute_context& ctx, cons
     b_g.set_host(b_cpu.values(), LayoutKind::image);
     DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(b_g));
 
-    if (!ctx.allocate_gpu_tensor(out_g, n, LayoutKind::image)) {
+    // 目标缓冲刻意多分配 k_pad 个元素：真实元素区 [0, n) + 越界写检测窗口 [n, n+k_pad)
+    if (!ctx.allocate_gpu_tensor(out_g, alloc, LayoutKind::image)) {
         DEBUG_EXPECT_TRUE(false);
         return;
     }
-    out_g.set_host(std::vector<float>(n, k_poison), LayoutKind::image);
+    out_g.set_host(std::vector<float>(alloc, k_poison), LayoutKind::image);
     DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(out_g));
 
-    // 前提确认：调度前目标缓冲确实全是毒值（"确定性"的立足点）
+    // 前提确认：调度前目标缓冲确实全是毒值（"确定性"的立足点，含 padding 窗口）
     {
         gpu::GpuTensor probe = out_g.share_buffer();
         DEBUG_EXPECT_TRUE(ctx.download_from_gpu(probe));
@@ -235,8 +257,9 @@ static void check_shader_covers_whole_buffer(compute::compute_context& ctx, cons
         for (float v : probe.host_data()) {
             if (v == k_poison) ++dirty;
         }
-        std::cout << "[" << tag << "] 调度前毒值命中 " << dirty << "/" << n << std::endl;
-        DEBUG_EXPECT_EQ(dirty, n);
+        std::cout << "[" << tag << "] 调度前毒值命中 " << dirty << "/" << alloc << "（含 padding "
+                  << k_pad << "）" << std::endl;
+        DEBUG_EXPECT_EQ(dirty, alloc);
     }
 
     auto* disp = ctx.dispatcher();
@@ -265,20 +288,34 @@ static void check_shader_covers_whole_buffer(compute::compute_context& ctx, cons
 
     DEBUG_EXPECT_TRUE(ctx.download_from_gpu(out_g));
     auto& got = out_g.host_data();
-    DEBUG_EXPECT_EQ(got.size(), n);
-    if (got.size() != n) return;
+    DEBUG_EXPECT_EQ(got.size(), alloc);
+    if (got.size() != alloc) return;
 
+    // ① 真实元素区 [0, n)：逐元素与手算期望一致且无残留毒值（揭盖 under-write）
     float max_diff = 0.0f;
     size_t poison_left = 0;
     for (size_t i = 0; i < n; ++i) {
         max_diff = std::max(max_diff, std::fabs(got[i] - expect[i]));
         if (got[i] == k_poison) ++poison_left;
     }
-    std::cout << "[" << tag << "] 逐元素 max_diff=" << max_diff << "，残留毒值 "
-              << poison_left << "/" << n << std::endl;
+    // ② 越界写检测窗口 [n, n+k_pad)：每一个元素都必须**仍是毒值**（揭盖 over-write）
+    //    —— 守卫写成 `i > n` 时线程 i == n 会写 out[n]；写成 `i >= n + k_pad` 时
+    //    [n, n+k_pad) 整段被写（且 a/b 缓冲只有 n 个元素，读越界得不到毒值）。两者都在此变红。
+    size_t poison_pad = 0;
+    for (size_t i = n; i < alloc; ++i) {
+        if (got[i] == k_poison) ++poison_pad;
+        DEBUG_EXPECT_FLOAT_EQ(got[i], k_poison, 0.0f);
+    }
+    std::cout << "[" << tag << "] 逐元素 max_diff=" << max_diff << "，[0,n) 残留毒值 "
+              << poison_left << "/" << n << "；越界写窗口 [" << n << "," << alloc << ") 保留毒值 "
+              << poison_pad << "/" << k_pad << std::endl;
     DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
-    // 每个元素都必须被写过（残留毒值即"没写"）
+    // 每个真实元素都必须被写过（残留毒值即"没写"）
     DEBUG_EXPECT_EQ(poison_left, static_cast<size_t>(0));
+    // 越界写窗口必须一字未动（I1：原用例对 over-write 是盲的）
+    DEBUG_EXPECT_EQ(poison_pad, k_pad);
+    DEBUG_EXPECT_FLOAT_EQ(got[n], k_poison, 0.0f);          // 首字节：`i > n` 的误写靶点
+    DEBUG_EXPECT_FLOAT_EQ(got[alloc - 1], k_poison, 0.0f);  // 尾字节：整段越界写的靶点
     // 尾部元素单独点名：边界保护 off-by-one 只会漏掉尾部，逐元素循环失败时不便定位
     DEBUG_EXPECT_FLOAT_EQ(got[n - 1], expect[n - 1], k_diff_threshold);
     DEBUG_EXPECT_FLOAT_EQ(got[0], expect[0], k_diff_threshold);
@@ -412,6 +449,38 @@ DEBUG_TEST_F(gpu_elementwise_add_fixture, add_cpu_contract_and_gradients) {
                 DEBUG_EXPECT_FLOAT_EQ(b2.value()[1].data()[i], grad.data()[i], k_diff_threshold);
             }
         }
+    }
+}
+
+// ── 用例 5b：单输入的设备入口必须硬失败（I2：不得静默退化为 sanitize(a)） ──
+// ElementwiseAddOperator 是**多输入算子**（恰好 2 个输入）。若只 override forward_multi_device
+// 而不 override 单输入的 forward_device，OperatorBase 的默认实现会把单输入退化为
+// forward(in.cpu) —— 而本算子的单输入 forward 语义是"逐元素 sanitize"，于是产出
+// **形状对、值错、success、无日志**的结果，把路由失误变成难查的错值。
+// 该用例只看"是否显式失败"这一契约，不依赖 GPU 上下文，故不设 ctx.available() 跳过保护。
+DEBUG_TEST_F(gpu_elementwise_add_fixture, single_input_device_entry_fails) {
+    operators::ElementwiseAddOperator op;
+    op.set_compute_device(compute::compute_device::RHI);  // 即便设备=RHI：契约校验先于一切
+
+    Tensor t({4});
+    for (size_t i = 0; i < t.size(); ++i) t.data()[i] = static_cast<float>(i) + 0.25f;
+
+    // 单输入设备入口 → 必须失败（而不是静默返回 sanitize(a)）
+    auto single = op.forward_device(gpu::ComputeInput::from_cpu(t, LayoutKind::image));
+    DEBUG_EXPECT_FALSE(single.ok());
+    if (!single.ok()) {
+        std::cout << "[ElementwiseAdd 单输入设备入口] 显式失败: " << single.message() << std::endl;
+    }
+
+    // 对照：同样的数据经多输入设备入口（恰好 2 个输入）即可正常产出
+    std::vector<gpu::ComputeInput> two = {
+        gpu::ComputeInput::from_cpu(t, LayoutKind::image),
+        gpu::ComputeInput::from_cpu(t, LayoutKind::image)
+    };
+    auto pair = op.forward_multi_device(two);
+    DEBUG_EXPECT_TRUE(pair.ok());
+    if (pair.ok()) {
+        DEBUG_EXPECT_TRUE(pair.value().has_cpu() || pair.value().has_gpu());
     }
 }
 

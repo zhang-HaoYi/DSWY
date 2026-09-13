@@ -4,6 +4,8 @@
 // - ChannelSlice(GPU) 与 CPU 切片结果一致（含 batch>1、偏移非零）
 // - 【C1 硬化·确定性】目标缓冲预先填满毒值后调度：整缓冲逐元素断言，含 [0, dst_off) 必须为 0
 //   （GPU 新分配缓冲内容未定义，若 shader 只写切片区间则该区残留毒值 → 立即失败）
+//   **并额外多分配 64 个元素作"越界写检测窗口"**：[total, total+64) 必须仍为毒值，
+//   以揭盖边界守卫写错方向（`gid >= total` 误写 `gid > total`）的 over-write（I1）
 //   GL 与 DX12（原生 HLSL）各跑一次，保证两套 shader 都被确定性覆盖
 // - backward 输出宽度 = 前向输入通道数（切片不达尾部时 ≠ src_off+count）
 // - backward 未执行过前向 → 显式失败（I2 修复：不再静默退化为宽度 src_off+count）
@@ -35,6 +37,9 @@ using namespace AI::neural_network;
 static constexpr float k_diff_threshold = 1e-6f;
 // 毒值：与任何真实数据/零都不同，便于"未写入区残留脏值"一眼可辨
 static constexpr float k_poison = 777.0f;
+// 越界写（over-write）检测窗口：目标缓冲比实际元素数多出 k_pad 个元素（见
+// check_shader_covers_whole_dst 注释）。与 test_gpu_elementwise_add.cpp 保持同一写法。
+static constexpr size_t k_pad = 64;
 
 // 两个后端各一套夹具（fixture 决定后端；ctx.initialize 已初始化时为 no-op）
 class gpu_channel_slice_fixture : public debug::test::test_fixture {
@@ -169,11 +174,25 @@ DEBUG_TEST_F(gpu_channel_slice_fixture, slice_gpu_vs_cpu_with_offset) {
 // 说明：与算子共用同一份 shader 源码与 push constant 契约，但目标缓冲由测试持有并预脏，
 // 因此零断言是**确定性**的（算子自身的输出缓冲在算子内部新分配，调用方无法预置毒值，
 // 故"预脏目标缓冲"这类断言只能在 shader 级做；算子级由 CPU/GPU 对拍 + 前缀逐元素断言覆盖）。
+//
+// 【目标缓冲额外 padding k_pad 个元素（I1 修复：补上"越界写"方向的盲区）】
+// 只断言 [0, total) 对**越界写（over-write）**方向是盲的：本 shader 的边界守卫是
+// `gid >= total`，若写成 `gid > total`，线程 gid == total 会去写 dst[total] —— 那恰好越过
+// "恰好 total 个元素"的缓冲末尾；而 D3D12 会**丢弃**越界 UAV 写、GL 会把越界 SSBO 写
+// **clamp** 掉，于是 [0, total) 上的全部断言（max_diff / 未写入区为 0）仍然全绿。
+// 故把目标缓冲**分配为 total + k_pad 个元素**且全部预填毒值，而 push_constants 里的 total
+// 仍是**真实的 total**（shader 只应写 [0, total)）：这样 dst[total] 落进 padding 区，从 API
+// 视角看是合法写入（GL 用 glBindBufferBase 绑整块缓冲、DX12 的 UAV NumElements = 字节数/4），
+// 越界写因此**可观测**。断言分两段：
+//   ① [0, total)       ：逐元素与 CPU 期望一致（揭盖 under-write / 未写入区未清零）
+//   ② [total, total+k_pad) ：逐元素必须**仍为毒值 k_poison**（揭盖 over-write）
+// 与 test_gpu_elementwise_add.cpp 的 check_shader_covers_whole_buffer 保持同一写法。
 static void check_shader_covers_whole_dst(compute::compute_context& ctx, const char* tag) {
     const size_t B = 2, C_src = 6, C_dst = 4, H = 2, W = 2, HW = H * W;
     const size_t src_off = 2, dst_off = 1, count = 3;
     const size_t src_elems = B * C_src * HW;
-    const size_t total = B * C_dst * HW;  // 目标缓冲全量（线程数 = 此值）
+    const size_t total = B * C_dst * HW;  // 目标缓冲的真实元素数（线程数 = 此值）
+    const size_t alloc = total + k_pad;   // 实际分配量（多出越界写检测窗口）
 
     auto in = make_seq({B, C_src, H, W});
     // CPU 期望：切片区拷贝，其余（含 [0, dst_off)）为 0
@@ -196,21 +215,23 @@ static void check_shader_covers_whole_dst(compute::compute_context& ctx, const c
     src_g.set_host(in.values(), LayoutKind::image);
     DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(src_g));
 
-    if (!ctx.allocate_gpu_tensor(dst_g, total, LayoutKind::image)) {
+    // 目标缓冲刻意多分配 k_pad 个元素：真实元素区 [0, total) + 越界写检测窗口 [total, total+k_pad)
+    if (!ctx.allocate_gpu_tensor(dst_g, alloc, LayoutKind::image)) {
         DEBUG_EXPECT_TRUE(false);
         return;
     }
-    dst_g.set_host(std::vector<float>(total, k_poison), LayoutKind::image);
+    dst_g.set_host(std::vector<float>(alloc, k_poison), LayoutKind::image);
     DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(dst_g));
 
-    // 前提确认：调度前目标缓冲确实全是毒值（"确定性"的立足点）
+    // 前提确认：调度前目标缓冲确实全是毒值（"确定性"的立足点，含 padding 窗口）
     {
         gpu::GpuTensor probe = dst_g.share_buffer();
         DEBUG_EXPECT_TRUE(ctx.download_from_gpu(probe));
         size_t dirty = 0;
         for (float v : probe.host_data()) if (v == k_poison) ++dirty;
-        std::cout << "[" << tag << "] 调度前毒值命中 " << dirty << "/" << total << std::endl;
-        DEBUG_EXPECT_EQ(dirty, total);
+        std::cout << "[" << tag << "] 调度前毒值命中 " << dirty << "/" << alloc << "（含 padding "
+                  << k_pad << "）" << std::endl;
+        DEBUG_EXPECT_EQ(dirty, alloc);
     }
 
     // 直接以算子同源的 shader + push constant 契约调度（目标缓冲归测试所有 → 零断言确定有效）
@@ -242,14 +263,25 @@ static void check_shader_covers_whole_dst(compute::compute_context& ctx, const c
 
     DEBUG_EXPECT_TRUE(ctx.download_from_gpu(dst_g));
     auto& got = dst_g.host_data();
-    DEBUG_EXPECT_EQ(got.size(), total);
+    DEBUG_EXPECT_EQ(got.size(), alloc);
     float max_diff = 0.0f;
     const size_t n = std::min(got.size(), expect.size());
     for (size_t i = 0; i < n; ++i) {
         max_diff = std::max(max_diff, std::fabs(got[i] - expect[i]));
     }
-    std::cout << "[" << tag << "] max_diff=" << max_diff << std::endl;
+    // ② 越界写检测窗口 [total, total+k_pad)：每一个元素都必须**仍是毒值**（揭盖 over-write）
+    //    —— 守卫写成 `gid > total` 时线程 gid == total 会写 dst[total]，在此变红。
+    size_t poison_pad = 0;
+    for (size_t i = total; i < alloc; ++i) {
+        if (got[i] == k_poison) ++poison_pad;
+        DEBUG_EXPECT_FLOAT_EQ(got[i], k_poison, 0.0f);
+    }
+    std::cout << "[" << tag << "] max_diff=" << max_diff << "；越界写窗口 [" << total << "," << alloc
+              << ") 保留毒值 " << poison_pad << "/" << k_pad << std::endl;
     DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
+    DEBUG_EXPECT_EQ(poison_pad, k_pad);
+    DEBUG_EXPECT_FLOAT_EQ(got[total], k_poison, 0.0f);         // 首字节：`gid > total` 的误写靶点
+    DEBUG_EXPECT_FLOAT_EQ(got[alloc - 1], k_poison, 0.0f);     // 尾字节（I1：原用例对 over-write 是盲的）
     // 未写入区逐元素为 0（若为毒值则直接暴露 C1）
     for (size_t b = 0; b < B; ++b) {
         for (size_t c = 0; c < dst_off; ++c) {
@@ -274,6 +306,10 @@ DEBUG_TEST_F(gpu_channel_slice_fixture, shader_zerofills_unwritten_dst_channels)
 // 若退化为"区间外写 0"（即误用整缓冲覆盖 shader），区间外会变成 0 而不是毒值 777 → 必失败。
 // 目标缓冲由测试持有并预置毒值，故断言是确定性的（不依赖分配器是否复用脏存储）。
 static void check_copy_into_preserves_outside(compute::compute_context& ctx, const char* tag) {
+    // 【已知覆盖局限·I1】此处**不宜**用"目标缓冲加 padding"法检测越界写：copy_into_gpu 内部
+    // 用 `C_dst = dst.element_count() / (batch * hw)` 反推目标通道数（channel_slice_operator.cpp:257），
+    // 一旦把 dst 缓冲加大，反推出的 C_dst 就错了，用例会变成无意义的。故本 helper 只覆盖
+    // "保留区不被覆盖"（写入语义），不覆盖"越界写"方向（该方向由 check_shader_covers_whole_dst 覆盖）。
     const size_t B = 2, C_src = 6, C_dst = 6, H = 2, W = 2, HW = H * W;
     const size_t src_off = 2, dst_off = 1, count = 2;
     const size_t src_elems = B * C_src * HW;
