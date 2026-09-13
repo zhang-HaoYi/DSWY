@@ -35,7 +35,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1173,7 +1175,13 @@ int main(int argc, char* argv[]) {
     cam_btn->set_text_color(color::from_hex(0x8888AA));
 
     // 设备列表按钮（预建 6 个，按扫描结果显示/隐藏与命名）
-    std::vector<int> cam_devices;                       // 扫描到的设备 ID
+    // 设备号缓存：首次点击摄像机按钮时后台扫描，之后直接展示缓存，
+    // 由列表中的「刷新」按钮触发重新扫描
+    std::vector<int> cam_devices;                       // 扫描到的设备 ID（缓存）
+    std::mutex cam_devices_mtx;                         // 扫描线程写 / 主线程读 保护
+    std::atomic<bool> cam_scan_running{false};          // 后台扫描进行中（主循环轮询驱动动画）
+    std::atomic<bool> cam_scan_done{false};             // 后台扫描已完成（结果已写入 cam_devices）
+    bool cam_scanned_once = false;                      // 是否已建立过缓存
     std::vector<control::button*> cam_dev_btns;
     for (int i = 0; i < 6; ++i) {
         auto* b = sc.add_control_model<control::button>();
@@ -1192,24 +1200,26 @@ int main(int argc, char* argv[]) {
     cam_view->set_title("摄像机预览");
     cam_view->set_visible(false);
 
+    // 「刷新」按钮：重新扫描设备（避免每次点击都阻塞式扫描）
+    control::button* cam_refresh_btn = sc.add_control_model<control::button>();
+    cam_refresh_btn->set_text("刷新");
+    cam_refresh_btn->set_font_size(13);
+    cam_refresh_btn->set_normal_bg(color::from_hex(0x16162A));
+    cam_refresh_btn->set_hover_bg(color::from_hex(0x2A3A5A));
+    cam_refresh_btn->set_press_bg(color::from_hex(0x12122A));
+    cam_refresh_btn->set_border_color(color::from_hex(0x334466));
+    cam_refresh_btn->set_border_width(1);
+    cam_refresh_btn->set_text_color(color::from_hex(0xAABBCC));
+    cam_refresh_btn->set_visible(false);
+
     // 相机状态（主循环使用；采集在 RGB_Camera 内部线程）
     std::unique_ptr<CV::RGB_Camera> cam;
     int cam_index = -1;
     cv::Mat cam_frame_bgr, cam_frame_rgb;
 
-    // 摄像机按钮：扫描设备（探测 VideoCapture 0~5），展开/收起设备列表
-    cam_btn->on_click([&cam_devices, cam_dev_btns, cam_btn]() {
-        bool open = cam_dev_btns[0] && cam_dev_btns[0]->is_visible();
-        if (open) {
-            for (auto* b : cam_dev_btns) b->set_visible(false);
-            return;
-        }
-        cam_devices.clear();
-        for (int i = 0; i < 6; ++i) {
-            cv::VideoCapture probe(i);
-            if (probe.isOpened()) cam_devices.push_back(i);
-            probe.release();
-        }
+    // 按扫描结果填充设备列表按钮（主线程调用，读 cam_devices 缓存）
+    auto apply_cam_devices = [&cam_devices, &cam_devices_mtx, cam_dev_btns]() {
+        std::lock_guard<std::mutex> lk(cam_devices_mtx);
         for (size_t j = 0; j < cam_dev_btns.size(); ++j) {
             if (j < cam_devices.size()) {
                 cam_dev_btns[j]->set_text("摄像头 " + std::to_string(cam_devices[j]));
@@ -1218,16 +1228,66 @@ int main(int argc, char* argv[]) {
                 cam_dev_btns[j]->set_visible(false);
             }
         }
-        if (cam_devices.empty()) cam_btn->set_text("无设备");
-        else cam_btn->set_text("摄像机");
+        return !cam_devices.empty();
+    };
+
+    // 启动后台扫描：立即展开列表区域（不阻塞 UI），扫描任务投递到线程池，
+    // 完成后由主循环轮询 cam_scan_done 应用结果
+    auto start_cam_scan = [&cam_devices, &cam_devices_mtx, &cam_scan_running,
+                           &cam_scan_done, cam_dev_btns, cam_refresh_btn, cam_btn]() {
+        cam_scan_running = true;
+        cam_scan_done = false;
+        cam_btn->set_text("扫描中...");                  // 前台占位（主循环继续驱动动画）
+        for (auto* b : cam_dev_btns) b->set_visible(false);   // 扫描期间隐藏旧列表
+        cam_refresh_btn->set_visible(false);
+        thread::get_pool().submit([&cam_devices, &cam_devices_mtx, &cam_scan_done]() {
+            std::vector<int> found;                      // 探测 VideoCapture 0~5
+            for (int i = 0; i < 6; ++i) {
+                cv::VideoCapture probe(i);
+                if (probe.isOpened()) found.push_back(i);
+                probe.release();
+            }
+            {
+                std::lock_guard<std::mutex> lk(cam_devices_mtx);
+                cam_devices = std::move(found);
+            }
+            cam_scan_done = true;                        // 主循环轮询到后应用结果
+        });
+    };
+
+    // 摄像机按钮：展开/收起设备列表（首次点击触发后台扫描，之后直接展示缓存）
+    cam_btn->on_click([&cam_scanned_once, &start_cam_scan, &apply_cam_devices,
+                       cam_dev_btns, cam_refresh_btn, cam_btn]() {
+        bool open = cam_dev_btns[0] && cam_dev_btns[0]->is_visible();
+        if (open) {                                      // 已展开 → 收起
+            for (auto* b : cam_dev_btns) b->set_visible(false);
+            cam_refresh_btn->set_visible(false);
+            return;
+        }
+        cam_refresh_btn->set_visible(true);
+        if (cam_scanned_once) {                          // 有缓存 → 直接展示
+            bool has = apply_cam_devices();
+            cam_btn->set_text(has ? "摄像机" : "无设备");
+        } else {                                         // 无缓存 → 后台扫描
+            start_cam_scan();
+        }
+    });
+
+    // 刷新按钮：重新后台扫描设备
+    cam_refresh_btn->on_click([&start_cam_scan]() {
+        start_cam_scan();
     });
 
     // 设备按钮：打开对应相机并拉起预览弹窗
     for (size_t j = 0; j < cam_dev_btns.size(); ++j) {
-        cam_dev_btns[j]->on_click([&cam, &cam_index, &cam_devices, cam_dev_btns,
+        cam_dev_btns[j]->on_click([&cam, &cam_index, &cam_devices, &cam_devices_mtx, cam_dev_btns,
                                    cam_view, j]() {
             if (j >= cam_devices.size()) return;
-            int dev = cam_devices[j];
+            int dev;
+            {
+                std::lock_guard<std::mutex> lk(cam_devices_mtx);
+                dev = cam_devices[j];
+            }
             if (cam) { cam->stop(); cam.reset(); }
             cam = std::make_unique<CV::RGB_Camera>();
             if (!cam->init(dev, 30, false)) {
@@ -1254,12 +1314,13 @@ int main(int argc, char* argv[]) {
 
     // UI 命中谓词：指针落在任一原生控件上 → 左键不触发护盾阵
     painter.set_ui_hit_test([sword_slider, count_label, rainbow_btn, picker_btn, picker,
-                             cam_btn, cam_dev_btns, cam_view](int x, int y) {
+                             cam_btn, cam_refresh_btn, cam_dev_btns, cam_view](int x, int y) {
         auto hit = [x, y](const control::control_base* c) {
             return c && c->is_visible() && c->hit_test(x, y);
         };
         if (hit(sword_slider) || hit(count_label) || hit(rainbow_btn) ||
-            hit(picker_btn) || hit(picker) || hit(cam_btn) || hit(cam_view)) {
+            hit(picker_btn) || hit(picker) || hit(cam_btn) ||
+            hit(cam_refresh_btn) || hit(cam_view)) {
             return true;
         }
         for (auto* b : cam_dev_btns) {
@@ -1280,8 +1341,9 @@ int main(int argc, char* argv[]) {
         count_label->set_bounds(rect(w - 230, bottom - 80, 200, 20));
         rainbow_btn->set_bounds(rect(14, bottom - 50, 100, 32));
         picker_btn->set_bounds(rect(14, bottom - 90, 100, 32));
-        // 摄像机：按钮在提示文字下方，设备列表纵向展开，预览弹窗居中偏上
+        // 摄像机：按钮在提示文字下方，「刷新」同行右侧，设备列表纵向展开，预览弹窗居中偏上
         cam_btn->set_bounds(rect(14, titlebar_h + 64, 100, 32));
+        cam_refresh_btn->set_bounds(rect(120, titlebar_h + 64, 60, 32));
         for (size_t j = 0; j < cam_dev_btns.size(); ++j) {
             cam_dev_btns[j]->set_bounds(rect(14, titlebar_h + 100 + static_cast<int>(j) * 36, 140, 32));
         }
@@ -1377,6 +1439,27 @@ int main(int argc, char* argv[]) {
                 cv::cvtColor(cam_frame_bgr, cam_frame_rgb, cv::COLOR_BGR2RGB);
                 cam_view->set_image_rgb(cam_frame_rgb.data,
                                         cam_frame_rgb.cols, cam_frame_rgb.rows);
+            }
+        }
+
+        // 后台设备扫描轮询：进行中驱动按钮文字转圈动画；完成后应用结果（不阻塞 UI）
+        if (cam_scan_running) {
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const char* dots[4] = {"扫描中", "扫描中.", "扫描中..", "扫描中..."};
+            cam_btn->set_text(dots[(ms / 300) % 4]);     // 每 300ms 依次增长
+            if (cam_scan_done) {
+                cam_scan_running = false;
+                cam_scanned_once = true;                 // 建立缓存
+                bool has = apply_cam_devices();
+                cam_btn->set_text(has ? "摄像机" : "无设备");
+                cam_refresh_btn->set_visible(true);      // 扫描完成恢复刷新按钮
+                if (has) {
+                    print(MES::_inf, "<大庚剑阵> 摄像机扫描完成，共 ",
+                          cam_devices.size(), " 个设备");
+                } else {
+                    print(MES::_war, "<大庚剑阵> 摄像机扫描完成，未发现设备");
+                }
             }
         }
 

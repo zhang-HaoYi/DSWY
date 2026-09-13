@@ -18,6 +18,7 @@
 - **canvas 默认不消费鼠标事件**（`include/UI/Window/control/canvas.h`）：canvas 是被动绘制面，避免整块画布吞掉点击遮挡同 scene 其他控件；交互需求仍走 `set_on_event` 自行消费
 - **标题栏按钮符号加宽**（—/□/× 线宽 2→3、尺寸加大）：GL 后端下 1~2px 图元因半像素对齐丢失（见反模式 23）
 - **examples/大庚剑阵 原生控件重做**：HUD 全部改用原生 label/button/slider/color_picker（手绘 overlay 层删除）；动画本体保留 canvas 模式 B（`sw_framebuffer`）；新增「摄像机」按钮——扫描设备（VideoCapture 0~5 探测）→ 设备列表 → `CV::RGB_Camera` 采集（线程池驱动）→ `image_popup` 实时预览（BGR→RGB）；CMake 新增 `mylib_CV_frame` 依赖
+- **examples/大庚剑阵 摄像机扫描异步化**：设备扫描投递线程池后台执行，点击「摄像机」立即展开列表区域不阻塞 UI，主循环轮询完成标志并驱动「扫描中...」转圈动画；扫描结果缓存（`cam_devices` + 互斥保护），设备列表新增「刷新」按钮触发重新扫描
 - ✅ **验证**：示例编译通过、运行 5 秒无崩溃；控件点击/拖动/悬浮链路经合成事件诊断程序与真机验证
 
 ---
