@@ -44,6 +44,10 @@ public:
     // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
     bool sync_cpu_backward_cache_from_gpu() override;
 
+    // GPU 张量反向（dX 不出 GPU）
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
+        const gpu::GpuTensor& grad_output) override;
+
 protected:
     // GpuOperator 核接口（在 .cpp 实现）
     bool gpu_kernel_supported() const override;

@@ -560,24 +560,28 @@ mylib::result<gpu::ComputeOutput> BatchNormOperator::forward_device(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
-// GPU backward：使用 batchnorm_backward shader
-mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_output) {
-    print(MES::_log, "<BatchNorm> [DIAG] entering backward_gpu_impl");
+// GPU 张量反向核（dX 不出 GPU）：dy 已在 GPU，复用前向驻留的 batch 统计/x̂（零重传）；
+// gamma/beta 梯度仍在核内下载并累积到 Parameter
+mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
+    const gpu::GpuTensor& grad_output) {
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+    if (!grad_output.has_gpu_buffer() || grad_output.element_count() == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "backward_gpu_tensor: grad_output 无有效 GPU 缓冲");
     }
 
     size_t C = num_features_;
-    size_t EC = grad_output.size();
+    size_t EC = grad_output.element_count();
     // spatial = H*W（每样本每通道的空间维）；batch 由 shader 按 EC/(C*S) 反推
     size_t spatial = EC / C;   // 默认退化为 B=1
-    if (grad_output.ndim() == 4) {
-        spatial = grad_output.dim(2) * grad_output.dim(3);
+    if (grad_output.has_shape() && grad_output.shape().size() == 4) {
+        spatial = grad_output.shape()[2] * grad_output.shape()[3];
     }
 
-    // 上传所有需要的缓冲
     auto upload = [&](gpu::GpuTensor& gt, const core::aligned_vector<float>& v) -> bool {
         if (!ctx.allocate_gpu_tensor(gt, v.size(), LayoutKind::image)) return false;
         gt.set_host(v, LayoutKind::image);
@@ -598,14 +602,14 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
         gpu_stats_var_.has_gpu_buffer();
     if (!resident_ok && (cached_batch_mean_.size() != C || cached_batch_var_.size() != C)) {
         // GPU 前向未产生 batch 统计（如未走 GPU 前向），回退 CPU backward
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable, "BN backward：缺少 GPU 前向 batch 统计，回退 CPU");
     }
-    // grad_output 与 gamma 每次反向必须上传（外部输入）
-    gpu::GpuTensor gpu_dy, gpu_gamma;
-    if (!upload_tensor(gpu_dy, grad_output) ||
-        !upload(gpu_gamma, gamma_.value().values())) {
-        return mylib::result<Tensor>::failure(
+    // dy 来自入参（已在 GPU，零传输）；gamma 是外部输入，每次反向仍需上传
+    gpu::GpuTensor gpu_dy = grad_output.share_buffer();
+    gpu::GpuTensor gpu_gamma;
+    if (!upload(gpu_gamma, gamma_.value().values())) {
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward GPU 上传失败");
     }
 
@@ -620,7 +624,7 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
         gpu::GpuTensor tmp_x, tmp_mean, tmp_var;
         if (!upload_tensor(tmp_x, cached_xhat_) ||
             !upload(tmp_mean, cached_batch_mean_) || !upload(tmp_var, cached_batch_var_)) {
-            return mylib::result<Tensor>::failure(
+            return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error, "backward GPU 上传失败");
         }
         gpu_x = std::move(tmp_x);
@@ -633,9 +637,10 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
     if (!ctx.allocate_gpu_tensor(gpu_dx, EC, LayoutKind::image) ||
         !ctx.allocate_gpu_tensor(gpu_dgamma, C, LayoutKind::image) ||
         !ctx.allocate_gpu_tensor(gpu_dbeta, C, LayoutKind::image)) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward GPU 输出分配失败");
     }
+    if (grad_output.has_shape()) gpu_dx.set_shape(grad_output.shape());
 
     auto* disp = ctx.dispatcher();
     uint32_t eps_bits;
@@ -663,7 +668,7 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
         {7, rhi::descriptor_type::storage_buffer, 1, 0}
     };
     if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward BN 着色器设置失败");
     }
     disp->bind_buffer(0, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
@@ -677,13 +682,13 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
 
     auto dr = disp->dispatch_global(static_cast<uint32_t>(C), 1, 1);
     if (!dr.success) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward BN 调度失败: " + dr.error_message);
     }
 
-    // 下载 grad_gamma/grad_beta，累积到 Parameter
+    // 参数梯度仍在核内下载并累积到 Parameter（dX 不出 GPU 不等于省掉它们）
     if (!ctx.download_from_gpu(gpu_dgamma) || !ctx.download_from_gpu(gpu_dbeta)) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward GPU 下载梯度失败");
     }
     core::aligned_vector<float> dg_vec(gpu_dgamma.host_data().begin(), gpu_dgamma.host_data().end());
@@ -691,13 +696,42 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
     gamma_.add_grad_inplace(dg_vec);
     beta_.add_grad_inplace(db_vec);
 
-    // 下载 grad_input
-    if (!ctx.download_from_gpu(gpu_dx)) {
+    // dX 不下载：直接返回 GPU 缓冲
+    return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
+}
+
+// GPU backward（CPU 梯度通道）：上传 dy → 调 GPU 张量反向核 → 下载 dX
+mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_output) {
+    print(MES::_log, "<BatchNorm> [DIAG] entering backward_gpu_impl");
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
         return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU 下载 grad_input 失败");
+            mylib::error_code::unavailable, "GPU 上下文不可用");
     }
-    Tensor result(grad_output.shape());
-    std::copy(gpu_dx.host_data().begin(), gpu_dx.host_data().end(), result.data());
+    gpu::GpuTensor gpu_dy;
+    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    gpu_dy.set_host(grad_output.values(), LayoutKind::image);
+    if (grad_output.ndim() > 0) gpu_dy.set_shape(grad_output.shape());
+    if (!ctx.upload_to_gpu(gpu_dy)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "BN backward GPU 上传失败");
+    }
+
+    auto dx = backward_gpu_tensor(gpu_dy);
+    if (!dx.ok()) {
+        return mylib::result<Tensor>::failure(dx.error(), dx.message());
+    }
+    gpu::GpuTensor dl = dx.value().share_buffer();
+    if (!ctx.download_from_gpu(dl)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "BN backward GPU 下载 grad_input 失败");
+    }
+    Tensor result(grad_output.ndim() > 0 ? grad_output.shape()
+                                        : std::vector<size_t>{dl.host_data().size()});
+    std::copy(dl.host_data().begin(), dl.host_data().end(), result.data());
     return mylib::result<Tensor>::success(std::move(result));
 }
 

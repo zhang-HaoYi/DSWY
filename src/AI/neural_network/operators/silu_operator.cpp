@@ -204,40 +204,32 @@ bool SiluOperator::sync_cpu_backward_cache_from_gpu() {
     return true;
 }
 
-// GPU 反向：dX = dY * (sig + x*sig*(1-sig))
-mylib::result<Tensor> SiluOperator::backward_gpu_impl(const Tensor& grad_output) {
-    print(MES::_log, "<Silu> [DIAG] entering backward_gpu_impl");
+// GPU 张量反向核（dX 不出 GPU）：复用前向的 GPU 输入缓存做零重传
+mylib::result<gpu::GpuTensor> SiluOperator::backward_gpu_tensor(
+    const gpu::GpuTensor& grad_output) {
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
-
-    size_t n = grad_output.size();
-    gpu::GpuTensor gpu_x, gpu_dy, gpu_dx;
-    if (!ctx.allocate_gpu_tensor(gpu_x, n, LayoutKind::image) ||
-        !ctx.allocate_gpu_tensor(gpu_dy, n, LayoutKind::image) ||
-        !ctx.allocate_gpu_tensor(gpu_dx, n, LayoutKind::image)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU 缓冲分配失败");
+    const size_t n = grad_output.element_count();
+    if (n == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "SiLU backward: 梯度为空");
     }
-    gpu_dy.set_host(grad_output.values(), LayoutKind::image);
-    if (!ctx.upload_to_gpu(gpu_dy)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU 上传失败");
+    // 反向所需的输入必须来自前向的 GPU 输入缓存（零重传）；缺失则交由调用方回退 CPU
+    if (!gpu_input_cache_.has_gpu_buffer()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "SiLU backward GPU: 缺少前向 GPU 输入缓存");
     }
 
-    // 输入优先复用本算子前向的 GPU 输入缓存（零重传）；仅无 GPU 输入缓存时
-    // 才从 cached_input_ 上传一次（CPU 单设备回退场景）。
-    if (gpu_input_cache_.has_gpu_buffer()) {
-        gpu_x = gpu_input_cache_;   // 共享前向 GPU 输入 buffer，零上传
-    } else {
-        gpu_x.set_host(cached_input_.values(), LayoutKind::image);
-        if (!ctx.upload_to_gpu(gpu_x)) {
-            return mylib::result<Tensor>::failure(
-                mylib::error_code::internal_error, "backward GPU 输入上传失败");
-        }
+    gpu::GpuTensor gpu_x = gpu_input_cache_.share_buffer();
+    gpu::GpuTensor gpu_dx;
+    if (!ctx.allocate_gpu_tensor(gpu_dx, n, LayoutKind::image)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
     }
+    if (grad_output.has_shape()) gpu_dx.set_shape(grad_output.shape());
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
@@ -254,30 +246,73 @@ mylib::result<Tensor> SiluOperator::backward_gpu_impl(const Tensor& grad_output)
         {1, rhi::descriptor_type::storage_buffer, 1, 0},
         {2, rhi::descriptor_type::storage_buffer, 1, 0}
     };
-    if (!disp->set_shader(cfg)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "设置 SiLU 反向着色器失败");
-    }
-    if (!disp->create_and_bind_descriptor_set(bindings)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "创建 SiLU 反向描述符集失败");
+    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "SiLU backward 着色器设置失败");
     }
     disp->bind_buffer(0, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(1, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
+                      rhi::descriptor_type::storage_buffer);
     disp->bind_buffer(2, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
 
     auto dr = disp->dispatch_global(static_cast<uint32_t>(n), 1, 1);
     if (!dr.success) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "SiLU GPU 调度失败: " + dr.error_message);
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "SiLU backward 调度失败: " + dr.error_message);
     }
-    if (!ctx.download_from_gpu(gpu_dx)) {
+    // dX 不下载：直接返回 GPU 缓冲
+    return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
+}
+
+// GPU backward（CPU 梯度通道）：上传 dy → 调 GPU 张量反向核 → 下载 dX
+mylib::result<Tensor> SiluOperator::backward_gpu_impl(const Tensor& grad_output) {
+    print(MES::_log, "<Silu> [DIAG] entering backward_gpu_impl");
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
         return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU 下载失败");
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+    gpu::GpuTensor gpu_dy;
+    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    gpu_dy.set_host(grad_output.values(), LayoutKind::image);
+    if (grad_output.ndim() > 0) gpu_dy.set_shape(grad_output.shape());
+    if (!ctx.upload_to_gpu(gpu_dy)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "SiLU backward GPU 上传失败");
     }
 
-    Tensor result(grad_output.shape());
-    std::copy(gpu_dx.host_data().begin(), gpu_dx.host_data().end(), result.data());
+    // 本通道的输入可能来自 CPU 前向（cached_input_ 有值而 gpu_input_cache_ 为空）：
+    // 这里补一次上传，保持旧通道原有的可用性（GPU 张量反向核本身要求缓存已驻留）
+    if (!gpu_input_cache_.has_gpu_buffer() && cached_input_.size() > 0) {
+        gpu::GpuTensor gpu_x;
+        if (!ctx.allocate_gpu_tensor(gpu_x, cached_input_.size(), LayoutKind::image)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        gpu_x.set_host(cached_input_.values(), LayoutKind::image);
+        if (cached_input_.ndim() > 0) gpu_x.set_shape(cached_input_.shape());
+        if (!ctx.upload_to_gpu(gpu_x)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, "SiLU backward GPU 输入上传失败");
+        }
+        gpu_input_cache_ = gpu_x;
+    }
+
+    auto dx = backward_gpu_tensor(gpu_dy);
+    if (!dx.ok()) {
+        return mylib::result<Tensor>::failure(dx.error(), dx.message());
+    }
+    gpu::GpuTensor dl = dx.value().share_buffer();
+    if (!ctx.download_from_gpu(dl)) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "SiLU backward GPU 下载 grad_input 失败");
+    }
+    Tensor result(grad_output.ndim() > 0 ? grad_output.shape()
+                                        : std::vector<size_t>{dl.host_data().size()});
+    std::copy(dl.host_data().begin(), dl.host_data().end(), result.data());
     return mylib::result<Tensor>::success(std::move(result));
 }
 

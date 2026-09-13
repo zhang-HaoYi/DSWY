@@ -88,6 +88,10 @@ public:
     // 在缓存意外为空时从 gpu_input_cache_ 下载原始输入并重建反向缓存。
     bool sync_cpu_backward_cache_from_gpu() override;
 
+    // GPU 张量反向（dX 不出 GPU）；gamma/beta 梯度仍在核内下载累积
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
+        const gpu::GpuTensor& grad_output) override;
+
 protected:
     bool gpu_kernel_supported() const override;
     mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;

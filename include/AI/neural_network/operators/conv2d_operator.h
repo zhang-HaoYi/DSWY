@@ -61,6 +61,10 @@ public:
     // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
     bool sync_cpu_backward_cache_from_gpu() override;
 
+    // GPU 张量反向（dX 不出 GPU）；参数梯度仍在核内下载并累积到 Parameter
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
+        const gpu::GpuTensor& grad_output) override;
+
     // 置脏 GPU 权重驻留缓存（权重被绕过 Parameter::dec_inplace 直接改写后调用）
     void invalidate_gpu_param_cache() { gpu_params_valid_ = false; }
 

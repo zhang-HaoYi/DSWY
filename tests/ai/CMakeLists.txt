@@ -612,4 +612,5 @@ add_custom_target(test_ai DEPENDS
     test_dag_adaptive_slicing
     test_gpu_channel_slice
     test_gpu_elementwise_add
+    test_gpu_backward_tensor
 )

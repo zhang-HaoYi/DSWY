@@ -109,6 +109,18 @@ public:
         return backward_gpu_impl(grad_output);
     }
 
+    // ── backward GPU 张量入口（与 run_gpu_backward 并存，职责分离）──
+    // grad_output 已在 GPU 上时使用：全程不出 GPU，返回 GPU 上的 dX。
+    // 参数梯度（权重/偏置/BN 的 gamma,beta）仍在核内下载并累积到 Parameter。
+    // 反向所需的输入只能来自前向的 gpu_input_cache_（零重传）；缺失时由子类返回
+    // unavailable，交由调用方回退 CPU。
+    // 默认不实现 → 调用方回退 CPU 路径。
+    // （不复用 run_gpu_backward：它绑定 CPU 张量边界，走它会强制一次上传+下载）
+    virtual mylib::result<GpuTensor> backward_gpu_tensor(const GpuTensor& /*grad_output*/) {
+        return mylib::result<GpuTensor>::failure(
+            mylib::error_code::unavailable, "算子无 GPU 张量反向实现");
+    }
+
 protected:
     // 子类是否提供 GPU 核
     virtual bool gpu_kernel_supported() const { return false; }

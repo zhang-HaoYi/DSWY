@@ -787,3 +787,23 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_elementwise_add PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_elementwise_add COMMAND test_gpu_elementwise_add)
+
+# ------------------------------------------------------------------------------
+# GpuOperator::backward_gpu_tensor（GPU 张量反向，dX 不出 GPU）对拍测试
+# 覆盖 conv2d / batch_norm / silu 三个叶子算子，GL 与 DX12 双夹具
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_backward_tensor
+    SOURCES test_gpu_backward_tensor.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_backward_tensor PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_backward_tensor PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_backward_tensor PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_backward_tensor COMMAND test_gpu_backward_tensor)
