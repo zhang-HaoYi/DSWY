@@ -629,6 +629,25 @@ target_compile_options(test_gpu_cpu_benchmark PRIVATE $<$<CXX_COMPILER_ID:MSVC>:
 add_test(NAME test_gpu_cpu_benchmark COMMAND test_gpu_cpu_benchmark)
 
 # ------------------------------------------------------------------------------
+# 两端(CPU vs DX12 GPU) 基准：30轮训练(时+loss) + 30轮推理(时)，真实单图数据集
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_cpu_benchmark_dx12
+    SOURCES test_gpu_cpu_benchmark_dx12.cpp
+    DEPENDS ai_neural_network debug_test parser rhi
+)
+target_link_libraries(test_gpu_cpu_benchmark_dx12 PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_cpu_benchmark_dx12 PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_cpu_benchmark_dx12 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_cpu_benchmark_dx12 COMMAND test_gpu_cpu_benchmark_dx12)
+
+# ------------------------------------------------------------------------------
 # ModelManager 测试（header-only 模型管理：ONNX/JSON 保存加载 + 列表/存在/删除/验证目录）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
