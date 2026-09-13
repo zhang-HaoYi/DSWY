@@ -139,8 +139,11 @@ inline const char* k_elementwise_silu_forward_hlsl = R"(
 RWStructuredBuffer<float> xbuf : register(u0);
 RWStructuredBuffer<float> ybuf : register(u1);
 
-cbuffer Constants {
+cbuffer SiLUForwardParams : register(b0) {
     int push_constant_1_0;  // n：元素总数
+    int push_constant_1_1;  // placeholder (alignment)
+    int push_constant_1_2;  // placeholder (alignment)
+    int push_constant_1_3;  // placeholder (alignment)
 }
 
 [numthreads(256, 1, 1)]
@@ -162,8 +165,11 @@ RWStructuredBuffer<float> xbuf  : register(u0);
 RWStructuredBuffer<float> dybuf : register(u1);
 RWStructuredBuffer<float> dxbuf : register(u2);
 
-cbuffer Constants {
+cbuffer SiLUBackwardParams : register(b0) {
     int push_constant_1_0;  // n：元素总数
+    int push_constant_1_1;  // placeholder (alignment)
+    int push_constant_1_2;  // placeholder (alignment)
+    int push_constant_1_3;  // placeholder (alignment)
 }
 
 [numthreads(256, 1, 1)]
@@ -173,6 +179,77 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     float v = xbuf[i];
     float sig = 1.0 / (1.0 + exp(-v));
     dxbuf[i] = dybuf[i] * (sig + v * sig * (1.0 - sig));
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 激活函数逐元素前向 HLSL（DX12 原生）
+// binding: u0=输入 x, u1=输出 y；push[0]=n, push[1]=act
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_elementwise_activation_hlsl = R"(
+RWStructuredBuffer<float> xbuf : register(u0);
+RWStructuredBuffer<float> ybuf : register(u1);
+
+cbuffer ActivationForwardParams : register(b0) {
+    int push_constant_1_0;  // n：元素总数
+    int push_constant_1_1;  // act：激活类型 0=ReLU 1=Sigmoid 2=Tanh 3=LeakyReLU
+    int push_constant_1_2;  // placeholder (alignment)
+    int push_constant_1_3;  // placeholder (alignment)
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint i = DTid.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = xbuf[i];
+    if (push_constant_1_1 == 0) {
+        ybuf[i] = v > 0.0 ? v : 0.0;
+    } else if (push_constant_1_1 == 1) {
+        ybuf[i] = 1.0 / (1.0 + exp(-v));
+    } else if (push_constant_1_1 == 2) {
+        ybuf[i] = tanh(v);
+    } else {
+        ybuf[i] = v > 0.0 ? v : 0.01 * v;
+    }
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 激活函数逐元素反向 HLSL（DX12 原生）：dX = dY * activation_derivative(X)
+// binding: u0=cached_input(前向输入), u1=grad_output, u2=grad_input
+// push[0]=n, push[1]=act_type
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_elementwise_activation_backward_hlsl = R"(
+RWStructuredBuffer<float> xbuf  : register(u0);
+RWStructuredBuffer<float> dybuf : register(u1);
+RWStructuredBuffer<float> dxbuf : register(u2);
+
+cbuffer ActivationBackwardParams : register(b0) {
+    int push_constant_1_0;  // n：元素总数
+    int push_constant_1_1;  // act：激活类型
+    int push_constant_1_2;  // placeholder (alignment)
+    int push_constant_1_3;  // placeholder (alignment)
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint i = DTid.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = xbuf[i];
+    float g = dybuf[i];
+    float d = 0.0;
+    if (push_constant_1_1 == 0) {
+        d = v > 0.0 ? 1.0 : 0.0;
+    } else if (push_constant_1_1 == 1) {
+        float s = 1.0 / (1.0 + exp(-v));
+        d = s * (1.0 - s);
+    } else if (push_constant_1_1 == 2) {
+        float t = tanh(v);
+        d = 1.0 - t * t;
+    } else {
+        d = v > 0.0 ? 1.0 : 0.01;
+    }
+    dxbuf[i] = g * d;
 }
 )";
 

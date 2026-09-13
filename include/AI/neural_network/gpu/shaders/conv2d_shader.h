@@ -254,4 +254,250 @@ void main() {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Conv2d Forward Direct HLSL（DX12 原生，RHI 就繁）
+// binding: u0=weight(OC,IC,K,K), u1=input(N,IC,IH,IW), u2=bias(OC), u3=output(N,OC,OH,OW)
+// push_constants: [0]=OC,[1]=IC,[2]=K,[3]=OH,[4]=OW,[5]=IH,[6]=IW,[7]=S,[8]=P,[12]=N
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_conv2d_forward_hlsl = R"(
+RWStructuredBuffer<float> Wbuf : register(u0);
+RWStructuredBuffer<float> Xbuf : register(u1);
+RWStructuredBuffer<float> bbuf : register(u2);
+RWStructuredBuffer<float> Ybuf : register(u3);
+
+cbuffer Conv2dForwardParams : register(b0) {
+    int push_constant_1_0;   // OC
+    int push_constant_1_1;   // IC
+    int push_constant_1_2;   // K
+    int push_constant_1_3;   // OH
+    int push_constant_1_4;   // OW
+    int push_constant_1_5;   // IH
+    int push_constant_1_6;   // IW
+    int push_constant_1_7;   // S (stride)
+    int push_constant_1_8;   // P (padding)
+    int push_constant_1_9;   // placeholder (alignment)
+    int push_constant_1_10;  // placeholder (alignment)
+    int push_constant_1_11;  // placeholder (alignment)
+    int push_constant_1_12;  // N (batch)
+    int push_constant_1_13;  // placeholder (alignment)
+    int push_constant_1_14;  // placeholder (alignment)
+    int push_constant_1_15;  // placeholder (alignment)
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int ox = int(DTid.x);
+    int oy = int(DTid.y);
+    int plane = int(DTid.z);
+    int N = push_constant_1_12;
+
+    int OC = push_constant_1_0;
+    int IC = push_constant_1_1;
+    int K  = push_constant_1_2;
+    int OH = push_constant_1_3;
+    int OW = push_constant_1_4;
+    int IH = push_constant_1_5;
+    int IW = push_constant_1_6;
+    int S  = push_constant_1_7;
+    int P  = push_constant_1_8;
+
+    int bidx = plane / OC;
+    int oc = plane % OC;
+
+    if (ox >= OW || oy >= OH || bidx >= N) return;
+
+    float sum = bbuf[oc];
+
+    [loop] for (int ic = 0; ic < IC; ic++) {
+        [loop] for (int ky = 0; ky < K; ky++) {
+            [loop] for (int kx = 0; kx < K; kx++) {
+                int in_y = oy * S + ky - P;
+                int in_x = ox * S + kx - P;
+                if (in_y >= 0 && in_y < IH && in_x >= 0 && in_x < IW) {
+                    sum += Xbuf[((bidx * IC + ic) * IH + in_y) * IW + in_x]
+                         * Wbuf[((oc * IC + ic) * K + ky) * K + kx];
+                }
+            }
+        }
+    }
+
+    Ybuf[((bidx * OC + oc) * OH + oy) * OW + ox] = sum;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Conv2d Backward grad_input HLSL：dx = W^T * dy（融合 col2im）
+// binding: u0=W(OC,IC,K,K), u1=G(OC,OH,OW), u2=C(IC,IH*IW)
+// push_constants: [0]=IC,[1]=OC,[2]=K,[3]=OH,[4]=OW,[5]=OC*K*K,
+//                 [6]=S,[7]=P,[8]=IH,[9]=IW,[10]=B(batch)
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_conv2d_backward_input_hlsl = R"(
+RWStructuredBuffer<float> Wbuf : register(u0);
+RWStructuredBuffer<float> Gbuf : register(u1);
+RWStructuredBuffer<float> Cbuf : register(u2);
+
+cbuffer Conv2dBackwardInputParams : register(b0) {
+    int push_constant_1_0;   // IC
+    int push_constant_1_1;   // OC
+    int push_constant_1_2;   // K
+    int push_constant_1_3;   // OH
+    int push_constant_1_4;   // OW
+    int push_constant_1_5;   // OC*K*K
+    int push_constant_1_6;   // S
+    int push_constant_1_7;   // P
+    int push_constant_1_8;   // IH
+    int push_constant_1_9;   // IW
+    int push_constant_1_10;  // B (batch)
+    int push_constant_1_11;  // placeholder (alignment)
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    int IC = push_constant_1_0;
+    int OC = push_constant_1_1;
+    int K  = push_constant_1_2;
+    int OH = push_constant_1_3;
+    int OW = push_constant_1_4;
+    int KK = push_constant_1_5;
+    int S  = push_constant_1_6;
+    int P  = push_constant_1_7;
+    int IH = push_constant_1_8;
+    int IW = push_constant_1_9;
+    int B  = push_constant_1_10;
+
+    if (int(idx) >= B * IC * IH * IW) return;
+
+    int b   = int(idx) / (IC * IH * IW);
+    int rem = int(idx) % (IC * IH * IW);
+    int ic  = rem / (IH * IW);
+    int r2  = rem % (IH * IW);
+    int ih  = r2 / IW;
+    int iw  = r2 % IW;
+
+    float sum = 0.0;
+    for (int oc = 0; oc < OC; oc++) {
+        for (int ky = 0; ky < K; ky++) {
+            for (int kx = 0; kx < K; kx++) {
+                int oh = (ih + P - ky) / S;
+                int ow = (iw + P - kx) / S;
+                if ((ih + P - ky) % S == 0 && (iw + P - kx) % S == 0 &&
+                    oh >= 0 && oh < OH && ow >= 0 && ow < OW) {
+                    float g_val = Gbuf[(b * OC + oc) * OH * OW + oh * OW + ow];
+                    float w_val = Wbuf[(oc * IC + ic) * K * K + ky * K + kx];
+                    sum += g_val * w_val;
+                }
+            }
+        }
+    }
+    Cbuf[(b * IC + ic) * IH * IW + ih * IW + iw] = sum;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Conv2d Backward grad_weights HLSL：dw = dy^T * x_im2col
+// binding: u0=G(OC,OH,OW), u1=X(IC,IH,IW), u2=dW(OC,IC*K*K)
+// push_constants: [0]=OC,[1]=IC,[2]=K,[3]=OH,[4]=OW,[5]=IC*K*K,
+//                 [6]=S,[7]=P,[8]=IH,[9]=IW,[10]=B(batch)
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_conv2d_backward_weight_hlsl = R"(
+RWStructuredBuffer<float> Gbuf : register(u0);
+RWStructuredBuffer<float> Xbuf : register(u1);
+RWStructuredBuffer<float> dWbuf : register(u2);
+
+cbuffer Conv2dBackwardWeightParams : register(b0) {
+    int push_constant_1_0;   // OC
+    int push_constant_1_1;   // IC
+    int push_constant_1_2;   // K
+    int push_constant_1_3;   // OH
+    int push_constant_1_4;   // OW
+    int push_constant_1_5;   // IC*K*K
+    int push_constant_1_6;   // S
+    int push_constant_1_7;   // P
+    int push_constant_1_8;   // IH
+    int push_constant_1_9;   // IW
+    int push_constant_1_10;  // B (batch)
+    int push_constant_1_11;  // placeholder (alignment)
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    int OC = push_constant_1_0;
+    int IC = push_constant_1_1;
+    int K  = push_constant_1_2;
+    int OH = push_constant_1_3;
+    int OW = push_constant_1_4;
+    int KK = push_constant_1_5;
+    int S  = push_constant_1_6;
+    int P  = push_constant_1_7;
+    int IH = push_constant_1_8;
+    int IW = push_constant_1_9;
+    int B  = push_constant_1_10;
+
+    if (int(idx) >= OC * KK) return;
+
+    int oc   = int(idx) / KK;
+    int k_idx = int(idx) % KK;
+    int ic   = k_idx / (K * K);
+    int r    = k_idx % (K * K);
+    int ky   = r / K;
+    int kx   = r % K;
+
+    float sum = 0.0;
+    for (int b = 0; b < B; b++) {
+        for (int oh = 0; oh < OH; oh++) {
+            for (int ow = 0; ow < OW; ow++) {
+                int ih = oh * S + ky - P;
+                int iw = ow * S + kx - P;
+                if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
+                    float g_val = Gbuf[(b * OC + oc) * OH * OW + oh * OW + ow];
+                    float x_val = Xbuf[(b * IC + ic) * IH * IW + ih * IW + iw];
+                    sum += g_val * x_val;
+                }
+            }
+        }
+    }
+    dWbuf[idx] = sum;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Conv2d Backward grad_bias HLSL：db = sum_spatial(dy)
+// binding: u0=G(OC,OH,OW), u1=db(OC)
+// push_constants: [0]=OC,[1]=OH,[2]=OW,[3]=B(batch)
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_conv2d_backward_bias_hlsl = R"(
+RWStructuredBuffer<float> Gbuf  : register(u0);
+RWStructuredBuffer<float> dbbuf : register(u1);
+
+cbuffer Conv2dBackwardBiasParams : register(b0) {
+    int push_constant_1_0;  // OC
+    int push_constant_1_1;  // OH
+    int push_constant_1_2;  // OW
+    int push_constant_1_3;  // B (batch)
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint oc = DTid.x;
+    int OC = push_constant_1_0;
+    if (int(oc) >= OC) return;
+
+    int OH = push_constant_1_1;
+    int OW = push_constant_1_2;
+    int B  = push_constant_1_3;
+
+    float sum = 0.0;
+    for (int b = 0; b < B; b++) {
+        for (int oh = 0; oh < OH; oh++) {
+            for (int ow = 0; ow < OW; ow++) {
+                sum += Gbuf[(b * OC + int(oc)) * OH * OW + oh * OW + ow];
+            }
+        }
+    }
+    dbbuf[oc] = sum;
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

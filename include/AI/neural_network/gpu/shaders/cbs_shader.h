@@ -90,7 +90,7 @@ RWStructuredBuffer<float> Xbuf : register(u1);
 RWStructuredBuffer<float> bbuf : register(u2);
 RWStructuredBuffer<float> Ybuf : register(u3);
 
-cbuffer Constants {
+cbuffer ConvBNSiLUParams : register(b0) {
     int push_constant_1_0;   // OC
     int push_constant_1_1;   // IC
     int push_constant_1_2;   // K
@@ -100,10 +100,13 @@ cbuffer Constants {
     int push_constant_1_6;   // IW
     int push_constant_1_7;   // S (stride)
     int push_constant_1_8;   // P (padding)
-    int push_constant_1_9;   // 占位
-    int push_constant_1_10;  // 占位
-    int push_constant_1_11;  // 占位
+    int push_constant_1_9;   // placeholder (alignment)
+    int push_constant_1_10;  // placeholder (alignment)
+    int push_constant_1_11;  // placeholder (alignment)
     int push_constant_1_12;  // N (batch)
+    int push_constant_1_13;  // placeholder (alignment)
+    int push_constant_1_14;  // placeholder (alignment)
+    int push_constant_1_15;  // placeholder (alignment)
 }
 
 [numthreads(16, 16, 1)]

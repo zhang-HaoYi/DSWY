@@ -221,4 +221,212 @@ void main() {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// BatchNorm Stats Forward HLSL（DX12 原生）
+// binding: u0=input(B,C,H,W), u1=mean(C), u2=var(C), u3=std_dev(C), u4=normalized(B,C,H,W)
+// push_constants: [0]=C,[1]=element_count,[2]=spatial_size(H*W),[3]=batch_size,[4]=epsilon_bits
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_bn_stats_forward_hlsl = R"(
+RWStructuredBuffer<float> Xbuf           : register(u0);
+RWStructuredBuffer<float> mean_out_buf   : register(u1);
+RWStructuredBuffer<float> var_out_buf    : register(u2);
+RWStructuredBuffer<float> std_dev_out_buf: register(u3);
+RWStructuredBuffer<float> normalized_buf : register(u4);
+
+cbuffer BNStatsForwardParams : register(b0) {
+    int push_constant_1_0;  // C (num_features)
+    int push_constant_1_1;  // element_count (B*C*H*W)
+    int push_constant_1_2;  // spatial_size (H*W)
+    int push_constant_1_3;  // batch_size
+    int push_constant_1_4;  // epsilon (float的uint32位表示)
+    int push_constant_1_5;  // placeholder (alignment)
+    int push_constant_1_6;  // placeholder (alignment)
+    int push_constant_1_7;  // placeholder (alignment)
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint f = DTid.x;
+    int C = push_constant_1_0;
+    if (int(f) >= C) return;
+
+    int S = push_constant_1_2;
+    int N = push_constant_1_3;
+    int count = N * S;
+    float eps = asfloat(push_constant_1_4);
+
+    // 1. 计算 mean
+    float sum = 0.0;
+    for (int b = 0; b < N; b++) {
+        for (int s = 0; s < S; s++) {
+            int idx = b * C * S + int(f) * S + s;
+            sum += Xbuf[idx];
+        }
+    }
+    float m = sum / float(count);
+    mean_out_buf[f] = m;
+
+    // 2. 计算 variance 和 std_dev
+    float sum_sq = 0.0;
+    for (int b = 0; b < N; b++) {
+        for (int s = 0; s < S; s++) {
+            int idx = b * C * S + int(f) * S + s;
+            float diff = Xbuf[idx] - m;
+            sum_sq += diff * diff;
+        }
+    }
+    float v = sum_sq / float(count);
+    var_out_buf[f] = v;
+    std_dev_out_buf[f] = sqrt(v + eps);
+
+    // 3. 计算 normalized
+    float inv_std = 1.0 / std_dev_out_buf[f];
+    for (int b = 0; b < N; b++) {
+        for (int s = 0; s < S; s++) {
+            int idx = b * C * S + int(f) * S + s;
+            normalized_buf[idx] = (Xbuf[idx] - m) * inv_std;
+        }
+    }
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// BN Output HLSL：重建输出 = gamma * normalized + beta
+// binding: u0=normalized(B,C,H,W), u1=gamma(C), u2=beta(C), u3=output(B,C,H,W)
+// push_constants: [0]=C,[1]=element_count,[2]=spatial_size(H*W)
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_bn_output_hlsl = R"(
+RWStructuredBuffer<float> norm_buf : register(u0);
+RWStructuredBuffer<float> gamma_buf: register(u1);
+RWStructuredBuffer<float> beta_buf : register(u2);
+RWStructuredBuffer<float> out_buf  : register(u3);
+
+cbuffer BNOutputParams : register(b0) {
+    int push_constant_1_0;  // C (num_features)
+    int push_constant_1_1;  // element_count (B*C*H*W)
+    int push_constant_1_2;  // spatial_size (H*W)
+    int push_constant_1_3;  // placeholder (alignment)
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    if (int(idx) >= push_constant_1_1) return;
+
+    int f = (int(idx) / push_constant_1_2) % push_constant_1_0;
+    out_buf[idx] = gamma_buf[f] * norm_buf[idx] + beta_buf[f];
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// BatchNorm Backward HLSL：grad_input / grad_gamma / grad_beta
+// binding: u0=input, u1=grad_out, u2=gamma, u3=mean, u4=var,
+//          u5=grad_in, u6=grad_gamma, u7=grad_beta
+// push_constants: [0]=C,[1]=element_count,[2]=epsilon_bits,[3]=spatial_size
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_bn_backward_hlsl = R"(
+RWStructuredBuffer<float> Xbuf     : register(u0);
+RWStructuredBuffer<float> dYbuf    : register(u1);
+RWStructuredBuffer<float> gamma_buf: register(u2);
+RWStructuredBuffer<float> mean_buf : register(u3);
+RWStructuredBuffer<float> var_buf  : register(u4);
+RWStructuredBuffer<float> dXbuf    : register(u5);
+RWStructuredBuffer<float> dg_buf   : register(u6);
+RWStructuredBuffer<float> db_buf   : register(u7);
+
+cbuffer BNBackwardParams : register(b0) {
+    int push_constant_1_0;  // C
+    int push_constant_1_1;  // element_count
+    int push_constant_1_2;  // epsilon_bits
+    int push_constant_1_3;  // spatial_size (H*W)
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint f = DTid.x;
+    int C = push_constant_1_0;
+    if (int(f) >= C) return;
+
+    int S  = push_constant_1_3;
+    int EC = push_constant_1_1;
+    int N  = EC / (C * S);
+    float eps = asfloat(push_constant_1_2);
+
+    float v = var_buf[f];
+    float g = gamma_buf[f];
+    float inv_std = 1.0 / sqrt(v + eps);
+
+    // grad_gamma = sum_over_spatial_and_batch(dY * x_hat)
+    // grad_beta  = sum_over_spatial_and_batch(dY)
+    float dg = 0.0;
+    float db = 0.0;
+    for (int b = 0; b < N; b++) {
+        for (int s = 0; s < S; s++) {
+            int idx = b * C * S + int(f) * S + s;
+            dg += dYbuf[idx] * Xbuf[idx];
+            db += dYbuf[idx];
+        }
+    }
+    dg_buf[f] = dg;
+    db_buf[f] = db;
+
+    // grad_input: dX = (1/(N*S)) * g * inv_std * (N*dY - sum(dY) - x_hat * sum(dY*x_hat))
+    float sum_dy = 0.0;
+    float sum_dy_xhat = 0.0;
+    for (int b = 0; b < N; b++) {
+        for (int s = 0; s < S; s++) {
+            int idx = b * C * S + int(f) * S + s;
+            float x_hat = Xbuf[idx];
+            sum_dy += dYbuf[idx];
+            sum_dy_xhat += dYbuf[idx] * x_hat;
+        }
+    }
+    float scale = g * inv_std / float(N * S);
+    for (int b = 0; b < N; b++) {
+        for (int s = 0; s < S; s++) {
+            int idx = b * C * S + int(f) * S + s;
+            float x_hat = Xbuf[idx];
+            dXbuf[idx] = scale * (float(N * S) * dYbuf[idx] - sum_dy - x_hat * sum_dy_xhat);
+        }
+    }
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// BatchNorm Inference Forward HLSL：使用 running_mean/running_var 单 pass 归一化
+// binding: u0=input(B,C,H,W), u1=gamma(C), u2=beta(C),
+//          u3=running_mean(C), u4=running_var(C), u5=output(B,C,H,W)
+// push_constants: [0]=C,[1]=element_count,[2]=spatial_size(H*W),[3]=epsilon_bits
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_bn_inference_forward_hlsl = R"(
+RWStructuredBuffer<float> Xbuf       : register(u0);
+RWStructuredBuffer<float> gamma_buf  : register(u1);
+RWStructuredBuffer<float> beta_buf   : register(u2);
+RWStructuredBuffer<float> rm_buf     : register(u3);
+RWStructuredBuffer<float> rv_buf     : register(u4);
+RWStructuredBuffer<float> Ybuf       : register(u5);
+
+cbuffer BNInferenceForwardParams : register(b0) {
+    int push_constant_1_0;  // C (num_features / channels)
+    int push_constant_1_1;  // element_count (B*C*H*W)
+    int push_constant_1_2;  // spatial_size (H*W)
+    int push_constant_1_3;  // epsilon (float的uint32位表示)
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    if (int(idx) >= push_constant_1_1) return;
+
+    int C = push_constant_1_0;
+    int S = push_constant_1_2;
+    float eps = asfloat(push_constant_1_3);
+
+    int c = (int(idx) / S) % C;
+
+    float norm = (Xbuf[idx] - rm_buf[c]) / sqrt(rv_buf[c] + eps);
+    Ybuf[idx] = gamma_buf[c] * norm + beta_buf[c];
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

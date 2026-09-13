@@ -89,4 +89,77 @@ void main() {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Concat 前向 HLSL（DX12 原生）：沿 dim 拼接 N 个输入
+// binding: u0..u7=输入缓冲（最多8个），u8=输出缓冲
+// push_constants: [0]=total_elems,[1]=num_inputs,[2]=prefix,[3]=suffix,
+//                 [4..11]=dim_sizes[0..7]
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_concat_forward_hlsl = R"(
+RWStructuredBuffer<float> in0_buf : register(u0);
+RWStructuredBuffer<float> in1_buf : register(u1);
+RWStructuredBuffer<float> in2_buf : register(u2);
+RWStructuredBuffer<float> in3_buf : register(u3);
+RWStructuredBuffer<float> in4_buf : register(u4);
+RWStructuredBuffer<float> in5_buf : register(u5);
+RWStructuredBuffer<float> in6_buf : register(u6);
+RWStructuredBuffer<float> in7_buf : register(u7);
+RWStructuredBuffer<float> out_buf  : register(u8);
+
+cbuffer ConcatParams : register(b0) {
+    int push_constant_1_0;   // total_elems
+    int push_constant_1_1;   // num_inputs
+    int push_constant_1_2;   // prefix
+    int push_constant_1_3;   // suffix
+    int push_constant_1_4;   // dim_sizes[0]
+    int push_constant_1_5;   // dim_sizes[1]
+    int push_constant_1_6;   // dim_sizes[2]
+    int push_constant_1_7;   // dim_sizes[3]
+    int push_constant_1_8;   // dim_sizes[4]
+    int push_constant_1_9;   // dim_sizes[5]
+    int push_constant_1_10;  // dim_sizes[6]
+    int push_constant_1_11;  // dim_sizes[7]
+}
+
+float load_input(int i, uint src) {
+    if (i == 0) return in0_buf[src];
+    else if (i == 1) return in1_buf[src];
+    else if (i == 2) return in2_buf[src];
+    else if (i == 3) return in3_buf[src];
+    else if (i == 4) return in4_buf[src];
+    else if (i == 5) return in5_buf[src];
+    else if (i == 6) return in6_buf[src];
+    else return in7_buf[src];
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint gid = DTid.x;
+    if (gid >= uint(push_constant_1_0)) return;
+
+    int prefix = push_constant_1_2;
+    int suffix = push_constant_1_3;
+    int num_inputs = push_constant_1_1;
+
+    uint acc = 0;
+    for (int i = 0; i < 8; i++) {
+        int ds = (i < num_inputs) ?
+            (i == 0 ? push_constant_1_4 : i == 1 ? push_constant_1_5 :
+             i == 2 ? push_constant_1_6 : i == 3 ? push_constant_1_7 :
+             i == 4 ? push_constant_1_8 : i == 5 ? push_constant_1_9 :
+             i == 6 ? push_constant_1_10 : push_constant_1_11) : 0;
+        uint chunk = uint(ds) * uint(suffix);
+        if (gid < acc + chunk) {
+            uint local = gid - acc;
+            uint row = local / uint(suffix);
+            uint col = local % uint(suffix);
+            uint src = row * uint(prefix) + col;
+            out_buf[gid] = load_input(i, src);
+            return;
+        }
+        acc += chunk;
+    }
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

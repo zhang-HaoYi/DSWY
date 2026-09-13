@@ -353,4 +353,300 @@ void main() {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// DX12 原子浮点加法：CAS 循环 + RWByteAddressBuffer
+// HLSL 不支持 atomicAdd(float)，通过字节地址缓冲 + InterlockedCompareExchange 实现
+// ═══════════════════════════════════════════════════════════════════════════
+// （此辅助函数内联于每个需要原子浮点加法的 HLSL shader 中）
+
+// 2x2 池化前向 HLSL（DX12 原生）
+// binding: u0=输入 x, u1=输出 y
+// push_constants: [0]=in_h,[1]=in_w,[2]=out_c,[3]=mode
+inline const char* k_pooling_2x2_hlsl = R"(
+RWStructuredBuffer<float> xbuf : register(u0);
+RWStructuredBuffer<float> ybuf : register(u1);
+
+cbuffer Pooling2x2Params : register(b0) {
+    int push_constant_1_0;  // in_h：输入单图高 H
+    int push_constant_1_1;  // in_w：输入单图宽 W
+    int push_constant_1_2;  // out_c：外层总数 = B*C
+    int push_constant_1_3;  // mode：池化模式 0=Max 1=Avg
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint total = DTid.x;
+    int h = push_constant_1_0;
+    int w = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int md = push_constant_1_3;
+    int out_h = h / 2;
+    int out_w = w / 2;
+    if (total >= uint(oc * out_h * out_w)) return;
+
+    int ow = int(total) % out_w;
+    int t  = int(total) / out_w;
+    int oh = t % out_h;
+    int ic = t / out_h;
+
+    uint base = uint(ic) * uint(h * w) + uint(oh * 2) * uint(w) + uint(ow * 2);
+
+    float v00 = xbuf[base];
+    float v01 = xbuf[base + 1u];
+    float v10 = xbuf[base + uint(w)];
+    float v11 = xbuf[base + uint(w) + 1u];
+
+    if (md == 0) {
+        float m = max(max(v00, v01), max(v10, v11));
+        ybuf[total] = m;
+    } else {
+        ybuf[total] = (v00 + v01 + v10 + v11) * 0.25;
+    }
+}
+)";
+
+// 通用池化前向 HLSL（DX12 原生）— 支持任意 kernel_size x kernel_size
+// binding: u0=输入 x, u1=输出 y
+// push_constants: [0]=in_h,[1]=in_w,[2]=out_c,[3]=mode,[4]=kernel_size,
+//                 [5]=stride,[6]=padding,[7]=out_h,[8]=out_w
+inline const char* k_pooling_general_hlsl = R"(
+RWStructuredBuffer<float> xbuf : register(u0);
+RWStructuredBuffer<float> ybuf : register(u1);
+
+cbuffer PoolingGeneralParams : register(b0) {
+    int push_constant_1_0;  // in_h
+    int push_constant_1_1;  // in_w
+    int push_constant_1_2;  // out_c = B*C
+    int push_constant_1_3;  // mode 0=Max 1=Avg
+    int push_constant_1_4;  // kernel_size K
+    int push_constant_1_5;  // stride S
+    int push_constant_1_6;  // padding P
+    int push_constant_1_7;  // out_h OH
+    int push_constant_1_8;  // out_w OW
+    int push_constant_1_9;  // placeholder (alignment)
+    int push_constant_1_10; // placeholder (alignment)
+    int push_constant_1_11; // placeholder (alignment)
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint total = DTid.x;
+
+    int h      = push_constant_1_0;
+    int w      = push_constant_1_1;
+    int oc     = push_constant_1_2;
+    int md     = push_constant_1_3;
+    int ks     = push_constant_1_4;
+    int st     = push_constant_1_5;
+    int pd     = push_constant_1_6;
+    int oh_out = push_constant_1_7;
+    int ow_out = push_constant_1_8;
+
+    if (total >= uint(oc * oh_out * ow_out)) return;
+
+    int ow = int(total) % ow_out;
+    int t  = int(total) / ow_out;
+    int oh = t % oh_out;
+    int ic = t / oh_out;
+
+    uint ch_base = uint(ic) * uint(h * w);
+
+    if (md == 0) {
+        // Max 池化
+        float max_val = -3.4028235e+38;
+        for (int kh = 0; kh < ks; kh++) {
+            int in_row = oh * st - pd + kh;
+            if (in_row < 0 || in_row >= h) continue;
+            for (int kw = 0; kw < ks; kw++) {
+                int in_col = ow * st - pd + kw;
+                if (in_col < 0 || in_col >= w) continue;
+                float val = xbuf[ch_base + uint(in_row) * uint(w) + uint(in_col)];
+                max_val = max(max_val, val);
+            }
+        }
+        ybuf[total] = max_val;
+    } else {
+        // Avg 池化
+        float sum = 0.0;
+        int count = 0;
+        for (int kh = 0; kh < ks; kh++) {
+            int in_row = oh * st - pd + kh;
+            if (in_row < 0 || in_row >= h) continue;
+            for (int kw = 0; kw < ks; kw++) {
+                int in_col = ow * st - pd + kw;
+                if (in_col < 0 || in_col >= w) continue;
+                sum += xbuf[ch_base + uint(in_row) * uint(w) + uint(in_col)];
+                count++;
+            }
+        }
+        ybuf[total] = sum / float(count);
+    }
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// MaxPool Backward HLSL（DX12 原生，CAS 循环原子浮点加法）
+// binding: u0=grad_output, u1=input(原始输入), u2=forward_output(前向输出),
+//          u3=grad_input(RWByteAddressBuffer，需调用方预置为零)
+// push_constants: [0]=in_h,[1]=in_w,[2]=B*C,[3]=kernel_size,
+//                 [4]=stride,[5]=padding,[6]=out_h,[7]=out_w
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_maxpool_backward_hlsl = R"(
+RWStructuredBuffer<float> dybuf : register(u0);
+RWStructuredBuffer<float> xbuf  : register(u1);
+RWStructuredBuffer<float> ybuf  : register(u2);
+RWByteAddressBuffer       dx_raw: register(u3);
+
+cbuffer MaxPoolBackwardParams : register(b0) {
+    int push_constant_1_0;  // in_h
+    int push_constant_1_1;  // in_w
+    int push_constant_1_2;  // out_c = B*C
+    int push_constant_1_3;  // kernel_size
+    int push_constant_1_4;  // stride
+    int push_constant_1_5;  // padding
+    int push_constant_1_6;  // out_h
+    int push_constant_1_7;  // out_w
+}
+
+void AtomicAddFloat(uint idx, float val) {
+    uint addr = idx * 4u;
+    uint old_bits = dx_raw.Load(addr);
+    uint new_bits;
+    uint orig;
+    [allow_uav_condition]
+    do {
+        new_bits = asint(asfloat(old_bits) + val);
+        orig = dx_raw.InterlockedCompareExchange(addr, new_bits, old_bits);
+        if (orig == old_bits) return;
+        old_bits = orig;
+    } while (true);
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint total = DTid.x;
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int ks = push_constant_1_3;
+    int st = push_constant_1_4;
+    int pd = push_constant_1_5;
+    int oh_out = push_constant_1_6;
+    int ow_out = push_constant_1_7;
+
+    if (total >= uint(oc * oh_out * ow_out)) return;
+
+    int ow = int(total) % ow_out;
+    int t  = int(total) / ow_out;
+    int oh = t % oh_out;
+    int ic = t / oh_out;
+
+    uint ch_base_in  = uint(ic) * uint(h * w);
+    uint ch_base_out = uint(ic) * uint(oh_out * ow_out);
+    uint out_idx = ch_base_out + uint(oh) * uint(ow_out) + uint(ow);
+
+    float grad_val = dybuf[out_idx];
+    float max_val  = ybuf[out_idx];
+
+    for (int kh = 0; kh < ks; kh++) {
+        int in_row = oh * st - pd + kh;
+        if (in_row < 0 || in_row >= h) continue;
+        for (int kw = 0; kw < ks; kw++) {
+            int in_col = ow * st - pd + kw;
+            if (in_col < 0 || in_col >= w) continue;
+            uint in_idx = ch_base_in + uint(in_row) * uint(w) + uint(in_col);
+            if (xbuf[in_idx] == max_val) {
+                AtomicAddFloat(in_idx, grad_val);
+                return;
+            }
+        }
+    }
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AvgPool Backward HLSL（DX12 原生，CAS 循环原子浮点加法）
+// binding: u0=grad_output, u1=grad_input(RWByteAddressBuffer，需调用方预置为零)
+// push_constants: [0]=in_h,[1]=in_w,[2]=B*C,[3]=kernel_size,
+//                 [4]=stride,[5]=padding,[6]=out_h,[7]=out_w
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_avgpool_backward_hlsl = R"(
+RWStructuredBuffer<float> dybuf  : register(u0);
+RWByteAddressBuffer       dx_raw : register(u1);
+
+cbuffer AvgPoolBackwardParams : register(b0) {
+    int push_constant_1_0;  // in_h
+    int push_constant_1_1;  // in_w
+    int push_constant_1_2;  // out_c = B*C
+    int push_constant_1_3;  // kernel_size
+    int push_constant_1_4;  // stride
+    int push_constant_1_5;  // padding
+    int push_constant_1_6;  // out_h
+    int push_constant_1_7;  // out_w
+}
+
+void AtomicAddFloat(uint idx, float val) {
+    uint addr = idx * 4u;
+    uint old_bits = dx_raw.Load(addr);
+    uint new_bits;
+    uint orig;
+    [allow_uav_condition]
+    do {
+        new_bits = asint(asfloat(old_bits) + val);
+        orig = dx_raw.InterlockedCompareExchange(addr, new_bits, old_bits);
+        if (orig == old_bits) return;
+        old_bits = orig;
+    } while (true);
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint total = DTid.x;
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int ks = push_constant_1_3;
+    int st = push_constant_1_4;
+    int pd = push_constant_1_5;
+    int oh_out = push_constant_1_6;
+    int ow_out = push_constant_1_7;
+
+    if (total >= uint(oc * oh_out * ow_out)) return;
+
+    int ow = int(total) % ow_out;
+    int t  = int(total) / ow_out;
+    int oh = t % oh_out;
+    int ic = t / oh_out;
+
+    uint ch_base = uint(ic) * uint(h * w);
+    uint out_idx = uint(ic) * uint(oh_out * ow_out) + uint(oh) * uint(ow_out) + uint(ow);
+
+    float grad_val = dybuf[out_idx];
+
+    int count = 0;
+    for (int kh = 0; kh < ks; kh++) {
+        int in_row = oh * st - pd + kh;
+        if (in_row < 0 || in_row >= h) continue;
+        for (int kw = 0; kw < ks; kw++) {
+            int in_col = ow * st - pd + kw;
+            if (in_col < 0 || in_col >= w) continue;
+            count++;
+        }
+    }
+
+    if (count == 0) return;
+
+    float share = grad_val / float(count);
+    for (int kh = 0; kh < ks; kh++) {
+        int in_row = oh * st - pd + kh;
+        if (in_row < 0 || in_row >= h) continue;
+        for (int kw = 0; kw < ks; kw++) {
+            int in_col = ow * st - pd + kw;
+            if (in_col < 0 || in_col >= w) continue;
+            AtomicAddFloat(ch_base + uint(in_row) * uint(w) + uint(in_col), share);
+        }
+    }
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders
