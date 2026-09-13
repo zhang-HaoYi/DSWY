@@ -76,456 +76,112 @@
 **Interfaces:**
 - Consumes: `operator.h`（`OperatorBase` / `OperatorConfig`）、`gpu_operator.h`、`compute_context.h`、`gpu_tensor.h`、`rhi/compute_shader.h`
 - Produces:
-  - `operators::ChannelSliceOperator`，公有方法 `void set_slice(size_t src_off, size_t dst_off, size_t count);`
+  - `operators::ChannelSliceOperator`，公有方法：
+    - `void set_slice(size_t src_off, size_t dst_off, size_t count);`（**唯一配置入口**）
+    - `mylib::result<void> copy_into_gpu(const gpu::GpuTensor& src, gpu::GpuTensor& dst, size_t src_off, size_t dst_off, size_t count, size_t batch, size_t hw);`（**部分写**：区间外保留 dst 原值，供 Task 4 组装 cat；见 Step 1 的两对 shader）
   - 注册类型名 `"_channel_slice"`
   - `forward_device(const gpu::ComputeInput&) -> mylib::result<gpu::ComputeOutput>`：输入 `[B, C_src, H, W]`，输出 `[B, C_dst, H, W]`，满足 `dst[b, dst_off + c, h, w] = src[b, src_off + c, h, w]`，`c ∈ [0, count)`
 
-- [ ] **Step 1: 新建 shader 头文件**
+- [x] **Step 1: 新建 shader 头文件**
 
-Create `include/AI/neural_network/gpu/shaders/channel_slice_shader.h`:
+Create `include/AI/neural_network/gpu/shaders/channel_slice_shader.h`.
 
-```cpp
-// channel_slice_shader.h - 通道区间拷贝 GPU 计算着色器（GLSL + HLSL）
-//
-// 职责：把 src 的通道区间 [src_off, src_off+count) 拷贝到 dst 的 [dst_off, dst_off+count)
-//   dst[b, dst_off + c, h, w] = src[b, src_off + c, h, w]    c ∈ [0, count)
-// 一个原语同时覆盖：前向 chunk 拆分、前向 cat 写入、反向梯度拆分、反向梯度回填。
-//
-// 【约束】GLSL uniform 必须命名为 push_constant_1_N，全部为 int
+> **本节不内联 shader 源码——以真实文件为唯一准绳。** 旧稿（本计划初版内联的那份）是**修复前**的
+> 契约：`push_constant_1_7 = B*count*HW`、`per_b` 分解、切片区间外**不写**。它已被
+> 提交 `a0f2762` 的"整缓冲覆盖"修复取代；照旧稿实施会得到"目标缓冲前缀残留未定义脏值"的错版本
+> （GPU 新分配缓冲不清零），并在 CPU/GPU 对拍中静默不等价。
 
-#pragma once
+**当前契约：两对 shader 共存，语义相反、互不替代**（不给单份 shader 加模式位）：
 
-namespace AI::neural_network::gpu::shaders {
+| shader 对 | 线程数（`dispatch_global` 的 x） | 语义 |
+|---|---|---|
+| `k_channel_slice_glsl` / `k_channel_slice_hlsl` | **`B*C_dst*HW`** | **整缓冲覆盖**：`[dst_off, dst_off+count)` 从源区拷贝；**其余通道（含 `[0, dst_off)`）显式写 `0.0`** |
+| `k_channel_slice_into_glsl` / `k_channel_slice_into_hlsl` | `B*count*HW` | **部分写**：只写 `dst[b, dst_off+c, s] = src[b, src_off+c, s]`（`c ∈ [0, count)`），**区间外一个元素都不碰**（保留目标缓冲原值）——供 C2f 组装 cat 逐段填充"调用方已分配、比 src 宽"的目标缓冲 |
 
-// binding: [0]=src, [1]=dst
-// push_constants: [0]=B, [1]=C_src, [2]=C_dst, [3]=HW, [4]=src_off, [5]=dst_off, [6]=count, [7]=total(B*count*HW)
-inline const char* k_channel_slice_glsl = R"(
-#version 430
-layout(local_size_x = 256) in;
+- binding：`[0]=src`、`[1]=dst`，均为 storage buffer。
+- push constants（两对**同一布局**）：`[0]=B`、`[1]=C_src`、`[2]=C_dst`、`[3]=HW`、`[4]=src_off`、
+  `[5]=dst_off`、`[6]=count`、`[7]=total`。`total` 在 shader 内作 `gid` 上界，取值随语义不同：
+  - 覆盖版：**`pc[7] = total = B*C_dst*HW`**（目标缓冲全量）
+  - 部分写版：`pc[7] = total = B*count*HW`（仅写入区）
+- 覆盖版为何必须整缓冲覆盖：GPU 存储缓冲新分配时内容**未定义**（GL `glBufferData(..., nullptr, ...)`、
+  DX12 DEFAULT-heap UAV 均不保证清零），而训练循环中缓冲反复释放/重分配、驱动会复用脏块；只写切片区间
+  会让前缀留下随机脏值，与 CPU 路径（显式零填充）语义不等价。
+- 命名/结构约束（两对一致）：GLSL uniform 与 HLSL cbuffer 变量名统一 `push_constant_1_N` 且**全为 `int`**；
+  HLSL 用 `register(uN)` / `register(b0)`、入口 `main` + `[numthreads(256,1,1)]`；GLSL `layout(local_size_x = 256)`；
+  **GLSL 与 HLSL 逐行语义一致**。
 
-layout(std430, binding = 0) buffer Src { float d[]; } src;
-layout(std430, binding = 1) buffer Dst { float d[]; } dst;
+- [x] **Step 2: 新建算子头文件**
 
-uniform int push_constant_1_0;  // B
-uniform int push_constant_1_1;  // C_src
-uniform int push_constant_1_2;  // C_dst
-uniform int push_constant_1_3;  // HW
-uniform int push_constant_1_4;  // src_off
-uniform int push_constant_1_5;  // dst_off
-uniform int push_constant_1_6;  // count
-uniform int push_constant_1_7;  // total = B*count*HW
+Create `include/AI/neural_network/operators/channel_slice_operator.h`（已落地，以真实文件为准）。
 
-void main() {
-    uint gid = gl_GlobalInvocationID.x;
-    if (gid >= uint(push_constant_1_7)) return;
+> **`setup()` 已被删除**：旧稿此处声明的 `mylib::result<void> setup(const OperatorConfig& config);` 不存在。
+> 框架的 `CompositeOperator::create_sub` / `DAGBuilder` 只对硬编码类型列表（`conv2d` / `batch_norm` / `dense`）
+> 转发 `config`，本类型不在其中 → `setup()` 根本不可达，若保留只会被静默丢弃（与 `silu` / `concat` 等
+> 无 setup 的内置算子一致）。**`set_slice()` 是唯一配置入口。**
 
-    int HW = push_constant_1_3;
-    int per_b = push_constant_1_6 * HW;
-    int b = int(gid) / per_b;
-    int r = int(gid) % per_b;
-    int c = r / HW;
-    int s = r % HW;
-
-    int src_idx = b * push_constant_1_1 * HW + (push_constant_1_4 + c) * HW + s;
-    int dst_idx = b * push_constant_1_2 * HW + (push_constant_1_5 + c) * HW + s;
-    dst.d[dst_idx] = src.d[src_idx];
-}
-)";
-
-// HLSL（DX12 原生）：binding u0=src, u1=dst
-// push_constants: [0]=B,[1]=C_src,[2]=C_dst,[3]=HW,[4]=src_off,[5]=dst_off,[6]=count,[7]=total
-inline const char* k_channel_slice_hlsl = R"(
-RWStructuredBuffer<float> src_buf : register(u0);
-RWStructuredBuffer<float> dst_buf : register(u1);
-
-cbuffer ChannelSliceParams : register(b0) {
-    int push_constant_1_0;  // B
-    int push_constant_1_1;  // C_src
-    int push_constant_1_2;  // C_dst
-    int push_constant_1_3;  // HW
-    int push_constant_1_4;  // src_off
-    int push_constant_1_5;  // dst_off
-    int push_constant_1_6;  // count
-    int push_constant_1_7;  // total
-}
-
-[numthreads(256, 1, 1)]
-void main(uint3 DTid : SV_DispatchThreadID) {
-    uint gid = DTid.x;
-    if (gid >= uint(push_constant_1_7)) return;
-
-    int HW = push_constant_1_3;
-    int per_b = push_constant_1_6 * HW;
-    int b = int(gid) / per_b;
-    int r = int(gid) % per_b;
-    int c = r / HW;
-    int s = r % HW;
-
-    int src_idx = b * push_constant_1_1 * HW + (push_constant_1_4 + c) * HW + s;
-    int dst_idx = b * push_constant_1_2 * HW + (push_constant_1_5 + c) * HW + s;
-    dst_buf[dst_idx] = src_buf[src_idx];
-}
-)";
-
-} // namespace AI::neural_network::gpu::shaders
-```
-
-- [ ] **Step 2: 新建算子头文件**
-
-Create `include/AI/neural_network/operators/channel_slice_operator.h`:
+当前公开接口（节选，签名与真实文件逐字一致）：
 
 ```cpp
-// channel_slice_operator.h - 通道区间拷贝算子（内部算子，供复合算子编排使用）
-//
-// 语义：输出 dst[b, dst_off + c, h, w] = 输入 src[b, src_off + c, h, w]，c ∈ [0, count)
-// 用途：C2f 的 chunk 拆分 / cat 写入 / 梯度拆分 / 梯度回填，四者共用同一原语（只换偏移）
-//
-// 设计说明：
-// - 内部算子，经 registry 注册为 "_channel_slice"，由 CompositeOperator::create_sub 构造
-// - 偏移由 set_slice 在每次调用前设定（复合算子顺序执行，可安全复用同一实例）
-// - CPU 路径 forward 仅用于数值对拍与 GPU 不可用时回退
-// - 全程 mylib::result，不抛异常
-
-#pragma once
-
-#include "AI/neural_network/core/operator.h"
-#include "AI/neural_network/core/tensor.h"
-#include "AI/neural_network/basic/parameter.h"
-#include "AI/neural_network/gpu/compute_io.h"
-#include "AI/neural_network/gpu/gpu_tensor.h"
-#include "AI/neural_network/gpu/gpu_operator.h"
-
-#include <vector>
-#include <random>
-
-namespace AI::neural_network::operators {
-
 class ChannelSliceOperator : public OperatorBase, public gpu::GpuOperator {
 public:
-    ChannelSliceOperator() = default;
-    ~ChannelSliceOperator() override = default;
-
-    // 设定本次切片参数（src 通道偏移 / dst 通道偏移 / 通道数）
+    // 【唯一配置入口】每次 forward/backward 前必须显式调用（复合算子顺序执行可复用同一实例）
     void set_slice(size_t src_channel_offset, size_t dst_channel_offset, size_t channel_count);
 
-    mylib::result<void> setup(const OperatorConfig& config);
-
-    mylib::result<Tensor> forward(const Tensor& input) override;
-    mylib::result<Tensor> backward(const Tensor& grad_output) override;
-
-    const std::vector<Parameter*>& parameters() override { return parameters_; }
-    std::string type() const override { return "_channel_slice"; }
-    mylib::result<void> init_params(std::mt19937& /*rng*/) override {
-        return mylib::result<void>::success();
-    }
-    mylib::result<std::string> serialize() const override {
-        return mylib::result<std::string>::success("{}");
-    }
-    mylib::result<void> deserialize(const std::string& /*data*/) override {
-        return mylib::result<void>::success();
-    }
-
-    bool supports_gpu() const override { return true; }
+    mylib::result<Tensor> forward(const Tensor& input) override;   // CPU：输出宽 = dst_off+count，其余通道 0
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;  // 宽 = 前向输入通道数（缓存）；未跑前向 → 显式失败
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
-private:
-    size_t src_off_ = 0;
-    size_t dst_off_ = 0;
-    size_t count_ = 0;
-    std::vector<Parameter*> parameters_;
+    // 部分写（Step 1 的 into 版）：写进**调用方已分配**的 dst 的 [dst_off, dst_off+count)，
+    // 区间外保留原值。C_dst 由 dst.element_count()/(batch*hw) 反推，故 dst 可比 src 宽。
+    mylib::result<void> copy_into_gpu(const gpu::GpuTensor& src, gpu::GpuTensor& dst,
+                                      size_t src_off, size_t dst_off, size_t count,
+                                      size_t batch, size_t hw);
+    // 其余：type() == "_channel_slice"、supports_gpu() == true、无超参（serialize 恒为 "{}"）
 };
-
-} // namespace AI::neural_network::operators
 ```
 
-- [ ] **Step 3: 写失败测试**
+- [x] **Step 3: 写失败测试**
 
-Create `tests/ai/neural_network/test_gpu_channel_slice.cpp`:
+Create `tests/ai/neural_network/test_gpu_channel_slice.cpp`（已落地，以真实文件为准；当前 10 个用例全通过）。
 
-```cpp
-// test_gpu_channel_slice.cpp - 通道区间拷贝算子 GPU/CPU 数值对拍测试
-//
-// 验证：
-// - ChannelSlice(GPU) 与 CPU 切片结果一致（含 batch>1、偏移非零）
-// - GPU 不可用 / 设备=CPU 时静默回退 CPU
-//
-// 编译：cmake --build build --config Release --target test_gpu_channel_slice
+> 旧稿此处只内联了 2 个用例（对拍 + CPU 回退），**不覆盖**后来的硬化项。实现文件当前覆盖：
+> ① 对拍（batch>1 + 双偏移）+ 手算位置锚定；② shader 级**整缓冲覆盖**确定性验证（测试自己持有目标
+> 缓冲、预置毒值 777、调度前先断言毒值命中，逐元素断言切片区外 == 0）— GL 与 DX12 各一项；
+> ③ 部分写 `copy_into_gpu` 确定性验证（两端都有保留区的配置）— GL 与 DX12 各一项；④ backward 宽度 =
+> 前向输入通道数；⑤ backward 未跑前向 → 显式失败；⑥ registry 注册合规 + 设备=CPU 回退；
+> ⑦ GPU 输入缺 4D shape 的 M1 降级（有 CPU 兜底 → 降级；无兜底 → 显式失败）。
+>
+> 关键测试手法（后续 GPU 原语测试照抄）：**目标缓冲由测试持有并预置毒值，且调度前先断言毒值确实命中**，
+> 否则"未写入区应保留/清零"的断言没有立足点（算子内部新分配的输出缓冲调用方无法预脏）。
 
-#include "rhi/force_register_all.h"
-#include "debug/test.hpp"
-#include "AI/neural_network/compute/compute_context.h"
-#include "AI/neural_network/operators/channel_slice_operator.h"
-#include "AI/neural_network/gpu/gpu_operator.h"
-
-#include <iostream>
-#include <vector>
-#include <random>
-#include <cmath>
-
-using namespace AI::neural_network;
-
-static constexpr float k_diff_threshold = 1e-6f;
-
-class gpu_channel_slice_fixture : public debug::test::test_fixture {
-protected:
-    void set_up() override {
-        compute::compute_context::instance().initialize(rhi::backend_type::opengl);
-    }
-    void tear_down() override {
-        compute::compute_context::instance().shutdown();
-    }
-};
-
-// 构造 [B, C, H, W] 序列化填充（值 = 线性索引，便于校验拷贝位置正确）
-static Tensor make_seq(const std::vector<size_t>& shape) {
-    Tensor t(shape);
-    for (size_t i = 0; i < t.size(); ++i) t.data()[i] = static_cast<float>(i);
-    return t;
-}
-
-DEBUG_TEST_F(gpu_channel_slice_fixture, slice_gpu_vs_cpu_with_offset) {
-    auto& ctx = compute::compute_context::instance();
-    if (!ctx.available()) {
-        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
-        DEBUG_EXPECT_TRUE(true);
-        return;
-    }
-
-    // src [2, 6, 2, 2] → 取 [src_off=2, count=3) 写入 dst [2, 4, 2, 2] 的 [dst_off=1, ...)
-    operators::ChannelSliceOperator op;
-    op.set_slice(2, 1, 3);
-
-    auto in = make_seq({2, 6, 2, 2});
-
-    auto cpu_r = op.forward(in);
-    DEBUG_EXPECT_TRUE(cpu_r.ok());
-
-    op.set_compute_device(compute::compute_device::RHI);
-    auto gpu_r = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
-    DEBUG_EXPECT_TRUE(gpu_r.ok());
-    DEBUG_EXPECT_TRUE(gpu_r.value().has_gpu());
-
-    auto gt = gpu_r.value().gpu.share_buffer();
-    DEBUG_EXPECT_TRUE(ctx.download_from_gpu(gt));
-    auto& gpu_out = gt.host_data();
-
-    DEBUG_EXPECT_EQ(gpu_out.size(), cpu_r.value().size());
-    float max_diff = 0.0f;
-    for (size_t i = 0; i < cpu_r.value().size(); ++i) {
-        max_diff = std::max(max_diff, std::fabs(gpu_out[i] - cpu_r.value().data()[i]));
-    }
-    std::cout << "[ChannelSlice offset] max_diff=" << max_diff << std::endl;
-    DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
-}
-
-DEBUG_TEST_F(gpu_channel_slice_fixture, slice_cpu_fallback) {
-    operators::ChannelSliceOperator op;
-    op.set_slice(0, 0, 2);
-    op.set_compute_device(compute::compute_device::CPU);
-
-    auto in = make_seq({1, 4, 2, 2});
-    auto res = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
-    DEBUG_EXPECT_TRUE(res.ok());
-    DEBUG_EXPECT_TRUE(res.value().has_cpu());
-    DEBUG_EXPECT_FALSE(res.value().has_gpu());
-}
-
-int main(int argc, char** argv) {
-    debug::test::init(&argc, argv);
-    return debug::test::run_all_tests();
-}
-```
-
-- [ ] **Step 4: 运行测试确认编译失败**
+- [x] **Step 4: 运行测试确认编译失败**
 
 Run: `cmake --build build --config Release --target test_gpu_channel_slice`
 Expected: FAIL — `ChannelSliceOperator` 未定义（未实现、未加入 CMake 源列表）
 
-- [ ] **Step 5: 实现算子**
+- [x] **Step 5: 实现算子**
 
-Create `src/AI/neural_network/operators/channel_slice_operator.cpp`:
+Create `src/AI/neural_network/operators/channel_slice_operator.cpp`（已落地，以真实文件为准）。
 
-```cpp
-// channel_slice_operator.cpp - 通道区间拷贝算子实现
+> 同样**不内联源码**：旧稿里那份实现含三处已被修复的缺陷，照抄会把缺陷重新引入 ——
+> ① 含已被删除的 `setup()` 定义；② `backward()` 在未跑前向时**静默**取 `C_src = src_off_ + count_`
+> （宽度可能偏小 → 静默错值），现改为显式 `failure(invalid_argument, "ChannelSlice::backward: 前向未执行，
+> 无法确定梯度宽度")`；③ `forward_device()` 线程数写成 `B*count_*HW`（只写切片区间，前缀残留脏值），
+> 现为 `B*C_dst*HW`（整缓冲覆盖，区间外写 0）。
 
-#include "AI/neural_network/operators/channel_slice_operator.h"
-#include "AI/neural_network/compute/compute_context.h"
-#include "AI/neural_network/gpu/shaders/channel_slice_shader.h"
-#include "message/print.hpp"
+实现要点（供 Task 4/5 依赖者理解行为）：
 
-namespace AI::neural_network::operators {
+- `forward()`（CPU）：4D 校验 → `src_off_+count_ <= C_src` → **缓存 `cached_src_channels_ = C_src`** →
+  输出 `[B, dst_off_+count_, H, W]`，先整体填 0 再拷贝切片。
+- `backward()`（CPU）：输出宽度 = `cached_src_channels_`；**`cached_src_channels_ == 0`（未跑前向）→ 显式失败**，
+  不再猜宽度（I-2）。因此调用方必须"先前向后反向"。
+- `forward_device()`（GPU）：设备/输入兼容判断含 `in.has_gpu() || in.has_cpu()`；GPU 输入 `share_buffer()`
+  零传输，CPU 输入本层上传一次；**输入缺 4D shape 时若有 CPU 数据则降级 CPU 路径**（M1），否则显式失败；
+  输出新分配并 `set_shape`；threads = 覆盖版 shader 的 `B*C_dst*HW`。
+- `copy_into_gpu()`（GPU 部分写）：见 Task 4 Step 1（已在本轮落地，Task 4 直接调用）。
+- 全程 `mylib::result`，不抛异常。
 
-void ChannelSliceOperator::set_slice(size_t src_channel_offset,
-                                     size_t dst_channel_offset,
-                                     size_t channel_count) {
-    src_off_ = src_channel_offset;
-    dst_off_ = dst_channel_offset;
-    count_ = channel_count;
-}
-
-mylib::result<void> ChannelSliceOperator::setup(const OperatorConfig& config) {
-    auto get = [&](const char* k, size_t d) -> size_t {
-        auto it = config.params.find(k);
-        if (it == config.params.end()) return d;
-        if (auto p = std::any_cast<int>(&it->second)) return static_cast<size_t>(*p);
-        return d;
-    };
-    src_off_ = get("src_offset", 0);
-    dst_off_ = get("dst_offset", 0);
-    count_ = get("count", 0);
-    return mylib::result<void>::success();
-}
-
-// CPU 路径：dst[b, dst_off+c, :, :] = src[b, src_off+c, :, :]
-mylib::result<Tensor> ChannelSliceOperator::forward(const Tensor& input) {
-    if (input.ndim() != 4) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice: 输入须为 4D [N,C,H,W]");
-    }
-    if (count_ == 0) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice: count 未设置");
-    }
-    const size_t B = input.dim(0);
-    const size_t C_src = input.dim(1);
-    const size_t H = input.dim(2);
-    const size_t W = input.dim(3);
-    if (src_off_ + count_ > C_src) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice: src 通道区间越界");
-    }
-    const size_t C_dst = dst_off_ + count_;
-    const size_t HW = H * W;
-
-    Tensor out({B, C_dst, H, W});
-    std::fill(out.data(), out.data() + out.size(), 0.0f);
-    for (size_t b = 0; b < B; ++b) {
-        for (size_t c = 0; c < count_; ++c) {
-            const float* s = input.data() + (b * C_src + src_off_ + c) * HW;
-            float* d = out.data() + (b * C_dst + dst_off_ + c) * HW;
-            std::copy(s, s + HW, d);
-        }
-    }
-    return mylib::result<Tensor>::success(std::move(out));
-}
-
-// 反向：把 grad 的 [dst_off, dst_off+count) 回填到 [src_off, src_off+count)，其余通道为 0
-mylib::result<Tensor> ChannelSliceOperator::backward(const Tensor& grad_output) {
-    if (grad_output.ndim() != 4) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice::backward: 梯度须为 4D");
-    }
-    const size_t B = grad_output.dim(0);
-    const size_t C_dst = grad_output.dim(1);
-    const size_t H = grad_output.dim(2);
-    const size_t W = grad_output.dim(3);
-    if (dst_off_ + count_ > C_dst) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice::backward: dst 通道区间越界");
-    }
-    const size_t C_src = src_off_ + count_;
-    const size_t HW = H * W;
-
-    Tensor out({B, C_src, H, W});
-    std::fill(out.data(), out.data() + out.size(), 0.0f);
-    for (size_t b = 0; b < B; ++b) {
-        for (size_t c = 0; c < count_; ++c) {
-            const float* s = grad_output.data() + (b * C_dst + dst_off_ + c) * HW;
-            float* d = out.data() + (b * C_src + src_off_ + c) * HW;
-            std::copy(s, s + HW, d);
-        }
-    }
-    return mylib::result<Tensor>::success(std::move(out));
-}
-
-mylib::result<gpu::ComputeOutput> ChannelSliceOperator::forward_device(
-    const gpu::ComputeInput& in) {
-    auto& ctx = compute::compute_context::instance();
-    const bool want_gpu = (compute_device() == compute::compute_device::RHI)
-        && ctx.available();
-    if (!want_gpu || !in.has_gpu() || count_ == 0) {
-        if (!in.has_cpu()) {
-            return mylib::result<gpu::ComputeOutput>::failure(
-                mylib::error_code::unavailable, "ChannelSlice GPU 回退缺少 CPU 输入");
-        }
-        auto r = forward(in.cpu);
-        if (!r.ok()) {
-            return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
-        }
-        return mylib::result<gpu::ComputeOutput>::success(
-            gpu::ComputeOutput::cpu_result(r.value(), in.layout));
-    }
-
-    // 形状：优先取 GpuTensor 携带的 shape
-    if (!in.gpu.has_shape() || in.gpu.shape().size() != 4) {
-        return mylib::result<gpu::ComputeOutput>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice: GPU 输入缺少 4D shape");
-    }
-    const auto& shp = in.gpu.shape();
-    const size_t B = shp[0];
-    const size_t C_src = shp[1];
-    const size_t H = shp[2];
-    const size_t W = shp[3];
-    if (src_off_ + count_ > C_src) {
-        return mylib::result<gpu::ComputeOutput>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice: src 通道区间越界");
-    }
-    const size_t C_dst = dst_off_ + count_;
-    const size_t HW = H * W;
-    const size_t total = B * count_ * HW;
-    if (total == 0) {
-        return mylib::result<gpu::ComputeOutput>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice: 元素总数为 0");
-    }
-
-    gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, B * C_dst * HW, in.layout)) {
-        return mylib::result<gpu::ComputeOutput>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
-    }
-    out.set_shape({B, C_dst, H, W});
-
-    auto* disp = ctx.dispatcher();
-    rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_channel_slice_hlsl
-        : gpu::shaders::k_channel_slice_glsl;
-    cfg.entry_point = "main";
-    cfg.local_size_x = 256;
-    cfg.name = "channel_slice";
-    cfg.push_constants = {
-        static_cast<uint32_t>(B), static_cast<uint32_t>(C_src),
-        static_cast<uint32_t>(C_dst), static_cast<uint32_t>(HW),
-        static_cast<uint32_t>(src_off_), static_cast<uint32_t>(dst_off_),
-        static_cast<uint32_t>(count_), static_cast<uint32_t>(total)
-    };
-
-    std::vector<rhi::descriptor_binding> bindings = {
-        {0, rhi::descriptor_type::storage_buffer, 1, 0},
-        {1, rhi::descriptor_type::storage_buffer, 1, 0}
-    };
-    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
-        return mylib::result<gpu::ComputeOutput>::failure(
-            mylib::error_code::internal_error, "ChannelSlice 着色器设置失败");
-    }
-    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(in.gpu.buffer()),
-                      rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(1, &out.buffer(), rhi::descriptor_type::storage_buffer);
-
-    auto dr = disp->dispatch_global(static_cast<uint32_t>(total), 1, 1);
-    if (!dr.success) {
-        return mylib::result<gpu::ComputeOutput>::failure(
-            mylib::error_code::internal_error, "ChannelSlice 调度失败: " + dr.error_message);
-    }
-
-    return mylib::result<gpu::ComputeOutput>::success(
-        gpu::ComputeOutput::gpu_result(std::move(out), in.layout));
-}
-
-} // namespace AI::neural_network::operators
-```
-
-- [ ] **Step 6: 注册算子并加入 CMake 源列表**
+- [x] **Step 6: 注册算子并加入 CMake 源列表**
 
 Edit `src/AI/neural_network/CMakeLists.txt` — 在 `operators/attention_operator.cpp`（第 53 行）之后追加两行（Task 2 的第二行此时一并写入）：
 
@@ -552,23 +208,24 @@ Edit `src/AI/neural_network/registry/builtin_registry.cpp` — 在既有 include
             LayoutKind::image);
 ```
 
-- [ ] **Step 7: 编译并运行测试**
+- [x] **Step 7: 编译并运行测试**
 
 Run: `cmake --build build --config Release --target test_gpu_channel_slice`
 Expected: 编译成功
 
 Run: `build\tests\Release\neural_network\test_gpu_channel_slice.exe`
-Expected: `[  PASSED  ] 2`，且 `[ChannelSlice offset] max_diff=0`
+Expected: `[ChannelSlice offset] max_diff=0`；用例数随硬化递增：本次交付时 `[  PASSED  ] 2`
+→ C1/I2 硬化后 7 → 本轮补部分写用例后 10（见本节末尾交付证据）
 
-- [ ] **Step 8: 验证注册生效**
+- [x] **Step 8: 验证注册生效**
 
 Run: `Select-String -Path src\AI\neural_network\registry\builtin_registry.cpp -Pattern '_channel_slice'`
 Expected: 命中注册调用所在行（`register_operator("_channel_slice", ...)`）
 
 Run: `build\tests\Release\neural_network\test_gpu_channel_slice.exe`
-Expected: `[  PASSED  ] 2`
+Expected: 全部用例 PASSED（同上，最终 10/10）
 
-- [ ] **Step 9: 提交**
+- [x] **Step 9: 提交**
 
 ```bash
 git add include/AI/neural_network/gpu/shaders/channel_slice_shader.h \
@@ -601,6 +258,17 @@ endif()
 target_compile_options(test_gpu_channel_slice PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_channel_slice COMMAND test_gpu_channel_slice)
 ```
+
+**Step 1–9 交付证据（Task 1 已完成）**
+
+| 提交 | 内容 |
+|---|---|
+| `4a341c3` | `feat(neural_network): 新增 _channel_slice GPU 原语（通道区间拷贝，双后端 shader + registry 注册）` —— Step 1–9 全部落地 |
+| `a0f2762` | `fix(neural_network): _channel_slice 修复整缓冲覆盖(C1)/梯度宽度(I2)/不可达 setup(I3) 并硬化测试` —— 覆盖版 shader 改为 `pc[7]=B*C_dst*HW` + 区间外写 0；`backward` 宽度以缓存为准；删除 `setup()` |
+| `10484d8` | `test(neural_network): _channel_slice 补充 DX12(HLSL) 确定性整缓冲覆盖 + M1 降级回归用例` —— HLSL 路径与 M1 降级纳入确定性覆盖 |
+| `8535286` | `feat(neural_network): _channel_slice_into 部分写 shader 对 + copy_into_gpu，backward 宽度显式失败(I2)` —— 新增 `k_channel_slice_into_*`（区间外保留原值）与 `copy_into_gpu`；`backward()` 未跑前向改为显式失败；新增 GL/DX12 确定性部分写用例 |
+
+验证：`build\tests\Release\neural_network\test_gpu_channel_slice.exe` → `[  PASSED  ] 10`（含原 7 个 + 本轮 2 个部分写用例 + 1 个 `backward` 无前向失败用例），exit 0。
 
 ---
 
@@ -1572,13 +1240,13 @@ git commit -m "feat(neural_network): GpuOperator::backward_gpu_tensor + conv2d/b
 **Covers:** S4, S2
 
 **Files:**
-- Modify: `include/AI/neural_network/operators/channel_slice_operator.h` + `src/AI/neural_network/operators/channel_slice_operator.cpp`（补 `copy_into_gpu`）
+- ~~Modify: `include/AI/neural_network/operators/channel_slice_operator.h` + `src/AI/neural_network/operators/channel_slice_operator.cpp`（补 `copy_into_gpu`）~~ —— **已在 Task 1 落地，本任务无需再改这两个文件**
 - Modify: `include/AI/neural_network/operators/c2f_operator.h`
 - Modify: `src/AI/neural_network/operators/c2f_operator.cpp`
 - Test: `tests/ai/neural_network/test_gpu_c2f.cpp`（新建）
 
 **Interfaces:**
-- Consumes: `ChannelSliceOperator`（含 `set_slice` / 新增 `copy_into_gpu`）、`ElementwiseAddOperator`、`cv1_ops_` / `bottleneck_ops_` / `cv2_ops_` 各子算子的 `forward_device` / `forward_multi_device`
+- Consumes: `ChannelSliceOperator`（`set_slice` 与 `copy_into_gpu` **均已存在**，见 Task 1 Step 1/2）、`ElementwiseAddOperator`、`cv1_ops_` / `bottleneck_ops_` / `cv2_ops_` 各子算子的 `forward_device` / `forward_multi_device`
 - Produces:
   - `bool C2fOperator::supports_gpu() const override { return true; }`
   - `mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(const gpu::ComputeInput& in) override;`
@@ -1589,129 +1257,62 @@ git commit -m "feat(neural_network): GpuOperator::backward_gpu_tensor + conv2d/b
 >
 > **关于 `create_sub`**：`CompositeOperator::create_sub`（`composite_operator.cpp:168-221`）对 `setup(config)` 是**按类型名硬编码的 if/else 链**（只认 `conv2d`/`batch_norm`/`dense`）。本计划**不修改它**——两个新算子均通过类型化 setter 配置，与 `silu`/`concat` 无需 setup 的既有先例一致。
 
-- [ ] **Step 1: 给 `ChannelSliceOperator` 补 `copy_into_gpu`**
+- [x] **Step 1: 直接使用已有的 `copy_into_gpu`（Task 1 已交付，本步无需写代码）**
 
-Edit `include/AI/neural_network/operators/channel_slice_operator.h` — 在 `forward_device` 声明之后追加：
+`ChannelSliceOperator::copy_into_gpu` 已在 Task 1 落地（提交 `8535286`），签名：
 
 ```cpp
-    // 把 src 的 [src_off, src_off+count) 通道拷贝进**已分配**的目标缓冲 dst 的
-    // [dst_off, dst_off+count) 区间。供复合算子组装 cat 输出，避免为每段新分配缓冲。
-    // dst 的通道维必须 ≥ dst_off + count。
-    mylib::result<void> copy_into_gpu(const gpu::GpuTensor& src, gpu::GpuTensor& dst,
-                                      size_t src_off, size_t dst_off, size_t count,
-                                      size_t batch, size_t hw);
+mylib::result<void> copy_into_gpu(const gpu::GpuTensor& src, gpu::GpuTensor& dst,
+                                  size_t src_off, size_t dst_off, size_t count,
+                                  size_t batch, size_t hw);
 ```
 
-Edit `src/AI/neural_network/operators/channel_slice_operator.cpp` — 追加实现：
+**语义（与 `forward_device` 的关键区别）**：使用 `k_channel_slice_into_*`（**部分写**），
+只把 `src[src_off, src_off+count)` 写进 `dst[dst_off, dst_off+count)`，**区间外保留 dst 原值**——
+所以 cat 的每一段都必须被写到（各段偏移合计铺满 `[0, C_dst)`），否则未覆盖的通道是"未定义的原值"
+（目标缓冲是新分配的，不是 0）。而 `forward_device` 走覆盖版 shader，会把整缓冲填满（区间外 = 0）。
+
+- `C_dst` 由 **`dst.element_count() / (batch*hw)` 反推**（不假设 `C_dst == dst_off + count`），
+  因此 dst 可以比 src 宽 —— 这正是它承担 cat 组装的原因。
+- 校验：`ctx.available()`、`src.has_gpu_buffer() && dst.has_gpu_buffer()`、`count/batch/hw > 0`、
+  `src.has_shape() && shape().size() == 4`、`src_off+count <= C_src`、`dst_off+count <= C_dst`。
+- 线程数 = `batch*count*hw`（只扫写入区），`dispatch_global(batch*count*hw, 1, 1)`；
+  绑定用 `shared_ptr` 重载（`bind_buffer(i, &buf, rhi::descriptor_type::storage_buffer)`）。
+
+**验证已由 `test_gpu_channel_slice.cpp` 承担**（本任务不必重复造断言）：
+`copy_into_gpu_writes_region_only`（GL）与 `copy_into_gpu_writes_region_only_hlsl`（DX12），
+配置取 `B=2, C_src=6, C_dst=6, HW=4, src_off=2, dst_off=1, count=2`（**两端都有保留区**），
+目标缓冲预置毒值 777 且调度前先断言毒值命中；断言区间内 == 源对应通道、区间外仍为 777。
+
+C2f 里 cat 组装的调用形态（`i` = 段序号，`h = out_channels_/2`）：
 
 ```cpp
-mylib::result<void> ChannelSliceOperator::copy_into_gpu(
-    const gpu::GpuTensor& src, gpu::GpuTensor& dst,
-    size_t src_off, size_t dst_off, size_t count,
-    size_t batch, size_t hw) {
-    auto& ctx = compute::compute_context::instance();
-    if (!ctx.available() || !src.has_gpu_buffer() || !dst.has_gpu_buffer()) {
-        return mylib::result<void>::failure(
-            mylib::error_code::unavailable, "ChannelSlice::copy_into_gpu: GPU 缓冲不可用");
-    }
-    if (count == 0 || batch == 0 || hw == 0) {
-        return mylib::result<void>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice::copy_into_gpu: 尺寸非法");
-    }
-    if (!src.has_shape() || src.shape().size() != 4) {
-        return mylib::result<void>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice::copy_into_gpu: src 缺 4D shape");
-    }
-    const size_t C_src = src.shape()[1];
-    if (src_off + count > C_src) {
-        return mylib::result<void>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice::copy_into_gpu: src 区间越界");
-    }
-    // dst 通道数由元素总数反推（B 与 HW 已知）
-    const size_t C_dst = dst.element_count() / (batch * hw);
-    if (dst_off + count > C_dst) {
-        return mylib::result<void>::failure(
-            mylib::error_code::invalid_argument, "ChannelSlice::copy_into_gpu: dst 区间越界");
-    }
-    const size_t total = batch * count * hw;
-
-    auto* disp = ctx.dispatcher();
-    rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_channel_slice_hlsl
-        : gpu::shaders::k_channel_slice_glsl;
-    cfg.entry_point = "main";
-    cfg.local_size_x = 256;
-    cfg.name = "channel_slice_into";
-    cfg.push_constants = {
-        static_cast<uint32_t>(batch), static_cast<uint32_t>(C_src),
-        static_cast<uint32_t>(C_dst), static_cast<uint32_t>(hw),
-        static_cast<uint32_t>(src_off), static_cast<uint32_t>(dst_off),
-        static_cast<uint32_t>(count), static_cast<uint32_t>(total)
-    };
-
-    std::vector<rhi::descriptor_binding> bindings = {
-        {0, rhi::descriptor_type::storage_buffer, 1, 0},
-        {1, rhi::descriptor_type::storage_buffer, 1, 0}
-    };
-    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
-        return mylib::result<void>::failure(
-            mylib::error_code::internal_error, "ChannelSlice::copy_into_gpu 着色器设置失败");
-    }
-    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(src.buffer()),
-                      rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(1, &dst.buffer(), rhi::descriptor_type::storage_buffer);
-
-    auto dr = disp->dispatch_global(static_cast<uint32_t>(total), 1, 1);
-    if (!dr.success) {
-        return mylib::result<void>::failure(
-            mylib::error_code::internal_error,
-            "ChannelSlice::copy_into_gpu 调度失败: " + dr.error_message);
-    }
-    return mylib::result<void>::success();
+// gpu_cat_.gpu 已分配 [B, (n_+2)*h, H, W]；逐段写入，段偏移恰好铺满整个通道维
+for (size_t i = 0; i < n_ + 2; ++i) {
+    auto w = slice_op_->copy_into_gpu(gpu_flows_[i].gpu, gpu_cat_.gpu,
+                                      /*src_off=*/0, /*dst_off=*/i * h,
+                                      /*count=*/h, /*batch=*/B, /*hw=*/HW);
+    if (!w.ok()) return mylib::result<gpu::ComputeOutput>::failure(
+        w.error(), "C2f GPU: cat 写入第 " + std::to_string(i) + " 段失败: " + w.message());
 }
 ```
 
-同时在 `test_gpu_channel_slice.cpp` 追加一个用例验证 `copy_into_gpu`（写入 `[2,4,2,2]` 的 `[1,3)` 区间，其 `[0]` 通道保持 0）：
+> **断言口径修正记录**：本计划初版在此处的示例断言自相矛盾 —— 同一个索引 `4`（= `b0` 的通道 1，
+> `s=0`）既被断言为 `dst_cpu[4]`（"保留原值"）又被断言为 `src_cpu[2*4]`（写入值 8）。
+> 按 `dst=[2,4,2,2]`、`HW=4`、`dst_off=1`、`count=3` 实算：**通道 1..3 被写入**，只有**通道 0 保留**
+> （且因 `dst_off+count == C_dst`，本例没有后缀保留区）。所以正确断言是：
+> 索引 `4` → **写入值** `src_cpu[2*4]`（= 8）；"保留原值"应点名的索引是 **0**（`b0,c0,s0`）与
+> **16**（`b1,c0,s0`，旧稿误写成 `4` —— 那其实是 `b0` 的通道 1）。
+> 另注：用 `make_seq` 填 dst 时"原值 == 线性索引"，若某个未写入区恰好期望 0，断言会与"写 0"混淆；
+> 故真实测试改用毒值 777 预置目标缓冲（见上文）。修正后的等价断言：
 
 ```cpp
-DEBUG_TEST_F(gpu_channel_slice_fixture, copy_into_gpu_writes_region_only) {
-    auto& ctx = compute::compute_context::instance();
-    if (!ctx.available()) {
-        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
-        DEBUG_EXPECT_TRUE(true);
-        return;
-    }
-
-    auto src_cpu = make_seq({2, 6, 2, 2});
-    auto dst_cpu = make_seq({2, 4, 2, 2});
-
-    gpu::GpuTensor src_g, dst_g;
-    DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(src_g, src_cpu.size(), LayoutKind::image));
-    src_g.set_host(src_cpu.values(), LayoutKind::image);
-    src_g.set_shape({2, 6, 2, 2});
-    DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(src_g));
-
-    DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(dst_g, dst_cpu.size(), LayoutKind::image));
-    dst_g.set_host(dst_cpu.values(), LayoutKind::image);
-    dst_g.set_shape({2, 4, 2, 2});
-    DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(dst_g));
-
-    operators::ChannelSliceOperator op;
-    op.set_compute_device(compute::compute_device::RHI);
-    auto r = op.copy_into_gpu(src_g, dst_g, /*src_off=*/2, /*dst_off=*/1,
-                             /*count=*/3, /*batch=*/2, /*hw=*/4);
-    DEBUG_EXPECT_TRUE(r.ok());
-
-    gpu::GpuTensor dl = dst_g.share_buffer();
-    DEBUG_EXPECT_TRUE(ctx.download_from_gpu(dl));
-    // 通道 0（每样本 4 个元素）未被写入，应保持原值
-    DEBUG_EXPECT_FLOAT_EQ(dl.host_data()[0], dst_cpu.data()[0], 1e-6f);
-    DEBUG_EXPECT_FLOAT_EQ(dl.host_data()[4], dst_cpu.data()[4], 1e-6f);
-    // 通道 1..3 应等于 src 的通道 2..4
-    DEBUG_EXPECT_FLOAT_EQ(dl.host_data()[4 * 1], src_cpu.data()[2 * 4], 1e-6f);
-    DEBUG_EXPECT_FLOAT_EQ(dl.host_data()[4 * 3 + 3], src_cpu.data()[4 * 4 + 3], 1e-6f);
-}
+// 保留区（通道 0）：每样本的 [0,4) 线性区间未被写入，应保持原值
+DEBUG_EXPECT_FLOAT_EQ(dl.host_data()[0],  dst_cpu.data()[0],  1e-6f);   // b0,c0,s0
+DEBUG_EXPECT_FLOAT_EQ(dl.host_data()[16], dst_cpu.data()[16], 1e-6f);   // b1,c0,s0
+// 写入区（通道 1..3）← src 通道 2..4：dst[b, 1+c, s] == src[b, 2+c, s]
+DEBUG_EXPECT_FLOAT_EQ(dl.host_data()[4 * 1],     src_cpu.data()[2 * 4],     1e-6f);  // b0,c1,s0 ← 8
+DEBUG_EXPECT_FLOAT_EQ(dl.host_data()[4 * 3 + 3], src_cpu.data()[4 * 4 + 3], 1e-6f);  // b0,c3,s3 ← 19
 ```
 
 - [ ] **Step 2: 改造 C2f 头文件**
@@ -2079,15 +1680,15 @@ Expected: `[  PASSED  ] 1`，`[C2f forward] max_diff` < 1e-3
 - [ ] **Step 8: 提交**
 
 ```bash
-git add include/AI/neural_network/operators/channel_slice_operator.h \
-        src/AI/neural_network/operators/channel_slice_operator.cpp \
-        tests/ai/neural_network/test_gpu_channel_slice.cpp \
-        include/AI/neural_network/operators/c2f_operator.h \
+git add include/AI/neural_network/operators/c2f_operator.h \
         src/AI/neural_network/operators/c2f_operator.cpp \
         tests/ai/neural_network/test_gpu_c2f.cpp \
         tests/ai/neural_network/CMakeLists.txt
 git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottleneck→cat→cv2 全链子算子委托）"
 ```
+
+> 注：`channel_slice_operator.*` 与 `test_gpu_channel_slice.cpp` **不在此提交** —— `copy_into_gpu`
+> 及其测试已在 Task 1 交付。
 
 ---
 
@@ -2102,6 +1703,12 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 **Interfaces:**
 - Consumes: `cv1_ops_`/`bottleneck_ops_`/`cv2_ops_` 各子算子的 `backward_gpu_tensor`（Task 3 产出）、`slice_op_->copy_into_gpu`、`add_op_->forward_multi_device`
 - Produces: `mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(const gpu::GpuTensor&)` — 返回 GPU 上的 dX；`bool C2fOperator::sync_cpu_backward_cache_from_gpu()`
+
+> **`copy_into_gpu` 为部分写（区间外保留原值）——本任务的两处用法必须"段铺满目标通道维"**：
+> ① Step 3 第 2 段的 `grad_f[i]` 是**新分配**缓冲，`dst_off=0, count=h` 且其通道维恰为 `h` → 全覆盖，安全；
+> ② 第 4 段 `grad_cv1` 的两次写入 `dst_off=0/ h`、`count=h`，而 `C_dst = out_channels_ = 2h` → 两段恰好铺满。
+> 若将来出现"只写一部分"的用法，未覆盖通道会保留新分配缓冲的**未定义值**（不是 0）——那种场景应改用
+> `forward_device`（整缓冲覆盖）或先自行初始化目标缓冲。
 
 - [ ] **Step 1: 在测试中追加反向用例**
 
@@ -2650,7 +2257,7 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 **3. 类型一致性**
 
 - `GpuOperator::backward_gpu_tensor(const GpuTensor&) -> mylib::result<GpuTensor>` —— Task 3 定义，Task 4/5/6 一致使用。
-- `ChannelSliceOperator::set_slice(size_t, size_t, size_t)` 与 `copy_into_gpu(const GpuTensor&, GpuTensor&, size_t, size_t, size_t, size_t, size_t) -> mylib::result<void>` —— Task 1 定义（`copy_into_gpu` 在 Task 4 Step 1 补充），Task 4/5 一致使用。
+- `ChannelSliceOperator::set_slice(size_t, size_t, size_t)` 与 `copy_into_gpu(const GpuTensor&, GpuTensor&, size_t, size_t, size_t, size_t, size_t) -> mylib::result<void>` —— **均在 Task 1 已交付**（`copy_into_gpu` 随 `k_channel_slice_into_*` 部分写 shader 对一并落地，见 Task 1 Step 1/2 与交付证据），Task 4/5 一致使用。
 - `ElementwiseAddOperator::add_gpu(const GpuTensor&, const GpuTensor&) -> mylib::result<GpuTensor>` —— Task 2 定义，Task 6 使用。
 - `compute_device()` / `set_compute_device()` / `supports_gpu()` 均为 `GpuOperator` / `OperatorBase` 既有成员，命名一致。
 - 测试目标名 `test_gpu_channel_slice` / `test_gpu_elementwise_add` / `test_gpu_backward_tensor` / `test_gpu_c2f` 在源文件名、CMake `NAME`/`SOURCES`、`add_test` 三处一致。
