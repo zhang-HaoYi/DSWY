@@ -47,6 +47,11 @@ private:
 
     // 状态
     bool m_maximized = false;
+    // 最大化前保存的窗口 rect（位置+尺寸），用于还原时恢复原窗口大小
+    int m_restore_x = 0;
+    int m_restore_y = 0;
+    int m_restore_w = 0;
+    int m_restore_h = 0;
     bool m_hover_minimize = false;
     bool m_hover_maximize = false;
     bool m_hover_close = false;

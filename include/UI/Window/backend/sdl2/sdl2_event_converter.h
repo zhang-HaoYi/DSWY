@@ -187,7 +187,12 @@ private:
     }
 
     bool convert_window_event(const SDL_Event& e, ui_event& out_event, uint32_t native_id) const {
-        if (e.window.event == SDL_WINDOWEVENT_RESIZED) {
+        // 问题3修复：RESIZED 与 SIZE_CHANGED 均表示窗口尺寸变化，都应转换为
+        // window_resize 事件触发 scene 重排。此前只认 RESIZED，而 RHI 后端最大化
+        // （SDL_SetWindowFullscreen）在 Windows 上常只回投 SIZE_CHANGED ⇒ 事件丢失、
+        // 控件不重排。重复触发无害（scene::on_resize 幂等重排）。
+        if (e.window.event == SDL_WINDOWEVENT_RESIZED ||
+            e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
             out_event = ui_event::window_resize(e.window.data1, e.window.data2, native_id);
             return true;
         }

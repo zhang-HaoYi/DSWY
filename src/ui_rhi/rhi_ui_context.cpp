@@ -1,6 +1,7 @@
 #include "../../include/UI/Window/backend/rhi/rhi_ui_context.h"
 #include "../../include/rhi/device.h"
 #include "../../include/rhi/command_queue.h"
+#include "../../include/message/print.hpp"
 
 // 窗口属性补齐（S4.5）：有外部窗口且 SDL 可用时用 SDL 原生 API 下发；
 // 否则走「记录缓存 + 安全空转」软实现。SDL 依赖仅在编译期可用时引入，
@@ -93,7 +94,12 @@ void rhi_ui_context::set_fullscreen(bool enable) {
 #ifdef MYLIB_SDL2_FOUND
     if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
         SDL_SetWindowFullscreen(sdl_win, enable ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+        print(MES::_log, "<RHI_UI_Ctx> set_fullscreen(" + std::string(enable ? "on" : "off") + ") SDL 下发");
+    } else {
+        print(MES::_war, "<RHI_UI_Ctx> set_fullscreen(" + std::string(enable ? "on" : "off") + ") 无 SDL 外部窗口");
     }
+#else
+    print(MES::_war, "<RHI_UI_Ctx> set_fullscreen: SDL 不可用，仅记录状态");
 #endif
 }
 
@@ -168,6 +174,9 @@ void rhi_ui_context::set_size(int width, int height) {
 #ifdef MYLIB_SDL2_FOUND
     if (SDL_Window* sdl_win = static_cast<SDL_Window*>(external_sdl_window())) {
         SDL_SetWindowSize(sdl_win, width, height);
+    } else {
+        print(MES::_war, "<RHI_UI_Ctx> set_size(" + std::to_string(width) + "x" +
+              std::to_string(height) + ") 无 SDL 外部窗口，仅更新渲染器");
     }
 #endif
     if (m_renderer) {

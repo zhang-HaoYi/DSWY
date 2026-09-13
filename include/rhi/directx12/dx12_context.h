@@ -108,6 +108,9 @@ namespace directx12 {
                 }
             }
 
+            // 对齐 OpenGL 后端格式，输出 Direct3D 12 硬件信息
+            print_dx12_info();
+
             if (!create_command_queue()) {
                 print(MES::_err, "<DX12_Context> 创建命令队列失败");
                 return false;
@@ -351,10 +354,100 @@ namespace directx12 {
             return m_rtv_descriptor_size;
         }
 
+        // 诊断：从当前 back buffer 读回 (0,0) 像素，确认渲染是否真的写入 swapchain
+        uint32_t readback_pixel_debug() {
+            if (!m_device || !m_swap_chain) return 0xFFFFFFFF;
+            ID3D12Resource* bb = get_current_render_target();
+            if (!bb) return 0xFFFFFFFF;
+            D3D12_RESOURCE_DESC td = bb->GetDesc();
+            const UINT pitch = 4;
+            D3D12_RESOURCE_DESC rd = {};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = pitch; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+            rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+            hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
+            ComPtr<ID3D12Resource> rb;
+            if (FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)))) return 0xFFFFFFFF;
+            ComPtr<ID3D12CommandAllocator> alloc;
+            ComPtr<ID3D12GraphicsCommandList> cmd;
+            if (FAILED(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)))) return 0xFFFFFFFF;
+            if (FAILED(m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmd)))) return 0xFFFFFFFF;
+            const UINT frame = get_current_frame_index();
+            const D3D12_RESOURCE_STATES cur = get_backbuffer_state(frame);
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = bb; b.Transition.Subresource = 0;
+            b.Transition.StateBefore = cur; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            cmd->ResourceBarrier(1, &b);
+            D3D12_TEXTURE_COPY_LOCATION dst = {};
+            dst.pResource = rb.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint.Footprint.Width = 1; dst.PlacedFootprint.Footprint.Height = 1;
+            dst.PlacedFootprint.Footprint.Depth = 1; dst.PlacedFootprint.Footprint.RowPitch = pitch;
+            dst.PlacedFootprint.Footprint.Format = td.Format;
+            D3D12_TEXTURE_COPY_LOCATION src = {};
+            src.pResource = bb; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex = 0;
+            cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE; b.Transition.StateAfter = cur;
+            cmd->ResourceBarrier(1, &b);
+            cmd->Close();
+            ID3D12CommandList* lists[] = { cmd.Get() };
+            m_command_queue->ExecuteCommandLists(1, lists);
+            wait_for_gpu();
+            uint32_t px = 0xFFFFFFFF;
+            void* p = nullptr;
+            D3D12_RANGE rr = { 0, 4 };
+            if (SUCCEEDED(rb->Map(0, &rr, &p))) { std::memcpy(&px, p, 4); rb->Unmap(0, nullptr); }
+            return px;
+        }
+
+        // 诊断：用全新独立命令列表直接 clear 当前 back buffer（绕过 UI 命令录制链）
+        void clear_back_buffer_test() {
+            if (!m_device || !m_swap_chain) return;
+            ID3D12Resource* bb = get_current_render_target();
+            if (!bb) return;
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv = get_current_rtv_handle();
+            const UINT frame = get_current_frame_index();
+            const D3D12_RESOURCE_STATES cur = get_backbuffer_state(frame);
+            ComPtr<ID3D12CommandAllocator> alloc;
+            ComPtr<ID3D12GraphicsCommandList> cmd;
+            if (FAILED(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)))) return;
+            if (FAILED(m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmd)))) return;
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = bb; b.Transition.Subresource = 0;
+            b.Transition.StateBefore = cur; b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            cmd->ResourceBarrier(1, &b);
+            float red[4] = { 1, 0, 0, 1 };
+            cmd->ClearRenderTargetView(rtv, red, 0, nullptr);
+            cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET; b.Transition.StateAfter = cur;
+            cmd->ResourceBarrier(1, &b);
+            cmd->Close();
+            ID3D12CommandList* lists[] = { cmd.Get() };
+            m_command_queue->ExecuteCommandLists(1, lists);
+            wait_for_gpu();
+            set_backbuffer_state(frame, cur);
+            print(MES::_inf, "<DX12_Context> 独立 clear 测试已提交");
+        }
+
         void present() {
             if (m_swap_chain) {
                 m_swap_chain->Present(1, 0);
+                UINT old_idx = m_current_frame_index;
                 m_current_frame_index = m_swap_chain->GetCurrentBackBufferIndex();
+                // 诊断：比较 m_render_targets[index] 与 swapchain GetBuffer 是否为同一资源
+                ComPtr<ID3D12Resource> cur;
+                if (SUCCEEDED(m_swap_chain->GetBuffer(m_current_frame_index, IID_PPV_ARGS(&cur)))) {
+                    uintptr_t tracked = 0;
+                    if (m_current_frame_index < m_render_targets.size() && m_render_targets[m_current_frame_index])
+                        tracked = reinterpret_cast<uintptr_t>(m_render_targets[m_current_frame_index].Get());
+                    print(MES::_inf, "<DX12_Context> present 后 idx=" +
+                          std::to_string(m_current_frame_index) +
+                          " tracked=" + std::to_string(static_cast<long long>(tracked)) +
+                          " swapBuf=" + std::to_string(static_cast<long long>(reinterpret_cast<uintptr_t>(cur.Get()))));
+                }
             }
         }
 
@@ -506,6 +599,75 @@ namespace directx12 {
 
             return nullptr;
         }
+        // 输出 Direct3D 12 硬件信息（格式与 OpenGL 后端对齐）
+        void print_dx12_info() {
+            if (!m_device) return;
+
+            // 通过设备反查其对应的 DXGI 适配器（覆盖 GPU 选择失败回退默认设备的场景）
+            ComPtr<IDXGIDevice> dxgi_device;
+            if (FAILED(m_device->QueryInterface(IID_PPV_ARGS(&dxgi_device)))) return;
+            ComPtr<IDXGIAdapter1> adapter;
+            // IDXGIDevice::GetAdapter 仅接受 IDXGIAdapter**，先取基类接口再查询 IDXGIAdapter1
+            ComPtr<IDXGIAdapter> base_adapter;
+            if (FAILED(dxgi_device->GetAdapter(base_adapter.GetAddressOf()))) return;
+            if (FAILED(base_adapter.As(&adapter))) return;
+            DXGI_ADAPTER_DESC1 desc = {};
+            if (FAILED(adapter->GetDesc1(&desc))) return;
+
+            char name[256];
+            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr);
+
+            // 查询设备支持的最高功能级别作为版本信息
+            D3D_FEATURE_LEVEL levels[] = {
+                D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+                D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2
+            };
+            D3D12_FEATURE_DATA_FEATURE_LEVELS fl_data = {};
+            fl_data.NumFeatureLevels = 5;
+            fl_data.pFeatureLevelsRequested = levels;
+            D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+            if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS,
+                                                        &fl_data, sizeof(fl_data)))) {
+                fl = fl_data.MaxSupportedFeatureLevel;
+            }
+
+            print(MES::_inf, "<DX12_Context> DirectX 12信息:");
+            print(MES::_inf, "  - 厂商: " + vendor_id_to_string(desc.VendorId));
+            print(MES::_inf, "  - 渲染器: " + std::string(name));
+            print(MES::_inf, "  - 版本: Direct3D 12 (功能级别 " + feature_level_to_string(fl) + ")");
+            print(MES::_inf, "  - 显存: " + std::to_string(desc.DedicatedVideoMemory / (1024 * 1024)) + " MB");
+        }
+
+        // 将 PCI 厂商 ID 转换为可读名称
+        static std::string vendor_id_to_string(uint32_t vendor_id) {
+            switch (vendor_id) {
+                case 0x10DE: return "NVIDIA Corporation";
+                case 0x1002:
+                case 0x1022: return "ATI Technologies Inc. (AMD)";
+                case 0x8086:
+                case 0x8087: return "Intel Corporation";
+                case 0x1414: return "Microsoft Corporation";
+                case 0x5143: return "Qualcomm";
+                default: {
+                    char buf[16];
+                    snprintf(buf, sizeof(buf), "未知 (0x%04X)", static_cast<int>(vendor_id));
+                    return std::string(buf);
+                }
+            }
+        }
+
+        // 将功能级别转换为可读字符串
+        static std::string feature_level_to_string(D3D_FEATURE_LEVEL fl) {
+            switch (fl) {
+                case D3D_FEATURE_LEVEL_11_0: return "11.0";
+                case D3D_FEATURE_LEVEL_11_1: return "11.1";
+                case D3D_FEATURE_LEVEL_12_0: return "12.0";
+                case D3D_FEATURE_LEVEL_12_1: return "12.1";
+                case D3D_FEATURE_LEVEL_12_2: return "12.2";
+                default: return "未知";
+            }
+        }
+
         bool create_device() {
             HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, 
                                            IID_PPV_ARGS(&m_device));

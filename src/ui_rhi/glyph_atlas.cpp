@@ -1,6 +1,7 @@
 #include "../../include/UI/Window/backend/rhi/glyph_atlas.h"
 #include "../../include/rhi/device.h"
 #include "../../include/rhi/active_device.h"
+#include "../../include/message/print.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -119,7 +120,10 @@ bool glyph_atlas::flush_to_gpu() {
     if (!m_dirty) return false;
 
     auto* dev = rhi::get_active_device();
-    if (!dev) return false;
+    if (!dev) {
+        print(MES::_err, "<GlyphAtlas> flush_to_gpu: 无活动 RHI 设备");
+        return false;
+    }
 
     // 如果纹理不存在或尺寸不匹配，创建新纹理
     if (!m_texture) {
@@ -130,13 +134,24 @@ bool glyph_atlas::flush_to_gpu() {
             1, 1,
             rhi::texture_usage::sampled | rhi::texture_usage::transfer_dst
         );
-        if (!m_texture) return false;
+        if (!m_texture) {
+            print(MES::_err, "<GlyphAtlas> flush_to_gpu: 创建纹理失败 (设备后端=" +
+                  std::to_string(static_cast<int>(dev->get_backend_type())) + ")");
+            return false;
+        }
     }
 
     // 上传整个纹理
     m_texture->upload_data(m_pixels.data());
     m_dirty = false;
-
+    {
+        size_t nz_alpha = 0;
+        for (size_t i = 3; i < m_pixels.size(); i += 4) if (m_pixels[i] > 0) ++nz_alpha;
+        print(MES::_inf, "<GlyphAtlas> flush_to_gpu: " +
+              std::to_string(m_width) + "x" + std::to_string(m_height) +
+              " 字形数=" + std::to_string(m_glyph_map.size()) +
+              " 非零alpha像素=" + std::to_string(nz_alpha));
+    }
     return true;
 }
 

@@ -261,6 +261,25 @@ if (ctx.query_vram(vi)) {
 
 监控器生命周期由 `compute_context` 管理：惰性创建，`shutdown()` 转发 `release_vram_monitor()` 在 GL 上下文关闭前释放。
 
+### 批处理缓冲生命周期（DX12 悬垂修复，2026-09-13）
+
+**必须遵守的规则**：批处理录制模式（`begin_batch()` → 算子 dispatch 仅录制 → `end_batch_submit()`）下，被 dispatch 引用的 storage buffer **必须活到批尾执行**。
+
+**背景（根因）**：`compute_shader_dispatcher::record_batch_dispatch()` 会把本次 dispatch 的屏障目标快照进一个**延迟执行**的 lambda。而神经网络分支的 GPU 缓冲经 `compute_context::create_gpu_buffer` → `dx12_device::create_staging_buffer` **直接创建、不经任何缓冲池**，由算子局部 `GpuTensor` 的 `shared_ptr` 独占——算子返回后缓冲对象即析构。若批 lambda 只持有裸 `buffer*`，批尾执行时 `dx12_command_buffer::uav_barrier(buffer&)` 内部的 `dynamic_cast` 就会打到悬垂内存，MSVC 抛 `std::__non_rtti_object`（异常消息即 `Access violation - no RTTI data!`，易被误读为空指针解引用）；又因其发生在 `ensure_descriptor_set()`（位于 `dispatch()` 的 `try` 之外）中，异常会逃逸整个前向，表现为测试框架的 "Unexpected exception"。
+
+**修复后的现状**：`compute_shader.h` 新增 `bound_storage_buffer_owners_`（`std::vector<std::shared_ptr<buffer>>`），`bind_buffer()` 的 `shared_ptr` 重载在登记屏障目标的同时登记强引用；`record_batch_dispatch()` 快照该集合并捕获进批 lambda，使被引用的 storage buffer 存活到本批执行结束——描述符堆引用的 GPU 资源随之保持有效。
+
+**编写算子时的注意点**：
+- 走 GPU 的算子请用 `disp->bind_buffer(binding, &tensor.buffer(), ...)`（`shared_ptr` 重载）——这是唯一能随批保活的形式；
+- 若用 `unique_ptr<buffer>*` 重载，无共享所有权，须自行保证缓冲在批尾提交前不被释放（当前 AI 各路径均未使用该重载）；
+- GPU 训练/推理链路强制 `operator_fusion = false`（融合算子尚无配套 GPU backward），独立 conv/bn/silu 各自 dispatch，屏障与描述符均在批内。
+
+**相关回归**：`test_gpu_cpu_benchmark_dx12`（修复前两端必崩；修复后 2/2 PASSED，训练 CPU/DX12 loss 均 22.8506→14.2169、推理 `max_diff=0.000000`）；GL 侧 `test_gpu_cpu_benchmark` 2/2 PASSED。
+
+**可考量（未在本次改动）**：
+- `ensure_descriptor_set()` 位于 `dispatch()` 的 `try` 之外，任何构造期异常都会中断整个前向，而非降级为 `result.error_message`；
+- 神经网络分支 DX12 全程未使用 `dx12_buffer_pool`（日志无 `<DX12_Buffer_Pool>`），与 GL 侧"池化 + 延迟退役"模型不对称——这是本次悬垂问题得以出现的结构性背景。
+
 ### 测试覆盖
 
 | 测试 | 用例数 | 验证内容 |
@@ -273,6 +292,7 @@ if (ctx.query_vram(vi)) {
 | `test_gpu_pooling_backward` | 12 | 池化 backward 梯度 |
 | `test_gpu_conv2d_gemm` | 6 | GEMM 正确性 |
 | `test_gpu_conv2d_benchmark` | 9 | GEMM 性能基准 |
+| `test_gpu_cpu_benchmark_dx12` | 2 | CPU vs DX12 训练+推理基准（DX12 批处理悬垂缓冲回归） |
 
 ## GEMM 运行时路由与内存对齐
 

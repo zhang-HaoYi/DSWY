@@ -506,7 +506,7 @@ mylib::result<void> Conv2dOperator::ensure_params_on_gpu(LayoutKind layout) {
 // GPU 核：Conv2d forward direct（每线程一个输出像素）
 mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
     const gpu::GpuTensor& input) {
-    print(MES::_inf, "<Conv2d> [DIAG] entering forward_gpu_impl");
+    print(MES::_log, "<Conv2d> [DIAG] entering forward_gpu_impl");
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) {
         return mylib::result<gpu::GpuTensor>::failure(
@@ -610,18 +610,18 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "创建 Conv2d 描述符集失败");
     }
-    print(MES::_inf, "<Conv2d> [DIAG] binding buffer 0: gpu_weight");
+    print(MES::_log, "<Conv2d> [DIAG] binding buffer 0: gpu_weight");
     disp->bind_buffer(0, &gpu_weight.buffer(), rhi::descriptor_type::storage_buffer);
-    print(MES::_inf, "<Conv2d> [DIAG] binding buffer 1: input");
+    print(MES::_log, "<Conv2d> [DIAG] binding buffer 1: input");
     disp->bind_buffer(1, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
                       rhi::descriptor_type::storage_buffer);
-    print(MES::_inf, "<Conv2d> [DIAG] binding buffer 2: gpu_bias");
+    print(MES::_log, "<Conv2d> [DIAG] binding buffer 2: gpu_bias");
     disp->bind_buffer(2, &gpu_bias.buffer(), rhi::descriptor_type::storage_buffer);
-    print(MES::_inf, "<Conv2d> [DIAG] binding buffer 3: out");
+    print(MES::_log, "<Conv2d> [DIAG] binding buffer 3: out");
     disp->bind_buffer(3, &out.buffer(), rhi::descriptor_type::storage_buffer);
 
     // dispatch: (OW, OH, B*OC) → 使用 dispatch_global
-    print(MES::_inf, "<Conv2d> [DIAG] about to dispatch conv2d: OW={}, OH={}, B*OC={}",
+    print(MES::_log, "<Conv2d> [DIAG] about to dispatch conv2d: OW={}, OH={}, B*OC={}",
           OW, OH, B * OC);
     auto dr = disp->dispatch_global(
         static_cast<uint32_t>(OW),
@@ -944,7 +944,7 @@ mylib::result<gpu::ComputeOutput> Conv2dOperator::forward_device(
 
 // GPU backward：3 步 dispatch（grad_input / grad_weights / grad_bias）
 mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_output) {
-    print(MES::_inf, "<Conv2d> [DIAG] entering backward_gpu_impl");
+    print(MES::_log, "<Conv2d> [DIAG] entering backward_gpu_impl");
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) {
         return mylib::result<Tensor>::failure(

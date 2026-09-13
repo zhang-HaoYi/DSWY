@@ -2,6 +2,7 @@
 #include "../../include/rhi/active_device.h"
 #include "../../include/rhi/device.h"
 #include "../../include/rhi/resources.h"
+#include "../../include/message/print.hpp"
 
 #include <GL/glew.h>
 #include <cstring> // memcpy
@@ -340,6 +341,17 @@ void rhi_ui_font_impl::fill_glyph_from_data(const glyph_data& gd, ui_glyph& glyp
     auto* active_dev = rhi::get_active_device();
     const bool is_dx = active_dev &&
         active_dev->get_backend_type() == rhi::backend_type::directx12;
+
+    static bool s_glyph_logged = false;
+    if (!s_glyph_logged) {
+        s_glyph_logged = true;
+        print(MES::_inf, "<RHI_Font> fill_glyph 首次: is_dx=" +
+              std::to_string(static_cast<int>(is_dx)) + " in_atlas=" +
+              std::to_string(static_cast<int>(gd.in_atlas)) + " atlas=" +
+              std::to_string(static_cast<int>(m_atlas != nullptr)) + " legacy=" +
+              std::to_string(static_cast<int>(gd.legacy_gl_texture_id != nullptr)) +
+              " active_dev=" + std::to_string(static_cast<int>(active_dev != nullptr)));
+    }
 
     // 优先使用图集纹理
     if (gd.in_atlas && m_atlas && is_dx) {

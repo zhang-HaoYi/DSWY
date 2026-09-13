@@ -597,6 +597,13 @@ void conv2d_layer::forward_gpu(const core::aligned_vector<float>& batch_input, i
             return;
         }
 
+        // 链尾边界：sync_to_host 仅在输出为 device_only 时下载一次（惰性驻留）
+        if (auto r = backend_ref.sync_to_host(output_buf); !r.ok()) {
+            print(MES::_war, "<AI_NET_CONV2D> 回读输出失败，回退到CPU: " + r.error_string());
+            forward_cpu(batch_input, batch_size);
+            return;
+        }
+
         std::copy(output_buf.host_data.begin(), output_buf.host_data.end(),
                  output.begin() + b * out_channels * output_height * output_width);
     }

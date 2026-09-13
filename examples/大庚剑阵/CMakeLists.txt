@@ -2,7 +2,7 @@
 # 「大庚剑阵」飞剑粒子群动画 —— 基于 my-lib WindowUI(SDL2) 复刻 three.js 原型
 #
 # 构建：cmake --build build --target example_dageng_sword_formation
-# 运行：build/bin/<配置>/examples/大庚剑阵/example_dageng_sword_formation.exe
+# 运行：build/bin/<配置>/大庚剑阵/example_dageng_sword_formation.exe
 
 set(DAGENG_SOURCES sword_formation.cpp)
 
@@ -41,4 +41,18 @@ if(TARGET SDL2::SDL2)
     target_compile_definitions(example_dageng_sword_formation PRIVATE MYLIB_UI_SDL2_ENABLED)
 else()
     message(WARNING "未找到 SDL2::SDL2，跳过 大庚剑阵 示例构建（需要 vcpkg 安装 sdl2/sdl2-image/sdl2-ttf）")
+endif()
+
+# ---- MSVC 运行时 DLL 构建后自动复制 ----
+# 构建完成后自动将 MSVC C++ 运行时 DLL（vcruntime140.dll、msvcp140.dll 等）
+# 复制到输出目录，确保脱离 Visual Studio 环境也能运行。
+if(MSVC)
+    set(_RUNTIME_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/copy_msvc_runtime.cmake")
+    add_custom_command(TARGET example_dageng_sword_formation POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            -DOUTPUT_DIR=$<TARGET_FILE_DIR:example_dageng_sword_formation>
+            -DMSVC_TOOLS_DIR=${CMAKE_CXX_COMPILER}
+            -P "${_RUNTIME_SCRIPT}"
+        COMMENT "Copying MSVC runtime DLLs..."
+    )
 endif()

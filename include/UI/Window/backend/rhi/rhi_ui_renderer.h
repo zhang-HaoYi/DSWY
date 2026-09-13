@@ -144,6 +144,8 @@ namespace ui {
         float m_dx_clear_color[4] = {25.0f / 255.0f, 25.0f / 255.0f, 25.0f / 255.0f, 1.0f};
         // 本帧是否已执行过清色（多批次时仅首批 clear，避免抹除前序批次内容）
         bool m_dx_frame_cleared = false;
+        // DX12：命令列表是否已在本帧 begin（统一提交模式：全帧一个命令列表，最后提交一次）
+        bool m_dx_cmd_recording = false;
 
         // ===== SDF 着色器 =====
         uint32_t m_sdf_shader_program = 0;  // SDF 圆角矩形着色器程序

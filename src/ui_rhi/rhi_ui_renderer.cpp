@@ -392,8 +392,14 @@ namespace ui {
             // DX/RHI 无 GL 上下文：重置 DX 批次纹理跟踪与本帧清色标志
             m_dx_current_tex = nullptr;
             m_dx_frame_cleared = false;
+            m_dx_cmd_recording = false;   // 统一提交模式：新帧重新开始
             return;  // 跳过所有 GL 状态设置
         }
+        // 修复：GL 上下文已 make_current（opengl_window_adapter::begin_frame 在本方法前
+        // make_current），在此按窗口最新尺寸设置视口。此前仅在 resize() 里设置，而 resize
+        // 被调用时 GL 上下文往往非当前，glViewport 无效 ⇒ 窗口缩放/最大化后内容缩小并偏移
+        // （投影 2/nw 已更新但视口停留在旧尺寸）。
+        glViewport(0, 0, m_current_width, m_current_height);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND);
@@ -401,6 +407,11 @@ namespace ui {
     }
 
     void rhi_ui_renderer::end_frame() {
+        if (m_rhi_only_mode) {
+            print(MES::_inf, "<RHI_Renderer> end_frame: 总顶点=" +
+                  std::to_string(m_vertex_count) + " drawCalls=" +
+                  std::to_string(m_draw_call_count));
+        }
         if (m_vertices.empty()) {
             return;
         }
@@ -482,6 +493,17 @@ namespace ui {
     // ============================================================
 
     void rhi_ui_renderer::draw_rect(const rect& r, const color& fill, const color& border, int border_width) {
+        static bool s_rect_logged = false;
+        if (!s_rect_logged && m_rhi_only_mode && fill.a > 0) {
+            s_rect_logged = true;
+            print(MES::_inf, "<RHI_Renderer> draw_rect 首次: rect=" +
+                  std::to_string(r.x) + "," + std::to_string(r.y) + "," +
+                  std::to_string(r.width) + "x" + std::to_string(r.height) +
+                  " fill=" + std::to_string(static_cast<int>(fill.r)) + "," +
+                  std::to_string(static_cast<int>(fill.g)) + "," +
+                  std::to_string(static_cast<int>(fill.b)) + "," +
+                  std::to_string(static_cast<int>(fill.a)));
+        }
         if (fill.a > 0) {
             add_rect_quad(r, fill);
         }
@@ -496,6 +518,15 @@ namespace ui {
 
     void rhi_ui_renderer::draw_text(const std::string& text, const point& p, ui_font* font, const color& c) {
         if (text.empty()) return;
+
+        if (m_rhi_only_mode) {
+            print(MES::_inf, "<RHI_Renderer> draw_text color=" +
+                  std::to_string(static_cast<int>(c.r)) + "," +
+                  std::to_string(static_cast<int>(c.g)) + "," +
+                  std::to_string(static_cast<int>(c.b)) + "," +
+                  std::to_string(static_cast<int>(c.a)) + " len=" +
+                  std::to_string(text.size()));
+        }
 
         if (font) {
             // 检查是否为 SDF 字体（通过 rhi_ui_font_impl 的 SDF 模式判断）
@@ -604,6 +635,13 @@ namespace ui {
             // p 为文本顶部（与 SDL2 后端语义一致）；stbtt 的 y_offset 是相对
             // 基线的偏移（字形在基线上方时为负），先下移 ascent 得到基线再叠加，
             // 否则整体上飘约一个 ascent（文本飘到控件外）。
+            static bool s_dt_logged = false;
+            if (!s_dt_logged && m_rhi_only_mode) {
+                s_dt_logged = true;
+                print(MES::_inf, "<RHI_Renderer> draw_text 首次: len=" +
+                      std::to_string(text.size()) + " font=" +
+                      std::to_string(static_cast<int>(font != nullptr)));
+            }
             int x = p.x;
             int y = p.y + font->get_ascent();
 
@@ -614,7 +652,15 @@ namespace ui {
                 if (codepoint == 0) break;
 
                 ui_glyph glyph;
+                static bool s_dt_glyph_logged = false;
                 if (font->get_glyph(codepoint, glyph)) {
+                    if (!s_dt_glyph_logged && m_rhi_only_mode) {
+                        s_dt_glyph_logged = true;
+                        print(MES::_inf, "<RHI_Renderer> draw_text get_glyph: tex=" +
+                              std::to_string(static_cast<int>(glyph.texture != nullptr)) +
+                              " atlasUV=" + std::to_string(static_cast<int>(glyph.use_atlas_uv)) +
+                              " w=" + std::to_string(glyph.width));
+                    }
                     if (glyph.texture) {
                         rect glyph_rect = {x + glyph.x_offset, y + glyph.y_offset, glyph.width, glyph.height};
 
@@ -1508,6 +1554,11 @@ namespace ui {
 
     // 刷新当前批次到 GPU
     void rhi_ui_renderer::flush_batch() {
+        if (m_rhi_only_mode && !m_dx_frame_cleared) {
+            print(MES::_inf, "<RHI_Renderer> flush_batch 首帧: verts=" +
+                  std::to_string(m_vertices.size()) + " rhi_valid=" +
+                  std::to_string(static_cast<int>(m_rhi_res.valid)));
+        }
         if (m_vertices.empty()) return;
 
         if (m_rhi_res.valid) {
@@ -1640,6 +1691,7 @@ namespace ui {
             // ===== DX12 出图路径（里程碑A）=====
             ID3D12Resource* backbuffer = dx_device->get_back_buffer();
             if (!backbuffer) {
+                print(MES::_err, "<RHI_Renderer> DX12 back buffer 为空，本批丢弃");
                 cmdbuf->end();
                 m_vertices.clear();
                 m_indices.clear();
@@ -1649,6 +1701,22 @@ namespace ui {
 
             // 每帧首批清除回缓冲；后续批次仅重绑定 RTV（load 语义，保留前序内容）
             const bool do_clear = !m_dx_frame_cleared;
+            if (do_clear) {
+                float vx = 0, vy = 0;
+                if (!m_vertices.empty()) { vx = m_vertices[0].x; vy = m_vertices[0].y; }
+                print(MES::_inf, "<RHI_Renderer> DX12 首帧批次: verts=" +
+                      std::to_string(m_vertices.size()) + " idx=" +
+                      std::to_string(m_indices.size()) + " is_dx=" +
+                      std::to_string(static_cast<int>(is_dx)) + " clearRGB=" +
+                      std::to_string(m_dx_clear_color[0]) + "," +
+                      std::to_string(m_dx_clear_color[1]) + "," +
+                      std::to_string(m_dx_clear_color[2]) +
+                      " proj[0,5,12,13]=" + std::to_string(m_projection[0]) + "," +
+                      std::to_string(m_projection[5]) + "," +
+                      std::to_string(m_projection[12]) + "," +
+                      std::to_string(m_projection[13]) +
+                      " v0=(" + std::to_string(vx) + "," + std::to_string(vy) + ")");
+            }
             dx_cmdbuf->begin_ui_render_pass(backbuffer, rtv, do_clear ? m_dx_clear_color : nullptr);
             m_dx_frame_cleared = true;
 
@@ -1659,6 +1727,22 @@ namespace ui {
                 if (it != m_dx_tex_registry.end()) cur_tex = it->second;
             }
             if (!cur_tex) cur_tex = m_dx_white_tex.get();
+
+            static bool s_tex_logged = false;
+            if (!s_tex_logged && is_dx && m_dx_current_tex != nullptr) {
+                s_tex_logged = true;
+                uint8_t vr = 0, vg = 0, vb = 0, va = 0;
+                if (!m_vertices.empty()) {
+                    vr = m_vertices[0].r; vg = m_vertices[0].g;
+                    vb = m_vertices[0].b; va = m_vertices[0].a;
+                }
+                print(MES::_inf, "<RHI_Renderer> 首次批次: 回退白纹理=" +
+                      std::to_string(static_cast<int>(cur_tex == m_dx_white_tex.get())) +
+                      " handle=" +
+                      std::to_string(static_cast<long long>(reinterpret_cast<uintptr_t>(m_dx_current_tex))) +
+                      " v0color=" + std::to_string(vr) + "," + std::to_string(vg) + "," +
+                      std::to_string(vb) + "," + std::to_string(va));
+            }
 
             auto* dx_tex = cur_tex ? dynamic_cast<rhi::directx12::dx12_texture*>(cur_tex) : nullptr;
             if (dx_tex && dx_tex->get_resource()) {
@@ -1681,6 +1765,13 @@ namespace ui {
             }
 
             // 绑定顶点/索引缓冲区并绘制
+            static bool s_dx_draw_logged = false;
+            if (!s_dx_draw_logged) {
+                s_dx_draw_logged = true;
+                print(MES::_inf, "<RHI_Renderer> [cpp] 执行 bind+draw, idx=" +
+                      std::to_string(m_indices.size()) + " vbuf=" +
+                      std::to_string(static_cast<int>(vbuf != nullptr)));
+            }
             cmdbuf->bind_vertex_buffer(0, *vbuf, 0, sizeof(rhi_ui_vertex));
             cmdbuf->bind_index_buffer(*ibuf, 0, rhi::index_type::uint32);
             cmdbuf->draw_indexed(static_cast<uint32_t>(m_indices.size()));

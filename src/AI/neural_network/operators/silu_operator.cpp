@@ -206,7 +206,7 @@ bool SiluOperator::sync_cpu_backward_cache_from_gpu() {
 
 // GPU 反向：dX = dY * (sig + x*sig*(1-sig))
 mylib::result<Tensor> SiluOperator::backward_gpu_impl(const Tensor& grad_output) {
-    print(MES::_inf, "<Silu> [DIAG] entering backward_gpu_impl");
+    print(MES::_log, "<Silu> [DIAG] entering backward_gpu_impl");
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) {
         return mylib::result<Tensor>::failure(

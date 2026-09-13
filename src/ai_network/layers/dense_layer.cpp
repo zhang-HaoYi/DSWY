@@ -120,14 +120,12 @@ void dense_layer::forward_gpu(const core::aligned_vector<float>& batch_input, in
     gpu_data.output = backend_ref.create_buffer(batch_size * out_size);
 
     for (int b = 0; b < batch_size; ++b) {
+        // 设备一致性：算子链上中间结果保持 device_only，不逐算子上下行；
+        // 仅在链尾边界 sync_to_host 回读（backward 在 CPU 侧需要 output）
         gpu::gpu_buffer input_slice;
         input_slice = backend_ref.create_buffer(in_size);
         input_slice.host_data.assign(input.begin() + b * in_size, input.begin() + (b + 1) * in_size);
-        if (auto r = backend_ref.upload_to_gpu(input_slice); !r.ok()) {
-            print(MES::_war, "<AI_NET_DENSE> 上传输入切片失败，回退到CPU: " + r.error_string());
-            forward_cpu(batch_input, batch_size);
-            return;
-        }
+        // 不再显式 upload：run_matmul 内部 ensure_resident 惰性上传
 
         gpu::gpu_buffer output_slice = backend_ref.create_buffer(out_size);
 
@@ -139,31 +137,43 @@ void dense_layer::forward_gpu(const core::aligned_vector<float>& batch_input, in
             return;
         }
 
+        gpu::gpu_buffer* current = &output_slice;
+        gpu::gpu_buffer bias_add_result;
+        gpu::gpu_buffer activated;
+
         if (use_bias) {
-            gpu::gpu_buffer bias_add_result = backend_ref.create_buffer(out_size);
+            bias_add_result = backend_ref.create_buffer(out_size);
             if (auto r = backend_ref.run_elementwise_add(out_size, output_slice, gpu_data.bias, bias_add_result);
                 !r.ok()) {
                 print(MES::_war, "<AI_NET_DENSE> GPU偏置相加失败，回退到CPU: " + r.error_string());
                 forward_cpu(batch_input, batch_size);
                 return;
             }
-            output_slice.host_data = bias_add_result.host_data;
+            // 偏置结果为 device_only，直接作为下一算子输入（零传输）
+            current = &bias_add_result;
         }
 
         if (apply_activation) {
-            gpu::gpu_buffer activated = backend_ref.create_buffer(out_size);
-            if (auto r = backend_ref.run_activation(out_size, output_slice, activated, static_cast<int>(act_type));
+            activated = backend_ref.create_buffer(out_size);
+            if (auto r = backend_ref.run_activation(out_size, *current, activated, static_cast<int>(act_type));
                 !r.ok()) {
                 print(MES::_war, "<AI_NET_DENSE> GPU激活函数失败，回退到CPU: " + r.error_string());
                 forward_cpu(batch_input, batch_size);
                 return;
             }
-            output_slice.host_data = activated.host_data;
+            current = &activated;
         }
 
-        std::copy(output_slice.host_data.begin(), output_slice.host_data.end(),
+        // 链尾边界：仅此处回读一次
+        if (auto r = backend_ref.sync_to_host(*current); !r.ok()) {
+            print(MES::_war, "<AI_NET_DENSE> 回读输出失败，回退到CPU: " + r.error_string());
+            forward_cpu(batch_input, batch_size);
+            return;
+        }
+
+        std::copy(current->host_data.begin(), current->host_data.end(),
                  output.begin() + b * out_size);
-        std::copy(output_slice.host_data.begin(), output_slice.host_data.end(),
+        std::copy(current->host_data.begin(), current->host_data.end(),
                  pre_activation.begin() + b * out_size);
     }
 }

@@ -122,6 +122,10 @@ public:
     void on_resize(int w, int h) {
         m_width = w;
         m_height = h;
+        // 更新标题栏宽度（标题栏高度固定，宽度跟随窗口）
+        if (m_titlebar) {
+            m_titlebar->set_bounds(rect(0, 0, w, m_titlebar->height()));
+        }
         layout_all_controls();
         dispatch_declarative_relayout(w, h);
     }

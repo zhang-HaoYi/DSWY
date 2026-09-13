@@ -284,7 +284,13 @@ namespace directx12 {
             shader* compute_shader,
             pipeline_layout* layout
         ) override {
+            print(MES::_log, "<DX12_Device> [DIAG] creating compute pipeline");
             auto* dx12_comp = dynamic_cast<dx12_shader*>(compute_shader);
+            print(MES::_log, "<DX12_Device> [DIAG] dynamic_cast<dx12_shader*>: {}",
+                  dx12_comp ? "succeeded" : "FAILED (nullptr)");
+            auto* dx12_layout = dynamic_cast<dx12_pipeline_layout*>(layout);
+            print(MES::_log, "<DX12_Device> [DIAG] dynamic_cast<dx12_pipeline_layout*>: {}",
+                  dx12_layout ? "succeeded" : "FAILED (nullptr)");
             return std::make_unique<dx12_compute_pipeline>(m_context->get_dx12_device(), layout, dx12_comp);
         }
 

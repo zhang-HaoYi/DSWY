@@ -2,8 +2,22 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.19
-**更新日期**: 2026-09-12
+**最新版本**: 1.14.20
+**更新日期**: 2026-09-13
+
+---
+
+## [1.14.20] - 2026-09-13
+
+### 🐛 神经网络 DX12 批处理悬垂缓冲崩溃修复（Access violation - no RTTI data!）
+
+- **现象**：`test_gpu_cpu_benchmark_dx12` 训练与推理两端均在首个 forward 的批尾提交处崩溃，测试框架捕获为 `Unexpected exception: Access violation - no RTTI data!`——实为 MSVC `std::__non_rtti_object`，由 `dynamic_cast` 作用在**已析构对象**上抛出，并非空指针解引用
+- **根因（实证定位）**：批处理录制模式下 `compute_shader_dispatcher::record_batch_dispatch()` 把 `bound_storage_buffers_`（**裸 `buffer*`**）快照进**延迟执行**的 lambda；而神经网络分支的 GPU 缓冲经 `compute_context::create_gpu_buffer` → `dx12_device::create_staging_buffer` **直接创建、不经任何缓冲池**，由算子局部 `GpuTensor` 的 `shared_ptr` 独占。算子返回后缓冲对象即被 `delete`，批尾（`end_batch_submit()` 或批内 `flush_batch_if_active()`）执行 lambda 时 `dx12_command_buffer::uav_barrier(buffer&)` 内部的 `dynamic_cast<dx12_buffer*>` 打到悬垂内存 → 抛异常。异常随后逃逸整个前向（`ensure_descriptor_set()` 位于 `dispatch()` 的 `try` 块之外，见"可考量"①）
+- **定位证据**（临时打开 `_log` 级日志 + 析构插桩，单次运行内地址对齐）：`uav_barrier enter buf=…E2A9550` 之后立即崩溃，而同一运行中更早已有 `DX12_Staging_Buffer DESTROY this=…E2A9550`——该对象在批尾执行前就已被销毁
+- **修复**（`include/rhi/compute_shader.h`，+15/-1）：新增 `bound_storage_buffer_owners_`（`std::vector<std::shared_ptr<buffer>>`），`bind_buffer()` 的 `shared_ptr` 重载在登记屏障目标的同时登记强引用；`record_batch_dispatch()` 快照该强引用集合并捕获进批 lambda，使被引用的 storage buffer **存活至本批执行结束**（同时保证描述符堆中引用的 GPU 资源仍然有效）；`create_and_bind_descriptor_set()` 中随 `bound_storage_buffers_` 一并清空
+- **约束**：仅 `shared_ptr` 绑定具备共享所有权可保活；经 `unique_ptr` 绑定者无共享所有权，其批内生命周期仍须调用方自行保证（当前 AI 各路径均走 `shared_ptr` 重载：`gpu_forward_dispatcher` / `gpu_backward_dispatcher` / `Compatible/gpu_dispatch`）
+- ✅ **验证**：`test_gpu_cpu_benchmark_dx12` **2/2 PASSED**（修复前两端必崩，exit 0）——训练 CPU/DX12 loss 均 22.8506→14.2169（两后端末轮完全一致），推理融合开/关 GPU/CPU 输出 `max_diff=0.000000`，DX12 真实 dispatch 2250/3450/4650 全部成功；GL 侧回归 `test_gpu_cpu_benchmark` **2/2 PASSED**（`max_diff=0.000000`，覆盖共用的 `compute_shader.h` 批处理路径）；`examples/yolov8_demo` 编译链接通过
+- **可考量（本次未改动）**：① `ensure_descriptor_set()` 位于 `dispatch()` 的 `try` 之外，任何构造期异常都会中断整个前向而非降级为 `result.error_message`；② 神经网络分支 DX12 全程未使用 `dx12_buffer_pool`（日志无 `<DX12_Buffer_Pool>`），与 GL 侧"池化 + 延迟退役"模型不对称——这是本次悬垂问题得以出现的结构性背景，也是后续对齐方向
 
 ---
 

@@ -93,6 +93,23 @@ inline float noise3d(float x, float y, float z) {
            std::sin(z * 0.7f + x * 1.3f);
 }
 
+/// HSL 色相 (0~1) → RGB (0~255)：RGB 灯效用
+inline void rainbow_hue_to_rgb(float hue, uint8_t& r, uint8_t& g, uint8_t& b) {
+    float h = hue * 6.0f;
+    int sector = static_cast<int>(std::floor(h)) % 6;
+    float frac = h - std::floor(h);
+    uint8_t lo = 0, hi = 255, mid = static_cast<uint8_t>(255 * (1.0f - frac));
+    uint8_t mid2 = static_cast<uint8_t>(255 * frac);
+    switch (sector) {
+        case 0: r = hi; g = mid2; b = lo; break;
+        case 1: r = mid; g = hi;  b = lo; break;
+        case 2: r = lo;  g = hi;  b = mid2; break;
+        case 3: r = lo;  g = mid; b = hi; break;
+        case 4: r = mid2; g = lo; b = hi; break;
+        default: r = hi; g = lo;  b = mid; break;
+    }
+}
+
 // ============================================================================
 // 二、配置（与原型 CONFIG 逐项对齐，桌面端 500 把剑）
 // ============================================================================
@@ -551,12 +568,50 @@ public:
     void on_mouse(int x, int y, bool inside) {
         m_mouse_x = x; m_mouse_y = y; m_mouse_inside = inside;
         if (m_drag_slider) set_slider_from_mouse(x);
+        if (m_drag_hue_ring) update_hue_from_mouse(x, y);
+        if (m_drag_sv_square) update_sv_from_mouse(x, y);
     }
     void on_button(int btn, bool down, int x, int y) {
         if (btn == 1) {
+            // 左键落在调色盘按钮上 → 切换面板展开
+            if (down && picker_button_hit(x, y)) {
+                m_picker_open = !m_picker_open;
+            }
+            // 左键落在炫彩按钮上 → 切换彩虹模式
+            else if (down && rainbow_button_hit(x, y)) {
+                m_rainbow_mode = !m_rainbow_mode;
+                if (m_rainbow_mode) {
+                    // 进入炫彩模式：关闭自定义色
+                    m_use_custom_color = false;
+                } else {
+                    // 退出炫彩模式：如果用户曾选过自定义颜色，恢复它
+                    if (m_has_custom_color) m_use_custom_color = true;
+                }
+            }
+            // 左键落在色相环上 → 开始拖动色相
+            else if (down && m_picker_open && hue_ring_hit(x, y)) {
+                m_drag_hue_ring = true;
+                update_hue_from_mouse(x, y);
+            }
+            // 左键落在 SV 方块上 → 开始拖动饱和度/明度
+            else if (down && m_picker_open && sv_square_hit(x, y)) {
+                m_drag_sv_square = true;
+                update_sv_from_mouse(x, y);
+            }
+            // 左键落在调色盘面板上 → 吞掉事件，不触发护盾
+            else if (down && m_picker_open && picker_panel_hit(x, y)) {
+                // 点击面板空白处，不做操作
+            }
             // 左键落在滑块上 → 拖动改剑数，不触发护盾
-            if (down && slider_hit(x, y)) { m_drag_slider = true; set_slider_from_mouse(x); }
-            else { m_left = down; if (!down) m_drag_slider = false; }
+            else if (down && slider_hit(x, y)) { m_drag_slider = true; set_slider_from_mouse(x); }
+            else {
+                m_left = down;
+                if (!down) {
+                    m_drag_slider = false;
+                    m_drag_hue_ring = false;
+                    m_drag_sv_square = false;
+                }
+            }
         } else if (btn == 2) m_middle = down;
         else if (btn == 3) m_right = down;
     }
@@ -577,6 +632,130 @@ public:
         ui::rect t = slider_track();
         float v = clampf((x - t.x) / static_cast<float>(t.width), 0.0f, 1.0f);
         m_sword_target = 50 + static_cast<int>(std::lround(v * 1150.0f));
+    }
+
+    // ===== 左下角调色盘按钮（在炫彩按钮上方） =====
+    ui::rect picker_button_rect() const {
+        int bw = 100, bh = 32;
+        int bx = m_content.x + 14;
+        int by = m_content.get_bottom() - 90;  // 炫彩按钮上方
+        return ui::rect(bx, by, bw, bh);
+    }
+    bool picker_button_hit(int x, int y) const {
+        ui::rect r = picker_button_rect();
+        return x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
+    }
+
+    // ===== 左下角炫彩按钮 =====
+    ui::rect rainbow_button_rect() const {
+        int bw = 100, bh = 32;
+        int bx = m_content.x + 14;
+        int by = m_content.get_bottom() - 50;
+        return ui::rect(bx, by, bw, bh);
+    }
+    bool rainbow_button_hit(int x, int y) const {
+        ui::rect r = rainbow_button_rect();
+        return x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
+    }
+
+    // ===== 调色盘面板几何 =====
+    // 色相环：外半径 60，内半径 45
+    static constexpr float kHueRingOuter = 60.0f;
+    static constexpr float kHueRingInner = 45.0f;
+    // SV 方块：边长 70，位于色相环右侧
+    static constexpr float kSVSquareSize = 70.0f;
+
+    ui::rect picker_panel_rect() const {
+        // 面板位置：调色盘按钮右侧展开，向上偏移
+        ui::rect btn = picker_button_rect();
+        int px = btn.x + btn.width + 10;
+        int py = btn.y - 120;  // 向上偏移更多
+        int pw = static_cast<int>(kHueRingOuter * 2 + kSVSquareSize + 30);
+        int ph = static_cast<int>(kHueRingOuter * 2 + 20);
+        return ui::rect(px, py, pw, ph);
+    }
+
+    // 色相环中心
+    ui::point hue_ring_center() const {
+        ui::rect panel = picker_panel_rect();
+        return ui::point(panel.x + static_cast<int>(kHueRingOuter) + 10,
+                         panel.y + static_cast<int>(kHueRingOuter) + 10);
+    }
+
+    // SV 方块左上角
+    ui::point sv_square_origin() const {
+        ui::point hc = hue_ring_center();
+        return ui::point(hc.x + static_cast<int>(kHueRingOuter) + 15,
+                         hc.y - static_cast<int>(kSVSquareSize / 2));
+    }
+
+    bool picker_panel_hit(int x, int y) const {
+        ui::rect r = picker_panel_rect();
+        return x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
+    }
+
+    bool hue_ring_hit(int x, int y) const {
+        ui::point c = hue_ring_center();
+        float dx = static_cast<float>(x - c.x);
+        float dy = static_cast<float>(y - c.y);
+        float dist = std::sqrt(dx * dx + dy * dy);
+        return dist >= kHueRingInner && dist <= kHueRingOuter;
+    }
+
+    bool sv_square_hit(int x, int y) const {
+        ui::point o = sv_square_origin();
+        return x >= o.x && x <= o.x + static_cast<int>(kSVSquareSize) &&
+               y >= o.y && y <= o.y + static_cast<int>(kSVSquareSize);
+    }
+
+    // 从鼠标位置更新色相
+    void update_hue_from_mouse(int x, int y) {
+        ui::point c = hue_ring_center();
+        float dx = static_cast<float>(x - c.x);
+        float dy = static_cast<float>(y - c.y);
+        // 与色相环绘制一致：y 向下为正
+        // atan2 返回 -PI ~ PI，需要映射到 0 ~ 1
+        // 右边=0°=红色(hue=0)，下方=90°=绿色(hue=0.25)
+        float angle = std::atan2(dy, dx);  // -PI ~ PI
+        m_hue = std::fmod(angle + 2.0f * kPi, 2.0f * kPi) / (2.0f * kPi);  // 0 ~ 1
+        m_use_custom_color = true;
+        m_has_custom_color = true;
+    }
+
+    // 从鼠标位置更新饱和度/明度
+    void update_sv_from_mouse(int x, int y) {
+        ui::point o = sv_square_origin();
+        float fx = clampf((static_cast<float>(x - o.x)) / kSVSquareSize, 0.0f, 1.0f);
+        float fy = clampf((static_cast<float>(y - o.y)) / kSVSquareSize, 0.0f, 1.0f);
+        m_saturation = fx;   // 左→右：饱和度 0→1
+        m_value = 1.0f - fy; // 上→下：明度 1→0
+        m_use_custom_color = true;
+        m_has_custom_color = true;
+    }
+
+    // HSV → RGB 转换
+    void hsv_to_rgb(float h, float s, float v, uint8_t& r, uint8_t& g, uint8_t& b) const {
+        float c = v * s;
+        float x = c * (1.0f - std::abs(std::fmod(h * 6.0f, 2.0f) - 1.0f));
+        float m = v - c;
+        float r1, g1, b1;
+        int sector = static_cast<int>(std::floor(h * 6.0f)) % 6;
+        switch (sector) {
+            case 0: r1 = c; g1 = x; b1 = 0; break;
+            case 1: r1 = x; g1 = c; b1 = 0; break;
+            case 2: r1 = 0; g1 = c; b1 = x; break;
+            case 3: r1 = 0; g1 = x; b1 = c; break;
+            case 4: r1 = x; g1 = 0; b1 = c; break;
+            default: r1 = c; g1 = 0; b1 = x; break;
+        }
+        r = static_cast<uint8_t>((r1 + m) * 255.0f);
+        g = static_cast<uint8_t>((g1 + m) * 255.0f);
+        b = static_cast<uint8_t>((b1 + m) * 255.0f);
+    }
+
+    // 获取当前自定义颜色的 RGB
+    void get_custom_color(uint8_t& r, uint8_t& g, uint8_t& b) const {
+        hsv_to_rgb(m_hue, m_saturation, m_value, r, g, b);
     }
 
     formation_mode current_mode() const {
@@ -692,6 +871,9 @@ public:
         bool tracking = m_mouse_inside;
         draw_hud(rd, content, mode, tracking);
         draw_slider(rd, content);
+        draw_color_picker_button(rd, content);
+        draw_rainbow_button(rd, content);
+        if (m_picker_open) draw_color_picker_panel(rd, content);
     }
 
 private:
@@ -799,11 +981,21 @@ private:
             uint8_t a = fog_alpha(depth, 230);
             if (a == 0) continue;
 
-            // 主剑（大庚 0 号）用亮金，其余青竹绿
+            // 主剑（大庚 0 号）用亮金，其余青竹绿；炫彩模式下全彩虹；自定义色模式下用调色盘颜色
             bool main_sword = (mode == formation_mode::DAGENG && i == 0);
-            uint8_t r = main_sword ? 0xFF : 0x00;
-            uint8_t g = main_sword ? 0xEE : 0xFF;
-            uint8_t b = main_sword ? 0x88 : 0x88;
+            uint8_t r, g, b;
+            if (m_rainbow_mode) {
+                // RGB 灯效：每把剑按位置+时间偏移色相，形成流动彩虹
+                float hue = std::fmod(i * 0.382f + m_time * 2.0f, 1.0f);  // 黄金角分址 + 时间旋转
+                rainbow_hue_to_rgb(hue, r, g, b);
+            } else if (m_use_custom_color) {
+                // 自定义颜色模式：所有剑使用调色盘选择的颜色
+                get_custom_color(r, g, b);
+            } else {
+                r = main_sword ? 0xFF : 0x00;
+                g = main_sword ? 0xEE : 0xFF;
+                b = main_sword ? 0x88 : 0x88;
+            }
 
             int lw = main_sword ? 3 : (sc > 1.2f ? 2 : 1);
             fb.line(static_cast<int>(hx), static_cast<int>(hy),
@@ -938,6 +1130,166 @@ private:
         rd->draw_text(label, ui::point(t.x, t.y - 22), font, ui::color::from_hex(0xAADDCC));
     }
 
+    // ---- 左下角炫彩剑阵按钮 ----
+    void draw_rainbow_button(ui::ui_renderer* rd, const ui::rect& /*content*/) {
+        if (!rd) return;
+        auto* font = ui::font_manager::instance().get_font("default", 14);
+        ui::rect r = rainbow_button_rect();
+        // 按钮背景：开启时用彩虹渐变暗示，关闭时暗色
+        uint32_t bg = m_rainbow_mode ? 0x442288 : 0x1A1A2E;
+        uint32_t border = m_rainbow_mode ? 0xFF44FF : 0x444466;
+        rd->draw_rect(ui::rect(r.x - 1, r.y - 1, r.width + 2, r.height + 2),
+                      ui::color::from_rgba(0, 0, 0, 140), ui::color::from_hex(border), 1);
+        rd->draw_rect(r, ui::color::from_hex(bg));
+        // 文字
+        uint32_t text_color = m_rainbow_mode ? 0xFFFFFF : 0x8888AA;
+        rd->draw_text("炫彩剑阵", ui::point(r.x + 14, r.y + 8), font,
+                      ui::color::from_hex(text_color));
+        // 开启时在按钮右侧画一个小彩虹点
+        if (m_rainbow_mode) {
+            uint8_t rr, gg, bb;
+            rainbow_hue_to_rgb(std::fmod(m_time * 3.0f, 1.0f), rr, gg, bb);
+            rd->draw_circle(ui::point(r.x + r.width - 14, r.y + r.height / 2), 5,
+                            ui::color::from_rgba(rr, gg, bb, 255));
+        }
+    }
+
+    // ---- 左下角调色盘按钮 ----
+    void draw_color_picker_button(ui::ui_renderer* rd, const ui::rect& /*content*/) {
+        if (!rd) return;
+        auto* font = ui::font_manager::instance().get_font("default", 14);
+        ui::rect r = picker_button_rect();
+        // 按钮背景：展开时高亮，关闭时暗色
+        uint32_t bg = m_picker_open ? 0x224488 : 0x1A1A2E;
+        uint32_t border = m_picker_open ? 0x44AAFF : 0x444466;
+        rd->draw_rect(ui::rect(r.x - 1, r.y - 1, r.width + 2, r.height + 2),
+                      ui::color::from_rgba(0, 0, 0, 140), ui::color::from_hex(border), 1);
+        rd->draw_rect(r, ui::color::from_hex(bg));
+        // 文字
+        uint32_t text_color = m_picker_open ? 0xFFFFFF : 0x8888AA;
+        rd->draw_text("调色盘", ui::point(r.x + 14, r.y + 8), font,
+                      ui::color::from_hex(text_color));
+        // 按钮右侧显示当前选择的颜色小圆点
+        uint8_t cr, cg, cb;
+        get_custom_color(cr, cg, cb);
+        rd->draw_circle(ui::point(r.x + r.width - 14, r.y + r.height / 2), 5,
+                        ui::color::from_rgba(cr, cg, cb, 255));
+    }
+
+    // ---- 调色盘面板：色相环 + SV 方块 ----
+    void draw_color_picker_panel(ui::ui_renderer* rd, const ui::rect& /*content*/) {
+        if (!rd) return;
+        auto* font = ui::font_manager::instance().get_font("default", 12);
+
+        // 面板背景
+        ui::rect panel = picker_panel_rect();
+        rd->draw_rect(ui::rect(panel.x - 2, panel.y - 2, panel.width + 4, panel.height + 4),
+                      ui::color::from_rgba(10, 15, 30, 230),
+                      ui::color::from_hex(0x334466), 1);
+
+        // ---- 1. 绘制色相环 ----
+        ui::point hc = hue_ring_center();
+        int cx = hc.x, cy = hc.y;
+        int outer_r = static_cast<int>(kHueRingOuter);
+        int inner_r = static_cast<int>(kHueRingInner);
+
+        // 用扇形填充色相环（每度一个扇形）
+        for (int deg = 0; deg < 360; ++deg) {
+            float h = deg / 360.0f;
+            uint8_t hr, hg, hb;
+            hsv_to_rgb(h, 1.0f, 1.0f, hr, hg, hb);
+            // 用线段近似扇形环
+            float rad = deg * kPi / 180.0f;
+            float rad_next = (deg + 1) * kPi / 180.0f;
+            int x1 = cx + static_cast<int>(std::cos(rad) * inner_r);
+            int y1 = cy + static_cast<int>(std::sin(rad) * inner_r);
+            int x2 = cx + static_cast<int>(std::cos(rad) * outer_r);
+            int y2 = cy + static_cast<int>(std::sin(rad) * outer_r);
+            int x3 = cx + static_cast<int>(std::cos(rad_next) * outer_r);
+            int y3 = cy + static_cast<int>(std::sin(rad_next) * outer_r);
+            int x4 = cx + static_cast<int>(std::cos(rad_next) * inner_r);
+            int y4 = cy + static_cast<int>(std::sin(rad_next) * inner_r);
+            // 用 fill_rect 模拟扇形（简化：用粗线）
+            rd->draw_line(ui::point(x1, y1), ui::point(x2, y2),
+                          ui::color::from_rgba(hr, hg, hb, 255), 2);
+            rd->draw_line(ui::point(x2, y2), ui::point(x3, y3),
+                          ui::color::from_rgba(hr, hg, hb, 255), 2);
+            rd->draw_line(ui::point(x3, y3), ui::point(x4, y4),
+                          ui::color::from_rgba(hr, hg, hb, 255), 2);
+            rd->draw_line(ui::point(x4, y4), ui::point(x1, y1),
+                          ui::color::from_rgba(hr, hg, hb, 255), 2);
+        }
+
+        // 色相环指示器：当前色相位置的小圆圈
+        {
+            float rad = m_hue * 2.0f * kPi;
+            // 与色相环绘制保持一致：y 向下为正
+            int ix = cx + static_cast<int>(std::cos(rad) * (kHueRingInner + kHueRingOuter) * 0.5f);
+            int iy = cy + static_cast<int>(std::sin(rad) * (kHueRingInner + kHueRingOuter) * 0.5f);
+            uint8_t hr, hg, hb;
+            hsv_to_rgb(m_hue, 1.0f, 1.0f, hr, hg, hb);
+            rd->draw_circle(ui::point(ix, iy), 6,
+                            ui::color::from_rgba(hr, hg, hb, 255),
+                            ui::color::from_hex(0xFFFFFF));
+        }
+
+        // ---- 2. 绘制 SV 方块 ----
+        ui::point so = sv_square_origin();
+        int sv_size = static_cast<int>(kSVSquareSize);
+
+        // 背景：当前色相的纯色（饱和度=1，明度=1）
+        {
+            uint8_t br, bg, bb;
+            hsv_to_rgb(m_hue, 1.0f, 1.0f, br, bg, bb);
+            rd->draw_rect(ui::rect(so.x, so.y, sv_size, sv_size),
+                          ui::color::from_rgba(br, bg, bb, 255));
+        }
+
+        // 叠加白色→透明渐变（从左到右：白→纯色）
+        for (int x = 0; x < sv_size; ++x) {
+            float t = static_cast<float>(x) / sv_size;
+            uint8_t a = static_cast<uint8_t>(255 * (1.0f - t));
+            rd->draw_line(
+                ui::point(so.x + x, so.y),
+                ui::point(so.x + x, so.y + sv_size),
+                ui::color::from_rgba(255, 255, 255, a));
+        }
+
+        // 叠加黑色→透明渐变（从下到上：黑→纯色）
+        for (int y = 0; y < sv_size; ++y) {
+            float t = static_cast<float>(y) / sv_size;
+            uint8_t a = static_cast<uint8_t>(255 * t);  // 底部黑色，顶部透明
+            rd->draw_line(
+                ui::point(so.x, so.y + y),
+                ui::point(so.x + sv_size, so.y + y),
+                ui::color::from_rgba(0, 0, 0, a));
+        }
+
+        // SV 指示器：当前饱和度/明度位置的小圆圈
+        {
+            int sx = so.x + static_cast<int>(m_saturation * sv_size);
+            int sy = so.y + static_cast<int>((1.0f - m_value) * sv_size);
+            uint8_t sr, sg, sb;
+            get_custom_color(sr, sg, sb);
+            rd->draw_circle(ui::point(sx, sy), 5,
+                            ui::color::from_rgba(sr, sg, sb, 255),
+                            ui::color::from_hex(0xFFFFFF));
+        }
+
+        // ---- 3. 预览与标签 ----
+        // 当前颜色预览块
+        {
+            uint8_t pr, pg, pb;
+            get_custom_color(pr, pg, pb);
+            rd->draw_rect(ui::rect(so.x, so.y + sv_size + 8, sv_size, 16),
+                          ui::color::from_rgba(pr, pg, pb, 255),
+                          ui::color::from_hex(0x444466), 1);
+        }
+        // "当前颜色" 标签
+        rd->draw_text("当前颜色", ui::point(so.x, so.y + sv_size + 28), font,
+                      ui::color::from_hex(0x8888AA));
+    }
+
     // ===== 状态 =====
     // framebuffer 与纹理由内置 canvas（模式 B）持有，painter 只做纯绘制；
     // content 即动画视口（窗口减标题栏），挂载时注入、resize 回调持续同步
@@ -963,6 +1315,17 @@ private:
     int m_mouse_x = 0, m_mouse_y = 0;
     bool m_mouse_inside = false;
     bool m_left = false, m_middle = false, m_right = false;
+    bool m_rainbow_mode = false;  // 炫彩剑阵模式
+
+    // ===== 调色盘状态 =====
+    bool m_picker_open = false;        // 调色盘面板是否展开
+    bool m_drag_hue_ring = false;      // 正在拖动色相环
+    bool m_drag_sv_square = false;     // 正在拖动饱和度/明度方块
+    float m_hue = 0.33f;              // 当前色相 (0~1)，默认绿色
+    float m_saturation = 1.0f;        // 当前饱和度 (0~1)
+    float m_value = 1.0f;             // 当前明度 (0~1)
+    bool m_use_custom_color = false;  // 是否使用自定义颜色
+    bool m_has_custom_color = false;  // 用户是否曾选择过自定义颜色
 };
 
 } // namespace

@@ -312,6 +312,7 @@ void test_matmul_minimal() {
     B.host_data = {5,6,7,8};
 
     auto r = backend.run_matmul(M, N, K, A, B, C);
+    backend.sync_to_host(C); // 惰性驻留：输出需显式回读
     if (r.ok()) {
         std::cout << "  C[0..3]: ";
         for (int i = 0; i < 4; i++) std::cout << C.host_data[i] << " ";

@@ -3,7 +3,7 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.20
-**更新日期**: 2026-09-12
+**更新日期**: 2026-09-13
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -926,7 +926,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | YOLOv8 GPU batch>1 训练 | ✅ | DX12/OpenGL 双后端 batch=4 正常收敛，loss 从 22→19.6 趋势向下 |
 | DX12 三硬件队列 + 暂存池 | ✅ | RHI v1.4.0：DIRECT/COMPUTE/COPY 队列 + 256MB 有界暂存池 |
 | GL 加速链优化 | ✅ | 真 GEMM + Buffer/Descriptor 池 + 命令批处理；GL batch=4 反超 CPU |
-| AI 模块 Phase 1 调研 + DX12 路径启用 | 🔄 | 详见下方 |
+| AI 模块 Phase 1 调研 + DX12 路径启用 | ✅ | DX12 批处理悬垂缓冲崩溃已根因修复（1.14.20），`test_gpu_cpu_benchmark_dx12` 2/2 PASSED；详见下方 |
 
 ### AI 模块 Phase 1 调研与 DX12 路径启用（2026-09-13）
 
@@ -942,12 +942,17 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 - **算子 DX12 分支**: 所有算子（activation/batch_norm/concat/conv2d/layout_adaptor/pooling/silu）添加 DX12 后端 shader 选择逻辑
 - **DX12 benchmark**: 新建 `test_gpu_cpu_benchmark_dx12.cpp`（CPU vs DX12 训练+推理基准）
 
-**当前阻塞问题**：
-- `test_gpu_cpu_benchmark_dx12` 运行时崩溃：`Access violation - no RTTI data!`
-- 诊断日志定位：crash 发生在 `ensure_descriptor_set()` 完成后、`bind_descriptor_set()` 调用 `layout_->bind_descriptor_set(set, set_index)` 时
-- 所有 forward 操作（conv2d_im2col → conv2d_gemm_tiled → bn_stats_forward → bn_output → silu_forward）DIAG 日志全部成功，但 crash 在最后一个 silu_forward 的 `ensure_descriptor_set` 返回后
-- 推测原因：`dx12_pipeline_layout::bind_descriptor_set` 或其调用链中存在 `dynamic_cast` 失败
-- 待排查：`dx12_descriptor_set.h` 中 `allocate` 时的 `dynamic_cast<dx12_descriptor_set_layout*>` 和 `dynamic_cast<dx12_descriptor_set*>`
+**阻塞问题已根因修复（1.14.20，2026-09-13）—— DX12 批处理悬垂缓冲崩溃**：
+
+原现象为 `test_gpu_cpu_benchmark_dx12` 训练/推理两端必崩，测试框架捕获 `Unexpected exception: Access violation - no RTTI data!`。根因**不在**描述符集 `allocate`，而是：批处理录制模式把**裸 `buffer*`** 快照进延迟执行的 lambda，而神经网络分支的 GPU 缓冲经 `compute_context::create_gpu_buffer → dx12_device::create_staging_buffer` 直接创建（**不经任何缓冲池**）、由算子的局部 `GpuTensor` 独占；算子返回后缓冲对象即被销毁，批尾执行 lambda 时 `uav_barrier` 内部的 `dynamic_cast` 打到悬垂内存 → MSVC 抛 `std::__non_rtti_object`（该异常的消息即为 "Access violation - no RTTI data!"）。
+
+修复：`include/rhi/compute_shader.h` 在批处理快照时以 `shared_ptr` 保活被引用的 storage buffer 至本批执行结束。验证：`test_gpu_cpu_benchmark_dx12` **2/2 PASSED**（训练 CPU/DX12 loss 均 22.8506→14.2169，推理 `max_diff=0.000000`）；GL 侧回归 `test_gpu_cpu_benchmark` **2/2 PASSED**。
+
+**可考量（本次未改动，候选后续项）**：
+- `ensure_descriptor_set()` 位于 `dispatch()` 的 `try` 之外，任何构造期异常都会中断整个前向而非降级为 `result.error_message`；
+- 神经网络分支 DX12 全程未使用 `dx12_buffer_pool`（日志无 `<DX12_Buffer_Pool>`），与 GL 侧"池化 + 延迟退役"模型不对称——这是本次悬垂问题得以出现的结构性背景。
+
+**yolov8_demo DX 分支校验**：`examples/yolov8_demo/train_yolov8.cpp` 的 DX12 分支（`GpuBackendType::DirectX12` + 设备菜单项 3 → `rhi::backend_type::directx12` + `compute_context::initialize(directx12)` + CMake `mylib_rhi_dx12` WHOLE_ARCHIVE 链接）已完整存在、无禁用/回退分支，编译链接通过；其训练链路与 `test_gpu_cpu_benchmark_dx12` 同源（DAGTrainer + `device=RHI` + `operator_fusion=false`），DX12 可用性由该测试通过背书。
 
 **详细报告**: `docs/compose/reports/2025-07-13-ai-module-phase1-report.md`
 

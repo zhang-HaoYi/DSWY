@@ -187,6 +187,13 @@ namespace directx12 {
         void draw_indexed(uint32_t index_count, uint32_t instance_count = 1,
                          uint32_t first_index = 0, int32_t vertex_offset = 0,
                          uint32_t first_instance = 0) override {
+            static bool s_draw_logged = false;
+            if (!s_draw_logged) {
+                s_draw_logged = true;
+                print(MES::_log, "<DX12_Cmd> draw_indexed: idx=" +
+                      std::to_string(index_count) + " pipeline=" +
+                      std::to_string(static_cast<int>(m_current_pipeline != nullptr)));
+            }
             m_command_list->DrawIndexedInstanced(index_count, instance_count, 
                                                   first_index, vertex_offset, first_instance);
         }
@@ -481,6 +488,11 @@ namespace directx12 {
             }
 
             ID3D12CommandList* cmd_lists[] = { m_command_list.Get() };
+            static bool s_submit_logged = false;
+            if (!s_submit_logged) {
+                s_submit_logged = true;
+                print(MES::_log, "<DX12_Cmd> submit: 提交命令列表执行");
+            }
             m_context->get_command_queue()->ExecuteCommandLists(1, cmd_lists);
 
             // 等待 GPU 完成所有已提交的命令
@@ -489,6 +501,10 @@ namespace directx12 {
                 return false;
             }
 
+            if (s_submit_logged) {
+                print(MES::_log, "<DX12_Cmd> submit: GPU 已完成命令执行");
+                s_submit_logged = false;  // 仅首次提交后打印一次"完成"，不再重复
+            }
             print(MES::_log, "<DX12_Command_Buffer> 提交命令并等待GPU完成");
             return true;
         }
@@ -577,6 +593,14 @@ namespace directx12 {
         void bind_vertex_buffer(uint32_t binding, buffer& buf, size_t offset, size_t stride) override {
             auto* dx12_buf = dynamic_cast<dx12_buffer*>(&buf);
             if (dx12_buf) {
+                static bool s_vb_logged = false;
+                if (!s_vb_logged) {
+                    s_vb_logged = true;
+                    print(MES::_log, "<DX12_Cmd> bind_vertex: gpuAddr=" +
+                          std::to_string(static_cast<long long>(dx12_buf->get_gpu_address())) +
+                          " size=" + std::to_string(dx12_buf->get_size()) +
+                          " stride=" + std::to_string(stride));
+                }
                 D3D12_VERTEX_BUFFER_VIEW view = {};
                 view.BufferLocation = dx12_buf->get_gpu_address() + offset;
                 view.SizeInBytes = static_cast<UINT>(dx12_buf->get_size() - offset);
@@ -659,6 +683,16 @@ namespace directx12 {
                                   const float clear_color[4]) {
             if (!backbuffer) return;
             const UINT frame = m_context ? m_context->get_current_frame_index() : 0;
+            static int s_last_frame = -1;
+            if (static_cast<int>(frame) != s_last_frame) {
+                s_last_frame = frame;
+                print(MES::_log, "<DX12_Cmd> begin_ui_render_pass: frame=" +
+                      std::to_string(frame) +
+                      " backbuffer=" +
+                      std::to_string(static_cast<long long>(reinterpret_cast<uintptr_t>(backbuffer))) +
+                      " rtv.ptr=" + std::to_string(static_cast<long long>(rtv.ptr)) +
+                      " has_clear=" + std::to_string(static_cast<int>(clear_color != nullptr)));
+            }
             const D3D12_RESOURCE_STATES before =
                 m_context ? m_context->get_backbuffer_state(frame) : D3D12_RESOURCE_STATE_COMMON;
             transition_resource(backbuffer, before, D3D12_RESOURCE_STATE_RENDER_TARGET);

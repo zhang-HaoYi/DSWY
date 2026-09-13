@@ -70,6 +70,10 @@ void window_context::set_size(int w, int h) {
         m_adapter->get_ui_context()->set_size(w, h);
     }
     m_scene->set_size(w, h);
+    // 标题栏宽度跟随窗口（高度固定）
+    if (auto* tb = m_scene->get_titlebar()) {
+        tb->set_bounds(rect(0, 0, w, tb->height()));
+    }
 }
 
 void window_context::set_position(int x, int y) {

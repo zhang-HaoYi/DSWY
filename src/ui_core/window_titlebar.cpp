@@ -100,13 +100,25 @@ void window_titlebar::render_maximize_button(ui_renderer* r) {
     else if (m_hover_maximize) bg = m_theme.hover_color;
     if (bg.a > 0) r->draw_rect(m_maximize_rect, bg);
 
-    // 绘制 □ 符号（使用 draw_rect 画空心矩形）
+    // 根据窗口状态切换图标：未最大化显示单个正方形（点击进入最大化），
+    // 已最大化显示两个重叠正方形（点击还原）。
     int cx = m_maximize_rect.x + m_maximize_rect.width / 2;
     int cy = m_maximize_rect.y + m_maximize_rect.height / 2;
-    int s = 8;
-    // 使用透明填充 + 边框色模拟空心矩形
-    r->draw_rect(rect(cx - s, cy - s, s * 2, s * 2),
-                 color::transparent(), m_theme.text_color, 1);
+
+    if (m_maximized) {
+        // 还原图标：偏左上的大方框 + 偏右下的前景方框（两个重叠正方形）
+        int s1 = 7;
+        int s2 = 5;
+        r->draw_rect(rect(cx - s1, cy - s1, s1 * 2, s1 * 2),
+                     color::transparent(), m_theme.text_color, 1);
+        r->draw_rect(rect(cx - s2 + 2, cy - s2 + 2, s2 * 2, s2 * 2),
+                     color::transparent(), m_theme.text_color, 1);
+    } else {
+        // 最大化图标：单个正方形
+        int s = 8;
+        r->draw_rect(rect(cx - s, cy - s, s * 2, s * 2),
+                     color::transparent(), m_theme.text_color, 1);
+    }
 }
 
 void window_titlebar::render_close_button(ui_renderer* r) {
@@ -154,8 +166,11 @@ bool window_titlebar::handle_event(ui_event& e) {
                 if (m_resize_edge & 4) { ny += dy; nh -= dy; }
                 if (m_resize_edge & 8) { nh += dy; }
                 if (nw > 100 && nh > 100) {
-                    uictx->set_position(nx, ny);
-                    uictx->set_size(nw, nh);
+                    // 问题1修复：保持原 set_position/set_size（窗口尺寸更新行为不变），
+                    // 额外触发 scene 重排使内部控件跟随缩放。
+                    m_window_context->set_position(nx, ny);
+                    m_window_context->set_size(nw, nh);
+                    m_window_context->get_scene().on_resize(nw, nh);
                 }
             }
             return true;
@@ -275,10 +290,28 @@ void window_titlebar::on_minimize() {
 }
 
 void window_titlebar::on_maximize_toggle() {
+    if (!m_window_context) {
+        m_maximized = !m_maximized;
+        return;
+    }
+
+    // 进入最大化前保存当前窗口 rect，还原时显式恢复，不依赖 SDL FULLSCREEN_DESKTOP 内部行为
+    auto* uictx = m_window_context->adapter()
+        ? m_window_context->adapter()->get_ui_context() : nullptr;
+    if (!m_maximized && uictx) {
+        uictx->get_position(m_restore_x, m_restore_y);
+        m_restore_w = uictx->get_width();
+        m_restore_h = uictx->get_height();
+    }
+
     m_maximized = !m_maximized;
     print(MES::_log, "<Titlebar> 切换最大化: " + std::string(m_maximized ? "是" : "否"));
-    if (m_window_context) {
-        m_window_context->set_fullscreen(m_maximized);
+    m_window_context->set_fullscreen(m_maximized);
+
+    // 还原：显式恢复保存的原位置与尺寸，并触发 scene 重排
+    if (!m_maximized && m_restore_w > 0 && m_restore_h > 0) {
+        m_window_context->set_position(m_restore_x, m_restore_y);
+        m_window_context->on_resize(m_restore_w, m_restore_h);
     }
 }
 

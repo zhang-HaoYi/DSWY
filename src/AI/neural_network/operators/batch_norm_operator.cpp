@@ -562,7 +562,7 @@ mylib::result<gpu::ComputeOutput> BatchNormOperator::forward_device(
 
 // GPU backward：使用 batchnorm_backward shader
 mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_output) {
-    print(MES::_inf, "<BatchNorm> [DIAG] entering backward_gpu_impl");
+    print(MES::_log, "<BatchNorm> [DIAG] entering backward_gpu_impl");
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) {
         return mylib::result<Tensor>::failure(

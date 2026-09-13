@@ -103,6 +103,7 @@ DEBUG_TEST_F(gpu_test_fixture, matmul_basic) {
     B.host_data = {5, 6, 7, 8};
 
     auto r = backend_->run_matmul(M, N, K, A, B, C);
+    backend_->sync_to_host(C); // 惰性驻留：输出需显式回读
     if (r.ok()) {
         std::cout << "  C[0..3]: ";
         for (int i = 0; i < 4; i++) std::cout << C.host_data[i] << " ";
@@ -132,6 +133,7 @@ DEBUG_TEST_F(gpu_test_fixture, elementwise_add) {
     for (auto& v : B.host_data) v = dist(gen);
 
     auto r = backend_->run_elementwise_add(N, A, B, C);
+    backend_->sync_to_host(C); // 惰性驻留：输出需显式回读
     if (r.ok()) {
         bool all_correct = true;
         for (int i = 0; i < N; i++) {
@@ -162,6 +164,7 @@ DEBUG_TEST_F(gpu_test_fixture, elementwise_mul) {
     for (auto& v : B.host_data) v = dist(gen);
 
     auto r = backend_->run_elementwise_mul(N, A, B, C);
+    backend_->sync_to_host(C); // 惰性驻留：输出需显式回读
     if (r.ok()) {
         bool all_correct = true;
         for (int i = 0; i < N; i++) {
@@ -192,6 +195,7 @@ DEBUG_TEST_F(gpu_test_fixture, relu_activation) {
     for (auto& v : input.host_data) v = dist(gen);
 
     auto r = backend_->run_activation(N, input, output, 0);
+    backend_->sync_to_host(output); // 惰性驻留：输出需显式回读
     if (r.ok()) {
         bool all_correct = true;
         for (int i = 0; i < N; i++) {
@@ -221,6 +225,7 @@ DEBUG_TEST_F(gpu_test_fixture, sigmoid_activation) {
     for (auto& v : input.host_data) v = dist(gen);
 
     auto r = backend_->run_activation(N, input, output, 2);
+    backend_->sync_to_host(output); // 惰性驻留：输出需显式回读
     if (r.ok()) {
         bool all_correct = true;
         for (int i = 0; i < N; i++) {
@@ -250,6 +255,7 @@ DEBUG_TEST_F(gpu_test_fixture, tanh_activation) {
     for (auto& v : input.host_data) v = dist(gen);
 
     auto r = backend_->run_activation(N, input, output, 3);
+    backend_->sync_to_host(output); // 惰性驻留：输出需显式回读
     if (r.ok()) {
         bool all_correct = true;
         for (int i = 0; i < N; i++) {
@@ -297,6 +303,7 @@ DEBUG_TEST_F(gpu_test_fixture, conv2d_basic) {
 
     auto r = backend_->run_conv2d(batch, C, C, H, W, K, 1, K / 2,
                                    input, weights, bias, output);
+    backend_->sync_to_host(output); // 惰性驻留：输出需显式回读
     if (r.ok()) {
         std::cout << "  output[0..5]: ";
         for (int i = 0; i < 6 && i < (int)output.host_data.size(); i++)

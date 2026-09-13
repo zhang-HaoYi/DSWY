@@ -17,6 +17,15 @@
 #endif
 #include <cstring>
 
+// 调试开关：定义 MYLIB_GPU_DEBUG_SYNC 时，run_* 输出恢复每算子强制下载（旧行为），
+// 便于断点调试与 GPU/CPU 数值对拍；默认关闭走惰性驻留（输出仅置 device_only）
+#ifdef MYLIB_GPU_DEBUG_SYNC
+#define GPU_SYNC_OUTPUT(buf) return download_from_gpu(buf)
+#else
+#define GPU_SYNC_OUTPUT(buf) do { (buf).state = residency::device_only; \
+                                  return result<void>::success(); } while (0)
+#endif
+
 namespace AI {
 namespace network {
 namespace gpu {
@@ -176,7 +185,27 @@ result<void> gpu_backend::upload_to_gpu(gpu_buffer& buf) {
         return result<void>::failure(
             network_error::gpu_error, "上传数据到GPU失败");
     }
+    // 上传成功：两侧一致
+    buf.state = residency::synced;
     return result<void>::success();
+}
+
+result<void> gpu_backend::ensure_resident(gpu_buffer& buf) {
+    // 设备一致性：算子假定输入已在 GPU 侧。
+    // 仅当 GPU 数据不存在，或 host 侧更新过（host_only）时触发一次上传
+    if (!buf.buffer || buf.state == residency::host_only) {
+        return upload_to_gpu(buf);
+    }
+    // synced / device_only：GPU 侧数据已是最新，无传输
+    return result<void>::success();
+}
+
+result<void> gpu_backend::sync_to_host(gpu_buffer& buf) {
+    // 惰性回读：仅当数据仅存在于 GPU 侧时下载一次
+    if (!buf.buffer || buf.state != residency::device_only) {
+        return result<void>::success();
+    }
+    return download_from_gpu(buf);
 }
 
 result<void> gpu_backend::download_from_gpu(gpu_buffer& buf) {
@@ -196,6 +225,8 @@ result<void> gpu_backend::download_from_gpu(gpu_buffer& buf) {
         return result<void>::failure(
             network_error::gpu_error, "从GPU下载数据失败");
     }
+    // 下载成功：两侧一致
+    buf.state = residency::synced;
     return result<void>::success();
 }
 
@@ -206,8 +237,9 @@ result<void> gpu_backend::run_matmul(int M, int N, int K,
             network_error::gpu_unavailable, "GPU后端未初始化");
     }
 
-    if (auto r = upload_to_gpu(A); !r.ok()) return r;
-    if (auto r = upload_to_gpu(B); !r.ok()) return r;
+    // 惰性驻留：仅当输入 GPU 数据不存在或 host 更新过时才上传
+    if (auto r = ensure_resident(A); !r.ok()) return r;
+    if (auto r = ensure_resident(B); !r.ok()) return r;
 
     rhi::compute_shader_config config;
     config.shader_source = shaders::get_matmul_shader(m_backend_type);
@@ -251,11 +283,8 @@ result<void> gpu_backend::run_matmul(int M, int N, int K,
             network_error::gpu_error, "矩阵乘法调度失败: " + dispatch_result.error_message);
     }
 
-    if (auto r = download_from_gpu(C); !r.ok()) {
-        print(MES::_err, "<AI_GPU_Backend> 矩阵乘法结果下载失败");
-        return r;
-    }
-    return result<void>::success();
+    // 惰性驻留：输出不自动回读，仅标记 GPU 侧有效（调试开关恢复旧行为）
+    GPU_SYNC_OUTPUT(C);
 }
 
 result<void> gpu_backend::run_elementwise_add(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C) {
@@ -264,8 +293,9 @@ result<void> gpu_backend::run_elementwise_add(size_t count, gpu_buffer& A, gpu_b
             network_error::gpu_unavailable, "GPU后端未初始化");
     }
 
-    if (auto r = upload_to_gpu(A); !r.ok()) return r;
-    if (auto r = upload_to_gpu(B); !r.ok()) return r;
+    // 惰性驻留：仅当输入 GPU 数据不存在或 host 更新过时才上传
+    if (auto r = ensure_resident(A); !r.ok()) return r;
+    if (auto r = ensure_resident(B); !r.ok()) return r;
 
     rhi::compute_shader_config config;
     config.shader_source = shaders::get_elementwise_add_shader(m_backend_type);
@@ -301,11 +331,8 @@ result<void> gpu_backend::run_elementwise_add(size_t count, gpu_buffer& A, gpu_b
             network_error::gpu_error, "逐元素加法调度失败: " + dispatch_result.error_message);
     }
 
-    if (auto r = download_from_gpu(C); !r.ok()) {
-        print(MES::_err, "<AI_GPU_Backend> 逐元素加法结果下载失败");
-        return r;
-    }
-    return result<void>::success();
+    // 惰性驻留：输出不自动回读，仅标记 GPU 侧有效（调试开关恢复旧行为）
+    GPU_SYNC_OUTPUT(C);
 }
 
 result<void> gpu_backend::run_elementwise_mul(size_t count, gpu_buffer& A, gpu_buffer& B, gpu_buffer& C) {
@@ -314,8 +341,9 @@ result<void> gpu_backend::run_elementwise_mul(size_t count, gpu_buffer& A, gpu_b
             network_error::gpu_unavailable, "GPU后端未初始化");
     }
 
-    if (auto r = upload_to_gpu(A); !r.ok()) return r;
-    if (auto r = upload_to_gpu(B); !r.ok()) return r;
+    // 惰性驻留：仅当输入 GPU 数据不存在或 host 更新过时才上传
+    if (auto r = ensure_resident(A); !r.ok()) return r;
+    if (auto r = ensure_resident(B); !r.ok()) return r;
 
     rhi::compute_shader_config config;
     config.shader_source = shaders::get_elementwise_mul_shader(m_backend_type);
@@ -351,11 +379,8 @@ result<void> gpu_backend::run_elementwise_mul(size_t count, gpu_buffer& A, gpu_b
             network_error::gpu_error, "逐元素乘法调度失败: " + dispatch_result.error_message);
     }
 
-    if (auto r = download_from_gpu(C); !r.ok()) {
-        print(MES::_err, "<AI_GPU_Backend> 逐元素乘法结果下载失败");
-        return r;
-    }
-    return result<void>::success();
+    // 惰性驻留：输出不自动回读，仅标记 GPU 侧有效（调试开关恢复旧行为）
+    GPU_SYNC_OUTPUT(C);
 }
 
 result<void> gpu_backend::run_activation(size_t count, gpu_buffer& input, gpu_buffer& output, int act_type) {
@@ -364,7 +389,8 @@ result<void> gpu_backend::run_activation(size_t count, gpu_buffer& input, gpu_bu
             network_error::gpu_unavailable, "GPU后端未初始化");
     }
 
-    if (auto r = upload_to_gpu(input); !r.ok()) return r;
+    // 惰性驻留：仅当输入 GPU 数据不存在或 host 更新过时才上传
+    if (auto r = ensure_resident(input); !r.ok()) return r;
 
     rhi::compute_shader_config config;
     config.shader_source = shaders::get_activation_shader_by_type(act_type, m_backend_type);
@@ -416,11 +442,8 @@ result<void> gpu_backend::run_activation(size_t count, gpu_buffer& input, gpu_bu
             network_error::gpu_error, "激活函数调度失败: " + dispatch_result.error_message);
     }
 
-    if (auto r = download_from_gpu(output); !r.ok()) {
-        print(MES::_err, "<AI_GPU_Backend> 激活函数结果下载失败");
-        return r;
-    }
-    return result<void>::success();
+    // 惰性驻留：输出不自动回读，仅标记 GPU 侧有效（调试开关恢复旧行为）
+    GPU_SYNC_OUTPUT(output);
 }
 
 result<void> gpu_backend::run_conv2d(int batch, int in_channels, int out_channels,
@@ -431,10 +454,11 @@ result<void> gpu_backend::run_conv2d(int batch, int in_channels, int out_channel
             network_error::gpu_unavailable, "GPU后端未初始化");
     }
 
-    if (auto r = upload_to_gpu(input); !r.ok()) return r;
-    if (auto r = upload_to_gpu(weights); !r.ok()) return r;
+    // 惰性驻留：仅当输入 GPU 数据不存在或 host 更新过时才上传
+    if (auto r = ensure_resident(input); !r.ok()) return r;
+    if (auto r = ensure_resident(weights); !r.ok()) return r;
     if (bias.buffer) {
-        if (auto r = upload_to_gpu(bias); !r.ok()) return r;
+        if (auto r = ensure_resident(bias); !r.ok()) return r;
     }
 
     int out_h = (height + 2 * padding - kernel_size) / stride + 1;
@@ -493,10 +517,8 @@ result<void> gpu_backend::run_conv2d(int batch, int in_channels, int out_channel
             network_error::gpu_error, "卷积调度失败: " + dispatch_result.error_message);
     }
 
-    if (auto r = download_from_gpu(output); !r.ok()) {
-        return r;
-    }
-    return result<void>::success();
+    // 惰性驻留：输出不自动回读，仅标记 GPU 侧有效（调试开关恢复旧行为）
+    GPU_SYNC_OUTPUT(output);
 }
 
 float gpu_backend::benchmark_matmul(int size, int iterations) {
