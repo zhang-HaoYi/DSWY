@@ -59,6 +59,10 @@ public:
     // 委托子链 forward_device（conv/bn/silu 各自 GPU 核 + 两个编排原语），
     // 分支驻留：f0..f_{n+1} 与 cv1_out 全程 GPU（零下载），供反向复用与回退重建。
     // 子链任一环节失败 → 返回 failure，由 DAG 回退整体 CPU 前向。
+    // ⚠️ 每轮入口先重置 cached_flows_ / gpu_forward_valid_（C1）：叶子算子的 GPU 前向会清空
+    // 自身 CPU 反向缓存，回退 sync 必须每轮真正重建（契约见 .cpp 内 sync 的注释）。
+    // ⚠️ 接力处逐级校验子算子返回的确是 GPU 结果（I2）：子算子内部降级（返回 CPU 结果）时
+    // 立即 failure(invalid_argument)，不再把空 .gpu 静默往下传。
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
     // 回退 CPU backward 前按需取回：下载驻留的 f0..f_{n+1} 重建本层 cached_flows_，

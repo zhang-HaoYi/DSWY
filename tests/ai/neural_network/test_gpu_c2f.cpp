@@ -10,6 +10,16 @@
 // - **CPU 设备回退**：设备=CPU 时 forward_device 走 CPU 前向并返回 CPU 结果（行为不变）。
 // - **sync_cpu_backward_cache_from_gpu**：GPU 前向后回退 CPU backward 前调用，返回 true，
 //   且此前必然失败的 `backward()` 转为成功、梯度有限。
+//   并带**数值门禁**（I1）：与同 seed 的 CPU 参考组逐元素对拍 `max_diff < 1e-3f`，
+//   且 `max_abs > 0`（防「全零梯度也绿」）——「sync 回退 + 叶子缓存重建」是当前生产路径
+//   （C2f 未实现 GPU 反向，DAG 必然回退 CPU backward），其数值必须被门禁覆盖。
+// - **两轮 forward_device（C1）**：连续两轮 GPU 前向各自 sync → CPU backward 必须都成功。
+//   叶子算子的 GPU 前向会主动清空自身 CPU 反向缓存（无 host 镜像时），故 sync 必须每轮真正重建；
+//   若沿用上一轮的非空 cached_flows_（旧闩锁），第 2 轮必红（`缺少前向缓存`）。
+// - **shortcut=false 与 batch=2（I3）**：无 shortcut 的零拷贝共享分支
+//   （`gpu_flows_[i+2]` 与 bottleneck 结果共用同一 GPU 缓冲）与 batch 相关布局各一对拍。
+// - **后端身份**（M4）：GL 夹具用例在 `ctx.available()` 之后断言 `ctx.backend()==opengl`，
+//   避免 `initialize()` 已被其他后端的夹具占位时「以为在测 GL、其实测的是别的后端」。
 //
 // 对拍阈值 1e-3f（计划约定）；每个用例都打印实际数值，避免「跳过也绿」的真空绿。
 //
@@ -76,16 +86,17 @@ static Tensor make_input(const std::vector<size_t>& shape, unsigned seed) {
     return t;
 }
 
-// 构造 C2f（in=8, out=8, n=2, shortcut=true）。
+// 构造 C2f（in=8, out=8, n=2, shortcut 可选，默认 true）。
 // 注意：DEBUG_EXPECT_* 断言宏只在 DEBUG_TEST_F 用例体内可用，
 // 故此处返回 bool，由调用方在用例体内断言。
-static bool build_c2f(operators::C2fOperator& op, std::mt19937& rng) {
+static bool build_c2f(operators::C2fOperator& op, std::mt19937& rng,
+                      bool shortcut = true) {
     OperatorConfig cfg;
     cfg.type = "c2f";
     cfg.params["in_channels"]  = static_cast<int>(k_in_ch);
     cfg.params["out_channels"] = static_cast<int>(k_out_ch);
     cfg.params["n"]            = static_cast<int>(k_n);
-    cfg.params["shortcut"]     = true;
+    cfg.params["shortcut"]     = shortcut;
     if (!op.setup(cfg).ok()) return false;
     if (!op.init_params(rng).ok()) return false;
     return true;
@@ -117,6 +128,26 @@ static diff_result download_and_diff(compute::compute_context& ctx,
     return d;
 }
 
+// 两个 CPU Tensor 的逐元素比较（同尺寸才有效）；helper 内不用断言宏
+struct tensor_diff {
+    bool ok = false;        // 尺寸一致且非空（比较有效）
+    float max_diff = 0.0f;  // max|a - b|
+    float max_abs_a = 0.0f; // max|a|（防全零假绿）
+    size_t n = 0;
+};
+
+static tensor_diff diff_tensors(const Tensor& a, const Tensor& b) {
+    tensor_diff d;
+    if (a.size() == 0 || a.size() != b.size()) return d;
+    d.n = a.size();
+    for (size_t i = 0; i < a.size(); ++i) {
+        d.max_diff = std::max(d.max_diff, std::fabs(a.data()[i] - b.data()[i]));
+        d.max_abs_a = std::max(d.max_abs_a, std::fabs(a.data()[i]));
+    }
+    d.ok = true;
+    return d;
+}
+
 // ── 用例 1：GL 后端 + from_cpu 输入（D1 修复的直接证据：输入在 CPU 也走 GPU） ──
 DEBUG_TEST_F(gpu_c2f_fixture, forward_from_cpu_input_matches_cpu) {
     auto& ctx = compute::compute_context::instance();
@@ -125,6 +156,10 @@ DEBUG_TEST_F(gpu_c2f_fixture, forward_from_cpu_input_matches_cpu) {
         DEBUG_EXPECT_TRUE(true);
         return;
     }
+    // M4：后端身份断言 —— 本夹具必须真的跑在 OpenGL 上。
+    // `compute_context::initialize` 对已初始化的上下文是 no-op，若不校验，另一个后端的夹具
+    // 先跑会让本用例「以为在测 GL、其实测的是别的后端」（断言宏只能在用例体内用，故写在这里）。
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
 
     operators::C2fOperator op_c;
     operators::C2fOperator op_g;
@@ -172,6 +207,10 @@ DEBUG_TEST_F(gpu_c2f_fixture, forward_from_gpu_input_matches_cpu) {
         DEBUG_EXPECT_TRUE(true);
         return;
     }
+    // M4：后端身份断言 —— 本夹具必须真的跑在 OpenGL 上。
+    // `compute_context::initialize` 对已初始化的上下文是 no-op，若不校验，另一个后端的夹具
+    // 先跑会让本用例「以为在测 GL、其实测的是别的后端」（断言宏只能在用例体内用，故写在这里）。
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
 
     operators::C2fOperator op_c;
     operators::C2fOperator op_g;
@@ -251,9 +290,12 @@ DEBUG_TEST_F(gpu_c2f_fixture, forward_device_falls_back_to_cpu) {
     DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
 }
 
-// ── 用例 4：GPU 前向后 sync_cpu_backward_cache_from_gpu → CPU backward 可用 ──
+// ── 用例 4：GPU 前向后 sync_cpu_backward_cache_from_gpu → CPU backward 可用（含数值门禁 I1） ──
 // 判别对：GPU 前向后**未 sync** 直接 backward 必失败（cached_flows_ 为空）；
-// sync 返回 true 后同一 backward 必须成功且梯度有限 —— 这就是本任务 sync 实现的证据。
+// sync 返回 true 后同一 backward 必须成功，且与**同 seed CPU 参考组**逐元素对拍达标
+// （max_diff < 1e-3f 且 max_abs > 0）。这条回退路径就是当前生产路径
+// （C2f 未实现 backward_gpu_tensor ⇒ DAG 的 run_gpu_backward 返回 unavailable ⇒ 必走 sync + CPU backward），
+// 故只断言 ok()/shape/有限是不够的：全零梯度也会通过。
 DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_enables_cpu_backward) {
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) {
@@ -261,13 +303,31 @@ DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_enables_cpu_backward) {
         DEBUG_EXPECT_TRUE(true);
         return;
     }
+    // M4：后端身份断言 —— 本夹具必须真的跑在 OpenGL 上。
+    // `compute_context::initialize` 对已初始化的上下文是 no-op，若不校验，另一个后端的夹具
+    // 先跑会让本用例「以为在测 GL、其实测的是别的后端」（断言宏只能在用例体内用，故写在这里）。
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+
+    auto in = make_input({k_batch, k_in_ch, k_h, k_w}, 11);
+    auto grad = make_input({k_batch, k_out_ch, k_h, k_w}, 13);   // 上游梯度（4D）
+
+    // ① CPU 参考组（与 GPU 组同 seed 77 ⇒ 权重逐位一致）：forward + backward 全程 CPU
+    operators::C2fOperator op_c;
+    std::mt19937 rc(77);
+    DEBUG_EXPECT_TRUE(build_c2f(op_c, rc));
+    auto ref_fwd = op_c.forward(in);
+    DEBUG_EXPECT_TRUE(ref_fwd.ok());
+    if (!ref_fwd.ok()) return;
+    auto ref_bwd = op_c.backward(grad);
+    DEBUG_EXPECT_TRUE(ref_bwd.ok());
+    if (!ref_bwd.ok()) {
+        std::cout << "[C2f sync/参考] CPU backward 失败: " << ref_bwd.message() << std::endl;
+        return;
+    }
 
     operators::C2fOperator op_g;
     std::mt19937 r(77);
     DEBUG_EXPECT_TRUE(build_c2f(op_g, r));
-
-    auto in = make_input({k_batch, k_in_ch, k_h, k_w}, 11);
-    auto grad = make_input({k_batch, k_out_ch, k_h, k_w}, 13);   // 上游梯度（4D）
 
     op_g.set_compute_device(compute::compute_device::RHI);
     auto gpu_r = op_g.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
@@ -278,14 +338,14 @@ DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_enables_cpu_backward) {
     }
     DEBUG_EXPECT_TRUE(gpu_r.value().has_gpu());
 
-    // ① 未 sync：CPU backward 必须显式失败（前向缓存未建立）—— 反例锚定 sync 的必要性
+    // ② 未 sync：CPU backward 必须显式失败（前向缓存未建立）—— 反例锚定 sync 的必要性
     auto bwd_before = op_g.backward(grad);
     DEBUG_EXPECT_FALSE(bwd_before.ok());
     std::cout << "[C2f sync/未 sync] CPU backward: "
               << (bwd_before.ok() ? "成功（异常）" : "按预期失败: " + bwd_before.message())
               << std::endl;
 
-    // ② sync：下载驻留分支缓冲 + 遍历子算子重建 CPU 反向缓存
+    // ③ sync：下载驻留分支缓冲 + 遍历子算子重建 CPU 反向缓存
     const bool synced = op_g.sync_cpu_backward_cache_from_gpu();
     DEBUG_EXPECT_TRUE(synced);
     if (!synced) {
@@ -293,7 +353,7 @@ DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_enables_cpu_backward) {
         return;
     }
 
-    // ③ sync 后 CPU backward 必须成功且数值有限
+    // ④ sync 后 CPU backward 必须成功、形状正确、数值有限，并与 CPU 参考组对拍
     auto bwd = op_g.backward(grad);
     DEBUG_EXPECT_TRUE(bwd.ok());
     if (!bwd.ok()) {
@@ -309,9 +369,186 @@ DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_enables_cpu_backward) {
         if (!std::isfinite(v)) ++n_nan;
         max_abs = std::max(max_abs, std::fabs(v));
     }
+    // I1 数值门禁：与 CPU 参考组逐元素对拍（长度 + 数值）—— 全零/错值梯度在此必红
+    auto d = diff_tensors(bwd.value(), ref_bwd.value());
+    DEBUG_EXPECT_TRUE(d.ok);
+    if (!d.ok) {
+        std::cout << "[C2f sync/已 sync] 对拍失败：长度 " << bwd.value().size() << " vs "
+                  << ref_bwd.value().size() << std::endl;
+        return;
+    }
     std::cout << "[C2f sync/已 sync] CPU backward 成功: grad_input n=" << bwd.value().size()
-              << " max_abs=" << max_abs << " 非有限元素=" << n_nan << std::endl;
+              << " max_abs=" << max_abs << " 非有限元素=" << n_nan
+              << " 与 CPU 参考 max_diff=" << d.max_diff << std::endl;
     DEBUG_EXPECT_EQ(n_nan, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(max_abs, 0.0f);                            // 防全零假绿
+    DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);          // 数值门禁
+}
+
+// ── 用例 6（C1）：连续两轮 forward_device → sync → CPU backward 必须都成功 ──
+// 生产链（dag_trainer 每个 batch 一轮 forward + 反向）的正确性锚点：
+// 叶子算子的 GPU 前向在「前层 GPU 共享、无 host 镜像」时会主动清空自身 CPU 反向缓存
+// （conv2d_operator.cpp:655-661 / silu_operator.cpp:164-168），因此 sync 必须**每轮**真正重建。
+// 旧实现用 cached_flows_ 非空做一次性闩锁 ⇒ 第 2 轮的 sync 直接早退 ⇒ cv2 的 silu 撞
+// 「缺少前向缓存」⇒ 整个 run() 在第 2 个 batch 中止。本用例即该缺陷的红→绿判据。
+DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_two_rounds_keeps_cpu_backward_valid) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    // M4：后端身份断言（同上）
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+
+    auto in = make_input({k_batch, k_in_ch, k_h, k_w}, 11);
+    auto grad = make_input({k_batch, k_out_ch, k_h, k_w}, 13);
+
+    // CPU 参考组（同 seed 77）
+    operators::C2fOperator op_c;
+    std::mt19937 rc(77);
+    DEBUG_EXPECT_TRUE(build_c2f(op_c, rc));
+    auto ref_fwd = op_c.forward(in);
+    DEBUG_EXPECT_TRUE(ref_fwd.ok());
+    if (!ref_fwd.ok()) return;
+    auto ref_bwd = op_c.backward(grad);
+    DEBUG_EXPECT_TRUE(ref_bwd.ok());
+    if (!ref_bwd.ok()) {
+        std::cout << "[C2f sync/两轮] 参考组 backward 失败: " << ref_bwd.message() << std::endl;
+        return;
+    }
+
+    operators::C2fOperator op_g;
+    std::mt19937 r(77);
+    DEBUG_EXPECT_TRUE(build_c2f(op_g, r));
+    op_g.set_compute_device(compute::compute_device::RHI);
+
+    // 两轮 forward_device（逐轮：前向 → sync → CPU backward），模拟连续两个 batch
+    for (size_t round = 1; round <= 2; ++round) {
+        auto fwd = op_g.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+        DEBUG_EXPECT_TRUE(fwd.ok());
+        if (!fwd.ok()) {
+            std::cout << "[C2f sync/两轮] 第" << round << "轮 GPU 前向失败: "
+                      << fwd.message() << std::endl;
+            return;
+        }
+        DEBUG_EXPECT_TRUE(fwd.value().has_gpu());
+
+        const bool synced = op_g.sync_cpu_backward_cache_from_gpu();
+        DEBUG_EXPECT_TRUE(synced);
+        if (!synced) {
+            std::cout << "[C2f sync/两轮] 第" << round << "轮 sync 返回 false" << std::endl;
+            return;
+        }
+
+        auto bwd = op_g.backward(grad);
+        DEBUG_EXPECT_TRUE(bwd.ok());
+        if (!bwd.ok()) {
+            std::cout << "[C2f sync/两轮] 第" << round << "轮 CPU backward 失败: "
+                      << bwd.message() << std::endl;
+            return;
+        }
+        auto d = diff_tensors(bwd.value(), ref_bwd.value());
+        DEBUG_EXPECT_TRUE(d.ok);
+        if (!d.ok) return;
+        std::cout << "[C2f sync/两轮] 第" << round << "轮 CPU backward 成功: grad_input n="
+                  << bwd.value().size() << " max_abs=" << d.max_abs_a
+                  << " 与 CPU 参考 max_diff=" << d.max_diff << std::endl;
+        DEBUG_EXPECT_GT(d.max_abs_a, 0.0f);                    // 防全零假绿
+        DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);      // 每轮都必须数值达标
+    }
+}
+
+// ── 用例 7（I3）：shortcut=false —— 无 shortcut 分支 gpu_flows_[i+2] 与 bottleneck 结果
+//    共享同一 GPU 缓冲（零拷贝）的路径，此前零覆盖 ──
+DEBUG_TEST_F(gpu_c2f_fixture, forward_no_shortcut_matches_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    // M4：后端身份断言（同上）
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+
+    operators::C2fOperator op_c;
+    operators::C2fOperator op_g;
+    std::mt19937 r1(77), r2(77);
+    DEBUG_EXPECT_TRUE(build_c2f(op_c, r1, /*shortcut=*/false));
+    DEBUG_EXPECT_TRUE(build_c2f(op_g, r2, /*shortcut=*/false));
+
+    auto in = make_input({k_batch, k_in_ch, k_h, k_w}, 17);
+    auto cpu_r = op_c.forward(in);
+    DEBUG_EXPECT_TRUE(cpu_r.ok());
+    if (!cpu_r.ok()) return;
+
+    op_g.set_compute_device(compute::compute_device::RHI);
+    auto gpu_r = op_g.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    if (!gpu_r.ok()) {
+        std::cout << "[C2f forward GL/无 shortcut] 失败: " << gpu_r.message() << std::endl;
+    }
+    DEBUG_EXPECT_TRUE(gpu_r.ok());
+    if (!gpu_r.ok()) return;
+    DEBUG_EXPECT_TRUE(gpu_r.value().has_gpu());
+    if (!gpu_r.value().has_gpu()) return;
+
+    auto d = download_and_diff(ctx, gpu_r.value().gpu, cpu_r.value());
+    DEBUG_EXPECT_EQ(d.n_gpu, d.n_cpu);
+    if (!d.ok) {
+        std::cout << "[C2f forward GL/无 shortcut] 对拍失败：长度 " << d.n_gpu << " vs "
+                  << d.n_cpu << std::endl;
+        return;
+    }
+    std::cout << "[C2f forward GL/无 shortcut] max_diff=" << d.max_diff << " (n=" << d.n_gpu
+              << ")" << std::endl;
+    DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);
+}
+
+// ── 用例 8（I3）：batch=2 —— BN 训练态统计与本层多处 B 的推导都是 batch 相关，
+//    B=2 是「样本外层/通道外层」布局类错误的唯一拦网 ──
+DEBUG_TEST_F(gpu_c2f_fixture, forward_batch2_matches_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    // M4：后端身份断言（同上）
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+
+    const size_t k_b2 = 2;
+    operators::C2fOperator op_c;
+    operators::C2fOperator op_g;
+    std::mt19937 r1(77), r2(77);
+    DEBUG_EXPECT_TRUE(build_c2f(op_c, r1));
+    DEBUG_EXPECT_TRUE(build_c2f(op_g, r2));
+
+    auto in = make_input({k_b2, k_in_ch, k_h, k_w}, 19);
+    auto cpu_r = op_c.forward(in);
+    DEBUG_EXPECT_TRUE(cpu_r.ok());
+    if (!cpu_r.ok()) return;
+    DEBUG_EXPECT_EQ(cpu_r.value().dim(0), k_b2);   // 参考输出确实是 batch=2
+
+    op_g.set_compute_device(compute::compute_device::RHI);
+    auto gpu_r = op_g.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    if (!gpu_r.ok()) {
+        std::cout << "[C2f forward GL/B=2] 失败: " << gpu_r.message() << std::endl;
+    }
+    DEBUG_EXPECT_TRUE(gpu_r.ok());
+    if (!gpu_r.ok()) return;
+    DEBUG_EXPECT_TRUE(gpu_r.value().has_gpu());
+    if (!gpu_r.value().has_gpu()) return;
+
+    auto d = download_and_diff(ctx, gpu_r.value().gpu, cpu_r.value());
+    DEBUG_EXPECT_EQ(d.n_gpu, d.n_cpu);
+    if (!d.ok) {
+        std::cout << "[C2f forward GL/B=2] 对拍失败：长度 " << d.n_gpu << " vs "
+                  << d.n_cpu << std::endl;
+        return;
+    }
+    std::cout << "[C2f forward GL/B=2] max_diff=" << d.max_diff << " (n=" << d.n_gpu
+              << ")" << std::endl;
+    DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);
 }
 
 // ── 用例 5：DX12 后端（原生 HLSL 全链编译并真实执行；无 DX12 设备时安全跳过） ──

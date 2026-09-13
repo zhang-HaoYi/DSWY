@@ -1841,6 +1841,9 @@ Edit `src/AI/neural_network/operators/c2f_operator.cpp` — 在文件末尾（`}
 
 mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
     const gpu::ComputeInput& in) {
+    // ── C1（复审修复）：每轮前向重置回退判据，见下方「实施修正·C1」──
+    cached_flows_.clear();
+    gpu_forward_valid_ = false;
     auto& ctx = compute::compute_context::instance();
     const bool want_gpu = (compute_device() == compute::compute_device::RHI)
         && ctx.available() && slice_op_ && add_op_
@@ -2027,6 +2030,77 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
 }
 ```
 
+### 实施修正·C1（复审修复）：`sync` 的判据必须**每轮前向重置**，不能做一次性闩锁
+
+**缺陷**：`sync_cpu_backward_cache_from_gpu` 的首行早退 `if (!cached_flows_.empty()) return true;`
+读起来是「CPU 前向过的实例不重复下载」，但 `cached_flows_` **只在 CPU `forward`（`:419`）与 sync 末尾（`:746`）
+被赋值、从不清空** ⇒ 它的语义实际是「曾经 sync 过一次就永久 no-op」。而叶子算子的 GPU 前向在
+「前层 GPU 共享、无 host 镜像」时会**主动清空自身 CPU 反向缓存**（`conv2d_operator.cpp:655-661`；
+`silu_operator.cpp:164-168` 的 else 分支：本轮不填 `cached_input_`，以免上轮陈旧数据污染本轮回退/反向）。
+两者叠加的后果（真实梯度链 `src/AI/neural_network/training/dag_trainer.cpp:508-544`；
+C2f **未** override `gpu_kernel_supported()` ⇒ `gpu_enabled()` 为 false ⇒ `run_gpu_backward` 直接
+`unavailable` ⇒ **C2f 的反向当前全程走 sync + CPU backward**）：
+
+- batch 1：`cached_flows_` 空 → sync 真执行 → CPU backward 正常；
+- batch 2 起：sync 在首行早退并返回 true，**而叶子缓存已在 GPU 前向时被清空** ⇒ `C2fOperator::backward`
+  逆序第一站 cv2 silu 撞 `SiluOperator::backward: 缺少前向缓存`（`silu_operator.cpp:45-49`）⇒
+  `dag_trainer.cpp:548-551` 返回 false ⇒ **整个 `run()` 在第 2 个 batch 中止**。
+
+原 Step 4 的用例看不见它：每个用例只做一轮 forward→sync→backward，`cached_flows_` 不可能非空。
+
+**修复形态（已落地）**：`forward_device` 顶部（`auto& ctx = ...` 之前）无条件重置判据：
+
+```cpp
+    // ── C1：每轮前向重置回退判据（**不能**靠 cached_flows_ 做一次性闩锁）──
+    // 叶子算子的 GPU 前向会主动清空自身 CPU 反向缓存（conv2d_operator.cpp:655-661 /
+    // silu_operator.cpp:164-168），故 sync 必须在每一轮前向之后真正重建。
+    // 走下方 CPU 回退分支时 forward(in.cpu) 会自然重填 cached_flows_，语义不变。
+    cached_flows_.clear();
+    gpu_forward_valid_ = false;
+```
+
+- **为什么是这个形态**（而非清空叶子缓存、或改 sync 自身判据）：唯一被「陈旧」污染的状态是本层的
+  `cached_flows_`；叶子缓存由叶子自己在每次 GPU 前向负责清空，C2f 无权也不该越层清理（且 `subs_`
+  遍历顺序不保证在 forward 之前的语义）。在**前向入口重置**是最小改动，且让 sync 的早退只剩一个
+  正确含义：**本轮前向走的就是 CPU 回退分支**（此时 `forward(in.cpu)` 已填好本层 + 叶子的 CPU 缓存）。
+- 放置位置：必须在 CPU 回退分支 `forward(in.cpu)`（本文件 `:551` 附近）**之前**；放在 `want_gpu` 判定之前
+  同样正确（CPU 分支会立刻重填）。
+- 判据链：① 每轮入口无条件 `cached_flows_.clear()/gpu_forward_valid_ = false`；② 成功 GPU 前向末尾
+  `gpu_forward_valid_ = true`；③ sync 的 `!cached_flows_.empty()` 早退因此只覆盖 ①的 CPU 分支情形。
+- 附带修正的隐患：**「CPU forward → 再 GPU forward」** 序列此前也会命中早退，让 backward 静默使用
+  上一轮 CPU 前向的 flows（数值错但 `ok()`）——重置后同样被消除。
+
+### 实施修正·I2（复审修复）：接力处校验子算子返回的确是 GPU 结果
+
+**缺陷**：`from_gpu(r.value().gpu, ...)` 无条件取 `.gpu`。子算子按自身契约允许「GPU 核失败但
+`in.has_cpu()` → 降级返回 CPU 结果」（`conv2d_operator.cpp:926-943`、`silu_operator.cpp:79-96`
+的 `forward_device`；`channel_slice_operator.cpp` 同理）——此时 `.gpu` 是空张量、cpu 侧数据被丢弃，
+下一站只会报 `internal_error "无输入数据"`，真正原因（上一级静默降级）在 C2f 层不可见。
+
+**修复形态（已落地）**：`forward_device` 内定义局部校验器，**每一级** `forward_device` /
+`forward_multi_device` 返回后立即校验（共 9 处：cv1 conv/bn/silu、chunk f0/f1、
+bottleneck[i] 第 k 子算子、bottleneck[i] shortcut add、cv2 conv/bn/silu）：
+
+```cpp
+    // 返回空串 = 通过；否则为失败消息（阶段名带序号，仿现有「bottleneck[i] 第k 子算子」风格）
+    auto relay_gpu_error = [](const gpu::ComputeOutput& out, const std::string& stage) {
+        std::string e;
+        if (!out.has_gpu()) {
+            e = "C2f GPU: " + stage + " 返回 CPU 结果（子算子内部降级）";
+        }
+        return e;
+    };
+    // 用法（每级一处）
+    if (auto e = relay_gpu_error(r1.value(), "cv1 bn"); !e.empty()) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::invalid_argument, e);
+    }
+```
+
+错误码取 `invalid_argument`：这是**状态/契约**问题（子算子违背「接力必为 GPU 结果」的约定），
+不是分配/调度问题。取失败消息文本（而非 `result<void>`）是为了让 helper 不依赖断言宏/异常，
+仍统一走 `mylib::result`。
+
 - [x] **Step 7: 实现 `sync_cpu_backward_cache_from_gpu`（本任务交付；Task 5 复用）**
 
 **为什么本任务必须交付它**：Step 6 的 GPU 前向把分支缓冲驻留在 GPU、**不填** CPU 的 `cached_flows_`。
@@ -2040,12 +2114,22 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
 ```cpp
 // ==============================================================================
 // 回退 CPU backward 前惰性取回：下载驻留 f0..f_{n+1} + 遍历子算子重建 CPU 反向缓存
+//
+// **契约（C1）**：本函数必须被**每一轮** forward_device 之后重新调用一次，判据由
+//   ① forward_device 顶部无条件重置 `cached_flows_.clear(); gpu_forward_valid_ = false;`
+//   ② 成功的 GPU 前向末尾置 `gpu_forward_valid_ = true`
+// 共同保证。**这里的早退只能命中「本轮前向走的就是 CPU 回退分支」这一种情形**
+// （此时 forward(in.cpu) 已填好 cached_flows_ 与叶子 CPU 缓存，无需取回）。
+// 绝不能把 `!cached_flows_.empty()` 当成「本轮前向已就绪」的一次性闩锁：叶子算子的 GPU
+// 前向会主动清空自身 CPU 反向缓存（conv2d_operator.cpp:655-661 / silu_operator.cpp:164-168），
+// 若沿用上轮的 cached_flows_ 早退，第 2 个 batch 起本函数据将 no-op，而叶子缓存是空的 ⇒
+// SiluOperator::backward 报「缺少前向缓存」，回退反向整段失败。
 // ==============================================================================
 
 bool C2fOperator::sync_cpu_backward_cache_from_gpu() {
-    // CPU 反向判定缓存已就绪（本层 CPU 前向执行过）→ 无需取回
+    // 本轮前向就是 CPU 路径（forward(in.cpu) 已填好本层与叶子的 CPU 缓存）→ 无需取回
     if (!cached_flows_.empty()) return true;
-    // 未走过 GPU 前向 → 无可取回的驻留缓冲（CPU 回退不安全）
+    // 本轮未走过 GPU 前向 → 无可取回的驻留缓冲（CPU 回退不安全）
     if (!gpu_forward_valid_ || gpu_flows_.size() != n_ + 2) return false;
 
     auto& ctx = compute::compute_context::instance();
@@ -2081,7 +2165,9 @@ bool C2fOperator::sync_cpu_backward_cache_from_gpu() {
 
 要点：
 - **只在真正回退 CPU backward 时发生这一次下载**；GPU backward 成功路径不触发（Task 5/6 的约定）。
-- 先判 `!cached_flows_.empty()` 早退：CPU 前向过的实例不重复下载。
+- 先判 `!cached_flows_.empty()` 早退：**仅**表示「本轮前向走的就是 CPU 回退分支」（本层 + 叶子 CPU 缓存
+  都已由 `forward(in.cpu)` 填好）。跨轮复用该早退是 C1 缺陷（见「实施修正·C1」），故判据靠
+  `forward_device` 顶部每轮重置保证；sync 自身不做、也不能做跨轮推断。
 - 子算子遍历**只走 `subs_`（真实计算链）**：`slice_op_` / `add_op_` 刻意不加入 `subs_`，它们无 CPU 反向缓存需要重建。
 - `cached_flows_ = std::move(flows)` 放在子算子遍历**之后**：任一步失败即返回 false 且不留下半成品状态
   （调用方据此判定「CPU 回退不安全」，应当保持 GPU 路径或显式报错）。
@@ -2145,6 +2231,34 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
   而 `forward_from_gpu_input_matches_cpu` 与 CPU 回退例仍绿。还原（SHA256 与实验前一致 `FB92B2EE…`）后
   `[  PASSED  ] 5` 且数值逐位相同 —— 即 D1 若照抄初稿，训练链上 C2f 的 GPU 路径会被整体打死。
 - 说明：Step 5（fail-first）实际未分步执行——测试与实现同批落地后一次编译通过；该步的「失败方向」由上述反例实验覆盖。
+
+**Task 4 复审修复证据（1 Critical + 3 Important + 2 Minor，实际运行输出）**
+
+- 修复落点：`src/AI/neural_network/operators/c2f_operator.cpp`（C1 = `forward_device` 顶部两行重置 +
+  `sync` 契约注释；I2 = `relay_gpu_error` 校验器 + 9 处接力校验；M5 = `#include <algorithm>`）、
+  `include/AI/neural_network/operators/c2f_operator.h`（`forward_device` 契约注释补 C1/I2 两行）、
+  `tests/ai/neural_network/test_gpu_c2f.cpp`（用例 4 加数值门禁；新增用例 6/7/8；GL 三例补后端身份断言）。
+- **C1 反例实验（红 → 绿，本次最重要证据）**：把 `cached_flows_.clear(); gpu_forward_valid_ = false;`
+  两行注释掉重编 →
+  `[  PASSED  ] 7 / [  FAILED  ] 1`（exit 1），红的**恰好只有**新用例
+  `sync_cpu_backward_cache_two_rounds_keeps_cpu_backward_valid`，第 1 轮正常、第 2 轮精确复现生产链症状：
+  `[C2f sync/两轮] 第2轮 CPU backward 失败: C2fOperator::backward: cv2 backward 失败:
+   SiluOperator::backward: 缺少前向缓存（cached_sigmoid_/cached_output_），无法反向`。
+  用 edit 工具改回两行后重编 → `[  PASSED  ] 8`（exit 0），第 1/2 轮数值逐位相同。
+- 修复后实测（`build\tests\Release\neural_network\test_gpu_c2f.exe`，8 用例全真实执行、无 `[跳过]`）：
+  - `[C2f forward GL/from_cpu] max_diff=8.34465e-07 (n=512)`
+  - `[C2f forward GL/from_gpu] max_diff=9.53674e-07 (n=512)`
+  - `[C2f forward CPU 回退] max_diff=0 (n=512, has_gpu=0)`
+  - `[C2f sync/未 sync] CPU backward: 按预期失败: C2fOperator::backward: 未执行前向或缓存失效`
+  - `[C2f sync/已 sync] CPU backward 成功: grad_input n=512 max_abs=3.32586 非有限元素=0 与 CPU 参考 max_diff=1.78814e-06`（I1 数值门禁：全零梯度必红）
+  - `[C2f sync/两轮] 第1轮 … max_diff=1.78814e-06` / `第2轮 … max_diff=1.78814e-06`（C1）
+  - `[C2f forward GL/无 shortcut] max_diff=1.3113e-06 (n=512)`（I3）
+  - `[C2f forward GL/B=2] max_diff=1.43051e-06 (n=1024)`（I3）
+  - `[C2f forward DX12/from_cpu] max_diff=1.07288e-06 (n=512)`
+- 回归（与 Task 3 记录逐值一致，exit 全 0）：`test_gpu_channel_slice` 10/10、`test_gpu_elementwise_add` 10/10、
+  `test_gpu_backward_tensor` 16/16、`test_gpu_conv2d` 4/4、`test_gpu_batch_norm` 3/3。
+- 分工说明：`tests/ai/neural_network/CMakeLists.txt` 与 `tests/ai/CMakeLists.txt` 的 `test_gpu_c2f`
+  目标/聚合项在首轮已就位，本轮未再改动（无新增目标）。
 
 ---
 
@@ -2726,6 +2840,12 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 | Task 4 实施裁定（D1 + D2） | ① **边界裁定**：Task 4 = `forward_device` + `sync_cpu_backward_cache_from_gpu`，**不含** `backward_gpu_tensor`（虚函数声明无定义 → MSVC LNK2019；GPU 张量反向留 Task 5，期间继承 `GpuOperator` 默认 `failure(unavailable)` 安全回退 CPU）；② **D1 裁定**：`forward_device` **不得**硬要求 `in.gpu.has_shape()`（否则训练链的 `from_cpu` 输入使 C2f GPU 路径恒定失败并静默回退、覆盖率为零）；改为设备一致性契约「GPU shape 优先 → CPU shape → 两者皆无才失败」，照 `channel_slice_operator.cpp:109-162` / `elementwise_add_operator.cpp:153-242` 先例；③ **DX12 夹具已加**（`test_gpu_c2f` 五件套 + `test_ai` 聚合 DEPENDS 一行） | 已完成（Task 4） |
 | Task 4 实施发现 | `_channel_slice` / `_elementwise_add` **不加入 `subs_`**（否则污染 `parameters()`/`init_params`/`sync` 遍历），故 `sync_cpu_backward_cache_from_gpu` 的子算子遍历天然只看真实计算链；两个编排子算子的设备下发必须在 `forward_device` 内显式 `set_compute_device`（`backward_gpu_tensor` 入口**不过** `gpu_enabled()` 门，漏下发会让 Task 5 出现「前向干净回退、反向却照跑」） | Task 5/6 |
 | Task 4 实施发现 | C2f GPU 前向的瓶颈不在算子而是在**首个 conv 的输入上传**：`from_cpu` 输入由 `cv1_ops_[0]->forward_device` 经 `GpuOperator::run_gpu_forward` 自传一次即够，无需 C2f 自己写上传代码（重复上传会让「零传输」叙事与实测不符） | 已完成（Task 4） |
+| Task 4 复审 M1（S7 语义关键） | **入口门（`!want_gpu`）的 CPU 回退无日志、无计数**（`c2f_operator.cpp` 的 `if (!want_gpu)` 分支静默走 `forward(in.cpu)`）。⚠️ **可见化必须打在 C2f 内部这条分支上**：C2f 是在**算子内部返回 success 的 CPU 结果**，DAG 层（`dag_trainer.cpp:419/460` 的设备判定只看返回的 `ComputeOutput` 是 GPU 还是 CPU）**观察不到**这次回退 —— 若只在 DAG 层埋点，S7「静默回退可见化」会**形式上完成、实质盲区仍在**。本轮按复审要求**不加**日志/计数 | **Task 6/7** |
+| Task 4 复审 M2 | `gpu_cat_` 每个 batch 都无条件 `ctx.allocate_gpu_tensor(...)`（尺寸不变时也在重新分配）→ 纯开销、非正确性；可改为「按 `(B, cat_c, H, W)` 尺寸命中时复用、尺寸变化才重建」（同 SPPF/BN 驻留缓冲的做法） | 后续 |
+| Task 4 复审 M3 | `forward_device` 的 `want_gpu` 门内只校验 `!cv1_ops_.empty()`，但门后**无条件**下标访问 `cv1_ops_[1]` / `cv1_ops_[2]` / `cv2_ops_[1]` / `cv2_ops_[2]`（`setup` 未跑完或 push 部分失败时越界）；且阶段名硬编码字符串（本轮回审 I2 已给 9 处接力校验统一带上阶段名，但门内校验仍不对称）→ 应统一为「按子算子数逐一校验」+ 阶段名常量 | 后续 |
+| Task 4 复审（沿用） | `sppf_operator.cpp:423` 有与 C1 **同型**的闩锁 `if (cached_x0_.size() > 0) return true;`：与叶子算子「GPU 前向清空 CPU 反向缓存防陈旧」的契约同构冲突（SPPF 已整链 GPU 驻留前向，理论上同一 2-batch 症状可复现）。**属既有代码、非本任务范围**，本轮未改；需独立排查（先补「两轮 forward→sync→backward」用例再决定是否照 C1 修） | 后续/独立项 |
+| Task 4 复审（跨任务事实 1） | `src/AI/neural_network/training/dag_trainer.cpp:539-541` 在 `sync_cpu_backward_cache_from_gpu()` 返回 false 时是 `print(_war) + continue`（**静默丢弃该算子的反向**，上游梯度整段缺失、训练仍「正常」推进），并非硬失败 → Task 5/6 重新评估该分支语义（至少要与「GPU 回退 CPU」的显式报错口径一致） | **Task 5/6** |
+| Task 4 复审（跨任务事实 2） | C2f/SPPF 的反向**当前全部**走 `sync + CPU backward`（两者均未 override `gpu_kernel_supported()`/实现 `backward_gpu_tensor` ⇒ `run_gpu_backward` 直接 `unavailable`）→ 这条回退路径**就是生产路径**，其数值必须被测试门禁覆盖（本轮 I1 已补：与同 seed CPU 参考组 `max_diff < 1e-3f` + `max_abs > 0`）；Task 5 落地 GPU 反向时须同时保留该回退门禁（GPU 反向可用后仍需覆盖 `unavailable` 场景） | **Task 5/6** |
 
 ---
 
@@ -2741,7 +2861,7 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 | [S4] C2f GPU 前向 | Task 4 |
 | [S5] C2f GPU 反向 | Task 2（NaN 防护下沉）、Task 5 |
 | [S6] DAGTrainer 反向设备感知路径 | Task 6 |
-| [S7] 边界与回退 | Task 5（`sync_cpu_backward_cache_from_gpu`）、Task 6、Task 7 Step 1 |
+| [S7] 边界与回退 | Task 4（`sync_cpu_backward_cache_from_gpu` 交付；复审 C1 补「每轮前向重置判据」契约与两轮回归用例）、Task 5、Task 6、Task 7 Step 1 |
 | [S8] 验证 | Task 7 Step 2–6 |
 | [S9] 风险与缓解 | 各任务内联约束（Global Constraints + 各任务「改动策略」注记） |
 | [S10] 非目标 | Global Constraints（不动旧分支、不做 detect_head/upsample） |
