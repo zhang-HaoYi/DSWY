@@ -4,8 +4,10 @@
 // - ChannelSlice(GPU) 与 CPU 切片结果一致（含 batch>1、偏移非零）
 // - 【C1 硬化·确定性】目标缓冲预先填满毒值后调度：整缓冲逐元素断言，含 [0, dst_off) 必须为 0
 //   （GPU 新分配缓冲内容未定义，若 shader 只写切片区间则该区残留毒值 → 立即失败）
+//   GL 与 DX12（原生 HLSL）各跑一次，保证两套 shader 都被确定性覆盖
 // - backward 输出宽度 = 前向输入通道数（切片不达尾部时 ≠ src_off+count）
 // - 配置驱动合规（registry 注册）+ 设备=CPU 时静默回退
+// - GPU 输入缺 4D shape 时（M1）：有 CPU 数据 → 降级 CPU 路径；无兜底数据 → 显式失败
 // - DX12 后端：手写 HLSL 至少被编译并真实执行一次
 //
 // 编译：cmake --build build --config Release --target test_gpu_channel_slice
@@ -330,6 +332,76 @@ DEBUG_TEST_F(gpu_channel_slice_dx12_fixture, slice_gpu_hlsl_matches_cpu) {
     poison_reusable_buffer(ctx, 2 * 4 * 2 * 2);
     check_operator_slice_matches_cpu(ctx, {2, 6, 2, 2}, /*src_off=*/2, /*dst_off=*/1,
                                      /*count=*/3, "ChannelSlice offset(DX12)");
+}
+
+// ── 用例 6：DX12 后端 shader 整缓冲覆盖（原生 HLSL 的确定性 C1 守护） ──
+DEBUG_TEST_F(gpu_channel_slice_dx12_fixture, shader_zerofills_unwritten_dst_channels_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    check_shader_covers_whole_dst(ctx, "shader-level(DX12)");
+}
+
+// ── 用例 7：GPU 输入缺 4D shape（M1：有 CPU 数据则降级 CPU 路径，而不是让前向失败） ──
+DEBUG_TEST_F(gpu_channel_slice_fixture, gpu_input_without_shape_falls_back_to_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    operators::ChannelSliceOperator op;
+    op.set_slice(/*src_off=*/2, /*dst_off=*/1, /*count=*/3);
+    op.set_compute_device(compute::compute_device::RHI);
+
+    auto cpu_in = make_seq({1, 6, 2, 2});
+
+    // 构造带 GPU 缓冲但**不携带 shape** 的输入（模拟无 shape 的 GPU 常驻链）
+    gpu::GpuTensor raw;
+    DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(raw, cpu_in.size(), LayoutKind::image));
+    raw.set_host(cpu_in.values(), LayoutKind::image);
+    DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(raw));
+    DEBUG_EXPECT_FALSE(raw.has_shape());
+
+    // 同时携带 CPU 数据 → 允许降级：必须返回 CPU 结果，而不是整体失败
+    gpu::ComputeInput in;
+    in.device = compute::compute_device::RHI;
+    in.layout = LayoutKind::image;
+    in.gpu = raw;      // 无 shape
+    in.cpu = cpu_in;   // 降级依据
+    auto res = op.forward_device(in);
+    DEBUG_EXPECT_TRUE(res.ok());
+    if (!res.ok()) return;
+    DEBUG_EXPECT_TRUE(res.value().has_cpu());
+    DEBUG_EXPECT_FALSE(res.value().has_gpu());
+
+    // 降级结果的形状与数值须与 CPU 前向一致（dst [1,4,2,2]）
+    auto cpu_ref = op.forward(cpu_in);
+    DEBUG_EXPECT_TRUE(cpu_ref.ok());
+    if (!cpu_ref.ok()) return;
+    DEBUG_EXPECT_EQ(res.value().cpu.shape().size(), static_cast<size_t>(4));
+    DEBUG_EXPECT_EQ(res.value().cpu.shape()[1], static_cast<size_t>(4));
+    DEBUG_EXPECT_EQ(res.value().cpu.size(), cpu_ref.value().size());
+    float max_diff = 0.0f;
+    const size_t n = std::min(res.value().cpu.size(), cpu_ref.value().size());
+    for (size_t i = 0; i < n; ++i) {
+        max_diff = std::max(max_diff,
+                            std::fabs(res.value().cpu.data()[i] - cpu_ref.value().data()[i]));
+    }
+    std::cout << "[M1 fallback] max_diff=" << max_diff << std::endl;
+    DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
+
+    // 反面：只有 GPU 数据（无 CPU 兜底）时，缺 shape 必须显式失败而非静默使用未定义形状
+    gpu::ComputeInput only_gpu;
+    only_gpu.device = compute::compute_device::RHI;
+    only_gpu.layout = LayoutKind::image;
+    only_gpu.gpu = raw;
+    auto bad = op.forward_device(only_gpu);
+    DEBUG_EXPECT_FALSE(bad.ok());
 }
 
 int main(int argc, char** argv) {
