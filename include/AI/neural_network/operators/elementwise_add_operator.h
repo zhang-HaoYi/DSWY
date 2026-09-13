@@ -1,0 +1,74 @@
+// elementwise_add_operator.h - 逐元素相加算子（内部算子，供复合算子编排使用）
+//
+// 语义：out = a + b（逐元素），结果非有限（NaN / ±inf）时置 0（与 shader 同源约定）
+// 用途：C2f bottleneck 的 shortcut 前向（f_{i+2} = t + f_{i+1}）与反向梯度累加
+//       （grad_f[i+1] += g_res / += g_out）
+//
+// 设计说明：
+// - 内部算子，经 registry 注册为 "_elementwise_add"，由 CompositeOperator::create_sub 构造
+// - 多输入契约：forward_multi / backward_multi（恰好 2 个输入；add 的两条输入支路梯度
+//   均为 grad_output 本身，故 backward_multi 直接复制两份）
+// - 设备一致性契约（"假定前层与后层同设备"）：forward_multi_device 的 GPU 分支优先共享前层
+//   GPU 缓冲（零传输）、缺则自行上传一次、输出 GPU 数据；CPU 分支与之对称（优先 CPU 数据、
+//   缺则自行下载一次、输出 CPU 数据）。**不存在"因输入还在 CPU 就整体回退 CPU"的判定**
+// - **add_gpu 为静态助手**：供 DAGTrainer 在反向循环里做 GPU 梯度累加（无需算子实例，
+//   也不需要构造 registry 对象）；全程不出 GPU（输入 GPU 缓冲进、输出 GPU 缓冲出）
+// - NaN 防护下沉在本原语（见 shader 头注释）：C2f 反向的全部梯度累加点都经过它，
+//   故以零额外 kernel/传输的代价阻断 NaN 沿反向链传播
+// - 无超参（serialize/deserialize 恒为空对象 "{}"）
+// - 全程 mylib::result，不抛异常
+
+#pragma once
+
+#include "AI/neural_network/core/operator.h"
+#include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/basic/parameter.h"
+#include "AI/neural_network/gpu/compute_io.h"
+#include "AI/neural_network/gpu/gpu_tensor.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
+
+#include <vector>
+#include <random>
+
+namespace AI::neural_network::operators {
+
+class ElementwiseAddOperator : public OperatorBase, public gpu::GpuOperator {
+public:
+    ElementwiseAddOperator() = default;
+    ~ElementwiseAddOperator() override = default;
+
+    // 单输入语义退化为「逐元素 sanitize」（保持 OperatorBase 契约可用）
+    mylib::result<Tensor> forward(const Tensor& input) override;
+    // 恰好 2 个输入、元素数一致，否则失败
+    mylib::result<Tensor> forward_multi(const std::vector<Tensor>& inputs) override;
+    mylib::result<Tensor> backward(const Tensor& grad_output) override;
+    mylib::result<std::vector<Tensor>> backward_multi(const Tensor& grad_output) override;
+
+    const std::vector<Parameter*>& parameters() override { return parameters_; }
+    std::string type() const override { return "_elementwise_add"; }
+    mylib::result<void> init_params(std::mt19937& /*rng*/) override {
+        return mylib::result<void>::success();
+    }
+    // 无超参：无状态算子，无需序列化任何结构信息
+    mylib::result<std::string> serialize() const override {
+        return mylib::result<std::string>::success("{}");
+    }
+    mylib::result<void> deserialize(const std::string& /*data*/) override {
+        return mylib::result<void>::success();
+    }
+
+    bool supports_gpu() const override { return true; }
+    mylib::result<gpu::ComputeOutput>
+    forward_multi_device(const std::vector<gpu::ComputeInput>& inputs) override;
+
+    // GPU 逐元素相加助手：out = sanitize(a + b)，全程不出 GPU（零下载/上传）
+    // 供 DAGTrainer 反向梯度累加复用（无需算子实例）；校验上下文可用、两输入均有 GPU 缓冲、
+    // 元素数非 0 且一致，失败返回 failure 而非静默
+    static mylib::result<gpu::GpuTensor> add_gpu(const gpu::GpuTensor& a,
+                                                 const gpu::GpuTensor& b);
+
+private:
+    std::vector<Parameter*> parameters_;
+};
+
+} // namespace AI::neural_network::operators

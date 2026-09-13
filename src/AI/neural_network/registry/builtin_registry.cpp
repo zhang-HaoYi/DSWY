@@ -26,6 +26,7 @@
 #include "AI/neural_network/operators/attention_operator.h"
 #include "AI/neural_network/operators/layout_adaptor_operator.h"
 #include "AI/neural_network/operators/channel_slice_operator.h"
+#include "AI/neural_network/operators/elementwise_add_operator.h"
 
 // 损失函数头文件
 #include "AI/neural_network/registry/loss_operators.h"
@@ -122,6 +123,13 @@ void ensure_built_in_registered() {
         OperatorRegistry::register_operator("_channel_slice",
             []() -> std::unique_ptr<OperatorBase> {
                 return std::make_unique<operators::ChannelSliceOperator>();
+            },
+            LayoutKind::image);
+
+        // 逐元素相加（内部算子，供复合算子编排 shortcut 与梯度累加）
+        OperatorRegistry::register_operator("_elementwise_add",
+            []() -> std::unique_ptr<OperatorBase> {
+                return std::make_unique<operators::ElementwiseAddOperator>();
             },
             LayoutKind::image);
 

@@ -1,0 +1,228 @@
+// elementwise_add_operator.cpp - 逐元素相加算子实现
+//
+// 语义：out[i] = sanitize(a[i] + b[i])，sanitize 把 NaN / ±inf 置 0（与 shader 逐行一致）
+// - forward        ：单输入退化为逐元素 sanitize（保持 OperatorBase 契约可用）
+// - forward_multi  ：两输入逐元素加（元素数必须一致）
+// - backward       ：add 对单条输入支路的梯度 = grad_output 本身
+// - backward_multi ：两条输入支路梯度均为 grad_output（各一份独立副本，避免共享同一张量）
+// - forward_multi_device：设备感知入口。设备一致性契约（"前层与后层同设备"）：
+//   GPU 分支优先共享前层 GPU 缓冲、缺则自行上传一次、输出 GPU 数据；
+//   CPU 分支与之对称，优先 CPU 数据、缺则自行下载一次、输出 CPU 数据
+// - add_gpu        ：静态 GPU 助手（GPU 缓冲进、GPU 缓冲出，全程不出 GPU）
+//
+// 设计约束：
+// - 全程 mylib::result，不抛异常
+// - GLSL / HLSL 双份 shader（DX12 用原生 HLSL，不经翻译器）
+// - 无 setup()：本类型无超参，registry 构造即可用（与 silu / concat 等一致）
+
+#include "AI/neural_network/operators/elementwise_add_operator.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/gpu/shaders/elementwise_add_shader.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace AI::neural_network::operators {
+
+namespace {
+
+// 与 shader 语义一致的非有限值防护（CPU 路径必须与 GPU 逐元素同结果，否则对拍会红）
+inline float sanitize(float v) {
+    return (std::isnan(v) || std::isinf(v)) ? 0.0f : v;
+}
+
+} // anonymous namespace
+
+mylib::result<Tensor> ElementwiseAddOperator::forward(const Tensor& input) {
+    Tensor out(input.shape());
+    for (size_t i = 0; i < out.size(); ++i) {
+        out.data()[i] = sanitize(input.data()[i]);
+    }
+    return mylib::result<Tensor>::success(std::move(out));
+}
+
+mylib::result<Tensor> ElementwiseAddOperator::forward_multi(
+    const std::vector<Tensor>& inputs) {
+    if (inputs.size() != 2) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument, "ElementwiseAdd: 需要恰好 2 个输入");
+    }
+    if (inputs[0].size() != inputs[1].size()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument, "ElementwiseAdd: 两输入元素数不一致");
+    }
+    Tensor out(inputs[0].shape());
+    for (size_t i = 0; i < out.size(); ++i) {
+        out.data()[i] = sanitize(inputs[0].data()[i] + inputs[1].data()[i]);
+    }
+    return mylib::result<Tensor>::success(std::move(out));
+}
+
+mylib::result<Tensor> ElementwiseAddOperator::backward(const Tensor& grad_output) {
+    // y = a + b 对任一支路的偏导均为 1，故上游梯度原样传回
+    return mylib::result<Tensor>::success(grad_output);
+}
+
+mylib::result<std::vector<Tensor>> ElementwiseAddOperator::backward_multi(
+    const Tensor& grad_output) {
+    // 两条输入支路梯度均为 grad_output 本身；各拷一份独立张量（下游会就地累加梯度，
+    // 共享同一份会互相污染）
+    std::vector<Tensor> out;
+    out.reserve(2);
+    out.push_back(grad_output);
+    out.push_back(grad_output);
+    return mylib::result<std::vector<Tensor>>::success(std::move(out));
+}
+
+mylib::result<gpu::GpuTensor> ElementwiseAddOperator::add_gpu(
+    const gpu::GpuTensor& a, const gpu::GpuTensor& b) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "ElementwiseAdd: GPU 上下文不可用");
+    }
+    if (!a.has_gpu_buffer() || !b.has_gpu_buffer()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "ElementwiseAdd: 输入缺少 GPU 缓冲");
+    }
+    const size_t n = a.element_count();
+    if (n == 0 || b.element_count() != n) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "ElementwiseAdd: 元素数不匹配");
+    }
+
+    gpu::GpuTensor out;
+    if (!ctx.allocate_gpu_tensor(out, n, a.layout())) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    // 形状随 a 传播（逐元素加不改变形状）；调用方据此解析 B/C/H/W
+    if (a.has_shape()) out.set_shape(a.shape());
+
+    auto* disp = ctx.dispatcher();
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_elementwise_add_hlsl
+        : gpu::shaders::k_elementwise_add_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "elementwise_add";
+    cfg.push_constants = { static_cast<uint32_t>(n) };
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},
+        {2, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "ElementwiseAdd 着色器设置失败");
+    }
+    // a/b 为 const&：bind_buffer 只借用 shared_ptr 的地址做描述符写入与保活快照，
+    // 不修改指针本身，故 const_cast 安全（与 channel_slice_operator.cpp 同写法）
+    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(a.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &const_cast<std::shared_ptr<rhi::buffer>&>(b.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &out.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(n), 1, 1);
+    if (!dr.success) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "ElementwiseAdd 调度失败: " + dr.error_message);
+    }
+    return mylib::result<gpu::GpuTensor>::success(std::move(out));
+}
+
+mylib::result<gpu::ComputeOutput> ElementwiseAddOperator::forward_multi_device(
+    const std::vector<gpu::ComputeInput>& inputs) {
+    if (inputs.size() != 2) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::invalid_argument, "ElementwiseAdd: 需要恰好 2 个输入");
+    }
+    auto& ctx = compute::compute_context::instance();
+    // 【与 ConcatOperator 的偏差：GPU 侧判定】多输入算子 ConcatOperator::forward_multi_device 的
+    // 约定是"非全 GPU 输入则整体回退 CPU"；本算子刻意不照搬：它与姊妹**叶子原语**
+    // ChannelSliceOperator::forward_device 同契约，want_gpu 只看「设备=RHI 且 ctx 可用」，
+    // GPU 分支里缺 GPU 数据的输入由本层上传一次（与 GpuOperator::run_gpu_forward 一致）。
+    // 理由：若这里要求输入已在 GPU，"前层仍是 CPU 路径"时本层只会退回 CPU，
+    // C2f 子链的 GPU 覆盖率会被每次前层回退吃掉，而上传一次的开销远小于整层 CPU 计算。
+    const bool want_gpu = (compute_device() == compute::compute_device::RHI)
+        && ctx.available();
+    if (!want_gpu) {
+        // CPU 分支的**对称语义**（"cpu 同理"）：优先取 CPU 数据；该输入只有 GPU 数据时，
+        // 本层自行下载一次转成 CPU Tensor，一路传 CPU 数据（照 ConcatOperator 的回退写法）。
+        // 只有两个源都没有数据才算非法输入。
+        std::vector<Tensor> cpu_inputs;
+        cpu_inputs.reserve(inputs.size());
+        for (const auto& in : inputs) {
+            if (in.has_cpu()) {
+                cpu_inputs.push_back(in.cpu);
+            } else if (in.has_gpu()) {
+                gpu::GpuTensor copy = in.gpu.share_buffer();
+                if (!ctx.download_from_gpu(copy)) {
+                    return mylib::result<gpu::ComputeOutput>::failure(
+                        mylib::error_code::internal_error,
+                        "ElementwiseAdd CPU 回退: GPU 输入下载失败");
+                }
+                Tensor t;
+                if (copy.has_shape() && !copy.shape().empty()) {
+                    t = Tensor(copy.shape());
+                } else {
+                    // 无形状信息时退化为元素数一维张量（形状不影响逐元素加的结果）
+                    t = Tensor({copy.host_data().size()});
+                }
+                std::copy(copy.host_data().begin(), copy.host_data().end(), t.data());
+                cpu_inputs.push_back(std::move(t));
+            } else {
+                return mylib::result<gpu::ComputeOutput>::failure(
+                    mylib::error_code::invalid_argument,
+                    "ElementwiseAdd: 输入既无 CPU 数据也无 GPU 缓冲");
+            }
+        }
+        auto r = forward_multi(cpu_inputs);
+        if (!r.ok()) {
+            return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());
+        }
+        return mylib::result<gpu::ComputeOutput>::success(
+            gpu::ComputeOutput::cpu_result(r.value(), inputs[0].layout));
+    }
+
+    // 输入准备：GPU 输入 → 共享缓冲（零传输）；CPU 输入 → 本层上传一次
+    // （与 GpuOperator::run_gpu_forward 的"前层 CPU → 本层自传"约定一致）
+    std::vector<gpu::GpuTensor> gpu_inputs(inputs.size());
+    for (size_t k = 0; k < inputs.size(); ++k) {
+        const auto& in = inputs[k];
+        if (in.has_gpu()) {
+            gpu_inputs[k] = in.gpu.share_buffer();
+        } else if (in.has_cpu()) {
+            if (!ctx.allocate_gpu_tensor(gpu_inputs[k], in.cpu.size(), in.layout)) {
+                return mylib::result<gpu::ComputeOutput>::failure(
+                    mylib::error_code::internal_error, ctx.last_error());
+            }
+            gpu_inputs[k].set_host(in.cpu.values(), in.layout);
+            if (in.cpu.ndim() > 0) {
+                std::vector<size_t> shape(in.cpu.shape().begin(), in.cpu.shape().end());
+                gpu_inputs[k].set_shape(shape);
+            }
+            if (!ctx.upload_to_gpu(gpu_inputs[k])) {
+                return mylib::result<gpu::ComputeOutput>::failure(
+                    mylib::error_code::internal_error, ctx.last_error());
+            }
+        } else {
+            return mylib::result<gpu::ComputeOutput>::failure(
+                mylib::error_code::invalid_argument,
+                "ElementwiseAdd: 输入既无 GPU 缓冲也无 CPU 数据");
+        }
+    }
+
+    auto g = add_gpu(gpu_inputs[0], gpu_inputs[1]);
+    if (!g.ok()) {
+        return mylib::result<gpu::ComputeOutput>::failure(g.error(), g.message());
+    }
+    // 形状/布局语义：逐元素加不改变形状，结果与第一个输入同形同布局
+    return mylib::result<gpu::ComputeOutput>::success(
+        gpu::ComputeOutput::gpu_result(g.value(), inputs[0].layout));
+}
+
+} // namespace AI::neural_network::operators

@@ -610,4 +610,6 @@ add_custom_target(test_ai DEPENDS
     test_dag_scheduler
     test_dag_priority_scheduling
     test_dag_adaptive_slicing
+    test_gpu_channel_slice
+    test_gpu_elementwise_add
 )

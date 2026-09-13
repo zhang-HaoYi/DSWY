@@ -280,8 +280,11 @@ add_test(NAME test_gpu_channel_slice COMMAND test_gpu_channel_slice)
 - Create: `include/AI/neural_network/gpu/shaders/elementwise_add_shader.h`
 - Create: `include/AI/neural_network/operators/elementwise_add_operator.h`
 - Create: `src/AI/neural_network/operators/elementwise_add_operator.cpp`
-- Modify: `src/AI/neural_network/registry/builtin_registry.cpp`（include 已在 Task 1 写入，本任务补注册）
+- Modify: `src/AI/neural_network/CMakeLists.txt`（`AI_NEURAL_NETWORK_SOURCES` 追加新 .cpp）
+- Modify: `src/AI/neural_network/registry/builtin_registry.cpp`（include + 注册 `_elementwise_add`）
 - Test: `tests/ai/neural_network/test_gpu_elementwise_add.cpp`
+- Modify: `tests/ai/neural_network/CMakeLists.txt`（追加测试目标五件套）
+- Modify: `tests/ai/CMakeLists.txt`（`test_ai` 聚合列表追加 `test_gpu_channel_slice` / `test_gpu_elementwise_add`）
 
 **Interfaces:**
 - Consumes: 同 Task 1
@@ -290,17 +293,47 @@ add_test(NAME test_gpu_channel_slice COMMAND test_gpu_channel_slice)
   - `forward_multi_device(const std::vector<gpu::ComputeInput>&) -> mylib::result<gpu::ComputeOutput>`：两输入逐元素加，含 NaN/inf → 0 防护
   - **静态助手** `static mylib::result<gpu::GpuTensor> add_gpu(const gpu::GpuTensor& a, const gpu::GpuTensor& b);`（供 Task 6 的 DAGTrainer 梯度累加复用，无需算子实例）
 
-- [ ] **Step 1: 新建 shader 头文件**
+> **实施记录（2026-09-13）：与初稿的差异及原因**
+>
+> 1. **初稿的"实现与测试自相矛盾"**：初稿内联测试用 `ComputeInput::from_cpu(...)`（`has_gpu()==false`）
+>    构造输入却断言 `gpu_r.value().has_gpu()`；而初稿内联实现的 `want_gpu` 要求
+>    `inputs[0].has_gpu() && inputs[1].has_gpu()` → `from_cpu` 输入必然走 CPU 回退 → 该断言**必然失败**。
+> 2. **GPU 分支（用户拍板：设备一致性契约）**：`want_gpu` 只看「设备=RHI 且 ctx 可用」，**不**要求输入
+>    已在 GPU。逐输入「已在 GPU → `share_buffer()` 零传输；只有 CPU → 分配+`set_host`+`set_shape`+上传一次」，
+>    输出 `ComputeOutput::gpu_result`。这与 `GpuOperator::run_gpu_forward`（`gpu_operator.h:47-87`）的既有约定
+>    （前层 CPU → 本层自传）一致，也与姊妹**叶子原语** `ChannelSliceOperator::forward_device` 完全一致；
+>    **刻意偏离** `ConcatOperator::forward_multi_device` 的"非全 GPU 输入则整体回退 CPU"——照搬的话，
+>    前层回退一次就会把 C2f 子链的 GPU 覆盖率吃掉。代码里已用注释点明这个有意偏差。
+> 3. **CPU 分支（对称语义，"cpu 同理"）**：优先 `in.cpu`；该输入**只有 GPU 数据**时本层自行下载一次转成
+>    CPU Tensor（照 `ConcatOperator::forward_multi_device:260-292` 的写法：有形状按形状重建，否则退化为
+>    元素数一维），再一路传 CPU 数据。只有**两个源都没有数据**才 `invalid_argument` 失败——
+>    初稿的"缺 CPU 数据即失败"会让"前层 GPU → 本层设备=CPU"这种混跑配置直接报错。
+> 4. `add_gpu`、CPU 侧 `forward/forward_multi/backward/backward_multi`、registry 注册、shader 契约
+>    与初稿一致（初稿这几段是正确的，照抄）。
+> 5. Step 3 的测试按真实交付重写：初稿只有 2 个用例且其中 1 个必然失败；真实交付 9 个用例，
+>    含 GL/DX12 双夹具、毒值确定性用例、手算锚定与 CPU 分支对称语义用例。
 
-Create `include/AI/neural_network/gpu/shaders/elementwise_add_shader.h`:
+- [x] **Step 1: 新建 shader 头文件**
+
+Create `include/AI/neural_network/gpu/shaders/elementwise_add_shader.h`（已落地，以下与真实文件逐字一致）：
 
 ```cpp
 // elementwise_add_shader.h - 逐元素相加 GPU 计算着色器（GLSL + HLSL）
 //
-// 职责：out[i] = a[i] + b[i]，并对 NaN/inf 置 0（承接 C2f 反向的 NaN 传播阻断）
-// 用途：C2f bottleneck 的 shortcut 前向、以及反向梯度累加 grad += g
+// 职责：out[i] = a[i] + b[i]，结果非有限（NaN / ±inf）时置 0
+// 用途（两者共用同一原语）：
+//   1) C2f bottleneck 的 shortcut 前向：f_{i+2} = t + f_{i+1}（残差相加）
+//   2) C2f 反向的梯度累加：grad_f[i+1] += g_res / grad_f[i+1] += g_out
 //
-// 【约束】GLSL uniform 必须命名为 push_constant_1_N，全部为 int
+// 【NaN/inf 防护为何下沉到本原语（关键设计）】
+// C2f 反向的**全部**梯度累加点都经过本原语，因此把 sanitize 放在这里，
+// 就能用**零额外 kernel、零额外传输**的代价阻断 NaN 沿反向链传播：
+// 一旦某个卷积输出先出现 NaN，它随后会被累加进上层梯度；若此处不置 0，
+// NaN 会污染整条反向链（并让 MSVC 非有限算术在后续 shader 中放大成 inf）。
+// 代价是"前向残差相加"也一并 sanitize —— 这是刻意的语义选择：前向里的
+// NaN 同样只可能来自上游已损坏的数值，静默置 0 比让整轮训练归零更可诊断。
+//
+// 【约束】GLSL uniform / HLSL cbuffer 变量名统一为 push_constant_1_N，全部为 int
 
 #pragma once
 
@@ -312,29 +345,30 @@ inline const char* k_elementwise_add_glsl = R"(
 #version 430
 layout(local_size_x = 256) in;
 
-layout(std430, binding = 0) buffer A   { float d[]; } a;
-layout(std430, binding = 1) buffer B   { float d[]; } b;
-layout(std430, binding = 2) buffer Out { float d[]; } o;
+layout(std430, binding = 0) buffer A   { float d[]; } a_buf;
+layout(std430, binding = 1) buffer B   { float d[]; } b_buf;
+layout(std430, binding = 2) buffer Out { float d[]; } out_buf;
 
-uniform int push_constant_1_0;  // n
+uniform int push_constant_1_0;  // n：元素总数（线程数 / 边界上界）
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= uint(push_constant_1_0)) return;
-    float v = a.d[i] + b.d[i];
-    o.d[i] = (isnan(v) || isinf(v)) ? 0.0 : v;
+    float v = a_buf.d[i] + b_buf.d[i];
+    // 非有限值置 0：反向累加点全部走这里，故此处即"零额外开销"的 NaN 传播阻断点
+    out_buf.d[i] = (isnan(v) || isinf(v)) ? 0.0 : v;
 }
 )";
 
-// HLSL（DX12 原生）：u0=a, u1=b, u2=out
-// push_constants: [0]=n, [1..3]=padding(16 字节对齐)
+// HLSL（DX12 原生，不经 GLSL→HLSL 翻译器）：u0=a, u1=b, u2=out
+// push_constants: [0]=n；[1..3] 为占位符（cbuffer 16 字节对齐，只为 1 个常量时仍需声明 4 个 int）
 inline const char* k_elementwise_add_hlsl = R"(
 RWStructuredBuffer<float> a_buf   : register(u0);
 RWStructuredBuffer<float> b_buf   : register(u1);
 RWStructuredBuffer<float> out_buf : register(u2);
 
 cbuffer ElementwiseAddParams : register(b0) {
-    int push_constant_1_0;  // n
+    int push_constant_1_0;  // n：元素总数（线程数 / 边界上界）
     int push_constant_1_1;  // placeholder (alignment)
     int push_constant_1_2;  // placeholder (alignment)
     int push_constant_1_3;  // placeholder (alignment)
@@ -345,6 +379,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     uint i = DTid.x;
     if (i >= uint(push_constant_1_0)) return;
     float v = a_buf[i] + b_buf[i];
+    // 与 GLSL 版逐行语义一致：非有限值置 0
     out_buf[i] = (isnan(v) || isinf(v)) ? 0.0f : v;
 }
 )";
@@ -352,337 +387,126 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 } // namespace AI::neural_network::gpu::shaders
 ```
 
-- [ ] **Step 2: 新建算子头文件**
+- [x] **Step 2: 新建算子头文件**
 
-Create `include/AI/neural_network/operators/elementwise_add_operator.h`:
+Create `include/AI/neural_network/operators/elementwise_add_operator.h`（已落地；与下方内联块一致，另加了一段设备一致性契约注释）：
 
 ```cpp
 // elementwise_add_operator.h - 逐元素相加算子（内部算子，供复合算子编排使用）
 //
-// 语义：out = a + b（NaN/inf 置 0）
-// 用途：C2f bottleneck shortcut 前向、反向梯度累加
+// 语义：out = a + b（逐元素），结果非有限（NaN / ±inf）时置 0（与 shader 同源约定）
+// 用途：C2f bottleneck 的 shortcut 前向（f_{i+2} = t + f_{i+1}）与反向梯度累加
+//       （grad_f[i+1] += g_res / += g_out）
 //
 // 设计说明：
-// - 内部算子，经 registry 注册为 "_elementwise_add"
-// - add_gpu 为静态助手，供 DAGTrainer 做 GPU 梯度累加（无需算子实例）
+// - 内部算子，经 registry 注册为 "_elementwise_add"，由 CompositeOperator::create_sub 构造
+// - 多输入契约：forward_multi / backward_multi（恰好 2 个输入；add 的两条输入支路梯度
+//   均为 grad_output 本身，故 backward_multi 直接复制两份）
+// - 设备一致性契约（"假定前层与后层同设备"）：forward_multi_device 的 GPU 分支优先共享前层
+//   GPU 缓冲（零传输）、缺则自行上传一次、输出 GPU 数据；CPU 分支与之对称（优先 CPU 数据、
+//   缺则自行下载一次、输出 CPU 数据）。**不存在"因输入还在 CPU 就整体回退 CPU"的判定**
+// - **add_gpu 为静态助手**：供 DAGTrainer 在反向循环里做 GPU 梯度累加（无需算子实例，
+//   也不需要构造 registry 对象）；全程不出 GPU（输入 GPU 缓冲进、输出 GPU 缓冲出）
+// - NaN 防护下沉在本原语（见 shader 头注释）：C2f 反向的全部梯度累加点都经过它，
+//   故以零额外 kernel/传输的代价阻断 NaN 沿反向链传播
+// - 无超参（serialize/deserialize 恒为空对象 "{}"）
 // - 全程 mylib::result，不抛异常
-
-#pragma once
-
-#include "AI/neural_network/core/operator.h"
-#include "AI/neural_network/core/tensor.h"
-#include "AI/neural_network/basic/parameter.h"
-#include "AI/neural_network/gpu/compute_io.h"
-#include "AI/neural_network/gpu/gpu_tensor.h"
-#include "AI/neural_network/gpu/gpu_operator.h"
-
-#include <vector>
-#include <random>
-
-namespace AI::neural_network::operators {
-
-class ElementwiseAddOperator : public OperatorBase, public gpu::GpuOperator {
-public:
-    ElementwiseAddOperator() = default;
-    ~ElementwiseAddOperator() override = default;
-
-    mylib::result<Tensor> forward(const Tensor& input) override;
-    mylib::result<Tensor> forward_multi(const std::vector<Tensor>& inputs) override;
-    mylib::result<Tensor> backward(const Tensor& grad_output) override;
-    mylib::result<std::vector<Tensor>> backward_multi(const Tensor& grad_output) override;
-
-    const std::vector<Parameter*>& parameters() override { return parameters_; }
-    std::string type() const override { return "_elementwise_add"; }
-    mylib::result<void> init_params(std::mt19937& /*rng*/) override {
-        return mylib::result<void>::success();
-    }
-    mylib::result<std::string> serialize() const override {
-        return mylib::result<std::string>::success("{}");
-    }
-    mylib::result<void> deserialize(const std::string& /*data*/) override {
-        return mylib::result<void>::success();
-    }
-
-    bool supports_gpu() const override { return true; }
-    mylib::result<gpu::ComputeOutput>
-    forward_multi_device(const std::vector<gpu::ComputeInput>& inputs) override;
-
-    // GPU 逐元素相加助手：out = sanitize(a + b)，全程不出 GPU
-    static mylib::result<gpu::GpuTensor> add_gpu(const gpu::GpuTensor& a,
-                                                 const gpu::GpuTensor& b);
-
-private:
-    std::vector<Parameter*> parameters_;
-};
-
-} // namespace AI::neural_network::operators
 ```
 
-- [ ] **Step 3: 写失败测试**
+> 公开签名与本计划 Interfaces 段逐字一致（`forward` / `forward_multi` / `backward` /
+> `backward_multi` / `parameters` / `type` / `init_params` / `serialize` / `deserialize` /
+> `supports_gpu` / `forward_multi_device` / 静态 `add_gpu`）。
 
-Create `tests/ai/neural_network/test_gpu_elementwise_add.cpp`:
+- [x] **Step 3: 测试**
 
-```cpp
-// test_gpu_elementwise_add.cpp - 逐元素相加算子 GPU/CPU 数值对拍测试
-//
-// 验证：
-// - ElementwiseAdd(GPU) 与 CPU 结果一致
-// - NaN/inf 防护生效（非有限值置 0）
-//
-// 编译：cmake --build build --config Release --target test_gpu_elementwise_add
+Create `tests/ai/neural_network/test_gpu_elementwise_add.cpp`（已落地，9 个用例；**初稿内联的 2 个用例已被取代**）：
+初稿用 `from_cpu` 输入却断言 `has_gpu()`，而初稿实现要求"输入已在 GPU"才走 GPU 路径 → 该断言必然失败，
+故测试与实现一起按设备一致性契约重写。真实交付覆盖：
 
-#include "rhi/force_register_all.h"
-#include "debug/test.hpp"
-#include "AI/neural_network/compute/compute_context.h"
-#include "AI/neural_network/operators/elementwise_add_operator.h"
-#include "AI/neural_network/gpu/gpu_operator.h"
+| # | 夹具 | 用例 | 关键断言 |
+|---|---|---|---|
+| 1 | GL | `add_gpu_matches_cpu`（形状 `[2,3,4,4]`） | CPU vs GPU 逐元素 `max_diff < 1e-6`；**`gpu_r.value().has_gpu()`**（引导决策的直接断言） |
+| 2 | GL | `add_manual_anchor_indices` | 已知向量 `a={1,-2,0,3.5,-4,2}`、`b={-1,5,0,-3.5,1,-2}` → 逐索引断言 `{0,3,0,0,-3,0}`（含负数与零；防"两侧索引同时错仍对拍通过"） |
+| 3 | GL | `add_nan_inf_guard` | `a=[NaN,+inf,2,NaN] + b=[1,0,3,1]` → `[0,0,5,0]`（CPU 与 GPU 同源）；`add_gpu(空,空)` **失败** |
+| 4 | GL | `shader_covers_whole_buffer` | 毒值 777 模式（见下）；`n=1000` 非 256 倍数 → 同时揭盖"dispatch 静默未执行"与"边界保护漏写尾部" |
+| 5 | GL | `add_cpu_contract_and_gradients` | 单输入 `forward` = sanitize；输入个数/元素数非法 → 失败；`backward`/`backward_multi` 两条支路均等于 `grad_output` |
+| 6 | GL | `add_registry_and_cpu_fallback` | `is_registered("_elementwise_add")` + `create` 且 `type()` 一致、`supports_gpu()`；device=CPU + `from_cpu` → `has_cpu() && !has_gpu()`；device=CPU + **只有 GPU 数据** → 自行下载后得正确 CPU 结果；两个源都无数据 → 失败 |
+| 7 | DX12 | `add_gpu_hlsl_matches_cpu` | 原生 HLSL 真实执行：CPU/GPU 逐元素 `max_diff < 1e-6` + `has_gpu()` |
+| 8 | DX12 | `shader_covers_whole_buffer_hlsl` | 同 4，验证 HLSL 版 |
+| 9 | DX12 | `add_nan_inf_guard_hlsl` | 同 3，验证 HLSL 版与 GLSL 逐行语义一致 |
 
-#include <iostream>
-#include <vector>
-#include <cmath>
-#include <limits>
+每个 GPU 用例开头都有 `if (!ctx.available() [|| ctx.backend() != directx12]) { ...; DEBUG_EXPECT_TRUE(true); return; }`
+跳过保护（用例 5 为纯 CPU 契约、用例 6 前半段为 registry + CPU 分支，均不依赖 GPU，故无保护）。
 
-using namespace AI::neural_network;
+**毒值模式（"确定性"的立足点，后续原语照抄）**：GPU 存储缓冲**新分配时内容未定义**（GL
+`glBufferData(..., nullptr, ...)` 与 DX12 DEFAULT-heap UAV 都不保证清零），驱动会复用刚释放的脏块；
+"写没写"的断言在残留值恰好为 0 时会**侥幸变绿**（新分配缓冲事实上常常是 0）。唯一可靠守法是
+测试**自己持有目标缓冲**：`ctx.allocate_gpu_tensor` 建 a/b/out 三块 → out 预置 777 并上传 →
+`download_from_gpu` 一份 probe **先断言毒值命中 == 元素总数** → 用与算子同源的 shader + push constant
+契约直接 `ctx.dispatcher()` 调度 → 下载后逐元素与手算期望比较（`max_diff < 1e-6`、残留毒值 == 0、
+首尾元素单独点名）。算子内部新分配的输出缓冲调用方无法预脏，故该模式只能在 shader 级做，
+算子级由"CPU/GPU 对拍 + `has_gpu` 契约断言"覆盖。
 
-static constexpr float k_diff_threshold = 1e-6f;
+**反例实验（已做，证明用例真的会红）**：临时把两份 shader 的写入改成 `if (v > 1e30) ...`
+（等价于 dispatch 之后什么都不写）→ 9 个用例中 **7 个 FAILED**（GL 与 DX12 的算子级对拍、
+锚定、NaN 防护、毒值用例全红，毒值用例报 `残留毒值 1000/1000`），仅两个纯 CPU 用例保持绿；
+还原后 9/9 PASSED。
 
-class gpu_elementwise_add_fixture : public debug::test::test_fixture {
-protected:
-    void set_up() override {
-        compute::compute_context::instance().initialize(rhi::backend_type::opengl);
-    }
-    void tear_down() override {
-        compute::compute_context::instance().shutdown();
-    }
-};
+> 初稿内联的 2 个用例（`add_gpu_vs_cpu` / `add_nan_guard`）**已删除**：其 `from_cpu` 输入 +
+> `has_gpu()` 断言在初稿的"非全 GPU 即回退 CPU"实现下必然失败（见本节顶部实施记录）。真实测试文件
+> 与集成测试目标同源，请直接以 `tests/ai/neural_network/test_gpu_elementwise_add.cpp` 为准。
 
-DEBUG_TEST_F(gpu_elementwise_add_fixture, add_gpu_vs_cpu) {
-    auto& ctx = compute::compute_context::instance();
-    if (!ctx.available()) {
-        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
-        DEBUG_EXPECT_TRUE(true);
-        return;
-    }
-
-    Tensor a({2, 3, 4, 4});
-    Tensor b({2, 3, 4, 4});
-    for (size_t i = 0; i < a.size(); ++i) {
-        a.data()[i] = static_cast<float>(i) * 0.5f;
-        b.data()[i] = static_cast<float>(i) * 0.25f - 1.0f;
-    }
-
-    operators::ElementwiseAddOperator op;
-    auto cpu_r = op.forward_multi({a, b});
-    DEBUG_EXPECT_TRUE(cpu_r.ok());
-
-    op.set_compute_device(compute::compute_device::RHI);
-    std::vector<gpu::ComputeInput> ins = {
-        gpu::ComputeInput::from_cpu(a, LayoutKind::image),
-        gpu::ComputeInput::from_cpu(b, LayoutKind::image)
-    };
-    auto gpu_r = op.forward_multi_device(ins);
-    DEBUG_EXPECT_TRUE(gpu_r.ok());
-    DEBUG_EXPECT_TRUE(gpu_r.value().has_gpu());
-
-    auto gt = gpu_r.value().gpu.share_buffer();
-    DEBUG_EXPECT_TRUE(ctx.download_from_gpu(gt));
-
-    DEBUG_EXPECT_EQ(gt.host_data().size(), cpu_r.value().size());
-    float max_diff = 0.0f;
-    for (size_t i = 0; i < cpu_r.value().size(); ++i) {
-        max_diff = std::max(max_diff, std::fabs(gt.host_data()[i] - cpu_r.value().data()[i]));
-    }
-    std::cout << "[ElementwiseAdd] max_diff=" << max_diff << std::endl;
-    DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
-}
-
-DEBUG_TEST_F(gpu_elementwise_add_fixture, add_nan_guard) {
-    auto& ctx = compute::compute_context::instance();
-    if (!ctx.available()) {
-        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
-        DEBUG_EXPECT_TRUE(true);
-        return;
-    }
-
-    const float nan_v = std::numeric_limits<float>::quiet_NaN();
-    const float inf_v = std::numeric_limits<float>::infinity();
-
-    Tensor a({1, 1, 4});
-    Tensor b({1, 1, 4});
-    a.data()[0] = nan_v;  b.data()[0] = 1.0f;
-    a.data()[1] = inf_v;  b.data()[1] = 0.0f;
-    a.data()[2] = 2.0f;   b.data()[2] = 3.0f;
-    a.data()[3] = nan_v;  b.data()[3] = 1.0f;
-
-    // 静态助手：空输入应失败
-    auto bad = operators::ElementwiseAddOperator::add_gpu(gpu::GpuTensor(), gpu::GpuTensor());
-    DEBUG_EXPECT_FALSE(bad.ok());
-
-    operators::ElementwiseAddOperator op;
-    op.set_compute_device(compute::compute_device::RHI);
-    std::vector<gpu::ComputeInput> ins = {
-        gpu::ComputeInput::from_cpu(a, LayoutKind::image),
-        gpu::ComputeInput::from_cpu(b, LayoutKind::image)
-    };
-    auto gpu_r = op.forward_multi_device(ins);
-    DEBUG_EXPECT_TRUE(gpu_r.ok());
-    auto gt = gpu_r.value().gpu.share_buffer();
-    DEBUG_EXPECT_TRUE(ctx.download_from_gpu(gt));
-    std::cout << "[ElementwiseAdd NaN guard] out=" << gt.host_data()[0] << ","
-              << gt.host_data()[1] << "," << gt.host_data()[2] << ","
-              << gt.host_data()[3] << std::endl;
-    DEBUG_EXPECT_FLOAT_EQ(gt.host_data()[0], 0.0f, 1e-6f);
-    DEBUG_EXPECT_FLOAT_EQ(gt.host_data()[1], 0.0f, 1e-6f);
-    DEBUG_EXPECT_FLOAT_EQ(gt.host_data()[2], 5.0f, 1e-6f);
-    DEBUG_EXPECT_FLOAT_EQ(gt.host_data()[3], 0.0f, 1e-6f);
-}
-
-int main(int argc, char** argv) {
-    debug::test::init(&argc, argv);
-    return debug::test::run_all_tests();
-}
-```
-
-- [ ] **Step 4: 运行测试确认编译失败**
+- [x] **Step 4: 编译（本任务直接进入实现后编译）**
 
 Run: `cmake --build build --config Release --target test_gpu_elementwise_add`
-Expected: FAIL — `ElementwiseAddOperator` 未定义
+Expected: 编译成功（新算子 + 新测试目标同时落地；TDD 的"先失败"在初稿自相矛盾的情况下无意义，
+故本轮一次性实现 + 测试，随后用 shader 级反例实验证明用例会红——见 Step 3 末段）
 
-- [ ] **Step 5: 实现算子**
+- [x] **Step 5: 实现算子**
 
-Create `src/AI/neural_network/operators/elementwise_add_operator.cpp`:
+Create `src/AI/neural_network/operators/elementwise_add_operator.cpp`（已落地）。与初稿一致的段落
+（CPU `forward`/`forward_multi`/`backward`/`backward_multi`、`add_gpu`）照初稿实现，下面只贴**必须修正**的两处：
+
+1) `forward_multi_device` 的 `want_gpu` 条件与 CPU 分支（**初稿这里是错的**）：
 
 ```cpp
-// elementwise_add_operator.cpp - 逐元素相加算子实现
-
-#include "AI/neural_network/operators/elementwise_add_operator.h"
-#include "AI/neural_network/compute/compute_context.h"
-#include "AI/neural_network/gpu/shaders/elementwise_add_shader.h"
-
-#include <cmath>
-
-namespace AI::neural_network::operators {
-
-namespace {
-
-// 与 shader 一致的 NaN/inf 防护
-inline float sanitize(float v) {
-    return (std::isnan(v) || std::isinf(v)) ? 0.0f : v;
-}
-
-} // anonymous namespace
-
-mylib::result<Tensor> ElementwiseAddOperator::forward(const Tensor& input) {
-    // 单输入语义退化为「逐元素 sanitize」，保持 OperatorBase 契约可用
-    Tensor out(input.shape());
-    for (size_t i = 0; i < input.size(); ++i) out.data()[i] = sanitize(input.data()[i]);
-    return mylib::result<Tensor>::success(std::move(out));
-}
-
-mylib::result<Tensor> ElementwiseAddOperator::forward_multi(
-    const std::vector<Tensor>& inputs) {
-    if (inputs.size() != 2) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::invalid_argument, "ElementwiseAdd: 需要恰好 2 个输入");
-    }
-    if (inputs[0].size() != inputs[1].size()) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::invalid_argument, "ElementwiseAdd: 两输入元素数不一致");
-    }
-    Tensor out(inputs[0].shape());
-    for (size_t i = 0; i < out.size(); ++i) {
-        out.data()[i] = sanitize(inputs[0].data()[i] + inputs[1].data()[i]);
-    }
-    return mylib::result<Tensor>::success(std::move(out));
-}
-
-mylib::result<Tensor> ElementwiseAddOperator::backward(const Tensor& grad_output) {
-    return mylib::result<Tensor>::success(grad_output);
-}
-
-mylib::result<std::vector<Tensor>> ElementwiseAddOperator::backward_multi(
-    const Tensor& grad_output) {
-    // add 的两条输入支路梯度均为 grad_output 本身
-    std::vector<Tensor> out;
-    out.push_back(grad_output);
-    out.push_back(grad_output);
-    return mylib::result<std::vector<Tensor>>::success(std::move(out));
-}
-
-mylib::result<gpu::GpuTensor> ElementwiseAddOperator::add_gpu(
-    const gpu::GpuTensor& a, const gpu::GpuTensor& b) {
     auto& ctx = compute::compute_context::instance();
-    if (!ctx.available()) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::unavailable, "ElementwiseAdd: GPU 上下文不可用");
-    }
-    if (!a.has_gpu_buffer() || !b.has_gpu_buffer()) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::invalid_argument, "ElementwiseAdd: 输入缺少 GPU 缓冲");
-    }
-    const size_t n = a.element_count();
-    if (n == 0 || b.element_count() != n) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::invalid_argument, "ElementwiseAdd: 元素数不匹配");
-    }
-
-    gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, n, a.layout())) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
-    }
-    if (a.has_shape()) out.set_shape(a.shape());
-
-    auto* disp = ctx.dispatcher();
-    rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_elementwise_add_hlsl
-        : gpu::shaders::k_elementwise_add_glsl;
-    cfg.entry_point = "main";
-    cfg.local_size_x = 256;
-    cfg.name = "elementwise_add";
-    cfg.push_constants = { static_cast<uint32_t>(n) };
-
-    std::vector<rhi::descriptor_binding> bindings = {
-        {0, rhi::descriptor_type::storage_buffer, 1, 0},
-        {1, rhi::descriptor_type::storage_buffer, 1, 0},
-        {2, rhi::descriptor_type::storage_buffer, 1, 0}
-    };
-    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, "ElementwiseAdd 着色器设置失败");
-    }
-    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(a.buffer()),
-                      rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(1, &const_cast<std::shared_ptr<rhi::buffer>&>(b.buffer()),
-                      rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(2, &out.buffer(), rhi::descriptor_type::storage_buffer);
-
-    auto dr = disp->dispatch_global(static_cast<uint32_t>(n), 1, 1);
-    if (!dr.success) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, "ElementwiseAdd 调度失败: " + dr.error_message);
-    }
-    return mylib::result<gpu::GpuTensor>::success(std::move(out));
-}
-
-mylib::result<gpu::ComputeOutput> ElementwiseAddOperator::forward_multi_device(
-    const std::vector<gpu::ComputeInput>& inputs) {
-    if (inputs.size() != 2) {
-        return mylib::result<gpu::ComputeOutput>::failure(
-            mylib::error_code::invalid_argument, "ElementwiseAdd: 需要恰好 2 个输入");
-    }
-    auto& ctx = compute::compute_context::instance();
+    // 【与 ConcatOperator 的偏差：GPU 侧判定】多输入算子 ConcatOperator::forward_multi_device 的
+    // 约定是"非全 GPU 输入则整体回退 CPU"；本算子刻意不照搬：它与姊妹**叶子原语**
+    // ChannelSliceOperator::forward_device 同契约，want_gpu 只看「设备=RHI 且 ctx 可用」，
+    // GPU 分支里缺 GPU 数据的输入由本层上传一次（与 GpuOperator::run_gpu_forward 一致）。
     const bool want_gpu = (compute_device() == compute::compute_device::RHI)
-        && ctx.available() && inputs[0].has_gpu() && inputs[1].has_gpu();
+        && ctx.available();
     if (!want_gpu) {
+        // CPU 分支的**对称语义**（"cpu 同理"）：优先取 CPU 数据；该输入只有 GPU 数据时，
+        // 本层自行下载一次转成 CPU Tensor，一路传 CPU 数据（照 ConcatOperator 的回退写法）。
+        // 只有两个源都没有数据才算非法输入。
         std::vector<Tensor> cpu_inputs;
+        cpu_inputs.reserve(inputs.size());
         for (const auto& in : inputs) {
-            if (!in.has_cpu()) {
+            if (in.has_cpu()) {
+                cpu_inputs.push_back(in.cpu);
+            } else if (in.has_gpu()) {
+                gpu::GpuTensor copy = in.gpu.share_buffer();
+                if (!ctx.download_from_gpu(copy)) {
+                    return mylib::result<gpu::ComputeOutput>::failure(
+                        mylib::error_code::internal_error,
+                        "ElementwiseAdd CPU 回退: GPU 输入下载失败");
+                }
+                Tensor t;
+                if (copy.has_shape() && !copy.shape().empty()) {
+                    t = Tensor(copy.shape());
+                } else {
+                    // 无形状信息时退化为元素数一维张量（形状不影响逐元素加的结果）
+                    t = Tensor({copy.host_data().size()});
+                }
+                std::copy(copy.host_data().begin(), copy.host_data().end(), t.data());
+                cpu_inputs.push_back(std::move(t));
+            } else {
                 return mylib::result<gpu::ComputeOutput>::failure(
-                    mylib::error_code::unavailable, "ElementwiseAdd GPU 回退缺少 CPU 输入");
+                    mylib::error_code::invalid_argument,
+                    "ElementwiseAdd: 输入既无 CPU 数据也无 GPU 缓冲");
             }
-            cpu_inputs.push_back(in.cpu);
         }
         auto r = forward_multi(cpu_inputs);
         if (!r.ok()) {
@@ -691,19 +515,43 @@ mylib::result<gpu::ComputeOutput> ElementwiseAddOperator::forward_multi_device(
         return mylib::result<gpu::ComputeOutput>::success(
             gpu::ComputeOutput::cpu_result(r.value(), inputs[0].layout));
     }
-
-    auto g = add_gpu(inputs[0].gpu, inputs[1].gpu);
-    if (!g.ok()) {
-        return mylib::result<gpu::ComputeOutput>::failure(g.error(), g.message());
-    }
-    return mylib::result<gpu::ComputeOutput>::success(
-        gpu::ComputeOutput::gpu_result(g.value(), inputs[0].layout));
-}
-
-} // namespace AI::neural_network::operators
 ```
 
-- [ ] **Step 6: 注册算子**
+2) GPU 分支的逐输入准备（`want_gpu` 不再看输入是否已在 GPU）：
+
+```cpp
+    // 输入准备：GPU 输入 → 共享缓冲（零传输）；CPU 输入 → 本层上传一次
+    // （与 GpuOperator::run_gpu_forward 的"前层 CPU → 本层自传"约定一致）
+    std::vector<gpu::GpuTensor> gpu_inputs(inputs.size());
+    for (size_t k = 0; k < inputs.size(); ++k) {
+        const auto& in = inputs[k];
+        if (in.has_gpu()) {
+            gpu_inputs[k] = in.gpu.share_buffer();
+        } else if (in.has_cpu()) {
+            if (!ctx.allocate_gpu_tensor(gpu_inputs[k], in.cpu.size(), in.layout)) { /* internal_error */ }
+            gpu_inputs[k].set_host(in.cpu.values(), in.layout);
+            if (in.cpu.ndim() > 0) { /* set_shape 拷贝 in.cpu.shape() */ }
+            if (!ctx.upload_to_gpu(gpu_inputs[k])) { /* internal_error */ }
+        } else { /* invalid_argument: 输入既无 GPU 缓冲也无 CPU 数据 */ }
+    }
+
+    auto g = add_gpu(gpu_inputs[0], gpu_inputs[1]);
+    if (!g.ok()) { /* 传播 g.error()/g.message() */ }
+    // 形状/布局语义：逐元素加不改变形状，结果与第一个输入同形同布局
+    return mylib::result<gpu::ComputeOutput>::success(
+        gpu::ComputeOutput::gpu_result(g.value(), inputs[0].layout));
+```
+
+`add_gpu` 要点（照初稿）：校验 `ctx.available()` → 两输入 `has_gpu_buffer()` → `n = a.element_count()`
+非 0 且 `b.element_count() == n` → `ctx.allocate_gpu_tensor(out, n, a.layout())` → `a.has_shape()` 则
+`out.set_shape(a.shape())` → `cfg.shader_source` 按 `ctx.backend() == rhi::backend_type::directx12`
+选 HLSL/GLSL、`entry_point="main"`、`local_size_x=256`、`name="elementwise_add"`、
+`cfg.push_constants = { static_cast<uint32_t>(n) }` → 3 个 storage buffer binding →
+`bind_buffer(0/1, &const_cast<std::shared_ptr<rhi::buffer>&>(a.buffer()/b.buffer()), storage_buffer)`、
+`bind_buffer(2, &out.buffer(), storage_buffer)` → `dispatch_global(n, 1, 1)`；失败返回
+`internal_error` 并带 `dr.error_message`。全程 `mylib::result`，不抛异常。
+
+- [x] **Step 6: 注册算子并加入 CMake 源列表**
 
 Edit `src/AI/neural_network/registry/builtin_registry.cpp` — 在 `_channel_slice` 注册之后追加：
 
@@ -716,27 +564,90 @@ Edit `src/AI/neural_network/registry/builtin_registry.cpp` — 在 `_channel_sli
             LayoutKind::image);
 ```
 
-- [ ] **Step 7: 追加测试目标并编译运行**
+同时追加 include（第 28 行 `channel_slice_operator.h` 之后）：
 
-在 `tests/ai/neural_network/CMakeLists.txt` 末尾追加 `test_gpu_elementwise_add` 的「五件套」（照 Task 1 Step 9 的模板替换目标名与源文件名）。
+```cpp
+#include "AI/neural_network/operators/elementwise_add_operator.h"
+```
+
+Edit `src/AI/neural_network/CMakeLists.txt` — 在 `operators/channel_slice_operator.cpp`（第 54 行）之后追加：
+
+```cmake
+    operators/elementwise_add_operator.cpp
+```
+
+- [x] **Step 7: 追加测试目标（含聚合注册）并编译运行**
+
+1. 在 `tests/ai/neural_network/CMakeLists.txt` 末尾追加 `test_gpu_elementwise_add` 的「五件套」
+（照 Task 1 Step 9 的模板替换目标名与源文件名）：
+
+```cmake
+mylib_add_executable(
+    NAME test_gpu_elementwise_add
+    SOURCES test_gpu_elementwise_add.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_elementwise_add PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_elementwise_add PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_elementwise_add PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_elementwise_add COMMAND test_gpu_elementwise_add)
+```
+
+2. **`tests/ai/CMakeLists.txt` 的 `test_ai` 聚合列表也要追加**（本计划 `## File Structure` 第 60 行已声明，
+Task 1 漏做，本轮一并补齐）：
+
+```cmake
+    test_gpu_channel_slice
+    test_gpu_elementwise_add
+```
 
 Run: `cmake --build build --config Release --target test_gpu_elementwise_add`
 Expected: 编译成功
 
 Run: `build\tests\Release\neural_network\test_gpu_elementwise_add.exe`
-Expected: `[  PASSED  ] 2`，且 `[ElementwiseAdd NaN guard] out=0,0,5,0`
+Expected: `[  PASSED  ] 9`（GL 6 个 + DX12 3 个；`[ElementwiseAdd(GL)] 元素数=96 max_diff=0`、
+`[shader-level(GL)] 调度前毒值命中 1000/1000`、`[shader-level(GL)] 逐元素 max_diff=0，残留毒值 0/1000`、
+`[GL] NaN/inf 防护 out=0,0,5,0`、`[ElementwiseAdd CPU 分支下载 GPU 输入] max_diff=0`，DX12 三条同形）
 
-- [ ] **Step 8: 提交**
+- [x] **Step 8: 提交**
 
 ```bash
 git add include/AI/neural_network/gpu/shaders/elementwise_add_shader.h \
         include/AI/neural_network/operators/elementwise_add_operator.h \
         src/AI/neural_network/operators/elementwise_add_operator.cpp \
+        src/AI/neural_network/CMakeLists.txt \
         src/AI/neural_network/registry/builtin_registry.cpp \
         tests/ai/neural_network/test_gpu_elementwise_add.cpp \
-        tests/ai/neural_network/CMakeLists.txt
+        tests/ai/neural_network/CMakeLists.txt \
+        tests/ai/CMakeLists.txt \
+        docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md
 git commit -m "feat(neural_network): 新增 _elementwise_add GPU 原语（NaN/inf 防护 + add_gpu 静态助手）"
 ```
+
+**Step 1–8 交付证据（Task 2 已完成）**
+
+| 提交 | 内容 |
+|---|---|
+| 见本节所在提交 | `feat(neural_network): 新增 _elementwise_add GPU 原语（逐元素加 + NaN/inf 防护 + add_gpu 静态助手）` —— Step 1–8 全部落地 |
+
+关键验证证据（真实运行输出，非推演）：
+
+- `build\tests\Release\neural_network\test_gpu_elementwise_add.exe` → `[  PASSED  ] 9`，exit 0；
+  GL 与 DX12 两套用例**都真实执行**（非全跳过）：GL `max_diff=0`、DX12 `max_diff=0`；
+  毒值用例两侧均 `调度前毒值命中 1000/1000` + `逐元素 max_diff=0，残留毒值 0/1000`；
+  NaN/inf 防护 GL 与 DX12 均输出 `0,0,5,0`。
+- 反例实验：把两份 shader 的写入改成 `if (v > 1e30) ...` → 9 个用例中 7 个 FAILED
+  （毒值用例报 `残留毒值 1000/1000`），还原后 9/9 PASSED。
+- 廉价 HLSL 校验：`fxc /T cs_5_1 /E main` 对 HLSL 正文返回 exit 0、0 error / 0 warning。
+- 回归：`build\tests\Release\neural_network\test_gpu_channel_slice.exe` → `[  PASSED  ] 10`，exit 0。
+- 聚合注册：`cmake -S . -B build` 后 `build\tests\ai\test_ai.vcxproj` 的 `AdditionalInputs` 中出现
+  `test_gpu_channel_slice.exe` 与 `test_gpu_elementwise_add.exe`。
 
 ---
 

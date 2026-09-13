@@ -768,3 +768,22 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_channel_slice PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_channel_slice COMMAND test_gpu_channel_slice)
+
+# ------------------------------------------------------------------------------
+# 逐元素相加（_elementwise_add）GPU/CPU 数值对拍测试
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_elementwise_add
+    SOURCES test_gpu_elementwise_add.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_elementwise_add PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_elementwise_add PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_elementwise_add PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_elementwise_add COMMAND test_gpu_elementwise_add)
