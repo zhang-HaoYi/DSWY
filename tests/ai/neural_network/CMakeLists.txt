@@ -749,3 +749,22 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_concat_layout PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_concat_layout COMMAND test_gpu_concat_layout)
+
+# ------------------------------------------------------------------------------
+# 通道区间拷贝（_channel_slice）GPU/CPU 数值对拍测试
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_channel_slice
+    SOURCES test_gpu_channel_slice.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_channel_slice PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_channel_slice PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_channel_slice PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_channel_slice COMMAND test_gpu_channel_slice)

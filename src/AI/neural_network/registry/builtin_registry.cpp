@@ -25,6 +25,7 @@
 #include "AI/neural_network/operators/conv_bn_silu_operator.h"
 #include "AI/neural_network/operators/attention_operator.h"
 #include "AI/neural_network/operators/layout_adaptor_operator.h"
+#include "AI/neural_network/operators/channel_slice_operator.h"
 
 // 损失函数头文件
 #include "AI/neural_network/registry/loss_operators.h"
@@ -114,6 +115,13 @@ void ensure_built_in_registered() {
         OperatorRegistry::register_operator("_layout_adaptor_seq_to_image",
             []() -> std::unique_ptr<OperatorBase> {
                 return std::make_unique<operators::LayoutAdaptorOperator>(operators::LayoutAdaptorKind::SEQ_TO_IMAGE);
+            },
+            LayoutKind::image);
+
+        // 通道区间拷贝（内部算子，供复合算子编排 chunk / cat / 梯度拆分回填）
+        OperatorRegistry::register_operator("_channel_slice",
+            []() -> std::unique_ptr<OperatorBase> {
+                return std::make_unique<operators::ChannelSliceOperator>();
             },
             LayoutKind::image);
 

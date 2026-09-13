@@ -51,6 +51,7 @@ set(AI_NEURAL_NETWORK_SOURCES
     operators/detect_head_operator.cpp
     operators/layout_adaptor_operator.cpp
     operators/attention_operator.cpp
+    operators/channel_slice_operator.cpp
     compute/compute_context_vram.cpp
     config/config_parser.cpp
     basic/basic_network.cpp
