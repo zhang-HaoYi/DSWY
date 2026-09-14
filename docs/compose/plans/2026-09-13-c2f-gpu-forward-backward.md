@@ -2266,301 +2266,122 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 
 **Covers:** S5, S7
 
+**状态：代码交付完成（DX12 侧端到端对拍全绿）；GL 侧两个新用例当前为红，根因是既有 RHI 的 GL 绑定镜像缺陷（见下方"实施实况"第 5 条与遗留项台账），非本任务引入、亦不在本任务允许的改动范围内。**
+
 **Files:**
-- Modify: `src/AI/neural_network/operators/c2f_operator.cpp`（`backward_gpu_tensor`；`sync_cpu_backward_cache_from_gpu` **已在 Task 4 交付**，本任务只需复用）
-- Test: `tests/ai/neural_network/test_gpu_c2f.cpp`（追加反向用例）
+- Modify: `src/AI/neural_network/operators/c2f_operator.cpp`（`backward_gpu_tensor` + 私有 `sanitize_grad_gpu`）
+- Modify: `include/AI/neural_network/operators/c2f_operator.h`（`backward_gpu_tensor` 声明、`sanitize_grad_gpu`、成员 `gpu_sanitize_zero_`；删除 Task 4 遗留的"本任务不声明 backward_gpu_tensor"注记）
+- Test: `tests/ai/neural_network/test_gpu_c2f.cpp`（追加用例 9 / 9b / 10 / 11 共 **4 个** + 探针 helper）
+- Doc: 本节
 
-**Interfaces:**
-- Consumes: `cv1_ops_`/`bottleneck_ops_`/`cv2_ops_` 各子算子的 `backward_gpu_tensor`（Task 3 产出）、`slice_op_->copy_into_gpu`、`add_op_->forward_multi_device`
-- Produces: `mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(const gpu::GpuTensor&)` — 返回 GPU 上的 dX
-  （`bool C2fOperator::sync_cpu_backward_cache_from_gpu()` 不再由本任务交付：Task 4 为保证「GPU 前向 → CPU backward 回退」可用已实现，
-  见 Task 4 Step 7；本任务只需在 GPU 反向不可用时确认它仍返回 true）
+**Interfaces（最终形态）**
+- Produces: `mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(const gpu::GpuTensor& grad_output) override;`
+- Produces(private): `mylib::result<gpu::GpuTensor> C2fOperator::sanitize_grad_gpu(const gpu::GpuTensor& g);`
+- Consumes: `cv1_ops_`/`bottleneck_ops_`/`cv2_ops_` 各子算子的 `backward_gpu_tensor`（Task 3）、`slice_op_->copy_into_gpu`（Task 1）、`add_op_->forward_multi_device` / `ElementwiseAddOperator::add_gpu`（Task 2）、`ctx.allocate_gpu_tensor/upload_to_gpu/download_from_gpu`
+- `bool C2fOperator::sync_cpu_backward_cache_from_gpu()` —— **Task 4 已交付，本任务不重复实现**（见"实施实况"第 1 条）
 
-> **`copy_into_gpu` 为部分写（区间外保留原值）——本任务的两处用法必须"段铺满目标通道维"**：
-> ① Step 3 第 2 段的 `grad_f[i]` 是**新分配**缓冲，`dst_off=0, count=h` 且其通道维恰为 `h` → 全覆盖，安全；
-> ② 第 4 段 `grad_cv1` 的两次写入 `dst_off=0/ h`、`count=h`，而 `C_dst = out_channels_ = 2h` → 两段恰好铺满。
-> 若将来出现"只写一部分"的用法，未覆盖通道会保留新分配缓冲的**未定义值**（不是 0）——那种场景应改用
-> `forward_device`（整缓冲覆盖）或先自行初始化目标缓冲。
+> ### 实施实况（与本节初稿的偏差，均已落地）
+>
+> **1. 计划本节第 3 步后半段的 `sync_cpu_backward_cache_from_gpu` 内联实现作废。**
+> 那段是旧副本；真实实现由 Task 4 交付（`src/AI/neural_network/operators/c2f_operator.cpp`，
+> 含"每轮前向重置判据"与"形状与 host 数据必须一致"的长度守卫，`cached_flows_` 赋值放在
+> 子算子遍历之后）。**以源码为准，本任务只复用、不重写**；初稿内联代码仅作设计对照。
+>
+> **2. I3 的最终 sanitize 落地形态（不新写 shader）。**
+> 复用现成的 `_elementwise_add` 原语：`grad_input` 与一个**全零 GPU 张量**相加，其加法 shader
+> 自带 `isnan/isinf → 0`，逐元素结果恰为 `sanitize(grad_input)` —— 代价只有一次加法 kernel、
+> 零下载、零新 shader。全零加数按（元素数, 布局）缓存在新成员 `gpu_sanitize_zero_`：只分配 +
+> 上传一次，且**只被 bind 为输入**（descriptor binding 0/1），任何 dispatch 都不写它，故恒为全零；
+> 元素数/布局变化（B/H/W 变化）时重建。分配/上传失败即整体 failure（不静默）。
+> 语义对应 CPU 版 `C2fOperator::backward` 末尾的 `sanitize_grad(g_cv1)`。
+>
+> **3. 接力校验（I2，与 `forward_device` 对称）。**
+> `backward_gpu_tensor` 入口**不过** `gpu_enabled()`/`compute_device()` 门，故每一级子算子返回后
+> 逐级校验：`relay_tensor_error`（查 `has_gpu_buffer()`）用于所有 `backward_gpu_tensor` 结果；
+> `relay_output_error`（查 `ComputeOutput::has_gpu()`）用于 `add_op_->forward_multi_device` 的结果
+> （其 CPU 分支会静默返回 CPU 张量，把累加链断在 CPU 侧）。失败以 `invalid_argument` 返回，
+> 消息**点名"阶段 + 级序号 + 子算子类型"**（`cv2 第 k 级（silu）` / `bottleneck[i] 第 k 级（batch_norm）` /
+> `grad_f[j] 累加bottleneck梯度` 等），与 `forward_device` 的 `relay_gpu_error` 同一口径。
+>
+> **4. 除计划内的守卫外，另加两条形状/体积护栏**（错形梯度会静默算出体积与数值都不同的结果）：
+> ① 梯度通道数必须 `== out_channels_`；② `grad_output.element_count() == B*out_channels_*HW`。
+> 返回前再校验 `grad_input.element_count() == B*in_channels_*HW` 并显式
+> `set_shape({B, in_channels_, H, W})`（上层据此解析维度）。
+>
+> **5. ⚠️ GL 后端当前不正确 —— 既有的 RHI 绑定镜像缺陷（非本任务代码）。**
+> 同一份 C2f GPU 反向代码：**DX12 与 CPU 逐元素一致**（干净路径 `max_diff=2.15e-06`、参数梯度
+> `5.72e-06`；NaN 注入路径 `非有限=0` 且 512 元素全 0、与 CPU 参考 `max_diff=0`）；
+> **GL 侧整链错误**（`max_diff=5.71`，且**注入与干净两条路径得到逐字节相同的 grad_input**，
+> 即该后端下反向完全不读上游梯度）。定位证据（本轮实测，见遗留项台账行"GL 绑定镜像误跳"）：
+> - 在**首个反向 dispatch 之前**清空 GL 绑定镜像（`reset_gl_bind_state()`）后，首级 silu 反向
+>   立刻精确到 `1.19e-07`（清空前同一调用返回全 0）；给刚释放的缓冲预置 777 毒值可证明该 dispatch
+>   **确实写了输出**（777 计数 0、零计数 512）——即"输出被写、输入读成 0"，正是"绑定点被误跳且该点
+>   已被缓冲销毁清空"的特征。
+> - 但链内仍有缓冲销毁（各叶子算子每次反向都会销毁自己绑过的 dx/dw/db/dgamma/dbeta）⇒ 镜像再次失效，
+>   一次性 reset 不足以修好整链；**批处理模式同样错**（实测 `max_diff=3.26`）。
+> - 缺陷面在 `include/rhi/opengl/gl_descriptor_set.h`（`gl_bind_cached`）与缓冲销毁路径
+>   （`gl_resources.h` 的 `~gl_buffer`），**不在本任务允许改动的范围内** ⇒ 按"失败于未改文件则报告不修"
+>   处理：**用例保持严格断言（不放宽、不跳过）**，作为 GL 侧该缺陷的探测器。
+>
+> - [x] **Step 1: 在测试中追加反向用例** —— 追加 **4 个**用例（初稿只列 1 个）：
+>   ① `c2f_backward_gpu_vs_cpu`（GL）：单轮 GPU `backward_gpu_tensor` 与 CPU `backward` 逐元素对拍，
+>     含长度断言（`p.n_grad == p.cpu_n == 512`）、`max_diff < 1e-3f`、`n_nonfinite == 0`、
+>     `grad_input` 形状 `[1,8,8,8]`、dX 未在层内下载（`has_gpu_buffer`）、以及 I3 的**正向断言**
+>     （正常路径 `n_nonfinite==0` 且 `max_abs>0`）、参数梯度回填（`parameters()` 非空、
+>     至少一个参数 `has_grad()`、其梯度非全零且与 CPU 参考一致）。
+>   ② `c2f_backward_gpu_nan_injection_sanitized`（GL）：上游梯度注入 NaN / +inf / -inf（3 个元素，
+>     先自检 `count_nonfinite(grad_bad) == 3` 防"注入失败 ⇒ 空门禁"），断言 `n_nonfinite == 0`、
+>     `n_zero == n_grad`（该配置下非有限污染经 BN 通道归约扩散为整张 grad_input，sanitize 后应为全零）、
+>     与 CPU 版语义一致（`max_diff < 1e-3f`）、参数梯度仍回填。
+>   ③ `c2f_backward_gpu_vs_cpu_hlsl`（DX12）：与 ① 同构的**干净路径数值门禁**（初稿没有；
+>     加它的理由：①/② 当前被 GL 缺陷挡住而红，"干净路径对拍"必须有一个**绿的**落点）；
+>     无 DX12 设备时跳过，但**跳过分支也打印数值行**以区分"执行"与"跳过"。
+>   ④ `c2f_backward_gpu_nan_injection_sanitized_hlsl`（DX12）：与 ② 同构；同样带跳过数值行。
+>   helper：`run_gpu_backward_probe`（CPU 参考组 + GPU 组 + 参数梯度统计一次跑完）、
+>   `inject_nonfinite_grad`、`count_nonfinite`、`print_backward_probe`；复用既有 `diff_tensors`
+>   （带长度断言与 `n_nonfinite` 计数），不另写裸 max_diff 循环。
+>
+> - [x] **Step 2: 运行测试确认失败** —— 初稿预期"默认实现返回 failure"，实际因 Task 4 已交付前向，
+>   失败点变成 GL 侧数值不符（见实施实况第 5 条）。
+>
+> - [x] **Step 3: 实现 `backward_gpu_tensor`** —— 按实施实况 2/3/4 的形态落地（cv2 逆序 → `copy_into_gpu`
+>   拆 grad_cat → 各 bottleneck 逆序 + `_elementwise_add` 累加 shortcut 恒等分支 → `copy_into_gpu`
+>   回填 grad_cv1 → cv1 逆序 → 最终 sanitize → `set_shape` 返回）。计划初稿的实现骨架与实际一致，
+>   差异仅在：多了逐级接力校验、多了两条形状/体积护栏、sanitize 由 `sanitize_grad_gpu` 承担。
+>
+> - [x] **Step 4: 运行测试确认通过** —— 实测（`build/tests/Release/neural_network/test_gpu_c2f.exe`）：
+>   `[==========] 12 tests ran` / `[  PASSED  ] 10` / `[  FAILED  ] 2`（两个 GL 新用例，见实施实况第 5 条）；
+>   DX12 干净路径数值行：
+>   `[C2f backward DX12/GPU vs CPU] grad_input n=512 非有限=0 零元素=0 max_abs=3.99803 shape=[1,8,8,8]
+>   | CPU 参考 非有限=0 max_abs=3.99803 vs CPU max_diff=2.14577e-06 | 参数: 非空=1 有梯度=24/24 非有限=0
+>   max|grad|=11.1717 参数梯度 vs CPU max_diff=5.72205e-06`；DX12 NaN 注入路径数值行：
+>   `[C2f backward DX12/NaN 注入] grad_input n=512 非有限=0 零元素=512 max_abs=0 shape=[1,8,8,8]
+>   | CPU 参考 非有限=0 max_abs=0 vs CPU max_diff=0 | 参数: 非空=1 有梯度=24/24 ... 参数梯度 vs CPU max_diff=3.45707e-06`。
+>   GL 侧数值行：`[C2f backward GL/GPU vs CPU] ... max_abs=4.20971 ... vs CPU max_diff=5.7102`、
+>   `[C2f backward GL/NaN 注入] ... max_abs=4.20971 ... vs CPU max_diff=4.20971`（两者逐字节相同 =
+>   反向未读上游梯度）。
+>
+> - [x] **Step 4b（I3 反例实验，计划外但为验收硬证据）：最终 sanitize 的红→绿判别** ——
+>   临时移除 `backward_gpu_tensor` 末尾的最终 sanitize（`#if 0` 包裹）重编重跑：
+>   DX12 注入用例**变红**（`grad_input n=512 非有限=512 零元素=0 max_abs=0`）；还原后**转绿**
+>   （`非有限=0 零元素=512`；套件计数 11→12 用例时为 `[ PASSED ] 9 / [ FAILED ] 2` → `10 / 2`）。
+>   证明该 sanitize 是
+>   "注入语义与 CPU 版等价"的必要条件，且用例有真实区分力（不是恒绿）。
+>
+> - [x] **Step 5: 回归** —— `test_gpu_c2f` 10 PASSED/2 FAILED（GL 缺陷）、`test_gpu_channel_slice` 10/10、
+>   `test_gpu_elementwise_add` 10/10、`test_gpu_backward_tensor` 16/16。
+>
+> - [x] **Step 6: 提交** —— 按实际路径逐个 `git add`：`src/AI/neural_network/operators/c2f_operator.cpp`、
+>   `include/AI/neural_network/operators/c2f_operator.h`、`tests/ai/neural_network/test_gpu_c2f.cpp`、
+>   本计划文件。
 
-> **I3 硬要求：`grad_input` 的最终 sanitize + NaN 注入反向用例**（Task 2 的 `_elementwise_add` 只覆盖
-> **add 累加点**上的 sanitize，对 CPU 版 `C2fOperator::sanitize_grad` 并非功能等价：`grad_f[0]` 只经
-> `_channel_slice`、从不参与任何 add，cv1 反向链的输出也不经 add，而这两者恰是 CPU 版修复的张量）：
-> ① `C2fOperator::backward_gpu_tensor` **必须在返回前**对 `grad_input` 做一次**最终 sanitize**
->    （非有限值置 0，对应 CPU 版 `src/AI/neural_network/operators/c2f_operator.cpp:521` 的
->    `sanitize_grad(g_cv1)`），否则输入非有限时 GPU 反向的语义与 CPU 版不等价；
-> ② Task 5 的测试**必须包含一个 NaN 注入反向用例**：向前向输入（或反向链）注入 NaN／±inf，
->    经 GPU `backward_gpu_tensor` 反向后下载 `grad_input`，断言其**全部元素有限**
->    （`std::isfinite` 全真，且按 CPU 版语义非有限值已被置 0）；GL 与 DX12 各跑一次
->    （与 `test_gpu_c2f.cpp` 既有用例同构）。
-
-- [ ] **Step 1: 在测试中追加反向用例**
-
-Edit `tests/ai/neural_network/test_gpu_c2f.cpp` — 在 `main` 之前追加：
-
-```cpp
-DEBUG_TEST_F(gpu_c2f_fixture, c2f_backward_gpu_vs_cpu) {
-    auto& ctx = compute::compute_context::instance();
-    if (!ctx.available()) {
-        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
-        DEBUG_EXPECT_TRUE(true);
-        return;
-    }
-
-    operators::C2fOperator op_c;
-    operators::C2fOperator op_g;
-    std::mt19937 r1(91), r2(91);
-    DEBUG_EXPECT_TRUE(build_c2f(op_c, r1));
-    DEBUG_EXPECT_TRUE(build_c2f(op_g, r2));
-
-    auto in   = make_input({1, 8, 8, 8}, 21);
-    auto grad = make_input({1, 8, 8, 8}, 22);
-
-    // CPU 参考
-    DEBUG_EXPECT_TRUE(op_c.forward(in).ok());
-    auto cpu_dx = op_c.backward(grad);
-    DEBUG_EXPECT_TRUE(cpu_dx.ok());
-
-    // GPU：前向 + 反向
-    op_g.set_compute_device(compute::compute_device::RHI);
-    auto fwd = op_g.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
-    DEBUG_EXPECT_TRUE(fwd.ok());
-
-    gpu::GpuTensor gpu_grad;
-    DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(gpu_grad, grad.size(), LayoutKind::image));
-    gpu_grad.set_host(grad.values(), LayoutKind::image);
-    gpu_grad.set_shape({1, 8, 8, 8});
-    DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(gpu_grad));
-
-    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op_g);
-    DEBUG_EXPECT_TRUE(gop != nullptr);
-    auto gpu_dx = gop->backward_gpu_tensor(gpu_grad);
-    DEBUG_EXPECT_TRUE(gpu_dx.ok());
-    DEBUG_EXPECT_TRUE(gpu_dx.value().has_gpu_buffer());
-
-    auto dl = gpu_dx.value().share_buffer();
-    DEBUG_EXPECT_TRUE(ctx.download_from_gpu(dl));
-
-    DEBUG_EXPECT_EQ(dl.host_data().size(), cpu_dx.value().size());
-    float max_diff = 0.0f;
-    for (size_t i = 0; i < cpu_dx.value().size(); ++i) {
-        max_diff = std::max(max_diff, std::fabs(dl.host_data()[i] - cpu_dx.value().data()[i]));
-    }
-    std::cout << "[C2f backward] grad_input max_diff=" << max_diff << std::endl;
-    DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
-
-    // 参数梯度仍在核内累积到 Parameter（Optimizer 契约）
-    const auto& gp = op_g.parameters();
-    DEBUG_EXPECT_TRUE(!gp.empty());
-}
-```
-
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cmake --build build --config Release --target test_gpu_c2f`
-Expected: 编译通过；运行 FAIL — `backward_gpu_tensor` 走默认实现返回 `failure`
-
-- [ ] **Step 3: 实现 `backward_gpu_tensor`（`sync_cpu_backward_cache_from_gpu` 已由 Task 4 Step 7 交付）**
-
-Edit `src/AI/neural_network/operators/c2f_operator.cpp` — 在 `forward_device` 之后追加：
-
-```cpp
-// ==============================================================================
-// GPU 反向：全 GPU 张量编排（对应 CPU 版 backward 的镜像）
-// ==============================================================================
-
-mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
-    const gpu::GpuTensor& grad_output) {
-    auto& ctx = compute::compute_context::instance();
-    if (!ctx.available() || !slice_op_ || !add_op_ || !gpu_forward_valid_) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::unavailable, "C2f GPU 反向不可用（缺前向驻留或上下文）");
-    }
-    if (!grad_output.has_shape() || grad_output.shape().size() != 4) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::invalid_argument, "C2f GPU 反向: 梯度缺少 4D shape");
-    }
-    const size_t B = grad_output.shape()[0];
-    const size_t H = grad_output.shape()[2];
-    const size_t W = grad_output.shape()[3];
-    const size_t h = out_channels_ / 2;
-    const size_t HW = H * W;
-
-    // ── 1. cv2 逆序 backward → grad_cat [B, (n+2)h, H, W] ──
-    auto g = grad_output.share_buffer();
-    for (auto it = cv2_ops_.rbegin(); it != cv2_ops_.rend(); ++it) {
-        auto* gop = dynamic_cast<gpu::GpuOperator*>(it->get());
-        if (!gop) {
-            return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::unavailable, "C2f GPU 反向: cv2 子算子不支持 GPU");
-        }
-        auto r = gop->backward_gpu_tensor(g);
-        if (!r.ok()) return mylib::result<gpu::GpuTensor>::failure(
-            r.error(), "C2f GPU 反向: cv2 backward 失败: " + r.message());
-        g = r.value().share_buffer();
-    }
-    const size_t cat_c = (n_ + 2) * h;
-    g.set_shape({B, cat_c, H, W});
-
-    // ── 2. 拆分 grad_cat 为 (n+2) 份 ──
-    std::vector<gpu::GpuTensor> grad_f(n_ + 2);
-    for (size_t i = 0; i < n_ + 2; ++i) {
-        if (!ctx.allocate_gpu_tensor(grad_f[i], B * h * HW, LayoutKind::image)) {
-            return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::internal_error, ctx.last_error());
-        }
-        grad_f[i].set_shape({B, h, H, W});
-        auto w = slice_op_->copy_into_gpu(g, grad_f[i], /*src_off=*/i * h, /*dst_off=*/0,
-                                          /*count=*/h, /*batch=*/B, /*hw=*/HW);
-        if (!w.ok()) return mylib::result<gpu::GpuTensor>::failure(
-            w.error(), "C2f GPU 反向: grad 拆分第 " + std::to_string(i) + " 段失败");
-    }
-
-    // ── 3. 逆序 bottleneck（shortcut 恒等分支梯度累加）──
-    for (int i = static_cast<int>(n_) - 1; i >= 0; --i) {
-        gpu::GpuTensor g_out = grad_f[static_cast<size_t>(i) + 2].share_buffer();
-
-        // 经 bottleneck 路径反传
-        auto g_res = g_out.share_buffer();
-        for (auto it = bottleneck_ops_[static_cast<size_t>(i)].rbegin();
-             it != bottleneck_ops_[static_cast<size_t>(i)].rend(); ++it) {
-            auto* gop = dynamic_cast<gpu::GpuOperator*>(it->get());
-            if (!gop) {
-                return mylib::result<gpu::GpuTensor>::failure(
-                    mylib::error_code::unavailable,
-                    "C2f GPU 反向: bottleneck 子算子不支持 GPU");
-            }
-            auto r = gop->backward_gpu_tensor(g_res);
-            if (!r.ok()) return mylib::result<gpu::GpuTensor>::failure(
-                r.error(), "C2f GPU 反向: bottleneck[" + std::to_string(i)
-                + "] backward 失败: " + r.message());
-            g_res = r.value().share_buffer();
-        }
-        g_res.set_shape({B, h, H, W});
-
-        // grad_f[i+1] += g_res
-        {
-            std::vector<gpu::ComputeInput> add_in = {
-                gpu::ComputeInput::from_gpu(grad_f[static_cast<size_t>(i) + 1], LayoutKind::image),
-                gpu::ComputeInput::from_gpu(g_res, LayoutKind::image)
-            };
-            auto r = add_op_->forward_multi_device(add_in);
-            if (!r.ok()) return mylib::result<gpu::GpuTensor>::failure(
-                r.error(), "C2f GPU 反向: grad_f[" + std::to_string(i + 1)
-                + "] 累加 bottleneck 梯度失败: " + r.message());
-            grad_f[static_cast<size_t>(i) + 1] = r.value().gpu.share_buffer();
-            grad_f[static_cast<size_t>(i) + 1].set_shape({B, h, H, W});
-        }
-
-        // shortcut 恒等分支：再累加 g_out
-        if (shortcut_) {
-            std::vector<gpu::ComputeInput> add_in = {
-                gpu::ComputeInput::from_gpu(grad_f[static_cast<size_t>(i) + 1], LayoutKind::image),
-                gpu::ComputeInput::from_gpu(g_out, LayoutKind::image)
-            };
-            auto r = add_op_->forward_multi_device(add_in);
-            if (!r.ok()) return mylib::result<gpu::GpuTensor>::failure(
-                r.error(), "C2f GPU 反向: grad_f[" + std::to_string(i + 1)
-                + "] 累加恒等分支梯度失败: " + r.message());
-            grad_f[static_cast<size_t>(i) + 1] = r.value().gpu.share_buffer();
-            grad_f[static_cast<size_t>(i) + 1].set_shape({B, h, H, W});
-        }
-    }
-
-    // ── 4. 合并 grad_f[0] / grad_f[1] → grad_cv1 [B, out_channels, H, W] ──
-    gpu::GpuTensor grad_cv1;
-    if (!ctx.allocate_gpu_tensor(grad_cv1, B * out_channels_ * HW, LayoutKind::image)) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
-    }
-    grad_cv1.set_shape({B, out_channels_, H, W});
-    for (size_t i = 0; i < 2; ++i) {
-        auto w = slice_op_->copy_into_gpu(grad_f[i], grad_cv1, /*src_off=*/0,
-                                          /*dst_off=*/i * h, /*count=*/h,
-                                          /*batch=*/B, /*hw=*/HW);
-        if (!w.ok()) return mylib::result<gpu::GpuTensor>::failure(
-            w.error(), "C2f GPU 反向: grad_cv1 合并第 " + std::to_string(i) + " 段失败");
-    }
-
-    // ── 5. cv1 逆序 backward → grad_input ──
-    auto gc = grad_cv1.share_buffer();
-    for (auto it = cv1_ops_.rbegin(); it != cv1_ops_.rend(); ++it) {
-        auto* gop = dynamic_cast<gpu::GpuOperator*>(it->get());
-        if (!gop) {
-            return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::unavailable, "C2f GPU 反向: cv1 子算子不支持 GPU");
-        }
-        auto r = gop->backward_gpu_tensor(gc);
-        if (!r.ok()) return mylib::result<gpu::GpuTensor>::failure(
-            r.error(), "C2f GPU 反向: cv1 backward 失败: " + r.message());
-        gc = r.value().share_buffer();
-    }
-
-    return mylib::result<gpu::GpuTensor>::success(std::move(gc));
-}
-
-// ==============================================================================
-// 回退 CPU backward 前惰性取回：下载驻留 flows + 遍历真实子算子重建 CPU 反向缓存
-// ⚠️ 本块**已由 Task 4 Step 7 交付**（Task 5 不重复实现；实现细节以 Task 4 Step 7 为准：
-//    长度守卫用「形状与 host 数据必须一致」而非 min() 截断，cached_flows_ 赋值放在
-//    子算子遍历**之后**以避免失败时留下半成品状态）。本块仅作设计对照保留。
-// ==============================================================================
-
-bool C2fOperator::sync_cpu_backward_cache_from_gpu() {
-    // CPU 反向缓存已就绪（CPU 前向）→ 无需取回
-    if (!cached_flows_.empty()) return true;
-    if (!gpu_forward_valid_ || gpu_flows_.size() != n_ + 2) return false;
-
-    auto& ctx = compute::compute_context::instance();
-    if (!ctx.available()) return false;
-
-    // 下载各分支缓冲，重建 cached_flows_（仅回退时这一次下载）
-    std::vector<Tensor> flows;
-    flows.reserve(gpu_flows_.size());
-    for (const auto& co : gpu_flows_) {
-        if (!co.has_gpu() || !co.gpu.has_shape() || co.gpu.shape().empty()) return false;
-        gpu::GpuTensor copy = co.gpu.share_buffer();
-        if (!ctx.download_from_gpu(copy)) return false;
-        Tensor t(copy.shape());
-        const size_t n = std::min(t.size(), copy.host_data().size());
-        std::copy(copy.host_data().begin(),
-                  copy.host_data().begin() + static_cast<std::ptrdiff_t>(n),
-                  t.data());
-        flows.push_back(std::move(t));
-    }
-    cached_flows_ = std::move(flows);
-
-    // 真实子算子 CPU 反向缓存重建（conv 重建 cached_input_/cached_col_，
-    // bn 重建 xhat/统计，silu 重建 sigmoid）
-    for (auto& sub : subs_) {
-        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
-            if (!gop->sync_cpu_backward_cache_from_gpu()) return false;
-        }
-    }
-    return true;
-}
-```
-
-- [ ] **Step 4: 运行测试确认通过**
-
-Run: `cmake --build build --config Release --target test_gpu_c2f`
-Expected: 编译成功
-
-Run: `build\tests\Release\neural_network\test_gpu_c2f.exe`
-Expected: `[  PASSED  ] 2`，`[C2f forward] max_diff` 与 `[C2f backward] grad_input max_diff` 均 < 1e-3
-
-- [ ] **Step 5: 回归 `test_operators`（C2f CPU 路径不得变化）**
-
-Run: `cmake --build build --config Release --target test_operators` 然后运行该 exe
-Expected: 全 PASSED（C2f 的 CPU `forward`/`backward` 行为不变）
-
-- [ ] **Step 6: 提交**
-
-```bash
-git add src/AI/neural_network/operators/c2f_operator.cpp \
-        include/AI/neural_network/operators/c2f_operator.h \
-        tests/ai/neural_network/test_gpu_c2f.cpp
-git commit -m "feat(neural_network): C2f GPU 反向全张量编排（grad 拆分/回填 + 分支累加，全程不出 GPU）"
-```
+> **给 Task 6/7 的接口备注（本任务实测所得）**
+> - `backward_gpu_tensor` 返回的 `grad_input` 带 4D shape `[B, in_channels, H, W]`，调用方可直接据此下载；
+> - 参数梯度由各子算子核内下载并累积到 `Parameter`（Optimizer 契约），**GPU 反向成功后无需再 sync**；
+> - 任一环节失败 → 整体 failure，调用方回退 CPU backward 前**必须**先调
+>   `sync_cpu_backward_cache_from_gpu()`（Task 4 契约：该函数每轮前向之后都要重新调用一次）；
+> - ⚠️ GL 后端在链式 GPU 反向（每次 dispatch 分配/销毁缓冲的模式）下不可信（实施实况第 5 条）⇒
+>   Task 6 落地 DAGTrainer 反向设备感知路径时，若走 GL，务必先用端到端对拍确认（不要只看 `ok()`）。
 
 ---
 
@@ -2850,6 +2671,12 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 | Task 4 收尾（MaxPool 只读排查，行号均在 `pooling_operator.cpp`） | `cached_input_`/`cached_max_indices_`/`out_h_`/`out_w_` 只在 CPU 前向写入（`:389`/`:402-403`/`:414`/`:458`），GPU 前向一概不写；`sync_cpu_backward_cache_from_gpu` 在 `cached_input_` 非空时提前返回（`:598`）且只重建 `cached_input_`（`:599-603`）；`backward` 只以 `cached_input_` 为门（`:471`），随后索引 `cached_max_indices_`（`:500`）并无边界检查地散射（`:504`）。后果一：GPU 前向之后的 CPU 反向会把**全零梯度当成功**返回（`out_h_`/`out_w_` 为 0 ⇒ 循环体从不执行），batch 或形状变化则越界读写。后果二（更严重）：**GPU 反向路径本身是坏的** —— `backward_gpu_impl`（`:585-592`）把为 0 的 `out_h_`/`out_w_` 传给 `maxpool_backward_gpu_impl`（`:207`、`:267-268`）⇒ 派发 0 个工作组（合法空操作、被报告为成功）⇒ GPU 反向静默返回全零 dX；AvgPool 同型实现于 `:290` 整数除零。可达性：当前任何生产/配置网络都不可达（无生产网络构造 `(2,2,0)` 的 MaxPool，SPPF 用 `(k,1,k/2)`，AvgPool 只在测试里实例化），但只差一行配置 —— 无参数的 `max_pool2d` 项会反序列化为默认 `(2,2,0)`，而它满足 GPU 条件。既有测试现状：`test_gpu_pooling_backward.exe` 今天在 GL 上已失败（maxpool 2x2 报 1 failure、avgpool 2x2 整数除零崩溃），而 `test_gpu_pooling.exe` 4/4 通过 ⇒ **GPU 前向是对的、缺陷限于反向**。**建议的最小修复（本轮不实施）**：`MaxPoolOperator::forward_device` 的 GPU 成功分支（`:566` 之后）清空 `cached_input_`、清空 `cached_max_indices_`，并由 `gpu_in_h_`/`gpu_in_w_` 设置 `out_h_` 与 `out_w_`；`AvgPoolOperator::forward_device`（`:838` 之后）同样处理；并把 `:471` 的 CPU 门收紧为同时要求 `cached_max_indices_` 非空 | 独立项，既有代码，不在本 spec 范围 |
 | Task 4 收尾（Task 7 口径） | 既有失败/崩溃的池化测试（`test_gpu_pooling_backward`）加上上述未提交的 `test_gpu_sppf` harness ⇒ Task 7 的回归清扫**不得**把它们当作本次新引入的回归；须**先决定**是修池化反向缺陷还是显式排除该测试，再跑端到端验收 | **Task 7 开工时** |
 | Task 4 收尾（两轮用例加固时实测，阻塞输入域加固） | `BatchNormOperator` 的 GPU 前向**不**清空自身 CPU 反向缓存（`batch_norm_operator.cpp:463-468` 只置 `gpu_bwd_buffers_valid_`，不清 `cached_xhat_`/`cached_inv_std_`/`cached_batch_mean_`/`cached_batch_var_`），而 `sync_cpu_backward_cache_from_gpu()`（`:802-807`）与 `backward()` 的惰性入口（`:201-203`）都在 `cached_xhat_` 非空时提前返回 ⇒ 连续两个 batch 时第 2 个 batch 沿用上一 batch 的 x̂/inv_std、静默算出错误梯度（C2f 内部 BN 的 `sync + CPU backward` 回退**就是生产路径**，见上一行）。实证：单独 `BatchNormOperator` 两轮不同输入 GPU forward→sync→CPU backward 与 CPU 参考对拍 `max_diff` 1.19e-07 → **0.608**；`test_gpu_c2f` 的两轮用例一旦把第 2 轮输入换成不同 seed，与参考组差 **0.787**（正向输出仍对拍 1.5e-06，故缺陷在回退反向侧）。**建议的最小修复（本轮不实施）**：训练态 `forward_gpu_impl` 在 dispatch 成功后清空上述四个 CPU 缓存（与 `conv2d_operator.cpp:649-661`、`silu_operator.cpp:156-168` 的既有契约一致）；修好后即可把 `test_gpu_c2f` 两轮用例的输入也换成不同 seed，获得输入域的静默陈旧门禁 | 后续/独立项（修好后启用输入域加固） |
+| **Task 5 实施发现（⚠️ 阻塞 GL 侧验收，最高优先）** | **GL 绑定状态镜像会误跳 `glBindBufferBase`，使 shader 读到 0 / 写到别处 ⇒ GL 后端下链式 GPU 反向静默产出错值。** 机理：`gl_bind_cached`（`include/rhi/opengl/gl_descriptor_set.h:49-57`）按 `(kind, index) → GL 句柄` 记录"已绑定"，命中即跳过 `glBindBufferBase`；但**缓冲销毁未登记**（`gl_resources.h` 的 `~gl_buffer` → `glDeleteBuffers` 会把该绑定点的实际状态清空/置 0，而镜像仍留着旧句柄），此后 `glGenBuffers` 复用同名句柄时即命中镜像 → 该 bind 被跳过 → 该绑定点实际为空 ⇒ **输入读 0、输出写不进去**。**实测证据（Task 5 一轮内全部可复现）**：① 同一份 C2f GPU 反向代码 DX12/CPU 逐元素一致（干净 `max_diff=2.15e-06`、参数梯度 `5.72e-06`；NaN 注入 `非有限=0`/全 0/与 CPU `max_diff=0`），GL 侧 `max_diff=5.71`，且**注入与干净两条路径给出逐字节相同的 `grad_input`**（= 反向根本不读上游梯度）；② 在**首个反向 dispatch 之前**调用 `reset_gl_bind_state()` 后，首级 silu 反向立即精确到 `1.19e-07`（清空前同一调用返回全 0）；③ 给刚释放的缓冲预置 777 毒值可证明该 dispatch 确实执行并写了输出（777 计数 0 / 零计数 512）⇒ 失败特征正是"绑定点被误跳"；④ 一次 reset 不足以修好整链（链内叶子算子每次反向都会销毁自己绑过的 dx/dw/db/dgamma/dbeta，镜像反复失效），**批处理模式同样错**（实测 `max_diff=3.26`，故 T16 的分批并不能规避）；⑤ 叶子算子单算子反向测试（`test_gpu_backward_tensor` 16/16）与 C2f 前向测试全绿，说明缺陷只在**长的、每次 dispatch 都分配/销毁缓冲**的链上暴露。**建议的最小修复（本任务不实施：`include/rhi/` 不在 Task 5 允许改动范围）**：镜像命中时先校验句柄仍有效（`glIsBuffer(handle)` 为假则不跳过），或在 `~gl_buffer`/显式销毁路径清空该句柄相关的镜像条目 —— 二者任一即可；修好后 `test_gpu_c2f` 的两个 GL 用例应转绿（它们已保持严格断言，可直接当验收门禁）。**在此之前不得依赖 GL 的链式 GPU 反向**（Task 6/7 若走 GL 必须端到端对拍，不能只看 `ok()`） | **独立项/需授权改 RHI（Task 6/7 开工前必须裁定）** |
+| Task 5 实施发现（计划保真） | 本节初稿 Step 3 后半段的 `sync_cpu_backward_cache_from_gpu` **内联实现作废**（旧副本）：真实实现由 Task 4 交付（含每轮前向重置判据 + 长度守卫，`cached_flows_` 赋值在子算子遍历之后）⇒ 已在本节 Step 3 标注并以源码为准；初稿 Step 1 的测试只覆盖 1 个用例（无反例实验、无 NaN 注入、无参数梯度回填断言），实际交付 3 个用例 + 反例实验（见本节 Step 1/4b） | 已完成（Task 5） |
+| Task 5 实施发现（形态裁定） | I3 的最终 sanitize **未新写 shader**：改用 `grad_input + 全零 GPU 张量`（`_elementwise_add` 加法 shader 自带 `isnan/isinf → 0`），全零加数按（元素数, 布局）缓存于成员 `gpu_sanitize_zero_`（只分配+上传一次、只被 bind 为输入故恒为零）。代价：一次加法 kernel、零下载、零新 shader；反例实验（临时移除 → DX12 注入用例红 `非有限=512` → 还原 → 绿 `非有限=0 零元素=512`）证明其必要性 | 已完成（Task 5） |
+| Task 5 实施发现（跨任务事实 3） | `C2fOperator::backward_gpu_tensor` **不做** `set_compute_device` 下发（计划初稿亦无）：因为该入口要求 `gpu_forward_valid_`（只由 `forward_device` 置真），而 `forward_device` 已对 `subs_`/`slice_op_`/`add_op_` 统一下发设备；本任务改为**逐级接力校验**兜底（`add_op_` 若因设备未下发走 CPU 分支，`relay_output_error` 会以 `invalid_argument` 点名阶段失败，而不是把 CPU 张量静默往下传）⇒ 与 Task 4 台账行"漏下发会出现前向干净回退、反向却照跑"同源，已封堵 | 已完成（Task 5） |
+| Task 5 实施发现（S7 回退门禁） | 本任务在扩展 `test_gpu_c2f` 时**保留了 Task 4 的 `sync + CPU backward` 回退门禁**（`sync_cpu_backward_cache_enables_cpu_backward` 与两轮用例仍绿）——即 GPU 反向可用后 `unavailable` 回退路径依旧被覆盖（对应 Task 4 台账"Task 5 落地 GPU 反向时须同时保留该回退门禁"） | 已完成（Task 5） |
+| Task 5 实施发现（`dag_trainer` 静默丢弃语义，与 Task 6 相关） | `src/AI/neural_network/training/dag_trainer.cpp:539-541` 在 `sync_cpu_backward_cache_from_gpu()` 返回 false 时 `print(_war) + continue`（静默丢弃该算子反向、上游梯度整段缺失而训练仍推进）。本任务实测表明同类"静默成功/静默丢弃"在 GL 侧会直接放大成错值训练（见上"GL 绑定镜像"行）⇒ **Task 6 应把该分支按 S7 口径改为显式失败或至少计数**（沿用 Task 4 台账行，此处补充"GL 缺陷会让静默丢弃更难发现"的动机） | **Task 6** |
 
 ---
 

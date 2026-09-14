@@ -779,6 +779,326 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
 }
 
 // ==============================================================================
+// GPU 反向：全 GPU 张量编排（CPU 版 backward 的镜像，spec S5/S7）
+//
+// 数据流（与上方的 CPU backward 逐段对应）：
+//   1. cv2 逆序 backward                : grad_output [B, out, H, W] → grad_cat [B, (n+2)h, H, W]
+//   2. `_channel_slice` 拆分            : grad_cat → grad_f[0..n+1]，各 [B, h, H, W]
+//   3. for i = n-1 … 0                  : bottleneck[i] 逆序 backward → g_res
+//                                          grad_f[i+1] += g_res（`_elementwise_add`）
+//                                          shortcut 时 grad_f[i+1] += grad_f[i+2]
+//   4. 回填 grad_cv1                    : grad_f[0]/grad_f[1] → [B, out_channels, H, W]
+//   5. cv1 逆序 backward                : grad_cv1 → grad_input [B, in_channels, H, W]
+//   6. 最终 sanitize（I3）              : 非有限值置 0（对应 CPU 版 sanitize_grad）
+//
+// 全程不出 GPU（零下载/零上传）；参数梯度仍由各子算子核内下载并累积到 Parameter
+// （Optimizer 持 Parameter* 的 CPU 契约，这是唯一必需且不可省的 CPU 边界）。
+// ==============================================================================
+
+mylib::result<gpu::GpuTensor> C2fOperator::sanitize_grad_gpu(const gpu::GpuTensor& g) {
+    auto& ctx = compute::compute_context::instance();
+    const size_t n = g.element_count();
+    if (n == 0 || !g.has_gpu_buffer()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "C2f GPU 反向: sanitize 输入无有效 GPU 缓冲");
+    }
+    // 全零加数按（元素数, 布局）缓存：只分配 + 上传一次。该缓冲只被 bind 为**输入**
+    // （descriptor binding 0/1），任何 dispatch 都不写它，故一次上传后恒为全零。
+    // 元素数/布局变化（B/H/W 变化）时重建。
+    if (!gpu_sanitize_zero_.has_gpu_buffer()
+        || gpu_sanitize_zero_.element_count() != n
+        || gpu_sanitize_zero_.layout() != g.layout()) {
+        if (!ctx.allocate_gpu_tensor(gpu_sanitize_zero_, n, g.layout())) {
+            gpu_sanitize_zero_ = gpu::GpuTensor();
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error,
+                "C2f GPU 反向: sanitize 全零缓冲分配失败: " + ctx.last_error());
+        }
+        gpu_sanitize_zero_.set_host(std::vector<float>(n, 0.0f), g.layout());
+        if (!ctx.upload_to_gpu(gpu_sanitize_zero_)) {
+            gpu_sanitize_zero_ = gpu::GpuTensor();
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "C2f GPU 反向: sanitize 全零缓冲上传失败");
+        }
+    }
+    // g + 0 的逐元素结果 == sanitize(g)（shader 内 isnan/isinf → 0），零下载、零新 shader
+    auto r = ElementwiseAddOperator::add_gpu(g, gpu_sanitize_zero_);
+    if (!r.ok()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            r.error(), "C2f GPU 反向: grad_input sanitize 失败: " + r.message());
+    }
+    return r;
+}
+
+mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
+    const gpu::GpuTensor& grad_output) {
+    auto& ctx = compute::compute_context::instance();
+    // 前置条件：GPU 上下文 + 编排原语 + 本轮 GPU 前向驻留（反向的唯一输入源）
+    if (!ctx.available() || !slice_op_ || !add_op_ || !gpu_forward_valid_) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "C2f GPU 反向不可用（缺 GPU 上下文 / 编排原语 / 本轮前向驻留）");
+    }
+    if (!grad_output.has_gpu_buffer() || grad_output.element_count() == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "C2f GPU 反向: grad_output 无有效 GPU 缓冲");
+    }
+    if (!grad_output.has_shape() || grad_output.shape().size() != 4) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "C2f GPU 反向: 梯度缺少 4D shape（无法解析 B/OC/H/W）");
+    }
+    const size_t B = grad_output.shape()[0];
+    const size_t H = grad_output.shape()[2];
+    const size_t W = grad_output.shape()[3];
+    const size_t h = out_channels_ / 2;   // hidden：setup 已校验 out_channels_ 为偶数
+    const size_t HW = H * W;
+    // 形状与算子契约交叉校验（错形梯度会静默产出体积/数值都不同的反向结果）
+    if (grad_output.shape()[1] != out_channels_) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "C2f GPU 反向: 梯度通道数与 out_channels 不匹配（"
+            + std::to_string(grad_output.shape()[1]) + " != " + std::to_string(out_channels_) + "）");
+    }
+    if (B == 0 || HW == 0 || h == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "C2f GPU 反向: 输入尺寸为 0");
+    }
+    if (grad_output.element_count() != B * out_channels_ * HW) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "C2f GPU 反向: 梯度元素数与其 4D shape 不一致");
+    }
+
+    // ── I2（与 forward_device 对称）：接力处校验子算子确实返回了 GPU 张量 ──
+    // backward_gpu_tensor 入口不过 gpu_enabled() 门（见 gpu_operator.h 的约定），若子算子内部
+    // 降级返回 CPU 结果而其 .gpu 为空，默默往下传只会让下一站报「无输入数据」这类
+    // 与真因（上一级静默降级）无关的错，故在此逐级校验并**点名阶段与序号**。
+    // 错误码取 invalid_argument：这是状态/契约问题，不是分配/调度失败。
+    // 返回空串 = 通过；否则为失败消息（统一走 mylib::result，不用断言/异常）。
+    auto relay_tensor_error = [](const gpu::GpuTensor& t, const std::string& stage) {
+        std::string e;
+        if (!t.has_gpu_buffer()) {
+            e = "C2f GPU 反向: " + stage + " 返回非 GPU 张量（子算子内部降级）";
+        }
+        return e;
+    };
+    // `_elementwise_add` 的 forward_multi_device 在「设备 != RHI」时走 CPU 分支并返回 CPU 结果；
+    // 那会让 grad_f 累加链静默断在 CPU 侧，故同级别校验其 ComputeOutput。
+    auto relay_output_error = [](const gpu::ComputeOutput& out, const std::string& stage) {
+        std::string e;
+        if (!out.has_gpu()) {
+            e = "C2f GPU 反向: " + stage + " 返回 CPU 结果（子算子内部降级）";
+        }
+        return e;
+    };
+
+    // ── 1. cv2 逆序 backward → grad_cat [B, (n+2)h, H, W] ──
+    gpu::GpuTensor g = grad_output.share_buffer();
+
+    {
+        size_t k = 0;
+        for (auto it = cv2_ops_.rbegin(); it != cv2_ops_.rend(); ++it, ++k) {
+            auto* gop = dynamic_cast<gpu::GpuOperator*>(it->get());
+            if (!gop) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::unavailable,
+                    "C2f GPU 反向: cv2 第 " + std::to_string(k) + " 级（" + (*it)->type()
+                    + "）不支持 GPU");
+            }
+            auto r = gop->backward_gpu_tensor(g);
+            if (!r.ok()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    r.error(), "C2f GPU 反向: cv2 第 " + std::to_string(k) + " 级（"
+                    + (*it)->type() + "）backward 失败: " + r.message());
+            }
+            if (auto e = relay_tensor_error(r.value(),
+                                            "cv2 第 " + std::to_string(k) + " 级（"
+                                                + (*it)->type() + "）");
+                !e.empty()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::invalid_argument, e);
+            }
+            g = r.value().share_buffer();
+        }
+    }
+    // grad_cat：通道维 = (n+2)h（'copy_into_gpu' 要求 src 带 4D shape，见下方拆分段）
+    const size_t cat_c = (n_ + 2) * h;
+    g.set_shape({B, cat_c, H, W});
+
+    // ── 2. 拆分 grad_cat 为 (n+2) 份 [B, h, H, W] ──
+    // copy_into_gpu 是**部分写**（区间外保留原值），此处 dst 为新分配缓冲、dst_off=0、
+    // 通道维恰为 h ⇒ 每段都铺满目标通道维，不存在「未覆盖通道保留未定义值」的风险。
+    std::vector<gpu::GpuTensor> grad_f(n_ + 2);
+    for (size_t i = 0; i < n_ + 2; ++i) {
+        if (!ctx.allocate_gpu_tensor(grad_f[i], B * h * HW, LayoutKind::image)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error,
+                "C2f GPU 反向: grad_f[" + std::to_string(i) + "] 分配失败: " + ctx.last_error());
+        }
+        grad_f[i].set_shape({B, h, H, W});
+        auto w = slice_op_->copy_into_gpu(g, grad_f[i], /*src_off=*/i * h, /*dst_off=*/0,
+                                          /*count=*/h, /*batch=*/B, /*hw=*/HW);
+        if (!w.ok()) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                w.error(), "C2f GPU 反向: grad 拆分第 " + std::to_string(i) + " 段失败: "
+                + w.message());
+        }
+    }
+
+    // ── 3. 逆序 bottleneck（shortcut 恒等分支梯度累加，与 CPU 版同构）──
+    // flows = [f0, f1, ..., f_{n+1}]；flows[i+2] = bottleneck[i](flows[i+1]) (+ flows[i+1])
+    // grad_f[i+2] 是 flows[i+2] 的总梯度（下游累积完成）；flows[i+1] 的梯度 =
+    // 经 bottleneck 路径的 g_res +（shortcut 时）恒等分支的 grad_f[i+2]
+    for (int i = static_cast<int>(n_) - 1; i >= 0; --i) {
+        const size_t ii = static_cast<size_t>(i);
+        gpu::GpuTensor g_out = grad_f[ii + 2].share_buffer();
+
+        // 经 bottleneck 路径反传（conv→bn→silu→conv→bn→silu 逆序）
+        gpu::GpuTensor g_res = g_out.share_buffer();
+        {
+            size_t k = 0;
+            for (auto it = bottleneck_ops_[ii].rbegin(); it != bottleneck_ops_[ii].rend();
+                 ++it, ++k) {
+                auto* gop = dynamic_cast<gpu::GpuOperator*>(it->get());
+                if (!gop) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::unavailable,
+                        "C2f GPU 反向: bottleneck[" + std::to_string(ii) + "] 第 "
+                        + std::to_string(k) + " 级（" + (*it)->type() + "）不支持 GPU");
+                }
+                auto r = gop->backward_gpu_tensor(g_res);
+                if (!r.ok()) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        r.error(), "C2f GPU 反向: bottleneck[" + std::to_string(ii) + "] 第 "
+                        + std::to_string(k) + " 级（" + (*it)->type() + "）backward 失败: "
+                        + r.message());
+                }
+                if (auto e = relay_tensor_error(
+                        r.value(), "bottleneck[" + std::to_string(ii) + "] 第 "
+                                       + std::to_string(k) + " 级（" + (*it)->type() + "）");
+                    !e.empty()) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::invalid_argument, e);
+                }
+                g_res = r.value().share_buffer();
+            }
+        }
+        g_res.set_shape({B, h, H, W});
+
+        // grad_f[i+1] += g_res（`_elementwise_add`：结果缓冲新分配，两输入均只被读）
+        {
+            std::vector<gpu::ComputeInput> add_in = {
+                gpu::ComputeInput::from_gpu(grad_f[ii + 1], LayoutKind::image),
+                gpu::ComputeInput::from_gpu(g_res, LayoutKind::image)
+            };
+            auto r = add_op_->forward_multi_device(add_in);
+            const std::string stage = "grad_f[" + std::to_string(ii + 1) + "] 累加 bottleneck 梯度";
+            if (!r.ok()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    r.error(), "C2f GPU 反向: " + stage + " 失败: " + r.message());
+            }
+            if (auto e = relay_output_error(r.value(), stage); !e.empty()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::invalid_argument, e);
+            }
+            grad_f[ii + 1] = r.value().gpu.share_buffer();
+            grad_f[ii + 1].set_shape({B, h, H, W});
+        }
+
+        // shortcut 恒等分支：flows[i+1] 的梯度还需累加 flows[i+2] 的梯度（即 g_out）
+        if (shortcut_) {
+            std::vector<gpu::ComputeInput> add_in = {
+                gpu::ComputeInput::from_gpu(grad_f[ii + 1], LayoutKind::image),
+                gpu::ComputeInput::from_gpu(g_out, LayoutKind::image)
+            };
+            auto r = add_op_->forward_multi_device(add_in);
+            const std::string stage = "grad_f[" + std::to_string(ii + 1) + "] 累加恒等分支梯度";
+            if (!r.ok()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    r.error(), "C2f GPU 反向: " + stage + " 失败: " + r.message());
+            }
+            if (auto e = relay_output_error(r.value(), stage); !e.empty()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::invalid_argument, e);
+            }
+            grad_f[ii + 1] = r.value().gpu.share_buffer();
+            grad_f[ii + 1].set_shape({B, h, H, W});
+        }
+    }
+
+    // ── 4. 合并 grad_f[0] / grad_f[1] → grad_cv1 [B, out_channels, H, W] ──
+    // 两次写入的通道区间 [0, h) 与 [h, 2h) 恰好铺满 C_dst = out_channels_ = 2h（同 cat 的约束）
+    gpu::GpuTensor grad_cv1;
+    if (!ctx.allocate_gpu_tensor(grad_cv1, B * out_channels_ * HW, LayoutKind::image)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "C2f GPU 反向: grad_cv1 分配失败: " + ctx.last_error());
+    }
+    grad_cv1.set_shape({B, out_channels_, H, W});
+    for (size_t i = 0; i < 2; ++i) {
+        auto w = slice_op_->copy_into_gpu(grad_f[i], grad_cv1, /*src_off=*/0, /*dst_off=*/i * h,
+                                          /*count=*/h, /*batch=*/B, /*hw=*/HW);
+        if (!w.ok()) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                w.error(), "C2f GPU 反向: grad_cv1 回填第 " + std::to_string(i) + " 段失败: "
+                + w.message());
+        }
+    }
+
+    // ── 5. cv1 逆序 backward → grad_input [B, in_channels, H, W] ──
+    gpu::GpuTensor gc = grad_cv1.share_buffer();
+    {
+        size_t k = 0;
+        for (auto it = cv1_ops_.rbegin(); it != cv1_ops_.rend(); ++it, ++k) {
+            auto* gop = dynamic_cast<gpu::GpuOperator*>(it->get());
+            if (!gop) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::unavailable,
+                    "C2f GPU 反向: cv1 第 " + std::to_string(k) + " 级（" + (*it)->type()
+                    + "）不支持 GPU");
+            }
+            auto r = gop->backward_gpu_tensor(gc);
+            if (!r.ok()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    r.error(), "C2f GPU 反向: cv1 第 " + std::to_string(k) + " 级（"
+                    + (*it)->type() + "）backward 失败: " + r.message());
+            }
+            if (auto e = relay_tensor_error(r.value(),
+                                            "cv1 第 " + std::to_string(k) + " 级（"
+                                                + (*it)->type() + "）");
+                !e.empty()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::invalid_argument, e);
+            }
+            gc = r.value().share_buffer();
+        }
+    }
+
+    // 形状/元素数守卫：grad_input 必须是 [B, in_channels, H, W]（上层据此解析维度）
+    if (gc.element_count() != B * in_channels_ * HW) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "C2f GPU 反向: grad_input 元素数 " + std::to_string(gc.element_count())
+            + " 与 [B, in_channels, H, W] = " + std::to_string(B * in_channels_ * HW)
+            + " 不一致");
+    }
+
+    // ── 6. 最终 sanitize（I3 硬要求）──
+    // 对应 CPU 版 backward 末尾的 sanitize_grad(g_cv1)：非有限值置 0。
+    // 必须在此补齐 —— `_elementwise_add` 只覆盖 add 累加点，而 grad_f[0]（只经
+    // `_channel_slice`）与 cv1 反向链的输出都不经 add。
+    auto sg = sanitize_grad_gpu(gc);
+    if (!sg.ok()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            sg.error(), "C2f GPU 反向: grad_input 最终 sanitize 失败: " + sg.message());
+    }
+    gpu::GpuTensor grad_input = sg.value().share_buffer();
+    grad_input.set_shape({B, in_channels_, H, W});
+    return mylib::result<gpu::GpuTensor>::success(std::move(grad_input));
+}
+
+// ==============================================================================
 // 回退 CPU backward 前惰性取回：下载驻留 f0..f_{n+1} + 遍历子算子重建 CPU 反向缓存
 //
 // **契约（C1）**：本函数必须被**每一轮** forward_device 之后重新调用一次，判据由

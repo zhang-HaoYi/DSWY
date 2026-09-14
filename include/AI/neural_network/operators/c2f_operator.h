@@ -19,6 +19,12 @@
 // - 输入契约（设备一致性）：GPU 数据优先、缺则本层自行上传一次，不因输入仍在 CPU 而整体回退
 // - 子链任一环节失败 → 整体 failure，由 DAG 回退 CPU forward
 // - 回退 CPU backward 前经 sync_cpu_backward_cache_from_gpu 取回驻留缓冲并重建子算子 CPU 缓存
+//
+// GPU 快路径（spec S5/S7）：backward_gpu_tensor 全 GPU 张量编排（CPU 版 backward 的镜像）：
+// cv2 逆序 → `_channel_slice` 拆分 grad_cat → 各 bottleneck 逆序 + `_elementwise_add` 累加
+// shortcut 恒等分支 → grad_f[0]/grad_f[1] 回填 grad_cv1 → cv1 逆序 → grad_input，全程不出 GPU；
+// 唯一必需的 CPU 边界是参数梯度（Optimizer 持 Parameter* 的契约）；返回前对 grad_input 做
+// 最终 sanitize（非有限值置 0）；任一环节失败 → failure，调用方回退 CPU backward
 
 #pragma once
 
@@ -69,10 +75,18 @@ public:
     // 并遍历真实子算子调 sync（各子算子从自身 GPU 输入缓存重建 CPU 反向缓存）
     bool sync_cpu_backward_cache_from_gpu() override;
 
-    // ⚠️ 本任务（Task 4，C2f GPU 前向）**不声明** backward_gpu_tensor —— 虚函数声明若无定义
-    // 会被 vtable 引用而触发 LNK2019。GPU 张量反向由 Task 5 交付，期间继承
-    // gpu::GpuOperator::backward_gpu_tensor 的默认实现（failure(unavailable)），
-    // 使调用方安全回退 CPU backward。
+    // ── GPU 张量反向（Task 5；对应 CPU 版 backward 的镜像）──
+    // grad_output 已在 GPU 上（[B, out_channels, H, W]）：cv2 逆序 → grad_cat 拆分 → 各 bottleneck
+    // 逆序 + shortcut 恒等分支累加 → grad_f[0]/grad_f[1] 回填 grad_cv1 → cv1 逆序 → grad_input。
+    // 全程不出 GPU（零下载/零上传；唯一的 CPU 边界是参数梯度，由各子算子核内下载并累积到
+    // Parameter —— Optimizer 持 Parameter* 的契约决定，不可省）。
+    // ⚠️ 本入口**不经过** gpu_enabled()/compute_device() 门（与 GpuOperator 的约定一致）：
+    // 只自检 ctx.available()、编排原语就绪与 gpu_forward_valid_（前向驻留是本层反向的唯一输入源）。
+    // ⚠️ 返回前对 grad_input 做**最终 sanitize**（非有限值置 0，对应 CPU 版 sanitize_grad）：
+    // Task 2 的 `_elementwise_add` 只覆盖 add 累加点，grad_f[0]（只经 _channel_slice）与 cv1
+    // 反向链的输出都不经 add，故必须在此补齐（见 plan Task 5 的 I3 硬要求）。
+    // 任一环节失败 → failure，由调用方回退 CPU backward（回退前经 sync_cpu_backward_cache_from_gpu）。
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(const gpu::GpuTensor& grad_output) override;
 
 private:
     // ─── 辅助函数 ───
@@ -90,6 +104,13 @@ private:
 
     // 梯度 NaN/inf 防护：将 NaN/inf 元素原地置 0，避免污染上游梯度
     static void sanitize_grad(Tensor& g);
+
+    // GPU 侧最终 sanitize（I3 硬要求）：语义等价于 sanitize_grad，但全程不出 GPU。
+    // 实现复用现成的 `_elementwise_add` 原语：其 GPU 加法 shader 自带非有限值防护
+    // （写出前 isnan/isinf 检查 → 置 0），故 `g + 全零张量` 的逐元素结果恰为 sanitize(g)
+    // —— 代价只有一次加法 kernel、零下载、零新 shader。
+    // 全零加数按（元素数, 布局）缓存于 gpu_sanitize_zero_（只被 bind 为**输入**，永不被写）。
+    mylib::result<gpu::GpuTensor> sanitize_grad_gpu(const gpu::GpuTensor& g);
 
     // ─── 结构参数 ───
     size_t in_channels_  = 0;
@@ -120,6 +141,7 @@ private:
     std::vector<gpu::ComputeOutput> gpu_flows_;       // f0..f_{n+1}，各 [B, hidden, H, W]
     gpu::ComputeOutput gpu_cat_;                      // cat 输出 [B, (n+2)*hidden, H, W]
     bool gpu_forward_valid_ = false;                  // GPU 前向是否成功（sync 的前置判据）
+    gpu::GpuTensor gpu_sanitize_zero_;                // 最终 sanitize 的全零加数（只读缓存，见 sanitize_grad_gpu）
 };
 
 } // namespace AI::neural_network::operators
