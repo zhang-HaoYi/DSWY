@@ -3,6 +3,7 @@
 #include "../resources.h"
 #include "../types.h"
 #include "gl_utils.h"
+#include "gl_bind_state.h"  // gl_bind_state_erase_handle（对象销毁时按句柄失效绑定镜像）
 #include "../../message/print.hpp"
 #include "glew_init.h"
 #include <memory>
@@ -47,6 +48,12 @@ namespace opengl {
                 unmap();
             }
             if (m_buffer_id != 0) {
+                // 镜像按句柄失效：glDeleteBuffers 会解除该缓冲在所有绑定点的绑定，
+                // 而句柄会被后续 glGenBuffers 复用；不清镜像会让复用同名的新缓冲在同一
+                // 绑定点上被 gl_bind_cached 误判为"已绑定"而跳过 bind ⇒ 静默错值。
+                // 注：池化缓冲归还池（延迟退役）时不走析构、句柄仍有效，无需清除；
+                // 仅真正 glDelete 的路径（池超限物理回收 / 池销毁 / 非池化析构）到达此处。
+                gl_bind_state_erase_handle(m_buffer_id);
                 glDeleteBuffers(1, &m_buffer_id);
                 print(MES::_log, "<OpenGL_Buffer> 销毁缓冲区: ID=" + std::to_string(m_buffer_id));
             }
@@ -263,6 +270,10 @@ namespace opengl {
 
         ~gl_texture() override {
             if (m_texture_id != 0) {
+                // 同 ~gl_buffer：glDeleteTextures 解除该纹理在所有纹理单元的绑定，
+                // 句柄（名字空间独立于 buffer/sampler）可能被后续 glGenTextures 复用，
+                // 故按句柄清除镜像全部条目，避免复用同名后误跳 bind。
+                gl_bind_state_erase_handle(m_texture_id);
                 glDeleteTextures(1, &m_texture_id);
                 print(MES::_log, "<OpenGL_Texture> 销毁纹理: ID=" + std::to_string(m_texture_id));
             }
@@ -399,6 +410,9 @@ namespace opengl {
 
         ~gl_sampler() override {
             if (m_sampler_id != 0) {
+                // 同 ~gl_buffer：glDeleteSamplers 解除该采样器在所有采样器单元的绑定，
+                // 句柄可能被后续 glGenSamplers 复用，故按句柄清除镜像条目。
+                gl_bind_state_erase_handle(m_sampler_id);
                 glDeleteSamplers(1, &m_sampler_id);
                 print(MES::_log, "<OpenGL_Sampler> 销毁采样器: ID=" + std::to_string(m_sampler_id));
             }

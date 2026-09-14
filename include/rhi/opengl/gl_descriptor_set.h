@@ -2,6 +2,7 @@
 
 #include "../descriptor_set.h"
 #include "gl_resources.h"
+#include "gl_bind_state.h"  // 绑定状态镜像（登记/失效分处 bind 与销毁两条路径，独立成头避免循环依赖）
 #include "gl_shader.h"
 #include "gl_utils.h"
 #include "../../message/print.hpp"
@@ -13,48 +14,9 @@
 namespace rhi {
 namespace opengl {
 
-    // ==================== GL 绑定状态镜像（后端内部缓存，不暴露上层接口） ====================
-    // GL 的绑定是上下文状态：glBindBufferBase/glBindTexture/glBindSampler/glBindImageTexture
-    // 的设置跨 dispatch 保留（glFinish 后仍有效）。维护一份"实际已绑定"的镜像表，
-    // 相同 (绑定点 → 句柄) 再次 bind 时直接跳过，减少每 dispatch 的重复驱动调用。
-    // 正确性保证：所有经由本后端发出的绑定都登记到镜像；仅当镜像中该绑定点已是同一
-    // 句柄时才跳过。GL 对象按句柄绑定，句柄不因缓冲内容变化而失效——池化缓冲被复用
-    // （代次变化）后绑定同一句柄仍指向正确对象，镜像无需按代次失效。
-    // 注意：上下文（重新）创建后必须调用 reset_gl_bind_state() 清空镜像，否则旧上下文
-    // 的句柄残留可能导致"该绑而未绑"的误跳。
-    enum gl_bind_kind : uint8_t {
-        gl_bind_kind_uniform_buffer = 0,  // GL_UNIFORM_BUFFER 绑定点
-        gl_bind_kind_storage_buffer = 1,  // GL_SHADER_STORAGE_BUFFER 绑定点
-        gl_bind_kind_texture        = 2,  // 纹理单元（key 额外编码 GL 纹理目标，2D/3D 同单元可并存）
-        gl_bind_kind_sampler        = 3,  // 采样器单元
-        gl_bind_kind_image          = 4,  // 图像单元（glBindImageTexture）
-    };
-
-    // 绑定状态镜像表（进程级单例；同一 GL 上下文内状态一致）
-    struct gl_bind_state {
-        // key = (kind << 56) | (detail << 32) | index；detail 用于编码纹理目标，其余为 0
-        std::unordered_map<uint64_t, GLuint> bound;
-        void reset() { bound.clear(); }
-    };
-
-    inline gl_bind_state g_gl_bind_state;
-
-    // 清空绑定镜像：GL 上下文（重新）创建后调用，防止旧上下文句柄残留导致误跳
-    inline void reset_gl_bind_state() {
-        g_gl_bind_state.reset();
-    }
-
-    // 查询并登记绑定：镜像命中（该绑定点已绑同一句柄）返回 true，调用方跳过真正的
-    // bind 调用；未命中则先登记镜像再返回 false，调用方执行 bind 后状态与镜像一致
-    inline bool gl_bind_cached(uint8_t kind, uint64_t index, GLuint handle) {
-        const uint64_t key = (uint64_t(kind) << 56) | index;
-        auto it = g_gl_bind_state.bound.find(key);
-        if (it != g_gl_bind_state.bound.end() && it->second == handle) {
-            return true;
-        }
-        g_gl_bind_state.bound[key] = handle;
-        return false;
-    }
+    // 绑定状态镜像（gl_bind_kind / gl_bind_state / g_gl_bind_state /
+    // reset_gl_bind_state / gl_bind_state_erase_handle / gl_bind_cached）
+    // 定义已移至 gl_bind_state.h，此处仅使用。
 
     class gl_descriptor_set_layout : public descriptor_set_layout {
     public:
