@@ -32,7 +32,7 @@ include/CV/
 │   └── hash_library.h/.cpp  # 素材库管理
 ├── algo/                    # 算法
 │   ├── felzenszwalb.h/.cpp  # Felzenszwalb 图像分割
-│   └── orb.h/.cpp           # ORB 特征检测与匹配
+│   └── orb.h/.cpp           # ORB 特征检测（OrbDetector）与匹配（BF/Good/FLANN）
 ├── gpu/                     # GPU 加速后端
 │   ├── compute_shaders.h    # Shader 源码
 │   ├── gpu_backend.h/.cpp   # GpuBackend 类
@@ -108,15 +108,46 @@ auto r = CV::scaling::cas_sharpen(img, 0.5f, 0.3f);   // CAS 锐化
 ```cpp
 #include "CV/algo/orb.h"
 
+// ── 推荐：OrbDetector 复用实例（内部复用 cv::ORB 与灰度缓冲，逐帧调用零重复构建） ──
 CV::algo::OrbConfig cfg;
 cfg.n_features = 500;
-cfg.nms_threshold = 4.0f;  // NMS 距离阈值
+cfg.fast_threshold = 10;      // 低纹理场景降低 FAST 阈值（默认 10）
+cfg.score_type = cv::ORB::HARRIS_SCORE;
+cfg.uniform_grid = true;      // 网格分桶均匀筛选，特征点不扎堆（默认开）
+cfg.uniform_grid_cell = 32;   // 网格尺寸（像素）
+// cfg.clahe_clip = 2.0f;     // >0 启用 CLAHE 预处理（低纹理增益，默认关闭）
+// cfg.enable_lsd = true;     // 启用 LSD 线特征（OpenCV 4.5.4+，默认关闭）
 
-auto r = CV::algo::orb_detect_and_compute(image, cfg);
-// r.value().key_points, r.value().descriptors, r.value().detected_count
+CV::algo::OrbDetector det(cfg);
+auto r = det.detect_and_compute(image);   // 第二参数 mask 默认空 = 全图有效
+// r.value().key_points / descriptors / detected_count
+// r.value().line_segments  // enable_lsd 时输出 (x1,y1,x2,y2)
 
-auto matches = CV::algo::orb_match_good(desc1, desc2, 0.75f);
+auto kps = det.detect(image);             // 仅关键点（不计算描述子）
+
+// ── 便捷自由函数（内部转发 OrbDetector，每次独立实例，原签名向后兼容） ──
+auto r2 = CV::algo::orb_detect_and_compute(image, cfg);
+auto r3 = CV::algo::orb_detect(image);
+
+// ── 匹配 ──
+auto m_bf    = CV::algo::orb_match(desc1, desc2);              // BFMatcher（Hamming + 交叉检查）
+auto m_good  = CV::algo::orb_match_good(desc1, desc2, 0.75f);  // KNN + Lowe ratio test
+auto m_flann = CV::algo::orb_match_flann(desc1, desc2);        // FLANN+LSH（要求 CV_8U，大规模特征更快）
 ```
+
+**OrbConfig 关键配置**：
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `fast_threshold` | 10 | FAST 角点阈值（原 20，面向低纹理调优） |
+| `score_type` | HARRIS_SCORE | 打分方式（HARRIS / FAST） |
+| `uniform_grid` / `uniform_grid_cell` | true / 32 | 网格分桶均匀筛选（桶内 response 降序 + 贪心 NMS），避免特征扎堆 |
+| `clahe_clip` / `clahe_tile` | 0 / 8 | `clahe_clip > 0` 启用 CLAHE 预处理 |
+| `enable_lsd` | false | LSD 线特征，结果写入 `OrbResult.line_segments` |
+| `nms_threshold` | 4.0f | 网格内 NMS 距离阈值（像素），<=0 禁用 |
+
+- `OrbDetector` 复用 `cv::ORB` 实例与灰度 Mat 缓冲；检出数量变化时才打印日志（逐帧调用不刷屏）
+- 大规模特征匹配优先 `orb_match_flann`（LSH 索引近似最近邻，KNN k=2 + Lowe ratio test），小规模用 `orb_match` / `orb_match_good`
 
 ### Interpolation（帧插值）
 

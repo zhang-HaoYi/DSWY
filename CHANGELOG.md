@@ -2,8 +2,24 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.22
-**更新日期**: 2026-09-13
+**最新版本**: 1.14.23
+**更新日期**: 2026-09-15
+
+---
+
+## [1.14.23] - 2026-09-15
+
+### ⚡ CV ORB 封装优化重构（OrbDetector 复用实例 + 均匀网格 + CLAHE/LSD + FLANN 匹配）
+
+- **新增 `OrbDetector` 类**（`include/CV/algo/orb.h` / `src/CV/algo/orb.cpp`）：内部复用 `cv::ORB` 实例与灰度 Mat 缓冲（`gray_buf_`），适合逐帧调用（避免每帧重建检测器）；构造函数接收 `OrbConfig`；类名驼峰、函数/变量蛇形
+- **`OrbConfig` 参数最大化穿透并面向低纹理 + 均匀遍布调优**：`fast_threshold` 默认 20→10；新增 `score_type`（`cv::ORB::ScoreType`，默认 HARRIS）；新增 `uniform_grid=true` / `uniform_grid_cell=32` 网格分桶均匀筛选（桶内 response 降序 + 贪心 NMS，替代原 O(K·M) 全局 NMS，特征点不扎堆）
+- **配置驱动可选功能（默认关闭零开销）**：`clahe_clip > 0` 启用 CLAHE 预处理（低纹理检出增益，`clahe_tile` 默认 8）；`enable_lsd=true` 启用 LSD 线特征检测（OpenCV 4.5.4+ 主库，仅输出线段不含描述子，`OrbResult` 新增 `line_segments` 字段 `std::vector<cv::Vec4f>`）
+- **遮罩穿透**：`detect_and_compute` / `detect` 新增 `mask` 参数（默认空 = `noArray`）
+- **新增 `orb_match_flann(desc1, desc2, ratio_thresh=0.75f)`**：FLANN + LSH 索引近似最近邻匹配（LshIndexParams 12/20/1，要求 CV_8U 描述子，KNN k=2 + Lowe ratio test），大规模特征时优于 BFMatcher
+- **日志去重**：`OrbDetector` 记录 `last_logged_count_`，仅检出数量变化时打印 `MES::_log`，避免逐帧刷盘
+- **向后兼容**：便捷自由函数（`orb_detect_and_compute` / `orb_detect` / `orb_match` / `orb_match_good`）保留原签名（cfg/mask 带默认值），内部转发 `OrbDetector`；`examples/大庚剑阵` 单参调用无需改动
+- **测试扩充**（`tests/cv/test_cv_orb.cpp`）：新增合成低纹理图基准（检出数、耗时、4x4 网格覆盖均匀性统计）、CLAHE+LSD 配置验证、三种匹配（BF/good/FLANN）一致性验证、复用实例 10 次调用稳定性验证；摄像头演示改用 `OrbDetector` 复用实例
+- ✅ **验证**：MSVC Release 编译通过；`test_cv_orb` 运行通过（默认配置稳定检出、BF=good=16、FLANN=15、复用实例 10 次结果稳定）；`examples/大庚剑阵` 编译通过无改动
 
 ---
 

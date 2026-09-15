@@ -2,25 +2,27 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.20
-**更新日期**: 2026-09-13
+**版本**: 1.14.23
+**更新日期**: 2026-09-15
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
 
-最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.20）。
+最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.23）。
 
-### 新增功能：配置驱动的模块化训练保存系统（2026-09-13）
+### CV ORB 封装优化重构（2026-09-15）
 
-`neural_network` 模块新增配置驱动的训练保存系统，支持：
+`CV::algo` ORB 封装重构为可复用检测器并全面增强，支持：
 
-- **多格式模型导出**：JSON / YAML / ONNX
-- **增强可视化**：损失曲线、准确率曲线、学习率曲线、混淆矩阵、PR 曲线、F1 曲线（YOLOv8 官方风格）
-- **训练指标收集**：混淆矩阵计算、PR/F1 曲线计算
-- **交互式训练程序**：`examples/yolov8_demo/train_yolov8.exe`
+- **`OrbDetector` 类**：内部复用 `cv::ORB` 实例与灰度缓冲（`gray_buf_`），适合逐帧调用；构造时传入 `OrbConfig`
+- **配置全面穿透**：`fast_threshold` 默认 20→10（低纹理调优）、新增 `score_type`（HARRIS/FAST）、`uniform_grid` 网格分桶均匀筛选（特征点不扎堆）
+- **可选功能（配置驱动，默认零开销）**：`clahe_clip > 0` 启用 CLAHE 预处理；`enable_lsd` 启用 LSD 线特征（`OrbResult.line_segments`）
+- **遮罩穿透**：`detect_and_compute` / `detect` 新增 `mask` 参数
+- **`orb_match_flann`**：FLANN + LSH 近似最近邻匹配（KNN + Lowe ratio test），大规模特征时优于 BF
+- **日志去重**：仅检出数量变化时打印，避免逐帧刷盘
 
-详细文档见 [docs/开发手册/ai/neural_network/10_training_inference.md](docs/开发手册/ai/neural_network/10_training_inference.md)。
+详细文档见 [docs/开发手册/cv/README.md](docs/开发手册/cv/README.md)。
 
 ## 快速开始
 
@@ -252,7 +254,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配、Felzenszwalb 图像分割、stb_image IO、相机采集（RgbCamera）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12） | STATIC | [开发手册](docs/开发手册/cv/) |
+| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、stb_image IO、相机采集（RgbCamera）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12） | STATIC | [开发手册](docs/开发手册/cv/) |
 
 ### 图形渲染模块
 
@@ -707,7 +709,7 @@ ctest -C Debug --test-dir build --output-on-failure
 | `tests/cv/test_cv_hash.cpp` | CV 图像哈希测试（4 组） |
 | `tests/cv/test_cv_interpolation.cpp` | CV 帧插值测试（3 组） |
 | `tests/cv/test_cv_algo.cpp` | CV 算法测试（2 组） |
-| `tests/cv/test_cv_orb.cpp` | CV ORB 特征检测实时演示 |
+| `tests/cv/test_cv_orb.cpp` | CV ORB 特征检测测试与实时演示（合成低纹理基准/网格均匀性/三种匹配/复用实例稳定性） |
 | `tests/cv/test_cv_io.cpp` | CV IO 测试（1 组） |
 | `tests/rhi/test_rhi.cpp` | RHI 核心测试 |
 | `tests/rhi/test_rhi_opengl.cpp` | OpenGL 后端测试 |
@@ -742,7 +744,9 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.14.27 (2026-09-04)
+**最新版本**: 1.14.23 (2026-09-15)
+
+**2026-09-15（CV ORB 封装优化重构）**：`include/CV/algo/orb.h` / `src/CV/algo/orb.cpp` 重构——新增 `OrbDetector` 复用实例类（内部复用 cv::ORB 与灰度缓冲，逐帧零重复构建）；`OrbConfig` 参数穿透与低纹理调优（fast_threshold 默认 10、score_type、uniform_grid 均匀网格筛选替代全局 NMS）；可选 CLAHE 预处理与 LSD 线特征（`OrbResult.line_segments`，默认关闭零开销）；detect/detect_and_compute 支持 mask；新增 `orb_match_flann`（FLANN+LSH 近似最近邻匹配）；日志去重避免逐帧刷盘；便捷自由函数保留原签名向后兼容。`tests/cv/test_cv_orb.cpp` 扩充合成低纹理基准、匹配一致性与复用实例稳定性验证；MSVC Release 编译通过、test_cv_orb 运行通过。
 
 **2026-09-12（大庚剑阵新增功能 + WindowUI 修复）**：大庚剑阵示例新增**炫彩剑阵**（RGB 流动彩虹灯效，黄金角分址 + 时间旋转）、**HSV 调色盘**（圆形色相环 + 正方形饱和度/明度方块，用户自定义剑阵颜色）；CMakeLists 新增 MSVC 运行时 DLL 构建后自动复制（vcruntime140.dll 等）；WindowUI 修复自绘标题栏随窗口 resize 未同步的问题（`scene::on_resize` + `window_context::set_size` 均更新标题栏 bounds）。
 
