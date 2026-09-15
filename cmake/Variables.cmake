@@ -197,7 +197,7 @@ set(MYLIB_MODULES_ADVANCED
     AI
     ai_network
     ai_network_gpu
-    CV_frame
+    CV
     cv_frame_gpu
     rhi
     rhi_dx12
