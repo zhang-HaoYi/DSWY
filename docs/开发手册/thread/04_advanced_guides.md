@@ -4,13 +4,13 @@
 
 ## 1. 与其他模块的集成
 
-### 1.1 CV_frame 图像哈希并行计算
+### 1.1 CV 图像哈希并行计算
 
 线程池在图像哈希模块中用于加速批量哈希计算和相似搜索：
 
 ```cpp
 #include "thread/thread.hpp"
-#include "CV_frame/image_hash/hash_algorithms.h"
+#include "CV/hash/hash_algorithms.h"
 
 using namespace thread;
 

@@ -2,8 +2,61 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.21
+**最新版本**: 1.14.22
 **更新日期**: 2026-09-13
+
+---
+
+## [1.14.22] - 2026-09-13
+
+### ✨ CV 模块全量重构（CV_frame → CV）
+
+**重构目标**：将 `CV_frame` 模块从 header-only + 命名混乱 + 裸指针状态重构为统一命名规范、头源分离、`result<T,E>` 错误处理、RAII 内存安全的规范化子库。
+
+#### 模块结构（13 个 Task）
+
+| 子模块 | 目录 | 说明 |
+|--------|------|------|
+| 入口 | `CV/cv.h` | 聚合所有子模块公共头文件 |
+| 错误码 | `CV/error.h` | `cv_error` 枚举（success=0 起始） |
+| Concepts | `CV/concepts/` | ReadableImage/ContiguousImage/GpuImage/CvMatAdapter |
+| Scaling | `CV/scaling/` | Lanczos 插值 + CAS 锐化 + 图像缩放（Mat 层 + Concept 泛型层） |
+| Interpolation | `CV/interpolation/` | 光流法帧插值 + 场景切换检测 |
+| Hash | `CV/hash/` | aHash/dHash/pHash/颜色直方图 + 数据库 CRUD + 素材库 |
+| GPU | `CV/gpu/` | RHI OpenGL/DX12 compute shader 后端 |
+| Camera | `CV/camera/` | CameraBase + RgbCamera（OpenCV VideoCapture） |
+| Capture | `CV/capture/` | ScreenCapture（DXGI Desktop Duplication）+ ComPtr RAII |
+| Algo | `CV/algo/` | Felzenszwalb 图像分割 + ORB 特征检测 |
+| IO | `CV/io/` | stb_image load/save |
+
+#### 关键变更
+
+- **命名规范**：类名 CamelCase（`GpuBackend`/`RgbCamera`/`ScreenCapture`）、函数 snake_case、成员 `m_` 前缀、命名空间 `CV::子模块`
+- **错误处理**：所有公共 API 返回 `mylib::result<T, cv_error>`，不抛异常
+- **双层 API**：Mat 层（.h 声明 + .cpp 实现）+ Concept 泛型层（template inline）
+- **头源分离**：所有非 trivial 函数从 header-only 拆为 .h + .cpp（含 659 行 screen_capture）
+- **内存安全**：裸 `new/delete` → `unique_ptr`（RgbCamera）；D3D11/COM 裸指针 → `ComPtr<T>` RAII（ScreenCapture）
+- **删除**：`include/CV_frame/` 整目录、`src/CV_frame/`、`src/cv_frame_gpu/`、`yolo/`、`stb_image_frame/`
+- **ORB 新增**：`CV::algo::orb_detect_and_compute`（含 NMS 后处理）、`orb_match`、`orb_match_good`（Lowe ratio test）
+- **大庚剑阵集成**：摄像头预览插入 ORB 特征检测标注（`drawKeypoints` 绿色关键点）
+
+#### 测试
+
+| 测试 | 用例数 | 结果 |
+|------|--------|------|
+| test_cv_scaling | 5 | ✅ PASSED |
+| test_cv_hash | 4 | ✅ PASSED |
+| test_cv_interpolation | 3 | ✅ PASSED |
+| test_cv_algo | 2 | ✅ PASSED |
+| test_cv_orb | 1（交互演示） | ✅ PASSED |
+| test_cv_io | 1 | ✅ PASSED |
+| **合计** | **16** | **100% PASS** |
+
+#### 文件变更统计
+
+- 新建：28 个文件（19 头文件 + 9 源文件 + 6 测试）
+- 删除：52 个文件（旧 CV_frame 整目录 + yolo + stb_image_frame + 旧测试）
+- 净减少：~7000 行（删除冗余 header-only + yolo 冗余代码）
 
 ---
 
@@ -17,7 +70,7 @@
 - **修复 label 默认不透明背景**（`include/UI/Window/control/model/label.h`）：`apply_theme_defaults` 把 `a==0` 透明哨兵回填为不透明主题背景色；现渲染前判定是否显式设置过背景，默认完全透明（`bg_color` 半透明文本 alpha 混合本就支持）
 - **canvas 默认不消费鼠标事件**（`include/UI/Window/control/canvas.h`）：canvas 是被动绘制面，避免整块画布吞掉点击遮挡同 scene 其他控件；交互需求仍走 `set_on_event` 自行消费
 - **标题栏按钮符号加宽**（—/□/× 线宽 2→3、尺寸加大）：GL 后端下 1~2px 图元因半像素对齐丢失（见反模式 23）
-- **examples/大庚剑阵 原生控件重做**：HUD 全部改用原生 label/button/slider/color_picker（手绘 overlay 层删除）；动画本体保留 canvas 模式 B（`sw_framebuffer`）；新增「摄像机」按钮——扫描设备（VideoCapture 0~5 探测）→ 设备列表 → `CV::RGB_Camera` 采集（线程池驱动）→ `image_popup` 实时预览（BGR→RGB）；CMake 新增 `mylib_CV_frame` 依赖
+- **examples/大庚剑阵 原生控件重做**：HUD 全部改用原生 label/button/slider/color_picker（手绘 overlay 层删除）；动画本体保留 canvas 模式 B（`sw_framebuffer`）；新增「摄像机」按钮——扫描设备（VideoCapture 0~5 探测）→ 设备列表 → `CV::RGB_Camera` 采集（线程池驱动）→ `image_popup` 实时预览（BGR→RGB）；CMake 新增 `mylib_CV` 依赖
 - **examples/大庚剑阵 摄像机扫描异步化**：设备扫描投递线程池后台执行，点击「摄像机」立即展开列表区域不阻塞 UI，主循环轮询完成标志并驱动「扫描中...」转圈动画；扫描结果缓存（`cam_devices` + 互斥保护），设备列表新增「刷新」按钮触发重新扫描
 - ✅ **验证**：示例编译通过、运行 5 秒无崩溃；控件点击/拖动/悬浮链路经合成事件诊断程序与真机验证
 

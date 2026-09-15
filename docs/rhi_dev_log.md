@@ -155,7 +155,7 @@
 | Step 6 | flush_batch_rhi 改造 | ✅ 完成 |
 | Step 7 | 字形纹理 RHI 化 | ✅ 完成 |
 | Step 8 | 纹理实现整合 | ✅ 完成 |
-| Step 9 | CV_frame GPU 后端重构 | ✅ 完成 |
+| Step 9 | CV GPU 后端重构 | ✅ 完成 |
 | Step 10 | 字形图集 + 公有头 GL 泄漏修复 | ✅ 完成 |
 
 ### 验收标准
@@ -164,8 +164,8 @@
 grep -r "#include.*GL/glew.h" include/UI/Window/backend/rhi/ → 无输出
 grep -rn "GLuint" include/UI/Window/backend/rhi/ → 无输出
 
-# CV_frame 公有头无后端具体头
-grep -rn "gl_context.h\|dx12_" include/CV_frame/ → 无输出
+# CV 公有头无后端具体头
+grep -rn "gl_context.h\|dx12_" include/CV/ → 无输出
 ```
 
 ### 双路径兼容策略

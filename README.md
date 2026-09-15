@@ -341,7 +341,7 @@ if (result.ok()) {
 
 | 依赖 | 用途 | 模块 |
 |------|------|------|
-| OpenCV | 图像处理 | CV_frame, adb |
+| OpenCV | 图像处理 | CV, adb |
 | whisper.cpp | 语音识别 | communication/whisper |
 
 ## 项目结构

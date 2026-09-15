@@ -7,7 +7,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 | 维度 | 状态 |
 |------|------|
 | 最新版本 | 1.14.21 (2026-09-13) |
-| 活跃开发 | **WindowUI 原生控件扩充 + 事件链路修复（1.14.21）**：① 新增 `control::color_picker`（HSV 色相环+SV 选色）与 `control::image_popup`（弹出式图片窗口，等比缩放+关闭按钮，实时帧整块上传）两个原生控件，注册进 scene 工厂；② **修复标题栏无条件吞左键 `mouse_button_up`**——带自绘标题栏窗口内所有按钮 `on_click` 失效的根因（滑块等 down/move 驱动控件不受影响），现仅标题栏实际参与交互时消费；③ 修复 label 默认不透明背景（透明哨兵 `a==0` 被主题回填）；canvas 改为默认不消费鼠标事件；标题栏符号加宽 3px 规避 GL 下 1px 图元半像素丢失；④ **examples/大庚剑阵 HUD 原生控件重做**：label/button/slider/color_picker 替代手绘 overlay，动画本体保留 canvas 模式 B；新增「摄像机」按钮 → 设备扫描 → `CV::RGB_Camera` 采集 → `image_popup` 实时预览（BGR→RGB），CMake 加链 `mylib_CV_frame`。验证：编译通过、运行无崩溃、控件交互真机验证 |
+| 活跃开发 | **WindowUI 原生控件扩充 + 事件链路修复（1.14.21）**：① 新增 `control::color_picker`（HSV 色相环+SV 选色）与 `control::image_popup`（弹出式图片窗口，等比缩放+关闭按钮，实时帧整块上传）两个原生控件，注册进 scene 工厂；② **修复标题栏无条件吞左键 `mouse_button_up`**——带自绘标题栏窗口内所有按钮 `on_click` 失效的根因（滑块等 down/move 驱动控件不受影响），现仅标题栏实际参与交互时消费；③ 修复 label 默认不透明背景（透明哨兵 `a==0` 被主题回填）；canvas 改为默认不消费鼠标事件；标题栏符号加宽 3px 规避 GL 下 1px 图元半像素丢失；④ **examples/大庚剑阵 HUD 原生控件重做**：label/button/slider/color_picker 替代手绘 overlay，动画本体保留 canvas 模式 B；新增「摄像机」按钮 → 设备扫描 → `CV::RGB_Camera` 采集 → `image_popup` 实时预览（BGR→RGB），CMake 加链 `mylib_CV`。验证：编译通过、运行无崩溃、控件交互真机验证 |
 | 搁置示例 | `my-cloud`（功能未完善，待底层稳定后恢复） |
 | 已知问题 | **GPU 多图大 batch 收敛差距待最终验证（1.14.15）**：梯度断链已修复，但多图大 batch 下 loss 仍有明显震荡，与 CPU 的绝对收敛差距需用全量 237 图验证（4 图样本方差大，任何方案都会震荡）；`conv2d_forward_dx.h:124/238` 与 `gl.h:248` 遗留 3 处 "ReLU6" 过时注释（代码已是普通 ReLU）；**DX12 批处理链路两处可考量（1.14.20 未改动，候选后续项）**：① `ensure_descriptor_set()` 位于 `dispatch()` 的 `try` 之外，任何构造期异常都会中断整个前向而非降级为 `result.error_message`；② 神经网络分支 DX12 全程未使用 `dx12_buffer_pool`（日志无 `<DX12_Buffer_Pool>`），与 GL 侧"池化 + 延迟退役"模型不对称——这是本次悬垂问题得以出现的结构性背景，缓冲生命周期目前依赖批 lambda 的 `shared_ptr` 快照保活，经 `unique_ptr` 绑定者仍须调用方自保。其余为既有问题：`test_theme_animation` 窗口动画 crash（未改动）、DX12 GLSL→HLSL 翻译器不完善（X3000，DX12 一律直接写 HLSL）、batch=8/16 显存容量超 8GB、缓冲池存储替换残留 ~40MB/轮、test_gpu_data_flow/test_yolov8 退出期 teardown 栈溢出为既有问题 |
 
@@ -89,7 +89,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - **RHI 描述符集修复**：gpu_dispatch.h 补齐 `create_and_bind_descriptor_set`，GPU dispatch 不再回退 CPU
 - **GPU 反向传播完整实现**：7 种 backward 着色器、dispatch 调用、CPU/GPU 基准测试
 - **YOLOv8 功能完善**：真实数据集训练、推理接口、GPU 后端
-- **CV_frame C++20 Concepts API**：ReadableImage/ContiguousImage concept、GpuImage 容器
+- **CV C++20 Concepts API**：ReadableImage/ContiguousImage concept、GpuImage 容器
 - **CV 图像哈希子模块**：4 种哈希算法、二进制持久化、并行搜索
 
 ### 通信 / 工具模块
@@ -171,8 +171,8 @@ ai-cli Training: HTTP请求 → training_task_manager → unified_trainer → AI
 | 音频 | `include/audio/audio_factory.h`, `include/audio/sdl2/sdl2_audio.h` |
 | Window UI | `include/UI/Window/core/animation.h`, `control/base.h`, `control/mixin/*.h`, `scene.h`, `control/model/console_output.h`, `control/model/tree_view.h` |
 | 终端 UI | `include/UI/Terminal/terminal_ui.h`, `canvas.h`, `control/text_input.h` |
-| CV 哈希 | `include/CV_frame/image_hash/image_hash.h`, `hash_database.h` |
-| CV Concepts | `include/CV_frame/concepts/image_concepts.h`, `cv_mat_adapter.h`, `gpu_image.h` |
+| CV 哈希 | `include/CV/hash/hash_types.h`, `hash_database.h` |
+| CV Concepts | `include/CV/concepts/image_concepts.h`, `cv_mat_adapter.h`, `gpu_image.h` |
 | Message Node | `include/message/node/http_transport.h`, `src/message/node/http_transport.cpp`, `include/network/core/multicast_discovery.hpp` |
 | Parser | `include/parser/parser_error.hpp`, `include/parser/core/text_stream.h`, `include/parser/html/dom_node.h`, `html_parser.h`, `js_bridge.h`, `serializer.h` |
 | Parser JS | `include/parser/html/js_bridge.h`, `include/parser/html/quickjs_ng_context.h`, `include/UI/Window/html/js_animation_bridge.h` |
