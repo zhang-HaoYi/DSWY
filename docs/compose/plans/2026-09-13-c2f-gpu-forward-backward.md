@@ -2970,6 +2970,111 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 
 ---
 
+## 接续任务（下一会话开工指引，按严重度排序）
+
+> **本节用途**：Task 1–7 已全部收官（C2f GPU 前向+反向、DAGTrainer 反向设备感知路径、静默回退可见化，版本 1.14.24），
+> 但实施过程中实测发现了一批**既有缺陷**与**未验项**。用户裁定「本轮结束并收尾，其余属意料之外的发现，记录台账」
+> ⇒ 本节把它们整理成**可直接开工的有序队列**。**开工前先读本节 + 对应台账行，并实测复核行号（本项目行号会漂移）。**
+>
+> **实测现状快照（2026-09-16 用户实跑 YOLOv8 训练，日志摘录）**：
+> ```
+> |WAR|<NN_GPU> [回退可见化] 算子=sppf 类别=backward_once: backward_gpu_tensor 失败 → 既有路径 累计=1
+>                            原因=算子无 GPU 张量反向实现
+> |WAR|<NN_GPU> [回退可见化] 算子=sppf 类别=backward_once: run_gpu_backward 失败 → 精确 CPU backward 累计=1
+>                            原因=GPU backward 路径不可用
+> |INF|Epoch 0/100 | batch 1/120 | loss 25.766251 (box=0.971325 cls=1.432319 dfl=11.843435) | lr=0.001000 | 16.8s
+> |WAR|<NN_GPU> [回退可见化] … sppf … 累计=2      ← 2 的幂次提示，符合设计
+> |INF|Epoch 0/100 | batch 2/120 | loss 24.316130 (box=0.924067 cls=1.458039 dfl=11.104403) | lr=0.001000 | 9.8s
+> ```
+> **可读出三件事**：① 可见化按设计工作（首次 + 2 的幂累计；SPPF 的两种回退原因**各自独立计数**）；
+> ② **除 SPPF 外没有其它回退告警** ⇒ conv2d / batch_norm / silu / c2f 的 GPU 路径在这条链上确实生效；
+> ③ 训练仍是「**只有 DETECT 头在学**」的形态（loss 在降但受限）—— 根因见 **P0**。
+
+### P0 —— `Optimizer::add_parameters` 的清空语义（最严重：训练不完整 + 使 loss 门禁失效）
+
+- **症状**：loss 会下降（看似正常），但**除拓扑序末位算子外，全部参数不被更新**。YOLOv8 上即 backbone/neck 全不学习、只有 DETECT 头在拟合 ⇒ 精度天花板极低。
+- **根因**：`src/AI/neural_network/training/optimizer.cpp:20-22` 的 `add_parameters` 首行即 `params_.clear(); state_.clear();`，而 `src/AI/neural_network/training/dag_trainer.cpp:301-302` **在算子上循环调用**它 ⇒ 每次调用都清掉上一次的登记。
+- **实证**：`test_gpu_training_e2e`（dense→relu）50 轮 loss **逐位不变**；fan-out 图末端为无参 `cat1` 时 4 轮逐位不变，**换成带参 `c3` 后 loss 才真的动**（0.377253→0.185498）。
+- **连带影响（门禁设计的硬约束）**：任何**上游**参数梯度错误（含 X1 类少累加）都无法通过 loss 轨迹观测 ⇒ **loss 对拍不能作为「反向数值正确」的判据**，只能作「前向 / 末端反向被改坏」的粗筛。
+- **修法方向**：`DAGTrainer` 在循环外聚合全部算子参数后**一次** `add_parameters`（首选，语义最保守）；或给 `Optimizer` 增加 append 语义（`add_parameters` 不清空 + 另加 `reset_parameters`）。**动前先 `grep -rn "add_parameters" src include tests` 确认没有其它调用方依赖「清空」语义。**
+- **验收判据**：`test_gpu_training_e2e` 的 loss 必须真的随轮次变化（不再是 50 轮逐位不变）；`test_dag_trainer` 全绿；**重新记录训练基线**。
+- **风险**：⚠️ **会移动全部训练基线**（历史 loss 数值/收敛阈值失效）⇒ 需用户知情授权，并同步更新 CONTEXT/README 里引用的 loss 数值。**建议单列任务开工。**
+
+### P1 —— Concat 全 GPU 输入的前向静默错值（静默错值，触发面随 GPU 化扩大）
+
+- **症状**：当 concat 的**全部输入都在 GPU** 时走 shader 路径 ⇒ 输出**静默错误**（不是回退、不报错、无可见化告警）。
+- **根因**：`include/AI/neural_network/gpu/shaders/concat_shader.h:74` 的 `uint src = row * uint(prefix) + col;`（代理判定应为 `row * suffix + col`）；且 `prefix > 1` 时其「按输入连续分块」的写模型与 CPU 版 `[o][c][s]` 布局不一致（输出实际写成 `[i][o][d][s]`）。**同文件 DX12 HLSL 侧（约 `:156`）需一并核对。**
+- **实证**：`[1,4,6,6]×2`、dim=1、全 GPU 输入 ⇒ `has_gpu(shader)=1`、长度对（`n_gpu=288`），但 **`max_diff=105`**（`[36]` 期望 36 实得 1）。
+- **为何没被发现**：既有 `test_gpu_concat_layout` 的输入**恒用 `from_cpu`** ⇒ 恒走算子内部 CPU 回退（日志打 `(CPU fallback)`）⇒ **该分支从未被覆盖**。
+- **修法方向**：修 shader 索引与写模型（先按 CPU 版语义推导正确映射，再改 GLSL/HLSL 两处）+ 补「**全 GPU 输入**」对拍用例（**修复前必须先红**）。
+- **验收判据**：新用例修复前红、修复后绿；`test_gpu_concat_layout` 全绿；YOLOv8 GPU 训练数值变化需复核。
+- **风险/依赖**：会改变 GPU 训练数值 ⇒ 与 **P0** 都会移动数值基线 ⇒ **P0 先修**，两者一起规划一次基线刷新。
+
+### P2 —— BatchNorm 训练态 GPU 前向不清自身 CPU 反向缓存（静默错值：第 2 个 batch 起）
+
+- **症状**：连续两个 batch 时，第 2 个 batch 的 CPU 反向沿用**上一个 batch 的 x̂ / inv_std / 统计量** ⇒ 静默错误梯度；是当前「多 batch 训练收敛差距」的头号嫌疑。
+- **根因**：`src/AI/neural_network/operators/batch_norm_operator.cpp:471` 的 GPU 前向只置 `gpu_bwd_buffers_valid_ = true`，**不清** `cached_xhat_`/`cached_inv_std_`/`cached_batch_mean_`/`cached_batch_var_`；而 `sync_cpu_backward_cache_from_gpu()` 与 `backward()` 的惰性入口都以「`cached_xhat_` 非空」为早退判据 ⇒ **退化为一次性闩锁**（契约见 `## Rules` 的「每轮前向重置」条；正例对照 `conv2d_operator.cpp:649-661`、`silu_operator.cpp:156-168`）。
+- **实证**：单独 BN 两轮不同输入 `GPU forward→sync→CPU backward` 与 CPU 参考对拍 `max_diff` 由 **1.19e-07 → 0.608**；`test_gpu_c2f` 两轮用例若把第 2 轮输入换成不同 seed，与参考组差 **0.787**（正向输出仍对拍 1.5e-06 ⇒ 缺陷在回退反向侧）。
+- **修法方向**：训练态 `forward_gpu_impl` 在 dispatch 成功后清空上述四个 CPU 缓存（与 conv2d/silu 既有契约一致）。
+- **验收判据**：新增「同一实例连续两轮**不同输入** forward→sync→backward」用例 + 反例实验（注释掉重置 ⇒ 应恰只有该用例红）；修好后把 `test_gpu_c2f` 两轮用例的第 2 轮输入换成不同 seed（获得输入域的静默陈旧门禁）。
+- **风险**：低（只加清空，不动数值路径其它部分）。
+
+### P3 —— 池化反向整体坏（静默全零梯度；当前生产不可达，但只差一行配置）
+
+- **症状**：GPU 前向之后的 **CPU 反向返回全零梯度且报 success**；**GPU 反向派发 0 个工作组**同样静默返回全零 dX；AvgPool 另有整数除零。
+- **根因**：`cached_input_`/`cached_max_indices_`/`out_h_`/`out_w_` **只在 CPU 前向写入**（`pooling_operator.cpp:402-403`、`:651-652` 等），GPU 前向一概不写；`backward_gpu_impl`（`:585-590`）把为 0 的 `out_h_`/`out_w_` 传给 `maxpool_backward_gpu_impl`（`:196`）⇒ 0 工作组（合法空操作、被报成功）。
+- **可达性**：当前生产链不可达（SPPF 用 `(k,1,k/2)`，而 `gpu_kernel_supported`（`:540-542`）只认 `(2,2,0)`；AvgPool 只在测试里实例化），但**无参数的 `max_pool2d` 项会反序列化为默认 `(2,2,0)`** ⇒ 差一行配置。
+- **修法方向**：`MaxPoolOperator::forward_device` 的 GPU 成功分支清 `cached_input_`/`cached_max_indices_`、并由 `gpu_in_h_`/`gpu_in_w_` 设 `out_h_`/`out_w_`；`AvgPoolOperator::forward_device` 同办；并把 CPU 反向的门收紧为「`cached_input_` 与 `cached_max_indices_` 都非空」。
+- **验收判据**：`test_gpu_pooling_backward`（当前 GL 上已红/崩：maxpool 2x2 报 1 failure、avgpool 2x2 整数除零崩溃）转绿；`test_gpu_pooling` 保持 4/4。
+- **依赖**：**P4 的前置**（SPPF GPU 化必须先有可用的池化 GPU 核）。
+
+### P4 —— SPPF 的 GPU 前向是死代码 + `test_gpu_sppf` 挂在聚合上却红
+
+- **症状**：SPPF 的 `forward_device` 永远无法成功 ⇒ 生产链上**每轮静默回退 CPU 前向**（用户实跑日志已见证反向侧的同类回落）。
+- **根因**：SPPF 内部 MaxPool 按 `(kernel_size, stride=1, padding=kernel_size/2)` 构造（`sppf_operator.cpp:156/160/164`），而 `MaxPoolOperator::gpu_kernel_supported` 仅当 `k=2 && s=2 && p=0` 为真（`pooling_operator.cpp:540-542`）；且 MaxPool 在冷实例上拿不到 `from_gpu` 输入的 H/W，其 CPU 回退又要求 `in.has_cpu()`。⇒ 1.14.17 记录的「SPPF 整链 GPU 驻留前向」里程碑在实践中是死代码（**CONTEXT 已由本轮更正**）。
+- **连带**：`test_gpu_sppf`（三个失败同源：`SPPF GPU: mp1 失败: MaxPool GPU 回退缺少 CPU 输入`）已被用户的 CV 提交卷入版本库（`fd907a88`），现**挂在 `tests/ai/CMakeLists.txt` 的 `test_ai` 聚合上（`:617`）、状态 1 PASSED / 3 FAILED**。
+- **处置二选一**（Task 7 口径已明确：**不得**把它当作新引入的回归）：① **修 P3 的池化 GPU 段**让 SPPF 真能上 GPU ⇒ 该测试转绿（推荐，顺带让 SPPF 里程碑名副其实）；② 从 `test_ai` 聚合摘除并显式标注「依赖池化 GPU 修复」。
+- **顺手核实**：`test_gpu_sppf_conflict` 已在 `tests/ai/CMakeLists.txt:316-330` 定义、`:591` 列入聚合，开工时确认它可构建/可跑（它带 `USE_GLFW`）。
+
+### P5 —— I1：RHI 绑定镜像的 8 处绕过路径（潜伏，一旦交叉即静默错值）
+
+- **症状**：`include/rhi/opengl/gl_bind_state.h:22-23` 自述的不变式「所有经由本后端发出的绑定都登记到镜像」被 **8 处裸 bind** 违反（完整清单与判据见 `## 遗留项` 的 I1 行与 CONTEXT「已知问题」）⇒ 镜像与实际状态脱节 ⇒ 同族静默错值（该绑定点为空或为别的对象）。
+- **为何现在不发作**：AI compute 链全走 `descriptor_set`/`gl_bind_cached`；`texture`/`sampler` kind 的镜像条目为空；8 处里**唯一与 compute 共享 key 空间**的 `gl_multi_gpu.h:322-328` 是**全仓零调用者的死代码**。
+- **触发条件（写清以免误判为无害）**：任何让「GPU 张量/纹理走 texture 路径」或「启用旧 compute pipeline」的新代码都会踩 ⇒ **定时炸弹，不是已消缺陷**；「测试全绿」只证明当前调用图未交叉。
+- **修法方向**：unbind 时向镜像登记「未绑定」（handle 传 0）；隐式单元的 `upload_data`/`readback_pixels`/`generate_mipmaps` 进出一律 `reset_gl_bind_state()`；`gl_command.h:198/213` 与 `gl_multi_gpu.h` 两方法改走 `gl_bind_cached`；可考虑给镜像加 **context epoch**（多上下文并发会互相污染）。
+- **验收判据**：改后跑 **GL 侧全量回归**（受影响子系统的全量目标 + `test_all_gpu --opengl`），不能只跑触发目标。
+- **授权**：用户已授权「**增强与缺点填补**」性质的 RHI 改动（**不得**做破坏性重写或接口重构）；若需动公共头（如 `descriptor_set.h`）⇒ **先回报再动**。
+
+### P6 —— 链接缺口：`test_inference` / `test_yolov8_train`（纯构建面，造成覆盖空洞）
+
+- **症状**：`LNK2001 __imp_glewIsSupported` / `__imp_glGetIntegerv` + `LNK1120`（符号来自 1.14.19 起在库内的 `src/AI/neural_network/compute/compute_context_vram.cpp`）。
+- **根因/范围**：`mylib_ai_neural_network` 含 GPU 专属 TU 引 GLEW，而这两个目标（与已修的 `test_operators`/`test_dag_trainer`/`test_trainer`/`test_yolov8_loss` 同族）**未链** `$<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>`。
+- **影响**：`InferenceEngine::forward`（Task 7 的埋点处之一）**没有可运行回归目标**。
+- **修法**：二者各补一行链接（范式照 `tests/ai/neural_network/CMakeLists.txt` 已修的目标）。**建议同时做根治评估**：让 `mylib_ai_neural_network` 自身传递 GLEW 依赖（否则每新增一个纯 CPU 测试目标都要记得补）。
+- **验收判据**：两目标可构建并跑通（记录基线数值）。
+
+### P7 —— 其余小项（低风险，可顺手）
+
+1. **测试夹具缺惰性注册**：`test_operators`（4 个失败）与 `test_trainer`（0/2）的用例**从不调用 `ensure_built_in_registered()`** ⇒ `create`/`create_sub` 失败后访问 `.value()` 抛 `Bad optional access`。修法：用例开头统一调用该入口（`builtin_registry.cpp:45`），并在断言前先查 `ok()`。
+2. **`test_dag_trainer` 退出期 `0xC0000005`**（用例全过）：既有 teardown 问题 ⇒ **不得以 exit code 单独判红/绿**（已记 `## Rules`）。
+3. **GLSL uniform 命名迁移**：`concat`/`dfl_decode`/`sort`/`batchnorm`/`layernorm` 的 forward shaders 仍是旧命名（约定 = `push_constant_1_N`）。⚠️ **注意**：`concat` 另有 **P1** 的独立错值缺陷，**不要**与这条命名迁移混为一谈。
+4. **`dag_trainer.cpp` 的静默丢弃**：`sync_cpu_backward_cache_from_gpu()` 返回 false 时 `print(_war) + continue`（丢弃该算子整个反向）。本轮已给它加了计数（`gpu_path_telemetry`），但语义仍是「静默继续」⇒ 可评估改为显式失败或计入训练结果。
+5. **`_channel_slice`/`_elementwise_add` 未进 CONTEXT「关键文件」索引**：本轮文档同步刻意未动该表（它是精选索引）⇒ 需要时再补。
+
+### 开工顺序建议（一次只跑一个实现代理）
+
+```
+P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7
+```
+
+- **P0 必须最先**：它决定「训练是否真的在学」，且会让所有 loss 基线移动；在它修好之前，任何基于 loss 的验收都不可信。
+- **P1 紧随**：静默错值，且与 P0 都会移动数值基线 ⇒ 一起规划一次基线刷新更省事。
+- **P2 / P3 属「静默错值」家族**，**P4 依赖 P3**。
+- **P5（RHI）与 P6 / P7 相对独立**，可穿插。
+- 每项开工时：**先实测复核本节行号与 file:line**（行号会漂移）→ **先写能变红的用例** → **反例实验取证** → **按明确路径提交**（禁止 `-A`/目录级）→ **实现若偏离计划须在同一次提交里回写计划**。
+
+---
+
 ## 计划自检
 
 **1. Spec 覆盖**
