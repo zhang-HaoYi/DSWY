@@ -77,6 +77,12 @@ Tensor TensorRouter::get_as_cpu(const std::string& name) const {
     return empty;
 }
 
+void TensorRouter::erase_cpu(const std::string& name) {
+    // 只删 CPU 侧：compute 侧（可能持权威 GPU 值 / cpu 字段）保持不动
+    // ⇒ has() 仍为真（它是 `tensors_ || compute_outputs_`），get_as_cpu() 不再命中残留旧值。
+    tensors_.erase(name);
+}
+
 void TensorRouter::clear() {
     tensors_.clear();
     compute_outputs_.clear();

@@ -49,6 +49,8 @@
 #include "debug/test.hpp"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/registry/builtin_registry.h"
+#include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/runtime/tensor_router.h"
 #include "AI/neural_network/operators/c2f_operator.h"
 #include "AI/neural_network/gpu/gpu_operator.h"
 #include "AI/neural_network/basic/parameter.h"
@@ -1447,6 +1449,150 @@ DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_backward_in_channels_neq_out_matches_cpu_
     DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
     DEBUG_EXPECT_GT(p.max_param_grad_abs, 0.0f);
     DEBUG_EXPECT_TRUE(p.param_max_diff_vs_cpu < k_diff_threshold);
+}
+
+// ── 用例 18（Task 6 / S6，自动化确定性断言）：新原语已注册 + C2f 声明支持 GPU 快路径 ──
+// 动机：Task 6 把 `GpuOperator::backward_gpu_tensor` 接进 DAGTrainer 反向路径，该路径的
+// 两个前置条件必须成立，否则整条新路径是**死代码**且无任何征兆：
+//   ① 新原语（`_channel_slice` / `_elementwise_add`）必须已注册 —— C2f 的 GPU 反向编排
+//      经 CompositeOperator::create_sub 按类型名构造它们，未注册则整链失败并静默回退 CPU；
+//   ② C2f 必须声明 supports_gpu() —— DAGTrainer 的分流门 `use_gpu && op->supports_gpu()`。
+// 另问：`backward_gpu_tensor` 默认实现返回 unavailable，故 C2f 若漏 override 也会静默回退。
+// 说明：本用例只做「注册 + 能力声明」的确定性断言（不需 GPU 设备，恒可执行、不算真空绿）；
+//      设备感知反向路径的**端到端**证据另由 plan Task 7 Step 3（dispatch 计数/耗时）承担。
+DEBUG_TEST_F(gpu_c2f_fixture, internal_ops_registered_and_c2f_gpu_capable) {
+    // ① 新原语已注册（配置驱动：可由 config 按类型引用）
+    DEBUG_EXPECT_TRUE(registry::OperatorRegistry::is_registered("_channel_slice"));
+    DEBUG_EXPECT_TRUE(registry::OperatorRegistry::is_registered("_elementwise_add"));
+    DEBUG_EXPECT_TRUE(registry::OperatorRegistry::is_registered("c2f"));
+
+    // ② C2f 声明支持 GPU 快路径，且**参与**设备感知接口（DAGTrainer 新路径经
+    //    `dynamic_cast<gpu::GpuOperator*>` 进入 ⇒ 该 cast 失败则整条新路径不可达且无征兆）。
+    //    基类默认的 `backward_gpu_tensor` 返回 unavailable，故「C2f 是否真的 override 了它」
+    //    无法用类型断言证明 —— 那一点由用例 9 的数值对拍 + `has_gpu_buffer` 断言覆盖。
+    auto created = registry::OperatorRegistry::create("c2f");
+    DEBUG_EXPECT_TRUE(created.ok());
+    if (!created.ok()) return;
+    DEBUG_EXPECT_TRUE(created.value() != nullptr);
+    if (!created.value()) return;
+    DEBUG_EXPECT_TRUE(created.value()->supports_gpu());
+    DEBUG_EXPECT_TRUE(dynamic_cast<gpu::GpuOperator*>(created.value().get()) != nullptr);
+
+    // 两个新原语同样声明支持 GPU（C2f 的 GPU 前/反向编排都经它们下发）
+    auto sl = registry::OperatorRegistry::create("_channel_slice");
+    DEBUG_EXPECT_TRUE(sl.ok());
+    if (sl.ok()) DEBUG_EXPECT_TRUE(sl.value()->supports_gpu());
+
+    auto ea = registry::OperatorRegistry::create("_elementwise_add");
+    DEBUG_EXPECT_TRUE(ea.ok());
+    if (ea.ok()) DEBUG_EXPECT_TRUE(ea.value()->supports_gpu());
+}
+
+// ── 用例 19（复审 X1 回归门禁）：TensorRouter「单一权威」语义 —— GPU 权威写回后 CPU 侧旧值必须失效 ──
+//
+// 动机（X1，静默梯度丢失）：`TensorRouter::get_as_cpu()` 的取数顺序是「先 CPU map（`size()>0`
+// 即原样返回）、CPU 侧缺失才用 compute 侧（下载 GPU / 取 cpu 字段）」（`tensor_router.cpp:50-78`）。
+// 而 DAGTrainer 新的 GPU 常驻反向路径写上游梯度时**只写 compute 侧**（`store_compute`），CPU 侧若
+// 有更早的写入（同名字此前被 CPU 路径算子消费过）就会残留旧值并在后续 `get_as_cpu` 中**优先命中**
+// ⇒ 读到少累加的值 ⇒ 静默丢梯度（不报错、不崩溃）。
+// 可达形态（`res/yaml/yolov8.yaml` + 反向降序循环）：name「6」同时被 node7（conv2d，有
+// `backward_gpu_tensor` override ⇒ 新 GPU 块成功）与 node11（Concat，多输入 ⇒ 走既有 CPU 路径）
+// 消费；降序循环使 node11 先跑（写 CPU 侧）、node7 后跑（只写 compute 侧），随后 node6 自身读
+// `get_as_cpu("6")` 命中的是 CPU 侧旧值 ⇒ conv 贡献的 dX 被静默丢弃。name「4」「15」同理。
+//
+// 修复（单一权威原则）：任一时刻同一名字**只能有一个权威副本** —— GPU 权威写回必须同时让 CPU 侧
+// 失效（生产出口：`dag_trainer.cpp` 反向循环内的 `store_gpu_authoritative` lambda = `store_compute`
+// + `TensorRouter::erase_cpu`，三处写回点共用，无法只做一半）；CPU 写回则保持现状
+// （`store` + `store_compute(cpu_result)` 权威标记，权威天然在 CPU 侧）。
+//
+// 断言设计：
+//   ① 对照组（纯 CPU 路径不得被改坏）：仅 `store()` 时 `get_as_cpu` 必须原样返回 CPU 值；
+//   ② X1 场景（**生产写回序**）：`store(A)` 之后 `store_compute(gpu_result(gpu_B))` + `erase_cpu()`，
+//      `get_as_cpu` 必须返回 **B**（权威在 compute 侧）—— 即 node6 读自己侧梯度必须拿到含 conv 贡献的合并值；
+//   ③ 失效不得改坏 `has()`：`has()` 必须仍为真（compute 侧条目仍在）—— 反向下游多处以 `has()` 为门，
+//      误报缺失会让整段反向被静默跳过；`get()` 只查 CPU map，故失效后为空（下游必须用 `get_as_cpu`）；
+//      重复失效幂等、不影响 compute 侧取值；
+//   ④ 判别力留档（**本轮修复前变红的那条断言的反面**）：故意**不失效**时 `get_as_cpu` 仍返回 CPU 侧
+//      残留旧值 —— 这正是修复前三处写回点的后果（修复前的那次运行输出
+//      `vs 残留 CPU 旧值 A max_diff=0`，见本轮报告的两阶段原始输出）。保留该断言把「为什么必须在
+//      写回点失效」变成可执行证据：若日后把 `get_as_cpu` 改成优先 compute 侧（= 改既有方法语义），
+//      本断言会变红，强制走 review 并同步更新本注释与 `erase_cpu` 的文档。
+//
+// 说明：本用例是**语义层**门禁（不需要 C2f/DAG，只用 `TensorRouter` + GL 夹具的上传/下载）；
+//      X1 的具体 DAG 形态由该语义保证覆盖：三处 GPU 写回点全部落在同一不变式之下。
+DEBUG_TEST_F(gpu_c2f_fixture, tensor_router_single_authority_after_gpu_writeback) {
+    auto& ctx = compute::compute_context::instance();
+    DEBUG_EXPECT_TRUE(ctx.available());
+    if (!ctx.available()) return;
+
+    // 全限定：`using namespace AI::neural_network;` 下 `runtime` 存在同名歧义
+    AI::neural_network::runtime::TensorRouter router;
+
+    // A = CPU 路径先写入的旧梯度；B = GPU 路径写回的新梯度（逐元素不同、非零）
+    Tensor cpu_A({static_cast<size_t>(4)}, {1.5f, 2.5f, 3.5f, 4.5f});
+    Tensor cpu_B({static_cast<size_t>(4)}, {10.25f, 20.5f, 30.75f, 41.0f});
+    DEBUG_EXPECT_EQ(cpu_A.size(), static_cast<size_t>(4));
+    DEBUG_EXPECT_EQ(cpu_B.size(), static_cast<size_t>(4));
+
+    gpu::GpuTensor gpu_B;
+    DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(gpu_B, cpu_B.size(), LayoutKind::image));
+    gpu_B.set_host(cpu_B.values(), LayoutKind::image);
+    gpu_B.set_shape(cpu_B.shape());
+    DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(gpu_B));
+    DEBUG_EXPECT_TRUE(gpu_B.has_gpu_buffer());
+
+    // ① 对照组：纯 CPU 路径（只有 store）→ get_as_cpu 必须原样返回 A
+    router.store("n", cpu_A);
+    const tensor_diff d_cpu = diff_tensors(router.get_as_cpu("n"), cpu_A);
+    DEBUG_EXPECT_TRUE(d_cpu.ok);                              // 尺寸一致且非空（比较有效）
+    DEBUG_EXPECT_EQ(d_cpu.n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(d_cpu.max_diff < k_diff_threshold);      // 纯 CPU 路径逐位不变
+    DEBUG_EXPECT_GT(d_cpu.max_abs_a, 0.0f);                    // 防空零假绿
+
+    // ② X1 场景（生产写回序）：CPU 写在前（Concat/node11）→ GPU 权威写回在后（conv2d/node7）
+    router.store_compute("n", gpu::ComputeOutput::gpu_result(gpu_B, LayoutKind::image));
+    router.erase_cpu("n");                                     // ← X1 修复动作（生产同款，缺它即静默丢梯度）
+    DEBUG_EXPECT_TRUE(router.has("n"));                        // compute 侧条目仍在 ⇒ has 仍为真
+    DEBUG_EXPECT_TRUE(router.has_compute("n"));
+    DEBUG_EXPECT_FALSE(router.get("n").size() > 0);            // get() 只查 CPU 侧 ⇒ 失效后为空
+    DEBUG_EXPECT_TRUE(router.get_compute("n").has_gpu());      // 失效不得动 compute 侧权威值
+
+    const Tensor after = router.get_as_cpu("n");
+    const tensor_diff d_gpu   = diff_tensors(after, cpu_B);    // 期望：权威值 = B
+    const tensor_diff d_stale = diff_tensors(after, cpu_A);    // 诊断：与旧值 A 的差（修复前为 0 ⇒ 拿错）
+    std::cout << "[TensorRouter 单一权威] GPU 权威写回后 get_as_cpu: n=" << after.size()
+              << " 非有限=" << d_gpu.n_nonfinite
+              << " 最大绝对=" << d_gpu.max_abs_a
+              << " vs GPU 权威值 B max_diff=" << d_gpu.max_diff
+              << " | vs 残留 CPU 旧值 A max_diff=" << d_stale.max_diff
+              << " has=" << (router.has("n") ? 1 : 0)
+              << std::endl;
+
+    DEBUG_EXPECT_TRUE(d_gpu.ok);
+    DEBUG_EXPECT_EQ(d_gpu.n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(d_gpu.max_diff < k_diff_threshold);      // ← 修复前红（无失效时 == A：max_diff = 36.5）
+    DEBUG_EXPECT_GT(d_gpu.max_abs_a, 0.0f);                    // 防全零假绿
+
+    // ③ 重复失效幂等 + compute 侧取值不受影响
+    router.erase_cpu("n");
+    const tensor_diff d_again = diff_tensors(router.get_as_cpu("n"), cpu_B);
+    DEBUG_EXPECT_TRUE(d_again.ok);
+    DEBUG_EXPECT_TRUE(d_again.max_diff < k_diff_threshold);
+    DEBUG_EXPECT_TRUE(router.has("n"));
+
+    // ④ 判别力留档：故意**不失效** ⇒ get_as_cpu 命中 CPU 侧残留值（= X1 症状；本轮修复前的实测行为）
+    router.store("stale", cpu_A);
+    router.store_compute("stale", gpu::ComputeOutput::gpu_result(gpu_B, LayoutKind::image));
+    const tensor_diff d_kept = diff_tensors(router.get_as_cpu("stale"), cpu_A);
+    const tensor_diff d_lost = diff_tensors(router.get_as_cpu("stale"), cpu_B);
+    std::cout << "[TensorRouter 单一权威] 不失效对照: vs CPU 残留 A max_diff=" << d_kept.max_diff
+              << " vs GPU 值 B max_diff=" << d_lost.max_diff
+              << "（前者必须为 0 ⇒ 取数顺序确为 CPU 优先，故写回点必须自行失效）"
+              << std::endl;
+    DEBUG_EXPECT_TRUE(d_kept.ok);
+    DEBUG_EXPECT_TRUE(d_kept.max_diff < k_diff_threshold);
+    DEBUG_EXPECT_GT(d_lost.max_diff, k_diff_threshold);
+    DEBUG_EXPECT_TRUE(router.has("stale"));
 }
 
 int main(int argc, char** argv) {

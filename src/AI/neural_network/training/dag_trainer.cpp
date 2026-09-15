@@ -31,6 +31,10 @@
 #include "AI/neural_network/data/detect_dataset.h"
 // GPU 算子基类：用于 dynamic_cast 下发计算设备（gpu::GpuOperator）
 #include "AI/neural_network/gpu/gpu_operator.h"
+// Task 6（S6）反向设备感知路径：
+// - gpu_operator.h 同款包含（已在上一行存在；#pragma once ⇒ 重复包含无害，与 plan Task 6 Step 1 一致）
+// - elementwise_add_operator.h：提供 ElementwiseAddOperator::add_gpu（GPU 侧梯度累加助手）
+#include "AI/neural_network/operators/elementwise_add_operator.h"
 #include "message/print.hpp"
 #include "AI/neural_network/data/batch_visualizer.h"
 #include "AI/neural_network/registry/dataset_registry.h"
@@ -491,11 +495,138 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 ctx.dispatcher()->begin_batch();
             }
         }
+
+        // ── GPU 权威写回的唯一出口（X1 修复）──
+        // 原因：`TensorRouter::get_as_cpu()` 的取数顺序是「先 CPU map（size()>0 即返回）、缺失才用
+        // compute 侧（下载 GPU / 取 cpu 字段）」。而本反向循环的 GPU 常驻路径**只写 compute 侧**；
+        // 同一个上游名字若早先被 CPU 路径算子写过（yolov8 里 name「6」被 Concat(node11，多输入⇒CPU)
+        // 与 conv2d(node7，有 backward_gpu_tensor⇒GPU) 先后消费，反向降序使 CPU 写在前），CPU 侧
+        // 就残留旧值并在后续 `get_as_cpu` 中**优先命中** ⇒ 少累加、静默丢梯度（不报错、不崩溃）。
+        // 故「以 GPU 为权威写回」必须同时让 CPU 侧失效：`erase_cpu` 只删 CPU 条目，compute 侧（权威
+        // GPU 值）不动 ⇒ `has()`（= tensors_ || compute_outputs_）保持为真，反向路径的 has() 门不受影响。
+        // 收进单一 lambda 的用意：`store_compute` 与 `erase_cpu` 是**成对不变量**，三处写回点无法只做一半
+        // （此前 X1 正是"只写一半"的形态：写回点遗漏失效 ⇒ 语义无声退化为"读到旧值"）。
+        // CPU 写回路径（下方 `store(...)` + `store_compute(cpu_result(...))`）不经过本出口：权威天然回到 CPU 侧。
+        auto store_gpu_authoritative = [&](const std::string& name,
+                                           const gpu::ComputeOutput& co) {
+            dag_state_->grad_router.store_compute(name, co);
+            dag_state_->grad_router.erase_cpu(name);
+        };
+
         for (int oi = static_cast<int>(operators.size()) - 1; oi >= 0; --oi) {
             const std::string& op_name = dag_state_->dag->operator_names[oi];
             auto& op = operators[oi];
             if (!dag_state_->grad_router.has(op_name)) continue;
-            const Tensor& grad_in = dag_state_->grad_router.get(op_name);
+
+            // ── GPU 常驻反向路径（Task 6 / S6「DAGTrainer 反向设备感知路径」）──
+            // 设备一致性契约：GPU 算子假设前/后层都是 GPU —— 上游梯度优先复用 GPU 数据（零传输），
+            // GPU 侧缺失时本层自行从 CPU 侧上传一次；两侧皆无 ⇒ 本层无梯度需求，落到下方既有 CPU
+            // 路径（不静默 continue、不报错）。输出侧以 store_compute 把 dX 写回上游，使反向链
+            // 保持 GPU 驻留（梯度不出 GPU）。
+            // use_gpu == false 时整段不执行 ⇒ 纯 CPU 训练行为与改动前逐位一致（见 D2 不变性证明：
+            // get_as_cpu 第一步即查 CPU map、有则直接返回，而 use_gpu==false 时 compute 侧恒空）。
+            //
+            // 位置：必须在下面 `grad_in` 取值**之前**（否则新路径会先把 GPU 侧梯度下载一次，违背
+            //       最少传输）、在 has() 门**之后**、在既有 run_gpu_backward 分支（"算完下载回 CPU"
+            //       的旧形态）之前 —— 优先"不出 GPU"的新形态，失败再落到旧形态。
+            // ⚠️ deps 必须在**本块内**自行声明：既有 `deps` 的声明位于本插入点之后（run_gpu_backward
+            //    分支前），直接引用会 C2065；故此处命名 deps_g 以区分。
+            auto deps_g = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+            if (use_gpu && deps_g.size() == 1 && op->supports_gpu()) {
+                if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                    auto& ctx = compute::compute_context::instance();
+                    gpu::GpuTensor g_grad;
+                    bool have_grad = false;
+
+                    // ① 设备一致性（复用）：上游梯度已在 GPU 上 → 零传输共享
+                    if (ctx.available() && dag_state_->grad_router.has_compute(op_name)) {
+                        const auto& co = dag_state_->grad_router.get_compute(op_name);
+                        if (co.has_gpu()) {
+                            g_grad = co.gpu.share_buffer();
+                            have_grad = true;
+                        }
+                    }
+                    // ② 设备一致性（自上传）：GPU 侧无 → 本层自行从 CPU 侧上传一次
+                    if (!have_grad && ctx.available() && dag_state_->grad_router.has(op_name)) {
+                        const Tensor& g_cpu = dag_state_->grad_router.get(op_name);
+                        if (g_cpu.size() > 0 && g_cpu.ndim() > 0 &&
+                            ctx.allocate_gpu_tensor(g_grad, g_cpu.size(), LayoutKind::image)) {
+                            g_grad.set_host(g_cpu.values(), LayoutKind::image);
+                            g_grad.set_shape(g_cpu.shape());
+                            have_grad = ctx.upload_to_gpu(g_grad);
+                        }
+                    }
+                    // ③ 两侧皆无（have_grad 仍为 false）⇒ 落到下方既有路径，不 continue、不报错
+
+                    if (have_grad) {
+                        auto gb = gop->backward_gpu_tensor(g_grad);
+                        if (gb.ok()) {
+                            auto gpu_dx = gb.value();
+                            const std::string& upstream_name = deps_g[0];
+
+                            // 上游累加（反向是**累加**语义：一个名字可被多条路径消费），按设备方向三态：
+                            //  ① 上游已有 GPU 梯度 → 在 GPU 上累加（零传输）
+                            //  ② 上游只有 CPU 侧梯度 → 本层上传后累加（保持"GPU 算子传出 GPU 数据"）
+                            //  ③ 上游两侧皆无 → 首次写入（既有梯度存在时**绝不覆盖**，见下）
+                            //
+                            // ⚠️ 三态写回**全部是 GPU 权威写回**（走 `store_gpu_authoritative`：写
+                            //    compute 侧 + 让 CPU 侧失效）。漏掉失效 = X1（见该 lambda 上方说明）。
+                            bool accumulated = false;
+                            if (dag_state_->grad_router.has_compute(upstream_name) &&
+                                dag_state_->grad_router.get_compute(upstream_name).has_gpu()) {
+                                const auto& prev = dag_state_->grad_router.get_compute(upstream_name);
+                                auto sum = operators::ElementwiseAddOperator::add_gpu(prev.gpu, gpu_dx);
+                                if (sum.ok()) {
+                                    store_gpu_authoritative(upstream_name,
+                                        gpu::ComputeOutput::gpu_result(sum.value(), prev.layout));
+                                    accumulated = true;
+                                }
+                            }
+                            if (!accumulated && dag_state_->grad_router.has(upstream_name)) {
+                                // CPU 优先取值（get_as_cpu 第一步查 CPU map、缺失才从 GPU 取回一次）
+                                const Tensor up_cpu = dag_state_->grad_router.get_as_cpu(upstream_name);
+                                gpu::GpuTensor up_gpu;
+                                if (up_cpu.size() > 0 && up_cpu.ndim() > 0 &&
+                                    ctx.allocate_gpu_tensor(up_gpu, up_cpu.size(), LayoutKind::image)) {
+                                    up_gpu.set_host(up_cpu.values(), LayoutKind::image);
+                                    up_gpu.set_shape(up_cpu.shape());
+                                    if (ctx.upload_to_gpu(up_gpu)) {
+                                        auto sum = operators::ElementwiseAddOperator::add_gpu(up_gpu, gpu_dx);
+                                        if (sum.ok()) {
+                                            store_gpu_authoritative(upstream_name,
+                                                gpu::ComputeOutput::gpu_result(sum.value(), LayoutKind::image));
+                                            accumulated = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!accumulated) {
+                                // ③ 首次写入：**仅当**该名字两侧皆无梯度时才写。
+                                //    has() 为真而 ①/② 均失败（分配/上传/累加失败）说明已有梯度存在 ——
+                                //    此时直接 store_compute 会把既有梯度**覆盖**掉（= 静默少累加），
+                                //    故保留旧值 + 告警，绝不用新值覆盖。
+                                if (!dag_state_->grad_router.has(upstream_name)) {
+                                    // 首次写入 ⇒ CPU 侧本无条目，erase_cpu 为幂等空操作；仍走同一出口，
+                                    // 使"每个 GPU 权威写回点都失效 CPU 侧"这一不变量无例外。
+                                    store_gpu_authoritative(upstream_name,
+                                        gpu::ComputeOutput::gpu_result(gpu_dx, LayoutKind::image));
+                                } else {
+                                    print(MES::_war, "DAGTrainer: " + upstream_name +
+                                          " GPU 梯度累加失败（既有梯度保留，本层贡献未合并）");
+                                }
+                            }
+                            continue;   // GPU 路径成功 → 跳过下方既有 CPU 路径（含旧 run_gpu_backward 通道）
+                        }
+                    }
+                    // GPU 路径不可用/失败 → 落到下方既有路径（含既有 run_gpu_backward 通道）
+                }
+            }
+
+            // CPU 侧取值：CPU 优先，CPU 侧无则自行从 GPU 侧取回一次（get_as_cpu）。
+            // 值语义（非引用）：get_as_cpu 可能返回下载得到的临时张量。
+            // D2 契约：`has()` 同时覆盖两侧而 `get()` 只查 CPU map ⇒ store_compute 之后
+            // has 为真而 get 返回空张量（静默错值），故此处必须用 get_as_cpu。
+            const Tensor grad_in = dag_state_->grad_router.get_as_cpu(op_name);
 
             // 反向策略：优先 GPU backward（根因修复后可用且不崩），失败回退精确 CPU。
             // 根因说明：原先 conv/silu 的 GPU forward 不填充自身 CPU 反向缓存
@@ -516,12 +647,30 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         if (deps.size() == 1) {
                             const std::string& upstream_name = deps[0];
                             if (dag_state_->grad_router.has(upstream_name)) {
-                                auto add_r = dag_state_->grad_router.get(upstream_name).add(grad_input);
+                                // D2 契约：CPU 优先取值、CPU 侧无则从 GPU 取回一次
+                                auto add_r = dag_state_->grad_router.get_as_cpu(upstream_name).add(grad_input);
                                 if (add_r.ok()) {
                                     dag_state_->grad_router.store(upstream_name, add_r.value());
+                                    // D2「权威标记」：一个上游名字的梯度可能被 GPU 算子与 CPU 算子
+                                    // 同时累加（yolov8 head 区的 Concat/C2f 混合即此结构）。CPU 侧
+                                    // store 只写 CPU map，compute 侧的旧 GPU 值仍在 ⇒ 后续 GPU 算子
+                                    // 读该上游会命中 has_gpu() 分支、拿到不含本次 CPU 贡献的旧值
+                                    // ⇒ 少累加。故写 CPU 的同时把同一张量标为 compute 侧权威值
+                                    // （后续 GPU 读取走"从 CPU 上传后累加"的分支，得到正确合并值）。
+                                    // use_gpu == false 时不执行 ⇒ 纯 CPU 训练逐位不变。
+                                    if (use_gpu) {
+                                        dag_state_->grad_router.store_compute(
+                                            upstream_name,
+                                            gpu::ComputeOutput::cpu_result(add_r.value()));
+                                    }
                                 }
                             } else {
                                 dag_state_->grad_router.store(upstream_name, grad_input);
+                                if (use_gpu) {
+                                    dag_state_->grad_router.store_compute(
+                                        upstream_name,
+                                        gpu::ComputeOutput::cpu_result(grad_input));
+                                }
                             }
                         }
                         continue;
@@ -553,12 +702,24 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             for (size_t pi = 0; pi < n_parts; ++pi) {
                 const std::string& upstream_name = deps[pi];
                 if (dag_state_->grad_router.has(upstream_name)) {
-                    auto add_r = dag_state_->grad_router.get(upstream_name).add(multi_bwd.value()[pi]);
+                    // D2 契约：CPU 优先取值、CPU 侧无则从 GPU 取回一次
+                    auto add_r = dag_state_->grad_router.get_as_cpu(upstream_name).add(multi_bwd.value()[pi]);
                     if (add_r.ok()) {
                         dag_state_->grad_router.store(upstream_name, add_r.value());
+                        // D2「权威标记」：同上方 GPU backward 成功路径的说明
+                        if (use_gpu) {
+                            dag_state_->grad_router.store_compute(
+                                upstream_name,
+                                gpu::ComputeOutput::cpu_result(add_r.value()));
+                        }
                     }
                 } else {
                     dag_state_->grad_router.store(upstream_name, multi_bwd.value()[pi]);
+                    if (use_gpu) {
+                        dag_state_->grad_router.store_compute(
+                            upstream_name,
+                            gpu::ComputeOutput::cpu_result(multi_bwd.value()[pi]));
+                    }
                 }
             }
         }

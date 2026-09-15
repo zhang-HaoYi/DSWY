@@ -2471,16 +2471,111 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 
 **Covers:** S6, S7
 
-**Files:**
-- Modify: `src/AI/neural_network/training/dag_trainer.cpp`（`backward_once`，约 486-574 行）
+**状态：✅ 完成（含一轮 fail → fix 复审）。** 最终实测：`test_gpu_c2f` **20/20 PASSED / exit 0**（0 个 `[跳过]`）、
+`test_dag_trainer` 5/5（纯 CPU，退出期 `0xC0000005` 为既有析构问题）、`test_yolov8_loss` 15/15、
+`test_gpu_training_e2e` 通过（`0.247555 → 0.00450787`，与文档基线逐位相同）。
+**关键运行时证据（GL benchmark A/B，2026-09-15 实测）**：**GPU 真实 dispatch `11190 → 20910`（+87%）** ⇒ 新的
+GPU 常驻反向路径**确实被走到**（非静默回退）；同一测量中 **CPU 30 轮 loss `22.8506 → 14.2169` 与改动前逐位相同**
+⇒ **CPU 路径零回归**。
+审查过程：规格审查首轮判定 **fail**（抓到阻塞缺陷 **X1**：GPU 权威写回只写 compute 侧 ⇒ `get_as_cpu` 命中 CPU 侧
+残留旧值 ⇒ 静默丢梯度），修复后复审 **pass**（见下方实施实况第 2/3 条）。
+
+**Files（最终）:**
+- Modify: `src/AI/neural_network/training/dag_trainer.cpp`（`backward_once`，实测 `:499-730`：新增 GPU 常驻反向块 + 3 处 CPU 取值点改 `get_as_cpu` + 4 处权威标记 + 单出口 `store_gpu_authoritative`）
+- Modify: `include/AI/neural_network/runtime/tensor_router.h`（`:39`）与 `src/AI/neural_network/runtime/tensor_router.cpp`（`:80-84`）—— **X1 修复**：新增 `erase_cpu()`，**仅加接口**，不改既有 `store`/`get`/`has`/`store_compute`/`get_as_cpu` 语义
+- Test: `tests/ai/neural_network/test_gpu_c2f.cpp`（用例 18 = 计划 Step 4 的注册/能力断言；用例 19 = X1 的「单一权威」门禁，套件 18 → **20**）
+- Build: `tests/ai/neural_network/CMakeLists.txt`（**补 3 处既有链接缺口**：`test_dag_trainer`/`test_trainer`/`test_yolov8_loss`，与 `test_operators` 同族，自 670280bd 起无法构建 ⇒ 不补则回归根本跑不了）
+- Doc: 本节
 
 **Interfaces:**
 - Consumes: `gpu::GpuOperator::backward_gpu_tensor`（Task 3）、`operators::ElementwiseAddOperator::add_gpu`（Task 2）、`runtime::TensorRouter::store_compute/get_compute/has_compute`（已存在）
 - Produces: 反向循环中的 GPU 常驻梯度路径；**`use_gpu == false` 时行为与改动前逐字节一致**
 
-> **改动策略（严格遵守「CPU 路径一行不改」）**：新增分支**插在既有 `const Tensor& grad_in = dag_state_->grad_router.get(op_name);`（第 498 行）之前**，成功即 `continue`，失败则原样落到下方既有代码。既有第 494-574 行**一行都不修改**。因此 `use_gpu == false` 的训练路径完全不受影响。
+> **实施修正·D2（2026-09-15 pre-flight 实测裁定）：原文「既有 494-574 一行不改」作废，改为按「设备一致性契约」补全 CPU 侧取值点。**
+>
+> **为什么原策略不可行（实测证据）**：`TensorRouter::has()`（`tensor_router.cpp:28-30`）是
+> `tensors_.count(name) || compute_outputs_.count(name)` —— **同时覆盖两侧**；而 `get()`（`:10-17`）
+> **只查 `tensors_`**，未命中即返回 `static const Tensor empty`。于是新路径 `store_compute(upstream)` 之后：
+> `has(upstream)` 为**真**、`get(upstream)` 返回**空张量**。下游任何走 CPU backward 的层
+> （多输入算子 Concat/Detect、`backward_gpu_tensor` 失败的层）会拿空梯度继续算（既不跳过也不报错）
+> ⇒ **静默错值**（与台账「`sync_cpu_backward_cache_from_gpu` 返回 false 时静默丢弃」同族）。
+>
+> **设备一致性契约（用户 2026-09-15 明确，本任务按此实现）**：
+> - **GPU 算子**（`use_gpu && op->supports_gpu()` 且本层走 GPU 路径）：假设前/后层都是 GPU。读上游梯度
+>   **优先取 GPU 数据**（`has_compute` + `get_compute().has_gpu()`）；GPU 侧无则**自行**从 CPU 侧上传
+>   一次（`has` + `get`）；**两侧皆无 ⇒ 本层无梯度需求，落到下方既有 CPU 路径**（不静默 `continue`、不报错）。
+>   输出 GPU 数据（`store_compute`）。
+> - **CPU 算子**（含 GPU 失败后的回退路径 —— 回退后**视自身为 CPU 算子**）：读上游梯度**优先取 CPU 数据**
+>   （`get`）；CPU 侧无则**自行**从 GPU 侧取回一次（`get_as_cpu`，`tensor_router.cpp:50-78` 已实现
+>   「CPU 优先 → 有 GPU 数据则下载」，当前**全仓零调用者**）；两侧皆无 ⇒ 无梯度需求（同上方语义）。
+>   输出 CPU 数据（`store`）。
+>
+> ⇒ 本任务**必须**修改既有的 CPU 侧取值点（**3 处**，机械替换为「CPU 优先、缺失则从 GPU 取回」）：
+> 1. `:498`：`const Tensor& grad_in = dag_state_->grad_router.get(op_name);`
+>    → `const Tensor grad_in = dag_state_->grad_router.get_as_cpu(op_name);`（值语义）
+> 2. `:518-525`（既有 GPU backward 成功后的上游累加）：`grad_router.get(upstream_name)` → `get_as_cpu(upstream_name)`
+> 3. `:555-562`（CPU backward 之后的上游累加）：同上
+>
+> `has(upstream_name)` / `has(op_name)` 的判定**无需改**：它已同时覆盖两侧，语义正是「该名字是否有梯度」。
+>
+> **`use_gpu == false` 行为不变性证明**：`get_as_cpu` 的第一步就是查 `tensors_` 并直接返回（`:52-55`），
+> 而 `use_gpu == false` 时 `compute_outputs_` 恒空（无任何 `store_compute` 调用）⇒ 三个取值点与改动前
+> 逐位等价（仅返回值从引用变值，无副作用）。
+>
+> **上游累加必须遵守设备方向（计划的第二处隐患）**：反向是**累加**语义，一个层可被多条路径消费。
+> 原 Step 2 内联代码在「上游无 GPU 梯度」时直接 `store_compute` **覆盖**，会抹掉上游已有的 CPU 梯度。
+> 正确规则（GPU 侧）：① 上游已有 GPU 梯度 → `add_gpu` 累加；② 上游只有 CPU 梯度 → 先上传为 GPU
+> （`allocate_gpu_tensor` + `set_host` + `upload_to_gpu`）再 `add_gpu` 累加（保持「GPU 算子传出 GPU 数据」）；
+> ③ 上游两侧皆无 → 直接 `store_compute` 写入。CPU 侧由 `get_as_cpu` 取回后 `add` 自然满足同一规则。
+>
+> **CPU 侧写入后必须同步「权威标记」（第三个隐患，2026-09-15 追加）**：一个上游名字的梯度可能被
+> **GPU 算子与 CPU 算子同时累加**（例：X 的输出既被 C2f（走 GPU 新路径）消费、又被 Concat（多输入 ⇒ 走 CPU 路径）
+> 消费 —— yolov8 的 head 区就是这种结构）。CPU 路径的 `store(upstream, ...)` 只写 CPU 侧，compute 侧的旧 GPU
+> 值仍在 ⇒ 后续 GPU 算子读该上游时会命中 `has_gpu()` 分支、拿到**不含 CPU 侧贡献**的旧值 ⇒ 少累加（静默错值）。
+> 故 CPU 路径每次写上游梯度后（实测 `:521`/`:524`/`:558`/`:561`），在 `use_gpu` 为真时追加一行权威标记：
+> `dag_state_->grad_router.store_compute(upstream_name, gpu::ComputeOutput::cpu_result(<刚写入的 Tensor>));`
+> —— 使后续 GPU 侧读取走「从 CPU 上传后累加」（分支 ②），得到正确合并值。
+> `use_gpu == false` 时不执行该行 ⇒ 纯 CPU 训练仍逐位不变。
 
-- [ ] **Step 1: 加 include**
+> ### 实施实况（Task 6，与本节初稿的偏差）
+>
+> **1. 「既有 494-574 一行不改」已作废**，改为上方 D2 的设备一致性契约（新增 GPU 常驻块 + 3 处 CPU 取值点改
+> `get_as_cpu` + 4 处权威标记）。`deps` 在既有 `:508`（重编号后 `:639`）声明，位于插入点之后 ⇒ 新块内自行声明
+> `deps_g`（台账 `:2683` 预警的 C2065 坑，实测确认）。
+>
+> **2. ⚠️ 规格审查首轮判 fail 的阻塞缺陷 X1（静默丢梯度）—— 已修。**
+> 症状：GPU 写回只写 compute 侧，而 `TensorRouter::get_as_cpu()`（`tensor_router.cpp:50-78`）**恒优先 CPU 侧**
+> ⇒ 「先被 CPU 路径写过、后被 GPU 路径写」的名字会被读到**少累加**的旧 CPU 值。可达性（静态核对
+> `res/yaml/yolov8.yaml`，0 基索引）：name「6」被 node7（conv2d ⇒ 走新 GPU 块）与 node11（Concat，多输入 ⇒
+> 走 CPU 路径）消费；反向降序 ⇒ 11 先写 CPU、7 后只写 compute ⇒ node6 少累加。「4」「15」同理。改动前该消费
+> 在 CPU 侧累加 ⇒ **属本任务新引入的回归**，且当时 19 个用例全绿也抓不到。
+>
+> **3. ✅ X1 修复口径 =「单一权威」**：`TensorRouter::erase_cpu(name)`（只删 `tensors_` 条目 ⇒ `has()` 仍真、
+> `get()` 转空、`get_as_cpu` 走 GPU 侧下载）+ 把三处 GPU 写回收敛为**单出口** `store_gpu_authoritative`
+> （`store_compute` 与 `erase_cpu` 成对不变量，使「只做一半」在结构上不可能）。CPU 写回保持
+> `store()` + `store_compute(cpu_result())`（权威在 CPU）。**判别力证据**：修复前用例 19 红
+> （`vs 残留 CPU 旧值 A max_diff=0`，`20 ran / 19 PASSED / 1 FAILED / EXIT=1`）→ 修复后绿
+> （`vs GPU 权威值 B max_diff=0`，`20/20 EXIT=0`）。审阅复核：全仓 `grad_router.store_compute` 仅 5 处，
+> 另 4 处是 CPU 权威镜像（与 `store()` 同分支成对，故意不失效）⇒ 无「只写 compute 不失效」的遗漏。
+>
+> **4. 测试覆盖的已知缺口（Task 7 必须补）**：`test_gpu_training_e2e`（dense→relu 链）日志里
+> `backward_gpu_tensor` **0 次调用** ⇒ 它**不覆盖**新路径（只有 conv2d/batch_norm/silu/c2f 有该 override），
+> `test_dag_trainer` 是纯 CPU。⇒ Task 7 的端到端门禁必须包含「对可达名字（6/4/9）做 GPU vs CPU 参数梯度对拍」
+> 或「dispatch 计数器断言 `backward_gpu_tensor` 真被调用」，否则 Task 6 缺运行时证据。
+>
+> **5. 副作用与既有缺陷登记（均非本任务引入）**：`test_trainer` 0/2（`test_trainer.cpp:70` 的
+> `is_registered("dense")` 为 false —— 夹具缺 `ensure_built_in_registered()`，且它走旧 `training::Trainer`
+> 不走 DAGTrainer）；`test_dag_trainer` 退出期 `0xC0000005`（既有 teardown 问题）；3 个正式 CPU 测试目标的
+> GLEW 链接缺口（本轮补齐）。实现过程中曾插入 `T6DIAG` 调试打印，**已全部清除**（全仓 0 命中）。
+>
+> **6. 已知残留（低风险，非静默错值）**：反向中途 GPU 上下文掉线（`use_gpu` 真、`ctx.available()` 假）且该名字
+> 已 GPU 权威写回时，`get_as_cpu` 返回空张量（改前返回陈旧 CPU 值）⇒ 退化为**可观测**的算子失败，而非静默错值。
+>
+> **7. 工程教训（A/B 测量）**：PowerShell `Copy-Item` 会保留源文件 mtime ⇒ MSBuild 判定 `.obj` 新于源码而
+> **跳过重编**，A/B 实验会拿到陈旧目标文件并得出**假阴性**（本次一度测出"改动后 dispatch 仍是 11190"）。
+> ⇒ 做换源对照必须显式改 mtime，或核对编译日志里是否真的重编了被改的 `.cpp`。
+
+- [x] **Step 1: 加 include**
 
 Edit `src/AI/neural_network/training/dag_trainer.cpp` — 在既有 include 区追加：
 
@@ -2491,22 +2586,28 @@ Edit `src/AI/neural_network/training/dag_trainer.cpp` — 在既有 include 区�
 
 > 头文件均带 `#pragma once`，重复包含无害；按原样追加这两行即可。
 
-- [ ] **Step 2: 插入 GPU 常驻反向分支**
+- [x] **Step 2: 插入 GPU 常驻反向分支**
 
-Edit `src/AI/neural_network/training/dag_trainer.cpp` — 在 `backward_once` 循环体内、`if (!dag_state_->grad_router.has(op_name)) continue;` **之前**插入：
+Edit `src/AI/neural_network/training/dag_trainer.cpp` — 在 `backward_once` 循环体内、`if (!dag_state_->grad_router.has(op_name)) continue;`（实测 `dag_trainer.cpp:497`）**之后**、`const Tensor& grad_in = dag_state_->grad_router.get(op_name);`（实测 `:498`）**之前**插入。
+
+> **位置理由（三条，缺一不可）**：① 必须在 `:498` **之前** —— 否则新路径会先把 GPU 侧梯度经 `get_as_cpu` 下载一次（违背最少传输）；② 必须在 `:497` **之后** —— 该层的「有梯度」门已过；③ 必须在既有 `:509` 的 `run_gpu_backward` 分支**之前** —— 新路径是「不出 GPU」的形态，既有通道是「算完下载回 CPU」的旧形态，应优先新形态，失败再落到它。
+>
+> ⚠️ **`deps` 必须在本块内自行声明**（台账 `:2683` 预警 + 2026-09-15 实测确认）：既有 `deps` 声明在 `:508`，位于本插入点**之后** ⇒ 直接引用会 C2065。本块内用 `deps_g` 命名以区分。
 
 ```cpp
-            // ── GPU 常驻反向路径（新增；失败则原样落到下方既有 CPU 路径）──
-            // 语义：梯度已在 GPU 上则零传输复用；否则由 CPU 梯度上传一次。
-            // 成功后以 store_compute 写回上游，使 conv→bn→silu→c2f 链保持 GPU 驻留。
-            // use_gpu == false 时整段不执行，CPU 训练行为与改动前完全一致。
-            if (use_gpu && deps.size() <= 1 && op->supports_gpu()) {
+            // ── GPU 常驻反向路径（设备一致性契约；不可用/失败则落到下方既有路径）──
+            // GPU 算子假设前/后层都是 GPU：上游梯度优先复用 GPU 数据（零传输），
+            // 缺失则本层自行从 CPU 侧上传一次；两侧皆无 ⇒ 本层无梯度需求，落到下方既有路径。
+            // 成功则把 dX 以 store_compute 写回上游（GPU 侧），使链保持 GPU 驻留。
+            // use_gpu == false 时整段不执行 ⇒ 纯 CPU 训练行为与改动前一致（见 D2 不变性证明）。
+            auto deps_g = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+            if (use_gpu && deps_g.size() == 1 && op->supports_gpu()) {
                 if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
                     auto& ctx = compute::compute_context::instance();
                     gpu::GpuTensor g_grad;
                     bool have_grad = false;
 
-                    // 1) 优先复用常驻 GPU 梯度（零传输）
+                    // 1) 设备一致性①：上游梯度已在 GPU 上 → 零传输复用
                     if (ctx.available() && dag_state_->grad_router.has_compute(op_name)) {
                         const auto& co = dag_state_->grad_router.get_compute(op_name);
                         if (co.has_gpu()) {
@@ -2514,7 +2615,7 @@ Edit `src/AI/neural_network/training/dag_trainer.cpp` — 在 `backward_once` �
                             have_grad = true;
                         }
                     }
-                    // 2) 否则从 CPU 梯度上传一次
+                    // 2) 设备一致性②：GPU 侧无 → 本层自行从 CPU 侧上传一次
                     if (!have_grad && ctx.available() && dag_state_->grad_router.has(op_name)) {
                         const Tensor& g_cpu = dag_state_->grad_router.get(op_name);
                         if (g_cpu.size() > 0 && g_cpu.ndim() > 0 &&
@@ -2524,26 +2625,43 @@ Edit `src/AI/neural_network/training/dag_trainer.cpp` — 在 `backward_once` �
                             have_grad = ctx.upload_to_gpu(g_grad);
                         }
                     }
+                    // 3) 两侧皆无（have_grad 仍为 false）⇒ 落到下方既有路径，不 continue、不报错
 
                     if (have_grad) {
                         auto gb = gop->backward_gpu_tensor(g_grad);
-                        if (gb.ok() && deps.size() == 1) {
+                        if (gb.ok()) {
                             auto gpu_dx = gb.value();
-                            const std::string& upstream_name = deps[0];
+                            const std::string& upstream_name = deps_g[0];
 
-                            // 上游已有 GPU 梯度 → 在 GPU 上累加；否则直接落盘
+                            // 上游累加（累加语义，按设备方向三态）：
+                            // ① 上游已有 GPU 梯度 → GPU 上累加（零传输）
+                            // ② 上游只有 CPU 侧梯度 → 本层上传后累加（保持「GPU 算子传出 GPU 数据」）
+                            // ③ 上游两侧皆无 → 直接写入（首次）
                             bool accumulated = false;
-                            if (dag_state_->grad_router.has_compute(upstream_name)) {
-                                const auto& prev =
-                                    dag_state_->grad_router.get_compute(upstream_name);
-                                if (prev.has_gpu()) {
-                                    auto sum = operators::ElementwiseAddOperator::add_gpu(
-                                        prev.gpu, gpu_dx);
-                                    if (sum.ok()) {
-                                        dag_state_->grad_router.store_compute(upstream_name,
-                                            gpu::ComputeOutput::gpu_result(
-                                                sum.value(), prev.layout));
-                                        accumulated = true;
+                            if (dag_state_->grad_router.has_compute(upstream_name) &&
+                                dag_state_->grad_router.get_compute(upstream_name).has_gpu()) {
+                                const auto& prev = dag_state_->grad_router.get_compute(upstream_name);
+                                auto sum = operators::ElementwiseAddOperator::add_gpu(prev.gpu, gpu_dx);
+                                if (sum.ok()) {
+                                    dag_state_->grad_router.store_compute(upstream_name,
+                                        gpu::ComputeOutput::gpu_result(sum.value(), prev.layout));
+                                    accumulated = true;
+                                }
+                            }
+                            if (!accumulated && dag_state_->grad_router.has(upstream_name)) {
+                                const Tensor up_cpu = dag_state_->grad_router.get_as_cpu(upstream_name);
+                                gpu::GpuTensor up_gpu;
+                                if (up_cpu.size() > 0 && up_cpu.ndim() > 0 &&
+                                    ctx.allocate_gpu_tensor(up_gpu, up_cpu.size(), LayoutKind::image)) {
+                                    up_gpu.set_host(up_cpu.values(), LayoutKind::image);
+                                    up_gpu.set_shape(up_cpu.shape());
+                                    if (ctx.upload_to_gpu(up_gpu)) {
+                                        auto sum = operators::ElementwiseAddOperator::add_gpu(up_gpu, gpu_dx);
+                                        if (sum.ok()) {
+                                            dag_state_->grad_router.store_compute(upstream_name,
+                                                gpu::ComputeOutput::gpu_result(sum.value(), LayoutKind::image));
+                                            accumulated = true;
+                                        }
                                     }
                                 }
                             }
@@ -2554,18 +2672,18 @@ Edit `src/AI/neural_network/training/dag_trainer.cpp` — 在 `backward_once` �
                             continue;   // GPU 路径成功，跳过下方既有 CPU 路径
                         }
                     }
-                    // GPU 路径不可用/失败 → 落到下方既有 CPU 路径（不改动）
+                    // GPU 路径不可用/失败 → 落到下方既有路径（含既有 :509 的 run_gpu_backward 通道）
                 }
             }
 
 ```
 
-- [ ] **Step 3: 编译**
+- [x] **Step 3: 编译**
 
 Run: `cmake --build build --config Release --target test_gpu_c2f`
 Expected: 编译成功（`dag_trainer.cpp` 属 `mylib_ai_neural_network`，会被一并重编）
 
-- [ ] **Step 4: 断言内部算子已注册且 C2f 声明支持 GPU**
+- [x] **Step 4: 断言内部算子已注册且 C2f 声明支持 GPU**
 
 在 `tests/ai/neural_network/test_gpu_c2f.cpp` 追加一个**真实断言**用例：
 
@@ -2596,7 +2714,7 @@ DEBUG_TEST_F(gpu_c2f_fixture, internal_ops_registered_and_c2f_gpu_capable) {
 
 > 说明：DAGTrainer 反向设备感知路径的**真实端到端断言**放在 Task 7 Step 3 —— 以 `test_gpu_cpu_benchmark_dx12` 的 `dispatch_count` 增量、GPU 引擎利用率与端到端耗时作为证据。此处只做「注册 + 能力声明」的确定性断言，避免出现不校验任何行为的空转用例。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/AI/neural_network/training/dag_trainer.cpp \
@@ -2766,6 +2884,10 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 | **harness 已被提交（上面「不得提交」一条已失效）** | 三个 fail-first harness 文件已被用户的 CV 重构提交 `fd907a88` **卷入版本库**：`tests/ai/CMakeLists.txt`（聚合列表加入 `test_gpu_sppf`）、`tests/ai/neural_network/CMakeLists.txt`（五件套）、`tests/ai/neural_network/test_gpu_sppf.cpp`（442 行）。⇒ 它现在**挂在 `test_ai` 聚合目标上、且处于 `1 PASSED / 3 FAILED` 的红状态**。后续要么修池化 GPU 段让它转绿，要么把它从聚合中摘除；一律**不得再以「未提交」描述它** | 后续/独立项（修池化或摘除） |
 | **本轮补接线：`test_operators` 链接缺陷（既有，非本轮引入）** | `tests/ai/neural_network/CMakeLists.txt` 的 `test_operators` 目标**没有任何 `target_link_libraries`**（`mylib_add_executable(...)` 之后直接 `add_test`），而 `mylib_ai_neural_network` 自 **670280bd**（1.14.19）起含 GPU 专属 TU `src/AI/neural_network/compute/compute_context_vram.cpp`（引用 `__imp_glewIsSupported` / `__imp_glGetIntegerv`）⇒ 纯 CPU 测试目标也被连带拉入 ⇒ `LNK2001×2 + LNK1120`；该目标自 09-12 起即无法构建（build 目录里 09-10 的旧 exe 是它最后一次成功构建）。**本轮最小修复**：补 `target_link_libraries(test_operators PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>)`（与 `test_gpu_c2f` 同款）。用户已确认属「CV 旧框架清理」暴露的接线缺口 | ✅ 已修（本轮） |
 | **`test_operators` 的 4 个既有失败（登记，不在 Task 5 范围）** | 补链接后实跑 `51 tests ran / 47 PASSED / 4 FAILED`：`TypeAndSerialize`（`:653`，`create("upsample")` 失败 ×2 + `Bad optional access`）、`sppf_forward_shape`（`:675`）、`c2f_forward_shape`（`:711`）、`c2f_registry_creation`（`:728`，`create("c2f")` 失败 + `Bad optional access`）。**同源根因**：这些用例依赖 `OperatorRegistry` 里已有目标类型，但进程内既无静态 registrar（`upsample_operator.cpp` 在 `670280bd^` 时已无静态注册），用例也未显式 `register_operator`（同文件的 `sppf_forward_shape` 只注册了 `"sppf"` 自身；其 `setup` 内部经 `create_sub` 还需要 `conv2d`/`batch_norm`/`silu`（`sppf_operator.cpp:128/138/147/175/185/194`，MaxPool 是 `make_shared` 不经 registry），故仍失败）⇒ `setup`/`create` 返回 failure，随后无条件访问 `.value()` 抛 `Bad optional access`。⇒ **测试夹具缺陷**（缺注册 + 未先检查 `ok()`），与 C2f 实现路径无关 —— 这也是 M6「C2f CPU 路径未变化」结论的两条腿之一（另一条：`c2f_operator.cpp` 本轮零改动 + `c2f_operator.h` 仅注释） | 后续/独立项（测夹具加固：用例应先调 `ensure_built_in_registered()`） |
+| **Task 6（✅ 已完成，2026-09-15）** | `DAGTrainer::run` 的 `backward_once` 新增 GPU 常驻反向块（`dag_trainer.cpp:534-618` 起）+ 3 处 CPU 取值点改 `get_as_cpu` + 4 处权威标记 + 单出口 `store_gpu_authoritative`；`use_gpu == false` 逐位不变（审阅独立论证 + CPU 30 轮 loss 逐位相同）。证据：`test_gpu_c2f` **20/20**、GL benchmark **`GPU 真实 dispatch 11190 → 20910`（+87%）** ⇒ 新路径**确实被走到**、回归 `test_dag_trainer` 5/5 / `test_yolov8_loss` 15/15 / `test_gpu_training_e2e` `0.247555 → 0.00450787`（与基线逐位相同）。审查：规格首轮 **fail**（X1）→ 修复 → 复审 **pass** | ✅ 已完成 |
+| **Task 6 审查抓到的阻塞缺陷 X1（✅ 已修，跨任务事实）** | **「双副本」写入面必须保证单一权威**：`TensorRouter::has()` 覆盖 CPU+GPU 两侧而 `get_as_cpu()` **恒优先 CPU 侧**（`tensor_router.cpp:50-55`）⇒ 任何「先写 CPU 侧、后只写 compute 侧」的写回路径都会被读到**少累加**的旧值（静默丢梯度）。可达性：`yolov8.yaml` 的 name 6/4/15 被「GPU 路径算子 + CPU 路径算子（Concat/Detect）」双消费，降序反向 ⇒ CPU 侧先写、GPU 侧后只写 compute。**修法**：`erase_cpu()`（只删 CPU 条目 ⇒ `has()` 仍真、`get()` 转空、`get_as_cpu` 走 GPU 下载）+ 把 `store_compute` 与 `erase_cpu` 的**成对不变量**收敛为单出口 `store_gpu_authoritative`，使「只做一半」在结构上不可能。⇒ **凡 `grad_router.store_compute` 调用点，必须同时失效 CPU 侧或写 `cpu_result` 镜像**；核验完整性只需 grep 该调用点 | ✅ 已修（Task 6） |
+| **Task 6 的运行时门禁缺口（Task 7 必补）** | 现有可执行测试**都没进入新块**：`test_gpu_training_e2e`（dense→relu 链，无 `backward_gpu_tensor` override）日志中 `backward_gpu_tensor` **0 次调用**；`test_dag_trainer` 是纯 CPU。⇒ X1 的图级症状目前只由用例 19 的语义门 + 代码推导覆盖。**Task 7 端到端验收必须补**：对可达名字（6/4/9）做 GPU vs CPU 参数梯度/数值对拍，或加 dispatch 计数器断言 `backward_gpu_tensor` 真被调用 | **Task 7** |
+| **Task 6 工程教训（A/B 测量，本轮已踩）** | PowerShell `Copy-Item` 保留源文件 mtime ⇒ MSBuild 判定 `.obj` 新于源码而**跳过重编** ⇒ A/B 实验拿到陈旧目标文件、得出**假阴性**（本次一度测出「改动后 dispatch 仍 11190」，而真实值是 20910）。⇒ 换源对照必须显式改 mtime，或核对编译日志里是否**真的重编了**被改的 `.cpp`；**任何「改了源码但构建日志无该文件」的情况都应先怀疑假阴性** | 工程约定 |
 
 ---
 

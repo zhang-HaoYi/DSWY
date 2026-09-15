@@ -240,6 +240,11 @@ mylib_add_executable(
     SOURCES test_trainer.cpp
     DEPENDS ai_neural_network debug_test
 )
+# 补接线（Task 6 回归）：mylib_ai_neural_network 含 GPU 专属 TU compute_context_vram.cpp
+# （引用 __imp_glewIsSupported / __imp_glGetIntegerv），纯 CPU 测试目标也会被连带拉入
+target_link_libraries(test_trainer PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
 add_test(NAME test_trainer COMMAND test_trainer)
 
 # ------------------------------------------------------------------------------
@@ -249,6 +254,10 @@ mylib_add_executable(
     NAME test_dag_trainer
     SOURCES test_dag_trainer.cpp
     DEPENDS ai_neural_network debug_test parser
+)
+# 补接线（Task 6 回归）：同 test_operators/test_trainer —— 库内 GPU 专属 TU 引 GLEW 符号
+target_link_libraries(test_dag_trainer PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
 add_test(NAME test_dag_trainer COMMAND test_dag_trainer)
 
@@ -271,6 +280,10 @@ mylib_add_executable(
     NAME test_yolov8_loss
     SOURCES test_yolov8_loss.cpp
     DEPENDS ai_neural_network debug_test
+)
+# 补接线（Task 6 回归）：同 test_operators/test_trainer —— 库内 GPU 专属 TU 引 GLEW 符号
+target_link_libraries(test_yolov8_loss PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
 add_test(NAME test_yolov8_loss COMMAND test_yolov8_loss)
 
