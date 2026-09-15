@@ -55,6 +55,8 @@
 #include "UI/Window/control/model/color_picker.h"
 #include "UI/Window/control/model/image_popup.h"
 #include "CV/camera/rgb_camera.h"   // cv 模块 rgb 相机组件（摄像头预览）
+#include "CV/algo/orb.h"            // ORB 特征检测
+#include <opencv2/imgproc.hpp>      // cv::drawKeypoints
 #include "thread/pool.hpp"                // 相机采集线程依赖线程池
 #include "UI/Window/control/base.h"
 #include "UI/Window/control/canvas.h"          // 内置画布控件（模式 B：软件帧缓冲上屏）
@@ -1161,7 +1163,7 @@ int main(int argc, char* argv[]) {
 
     // ---- 摄像机预览：cv 模块 rgb 相机组件 + image_popup 弹出图片控件 ----
     // 交互链：摄像机按钮 → 扫描设备并展开设备列表 → 点选设备 →
-    //         RGB_Camera 采集线程启动 → image_popup 实时显示帧（BGR→RGB）
+    //         RGB_Camera 采集线程启动 → ORB 特征检测 → image_popup 实时显示帧（BGR→RGB）
     if (!thread::get_pool().is_initialized()) thread::get_pool().init();
 
     control::button* cam_btn = sc.add_control_model<control::button>();   // 「摄像机」开关
@@ -1433,10 +1435,18 @@ int main(int argc, char* argv[]) {
             mode_label->set_text(mode_hint(mode));
         }
 
-        // 摄像头实时预览：弹窗可见且采集运行时，取最新帧（BGR→RGB）喂给控件
+        // 摄像头实时预览：弹窗可见且采集运行时，取最新帧 → ORB 特征检测 → 画关键点 → RGB 显示
         if (cam_view->is_visible() && cam && cam->is_running()) {
             if (cam->get_color_image(cam_frame_bgr) && !cam_frame_bgr.empty()) {
-                cv::cvtColor(cam_frame_bgr, cam_frame_rgb, cv::COLOR_BGR2RGB);
+                // ORB 特征检测
+                auto orb_result = CV::algo::orb_detect_and_compute(cam_frame_bgr);
+                cv::Mat display = cam_frame_bgr.clone();
+                if (orb_result.ok() && orb_result.value().detected_count > 0) {
+                    cv::drawKeypoints(cam_frame_bgr, orb_result.value().key_points, display,
+                                      cv::Scalar(0, 255, 0),
+                                      cv::DrawMatchesFlags::DRAW_RICH_KEYPOINTS);
+                }
+                cv::cvtColor(display, cam_frame_rgb, cv::COLOR_BGR2RGB);
                 cam_view->set_image_rgb(cam_frame_rgb.data,
                                         cam_frame_rgb.cols, cam_frame_rgb.rows);
             }
