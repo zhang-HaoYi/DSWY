@@ -2728,6 +2728,79 @@ git commit -m "feat(neural_network): DAGTrainer 反向设备感知路径（GPU �
 
 **Covers:** S7, S8, S11
 
+> **执行口径（2026-09-15 用户裁定）**
+>
+> - **Step 3 / Step 4（DX12 端到端基准 + GPU 利用率复采）由用户自行执行** —— 用户明确「端到端基准留到最后跑」，
+>   且本机并发负载会污染计时（Task 6 期间实测被污染到 320211 ms）。⇒ 本轮交付**不含**性能结论；S8 的性能口径
+>   （利用率上升 / 端到端优于 CPU）由用户在空闲机器上按本节命令复测。本轮的「新路径确实被走到」证据改用
+>   **非计时量**：GPU 真实 dispatch 计数（Task 6 实测 `11190 → 20910`，+87%）。
+> - **既有失败/崩溃的测试必须显式排除**，不得计入本轮回归，也不得把它们当作新引入的回归：
+>   `test_gpu_pooling_backward`（GL 已失败/崩溃）、`test_gpu_sppf`（`1 PASSED / 3 FAILED`，与池化 GPU 段同源）、
+>   `test_trainer`（0/2：夹具缺 `ensure_built_in_registered()`，且走旧 `training::Trainer`）、
+>   `test_dag_trainer` 退出期 `0xC0000005`（既有 teardown）、`test_operators` 的 4 个夹具失败。台账已逐条登记原因。
+> - **可见化范围扩展（S7 的关键点，台账 `:2694`/`:2681` 明确）**：除 Step 1 的三处算子回退外，**必须**覆盖
+>   ① **`C2fOperator` 内部的 `if (!want_gpu)` CPU 回退** —— C2f 是在**算子内部返回 success 的 CPU 结果**，
+>   DAG 层（只看返回的 `ComputeOutput` 是 GPU 还是 CPU）**观察不到**；只在 DAG 层埋点等于「形式上完成、
+>   实质盲区仍在」；② 框架层回退点：`dag_trainer.cpp` 的 `run_gpu_backward` 失败回落分支（`:617` 起）与
+>   `:539-541` 的 sync 失败（后者已有 `_war`，只需确认口径一致）、`inference_engine.cpp:123-125`。
+> - **新增 Step 1b：运行时门禁**（Task 6 实施实况第 4 条登记的缺口）—— 现有可执行测试**均未进入**新反向块
+>   （`test_gpu_training_e2e` 的 dense→relu 链无 `backward_gpu_tensor` override，实测 0 次调用）。
+
+> ### 实施实况（Task 7 非基准部分，2026-09-15）
+>
+> **1. S7 可见化落地形态 —— 可断言的台账，而非裸打印。**
+> 新增 `include/AI/neural_network/compute/gpu_path_telemetry.h` + 同名 `.cpp`（接线见 `src/AI/neural_network/CMakeLists.txt`）：
+> `note_gpu_fallback(op, category, detail)` 按 **(算子, 类别)** 去重，**首次 `_war` 打印 + 其后只在 2 的幂（2/4/8…）提示**
+> ⇒ 对数级日志（实测 50 轮 × 单样本 = 6 行/组合），既治住洪泛又保留「大量回退」的可见性；且计数**可被测试直接断言**。
+> 覆盖 **5 类点**（含最关键的第 4 类）：① conv2d ② batch_norm ③ silu 的 `forward_device` 失败回落；
+> ④ **`C2fOperator` 内部的 `if (!want_gpu)` 回退**（台账 `:2694`：C2f 是在算子内部返回 success 的 CPU 结果，
+> DAG 层**观察不到**，只在 DAG 层埋点等于形式完成、实质盲区仍在）；⑤ 框架层：`dag_trainer.cpp` 的
+> `run_gpu_backward` 失败回落、`sync_cpu_backward_cache_from_gpu` 失败分支、新块 `backward_gpu_tensor` 失败回落、
+> 以及 `inference_engine.cpp` 两处（其中一处原先 `if` 无 `else`）。**控制流零改动**（埋点只调用无返回值遥测）。
+>
+> **2. 生产链路的实测收益**：GL benchmark 日志出现
+> `[回退可见化] 算子=sppf 类别=backward_once: backward_gpu_tensor 失败 → 既有路径 累计=1…原因=算子无 GPU 张量反向实现`
+> 与 `run_gpu_backward 失败 → 精确 CPU backward`（2 的幂提示到 16）⇒ **SPPF 在 30 轮训练中每轮静默回落 CPU**，
+> 此前**零告警** —— 正是 S7 要消除的盲区。
+>
+> **3. Step 1b 运行时门禁（用例 21）= fan-out DAG 的 CPU vs RHI 对拍 + 计数门**：
+> 图 `c1=conv2d(3→4) → {c2=conv2d(4→4)[走新块], cat1=concat(c1,c2,input)[多输入 ⇒ CPU 路径]} → c3=conv2d(11→2)`，
+> `cfg.device=CPU` 与 `=RHI` 各训练 4 轮（同 seed、确定性数据）。断言 Ⓐ `gpu_resident_backward_attempts("conv2d") == 64`
+> （**精确值，非 `>0`**）+ `successes == attempts` + CPU 端 `attempts == 0`；Ⓑ loss 轨迹逐轮 `max_diff < 1e-4`
+> （实测 `2.98e-08`）**且轨迹确实在动**（0.377→0.185，防「冻结权重下的真空绿」）。
+> **区分力已用两次反例实验实证**：① `if (false && use_gpu…)` 使新块不可达 ⇒ **计数门变红**（尝试=0 vs 期望 64），
+> 而同一次运行的 **loss 对拍仍全绿且逐位不变** ⇒ 实证「数值对拍对静默回退是盲的」；② 注释掉 `erase_cpu`
+> （撤销 X1 修复）⇒ `22/22` 全绿、loss 逐位不变 ⇒ 实证「loss 对拍对**上游**反向累加错误是盲的」。两次实验后**逐字节还原**。
+> **覆盖边界（如实声明）**：受下条 ④① 的既有缺陷限制，「参数梯度一致对拍」这一半**无法用 loss 观测**；上游反向累加的
+> 数值正确性仍由既有用例 9–17（算子级 `<1e-3`）与用例 19（单一权威语义）承担，本门禁负责**运行时可达性**。
+>
+> **4. ⚠️ 本轮发现的既有缺陷（均未修，已登记台账——不属 Task 7 范围）**：
+> ① **`Optimizer::add_parameters` 每次都 `params_.clear(); state_.clear();`**（`optimizer.cpp:20-22`），而 `DAGTrainer`
+>    在算子上**循环调用**它（`dag_trainer.cpp:301-302`）⇒ 最终**只剩拓扑序末位算子的参数被更新**；实证：
+>    `test_gpu_training_e2e` 的 dense→relu 链 50 轮 loss 逐位不变、fan-out 图末端换成语义无参的 concat 时 4 轮逐位不变。
+>    ⇒ 任何**上游**参数梯度错误（含 X1 类少累加）都无法通过 loss 轨迹观测。
+> ② **Concat 的 GPU 前向（全部输入都在 GPU 时走 shader）算错值**：`concat_shader.h:74` 用 `row * prefix + col`
+>    （代理判定应为 `row * suffix + col`），且 `prefix > 1` 时「按输入连续分块」的写模型与 CPU 的 `[o][c][s]` 布局不一致；
+>    实测 `[1,4,6,6]×2`、dim=1、全 GPU 输入 ⇒ `max_diff=105`（`[36]` 期望 36 实得 1）。既有 `test_gpu_concat_layout`
+>    因输入恒用 `from_cpu` 而从未覆盖该分支 ⇒ **静默错值**（不是回退、也不报错）。本轮**故意不修**（改 shader 会动
+>    YOLOv8 GPU 训练数值，DX12 HLSL 侧无法充分验证）；门禁用「给 concat 掺一个 CPU 侧输入（图输入 `"input"`）」绕开并在注释写明。
+> ③ 同族链接缺口未补：`test_inference` / `test_yolov8_train` 仍缺 `$<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>`
+>    ⇒ `InferenceEngine::forward` 本轮**无运行目标可回归**（该处为纯追加遥测，路径集合不变）。
+
+- [ ] **Step 1b: 补运行时门禁（Task 6 缺口）**
+
+目标：证明「GPU 常驻反向路径**确实被执行**」且与 CPU 结果一致（Task 6 目前只有语义门 + 代码推导 + 非计时 dispatch 证据）。
+
+二选一（优先 ①，它同时给出数值等价证据）：
+
+① **fan-out DAG 的 GPU vs CPU 对拍**：构造「一个名字被 ≥2 个消费者消费、且消费者分属 GPU 路径与 CPU 路径」的
+   DAG（最小复现 X1 的结构，如 `Conv → {Conv, Concat}`），在 `cfg.device = CPU` 与 `= RHI` 两种配置下各训练
+   若干轮，断言参数梯度 / loss 在容差内一致（固定 seed、确定性输入）；并断言新块入口确实被命中。
+② **dispatch 计数断言**：`test_gpu_cpu_benchmark` 的 `GPU 真实 dispatch 次数` 必须**严格大于**改动前基线
+   （Task 6 实测：基线 11190 / 改动后 20910），作为「新路径被走到」的硬判据。
+
+> 注意：① 若难以构造稳定确定性场景，退化为 ② + 既有用例 19 的语义门，并在报告中写明取舍理由。
+
 **Files:**
 - Modify: `src/AI/neural_network/operators/conv2d_operator.cpp`（回退日志）
 - Modify: `src/AI/neural_network/operators/batch_norm_operator.cpp`（回退日志）
@@ -2756,7 +2829,7 @@ git commit -m "feat(neural_network): DAGTrainer 反向设备感知路径（GPU �
 - [ ] **Step 2: 编译并对拍数值**
 
 Run: `cmake --build build --config Release --target test_gpu_c2f`
-Expected: 编译成功；运行 `test_gpu_c2f.exe` → `[  PASSED  ] 2`
+Expected: 编译成功；运行 `test_gpu_c2f.exe` → **20/20 PASSED / exit 0**（初稿的 `[ PASSED ] 2` 是套件只有 2 个用例时的旧数字；现已扩到 20 个：Task 4 五件套 + Task 5 反向 4 + 复审 I2 六 + Task 6 两）
 
 - [ ] **Step 3: 端到端验收（DX12）**
 
@@ -2811,7 +2884,10 @@ Run: 逐个构建：
 ```
 cmake --build build --config Release --target test_gpu_conv2d --target test_gpu_batch_norm --target test_operators
 ```
-Expected: 全部编译成功；运行对应 exe 全 PASSED
+Expected: 全部编译成功。运行基线（2026-09-15 实测，**均为重编后的当前源码**）：`test_gpu_conv2d` 与
+`test_gpu_batch_norm` 应全 PASSED；`test_operators` 为 **47/51** —— 4 个失败为既有**测试夹具**缺陷
+（`test_operators.cpp:653/675/711/728`：进程内未注册 `upsample`/`c2f`/`batch_norm`/`silu` ⇒ `create`/`setup`
+返回 failure，随后无条件访问 `.value()` 抛 `Bad optional access`），**不算本轮回归**（详见本节「执行口径」与台账）
 
 - [ ] **Step 7: 更新文档**
 
@@ -2888,6 +2964,9 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 | **Task 6 审查抓到的阻塞缺陷 X1（✅ 已修，跨任务事实）** | **「双副本」写入面必须保证单一权威**：`TensorRouter::has()` 覆盖 CPU+GPU 两侧而 `get_as_cpu()` **恒优先 CPU 侧**（`tensor_router.cpp:50-55`）⇒ 任何「先写 CPU 侧、后只写 compute 侧」的写回路径都会被读到**少累加**的旧值（静默丢梯度）。可达性：`yolov8.yaml` 的 name 6/4/15 被「GPU 路径算子 + CPU 路径算子（Concat/Detect）」双消费，降序反向 ⇒ CPU 侧先写、GPU 侧后只写 compute。**修法**：`erase_cpu()`（只删 CPU 条目 ⇒ `has()` 仍真、`get()` 转空、`get_as_cpu` 走 GPU 下载）+ 把 `store_compute` 与 `erase_cpu` 的**成对不变量**收敛为单出口 `store_gpu_authoritative`，使「只做一半」在结构上不可能。⇒ **凡 `grad_router.store_compute` 调用点，必须同时失效 CPU 侧或写 `cpu_result` 镜像**；核验完整性只需 grep 该调用点 | ✅ 已修（Task 6） |
 | **Task 6 的运行时门禁缺口（Task 7 必补）** | 现有可执行测试**都没进入新块**：`test_gpu_training_e2e`（dense→relu 链，无 `backward_gpu_tensor` override）日志中 `backward_gpu_tensor` **0 次调用**；`test_dag_trainer` 是纯 CPU。⇒ X1 的图级症状目前只由用例 19 的语义门 + 代码推导覆盖。**Task 7 端到端验收必须补**：对可达名字（6/4/9）做 GPU vs CPU 参数梯度/数值对拍，或加 dispatch 计数器断言 `backward_gpu_tensor` 真被调用 | **Task 7** |
 | **Task 6 工程教训（A/B 测量，本轮已踩）** | PowerShell `Copy-Item` 保留源文件 mtime ⇒ MSBuild 判定 `.obj` 新于源码而**跳过重编** ⇒ A/B 实验拿到陈旧目标文件、得出**假阴性**（本次一度测出「改动后 dispatch 仍 11190」，而真实值是 20910）。⇒ 换源对照必须显式改 mtime，或核对编译日志里是否**真的重编了**被改的 `.cpp`；**任何「改了源码但构建日志无该文件」的情况都应先怀疑假阴性** | 工程约定 |
+| **⚠️ 既有缺陷：`Optimizer::add_parameters` 的 `clear()` 使除末位算子外参数全不更新（2026-09-15 实测发现，未修）** | `optimizer.cpp:20-22` 的 `add_parameters` 第一行即 `params_.clear(); state_.clear();`，而 `DAGTrainer` 在算子上**循环调用**它（`dag_trainer.cpp:301-302`）⇒ 最终只保留**拓扑序末位算子**的参数 ⇒ 其余层的权重/偏置**永不被 Optimizer 更新**（YOLOv8 里即只有 DETECT 头在学）。实证：`test_gpu_training_e2e`（dense→relu）50 轮 loss 逐位不变；fan-out 图末端换成语义无参的 concat 时 4 轮 loss 逐位不变。**影响面**：① 训练本身是坏的（除末位外不学习）；② **任何 loss 对拍门禁都无法观测上游参数梯度错误**（含 X1 类少累加）—— 这是所有「loss 轨迹门禁」的天花板。**修法方向**：`DAGTrainer` 在循环外聚合全部算子参数后**一次** `add_parameters`（或给 Optimizer 加 append 语义）。注意：修它会**移动全部训练基线**（loss 曲线会变） | 建议单列任务（会移动基线） |
+| **⚠️ 既有缺陷：Concat 的 GPU 前向（全 GPU 输入）静默算错值（2026-09-15 实测发现，未修）** | `include/AI/neural_network/gpu/shaders/concat_shader.h:74` 的 `uint src = row * uint(prefix) + col;`（代理判定应为 `row * suffix + col`），且 `prefix > 1` 时其「按输入连续分块」的写模型与 CPU 的 `[o][c][s]` 布局不一致（输出实际写成 `[i][o][d][s]`）。实测（`[1,4,6,6]×2`、dim=1、输入全在 GPU）：`has_gpu(走 shader)=1`、长度对（`n_gpu=288`），但 **`max_diff=105`**（`[36]` 期望 36 实得 1）。既有 `test_gpu_concat_layout` 因输入恒用 `from_cpu` ⇒ 恒走内部 CPU 回退，**从未覆盖该分支** ⇒ 任何「concat 全输入都是 GPU 张量」的链**静默产出错值**（非回退、不报错）。**修法**：修 shader 索引与写模型 + 补「全 GPU 输入」对拍用例；注意会改 YOLOv8 GPU 训练数值，DX12 HLSL 侧需一并验证 | 建议单列任务（改 shader + 补对拍） |
+| **同族链接缺口（Task 7 实测，未补）** | `test_inference`、`test_yolov8_train` 仍缺 `$<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>`（`LNK2001 __imp_glewIsSupported` / `__imp_glGetIntegerv` + `LNK1120`；符号来自 1.14.19 起就在库内的 `compute_context_vram.cpp`）。⇒ `InferenceEngine::forward`（Task 7 埋点处之一）**无运行目标可回归**。已补的目标：`test_operators` / `test_dag_trainer` / `test_trainer` / `test_yolov8_loss` | 后续/独立项（逐个遇到再补） |
 
 ---
 

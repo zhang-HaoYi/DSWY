@@ -24,6 +24,8 @@
 #include "AI/neural_network/operators/detect_head_operator.h"
 // GPU 算子基类：用于 dynamic_cast 下发计算设备（gpu::GpuOperator）
 #include "AI/neural_network/gpu/gpu_operator.h"
+// 静默回退可见化（spec S7 / 计划 Task 7 Step 1）：回退台账
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 
 #include <cmath>
 #include <algorithm>
@@ -115,10 +117,20 @@ mylib::result<Tensor> InferenceEngine::forward(const Tensor& input) {
                         x = Tensor(x.shape(), gt.host_data());
                         continue;
                     }
+                    // 静默回退可见化（spec S7 / Task 2 复审 Minor 4）：forward_device 成功但
+                    // GPU 输出读回失败 ⇒ 落到 CPU forward，此前无任何告警。按 (算子, 类别) 去重。
+                    diagnostics::note_gpu_fallback(
+                        op->type().c_str(),
+                        "forward: forward_device 成功但 GPU 输出读回失败 → CPU forward");
                 } else {
                     x = fwd_r.value().cpu;
                     continue;
                 }
+            } else {
+                // 静默回退可见化（S7）：此前该分支不打印失败消息就回落 CPU forward
+                diagnostics::note_gpu_fallback(
+                    op->type().c_str(), "forward: forward_device 失败 → CPU forward",
+                    fwd_r.message());
             }
             // forward_device 失败 → 回退到 CPU forward
         }

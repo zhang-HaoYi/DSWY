@@ -16,11 +16,14 @@
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/conv2d_shader.h"
 #include "AI/neural_network/gpu/shaders/conv2d_gemm_shader.h"
+// 静默回退可见化（spec S7 / 计划 Task 7 Step 1）：回退台账
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 
 #include <cmath>
 #include <any>
 #include <random>
 #include <cstring>
+#include <string>
 
 namespace AI::neural_network::operators {
 
@@ -934,6 +937,16 @@ mylib::result<gpu::ComputeOutput> Conv2dOperator::forward_device(
         return mylib::result<gpu::ComputeOutput>::failure(
             mylib::error_code::internal_error, "Conv2d GPU 回退缺少 CPU 输入");
     }
+    // 静默回退可见化（spec S7，计划 Task 7 Step 1）：GPU 核不可用/失败 ⇒ 本层落到 CPU 前向。
+    // 此前该分支零告警（`gout` 的失败消息被直接丢弃），是「GPU 覆盖率低却看不出原因」的盲区来源。
+    // 去重策略：按 (算子, 类别) 仅首次以 `_war` 打印一条 + 累计计数（回退发生在每层每 batch，
+    // 逐次打印会淹没日志）；详情带上**目标设备**，使「设备=CPU（本就该走 CPU）」与
+    // 「设备=RHI 却失败」一眼可分。仅观测，不改控制流/返回语义。
+    diagnostics::note_gpu_fallback(
+        "conv2d", "forward_device 回退 → CPU 前向",
+        std::string("目标设备=") +
+            (compute_device() == compute::compute_device::RHI ? "RHI" : "CPU") +
+            " GPU 失败原因=" + gout.message());
     auto r = forward(in.cpu);
     if (!r.ok()) {
         return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());

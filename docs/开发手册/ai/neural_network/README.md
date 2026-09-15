@@ -178,7 +178,7 @@ neural_network/
 - **推理态级联**：`inference_engine::set_training` 遍历全部算子（线性链 + `dag_state_`）级联训练/推理态，使 DAG 推理走 BN running 统计并真正进入融合分支。
 - **测试**：`test_conv_bn_silu_fusion` 3 用例全 PASS（推理融合与原子链对拍、训练路径与子链一致、DAG 自动折叠）。
 - **性能实测与路由一致性（bf6459c）**：`DAGBuildResult` 新增 `connections`（融合后生效连接），`dag_trainer`/`inference_engine` 的 DAG 前向由原始 `config.connections` 改用 `dag->connections`——修复融合算子上线后"前向路由缺失 'silu_1'/'bn_1'"、真实训练无法执行的问题。下探性能（Release/真实单图/CPU，仅作参考）：`test_yolov8_real_train` 30 轮 loss 24.36→8.68（总 27924ms 含每 5 轮 val）基线不漂移；`test_gpu_cpu_benchmark` CPU 融合推理平均 258ms/轮，融合相对非融合净收益 <100ms/轮。
-- **GPU 化（提交 964de7b）**：silu GPU 核（forward+backward）+ CBS 推理融合 shader（`cbs_shader.h`，BN 权重预合成 + Conv+SiLU 单 pass）+ 训练态子链 forward\_device 委托；推理融合 CBS GPU 已生效（dispatch 0→16 实证）；训练端 GPU 全 DAG 已达成（批处理已真正启用，is_batching=true，dispatch_count=2100）。
+- **GPU 化（提交 964de7b）**：silu GPU 核（forward+backward）+ CBS 推理融合 shader（`cbs_shader.h`，BN 权重预合成 + Conv+SiLU 单 pass）+ 训练态子链 forward\_device 委托；推理融合 CBS GPU 已生效（dispatch 0→16 实证）；训练端 GPU 全 DAG 已达成（批处理已真正启用，is_batching=true，dispatch_count=2100）。⚠️ **2026-09-15 口径修订**：`dispatch_count` 是粗粒度代理，「训练端 GPU 全 DAG 已达成」**不等于**算子级 GPU 覆盖——YOLOv8n 的 55 个卷积中有 48 个位于当时尚未 GPU 化的 C2f 内；C2f 落地后同一 GL 基准的 GPU 真实 dispatch 由 `11190 → 20910`，详见下「C2f GPU 前向+反向 + 反向设备感知路径」。
 - **DX12(HLSL) 原生（2026-09-02）**：`cbs_shader.h` 新增 `k_conv_bn_silu_forward_hlsl`（含 push\_constant\_1\_9/10/11 占位对齐 cbuffer）、`elementwise_shader.h` 新增 silu 前/反向 HLSL，按 `compute_context.backend()==directx12` 选 HLSL；新测试 `test_gpu_dx12_cbs_silu`（OpenGL+DX12 双后端 SiLU/CBS 前向反向对拍 PASSED、max\_diff~1e-7）。**silu/CBS 已领跑 DX12 原生**；conv2d/bn/dense/pooling/activation 仍仅 GLSL、DX12 下回退 CPU。
 - **推理融合双模式性能对拍（实测，2026-09-02）**：`test_gpu_cpu_benchmark` 推理基准扩展为融合开/关 × CPU/OpenGL 四组（真实单图、推理 30 轮、空白模型 640×640/1 类、CPU AVX-512）：融合开 CPU 约 256.5~257.0 ms/轮、GPU 约 284.1 ms/轮（dispatch 2730）；融合关 CPU 约 256~258 ms/轮、GPU 约 280.0 ms/轮（dispatch 3570）。结论：融合关 dispatch（3570）高于融合开（2730），融合确实减少 dispatch 次数；但整体推理时间两者相当（GPU 端融合开略慢约 1.09x），融合推理加速收益在「空白模型/小图」下不明显；两端 GPU/CPU 输出 max_diff=0.000000 数值完全一致。
 
@@ -192,7 +192,7 @@ neural_network/
 - **单输入非 source 算子**：本层走 GPU 时，前层有 ComputeOutput 且有 GPU 数据则 `from_gpu` 零传输共享、前层仅 CPU 则 `from_cpu` 本层自上传、否则 `from_cpu`；GPU 成功 `store_compute` 保留 GPU；本层不支持 GPU 或 GPU 失败则 `get_as_cpu` 自动下载前层 GPU 再走 CPU forward。
 - **多输入算子**（Concat/DetectHead）：由 `router.get_multi(deps)`（只读 CPU `tensors_`，上游为 GPU 时取空）改为逐个 `router.get_as_cpu(deps)` 后层自下载。
 
-**验证**（`test_gpu_cpu_benchmark` 推理端放开"GPU 全 DAG 待修"guard）：GPU/OpenGL 推理 30 轮完整跑通不再 `GL_INVALID_OPERATION`/崩溃；`inference_30_rounds_cpu_vs_opengl` 捕获末轮输出并对拍 GPU/CPU 数值（断言 `max_diff < 5e-2`，实测 `max_diff=0.000000` 完全一致）；GPU/CPU 推理时间比 **1.01x**——说明本次仅修正混合路径正确性/最少传输，性能相当，GPU 化整体性能推进仍属待办。CPU 训练基线不漂移（首轮 24.3560 → 末轮 8.6814）。注意：**训练端**（`train_30_epochs_cpu_vs_opengl`）仍保留"GPU 全 DAG 待修"跳过 guard，训练 GPU 化未涉及。
+**验证**（`test_gpu_cpu_benchmark` 推理端放开"GPU 全 DAG 待修"guard）：GPU/OpenGL 推理 30 轮完整跑通不再 `GL_INVALID_OPERATION`/崩溃；`inference_30_rounds_cpu_vs_opengl` 捕获末轮输出并对拍 GPU/CPU 数值（断言 `max_diff < 5e-2`，实测 `max_diff=0.000000` 完全一致）；GPU/CPU 推理时间比 **1.01x**——说明本次仅修正混合路径正确性/最少传输，性能相当，GPU 化整体性能推进仍属待办。CPU 训练基线不漂移（首轮 24.3560 → 末轮 8.6814）。注意：**训练端**（`train_30_epochs_cpu_vs_opengl`）仍保留"GPU 全 DAG 待修"跳过 guard，训练 GPU 化未涉及。（⚠️ **2026-09-15 更新：训练端 guard 已放开**，GL 基准已可跑「30 轮训练对比（真实单图）」的 CPU vs GPU 对比，见下「C2f GPU 前向+反向 + 反向设备感知路径」。）
 
 ## GPU 加速完备性（2026-09-04）
 
@@ -209,6 +209,9 @@ neural_network/
 | BatchNorm | ✅（训练+推理） | ✅ | ✅ | ❌ |
 | MaxPool / AvgPool | ✅（任意 kernel） | ✅ | ✅ | ❌ |
 | ConvBnSiLU（融合） | ✅（推理态） | 委托子链 | ✅ | ✅ |
+| C2f（YOLOv8 复合，1.14.24） | ✅（GPU 驻留，全链子算子委托） | ✅（`backward_gpu_tensor`，梯度不出 GPU） | ✅ | ✅ |
+| `_channel_slice` / `_elementwise_add`（内部原语，1.14.24） | ✅ | ✅（反向复用前向核：`copy_into_gpu` 部分写 / `add_gpu` 梯度累加） | ✅ | ✅ |
+| SPPF（YOLOv8 复合） | ❌ **恒静默回退 CPU**（内部 MaxPool 按 `(kernel_size,1,kernel_size/2)` 构造，不满足 GPU 核条件 `(2,2,0)`；1.14.17 记录的「整链 GPU 驻留前向」实为死代码） | ❌（无 GPU 张量反向实现） | 子算子链 | 子算子链 |
 | Upsample | ❌ | ❌ | - | - |
 | Concat | ❌ | ❌ | - | - |
 
@@ -280,6 +283,21 @@ if (ctx.query_vram(vi)) {
 - `ensure_descriptor_set()` 位于 `dispatch()` 的 `try` 之外，任何构造期异常都会中断整个前向，而非降级为 `result.error_message`；
 - 神经网络分支 DX12 全程未使用 `dx12_buffer_pool`（日志无 `<DX12_Buffer_Pool>`），与 GL 侧"池化 + 延迟退役"模型不对称——这是本次悬垂问题得以出现的结构性背景。
 
+### C2f GPU 前向+反向 + 反向设备感知路径（2026-09-15）
+
+YOLOv8n 的绝大多数卷积位于 C2f 内——C2f 未 GPU 化时，「GPU 后端确实在工作」与「GPU 覆盖≈0、速度与 CPU 相当」可以并存。本轮把 C2f 整链搬上 GPU，并让反向也留在 GPU 上：
+
+- **两个新的配置驱动内部原语**（经注册表注册、由 `CompositeOperator::create_sub` 构造，**刻意不入 `subs_`**，避免污染 `parameters()`/`init_params`/`sync_cpu_backward_cache_from_gpu` 的遍历）：
+  - `_channel_slice`（`operators/channel_slice_operator.h`）：通道区间拷贝，`set_slice(src_off, dst_off, count)` 为唯一配置入口；`forward_device` 整缓冲覆盖（区间外写 0），另提供 `copy_into_gpu` **部分写**路径（`k_channel_slice_into_*`，区间外保留目标原值）——C2f 的 chunk 拆分与梯度拆/回填都复用它。
+  - `_elementwise_add`（`operators/elementwise_add_operator.h`）：`out = a + b`，结果非有限（NaN/±inf）时置 0（与 shader 同源约定）；恰好 2 输入的多输入契约（`forward_multi`/`backward_multi`）；静态助手 `add_gpu` 供 `DAGTrainer` 直接做 GPU 梯度累加。
+- **`GpuOperator::backward_gpu_tensor`**（新增接口）：GPU 张量进、GPU 张量出，**梯度不出 GPU**；参数梯度仍由各子算子核内下载并累积到 `Parameter`。已实现：`conv2d` / `batch_norm` / `silu`。
+- **`C2fOperator`** 改为 `CompositeOperator + gpu::GpuOperator` 多继承，实现 **GPU 驻留前向与反向**（全链子算子委托）——前向 cv1 → 各 bottleneck（shortcut 走 `_elementwise_add`）→ `_channel_slice` 拆分 → concat → cv2；反向 cv2 逆序 → 拆 grad_cat → 各 bottleneck 逆序 + 梯度累加 → 链尾 sanitize。
+- **`DAGTrainer::backward_once` 新增「GPU 常驻反向路径」**（设备一致性契约：上游梯度优先复用 GPU 数据零传输、GPU 侧缺失则本层自上传一次、两侧皆无则落到既有 CPU 路径）。CPU 侧取值点改 `get_as_cpu` + 「权威标记」，并收成单出口 `store_gpu_authoritative`：**`TensorRouter` 单一权威** = `store_compute` 必须配新增的 `erase_cpu`（让 CPU 侧失效），否则 CPU 残留旧值会被 `get_as_cpu` 优先命中 ⇒ 少累加、**静默丢梯度**。`use_gpu == false` 时该块整段不执行（纯 CPU 训练逐位不变）。
+- **静默回退可见化**：新增 `compute/gpu_path_telemetry.{h,cpp}`，按 **(算子, 类别)** 去重、首次 `_war` 打印 + 其后仅在 2 的幂（2/4/8…）提示（对数级日志）；埋点 5 类，含 `C2fOperator` 内部的 `if (!want_gpu)` 回退（DAG 层观察不到）与框架层 6 处；计数可被测试直接断言，见 [06\_operators.md](06_operators.md) 的「静默回退可见化」。
+- **证据**：`test_gpu_c2f` **22/22 PASSED**（含 DX12/HLSL 夹具、0 跳过；新增 fan-out DAG 的 CPU vs RHI 门禁：`gpu_resident_backward_attempts("conv2d") == 64` **精确值** + loss 轨迹 `max_diff < 1e-4`（实测 `2.98e-08`））；GL benchmark A/B：**GPU 真实 dispatch `11190 → 20910`（+87%）**（「新路径确实被走到」用**计数**而非计时证明），同一测量 **CPU 30 轮 loss `22.8506 → 14.2169` 与改动前逐位相同**（CPU 路径零回归）。**端到端性能本轮不下结论**（计时受本机并发负载污染，待空闲机复测）。
+- **口径修订**：此前「训练 CPU/DX12 loss 均 22.8506→14.2169（两端 4 位小数完全相同）」曾被当作 GPU 链路正确的依据——**两端完全相同恰是 GPU 未有效参与的旁证**，不得再作此用；改用「GPU 利用率 / dispatch 计数上升 + 端到端优于 CPU + loss 稳定下降」口径。
+- **本轮发现的两条既有缺陷（未修，详见 `CONTEXT.md`「已知问题」，建议单列任务）**：① `Optimizer::add_parameters` 每次都 `params_.clear()/state_.clear()`，而 `DAGTrainer` 在算子上循环调用 ⇒ **只有拓扑序末位算子的参数被更新**（训练本身是坏的；「loss 对拍」观测不到上游参数梯度错误）；② **Concat 全 GPU 输入时前向静默错值**（`concat_shader.h:74`/`:156`，实测 `max_diff=105`）。
+
 ### 测试覆盖
 
 | 测试 | 用例数 | 验证内容 |
@@ -293,6 +311,7 @@ if (ctx.query_vram(vi)) {
 | `test_gpu_conv2d_gemm` | 6 | GEMM 正确性 |
 | `test_gpu_conv2d_benchmark` | 9 | GEMM 性能基准 |
 | `test_gpu_cpu_benchmark_dx12` | 2 | CPU vs DX12 训练+推理基准（DX12 批处理悬垂缓冲回归） |
+| `test_gpu_c2f` | 22 | C2f GPU 前向/反向（GL+DX12） + `_channel_slice`/`_elementwise_add` 内部原语 + 单一权威语义 + fan-out DAG 运行时计数门 + 回退可见化台账 |
 
 ## GEMM 运行时路由与内存对齐
 

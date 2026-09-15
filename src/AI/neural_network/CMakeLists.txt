@@ -54,6 +54,7 @@ set(AI_NEURAL_NETWORK_SOURCES
     operators/channel_slice_operator.cpp
     operators/elementwise_add_operator.cpp
     compute/compute_context_vram.cpp
+    compute/gpu_path_telemetry.cpp
     config/config_parser.cpp
     basic/basic_network.cpp
     builder/network_builder.cpp

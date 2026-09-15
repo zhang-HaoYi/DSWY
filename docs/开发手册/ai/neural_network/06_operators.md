@@ -751,15 +751,52 @@ static MyCustomRegistrar registrar;
 | Dense 全连接 | `dense_shader.h` | `dense_shader.h`（grad_input/weights/bias） | `dense_shader.h` |
 | BatchNorm 批归一化 | `batch_norm_shader.h`（训练态 2-pass） | `batch_norm_shader.h`（backward） | `batch_norm_shader.h` |
 | Conv2d 卷积（直卷） | `conv2d_shader.h` | `conv2d_shader.h`（grad_input/weights/bias） | `conv2d_shader.h` |
+| **C2f**（YOLOv8 复合算子，1.14.24） | ✅ **GPU 驻留**（`forward_device` 全链子算子委托：cv1 → 各 bottleneck（含 `_elementwise_add` shortcut）→ `_channel_slice` chunk 拆分 → concat → cv2） | ✅ **GPU 驻留**（`backward_gpu_tensor`：cv2 逆序 → 拆 grad_cat → 各 bottleneck 逆序 + `_elementwise_add` 累加 → 链尾 sanitize；**梯度不出 GPU**，参数梯度仍由各子算子核内下载并累积） | 子算子链（`conv2d_shader.h` / `batch_norm_shader.h` / `elementwise_shader.h` / `channel_slice_shader.h` / `elementwise_add_shader.h` / `concat_shader.h`） |
+| **`_channel_slice`**（内部原语，1.14.24） | ✅ `channel_slice_shader.h`（整缓冲覆盖，区间外写 0） | ✅（无独立 backward 核：反向的拆/回填全在 GPU 上经 `copy_into_gpu` **部分写**，`k_channel_slice_into_*`，区间外保留目标原值） | `channel_slice_shader.h` |
+| **`_elementwise_add`**（内部原语，1.14.24） | ✅ `elementwise_add_shader.h`（`out = a + b`，非有限值置 0） | ✅ 反向复用同一加法核（静态助手 `add_gpu` 做梯度累加；`backward_multi` 把 grad_output 复制两份） | `elementwise_add_shader.h` |
 | **融合算子 CBS**（推理态，964de7b） | `cbs_shader.h`（BN 权重预合成 + Conv+SiLU 单 pass） | CPU/子链反向 | `cbs_shader.h` |
+| **SPPF**（YOLOv8 复合算子） | ❌ **实际恒静默回退 CPU（1.14.17 记录的「整链 GPU 驻留前向」实为死代码）**：其内部 MaxPool 按 `(kernel_size, 1, kernel_size/2)` 构造（`sppf_operator.cpp:156/160/164`），而 `MaxPoolOperator::gpu_kernel_supported()` 仅认 `(2,2,0)`（`pooling_operator.cpp:540-542`）⇒ 委托链必失败 | ❌ 无 GPU 张量反向实现 ⇒ 每轮回退（可见化日志实证，见下） | - |
 
 ### 接入方式
 
 - `DAGTrainer::forward_once`：device=RHI 时逐层调 `forward_device`，失败回退 CPU
-- `DAGTrainer::backward_once`：device=RHI 时尝试 GPU backward（激活/Dense/Conv2d/BN），失败回退 CPU
+- `DAGTrainer::backward_once`：device=RHI 时尝试 GPU backward（激活/Dense/Conv2d/BN），失败回退 CPU；**新增「GPU 常驻反向路径」（2026-09-15）**——单输入 + `supports_gpu()` + `gpu::GpuOperator` 且梯度可取时走 `backward_gpu_tensor`（**设备一致性契约**：上游梯度优先复用 GPU 数据零传输、GPU 侧缺失则本层自行上传一次、两侧皆无则落既有路径，不静默 continue）；输出侧经**单出口** `store_gpu_authoritative` 写回，其中 **`TensorRouter` 单一权威**：`store_compute` 必须配 `erase_cpu`（让 CPU 侧失效，否则 CPU 残留旧值被 `get_as_cpu` 优先命中 ⇒ 少累加、静默丢梯度）；`use_gpu == false` 时该块整段不执行（纯 CPU 训练逐位不变）
 - `InferenceEngine::forward`：线性链模式 GPU 前向路径
 - `InferenceEngine::execute_dag_forward_`：DAG 模式 GPU 前向路径——**推理 DAG GPU 混合路径已接通（2026-09-01，设备一致性 + 最少传输）**：source/单输入 GPU 前向成功后 `store_compute` 保留 GPU 数据（原每层立即下载降 CPU，破坏 GPU→GPU 零传输链）；单输入非 source 走后层自管理路由（前层 GPU 则 `from_gpu` 零传输共享、前层仅 CPU 则 `from_cpu` 本层自上传、本层不支持 GPU 或 GPU 失败则 `get_as_cpu` 自动下载回退 CPU）；多输入逐输入 `get_as_cpu(deps)` 后层自下载（原来用只读 `get_multi`，上游为 GPU 时取空致混合链崩溃）
 - **融合算子（CBS）接入（964de7b）**：`ConvBnSiLUOperator` 训练态 `forward_device→training_gpu_forward` 逐子算子（conv2d/bn/silu）委托各自 GPU 核；推理态 `forward_gpu_impl` 权重预合成 + 单一 `cbs_shader.h`；CPU 失败回退；`SiluOperator` 独立 GPU 核（silu 前/反向）。`compute_shader_dispatcher` 增 dispatch 计数观测，`test_gpu_cpu_benchmark` 打印 "GPU 真实 dispatch 次数"。**推理融合 CBS GPU 已生效**（dispatch 0→16）；训练端 GPU 全 DAG 已达成（批处理已真正启用，is_batching=true，dispatch_count=2100）——详见上文"融合算子 GPU 接入"。
+
+### 静默回退可见化（2026-09-15）
+
+**动机**：GPU 链路的安全策略是「任一步 failure → 该算子整体回退 CPU」，但回退点此前**零告警**（`_log` 级或完全没有日志），使「GPU 占用≈0、却看不出为什么」成为长期盲区——定位 C2f 未 GPU 化时耗在此类问题上最多。
+
+**API**（`include/AI/neural_network/compute/gpu_path_telemetry.h`，命名空间 `AI::neural_network::diagnostics`；实现见同名 `.cpp`）：
+
+| 接口 | 语义 |
+|------|------|
+| `note_gpu_fallback(op, category, detail = "")` | 记录一次「本可走 GPU、实际落到 CPU」的回退（`detail` 只随首次那条打印） |
+| `gpu_fallback_count(op, category)` / `gpu_fallback_count_for_op(op)` / `gpu_fallback_total()` | 精确计数（供测试硬断言） |
+| `gpu_fallback_snapshot()` | 台账快照（按 (op, category) 字典序，报告用） |
+| `note_gpu_resident_backward(op, ok)` | 记录一次「GPU 常驻反向」尝试及其成败（反向新块的唯一入口） |
+| `gpu_resident_backward_attempts(op = nullptr)` / `gpu_resident_backward_successes(op = nullptr)` | 尝试/成功次数（`nullptr` = 全算子合计） |
+| `reset_gpu_telemetry()` | 清零全部计数与去重状态（测试取增量用；生产无需调用） |
+
+**去重键与日志策略**：去重键 = **(算子, 回退类别)**。首条以 `_war`（默认可见）打印并附带 `detail` 原因，此后静默累计；计数**每越过 2 的幂（2/4/8…）再提示一条** ⇒ 对数级日志（实测 50 轮 × 单样本仅 6 行/组合），既治住洪泛又保留「大量回退」的可见性。纯观测：调用点均在分支内部且不使用返回值，**不影响任何控制流/返回语义**；内部单锁，无竞争时开销可忽略。
+
+**埋点 5 类**：① `conv2d` ② `batch_norm` ③ `silu` 的 `forward_device` 失败回落；④ **`C2fOperator` 内部的 `if (!want_gpu)` 回退**——C2f 是在算子内部返回 success 的 CPU 结果，DAG 层（只看返回的 `ComputeOutput` 是 GPU 还是 CPU）**观察不到**，只在 DAG 层埋点等于「形式上完成、实质盲区仍在」；⑤ 框架层：`dag_trainer.cpp` 四处（新块 `backward_gpu_tensor` 失败回落、`run_gpu_backward` 失败回落、梯度两侧皆无、`sync_cpu_backward_cache_from_gpu` 失败）+ `inference_engine.cpp` 两处（`forward_device` 失败、成功但读回失败）。
+
+**计数可被测试断言**（`test_gpu_c2f` 的 fan-out DAG 用例 `dag_fanout_cpu_vs_gpu_gate`）：断言 Ⓐ `gpu_resident_backward_attempts("conv2d") == 64`（**精确值**，非 `> 0`——即 4 epoch × 8 样本 × 2 个 GPU 路径算子，要求**每一次**都进新块）+ `successes == attempts` + `conv2d` 回退数 `== 0` + CPU 端 `attempts == 0`；断言 Ⓑ loss 轨迹逐轮 `max_diff < 1e-4`（实测 `2.98e-08`）且轨迹确实在动（防「冻结权重下的真空绿」）。**区分力经两次反例实验实证**：① 让新块不可达 ⇒ **计数门变红**（尝试 0 vs 期望 64），而同一次运行的 loss 对拍**仍全绿且逐位不变** ⇒ 实证「数值对拍对静默回退是盲的」；② 撤销 `erase_cpu`（回到 X1 缺陷形态）⇒ `22/22` 全绿、loss 逐位不变 ⇒ 实证「loss 对拍对**上游**反向累加错误也是盲的」。
+
+**实测日志样例**（GL benchmark「30 轮训练对比（真实单图）」；ANSI 着色序列略，SPPF 每轮回落，仅首次与 2 的幂提示）：
+
+```
+[44252] |WAR|<NN_GPU> [回退可见化] 算子=sppf 类别=backward_once: backward_gpu_tensor 失败 → 既有路径 累计=1（同一组合仅首次与 2 的幂次提示）原因=算子无 GPU 张量反向实现
+[44252] |WAR|<NN_GPU> [回退可见化] 算子=sppf 类别=backward_once: run_gpu_backward 失败 → 精确 CPU backward 累计=1（同一组合仅首次与 2 的幂次提示）原因=GPU backward 路径不可用
+[44252] |WAR|<NN_GPU> [回退可见化] 算子=sppf 类别=backward_once: backward_gpu_tensor 失败 → 既有路径 累计=2
+[44252] |WAR|<NN_GPU> [回退可见化] 算子=sppf 类别=backward_once: run_gpu_backward 失败 → 精确 CPU backward 累计=2
+…（续 累计=4、8、16 …）
+```
+
+即：**SPPF 在 30 轮训练中每轮静默回落 CPU**，此前零告警——这正是本节要消除的盲区（其前向恒回退的原因见上「已 GPU 化算子」表）。
 
 ### 对拍验证
 

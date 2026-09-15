@@ -2,8 +2,22 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.23
+**最新版本**: 1.14.24
 **更新日期**: 2026-09-15
+
+---
+
+## [1.14.24] - 2026-09-15
+
+### 🚀 C2f 复合算子 GPU 前向+反向 + DAGTrainer 反向设备感知路径 + 静默回退可见化
+
+- **新增两个配置驱动 GPU 原语**：`_channel_slice`（通道区间拷贝，区间外置零）与 `_elementwise_add`（`out = a + b`，非有限值置 0 —— GPU 加法 shader 自带 `isnan/isinf → 0`），经 registry 注册、`create_sub` 构造，**不加入 `subs_`**（避免污染 `parameters()`/`init_params`/`sync` 的遍历语义）
+- **`GpuOperator` 新增 `backward_gpu_tensor`**（GPU 张量进出，梯度不出 GPU）：conv2d / batch_norm / silu 已实现；`C2fOperator` 改为 `CompositeOperator + gpu::GpuOperator` 多继承并实现 **GPU 驻留前向与反向**（cv1 → chunk → bottleneck → cat → cv2 全链子算子委托，唯一 CPU 边界是参数梯度）
+- **`DAGTrainer::backward_once` 新增「GPU 常驻反向路径」**（设备一致性契约）：GPU 算子读上游梯度优先取 GPU 数据（零传输）→ 缺失则自行从 CPU 侧上传一次 → 两侧皆无则落到既有 CPU 路径（不静默 continue、不报错）；CPU 侧取值改 `get_as_cpu`（CPU 优先、缺失从 GPU 取回）；新增「权威标记」与 `TensorRouter::erase_cpu`（**单一权威**：GPU 权威写回必须让 CPU 侧失效 —— 否则 `get_as_cpu` 优先命中残留旧值 ⇒ 静默少累加/丢梯度）
+- **静默回退可见化（S7）**：新增 `include/AI/neural_network/compute/gpu_path_telemetry.h` + 同名 `.cpp`，按 **(算子, 类别)** 去重、**首次 `_war` 打印 + 其后仅在 2 的幂次提示**（对数级日志）；埋点 5 类：conv2d / batch_norm / silu 的 `forward_device` 失败回落、**`C2fOperator` 内部的 `if (!want_gpu)` 回退**（DAG 层观察不到的盲区）、框架层（`dag_trainer.cpp` 4 处 + `inference_engine.cpp` 2 处）。控制流零改动，且计数可被测试断言
+- **验证**：`test_gpu_c2f` 由 12 → **22 个用例**（含 fan-out DAG 的 CPU vs RHI 运行时门禁：计数门 `gpu_resident_backward_attempts("conv2d") == 64` + loss 轨迹 `max_diff < 1e-4`，并已用两次反例实验证明其区分力）；GL benchmark `GPU 真实 dispatch 次数` **11190 → 20910（+87%）**，同一次测量中 CPU 30 轮 loss `22.8506 → 14.2169` 与改动前逐位相同（CPU 路径零回归）；回归 `test_dag_trainer` 5/5、`test_yolov8_loss` 15/15、`test_gpu_training_e2e` 通过
+- **口径修订**：原记录「1.14.20 训练 CPU/DX12 loss 均 22.8506→14.2169」曾被当作 GPU 链路通过的依据 —— **两端 4 位小数完全相同恰是 GPU 未有效参与的旁证**，不再作为证据；改用「dispatch 计数 / GPU 利用率上升 + 端到端优于 CPU + loss 稳定下降」口径。端到端性能复测由使用者空闲时执行
+- **本轮实测发现的两个既有缺陷（未修，已登记 CONTEXT「已知问题」与计划台账）**：① `Optimizer::add_parameters`（`optimizer.cpp:20-22`）每次调用都 `params_.clear()`，而 `DAGTrainer` 在算子上**循环调用**它（`dag_trainer.cpp:301-302`）⇒ **只有拓扑序末位算子的参数被更新**，且任何 loss 轨迹门禁都无法观测上游参数梯度错误；② Concat 的 GPU 前向（**全部输入在 GPU** 时走 shader）静默算错值（`gpu/shaders/concat_shader.h:74` 的 `row * prefix + col`，实测 `max_diff=105`）
 
 ---
 

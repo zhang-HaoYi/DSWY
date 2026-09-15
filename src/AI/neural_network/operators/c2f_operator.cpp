@@ -20,6 +20,8 @@
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/silu_operator.h"
 #include "AI/neural_network/compute/compute_context.h"
+// 静默回退可见化（spec S7）：C2f 的 CPU 回退发生在**算子内部**，DAG 层观察不到 ⇒ 在此埋点
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 
 #include <algorithm>
 #include <any>
@@ -560,6 +562,21 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
             return mylib::result<gpu::ComputeOutput>::failure(
                 mylib::error_code::unavailable, "C2f GPU 回退缺少 CPU 输入");
         }
+        // 静默回退可见化（spec S7 的关键点，Task 4 复审 M1 / 计划台账 :2899）：
+        // 本层是在**算子内部**返回 success 的 CPU 结果 ⇒ DAG 层（只看返回的 ComputeOutput 是
+        // GPU 还是 CPU）**观察不到**这次回退。若只在 DAG 层埋点，「静默回退可见化」会形式上
+        // 完成、实质盲区仍在 ⇒ 可见化必须打在**这条分支**上。
+        // 去重按 (算子, 类别) 首次打印 + 累计计数（每层每 batch 都会经过此处）。
+        // 子原因逐项判定（首次那条日志里带出来），使「设备=CPU（本就该走 CPU）」与
+        // 「设备=RHI 却因 ctx/setup/配置不满足而回退」一眼可分。
+        std::string c2f_why;
+        if (compute_device() != compute::compute_device::RHI) c2f_why = "设备=CPU（非 RHI，本就该走 CPU）";
+        else if (!ctx.available())                        c2f_why = "GPU 上下文不可用";
+        else if (!slice_op_ || !add_op_)                  c2f_why = "setup 未就绪（编排子算子缺失）";
+        else if (cv1_ops_.empty() || cv2_ops_.empty())    c2f_why = "setup 未就绪（cv1/cv2 子链为空）";
+        else if (in_channels_ == 0)                       c2f_why = "通道数未配置（in_channels=0）";
+        else                                              c2f_why = "入口条件不满足";
+        diagnostics::note_gpu_fallback("c2f", "forward_device 回退 → CPU 前向", c2f_why);
         auto r = forward(in.cpu);
         if (!r.ok()) {
             return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());

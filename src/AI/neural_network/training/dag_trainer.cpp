@@ -35,6 +35,8 @@
 // - gpu_operator.h 同款包含（已在上一行存在；#pragma once ⇒ 重复包含无害，与 plan Task 6 Step 1 一致）
 // - elementwise_add_operator.h：提供 ElementwiseAddOperator::add_gpu（GPU 侧梯度累加助手）
 #include "AI/neural_network/operators/elementwise_add_operator.h"
+// Task 7（S7）静默回退可见化 + 新块命中计数（Step 1b 运行时门禁）
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "message/print.hpp"
 #include "AI/neural_network/data/batch_visualizer.h"
 #include "AI/neural_network/registry/dataset_registry.h"
@@ -560,6 +562,11 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
                     if (have_grad) {
                         auto gb = gop->backward_gpu_tensor(g_grad);
+                        // 遥测（Task 7 Step 1b 运行时门禁）：记录「GPU 常驻反向」入口**确实被走到**
+                        // 及其成败。这是「新路径被走到」与「静默回退到 CPU」唯一可断言的运行时分界：
+                        // dispatch 计数是粗粒度代理（无法区分本块与下方旧 run_gpu_backward 通道，
+                        // 后者同样会 dispatch），参数梯度/loss 对拍又无法察觉"换条路也算对"。
+                        diagnostics::note_gpu_resident_backward(op->type().c_str(), gb.ok());
                         if (gb.ok()) {
                             auto gpu_dx = gb.value();
                             const std::string& upstream_name = deps_g[0];
@@ -617,6 +624,18 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             }
                             continue;   // GPU 路径成功 → 跳过下方既有 CPU 路径（含旧 run_gpu_backward 通道）
                         }
+                        // 新块入口已命中（上面 note_gpu_resident_backward 记了一次失败尝试）但
+                        // `backward_gpu_tensor` 失败 ⇒ 落到下方既有路径。回退可见化（S7）：
+                        // 按 (算子, 类别) 首次打印 + 累计计数。
+                        diagnostics::note_gpu_fallback(
+                            op->type().c_str(), "backward_once: backward_gpu_tensor 失败 → 既有路径",
+                            gb.message());
+                    } else {
+                        // 结构上适用（单输入 + supports_gpu + 是 GpuOperator + has() 门通过）却
+                        // **梯度两侧都不可用** ⇒ 本层 GPU 常驻反向无法进行，静默落到下方既有路径。
+                        // 这正是「GPU 覆盖率上不去但零告警」的典型形态 ⇒ 记入回退台账（按组合去重）。
+                        diagnostics::note_gpu_fallback(
+                            op->type().c_str(), "backward_once: GPU 常驻反向不可用（梯度两侧均无）");
                     }
                     // GPU 路径不可用/失败 → 落到下方既有路径（含既有 run_gpu_backward 通道）
                 }
@@ -676,6 +695,11 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         continue;
                     }
                     // GPU backward 失败 → 回退到精确 CPU
+                    // 回退可见化（S7 / Task 2 复审 Minor 4）：该处此前不打印失败原因就回落 CPU
+                    //（算子级硬失败 ≠ 框架级显式报错）⇒ 记入台账（首次打印时带出具体消息）。
+                    diagnostics::note_gpu_fallback(
+                        op->type().c_str(), "backward_once: run_gpu_backward 失败 → 精确 CPU backward",
+                        gpu_bwd.message());
                 }
             }
 
@@ -687,6 +711,11 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
                     if (!gop->sync_cpu_backward_cache_from_gpu()) {
                         print(MES::_war, "DAGTrainer: " + op_name + " sync_cpu_backward_cache_from_gpu 失败，跳过该算子 backward");
+                        // 台账口径与本条 `_war` 一致（Task 7「执行口径」要求确认两处口径统一）：
+                        // 该分支是「静默丢弃整个算子反向」（比回退 CPU 更严重）⇒ 一并计数，可被测试断言。
+                        diagnostics::note_gpu_fallback(
+                            op->type().c_str(),
+                            "backward_once: sync_cpu_backward_cache_from_gpu 失败（跳过该算子 backward）");
                         continue;
                     }
                 }

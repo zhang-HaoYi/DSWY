@@ -12,7 +12,10 @@
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/elementwise_shader.h"
+// 静默回退可见化（spec S7 / 计划 Task 7 Step 1）：回退台账
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include <cmath>
+#include <string>
 
 namespace AI::neural_network::operators {
 
@@ -87,6 +90,12 @@ mylib::result<gpu::ComputeOutput> SiluOperator::forward_device(
         return mylib::result<gpu::ComputeOutput>::failure(
             mylib::error_code::internal_error, "SiLU GPU 回退缺少 CPU 输入");
     }
+    // 静默回退可见化（spec S7）：同 conv2d —— 仅首次按 (算子, 类别) 打印 + 累计计数
+    diagnostics::note_gpu_fallback(
+        "silu", "forward_device 回退 → CPU 前向",
+        std::string("目标设备=") +
+            (compute_device() == compute::compute_device::RHI ? "RHI" : "CPU") +
+            " GPU 失败原因=" + gout.message());
     auto r = forward(in.cpu);
     if (!r.ok()) {
         return mylib::result<gpu::ComputeOutput>::failure(r.error(), r.message());

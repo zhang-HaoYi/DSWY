@@ -47,6 +47,10 @@
 
 #include "rhi/force_register_all.h"
 #include "debug/test.hpp"
+// ⚠️ include 顺序（dag_trainer.h 头注释的显式要求）：loss_registry.h 必须在任何引入
+// `AI::neural_network::runtime` 命名空间的头（下方 runtime/tensor_router.h）**之前**解析，
+// 故把 dag_trainer.h 提到最前（Task 7 Step 1b 门禁需要 DAGTrainer 端到端训练）。
+#include "AI/neural_network/training/dag_trainer.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/registry/operator_registry.h"
@@ -54,6 +58,8 @@
 #include "AI/neural_network/operators/c2f_operator.h"
 #include "AI/neural_network/gpu/gpu_operator.h"
 #include "AI/neural_network/basic/parameter.h"
+// Task 7 Step 1b：回退台账 / 新块命中计数（运行时门禁的可断言量）
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1595,7 +1601,310 @@ DEBUG_TEST_F(gpu_c2f_fixture, tensor_router_single_authority_after_gpu_writeback
     DEBUG_EXPECT_TRUE(router.has("stale"));
 }
 
+// ==============================================================================
+// 用例 20（Task 7 Step 1 / S7）：静默回退可见化 —— 真实回退路径必须被记入台账
+// ==============================================================================
+//
+// 动机：spec S7「为 `forward_device` 的 CPU 回退分支补一条可观测日志/计数，避免本次定位过程中
+//   『零告警但实际大量回退』的盲区重现」。可见化必须在**真实回退点**上生效（而不是只有台账
+//   内部的算术正确），且必须**不洪泛**：回退发生在每层每 batch，逐次打印会淹没日志。
+//
+// 断言设计：
+//   ① 真实路径：设备=CPU 的 `C2fOperator::forward_device` 连续 3 次都**必须**记一次回退
+//      —— 这是 C2f 内部的 `!want_gpu` 分支（Task 4 复审 M1：该回退在**算子内部**返回 success，
+//      DAG 层观察不到 ⇒ 只在 DAG 层埋点等于没埋）；
+//   ② 去重键 = (算子, 类别)：同组合累加计数、不同类别独立计数；
+//   ③ 其他算子不受影响；`reset_gpu_telemetry()` 后归零。
+//   打印侧（`_war` 仅首次 + 2 的幂）不在此断言（日志文本不可断言），由步骤 ① 的计数代理。
+DEBUG_TEST_F(gpu_c2f_fixture, silent_cpu_fallback_is_observable) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    const std::string cat = "forward_device 回退 → CPU 前向";
+
+    // ① 真实回退路径 ×3（同一组合）
+    diagnostics::reset_gpu_telemetry();
+    operators::C2fOperator op;
+    std::mt19937 rng(77);
+    DEBUG_EXPECT_TRUE(build_c2f(op, rng));
+    op.set_compute_device(compute::compute_device::CPU);   // 设备=CPU ⇒ 入口门 !want_gpu 命中
+    auto in = make_input({k_batch, k_in_ch, k_h, k_w}, 3);
+    for (int i = 0; i < 3; ++i) {
+        auto r = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+        DEBUG_EXPECT_TRUE(r.ok());
+    }
+    const uint64_t n_c2f = diagnostics::gpu_fallback_count("c2f", cat);
+    std::cout << "[fallback-ledger] c2f 回退计数=" << n_c2f
+              << " 该算子合计=" << diagnostics::gpu_fallback_count_for_op("c2f")
+              << " 全局合计=" << diagnostics::gpu_fallback_total() << std::endl;
+    DEBUG_EXPECT_EQ(n_c2f, static_cast<uint64_t>(3));
+    DEBUG_EXPECT_EQ(diagnostics::gpu_fallback_count_for_op("c2f"), static_cast<uint64_t>(3));
+    DEBUG_EXPECT_EQ(diagnostics::gpu_fallback_total(), static_cast<uint64_t>(3));
+    DEBUG_EXPECT_EQ(diagnostics::gpu_fallback_count_for_op("conv2d"), static_cast<uint64_t>(0));
+
+    // ② 去重键 = (算子, 类别)：换类别 ⇒ 独立计数，原组合不变
+    diagnostics::note_gpu_fallback("c2f", "另一个类别", "测试用");
+    DEBUG_EXPECT_EQ(diagnostics::gpu_fallback_count("c2f", cat), static_cast<uint64_t>(3));
+    DEBUG_EXPECT_EQ(diagnostics::gpu_fallback_count("c2f", "另一个类别"), static_cast<uint64_t>(1));
+    DEBUG_EXPECT_EQ(diagnostics::gpu_fallback_count_for_op("c2f"), static_cast<uint64_t>(4));
+    DEBUG_EXPECT_EQ(diagnostics::gpu_fallback_snapshot().size(), static_cast<size_t>(2));
+
+    // ③ 清零
+    diagnostics::reset_gpu_telemetry();
+    DEBUG_EXPECT_EQ(diagnostics::gpu_fallback_total(), static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(diagnostics::gpu_fallback_count_for_op("c2f"), static_cast<uint64_t>(0));
+
+    std::cout << "[fallback-ledger] 可见化台账语义断言通过（真实回退点 ×3 + 去重键 + 清零）"
+              << std::endl;
+}
+
+// ==============================================================================
+// 用例 21（Task 7 Step 1b 运行时门禁）：fan-out DAG 的 CPU vs RHI 对拍 + 新块命中断言
+// ==============================================================================
+//
+// 动机（Task 6 实施实况第 4 条登记的缺口）：
+//   Task 6 把「GPU 常驻反向」接进 `DAGTrainer::backward_once`（`dag_trainer.cpp` 反向循环新块），
+//   但**现有可执行测试都没有进入该块** —— `test_gpu_training_e2e` 是 dense→relu 链（dense 未
+//   override `backward_gpu_tensor`，实测 0 次调用），`test_dag_trainer` 是纯 CPU。⇒ 新路径当时
+//   只有「语义门（用例 18/19）+ 代码推导 + 非计时 dispatch 计数」作为证据。
+//
+// 本用例给出**两类**证据（互不覆盖，缺一不可）：
+//   ① **入口命中计数**（`diagnostics::gpu_resident_backward_*`）：断言新块**确实被执行**
+//      —— 尝试数 == 精确期望值（每个「单输入 + 支持 GPU + 是 GpuOperator」的算子在每次反向
+//      都应进入新块）且成功数 == 尝试数。
+//      ⇒ 这是「新路径被走到」与「静默回退到 CPU」**唯一可断言的运行时分界**：
+//        · 静默回退（新块不可达 / 未命中）⇒ 尝试数 = 0 ⇒ 精确相等断言必红；
+//        · `backward_gpu_tensor` 失败 ⇒ 成功数 < 尝试数，且回退台账 conv2d 计数 > 0 ⇒ 红。
+//      反例实验（本轮实测）：把新块入口条件改成不可达后重编，本用例变红（尝试数 64 → 0）。
+//   ② **数值等价**：`cfg.device=CPU` 与 `=RHI` 各训练 4 轮（同 seed ⇒ 权重初始化逐位相同、
+//      数据集确定性、无 shuffle 抖动），断言 loss 轨迹逐轮一致。
+//      ⇒ 能抓住「混合链路的**前向**/末端反向被改坏」（例如 GPU 前向错值、梯度 NaN）。
+//      ⚠️ **覆盖边界（如实声明）**：本断言**覆盖不到「上游 GPU 反向累加算错」**。原因是
+//        `DAGTrainer::run` 的优化器注册存在既有缺陷 ——
+//        `for (op : operators) optimizer.add_parameters(op->parameters())`，而
+//        `Optimizer::add_parameters()` 内部 `params_.clear()`（`optimizer.cpp:20-30`），
+//        即**每次调用都清空**、最终只保留**最后一个算子**的参数。故本图里 c1/c2（上游 conv）
+//        的权重梯度**永不落地**，X1 类"少累加"错误在 loss 轨迹上不可观测。
+//        本轮**未修**（属优化器语义变更、会移动全部训练基线，超出 Task 7 范围）⇒ 只登记。
+//        ⇒ 上游反向累加的数值正确性仍由「用例 9-17 的算子级反向对拍（max_diff < 1e-3）」
+//          与「用例 19 的 TensorRouter 单一权威语义门」覆盖；本用例负责**运行时可达性**。
+//
+// 场景（X1 的最小复现结构：一个名字被 ≥2 个消费者消费，且消费者分属 GPU 路径与 CPU 路径）：
+//   c1  = conv2d(3→4)                名字 "c1" 被**两个**消费者消费
+//         ├─ c2  = conv2d(4→4)       ← 单输入 ⇒ 反向走**新块**（conv2d override backward_gpu_tensor）
+//         └─ cat1= concat(c1,c2,input) ← 3 输入 ⇒ 反向 `deps.size()>1`，只能走**既有 CPU 路径**
+//   c3  = conv2d(11→2)  ← 末端算子（其参数是当前唯一会被优化器更新的参数 ⇒ loss 轨迹会动）
+//   反向降序 = [c3, cat1, c2, c1]：cat1 先写 c1 的 **CPU 侧**梯度，c2 后做 **GPU 权威写回**
+//   （`store_gpu_authoritative` = `store_compute` + `erase_cpu`）⇒ 正是「CPU 侧残留旧值优先命中
+//   ⇒ 静默少累加」的可达形态；随后 c1 读 `get_as_cpu("c1")` 必须是 GPU 权威值。
+//   故本用例是该链路形态的**运行时可达性门禁**（`TensorRouter` 的单一权威语义层由用例 19 覆盖）。
+//   ⚠️ 由于 `Optimizer::add_parameters` 的既有缺陷（每次调用 `params_.clear()`，见下方注释），
+//      本用例的 **loss 对拍无法观测上游参数梯度错误** —— 那半由用例 19 与算子级反向对拍（用例 9–17）承担。
+//
+// ⚠️ cat1 的第三个输入故意用图输入 `"input"`（DAGBuilder 支持该虚拟依赖名，
+//   `dag_builder.cpp:484`）。原因：**concat 的 GPU 前向（全 GPU 输入时走 shader）当前是错的**
+//   ——（本轮新发现，既有缺陷，不在 Task 7 范围、未修）shader 用
+//   `src = row * prefix + col`（`concat_shader.h:74`）而正确式为 `row * suffix + col`
+//   （且 prefix>1 时其"按输入连续分块"的模型本身不成立）；实测 `[1,4,6,6] ×2` 沿 dim=1
+//   的 GPU 输出与 CPU 参考 `max_diff=105`（元素 36 期望 36、实得 1）。
+//   掺入一个 CPU 侧输入使 concat 内部走 **CPU 回退**（`all_gpu == false`，数值正确），
+//   从而让本用例的 loss 对拍不受该既有缺陷污染（本用例测的是**反向**，不是 concat 前向）。
+
+// 确定性回归数据集：输入 [in_ch,H,W]，目标 [out_ch,H,W]（out_ch = c3 输出通道数）
+class fanout_dataset : public data::Dataset {
+public:
+    fanout_dataset(size_t n, size_t in_ch, size_t out_ch, size_t h, size_t w)
+        : n_(n), in_ch_(in_ch), out_ch_(out_ch), h_(h), w_(w) {}
+
+    size_t size() const override { return n_; }
+
+    mylib::result<data::Sample> get(size_t index) const override {
+        if (index >= n_) {
+            return mylib::result<data::Sample>::failure(
+                mylib::error_code::out_of_range, "fanout_dataset: 越界");
+        }
+        data::Sample s;
+        const size_t in_total = in_ch_ * h_ * w_;
+        std::vector<float> x(in_total);
+        for (size_t k = 0; k < in_total; ++k) {
+            // 确定性（无随机源）：逐样本整体平移 + 通道/位置错位
+            x[k] = static_cast<float>((index * 13 + k * 7) % 97) / 97.0f - 0.5f;
+        }
+        s.input = Tensor({in_ch_, h_, w_}, x);
+
+        const size_t out_total = out_ch_ * h_ * w_;
+        std::vector<float> t(out_total);
+        for (size_t k = 0; k < out_total; ++k) {
+            t[k] = 0.5f * x[k % in_total] + 0.25f;
+        }
+        s.target = Tensor({out_ch_, h_, w_}, t);
+        return mylib::result<data::Sample>::success(std::move(s));
+    }
+
+private:
+    size_t n_, in_ch_, out_ch_, h_, w_;
+};
+
+// fan-out 配置（`operator_fusion=false`：融合算子无配套 GPU 反向，会掩盖本用例的目标路径）
+static NetworkConfig make_fanout_config() {
+    NetworkConfig config;
+    config.name = "task7_fanout_gate";
+    config.version = "1.0";
+    config.operator_fusion = false;
+
+    config.operators = {
+        {"conv2d", {{"in_channels", 3}, {"out_channels", 4}, {"kernel_size", 3},
+                    {"stride", 1}, {"padding", 1}}, "c1"},
+        {"conv2d", {{"in_channels", 4}, {"out_channels", 4}, {"kernel_size", 3},
+                    {"stride", 1}, {"padding", 1}}, "c2"},
+        {"concat", {}, "cat1"},   // dim 默认 1（4D [1,C,H,W] 的通道维）
+        {"conv2d", {{"in_channels", 11}, {"out_channels", 2}, {"kernel_size", 3},
+                    {"stride", 1}, {"padding", 1}}, "c3"}
+    };
+    config.connections = {
+        {"c1", "c2"},
+        {"c1", "cat1"},
+        {"c2", "cat1"},
+        {"input", "cat1"},        // 第三个输入：图输入（CPU 侧）⇒ 迫使 concat 内部走 CPU 回退
+        {"cat1", "c3"}
+    };
+
+    config.loss.type = "mse";
+    return config;
+}
+
+struct fanout_train_result {
+    bool ok = false;
+    std::string msg;
+    std::vector<float> losses;
+};
+
+// 一端训练（每端一个独立 DAGTrainer ⇒ 权重按同一 seed 重新初始化，CPU/GPU 起点逐位相同）
+static fanout_train_result run_fanout_train(compute::compute_device dev,
+                                            const data::Dataset& ds, int epochs) {
+    fanout_train_result r;
+    training::DAGTrainer trainer;
+    auto built = trainer.build(make_fanout_config());
+    if (!built.ok()) { r.msg = "DAG 构建失败: " + built.message(); return r; }
+
+    training::TrainConfig tc;
+    tc.epochs = epochs;
+    tc.batch_size = 4;              // 8 样本 / 4 = 2 个 batch；反向按**逐样本**执行（`dag_trainer.cpp:896-898` 的 mse 分支）⇒ 每 epoch 8 次反向（门禁计数 64 = 4 epochs × 8 samples × 2 个单输入 GPU 算子）
+    tc.learning_rate = 0.01f;
+    tc.seed = 42;
+    tc.log_every = 0;               // 关闭逐 batch 日志（数值行由本用例自己打印）
+    tc.optimizer = "sgd";
+    tc.lr_scheduler_type = "none";  // 两端同参同调度（不做计时，只看数值）
+    tc.device = dev;
+
+    auto rr = trainer.run(ds, tc);
+    if (!rr.ok()) { r.msg = "run 返回失败: " + rr.message(); return r; }
+    if (!rr.value().ok) { r.msg = "训练失败: " + rr.value().message; return r; }
+    r.ok = true;
+    r.losses = rr.value().losses;
+    return r;
+}
+
+DEBUG_TEST_F(gpu_c2f_fixture, dag_fanout_cpu_vs_gpu_gate) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+    ensure_built_in_registered();
+
+    constexpr int kEpochs = 4;
+    constexpr size_t kSamples = 8;
+    // 每个样本的反向中，进入新块的算子数 = 「单输入 + supports_gpu + GpuOperator」的算子数
+    // = c2（4→4）与 c3（11→2）：恰好 2 个。⇒ 期望尝试数 = epochs × samples × 2（精确值断言：
+    //   「每一个」都进了新块，而不是"至少进了一次"，否则静默回退仍能糊过去）
+    constexpr uint64_t kExpectedAttempts =
+        static_cast<uint64_t>(kEpochs) * static_cast<uint64_t>(kSamples) * 2ull;
+    // 容差：GPU 侧 conv 前向/反向与 CPU 的逐元素差实测约 5e-7（`test_gpu_conv2d`），
+    // 4 轮 loss 量级约 1e-1 ⇒ 1e-4 留有 2 个数量级余量，同时远小于"错值/错链路"的偏差。
+    constexpr float kLossTol = 1e-4f;
+
+    fanout_dataset ds(kSamples, 3, 2, 6, 6);
+
+    // ── ① CPU 端（对照组）：不得触碰 GPU（use_gpu==false ⇒ 新块不可达、零回退记录）──
+    diagnostics::reset_gpu_telemetry();
+    auto cpu_r = run_fanout_train(compute::compute_device::CPU, ds, kEpochs);
+    DEBUG_EXPECT_TRUE(cpu_r.ok);
+    if (!cpu_r.ok) {
+        std::cout << "[fanout-gate] CPU 端: " << cpu_r.msg << std::endl;
+        return;
+    }
+    const uint64_t cpu_attempts  = diagnostics::gpu_resident_backward_attempts();
+    const uint64_t cpu_fallbacks = diagnostics::gpu_fallback_total();
+    DEBUG_EXPECT_EQ(cpu_attempts, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(cpu_fallbacks, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(cpu_r.losses.size(), static_cast<size_t>(kEpochs));
+
+    // ── ② RHI 端：新块必须真的被走到 + 数值与 CPU 等价 ──
+    diagnostics::reset_gpu_telemetry();
+    auto gpu_r = run_fanout_train(compute::compute_device::RHI, ds, kEpochs);
+    DEBUG_EXPECT_TRUE(gpu_r.ok);
+    if (!gpu_r.ok) {
+        std::cout << "[fanout-gate] RHI 端: " << gpu_r.msg << std::endl;
+        return;
+    }
+
+    const uint64_t attempts   = diagnostics::gpu_resident_backward_attempts("conv2d");
+    const uint64_t successes  = diagnostics::gpu_resident_backward_successes("conv2d");
+    const uint64_t attempts_all = diagnostics::gpu_resident_backward_attempts();
+    const uint64_t fallback_conv = diagnostics::gpu_fallback_count_for_op("conv2d");
+    const auto snapshot = diagnostics::gpu_fallback_snapshot();
+
+    std::cout << "[fanout-gate] ===== Task 7 Step 1b 运行时门禁（fan-out DAG）=====" << std::endl;
+    std::cout << "  DAG: c1=conv2d(3->4) → { c2=conv2d(4->4)[GPU 反向路径],"
+                 " cat1=concat(c1,c2,input)[CPU 反向路径] } → c3=conv2d(11->2)" << std::endl;
+    std::cout << "  新块入口命中: conv2d 尝试=" << attempts << "（期望 " << kExpectedAttempts
+              << "）成功=" << successes << "（全算子合计=" << attempts_all
+              << "）；CPU 端尝试=" << cpu_attempts << std::endl;
+    std::cout << "  回退台账: conv2d=" << fallback_conv
+              << " 合计=" << diagnostics::gpu_fallback_total() << std::endl;
+    for (const auto& e : snapshot) {
+        std::cout << "    - [" << e.op << "] " << e.category << " 次数=" << e.count
+                  << (e.detail.empty() ? std::string() : (" 原因=" + e.detail)) << std::endl;
+    }
+
+    // 断言 Ⓐ（区分力核心）：新路径**每一次**都被执行，且零失败、零回退
+    DEBUG_EXPECT_EQ(attempts, kExpectedAttempts);   // 静默回退 ⇒ 0（精确值，非 "> 0"）
+    DEBUG_EXPECT_EQ(successes, attempts);           // 失败尝试会落回既有路径
+    DEBUG_EXPECT_EQ(fallback_conv, static_cast<uint64_t>(0));
+
+    // 断言 Ⓑ（数值等价）：loss 轨迹逐轮一致
+    const size_t n_cmp = (cpu_r.losses.size() < gpu_r.losses.size())
+        ? cpu_r.losses.size() : gpu_r.losses.size();
+    DEBUG_EXPECT_EQ(n_cmp, static_cast<size_t>(kEpochs));       // 长度断言（防空转比较）
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < n_cmp; ++i) {
+        const float d = std::fabs(cpu_r.losses[i] - gpu_r.losses[i]);
+        max_diff = std::max(max_diff, d);
+        std::cout << "  epoch " << (i + 1) << ": CPU=" << cpu_r.losses[i]
+                  << " RHI=" << gpu_r.losses[i] << " |diff|=" << d << std::endl;
+    }
+    std::cout << "  loss 轨迹 max_diff = " << max_diff << "（容差 " << kLossTol << "）" << std::endl;
+
+    DEBUG_EXPECT_TRUE(std::isfinite(gpu_r.losses.front()));
+    DEBUG_EXPECT_TRUE(std::isfinite(gpu_r.losses.back()));
+    DEBUG_EXPECT_GT(cpu_r.losses.front(), 0.0f);                  // 防"全零 loss 假绿"
+    DEBUG_EXPECT_TRUE(max_diff < kLossTol);
+    // 轨迹必须**真的在动**（否则"冻结权重下的恒等比较"是真空绿）
+    DEBUG_EXPECT_TRUE(std::fabs(cpu_r.losses.back() - cpu_r.losses.front()) > 0.0f);
+
+    // 台账/计数清零（避免污染同进程后续用例的断言）
+    diagnostics::reset_gpu_telemetry();
+}
+
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
     return debug::test::run_all_tests();
 }
+
