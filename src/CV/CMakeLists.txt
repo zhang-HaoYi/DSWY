@@ -12,6 +12,7 @@ add_library(mylib_CV STATIC
     hash/hash_library.cpp
     algo/felzenszwalb.cpp
     gpu/gpu_backend.cpp
+    capture/screen_capture.cpp
 )
 
 target_include_directories(mylib_CV PUBLIC
