@@ -11,6 +11,7 @@ add_library(mylib_CV STATIC
     hash/hash_database.cpp
     hash/hash_library.cpp
     algo/felzenszwalb.cpp
+    algo/orb.cpp
     gpu/gpu_backend.cpp
     capture/screen_capture.cpp
 )
