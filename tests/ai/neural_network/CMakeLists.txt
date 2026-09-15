@@ -103,6 +103,12 @@ mylib_add_executable(
     SOURCES test_operators.cpp
     DEPENDS ai_neural_network debug_test
 )
+# 补接线（复审修复轮 M6）：mylib_ai_neural_network 含 GPU 专属 TU compute_context_vram.cpp
+# （引用 __imp_glewIsSupported / __imp_glGetIntegerv），纯 CPU 测试目标也会被连带拉入，
+# 故与 test_gpu_c2f 同款补链 GL 后端解析 GLEW 符号，否则 LNK2001×2 + LNK1120
+target_link_libraries(test_operators PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
 add_test(NAME test_operators COMMAND test_operators)
 
 # ------------------------------------------------------------------------------

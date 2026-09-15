@@ -2266,12 +2266,20 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 
 **Covers:** S5, S7
 
-**状态：代码交付完成（DX12 侧端到端对拍全绿）；GL 侧两个新用例当前为红，根因是既有 RHI 的 GL 绑定镜像缺陷（见下方"实施实况"第 5 条与遗留项台账），非本任务引入、亦不在本任务允许的改动范围内。**
+**状态：✅ 完成（含复审修复轮）。GL 与 DX12 两侧全部数值门禁为绿 —— `test_gpu_c2f` 实测
+**18 tests ran / 18 PASSED / exit 0**（`build/tests/Release/neural_network/test_gpu_c2f.exe`，0 个跳过标记，
+两侧数值行俱在 ⇒ 真执行，见 Step 4）。
+本任务一轮内的"GL 侧为红"已闭环：根因是既有 RHI 的 GL 绑定镜像缺陷，已由后续提交 **e1218b7**
+（`fix(rhi): GL 绑定镜像在对象销毁时按句柄失效，修复句柄复用导致的 glBindBufferBase 误跳`）修复
+（见下方"实施实况"第 5/6 条）；复审修复轮补齐了 **I2**（生产配置反向门禁 6 个用例）、**I3**（参数对拍计数）、
+**I4**（NaN 语义注记 + 区分力判据）、**M1**（GL 缺陷表述同步）、**M6**（`test_operators` 回归，含一处 CMake
+补链接），并以**反例实验**证明新用例有真实区分力 —— 见实施实况第 7 条与 Step 4b/4c。**
 
 **Files:**
 - Modify: `src/AI/neural_network/operators/c2f_operator.cpp`（`backward_gpu_tensor` + 私有 `sanitize_grad_gpu`）
-- Modify: `include/AI/neural_network/operators/c2f_operator.h`（`backward_gpu_tensor` 声明、`sanitize_grad_gpu`、成员 `gpu_sanitize_zero_`；删除 Task 4 遗留的"本任务不声明 backward_gpu_tensor"注记）
-- Test: `tests/ai/neural_network/test_gpu_c2f.cpp`（追加用例 9 / 9b / 10 / 11 共 **4 个** + 探针 helper）
+- Modify: `include/AI/neural_network/operators/c2f_operator.h`（`backward_gpu_tensor` 声明、`sanitize_grad_gpu`、成员 `gpu_sanitize_zero_`；删除 Task 4 遗留的"本任务不声明 backward_gpu_tensor"注记；**复审修复轮补**：CPU/GPU 的 NaN 语义**有意分歧**注记 + "参数梯度不做 sanitize"实测记录）
+- Test: `tests/ai/neural_network/test_gpu_c2f.cpp`（追加用例 9 / 9b / 10 / 11 共 **4 个** + 探针 helper；**复审修复轮再追加用例 12–17 共 6 个** + 探针参数化 + I3 对拍计数 + I4 区分力断言，套件 12 → **18** 个用例）
+- Build: `tests/ai/neural_network/CMakeLists.txt`（**复审修复轮 M6 补**：`test_operators` 补 `$<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>` —— 既有接线缺口，该目标自 **670280bd** 起无法链接，详见台账两行）
 - Doc: 本节
 
 **Interfaces（最终形态）**
@@ -2308,20 +2316,57 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 > 返回前再校验 `grad_input.element_count() == B*in_channels_*HW` 并显式
 > `set_shape({B, in_channels_, H, W})`（上层据此解析维度）。
 >
-> **5. ⚠️ GL 后端当前不正确 —— 既有的 RHI 绑定镜像缺陷（非本任务代码）。**
-> 同一份 C2f GPU 反向代码：**DX12 与 CPU 逐元素一致**（干净路径 `max_diff=2.15e-06`、参数梯度
+> **5. ⚠️ GL 后端当前的"链式 GPU 反向不正确"已由 e1218b7 修复（本条保留为过程记录）。**
+> （原文：GL 绑定状态镜像会误跳 `glBindBufferBase`）初始定位时，同一份 C2f GPU 反向代码：
+> **DX12 与 CPU 逐元素一致**（干净路径 `max_diff=2.15e-06`、参数梯度
 > `5.72e-06`；NaN 注入路径 `非有限=0` 且 512 元素全 0、与 CPU 参考 `max_diff=0`）；
 > **GL 侧整链错误**（`max_diff=5.71`，且**注入与干净两条路径得到逐字节相同的 grad_input**，
-> 即该后端下反向完全不读上游梯度）。定位证据（本轮实测，见遗留项台账行"GL 绑定镜像误跳"）：
+> 即该后端下反向完全不读上游梯度）。定位证据（当时实测，见遗留项台账行"GL 绑定镜像误跳"）：
 > - 在**首个反向 dispatch 之前**清空 GL 绑定镜像（`reset_gl_bind_state()`）后，首级 silu 反向
 >   立刻精确到 `1.19e-07`（清空前同一调用返回全 0）；给刚释放的缓冲预置 777 毒值可证明该 dispatch
 >   **确实写了输出**（777 计数 0、零计数 512）——即"输出被写、输入读成 0"，正是"绑定点被误跳且该点
 >   已被缓冲销毁清空"的特征。
 > - 但链内仍有缓冲销毁（各叶子算子每次反向都会销毁自己绑过的 dx/dw/db/dgamma/dbeta）⇒ 镜像再次失效，
 >   一次性 reset 不足以修好整链；**批处理模式同样错**（实测 `max_diff=3.26`）。
-> - 缺陷面在 `include/rhi/opengl/gl_descriptor_set.h`（`gl_bind_cached`）与缓冲销毁路径
->   （`gl_resources.h` 的 `~gl_buffer`），**不在本任务允许改动的范围内** ⇒ 按"失败于未改文件则报告不修"
->   处理：**用例保持严格断言（不放宽、不跳过）**，作为 GL 侧该缺陷的探测器。
+> - 缺陷面是 `gl_bind_cached`（T15 优化）与缓冲销毁路径（`gl_resources.h` 的 `~gl_buffer`），
+>   当时位于 `include/rhi/opengl/gl_descriptor_set.h`。
+>
+> **6. ✅ 上述 GL 缺陷已修复（提交 e1218b7，2026-09-14），本任务的两个 GL 用例由红转绿。**
+> 修复口径：**GL 绑定镜像在对象销毁时按句柄失效**，使"句柄被复用"不再命中陈旧镜像 ⇒
+> `glBindBufferBase` 不再被误跳；`gl_bind_cached` 也随之迁到新文件
+> **`include/rhi/opengl/gl_bind_state.h`（约第 77 行）**（`gl_descriptor_set.h` 里已无此函数，
+> 测试与文档中的旧路径引用已同步修正）。
+> 复测（`build/tests/Release/neural_network/test_gpu_c2f.exe`，本轮实测）：
+> GL 干净路径 `[C2f backward GL/GPU vs CPU] grad_input n=512 非有限=0 零元素=0 max_abs=3.99803
+> shape=[1,8,8,8] | CPU 参考 非有限=0 max_abs=3.99803 vs CPU max_diff=1.43051e-06 | 参数: … 参数梯度
+> vs CPU max_diff=4.76837e-06`；GL NaN 注入路径 `非有限=0 零元素=512 max_abs=0` 与 CPU 参考 `max_diff=0`
+> （**注入与干净两条路径的 grad_input 不再相同**：干净 `max_abs=3.99803`、注入 `max_abs=0`，
+> 两者之差 3.99803 ⇒ 反向确实读了上游梯度）。
+> ⇒ **Task 6/7 可以信任 GL 的链式 GPU 反向**（下方"给 Task 6/7 的接口备注"的过期警告已一并撤销）。
+>
+> **7. ✅ 复审修复轮的补强与验证（本轮实测，收尾本任务"未验证/未提交"状态）。**
+> ① **I2 生产配置反向门禁**：`run_gpu_backward_probe`/`build_c2f` 参数化
+>    （`c2f_cfg{shortcut,batch,in_ch,out_ch,n,h,w}`，默认值＝原夹具），按出厂 `yolov8_presets.h:66/70/76/82`
+>    的真实形态补三类对拍、每类 GL + DX12 各一份：`shortcut=false`（出厂 8 个 C2f 里 4 个如此）、
+>    `batch=2`、`in_channels=6 ≠ out_channels=8`（`n_grad=384`，唯一能分辨 grad_input 是 `[B,in,H,W]`
+>    还是错拿成 `[B,out,H,W]` 的配置）。用例总数 12 → **18**。
+> ② **I3 参数对拍计数**：新增 `n_param_compared` 并断言 `n_params == n_cpu_params == n_param_compared`
+>    —— 实测打印「参数对拍=24/24 CPU参数数=24」；此前 `param_max_diff_vs_cpu` 初值 0，尺寸全不匹配时恒 0
+>    ⇒「一个都没比也算过」的空转绿。
+> ③ **I4 NaN 语义注记**：`c2f_operator.h` 三处注记写明 CPU 与 GPU 的 NaN 语义**有意分歧**（GPU 在每个 add
+>    累加点早置零 + 链尾置零，CPU 在链尾统一置零且计数告警）、且**参数梯度不做 sanitize**（实测注入 3 个
+>    非有限值 ⇒ 参数梯度 413 个非有限值 / `max|grad|=inf`，同时 `grad_input` 已置零），并给 NaN 用例加
+>    `max_param_grad_abs > 0`（全零结果无法满足的判据）。
+> ④ **反例实验（Step 4c）**：把 `c2f_operator.cpp:1010` 的 `if (shortcut_)` **反置**为 `if (!shortcut_)` 重编重跑
+>    ⇒ **10 个反向用例全红 / 8 个前向用例全绿**（`18 tests ran / PASSED 8 / FAILED 10`），随后用 `edit`
+>    逐字节还原（`c2f_operator.cpp` 回到 git clean）⇒ 新用例确有区分力，非真空绿。
+> ⑤ **M6 回归 `test_operators`**：该目标自 **670280bd**（1.14.19，`compute_context_vram.cpp` 引入 GPU 专属 TU
+>    并引用 `__imp_glewIsSupported`/`__imp_glGetIntegerv`）起即无法链接（`LNK2001×2 + LNK1120`），因为它
+>    **没有任何 `target_link_libraries`** ⇒ 本轮补 `$<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>`
+>    （与 `test_gpu_c2f` 同款）后首次可构建。实跑 `51 tests ran / 47 PASSED / 4 FAILED`，4 个失败**全部**
+>    为既有**测试夹具**缺陷（`test_operators.cpp:653/675/711/728`：进程内未注册 `upsample`/`c2f` 等类型 ⇒
+>    `create`/`create_sub` 返回 failure，随后 `.value()` 抛 `Bad optional access`），与本轮改动无关。
+>    **C2f CPU 路径未变化的证据**：`c2f_operator.cpp` 本轮零改动（git clean）+ `c2f_operator.h` 仅注释。
 >
 > - [x] **Step 1: 在测试中追加反向用例** —— 追加 **4 个**用例（初稿只列 1 个）：
 >   ① `c2f_backward_gpu_vs_cpu`（GL）：单轮 GPU `backward_gpu_tensor` 与 CPU `backward` 逐元素对拍，
@@ -2340,6 +2385,20 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 >   helper：`run_gpu_backward_probe`（CPU 参考组 + GPU 组 + 参数梯度统计一次跑完）、
 >   `inject_nonfinite_grad`、`count_nonfinite`、`print_backward_probe`；复用既有 `diff_tensors`
 >   （带长度断言与 `n_nonfinite` 计数），不另写裸 max_diff 循环。
+>   **⑤（复审修复轮 I2 补）探针参数化 + 生产配置反向对拍 6 个**：`run_gpu_backward_probe`/
+>   `build_c2f` 增加 `c2f_cfg{shortcut, batch, in_ch, out_ch, n, h, w}` 入参（默认值＝原夹具），
+>   并按出厂 `yolov8_presets.h:66/70/76/82` 的真实形态补三类反向对拍，**每类 GL + DX12 两份**：
+>   - 用例 12/15 `c2f_backward_no_shortcut_matches_cpu(_hlsl)`：`shortcut=false`
+>     （出厂 8 个 C2f 层里 4 个如此；`c2f_operator.cpp:1010-1027` 的 `if (shortcut_)` 恒等分支
+>     此前从未被数值门禁盯过）；
+>   - 用例 13/16 `c2f_backward_batch2_matches_cpu(_hlsl)`：`batch=2`（BN 训练态统计与多处 B 的
+>     推导都依赖 batch；B=1 时"样本外层/通道外层"错位不可观测）；
+>   - 用例 14/17 `c2f_backward_in_channels_neq_out_matches_cpu(_hlsl)`：`in_channels=6 /
+>     out_channels=8`（唯一能分辨"grad_input 是 `[B,in,H,W]` 还是错拿成 `[B,out,H,W]`"的配置：
+>     旧夹具 in==out==8 使两者元素数与形状**逐位相同**；本用例 `n_grad=384≠512`、
+>     `grad_shape_1=6≠8`）。
+>   - 三类用例的统一断言集：`n_grad == B*in*H*W == cpu_n`（长度断言）、4D 形状逐维、`max_diff < 1e-3f`、
+>     `n_nonfinite == 0`、`max_abs > 0`（防全零假绿）、参数回填 + 参数对拍计数（I3）。
 >
 > - [x] **Step 2: 运行测试确认失败** —— 初稿预期"默认实现返回 failure"，实际因 Task 4 已交付前向，
 >   失败点变成 GL 侧数值不符（见实施实况第 5 条）。
@@ -2349,17 +2408,25 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 >   回填 grad_cv1 → cv1 逆序 → 最终 sanitize → `set_shape` 返回）。计划初稿的实现骨架与实际一致，
 >   差异仅在：多了逐级接力校验、多了两条形状/体积护栏、sanitize 由 `sanitize_grad_gpu` 承担。
 >
-> - [x] **Step 4: 运行测试确认通过** —— 实测（`build/tests/Release/neural_network/test_gpu_c2f.exe`）：
->   `[==========] 12 tests ran` / `[  PASSED  ] 10` / `[  FAILED  ] 2`（两个 GL 新用例，见实施实况第 5 条）；
->   DX12 干净路径数值行：
->   `[C2f backward DX12/GPU vs CPU] grad_input n=512 非有限=0 零元素=0 max_abs=3.99803 shape=[1,8,8,8]
->   | CPU 参考 非有限=0 max_abs=3.99803 vs CPU max_diff=2.14577e-06 | 参数: 非空=1 有梯度=24/24 非有限=0
->   max|grad|=11.1717 参数梯度 vs CPU max_diff=5.72205e-06`；DX12 NaN 注入路径数值行：
->   `[C2f backward DX12/NaN 注入] grad_input n=512 非有限=0 零元素=512 max_abs=0 shape=[1,8,8,8]
->   | CPU 参考 非有限=0 max_abs=0 vs CPU max_diff=0 | 参数: 非空=1 有梯度=24/24 ... 参数梯度 vs CPU max_diff=3.45707e-06`。
->   GL 侧数值行：`[C2f backward GL/GPU vs CPU] ... max_abs=4.20971 ... vs CPU max_diff=5.7102`、
->   `[C2f backward GL/NaN 注入] ... max_abs=4.20971 ... vs CPU max_diff=4.20971`（两者逐字节相同 =
->   反向未读上游梯度）。
+> - [x] **Step 4: 运行测试确认通过** —— **最终实测（本轮，`build/tests/Release/neural_network/test_gpu_c2f.exe`）**：
+>   `[==========] 18 tests ran` / `[  PASSED  ] 18` / **exit 0**，且**无任何"跳过/不可用"标记** ⇒ GL 与 DX12 都真执行。
+>   两侧干净路径数值行（逐字取自输出）：
+>   `[C2f backward GL/GPU vs CPU] grad_input n=512 非有限=0 零元素=0 max_abs=3.99803 shape=[1,8,8,8]
+>   | CPU 参考 非有限=0 max_abs=3.99803 vs CPU max_diff=1.43051e-06 | 参数: 非空=1 有梯度=24/24 参数对拍=24/24
+>   CPU参数数=24 非有限=0 max|grad|=11.1717 参数梯度 vs CPU max_diff=4.76837e-06`；
+>   `[C2f backward DX12/GPU vs CPU] … max_abs=3.99803 … vs CPU max_diff=2.14577e-06 | 参数: … 参数对拍=24/24 …
+>   参数梯度 vs CPU max_diff=5.72205e-06`。
+>   新增三类生产配置（I2）数值行：
+>   `[GL/无 shortcut vs CPU] n=512 max_abs=3.32585 vs CPU max_diff=1.66893e-06 | 参数对拍=24/24 max|grad|=10.1493`、
+>   `[GL/B=2 vs CPU] n=1024 shape=[2,8,8,8] max_abs=3.89666 vs CPU max_diff=1.43051e-06 | max|grad|=11.8685`、
+>   `[GL/in!=out vs CPU] n=384 shape=[1,6,8,8] max_abs=2.89073 vs CPU max_diff=1.19209e-06 | max|grad|=8.45001`；
+>   DX12 三行同构（`3.21865e-06` / `1.75834e-06` / `1.3113e-06`）。
+>   NaN 注入两侧：`非有限=0 零元素=512 max_abs=0`、与 CPU 参考 `max_diff=0`；而**参数梯度**为
+>   `非有限=413 max|grad|=inf`（I4 记录的"参数梯度不做 sanitize"语义）；配套打印
+>   `注入路径 max_abs=0 vs 干净路径 max_abs=3.99803（两者之差 3.99803，注入确实进了反向链）`。
+>   ⚠️ **过程记录（e1218b7 修复之前）**：同一份代码当时为 `12 tests ran / 10 PASSED / 2 FAILED`（两个 GL 用例），
+>   原因是实施实况第 5 条的 RHI 绑定镜像缺陷；DX12 侧当时已全绿（干净 `max_diff=2.14577e-06`、NaN 注入
+>   `非有限=0 零元素=512`），GL 侧为 `max_abs=4.20971 ... max_diff=5.7102`。本步骤的最终口径以本轮 18/18 为准。
 >
 > - [x] **Step 4b（I3 反例实验，计划外但为验收硬证据）：最终 sanitize 的红→绿判别** ——
 >   临时移除 `backward_gpu_tensor` 末尾的最终 sanitize（`#if 0` 包裹）重编重跑：
@@ -2368,20 +2435,35 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 >   证明该 sanitize 是
 >   "注入语义与 CPU 版等价"的必要条件，且用例有真实区分力（不是恒绿）。
 >
-> - [x] **Step 5: 回归** —— `test_gpu_c2f` 10 PASSED/2 FAILED（GL 缺陷）、`test_gpu_channel_slice` 10/10、
->   `test_gpu_elementwise_add` 10/10、`test_gpu_backward_tensor` 16/16。
+> - [x] **Step 4c（复审修复轮 I2 反例实验，计划外但为验收硬证据）：`shortcut` 语义的区分力判别** ——
+>   临时把 `c2f_operator.cpp:1010` 的 `if (shortcut_)` **反置**为 `if (!shortcut_)` 重编重跑：
+>   `18 tests ran / PASSED 8 / FAILED 10` —— **10 个反向用例**（原 4 个 + 新增 6 个，GL 与 DX12 两侧）**全红**，
+>   而 **8 个前向用例**（含 `forward_no_shortcut_matches_cpu`、`forward_batch2_matches_cpu` 与 DX12 前向）**全绿**。
+>   ⇒ 双重证据：新用例确实盯住了 `shortcut` 语义（不是恒绿门禁），且改动范围精确（前向未被误伤）。
+>   随后用 `edit` **逐字节还原**（不用 `git checkout`/`Copy-Item`；`git status` 中 `c2f_operator.cpp` 回到 clean），
+>   重编重跑恢复 `18/18`。
 >
-> - [x] **Step 6: 提交** —— 按实际路径逐个 `git add`：`src/AI/neural_network/operators/c2f_operator.cpp`、
+> - [x] **Step 5: 回归** —— 本轮全部实跑（均 exit 0）：`test_gpu_c2f` **18/18**、`test_gpu_channel_slice` 10/10、
+>   `test_gpu_elementwise_add` 10/10、`test_gpu_backward_tensor` 16/16；以及 **M6 的 `test_operators`**
+>   （C2f 的 CPU 路径）：`51 tests ran / 47 PASSED / 4 FAILED` —— 4 个失败**全部**为既有测试夹具缺陷
+>   （`test_operators.cpp:653/675/711/728`，进程内未注册所需算子类型），与本轮改动无关，且该目标本轮
+>   补链接后才首次可构建（详见实施实况第 7 条 ⑤）。
+>
+> - [x] **Step 6: 提交** —— 按实际路径逐个 `git add`（禁止 `-A`/`.`/目录级）：
 >   `include/AI/neural_network/operators/c2f_operator.h`、`tests/ai/neural_network/test_gpu_c2f.cpp`、
->   本计划文件。
+>   `tests/ai/neural_network/CMakeLists.txt`（M6 补链接）、本计划文件。
+>   （`src/AI/neural_network/operators/c2f_operator.cpp` 已随 Task 5 一轮交付提交，本轮零改动。）
 
 > **给 Task 6/7 的接口备注（本任务实测所得）**
 > - `backward_gpu_tensor` 返回的 `grad_input` 带 4D shape `[B, in_channels, H, W]`，调用方可直接据此下载；
 > - 参数梯度由各子算子核内下载并累积到 `Parameter`（Optimizer 契约），**GPU 反向成功后无需再 sync**；
 > - 任一环节失败 → 整体 failure，调用方回退 CPU backward 前**必须**先调
 >   `sync_cpu_backward_cache_from_gpu()`（Task 4 契约：该函数每轮前向之后都要重新调用一次）；
-> - ⚠️ GL 后端在链式 GPU 反向（每次 dispatch 分配/销毁缓冲的模式）下不可信（实施实况第 5 条）⇒
->   Task 6 落地 DAGTrainer 反向设备感知路径时，若走 GL，务必先用端到端对拍确认（不要只看 `ok()`）。
+> - ✅ **GL 后端的链式 GPU 反向已可信**（e1218b7 修复绑定镜像 + 本轮 18/18 双后端实测）⇒ 原文
+>   "⚠️ GL 不可信、需先端到端对拍"的警告**撤销**；仍建议把端到端对拍作为 Task 6 的验收手段（不要只看 `ok()`）。
+> - ⚠️ 与本任务无关、但会让静默错值更难发现的两条既有缺陷（Task 6 须处置，见台账行）：
+>   ① `BatchNormOperator` 训练态 GPU 前向不清自身 CPU 反向缓存（第 2 个 batch 起沿用旧 x̂/inv_std）；
+>   ② `dag_trainer.cpp:539-541` 在 `sync_cpu_backward_cache_from_gpu()` 返回 false 时 `print(_war) + continue`。
 
 ---
 
@@ -2671,16 +2753,19 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 | Task 4 收尾（MaxPool 只读排查，行号均在 `pooling_operator.cpp`） | `cached_input_`/`cached_max_indices_`/`out_h_`/`out_w_` 只在 CPU 前向写入（`:389`/`:402-403`/`:414`/`:458`），GPU 前向一概不写；`sync_cpu_backward_cache_from_gpu` 在 `cached_input_` 非空时提前返回（`:598`）且只重建 `cached_input_`（`:599-603`）；`backward` 只以 `cached_input_` 为门（`:471`），随后索引 `cached_max_indices_`（`:500`）并无边界检查地散射（`:504`）。后果一：GPU 前向之后的 CPU 反向会把**全零梯度当成功**返回（`out_h_`/`out_w_` 为 0 ⇒ 循环体从不执行），batch 或形状变化则越界读写。后果二（更严重）：**GPU 反向路径本身是坏的** —— `backward_gpu_impl`（`:585-592`）把为 0 的 `out_h_`/`out_w_` 传给 `maxpool_backward_gpu_impl`（`:207`、`:267-268`）⇒ 派发 0 个工作组（合法空操作、被报告为成功）⇒ GPU 反向静默返回全零 dX；AvgPool 同型实现于 `:290` 整数除零。可达性：当前任何生产/配置网络都不可达（无生产网络构造 `(2,2,0)` 的 MaxPool，SPPF 用 `(k,1,k/2)`，AvgPool 只在测试里实例化），但只差一行配置 —— 无参数的 `max_pool2d` 项会反序列化为默认 `(2,2,0)`，而它满足 GPU 条件。既有测试现状：`test_gpu_pooling_backward.exe` 今天在 GL 上已失败（maxpool 2x2 报 1 failure、avgpool 2x2 整数除零崩溃），而 `test_gpu_pooling.exe` 4/4 通过 ⇒ **GPU 前向是对的、缺陷限于反向**。**建议的最小修复（本轮不实施）**：`MaxPoolOperator::forward_device` 的 GPU 成功分支（`:566` 之后）清空 `cached_input_`、清空 `cached_max_indices_`，并由 `gpu_in_h_`/`gpu_in_w_` 设置 `out_h_` 与 `out_w_`；`AvgPoolOperator::forward_device`（`:838` 之后）同样处理；并把 `:471` 的 CPU 门收紧为同时要求 `cached_max_indices_` 非空 | 独立项，既有代码，不在本 spec 范围 |
 | Task 4 收尾（Task 7 口径） | 既有失败/崩溃的池化测试（`test_gpu_pooling_backward`）加上上述未提交的 `test_gpu_sppf` harness ⇒ Task 7 的回归清扫**不得**把它们当作本次新引入的回归；须**先决定**是修池化反向缺陷还是显式排除该测试，再跑端到端验收 | **Task 7 开工时** |
 | Task 4 收尾（两轮用例加固时实测，阻塞输入域加固） | `BatchNormOperator` 的 GPU 前向**不**清空自身 CPU 反向缓存（`batch_norm_operator.cpp:463-468` 只置 `gpu_bwd_buffers_valid_`，不清 `cached_xhat_`/`cached_inv_std_`/`cached_batch_mean_`/`cached_batch_var_`），而 `sync_cpu_backward_cache_from_gpu()`（`:802-807`）与 `backward()` 的惰性入口（`:201-203`）都在 `cached_xhat_` 非空时提前返回 ⇒ 连续两个 batch 时第 2 个 batch 沿用上一 batch 的 x̂/inv_std、静默算出错误梯度（C2f 内部 BN 的 `sync + CPU backward` 回退**就是生产路径**，见上一行）。实证：单独 `BatchNormOperator` 两轮不同输入 GPU forward→sync→CPU backward 与 CPU 参考对拍 `max_diff` 1.19e-07 → **0.608**；`test_gpu_c2f` 的两轮用例一旦把第 2 轮输入换成不同 seed，与参考组差 **0.787**（正向输出仍对拍 1.5e-06，故缺陷在回退反向侧）。**建议的最小修复（本轮不实施）**：训练态 `forward_gpu_impl` 在 dispatch 成功后清空上述四个 CPU 缓存（与 `conv2d_operator.cpp:649-661`、`silu_operator.cpp:156-168` 的既有契约一致）；修好后即可把 `test_gpu_c2f` 两轮用例的输入也换成不同 seed，获得输入域的静默陈旧门禁 | 后续/独立项（修好后启用输入域加固） |
-| **Task 5 实施发现（⚠️ 阻塞 GL 侧验收，最高优先）** | **GL 绑定状态镜像会误跳 `glBindBufferBase`，使 shader 读到 0 / 写到别处 ⇒ GL 后端下链式 GPU 反向静默产出错值。** 机理：`gl_bind_cached`（`include/rhi/opengl/gl_descriptor_set.h:49-57`）按 `(kind, index) → GL 句柄` 记录"已绑定"，命中即跳过 `glBindBufferBase`；但**缓冲销毁未登记**（`gl_resources.h` 的 `~gl_buffer` → `glDeleteBuffers` 会把该绑定点的实际状态清空/置 0，而镜像仍留着旧句柄），此后 `glGenBuffers` 复用同名句柄时即命中镜像 → 该 bind 被跳过 → 该绑定点实际为空 ⇒ **输入读 0、输出写不进去**。**实测证据（Task 5 一轮内全部可复现）**：① 同一份 C2f GPU 反向代码 DX12/CPU 逐元素一致（干净 `max_diff=2.15e-06`、参数梯度 `5.72e-06`；NaN 注入 `非有限=0`/全 0/与 CPU `max_diff=0`），GL 侧 `max_diff=5.71`，且**注入与干净两条路径给出逐字节相同的 `grad_input`**（= 反向根本不读上游梯度）；② 在**首个反向 dispatch 之前**调用 `reset_gl_bind_state()` 后，首级 silu 反向立即精确到 `1.19e-07`（清空前同一调用返回全 0）；③ 给刚释放的缓冲预置 777 毒值可证明该 dispatch 确实执行并写了输出（777 计数 0 / 零计数 512）⇒ 失败特征正是"绑定点被误跳"；④ 一次 reset 不足以修好整链（链内叶子算子每次反向都会销毁自己绑过的 dx/dw/db/dgamma/dbeta，镜像反复失效），**批处理模式同样错**（实测 `max_diff=3.26`，故 T16 的分批并不能规避）；⑤ 叶子算子单算子反向测试（`test_gpu_backward_tensor` 16/16）与 C2f 前向测试全绿，说明缺陷只在**长的、每次 dispatch 都分配/销毁缓冲**的链上暴露。**建议的最小修复（本任务不实施：`include/rhi/` 不在 Task 5 允许改动范围）**：镜像命中时先校验句柄仍有效（`glIsBuffer(handle)` 为假则不跳过），或在 `~gl_buffer`/显式销毁路径清空该句柄相关的镜像条目 —— 二者任一即可；修好后 `test_gpu_c2f` 的两个 GL 用例应转绿（它们已保持严格断言，可直接当验收门禁）。**在此之前不得依赖 GL 的链式 GPU 反向**（Task 6/7 若走 GL 必须端到端对拍，不能只看 `ok()`） | **独立项/需授权改 RHI（Task 6/7 开工前必须裁定）** |
+| **Task 5 实施发现（✅ 已由 e1218b7 修复；以下保留为历史机理与判据记录）** | **GL 绑定状态镜像会误跳 `glBindBufferBase`，使 shader 读到 0 / 写到别处 ⇒ GL 后端下链式 GPU 反向静默产出错值。** 机理：`gl_bind_cached`（`include/rhi/opengl/gl_descriptor_set.h:49-57`）按 `(kind, index) → GL 句柄` 记录"已绑定"，命中即跳过 `glBindBufferBase`；但**缓冲销毁未登记**（`gl_resources.h` 的 `~gl_buffer` → `glDeleteBuffers` 会把该绑定点的实际状态清空/置 0，而镜像仍留着旧句柄），此后 `glGenBuffers` 复用同名句柄时即命中镜像 → 该 bind 被跳过 → 该绑定点实际为空 ⇒ **输入读 0、输出写不进去**。**实测证据（Task 5 一轮内全部可复现）**：① 同一份 C2f GPU 反向代码 DX12/CPU 逐元素一致（干净 `max_diff=2.15e-06`、参数梯度 `5.72e-06`；NaN 注入 `非有限=0`/全 0/与 CPU `max_diff=0`），GL 侧 `max_diff=5.71`，且**注入与干净两条路径给出逐字节相同的 `grad_input`**（= 反向根本不读上游梯度）；② 在**首个反向 dispatch 之前**调用 `reset_gl_bind_state()` 后，首级 silu 反向立即精确到 `1.19e-07`（清空前同一调用返回全 0）；③ 给刚释放的缓冲预置 777 毒值可证明该 dispatch 确实执行并写了输出（777 计数 0 / 零计数 512）⇒ 失败特征正是"绑定点被误跳"；④ 一次 reset 不足以修好整链（链内叶子算子每次反向都会销毁自己绑过的 dx/dw/db/dgamma/dbeta，镜像反复失效），**批处理模式同样错**（实测 `max_diff=3.26`，故 T16 的分批并不能规避）；⑤ 叶子算子单算子反向测试（`test_gpu_backward_tensor` 16/16）与 C2f 前向测试全绿，说明缺陷只在**长的、每次 dispatch 都分配/销毁缓冲**的链上暴露。**建议的最小修复（本任务不实施：`include/rhi/` 不在 Task 5 允许改动范围）**：镜像命中时先校验句柄仍有效（`glIsBuffer(handle)` 为假则不跳过），或在 `~gl_buffer`/显式销毁路径清空该句柄相关的镜像条目 —— 二者任一即可；修好后 `test_gpu_c2f` 的两个 GL 用例应转绿（它们已保持严格断言，可直接当验收门禁）。**（历史警告，已失效）** —— 该缺陷已由 **e1218b7**（2026-09-14，GL 绑定镜像在对象销毁时按句柄失效）修复；本轮双后端复测 `test_gpu_c2f` **18/18**（GL 干净路径 `max_diff=1.43051e-06`，NaN 注入与干净路径不再逐字节相同 ⇒ 反向确实读上游梯度）⇒ **GL 的链式 GPU 反向已可信**，原"不得依赖 GL"的限制撤销（仍建议把端到端对拍作为 Task 6 的验收手段）。⚠️ 同族绕过路径（复审 I1）仍未处置，见下方 I1 行 | ✅ 已修复（e1218b7） |
 | Task 5 实施发现（计划保真） | 本节初稿 Step 3 后半段的 `sync_cpu_backward_cache_from_gpu` **内联实现作废**（旧副本）：真实实现由 Task 4 交付（含每轮前向重置判据 + 长度守卫，`cached_flows_` 赋值在子算子遍历之后）⇒ 已在本节 Step 3 标注并以源码为准；初稿 Step 1 的测试只覆盖 1 个用例（无反例实验、无 NaN 注入、无参数梯度回填断言），实际交付 3 个用例 + 反例实验（见本节 Step 1/4b） | 已完成（Task 5） |
 | Task 5 实施发现（形态裁定） | I3 的最终 sanitize **未新写 shader**：改用 `grad_input + 全零 GPU 张量`（`_elementwise_add` 加法 shader 自带 `isnan/isinf → 0`），全零加数按（元素数, 布局）缓存于成员 `gpu_sanitize_zero_`（只分配+上传一次、只被 bind 为输入故恒为零）。代价：一次加法 kernel、零下载、零新 shader；反例实验（临时移除 → DX12 注入用例红 `非有限=512` → 还原 → 绿 `非有限=0 零元素=512`）证明其必要性 | 已完成（Task 5） |
 | Task 5 实施发现（跨任务事实 3） | `C2fOperator::backward_gpu_tensor` **不做** `set_compute_device` 下发（计划初稿亦无）：因为该入口要求 `gpu_forward_valid_`（只由 `forward_device` 置真），而 `forward_device` 已对 `subs_`/`slice_op_`/`add_op_` 统一下发设备；本任务改为**逐级接力校验**兜底（`add_op_` 若因设备未下发走 CPU 分支，`relay_output_error` 会以 `invalid_argument` 点名阶段失败，而不是把 CPU 张量静默往下传）⇒ 与 Task 4 台账行"漏下发会出现前向干净回退、反向却照跑"同源，已封堵 | 已完成（Task 5） |
 | Task 5 实施发现（S7 回退门禁） | 本任务在扩展 `test_gpu_c2f` 时**保留了 Task 4 的 `sync + CPU backward` 回退门禁**（`sync_cpu_backward_cache_enables_cpu_backward` 与两轮用例仍绿）——即 GPU 反向可用后 `unavailable` 回退路径依旧被覆盖（对应 Task 4 台账"Task 5 落地 GPU 反向时须同时保留该回退门禁"） | 已完成（Task 5） |
 | Task 5 实施发现（`dag_trainer` 静默丢弃语义，与 Task 6 相关） | `src/AI/neural_network/training/dag_trainer.cpp:539-541` 在 `sync_cpu_backward_cache_from_gpu()` 返回 false 时 `print(_war) + continue`（静默丢弃该算子反向、上游梯度整段缺失而训练仍推进）。本任务实测表明同类"静默成功/静默丢弃"在 GL 侧会直接放大成错值训练（见上"GL 绑定镜像"行）⇒ **Task 6 应把该分支按 S7 口径改为显式失败或至少计数**（沿用 Task 4 台账行，此处补充"GL 缺陷会让静默丢弃更难发现"的动机） | **Task 6** |
-| **Task 5 复审修复轮（未完成，卡构建环境）** | 质量审查判 `With fixes`（无 Critical）。4 项 Important + M1/M6 的处置：**I2**（补 `shortcut=false` / `batch=2` / `in_channels≠out_channels` 各 GL+DX12 共 6 个反向数值用例）、**I3**（新增 `n_param_compared` 计数 + `n_params`/`n_cpu_params`/`n_param_compared` 相等断言，堵住「参数对拍一个都没比也算过」）、**I4**（`c2f_operator.h` 写明 CPU 与 GPU 的 NaN 语义**有意分歧**且**参数梯度不做 sanitize**，含 413 个非有限值 / `max|grad|=inf` 实测；NaN 用例加 `max_param_grad_abs > 0` 堵住「全零结果也能过」）、**M1 的测试注释部分**（原「GL 当前红」已改为「修复后由红转绿」，并指向 `gl_bind_state.h:77`）**均已写好** —— 工作区 `tests/ai/neural_network/test_gpu_c2f.cpp`（+453/-38，用例总数 12→18）与 `include/AI/neural_network/operators/c2f_operator.h`（+27/-2），**未提交、未验证**；**未完成**：M1 的计划部分、**M6**（恢复「回归 `test_operators`」步骤并实跑）、全部验证与提交 | 接续会话第一优先 |
-| **Task 5 复审修复轮的卡点（构建环境被清，非代码问题）** | 子代理卡在「构建→失败→重试」循环。根因：`build\tests\Release\neural_network` 与 `build\tests\Release\ai` 下**已无任何 .exe**（只剩 `log`/`res`/依赖 DLL），且 `build\neural_network.sln` 不存在 ⇒ 用户的 CV 重构（删除 `src/CV_frame/`、`src/cv_frame_gpu/`，见 `fd907a88`）使既有 CMake 配置失效。⇒ 接续时必须先 `cmake -S . -B build` **重新配置**，再构建 `test_gpu_c2f` 取验证证据；未经验证的改动**不得提交** | 接续会话第一优先 |
+| **Task 5 复审修复轮（✅ 已完成，本轮）** | 质量审查判 `With fixes`（无 Critical），5 项处置全部落地并**实测验证**：**I2**（生产配置反向门禁 6 个用例：`shortcut=false` / `batch=2` / `in_channels=6≠out_channels=8`，各 GL+DX12 一份）、**I3**（`n_param_compared` 计数 + `n_params`/`n_cpu_params`/`n_param_compared` 相等断言 ⇒ 实测「参数对拍=24/24」）、**I4**（`c2f_operator.h` 三处注记写明 NaN 语义**有意分歧** + **参数梯度不做 sanitize**，含 413 个非有限值 / `max|grad|=inf` 实测；NaN 用例加 `max_param_grad_abs > 0`）、**M1**（测试注释已改「修复后由红转绿」并指向 `gl_bind_state.h`；**计划部分**：状态行 / Step 4 / 4b / 4c / 5 / 6 / 接口备注与台账均已同步）、**M6**（`test_operators` 补链接后首次可构建并实跑 47/51）。验证：`test_gpu_c2f` **18/18 exit 0**（0 个跳过）+ 反例实验（`if (shortcut_)` 反置 ⇒ 10 个反向用例全红 / 8 个前向全绿，随后逐字节还原）+ 回归 `test_gpu_channel_slice` 10/10、`test_gpu_elementwise_add` 10/10、`test_gpu_backward_tensor` 16/16。**已提交**（本轮回写随同提交） | ✅ 已完成 |
+| **Task 5 复审修复轮的卡点（✅ 已解决）** | 原卡点：`build\tests\Release\neural_network` 与 `...\ai` 下已无任何 .exe，且 `build\neural_network.sln` 不存在（用户的 CV 重构删除 `src/CV_frame/`、`src/cv_frame_gpu/` 使既有 CMake 配置失效）⇒ 子代理陷入「构建→失败→重试」循环。**解法（本轮已执行）**：先 `cmake -S . -B build` 重新配置（12 模块、约 7s），再 `cmake --build build --config Release --target <目标名>`；产物在 `build\tests\Release\neural_network\<目标名>.exe`。教训：**接续会话第一步必须重新配置 build** | ✅ 已解决 |
+| **Task 5 复审（独立审查代理的 2 项观察，非缺陷）** | ① **组合维度未单独覆盖**：用例 12（`shortcut=false`）与 14（`in≠out`）各自覆盖一个维度，但出厂 `yolov8_presets.h:66/70/76/82` 的字面形态是**两者同时成立**（`shortcut:false` ∧ in≠out）；探针已参数化，加 `cfg.shortcut = false; cfg.in_ch = 6;` 即得一对新用例（GL+DX12）。② **无 DX12 设备的机器上，6 个 DX12 用例走 `DEBUG_EXPECT_TRUE(true)` 提前返回 ⇒ 真空绿**，仅靠打印的 `[跳过]` 行区分（本轮实机 DX12 全部真执行）。后者与 Task 2 台账 I5「夹具层加严格 GPU 模式 / 末尾打印实际执行 N、跳过 K」同源 | 后续/独立项（测试加固） |
 | **Task 5 复审 I1（RHI 镜像的绕过路径，未做）** | `gl_bind_state.h` 新写下的不变式（「所有经由本后端发出的绑定都登记到镜像」）仍被绕过镜像的路径违反：`gl_texture::bind/unbind`（`gl_resources.h:348-357`）、`gl_texture::upload_data`/`readback_pixels`/`generate_mipmaps`/构造函数（`:304-314`/`:325-331`/`:342-344`/`:245/264`）、`gl_sampler::bind/unbind`（`:422-429`）、`gl_command.h:196-214` 的 `copy_buffer_to_texture`、`gl_multi_gpu.h:322-328` 的裸 `glBindBufferBase`/`glBindImageTexture`。这些路径会把已镜像的单元留空而镜像仍记旧句柄 ⇒ 同族静默错值（**AI compute 路径不受影响**，这正是本轮症状已消失的原因）。修法方向：unbind 时向镜像登记「未绑定」（handle 传 0）、隐式单元的 upload 路径直接 `reset_gl_bind_state()`、并考虑给镜像加 context epoch（多上下文并发会互相污染） | 独立项（用户已授权「增强与缺点填补」性质的 RHI 改动） |
 | **harness 已被提交（上面「不得提交」一条已失效）** | 三个 fail-first harness 文件已被用户的 CV 重构提交 `fd907a88` **卷入版本库**：`tests/ai/CMakeLists.txt`（聚合列表加入 `test_gpu_sppf`）、`tests/ai/neural_network/CMakeLists.txt`（五件套）、`tests/ai/neural_network/test_gpu_sppf.cpp`（442 行）。⇒ 它现在**挂在 `test_ai` 聚合目标上、且处于 `1 PASSED / 3 FAILED` 的红状态**。后续要么修池化 GPU 段让它转绿，要么把它从聚合中摘除；一律**不得再以「未提交」描述它** | 后续/独立项（修池化或摘除） |
+| **本轮补接线：`test_operators` 链接缺陷（既有，非本轮引入）** | `tests/ai/neural_network/CMakeLists.txt` 的 `test_operators` 目标**没有任何 `target_link_libraries`**（`mylib_add_executable(...)` 之后直接 `add_test`），而 `mylib_ai_neural_network` 自 **670280bd**（1.14.19）起含 GPU 专属 TU `src/AI/neural_network/compute/compute_context_vram.cpp`（引用 `__imp_glewIsSupported` / `__imp_glGetIntegerv`）⇒ 纯 CPU 测试目标也被连带拉入 ⇒ `LNK2001×2 + LNK1120`；该目标自 09-12 起即无法构建（build 目录里 09-10 的旧 exe 是它最后一次成功构建）。**本轮最小修复**：补 `target_link_libraries(test_operators PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>)`（与 `test_gpu_c2f` 同款）。用户已确认属「CV 旧框架清理」暴露的接线缺口 | ✅ 已修（本轮） |
+| **`test_operators` 的 4 个既有失败（登记，不在 Task 5 范围）** | 补链接后实跑 `51 tests ran / 47 PASSED / 4 FAILED`：`TypeAndSerialize`（`:653`，`create("upsample")` 失败 ×2 + `Bad optional access`）、`sppf_forward_shape`（`:675`）、`c2f_forward_shape`（`:711`）、`c2f_registry_creation`（`:728`，`create("c2f")` 失败 + `Bad optional access`）。**同源根因**：这些用例依赖 `OperatorRegistry` 里已有目标类型，但进程内既无静态 registrar（`upsample_operator.cpp` 在 `670280bd^` 时已无静态注册），用例也未显式 `register_operator`（同文件的 `sppf_forward_shape` 只注册了 `"sppf"` 自身；其 `setup` 内部经 `create_sub` 还需要 `conv2d`/`batch_norm`/`silu`（`sppf_operator.cpp:128/138/147/175/185/194`，MaxPool 是 `make_shared` 不经 registry），故仍失败）⇒ `setup`/`create` 返回 failure，随后无条件访问 `.value()` 抛 `Bad optional access`。⇒ **测试夹具缺陷**（缺注册 + 未先检查 `ok()`），与 C2f 实现路径无关 —— 这也是 M6「C2f CPU 路径未变化」结论的两条腿之一（另一条：`c2f_operator.cpp` 本轮零改动 + `c2f_operator.h` 仅注释） | 后续/独立项（测夹具加固：用例应先调 `ensure_built_in_registered()`） |
 
 ---
 

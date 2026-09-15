@@ -22,8 +22,22 @@
 //   详见该用例内注释与计划台账）。
 // - **非有限值计数**：max_diff 对 NaN 是盲的（`std::max(acc, fabs(NaN))` 返回 acc），
 //   故两个比较 helper 额外统计非有限元素数，只依赖 max_diff 的用例一律断言该计数为 0。
-// - **shortcut=false 与 batch=2（I3）**：无 shortcut 的零拷贝共享分支
-//   （`gpu_flows_[i+2]` 与 bottleneck 结果共用同一 GPU 缓冲）与 batch 相关布局各一对拍。
+// - **shortcut=false 与 batch=2（前向，I3）**：无 shortcut 的零拷贝共享分支
+//   （`gpu_flows_[i+2]` 与 bottleneck 结果共用同一 GPU 缓冲）与 batch 相关布局各一对拍（前向）。
+// - **生产配置反向门禁（复审 I2）**：反向探针已参数化为 `(shortcut, batch, in_channels,
+//   out_channels)` 四元组，并按出厂 `yolov8_presets.h:66/70/76/82` 的真实形态各补一对拍：
+//   ① `shortcut=false`（出厂 8 个 C2f 层里 4 个如此，且这 4 层同时满足 in≠out）——
+//      `c2f_operator.cpp` 的 `if (shortcut_)` 恒等分支此前从未被数值门禁盯过；
+//   ② `batch=2`（BN 训练态统计与本层多处 B 的推导都是 batch 相关的，B=2 是布局类错误的唯一拦网）；
+//   ③ `in_channels != out_channels`（in=6/out=8）—— 只有 in≠out 时「grad_input 是 [B,in,H,W]
+//      还是错拿成 [B,out,H,W]」才能被数值/形状断言区分（旧夹具 in==out==8 使该守卫无法分辨）。
+//   三类各 GL 与 DX12 两份（DX12 侧双份都带缺设备跳过保护，但跳过分支也打印数值行）。
+// - **参数对拍计数（复审 I3）**：`n_param_compared` 记录**确实逐元素比过**的参数对数，干净对拍
+//   用例断言 `n_params == n_cpu_params == n_param_compared`；否则「每个参数对都尺寸不匹配」时
+//   `param_max_diff_vs_cpu` 恒为初值 0.0f，那条断言就退化成空转。
+// - **NaN 用例区分力（复审 I4）**：`n_zero == n_grad` 是任何「返回全零」的实现都能满足的证据
+//   （修复前 GL 侧的错值表现正是全零），故 NaN 用例另加「全零结果无法满足」的断言：同用例内
+//   再跑一次干净梯度对照路径（要求其 grad_input 非零）+ 注入路径参数梯度 `max|grad| > 0`。
 // - **后端身份**（M4）：GL 夹具用例在 `ctx.available()` 之后断言 `ctx.backend()==opengl`，
 //   避免 `initialize()` 已被其他后端的夹具占位时「以为在测 GL、其实测的是别的后端」。
 //
@@ -60,6 +74,46 @@ static constexpr size_t k_batch = 1;
 static constexpr size_t k_h = 8;
 static constexpr size_t k_w = 8;
 
+// 探针配置（复审 I2 参数化）：一次反向对拍所需的全部结构参数。
+// 默认值即上述既有夹具；生产形态（`yolov8_presets.h`）由用例显式覆盖 shortcut/in/out/batch。
+// 约束（`C2fOperator::setup` 已校验，用例侧按需自行核实）：
+//   · out_channels 必须为正偶数（chunk(2) 等分 ⇒ hidden = out_channels/2 才成立）；
+//   · cv1 = Conv2d(in_channels → out_channels)；cv2 = Conv2d((n+2)*hidden → out_channels)，
+//     即 **cv2 的输入通道恒为 (n+2)*out_channels/2**（与 in_channels 无关）；
+//   · bottleneck 全部在 hidden 通道上做 3x3（不改变通道数）。
+struct c2f_cfg {
+    bool   shortcut = true;
+    size_t batch    = k_batch;
+    size_t in_ch    = k_in_ch;
+    size_t out_ch   = k_out_ch;
+    size_t n        = k_n;
+    size_t h        = k_h;
+    size_t w        = k_w;
+};
+
+// 构造 C2f（结构参数见 c2f_cfg）。
+// 注意：DEBUG_EXPECT_* 断言宏只在 DEBUG_TEST_F 用例体内可用，
+// 故此处返回 bool，由调用方在用例体内断言。
+static bool build_c2f(operators::C2fOperator& op, std::mt19937& rng, const c2f_cfg& c) {
+    OperatorConfig cfg;
+    cfg.type = "c2f";
+    cfg.params["in_channels"]  = static_cast<int>(c.in_ch);
+    cfg.params["out_channels"] = static_cast<int>(c.out_ch);
+    cfg.params["n"]            = static_cast<int>(c.n);
+    cfg.params["shortcut"]     = c.shortcut;
+    if (!op.setup(cfg).ok()) return false;
+    if (!op.init_params(rng).ok()) return false;
+    return true;
+}
+
+// 兼容既有用例的调用形态：只切 shortcut，其余取默认夹具
+static bool build_c2f(operators::C2fOperator& op, std::mt19937& rng,
+                      bool shortcut = true) {
+    c2f_cfg c;
+    c.shortcut = shortcut;
+    return build_c2f(op, rng, c);
+}
+
 // 两个后端各一套夹具（fixture 决定后端；ctx.initialize 已初始化时为 no-op）
 class gpu_c2f_fixture : public debug::test::test_fixture {
 protected:
@@ -91,22 +145,6 @@ static Tensor make_input(const std::vector<size_t>& shape, unsigned seed) {
         t.data()[i] = (static_cast<float>(rng() % 2000) / 1000.0f) - 1.0f;
     }
     return t;
-}
-
-// 构造 C2f（in=8, out=8, n=2, shortcut 可选，默认 true）。
-// 注意：DEBUG_EXPECT_* 断言宏只在 DEBUG_TEST_F 用例体内可用，
-// 故此处返回 bool，由调用方在用例体内断言。
-static bool build_c2f(operators::C2fOperator& op, std::mt19937& rng,
-                      bool shortcut = true) {
-    OperatorConfig cfg;
-    cfg.type = "c2f";
-    cfg.params["in_channels"]  = static_cast<int>(k_in_ch);
-    cfg.params["out_channels"] = static_cast<int>(k_out_ch);
-    cfg.params["n"]            = static_cast<int>(k_n);
-    cfg.params["shortcut"]     = shortcut;
-    if (!op.setup(cfg).ok()) return false;
-    if (!op.init_params(rng).ok()) return false;
-    return true;
 }
 
 // 对拍结果（断言在用例体内做：helper 里不能用 DEBUG_EXPECT_*）
@@ -190,14 +228,19 @@ struct backward_probe {
     float max_diff_vs_cpu = 0.0f; // grad_input 与 CPU 参考的逐元素 max|Δ|（长度一致才有效）
     bool params_nonempty = false;
     size_t n_params = 0;          // parameters() 的元素个数
+    size_t n_cpu_params = 0;      // CPU 参考组的 parameters() 元素个数（应与 n_params 相等）
     size_t n_param_with_grad = 0; // 已被写入梯度的参数个数（>0 即参数梯度已回填）
     size_t param_nonfinite = 0;   // 参数梯度中的非有限元素数
     float max_param_grad_abs = 0.0f;
     float param_max_diff_vs_cpu = 0.0f;  // 参数梯度与 CPU 参考的最大差（同索引对齐）
+    // 复审 I3：**确实逐元素比过**的参数对数。没有它，`param_max_diff_vs_cpu` 在「每个参数对
+    // 尺寸都不匹配」时恒为初值 0.0f，消费它的断言就退化成空转（「一对都没比」也绿）。
+    size_t n_param_compared = 0;
     std::string msg;              // 失败点诊断（打印用）
 };
 
-static backward_probe run_gpu_backward_probe(const Tensor& in, const Tensor& grad) {
+static backward_probe run_gpu_backward_probe(const Tensor& in, const Tensor& grad,
+                                             const c2f_cfg& cfg = c2f_cfg{}) {
     backward_probe p;
     auto& ctx = compute::compute_context::instance();
     p.ctx_available = ctx.available();
@@ -206,7 +249,7 @@ static backward_probe run_gpu_backward_probe(const Tensor& in, const Tensor& gra
     // ① CPU 参考组（同 seed 77 ⇒ 权重逐位一致；与既有用例同一约定）
     operators::C2fOperator op_c;
     std::mt19937 rc(77);
-    if (!build_c2f(op_c, rc)) { p.msg = "CPU 参考组 build 失败"; return p; }
+    if (!build_c2f(op_c, rc, cfg)) { p.msg = "CPU 参考组 build 失败"; return p; }
     auto cf = op_c.forward(in);
     if (!cf.ok()) { p.msg = "CPU 参考组 forward 失败: " + cf.message(); return p; }
     auto cb = op_c.backward(grad);
@@ -222,7 +265,7 @@ static backward_probe run_gpu_backward_probe(const Tensor& in, const Tensor& gra
     // ② GPU 组：GPU 前向（驻留全链）→ backward_gpu_tensor → 下载 dX
     operators::C2fOperator op_g;
     std::mt19937 rg(77);
-    if (!build_c2f(op_g, rg)) { p.msg = "GPU 组 build 失败"; return p; }
+    if (!build_c2f(op_g, rg, cfg)) { p.msg = "GPU 组 build 失败"; return p; }
     p.setup_ok = true;
 
     op_g.set_compute_device(compute::compute_device::RHI);
@@ -274,10 +317,13 @@ static backward_probe run_gpu_backward_probe(const Tensor& in, const Tensor& gra
     }
 
     // ③ 参数梯度回填（Optimizer 持 Parameter* 的 CPU 边界：GPU 反向必须仍写回）
+    // ⚠️ 本轮**不对参数梯度做 sanitize**（GPU 侧完全静默，CPU 侧有计数告警）：注入 NaN 后实测
+    //    参数梯度含 413 个非有限值、max|grad| = inf（见用例 10/11 的数值行与计划台账）。
     const auto& gp = op_g.parameters();
     const auto& cp = op_c.parameters();
     p.params_nonempty = !gp.empty();
     p.n_params = gp.size();
+    p.n_cpu_params = cp.size();
     for (size_t i = 0; i < gp.size(); ++i) {
         if (gp[i]->has_grad()) ++p.n_param_with_grad;
         const auto& g = gp[i]->grad();
@@ -289,6 +335,7 @@ static backward_probe run_gpu_backward_probe(const Tensor& in, const Tensor& gra
         if (i < cp.size()) {
             const auto& cg = cp[i]->grad();
             if (cg.size() == g.size()) {
+                ++p.n_param_compared;   // 复审 I3：只在**真的比了**的时候计数
                 for (size_t k = 0; k < g.size(); ++k) {
                     p.param_max_diff_vs_cpu = std::max(
                         p.param_max_diff_vs_cpu, std::fabs(g[k] - cg[k]));
@@ -332,6 +379,8 @@ static void print_backward_probe(const char* tag, const backward_probe& p) {
               << " vs CPU max_diff=" << p.max_diff_vs_cpu
               << " | 参数: 非空=" << (p.params_nonempty ? 1 : 0)
               << " 有梯度=" << p.n_param_with_grad << "/" << p.n_params
+              << " 参数对拍=" << p.n_param_compared << "/" << p.n_params
+              << " CPU参数数=" << p.n_cpu_params
               << " 非有限=" << p.param_nonfinite << " max|grad|=" << p.max_param_grad_abs
               << " 参数梯度 vs CPU max_diff=" << p.param_max_diff_vs_cpu << std::endl;
     if (!p.msg.empty()) std::cout << "[" << tag << "] 诊断: " << p.msg << std::endl;
@@ -798,15 +847,13 @@ DEBUG_TEST_F(gpu_c2f_fixture, forward_batch2_matches_cpu) {
 //   ② I3 的最终 sanitize 在**正常路径**上的正向断言：grad_input 无非有限值且非全零；
 //   ③ 参数梯度已回填（Optimizer 持 Parameter* 的 CPU 契约：GPU 反向不省这一步）。
 //
-// ⚠️ 已知 GL 缺陷（本用例在 OpenGL 后端当前**红**，非本任务引入、也非本任务可修）：
-//   GL 的绑定镜像 `gl_bind_cached`（include/rhi/opengl/gl_descriptor_set.h，T15 优化）
-//   在「缓冲被 glDeleteBuffers 销毁后句柄被后续 glGenBuffers 复用」时会误判"该绑定点已绑该句柄"
-//   而跳过 glBindBufferBase，令 shader 读到 0 / 写到别处。证据（本轮实测）：
-//     · 同一个 C2f GPU 反向、同一份代码：DX12 与 CPU 逐元素一致（max_diff=2.1e-06）；
-//     · GL 上把绑定镜像在**首个反向 dispatch 之前**清空（reset_gl_bind_state）后，
-//       首级 silu 反向即精确到 1.19e-07（此前同一调用返回全 0）；
-//     · 但链内仍有缓冲销毁 → 镜像再次失效，整链仍错（且批处理模式同样错）。
-//   故本用例保持**严格断言**（不放宽、不跳过）：它同时是 GL 侧该缺陷的探测器。
+// ✅ 已知 GL 缺陷**已修复**（提交 e1218b7「GL 绑定镜像在对象销毁时按句柄失效」）：
+//   缺陷原形是 GL 的绑定镜像 `gl_bind_cached`（T15 优化；现位于
+//   `include/rhi/opengl/gl_bind_state.h:77` 附近，当时在 `gl_descriptor_set.h`）在「缓冲被
+//   glDeleteBuffers 销毁后句柄被后续 glGenBuffers 复用」时会误判"该绑定点已绑该句柄"而跳过
+//   glBindBufferBase，令 shader 读到 0 / 写到别处。修复后本用例在本机 OpenGL 后端由红转绿
+//   （实测干净路径 `max_diff=1.43051e-06`）。
+//   本用例保持**严格断言**（不放宽、不跳过）：它同时是"绑定镜像误跳"这类缺陷的探测器。
 DEBUG_TEST_F(gpu_c2f_fixture, c2f_backward_gpu_vs_cpu) {
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) {
@@ -854,12 +901,17 @@ DEBUG_TEST_F(gpu_c2f_fixture, c2f_backward_gpu_vs_cpu) {
     DEBUG_EXPECT_GT(p.max_param_grad_abs, 0.0f);
     // 参数梯度数值也应与 CPU 参考一致（同 seed、同索引参数对齐）
     DEBUG_EXPECT_TRUE(p.param_max_diff_vs_cpu < k_diff_threshold);
+    // 复审 I3：证明参数对拍**确实发生过**（CPU/GPU 参数个数相等，且每对都尺寸匹配地比过）。
+    // 否则 `param_max_diff_vs_cpu` 恒为初值 0.0f，上面那条阈值断言就是空转。
+    DEBUG_EXPECT_EQ(p.n_params, p.n_cpu_params);
+    DEBUG_EXPECT_EQ(p.n_param_compared, p.n_params);
+    DEBUG_EXPECT_GT(p.n_param_compared, static_cast<size_t>(0));
 }
 
 // ── 用例 9b（Task 5 / S5）：DX12 后端的单轮 GPU 反向与 CPU 对拍（原生 HLSL 全链） ──
-// 与用例 9 同构。存在的理由：用例 9/10（GL）当前被既有 RHI 绑定镜像缺陷挡住而红，
-// 故"干净路径的数值门禁"必须有**绿的**落点 —— 本用例即该落点（无 DX12 设备时跳过，
-// 但**跳过分支也打印数值行**以区分"执行"与"跳过"）。
+// 与用例 9 同构，覆盖 **DX12 原生 HLSL 全链**（两条后端实现都要有数值门禁；用例 9 的 GL 缺陷
+// 已由提交 e1218b7 修复，两侧现在都是绿的）。
+// 无 DX12 设备时跳过，但**跳过分支也打印数值行**以区分"执行"与"跳过"。
 DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_backward_gpu_vs_cpu_hlsl) {
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
@@ -898,6 +950,10 @@ DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_backward_gpu_vs_cpu_hlsl) {
     DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
     DEBUG_EXPECT_GT(p.max_param_grad_abs, 0.0f);
     DEBUG_EXPECT_TRUE(p.param_max_diff_vs_cpu < k_diff_threshold);
+    // 复审 I3：证明参数对拍确实发生过（CPU/GPU 参数个数相等，且每对都尺寸匹配地比过）
+    DEBUG_EXPECT_EQ(p.n_params, p.n_cpu_params);
+    DEBUG_EXPECT_EQ(p.n_param_compared, p.n_params);
+    DEBUG_EXPECT_GT(p.n_param_compared, static_cast<size_t>(0));
 }
 
 // ── 用例 10（Task 5 / I3 硬要求）：NaN／±inf 注入反向链 → 最终 sanitize 把非有限值置 0 ──
@@ -906,9 +962,21 @@ DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_backward_gpu_vs_cpu_hlsl) {
 // sanitize_grad 修复的张量。故若去掉 backward_gpu_tensor 末尾的最终 sanitize，本用例的
 // `非有限=0` 断言必红（见计划/报告的"反例实验"）。
 // 注入点：上游梯度（反向链入口）的 3 个元素 → NaN / +inf / -inf，覆盖三种非有限值。
-// ⚠️ 本用例在 OpenGL 后端当前**红**（原因同用例 9：GL 绑定镜像缺陷 ⇒ 该后端下反向完全不读上游
-//   梯度，注入值与干净值得到逐字节相同的 grad_input）；DX12 侧同型用例（用例 11）为绿，
-//   且"去掉最终 sanitize → DX12 红、还原 → 绿"的反例实验见计划 Task 5 节记录。
+// ⚠️ **CPU 与 GPU 在 NaN 语义上是有意分歧的，并非功能等价**（`elementwise_add_shader.h:13-18`
+//   与 `c2f_operator.h` 的 final-sanitize 注记）：GPU 在**每个 add 累加点**就把非有限值置 0，
+//   CPU 则一路传播到最后统一置 0。故下面「两端数值一致」的断言**只**在「注入点在链入口、
+//   经 BN 通道归约后两端恰好都全零」这一特定配置下成立，换注入点即会破裂 —— 它是该配置下的
+//   顺带观测，**不是**"语义等价"的门禁。
+// ⚠️ **`n_zero == n_grad` 本身零区分力**：任何返回全零的实现都满足它（修复前 GL 侧的错值表现
+//   正是全零），故本轮复审（I4）另加两条"全零结果无法满足"的断言：
+//     ① 同用例内再跑一次**干净梯度对照路径**，要求其 grad_input `max_abs > 0`（证明该算子配置
+//        不是"恒返回零"）—— 只靠注入路径无法分辨"正确 sanitize"与"坏了"；
+//     ② 注入路径的参数梯度 `max|grad| > 0`（证明反向链真的跑过算子核，而非整体空转）。
+// ⚠️ **参数梯度不做 sanitize**（本轮首次测出）：GPU 侧完全静默，CPU 侧只在 `sanitize_grad`
+//   对 **grad_input** 有计数告警（本次运行日志：`梯度中存在 512 个 NaN/inf，已置零`）。
+//   实测注入 NaN 后参数梯度含 **413** 个非有限值、`max|grad| = inf`（数值行可见）。
+//   CPU 路径结构相同（`backward` 末尾的 `sanitize_grad(g_cv1)` 同样只作用于 dX），故**非本轮
+//   新引入**；已记入计划台账，供后续决定是否修。
 DEBUG_TEST_F(gpu_c2f_fixture, c2f_backward_gpu_nan_injection_sanitized) {
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) {
@@ -936,21 +1004,51 @@ DEBUG_TEST_F(gpu_c2f_fixture, c2f_backward_gpu_nan_injection_sanitized) {
     DEBUG_EXPECT_TRUE(p.download_ok);
     DEBUG_EXPECT_TRUE(p.shape_ok);
     DEBUG_EXPECT_EQ(p.n_grad, k_batch * k_in_ch * k_h * k_w);
+    // 复审 F3：长度门 —— 探针的 max_diff_vs_cpu 仅在两侧长度相等时计算，
+    // 缺此断言则「CPU 参考长度不同」时 max_diff 恒 0 ⇒ 空转绿
+    DEBUG_EXPECT_EQ(p.n_grad, p.cpu_n);
     // I3 核心断言：grad_input 全部元素有限（非有限值已被最终 sanitize 置 0）
     DEBUG_EXPECT_EQ(p.n_nonfinite, static_cast<size_t>(0));
     // 置 0 的实证：非有限污染在此配置下经 BN 的通道维归约扩散到整张 grad_input，
     // 故 sanitize 后应为**全零**（而非"非有限值留在里面但 max_diff 看不见"）
     DEBUG_EXPECT_EQ(p.n_zero, p.n_grad);
-    // 与 CPU 版语义一致（CPU 版同样在结尾 sanitize_grad → 同为零张量）
+    // 与 CPU 版在该配置下的观测一致（CPU 版同样在结尾 sanitize_grad → 同为零张量；
+    // ⚠️ 这不构成"语义等价"——见用例头注释的 CPU/GPU NaN 语义分歧说明）
     DEBUG_EXPECT_EQ(p.cpu_n_nonfinite, static_cast<size_t>(0));
     DEBUG_EXPECT_TRUE(p.max_diff_vs_cpu < k_diff_threshold);
     // 参数梯度在这条路径上仍应被回填（NaN 只影响 dX 的语义，不改变参数梯度回填契约）
     DEBUG_EXPECT_TRUE(p.params_nonempty);
     DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.n_param_compared, p.n_params);          // 复审 I3：参数对拍确实发生过
+    // ── 复审 I4：区分力补强 —— "全零结果无法满足"的两条断言 ──
+    // ② 注入路径的参数梯度真的被写过（实测 max|grad|=inf；全零实现会在此红）
+    DEBUG_EXPECT_GT(p.max_param_grad_abs, 0.0f);
+    // ① 干净梯度对照路径（同配置、同输入，只把上游梯度换回无注入版）必须**非零**：
+    //    否则"注入后全零"只是"这条反向链恒返回零"的必然结果，而非 sanitize 起效的证据。
+    auto pc = run_gpu_backward_probe(in, grad_ok);
+    print_backward_probe("C2f backward GL/NaN 注入·干净对照", pc);
+    DEBUG_EXPECT_TRUE(pc.cpu_ref_ok);
+    DEBUG_EXPECT_TRUE(pc.bwd_ok);
+    if (!pc.bwd_ok) return;
+    DEBUG_EXPECT_EQ(pc.n_grad, p.n_grad);
+    DEBUG_EXPECT_EQ(pc.n_grad, pc.cpu_n);                     // 复审：干净对照的**直接**长度门（原先只靠 pc→p→cpu_n 间接传递）
+    DEBUG_EXPECT_EQ(pc.n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(pc.cpu_n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(pc.max_abs, 0.0f);                        // ← 全零实现必红
+    DEBUG_EXPECT_TRUE(pc.max_diff_vs_cpu < k_diff_threshold);
+    DEBUG_EXPECT_GT(pc.max_param_grad_abs, 0.0f);
+    // 注入与干净两条路径的 grad_input 必须**不同**（注入真的进了反向链；若两者逐字节相同，
+    // 说明该后端根本不读上游梯度 —— 修复前 GL 侧正是这个特征）
+    const float path_gap = std::fabs(pc.max_abs - p.max_abs);
+    std::cout << "[C2f backward GL/NaN 注入] 注入路径 max_abs=" << p.max_abs
+              << " vs 干净路径 max_abs=" << pc.max_abs << "（两者之差 " << path_gap
+              << "，注入确实进了反向链）" << std::endl;
+    DEBUG_EXPECT_GT(path_gap, 0.0f);
 }
 
 // ── 用例 11（Task 5 / I3 硬要求）：DX12 后端的 NaN 注入反向（原生 HLSL 全链） ──
-// 与用例 10 同构；无 DX12 设备时安全跳过（但**必须打印数值行**以区分"执行"与"跳过"）。
+// 与用例 10 同构（含复审 I4 的干净对照路径与"全零结果无法满足"断言）；
+// 无 DX12 设备时安全跳过（但**必须打印数值行**以区分"执行"与"跳过"）。
 DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_backward_gpu_nan_injection_sanitized_hlsl) {
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
@@ -976,12 +1074,33 @@ DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_backward_gpu_nan_injection_sanitized_hlsl
     DEBUG_EXPECT_TRUE(p.download_ok);
     DEBUG_EXPECT_TRUE(p.shape_ok);
     DEBUG_EXPECT_EQ(p.n_grad, k_batch * k_in_ch * k_h * k_w);
+    DEBUG_EXPECT_EQ(p.n_grad, p.cpu_n);                       // 复审 F3：长度门（防 max_diff 空转）
     DEBUG_EXPECT_EQ(p.n_nonfinite, static_cast<size_t>(0));   // I3：非有限值已被置 0
     DEBUG_EXPECT_EQ(p.n_zero, p.n_grad);
     DEBUG_EXPECT_EQ(p.cpu_n_nonfinite, static_cast<size_t>(0));
     DEBUG_EXPECT_TRUE(p.max_diff_vs_cpu < k_diff_threshold);
     DEBUG_EXPECT_TRUE(p.params_nonempty);
     DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.n_param_compared, p.n_params);          // 复审 I3：参数对拍确实发生过
+    // ── 复审 I4：与用例 10 同构的两条"全零结果无法满足"断言 ──
+    DEBUG_EXPECT_GT(p.max_param_grad_abs, 0.0f);              // ② 反向链真的写过参数梯度
+    auto pc = run_gpu_backward_probe(in, grad_ok);            // ① 干净对照路径必须非零
+    print_backward_probe("C2f backward DX12/NaN 注入·干净对照", pc);
+    DEBUG_EXPECT_TRUE(pc.cpu_ref_ok);
+    DEBUG_EXPECT_TRUE(pc.bwd_ok);
+    if (!pc.bwd_ok) return;
+    DEBUG_EXPECT_EQ(pc.n_grad, p.n_grad);
+    DEBUG_EXPECT_EQ(pc.n_grad, pc.cpu_n);                     // 复审：干净对照的**直接**长度门（原先只靠 pc→p→cpu_n 间接传递）
+    DEBUG_EXPECT_EQ(pc.n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(pc.cpu_n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(pc.max_abs, 0.0f);                        // ← 全零实现必红
+    DEBUG_EXPECT_TRUE(pc.max_diff_vs_cpu < k_diff_threshold);
+    DEBUG_EXPECT_GT(pc.max_param_grad_abs, 0.0f);
+    const float path_gap = std::fabs(pc.max_abs - p.max_abs);
+    std::cout << "[C2f backward DX12/NaN 注入] 注入路径 max_abs=" << p.max_abs
+              << " vs 干净路径 max_abs=" << pc.max_abs << "（两者之差 " << path_gap
+              << "，注入确实进了反向链）" << std::endl;
+    DEBUG_EXPECT_GT(path_gap, 0.0f);
 }
 
 // ── 用例 5：DX12 后端（原生 HLSL 全链编译并真实执行；无 DX12 设备时安全跳过） ──
@@ -1026,6 +1145,308 @@ DEBUG_TEST_F(gpu_c2f_dx12_fixture, forward_from_cpu_input_matches_cpu_hlsl) {
               << " 非有限=" << d.n_nonfinite << ")" << std::endl;
     DEBUG_EXPECT_EQ(d.n_nonfinite, static_cast<size_t>(0));  // max_diff 对 NaN 失明 → 单独计数
     DEBUG_EXPECT_TRUE(d.max_diff < k_diff_threshold);
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 复审 I2 新增：**生产配置**的反向数值门禁
+//
+// 动机：原有 4 个新反向用例全部走同一个 probe，且都是 shortcut=true、batch=1、in==out==8；
+// 而出厂 YOLOv8（`include/AI/neural_network/config/yolov8_presets.h:45/50/55/60/66/70/76/82`）
+// 的 8 个 C2f 层里 **4 个是 shortcut=false**，且这 4 层恰好同时满足 in_channels != out_channels
+// （96→32、48→16、48→32、96→64）。也就是说：
+//   · `c2f_operator.cpp` 的 `if (shortcut_)` 恒等分支（约 1010-1027，注意恒等分支必须读**尚未被
+//     更新**的 grad_f[ii+2]）此前从未被数值门禁盯过；
+//   · 能触发"grad_input 形状/通道约定守卫"（同文件约 1079）的形状也从未被使用。
+// 故本轮把探针参数化为 (shortcut, batch, in_channels, out_channels) 四元组，并各补 GL + DX12 两份。
+// 每个用例都带：长度断言（`n_grad == B*in*H*W == cpu_n`）、`max_diff < 1e-3f`、
+// `n_nonfinite == 0`、`max_abs > 0`（防全零假绿）、以及 4D 形状逐维断言 + 参数对拍计数（I3）。
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── 用例 12（复审 I2）：shortcut=false 的反向对拍（GL） ──
+// 出厂 8 个 C2f 层中 4 个 shortcut=false ⇒ `if (shortcut_)` 分支不执行：不累加恒等分支梯度。
+// 反例实验（把 `if (shortcut_)` **反置为** `if (!shortcut_)`，见计划 Step 4c）使本用例变红 ⇒ 该分支确实被本用例观测。
+DEBUG_TEST_F(gpu_c2f_fixture, c2f_backward_no_shortcut_matches_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+
+    c2f_cfg cfg;
+    cfg.shortcut = false;   // ← 生产形态（yolov8_presets.h:66/70/76/82）
+    auto in   = make_input({cfg.batch, cfg.in_ch, cfg.h, cfg.w}, 21);
+    auto grad = make_input({cfg.batch, cfg.out_ch, cfg.h, cfg.w}, 22);
+
+    auto p = run_gpu_backward_probe(in, grad, cfg);
+    print_backward_probe("C2f backward GL/无 shortcut vs CPU", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ref_ok);
+    DEBUG_EXPECT_TRUE(p.setup_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    if (!p.bwd_ok) return;
+    DEBUG_EXPECT_TRUE(p.has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.download_ok);
+    DEBUG_EXPECT_TRUE(p.shape_ok);
+    DEBUG_EXPECT_EQ(p.grad_shape_0, cfg.batch);
+    DEBUG_EXPECT_EQ(p.grad_shape_1, cfg.in_ch);
+    DEBUG_EXPECT_EQ(p.grad_shape_2, cfg.h);
+    DEBUG_EXPECT_EQ(p.grad_shape_3, cfg.w);
+    DEBUG_EXPECT_EQ(p.n_grad, cfg.batch * cfg.in_ch * cfg.h * cfg.w);
+    DEBUG_EXPECT_EQ(p.n_grad, p.cpu_n);
+    DEBUG_EXPECT_EQ(p.n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.cpu_n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_abs, 0.0f);                        // 防全零假绿
+    DEBUG_EXPECT_TRUE(p.max_diff_vs_cpu < k_diff_threshold); // 数值门禁
+    DEBUG_EXPECT_TRUE(p.params_nonempty);
+    DEBUG_EXPECT_EQ(p.n_params, p.n_cpu_params);             // I3
+    DEBUG_EXPECT_EQ(p.n_param_compared, p.n_params);         // I3：每对参数都真的比过
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_param_grad_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.param_max_diff_vs_cpu < k_diff_threshold);
+}
+
+// ── 用例 13（复审 I2）：batch=2 的反向对拍（GL） ──
+// BN 训练态统计、grad 拆分/回填里的 B、per-sample 布局都是 batch 相关；B=1 时
+// "样本外层/通道外层"错位不可观测。CPU 参考组用同一份 [2,8,8,8] 输入与 [2,8,8,8] 上游梯度。
+DEBUG_TEST_F(gpu_c2f_fixture, c2f_backward_batch2_matches_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+
+    c2f_cfg cfg;
+    cfg.batch = 2;
+    auto in   = make_input({cfg.batch, cfg.in_ch, cfg.h, cfg.w}, 21);
+    auto grad = make_input({cfg.batch, cfg.out_ch, cfg.h, cfg.w}, 22);
+
+    auto p = run_gpu_backward_probe(in, grad, cfg);
+    print_backward_probe("C2f backward GL/B=2 vs CPU", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ref_ok);
+    DEBUG_EXPECT_TRUE(p.setup_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    if (!p.bwd_ok) return;
+    DEBUG_EXPECT_TRUE(p.has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.download_ok);
+    DEBUG_EXPECT_TRUE(p.shape_ok);
+    DEBUG_EXPECT_EQ(p.grad_shape_0, cfg.batch);              // B=2（≠ 默认 1，能区分 batch 维度）
+    DEBUG_EXPECT_EQ(p.grad_shape_1, cfg.in_ch);
+    DEBUG_EXPECT_EQ(p.grad_shape_2, cfg.h);
+    DEBUG_EXPECT_EQ(p.grad_shape_3, cfg.w);
+    DEBUG_EXPECT_EQ(p.n_grad, cfg.batch * cfg.in_ch * cfg.h * cfg.w);   // 1024（B=1 时 512）
+    DEBUG_EXPECT_EQ(p.n_grad, p.cpu_n);
+    DEBUG_EXPECT_EQ(p.n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.cpu_n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.max_diff_vs_cpu < k_diff_threshold);
+    DEBUG_EXPECT_TRUE(p.params_nonempty);
+    DEBUG_EXPECT_EQ(p.n_params, p.n_cpu_params);             // I3
+    DEBUG_EXPECT_EQ(p.n_param_compared, p.n_params);         // I3
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_param_grad_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.param_max_diff_vs_cpu < k_diff_threshold);
+}
+
+// ── 用例 14（复审 I2，**关键**）：in_channels != out_channels 的反向对拍（GL） ──
+// in=6 / out=8（生产形态之一为 96→32、48→16、48→32、96→64，同型）。
+// 只有 in≠out 时「grad_input 到底是 [B, in, H, W] 还是错拿成 [B, out, H, W]」才可分辨：
+//   · 旧夹具 in==out==8 ⇒ 两者元素数与形状**逐位相同**，任何"读错通道数"的实现都看不出来；
+//   · 本用例 `n_grad == 384 != 512`，且 `grad_shape_1 == 6 != 8`。
+// 配置自检（见 c2f_cfg 注释）：out=8 为偶数 ⇒ hidden=4；cv1 = 1x1 Conv(6→8)；
+// cv2 = 1x1 Conv((n+2)*hidden = 16 → 8)；bottleneck 在 4 通道上做 3x3。
+DEBUG_TEST_F(gpu_c2f_fixture, c2f_backward_in_channels_neq_out_matches_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+
+    c2f_cfg cfg;
+    cfg.in_ch  = 6;    // ← 与 out_ch（8）不同：这正是能分辨通道约定的关键
+    cfg.out_ch = 8;
+    DEBUG_EXPECT_TRUE(cfg.out_ch % 2 == 0);                  // setup 要求偶数（chunk(2) 等分）
+    auto in   = make_input({cfg.batch, cfg.in_ch, cfg.h, cfg.w}, 21);
+    auto grad = make_input({cfg.batch, cfg.out_ch, cfg.h, cfg.w}, 22);
+    DEBUG_EXPECT_NE(in.size(), grad.size());                 // 两者体量必须不同，否则无从分辨
+
+    auto p = run_gpu_backward_probe(in, grad, cfg);
+    print_backward_probe("C2f backward GL/in!=out vs CPU", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ref_ok);
+    DEBUG_EXPECT_TRUE(p.setup_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    if (!p.bwd_ok) return;
+    DEBUG_EXPECT_TRUE(p.has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.download_ok);
+    DEBUG_EXPECT_TRUE(p.shape_ok);
+    DEBUG_EXPECT_EQ(p.grad_shape_0, cfg.batch);
+    DEBUG_EXPECT_EQ(p.grad_shape_1, cfg.in_ch);              // 6（若错拿 out ⇒ 8，此处必红）
+    DEBUG_EXPECT_EQ(p.grad_shape_2, cfg.h);
+    DEBUG_EXPECT_EQ(p.grad_shape_3, cfg.w);
+    DEBUG_EXPECT_EQ(p.n_grad, cfg.batch * cfg.in_ch * cfg.h * cfg.w);   // 384
+    DEBUG_EXPECT_EQ(p.n_grad, p.cpu_n);
+    DEBUG_EXPECT_EQ(p.n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.cpu_n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.max_diff_vs_cpu < k_diff_threshold);
+    // CPU 参考组的参数个数与形状都随 in≠out 变化（cv1 的权重是 [out,in,1,1]），
+    // 故这里同时也验证了"参数梯度对拍"在非对称配置下依然逐对比过（I3）
+    DEBUG_EXPECT_TRUE(p.params_nonempty);
+    DEBUG_EXPECT_EQ(p.n_params, p.n_cpu_params);
+    DEBUG_EXPECT_EQ(p.n_param_compared, p.n_params);
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_param_grad_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.param_max_diff_vs_cpu < k_diff_threshold);
+}
+
+// ── 用例 15（复审 I2）：shortcut=false 的反向对拍（DX12 原生 HLSL 全链） ──
+DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_backward_no_shortcut_matches_cpu_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用（本例不执行；数值行见下方 跳过 标记）"
+                  << " grad_input n=0 非有限=- 零元素=- max_abs=-" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    c2f_cfg cfg;
+    cfg.shortcut = false;
+    auto in   = make_input({cfg.batch, cfg.in_ch, cfg.h, cfg.w}, 21);
+    auto grad = make_input({cfg.batch, cfg.out_ch, cfg.h, cfg.w}, 22);
+
+    auto p = run_gpu_backward_probe(in, grad, cfg);
+    print_backward_probe("C2f backward DX12/无 shortcut vs CPU", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ref_ok);
+    DEBUG_EXPECT_TRUE(p.setup_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    if (!p.bwd_ok) return;
+    DEBUG_EXPECT_TRUE(p.has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.download_ok);
+    DEBUG_EXPECT_TRUE(p.shape_ok);
+    DEBUG_EXPECT_EQ(p.grad_shape_0, cfg.batch);
+    DEBUG_EXPECT_EQ(p.grad_shape_1, cfg.in_ch);
+    DEBUG_EXPECT_EQ(p.grad_shape_2, cfg.h);
+    DEBUG_EXPECT_EQ(p.grad_shape_3, cfg.w);
+    DEBUG_EXPECT_EQ(p.n_grad, cfg.batch * cfg.in_ch * cfg.h * cfg.w);
+    DEBUG_EXPECT_EQ(p.n_grad, p.cpu_n);
+    DEBUG_EXPECT_EQ(p.n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.cpu_n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.max_diff_vs_cpu < k_diff_threshold);
+    DEBUG_EXPECT_TRUE(p.params_nonempty);
+    DEBUG_EXPECT_EQ(p.n_params, p.n_cpu_params);             // I3
+    DEBUG_EXPECT_EQ(p.n_param_compared, p.n_params);         // I3
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_param_grad_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.param_max_diff_vs_cpu < k_diff_threshold);
+}
+
+// ── 用例 16（复审 I2）：batch=2 的反向对拍（DX12 原生 HLSL 全链） ──
+DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_backward_batch2_matches_cpu_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用（本例不执行；数值行见下方 跳过 标记）"
+                  << " grad_input n=0 非有限=- 零元素=- max_abs=-" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    c2f_cfg cfg;
+    cfg.batch = 2;
+    auto in   = make_input({cfg.batch, cfg.in_ch, cfg.h, cfg.w}, 21);
+    auto grad = make_input({cfg.batch, cfg.out_ch, cfg.h, cfg.w}, 22);
+
+    auto p = run_gpu_backward_probe(in, grad, cfg);
+    print_backward_probe("C2f backward DX12/B=2 vs CPU", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ref_ok);
+    DEBUG_EXPECT_TRUE(p.setup_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    if (!p.bwd_ok) return;
+    DEBUG_EXPECT_TRUE(p.has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.download_ok);
+    DEBUG_EXPECT_TRUE(p.shape_ok);
+    DEBUG_EXPECT_EQ(p.grad_shape_0, cfg.batch);
+    DEBUG_EXPECT_EQ(p.grad_shape_1, cfg.in_ch);
+    DEBUG_EXPECT_EQ(p.grad_shape_2, cfg.h);
+    DEBUG_EXPECT_EQ(p.grad_shape_3, cfg.w);
+    DEBUG_EXPECT_EQ(p.n_grad, cfg.batch * cfg.in_ch * cfg.h * cfg.w);
+    DEBUG_EXPECT_EQ(p.n_grad, p.cpu_n);
+    DEBUG_EXPECT_EQ(p.n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.cpu_n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.max_diff_vs_cpu < k_diff_threshold);
+    DEBUG_EXPECT_TRUE(p.params_nonempty);
+    DEBUG_EXPECT_EQ(p.n_params, p.n_cpu_params);             // I3
+    DEBUG_EXPECT_EQ(p.n_param_compared, p.n_params);         // I3
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_param_grad_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.param_max_diff_vs_cpu < k_diff_threshold);
+}
+
+// ── 用例 17（复审 I2）：in_channels != out_channels 的反向对拍（DX12 原生 HLSL 全链） ──
+DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_backward_in_channels_neq_out_matches_cpu_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用（本例不执行；数值行见下方 跳过 标记）"
+                  << " grad_input n=0 非有限=- 零元素=- max_abs=-" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    c2f_cfg cfg;
+    cfg.in_ch  = 6;
+    cfg.out_ch = 8;
+    auto in   = make_input({cfg.batch, cfg.in_ch, cfg.h, cfg.w}, 21);
+    auto grad = make_input({cfg.batch, cfg.out_ch, cfg.h, cfg.w}, 22);
+    DEBUG_EXPECT_NE(in.size(), grad.size());
+
+    auto p = run_gpu_backward_probe(in, grad, cfg);
+    print_backward_probe("C2f backward DX12/in!=out vs CPU", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ref_ok);
+    DEBUG_EXPECT_TRUE(p.setup_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    if (!p.bwd_ok) return;
+    DEBUG_EXPECT_TRUE(p.has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.download_ok);
+    DEBUG_EXPECT_TRUE(p.shape_ok);
+    DEBUG_EXPECT_EQ(p.grad_shape_0, cfg.batch);
+    DEBUG_EXPECT_EQ(p.grad_shape_1, cfg.in_ch);              // 6（若错拿 out ⇒ 8，此处必红）
+    DEBUG_EXPECT_EQ(p.grad_shape_2, cfg.h);
+    DEBUG_EXPECT_EQ(p.grad_shape_3, cfg.w);
+    DEBUG_EXPECT_EQ(p.n_grad, cfg.batch * cfg.in_ch * cfg.h * cfg.w);
+    DEBUG_EXPECT_EQ(p.n_grad, p.cpu_n);
+    DEBUG_EXPECT_EQ(p.n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.cpu_n_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.max_diff_vs_cpu < k_diff_threshold);
+    DEBUG_EXPECT_TRUE(p.params_nonempty);
+    DEBUG_EXPECT_EQ(p.n_params, p.n_cpu_params);             // I3
+    DEBUG_EXPECT_EQ(p.n_param_compared, p.n_params);         // I3
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.max_param_grad_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.param_max_diff_vs_cpu < k_diff_threshold);
 }
 
 int main(int argc, char** argv) {

@@ -24,7 +24,10 @@
 // cv2 逆序 → `_channel_slice` 拆分 grad_cat → 各 bottleneck 逆序 + `_elementwise_add` 累加
 // shortcut 恒等分支 → grad_f[0]/grad_f[1] 回填 grad_cv1 → cv1 逆序 → grad_input，全程不出 GPU；
 // 唯一必需的 CPU 边界是参数梯度（Optimizer 持 Parameter* 的契约）；返回前对 grad_input 做
-// 最终 sanitize（非有限值置 0）；任一环节失败 → failure，调用方回退 CPU backward
+// 最终 sanitize（非有限值置 0）；任一环节失败 → failure，调用方回退 CPU backward。
+// ⚠️ NaN 语义：CPU 与 GPU 是**有意分歧**的（GPU 在每个 add 累加点早置零、CPU 在链尾统一置零），
+// 且**参数梯度不做 sanitize**（实测注入 NaN 后 413 个非有限值、max|grad|=inf）——
+// 完整说明见类内 `backward_gpu_tensor` 的两处 ⚠️ 注记（复审 I4）。
 
 #pragma once
 
@@ -85,6 +88,24 @@ public:
     // ⚠️ 返回前对 grad_input 做**最终 sanitize**（非有限值置 0，对应 CPU 版 sanitize_grad）：
     // Task 2 的 `_elementwise_add` 只覆盖 add 累加点，grad_f[0]（只经 _channel_slice）与 cv1
     // 反向链的输出都不经 add，故必须在此补齐（见 plan Task 5 的 I3 硬要求）。
+    // ⚠️⚠️ **CPU 与 GPU 的 NaN 语义是有意分歧的，二者并非功能等价**（复审 I4 明确记录，
+    //   避免后人把测试里"注入 NaN 后两端数值一致"误读成"两条路径等价"）：
+    //   · GPU 侧：`_elementwise_add` 的加法原语在**每个 add 累加点**就把非有限值置 0
+    //     （`include/AI/neural_network/gpu/shaders/elementwise_add_shader.h:13-18` 已声明这不是
+    //     对 CPU 版 `sanitize_grad` 的功能等价），加上本层的最终 sanitize，全程**静默**（无日志）；
+    //   · CPU 侧：非有限值一路传播到 `backward()` 末尾的 `sanitize_grad(g_cv1)` 才统一置 0，
+    //     且该函数对非有限元素**计数告警**（`C2fOperator::sanitize_grad: 梯度中存在 N 个
+    //     NaN/inf，已置零`）。
+    //   后果：同一份注入在两端的**中间态**不同（GPU 早置零、CPU 晚置零），"两端数值一致"只在
+    //   "注入点在反向链入口且经 BN 通道归约后恰好都归零"这类特定配置下成立，换注入点即破裂。
+    //   两者共享的**唯一**契约是：返回的 grad_input 中不含非有限值（各自的置零时机不保证一致）。
+    // ⚠️ **参数梯度不做 sanitize**（GPU 与 CPU 皆然，本轮测试首次测出并登记）：
+    //   最终 sanitize 只作用于 **grad_input**（CPU 版 `sanitize_grad(g_cv1)` 同理），各子算子写入
+    //   Parameter 的梯度**不经任何置零**。实测（`test_gpu_c2f` 的 NaN 注入用例，GL 与 DX12 一致）：
+    //   上游梯度注入 3 个非有限值后，参数梯度含 **413** 个非有限值、`max|grad| = inf`；与此同时
+    //   grad_input 已被置零（`n_nonfinite=0`、全零）。CPU 路径结构相同 ⇒ **非本轮引入**，但
+    //   GPU 侧对此**完全静默**（CPU 侧至少有 sanitize_grad 的计数告警），故记为已知语义并留作
+    //   后续决定（见计划台账"参数梯度不做 sanitize"行）。
     // 任一环节失败 → failure，由调用方回退 CPU backward（回退前经 sync_cpu_backward_cache_from_gpu）。
     mylib::result<gpu::GpuTensor> backward_gpu_tensor(const gpu::GpuTensor& grad_output) override;
 
@@ -105,7 +126,11 @@ private:
     // 梯度 NaN/inf 防护：将 NaN/inf 元素原地置 0，避免污染上游梯度
     static void sanitize_grad(Tensor& g);
 
-    // GPU 侧最终 sanitize（I3 硬要求）：语义等价于 sanitize_grad，但全程不出 GPU。
+    // GPU 侧最终 sanitize（I3 硬要求）：对 **grad_input** 做一次非有限值置 0，与 CPU 版
+    // `backward()` 末尾的 `sanitize_grad(g_cv1)` 对应（同样只作用于 dX，**不**作用于参数梯度）。
+    // ⚠️ 它**不是** CPU 版 sanitize_grad 的逐位/时序等价实现（见 backward_gpu_tensor 处的
+    // NaN 语义分歧说明）：本函数只在链尾做一次置零，而链内的 add 累加点已由 `_elementwise_add`
+    // 各自置零；CPU 版则是链内传播 + 链尾统一置零。两者共享的契约只是"返回值无非有限值"。
     // 实现复用现成的 `_elementwise_add` 原语：其 GPU 加法 shader 自带非有限值防护
     // （写出前 isnan/isinf 检查 → 置 0），故 `g + 全零张量` 的逐元素结果恰为 sanitize(g)
     // —— 代价只有一次加法 kernel、零下载、零新 shader。
