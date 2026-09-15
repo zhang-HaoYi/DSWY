@@ -2,6 +2,7 @@ find_package(OpenCV QUIET)
 
 add_library(mylib_CV STATIC
     cv.cpp
+    io/stb_image.cpp
     scaling/lanczos.cpp
     scaling/cas_sharpen.cpp
     scaling/image_scaling.cpp
@@ -9,6 +10,8 @@ add_library(mylib_CV STATIC
     hash/hash_algorithms.cpp
     hash/hash_database.cpp
     hash/hash_library.cpp
+    algo/felzenszwalb.cpp
+    gpu/gpu_backend.cpp
 )
 
 target_include_directories(mylib_CV PUBLIC
@@ -18,6 +21,7 @@ target_include_directories(mylib_CV PUBLIC
 
 target_link_libraries(mylib_CV PUBLIC
     mylib_message
+    mylib_rhi
 )
 
 if(OpenCV_FOUND)
@@ -28,4 +32,8 @@ endif()
 find_package(nlohmann_json QUIET)
 if(nlohmann_json_FOUND)
     target_link_libraries(mylib_CV PUBLIC nlohmann_json::nlohmann_json)
+endif()
+
+if(WIN32)
+    target_link_libraries(mylib_CV PUBLIC d3d11 dxgi)
 endif()

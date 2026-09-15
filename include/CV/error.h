@@ -4,6 +4,7 @@
 namespace CV {
 
 enum class cv_error {
+    success = 0,
     empty_input,
     invalid_param,
     gpu_failure,
