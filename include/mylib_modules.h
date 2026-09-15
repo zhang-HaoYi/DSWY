@@ -125,12 +125,12 @@ namespace modules {
 }
 }
 
-// CV_frame 模块 - 计算机视觉，依赖 message, config, file
+// CV 模块 - 计算机视觉，依赖 message, config, file
 namespace mylib {
 namespace modules {
     inline void register_cv_module() {
         module_meta meta;
-        meta.name = "CV_frame";
+        meta.name = "CV";
         meta.version = "1.0.0";
         meta.priority = 700;
         meta.deps = {"message", "config", "file"};

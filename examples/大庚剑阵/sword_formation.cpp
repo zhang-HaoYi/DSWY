@@ -54,7 +54,7 @@
 #include "UI/Window/control/model.h"
 #include "UI/Window/control/model/color_picker.h"
 #include "UI/Window/control/model/image_popup.h"
-#include "CV_frame/camera/rgb_camera.h"   // cv 模块 rgb 相机组件（摄像头预览）
+#include "CV/camera/rgb_camera.h"   // cv 模块 rgb 相机组件（摄像头预览）
 #include "thread/pool.hpp"                // 相机采集线程依赖线程池
 #include "UI/Window/control/base.h"
 #include "UI/Window/control/canvas.h"          // 内置画布控件（模式 B：软件帧缓冲上屏）
@@ -1212,8 +1212,8 @@ int main(int argc, char* argv[]) {
     cam_refresh_btn->set_text_color(color::from_hex(0xAABBCC));
     cam_refresh_btn->set_visible(false);
 
-    // 相机状态（主循环使用；采集在 RGB_Camera 内部线程）
-    std::unique_ptr<CV::RGB_Camera> cam;
+    // 相机状态（主循环使用；采集在 RgbCamera 内部线程）
+    std::unique_ptr<CV::RgbCamera> cam;
     int cam_index = -1;
     cv::Mat cam_frame_bgr, cam_frame_rgb;
 
@@ -1289,7 +1289,7 @@ int main(int argc, char* argv[]) {
                 dev = cam_devices[j];
             }
             if (cam) { cam->stop(); cam.reset(); }
-            cam = std::make_unique<CV::RGB_Camera>();
+            cam = std::make_unique<CV::RgbCamera>();
             if (!cam->init(dev, 30, false)) {
                 print(MES::_err, "<大庚剑阵> 摄像头 ", dev, " 打开失败");
                 cam.reset();

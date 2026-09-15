@@ -827,3 +827,23 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_c2f PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_c2f COMMAND test_gpu_c2f)
+
+# ------------------------------------------------------------------------------
+# SPPF 复合算子 GPU 驻留前向（cv1→maxpool×3→cat→cv2 全链子算子委托）对拍测试
+# from_cpu 前向对拍 + 两轮 sync/CPU backward（闩锁判据）+ 非 GPU 设备行为，GL 与 DX12 双夹具
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_sppf
+    SOURCES test_gpu_sppf.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_sppf PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_sppf PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_sppf PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_sppf COMMAND test_gpu_sppf)

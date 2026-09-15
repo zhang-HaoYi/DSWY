@@ -1,9 +1,9 @@
-#include "CV_frame/image_hash/image_hash.h"
+#include "CV/hash/image_hash.h"
 #include <iostream>
 #include <cassert>
 #include <cmath>
 
-using namespace CV::image_hash;
+using namespace CV::hash;
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -46,7 +46,7 @@ void test_algorithms() {
     hash_value ah3 = average_hash(img2);
     check(ah1 != ah3, "不同图片 aHash 不同");
 
-    combined_hash ch_all = compute_all(img1);
+    CombinedHash ch_all = compute_all(img1);
     check(ch_all.ahash != 0 || ch_all.dhash != 0 || ch_all.phash != 0 || ch_all.chash != 0,
           "compute_all 非全零");
 }
@@ -105,7 +105,7 @@ void test_robustness() {
 void test_database() {
     std::cout << "\n=== Group 4: 数据库 CRUD ===" << std::endl;
 
-    hash_database db("test_db");
+    HashDatabase db("test_db");
 
     cv::Mat img1 = cv::Mat::zeros(64, 64, CV_8UC3);
     img1(cv::Rect(0, 0, 32, 32)) = cv::Scalar(255, 0, 0);
@@ -136,7 +136,7 @@ void test_persistence() {
     std::cout << "\n=== Group 5: 持久化测试 ===" << std::endl;
 
     {
-        hash_database db("test_persist");
+        HashDatabase db("test_persist");
         cv::Mat img = cv::Mat::zeros(64, 64, CV_8UC3);
         img(cv::Rect(10, 10, 20, 20)) = cv::Scalar(128, 64, 255);
         db.add(img);
@@ -144,7 +144,7 @@ void test_persistence() {
     }
 
     {
-        hash_database db2("test_persist");
+        HashDatabase db2("test_persist");
         check(db2.size() == 1, "重新加载后大小=1");
     }
 }
@@ -152,10 +152,10 @@ void test_persistence() {
 void test_library() {
     std::cout << "\n=== Group 6: 素材库管理 ===" << std::endl;
 
-    library_info info;
+    LibraryInfo info;
     info.name = "test_lib";
     info.description = "测试素材库";
-    hash_library lib("test_lib", info);
+    HashLibrary lib("test_lib", info);
     lib.set_viewport(1920, 1080);
 
     cv::Mat img = cv::Mat::zeros(64, 64, CV_8UC3);
@@ -174,7 +174,7 @@ void test_library() {
 
     lib.save();
 
-    hash_library lib2("test_lib");
+    HashLibrary lib2("test_lib");
     lib2.load();
     check(lib2.info().name == "test_lib", "重新加载素材库 name 正确");
     check(lib2.info().image_count == 1, "重新加载 image_count=1");
@@ -186,7 +186,7 @@ void test_library() {
 void test_search_results() {
     std::cout << "\n=== Group 7: 搜索结果排序 ===" << std::endl;
 
-    hash_database db("test_sort");
+    HashDatabase db("test_sort");
     cv::Mat target = cv::Mat::zeros(64, 64, CV_8UC3);
     target(cv::Rect(20, 20, 24, 24)) = cv::Scalar(200, 100, 50);
 
@@ -208,13 +208,13 @@ void test_search_results() {
 void test_combined_hash() {
     std::cout << "\n=== Group 8: 综合哈希距离 ===" << std::endl;
 
-    combined_hash h1 = {1, 2, 3, 4};
-    combined_hash h2 = {1, 2, 3, 4};
+    CombinedHash h1 = {1, 2, 3, 4};
+    CombinedHash h2 = {1, 2, 3, 4};
     check(combined_distance(h1, h2) == 0, "相同综合哈希距离=0");
     check(std::abs(combined_similarity(h1, h2) - 1.0) < 1e-9,
           "相同综合哈希相似度=1.0");
 
-    combined_hash h3 = {~hash_value(1), ~hash_value(2), ~hash_value(3), ~hash_value(4)};
+    CombinedHash h3 = {~hash_value(1), ~hash_value(2), ~hash_value(3), ~hash_value(4)};
     int dist = combined_distance(h1, h3);
     check(dist == 256, "完全相反综合哈希距离=256");
 }

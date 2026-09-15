@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <thread>
 
-#include "CV_frame/camera/rgb_camera.h"
+#include "CV/camera/rgb_camera.h"
 #include "message/print.hpp"
 
 namespace yolov8_demo {
