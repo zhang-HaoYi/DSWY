@@ -36,8 +36,7 @@ set(MYLIB_ALL_TARGETS
     mylib_ai_neural_network
     mylib_ai_network
     mylib_ai_network_gpu
-    mylib_CV_frame
-    mylib_cv_frame_gpu
+    mylib_CV
     mylib_rhi
     mylib_rhi_dx12
     mylib_rhi_opengl
