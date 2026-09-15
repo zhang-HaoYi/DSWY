@@ -16,6 +16,7 @@ struct OrbConfig {
     int wta_k = 2;
     int patch_size = 31;
     int fast_threshold = 20;
+    float nms_threshold = 4.0f;  // NMS 距离阈值（像素），<=0 禁用 NMS
 };
 
 struct OrbResult {

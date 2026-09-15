@@ -187,8 +187,7 @@ cmake --preset x64-debug-manifest
 | `mylib_ai_neural_network` | 神经网络（布局抽象 + 配置驱动 + 注册根治） | STATIC |
 | `mylib_ai_network` | 神经网络框架 | STATIC |
 | `mylib_ai_network_gpu` | AI GPU 后端 | STATIC |
-| `mylib_CV_frame` | 计算机视觉 | STATIC |
-| `mylib_cv_frame_gpu` | CV GPU 加速 | STATIC |
+| `mylib_CV` | 计算机视觉 | STATIC |
 | `mylib_rhi` | 渲染硬件接口 | STATIC |
 | `mylib_rhi_dx12` | DX12 后端 | STATIC |
 | `mylib_rhi_opengl` | OpenGL 后端 | STATIC |
@@ -253,7 +252,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [CV_frame](include/CV_frame/README.md) | 计算机视觉框架：相机采集、YOLO 检测、GPU 加速、图像哈希（aHash/dHash/pHash/颜色直方图）、屏幕截图、帧插值、图像缩放 | STATIC | — |
+| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配、Felzenszwalb 图像分割、stb_image IO、相机采集（RgbCamera）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12） | STATIC | [开发手册](docs/开发手册/cv/) |
 
 ### 图形渲染模块
 
@@ -327,7 +326,7 @@ if (result.ok()) {
 | GLFW | 窗口管理（GLFW 后端） | rhi/glfw |
 | GLM | 数学库 | rhi, UI |
 | DirectX Headers | DX12 渲染后端 | rhi/directx12 (Windows) |
-| OpenCL | GPU 计算 | CV_frame/gpu |
+| OpenCL | GPU 计算 | CV/gpu |
 
 ### UI 与媒体依赖
 
@@ -433,14 +432,16 @@ My_lib/
 │   │   ├── whisper/                # Whisper 语音识别
 │   │   └── README.md
 │   ├── config/                     # JSON 配置管理
-│   ├── CV_frame/                   # 计算机视觉框架
-│   │   ├── camera/                 # 相机采集
+│   ├── CV/                         # 计算机视觉模块
+│   │   ├── algo/                   # 算法（ORB 特征检测、Felzenszwalb 分割）
+│   │   ├── capture/                # 屏幕捕获（DXGI）、窗口管理
+│   │   ├── camera/                 # 相机采集（RgbCamera）
 │   │   ├── concepts/               # 图像概念与适配器
-│   │   ├── gpu/                    # GPU 后端
-│   │   ├── image_hash/             # 图像哈希库
-│   │   ├── interpolation/          # 帧插值
-│   │   ├── stb_image_frame/        # 图像加载
-│   │   └── yolo/                   # YOLO 检测
+│   │   ├── gpu/                    # GPU 后端（RHI OpenGL/DX12）
+│   │   ├── hash/                   # 图像哈希（aHash/dHash/pHash/颜色直方图）
+│   │   ├── interpolation/          # 帧插值（光流法）
+│   │   ├── io/                     # stb_image load/save
+│   │   └── scaling/                # 图像缩放（Lanczos/CAS锐化）
 │   ├── debug/                      # 调试工具集与测试框架
 │   │   └── test/                   # debug::test 单元测试框架
 │   ├── file/                       # 跨平台文件/路径操作
@@ -529,8 +530,7 @@ My_lib/
 │   ├── argparse/
 │   ├── communication/
 │   ├── config/
-│   ├── CV_frame/
-│   ├── cv_frame_gpu/
+│   ├── CV/
 │   ├── debug/
 │   ├── file/
 │   ├── id/
@@ -703,9 +703,12 @@ ctest -C Debug --test-dir build --output-on-failure
 | `tests/ai/test_ai_network.cpp` | AI 网络兼容层测试 |
 | `tests/ai/test_gpu_backward.cpp` | GPU 反向传播正确性测试 |
 | `tests/ai/test_gl_layer_consistency.cpp` | GL vs CPU 逐层一致性对拍 |
-| `tests/cv/test_CV_frame.cpp` | CV 主模块测试 |
-| `tests/cv/test_cv_frame_gpu.cpp` | CV GPU 后端测试 |
-| `tests/cv/test_image_hash.cpp` | 图像哈希算法测试（8 组） |
+| `tests/cv/test_cv_scaling.cpp` | CV 图像缩放测试（5 组） |
+| `tests/cv/test_cv_hash.cpp` | CV 图像哈希测试（4 组） |
+| `tests/cv/test_cv_interpolation.cpp` | CV 帧插值测试（3 组） |
+| `tests/cv/test_cv_algo.cpp` | CV 算法测试（2 组） |
+| `tests/cv/test_cv_orb.cpp` | CV ORB 特征检测实时演示 |
+| `tests/cv/test_cv_io.cpp` | CV IO 测试（1 组） |
 | `tests/rhi/test_rhi.cpp` | RHI 核心测试 |
 | `tests/rhi/test_rhi_opengl.cpp` | OpenGL 后端测试 |
 | `tests/rhi/test_rhi_dx12.cpp` | DX12 后端测试 |
