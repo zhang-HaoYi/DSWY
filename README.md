@@ -2,14 +2,26 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.23
-**更新日期**: 2026-09-15
+**版本**: 1.14.26
+**更新日期**: 2026-09-16
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
 
-最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.23）。
+最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.26）。
+
+### 神经网络分支架构审查 + 下一步路线图（2026-09-15）
+
+对 `AI/neural_network/` 分支完成架构审查，明确下一步发展方向：
+
+- **当前状态**：单任务 CNN DAG 训练框架（YOLOv8），DAG 构建/算子注册/GPU 加速/训练流水线已完善
+- **下一步目标**（优先级：混合 > 多任务 > MoE）：
+  - **P1 混合架构**：补齐 Transformer 组件（LayerNorm/FFN/PE/Dropout），实现 CNN+Transformer 混合管线
+  - **P2 多任务学习**：多 loss + 多 head + 辅助监督点
+  - **P3 MoE**：Expert/Gating/TopK 路由 + 负载均衡
+
+详见 [docs/ai_module_dev_log.md §18](docs/ai_module_dev_log.md) 和 [CONTEXT.md](CONTEXT.md)。
 
 ### CV ORB 封装优化重构（2026-09-15）
 
@@ -744,7 +756,11 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.14.23 (2026-09-15)
+**最新版本**: 1.14.26 (2026-09-16)
+
+**2026-09-16（neural_network 修复 `Optimizer::add_parameters` 清空语义）**：`src/AI/neural_network/training/optimizer.cpp` 的 `add_parameters` 首行即 `params_.clear(); state_.clear();`，与「`DAGTrainer` / `Trainer` 在算子上循环调用」的形态冲突 ⇒ 此前只有**拓扑序末位算子**的参数被优化器更新（YOLOv8 上即几乎只有 DETECT 头在学）。改为**累加注册**语义（删 2 行 `clear()`，并把契约写进 `optimizer.h`）后，两个调用点零改动即被一并修好；`max_grad_norm`（改由**全网**梯度范数计算裁剪比例）、`weight_decay`、Adam 的 `st.t` / `m` / `v` 的作用域随之从「末位算子」扩到**全部参数**。实测 `test_optimizer` 9/9、`test_dag_trainer` 6/6、`test_gpu_c2f` 22/22；**基线移动**：`test_gpu_training_e2e` `0.00450787 → 0.00451149`，三后端 benchmark 末轮 CPU `14.4215` / GL `13.8194` / DX12 `15.1286`（改前 4 位小数三后端同为 `14.2169`）。
+
+**2026-09-15（neural_network C2f GPU 前向+反向 + 反向设备感知路径）**：C2f 复合算子整链 GPU 化——新增 `_channel_slice`（通道区间拷贝）与 `_elementwise_add`（逐元素加）两个配置驱动内部 GPU 原语；`C2fOperator` 改为 `CompositeOperator + gpu::GpuOperator` 多继承，实现 GPU 驻留前向与反向（全链子算子委托，梯度不出 GPU）；`DAGTrainer::backward_once` 新增 GPU 常驻反向路径（上游梯度优先复用 GPU 零传输 + `TensorRouter` 单一权威机制防静默丢梯度）；新增 `gpu_path_telemetry` 静默回退可见化（对数级日志 + 测试断言）。GL benchmark GPU 真实 dispatch 11190→20910（+87%），test_gpu_c2f 扩充至 22 用例全绿。同时修复 DX12 批处理悬垂缓冲崩溃（shared_ptr 保活 storage buffer）。
 
 **2026-09-15（CV ORB 封装优化重构）**：`include/CV/algo/orb.h` / `src/CV/algo/orb.cpp` 重构——新增 `OrbDetector` 复用实例类（内部复用 cv::ORB 与灰度缓冲，逐帧零重复构建）；`OrbConfig` 参数穿透与低纹理调优（fast_threshold 默认 10、score_type、uniform_grid 均匀网格筛选替代全局 NMS）；可选 CLAHE 预处理与 LSD 线特征（`OrbResult.line_segments`，默认关闭零开销）；detect/detect_and_compute 支持 mask；新增 `orb_match_flann`（FLANN+LSH 近似最近邻匹配）；日志去重避免逐帧刷盘；便捷自由函数保留原签名向后兼容。`tests/cv/test_cv_orb.cpp` 扩充合成低纹理基准、匹配一致性与复用实例稳定性验证；MSVC Release 编译通过、test_cv_orb 运行通过。
 

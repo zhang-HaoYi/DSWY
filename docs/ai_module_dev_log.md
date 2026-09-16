@@ -1138,3 +1138,313 @@ SPPF 复合算子原无 GPU 核（supports_gpu=false），DAG 中整体 CPU 执�
 - test_yolov8 5/5（gl_train 覆盖 SPPF GPU 链）、test_gpu_data_flow 5/5、test_yolov8_variant 4/4
 - test_gpu_cpu_benchmark 回归通过
 - 已知无害问题：测试退出阶段线程池/日志析构顺序崩溃（既有，与本次无关）；YOLOv8 batch=16 出现 GL error 0x1281（待查，疑似大图 buffer 尺寸相关）
+
+---
+
+## 十七、神经网络 GPU 加速系列（2026-09-11 ~ 2026-09-15）
+
+> 本节汇总 v1.14.17 ~ v1.14.24 的 GPU 加速系列工作，包括显存监控、大图切分保护、权重驻留缓存、DX12 后端支持、GPU 原语新增、C2f GPU 化、反向设备感知路径、静默回退可见化。各子项对应 CONTEXT.md 里程碑与 CHANGELOG 版本。
+
+### 17.1 显存监控 + GL 错误捕获链路 + batch=16 大图复现（2026-09-11，v1.14.19）
+
+**提交**：670280bd
+
+**显存监控**：
+- `compute_context` 新增 `query_vram(vram_info&)` 经 `gl_vram_monitor` 查询（GL_NVX_gpu_memory_info → DXGI 回退 → 不可用返回 false）；DX12 真实查询挂起，当前返回不可用
+- 实现位于 GPU 专属编译单元 `compute_context_vram.cpp`（仅该 TU 引入重量级 GL 头，避免 CPU 侧被拖入 GL 依赖）
+- `shutdown()` 转发 `release_vram_monitor()` 释放监控器
+
+**大缓冲可观测**：
+- `create_gpu_buffer` ≥64MB 分配以 `_log` 级写盘记录大小+显存水位
+- 分配失败以 `_war` 输出请求大小+水位
+
+**RHI GL 错误捕获链路**：
+- `gl_command` dispatch 前后 `glGetError` 错误转译（错误路径附带各维 `GL_MAX_COMPUTE_WORK_GROUP_COUNT` 诊断）
+- `gl_descriptor_set` 绑定前置校验
+- 经 `take_last_error()` 传播至 dispatcher 的 `result.error_message`
+
+**回归测试 `yolo_first_layer_batch16_tile`**：B=16 640×640 S=2 conv GEMM，核显 GPU 前向成功 + CPU 抽样对拍一致，确认 batch=16 大图崩溃已由切分保护修复
+
+### 17.2 GPU 大图切分保护——设备限制感知（2026-09-11，v1.14.18）
+
+**提交**：d4c5fe7a
+
+**RHI `device_info` 扩展**：
+- 新增 `max_compute_work_group_count[3]` / `max_storage_buffer_size`
+- GL 后端真实查询（`GL_MAX_COMPUTE_WORK_GROUP_COUNT` / `GL_MAX_SHADER_STORAGE_BLOCK_SIZE`）
+- DX12 填保守默认（真实查询挂起）
+
+**compute_context 缓存设备限制**：
+- 新增 `device_limits()` / `max_tile_elements()`（SSBO 上限换算，16M 兜底）
+
+**conv2d GEMM 路径大图保护**：
+- col 缓冲从全量 `R*S_total` 改为单 tile 复用分配
+- 切分预算按设备限制推导（不再硬编码）
+- dispatch 组数按 `max_compute_work_group_count` 夹紧
+- im2col/GEMM shader col 索引改块内局部 stride
+- `CompositeOperator::subs_` 放宽为 protected（供复合算子子链 GPU 委托访问）
+
+### 17.3 conv2d backward P1 修复 + P0 critical fixes（2026-09-12，v1.14.19 续）
+
+**提交**：c4dc8192（P1）、9673aa71（P0）
+
+**P1 fixes**（c4dc8192）：
+- H4：GPU weight cache reuse（conv2d backward 权重缓存复用，避免重复下载）
+- H5：CPU temp buffer pooling（conv2d backward 临时缓冲池化）
+
+**P0 critical fixes**（9673aa71）：
+- `vram_mon_` 内存泄漏修复
+- `TensorRouter` double-copy 修复
+- DX12 VRAM query 挂起修复（返回不可用而非崩溃）
+
+### 17.4 DX12 后端算子支持 + HLSL shader cbuffer 约束修复（2026-09-12~13）
+
+**提交**：62f8ca73、e5a32440、892eba3f
+
+**HLSL cbuffer DX12 compliance**（e5a32440）：
+- 所有 HLSL `cbuffer` 加 `register(b0)` 声明
+- 16 字节对齐 padding（`float` 补至 `float4` 边界）
+- meaningful names（`push_constant_1_1` → `batch_size` 等）
+
+**DX12 后端算子支持**（62f8ca73）：
+- `gpu_backward_dispatcher` batched 反向 3 处 `get_conv2d_backward_*_shader()` 补传 `backend_type_`（修复默认回落 opengl 导致 X3000）
+- DX12 HLSL conv2d backward shader 补齐（grad_input/grad_weights/grad_bias）
+
+**DX12 GPU/CPU benchmark test**（892eba3f）：
+- 新增 `test_gpu_cpu_benchmark_dx12`（T6），训练+推理双端 DX12 vs CPU 对拍
+
+### 17.5 GPU 原语新增（2026-09-13）
+
+**提交**：4a341c37、a0f27622、10484d87、a852fd6a、59cc1dad、85352866
+
+**`_channel_slice` GPU 原语**（4a341c37 + a0f27622 + 10484d87 + 85352866）：
+- 通道区间拷贝，区间外置零；`set_slice(src_off, dst_off, count)` 配置
+- `forward_device` 整缓冲覆盖 + `copy_into_gpu` 部分写路径（`k_channel_slice_into_*`）
+- 修复：整缓冲覆盖(C1)/梯度宽度(I2)/不可达 setup(I3)
+- DX12(HLSL) 确定性整缓冲覆盖 + M1 降级回归用例
+
+**`_elementwise_add` GPU 原语**（a852fd6a + 59cc1dad）：
+- `out = a + b`，结果非有限（NaN/±inf）时置 0
+- 恰好 2 输入的多输入契约（`forward_multi`/`backward_multi`）
+- 静态助手 `add_gpu` 供 `DAGTrainer` 直接做 GPU 梯度累加
+- 毒值用例补越界写盲区(I1) + 单输入设备入口硬失败(I2) + sanitize 措辞修正(I3)
+
+### 17.6 GpuOperator::backward_gpu_tensor + conv2d/bn/silu GPU 张量反向（2026-09-13）
+
+**提交**：f21c3057、fa6fdaab、4533b7d8
+
+**`backward_gpu_tensor` 新增接口**（f21c3057）：
+- GPU 张量进、GPU 张量出，梯度不出 GPU；参数梯度仍由各子算子核内下载并累积到 `Parameter`
+- 已实现：conv2d / batch_norm / silu
+
+**修复轮**（fa6fdaab、4533b7d8）：
+- silu 缓存一致性/尺寸守卫 + 测试长度断言
+- GPU 张量反向补齐形状交叉校验(I2)/conv2d 驻留缓存守卫(I1)/silu 契约校验(I3) + stride>1 用例(I4)
+
+### 17.7 C2f GPU 前向 + 反向 + 反向设备感知路径（2026-09-13~15，v1.14.24）
+
+**提交**：e116b226、0ed5bab8、da703e8a、628f025e、d8d9c22b、934289ab
+
+**C2f GPU 驻留前向**（e116b226）：
+- `C2fOperator` 改为 `CompositeOperator + gpu::GpuOperator` 多继承
+- 全链子算子委托：cv1 → chunk → bottleneck → cat → cv2
+
+**C2f GPU 反向全张量编排**（628f025e）：
+- grad 拆分与回填（`_channel_slice`）
+- 分支累加（`_elementwise_add`）
+- 最终 sanitize（NaN/inf 置零）
+- 全程不出 GPU
+
+**反向设备感知路径**（934289ab）：
+- `DAGTrainer::backward_once` 新增 GPU 常驻反向路径
+- 上游梯度优先复用 GPU 数据零传输 → GPU 侧缺失则本层自上传一次 → 两侧皆无则落到既有 CPU 路径
+- `TensorRouter` 单一权威：`store_compute` 配 `erase_cpu`（让 CPU 侧失效），否则残留旧值被 `get_as_cpu` 优先命中 ⇒ 静默丢梯度
+- `use_gpu == false` 时整段不执行（纯 CPU 训练逐位不变）
+
+**C2f GPU 反向复审修复轮**（d8d9c22b）：
+- 生产配置门禁 + 反例实验 + 回归
+- `test_gpu_c2f` 由 12 → 22 用例（含 DX12/HLSL 夹具、fan-out DAG 运行时计数门）
+
+### 17.8 静默回退可见化（2026-09-15，v1.14.24）
+
+**提交**：4916ebd4
+
+**新增 `compute/gpu_path_telemetry.{h,cpp}`**：
+- 按 (算子, 类别) 去重、首次 `_war` 打印 + 其后仅在 2 的幂提示（对数级日志）
+- 埋点 5 类：conv2d/batch_norm/silu 的 `forward_device` 失败回落、C2fOperator 内部的 `if (!want_gpu)` 回退、框架层 6 处
+- 控制流零改动，计数可被测试断言
+
+### 17.9 验证汇总
+
+| 测试 | 用例数 | 验证内容 |
+|------|--------|---------|
+| `test_gpu_cpu_benchmark_dx12` | 2 | CPU vs DX12 训练+推理基准 |
+| `test_gpu_c2f` | 22 | C2f GPU 前向/反向（GL+DX12） + 原语 + 单一权威 + fan-out DAG 门禁 + 回退可见化台账 |
+| `test_gpu_conv2d_gemm` | 6 | GEMM 正确性 + 大图切分保护 |
+| `test_gpu_conv2d_benchmark` | 9 | GEMM 性能基准 |
+| `test_gpu_batch_norm_inference` | 3 | BN 推理态 GPU vs CPU |
+| `test_gpu_pooling_general` | 16 | 通用池化多尺寸 |
+| `test_gpu_pooling_backward` | 12 | 池化 backward 梯度 |
+| `test_gpu_batch_recording` | 7 | GL batch 录制各种场景 |
+| `test_gpu_backward_routing` | 6+ | 所有算子 backward GPU 路径 |
+| `test_gpu_training_e2e` | 1 | 端到端训练 loss 收敛 |
+
+**GL benchmark A/B**：GPU 真实 dispatch `11190 → 20910`（+87%）；CPU 30 轮 loss `22.8506 → 14.2169` 与改动前逐位相同（CPU 路径零回归）。
+
+### 17.10 本轮发现的既有缺陷（详见 CONTEXT.md）
+
+1. ✅ **已修（P0，2026-09-16，实现提交 `3d451ede`）** —— `Optimizer::add_parameters` 每次调用都 `params_.clear()/state_.clear()`，而 `DAGTrainer` 在算子上循环调用 ⇒ 只有拓扑序末位算子的参数被更新
+   - **根因 / 修法**：`add_parameters` 首行的 `clear()` 与「在算子上**循环调用**」的调用形态冲突（`dag_trainer.cpp:301-302`、旧 `Trainer` 同形态 `trainer.cpp:169-175`）⇒ 改为**累加注册**语义（删 2 行 `clear()`，把「可多次调用、既有登记不清空」写进 `optimizer.h` 契约），两个调用点**零改动**即被一并修好；**未**新增 `reset_parameters()`（`grep -rn "add_parameters" src include tests` 复核无调用方依赖清空语义 ⇒ YAGNI）
+   - **验收（原判据已证伪，已换两条）**：原判据「`test_gpu_training_e2e`（dense→relu）50 轮 loss 逐位不变」**不成立** —— 该图链实为 `dense1→relu1→dense2`（拓扑末位是带参的 `dense2`）⇒ 修复前后 loss 本就在动，**零区分力**；改用 ① **算子级直接断言**（`test_optimizer` 新增用例：同一 `Optimizer` 两次 `add_parameters` ⇒ 两个参数都更新）、② **无参末端图的端到端旁证**（`test_dag_trainer` 新增用例：纯 CPU `dense1→relu1`，修复前 loss 与权重**双逐位不变**）。实测 `test_optimizer` **9/9**、`test_dag_trainer` **6/6**、`test_gpu_c2f` **22/22**（loss 轨迹 `max_diff = 1.49012e-08`）、`test_gpu_cpu_benchmark` / `_dx12` 各 2/2
+   - **副作用三件套（作用域由「末位算子」扩到「全部参数」）**：`max_grad_norm`（裁剪比例改由**全网**梯度范数计算）、`weight_decay` 覆盖面、Adam/AdamW 的 `st.t`/`m`/`v`；⚠️ 其中「`max_grad_norm` 此前几乎不触发」属**未验证推断**（未实测旧口径下末位算子自身的梯度范数）⇒ 不得写成已证事实
+   - **基线移动**：`test_gpu_training_e2e` `0.247555 → 0.00450787` 变为 `0.247555 → 0.00451149`；三后端 benchmark 末轮 CPU `14.4215` / GL `13.8194` / DX12 `15.1286`（改前 4 位小数三后端同为 `14.2169`）⇒ 旧数值与「三后端同值」旁证一并失效
+2. Concat 全 GPU 输入时前向静默错值（`concat_shader.h:74`/`:156`，实测 `max_diff=105`）
+
+---
+
+## 十八、神经网络分支架构审查：当前状态与下一步目标（2026-09-15）
+
+> **审查范围**：仅 `AI/neural_network/` 分支（旧 `AI/network/` 已停止维护）。
+> **审查结论**：当前定位为**单任务 CNN DAG 训练框架**，MoE、多任务学习、完整混合架构均未开始建设。
+
+### 18.1 当前架构状态
+
+| 维度 | 完善度 | 说明 |
+|------|--------|------|
+| DAG 算子图构建 | 完善 | `DAGBuilder` + Kahn 拓扑排序 + 自动 `conv_bn_silu` 融合 pass |
+| 算子注册表 + 工厂 | 完善 | `OperatorRegistry` / `LossRegistry` / `OptimizerRegistry` / `AssignerRegistry` / `DatasetRegistry`，插件化架构 |
+| CompositeOperator 复合算子 | 完善 | 子链管理 + 递归参数收集，C2f/SPPF/ConvBnSiLU/DetectHead 均基于此 |
+| GPU/CPU 混合数据流 | 完善 | `TensorRouter` 单一权威原则 + `ComputeOutput` 双通道（CPU Tensor + GPU 缓冲） |
+| GPU 常驻前向/反向 | 完善 | Conv2d/BN/SiLU/C2f/SPPF/Concat/ElementwiseAdd/ChannelSlice 均有 `backward_gpu_tensor` |
+| 训练流水线 | 完善 | `DAGTrainer` build→run→evaluate 全链路，含 GPU 设备感知反向路径 |
+| 静默回退可见化 | 完善 | `gpu_path_telemetry` 按 (算子, 类别) 去重、对数级日志 |
+| 布局抽象 + 适配器 | 骨架就位 | `LayoutKind::image`/`sequence` + `LayoutAdaptorOperator`（image↔sequence 双向，含 GPU shader） |
+| Attention 算子 | CPU only | `AttentionOperator` 多头自注意力，`supports_gpu()` 返回 false |
+
+**已注册的 19 个算子**：`conv2d`, `dense`, `relu`, `sigmoid`, `silu`, `leaky_relu`, `max_pool2d`, `avg_pool2d`, `batch_norm`, `upsample`, `concat`, `composite`, `c2f`, `sppf`, `detect_head`, `conv_bn_silu`, `attention`, `_layout_adaptor_*`, `_channel_slice`, `_elementwise_add`。
+
+### 18.2 缺失项审查
+
+#### MoE（Mixture of Experts）— 0%
+
+| 缺失项 | 说明 |
+|--------|------|
+| Expert 算子 | 不存在。无任何可独立前向/反向的「专家子网络」算子 |
+| Gating Network / Router | 不存在。无门控网络学习路由权重 |
+| Top-K Expert 选择 | 不存在。无稀疏激活机制 |
+| Load Balancing Loss | 不存在。无专家负载均衡损失 |
+| Token-Choice / Expert-Choice | 不存在。无路由策略 |
+| Shared Expert | 不存在 |
+| 任何含 `moe`/`expert`/`gate`/`router` 的文件 | 全项目零匹配 |
+
+#### 多任务学习（Multi-Task Learning）— 0%
+
+| 缺失项 | 说明 |
+|--------|------|
+| 多损失函数 | `NetworkConfig` 只含单个 `LossConfig loss`，无 `losses[]` 列表 |
+| 辅助损失 / 深度监督 | 不存在。无 auxiliary head / deep supervision 机制 |
+| 任务权重调度 | 不存在。无 `task_weight` / `loss_weight` 配置 |
+| 共享骨干 + 任务特定分支 | 不存在。无 `shared_backbone` / `task_head` 概念 |
+| 多梯度回传 | `DAGTrainer::run()` 只有一次 loss 计算 + 一次反向传播 |
+
+#### 混合架构（CNN + Transformer）— ~25%
+
+| 已有 | 缺失 |
+|------|------|
+| `LayoutKind::image`/`sequence` 布局枚举 | `LayerNorm` / `RMSNorm` 算子（Transformer 必需） |
+| `LayoutAdaptorOperator`（image↔sequence） | `FeedForward`（FFN）算子 |
+| `LayoutAdaptorOperator` GPU shader | `PositionalEncoding` / RoPE 算子 |
+| `check_layout()` 运行期布局断言 | `Dropout` 算子（未注册到 builtin_registry） |
+| DAGBuilder 自动插入适配器 | `ResidualConnection`（Add + Norm 融合模式） |
+| — | `TransformerBlock` / `Encoder` / `Decoder` 复合算子 |
+| — | `AttentionOperator` GPU 实现（当前 CPU only） |
+| — | 混合管线端到端测试 |
+| — | 混合管线配置示例与文档 |
+
+**理论上可通过** `conv2d → ... → _layout_adaptor_image_to_seq → attention → _layout_adaptor_seq_to_image → conv2d` **构建混合管线**，但缺少上述组件使其不具备实际可用性。
+
+### 18.3 下一步目标与优先级
+
+```
+优先级：混合架构 > 多任务学习 > MoE
+```
+
+| 阶段 | 目标 | 前置依赖 | 预估工作量 |
+|------|------|----------|-----------|
+| **P1：混合架构完善** | 补齐 Transformer 标准组件（LayerNorm / FFN / PE / Dropout），实现 Attention GPU 路径，提供混合管线配置示例与测试 | 无 | 大 |
+| **P2：多任务学习** | 扩展 `NetworkConfig` 支持多 loss + 多 head + 任务权重；`DAGTrainer` 支持多梯度回传 + 辅助监督点 | P1（混合架构提供更灵活的网络拓扑） | 中 |
+| **P3：MoE 架构** | 实现 Expert / Gating / Top-K 选择 / Load Balancing Loss；扩展 `CompositeOperator` 支持条件稀疏分支 | P2（多任务框架提供多 loss 累加基础） | 大 |
+
+#### P1 详细子任务（混合架构）
+
+1. **Transformer 基础组件算子化**
+   - `LayerNormOperator`（注册为 `layer_norm`，image + sequence 双布局）
+   - `FeedForwardOperator`（两层 MLP + 激活，注册为 `feed_forward`）
+   - `DropoutOperator`（注册为 `dropout`，训练态随机丢弃）
+   - `PositionalEncodingOperator`（可学习 PE 或 Sinusoidal，注册为 `positional_encoding`）
+   - `ResidualAddOperator`（Add + 可选 Norm 融合，注册为 `residual_add`）
+
+2. **Transformer Block 复合算子**
+   - `TransformerBlockOperator`：继承 `CompositeOperator`，内部子链 `LayerNorm → Attention → ResidualAdd → LayerNorm → FFN → ResidualAdd`
+   - 经注册表注册，支持 config 驱动
+
+3. **Attention GPU 加速**
+   - `AttentionOperator` 实现 `supports_gpu()` + `forward_device()` + `backward_gpu_tensor()`
+   - QKV 投影 + Softmax + 输出投影的 GPU shader
+
+4. **混合管线验证**
+   - 提供 CNN→Transformer→CNN 的 YAML/JSON 配置示例
+   - 端到端训练测试（混合管线 + loss 收敛验证）
+   - 文档：混合架构配置指南
+
+#### P2 详细子任务（多任务学习）
+
+1. **配置层扩展**
+   - `NetworkConfig` 新增 `losses[]`（多损失函数列表）+ `task_heads[]`（任务头映射）
+   - 新增 `loss_weight` / `task_weight` 字段
+
+2. **训练器扩展**
+   - `DAGTrainer` 支持多 loss 累加 + 加权反向传播
+   - 支持辅助监督点（在 DAG 中间节点插入 task head）
+   - 支持任务特定的指标收集
+
+3. **多任务头算子**
+   - `MultiTaskHeadOperator`：共享输入 + 多个任务特定输出分支
+   - 每个分支可独立配置损失函数和权重
+
+#### P3 详细子任务（MoE）
+
+1. **Expert / Gating 算子**
+   - `ExpertOperator`：可复用的专家子网络（内部为 CompositeOperator）
+   - `GatingNetworkOperator`：输入 → softmax → Top-K 选择权重
+   - `MoERouterOperator`：根据 gating 权重分发 token 到选中的 Expert
+
+2. **MoE 层复合算子**
+   - `MoELayerOperator`：Gating + N 个 Expert + 合并输出
+   - `TopKRouterOperator`：Token-Choice 或 Expert-Choice 路由策略
+
+3. **Load Balancing**
+   - `load_balancing_loss`：专家负载均衡辅助损失（注册到 `LossRegistry`）
+   - 扩展 `NetworkConfig` 支持辅助损失配置
+
+### 18.4 架构依赖关系图
+
+```
+P1 混合架构（CNN+Transformer）
+  ├── LayerNorm / FFN / PE / Dropout 算子
+  ├── TransformerBlock 复合算子
+  ├── Attention GPU 加速
+  └── 混合管线配置 + 测试
+        │
+        ▼
+P2 多任务学习
+  ├── NetworkConfig 多 loss / 多 head
+  ├── DAGTrainer 多梯度回传
+  └── MultiTaskHead 算子
+        │
+        ▼
+P3 MoE 架构
+  ├── Expert / Gating / Router 算子
+  ├── MoELayer 复合算子
+  └── Load Balancing Loss
+```
