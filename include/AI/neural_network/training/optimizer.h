@@ -8,6 +8,8 @@
 //
 // 使用约定：
 // - 训练参数通过 add_parameters() 注册（来自各算子 parameters()）
+//   本接口为**累加注册**语义：可多次调用，既有登记不被清空
+//   （DAGTrainer/Trainer 按算子循环调用它；清空会导致只有末位算子的参数被更新）
 // - 每次训练迭代调用 step() 应用一次更新
 // - step() 不清零梯度，梯度清零由调用方通过 zero_grad() 控制
 //   （若需梯度累积，则多次 backward 后再调一次 step()）
@@ -47,7 +49,7 @@ class Optimizer {
 public:
     explicit Optimizer(OptimizerConfig cfg);
 
-    // 注册参与训练的参数
+    // 注册参与训练的参数（累加语义：可多次调用，不清空既有登记）
     mylib::result<void> add_parameters(const std::vector<Parameter*>& params);
 
     // 应用一次更新：裁剪梯度 -> 权重衰减 -> 按算法更新权重

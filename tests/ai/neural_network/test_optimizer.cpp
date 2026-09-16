@@ -145,6 +145,39 @@ DEBUG_TEST_F(optimizer_fixture, nan_grad_zeroed) {
     DEBUG_EXPECT_FLOAT_EQ(10.0f, p.value().data()[0], 1e-6f);
 }
 
+// --- 多次 add_parameters 为累加注册（P0 回归：不得清空既有登记） ---
+// 背景：DAGTrainer 在算子上循环调用 add_parameters（dag_trainer.cpp:301-307），
+//       若 add_parameters 首行 reset 注册表，则只有拓扑序末位算子的参数会被更新。
+// 本用例用同一 Optimizer 连续两次 add_parameters，断言两次登记的参数都被 step() 更新。
+DEBUG_TEST_F(optimizer_fixture, add_parameters_accumulates) {
+    OptimizerConfig cfg;
+    cfg.kind = OptimizerKind::SGD;
+    cfg.learning_rate = 0.1f;
+    cfg.momentum = 0.0f;
+    cfg.weight_decay = 0.0f;   // 关闭权重衰减，避免干扰断言
+    cfg.max_grad_norm = 0.0f;  // 关闭梯度裁剪，避免干扰断言
+
+    Parameter p1(Tensor({1}, {1.0f}));
+    Parameter p2(Tensor({1}, {2.0f}));
+    p1.grad() = {1.0f};
+    p2.grad() = {1.0f};
+
+    Optimizer opt(cfg);
+    auto add1 = opt.add_parameters({&p1});
+    DEBUG_EXPECT_TRUE(add1.ok());
+    auto add2 = opt.add_parameters({&p2});
+    DEBUG_EXPECT_TRUE(add2.ok());
+
+    auto r = opt.step();
+    DEBUG_EXPECT_TRUE(r.ok());
+
+    // 两次登记都必须生效：朴素 SGD 下 p1 -= 0.1*1 = 0.9，p2 -= 0.1*1 = 1.9
+    DEBUG_EXPECT_TRUE(p1.value().data()[0] != 1.0f);  // p1 真的变了
+    DEBUG_EXPECT_TRUE(p2.value().data()[0] != 2.0f);  // p2 真的变了
+    DEBUG_EXPECT_FLOAT_EQ(0.9f, p1.value().data()[0], 1e-5f);
+    DEBUG_EXPECT_FLOAT_EQ(1.9f, p2.value().data()[0], 1e-5f);
+}
+
 // ==============================================================================
 // main 入口
 // ==============================================================================

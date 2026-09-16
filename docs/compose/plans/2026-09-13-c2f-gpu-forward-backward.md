@@ -3000,6 +3000,31 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 - **验收判据**：`test_gpu_training_e2e` 的 loss 必须真的随轮次变化（不再是 50 轮逐位不变）；`test_dag_trainer` 全绿；**重新记录训练基线**。
 - **风险**：⚠️ **会移动全部训练基线**（历史 loss 数值/收敛阈值失效）⇒ 需用户知情授权，并同步更新 CONTEXT/README 里引用的 loss 数值。**建议单列任务开工。**
 
+**P0 实施实况（2026-09-16，✅ 已完成并提交）**
+
+1. **实际修法：累加注册语义（删 2 行，不加新接口）**。删除 `src/AI/neural_network/training/optimizer.cpp` 中 `add_parameters` 首行的 `params_.clear(); state_.clear();`（原 `:21-22`），保留逐项 null 检查与 `params_.push_back`，并补 4 行注释说明「可多次调用、既有登记不清空；需要重置时另行构造新 `Optimizer`」。同步更新 `include/AI/neural_network/training/optimizer.h` 的**使用约定**（`:10-12`）与**接口注释**（`:52`），把「累加注册」写进契约。**未**新增 `reset_parameters()`：动前按计划 `grep` 复核全仓调用点仅 `dag_trainer.cpp:301-307`（在算子上循环内）、`trainer.cpp:169-175`（同形态循环内）、`test_optimizer.cpp` 5 处（各自独立 `Optimizer` 实例、均只调用一次）、`builtin_registry.cpp:155-171`（工厂构造但**从不调用**）⇒ **无任何调用方依赖「清空」语义**（YAGNI）。**未**改动 `dag_trainer.cpp` / `trainer.cpp` —— 二者无需改动即被一并修好。
+   最终变更文件/行号：`src/AI/neural_network/training/optimizer.cpp`（`add_parameters` 现位于 `:24-32`，净删 2 行）、`include/AI/neural_network/training/optimizer.h`（注释 2 处）、`tests/ai/neural_network/test_optimizer.cpp`（新增用例 `:152-180`）、`tests/ai/neural_network/test_dag_trainer.cpp`（新增夹具 `make_dense_relu_config` `:247`、数据集 `VectorDataset`、检查点助手 `read_checkpoint_first_param` `:304`、用例 `:341-409`）。
+   **构建**：沿用热 build 树增量构建（`CMAKE_GENERATOR="Visual Studio 18 2026"`、x64、Release、`MYLIB_BUILD_TESTS=ON`），**未**重新 configure。命令与原始输出：`cmake --build build --config Release --target test_optimizer test_dag_trainer` ⇒ 日志含 `optimizer.cpp`（确认**真的重编**，排除 `Copy-Item` mtime 假阴性）与两个 `.exe` 生成。
+
+2. **用例与实测（修复前红 → 修复后绿）**：
+   - **用例 A（算子级直接断言）** `test_optimizer.cpp` 的 `optimizer_fixture.add_parameters_accumulates`：p1/p2 各设非零梯度，**同一** `Optimizer` 连续 `add_parameters({&p1})`、`add_parameters({&p2})` 后 `step()`；`max_grad_norm=0`、`weight_decay=0`、SGD 无动量。（p2 是「拓扑序末位算子」的等价物。）
+     - **修复前 RED**：`[FAILED] optimizer_fixture.add_parameters_accumulates (2 failures)`，原始断言输出：`Expected: p1.value().data()[0] != 1.0f is true / Actual: false`、`Expected: |0.9f - p1.value().data()[0]| <= 1e-05 / Actual: |0.9 - 1| = 0.1`（p1 原地不动、p2 正常更新 ⇒ 与「只剩末位登记」完全一致）；汇总 `8 tests ran / 7 PASSED / 1 FAILED`。
+     - **修复后 GREEN**：`[==========] 8 tests ran / [  PASSED  ] 8`，exit 0。
+   - **用例 B（无参末端图的端到端旁证）** `test_dag_trainer.cpp` 的 `dag_trainer_fixture.tail_parameterless_op_updates_upstream_params`：纯 CPU、`cfg.device = compute::compute_device::CPU`（无任何 GPU 依赖）、图 `dense1(4→8) → relu1`（**拓扑末位 relu 语义无参**）、5 轮、`optimizer="sgd"`、`learning_rate=0.05`、`momentum=0`、`weight_decay=0`、`max_grad_norm=0`、`lr_scheduler_type="none"`、`warmup_epochs=0`；判据 ① loss 轨迹存在相邻差异 / `front != back`，② dense1 的权重必须改变 —— 经 `cfg.save_every=1` + `cfg.checkpoint_dir` 让 `DAGTrainer` 每轮写检查点（`dag_trainer.cpp:977-987`），再用 `CheckpointIO` 的 JSON 结构（`operators[i].params[0].data`）**以纯公开 API** 读出 `epoch_1.json` 与 `epoch_5.json` 的 dense 权重逐元素对拍。
+     - **修复前 RED**：`[FAILED] dag_trainer_fixture.tail_parameterless_op_updates_upstream_params (3 failures)`，三条断言全红：`loss_moved is true / Actual: false`、`losses.front() != losses.back() is true / Actual: false`、`any_element_differs(w_epoch1, w_epoch5) is true / Actual: false`；自打印 `[P0] dense1 weight[0] epoch1=-0.365549 epoch5=-0.365549 | loss front=0.763588 back=0.763588` ⇒ **loss 与权重同时逐位不变**（注册表为空的直接后果）；汇总 `6 tests ran / 5 PASSED / 1 FAILED`。
+     - **修复后 GREEN**：`[==========] 6 tests ran / [  PASSED  ] 6`；自打印 `[P0] dense1 weight[0] epoch1=-0.371163 epoch5=-0.391876 | loss front=0.763588 back=0.699311`（末位无参时**上游 dense1 的权重确实被更新、loss 确实在动**）。
+     - ⚠️ 该目标的**退出期** `0xC0000005`（`ctest -R test_dag_trainer` 报 `SEGFAULT`；`50% tests passed, 1 tests failed out of 2`）是**既有**问题：上面「修复前 RED」那次运行（`optimizer.cpp` 仍为 HEAD 版）同样以 `EXITCODE=-1073741819` 结束，用例结果不受影响。⇒ **不得以 exit code / ctest 状态单独判红绿**，以用例 PASSED/FAILED 与 stdout 为准。
+
+3. **反例实验（把 `params_.clear(); state_.clear();` 临时加回 → 重编 → 实跑 → 撤回）**：**两条新用例同时变红，其余用例全绿**，即「唯一红的就是本轮新增的两条」：
+   - `test_optimizer`：`[==========] 8 tests ran / [  PASSED  ] 7 / [  FAILED  ] 1`，唯一红为 `optimizer_fixture.add_parameters_accumulates (2 failures)`，断言文本与「修复前红」逐字相同（`|0.9 - 1| = 0.1`）。
+   - `test_dag_trainer`：`[==========] 6 tests ran / [  PASSED  ] 5 / [  FAILED  ] 1`，唯一红为 `dag_trainer_fixture.tail_parameterless_op_updates_upstream_params (3 failures)`，`[P0] dense1 weight[0] epoch1=-0.365549 epoch5=-0.365549 | loss front=0.763588 back=0.763588`。
+   ⇒ 如实记录：计划里「证明**恰好只有用例 A 变红**」的措辞**不准确**——端到端用例 B **同样会红**（它本就以「末位无参」构造，清空语义下必然失效）；精确表述应为「**只有本轮新增的两条用例变红，既有用例一条都没红**」。临时改动已撤回（`git diff` 只剩正式改动，且撤回后按新 mtime 重编并复核编译日志，两目标恢复 `8/8`、`6/6`）。
+
+4. **验收判据修订（原判据不成立）**：原判据「`test_gpu_training_e2e` 的 loss 必须随轮次变化（不再是 50 轮逐位不变）」**无效** —— 该图的链是 `dense1→relu1→dense2`，**拓扑末位是带参的 `dense2`** ⇒ 修复前 loss 本来就在动（实测 `0.247555 → 0.00450787`），修复后仍在动 ⇒ **零区分力**（真正的「逐位不变」实证来自 `test_gpu_c2f.cpp:1686-1706` 的 fan-out 标定）。本任务改用两条判据：① **算子级直接断言**（用例 A：同一 `Optimizer` 两次 `add_parameters` 后**两个**参数的值都变化）；② **无参末端图的端到端旁证**（用例 B：`dense1→relu1` 的 loss 轨迹在动 **且** dense1 的权重确实改变）。两条判据均满足「修复前红 / 修复后绿 / 反例实验红」三态闭环。
+
+5. **基线影响（已实测确认移动，但本次未刷新文档数值）**：修复后 `test_gpu_training_e2e` 为 `initial_loss = 0.247555 / final_loss = 0.00451149`（历史基线 `0.247555 → 0.00450787`）⇒ 上游 `dense1` 现在确实参与训练，**loss 基线已移动**（同口径 `GPU dispatches = 450`，用例仍 PASSED）。本次提交**只含代码 + 测试 + 本计划回写**，**未**改动 `CONTEXT.md` / `CHANGELOG.md` / `README.md` / `docs/ai_module_dev_log.md` 中引用的 loss 数值（用户正在改其中两项，且属独立范围）⇒ **留待单独一次「基线刷新」提交**统一处理（口径：凡引用 `test_gpu_training_e2e` / GL benchmark 的 loss 数值处均需复核）。
+   **顺带复核的回归（均为既有状态，与本修无关）**：`test_trainer` 在**修前（HEAD 版 `optimizer.cpp`，用 `git stash` 单文件回退后重编实测）与修后均**为 `0 PASSED / 2 FAILED`，首条红即 `registry::OperatorRegistry::is_registered("dense") is true / Actual: false`（该目标未调用 `ensure_built_in_registered()` ⇒ 与 Optimizer 无关）；`test_yolov8_train` 在修前修后均为 `LNK2001 __imp_glewIsSupported / __imp_glGetIntegerv + LNK1120`（与台账「同族链接缺口」一致）。
+
 ### P1 —— Concat 全 GPU 输入的前向静默错值（静默错值，触发面随 GPU 化扩大）
 
 - **症状**：当 concat 的**全部输入都在 GPU** 时走 shader 路径 ⇒ 输出**静默错误**（不是回退、不报错、无可见化告警）。

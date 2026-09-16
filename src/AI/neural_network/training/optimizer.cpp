@@ -17,9 +17,11 @@ Optimizer::Optimizer(OptimizerConfig cfg)
     // 状态表按需惰性初始化
 }
 
+// 注册可训练参数：累加语义（可多次调用，既有登记不被清空）
+// 说明：DAGTrainer/Trainer 按算子循环调用本接口（每个算子一次），若此处 reset 注册表，
+//       循环结束后只剩拓扑序末位算子的参数 ⇒ 其余层参数永不更新（P0 缺陷）。
+//       需要重置时另行构造新的 Optimizer 实例（当前无调用方需要 reset）。
 mylib::result<void> Optimizer::add_parameters(const std::vector<Parameter*>& params) {
-    params_.clear();
-    state_.clear();
     for (auto* p : params) {
         if (p == nullptr) {
             return mylib::result<void>::failure(mylib::error_code::null_pointer, "Optimizer::add_parameters 收到空参数指针");

@@ -18,10 +18,15 @@
 #include "AI/neural_network/operators/sppf_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
 
+#include <nlohmann/json.hpp>
+
 #include <vector>
 #include <string>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
 
 using namespace AI::neural_network;
 
@@ -232,6 +237,175 @@ DEBUG_TEST_F(dag_trainer_fixture, run_without_build_fails) {
     DEBUG_EXPECT_TRUE(run_result.ok());  // result 结构本身是 ok 的
     DEBUG_EXPECT_FALSE(run_result.value().ok);  // 但 ok 标志为 false
     DEBUG_EXPECT_TRUE(!run_result.value().message.empty());  // 有错误信息
+}
+
+// ==============================================================================
+// 构建 Dense(4→8) → ReLU 配置
+// 要点：拓扑序末位算子 relu 语义无参 ⇒ 参数注册表是否「累加」可被端到端观测
+// （若 add_parameters 清空既有登记，则 dense1 的参数在注册完 relu 后被清掉）
+// ==============================================================================
+static NetworkConfig make_dense_relu_config() {
+    NetworkConfig config;
+    config.name = "dense_relu";
+    config.version = "1.0";
+    config.operator_fusion = false;  // 保留独立算子，避免融合改变拓扑末位
+
+    config.operators = {
+        {"dense", {{"in_features", 4}, {"out_features", 8}}, "dense1"},
+        {"relu",  {},                                        "relu1"}
+    };
+
+    config.connections = {
+        {"dense1", "relu1"}
+    };
+
+    config.loss.type = "mse";
+
+    return config;
+}
+
+// ==============================================================================
+// 定长向量数据集：输入 [in_features]，目标 [out_features]（均为 1D，供 dense 链使用）
+// ==============================================================================
+class VectorDataset : public data::Dataset {
+public:
+    VectorDataset(size_t n, size_t in_features, size_t out_features)
+        : n_(n), in_features_(in_features), out_features_(out_features) {}
+
+    size_t size() const override { return n_; }
+
+    mylib::result<data::Sample> get(size_t index) const override {
+        if (index >= n_) {
+            return mylib::result<data::Sample>::failure(
+                mylib::error_code::out_of_range, "VectorDataset: 越界");
+        }
+        data::Sample s;
+
+        std::vector<float> x(in_features_);
+        for (size_t k = 0; k < in_features_; ++k) {
+            x[k] = static_cast<float>((index * 3 + k * 7) % 11) / 11.0f - 0.5f;
+        }
+        s.input = Tensor({in_features_}, x);
+
+        // 目标恒为 1：relu 输出非负 ⇒ 残差恒不为零 ⇒ 梯度恒不为零
+        std::vector<float> t(out_features_, 1.0f);
+        s.target = Tensor({out_features_}, t);
+
+        return mylib::result<data::Sample>::success(std::move(s));
+    }
+
+private:
+    size_t n_, in_features_, out_features_;
+};
+
+// ==============================================================================
+// 检查点读取助手：取检查点中首个指定类型算子的首个参数（权重）的扁平数据
+// ==============================================================================
+static std::vector<float> read_checkpoint_first_param(const std::string& path,
+                                                      const std::string& op_type) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return {};
+    nlohmann::json doc;
+    try {
+        in >> doc;
+    } catch (...) {
+        return {};
+    }
+    if (!doc.contains("operators") || !doc["operators"].is_array()) return {};
+    for (const auto& jop : doc["operators"]) {
+        if (jop.value("type", std::string()) != op_type) continue;
+        if (!jop.contains("params") || !jop["params"].is_array() || jop["params"].empty()) return {};
+        return jop["params"][0].value("data", std::vector<float>{});
+    }
+    return {};
+}
+
+// 两个扁平数据序列是否存在任一元素差异（含长度差异）
+static bool any_element_differs(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != b[i]) return true;
+    }
+    return false;
+}
+
+// ==============================================================================
+// 测试 6：拓扑序末位算子无参时，上游参数仍被更新（P0 回归）
+//
+// 判据（两条，均不依赖 GPU）：
+//   ① loss 轨迹不是逐位不变（存在相邻差异）；
+//   ② dense1 的权重在训练后确实改变（经 DAGTrainer 检查点读出，纯公开 API）。
+// 反例：若 Optimizer::add_parameters 清空既有登记，则拓扑末位 relu 无参
+//       ⇒ 注册表为空 ⇒ loss 逐位不变、权重逐位不变，两条同时变红。
+// ==============================================================================
+DEBUG_TEST_F(dag_trainer_fixture, tail_parameterless_op_updates_upstream_params) {
+    auto config = make_dense_relu_config();
+
+    training::DAGTrainer trainer;
+    auto build_result = trainer.build(config);
+    DEBUG_EXPECT_TRUE(build_result.ok());
+    if (!build_result.ok()) return;
+
+    VectorDataset ds(4, 4, 8);
+
+    // 检查点目录（每 epoch 落一份，用于读出训练后的权重）
+    std::filesystem::path ckpt_dir =
+        std::filesystem::temp_directory_path() / "mylib_test_dag_trainer_p0";
+    std::error_code ec;
+    std::filesystem::remove_all(ckpt_dir, ec);
+    std::filesystem::create_directories(ckpt_dir, ec);
+    DEBUG_EXPECT_TRUE(std::filesystem::exists(ckpt_dir));
+
+    training::TrainConfig cfg;
+    cfg.epochs = 5;
+    cfg.batch_size = 4;
+    cfg.device = compute::compute_device::CPU;  // 纯 CPU，不引入任何 GPU 依赖
+    cfg.log_every = 0;
+    cfg.seed = 42;
+    cfg.optimizer = "sgd";
+    cfg.learning_rate = 0.05f;
+    cfg.momentum = 0.0f;
+    cfg.weight_decay = 0.0f;
+    cfg.max_grad_norm = 0.0f;
+    cfg.lr_scheduler_type = "none";  // 固定学习率，避免调度器引入额外变量
+    cfg.warmup_epochs = 0;
+    cfg.save_every = 1;
+    cfg.checkpoint_dir = ckpt_dir.string();
+
+    auto run_result = trainer.run(ds, cfg);
+    DEBUG_EXPECT_TRUE(run_result.ok());
+    DEBUG_EXPECT_TRUE(run_result.value().ok);
+
+    const auto& losses = run_result.value().losses;
+    DEBUG_EXPECT_EQ(losses.size(), static_cast<size_t>(5));
+    if (losses.size() < 2) {
+        std::filesystem::remove_all(ckpt_dir, ec);
+        return;
+    }
+
+    // ── 判据 ①：loss 轨迹必须真的在动 ──
+    bool loss_moved = false;
+    for (size_t i = 1; i < losses.size(); ++i) {
+        if (losses[i] != losses[i - 1]) loss_moved = true;
+    }
+    DEBUG_EXPECT_TRUE(loss_moved);
+    DEBUG_EXPECT_TRUE(losses.front() != losses.back());
+
+    // ── 判据 ②：dense1 的权重必须真的改变 ──
+    std::vector<float> w_epoch1 = read_checkpoint_first_param(
+        (ckpt_dir / "epoch_1.json").string(), "dense");
+    std::vector<float> w_epoch5 = read_checkpoint_first_param(
+        (ckpt_dir / "epoch_5.json").string(), "dense");
+    DEBUG_EXPECT_EQ(w_epoch1.size(), static_cast<size_t>(8 * 4));  // [out, in]
+    DEBUG_EXPECT_EQ(w_epoch5.size(), static_cast<size_t>(8 * 4));
+    DEBUG_EXPECT_TRUE(any_element_differs(w_epoch1, w_epoch5));
+
+    std::cout << "[P0] dense1 weight[0] epoch1=" << (w_epoch1.empty() ? -1.0f : w_epoch1[0])
+              << " epoch5=" << (w_epoch5.empty() ? -1.0f : w_epoch5[0])
+              << " | loss front=" << losses.front()
+              << " back=" << losses.back() << std::endl;
+
+    std::filesystem::remove_all(ckpt_dir, ec);
 }
 
 // ==============================================================================
