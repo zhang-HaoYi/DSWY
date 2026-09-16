@@ -3068,19 +3068,22 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
   out[gid] = in_i[src];
   ```
   其中 `total_dim = Σ dim_sizes` 由 push constant `[4..11]` 现算（新增核内辅助 `dim_size_at(i)`）；`num_inputs <= 0 || suffix <= 0 || total_dim <= 0` 提前 return。**push constant 布局与 `push_constant_1_N` 命名保持不变**（`[2]=prefix` 保留槽位、核内不再读取，注释已标明）⇒ **未触碰 P7 的命名迁移**。
-- **变更 file:line**（`382782b9`）：
-  - `include/AI/neural_network/gpu/shaders/concat_shader.h:7-20`（算法注释重写：显式记录「旧式写侧 + 读侧双错」的反模式）、`:32-35`（GLSL push constant 注释）、`:64-73`（`dim_size_at`）、`:75-114`（GLSL `main` 重写）、`:138-141`（HLSL 注释）、`:153-162`（HLSL `dim_size_at`）、`:176-207`（HLSL `main` 重写）
-  - `tests/ai/neural_network/test_gpu_concat_layout.cpp:62-73`（新增 DX12 夹具 `gpu_concat_layout_dx12_fixture`）、`:248-256`（`make_ramp`：**值可直读**的确定性数据 `data[i] = base + i`）、`:258-298`（`full_gpu_concat_result`）、`:300-352`（`run_concat_all_gpu`：**每个输入都上传 GPU 后 `from_gpu`**，并断言输出确实在 GPU）、`:365-380`（`CONCAT_ALL_GPU_PRINT` 断言集）、`:390-513`（4 个 GL 全 GPU 用例 A/B1/B2/B3）、`:519-551`（2 个 DX12/HLSL 用例）
-- **⚠️ 本轮踩中的测试框架陷阱（建议单列，未在本任务范围内修）**：`debug::test` 的 `expect_lt_impl`（`src/debug/test/test_macros.cpp:121-136`）**先做字符串比较**（`actual1 < actual2`）再回退数值 ⇒ 在 `1e-5f` 被字符串化成 `"1e-05"` 时，`DEBUG_EXPECT_LT(max_diff, k_diff_threshold)` 因 `"105" < "1e-05"` **字典序为真而静默通过**（`"0.5" < "1e-05"` 亦真；只有 `"2.0" < "1e-05"` 这种才会走数值回退判红）。本轮**首次跑红时正好踩中**：新的 max_diff 断言全被放过，只有元素级 `DEBUG_EXPECT_EQ` 判红。⇒ 新用例一律改用 `DEBUG_EXPECT_TRUE((r).max_diff < k_diff_threshold)`（真 C++ 比较）；**既有 5 个用例里的 `DEBUG_EXPECT_LT(max_diff, k_diff_threshold)` 同属盲断言，本轮按「最小改动」未动**（属既有测试债，登记在此）。
+  ⚠️ **本句的 `[2]=prefix` + 核内现算 `dim_size_at` 已被 P1 修复轮推翻**：`[2]` 改放宿主打包的 `total_dim`、核内求和循环与 `dim_size_at()` 删除、shader 配置名拆为 GL/HLSL 两变体（未做 `push_constant_1_N` → 其它命名的迁移，P7 仍未被触碰）。三处（宿主 + 两份 kernel）语义已在修复轮实测一致，见本节末「P1 修复轮实况」的 M6 / M7。
+- **变更位置（I3，P1 修复轮改为「符号名 + 行号」记法）**（`382782b9` + 修复轮）：纯 `file:line` 记法会随每次改动系统性漂移（本项原记的 `test_gpu_concat_layout.cpp` 行号实测偏移最大约 30 行 —— 如 `make_ramp` 原记 `:248-256`、实为 `:303-309`，偏移来自新增的 DX12 夹具/else 分支/新用例）⇒ 本节改为**符号名 + 行号**，且行号一律为**修复轮提交前本机实测**值（代码已冻结）：
+  - `include/AI/neural_network/gpu/shaders/concat_shader.h`：算法注释重写（`:7-18`，显式记录「旧式写侧 + 读侧双错」的反模式）、int 约束声明（`【约束】` `:20-25`）、GLSL 变体（`k_concat_forward_glsl` `:43`；push constant 注释 `:36-42`；`main` `:70-117`，内有 `ds[8]` 数组化 `:80-81`、循环后不变式注释 `:109-116`）、HLSL 变体（注释块 `:120-128` —— **即原记「HLSL 注释 `:138-141`」那项，实测为 `:121-125` 一段**；`k_concat_forward_hlsl` `:129`；`main` `:167-200`，内有 `ds[8]` `:177-178`、不变式注释 `:197-199`）
+  - `tests/ai/neural_network/test_gpu_concat_layout.cpp`：两个夹具（`gpu_concat_layout_fixture` `:53`、`gpu_concat_layout_dx12_fixture` `:64`）、`make_ramp` `:303-309`（**值可直读**的确定性数据 `data[i] = base + i`）、`full_gpu_concat_result` `:312-325`、`measure_concat_gpu` `:331-377`、`run_concat_all_gpu` `:380-410`（**每个输入都上传 GPU 后 `from_gpu`**）、`CONCAT_ALL_GPU_PRINT` 断言集 `:418-434`（含 `took_shader_path` 断言 ⇒ 输出落 CPU 即判红）、GL 全 GPU 用例 A/B1/B2/B3 `:440/:472/:507/:540`、**B4（3 输入）`:583`**、DX12/HLSL 用例 A/B1 `:619/:637`、**DX12-B4（3 输入）`:655`**、M3用例 `:691-762`；I1 新增的三处 `else` 分支 `:158/:196/:233`（第 4 处 `else` 在既有的 `concat_2inputs_dim1` `:112`）
+- **⚠️ 本轮踩中的测试框架陷阱（建议单列，未在本任务范围内修）**：`debug::test` 的 `expect_lt_impl`（`src/debug/test/test_macros.cpp:121-136`）**先做字符串比较**（`actual1 < actual2`）再回退数值 ⇒ 在 `1e-5f` 被字符串化成 `"1e-05"` 时，`DEBUG_EXPECT_LT(max_diff, k_diff_threshold)` 因 `"105" < "1e-05"` **字典序为真而静默通过**（`"0.5" < "1e-05"` 亦真；只有 `"2.0" < "1e-05"` 这种才会走数值回退判红）。本轮**首次跑红时正好踩中**：新的 max_diff 断言全被放过，只有元素级 `DEBUG_EXPECT_EQ` 判红。⇒ 新用例一律改用 `DEBUG_EXPECT_TRUE((r).max_diff < k_diff_threshold)`（真 C++ 比较）；**既有 5 个用例里的 `DEBUG_EXPECT_LT(max_diff, k_diff_threshold)` 同属盲断言，本轮按「最小改动」未动**（属既有测试债，登记在此）—— ✅ **P1 修复轮已处置**：本文件 6 处 `DEBUG_EXPECT_LT` 全部改为 `DEBUG_EXPECT_TRUE(a < b)`，并给 3 个空转用例补了 `else` 分支（见本节末「P1 修复轮实况」I1）。
 - **用例形状（`prefix`/`suffix` 覆盖矩阵）**：A `[1,4,6,6]×2` dim=1（prefix=1/suffix=36，复现计划的最小复现）；B1 `[2,4,6,6]×2` dim=1（**prefix=2** ⇒ 钉住写侧）；B2 `[1,6,2,3]+[1,6,3,3]` dim=2（**prefix=6、suffix=3、dim_sizes 不等**）；B3 `[1,2,3,4]+[1,2,3,5]` dim=3（**suffix=1 边界**）。B1/B2/B3 均 `prefix > 1`，B2/B3 的 `dim_sizes` 不相等（覆盖「按输入连续分块」假设失效的所有维度组合）。**每个用例都断言 `took_shader_path`（输出在 GPU）**，输出落到 CPU（静默回退）即判红 ⇒ 不可能空转绿。
 - **实测输出（原始）**：
   - **修复前红**（加用例、未改 shader，首次运行；此时 max_diff 断言尚被上面的框架陷阱放过）：
     `[A] ... took_shader=1 n_gpu=288 n_cpu=288 max_diff=105 nonfinite=0 first_mismatch=36`；
     元素级失败 `Expected: 36.0f == r.gpu_values[36] / Actual: 36 vs 1`（**与台账「`[36]` 期望 36 实得 1、`max_diff=105`」逐字吻合**）、`143 vs 38`、`1143 vs 1038`；`[  PASSED  ] 7 / [  FAILED  ] 4`。
   - **反例实验①（仅把 GLSL 主体回退为旧式枚举 + 旧式 `src`，HLSL 保持已修；含硬化后的 max_diff 断言）**：
-    `[A] max_diff=105 first_mismatch=36`（红）、`[B1] max_diff=1287 first_mismatch=36`（红）、`[B2] max_diff=860 first_mismatch=3`（红）、`[B3] max_diff=1005 first_mismatch=1`（红）；失败行含 `Expected: (r).max_diff < k_diff_threshold is true / Actual: false`。**恰好 4 个新 GL 用例红，既有 5 个用例与 2 个 DX12 用例全绿**（`PASSED 7 / FAILED 4`）⇒ 新用例确有区分力，且既有用例确实从不覆盖 shader（不因本修变红）。
-  - **反例实验②（仅把 HLSL 主体回退为旧式，GLSL 保持已修）**：`[DX12-A] max_diff=105`、`[DX12-B1] max_diff=1287` 两例红，其余 9 例绿（`PASSED 9 / FAILED 2`）⇒ DX12 用例**真跑了 HLSL 分支**（不是 SKIP）。
-  - **修复后绿**：`test_gpu_concat_layout` **11/11 PASSED**；4 个新 GL 用例与 2 个 DX12 用例均 `took_shader=1`、`max_diff=0`、`nonfinite=0`；既有 5 例仍绿（其中 2 例日志仍打 `(CPU fallback)` —— 它们恒用 `from_cpu`，符合预期）。
+    `[A] max_diff=105 first_mismatch=36`（红）、`[B1] first_mismatch=36`（红）、`[B2] first_mismatch=3`（红）、`[B3] first_mismatch=1`（红）；失败行含 `Expected: (r).max_diff < k_diff_threshold is true / Actual: false`。**恰好 4 个新 GL 用例红，既有 5 个用例与 2 个 DX12 用例全绿**（`PASSED 7 / FAILED 4`）⇒ 新用例确有区分力，且既有用例确实从不覆盖 shader（不因本修变红）。
+    ⚠️ **M5（P1 修复轮更正）**：原文另记的 `prefix > 1` 区间的 `max_diff`（`[B1] 1287` / `[B2] 860` / `[B3] 1005`）**不可复现、不得再引用** —— 旧式的写入判据是 `if (gid < acc + chunk)`（`chunk = ds_i * suffix`、`acc` 为前 i 段之和），**窗口是全局 `gid` 而非按 `p` 分段** ⇒ `prefix > 1` 时只覆盖前 `Σ(ds_i * suffix)` 个 `gid`，其余 `gid` **从不写入** ⇒ 读回的是**未初始化缓冲的残留**（其值随缓冲池/分配器状态变化）。`prefix == 1` 时该窗口恰好等于 `total_elems`（全量写过）⇒ 只有 `105` 是确定值。故本项**一律以 `first_mismatch`（`36/36/3/1`）+（`prefix == 1` 的）`max_diff = 105` 作可复现证据**。
+  - **反例实验②（仅把 HLSL 主体回退为旧式，GLSL 保持已修）**：`[DX12-A] max_diff=105`、`[DX12-B1]` 两例红，其余 9 例绿（`PASSED 9 / FAILED 2`）⇒ DX12 用例**真跑了 HLSL 分支**（不是 SKIP）。⚠️ 原文对 `[DX12-B1]` 记的 `max_diff=1287` 与 **M5 同因不可复现**（该例 `prefix > 1`，旧式只写前 `Σ(ds_i*suffix)` 个 `gid`）⇒ 此处只保留「该例红」这一事实，不引其 `max_diff`。
+  - **修复后绿**：`test_gpu_concat_layout` **11/11 PASSED**；4 个新 GL 用例与 2 个 DX12 用例均 `took_shader=1`、`max_diff=0`、`nonfinite=0`；既有 5 例仍绿。
+  - ⚠️ **M4（P1 修复轮更正，与 I1 合写）**：原文写「其中 **2 例**日志仍打 `(CPU fallback)`」，**实测只有 1 例** —— 仅 `concat_2inputs_dim1` 有 `else` 分支会打这行。另外 3 例（`concat_3inputs_dim1` / `layout_image_to_seq_gpu_vs_cpu` / `layout_seq_to_image_gpu_vs_cpu`）**恒用 `from_cpu` ⇒ 输出 `has_gpu() == false`，而当时只有 `if (has_gpu()) { 下载 → 对拍 → 断言 }` 没有 `else` ⇒ 整段对拍从不执行、一行日志都不打**（修复轮实测：HEAD 版全量运行只有 1 行 `(CPU fallback)`，这 3 例零输出）⇒ 它们当时是**空转用例**，其 `cpu_r.ok() && gpu_r.ok()` 两个真断言不构成任何数值覆盖。
   - 反例实验后已**逐字节还原**（`Select-String` 复核 `反例实验|row * uint(prefix)|acc += chunk` 零命中；`git diff` 只剩正式改动）。
 - **回归（本机实跑）**：`test_gpu_c2f` **22/22 PASSED**（含 DX12/HLSL 夹具，0 跳过；`dag_fanout` 的 loss 轨迹 `max_diff = 1.49012e-08` 与改前逐位相同 ⇒ 该门禁靠「给 concat 掺一个 CPU 侧输入」绕过 shader，本修不动其数值）；`test_gpu_cpu_benchmark` **2/2 PASSED**；`test_gpu_cpu_benchmark_dx12` **2/2 PASSED**；两 benchmark 的推理对拍 `max_diff = 0.000000`、真实 dispatch 计数 `20910` 均与改前一致。
 - **新基线数值（30 轮训练末轮 loss，与改前对比）**：
@@ -3089,7 +3092,48 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
   | 改前（1.14.26） | 14.4215 | 13.8194 | 15.1286 |
   | 改后（本项） | **14.4215**（不变） | **14.7069** | **15.2509** |
   首轮 loss 22.8506 三后端一致、CPU 末轮逐位不变（CPU 语义未动）；GL/DX12 的移动量即「concat 此前在 neck 上算错值」的修正幅度 —— 注意 **GL 改前 13.8194「更低」并非更优，而是静默错值下的假象**，改后 14.7069 与 CPU 14.4215 的差距反而缩小。本轮**不下性能结论**（计时受并发负载污染，仅取数值）。
-- **残留（本轮均未处理，仅登记）**：① 文档口径仍写「未修」的落点，应改为「**已修（P1，`382782b9`）**」—— `CONTEXT.md:127`、`CONTEXT.md:136`（「未修，建议单列任务」+ 其影响面描述）、`CHANGELOG.md:53`（缺陷②）、`docs/ai_module_dev_log.md:1301`、`docs/开发手册/ai/neural_network/README.md:299`（缺陷台账②「（未修）」），以及**本文件内超出 P1 节的两处旧口径**（`:2790` 的会话叙述、`:2976` 的既有缺陷表行 —— 本任务限定「仅 P1 节回写」，故未动）；② `tests/ai/neural_network/test_gpu_c2f.cpp` 的 `fanout` 门禁注释（「concat 的 GPU 前向当前是错的…掺入一个 CPU 侧输入使其走 CPU 回退」）**现已过期**，且该门禁可改为全 GPU 输入以获得生产同形覆盖 —— 两者均**不在本任务允许改动文件清单内**，故仅登记；③ `test_gpu_concat_layout` 既有 5 例的 `DEBUG_EXPECT_LT(max_diff, …)` 盲断言（见上框架陷阱）仍未硬化；④ 未验证项：YOLOv8 **全量 237 图**训练数值未复核（本项只跑到两 benchmark 的单图 30 轮口径）。
+- **残留（本轮均未处理，仅登记）**：① 文档口径仍写「未修」的落点，应改为「**已修（P1，`382782b9`）**」—— `CONTEXT.md:127`、`CONTEXT.md:136`（「未修，建议单列任务」+ 其影响面描述）、`CHANGELOG.md:53`（缺陷②）、`docs/ai_module_dev_log.md:1301`、`docs/开发手册/ai/neural_network/README.md:299`（缺陷台账②「（未修）」），以及**本文件内超出 P1 节的两处旧口径**（`:2790` 的会话叙述、`:2976` 的既有缺陷表行 —— 本任务限定「仅 P1 节回写」，故未动）；② `tests/ai/neural_network/test_gpu_c2f.cpp` 的 `fanout` 门禁注释（「concat 的 GPU 前向当前是错的…掺入一个 CPU 侧输入使其走 CPU 回退」）**现已过期**，且该门禁可改为全 GPU 输入以获得生产同形覆盖 —— 两者均**不在本任务允许改动文件清单内**，故仅登记（✅ **P1 修复轮已更新该注释块**：理由改为「让门禁只看反向链路，不被 concat 前向的数值变化污染」，测试代码零改动；「改全 GPU 输入」仍是登记项）；③ `test_gpu_concat_layout` 既有 5 例的 `DEBUG_EXPECT_LT(max_diff, …)` 盲断言（见上框架陷阱）仍未硬化（✅ **P1 修复轮已硬化**：本文件 6 处全部改为 `DEBUG_EXPECT_TRUE(a < b)`）；④ 未验证项：YOLOv8 **全量 237 图**训练数值未复核（本项只跑到两 benchmark 的单图 30 轮口径）。
+
+**P1 修复轮实况（2026-09-16，BASE `8dc9cf3f`；修复轮提交 `fb58228f`（fix）+ `71ad9837`（test），本次台账回写为第 3 笔）**
+
+- **本轮定性与不变量**：这是**质量门修复轮**（审查者对 P1 台账提出 I1–I3 / M1–M7 十条），**不改 P1 的数值语义** —— shader 的写侧枚举/读侧索引一行未动，只做「用例不再空转（I1/I2）」「宿主 silent-drop 收敛到唯一回退出口（M3）」「shader 约束与不变式声明（M1/M2/M6/M7）」「台账引证可复现化（I3/M4/M5）」。**验收线：6 个验证目标全绿且三后端 loss / dispatch 计数 / e2e 末值与 P1 记录逐位相同**（见下）。
+- **I1（空转用例启用 + 阈值断言硬化）—— 已修**：
+  - 6 处 `DEBUG_EXPECT_LT(max_diff, k_diff_threshold)` 全改为 `DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold)`（框架 `expect_lt_impl` 先比字符串 ⇒ `"105" < "1e-05"` 字典序为真、盲断言）。
+  - 3 例补 `else` 分支（与 `cpu.values()` 对拍）：`concat_3inputs_dim1_gpu_vs_cpu` `:158`、`layout_image_to_seq_gpu_vs_cpu` `:196`、`layout_seq_to_image_gpu_vs_cpu` `:233`。
+  - **实测证据（同一二进制，仅测试文件不同）**：HEAD 版运行日志只有 **1 行** `concat_2inputs_dim1 (CPU fallback): max_diff=0`（另 3 例**零输出** ⇒ 确为空转）；修复轮版同一次运行多出 **3 行**（`concat_3inputs_dim1` / `layout_image_to_seq` / `layout_seq_to_image (CPU fallback): max_diff=0`），14/14 全绿 ⇒ 3 例**既真执行又保持绿**（未挖出旧缺陷，属「发现即报」判据未触发）。
+- **I2（3 输入全 GPU 对拍）—— 已加并全绿（对抗性判据未触发）**：新增 `concat_all_gpu_3inputs_prefix_gt_1_dim1_matches_cpu` `:583` 与 DX12 侧 `..._hlsl` `:655`（形状 `[2,2,3,3]+[2,3,3,3]+[2,4,3,3]` dim=1 ⇒ prefix=2 / suffix=9 / dim_sizes=[2,3,4] / total_elems=162，**同时压 `i ≥ 2` 的 `cum` 二次累加与 `p=1` 段**）。
+  - **实测（GL）**：`[B4] ... took_shader=1 n_gpu=162 n_cpu=162 max_diff=0 nonfinite=0 first_mismatch=0`，10 处直读期望值断言（`out[0]=0`/`[17]=17`/`[18]=1000`/`[44]=1026`/`[45]=2000`/`[80]=2035`/`[81]=18`/`[99]=1027`/`[126]=2036`/`[161]=2071`）全过；**DX12 侧同形同值**（`[DX12-B4] ... n_gpu=162 max_diff=0`）。
+  - ⇒ **N=3 在新内核下正确，未出现「P1 只对 N=2 正确」的新缺陷**。
+- **I3（行号可复现化）—— 已改**：见上方「变更位置」条目（符号名 + 行号）。**提交前实测**纠正两处：`make_ramp` 原记 `:248-256` → 实测 **`:303-309`**；「HLSL 注释」原记 `:138-141` → 实测 **`:121-125`**（所在注释块 `:120-128`）。同类偏移最大约 30 行，故本节不再堆精确行号。
+- **M1（kernel 收尾兜底）—— 按「加不变式注释、不加兜底写」处置**：两份 kernel 的匹配循环后均声明不变式「宿主唯一打包点保证 `total_dim == Σ dim_sizes` 且 `num_inputs ≤ 8`、`c ∈ [0, total_dim)` ⇒ **每线程恰好写一次**」，并写明**刻意不追加 `out[...] = 0.0f`**（写 0 会把宿主打包错误伪装成看起来合法的全 0 输出，同样是静默错值）。GLSL `:109-116`、HLSL `:197-199`。
+- **M2（`int` 型 push constant 的元素数上界）—— 只声明、不改类型**：`【约束】` 段（`:20-25`）补：「`total_elems`/`total_dim`/`suffix`/`dim_sizes[*]` 必须 < 2^31（宿主 `uint32_t` 打包、核内按 `int` 读）；否则解析为负数 ⇒ 守卫判真 ⇒ 全线程提前 return ⇒ 同样静默错值。实际由 SSBO 上限与 16M 元素预算挡住，故不改 `uint`（会牵动两后端的 push constant 绑定路径，收益不成比例）」。
+- **M3（silent-drop 收敛到唯一回退出口）—— 已修 + 反例取证**：
+  - 宿主：CPU 回退抽成**唯一出口** `cpu_fallback` lambda（`concat_operator.cpp` `:252-288`），两处进入（① 非全 GPU / >8 输入 / 上下文不可用 `:297`；② `dim_sizes` 收集失败 `:353`）；收集循环改为「有 shape 用 shape；否则按 `total`（host 镜像优先，其次**缓冲自带元素计数**）反推 `dim = total/(prefix*suffix)`，**不整除即不猜**」`:321-353`；删除旧式的 `all_gpu = false; break;`（该赋值在门禁判断**之后**、此后无读取 ⇒ 断链后仍走 GPU 路径）。
+  - **反例取证（HEAD 版两份源文件重编译后跑修复轮测试）**：
+    - 修前 `[M3a] ok=1 took_shader=1 n_gpu=144 n_ref=288 max_diff=0 msg=[长度不一致]` ⇒ **静默丢弃**：返回 success、输出仍在 GPU、只拼了 in0 的 144 个元素（in1 整段丢失）；断言红 `Expected: n_ref == r_a.n_gpu / Actual: 288 vs 144`。
+    - 修前 `[M3b] ok=1 took_shader=1 n_gpu=144`（同形静默丢弃）⇒ 断言红 `!r_b.gpu_ok || (n_gpu == n_ref && max_diff < 阈值) is true / Actual: false`。
+    - 修后 `[M3a] ok=1 took_shader=1 n_gpu=288 n_ref=288 max_diff=0`（**能反推 ⇒ 仍走 GPU 且数值正确**）；`[M3b] ok=0 took_shader=0 msg=[GPU 前向失败: concat forward_multi: 输入维度数不一致]`（**不能反推 ⇒ 唯一出口 CPU 回退，由 CPU 前向的形状校验响亮拒绝**）。
+    - ⇒ 契约 = 「**能反推 ⇒ 正确拼接（仍走 GPU）；不能反推 ⇒ 唯一出口 CPU 回退并响亮失败**」，**两种形态都不再产出「丢了输入却看起来成功」的结果**。⚠️ 若把本项概括为「修后一律走 CPU 回退」**不准确**：自洽形态仍走 GPU。
+  - 用例 `concat_all_gpu_missing_metadata_not_silently_dropped` `:691-762`（阶段 a 自洽 144 / 阶段 b 不自洽 145；形态用公开 API 造：`GpuTensor::set_buffer(buf, count)` 只带缓冲 + 计数，`has_shape()==false`、`has_host()==false`）。
+- **M4 / M5 —— 已更正**：分别见上方「修复后绿」条目、「反例实验①」条目。
+- **M6（push constant `[2]` 与 8 路 dim_sizes 表格）—— 采取方案①**：`[2]` 由 `prefix` 死槽位改为 **`total_dim`**，**核内逐线程求和循环与 `dim_size_at()` 一并删除**，8 路 `dim_sizes` 改为数组字面量（GLSL `int[8](...)` `:80-81` / HLSL `{...}` `:177-178`）。**理由**：① 求和是每线程 O(N) 的重复计算，而宿主在**唯一打包点**已算出 `total_dim`（`concat_operator.cpp:358-359`）⇒ 单一权威、核内少一个会漂移的冗余；② **8 路表格不可删**（匹配循环仍需每个 `ds[i]` 定位 `c` 落在哪个输入，只是改为字面量取出，省掉 `dim_size_at` 的函数与三元链重复）；③ 相对方案②（保留 `[2]=prefix`，只改注释）选①，是因为 `[2]` 原本**从未被核内读取**（死槽位），改放 `total_dim` 正好抵掉被删的求和循环，而方案②只省本次改动、不消除冗余。
+  - **三处一致性已核对（宿主 + 两份 kernel）**：宿主 `cfg.push_constants[2] = total_dim`（`:381-397`，`total_dim` 于 `:358-359` 由 `dim_sizes` 求和得到）；GLSL `int total_dim = push_constant_1_2;`（`:75`，守卫 `:77` 同步加 `total_dim <= 0`）；HLSL 同式（`:172`）；并 `grep` 复核**全仓无第三个消费点**（`k_concat_forward_*` 仅被 `concat_operator.cpp` 使用；旧 `AI/network` 分支的 `concat2_forward` 是另一套实现、零交集）。
+  - **实测**：A/B1/B2/B3/B4 与 2 个 DX12 用例全绿（`max_diff=0`）⇒ 三处语义一致，不存在「宿主改了、kernel 没改」的半改状态。
+- **M7（shader 配置名 / 缓存键）—— 已拆名**：`cfg.name` 由 `"concat_forward"` 改为 `ctx.backend() == directx12 ? "concat_forward_hlsl" : "concat_forward_gl"`（`concat_operator.cpp:377-380`）。**理由**：`compute_shader_dispatcher::set_shader` 的缓存键**只有 `name`**（`include/rhi/compute_shader.h:218`）⇒ 同名会在「不 shutdown 就地切后端」时命中**另一后端**的管线（当前调用图不会发生，但属静默错值类陷阱）。
+- **修复轮验证（本机实跑，MSVC 18 / x64 / Release 增量构建；被测文件均确认真实重编）**：
+
+  | 目标 | 结果 | 关键数值（与 P1 记录对比） |
+  |---|---|---|
+  | `test_gpu_concat_layout` | **14/14 PASSED**（0 跳过，含 DX12/HLSL 夹具） | 用例数 11 → 14（+B4 GL、+DX12-B4、+M3）；A/B1/B2/B3/B4 与 2 个 DX12 用例 `took_shader=1 max_diff=0` |
+  | `test_gpu_c2f` | **22/22 PASSED** | `dag_fanout` 门禁 loss 轨迹 `max_diff = 1.49012e-08`（与 P1 记录逐位相同） |
+  | `test_gpu_cpu_benchmark` | **2/2 PASSED** | 首轮两后端 `22.8506`；末轮 CPU `14.4215` / GL `14.7069`；GPU 真实 dispatch **20910**；推理对拍 `max_diff = 0.000000` |
+  | `test_gpu_cpu_benchmark_dx12` | **2/2 PASSED** | 末轮 CPU `14.4215` / DX12 `15.2509`；dispatch **20910**；推理对拍 `0.000000` |
+  | `test_gpu_training_e2e` | **1/1 PASSED** | `0.247555 → 0.00451149` |
+  | `test_dag_trainer` | **6/6 PASSED** | 本轮退出码 0（既有 `0xC0000005` 未复现；仍不以退出码单独判红绿） |
+
+  - ⇒ **三后端 loss、dispatch 计数、fanout loss 轨迹、e2e 末值全部与 P1 记录逐位相同** ⇒ 修复轮**未移动任何数值基线**（M3 的宿主改动只影响「此前会静默丢弃」的形态，生产链形态不变）。
+  - **构建卫生**：反例实验用 `HEAD` 版与修复轮版**各重编译一次**（`concat_operator.cpp`、`test_gpu_concat_layout.cpp` 在构建日志中确认真实重编，规避 `Copy-Item` 保留 mtime 造成的假阴性）；实验后三文件按 **SHA256 逐字节还原**并复跑 `test_gpu_concat_layout` 得 14/14。
+- **残留（本轮未做，仅登记）**：① `CONTEXT.md` / `CHANGELOG.md` / 开发手册中「concat 全 GPU 输入未修」期间口径的残留点（不在本任务允许改动清单内）；② `test_gpu_c2f.cpp` 的 fanout 门禁仍**故意**掺入 CPU 侧输入（本轮只更新其注释：理由从「绕开缺陷」改为「让门禁只看反向链路」，其已记录数值 `max_diff = 1.49e-08` 在 P1 前后逐位相同）——「改全 GPU 输入以获得生产同形覆盖」仍是登记项；③ `test_gpu_concat_layout` 的 5 个既有用例恒用 `from_cpu` ⇒ 它们只能覆盖算子内部 CPU 回退，shader 覆盖由 A/B1/B2/B3/B4（GL+DX12）承担；④ YOLOv8 **全量 237 图**训练数值仍未复核（本项只跑到两 benchmark 的单图 30 轮口径 + e2e/dag_trainer）；⑤ 工作区既有改动 `include/UI/Window/scene.h`（纯行尾差异，非本轮产生）与 `CONTEXT.md` 的行尾假阳性**均未纳入**本轮提交。
 
 ### P2 —— BatchNorm 训练态 GPU 前向不清自身 CPU 反向缓存（静默错值：第 2 个 batch 起）
 
