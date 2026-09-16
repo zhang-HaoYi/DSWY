@@ -4,9 +4,18 @@
 // - 沿指定维度拼接多个输入张量（每线程一个输出元素）
 // - 支持最多 8 个输入（超出回退 CPU）
 //
-// 算法：
-//   输出元素 gid 属于哪个输入 = 线性扫描 dim_sizes 累积和
-//   输入内索引 = (chunk - cum) * prefix + local_in_chunk
+// 算法（必须与 CPU 版 concat_operator.cpp 的 [p][c][s] 布局逐字对齐）：
+//   把输出线性下标 gid 还原为 [p][c][s]：
+//     p = gid / (total_dim * suffix)          // prefix 维（最外层）
+//     c = (gid / suffix) % total_dim          // concat 维（0..total_dim-1，跨输入连续）
+//     s = gid % suffix                        // 后缀维
+//   再由 c 定位所属输入 i（cum_i <= c < cum_i + ds_i），输入内索引：
+//     src = (p * ds_i + (c - cum_i)) * suffix + s
+//   ⇒ out[gid] = in_i[src]
+//
+// 【注意】早期版本按「每个输入占一段连续 gid（[i][p][c_i][s]）」枚举，并用
+// `src = row * prefix + col` 取源 —— 两者在 prefix == 1 时都还看不太出来，
+// 但在 prefix > 1 时**写侧与读侧同时错**，且既不回退也不报错（静默错值）。
 //
 // 【约束】uniform 必须命名为 push_constant_1_N，全部为 int 类型
 
@@ -23,6 +32,8 @@ namespace AI::neural_network::gpu::shaders {
 // push_constants:
 //   [0]=total_elems, [1]=num_inputs, [2]=prefix, [3]=suffix,
 //   [4..11]=dim_sizes[0..7]（各输入在 concat 维度的大小）
+//   注：[2]=prefix 已不再被核内读取（新公式只需 suffix + dim_sizes），
+//       保留槽位以维持与 CPU 侧 push constant 打包布局一致。
 inline const char* k_concat_forward_glsl = R"(
 #version 430
 layout(local_size_x = 256) in;
@@ -50,28 +61,43 @@ uniform int push_constant_1_9;   // dim_sizes[5]
 uniform int push_constant_1_10;  // dim_sizes[6]
 uniform int push_constant_1_11;  // dim_sizes[7]
 
+// 取第 i 个输入在 concat 维上的大小（i < num_inputs 才有意义）
+int dim_size_at(int i) {
+    return (i == 0) ? push_constant_1_4 :
+           (i == 1) ? push_constant_1_5 :
+           (i == 2) ? push_constant_1_6 :
+           (i == 3) ? push_constant_1_7 :
+           (i == 4) ? push_constant_1_8 :
+           (i == 5) ? push_constant_1_9 :
+           (i == 6) ? push_constant_1_10 : push_constant_1_11;
+}
+
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     if (gid >= uint(push_constant_1_0)) return;
 
-    int prefix = push_constant_1_2;
+    int num_inputs = push_constant_1_1;
     int suffix = push_constant_1_3;
-    int ps = prefix * suffix;
+    if (num_inputs <= 0 || suffix <= 0) return;
 
-    // 找到 gid 属于哪个输入
-    uint acc = 0;
-    for (int i = 0; i < 8; i++) {
-        int ds = (i < push_constant_1_1) ?
-            (i == 0 ? push_constant_1_4 : i == 1 ? push_constant_1_5 :
-             i == 2 ? push_constant_1_6 : i == 3 ? push_constant_1_7 :
-             i == 4 ? push_constant_1_8 : i == 5 ? push_constant_1_9 :
-             i == 6 ? push_constant_1_10 : push_constant_1_11) : 0;
-        uint chunk = uint(ds) * uint(suffix);
-        if (gid < acc + chunk) {
-            uint local = gid - acc;
-            uint row = local / uint(suffix);
-            uint col = local % uint(suffix);
-            uint src = row * uint(prefix) + col;
+    // concat 维总长 = 各输入在 dim 上的大小之和
+    int total_dim = 0;
+    for (int i = 0; i < num_inputs && i < 8; i++) {
+        total_dim += dim_size_at(i);
+    }
+    if (total_dim <= 0) return;
+
+    // 输出布局 [p][c][s]（与 CPU 版一致）
+    uint p = gid / (uint(total_dim) * uint(suffix));
+    uint c = (gid / uint(suffix)) % uint(total_dim);
+    uint s = gid % uint(suffix);
+
+    // 由 c 定位所属输入：cum <= c < cum + ds
+    int cum = 0;
+    for (int i = 0; i < num_inputs && i < 8; i++) {
+        int ds = dim_size_at(i);
+        if (c < uint(cum + ds)) {
+            uint src = (p * uint(ds) + (c - uint(cum))) * uint(suffix) + s;
             float val;
             if (i == 0) val = in0.d[src];
             else if (i == 1) val = in1.d[src];
@@ -84,7 +110,7 @@ void main() {
             out_buf.d[gid] = val;
             return;
         }
-        acc += chunk;
+        cum += ds;
     }
 }
 )";
@@ -93,7 +119,10 @@ void main() {
 // Concat 前向 HLSL（DX12 原生）：沿 dim 拼接 N 个输入
 // binding: u0..u7=输入缓冲（最多8个），u8=输出缓冲
 // push_constants: [0]=total_elems,[1]=num_inputs,[2]=prefix,[3]=suffix,
-//                 [4..11]=dim_sizes[0..7]
+//                 [4..11]=dim_sizes[0..7]（[2]=prefix 同 GLSL：保留槽位但核内不再读取）
+//
+// 算法与 GLSL 版逐字一致（输出布局 [p][c][s]，见上方 GLSL 注释）；
+// 注意 c = (gid / suffix) % total_dim 中 total_dim 需先由 dim_sizes 求和得出。
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_concat_forward_hlsl = R"(
 RWStructuredBuffer<float> in0_buf : register(u0);
@@ -121,6 +150,17 @@ cbuffer ConcatParams : register(b0) {
     int push_constant_1_11;  // dim_sizes[7]
 }
 
+// 取第 i 个输入在 concat 维上的大小（i < num_inputs 才有意义）
+int dim_size_at(int i) {
+    return (i == 0) ? push_constant_1_4 :
+           (i == 1) ? push_constant_1_5 :
+           (i == 2) ? push_constant_1_6 :
+           (i == 3) ? push_constant_1_7 :
+           (i == 4) ? push_constant_1_8 :
+           (i == 5) ? push_constant_1_9 :
+           (i == 6) ? push_constant_1_10 : push_constant_1_11;
+}
+
 float load_input(int i, uint src) {
     if (i == 0) return in0_buf[src];
     else if (i == 1) return in1_buf[src];
@@ -137,27 +177,32 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     uint gid = DTid.x;
     if (gid >= uint(push_constant_1_0)) return;
 
-    int prefix = push_constant_1_2;
-    int suffix = push_constant_1_3;
     int num_inputs = push_constant_1_1;
+    int suffix = push_constant_1_3;
+    if (num_inputs <= 0 || suffix <= 0) return;
 
-    uint acc = 0;
-    for (int i = 0; i < 8; i++) {
-        int ds = (i < num_inputs) ?
-            (i == 0 ? push_constant_1_4 : i == 1 ? push_constant_1_5 :
-             i == 2 ? push_constant_1_6 : i == 3 ? push_constant_1_7 :
-             i == 4 ? push_constant_1_8 : i == 5 ? push_constant_1_9 :
-             i == 6 ? push_constant_1_10 : push_constant_1_11) : 0;
-        uint chunk = uint(ds) * uint(suffix);
-        if (gid < acc + chunk) {
-            uint local = gid - acc;
-            uint row = local / uint(suffix);
-            uint col = local % uint(suffix);
-            uint src = row * uint(prefix) + col;
+    // concat 维总长 = 各输入在 dim 上的大小之和
+    int total_dim = 0;
+    for (int i = 0; i < num_inputs && i < 8; i++) {
+        total_dim += dim_size_at(i);
+    }
+    if (total_dim <= 0) return;
+
+    // 输出布局 [p][c][s]（与 CPU 版一致）
+    uint p = gid / (uint(total_dim) * uint(suffix));
+    uint c = (gid / uint(suffix)) % uint(total_dim);
+    uint s = gid % uint(suffix);
+
+    // 由 c 定位所属输入：cum <= c < cum + ds
+    int cum = 0;
+    for (int i = 0; i < num_inputs && i < 8; i++) {
+        int ds = dim_size_at(i);
+        if (c < uint(cum + ds)) {
+            uint src = (p * uint(ds) + (c - uint(cum))) * uint(suffix) + s;
             out_buf[gid] = load_input(i, src);
             return;
         }
-        acc += chunk;
+        cum += ds;
     }
 }
 )";
