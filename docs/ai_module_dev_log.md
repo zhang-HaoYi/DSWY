@@ -1298,7 +1298,10 @@ SPPF 复合算子原无 GPU 核（supports_gpu=false），DAG 中整体 CPU 执�
    - **验收（原判据已证伪，已换两条）**：原判据「`test_gpu_training_e2e`（dense→relu）50 轮 loss 逐位不变」**不成立** —— 该图链实为 `dense1→relu1→dense2`（拓扑末位是带参的 `dense2`）⇒ 修复前后 loss 本就在动，**零区分力**；改用 ① **算子级直接断言**（`test_optimizer` 新增用例：同一 `Optimizer` 两次 `add_parameters` ⇒ 两个参数都更新）、② **无参末端图的端到端旁证**（`test_dag_trainer` 新增用例：纯 CPU `dense1→relu1`，修复前 loss 与权重**双逐位不变**）。实测 `test_optimizer` **9/9**、`test_dag_trainer` **6/6**、`test_gpu_c2f` **22/22**（loss 轨迹 `max_diff = 1.49012e-08`）、`test_gpu_cpu_benchmark` / `_dx12` 各 2/2
    - **副作用三件套（作用域由「末位算子」扩到「全部参数」）**：`max_grad_norm`（裁剪比例改由**全网**梯度范数计算）、`weight_decay` 覆盖面、Adam/AdamW 的 `st.t`/`m`/`v`；⚠️ 其中「`max_grad_norm` 此前几乎不触发」属**未验证推断**（未实测旧口径下末位算子自身的梯度范数）⇒ 不得写成已证事实
    - **基线移动**：`test_gpu_training_e2e` `0.247555 → 0.00450787` 变为 `0.247555 → 0.00451149`；三后端 benchmark 末轮 CPU `14.4215` / GL `13.8194` / DX12 `15.1286`（改前 4 位小数三后端同为 `14.2169`）⇒ 旧数值与「三后端同值」旁证一并失效
-2. Concat 全 GPU 输入时前向静默错值（`concat_shader.h:74`/`:156`，实测 `max_diff=105`）
+2. ✅ **已修（1.14.27，实现提交 `382782b9` + 修复轮 `fb58228f`/`71ad9837`）** —— Concat 全 GPU 输入时前向静默错值（旧 `concat_shader.h:74`/`:156`，实测 `max_diff=105`）
+   - **根因（两处）**：① 写侧按「每输入一段连续 `gid`」枚举 ⇒ 等价布局 `[i][p][c_i][s]`，而 CPU 参考是 `[p][c][s]` ⇒ `prefix > 1` 时后段**从未写入**；② 读侧 `row * prefix + col`（⚠️ 旧记的「应为 `row * suffix + col`」**仅 `prefix == 1` 时成立**）。
+   - **修法**：按 CPU 语义重写 GLSL/HLSL 两份 kernel（`src = (p*ds_i + (c-cum_i))*suffix + s`）；修复轮补：宿主 `dim_sizes` 不自洽收敛到**单一 CPU 回退出口**（旧 `all_gpu = false; break;` 是门禁后的死赋值 ⇒ 输入被**静默丢弃**）、push constant `[2]` 改放 `total_dim`、GL/HLSL 变体拆名（缓存键只认 `name`）；另启用 3 个空转用例并硬化 6 处盲断言。
+   - **验收**：`test_gpu_concat_layout` **14/14**（11 → 14，含 3 输入全 GPU + DX12/HLSL 真跑）、`test_gpu_c2f` 22/22、两 benchmark 各 2/2、`test_gpu_training_e2e` 1/1（`0.00451149`）、`test_dag_trainer` 6/6。**基线移动**：GL `13.8194 → 14.7069`、DX12 `15.1286 → 15.2509`（CPU `14.4215` 不变）—— GL 改前的「更低」是静默错值下的假象。**可复现证据只用** `first_mismatch`（36/36/3/1）与 `prefix == 1` 的 `max_diff = 105`。
 
 ---
 

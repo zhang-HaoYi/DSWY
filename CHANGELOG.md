@@ -2,8 +2,22 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.26
+**最新版本**: 1.14.27
 **更新日期**: 2026-09-16
+
+---
+
+## [1.14.27] - 2026-09-16
+
+### 🐛 修复 Concat 全 GPU 输入时前向静默算错值（两处根因）+ 宿主 silent-drop 收敛到单一回退出口
+
+- **根因（旧 kernel 两处错，GLSL/HLSL 各一份）**：① **写侧枚举错** —— 旧实现把输出线性下标按「每个输入占一段连续 `gid`」枚举（`chunk = ds_i * suffix`、`local = gid - acc`），等价于输出布局 `[i][p][c_i][s]`（`i` 最外层）；而 CPU 参考（`concat_operator.cpp` 的 `forward`/`backward`）布局是 **`[p][c][s]`**（`p` 最外层、`c` 跨输入连续、`out_offset` 只体现在 `c` 上）⇒ `prefix > 1` 时后 `(1 - 1/prefix)` 段**从未被写入**（`prefix == 1` 时两种布局恰同形，故长期未暴露）；② **读侧索引错** —— `uint src = row * uint(prefix) + col;`（GLSL 原 `:74`、HLSL 原 `:156`）。⚠️ 历史上被记为「代理判定应为 `row * suffix + col`」的修法**只在 `prefix == 1`（`p == 0`）时成立**（此时它等价于 `local`），照该式改会**只修一半**。
+- **修法（按 CPU `[p][c][s]` 语义重写两份 kernel）**：`p = gid / (total_dim * suffix)`、`c = (gid / suffix) % total_dim`、`s = gid % suffix`，再按累积和定位输入 `i`（`cum_i <= c < cum_i + ds_i`），最终 `src = (p * ds_i + (c - cum_i)) * suffix + s`；`num_inputs <= 0 || suffix <= 0 || total_dim <= 0` 提前 return。push constant 的 `push_constant_1_N` 命名与槽位数保持不变（**未**触碰 P7 的命名迁移）。
+- **修复轮追加（质量门复审 I1–I3 / M1–M7 十条，`fb58228f` + `71ad9837`）**：① 宿主 `dim_sizes` 不自洽时收敛到**单一 CPU 回退出口**（`cpu_fallback` lambda）—— 旧式的 `all_gpu = false; break;` 是门禁判断**之后的死赋值**（此后无读取）⇒ 缺 shape/host 的输入会被**静默丢弃**（返回 success、输出仍在 GPU、只拼了前几个输入）；② push constant `[2]` 由**死槽位** `prefix` 改为宿主在**唯一打包点**算出的 `total_dim`，核内 `O(N)` 求和循环与 `dim_size_at()` 一并删除（8 路 `dim_sizes` 改数组字面量）；③ GL/HLSL 变体**拆名**为 `concat_forward_gl` / `concat_forward_hlsl`（`set_shader` 的缓存键只有 `name`，同名会在「不 shutdown 就地切后端」时静默复用另一后端的管线）；④ 3 个此前**空转**的既有用例补 `else` 分支（恒 `from_cpu` 输入 ⇒ 输出 `has_gpu() == false` ⇒ 原对拍整段从不执行）、6 处 `DEBUG_EXPECT_LT(max_diff, …)` 硬化（框架该宏先比字符串 ⇒ `"105" < "1e-05"` 字典序为真、属盲断言）。
+- **可复现证据口径（重要）**：只用 **`first_mismatch`（A/B1/B2/B3 = 36/36/3/1）** 与 **`prefix == 1` 用例的 `max_diff = 105`**（`[36]` 期望 36 实得 1）。`prefix > 1` 用例的 `max_diff`（`1287`/`860`/`1005`）**不可复现、不得再引用**：旧式写入判据 `if (gid < acc + chunk)` 的窗口是**全局 `gid`** ⇒ 后段从不写入 ⇒ 读回的是**未初始化缓冲的残留**（随缓冲池/分配器状态变化）；`prefix == 1` 时窗口恰好覆盖全量，故只有 `105` 是确定值。
+- **实测**：`test_gpu_concat_layout` **14/14 PASSED**（用例 11 → 14：新增 3 输入全 GPU 用例 = 生产同形 `[2,2,3,3]+[2,3,3,3]+[2,4,3,3]` dim=1，GL + DX12/HLSL 真跑非 SKIP；`took_shader` 断言保证不空转）、`test_gpu_c2f` **22/22**（`dag_fanout` 门禁 loss 轨迹 `max_diff = 1.49012e-08`，与改前逐位相同）、`test_gpu_cpu_benchmark` / `test_gpu_cpu_benchmark_dx12` 各 **2/2**、`test_gpu_training_e2e` **1/1**（`0.247555 → 0.00451149`）、`test_dag_trainer` **6/6**。反例实验：仅回退 GLSL 主体 ⇒ 恰 4 个新 GL 用例红；仅回退 HLSL 主体 ⇒ 恰 2 个 DX12 用例红（证明 HLSL 分支真被执行）。
+- **基线移动（30 轮训练末轮 loss）**：CPU `14.4215`（**不变**，CPU 语义未动）/ GL `13.8194 → 14.7069` / DX12 `15.1286 → 15.2509`；首轮 `22.8506` 三后端仍一致；GPU 真实 dispatch `20910` 不变。⇒ **GL 改前「更低」不是更优，而是 concat 静默错值下的假象**（改后 GL 与 CPU 的差距反而缩小）。⚠️ **不得**把「DX12 与 CPU 的差距从 `0.707` 增到 `0.829`」写成「更正确」的证据 —— 差距变大只说明 DX12 侧数值被修正后与 CPU 分离，与「哪个更可信」无关；本轮**不下性能结论**（计时受并发负载污染，仅取数值）。
+- **文档同步**：`CONTEXT.md` / `README.md` / `docs/ai_module_dev_log.md` / `docs/开发手册/ai/neural_network/README.md` 的 concat 缺陷状态由「未修」改为「已修 1.14.27」并同步引用数值；复审新发现（非拼接维度不校验、结构性恒等对拍、shader 缓存键只认 `name` 等 6 条）登记进 `docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md` 的「接续任务」队列。实施细节与完整证据见该计划文件的「P1 实施实况」/「P1 修复轮实况」。
 
 ---
 
@@ -50,7 +64,7 @@
 - **静默回退可见化（S7）**：新增 `include/AI/neural_network/compute/gpu_path_telemetry.h` + 同名 `.cpp`，按 **(算子, 类别)** 去重、**首次 `_war` 打印 + 其后仅在 2 的幂次提示**（对数级日志）；埋点 5 类：conv2d / batch_norm / silu 的 `forward_device` 失败回落、**`C2fOperator` 内部的 `if (!want_gpu)` 回退**（DAG 层观察不到的盲区）、框架层（`dag_trainer.cpp` 4 处 + `inference_engine.cpp` 2 处）。控制流零改动，且计数可被测试断言
 - **验证**：`test_gpu_c2f` 由 12 → **22 个用例**（含 fan-out DAG 的 CPU vs RHI 运行时门禁：计数门 `gpu_resident_backward_attempts("conv2d") == 64` + loss 轨迹 `max_diff < 1e-4`，并已用两次反例实验证明其区分力）；GL benchmark `GPU 真实 dispatch 次数` **11190 → 20910（+87%）**，同一次测量中 CPU 30 轮 loss `22.8506 → 14.2169` 与改动前逐位相同（CPU 路径零回归）；回归 `test_dag_trainer` 5/5、`test_yolov8_loss` 15/15、`test_gpu_training_e2e` 通过
 - **口径修订**：原记录「1.14.20 训练 CPU/DX12 loss 均 22.8506→14.2169」曾被当作 GPU 链路通过的依据 —— **两端 4 位小数完全相同恰是 GPU 未有效参与的旁证**，不再作为证据；改用「dispatch 计数 / GPU 利用率上升 + 端到端优于 CPU + loss 稳定下降」口径。端到端性能复测由使用者空闲时执行
-- **本轮实测发现的两个既有缺陷（② 未修，已登记 CONTEXT「已知问题」与计划台账）**：① `Optimizer::add_parameters`（`optimizer.cpp:20-22`）每次调用都 `params_.clear()`，而 `DAGTrainer` 在算子上**循环调用**它（`dag_trainer.cpp:301-302`）⇒ **只有拓扑序末位算子的参数被更新**，且任何 loss 轨迹门禁都无法观测上游参数梯度错误 —— ✅ **已修（1.14.26，实现提交 `3d451ede`，见上方 [1.14.26] 节）**；② Concat 的 GPU 前向（**全部输入在 GPU** 时走 shader）静默算错值（`gpu/shaders/concat_shader.h:74` 的 `row * prefix + col`，实测 `max_diff=105`）
+- **本轮实测发现的两个既有缺陷（① 1.14.26 已修、② 1.14.27 已修；已登记 CONTEXT「已知问题」与计划台账）**：① `Optimizer::add_parameters`（`optimizer.cpp:20-22`）每次调用都 `params_.clear()`，而 `DAGTrainer` 在算子上**循环调用**它（`dag_trainer.cpp:301-302`）⇒ **只有拓扑序末位算子的参数被更新**，且任何 loss 轨迹门禁都无法观测上游参数梯度错误 —— ✅ **已修（1.14.26，实现提交 `3d451ede`，见上方 [1.14.26] 节）**；② Concat 的 GPU 前向（**全部输入在 GPU** 时走 shader）静默算错值（`gpu/shaders/concat_shader.h:74` 的 `row * prefix + col`，实测 `max_diff=105`；⚠️ 当时记的「正确式应为 `row * suffix + col`」只在 `prefix == 1` 时成立）—— ✅ **已修（1.14.27**，实现 `382782b9` + 修复轮 `fb58228f`/`71ad9837`，见上方 [1.14.27] 节**）**
 
 ---
 

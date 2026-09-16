@@ -2,14 +2,14 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.26
+**版本**: 1.14.27
 **更新日期**: 2026-09-16
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
 
-最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.26）。
+最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.27）。
 
 ### 神经网络分支架构审查 + 下一步路线图（2026-09-15）
 
@@ -756,9 +756,11 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.14.26 (2026-09-16)
+**最新版本**: 1.14.27 (2026-09-16)
 
-**2026-09-16（neural_network 修复 `Optimizer::add_parameters` 清空语义）**：`src/AI/neural_network/training/optimizer.cpp` 的 `add_parameters` 首行即 `params_.clear(); state_.clear();`，与「`DAGTrainer` / `Trainer` 在算子上循环调用」的形态冲突 ⇒ 此前只有**拓扑序末位算子**的参数被优化器更新（YOLOv8 上即几乎只有 DETECT 头在学）。改为**累加注册**语义（删 2 行 `clear()`，并把契约写进 `optimizer.h`）后，两个调用点零改动即被一并修好；`max_grad_norm`（改由**全网**梯度范数计算裁剪比例）、`weight_decay`、Adam 的 `st.t` / `m` / `v` 的作用域随之从「末位算子」扩到**全部参数**。实测 `test_optimizer` 9/9、`test_dag_trainer` 6/6、`test_gpu_c2f` 22/22；**基线移动**：`test_gpu_training_e2e` `0.00450787 → 0.00451149`，三后端 benchmark 末轮 CPU `14.4215` / GL `13.8194` / DX12 `15.1286`（改前 4 位小数三后端同为 `14.2169`）。
+**2026-09-16（neural_network 修复 Concat 全 GPU 输入前向静默错值）**：`include/AI/neural_network/gpu/shaders/concat_shader.h` 的 concat 前向 kernel（GLSL/HLSL 各一份）有**两处**错：① 写侧按「每个输入占一段连续 `gid`」枚举输出（等价布局 `[i][p][c_i][s]`），而 CPU 参考是 `[p][c][s]` ⇒ `prefix > 1` 时后段**从未被写入**；② 读侧 `row * prefix + col`。按 CPU 语义重写为 `src = (p*ds_i + (c-cum_i))*suffix + s`。修复轮追加：宿主 `dim_sizes` 不自洽收敛到**单一 CPU 回退出口**（旧 `all_gpu = false; break;` 是门禁后的死赋值 ⇒ 缺 shape/host 的输入被**静默丢弃**）、push constant `[2]` 由死槽位 `prefix` 改放 `total_dim`、GL/HLSL 变体拆名（缓存键只认 `name`）。实测 `test_gpu_concat_layout` **14/14**（11 → 14，含 3 输入全 GPU + DX12/HLSL 真跑）、`test_gpu_c2f` 22/22、两 benchmark 各 2/2、`test_gpu_training_e2e` 1/1（`0.00451149`）、`test_dag_trainer` 6/6；**基线移动**：CPU `14.4215`（不变）/ GL `13.8194 → 14.7069` / DX12 `15.1286 → 15.2509` —— **GL 改前的「更低」是静默错值下的假象，不是更优**。可复现证据只用 `first_mismatch`（36/36/3/1）与 `prefix == 1` 的 `max_diff = 105`。
+
+**2026-09-16（neural_network 修复 `Optimizer::add_parameters` 清空语义）**：`src/AI/neural_network/training/optimizer.cpp` 的 `add_parameters` 首行即 `params_.clear(); state_.clear();`，与「`DAGTrainer` / `Trainer` 在算子上循环调用」的形态冲突 ⇒ 此前只有**拓扑序末位算子**的参数被优化器更新（YOLOv8 上即几乎只有 DETECT 头在学）。改为**累加注册**语义（删 2 行 `clear()`，并把契约写进 `optimizer.h`）后，两个调用点零改动即被一并修好；`max_grad_norm`（改由**全网**梯度范数计算裁剪比例）、`weight_decay`、Adam 的 `st.t` / `m` / `v` 的作用域随之从「末位算子」扩到**全部参数**。实测 `test_optimizer` 9/9、`test_dag_trainer` 6/6、`test_gpu_c2f` 22/22；**基线移动**：`test_gpu_training_e2e` `0.00450787 → 0.00451149`，三后端 benchmark 末轮 CPU `14.4215` / GL `13.8194` / DX12 `15.1286`（改前 4 位小数三后端同为 `14.2169`）。⚠️ 三后端末值为 **1.14.26 时点**：其中 GL/DX12 已由 1.14.27 的 concat 修复移动（见上行）。
 
 **2026-09-15（neural_network C2f GPU 前向+反向 + 反向设备感知路径）**：C2f 复合算子整链 GPU 化——新增 `_channel_slice`（通道区间拷贝）与 `_elementwise_add`（逐元素加）两个配置驱动内部 GPU 原语；`C2fOperator` 改为 `CompositeOperator + gpu::GpuOperator` 多继承，实现 GPU 驻留前向与反向（全链子算子委托，梯度不出 GPU）；`DAGTrainer::backward_once` 新增 GPU 常驻反向路径（上游梯度优先复用 GPU 零传输 + `TensorRouter` 单一权威机制防静默丢梯度）；新增 `gpu_path_telemetry` 静默回退可见化（对数级日志 + 测试断言）。GL benchmark GPU 真实 dispatch 11190→20910（+87%），test_gpu_c2f 扩充至 22 用例全绿。同时修复 DX12 批处理悬垂缓冲崩溃（shared_ptr 保活 storage buffer）。
 

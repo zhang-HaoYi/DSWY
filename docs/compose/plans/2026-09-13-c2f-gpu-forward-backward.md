@@ -3186,6 +3186,32 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 4. **`dag_trainer.cpp` 的静默丢弃**：`sync_cpu_backward_cache_from_gpu()` 返回 false 时 `print(_war) + continue`（丢弃该算子整个反向）。本轮已给它加了计数（`gpu_path_telemetry`），但语义仍是「静默继续」⇒ 可评估改为显式失败或计入训练结果。
 5. **`_channel_slice`/`_elementwise_add` 未进 CONTEXT「关键文件」索引**：本轮文档同步刻意未动该表（它是精选索引）⇒ 需要时再补。
 
+### P1-R —— P1 质量门复审新发现（2026-09-16 登记，本轮**仅登记、未修**）
+
+> **来源**：P1（Concat 全 GPU 输入静默错值）**复审轮**（复审结论 `Ready to merge: Yes`，无 Critical；10 条整改经独立复核全部 fixed）。以下 6 条是复审过程新查出、**不在 P1 修复轮 diff 范围内**的项。⚠️ 行号一律为**登记时点（HEAD = `d4cedaca`）**实测值，开工前须先重测（本文件既有教训：行号会漂移）。
+> **登记范围说明**：本块**不进入**上方 `P0 → P1 → … → P7` 的严重度排序（它是「已发现、待认领」队列）；其中第 1 条（Important）建议并入 P 家族**后续任一项**开工时顺带处置（修法只有一处形状比对）。
+
+1. **【P1 复审新发现 · Important，pre-existing】Concat 的 GPU 前向仍不校验「非拼接维度」一致性**：`src/AI/neural_network/operators/concat_operator.cpp` 的 `dim_sizes` 只取 `shape[dim_]`，`prefix`/`suffix`/输出尺寸一律来自 `inputs[0]` ⇒ 例：`in1 [1,4,5,5]`（100 元素）配 `in0 [1,4,6,6]`（suffix=36）时核内 `src` 最大 `3*36+35 = 143 > 99` ⇒ **越界读 + 算子返回 success + 输出仍在 GPU**；而 **CPU 路径在同形下会以「输入形状在非拼接维度上不一致」响亮拒绝**（同形 CPU 走 `forward_multi` 会失败）。⇒ GPU 比 CPU **更宽松**，属同族静默错值。
+   - **已确认 pre-existing**：`382782b9^` 与 `8dc9cf3f` 处**同形**（该形状比对从未存在），**不在 P1 修复轮 diff 内**；P1 只改写了写侧枚举与读侧索引 + 三处 `dim_sizes` 打包一致性，未新增/未删除形状校验。
+   - **修法（建议）**：在 `concat_operator.cpp:332-348`（`dim_sizes` 收集循环内）顺带比对 `shape[d] != first_shape[d] (d != dim_)` ⇒ `return cpu_fallback()`（**走已有单一回退出口**，由 CPU 前向给出响亮的形状错误）。修完须补一条「非拼接维度不一致 ⇒ 不得走 shader、不得返回 success」的对拍用例。
+   - **验收判据（建议）**：新用例修复前红（`ok=1 && took_shader=1`）/ 修复后绿（`ok=0`）；`test_gpu_concat_layout` 14/14 保持。
+
+2. **【复审 Minor-1】I1 启用的 3 个 `else` 分支是「结构性恒等对拍」**：那 3 例恒用 `from_cpu` ⇒ **参考侧与 `cpu_fallback()` 都走 `forward_multi` 对 `from_cpu` 输入原样透传** ⇒ `max_diff = 0` 是**构造保证**、**对 shader 零区分力**（能抓的是「回退管道毁数据」，不是桶内算法错）。
+   - ⇒ **台账口径**：后续读者**不得**把「`test_gpu_concat_layout` 14/14 全绿」误读为「14 例都在压 shader」。真正压 shader 的只有 **A / B1 / B2 / B3 / B4（GL）+ DX12-A / DX12-B1 / DX12-B4（HLSL）**（均断言 `took_shader=1`）；其余 6 例覆盖的是算子内部 CPU 回退路径与布局适配器。
+
+3. **【复审 Minor-2】计划台账自身的数字不一致（`make_ramp` 行号）**：本条原文记「纯 `file:line` 记法会随每次改动系统性漂移（本项原记的 `test_gpu_concat_layout.cpp` 行号实测偏移**最大约 30 行** —— 如 `make_ramp` 原记 `:248-256`、实为 `:303-309`）」⇒ 同一句里 **「最大约 30 行」与 55 行的例子自相矛盾**。
+   - **实测三段时点**：原记 `:248-256`（计划初稿）→ **`382782b9` 处实测 `:278`**（偏移 +30）→ **HEAD（`d4cedaca`）实测 `:303`**（相对初稿 +55、相对 `382782b9` 再 +25，来自新增 DX12 夹具/`else` 分支/新用例）。
+   - ⇒ **表述改法**：拆成两句 —— ①「相对**计划初稿**偏移最大 **55** 行（`make_ramp` `:248-256` → `:303-309`）」；②「**同一提交内**的后续改动又叠加 **+25**（`382782b9` 处 `:278` → HEAD `:303`）」。**不再**用单一「最大约 30 行」概括两个不同量级的量。
+
+4. **【复审 Minor-3 / M5】M3b 用例构造了一次 4 字节的 GPU 越界读回**：`tests/ai/neural_network/test_gpu_concat_layout.cpp` 的 `concat_all_gpu_missing_metadata_not_silently_dropped` 阶段 b 用 `element_count = 145`，而该阶段的缓冲**只分配了 144 个元素** ⇒ `download_from_gpu` 按 `element_count*4` 读回 ⇒ **越界 4 字节**。
+   - **本次后果**：驱动容忍（用例按预期红/绿），但**依赖驱动行为**（不是靠构造正确性）。⚠️ 本条为**复审观察**（本轮文档任务未单独复跑取证），机理已由代码核对确认：`gpu::GpuTensor::set_buffer`（`include/AI/neural_network/gpu/gpu_tensor.h:31-36`）把 `element_count` **原样存入、不做容量夹紧** ⇒ 任何按 `element_count` 取数据的消费方都可能读到缓冲之外。
+   - **更稳构造（建议改用）**：取 **`< 容量` 且仍不整除**的值 —— 如 **`143`**（`143 % 36 = 35 ≠ 0`，走 `suffix = 36` 的 `[1,4,6,6]` 形态）⇒ 同样命中「不能反推 ⇒ 走唯一 CPU 回退出口」，且**完全在界内**、零越界。
+
+5. **【复审 Minor-4 · 根治点】shader 缓存键只认 `config.name`**：`include/rhi/compute_shader.h:218` 的 `set_shader` 以 **`name` 单键**缓存管线 ⇒ P1 只给 concat **人为拆名**（`concat_forward_gl` / `concat_forward_hlsl`）绕开该陷阱，而 `pooling_operator.cpp:82-87`（`max_pool_2x2` / `avg_pool_2x2`）、`conv2d`、`silu` 等**仍两源同名** ⇒ 「**不 shutdown 就地切后端**」时会静默复用**另一后端**的管线（当前调用图不发生，属潜伏静默错值类）。
+   - **根治应落在 dispatcher 而非各算子**：把缓存键改为 **`cache_key = name + "|" + backend`**（一处覆盖全部算子）；落地后**可撤掉 concat 的人为拆名**（回归到单一 `concat_forward`）。⇒ 该项与 P7-3（GLSL uniform 命名迁移）**无关**，勿合并。
+
+6. **【复审 Minor-5】`cpu_fallback` 未防御「调用方谎报 `element_count`」**：`download_from_gpu` 按 `element_count*4` 读回，`rhi::buffer::get_size()` 本可**夹紧上界**（`min(element_count*4, get_size())`）。**属既有行为**（非 P1 引入、也未在 P1 处置），此处仅登记；与第 4 条同源（都是「按调用方声明的元素数越界读」），可一并评估。
+
 ### 开工顺序建议（一次只跑一个实现代理）
 
 ```
