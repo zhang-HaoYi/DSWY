@@ -249,15 +249,11 @@ ConcatOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& input
 
     auto& ctx = compute::compute_context::instance();
 
-    // 检查所有输入是否都在 GPU 上（全 GPU 走 shader 路径）
-    bool all_gpu = true;
-    for (auto& in : inputs) {
-        if (!in.has_gpu()) { all_gpu = false; break; }
-    }
-
-    // 不超过 8 个输入才能走 GPU 路径
-    if (!all_gpu || inputs.size() > 8 || !ctx.available()) {
-        // 回退 CPU 路径
+    // CPU 回退的**唯一出口**（两处进入）：
+    //   ① 非全 GPU / 输入超过 8 个 / GPU 上下文不可用；
+    //   ② dim_sizes 收集遇到「既无可用 shape 又无法推断维长」的输入（见下方 M3 说明）。
+    // 抽成 lambda 而非复制代码块，保证两条进入路径的回退语义**逐字相同**。
+    auto cpu_fallback = [&]() -> mylib::result<gpu::ComputeOutput> {
         std::vector<Tensor> cpu_inputs;
         cpu_inputs.reserve(inputs.size());
         for (auto& in : inputs) {
@@ -289,6 +285,17 @@ ConcatOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& input
         }
         return mylib::result<gpu::ComputeOutput>::success(
             gpu::ComputeOutput::cpu_result(r.value(), inputs[0].layout));
+    };
+
+    // 检查所有输入是否都在 GPU 上（全 GPU 走 shader 路径）
+    bool all_gpu = true;
+    for (auto& in : inputs) {
+        if (!in.has_gpu()) { all_gpu = false; break; }
+    }
+
+    // 不超过 8 个输入才能走 GPU 路径
+    if (!all_gpu || inputs.size() > 8 || !ctx.available()) {
+        return cpu_fallback();
     }
 
     // ── GPU shader 路径 ──
@@ -312,21 +319,39 @@ ConcatOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& input
     for (size_t d = static_cast<size_t>(dim_) + 1; d < first_shape.size(); ++d) suffix *= first_shape[d];
 
     // 收集各输入在 concat 维度的大小
+    //
+    // ⚠️ 这里**不允许**「部分收集」（旧实现的缺陷）：旧式在 i≥1 的输入既无 shape 又无
+    // host 镜像时只 `break`，于是 dim_sizes 比 inputs.size() 短一截、缺失槽位被下面的
+    // push constant 打包补 0 ⇒ 该输入的整个数据段被**静默丢弃**（而 total_dim /
+    // total_elems / 输出 shape 三者自洽，既不回退也不报错）。现改为：
+    //   能取形状 ⇒ 用 shape；取不到 ⇒ 按 prefix*suffix 反推维长（与宿主既有的
+    //   host 镜像反推同一条推断式）；**连元素数都不可用/不自洽 ⇒ 走 CPU 回退（同一出口）**。
     std::vector<uint32_t> dim_sizes;
     dim_sizes.reserve(inputs.size());
+    bool dim_sizes_ok = true;
     for (auto& in : inputs) {
         if (in.gpu.has_shape() && dim_ < static_cast<int>(in.gpu.shape().size())) {
             dim_sizes.push_back(static_cast<uint32_t>(in.gpu.shape()[dim_]));
-        } else if (in.gpu.has_host()) {
-            // fallback：从 host_data 大小推断
-            size_t total = in.gpu.host_data().size();
-            size_t per_elem = prefix * suffix;
-            dim_sizes.push_back(static_cast<uint32_t>(per_elem > 0 ? total / per_elem : 1));
-        } else {
-            // 无 shape 也无 host_data → 无法推断，回退 CPU
-            all_gpu = false;
+            continue;
+        }
+        // 无（可用的）shape ⇒ 反推维长：`dim = total / (prefix * suffix)`
+        //   total 取该输入的**可用元素数** —— host 镜像优先（存在即权威数据量），
+        //   否则回退到缓冲自带的元素计数（`set_buffer` 的第二个参数；GPU 常驻张量
+        //   没有 host 镜像，这条是它们**无 shape** 时的唯一可用信息）。
+        size_t per_elem = prefix * suffix;   // 一个 concat-维单元的元素数（各输入相同）
+        size_t total = in.gpu.has_host() ? in.gpu.host_data().size() : in.gpu.element_count();
+        if (per_elem == 0 || total == 0 || total % per_elem != 0) {
+            // 元素数与 [prefix][dim][suffix] 模型不自洽 ⇒ 不猜（旧式会截断成一个错的维长）
+            dim_sizes_ok = false;
             break;
         }
+        dim_sizes.push_back(static_cast<uint32_t>(total / per_elem));
+    }
+
+    // 落后于 inputs.size() 的收集（含上面的 break）= 无法推断某输入的维长 ⇒ 与
+    // `all_gpu == false` 同一个 CPU 回退出口；绝不把输入静默丢掉
+    if (!dim_sizes_ok || dim_sizes.size() != inputs.size()) {
+        return cpu_fallback();
     }
 
     // 计算总输出大小
@@ -349,12 +374,18 @@ ConcatOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& input
         : gpu::shaders::k_concat_forward_glsl;
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "concat_forward";
+    cfg.name = (ctx.backend() == rhi::backend_type::directx12)
+        ? "concat_forward_hlsl"     // 与 GLSL 变体**分开命名**：shader 缓存键只认 name
+        : "concat_forward_gl";      // （compute_shader.h:218）⇒ 同名会在「不 shutdown 就地
+                                    // 切后端」时静默复用错误管线（当前安全，但属未来陷阱）
     cfg.push_constants = {
         total_elems,                           // [0]
         static_cast<uint32_t>(inputs.size()),  // [1]
-        static_cast<uint32_t>(prefix),         // [2]
+        total_dim,                             // [2]（原为 prefix 死槽位 ⇒ 改放 total_dim，
+                                               //      核内不再逐线程求和；见 shader 注释）
         static_cast<uint32_t>(suffix),         // [3]
+        // [4..11]：dim_sizes[0..7]。上面的收集已保证 dim_sizes.size() == inputs.size() ≥ 1
+        // ⇒ 下标 0 必然存在（旧式缺槽位补 0 的静默丢弃路径已封死）
         dim_sizes[0],                          // [4]
         dim_sizes.size() > 1 ? dim_sizes[1] : 0,  // [5]
         dim_sizes.size() > 2 ? dim_sizes[2] : 0,  // [6]

@@ -17,7 +17,12 @@
 // `src = row * prefix + col` 取源 —— 两者在 prefix == 1 时都还看不太出来，
 // 但在 prefix > 1 时**写侧与读侧同时错**，且既不回退也不报错（静默错值）。
 //
-// 【约束】uniform 必须命名为 push_constant_1_N，全部为 int 类型
+// 【约束】uniform 必须命名为 push_constant_1_N，全部为 int 类型；
+//   因此 total_elems / total_dim / suffix / dim_sizes[*] **必须 < 2^31**
+//   （宿主以 uint32_t 打包、核内按 int 读取）。若某维长 ≥ 2^31 会解析为负数 ⇒
+//   守卫判真 ⇒ 全线程提前 return ⇒ 输出保留垃圾而算子仍返回 success
+//   （与本次修复同类的静默错值）。实际由 SSBO 上限与 16M 元素预算挡住，故不改为
+//   uint（uniform 类型变更会牵动两个后端的 push constant 绑定路径，收益不成比例）。
 
 #pragma once
 
@@ -30,10 +35,11 @@ namespace AI::neural_network::gpu::shaders {
 // ═══════════════════════════════════════════════════════════════════════════
 // binding: [0..7]=输入缓冲（最多8个，未用的绑到输出缓冲）, [8]=输出缓冲
 // push_constants:
-//   [0]=total_elems, [1]=num_inputs, [2]=prefix, [3]=suffix,
+//   [0]=total_elems, [1]=num_inputs, [2]=total_dim, [3]=suffix,
 //   [4..11]=dim_sizes[0..7]（各输入在 concat 维度的大小）
-//   注：[2]=prefix 已不再被核内读取（新公式只需 suffix + dim_sizes），
-//       保留槽位以维持与 CPU 侧 push constant 打包布局一致。
+//   注：[2] 原为 prefix（核内从不读取的死槽位）⇒ 现改为 total_dim（= Σ dim_sizes），
+//       由宿主在**唯一打包点** `concat_operator.cpp` 计算，核内不再逐线程求和。
+//       8 路 dim_sizes 表格**不可删** —— 匹配循环仍需 ds[i] 才能定位 c 落在哪个输入。
 inline const char* k_concat_forward_glsl = R"(
 #version 430
 layout(local_size_x = 256) in;
@@ -50,7 +56,7 @@ layout(std430, binding = 8) buffer Out  { float d[]; } out_buf;
 
 uniform int push_constant_1_0;   // total_elems
 uniform int push_constant_1_1;   // num_inputs
-uniform int push_constant_1_2;   // prefix
+uniform int push_constant_1_2;   // total_dim（= Σ dim_sizes，宿主算好；核内不再求和）
 uniform int push_constant_1_3;   // suffix
 uniform int push_constant_1_4;   // dim_sizes[0]
 uniform int push_constant_1_5;   // dim_sizes[1]
@@ -61,31 +67,18 @@ uniform int push_constant_1_9;   // dim_sizes[5]
 uniform int push_constant_1_10;  // dim_sizes[6]
 uniform int push_constant_1_11;  // dim_sizes[7]
 
-// 取第 i 个输入在 concat 维上的大小（i < num_inputs 才有意义）
-int dim_size_at(int i) {
-    return (i == 0) ? push_constant_1_4 :
-           (i == 1) ? push_constant_1_5 :
-           (i == 2) ? push_constant_1_6 :
-           (i == 3) ? push_constant_1_7 :
-           (i == 4) ? push_constant_1_8 :
-           (i == 5) ? push_constant_1_9 :
-           (i == 6) ? push_constant_1_10 : push_constant_1_11;
-}
-
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     if (gid >= uint(push_constant_1_0)) return;
 
     int num_inputs = push_constant_1_1;
-    int suffix = push_constant_1_3;
-    if (num_inputs <= 0 || suffix <= 0) return;
+    int total_dim  = push_constant_1_2;
+    int suffix     = push_constant_1_3;
+    if (num_inputs <= 0 || num_inputs > 8 || suffix <= 0 || total_dim <= 0) return;
 
-    // concat 维总长 = 各输入在 dim 上的大小之和
-    int total_dim = 0;
-    for (int i = 0; i < num_inputs && i < 8; i++) {
-        total_dim += dim_size_at(i);
-    }
-    if (total_dim <= 0) return;
+    // 各输入在 concat 维上的大小（i < num_inputs 才有意义）
+    int ds[8] = int[8](push_constant_1_4, push_constant_1_5, push_constant_1_6, push_constant_1_7,
+                       push_constant_1_8, push_constant_1_9, push_constant_1_10, push_constant_1_11);
 
     // 输出布局 [p][c][s]（与 CPU 版一致）
     uint p = gid / (uint(total_dim) * uint(suffix));
@@ -94,10 +87,10 @@ void main() {
 
     // 由 c 定位所属输入：cum <= c < cum + ds
     int cum = 0;
-    for (int i = 0; i < num_inputs && i < 8; i++) {
-        int ds = dim_size_at(i);
-        if (c < uint(cum + ds)) {
-            uint src = (p * uint(ds) + (c - uint(cum))) * uint(suffix) + s;
+    for (int i = 0; i < num_inputs; ++i) {
+        int dim_size = ds[i];
+        if (c < uint(cum + dim_size)) {
+            uint src = (p * uint(dim_size) + (c - uint(cum))) * uint(suffix) + s;
             float val;
             if (i == 0) val = in0.d[src];
             else if (i == 1) val = in1.d[src];
@@ -110,19 +103,28 @@ void main() {
             out_buf.d[gid] = val;
             return;
         }
-        cum += ds;
+        cum += dim_size;
     }
+
+    // 循环后不收尾（本分支在当前宿主下**不可达**）：宿主在唯一打包点保证
+    //   total_dim == Σ_{i < num_inputs} dim_sizes[i] 且 num_inputs <= 8，
+    // 而 c ∈ [0, total_dim) 与 cum_i 的单调覆盖区间 [0, Σ dim_sizes) 是同一个区间
+    // ⇒ 每个线程**恰好写一次**，不存在「线程静默不写、输出保留垃圾」的情形
+    //（这正是本次修复相对旧式的关键增益：写侧枚举与读侧定位都由同一条不变式约束）。
+    // 刻意**不**追加 `out_buf.d[gid] = 0.0f;` 兜底：若宿主打包被改坏，写 0 只会把
+    // 「打包错误」伪装成一个看起来合法的全 0 输出（同样是静默错值），保留「不写」
+    // 反而不会把错值形态粉饰成合理结果。
 }
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Concat 前向 HLSL（DX12 原生）：沿 dim 拼接 N 个输入
 // binding: u0..u7=输入缓冲（最多8个），u8=输出缓冲
-// push_constants: [0]=total_elems,[1]=num_inputs,[2]=prefix,[3]=suffix,
-//                 [4..11]=dim_sizes[0..7]（[2]=prefix 同 GLSL：保留槽位但核内不再读取）
+// push_constants: [0]=total_elems,[1]=num_inputs,[2]=total_dim,[3]=suffix,
+//                 [4..11]=dim_sizes[0..7]（与 GLSL 同布局；[2] 同为 total_dim）
 //
-// 算法与 GLSL 版逐字一致（输出布局 [p][c][s]，见上方 GLSL 注释）；
-// 注意 c = (gid / suffix) % total_dim 中 total_dim 需先由 dim_sizes 求和得出。
+// 算法与 GLSL 版逐字一致（输出布局 [p][c][s]，见上方 GLSL 注释）：
+// total_dim 由宿主打包进 [2]，不再逐线程求和。
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_concat_forward_hlsl = R"(
 RWStructuredBuffer<float> in0_buf : register(u0);
@@ -138,7 +140,7 @@ RWStructuredBuffer<float> out_buf  : register(u8);
 cbuffer ConcatParams : register(b0) {
     int push_constant_1_0;   // total_elems
     int push_constant_1_1;   // num_inputs
-    int push_constant_1_2;   // prefix
+    int push_constant_1_2;   // total_dim（= Σ dim_sizes，宿主算好；核内不再求和）
     int push_constant_1_3;   // suffix
     int push_constant_1_4;   // dim_sizes[0]
     int push_constant_1_5;   // dim_sizes[1]
@@ -148,17 +150,6 @@ cbuffer ConcatParams : register(b0) {
     int push_constant_1_9;   // dim_sizes[5]
     int push_constant_1_10;  // dim_sizes[6]
     int push_constant_1_11;  // dim_sizes[7]
-}
-
-// 取第 i 个输入在 concat 维上的大小（i < num_inputs 才有意义）
-int dim_size_at(int i) {
-    return (i == 0) ? push_constant_1_4 :
-           (i == 1) ? push_constant_1_5 :
-           (i == 2) ? push_constant_1_6 :
-           (i == 3) ? push_constant_1_7 :
-           (i == 4) ? push_constant_1_8 :
-           (i == 5) ? push_constant_1_9 :
-           (i == 6) ? push_constant_1_10 : push_constant_1_11;
 }
 
 float load_input(int i, uint src) {
@@ -178,15 +169,13 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     if (gid >= uint(push_constant_1_0)) return;
 
     int num_inputs = push_constant_1_1;
-    int suffix = push_constant_1_3;
-    if (num_inputs <= 0 || suffix <= 0) return;
+    int total_dim  = push_constant_1_2;
+    int suffix     = push_constant_1_3;
+    if (num_inputs <= 0 || num_inputs > 8 || suffix <= 0 || total_dim <= 0) return;
 
-    // concat 维总长 = 各输入在 dim 上的大小之和
-    int total_dim = 0;
-    for (int i = 0; i < num_inputs && i < 8; i++) {
-        total_dim += dim_size_at(i);
-    }
-    if (total_dim <= 0) return;
+    // 各输入在 concat 维上的大小（i < num_inputs 才有意义）
+    int ds[8] = {push_constant_1_4, push_constant_1_5, push_constant_1_6, push_constant_1_7,
+                 push_constant_1_8, push_constant_1_9, push_constant_1_10, push_constant_1_11};
 
     // 输出布局 [p][c][s]（与 CPU 版一致）
     uint p = gid / (uint(total_dim) * uint(suffix));
@@ -195,15 +184,19 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 
     // 由 c 定位所属输入：cum <= c < cum + ds
     int cum = 0;
-    for (int i = 0; i < num_inputs && i < 8; i++) {
-        int ds = dim_size_at(i);
-        if (c < uint(cum + ds)) {
-            uint src = (p * uint(ds) + (c - uint(cum))) * uint(suffix) + s;
+    for (int i = 0; i < num_inputs; ++i) {
+        int dim_size = ds[i];
+        if (c < uint(cum + dim_size)) {
+            uint src = (p * uint(dim_size) + (c - uint(cum))) * uint(suffix) + s;
             out_buf[gid] = load_input(i, src);
             return;
         }
-        cum += ds;
+        cum += dim_size;
     }
+
+    // 循环后不收尾（不可达）：同 GLSL —— 宿主的唯一打包点保证
+    // total_dim == Σ dim_sizes 且 num_inputs <= 8、c ∈ [0, total_dim) ⇒ 每线程恰好写一次。
+    // 不追加兜底写 0，理由见上方 GLSL 注释。
 }
 )";
 
