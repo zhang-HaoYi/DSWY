@@ -178,6 +178,33 @@ DEBUG_TEST_F(optimizer_fixture, add_parameters_accumulates) {
     DEBUG_EXPECT_FLOAT_EQ(1.9f, p2.value().data()[0], 1e-5f);
 }
 
+// --- 空参数表调用是 no-op（P0 契约的另一半：不得清空既有登记） ---
+// 契约：add_parameters 为**累加注册** ⇒ 传空表既不追加、也**不重置**。
+// 旧语义（首行 `params_.clear(); state_.clear();`）下本用例必红：空表调用会把既有登记抹掉，
+// 随后 step() 对空注册表无操作 ⇒ p 恒为初值 1.0f（`|0.9 - 1| = 0.1`）。
+DEBUG_TEST_F(optimizer_fixture, empty_add_parameters_is_noop) {
+    OptimizerConfig cfg;
+    cfg.kind = OptimizerKind::SGD;
+    cfg.learning_rate = 0.1f;
+    cfg.momentum = 0.0f;
+    cfg.weight_decay = 0.0f;   // 关闭权重衰减，避免干扰断言
+    cfg.max_grad_norm = 0.0f;  // 关闭梯度裁剪，避免干扰断言
+
+    Parameter p(Tensor({1}, {1.0f}));
+    p.grad() = {1.0f};
+
+    Optimizer opt(cfg);
+    auto add_p = opt.add_parameters({&p});
+    DEBUG_EXPECT_TRUE(add_p.ok());
+    auto add_empty = opt.add_parameters(std::vector<Parameter*>{});
+    DEBUG_EXPECT_TRUE(add_empty.ok());
+
+    auto r = opt.step();
+    DEBUG_EXPECT_TRUE(r.ok());
+    // p 仍在注册表中 ⇒ p -= 0.1*1 = 0.9（旧语义下 p 原地不动）
+    DEBUG_EXPECT_FLOAT_EQ(0.9f, p.value().data()[0], 1e-5f);
+}
+
 // ==============================================================================
 // main 入口
 // ==============================================================================

@@ -1683,27 +1683,27 @@ DEBUG_TEST_F(gpu_c2f_fixture, silent_cpu_fallback_is_observable) {
 //   ② **数值等价**：`cfg.device=CPU` 与 `=RHI` 各训练 4 轮（同 seed ⇒ 权重初始化逐位相同、
 //      数据集确定性、无 shuffle 抖动），断言 loss 轨迹逐轮一致。
 //      ⇒ 能抓住「混合链路的**前向**/末端反向被改坏」（例如 GPU 前向错值、梯度 NaN）。
-//      ⚠️ **覆盖边界（如实声明）**：本断言**覆盖不到「上游 GPU 反向累加算错」**。原因是
-//        `DAGTrainer::run` 的优化器注册存在既有缺陷 ——
-//        `for (op : operators) optimizer.add_parameters(op->parameters())`，而
-//        `Optimizer::add_parameters()` 内部 `params_.clear()`（`optimizer.cpp:20-30`），
-//        即**每次调用都清空**、最终只保留**最后一个算子**的参数。故本图里 c1/c2（上游 conv）
-//        的权重梯度**永不落地**，X1 类"少累加"错误在 loss 轨迹上不可观测。
-//        本轮**未修**（属优化器语义变更、会移动全部训练基线，超出 Task 7 范围）⇒ 只登记。
-//        ⇒ 上游反向累加的数值正确性仍由「用例 9-17 的算子级反向对拍（max_diff < 1e-3）」
-//          与「用例 19 的 TensorRouter 单一权威语义门」覆盖；本用例负责**运行时可达性**。
+//      ✅ **覆盖边界（如实声明；2026-09-16 随 P0 修复更新）**：本断言**现在覆盖「上游反向累加」**——
+//        `Optimizer::add_parameters` 自 P0（`3d451ede`）起为**累加注册**语义（`optimizer.cpp:24-32`），
+//        `DAGTrainer::run` 在算子上循环调用后注册表**包含全部算子**的参数 ⇒ 本图里 c1/c2/c3 的
+//        权重/偏置**都参与更新**（实测 CPU vs RHI 的 loss 轨迹 `max_diff = 1.49e-08`，且轨迹确实在动）
+//        ⇒ X1 类「上游少累加」会在 loss 轨迹上显形。（此前 `add_parameters` 首行 `params_.clear()`
+//        的时代，注册表只剩末位算子 ⇒ 该错误确实在 loss 上不可观测；该缺陷已修，勿再按旧限制引用。）
+//        算子级反向的**数值**逐元素正确性（grad_input / grad_weights）仍由「用例 9-17 的算子级反向
+//        对拍（max_diff < 1e-3）」与「用例 19 的 TensorRouter 单一权威语义门」承担；本用例负责
+//        **运行时可达性**（入口命中计数 Ⓐ）与**图级数值等价**（CPU vs RHI 的 loss 对拍 Ⓑ）。
 //
 // 场景（X1 的最小复现结构：一个名字被 ≥2 个消费者消费，且消费者分属 GPU 路径与 CPU 路径）：
 //   c1  = conv2d(3→4)                名字 "c1" 被**两个**消费者消费
 //         ├─ c2  = conv2d(4→4)       ← 单输入 ⇒ 反向走**新块**（conv2d override backward_gpu_tensor）
 //         └─ cat1= concat(c1,c2,input) ← 3 输入 ⇒ 反向 `deps.size()>1`，只能走**既有 CPU 路径**
-//   c3  = conv2d(11→2)  ← 末端算子（其参数是当前唯一会被优化器更新的参数 ⇒ loss 轨迹会动）
+//   c3  = conv2d(11→2)  ← 末端算子（其参数**与 c1/c2 一并**被优化器更新 ⇒ loss 轨迹会动）
 //   反向降序 = [c3, cat1, c2, c1]：cat1 先写 c1 的 **CPU 侧**梯度，c2 后做 **GPU 权威写回**
 //   （`store_gpu_authoritative` = `store_compute` + `erase_cpu`）⇒ 正是「CPU 侧残留旧值优先命中
 //   ⇒ 静默少累加」的可达形态；随后 c1 读 `get_as_cpu("c1")` 必须是 GPU 权威值。
 //   故本用例是该链路形态的**运行时可达性门禁**（`TensorRouter` 的单一权威语义层由用例 19 覆盖）。
-//   ⚠️ 由于 `Optimizer::add_parameters` 的既有缺陷（每次调用 `params_.clear()`，见下方注释），
-//      本用例的 **loss 对拍无法观测上游参数梯度错误** —— 那半由用例 19 与算子级反向对拍（用例 9–17）承担。
+//   ✅ 上游的覆盖已随 P0 修复打开：`add_parameters` 现为累加注册（`3d451ede`）⇒ c1/c2/c3 的参数
+//      都参与更新，**loss 对拍能观测上游反向累加错误**（覆盖边界见上方说明）。
 //
 // ⚠️ cat1 的第三个输入故意用图输入 `"input"`（DAGBuilder 支持该虚拟依赖名，
 //   `dag_builder.cpp:484`）。原因：**concat 的 GPU 前向（全 GPU 输入时走 shader）当前是错的**

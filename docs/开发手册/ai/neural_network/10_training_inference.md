@@ -30,7 +30,7 @@
 
 - 权重衰减支持解耦（AdamW 风格，权重先按 `weight_decay` 衰减再更新）与耦合（L2）两种风格。
 - 梯度裁剪：按全局 L2 范数（`max_grad_norm>0`）计算裁剪缩放；同时内置 NaN/inf 梯度置零防御。
-- 关键接口：`add_parameters(params)`（注册训练参数）、`step()`（裁剪 → 衰减 → 更新，**不清零梯度**）、`zero_grad()`、`set_learning_rate()`。
+- 关键接口：`add_parameters(params)`（注册训练参数；**累加注册**，可多次调用——既有登记不被清空、空表调用为 no-op，故调用方需自行去重）、`step()`（裁剪 → 衰减 → 更新，**不清零梯度**）、`zero_grad()`、`set_learning_rate()`。
 
 ### LRScheduler（`training/lr_scheduler.h`）
 

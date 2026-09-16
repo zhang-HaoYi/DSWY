@@ -24,9 +24,17 @@
 #include <string>
 #include <cmath>
 #include <cstdio>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 using namespace AI::neural_network;
 
@@ -330,6 +338,105 @@ static bool any_element_differs(const std::vector<float>& a, const std::vector<f
 }
 
 // ==============================================================================
+// 唯一临时目录守卫（M4 硬化）
+// 目标：① `ctest -j` 并跑不撞车；② **只删自己创建成功的目录**（绝不破坏性删别人的路径）。
+// 做法：目录名 = 固定前缀 + 进程 id + 高精度时间戳 + 进程内自增序号 ⇒ 不重名；
+//       只有 `create_directories` **确实由本对象创建**（返回 true 且无错误）才认领并登记；
+//       析构时按 `owned_` 条件清理 ⇒ 早退 / 断言失败 / 异常路径同样不留残留。
+// ==============================================================================
+static unsigned long test_process_id() {
+#if defined(_WIN32)
+    return static_cast<unsigned long>(::_getpid());
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
+
+class scoped_temp_dir {
+public:
+    explicit scoped_temp_dir(const std::string& prefix) {
+        std::error_code ec;
+        std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+        if (ec) base = std::filesystem::current_path(ec);  // temp 不可用时的兜底
+        static std::atomic<unsigned> seq{0};
+        for (int attempt = 0; attempt < 16 && !owned_; ++attempt) {
+            const auto stamp = static_cast<unsigned long long>(
+                std::chrono::high_resolution_clock::now().time_since_epoch().count());
+            std::filesystem::path cand = base / (prefix + std::to_string(test_process_id())
+                                                + "_" + std::to_string(stamp)
+                                                + "_" + std::to_string(seq.fetch_add(1)));
+            std::error_code ec2;
+            // 仅当「本调用创建了该目录」才认领：既已存在 ⇒ 循环换名重试（不接管别人的目录）
+            if (std::filesystem::create_directories(cand, ec2) && !ec2) {
+                path_ = cand;
+                owned_ = true;
+            }
+        }
+    }
+    ~scoped_temp_dir() {
+        if (owned_) {
+            // 只删自己创建的目录（非递归接管他人路径；此处路径自身即由本对象创建）
+            std::error_code ec;
+            std::filesystem::remove_all(path_, ec);
+        }
+    }
+    scoped_temp_dir(const scoped_temp_dir&) = delete;
+    scoped_temp_dir& operator=(const scoped_temp_dir&) = delete;
+
+    bool ok() const { return owned_; }
+    const std::filesystem::path& path() const { return path_; }
+
+private:
+    std::filesystem::path path_;
+    bool owned_ = false;
+};
+
+// ==============================================================================
+// 从检查点目录里按 **epoch 号**取首/末两个 `epoch_<n>.json`
+// 动机（M4）：不硬编码文件名 ⇒ 不再耦合 `TrainConfig::save_every` 与 `epoch_%d.json` 命名格式。
+// （按数值而非文件名字典序取首/末：`epoch_10.json` 与 `epoch_9.json` 的字典序是反的。）
+// ==============================================================================
+static std::filesystem::path pick_checkpoint(const std::filesystem::path& dir,
+                                             bool want_last,
+                                             size_t* found_count = nullptr) {
+    std::error_code ec;
+    std::filesystem::path best;
+    unsigned long long best_epoch = 0;
+    bool found = false;
+    size_t count = 0;
+
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code ec_file;
+        if (!std::filesystem::is_regular_file(it->path(), ec_file) || ec_file) continue;
+        const std::string name = it->path().filename().string();
+        if (it->path().extension() != ".json") continue;
+        const std::string kPrefix = "epoch_";
+        if (name.rfind(kPrefix, 0) != 0) continue;
+        if (name.size() <= kPrefix.size() + 5) continue;  // 需有至少一位数字 + ".json"
+        const std::string digits =
+            name.substr(kPrefix.size(), name.size() - kPrefix.size() - 5);
+
+        // 手写十进制解析（不抛异常）：非全数字则跳过
+        unsigned long long ep = 0;
+        bool digits_ok = !digits.empty();
+        for (char c : digits) {
+            if (c < '0' || c > '9') { digits_ok = false; break; }
+            ep = ep * 10ull + static_cast<unsigned long long>(c - '0');
+        }
+        if (!digits_ok) continue;
+
+        ++count;
+        if (!found || (want_last ? ep > best_epoch : ep < best_epoch)) {
+            best = it->path();
+            best_epoch = ep;
+            found = true;
+        }
+    }
+    if (found_count != nullptr) *found_count = count;
+    return found ? best : std::filesystem::path();
+}
+
+// ==============================================================================
 // 测试 6：拓扑序末位算子无参时，上游参数仍被更新（P0 回归）
 //
 // 判据（两条，均不依赖 GPU）：
@@ -348,13 +455,13 @@ DEBUG_TEST_F(dag_trainer_fixture, tail_parameterless_op_updates_upstream_params)
 
     VectorDataset ds(4, 4, 8);
 
-    // 检查点目录（每 epoch 落一份，用于读出训练后的权重）
-    std::filesystem::path ckpt_dir =
-        std::filesystem::temp_directory_path() / "mylib_test_dag_trainer_p0";
-    std::error_code ec;
-    std::filesystem::remove_all(ckpt_dir, ec);
-    std::filesystem::create_directories(ckpt_dir, ec);
-    DEBUG_EXPECT_TRUE(std::filesystem::exists(ckpt_dir));
+    // 检查点目录：**唯一临时目录**（M4 硬化）—— 名称含进程 id + 时间戳 + 序号
+    // ⇒ ① `ctest -j` 并跑不撞车；② 只删自己创建的目录（不再 remove_all 一个固定路径）。
+    scoped_temp_dir ckpt_guard("mylib_test_dag_trainer_ckpt_");
+    DEBUG_EXPECT_TRUE(ckpt_guard.ok());
+    if (!ckpt_guard.ok()) return;  // 拿不到独占目录 ⇒ 响亮退出，绝不写进他人目录
+    const std::filesystem::path ckpt_dir = ckpt_guard.path();
+    std::cout << "[P0] 检查点目录（唯一）: " << ckpt_dir.string() << std::endl;
 
     training::TrainConfig cfg;
     cfg.epochs = 5;
@@ -378,10 +485,7 @@ DEBUG_TEST_F(dag_trainer_fixture, tail_parameterless_op_updates_upstream_params)
 
     const auto& losses = run_result.value().losses;
     DEBUG_EXPECT_EQ(losses.size(), static_cast<size_t>(5));
-    if (losses.size() < 2) {
-        std::filesystem::remove_all(ckpt_dir, ec);
-        return;
-    }
+    if (losses.size() < 2) return;  // 早退也由 ckpt_guard 析构清理目录
 
     // ── 判据 ①：loss 轨迹必须真的在动 ──
     bool loss_moved = false;
@@ -392,20 +496,29 @@ DEBUG_TEST_F(dag_trainer_fixture, tail_parameterless_op_updates_upstream_params)
     DEBUG_EXPECT_TRUE(losses.front() != losses.back());
 
     // ── 判据 ②：dense1 的权重必须真的改变 ──
-    std::vector<float> w_epoch1 = read_checkpoint_first_param(
-        (ckpt_dir / "epoch_1.json").string(), "dense");
-    std::vector<float> w_epoch5 = read_checkpoint_first_param(
-        (ckpt_dir / "epoch_5.json").string(), "dense");
-    DEBUG_EXPECT_EQ(w_epoch1.size(), static_cast<size_t>(8 * 4));  // [out, in]
-    DEBUG_EXPECT_EQ(w_epoch5.size(), static_cast<size_t>(8 * 4));
-    DEBUG_EXPECT_TRUE(any_element_differs(w_epoch1, w_epoch5));
+    // 不硬编码 `epoch_1.json` / `epoch_5.json`：目录扫描取**首/末** epoch 的检查点。
+    size_t ckpt_count = 0;
+    const std::filesystem::path ckpt_first =
+        pick_checkpoint(ckpt_dir, /*want_last=*/false, &ckpt_count);
+    const std::filesystem::path ckpt_last = pick_checkpoint(ckpt_dir, /*want_last=*/true);
+    DEBUG_EXPECT_EQ(ckpt_count, static_cast<size_t>(5));  // save_every=1 × 5 epoch ⇒ 恰好 5 份
+    DEBUG_EXPECT_FALSE(ckpt_first.empty());
+    DEBUG_EXPECT_FALSE(ckpt_last.empty());
+    DEBUG_EXPECT_TRUE(ckpt_first != ckpt_last);
+    std::cout << "[P0] 检查点扫描: 份数=" << ckpt_count
+              << " 首=" << ckpt_first.filename().string()
+              << " 末=" << ckpt_last.filename().string() << std::endl;
 
-    std::cout << "[P0] dense1 weight[0] epoch1=" << (w_epoch1.empty() ? -1.0f : w_epoch1[0])
-              << " epoch5=" << (w_epoch5.empty() ? -1.0f : w_epoch5[0])
+    std::vector<float> w_first = read_checkpoint_first_param(ckpt_first.string(), "dense");
+    std::vector<float> w_last = read_checkpoint_first_param(ckpt_last.string(), "dense");
+    DEBUG_EXPECT_EQ(w_first.size(), static_cast<size_t>(8 * 4));  // [out, in]
+    DEBUG_EXPECT_EQ(w_last.size(), static_cast<size_t>(8 * 4));
+    DEBUG_EXPECT_TRUE(any_element_differs(w_first, w_last));
+
+    std::cout << "[P0] dense1 weight[0] first=" << (w_first.empty() ? -1.0f : w_first[0])
+              << " last=" << (w_last.empty() ? -1.0f : w_last[0])
               << " | loss front=" << losses.front()
               << " back=" << losses.back() << std::endl;
-
-    std::filesystem::remove_all(ckpt_dir, ec);
 }
 
 // ==============================================================================

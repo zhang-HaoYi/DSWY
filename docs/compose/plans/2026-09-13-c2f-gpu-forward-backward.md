@@ -2767,18 +2767,26 @@ git commit -m "feat(neural_network): DAGTrainer 反向设备感知路径（GPU �
 > 图 `c1=conv2d(3→4) → {c2=conv2d(4→4)[走新块], cat1=concat(c1,c2,input)[多输入 ⇒ CPU 路径]} → c3=conv2d(11→2)`，
 > `cfg.device=CPU` 与 `=RHI` 各训练 4 轮（同 seed、确定性数据）。断言 Ⓐ `gpu_resident_backward_attempts("conv2d") == 64`
 > （**精确值，非 `>0`**）+ `successes == attempts` + CPU 端 `attempts == 0`；Ⓑ loss 轨迹逐轮 `max_diff < 1e-4`
-> （实测 `2.98e-08`）**且轨迹确实在动**（0.377→0.185，防「冻结权重下的真空绿」）。
+> （实测 `2.98e-08`；⚠️ **P0 修复后于 2026-09-16 重测为 `1.49e-08`**，因全部算子参数开始参与更新、loss 轨迹随之改变，见「P0 实施实况」§5）**且轨迹确实在动**（0.377→0.185，防「冻结权重下的真空绿」）。
 > **区分力已用两次反例实验实证**：① `if (false && use_gpu…)` 使新块不可达 ⇒ **计数门变红**（尝试=0 vs 期望 64），
 > 而同一次运行的 **loss 对拍仍全绿且逐位不变** ⇒ 实证「数值对拍对静默回退是盲的」；② 注释掉 `erase_cpu`
-> （撤销 X1 修复）⇒ `22/22` 全绿、loss 逐位不变 ⇒ 实证「loss 对拍对**上游**反向累加错误是盲的」。两次实验后**逐字节还原**。
+> （撤销 X1 修复）⇒ `22/22` 全绿、loss 逐位不变 ⇒ 实证「loss 对拍对**上游**反向累加错误是盲的」（⚠️ 该结论**有前提**：当时
+> `add_parameters` 仍在清空注册表；P0 修复后此前提消失，见下条更新注记）。两次实验后**逐字节还原**。
 > **覆盖边界（如实声明）**：受下条 ④① 的既有缺陷限制，「参数梯度一致对拍」这一半**无法用 loss 观测**；上游反向累加的
 > 数值正确性仍由既有用例 9–17（算子级 `<1e-3`）与用例 19（单一权威语义）承担，本门禁负责**运行时可达性**。
+> ⚠️ **更新（2026-09-16）**：该「覆盖边界」随 **P0 修复**解除 —— `add_parameters` 改累加注册后上游参数参与更新，
+> 本门禁的 loss 对拍**已能观测上游反向累加错误**（实测 `max_diff = 1.49e-08`，22/22）。勿再按旧限制引用本段。
 >
-> **4. ⚠️ 本轮发现的既有缺陷（均未修，已登记台账——不属 Task 7 范围）**：
+> **4. 本轮发现的缺陷（原记「均未修」；其中 ① 已于 2026-09-16 由 P0 修掉）**：
 > ① **`Optimizer::add_parameters` 每次都 `params_.clear(); state_.clear();`**（`optimizer.cpp:20-22`），而 `DAGTrainer`
 >    在算子上**循环调用**它（`dag_trainer.cpp:301-302`）⇒ 最终**只剩拓扑序末位算子的参数被更新**；实证：
 >    `test_gpu_training_e2e` 的 dense→relu 链 50 轮 loss 逐位不变、fan-out 图末端换成语义无参的 concat 时 4 轮逐位不变。
->    ⇒ 任何**上游**参数梯度错误（含 X1 类少累加）都无法通过 loss 轨迹观测。
+>    ⚠️ **勘误 + 状态更新（2026-09-16）**：本条的**状态**已由 P0（`3d451ede`）改为「已修」（累加注册）；
+>    且证据句中「`test_gpu_training_e2e` 的 dense→relu 链 50 轮 loss 逐位不变」是**误证** —— 该图链实为
+>    `dense1→relu1→dense2`（末位带参），修复前 loss 本就在动（`0.247555 → 0.00450787`），「逐位不变」的
+>    真实出处是**末端为无参算子的 fan-out 变体**（见「P0 实施实况」§4）。
+>    ⇒ 当时（P0 修复前）的连带后果是：任何**上游**参数梯度错误（含 X1 类少累加）都无法通过 loss 轨迹观测。
+>    （P0 修复后该后果已消失：注册表含全部算子 ⇒ loss 对拍重新具备观测力。）
 > ② **Concat 的 GPU 前向（全部输入都在 GPU 时走 shader）算错值**：`concat_shader.h:74` 用 `row * prefix + col`
 >    （代理判定应为 `row * suffix + col`），且 `prefix > 1` 时「按输入连续分块」的写模型与 CPU 的 `[o][c][s]` 布局不一致；
 >    实测 `[1,4,6,6]×2`、dim=1、全 GPU 输入 ⇒ `max_diff=105`（`[36]` 期望 36 实得 1）。既有 `test_gpu_concat_layout`
@@ -2964,7 +2972,7 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 | **Task 6 审查抓到的阻塞缺陷 X1（✅ 已修，跨任务事实）** | **「双副本」写入面必须保证单一权威**：`TensorRouter::has()` 覆盖 CPU+GPU 两侧而 `get_as_cpu()` **恒优先 CPU 侧**（`tensor_router.cpp:50-55`）⇒ 任何「先写 CPU 侧、后只写 compute 侧」的写回路径都会被读到**少累加**的旧值（静默丢梯度）。可达性：`yolov8.yaml` 的 name 6/4/15 被「GPU 路径算子 + CPU 路径算子（Concat/Detect）」双消费，降序反向 ⇒ CPU 侧先写、GPU 侧后只写 compute。**修法**：`erase_cpu()`（只删 CPU 条目 ⇒ `has()` 仍真、`get()` 转空、`get_as_cpu` 走 GPU 下载）+ 把 `store_compute` 与 `erase_cpu` 的**成对不变量**收敛为单出口 `store_gpu_authoritative`，使「只做一半」在结构上不可能。⇒ **凡 `grad_router.store_compute` 调用点，必须同时失效 CPU 侧或写 `cpu_result` 镜像**；核验完整性只需 grep 该调用点 | ✅ 已修（Task 6） |
 | **Task 6 的运行时门禁缺口（Task 7 必补）** | 现有可执行测试**都没进入新块**：`test_gpu_training_e2e`（dense→relu 链，无 `backward_gpu_tensor` override）日志中 `backward_gpu_tensor` **0 次调用**；`test_dag_trainer` 是纯 CPU。⇒ X1 的图级症状目前只由用例 19 的语义门 + 代码推导覆盖。**Task 7 端到端验收必须补**：对可达名字（6/4/9）做 GPU vs CPU 参数梯度/数值对拍，或加 dispatch 计数器断言 `backward_gpu_tensor` 真被调用 | **Task 7** |
 | **Task 6 工程教训（A/B 测量，本轮已踩）** | PowerShell `Copy-Item` 保留源文件 mtime ⇒ MSBuild 判定 `.obj` 新于源码而**跳过重编** ⇒ A/B 实验拿到陈旧目标文件、得出**假阴性**（本次一度测出「改动后 dispatch 仍 11190」，而真实值是 20910）。⇒ 换源对照必须显式改 mtime，或核对编译日志里是否**真的重编了**被改的 `.cpp`；**任何「改了源码但构建日志无该文件」的情况都应先怀疑假阴性** | 工程约定 |
-| **⚠️ 既有缺陷：`Optimizer::add_parameters` 的 `clear()` 使除末位算子外参数全不更新（2026-09-15 实测发现；2026-09-16 已修，见「接续任务 · P0 实施实况」）** | `optimizer.cpp:20-22` 的 `add_parameters` 第一行即 `params_.clear(); state_.clear();`，而 `DAGTrainer` 在算子上**循环调用**它（`dag_trainer.cpp:301-302`）⇒ 最终只保留**拓扑序末位算子**的参数 ⇒ 其余层的权重/偏置**永不被 Optimizer 更新**（YOLOv8 里即只有 DETECT 头在学）。实证：`test_gpu_training_e2e`（dense→relu）50 轮 loss 逐位不变；fan-out 图末端换成语义无参的 concat 时 4 轮 loss 逐位不变。**影响面**：① 训练本身是坏的（除末位外不学习）；② **任何 loss 对拍门禁都无法观测上游参数梯度错误**（含 X1 类少累加）—— 这是所有「loss 轨迹门禁」的天花板。**修法方向**：`DAGTrainer` 在循环外聚合全部算子参数后**一次** `add_parameters`（或给 Optimizer 加 append 语义）。注意：修它会**移动全部训练基线**（loss 曲线会变） | ✅ **已修（P0，2026-09-16，commit `3d451ede`）**：采用 append 语义（删 `clear()` 两行），`test_dag_trainer` 6/6 + `test_optimizer` 8/8；基线数值刷新单列提交 |
+| **⚠️ 既有缺陷：`Optimizer::add_parameters` 的 `clear()` 使除末位算子外参数全不更新（2026-09-15 实测发现；2026-09-16 已修，见「接续任务 · P0 实施实况」）** | `optimizer.cpp:20-22` 的 `add_parameters` 第一行即 `params_.clear(); state_.clear();`，而 `DAGTrainer` 在算子上**循环调用**它（`dag_trainer.cpp:301-302`）⇒ 最终只保留**拓扑序末位算子**的参数 ⇒ 其余层的权重/偏置**永不被 Optimizer 更新**（YOLOv8 里即只有 DETECT 头在学）。实证：**fan-out 图末端为语义无参算子时 loss 逐位不变**（`test_gpu_c2f.cpp` 的 fan-out 标定：末端换成语义无参的 `concat` 时 4 轮 loss 逐位不变，换成带参 `c3` 后 loss 才真的动）。⚠️ **本条证据勘误（2026-09-16）**：原句另举的「`test_gpu_training_e2e`（dense→relu）50 轮 loss 逐位不变」**不成立** —— 该图链实为 `dense1→relu1→dense2`，拓扑末位是**带参**的 `dense2` ⇒ 修复前 loss 本来就在动（实测 `0.247555 → 0.00450787`），它**从来不是有效门禁**（「逐位不变」观察的真实出处即上述末端为无参算子的 fan-out 变体；详见本文「P0 实施实况」§4）。**影响面**：① 训练本身是坏的（除末位外不学习）；② **任何 loss 对拍门禁都无法观测上游参数梯度错误**（含 X1 类少累加）—— 这是所有「loss 轨迹门禁」的天花板。**修法方向**：`DAGTrainer` 在循环外聚合全部算子参数后**一次** `add_parameters`（或给 Optimizer 加 append 语义）。注意：修它会**移动全部训练基线**（loss 曲线会变） | ✅ **已修（P0，2026-09-16，commit `3d451ede`）**：采用 append 语义（删 `clear()` 两行），`test_dag_trainer` 6/6 + `test_optimizer` 8/8；基线数值刷新单列提交 |
 | **⚠️ 既有缺陷：Concat 的 GPU 前向（全 GPU 输入）静默算错值（2026-09-15 实测发现，未修）** | `include/AI/neural_network/gpu/shaders/concat_shader.h:74` 的 `uint src = row * uint(prefix) + col;`（代理判定应为 `row * suffix + col`），且 `prefix > 1` 时其「按输入连续分块」的写模型与 CPU 的 `[o][c][s]` 布局不一致（输出实际写成 `[i][o][d][s]`）。实测（`[1,4,6,6]×2`、dim=1、输入全在 GPU）：`has_gpu(走 shader)=1`、长度对（`n_gpu=288`），但 **`max_diff=105`**（`[36]` 期望 36 实得 1）。既有 `test_gpu_concat_layout` 因输入恒用 `from_cpu` ⇒ 恒走内部 CPU 回退，**从未覆盖该分支** ⇒ 任何「concat 全输入都是 GPU 张量」的链**静默产出错值**（非回退、不报错）。**修法**：修 shader 索引与写模型 + 补「全 GPU 输入」对拍用例；注意会改 YOLOv8 GPU 训练数值，DX12 HLSL 侧需一并验证 | 建议单列任务（改 shader + 补对拍） |
 | **同族链接缺口（Task 7 实测，未补）** | `test_inference`、`test_yolov8_train` 仍缺 `$<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>`（`LNK2001 __imp_glewIsSupported` / `__imp_glGetIntegerv` + `LNK1120`；符号来自 1.14.19 起就在库内的 `compute_context_vram.cpp`）。⇒ `InferenceEngine::forward`（Task 7 埋点处之一）**无运行目标可回归**。已补的目标：`test_operators` / `test_dag_trainer` / `test_trainer` / `test_yolov8_loss` | 后续/独立项（逐个遇到再补） |
 
@@ -2994,7 +3002,7 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 
 - **症状**：loss 会下降（看似正常），但**除拓扑序末位算子外，全部参数不被更新**。YOLOv8 上即 backbone/neck 全不学习、只有 DETECT 头在拟合 ⇒ 精度天花板极低。
 - **根因**：`src/AI/neural_network/training/optimizer.cpp:20-22` 的 `add_parameters` 首行即 `params_.clear(); state_.clear();`，而 `src/AI/neural_network/training/dag_trainer.cpp:301-302` **在算子上循环调用**它 ⇒ 每次调用都清掉上一次的登记。
-- **实证**：`test_gpu_training_e2e`（dense→relu）50 轮 loss **逐位不变**；fan-out 图末端为无参 `cat1` 时 4 轮逐位不变，**换成带参 `c3` 后 loss 才真的动**（0.377253→0.185498）。
+- **实证**：**fan-out 图末端为语义无参 `cat1`** 时 4 轮 loss 逐位不变，**换成带参 `c3` 后 loss 才真的动**（0.377253→0.185498）。⚠️ **勘误（2026-09-16）**：本节原另举「`test_gpu_training_e2e`（dense→relu）50 轮 loss **逐位不变**」为证据，该说法**不成立** —— 该图链实为 `dense1→relu1→dense2`（末位是带参的 `dense2`），修复前 loss 本来就在动；「逐位不变」的真实出处是上述末端为无参算子的 fan-out 变体（见「P0 实施实况」§4）。
 - **连带影响（门禁设计的硬约束）**：任何**上游**参数梯度错误（含 X1 类少累加）都无法通过 loss 轨迹观测 ⇒ **loss 对拍不能作为「反向数值正确」的判据**，只能作「前向 / 末端反向被改坏」的粗筛。
 - **修法方向**：`DAGTrainer` 在循环外聚合全部算子参数后**一次** `add_parameters`（首选，语义最保守）；或给 `Optimizer` 增加 append 语义（`add_parameters` 不清空 + 另加 `reset_parameters`）。**动前先 `grep -rn "add_parameters" src include tests` 确认没有其它调用方依赖「清空」语义。**
 - **验收判据**：`test_gpu_training_e2e` 的 loss 必须真的随轮次变化（不再是 50 轮逐位不变）；`test_dag_trainer` 全绿；**重新记录训练基线**。
@@ -3003,7 +3011,7 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 **P0 实施实况（2026-09-16，✅ 已完成并提交）**
 
 1. **实际修法：累加注册语义（删 2 行，不加新接口）**。删除 `src/AI/neural_network/training/optimizer.cpp` 中 `add_parameters` 首行的 `params_.clear(); state_.clear();`（原 `:21-22`），保留逐项 null 检查与 `params_.push_back`，并补 4 行注释说明「可多次调用、既有登记不清空；需要重置时另行构造新 `Optimizer`」。同步更新 `include/AI/neural_network/training/optimizer.h` 的**使用约定**（`:10-12`）与**接口注释**（`:52`），把「累加注册」写进契约。**未**新增 `reset_parameters()`：动前按计划 `grep` 复核全仓调用点仅 `dag_trainer.cpp:301-307`（在算子上循环内）、`trainer.cpp:169-175`（同形态循环内）、`test_optimizer.cpp` 5 处（各自独立 `Optimizer` 实例、均只调用一次）、`builtin_registry.cpp:155-171`（工厂构造但**从不调用**）⇒ **无任何调用方依赖「清空」语义**（YAGNI）。**未**改动 `dag_trainer.cpp` / `trainer.cpp` —— 二者无需改动即被一并修好。
-   最终变更文件/行号：`src/AI/neural_network/training/optimizer.cpp`（`add_parameters` 现位于 `:24-32`，净删 2 行）、`include/AI/neural_network/training/optimizer.h`（注释 2 处）、`tests/ai/neural_network/test_optimizer.cpp`（新增用例 `:152-180`）、`tests/ai/neural_network/test_dag_trainer.cpp`（新增夹具 `make_dense_relu_config` `:247`、数据集 `VectorDataset`、检查点助手 `read_checkpoint_first_param` `:304`、用例 `:341-409`）。
+   最终变更文件/行号：`src/AI/neural_network/training/optimizer.cpp`（`add_parameters` 现位于 `:24-32`；`git diff --numstat` = **4 增 / 2 删** ⇒ 准确表述为**删 2 行语句、补 4 行注释（文件净 +2）**）、`include/AI/neural_network/training/optimizer.h`（注释 2 处）、`tests/ai/neural_network/test_optimizer.cpp`（新增用例 `:152-179`，即 `DEBUG_TEST_F` 起于 `:152`、右括号在 `:179`，`:180` 为空行）、`tests/ai/neural_network/test_dag_trainer.cpp`（新增夹具 `make_dense_relu_config` `:247`、数据集 `VectorDataset`、检查点助手 `read_checkpoint_first_param` `:304`、用例 `:341-409`；上述行号为**本提交（`3d451ede`）时点**，后续提交会使其漂移）。
    **构建**：沿用热 build 树增量构建（`CMAKE_GENERATOR="Visual Studio 18 2026"`、x64、Release、`MYLIB_BUILD_TESTS=ON`），**未**重新 configure。命令与原始输出：`cmake --build build --config Release --target test_optimizer test_dag_trainer` ⇒ 日志含 `optimizer.cpp`（确认**真的重编**，排除 `Copy-Item` mtime 假阴性）与两个 `.exe` 生成。
 
 2. **用例与实测（修复前红 → 修复后绿）**：
@@ -3022,7 +3030,16 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 
 4. **验收判据修订（原判据不成立）**：原判据「`test_gpu_training_e2e` 的 loss 必须随轮次变化（不再是 50 轮逐位不变）」**无效** —— 该图的链是 `dense1→relu1→dense2`，**拓扑末位是带参的 `dense2`** ⇒ 修复前 loss 本来就在动（实测 `0.247555 → 0.00450787`），修复后仍在动 ⇒ **零区分力**（真正的「逐位不变」实证来自 `test_gpu_c2f.cpp:1686-1706` 的 fan-out 标定）。本任务改用两条判据：① **算子级直接断言**（用例 A：同一 `Optimizer` 两次 `add_parameters` 后**两个**参数的值都变化）；② **无参末端图的端到端旁证**（用例 B：`dense1→relu1` 的 loss 轨迹在动 **且** dense1 的权重确实改变）。两条判据均满足「修复前红 / 修复后绿 / 反例实验红」三态闭环。
 
-5. **基线影响（已实测确认移动，但本次未刷新文档数值）**：修复后 `test_gpu_training_e2e` 为 `initial_loss = 0.247555 / final_loss = 0.00451149`（历史基线 `0.247555 → 0.00450787`）⇒ 上游 `dense1` 现在确实参与训练，**loss 基线已移动**（同口径 `GPU dispatches = 450`，用例仍 PASSED）。本次提交**只含代码 + 测试 + 本计划回写**，**未**改动 `CONTEXT.md` / `CHANGELOG.md` / `README.md` / `docs/ai_module_dev_log.md` 中引用的 loss 数值（用户正在改其中两项，且属独立范围）⇒ **留待单独一次「基线刷新」提交**统一处理（口径：凡引用 `test_gpu_training_e2e` / GL benchmark 的 loss 数值处均需复核）。
+5. **基线影响（已实测确认移动，但本次未刷新文档数值）**：修复后 `test_gpu_training_e2e` 为 `initial_loss = 0.247555 / final_loss = 0.00451149`（历史基线 `0.247555 → 0.00450787`）⇒ 上游 `dense1` 现在确实参与训练，**loss 基线已移动**（同口径 `GPU dispatches = 450`，用例仍 PASSED）。
+   **但「上游参数开始参与训练」只是最直观的一条；本变更还连带把两条既有机制的作用域整体放大，从而改变训练动力学**（两者在行为上都是**正确的** —— `optimizer.h` 的注释本就写的是「**全局**梯度裁剪」，只是此前因注册表只剩末位算子而被架空）：
+   - **(a) 梯度裁剪的作用域变了**：`TrainConfig::max_grad_norm`（`dag_trainer.h:55`，默认 `10.0f`）现在由**全部**参数的梯度共同参与计算裁剪比例，而此前只统计末位算子 ⇒ 范数口径从「末位算子的局部范数」变为「全网范数」⇒ 裁剪比例 `10 / norm(all) ≪ 1`，即 **`max_grad_norm` 从「几乎不会触发」变为真的会触发**（此前长期等效于未裁剪）。
+   - **(b) `weight_decay`（decoupled 与 L2 两种风格）与 Adam/AdamW 的 `st.t`/`m`/`v` 现在作用于全部参数**，而此前只作用于末位算子 ⇒ 权重衰减的覆盖面与 Adam 的时间步/矩估计口径同时改变。
+   ⇒ **对下一位排查者的提示**：本项目仍挂着未结的「GPU 多图大 batch 收敛震荡」（见 `CONTEXT.md`「已知问题」）—— 裁剪与权重衰减的**作用域**恰在同一窗口变了，勿把该窗口前后的数值/收敛差异全部归因于 GPU 链路。
+   **实测三后端已开始分化（质量审查门实测，2026-09-16）**：CPU `14.4215` / GL `13.8194` / DX12 `15.1286`（改动前四舍五入到 4 位**三后端全是** `14.2169`）⇒ 「三后端同值」的旧旁证不再成立，亦侧面印证「上游参数确实开始参与更新」。
+   本次提交**只含代码 + 测试 + 本计划回写**，**未**改动 `CONTEXT.md` / `CHANGELOG.md` / `README.md` / `docs/ai_module_dev_log.md` 中引用的 loss 数值（用户正在改其中两项，且属独立范围）⇒ **留待单独一次「基线刷新」提交**统一处理。**留待基线刷新的作用域清单**：
+   - 凡引用 `test_gpu_training_e2e` / GL benchmark 的 loss 数值处均需复核（`CONTEXT.md`、`CHANGELOG.md`、根 `README.md`、本手册 `ai/neural_network/README.md` 的 1.14.24 条目）；
+   - **本轮起 `max_grad_norm` / `weight_decay` 作用于全部参数（此前仅末位算子）** ⇒ 任何按「裁剪 / 衰减只影响末端算子」推导出来的旧数值与结论均失效；
+   - 「三后端 loss 逐位相同」一类的旧旁证不再成立（本项修复本身就使其分化）。
    **顺带复核的回归（均为既有状态，与本修无关）**：`test_trainer` 在**修前（HEAD 版 `optimizer.cpp`，用 `git stash` 单文件回退后重编实测）与修后均**为 `0 PASSED / 2 FAILED`，首条红即 `registry::OperatorRegistry::is_registered("dense") is true / Actual: false`（该目标未调用 `ensure_built_in_registered()` ⇒ 与 Optimizer 无关）；`test_yolov8_train` 在修前修后均为 `LNK2001 __imp_glewIsSupported / __imp_glGetIntegerv + LNK1120`（与台账「同族链接缺口」一致）。
 
 ### P1 —— Concat 全 GPU 输入的前向静默错值（静默错值，触发面随 GPU 化扩大）
