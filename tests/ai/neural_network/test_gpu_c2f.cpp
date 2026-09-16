@@ -1706,13 +1706,17 @@ DEBUG_TEST_F(gpu_c2f_fixture, silent_cpu_fallback_is_observable) {
 //      都参与更新，**loss 对拍能观测上游反向累加错误**（覆盖边界见上方说明）。
 //
 // ⚠️ cat1 的第三个输入故意用图输入 `"input"`（DAGBuilder 支持该虚拟依赖名，
-//   `dag_builder.cpp:484`）。原因：**concat 的 GPU 前向（全 GPU 输入时走 shader）当前是错的**
-//   ——（本轮新发现，既有缺陷，不在 Task 7 范围、未修）shader 用
-//   `src = row * prefix + col`（`concat_shader.h:74`）而正确式为 `row * suffix + col`
-//   （且 prefix>1 时其"按输入连续分块"的模型本身不成立）；实测 `[1,4,6,6] ×2` 沿 dim=1
-//   的 GPU 输出与 CPU 参考 `max_diff=105`（元素 36 期望 36、实得 1）。
-//   掺入一个 CPU 侧输入使 concat 内部走 **CPU 回退**（`all_gpu == false`，数值正确），
-//   从而让本用例的 loss 对拍不受该既有缺陷污染（本用例测的是**反向**，不是 concat 前向）。
+//   `dag_builder.cpp:484`）。原因：**concat 的 GPU 前向（全 GPU 输入时走 shader）此前是错的**
+//   —— ✅ **已由 P1 修复（commit `382782b9`）**：旧 shader 用 `src = row * prefix + col`
+//   （`concat_shader.h`）而正确式为 `row * suffix + col`，且 `prefix > 1` 时其「按输入连续
+//   分块」的写模型本身不成立；实测 `[1,4,6,6] ×2` 沿 dim=1 的 GPU 输出与 CPU 参考
+//   `max_diff=105`（元素 36 期望 36、实得 1）。修后该链已数值正确，全 GPU 输入对拍见
+//   `tests/ai/neural_network/test_gpu_concat_layout.cpp` 的 A/B1/B2/B3/**B4（3 输入，生产同形）/**
+//   及 DX12 对应用例。
+//   **本门禁仍故意掺入一个 CPU 侧输入**（`all_gpu == false` ⇒ concat 内部走 CPU 回退）：
+//   理由从「绕开既有缺陷」变为「让本用例的 loss 对拍只看**反向**链路，不被 concat 前向的
+//   数值变化污染」⇒ 其已记录数值（loss 轨迹 `max_diff = 1.49e-08`）在 P1 前后逐位相同。
+//   「把本门禁改成全 GPU 输入」是登记项（可获生产同形覆盖），不在 P1 及其修复轮范围内。
 
 // 确定性回归数据集：输入 [in_ch,H,W]，目标 [out_ch,H,W]（out_ch = c3 输出通道数）
 class fanout_dataset : public data::Dataset {

@@ -98,17 +98,22 @@ DEBUG_TEST_F(gpu_concat_layout_fixture, concat_2inputs_dim1_gpu_vs_cpu) {
     DEBUG_EXPECT_TRUE(gpu_r.ok());
 
     // 下载结果对比
+    //
+    // ⚠️ 阈值断言一律写 `DEBUG_EXPECT_TRUE(a < b)`：`debug::test` 的 `expect_lt_impl`
+    // 先做**字符串**比较（`"105" < "1e-05"` 字典序为真）再回退数值 ⇒
+    // `DEBUG_EXPECT_LT(max_diff, k_diff_threshold)` 会静默放过 max_diff=105 这种错值。
+    // 本文件 6 处盲断言已于 P1 修复轮全部改为真 C++ 比较（I1）。
     if (gpu_r.value().has_gpu()) {
         auto gt = gpu_r.value().gpu.share_buffer();
         DEBUG_EXPECT_TRUE(ctx.download_from_gpu(gt));
         float max_diff = max_abs_diff(cpu_r.value(), gt.host_data());
         std::cout << "concat_2inputs_dim1: max_diff=" << max_diff << std::endl;
-        DEBUG_EXPECT_LT(max_diff, k_diff_threshold);
+        DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
     } else {
         // GPU 不可用时应走 CPU 回退
         float max_diff = max_abs_diff(cpu_r.value(), gpu_r.value().cpu.values());
         std::cout << "concat_2inputs_dim1 (CPU fallback): max_diff=" << max_diff << std::endl;
-        DEBUG_EXPECT_LT(max_diff, k_diff_threshold);
+        DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
     }
 }
 
@@ -139,12 +144,21 @@ DEBUG_TEST_F(gpu_concat_layout_fixture, concat_3inputs_dim1_gpu_vs_cpu) {
     });
     DEBUG_EXPECT_TRUE(gpu_r.ok());
 
+    // ⚠️ 本用例的输入**恒用 `from_cpu`** ⇒ 预期走算子内部 CPU 回退 ⇒ `has_gpu()==false`
+    // ⇒ **else 分支才是实际执行的对拍路径**。P1 修复轮之前这里没有 else 分支，
+    // 于是「下载 → 对拍 → 断言」整段从不执行（日志一行输出都没有）⇒ 只剩
+    // `cpu_r.ok() && gpu_r.ok()` 两个真断言，属空转用例。两侧都必须比较：
+    // 走 GPU 就与下载结果比，走 CPU 回退就与 `cpu.values()` 比（见 I1）。
     if (gpu_r.value().has_gpu()) {
         auto gt = gpu_r.value().gpu.share_buffer();
         DEBUG_EXPECT_TRUE(ctx.download_from_gpu(gt));
         float max_diff = max_abs_diff(cpu_r.value(), gt.host_data());
         std::cout << "concat_3inputs_dim1: max_diff=" << max_diff << std::endl;
-        DEBUG_EXPECT_LT(max_diff, k_diff_threshold);
+        DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
+    } else {
+        float max_diff = max_abs_diff(cpu_r.value(), gpu_r.value().cpu.values());
+        std::cout << "concat_3inputs_dim1 (CPU fallback): max_diff=" << max_diff << std::endl;
+        DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
     }
 }
 
@@ -171,12 +185,18 @@ DEBUG_TEST_F(gpu_concat_layout_fixture, layout_image_to_seq_gpu_vs_cpu) {
     auto gpu_r = op.forward_device(ci);
     DEBUG_EXPECT_TRUE(gpu_r.ok());
 
+    // 同 concat_3inputs_dim1：输入用 `from_cpu` ⇒ 预期 CPU 回退 ⇒ else 分支才是实际
+    // 对拍路径（P1 修复轮前此处无 else ⇒ 整段对拍从未执行，见 I1）
     if (gpu_r.value().has_gpu()) {
         auto gt = gpu_r.value().gpu.share_buffer();
         DEBUG_EXPECT_TRUE(ctx.download_from_gpu(gt));
         float max_diff = max_abs_diff(cpu_r.value(), gt.host_data());
         std::cout << "layout_image_to_seq: max_diff=" << max_diff << std::endl;
-        DEBUG_EXPECT_LT(max_diff, k_diff_threshold);
+        DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
+    } else {
+        float max_diff = max_abs_diff(cpu_r.value(), gpu_r.value().cpu.values());
+        std::cout << "layout_image_to_seq (CPU fallback): max_diff=" << max_diff << std::endl;
+        DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
     }
 }
 
@@ -203,12 +223,17 @@ DEBUG_TEST_F(gpu_concat_layout_fixture, layout_seq_to_image_gpu_vs_cpu) {
     auto gpu_r = op.forward_device(ci);
     DEBUG_EXPECT_TRUE(gpu_r.ok());
 
+    // 同 layout_image_to_seq_gpu_vs_cpu：else 分支才是实际对拍路径（见 I1）
     if (gpu_r.value().has_gpu()) {
         auto gt = gpu_r.value().gpu.share_buffer();
         DEBUG_EXPECT_TRUE(ctx.download_from_gpu(gt));
         float max_diff = max_abs_diff(cpu_r.value(), gt.host_data());
         std::cout << "layout_seq_to_image: max_diff=" << max_diff << std::endl;
-        DEBUG_EXPECT_LT(max_diff, k_diff_threshold);
+        DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
+    } else {
+        float max_diff = max_abs_diff(cpu_r.value(), gpu_r.value().cpu.values());
+        std::cout << "layout_seq_to_image (CPU fallback): max_diff=" << max_diff << std::endl;
+        DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
     }
 }
 
@@ -260,7 +285,7 @@ DEBUG_TEST_F(gpu_concat_layout_fixture, layout_roundtrip_gpu) {
         DEBUG_EXPECT_TRUE(ctx.download_from_gpu(gt));
         float max_diff = max_abs_diff(img_cpu.value(), gt.host_data());
         std::cout << "layout_roundtrip: max_diff=" << max_diff << std::endl;
-        DEBUG_EXPECT_LT(max_diff, k_diff_threshold);
+        DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
     }
 }
 
@@ -299,6 +324,58 @@ struct full_gpu_concat_result {
     std::string message;             // 失败原因（供打印）
 };
 
+// 测量：对**已构造好的** GPU 输入调 forward_multi_device，并与 CPU 参考对拍
+//
+// P1 修复轮（M3）：从 run_concat_all_gpu 里拆出来 —— 测量段要能被「手工构造 GPU 输入」
+// 的用例（缺 shape/host 元数据的形态）复用，避免两处对拍逻辑漂移。
+static full_gpu_concat_result measure_concat_gpu(compute::compute_context& ctx,
+                                                 operators::ConcatOperator& op,
+                                                 const std::vector<gpu::ComputeInput>& gpu_inputs,
+                                                 const Tensor& cpu_ref) {
+    full_gpu_concat_result r;
+    r.cpu_ok = true;
+    r.n_cpu = cpu_ref.size();
+
+    auto gpu_r = op.forward_multi_device(gpu_inputs);
+    r.gpu_ok = gpu_r.ok();
+    if (!r.gpu_ok) { r.message = "GPU 前向失败: " + gpu_r.message(); return r; }
+
+    // 关键取证：输出是否在 GPU。输出在 CPU 说明走了 CPU 回退（对消用例可用，对
+    // 「必须走 shader」的用例则失去意义 ⇒ 由调用方的 took_shader_path 断言覆盖）。
+    r.took_shader_path = gpu_r.value().has_gpu();
+
+    // 与 CPU 参考对拍（同一段逻辑同时吃「下载回来的 host_data」与「CPU 回退的 cpu.values()」）
+    auto compare = [&](const auto& vals) {
+        for (size_t i = 0; i < r.n_cpu; ++i) {
+            float d = std::fabs(cpu_ref.data()[i] - vals[i]);
+            if (!std::isfinite(vals[i])) ++r.n_nonfinite;
+            if (d > r.max_diff) r.max_diff = d;
+            if (d > k_diff_threshold && !r.any_mismatch) {
+                r.any_mismatch = true;
+                r.first_mismatch = i;
+            }
+        }
+    };
+
+    if (r.took_shader_path) {
+        auto gt = gpu_r.value().gpu.share_buffer();
+        r.download_ok = ctx.download_from_gpu(gt);
+        if (!r.download_ok) { r.message = "输出下载失败"; return r; }
+        r.n_gpu = gt.host_data().size();
+        r.gpu_values.assign(gt.host_data().begin(), gt.host_data().end());
+        if (r.n_gpu != r.n_cpu) { r.message = "长度不一致"; return r; }
+        compare(gt.host_data());
+    } else {
+        r.download_ok = true;            // CPU 回退无需下载
+        r.n_gpu = gpu_r.value().cpu.size();
+        r.gpu_values.assign(gpu_r.value().cpu.values().begin(),
+                            gpu_r.value().cpu.values().end());
+        if (r.n_gpu != r.n_cpu) { r.message = "长度不一致（CPU 回退）"; return r; }
+        compare(gpu_r.value().cpu.values());
+    }
+    return r;
+}
+
 // 全部输入上传 GPU → from_gpu → forward_multi_device → 与 CPU 参考对拍
 static full_gpu_concat_result run_concat_all_gpu(compute::compute_context& ctx,
                                                  int dim,
@@ -310,6 +387,7 @@ static full_gpu_concat_result run_concat_all_gpu(compute::compute_context& ctx,
     auto cpu_r = op.forward_multi(inputs);
     r.cpu_ok = cpu_r.ok();
     if (!r.cpu_ok) { r.message = "CPU 参考前向失败: " + cpu_r.message(); return r; }
+    r.n_cpu = cpu_r.value().size();
 
     // 构造全 GPU 输入
     std::vector<gpu::ComputeInput> gpu_inputs;
@@ -328,35 +406,7 @@ static full_gpu_concat_result run_concat_all_gpu(compute::compute_context& ctx,
         if (!ci.has_gpu()) { r.message = "输入未落到 GPU（from_gpu 无效）"; return r; }
     }
 
-    auto gpu_r = op.forward_multi_device(gpu_inputs);
-    r.gpu_ok = gpu_r.ok();
-    if (!r.gpu_ok) { r.message = "GPU 前向失败: " + gpu_r.message(); return r; }
-
-    // 关键取证：输出必须在 GPU。输出在 CPU 说明静默回退 ⇒ 本用例失去意义。
-    r.took_shader_path = gpu_r.value().has_gpu();
-    if (!r.took_shader_path) { r.message = "输出不在 GPU（静默回退 CPU）"; return r; }
-
-    auto gt = gpu_r.value().gpu.share_buffer();
-    r.download_ok = ctx.download_from_gpu(gt);
-    if (!r.download_ok) { r.message = "输出下载失败"; return r; }
-
-    r.n_gpu = gt.host_data().size();
-    r.n_cpu = cpu_r.value().size();
-    r.gpu_values.assign(gt.host_data().begin(), gt.host_data().end());
-    if (r.n_gpu == r.n_cpu) {
-        for (size_t i = 0; i < r.n_cpu; ++i) {
-            float d = std::fabs(cpu_r.value().data()[i] - gt.host_data()[i]);
-            if (!std::isfinite(gt.host_data()[i])) ++r.n_nonfinite;
-            if (d > r.max_diff) r.max_diff = d;
-            if (d > k_diff_threshold && !r.any_mismatch) {
-                r.any_mismatch = true;
-                r.first_mismatch = i;
-            }
-        }
-    } else {
-        r.message = "长度不一致";
-    }
-    return r;
+    return measure_concat_gpu(ctx, op, gpu_inputs, cpu_r.value());
 }
 
 // 统一的打印 + 断言（只传不回；用例体内使用）
@@ -514,6 +564,56 @@ DEBUG_TEST_F(gpu_concat_layout_fixture, concat_all_gpu_suffix1_matches_cpu) {
 }
 
 // ------------------------------------------------------------------------------
+// 用例 B4（P1 修复轮 I2）：**3 输入**全 GPU 拼接 —— 生产同形覆盖
+//
+// 背景：用例 A/B1/B2/B3 全是 **2 输入**，而生产链上的 concat 是 3 输入
+// （`test_gpu_c2f.cpp:1764-1772` 的 `cat1 = concat(c1, c2, input)`）。宿主的
+// `dim_sizes` 收集与核内的 `cum` 累加都是**多输入循环**，`i ≥ 2` 的路径
+// （`cum` 二次累加 / 第三段 c 区间）此前在 GPU 侧零覆盖。
+//
+// 形状：in0 [2,2,3,3] + in1 [2,3,3,3] + in2 [2,4,3,3]、dim=1
+//   ⇒ prefix=2、suffix=9、dim_sizes=[2,3,4]、total_dim=9、total_elems=2*9*9=162
+//   既跨 i≥2（第三段 c∈[5,9)），又跨 prefix>1（p=1 段）—— 两者同时压到内核上。
+// 期望值可直读（make_ramp：data[i] = base + i）：
+//   [p=0] out[0]=0(i0,c=0,s=0) out[17]=17(i0,c=1 末) out[18]=1000(i1 首)
+//         out[44]=1026(i1,c=4 末) out[45]=2000(i2 首) out[80]=2035(i2,c=8 末)
+//   [p=1] out[81]=18(i0 第 2 个 p 段首) out[99]=1027(i1) out[126]=2036(i2 首)
+//         out[161]=2071(i2 末元素)
+// ------------------------------------------------------------------------------
+DEBUG_TEST_F(gpu_concat_layout_fixture, concat_all_gpu_3inputs_prefix_gt_1_dim1_matches_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+
+    auto in0 = make_ramp({2, 2, 3, 3}, 0.0f);      // 0..35
+    auto in1 = make_ramp({2, 3, 3, 3}, 1000.0f);   // 1000..1053
+    auto in2 = make_ramp({2, 4, 3, 3}, 2000.0f);   // 2000..2071
+
+    auto r = run_concat_all_gpu(ctx, 1, {in0, in1, in2});
+    CONCAT_ALL_GPU_PRINT("[B4] concat_all_gpu [2,2,3,3]+[2,3,3,3]+[2,4,3,3] dim=1 (3 输入,prefix=2)",
+                         r, 162);
+
+    if (r.download_ok && r.gpu_values.size() == 162) {
+        DEBUG_EXPECT_EQ(0.0f, r.gpu_values[0]);        // p=0,i=0 段首
+        DEBUG_EXPECT_EQ(17.0f, r.gpu_values[17]);      // p=0,i=0 段末（c=1）
+        DEBUG_EXPECT_EQ(1000.0f, r.gpu_values[18]);    // p=0,i=1 段首
+        DEBUG_EXPECT_EQ(1026.0f, r.gpu_values[44]);    // p=0,i=1 段末（c=4）
+        DEBUG_EXPECT_EQ(2000.0f, r.gpu_values[45]);    // p=0,i=2 段首 ← cum 二次累加
+        DEBUG_EXPECT_EQ(2035.0f, r.gpu_values[80]);    // p=0,i=2 段末（c=8）
+        DEBUG_EXPECT_EQ(18.0f, r.gpu_values[81]);      // p=1 段首
+        DEBUG_EXPECT_EQ(1027.0f, r.gpu_values[99]);    // p=1,i=1 段首
+        DEBUG_EXPECT_EQ(2036.0f, r.gpu_values[126]);   // p=1,i=2 段首
+        DEBUG_EXPECT_EQ(2071.0f, r.gpu_values[161]);   // 末元素
+    } else {
+        DEBUG_EXPECT_TRUE(false);  // 未能取到输出样本 ⇒ 用例必须红（不得空转绿）
+    }
+}
+
+// ------------------------------------------------------------------------------
 // DX12/HLSL 侧：与用例 A 同形（[1,4,6,6] × 2、dim=1、prefix=1）
 // ------------------------------------------------------------------------------
 DEBUG_TEST_F(gpu_concat_layout_dx12_fixture, concat_all_gpu_dim1_prefix1_matches_cpu_hlsl) {
@@ -547,6 +647,118 @@ DEBUG_TEST_F(gpu_concat_layout_dx12_fixture, concat_all_gpu_prefix_gt_1_dim1_mat
 
     auto r = run_concat_all_gpu(ctx, 1, {in0, in1});
     CONCAT_ALL_GPU_PRINT("[DX12-B1] concat_all_gpu [2,4,6,6]x2 dim=1 (HLSL, prefix=2)", r, 576);
+}
+
+// ------------------------------------------------------------------------------
+// DX12/HLSL 侧（P1 修复轮 I2）：与用例 B4 同形的 **3 输入** 全 GPU 拼接
+// ------------------------------------------------------------------------------
+DEBUG_TEST_F(gpu_concat_layout_dx12_fixture, concat_all_gpu_3inputs_prefix_gt_1_dim1_matches_cpu_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用（无法验证 HLSL 分支，如实声明 SKIP）" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    auto in0 = make_ramp({2, 2, 3, 3}, 0.0f);
+    auto in1 = make_ramp({2, 3, 3, 3}, 1000.0f);
+    auto in2 = make_ramp({2, 4, 3, 3}, 2000.0f);
+
+    auto r = run_concat_all_gpu(ctx, 1, {in0, in1, in2});
+    CONCAT_ALL_GPU_PRINT("[DX12-B4] concat_all_gpu 3 输入 dim=1 (HLSL, prefix=2)", r, 162);
+}
+
+// ------------------------------------------------------------------------------
+// M3（P1 修复轮）：输入缺 shape/host 元数据时**不得静默丢弃**
+//
+// 复现形态（无需改被测代码即可构造，全部走公开 API）：
+//   输入 0 = 正常 GPU 张量（有 buffer + shape）
+//   输入 1 = 「裸」GPU 张量：只 `set_buffer(buf, count)`（缓冲里确有数据），
+//            但 **既无 shape 也无 host 镜像** —— 即上游只 set_buffer 包装既有缓冲的形态
+//            （`GpuTensor::has_shape() == false`、`has_host() == false`）。
+// 旧实现（`concat_operator.cpp` 的 `all_gpu = false; break;`，该赋值此后无读取）在 i≥1
+// 遇到该形态时只 break：
+//   dim_sizes 短一截 ⇒ 缺失槽位在 push constant 打包处补 0 ⇒ 该输入的整段数据被
+//   **静默丢弃**（算子仍返回 success、输出仍在 GPU、total_dim/total_elems/输出 shape
+//   三者自洽 ⇒ 既不回退也不报错）。
+// 现契约：能反推维长（元素数 = prefix*dim*suffix 整除）⇒ 正确拼接并**保持 GPU 路径**；
+//   元素数不可用/不自洽 ⇒ 与「非全 GPU」同归口走 CPU 回退（那里会被 CPU 前向的形状
+//   校验响亮拒绝）。**任何情况下都不得返回「丢了输入却看起来成功」的结果。**
+//
+// 阶段 a：元素数与模型自洽（144 = 36*4）⇒ 期望「完整长度 + 数值正确」的前后翻转证据
+// 阶段 b：元素数与模型不自洽（145 非 36 的整数倍）⇒ 期望响亮失败（或完整正确结果）
+// ------------------------------------------------------------------------------
+DEBUG_TEST_F(gpu_concat_layout_fixture, concat_all_gpu_missing_metadata_not_silently_dropped) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    auto in0 = make_ramp({1, 4, 6, 6}, 0.0f);      // 0..143
+    auto in1 = make_ramp({1, 4, 6, 6}, 1000.0f);   // 1000..1143
+
+    operators::ConcatOperator op(1);
+    auto cpu_r = op.forward_multi({in0, in1});
+    DEBUG_EXPECT_TRUE(cpu_r.ok());
+    const size_t n_ref = cpu_r.value().size();     // 288
+
+    // 输入 0：正常张量（有 shape，数据上传到 GPU）
+    gpu::GpuTensor g0;
+    DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(g0, in0.size(), LayoutKind::image));
+    g0.set_host(in0.values(), LayoutKind::image);
+    g0.set_shape(in0.shape());
+    DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(g0));
+
+    // 把 in1 的数据上传进缓冲后，再用「裸视图」包一层：只带缓冲 + 元素计数
+    auto make_bare = [&](size_t element_count) -> gpu::GpuTensor {
+        gpu::GpuTensor full;
+        if (!ctx.allocate_gpu_tensor(full, in1.size(), LayoutKind::image)) return gpu::GpuTensor{};
+        full.set_host(in1.values(), LayoutKind::image);
+        full.set_shape(in1.shape());
+        if (!ctx.upload_to_gpu(full)) return gpu::GpuTensor{};
+        gpu::GpuTensor bare;
+        bare.set_buffer(full.buffer(), element_count, LayoutKind::image);  // 刻意不设 shape/host
+        return bare;
+    };
+
+    // ── 阶段 a：自洽元素数（144） ──
+    auto bare_a = make_bare(in1.size());
+    DEBUG_EXPECT_TRUE(bare_a.has_gpu_buffer());
+    DEBUG_EXPECT_TRUE(!bare_a.has_shape());          // 形态前提：无 shape
+    DEBUG_EXPECT_TRUE(!bare_a.has_host());           // 形态前提：无 host 镜像
+    DEBUG_EXPECT_EQ(in1.size(), bare_a.element_count());
+
+    auto r_a = measure_concat_gpu(ctx, op,
+        {gpu::ComputeInput::from_gpu(g0, LayoutKind::image),
+         gpu::ComputeInput::from_gpu(bare_a, LayoutKind::image)},
+        cpu_r.value());
+    std::cout << "[M3a] bare(自洽 count=" << in1.size() << ")"
+              << ": ok=" << r_a.gpu_ok << " took_shader=" << r_a.took_shader_path
+              << " n_gpu=" << r_a.n_gpu << " n_ref=" << n_ref
+              << " max_diff=" << r_a.max_diff << " msg=[" << r_a.message << "]" << std::endl;
+    // 修前签名：success + took_shader=1 + n_gpu = 144（= in0 的元素数，in1 被整段丢弃）
+    // ⇒ 下面的长度断言在修前**必红**（反例取证）；修后应完整（288）且 max_diff≈0
+    DEBUG_EXPECT_EQ(n_ref, r_a.n_gpu);
+    DEBUG_EXPECT_TRUE(r_a.max_diff < k_diff_threshold);
+
+    // ── 阶段 b：不自洽元素数（145，非 prefix*suffix=36 的整数倍） ──
+    auto bare_b = make_bare(in1.size() + 1);
+    DEBUG_EXPECT_TRUE(bare_b.has_gpu_buffer());
+    DEBUG_EXPECT_TRUE(!bare_b.has_shape());
+
+    auto r_b = measure_concat_gpu(ctx, op,
+        {gpu::ComputeInput::from_gpu(g0, LayoutKind::image),
+         gpu::ComputeInput::from_gpu(bare_b, LayoutKind::image)},
+        cpu_r.value());
+    std::cout << "[M3b] bare(不自洽 count=" << (in1.size() + 1) << ")"
+              << ": ok=" << r_b.gpu_ok << " took_shader=" << r_b.took_shader_path
+              << " n_gpu=" << r_b.n_gpu << " n_ref=" << n_ref
+              << " max_diff=" << r_b.max_diff << " msg=[" << r_b.message << "]" << std::endl;
+    // 不得静默丢弃：要么响亮失败（带明确原因），要么产出完整且正确的结果
+    DEBUG_EXPECT_TRUE(!r_b.gpu_ok || (r_b.n_gpu == n_ref && r_b.max_diff < k_diff_threshold));
+    DEBUG_EXPECT_TRUE(r_b.gpu_ok || !r_b.message.empty());   // 失败必须带原因（不得无声）
 }
 
 // ==============================================================================
