@@ -53,11 +53,18 @@ private:
     void parse_sse_line(const std::string& line, sse_event& current,
                         sse_event_callback& callback);
 
+    /**
+     * 将原始 socket 字节流按 chunked 编码解码后追加到 read_buf_
+     * 用于响应头检测到 Transfer-Encoding: chunked 时的透明解码
+     */
+    void decode_chunked_append(const uint8_t* data, size_t len);
+
     std::string read_buf_;
     size_t read_pos_ = 0;
     bool chunked_mode_ = false;
     size_t current_chunk_size_ = 0;
     bool stream_done_ = false;
+    std::string chunk_header_buf_;   ///< chunked 编码：累积不完整的 chunk size 行
 };
 
 } // namespace network::http

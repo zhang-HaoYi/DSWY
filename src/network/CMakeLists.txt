@@ -24,6 +24,7 @@ mylib_add_library(
         core/auth_handler.cpp
         core/http_exception.cpp
         core/http_connection.cpp
+        core/http_sse_stream.cpp
         core/ssl_context.cpp
         core/multicast_discovery.cpp
         api/http_client.cpp
