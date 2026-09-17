@@ -2,14 +2,26 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.27
-**更新日期**: 2026-09-16
+**版本**: 1.14.28
+**更新日期**: 2026-09-17
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.27）。
+
+### 灵枢 · AI 桌面助手示例（2026-09-17）
+
+新增 `examples/灵枢` —— 使用 WindowUI 控件层复刻 `code.html` 设计稿的聊天类桌面应用骨架：
+
+- **五视图**：对话 / 任务（含工作区三页）/ Claw / 技能市场 / 知识库，顶部导航切换，空列表占位
+- **API 接口层**：`include/ling_shu/api.h` 定义 chat/task/claw/skill/kb 五个服务接口 + stub 占位，【AI 接入点】标注后续接入推理服务的数据入口
+- **自定义主题**：「灵枢 Light」米色暖调（accent #BF8B5E），注册为 WindowUI 全局主题
+- **库修复**：scene 鼠标按下时释放非命中控件焦点（修复 text_input 失焦高亮不退出）
+- **构建**：`cmake --build build --target example_ling_shu`，输出 `build/bin/<配置>/灵枢/`
+
+详见 [examples/灵枢/README.md](examples/灵枢/README.md)。
 
 ### 神经网络分支架构审查 + 下一步路线图（2026-09-15）
 

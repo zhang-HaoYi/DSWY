@@ -2,8 +2,18 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.27
-**更新日期**: 2026-09-16
+**最新版本**: 1.14.28
+**更新日期**: 2026-09-17
+
+---
+
+## [1.14.28] - 2026-09-17
+
+### ✨ 新增 examples/灵枢 · AI 桌面助手示例 + 修复 scene 焦点释放缺失
+
+- **灵枢示例**（`examples/灵枢`）：WindowUI 控件层复刻 `code.html` 设计稿（软件名纠正为「灵枢」，设计稿 MiMo Studio 为误写）。五视图（对话/任务/Claw/技能/知识库）+ 顶部导航 + 自绘标题栏；自定义「灵枢 Light」米色主题注册为全局主题；数据全部经 `ling_shu::api.h` 五个服务接口（stub 占位），【AI 接入点】标注推理接入位置；CMake 输出 `build/bin/<配置>/灵枢/` 并复制示例 res 与 MSVC 运行时
+- **库修复**（`include/UI/Window/scene.h`）：`handle_event` 在 `mouse_button_down` 时对未命中的聚焦控件调用 `set_focused(false)` —— 此前仅 TAB 导航会失焦，导致 text_input 点击其它控件后焦点高亮永不退出
+- **踩坑记录**：① `scene::on_enter()` 忘记调用 → 场景 inactive → 窗口空白（window_ui 手册已有记载，本次实战再次验证）；② `color::transparent()` 作按钮 normal_bg 会被回退为主题强调色，表现为控件空闲"黄色高亮"，应使用具体颜色
 
 ---
 

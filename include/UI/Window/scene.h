@@ -273,6 +273,27 @@ public:
         // Phase 4: 标题栏优先处理（含边缘缩放）
         if (m_titlebar && m_titlebar->handle_event(e)) return true;
 
+        // 焦点释放：鼠标按下时，若命中点不在当前焦点控件上，先释放焦点。
+        // （text_input 等自聚焦控件在自身 on_mouse_down 中重新获得焦点；
+        //   若无此步骤，点击其它控件/空白处后旧输入框焦点高亮永不退出。）
+        if (e.type == ui_event_type::mouse_button_down) {
+            if (auto* m = e.mouse()) {
+                for (auto& model : controls_) {
+                    if (!model) continue;
+                    auto* root = model->get_control();
+                    if (!root) continue;
+                    root->for_each_child([&](control::control_base* c, int) {
+                        if (c->is_focused() && c->is_focusable() && !c->hit_test(m->x, m->y)) {
+                            c->set_focused(false);
+                        }
+                    });
+                    if (root->is_focused() && root->is_focusable() && !root->hit_test(m->x, m->y)) {
+                        root->set_focused(false);
+                    }
+                }
+            }
+        }
+
         // P3-4: TAB 焦点导航
         if (e.type == ui_event_type::key_down) {
             if (auto* kd = e.key(); kd && kd->key_code == static_cast<int>(ui_key_code::tab)) {

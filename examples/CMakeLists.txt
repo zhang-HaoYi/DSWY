@@ -13,5 +13,8 @@ add_subdirectory(my-cloud)
 # 大庚剑阵 —— WindowUI(SDL2) 复刻 three.js 飞剑粒子群动画
 add_subdirectory(大庚剑阵)
 
+# 灵枢 —— AI 桌面助手示例（WindowUI 控件层复刻 code.html，stub API 留 AI 接入点）
+add_subdirectory(灵枢)
+
 # yolov8_train —— YOLOv8 交互式训练配置和启动程序
 add_subdirectory(yolov8_demo)
