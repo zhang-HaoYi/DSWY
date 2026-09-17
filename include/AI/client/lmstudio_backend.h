@@ -45,7 +45,7 @@ private:
     // GET  /v1/load            — 查询加载状态
     // POST /v1/chat/completions — 聊天 (继承自 openai_client)
 
-    nlohmann::json list_models();
+    nlohmann::json list_models_json();
     nlohmann::json load_model(const std::string& model, int gpu_layers = 0);
     nlohmann::json unload_model();
     nlohmann::json get_load_status();

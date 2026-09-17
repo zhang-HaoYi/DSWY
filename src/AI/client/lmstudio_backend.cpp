@@ -52,7 +52,7 @@ nlohmann::json lmstudio_client::extended_call(
     std::string_view method,
     const nlohmann::json& params)
 {
-    if (method == "list_models")       return list_models();
+    if (method == "list_models")       return list_models_json();
     if (method == "load_model")        return load_model(
         params.value("model", ""),
         params.value("gpu_layers", 0));
@@ -66,7 +66,7 @@ nlohmann::json lmstudio_client::extended_call(
 
 // ========== 模型管理 ==========
 
-nlohmann::json lmstudio_client::list_models()
+nlohmann::json lmstudio_client::list_models_json()
 {
     // GET /v1/models — LM Studio 返回可用模型列表
     return m_http->get("/v1/models");
