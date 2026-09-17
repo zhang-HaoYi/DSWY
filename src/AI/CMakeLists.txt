@@ -32,16 +32,5 @@ if(nlohmann_json_FOUND)
     target_link_libraries(mylib_ai_client PUBLIC nlohmann_json::nlohmann_json)
 endif()
 
-find_package(httplib QUIET REQUIRED)
-if(httplib_FOUND)
-    target_link_libraries(mylib_ai_client PUBLIC httplib::httplib)
-endif()
-
-find_package(OpenSSL QUIET REQUIRED)
-if(OpenSSL_FOUND)
-    target_compile_definitions(mylib_ai_client PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
-    target_link_libraries(mylib_ai_client PUBLIC OpenSSL::SSL OpenSSL::Crypto)
-    mylib_log_status("AI客户端模块: OpenSSL已找到，HTTPS支持已启用")
-else()
-    message(FATAL_ERROR "AI客户端模块: OpenSSL未找到！llm_http_client 强制要求 HTTPS (CPPHTTPLIB_OPENSSL_SUPPORT)")
-endif()
+# httplib 和 OpenSSL 已移除 — HTTP 传输改用项目 network 库 (mylib_network)
+# network 模块已在 DEPENDS 中声明，自动链接

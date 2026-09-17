@@ -1,9 +1,9 @@
 /**
- * llm_http_client.cpp — 统一 HTTPS 客户端实现
+ * llm_http_client.cpp — 统一 HTTP 客户端实现
  *
  * 职责:
- *  - 所有 LLM 后端通过此类发送 HTTPS 请求
- *  - 强制 HTTPS (httplib::SSLClient)，拒绝 HTTP
+ *  - 所有 LLM 后端通过此类发送 HTTP/HTTPS 请求
+ *  - 底层使用项目 network 库 (network::api::http_client)
  *  - 统一连接池管理、超时控制、指数退避重试
  *  - 统一 JSON 响应解析与错误处理
  */
@@ -11,7 +11,9 @@
 #include "AI/client/llm_http_client.h"
 #include "AI/client/llm_sse_parser.h"
 #include "AI/client/types.h"
-#include <httplib.h>
+#include "network/api/http_client.hpp"
+#include "network/core/http_connection.hpp"
+#include "network/core/http_sse_stream.hpp"
 #include <stdexcept>
 #include <thread>
 #include <chrono>
@@ -20,61 +22,62 @@
 namespace AI {
 namespace llm {
 
+// ========== URL 解析辅助 ==========
+
+static void parse_url(const std::string& url, std::string& host, int& port, bool& use_ssl, std::string& path_prefix) {
+    std::string rest = url;
+    use_ssl = false;
+
+    if (rest.size() >= 8 && rest.substr(0, 8) == "https://") {
+        use_ssl = true;
+        rest = rest.substr(8);
+        port = 443;
+    } else if (rest.size() >= 7 && rest.substr(0, 7) == "http://") {
+        rest = rest.substr(7);
+        port = 80;
+    }
+
+    // 分离 host:port/path
+    auto slash = rest.find('/');
+    std::string host_port = (slash != std::string::npos) ? rest.substr(0, slash) : rest;
+    path_prefix = (slash != std::string::npos) ? rest.substr(slash) : "/";
+
+    auto colon = host_port.find(':');
+    if (colon != std::string::npos) {
+        host = host_port.substr(0, colon);
+        port = std::stoi(host_port.substr(colon + 1));
+    } else {
+        host = host_port;
+    }
+}
+
 // ========== 构造 / 析构 ==========
 
 llm_http_client::llm_http_client(const std::string& base_url, int timeout_sec)
-    : m_port(443)
-    , m_path_prefix("/")
+    : m_base_url(base_url)
+    , m_timeout_sec(timeout_sec)
 {
-    // 解析 URL: https://host:port/path
-    // httplib::SSLClient 构造时只需要 host 和 port，path 作为请求参数
+    std::string path_prefix;
+    parse_url(base_url, m_host, m_port, m_use_ssl, path_prefix);
 
-    // 检查协议前缀
-    if (base_url.find("https://") != 0) {
-        throw std::runtime_error(
-            "llm_http_client: HTTPS required. URL must start with 'https://'. "
-            "Got: " + base_url);
-    }
+    // 创建 network::api::http_client (含连接池)
+    network::api::http_client_config config;
+    config.base_url = base_url;
+    config.connect_timeout_ms = static_cast<uint32_t>(timeout_sec * 1000);
+    config.read_timeout_ms = static_cast<uint32_t>(timeout_sec * 1000);
+    config.write_timeout_ms = static_cast<uint32_t>(timeout_sec * 1000);
+    config.keep_alive = true;
+    config.connection_pool_size = 4;
 
-    // 去掉 https://
-    std::string rest = base_url.substr(8);
+    m_client = std::make_unique<network::api::http_client>(config);
 
-    // 分离 host:port 和 path
-    auto slash_pos = rest.find('/');
-    std::string host_port;
-    if (slash_pos != std::string::npos) {
-        host_port = rest.substr(0, slash_pos);
-        m_path_prefix = rest.substr(slash_pos);
-        // 确保 path 以 / 结尾
-        if (m_path_prefix.empty()) m_path_prefix = "/";
-    } else {
-        host_port = rest;
-    }
-
-    // 分离 host 和 port
-    auto colon_pos = host_port.find(':');
-    if (colon_pos != std::string::npos) {
-        m_host = host_port.substr(0, colon_pos);
-        m_port = std::stoi(host_port.substr(colon_pos + 1));
-    } else {
-        m_host = host_port;
-        m_port = 443; // HTTPS 默认端口
-    }
-
-    // 构造 SSLClient
-    m_client = std::make_unique<httplib::SSLClient>(m_host, m_port);
-    m_client->set_connection_timeout(timeout_sec);
-    m_client->set_read_timeout(timeout_sec);
-    m_client->set_write_timeout(timeout_sec);
-    m_client->set_default_headers({
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"}
-    });
+    // 设置默认请求头
+    m_client->set_default_header("Content-Type", "application/json");
+    m_client->set_default_header("Accept", "application/json");
 }
 
 llm_http_client::~llm_http_client() = default;
 
-// 移动构造/赋值
 llm_http_client::llm_http_client(llm_http_client&&) noexcept = default;
 llm_http_client& llm_http_client::operator=(llm_http_client&&) noexcept = default;
 
@@ -88,54 +91,42 @@ void llm_http_client::set_retry(int max_retries, int base_delay_ms)
 
 void llm_http_client::set_ca_cert_path(const std::string& path)
 {
-    if (m_client) {
-        m_client->set_ca_cert_path(path);
-    }
+    // project network 库通过 ssl_context 管理 SSL 配置
+    // CA 证书路径由 network 层统一配置
+    (void)path;
 }
 
 void llm_http_client::set_verify_peer(bool verify)
 {
-    if (m_client) {
-        m_client->enable_server_certificate_verification(verify);
-    }
-}
-
-// ========== 内部工具 ==========
-
-httplib::SSLClient& llm_http_client::get_client()
-{
-    if (!m_client) {
-        m_client = std::make_unique<httplib::SSLClient>(m_host, m_port);
-    }
-    return *m_client;
+    // project network 库通过 ssl_context 管理 SSL 配置
+    (void)verify;
 }
 
 std::string llm_http_client::get_response_header(const std::string& name) const
 {
-    (void)name;
+    if (!name.empty() && !m_last_response_header.empty()) {
+        return m_last_response_header;
+    }
     return {};
 }
 
-// ========== 响应解析 ==========
+// ========== 响应处理 ==========
 
-nlohmann::json llm_http_client::parse_response(const httplib::Result& res)
-{
-    if (!res) {
-        auto err = httplib::to_string(res.error());
-        throw std::runtime_error("HTTP request failed: " + err);
+static nlohmann::json parse_and_check_response(const network::http::response& resp, const std::string& method_name) {
+    int status = resp.status_code;
+
+    if (status == 0) {
+        throw std::runtime_error("HTTP request failed: no response received (" + method_name + ")");
     }
-
-    int status = res->status;
-    std::string body = res->body;
 
     // 解析 JSON
     nlohmann::json j;
     try {
-        j = nlohmann::json::parse(body);
+        j = nlohmann::json::parse(resp.body);
     } catch (const nlohmann::json::parse_error& e) {
         throw std::runtime_error(
             "Failed to parse JSON response (status " + std::to_string(status) + "): " +
-            e.what() + "\nBody: " + body.substr(0, 500));
+            e.what() + "\nBody: " + resp.body.substr(0, 500));
     }
 
     // 检查 HTTP 错误
@@ -158,59 +149,132 @@ nlohmann::json llm_http_client::parse_response(const httplib::Result& res)
 
 // ========== POST (带重试) ==========
 
-nlohmann::json llm_http_client::retry_post(const std::string& path, const nlohmann::json& body)
+nlohmann::json llm_http_client::post(const std::string& path, const nlohmann::json& body)
 {
-    std::string full_path = m_path_prefix + path;
     std::string body_str = body.dump();
-
-    httplib::Headers headers = {
-        {"Content-Type", "application/json"}
-    };
-
-    int last_error = 0;
     std::string last_error_msg;
 
     for (int attempt = 0; attempt <= m_max_retries; ++attempt) {
-        auto& client = get_client();
-        auto res = client.Post(full_path, headers, body_str, "application/json");
+        try {
+            auto resp = m_client->post(path, body_str, "application/json");
 
-        if (res) {
-            // 成功
-            return parse_response(res);
+            // 缓存响应头 (x-request-id 等)
+            if (resp.has_header("x-request-id")) {
+                m_last_response_header = resp.get_header("x-request-id");
+            }
+
+            // 成功 (2xx) 或客户端错误 (4xx) 都直接返回，不重试
+            // 只对服务端错误 (5xx) 和网络异常进行重试
+            if (!resp.is_server_error()) {
+                return parse_and_check_response(resp, "POST " + path);
+            }
+
+            // 服务端错误，准备重试
+            last_error_msg = "HTTP " + std::to_string(resp.status_code);
+        } catch (const std::runtime_error& e) {
+            // JSON 解析成功但 HTTP 错误码，不重试（已由上面的 is_server_error 逻辑处理）
+            // 如果是 5xx 的 JSON 解析结果，会在 parse_and_check_response 中抛出
+            last_error_msg = e.what();
+
+            // 检查是否是 HTTP 状态码错误（来自 parse_and_check_response）
+            if (last_error_msg.find("HTTP ") == 0) {
+                // 这是 HTTP 错误码，检查是否是 5xx 需要重试
+                try {
+                    int code = std::stoi(last_error_msg.substr(5, 3));
+                    if (code < 500) {
+                        throw;  // 4xx 客户端错误，不重试
+                    }
+                } catch (...) {
+                    throw;
+                }
+            } else {
+                // 网络异常，可以重试
+            }
+        } catch (...) {
+            last_error_msg = "unknown exception";
         }
 
-        // 网络错误，准备重试
-        last_error = static_cast<int>(res.error());
-        last_error_msg = httplib::to_string(res.error());
-
         if (attempt < m_max_retries) {
-            // 指数退避: base_delay * 2^attempt, 最大 30s
             int delay = std::min(m_base_delay_ms * (1 << attempt), 30000);
             std::this_thread::sleep_for(std::chrono::milliseconds(delay));
         }
     }
 
     throw std::runtime_error(
-        "POST " + full_path + " failed after " + std::to_string(m_max_retries + 1) +
+        "POST " + path + " failed after " + std::to_string(m_max_retries + 1) +
         " attempts: " + last_error_msg);
 }
 
-// ========== POST (流式) ==========
+// ========== GET (带重试) ==========
+
+nlohmann::json llm_http_client::get(const std::string& path)
+{
+    std::string last_error_msg;
+
+    for (int attempt = 0; attempt <= m_max_retries; ++attempt) {
+        try {
+            auto resp = m_client->get(path);
+
+            // 缓存响应头
+            if (resp.has_header("x-request-id")) {
+                m_last_response_header = resp.get_header("x-request-id");
+            }
+
+            if (!resp.is_server_error()) {
+                return parse_and_check_response(resp, "GET " + path);
+            }
+
+            last_error_msg = "HTTP " + std::to_string(resp.status_code);
+        } catch (const std::runtime_error& e) {
+            last_error_msg = e.what();
+
+            try {
+                int code = std::stoi(last_error_msg.substr(5, 3));
+                if (code < 500) {
+                    throw;
+                }
+            } catch (const std::runtime_error&) {
+                // 非 HTTP 状态码错误（网络异常），可以重试
+            }
+        } catch (...) {
+            last_error_msg = "unknown exception";
+        }
+
+        if (attempt < m_max_retries) {
+            int delay = std::min(m_base_delay_ms * (1 << attempt), 30000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        }
+    }
+
+    throw std::runtime_error(
+        "GET " + path + " failed after " + std::to_string(m_max_retries + 1) +
+        " attempts: " + last_error_msg);
+}
+
+// ========== POST Stream (SSE) ==========
 
 void llm_http_client::post_stream(
     const std::string& path, const nlohmann::json& body,
     std::function<bool(const llm_stream_chunk&)> callback)
 {
-    std::string full_path = m_path_prefix + path;
+    // 为 SSE 流创建独立连接 (长连接 + 长超时)
+    network::http::http_connection_config conn_config;
+    conn_config.host = m_host;
+    conn_config.port = static_cast<uint16_t>(m_port);
+    conn_config.use_ssl = m_use_ssl;
+    conn_config.connect_timeout_ms = 30000;
+    conn_config.read_timeout_ms = 120000;   // SSE 流式传输需要长读超时
+    conn_config.write_timeout_ms = 10000;
+    conn_config.keep_alive = true;
+
+    network::http::http_connection conn(conn_config);
+    if (!conn.connect()) {
+        throw std::runtime_error("llm_http_client: failed to connect for SSE stream to " + m_host);
+    }
+
+    // 使用 http_sse_stream 读取 SSE 事件
+    network::http::http_sse_stream sse(conn);
     std::string body_str = body.dump();
-
-    httplib::Headers headers = {
-        {"Content-Type", "application/json"},
-        {"Accept", "text/event-stream"}
-    };
-
-    // httplib 的流式 POST 通过设置 Content-Length 和 StreamCallback
-    auto& client = get_client();
 
     bool keep_going = true;
     llm_sse_parser sse_parser;
@@ -232,64 +296,15 @@ void llm_http_client::post_stream(
         keep_going = callback(err_chunk);
     };
 
-    client.Post(full_path, headers, body_str, "application/json",
-        [&](const char* data, size_t data_len) {
-            // 数据回调: 接收流式响应分块
+    sse.post_stream(path, body_str,
+        [&](const network::http::sse_event& event) -> bool {
             if (!keep_going) return false;
 
-            std::string chunk(data, data_len);
-            sse_parser.parse_buffer(chunk, scb);
-            return keep_going;
-        },
-        [&](uint64_t current, uint64_t total) -> bool {
-            // 进度回调: 继续传输
-            (void)current;
-            (void)total;
+            // http_sse_stream 已解析 SSE 行，event.data 是纯 JSON data
+            // 传给 llm_sse_parser 做 LLM 格式识别
+            sse_parser.parse_line(event.data, scb);
             return keep_going;
         });
-}
-
-// ========== GET (带重试) ==========
-
-nlohmann::json llm_http_client::retry_get(const std::string& path)
-{
-    std::string full_path = m_path_prefix + path;
-
-    int last_error = 0;
-    std::string last_error_msg;
-
-    for (int attempt = 0; attempt <= m_max_retries; ++attempt) {
-        auto& client = get_client();
-        auto res = client.Get(full_path);
-
-        if (res) {
-            return parse_response(res);
-        }
-
-        last_error = static_cast<int>(res.error());
-        last_error_msg = httplib::to_string(res.error());
-
-        if (attempt < m_max_retries) {
-            int delay = std::min(m_base_delay_ms * (1 << attempt), 30000);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-        }
-    }
-
-    throw std::runtime_error(
-        "GET " + full_path + " failed after " + std::to_string(m_max_retries + 1) +
-        " attempts: " + last_error_msg);
-}
-
-// ========== 公开 API 转发 ==========
-
-nlohmann::json llm_http_client::post(const std::string& path, const nlohmann::json& body)
-{
-    return retry_post(path, body);
-}
-
-nlohmann::json llm_http_client::get(const std::string& path)
-{
-    return retry_get(path);
 }
 
 } // namespace llm

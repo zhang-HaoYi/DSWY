@@ -5,34 +5,24 @@
 #include <functional>
 #include <nlohmann/json.hpp>
 
-// 强制 HTTPS: 编译时检查 OpenSSL 支持
-#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
-#error "llm_http_client requires HTTPS (CPPHTTPLIB_OPENSSL_SUPPORT). Install OpenSSL and rebuild httplib."
-#endif
-
-namespace httplib {
-class SSLClient;
-struct Result;
-}
+// 前向声明: 项目 network 库
+namespace network::api { class http_client; }
+namespace network::http { class http_connection; }
 
 namespace AI {
 namespace llm {
 
 struct llm_stream_chunk;
 
-// ========== 统一 HTTPS 客户端 ==========
-// 所有后端通过此类发送请求，确保:
-// - 始终使用 SSLClient (禁止 HTTP)
-// - 统一连接池管理
-// - 指数退避重试
-// - 统一超时/SSL 配置
+// ========== 统一 HTTP 客户端 ==========
+// 底层使用项目 network 库 (network::api::http_client)
+// 提供: post (JSON) / get (JSON) / post_stream (SSE)
 
 class llm_http_client {
 public:
     explicit llm_http_client(const std::string& base_url, int timeout_sec = 60);
     ~llm_http_client();
 
-    // 禁止拷贝
     llm_http_client(const llm_http_client&) = delete;
     llm_http_client& operator=(const llm_http_client&) = delete;
     llm_http_client(llm_http_client&&) noexcept;
@@ -60,23 +50,15 @@ public:
     std::string get_response_header(const std::string& name) const;
 
 private:
-    std::unique_ptr<httplib::SSLClient> m_client;
-    std::string m_host;
-    int m_port;
-    std::string m_path_prefix;
+    std::unique_ptr<network::api::http_client> m_client;
+    std::string m_base_url;      // e.g. "https://api.openai.com"
+    std::string m_host;          // 提取的主机名
+    int m_port;                  // 提取的端口
+    bool m_use_ssl;              // URL scheme 决定
+    int m_timeout_sec;           // 超时秒数 (供 SSE 连接复用)
     int m_max_retries = 3;
     int m_base_delay_ms = 1000;
-
-    // 构造 SSLClient (支持连接池 + 复用)
-    void init_client();
-    httplib::SSLClient& get_client();
-
-    // 重试执行
-    nlohmann::json retry_post(const std::string& path, const nlohmann::json& body);
-    nlohmann::json retry_get(const std::string& path);
-
-    // 解析响应
-    nlohmann::json parse_response(const httplib::Result& res);
+    std::string m_last_response_header;
 };
 
 } // namespace llm
