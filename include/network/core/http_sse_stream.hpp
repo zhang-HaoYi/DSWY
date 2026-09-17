@@ -1,20 +1,20 @@
 #pragma once
 
 /**
- * http_sse_stream.h — SSE 流式 POST 扩展
+ * http_sse_stream.hpp — SSE 流式 POST 扩展
  *
  * 基于 http_connection 的 chunked transfer reading + SSE 事件分发
  * 用于 LLM 流式输出等 Server-Sent Events 场景
  */
 
+#include "config.hpp"
 #include "http_connection.hpp"
 #include <string>
 #include <functional>
-#include <nlohmann/json.hpp>
 
 namespace network::http {
 
-struct sse_event {
+struct MYLIB_API sse_event {
     std::string event_type;   // SSE event: 字段 (默认 "message")
     std::string data;         // SSE data: 字段 (可能多行拼接)
     std::string id;           // SSE id: 字段 (可选)
@@ -22,7 +22,7 @@ struct sse_event {
 
 using sse_event_callback = std::function<bool(const sse_event&)>;
 
-class http_sse_stream {
+class MYLIB_API http_sse_stream {
 public:
     explicit http_sse_stream(http_connection& conn);
     ~http_sse_stream() = default;
@@ -33,12 +33,12 @@ public:
     /**
      * 发送 POST 并开始流式读取 SSE
      * @param path 请求路径 (如 "/v1/chat/completions")
-     * @param body JSON 请求体
+     * @param body_str JSON 请求体（已序列化的字符串）
      * @param callback 每条 SSE 事件回调，返回 true 继续，false 中断
      * @return 是否正常完成 (false = 中断或错误)
      */
     bool post_stream(const std::string& path,
-                     const nlohmann::json& body,
+                     const std::string& body_str,
                      sse_event_callback callback);
 
 private:
