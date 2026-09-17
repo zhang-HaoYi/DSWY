@@ -4,6 +4,7 @@
 #include <memory>
 #include <functional>
 #include <nlohmann/json.hpp>
+#include "runtime/memory/memory_token.hpp"
 
 // 前向声明: 项目 network 库
 namespace network::api { class http_client; }
@@ -20,7 +21,8 @@ struct llm_stream_chunk;
 
 class llm_http_client {
 public:
-    explicit llm_http_client(const std::string& base_url, int timeout_sec = 60);
+    explicit llm_http_client(const std::string& base_url, int timeout_sec = 60,
+                             runtime::memory::MemoryToken* parent_token = nullptr);
     ~llm_http_client();
 
     llm_http_client(const llm_http_client&) = delete;
@@ -59,6 +61,7 @@ private:
     int m_max_retries = 3;
     int m_base_delay_ms = 1000;
     std::string m_last_response_header;
+    runtime::memory::MemoryToken m_mem_token;  // HTTP buffer memory budget tracking
 };
 
 } // namespace llm

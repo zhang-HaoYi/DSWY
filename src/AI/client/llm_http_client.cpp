@@ -53,10 +53,17 @@ static void parse_url(const std::string& url, std::string& host, int& port, bool
 
 // ========== 构造 / 析构 ==========
 
-llm_http_client::llm_http_client(const std::string& base_url, int timeout_sec)
+llm_http_client::llm_http_client(const std::string& base_url, int timeout_sec,
+                                 runtime::memory::MemoryToken* parent_token)
     : m_base_url(base_url)
     , m_timeout_sec(timeout_sec)
+    , m_mem_token("llm_http", 4 * 1024 * 1024)  // 4MB default budget
 {
+    // 若提供父令牌，用子令牌替代默认独立令牌（预算从父令牌扣除）
+    if (parent_token) {
+        m_mem_token = parent_token->create_child("llm_http", 4 * 1024 * 1024);
+    }
+
     std::string path_prefix;
     parse_url(base_url, m_host, m_port, m_use_ssl, path_prefix);
 
