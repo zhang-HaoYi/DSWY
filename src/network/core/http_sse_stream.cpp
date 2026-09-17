@@ -106,6 +106,7 @@ bool http_sse_stream::post_stream(
 
     // 4. 读取 SSE 事件流
     sse_event current;
+    current.event_type = "message";  // SSE 规范：无 event 字段时默认为 "message"
     std::string line;
 
     while (read_line(line)) {
@@ -119,6 +120,7 @@ bool http_sse_stream::post_stream(
                 if (!callback(current)) return false;
             }
             current = sse_event{};
+            current.event_type = "message";  // SSE 规范：无 event 字段时默认为 "message"
             continue;
         }
 
@@ -200,8 +202,13 @@ void http_sse_stream::decode_chunked_append(const uint8_t* data, size_t len) {
                     // 空行跳过（某些服务器可能发送空行）
                     if (chunk_header_buf_.empty()) continue;
 
-                    // 解析十六进制 chunk 大小
-                    current_chunk_size_ = std::stoul(chunk_header_buf_, nullptr, 16);
+                    // 解析十六进制 chunk 大小（非十六进制数据导致 stoul 抛异常）
+                    try {
+                        current_chunk_size_ = std::stoul(chunk_header_buf_, nullptr, 16);
+                    } catch (...) {
+                        stream_done_ = true;
+                        return;
+                    }
                     chunk_header_buf_.clear();
 
                     if (current_chunk_size_ == 0) {
