@@ -50,6 +50,9 @@ public:
     nlohmann::json extended_call(std::string_view method,
                                   const nlohmann::json& params) override;
 
+    // —— 模型列表 (Anthropic 无官方 models API) ——
+    std::vector<llm_model_info> list_models() override;
+
     std::string name() const override { return "Anthropic"; }
     bool is_available() const override;
 

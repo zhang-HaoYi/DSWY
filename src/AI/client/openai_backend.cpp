@@ -152,8 +152,14 @@ nlohmann::json openai_client::extended_call(
     const nlohmann::json& params)
 {
     if (method == "list_models") {
-        json resp = m_http->get("/v1/models");
-        return resp;
+        json result = json::array();
+        for (const auto& m : list_models()) {
+            json j;
+            j["id"] = m.id;
+            j["owned_by"] = m.owned_by;
+            result.push_back(j);
+        }
+        return result;
     }
     if (method == "embedding") {
         std::string model = params.value("model", m_model);
@@ -168,6 +174,19 @@ nlohmann::json openai_client::extended_call(
     }
 
     return llm_client::extended_call(method, params);
+}
+
+// ========== 模型列表 ==========
+
+std::vector<llm_model_info> openai_client::list_models() {
+    json resp = m_http->get("/v1/models");
+    std::vector<llm_model_info> models;
+    if (resp.contains("data") && resp["data"].is_array()) {
+        for (const auto& item : resp["data"]) {
+            models.push_back(llm_model_info::from_openai_json(item));
+        }
+    }
+    return models;
 }
 
 // ========== 服务可用性 ==========

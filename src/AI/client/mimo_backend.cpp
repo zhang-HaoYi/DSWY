@@ -112,6 +112,16 @@ nlohmann::json mimo_client::extended_call(
 {
     if (method == "tts") return handle_tts(params);
     if (method == "chat_thinking") return handle_chat_thinking(params);
+    if (method == "list_models") {
+        json result = json::array();
+        for (const auto& m : list_models()) {
+            json j;
+            j["id"] = m.id;
+            j["owned_by"] = m.owned_by;
+            result.push_back(j);
+        }
+        return result;
+    }
     if (method == "embedding") {
         std::string model = params.value("model", m_config.default_model);
         std::vector<std::string> inputs = params["input"].get<std::vector<std::string>>();
@@ -119,6 +129,23 @@ nlohmann::json mimo_client::extended_call(
         return {{"embeddings", emb}};
     }
     return llm_client::extended_call(method, params);
+}
+
+// ========== 模型列表 ==========
+
+std::vector<llm_model_info> mimo_client::list_models() {
+    try {
+        json resp = m_http->get("/v1/models");
+        std::vector<llm_model_info> models;
+        if (resp.contains("data") && resp["data"].is_array()) {
+            for (const auto& item : resp["data"]) {
+                models.push_back(llm_model_info::from_openai_json(item));
+            }
+        }
+        return models;
+    } catch (...) {
+        return {};
+    }
 }
 
 // ========== 服务可用性 ==========

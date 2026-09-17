@@ -114,6 +114,13 @@ nlohmann::json anthropic_client::extended_call(
     return llm_client::extended_call(method, params);
 }
 
+// ========== 模型列表 ==========
+
+std::vector<llm_model_info> anthropic_client::list_models() {
+    // Anthropic 无官方 models API
+    return {};
+}
+
 // ========== 服务可用性 ==========
 
 bool anthropic_client::is_available() const

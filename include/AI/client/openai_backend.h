@@ -55,6 +55,9 @@ public:
     nlohmann::json extended_call(std::string_view method,
                                   const nlohmann::json& params) override;
 
+    // —— 模型列表 ——
+    std::vector<llm_model_info> list_models() override;
+
     // —— 元信息 ——
     std::string name() const override { return "OpenAI"; }
     bool is_available() const override;
