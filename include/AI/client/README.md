@@ -22,7 +22,6 @@
 |--------|----------|----------|----------|----------|--------|--------|-----|----------|
 | OpenAI | `llm_backend_type::_OPENAI` | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ |
 | Anthropic | `llm_backend_type::_ANTHROPIC` | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ |
-| Ollama | `llm_backend_type::_OLLAMA` | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | MiMo | `llm_backend_type::_MIMO` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ## 文件结构
@@ -35,7 +34,6 @@ client/
 ├── types.h             # 核心类型定义
 ├── openai_backend.h    # OpenAI 后端实现
 ├── anthropic_backend.h # Anthropic 后端实现
-├── ollama_backend.h    # Ollama 后端实现
 └── mimo_backend.h      # MiMo 后端实现（小米 AI）
 
 res/
@@ -63,11 +61,6 @@ LLM 模块使用独立的配置文件 `res/llm_config.json`，避免与其他模
             "api_version": "2023-06-01",
             "timeout": 60
         },
-        "ollama": {
-            "host": "localhost",
-            "port": 11434,
-            "timeout": 30
-        },
         "mimo": {
             "api_key": "",
             "base_url": "https://api.xiaomimimo.com",
@@ -84,7 +77,7 @@ LLM 模块使用独立的配置文件 `res/llm_config.json`，避免与其他模
 
 | 环境变量 | 说明 | 示例 |
 |----------|------|------|
-| `LLM_DEFAULT_BACKEND` | 默认后端 | `openai` / `anthropic` / `ollama` / `mimo` |
+| `LLM_DEFAULT_BACKEND` | 默认后端 | `openai` / `anthropic` / `mimo` |
 | `LLM_DEFAULT_MODEL` | 默认模型 | `gpt-4o` |
 | `LLM_API_KEY` | 通用 API 密钥 | `sk-xxx` |
 | `LLM_BASE_URL` | 通用端点 | `https://api.openai.com` |
@@ -95,8 +88,6 @@ LLM 模块使用独立的配置文件 `res/llm_config.json`，避免与其他模
 | `LLM_ANTHROPIC_API_KEY` | Anthropic API 密钥 | `sk-ant-xxx` |
 | `LLM_ANTHROPIC_BASE_URL` | Anthropic 自定义端点 | `https://my-proxy.com` |
 | `LLM_ANTHROPIC_API_VERSION` | Anthropic API 版本 | `2023-06-01` |
-| `LLM_OLLAMA_HOST` | Ollama 主机 | `localhost` |
-| `LLM_OLLAMA_PORT` | Ollama 端口 | `11434` |
 | `LLM_MIMO_API_KEY` | MiMo API 密钥 | `your-mimo-api-key` |
 | `LLM_MIMO_BASE_URL` | MiMo 自定义端点 | `https://api.xiaomimimo.com` |
 | `LLM_MIMO_DEFAULT_MODEL` | MiMo 默认模型 | `mimo-v2.5-pro` |
@@ -118,7 +109,7 @@ using namespace AI::llm;
 auto client = create_llm_client_from_config();
 
 // 指定后端
-auto ollama = create_llm_client_from_config("ollama");
+auto mimo = create_llm_client_from_config("mimo");
 
 // 指定后端和模型
 auto claude = create_llm_client_from_config("anthropic", "claude-3-5-sonnet-20241022");
@@ -257,41 +248,7 @@ for (size_t i = 0; i < embeddings.size(); ++i) {
 }
 ```
 
-### 10. 创建 Ollama 客户端（含特有方法）
-
-```cpp
-llm_config config;
-config.type = llm_backend_type::_OLLAMA;
-config.host = "localhost";   // 可选，默认值
-config.port = 11434;         // 可选，默认值
-
-auto client = create_llm_client(config);
-
-llm_options options;
-options.model = "llama3";
-options.temperature = 0.7;
-
-auto response = client->chat(messages, options);
-std::cout << response.content << std::endl;
-
-// 使用 Ollama 特有方法（需要向下转型）
-auto ollama = std::dynamic_pointer_cast<ollama_client>(client);
-
-// 列出可用模型
-auto models = ollama->list();
-for (const auto& m : models) {
-    std::cout << m.name << " (" << m.size << " bytes)" << std::endl;
-}
-
-// 拉取模型
-ollama->pull("llama3");
-
-// 原始 generate API
-auto resp = ollama->generate("llama3", "讲一个笑话");
-std::cout << resp.content << std::endl;
-```
-
-### 11. 创建 MiMo 客户端（含特有方法）
+### 10. 创建 MiMo 客户端（含特有方法）
 
 ```cpp
 // 创建 MiMo 客户端
@@ -308,7 +265,7 @@ options.model = "mimo-v2.5-pro";
 auto response = client->chat(messages, options);
 ```
 
-### 12. MiMo 深度思考（Thinking）
+### 11. MiMo 深度思考（Thinking）
 
 ```cpp
 // 使用深度思考模式
@@ -332,7 +289,7 @@ mimo->chat_stream_with_thinking(messages, [](const llm_stream_chunk& chunk) {
 }, options);
 ```
 
-### 13. MiMo TTS 语音合成
+### 12. MiMo TTS 语音合成
 
 ```cpp
 auto mimo = std::dynamic_pointer_cast<mimo_client>(client);
@@ -369,7 +326,7 @@ auto clone_response = mimo->tts_voice_clone("这是克隆后的语音。", sampl
 auto design_response = mimo->tts_voice_design("今天天气不错", true);
 ```
 
-### 14. MiMo 多模态输入
+### 13. MiMo 多模态输入
 
 ```cpp
 auto mimo = std::dynamic_pointer_cast<mimo_client>(client);
@@ -385,7 +342,7 @@ std::string image_base64 = load_image_as_base64("photo.jpg");
 auto response2 = mimo->chat_with_image_base64(messages, image_base64, "image/jpeg", options);
 ```
 
-### 15. MiMo 完整功能对话
+### 14. MiMo 完整功能对话
 
 ```cpp
 auto mimo = std::dynamic_pointer_cast<mimo_client>(client);
@@ -416,7 +373,7 @@ std::cout << "推理 Token: " << response.usage_details.reasoning_tokens << std:
 std::cout << "缓存 Token: " << response.usage_details.cached_tokens << std::endl;
 ```
 
-### 16. MiMo 可用模型
+### 15. MiMo 可用模型
 
 | 模型 | 说明 | 特性 |
 |------|------|------|
@@ -428,7 +385,7 @@ std::cout << "缓存 Token: " << response.usage_details.cached_tokens << std::en
 | `mimo-v2.5-tts-voicedesign` | 语音设计模型 | TTS + 智能文本优化 |
 | `mimo-v2.5-tts-voiceclone` | 语音克隆模型 | TTS + 音色克隆 |
 
-### 17. MiMo 预置音色
+### 16. MiMo 预置音色
 
 ```cpp
 // v2.5 TTS 可用音色
@@ -509,8 +466,9 @@ struct llm_config {
     int timeout;                 // 超时(秒)
     std::string org_id;          // OpenAI 组织 ID
     std::string api_version;     // Anthropic API 版本
-    std::string host;            // Ollama 主机
-    int port;                    // Ollama 端口
+    // OpenAI 客户端
+    std::string host;            // 后端主机
+    int port;                    // 后端端口
     std::string default_model;   // 默认模型
 
     // 从 JSON 反序列化
@@ -542,7 +500,7 @@ struct llm_config {
            │          ┌────────────────────┤
            ▼          ▼                    ▼
     ┌──────────────┐ ┌────────────────┐ ┌────────────────┐
-    │openai_backend│ │anthropic_backend│ │ ollama_backend │
+    │openai_backend│ │anthropic_backend│ │ mimo_backend   │
     └──────────────┘ └────────────────┘ └────────────────┘
 ```
 
@@ -576,17 +534,15 @@ try {
 
 1. **配置文件安全**：`llm_config.json` 中的 `api_key` 字段请勿提交到版本控制，建议使用环境变量覆盖
 2. **Anthropic 限制**：Anthropic 不支持 Embedding API，调用将抛出异常
-3. **Ollama 限制**：Ollama 不支持 Embedding API 和 Function Calling
-4. **System 消息处理**：Anthropic API 将 system 消息单独处理，模块已自动适配
-5. **流式输出**：回调函数返回 `false` 可中断流式输出
-6. **Ollama 特有方法**：`list()`、`pull()`、`generate()` 等方法需要将 `llm_client` 向下转型为 `ollama_client`
-7. **配置文件路径**：默认为 `res/llm_config.json`，可通过 `llm_config::get_config_path()` 修改
-8. **MiMo 特有功能**：
+3. **System 消息处理**：Anthropic API 将 system 消息单独处理，模块已自动适配
+4. **流式输出**：回调函数返回 `false` 可中断流式输出
+5. **配置文件路径**：默认为 `res/llm_config.json`，可通过 `llm_config::get_config_path()` 修改
+6. **MiMo 特有功能**：
    - TTS 功能需要使用 TTS 专用模型（`mimo-v2.5-tts` 等）
    - 深度思考功能需要使用思考模型（`mimo-v2.5-pro` 等）
    - 语音克隆需要提供音频样本的 Base64 编码
    - MiMo 特有方法需要将 `llm_client` 向下转型为 `mimo_client`
-9. **MiMo 认证方式**：MiMo 使用 `api-key` 请求头而非 `Authorization: Bearer`
+7. **MiMo 认证方式**：MiMo 使用 `api-key` 请求头而非 `Authorization: Bearer`
 
 ## HTTPS 支持
 

@@ -18,7 +18,6 @@
 #include "client_pool.h"
 #include "openai_backend.h"
 #include "anthropic_backend.h"
-#include "ollama_backend.h"
 #include "mimo_backend.h"
 #include "lmstudio_backend.h"
 #include "factory.h"

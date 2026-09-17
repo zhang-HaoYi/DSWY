@@ -35,7 +35,6 @@
 namespace AI { namespace llm {
 class openai_client;
 class anthropic_client;
-class ollama_client;
 class mimo_client;
 class lmstudio_client;
 }} // namespace AI::llm
@@ -50,7 +49,6 @@ using json = nlohmann::json;
 enum class [[deprecated("Use string-based backend names instead")]] llm_backend_type {
     _OPENAI,
     _ANTHROPIC,
-    _OLLAMA,
     _MIMO
 };
 
@@ -211,15 +209,6 @@ private:
             if (!u.empty()) c.base_url = u;
             std::string v = get_env("LLM_ANTHROPIC_API_VERSION");
             if (!v.empty()) c.api_version = v;
-        } else if (c.backend_type == "ollama") {
-            std::string h = get_env("LLM_OLLAMA_HOST");
-            if (!h.empty()) c.host = h;
-            int p = get_env_int("LLM_OLLAMA_PORT");
-            if (p > 0) c.port = p;
-            // Ollama: 默认 base_url 由 host:port 构成
-            if (c.base_url.empty()) {
-                c.base_url = "https://" + c.host + ":" + std::to_string(c.port);
-            }
         } else if (c.backend_type == "mimo") {
             std::string k = get_env("LLM_MIMO_API_KEY");
             if (!k.empty()) c.api_key = k;
@@ -331,7 +320,7 @@ public:
     static llm_factory_registry& instance();
 
     // 注册后端
-    // name: "openai", "anthropic", "ollama", "mimo", "lmstudio", ...
+    // name: "openai", "anthropic", "mimo", "lmstudio", ...
     void register_backend(const std::string& name, backend_factory_fn factory);
 
     // 创建后端实例

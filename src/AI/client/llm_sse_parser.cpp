@@ -4,7 +4,6 @@
  * 支持:
  *  - OpenAI: data: {"choices":[{"delta":{"content":"..."}}]}
  *  - Anthropic: event: + data: 组合
- *  - Ollama: {"response":"..."} (非 SSE，纯 JSON Lines)
  *  - MiMo: data: {"choices":[{"delta":{"content":"...","reasoning_content":"..."}}]}
  */
 
@@ -34,11 +33,6 @@ sse_format llm_sse_parser::detect_format(const std::string& first_data) const
     // 尝试解析 JSON
     try {
         auto j = nlohmann::json::parse(first_data);
-
-        // Ollama: 有 "response" 字段
-        if (j.contains("response") && j["response"].is_string()) {
-            return sse_format::OLLAMA;
-        }
 
         // OpenAI / MiMo: 有 "choices" 数组
         if (j.contains("choices") && j["choices"].is_array()) {
@@ -177,34 +171,6 @@ llm_stream_chunk llm_sse_parser::parse_anthropic_chunk(const std::string& event_
     return chunk;
 }
 
-// ========== Ollama chunk 解析 ==========
-
-llm_stream_chunk llm_sse_parser::parse_ollama_chunk(const nlohmann::json& j)
-{
-    llm_stream_chunk chunk;
-    chunk.done = false;
-
-    if (j.contains("response") && j["response"].is_string()) {
-        chunk.delta_content = j["response"].get<std::string>();
-    }
-
-    if (j.contains("done") && j["done"].is_boolean()) {
-        chunk.done = j["done"].get<bool>();
-        if (chunk.done) {
-            // 最后一条可能包含统计信息
-        if (j.contains("eval_count")) {
-            chunk.completion_tokens = j["eval_count"].get<int>();
-        }
-        if (j.contains("prompt_eval_count")) {
-            chunk.prompt_tokens = j["prompt_eval_count"].get<int>();
-        }
-            chunk.finish_reason = "stop";
-        }
-    }
-
-    return chunk;
-}
-
 // ========== 单行解析 ==========
 
 void llm_sse_parser::parse_line(const std::string& data_line, const sse_callbacks& callbacks)
@@ -251,10 +217,6 @@ void llm_sse_parser::parse_line(const std::string& data_line, const sse_callback
             else if (j.contains("choices") && j["choices"].is_array()) {
                 chunk = parse_openai_chunk(j);
             }
-            // Ollama 格式
-            else if (j.contains("response") && j["response"].is_string()) {
-                chunk = parse_ollama_chunk(j);
-            }
             // 通用 fallback
             else if (j.contains("content") && j["content"].is_string()) {
                 chunk.delta_content = j["content"].get<std::string>();
@@ -291,11 +253,11 @@ void llm_sse_parser::parse_line(const std::string& data_line, const sse_callback
         return;
     }
 
-    // 纯 JSON Lines (Ollama / 兼容)
+    // 纯 JSON Lines (兼容格式)
     if (data_line[0] == '{') {
         try {
             auto j = nlohmann::json::parse(data_line);
-            llm_stream_chunk chunk = parse_ollama_chunk(j);
+            llm_stream_chunk chunk = parse_openai_chunk(j);
             if (callbacks.on_chunk) callbacks.on_chunk(chunk);
             if (chunk.done && callbacks.on_done) {
                 callbacks.on_done(chunk.finish_reason);
@@ -306,7 +268,7 @@ void llm_sse_parser::parse_line(const std::string& data_line, const sse_callback
     }
 }
 
-// ========== Buffer 解析 (更适合 Ollama) ==========
+// ========== Buffer 解析 ==========
 
 void llm_sse_parser::parse_buffer(const std::string& buffer, const sse_callbacks& callbacks)
 {

@@ -12,7 +12,7 @@ namespace llm {
  * llm_sse_parser — 统一 SSE 解析器
  *
  * 职责:
- *  解析 LLM 后端的流式 SSE 行数据，自动识别 OpenAI / Anthropic / Ollama / MiMo 格式
+ *  解析 LLM 后端的流式 SSE 行数据，自动识别 OpenAI / Anthropic / MiMo 格式
  *  构造统一的 llm_stream_chunk 供上层使用
  *
  * 用法:
@@ -31,7 +31,6 @@ struct sse_callbacks {
 enum class sse_format {
     OPENAI,        // data: {"choices":[{"delta":{"content":"..."}}]}
     ANTHROPIC,     // event: content_block_delta / message_delta
-    OLLAMA,        // {"response":"..."} (JSON Lines)
     MIMO,          // data: {"choices":[{"delta":{"content":"...","reasoning_content":"..."}}]}
     UNKNOWN
 };
@@ -47,7 +46,7 @@ public:
     // 内部调用 callbacks.on_chunk / on_done / on_error
     void parse_line(const std::string& data_line, const sse_callbacks& callbacks);
 
-    // 解析累积 buffer (适合 Ollama 等无 SSE 前缀的流)
+    // 解析累积 buffer (适合无 SSE 前缀的流)
     void parse_buffer(const std::string& buffer, const sse_callbacks& callbacks);
 
     // 构造 chunk: 从 JSON choices 中提取 (OpenAI/MiMo 兼容)
@@ -55,9 +54,6 @@ public:
 
     // 构造 chunk: 从 Anthropic 事件中提取
     static llm_stream_chunk parse_anthropic_chunk(const std::string& event_type, const nlohmann::json& j);
-
-    // 构造 chunk: 从 Ollama JSON 行提取
-    static llm_stream_chunk parse_ollama_chunk(const nlohmann::json& j);
 
     // 重置状态 (新流开始)
     void reset();

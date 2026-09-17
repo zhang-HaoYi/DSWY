@@ -2,14 +2,13 @@
  * factory.cpp — LLM 客户端工厂实现
  *
  * 职责:
- *  - 注册所有内置后端 (openai, anthropic, ollama, mimo, lmstudio)
+ *  - 注册所有内置后端 (openai, anthropic, mimo, lmstudio)
  *  - 实现 llm_factory_registry 的单例与注册逻辑
  */
 
 #include "AI/client/factory.h"
 #include "AI/client/openai_backend.h"
 #include "AI/client/anthropic_backend.h"
-#include "AI/client/ollama_backend.h"
 #include "AI/client/mimo_backend.h"
 #include "AI/client/lmstudio_backend.h"
 
@@ -49,16 +48,6 @@ llm_factory_registry& llm_factory_registry::instance()
             ac.api_version = config.api_version.empty() ? "2023-06-01" : config.api_version;
             ac.timeout = config.timeout;
             return std::make_shared<anthropic_client>(ac);
-        });
-
-        // 注册 Ollama
-        reg.register_backend("ollama", [](const llm_config& config) -> std::shared_ptr<llm_client> {
-            ollama_config oc;
-            oc.host = config.host.empty() ? "localhost" : config.host;
-            oc.port = config.port > 0 ? config.port : 11434;
-            oc.timeout = config.timeout;
-            if (!config.default_model.empty()) oc.default_model = config.default_model;
-            return std::make_shared<ollama_client>(oc);
         });
 
         // 注册 MiMo
