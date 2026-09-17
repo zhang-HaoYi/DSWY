@@ -15,7 +15,6 @@ set(AI_CLIENT_SOURCES
     client/factory.cpp
     client/openai_backend.cpp
     client/anthropic_backend.cpp
-    client/ollama_backend.cpp
     client/mimo_backend.cpp
     client/lmstudio_backend.cpp
 )

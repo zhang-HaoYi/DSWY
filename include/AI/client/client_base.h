@@ -68,6 +68,9 @@ public:
         std::string_view method,
         const nlohmann::json& params);
 
+    // 模型列表 (各后端实现, 默认返回空)
+    virtual std::vector<llm_model_info> list_models();
+
     // —— 后端元信息 ——
     virtual std::string name() const = 0;
 
@@ -132,6 +135,10 @@ inline nlohmann::json llm_client::extended_call(
                    "' not supported by " + name();
     err["method"] = method;
     return err;
+}
+
+inline std::vector<llm_model_info> llm_client::list_models() {
+    return {};
 }
 
 inline std::string llm_client::make_cache_key(
