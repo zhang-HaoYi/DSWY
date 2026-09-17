@@ -2,15 +2,14 @@
  * client_pool.cpp — 多后端并发客户端池实现
  *
  * 线程安全: 后端注册/移除受 m_mutex 保护
- * 竞速: 使用 std::promise + std::future 实现先到先用
- * 全部查询: 使用 std::async 并行分派
+ * 竞速: 使用 runtime::thread_pool + std::promise 实现先到先用
+ * 全部查询: 使用 runtime::thread_pool 并行分派
  */
 
 #include "AI/client/client_pool.h"
 #include "AI/client/factory.h"
 #include <algorithm>
 #include <chrono>
-#include <thread>
 #include <future>
 #include <fstream>
 
@@ -102,11 +101,28 @@ std::vector<std::pair<std::string, llm_response>> llm_client_pool::chat_all(
         clients_snapshot = m_clients;
     }
 
-    // 并行分派
-    std::vector<std::future<std::pair<std::string, llm_response>>> futures;
+    // 线程池未初始化时回退到串行执行
+    if (!runtime::get_pool().is_initialized()) {
+        std::vector<std::pair<std::string, llm_response>> results;
+        for (auto& [name, client] : clients_snapshot) {
+            try {
+                auto resp = client->chat(messages, options);
+                results.push_back({name, resp});
+            } catch (const std::exception& e) {
+                llm_response err_resp;
+                err_resp.error = e.what();
+                err_resp.done = true;
+                results.push_back({name, err_resp});
+            }
+        }
+        return results;
+    }
+
+    // 通过线程池并行分派
+    std::vector<runtime::task_token<std::pair<std::string, llm_response>>> tokens;
     for (auto& [name, client] : clients_snapshot) {
-        futures.push_back(std::async(std::launch::async,
-            [name, client, &messages, &options]() {
+        tokens.push_back(runtime::get_pool().submit(
+            [name, client, &messages, &options]() -> std::pair<std::string, llm_response> {
                 try {
                     auto resp = client->chat(messages, options);
                     return std::make_pair(name, resp);
@@ -121,11 +137,10 @@ std::vector<std::pair<std::string, llm_response>> llm_client_pool::chat_all(
 
     // 收集结果
     std::vector<std::pair<std::string, llm_response>> results;
-    for (auto& f : futures) {
+    for (auto& t : tokens) {
         try {
-            results.push_back(f.get());
+            results.push_back(t.get());
         } catch (const std::exception&) {
-            // get() 不应该抛异常, 但以防万一
             results.push_back({"error", llm_response{}});
         }
     }
@@ -147,15 +162,14 @@ void llm_client_pool::chat_all_stream(
         clients_snapshot = m_clients;
     }
 
-    // 并行分派, 每个后端在自己的线程中流式解析
-    std::vector<std::jthread> threads;
-    for (auto& [name, client] : clients_snapshot) {
-        threads.emplace_back([name, client, &messages, &handler, &options]() {
+    // 线程池未初始化时回退到串行执行
+    if (!runtime::get_pool().is_initialized()) {
+        for (auto& [name, client] : clients_snapshot) {
             try {
                 client->chat_stream(messages,
                     [&name, &handler](const llm_stream_chunk& chunk) -> bool {
                         handler(name, chunk);
-                        return true; // 继续接收
+                        return true;
                     },
                     options);
             } catch (const std::exception& e) {
@@ -164,12 +178,28 @@ void llm_client_pool::chat_all_stream(
                 err_chunk.done = true;
                 handler(name, err_chunk);
             }
-        });
+        }
+        return;
     }
 
-    // 等待所有线程完成
-    for (auto& t : threads) {
-        if (t.joinable()) t.join();
+    // 通过线程池并行分派 (fire-and-forget)
+    for (auto& [name, client] : clients_snapshot) {
+        runtime::get_pool().submit_lightweight(
+            [name, client, &messages, &handler, &options]() {
+                try {
+                    client->chat_stream(messages,
+                        [&name, &handler](const llm_stream_chunk& chunk) -> bool {
+                            handler(name, chunk);
+                            return true;
+                        },
+                        options);
+                } catch (const std::exception& e) {
+                    llm_stream_chunk err_chunk;
+                    err_chunk.error = e.what();
+                    err_chunk.done = true;
+                    handler(name, err_chunk);
+                }
+            });
     }
 }
 
@@ -191,25 +221,42 @@ llm_response llm_client_pool::chat_race(
         throw std::runtime_error("llm_client_pool::chat_race: no backends registered");
     }
 
-    // 使用 promise + future 实现竞速
+    // 线程池未初始化时回退到串行执行 (尝试第一个后端)
+    if (!runtime::get_pool().is_initialized()) {
+        llm_response result;
+        result.error = "race timeout";
+        for (auto& [name, client] : clients_snapshot) {
+            try {
+                auto resp = client->chat(messages, options);
+                resp.id = "race_winner:" + name;
+                return resp;
+            } catch (const std::exception&) {
+                continue;
+            }
+        }
+        return result;
+    }
+
+    // 使用 promise + future 实现竞速, 任务通过线程池调度
     auto promise = std::make_shared<std::promise<std::pair<std::string, llm_response>>>();
     auto future = promise->get_future();
     std::atomic<bool> done{false};
 
-    // 启动所有后端
-    std::vector<std::jthread> threads;
+    // 提交所有后端任务到线程池
+    std::vector<runtime::task_token<void>> tokens;
     for (auto& [name, client] : clients_snapshot) {
-        threads.emplace_back([name, client, &messages, &options, &promise, &done]() {
-            try {
-                auto resp = client->chat(messages, options);
-                // 第一个完成的后端 set_value
-                if (!done.exchange(true)) {
-                    promise->set_value({name, resp});
-                }
+        tokens.push_back(runtime::get_pool().submit(
+            [name, client, &messages, &options, &promise, &done]() -> void {
+                try {
+                    auto resp = client->chat(messages, options);
+                    // 第一个完成的后端 set_value
+                    if (!done.exchange(true)) {
+                        promise->set_value({name, resp});
+                    }
                 } catch (const std::exception&) {
                     // 跳过单个后端的错误, 等待其他后端
                 }
-        });
+            }));
     }
 
     // 等待第一个完成或超时
@@ -221,10 +268,10 @@ llm_response llm_client_pool::chat_race(
         result.id = "race_winner:" + name;
     }
 
-    // 停止所有线程
+    // 标记竞速结束, 等待所有任务完成 (防止引用悬垂)
     done = true;
-    for (auto& t : threads) {
-        if (t.joinable()) t.join();
+    for (auto& t : tokens) {
+        t.wait();
     }
 
     return result;

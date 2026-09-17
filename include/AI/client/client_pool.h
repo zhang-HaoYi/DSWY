@@ -21,6 +21,7 @@
 #include "client_base.h"
 #include "llm_cache.h"
 #include "factory.h"
+#include "runtime/thread_pool.hpp"
 
 namespace AI {
 namespace llm {
