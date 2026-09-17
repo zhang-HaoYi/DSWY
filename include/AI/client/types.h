@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <functional>
@@ -360,6 +361,57 @@ inline void to_json(json& j, const llm_response& r) {
         }
     }
 }
+
+// ========== 模型信息 ==========
+
+struct llm_model_info {
+    std::string id;            // 模型 ID (如 "gpt-4o", "qwen2.5-7b")
+    std::string name;          // 显示名
+    std::string owned_by;      // 提供商
+    int64_t size_bytes = 0;    // 模型大小 (本地模型, 字节)
+    bool loaded = false;       // 是否已加载 (LM Studio)
+    int context_length = 0;    // 上下文长度
+    json extra;                // 后端特有字段
+
+    // 从 OpenAI /v1/models 响应解析
+    static llm_model_info from_openai_json(const json& j) {
+        llm_model_info m;
+        m.id = j.value("id", "");
+        m.owned_by = j.value("owned_by", "");
+        m.name = j.value("id", "");
+        if (j.contains("extra") && j["extra"].is_object()) {
+            m.extra = j["extra"];
+        }
+        return m;
+    }
+
+    // 从 LM Studio /v1/models 响应解析
+    static llm_model_info from_lmstudio_json(const json& j) {
+        llm_model_info m;
+        m.id = j.value("id", "");
+        m.owned_by = j.value("owned_by", "lmstudio");
+        m.name = j.value("id", "");
+        m.loaded = j.value("state", "") == "loaded";
+        if (j.contains("meta") && j["meta"].is_object()) {
+            if (j["meta"].contains("size_bytes")) {
+                m.size_bytes = j["meta"]["size_bytes"].get<int64_t>();
+            }
+            if (j["meta"].contains("context_length")) {
+                m.context_length = j["meta"]["context_length"].get<int>();
+            }
+        }
+        return m;
+    }
+
+    // 从 Anthropic 响应解析 (Anthropic 无 models API, 返回空)
+    static llm_model_info from_anthropic_json(const json& j) {
+        llm_model_info m;
+        m.id = j.value("id", "");
+        m.owned_by = "anthropic";
+        m.name = j.value("display_name", j.value("id", ""));
+        return m;
+    }
+};
 
 } // namespace llm
 } // namespace AI
