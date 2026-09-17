@@ -3264,3 +3264,78 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7
 - `Sub` 算子不加入 `subs_` 是刻意决定；若加入，`CompositeOperator::forward` 的默认按序执行会错误地把切片/加法算子串进 CPU 链（C2f 虽 override 了 `forward`，但 `parameters()`/`init_params`/`sync` 的遍历语义会被污染）。
 - `concat` 类算子 ≤8 输入限制不适用于本计划：C2f 的 cat 用 `copy_into_gpu` 逐段写入，段数无上限。
 
+---
+
+## 下一会话接续提示词（2026-09-16 会话收尾产出）
+
+> **用途**：下面代码块内的正文就是**可以直接粘给新会话的开工提示词**（现状 + 执行框架 + 坑 + 基线 + 队列）。
+> **同步落点**：本节的摘要已写入项目记忆（`## Rules` 的「下一会话开工指引」条），下一会话开局即可接上。
+
+```text
+【接续：My_lib neural_network 分支 —— P0/P1 已收官，从 P2 开始】
+
+## 现场
+- 仓库 E:\文档\work_space\C++\My_lib，分支 main，HEAD = d8c83b7b（**未 push**）。当前版本 1.14.27。
+- 工作区只有 include/UI/Window/scene.h 的 4/4 行行尾噪音（既有、未提交）⇒ **不要动、不要提交**。
+- 已闭合的两项：
+  · P0 = Optimizer::add_parameters 改「累加注册」（1.14.26）
+    提交 3d451ede → ae5c0d65 → 0e3de816 → 18568c41 → 77936ae5 → e0f146c0
+  · P1 = Concat 全 GPU 输入前向静默错值（1.14.27）
+    提交 382782b9 → 8dc9cf3f → fb58228f → 71ad9837 → d4cedaca → d8c83b7b
+  两者都走完了完整闭环：实现 → 规格门 phase 1 → 质量门首审 → 修复轮 → 复审 → 基线文档刷新。
+
+## 第一件事
+读计划文档 docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md 的
+「## 接续任务」节（含 P2–P7 队列 + P1-R 复审新发现），
+并**逐项实测复核 file:line（行号会漂移）**；然后按顺序开 **P2**（台账 T3）。
+
+## 执行框架（不变）
+1. compose:subagent 逐任务：**Pre-Flight 一次性批量呈报冲突** → 派**一个**实现代理（**禁止并行实现**）
+   → 规格门 phase 1（**不带实现者报告**）→ 质量门 → 修复轮 → 复审 → 基线文档刷新。
+2. **不建 worktree，直接在 main 上做**（用户裁定）。
+3. 每任务一个独立提交系列；暂存**只用明确文件路径**，**禁止** git add -A / 目录级；**不要** push。
+4. **门禁通过前不得开下一任务**；每任务完成后先问用户「修复轮做到哪一档 / 文档刷新怎么落」再动。
+
+## 派单必带（本轮实证的坑）
+- **构建**：build/ 是**热树**（VS 18 2026 / x64 / Release / MYLIB_BUILD_TESTS=ON）⇒ **只做增量构建**：
+  cmake --build build --config Release --target <目标>。**禁止**重新 configure、**禁止**用 --preset 覆盖缓存、**绝不**删/清/重建 build/。
+  （另：glob/grep 工具是 **gitignore 感知**的 ⇒ 想看 build/ 必须改走 bash。）
+- **判绿**：test_dag_trainer 退出期有**既有** 0xC0000005 ⇒ **只以 stdout 的 [ PASSED ] 计数判红绿**，不得用 exit code / ctest 状态。
+- **阈值断言**：debug::test 的 DEBUG_EXPECT_LT/LE/GT/GE **先比字符串**（"105" < "1e-05" 为真 ⇒ 静默通过）⇒
+  一律写 DEBUG_EXPECT_TRUE(a < b)；DEBUG_EXPECT_EQ 安全。
+- **shader 缓存**：compute_shader_dispatcher::set_shader 的缓存键**只认 config.name**
+  （include/rhi/compute_shader.h:218）⇒ GLSL/HLSL 变体必须**不同名**；做 A/B / 反例实验时每个变体唯一命名或分进程运行。
+- **反例实验手法**：树外探针（把被测 TU 拄到 %TEMP% 重编重链），**必须用与 CMake 同一套工具链**
+  （本机 VS2026 = MSVC **14.51**）；vcvars64.bat **不填充 INCLUDE/LIB**，需手工设。
+- **只读守卫**：派任何可能改文件的代理（含审查者）时，提示词必须写
+  「STRICTLY READ-ONLY；不得 git checkout/restore/clean/stash；要还原就用 edit 逐字节写回」；事后仍要核实工作区。
+- **证据口径**：凡「旧实现只写部分元素」类缺陷，**不要引用 max_diff**（不可复现，取决于缓冲残留），
+  用**首个错位下标**与退化特例值作证。
+- **台账**：同一主张跨文件出现时**勘误必须成组做**（否则触发「台账自相矛盾」红线）；
+  记锚点用「**符号名 + 行号**」并注明行号所属 commit。
+
+## 当前基线（可直接用于回归对拍；任何修复轮都不得擅自移动基准）
+- test_optimizer **9/9**、test_dag_trainer **6/6**、test_gpu_concat_layout **14/14**、
+  test_gpu_c2f **22/22**（dag_fanout loss 轨迹 max_diff = 1.49012e-08）
+- 30 轮 benchmark 末轮：CPU **14.4215** / GL **14.7069** / DX12 **15.2509**
+  （首轮 22.8506 三端一致；真实 dispatch **20910**）
+- test_gpu_training_e2e：0.247555 → **0.00451149**
+- ⚠️ 本轮**不含性能结论**（计时受并发负载污染）；YOLOv8 **全量 237 图**数值仍未复核。
+
+## 待办队列
+- **P2**（T3）BN 训练态 GPU 前向清自身 CPU 反向缓存 ← **开工起点**
+- P3（T4）池化反向整体坏（0 工作组/整数除零）= P4 的前置
+- P4（T5）SPPF 死代码 + test_gpu_sppf 聚合红（依赖 P3）
+- P5（T6）I1 RHI 绑定镜像 8 处绕过路径（潜伏；已获「增强与缺点填补」授权）
+- P6（T7）test_inference / test_yolov8_train 链接缺口
+- P7（T8）其余小项（夹具惰性注册 / GLSL 命名迁移 / dag_trainer 静默丢弃）
+- **P1-R** 复审新发现的 6 条（含 1 条 Important：concat 的 GPU 前向仍不校验「非拼接维度」一致性
+  ⇒ 仍可静默错值 + 潜在越界读；不在 P1 diff 内，属 pre-existing）
+
+## 若遇到 orphaned actor（系统重启打断）
+判据 = lastTurnTime / turnCount **冻结不动**。处置 = cancel → git status/diff 判落地
+→ 逐行审 diff 核契约 → 全仓 grep 清理其调试标记 → 再编译取证 → **重派**（send 对 orphaned 不可靠）。
+```
+
+---
+
