@@ -81,18 +81,14 @@ bool app::initialize() {
     switch_view(0);
     relayout_all(width_, height_);
 
-    // 7. resize 事件 → 全量重排
-    if (auto* uictx = ctx.adapter()->get_ui_context()) {
-        uictx->add_event_listener(ui::ui_event_type::window_resize,
-            [this](const ui::ui_event& e) {
-                if (auto* wd = e.window()) {
-                    width_  = wd->width;
-                    height_ = wd->height;
-                    relayout_all(width_, height_);
-                }
-                return false; // 不吞事件，窗口壳继续处理
-            });
-    }
+    // 7. 窗口尺寸变化 → 全量重排
+    //    采用 scene 的声明式重排钩子（同 大庚剑阵）：框架在窗口 resize 时自动调用，
+    //    比 ui_context 的 window_resize 事件监听可靠（该事件不保证携带窗口尺寸数据）
+    sc.add_declarative_relayout(this, [this](int w, int h) {
+        width_  = w;
+        height_ = h;
+        relayout_all(width_, height_);
+    });
     return true;
 }
 

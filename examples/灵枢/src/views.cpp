@@ -563,11 +563,18 @@ view_host build_task_view(ui::scene& sc, const services& svc, chat_area& area,
             ex.empty_changes->set_bounds(
                 ui::rect(cx, content_y + content_h / 2 - 10, cw, 20));
         }
-        // 页 2 上下文
+        // 页 2 上下文（stat_labels 之后接 已加载/已引用 两行，
+        // 二者必须在此定位——否则 bounds 保持默认值，显示在窗口左上角与标题栏重叠）
         int ly = content_y + 6;
         for (auto* l : ex.stat_labels) {
             l->set_bounds(ui::rect(cx, ly, cw, 20));
             ly += 26;
+        }
+        if (!ex.page_context.empty()) {
+            for (size_t i = 2; i < ex.page_context.size(); ++i) {
+                ex.page_context[i]->set_bounds(ui::rect(cx, ly, cw, 20));
+                ly += 24;
+            }
         }
         // 页 3 任务清单
         if (!ex.page_tasks.empty()) {

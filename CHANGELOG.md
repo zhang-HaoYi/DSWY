@@ -14,6 +14,7 @@
 - **灵枢示例**（`examples/灵枢`）：WindowUI 控件层复刻 `code.html` 设计稿（软件名纠正为「灵枢」，设计稿 MiMo Studio 为误写）。五视图（对话/任务/Claw/技能/知识库）+ 顶部导航 + 自绘标题栏；自定义「灵枢 Light」米色主题注册为全局主题；数据全部经 `ling_shu::api.h` 五个服务接口（stub 占位），【AI 接入点】标注推理接入位置；CMake 输出 `build/bin/<配置>/灵枢/` 并复制示例 res 与 MSVC 运行时
 - **库修复**（`include/UI/Window/scene.h`）：`handle_event` 在 `mouse_button_down` 时对未命中的聚焦控件调用 `set_focused(false)` —— 此前仅 TAB 导航会失焦，导致 text_input 点击其它控件后焦点高亮永不退出
 - **踩坑记录**：① `scene::on_enter()` 忘记调用 → 场景 inactive → 窗口空白（window_ui 手册已有记载，本次实战再次验证）；② `color::transparent()` 作按钮 normal_bg 会被回退为主题强调色，表现为控件空闲"黄色高亮"，应使用具体颜色
+- **补充修复**：① 窗口 resize 重排改用 `scene::add_declarative_relayout`（同 大庚剑阵；ui_context 的 window_resize 事件监听不保证携带窗口尺寸数据，实测不触发重排）；② 任务工作区"已加载/已引用"标签纳入 relayout 定位（此前 bounds 保持默认值，显示在左上角与标题栏重叠）；③ 新增 `tools/click_shot.ps1` 点击+截屏诊断脚本
 
 ---
 
