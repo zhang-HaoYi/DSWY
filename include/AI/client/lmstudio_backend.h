@@ -61,6 +61,7 @@ public:
 
 private:
     lmstudio_config m_config;
+    std::string m_model;                          // 默认模型
     std::unique_ptr<llm_http_client> m_http;
 
     // LM Studio 原生方法

@@ -64,7 +64,7 @@ llm_factory_registry& llm_factory_registry::instance()
             return std::make_shared<mimo_client>(mc);
         });
 
-        // 注册 LM Studio
+        // 注册 LM Studio (使用原生 API)
         reg.register_backend("lmstudio", [](const llm_config& config) -> std::shared_ptr<llm_client> {
             lmstudio_config lc;
             lc.base_url = config.base_url.empty()
@@ -72,6 +72,9 @@ llm_factory_registry& llm_factory_registry::instance()
                 : config.base_url;
             lc.timeout = config.timeout;
             if (!config.default_model.empty()) lc.default_model = config.default_model;
+            if (config.extra.contains("gpu_layers")) {
+                try { lc.gpu_layers = std::stoi(config.extra.at("gpu_layers")); } catch (...) {}
+            }
             return std::make_shared<lmstudio_client>(lc);
         });
     }
