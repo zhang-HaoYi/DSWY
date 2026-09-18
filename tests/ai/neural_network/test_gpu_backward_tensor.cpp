@@ -844,7 +844,8 @@ DEBUG_TEST_F(gpu_backward_tensor_fixture, avgpool_backward_gpu_tensor_vs_cpu) {
 // **P3-R 实测（本轮）**：
 //  ① **D4 已修**：两处助手改为四参 `(dest, compare=旧值, value=新值, out 原值)` 后，真机 DX12
 //     （RTX 5060 / `D3DCompile` `cs_5_1`，见 `dx12_shader.h:632`）**不再报 X3013**，用例能跑到
-//     数值对拍阶段。反例实验（`#if 0` 停用四参、恢复三参）：`18 OK + 2 FAILED`，
+//     数值对拍阶段。反例实验（**以条件编译停用四参、临时恢复三参**，手法与 SHA256 还原证据见计划台账
+//     「P3 修复轮实况」②C3）：`18 OK + 2 FAILED`，
 //     两条红均为上述 X3013（avgpool 的那条在进程以 0xC0000409 退出前未打印 FAILED 行，
 //     其逐字错误文本仍在日志中）⇒ 该 3 参形式在 fxc/D3DCompile 上也同样不存在（措辞即其风格）。
 //  ② **但数值仍然不对（新登记 D5，本轮未修）**，故这两条用例**再次撤除**：
