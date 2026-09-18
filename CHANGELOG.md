@@ -101,7 +101,10 @@
   并把「本机驱动两个扩展皆无」改为**中性且限定范围**的表述（不得读成 `atomicAdd(float)` 普遍不可用）；
   ② 台账口径「新增 2 条 D3 判据」更正为「**D2 放置点 + 语义不对称判据**」（AvgPool 的 D3 清空数值上不可观测）；
   ③ 删除 `sync_cpu_backward_cache_from_gpu()` 返回值上的**恒真空断言**（该函数三条路径全 `return true`
-  且忽略 `download_from_gpu` 返回值）—— 两处改为裸调用，可观测效果交由紧随其后的 `backward()` 承担；
+  且忽略 `download_from_gpu` 返回值）—— 相关两处改为裸调用（⚠️ **该类断言共三处**：第三处
+  `tests/ai/neural_network/test_gpu_pooling_backward.cpp:423` 在 `6510b342` 时点**未一并处置**，
+  已由 **P3 勘误轮（2026-09-18，提交 `221a0170`）**按同一风格补处置 ⇒ 本节「两处」只描述
+  `6510b342` 的落地范围，**不得**读作「该类已清零」），可观测效果交由紧随其后的 `backward()` 承担；
   ④ GL 扩展探针加 `glew_manager::is_initialized()` 前置校验（无上下文时打印「未探测」，不再输出会被误读的 `no/no/no`）。
 
 **C. 验证（五个目标全绿，既有基线未移动）**
@@ -118,23 +121,54 @@ test_gpu_concat_layout    : 16/16（逐位不变）
   `failure(unavailable)`（`"…前向输出缓存与本次几何不同源（驻留 y 元素数 4 ≠ 16）…"`）；
   D = `nonfinite=0` + `first_mismatch(超容差)=200(n=200)` + `has_gpu()==true`
   （修复前为 `nonfinite=72` / `first_mismatch=0`）。
-- 三轮反例实验（`#if 0` / `#else` 逐字节还原原式）：**恰好 1 红 / 2 红 / 2 红**，均命中目标用例，
-  逐字节还原（SHA256 前后相等），事后 grep 临时标记零命中。
+- 三轮反例实验（`#if 0` / `#else` 逐字节还原原式）：**恰好 1 红 / 2 红 / 2 红**（**用例级**计数），均命中目标用例，
+  逐字节还原（SHA256 前后相等 —— ⚠️ 复核时**必须带时点**，见下），事后 grep `#if 0` 与实验块标记零命中
+  （测试注释里保留的「反例实验」一词属叙述用词、非临时标记）。
+  ⚠️ 第三轮的**打印态**是 18 条 `[ OK ]` + **1** 条 `[ FAILED ]` + **无 summary 行** + 进程退出码 `0xC0000409`
+  （avgpool 那条未及打印 FAILED 行）⇒ 「2 红」是**用例级**、不是打印态
+  （详见计划台账「P3 修复轮实况」②C3 的 Important-4 勘误）。
 
 **D. 已知问题（新登记，未修）**
 
 - **D5 —— DX12 池化反向：编译已通、数值仍错**。真机 `max_diff = 0.993`(MaxPool) / `0.110778`(AvgPool)
   （同用例的 CPU 回退通道仍为 `0` ⇒ 错在 GPU 核）；把寻址从字节 `idx*4` 改成元素 `idx` 更差（`1.98` / `0.796`）。
-  **推断根因**（未被隔离验证）：`D3DCompile`/`cs_5_1` 下**只有** `RWByteAddressBuffer` 的四参 CAS 可用
-  （typed `RWStructuredBuffer<*>` 家族**没有** `InterlockedCompareExchange`，离线实测 `X3088`），
-  而本仓 DX12 的 `storage_buffer` UAV 一律按结构化创建
-  （`include/rhi/directx12/dx12_descriptor_set.h:379-381`，`StructureByteStride = sizeof(float)`）
-  ⇒ 「raw/字节地址视图 × 结构化描述符」不匹配。修复方向在 RHI 侧（为该缓冲提供 `StructureByteStride == 0`
-  的 raw UAV 视图），**不在 shader 文本内** ⇒ P4（SPPF GPU 化）的 DX12 前置仍未成立。
+  ⚠️ **载重证据口径（P3 勘误轮 2026-09-18 更正）**：用 `gpu_maxabs` **恰为 2 倍** —— `1.986 = 2 × 0.993`、
+  `0.221556 = 2 × 0.110778`；AvgPool 反向 `324/324` 元素**全非零差异**且 `first_mismatch = 0`。
+  **不得**改用「`n_gpu == 2 × n_cpu` 占满 `144/144`」这类**带 epsilon 的非互斥分类桶**计数
+  （`0 ≈ 2×0` 会把 108 个**零元素**计入「2×」桶，且 GL **通过态**行也打印同一个 `108` ⇒ 自相矛盾）。
+  ⚠️ **根因 = 未定（P3 勘误轮 2026-09-18 更正，取代原文「推断根因」）**：取证轮的受控探针把原推断**削去/打断** ——
+  已**排除/削弱**：① **值路径损坏**（**同一 UAV 视图**下 `Load/Store` 往返**正确**）、
+  ② **重复派发 / 线程体重复执行**（每线程恰一次 `InterlockedAdd`，回读得 `asfloat(1)`）；
+  **未判别**：CAS intrinsic 在本仓 **UAV 描述符**下的行为。
+  ⇒ **口径硬约束**：① **不得**再写「raw/字节地址视图 × 结构化描述符不匹配**就是**根因」——
+  「`D3DCompile`/`cs_5_1` 下 typed `RWStructuredBuffer<*>` 家族**没有** `InterlockedCompareExchange`，
+  离线实测 `X3088`」（同上；本仓 DX12 的 `storage_buffer` UAV 一律按结构化创建：
+  `include/rhi/directx12/dx12_descriptor_set.h:379-381`，`StructureByteStride = sizeof(float)`）
+  **仍是候选根因之一**，但不是结论；② **不得**保留「缺陷**专属 `InterlockedCompareExchange` 用法**」的措辞 ——
+  源码 CAS 循环逐行复核为**教科书式正确**、**指不出任何错误写法** ⇒ 只能降级为「**缺陷定位于 CAS 原子路径**」；
+  ③ **`unverifiable` 附注**：「恰好 2×」可能是「**一次 spurious 重试后才收敛**」的固定点 ——
+  已有可判别假设但**未做**：回读 CAS 的 `out original` 序列，或给重试循环加迭代计数；
+  ④ 探针 B 对「raw 视图是否生效」**零判别力**（字节地址 `idx×4` 与元素下标/4 在数学上给出**同一个** `81`），
+  且「把 `StructureByteStride` 改成 0」的隔离实验改的是**全局**描述符创建 ⇒ 让**所有**结构化核同时失效
+  （GL/DX12 全线红）、**无法干净归因** ⇒ 两条**均不构成证据**。
+  ⚠️ **「修复方向在 RHI 侧、**不在 shader 文本内**」已被证伪（P3 勘误轮 2026-09-18 更正）**：取证轮做了受控的
+  **shader-only** 变更（CAS 循环 → 普通 `Load/Store` 读改写，**RHI 一行未改**）⇒ 同一几何下 DX12 两条池化用例
+  `max_diff = 0 / 7.45e-09`、`20 tests ran / 20 PASSED`。⇒ shader 文本内**存在**能给出正确数值的写法；
+  **但**该证据取自**零写竞争**几何（`stride == kernel`：`36 线程 × 1 元/线程 = 36` 与 `36 × 9 = 324`
+  两个用例都是**每个输入只被写一次**）⇒ **不能**据此认为一般重叠窗口也适用；RHI 侧的 raw 描述符是
+  **充分但非必要条件**；一般重叠窗口下是否存在**正确且原子**的 shader 写法**尚未验证**。
+  ⇒ **P4（SPPF GPU 化）的 DX12 前置仍未成立**（原因由「编译不过」变为「编译过但数值错」）。
 - 其余只登记项：`gl_shader.h:369` / `dx12_shader.h:651` 编译失败**抛异常**而非返回 false（穿透整个前向/反向，
   本轮实测其后果为测试退出期 `0xC0000409`）；`gpu_operator.h` 缓存失效**单向**（B 守卫的根因，本轮未动基类）；
   `derive_out_hw` 早退静默保留旧值；`[DIAG]` 常驻 INFO 日志；通用前向核 Max 分支零覆盖；
   窗口内全部元素恰为 `-FLT_MAX` 时 Max 仍有精确值级差异。
+  **（P3 勘误轮 2026-09-18 新登记）**：① **D3 判据① 由两条守卫「合取」满足** ——
+  `MaxPoolOperator::backward` 的门禁（`pooling_operator.cpp:497-503`）与索引长度一致性守卫（`:516-520`）**任一条**
+  即可让 `maxpool_gpu_forward_cpu_backward_fails_loudly` 转绿 ⇒ 撤任一仍绿，该用例**不能**单独考核任一条守卫；
+  ② 两个新增 `backward_gpu_tensor` 的 dx 分配**硬编码 `LayoutKind::image`**（`:719`/`:724`、`:1122`/`:1127`）
+  而旧通道用 `grad_output.layout()`（`:233`/`:238`/`:316`/`:321`）⇒ `LayoutKind::sequence` 会被静默改写
+  （与「`sequence` 在池化上零覆盖」同源；**未修**，属行为变动）。
+  （两类均已在计划台账「P3 修复轮实况」⑦ 登记。）
 
 ---
 
