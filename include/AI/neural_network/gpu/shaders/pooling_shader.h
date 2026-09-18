@@ -199,23 +199,40 @@ void main() {
 // 对每个输出位置 (oh, ow, ic)：
 //   1. 读取 forward_output 中该位置的值（即前向时的最大值）
 //   2. 在 kernel 窗口内找到输入中等于该最大值的位置
-//   3. 将 grad_output 通过 atomicAdd 累加到 grad_input 对应位置
+//   3. 将 grad_output 通过 CAS 原子浮点加法累加到 grad_input 对应位置
 //
 // binding: [0]=grad_output, [1]=input(原始输入), [2]=forward_output(前向输出),
-//          [3]=grad_input(需调用方预置为零)
+//          [3]=grad_input(uint 视图，需调用方预置为零)
 // push_constants: [0]=in_h, [1]=in_w, [2]=B*C, [3]=kernel_size,
 //                 [4]=stride, [5]=padding, [6]=out_h, [7]=out_w
 //
 // 线程映射：每输出元素一个线程（gl_GlobalInvocationID.x = 输出展平索引）
 inline const char* k_maxpool_backward_glsl = R"(
 #version 430
-#extension GL_EXT_shader_atomic_float : enable
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) buffer GradOutput  { float dy[]; };
 layout(std430, binding = 1) buffer Input       { float x[]; };
 layout(std430, binding = 2) buffer FwdOutput   { float y[]; };
-layout(std430, binding = 3) buffer GradInput   { float dx[]; };
+layout(std430, binding = 3) buffer GradInput   { uint dxu[]; };
+
+// ── 浮点原子加法（核心 atomicCompSwap CAS 循环，GLSL 4.2+，无需任何扩展）──
+// 为什么不用 `atomicAdd(dx[idx], float)`：该形式需要 GL_EXT_shader_atomic_float 或
+// GL_NV_shader_atomic_float，而本机驱动（AMD Radeon 610M / GL 4.6 Core）**两者皆无**
+// （glew_manager::is_extension_supported 实测均返回 false）；更隐蔽的是 `#extension`
+// 声明本身不报错、却在 `atomicAdd` 处报 "no matching overloaded function found"
+// ⇒ 「写了扩展名」不等于「该驱动提供 float 重载」。
+// 与 HLSL 侧的 AtomicAddFloat（RWByteAddressBuffer + InterlockedCompareExchange）语义同构：
+// 同一线程映射、同一 dispatch 组数、同一 push_constants 语义。
+// dx 缓冲按 uint 视图声明：std430 下 uint 与 float 的数组步长都是 4 字节，布局完全一致。
+void AtomicAddFloat(uint idx, float val) {
+    uint assumed = dxu[idx];
+    uint prev;
+    do {
+        prev = assumed;
+        assumed = atomicCompSwap(dxu[idx], prev, floatBitsToUint(uintBitsToFloat(prev) + val));
+    } while (assumed != prev);
+}
 
 // 【约束】uniform必须命名为push_constant_1_N，全部为int类型（旧框架约束）
 uniform int push_constant_1_0;  // in_h：输入单图高 H
@@ -263,7 +280,7 @@ void main() {
             if (in_col < 0 || in_col >= w) continue;
             uint in_idx = ch_base_in + uint(in_row) * uint(w) + uint(in_col);
             if (x[in_idx] == max_val) {
-                atomicAdd(dx[in_idx], grad_val);
+                AtomicAddFloat(in_idx, grad_val);
                 return;  // 散射到第一个匹配位置后退出
             }
         }
@@ -276,20 +293,31 @@ void main() {
 // ═══════════════════════════════════════════════════════════════════════════
 // 对每个输出位置 (oh, ow, ic)：
 //   1. 统计 kernel 窗口内有效（不越界）输入位置个数 count
-//   2. 将 grad_output / count 通过 atomicAdd 累加到每个有效输入位置
+//   2. 将 grad_output / count 通过 CAS 原子浮点加法累加到每个有效输入位置
 //
-// binding: [0]=grad_output, [1]=grad_input(需调用方预置为零)
+// binding: [0]=grad_output, [1]=grad_input(uint 视图，需调用方预置为零)
 // push_constants: [0]=in_h, [1]=in_w, [2]=B*C, [3]=kernel_size,
 //                 [4]=stride, [5]=padding, [6]=out_h, [7]=out_w
 //
 // 线程映射：每输出元素一个线程（gl_GlobalInvocationID.x = 输出展平索引）
 inline const char* k_avgpool_backward_glsl = R"(
 #version 430
-#extension GL_EXT_shader_atomic_float : enable
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) buffer GradOutput  { float dy[]; };
-layout(std430, binding = 1) buffer GradInput   { float dx[]; };
+layout(std430, binding = 1) buffer GradInput   { uint dxu[]; };
+
+// ── 浮点原子加法（CAS 循环；理由与 k_maxpool_backward_glsl 中的同名助手完全一致）──
+// 本机驱动不提供任何浮点原子扩展 ⇒ 只能走核心 atomicCompSwap；
+// 与 HLSL 侧 AtomicAddFloat 同构（同线程映射 / 同 dispatch 组数 / 同 push_constants 语义）。
+void AtomicAddFloat(uint idx, float val) {
+    uint assumed = dxu[idx];
+    uint prev;
+    do {
+        prev = assumed;
+        assumed = atomicCompSwap(dxu[idx], prev, floatBitsToUint(uintBitsToFloat(prev) + val));
+    } while (assumed != prev);
+}
 
 // 【约束】uniform必须命名为push_constant_1_N，全部为int类型（旧框架约束）
 uniform int push_constant_1_0;  // in_h：输入单图高 H
@@ -347,7 +375,7 @@ void main() {
         for (int kw = 0; kw < ks; kw++) {
             int in_col = ow * st - pd + kw;
             if (in_col < 0 || in_col >= w) continue;
-            atomicAdd(dx[ch_base + uint(in_row) * uint(w) + uint(in_col)], share);
+            AtomicAddFloat(ch_base + uint(in_row) * uint(w) + uint(in_col), share);
         }
     }
 }
@@ -358,6 +386,8 @@ void main() {
 // HLSL 不支持 atomicAdd(float)，通过字节地址缓冲 + InterlockedCompareExchange 实现
 // ═══════════════════════════════════════════════════════════════════════════
 // （此辅助函数内联于每个需要原子浮点加法的 HLSL shader 中）
+// 注：GLSL 侧自 P3 起同样改用 CAS 循环（核心 `atomicCompSwap`）——原 `atomicAdd(float)` +
+// `#extension GL_EXT_shader_atomic_float` 在本机驱动编译失败；两侧语义现已同构。
 
 // 2x2 池化前向 HLSL（DX12 原生）
 // binding: u0=输入 x, u1=输出 y

@@ -20,6 +20,7 @@
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/operators/pooling_operator.h"
 #include "AI/neural_network/gpu/gpu_operator.h"
+#include "rhi/opengl/glew_init.h"   // 仅用于本机 GL 扩展能力探针（见夹具 set_up）
 
 #include <iostream>
 #include <vector>
@@ -53,6 +54,25 @@ class gpu_pooling_backward_fixture : public debug::test::test_fixture {
 protected:
     void set_up() override {
         compute::compute_context::instance().initialize(rhi::backend_type::opengl);
+
+        // ── 本机 GL 浮点原子能力探针（P3 决策依据，只打印一次）──
+        // 背景：池化反向核曾用裸 `atomicAdd(float)` + `#extension GL_EXT_shader_atomic_float`
+        // 声明，在本机（AMD Radeon 610M / GL 4.6）**编译失败**：扩展声明不报错，但
+        // `atomicAdd(float)` 仍解析不到重载 ⇒ 「写了扩展名」不等于「该驱动提供 float 重载」。
+        // 因此反向核改为核心 `atomicCompSwap` CAS 循环（不依赖任何扩展）。
+        // 此探针保留，用于日后在别的驱动上复核该判断。
+        static bool ext_probed = false;
+        if (!ext_probed) {
+            ext_probed = true;
+            auto& gm = rhi::opengl::glew_manager::get_instance();
+            std::cout << "[GL 扩展探针] GL_EXT_shader_atomic_float="
+                      << (gm.is_extension_supported("GL_EXT_shader_atomic_float") ? "yes" : "no")
+                      << ", GL_NV_shader_atomic_float="
+                      << (gm.is_extension_supported("GL_NV_shader_atomic_float") ? "yes" : "no")
+                      << ", GL_NV_shader_atomic_float64="
+                      << (gm.is_extension_supported("GL_NV_shader_atomic_float64") ? "yes" : "no")
+                      << std::endl;
+        }
     }
     void tear_down() override {
         compute::compute_context::instance().shutdown();
@@ -281,6 +301,112 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_5x5_pad2_backward) {
 DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_3x3_batch2_backward) {
     // [B=2, C=4, H=9, W=9], kernel=3, stride=3, padding=0 → [2, 4, 3, 3]
     run_avgpool_backward_compare("3x3 s=3 p=0 B=2 C=4", 3, 3, 0, {2, 4, 9, 9});
+}
+
+// ==============================================================================
+// D3 行为判据 ①：MaxPool「GPU 前向 → 取回 CPU 缓存 → CPU 反向」必须**响亮失败**
+//
+// 背景：MaxPool 的 CPU 反向依赖前向记录的 argmax 扁平索引（cached_max_indices_），
+// 而索引无法从 GPU 缓冲反推。修复前 GPU 前向既不写这两项、也不清任何 CPU 缓存 ⇒
+// 若该实例先前跑过一次 CPU 前向，`backward()` 会沿用**那次**的索引静默产出梯度；
+// 若没跑过，则 out_h_/out_w_ 为 0 使索引全为 SIZE_MAX、`continue` 掉整个循环 ⇒
+// **返回全零梯度且返回 success**（静默错值）。
+// 修复后：GPU 前向成功即清空 cached_input_/cached_max_indices_，门禁收紧 ⇒ 响亮失败。
+//
+// 可观测签名：`backward()` 的 `ok()` 为 false 且 error_code == not_initialized。
+// 反过来（若哪天有人把门禁松开）最可能的退化形态正是「ok() 为 true」——正是本用例要拦的。
+// ==============================================================================
+DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_gpu_forward_cpu_backward_fails_loudly) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    auto in   = make_input({1, 2, 6, 6});
+    auto grad = make_input({1, 2, 3, 3}, 99);
+
+    operators::MaxPoolOperator op(2, 2, 0);
+    op.set_compute_device(compute::compute_device::RHI);
+    auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+    // 真 GPU 前向（非静默 CPU 回退）——否则本用例就退化成「CPU 反向本来能跑」
+    DEBUG_EXPECT_TRUE(fwd.value().has_gpu());
+
+    // 取回 CPU 输入缓存（这是 DAG 训练器「GPU 反向失败 → 回退 CPU 反向」的必经一步）
+    DEBUG_EXPECT_TRUE(op.sync_cpu_backward_cache_from_gpu());
+
+    auto bwd = op.backward(grad);
+    // 修复前这里是 ok()==true 且梯度全零；修复后必须是响亮失败
+    DEBUG_EXPECT_FALSE(bwd.ok());
+    if (!bwd.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(bwd.error()),
+                        static_cast<int>(mylib::error_code::not_initialized));
+        std::cout << "[MaxPool GPU前向后CPU反向] 响亮失败(真实执行到断言): "
+                  << bwd.message() << std::endl;
+    }
+}
+
+// ==============================================================================
+// D3 行为判据 ②：AvgPool 同一条链必须**成功且与 CPU 参考一致**
+//
+// 与 MaxPool 的语义不对称（已核实）：AvgPool 的反向不需要 argmax，只依赖 cached_input_
+// 的 ndim/dims 与 out_h_/out_w_ ⇒ 清空缓存后由 sync_cpu_backward_cache_from_gpu()
+// 重新取回一次即可正确工作。这里同时钉住 D2：out_h_/out_w_ 若没在 GPU 前向补齐，
+// 要么 `bc = size/(out_h*out_w)` 除零（原 CRASH），要么门禁响亮失败——两种都不会「绿」。
+//
+// 可观测签名：ok() 为 true **且** 与 CPU 参考逐元素 max_diff < 阈值。
+// ==============================================================================
+DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_gpu_forward_cpu_backward_matches_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    // 3x3 走**通用**前向核：该核自己把 out_h_/out_w_ 当参数 ⇒ 同时检验 D2 的放置点
+    auto in   = make_input({1, 2, 9, 9});
+    auto grad = make_input({1, 2, 3, 3}, 99);
+
+    // CPU 参考
+    operators::AvgPoolOperator op_cpu(3, 3, 0);
+    auto cpu_fwd = op_cpu.forward(in);
+    DEBUG_EXPECT_TRUE(cpu_fwd.ok());
+    auto cpu_bwd = op_cpu.backward(grad);
+    DEBUG_EXPECT_TRUE(cpu_bwd.ok());
+    if (!cpu_bwd.ok()) return;
+
+    operators::AvgPoolOperator op(3, 3, 0);
+    op.set_compute_device(compute::compute_device::RHI);
+    auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+    DEBUG_EXPECT_TRUE(fwd.value().has_gpu());
+
+    DEBUG_EXPECT_TRUE(op.sync_cpu_backward_cache_from_gpu());
+
+    auto bwd = op.backward(grad);
+    DEBUG_EXPECT_TRUE(bwd.ok());
+    if (!bwd.ok()) {
+        std::cout << "[AvgPool GPU前向后CPU反向] 失败: " << bwd.message() << std::endl;
+        return;
+    }
+    DEBUG_EXPECT_EQ(bwd.value().size(), cpu_bwd.value().size());
+    const size_t n = std::min(bwd.value().size(), cpu_bwd.value().size());
+    size_t first_mismatch = n;   // 可观测签名：首个错位下标
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        const float d = std::fabs(bwd.value().data()[i] - cpu_bwd.value().data()[i]);
+        if (d > k_diff_threshold && first_mismatch == n) first_mismatch = i;
+        max_diff = std::max(max_diff, d);
+    }
+    std::cout << "[AvgPool GPU前向后CPU反向] max_diff=" << max_diff
+              << " first_mismatch=" << first_mismatch << " (n=" << n << ")" << std::endl;
+    DEBUG_EXPECT_EQ(first_mismatch, n);
+    DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
 }
 
 // ==============================================================================

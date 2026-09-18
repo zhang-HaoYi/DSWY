@@ -48,6 +48,12 @@ public:
     // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
     bool sync_cpu_backward_cache_from_gpu() override;
 
+    // GPU 张量反向（dX 不出 GPU）
+    // ⚠️ MaxPool 的 CPU 反向需要 argmax 索引，而索引无法从 GPU 缓冲反推 ⇒ 一旦前向走了
+    // GPU（cached_max_indices_ 被清空），`backward()` 会**响亮失败**而不是静默返回全零。
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
+        const gpu::GpuTensor& grad_output) override;
+
     // 参数列表（池化无参数，返回空）
     const std::vector<Parameter*>& parameters() override;
 
@@ -115,6 +121,13 @@ public:
 
     // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
     bool sync_cpu_backward_cache_from_gpu() override;
+
+    // GPU 张量反向（dX 不出 GPU）
+    // ⚠️ 与 MaxPool 的**语义不对称**（已核实）：AvgPool 的 CPU 反向不需要 argmax，只依赖
+    // `cached_input_` 的 ndim/dims 与 `out_h_/out_w_` ⇒ 「GPU 前向 → 取回 CPU 缓存 → CPU 反向」
+    // 这条链对 AvgPool 是**可用且结果正确**的（不是响亮失败）。
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
+        const gpu::GpuTensor& grad_output) override;
 
     // 参数列表（池化无参数，返回空）
     const std::vector<Parameter*>& parameters() override;

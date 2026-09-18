@@ -34,6 +34,7 @@
 #include "AI/neural_network/operators/conv2d_operator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/silu_operator.h"
+#include "AI/neural_network/operators/pooling_operator.h"
 #include "AI/neural_network/gpu/gpu_operator.h"
 #include "AI/neural_network/basic/parameter.h"
 
@@ -265,6 +266,125 @@ static void check_batch_norm_backward_gpu_tensor(compute::compute_context& ctx, 
               << ", dbeta max_diff=" << mdb << std::endl;
     DEBUG_EXPECT_TRUE(mdg < k_diff_threshold);
     DEBUG_EXPECT_TRUE(mdb < k_diff_threshold);
+}
+
+// ── MaxPool：dX 对拍（散射式反向，需要前向输出缓存做 argmax 定位） ──
+// 与 SiLU/Conv2d/BN 的关键差别：反向输入**有两份**（原始输入 x + 前向输出 y），
+// 且 dx 的几何是**输入**空间（H=W=6）而不是 dy 的输出空间（OH=OW=3）——
+// 形状写错时元素数断言与 shape 断言都会先炸。
+static void check_maxpool_backward_gpu_tensor(compute::compute_context& ctx, const char* tag) {
+    operators::MaxPoolOperator op_c(2, 2, 0);
+    operators::MaxPoolOperator op_g(2, 2, 0);
+
+    auto in   = make_input({2, 2, 6, 6}, 41);   // → 输出 [2,2,3,3]
+    auto grad = make_input({2, 2, 3, 3}, 43);
+
+    DEBUG_EXPECT_TRUE(op_c.forward(in).ok());
+    auto cpu_dx = op_c.backward(grad);
+    DEBUG_EXPECT_TRUE(cpu_dx.ok());
+    if (!cpu_dx.ok()) return;
+
+    op_g.set_compute_device(compute::compute_device::RHI);
+    auto fwd = op_g.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+    // 前向必须真的落在 GPU 上：`has_gpu()` 为 false 说明是静默 CPU 回退，
+    // 那样后面的 backward_gpu_tensor 只会因「缺前向 GPU 缓存」而失败，本用例就不再是对拍。
+    DEBUG_EXPECT_TRUE(fwd.value().has_gpu());
+
+    gpu::GpuTensor gpu_grad;
+    DEBUG_EXPECT_TRUE(to_gpu_tensor(ctx, gpu_grad, grad));
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op_g);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+    auto gpu_dx = gop->backward_gpu_tensor(gpu_grad);
+    DEBUG_EXPECT_TRUE(gpu_dx.ok());
+    if (!gpu_dx.ok()) {
+        std::cout << "[" << tag << "] 运行失败: " << gpu_dx.message() << std::endl;
+        return;
+    }
+    DEBUG_EXPECT_TRUE(gpu_dx.value().has_gpu_buffer());
+    DEBUG_EXPECT_FALSE(gpu_dx.value().has_host());
+    DEBUG_EXPECT_EQ(gpu_dx.value().element_count(), cpu_dx.value().size());
+
+    // dX 必须回落到**输入**空间几何
+    DEBUG_EXPECT_TRUE(gpu_dx.value().has_shape());
+    if (gpu_dx.value().has_shape() && gpu_dx.value().shape().size() == 4) {
+        DEBUG_EXPECT_EQ(gpu_dx.value().shape()[2], static_cast<size_t>(6));
+        DEBUG_EXPECT_EQ(gpu_dx.value().shape()[3], static_cast<size_t>(6));
+    }
+
+    const float md = max_diff_vs_cpu(ctx, gpu_dx.value(), cpu_dx.value());
+    std::cout << "[" << tag << "] maxpool grad_input max_diff=" << md << std::endl;
+    DEBUG_EXPECT_TRUE(md < k_diff_threshold);
+}
+
+// ── AvgPool：dX 对拍 + 「GPU 前向前提下 CPU 回退反向仍可用」的语义不对称对照 ──
+// 刻意取 kernel=3（非 2x2）走**通用**前向核：该核自己就把 out_h_/out_w_ 当参数，
+// 几何未补齐时它会因 out_elements==0 而静默回退 CPU ⇒ `has_gpu()` 是本用例对
+// 「输出几何必须在 run_gpu_forward **之前**补齐」这条修复的直接观测点。
+static void check_avgpool_backward_gpu_tensor(compute::compute_context& ctx, const char* tag) {
+    operators::AvgPoolOperator op_c(3, 3, 0);
+    operators::AvgPoolOperator op_g(3, 3, 0);
+
+    auto in   = make_input({2, 2, 9, 9}, 47);   // → 输出 [2,2,3,3]
+    auto grad = make_input({2, 2, 3, 3}, 53);
+
+    DEBUG_EXPECT_TRUE(op_c.forward(in).ok());
+    auto cpu_dx = op_c.backward(grad);
+    DEBUG_EXPECT_TRUE(cpu_dx.ok());
+    if (!cpu_dx.ok()) return;
+
+    op_g.set_compute_device(compute::compute_device::RHI);
+    auto fwd = op_g.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+    DEBUG_EXPECT_TRUE(fwd.value().has_gpu());
+
+    gpu::GpuTensor gpu_grad;
+    DEBUG_EXPECT_TRUE(to_gpu_tensor(ctx, gpu_grad, grad));
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op_g);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+    auto gpu_dx = gop->backward_gpu_tensor(gpu_grad);
+    DEBUG_EXPECT_TRUE(gpu_dx.ok());
+    if (!gpu_dx.ok()) {
+        std::cout << "[" << tag << "] 运行失败: " << gpu_dx.message() << std::endl;
+        return;
+    }
+    DEBUG_EXPECT_TRUE(gpu_dx.value().has_gpu_buffer());
+    DEBUG_EXPECT_FALSE(gpu_dx.value().has_host());
+    DEBUG_EXPECT_EQ(gpu_dx.value().element_count(), cpu_dx.value().size());
+    DEBUG_EXPECT_TRUE(gpu_dx.value().has_shape());
+    if (gpu_dx.value().has_shape() && gpu_dx.value().shape().size() == 4) {
+        DEBUG_EXPECT_EQ(gpu_dx.value().shape()[2], static_cast<size_t>(9));
+        DEBUG_EXPECT_EQ(gpu_dx.value().shape()[3], static_cast<size_t>(9));
+    }
+
+    const float md = max_diff_vs_cpu(ctx, gpu_dx.value(), cpu_dx.value());
+    std::cout << "[" << tag << "] avgpool grad_input max_diff=" << md << std::endl;
+    DEBUG_EXPECT_TRUE(md < k_diff_threshold);
+
+    // ── 语义不对称（已核实）：AvgPool 的 CPU 反向不需要 argmax ⇒ 「GPU 前向 →
+    //    sync_cpu_backward_cache_from_gpu() → CPU 反向」这条链**必须可用且正确**
+    //    （MaxPool 在同一条链上是响亮失败，见 test_gpu_pooling_backward 的对应用例）。──
+    DEBUG_EXPECT_TRUE(op_g.sync_cpu_backward_cache_from_gpu());
+    auto cpu_fb = op_g.backward(grad);
+    DEBUG_EXPECT_TRUE(cpu_fb.ok());
+    if (!cpu_fb.ok()) {
+        std::cout << "[" << tag << "] CPU 回退反向失败: " << cpu_fb.message() << std::endl;
+        return;
+    }
+    DEBUG_EXPECT_EQ(cpu_fb.value().size(), cpu_dx.value().size());
+    float fb_md = 0.0f;
+    const size_t fb_n = std::min(cpu_fb.value().size(), cpu_dx.value().size());
+    for (size_t i = 0; i < fb_n; ++i) {
+        fb_md = std::max(fb_md, std::fabs(cpu_fb.value().data()[i] - cpu_dx.value().data()[i]));
+    }
+    std::cout << "[" << tag << "] avgpool CPU-fallback dx max_diff=" << fb_md << std::endl;
+    DEBUG_EXPECT_TRUE(fb_md < k_diff_threshold);
 }
 
 // ── 用例 1：SiLU GPU 张量反向对拍（GL） ──
@@ -681,6 +801,41 @@ DEBUG_TEST_F(gpu_backward_tensor_fixture, silu_host_only_tensor_returns_invalid_
         std::cout << "[SiLU 无 GPU 缓冲梯度] 显式失败: " << r.message() << std::endl;
     }
 }
+
+// ── 用例 17：MaxPool GPU 张量反向（GL） ──
+// P3 新增：池化此前**完全没有** backward_gpu_tensor 覆盖（本文件只覆盖 Silu/Conv2d/BN）。
+DEBUG_TEST_F(gpu_backward_tensor_fixture, maxpool_backward_gpu_tensor_vs_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    check_maxpool_backward_gpu_tensor(ctx, "MaxPool(GL)");
+}
+
+// ── 用例 18：AvgPool GPU 张量反向（GL，走通用前向核） ──
+DEBUG_TEST_F(gpu_backward_tensor_fixture, avgpool_backward_gpu_tensor_vs_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    check_avgpool_backward_gpu_tensor(ctx, "AvgPool(GL)");
+}
+
+// ── DX12 池化反向：**未**加用例，见下方 D4 ──
+// 实测（P3，2026-09-18，本机 DX12）：池化的 HLSL 反向核**编译失败**，两个用例均红：
+//   Unexpected exception: 着色器编译失败: ... error X3013: 'InterlockedCompareExchange':
+//   no matching 3 parameter intrinsic method
+//   ... Possible intrinsic methods are:
+//   RWByteAddressBuffer<uint>.InterlockedCompareExchange(uint, uint, uint, out uint original)
+// 即 `pooling_shader.h` HLSL 侧的 AtomicAddFloat（`dx_raw.InterlockedCompareExchange(addr,
+// new, old)` 三参形式）在本机 DXC 上无匹配重载 ⇒ **DX12 的池化反向从未成功编译过**。
+// 这属于既有缺陷（HLSL 文本本次一字未改），按任务边界**不在 P3 修复**；
+// 若在这里保留两个必然失败的用例、或用早退把它们变绿，都会掩盖该事实。
+// ⇒ 只保留 GL 用例，DX12 侧登记为 D4（附原始失败日志）。
 
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);

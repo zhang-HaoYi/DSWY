@@ -40,6 +40,28 @@ bool extract_spatial_shape(const Tensor& t, size_t& h_out, size_t& w_out) {
     return false;
 }
 
+// 由输入单图 H/W 推导输出几何（与 CPU forward 同一公式：out = (in + 2p - k) / s + 1）
+//
+// 为什么单独抽一个助手：MaxPool / AvgPool 的 `forward_device` 都要在 GPU 链上补齐
+// `out_h_/out_w_`（P3 修复 D2），而这两个值同时服务于「前向通用核的参数」与
+// 「反向核的 dispatch 组数 / bc 换算」，必须只有一处公式。
+//
+// 与 CPU forward（pooling_operator.cpp `MaxPoolOperator::forward` / `AvgPoolOperator::forward`）
+// 的差别：CPU 版用 size_t 计算 `H + 2*p - k`，输入过小时会**无符号回绕**，仅靠实现定义的行为
+// 才偶然得到负数并被打到下游的 `out_h <= 0`。这里用带符号中间量，输入不足时显式写 0（= 无效），
+// 不依赖实现定义行为。in_h/in_w 为 0（形状未知）时**不写**入参，保留调用方既有值。
+void derive_out_hw(size_t in_h, size_t in_w, size_t kernel_size, size_t stride, size_t padding,
+                   int& out_h, int& out_w) {
+    if (in_h == 0 || in_w == 0 || kernel_size == 0 || stride == 0) return;
+    const long long s  = static_cast<long long>(stride);
+    const long long k  = static_cast<long long>(kernel_size);
+    const long long sp = static_cast<long long>(padding) * 2;
+    const long long eh = static_cast<long long>(in_h) + sp - k;
+    const long long ew = static_cast<long long>(in_w) + sp - k;
+    out_h = (eh >= 0) ? static_cast<int>(eh / s + 1) : 0;
+    out_w = (ew >= 0) ? static_cast<int>(ew / s + 1) : 0;
+}
+
 // 通用 2x2 池化前向 GPU 核（mode：0=Max 1=Avg）
 // 仅 kernel=2x2、stride=2、H/W 为偶数时触发；否则返回 failure 交由 forward_device 回退 CPU
 mylib::result<gpu::GpuTensor> pool_forward_gpu_impl(
@@ -468,10 +490,16 @@ mylib::result<Tensor> MaxPoolOperator::forward(const Tensor& input) {
 }
 
 mylib::result<Tensor> MaxPoolOperator::backward(const Tensor& grad_output) {
-    if (cached_input_.size() == 0) {
+    // D3（P3）门禁收紧：`cached_max_indices_` 为空（= 前向走了 GPU）或输出几何缺失时，
+    // 必须**响亮失败**而不是走下面的 `continue` 静默返回全零梯度。
+    // 原门禁只看 `cached_input_`，而 `sync_cpu_backward_cache_from_gpu()` 会把 `cached_input_`
+    // 填回来（GPU 前向后回退 CPU 反向的必经之路）⇒ 索引表为空也能溜过门禁。
+    if (cached_input_.size() == 0 || cached_max_indices_.empty() ||
+        out_h_ <= 0 || out_w_ <= 0) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::not_initialized,
-            "MaxPoolOperator::backward: 未执行前向传播或缓存已失效");
+            "MaxPoolOperator::backward: 未执行前向传播或缓存已失效"
+            "（GPU 前向不产出 argmax 索引，需走 backward_gpu_tensor）");
     }
 
     // 统一为 4D 处理
@@ -482,6 +510,14 @@ mylib::result<Tensor> MaxPoolOperator::backward(const Tensor& grad_output) {
     size_t C = g_4d.dim(1);
     size_t out_h = static_cast<size_t>(out_h_);
     size_t out_w = static_cast<size_t>(out_w_);
+
+    // 索引表长度必须与本次回传几何一致：否则下面的 `cached_max_indices_[out_idx]` 会越界读
+    // （原实现无任何边界检查）。CPU forward 恒定把它 resize 成 N*C*out_h*out_w，故这里是纯守卫。
+    if (cached_max_indices_.size() != N * C * out_h * out_w) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::not_initialized,
+            "MaxPoolOperator::backward: 最大值索引缓存长度与梯度形状不一致");
+    }
 
     // 使用 cached_input_ 的 4D 形状信息
     size_t H = was_3d ? cached_input_.dim(1) : cached_input_.dim(2);
@@ -562,8 +598,24 @@ mylib::result<gpu::ComputeOutput> MaxPoolOperator::forward_device(
         gpu_in_h_ = gpu_input_cache_.shape()[2];
         gpu_in_w_ = gpu_input_cache_.shape()[3];
     }
+    // ── D2（P3）：补齐输出几何，公式与 CPU forward 完全一致 ──
+    // **必须放在 run_gpu_forward 之前**（而不是只在下面的 GPU 成功分支里写）：
+    // 反向核的 dispatch 组数是 `bc * out_h * out_w`（见下方 backward_gpu_impl/
+    // backward_gpu_tensor），fresh 实例上 out_h_/out_w_ 恒为 0 ⇒ 组数为 0 ⇒ 反向
+    // 静默返回全零梯度、且返回 success。放在此处可同时覆盖「GPU 成功」与「CPU 回退」两条路径
+    //（CPU 回退分支随后用 forward() 覆写同一组值，取值相同，无副作用）。
+    derive_out_hw(gpu_in_h_, gpu_in_w_, kernel_size_, stride_, padding_, out_h_, out_w_);
+
     auto gout = gpu::GpuOperator::run_gpu_forward(in);
     if (gout.ok()) {
+        // ── D3（P3）：GPU 前向成功 ⇒ 本层 CPU 反向缓存必须失效 ──
+        // 否则「GPU 前向 → sync_cpu_backward_cache_from_gpu() → backward()」这条链会沿用
+        // 某个**更早**的 CPU 前向留下的陈旧缓存（本仓已有同类前科：BatchNorm 的
+        // 「一次性闩锁」静默陈旧梯度）。
+        // MaxPool 的 CPU 反向依赖 argmax 索引，而索引无法从 GPU 缓冲反推 ⇒ 清空后
+        // `backward()` 会**响亮失败**（not_initialized），而不是静默返回全零。
+        cached_input_ = Tensor();
+        cached_max_indices_.clear();
         return mylib::result<gpu::ComputeOutput>::success(
             gpu::ComputeOutput::gpu_result(gout.value(), in.layout));
     }
@@ -589,6 +641,123 @@ mylib::result<Tensor> MaxPoolOperator::backward_gpu_impl(const Tensor& grad_outp
         gpu_in_h_, gpu_in_w_,
         static_cast<size_t>(out_h_), static_cast<size_t>(out_w_),
         kernel_size_, stride_, padding_);
+}
+
+// MaxPool backward GPU 张量核（dX 不出 GPU）
+//
+// 与 run_gpu_backward 的分工：本入口的 dy 已在 GPU 上、返回值也在 GPU 上，全程零下载
+//（无上传、无读回）；run_gpu_backward 保留原样，供 CPU 梯度通道使用。
+// 反向所需的两份输入只能来自前向驻留缓存（零重传）：
+//   gpu_input_cache_  = 原始输入 x（在窗口内定位等于最大值的那个位置）
+//   gpu_output_cache_ = 前向输出 y（窗口最大值本身）
+mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
+    const gpu::GpuTensor& grad_output) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+    const size_t n = grad_output.element_count();
+    // 与 silu/conv2d/bn 的同名契约校验对齐：`set_host()` 能构造出「有 host、有 element_count、
+    // 但无 buffer」的合法对象，放行会让 bind_buffer 拿到空 shared_ptr。
+    if (!grad_output.has_gpu_buffer() || n == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "MaxPool backward: grad_output 无有效 GPU 缓冲");
+    }
+    // 反向输入必须来自前向的 GPU 驻留缓存；缺失则交由调用方回退 CPU
+    if (!gpu_input_cache_.has_gpu_buffer() || !gpu_output_cache_.has_gpu_buffer()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "MaxPool backward GPU: 缺少前向 GPU 输入/输出缓存");
+    }
+    // 几何必须由前向补齐（D2）；缺失时宁可不跑，也不要用 out_h=0 静默产出全零梯度
+    if (gpu_in_h_ == 0 || gpu_in_w_ == 0 || out_h_ <= 0 || out_w_ <= 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "MaxPool backward GPU: 前向几何缓存缺失");
+    }
+
+    const size_t in_h = gpu_in_h_;
+    const size_t in_w = gpu_in_w_;
+    const size_t oh = static_cast<size_t>(out_h_);
+    const size_t ow = static_cast<size_t>(out_w_);
+    const size_t in_elements = gpu_input_cache_.element_count();
+    const size_t bc = in_elements / (in_h * in_w);
+    // 尺寸守卫：dy 元素数必须恰好等于 bc*OH*OW —— 不等说明驻留缓存与本次梯度不同源，
+    // 继续算会用错几何静默产出错值梯度。
+    if (bc == 0 || bc * oh * ow != n) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "MaxPool backward GPU: 梯度元素数与前向几何不一致");
+    }
+
+    // dx 必须预置零（散射式反向：未被任何窗口命中的位置要保持 0）
+    gpu::GpuTensor gpu_dx;
+    if (!ctx.allocate_gpu_tensor(gpu_dx, in_elements, LayoutKind::image)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    std::vector<float> zeros(in_elements, 0.0f);
+    gpu_dx.set_host(zeros, LayoutKind::image);
+    if (!ctx.upload_to_gpu(gpu_dx)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    // 归还「dX 不出 GPU」契约：预置零用的 host 镜像用完即弃。
+    // `host_data_` 的定义本就是「可选 CPU 镜像：仅上传/读回时填充，GPU 常驻缓存时可为空」，
+    // 而 silu/conv2d/bn 三个算子的 backward_gpu_tensor 返回的 dx **都没有** host 镜像
+    //（它们的反向核会写满 dx，无需预置零）。池化是第一个需要预置零的算子：若保留这个镜像，
+    // 同一接口在四个算子上就返回**不同构**的对象，下游按 `has_host()` 分流的逻辑会被误导。
+    // 真要读回时 `download_from_gpu` 会自行 resize 重建镜像，故此处清空无副作用。
+    gpu_dx.host_data().clear();
+    if (gpu_input_cache_.has_shape()) {
+        gpu_dx.set_shape(gpu_input_cache_.shape());
+    } else if (grad_output.has_shape() && grad_output.shape().size() == 4) {
+        gpu_dx.set_shape({grad_output.shape()[0], grad_output.shape()[1], in_h, in_w});
+    }
+
+    auto* disp = ctx.dispatcher();
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_maxpool_backward_hlsl
+        : gpu::shaders::k_maxpool_backward_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "maxpool_backward";
+    cfg.push_constants = {
+        static_cast<uint32_t>(in_h),
+        static_cast<uint32_t>(in_w),
+        static_cast<uint32_t>(bc),
+        static_cast<uint32_t>(kernel_size_),
+        static_cast<uint32_t>(stride_),
+        static_cast<uint32_t>(padding_),
+        static_cast<uint32_t>(oh),
+        static_cast<uint32_t>(ow)
+    };
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},
+        {2, rhi::descriptor_type::storage_buffer, 1, 0},
+        {3, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "MaxPool backward 着色器设置失败");
+    }
+    // 绑定顺序与 maxpool_backward_gpu_impl 完全一致：dy=0, x=1, y=2, dx=3
+    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &gpu_input_cache_.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &gpu_output_cache_.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(3, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * oh * ow), 1, 1);
+    if (!dr.success) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "MaxPool backward 调度失败: " + dr.error_message);
+    }
+    // dX 不下载：直接返回 GPU 缓冲
+    return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
 }
 
 // MaxPool lazy 下载 GPU 输入缓存到 CPU 反向缓存
@@ -706,10 +875,19 @@ mylib::result<Tensor> AvgPoolOperator::forward(const Tensor& input) {
 }
 
 mylib::result<Tensor> AvgPoolOperator::backward(const Tensor& grad_output) {
+    // D3（P3）门禁收紧：输出几何缺失时必须响亮失败。
+    // 修好 D2 之后 `out_h_/out_w_` 在 GPU 链上已由 forward_device 补齐，此门禁是把
+    // 「D2 万一没修好」的形态从**静默全零**变成**响亮失败**（`bc`/`out_h` 为 0 时下面
+    // `grad_out_data[...]` 会按 0 宽索引，产出全零梯度且返回 success）。
     if (cached_input_.size() == 0) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::not_initialized,
             "AvgPoolOperator::backward: 未执行前向传播或缓存已失效");
+    }
+    if (out_h_ <= 0 || out_w_ <= 0) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::not_initialized,
+            "AvgPoolOperator::backward: 输出几何缺失（未执行前向传播）");
     }
 
     // 统一为 4D 处理
@@ -834,8 +1012,23 @@ mylib::result<gpu::ComputeOutput> AvgPoolOperator::forward_device(
         gpu_in_h_ = gpu_input_cache_.shape()[2];
         gpu_in_w_ = gpu_input_cache_.shape()[3];
     }
+    // ── D2（P3）：补齐输出几何，公式与 CPU forward 完全一致 ──
+    // **必须放在 run_gpu_forward 之前**，对 AvgPool 尤其关键：通用前向核自己就把
+    // out_h_/out_w_ 当参数（见下方 forward_gpu_impl 的 `pool_forward_general_gpu_impl(...,
+    // static_cast<size_t>(out_h_), static_cast<size_t>(out_w_), ...)`），fresh 实例上恒为 0
+    // ⇒ out_elements = 0 ⇒ `allocate_gpu_tensor` 拒绝 0 元素 ⇒ **非 2x2 的通用前向核在
+    // fresh 实例上恒静默回退 CPU**（只在 GPU 成功分支里赋值无法修好这一条，那时核已跑完）。
+    // 同时它也修掉反向核的 `bc = size / (out_h*out_w)` 除零。
+    derive_out_hw(gpu_in_h_, gpu_in_w_, kernel_size_, stride_, padding_, out_h_, out_w_);
+
     auto gout = gpu::GpuOperator::run_gpu_forward(in);
     if (gout.ok()) {
+        // ── D3（P3）：GPU 前向成功 ⇒ 本层 CPU 反向缓存失效 ──
+        // 与 MaxPool 的**语义不对称**（已核实）：AvgPool 的 CPU 反向不需要 argmax，
+        // 只依赖 `cached_input_` 的 ndim/dims 与 `out_h_/out_w_` ⇒ 清空后
+        // `sync_cpu_backward_cache_from_gpu()` 会重新取回一次，CPU 反向**可用且正确**
+        //（而 MaxPool 在同一条链上是响亮失败）。清空的目的是不沿用更早那次 CPU 前向的陈旧输入。
+        cached_input_ = Tensor();
         return mylib::result<gpu::ComputeOutput>::success(
             gpu::ComputeOutput::gpu_result(gout.value(), in.layout));
     }
@@ -860,6 +1053,105 @@ mylib::result<Tensor> AvgPoolOperator::backward_gpu_impl(const Tensor& grad_outp
         grad_output, gpu_in_h_, gpu_in_w_,
         static_cast<size_t>(out_h_), static_cast<size_t>(out_w_),
         kernel_size_, stride_, padding_);
+}
+
+// AvgPool backward GPU 张量核（dX 不出 GPU）
+//
+// 与 MaxPool 的差别：AvgPool 反向**不需要**前向输出缓存（无 argmax），核内只按几何把
+// dy 均匀摊回窗口 ⇒ 绑定只有 [0]=dy、[1]=dx 两个（与 avgpool_backward_gpu_impl 同序）。
+// 前向输入缓存仍然要求存在：它是「本层前向确实走过 GPU」的证据，也是 in_elements/bc 的
+// 权威来源（避免拿调用方给的形状凭空推算）。
+mylib::result<gpu::GpuTensor> AvgPoolOperator::backward_gpu_tensor(
+    const gpu::GpuTensor& grad_output) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+    const size_t n = grad_output.element_count();
+    if (!grad_output.has_gpu_buffer() || n == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "AvgPool backward: grad_output 无有效 GPU 缓冲");
+    }
+    if (!gpu_input_cache_.has_gpu_buffer()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "AvgPool backward GPU: 缺少前向 GPU 输入缓存");
+    }
+    if (gpu_in_h_ == 0 || gpu_in_w_ == 0 || out_h_ <= 0 || out_w_ <= 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "AvgPool backward GPU: 前向几何缓存缺失");
+    }
+
+    const size_t in_h = gpu_in_h_;
+    const size_t in_w = gpu_in_w_;
+    const size_t oh = static_cast<size_t>(out_h_);
+    const size_t ow = static_cast<size_t>(out_w_);
+    const size_t in_elements = gpu_input_cache_.element_count();
+    const size_t bc = in_elements / (in_h * in_w);
+    if (bc == 0 || bc * oh * ow != n) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "AvgPool backward GPU: 梯度元素数与前向几何不一致");
+    }
+
+    gpu::GpuTensor gpu_dx;
+    if (!ctx.allocate_gpu_tensor(gpu_dx, in_elements, LayoutKind::image)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    std::vector<float> zeros(in_elements, 0.0f);
+    gpu_dx.set_host(zeros, LayoutKind::image);
+    if (!ctx.upload_to_gpu(gpu_dx)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, ctx.last_error());
+    }
+    // 同 MaxPool：预置零用的 host 镜像用完即弃，保持与 silu/conv2d/bn 的返回对象同构
+    gpu_dx.host_data().clear();
+    if (gpu_input_cache_.has_shape()) {
+        gpu_dx.set_shape(gpu_input_cache_.shape());
+    } else if (grad_output.has_shape() && grad_output.shape().size() == 4) {
+        gpu_dx.set_shape({grad_output.shape()[0], grad_output.shape()[1], in_h, in_w});
+    }
+
+    auto* disp = ctx.dispatcher();
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
+        ? gpu::shaders::k_avgpool_backward_hlsl
+        : gpu::shaders::k_avgpool_backward_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.name = "avgpool_backward";
+    cfg.push_constants = {
+        static_cast<uint32_t>(in_h),
+        static_cast<uint32_t>(in_w),
+        static_cast<uint32_t>(bc),
+        static_cast<uint32_t>(kernel_size_),
+        static_cast<uint32_t>(stride_),
+        static_cast<uint32_t>(padding_),
+        static_cast<uint32_t>(oh),
+        static_cast<uint32_t>(ow)
+    };
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "AvgPool backward 着色器设置失败");
+    }
+    // 绑定顺序与 avgpool_backward_gpu_impl 完全一致：dy=0, dx=1
+    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * oh * ow), 1, 1);
+    if (!dr.success) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "AvgPool backward 调度失败: " + dr.error_message);
+    }
+    // dX 不下载：直接返回 GPU 缓冲
+    return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
 }
 
 // AvgPool lazy 下载 GPU 输入缓存到 CPU 反向缓存
