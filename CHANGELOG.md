@@ -2,7 +2,7 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.33
+**最新版本**: 1.14.34
 **更新日期**: 2026-09-18
 
 ---
@@ -49,6 +49,92 @@
 ### 🔄 Changed
 
 - **LLM 后端惰性构建**（`examples/灵枢/src/llm_chat_service.{h,cpp}` + `src/app.cpp`）：`init()` 不再创建 client；新增 `ensure_client()`——仅当 `send_message` 触发且（client 未构建 或 当前模型与上次构建模型不一致）时才 `create_llm_client` 重建（`built_model_` 记录构建时模型）；`reconfigure` 仅更新配置并置空 `built_model_`，不立即重建；`app.cpp` 移除初始化失败回退 stub 的逻辑，对话服务始终使用真实 `llm_chat_service`（其余视图服务仍为 stub）
+
+---
+
+## [1.14.34] - 2026-09-18
+
+### 🐛 修复 池化反向全链路（P3 实现 `29b00426` + P3 修复轮 `6510b342`）
+
+> 两块合并进同一版本节：`29b00426`（池化反向修复本体）此前只落台账、未进 CHANGELOG；`6510b342` 是其质量门复审后的修复轮。
+> 计划台账详见 `docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md` 的「P3 实施实况」与「P3 修复轮实况」。
+
+**A. 池化反向修复本体（`29b00426`）**
+
+- **GLSL 反向核改核心 CAS 原子加法**：`k_maxpool_backward_glsl` / `k_avgpool_backward_glsl` 原用裸
+  `atomicAdd(float)` + `#extension GL_EXT_shader_atomic_float`，在本机驱动（AMD Radeon 610M / GL 4.6 Core，
+  三个浮点原子扩展实测均不可用）**编译失败**（`no matching overloaded function found`）⇒ 改为核心
+  `atomicCompSwap` CAS 循环（零扩展依赖），dx 缓冲以 `uint` 视图声明（std430 下与 float 同宽同布局）。
+- **GPU 前向补齐输出几何（D2）**：`MaxPoolOperator::AvgPoolOperator::forward_device` 在 `run_gpu_forward`
+  **之前**用新增的 `derive_out_hw()` 写 `out_h_/out_w_` —— 此前只在 CPU 前向写，fresh 实例恒为 0 ⇒
+  反向核 dispatch 组数为 0（**合法空操作、返回 success 的全零梯度**）/ AvgPool 整数除零崩溃；
+  且非 2x2 的 AvgPool 通用前向核在 `out_elements == 0` 时恒静默回退 CPU（死码）。
+- **GPU 前向后 CPU 反向缓存失效（D3）**：两个 `forward_device` 的 GPU 成功分支清空 `cached_input_`
+  （MaxPool 另清 `cached_max_indices_`），并把 `backward()` 门禁收紧为「缓存非空 + 几何就绪」⇒
+  MaxPool 走「GPU 前向 → 取回 CPU 缓存 → CPU 反向」这条链时**响亮失败**（argmax 索引无法从 GPU 缓冲反推），
+  而不是沿用更早 CPU 前向的陈旧索引静默产出梯度；AvgPool 同链**可用且正确**（CPU 反向只需形状，语义不对称已核实）。
+- **新增 `MaxPoolOperator::backward_gpu_tensor` / `AvgPoolOperator::backward_gpu_tensor`**（梯度进、dX 出、全程不出 GPU）
+  + 尺寸/形状守卫（dy 元素数 vs 前向几何、`grad_output` 必须有 GPU 缓冲）。
+
+**B. P3 修复轮（`6510b342`，质量门复审后）**
+
+- **B（Important-1，guard-only）MaxPool 反向补「驻留输出缓存同源」守卫**：
+  `gpu_operator.h:78` **先**写 `gpu_input_cache_`、`:81` 才调 `forward_gpu_impl`，而 `gpu_output_cache_`
+  **只在成功分支**写、失败既不清也不置空 ⇒「曾成功过一次 + 本次 GPU 前向失败」时缓存对不同源 ⇒
+  反向核用**陈旧 y** 定位 argmax ⇒ 一次原子加都不执行 ⇒ 返回 success 而 dX 全零（陈旧 y 更小时还会越界读），
+  而 `dag_trainer` 会把 success 的结果当权威值写回并 `continue`。修法：新增
+  `gpu_output_cache_.element_count() != bc*oh*ow` ⇒ `failure(unavailable)`（与相邻「缺前向缓存」守卫同码）。
+  **可达性为未复现的推断**（本仓未找到生产者）；**AvgPool 的反向核不绑 y**（只 dy/dx）⇒ 守卫只适用 MaxPool。
+- **D（M-6）通用池化前向核「窗口内零个有效元素」与 CPU 参考对齐**：Avg 分支原 `sum / count` 是 `0.0/0.0 = NaN`、
+  Max 分支原输出 `-FLT_MAX`，而 CPU 参考均为 `0.0f`（`(count > 0) ? … : 0.0f` / `max_idx == SIZE_MAX ⇒ 0.0f`）。
+  GLSL 与 HLSL 各改两处；Max 用 `found` 标志（严格 `>`，与 CPU 同语义）。⚠️ 通用核的 **Max 分支不可达**
+  （`MaxPoolOperator::forward_gpu_impl` 只走 2x2 快路径）⇒ **对称修正、零覆盖**。
+- **C（顺手修 D4）HLSL 池化反向 CAS 三参 → 四参**：`dx_raw.InterlockedCompareExchange(addr, new_bits, old_bits)`
+  （该 API **没有**三参返回式重载，且实参序与 GLSL 相反）⇒ 改
+  `dx_raw.InterlockedCompareExchange(addr, old_bits, new_bits, orig)`，即
+  `(dest, compare=旧值, value=新值, out 原值)`，与 GLSL `atomicCompSwap(mem, compare, data)` 参数序逐位对齐；
+  `asint` → `asuint`。真机 DX12（NVIDIA RTX 5060 / `D3DCompile` `cs_5_1`）实测：**不再报
+  `X3013: no matching 3 parameter intrinsic method`**（编译阻塞解除，用例可进入数值对拍阶段）。
+  ⚠️ 但**数值仍不对** ⇒ 新登记 **D5**（见下）⇒ **不得**读作「DX12 池化反向已可用」。
+- **A（诚实性修正，零行为变化）**：① 更正源码注释/台账里「GLSL 与 HLSL 两侧语义现已同构」这一**过宽表述** ——
+  线程映射 / dispatch 组数 / push_constants 三点同构，但 **CAS 助手层面原本不等价**（见 C，含旧→新表述对照）；
+  并把「本机驱动两个扩展皆无」改为**中性且限定范围**的表述（不得读成 `atomicAdd(float)` 普遍不可用）；
+  ② 台账口径「新增 2 条 D3 判据」更正为「**D2 放置点 + 语义不对称判据**」（AvgPool 的 D3 清空数值上不可观测）；
+  ③ 删除 `sync_cpu_backward_cache_from_gpu()` 返回值上的**恒真空断言**（该函数三条路径全 `return true`
+  且忽略 `download_from_gpu` 返回值）—— 两处改为裸调用，可观测效果交由紧随其后的 `backward()` 承担；
+  ④ GL 扩展探针加 `glew_manager::is_initialized()` 前置校验（无上下文时打印「未探测」，不再输出会被误读的 `no/no/no`）。
+
+**C. 验证（五个目标全绿，既有基线未移动）**
+
+```
+test_gpu_pooling_backward : 15/15（新增 3 条：B 守卫 1 + D 空窗口 GL/DX12 2）
+test_gpu_pooling          : 4/4（max_diff 全 0）
+test_gpu_backward_tensor  : 18/18（原 18 例逐条保持；DX12 池化用例**加回验证后再次撤除**，见 D5）
+test_gpu_c2f              : 22/22（loss 轨迹 max_diff = 1.49012e-08，逐位不变）
+test_gpu_concat_layout    : 16/16（逐位不变）
+```
+
+- 新增用例的可观测签名（非 `max_diff` 孤证）：B = `backward_gpu_tensor()` 返回
+  `failure(unavailable)`（`"…前向输出缓存与本次几何不同源（驻留 y 元素数 4 ≠ 16）…"`）；
+  D = `nonfinite=0` + `first_mismatch(超容差)=200(n=200)` + `has_gpu()==true`
+  （修复前为 `nonfinite=72` / `first_mismatch=0`）。
+- 三轮反例实验（`#if 0` / `#else` 逐字节还原原式）：**恰好 1 红 / 2 红 / 2 红**，均命中目标用例，
+  逐字节还原（SHA256 前后相等），事后 grep 临时标记零命中。
+
+**D. 已知问题（新登记，未修）**
+
+- **D5 —— DX12 池化反向：编译已通、数值仍错**。真机 `max_diff = 0.993`(MaxPool) / `0.110778`(AvgPool)
+  （同用例的 CPU 回退通道仍为 `0` ⇒ 错在 GPU 核）；把寻址从字节 `idx*4` 改成元素 `idx` 更差（`1.98` / `0.796`）。
+  **推断根因**（未被隔离验证）：`D3DCompile`/`cs_5_1` 下**只有** `RWByteAddressBuffer` 的四参 CAS 可用
+  （typed `RWStructuredBuffer<*>` 家族**没有** `InterlockedCompareExchange`，离线实测 `X3088`），
+  而本仓 DX12 的 `storage_buffer` UAV 一律按结构化创建
+  （`include/rhi/directx12/dx12_descriptor_set.h:379-381`，`StructureByteStride = sizeof(float)`）
+  ⇒ 「raw/字节地址视图 × 结构化描述符」不匹配。修复方向在 RHI 侧（为该缓冲提供 `StructureByteStride == 0`
+  的 raw UAV 视图），**不在 shader 文本内** ⇒ P4（SPPF GPU 化）的 DX12 前置仍未成立。
+- 其余只登记项：`gl_shader.h:369` / `dx12_shader.h:651` 编译失败**抛异常**而非返回 false（穿透整个前向/反向，
+  本轮实测其后果为测试退出期 `0xC0000409`）；`gpu_operator.h` 缓存失效**单向**（B 守卫的根因，本轮未动基类）；
+  `derive_out_hw` 早退静默保留旧值；`[DIAG]` 常驻 INFO 日志；通用前向核 Max 分支零覆盖；
+  窗口内全部元素恰为 `-FLT_MAX` 时 Max 仍有精确值级差异。
 
 ---
 

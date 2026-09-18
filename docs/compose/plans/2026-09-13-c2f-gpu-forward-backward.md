@@ -3315,7 +3315,7 @@ test_gpu_concat_layout    : [==========] 16 tests ran / [  PASSED  ] 16
 ```
 
 新增 2 条 D3 判据的可观测签名（非 `max_diff` 孤证）：
-> **【P3 修复轮 2026-09-19 补正 · A2】「2 条 D3 判据」口径**不准 **：AvgPool 的 D3 清空（对
+> **【P3 修复轮 2026-09-18 补正 · A2】「2 条 D3 判据」口径**不准 **：AvgPool 的 D3 清空（对
 > `cached_input_`）在数值上**不可观测** —— 其 CPU `backward` 只读 `cached_input_` 的 ndim/dims、
 > 从不读数值；而 `avgpool_gpu_forward_cpu_backward_matches_cpu` 用的是**全新实例**（缓存本就为空）
 > ⇒ 把 `AvgPoolOperator::forward_device` 里那两行 `cached_input_ = Tensor();` 撤掉，该用例**照样绿**。
@@ -3363,7 +3363,7 @@ test_gpu_concat_layout    : [==========] 16 tests ran / [  PASSED  ] 16
 | 同上 | `k_avgpool_backward_glsl`：binding 1 改 `uint dxu[]`(`:308`)、CAS 助手(`:313-320`)、调用点(`:378`) | `:303` / `:308` / `:313` / `:378` |
 | 同上 | HLSL 侧两个 `AtomicAddFloat`（`:541`/`:618`）**一字未改**（保持 GLSL/HLSL 同构：同线程映射、同 dispatch 组数、同 push_constants） | `:541` / `:618` |
 
-> **【P3 修复轮 2026-09-19 补正 · A1】上一格「保持 GLSL/HLSL 同构」是**过宽的假命题**：
+> **【P3 修复轮 2026-09-18 补正 · A1】上一格「保持 GLSL/HLSL 同构」是**过宽的假命题**：
 > **线程映射 / dispatch 组数 / push_constants 三点确实同构**，但 **CAS 助手层面当时并不等价** ——
 > GLSL 是 `atomicCompSwap(dxu[idx], prev, floatBitsToUint(uintBitsToFloat(prev) + val))`
 > （`pooling_shader.h:228-235` / `:313-320`，compare=prev、value=prev+val），
@@ -3384,7 +3384,7 @@ test_gpu_concat_layout    : [==========] 16 tests ran / [  PASSED  ] 16
 | 同上 | **新增** `AvgPoolOperator::backward_gpu_tensor`（绑定序 dy=0/dx=1；`host_data().clear()` `:1109`） | `:1064` / `:1080` / `:1109` |
 | `tests/ai/neural_network/test_gpu_pooling_backward.cpp` | 夹具新增 **GL 扩展能力探针**（一次性打印，D1 决策依据留档）(`:68`) | `:68` |
 | 同上 | **新增** `maxpool_gpu_forward_cpu_backward_fails_loudly`(`:319`) / `avgpool_gpu_forward_cpu_backward_matches_cpu`(`:362`)（D3 两条行为判据） | `:319` / `:362` |
-<!-- 【P3 修复轮 2026-09-19 补正 · A2】上格的「D3 两条行为判据」应读作「**D2 放置点 + 语义不对称**两条行为判据」：
+<!-- 【P3 修复轮 2026-09-18 补正 · A2】上格的「D3 两条行为判据」应读作「**D2 放置点 + 语义不对称**两条行为判据」：
      AvgPool 那条的 D3 清空数值上不可观测（CPU 反向只读 cached_input_ 的形状、且该用例是全新实例 ⇒ 撤掉清空仍绿）。
      完整的判据清单与反例实验见「### P3 修复轮实况」。 -->
 | `tests/ai/neural_network/test_gpu_backward_tensor.cpp` | 新增 `check_maxpool_backward_gpu_tensor`(`:275`) / `check_avgpool_backward_gpu_tensor`(`:327`) + 两个 GL 用例(`:807`/`:818`)；DX12 用例**撤除**并就地登记 D4(`:828`) | `:275` / `:327` / `:807` / `:818` / `:828` |
@@ -3471,7 +3471,7 @@ CPU 回退分支会用自己的 `forward()` 覆写同一组值（取值相同）
   ⇒ 全库没有能覆盖「非 2×2 通用前向核在 fresh 实例上是否真跑 GPU」的既有目标（这正是 C2 揭露的覆盖空洞）。
   **未修**（不在本任务范围）。
 
-### P3 修复轮实况（2026-09-19，BASE `20238b6c`，实现提交 `6510b342`）
+### P3 修复轮实况（2026-09-18，BASE `20238b6c`，实现提交 `6510b342`）
 
 > **行号口径**：本节「新」= 本修复轮落地后的工作树行号；「BASE」= `20238b6c` 时点行号。两组**分开列，不得混用**。
 > **BASE 实测**：开工 `git rev-parse HEAD` = `20238b6c…`（与本任务指定一致）；
@@ -4150,7 +4150,7 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7
     `test_gpu_pooling_backward` **10 例 3P/6F/1C → 12/12**（0 FAILED / 0 CRASHED）。
     **仍挂账**：**D4 = DX12 池化反向 HLSL 从未编译成功**（`InterlockedCompareExchange` 三参报 X3013，本轮只登记未修，
     新增的 DX12 用例已撤除而非改绿）⇒ **P4 的 DX12 前置仍未成立**。
-    <!-- 【P3 修复轮 2026-09-19 补正】D4 的**编译**阻塞已解除（HLSL 改四参，真机 DX12 不再报 X3013，
+    <!-- 【P3 修复轮 2026-09-18 补正】D4 的**编译**阻塞已解除（HLSL 改四参，真机 DX12 不再报 X3013，
          反例实验 18 OK + 2 FAILED 全为 X3013）；但真机数值仍不对 ⇒ 新登记 **D5**（数值错，
          见「### P3 修复轮实况」C 项与 `test_gpu_backward_tensor.cpp:834` 起的就地注释）。
          ⇒ **「P4 的 DX12 前置仍未成立」这句结论不变**，只是原因从「编译不过」变为「编译过但数值错」。 -->
@@ -4199,7 +4199,7 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7
   `build/tests/Release/<模块>/`，本次是首次构建 `build/tests/Release/neural_network/test_gpu_pooling_backward.exe`
   （同目录已有 `test_gpu_pooling.exe`，说明只是 `test_gpu_pooling_backward` 漏建、非目录约定不同），
   GL-only 夹具 `:55`；当前 GL 上已红/崩）**转绿**（**已实现 → 见「P3 实施实况」：修复后 12/12 = 原 10 例 + 新增 2 条 D3 判据**）；
-  <!-- 【P3 修复轮 2026-09-19 补正 · A2】「新增 2 条 D3 判据」应读作「**D2 放置点 + 语义不对称**两条行为判据」
+  <!-- 【P3 修复轮 2026-09-18 补正 · A2】「新增 2 条 D3 判据」应读作「**D2 放置点 + 语义不对称**两条行为判据」
        （AvgPool 那条的 D3 清空在数值上不可观测 ⇒ 不构成 D3 的判据）。详见「### P3 修复轮实况」A2 项。 -->
   `test_gpu_pooling` 保持 **4/4**（已复跑，`max_diff=0`）。两者**不在** `test_ai` 聚合里（只有 `test_gpu_sppf` 在 `tests/ai/CMakeLists.txt:617`）。
 - **【2026-09-18 补正】上一条的「开工前须向用户呈报一个设计岔路」已由用户裁定 = 方案 A**（清 `cached_max_indices_` +
