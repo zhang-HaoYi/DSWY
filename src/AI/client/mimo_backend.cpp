@@ -24,6 +24,9 @@ mimo_client::mimo_client(const mimo_config& config)
     if (!base.empty() && base.back() == '/') base.pop_back();
     m_http = std::make_unique<llm_http_client>(base, config.timeout);
     m_http->set_retry(3, 1000);
+    if (!config.api_key.empty()) {
+        m_http->set_default_header("Authorization", "Bearer " + config.api_key);
+    }
     m_model = config.default_model;
 }
 

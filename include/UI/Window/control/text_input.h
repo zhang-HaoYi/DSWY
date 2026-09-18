@@ -11,6 +11,7 @@
 #include "../core/font_manager.h"
 #include "../core/ui_event.h"
 #include "base.h"
+#include <SDL2/SDL.h>
 
 namespace ui {
 namespace control {
@@ -292,6 +293,21 @@ public:
 
         auto* key = e.key();
         if (!key) return false;
+
+        // Ctrl+V 粘贴
+        bool ctrl = (key->modifiers & static_cast<int>(ui_key_mod::ctrl)) != 0;
+        if (ctrl && key->key_code == static_cast<int>(ui_key_code::v)) {
+            const char* clip = SDL_GetClipboardText();
+            if (clip && clip[0] != '\0') {
+                std::string paste(clip);
+                size_t byte_idx = utf8_char_to_byte_index(text_, cursor_char_pos_);
+                text_.insert(byte_idx, paste);
+                cursor_char_pos_ += static_cast<int>(utf8_char_count(paste));
+                reset_cursor_blink();
+                if (on_change_) on_change_(text_);
+            }
+            return true;
+        }
 
         size_t total_chars = utf8_char_count(text_);
 

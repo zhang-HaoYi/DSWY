@@ -48,6 +48,11 @@ public:
             case SDL_KEYDOWN: {
                 ui_key_code key = convert_keycode(e.key.keysym.sym);
                 out_event = ui_event::key_down(key, e.key.repeat != 0, out_native_id);
+                // 传递修饰键（Ctrl/Shift/Alt）
+                auto* kd = out_event.key();
+                if (kd) {
+                    kd->modifiers = convert_sdl_modifiers(e.key.keysym.mod);
+                }
                 return true;
             }
             case SDL_KEYUP: {
@@ -179,6 +184,16 @@ public:
     }
 
 private:
+    static int convert_sdl_modifiers(uint16_t sdl_mod) {
+        int mod = 0;
+        if (sdl_mod & KMOD_SHIFT) mod |= static_cast<int>(ui_key_mod::shift);
+        if (sdl_mod & KMOD_CTRL)  mod |= static_cast<int>(ui_key_mod::ctrl);
+        if (sdl_mod & KMOD_ALT)   mod |= static_cast<int>(ui_key_mod::alt);
+        if (sdl_mod & KMOD_CAPS)  mod |= static_cast<int>(ui_key_mod::caps_lock);
+        if (sdl_mod & KMOD_NUM)   mod |= static_cast<int>(ui_key_mod::num_lock);
+        return mod;
+    }
+
     uint32_t extract_window_id_impl(const SDL_Event& e) const {
         if (e.type == SDL_WINDOWEVENT) return e.window.windowID;
         if (e.type >= SDL_KEYDOWN && e.type <= SDL_MOUSEWHEEL) return e.key.windowID;

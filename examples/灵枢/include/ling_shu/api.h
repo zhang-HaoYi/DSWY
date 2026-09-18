@@ -12,6 +12,7 @@
 // ============================================================================
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -38,6 +39,15 @@ struct chat_message_info {
     std::string sender;            // 发送者名（"你" / "灵枢" / "Claw"）
     std::string content;           // 正文
     std::string time_label;        // 展示用时间
+};
+
+// 流式回调集合：各回调在后台流式线程被调用（非 UI 线程），
+// UI 侧需自行回投 UI 线程后再更新控件
+struct stream_callbacks {
+    // 思考过程增量（delta_reasoning_content 累积）
+    std::function<void(const std::string&)> on_reasoning;
+    // 真实回复正文增量（delta_content 累积）
+    std::function<void(const std::string&)> on_content;
 };
 
 // 任务文件变更条目（工作区·变更页）
@@ -114,8 +124,33 @@ public:
     virtual std::optional<chat_message_info> send_message(std::uint64_t session_id,
                                                           const std::string& content) = 0;
 
+    // 流式发送：思考/正文增量经 cbs 分发（后台线程调用），返回值语义同
+    // send_message。默认实现返回 nullopt（stub 未接入）
+    virtual std::optional<chat_message_info> send_message_stream(
+        std::uint64_t session_id, const std::string& content, bool enable_thinking,
+        const stream_callbacks& cbs)
+    {
+        (void)session_id; (void)content; (void)enable_thinking; (void)cbs;
+        return std::nullopt;
+    }
+
     // 【AI 接入点】新建会话（当前 stub 仅生成空会话骨架）
     virtual chat_session_info create_session() = 0;
+
+    // 【AI 接入点】获取当前后端可用模型列表
+    virtual std::vector<std::string> list_models() = 0;
+
+    // 【AI 接入点】切换当前使用的模型
+    virtual void set_model(const std::string& model_name) = 0;
+
+    // 【AI 接入点】获取当前后端名称（如 "openai" / "anthropic" / "stub"）
+    virtual std::string current_backend() = 0;
+
+    // 【AI 接入点】动态切换 API 配置（用户在弹窗配置后调用）
+    // 返回 true 表示新配置已生效
+    virtual bool set_api_config(const std::string& base_url, const std::string& api_key) {
+        (void)base_url; (void)api_key; return false;
+    }
 };
 
 // ---- 任务服务 ----
@@ -219,6 +254,9 @@ public:
         s.title = "新对话";
         return s;
     }
+    std::vector<std::string> list_models() override { return {}; } // stub 无可用模型
+    void set_model(const std::string&) override {}                 // stub 不切换模型
+    std::string current_backend() override { return "stub"; }      // 返回后端名
 private:
     std::uint64_t next_id_ = 1;
 };

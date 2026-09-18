@@ -470,6 +470,19 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         gpu_xhat_.set_shape(input.shape());  // 形状随驻留，惰性下载后 cached_xhat_ 形状与梯度匹配
         gpu_bwd_buffers_valid_ = true;
 
+        // 但必须让**上一轮**的 CPU 反向缓存失效：本算子的 GPU 前向是唯一「不写 CPU 反向缓存」的
+        // 形态，若不清空，sync_cpu_backward_cache_from_gpu() 与 backward() 的惰性入口会以
+        // 「cached_xhat_ 非空」早退 ⇒ 退化为一次性闩锁 ⇒ 连续两个 batch 时第 2 个 batch 会沿用
+        // 第 1 个 batch **输入**的 x̂/inv_std/统计量来对本轮梯度求导 ⇒ 静默陈旧梯度。
+        // 契约与 conv2d/silu 的「每轮前向重置」一致（CPU 前向本就无条件刷新这些缓存）。
+        // 只失效 CPU 缓存、不动 gpu_* 驻留缓冲：GPU 反向走 resident_ok 分支（只读
+        // gpu_xhat_/gpu_stats_mean_/gpu_stats_var_），故 GPU 链零传输复用不受影响。
+        // 失败路径**不**清（失败将回退 CPU 前向，此时保留上一轮的缓存才是可用的）。
+        cached_xhat_ = Tensor();
+        cached_inv_std_.clear();
+        cached_batch_mean_.clear();
+        cached_batch_var_.clear();
+
         // 输出携带形状，供 GPU→GPU 链后算子解析
         out.set_shape(input.shape());
         return mylib::result<gpu::GpuTensor>::success(std::move(out));

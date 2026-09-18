@@ -303,7 +303,13 @@ public:
             }
         }
 
-        return dispatch_to_controls(e);
+        // 滚轮兜底：控件层无人消费滚轮事件（如自由气泡布局的消息区）时，
+        // 交给宿主注册的 on_wheel 回调处理（返回 true 表示已消费）
+        bool consumed = dispatch_to_controls(e);
+        if (!consumed && e.type == ui_event_type::mouse_wheel && on_wheel) {
+            if (on_wheel(e)) return true;
+        }
+        return consumed;
     }
 
     bool dispatch_to_controls(ui_event& e) {
@@ -312,6 +318,10 @@ public:
         }
         return false;
     }
+
+    // 全局滚轮兜底回调：handle_event 中控件未消费滚轮事件时调用，
+    // 回调返回 true 表示已消费（参数为原始事件，wheel 值在 event.mouse()->wheel_y）
+    std::function<bool(ui_event&)> on_wheel;
 
     // ===== 状态管理 =====
     scene_state get_state() const { return state_; }

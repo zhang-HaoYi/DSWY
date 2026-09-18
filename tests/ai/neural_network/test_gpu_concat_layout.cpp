@@ -761,6 +761,177 @@ DEBUG_TEST_F(gpu_concat_layout_fixture, concat_all_gpu_missing_metadata_not_sile
     DEBUG_EXPECT_TRUE(r_b.gpu_ok || !r_b.message.empty());   // 失败必须带原因（不得无声）
 }
 
+// ------------------------------------------------------------------------------
+// P2b：**非拼接维度不一致** ⇒ 不得走 shader、不得返回 success
+//
+// 形状：in0 [1,4,6,6]（144 元素）+ in1 **[1,4,5,5]**（**100 元素**）、dim=1。
+//   宿主取 first_shape=[1,4,6,6] ⇒ prefix=1、suffix=36；dim_sizes 只读各输入的
+//   `shape[dim_]`（=4、4，拼接维允许不同）⇒ total_dim=8、total_elems=1*8*36=288。
+//   但 in1 只有 100 个元素，而核内对 i=1 取
+//     src = (p * ds_i + (c - cum)) * suffix + s
+//   最大 = (0*4 + 3)*36 + 35 = **143 > 99** ⇒ **越界读 44 个元素**（未定义数据），
+//   算子却返回 success 且输出仍在 GPU（静默错值同族）。
+// CPU 路径在同形下会**响亮拒绝**（`concat_operator.cpp:120`
+//   "concat forward_multi: 输入形状在非拼接维度上不一致"）⇒ GPU 比 CPU 更宽松。
+// ⇒ 宿主必须在 shader 之前拦下，并走**已有的单一 CPU 回退出口**（由 CPU 前向报错）。
+//
+// ⚠️ 此处**不能**复用 `run_concat_all_gpu`：它在 `:387-390` 先跑 CPU 参考，
+//   而违约形状下 CPU 参考自身就会失败（`!cpu_ok`）⇒ 须自行构造 GPU 输入
+//   （构造步骤与 `run_concat_all_gpu:393-407` 同构：逐输入 allocate/set_host/
+//     set_shape/upload → `from_gpu`）。
+// ------------------------------------------------------------------------------
+DEBUG_TEST_F(gpu_concat_layout_fixture, concat_all_gpu_non_concat_dim_mismatch_falls_back) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+
+    operators::ConcatOperator op(1);
+    auto in0 = make_ramp({1, 4, 6, 6}, 0.0f);      // 144 元素（suffix 的基准）
+    auto in1 = make_ramp({1, 4, 5, 5}, 1000.0f);   // 100 元素（非拼接维 5 != 6）
+
+    // 元断言：CPU 路径在同形下必须响亮拒绝 —— 修复后 GPU 侧正是依赖它给出错误；
+    // 若它静默成功，本用例的「修复后绿」就失去意义（须先确认这条前提成立）。
+    auto cpu_r = op.forward_multi({in0, in1});
+    std::cout << "[C-mismatch] CPU 参考路径: ok=" << cpu_r.ok()
+              << " msg=[" << (cpu_r.ok() ? std::string("<success>") : cpu_r.message()) << "]"
+              << std::endl;
+    DEBUG_EXPECT_TRUE(!cpu_r.ok());
+    DEBUG_EXPECT_TRUE(!cpu_r.ok() && cpu_r.message().find("非拼接维度上不一致") != std::string::npos);
+
+    // 每个输入都上传 GPU 并用 from_gpu ⇒ 通过 `all_gpu` 门，压到 shader 路径的入口
+    std::vector<gpu::ComputeInput> gpu_inputs;
+    gpu_inputs.reserve(2);
+    for (auto* t : {&in0, &in1}) {
+        gpu::GpuTensor gt;
+        DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(gt, t->size(), LayoutKind::image));
+        gt.set_host(t->values(), LayoutKind::image);
+        gt.set_shape(t->shape());
+        DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(gt));
+        gpu_inputs.push_back(gpu::ComputeInput::from_gpu(gt, LayoutKind::image));
+    }
+    for (auto& ci : gpu_inputs) {
+        DEBUG_EXPECT_TRUE(ci.has_gpu());
+    }
+
+    auto r = op.forward_multi_device(gpu_inputs);
+    const bool ok = r.ok();
+    const bool took_shader = ok && r.value().has_gpu();   // 成功时输出在 GPU ⇔ 走了 shader
+    const std::string msg = ok ? std::string("<success>") : r.message();
+    std::cout << "[C-mismatch] forward_multi_device: ok=" << ok
+              << " took_shader=" << took_shader << " msg=[" << msg << "]" << std::endl;
+
+    // 修复前签名：`ok=1 && took_shader=1` —— 核内按 in0 的 prefix/suffix 去 in1 的第
+    //   100..143 号元素读数据（越界），返回的却是「看起来成功」的 GPU 张量。
+    // 修复后签名：`ok=0 && took_shader=0`，消息来自 CPU 前向的形状校验。
+    DEBUG_EXPECT_TRUE(!ok);
+    DEBUG_EXPECT_TRUE(!took_shader);
+    DEBUG_EXPECT_TRUE(msg.find("非拼接维度上不一致") != std::string::npos);
+}
+
+// ------------------------------------------------------------------------------
+// I-1（P2b 质量门修复轮）：**声明形状自洽于 first_shape 但缓冲元素数不足**
+//   ⇒ 不得走 shader、不得返回 success
+//
+// 与上一条 [C-mismatch] 互补：那里靠「非拼接维不一致」直接被 P2b 守卫看见；
+//   这里声明形状**逐维与 first_shape 全等**（rank 与各维皆等 ⇒ P2b 守卫全绿），
+//   唯一破绽是「形状乘积 144 ≠ 缓冲元素数 100」。此时：
+// ⚠️ **行号时点**：下述 `concat_operator.cpp` 行号为 **BASE `4e4d0edd` 时点**（HEAD `5bad5a94`
+//   为 `:351` 守卫 / `:382` 形状分支 / `:386-397` 元素数反推分支）；与同轮台账（用 HEAD 行号）
+//   口径不同，引用前须先重测。
+//     ① `concat_operator.cpp:342` 的 P2b 守卫看不见（形状彼此一致）；
+//     ② 因为 `gpu.has_shape()` 为真，`:354` 的**形状分支**直接 `continue`
+//        ⇒ **绕过** `:362-369` 的元素数反推分支（那条分支恰恰能发现
+//        `100 % 36 != 0`）；
+//     ③ 核内仍按 in0 的 `suffix = 36` 为 in1 取到下标
+//        `(0*4 + 3)*36 + 35 = 143 > 99` ⇒ **越界读 44 个 float**，
+//        而算子照旧返回 success、输出仍在 GPU ⇒ 与 P2b 完全同形的「越界读 + 静默 success」。
+//
+// 结构背景（审查者已查实，本文件作者已复核）：**全库无任何位置强制**
+//   `prod(shape_) == element_count_` —— `GpuTensor::set_buffer`
+//   （`include/AI/neural_network/gpu/gpu_tensor.h:31-36`）与 `set_shape`（`:48`）
+//   互不校验，`compute_context::allocate_gpu_tensor` 也只按调用方给的 `element_count`
+//   建缓冲（`compute_context.h:163-191`）。
+// ⚠️ **可达性口径**：这是**防护性缺口**，**不是已证缺陷** —— 尚未找到现存的
+//   shape↔count 不一致生产者（触发仍需上游自己也出错）⇒ 本用例证明的是
+//   「守卫不再被绕过」，**不是**「生产中已经越界读」。
+//
+// 构造（**不复用 `run_concat_all_gpu`**：它在 `:387-390` 先跑 CPU 参考，而本形态的
+//   参考侧会被下面的 cpu 镜像判为形状不一致 ⇒ 参考自身失败）：
+//   in0 = [1,4,6,6]（144 元素，形状与元素数自洽）—— first_shape 的来源；
+//   in1 = 缓冲**只装真实数据 [1,4,5,5] 的 100 个元素**，却把声明形状伪设为
+//         [1,4,6,6]（= first_shape，`prod = 144 ≠ element_count = 100`）。
+//   同时给 in1 配一个 **cpu 镜像**（真形状 [1,4,5,5]）—— 修复后守卫把该输入归口到
+//   `cpu_fallback()`，而回退出口的「响亮失败」正是由这个真形状镜像给出的
+//   （CPU 前向按非拼接维 5 != 6 拒绝）。**若不给 cpu 镜像**，回退会信任伪声明形状
+//   并把缺的 44 个元素补 0（返回一个「形状自洽的错值 success」）—— 这说明
+//   `cpu_fallback` 本体对「shape↔count 不一致」本身是**盲的**，属本次未修的残留。
+//
+// 断言签名：
+//   修复前 `ok=1 took_shader=1`（越界读 + 静默 success 的直接证据）；
+//   修复后 `ok=0 took_shader=0`（消息来自 CPU 前向的形状校验）。
+// ------------------------------------------------------------------------------
+DEBUG_TEST_F(gpu_concat_layout_fixture, concat_all_gpu_shape_count_mismatch_falls_back) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+
+    operators::ConcatOperator op(1);
+    auto in0 = make_ramp({1, 4, 6, 6}, 0.0f);           // 144 元素（first_shape 的来源）
+    auto in1_true = make_ramp({1, 4, 5, 5}, 1000.0f);   // 100 元素（真实数据与真形状）
+
+    // in0：正常 GPU 张量（声明形状与元素数自洽：144 == 144）
+    gpu::GpuTensor gt0;
+    DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(gt0, in0.size(), LayoutKind::image));
+    gt0.set_host(in0.values(), LayoutKind::image);
+    gt0.set_shape(in0.shape());
+    DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(gt0));
+
+    // in1：缓冲按**真实容量 100** 分配（⇒ 修复前的核内越界读是真实越界，不是复用更大缓冲），
+    //      随后 `set_shape` 伪声明为 first_shape、`set_buffer` 显式声明元素数 = 100。
+    //      ⚠️ 这两步互不校验（gpu_tensor.h:31-36 / :48）⇒ 得到「形状自洽、元素数不足」的形态。
+    gpu::GpuTensor gt1;
+    DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(gt1, in1_true.size(), LayoutKind::image));
+    gt1.set_host(in1_true.values(), LayoutKind::image);
+    gt1.set_shape({1, 4, 6, 6});                                       // ← 伪声明：与 first_shape 全等
+    gt1.set_buffer(gt1.buffer(), in1_true.size(), LayoutKind::image);  // ← 元素数 = 100（不足）
+    DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(gt1));
+
+    // 元断言（构造前提，非结论）：
+    DEBUG_EXPECT_EQ(static_cast<size_t>(144), static_cast<size_t>(1 * 4 * 6 * 6));  // prod(伪声明形状)
+    DEBUG_EXPECT_EQ(static_cast<size_t>(100), in1_true.size());
+    DEBUG_EXPECT_EQ(static_cast<size_t>(100), gt1.element_count());                 // 与 prod 不符
+    DEBUG_EXPECT_EQ(in0.shape().size(), gt1.shape().size());                        // rank 相同
+    DEBUG_EXPECT_EQ(in0.shape()[1], gt1.shape()[1]);
+    DEBUG_EXPECT_EQ(in0.shape()[2], gt1.shape()[2]);                                // 6（真形状的该维是 5）
+    DEBUG_EXPECT_EQ(in0.shape()[3], gt1.shape()[3]);
+
+    gpu::ComputeInput ci0 = gpu::ComputeInput::from_gpu(gt0, LayoutKind::image);
+    gpu::ComputeInput ci1 = gpu::ComputeInput::from_gpu(gt1, LayoutKind::image);
+    ci1.cpu = in1_true;   // 真形状 [1,4,5,5] 的 CPU 镜像（见上方「构造」说明）
+    DEBUG_EXPECT_TRUE(ci0.has_gpu());
+    DEBUG_EXPECT_TRUE(ci1.has_gpu());
+    DEBUG_EXPECT_TRUE(!ci0.has_cpu());   // 走 `all_gpu` 门必须两个输入都有 GPU 缓冲
+
+    auto r = op.forward_multi_device({ci0, ci1});
+    const bool ok = r.ok();
+    const bool took_shader = ok && r.value().has_gpu();   // 成功时输出在 GPU ⇔ 走了 shader
+    const std::string msg = ok ? std::string("<success>") : r.message();
+    std::cout << "[I-1] forward_multi_device: ok=" << ok
+              << " took_shader=" << took_shader << " msg=[" << msg << "]" << std::endl;
+
+    DEBUG_EXPECT_TRUE(!ok);
+    DEBUG_EXPECT_TRUE(!took_shader);
+    DEBUG_EXPECT_TRUE(msg.find("非拼接维度上不一致") != std::string::npos);
+}
+
 // ==============================================================================
 // main 入口
 // ==============================================================================

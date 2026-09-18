@@ -81,6 +81,11 @@ adapter->initialize(adapter_cfg);
 window_id wid2 = wm.register_window(std::move(adapter), "Tool Window");
 ```
 
+> **IME 提示（v3.11.7）**：`create_window` 在创建原生 SDL 窗口前会设置
+> `SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1")`——Windows 下 SDL2 默认不显示输入法候选窗
+> （仅 composition 输入生效），该 hint 必须在窗口创建**前**设置；经 `register_window`
+> 注册外部适配器时需自行保证。
+
 ### 多窗口管理
 
 `window_manager` 内部维护 `std::unordered_map<window_id, std::unique_ptr<window_context>>` 和 `std::unordered_map<uint32_t, window_id>` 双映射表（原生 ID 快速查找）。
@@ -428,6 +433,25 @@ s.add_control_model_ptr(std::move(mdl));
 >> 注意：`add_control<T>(args...)` 通过 `set_text(args...)` 转发文本参数。
 >> 内部调用 `factory_registry::create_control(type)` 创建控件实例，然后通过 `unique_ptr<model>` 存入 `scene.get_controls()` 容器。
 
+#### 控件裁剪矩形（v3.11.7 新增）
+
+`control::model` 支持可选裁剪矩形，渲染时压入/弹出 scissor（`push_scissor`/`pop_scissor`），
+用于滚动区域内的控件避免越界绘制（如聊天气泡限制在消息区内，不覆盖输入框）：
+
+```cpp
+// 方式1：预创建 model（可直接设置裁剪），再注册进 scene
+auto mdl = std::make_unique<control::model>();
+mdl->load(label::get_static_type());
+mdl->set_clip_rect(ui::rect{10, 10, 400, 500});   // 仅在该矩形内绘制
+s.add_control_model_ptr(std::move(mdl));
+
+// 方式2：对已注册的 model 补设/取消裁剪
+for (auto& m : s.get_controls()) {   // const std::vector<unique_ptr<control::model>>&
+    m->set_clip_rect(ui::rect{10, 10, 400, 500});
+    // m->clear_clip_rect();         // 取消裁剪
+}
+```
+
 ### 事件分发策略
 
 ```cpp
@@ -455,6 +479,18 @@ bool scene::handle_event(ui_event& e) {
     return false;                            // 未消费
 }
 ```
+
+> **滚轮兜底（v3.11.7）**：`handle_event` 实际实现中，`dispatch_to_controls` 未消费
+> 且事件为 `mouse_wheel` 时，会调用公共成员 `on_wheel`（`std::function<bool(ui_event&)>`），
+> 回调返回 `true` 表示已消费。适用于控件层无人处理滚轮的场景（如自由气泡布局的消息区），
+> 滚轮值位于 `event.mouse()->wheel_y`：
+>
+> ```cpp
+> scene.on_wheel = [&area](ui_event& e) {
+>     return area.scroll(e.mouse()->wheel_y);   // 返回 true 即已消费
+> };
+> ```
+>
 
 ### 焦点导航算法（P3-4 新增）
 

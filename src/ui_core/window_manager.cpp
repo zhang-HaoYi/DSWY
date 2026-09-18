@@ -44,6 +44,10 @@ window_id window_manager::create_window(const ui_config& cfg) {
     // ================================================================
     // 步骤1：创建原生 SDL 窗口（按 cfg.render_backend 选择渲染后端）
     // ================================================================
+    // 关键：启用 IME 候选窗 UI（Windows 下 SDL2 默认不显示输入法候选窗，
+    // 仅 composition 输入生效；必须在窗口创建前设置）
+    SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
+
     int pos_x = (cfg.x < 0) ? static_cast<int>(SDL_WINDOWPOS_CENTERED) : cfg.x;
     int pos_y = (cfg.y < 0) ? static_cast<int>(SDL_WINDOWPOS_CENTERED) : cfg.y;
 

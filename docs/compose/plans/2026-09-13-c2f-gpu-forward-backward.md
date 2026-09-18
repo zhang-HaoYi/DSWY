@@ -2462,7 +2462,7 @@ git commit -m "feat(neural_network): C2f GPU 驻留前向（cv1→chunk→bottle
 > - ✅ **GL 后端的链式 GPU 反向已可信**（e1218b7 修复绑定镜像 + 本轮 18/18 双后端实测）⇒ 原文
 >   "⚠️ GL 不可信、需先端到端对拍"的警告**撤销**；仍建议把端到端对拍作为 Task 6 的验收手段（不要只看 `ok()`）。
 > - ⚠️ 与本任务无关、但会让静默错值更难发现的两条既有缺陷（Task 6 须处置，见台账行）：
->   ① `BatchNormOperator` 训练态 GPU 前向不清自身 CPU 反向缓存（第 2 个 batch 起沿用旧 x̂/inv_std）；
+>   ① `BatchNormOperator` 训练态 GPU 前向不清自身 CPU 反向缓存（第 2 个 batch 起沿用旧 x̂/inv_std）（✅ 2026-09-17 补注：**1.14.31 已修**，实现提交 `64e79ad0`，见本文件「P2 实施实况」/「P2 质量门修复轮实况」）；
 >   ② `dag_trainer.cpp:539-541` 在 `sync_cpu_backward_cache_from_gpu()` 返回 false 时 `print(_war) + continue`。
 
 ---
@@ -2954,7 +2954,7 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 | Task 4 收尾（未提交的 fail-first harness） | `tests/ai/neural_network/test_gpu_sppf.cpp` 与 `tests/ai/CMakeLists.txt`、`tests/ai/neural_network/CMakeLists.txt` 两处改动**故意保持未提交**：作为后续修池化 GPU 段者的现成 fail-first harness，当前报 `1 PASSED / 3 FAILED`，三个失败同源（`SPPF GPU: mp1 失败: MaxPool GPU 回退缺少 CPU 输入`），GL 与 DX12 皆然。⇒ 池化段修好前**不得**把它加入 `test_ai` 聚合当作必须绿的目标，也不得提交 | 后续/独立项（修池化 GPU 段时） |
 | Task 4 收尾（MaxPool 只读排查，行号均在 `pooling_operator.cpp`） | `cached_input_`/`cached_max_indices_`/`out_h_`/`out_w_` 只在 CPU 前向写入（`:389`/`:402-403`/`:414`/`:458`），GPU 前向一概不写；`sync_cpu_backward_cache_from_gpu` 在 `cached_input_` 非空时提前返回（`:598`）且只重建 `cached_input_`（`:599-603`）；`backward` 只以 `cached_input_` 为门（`:471`），随后索引 `cached_max_indices_`（`:500`）并无边界检查地散射（`:504`）。后果一：GPU 前向之后的 CPU 反向会把**全零梯度当成功**返回（`out_h_`/`out_w_` 为 0 ⇒ 循环体从不执行），batch 或形状变化则越界读写。后果二（更严重）：**GPU 反向路径本身是坏的** —— `backward_gpu_impl`（`:585-592`）把为 0 的 `out_h_`/`out_w_` 传给 `maxpool_backward_gpu_impl`（`:207`、`:267-268`）⇒ 派发 0 个工作组（合法空操作、被报告为成功）⇒ GPU 反向静默返回全零 dX；AvgPool 同型实现于 `:290` 整数除零。可达性：当前任何生产/配置网络都不可达（无生产网络构造 `(2,2,0)` 的 MaxPool，SPPF 用 `(k,1,k/2)`，AvgPool 只在测试里实例化），但只差一行配置 —— 无参数的 `max_pool2d` 项会反序列化为默认 `(2,2,0)`，而它满足 GPU 条件。既有测试现状：`test_gpu_pooling_backward.exe` 今天在 GL 上已失败（maxpool 2x2 报 1 failure、avgpool 2x2 整数除零崩溃），而 `test_gpu_pooling.exe` 4/4 通过 ⇒ **GPU 前向是对的、缺陷限于反向**。**建议的最小修复（本轮不实施）**：`MaxPoolOperator::forward_device` 的 GPU 成功分支（`:566` 之后）清空 `cached_input_`、清空 `cached_max_indices_`，并由 `gpu_in_h_`/`gpu_in_w_` 设置 `out_h_` 与 `out_w_`；`AvgPoolOperator::forward_device`（`:838` 之后）同样处理；并把 `:471` 的 CPU 门收紧为同时要求 `cached_max_indices_` 非空 | 独立项，既有代码，不在本 spec 范围 |
 | Task 4 收尾（Task 7 口径） | 既有失败/崩溃的池化测试（`test_gpu_pooling_backward`）加上上述未提交的 `test_gpu_sppf` harness ⇒ Task 7 的回归清扫**不得**把它们当作本次新引入的回归；须**先决定**是修池化反向缺陷还是显式排除该测试，再跑端到端验收 | **Task 7 开工时** |
-| Task 4 收尾（两轮用例加固时实测，阻塞输入域加固） | `BatchNormOperator` 的 GPU 前向**不**清空自身 CPU 反向缓存（`batch_norm_operator.cpp:463-468` 只置 `gpu_bwd_buffers_valid_`，不清 `cached_xhat_`/`cached_inv_std_`/`cached_batch_mean_`/`cached_batch_var_`），而 `sync_cpu_backward_cache_from_gpu()`（`:802-807`）与 `backward()` 的惰性入口（`:201-203`）都在 `cached_xhat_` 非空时提前返回 ⇒ 连续两个 batch 时第 2 个 batch 沿用上一 batch 的 x̂/inv_std、静默算出错误梯度（C2f 内部 BN 的 `sync + CPU backward` 回退**就是生产路径**，见上一行）。实证：单独 `BatchNormOperator` 两轮不同输入 GPU forward→sync→CPU backward 与 CPU 参考对拍 `max_diff` 1.19e-07 → **0.608**；`test_gpu_c2f` 的两轮用例一旦把第 2 轮输入换成不同 seed，与参考组差 **0.787**（正向输出仍对拍 1.5e-06，故缺陷在回退反向侧）。**建议的最小修复（本轮不实施）**：训练态 `forward_gpu_impl` 在 dispatch 成功后清空上述四个 CPU 缓存（与 `conv2d_operator.cpp:649-661`、`silu_operator.cpp:156-168` 的既有契约一致）；修好后即可把 `test_gpu_c2f` 两轮用例的输入也换成不同 seed，获得输入域的静默陈旧门禁 | 后续/独立项（修好后启用输入域加固） |
+| Task 4 收尾（两轮用例加固时实测，阻塞输入域加固） | `BatchNormOperator` 的 GPU 前向**不**清空自身 CPU 反向缓存（`batch_norm_operator.cpp:463-468` 只置 `gpu_bwd_buffers_valid_`，不清 `cached_xhat_`/`cached_inv_std_`/`cached_batch_mean_`/`cached_batch_var_`），而 `sync_cpu_backward_cache_from_gpu()`（`:802-807`）与 `backward()` 的惰性入口（`:201-203`）都在 `cached_xhat_` 非空时提前返回 ⇒ 连续两个 batch 时第 2 个 batch 沿用上一 batch 的 x̂/inv_std、静默算出错误梯度（C2f 内部 BN 的 `sync + CPU backward` 回退**就是生产路径**，见上一行）。实证：单独 `BatchNormOperator` 两轮不同输入 GPU forward→sync→CPU backward 与 CPU 参考对拍 `max_diff` 1.19e-07 → **0.608**；`test_gpu_c2f` 的两轮用例一旦把第 2 轮输入换成不同 seed，与参考组差 **0.787**（正向输出仍对拍 1.5e-06，故缺陷在回退反向侧）。**建议的最小修复（本轮不实施）**：训练态 `forward_gpu_impl` 在 dispatch 成功后清空上述四个 CPU 缓存（与 `conv2d_operator.cpp:649-661`、`silu_operator.cpp:156-168` 的既有契约一致）；修好后即可把 `test_gpu_c2f` 两轮用例的输入也换成不同 seed，获得输入域的静默陈旧门禁 | ✅ **已实施（1.14.31，实现提交 `64e79ad0`）** —— 修法与行内「建议的最小修复」逐字一致；`test_gpu_c2f` 两轮用例第 2 轮已换不同 seed（输入域加固已启用）。行内「后续/独立项（修好后启用输入域加固）」为该行登记时点的状态 |
 | **Task 5 实施发现（✅ 已由 e1218b7 修复；以下保留为历史机理与判据记录）** | **GL 绑定状态镜像会误跳 `glBindBufferBase`，使 shader 读到 0 / 写到别处 ⇒ GL 后端下链式 GPU 反向静默产出错值。** 机理：`gl_bind_cached`（`include/rhi/opengl/gl_descriptor_set.h:49-57`）按 `(kind, index) → GL 句柄` 记录"已绑定"，命中即跳过 `glBindBufferBase`；但**缓冲销毁未登记**（`gl_resources.h` 的 `~gl_buffer` → `glDeleteBuffers` 会把该绑定点的实际状态清空/置 0，而镜像仍留着旧句柄），此后 `glGenBuffers` 复用同名句柄时即命中镜像 → 该 bind 被跳过 → 该绑定点实际为空 ⇒ **输入读 0、输出写不进去**。**实测证据（Task 5 一轮内全部可复现）**：① 同一份 C2f GPU 反向代码 DX12/CPU 逐元素一致（干净 `max_diff=2.15e-06`、参数梯度 `5.72e-06`；NaN 注入 `非有限=0`/全 0/与 CPU `max_diff=0`），GL 侧 `max_diff=5.71`，且**注入与干净两条路径给出逐字节相同的 `grad_input`**（= 反向根本不读上游梯度）；② 在**首个反向 dispatch 之前**调用 `reset_gl_bind_state()` 后，首级 silu 反向立即精确到 `1.19e-07`（清空前同一调用返回全 0）；③ 给刚释放的缓冲预置 777 毒值可证明该 dispatch 确实执行并写了输出（777 计数 0 / 零计数 512）⇒ 失败特征正是"绑定点被误跳"；④ 一次 reset 不足以修好整链（链内叶子算子每次反向都会销毁自己绑过的 dx/dw/db/dgamma/dbeta，镜像反复失效），**批处理模式同样错**（实测 `max_diff=3.26`，故 T16 的分批并不能规避）；⑤ 叶子算子单算子反向测试（`test_gpu_backward_tensor` 16/16）与 C2f 前向测试全绿，说明缺陷只在**长的、每次 dispatch 都分配/销毁缓冲**的链上暴露。**建议的最小修复（本任务不实施：`include/rhi/` 不在 Task 5 允许改动范围）**：镜像命中时先校验句柄仍有效（`glIsBuffer(handle)` 为假则不跳过），或在 `~gl_buffer`/显式销毁路径清空该句柄相关的镜像条目 —— 二者任一即可；修好后 `test_gpu_c2f` 的两个 GL 用例应转绿（它们已保持严格断言，可直接当验收门禁）。**（历史警告，已失效）** —— 该缺陷已由 **e1218b7**（2026-09-14，GL 绑定镜像在对象销毁时按句柄失效）修复；本轮双后端复测 `test_gpu_c2f` **18/18**（GL 干净路径 `max_diff=1.43051e-06`，NaN 注入与干净路径不再逐字节相同 ⇒ 反向确实读上游梯度）⇒ **GL 的链式 GPU 反向已可信**，原"不得依赖 GL"的限制撤销（仍建议把端到端对拍作为 Task 6 的验收手段）。⚠️ 同族绕过路径（复审 I1）仍未处置，见下方 I1 行 | ✅ 已修复（e1218b7） |
 | Task 5 实施发现（计划保真） | 本节初稿 Step 3 后半段的 `sync_cpu_backward_cache_from_gpu` **内联实现作废**（旧副本）：真实实现由 Task 4 交付（含每轮前向重置判据 + 长度守卫，`cached_flows_` 赋值在子算子遍历之后）⇒ 已在本节 Step 3 标注并以源码为准；初稿 Step 1 的测试只覆盖 1 个用例（无反例实验、无 NaN 注入、无参数梯度回填断言），实际交付 3 个用例 + 反例实验（见本节 Step 1/4b） | 已完成（Task 5） |
 | Task 5 实施发现（形态裁定） | I3 的最终 sanitize **未新写 shader**：改用 `grad_input + 全零 GPU 张量`（`_elementwise_add` 加法 shader 自带 `isnan/isinf → 0`），全零加数按（元素数, 布局）缓存于成员 `gpu_sanitize_zero_`（只分配+上传一次、只被 bind 为输入故恒为零）。代价：一次加法 kernel、零下载、零新 shader；反例实验（临时移除 → DX12 注入用例红 `非有限=512` → 还原 → 绿 `非有限=0 零元素=512`）证明其必要性 | 已完成（Task 5） |
@@ -3144,6 +3144,126 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 - **验收判据**：新增「同一实例连续两轮**不同输入** forward→sync→backward」用例 + 反例实验（注释掉重置 ⇒ 应恰只有该用例红）；修好后把 `test_gpu_c2f` 两轮用例的第 2 轮输入换成不同 seed（获得输入域的静默陈旧门禁）。
 - **风险**：低（只加清空，不动数值路径其它部分）。
 
+**P2 实施实况（2026-09-17，BASE `46b74321`，实现提交 `64e79ad0`；另含注释校正 `a03634de`，本节回写为第 3 笔）**
+
+> ⚠️ **BASE 说明**：派单时 BASE = `46b74321`；实施过程中用户在**同一分支**上另行提交了 `bd1ebe6b`（`refactor(client): use runtime::registry::KeyValueRegistry in factory`，含其进行中的 `examples/大庚剑阵` 与文档改动），故 `64e79ad0` 的父提交是 `bd1ebe6b`。**本项未触及该提交的任何文件**（three-file diff 见下），两提交内容零交集。
+> **提交拆分说明**：派单建议 2 笔（实现+测试 / 计划回写）；实际为 3 笔 —— 第 2 笔 `a03634de` 是把 `test_gpu_c2f.cpp` 注释里引用的算子行号改为**提交时点标注**（原先引用的是更早记录里的 `:463-468`，BASE 实测应为 `:471` 与 `:813`），为保持「每笔单一职责」未并入计划回写提交。代码行为零变化（重编后 `test_gpu_c2f` 仍 22/22）。
+
+1. **实际修法（与「修法方向」逐字一致，未扩大范围）**：`BatchNormOperator::forward_gpu_impl` 的**训练态、两次 dispatch 都成功之后**（`gpu_bwd_buffers_valid_ = true;` 紧邻处）无条件失效**自身**的四个 CPU 反向缓存：
+   ```cpp
+   cached_xhat_ = Tensor();
+   cached_inv_std_.clear();
+   cached_batch_mean_.clear();
+   cached_batch_var_.clear();
+   ```
+   - **为什么不打断 GPU 反向**（下发前已核、本轮复核）：`backward_gpu_tensor` 的 `resident_ok` 判定（`64e79ad0` 时点 `:643-647`；BASE 为 `:630-634`）只读 `gpu_bwd_buffers_valid_` + `gpu_xhat_`/`gpu_stats_mean_`/`gpu_stats_var_` 三个 GPU 驻留缓冲，**不读任何 CPU 缓存**；只有 `!resident_ok`（即「CPU 前向 → GPU 反向」这条链，`64e79ad0` 时点 `:667-678`；BASE 为 `:654-665`）才上传 `cached_xhat_`/`cached_batch_mean_`/`cached_batch_var_`。GPU 训练前向成功时 `gpu_bwd_buffers_valid_` 已置真且元素数匹配 ⇒ `resident_ok` 恒真 ⇒ 清 CPU 缓存不影响 GPU 链（**实证即 Step 4 三后端 loss 与 dispatch 计数逐位不变**）。
+   - **惰性闩锁的两个入口**（缺陷机理，`64e79ad0` 时点）：`ensure_cpu_backward_cache_from_gpu_stats()` 首行 `:787`、`sync_cpu_backward_cache_from_gpu()` 快速路径 1 `:826`（BASE 分别 `:774`/`:813`），均以「`cached_xhat_` 非空且 `cached_inv_std_` 非空」早退；`backward()` 的惰性入口 `:204-206` 在首次取回后 `cached_xhat_` 恒非空 ⇒ 闩锁永不复位。
+   - **只在成功路径清**：失败会让 `forward_device` 回退 CPU `forward(in.cpu)`（`forward_gpu_impl` 的失败返回在清空语句**之前**），此时保留上一轮缓存才是可用的 ⇒ 失败路径**不**清（明确写在注释里）。
+   - **`gpu_xhat_.set_shape(...)` 与 `gpu_bwd_buffers_valid_ = true` 的语义未动**；**推理态分支（`:489` 起的 `else`）一行未改**（推理不做反向）。
+   - 注释只写 WHY（为何必须失效、为何 GPU 反向不受影响、为何失败路径不清），未新增文档段。
+
+2. **变更文件与符号名 + 行号**（行号一律为**所属提交时点**本机实测值；后续提交会使其漂移）：
+   - `src/AI/neural_network/operators/batch_norm_operator.cpp`（`64e79ad0`）：`BatchNormOperator::forward_gpu_impl` 训练态成功分支 —— 新增注释 `:473-480`、四处清空 `:481-484`（原 `:471` 的 `gpu_bwd_buffers_valid_ = true;` 保持原位号不变，清空插在其后）。`git diff --numstat` = **13 增 / 0 删**。
+   - `tests/ai/neural_network/test_gpu_batch_norm.cpp`（`64e79ad0`）：新增 DX12 夹具 `gpu_batch_norm_dx12_fixture` `:49-57`；共享探针 `check_bn_two_rounds_own_stats(const char* tag)` `:185-263`；两个用例 `DEBUG_TEST_F(gpu_batch_norm_fixture, bn_two_rounds_different_input_uses_own_stats)` `:266`（GL）与 `DEBUG_TEST_F(gpu_batch_norm_dx12_fixture, bn_two_rounds_different_input_uses_own_stats_hlsl)` `:277`（DX12）；文件头「验证」清单补 P2 一条；`#include <algorithm>`（`std::max`）补入。既有 3 例（`:62` / `:103` / `:162`）**一行未改**。`git diff --numstat` = **130 增 / 1 删**。
+   - `tests/ai/neural_network/test_gpu_c2f.cpp`（`64e79ad0`）：用例 `sync_cpu_backward_cache_two_rounds_keeps_cpu_backward_valid` `:645` 的**第 2 轮输入**改为不同 seed（`ins[2]` `:666-667`）、参考组逐轮用本轮输入、`gpu_in2` 改承 `ins[1]`；过期注释（改前 `:659-666`）改写；文件头 `:21-22` 的告示同步更新。`git diff --numstat` = **22 增 / 22 删**。
+   - `tests/ai/neural_network/test_gpu_c2f.cpp`（`a03634de`，注释校正）：注释内引用的算子行号改为提交时点标注 —— **改前**写的是更早记录里的 `batch_norm_operator.cpp:463-468`（与 BASE 实测不符），**改后**为 `BASE 46b74321 时点：:471 只置 gpu_bwd_buffers_valid_ 而不清缓存、:813 在 cached_xhat_ 非空时提前返回`，并补上位实现提交 SHA 与本次实测的 `max_diff=0.787148`（原记 `0.787`）。该注释块现位于 `:659-666`（同提交时点）。`git diff --numstat` = **7 增 / 6 删**。
+
+3. **测试用例清单（三条，均为「独立可证伪」形态）**：
+   - **BN 两轮两输入（GL）**：同一个 `BatchNormOperator` 实例，第 1 轮输入 seed 11 → GPU 前向 → `sync_cpu_backward_cache_from_gpu()` → CPU `backward(grad seed 13)`；第 2 轮输入 seed **29**（不同）→ 同上 → `backward(grad seed 31)`。每轮与**本轮自己的** CPU 参考组（独立实例、全程 CPU、同 seed 输入/权重）逐元素对拍。含**元断言**「两轮 CPU 参考组数值必须不同」（实测 `3.28072`）、**长度断言** `DEBUG_EXPECT_EQ(bwd.value().size(), refs[r].size())`、非有限计数为 0、`max_abs > 0`（防全零假绿）；阈值断言一律 `DEBUG_EXPECT_TRUE(md < k_diff_threshold)`（**不用** `DEBUG_EXPECT_LT` —— `expect_lt_impl` 先做字符串比较，见 P1 节记录的框架陷阱）。
+   - **BN 两轮两输入（DX12）**：同形同值，走原生 HLSL；开头 `if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12)` 跳过保护（本机 DX12 可用 ⇒ **实跑非 SKIP**）。
+   - **`test_gpu_c2f` 两轮用例**：第 2 轮输入换 seed（`ins[2] = {seed 11, seed 29}`），逐轮独立参考组与「两轮参考组必须不同」元断言**保持**。
+
+4. **三态原始数值（本机实跑，MSVC 18 / x64 / Release 增量构建，未重新 configure）**：
+   - **修复前红（只加用例、未改实现；`batch_norm_operator.cpp` 为 HEAD 版）**：
+     - `test_gpu_batch_norm`：`[BN两轮(GL)] 两轮 CPU 参考组差异 max_diff=3.28072`、`第1轮 … 与本轮 CPU 参考 max_diff=1.19209e-07`、**`第2轮 … max_diff=0.799752`**；`[BN两轮(DX12)]` 同形（第 1 轮 `0`、**第 2 轮 `0.799752`**）；`[  PASSED  ] 3 / [  FAILED  ] 2`（红 = 两条新用例；失败行 `Expected: md < k_diff_threshold is true / Actual: false`，`test_gpu_batch_norm.cpp:261`）。
+     - `test_gpu_c2f`：`[C2f sync/两轮] 第1轮 … max_diff=1.78814e-06`、**`第2轮 … max_diff=0.787148`**；`[  PASSED  ] 21 / [  FAILED  ] 1`（唯一红 = 两轮用例；`dag_fanout` 门禁仍 `loss 轨迹 max_diff = 1.49012e-08` ⇒ 绿）。
+     - ⚠️ **与台账「实证」的差异如实记录**：BN 侧实测 **0.799752**（台账记 `0.608`，系当时另一形状/seed 的探针）；c2f 侧 **0.787148**（与台账 `0.787` 吻合）。
+   - **修复后绿**：`test_gpu_batch_norm` **5/5 PASSED**（`[… 第2轮 … max_diff=2.38419e-07]`，GL 与 DX12 同值）；`test_gpu_c2f` **22/22 PASSED**（`第2轮 … max_diff=1.3113e-06`，`dag_fanout` `loss 轨迹 max_diff = 1.49012e-08` **未变**）。
+   - **反例实验（把四处清空临时注释掉 → `batch_norm_operator.cpp` 真实重编 → 实跑）**：**恰好三条（BN-GL / BN-DX12 / c2f 两轮）变红，其余既有用例一条都不红**：`test_gpu_batch_norm` `PASSED 3 / FAILED 2`（`第2轮 max_diff=0.799752`）、`test_gpu_c2f` `PASSED 21 / FAILED 1`（`第2轮 max_diff=0.787148`，`dag_fanout` 仍 `1.49012e-08`）。
+   - **还原**：用 `edit` 逐字节写回（**未**用 `git checkout/restore/clean/stash`）；`Select-String` 复核 `反例实验` 零命中、`git diff` 只剩正式改动（13/0 + 130/1 + 22/22，见 §2 的 numstat）；还原后按新 mtime **重编并复跑** ⇒ 恢复 `5/5` 与 `22/22`。
+
+5. **回归（本机实跑）**：
+
+   | 目标 | 结果 | 关键数值（与 P1 / 修复轮记录对比） |
+   |---|---|---|
+   | `test_gpu_batch_norm` | **5/5 PASSED** | 用例数 3 → 5；既有 3 例数值逐位不变（`3.57628e-07` / `2.38419e-07` / `4.76837e-07`） |
+   | `test_gpu_batch_norm_inference` | **3/3 PASSED** | `B=1 max_diff=1.19209e-07` / `B=2 5.96046e-08` |
+   | `test_gpu_backward_tensor` | **16/16 PASSED** | 含 `Silu/Conv2d 陈旧驻留缓存(重传后)` 与 `BN(DX12)` —— `resident_ok` 路径未受影响 |
+   | `test_gpu_c2f` | **22/22 PASSED** | `dag_fanout` 门禁 `loss 轨迹 max_diff = 1.49012e-08`（**逐位不变**） |
+   | `test_gpu_concat_layout` | **14/14 PASSED** | 全部 `took_shader=1 … max_diff=0 nonfinite=0` |
+   | `test_dag_trainer` | **6/6 PASSED** | 退出期既有 `0xC0000005` 本次未复现；仍不以 exit code 单独判红绿 |
+   | `test_optimizer` | **9/9 PASSED** | — |
+   | `test_gpu_training_e2e` | **1/1 PASSED** | `initial_loss = 0.247555 / final_loss = 0.00451149`（**逐位不变**） |
+   | `test_gpu_cpu_benchmark` | **2/2 PASSED** | 首轮两后端 `22.8506`；末轮 CPU `14.4215` / GL `14.7069`；真实 dispatch **20910**；推理对拍 `0.000000` |
+   | `test_gpu_cpu_benchmark_dx12` | **2/2 PASSED** | 末轮 CPU `14.4215` / DX12 `15.2509`；dispatch **20910**；推理对拍 `0.000000` |
+
+6. **是否移动既有数值基线：未移动（逐位相同）**。证据：`test_gpu_training_e2e` 末值 `0.00451149`、三后端末轮 loss（CPU `14.4215` / GL `14.7069` / DX12 `15.2509`）、首轮 `22.8506`、真实 dispatch `20910`、`test_gpu_c2f` 的 `dag_fanout` loss 轨迹 `1.49012e-08` 全部与 P1 修复轮记录逐位一致。**机理**：生产链（`DAGTrainer` GPU 反向路径）走 BN 的 `backward_gpu_tensor`，其 `resident_ok` 分支只读 `gpu_*` 驻留缓冲、**不读**被本项清空的四个 CPU 缓存 ⇒ 本项只改变「GPU 前向后回退 CPU 反向」这条链的取值（此前的取值是**错的**），不改生产链数值。CPU 前向路径亦一行未改（CPU 侧本就无条件刷新这些缓存）。
+
+7. **残留 / 未处理（仅登记）**：
+   - **回退粒度未变**：本项只让「CPU 反向缓存」与「本轮前向」对齐，**未**触碰「GPU 前向失败 → 该算子回退 CPU 前向」以外的任何策略；`dag_trainer.cpp` 中 `sync_cpu_backward_cache_from_gpu()` 返回 false 时 `print(_war) + continue`（**静默丢弃该算子整个反向**）仍是既有语义（P7 第 4 条）。
+   - **BN 的 GPU 反向链未获新覆盖**：本项新用例走的是「GPU 前向 → 回退 CPU 反向」，不覆盖 `backward_gpu_tensor` 的 `!resident_ok` 分支（「CPU 前向 → GPU 反向」）在**连续多轮 + 输入变化**下的行为；该组合仍无门禁（判定为超出本任务范围）。
+   - **`test_gpu_batch_norm` 既有 3 例恒用 `from_cpu`**：对「前层 GPU 共享、无 host 镜像」的 `from_gpu` 形态仍无覆盖（本项新用例同样用 `from_cpu`，以隔离被测不变量）；生产同形的 `from_gpu` 覆盖由 `test_gpu_c2f` 两轮用例承担。
+   - **行号漂移**：本节行号均为 `64e79ad0` 时点实测值。
+   - **文档口径**：`CONTEXT.md` 「已知问题」/`CHANGELOG.md` 中如以「BN GPU 前向不清 CPU 反向缓存（未修）」为**现行**口径的表述，须同步为「**已修（P2，`64e79ad0`）**」—— 本任务限定「只改代码 + 测试 + 本计划回写」，故**未**动（与 P0/P1 的基线刷新一并处置）。
+
+**P2 质量门修复轮实况（2026-09-17，BASE/HEAD = `f372dc5a`，本轮代码/测试提交 `2e01a60e`，本节回写为第 2 笔）**
+
+> **授权范围（用户裁定）**：P2 质量门判定 **With fixes**（无 Critical；2 条 Important + 5 条 Minor），**只做 I-1 + M-1 + M-2 + M-3**，I-2 / M-4 / M-5 **仅在本节登记、不改代码**。整轮**不改变任何行为**：三处改动均为注释/文档，唯一的代码形态改动是**语义等价**的断言形式改写（`:259`）。**未**触碰 `batch_norm_operator.cpp`、`concat_operator.*`，也**未**触碰用户进行中的 6 个脏文件。
+> **行号口径**：本节 I-1 的行号为本轮**提交后**（`2e01a60e`）实测值，其余行号均为 `f372dc5a` 时点实测值（该提交未改动被引用文件 —— 除 `batch_norm_operator.h` 自身，其 `gpu_bwd_buffers_valid_` 因 I-1 加 9 行而由 `:131` 移到 `:140`，下文并列标注）。
+
+1. **本轮实际改动（四项，2 个文件；`git diff --numstat` = `12/3`（头文件）+ `4/4`（测试文件））**：
+   - **I-1【Important】头文件契约注释与新不变量相反** —— `include/AI/neural_network/operators/batch_norm_operator.h` 中 `BatchNormOperator::sync_cpu_backward_cache_from_gpu()` 的声明注释：改前 `:85-88` / 改后 `:85-97`（声明本身由 `:89` 移到 `:98`），符号名 `BatchNormOperator::sync_cpu_backward_cache_from_gpu`（所属提交 `2e01a60e`）。**改前**表述为「BN 的 CPU 反向缓存…在其 GPU 前向训练态**已作为运行统计更新 / 归一化尺度的必要结果就绪**；此函数作为安全回退，在缓存意外为空时…」—— 这正是 P2 修掉的**旧**语义，按它行事的人完全可能把预填充加回来、**原样复活** P2 的一次性闩锁；**改后**给出真实契约（三点：① 训练态 GPU 前向**不填充**本 CPU 反向缓存；② 两次 dispatch 都成功时还会**显式失效**上一轮遗留的那一份 ⇒ 每轮缓存只对**本轮**输入成立；③ 故必须由 `backward()` 首次进入时惰性取回**一次**，优先经 `ensure_cpu_backward_cache_from_gpu_stats()` 从 GPU 驻留统计缓冲（`gpu_stats_mean_`/`gpu_stats_var_`/`gpu_xhat_`）精确重建，该路径失败再回退从 `gpu_input_cache_` 下载原始输入重建）。改后全文见下方「I-1 改后注释全文」。
+   - **M-1【Minor】行号引用缺「BASE 时点」标注** —— `tests/ai/neural_network/test_gpu_batch_norm.cpp:181`（所属提交 `2e01a60e`，改后仍在 `:181`）：**改前**该句为「早退（:813）」；**改后**为「早退（BASE 46b74321 时点 :813，现 HEAD 为 :826）」—— 其中 `BASE` 后的提交 SHA、`:813`、`:826` 三段在源文件中**各自**用反引号包裹（沿用 `test_gpu_c2f.cpp:659-666` 由 `a03634de` 建立的范式）。事实：`:813` 是 **BASE（`46b74321`）** 时点行号，HEAD 实为 `:826`（实现提交 `64e79ad0` 在 `:471` 之后插入 13 行 ⇒ 后续整体 +13）。**未**动同段 `:179` 的 `:471`（该引用恰好未漂移，且改动范围已限定为 M-1 本身）。
+   - **M-2【Minor】注释里的量级不是本探针的实测值** —— 同文件 `:8` 与 `:182`（所属提交 `2e01a60e`，两处行号未变）：两处原写「实测与本轮参考差 **~0.6 量级**」。事实：`0.6` 来自台账里**另一形状/seed** 的旧探针（见本文件 P2 节「实证」行）；**本探针**（shape `{2,4,6,3}`、seed `11/29/13/31`）的反例实测值是 **0.799752**（见上方「P2 实施实况」§4 的「修复前红」记录与 §4 末条「与台账『实证』的差异」）⇒ 改为 `~0.8（本探针实测 0.799752）`（`:8`）与 `~0.8，本探针为 0.799752`（`:182`）。**未编造**任何数字，且**未**删除量级（保留可读性）。
+   - **M-3【Minor】唯一一处浮点阈值比较走了 `DEBUG_EXPECT_GT`** —— 同文件 `:259`（所属提交 `2e01a60e`）：`DEBUG_EXPECT_GT(max_abs, 0.0f);` → `DEBUG_EXPECT_TRUE(max_abs > 0.0f);`（「防全零假绿」注释保留）。**语义确认结论（本轮自行复核）**：`src/debug/test/test_macros.cpp:154-168` 的 `expect_gt_impl` 是「先**字符串**比较 `actual1 > actual2` → 不满足再做 `try_parse_double` **数值**回退」⇒ 宏的**意图**为 `GT(a,b) ≡ a > b`，但字符串快速路在数值上不成立时**也可能为真**（反例：`GT(9,10)`，`"9" > "10"` ⇒ 判真 ⇒ 假绿；同族 `DEBUG_EXPECT_LT(1.2f, 1e-3f)` 因 `"." < "e"` 判真）。本处 `max_abs` 为 `float`、`0.0f` 的字符串 `"0.000000"` 与任何非零值比较结论与数值比较一致 ⇒ **本处原先不会假绿**，改写与 `max_abs > 0.0f` **语义等价**（`DEBUG_EXPECT_TRUE` 直接求值 C++ `bool`，不再经过字符串路），同时把「浮点阈值一律 `DEBUG_EXPECT_TRUE`」的既有策略（同文件 `:261`、P1 节记录的框架陷阱）落到实处。
+   - **I-1 改后注释全文（`batch_norm_operator.h:85-97`，`2e01a60e` 时点，缩进 4 空格）**：
+     ```cpp
+     // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
+     // ⚠️ 真实契约（P2 修正，实现提交 `64e79ad0`——旧注释「GPU 前向已让缓存就绪」是**错**的，
+     //    照旧注释补回预填充会原样复活该缺陷，故勿改）：
+     //    ① 训练态 GPU 前向**不填充**本 CPU 反向缓存（cached_xhat_/cached_inv_std_/
+     //       cached_batch_mean_/cached_batch_var_ 一概不写），避免批量录制批次中途被迫 GPU→CPU 同步；
+     //    ② 两次 dispatch 都成功时还会**显式失效**上一轮遗留的那一份 ⇒ 每轮缓存只对**本轮**输入
+     //       成立（否则「cached_xhat_ 非空」的早退退化为一次性闩锁：第 2 个 batch 沿用上一 batch
+     //       输入算出的 x̂/统计量、却对本轮 dy 求导 ⇒ 静默陈旧梯度）；
+     //    ③ 故缓存必须由 CPU 反向的入口惰性取回**一次**：`backward()` 首次进入时即经
+     //       ensure_cpu_backward_cache_from_gpu_stats() 从 GPU 驻留统计缓冲
+     //       （gpu_stats_mean_/gpu_stats_var_/gpu_xhat_）精确重建；生产链（dag_trainer）在回退 CPU
+     //       反向前调用本函数，它优先复用同一路径，该路径失败再回退从 gpu_input_cache_
+     //       下载原始输入并重建反向缓存。
+     ```
+
+2. **I-2【Important，既有缺陷，本轮仅登记、不改代码】`gpu_bwd_buffers_valid_` 只置真、从无复位 —— P2 的「镜像」**（行号一律 `f372dc5a` 时点）：
+   - **唯一赋值点**：`src/AI/neural_network/operators/batch_norm_operator.cpp:471`（`gpu_bwd_buffers_valid_ = true;`）。**对比**：CPU 前向 `:136-137` 无条件刷新 CPU 缓存（`cached_xhat_ = Tensor(x_4d.shape()); cached_inv_std_.resize(C);`）却**不**失效 GPU 驻留；头文件 `batch_norm_operator.h:131`（本轮修复前时点；I-1 加 9 行后现为 `:140`）自述语义是「上述缓冲是否对应**最近一次** GPU 训练前向」 ⇒ flag 的**语义要求**是「对应最近一次 GPU 训练前向」，而实现只在 GPU 前向成功时置真、从不复位。
+   - **机理**：CPU 前向之后 flag 仍真、`gpu_xhat_` 仍是**上一轮**驻留缓冲；只要梯度元素数与旧 x̂ 相同（**同形状则必然相同**），`resident_ok`（`:643-647`）为真 ⇒ `backward_gpu_tensor` 复用**上一轮**的 x̂/mean/var，而本轮 CPU 前向算出的正确 `cached_*` 被忽略 ⇒ **静默错梯度**。与 P2 恰成镜像：P2 是「**GPU 前向**不清 **CPU** 缓存」，本条是「**CPU 前向**不废 **GPU** 缓存」。
+   - **可达性（上一轮为「有限核实」，**不得**写成已证事实）**：`src/AI/neural_network/training/dag_trainer.cpp:552-564` 在「上游只有 CPU 梯度」时会自上传一次并**仍调用** `backward_gpu_tensor`（`:563-564`）⇒ 触发前提是「**上一** batch GPU 前向成功（flag 置真）+ **本** batch GPU 前向失败（flag 未复位）」两个条件同时成立；**本轮未做运行时复现**（无该组合的用例，也未插桩）。若日后被证实可达，性质与 P2 同级（静默错值）。
+   - **建议修法（1 行）**：在 `forward(const Tensor&)` 入口（`:136` 旁）或 `forward_device` 的 CPU 回退分支（`:577` 之前，即 `auto r = forward(in.cpu);` 处）置 `gpu_bwd_buffers_valid_ = false;`。
+
+3. **M-4【既有约定，不阻塞】无 DX12 设备时新用例是「恒真空跑 PASS」而非 SKIP**：`tests/ai/neural_network/test_gpu_batch_norm.cpp:277-283` 的 DX12 用例以 `if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) { … DEBUG_EXPECT_TRUE(true); return; }` 空跑判绿 —— 因为 `debug::test` **无 SKIP 状态**。⇒ 在**无 DX12 设备**的机器上「`test_gpu_batch_norm` 5/5」会**高估覆盖**（实为 4 有效 + 1 空跑）。**本机已实证 DX12 真跑**（`[BN两轮(DX12)] 第1轮 … max_diff=0`、`第2轮 … max_diff=2.38419e-07`）⇒ 本机 5/5 的 5 条确实各自有效。
+
+4. **M-5【行为迁移，需登记以免被误判为回归】**：P2 清空 CPU 反向缓存后，**窄场景**（「GPU 前向成功 → 回退 CPU 反向」而两条取回路径**都**失败 —— 二者均要求 `ctx.available()`）的语义由「旧实现拿到非空**陈旧**缓存 ⇒ 形状匹配 ⇒ 返回 success（**错值**）」变为「`cached_xhat_` 为空 ⇒ `backward()` 的 `grad_output.shape() != cached_xhat_.shape()` 校验失败」。下游对该失败的**既有**语义是 `src/AI/neural_network/training/dag_trainer.cpp:712-719` 的 `print(MES::_war, …)` + `continue`（**静默丢弃该算子整个反向**）。**方向正确**（静默错值 → 响亮失败），但日志判读时**必须区分**两种来源：「静默丢梯度」（本条 + P7 第 4 条）与「静默错值」（P2 修掉的那种）。
+
+5. **本轮未做（明确登记，交后续独立步骤）**：① **I-2 的代码修复**（见 §2，仅登记）；② **M-4 的 SKIP 机制**（需 `debug::test` 先有 SKIP 状态，属框架改动）；③ **文档口径刷新** —— `CHANGELOG.md`、`CONTEXT.md`、`README.md`、`docs/ai_module_dev_log.md` 以及 `include/AI/neural_network/README.md:143` 的「惰性下载一次」表述，均未在本轮触及（其中前 4 个还与用户进行中的脏文件/基线刷新冲突，故留待独立步骤）。
+
+6. **验证与基线（本机实跑，MSVC x64 / Release **增量**构建，未重新 configure；判红绿只看 stdout 计数）**：
+
+   | 目标 | 结果 | 关键数值（与 P2 实施实况 §5 逐项对比） |
+   |---|---|---|
+   | `test_gpu_batch_norm` | **5/5 PASSED** | `3.57628e-07` / `2.38419e-07` / `4.76837e-07` / `0`（既有 3 例）；两轮用例 GL `1.19209e-07` + `2.38419e-07`、DX12 `0` + `2.38419e-07`、参考组差异 `3.28072` —— **全部逐位相同** |
+   | `test_gpu_c2f` | **22/22 PASSED** | `[fanout-gate] loss 轨迹 max_diff = 1.49012e-08`（**逐位不变**） |
+   | `test_gpu_training_e2e` | **1/1 PASSED** | `initial_loss = 0.247555` / `final_loss = 0.00451149`（**逐位不变**） |
+
+   - **「确实重编」证据**：构建输出依次出现 `batch_norm_operator.cpp`（`mylib_ai_neural_network`）与 `test_gpu_batch_norm.cpp` ⇒ 头文件改动**真实触发了依赖重编**（I-1 生效）；`test_gpu_c2f` 本次只重链（其 cpp 未改）。若未重编则说明改动未生效。
+   - **是否移动数值基线：未移动**。三目标全部与 P2 实施实况 §5 记录**逐位相同** ⇒ 本轮「注释/文档 + 语义等价断言」零行为变化，符合授权（本轮**不应**移动任何数值，若移动须回报而非自行改基准）。
+
+7. **质量门复审的 4 条可选 Minor（本轮仅登记、未改代码；由 1.14.31 基线刷新轮追加登记）**：
+   - **Minor-1【注释覆盖不全】**`tests/ai/neural_network/test_gpu_batch_norm.cpp:181` 只标注了 `sync_cpu_backward_cache_from_gpu()` 的早退 —— **同一谓词另有一处未标注**。该行写的是「`sync_cpu_backward_cache_from_gpu()` 的『CPU 反向缓存已就绪』早退（BASE `46b74321` 时点 `:813`，现 HEAD 为 `:826`）」；而同一个「`cached_xhat_` 非空且 `cached_inv_std_` 非空」早退在 `ensure_cpu_backward_cache_from_gpu_stats()` 里**另有**一处（BASE `46b74321` 时点 `:774` → HEAD `:787`，即「P2 实施实况」§1「惰性闩锁的两个入口」所列的第二处）⇒ 只读该注释的排查者会以为只有一个入口。**判定**：注释**不假**（M-1 的修复范围本就限定为那一句），但覆盖不全；最小修法是补一句「另一处同谓词见 `ensure_cpu_backward_cache_from_gpu_stats()` 首行」。
+   - **Minor-2【契约注释的适用条件未写全】**`include/AI/neural_network/operators/batch_norm_operator.h:95` 的「生产链（dag_trainer）在回退 CPU 反向前调用本函数」**严格成立于 `use_gpu && op->supports_gpu()`** —— 该条件的宿主是 `src/AI/neural_network/training/dag_trainer.cpp:710-711`（`if (use_gpu && op->supports_gpu()) { if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) … }`）；纯 CPU 训练（`use_gpu == false`）时该块**整段不执行**。**判定**：结论**不假**（生产链默认 `use_gpu == true` 且 BN 的 `supports_gpu() == true`），但把适用条件写进注释更严谨。
+   - **Minor-3【台账 M-4 登记不全】**M-4 只点了 DX12 用例（同文件 `:277-283`），而同文件 GL 用例 `:268-272` **同样是「恒真空跑 PASS」** —— `DEBUG_TEST_F(gpu_batch_norm_fixture, bn_two_rounds_different_input_uses_own_stats)` 开头也是 `if (!ctx.available()) { … DEBUG_EXPECT_TRUE(true); return; }`（DX12 用例只是多一个 `ctx.backend() != rhi::backend_type::directx12` 条件）。⇒ **在 GPU 上下文不可用（或后端不匹配）的机器上，「`test_gpu_batch_norm` 5/5」的真空跑条数是 1 ~ 2 条而非 M-4 所述 1 条**（本机 GL 与 DX12 均真跑 ⇒ 本机 5 条各自有效）。**建议**：与 M-4 同一动作 —— 由 `debug::test` 提供 SKIP 状态后统一收口。
+   - **Minor-4【同一文本两处并存 ⇒ 漂移风险】**本计划 §1 内嵌了 I-1 改后注释的**全文**（`batch_norm_operator.h:85-97`），与头文件里同一段文本**两处并存**：任何一方单独修改都会让计划与源码不一致（且计划内行号本来就会随提交漂移，如 `:131` → `:140`）。**建议**：计划内改为「要点 + 指向头文件符号名」的引用式记录，或原地明确标注「以源码为准」，不再复制全文。
+   - **本轮处置与理由**：以上 4 条**仅登记、未改任何代码与测试**（本轮授权范围为「文档口径刷新 + 台账登记」；Minor-1/2/4 属注释/文档级，Minor-3 与 M-4 同属框架级 `debug::test` SKIP 动作）。
+   - **本项附带确认**：§5③ 登记的「文档口径刷新」（`CHANGELOG.md` / `CONTEXT.md` / `README.md` / `docs/ai_module_dev_log.md` / `include/AI/neural_network/README.md:143` 的「惰性下载一次」表述）**已由 1.14.31 基线刷新轮完成** —— 历史小节/历史条目一律以**括号补正**保留原叙述（例：「⚠️ 2026-09-17/P2 更正：…」），只把**现行契约**改述为「**每轮前向失效 + 回退时惰性取回一次**」。
+
 ### P3 —— 池化反向整体坏（静默全零梯度；当前生产不可达，但只差一行配置）
 
 - **症状**：GPU 前向之后的 **CPU 反向返回全零梯度且报 success**；**GPU 反向派发 0 个工作组**同样静默返回全零 dX；AvgPool 另有整数除零。
@@ -3195,6 +3315,109 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
    - **已确认 pre-existing**：`382782b9^` 与 `8dc9cf3f` 处**同形**（该形状比对从未存在），**不在 P1 修复轮 diff 内**；P1 只改写了写侧枚举与读侧索引 + 三处 `dim_sizes` 打包一致性，未新增/未删除形状校验。
    - **修法（建议）**：在 `concat_operator.cpp:332-348`（`dim_sizes` 收集循环内）顺带比对 `shape[d] != first_shape[d] (d != dim_)` ⇒ `return cpu_fallback()`（**走已有单一回退出口**，由 CPU 前向给出响亮的形状错误）。修完须补一条「非拼接维度不一致 ⇒ 不得走 shader、不得返回 success」的对拍用例。
    - **验收判据（建议）**：新用例修复前红（`ok=1 && took_shader=1`）/ 修复后绿（`ok=0`）；`test_gpu_concat_layout` 14/14 保持。
+
+**P2b 实施实况（2026-09-17，BASE `e6c81c1f`，实现提交 `4e4d0edd`）**
+
+> ⚠️ **SHA 自指说明**：派单要求「实现 + 用例 + 本节回写」**同笔提交**（只 `git add` 三个明确路径、不拆分），而节标题里的「实现提交」即本笔**自身** —— 提交内容无法自指自身 SHA ⇒ 本节行号一律标注为「本笔提交时点」，本笔 SHA 见 `git log -1`。**BASE 为 `e6c81c1fea65dee9e116e0d063e00df7dacff319`**。〔**P2b 复审收尾轮补正**：节标题已按建议改写为**字面 SHA** `4e4d0edd`（本条自指说明保留为**当时实况**；节内行号仍属**本笔提交时点**，与收尾轮的 HEAD 行号不是一个口径）。〕
+>
+> 1. **越界推演（先推演后取证）**：in0 `[1,4,6,6]`（144 元素）+ in1 `[1,4,5,5]`（**100 元素**）、`dim_=1`。宿主 `prefix=1`、`suffix=6*6=36`（均取自 `inputs[0]`），`dim_sizes` 只读各输入 `shape[dim_]`（=4、4 —— 拼接维**允许**不同，故守卫看不见差异）⇒ `total_dim=8`、`total_elems=1*8*36=288`。核内对 `i=1` 取 `src=(p*ds_i+(c-cum))*suffix+s`，最大 `(0*4+3)*36+35 = 143 > 99`（in1 可用下标仅 `0..99`）⇒ **越界读 44 个 float（未定义数据）**，而算子仍返回 success、输出仍在 GPU。**实测与推演逐字吻合**（见 §4「修复前红」）。
+> 2. **实际修法（与建议一致，仅用已有的单一出口）**：`dim_sizes` 收集循环**开头**（已拿到每个输入形状的位置）追加形状一致性比对，违约即 `return cpu_fallback();` —— **未新增第二套错误处理**，`cpu_fallback` lambda、shader、`push_constant` 打包**一行未改**。
+>    - **只对「有 shape」的输入比对**：缺 shape 的输入走元素数与 `prefix*suffix` 的反推路径，无信息可比 ⇒ 跳过（保持既有行为；其不自洽仍由「不整除」分支拦下）。**顺带证得**：反推路径在 `total % (prefix*suffix) == 0` 时，核内 `src` 最大恰为 `total-1`（`P*dim*suffix-1`）⇒ **该路径结构上不可能越界**，越界仅来自「有 shape 但非拼接维不一致」这一条（即本项）。
+>    - **rank 不同（`shape.size() != first_shape.size()`）一并落回退**（超出建议的逐维比对，属**有意扩大**）：CPU 路径对同形会报 `:114`「输入维度数不一致」，GPU 侧若只比对公共维则会**漏掉**（`dim_ < shape.size()` 的输入照样被当作可比对）⇒ 保持「GPU 不得比 CPU 更宽松」的同一条不变式。**零既有用例受影响**（§5 全部逐位不变）。
+>    - 注释只写 WHY（为何必须在此拦截：违约形状下核内越界读却仍返 success），未新增文档段。
+> 3. **变更文件与符号名 + 行号**（行号一律为本笔提交时点）：
+>    - `src/AI/neural_network/operators/concat_operator.cpp`：`ConcatOperator::forward_multi_device` 的 `dim_sizes` 收集循环内 —— 新增注释 `:333-341`、形状一致性比对 `:342-353`（rank 判据 `:344-347`、逐维判据 `:348-352`）；既有分支 `:354` 起、`cpu_fallback` 定义 `:256-288`（未改）、输出成功返回 `:467-468`（原 `:446-447`，被本笔新增的 21 行下推；文件总行数 451 → 472）。`git diff --numstat` = **21 增 / 0 删**。
+>    - `tests/ai/neural_network/test_gpu_concat_layout.cpp`：新增用例 `DEBUG_TEST_F(gpu_concat_layout_fixture, concat_all_gpu_non_concat_dim_mismatch_falls_back)` `:783-833`（注释 `:764-782`）。既有 14 例**一行未改**。`git diff --numstat` = **71 增 / 0 删**。
+>    - `docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md`：本节。
+> 4. **测试用例清单（1 条，GL；不做 DX12 版，理由见下）**：`concat_all_gpu_non_concat_dim_mismatch_falls_back` —— ① 元断言「CPU 参考路径在同形下必须响亮拒绝」且消息含 `非拼接维度上不一致`（修复后 GPU 侧正是依赖这条出口报错，须先证前提成立）；② 逐输入 `allocate → set_host → set_shape → upload → from_gpu`（构造步骤与 `run_concat_all_gpu:393-407` 同构，因 `run_concat_all_gpu:387-390` 会先跑 CPU 参考、违约形状下 `!cpu_ok` ⇒ **不可复用**）；③ 断言 `!ok` 且 `!took_shader` 且消息含 `非拼接维度上不一致`。阈值断言一律 `DEBUG_EXPECT_TRUE(a < b)` / `DEBUG_EXPECT_EQ`（**不用** `DEBUG_EXPECT_LT` 等，见框架陷阱）。
+> 5. **三态原始数值（本机实跑，MSVC 18 / x64 / Release 增量构建，未重新 configure）**：
+>    - **修复前红（只加用例、未改实现）**：`[C-mismatch] CPU 参考路径: ok=0 msg=[concat forward_multi: 输入形状在非拼接维度上不一致]`、**`[C-mismatch] forward_multi_device: ok=1 took_shader=1 msg=[<success>]`**（= 静默错值 + 越界读的直接证据）、`[  PASSED  ] 14 / [  FAILED  ] 1`（红 = 新用例，报 3 处失败：`!ok` / `!took_shader` / 消息子串）。
+>    - **修复后绿**：`[C-mismatch] forward_multi_device: ok=0 took_shader=0 msg=[concat forward_multi: 输入形状在非拼接维度上不一致]`；`[  PASSED  ] 15`（无 `FAILED` 行）。**8 条压 shader 的既有用例仍 `took_shader=1`**（GL A/B1/B2/B3/B4 + DX12-A/B1/B4，均 `max_diff=0 nonfinite=0`），`[M3a] bare(自洽)` 仍 `ok=1 took_shader=1 n_gpu=288`，`[M3b]` 仍 `ok=0 msg=[…输入维度数不一致]` ⇒ 新守卫**未误伤**任一既有分支。
+>    - **反例实验（把新增比对临时 `#if 0` 停用 → `concat_operator.cpp` 真实重编 → 实跑）**：**恰好只有新用例变红**（`[C-mismatch] ok=1 took_shader=1`，`PASSED 14 / FAILED 1`），其余 14 例一条不红。「TU 真重编」证据 = 构建日志出现 `concat_operator.cpp`。**还原**：用 `edit` 逐字节写回（**未**用 `git checkout/restore/clean/stash`），复核 `反例实验`/`#if 0`/`#endif` 在该文件零命中、`git diff --numstat` 回到 **21 增 / 0 删**；还原后**重编并复跑** ⇒ 恢复 **15/15**。
+> 6. **回归（本机实跑，均从仓库根运行）**：
+>
+>    | 目标 | 结果 | 关键数值（与既有基线对比） |
+>    |---|---|---|
+>    | `test_gpu_concat_layout` | **15/15 PASSED** | 用例数 14 → 15；8 条 `took_shader=1` 用例数值逐位不变（`max_diff=0`） |
+>    | `test_gpu_c2f` | **22/22 PASSED** | `[fanout-gate] loss 轨迹 max_diff = 1.49012e-08`（**逐位不变**） |
+>    | `test_gpu_cpu_benchmark` | **2/2 PASSED** | 首轮 `22.8506`；末轮 CPU `14.4215` / GL `14.7069`；真实 dispatch **20910**；推理对拍 `0.000000`（全部**逐位不变**） |
+>    | `test_gpu_cpu_benchmark_dx12` | **2/2 PASSED** | 首轮 `22.8506`；末轮 CPU `14.4215` / DX12 `15.2509`；dispatch **20910**；推理对拍 `0.000000`（全部**逐位不变**） |
+>
+>    - **是否移动既有数值基线：未移动**（生产链上 concat 的输入形状本就一致 ⇒ 新守卫不触发，`cpu_fallback` 调用次数零变化）⇒ 四个目标的数值与 P2 / P2 质量门轮记录**逐位相同**。
+> 7. **残留登记（只登记，未处置）**：
+>    - **未加 DX12 用例**（决定不加）：本守卫在**宿主侧**、与后端无关（GL/DX12 共用同一条 `forward_multi_device` 入口路径）；HLSL 分支的 shader 路径仍由既有 DX12-A/B1/B4 覆盖；且每条 DX12 用例都要独立 `initialize`/`shutdown` DX12 上下文，边际价值≈0。
+>    - **缺 shape 输入的「非拼接维度」一致性仍不可校验**（无信息可读）：仅能靠元素数反推（此时结构上不越界，见 §2）⇒ 若调用方既不给 shape 又给错元素数，属 P1-R 第 4/6 条（「按调用方声明的元素数越界读」）的同一族问题，**不在本项范围**。
+>    - **`dim_sizes` 循环里 `:354` 的 `dim_ < shape().size()` 条件对「有 shape 的输入」已成为死条件**（守卫先做 rank 相等 + `:310` 已保证 `dim_ < first_shape.size()`）⇒ 冗余但无害，**未删**（保持既有防御、最小 diff）。
+>    - P1-R 第 4 条（M3b 用例 4 字节越界读回，建议改用 `143`）**未处理**（不属本项）。
+>    - `CHANGELOG.md` / `CONTEXT.md` / `README.md` **未改**（版本节与文档刷新是后续独立步骤）。
+
+**P2b 质量门修复轮实况（2026-09-17，BASE `4e4d0eddc912268b06554704b397cf784b8d9e08`，实现提交 `d2353506095b0233ff462ba5ef386fee3f7fbadb`）**
+
+> **档位**：P2b（`4e4d0edd`）质量门复审结论 = **`Ready to merge? Yes`**（无 Critical；**1 条 Important = I-1**；**8 条 Minor = M-1…M-8**）。**用户裁定本轮只做 I-1 + M-1** ⇒ 其余 M-2…M-8 **只登记、未改码**（逐条见 §5）。⚠️ 本轮两笔均为**独立一笔**（先「实现 + 测试」、后「计划回写」）⇒ 本节标题里的「实现提交」可写出**字面 SHA**，上一轮的**自指死结（= 本条 Minor M-6）随之解开**。BASE = 上一轮实现提交 `4e4d0edd`（本仓 tree `19fae63d…` 缺失 ⇒ 全部 git 取证均带 pathspec 且含 `include`）。
+>
+> 1. **本轮两项变更（`d2353506`：`src` 31 增 / 3 删；`tests` 97 增 / 0 删）**：符号均落在 `ConcatOperator::forward_multi_device` 的 `dim_sizes` 收集循环内（行号 = **本笔提交时点**；`concat_operator.cpp` 472 → **500** 行）。
+>    - **M-1（守卫形状来源统一）** `src/AI/neural_network/operators/concat_operator.cpp:340-351`：新增注释 `:340-344` + `const std::vector<size_t>* eff_shape` `:345`（`in.gpu.has_shape()` ⇒ `&in.gpu.shape()` `:346-347`；否则 `in.cpu.ndim() > 0` ⇒ `&in.cpu.shape()` `:348-350`），原守卫整体收进 `if (eff_shape != nullptr) {` `:351` 之下（`const auto& shp = *eff_shape;` `:352`、rank 判据 `:353-356`、逐维判据 `:357-361` **语义逐字未改**）。
+>      - **只统一「来源」**：两边都无形状信息的输入仍**原样跳过**（走元素数反推路径，核内上界恒为 `total-1` ⇒ 结构上不越界）。对齐的基准是 `first_shape` 的双来源解析 `:303-308`。
+>    - **I-1（形状 × 元素数自洽校验）** `:362-380`：注释 `:362-375` + `size_t prod = 1; for (size_t s : shp) prod *= s;` `:376-377` + `if (prod > 0 && prod != in.gpu.element_count()) { return cpu_fallback(); }` `:378-380`。
+>      - **仍用唯一出口**：未新增任何 `result<...>::failure`（`cpu_fallback` 本体 `:256-288` **一行未改**、shader/`push_constant` 打包、`:382` 的 `dim_ < shape().size()`（审查者判定「冗余但无害」的死条件）均**原样保留**）。
+>      - **`prod == 0`（含 0 维的形状）时跳过**：相对审查者建议式 `prod == 0 || prod != count`，本写法是**少**一次 CPU 回退 ⇒ 只可表述为「**行为变化更小**（不改动既有退化形状行为）」。〔**复审收尾轮 Important-1 勘误**：❌「**更保守**」措辞作废（建议式会**多**走一次回退）；❌「含 0 维时 `prefix`/`suffix` 亦为 0 ⇒ `total_elems == 0` ⇒ `allocate_gpu_tensor(0)` 直接响亮失败，不存在静默通道」是**假命题** —— `prefix * suffix` = **除 `dim_` 外各维之积**，0 恰落在 `dim_` 这一维时二者均 > 0（反例 `shp = {1,4,0,6}`、`dim_ = 2` ⇒ `prod = 0` 而 `prefix = 4`、`suffix = 6`、`total_elems = 4 * total_dim * 6 != 0`）。**正确的安全性依据 = 读界论证**：核内可读下标上界恒为 `prod(shp) - 1`（非拼接维已逐维等于 `first_shape`）⇒ `prod == 0` 时上界 `-1` ⇒ **该输入零次读**（`dim_sizes[i] = shp[dim_] = 0` ⇒ 选中条件 `c < cum + dim_size` 恒不成立）⇒ 不存在可被越界读利用的通道。源码同主张注释已**同轮成组改**写（提交 `8844f0d2`）。〕
+>      - 成功返回由 `:467-468` 下移到 `:495-496`（被本轮新增的 28 行净增下推）。
+> 2. **I-1 的可达性口径（**不得**写成已证缺陷）**：这是**防护性缺口（guard-only）** —— 审查者与实现者**均未找到现存的 shape↔count 不一致生产者**（生产链 35 处 `set_shape()` 调用点都按同一组 B/C/H/W 推导、逻辑自洽），触发**需上游自身也出错**。本轮修的是「同一伤害类（越界读 + 返回 success）的另一扇门」，**不是**已发生的越界事故 ⇒ 报告与台账均按「防护性」陈述。
+> 3. **三态原始数值（本机实跑，MSVC 18 / x64 / Release，全程增量构建、未重新 configure）**：
+>    - **修复前红（先写用例、实现未改）**：`[I-1] forward_multi_device: ok=1 took_shader=1 msg=[<success>]`、`[  PASSED  ] 15 / [  FAILED  ] 1`（红 = 新用例，**3 处失败** = `!ok` / `!took_shader` / 消息子串）。
+>    - **修复后绿**：`[I-1] forward_multi_device: ok=0 took_shader=0 msg=[concat forward_multi: 输入形状在非拼接维度上不一致]`、`[  PASSED  ] 16`（无 `FAILED` 行）。
+>    - **反例实验（只停用 I-1 的 `prod` 校验、保留 P2b 原守卫；`concat_operator.cpp` 真重编，构建日志含该 TU）**：**恰好只有新用例变红**（`ok=1 took_shader=1`，`PASSED 15 / FAILED 1`），其余 15 例一条不红。**还原**：用 `edit` 逐字节写回（**未**用 `git checkout/restore/clean/stash`），复核 `git diff --numstat HEAD -- src` 回到 **31 增 / 3 删**、`false &&`/`反例实验` 标记串零命中，重编复跑恢复 **16/16**。
+> 4. **新用例的构造与判别力（`concat_all_gpu_shape_count_mismatch_falls_back`，`tests/ai/neural_network/test_gpu_concat_layout.cpp:877-933`，注释块 `:838-876`；**GL 夹具，未加 DX12 例**）**：
+>    - ⚠️ **行号口径（复审 Minor-2 校正 + 收尾轮 +3 漂移）**：P2b 质量门轮原记 `:874-932`/注释块 `:835-873` —— 其中**用例区间记错了 2 行**：`:931` 是空行、`:932` 是节分隔线，真实结束行是 `:930`（即收尾轮之前应为 **`:874-930`**）；其后**复审收尾轮**在注释块内 `:842` 前插入 **3 行**「行号时点」限定注释（提交 `8844f0d2`）⇒ 两段区间各 **+3**，本行即按**收尾轮 HEAD** 写实（用例 `:877-933`、注释块 `:838-876`）。
+>    - **形态**：in0 = `[1,4,6,6]`（144 元素，形状与元素数自洽，且是 `first_shape` 来源）；in1 = 缓冲**按真实容量 100** 分配、`set_shape({1,4,6,6})` **伪声明为 `first_shape`**、再 `set_buffer(buf, 100)` 显式声明元素数 100 ⇒ `prod(声明形状) = 144 ≠ element_count = 100`（`gpu_tensor.h:31-36` 与 `:48` **互不校验**，本轮已 Read 复核）。
+>    - **判别力在 `!took_shader`**：修复前 P2b 守卫**全绿**（形状逐维相等）⇒ 因 `has_shape()` 为真而走 `:382` 的形状分支 ⇒ **绕过**元素数反推分支 ⇒ 核内按 `suffix = 36` 为 in1 取到下标 `(0*4+3)*36+35 = 143 > 99` ⇒ **越界读 44 个 float 且返回 success**（与 P2b 目标症状**完全同形**）。
+>    - ⚠️ **in1 另配 `cpu` 镜像（真形状 `[1,4,5,5]`）是刻意设计**：唯一出口 `cpu_fallback` 会取用该镜像、按 CPU 语义响亮拒绝（消息 `非拼接维度上不一致`）—— 这正是 `!ok` 的来源。**实测对照（同形态不给 cpu 镜像）**：回退只能信任伪声明形状、把缺的 44 个元素**补 0** ⇒ `ok=1 took_shader=0`，即**「形状自洽的零填充 success」** ⇒ `cpu_fallback` 本体对 shape↔count 不一致**本身是盲的**（审查者 I-1 条目末尾「若担心 CPU 侧对『形状与数据量不符』的判定不到…」的预判此处**被实测确证**）⇒ 登记为 **R-1**（见 §5 末条），本轮**未修**（修它必须动 `cpu_fallback` 本体 = 超出授权范围）。
+>    - **不锁死的前提（M-7 的软肋，仅登记）**：本用例未断言 `ci1.gpu.has_shape()`；若将来 `share_buffer()` 不再拷贝 `shape_`（`gpu_tensor.h:70-79`），守卫会改读 cpu 镜像的形状 `[1,4,5,5]`（M-1 生效）⇒ 仍落回退、用例仍绿，**判别力不静默丢失**，但走的是另一条分支。⇒ 未加断言（用户裁定本轮只做 I-1 + M-1）。
+> 5. **本轮未做的 8 条 Minor 中剩下的（M-2…M-8 + 本轮新增 R-1；仅登记 + 处置建议）**：
+>    - **M-2（`:382` 的 `dim_ < shape().size()` 对「有形状的输入」已成死条件）**：冗余但无害，**本轮刻意保留**（避免与 I-1/M-1 混在一笔）。**建议**：日后加一行注释标明「凡通过守卫的输入该判据恒真，保留作防御」。
+>    - **M-3（新用例重复 `run_concat_all_gpu:393-407` 的构造样板 = DRY）**：**建议**：抽 `make_all_gpu_inputs(ctx, tensors)` 助手两处共用，与下一次触及该测试文件的改动**合并做**（单独一笔纯重构收益低）。
+>    - **M-4（无 GL 机器上该用例「真空跑 PASS」，框架无 SKIP）**：本文件既有统一写法（6 处 GL + 3 处 DX12 同构），本笔**未加重**。**建议**：给 `[跳过]` 行加**可 grep 标记**并在台账按「环境相关」计数，**不要**引入框架不支持的 SKIP 机制；⚠️ 报红绿计数时必须扣掉环境不匹配的用例。
+>    - **M-5（未加 DX12 版用例）**：审查者判定**可接受**（守卫在任何按 `backend()` 分岔的代码之前）⇒ 本轮同样**不加**。
+>    - **M-6（计划节标题「实现提交 `<SHA>`」自指）**：**本轮已解**（拆两笔 ⇒ 本节标题写实 `d2353506`）。**建议**：上一轮（P2b）节标题里的「实现提交 = 本笔三文件同笔提交」仍在，宜在**下一次文档刷新笔**补字面 SHA `4e4d0edd`。⇒ ✅ **已补（P2b 复审收尾轮）**：见上一节标题现写的字面 SHA `4e4d0edd`（其自指说明亦已就地补正）。
+>    - **M-7（测试未锁死「形状存在」前提）**：见 §4 末条（本轮**只登记**；`has_shape()` 断言未加）。
+>    - **M-8（守卫触发时不产生 `gpu_path_telemetry` 记录）**：**不构成静默路径**（守卫一触发，CPU 前向必然也拒绝 ⇒ 错误一路上抛）。**建议**：若要与 1.14.24 的「静默回退可见化」口径统一，可在 `cpu_fallback` 进入点补一条**类别无关计数** —— 但那要动未授权的 lambda ⇒ **不在本轮**。
+>    - **R-1（本轮新增登记：`cpu_fallback` 本体对 shape↔count 不一致是盲的）**：见 §4 的实测对照（无 cpu 镜像时返回「形状自洽的零填充 success」）。**建议**：在 `cpu_fallback` 的下载分支里，重建 `Tensor(shape)` 前校验 `copy.host_data().size() == prod(copy.shape())`（不等于即响亮失败），或改用 `min(element_count*4, buffer->get_size())` 夹紧（与 P1-R 第 4/6 条同源）⇒ **本轮未动**（超授权），与 P1-R 第 4/6 条**合并评估**更省事。
+>
+> 6. **回归（本机实跑，均**从仓库根运行**；判红绿只看 stdout 的 `[  PASSED  ]` / `[  FAILED  ]` 计数）**：
+>
+>    | 目标 | 结果 | 关键数值（与既有基线对比） |
+>    |---|---|---|
+>    | `test_gpu_concat_layout` | **16/16 PASSED** | 用例数 15 → 16；**9 条 `took_shader=1` 用例**（GL A/B1/B2/B3/B4 + DX12-A/B1/B4 + `M3a`）全部仍 `took_shader=1`、`max_diff=0 nonfinite=0 first_mismatch=0`；`M3b` 仍 `ok=0 msg=[…输入维度数不一致]`；`[C-mismatch]` 仍 `ok=0 took_shader=0` |
+>    | `test_gpu_c2f` | **22/22 PASSED** | `[fanout-gate] loss 轨迹 max_diff = 1.49012e-08`（**逐位不变**） |
+>    | `test_gpu_cpu_benchmark` | **2/2 PASSED** | 首轮 `22.8506`；末轮 CPU `14.4215` / GL `14.7069`；真实 dispatch **20910**；推理对拍 `0.000000`（全部**逐位不变**） |
+>    | `test_gpu_cpu_benchmark_dx12` | **2/2 PASSED** | 首轮 `22.8506`；末轮 CPU `14.4215` / DX12 `15.2509`；dispatch **20910**；推理对拍 `0.000000`（全部**逐位不变**） |
+>
+>    - **是否移动既有数值基线：未移动。** 生产链 concat 的输入**全部经 `from_gpu`**（⇒ **无 cpu 镜像** ⇒ M-1 的 cpu 回退分支在生产**不可达**），且形状与元素数一致（⇒ I-1 不触发）⇒ `cpu_fallback` 调用次数零变化；四个目标的数值与 P2b 轮记录**逐位相同**。
+> 7. **M-1 与 I-1 的交互（实测结论）**：形状来源统一后，I-1 的 `prod(有效形状) != in.gpu.element_count()` 对「**有 cpu 形状而 gpu 无形状**」的输入**同样生效** —— **未使任何既有用例变红**：本文件恒用 `from_cpu` 的用例在 `:297-299` 的 `!all_gpu` 门就**整体回退、结构上到不了守卫**；走 shader 的 8 例输入全经 `from_gpu`（有 gpu 形状）⇒ 仍走同一分支；`M3a`/`M3b` 的 bare 输入两边都无形状 ⇒ 仍跳过。⇒ 证据 = **16/16 + 22/22 + 两 benchmark 逐位不变**。
+> 8. **未做（按要求留白）**：`CHANGELOG.md` / `CONTEXT.md` / `README.md` **未改**（版本节与文档刷新是后续独立步骤）；`examples/大庚剑阵/sword_formation.cpp`、`examples/灵枢/CMakeLists.txt`、`include/AI/client/README.md`、`include/CV/camera/camera_base.h`（用户进行中的工作）**全程零触碰**。
+
+**P2b 复审收尾实况（2026-09-17，BASE `5bad5a94`，注释勘误提交 `8844f0d2` + 版本节提交 `e6c2cb97`；本笔 = 台账/开发日志/模块手册回写）**
+
+> **档位**：P2b 收尾复审（对象 = `4e4d0edd` + `d2353506` + `5bad5a94` 三笔及其台账）结论 = **`Ready to merge? Yes`**（无 Critical；**1 条 Important = `prod == 0` 的理由陈述是假命题**；**5 条 Minor**）。⚠️ 本节行号一律为**收尾轮 HEAD** 时点（引用前须重测）。
+>
+> 1. **Important-1（`prod == 0` 的理由陈述错误）→ 已改（`8844f0d2`）**：源码注释与本节上方「质量门修复轮实况 §5」的**同一主张**原本都写「含 0 维的形状无信息可判」／「含 0 维时 `prefix`/`suffix` 亦为 0 ⇒ `total_elems == 0` ⇒ `allocate_gpu_tensor(0)` 直接响亮失败」—— **均为假命题**（`prefix * suffix` = **除 `dim_` 外各维之积**；0 恰落在 `dim_` 这一维时二者均 > 0；反例 `shp = {1,4,0,6}`、`dim_ = 2`）。**改为读界论证**：核内可读下标上界恒为 `prod(shp) - 1`（非拼接维已逐维等于 `first_shape`）⇒ `prod == 0` 时上界 `-1` ⇒ **该输入零次读**（`dim_sizes[i] = shp[dim_] = 0` ⇒ 选中条件 `c < cum + dim_size` 恒不成立）⇒ 不存在可被越界读利用的通道。**同一主张跨文件成组改**（源码注释 + 台账同句），避免台账自相矛盾。
+>    - **措辞同步更正**：本实现（`prod == 0` 时跳过）相对建议式 `prod == 0 || prod != count` 是**少**一次 CPU 回退 ⇒ 只可写「**行为变化更小**（不改动既有退化形状行为）」，**不得**写「更保守」（已就地改正）。
+>    - **判据：无需改码** —— 复审者已判定 `if (prod > 0 && prod != in.gpu.element_count())` **保持原样**（该式在 `prod == 0` 时天然短路，语义等价于显式跳过）⇒ 本笔**零行为变化**（见 §8）。
+> 2. **Minor-1（测试注释引用 BASE 行号，与台账 HEAD 行号口径打架）→ 已改（`8844f0d2`）**：`tests/ai/neural_network/test_gpu_concat_layout.cpp` 的 I-1 注释块内引用的 `concat_operator.cpp:342`/`:354`/`:362-369` 是 **BASE `4e4d0edd` 时点**值 ⇒ 在注释块内该三项**之前**补「行号时点」限定（注明 HEAD `5bad5a94` 为 `:351` 守卫 / `:382` 形状分支 / `:386-397` 元素数反推分支）。**同文件另一处引用无需标注**（已实测）：`:774` 的 `concat_operator.cpp:120`（CPU「非拼接维度上不一致」消息）在 BASE 与 HEAD **同值** —— 该行位于 GPU 段之前，未被 `4e4d0edd`/`d2353506` 的新增行下推。
+> 3. **Minor-2（台账用例行号区间记错 2 行）→ 已改**：质量门轮原记 `:874-932` ⇒ 实测结束行为 `:930`（`:931` 为空行、`:932` 是节分隔线）。⚠️ **叠加收尾轮 Minor-1 的 +3 行**（在该注释块内插入 3 行时点限定）⇒ 本笔之后用例区间为 `:877-933`、注释块为 `:838-876`；§4 已按**后值 + 时点说明**写实（不写「`:874-930`」单值，避免又造一个会漂的口径）。
+> 4. **Minor-3（`!=` 比必要式 `> count` 更严）→ 仅登记**：若将来某处为**复用更大缓冲**而把 `element_count` 填成**容量**，本守卫会**静默多走一次 CPU 回退**（**性能退化、非错值**）。全仓 `set_buffer(` 仅 **3 个调用点**（`compute_context.h:189`、`test_gpu_concat_layout.cpp:722`、`:904`〔本笔前为 `:901`，受上述 +3 影响〕）⇒ **当前无生产者**。改成 `prod > in.gpu.element_count()` 可消除该隐患，但会削弱「形状×元素数不完全相等」的严格性 ⇒ 本轮**保持原样**（改码须重新走三态取证）。
+> 5. **Minor-4（新用例的消息子串断言耦合人为条件）→ 仅登记**：`:930`/`:932`（本笔前 `:927`/`:929`；断言 `!ok` 与消息含 `非拼接维度上不一致`）依赖用例刻意配的 **cpu 镜像** —— **载重断言是 `!took_shader`（今 `:931`）**；若将来移除 cpu 镜像，这两条会**一并变红**（不改变通过/失败方向，但会被误读为「守卫失效」）⇒ 引用该用例时**先看 `!took_shader`**。
+> 6. **Minor-5（台账节标题缺字面 SHA）→ 已补（本笔）**：上一节标题的「实现提交 = 本笔三文件同笔提交」已改写为字面 SHA `4e4d0edd`（其自指说明就地补正）；上方 M-6 建议项已标注「**已补（P2b 复审收尾轮）**」。
+> 7. **R-1 确认在册 + 处置建议（重要）**：`cpu_fallback` 本体对 shape↔count 不一致**是盲的** —— 无 cpu 镜像时把缺的元素**补 0**、返回「形状自洽的零填充 success」（质量门轮 §4 实测对照 `ok=1 took_shader=0`）。**处置建议**：在 `cpu_fallback` 的下载分支重建 `Tensor(shape)` **之前**校验 `copy.host_data().size() == prod(copy.shape())`（不等于即响亮失败），或改用 `min(element_count*4, buffer->get_size())` 夹紧 —— 与 **P1-R 第 4/6 条同源**（同属「按调用方声明的元素数取数据」），**宜合并评估**。本轮**未处置**（动 `cpu_fallback` 本体 = 超授权）。
+> 8. **验证（本机实跑，MSVC / x64 / Release，全程增量构建、未重新 configure；判红绿只看 stdout 的 `[  PASSED  ]` / `[  FAILED  ]` 计数）**：
+>
+>    | 目标 | 结果 | 关键数值（与 P2b 轮记录对比） |
+>    |---|---|---|
+>    | `test_gpu_concat_layout` | **16/16 PASSED** | `[C-mismatch] ok=0 took_shader=0 msg=[concat forward_multi: 输入形状在非拼接维度上不一致]`；`[I-1] ok=0 took_shader=0` 同上 |
+>    | `test_gpu_c2f` | **22/22 PASSED** | `[fanout-gate] loss 轨迹 max_diff = 1.49012e-08`（**逐位不变**） |
+>
+>    - **是否引入行为变化：无**。两笔均为**纯注释**（`concat_operator.cpp` 13 增 / 1 删、`test_gpu_concat_layout.cpp` 3 增 / 0 删，全部落在注释）；**「TU 真重编」证据** = 构建日志含 `concat_operator.cpp` 与 `test_gpu_concat_layout.cpp` 两行，且两个 `.exe` 重新链接。两 benchmark **未在本轮复跑**（改动不触及任何代码路径，1.14.31/P2b 轮记录的数值继续有效 ⇒ 不得把「未复跑」写成「已复跑」）。
+> 9. **未做（按要求留白）**：`batch_norm_operator.*` **零触碰**（P2 已收口）；`docs/开发手册/**`（不在授权清单）与 `examples/**` 未改；用户进行中的 4 个脏文件（`examples/大庚剑阵/sword_formation.cpp`、`examples/灵枢/CMakeLists.txt`、`include/AI/client/README.md`、`include/CV/camera/camera_base.h`）**全程零触碰**。
 
 2. **【复审 Minor-1】I1 启用的 3 个 `else` 分支是「结构性恒等对拍」**：那 3 例恒用 `from_cpu` ⇒ **参考侧与 `cpu_fallback()` 都走 `forward_multi` 对 `from_cpu` 输入原样透传** ⇒ `max_diff = 0` 是**构造保证**、**对 shader 零区分力**（能抓的是「回退管道毁数据」，不是桶内算法错）。
    - ⇒ **台账口径**：后续读者**不得**把「`test_gpu_concat_layout` 14/14 全绿」误读为「14 例都在压 shader」。真正压 shader 的只有 **A / B1 / B2 / B3 / B4（GL）+ DX12-A / DX12-B1 / DX12-B4（HLSL）**（均断言 `took_shader=1`）；其余 6 例覆盖的是算子内部 CPU 回退路径与布局适配器。
@@ -3268,6 +3491,11 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7
 
 ## 下一会话接续提示词（2026-09-16 会话收尾产出）
 
+> ⚠️ **已由下方「下一会话接续提示词（2026-09-17 会话收尾产出）」取代** —— 本节保留为**历史快照**。
+> 其「现场 / 基线 / 待办队列 / 派单必带」均已过期：当时 HEAD = `d8c83b7b`、版本 1.14.27、
+> 工作区脏文件也不同（记的是 `include/UI/Window/scene.h` 行尾噪音，现为 4 M + 6 D）。
+> **开工请直接使用 2026-09-17 版。**
+
 > **用途**：下面代码块内的正文就是**可以直接粘给新会话的开工提示词**（现状 + 执行框架 + 坑 + 基线 + 队列）。
 > **同步落点**：本节的摘要已写入项目记忆（`## Rules` 的「下一会话开工指引」条），下一会话开局即可接上。
 
@@ -3335,6 +3563,188 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7
 ## 若遇到 orphaned actor（系统重启打断）
 判据 = lastTurnTime / turnCount **冻结不动**。处置 = cancel → git status/diff 判落地
 → 逐行审 diff 核契约 → 全仓 grep 清理其调试标记 → 再编译取证 → **重派**（send 对 orphaned 不可靠）。
+```
+
+---
+
+## 下一会话接续提示词（2026-09-17 会话收尾产出）
+
+> **用途**：下面代码块内的正文就是**可以直接粘给新会话的开工提示词**（现状 + 执行框架 + 坑 + 基线 + 队列）。
+> **取代关系**：本节取代上方 2026-09-16 版（该版保留为历史快照）。
+> **同步落点**：本会话的关键事实已进项目记忆（`## Discovered durable knowledge` 的 P2/P2b 条目、tree 缺陷条、pathspec 陷阱条），下一会话开局即可接上。
+
+```text
+【接续：My_lib neural_network 分支 —— P0/P1/P2/P2b 已收官，从 P3 开始】
+（2026-09-17 会话收尾产出）
+
+## 现场
+- 仓库 E:\文档\work_space\C++\My_lib，分支 main。当前版本 **1.14.32**，**未 push**。
+  · **产出本提示词时**的 HEAD = `1254608d`（领先 origin/main **371** 笔）；**本提示词自身的提交 = `a4594599`**。
+  · ⇒ 开工时一律以 `git rev-parse HEAD` 与 `git rev-list --count origin/main..HEAD` **现场实测**为准，
+    不要信本文里的快照值（它们只描述产出时刻）。
+- ⚠️ **工作区是用户的进行中工作，一律不动、不提交**（本会话全程如此，仅 4 M + 6 D）：
+  · 4 个 M：examples/大庚剑阵/sword_formation.cpp、examples/灵枢/CMakeLists.txt、
+            include/AI/client/README.md、include/CV/camera/camera_base.h
+  · 6 个 D：examples/灵枢/tools/{click_shot.ps1, screenshot.ps1, ling_check.png, ling_ctx.png, ling_task.png, ling_task2.png}
+  （灵枢示例正被重整：CMakeLists 的 target 由 example_ling_shu 改名为 ling_shu ⇒ 预期其目录结构会继续变动。）
+- **已闭合的四项**（均走完完整闭环：实现 → 规格门 phase 1 → 质量门首审 → 修复轮 → 复审 → 基线文档刷新）：
+  · P0 = Optimizer::add_parameters 改「累加注册」（**1.14.26**）
+         3d451ede → ae5c0d65 → 0e3de816 → 18568c41 → 77936ae5 → e0f146c0
+  · P1 = Concat 全 GPU 输入前向静默错值（**1.14.27**）
+         382782b9 → 8dc9cf3f → fb58228f → 71ad9837 → d4cedaca → d8c83b7b
+  · P2 = BatchNorm 训练态 GPU 前向失效自身 CPU 反向缓存（**1.14.31**）
+         64e79ad0 → a03634de → f372dc5a → 2e01a60e → 68fc8f78 → db078d29 → e6c81c1f
+  · P2b = Concat GPU 前向「非拼接维度」+「形状×元素数」双守卫（**1.14.32**）
+         4e4d0edd → d2353506 → 5bad5a94 → 8844f0d2 → e6c2cb97 → 1254608d
+
+## 第一件事
+读计划文档 docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md 的：
+  · 「## 接续任务」节（P2–P7 队列 + P1-R 复审 6 条）
+  · 「P2 实施实况」/「P2 质量门修复轮实况」
+  · 「P2b 实施实况」/「P2b 质量门修复轮实况」/「P2b 复审收尾实况」
+并**逐项实测复核 file:line**（行号漂移很频繁：P2b 三笔之间就漂了 3 次）；然后开 **P3**。
+⚠️ 开工前须向用户呈报 P3 的一个设计岔路（见上方「待办队列」的 P3 段）。
+
+## 执行框架（不变）
+1. compose:subagent 逐任务：**Pre-Flight 一次性批量呈报冲突** → 派**一个**实现代理（**禁止并行实现**）
+   → 规格门 phase 1（**不带实现者报告**）→ 质量门 → 修复轮 → 复审 → 基线文档刷新。
+2. **不建 worktree，直接在 main 上做**（用户裁定）。
+3. 每任务一个独立提交系列；暂存**只用明确文件路径**，**禁止** git add -A / 目录级；**不要** push。
+4. **门禁通过前不得开下一任务**；每任务完成后先问用户「修复轮做到哪一档 / 文档刷新怎么落」再动。
+
+## 派单必带（本会话实证的坑 —— 与上一版相比有重大更新）
+
+### A. git 取证（本会话踩了三个坑，三个都会导致误判）
+- **裸 `git diff A..B` 会 `fatal`**：仓库存在**对象完整性缺陷** —— tree
+  `19fae63d1ae2249ca0da4b02d32316baccc5dda8`（`docs/开发手册/ui/window_ui/` 子树）在对象库中缺失，
+  被 HEAD 及此后所有提交继承。⇒ `git ls-tree -r` / `git rev-list --objects` / `git fsck` /
+  **无 pathspec 的 `git diff`** /（推测）**`git push`** 全失败。
+  用户裁定：**只登记不修**（修复需重写历史，属破坏性）。⇒ **凡 diff/ls-tree 一律加 pathspec，且避开 `docs/开发手册/ui/`**。
+- **pathspec 必须包含 `include`**！`-- src tests docs/compose` 会**静默看不到** `include/` 下的改动
+  （本会话曾因此漏看 I-1 改的头文件，差点误判「根本没做」）。正确写法：`-- src include tests docs/compose`。
+- **`--numstat` 必须按目录拆解**：工作树常驻 2 个 `include/` 下的用户脏文件 ⇒ `-- src include …` 会混入它们。
+  **干净探针 = `git diff --numstat HEAD -- src`**（空即「已提交」）。
+- **行号引用必须带时点**：写「行号 = <SHA> 时点；HEAD 为 `:N`」。同一笔提交内新增注释若引用旧行号会**立刻失效**。
+
+### B. 构建与判绿
+- **build/ 是热树**（VS 18 2026 / x64 / Release / MYLIB_BUILD_TESTS=ON）⇒ **只做增量构建**：
+  `cmake --build build --config Release --target <目标>`。**禁止**重新 configure、**禁止** `--preset`、
+  **绝不**删/清/重建 build/。（glob/grep 工具是 **gitignore 感知**的 ⇒ 想看 build/ 必须改走 bash。）
+- **判绿只看 stdout 的 `[ PASSED ]` / `[ FAILED ]` 计数**，不得用 exit code / ctest 状态
+  （test_dag_trainer 退出期有**既有** 0xC0000005）。
+- **「TU 真重编」的证据 = 构建日志里出现该 `.cpp` 文件名**（在 `xxx.vcxproj -> xxx.lib` 行之前）。
+  没有这一行 ⇒ 你测的是旧二进制，反例/修复结论全部无效。
+- **benchmark 必须从仓库根运行**（数据集路径为仓库根相对）；从 exe 目录跑必 `FAILED`，**不得**据此判回归。
+
+### C. 断言与证据口径
+- **阈值断言**：`debug::test` 的 `DEBUG_EXPECT_LT/LE/GT/GE` **先比字符串**再数值回退
+  （`src/debug/test/test_macros.cpp:121-183`）⇒ `"143" < "1e-05"` 字典序为真 ⇒ **盲断言**。
+  一律写 `DEBUG_EXPECT_TRUE(a < b)`；`DEBUG_EXPECT_EQ` 安全。
+- **`debug::test` 无 SKIP 状态** ⇒「GPU 上下文不可用 ⇒ 早退 + `DEBUG_EXPECT_TRUE(true)`」在本仓是
+  **计 PASS 的真空绿**；读「N/N 全绿」时必须确认运行机后端（本项目大量 GPU 用例是 GL-only 夹具）。
+- **不要用 `max_diff` 做孤证**（尤其「旧实现只写部分元素」类 —— 取决于缓冲残留、不可复现）。
+  改用**可观测签名**：布尔量（如 `ok` / `took_shader_path`）、**首个错位下标**、或退化特例值。
+- **审查者的报告不是证据**：「修复前红」这类**过程性**判据必须由**独立代理直接观测**。
+  门禁 `fail` 要拆成「行为性」与「过程性/取证约束」两类 —— 后者补证据即可，**不要动实现**。
+
+### D. 反例实验（本会话已形成范式）
+- 手法：用 `edit` 在待停用语句外加一对 `#if 0 // 反例实验（<代号>）` / `#endif`（不删整块）⇒ 还原只需删两行。
+- **五件必做**：① 记 SHA256 前后值且**必须相等**；② 确认被测 TU **真重编**；
+  ③ 全量枚举「恰好 N 条红 + 其余逐条列名」（防「整片红掩盖真因」）；
+  ④ **禁用** `git checkout/restore/clean/stash` 还原（只能 `edit` 逐字节写回）；⑤ 事后 grep 临时标记零命中。
+- **若在 HEAD 上「摘除新增逻辑」而非在 BASE 上重编**：结论成立需**两段合成** ——
+  静态 diff 证「该逻辑是 HEAD 与 BASE 在该处的唯一差异」+ 动态证「仅摘它即复现签名」。
+  **只给动态一半应记 `unverifiable`**。
+
+### E. 代理与只读纪律
+- 派任何**可能改文件**的代理（含审查者）时，提示词必须写「STRICTLY READ-ONLY；
+  不得 git checkout/restore/clean/stash；要还原就用 edit 逐字节写回」；事后**仍要核实工作区**。
+- ⚠️ **绝不要给审查者改码授权**：本会话一次给审查者开放改码以补反例实验，它跑了 **40+ 轮**后
+  turnCount 冻结、**无完成通知**（孤儿）。补证据要派**专用**取证代理（写授权 + SHA256 铁律），审查者只评判证据。
+- **orphaned actor 判据 = `lastTurnTime` / `turnCount` 冻结不动**（需两次采样对比）。
+  处置 = cancel → **先验被授权改过的文件 SHA256**（确认它没把源码留在半改状态）→ `git status` →
+  全仓 grep 清临时标记 → 重编取证 → **重派**（`send` 对已完成/孤儿代理不可靠：
+  本会话 `send` 唤醒的复审轮跑了 42 轮后无声死去）。
+- **实现代理会越权 `task done`** ⇒ 门禁未过前不要信台账状态（本会话两次）。
+
+### F. 台账
+- 同一主张跨文件出现时**勘误必须成组做**（否则触发「台账自相矛盾」红线）。
+- 记锚点用「**符号名 + 行号**」+ **注明行号所属 commit**。
+- **计划回写要独立成一笔提交** —— 若与实现同笔，节标题里的「实现提交 `<SHA>`」会**自指死结**（提交内容不含自身 SHA）。
+- **历史小节保留原叙述，只追加括号补正**；不要重写历史条目的口径。
+- ⚠️ **修订本身会制造新的行号漂移**：若同一轮里既「修行号」又「插行」，行号必须在**所有编辑落地后再测**，
+  并保留「校正值 + 漂移来源」两组数据。
+
+## 当前基线（可直接用于回归对拍；任何修复轮都不得擅自移动基准）
+- test_optimizer **9/9**、test_dag_trainer **6/6**、test_gpu_concat_layout **16/16**（用例 14→15→16）
+- test_gpu_c2f **22/22**（`[fanout-gate] loss 轨迹 max_diff = **1.49012e-08**`）
+- test_gpu_batch_norm **5/5**（用例 3→5）、test_gpu_batch_norm_inference **3/3**、test_gpu_backward_tensor **16/16**
+- 30 轮 benchmark 末轮：CPU **14.4215** / GL **14.7069** / DX12 **15.2509**
+  （首轮 22.8506；真实 dispatch **20910**；推理对拍 0.000000）
+- test_gpu_training_e2e：0.247555 → **0.00451149**
+- ⚠️ 本会话**不含性能结论**（计时受并发负载污染）；YOLOv8 **全量 237 图**数值仍未复核。
+
+## 待办队列
+- **P3（T4）池化反向整体坏（0 工作组 / AvgPool 整数除零）← 开工起点**（= P4 前置；锚点已实测复核，见下）
+- P4（T5）SPPF 死代码 + test_gpu_sppf 聚合红（**依赖 P3**）
+- P5（T6）I1 RHI 绑定镜像 8 处绕过路径（潜伏；已获「增强与缺点填补」授权）
+- P6（T7）test_inference / test_yolov8_train 链接缺口
+- P7（T8）其余小项（夹具惰性注册 / GLSL uniform 命名迁移 / dag_trainer 静默丢弃）
+- **P1-R 剩余 5 条**（第 1 条已由 P2b 修掉）：台账数字不一致、M3b 用例 4 字节越界读回、
+  shader 缓存键只认 name（`include/rhi/compute_shader.h:218`）、`element_count` 未夹紧
+- **本会话新登记的债**：
+  · **R-1**（P2b 新登记，Important）：`cpu_fallback` 本体对 shape↔count 不一致**是盲的** ——
+    无 cpu 镜像时会把缺的元素**补 0**、返回「形状自洽的零填充 success」（实测对照 `ok=1 took_shader=0`）。
+    处置建议：下载分支重建 `Tensor(shape)` 前校验 `host_data().size() == prod(shape)`，
+    或按 `min(element_count*4, buffer->get_size())` 夹紧 —— 与 P1-R 第 4/6 条**同源，宜合并评估**。
+  · **I-2**（P2 新登记，Important）：BN 的 `gpu_bwd_buffers_valid_` **只置真、从无复位**
+    （唯一赋值点 `batch_norm_operator.cpp:471`）⇒ P2 的镜像隐患（CPU 前向不失效 GPU 驻留缓冲）。
+    可达性为**未复现的推断**，不得写成已证事实。
+  · P2 的 M-4（无 DX12 时真空跑 PASS）/ M-5（行为迁移：静默错值 → 响亮失败，但下游是 `_war`+`continue`）
+  · P2b 的 M-2…M-8 + Minor-3（`!=` 比 `> count` 更严，方向性风险）/ Minor-4（消息断言耦合 cpu 镜像，**载重断言是 `!took_shader`**）
+
+### P3 的现成锚点（2026-09-17 实测复核；计划原文锚点几乎未漂移，仅近零微调）
+- 两个类**相互独立**（无公共 `PoolingOperator` 基类）⇒ 修法要**做两遍**：
+  `MaxPoolOperator`（头 `:28-93`）/ `AvgPoolOperator`（头 `:96-160`）
+- 成员：MaxPool `cached_input_` 头`:85`、`cached_max_indices_`（`std::vector<size_t>`）头`:86`、
+  `out_h_`/`out_w_`（**int**）头`:87/:88`、`gpu_in_h_`/`gpu_in_w_`（size_t）头`:91/:92`；
+  AvgPool 有 `cached_input_`/`out_h_`/`out_w_`/`gpu_in_h_`/`gpu_in_w_`（**无** `cached_max_indices_`）头`:153-159`
+- 只在 CPU `forward` 写：MaxPool `:389` / `:402-403` / `:414` / `:458`（`forward` = `:378-468`）；
+  AvgPool `:638` / `:651-652`（`forward` = `:627-706`）
+- 两个 `forward_device` 的**成功分支都不写** `out_h_`/`out_w_`、**不清**任何 `cached_*`：
+  MaxPool `:551-582`（成功分支 `:566-569`；`gpu_in_h_`/`gpu_in_w_` 写于 `:557-558`/`:562-563`）；
+  AvgPool `:824-854`（成功 `:838-840`）
+- `backward_gpu_impl`：MaxPool `:585-592`（把 `out_h_`/`out_w_` 传出 `:590`）/ AvgPool `:857-863`（`:861`）
+- `maxpool_backward_gpu_impl` = `:196-277`（参数含 `out_h,out_w` `:199`；`spatial_out = out_h*out_w` `:267`；dispatch `:268`）
+- **AvgPool 整数除零 = `:290`**：`size_t bc = grad_output.size() / (out_h * out_w);`
+  ⇒ 且 AvgPool 的 `gpu_kernel_supported` **恒 `true`**（`:808-810`）⇒ **任意** AvgPool 实例直接进 GPU 核
+- MaxPool 的 `gpu_kernel_supported` = `:540-542`，条件 `kernel_size_ == 2 && stride_ == 2 && padding_ == 0`
+- **区分力已证实（直接支撑「0 工作组」症状）**：组数表达式 `dispatch_global(bc * spatial_out, 1, 1)`，
+  `out_h_`/`out_w_` = 0 ⇒ `dispatch_global(0,1,1)` ⇒ `include/rhi/compute_shader.h:39` 换算
+  `group_count_x = (0 + 256 - 1)/256 = 0` ⇒ `glDispatchCompute(0,1,1)` 是**合法空操作、不产生 GL 错误**
+  ⇒ `dr.success = true`、返回**全零 dX**（静默）。AvgPool 侧则先在 `:290` 整数除零崩溃（早于 dispatch）。
+- 两类的 `sync_cpu_backward_cache_from_gpu`（`:595-605` / `:866-876`）**只补 `cached_input_`**，
+  **不补** `out_h_`/`out_w_`/`cached_max_indices_` ⇒ 这条链需单独决策（见下）
+- 验收：`test_gpu_pooling_backward`（**11 例**，GL-only 夹具 `:55`；当前 GL 上已红/崩）**转绿**；
+  `test_gpu_pooling` 保持 **4/4**。两者**不在** `test_ai` 聚合里（只有 `test_gpu_sppf` 在 `tests/ai/CMakeLists.txt:617`）。
+- **⚠️ 开工前须向用户呈报一个设计岔路**：MaxPool 的 CPU 反向依赖 argmax 下标，而 **GPU 前向核不产出 argmax** ⇒
+  「GPU 前向 → CPU 反向」无法靠补 `out_h_`/`out_w_` 修好。
+  · 方案 A（计划方向）= 清 `cached_max_indices_` + 门禁收紧为「两者都非空」⇒ 该链**响亮失败**（不再静默全零）；
+  · 方案 B = 在 `sync_cpu_backward_cache_from_gpu` 里**从 `cached_input_` 重算 argmax** ⇒ 该链**变得可用**（改动更大）。
+- P4 依赖核实（成立）：`src/AI/neural_network/operators/sppf_operator.cpp:156/:160/:164` 仍为
+  `MaxPoolOperator(kernel_size_, 1, kernel_size_/2)`，而 MaxPool 的 `gpu_kernel_supported`（`:540-542`）只认 `(2,2,0)`
+  ⇒ **1.14.17 的「SPPF 整链 GPU 驻留前向」实践上是死代码**，生产链每轮静默回退 CPU 前向。
+
+## 未决的仓库级事项（须呈报用户）
+- **`git push` 预计会失败**（pack 需遍历全树，而 tree `19fae63d…` 缺失）。
+  修复需重写历史或重新生成该 tree ⇒ **破坏性、须用户显式授权**。当前处置：只登记 + 用带 pathspec 的 git 取证继续推进。
+- 4 个疑似「真空跑 PASS」的测试目标（P2b 的 M-4 / P2 的 M-4）：`debug::test` 无 SKIP ⇒ 无 GL/DX12 的机器上计数会高估覆盖。
+
+## 若遇到 orphaned actor（系统重启或 hang 打断）
+判据 = `lastTurnTime` / `turnCount` **冻结不动**（两次采样）。
+处置 = cancel → **先验被授权改过的文件 SHA256**（它可能把源码留在半改状态！）
+→ `git status --porcelain` 判落地 → 逐行审 diff 核契约 → 全仓 grep 清理其调试标记
+→ 再编译取证 → **重派**（`send` 对 orphaned **不可靠**）。
 ```
 
 ---

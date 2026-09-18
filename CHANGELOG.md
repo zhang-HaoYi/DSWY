@@ -2,8 +2,180 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.28
-**更新日期**: 2026-09-17
+**最新版本**: 1.14.33
+**更新日期**: 2026-09-18
+
+---
+
+## [Unreleased] - 2026-09-18
+
+### ✨ Added
+
+- **灵枢「思考」开关 + 流式输出**（`examples/灵枢`）：
+  - **服务接口**（`include/ling_shu/api.h`）：新增 `stream_callbacks` 结构（`on_reasoning`/`on_content` 增量回调）；`chat_service` 接口新增 `send_message_stream` 虚函数（默认返回 `nullopt`）
+  - **流式实现**（`src/llm_chat_service.{h,cpp}`）：`send_message_stream` 调用 AI 库 `chat_stream`（SSE），`reasoning_budget > 0` 开启思考链（OpenAI → `reasoning_effort` 等按后端映射），按 `delta.reasoning_content`/`delta.content` 区分思考过程与真实回复；**仅真实回复落盘/进历史**
+  - **UI**（`src/views.{h,cpp}`）：对话视图输入框上方工具栏新增「思考」切换按钮（高亮 = 启用；任务/Claw 视图不显示）；流式气泡机制（`begin/update/end/cancel_stream_bubble`，思考行灰色小字 + 正文行正常样式）；对话视图发送路径改为流式 + 约 10fps 限频回投 UI 刷新
+  - **验证**：MSVC Release 编译通过，运行 6 秒稳定
+
+- **UI 库增强：控件裁剪矩形 + scene 滚轮兜底**（`include/UI/Window/control/model.h`、`include/UI/Window/scene.h`）：
+  - `control::model` 新增可选裁剪矩形 `set_clip_rect(rect)` / `clear_clip_rect()`——渲染时压入/弹出 scissor（`push_scissor`/`pop_scissor`），用于滚动区域内控件避免越界绘制
+  - `scene` 新增公共滚轮兜底回调 `on_wheel`（`std::function<bool(ui_event&)>`）——控件层无人消费滚轮事件时调用，返回 `true` 表示已消费；滚轮值位于 `event.mouse()->wheel_y`
+
+- **灵枢消息区滚动 + 思考折叠**（`examples/灵枢`）：
+  - **消息区滚动**：气泡布局支持 `msg_scroll_` 偏移滚动，气泡控件经 `control::model` 裁剪矩形限制在消息区内；`app.cpp` 注册 `scene.on_wheel` 路由到当前视图 `chat_area`（对话/任务/Claw）；新消息/流式更新自动钉底
+  - **思考折叠**：流式气泡思考区新增可点击折叠头按钮（"思考过程 · 点击折叠" / "已折叠（点击展开）"）；新气泡折叠态跟随上一气泡；折叠时仅显示思考内容最后 4 行（流式期间动态摘取最新 4 条）
+
+### 🐛 Fixed
+
+- **Windows 下 SDL2 窗口中文输入法候选窗不显示**（`src/ui_core/window_manager.cpp`）：`create_window` 创建原生 SDL 窗口前设置 `SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1")`（此前候选窗不显示、仅 composition 输入生效；必须在窗口创建前设置）
+- **消息区气泡覆盖输入框**（`examples/灵枢` + 库级裁剪支持）：气泡控件经 `control::model` 裁剪矩形限制在消息区内，不再越界覆盖输入框
+
+- **下拉项点击错位 / 滚轮改用库原生能力**（`examples/灵枢/src/app.cpp`）：移除全局滚轮接管——之前手动 `set_scroll_offset` 与 scroll_list 内部命中计算不一致造成显示与点击错位一个；上一轮"滚轮不响应"实为 8 个模型 = 可视上限 8 无滚动空间（已降为 6），原生滚轮路径（`sdl2_event_converter` 携带鼠标坐标）本身正常
+- **发送使用预设模型而非用户所选**（`examples/灵枢/src/views.cpp`）：模型选中回调补充 `svc.chat->set_model(model)` 传回服务层，`send_message` 现按用户所选模型请求
+- **中文输入法候选窗不可见**（`examples/灵枢/src/app.{h,cpp}`）：删除初始化时写死的 `SDL_SetTextInputRect({100,100})` 与 relayout 中"输入框下方 40px"（超出窗口底边导致候选窗不可见），统一为 `update_ime_rect()` 跟随输入框 bounds
+
+- **HTTP 复用死连接导致请求失败**（`src/network/api/http_client.{hpp,cpp}` + `src/AI/client/llm_http_client.cpp`）：`POST /v1/chat/completions` 报 "Failed to send body chunk: connection aborted"（4 次重试全走同一条已被服务端关闭的 keep-alive 死连接）。修复：① 库级——`http_client` 新增 `release_conn()`，`keep_alive=false` 时连接用完即弃（close 后不回池复用）；② LLM 客户端关闭 keep_alive（LLM 请求频率低，新建连接开销可忽略）
+- **8 个模型时下拉列表滚轮"失效"**（`examples/灵枢/src/model_selector.h`）：可视条数上限 8 与模型数相同 → 列表无滚动空间，滚轮被 clamp 无视觉效果。修复：可视条数降为 6，保证列表始终可滚；滚轮接管区域扩大到整个下拉面板（含按钮与边缘 padding）
+
+- **下拉列表滚轮不响应**（`examples/灵枢/src/app.cpp`）：注册 `window_manager` 全局事件监听，在滚轮事件进入 scene 前直接接管——下拉展开且鼠标位于列表区域时手动滚动 `scroll_list` 并拦截，不再依赖 scene 控件遍历命中
+- **后台线程池未初始化告警（post 同步降级）**（`examples/灵枢/src/app.cpp`）：`app::initialize` 显式 `runtime::get_pool().init()` + `network::init()`，异步发送真正落到后台线程池（消除同步降级卡顿与 network 未初始化 WAR）
+- **推理失败无具体错误打印**（`examples/灵枢/src/llm_chat_service.cpp`）：`send_message` 错误分支增加 `print(MES::_err, "LLM 请求失败: ...")` 输出具体错误信息
+- **每次展开下拉都重新拉取模型列表（卡顿）**（`examples/灵枢/src/model_selector.{h,cpp}`）：新增 `models_cached` 缓存，展开时仅首次/缓存失效后拉取；`refresh_models` 与"连接新 API"成功均写入缓存，`invalidate_models()` 供配置变更后失效
+- **助手回复超长被截断**（`examples/灵枢/src/views.{h,cpp}`）：UI 库 label 的 `word_wrap` 仅是样式字段、渲染未实现，灵枢层按 UTF-8 字形宽度预折行为多行 label（ASCII≈7px、CJK≈font_size+2px），气泡高度随行数自动扩大，不再截断
+- **模型下拉列表体验缺陷**（`examples/灵枢/src/model_selector.{h,cpp}`）：手写列表项无滚轮支持、超长模型名溢出、"+ 连接新 API" 按钮与列表项重叠被挤掉。修复：替换为 UI 库 `scroll_list` 控件（原生滚轮滚动 + 滚动条 + 点击选择 + scissor 裁剪超长文本），"连接新 API" 按钮固定在面板底部独立区域
+- **模型下拉列表不显示**（`examples/灵枢/src/model_selector.{h,cpp}` + `src/views.cpp`）：下拉列表项按钮原为裸 `new` 的 `ui::control::model`，未注册进 scene（不渲染、不响应事件）；改为 `scene_->add_control_model<button>()` 注册，并新增 `on_fetch_models` 回调——展开下拉时实时调用 `chat_service::list_models()` 拉取模型列表
+- **配置/持久化文件路径错误**（`examples/灵枢/src/llm_chat_service.cpp`）：`api.config`、`chat_history.json` 与对话记录文件路径由 `std::filesystem::current_path()` 改为 `file::get_executable_path().parent_path()`（`include/file/path.hpp`），以 exe 所在目录为准（双击 exe / 任意工作目录启动均正确定位）
+
+### 🔄 Changed
+
+- **LLM 后端惰性构建**（`examples/灵枢/src/llm_chat_service.{h,cpp}` + `src/app.cpp`）：`init()` 不再创建 client；新增 `ensure_client()`——仅当 `send_message` 触发且（client 未构建 或 当前模型与上次构建模型不一致）时才 `create_llm_client` 重建（`built_model_` 记录构建时模型）；`reconfigure` 仅更新配置并置空 `built_model_`，不立即重建；`app.cpp` 移除初始化失败回退 stub 的逻辑，对话服务始终使用真实 `llm_chat_service`（其余视图服务仍为 stub）
+
+---
+
+## [1.14.33] - 2026-09-18
+
+### 🚀 灵枢 · AI 桌面助手 — 后端服务 + 模型选择器 + 对话持久化 + Bug 修复
+
+**新增功能：**
+- **AI 后端服务接入**：`llm_chat_service` 实现 `chat_service` 接口，接入 `AI::llm` 多后端框架（OpenAI / Anthropic / MiMo / LMStudio），替换 stub 占位
+- **模型选择器**：输入框右侧模型按钮 → 向上弹出列表（滚动，最多 8 条）→ 显示已扫描模型 + "连接新 API" 入口
+- **API 配置弹窗**：填入 API 地址 + Key → 自动调用 `/v1/models` 接口拉取模型列表
+- **API 配置持久化**：保存到 `api.config`，重启后自动加载
+- **对话持久化**：`chat_storage` JSON 持久化（`chat_history.json`），启动时加载会话和消息历史
+- **对话文件保存**：每条消息追加写入 `res/message/chat/YYYYMMDD_HHMMSS.txt`（按会话分文件，首次消息时创建）
+- **消息气泡动画**：思考中指示器（"灵枢正在思考..."）
+- **Ctrl+V 粘贴**：所有 text_input 控件支持 Ctrl+V 粘贴剪贴板内容
+
+**Bug 修复：**
+- **中文输入**：调用 `SDL_StartTextInput()` + `SDL_SetTextInputRect()` 启用 IME 支持
+- **气泡白条**：label 背景色改为 `alpha=1` 骗过 `apply_theme_defaults()` 不覆盖
+- **气泡跨视图**：`chat_area::set_all_visible()` 操作底层控件 `state`，切换视图时正确隐藏/显示
+- **弹窗启动误显示**：所有弹窗控件创建时 `set_visible(false)`
+- **弹窗定位**：`show_add_popup()` 中立即计算并设置弹窗位置，不再等下一帧
+- **`stoi` 崩溃**：`llm_http_client::get()` 重试逻辑中 `stoi` 加 try-catch 保护
+- **API 认证缺失**：`llm_http_client` 新增 `set_default_header()`；所有后端（OpenAI/MiMo: Bearer, Anthropic: x-api-key）创建时设置认证头
+- **对话路由到 stub**：`on_connect` 回调调用 `set_api_config()` → `reconfigure()` 重建 `llm_client`
+
+**库级修复：**
+- `llm_http_client` 新增 `set_default_header()` 方法，暴露底层 HTTP 客户端的自定义请求头能力
+- `sdl2_event_converter` 补上 `convert_sdl_modifiers()`，修复 Ctrl/Shift/Alt 修饰键在事件转换中丢失
+- `chat_service` 接口新增 `set_api_config()` 虚方法（默认空实现），支持运行时切换 API 配置
+
+**文件变更：**
+- 新增：`src/llm_chat_service.h/.cpp`、`src/chat_storage.h/.cpp`、`src/model_selector.h/.cpp`
+- 修改：`include/ling_shu/api.h`、`src/views.h/.cpp`、`src/app.cpp`、`CMakeLists.txt`
+- 新增：`res/llm_config.json`（默认配置模板）
+- 库级修改：`include/AI/client/llm_http_client.h`、`src/AI/client/llm_http_client.cpp`、`include/AI/client/openai_backend.cpp`、`src/AI/client/openai_backend.cpp`、`src/AI/client/mimo_backend.cpp`、`src/AI/client/anthropic_backend.cpp`、`include/UI/Window/backend/sdl2/sdl2_event_converter.h`、`include/UI/Window/control/text_input.h`
+
+---
+
+## [1.14.32] - 2026-09-17
+
+### 🐛 修复 Concat GPU 前向的「非拼接维度」与「形状×元素数」一致性缺口（违约形状曾越界读且静默返回 success）
+
+- **根因（两扇门，同属「越界读 + 返回 success」伤害类，都在 `dim_sizes` 收集循环里放行）**：`ConcatOperator::forward_multi_device` 的宿主侧只按各输入的 `shape[dim_]` 收集 `dim_sizes`，而 GPU 核定位源元素用的 `prefix`/`suffix`/输出尺寸**一律取自 `inputs[0]`**，与其余输入的实际元素数无关 ⇒ ① **形状彼此不一致**（例：in0 `[1,4,6,6]`（`suffix=36`）+ in1 `[1,4,5,5]`（仅 100 元素），dim=1 ⇒ 核内对 in1 取到 `src` 最大 `(0*4+3)*36+35 = 143`，而下标只到 `99` ⇒ **越界读 44 个 float**）；② **形状 × 元素数不一致**（例：in1 声明形状 `[1,4,6,6]`（`prod = 144`）而缓冲元素数只有 100 ⇒ 同样取到 `143 > 99`）。两种形态下算子都**返回 success、输出仍在 GPU**，而 CPU 前向在同形下会以 `concat forward_multi: 输入形状在非拼接维度上不一致` 响亮拒绝 ⇒ **GPU 比 CPU 更宽松**，属同族静默错值。
+  - **第二扇门为何绕过反推分支**：声明形状自洽于 `first_shape` 的输入在 `has_shape()` 的形状分支处直接 `continue`，而**全库无任何位置强制** `prod(shape_) == element_count_`（`GpuTensor::set_buffer`/`set_shape` 互不校验、`allocate_gpu_tensor` 只按调用方给的 `element_count` 建缓冲）⇒ 于是绕过唯一能发现「`total % (prefix*suffix) != 0`」的元素数反推分支。
+  - ⚠️ **口径（不得写成已证缺陷）**：本项属 **guard-only（防护性）** —— 全库 `set_shape()` 的 35 处调用点均按同一组 B/C/H/W 推导、逻辑自洽，**未找到** shape↔count 不一致的生产者（生产链 concat 的输入全部经 `from_gpu` ⇒ 无 cpu 镜像 ⇒ 回退分支在生产不可达）；修的是「同一伤害类的另外两扇门」，**不是**已发生的越界事故。
+- **修法（单一出口，与「非全 GPU」同归口）**：在 `dim_sizes` 收集循环内新增守卫 —— 形状**来源统一**为 `gpu.shape()` → 否则 `cpu.shape()`（两边都无形状信息者原样跳过，仍走元素数反推路径，核内上界恒为 `total-1` ⇒ 结构上不越界）；rank 不等 / 任一非拼接维不等 / `prod(有效形状) != element_count()` 三者一律 `return cpu_fallback()`，由 CPU 前向给出响亮的形状错误。**未新增第二套错误处理**：`cpu_fallback` lambda、shader、push constant 打包一行未改，与本项之前的「非全 GPU」「`dim_sizes` 不自洽」完全共用同一出口。
+  - **`prod == 0`（含 0 维的形状）时跳过乘积校验**：安全性依据是**读界论证**（非拼接维已逐维等于 `first_shape` ⇒ 核内可读下标上界恒为 `prod(shp) - 1` ⇒ `prod == 0` 时上界为 `-1` ⇒ **该输入零次读**，选中条件 `c < cum + dim_size` 恒不成立）⇒ 不存在可被越界读利用的通道。⚠️ 曾用的「含 0 维 ⇒ `prefix`/`suffix` 亦为 0 ⇒ `total_elems == 0` ⇒ `allocate_gpu_tensor(0)` 响亮失败」是**假命题**（`prefix * suffix` = 除 `dim_` 外各维之积，0 恰落在 `dim_` 维时二者均 > 0；反例 `shp = {1,4,0,6}`、`dim_ = 2`）⇒ 不得再用。相对审查者建议式 `prod == 0 || prod != count`，本实现**少**一次回退 ⇒ 只表述为「**行为变化更小**（不改动既有退化形状行为）」，**不得**写成「更保守」。
+- **测试与三态取证**（`tests/ai/neural_network/test_gpu_concat_layout.cpp` 新增 2 条 GL 夹具用例：`concat_all_gpu_non_concat_dim_mismatch_falls_back`、`concat_all_gpu_shape_count_mismatch_falls_back`；均先做「CPU 参考路径在同形下必须响亮拒绝」的元断言）：
+  - **修复前红**：`ok=1 took_shader=1 msg=[<success>]`（越界读 + 静默 success 的**直接观测签名**）、`PASSED 14 / FAILED 1`（第二条用例同形态 ⇒ `PASSED 15 / FAILED 1`），红 = 新用例的 3 处断言（`!ok` / `!took_shader` / 消息子串）。
+  - **修复后绿**：`ok=0 took_shader=0 msg=[concat forward_multi: 输入形状在非拼接维度上不一致]`（消息来自 CPU 前向的形状校验）。
+  - **两次独立反例实验**（各由独立代理执行，均只停用当轮新增的守卫并**真重编** `concat_operator.cpp`）：① 退回 P2b 守卫原状 ⇒ **恰好 1 条红**（`15/15` → `14 PASSED / 1 FAILED`）；② 退回 I-1 的 `prod` 校验 ⇒ **恰好 1 条红**（`16/16` → `15 PASSED / 1 FAILED`）；两次均以 `edit` **逐字节还原**并复核 **SHA256 相等**（未用 `git checkout/restore/clean/stash`）。
+- **实测（本机实跑，MSVC / x64 / Release，全程增量构建、未重新 configure）**：`test_gpu_concat_layout` **16/16**（用例 14 → 15 → 16；9 条 `took_shader=1` 用例仍全部 `took_shader=1`、`max_diff=0 nonfinite=0`，`M3b` 仍 `ok=0`，`[C-mismatch]` 仍 `ok=0 took_shader=0`）、`test_gpu_c2f` **22/22**（`[fanout-gate] loss 轨迹 max_diff = 1.49012e-08`，**逐位不变**）、`test_gpu_cpu_benchmark` / `test_gpu_cpu_benchmark_dx12` 各 **2/2**。
+- **基线移动：未移动（逐位不变）**。两 benchmark 首轮 `22.8506`；末轮 CPU `14.4215` / GL `14.7069` / DX12 `15.2509`；GPU 真实 dispatch `20910`；推理对拍 `0.000000`。**机理**：生产链 concat 的形状本就彼此一致（⇒ 第一扇门不触发）、形状与元素数也一致（⇒ 第二扇门不触发）⇒ `cpu_fallback` 调用次数零变化。收尾轮的两笔勘误为**纯注释**改动，重编实跑后两目标计数与关键数值仍逐位相同。
+- **文档同步**：`CONTEXT.md`（「已知问题」新增 P2b 条目 + 版本号）、`README.md`（版本号成组校正 + 「最近更新」条目）、`docs/ai_module_dev_log.md` 与 `include/AI/neural_network/README.md`（concat 相关段落追加括号补正，**历史叙述保留**）、`docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md`（「P2b 实施实况」/「P2b 质量门修复轮实况」+ 新增「P2b 复审收尾实况」）。
+- **残留（未修，已登记）**：
+  - **R-1【Important】`cpu_fallback` 本体对 shape↔count 不一致是盲的**：无 cpu 镜像时会把缺的元素**补 0**、返回「形状自洽的零填充 success」（本轮实测对照 `ok=1 took_shader=0`）。**处置建议**：下载分支重建 `Tensor(shape)` 前校验 `host_data().size() == prod(shape)`，或按 `min(element_count*4, buffer->get_size())` 夹紧 —— 与 P1-R 第 4/6 条**同源，宜合并评估**；修它须动 `cpu_fallback` 本体，**超本轮授权**。
+  - **M-2** `dim_ < shape().size()` 对「有形状的输入」已成死条件（冗余但无害，刻意保留作防御）。
+  - **M-3** 新用例重复 `run_concat_all_gpu` 的构造样板（DRY），宜与下一次触及该测试文件的改动**合并做**。
+  - **M-4** 无 GL 机器上该用例是「真空跑 PASS」而非 SKIP（`debug::test` 无 SKIP 状态）⇒ 无 GL 环境下的 16/16 会**高估覆盖**，报计数时须扣掉环境不匹配的用例。
+  - **M-5** 未加 DX12 版用例（审查者判定可接受：守卫位于任何按 `backend()` 分岔的代码之前）。
+  - **M-6** 计划节标题「实现提交 `<SHA>`」自指 —— 本版收尾轮已补字面 SHA `4e4d0edd`。
+  - **M-7** 新用例未断言 `gpu.has_shape()`（未锁死前提：当前 `share_buffer()` 会拷贝 `shape_`）⇒ 判别力不会静默丢失，但分支会变。
+  - **M-8** 守卫触发时不产生 `gpu_path_telemetry` 记录（**不构成静默路径**：守卫一触发，CPU 前向必然也拒绝）。
+  - **Minor-3 / Minor-4（本版收尾轮新增登记）**：`prod != element_count` 用 `!=` 比必要式 `> count` **更严** —— 若将来某处为复用更大缓冲而把 `element_count` 填成容量，会**静默多走一次 CPU 回退**（性能退化、非错值）；当前全仓 `set_buffer(` 仅 3 个调用点（`compute_context.h` 1 处 + 测试 2 处）⇒ **无生产者**。新用例的消息子串断言耦合了「必须有 cpu 镜像」这一**人为条件**；**载重断言是 `!took_shader`**，撤掉 cpu 镜像时另两条断言同样会变红（但不改变通过/失败方向）。
+  - 实施细节与完整证据（含反例实验与三态原始数值）见 `docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md` 的「P2b 实施实况」/「P2b 质量门修复轮实况」/「P2b 复审收尾实况」。
+
+---
+
+## [1.14.31] - 2026-09-17
+
+### 🐛 修复 BatchNorm 训练态 GPU 前向不清自身 CPU 反向缓存（第 2 个 batch 起的静默陈旧梯度）
+
+- **根因**：`BatchNormOperator` 训练态 GPU 前向是**唯一**「不写自身 CPU 反向缓存」的前向形态（有意为之：避免批量录制批次中途被迫 GPU→CPU 同步）；而 `sync_cpu_backward_cache_from_gpu()` 的快速路径与 `backward()` 的惰性取回入口**都以「`cached_xhat_` 非空」为早退判据** ⇒ 一旦某轮经任一路径取回，缓存永不再失效，该判据退化为**一次性闩锁** ⇒ **第 2 个 batch 起沿用第 1 个 batch 输入算出的 x̂/inv_std/统计量，却对本轮 dy 求导** ⇒ **静默陈旧梯度**（正向输出仍然对，缺陷只在「GPU 前向 → 回退 CPU 反向」这条链上）。正例对照：`conv2d` / `silu` / `C2f` 早已是「每轮前向重置」契约，BN 是遗漏项。
+- **修法**（`src/AI/neural_network/operators/batch_norm_operator.cpp`，**13 增 / 0 删**）：训练态 `forward_gpu_impl` 在**两次 dispatch 都成功之后**（`gpu_bwd_buffers_valid_ = true;` 紧邻处）无条件清空 `cached_xhat_` / `cached_inv_std_` / `cached_batch_mean_` / `cached_batch_var_`。
+  - **失败路径不清**：失败会让 `forward_device` 回退 CPU `forward(in.cpu)`（失败返回位于清空语句之前），此时保留上一轮缓存才是可用的。
+  - **只失效 CPU 缓存、不动 `gpu_*` 驻留缓冲**：`backward_gpu_tensor` 的 `resident_ok` 判定只读 `gpu_bwd_buffers_valid_` + `gpu_xhat_`/`gpu_stats_mean_`/`gpu_stats_var_` 三个 GPU 驻留缓冲、**不读任何 CPU 缓存** ⇒ GPU 反向链的零传输复用不受影响（推理态分支一行未改）。
+- **测试与三态取证**：① `tests/ai/neural_network/test_gpu_batch_norm.cpp` 新增共享探针 `check_bn_two_rounds_own_stats()` + 两个用例（GL / DX12-HLSL）——同一 `BatchNormOperator` 实例**两轮不同输入**做 `GPU forward → sync_cpu_backward_cache_from_gpu() → CPU backward`，逐轮与**本轮自己的** CPU 参考组（独立实例、全程 CPU）对拍，含「两轮参考组数值必须不同」**元断言**、长度断言、非有限计数为 0、`max_abs > 0`（防全零假绿）；② `tests/ai/neural_network/test_gpu_c2f.cpp` 的两轮用例**第 2 轮输入换 seed**（把输入域纳入门禁），该提交顺带把注释里引用的算子行号改为提交时点标注（`a03634de` 校正）。
+  - **修复前红**：`test_gpu_batch_norm` 第 2 轮 `max_diff = 0.799752`（GL 与 DX12 同值）、`test_gpu_c2f` 两轮用例第 2 轮 `max_diff = 0.787148`（阈值均为 `1e-3f`）；两条用例的第 1 轮均 ≤ `1.2e-07`（**缺陷只在第 2 轮**）。
+  - **反例实验**（独立代理直接观测）：把四处清空临时注释掉 ⇒ **恰好这 3 条用例红、其余 24 条全绿**，`dag_fanout` 门禁仍 `1.49012e-08`；还原后三文件 **SHA256 逐字节相同**。
+- **实测（本机实跑）**：`test_gpu_batch_norm` **5/5**（原 3 例 + 新 2 例）、`test_gpu_batch_norm_inference` 3/3、`test_gpu_backward_tensor` 16/16（含 `resident_ok` 路径）、`test_gpu_c2f` **22/22**（`dag_fanout` loss 轨迹 `max_diff = 1.49012e-08`）、`test_gpu_concat_layout` 14/14、`test_dag_trainer` 6/6、`test_optimizer` 9/9、`test_gpu_training_e2e` **1/1**、`test_gpu_cpu_benchmark` / `test_gpu_cpu_benchmark_dx12` 各 2/2。
+- **基线移动：未移动（逐位相同）**。`test_gpu_training_e2e` `0.247555 → 0.00451149`；两 benchmark 首轮 `22.8506`，末轮 CPU `14.4215` / GL `14.7069` / DX12 `15.2509`；GPU 真实 dispatch `20910`。**机理**：生产链（`DAGTrainer` GPU 反向路径）走 BN 的 `backward_gpu_tensor`，其 `resident_ok` 分支只读 `gpu_*` 驻留缓冲 ⇒ 本项只改变此前**算错**的「GPU 前向 → 回退 CPU 反向」链的取值；CPU 前向路径一行未改。
+- **文档同步**：`CONTEXT.md`、`README.md`、`docs/ai_module_dev_log.md`、`include/AI/neural_network/README.md` 的 BN「CPU 反向缓存惰性下载一次」旧口径改为「**每轮前向失效 + 回退时惰性取回一次**」（历史小节以括号补正保留原叙述）；残留项与质量门复审 4 条可选 Minor 登记进 `docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md`。实施细节与完整证据见该计划的「P2 实施实况」/「P2 质量门修复轮实况」。
+- **残留（未修，已登记）**：
+  - **I-2【Important】`gpu_bwd_buffers_valid_` 只置真、从无复位**（唯一赋值点 `batch_norm_operator.cpp:471`）—— P2 的**镜像**（CPU 前向不失效 GPU 驻留缓冲）。可达性为「**有限核实、未做运行时复现**」的**推断**，**不得**写成已证事实。
+  - **M-4**：无 DX12 设备时新用例是「恒真空跑 PASS」而非 SKIP（`debug::test` 无 SKIP 状态；同文件 GL 用例亦有同类空跑分支）⇒ 无 DX12 机器上「`test_gpu_batch_norm` 5/5」会**高估覆盖**（本机已实证 DX12 真跑）。
+  - **M-5**：窄场景（GPU 前向成功而两条取回路径都失败）语义由「旧实现拿到非空**陈旧**缓存 ⇒ 形状匹配 ⇒ 返回 success（**错值**）」变为「`cached_xhat_` 为空 ⇒ `backward()` 形状校验失败」；下游 `dag_trainer.cpp:712-719` 是 `_war` + `continue`（**静默丢弃整个反向**）——**方向正确，但属行为迁移**，日志判读须区分「静默丢梯度」与「静默错值」。
+  - **质量门复审 4 条可选 Minor**（本轮**仅登记、未改代码**）：见计划文件「P2 质量门修复轮实况」§7。
+
+---
+
+## [1.14.30] - 2026-09-17
+
+### Changed
+- **AI Client 全量重构**: 删除 Ollama 后端、LM Studio 改用原生 API、替换 cpp-httplib 为项目 network 库
+- **LM Studio**: 不再继承 openai_client，直接使用 LM Studio 原生 API（`/v1/models`、`/v1/load`、`/v1/unload`）
+- **模型发现**: 所有后端支持 `list_models()` 动态拉取可用模型列表
+- **HTTP 底层**: `llm_http_client` 从 cpp-httplib 切换到 `network::api::http_client`（项目自有 network 库）
+- **SSE 流式**: 新增 `llm_sse_parser` 模块，支持 chunked transfer decoding + SSE 事件分发，自动识别 OpenAI/Anthropic/MiMo 格式
+- **运行时集成**: `client_pool` 接入 `runtime::thread_pool`，`llm_http_client` 接入 `MemoryToken`，`factory` 接入 `runtime::registry`
+
+### Added
+- `llm_model_info` 类型: 统一模型信息结构，含 `from_openai_json` / `from_lmstudio_json` / `from_anthropic_json` 解析器
+- `llm_client::list_models()` 虚方法: 各后端可返回可用模型列表（OpenAI / Anthropic / MiMo / LM Studio）
+- `lmstudio_backend.h`: LM Studio 原生后端，支持模型加载/卸载/GPU 层数配置
+- `llm_http_client.h`: 统一 HTTP 客户端（基于 `network::api::http_client`），支持同步 POST/GET + SSE 流式
+- 配置文件新增 `lmstudio` 区块（含 `gpu_layers` 字段）
+- 环境变量 `LLM_LMSTUDIO_BASE_URL`
+
+### Removed
+- Ollama 后端（`ollama_backend.h` / `ollama_backend.cpp`）
+- cpp-httplib 依赖（从 AI client 模块移除，改用项目 network 库）
+
+---
+
+## [1.14.29] - 2026-09-17
+
+### ✨ 大庚剑阵：新增挂载手势识别按钮 + ORB 后规则检索引擎
+
+- **手势规则检索引擎**（`examples/大庚剑阵/sword_formation.cpp` 匿名命名空间 `gesture_rule` / `gesture_result` / `gesture_rule_engine`）：基于 ORB 关键点分布做手势模糊匹配，处理顺序——① 响应值中位数过滤背景噪声（仅保留 ≥ 中位数 0.8 倍的强特征点）；② 粗网格密度聚类圈出手部区域（取最密格子做手掌种子，种子邻域收集手部点集）；③ 特征提取：指簇数量（手部上半区横向 8 桶统计）/ 横向散布 / 紧凑度（掌心内框占比）；④ 规则表模糊打分（指簇 50% + 散布 25% + 紧凑度 25%，阈值 0.55，取最高分）；⑤ 滞回防抖：连续 5 帧同一手势才提交，丢失 20 帧内保持上次结果
+- **手势表**：握拳→SHIELD 剑盾护体、摇滚→DAGENG 大庚剑阵、枪/指→DRAGON 游龙随行、剑指→DRAGON 游龙随行、张掌→LOTUS 莲花现世（对齐原 three.js 原型的 MediaPipe 手势表；预览标注用英文手势名，`cv::putText` 不支持中文）
+- **挂载手势识别按钮**：「摄像机」按钮右侧新增 `gesture_btn`——挂载时复用现有相机逻辑（`cam` 为单实例，任意时刻只允许一个相机；相机已打开则直接挂载，否则取扫描缓存第一个设备），卸载后相机保留不影响预览；相机打开逻辑提炼为 `open_camera` lambda 供设备按钮与手势挂载共用
+- **sword_painter 手势挂载接口**：新增 `set_gesture_active` / `set_gesture_mode` / `on_gesture_target`；手势激活时优先于鼠标控制剑阵模式与目标（手部质心 → 窗口坐标映射为剑阵中心）
+- **主循环相机帧处理重构**：帧获取与 ORB 检测只做一次（预览显示与手势引擎共用），手势引擎在 ORB 之后运行；预览窗口可见时才上屏 RGB；相机停止时立即交还鼠标控制权
+- ✅ **验证**：MSVC 编译通过（示例 `example_dageng_sword_formation`）
+- **文档**：新增示例文档 [examples/大庚剑阵/README.md](examples/大庚剑阵/README.md)（按钮位置 / 手势表 / 引擎原理要点）；主 README、CONTEXT 同步
 
 ---
 

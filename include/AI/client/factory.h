@@ -30,6 +30,7 @@
 #include <nlohmann/json.hpp>
 #include "client_base.h"
 #include "client_error.h"
+#include "runtime/registry/registry.hpp"
 
 // 前端声明各后端 (factory.cpp 中 include)
 namespace AI { namespace llm {
@@ -332,9 +333,16 @@ public:
     // 列出所有已注册后端
     std::vector<std::string> list_backends() const;
 
+public:
+    ~llm_factory_registry();
+
 private:
     llm_factory_registry() = default;
-    std::unordered_map<std::string, backend_factory_fn> m_factories;
+    // 使用 runtime::registry::KeyValueRegistry 替代内部 unordered_map, 获得线程安全
+    // factory_fn 存为 int64_t (reinterpret_cast from pointer)
+    runtime::registry::KeyValueRegistry m_registry;
+    // 跟踪已分配的 factory_fn 指针, 用于析构清理
+    std::vector<backend_factory_fn*> m_allocated_fns;
 };
 
 // ========== 工厂函数 ==========

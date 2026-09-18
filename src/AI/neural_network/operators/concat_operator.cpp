@@ -330,6 +330,67 @@ ConcatOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& input
     dim_sizes.reserve(inputs.size());
     bool dim_sizes_ok = true;
     for (auto& in : inputs) {
+        // ⚠️ P2b：**非拼接维度一致性校验必须在这里**（已拿到每个输入形状的位置）拦下。
+        // WHY：GPU 核只按宿主给出的 `prefix`/`suffix`/`dim_sizes` 定位源元素，而
+        //   `prefix`/`suffix`/输出尺寸**一律取自 inputs[0]**，与其余输入的实际元素数无关。
+        //   例：in0 [1,4,6,6]（suffix=36）配 in1 [1,4,5,5]（仅 100 元素）⇒ 核内对 in1 取到
+        //   `src` 最大 `(0*4+3)*36+35 = 143 > 99` ⇒ **越界读 44 个元素**（未定义数据），
+        //   算子却仍返回 success、输出仍在 GPU。⇒ 与「非全 GPU」同归口走 CPU 回退，
+        //   由 CPU 前向给出响亮的形状错误（`forward_multi` 的「非拼接维度上不一致」）。
+        // 形状**来源**与上面首输入的解析同源（M-1，P2b 质量门修复轮）：`gpu.shape()`
+        //   缺失时回退 `cpu.shape()` —— 非首输入的 cpu 形状此前已被解析却从未被本守卫
+        //   使用（信息其实可用）。两边都无形状信息（既无 gpu 也无 cpu 形状）的输入仍按
+        //   原样**跳过**：它走下面的元素数反推路径，核内上界恒为 `total-1`，
+        //   结构上不越界（其不自洽由反推的不整除分支拦下）。
+        const std::vector<size_t>* eff_shape = nullptr;
+        if (in.gpu.has_shape()) {
+            eff_shape = &in.gpu.shape();
+        } else if (in.cpu.ndim() > 0) {
+            eff_shape = &in.cpu.shape();
+        }
+        if (eff_shape != nullptr) {
+            const auto& shp = *eff_shape;
+            if (shp.size() != first_shape.size()) {
+                // rank 不同（CPU 路径会报「输入维度数不一致」）
+                return cpu_fallback();
+            }
+            for (size_t d = 0; d < shp.size(); ++d) {
+                if (d != static_cast<size_t>(dim_) && shp[d] != first_shape[d]) {
+                    return cpu_fallback();
+                }
+            }
+            // ⚠️ I-1（P2b 质量门修复轮）：**形状 × 元素数自洽校验**，与上面两项同一个出口。
+            // WHY：上面的比对只看「形状彼此是否一致」，而**全库无任何位置强制**
+            //   `prod(shape_) == element_count_` —— `GpuTensor::set_buffer`/`set_host` 与
+            //   `set_shape` 互不校验（gpu_tensor.h），`allocate_gpu_tensor` 亦只按调用方
+            //   给的 element_count 建缓冲。于是一个「声明形状逐维等于 first_shape、但缓冲
+            //   元素数不足」的输入会**通过**上面的比对，又因 `has_shape()` 为真而在下面的
+            //   形状分支处 `continue` ⇒ **绕过**元素数反推分支（那条分支恰恰能发现
+            //   `total % (prefix * suffix) != 0`）⇒ 核内仍按 first_shape 的 `suffix` 为它
+            //   取到越界下标 ⇒ 与「非拼接维度不一致」**完全同形**的「越界读 + 返回 success」。
+            //   例：in1 声明 [1,4,6,6]（prod=144）而 element_count 只有 100 ⇒ 核内对 in1
+            //   最大取到 `(0*4 + 3)*36 + 35 = 143 > 99`（越界读 44 个 float）。
+            // 属**防护性缺口**（触发需上游自身也给出不自洽的元数据），但修法成本与上面两项
+            //   同量级 ⇒ 一并归口到**唯一的** CPU 回退出口，由 CPU 前向给出响亮错误。
+            // ⚠️ `prod` 用 size_t。**`prod == 0`（某维为 0）时跳过本校验**，其安全性依据是
+            //   **读界论证**、**不是**「无信息可判」（后者已被证伪、不得再用）：因非拼接维已逐维
+            //   等于 `first_shape`，核内对该输入可读下标的上界恒为 `prod(shp) - 1`；`prod == 0`
+            //   时上界为 `-1` ⇒ **该输入零次读**（`dim_sizes[i] = shp[dim_] = 0`，而
+            //   `concat_shader.h` 的选中条件 `c < cum + dim_size`（GLSL 与 HLSL 各一份）恒不成立）
+            //   ⇒ **不存在可被越界读利用的通道**。
+            // ⚠️ 曾用的另一套说法「含 0 维时 `prefix`/`suffix` 亦为 0 ⇒ `total_elems == 0` ⇒
+            //   `allocate_gpu_tensor(0)` 直接响亮失败」是**假命题**：`prefix * suffix` = **除 `dim_`
+            //   外各维之积**，0 恰落在 `dim_` 这一维时二者均 > 0（反例 `shp = {1,4,0,6}`、
+            //   `dim_ = 2` ⇒ `prod == 0` 而 `prefix = 4`、`suffix = 6`、`total_elems = 4 * total_dim * 6 != 0`）。
+            // 措辞（相对审查者建议式）：建议式 `prod == 0 || prod != count` 会**多**走一次 CPU
+            //   回退，本写法是**少**回退 ⇒ 只可表述为「**行为变化更小**（不改动既有退化形状行为）」，
+            //   **不得**写成「比建议式更保守」。
+            size_t prod = 1;
+            for (size_t s : shp) prod *= s;
+            if (prod > 0 && prod != in.gpu.element_count()) {
+                return cpu_fallback();
+            }
+        }
         if (in.gpu.has_shape() && dim_ < static_cast<int>(in.gpu.shape().size())) {
             dim_sizes.push_back(static_cast<uint32_t>(in.gpu.shape()[dim_]));
             continue;

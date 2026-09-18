@@ -83,9 +83,18 @@ public:
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
     // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
-    // BN 的 CPU 反向缓存（cached_xhat_/cached_inv_std_/batch 统计）在其 GPU 前向训练态
-    // 已作为运行统计更新 / 归一化尺度的必要结果就绪；此函数作为安全回退，
-    // 在缓存意外为空时从 gpu_input_cache_ 下载原始输入并重建反向缓存。
+    // ⚠️ 真实契约（P2 修正，实现提交 `64e79ad0`——旧注释「GPU 前向已让缓存就绪」是**错**的，
+    //    照旧注释补回预填充会原样复活该缺陷，故勿改）：
+    //    ① 训练态 GPU 前向**不填充**本 CPU 反向缓存（cached_xhat_/cached_inv_std_/
+    //       cached_batch_mean_/cached_batch_var_ 一概不写），避免批量录制批次中途被迫 GPU→CPU 同步；
+    //    ② 两次 dispatch 都成功时还会**显式失效**上一轮遗留的那一份 ⇒ 每轮缓存只对**本轮**输入
+    //       成立（否则「cached_xhat_ 非空」的早退退化为一次性闩锁：第 2 个 batch 沿用上一 batch
+    //       输入算出的 x̂/统计量、却对本轮 dy 求导 ⇒ 静默陈旧梯度）；
+    //    ③ 故缓存必须由 CPU 反向的入口惰性取回**一次**：`backward()` 首次进入时即经
+    //       ensure_cpu_backward_cache_from_gpu_stats() 从 GPU 驻留统计缓冲
+    //       （gpu_stats_mean_/gpu_stats_var_/gpu_xhat_）精确重建；生产链（dag_trainer）在回退 CPU
+    //       反向前调用本函数，它优先复用同一路径，该路径失败再回退从 gpu_input_cache_
+    //       下载原始输入并重建反向缓存。
     bool sync_cpu_backward_cache_from_gpu() override;
 
     // GPU 张量反向（dX 不出 GPU）；gamma/beta 梯度仍在核内下载累积

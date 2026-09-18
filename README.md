@@ -2,24 +2,34 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.28
-**更新日期**: 2026-09-17
+**版本**: 1.14.33
+**更新日期**: 2026-09-18
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 ## 最新更新
 
-最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.27）。
+最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.33）。
 
-### 灵枢 · AI 桌面助手示例（2026-09-17）
+### 灵枢 · AI 桌面助手示例（2026-09-18）
 
-新增 `examples/灵枢` —— 使用 WindowUI 控件层复刻 `code.html` 设计稿的聊天类桌面应用骨架：
+`examples/灵枢` 已从 UI 骨架升级为可运行的 AI 聊天客户端：
 
-- **五视图**：对话 / 任务（含工作区三页）/ Claw / 技能市场 / 知识库，顶部导航切换，空列表占位
-- **API 接口层**：`include/ling_shu/api.h` 定义 chat/task/claw/skill/kb 五个服务接口 + stub 占位，【AI 接入点】标注后续接入推理服务的数据入口
-- **自定义主题**：「灵枢 Light」米色暖调（accent #BF8B5E），注册为 WindowUI 全局主题
-- **库修复**：scene 鼠标按下时释放非命中控件焦点（修复 text_input 失焦高亮不退出）
-- **构建**：`cmake --build build --target example_ling_shu`，输出 `build/bin/<配置>/灵枢/`
+- **AI 后端服务**：接入 `AI::llm` 多后端框架，支持 OpenAI / Anthropic / MiMo / LMStudio
+- **模型选择器**：输入框右侧模型按钮 → 向上弹出滚动列表 → "连接新 API" 配置弹窗
+- **对话持久化**：`chat_history.json` 保存会话和消息历史，重启后恢复
+- **对话文件保存**：消息追加写入 `res/message/chat/` 目录
+- **中文输入**：IME 支持（SDL_StartTextInput + SDL_SetTextInputRect）
+- **Ctrl+V 粘贴**：所有 text_input 支持剪贴板粘贴
+- **气泡动画**：思考中指示器、消息气泡正确显示/隐藏
+- **API 认证**：修复 `llm_http_client` 从未发送 Authorization 头的 bug
+- **惰性构建后端**：`init()` 不再创建 client，首次发送消息/拉取模型列表时才按需构建；动态切换模型不立即重建，仅在发送消息且模型变化时重建；移除初始化失败回退 stub，对话服务始终使用真实服务
+- **路径修复**：`api.config`、`chat_history.json`、对话记录文件改以 `file::get_executable_path()` 定位 exe 所在目录（原用工作目录，非工作目录启动时定位错误）
+- **模型下拉修复**：列表项按钮注册进 scene（原裸 `new` 未注册，不渲染不响应事件）；展开下拉时实时调用 `list_models()` 拉取模型列表
+- **思考开关 + 流式输出**：对话视图新增「思考」切换按钮（任务/Claw 不显示）；`send_message_stream`（`stream_callbacks` 增量回调，SSE 流式）按 `reasoning_budget>0` 开启思考链，区分思考过程与真实回复（思考行灰字 + 正文正常样式，约 10fps 限频刷新），仅真实回复落盘
+- **思考折叠**：流式气泡思考区可点击折叠头按钮（折叠态跟随上一气泡），折叠时仅显示思考内容最后 4 行（流式期间动态摘取最新 4 条）
+- **消息区滚动**：气泡布局偏移滚动 + 气泡经 UI 库 `control::model` 裁剪矩形限制在消息区内（不再覆盖输入框）；滚轮经 `scene.on_wheel` 兜底路由到当前视图；新消息/流式更新自动钉底
+- **IME 修复**：`window_manager::create_window` 创建窗口前设置 `SDL_HINT_IME_SHOW_UI`，修复 Windows 下 SDL2 窗口输入法候选窗不显示
 
 详见 [examples/灵枢/README.md](examples/灵枢/README.md)。
 
@@ -625,6 +635,7 @@ My_lib/
 `examples/大庚剑阵/sword_formation.cpp`：用本库的 WindowUI + SDL2 复刻原 three.js 原型（`index.html`）的「青竹蜂云剑」飞剑粒子群动画，500 把剑、四种阵型（莲花 / 护盾 / 游龙 / 大庚）与全部物理参数一一对齐。
 
 - **交互替换**：MediaPipe 手势识别 → 鼠标跟随（鼠标位置 unproject 到 z=0 平面作为剑阵中心）+ 按住键切阵型（左键护盾 / 右键大庚 / 中键游龙 / 松开莲花），滚轮缩放阵型（跨阵型保持、不被相机推拉抵消），右下角滑块实时增减剑数（50~1200），ESC 退出。
+- **挂载手势识别（1.14.29）**：「摄像机」按钮右侧「挂载手势识别」按钮挂载/卸载 ORB 关键点分布规则检索引擎——握拳→剑盾护体、摇滚→大庚剑阵、枪指/剑指→游龙随行、张掌→莲花现世；手势激活时优先于鼠标控制阵型与目标（手部质心 → 窗口坐标映射），相机与预览共用（帧获取与 ORB 只做一次）。详见 [示例 README](examples/大庚剑阵/README.md)。
 - **炫彩剑阵**：左下角「炫彩剑阵」按钮切换 RGB 灯效模式——每把剑按黄金角分址 + 时间旋转，形成流动彩虹；关闭后恢复自定义颜色。
 - **调色盘**：左下角「调色盘」按钮展开 HSV 色盘面板（圆形色相环 + 正方形饱和度/明度方块），用户可自定义剑阵颜色；炫彩模式与自定义颜色互不干扰。
 - **性能架构**：SoA 连续存储 + 无状态 system 管线（formation/steering/projection）+ 软件 framebuffer（CPU 写 RGBA，每帧仅一次纹理上传 + 一次 blit），避免逐件即时绘制的掉帧。
@@ -768,7 +779,13 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.14.27 (2026-09-16)
+**最新版本**: 1.14.32 (2026-09-17)
+
+**2026-09-17（neural_network 关闭 Concat GPU 前向的两扇「一致性」门）**：`ConcatOperator::forward_multi_device` 的宿主侧只按各输入 `shape[dim_]` 收集 `dim_sizes`，而 GPU 核定位源元素用的 `prefix`/`suffix`/输出尺寸**一律取自 `inputs[0]`** ⇒ ① **非拼接维度不一致**（in0 `[1,4,6,6]`（`suffix=36`）+ in1 `[1,4,5,5]`（100 元素，下标 `0..99`）⇒ 核内对 in1 取到 `src` 最大 `(0*4+3)*36+35 = 143` ⇒ **越界读 44 个 float**）；② **形状×元素数不一致**（in1 声明 `[1,4,6,6]`（`prod=144`）而缓冲只有 100 元素 ⇒ 同形越界，且因 `has_shape()` 的形状分支 `continue` 而**绕过**唯一能发现 `total % (prefix*suffix) != 0` 的元素数反推分支）。两者都**返回 success、输出仍在 GPU**，而 CPU 前向在同形下会以「输入形状在非拼接维度上不一致」响亮拒绝。修法：在 `dim_sizes` 收集循环内补守卫（形状来源统一为 `gpu.shape()` → 否则 `cpu.shape()`；rank / 非拼接维 / `prod != element_count()` 一律 `return cpu_fallback()`，与「非全 GPU」共用**唯一**出口，`cpu_fallback`/shader/push constant 一行未改）。实测 `test_gpu_concat_layout` **16/16**（14 → 15 → 16；修复前红 `ok=1 took_shader=1`、修复后绿 `ok=0 took_shader=0`，两次独立反例实验各**恰好 1 条红** + 逐字节还原）、`test_gpu_c2f` **22/22**（`dag_fanout` `1.49012e-08`）、两 benchmark 各 2/2；**未移动任何数值基线**（首轮 `22.8506`；末轮 CPU `14.4215` / GL `14.7069` / DX12 `15.2509`；dispatch `20910`）。⚠️ 本项属 **guard-only（防护性）**：**未找到** shape↔count 不一致的生产者（`set_shape()` 35 处调用点逻辑自洽），**不得**写成已证缺陷；`prod == 0` 的安全性依据是**读界论证**（核内可读下标上界恒为 `prod(shp)-1`）。残留：`cpu_fallback` 本体对 shape↔count 不一致**是盲的**（无 cpu 镜像时补 0 ⇒ 返回「形状自洽的零填充 success」）等，详见 CHANGELOG `[1.14.32]`。
+
+**2026-09-17（neural_network 修复 BatchNorm 训练态 GPU 前向不清自身 CPU 反向缓存）**：`BatchNormOperator` 训练态 GPU 前向是唯一「不写自身 CPU 反向缓存」的前向形态（避免批量录制批内强制 GPU→CPU 同步），而 `sync_cpu_backward_cache_from_gpu()` 的快速路径与 `backward()` 的惰性取回入口都以「`cached_xhat_` 非空」早退 ⇒ 该判据退化为**一次性闩锁** ⇒ **第 2 个 batch 起沿用第 1 个 batch 输入算出的 x̂/inv_std/统计量、却对本轮 dy 求导**（**静默陈旧梯度**；正向输出仍正确，缺陷只在「GPU 前向 → 回退 CPU 反向」链上）。修法：训练态 `forward_gpu_impl` 在**两次 dispatch 都成功后**清空 `cached_xhat_`/`cached_inv_std_`/`cached_batch_mean_`/`cached_batch_var_`（失败路径不清——失败会回退 CPU 前向，保留上一轮缓存才可用；**只失效 CPU 缓存、不动 `gpu_*` 驻留缓冲** ⇒ GPU 反向零传输复用不受影响）。测试：新增 GL/DX12「同一实例两轮**不同输入**」用例 + `test_gpu_c2f` 两轮用例第 2 轮换 seed（修复前红 `0.799752` / `0.787148`，阈值 `1e-3f`；反例实验恰好 3 条红、其余 24 条绿）。实测 `test_gpu_batch_norm` **5/5**、`test_gpu_c2f` **22/22**、`test_dag_trainer` 6/6、`test_optimizer` 9/9、`test_gpu_training_e2e` 1/1；**未移动任何数值基线**（`0.247555 → 0.00451149`、末轮 CPU `14.4215` / GL `14.7069` / DX12 `15.2509`、dispatch `20910`）。残留（未修，已登记）：`gpu_bwd_buffers_valid_` 只置真从无复位（P2 的镜像；**可达性为未做运行时复现的推断**）、无 DX12 设备时新用例为真空跑 PASS 而非 SKIP、窄场景由「陈旧缓存形状匹配 ⇒ success（错值）」变为「`cached_xhat_` 空 ⇒ `backward()` 形状校验失败」（下游 `_war` + `continue` 静默丢弃该算子反向，方向正确但属行为迁移）。
+
+**2026-09-17（大庚剑阵 挂载手势识别）**：示例新增「手势规则检索引擎」（`gesture_rule`/`gesture_result`/`gesture_rule_engine`，位于 `sword_formation.cpp` 匿名命名空间）——基于 ORB 关键点分布做手势模糊匹配：响应值中位数过滤背景噪声 → 粗网格密度聚类圈出手部 → 指簇数/横向散布/紧凑度三特征 → 规则表模糊打分（指簇 50% + 散布 25% + 紧凑度 25%，阈值 0.55）→ 连续 5 帧一致才提交、丢失 20 帧内保持上次结果（滞回防抖）。手势表：握拳→SHIELD 剑盾护体、摇滚→DAGENG 大庚剑阵、枪指/剑指→DRAGON 游龙随行、张掌→LOTUS 莲花现世。「摄像机」按钮右侧新增「挂载手势识别」按钮，挂载复用单实例相机逻辑（相机打开逻辑提炼为 `open_camera` lambda 供设备按钮与手势挂载共用），卸载后相机保留；`sword_painter` 新增 `set_gesture_active`/`set_gesture_mode`/`on_gesture_target`，手势激活时优先于鼠标控制剑阵模式与目标（手部质心 → 窗口坐标映射）；主循环重构：帧获取与 ORB 检测只做一次（预览显示与手势引擎共用），相机停止时立即交还鼠标控制权。示例文档：[examples/大庚剑阵/README.md](examples/大庚剑阵/README.md)。
 
 **2026-09-16（neural_network 修复 Concat 全 GPU 输入前向静默错值）**：`include/AI/neural_network/gpu/shaders/concat_shader.h` 的 concat 前向 kernel（GLSL/HLSL 各一份）有**两处**错：① 写侧按「每个输入占一段连续 `gid`」枚举输出（等价布局 `[i][p][c_i][s]`），而 CPU 参考是 `[p][c][s]` ⇒ `prefix > 1` 时后段**从未被写入**；② 读侧 `row * prefix + col`。按 CPU 语义重写为 `src = (p*ds_i + (c-cum_i))*suffix + s`。修复轮追加：宿主 `dim_sizes` 不自洽收敛到**单一 CPU 回退出口**（旧 `all_gpu = false; break;` 是门禁后的死赋值 ⇒ 缺 shape/host 的输入被**静默丢弃**）、push constant `[2]` 由死槽位 `prefix` 改放 `total_dim`、GL/HLSL 变体拆名（缓存键只认 `name`）。实测 `test_gpu_concat_layout` **14/14**（11 → 14，含 3 输入全 GPU + DX12/HLSL 真跑）、`test_gpu_c2f` 22/22、两 benchmark 各 2/2、`test_gpu_training_e2e` 1/1（`0.00451149`）、`test_dag_trainer` 6/6；**基线移动**：CPU `14.4215`（不变）/ GL `13.8194 → 14.7069` / DX12 `15.1286 → 15.2509` —— **GL 改前的「更低」是静默错值下的假象，不是更优**。可复现证据只用 `first_mismatch`（36/36/3/1）与 `prefix == 1` 的 `max_diff = 105`。
 

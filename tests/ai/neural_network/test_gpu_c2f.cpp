@@ -16,10 +16,10 @@
 // - **两轮 forward_device（C1）**：连续两轮 GPU 前向各自 sync → CPU backward 必须都成功。
 //   叶子算子的 GPU 前向会主动清空自身 CPU 反向缓存（无 host 镜像时），故 sync 必须每轮真正重建；
 //   若沿用上一轮的非空 cached_flows_（旧闩锁），第 2 轮必红（`缺少前向缓存`）。
-//   两轮用**逐轮不同的 grad seed 与各自独立的 CPU 参考组**（并断言两轮参考组数值不同），
+//   两轮用**逐轮不同的输入/ grad seed 与各自独立的 CPU 参考组**（并断言两轮参考组数值不同），
 //   第 2 轮另用 from_gpu 输入，使「第 2 轮静默复用第 1 轮结果/缓存」表现为数值不匹配而非假绿。
-//   ⚠️ 第 2 轮的输入暂与第 1 轮同 seed（输入域的静默陈旧覆盖被既有 BN 缓存缺陷挡住，
-//   详见该用例内注释与计划台账）。
+//   ⚠️ 第 2 轮的**输入**换 seed 曾是既有 BatchNormOperator 缓存缺陷（P2）的红区；
+//   P2 修复后输入域也纳入门禁（第 2 轮输入 seed 与第 1 轮不同）。
 // - **非有限值计数**：max_diff 对 NaN 是盲的（`std::max(acc, fabs(NaN))` 返回 acc），
 //   故两个比较 helper 额外统计非有限元素数，只依赖 max_diff 的用例一律断言该计数为 0。
 // - **shortcut=false 与 batch=2（前向，I3）**：无 shortcut 的零拷贝共享分支
@@ -652,30 +652,31 @@ DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_two_rounds_keeps_cpu_backw
     // M4：后端身份断言（同上）
     DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
 
-    // 逐轮不同的 grad + **逐轮独立**的 CPU 参考组：两轮参考组数值不同（下方有元断言），
-    // 因此「第 2 轮静默复用第 1 轮的结果/缓存」会以与本轮参考组不符而变红，
+    // 逐轮不同的**输入** + 逐轮不同的 grad + **逐轮独立**的 CPU 参考组：两轮参考组数值不同
+    // （下方有元断言），因此「第 2 轮静默复用第 1 轮的结果/缓存」会以与本轮参考组不符而变红，
     // 而不是像旧版（两轮同数据、同参考组）那样打印相同数值仍判绿。
     // 形状恒为 4D（CNN 位图算子契约：输入恒为 [B,C,H,W]，未改维度）。
-    // ⚠️ 第 2 轮的**输入**暂与第 1 轮同 seed（仅 grad 换 seed）：输入换 seed 的版本已实测变红，
-    // 根因是既有代码 BatchNormOperator 的 GPU 前向**不**清空自身 CPU 反向缓存
-    // （`batch_norm_operator.cpp:463-468` 只置 gpu_bwd_buffers_valid_，不清 cached_xhat_/
-    // cached_inv_std_，而 `sync_cpu_backward_cache_from_gpu()` 在 cached_xhat_ 非空时提前返回
-    // `:804`）⇒ 第 2 轮沿用第 1 轮**输入**的 x̂/inv_std，与本轮输入的 CPU 参考组必然不符
-    // （实测与参考组 max_diff=0.787，单独 BatchNormOperator 两轮实验同型 0.608）。
-    // 该缺陷属既有代码、不在 Task 4 范围（台账已登记 + 建议补丁）；修好它之后把下面的输入
-    // 也换成不同 seed，即可获得输入域的静默陈旧覆盖。
-    auto in = make_input({k_batch, k_in_ch, k_h, k_w}, 11);
+    // 第 2 轮输入换 seed 的输入域覆盖：曾因既有 BatchNormOperator 的 GPU 前向**不**清空自身 CPU
+    // 反向缓存而变红（BASE `46b74321` 时点：`batch_norm_operator.cpp:471` 只置
+    // gpu_bwd_buffers_valid_ 而**不**清 cached_xhat_/cached_inv_std，而
+    // `sync_cpu_backward_cache_from_gpu()` 在 cached_xhat_ 非空时提前返回 `:813`）⇒ 第 2 轮沿用
+    // 第 1 轮**输入**的 x̂/inv_std，与本轮输入的 CPU 参考组不符，实测 max_diff=0.787148（本用例
+    // 实测；当时单独 BatchNormOperator 的探针记 0.608）。该缺陷已由 **P2** 修复（实现提交
+    // `64e79ad0`：训练态 GPU 前向两次 dispatch 都成功后清空四个 CPU 反向缓存）⇒ 本轮起两轮
+    // 输入 seed 不同，门禁覆盖输入域的静默陈旧。
+    const Tensor ins[2] = {make_input({k_batch, k_in_ch, k_h, k_w}, 11),
+                           make_input({k_batch, k_in_ch, k_h, k_w}, 29)};
     const Tensor grads[2] = {
         make_input({k_batch, k_out_ch, k_h, k_w}, 13),
         make_input({k_batch, k_out_ch, k_h, k_w}, 31)};
 
-    // CPU 参考组（与 GPU 组同 seed 77 ⇒ 权重逐位一致）：**逐轮独立**
+    // CPU 参考组（与 GPU 组同 seed 77 ⇒ 权重逐位一致）：**逐轮独立**，每轮用本轮输入
     Tensor refs[2];
     for (size_t i = 0; i < 2; ++i) {
         operators::C2fOperator op_c;
         std::mt19937 rc(77);
         DEBUG_EXPECT_TRUE(build_c2f(op_c, rc));
-        auto ref_fwd = op_c.forward(in);
+        auto ref_fwd = op_c.forward(ins[i]);
         DEBUG_EXPECT_TRUE(ref_fwd.ok());
         if (!ref_fwd.ok()) return;
         auto ref_bwd = op_c.backward(grads[i]);
@@ -700,13 +701,13 @@ DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_two_rounds_keeps_cpu_backw
     DEBUG_EXPECT_TRUE(build_c2f(op_g, r));
     op_g.set_compute_device(compute::compute_device::RHI);
 
-    // 第 2 轮改用 from_gpu 输入（前层 GPU 共享、无 host 镜像）：此时首个 conv 的 GPU 前向会
-    // 主动清空自身 CPU 缓存，故 sync 必须真正下载重建该叶子缓存 —— 两轮都 from_cpu 时这条
-    // 路径（cv1 经 sync 取回）不会被走到。
+    // 第 2 轮改用 from_gpu 输入（第 2 轮的**输入 tensor** ins[1]；前层 GPU 共享、无 host 镜像）：
+    // 此时首个 conv 的 GPU 前向会主动清空自身 CPU 缓存，故 sync 必须真正下载重建该叶子缓存 ——
+    // 两轮都 from_cpu 时这条路径（cv1 经 sync 取回）不会被走到。
     gpu::GpuTensor gpu_in2;
-    DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(gpu_in2, in.size(), LayoutKind::image));
+    DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(gpu_in2, ins[1].size(), LayoutKind::image));
     if (!gpu_in2.has_gpu_buffer()) return;
-    gpu_in2.set_host(in.values(), LayoutKind::image);
+    gpu_in2.set_host(ins[1].values(), LayoutKind::image);
     gpu_in2.set_shape({k_batch, k_in_ch, k_h, k_w});
     DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(gpu_in2));
 
@@ -714,7 +715,7 @@ DEBUG_TEST_F(gpu_c2f_fixture, sync_cpu_backward_cache_two_rounds_keeps_cpu_backw
     for (size_t round = 1; round <= 2; ++round) {
         const size_t i = round - 1;
         gpu::ComputeInput ci = (round == 1)
-            ? gpu::ComputeInput::from_cpu(in, LayoutKind::image)
+            ? gpu::ComputeInput::from_cpu(ins[0], LayoutKind::image)
             : gpu::ComputeInput::from_gpu(gpu_in2, LayoutKind::image);
         auto fwd = op_g.forward_device(ci);
         DEBUG_EXPECT_TRUE(fwd.ok());

@@ -109,8 +109,19 @@ public:
         if (!control_ || !renderer) return;
         auto state = control_->get_state();
         if (state == control_state::hidden || state == control_state::disabled) return;
+        // 可选裁剪：滚动区域内的控件渲染时压入 scissor，避免越界绘制
+        if (has_clip_) renderer->push_scissor(clip_rect_);
         control_->render(renderer);
+        if (has_clip_) renderer->pop_scissor();
     }
+
+    // ===== 裁剪（滚动区域用）=====
+    // 设置后，本控件渲染时以该矩形为 scissor（如聊天气泡限制在消息区内）
+    void set_clip_rect(const ui::rect& r) {
+        clip_rect_ = r;
+        has_clip_ = true;
+    }
+    void clear_clip_rect() { has_clip_ = false; }
 
     // ===== 类型转换 =====
     template<typename T>
@@ -248,6 +259,8 @@ protected:
     std::string name_;
     model* parent_ = nullptr;
     class scene* scene_ = nullptr;
+    ui::rect clip_rect_{};   // 可选裁剪矩形（滚动区域）
+    bool has_clip_ = false;
 };
 
 } // namespace control

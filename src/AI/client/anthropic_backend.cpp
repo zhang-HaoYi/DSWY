@@ -23,6 +23,10 @@ anthropic_client::anthropic_client(const anthropic_config& config)
     if (!base.empty() && base.back() == '/') base.pop_back();
     m_http = std::make_unique<llm_http_client>(base, config.timeout);
     m_http->set_retry(3, 1000);
+    // Anthropic 使用 x-api-key 头认证
+    if (!config.api_key.empty()) {
+        m_http->set_default_header("x-api-key", config.api_key);
+    }
 }
 
 anthropic_client::~anthropic_client() = default;

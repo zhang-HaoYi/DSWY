@@ -48,6 +48,9 @@ public:
     void set_ca_cert_path(const std::string& path);
     void set_verify_peer(bool verify);
 
+    // —— 自定义请求头（如 Authorization: Bearer xxx）——
+    void set_default_header(const std::string& key, const std::string& value);
+
     // —— 响应头访问 ——
     std::string get_response_header(const std::string& name) const;
 

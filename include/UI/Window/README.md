@@ -1,6 +1,14 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.11.6 · **最后更新**: 2026-09-13
+**版本**: v3.11.7 · **最后更新**: 2026-09-18
+
+---
+
+## v3.11.7 变更（1.14.33）
+
+- **控件裁剪矩形**（`control/model.h`）：`control::model` 新增可选裁剪 `set_clip_rect(rect)` / `clear_clip_rect()`——渲染时压入/弹出 scissor（`push_scissor`/`pop_scissor`），用于滚动区域内的控件避免越界绘制（如聊天气泡限制在消息区内，不再覆盖输入框）
+- **scene 滚轮兜底回调**（`scene.h`）：新增公共成员 `on_wheel`（`std::function<bool(ui_event&)>`）——`handle_event` 中控件层无人消费滚轮事件（如自由气泡布局的消息区）时调用，回调返回 `true` 表示已消费；滚轮值位于 `event.mouse()->wheel_y`
+- **IME 候选窗修复**（`src/ui_core/window_manager.cpp`）：`create_window` 创建原生 SDL 窗口前设置 `SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1")`，修复 Windows 下 SDL2 窗口中文输入法候选窗不显示（仅 composition 输入生效）的问题
 
 ---
 
@@ -519,6 +527,11 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.11.7 (2026-09-18)**：控件裁剪矩形 + scene 滚轮兜底 + IME 候选窗修复
+  - `control::model`（`control/model.h`）新增可选裁剪矩形 `set_clip_rect(rect)` / `clear_clip_rect()`：渲染时压入/弹出 scissor，滚动区域内控件不越界绘制（灵枢聊天气泡限制在消息区内）
+  - `scene`（`scene.h`）新增公共滚轮兜底回调 `on_wheel`（`std::function<bool(ui_event&)>`）：`handle_event` 中 `dispatch_to_controls` 未消费且事件为 `mouse_wheel` 时调用，返回 `true` 即已消费；滚轮值在 `event.mouse()->wheel_y`
+  - `window_manager::create_window`（`src/ui_core/window_manager.cpp`）：创建原生 SDL 窗口前 `SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1")`，修复 Windows 下 SDL2 窗口中文输入法候选窗不显示
 
 - **v3.11.5 (2026-09-12)**：内置 `canvas` 控件 + `sw_framebuffer` 公共工具
   - 新增 `control/canvas.h`：调用者自行绘制的空白画布，**纯回调设计（无虚基类）**；`control_type` 枚举新增 `canvas`（位于 `custom` 前），`scene::ensure_builtin_controls` 自动注册工厂；`control_type::custom` 标记为「实验槽位」（单槽位谁注册谁独占，新代码改用 canvas）

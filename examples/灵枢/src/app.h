@@ -29,6 +29,9 @@ private:
     // 全量重排（窗口客户区 w×h）
     void relayout_all(int w, int h);
 
+    // IME 候选窗位置跟随对话输入框
+    void update_ime_rect();
+
     services svc_;                 // 服务集合（stub，含 AI 接入点）
     ui::window_id wid_{};          // 窗口 id
     int width_ = 1280, height_ = 800;

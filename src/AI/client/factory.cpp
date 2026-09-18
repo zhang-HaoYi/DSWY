@@ -84,41 +84,49 @@ llm_factory_registry& llm_factory_registry::instance()
 
 void llm_factory_registry::register_backend(const std::string& name, backend_factory_fn factory)
 {
-    m_factories[name] = std::move(factory);
+    auto* fn_heap = new backend_factory_fn(std::move(factory));
+    m_allocated_fns.push_back(fn_heap);
+    m_registry.set_value(name, runtime::registry::RegistryValue(
+        reinterpret_cast<int64_t>(fn_heap)));
 }
 
 std::shared_ptr<llm_client> llm_factory_registry::create(
     const std::string& name, const llm_config& config)
 {
-    auto it = m_factories.find(name);
-    if (it != m_factories.end()) {
-        return it->second(config);
+    auto val = m_registry.get_value(name);
+    if (!val.ok()) {
+        // 未知后端: 尝试 openai_compat 兜底
+        if (config.extra.contains("openai_compat") && config.extra.at("openai_compat") == "true") {
+            openai_config oc;
+            oc.api_key = config.api_key;
+            oc.base_url = config.base_url;
+            oc.timeout = config.timeout;
+            oc.default_model = config.default_model;
+            return std::make_shared<openai_client>(oc);
+        }
+        return nullptr;
     }
-    // 未知后端，尝试从 extra 中寻找 "base_url" 直接构造 openai 兼容客户端
-    // 允许用户通过配置运行任何 OpenAI 兼容的 API
-    if (config.extra.contains("openai_compat") && config.extra.at("openai_compat") == "true") {
-        openai_config oc;
-        oc.api_key = config.api_key;
-        oc.base_url = config.base_url;
-        oc.timeout = config.timeout;
-        oc.default_model = config.default_model;
-        return std::make_shared<openai_client>(oc);
-    }
-    return nullptr;
+    auto* fn = reinterpret_cast<backend_factory_fn*>(
+        val.value().get_t<int64_t>().value());
+    return (*fn)(config);
 }
 
 bool llm_factory_registry::has_backend(const std::string& name) const
 {
-    return m_factories.find(name) != m_factories.end();
+    return m_registry.has_key(name);
 }
 
 std::vector<std::string> llm_factory_registry::list_backends() const
 {
-    std::vector<std::string> result;
-    for (const auto& [name, _] : m_factories) {
-        result.push_back(name);
+    return m_registry.keys();
+}
+
+llm_factory_registry::~llm_factory_registry()
+{
+    for (auto* fn : m_allocated_fns) {
+        delete fn;
     }
-    return result;
+    m_allocated_fns.clear();
 }
 
 } // namespace llm

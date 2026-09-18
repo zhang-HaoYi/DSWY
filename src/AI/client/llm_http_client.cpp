@@ -73,7 +73,10 @@ llm_http_client::llm_http_client(const std::string& base_url, int timeout_sec,
     config.connect_timeout_ms = static_cast<uint32_t>(timeout_sec * 1000);
     config.read_timeout_ms = static_cast<uint32_t>(timeout_sec * 1000);
     config.write_timeout_ms = static_cast<uint32_t>(timeout_sec * 1000);
-    config.keep_alive = true;
+    // 关闭 keep_alive：服务端空闲超时关闭长连接后，复用死连接发送 body 会
+    // 报 "Failed to send body chunk: connection aborted"（重试也走同一条死
+    // 连接，4 次全失败）。LLM 请求频率低，新建连接开销可忽略，稳定优先。
+    config.keep_alive = false;
     config.connection_pool_size = 4;
 
     m_client = std::make_unique<network::api::http_client>(config);
@@ -107,6 +110,13 @@ void llm_http_client::set_verify_peer(bool verify)
 {
     // project network 库通过 ssl_context 管理 SSL 配置
     (void)verify;
+}
+
+void llm_http_client::set_default_header(const std::string& key, const std::string& value)
+{
+    if (m_client) {
+        m_client->set_default_header(key, value);
+    }
 }
 
 std::string llm_http_client::get_response_header(const std::string& name) const
@@ -235,13 +245,22 @@ nlohmann::json llm_http_client::get(const std::string& path)
         } catch (const std::runtime_error& e) {
             last_error_msg = e.what();
 
+            // 尝试从错误信息中提取 HTTP 状态码，判断是否需要重试
+            bool should_retry = true;
             try {
-                int code = std::stoi(last_error_msg.substr(5, 3));
-                if (code < 500) {
-                    throw;
+                if (last_error_msg.size() > 5) {
+                    // 格式: "HTTP 401: ..." 或 "HTTP 500"
+                    int code = std::stoi(last_error_msg.substr(5, 3));
+                    if (code < 500) {
+                        should_retry = false; // 4xx 不重试，直接抛出
+                    }
                 }
-            } catch (const std::runtime_error&) {
-                // 非 HTTP 状态码错误（网络异常），可以重试
+            } catch (...) {
+                // 无法解析状态码，默认可重试（网络异常等）
+            }
+
+            if (!should_retry) {
+                throw; // 4xx 客户端错误，不重试
             }
         } catch (...) {
             last_error_msg = "unknown exception";

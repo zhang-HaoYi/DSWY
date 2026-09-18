@@ -52,6 +52,18 @@ http_client::~http_client() {
 http_client::http_client(http_client&&) noexcept = default;
 http_client& http_client::operator=(http_client&&) noexcept = default;
 
+// ==================== 连接归还 ====================
+
+void http_client::release_conn(std::shared_ptr<network::http::http_connection> conn) {
+    if (!conn) return;
+    if (!config_.keep_alive) {
+        // 非 keep-alive 模式：连接用完即弃（close 后 is_connected=false，
+        // 连接池不再回收复用），避免复用已被服务端关闭的死连接
+        conn->close();
+    }
+    pool_->release(std::move(conn));
+}
+
 // ==================== 基础请求方法 ====================
 
 network::http::response http_client::get(const std::string& url) {
@@ -213,10 +225,10 @@ network::http::response http_client::upload(const std::string& url,
         }
 
         auto resp = http::http_parser::parse_response(raw_response);
-        pool_->release(std::move(conn));
+        release_conn(std::move(conn));
         return resp;
     } catch (...) {
-        pool_->release(std::move(conn));
+        release_conn(std::move(conn));
         throw;
     }
 }
@@ -268,10 +280,10 @@ network::http::response http_client::upload(const std::string& url,
         }
 
         auto resp = http::http_parser::parse_response(raw_response);
-        pool_->release(std::move(conn));
+        release_conn(std::move(conn));
         return resp;
     } catch (...) {
-        pool_->release(std::move(conn));
+        release_conn(std::move(conn));
         throw;
     }
 }
@@ -552,9 +564,9 @@ network::http::response http_client::execute(network::http::request req) {
             break;
         }
 
-        pool_->release(std::move(conn));
+        release_conn(std::move(conn));
     } catch (...) {
-        pool_->release(std::move(conn));
+        release_conn(std::move(conn));
         throw;
     }
 

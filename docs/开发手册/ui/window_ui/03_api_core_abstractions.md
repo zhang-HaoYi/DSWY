@@ -244,6 +244,7 @@ struct ui_event {
 | 4 | `scene::dispatch_to_controls(event)` 按正序分发 |
 | 5 | Tab/Shift+Tab → `scene::navigate_focus()`（焦点导航，终止分发） |
 | 6 | 容器控件（panel/container）逆序分发子控件 |
+| 7 | 未被消费的 `mouse_wheel` → `scene::on_wheel` 兜底回调（v3.11.7 新增，返回 `true` 表示已消费） |
 
 ### 4.4 变体事件处理指南（v4.0 新增）
 

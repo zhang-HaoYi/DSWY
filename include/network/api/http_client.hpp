@@ -274,6 +274,10 @@ private:
     network::http::headers_type default_headers_;
     std::unique_ptr<network::http::auth_handler> auth_;
     std::unique_ptr<network::http::http_connection_pool> pool_;
+
+    // 归还连接：keep_alive 关闭时先 close 再 release（is_connected=false 不回池），
+    // 防止复用已被服务端关闭的死连接导致 "Failed to send body chunk: connection aborted"
+    void release_conn(std::shared_ptr<network::http::http_connection> conn);
 };
 
 }

@@ -34,6 +34,9 @@ public:
     void set_ca_cert_path(const std::string& path);
     void set_verify_peer(bool verify);
 
+    // —— 自定义请求头（如 Authorization: Bearer xxx）——
+    void set_default_header(const std::string& key, const std::string& value);
+
     // —— 响应头 ——
 
     std::string get_response_header(const std::string& name) const;
@@ -50,6 +53,20 @@ public:
 | `base_delay_ms` | 1000 | 基础延迟（毫秒） |
 
 重试延迟 = `base_delay_ms * 2^attempt` (0, 1s, 2s, 4s...)
+
+### 认证头
+
+通过 `set_default_header()` 设置全局默认请求头，所有后续请求自动携带：
+
+```cpp
+llm_http_client http("https://api.openai.com", 60);
+// OpenAI / MiMo / LMStudio
+http.set_default_header("Authorization", "Bearer sk-xxxxx");
+// Anthropic
+http.set_default_header("x-api-key", "sk-ant-xxxxx");
+```
+
+**注意**：后端实现类（openai_client / mimo_client / anthropic_client）在构造时会自动调用 `set_default_header()` 设置认证头，无需手动设置。仅在自定义场景下需要直接操作 `llm_http_client`。
 
 ### 使用示例
 

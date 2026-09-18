@@ -16,7 +16,13 @@
 #include "UI/Window/control/model/tree_view.h"
 #include "UI/Window/control/text_input.h"
 
+#include "AI/client/client.h"
+
+#include "UI/declarative/async.h"
+
 #include <algorithm>
+#include <chrono>
+#include <optional>
 
 namespace ling_shu {
 
@@ -105,6 +111,45 @@ label* make_empty_label(ui::scene& sc, const std::string& text, int font_size = 
     return l;
 }
 
+constexpr int kBodyFont = 14;              // 气泡正文字号
+constexpr int kReasonFont = 12;            // 气泡思考过程字号（灰色小字）
+constexpr int kBubbleMaxW = 780;           // 气泡最宽（对齐设计稿 max-width）
+constexpr int kBodyLineH = 20;             // 正文行高
+
+// 按 UTF-8 字形把文本预折行为多行（label 控件未实现 word_wrap 渲染，
+// 灵枢层手动折行：ASCII 字符近似 7px，CJK 等多字节字符近似 font_size+2px）
+std::vector<std::string> wrap_utf8_by_width(const std::string& text, int max_px, int font_size) {
+    std::vector<std::string> lines;
+    std::string cur;
+    int cur_w = 0;
+    for (size_t i = 0; i < text.size();) {
+        unsigned char ch = static_cast<unsigned char>(text[i]);
+        int len = 1;
+        if ((ch & 0xE0) == 0xC0) len = 2;
+        else if ((ch & 0xF0) == 0xE0) len = 3;
+        else if ((ch & 0xF8) == 0xF0) len = 4;
+
+        if (ch == '\n') { // 显式换行直接分段
+            lines.push_back(cur);
+            cur.clear();
+            cur_w = 0;
+            i += 1;
+            continue;
+        }
+        int glyph_w = (ch & 0x80) ? font_size + 2 : 7;
+        if (cur_w + glyph_w > max_px && !cur.empty()) {
+            lines.push_back(cur);
+            cur.clear();
+            cur_w = 0;
+        }
+        cur += text.substr(i, len);
+        cur_w += glyph_w;
+        i += len;
+    }
+    if (!cur.empty() || lines.empty()) lines.push_back(cur);
+    return lines;
+}
+
 } // namespace
 
 // ============================================================================
@@ -112,7 +157,11 @@ label* make_empty_label(ui::scene& sc, const std::string& text, int font_size = 
 // ============================================================================
 
 void view_host::set_visible(bool visible) {
-    for (auto* ctrl : controls) ctrl->set_visible(visible);
+    for (auto* ctrl : controls) {
+        ctrl->set_visible(visible);
+        ctrl->set_state(visible ? ui::control_state::normal
+                                : ui::control_state::hidden);
+    }
 }
 
 // ============================================================================
@@ -123,7 +172,8 @@ void chat_area::build(ui::scene& sc,
                       const std::vector<std::string>& toolbar_texts,
                       const std::string& placeholder,
                       const std::string& model_name,
-                      std::function<bool(const std::string&)> send_handler) {
+                      std::function<bool(const std::string&)> send_handler,
+                      bool show_thinking_toggle) {
     scene_ref = &sc;
     // 消息区背景（surface 白，与页面米色区分）
     auto* bg_p = sc.add_control_model<panel>();
@@ -140,6 +190,19 @@ void chat_area::build(ui::scene& sc,
         toolbar_btns.push_back(tb);
     }
 
+    // "思考"开关按钮：点击切换模型是否输出思考链（选中态用强调底色表示）
+    if (show_thinking_toggle) {
+        auto* tk = sc.add_control_model<button>();
+        tk->set_text("思考");
+        sync_tab_style(tk, thinking_enabled);
+        tk->on_click([this, tk] {
+            thinking_enabled = !thinking_enabled;
+            sync_tab_style(tk, thinking_enabled);   // 高亮=已启用思考
+        });
+        toolbar_btns.push_back(tk);   // 复用工具栏布局与整体显隐
+        thinking_btn = tk;
+    }
+
     // 输入区背景
     auto* in_bg = sc.add_control_model<panel>();
     in_bg->set_background_color(c(theme::surface));
@@ -151,17 +214,17 @@ void chat_area::build(ui::scene& sc,
     ti->set_placeholder(placeholder);
     input = ti;
 
-    // 模型选择器（点击仅切换文案高亮，模型列表等待接入点提供）
-    auto* mb = sc.add_control_model<button>();
-    mb->set_text("· " + model_name);
-    mb->set_font_size(12);
-    mb->set_normal_bg(c(theme::surface_2));
-    mb->set_hover_bg(c(theme::accent_bg));
-    mb->set_press_bg(c(theme::accent_bg));
-    mb->set_border_color(c(theme::border_c));
-    mb->set_border_width(1);
-    mb->set_text_color(c(theme::text_2));
-    model_btn = mb;
+    // 模型选择器（下拉菜单：模型列表 + "添加模型"弹窗）
+    auto* sel = new model_selector();
+    sel->build(sc, model_name);
+    sel->on_model_selected = [this](const std::string& model) {
+        current_model_ = model;
+        if (model_sel && model_sel->trigger_btn) {
+            model_sel->trigger_btn->set_text("· " + model);
+        }
+    };
+    model_sel = sel;
+    model_btn = sel->trigger_btn; // 向后兼容
 
     // 发送按钮
     auto* sb = sc.add_control_model<button>();
@@ -177,6 +240,15 @@ void chat_area::build(ui::scene& sc,
     nl->set_visible(false);
     notice_label = nl;
 
+    // 思考中指示器
+    auto* tl = sc.add_control_model<label>();
+    tl->set_text("灵枢正在思考...");
+    tl->set_font_size(13);
+    tl->set_color(c(theme::text_3));
+    tl->set_background_color(color(0,0,0,1));
+    tl->set_visible(false);
+    thinking_label = tl;
+
     // 发送 → 回显用户气泡 → 调服务接口（stub 返回 false 则显示接入点提示）
     on_send = std::move(send_handler);
     sb->on_click([this] {
@@ -189,8 +261,18 @@ void chat_area::build(ui::scene& sc,
         echo.time_label = "刚刚";
         append_message(echo);
         input->set_text("");
+        // 显示思考指示器（发送后始终展示，等回复到达或 stub 时隐藏）
+        if (thinking_label) {
+            thinking_label->set_visible(true);
+            is_thinking = true;
+        }
         if (!on_send || !on_send(text)) {
             notice_label->set_visible(true);   // stub 未接入 → 提示
+            // stub 无真实回复，立即隐藏思考指示器
+            if (thinking_label) {
+                thinking_label->set_visible(false);
+                is_thinking = false;
+            }
         } else {
             notice_label->set_visible(false);
         }
@@ -224,6 +306,7 @@ void chat_area::append_message(const chat_message_info& msg) {
         p->set_border_color(c(theme::border_light));
         p->set_border_width(1);
     }
+    apply_msg_clip(pm);
     sc.add_control_model_ptr(std::unique_ptr<ui::control::model>(pm));
     b.panel_m = pm;
 
@@ -233,19 +316,28 @@ void chat_area::append_message(const chat_message_info& msg) {
     auto* s_label = sm->get<label>();
     s_label->set_text(msg.sender);
     s_label->set_font_size(12);
-    s_label->set_color(c(msg.from_user ? 0xFFFFFF : theme::text_3));
+    s_label->set_text_color(msg.from_user ? color(0xFF,0xFF,0xFF) : color(0x6B,0x5E,0x4F));
+    s_label->set_background_color(color(0,0,0,1));
+    apply_msg_clip(sm);
     sc.add_control_model_ptr(std::unique_ptr<ui::control::model>(sm));
     b.sender_m = sm;
 
-    // 正文
-    auto* bm = new ui::control::model();
-    bm->load(ui::control_type::label);
-    auto* b_label = bm->get<label>();
-    b_label->set_text(msg.content);
-    b_label->set_font_size(14);
-    b_label->set_color(c(msg.from_user ? 0xFFFFFF : theme::text));
-    sc.add_control_model_ptr(std::unique_ptr<ui::control::model>(bm));
-    b.body_m = bm;
+    // 正文：预折行为多行 label（不截断，气泡随行数扩大）
+    {
+        auto lines = wrap_utf8_by_width(msg.content, kBubbleMaxW - 56, kBodyFont);
+        for (const auto& line : lines) {
+            auto* bm = new ui::control::model();
+            bm->load(ui::control_type::label);
+            auto* b_label = bm->get<label>();
+            b_label->set_text(line);
+            b_label->set_font_size(kBodyFont);
+            b_label->set_text_color(msg.from_user ? color(0xFF,0xFF,0xFF) : color(0x3A,0x30,0x27));
+            b_label->set_background_color(color(0,0,0,1));
+            apply_msg_clip(bm);
+            sc.add_control_model_ptr(std::unique_ptr<ui::control::model>(bm));
+            b.body_lines.push_back(bm);
+        }
+    }
 
     // 时间
     auto* tm2 = new ui::control::model();
@@ -253,48 +345,293 @@ void chat_area::append_message(const chat_message_info& msg) {
     auto* t_label = tm2->get<label>();
     t_label->set_text(msg.time_label);
     t_label->set_font_size(11);
-    t_label->set_color(msg.from_user ? color(0xFF, 0xFF, 0xFF, 0xB0)
+    t_label->set_text_color(msg.from_user ? color(0xFF, 0xFF, 0xFF, 0xB0)
                                      : c(theme::text_4));
+    t_label->set_background_color(color(0,0,0,1));
+    apply_msg_clip(tm2);
     sc.add_control_model_ptr(std::unique_ptr<ui::control::model>(tm2));
     b.time_m = tm2;
 
     bubbles.push_back(b);
     empty_label->set_visible(false);
+    // 助手回复到达 → 隐藏思考指示器
+    if (!msg.from_user && thinking_label) {
+        thinking_label->set_visible(false);
+        is_thinking = false;
+    }
     layout_bubbles();
     trim_bubbles(sc);
+    scroll_to_bottom();   // 新消息钉底
+}
+
+// ============================================================================
+// 流式气泡：占位 → 增量刷新 → 定型/移除（全部 UI 线程调用）
+// ============================================================================
+
+void chat_area::apply_msg_clip(ui::control::model* m) {
+    // 气泡控件裁剪到消息区（去掉底部输入区高度），防止溢出覆盖输入框
+    if (m && scene_ref) {
+        m->set_clip_rect(ui::rect(area_x, area_y, area_w,
+                                  area_h - kInputH));
+    }
+}
+
+void chat_area::rebuild_reasoning_lines(bubble& b) {
+    auto& sc = *scene_ref;
+    // 折叠头文案与显隐
+    if (auto* hb = b.reasoning_header_m ? b.reasoning_header_m->get<button>() : nullptr) {
+        hb->set_text(b.reasoning_collapsed ? "思考过程 · 已折叠（点击展开）"
+                                           : "思考过程 · 点击折叠");
+    }
+    if (b.reasoning_header_m) {
+        b.reasoning_header_m->set_state(b.reasoning_full.empty()
+                                            ? ui::control_state::hidden
+                                            : ui::control_state::normal);
+    }
+
+    // 移除旧行
+    for (auto* m : b.reasoning_lines) sc.remove_control(m);
+    b.reasoning_lines.clear();
+    if (b.reasoning_full.empty()) return;
+
+    auto lines = wrap_utf8_by_width(b.reasoning_full, kBubbleMaxW - 56, kReasonFont);
+    // 折叠态：仅保留最后 4 行（流式期间动态摘取最新 4 条）
+    if (b.reasoning_collapsed && lines.size() > 4) {
+        lines.assign(lines.end() - 4, lines.end());
+    }
+    for (const auto& line : lines) {
+        auto* rm = new ui::control::model();
+        rm->load(ui::control_type::label);
+        auto* r_label = rm->get<label>();
+        r_label->set_text(line);
+        r_label->set_font_size(kReasonFont);
+        r_label->set_text_color(c(theme::text_3));  // 思考过程 = 灰色
+        r_label->set_background_color(color(0, 0, 0, 1));
+        apply_msg_clip(rm);
+        sc.add_control_model_ptr(std::unique_ptr<ui::control::model>(rm));
+        b.reasoning_lines.push_back(rm);
+    }
+}
+
+void chat_area::begin_stream_bubble() {
+    if (!scene_ref) return;
+    auto& sc = *scene_ref;
+
+    bubble b;
+    b.from_user = false;
+    // 折叠态跟随上一个气泡（当前版本约定；后续可改为全局默认）
+    b.reasoning_collapsed = bubbles.empty() ? false : bubbles.back().reasoning_collapsed;
+
+    // 气泡底板（助手样式，同 append_message）
+    auto* pm = new ui::control::model();
+    pm->load(ui::control_type::panel);
+    auto* p = pm->get<panel>();
+    p->set_border_radius(14);
+    p->set_background_color(c(theme::surface_2));
+    p->set_border_color(c(theme::border_light));
+    p->set_border_width(1);
+    apply_msg_clip(pm);
+    sc.add_control_model_ptr(std::unique_ptr<ui::control::model>(pm));
+    b.panel_m = pm;
+
+    // 发送者名
+    auto* sm = new ui::control::model();
+    sm->load(ui::control_type::label);
+    auto* s_label = sm->get<label>();
+    s_label->set_text("灵枢");
+    s_label->set_font_size(12);
+    s_label->set_text_color(color(0x6B, 0x5E, 0x4F));
+    s_label->set_background_color(color(0, 0, 0, 1));
+    apply_msg_clip(sm);
+    sc.add_control_model_ptr(std::unique_ptr<ui::control::model>(sm));
+    b.sender_m = sm;
+
+    // 思考折叠头（按钮）：初始隐藏，首个思考增量到达后显示
+    {
+        auto* hm = new ui::control::model();
+        hm->load(ui::control_type::button);
+        if (auto* hb = hm->get<button>()) {
+            hb->set_font_size(12);
+            hb->set_text_color(c(theme::text_3));
+            hb->set_normal_bg(c(theme::surface_2));
+            hb->set_hover_bg(c(theme::bg_alt));
+            hb->set_press_bg(c(theme::border_light));
+            hb->on_click([this, panel = pm] { toggle_reasoning(panel); });
+        }
+        hm->set_state(ui::control_state::hidden);
+        apply_msg_clip(hm);
+        sc.add_control_model_ptr(std::unique_ptr<ui::control::model>(hm));
+        b.reasoning_header_m = hm;
+    }
+
+    // 时间（占位为空，end_stream_bubble 时填写）
+    auto* tm2 = new ui::control::model();
+    tm2->load(ui::control_type::label);
+    auto* t_label = tm2->get<label>();
+    t_label->set_text("");
+    t_label->set_font_size(11);
+    t_label->set_text_color(c(theme::text_4));
+    t_label->set_background_color(color(0, 0, 0, 1));
+    apply_msg_clip(tm2);
+    sc.add_control_model_ptr(std::unique_ptr<ui::control::model>(tm2));
+    b.time_m = tm2;
+
+    bubbles.push_back(b);
+    streaming_bubble = &bubbles.back();
+    empty_label->set_visible(false);
+    layout_bubbles();
+    scroll_to_bottom();
+}
+
+void chat_area::update_stream_bubble(const std::string& reasoning,
+                                     const std::string& content) {
+    if (!scene_ref || !streaming_bubble) return;
+    auto& sc = *scene_ref;
+
+    // 思考区：记录全文并按折叠态重建（折叠时仅最新 4 行）
+    streaming_bubble->reasoning_full = reasoning;
+    rebuild_reasoning_lines(*streaming_bubble);
+
+    // 正文行（正常字号/颜色）：整体折行替换
+    for (auto* m : streaming_bubble->body_lines) sc.remove_control(m);
+    streaming_bubble->body_lines.clear();
+    for (const auto& line : wrap_utf8_by_width(content, kBubbleMaxW - 56, kBodyFont)) {
+        auto* bm = new ui::control::model();
+        bm->load(ui::control_type::label);
+        auto* b_label = bm->get<label>();
+        b_label->set_text(line);
+        b_label->set_font_size(kBodyFont);
+        b_label->set_text_color(color(0x3A, 0x30, 0x27));
+        b_label->set_background_color(color(0, 0, 0, 1));
+        apply_msg_clip(bm);
+        sc.add_control_model_ptr(std::unique_ptr<ui::control::model>(bm));
+        streaming_bubble->body_lines.push_back(bm);
+    }
+
+    layout_bubbles();
+    scroll_to_bottom();
+}
+
+void chat_area::end_stream_bubble() {
+    if (!streaming_bubble) return;
+    // 填写时间标签并定型（思考行按当前折叠态保留展示）
+    if (auto* t = streaming_bubble->time_m->get<label>()) {
+        t->set_text("刚刚");
+    }
+    streaming_bubble = nullptr;
+    layout_bubbles();
+}
+
+void chat_area::cancel_stream_bubble() {
+    if (!scene_ref || !streaming_bubble) return;
+    auto& sc = *scene_ref;
+    auto drop = [&](ui::control::model* m) {
+        if (m) sc.remove_control(m);
+    };
+    drop(streaming_bubble->panel_m);
+    drop(streaming_bubble->sender_m);
+    drop(streaming_bubble->reasoning_header_m);
+    for (auto* lm : streaming_bubble->reasoning_lines) drop(lm);
+    for (auto* lm : streaming_bubble->body_lines) drop(lm);
+    drop(streaming_bubble->time_m);
+    // 从 bubbles 中移除该气泡（指针失效前定位）
+    auto it = std::find_if(bubbles.begin(), bubbles.end(),
+                           [this](const bubble& b) { return &b == streaming_bubble; });
+    if (it != bubbles.end()) bubbles.erase(it);
+    streaming_bubble = nullptr;
+    layout_bubbles();
+}
+
+// ============================================================================
+// 消息区滚动 + 思考折叠
+// ============================================================================
+
+bool chat_area::scroll_wheel(int wheel_y) {
+    int visible = std::max(1, area_h - kInputH);  // 消息区可见高
+    int max_scroll = std::max(0, content_h_ - visible);
+    if (max_scroll <= 0) return false;            // 内容未溢出 → 不消费
+    msg_scroll_ = std::clamp(msg_scroll_ - wheel_y * 40, 0, max_scroll);
+    layout_bubbles();
+    return true;
+}
+
+void chat_area::scroll_to_bottom() {
+    int visible = std::max(1, area_h - kInputH);
+    msg_scroll_ = std::max(0, content_h_ - visible);
+    layout_bubbles();
+}
+
+void chat_area::toggle_reasoning(ui::control::model* panel_m) {
+    for (auto& b : bubbles) {
+        if (b.panel_m != panel_m) continue;
+        b.reasoning_collapsed = !b.reasoning_collapsed;
+        rebuild_reasoning_lines(b);
+        layout_bubbles();
+        return;
+    }
 }
 
 void chat_area::layout_bubbles() {
-    // 简化流式布局：单列，固定条高；气泡最宽 780（对齐设计稿 max-width）
-    constexpr int kBubbleMaxW = 780;
-    constexpr int kRowH = 74;      // 单条占高（名 18 + 正文 22 + 时间 16 + 间距 18）
+    // 简化流式布局：单列；气泡宽固定，高度随正文行数扩大；
+    // 整体随 msg_scroll_ 偏移滚动，渲染由 model 裁剪矩形限制在消息区内
+    constexpr int kNameH = 16;   // 发送者名高
+    constexpr int kTimeH = 12;   // 时间高
+    constexpr int kHdrH  = 20;   // 思考折叠头高
+    constexpr int kReasonLineH = 18; // 思考行高
     int x0 = area_x, y0 = area_y;
     int w = area_w, h = area_h;
-    float cursor = static_cast<float>(y0) + 16.f;
+    // 先按旧 content_h_ 夹紧滚动量，避免越滚越远
+    int visible = std::max(1, h - kInputH);
+    msg_scroll_ = std::clamp(msg_scroll_, 0, std::max(0, content_h_ - visible));
+    float cursor = static_cast<float>(y0 + 16 - msg_scroll_);
     for (auto& b : bubbles) {
         auto* p = b.panel_m->get<panel>();
         auto* sender = b.sender_m->get<label>();
-        auto* body = b.body_m->get<label>();
         auto* time = b.time_m->get<label>();
-        if (!p || !sender || !body || !time) continue;
+        if (!p || !sender || !time) continue;
 
+        int n_lines = std::max<size_t>(1, b.body_lines.size());
+        int n_reason = static_cast<int>(b.reasoning_lines.size());
+        int hdr_h = (b.reasoning_header_m && !b.reasoning_full.empty()) ? kHdrH : 0;
+        // 气泡高：上边距6 + 名16 + 间隙4 + 折叠头20 + 思考行*n + 间隙4 + 正文行*20 + 间隙6 + 时间12 + 下边距6
+        int bh = 6 + kNameH + 4 + hdr_h + (hdr_h ? 2 : 0)
+               + n_reason * kReasonLineH
+               + (n_reason ? 4 : 0)
+               + static_cast<int>(n_lines) * kBodyLineH + 6 + kTimeH + 6;
         int bw = std::min(kBubbleMaxW, w - 120);
-        if (b.from_user) {
-            // 用户消息靠右
-            int bx = x0 + w - 44 - bw;
-            p->set_bounds(ui::rect(bx, static_cast<int>(cursor), bw, 58));
-            sender->set_bounds(ui::rect(bx + 12, static_cast<int>(cursor) + 6, bw - 24, 16));
-            body->set_bounds(ui::rect(bx + 12, static_cast<int>(cursor) + 24, bw - 24, 20));
-            time->set_bounds(ui::rect(bx + 12, static_cast<int>(cursor) + 44, bw - 24, 12));
-        } else {
-            // 助手消息靠左
-            p->set_bounds(ui::rect(x0 + 44, static_cast<int>(cursor), bw, 58));
-            sender->set_bounds(ui::rect(x0 + 56, static_cast<int>(cursor) + 6, bw - 24, 16));
-            body->set_bounds(ui::rect(x0 + 56, static_cast<int>(cursor) + 24, bw - 24, 20));
-            time->set_bounds(ui::rect(x0 + 56, static_cast<int>(cursor) + 44, bw - 24, 12));
+        int bx = b.from_user ? (x0 + w - 44 - bw) : (x0 + 44);
+        int tx = bx + 12;
+
+        p->set_bounds(ui::rect(bx, static_cast<int>(cursor), bw, bh));
+        sender->set_bounds(ui::rect(tx, static_cast<int>(cursor) + 6, bw - 24, kNameH));
+        int ly = static_cast<int>(cursor) + 6 + kNameH + 4;
+        // 思考折叠头（按钮）
+        if (hdr_h && b.reasoning_header_m) {
+            if (auto* hb = b.reasoning_header_m->get<button>()) {
+                hb->set_bounds(ui::rect(tx, ly, bw - 24, kHdrH));
+            }
+            ly += kHdrH + 2;
         }
-        cursor += kRowH;
+        // 思考过程行：灰色小字（仅流式气泡有）
+        for (auto* lm : b.reasoning_lines) {
+            auto* r = lm ? lm->get<label>() : nullptr;
+            if (!r) continue;
+            r->set_bounds(ui::rect(tx, ly, bw - 24, kReasonLineH));
+            ly += kReasonLineH;
+        }
+        if (n_reason) ly += 4;
+        for (auto* lm : b.body_lines) {
+            auto* body = lm ? lm->get<label>() : nullptr;
+            if (!body) continue;
+            body->set_bounds(ui::rect(tx, ly, bw - 24, kBodyLineH));
+            ly += kBodyLineH;
+        }
+        time->set_bounds(ui::rect(tx, ly + 6, bw - 24, kTimeH));
+        cursor += bh + 16;
     }
+    // 内容总高（相对消息区顶部）：cursor 已含 -msg_scroll_ 偏移，
+    // 最后一个气泡底 = cursor - 16（去除尾部间距），加回 msg_scroll_
+    content_h_ = std::max(0, static_cast<int>(cursor) - 16 - y0 + msg_scroll_);
     // 空态提示居中
     if (empty_label) {
         int lw = 320, lh = 22;
@@ -312,8 +649,12 @@ void chat_area::trim_bubbles(ui::scene& sc) {
         };
         drop(b.panel_m);
         drop(b.sender_m);
-        drop(b.body_m);
+        drop(b.reasoning_header_m);
+        for (auto* lm : b.reasoning_lines) drop(lm);
+        for (auto* lm : b.body_lines) drop(lm);
         drop(b.time_m);
+        // 被裁剪的正是流式气泡 → 解除指针（流式期间一般不会触发）
+        if (streaming_bubble == &bubbles.front()) streaming_bubble = nullptr;
         bubbles.erase(bubbles.begin());
     }
     layout_bubbles();
@@ -339,12 +680,87 @@ void chat_area::relayout(int x, int y, int w, int h) {
     int model_w = 110, send_w = 72, gap = 10;
     int in_w = w - 24 * 2 - model_w - send_w - gap * 2;
     if (input)   input->set_bounds(ui::rect(x + 24, row_y, in_w, 42));
-    if (model_btn) model_btn->set_bounds(ui::rect(x + 24 + in_w + gap, row_y + 5, model_w, 32));
+    if (model_sel) {
+        model_sel->set_parent_area(x, y, w, h);
+        model_sel->relayout(x + 24 + in_w + gap, row_y + 5, model_w, 32);
+    }
     if (send_btn)  send_btn->set_bounds(ui::rect(x + 24 + in_w + gap + model_w + gap, row_y + 5, send_w, 32));
+
+    // 思考中指示器：输入框下方
+    if (thinking_label) {
+        thinking_label->set_bounds(ui::rect(x + 24, y + h - kInputH - 28, 200, 20));
+    }
     // 【AI 接入点】提示条：置于消息区顶部（避免贴底被窗口边缘裁剪）
     if (notice_label) notice_label->set_bounds(ui::rect(x + 24, y + 8, w - 48, 18));
 
+    // 区域尺寸变化 → 刷新气泡裁剪矩形（裁剪区依赖 area_* 缓存）
+    for (auto& b : bubbles) {
+        apply_msg_clip(b.panel_m);
+        apply_msg_clip(b.sender_m);
+        apply_msg_clip(b.reasoning_header_m);
+        for (auto* lm : b.reasoning_lines) apply_msg_clip(lm);
+        for (auto* lm : b.body_lines) apply_msg_clip(lm);
+        apply_msg_clip(b.time_m);
+    }
     layout_bubbles();
+}
+
+// ============================================================================
+// set_all_visible（切换视图时控制所有聊天控件含气泡）
+// ============================================================================
+
+void chat_area::set_all_visible(bool v) {
+    // 静态控件：用 set_state 控制 scene render 路径
+    auto set_ctrl = [v](ui::control::control_base* c) {
+        if (!c) return;
+        c->set_visible(v);
+        c->set_state(v ? ui::control_state::normal
+                       : ui::control_state::hidden);
+    };
+    set_ctrl(msg_bg);
+    set_ctrl(empty_label);
+    set_ctrl(input_bg);
+    set_ctrl(input);
+    set_ctrl(send_btn);
+    set_ctrl(notice_label);
+    set_ctrl(thinking_label);
+    for (auto* tb : toolbar_btns) set_ctrl(tb);
+
+    // 模型选择器：下拉面板、列表、添加按钮、弹窗全部隐藏
+    if (model_sel) {
+        if (model_sel->dropdown_bg)   model_sel->dropdown_bg->set_visible(false);
+        if (model_sel->dropdown_list) model_sel->dropdown_list->set_visible(false);
+        if (model_sel->add_model_btn) model_sel->add_model_btn->set_visible(false);
+        if (model_sel->popup_bg)      model_sel->popup_bg->set_visible(false);
+        model_sel->dropdown_open = false;
+        model_sel->popup_open = false;
+    }
+
+    // 气泡：直接操作底层控件的 state（model::render 不检查 model::visible_）
+    for (auto& b : bubbles) {
+        auto set_m = [v](ui::control::model* m) {
+            if (!m) return;
+            if (auto* ctrl = m->get_control()) {
+                ctrl->set_visible(v);
+                ctrl->set_state(v ? ui::control_state::normal
+                                  : ui::control_state::hidden);
+            }
+        };
+        set_m(b.panel_m);
+        set_m(b.sender_m);
+        // 折叠头仅在有思考内容时随视图显隐（避免空文案按钮被误重开）
+        if (b.reasoning_header_m) {
+            if (auto* ctrl = b.reasoning_header_m->get_control()) {
+                bool hv = v && !b.reasoning_full.empty();
+                ctrl->set_visible(hv);
+                ctrl->set_state(hv ? ui::control_state::normal
+                                   : ui::control_state::hidden);
+            }
+        }
+        for (auto* lm : b.reasoning_lines) set_m(lm);
+        for (auto* lm : b.body_lines) set_m(lm);
+        set_m(b.time_m);
+    }
 }
 
 // ============================================================================
@@ -389,10 +805,121 @@ view_host build_chat_view(ui::scene& sc, const services& svc, chat_area& area) {
                {"附件", "代码", "搜索"},
                "输入消息…",
                svc.chat->default_model(),
-               [&svc](const std::string& content) {
-                   // 【AI 接入点】send_message；stub 返回 nullopt → false
-                   return svc.chat->send_message(0, content).has_value();
+               [&svc, area_ptr = &area](const std::string& content) -> bool {
+                   // 【AI 接入点】流式发送：UI 线程先创建流式气泡占位，
+                   // 网络请求提交到后台线程池；思考/正文增量经限频回投
+                   // UI 线程刷新气泡（思考=灰色小字，正文=正常样式）
+                   auto chat = svc.chat;               // shared_ptr 值捕获（线程安全）
+                   chat_area* ca = area_ptr;           // 窗口存活期内有效（应用生命周期一致）
+                   const bool thinking_on = ca->thinking_enabled;
+                   ca->begin_stream_bubble();          // 占位气泡（UI 线程）
+
+                   ui::declarative::async::post([chat, ca, content, thinking_on] {
+                       // 后台线程累积全文快照，限频（约10fps）回投 UI 刷新
+                       std::string reasoning, answer;
+                       auto last_flush = std::chrono::steady_clock::now();
+                       bool first_content = true;
+                       auto flush = [&](bool force) {
+                           auto now = std::chrono::steady_clock::now();
+                           if (!force && now - last_flush < std::chrono::milliseconds(100)) {
+                               return;
+                           }
+                           last_flush = now;
+                           std::string r = reasoning;  // 拷贝快照跨线程移交
+                           std::string a = answer;
+                           ui::declarative::async::post_to_ui([ca, r, a] {
+                               ca->update_stream_bubble(r, a);
+                           });
+                       };
+
+                       stream_callbacks cbs;
+                       cbs.on_reasoning = [&](const std::string& delta) {
+                           reasoning += delta;
+                           flush(false);
+                       };
+                       cbs.on_content = [&](const std::string& delta) {
+                           answer += delta;
+                           if (first_content) {
+                               first_content = false;
+                               // 首个正文块到达 → 隐藏"思考中"指示器
+                               ui::declarative::async::post_to_ui([ca] {
+                                   if (ca->thinking_label) {
+                                       ca->thinking_label->set_visible(false);
+                                   }
+                                   ca->is_thinking = false;
+                               });
+                           }
+                           flush(false);
+                       };
+
+                       std::optional<chat_message_info> reply;
+                       try {
+                           reply = chat->send_message_stream(0, content, thinking_on, cbs);
+                       } catch (...) {
+                           reply = std::nullopt;       // 双保险：服务层已 catch，此处兜底
+                       }
+
+                       // 收尾（强制刷新）：有正文 → 定型流式气泡；
+                       // 无正文（出错/空回复）→ 移除占位气泡改走普通错误气泡
+                       std::string r = reasoning;
+                       std::string a = answer;
+                       ui::declarative::async::post_to_ui([ca, r, a, reply] {
+                           if (!a.empty()) {
+                               ca->update_stream_bubble(r, a);
+                               ca->end_stream_bubble();
+                           } else {
+                               ca->cancel_stream_bubble();
+                               if (reply) {
+                                   ca->append_message(*reply);
+                               } else if (ca->notice_label) {
+                                   ca->notice_label->set_visible(true); // 未配置 API
+                               }
+                           }
+                           if (ca->thinking_label) ca->thinking_label->set_visible(false);
+                           ca->is_thinking = false;
+                       });
+                   });
+                   return true; // 已提交后台：隐藏提示条，思考指示器等回投后关闭
                });
+
+    // 模型选中 → 传回对话服务（send_message 使用用户所选模型而非预设默认值）
+    area.model_sel->on_model_selected = [&svc, area_ptr = &area](const std::string& model) {
+        svc.chat->set_model(model);
+        area_ptr->current_model_ = model;
+        if (area_ptr->model_sel && area_ptr->model_sel->trigger_btn) {
+            area_ptr->model_sel->trigger_btn->set_text("· " + model);
+        }
+    };
+
+    // 连接 API → 更新后端 + 拉取模型列表
+    if (area.model_sel) {
+        auto* chat_ptr = svc.chat.get();
+        area.model_sel->on_connect = [chat_ptr](const std::string& url, const std::string& key)
+            -> std::vector<std::string>
+        {
+            if (chat_ptr) chat_ptr->set_api_config(url, key);
+            try {
+                AI::llm::llm_config cfg;
+                cfg.backend_type = "openai";
+                cfg.base_url = url;
+                cfg.api_key = key;
+                cfg.default_model = "gpt-4o";
+                auto client = AI::llm::create_llm_client(cfg);
+                if (!client) return {};
+                auto models = client->list_models();
+                std::vector<std::string> result;
+                for (const auto& m : models) {
+                    if (!m.id.empty()) result.push_back(m.id);
+                }
+                return result;
+            } catch (...) { return {}; }
+        };
+        // 展开模型下拉时实时拉取模型列表（走 chat_service 惰性后端）
+        area.model_sel->on_fetch_models = [chat_ptr]() -> std::vector<std::string> {
+            if (!chat_ptr) return {};
+            return chat_ptr->list_models();
+        };
+    }
 
     // 收集控件（notice_label 不入列：其显隐由发送逻辑独占控制，
     // 若入列会被 switch_view 的批量 set_visible(true) 误重开）
@@ -457,7 +984,8 @@ view_host build_task_view(ui::scene& sc, const services& svc, chat_area& area,
                [&svc](const std::string& content) {
                    // 【AI 接入点】任务消息提交；stub 返回 nullopt → false
                    return svc.task->send_message(0, content).has_value();
-               });
+               },
+               false); // 任务视图不展示"思考"开关
 
     // ---- 右侧工作区面板 ----
     auto* ws = sc.add_control_model<panel>();
@@ -615,7 +1143,8 @@ view_host build_claw_view(ui::scene& sc, const services& svc, chat_area& area) {
                [&svc](const std::string& content) {
                    // 【AI 接入点】Claw 自主任务提交；stub 返回 nullopt → false
                    return svc.claw->submit(content).has_value();
-               });
+               },
+               false); // Claw 视图不展示"思考"开关
 
     host.controls = {badge, badge_text, status, area.msg_bg, area.empty_label,
                      area.input_bg, area.input, area.model_btn, area.send_btn};

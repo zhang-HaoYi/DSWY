@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <atomic>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -171,7 +172,213 @@ const char* mode_name_cn(formation_mode m) {
 } // namespace
 
 // ============================================================================
-// 三、软件 framebuffer
+// 一·五、手势规则检索引擎（ORB 关键点分布 → 手势模糊匹配 → 剑阵模式）
+// ============================================================================
+namespace {
+
+/// 手势规则：名称 / 描述 / 对应剑阵模式 + 特征区间（模糊匹配用）。
+/// 对齐大庚剑阵原型的手势表：
+///   握拳→SHIELD 护盾护体；摇滚→DAGENG 大庚剑阵；
+///   枪指/剑指→DRAGON 游龙随行；张掌→LOTUS 莲花现世
+struct gesture_rule {
+    const char* name;               // 手势名称（中文，状态打印用）
+    const char* name_en;            // 手势名称（英文，预览标注用，cv::putText 不支持中文）
+    const char* effect;             // 对应剑阵效果描述
+    formation_mode mode;            // 对应剑阵模式
+    int   fingers_lo, fingers_hi;   // 指簇数量区间（手部上半区分桶统计）
+    float spread_lo, spread_hi;     // 指簇横向散布 0~1（摇滚 = 两簇远隔，枪指 = 两簇相邻）
+    float compact_lo, compact_hi;   // 关键点紧凑度 0~1（握拳时全部聚在掌心，值高）
+};
+
+/// 手势匹配结果（cx/cy 为手部质心的像素坐标，由调用方归一化后映射到画布）
+struct gesture_result {
+    bool matched = false;
+    const char* name = "";          // 手势名（中文）
+    const char* name_en = "";       // 手势名（英文，预览标注用）
+    const char* effect = "";
+    formation_mode mode = formation_mode::LOTUS;
+    float score = 0.0f;
+    cv::Rect box;                   // 手部包围框（像素，预览标注用）
+    float cx = 0.0f, cy = 0.0f;     // 手部质心（像素）
+};
+
+/// 模糊隶属度：v 落在 [lo,hi] 内为 1，越界按 fall 线性衰减到 0
+inline float fuzzy_band(float v, float lo, float hi, float fall) {
+    if (v >= lo && v <= hi) return 1.0f;
+    float d = v < lo ? lo - v : v - hi;
+    return std::max(0.0f, 1.0f - d / fall);
+}
+
+/// 规则检索引擎。ORB 特征点存在大量背景噪声，处理顺序：
+///   1) 响应值过滤（仅保留强特征点，剔除背景残余）；
+///   2) 粗网格密度聚类圈出手部区域（手部特征点远密于背景残余）；
+///   3) 种子邻域收集手部点集，提取指簇数 / 散布 / 紧凑度特征；
+///   4) 对规则表做模糊打分，取最高分且过阈值者；
+///   5) 滞回：连续多帧一致才提交，短时丢失保持上次结果（消除抖动）。
+struct gesture_rule_engine {
+    std::vector<gesture_rule> rules = {
+        {"握拳",  "Fist",  "剑盾护体", formation_mode::SHIELD, 0, 1, 0.00f, 0.30f, 0.70f, 1.01f},
+        {"摇滚",  "Rock",  "大庚剑阵", formation_mode::DAGENG, 2, 2, 0.55f, 1.01f, 0.00f, 0.65f},
+        {"枪/指", "Gun",   "游龙随行", formation_mode::DRAGON, 1, 2, 0.00f, 0.45f, 0.00f, 0.65f},
+        {"剑指",  "Sword", "游龙随行", formation_mode::DRAGON, 1, 2, 0.00f, 0.45f, 0.00f, 0.65f},
+        {"张掌",  "Palm",  "莲花现世", formation_mode::LOTUS,  4, 6, 0.30f, 1.01f, 0.00f, 0.65f},
+    };
+
+    // 滞回状态：连续 stable_need 帧同一手势才提交；连续 miss_need 帧无匹配才清除
+    static constexpr int stable_need = 5;
+    static constexpr int miss_need   = 20;
+    const gesture_rule* pending = nullptr;    // 候选手势（待稳定）
+    const gesture_rule* committed = nullptr;  // 已提交手势（丢失时短暂保持）
+    int stable_cnt = 0;
+    int miss_cnt = 0;
+    cv::Rect last_box;                        // 最近一次提交的手部框/质心（丢失保持期复用）
+    float last_cx = 0.0f, last_cy = 0.0f;
+
+    gesture_result match(const std::vector<cv::KeyPoint>& kps) {
+        gesture_result res;
+        if (kps.size() < 12) { miss(); return hold(res); }
+
+        // 1) 背景噪声抑制：仅保留响应值不低于中位数 0.8 倍的强特征点
+        std::vector<float> resp;
+        resp.reserve(kps.size());
+        for (auto& k : kps) resp.push_back(k.response);
+        auto mid = resp.begin() + static_cast<std::ptrdiff_t>(resp.size() / 2);
+        std::nth_element(resp.begin(), mid, resp.end());
+        float thr = *mid * 0.8f;
+        std::vector<cv::KeyPoint> strong;
+        strong.reserve(kps.size());
+        for (auto& k : kps)
+            if (k.response >= thr) strong.push_back(k);
+        if (strong.size() < 10) { miss(); return hold(res); }
+
+        // 2) 粗网格密度聚类：取最密格子做手掌种子（模糊匹配 —— 不要求精确位置）
+        cv::Point2f mn(1e9f, 1e9f), mx(-1e9f, -1e9f);
+        for (auto& k : strong) {
+            mn.x = std::min(mn.x, k.pt.x); mn.y = std::min(mn.y, k.pt.y);
+            mx.x = std::max(mx.x, k.pt.x); mx.y = std::max(mx.y, k.pt.y);
+        }
+        float cell = std::max(24.0f, std::max(mx.x - mn.x, mx.y - mn.y) / 10.0f);
+        std::map<std::pair<int, int>, std::vector<const cv::KeyPoint*>> grid;
+        for (auto& k : strong)
+            grid[{int(k.pt.x / cell), int(k.pt.y / cell)}].push_back(&k);
+        size_t best_n = 0;
+        cv::Point2f seed(0, 0);
+        for (auto& kv : grid) {
+            if (kv.second.size() > best_n) {
+                best_n = kv.second.size();
+                cv::Point2f s(0, 0);
+                for (auto* p : kv.second) s += p->pt;
+                seed = s * (1.0f / static_cast<float>(kv.second.size()));
+            }
+        }
+
+        // 3) 种子邻域（半径 1.6*cell）→ 手部点集；远处稀疏点视为背景残余丢弃
+        float R = cell * 1.6f, R2 = R * R;
+        std::vector<cv::Point2f> hp;
+        hp.reserve(strong.size());
+        for (auto& k : strong)
+            if ((k.pt - seed).dot(k.pt - seed) <= R2) hp.push_back(k.pt);
+        if (hp.size() < 8) { miss(); return hold(res); }
+
+        // 4) 手部包围框、质心、紧凑度（掌心 0.6 内框占比：握拳高、张掌低）
+        cv::Point2f bmn(1e9f, 1e9f), bmx(-1e9f, -1e9f), cen(0, 0);
+        for (auto& p : hp) {
+            bmn.x = std::min(bmn.x, p.x); bmn.y = std::min(bmn.y, p.y);
+            bmx.x = std::max(bmx.x, p.x); bmx.y = std::max(bmx.y, p.y);
+            cen += p;
+        }
+        cen *= 1.0f / static_cast<float>(hp.size());
+        float bw = std::max(1.0f, bmx.x - bmn.x), bh = std::max(1.0f, bmx.y - bmn.y);
+        int inner = 0;
+        for (auto& p : hp)
+            if (std::fabs(p.x - cen.x) <= bw * 0.3f && std::fabs(p.y - cen.y) <= bh * 0.3f) ++inner;
+        float compact = static_cast<float>(inner) / static_cast<float>(hp.size());
+
+        // 5) 指簇特征：手部上半区（指尖区域）按横向 8 桶统计有效簇数与散布
+        constexpr int kBins = 8;
+        int bins[kBins] = {0};
+        float split_y = bmn.y + bh * 0.45f;
+        for (auto& p : hp) {
+            if (p.y > split_y) continue;
+            int b = std::clamp(int((p.x - bmn.x) / bw * kBins), 0, kBins - 1);
+            ++bins[b];
+        }
+        int bin_thr = std::max(2, int(hp.size() * 0.10f));
+        int fingers = 0, first = -1, last = -1;
+        for (int b = 0; b < kBins; ++b) {
+            if (bins[b] >= bin_thr) {
+                ++fingers;
+                if (first < 0) first = b;
+                last = b;
+            }
+        }
+        float spread = fingers > 0
+            ? static_cast<float>(last - first + 1) / kBins : 0.0f;
+
+        // 6) 规则检索：模糊打分，取最高分（指簇 50% + 散布 25% + 紧凑度 25%）
+        const gesture_rule* br = nullptr;
+        float best_s = 0.0f;
+        for (auto& r : rules) {
+            float s = fuzzy_band(float(fingers), float(r.fingers_lo), float(r.fingers_hi), 1.0f) * 0.5f
+                    + fuzzy_band(spread, r.spread_lo, r.spread_hi, 0.3f) * 0.25f
+                    + fuzzy_band(compact, r.compact_lo, r.compact_hi, 0.3f) * 0.25f;
+            if (s > best_s) { best_s = s; br = &r; }
+        }
+        if (!br || best_s < 0.55f) { miss(); return hold(res); }
+
+        // 7) 滞回判定：连续 stable_need 帧一致才提交，消除单帧误识别
+        if (pending == br) {
+            if (stable_cnt < 1000) ++stable_cnt;
+        } else {
+            pending = br;
+            stable_cnt = 1;
+        }
+        miss_cnt = 0;
+        if (stable_cnt >= stable_need) committed = br;
+        if (committed != br) return res;   // 尚未稳定，不判定（box 留空不标注）
+
+        res.matched = true;
+        res.name = br->name;
+        res.name_en = br->name_en;
+        res.effect = br->effect;
+        res.mode = br->mode;
+        res.score = best_s;
+        res.box = cv::Rect(int(bmn.x), int(bmn.y), int(bw), int(bh));
+        res.cx = cen.x;
+        res.cy = cen.y;
+        last_box = res.box; last_cx = cen.x; last_cy = cen.y;
+        return res;
+    }
+
+    /// 无匹配时的滞回保持：短时丢失沿用上次提交结果，超过 miss_need 帧才清除
+    gesture_result hold(gesture_result res) {
+        if (committed && miss_cnt <= miss_need) {
+            res.matched = true;
+            res.name = committed->name;
+            res.name_en = committed->name_en;
+            res.effect = committed->effect;
+            res.mode = committed->mode;
+            res.box = last_box;
+            res.cx = last_cx;
+            res.cy = last_cy;
+        }
+        return res;
+    }
+    void miss() { ++miss_cnt; if (miss_cnt > miss_need) { pending = nullptr; committed = nullptr; stable_cnt = 0; } }
+
+    /// 预览标注：手部包围框 + 英文手势名（cv::putText 不支持中文）
+    static void annotate(cv::Mat& img, const gesture_result& g) {
+        if (g.box.area() <= 0) return;
+        cv::rectangle(img, g.box, g.matched ? cv::Scalar(0, 255, 255) : cv::Scalar(0, 160, 255), 2);
+        std::string tag = std::string(g.name_en) + (g.matched ? " : " : " ? ");
+        if (g.matched) tag += std::to_string(int(g.score * 100));
+        cv::putText(img, tag, cv::Point(g.box.x, std::max(14, g.box.y - 6)),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.55,
+                    g.matched ? cv::Scalar(0, 255, 255) : cv::Scalar(0, 160, 255), 1);
+    }
+};
+
+} // namespace
 // ============================================================================
 // 原文件私有的 sw_framebuffer 已提炼为公共组件 ui::sw_framebuffer
 // （include/UI/Window/control/sw_framebuffer.h，内置 canvas 控件的模式 B
@@ -595,12 +802,21 @@ public:
 
     // ===== 供原生控件回调的公共接口 =====
     formation_mode current_mode() const {
+        if (m_gesture_active) return m_gesture_mode;   // 手势挂载时优先于鼠标
         if (m_right) return formation_mode::DAGENG;
         if (m_left)  return formation_mode::SHIELD;
         if (m_middle) return formation_mode::DRAGON;
         return formation_mode::LOTUS;
     }
-    bool is_tracking() const { return m_mouse_inside; }
+    bool is_tracking() const { return m_gesture_active || m_mouse_inside; }
+
+    // ===== 手势识别挂载态（规则检索引擎驱动，优先级高于鼠标）=====
+    void set_gesture_active(bool on) { m_gesture_active = on; }
+    bool gesture_active() const { return m_gesture_active; }
+    /// 手势对应剑阵模式（规则检索引擎每帧写入）
+    void set_gesture_mode(formation_mode m) { m_gesture_mode = m; }
+    /// 手部质心 → 画布指针位置（等价鼠标窗口坐标，由 main 归一化映射后写入）
+    void on_gesture_target(int x, int y) { m_gesture_x = x; m_gesture_y = y; }
 
     /// 剑数滑块（原生 slider on_change）→ 目标剑数
     void set_sword_target(int n) { m_sword_target = clampf(static_cast<float>(n), 50, 1200); }
@@ -657,12 +873,14 @@ public:
         m_cam.aspect = static_cast<float>(m_cam.vp_w) / static_cast<float>(m_cam.vp_h);
 
         formation_mode mode = current_mode();
-        bool tracking = m_mouse_inside;
+        bool tracking = m_gesture_active || m_mouse_inside;
 
-        // ---- 目标中心：鼠标 unproject 到 z=0 平面（等价手部关键点）----
+        // ---- 目标中心：指针（手势质心优先，其次鼠标）unproject 到 z=0 平面 ----
         if (tracking) {
-            float lx = static_cast<float>(m_mouse_x - m_content.x);
-            float ly = static_cast<float>(m_mouse_y - m_content.y);
+            int px = m_gesture_active ? m_gesture_x : m_mouse_x;
+            int py = m_gesture_active ? m_gesture_y : m_mouse_y;
+            float lx = static_cast<float>(px - m_content.x);
+            float ly = static_cast<float>(py - m_content.y);
             m_target = m_cam.unproject_to_z0(lx, ly);
             // 限制在合理范围，避免剑阵飞出天际
             m_target.x = clampf(m_target.x, -60.0f, 60.0f);
@@ -720,7 +938,7 @@ public:
         m_cam.aspect = static_cast<float>(w) / static_cast<float>(h);
 
         formation_mode mode = current_mode();
-        bool tracking = m_mouse_inside;
+        bool tracking = m_gesture_active || m_mouse_inside;
 
         draw_stars(fb);
         draw_spirits(fb);
@@ -958,6 +1176,11 @@ private:
 
     int m_mouse_x = 0, m_mouse_y = 0;
     bool m_mouse_inside = false;
+
+    // 手势识别挂载态（规则检索引擎驱动；挂载时优先于鼠标输入）
+    bool m_gesture_active = false;
+    formation_mode m_gesture_mode = formation_mode::LOTUS;
+    int m_gesture_x = 0, m_gesture_y = 0;
     bool m_left = false, m_middle = false, m_right = false;
     bool m_rainbow_mode = false;  // 炫彩剑阵模式
 
@@ -1214,10 +1437,30 @@ int main(int argc, char* argv[]) {
     cam_refresh_btn->set_text_color(color::from_hex(0xAABBCC));
     cam_refresh_btn->set_visible(false);
 
+    // 「挂载手势识别」按钮：与「摄像机」并排（其右侧），初次打开相机后
+    // 才显示。挂载后复用现有相机逻辑（只允许一个相机实例：cam 为单实例，
+    // 已打开则直接挂载，否则级联用户上次打开的相机设备），在主循环
+    // ORB 检测之后插入规则检索引擎驱动剑阵；再次点击卸载
+    control::button* gesture_btn = sc.add_control_model<control::button>();
+    gesture_btn->set_text("挂载手势识别");
+    gesture_btn->set_font_size(13);
+    gesture_btn->set_normal_bg(color::from_hex(0x1A2E1A));
+    gesture_btn->set_hover_bg(color::from_hex(0x2A442A));
+    gesture_btn->set_press_bg(color::from_hex(0x152815));
+    gesture_btn->set_border_color(color::from_hex(0x446644));
+    gesture_btn->set_border_width(1);
+    gesture_btn->set_text_color(color::from_hex(0x88CC88));
+    gesture_btn->set_visible(false);   // 初次打开相机后才显示
+
     // 相机状态（主循环使用；采集在 RgbCamera 内部线程）
     std::unique_ptr<CV::RgbCamera> cam;
     int cam_index = -1;
     cv::Mat cam_frame_bgr, cam_frame_rgb;
+
+    // 手势识别状态：挂载开关 + 规则检索引擎实例 + 当前窗口尺寸（质心映射用）
+    bool gesture_mounted = false;
+    gesture_rule_engine gesture_engine;
+    int win_w = spec.width, win_h = spec.height;
 
     // 按扫描结果填充设备列表按钮（主线程调用，读 cam_devices 缓存）
     auto apply_cam_devices = [&cam_devices, &cam_devices_mtx, cam_dev_btns]() {
@@ -1280,32 +1523,41 @@ int main(int argc, char* argv[]) {
         start_cam_scan();
     });
 
+    // 打开指定相机（设备按钮与手势挂载共用的相机逻辑，保证任意时刻
+    // 只有一个相机实例：先停旧再开新）
+    auto open_camera = [&](int dev) -> bool {
+        if (cam) { cam->stop(); cam.reset(); }
+        cam = std::make_unique<CV::RgbCamera>();
+        if (!cam->init(dev, 30, false)) {
+            print(MES::_err, "<大庚剑阵> 摄像头 ", dev, " 打开失败");
+            cam.reset();
+            return false;
+        }
+        if (!cam->start()) {
+            print(MES::_err, "<大庚剑阵> 摄像头 ", dev, " 采集线程启动失败");
+            cam.reset();
+            return false;
+        }
+        cam_index = dev;
+        cam_view->set_title("摄像机 " + std::to_string(dev) + " 预览");
+        return true;
+    };
+
     // 设备按钮：打开对应相机并拉起预览弹窗
     for (size_t j = 0; j < cam_dev_btns.size(); ++j) {
-        cam_dev_btns[j]->on_click([&cam, &cam_index, &cam_devices, &cam_devices_mtx, cam_dev_btns,
-                                   cam_view, j]() {
+        cam_dev_btns[j]->on_click([&cam_devices, &cam_devices_mtx, cam_dev_btns,
+                                   cam_view, cam_refresh_btn, gesture_btn, open_camera, j]() {
             if (j >= cam_devices.size()) return;
             int dev;
             {
                 std::lock_guard<std::mutex> lk(cam_devices_mtx);
                 dev = cam_devices[j];
             }
-            if (cam) { cam->stop(); cam.reset(); }
-            cam = std::make_unique<CV::RgbCamera>();
-            if (!cam->init(dev, 30, false)) {
-                print(MES::_err, "<大庚剑阵> 摄像头 ", dev, " 打开失败");
-                cam.reset();
-                return;
-            }
-            if (!cam->start()) {
-                print(MES::_err, "<大庚剑阵> 摄像头 ", dev, " 采集线程启动失败");
-                cam.reset();
-                return;
-            }
-            cam_index = dev;
-            cam_view->set_title("摄像机 " + std::to_string(dev) + " 预览");
+            if (!open_camera(dev)) return;
             cam_view->set_visible(true);
-            for (auto* b : cam_dev_btns) b->set_visible(false);   // 收起设备列表
+            for (auto* b : cam_dev_btns) b->set_visible(false);   // 收起子目录
+            cam_refresh_btn->set_visible(false);
+            gesture_btn->set_visible(true);   // 初次打开相机后显示挂载手势识别
         });
     }
 
@@ -1314,15 +1566,46 @@ int main(int argc, char* argv[]) {
         if (cam) { cam->stop(); cam.reset(); }
     });
 
+    // 挂载手势识别按钮：复用现有相机逻辑（只允许一个相机）。
+    // 已有打开的相机 → 直接级联挂载；否则沿用用户上次打开的相机设备号
+    // （不默认 0），无历史则取扫描缓存第一个设备；再次点击卸载
+    // （相机保留，不影响预览）
+    gesture_btn->on_click([&]() {
+        if (gesture_mounted) {
+            gesture_mounted = false;
+            painter.set_gesture_active(false);
+            gesture_btn->set_text("挂载手势识别");
+            print(MES::_inf, "<大庚剑阵> 手势识别已卸载");
+            return;
+        }
+        if (!cam || !cam->is_running()) {
+            int dev = -1;
+            if (cam_index >= 0) {
+                dev = cam_index;                          // 级联用户上次打开的相机
+            } else {
+                std::lock_guard<std::mutex> lk(cam_devices_mtx);
+                if (!cam_devices.empty()) dev = cam_devices[0];
+            }
+            if (dev < 0 || !open_camera(dev)) {
+                print(MES::_war, "<大庚剑阵> 手势挂载失败：无可用相机，请先打开摄像机");
+                return;
+            }
+        }
+        gesture_mounted = true;
+        gesture_btn->set_text("卸载手势识别");
+        print(MES::_inf, "<大庚剑阵> 手势识别已挂载（相机 " + std::to_string(cam_index) +
+              "）：握拳→护盾 / 摇滚→大庚 / 枪指·剑指→游龙 / 张掌→莲花");
+    });
+
     // UI 命中谓词：指针落在任一原生控件上 → 左键不触发护盾阵
     painter.set_ui_hit_test([sword_slider, count_label, rainbow_btn, picker_btn, picker,
-                             cam_btn, cam_refresh_btn, cam_dev_btns, cam_view](int x, int y) {
+                             cam_btn, cam_refresh_btn, gesture_btn, cam_dev_btns, cam_view](int x, int y) {
         auto hit = [x, y](const control::control_base* c) {
             return c && c->is_visible() && c->hit_test(x, y);
         };
         if (hit(sword_slider) || hit(count_label) || hit(rainbow_btn) ||
             hit(picker_btn) || hit(picker) || hit(cam_btn) ||
-            hit(cam_refresh_btn) || hit(cam_view)) {
+            hit(cam_refresh_btn) || hit(gesture_btn) || hit(cam_view)) {
             return true;
         }
         for (auto* b : cam_dev_btns) {
@@ -1343,9 +1626,11 @@ int main(int argc, char* argv[]) {
         count_label->set_bounds(rect(w - 230, bottom - 80, 200, 20));
         rainbow_btn->set_bounds(rect(14, bottom - 50, 100, 32));
         picker_btn->set_bounds(rect(14, bottom - 90, 100, 32));
-        // 摄像机：按钮在提示文字下方，「刷新」同行右侧，设备列表纵向展开，预览弹窗居中偏上
+        // 摄像机：按钮在提示文字下方，「刷新」同行右侧，「挂载手势识别」
+        // 再右（初次打开相机后显示）；设备列表纵向展开，预览弹窗居中偏上
         cam_btn->set_bounds(rect(14, titlebar_h + 64, 100, 32));
         cam_refresh_btn->set_bounds(rect(120, titlebar_h + 64, 60, 32));
+        gesture_btn->set_bounds(rect(186, titlebar_h + 64, 130, 32));
         for (size_t j = 0; j < cam_dev_btns.size(); ++j) {
             cam_dev_btns[j]->set_bounds(rect(14, titlebar_h + 100 + static_cast<int>(j) * 36, 140, 32));
         }
@@ -1359,7 +1644,11 @@ int main(int argc, char* argv[]) {
     layout_hud(spec.width, spec.height);
 
     // 窗口 resize 跟随：画布视口 = 标题栏之下可用区域 + HUD 重排
-    sc.add_declarative_relayout(&painter, [cv, layout_hud, titlebar_h](int w, int h) {
+    // （同步记录当前窗口尺寸，供手势质心 → 画布坐标映射使用）
+    sc.add_declarative_relayout(&painter, [cv, layout_hud, titlebar_h,
+                                           &win_w, &win_h](int w, int h) {
+        win_w = w;
+        win_h = h;
         ui::rect vr(0, titlebar_h, w, std::max(1, h - titlebar_h));
         if (cv) cv->set_bounds(vr);
         layout_hud(w, h);
@@ -1435,17 +1724,49 @@ int main(int argc, char* argv[]) {
             mode_label->set_text(mode_hint(mode));
         }
 
-        // 摄像头实时预览：弹窗可见且采集运行时，取最新帧 → ORB 特征检测 → 画关键点 → RGB 显示
-        if (cam_view->is_visible() && cam && cam->is_running()) {
-            if (cam->get_color_image(cam_frame_bgr) && !cam_frame_bgr.empty()) {
-                // ORB 特征检测
-                auto orb_result = CV::algo::orb_detect_and_compute(cam_frame_bgr);
-                cv::Mat display = cam_frame_bgr.clone();
-                if (orb_result.ok() && orb_result.value().detected_count > 0) {
-                    cv::drawKeypoints(cam_frame_bgr, orb_result.value().key_points, display,
-                                      cv::Scalar(0, 255, 0),
-                                      cv::DrawMatchesFlags::DRAW_RICH_KEYPOINTS);
+        // 摄像头帧处理：复用现有采集逻辑 —— 取最新帧 → ORB 特征检测。
+        // 挂载手势识别时在 ORB 之后插入规则检索引擎（手势 → 剑阵模式 +
+        // 手部质心 → 剑阵目标）；预览窗口可见时才做关键点绘制与 RGB 上屏，
+        // 二者共用同一次帧获取与 ORB 计算，互不冲突。
+        // 节流：按相机帧率（~30fps）处理，避免主循环全速空跑 ORB 打满 CPU
+        static auto last_cam_proc = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
+        auto cam_now = std::chrono::steady_clock::now();
+        bool cam_due = cam_now - last_cam_proc >= std::chrono::milliseconds(33);
+        if (!cam || !cam->is_running()) {
+            // 相机停止（如预览窗口被关闭）→ 立即交还控制权给鼠标
+            painter.set_gesture_active(false);
+        } else if (cam_due &&
+                   cam->get_color_image(cam_frame_bgr) && !cam_frame_bgr.empty()) {
+            last_cam_proc = cam_now;
+            // ORB 特征检测（预览显示与手势引擎共用）
+            auto orb_result = CV::algo::orb_detect_and_compute(cam_frame_bgr);
+            cv::Mat display = cam_frame_bgr.clone();
+            if (orb_result.ok() && orb_result.value().detected_count > 0) {
+                cv::drawKeypoints(cam_frame_bgr, orb_result.value().key_points, display,
+                                  cv::Scalar(0, 255, 0),
+                                  cv::DrawMatchesFlags::DRAW_RICH_KEYPOINTS);
+            }
+            if (gesture_mounted) {
+                // ORB 之后插入规则检索引擎：关键点分布 → 手势模糊匹配
+                auto gr = gesture_engine.match(
+                    orb_result.ok() ? orb_result.value().key_points
+                                    : std::vector<cv::KeyPoint>{});
+                gesture_engine.annotate(display, gr);
+                if (gr.matched) {
+                    // 手部质心（像素）→ 归一化 → 窗口坐标（标题栏之下画布区）
+                    painter.set_gesture_mode(gr.mode);
+                    painter.on_gesture_target(
+                        static_cast<int>(gr.cx / std::max(1, cam_frame_bgr.cols) * win_w),
+                        titlebar_h + static_cast<int>(
+                            gr.cy / std::max(1, cam_frame_bgr.rows) * (win_h - titlebar_h)));
+                    painter.set_gesture_active(true);
+                } else {
+                    painter.set_gesture_active(false);
                 }
+            } else {
+                painter.set_gesture_active(false);
+            }
+            if (cam_view->is_visible()) {
                 cv::cvtColor(display, cam_frame_rgb, cv::COLOR_BGR2RGB);
                 cam_view->set_image_rgb(cam_frame_rgb.data,
                                         cam_frame_rgb.cols, cam_frame_rgb.rows);

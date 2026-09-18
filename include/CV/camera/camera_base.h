@@ -68,12 +68,19 @@ public:
 
     /**
      * @brief 停止采集线程
-     * 
-     * 停止相机采集线程，释放相关资源。
+     *
+     * 停止相机采集线程，并等待采集循环真正退出后返回，
+     * 释放相关资源。
      */
     void stop() {
         if (!is_running()) return;
         m_running = false;
+        // 等待采集循环真正退出：stop 仅置标志，若调用方随即析构本对象，
+        // 采集线程仍可能访问悬空 this（UAF），导致后续相机异常退出/卡死。
+        // 采集循环按帧间隔轮询 m_running，此等待通常不超过一帧时间
+        while (m_loop_active.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 
     /**
@@ -149,6 +156,7 @@ protected:
      */
     void cap_ture_loop() {
         print(MES::_inf, "<CameraBase> 采集线程启动");
+        m_loop_active = true;   // 供 stop() 等待本循环退出（防 UAF）
         using clock = std::chrono::steady_clock;
         auto last_time = clock::now();
 
@@ -194,6 +202,7 @@ protected:
             last_time = clock::now();
         }
         print(MES::_inf, "<CameraBase> 采集线程退出");
+        m_loop_active = false;  // 最后清除：保证 stop() 返回时本对象仍有效
     }
 
     bool m_is_initialized = false;     ///< 相机是否初始化
@@ -201,6 +210,7 @@ protected:
     std::chrono::milliseconds m_frame_interval; ///< 帧间隔时间，用于控制帧率
 
     std::atomic<bool> m_running{false}; ///< 采集线程是否运行
+    std::atomic<bool> m_loop_active{false}; ///< 采集循环是否仍在执行（stop 等待用，防 UAF）
     std::atomic<bool> m_show_flag{false}; ///< 是否显示预览窗口
 
     cv::Mat m_color_image; ///< 彩色图像缓存

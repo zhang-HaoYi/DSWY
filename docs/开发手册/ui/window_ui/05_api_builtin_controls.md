@@ -1090,4 +1090,4 @@ ip->set_image_rgb(frame.data, w, h);           // RGB 3 通道（实时帧每帧
 ip->set_image_rgba(frame.data, w, h);          // RGBA 4 通道
 ```
 
-要点：设备获取同 canvas（`set_device` 显式注入优先，缺省 `font_manager`）；弹窗吞掉自身区域点击不穿透；仅隐藏不销毁，`set_visible(true)` 可复用。参考实现：`examples/大庚剑阵`（摄像机实时预览）。
+要点：设备获取同 canvas（`set_device` 显式注入优先，缺省 `font_manager`）；弹窗吞掉自身区域点击不穿透；仅隐藏不销毁，`set_visible(true)` 可复用。参考实现：`examples/大庚剑阵`（摄像机实时预览 + 挂载手势识别——手势引擎在 ORB 之后运行，与预览共用同一路帧获取与检测结果）。

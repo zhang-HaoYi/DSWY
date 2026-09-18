@@ -33,6 +33,10 @@ openai_client::openai_client(const openai_config& config)
 
     m_http = std::make_unique<llm_http_client>(base, config.timeout);
     m_http->set_retry(3, 1000);
+    // 设置认证头（Bearer token）
+    if (!config.api_key.empty()) {
+        m_http->set_default_header("Authorization", "Bearer " + config.api_key);
+    }
 }
 
 openai_client::~openai_client() = default;
