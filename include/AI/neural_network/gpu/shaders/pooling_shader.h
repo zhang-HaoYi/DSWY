@@ -162,6 +162,11 @@ void main() {
         // ⚠️ 可达性：本核的 Max 分支在生产链上**不可达**（生成方只有 AvgPool 走通用核；
         // `MaxPoolOperator::forward_gpu_impl` 只调 2x2 快路径，而 2x2 窗口恒有 4 个有效元素）
         // ⇒ 本修正属**对称修正、零用例覆盖**（见台账）。
+        // 〔**P4 补正（上面的可达性结论已作废，原文保留）**：P4 起 `MaxPoolOperator::forward_gpu_impl`
+        //  按配置分流（2x2/s=2/p=0 走快路径，**其余一律走本通用核**，`mode=0`），且门禁
+        //  `gpu_kernel_supported()` 放宽为恒真 ⇒ 本 Max 分支在生产链上**可达**（SPPF 的池化恒为
+        //  `(k, 1, k/2)`），并已由 `test_gpu_pooling_general` 的 Max 用例真跑覆盖（GL/DX12 各有一条
+        //  `padding >= kernel_size` 的零有效元素窗口用例）。〕
         float max_val = -3.4028235e+38;  // -FLT_MAX
         bool found = false;
 
@@ -545,6 +550,8 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         // 【P3-R / D 修复】零个有效元素 ⇒ `0.0f`（与 CPU 参考对齐），不是 `-FLT_MAX`；
         // `found` 用严格 `>`，与 CPU 的 `val > max_val`（初值 -FLT_MAX）同语义。
         // ⚠️ 与 GLSL 侧同：本核 Max 分支在生产链上**不可达**（生成方只有 AvgPool）⇒ 对称修正、零覆盖。
+        // 〔**P4 补正（上面的可达性结论已作废，原文保留）**：同上（GLSL 侧那段）——P4 起 MaxPool
+        //  非 2x2 配置走本核、门禁放宽为恒真 ⇒ 本 Max 分支可达，且 DX12 侧零有效元素窗口用例已真跑。〕
         float max_val = -3.4028235e+38;
         bool found = false;
         for (int kh = 0; kh < ks; kh++) {

@@ -40,6 +40,37 @@ bool extract_spatial_shape(const Tensor& t, size_t& h_out, size_t& w_out) {
     return false;
 }
 
+// 提取 **GPU 张量携带形状** 的单图高/宽，兼容 [N,C,H,W] 与 [C,H,W]
+//
+// ── A1（P4）：为什么必须在 GPU 核内部另开一条供源 ──
+// `MaxPoolOperator::forward_device` 的既有供源只有两条：本轮 CPU 输入（`in.has_cpu()` →
+// `extract_spatial_shape(in.cpu, ...)`）与 **自身上一轮** 的 `gpu_input_cache_`
+//（`gpu_input_cache_.shape()`）。后者是**上一轮**的产物：`gpu_input_cache_` 由
+// `GpuOperator::run_gpu_forward`（`gpu_operator.h:78`）在调用 `forward_gpu_impl`
+//（`:81`）**之前**才写入，冷实例首次调用时它还是空的 ⇒ 在「GPU→GPU 链、无 CPU 镜像」
+//（`ComputeInput::from_gpu`，SPPF/ 复合算子的分支链）上，H/W 恒为 0。
+// 而 `forward_gpu_impl(const GpuTensor& input)` 收到的 `input` **就是本轮输入张量**，
+// 且本仓 GPU 链上的产生方都会写 shape（`conv2d_operator.cpp` 的 `out.set_shape(...)`、
+// `silu_operator.cpp:123-124`、`batch_norm_operator.cpp:487`，并经
+// `GpuTensor::share_buffer()` 传递）⇒ 这里是唯一可靠的供源。
+// 与 `Conv2dOperator::forward_gpu_impl` 在 GPU 核内部自行推导几何的既有做法一致。
+// @return false：形状缺失或 rank 不受支持（调用方保留 `forward_device` 的既有供源）
+bool extract_spatial_shape(const gpu::GpuTensor& g, size_t& h_out, size_t& w_out) {
+    if (!g.has_shape()) return false;
+    const std::vector<size_t>& s = g.shape();
+    if (s.size() == 4) {
+        h_out = s[2];
+        w_out = s[3];
+        return true;
+    }
+    if (s.size() == 3) {
+        h_out = s[1];
+        w_out = s[2];
+        return true;
+    }
+    return false;
+}
+
 // 由输入单图 H/W 推导输出几何（与 CPU forward 同一公式：out = (in + 2p - k) / s + 1）
 //
 // 为什么单独抽一个助手：MaxPool / AvgPool 的 `forward_device` 都要在 GPU 链上补齐
@@ -571,16 +602,75 @@ mylib::result<void> MaxPoolOperator::deserialize(const std::string& data) {
     return mylib::result<void>::success();
 }
 
-// ── MaxPool GPU 前向快路径（仿激活算子样板）──
-// 结构上仅当 kernel=2x2、stride=2、无 padding 时才声明支持 GPU 核
+// ── MaxPool GPU 前向（P4：2x2 快路径 + 任意 (k,s,p) 通用核）──
+//
+// ── A3（P4）：门禁由 `k==2 && s==2 && p==0` 放宽为恒真 ──
+// 理由（三点，缺一不可）：
+//   ① A2 已让本算子对**任意** (kernel, stride, padding) 都有真 GPU 实现（2x2 走快路径、
+//      其余走通用核）⇒ 再按配置枚举门禁已无信息量（与 `AvgPoolOperator::gpu_kernel_supported`
+//      的同类实现对齐：它自始即 `return true`）。
+//   ② 退化输入（H/W 未知、输出几何非正）在 `forward_gpu_impl` 内被**显式拒绝**并返回 failure
+//      ⇒ 仍由 `forward_device` 回退 CPU，门禁放宽不会产出错值，只会多一次「尝试后回退」。
+//   ③ 旧门禁让 **SPPF 内部池化永远拿不到 GPU 核**：SPPF 固定按
+//      `(kernel_size, stride=1, padding=kernel_size/2)` 构造（`sppf_operator.cpp:156/160/164`），
+//      `stride==1` 对任何 kernel_size 都不满足 `s==2` ⇒ 1.14.17 那条「SPPF 整链 GPU 驻留前向」
+//      在生产链上恒静默回退 CPU（死代码，见 CONTEXT「待完成/已知问题」）。
+// ⚠️ 放宽门禁**不动** P3 的两处成果：`forward_device` 成功分支的 D3 缓存失效，以及
+// `backward_gpu_tensor` 的 I-1「驻留输出缓存同源」守卫（`bc*oh*ow` 换算在一般几何下已重新核对，
+// 见该守卫处注释）。
 bool MaxPoolOperator::gpu_kernel_supported() const {
-    return kernel_size_ == 2 && stride_ == 2 && padding_ == 0;
+    return true;
 }
 
-// GPU 核：2x2 Max 池化，输入已上传至 GPU 缓冲，输出保持在 GPU
+// GPU 核：输入已在 GPU 缓冲上，输出保持在 GPU（不下载）
+//
+// ── A1（P4）：形状供源解在本函数内部 ──
+// 契约：优先用**本轮输入张量自带**的 shape 解出 H/W（`extract_spatial_shape(const GpuTensor&)`），
+// 解不出时沿用 `forward_device` 已填的 `gpu_in_h_/gpu_in_w_`（保持 from_cpu 路径与 P3 的 D2 语义）。
+// 输出几何仍由 `derive_out_hw` 单点推导（公式与 CPU `forward` 逐字一致），并把结果写回
+// `out_h_/out_w_` —— 它们同时是反向核的 dispatch 组数（`bc*oh*ow`）与 bc 换算的输入。
 mylib::result<gpu::GpuTensor> MaxPoolOperator::forward_gpu_impl(
     const gpu::GpuTensor& input) {
-    return pool_forward_gpu_impl(input, gpu_in_h_, gpu_in_w_, 0u, "MaxPool");
+    // ① 输入 H/W：本轮张量自带的 shape 优先（GPU→GPU 链上唯一可靠供源，见上）
+    {
+        size_t h = 0, w = 0;
+        if (extract_spatial_shape(input, h, w)) {
+            gpu_in_h_ = h;
+            gpu_in_w_ = w;
+        }
+    }
+    // ② 输出几何（唯一实现在 derive_out_hw；失败/未知时不猜，直接交调用方回退 CPU）
+    derive_out_hw(gpu_in_h_, gpu_in_w_, kernel_size_, stride_, padding_, out_h_, out_w_);
+    if (gpu_in_h_ == 0 || gpu_in_w_ == 0 || out_h_ <= 0 || out_w_ <= 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "MaxPool GPU: 输入/输出几何未知或非法（回退 CPU）");
+    }
+
+    // ③ 输出 shape：供 GPU→GPU 链的后算子解析几何，也是
+    //    `SPPFOperator::sync_cpu_backward_cache_from_gpu` 重建 `Tensor(shape)` 的前提
+    //    （该处要求 `copy.has_shape()`，否则整条 sync 直接失败 ⇒ 回退反向不可用）
+    std::vector<size_t> out_shape;
+    if (input.has_shape() && input.shape().size() == 4) {
+        out_shape = {input.shape()[0], input.shape()[1],
+                     static_cast<size_t>(out_h_), static_cast<size_t>(out_w_)};
+    } else if (input.has_shape() && input.shape().size() == 3) {
+        out_shape = {input.shape()[0],
+                     static_cast<size_t>(out_h_), static_cast<size_t>(out_w_)};
+    }
+
+    // ── A2（P4）：2x2/stride=2/无 padding 走既有快路径；**其余配置走通用核**（mode=0=Max）──
+    // 通用核的零有效元素窗口（`padding >= kernel_size` 时必然出现）已在 P3-R/D 中与 CPU 对齐为
+    // `0.0f`（`k_pooling_general_glsl` / `k_pooling_general_hlsl` 的 `found` 标志）—— 当时该分支
+    // 是零覆盖死码，本轮起由下方 `test_gpu_pooling_general` 的 Max 用例真跑覆盖。
+    auto out = (kernel_size_ == 2 && stride_ == 2 && padding_ == 0)
+        ? pool_forward_gpu_impl(input, gpu_in_h_, gpu_in_w_, 0u, "MaxPool")
+        : pool_forward_general_gpu_impl(
+              input, gpu_in_h_, gpu_in_w_,
+              static_cast<size_t>(out_h_), static_cast<size_t>(out_w_),
+              kernel_size_, stride_, padding_, 0u);
+    if (out.ok() && !out_shape.empty()) out.value().set_shape(out_shape);
+    return out;
 }
 
 // 设备感知入口：优先 GPU 最少传输；GPU 不可用/形状不符/调度失败回退 CPU
@@ -702,6 +792,13 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
     // 本守卫只校验「y 的元素数是否等于本次几何下的 y 应有元素数」——2x2 快路径产出的 y
     // 元素数恒等于 `bc*out_h_fast*out_w_fast`，而 even 输入下它与 `bc*oh*ow` 同值
     //（`(in-2)/2+1 == in/2`）⇒ **对合法同源流程零误报**，只会拦下不同源的缓存对。
+    // 【P4 / A3 补正】门禁放宽后 y 还多了一个来源：**通用前向核**（任意 k/s/p）。它产出的
+    // y 元素数恒为 `bc*out_h_*out_w_`，而 `out_h_/out_w_` 正是 A1 在本轮 `forward_gpu_impl`
+    // 内由 `derive_out_hw` 写入、并被下方 `bc*oh*ow` 复用的同一对值 ⇒ 一般几何下本条守卫
+    // 依旧「对合法同源流程零误报」。`bc` 的推导 `in_elements/(in_h*in_w)` 在一般几何下同样
+    // 是**精确**除法：`element_count` 恒为形状之积，而 `in_h/in_w` 取自同一形状的最后两维 ⇒
+    // 商恰为 B*C（形状与元素数不自洽时商被截断，但那种输入会先被 `bc == 0` 或
+    // `input.element_count() % in_spatial != 0` 的守卫拦下）。
     // 不可达时的处置方向是**回退 CPU 反向**（`unavailable` = 本层 GPU 路径不可用），
     // 与相邻两条「缺前向 GPU 缓存」守卫同码，便于调用方统一判据。
     // 与 AvgPool 的**语义不对称**（已核实）：AvgPool 的反向核只绑 [0]=dy、[1]=dx，

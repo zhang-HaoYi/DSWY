@@ -353,6 +353,33 @@ mylib::result<gpu::ComputeOutput> SPPFOperator::forward_device(
             mylib::error_code::unavailable, "SPPF GPU 路径不可用");
     }
 
+    // ── A4（P4）：每轮 GPU 前向入口**无条件**失效本层 CPU 反向缓存（「契约 C1」）──
+    // 与 `C2fOperator::forward_device` 的同名处置逐字同型（见 c2f_operator.cpp 的
+    // 「契约（C1）」段）：`cached_x0_..x3_` 只在 CPU forward 与 sync 末尾赋值、**从不清理**，
+    // 而 `sync_cpu_backward_cache_from_gpu` 以 `if (cached_x0_.size() > 0) return true;` 早退
+    // ⇒ 若不在入口清空，该早退就退化为**一次性闩锁**：第 2 个 batch 起 sync 变 no-op，
+    // 而叶子算子（conv2d/silu）的 GPU 前向每轮都会主动清空自身 CPU 反向缓存
+    //（`conv2d_operator.cpp` 的 GPU 成功分支 / `silu_operator.cpp:164-168`）⇒ 回退 CPU backward
+    // 读到**空叶子缓存**（SiluOperator::backward 报「缺少前向缓存」）⇒ 整层反向失败。
+    // 放进入口后，sync 的早退**只能命中两种情形**：① 本轮前向走的就是 CPU 路径
+    //（此时 `forward(in.cpu)` 刚填好本层与叶子的 CPU 缓存，确实无需取回）；② 本轮 sync
+    // 已成功重建过（重复调用幂等）。
+    // ⚠️ ①的调用方语境（实测核对 `dag_trainer.cpp:706-722`）：sync 只在「GPU backward 失败 →
+    // 回退精确 CPU backward」之前被调用，其唯一条件是 `use_gpu && op->supports_gpu()`
+    //（**不**校验「本轮前向是否走的 GPU」）⇒ 本轮 `forward_device` 失败后回退 CPU `forward()`
+    // 的节点同样会走到这里，正是①。
+    // ⚠️ **行为迁移（有意）**：若本轮 GPU 前向在入口失效**之后**失败（如 mp1 失败），则缓存为空、
+    // `gpu_forward_valid_` 为假 ⇒ sync 返回 false ⇒ `dag_trainer.cpp:712-719` 打印 `_war` 并
+    // **跳过该算子整个反向**（响亮丢弃）。A4 之前该情形会拿到**上一轮**的缓存并静默用陈旧分支
+    // 求导（静默错值）⇒ 方向正确，但属行为迁移，日志判读须区分「静默丢梯度」与「静默错值」。
+    // `gpu_forward_valid_` 一并复位：否则失败的本轮会留着上轮的「有效」标记，
+    // 让 sync 去下载**上一轮**的分支缓冲（陈旧梯度）。
+    cached_x0_ = Tensor();
+    cached_x1_ = Tensor();
+    cached_x2_ = Tensor();
+    cached_x3_ = Tensor();
+    gpu_forward_valid_ = false;
+
     // 设备一致性 + 最少传输：将目标设备下发给子算子（后层自管理传输）
     auto push_device = [this](OperatorBase* sub) {
         if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub)) {
@@ -419,7 +446,12 @@ mylib::result<gpu::ComputeOutput> SPPFOperator::forward_device(
 // ==============================================================================
 
 bool SPPFOperator::sync_cpu_backward_cache_from_gpu() {
-    // CPU 反向缓存已就绪（CPU 前向）→ 无需取回
+    // CPU 反向缓存已就绪（CPU 前向，或本轮已重建）→ 无需取回
+    // ⚠️ 本早退**不是一次性闩锁**：`forward_device` 每轮入口已无条件清空 cached_x0_..x3_
+    //（A4），故只要本轮前向走的是 GPU，就必然走到下面的完整重建。
+    // 实测（P4 探针，临时打印后已还原）：关掉 GPU 上下文、再对一个**已做 CPU forward** 的
+    // 实例调用本函数 ⇒ 返回 true。而越过本早退后第一道检查就是 `!ctx.available()`（下行）⇒
+    // 返回 true 只可能来自本早退 ⇒ 该早退确实覆盖「本轮走 CPU」这一情形（而不是靠下载成功）。
     if (cached_x0_.size() > 0) return true;
     if (!gpu_forward_valid_ || !gpu_x0_.has_gpu() || !gpu_x1_.has_gpu() ||
         !gpu_x2_.has_gpu() || !gpu_x3_.has_gpu()) {
@@ -449,6 +481,35 @@ bool SPPFOperator::sync_cpu_backward_cache_from_gpu() {
         if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
             if (!gop->sync_cpu_backward_cache_from_gpu()) return false;
         }
+    }
+
+    // ── A4（P4）：三段池化的 **argmax 索引** 必须由 CPU 重放重建 ──
+    // 机理：P3 的 D3 语义规定 `MaxPoolOperator` 的 GPU 前向清空 `cached_max_indices_`，
+    // 且其 `sync_cpu_backward_cache_from_gpu()` **只取回输入镜像、不产索引**（GPU 缓冲无法
+    // 反推 argmax；该 override 的既有契约就是让「GPU 前向 → CPU 反向」在 MaxPool 上**响亮失败**，
+    // 并已被 `test_gpu_pooling_backward.cpp` 的 `maxpool_gpu_forward_cpu_backward_fails_loudly`
+    // 钉住）。但 SPPF 的 CPU backward **必然**经 `mp3/mp2/mp1_->backward(...)`
+    //（见上方 `backward()` 步骤 3/4/5）⇒ 索引为空则整层反向失败（甚至静默丢梯度）。
+    // 处置：在**刚下载回来的分支输入**上重放一次池化 CPU forward（同一「窗口内取首个严格更大者」
+    // 语义、只依赖 x），由它重建 `cached_input_` + `cached_max_indices_` + `out_h_/out_w_`。
+    // 输入来源与被重放的算子是配套的：mp1←x0、mp2←x1、mp3←x2（与 forward 的分支拓扑一致）。
+    // 代价与触发面：只在「本轮前向走了 GPU → 回退 CPU 反向」这一条链上（`sync` 只在
+    // `dag_trainer.cpp:706-722` 的「GPU backward 失败 → 精确 CPU backward」之前被调用）。
+    // ⚠️ **P4 起这条链在生产链上是「每轮都走」**（A1–A3 让 SPPF 的前向真的落在 GPU 上，而
+    // SPPF 不实现 `backward_gpu_tensor` ⇒ 反向必然回退 CPU）。实测证据：`test_gpu_cpu_benchmark`
+    //（GL）与 `_dx12` 的日志每轮都出现 `算子=sppf 类别=backward_once: run_gpu_backward 失败 →
+    // 精确 CPU backward`（计数 1→2→4→8→16，本仓按 2 的幂次提示）。故本重放**不是**「罕见回退
+    // 分支」，而是训练热路径的一部分：三次**小尺寸**池化重放（8×8×8 输入 → 4×4 → 2×2），
+    // 量级远小于一次整链 CPU 前向（同轮次还要做 4 次分支下载 + 叶子算子的 sync）。
+    auto rebuild_argmax = [](const std::shared_ptr<OperatorBase>& mp, const Tensor& x) -> bool {
+        auto* pool = dynamic_cast<MaxPoolOperator*>(mp.get());
+        if (pool == nullptr) return false;   // SPPF 自建，恒为 MaxPoolOperator；防御式判定
+        return pool->forward(x).ok();
+    };
+    if (!rebuild_argmax(mp1_, cached_x0_) ||
+        !rebuild_argmax(mp2_, cached_x1_) ||
+        !rebuild_argmax(mp3_, cached_x2_)) {
+        return false;
     }
     return true;
 }

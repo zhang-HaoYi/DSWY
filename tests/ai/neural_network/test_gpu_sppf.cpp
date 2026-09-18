@@ -330,7 +330,7 @@ DEBUG_TEST_F(gpu_sppf_fixture, sppf_two_rounds_sync_keeps_backward_valid) {
                   << rr.bwd_n << " max_abs=" << rr.max_abs << " 非有限元素=" << rr.n_nonfinite
                   << " 与 CPU 参考 max_diff=" << rr.vs_ref.max_diff << std::endl;
         DEBUG_EXPECT_EQ(rr.n_nonfinite, static_cast<size_t>(0));
-        DEBUG_EXPECT_GT(rr.max_abs, 0.0f);                        // 防全零假绿
+        DEBUG_EXPECT_TRUE(rr.max_abs > 0.0f);                     // 防全零假绿（P4：改用布尔断言，禁用盲断言宏）
         DEBUG_EXPECT_TRUE(rr.vs_ref.max_diff < k_diff_threshold);  // 每轮都必须数值达标
     }
 }
@@ -371,6 +371,11 @@ DEBUG_TEST_F(gpu_sppf_dx12_fixture, sppf_dx12_two_rounds_sync_keeps_backward_val
                       << std::endl;
             return;
         }
+        // 布尔签名（A5 补）：必须确认是**真 GPU 驻留前向**，而不是「帧内某个子算子静默降级」。
+        // 与 GL 用例同型；本用例此前只断言 fwd_ok（若哪天 SPPF 长出 CPU 回退分支，fwd_ok 仍为真
+        // ⇒ 该用例会变成「CPU 对 CPU」的真空绿）。
+        DEBUG_EXPECT_TRUE(rr.fwd_has_gpu);
+        if (!rr.fwd_has_gpu) return;
         DEBUG_EXPECT_TRUE(rr.sync_ok);
         if (!rr.sync_ok) {
             std::cout << "[SPPF 两轮/DX12] 第" << round << "轮 " << rr.sync_message << std::endl;
@@ -387,7 +392,7 @@ DEBUG_TEST_F(gpu_sppf_dx12_fixture, sppf_dx12_two_rounds_sync_keeps_backward_val
         std::cout << "[SPPF 两轮/DX12] 第" << round << "轮 CPU backward 成功: grad_input n="
                   << rr.bwd_n << " max_abs=" << rr.max_abs
                   << " 与 CPU 参考 max_diff=" << rr.vs_ref.max_diff << std::endl;
-        DEBUG_EXPECT_GT(rr.max_abs, 0.0f);
+        DEBUG_EXPECT_TRUE(rr.max_abs > 0.0f);
         DEBUG_EXPECT_TRUE(rr.vs_ref.max_diff < k_diff_threshold);
     }
 }
