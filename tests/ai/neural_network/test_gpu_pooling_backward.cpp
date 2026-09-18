@@ -65,19 +65,48 @@ protected:
         if (!ext_probed) {
             ext_probed = true;
             auto& gm = rhi::opengl::glew_manager::get_instance();
-            std::cout << "[GL 扩展探针] GL_EXT_shader_atomic_float="
-                      << (gm.is_extension_supported("GL_EXT_shader_atomic_float") ? "yes" : "no")
-                      << ", GL_NV_shader_atomic_float="
-                      << (gm.is_extension_supported("GL_NV_shader_atomic_float") ? "yes" : "no")
-                      << ", GL_NV_shader_atomic_float64="
-                      << (gm.is_extension_supported("GL_NV_shader_atomic_float64") ? "yes" : "no")
-                      << std::endl;
+            // ⚠️ P3-R（A4）：本探针必须在**已建立 GL 上下文**时才执行。
+            // `glewIsSupported` 在 GLEW 未初始化时对任何扩展名都返回 GL_FALSE ⇒ 打印出的
+            // 「no/no/no」**不是证据**（分不清「该驱动不提供」与「压根没有上下文」）。
+            // 故先查 `is_initialized()`；未就绪时明确打印「未探测」，避免输出被误读为能力结论。
+            if (gm.is_initialized()) {
+                std::cout << "[GL 扩展探针] GL_EXT_shader_atomic_float="
+                          << (gm.is_extension_supported("GL_EXT_shader_atomic_float") ? "yes" : "no")
+                          << ", GL_NV_shader_atomic_float="
+                          << (gm.is_extension_supported("GL_NV_shader_atomic_float") ? "yes" : "no")
+                          << ", GL_NV_shader_atomic_float64="
+                          << (gm.is_extension_supported("GL_NV_shader_atomic_float64") ? "yes" : "no")
+                          << std::endl;
+            } else {
+                std::cout << "[GL 扩展探针] 未探测（GLEW 未初始化 / 无 GL 上下文）——"
+                             "本次输出**不构成**扩展能力证据" << std::endl;
+            }
         }
     }
     void tear_down() override {
         compute::compute_context::instance().shutdown();
     }
 };
+
+// DX12 夹具（P3-R 新增）：D 的 HLSL 通用前向核修正需要真机 DX12 覆盖
+//（本机 DX12 可用：NVIDIA GeForce RTX 5060 Laptop GPU，见测试 stdout 的 `<DX12_Context>` 日志）
+class gpu_pooling_backward_dx12_fixture : public debug::test::test_fixture {
+protected:
+    void set_up() override {
+        compute::compute_context::instance().initialize(rhi::backend_type::directx12);
+    }
+    void tear_down() override {
+        compute::compute_context::instance().shutdown();
+    }
+};
+
+// 把 CPU Tensor 上传为 GpuTensor（保留形状）
+static bool to_gpu_tensor(compute::compute_context& ctx, gpu::GpuTensor& out, const Tensor& t) {
+    if (!ctx.allocate_gpu_tensor(out, t.size(), LayoutKind::image)) return false;
+    out.set_host(t.values(), LayoutKind::image);
+    if (t.ndim() > 0) out.set_shape(t.shape());
+    return ctx.upload_to_gpu(out);
+}
 
 // ==============================================================================
 // 通用 backward 对拍辅助
@@ -335,8 +364,13 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_gpu_forward_cpu_backward_fail
     // 真 GPU 前向（非静默 CPU 回退）——否则本用例就退化成「CPU 反向本来能跑」
     DEBUG_EXPECT_TRUE(fwd.value().has_gpu());
 
-    // 取回 CPU 输入缓存（这是 DAG 训练器「GPU 反向失败 → 回退 CPU 反向」的必经一步）
-    DEBUG_EXPECT_TRUE(op.sync_cpu_backward_cache_from_gpu());
+    // 取回 CPU 输入缓存（这是 DAG 训练器「GPU 反向失败 → 回退 CPU 反向」的必经一步）。
+    // ⚠️ P3-R（A3）：这里**不断言** `sync_cpu_backward_cache_from_gpu()` 的返回值 ——
+    // 该函数三条路径全部直接 `return true`、且忽略 `download_from_gpu` 的返回值
+    //（`pooling_operator.cpp` MaxPool/AvgPool 两处 + `gpu_operator.h:99` 缺省实现）
+    // ⇒ `DEBUG_EXPECT_TRUE(...)` 是**恒真空断言**（无证据价值）。本调用只作为场景的一步保留，
+    // 载重证据在紧随其后的 `backward()`（必须响亮失败）。
+    op.sync_cpu_backward_cache_from_gpu();
 
     auto bwd = op.backward(grad);
     // 修复前这里是 ok()==true 且梯度全零；修复后必须是响亮失败
@@ -407,6 +441,167 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_gpu_forward_cpu_backward_matc
               << " first_mismatch=" << first_mismatch << " (n=" << n << ")" << std::endl;
     DEBUG_EXPECT_EQ(first_mismatch, n);
     DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
+}
+
+// ==============================================================================
+// P3-R / B：MaxPool 驻留缓存「不同源」时必须**响亮失败**
+//
+// 机理（**推理链，未在生产链上复现**；本用例手工构造该状态）：
+// `GpuOperator::run_gpu_forward`（`gpu_operator.h:78`）**先**写 `gpu_input_cache_ = gpu_in`、
+// **后**在 `:81` 调 `forward_gpu_impl`；而 `gpu_output_cache_` 只在**成功**分支 `:85` 写，
+// 失败既不清也不置空 ⇒「本实例曾成功过一次、本次 GPU 前向失败」时缓存对
+// =（**本轮新鲜 x**，**上轮陈旧 y**）。此时 MaxPool 反向核按 `x[in_idx] == y[out_idx]`
+// 定位（`y` 取自陈旧缓存）⇒ 一次原子加都不执行 ⇒ 返回 success 而 dX **全零**；
+// 若陈旧 y 的元素数小于 `bc*oh*ow`，核内 `y[out_idx]` 还是**越界读**。
+// 而 `dag_trainer.cpp:570-625` 会把 success 的结果 `store_gpu_authoritative` + `continue`
+// ⇒ 全零梯度成为权威值且**不回退 CPU**。
+//
+// 守卫生效的可观测签名：`backward_gpu_tensor()` 的 `ok()` 为 false。
+// **没有守卫时**最可能的退化形态正是「`ok()==true` + dX 全零」——那恰恰是最坏的静默错值，
+// 无法用数值断言区分（全零是合法梯度值）⇒ 唯一可断言的观测点就是 `ok()/error()`。
+//
+// ⚠️ 与 AvgPool 的**语义不对称**：AvgPool 的反向核只绑 [0]=dy、[1]=dx 两个缓冲
+//（见 `avgpool_backward_gpu_tensor` 与 `k_avgpool_backward_glsl` 的 binding 注释），
+// **不使用** `gpu_output_cache_` ⇒ 本守卫**只适用 MaxPool**，不移植到 AvgPool。
+// ==============================================================================
+DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_stale_output_cache_backward_fails_loudly) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    operators::MaxPoolOperator op(2, 2, 0);
+    op.set_compute_device(compute::compute_device::RHI);
+
+    // ① 第一次前向：2x2 快路径成功 ⇒ 缓存对 =（x:1*1*4*4=16，y:1*2*2=4）
+    auto in1 = make_input({1, 1, 4, 4}, 7);
+    auto f1 = op.forward_device(gpu::ComputeInput::from_cpu(in1, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(f1.ok());
+    if (!f1.ok()) return;
+    DEBUG_EXPECT_TRUE(f1.value().has_gpu());   // 真 GPU 前向（否则后面只会在「缺缓存」上失败）
+    DEBUG_EXPECT_EQ(op.gpu_input_cache().element_count(), static_cast<size_t>(16));
+    DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(4));
+
+    // ② 第二次前向：H/W 非偶数 ⇒ 2x2 快路径拒绝 ⇒ **CPU 回退**（`gpu_input_cache_` 已被本轮
+    //    输入覆盖为 100 元素，而 `gpu_output_cache_` 仍停在上轮的 4 元素 ⇒ 缓存对不同源）
+    auto in2 = make_input({1, 4, 5, 5}, 11);
+    auto f2 = op.forward_device(gpu::ComputeInput::from_cpu(in2, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(f2.ok());
+    if (!f2.ok()) return;
+    DEBUG_EXPECT_FALSE(f2.value().has_gpu());  // 布尔签名：确实回退成了 CPU 结果
+    DEBUG_EXPECT_EQ(op.gpu_input_cache().element_count(), static_cast<size_t>(100));
+    DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(4));
+
+    // ③ dy 元素数 = bc*OH*OW = 4*2*2 = 16 ⇒ **恰好穿过**既有「dy 元素数 vs 前向几何」守卫，
+    //    所以这条用例唯一能拦下它的就是新增的「y 缓存同源」守卫。
+    auto grad = make_input({1, 4, 2, 2}, 99);
+    gpu::GpuTensor gpu_grad;
+    DEBUG_EXPECT_TRUE(to_gpu_tensor(ctx, gpu_grad, grad));
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+    auto r = gop->backward_gpu_tensor(gpu_grad);
+    // 载重断言：无守卫时这里是 ok()==true（+ 全零 dX，或陈旧 y 的越界读）
+    DEBUG_EXPECT_FALSE(r.ok());
+    if (!r.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(r.error()),
+                        static_cast<int>(mylib::error_code::unavailable));
+        std::cout << "[MaxPool 驻留输出缓存陈旧] 响亮失败: " << r.message() << std::endl;
+    } else {
+        std::cout << "[MaxPool 驻留输出缓存陈旧] ⚠️ 未拦截：backward_gpu_tensor 返回了 success"
+                  << std::endl;
+    }
+}
+
+// ==============================================================================
+// P3-R / D：通用池化前向核的「窗口内零个有效元素」必须与 CPU 的 0.0f 对齐
+//
+// 背景：D2 之前 `out_h_/out_w_` 恒 0 ⇒ 通用前向核恒静默回退 CPU（死码）；D2 之后它是**活码**。
+// 而它在「窗口内零个有效元素」时与 CPU 参考不一致：
+//   · GLSL/HLSL 的 **Avg** 分支无 `count == 0` 守卫 ⇒ `0.0/0.0` = **NaN**；
+//   · GLSL/HLSL 的 **Max** 分支 ⇒ `-FLT_MAX`（CPU 走 `max_idx == SIZE_MAX` ⇒ `0.0f`）。
+//
+// 构造：`H = W = 6, k = 3, s = 1, p = 3` ⇒ `out = (6 + 6 - 3)/1 + 1 = 10`；
+// `oh = 0` 行的输入行是 `-3..-1`（全越界）⇒ 该行 10 个输出位置的 `count == 0`（零有效元素窗口）。
+//
+// 可观测签名（三条，均非 `max_diff` 孤证）：
+//   ① `nonfinite` 计数 —— NaN 的**直接**观测（`std::max` 会把 NaN 吃掉，故不能用 max_diff 代替）；
+//   ② `first_mismatch` —— 用 `!(g == c)` 比较（NaN == 0.0f 为 false ⇒ 必然计数）；
+//   ③ `has_gpu()` —— 布尔签名：证明是**真 GPU 通用核**在跑，而不是又一次静默 CPU 回退
+//      （CPU 回退的数值本来就与 CPU 参考相同 ⇒ `max_diff` 对该形态零区分力）。
+// ==============================================================================
+static void check_avgpool_empty_window_forward(compute::compute_context& ctx, const char* tag) {
+    operators::AvgPoolOperator op_cpu(3, 1, 3);
+    auto in = make_input({1, 2, 6, 6}, 21);
+    auto cpu_r = op_cpu.forward(in);
+    DEBUG_EXPECT_TRUE(cpu_r.ok());
+    if (!cpu_r.ok()) return;
+    const auto& cpu = cpu_r.value();
+    DEBUG_EXPECT_EQ(cpu.size(), static_cast<size_t>(2 * 10 * 10));
+    if (cpu.size() != static_cast<size_t>(2 * 10 * 10)) return;
+
+    operators::AvgPoolOperator op_gpu(3, 1, 3);
+    op_gpu.set_compute_device(compute::compute_device::RHI);
+    auto fwd = op_gpu.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+    DEBUG_EXPECT_TRUE(fwd.value().has_gpu());
+    if (!fwd.value().has_gpu()) {
+        std::cout << "[" << tag << "] 通用前向核未落在 GPU 上（本用例退化为 CPU 对 CPU）" << std::endl;
+        return;
+    }
+
+    auto gt = fwd.value().gpu.share_buffer();
+    DEBUG_EXPECT_TRUE(ctx.download_from_gpu(gt));
+    auto& gpu_out = gt.host_data();
+    DEBUG_EXPECT_EQ(gpu_out.size(), cpu.size());
+    if (gpu_out.size() != cpu.size()) return;
+
+    const size_t n = cpu.size();
+    size_t first_mismatch = n;   // 可观测签名：首个**超出容差**的下标（NaN 也算，见下）
+    size_t nonfinite = 0;        // 可观测签名：NaN/Inf 个数
+    float max_diff = 0.0f;       // 只在**有限**差上取最大（NaN 另由 nonfinite 观测）
+    for (size_t i = 0; i < n; ++i) {
+        const float g = gpu_out[i];
+        const float c = cpu.data()[i];
+        if (!std::isfinite(g)) ++nonfinite;
+        const float d = std::fabs(g - c);
+        // 判据写成 `!(d <= 阈值)` 而不是 `d > 阈值`：NaN 在上面两种写法里结果相反
+        //（`NaN > 阈值` 为 false ⇒ 会漏掉 NaN；`!(NaN <= 阈值)` 为 true ⇒ 计入）。
+        if (!(d <= k_diff_threshold) && first_mismatch == n) first_mismatch = i;
+        if (std::isfinite(d) && d > max_diff) max_diff = d;
+    }
+    std::cout << "[" << tag << "] avgpool 零有效元素窗口 max_diff(有限)=" << max_diff
+              << " first_mismatch(超容差)=" << first_mismatch
+              << " nonfinite=" << nonfinite << " (n=" << n << ")" << std::endl;
+    DEBUG_EXPECT_EQ(nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(first_mismatch, n);
+    DEBUG_EXPECT_TRUE(max_diff < k_diff_threshold);
+}
+
+// GL：覆盖 `k_pooling_general_glsl` 的 Avg 分支
+DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_general_empty_window_forward_matches_cpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    check_avgpool_empty_window_forward(ctx, "AvgPool 零有效元素窗口(GL)");
+}
+
+// DX12：覆盖 `k_pooling_general_hlsl` 的同一条分支（HLSL 是**独立源码文本**，必须真跑到）
+DEBUG_TEST_F(gpu_pooling_backward_dx12_fixture, avgpool_general_empty_window_forward_matches_cpu_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    check_avgpool_empty_window_forward(ctx, "AvgPool 零有效元素窗口(DX12)");
 }
 
 // ==============================================================================

@@ -370,7 +370,13 @@ static void check_avgpool_backward_gpu_tensor(compute::compute_context& ctx, con
     // ── 语义不对称（已核实）：AvgPool 的 CPU 反向不需要 argmax ⇒ 「GPU 前向 →
     //    sync_cpu_backward_cache_from_gpu() → CPU 反向」这条链**必须可用且正确**
     //    （MaxPool 在同一条链上是响亮失败，见 test_gpu_pooling_backward 的对应用例）。──
-    DEBUG_EXPECT_TRUE(op_g.sync_cpu_backward_cache_from_gpu());
+    // ⚠️ P3-R（A3）：这里**不断言** `sync_cpu_backward_cache_from_gpu()` 的返回值 ——
+    // 该函数三条路径全部直接 `return true` 且忽略 `download_from_gpu` 的返回值
+    //（MaxPool/AvgPool 两处 override + `gpu_operator.h:99` 缺省实现）⇒ 断言恒真、无证据价值。
+    // 本调用只作为场景的一步保留；该步的**可观测效果**由紧随其后的 `backward()` 承担：
+    // 若取回没生效，`backward()` 会在 `cached_input_.size() == 0` 门禁上返回 not_initialized
+    //（下一行的 `DEBUG_EXPECT_TRUE(cpu_fb.ok())` 即为此断言）。
+    op_g.sync_cpu_backward_cache_from_gpu();
     auto cpu_fb = op_g.backward(grad);
     DEBUG_EXPECT_TRUE(cpu_fb.ok());
     if (!cpu_fb.ok()) {
@@ -825,17 +831,37 @@ DEBUG_TEST_F(gpu_backward_tensor_fixture, avgpool_backward_gpu_tensor_vs_cpu) {
     check_avgpool_backward_gpu_tensor(ctx, "AvgPool(GL)");
 }
 
-// ── DX12 池化反向：**未**加用例，见下方 D4 ──
-// 实测（P3，2026-09-18，本机 DX12）：池化的 HLSL 反向核**编译失败**，两个用例均红：
+// ── DX12 池化反向：**仍不加用例** —— D4 的编译阻塞已解除，但暴露出 D5（数值错）──
+//
+// **P3 记录（D4，编译期阻塞）**：两个 DX12 池化反向用例红，签名逐字为
 //   Unexpected exception: 着色器编译失败: ... error X3013: 'InterlockedCompareExchange':
 //   no matching 3 parameter intrinsic method
 //   ... Possible intrinsic methods are:
 //   RWByteAddressBuffer<uint>.InterlockedCompareExchange(uint, uint, uint, out uint original)
-// 即 `pooling_shader.h` HLSL 侧的 AtomicAddFloat（`dx_raw.InterlockedCompareExchange(addr,
-// new, old)` 三参形式）在本机 DXC 上无匹配重载 ⇒ **DX12 的池化反向从未成功编译过**。
-// 这属于既有缺陷（HLSL 文本本次一字未改），按任务边界**不在 P3 修复**；
-// 若在这里保留两个必然失败的用例、或用早退把它们变绿，都会掩盖该事实。
-// ⇒ 只保留 GL 用例，DX12 侧登记为 D4（附原始失败日志）。
+// 根因 = `pooling_shader.h` HLSL 侧助手写成**三参**形式（该 API 只有四参、返回 void）
+// ⇒ **DX12 侧池化反向从未成功编译过**。
+//
+// **P3-R 实测（本轮）**：
+//  ① **D4 已修**：两处助手改为四参 `(dest, compare=旧值, value=新值, out 原值)` 后，真机 DX12
+//     （RTX 5060 / `D3DCompile` `cs_5_1`，见 `dx12_shader.h:632`）**不再报 X3013**，用例能跑到
+//     数值对拍阶段。反例实验（`#if 0` 停用四参、恢复三参）：`18 OK + 2 FAILED`，
+//     两条红均为上述 X3013（avgpool 的那条在进程以 0xC0000409 退出前未打印 FAILED 行，
+//     其逐字错误文本仍在日志中）⇒ 该 3 参形式在 fxc/D3DCompile 上也同样不存在（措辞即其风格）。
+//  ② **但数值仍然不对（新登记 D5，本轮未修）**，故这两条用例**再次撤除**：
+//     · `[MaxPool(DX12)] maxpool grad_input max_diff=0.993`（阈值 1e-3）
+//     · `[AvgPool(DX12)] avgpool grad_input max_diff=0.110778`（同用例的 CPU 回退通道仍为 `0`
+//       ⇒ 错在 GPU 核，不在测试/几何）
+//     · 把助手从字节寻址 `addr = idx * 4u` 改成元素寻址 `idx` 后更差（`1.98` / `0.796`）。
+//     机理**推断**（未被隔离验证）：`D3DCompile`/`cs_5_1` 下**只有** `RWByteAddressBuffer` 的四参
+//     CAS 可用（typed `RWStructuredBuffer<*>` 家族**没有** `InterlockedCompareExchange`
+//     —— 离线实测 `X3088: ... does not have method`；`RWStructuredBuffer<uint>` 的
+//     `InterlockedAdd` 可用但救不了浮点），而本仓 DX12 的 `storage_buffer` UAV 一律按结构化创建
+//     （`dx12_descriptor_set.h:379-381`：`NumElements = size / 4`、`StructureByteStride = sizeof(float)`）
+//     ⇒ 「raw/字节地址视图 × 结构化描述符」不匹配。把 `StructureByteStride` 临时改成 0 的隔离实验
+//     让**所有**结构化核同时失效（GL/DX12 全线红）⇒ 无法干净归因，故只登记为**推断**。
+//     ⇒ **DX12 池化反向仍不可用**（不得写成「已可用」）；修复方向在 RHI 侧（为该缓冲提供
+//     `StructureByteStride == 0` 的 raw UAV 视图/描述符类型），**不在本轮的 shader 文本内**。
+// 撤除而非早退（沿用 P3 判据）：用早退把它们变绿会掩盖上述事实。
 
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);

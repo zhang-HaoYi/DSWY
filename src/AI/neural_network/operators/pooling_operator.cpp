@@ -689,6 +689,30 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
             mylib::error_code::invalid_argument,
             "MaxPool backward GPU: 梯度元素数与前向几何不一致");
     }
+    // ── 驻留输出缓存「同源」守卫（P3-R / B，**防护性 guard-only**）──
+    // 机理（**推理链，未在生产链上复现**）：`GpuOperator::run_gpu_forward`（`gpu_operator.h:78`）
+    // **先**写 `gpu_input_cache_ = gpu_in`、**后**在 `:81` 调 `forward_gpu_impl`；而
+    // `gpu_output_cache_` **只在成功分支**（`:85`）写，失败既不清也不置空
+    // ⇒「本实例曾成功过一次、本次 GPU 前向失败」时缓存对 =（**本轮新鲜 x**，**上轮陈旧 y**）。
+    // 反向核按 `x[in_idx] == y[out_idx]` 用 y 定位窗口最大值 ⇒ 陈旧 y 与新鲜 x 几乎不相等
+    // ⇒ **一次原子加都不执行 ⇒ 返回 success 而 dX 全零**；若陈旧 y 元素数小于 `bc*oh*ow`，
+    // 核内 `y[out_idx]` 还是**越界读**。而 `dag_trainer.cpp:570-625` 会把 success 的结果
+    // `store_gpu_authoritative` + `continue` ⇒ 全零梯度成为**权威值且不回退 CPU**。
+    // 上面的 `bc*oh*ow != n` 守卫拦不住它：那条只比较 **dy 与几何**，不校验 y 的来源。
+    // 本守卫只校验「y 的元素数是否等于本次几何下的 y 应有元素数」——2x2 快路径产出的 y
+    // 元素数恒等于 `bc*out_h_fast*out_w_fast`，而 even 输入下它与 `bc*oh*ow` 同值
+    //（`(in-2)/2+1 == in/2`）⇒ **对合法同源流程零误报**，只会拦下不同源的缓存对。
+    // 不可达时的处置方向是**回退 CPU 反向**（`unavailable` = 本层 GPU 路径不可用），
+    // 与相邻两条「缺前向 GPU 缓存」守卫同码，便于调用方统一判据。
+    // 与 AvgPool 的**语义不对称**（已核实）：AvgPool 的反向核只绑 [0]=dy、[1]=dx，
+    // **不绑** `gpu_output_cache_` ⇒ 本守卫**只适用 MaxPool**，不移植到 AvgPool。
+    if (gpu_output_cache_.element_count() != bc * oh * ow) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "MaxPool backward GPU: 前向输出缓存与本次几何不同源（驻留 y 元素数 "
+            + std::to_string(gpu_output_cache_.element_count()) + " ≠ " + std::to_string(bc * oh * ow)
+            + "），拒绝用陈旧 y 定位 argmax");
+    }
 
     // dx 必须预置零（散射式反向：未被任何窗口命中的位置要保持 0）
     gpu::GpuTensor gpu_dx;

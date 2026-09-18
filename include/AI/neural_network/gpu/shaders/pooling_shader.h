@@ -155,7 +155,15 @@ void main() {
 
     if (md == 0) {
         // ==================== Max 池化 ====================
+        // 【P3-R / D 修复】窗口内**零个**有效元素时必须输出 `0.0f` 与 CPU 参考对齐
+        //（CPU `MaxPoolOperator::forward` 走 `max_idx == SIZE_MAX` 分支 ⇒ `max_val = 0.0f`），
+        // 而不是 `-FLT_MAX`。`found` 用**严格** `>` 判定，与 CPU 的 `val > max_val`（初值
+        // -FLT_MAX）逐位同语义。
+        // ⚠️ 可达性：本核的 Max 分支在生产链上**不可达**（生成方只有 AvgPool 走通用核；
+        // `MaxPoolOperator::forward_gpu_impl` 只调 2x2 快路径，而 2x2 窗口恒有 4 个有效元素）
+        // ⇒ 本修正属**对称修正、零用例覆盖**（见台账）。
         float max_val = -3.4028235e+38;  // -FLT_MAX
+        bool found = false;
 
         for (int kh = 0; kh < ks; kh++) {
             int in_row = oh * st - pd + kh;
@@ -166,11 +174,14 @@ void main() {
                 // 跳过超出左边界和右边界的列
                 if (in_col < 0 || in_col >= w) continue;
                 float val = x[ch_base + uint(in_row) * uint(w) + uint(in_col)];
-                max_val = max(max_val, val);
+                if (val > max_val) {
+                    max_val = val;
+                    found = true;
+                }
             }
         }
 
-        y[total] = max_val;
+        y[total] = found ? max_val : 0.0f;
     } else {
         // ==================== Avg 池化 ====================
         float sum = 0.0;
@@ -187,8 +198,11 @@ void main() {
             }
         }
 
-        // 安全除法：count > 0（至少有一个有效元素）
-        y[total] = sum / float(count);
+        // 【P3-R / D 修复】零个有效元素时必须与 CPU 的 `0.0f` 对齐 —— 原式 `sum / float(count)`
+        // 是 `0.0 / 0.0` = **NaN**（CPU `AvgPoolOperator::forward` 为 `(count > 0) ? … : 0.0f`）。
+        // 该分支在生产链上**可达**（AvgPool 的 `gpu_kernel_supported()` 恒 true ⇒
+        // 非 2x2 的 AvgPool 直接走本核），`padding >= kernel_size` 时必然出现零有效元素窗口。
+        y[total] = (count > 0) ? (sum / float(count)) : 0.0f;
     }
 }
 )";
@@ -218,12 +232,21 @@ layout(std430, binding = 3) buffer GradInput   { uint dxu[]; };
 
 // ── 浮点原子加法（核心 atomicCompSwap CAS 循环，GLSL 4.2+，无需任何扩展）──
 // 为什么不用 `atomicAdd(dx[idx], float)`：该形式需要 GL_EXT_shader_atomic_float 或
-// GL_NV_shader_atomic_float，而本机驱动（AMD Radeon 610M / GL 4.6 Core）**两者皆无**
-// （glew_manager::is_extension_supported 实测均返回 false）；更隐蔽的是 `#extension`
-// 声明本身不报错、却在 `atomicAdd` 处报 "no matching overloaded function found"
-// ⇒ 「写了扩展名」不等于「该驱动提供 float 重载」。
-// 与 HLSL 侧的 AtomicAddFloat（RWByteAddressBuffer + InterlockedCompareExchange）语义同构：
-// 同一线程映射、同一 dispatch 组数、同一 push_constants 语义。
+// GL_NV_shader_atomic_float，而**本机实测**（AMD Radeon 610M / GL 4.6 Core，经
+// `glew_manager::is_extension_supported` 在已初始化的上下文上探测）三个浮点原子扩展均不可用
+// ⇒ 本核**不依赖任何浮点原子扩展**（该结论只适用于本机实测环境，不是「`atomicAdd(float)`
+// 普遍不可用」——支持该扩展的驱动上它可用）；更隐蔽的是 `#extension` 声明本身不报错、
+// 却在 `atomicAdd` 处报 "no matching overloaded function found" ⇒ 「写了扩展名」不等于
+// 「该驱动提供 float 重载」。
+// 与 HLSL 侧 AtomicAddFloat 的关系（**P3-R 精确化**，原写「语义现已同构」过宽）：
+//   · 已同构的三点：同一线程映射、同一 dispatch 组数、同一 push_constants 语义；
+//   · CAS 助手层面：**P3 时并不等价** —— HLSL 曾写成三参
+//     `InterlockedCompareExchange(addr, new_bits, old_bits)`，而该 API 只有四参形式（返回 void）
+//     ⇒ 实参序与 GLSL 相反且编译不过；**P3-R 起已改为四参
+//     `(dest, compare=旧值, value=新值, out original)`，与本文助手的
+//     `atomicCompSwap(mem, compare, data)` 语义一致，至此**源码语义**层面亦等价**
+//     （依据：两侧参数序逐位对齐 + DX12 真机用例已从「编译失败」推进到「编译通过、进入数值对拍」；
+//      ⚠️ 但**数值仍不对** —— 新登记 D5，见下方 DX12 段，勿据此认为 DX12 池化反向可用）。
 // dx 缓冲按 uint 视图声明：std430 下 uint 与 float 的数组步长都是 4 字节，布局完全一致。
 void AtomicAddFloat(uint idx, float val) {
     uint assumed = dxu[idx];
@@ -308,8 +331,9 @@ layout(std430, binding = 0) buffer GradOutput  { float dy[]; };
 layout(std430, binding = 1) buffer GradInput   { uint dxu[]; };
 
 // ── 浮点原子加法（CAS 循环；理由与 k_maxpool_backward_glsl 中的同名助手完全一致）──
-// 本机驱动不提供任何浮点原子扩展 ⇒ 只能走核心 atomicCompSwap；
-// 与 HLSL 侧 AtomicAddFloat 同构（同线程映射 / 同 dispatch 组数 / 同 push_constants 语义）。
+// 本机实测不提供任何浮点原子扩展 ⇒ 只能走核心 atomicCompSwap
+//（该结论**限定于本机实测环境**，非普遍结论）；与 HLSL 侧 AtomicAddFloat 的关系见
+// `k_maxpool_backward_glsl` 上方「P3-R 精确化」段：三点同构 + **P3-R 起助手层面亦等价**。
 void AtomicAddFloat(uint idx, float val) {
     uint assumed = dxu[idx];
     uint prev;
@@ -382,12 +406,30 @@ void main() {
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// DX12 原子浮点加法：CAS 循环 + RWByteAddressBuffer
-// HLSL 不支持 atomicAdd(float)，通过字节地址缓冲 + InterlockedCompareExchange 实现
+// DX12 原子浮点加法：CAS 循环 + InterlockedCompareExchange
+// HLSL 不支持 atomicAdd(float)，通过整型视图的 InterlockedCompareExchange 实现
 // ═══════════════════════════════════════════════════════════════════════════
 // （此辅助函数内联于每个需要原子浮点加法的 HLSL shader 中）
 // 注：GLSL 侧自 P3 起同样改用 CAS 循环（核心 `atomicCompSwap`）——原 `atomicAdd(float)` +
-// `#extension GL_EXT_shader_atomic_float` 在本机驱动编译失败；两侧语义现已同构。
+// `#extension GL_EXT_shader_atomic_float` 在本机实测驱动编译失败；`#extension` 声明不报错、
+// 只在 `atomicAdd` 处报重载缺失（`glew_manager::is_extension_supported` 三个浮点原子扩展均为 no）。
+// ⚠️ **P3-R 精确化（旧表述「两侧语义现已同构」过宽，分两步收窄）**：
+//   ① P3 时只有**线程映射 / dispatch 组数 / push_constants** 三点同构；**CAS 助手层面不等价** ——
+//      HLSL 写的是三参 `InterlockedCompareExchange(addr, new_bits, old_bits)`，该 API **只有四参形式**
+//      （`dest, compare_value, value, out original_value`，返回 void）⇒ `error X3013: no matching
+//      3 parameter intrinsic method`（任何编译器/驱动上都不成立，与「装的是 DXC 还是 D3DCompile」无关）。
+//   ② P3-R 起两个助手均改为四参 `(dest, compare=旧值, value=新值, out 原值)`，参数序与 GLSL
+//      `atomicCompSwap(mem, compare, data)` 逐位对齐 ⇒ **助手层面（源码语义）至此等价**。
+//   ③ **但 DX12 侧的运行结果仍不可用（P3-R 新登记 D5，本轮未修）**：`D3DCompile`/`cs_5_1` 下
+//      **只有** `RWByteAddressBuffer` 的四参 CAS 可用（typed `RWStructuredBuffer<*>` 家族
+//      **没有** `InterlockedCompareExchange` —— 离线实测 `X3088: ... does not have method`，
+//      而本仓 DX12 的 `storage_buffer` UAV 一律按**结构化**创建
+//      （`dx12_descriptor_set.h:379-381`：`NumElements = size/4`、`StructureByteStride = sizeof(float)`）。
+//      「raw/字节地址视图 × 结构化描述符」这一组合在真机 RTX 5060 上**编译通过但数值错**：
+//      字节寻址 `idx*4` 时 DX12 用例 `max_diff = 0.993`(MaxPool) / `0.110778`(AvgPool)；
+//      改成元素寻址 `idx` 时 1.98 / 0.796（更差）⇒ 修复方向在 RHI 侧（给该缓冲提供
+//      `StructureByteStride == 0` 的 raw UAV 视图），**不在 shader 文本内**。
+//      ⇒ **不得**把本节的四参修正读成「DX12 池化反向已可用」。
 
 // 2x2 池化前向 HLSL（DX12 原生）
 // binding: u0=输入 x, u1=输出 y
@@ -483,7 +525,11 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 
     if (md == 0) {
         // Max 池化
+        // 【P3-R / D 修复】零个有效元素 ⇒ `0.0f`（与 CPU 参考对齐），不是 `-FLT_MAX`；
+        // `found` 用严格 `>`，与 CPU 的 `val > max_val`（初值 -FLT_MAX）同语义。
+        // ⚠️ 与 GLSL 侧同：本核 Max 分支在生产链上**不可达**（生成方只有 AvgPool）⇒ 对称修正、零覆盖。
         float max_val = -3.4028235e+38;
+        bool found = false;
         for (int kh = 0; kh < ks; kh++) {
             int in_row = oh * st - pd + kh;
             if (in_row < 0 || in_row >= h) continue;
@@ -491,10 +537,13 @@ void main(uint3 DTid : SV_DispatchThreadID) {
                 int in_col = ow * st - pd + kw;
                 if (in_col < 0 || in_col >= w) continue;
                 float val = xbuf[ch_base + uint(in_row) * uint(w) + uint(in_col)];
-                max_val = max(max_val, val);
+                if (val > max_val) {
+                    max_val = val;
+                    found = true;
+                }
             }
         }
-        ybuf[total] = max_val;
+        ybuf[total] = found ? max_val : 0.0f;
     } else {
         // Avg 池化
         float sum = 0.0;
@@ -509,7 +558,9 @@ void main(uint3 DTid : SV_DispatchThreadID) {
                 count++;
             }
         }
-        ybuf[total] = sum / float(count);
+        // 【P3-R / D 修复】零个有效元素 ⇒ `0.0f`（原来 `sum / float(count)` 是 0/0 = NaN）。
+        // 该分支**可达**：AvgPool 的 `gpu_kernel_supported()` 恒 true ⇒ 非 2x2 直接走本核。
+        ybuf[total] = (count > 0) ? (sum / float(count)) : 0.0f;
     }
 }
 )";
@@ -517,7 +568,8 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 // ═══════════════════════════════════════════════════════════════════════════
 // MaxPool Backward HLSL（DX12 原生，CAS 循环原子浮点加法）
 // binding: u0=grad_output, u1=input(原始输入), u2=forward_output(前向输出),
-//          u3=grad_input(RWByteAddressBuffer，需调用方预置为零)
+//          u3=grad_input（**raw/字节地址视图**：`RWByteAddressBuffer`，
+//             需调用方预置为零；⚠️ 见本节末尾 D5 —— 本仓 DX12 描述符约定与该视图不兼容）
 // push_constants: [0]=in_h,[1]=in_w,[2]=B*C,[3]=kernel_size,
 //                 [4]=stride,[5]=padding,[6]=out_h,[7]=out_w
 // ═══════════════════════════════════════════════════════════════════════════
@@ -538,15 +590,26 @@ cbuffer MaxPoolBackwardParams : register(b0) {
     int push_constant_1_7;  // out_w
 }
 
+// CAS 循环：语义与 GLSL `k_maxpool_backward_glsl` 的 `AtomicAddFloat`（`atomicCompSwap`）对齐 ——
+// compare = **预期旧值**、value = **新值**、out = 交换前的旧值；成功（orig == 预期）即退出，
+// 否则用返回的旧值刷新重试。
+// 【P3-R / C 修复】原写法 `orig = dx_raw.InterlockedCompareExchange(addr, new_bits, old_bits)`
+// 有三重错：① 该 API **没有**三参返回式重载（`error X3013: no matching 3 parameter intrinsic
+// method`，任何编译器/驱动上都不成立，与装的是 DXC 还是本仓实际使用的 `D3DCompile`/`cs_5_1` 无关）；
+// ② 即便存在，实参序 `(dest, compare, value)` 也被写成了 `(addr, new, old)`，与 GLSL **相反**；
+// ③ 唯一的候选重载是四参形式 `RWByteAddressBuffer<uint>.InterlockedCompareExchange(uint, uint,
+// uint, out uint original)` ⇒ 必须用 `out` 回传原值。
 void AtomicAddFloat(uint idx, float val) {
-    uint addr = idx * 4u;
+    uint addr = idx * 4u;                  // raw 视图按**字节**寻址（见 D5：该单位与描述符约定冲突）
     uint old_bits = dx_raw.Load(addr);
     uint new_bits;
     uint orig;
     [allow_uav_condition]
     do {
-        new_bits = asint(asfloat(old_bits) + val);
-        orig = dx_raw.InterlockedCompareExchange(addr, new_bits, old_bits);
+        // asuint 而非 asint：与 GLSL 的 `floatBitsToUint` 是同一次位重解释（asint 需再经
+        // int→uint 转换才到位，同宽等价但语义绕）。`old_bits` 与 GLSL 一样只接一次 Load。
+        new_bits = asuint(asfloat(old_bits) + val);
+        dx_raw.InterlockedCompareExchange(addr, old_bits, new_bits, orig);
         if (orig == old_bits) return;
         old_bits = orig;
     } while (true);
@@ -596,7 +659,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 
 // ═══════════════════════════════════════════════════════════════════════════
 // AvgPool Backward HLSL（DX12 原生，CAS 循环原子浮点加法）
-// binding: u0=grad_output, u1=grad_input(RWByteAddressBuffer，需调用方预置为零)
+// binding: u0=grad_output, u1=grad_input（**raw/字节地址视图** `RWByteAddressBuffer`，需调用方预置为零）
 // push_constants: [0]=in_h,[1]=in_w,[2]=B*C,[3]=kernel_size,
 //                 [4]=stride,[5]=padding,[6]=out_h,[7]=out_w
 // ═══════════════════════════════════════════════════════════════════════════
@@ -615,6 +678,7 @@ cbuffer AvgPoolBackwardParams : register(b0) {
     int push_constant_1_7;  // out_w
 }
 
+// 与 `k_maxpool_backward_hlsl` 的助手逐位一致 —— 四参 CAS 的理由/参数序/寻址单位见该处说明。
 void AtomicAddFloat(uint idx, float val) {
     uint addr = idx * 4u;
     uint old_bits = dx_raw.Load(addr);
@@ -622,8 +686,8 @@ void AtomicAddFloat(uint idx, float val) {
     uint orig;
     [allow_uav_condition]
     do {
-        new_bits = asint(asfloat(old_bits) + val);
-        orig = dx_raw.InterlockedCompareExchange(addr, new_bits, old_bits);
+        new_bits = asuint(asfloat(old_bits) + val);
+        dx_raw.InterlockedCompareExchange(addr, old_bits, new_bits, orig);
         if (orig == old_bits) return;
         old_bits = orig;
     } while (true);
