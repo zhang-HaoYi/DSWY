@@ -3646,8 +3646,8 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
 - **C3（C 的 HLSL 修复）**：两处助手 `#if 0` 停用四参、`#else` 恢复三参。
   实测 `test_gpu_backward_tensor`：`18 OK + 2 FAILED`（**红的恰好 2 条 = 两条 DX12 池化用例**），
   <!-- 【P3 勘误轮 2026-09-18 · Important-4】上句的 `18 OK + 2 FAILED` **不得读作打印态**。
-       逐字核实的**打印态 = 18 条 `[ OK ]` + 仅 **1** 条 `[ FAILED ]` + **无 summary 行** +
-       进程退出码 `0xC0000409`**；「2 条红」是**用例级**计数（maxpool 那条打印了 `[  FAILED  ]` 行，
+       逐字核实的**打印态** = 18 条 `[ OK ]` + 仅 **1** 条 `[ FAILED ]` + **无 summary 行** +
+       进程**退出码** `0xC0000409`；「2 条红」是**用例级**计数（maxpool 那条打印了 `[  FAILED  ]` 行，
        avgpool 那条在进程以 `0xC0000409` 退出前**未及打印** FAILED 行、其 X3013 逐字文本仍在日志中）。
        ⇒ 口径统一为「**打印态 1 条 / 用例级 2 条 + 退出码 `0xC0000409`**」。
        （本节原已写明「无 summary 行」与「avgpool 未打印」，此处只把**计数**的口径钉死，原叙述保留。） -->
@@ -3717,8 +3717,8 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
 | `tests/ai/neural_network/test_gpu_backward_tensor.cpp` | `425E202B4CA77060D18B23EF98CF80421E673D63572D288D0F420CF3C9313FDE` | 最终态（`6510b342` 时点） |
 
 <!-- 【P3 勘误轮 2026-09-18 · Important-5】⚠️ **本表的时点 = 修复轮 `6510b342` 的落地时点，不是 HEAD**。
-     纯注释提交 `e9f61748` 之后又改了 `test_gpu_backward_tensor.cpp` 的 2 行 ⇒ **仅该行的哈希会与 HEAD 不符
-     （不是篡改）**：
+     纯注释提交 `e9f61748` 之后又改了 `test_gpu_backward_tensor.cpp` 的 2 行 ⇒ **仅该行会与 HEAD 不符**
+     **（不是篡改）**：
      · `tests/ai/neural_network/test_gpu_backward_tensor.cpp`：本表 `425E202B4CA77060D18B23EF98CF80421E673D63572D288D0F420CF3C9313FDE`
        （`6510b342` 之前的时点）→ **HEAD `e9f61748` 实测 `13B47931964EB772BC571AF85A72E4CB23B91AB85A5008CCB0B5D242BCE5D5CA`**。
      · **其余四行已按 HEAD `e9f61748` 复测，仍逐字相等** ⇒ 无需时点限定：
@@ -3822,7 +3822,7 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
 - **`test_gpu_backward_tensor` 的 2 条 DX12 池化用例已撤除**（不是变绿）⇒ 该文件计数仍是 18，
   **D4 的「编译已通」只有反例实验那轮的日志为证**（本轮已逐字留档于 ②C3 与 `test_gpu_backward_tensor.cpp:834` 起的注释）。
 - **`test_gpu_pooling_general` 在 Release 下仍编译失败**（既有 `error C2440`，P3 已登记，本轮未动）。
-- **【P3 勘误轮 2026-09-18 补登记 · `P3G-M-2`（P3 门编号），仅登记、无处置】D3 判据① 的「响亮失败」是**两条守卫合取**满足**：
+- **【P3 勘误轮 2026-09-18 补登记 · `P3G-M-2`（P3 门编号），仅登记、无处置】** D3 判据① 的「响亮失败」是**两条守卫的合取**：
   `test_gpu_pooling_backward` 的 `maxpool_gpu_forward_cpu_backward_fails_loudly` 依赖 `MaxPoolOperator::backward` 的
   **门禁**（`pooling_operator.cpp:497-503`，`cached_input_.size() == 0 || cached_max_indices_.empty() ||
   out_h_ <= 0 || out_w_ <= 0` ⇒ `not_initialized`）**与**索引长度一致性守卫（`:516-520`，
