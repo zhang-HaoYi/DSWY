@@ -420,7 +420,14 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_gpu_forward_cpu_backward_matc
     if (!fwd.ok()) return;
     DEBUG_EXPECT_TRUE(fwd.value().has_gpu());
 
-    DEBUG_EXPECT_TRUE(op.sync_cpu_backward_cache_from_gpu());
+    // ⚠️ P3-R（A3）：这里**同样不断言** `sync_cpu_backward_cache_from_gpu()` 的返回值 ——
+    // 与 `:368-373` 及 `test_gpu_backward_tensor.cpp:373-379` 属同一类：该函数三条路径
+    //（MaxPool/AvgPool 两个 override + `gpu_operator.h:99` 缺省实现）**全部直接 `return true`**
+    // 且忽略 `download_from_gpu` 的返回值 ⇒ `DEBUG_EXPECT_TRUE(...)` 是**恒真空断言**（零证据价值）。
+    // 本调用只作为场景的一步保留，载重证据在紧随其后的 `backward()`（须 `ok()` 且与 CPU 参考一致）。
+    // 【P3 勘误轮 2026-09-18 · Important-3】该类断言实际共**三处**，`6510b342` 的 A3 只落地了 2/3
+    //（漏下这一处）⇒ 由本轮按**同一风格**补处置（裸调用 + 理由注释）。
+    op.sync_cpu_backward_cache_from_gpu();
 
     auto bwd = op.backward(grad);
     DEBUG_EXPECT_TRUE(bwd.ok());

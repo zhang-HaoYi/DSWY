@@ -420,15 +420,32 @@ void main() {
 //      3 parameter intrinsic method`（任何编译器/驱动上都不成立，与「装的是 DXC 还是 D3DCompile」无关）。
 //   ② P3-R 起两个助手均改为四参 `(dest, compare=旧值, value=新值, out 原值)`，参数序与 GLSL
 //      `atomicCompSwap(mem, compare, data)` 逐位对齐 ⇒ **助手层面（源码语义）至此等价**。
-//   ③ **但 DX12 侧的运行结果仍不可用（P3-R 新登记 D5，本轮未修）**：`D3DCompile`/`cs_5_1` 下
-//      **只有** `RWByteAddressBuffer` 的四参 CAS 可用（typed `RWStructuredBuffer<*>` 家族
-//      **没有** `InterlockedCompareExchange` —— 离线实测 `X3088: ... does not have method`，
-//      而本仓 DX12 的 `storage_buffer` UAV 一律按**结构化**创建
-//      （`dx12_descriptor_set.h:379-381`：`NumElements = size/4`、`StructureByteStride = sizeof(float)`）。
-//      「raw/字节地址视图 × 结构化描述符」这一组合在真机 RTX 5060 上**编译通过但数值错**：
+//   ③ **但 DX12 侧的运行结果仍不可用（P3-R 新登记 D5，本轮未修）**：真机 RTX 5060 上**编译通过但数值错** ——
 //      字节寻址 `idx*4` 时 DX12 用例 `max_diff = 0.993`(MaxPool) / `0.110778`(AvgPool)；
-//      改成元素寻址 `idx` 时 1.98 / 0.796（更差）⇒ 修复方向在 RHI 侧（给该缓冲提供
-//      `StructureByteStride == 0` 的 raw UAV 视图），**不在 shader 文本内**。
+//      改成元素寻址 `idx` 时 1.98 / 0.796（更差）。载重证据 = `gpu_maxabs` **恰为 2 倍**
+//      （`1.986 = 2 × 0.993`、`0.221556 = 2 × 0.110778`）+ AvgPool 反向 `324/324` 元素**全非零差异**
+//      且 `first_mismatch = 0`；**不是**「`n_gpu == 2 × n_cpu` 占满 `144/144`」这类**带 epsilon 的
+//      非互斥分类桶**计数（`0 ≈ 2×0` 会把 108 个零元素计入「2×」桶，且 GL **通过态**行也打印同一个 `108`）。
+//      **【P3 勘误轮 2026-09-18 · Important-2】根因 = 未定**（取证轮的受控探针把原推断**削去/打断**）：
+//      已**排除/削弱** ① 值路径损坏（**同一 UAV 视图**下 `Load/Store` 往返**正确**）、
+//      ② 重复派发 / 线程体重复执行（每线程恰一次 `InterlockedAdd`，回读得 `asfloat(1)`）；
+//      **未判别** CAS intrinsic 在本仓 **UAV 描述符**下的行为。
+//      ⚠️ **不得**再写「raw/字节地址视图 × 结构化描述符不匹配**就是**根因」—— `D3DCompile`/`cs_5_1` 下
+//      typed `RWStructuredBuffer<*>` 家族**没有** `InterlockedCompareExchange`（离线实测
+//      `X3088: ... does not have method`）**仍是候选之一**，且本仓 DX12 的 `storage_buffer` UAV 一律按
+//      **结构化**创建（`dx12_descriptor_set.h:379-381`：`NumElements = size/4`、
+//      `StructureByteStride = sizeof(float)`）；但「把 `StructureByteStride` 改成 0」的隔离实验改的是
+//      **全局**描述符创建 ⇒ 让**所有**结构化核同时失效（GL/DX12 全线红）、**无法干净归因**。
+//      ⚠️ 也**不得**把缺陷写成「**专属 `InterlockedCompareExchange` 用法**」—— 源码 CAS 循环逐行复核为
+//      **教科书式正确**、指不出任何错误写法 ⇒ 只能表述为「**缺陷定位于 CAS 原子路径**」。
+//      **【P3 勘误轮 2026-09-18 · Important-1】原句「修复方向在 RHI 侧（给该缓冲提供
+//      `StructureByteStride == 0` 的 raw UAV 视图），**不在 shader 文本内**」已被证伪**：取证轮做了受控的
+//      **shader-only** 变更（CAS 循环 → 普通 `Load/Store` 读改写，**RHI 一行未改**）⇒ 同一几何下 DX12
+//      两条用例 `max_diff = 0 / 7.45e-09`、`20 tests ran / 20 PASSED`。⇒ shader 文本内**存在**能给出正确
+//      数值的写法；**但**该证据取自**零写竞争**几何（`stride == kernel`：`36 线程 × 1 元/线程 = 36` 与
+//      `36 × 9 = 324` 两个用例都是**每个输入只被写一次**）⇒ **不能**据此认为一般重叠窗口也适用；
+//      RHI 侧的 raw 描述符是**充分但非必要条件**；一般重叠窗口下是否存在**正确且原子**的 shader 写法
+//      **尚未验证**。
 //      ⇒ **不得**把本节的四参修正读成「DX12 池化反向已可用」。
 
 // 2x2 池化前向 HLSL（DX12 原生）

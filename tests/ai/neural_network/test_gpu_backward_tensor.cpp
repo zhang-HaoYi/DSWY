@@ -845,23 +845,47 @@ DEBUG_TEST_F(gpu_backward_tensor_fixture, avgpool_backward_gpu_tensor_vs_cpu) {
 //  ① **D4 已修**：两处助手改为四参 `(dest, compare=旧值, value=新值, out 原值)` 后，真机 DX12
 //     （RTX 5060 / `D3DCompile` `cs_5_1`，见 `dx12_shader.h:632`）**不再报 X3013**，用例能跑到
 //     数值对拍阶段。反例实验（**以条件编译停用四参、临时恢复三参**，手法与 SHA256 还原证据见计划台账
-//     「P3 修复轮实况」②C3）：`18 OK + 2 FAILED`，
-//     两条红均为上述 X3013（avgpool 的那条在进程以 0xC0000409 退出前未打印 FAILED 行，
-//     其逐字错误文本仍在日志中）⇒ 该 3 参形式在 fxc/D3DCompile 上也同样不存在（措辞即其风格）。
+//     「P3 修复轮实况」②C3）的**打印态 = 18 条 `[ OK ]` + 1 条 `[ FAILED ]` + 无 summary 行 +
+//     进程退出码 `0xC0000409`**；**用例级**才是 2 条红（maxpool 那条打印了 FAILED 行，avgpool 那条
+//     在进程以 0xC0000409 退出前未及打印 FAILED 行、其逐字错误文本仍在日志中）。
+//     【P3 勘误轮 2026-09-18 · Important-4】原写 `18 OK + 2 FAILED` 会被读成**打印态** ⇒ 口径改为
+//     「**打印态 1 条 / 用例级 2 条 + 退出码 `0xC0000409`**」。
+//     ⇒ 该 3 参形式在 fxc/D3DCompile 上也同样不存在（措辞即其风格：**规范级推断 + 本机实测**）。
 //  ② **但数值仍然不对（新登记 D5，本轮未修）**，故这两条用例**再次撤除**：
 //     · `[MaxPool(DX12)] maxpool grad_input max_diff=0.993`（阈值 1e-3）
 //     · `[AvgPool(DX12)] avgpool grad_input max_diff=0.110778`（同用例的 CPU 回退通道仍为 `0`
 //       ⇒ 错在 GPU 核，不在测试/几何）
 //     · 把助手从字节寻址 `addr = idx * 4u` 改成元素寻址 `idx` 后更差（`1.98` / `0.796`）。
-//     机理**推断**（未被隔离验证）：`D3DCompile`/`cs_5_1` 下**只有** `RWByteAddressBuffer` 的四参
-//     CAS 可用（typed `RWStructuredBuffer<*>` 家族**没有** `InterlockedCompareExchange`
-//     —— 离线实测 `X3088: ... does not have method`；`RWStructuredBuffer<uint>` 的
-//     `InterlockedAdd` 可用但救不了浮点），而本仓 DX12 的 `storage_buffer` UAV 一律按结构化创建
-//     （`dx12_descriptor_set.h:379-381`：`NumElements = size / 4`、`StructureByteStride = sizeof(float)`）
-//     ⇒ 「raw/字节地址视图 × 结构化描述符」不匹配。把 `StructureByteStride` 临时改成 0 的隔离实验
-//     让**所有**结构化核同时失效（GL/DX12 全线红）⇒ 无法干净归因，故只登记为**推断**。
-//     ⇒ **DX12 池化反向仍不可用**（不得写成「已可用」）；修复方向在 RHI 侧（为该缓冲提供
-//     `StructureByteStride == 0` 的 raw UAV 视图/描述符类型），**不在本轮的 shader 文本内**。
+//     【P3 勘误轮 2026-09-18 · Minor-1】上面这组数的**载重证据**是：`gpu_maxabs` **恰为 2 倍**
+//     （`1.986 = 2 × 0.993`、`0.221556 = 2 × 0.110778`）+ AvgPool 反向 `324/324` 元素**全非零差异**
+//     且 `first_mismatch = 0`；**不得**改用「`n_gpu == 2 × n_cpu` 占满 `144/144`」这类**带 epsilon 的
+//     非互斥分类桶**计数（`0 ≈ 2×0` 会把 108 个**零元素**计入「2×」桶，且 GL **通过态**行也打印同一个
+//     `108` ⇒ 自相矛盾）。
+//  ③ **根因 = 未定**（【P3 勘误轮 2026-09-18 · Important-2】取证轮的受控探针把原推断**削去/打断**）：
+//     · 已**排除/削弱**：① 值路径损坏 —— **同一 UAV 视图**下 `Load/Store` 往返**正确**；
+//       ② 重复派发 / 线程体重复执行 —— 每线程恰一次 `InterlockedAdd`，回读得 `asfloat(1)`。
+//     · **未判别**：CAS intrinsic 在本仓 **UAV 描述符**下的行为。
+//     · `D3DCompile`/`cs_5_1` 下 typed `RWStructuredBuffer<*>` 家族**没有** `InterlockedCompareExchange`
+//       （离线实测 `X3088: ... does not have method`；`RWStructuredBuffer<uint>` 的 `InterlockedAdd`
+//       可用但救不了浮点）**仍成立**，且本仓 DX12 的 `storage_buffer` UAV 一律按结构化创建
+//       （`dx12_descriptor_set.h:379-381`：`NumElements = size / 4`、`StructureByteStride = sizeof(float)`）
+//       —— 但这只是**候选根因之一**，**不得**再写「raw/字节地址视图 × 结构化描述符不匹配**就是**根因」。
+//     · ⚠️ **不得**把缺陷写成「**专属 `InterlockedCompareExchange` 用法**」—— 源码 CAS 循环逐行复核为
+//       **教科书式正确**、指不出任何错误写法 ⇒ 只能表述为「**缺陷定位于 CAS 原子路径**」。
+//     · ⚠️ 原「把 `StructureByteStride` 临时改成 0」的隔离实验**不构成归因证据**：它改的是**全局**
+//       描述符创建 ⇒ 让**所有**结构化核同时失效（GL/DX12 全线红）、无法干净归因；探针 B 对「raw 视图
+//       是否生效」亦**零判别力**（字节地址 `idx×4` 与元素下标/4 在数学上给出同一个 `81`）。
+//     · **unverifiable 附注**：「恰好 2×」可能是「**一次 spurious 重试后才收敛**」的固定点 ——
+//       已有可判别假设但**未做**：回读 CAS 的 `out original` 序列，或给重试循环加迭代计数。
+//  ④ **shader 文本内存在能给出正确数值的写法**（【P3 勘误轮 2026-09-18 · Important-1】取证轮 probe D：
+//     CAS 循环 → 普通 `Load/Store` 读改写，**RHI 一行未改**）⇒ 同一几何下 DX12 两条用例
+//     `max_diff = 0 / 7.45e-09`、`20 tests ran / 20 PASSED`。⚠️ **但该证据取自零写竞争几何**
+//     （`stride == kernel`：`36 线程 × 1 元/线程 = 36` 与 `36 × 9 = 324` 两个用例都是**每个输入只被写一次**）
+//     ⇒ **不能**据此认为一般重叠窗口也适用。⇒ 原句「修复方向在 RHI 侧（为该缓冲提供
+//     `StructureByteStride == 0` 的 raw UAV 视图/描述符类型），**不在本轮的 shader 文本内**」
+//     **已被证伪**；RHI 侧的 raw 描述符是**充分但非必要条件**；一般重叠窗口下是否存在**正确且原子**的
+//     shader 写法**尚未验证**。
+//     ⇒ **DX12 池化反向仍不可用**（不得写成「已可用」）。
 // 撤除而非早退（沿用 P3 判据）：用早退把它们变绿会掩盖上述事实。
 
 int main(int argc, char** argv) {
