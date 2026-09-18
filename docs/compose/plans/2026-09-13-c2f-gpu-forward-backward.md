@@ -3273,6 +3273,182 @@ git commit -m "feat(neural_network): C2f GPU 化验收 + 静默回退可见化 +
 - **验收判据**：`test_gpu_pooling_backward`（当前 GL 上已红/崩：maxpool 2x2 报 1 failure、avgpool 2x2 整数除零崩溃）转绿；`test_gpu_pooling` 保持 4/4。
 - **依赖**：**P4 的前置**（SPPF GPU 化必须先有可用的池化 GPU 核）。
 
+### P3 实施实况（2026-09-18，BASE `b776f422`，实现提交 `29b00426`）
+
+> **行号口径**：本节所有行号属于 **`29b00426`**（= 本笔实现提交落地后）。BASE 时点行号见「P3 的现成锚点」小节；
+> 同一笔内新增行使行号漂移，故两组数据分开列，**不得混用**。
+>
+> **⚠️ BASE 与提交父提交不同（外部并发提交，非本任务所为）**：开工实测 HEAD = `b776f422` ✓ 与本任务指定一致；
+> 但工作区**不干净**（6 个「非本任务」脏文件：`examples/灵枢/src/{app,views}.h/cpp`、`include/UI/Window/control/model.h`、
+> `include/UI/Window/scene.h`、`src/ui_core/window_manager.cpp`）。**会话进行中** HEAD 被外部推进到 `e68f4f42`
+> （`fix(灵枢/UI): 消息区滚动裁剪+思考折叠+IME候选窗修复`），该提交把这 6 个脏文件 + 2 个 README 收编入库。
+> **已逐文件核对 SHA256：与开工时快照逐字节相同**（`3CBD806A…`/`6C0D4DF1…`/`2651FDBB…`/`FFC2AE9A…`/`DE1216B6…`/`31B7C953…`），
+> 用户进行中工作**零损失**；且 `git diff --numstat b776f422 e68f4f42 -- <本任务 5 个文件>` **为空** ⇒ 该并发提交未触及本任务任何文件
+> ⇒ 本节全部基线数值（含 BASE 时点测量）与提交结果可比。`b776f422` 是 `e68f4f42` 的祖先，本笔提交的父提交为 `e68f4f42`。
+
+#### ① 三态原始数值（逐字）
+
+**A. 修复前（BASE `b776f422`，`test_gpu_pooling_backward.exe`，GL/AMD Radeon 610M）**
+
+```
+[GL 扩展探针] GL_EXT_shader_atomic_float=no, GL_NV_shader_atomic_float=no, GL_NV_shader_atomic_float64=no
+[  FAILED  ] gpu_pooling_backward_fixture.maxpool_2x2_backward_gpu_vs_cpu (1 failure)
+Unexpected exception: 计算着色器编译失败: ERROR: 0:56: 'atomicAdd' : no matching overloaded function found
+ERROR: 0:56: '' : compilation terminated
+[  CRASHED ] gpu_pooling_backward_fixture.avgpool_2x2_backward_gpu_vs_cpu   ← CRASH: divide by zero
+[  FAILED  ] …avgpool_3x3 / avgpool_5x5 / avgpool_3x3_pad1 / avgpool_5x5_pad2 / avgpool_3x3_batch2
+             （均 1 failure，均为 ERROR: 0:64: 'atomicAdd' : no matching overloaded function found）
+[==========] 10 tests ran
+[  PASSED  ] 3
+[  FAILED  ] 6
+[  CRASHED ] 1
+```
+
+**B. 修复后（提交 `29b00426`）**
+
+```
+test_gpu_pooling_backward : [==========] 12 tests ran / [  PASSED  ] 12        （0 FAILED / 0 CRASHED）
+test_gpu_pooling          : [==========] 4 tests ran  / [  PASSED  ] 4
+test_gpu_backward_tensor  : [==========] 18 tests ran / [  PASSED  ] 18
+test_gpu_c2f              : [==========] 22 tests ran / [  PASSED  ] 22   +  loss 轨迹 max_diff = 1.49012e-08（容差 0.0001）
+test_gpu_concat_layout    : [==========] 16 tests ran / [  PASSED  ] 16
+```
+
+新增 2 条 D3 判据的可观测签名（非 `max_diff` 孤证）：
+```
+[MaxPool GPU前向后CPU反向] 响亮失败(真实执行到断言): MaxPoolOperator::backward: 未执行前向传播或缓存已失效（GPU 前向不产出 argmax 索引，需走 backward_gpu_tensor）
+[AvgPool GPU前向后CPU反向] max_diff=0 first_mismatch=162 (n=162)          ← 断言为 DEBUG_EXPECT_EQ(first_mismatch, n)
+[MaxPool(GL)] maxpool grad_input max_diff=0                                ← 且 has_gpu_buffer()=true / has_host()=false / dX shape[2]=shape[3]=6（输入空间，非 dy 的 3）
+[AvgPool(GL)] avgpool grad_input max_diff=7.45058e-09 ; avgpool CPU-fallback dx max_diff=0
+```
+逐案数值（AvgPool 反向现在**真跑 GPU**，CAS 加法顺序不定 ⇒ 出现 ~1e-6 级舍入差，阈值 `1e-5f`）：
+`2x2=0`、`3x3=5.96046e-08`、`5x5=0`、`3x3s1p1=1.43051e-06`、`5x5s1p2=9.53674e-07`、`3x3 B=2 C=4=1.19209e-07`。
+
+**C. 反例实验（两轮，均 `#if 0 // 反例实验（P3）` 手法，全部事后还原）**
+
+- **C1（D1 反例）**：把两个 GLSL 反向核恢复「裸 `atomicAdd` + `#extension GL_EXT_shader_atomic_float : enable`」，CAS 助手用 `#if 0` 停用。
+  实测（`test_gpu_pooling_backward`）：`12 tests ran / 5 PASSED / 7 FAILED / 0 CRASHED`，
+  **红的恰好是全部 7 条依赖池化反向 shader 的用例**，且 7 条红**同一签名**：
+  `ERROR: 0:76`（maxpool）/ `ERROR: 0:78`（avgpool）`'atomicAdd' : no matching overloaded function found`。
+  · 绿（5）：`maxpool_3x3`、`maxpool_5x5`、`maxpool_3x3_pad1`（走 CPU 回退分支）+ 新增 `maxpool_gpu_forward_cpu_backward_fails_loudly`、`avgpool_gpu_forward_cpu_backward_matches_cpu`。
+  · **行号 0:56/0:64 → 0:76/0:78 的漂移**：本节新增的注释/守卫行落在 shader 文本之前，**属预期**；BASE 的 0:56/0:64 已在 A 段逐字留档。
+  · 与 BASE 的差异（6F/1C → 7F/0C）：BASE 里 `avgpool_2x2` 是先撞 **D2 的整数除零**（`CRASH`）才没机会走到 shader 编译；
+    D2 修好后它改为直接暴露同一个 shader 编译错误 ⇒ **红的总数由 7 变为 7（构成由 6F+1C 变为 7F）**，不是新增缺陷。
+  同轮 `test_gpu_backward_tensor`：`18 tests ran / 16 PASSED / 2 FAILED`，**红的恰好是本轮新增的 2 条池化用例**
+  ⇒ 证明这 2 条用例是**唯一**触达池化反向 shader 的覆盖，且均**载重**。
+- **C2（D2 放置点反例）**：把 `derive_out_hw` 调用退回计划字面口径（**只**写在 GPU 成功分支里）。
+  实测 `test_gpu_pooling_backward`：`12 tests ran / 11 PASSED / 1 FAILED`；`test_gpu_backward_tensor`：`18 tests ran / 17 PASSED / 1 FAILED`。
+  **两侧红的各只有 1 条、且都是本轮新增的 `avgpool`（通用核）用例**，失败断言逐字为
+  `Expected: fwd.value().has_gpu() is true / Actual: false`。
+  · **这一轮给出本节最重要的负面信息**：**11/12 与 17/18 在计划字面口径下照样全绿** ——
+    因为 (a) 2×2 快路径的前向核不需要 `out_h_/out_w_`，成功分支再写也来得及；
+    (b) 非 2×2 的 AvgPool 通用核在 `out_h_=0` 时 `out_elements=0` ⇒ `allocate_gpu_tensor` 拒绝 ⇒ **静默回退 CPU**，
+    而 CPU `forward` 顺手把 `out_h_/out_w_` 写对了 ⇒ 既有 10 例**完全看不见**这个缺陷。
+    ⇒ 「本修复的放置点」与「通用核静默回退」此前**双双无测试覆盖**，这也是本节新增 `has_gpu()` 断言的理由。
+    该缺陷的**取证口径**：`forward_device` 的 `ComputeOutput` 走 `cpu_result`（`has_gpu()==false`）还是 `gpu_result`（`has_gpu()==true`），
+    是**布尔可观测签名**，与数值无关（两条路径数值本来就相同 ⇒ `max_diff` 对此零区分力）。
+
+#### ② 变更文件 / 符号 / 行号（行号属 `29b00426`）
+
+| 文件 | 符号 / 位置 | 行号 |
+|---|---|---|
+| `include/AI/neural_network/gpu/shaders/pooling_shader.h` | `k_maxpool_backward_glsl`（`+40/−10`）：删 `#extension`、binding 3 改 `uint dxu[]`(`:217`)、新增 `AtomicAddFloat` CAS(`:228-235`)、调用点(`:283`) | `:210` / `:217` / `:228` / `:283` |
+| 同上 | `k_avgpool_backward_glsl`：binding 1 改 `uint dxu[]`(`:308`)、CAS 助手(`:313-320`)、调用点(`:378`) | `:303` / `:308` / `:313` / `:378` |
+| 同上 | HLSL 侧两个 `AtomicAddFloat`（`:541`/`:618`）**一字未改**（保持 GLSL/HLSL 同构：同线程映射、同 dispatch 组数、同 push_constants） | `:541` / `:618` |
+| `include/AI/neural_network/operators/pooling_operator.h` | `MaxPoolOperator::backward_gpu_tensor` 声明(`:54`) / `AvgPoolOperator::backward_gpu_tensor` 声明(`:129`)（`+13/−0`，旧声明一字未动） | `:54` / `:129` |
+| `src/AI/neural_network/operators/pooling_operator.cpp` | 新增 `derive_out_hw()`（唯一一处输出几何公式，带符号中间量避免无符号回绕） | `:53-69` |
+| 同上 | `MaxPoolOperator::forward_device`：D2 调用(`:607`) + D3 失效缓存(`:617-618`) | `:587` / `:607` / `:617` |
+| 同上 | `MaxPoolOperator::backward` 门禁收紧（`cached_max_indices_.empty()`/几何缺失 ⇒ `not_initialized`，`:498`）+ 索引表长度一致性守卫（`:516`） | `:492` / `:498` / `:516` |
+| 同上 | **新增** `MaxPoolOperator::backward_gpu_tensor`（绑定序 dy=0/x=1/y=2/dx=3，与 `maxpool_backward_gpu_impl` 同序；`gpu_dx.host_data().clear()` `:711`） | `:653` / `:674` / `:711` |
+| 同上 | `AvgPoolOperator::forward_device`：D2 调用(`:1022`) + D3 失效缓存(`:1031`) | `:1002` / `:1022` / `:1031` |
+| 同上 | `AvgPoolOperator::backward` 门禁补 `out_h_<=0 \|\| out_w_<=0` ⇒ `not_initialized` | `:877` / `:887` |
+| 同上 | **新增** `AvgPoolOperator::backward_gpu_tensor`（绑定序 dy=0/dx=1；`host_data().clear()` `:1109`） | `:1064` / `:1080` / `:1109` |
+| `tests/ai/neural_network/test_gpu_pooling_backward.cpp` | 夹具新增 **GL 扩展能力探针**（一次性打印，D1 决策依据留档）(`:68`) | `:68` |
+| 同上 | **新增** `maxpool_gpu_forward_cpu_backward_fails_loudly`(`:319`) / `avgpool_gpu_forward_cpu_backward_matches_cpu`(`:362`)（D3 两条行为判据） | `:319` / `:362` |
+| `tests/ai/neural_network/test_gpu_backward_tensor.cpp` | 新增 `check_maxpool_backward_gpu_tensor`(`:275`) / `check_avgpool_backward_gpu_tensor`(`:327`) + 两个 GL 用例(`:807`/`:818`)；DX12 用例**撤除**并就地登记 D4(`:828`) | `:275` / `:327` / `:807` / `:818` / `:828` |
+
+**放置点偏离计划的说明（必须显式声明）**：计划字面口径要求「GPU **成功分支**写 `out_h_/out_w_`」，
+本实现改为**在两个 `forward_device` 里 `run_gpu_forward` 之前**写（公式相同）。
+理由见 C2：`AvgPoolOperator::forward_gpu_impl` 的通用分支**自己就把 `out_h_/out_w_` 当参数**
+（`pool_forward_general_gpu_impl(input, …, static_cast<size_t>(out_h_), static_cast<size_t>(out_w_), …)`），
+fresh 实例上恒为 0 ⇒ `out_elements=0` ⇒ 通用前向核**恒静默回退 CPU**；在成功分支里赋值**修不好这一条**（那时核已跑完）。
+CPU 回退分支会用自己的 `forward()` 覆写同一组值（取值相同）⇒ 对回退路径无副作用。
+
+#### ③ `git diff --numstat`（提交 `29b00426`，5 文件）
+
+```
+40      10      include/AI/neural_network/gpu/shaders/pooling_shader.h
+13      0       include/AI/neural_network/operators/pooling_operator.h
+294     2       src/AI/neural_network/operators/pooling_operator.cpp
+155     0       tests/ai/neural_network/test_gpu_backward_tensor.cpp
+126     0       tests/ai/neural_network/test_gpu_pooling_backward.cpp
+```
+（`git show --numstat 29b00426` 同值，`5 files changed, 628 insertions(+), 12 deletions(-)`。
+本任务开工时的 `git diff --numstat HEAD -- src include tests docs/compose` **只**含上述 5 行 ——
+即外部并发提交 `e68f4f42` 落地工作区后，本任务的文件是唯一改动；此前那 6 个脏文件已被外部提交收编。）
+
+#### ④ SHA256 前后值相等（反例实验的还原证据）
+
+| 文件 | 反例实验前 = 还原后 |
+|---|---|
+| `include/AI/neural_network/gpu/shaders/pooling_shader.h` | `753CB03A00CBF514AC79F93CE7BDFAAAB1AD5E20DEE9CE4A7C1849D090A3186D` |
+| `src/AI/neural_network/operators/pooling_operator.cpp` | `75F47D9A8FAAF409D35053F9FA9A3355EB98A6F3B8C55CC387E60557B05DB9E2` |
+| `tests/ai/neural_network/test_gpu_pooling_backward.cpp` | `5901FEF751945581DF315451C3AF156E8293647E9FCF9EBE5DD386AE80DCA43C`（仅 mtime 刷新以强制 TU 重编，字节未变） |
+| `tests/ai/neural_network/test_gpu_backward_tensor.cpp` | `02A2679E09AF857173E67A76EF6A5D99F4A95C9E0F3DA628E2E453B2F903286A`（同上） |
+| `include/AI/neural_network/operators/pooling_operator.h` | `D32557958DA89626F32F32536551C063A73DD21BC76982B414FDCAF54EABE03D` |
+
+- 还原手段：**全部用 `edit` 逐字节写回**；**未**使用 `git checkout/restore/clean/stash`。
+- 事后 grep 临时标记（`反例实验` / `#if 0`）在 5 个文件上**零命中**（已复核）。
+- **TU 真重编证据**（构建日志中该 `.cpp` 名出现在 `xxx.vcxproj -> xxx.exe` 之前）：
+  `pooling_operator.cpp`（多次）、`test_gpu_pooling_backward.cpp`、`test_gpu_backward_tensor.cpp`。
+- **D1 的前置探针（决策依据，先于任何改动执行）**：`rhi::opengl::glew_manager::is_extension_supported(...)` 实测
+  `GL_EXT_shader_atomic_float=no, GL_NV_shader_atomic_float=no, GL_NV_shader_atomic_float64=no`。
+  ⇒ **「只换 `#extension` 行」这条路在本机不成立**（不存在任何可用的浮点原子扩展），
+  且原代码的 `#extension` 声明本身不报错、只在 `atomicAdd` 处报重载缺失（「写了扩展名」≠「驱动提供 float 重载」）。
+  故按主选路线改 **核心 `atomicCompSwap` CAS 循环**（GLSL 4.2+，零扩展依赖），**未**动 HLSL、**未**改算法结构。
+
+#### ⑤ 既有数值基线：**未移动**
+
+- `test_gpu_c2f` 的 `[fanout-gate] loss 轨迹 max_diff = 1.49012e-08` —— 与计划基线**逐位相同**。
+- `test_gpu_concat_layout` 16/16、`test_gpu_backward_tensor` 既有 16 例、`test_gpu_pooling` 4/4（`max_diff=0`）全部不变。
+- 预期依据（已实跑核对成立）：SPPF 的 MaxPool 是 `(k,1,k/2)` ⇒ `gpu_kernel_supported()` 恒 false ⇒ 走 CPU 前向/反向，
+  `cached_max_indices_` 由 CPU `forward` 正常写入 ⇒ D3 的缓存失效不触及它；
+  全仓再无第二处生产/DAG 级 `MaxPool(2,2,0)`（`grep` 复核：仅测试文件与 `builtin_registry` 的默认构造工厂）。
+- ⚠️ **不构成结论的部分**：本机 GL 为 AMD Radeon 610M；**DX12 池化反向仍未被证实**（见 D4）。
+
+#### ⑥ 只登记、未处置的残留项
+
+- **D4（本轮新发现，重要）—— DX12 池化反向从未成功编译**。按任务边界**不在本任务修 HLSL**，新增的 2 条 DX12 池化用例
+  已**撤除**（不用注释/早退把红测试变绿）；GL 用例保留且绿。原始失败日志（逐字）：
+  ```
+  Unexpected exception: 着色器编译失败: …\Shader@0x…(26,16-74): error X3013: 'InterlockedCompareExchange': no matching 3 parameter intrinsic method
+  …\Shader@0x…(26,16-74): error X3013: Possible intrinsic methods are:
+  …\Shader@0x…(26,16-74): error X3013:     RWByteAddressBuffer<uint>.InterlockedCompareExchange(uint, uint, uint, out uint original)
+  [  FAILED  ] gpu_backward_tensor_dx12_fixture.maxpool_backward_gpu_tensor_vs_cpu_hlsl (1 failure)
+  [  FAILED  ] gpu_backward_tensor_dx12_fixture.avgpool_backward_gpu_tensor_vs_cpu_hlsl (1 failure)
+  ```
+  根因指向 `pooling_shader.h` HLSL 侧 `AtomicAddFloat` 的 `dx_raw.InterlockedCompareExchange(addr, new, old)` **三参形式**
+  在本机 DXC 无匹配重载（候选是 `RWByteAddressBuffer<uint>` 的**四参**形式，且 `asint(...)` 的 `int` 与 `uint` 形参也不匹配）。
+  ⇒ 与 1.14.20 的 DX12 批处理迁移同源：**HLSL 文本从未在 DX12 上真跑过**。
+- **`gl_shader.h:369` 抛异常而非返回 false** ⇒ 算子**无法干净回退**：GL 的 `create_shader` 抛 `rhi_error`，
+  而 `include/rhi/compute_shader.h:234` 的 `if (!shader_unique)` 是**死分支** ⇒ shader 编译失败会**穿透整个前向/反向**
+  而不是降级为 `result.error_message`。本轮的 D1 修复**绕开**了它（不再触发编译失败），
+  但**该结构性缺陷仍在**：任何未来的 GLSL 笔误都会以异常形式炸穿调用栈。
+- **`pooling_operator.cpp:586` / `:858`（BASE 行号）的 `[DIAG]` 常驻 INFO 日志**（`<MaxPool> [DIAG] entering backward_gpu_impl`）：
+  行号在 `29b00426` 变为 `:638` / `:1051`。属调试残留，位于 `run_gpu_backward` 旧通道；**未删**（超出最小改动）。
+- **口径澄清：修复前已绿的 3 例（`maxpool_3x3` / `maxpool_5x5` / `maxpool_3x3_pad1`）走的是「GPU 反向不可用 → 回退 CPU 验证」分支**
+  （测试 `:111-131`，`max_diff=0`），**不是**真 GPU 反向通过 —— **不得**在台账/CHANGELOG 里写成「3 例真跑通 GPU 反向」。
+  **修复后它们仍是同一分支**（非 2×2 的 MaxPool 的 `gpu_kernel_supported()` 恒 false，这是设计约束不是缺陷）。
+  真跑 GPU 反向的是 `maxpool_2x2` 与 6 条 AvgPool 用例（AvgPool 的 `gpu_kernel_supported()` 恒 true）。
+- **MaxPool 索引表长度守卫属 guard-only（防护性）**：全库 `forward()` 恒定把 `cached_max_indices_` resize 成
+  `N*C*out_h*out_w`，**未找到**能触发不一致的生产者 ⇒ **不得**写成「已证缺陷」；它的作用是关掉
+  `pooling_operator.cpp:500`（BASE 行号）那处**无边界检查**的越界读。
+- **`test_gpu_pooling_general` 在 Release 下从未构建过，且当前**编译失败**（既有、与本任务无关）**：
+  `tests/ai/neural_network/test_gpu_pooling_general.cpp(78,22)` 与 `(108,22)`：
+  `error C2440: 无法从 std::vector<float,…> * 转换为 const Tensor *`。
+  ⇒ 全库没有能覆盖「非 2×2 通用前向核在 fresh 实例上是否真跑 GPU」的既有目标（这正是 C2 揭露的覆盖空洞）。
+  **未修**（不在本任务范围）。
+
 ### P4 —— SPPF 的 GPU 前向是死代码 + `test_gpu_sppf` 挂在聚合上却红
 
 - **症状**：SPPF 的 `forward_device` 永远无法成功 ⇒ 生产链上**每轮静默回退 CPU 前向**（用户实跑日志已见证反向侧的同类回落）。
@@ -3686,6 +3862,11 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7
 
 ## 待办队列
 - **P3（T4）池化反向整体坏（0 工作组 / AvgPool 整数除零）← 开工起点**（= P4 前置；锚点已实测复核，见下）
+  · **【2026-09-18 完成】实现提交 `29b00426`，见「P3 实施实况」**：D1（GLSL 浮点原子 → CAS）/ D2（GPU 链补齐输出几何）/
+    D3（GPU 前向失效 CPU 反向缓存 + 门禁收紧）/ 新增两算子 `backward_gpu_tensor` 全部落地；
+    `test_gpu_pooling_backward` **10 例 3P/6F/1C → 12/12**（0 FAILED / 0 CRASHED）。
+    **仍挂账**：**D4 = DX12 池化反向 HLSL 从未编译成功**（`InterlockedCompareExchange` 三参报 X3013，本轮只登记未修，
+    新增的 DX12 用例已撤除而非改绿）⇒ **P4 的 DX12 前置仍未成立**。
 - P4（T5）SPPF 死代码 + test_gpu_sppf 聚合红（**依赖 P3**）
 - P5（T6）I1 RHI 绑定镜像 8 处绕过路径（潜伏；已获「增强与缺点填补」授权）
 - P6（T7）test_inference / test_yolov8_train 链接缺口
@@ -3725,8 +3906,16 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7
   ⇒ `dr.success = true`、返回**全零 dX**（静默）。AvgPool 侧则先在 `:290` 整数除零崩溃（早于 dispatch）。
 - 两类的 `sync_cpu_backward_cache_from_gpu`（`:595-605` / `:866-876`）**只补 `cached_input_`**，
   **不补** `out_h_`/`out_w_`/`cached_max_indices_` ⇒ 这条链需单独决策（见下）
-- 验收：`test_gpu_pooling_backward`（**11 例**，GL-only 夹具 `:55`；当前 GL 上已红/崩）**转绿**；
-  `test_gpu_pooling` 保持 **4/4**。两者**不在** `test_ai` 聚合里（只有 `test_gpu_sppf` 在 `tests/ai/CMakeLists.txt:617`）。
+- 验收：`test_gpu_pooling_backward`（**11 例** ← **【2026-09-18 补正】实测为 10 例**：该文件 `DEBUG_TEST_F` 计数 = 10，
+  BASE 实测 stdout 为 `[==========] 10 tests ran / [  PASSED  ] 3 / [  FAILED  ] 6 / [  CRASHED  ] 1`；
+  「11 例」系计划书笔误。**另一处计划与实际不符**：该目标在 Release 下**此前从未构建过** —— 基线产物目录是
+  `build/tests/Release/<模块>/`，本次是首次构建 `build/tests/Release/neural_network/test_gpu_pooling_backward.exe`
+  （同目录已有 `test_gpu_pooling.exe`，说明只是 `test_gpu_pooling_backward` 漏建、非目录约定不同），
+  GL-only 夹具 `:55`；当前 GL 上已红/崩）**转绿**（**已实现 → 见「P3 实施实况」：修复后 12/12 = 原 10 例 + 新增 2 条 D3 判据**）；
+  `test_gpu_pooling` 保持 **4/4**（已复跑，`max_diff=0`）。两者**不在** `test_ai` 聚合里（只有 `test_gpu_sppf` 在 `tests/ai/CMakeLists.txt:617`）。
+- **【2026-09-18 补正】上一条的「开工前须向用户呈报一个设计岔路」已由用户裁定 = 方案 A**（清 `cached_max_indices_` +
+  门禁收紧 ⇒ MaxPool 该链**响亮失败**）；AvgPool 侧则**不适用**该岔路（其 CPU 反向不需 argmax ⇒ 取回缓存后可用且正确）。
+  两条不对称语义**各自有用例**（`test_gpu_pooling_backward:319` / `:362`）。
 - **⚠️ 开工前须向用户呈报一个设计岔路**：MaxPool 的 CPU 反向依赖 argmax 下标，而 **GPU 前向核不产出 argmax** ⇒
   「GPU 前向 → CPU 反向」无法靠补 `out_h_`/`out_w_` 修好。
   · 方案 A（计划方向）= 清 `cached_max_indices_` + 门禁收紧为「两者都非空」⇒ 该链**响亮失败**（不再静默全零）；
