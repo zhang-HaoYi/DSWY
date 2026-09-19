@@ -733,6 +733,19 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_old_channel_stale_output_cach
 
     // ③ dy 元素数 = bc*OH*OW = 4*2*2 = 16 ⇒ **恰好穿过**「dy vs 前向几何」尺寸守卫
     //    ⇒ 这条用例唯一能拦下它的就是「驻留 y 同源」守卫
+    //    〔**2026-09-19 补正（P4 收尾轮 / T1·R6 fail）**：上句**自 R1（`aa40a26b`）起已为假** ——
+    //      实际拦下本用例的**不是**「驻留 y 同源」守卫（其判据是**基数相等**；且此处 y 已在 ② 被
+    //      R1 清空 ⇒ 该分支**根本不被求值**），而是**缺缓存守卫**：
+    //      `pooling_operator.cpp:439`（时点 = `d5fecf8b`）的
+    //      `if (!input_cache.has_gpu_buffer() || !output_cache.has_gpu_buffer())` —— 它在
+    //      `check_maxpool_backward_residency` 里位于**基数/同源守卫之前**（① 在 ④ 之前，
+    //      ① = `:439-443`、④ = `:471-477`）。
+    //      **实测 stdout（本会话实跑，GL 后端，逐字）**：
+    //        `[旧通道 MaxPool 驻留输出缓存陈旧] 响亮失败: MaxPool backward GPU: 缺少前向 GPU 输入/输出缓存`
+    //      （**不是**「驻留 y 元素数 4 ≠ 16」）。该实测与上方
+    //      `maxpool_stale_output_cache_backward_fails_loudly` 的〔2026-09-19 补正（P4 返工轮 / R1）〕
+    //      「载重判据由『同源守卫』**迁移为**『缺前向 GPU 输出缓存守卫』」**互相印证**，
+    //      原句（撰写于 R1 之前）与本补正**不再矛盾**；原句保留仅为存史。〕
     auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
     DEBUG_EXPECT_TRUE(gop != nullptr);
     if (!gop) return;
