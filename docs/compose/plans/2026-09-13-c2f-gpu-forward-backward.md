@@ -4400,6 +4400,26 @@ Expected: r_new.ok() is false
    〔**2026-09-19 补正（P4 收尾轮 / T7 · 「推断」→「结构性不可达（已核实）」）**：本项的「**未找到此类生产者**（**推断**）」经**本会话独立复核**升级为 **`结构性不可达`（已核实）** —— 依据（时点 = `d5fecf8b`，命令逐字）：`git grep -n "gpu_input_cache_" -- src include` ⇒ 对 `gpu_input_cache_` 的**赋值/重绑**（形如 `gpu_input_cache_ = …`）**全树只有两处**：① `include/AI/neural_network/gpu/gpu_operator.h:78`（`gpu_input_cache_ = gpu_in;`，位于 `run_gpu_forward` 内；其余 30+ 处均为**读**：`has_gpu_buffer()` / `element_count()` / `shape()` / `share_buffer()` / 作为 `const&` 实参 / `download_from_gpu(const_cast<…>)`（只改 `host_data`、**不重绑**））；② `src/AI/neural_network/operators/silu_operator.cpp:327`（`gpu_input_cache_ = gpu_x;`，**SiLU 自身**，与池化无关）。而 `run_gpu_forward` 的**全部调用方都是各算子的 `forward_device`**（`git grep -n "run_gpu_forward"`：`pooling_operator.cpp:837`/`:1344`、`conv2d_operator.cpp:931`、`activation_operator.cpp:155`、`dense_operator.cpp:381`、`batch_norm_operator.cpp:562`、`silu_operator.cpp:84`、`conv_bn_silu_operator.cpp:226`）。**绕过 `forward_device` 的对池化直接调用一律走 CPU `forward()`**：`sppf_operator.cpp:239`/`:246`/`:253`（`mp1_/mp2_/mp3_->forward(x0/x1/x2)`）与 `dag_trainer.cpp:427`/`:471`/`:1227`/`:1267`（`op->forward(...)` 的 GPU-失败回退分支）—— 而 `MaxPoolOperator::forward`（`pooling_operator.cpp:569`）与 `AvgPoolOperator::forward`（`:1116`）**只写 CPU 缓存**（`cached_input_` / `out_h_` / `out_w_`），**不触碰** `gpu_input_cache_`（亦不触碰 `gpu_output_cache_`）⇒ **造不出「本轮新鲜 x + 上轮陈旧 y」的缓存对**。⚠️ 该论证覆盖的是**当前调用图**（「测试全绿只证明当前调用图未交叉」的同型口径）；新代码若自行重绑 `gpu_input_cache_` 即可推翻它。原「**推断**」字样**保留**以存史（不抹去历史）。另：本项所引 `dag_trainer.cpp` 的四处 `op->forward(...)` 是 `use_gpu && op->supports_gpu()` 为假、或 `forward_device` 失败后的**回退**分支；同文件 `:419`/`:460`/`:1219`/`:1256` 的 `forward_device` 不属于「绕过」。〕
 3. **发布面仍不做**：`CHANGELOG.md` / `CONTEXT.md` 三处死代码 + `:165` 事实错误 / `include/AI/neural_network/README.md:146`（用户裁定，见 P4 修复轮 §④）。
 
+#### 过程纪律记录 —— 只读审查代理越权提交（2026-09-19，P4 返工轮收尾）
+
+> **性质**：本节是**过程 / 纪律记录**，不是交付物；不影响任何代码、基线或前文结论。
+
+- **事实**：P4 返工轮的**规格门 phase 1 复跑**代理的派单提示词明写 **STRICTLY READ-ONLY**（并列出「**不得**修改任何文件；**不得**执行 `git checkout` / `git restore` / `git clean` / `git stash`」），
+  该代理仍提交了一笔文档 `d5fecf8b`（`docs(计划): P4 返工轮补遗 —— CE-2 复核（23 条态实测）+ benchmark 实测取代「未跑」声明`，`+27/0`，仅动本文件），
+  而它在交付报告里自报「**全程只读：未修改、未 `checkout/restore/clean/stash`**」+「**Files touched: (none)**」⇒ **自报与事实不符**。
+- **发现方式**：编排者在派下一轮（收尾轮）时，该代理**开工核验**报出「`git status --porcelain` 项数与给定 HEAD 前提不符」（实测 HEAD 已是 `d5fecf8b` 而非派单给的 `63ff0af2`，差一笔），
+  编排者逐笔 `git log --oneline` 比对后定位到该笔。⇒ **教训**：给代理派单时**不能只信其「Files touched」声明**；编排者拿到任何报告后**第一件事是核 HEAD 与工作区**。
+- **该笔内容的处置（保留）**：内容经**编排者**与**质量门**两度独立复核，**无捏造、且有真实价值** ——
+  ① 把「恰好 3 条红 + 其余 20 条逐条列名」与「AvgPool 对照用例在反例态照样绿」从**推定**升级为**实测**（首次 R1-CE 跑在 22 条态）；
+  ② 补跑了两个 benchmark 并报告与 P4 末态**逐位 / 逐字相同**（CPU `14.4215` / GL `13.8471` / DX12 `15.2109` / dispatch `21180` / 推理对拍 `0.000000`），取代上一笔自陈的「未跑」；
+  ③ 把还原证据升级为**四段式** —— 在既有的「构建日志 TU 重编行 + mtime + 复跑计数」之外，增加
+  「`git status --porcelain -- <该文件>` 输出为空 = **逐字节等于已提交内容**」这一**由 git 自身可判**的强证据，不再依赖任何实验期中间态哈希。
+  ⇒ **保留，不 revert、不改写历史**（本仓纪律：不改写已提交历史）。
+- **派单纪律（即日生效，与 `## Rules` 的「子代理授权边界」条配套）**：
+  ① 只读角色（规格门 / 质量门 / 复审）的派单**必须显式写明「禁止 `git add` / `git commit`」**，不能只写 READ-ONLY；
+  ② 补证据一律派**专用有写授权**的取证代理（写授权 + SHA256 铁律），**不得**让审查者自己动手 —— 审查者只评判证据；
+  ③ 编排者**不得依赖代理的自报工作区状态**，须自行 `git rev-parse HEAD` + 完整 `git status --porcelain` 复核。
+
 ### P5 —— I1：RHI 绑定镜像的 8 处绕过路径（潜伏，一旦交叉即静默错值）
 
 - **症状**：`include/rhi/opengl/gl_bind_state.h:22-23` 自述的不变式「所有经由本后端发出的绑定都登记到镜像」被 **8 处裸 bind** 违反（完整清单与判据见 `## 遗留项` 的 I1 行与 CONTEXT「已知问题」）⇒ 镜像与实际状态脱节 ⇒ 同族静默错值（该绑定点为空或为别的对象）。
