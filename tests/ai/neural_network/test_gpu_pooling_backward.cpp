@@ -492,17 +492,22 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_stale_output_cache_backward_f
     DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(4));
 
     // ② 第二次前向：H/W 非偶数 ⇒ 2x2 快路径拒绝 ⇒ **CPU 回退**（`gpu_input_cache_` 已被本轮
-    //    输入覆盖为 100 元素，而 `gpu_output_cache_` 仍停在上轮的 4 元素 ⇒ 缓存对不同源）
+    //    输入覆盖为 100 元素）
+    //    〔**2026-09-19 补正（P4 返工轮 / R1）**：原断言 `gpu_output_cache().element_count() == 4`
+    //      钉的是「非 GPU 出口**留下**上轮陈旧 y」这一**缺陷态**；R1 起非 GPU 出口会**释放** y 缓存
+    //      ⇒ 现值 **0**。因此本条用例的载重判据由「驻留 y 同源守卫」**迁移为**「缺前向 GPU 输出缓存守卫」
+    //      （两者同码 `unavailable`，判据强度不变）；「同源守卫」自身的分支经 `forward_device` 已**不可达**
+    //      （详见 `check_maxpool_backward_residency` 的 ④ 注释与本文件
+    //      `maxpool_same_cardinality_stale_output_cache_backward_fails_loudly`）。〕
     auto in2 = make_input({1, 4, 5, 5}, 11);
     auto f2 = op.forward_device(gpu::ComputeInput::from_cpu(in2, LayoutKind::image));
     DEBUG_EXPECT_TRUE(f2.ok());
     if (!f2.ok()) return;
     DEBUG_EXPECT_FALSE(f2.value().has_gpu());  // 布尔签名：确实回退成了 CPU 结果
     DEBUG_EXPECT_EQ(op.gpu_input_cache().element_count(), static_cast<size_t>(100));
-    DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(4));
+    DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(0));
 
-    // ③ dy 元素数 = bc*OH*OW = 4*2*2 = 16 ⇒ **恰好穿过**既有「dy 元素数 vs 前向几何」守卫，
-    //    所以这条用例唯一能拦下它的就是新增的「y 缓存同源」守卫。
+    // ③ dy 元素数 = bc*OH*OW = 4*2*2 = 16 ⇒ **恰好穿过**既有「dy 元素数 vs 前向几何」守卫
     auto grad = make_input({1, 4, 2, 2}, 99);
     gpu::GpuTensor gpu_grad;
     DEBUG_EXPECT_TRUE(to_gpu_tensor(ctx, gpu_grad, grad));
@@ -715,14 +720,16 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_old_channel_stale_output_cach
     DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(4));
 
     // ② 第二次前向：H/W 非偶数 ⇒ 2x2 快路径拒绝 ⇒ **CPU 回退**（`gpu_input_cache_` 已被本轮
-    //    输入覆盖为 100 元素，而 `gpu_output_cache_` 仍停在上轮的 4 元素 ⇒ 缓存对不同源）
-    //    与既有**新**通道用例 `maxpool_stale_output_cache_backward_fails_loudly`（`:474`）同构。
+    //    输入覆盖为 100 元素）
+    //    〔**2026-09-19 补正（P4 返工轮 / R1）**：原断言 `gpu_output_cache().element_count() == 4`
+    //      钉的是缺陷态（非 GPU 出口留下上轮 y）；R1 起该出口**释放** y 缓存 ⇒ 现值 **0**，
+    //      载重判据由「同源守卫」迁移为「缺缓存守卫」（同码 `unavailable`）。〕
     auto f2 = op.forward_device(gpu::ComputeInput::from_cpu(in2, LayoutKind::image));
     DEBUG_EXPECT_TRUE(f2.ok());
     if (!f2.ok()) return;
     DEBUG_EXPECT_FALSE(f2.value().has_gpu());  // 布尔签名：确实回退成了 CPU 结果
     DEBUG_EXPECT_EQ(op.gpu_input_cache().element_count(), static_cast<size_t>(100));
-    DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(4));
+    DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(0));
 
     // ③ dy 元素数 = bc*OH*OW = 4*2*2 = 16 ⇒ **恰好穿过**「dy vs 前向几何」尺寸守卫
     //    ⇒ 这条用例唯一能拦下它的就是「驻留 y 同源」守卫
@@ -1051,6 +1058,165 @@ DEBUG_TEST_F(gpu_pooling_backward_dx12_fixture, pooling_backward_refused_on_dx12
         DEBUG_EXPECT_EQ(c.first_mismatch, c.n);
         DEBUG_EXPECT_TRUE(c.max_diff < k_diff_threshold);
     }
+}
+
+// ==============================================================================
+// 【R1（P4 返工轮）】**基数相同但来源不同**的陈旧 y —— 守卫零区分力，须由
+// `MaxPoolOperator::forward_device` 的非 GPU 出口清 `gpu_output_cache_` 堵住
+//
+// 构造（规格门静态论证 → 本轮**实测复现**）：
+//   ① 同一 `(2,2,0)` 实例：`forward_device([1,4,4,4])` 成功 ⇒ y = 4*2*2 = **16** 元素；
+//   ② 再 `forward_device([1,4,5,4])`：H=5 为奇数 ⇒ 2x2 快路径拒绝（`pooling_operator.cpp:109-113`）
+//      ⇒ **CPU 回退**；而 `derive_out_hw` 已在尝试前把 `out_h_/out_w_` 写成 2/2；
+//   ③ dy = `[1,4,2,2]` = 16 元素 ⇒ `bc = 80/(5*4) = 4`、`bc*oh*ow = 4*2*2 = 16` ⇒
+//      **尺寸守卫（`16 == dy.size()`）与「同源」守卫（`y.count 16 == 16`）双双通过** ⇒
+//      反向核按 `x[in_idx] == y[out_idx]` 用**陈旧 y** 定位 argmax ⇒ 新鲜 x 与陈旧 y 恒不相等
+//      ⇒ 一次原子加都不执行 ⇒ **success + 全零 dX**（本仓最坏形态：静默错值 + 不回退 CPU）。
+//
+// ── 零区分力说明（必须随用例一起读）──
+// 本构造证明「驻留 y 同源」守卫的实际判据是**基数相等**而**不是来源同一** ⇒ 守卫**拦不住**它；
+// 唯一有效处置是 R1：`forward_device` 的两条非 GPU 出口同时清 `gpu_output_cache_`
+// ⇒ 该场景退化为「缺 y 缓存」⇒ 两条反向入口都**响亮失败**（`unavailable`）。
+//
+// 载重判据（布尔签名，非 `max_diff`）：两条反向入口的 `!ok()`；修复前的红签名由 `else` 分支打印。
+// ==============================================================================
+DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_same_cardinality_stale_output_cache_backward_fails_loudly) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    // CPU 参考（同一 in2/grad、走**纯 CPU** 实例）：用于打印「未拦截」时的对照
+    auto in2 = make_input({1, 4, 5, 4}, 11);
+    auto grad = make_input({1, 4, 2, 2}, 99);
+    operators::MaxPoolOperator op_cpu(2, 2, 0);
+    auto cpu_f = op_cpu.forward(in2);
+    auto cpu_b = op_cpu.backward(grad);
+    DEBUG_EXPECT_TRUE(cpu_f.ok() && cpu_b.ok());
+    if (!cpu_b.ok()) return;
+    // dX 的形状是**输入**形状 `[1,4,5,4]`（80 元素），其中 16 个非零（4 通道 × 4 个输出位置各散一次）
+    DEBUG_EXPECT_EQ(cpu_b.value().size(), static_cast<size_t>(80));
+    {   // 非零计数也是可观测签名（位置类：散射式反向里「散到几个位置」是离散量）
+        size_t nz = 0;
+        for (size_t i = 0; i < cpu_b.value().size(); ++i) {
+            if (cpu_b.value().data()[i] != 0.0f) ++nz;
+        }
+        DEBUG_EXPECT_EQ(nz, static_cast<size_t>(16));
+    }
+
+    operators::MaxPoolOperator op(2, 2, 0);
+    op.set_compute_device(compute::compute_device::RHI);
+
+    // ① 第一次前向成功 ⇒ y 卡在 16 元素
+    auto in1 = make_input({1, 4, 4, 4}, 7);
+    auto f1 = op.forward_device(gpu::ComputeInput::from_cpu(in1, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(f1.ok());
+    if (!f1.ok()) return;
+    DEBUG_EXPECT_TRUE(f1.value().has_gpu());
+    DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(16));
+
+    // ② 第二次前向：H=5 奇数 ⇒ 快路径拒绝 ⇒ CPU 回退（出口必须清 y 缓存）
+    auto f2 = op.forward_device(gpu::ComputeInput::from_cpu(in2, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(f2.ok());
+    if (!f2.ok()) return;
+    DEBUG_EXPECT_FALSE(f2.value().has_gpu());   // 布尔签名：确实回退成了 CPU 结果
+    // ⭐ 载重断言（R1 的核心）：非 GPU 出口必须已释放 y 缓存 —— 否则下方反向会静默全零
+    DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(0));
+    // x 缓存仍是**本轮新鲜**输入（由 run_gpu_forward 写入）⇒ 不参与本缺口，无需清理
+    DEBUG_EXPECT_EQ(op.gpu_input_cache().element_count(), static_cast<size_t>(80));
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+
+    // ③ 旧通道：dy 元素数 16 == bc*oh*ow == 陈旧 y 的基数 ⇒ 两条守卫都拦不住
+    auto r_old = gop->run_gpu_backward(grad);
+    DEBUG_EXPECT_FALSE(r_old.ok());
+    if (!r_old.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(r_old.error()),
+                        static_cast<int>(mylib::error_code::unavailable));
+        std::cout << "[基数相同/陈旧 y · 旧通道] 响亮失败: " << r_old.message() << std::endl;
+    } else {
+        dx_print("[基数相同/陈旧 y · 旧通道] ⚠️ 未拦截（预期: success + 全零 dX）",
+                 dx_compare(cpu_b.value(), r_old.value().values().data(), r_old.value().size()));
+    }
+
+    // ③' 新通道：同样必须响亮失败
+    gpu::GpuTensor gpu_grad;
+    DEBUG_EXPECT_TRUE(to_gpu_tensor(ctx, gpu_grad, grad));
+    auto r_new = gop->backward_gpu_tensor(gpu_grad);
+    DEBUG_EXPECT_FALSE(r_new.ok());
+    if (!r_new.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(r_new.error()),
+                        static_cast<int>(mylib::error_code::unavailable));
+        std::cout << "[基数相同/陈旧 y · 新通道] 响亮失败: " << r_new.message() << std::endl;
+    } else {
+        gpu::GpuTensor dl = r_new.value().share_buffer();
+        ctx.download_from_gpu(dl);
+        dx_print("[基数相同/陈旧 y · 新通道] ⚠️ 未拦截（预期: success + 全零 dX）",
+                 dx_compare(cpu_b.value(), dl.host_data().data(), dl.host_data().size()));
+    }
+}
+
+// ==============================================================================
+// 【R1 对照（P4 返工轮）】**同一「基数相同 + 上轮 y 残留」场景在 AvgPool 上不产生错值** ——
+// 用以实证「该缺口不适用 AvgPool ⇒ AvgPool 零改动」的结论（不是为对称而改）。
+//
+// 静态取证（本文件 `pooling_operator.cpp` 的 bind 点，逐行核对）：
+//   · MaxPool 反向**两条**入口都绑 4 个缓冲 `dy=0, x=1, **y=2**, dx=3`（旧通道 `:313-318`、
+//     新通道 `:1067-1071`）⇒ 核内读 y；
+//   · AvgPool 反向**两条**入口只绑 2 个 `dy=0, dx=1`（`:394-395` / `:1486-1488`）⇒ **从不读 y**
+//    （与 `AvgPoolOperator::backward_gpu_tensor` 上方的既有注释「AvgPool 反向**不需要**前向输出缓存
+//     （无 argmax）」一致）。
+// 因此本用例**预期成功且数值正确**（与 MaxPool 同场景的「响亮失败」形成对照）。
+// 可观测签名：`ok()==true` + 与 CPU 参考逐元素一致（`first_mismatch == n`），并打印 `max|dX|` 量级。
+// ==============================================================================
+DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_same_cardinality_scenario_backward_still_correct) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    auto in2 = make_input({1, 4, 5, 4}, 11);
+    auto grad = make_input({1, 4, 2, 2}, 99);
+
+    operators::AvgPoolOperator op_cpu(2, 2, 0);
+    auto cpu_f = op_cpu.forward(in2);
+    auto cpu_b = op_cpu.backward(grad);
+    DEBUG_EXPECT_TRUE(cpu_f.ok() && cpu_b.ok());
+    if (!cpu_b.ok()) return;
+
+    operators::AvgPoolOperator op(2, 2, 0);
+    op.set_compute_device(compute::compute_device::RHI);
+
+    // ① 成功一次（GPU）⇒ y 缓存被写入；② 再前向（H=5 奇数 ⇒ 快路径拒绝）⇒ CPU 回退
+    auto f1 = op.forward_device(gpu::ComputeInput::from_cpu(make_input({1, 4, 4, 4}, 7),
+                                                           LayoutKind::image));
+    DEBUG_EXPECT_TRUE(f1.ok());
+    if (!f1.ok()) return;
+    DEBUG_EXPECT_TRUE(f1.value().has_gpu());
+    auto f2 = op.forward_device(gpu::ComputeInput::from_cpu(in2, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(f2.ok());
+    if (!f2.ok()) return;
+    DEBUG_EXPECT_FALSE(f2.value().has_gpu());   // 布尔签名：CPU 回退
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+    auto r = gop->run_gpu_backward(grad);      // 旧通道（证明该通道在 AvgPool 上依旧可用）
+    DEBUG_EXPECT_TRUE(r.ok());
+    if (!r.ok()) {
+        std::cout << "[AvgPool 同场景] 反向失败: " << r.message() << std::endl;
+        return;
+    }
+    dx_cmp_result c = dx_compare(cpu_b.value(), r.value().values().data(), r.value().size());
+    dx_print("AvgPool 同场景（不绑 y ⇒ 不受陈旧 y 影响）", c);
+    DEBUG_EXPECT_EQ(c.first_mismatch, c.n);
+    DEBUG_EXPECT_TRUE(c.max_diff < k_diff_threshold);
 }
 
 // ==============================================================================
