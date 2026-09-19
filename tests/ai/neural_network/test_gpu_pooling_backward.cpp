@@ -1460,6 +1460,33 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, backward_channel_guard_consistency_sa
         // ⭐ 载重断言（任务 B）：失败出口的 y 必须为空（入口即失效）
         DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(0));
     }
+
+    // ── ⑧ AvgPool「n 整除 oh*ow 但驻留 x 推出的 B*C 不符」子状态：任务 A **唯一的行为差异**观测点 ──
+    // 状态：`forward_device([1,2,6,6])` GPU 成功 ⇒ x=72、`bc_x = 72/36 = 2`、out=3/3；
+    // 传 **9 元素** 的 dy ⇒ `9 % 9 == 0`（过助手 ②）、`bc_dy = 1 ≠ bc_x = 2` ⇒ 命中助手 ③。
+    // 为什么单列这一状态：内联版（任务 A 之前的新通道）在同一状态走的是
+    // `bc == 0 || bc*oh*ow != n` 那条，输出**短**消息「梯度元素数与前向几何不一致」；
+    // 助手 ③ 输出的是**更详细**的「…（驻留 x 推出 B*C=2，dy 推出 B*C=1）」。
+    // 这是本轮切助手在**错误码 / 检查顺序不变**的前提下唯一的行为差异（消息细化），
+    // 故必须有一处**实测**（而不是读码推断）来钉住它 —— 本块即该观测点。
+    {
+        operators::AvgPoolOperator op(2, 2, 0);
+        op.set_compute_device(compute::compute_device::RHI);
+        auto f = op.forward_device(
+            gpu::ComputeInput::from_cpu(make_input({1, 2, 6, 6}, 21), LayoutKind::image));
+        DEBUG_EXPECT_TRUE(f.ok() && f.value().has_gpu());
+        DEBUG_EXPECT_EQ(op.gpu_input_cache().element_count(), static_cast<size_t>(72));
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+        DEBUG_EXPECT_TRUE(gop != nullptr);
+        if (!gop) return;
+        auto dy = make_input({1, 1, 3, 3}, 55);   // 9 元素：整除 9，但推不出 bc=2
+        auto o = probe_old_channel(gop, dy);
+        auto n = probe_new_channel(gop, ctx, dy);
+        assert_channels_agree("跨通道/x 与 dy 推 BC 不符(AvgPool)", o, n, /*expect_same_message=*/true);
+        DEBUG_EXPECT_EQ(o.err, static_cast<int>(mylib::error_code::invalid_argument));
+        // 载重断言：两条通道给出的都是**详细**形式（含两端 B*C），不是内联版的短形式
+        DEBUG_EXPECT_TRUE(o.msg.find("驻留 x 推出 B*C=") != std::string::npos);
+    }
 }
 
 // ==============================================================================
