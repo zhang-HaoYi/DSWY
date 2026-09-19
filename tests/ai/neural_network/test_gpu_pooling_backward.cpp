@@ -6,6 +6,10 @@
 // - 覆盖多种 kernel_size（2x2、3x3、5x5）
 // - 覆盖带 padding 场景
 // - 使用小输入，便于手工验证 CPU 参考正确性
+// - 〔池化收口轮 / 任务 A〕**跨通道一致性**：同一实例状态下两条反向通道
+//   （`run_gpu_backward` / `backward_gpu_tensor`）必须给出同一 `error_code`
+//   —— 两条通道的驻留判据已合并到同一助手，本项是该不变量的回归保护
+//   （用例 `backward_channel_guard_consistency_same_state`）
 //
 // 原理：
 // - backward 前必须先执行 forward（缓存输入 / 最大值索引供反向使用）
@@ -27,6 +31,7 @@
 #include <random>
 #include <cmath>
 #include <memory>
+#include <string>
 
 using namespace AI::neural_network;
 
@@ -470,6 +475,15 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_gpu_forward_cpu_backward_matc
 // ⚠️ 与 AvgPool 的**语义不对称**：AvgPool 的反向核只绑 [0]=dy、[1]=dx 两个缓冲
 //（见 `avgpool_backward_gpu_tensor` 与 `k_avgpool_backward_glsl` 的 binding 注释），
 // **不使用** `gpu_output_cache_` ⇒ 本守卫**只适用 MaxPool**，不移植到 AvgPool。
+//
+// 〔**2026-09-19 补正（池化收口轮 / 任务 A + 任务 B）**：上面「机理」段描述的是**改动前**的基类行为
+//   （`gpu_output_cache_` 只在成功分支写、失败既不清也不置空）—— 其中「失败既不清也不置空」
+//   **自本轮起为假**：`GpuOperator::run_gpu_forward` 已在**入口无条件失效** y（见 `gpu_operator.h`
+//   的契约注释，任务 B）⇒「本轮新鲜 x + 上轮陈旧 y」这一缓存对在基类层面已被排除。
+//   同时「本守卫」自任务 A 起**只有一处实现**（匿名命名空间的 `check_maxpool_backward_residency`
+//   ④，两条通道共用）⇒ 本段所述判据的**代码位置**已不在 `backward_gpu_tensor` 内联处。
+//   本用例**保留**（它仍是「同基数不同源 ⇒ 必须响亮失败」的唯一覆盖面），但其载重判据自 R1 起
+//   如该用例内〔2026-09-19 补正〕所述已迁移为「缺前向 GPU 输出缓存守卫」。〕
 // ==============================================================================
 DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_stale_output_cache_backward_fails_loudly) {
     auto& ctx = compute::compute_context::instance();
@@ -1232,6 +1246,220 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_same_cardinality_scenario_bac
     dx_print("AvgPool 同场景（不绑 y ⇒ 不受陈旧 y 影响）", c);
     DEBUG_EXPECT_EQ(c.first_mismatch, c.n);
     DEBUG_EXPECT_TRUE(c.max_diff < k_diff_threshold);
+}
+
+// ==============================================================================
+// 【池化收口轮 / 任务 A】**跨通道一致性**：同一实例状态下两条反向通道必须给出同一 `error_code`
+//
+// 背景（任务 A 的改动）：同一组驻留判据原先在**两处**各写一遍（旧通道调
+// `check_maxpool_backward_residency` / `check_avgpool_backward_residency`，新通道内联同码守卫），
+// 同步责任只写在注释里 ⇒ 将来只改一份会让两条通道对**同一状态**给出**不同**结论
+// （一条拒绝、另一条静默走错值）。本轮把两条通道合并到同一助手后，本用例是这条不变量的
+// **唯一观测点**：状态矩阵（每个状态各自构造在**独立实例**上）——
+//   ① **冷实例**（从未前向）：两条通道都必须拒绝（`unavailable`）；
+//   ② **缺 y**（曾 GPU 成功过、本轮 CPU 回退 ⇒ R1 + 基类入口失效后 y 为空）：`unavailable`；
+//   ③ **dy 与几何不匹配**：`invalid_argument`；
+//   ④ **y 基数与本次几何不同源**：`unavailable`（唯一能打到助手 ④ 的构造，见下）。
+// 判据一律是 `error_code`（**不是** `max_diff`，也不是消息文本）；消息另作二级断言（见 `expect_same_message`）。
+//
+// ── ④ 的构造法（**当前唯一可达路径**，须随本用例一起读）──
+// 基类入口失效（任务 B）+ R1 之后，「经 `forward_device` 的出口」已无法留下「y 非空但与本次几何
+// 不同源」的状态（非 GPU 出口必清 y、成功出口必覆写 y）⇒ 本状态走**纯 CPU 前向**构造：
+//   `forward_device([1,4,4,4])`（GPU 成功 ⇒ x=64、y=16、out=2/2）
+//   再直接调 `op.forward([1,4,6,6])` —— 纯 CPU 口**不触碰 GPU 缓存**（只写 `cached_input_` /
+//   `cached_max_indices_` / `out_h_/out_w_`）⇒ 状态 =（x=64、y=16、out=3/3）
+//   ⇒ 助手 ③ 用 `bc = 64/(4*4) = 4`、`bc*oh*ow = 36`，传 36 元素的 dy ⇒ ③ 通过、**④ 命中**（y=16 ≠ 36）。
+// ⚠️ 该构造同时是一条**反面证据**：纯 CPU 前向仍能留下陈旧缓存对（基类入口失效覆盖不到它 ——
+//    见 `gpu_operator.h` 契约注释里点明的例外）⇒ 助手 ④ 必须继续保留作纵深防御。
+// ==============================================================================
+struct channel_outcome {
+    bool ok = false;
+    int err = 0;
+    std::string msg = "(ok)";
+};
+
+// 旧通道探针（CPU 梯度进出）：`run_gpu_backward` → `backward_gpu_impl`
+static channel_outcome probe_old_channel(gpu::GpuOperator* gop, const Tensor& dy) {
+    channel_outcome c;
+    auto r = gop->run_gpu_backward(dy);
+    c.ok = r.ok();
+    if (r.ok()) return c;   // ok 时不读 message（result 的 message 只在 failure 下有定义）
+    c.err = static_cast<int>(r.error());
+    c.msg = r.message();
+    return c;
+}
+
+// 新通道探针（GPU 张量进出）：`backward_gpu_tensor`
+static channel_outcome probe_new_channel(gpu::GpuOperator* gop, compute::compute_context& ctx,
+                                         const Tensor& dy) {
+    channel_outcome c;
+    gpu::GpuTensor g;
+    if (!to_gpu_tensor(ctx, g, dy)) {   // dy 上传失败 ⇒ 本探针无效（-1 不会与任何 error_code 撞上）
+        c.err = -1;
+        c.msg = "(dy 上传失败，探针无效)";
+        return c;
+    }
+    auto r = gop->backward_gpu_tensor(g);
+    c.ok = r.ok();
+    if (r.ok()) return c;
+    c.err = static_cast<int>(r.error());
+    c.msg = r.message();
+    return c;
+}
+
+// 断言两条通道对同一状态给出同一结论。
+// `expect_same_message` 只对**四条驻留判据**路径为真（两条通道跑同一助手 ⇒ 消息同源）；
+// 入口**专有前提**（如 AvgPool 新通道的「必须有 x」）不在其中 ⇒ 那种状态只断言 `error_code`。
+static void assert_channels_agree(const char* tag, const channel_outcome& o,
+                                  const channel_outcome& n, bool expect_same_message) {
+    std::cout << "[" << tag << "] 旧通道: ok=" << o.ok << " err=" << o.err << " msg=\"" << o.msg
+              << "\" | 新通道: ok=" << n.ok << " err=" << n.err << " msg=\"" << n.msg << "\""
+              << std::endl;
+    DEBUG_EXPECT_EQ(static_cast<int>(o.ok), static_cast<int>(n.ok));
+    DEBUG_EXPECT_EQ(o.err, n.err);   // ⭐ 载重断言：同一状态 ⇒ 同一 error_code
+    if (expect_same_message) {
+        // 用 `==` 而不是 `DEBUG_EXPECT_EQ`：后者走 `debug_test_to_string` 字符串化，
+        // 对 std::string 不是逐字比较（本仓框架陷阱）
+        DEBUG_EXPECT_TRUE(o.msg == n.msg);
+    }
+}
+
+DEBUG_TEST_F(gpu_pooling_backward_fixture, backward_channel_guard_consistency_same_state) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    // ── ① MaxPool 冷实例：从未前向（缓存全空、几何全 0）──
+    {
+        operators::MaxPoolOperator op(2, 2, 0);
+        op.set_compute_device(compute::compute_device::RHI);
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+        DEBUG_EXPECT_TRUE(gop != nullptr);
+        if (!gop) return;
+        auto dy = make_input({1, 2, 3, 3}, 37);
+        auto o = probe_old_channel(gop, dy);
+        auto n = probe_new_channel(gop, ctx, dy);
+        assert_channels_agree("跨通道/冷实例(MaxPool)", o, n, /*expect_same_message=*/true);
+        DEBUG_EXPECT_EQ(o.err, static_cast<int>(mylib::error_code::unavailable));
+    }
+
+    // ── ② MaxPool 缺 y：曾 GPU 成功过 ⇒ 再 CPU 回退（非 GPU 出口清 y）──
+    {
+        operators::MaxPoolOperator op(2, 2, 0);
+        op.set_compute_device(compute::compute_device::RHI);
+        auto f1 = op.forward_device(
+            gpu::ComputeInput::from_cpu(make_input({1, 1, 4, 4}, 7), LayoutKind::image));
+        DEBUG_EXPECT_TRUE(f1.ok() && f1.value().has_gpu());
+        auto f2 = op.forward_device(
+            gpu::ComputeInput::from_cpu(make_input({1, 4, 5, 5}, 11), LayoutKind::image));
+        DEBUG_EXPECT_TRUE(f2.ok() && !f2.value().has_gpu());
+        // 状态前提：y 已被释放（否则本状态就不叫「缺 y」）
+        DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(0));
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+        DEBUG_EXPECT_TRUE(gop != nullptr);
+        if (!gop) return;
+        auto dy = make_input({1, 4, 2, 2}, 99);
+        auto o = probe_old_channel(gop, dy);
+        auto n = probe_new_channel(gop, ctx, dy);
+        assert_channels_agree("跨通道/缺 y(MaxPool)", o, n, /*expect_same_message=*/true);
+        DEBUG_EXPECT_EQ(o.err, static_cast<int>(mylib::error_code::unavailable));
+    }
+
+    // ── ③ MaxPool dy 与几何不匹配：助手 ③（尺寸守卫）──
+    {
+        operators::MaxPoolOperator op(2, 2, 0);
+        op.set_compute_device(compute::compute_device::RHI);
+        auto f = op.forward_device(
+            gpu::ComputeInput::from_cpu(make_input({1, 2, 6, 6}, 21), LayoutKind::image));
+        DEBUG_EXPECT_TRUE(f.ok() && f.value().has_gpu());   // x=72 ⇒ bc=2、out=3/3 ⇒ dy 需 18
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+        DEBUG_EXPECT_TRUE(gop != nullptr);
+        if (!gop) return;
+        auto dy = make_input({1, 4, 2, 2}, 55);   // 16 ≠ 18
+        auto o = probe_old_channel(gop, dy);
+        auto n = probe_new_channel(gop, ctx, dy);
+        assert_channels_agree("跨通道/dy 不匹配(MaxPool)", o, n, /*expect_same_message=*/true);
+        DEBUG_EXPECT_EQ(o.err, static_cast<int>(mylib::error_code::invalid_argument));
+    }
+
+    // ── ④ MaxPool y 基数与本次几何不同源（助手 ④；构造法见本段上方注释）──
+    {
+        operators::MaxPoolOperator op(2, 2, 0);
+        op.set_compute_device(compute::compute_device::RHI);
+        auto f1 = op.forward_device(
+            gpu::ComputeInput::from_cpu(make_input({1, 4, 4, 4}, 7), LayoutKind::image));
+        DEBUG_EXPECT_TRUE(f1.ok() && f1.value().has_gpu());
+        DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(16));
+        // 纯 CPU 前向：把 out_h_/out_w_ 改成 3/3（GPU 缓存**不动**）
+        auto cpu_only = op.forward(make_input({1, 4, 6, 6}, 13));
+        DEBUG_EXPECT_TRUE(cpu_only.ok());
+        // 状态前提（本状态的立论基础）：y 仍是上一轮 GPU 前向留下的 16 元素
+        DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(16));
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+        DEBUG_EXPECT_TRUE(gop != nullptr);
+        if (!gop) return;
+        auto dy = make_input({1, 4, 3, 3}, 99);   // 36 = bc(4) * 3 * 3 ⇒ ③ 通过、④ 命中
+        auto o = probe_old_channel(gop, dy);
+        auto n = probe_new_channel(gop, ctx, dy);
+        assert_channels_agree("跨通道/y 基数不同源(MaxPool)", o, n, /*expect_same_message=*/true);
+        DEBUG_EXPECT_EQ(o.err, static_cast<int>(mylib::error_code::unavailable));
+    }
+
+    // ── ⑤ AvgPool 冷实例：两条通道都拒绝，但**消息不同源**（各入口的专有前提不同，见下）──
+    {
+        operators::AvgPoolOperator op(2, 2, 0);
+        op.set_compute_device(compute::compute_device::RHI);
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+        DEBUG_EXPECT_TRUE(gop != nullptr);
+        if (!gop) return;
+        auto dy = make_input({1, 2, 3, 3}, 37);
+        auto o = probe_old_channel(gop, dy);   // 旧通道：助手 ①「前向几何缓存缺失」
+        auto n = probe_new_channel(gop, ctx, dy);   // 新通道：入口专有前提「缺少前向 GPU 输入缓存」
+        assert_channels_agree("跨通道/冷实例(AvgPool)", o, n, /*expect_same_message=*/false);
+        DEBUG_EXPECT_EQ(o.err, static_cast<int>(mylib::error_code::unavailable));
+    }
+
+    // ── ⑥ AvgPool dy 与几何不匹配：两条通道都走助手 ② ⇒ 同码**同消息** ──
+    {
+        operators::AvgPoolOperator op(2, 2, 0);
+        op.set_compute_device(compute::compute_device::RHI);
+        auto f = op.forward_device(
+            gpu::ComputeInput::from_cpu(make_input({1, 2, 6, 6}, 21), LayoutKind::image));
+        DEBUG_EXPECT_TRUE(f.ok() && f.value().has_gpu());   // x=72 ⇒ bc=2、out=3/3 ⇒ dy 需 2*3*3=18
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+        DEBUG_EXPECT_TRUE(gop != nullptr);
+        if (!gop) return;
+        auto dy = make_input({1, 4, 2, 2}, 55);   // 16 元素，`16 % 9 != 0` ⇒ 助手 ② 短消息
+        auto o = probe_old_channel(gop, dy);
+        auto n = probe_new_channel(gop, ctx, dy);
+        assert_channels_agree("跨通道/dy 不匹配(AvgPool)", o, n, /*expect_same_message=*/true);
+        DEBUG_EXPECT_EQ(o.err, static_cast<int>(mylib::error_code::invalid_argument));
+    }
+    // ── ⑦【池化收口轮 / 任务 B 的直接判据】基类入口失效：**AvgPool** 的非 GPU 出口在失败后
+    //    也不得留下上一轮的 y ──
+    // 为什么必须用 AvgPool 而不是 MaxPool：MaxPool 的 `forward_device` 出口**自己**清了 y（R1）
+    // ⇒ 观察不到基类的效果；AvgPool **有意不清**（其两条反向通道都不绑 y，见
+    // `AvgPoolOperator::forward_device` 的 R1 取证段）⇒ 让「失败后 y 为空」成立的**唯一**机制
+    // 就是 `GpuOperator::run_gpu_forward` 的入口失效。
+    // ⚠️ 本块是**任务 B 的唯一可证伪观测点**：把 `gpu_operator.h` 的入口失效那一行去掉，本块必红
+    //（本报告附了该反例实验的实测 stdout）。
+    {
+        operators::AvgPoolOperator op(2, 2, 0);
+        op.set_compute_device(compute::compute_device::RHI);
+        auto f1 = op.forward_device(
+            gpu::ComputeInput::from_cpu(make_input({1, 4, 4, 4}, 7), LayoutKind::image));
+        DEBUG_EXPECT_TRUE(f1.ok() && f1.value().has_gpu());
+        // 状态前提：第 1 轮 GPU 成功 ⇒ y = bc(4) * 2 * 2 = 16
+        DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(16));
+        auto f2 = op.forward_device(
+            gpu::ComputeInput::from_cpu(make_input({1, 4, 5, 5}, 11), LayoutKind::image));
+        DEBUG_EXPECT_TRUE(f2.ok() && !f2.value().has_gpu());   // H=5 为奇数 ⇒ 快路径拒绝 ⇒ CPU 回退
+        // ⭐ 载重断言（任务 B）：失败出口的 y 必须为空（入口即失效）
+        DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(0));
+    }
 }
 
 // ==============================================================================

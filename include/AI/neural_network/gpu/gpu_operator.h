@@ -44,7 +44,24 @@ public:
     // 通用 GPU 输入准备 + 核执行（具体算子 forward_device 内部调用）
     // @param in 设备感知输入（GPU→共享 buffer；CPU→本层自传上传，1 次）
     // @return success: 持有 GPU 缓冲的输出；failure: GPU 路径不可用，调用方回退 CPU
+    //
+    // ── `gpu_output_cache_` 契约（池化收口轮 / 任务 B：不变量放回**所有者**处）──
+    // **`gpu_output_cache_` 仅在本函数成功返回后被写入；入口即无条件失效**
+    // ⇒ 消费方可将**失败分支**留下的 `gpu_output_cache_` 视为**未定义**
+    //   （本实现的入口失效使它实际恒为空张量，但契约只承诺「不得读」）。
+    // 为什么必须在入口失效：本函数有 **5 个失败出口**（`!gpu_enabled()` / allocate 失败 /
+    // upload 失败 / 无输入数据 / `forward_gpu_impl` 失败），而 y 只在成功分支 `:85` 写 ⇒
+    // 出口逐一打补丁既易漏又不可证（且只覆盖本基类的调用者，不覆盖绕过本函数的前向）；
+    // 入口一处失效用一个动作覆盖全部 5 个出口。
+    // 成功路径随后**覆写** y ⇒ 对本轮成功的调用**零副作用**；旧 y 缓冲的释放时点由
+    // 「下一次成功赋值」提前到「本次入口」，批处理链对该 buffer 的保活由
+    // `compute_shader.h` 的 `bound_storage_buffer_owners_` 强引用负责，与本缓存无关。
+    // ⚠️ **不经本函数的路径不受此约束**：`MaxPoolOperator::forward()`（纯 CPU 前向）、
+    // `C2fOperator::forward_device` 的 `!want_gpu` 早退、`ConvBnSiLUOperator` 训练态子链委托
+    // 都不调用 `run_gpu_forward` ⇒ 它们仍可能在本缓存里留下**上一轮**的 y
+    //（这些实例当前无人读 y，但**不要**据此假定「非空 ⇒ 本轮产出」在**所有**入口都成立）。
     mylib::result<GpuTensor> run_gpu_forward(const ComputeInput& in) {
+        gpu_output_cache_ = GpuTensor();   // 入口失效：失败分支的 y ⇒ 未定义（见上方契约）
         if (!gpu_enabled()) {
             return mylib::result<GpuTensor>::failure(
                 mylib::error_code::unavailable, "GPU 路径不可用");
@@ -146,6 +163,9 @@ protected:
                                   // ⚠️ 可能被旧通道反向的输入补传改写（见 silu 的
                                   // backward_gpu_impl 驻留缓存重传），Task 4/5 不要把它当纯前向产物读
     GpuTensor gpu_output_cache_;  // 本层 GPU 输出缓存（dispatch 成功，不下载）
+                                  // 不变量「非空 ⇒ 本轮前向产出」由 `run_gpu_forward` 的
+                                  // **入口失效 + 成功分支写入**共同保证（见该函数上方契约）；
+                                  // 绕过 `run_gpu_forward` 的前向路径不在该保证内。
 };
 
 } // namespace AI::neural_network::gpu
