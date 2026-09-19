@@ -4323,6 +4323,27 @@ Expected: r_new.ok() is false
 | **可复核哈希** | 本轮代码提交态（**LF**）= `BABE9431DC005F060C8B5BD584A1276F878EB23D75BF0D97CEAC89BC8208F62C`（时点 = `aa40a26b`，取法 = `git cat-file blob aa40a26b:src/AI/neural_network/operators/pooling_operator.cpp`）；同内容的**工作区 CRLF** = `5813AE8CE33B7B3E951208AD770630956B23FF9EEE1BC092B39809C66C8C13F7`。**实验前 = 实验后 = 上面两值**（逐位相同，本轮实测） |
 | `2B1A662D…` | **本实验未使用该值**（它不可由仓库任何状态导出，见 §⑤ 补正）⇒ 本节还原证据**不以它为载重** |
 
+**CE-2 复核（2026-09-19 返工轮内补跑；把「23 条用例态」下的枚举与「AvgPool 对照在反例态里照样绿」从**推定**升级为**实测**）**：
+
+- **动机**：上表的「其余 20 条（逐条列名）」与「AvgPool 对照用例在反例态照样绿」在本节首次落盘时**尚未在 23 条态上直接观测**（首次 R1-CE 跑在**22 条态**：当时尚无 `avgpool_same_cardinality_scenario_backward_still_correct`）。
+  本代理随后在**已提交内容**（`aa40a26b`）上以**同一停用手法**补跑一次，逐字记录如下。
+- **停用态与极性**：三处 `gpu_output_cache_ = gpu::GpuTensor();` 分别被 `#if 0`/`#endif` 包住
+  （`#if 0` 在 `:853` / `:862` / `:882`，`#endif` 在 `:855` / `:864` / `:884`；被测语句在 `:854` / `:863` / `:883`）——
+  与上表「极性逐行核对」一行**逐数相同**（独立复核一致）。停用态工作区哈希 = `88F262AD2B5C2D721C1B634F8069FB3427F6801C2E549F21CF6372F84BC743BF`（CRLF，`Get-FileHash`）。
+- **构建日志（TU 真重编）**：`pooling_operator.cpp` 行出现在 `test_gpu_pooling_backward.vcxproj -> …exe` 之前。
+- **观测（逐字）**：
+  `[  FAILED  ] …maxpool_stale_output_cache_backward_fails_loudly (1 failure)`、
+  `[  FAILED  ] …maxpool_old_channel_stale_output_cache_backward_fails_loudly (1 failure)`、
+  `[  FAILED  ] …maxpool_same_cardinality_stale_output_cache_backward_fails_loudly (3 failures)`，
+  计数行 `[==========] 23 tests ran` / `[  PASSED  ] 20` / `[  FAILED  ] 3`（逐条数 `[       OK ]` = **20**）。
+  红签名（两条入口同）：`[[基数相同/陈旧 y · 旧/新通道] ⚠️ 未拦截（预期: success + 全零 dX）] 非零=0/80 (CPU 参考=16) first_mismatch=1 max_diff=9.75 max\|CPU dX\|=9.75 max\|GPU dX\|=0`。
+- **AvgPool 对照用例在反例态里照样绿（R1 未生效也不受影响 = 「缺口不适用 AvgPool」的**实测**实证）**：
+  `[AvgPool 同场景（不绑 y ⇒ 不受陈旧 y 影响）] 非零=64/80 (CPU 参考=64) first_mismatch=80 max_diff=0 max\|CPU dX\|=2.4375 max\|GPU dX\|=2.4375`。
+- **还原证据（三段式 + 本轮最强的第四段）**：① 还原后构建日志含该 TU 重编行；② 文件 `mtime` 晚于还原编辑、早于提交；
+  ③ 复跑计数 `[==========] 23 tests ran` / `[  PASSED  ] 23`（0 FAILED / 0 CRASHED）；
+  ④ **`git status --porcelain -- src/AI/neural_network/operators/pooling_operator.cpp` 输出为空**（= 逐字节等于**已提交内容**）
+  ＋工作区 CRLF `5813AE8C…13F7` 与提交态 LF `BABE9431…8F62C` 同内容 —— 即**还原正确性由 git 自身可判**，不再依赖任何「实验期中间态」哈希。
+
 **收尾核对（带限定可复跑命令）**：`git grep -n -E "反例实验|P4PROBE|#if 0" -- src include tests`
 ⇒ 仅剩「R5 补正」列出的 **8 处既有命中**（5 处 `反例实验` 注释 + 3 处第三方 `stb_truetype.h` 的 `#if 0`）；
 **本轮改动的两个文件（`src/AI/neural_network/operators/pooling_operator.cpp`、`tests/ai/neural_network/test_gpu_pooling_backward.cpp`）零命中**。
@@ -4353,6 +4374,12 @@ Expected: r_new.ok() is false
 
 - ⚠️ 本轮**未**跑 `test_gpu_cpu_benchmark` / `_dx12`（P4 修复轮已跑且判「未移动」；本轮改动只影响池化的**非 GPU 出口**缓存清理，
   与 benchmark 路径无交集）⇒ **不作数值未移动的声明**（未实测）。
+  〔**2026-09-19 补正（返工轮内补跑，本代理实测）**：上句已**被取代** —— 两 benchmark 已在**最终源码（= 提交内容 `aa40a26b`）**上重编重跑，结果如下（**逐字**）：
+  `test_gpu_cpu_benchmark` = `[  PASSED  ] 2`，`CPU: 首轮loss=22.8506 末轮loss=14.4215` / `OpenGL(GPU): 首轮loss=22.8506 末轮loss=13.8471`，
+  `GPU 真实 dispatch 次数: 21180`，`[infer-融合开/关] GPU/CPU 输出 max_diff = 0.000000`；
+  `test_gpu_cpu_benchmark_dx12` = `[  PASSED  ] 2`，`CPU: 末轮loss=14.4215` / `DX12(GPU): 末轮loss=15.2109`，`dispatch 次数: 21180`，`max_diff = 0.000000`。
+  ⇒ 与 P4 修复轮末态**逐位/逐字相同**（CPU 末轮 `14.4215`、GL `13.8471`、DX12 `15.2109`、dispatch `21180`、推理对拍 `0.000000`）⇒ **数值基线未移动（已实测）**。
+  ⚠️ 仍**不作计时结论**（本轮计时受并发负载污染：CPU 段 `18.2s` vs 空闲态 `14.8s`）。〕
 - ⚠️ benchmark **一律不作计时结论**（本机并发负载污染）。
 
 **只登记、未处置（本轮）**：
