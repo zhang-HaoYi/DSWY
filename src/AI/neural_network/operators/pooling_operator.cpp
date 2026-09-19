@@ -435,6 +435,10 @@ mylib::result<Tensor> avgpool_backward_gpu_impl(
 // 成立（也是本意）的是「**四条守卫**的文本未改」（守卫语义逐条与本助手同码）。
 // ⇒ 两处判据必须**同步**修改；
 // 「把新通道也切到本助手」登记为后续候选（不是本轮的改动）。
+// 〔**2026-09-19 补正（池化收口轮 / 任务 A）**：该候选**已在本轮完成** ——
+//   `MaxPoolOperator::backward_gpu_tensor` 的四条内联守卫已删除，改为在本函数体（同一位置、
+//   同一顺序）调用**本助手** ⇒ 「同一组判据存在两份实现、靠注释维持同步」的结构性风险已除根；
+//   上面那句「两处判据必须同步修改」**自本轮起不再适用**（只剩一处实现），原文保留以存史。〕
 // ══════════════════════════════════════════════════════════════════════════════
 mylib::result<void> check_maxpool_backward_residency(
     const gpu::GpuTensor& input_cache, const gpu::GpuTensor& output_cache,
@@ -489,6 +493,19 @@ mylib::result<void> check_maxpool_backward_residency(
 // ⇒ 把「输入缓存存在」列为前提会**误拒**一条本来正确的路径（假阴性）。因此本处只保留
 // 「几何存在」（= 自由函数整数除零的入口守卫）与「dy 与几何自洽」两条，
 // 并把输入缓存**降级为交叉校验**（存在时必须与 dy 推出的 bc 一致，否则本层状态与本轮梯度不同源）。
+//
+// 〔**2026-09-19 补正（池化收口轮 / 任务 A）**：本助手现同为**两条通道**的唯一实现 ——
+//   `AvgPoolOperator::backward_gpu_tensor` 原先也有一份内联版（几何 + `bc*oh*ow != dy`），本轮已删除
+//   并改为调用本助手。**语义等价性逐条核对如下**（新通道保留了自己的**入口局部前提**，见下一段）：
+//     · 「几何缺失→`unavailable`」：助手 ①（同码同消息）；
+//     · 「dy 与几何不自洽→`invalid_argument`」：助手 ②+③ 与内联的 `bc == 0 || bc*oh*ow != n`
+//       **谓词等价**（`n % (oh*ow) == 0` 时 `bc_x*oh*ow != n` ⟺ `bc_x != n/(oh*ow)`；不整除时两侧同拒），
+//       错误码相同；**消息有差异**：当 `n` 整除 `oh*ow` 而 `bc_x != bc_dy` 时，助手走 ③ 的
+//       **更详细**消息（带两端 B*C），内联走 ② 的短消息。⇒ 这一处是**消息细化**、非行为变更
+//       （错误码与检查顺序均未变），已登记在报告里。
+//     · **入口局部前提**（助手刻意**不**含、由新通道自己保留在最前面）：`gpu_input_cache_.has_gpu_buffer()`
+//       → `unavailable`「缺少前向 GPU 输入缓存」。新通道**确实需要** x（`in_elements` 是 dX 的分配
+//       依据），而旧通道不需要（自由函数不绑 x）⇒ 该判据不是「双份」，是两条入口的**不同前提**。〕
 mylib::result<void> check_avgpool_backward_residency(
     const gpu::GpuTensor& input_cache,
     size_t in_h, size_t in_w, int out_h_i, int out_w_i, size_t dy_elements) {
@@ -886,6 +903,15 @@ mylib::result<gpu::ComputeOutput> MaxPoolOperator::forward_device(
     // ⚠️ **只清 y、不清 x**：`gpu_input_cache_` 在非 GPU 出口持有的是**本轮新鲜输入**
     //（`run_gpu_forward` 在调核**之前**写入）⇒ 它不是陈旧来源，清掉反而会让「同轮 x 可用」的信息丢失。
     // ⚠️ **不改基类**：`gpu_operator.h` 的 `run_gpu_forward` 一行未动（其语义影响全部算子）。
+    //     〔**2026-09-19 补正（池化收口轮 / 任务 B）**：上句**自本轮起为假** —— 基类已改为在
+    //      `run_gpu_forward` **入口无条件失效** `gpu_output_cache_`（契约注释见 `gpu_operator.h`），
+    //      故本段的三处 `gpu_output_cache_ = gpu::GpuTensor();` **变为冗余**。
+    //      **保留**（不作删除）的理由：① 零运行时成本（本处 y 已被基类入口清空时是给空张量赋值）；
+    //      ② 它把「本层前向未产出任何 GPU 结果 ⇒ 不得留下上一轮的 y」这条不变量**同时钉在算子自己身上**，
+    //      不依赖基类契约（基类由 8 个算子共用、语义可能再变）；
+    //      ③ 本段文字是可复现缺陷（`maxpool_same_cardinality_stale_output_cache_backward_fails_loudly`）
+    //      的取证记录，删除会让用例的「为什么需要它」失去就近解释。
+    //      两者的分工：基类负责「所有经 `run_gpu_forward` 的失败出口」，本处负责「本函数自己的非 GPU 出口」。〕
     gpu_output_cache_ = gpu::GpuTensor();
     return mylib::result<gpu::ComputeOutput>::success(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
@@ -950,30 +976,37 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
             mylib::error_code::invalid_argument, "MaxPool backward: grad_output 无有效 GPU 缓冲");
     }
     // 反向输入必须来自前向的 GPU 驻留缓存；缺失则交由调用方回退 CPU
-    if (!gpu_input_cache_.has_gpu_buffer() || !gpu_output_cache_.has_gpu_buffer()) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::unavailable,
-            "MaxPool backward GPU: 缺少前向 GPU 输入/输出缓存");
-    }
-    // 几何必须由前向补齐（D2）；缺失时宁可不跑，也不要用 out_h=0 静默产出全零梯度
-    if (gpu_in_h_ == 0 || gpu_in_w_ == 0 || out_h_ <= 0 || out_w_ <= 0) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::unavailable, "MaxPool backward GPU: 前向几何缓存缺失");
+    //
+    // ── 〔**2026-09-19 补正（池化收口轮 / 任务 A）**：以下四条内联守卫**已删除**，改为一处调用 ──
+    // 本函数原先内联了「缺缓存→unavailable / 几何缺失→unavailable / 尺寸不符→invalid_argument /
+    // y 不同源→unavailable」四条守卫，与匿名命名空间的 `check_maxpool_backward_residency`
+    // （旧通道 `backward_gpu_impl` 调它）**逐条同码**，同步责任只写在注释里 ⇒ 未来只改一份会让
+    // 两条通道对同一状态给出**不同**结论（一条拒绝、一条静默走错值）。
+    // 本轮起**唯一实现**是 `check_maxpool_backward_residency`（四条判据的谓词 / 顺序 / 错误码 /
+    // 消息逐条与内联版相同，已逐项核对）；本处只保留**本入口专有**的三条前置判据：
+    // `ctx.available()` / DX12 后端门禁 / `grad_output` 缓冲有效（它们不是「驻留缓存判据」，
+    // 旧通道各有自己的等价前提前置）。
+    // ⚠️ **调用点必须在 `bc` 的除法之前**：助手 ②（几何守卫）是 `in_elements / (in_h * in_w)`
+    // 整数除零的**唯一**入口守卫（与内联版的相对顺序完全一致）。
+    // 下方 `:977-1015` 那段（④ 守卫的机理与 R1/R3/A3 补正）原文保留 —— 它描述的判据未变，
+    // 只是**代码位置**从内联移到了助手 ④。
+    if (auto g = check_maxpool_backward_residency(
+            gpu_input_cache_, gpu_output_cache_, gpu_in_h_, gpu_in_w_,
+            out_h_, out_w_, n);
+        !g.ok()) {
+        return mylib::result<gpu::GpuTensor>::failure(g.error(), g.message());
     }
 
+    // 以下几何量助手已校验，此处重新取出供分配 / push constant 使用（取值同上）
     const size_t in_h = gpu_in_h_;
     const size_t in_w = gpu_in_w_;
     const size_t oh = static_cast<size_t>(out_h_);
     const size_t ow = static_cast<size_t>(out_w_);
     const size_t in_elements = gpu_input_cache_.element_count();
     const size_t bc = in_elements / (in_h * in_w);
-    // 尺寸守卫：dy 元素数必须恰好等于 bc*OH*OW —— 不等说明驻留缓存与本次梯度不同源，
-    // 继续算会用错几何静默产出错值梯度。
-    if (bc == 0 || bc * oh * ow != n) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::invalid_argument,
-            "MaxPool backward GPU: 梯度元素数与前向几何不一致");
-    }
+    // ── 〔补正（任务 A）〕此处原为「尺寸守卫」（`bc == 0 || bc*oh*ow != n`）与
+    //    「驻留输出缓存同源守卫」（`gpu_output_cache_.element_count() != bc*oh*ow`）两条内联 if。
+    //    两条均已并入 `check_maxpool_backward_residency` 的 ③ / ④，**断言与错误码一字未改**。〕
     // ── 驻留输出缓存「同源」守卫（P3-R / B，**防护性 guard-only**）──
     // 机理（**推理链，未在生产链上复现**）：`GpuOperator::run_gpu_forward`（`gpu_operator.h:78`）
     // **先**写 `gpu_input_cache_ = gpu_in`、**后**在 `:81` 调 `forward_gpu_impl`；而
@@ -1013,14 +1046,17 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
     // 与相邻两条「缺前向 GPU 缓存」守卫同码，便于调用方统一判据。
     // 与 AvgPool 的**语义不对称**（已核实）：AvgPool 的反向核只绑 [0]=dy、[1]=dx，
     // **不绑** `gpu_output_cache_` ⇒ 本守卫**只适用 MaxPool**，不移植到 AvgPool。
-    if (gpu_output_cache_.element_count() != bc * oh * ow) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::unavailable,
-            "MaxPool backward GPU: 前向输出缓存与本次几何不同源（驻留 y 元素数 "
-            + std::to_string(gpu_output_cache_.element_count()) + " ≠ " + std::to_string(bc * oh * ow)
-            + "），拒绝用陈旧 y 定位 argmax");
-    }
-
+    // 〔**2026-09-19 补正（池化收口轮 / 任务 A + 任务 B）**：上面这一整段机理与判据**原文保留**，
+    //   但其对应的 `if`（`gpu_output_cache_.element_count() != bc*oh*ow`）**已从本函数删除** ——
+    //   唯一实现在本文件上方匿名命名空间的 `check_maxpool_backward_residency` ④（本函数与旧通道
+    //   `backward_gpu_impl` 现在调**同一个助手**）；判据、错误码（`unavailable`）与消息原文均未改。
+    //   同时**任务 B** 把 `gpu_output_cache_` 的失效点搬回了**所有者**
+    //   （`GpuOperator::run_gpu_forward` 入口无条件失效，见 `gpu_operator.h` 的契约注释）⇒
+    //   本段原文第 3-4 行「`gpu_output_cache_` **只在成功分支**（`:85`）写，**失败既不清也不置空**」
+    //   **自本轮起为假**（失败分支的 y 现在恒为空张量，「本轮新鲜 x + 上轮陈旧 y」这一缓存对
+    //   在基类层面已被排除）。原文保留以存史；判据 ④ 本身**继续保留**作为纵深防御，因为
+    //   **绕过 `run_gpu_forward`** 的前向路径（如 `MaxPoolOperator::forward()` 这条纯 CPU 口 ——
+    //   SPPF 的 CPU 前向正是直接调 `mp1_/mp2_/mp3_->forward(...)`）**仍不受**基类入口失效的约束。〕
     // dx 必须预置零（散射式反向：未被任何窗口命中的位置要保持 0）
     gpu::GpuTensor gpu_dx;
     if (!ctx.allocate_gpu_tensor(gpu_dx, in_elements, LayoutKind::image)) {
@@ -1420,6 +1456,10 @@ mylib::result<Tensor> AvgPoolOperator::backward_gpu_impl(const Tensor& grad_outp
 // dy 均匀摊回窗口 ⇒ 绑定只有 [0]=dy、[1]=dx 两个（与 avgpool_backward_gpu_impl 同序）。
 // 前向输入缓存仍然要求存在：它是「本层前向确实走过 GPU」的证据，也是 in_elements/bc 的
 // 权威来源（避免拿调用方给的形状凭空推算）。
+// 〔**2026-09-19 补正（池化收口轮 / 任务 A）**：本入口的「几何 + dy/几何自洽」两条**内联守卫已删除**，
+//   改为调用匿名命名空间的 `check_avgpool_backward_residency`（= 旧通道 `backward_gpu_impl` 用的同一个）；
+//   「输入缓存必须存在」那条**保留内联**（它是本入口专有前提，助手刻意不含 ⇒ 见该助手的〔任务 A〕补正）。
+//   两处判据因此**只剩一处实现**。〕
 mylib::result<gpu::GpuTensor> AvgPoolOperator::backward_gpu_tensor(
     const gpu::GpuTensor& grad_output) {
     auto& ctx = compute::compute_context::instance();
@@ -1441,22 +1481,27 @@ mylib::result<gpu::GpuTensor> AvgPoolOperator::backward_gpu_tensor(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable, "AvgPool backward GPU: 缺少前向 GPU 输入缓存");
     }
-    if (gpu_in_h_ == 0 || gpu_in_w_ == 0 || out_h_ <= 0 || out_w_ <= 0) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::unavailable, "AvgPool backward GPU: 前向几何缓存缺失");
+    // ── 〔**2026-09-19 补正（池化收口轮 / 任务 A）**：以下两条内联守卫**已删除**，改为调用助手 ──
+    // 原先此处内联了「几何缺失→unavailable」与「`bc == 0 || bc*oh*ow != n`→invalid_argument」两条，
+    // 与匿名命名空间的 `check_avgpool_backward_residency`（旧通道 `backward_gpu_impl` 调它）
+    // **判据等价**（谓词等价性逐条论证见该助手的〔任务 A〕补正段）⇒ 本轮改为调用同一助手。
+    // 上面那条「缺前向 GPU 输入缓存」**保留**：它是**本入口专有前提**（dX 的分配依据是
+    // `gpu_input_cache_.element_count()`），助手刻意不含它（旧通道不绑 x）⇒ 不是双份判据。
+    // ⚠️ 相对顺序与内联版一致：① 缺缓存 → ② 几何 → ③ dy 与几何自洽。
+    // ⚠️ 调用点必须在 `bc` 的除法之前（助手 ② 是整数除零的入口守卫）。
+    if (auto g = check_avgpool_backward_residency(
+            gpu_input_cache_, gpu_in_h_, gpu_in_w_, out_h_, out_w_, n);
+        !g.ok()) {
+        return mylib::result<gpu::GpuTensor>::failure(g.error(), g.message());
     }
 
+    // 以下几何量助手已校验，此处重新取出供分配 / push constant 使用（取值同上）
     const size_t in_h = gpu_in_h_;
     const size_t in_w = gpu_in_w_;
     const size_t oh = static_cast<size_t>(out_h_);
     const size_t ow = static_cast<size_t>(out_w_);
     const size_t in_elements = gpu_input_cache_.element_count();
     const size_t bc = in_elements / (in_h * in_w);
-    if (bc == 0 || bc * oh * ow != n) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::invalid_argument,
-            "AvgPool backward GPU: 梯度元素数与前向几何不一致");
-    }
 
     gpu::GpuTensor gpu_dx;
     if (!ctx.allocate_gpu_tensor(gpu_dx, in_elements, LayoutKind::image)) {
