@@ -4110,7 +4110,7 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
 
 | 项 | 修复前（停用守卫 = 反例态） | 修复后 |
 |---|---|---|
-| 陈旧 y（旧通道） | `run_gpu_backward` **success + 全零 dX**：`[旧通道 MaxPool 驻留输出缓存陈旧(未拦截)] 非零=0/100 (CPU 参考=16) first_mismatch=1 max_diff=9.75 max|CPU dX|=9.75 max|GPU dX|=0` | `!ok()` + `unavailable`（消息见上） |
+| 陈旧 y（旧通道） | `run_gpu_backward` **success + 全零 dX**：`[旧通道 MaxPool 驻留输出缓存陈旧(未拦截)] 非零=0/100 (CPU 参考=16) first_mismatch=1 max_diff=9.75 max\|CPU dX\|=9.75 max\|GPU dX\|=0` | `!ok()` + `unavailable`（消息见上） |
 | 冷实例 AvgPool | **CRASHED**：`[  CRASHED ] gpu_pooling_backward_fixture.avgpool_old_channel_cold_instance_backward_fails_loudly` | `!ok()` + `unavailable`（消息见上） |
 | 冷实例 MaxPool | `ok=0` + **空 message**（同一 UB 的「侥幸」形态；错误码非 `unavailable`） | `!ok()` + `unavailable` + 可判读消息 |
 | dy 不自洽（AvgPool） | **success + 错值**：`⚠️ 未拦截：返回 success，dX 元素数=144`（按 `bc=16/9=1` 自行推几何） | `!ok()` + `invalid_argument` |
@@ -4119,7 +4119,7 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
 
 | 实验 | 构建日志（真重编证据） | 恰好 N 条红（逐条） | 红签名（逐字） | SHA256（前=后，工作区 CRLF） |
 |---|---|---|---|---|
-| **E1** 停用 MaxPool 旧通守卫 | `pooling_operator.cpp`（在 `test_gpu_pooling_backward.vcxproj -> …exe` 行之前） | **2 条**：`maxpool_old_channel_stale_output_cache_backward_fails_loudly`、`maxpool_old_channel_cold_instance_backward_fails_loudly`（其余 19 条 `[       OK ]`） | `[  FAILED  ] …stale_output_cache… (1 failure)` + `非零=0/100 (CPU 参考=16) … max|GPU dX|=0` | `2B1A662D324BB3C319D4DCF418314F48CF4C7EB8CE6E26DDC293298BF2086ECB` |
+| **E1** 停用 MaxPool 旧通守卫 | `pooling_operator.cpp`（在 `test_gpu_pooling_backward.vcxproj -> …exe` 行之前） | **2 条**：`maxpool_old_channel_stale_output_cache_backward_fails_loudly`、`maxpool_old_channel_cold_instance_backward_fails_loudly`（其余 19 条 `[       OK ]`） | `[  FAILED  ] …stale_output_cache… (1 failure)` + `非零=0/100 (CPU 参考=16) … max\|GPU dX\|=0` | `2B1A662D324BB3C319D4DCF418314F48CF4C7EB8CE6E26DDC293298BF2086ECB` |
 | **E2** 停用 AvgPool 旧通道守卫 | 同上 | **2 条**（1 FAILED + 1 **CRASHED**）：`avgpool_old_channel_cold_instance_backward_fails_loudly`(**CRASHED**)、`avgpool_old_channel_mismatched_gradient_backward_fails_loudly`（其余 19 条 `[       OK ]`；`[  PASSED  ] 19 / [  FAILED  ] 1 / [  CRASHED ] 1`） | `[  CRASHED ] …cold_instance…` + `⚠️ 未拦截：返回 success，dX 元素数=144` | 同上（`2B1A662D…`） |
 
 两组均：实验后**立即** `edit` 逐字节写回 → SHA256 与实验前**相等** → 重编（日志含该 `.cpp`）→ 复跑 **21/21**。
@@ -4130,7 +4130,7 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
 
 | 算子 | (k,s,p) | 前向形状 | CPU→GPU 反向 max_diff | 布尔路径签名 | 结论 |
 |---|---|---|---|---|---|
-| Max | (2,2,0) | `[1,2,6,6]` | `9.91`（`max|CPU dX|=9.91` vs `max|GPU dX|=19.82`）| **真跑 GPU**（两条通道同值） | **错（精确 2×）** |
+| Max | (2,2,0) | `[1,2,6,6]` | `9.91`（`max\|CPU dX\|=9.91` vs `max\|GPU dX\|=19.82`）| **真跑 GPU**（两条通道同值） | **错（精确 2×）** |
 | Max | (2,2,0) | `[2,2,8,8]` | `9.91`（`9.91` vs `19.82`） | 真跑 GPU | **错（精确 2×）** |
 | Max | (3,3,0) | `[1,2,9,9]` | `9.91`（`9.91` vs `19.82`） | 真跑 GPU | **错（精确 2×）** |
 | Max | (5,5,0) | `[1,2,10,10]` | `4.85`（`4.85` vs `9.7`） | 真跑 GPU | **错（精确 2×）** |
