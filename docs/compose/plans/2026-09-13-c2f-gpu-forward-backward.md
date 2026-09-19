@@ -3867,10 +3867,10 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
 - **A2【通用核路由】保留，已真跑**：`:662-672` 按配置分流 —— `(2,2,0)` 走 `pool_forward_gpu_impl` 快路径，**其余一律走 `pool_forward_general_gpu_impl`（`mode=0`=Max）**。P3 时该通用核的 Max 分支是**零覆盖死码**（P3 只对其零窗口行为做了对称修正），本轮起被真跑覆盖：`test_gpu_pooling_general` 的 9 条 MaxPool 前向用例全部 `has_gpu=1`，其中 `[SPPF 同型 5x5 s=1 p=2 MaxPool] has_gpu=1 max_diff=0`、`[MaxPool 零有效元素窗口(GL)] ... max_diff(有限)=0 first_mismatch(超容差)=200 nonfinite=0 (n=200)`（DX12 侧同值）⇒ 零有效元素窗口与 CPU 的 `0.0f` 语义**两侧一致且已覆盖**。
 - **A3【门禁放宽】保留恒真（`return true;`），形式与理由**：`:605-623`。
   - **为何选「恒真」而不是「配置白名单」**：① A2 之后**任意** `(k,s,p)` 都有真 GPU 实现 ⇒ 按配置枚举已无信息量（与 `AvgPoolOperator` 的 `return true` 对齐）；② 退化几何（H/W 未知、输出几何非正）在 `forward_gpu_impl` 内**显式拒绝**并返回 failure ⇒ 仍由 `forward_device` 回退 CPU，放宽**不会产出错值**，只是多一次「尝试后回退」；③ 白名单会再次把 SPPF 的 `(k,1,k/2)` 挡在门外（P4 的全部意义）。
-  - **P3 两处成果未被破坏（逐条核实）**：D3 缓存在 `forward_device` 成功分支**未动**（`:705-714`，仍清 `cached_input_`/`cached_max_indices_`）；I-1「驻留输出缓存同源」守卫仍在 `:810-816`，且 **`bc*oh*ow` 在一般几何下重新核过**（注释 `:795-805`）：通用核产出的 y 元素数恒为 `bc*out_h_*out_w_`，而 `out_h_/out_w_` 正是 A1 在本轮写入、被该守卫复用的同一对值；2x2 快路径下 `even H ⇒ (H-2)/2+1 == H/2` ⇒ 对合法同源流程**零误报**（实测：`test_gpu_pooling_backward` 15/15 全绿，含该守卫的专项用例 `maxpool_stale_output_cache_backward_fails_loudly` 仍打印 `驻留 y 元素数 4 ≠ 16`）。
-  - **`bc` 的截断除法重新核结论**：`bc = element_count/(in_h*in_w)` 在两种 rank 下都**精确**（rank4 `{N,C,H,W}` ⇒ 商 = N*C；rank3 `{C,H,W}` ⇒ 商 = C），因为 `element_count` 恒为形状之积、`in_h/in_w` 取自同一形状；形状与元素数不自洽的输入会被 `element_count % in_spatial != 0`（通用核 `/ :189`）或 `bc == 0`（`:781`）拦下 ⇒ **语义未变**（仍是「精确除法 + 前置守卫」，不是「几何变了之后恰好没坏」）。
+  - **P3 两处成果未被破坏（逐条核实）**：D3 缓存在 `forward_device` 成功分支**未动**（`:705-714`，仍清 `cached_input_`/`cached_max_indices_`）；I-1「驻留输出缓存同源」守卫仍在 `:810-816`〔**2026-09-19 补正（行号复测，时点 = `d33fa98b`）**：实为 **`:806-812`**（`:810-816` 错 4 行；§③ 同错，已一并补正）。〕，且 **`bc*oh*ow` 在一般几何下重新核过**（注释 `:795-805`）：通用核产出的 y 元素数恒为 `bc*out_h_*out_w_`，而 `out_h_/out_w_` 正是 A1 在本轮写入、被该守卫复用的同一对值；2x2 快路径下 `even H ⇒ (H-2)/2+1 == H/2` ⇒ 对合法同源流程**零误报**（实测：`test_gpu_pooling_backward` 15/15 全绿，含该守卫的专项用例 `maxpool_stale_output_cache_backward_fails_loudly` 仍打印 `驻留 y 元素数 4 ≠ 16`）。
+  - **`bc` 的截断除法重新核结论**：`bc = element_count/(in_h*in_w)` 在两种 rank 下都**精确**（rank4 `{N,C,H,W}` ⇒ 商 = N*C；rank3 `{C,H,W}` ⇒ 商 = C），因为 `element_count` 恒为形状之积、`in_h/in_w` 取自同一形状；形状与元素数不自洽的输入会被 `element_count % in_spatial != 0`（通用核 `/ :189`）或 `bc == 0`（`:781`）拦下 ⇒ **语义未变**（仍是「精确除法 + 前置守卫」，不是「几何变了之后恰好没坏」）。〔**2026-09-19 补正（R3 引证错误 + 行号）**：本条**两处引证都不成立**：① `element_count % in_spatial != 0` **只存在于前向核**（`pooling_operator.cpp:116`（2x2 快路径）与 `:189`（通用核），`d33fa98b` 时点）—— 它**不构成反向侧的保护**，引用它证明「反向也被保护」是把前向守卫当反向守卫；② `bc == 0` 的**真实位置是 `:777`**，且那条谓词是 **`bc == 0 || bc * oh * ow != n`**（与 `% in_spatial` **不是同一条**），`:781` 是它的报错消息行。反向侧当时**只有这一条**尺寸守卫，**没有**几何守卫（`bc == 0` 需要先算出 `bc`，而 `bc = element_count/(in_h*in_w)` 在 `in_h == 0` 时**先**整数除零）—— 这正是 P4 门禁的 **I-3**，已由 P4 修复轮处置（见下方「P4 修复轮实况 / I-3」）。〕
 - **A4【SPPF 闩锁 + argmax 重放】保留，正确性论证 + 实测**：
-  - **入口失效**（`sppf_operator.cpp:356-381`）：每轮 GPU 前向入口无条件清 `cached_x0_..x3_` + `gpu_forward_valid_ = false`（与 `C2fOperator` 的「契约 C1」同型）。
+  - **入口失效**（`sppf_operator.cpp:356-381`）：每轮 GPU 前向入口无条件清 `cached_x0_..x3_` + `gpu_forward_valid_ = false`（与 `C2fOperator` 的「契约 C1」同型）。〔**2026-09-19 补正（R4 措辞）**：「**无条件**」须限定为「**在已通过 `want_gpu` 门之后**的每次 GPU 前向入口」—— 代码事实（`d33fa98b` 时点）是 `:351-354` 先判 `!want_gpu || in_channels_ == 0` 就 `return failure`，`:377-381` 才是清空；本节原文与下方「A4 是否误伤 from_cpu 的 CPU 回退路径」段的「**先于**入口失效」表述**自相矛盾**，以本条为准（该段才是代码事实）。〕
   - **重放索引的拓扑配套 = 与 `forward()` 的实际调用顺序一致**（`:486-513`）：`mp1←cached_x0_`、`mp2←cached_x1_`、`mp3←cached_x2_`，与 `forward()` 的 `mp1(x0)→x1`、`mp2(x1)→x2`、`mp3(x2)→x3` **逐位对应**（`sppf_operator.cpp:239/246/253`）；`backward()` 的调用序是 mp3→mp2→mp1（`:310/316/322`），但索引重建**与调用序无关**（每个 mp 只需自己的输入分支此刻在 `cached_*` 中，重放时三者都已下载完毕）。
   - **不会在「不该触发的路径」产生副作用**：`sync` 的调用点唯一 = `dag_trainer.cpp:712`（「GPU backward 失败 → 精确 CPU backward」之前）；由于入口失效，凡走到重放的轮次其 `cached_x0_..x3_` 必为空（而空 = 仅被本轮 sync 填充），重放写的是**同一轮**的分支输入 ⇒ 不存在「覆盖更早更准的缓存」。唯一非本轮情形（①：本轮走 CPU）在 `:452` 的早退处就返回了。
   - **A4 是否误伤 from_cpu 的 CPU 回退路径（实测验证派单的那条论断）**：`SPPFOperator::forward_device` **没有** CPU 回退分支（`want_gpu` 为假时在 `:351-354` 直接 failure，**先于**入口失效）⇒ 入口失效只影响「本轮真走 GPU」的轮次；对「本轮走 CPU」的节点，`sync` 的早退确实命中，且它**先于** `!ctx.available()` 检查。**实测**（临时探针）：关掉 GPU 上下文、再对一个**已 CPU forward** 的实例调 `sync` ⇒
@@ -3900,9 +3900,9 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
 | 文件 | 增/删 | 关键符号与行号 |
 |---|---|---|
 | `include/AI/neural_network/gpu/shaders/pooling_shader.h` | 7 / 0 | `k_pooling_general_glsl` 的 Max 分支可达性补正 `:165-169`（原文保留 + 括号补正）；`k_pooling_general_hlsl` 同型 `:553-554`。**零行为变化**（仅注释） |
-| `src/AI/neural_network/operators/pooling_operator.cpp` | 102 / 5 | 新增助手 `extract_spatial_shape(const gpu::GpuTensor&)` `:43-72`；`MaxPoolOperator::gpu_kernel_supported` `:605-623`（A3 谓词恒真 `:621-623`）；`MaxPoolOperator::forward_gpu_impl` `:627-673`（A1 形状供源 `:632-646`、输出 shape `:648-659`、A2 路由 `:662-672`）；`backward_gpu_tensor` 的 I-1 补正注释 `:795-805`（守卫本体 `:810-816` **未改**） |
-| `src/AI/neural_network/operators/sppf_operator.cpp` | 62 / 1 | A4 入口失效 `:356-381`；`sync_cpu_backward_cache_from_gpu` 早退注释 + 实测证据 `:448-457`；A4 argmax 重放注释 `:486-503` + `rebuild_argmax` `:504-513` |
-| `tests/ai/neural_network/test_gpu_pooling_general.cpp` | 309 / 18 | **修既有编译错误**（`run_forward_compare` 的 `const Tensor* result = &gt.host_data();` ⇒ 改「裸指针 + 长度」，`vals/n` `:97-111`/`:137-151`）；全用例加 `has_gpu()` 布尔签名；新增 DX12 夹具 `:323-331`、`check_maxpool_empty_window_forward` `:337-383`、`check_maxpool_general_backward` `:385-483`、5 条新用例 `:488/:496/:510/:523/:540`；**DX12 反向用例撤除**（理由与数据见 `:560-569`） |
+| `src/AI/neural_network/operators/pooling_operator.cpp` | 102 / 5 | 新增助手 `extract_spatial_shape(const gpu::GpuTensor&)` `:43-72`；`MaxPoolOperator::gpu_kernel_supported` `:605-623`（A3 谓词恒真 `:621-623`）；`MaxPoolOperator::forward_gpu_impl` `:627-673`（A1 形状供源 `:632-646`、输出 shape `:648-659`、A2 路由 `:662-672`）；`backward_gpu_tensor` 的 I-1 补正注释 `:795-805`（守卫本体 `:810-816` **未改**）〔**2026-09-19 补正（行号复测，时点 = `d33fa98b`）**：本条**六处**行号与交付内容不符，逐条实测定值 —— 助手**函数体**起始 `:58`（`:43-72` 是「注释 + 函数」整块，可接受但不精确）；`forward_gpu_impl` 实为 **`:632-674`**（`:627` 落在其上方注释内）；A1 形状供源实为 **`:634-641`**；输出 shape 实为 **`:648-660`**；I-1 守卫本体实为 **`:806-812`**（`:810-816` **错 4 行**，且 §② 与 §③ **两处**同错）；A2 路由**相符**（`:662-672` = 注释 + 分流 + 写回）。〕 |
+| `src/AI/neural_network/operators/sppf_operator.cpp` | 62 / 1 | A4 入口失效 `:356-381`；`sync_cpu_backward_cache_from_gpu` 早退注释 + 实测证据 `:448-457`；A4 argmax 重放注释 `:486-503` + `rebuild_argmax` `:504-513` 〔**2026-09-19 复测（时点 = `d33fa98b`）**：**四处全部相符**（逐条实测：入口失效注释 `:356` + 清空 `:377-381`；函数 `:448` + 早退判据 `:455`；重放注释 `:486-503`；`rebuild_argmax` lambda `:504-513`）。〕 |
+| `tests/ai/neural_network/test_gpu_pooling_general.cpp` | 309 / 18 | **修既有编译错误**（`run_forward_compare` 的 `const Tensor* result = &gt.host_data();` ⇒ 改「裸指针 + 长度」，`vals/n` `:97-111`/`:137-151`）；全用例加 `has_gpu()` 布尔签名；新增 DX12 夹具 `:323-331`、`check_maxpool_empty_window_forward` `:337-383`、`check_maxpool_general_backward` `:385-483`、5 条新用例 `:488/:496/:510/:523/:540`；**DX12 反向用例撤除**（理由与数据见 `:560-569`）〔**2026-09-19 补正（行号复测，时点 = `d33fa98b`）**：三处不符 —— `vals/n` 实为 **`:99-110` / `:139-150`**（`:97-111`/`:137-151` 各多含 1~2 行外围）；`check_maxpool_empty_window_forward` 实为 **`:339-385`**；`check_maxpool_general_backward` 实为 **`:392-485`**（`:385-483` 起点**错 7 行**）；「DX12 反向撤除」段实为 **`:550-559`**（`:560-569` 落在**入口小节**上，**完全指错**）。相符的是：DX12 夹具 `:323-331`、5 条新用例 `:488/:496/:510/:523/:540`。〕 |
 | `tests/ai/neural_network/test_gpu_sppf.cpp` | 7 / 2 | DX12 用例补 `fwd_has_gpu` 布尔签名 `:374-378`；两处盲断言宏 `DEBUG_EXPECT_GT` → `DEBUG_EXPECT_TRUE(rr.max_abs > 0.0f)` `:333`/`:395` |
 
 #### ④ `git diff --numstat`（提交 `d33fa98b`）
@@ -3924,6 +3924,28 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
 - **手法与纪律**：全部用 `edit` 逐字节写回（**未**用 `git checkout/restore/clean/stash`）；每个实验「构建日志含该 `.cpp`」（真重编）→ 实跑取证 → 立即还原 → **重编复跑确认回绿**；收尾 grep：`git grep -n "反例实验（P4" -- src include tests` **零命中**、`git grep -n "P4PROBE\|P4X_"` **零命中**，`#if 0` 仅剩第三方 `include/stb_truetype.h`。
 - 附：**BASE 形态编译失败已实测复现**（该文件 `:103` 处）：
   `error C2440: "初始化": 无法从"std::vector<float,std::allocator<float>> *"转换为"const AI::neural_network::Tensor *"`。
+
+〔**2026-09-19 补正（P4 修复轮 · I-1 / R10：本节 SHA256 的时点与可复核性）**〕
+
+- **本节原文的问题**：四条值**都没有标时点**，也没有说明「取的是工作区字节还是提交态 blob」⇒ **不可复现**（门禁 I-1 / 规格门 R10）。
+  **机理（本轮实测确认）**：本仓 `core.autocrlf` 生效 ⇒「同一内容」在**工作区 = CRLF**、在**提交态 blob = LF**
+  ⇒ 两者是**两个不同的 SHA256**（示例：`pooling_operator.cpp` 提交态 `0E807C9C…` vs 工作区 `2B1A662D…`，而**同轮内工作区前后相等**成立）。
+  本节原文记的是**编辑中间态（工作区 CRLF）**，而读者若用 `git show <sha>:<path> | …` 复核则**必然对不上**。
+- **同值的可复核版本（本轮实测；「提交态」用 `git cat-file blob <rev>:<path>` 取，LF）**：
+  该区间内被引文件在 `d33fa98b`、`55e943a8`（台账笔）、`HEAD` 三者上**逐字节相同**，故下列提交态值对三者通用。
+
+| 文件 | 本节原文（= **编辑中间态 / 工作区 CRLF**，时点未标） | 本轮实测：编辑中间态（工作区 CRLF） | 本轮实测：提交态（`55e943a8`，LF） | 相符？ |
+|---|---|---|---|---|
+| `pooling_operator.cpp` | `1F474FE3…240331` | 已被本轮改动覆盖，**无法复测**（编排者转述 = 同值） | `0E807C9C8AF6AD01DFF27740F3E851977B980B669EBB6E4B00F8C8C0A5EE9D68` | 相符（**转述**） |
+| `sppf_operator.cpp` | `7381CCF3…E6BC3` | `E55B5B09A7871771FE3AC995E0CB02F64EACEB4BF870C6D3A4AA11BD248AFA28` | `B17EC1AD51AC0B8CA7E581FA6A2254183569C9DFDA07DF895A8036018566DF24` | **不符** |
+| `test_gpu_sppf.cpp` | `6FEEC842…C43B8` | `35D507A5014BE8AADB6103A8FA41C8B83808B2E9CBB42C4AD6E28C677B46A839` | 同左（该文件工作区 = 提交态 ⇒ LF） | **不符** |
+| `test_gpu_pooling_general.cpp` | `9FEBA88B…9ABB1E` | `52FD4D2B206562D037940099905DFC64B46942F060EC252B78A7070127599887` | 同左（同上） | **不符** |
+
+- **原值保留**（上文四条**一字未删**）：它们是**当时**的编辑中间态字节，只是**时点未知**（不知对应哪一次实验前）；
+  就其「工作区形态」内部自洽性而言未见反证 —— 反证点在于**外部不可复现**。
+- **本轮的自我约束（给后续轮次当模板）**：凡引用 SHA256，**必须**同时给 ①**时点**（哪个 rev / 哪一刻）与 ②**取法**
+  （`git cat-file blob` = 提交态 LF；`Get-FileHash`（工作区）= CRLF），并让「前/后相等」这句本身**在同一取法内**成立。
+  本轮三组反例实验即按此执行（值见「P4 修复轮实况」的表；工作区 `Get-FileHash`，前 = 后 = `2B1A662D324BB3C319D4DCF418314F48CF4C7EB8CE6E26DDC293298BF2086ECB`）。
 
 #### ⑥ 回归 + 基线是否移动 + 路径是否变
 
@@ -3950,11 +3972,11 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
 2. **【新登记 · Important · guard-only】`SPPFOperator::sync` 的下载助手对「形状 × 元素数」无校验**：`download()`（`sppf_operator.cpp:459-466` 附近）用 `out = Tensor(copy.shape()); std::copy(host_data.begin(), end, out.data());` —— 若出现「形状之积 **<** 元素数」的伪形状生产者，这里是**堆越界写**（不止错值）。**A1 之前该路径对 x1..x3 因「无 shape」直接返回 false ⇒ 暴露面是本轮新开的**。可作对照：BN 的同类取回用 `std::min` 夹紧拷贝长度（`batch_norm_operator.cpp:810-813`）。**未修**（要动 P3 时代的函数、且属「同一伤害类的第三扇门」，宜与 P1-R 第 4/6 条并案评估）；**未找到**违约生产者（conv2d `:643/:846`、silu `:124`、bn `:487`、A1 自身都自洽）。
 3. **P2 镜像隐患（I-2 = `gpu_bwd_buffers_valid_` 只置真不复位）在 SPPF 链上的核查结论：不可达（有限核实 + 推理，未做运行时复现）**：`SppfOperator::sync` 遍历 `subs_` 会调 `BatchNormOperator::sync_cpu_backward_cache_from_gpu()`（`batch_norm_operator.cpp:824`），其**快速路径 1**（`:826`）先于 `ensure_cpu_backward_cache_from_gpu_stats()`（`:829`，即 I-2 的陈旧驻留分支）；而 SPPF 前向只要任一子步失败就整层 failure ⇒ 训练器改走 **CPU** `forward()` ⇒ 该次 CPU 前向填满 BN 的四个 CPU 反向缓存 ⇒ sync 必在快速路径 1 早退。⇒ **不新增用例**（要构造「BN 成功过一轮 + 本轮失败 + 无 CPU 重填」才能触发）。
 4. **A4 的行为迁移（有意，日志判读须区分）**：本轮 GPU 前向在入口失效之后失败时，`sync` 由「true + 陈旧缓存（静默错值）」变为「false」⇒ `dag_trainer.cpp:712-719` 打 `_war` 并**跳过该算子整个反向**（响亮丢弃）。
-5. **A4 重放已进训练热路径**（成本口径，未做计时归因）：P4 起 SPPF 前向真上 GPU、反向必回退 CPU ⇒ 每轮都做 4 次分支下载 + 叶子 sync + 3 次小尺寸池化重放（8×8×8 → 4×4 → 2×2）。若要降本，方向是给 SPPF 补 `backward_gpu_tensor`（= 把池化反向纳入）—— 但**先决条件是 D5 修好**。
+5. **A4 重放已进训练热路径**（成本口径，未做计时归因）：P4 起 SPPF 前向真上 GPU、反向必回退 CPU ⇒ 每轮都做 4 次分支下载 + 叶子 sync + 3 次小尺寸池化重放（8×8×8 → 4×4 → 2×2）。若要降本，方向是给 SPPF 补 `backward_gpu_tensor`（= 把池化反向纳入）—— 但**先决条件是 D5 修好**。〔**2026-09-19 补正（M-4 事实错误）**：本条把重放的**尺寸**写错了 —— 三个 mp 恒按 `(kernel_size, stride=1, padding=kernel_size/2)` 构造（`sppf_operator.cpp:156/160/164`，`kernel_size` 默认 5 见 `:108`），`out = (H + 2*(k/2) - k)/1 + 1 = H` ⇒ **保尺寸**：x0/x1/x2/x3 恒为**同一 `[1,8,8,8]`**，**不存在 8→4→2 的降采样**（原文的「小尺寸」应读作「**同尺寸**」，即相对 SPPF 输入的各分支尺寸；15 次链上池化的 shape 实测均为 `[1,8,8,8]`，见 §① A1 的 shape 探针输出）。**同一错误在代码注释里被复述**（`sppf_operator.cpp:502`），已在本轮代码提交中**成组**勘误（见 `src/AI/neural_network/operators/sppf_operator.cpp` 的〔2026-09-19 补正〕段）。**成本结论不受影响**（三次 CPU 池化重放仍是热路径的一部分，只是量级描述写错了）。〕
 6. **`test_gpu_pooling_general` 是「声明的偏离」**（派单 §2 的二选一 → **选 (a) 保留**）：它正是「通用池化核」的天然战场（A2 的核），且其 15 条原有用例在 BASE **编译失败**（C2440 已实测复现）⇒ 修好编译错误 + 补 `has_gpu` 断言（**有意加严**）+ 加 A5 用例，比把它拆散到别处更可审。代价：本文件的 15 条旧用例**没有历史基线**，其「全绿」不可当作「未回归」的证据。
 7. **环境相关真空跑（M-4 同族，未加重）**：`debug::test` 无 SKIP ⇒ 无 GL / 无 DX12 的机器上，本文件与本轮新增的 DX12 用例会「真空跑 PASS」⇒ 报计数时须扣掉环境不匹配者（本机两后端均可用）。
 8. **超授权顺手项（已在本笔内改，故登记）**：`test_gpu_sppf.cpp` 两处 `DEBUG_EXPECT_GT(rr.max_abs, 0.0f)`（盲断言宏，`test_assertions.h:185` ⇒ `expect_gt_impl` 先按**字符串**比较）改为 `DEBUG_EXPECT_TRUE(rr.max_abs > 0.0f)`；该文件其余断言未动（`DEBUG_EXPECT_GT` 在 `test_gpu_c2f.cpp`/`test_gpu_elementwise_add.cpp` 等文件仍有存量，**不在本轮范围**）。
-9. **A3 放宽的附带语义**：非 2x2 的 **2x2 快路径拒绝**（H/W 非偶数）现在会走到**通用核**（而 BASE 直接 `unavailable` 回退 CPU）⇒ 若将来有调用方按错误码分流（`unavailable` vs `internal_error`），需知这条变化（本仓无此类分流；`test_gpu_pooling_backward.cpp:494-502` 的 `has_gpu()==false` 断言实测仍成立 —— 该用例是 `(2,2,0)` 配置，快路径仍拒绝）。
+9. **A3 放宽的附带语义**：非 2x2 的 **2x2 快路径拒绝**（H/W 非偶数）现在会走到**通用核**（而 BASE 直接 `unavailable` 回退 CPU）⇒ 若将来有调用方按错误码分流（`unavailable` vs `internal_error`），需知这条变化（本仓无此类分流；`test_gpu_pooling_backward.cpp:494-502` 的 `has_gpu()==false` 断言实测仍成立 —— 该用例是 `(2,2,0)` 配置，快路径仍拒绝）〔**2026-09-19 补正（时点）**：该断言在 `d33fa98b` 时点为 `:500`（区间 `:494-502` 相符）；P4 修复轮给该文件追加 6 条用例后**行号已前移**（现工作区 `:500` 属旧用例、同型断言在 `:723` 属新增用例），引用时须带时点。〕。
 
 ### P4 双门判定结论 —— 门禁报告入仓（2026-09-19 补记）
 
@@ -3975,7 +3997,7 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
   4. **R10 —— SHA256 不符**。本轮**已复核**：**3 处**台账 SAM256 值与交付时点不符（见「勘误」第 1 条）。
 - **台账自身的系统性不一致（本轮实测复核）**：
   - **SHA256 共 3 处不符**：`sppf_operator.cpp`、`test_gpu_sppf.cpp`、`test_gpu_pooling_general.cpp`（逐值与机理见勘误第 1 条）。
-  - **行号至少 3 处不符**（本轮**重测**，≥3）：① `:810-816`「I-1 守卫本体」（实测 **`:806-812`**；§② 与 §③ **两处**引用同错）；
+  - **行号至少 3 处不符**（本轮**重测**，≥3）：① `:810-816`「I-1 守卫本体」（实测 **`:806-812`**；§① 与 §③ **两处**引用同错，均已补正）；
     ② `test_gpu_pooling_general.cpp` 的「DX12 反向撤除」段 `:560-569`（实测 **`:550-559`**）；
     ③ `check_maxpool_general_backward` `:385-483`（实测 **`:392-485`**）。另有偏位但幅度较小的三处：
     「A1 形状供源 `:632-646`」（实测 `:634-641`）、「输出 shape `:648-659`」（实测 `:648-660`）、
