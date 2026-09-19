@@ -499,8 +499,14 @@ bool SPPFOperator::sync_cpu_backward_cache_from_gpu() {
     // SPPF 不实现 `backward_gpu_tensor` ⇒ 反向必然回退 CPU）。实测证据：`test_gpu_cpu_benchmark`
     //（GL）与 `_dx12` 的日志每轮都出现 `算子=sppf 类别=backward_once: run_gpu_backward 失败 →
     // 精确 CPU backward`（计数 1→2→4→8→16，本仓按 2 的幂次提示）。故本重放**不是**「罕见回退
-    // 分支」，而是训练热路径的一部分：三次**小尺寸**池化重放（8×8×8 输入 → 4×4 → 2×2），
-    // 量级远小于一次整链 CPU 前向（同轮次还要做 4 次分支下载 + 叶子算子的 sync）。
+    // 分支」，而是训练热路径的一部分：三次**同尺寸**池化重放（输入与输出同为 `[1,8,8,8]`，
+    // 见 `rebuild_argmax` 下方三处调用），量级远小于一次整链 CPU 前向（同轮次还要做 4 次分支下载
+    // + 叶子算子的 sync）。
+    // 〔**2026-09-19 补正（P4 修复轮）**：原文写「三次**小尺寸**池化重放（8×8×8 输入 → 4×4 → 2×2）」，
+    //   与代码事实不符 —— 三个 mp 恒按 `(kernel_size, stride=1, padding=kernel_size/2)` 构造
+    //（`sppf_operator.cpp:156/160/164`），k=5（默认值 `:108`）时 `out = (H + 2*(k/2) - k)/1 + 1 = H`
+    //   ⇒ **保尺寸**，x0/x1/x2/x3 恒为同一 `[1,8,8,8]`，不存在 8→4→2 的降采样。同一错误在计划台账
+    //   §⑦ 第 5 条被复述，已**成组**勘误。〕
     auto rebuild_argmax = [](const std::shared_ptr<OperatorBase>& mp, const Tensor& x) -> bool {
         auto* pool = dynamic_cast<MaxPoolOperator*>(mp.get());
         if (pool == nullptr) return false;   // SPPF 自建，恒为 MaxPoolOperator；防御式判定

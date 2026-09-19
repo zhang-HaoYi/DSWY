@@ -612,6 +612,448 @@ DEBUG_TEST_F(gpu_pooling_backward_dx12_fixture, avgpool_general_empty_window_for
 }
 
 // ==============================================================================
+// dX 对拍统计（P4 修复轮新增用例共用）
+//
+// 可观测签名（三条，均**不**依赖 `max_diff` 孤证）：
+//   ① `first_mismatch` —— 位置是否错；
+//   ② `nonzero_cpu/gpu` —— 散射式反向里「散到几个位置」是离散量：少散/多散/散错都会立刻改变它；
+//   ③ `max_abs_cpu/gpu` —— 识别「**倍化**」形态（DX12 实测为精确 2×，见 I-2 用例）。
+// 反面参考：`max_diff` **无法**区分「真 GPU 算错」与「静默回退 CPU 后本来就对」，故每条用例
+// 都必须另配布尔签名（`ok()` / `has_gpu()` / `error()`）。
+// ==============================================================================
+struct dx_cmp_result {
+    size_t n = 0;
+    size_t nonzero_cpu = 0;
+    size_t nonzero_gpu = 0;
+    size_t first_mismatch = 0;
+    float max_diff = 0.0f;
+    float max_abs_cpu = 0.0f;
+    float max_abs_gpu = 0.0f;
+    bool size_mismatch = false;
+};
+
+static dx_cmp_result dx_compare(const Tensor& cpu, const float* gpu, size_t n_gpu) {
+    dx_cmp_result c;
+    c.n = cpu.size();
+    c.first_mismatch = c.n;
+    if (n_gpu != c.n) {
+        c.size_mismatch = true;
+        return c;
+    }
+    for (size_t i = 0; i < c.n; ++i) {
+        const float cv = cpu.data()[i];
+        const float gv = gpu[i];
+        if (cv != 0.0f) ++c.nonzero_cpu;
+        if (gv != 0.0f) ++c.nonzero_gpu;
+        c.max_abs_cpu = std::max(c.max_abs_cpu, std::fabs(cv));
+        c.max_abs_gpu = std::max(c.max_abs_gpu, std::fabs(gv));
+        const float d = std::fabs(gv - cv);
+        // `!(d <= 阈值)` 而非 `d > 阈值`：NaN 在前者计入、在后者被漏掉
+        if (!(d <= k_diff_threshold) && c.first_mismatch == c.n) c.first_mismatch = i;
+        if (d > c.max_diff) c.max_diff = d;
+    }
+    return c;
+}
+
+static void dx_print(const char* tag, const dx_cmp_result& c) {
+    std::cout << "[" << tag << "] 非零=" << c.nonzero_gpu << "/" << c.n
+              << " (CPU 参考=" << c.nonzero_cpu << ")"
+              << " first_mismatch=" << c.first_mismatch
+              << " max_diff=" << c.max_diff
+              << " max|CPU dX|=" << c.max_abs_cpu
+              << " max|GPU dX|=" << c.max_abs_gpu << std::endl;
+}
+
+// ==============================================================================
+// P4 修复轮 / I-3：**旧通道**（`run_gpu_backward` → `backward_gpu_impl`）的驻留缓存守卫
+//
+// ── 取证（逐行核对 `pooling_operator.cpp`，非推断）──
+// P3 只给**新**通道（`backward_gpu_tensor`）加了守卫；两个**旧**通道只是原样转调自由函数
+//（`maxpool_backward_gpu_impl` / `avgpool_backward_gpu_impl`），而这两个自由函数内部
+// **既没有**「dy 元素数 vs `bc*oh*ow`」尺寸守卫，**也没有**「驻留 y 同源」守卫，
+// **更没有**几何守卫 ⇒ 冷实例（`out_h_ == out_w_ == 0`）上自身的除法是**整数除零**。
+// 实测（本轮探针，GL 后端）：`AvgPoolOperator` 冷实例调用 `run_gpu_backward` 使进程 **CRASHED**。
+//
+// ── 为什么判据只能是 `ok()/error()`，不能是 `max_diff` ──
+// 没有守卫时的退化形态是「`ok()==true` + dX **全零**」（陈旧 y 与新鲜 x 几乎不相等 ⇒
+// 反向核一次原子加都不执行），而「全零」本身是合法梯度值 ⇒ 数值断言对它零区分力。
+// 本用例因此以 `!ok()` + `error()==unavailable` 为载重断言；
+// 反面（未拦截时）的**精确红签名**由 `else` 分支打印（success + 非零=0）。
+//
+// ── 正例对照 ──
+// 守卫不得误拒合法同源流程 ⇒ 见 `maxpool_old_channel_valid_residency_still_runs_on_gpu`。
+// ⚠️ 该对照**必要**：既有 `run_maxpool_backward_compare` 在 `run_gpu_backward` 失败时会走
+// 「回退 CPU 验证」分支并照样绿 ⇒ 光看既有 4 条用例无法发现「旧通道被守卫整体拒之门外」。
+// ==============================================================================
+DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_old_channel_stale_output_cache_backward_fails_loudly) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    // CPU 参考（同一 in2/grad）：未拦截时 dX 应当与之接近/全零，用于打印红签名
+    auto in2 = make_input({1, 4, 5, 5}, 11);
+    auto grad = make_input({1, 4, 2, 2}, 99);
+    operators::MaxPoolOperator op_cpu(2, 2, 0);
+    auto cpu_f = op_cpu.forward(in2);
+    auto cpu_b = op_cpu.backward(grad);
+    DEBUG_EXPECT_TRUE(cpu_f.ok() && cpu_b.ok());
+    if (!cpu_b.ok()) return;
+
+    operators::MaxPoolOperator op(2, 2, 0);
+    op.set_compute_device(compute::compute_device::RHI);
+
+    // ① 第一次前向：2x2 快路径成功 ⇒ 缓存对 =（x:1*1*4*4=16，y:1*2*2=4）
+    auto in1 = make_input({1, 1, 4, 4}, 7);
+    auto f1 = op.forward_device(gpu::ComputeInput::from_cpu(in1, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(f1.ok());
+    if (!f1.ok()) return;
+    DEBUG_EXPECT_TRUE(f1.value().has_gpu());   // 真 GPU 前向（否则后面只会在「缺缓存」上失败）
+    DEBUG_EXPECT_EQ(op.gpu_input_cache().element_count(), static_cast<size_t>(16));
+    DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(4));
+
+    // ② 第二次前向：H/W 非偶数 ⇒ 2x2 快路径拒绝 ⇒ **CPU 回退**（`gpu_input_cache_` 已被本轮
+    //    输入覆盖为 100 元素，而 `gpu_output_cache_` 仍停在上轮的 4 元素 ⇒ 缓存对不同源）
+    //    与既有**新**通道用例 `maxpool_stale_output_cache_backward_fails_loudly`（`:474`）同构。
+    auto f2 = op.forward_device(gpu::ComputeInput::from_cpu(in2, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(f2.ok());
+    if (!f2.ok()) return;
+    DEBUG_EXPECT_FALSE(f2.value().has_gpu());  // 布尔签名：确实回退成了 CPU 结果
+    DEBUG_EXPECT_EQ(op.gpu_input_cache().element_count(), static_cast<size_t>(100));
+    DEBUG_EXPECT_EQ(op.gpu_output_cache().element_count(), static_cast<size_t>(4));
+
+    // ③ dy 元素数 = bc*OH*OW = 4*2*2 = 16 ⇒ **恰好穿过**「dy vs 前向几何」尺寸守卫
+    //    ⇒ 这条用例唯一能拦下它的就是「驻留 y 同源」守卫
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+
+    auto r = gop->run_gpu_backward(grad);
+    // 载重断言（布尔签名）：**没有**守卫时这里是 ok()==true（dX 全零；陈旧 y 元素数不足时还是越界读）
+    DEBUG_EXPECT_FALSE(r.ok());
+    if (!r.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(r.error()),
+                        static_cast<int>(mylib::error_code::unavailable));
+        std::cout << "[旧通道 MaxPool 驻留输出缓存陈旧] 响亮失败: " << r.message() << std::endl;
+    } else {
+        // 红签名（守卫被停用时的形态）：success + dX 全零
+        dx_cmp_result c = dx_compare(cpu_b.value(), r.value().values().data(), r.value().size());
+        std::cout << "[旧通道 MaxPool 驻留输出缓存陈旧] ⚠️ 未拦截：run_gpu_backward 返回了 success"
+                  << std::endl;
+        dx_print("旧通道 MaxPool 驻留输出缓存陈旧(未拦截)", c);
+    }
+}
+
+// 冷实例（从未前向）调用旧通道：几何缓存全 0。修复前该场景下自由函数内的除法是整数除零
+//（MaxPool 侧实测侥幸只返回失败；AvgPool 侧实测 **CRASHED**，见下一个用例）。
+// 本用例钉住「必须返回 failure 且 error==unavailable（= 交调用方回退 CPU）」，而不是 UB。
+// ⚠️ 覆盖率诚实说明：MaxPool 的守卫顺序是「缺缓存」先于「几何」⇒ 本用例实际命中的是**缓存守卫**，
+//    几何守卫在 MaxPool 这条路径上**单独不可触达**（防线内的不可达分支，零覆盖）。
+DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_old_channel_cold_instance_backward_fails_loudly) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    auto grad = make_input({1, 2, 3, 3}, 37);
+
+    operators::MaxPoolOperator op(2, 2, 0);
+    op.set_compute_device(compute::compute_device::RHI);
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+
+    auto r = gop->run_gpu_backward(grad);
+    DEBUG_EXPECT_FALSE(r.ok());
+    if (!r.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(r.error()),
+                        static_cast<int>(mylib::error_code::unavailable));
+        std::cout << "[旧通道 MaxPool 冷实例] 响亮失败: " << r.message() << std::endl;
+    } else {
+        dx_print("[旧通道 MaxPool 冷实例] ⚠️ 未拦截", dx_compare(grad, r.value().values().data(),
+                                                                 r.value().size()));
+    }
+}
+
+// 同上，AvgPool 侧：**实测修复前 CRASHED**（整数除零 ⇒ #DE），是本轮最高价值的一条回归。
+// 与 MaxPool 的差别：AvgPool 旧通道的守卫不要求「输入缓存存在」（自由函数不读它）⇒ 本用例
+// 命中的是**几何守卫**（消息「前向几何缓存缺失」），即整数除零的直接入口守卫。
+DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_old_channel_cold_instance_backward_fails_loudly) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    auto grad = make_input({1, 2, 3, 3}, 37);
+
+    operators::AvgPoolOperator op(2, 2, 0);
+    op.set_compute_device(compute::compute_device::RHI);
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+
+    auto r = gop->run_gpu_backward(grad);
+    DEBUG_EXPECT_FALSE(r.ok());
+    if (!r.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(r.error()),
+                        static_cast<int>(mylib::error_code::unavailable));
+        std::cout << "[旧通道 AvgPool 冷实例（修复前 CRASHED）] 响亮失败: " << r.message() << std::endl;
+    } else {
+        dx_print("[旧通道 AvgPool 冷实例] ⚠️ 未拦截", dx_compare(grad, r.value().values().data(),
+                                                                r.value().size()));
+    }
+}
+
+// 尺寸守卫（AvgPool 旧通道）：dy 的元素数与前向几何不自洽时必须拒绝。
+// 构造：前向 [1,2,6,6] k=2/s=2/p=0 ⇒ out=[1,2,3,3]、驻留 x 推出 B*C=2；
+// 传入 16 元素的 dy（4*2*2）⇒ `4*2*2=16` 与 `16/9` 不自洽 ⇒ 必须 invalid_argument。
+// 修复前：自由函数按 `bc = 16/9 = 1` 自己推算几何 ⇒ 用错几何算出**返回 success 的错值**。
+// ⚠️ 口径：本项属 **guard-only（防护性）** —— 未找到生产链上 dy 与几何不一致的调用方。
+DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_old_channel_mismatched_gradient_backward_fails_loudly) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    operators::AvgPoolOperator op(2, 2, 0);
+    op.set_compute_device(compute::compute_device::RHI);
+    auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(make_input({1, 2, 6, 6}, 21),
+                                                            LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+    DEBUG_EXPECT_TRUE(fwd.value().has_gpu());
+    DEBUG_EXPECT_EQ(op.gpu_input_cache().element_count(), static_cast<size_t>(72));
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+
+    auto grad_bad = make_input({1, 4, 2, 2}, 55);   // 16 元素；几何要求 2*3*3=18 或 72 才自洽
+    auto r = gop->run_gpu_backward(grad_bad);
+    DEBUG_EXPECT_FALSE(r.ok());
+    if (!r.ok()) {
+        DEBUG_EXPECT_EQ(static_cast<int>(r.error()),
+                        static_cast<int>(mylib::error_code::invalid_argument));
+        std::cout << "[旧通道 AvgPool dy 与几何不自洽] 响亮失败: " << r.message() << std::endl;
+    } else {
+        std::cout << "[旧通道 AvgPool dy 与几何不自洽] ⚠️ 未拦截：返回 success，dX 元素数="
+                  << r.value().size() << std::endl;
+    }
+}
+
+// ── I-3 正例对照：守卫**不得**误拒合法同源流程 ──
+// 覆盖 `run_maxpool_backward_compare` 使用的全部 4 组几何（2x2 / 3x3s3p0 / 5x5s5p0 / 3x3s1p1）。
+// 布尔签名：前向 `has_gpu()`=1 **且** 旧通道 `run_gpu_backward().ok()`=true（= 真跑 GPU 反向）。
+// 为什么这条对照不能省：既有 4 条用例在旧通道失败时会静默走「回退 CPU 验证」分支并照样绿
+//（该分支打印 `MaxPool backward CPU-only`），所以「守卫把旧通道整体拒之门外」**不会**被它们发现。
+static void check_old_channel_valid_residency(compute::compute_context& /*ctx*/, const char* tag,
+                                             size_t k, size_t s, size_t p,
+                                             const std::vector<size_t>& shape) {
+    std::vector<size_t> out_shape = shape;
+    for (size_t d = 2; d < shape.size(); ++d)
+        out_shape[d] = (shape[d] + 2 * p - k) / s + 1;
+    auto in = make_input(shape, 42);
+    auto grad = make_input(out_shape, 99);
+
+    operators::MaxPoolOperator op_cpu(k, s, p);
+    auto cf = op_cpu.forward(in);
+    auto cb = op_cpu.backward(grad);
+    DEBUG_EXPECT_TRUE(cf.ok() && cb.ok());
+    if (!cb.ok()) return;
+
+    operators::MaxPoolOperator op(k, s, p);
+    op.set_compute_device(compute::compute_device::RHI);
+    auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    DEBUG_EXPECT_TRUE(fwd.ok());
+    if (!fwd.ok()) return;
+    DEBUG_EXPECT_TRUE(fwd.value().has_gpu());    // 布尔签名 ①：前向真跑 GPU
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+    DEBUG_EXPECT_TRUE(gop != nullptr);
+    if (!gop) return;
+    auto r = gop->run_gpu_backward(grad);
+    // 布尔签名 ②：守卫**没有**误拒（旧通道确实跑起来了）
+    DEBUG_EXPECT_TRUE(r.ok());
+    if (!r.ok()) {
+        std::cout << "[" << tag << "] ⚠️ 合法同源流程被守卫误拒: " << r.message() << std::endl;
+        return;
+    }
+    dx_cmp_result c = dx_compare(cb.value(), r.value().values().data(), r.value().size());
+    dx_print(tag, c);
+    DEBUG_EXPECT_EQ(c.first_mismatch, c.n);
+    DEBUG_EXPECT_TRUE(c.max_diff < k_diff_threshold);
+}
+
+DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_old_channel_valid_residency_still_runs_on_gpu) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    check_old_channel_valid_residency(ctx, "旧通道正例 2x2 s=2 p=0", 2, 2, 0, {1, 2, 6, 6});
+    check_old_channel_valid_residency(ctx, "旧通道正例 3x3 s=3 p=0", 3, 3, 0, {1, 2, 9, 9});
+    check_old_channel_valid_residency(ctx, "旧通道正例 5x5 s=5 p=0", 5, 5, 0, {1, 2, 10, 10});
+    check_old_channel_valid_residency(ctx, "旧通道正例 3x3 s=1 p=1", 3, 1, 1, {1, 2, 6, 6});
+}
+
+// ==============================================================================
+// P4 修复轮 / I-2：DX12 池化**反向**后端门禁（只挡反向，绝不挡前向）
+//
+// ── 实测（本机 RTX 5060 Laptop，DX12；GL 同批 13 组全部与 CPU 一致）──
+// 13 组几何 × 2 条通道 × 2 个算子（Max/Avg）**全部**与 CPU 不符，且**与几何无关**：
+//   · Max k=2/s=2/p=0（**无写竞争**，每个输入只属于一个窗口）：max|CPU dX|=9.91 → max|GPU dX|=**19.82 = 2×**；
+//     k=3/s=3/p=0、k=5/s=5/p=0 同为**精确 2×**；Avg 全部组合同为精确 2×
+//     （k=2/s=2/p=0：2.4775 → 4.955）；
+//   · 重叠窗口（s<k）除倍化外还有额外交互（Max k=3/s=1/p=1：47.07 → 56.13）。
+// ⇒ 不存在「实测安全几何」可分档（**推翻了本项任务的前提**：D5 的暴露面不是「非 2x2 才错」，
+//   而是「DX12 上所有池化反向都错」，AvgPool 同样在内、2x2 在 A3 之前就已可达）
+// ⇒ 门禁按**后端**施加（`pooling_gpu_backward_trusted_on_active_backend()`），不按 (k,s,p) 枚举。
+//
+// ── 判据（三条，均非 `max_diff` 孤证）──
+//   ① 布尔签名：两条反向通道都必须 `!ok()` 且 `error()==unavailable`（门禁生效）；
+//   ② 布尔签名：前向 `has_gpu()`=1（**前向门禁未被误伤** —— 这是 P4/A3 的全部意义）；
+//   ③ 回退数值：AvgPool 走**真实**回退链（GPU 前向 → `sync_cpu_backward_cache_from_gpu()` →
+//      `backward()`）后与 CPU 参考逐位一致（`first_mismatch==n`）。
+//      MaxPool 侧**没有**可用回退（GPU 前向清空了 argmax 索引 = D3 契约）⇒ 改用
+//      「`backward()` 必须**响亮失败**」作判据：拒绝走 GPU 后的 CPU 路径不会静默产出错值。
+// ==============================================================================
+DEBUG_TEST_F(gpu_pooling_backward_dx12_fixture, pooling_backward_refused_on_dx12_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    // ── ① MaxPool：SPPF 生产同型 (k=5,s=1,p=2)：前向仍走 GPU、反向被拒绝 ──
+    {
+        const size_t k = 5, s = 1, p = 2;
+        auto in = make_input({1, 8, 8, 8}, 31);
+        auto grad = make_input({1, 8, 8, 8}, 37);   // (8 + 4 - 5)/1 + 1 = 8 ⇒ 保尺寸
+
+        operators::MaxPoolOperator op_cpu(k, s, p);
+        DEBUG_EXPECT_TRUE(op_cpu.forward(in).ok());
+        auto cb = op_cpu.backward(grad);
+        DEBUG_EXPECT_TRUE(cb.ok());
+        if (!cb.ok()) return;
+
+        operators::MaxPoolOperator op(k, s, p);
+        op.set_compute_device(compute::compute_device::RHI);
+        auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+        DEBUG_EXPECT_TRUE(fwd.ok());
+        if (!fwd.ok()) return;
+        // ② 布尔签名：**非 2x2 前向仍走 GPU**（门禁只挡反向）
+        DEBUG_EXPECT_TRUE(fwd.value().has_gpu());
+
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+        DEBUG_EXPECT_TRUE(gop != nullptr);
+        if (!gop) return;
+
+        // ① 布尔签名：旧通道被拒
+        auto r_old = gop->run_gpu_backward(grad);
+        DEBUG_EXPECT_FALSE(r_old.ok());
+        if (!r_old.ok()) {
+            DEBUG_EXPECT_EQ(static_cast<int>(r_old.error()),
+                            static_cast<int>(mylib::error_code::unavailable));
+            std::cout << "[DX12 MaxPool(5,1,2) 旧通道] 门禁拒绝: " << r_old.message() << std::endl;
+        } else {
+            dx_print("[DX12 MaxPool(5,1,2) 旧通道] ⚠️ 门禁未生效（预期: 精确 2× 偏差）",
+                     dx_compare(cb.value(), r_old.value().values().data(), r_old.value().size()));
+        }
+
+        // ① 布尔签名：新通道被拒
+        gpu::GpuTensor gg;
+        DEBUG_EXPECT_TRUE(to_gpu_tensor(ctx, gg, grad));
+        auto r_tensor = gop->backward_gpu_tensor(gg);
+        DEBUG_EXPECT_FALSE(r_tensor.ok());
+        if (!r_tensor.ok()) {
+            DEBUG_EXPECT_EQ(static_cast<int>(r_tensor.error()),
+                            static_cast<int>(mylib::error_code::unavailable));
+            std::cout << "[DX12 MaxPool(5,1,2) 新通道] 门禁拒绝: " << r_tensor.message() << std::endl;
+        }
+
+        // ③ MaxPool 的 CPU 路径在 GPU 前向后**必须响亮失败**（D3：argmax 索引不可从 GPU 反推），
+        //    即「拒绝走 GPU」不会换来一条静默全零的假回退。
+        op.sync_cpu_backward_cache_from_gpu();
+        auto bwd = op.backward(grad);
+        DEBUG_EXPECT_FALSE(bwd.ok());
+        if (!bwd.ok()) {
+            std::cout << "[DX12 MaxPool(5,1,2)] 回退路径响亮失败（D3 契约）: " << bwd.message()
+                      << std::endl;
+        } else {
+            dx_print("[DX12 MaxPool(5,1,2)] ⚠️ 回退路径返回 success（应响亮失败）",
+                     dx_compare(cb.value(), bwd.value().values().data(), bwd.value().size()));
+        }
+    }
+
+    // ── ① AvgPool：门禁拒绝 + **真实** CPU 回退链与 CPU 参考一致 ──
+    {
+        const size_t k = 3, s = 3, p = 0;   // 2x2 以外的最简单非重叠几何
+        auto in = make_input({1, 2, 9, 9}, 21);
+        auto grad = make_input({1, 2, 3, 3}, 99);
+
+        operators::AvgPoolOperator op_cpu(k, s, p);
+        DEBUG_EXPECT_TRUE(op_cpu.forward(in).ok());
+        auto cb = op_cpu.backward(grad);
+        DEBUG_EXPECT_TRUE(cb.ok());
+        if (!cb.ok()) return;
+
+        operators::AvgPoolOperator op(k, s, p);
+        op.set_compute_device(compute::compute_device::RHI);
+        auto fwd = op.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+        DEBUG_EXPECT_TRUE(fwd.ok());
+        if (!fwd.ok()) return;
+        DEBUG_EXPECT_TRUE(fwd.value().has_gpu());   // 前向仍走 GPU
+
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(&op);
+        DEBUG_EXPECT_TRUE(gop != nullptr);
+        if (!gop) return;
+
+        auto r_old = gop->run_gpu_backward(grad);
+        DEBUG_EXPECT_FALSE(r_old.ok());
+        if (!r_old.ok()) {
+            DEBUG_EXPECT_EQ(static_cast<int>(r_old.error()),
+                            static_cast<int>(mylib::error_code::unavailable));
+            std::cout << "[DX12 AvgPool(3,3,0) 旧通道] 门禁拒绝: " << r_old.message() << std::endl;
+        } else {
+            dx_print("[DX12 AvgPool(3,3,0) 旧通道] ⚠️ 门禁未生效（预期: 精确 2× 偏差）",
+                     dx_compare(cb.value(), r_old.value().values().data(), r_old.value().size()));
+        }
+
+        gpu::GpuTensor gg;
+        DEBUG_EXPECT_TRUE(to_gpu_tensor(ctx, gg, grad));
+        auto r_tensor = gop->backward_gpu_tensor(gg);
+        DEBUG_EXPECT_FALSE(r_tensor.ok());
+        if (!r_tensor.ok()) {
+            DEBUG_EXPECT_EQ(static_cast<int>(r_tensor.error()),
+                            static_cast<int>(mylib::error_code::unavailable));
+            std::cout << "[DX12 AvgPool(3,3,0) 新通道] 门禁拒绝: " << r_tensor.message() << std::endl;
+        }
+
+        // ③ 真实回退链：GPU 前向驻留 → sync 取回 CPU 反向缓存 → CPU backward ⇒ 必须与参考一致
+        //    （AvgPool 反向不需要 argmax ⇒ 与 MaxPool 的语义不对称，这条链是**可用且正确**的）
+        op.sync_cpu_backward_cache_from_gpu();
+        auto bwd = op.backward(grad);
+        DEBUG_EXPECT_TRUE(bwd.ok());
+        if (!bwd.ok()) {
+            std::cout << "[DX12 AvgPool(3,3,0)] 回退 CPU 反向失败: " << bwd.message() << std::endl;
+            return;
+        }
+        dx_cmp_result c = dx_compare(cb.value(), bwd.value().values().data(), bwd.value().size());
+        dx_print("DX12 AvgPool(3,3,0) 门禁后回退 CPU", c);
+        DEBUG_EXPECT_EQ(c.first_mismatch, c.n);
+        DEBUG_EXPECT_TRUE(c.max_diff < k_diff_threshold);
+    }
+}
+
+// ==============================================================================
 // 入口
 // ==============================================================================
 int main(int argc, char** argv) {

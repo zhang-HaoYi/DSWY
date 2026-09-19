@@ -406,6 +406,136 @@ mylib::result<Tensor> avgpool_backward_gpu_impl(
         Tensor({grad_output.dim(0), grad_output.dim(1), in_h, in_w}, grad_input.host_data()));
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// 反向入口共享守卫（P4 修复轮 / I-3）
+//
+// ── 取证：两条**旧**通道此前是裸奔的（实测逐行核对，非推断）──
+// P3 给两条**新**通道（`MaxPoolOperator::backward_gpu_tensor` / `AvgPoolOperator::backward_gpu_tensor`）
+// 加了完整前置守卫，但两个**旧**通道 `MaxPoolOperator::backward_gpu_impl` /
+// `AvgPoolOperator::backward_gpu_impl` 只是原样转调自由函数
+//（`maxpool_backward_gpu_impl` / `avgpool_backward_gpu_impl`），而这两个自由函数内部：
+//   · **没有**「dy 元素数 vs `bc*oh*ow`」尺寸守卫；
+//   · **没有**「驻留 y 同源」守卫（MaxPool 反向核把 `forward_output_cache` 绑到 u2，按
+//     `x[in_idx] == y[out_idx]` 定位 argmax ⇒ 陈旧 y 会让它一次原子加都不执行）；
+//   · **没有**几何守卫，于是自身的 `element_count() / (in_h*in_w)` 与
+//     `size() / (out_h*out_w)` 在冷实例（`out_h_ == 0`）上是**整数除零**。
+// 实测后果（本轮探针，GL 后端）：`AvgPoolOperator` 冷实例上调用 `run_gpu_backward` 使进程
+// **CRASHED**（整数除零 ⇒ #DE）；`MaxPoolOperator` 同场景侥幸只返回失败（空 message）。
+//
+// ── 为什么放在算子侧、且与 `backward_gpu_tensor` 同码 ──
+// 「驻留 y 是否同源」是**本算子实例的状态语义**（缓存对由 `GpuOperator::run_gpu_forward` 维护），
+// 不是自由函数的输入；两条入口的调用方（`dag_trainer.cpp:564` 区块 / `:662` 区块）都只判 `ok()`
+// ⇒ 返回 failure 一律被干净地转为「回退 CPU 反向」。
+// ⚠️ **判据来源**：本助手与 `MaxPoolOperator::backward_gpu_tensor` 内的四条内联守卫**逐条同码**
+//（缺缓存→unavailable / 几何缺失→unavailable / 尺寸不符→invalid_argument / y 不同源→unavailable；
+// `d33fa98b` 时点位于 `pooling_operator.cpp:753-812`，本笔起行号前移）。新通道**本轮不动其文本**（P3 已验证，
+// 基线 `test_gpu_pooling_backward` 15/15 不得移动）⇒ 两处判据必须**同步**修改；
+// 「把新通道也切到本助手」登记为后续候选（不是本轮的改动）。
+// ══════════════════════════════════════════════════════════════════════════════
+mylib::result<void> check_maxpool_backward_residency(
+    const gpu::GpuTensor& input_cache, const gpu::GpuTensor& output_cache,
+    size_t in_h, size_t in_w, int out_h_i, int out_w_i, size_t dy_elements) {
+    // ① 反向输入必须来自前向的 GPU 驻留缓存（缺少 ⇒ 交由调用方回退 CPU）
+    if (!input_cache.has_gpu_buffer() || !output_cache.has_gpu_buffer()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::unavailable,
+            "MaxPool backward GPU: 缺少前向 GPU 输入/输出缓存");
+    }
+    // ② 几何必须由前向补齐（D2）；缺失时宁可不跑，也不用 out_h=0 静默产出全零梯度
+    //（同时这就是自由函数内两处整数除零的入口守卫）
+    if (in_h == 0 || in_w == 0 || out_h_i <= 0 || out_w_i <= 0) {
+        return mylib::result<void>::failure(
+            mylib::error_code::unavailable, "MaxPool backward GPU: 前向几何缓存缺失");
+    }
+    const size_t oh = static_cast<size_t>(out_h_i);
+    const size_t ow = static_cast<size_t>(out_w_i);
+    const size_t bc = input_cache.element_count() / (in_h * in_w);
+    // ③ 尺寸守卫：dy 元素数必须恰好等于 bc*OH*OW —— 不等说明驻留缓存与本次梯度不同源
+    if (bc == 0 || bc * oh * ow != dy_elements) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "MaxPool backward GPU: 梯度元素数与前向几何不一致");
+    }
+    // ④ 驻留输出缓存「同源」守卫（P3-R / B 的口径，本轮补到旧通道上）
+    // 只校验「y 的元素数是否等于本次几何下的 y 应有元素数」：合法同源流程下 y 恒为
+    // `bc*out_h_*out_w_`（2x2 快路径与 A2 通用核都成立）⇒ 零误报；拦下的只会是
+    // （本轮新鲜 x，上轮陈旧 y）这种不同源缓存对。
+    if (output_cache.element_count() != bc * oh * ow) {
+        return mylib::result<void>::failure(
+            mylib::error_code::unavailable,
+            "MaxPool backward GPU: 前向输出缓存与本次几何不同源（驻留 y 元素数 "
+            + std::to_string(output_cache.element_count()) + " ≠ " + std::to_string(bc * oh * ow)
+            + "），拒绝用陈旧 y 定位 argmax");
+    }
+    return mylib::result<void>::success();
+}
+
+// AvgPool 旧通道守卫：与 `AvgPoolOperator::backward_gpu_tensor` 同码
+//（`d33fa98b` 时点位于 `pooling_operator.cpp:1197-1216`；本笔起行号前移），
+// **但去掉「必须有前向输入缓存」一条** —— 与 MaxPool 的语义不对称（已核实）：
+// `avgpool_backward_gpu_impl` 只绑 [0]=dy、[1]=dx 两个缓冲，**不读**输入缓存也不读前向输出
+// ⇒ 把「输入缓存存在」列为前提会**误拒**一条本来正确的路径（假阴性）。因此本处只保留
+// 「几何存在」（= 自由函数整数除零的入口守卫）与「dy 与几何自洽」两条，
+// 并把输入缓存**降级为交叉校验**（存在时必须与 dy 推出的 bc 一致，否则本层状态与本轮梯度不同源）。
+mylib::result<void> check_avgpool_backward_residency(
+    const gpu::GpuTensor& input_cache,
+    size_t in_h, size_t in_w, int out_h_i, int out_w_i, size_t dy_elements) {
+    if (in_h == 0 || in_w == 0 || out_h_i <= 0 || out_w_i <= 0) {
+        return mylib::result<void>::failure(
+            mylib::error_code::unavailable, "AvgPool backward GPU: 前向几何缓存缺失");
+    }
+    const size_t oh = static_cast<size_t>(out_h_i);
+    const size_t ow = static_cast<size_t>(out_w_i);
+    const size_t out_spatial = oh * ow;
+    if (dy_elements == 0 || dy_elements % out_spatial != 0) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "AvgPool backward GPU: 梯度元素数与前向几何不一致");
+    }
+    const size_t bc_dy = dy_elements / out_spatial;
+    if (input_cache.has_gpu_buffer()) {
+        const size_t bc_x = input_cache.element_count() / (in_h * in_w);
+        if (bc_x == 0 || bc_x != bc_dy) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "AvgPool backward GPU: 梯度元素数与前向几何不一致（驻留 x 推出 B*C="
+                + std::to_string(bc_x) + "，dy 推出 B*C=" + std::to_string(bc_dy) + "）");
+        }
+    }
+    return mylib::result<void>::success();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// DX12 池化反向后端门禁（P4 修复轮 / I-2）
+//
+// ── 实测（本机 RTX 5060 Laptop，DX12；GL 侧同批对照全绿）──
+// 13 组几何 × 两条通道（新通道 `backward_gpu_tensor` / 旧通道 `run_gpu_backward`）×
+// 两个算子（Max / Avg），**全部**与 CPU 参考不符，且与几何无关：
+//   · Max k=2/s=2/p=0（**无写竞争**，每个输入只属于一个窗口）：max|cpu dX|=9.91，
+//     max|gpu dX|=**19.82 = 2×**；k=3/s=3/p=0 与 k=5/s=5/p=0 同为**精确 2×**；
+//   · Avg 全部组合同为**精确 2×**（k=2/s=2/p=0：2.4775 → 4.955；k=5/s=5/p=0：0.194 → 0.388）；
+//   · 重叠窗口（s<k）组合除倍化外还有额外交互（Max k=3/s=1/p=1：47.07 → 56.13）。
+// ⇒ 没有任何「实测安全的几何」可用作分档依据（**这推翻了本项任务的前提**：
+//   D5 的暴露面不是「非 2x2 才错」，而是「DX12 上所有池化反向都错」，且 AvgPool 同样在内、
+//   2x2 这条在 A3 之前就已可达 ⇒ 门禁只能按**后端**施加，不能按 (k,s,p) 枚举）。
+// ⇒ GL 侧同批 13 组全部与 CPU 一致（最大偏差 1.53e-05，且落在「CAS 累加顺序」预期量级）
+//   ⇒ 门禁**不加到 GL**。
+//
+// ── 只挡反向，绝不挡前向 ──
+// 本门禁只在四个**反向**入口求值；`gpu_kernel_supported()`（前向门禁，P4/A3 已放宽为恒真）
+// **一行未动** ⇒ SPPF 生产链所需的「非 2x2 MaxPool 前向」仍走 GPU（`test_gpu_sppf` 4/4、
+// `test_gpu_pooling_general` 的 Max 前向用例 `has_gpu=1` 是这条约束的判据）。
+// 缺陷本体（DX12 CAS 原子路径）**不在本轮修复范围**（P3 已证「shader-only 改写」的证据只来自
+// 零写竞争几何，不可推广）⇒ 门禁的定位是「不发生静默错值」，不是「修好 DX12」。
+// ══════════════════════════════════════════════════════════════════════════════
+bool pooling_gpu_backward_trusted_on_active_backend() {
+    return compute::compute_context::instance().backend() != rhi::backend_type::directx12;
+}
+
+// 门禁失败时的统一措辞（四处反向入口共用，避免消息漂移）
+inline const char* k_pooling_backward_backend_gate_msg =
+    "池化 GPU 反向在 DX12 上数值不可信（D5：CAS 原子路径，实测全几何 2× 偏差），拒绝走 GPU";
+
 } // namespace
 
 // ==============================================================================
@@ -723,9 +853,28 @@ mylib::result<gpu::ComputeOutput> MaxPoolOperator::forward_device(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
-// MaxPool backward GPU 核
+// MaxPool backward GPU 核（旧通道：CPU 梯度进 / CPU 梯度出；由 `GpuOperator::run_gpu_backward` 分派）
+//
+// ── P4 修复轮：本入口此前**没有任何前置守卫** ──
+// 见上方 `check_maxpool_backward_residency` 的取证段（自由函数内部无尺寸守卫、无 y 同源守卫、
+// 无几何守卫 ⇒ 整数除零）。补法 = 与 `backward_gpu_tensor` 同码的四条守卫 + I-2 后端门禁。
+// ⚠️ 调用方契约（实测核对 `dag_trainer.cpp:659-704`）：本入口的任何 failure 都只被当成
+// 「GPU 反向不可用」⇒ `_war` 记录后落 CPU 反向，**不会被当成训练错误**。故两条守卫返回
+// `unavailable` / `invalid_argument` 在两侧都安全。
 mylib::result<Tensor> MaxPoolOperator::backward_gpu_impl(const Tensor& grad_output) {
     print(MES::_inf, "<MaxPool> [DIAG] entering backward_gpu_impl");
+    // ① I-2：后端门禁（DX12 上池化反向核数值不可信）
+    if (!pooling_gpu_backward_trusted_on_active_backend()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, k_pooling_backward_backend_gate_msg);
+    }
+    // ② I-3：驻留缓存同源 / 尺寸 / 几何四条守卫（与 `backward_gpu_tensor` 同码）
+    if (auto g = check_maxpool_backward_residency(
+            gpu_input_cache_, gpu_output_cache_, gpu_in_h_, gpu_in_w_,
+            out_h_, out_w_, grad_output.size());
+        !g.ok()) {
+        return mylib::result<Tensor>::failure(g.error(), g.message());
+    }
     return maxpool_backward_gpu_impl(
         grad_output, gpu_input_cache_, gpu_output_cache_,
         gpu_in_h_, gpu_in_w_,
@@ -746,6 +895,14 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
     if (!ctx.available()) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+    // ── I-2（P4 修复轮）：DX12 后端门禁 ──
+    // 实测（本机 RTX 5060）DX12 上**所有**池化反向几何都错（含 2x2 无写竞争组，精确 2× 偏差）
+    // ⇒ 别用 `(k,s,p)` 分档，按后端拒绝；失败交由 `dag_trainer.cpp:630-632` 记台账后回退 CPU。
+    // 只挡反向：前向门禁 `gpu_kernel_supported()` 一行未动。
+    if (!pooling_gpu_backward_trusted_on_active_backend()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, k_pooling_backward_backend_gate_msg);
     }
     const size_t n = grad_output.element_count();
     // 与 silu/conv2d/bn 的同名契约校验对齐：`set_host()` 能构造出「有 host、有 element_count、
@@ -1167,9 +1324,27 @@ mylib::result<gpu::ComputeOutput> AvgPoolOperator::forward_device(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
-// AvgPool backward GPU 核
+// AvgPool backward GPU 核（旧通道）
+//
+// ── P4 修复轮：本入口此前同样没有任何前置守卫 ──
+// 实测（探针，GL 后端）：冷实例（`out_h_ == out_w_ == 0`）调用 `run_gpu_backward` 使进程
+// **CRASHED** —— `avgpool_backward_gpu_impl` 内的 `size() / (out_h * out_w)` 是整数除零（#DE）。
+// 补法 = 几何 + dy/几何自洽两条守卫（`check_avgpool_backward_residency`，与
+// `AvgPoolOperator::backward_gpu_tensor` 同码，去掉「必须有输入缓存」以不误拒正确路径）
+// + I-2 后端门禁。
 mylib::result<Tensor> AvgPoolOperator::backward_gpu_impl(const Tensor& grad_output) {
     print(MES::_inf, "<AvgPool> [DIAG] entering backward_gpu_impl");
+    // ① I-2：后端门禁（DX12 上池化反向核数值不可信）
+    if (!pooling_gpu_backward_trusted_on_active_backend()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, k_pooling_backward_backend_gate_msg);
+    }
+    // ② I-3：几何 / dy 尺寸守卫（缺前者 = 自由函数整数除零）
+    if (auto g = check_avgpool_backward_residency(
+            gpu_input_cache_, gpu_in_h_, gpu_in_w_, out_h_, out_w_, grad_output.size());
+        !g.ok()) {
+        return mylib::result<Tensor>::failure(g.error(), g.message());
+    }
     return avgpool_backward_gpu_impl(
         grad_output, gpu_in_h_, gpu_in_w_,
         static_cast<size_t>(out_h_), static_cast<size_t>(out_w_),
@@ -1188,6 +1363,11 @@ mylib::result<gpu::GpuTensor> AvgPoolOperator::backward_gpu_tensor(
     if (!ctx.available()) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+    // ── I-2（P4 修复轮）：DX12 后端门禁（同 MaxPool；实测 AvgPool 反向在 DX12 上同为精确 2× 偏差）
+    if (!pooling_gpu_backward_trusted_on_active_backend()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, k_pooling_backward_backend_gate_msg);
     }
     const size_t n = grad_output.element_count();
     if (!grad_output.has_gpu_buffer() || n == 0) {
