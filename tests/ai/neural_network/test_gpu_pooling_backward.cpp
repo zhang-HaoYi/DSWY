@@ -1088,7 +1088,9 @@ DEBUG_TEST_F(gpu_pooling_backward_dx12_fixture, pooling_backward_refused_on_dx12
 //
 // ── 零区分力说明（必须随用例一起读）──
 // 本构造证明「驻留 y 同源」守卫的实际判据是**基数相等**而**不是来源同一** ⇒ 守卫**拦不住**它；
-// 唯一有效处置是 R1：`forward_device` 的两条非 GPU 出口同时清 `gpu_output_cache_`
+// 唯一有效处置是 R1：`forward_device` 的**三条**非 GPU 出口同时清 `gpu_output_cache_`
+//（① `!in.has_cpu()` 出口 / ② CPU `forward()` 失败出口 / ③ CPU 回退成功出口 —— 逐条对应
+//  `pooling_operator.cpp` 的 `MaxPoolOperator::forward_device`，三者**都**在该函数返回前清 y 缓存）
 // ⇒ 该场景退化为「缺 y 缓存」⇒ 两条反向入口都**响亮失败**（`unavailable`）。
 //
 // 载重判据（布尔签名，非 `max_diff`）：两条反向入口的 `!ok()`；修复前的红签名由 `else` 分支打印。

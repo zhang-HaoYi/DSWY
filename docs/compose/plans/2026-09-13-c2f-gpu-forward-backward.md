@@ -4114,6 +4114,7 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
 
 **补法**：新增两个**文件静态**助手 `check_maxpool_backward_residency` / `check_avgpool_backward_residency`（匿名命名空间），
 在**算子侧**的两个旧通道入口调用；`MaxPoolOperator::backward_gpu_tensor` 的**文本一行未改**（P3 已验证函数，避免移动其基线）。
+〔**2026-09-19 补正（P4 收尾轮 / M3）**：上句「**文本一行未改**」**字面为假**（原文保留）。事实：**I-2 的后端门禁就插在该函数体内**，且该函数另追加了〔补正〕注释段 ⇒ 该函数**有**文本改动。成立（也是本意）的是「**四条守卫**的文本未改」（缺前向 GPU 缓存 / 几何缺失 / 尺寸不符 / y 不同源，逐条与新增助手 `check_maxpool_backward_residency` 同码）。同批已把 `pooling_operator.cpp` 内同一表述改准为「四条守卫」——代码注释非历史叙述，直接改准。〕
 两处判据必须**同步修改**（已写进注释，并把「把新通道也切到同一助手」登记为后续候选，**不是**本轮改动）。
 **有意的不对称**：AvgPool 旧通道**不要求**「输入缓存存在」（`avgpool_backward_gpu_impl` 不读它），只把 x 缓存降级为**交叉校验**
 （存在时由 x 推出的 `B*C` 必须与 dy 推出的一致）⇒ 不误拒本来正确的路径。
@@ -4186,6 +4187,7 @@ test_gpu_concat_layout    : [==========] 16 tests ran  / [  PASSED  ] 16   （ex
   **`gpu_kernel_supported()`（前向门禁，P4/A3 的 `return true`）一行未动** —— 这是「只挡反向」的结构性保证。
 - **新增用例（1 条，DX12 夹具）**：`pooling_backward_refused_on_dx12_hlsl`，判据三条（均非 `max_diff` 孤证）：
   ① 布尔签名：两条反向通道都 `!ok()` + `unavailable`（逐字：`[DX12 MaxPool(5,1,2) 旧通道] 门禁拒绝: 池化 GPU 反向在 DX12 上数值不可信（D5：CAS 原子路径，实测全几何 2× 偏差），拒绝走 GPU`）；
+  〔**2026-09-19 补正（P4 收尾轮 / M1）**：上面这段「逐字」引文是**改动前**的消息文本，**原文保留**。本轮已把门禁串的「实测**全几何** 2× 偏差」改为「实测 **13 组几何全部与 CPU 不符：9 组为精确 2×、重叠窗口另有额外交互**」——理由是原措辞与本节 13 组表**字面不符**（**只有 9 组**是精确 2×，4 组重叠窗口 `s<k` 为 1.08×~1.19×）。该引文随之失效，**判据未变**（仍为本节 ① 布尔签名：两条反向通道 `!ok()` + `error()==unavailable`；用例**不**对消息文本做断言，只 `std::cout` 打印）。〕
   ② 布尔签名：**前向仍走 GPU**（`fwd.value().has_gpu()==true`，含非 2x2 `(5,1,2)`）；
   ③ 回退数值：AvgPool 走**真实**回退链（GPU 前向 → `sync_cpu_backward_cache_from_gpu()` → `backward()`）
   `[DX12 AvgPool(3,3,0) 门禁后回退 CPU] 非零=162/162 (CPU 参考=162) first_mismatch=162 max_diff=0 max|CPU dX|=1.08333 max|GPU dX|=1.08333`；
