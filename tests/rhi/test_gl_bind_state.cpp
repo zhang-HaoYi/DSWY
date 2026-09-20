@@ -20,6 +20,10 @@
 //      **预防性**登记（全仓零生产调用者），不是修复一个已发生的事故；本文件的这两条
 //      用例只证明「登记后镜像与 GL 真值一致」，不得据此宣称曾发生错值事故。
 //   3. 行号引用均为「符号式 + 带时点」：本文件写作时点 HEAD = `0b6d0ade`。
+//   4. **报计数前必读**：无 GL 可用上下文时 4 条用例是「真空跑 PASS」（`debug::test` 无
+//      SKIP 状态）⇒ 只抄 `[  PASSED  ] 4` 会**高估覆盖度**。`main` 末尾追加一行自描述
+//      汇总 `[镜像探针] 真空跑 N/4（…）`（N = 未就绪而提前返回的用例数），判覆盖须连它
+//      一起读：N=0 才是真跑。
 // ==============================================================================
 
 #include <cstdint>
@@ -40,6 +44,13 @@ using namespace rhi;
 using namespace rhi::opengl;
 
 namespace {
+
+    // ── 真空跑计数（Important-1）──
+    // 无可用 GL 上下文时，每条用例经 gl_ready() 提前返回 ⇒ debug::test 仍把它记为 PASSED，
+    // 但这些 PASSED **不构成任何覆盖**。这里按**累积计数**记录「提前返回」的用例数，并在
+    // main 末尾打印一行自描述汇总 —— 只抄 `[  PASSED  ]` 计数的人会先读到该行。
+    constexpr int k_case_total = 4;   // 本文件用例总数（①②③④）
+    int g_vacuous_case_count = 0;     // 因环境未就绪而提前返回的用例数（累积）
 
     // ── 镜像 key 组成（与 gl_bind_state.h 的 key 空间一致；此处独立复算一次，
     //    使探针不依赖被测方提供的打包助手 —— 助手若与 gl_bind_cached 拼键不一致，
@@ -179,6 +190,7 @@ protected:
     // 环境未就绪时打印可 grep 的标记并返回 false（用例真空跑 PASS，须在报计数时说明）
     bool gl_ready(const char* case_name) {
         if (!ready_) {
+            ++g_vacuous_case_count;   // 累积计数：供 main 末尾的自描述汇总行使用
             std::cout << "[镜像探针] " << case_name
                       << " 未初始化，跳过（真空跑）" << std::endl;
             return false;
@@ -387,5 +399,13 @@ DEBUG_TEST_F(gl_bind_state_fixture, sampler_unbind_registers_unbound_to_mirror) 
 // ==============================================================================
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
-    return debug::test::run_all_tests();
+    const int rc = debug::test::run_all_tests();
+
+    // ── 真空跑自描述汇总（Important-1）──
+    // 不改变任何用例的 PASS/FAIL 语义，也不改变既有 stdout 行的格式（纯追加一行）。
+    // N = 因环境未就绪而提前返回的用例数（见夹具的 gl_ready）。
+    std::cout << "[镜像探针] 真空跑 " << g_vacuous_case_count << "/" << k_case_total
+              << "（N>0 ⇒ 本机无可用 GL 上下文，上述 PASSED 不计覆盖；N=0 ⇒ 探针真跑）"
+              << std::endl;
+    return rc;
 }

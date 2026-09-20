@@ -55,6 +55,21 @@ namespace opengl {
     //      它们仍是裸绑未登记（后端外的 TU，如 src/CV/gpu/ 与 src/ui_rhi/，亦有同类裸绑，
     //      本清单不保证穷举）。上述路径当前全仓零生产调用者 ⇒ **潜伏项**：一旦其 key 空间
     //      与 compute 链交叉即同族静默错值。
+    //      ⚠️ **同族反向缺口（本规则正文亦不涵盖）—— 反向：登记早于可能抛异常的实参求值**：
+    //      `gl_descriptor_set.h` 的 `storage_image` 分支（符号式：`gl_descriptor_set::bind`
+    //      内的 `case descriptor_type::storage_image`；时点 `3838dd99` = `:155-164`）
+    //      **先**以 `gl_bind_cached(...)`（`:158`）写入句柄，**后**才对该句柄求值
+    //      `glBindImageTexture` 的实参 `gl_utils::to_gl_internal_format(...)`（`gl_utils.h`
+    //      的 `format_map.end()` 分支会 `throw rhi_error`；时点 `3838dd99` = `:49-51`）
+    //      ⇒ 一旦抛出，`glBindImageTexture` **从未执行**而镜像里已留下一个**从未真正绑定过
+    //      的非零句柄** ⇒ 后继 `gl_bind_cached` 对该绑定点**误判命中**而跳过 bind（`kind_image`
+    //      = 4，与 compute 链共享 key 空间）。规则③正文只覆盖「**绑而不登记**」一个方向，
+    //      本条即其**反向**（「**登记而未曾绑**」）。
+    //      现状：GL 侧仍为**潜伏** —— 该分支唯一生产者是 `compute_shader.h` 的
+    //      `bind_storage_image`（→ `bind_texture(…, descriptor_type::storage_image)`），其
+    //      全仓唯一调用点在 **DX12 分支**（`src/CV/gpu/gpu_backend.cpp` 的
+    //      `upscale_dx12_impl`，时点 `3838dd99` = `:344`/`:345`）⇒ GL 后端的
+    //      `gl_descriptor_set::bind` 这一分支当前**零生产调用者**（判定为潜伏而非无害）。
     enum gl_bind_kind : uint8_t {
         gl_bind_kind_uniform_buffer = 0,  // GL_UNIFORM_BUFFER 绑定点
         gl_bind_kind_storage_buffer = 1,  // GL_SHADER_STORAGE_BUFFER 绑定点
@@ -116,7 +131,8 @@ namespace opengl {
     }
 
     // 直接写入镜像条目（不做命中判定）。供**不经 gl_bind_cached 的隐式绑定路径**修正
-    // 镜像用：这类路径（如 gl_texture 构造函数 / upload_data）直接 glBindTexture 改变了
+    // 镜像用：这类路径（即 gl_texture 构造函数 / gl_texture::upload_data —— 与规则③的
+    // **封闭清单**同集合，不得据此推广）直接 glBindTexture 改变了
     // 某个纹理单元的实际状态，必须把该绑定点登记为**实际句柄**（解绑后为 0），否则镜像
     // 会停留在旧句柄上 ⇒ 后继 gl_bind_cached 对该绑定点误判命中而跳过 bind ⇒ 着色器
     // 读到空绑定点且全程报 success（静默错值）。
@@ -132,7 +148,8 @@ namespace opengl {
     }
 
     // 读取当前活跃纹理单元编号（相对 GL_TEXTURE0 的偏移）。隐式绑定路径（gl_texture
-    // 构造函数 / upload_data 等不接受 unit 参数、直接调 glBindTexture 的路径）改的正是
+    // 构造函数 / gl_texture::upload_data —— 即规则③封闭清单的两项，不接受 unit 参数、
+    // 直接调 glBindTexture 的路径）改的正是
     // 「当前活跃单元」，故需先读出它才能精准修正对应的镜像条目 —— 只修正单条目，
     // 而非 reset_gl_bind_state()：后者会让 T15 镜像缓存全量失效，而这些路径恰在
     // UI 建纹理 / 上传贴图的热路径上（正确但无必要的性能退化）。
