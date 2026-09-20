@@ -5370,3 +5370,238 @@ git status --porcelain          # 完整输出，禁止 | Select-Object -First N
 - 用例：`tests/ai/neural_network/test_gpu_pooling_backward.cpp`
 - 用户新工作线：`docs/compose/plans/2026-09-18-DX12-known-issues.md`（**未跟踪**）、`DX12_已知缺损问题.md`（仓库根）
 
+---
+
+## 下一会话接续提示词（2026-09-20 第二版 · 本会话收尾产出）
+
+> 本节**追加于文末（EOF）**，以免中段插入造成全篇行号漂移 —— 该文件已有此惯例（2026-09-16 / 2026-09-17 / 2026-09-20 各版「下一会话接续提示词」均为**文末追加**）。
+> **本文所有 SHA / 笔数 / 行号只描述「产出时刻」**（产出时刻 = 本笔提交时点），一律**以现场实测为准**；引用本文件任何 `file:line` 一律按「**符号式 + 带时点行号**」读。
+> 与上一版（「下一会话接续提示词（2026-09-20 会话收尾产出）」，同 `##` 级、位于本节之前）的关系：上一版描述 **P5 开工前**的现场（HEAD = `f69eb13b`，领先 443 笔）；本节描述 **P5 已收尾**后的现场。**本节不改上一版任何字句。**
+
+### 〇、开工第一件事（先做这个）
+
+在仓库 `E:\文档\work_space\C++\My_lib`（分支 main）执行并记录：
+
+```powershell
+git rev-parse HEAD
+git rev-list --count origin/main..HEAD
+git rev-parse origin/main
+git status --porcelain          # 完整输出，禁止 | Select-Object -First N 截断
+```
+
+### 一、现场（产出时点 = `537b9070`）
+
+- **开工 = `0b6d0ade`**（`docs(计划): 下一会话接续提示词（2026-09-20）…`）；实测 `git rev-list --count origin/main..0b6d0ade` = **444**。
+- **产出时 HEAD = `537b9070`**；实测 `git rev-list --count origin/main..HEAD` = **453**（= 444 + 9）；实测 `git rev-parse origin/main` = **`6108b495`**（**未 push**）。
+- **工作区剩余 3 项**（全部是**用户进行中工作**，**一律不动、不提交、不清理、不 stash**）—— 实测 `git status --porcelain` 全文**仅此 3 行**：
+  - ` M examples/灵枢/src/views.cpp`
+  - ` D res/README.txt`
+  - `?? docs/compose/plans/2026-09-18-DX12-known-issues.md`
+- 与上一版「工作区 18 项」相比大幅收敛（用户的 AI/tool 工作已由本节第 7 笔代为提交；`CHANGELOG.md` / `CONTEXT.md` / `README.md` / `include/communication/*` / `src/AI/*` / `src/communication/*` / `tests/ai/*` / `docs/开发手册/ai/tool/` / `include/AI/tool/` / `src/AI/tool/` / `tests/ai/tool/` 均已入仓）。
+- ⚠️ **`build/` 下的取证资产勿清理**（本会话实测存在）：目录 `build/_p4r_snap/`；文件 `build/_b6_commit_msg.txt`、`build/_p5_c2f_run.txt`、`build/_p5_comment_check.txt`、`build/_p5_comment_only_check.ps1`、`build/_p5_commit1_msg.txt`、`build/_p5_commit2_msg.txt`、`build/_p5_line_map_check.ps1`、`build/_p5_line_map.txt`、`build/_p5_probe_run.txt`、`build/_rev_c2f.txt`、`build/_rev_gl_bind_state.txt`（均 gitignored）。
+- ⚠️ **上一会话遗留的 `test_window_ui` 进程（PID 55000）**：本会话 **实测未发现**该进程存活（`Get-Process -Name test_window_ui` 输出为空）；未做任何处置。
+
+### 二、本会话产出（共 **9 笔**，全部在 main，**未 push**）
+
+> 计数实测：`git log --oneline 0b6d0ade..HEAD | Measure-Object -Line` ⇒ **9**。9 笔 SHA 逐一实测 `git log --oneline -1 <sha>` 均存在且有主题（主题全文见下表）。
+
+| # | SHA | 主题 |
+|---|---|---|
+| 1 | `c2fc3ec2` | `fix(rhi): GL 绑定镜像隐式路径脱节 —— gl_texture 构造/upload_data 两端修正镜像 + 裸 unbind 登记未绑定（P5）` |
+| 2 | `f10ad3e8` | `docs(计划): P5 实施实况入仓 —— 变更符号/行号（带时点）、三态数值、反例实验四段式、回归表、残留登记` |
+| 3 | `248d5875` | `docs(rhi): P5 规格门修复轮 —— 不变式规则③ 口径改准（计数/擦除语义/未覆盖面）+ 解绑端隐含前提固化`（**纯注释**） |
+| 4 | `3838dd99` | `docs(计划): P5 规格门修复轮（S9）实况入仓 —— 逐项改动/自检三证/验证数值/行号漂移对照 + 前言漂移警告` |
+| 5 | `1a69b126` | `test(rhi): P5 质量门修复轮 —— 探针真空跑自描述 + 反向缺口登记 + 注释收口`（**注释 + 测试自描述**） |
+| 6 | `5159b80d` | `docs(计划): P5 质量门修复轮实况入仓 —— 四项改动/自检三证/漂移对照 + 残留登记` |
+| 7 | `86655b41` | `feat(AI/tool): 外部 Python 工具发现/环境准备/执行框架 + python/venv 多环境 API + comm::shell_w` —— **用户的 AI/tool 模块**，用户明确授权后由本会话**代为提交**；提交前编排者复跑 `test_ai_tool_init` **3/3** + `test_ai_tool` **6/6**；实测 `git show --stat 86655b41` = **26 文件 / 1516 增 / 316 删**（`git diff --numstat 86655b41^ 86655b41` 逐行合计一致）；含 `.gitignore` 新增 `!src/AI/tool/res/` 与 `src/AI/tool/res/tools/test_tool/main.py`（82 行） |
+| 8 | `8962f85a` | `docs(计划): P5 收尾 —— 台账 3 处勘误 + P6/P7 摘出至独立 backlog` |
+| 9 | `537b9070` | `docs: P5 发布面 —— CHANGELOG 未发布节新增 GL 绑定镜像脱节修复 + CONTEXT 死代码定性更正（P4 已转活）/SPPF backward_gpu_tensor 事实更正` |
+
+### 三、P5 结论（本会话主产出）
+
+#### 1. 登记数字被推翻（**核心勘误**）
+
+计划原文（本文件 `:4445`，时点 `f69eb13b`）记 P5 为「**8 处**绕过路径」。**本会话重测结论**：
+
+- **1 处活跃**：`gl_texture` 构造函数（`include/rhi/opengl/gl_resources.h` 的裸绑/裸解绑）—— 经 `gl_device::create_texture` 每次建纹理即在**当前活跃纹理单元**上裸绑又解绑为 0；**同类活路径** = `gl_texture::upload_data`。
+- **零生产调用者**：`readback_pixels` / `generate_mipmaps` / `gl_command.h::copy_buffer_to_texture` / `gl_multi_gpu.h` 两方法（`bind_storage_buffer` / `bind_image_texture`）—— 均已 `git grep` 复核零调用者 ⇒ **未动**。
+- **结构安全**：4 个 `bind`/`unbind` **活调用点**实测都在 `gl_bind_cached` **之后** ⇒ `gl_texture::bind(unit)` 本身**未改**。
+- **与镜像无关**：`gl_resources.h` 中 `gl_buffer` 的 **7 组 `glBindBuffer`** 经 **Khronos refpage** 核实属**非索引**绑定点（「do not directly affect」其 state）⇒ 未动。
+
+⇒ **一律不得**写成「修了 8 处」「处置了 8 处绕过路径」。「8 处」只是**登记时点**的数字，本会话已把它重测并**拆分**为上述三类。
+
+#### 2. 修法与探针
+
+- 修法 = 「读当前活跃单元 + **选择性擦除/登记单条目**」（`gl_bind_state.h` 新增 `gl_bind_key` 拼键唯一入口 / `gl_bind_state_set` / `gl_bind_state_erase_key` / `gl_current_texture_unit`（读 `GL_ACTIVE_TEXTURE`）；`gl_resources.h` 在**「绑」端** `erase_key`（擦除 = 状态未知 ⇒ 后继必然未命中）、**「解绑」端** `set(…, 0)`，**两端都做**（两端之间有抛异常点）。
+- **不用 `reset_gl_bind_state()`** 的理由：会让 T15 镜像**全量**失效，而本路径在 **UI 建纹理/上传贴图热路径**上（`glyph_atlas` / `rhi_ui_renderer`）⇒ 属无必要的性能退化。
+- 新增探针：`tests/rhi/test_gl_bind_state.cpp`（真实 GL 上下文 + 真实 `gl_device`；4 条用例，真值一律取 `glGetIntegerv`）；目标 `test_gl_bind_state` **已注册**于 `tests/rhi/CMakeLists.txt:43`，且 `:44` 自带 `target_compile_definitions(test_gl_bind_state PRIVATE USE_GLFW)`（这些行号为 **HEAD = `537b9070` 时点实测**）。
+
+#### 3. 三态验证（编排者实测值，本节作者**未复跑**）
+
+| 态 | 结果 |
+|---|---|
+| 未修红（先只加用例、实现未改） | `[  PASSED  ] 0` / `[  FAILED  ] 4` |
+| 修后绿 | `[  PASSED  ] 4`（无 `FAILED` 行） |
+| 反例红（`#if 0` 停用两个写入助手） | **恰好 4 条探针红** |
+
+#### 4. 回归（**编排者实测**；本节作者未复跑，一律不得改写成本节作者所跑）
+
+| 目标 | 值（**编排者实测**） |
+|---|---|
+| `test_gl_bind_state` | **4/4** + 自描述行逐字 `[镜像探针] 真空跑 0/4（…）`（N=0 = 真跑） |
+| `test_all_gpu --opengl` | **16/16** |
+| `test_gpu_c2f` | **22/22** 且 `loss 轨迹 max_diff = 1.49012e-08` **未移动** |
+| `test_gpu_pooling_backward` | **24/24** |
+| `test_gpu_backward_tensor` | **18/18** |
+| `test_gpu_pooling` | **4/4** |
+
+#### 5. 双门状态（**必须写得诚实**）
+
+- **规格门**：phase1 **fail**(S9 = 不变式文档口径) → 修复轮 `248d5875`（纯注释）→ **复跑 pass**。
+- **质量门**：首审 = **`With fixes`**，细目 **0 Critical / 2 Important / 6 Minor**（**代码本体无缺陷**）→ 修复轮 `1a69b126` → **复审仍 `With fixes`**，但只剩**台账 3 处字面/措辞**（`8962f85a` 已修正）。
+  - ⚠️ **口径强制**：`0 Critical / 2 Important / 6 Minor` **才是 P5 门的实测值**。历史上一度出现的「`0 Critical / 4 Important / 8 Minor`」是**从 P4 门复制粘贴**而来（`8962f85a` 已勘误）；该错误串**已随 `1a69b126` 的提交信息入仓**，而**提交信息不可回改** ⇒ 只能在本台账与 CHANGELOG 处分开处置。
+- ⚠️ **残缺口（必须如实登记）**：最后一次「台账 3 处修正」**未经独立复审** —— 只经**修正代理自检 + 编排者阅读**。⇒ **不得**写成「双门全部复审通过」。
+
+#### 6. 基线口径提醒（**本会话实测与文档冲突**，必须提醒）
+
+- ⚠️ **两个文档口径与实测不符**（两值均为**编排者实测**）：
+  - `test_gl_command_batch` 实测 **6 PASSED / 1 FAILED**（红 = `cmd_batch_fixture.batch_release_reacquire` 的**池地址身份**断言；**既有红、与本轮无关**；本文件 `:4499` 同值）；
+  - `test_rhi_dx12` 实测 **4 PASSED / 2 FAILED**（红 = `dx12_compute_fixture.vector_add` / `grayscale_conversion`；**DX12 侧既有红**；本文件 `:4506` 同值）。
+  - ⇒ **全库文档多处记 6/6**（如 `docs/compose/spec/gl-accel-fix.md:21`）与 6/6 的 DX12 口径 —— 引用前须现场重测。
+- ⚠️ **`test_gpu_cpu_benchmark` 必须在仓库根运行**（数据集为相对路径）⇒ **本会话未跑**，其数值一律沿用上一版接续提示词（**不得**当作本会话实测）。
+- ⚠️ **无 GL / 无 DX12 的机器上部分用例是「真空跑 PASS」**（`debug::test` 无 SKIP 状态）⇒ **报计数须扣除**；本机两后端**均可用**（GL = AMD Radeon(TM) 610M，DX12 = RTX 5060 Laptop）。
+
+### 四、执行框架（沿用，未变）
+
+1. `compose:subagent` 逐任务：**Pre-Flight 批量呈报冲突** → 派**一个**实现代理（**禁止并行实现**）→ 规格门 phase1（**不带实现者报告**）→（如被 flag）phase2 → 修复轮 → 复审 → 基线/台账刷新。
+2. **不建 worktree**，直接在 main 上做；每任务独立提交系列；**暂存只用明确文件路径**（禁 `git add -A` / `.` / `-u`）；**不 push**。
+3. **门禁通过前不得开下一任务；每任务完成后先问用户**（经 `compose:ask`）。
+4. 每个 agent 报告都是**待证主张**：编排者必须**亲自重编重跑并复核工作区**后才能采信。
+
+### 五、派单必带（本会话新教训 —— 每条都带实测依据）
+
+**1. ★★★ P4（`d33fa98b`，2026-09-18）已把「SPPF 整链 GPU 驻留前向」转活 —— 任何仍把它写成「死代码」的文案都是过期定性。**
+
+- P4 的四项：A1 形状供源 / A2 非 2x2 走通用核 / A3 门禁放宽为恒真 / A4 入口失效 + argmax 重放。
+- **本会话复核（HEAD = `537b9070` 时点实测）**：`src/AI/neural_network/operators/pooling_operator.cpp` 的 `MaxPoolOperator::gpu_kernel_supported()` 已是 **`return true;`**（实测符号在 `:787`、`return true;` 在 `:788`）；`AvgPoolOperator::gpu_kernel_supported()` 同为 `return true;`（`:1353` / `:1354`，注释「通用 kernel 支持任意 kernel_size」）。旧值 `k==2 && s==2 && p==0` **仅存于 `4916ebd4` 时点**。
+- ⚠️ **本会话实证的一次误判**：编排者给发布面代理的派单里**说错了这个前提** —— 把 I-4 的「发布面未同步」**误读**成「要把死代码定性写进去」，被代理核实后**当场推翻**（`537b9070` 最终写成「P4 已转活」）。⇒ **本项必须进派单必带**。
+
+**2. ★★ `.gitignore` 的 `res/` 规则无锚定 ⇒ 连带忽略任意层级的 `res/`。**
+
+- **HEAD 时点实测**：`.gitignore:35` = `res/`（无前导 `/`）；`:39` = `!src/AI/tool/res/`（本会话第 7 笔新增，其上 `:38` 为说明注释）。
+- 本次中招：`src/AI/tool/res/tools/test_tool/main.py`（而 `tests/ai/tool/CMakeLists.txt` 用 `file(COPY)` 拷贝它 ⇒ **不入仓则新克隆配置期即失败**）；已按**仓库先例**（`.gitignore:36` 的 `!examples/docker-helper/res/`）加否定规则。
+
+**3. ★★ `git hash-object <path>` 对 CRLF 文件会走 filter（CRLF→LF），其 oid ≠ blob oid。**
+
+- **本会话实测（工作区态）**：`git hash-object include/rhi/opengl/gl_resources.h` = `14208109baa266bbbca71832897744d139f0530e`；`git hash-object --no-filters <同一路径>` = `eb9087b081edb2b80097de49e57b06a109724ce7` = `git rev-parse HEAD:include/rhi/opengl/gl_resources.h` ⇒ **带 filter 的那个 oid 是「第二个、错的那个」**。
+- 验「工作区 == 提交态」**必须**用 `--no-filters` 或 `git rev-parse HEAD:<path>`。
+- **本仓换行形态混杂**（本会话实测）：`include/rhi/opengl/gl_bind_state.h` = **CR=0 / LF=164 / 11484 字节（纯 LF）**；`include/rhi/opengl/gl_resources.h` = **CR=489 / LF=489 / 22589 字节（纯 CRLF）** ⇒ 逐字节证据必须**分别记 CR/LF 计数**。
+
+**4. ★★ `USE_GLFW` 是 `mylib_rhi_opengl` 的 PRIVATE 定义。**
+
+- 实测：`src/rhi_opengl/CMakeLists.txt:50` = `target_compile_definitions(mylib_rhi_opengl PRIVATE USE_GLFW)`。
+- ⇒ 任何 include `gl_context.h` 的测试目标必须**自行** `target_compile_definitions(... PRIVATE USE_GLFW)`，否则 `initialize()` 走「GLFW 未启用」分支、用例**静默真空跑 PASS**（本仓 `tests/rhi/CMakeLists.txt:43-44` 即范例）。
+
+**5. ★★ 台账行号已整体失真 —— 引用必须「时点 + 实测」双查。**
+
+- 2026-09-20 的 **P5 三期实况节插入**使该计划文件旧 `:4709` 之后内容整体 **+184**；
+- `8962f85a`（P6/P7 摘出）又使旧 `:4654` 起 **−10**、旧 `:5067` 起**再 −1**（**净 −11**；文件总行数 5383 → 5372）。
+- ⇒ 引用本文件任何 `file:line` 一律按「**符号式 + 带时点行号**」写；本节为**文末追加**即是为**避免再次造成整篇漂移**。
+
+**6. ★ `debug::test` 的 `main` 惯用写法丢弃 `init()` 的返回值 ⇒ `--debug_filter` / `--debug_list_tests` 在本仓测试二进制中实际无效。**
+
+**7. ★ 子代理会被中断/孤儿化 —— 用「接手模式」而非 `send`。**
+
+- 本会话发生**两次**（一次「栈死」被 nudge 唤醒；一次 `APIError` 崩掉留半成品）。
+- **接手模式**：新 `spawn` 一个代理，把「已落盘的半成品 + 原派单要求」一并交给它**验收 + 闭环**。**不要**用 `send` 驱动已死/孤儿的 ephemeral 子代理。
+- 另：`actor` 调用**键序敏感**（`subagent_type` 紧跟 `action`，`task_id` 紧随其后）。
+
+**8. ★ 发布面写入的风险：`CHANGELOG.md` 的错误结论会沿提交信息传染。**
+
+- 实例：`1a69b126` 的提交信息里带着由 **P4 门**复制的 `0 Critical / 4 Important / 8 Minor`，而 **P5 门实为 `2/6`**。
+- **历史提交信息不可回改** ⇒ 只能在**台账勘误**时分开处置（本会话即如此：`8962f85a` 改台账、`537b9070` 改发布面）。
+
+**9. ★ 本仓 `git diff --name-only` / `--stat A B` 无需 pathspec 也可用；但「`git diff A..B` 仍 fatal」这一条需要加限定（本会话实测修正）。**
+
+- **实测**：`git diff --name-only 0b6d0ade..537b9070` 与 `git diff --name-only 0b6d0ade 537b9070` **输出相同且均未 fatal**。
+- **但**：`git cat-file -t 19fae63d` ⇒ `fatal: Not a valid object name`（该 tree 确实缺失）；`git log --oneline -3 -- "docs/开发手册/ui/"` ⇒ `fatal: unable to read tree (19fae63d1ae2249ca0da4b02d32316baccc5dda8)`。
+- ⇒ 正确表述：**fatal 的条件是「被遍历的路径/撤销范围触及缺失 tree 所在子树（`docs/开发手册/ui/`）」**，而非「`A..B` 语法本身」；本会话的 rev 区间不触及该子树 ⇒ 未触发。派单仍建议**凡 diff 一律带 pathspec**（保守）。
+
+### 六、待办队列（按用户指示的推进顺序）
+
+#### 1. **P6 / P7 已从主线摘出** → `docs/compose/plans/2026-09-20-backlog-build-and-rhi-smallitems.md`（30 行，**已跟踪**）
+
+- **实测**：该文件存在且已入仓（`git ls-files --error-unmatch` 通过），含 `### P6 —— 链接缺口：test_inference / test_yolov8_train（纯构建面，造成覆盖空洞）`（`:12`）与 `### P7 —— 其余小项（低风险，可顺手）`（`:24`）两节，均标注「摘出时点 / 来源行号」。
+- 主线 `## 待办队列` 内原两行已改为**一行指针**（本文件 `:5055`，**本笔产出时点**）。
+- ⚠️ **摘出后主线内已无 P6 / P7 两节正文** ⇒ 引用它们须指向 backlog 文档。
+
+#### 2. **P5 残留（均未修，逐条登记）**
+
+- **质量门剩余 5 条 Minor**（编号属 **P5 门**，**勿与 P2b 的同号 Minor 混用**）：
+  - **Minor-3**：`gl_query_ok` / `k_invalid_binding` 是**死脚手架**（8 个 `make_probe` 调用点全传 `true` ⇒ `gl_query_ok == false` 与 `k_invalid_binding` 从不被走到）；
+  - **Minor-4**：**缺关键用例** —— ① unit **0**；② 非 2D target（3D / cube）；③ **邻近单元不受影响**；④ `gl_bind_state_erase_handle` × **名字复用**（实测：该符号在 `tests/rhi/test_gl_bind_state.cpp` **零命中**）；
+  - **Minor-5**：`DEBUG_EXPECT_TRUE(p.mirror_has)`（实测工作区 `:344` / `:391`）把「**登记 0**」锁死为**唯一**实现 ⇒ 对**等价安全**的 `erase_key` 实现也会红；建议改 `p.mirror == 0 || !p.mirror_has`（**未实施、未做反例实验**）；
+  - **Minor-8**：纹理键子 `(uint64_t(target) << 32) | unit` 仍**散在 7 处**（`gl_resources.h:253`/`:329`/`:398`、`gl_command.h:357`/`:404`、`gl_descriptor_set.h:142`/`:194`，**时点 `3838dd99`**）⇒ 建议加 `gl_bind_texture_index()` 收口；
+  - **Minor-9**：镜像为**无锁的进程级单例**（`g_gl_bind_state`）且**仍无 context epoch** —— 多上下文并发互相污染。
+- **「登记而未曾绑」反向缺口**（**Important-2**）：`include/rhi/opengl/gl_descriptor_set.h` 的 `case descriptor_type::storage_image` 分支**先** `gl_bind_cached` 登记句柄、**后**才求值 `glBindImageTexture` 的实参（`to_gl_internal_format` 可抛异常）⇒ 一旦抛出，镜像留下一个**从未真正绑定过的非零句柄**。**已登记、未修**（`gl_descriptor_set.h` 本轮零改动）。实测该分支**调用点**在 `:155-159`（bind 路径），另一处 `case descriptor_type::storage_image` 在 `:322`（**HEAD 时点**）。
+  - ⚠️ **连带待办**：代码侧 `include/rhi/opengl/gl_bind_state.h` 的「该分支**唯一生产者**是 …」措辞（实测 `:68`，**HEAD 时点**）**尚未同步加限定** —— 质量门指出该措辞应改为「**附挂纹理**的唯一生产调用」（**绑定类型本身不唯一**：`descriptor_type::storage_image` 亦可由反射产生，`include/rhi/descriptor_set.h:141-148`）。`8962f85a` 已在**台账**补此勘误；**代码内该句留待后续笔**。
+- **`gl_texture::bind(unit)` 仍不登记镜像**（实测 `gl_resources.h:379` / `:380-381`，**HEAD 时点**；`gl_sampler::bind(unit)` 同位 `:461`）：现状依赖两个调用点「先 `gl_bind_cached` 后 `bind`」的顺序 ⇒ **新增调用点必须复用同一顺序**。
+
+#### 3. **待用户裁定：3 处 GL 上下文创建点补 `reset_gl_bind_state()`**
+
+- **本会话复核（HEAD 时点实测行号）**：
+  - `include/rhi/sdl2/window.h:87` = `m_gl_context = SDL_GL_CreateContext(m_window);`
+  - `include/rhi/glfw/window.h:35` = `m_window = glfwCreateWindow(...)`、`:42` = `glfwMakeContextCurrent(m_window);`
+  - `include/rhi/glfw/glfw_context_manager.h:98` = `window_ = glfwCreateWindow(...)`、`:105` = `glfwMakeContextCurrent(window_);`
+- **未裁定的理由**：存在**层次耦合** —— 窗口层将**反向依赖** compute 后端的 `gl_bind_state.h`，且可能引入 **GLEW 包含顺序**问题；且这些路径当前**不调 `gl_bind_cached`**（按结构论证**不可达**）。
+- 本会话**零触碰**。
+
+#### 4. **前序残留（承接上一版，未处置）**
+
+- **D5**（DX12 池化反向数值错）：**只可表述为「定位于 CAS 原子路径」**；**不得**写「专属 `InterlockedCompareExchange` 用法」/「raw × 结构化描述符不匹配**就是**根因」/「修复方向在 RHI 侧、不在 shader 文本内」。
+- **I-2**（BN 的 `gpu_bwd_buffers_valid_` **只置真、从无复位**）：可达性为**未复现的推断** ⇒ **不得**写成已证事实。
+- **P1-R 剩余 5 条**（第 1 条已由 P2b 修掉）：台账数字不一致、M3b 用例 **4 字节越界读回**、shader 缓存键只认 `name`（`include/rhi/compute_shader.h`）、`element_count` 未夹紧。
+- **R-1**：`cpu_fallback` 本体对 **shape↔count 不一致是盲的**（无 cpu 镜像时把缺的元素**补 0**、返回「形状自洽的零填充 success」）；与 P1-R 第 4/6 条**同源，宜合并评估**。
+- **P2b 的 M-2…M-8** + P2b 的 Minor-3（`!=` 比必要式 `> count` **更严**，方向性风险）/ Minor-4（消息断言耦合 cpu 镜像，**载重断言是 `!took_shader`**）。
+- **SPPF 反向**：`include/AI/neural_network/operators/sppf_operator.h`（**HEAD 时点实测 = 87 行**）对 `backward_gpu_tensor` **零命中**（实测仅 `forward_device`（`:51` 声明）与 `sync_cpu_backward_cache_from_gpu`（`:55`））⇒ **SPPF 前向已 GPU 化（P4 转活）、反向仍回退 CPU**。
+- **归档文档统一时点化**：本文件 `:303`/`:1898`/`:679`/`:698`/`:1572`/`:4102`/`:3517`/`:3538` 与 `docs/compose/plans/2025-01-15-gpu-acceleration-completeness.md:30`/`:44`（⚠️ 这些处在**历史叙述**里 ⇒ 正确做法是**加时点**而非改数字）。
+- **`include/AI/neural_network/README.md:146`** —— 内容错误（谎报 SPPF 有 `backward_gpu_tensor`），但**未授权修改** ⇒ 只登记。
+- ⚠️ **发布面遗留**：`CHANGELOG.md` / `CONTEXT.md` 的 `[1.14.35]` 节已由 `537b9070` 写入；版本号**待用户发布时定**。
+
+### 七、未决仓库级事项（须呈报用户）
+
+- **push 预计失败**（pack 需遍历全树而 **tree `19fae63d…` 缺失**；实测 `git cat-file -t 19fae63d` ⇒ `fatal: Not a valid object name`）⇒ 破坏性修复（重写历史 / 重生成该 tree）**须用户显式授权**；当前处置：**只登记** + 带 pathspec 取证继续。
+- **`build/` 下取证资产勿清理**（`_p5_*` / `_rev_*` / `_b6_*` / `_p4r_snap/`，见 §一）。
+- **上一会话遗留的 `test_window_ui` 进程（PID 55000）**：本会话实测**已不在**；未处置。
+- **无 GL / 无 DX12 机器上部分池化 / SPPF / 绑定镜像用例是「真空跑 PASS」**（框架无 SKIP）⇒ 报计数须扣除。
+
+### 八、关键文件
+
+- **本计划/台账**：`docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md`（**本笔产出时点总行数 = 5372 + 本笔追加行数**；「P5 实施实况」/「P5 规格门修复轮（S9）实况」/「P5 质量门修复轮实况」三节均在文内）
+- **摘出的 backlog**：`docs/compose/plans/2026-09-20-backlog-build-and-rhi-smallitems.md`（30 行；P6 `:12` / P7 `:24`）
+- **P5 改动文件**：`include/rhi/opengl/gl_bind_state.h`（**CR=0 / LF=164**）、`include/rhi/opengl/gl_resources.h`（**CRLF / 489 行**）、`tests/rhi/test_gl_bind_state.cpp`（411 行）、`tests/rhi/CMakeLists.txt`
+- **P5 未改但相关的反向缺口**：`include/rhi/opengl/gl_descriptor_set.h`
+- **算子**：`src/AI/neural_network/operators/pooling_operator.cpp`（`MaxPoolOperator::gpu_kernel_supported()` = `:787-789`、`AvgPoolOperator::gpu_kernel_supported()` = `:1353-1355`，**HEAD 时点**）、`sppf_operator.h` / `sppf_operator.cpp`
+- **用户的 AI/tool 工作线**：`include/AI/tool/`、`src/AI/tool/`、`tests/ai/tool/`、`docs/开发手册/ai/tool/`、`src/AI/tool/res/tools/test_tool/main.py`、`.gitignore`
+- **用户新工作线**：`docs/compose/plans/2026-09-18-DX12-known-issues.md`（**仍未跟踪**）、`DX12_已知缺损问题.md`（仓库根）
+
+### 本节的未核实项
+
+> 本节由**收尾代理**产出；以下各项**未由本节作者复核**，一律不得读成已证事实。
+
+1. **C 节（§三）的全部回归数值与三态数值**：`test_gl_bind_state` 4/4 + `真空跑 0/4`、`test_all_gpu --opengl` 16/16、`test_gpu_c2f` 22/22 + `loss 轨迹 max_diff = 1.49012e-08`、`test_gpu_pooling_backward` 24/24、`test_gpu_backward_tensor` 18/18、`test_gpu_pooling` 4/4、以及 §3 三态（`0/4` → `4/4` → 反例 4 红）—— 均为**编排者实测值**，本节作者**未复跑**（无编译/运行授权与时间预算）；与台账 `:4497`–`:4506`（本笔前时点）的**记载值逐字一致**，但**一致性 ≠ 复跑**。
+2. **`test_gl_command_batch` 6/7** 与 **`test_rhi_dx12` 4/6**：**编排者实测**；本节作者**未复跑**，只复核了「该数值已记于本文件 `:4499`/`:4506`（上一版时点）」这一事实。
+3. **`test_ai_tool_init` 3/3 + `test_ai_tool` 6/6**（第 7 笔提交前的复跑）：**编排者实测**；本节作者**未复跑**。
+4. **规格门 / 质量门的「pass」与 `With fixes` 判定本身**：来自**门代理的报告**，本节作者**未接触门报告原文** ⇒ 属**转录**。可复核的只有**可观测的痕迹**：`248d5875` 与 `1a69b126` 的**改动内容确实全落在注释 / 测试自描述内**（本文件 `:4541`–`:4543`、`:4569`–`:4596` 记录的三条自检 + `git show --numstat` 逐字）。
+5. **`gl_resources.h` 中 `gl_buffer` 的 7 组 `glBindBuffer` 与镜像无关** 的**规范依据**（Khronos refpage「do not directly affect」）：本节作者**未读 refpage**，仅复核了台账记载与「该 7 组调用点确实存在」这一事实。
+6. **`gl_resource.h` 的 4 个 bind/unbind 活调用点在 `gl_bind_cached` 之后**（结构安全论证）：**未复核**（需逐调用点读两文件上下文）。
+7. **`gl_descriptor_set.h` 的 `storage_image` 分支「零生产调用者」**：**未复核**（`git grep` 静态调用图未由本节作者重跑）；其**可达性**在台账中即为「**未做运行时取证**」。
+8. **`gl_texture::unbind` / `gl_sampler::unbind` 零生产调用者**：**未复核**。
+9. **`src/ui_rhi/glyph_atlas.cpp` / `rhi_ui_renderer.cpp` 与 compute 链是否共享同一 GL 上下文**：**未复核**（台账亦标为推断）。
+10. **「生产链上未找到实际错值证据」**（P5 一律写「**潜伏**」）：这是**否定性结论**，本节作者**未独立取证**；本节只转述。
+11. **第 7 笔（`86655b41`）的「用户明确授权后代为提交」这一**程序**事实**：本节作者**无法从仓库状态复核**；可复核的只有其**内容与形态**（26 文件 / 1516 / 316、`.gitignore` 与 `main.py` 确在提交内）。
+12. **`docs/compose/spec/gl-accel-fix.md:21` 记 `test_gl_command_batch` 6/6**：**未复核**该文件与行号的现态（仅转述上一版接续提示词与台账 `:4511`）。
+13. **「全库文档多处记 `test_gl_command_batch` 6/6（及 DX12 6/6）」这一覆盖面判断**：**未做全库检索**，仅据台账 `:4511` 的记载。
+14. **上一会话 `test_window_ui` 进程（PID 55000）**：本节实测**查询时不在**；**无法判定**它是否曾被起过或何时退出。
+15. **本文件的「产出时点总行数」**：本节写为「5372 + 本笔追加行数」而非绝对值 —— 因为**本节自身的插入会使总数变化**，绝对值只能在提交后用 `git show HEAD:<path> | Measure-Object -Line` 反查（本节作者未在提交后回读，**故意不写死**）。
+
