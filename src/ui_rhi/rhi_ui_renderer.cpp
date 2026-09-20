@@ -1797,9 +1797,9 @@ namespace ui {
                   std::to_string(m_indices.size()) + " vbuf=" +
                   std::to_string(static_cast<int>(vbuf != nullptr)));
             
-            // 调试：输出前几个顶点数据（每次调用）
+            // 调试：输出所有顶点数据（每次调用）
             if (!m_vertices.empty()) {
-                for (size_t i = 0; i < std::min(m_vertices.size(), size_t(3)); ++i) {
+                for (size_t i = 0; i < std::min(m_vertices.size(), size_t(6)); ++i) {
                     auto& v = m_vertices[i];
                     print(MES::_log, "<RHI_Renderer> 顶点" + std::to_string(i) + 
                           ": pos=(" + std::to_string(v.x) + "," + std::to_string(v.y) + 
