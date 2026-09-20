@@ -252,6 +252,12 @@ namespace opengl {
             const uint32_t bind_unit = gl_current_texture_unit();
             const uint64_t bind_index = (uint64_t(m_gl_target) << 32) | bind_unit;
 
+            // 隐含前提（"解绑"端登记 0 之所以安全的依据，须保持）：入口读到的 bind_unit 必须
+            // == 本区间内**真正被改的单元**（本区间内**无** glActiveTexture、**无**重入）。
+            // 若将来在此区间插入 glActiveTexture 或再次触发隐式绑定路径，则"解绑"端的 0 会落到
+            // **过期键**上、而真正被改单元的旧非零句柄残留 ⇒ **那才产生新误跳**（后继
+            // gl_bind_cached 误判命中而跳过 bind）。
+
             // 绑定并分配纹理存储
             glBindTexture(m_gl_target, m_texture_id);
             gl_bind_state_erase_key(gl_bind_kind_texture, bind_index);
@@ -322,6 +328,10 @@ namespace opengl {
             const uint32_t bind_unit = gl_current_texture_unit();
             const uint64_t bind_index = (uint64_t(m_gl_target) << 32) | bind_unit;
 
+            // 同构造函数的隐含前提（须保持）：入口读到的 bind_unit == 本区间内真正被改的
+            // 单元（区间内无 glActiveTexture、无重入）；否则"解绑"端的 0 会落到过期键上、
+            // 而真正被改单元的旧非零句柄残留 ⇒ **那才产生新误跳**。
+
             glBindTexture(m_gl_target, m_texture_id);
             gl_bind_state_erase_key(gl_bind_kind_texture, bind_index);
             
@@ -377,8 +387,11 @@ namespace opengl {
         // ⚠️ 预防性登记（非缺陷修复）：本方法当前全仓**零生产调用者** —— 此处的镜像
         // 登记是为满足 gl_bind_state.h 的不变式"所有经由本后端发出的绑定都登记到镜像"
         // （规则③），而不是修复一个已发生的事故；不得据此宣称曾发生错值。
-        // bind() 的活调用点（gl_command.h:359、gl_descriptor_set.h:197）均为
+        // bind() 的活调用点（符号式：`gl_command_buffer::bind_texture` 内的
+        // `texture->bind(unit)` 与 `sampler->bind(unit)`、`gl_descriptor_set::bind_texture`
+        // 内的 `texture->bind(m_next_texture_unit)` 与 `sampler->bind(...)`）均为
         // "先 gl_bind_cached 登记、后 bind"的既有顺序，结构上已然安全，故未改动 bind()。
+        // 〔行号（时点 `f10ad3e8`）= `gl_command.h:359`/`:363`、`gl_descriptor_set.h:197`/`:201`〕
         void unbind(uint32_t unit) const {
             glActiveTexture(GL_TEXTURE0 + unit);
             glBindTexture(m_gl_target, 0);

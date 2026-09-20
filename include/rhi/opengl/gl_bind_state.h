@@ -22,7 +22,7 @@ namespace opengl {
     // 正确性保证：所有经由本后端发出的绑定都登记到镜像；仅当镜像中该绑定点已是同一
     // 句柄时才跳过。
     //
-    // 镜像失效规则（两条，缺一不可）：
+    // 镜像失效规则（三条，缺一不可）：
     //   ① 上下文（重新）创建后必须调用 reset_gl_bind_state() 清空镜像，否则旧上下文
     //      的句柄残留可能导致"该绑而未绑"的误跳。
     //   ② GL 对象被 glDelete* 真正销毁时必须调用 gl_bind_state_erase_handle() 清除该
@@ -32,13 +32,29 @@ namespace opengl {
     //      绑定）⇒ 着色器读该绑定点得 0 / 写入被丢弃，且全程报 success（静默错值）。
     //      注意不能以"命中时校验句柄仍有效（glIsBuffer 等）"替代本条：句柄被复用后
     //      新对象确实存在，校验照样通过，误跳依旧发生。
-    //   ③ 不经 gl_bind_cached 的**隐式绑定路径**（gl_texture 构造函数 / upload_data 等
-    //      直接 glBindTexture 的路径）需自行修正镜像：这些路径改的是"当前活跃纹理单元"，
-    //      故在"绑"端 gl_bind_state_erase_key(kind_texture, (target<<32)|当前单元)、
-    //      在"解绑"端 gl_bind_state_set(同键, 0)，令该条目始终反映实际状态；
+    //   ③ 不经 gl_bind_cached 的**隐式绑定路径**需自行修正镜像。本规则的适用范围是
+    //      **封闭清单（仅此二者，不得推广为通则）**：gl_texture 构造函数 /
+    //      gl_texture::upload_data（二者直接 glBindTexture）。
+    //      这些路径改的是"当前活跃纹理单元"，故在"绑"端
+    //      gl_bind_state_erase_key(kind_texture, (target<<32)|当前单元)、在"解绑"端
+    //      gl_bind_state_set(同键, 0)。两端都做所**保证的只是"不遗留过期句柄"**（最坏多
+    //      执行一次真 bind —— 即下方 gl_bind_state_erase_key 注释的"状态未知"），**不是**
+    //      "该条目始终反映实际状态"：绑端擦除至解绑端登记 0 之间、以及该区间内抛异常时
+    //      （如构造函数里的 gl_utils::to_gl_internal_format），该条目**不存在**（既不等于
+    //      实际句柄、也不等于 0）—— 其语义即 gl_bind_state_erase_key 注释所述的"状态未知"。
     //      裸 unbind 方法（gl_texture::unbind / gl_sampler::unbind）同理自行登记
     //      "未绑定"（handle 0）。缺了它，镜像会停留在旧句柄 ⇒ 后继 gl_bind_cached 对该
     //      绑定点误判命中而跳过 bind（同族静默错值）。
+    //      ⚠️ **未覆盖面（本规则不涵盖；上方 :22-23 的不变式「所有经由本后端发出的绑定都
+    //      登记到镜像」在其上仍不成立）**：至少包括 gl_texture::readback_pixels /
+    //      gl_texture::generate_mipmaps / gl_command_buffer::copy_buffer_to_texture /
+    //      gl_compute_pipeline_enhanced::bind_storage_buffer 与 ::bind_image_texture
+    //      （gl_multi_gpu.h）/ include/rhi/postprocess/ 下的 bloom（extract_bright /
+    //      blur_bright / composite）、color_correction（apply）、fullscreen_quad
+    //      （render_with_texture）、render_target（create）、tone_mapping（apply）——
+    //      它们仍是裸绑未登记（后端外的 TU，如 src/CV/gpu/ 与 src/ui_rhi/，亦有同类裸绑，
+    //      本清单不保证穷举）。上述路径当前全仓零生产调用者 ⇒ **潜伏项**：一旦其 key 空间
+    //      与 compute 链交叉即同族静默错值。
     enum gl_bind_kind : uint8_t {
         gl_bind_kind_uniform_buffer = 0,  // GL_UNIFORM_BUFFER 绑定点
         gl_bind_kind_storage_buffer = 1,  // GL_SHADER_STORAGE_BUFFER 绑定点
