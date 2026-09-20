@@ -135,9 +135,8 @@ namespace ui {
             m_rhi_device = nullptr;
             return false;
         }
-        print(MES::_inf, "<RHI_Renderer> RHI-only 模式初始化成功, is_dx=" + 
-              std::to_string(static_cast<int>(is_dx)) +
-              " proj[0,5,12,13]=" + std::to_string(m_projection[0]) + "," +
+        print(MES::_inf, "<RHI_Renderer> RHI-only 模式初始化成功, "
+              "proj[0,5,12,13]=" + std::to_string(m_projection[0]) + "," +
               std::to_string(m_projection[5]) + "," + std::to_string(m_projection[12]) + "," +
               std::to_string(m_projection[13]));
         return true;
