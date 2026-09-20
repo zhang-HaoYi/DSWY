@@ -531,8 +531,7 @@ namespace ui {
         if (font) {
             // 检查是否为 SDF 字体（通过 rhi_ui_font_impl 的 SDF 模式判断）
             auto* font_impl = dynamic_cast<class rhi_ui_font_impl*>(font);
-            bool use_sdf = (font_impl && font_impl->get_sdf_mode() && m_sdf_text_shader_valid
-                            && !m_rhi_only_mode);  // SDF 文本直绘属 GL 专属，DX 模式走顶点批次
+            bool use_sdf = (font_impl && font_impl->get_sdf_mode() && m_sdf_text_shader_valid);
 
             if (use_sdf) {
                 // SDF 文本渲染路径
