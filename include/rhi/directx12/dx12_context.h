@@ -477,6 +477,10 @@ namespace directx12 {
             m_current_frame_index = m_swap_chain->GetCurrentBackBufferIndex();
 
             create_render_targets();
+            
+            // 验证重建结果
+            print(MES::_inf, "<DX12_Context> 交换链重建完成: " + 
+                  std::to_string(width) + "x" + std::to_string(height));
         }
 
         ID3D12Resource* get_current_render_target() const {
