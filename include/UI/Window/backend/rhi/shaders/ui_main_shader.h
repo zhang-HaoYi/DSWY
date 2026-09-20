@@ -70,8 +70,10 @@ inline std::string ui_main_combined_glsl() {
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_ui_main_vs_hlsl = R"(
 cbuffer UIMainVS : register(b0) {
-    // 行主序：与 C++ 端 m_projection 数组布局一致（平移在 m[12..15]）
-    row_major float4x4 u_projection;
+    // 列主序（HLSL 默认）：C++ 端 m_projection 按 OpenGL 约定以列主序存储，
+    // 平移在 m[12..15]。HLSL column_major 以相同方式解读 float[16]，
+    // mul(M, v) 即 M * v，与 GLSL 语义一致。
+    float4x4 u_projection;
 };
 
 struct VSInput {
