@@ -988,7 +988,7 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
     // 旧通道各有自己的等价前提前置）。
     // ⚠️ **调用点必须在 `bc` 的除法之前**：助手 ②（几何守卫）是 `in_elements / (in_h * in_w)`
     // 整数除零的**唯一**入口守卫（与内联版的相对顺序完全一致）。
-    // 下方 `:977-1015` 那段（④ 守卫的机理与 R1/R3/A3 补正）原文保留 —— 它描述的判据未变，
+    // 下方那段（④ 守卫的机理与 R1/R3/A3 补正）原文保留 —— 它描述的判据未变，
     // 只是**代码位置**从内联移到了助手 ④。
     if (auto g = check_maxpool_backward_residency(
             gpu_input_cache_, gpu_output_cache_, gpu_in_h_, gpu_in_w_,
