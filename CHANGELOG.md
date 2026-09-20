@@ -7,7 +7,37 @@
 
 ---
 
-## [Unreleased] - 2026-09-18
+## [Unreleased] - 2026-09-19
+
+### ✨ Added
+
+- **AI Tool 模块**（`AI/tool/`）：外部 Python 工具的发现、环境准备、执行框架
+  - **工具发现**（`tool_list.cpp`）：扫描 `res/tools/` 下各工具目录，执行 `--requirements` / `--help` 获取元信息，自动创建 venv + 安装依赖
+  - **工具执行**（`tool_executor.cpp`）：`ToolExecutor::execute()` 解析 LLM JSON → 匹配工具 → 在对应 venv 中执行脚本 → 返回 JSON 结果
+  - **虚拟环境管理**（`venv.cpp`）：基于 `python::venv_env` 多环境 API，uv 自动发现，init 防重入
+  - **内联测试工具**（`res/tools/test_tool/main.py`）：自描述 Python 脚本，零外部依赖
+  - **测试**：`test_ai_tool_init`（3 项）+ `test_ai_tool`（6 项），覆盖初始化、参数校验、工具执行
+
+- **python/venv 库多环境 API**（`communication/python/venv.hpp`）：
+  - `venv_env` 结构体（环境句柄：path + python_path + valid()）
+  - `venv_check(path)` — 无状态检测虚拟环境有效性
+  - `venv_create(path, ver)` — 无状态创建虚拟环境
+  - `venv_install_deps(env, deps)` — 在指定环境中安装依赖
+  - `venv_run(env, script, args)` — 在指定环境中执行脚本
+  - 旧 API（`set_venv` / `venv_exist` / `delete_venv`）保留向后兼容
+
+- **comm::shell_w 宽字符执行**（`communication/shell.hpp`）：
+  - `shell_w(wstring)` — Windows 下用 `_wpopen` + `cmd.exe`，正确处理中文路径
+  - 输出自动转 UTF-8；Linux 下 fallback 到 `shell()`
+
+- **uv 自动发现**（`communication/python/uv.cpp`）：
+  - `auto_discover_uv()` — 通过 `Get-Command uv`（PowerShell）查找系统 uv
+  - `uv()` 在 `g_uv_path` 为空时自动调用，无需手动 `set_uv_path`
+
+### 🐛 Fixed
+
+- **python/venv 全局单例限制**：原 `set_venv()` / `venv_exist()` 同时只能管理一个环境，工具模块需多环境并存 → 新增多环境 API 解决
+- **comm::shell 中文路径崩溃**：PowerShell 引号嵌套 + 窄字符编码导致含中文路径的命令执行失败 → 新增 `shell_w` 宽字符版本
 
 ### ✨ Added
 

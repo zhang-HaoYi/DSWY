@@ -35,6 +35,8 @@ Thumbs.db
 res/
 !examples/docker-helper/res/
 !examples/docker-helper/res/docker-web.html
+# AI Tool 内联测试工具（测试目标用 file(COPY) 需要它；`res/` 规则无锚定会连带忽略 src/AI/tool/res/）
+!src/AI/tool/res/
 
 # Backup files
 *.bak

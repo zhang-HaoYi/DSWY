@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file uv.cpp
  * @brief uv 包管理器封装实现
  */
@@ -32,10 +32,29 @@ python_result<void> set_uv_path(std::filesystem::path path) {
         "uv 包管理器不可用: " + path.string());
 }
 
+/// 自动发现 uv（PATH），成功则设置 g_uv_path
+static bool auto_discover_uv() {
+    auto str = comm::shell(
+        "Get-Command uv -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source");
+    while (!str.empty() && (str.front() == ' ' || str.front() == '\n' || str.front() == '\r'))
+        str.erase(str.begin());
+    while (!str.empty() && (str.back() == ' ' || str.back() == '\n' || str.back() == '\r'))
+        str.pop_back();
+
+    if (!str.empty() && str.find("uv") != std::string::npos) {
+        auto result = set_uv_path(std::filesystem::path(str));
+        if (result.ok()) return true;
+    }
+    return false;
+}
+
 std::string uv(std::string cmd) {
+    // 自动发现：g_uv_path 为空时尝试系统 PATH
     if (g_uv_path.empty()) {
-        print(MES::_err, "<Python_UV> uv路径不存在");
-        return "";
+        if (!auto_discover_uv()) {
+            print(MES::_err, "<Python_UV> uv路径不存在且无法自动发现");
+            return "";
+        }
     }
 
     std::string cmd_str = g_uv_path.string() + " " + cmd;

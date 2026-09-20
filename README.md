@@ -33,6 +33,18 @@
 
 详见 [examples/灵枢/README.md](examples/灵枢/README.md)。
 
+### AI Tool 模块（2026-09-19）
+
+新增外部 Python 工具管理框架，为 LLM 提供工具调用能力：
+
+- **工具发现**：扫描 `res/tools/` 下各工具目录，执行 `--requirements` / `--help` 自动获取元信息
+- **环境就绪**：自动创建/复用 Python 虚拟环境，安装依赖，全程无需手动干预
+- **工具执行**：`ToolExecutor::execute()` 解析 LLM JSON → 匹配工具 → 在对应 venv 中执行 → 返回 JSON 结果
+- **uv 自动发现**：通过 `Get-Command` 查找系统 uv，无需手动配置路径
+- **中文路径支持**：新增 `comm::shell_w` 宽字符执行，解决 PowerShell 引号嵌套 + 中文路径编码问题
+
+工具编写规则见 [docs/开发手册/ai/tool/02_tool_writing_rules.md](docs/开发手册/ai/tool/02_tool_writing_rules.md)。
+
 ### 神经网络分支架构审查 + 下一步路线图（2026-09-15）
 
 对 `AI/neural_network/` 分支完成架构审查，明确下一步发展方向：

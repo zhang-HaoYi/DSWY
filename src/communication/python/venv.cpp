@@ -1,6 +1,8 @@
-﻿/**
+/**
  * @file venv.cpp
  * @brief Python 虚拟环境管理实现
+ *
+ * 旧 API（全局单例）+ 新 API（无状态多环境）
  */
 
 #include "communication/python/venv.hpp"
@@ -9,6 +11,10 @@
 #include "communication/shell.hpp"
 
 namespace python {
+
+// ==============================================================================
+// 旧 API（全局单例，向后兼容）
+// ==============================================================================
 
 static std::filesystem::path g_venv_path;
 
@@ -33,12 +39,11 @@ bool venv_exist(std::filesystem::path path) {
         return false;
     }
 
-    std::string str = "[option] ... [-c cmd | -m mod | file | -]";
-    std::string return_ = comm::shell((check_path / g_python_venv_path).string() + " -h");
+    std::string return_ = comm::shell((check_path / g_python_venv_path).string() + " -c \"print('this is python')\"");
 
     print(MES::_log, "<Python> 虚拟化环境状态检测返回" + return_);
 
-    if (return_.find(str) != std::string::npos) {
+    if (return_.find("this is python") != std::string::npos) {
         print(MES::_inf, "<Python> python虚拟环境正常");
         if (!path.empty()) {
             g_venv_path = path;
@@ -104,6 +109,90 @@ python_result<void> delete_venv() {
     get_uv_path() = "";
 
     return python_result<void>::success();
+}
+
+// ==============================================================================
+// 新 API（无状态，多环境支持）
+// ==============================================================================
+
+static std::filesystem::path resolve_python_in_venv(const std::filesystem::path& venv_path) {
+#if defined(_WIN32) || defined(_WIN64)
+    return venv_path / "Scripts" / "python.exe";
+#else
+    return venv_path / "bin" / "python";
+#endif
+}
+
+bool venv_check(const std::filesystem::path& path) {
+    if (path.empty()) return false;
+    auto py = resolve_python_in_venv(path);
+    if (!std::filesystem::exists(py)) return false;
+    // 用 shell_w（宽字符 + cmd.exe）避免 PowerShell 引号嵌套与中文路径问题
+    auto out = comm::shell_w(L"\"" + py.wstring() + L"\" -c \"print('this is python')\"");
+    return out.find("this is python") != std::string::npos;
+}
+
+venv_env venv_create(const std::filesystem::path& path, const std::string& python_version) {
+    venv_env env{path, ""};
+    if (path.empty()) return env;
+
+    // 已存在则直接检测
+    if (venv_check(path)) {
+        env.python_path = resolve_python_in_venv(path);
+        return env;
+    }
+
+    // 不存在则创建（--seed 确保 venv 内含 pip，后续 uv pip install 才能工作）
+    std::string cmd = " venv " + path.string() + " --seed";
+    if (!python_version.empty()) {
+        cmd += " --python " + python_version;
+    }
+    print(MES::_inf, "<Python> 创建虚拟环境: " + path.string());
+    uv(cmd);
+
+    if (venv_check(path)) {
+        env.python_path = resolve_python_in_venv(path);
+        print(MES::_inf, "<Python> 虚拟环境创建成功: " + path.string());
+    } else {
+        print(MES::_err, "<Python> 虚拟环境创建失败: " + path.string());
+    }
+    return env;
+}
+
+bool venv_install_deps(const venv_env& env, const std::vector<std::string>& dependencies) {
+    if (!env.valid() || dependencies.empty()) return true;
+
+    std::string deps_str;
+    for (size_t i = 0; i < dependencies.size(); ++i) {
+        if (i > 0) deps_str += " ";
+        deps_str += dependencies[i];
+    }
+
+    std::string cmd = "pip install " + deps_str;
+    print(MES::_log, "<Python> 安装依赖: " + cmd);
+    std::string output = uv(cmd);
+
+    if (output.find("ERROR") != std::string::npos || output.find("error") != std::string::npos) {
+        print(MES::_err, "<Python> 依赖安装失败:\n" + output);
+        return false;
+    }
+    return true;
+}
+
+std::string venv_run(const venv_env& env, const std::string& script_path, const std::vector<std::string>& args) {
+    if (!env.valid()) return "";
+
+    std::string cmd = "\"" + env.python_path.string() + "\" \"" + script_path + "\"";
+    for (const auto& arg : args) {
+        cmd += " \"" + arg + "\"";
+    }
+
+    try {
+        return comm::shell(cmd);
+    } catch (const std::exception& e) {
+        print(MES::_err, "<Python> 执行异常: " + std::string(e.what()));
+        return "";
+    }
 }
 
 } // namespace python

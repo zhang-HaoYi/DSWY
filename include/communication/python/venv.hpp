@@ -4,101 +4,73 @@
  * @file venv.hpp
  * @brief Python 虚拟环境管理
  * @details 提供 Python 虚拟环境的创建、删除、检测功能
- * 
- * 功能特点：
- * - 跨平台支持（Windows/Linux）
- * - 基于 uv 包管理器
- * - 虚拟环境生命周期管理
- * 
- * 使用示例：
+ *
+ * 两套 API：
+ *   - 旧 API（set_venv/venv_exist/delete_venv）：全局单例，同时只管理一个环境
+ *   - 新 API（venv_check/venv_create/venv_install_deps/venv_run）：无状态，支持多环境并存
+ *
+ * 新 API 示例：
  * @code
- * #include <mylib/python/venv.hpp>
- * #include <mylib/python/uv.hpp>
- * 
- * // 设置 uv 路径
- * python::set_uv_path("uv");  // 或 "uv.exe"
- * 
- * // 创建虚拟环境
- * python::set_venv(".venv");
- * 
- * // 检测虚拟环境
- * if (python::venv_exist(".venv")) {
- *     print(MES::_inf, "虚拟环境存在");
- * }
- * 
- * // 删除虚拟环境
- * python::delete_venv();
+ *   auto env = python::venv_create("/path/to/myenv", "python3.12");
+ *   if (env.valid()) {
+ *       python::venv_install_deps(env, {"numpy", "pandas"});
+ *       std::string out = python::venv_run(env, "script.py --arg");
+ *   }
  * @endcode
  */
 
 #include "../../config.hpp"
 #include "../communication_error.hpp"
 #include <string>
+#include <vector>
 #include <filesystem>
 
 namespace python {
 
-/**
- * @brief Python 模块统一返回值别名
- */
 template<typename T>
 using python_result = comm::comm_result<T>;
 
-/**
- * @brief 获取虚拟环境路径
- * @return 虚拟环境路径的引用
- */
+// ==============================================================================
+// 旧 API（全局单例，向后兼容）
+// ==============================================================================
+
 MYLIB_API std::filesystem::path& get_venv_path();
-
-/**
- * @brief 获取虚拟环境中的 Python 路径
- * @return Python 可执行文件路径
- * 
- * 返回格式：
- * - Windows: venv_path/Scripts/python.exe
- * - Linux: venv_path/bin/python
- */
 MYLIB_API std::filesystem::path get_venv_python_path();
-
-/**
- * @brief 检测虚拟环境是否存在
- * @param path 要检测的路径（为空则使用当前设置的路径）
- * @return 虚拟环境是否存在
- * 
- * 通过执行虚拟环境中的 python -h 命令验证
- * 
- * @code
- * if (python::venv_exist(".venv")) {
- *     print(MES::_inf, "虚拟环境有效");
- * }
- * @endcode
- */
 MYLIB_API bool venv_exist(std::filesystem::path path = "");
-
-/**
- * @brief 创建虚拟环境
- * @param venv_path 虚拟环境路径（默认 ".venv"）
- * @param python_path Python 可执行文件路径（可选，用于指定基础 Python 版本）
- * @return 是否成功
- * 
- * 使用 uv 工具创建虚拟环境
- * 
- * @code
- * // 使用默认 Python 创建
- * python::set_venv(".venv");
- * 
- * // 指定 Python 版本
- * python::set_venv(".venv", "python3.11");
- * @endcode
- */
 MYLIB_API python_result<void> set_venv(std::filesystem::path venv_path, std::filesystem::path python_path = "");
-
-/**
- * @brief 删除虚拟环境
- * @return 删除结果
- * 
- * 删除虚拟环境目录及其所有内容
- */
 MYLIB_API python_result<void> delete_venv();
+
+// ==============================================================================
+// 新 API（无状态，多环境支持）
+// ==============================================================================
+
+/// 虚拟环境句柄
+struct venv_env {
+    std::filesystem::path path;        ///< 环境根目录
+    std::filesystem::path python_path; ///< 环境中 python 可执行文件路径
+    bool valid() const { return !python_path.empty(); }
+};
+
+/// 检测指定路径是否为有效虚拟环境（不修改全局状态）
+MYLIB_API bool venv_check(const std::filesystem::path& path);
+
+/// 创建虚拟环境（不修改全局状态）
+/// @param path 环境根目录
+/// @param python_version python 版本字符串（如 "python3.12"），空则用系统默认
+/// @return 环境句柄，valid() 为 false 表示失败
+MYLIB_API venv_env venv_create(
+    const std::filesystem::path& path,
+    const std::string& python_version = "");
+
+/// 在指定环境中安装依赖包
+MYLIB_API bool venv_install_deps(
+    const venv_env& env,
+    const std::vector<std::string>& dependencies);
+
+/// 在指定环境中执行命令，返回 stdout
+MYLIB_API std::string venv_run(
+    const venv_env& env,
+    const std::string& script_path,
+    const std::vector<std::string>& args = {});
 
 } // namespace python

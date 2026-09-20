@@ -6,6 +6,9 @@
 # ── 神经网络子模块 ──
 add_subdirectory(neural_network)
 
+# ── 工具执行器子模块 ──
+add_subdirectory(tool)
+
 # ── LLM 客户端 ──
 set(AI_CLIENT_SOURCES
     client/llm_http_client.cpp
