@@ -4454,6 +4454,7 @@ Expected: r_new.ok() is false
 **P5 实施实况（2026-09-20，BASE `0b6d0ade`，实现提交 `c2fc3ec2`）**
 
 > **档位**：用户已裁定本轮范围（只修活路径 1+2；其余**只登记不修**；不动公共接口头；不碰 3 处 GL 上下文创建点）。本节行号一律为**实现提交 `c2fc3ec2` 时点**实测值（引用前须重测；括注中的「BASE 时点」指 `0b6d0ade` 实测值，用于与派单行号对账）。⚠️ 本节 §6-7 的「零生产调用者」口径是**本轮新增用例之后**的事实。
+> ⚠️ **2026-09-20 规格门修复轮（`248d5875`）之后的行号漂移（引用本节前必读）**：该笔只在两个文件**内部插入注释行**（`gl_bind_state.h` **+16 行** 131→147、`gl_resources.h` **+13 行** 479→492）⇒ 本节凡引 **`gl_bind_state.h:35` 之后**或 **`gl_resources.h:254` 之后**的行号，**只对 `c2fc3ec2` 时点成立**。漂移对照与新值见本节末「**P5 规格门修复轮（S9）实况**」；§2 与 §7-2 的相关括注已就地补上新时点值（写法 = 符号式 + 带时点行号），§1 的「本轮后」括注由本对照表兜底。
 >
 > 1. **起点复核（编排者的重测结论逐条自行验证 —— 未发现描述有误）**：
 >    - **唯一活路径真绕过 = `gl_texture` 构造函数**：`include/rhi/opengl/gl_resources.h` 的裸绑/裸解绑（BASE `:245`/`:264`；本轮后 `:257`/`:277`），经 `gl_device::create_texture`（`gl_device.h:246-255`）每次建纹理即在**当前活跃纹理单元**上裸绑又解绑为 0。
@@ -4463,8 +4464,8 @@ Expected: r_new.ok() is false
 >    - `gl_resources.h` 里 `gl_buffer` 的 7 组 `glBindBuffer`（BASE `:38/40`、`:79/91`、`:104/106`、`:123/127/132`、`:147`、`:177/181`、`:195/197`）与镜像无关（Khronos refpage：`GL_UNIFORM_BUFFER`/`GL_SHADER_STORAGE_BUFFER` 等**非索引**绑定点「do not directly affect」其 state）⇒ 未动。
 >    - **唯一口径补充**：`gl_texture::unbind` / `gl_sampler::unbind` 的「零调用者」宜精确为「零**生产**调用者」—— 本轮新增的用例③④使其在测试内成为调用者（§6-7）。
 > 2. **变更文件与符号 + 行号**（`git show --numstat c2fc3ec2` = 44/1、33/1、6/0、391/0；合计 **474 增 / 2 删**，其中 1 删为行尾空白规范化）：
->    - `include/rhi/opengl/gl_bind_state.h`（88 → **131** 行）：头注新增**规则③** `:35-41`；新增 `gl_bind_key`（拼键唯一入口）`:86-88`；`gl_bind_cached` 改用该式子 `:93`；`gl_bind_state_set`（直接写条目）`:107-109`；`gl_bind_state_erase_key`（按键擦除单条目）`:114-116`；`gl_current_texture_unit`（`glGetIntegerv(GL_ACTIVE_TEXTURE)`）`:123-128`。
->    - `include/rhi/opengl/gl_resources.h`（449 → **479** 行）：构造函数 注释 `:242-251` + `bind_unit`/`bind_index` `:252-253` + **绑端** `gl_bind_state_erase_key` `:257` + **解绑端** `gl_bind_state_set(…,0)` `:277`；`upload_data` 注释 `:317-321` + `:322-323` + 绑端 `:326` + 解绑端 `:337`；`gl_texture::unbind` 预防性注释 `:377-380` + 登记 `:385`；`gl_sampler::unbind` 预防性注释 `:456-458` + 登记 `:460`。
+>    - `include/rhi/opengl/gl_bind_state.h`（88 → **131** 行 → `248d5875` **147** 行）：头注新增**规则③**（时点 `c2fc3ec2` `:35-41`；时点 `248d5875` **`:35-57`**，末 10 行 `:48-57` = 修复轮追加的「未覆盖面」段）；新增 `gl_bind_key`（拼键唯一入口）`:86-88`（`248d5875` `:102-104`）；`gl_bind_cached` 改用该式子 `:93`（`:109`；函数体 `:92-100` → `:108-116`）；`gl_bind_state_set`（直接写条目）`:107-109`（`:123-125`）；`gl_bind_state_erase_key`（按键擦除单条目）`:114-116`（`:130-132`）；`gl_current_texture_unit`（`glGetIntegerv(GL_ACTIVE_TEXTURE)`）`:123-128`（`:139-144`）。
+>    - `include/rhi/opengl/gl_resources.h`（449 → **479** 行 → `248d5875` **492** 行）：构造函数 注释 `:242-251`（两时点同值）+ `bind_unit`/`bind_index` `:252-253`（同值）+ **绑端** `gl_bind_state_erase_key` `:257`（`248d5875` `:263`）+ **解绑端** `gl_bind_state_set(…,0)` `:277`（`:283`）+ **新增「隐含前提」注释** `:255-259`；`upload_data` 注释 `:317-321`（`248d5875` `:323-327`）+ `:322-323`（`:328-329`）+ **新增「隐含前提」注释** `:331-333` + 绑端 `:326`（`:336`）+ 解绑端 `:337`（`:347`）；`gl_texture::unbind` 预防性注释 `:377-380`（`:386-394`，含符号式引用）+ 登记 `:385`（`:398`）；`gl_sampler::unbind` 预防性注释 `:456-458`（`:468-470`）+ 登记 `:460`（`:473`）。
 >    - `tests/rhi/test_gl_bind_state.cpp`（**新增 391 行**）：探针助手 `:25-138`（`bind_probe` 与判别口径 `ok()` `:46-50`、`report_probe` `:63-75`、真值查询 `gl_texture_binding_of_unit` `:91-103` / `gl_sampler_binding_of_unit` `:105-110`）；夹具（真实 `gl_context` + 真实 `gl_device`）`:142-192`；用例 ① `:197-247`、② `:252-291`、③ `:297-336`、④ `:341-383`；`main` `:388-391`。
 >    - `tests/rhi/CMakeLists.txt` `:43-44`：`mylib_add_simple_test(test_gl_bind_state rhi_opengl debug_test)` + `target_compile_definitions(… PRIVATE USE_GLFW)`。**为何必须自行定义 `USE_GLFW`**：该定义在 `src/rhi_opengl/CMakeLists.txt:48-51` 是 **PRIVATE**、不传递给消费者 ⇒ 否则 `gl_context::initialize()` 编的是「GLFW 未启用」分支，4 条用例恒**真空跑 PASS**。
 >    - 未动任何公共接口头（`include/rhi/descriptor_set.h` / `resources.h` / `rhi.h` **零改动**）。
@@ -4507,7 +4508,8 @@ Expected: r_new.ok() is false
 >    - **未跑及原因（据实登记，不得写成已跑）**：① `test_gpu_cpu_benchmark`（及其 DX12 孪生）**未跑** —— 属 C2f/训练基线目标、与本轮 RHI 纹理路径无交集，且需在仓库根长时运行；② `tests/ui/test_window_ui` **未跑** —— 首次批量运行时该目标使命令超时未返回（疑似开窗等待/阻塞），有意不再复跑；③ `tests/ui/test_window_ui_declarative`（Release 链接失败 `LNK2001 无法解析的外部符号 main`）与 `tests/ui/test_html_semantic`（Release 链接失败，`qjs.lib` Debug/Release 不匹配的既有已知问题）**未跑**（两者均为**既有**构建问题，与本轮零关联：本轮只改 GL 后端头与一个测试目标）；④ `tests/ui/test_theme_animation`（台账既有「窗口动画 crash」，未改动）**未跑**。
 > 7. **残留登记（只登记，未处置）**：
 >    1. **`test_gl_command_batch` 的 1 条红（`cmd_batch_fixture.batch_release_reacquire`）判定为既有、与本轮无关**：失败断言是 `out1b.buffer.get() == out1_raw`（**池复用地址身份**，`tests/ai/test_gl_command_batch.cpp:452`）+ 输出全 0（`:461`）。依据：① 该用例**不构造任何纹理** ⇒ 本轮新增逻辑对其**不可达**；② 在**反例态**（新增逻辑全部停用、且该构建对该用例等价于 pristine）与**修复态**下**同为 6/7**；③ 全库文档记载历史为 6/6（`docs/compose/spec/gl-accel-fix.md:21`）⇒ 属**环境/池策略相关**的既有差异。**未做**该红首个出现提交的二分。
->    2. **承 P5 原文只登记未修的一批**（全仓零调用者，本轮零改动）：`gl_texture::readback_pixels`（时点 `gl_resources.h:349-365`）、`generate_mipmaps`（`:372-376`）、`gl_command.h` 的 `copy_buffer_to_texture`（`:188-215`，裸绑 `:198`/`:213`）、`gl_multi_gpu.h:322-328` 两方法、`include/rhi/postprocess/` 下 **6 处**裸绑。
+>    2. **承 P5 原文只登记未修的一批**（全仓零生产调用者；P5 与修复轮 `248d5875` 均零改动）：`gl_texture::readback_pixels`（时点 `c2fc3ec2` = `gl_resources.h:341-356`，裸绑 `:348`/`:354`；时点 `248d5875` = `:351-366`，裸绑 `:358`/`:364`）、`generate_mipmaps`（`c2fc3ec2` = `:364-368`，裸绑 `:365`/`:367`；`248d5875` = `:374-378`，裸绑 `:375`/`:377`）、`gl_command.h` 的 `copy_buffer_to_texture`（**两时点同值** `:188-215`，裸绑 `:198`/`:213`）、`gl_multi_gpu.h` 的 `gl_compute_pipeline_enhanced::bind_storage_buffer` / `::bind_image_texture`（**两时点同值** `:322-328`；二者裸 `glBindBufferBase` / `glBindImageTexture`，按 key 编码分属 `kind_storage_buffer`(=1) / `kind_image`(=4) ⇒ **与 compute 链共享 key 空间**，非纯死码风险）、`include/rhi/postprocess/` 下裸绑（**本笔实测** = **13 个 `glBindTexture` 调用点 / 7 个方法**：bloom(`extract_bright`/`blur_bright`/`composite`)、color_correction(`apply`)、fullscreen_quad(`render_with_texture`)、render_target(`create`)、tone_mapping(`apply`)；⚠️ 原台账作「**6 处**」，其计数口径未落盘 ⇒ 以本笔实测为准并留档）。
+>       - ⚠️ **勘误（行号）**：该行原引 `gl_resources.h:349-365` / `:372-376` 在 `c2fc3ec2` 时点**即已不准**（实测如上）⇒ 属修复轮之前的**既有漂移**，本笔按实测重写并补两个时点。
 >    3. **3 处 GL 上下文创建点补 `reset_gl_bind_state()`**（`include/rhi/sdl2/window.h:87`、`include/rhi/glfw/window.h:35`/`:42`、`include/rhi/glfw/glfw_context_manager.h:98`/`:105`）：编排者已发现**层次耦合**（窗口层将反向依赖 compute 后端的 `gl_bind_state.h`，并可能引入 GLEW 包含顺序问题）⇒ **待用户另裁**，本轮**零触碰**。
 >    4. **镜像仍无 context epoch**（P5 原文的可选建议项）：`g_gl_bind_state` 是**进程级单例**，多上下文并发互相污染**依然存在**。本轮改动**只可能减少误跳**（写入 0/擦除 ⇒ 另一上下文最多多一次 bind），但**未**提供隔离机制。
 >    5. **`gl_texture::bind(unit)`（时点 `:368-371`）自身仍不登记镜像**：现状依赖其两个调用点「先 `gl_bind_cached` 后 `bind`」的顺序；按裁定**未改** `bind()`。⇒ 将来新增调用点必须复用同一顺序（否则同族脱节复发）。
@@ -4519,6 +4521,36 @@ Expected: r_new.ok() is false
 >    - ⚠️ **推断（未取证）**：`glyph_atlas.cpp:145` / `rhi_ui_renderer.cpp:1140` 与 compute 链**共享同一 GL 上下文**还是**异上下文** —— 本文件按派单所述「异上下文」口径记录，**未做**跨上下文运行时取证；若确为异上下文，则脱节的跨上下文污染方向亦属推断（且由 §7-4 的镜像共享问题兜底）。
 >    - ⚠️ **未做**：`gl_buffer` 侧 `glBindBuffer` 与镜像关系的**运行时**复核（本轮只做了 Khronos refpage 的规范依据核对 + 全仓零调用者/结构论证）。
 > 9. **未做（按要求留白）**：`CHANGELOG.md` / `CONTEXT.md` / `README.md` **未改**（版本节与文档刷新是后续独立步骤）；用户进行中的 **17 项工作区文件**（含 `examples/灵枢/src/views.cpp`、`include/communication/python/venv.hpp`、`src/AI/CMakeLists.txt`、`tests/ai/CMakeLists.txt`、`docs/compose/plans/2026-09-18-DX12-known-issues.md` 等）**全程零触碰**；提交只用明确文件路径（未用 `-A`/`.`/`-u`），**未 push**。
+
+**P5 规格门修复轮（S9 不变式文档口径）实况（2026-09-20，BASE `f10ad3e8`，实现提交 `248d5875`）**
+
+> **档位**：承**规格门 phase 1 + phase 2**（两阶段均**不带实现者报告**）的结论 —— S1–S8 全部 in-scope **pass**，**仅 S9（不变式文档口径）维持 `fail`**（三项子项均无正当降级理由）。本轮**只改注释与文档、零逻辑变更**；第 5 项为规格门报告**危险信号**所指的「"解绑端登记 0"的隐含前提未落进代码」，按编排者指派作为**追加项**。
+>
+> 1. **逐项改动（符号式 + 带时点行号）**
+>
+>    | # | 位置（`f10ad3e8` → `248d5875`） | 原口径（为假 / 过宽） | 新口径 |
+>    |---|---|---|---|
+>    | 1 | `gl_bind_state.h:25`（**未移动**，两时点同值） | 「镜像失效规则（**两条**，缺一不可）」，而同一注释块 `:26`/`:28`/`:35` 已枚举 ①②③ ⇒ **计数与内容互斥** | 「**三条**，缺一不可」 |
+>    | 2 | 规则③ 语义句 `gl_bind_state.h:38` → `:44-47` | 「…令该条目**始终反映实际状态**」**为假**：实现里"绑"端是**擦除**（`gl_resources.h:257` → `:263`、`:326` → `:336`）⇒ 该条目在"已绑本对象"期间**不存在**（既不等于实际句柄）；且构造函数抛异常路径（`:257` 擦除 → `:267` → `:273` 调 `gl_utils::to_gl_internal_format`（`gl_utils.h:50-52` 确实 `throw rhi_error`）→ `:277` → `:283` 登记 0）下该缺失是**永久**的；又与同文件 `:111-113`（→ `:127-129`）自述的擦除语义「状态**未知**（非镜像所记）」**互斥** | 删去全员量化：只声明两端都做**保证的是"不遗留过期句柄"**（最坏多一次真 bind），并补「绑端擦除至解绑端登记 0 之间、以及该区间内抛异常时，该条目**不存在** ⇒ 即 `gl_bind_state_erase_key` 注释所述"状态未知"」 |
+>    | 3 | 规则③ 适用范围 `gl_bind_state.h:35-36` → `:35-37` | 「（gl_texture 构造函数 / upload_data **等**直接 glBindTexture 的路径）**需**自行修正镜像」—— 通则**过宽**，读者会被引向"已闭合"，而 `:22-23`「所有经由本后端发出的绑定都登记到镜像」在 HEAD **仍不成立** | 把「等」换成**封闭清单**（`gl_texture` 构造函数 / `gl_texture::upload_data`，**不得推广为通则**）+ **新增 10 行「未覆盖面」段** `:48-57`：`gl_texture::readback_pixels` / `gl_texture::generate_mipmaps` / `gl_command_buffer::copy_buffer_to_texture` / `gl_compute_pipeline_enhanced::bind_storage_buffer` 与 `::bind_image_texture`（`gl_multi_gpu.h`）/ `include/rhi/postprocess/` 下 bloom(`extract_bright`/`blur_bright`/`composite`)、color_correction(`apply`)、fullscreen_quad(`render_with_texture`)、render_target(`create`)、tone_mapping(`apply`) 仍为**裸绑未登记** ⇒ 上述不变式在其上**仍不成立**；并注明后端外 TU（`src/CV/gpu/`、`src/ui_rhi/`）亦有同类裸绑 ⇒ 本清单**不保证穷举**。⚠️ `:22-23` **原文一字未动**（只在下方写清适用范围与未盖面） |
+>    | 4 | **Minor 时点项**：`gl_resources.h:380-381` → `:390-394` | 引「`gl_command.h:359`、`gl_descriptor_set.h:197`」**未标时点** ⇒ 行号一旦漂移即变假 | 改**符号式**：`gl_command_buffer::bind_texture` 内的 `texture->bind(unit)` / `sampler->bind(unit)`、`gl_descriptor_set::bind_texture` 内的 `texture->bind(m_next_texture_unit)` / `sampler->bind(...)`；行号移入**带时点括注** `:394`（时点 `f10ad3e8`） |
+>    | 5 | **【追加】** `gl_resources.h` 构造函数 `:253` 之后、`upload_data` `:329` 之后（`248d5875`） | 「"解绑"端登记 0」的安全性依赖**未写进代码**的隐含前提：函数入口读到的活跃单元 == 真正被改的单元 | 两区间**各加一段注释**（`:255-259` / `:331-333`）：区间内**无** `glActiveTexture`、**无**重入；并写明「若将来在此区间插入 `glActiveTexture` 或再次触发隐式绑定路径，则"解绑"端的 0 会落到**过期键**上、而真正被改单元的**旧非零句柄残留** ⇒ **那才产生新误跳**（后继 `gl_bind_cached` 误判命中而跳过 bind）」。**纯注释：无断言、无代码** |
+>
+> 2. **「仅改注释」的自检（三条独立证据，全部实测、可复跑）**
+>    - **① 逐行类型检查**：`git diff -U0 -- <两个头文件>`，把每行行首的 `+`/`-` 剥掉后，除 **2 行空行**外**全部**以 `//` 开头 ⇒ **零**语句/表达式改动。计数 = **35 增 / 6 删**（与 `git show --numstat 248d5875` 逐字一致：`21/5` + `14/1`）。
+>    - **② 去注释后逐字节相等**：两文件各取 `HEAD` blob 与工作区文本 → 剥掉 `//…` 注释、行尾空白与空行 → SHA256：`gl_bind_state.h` = `13D053B57CC8613C7B626C04572DD6045C383C1214C8816BB3EC2BB6266E4EC6`（57 个代码行）、`gl_resources.h` = `0B28BD7B61FB19B32EFECC3804EC6FB362D4ACE4272C4F2486E9A4B885D25491`（330 个代码行）⇒ **两对哈希逐位相同**。该去注释启发式的精确性**已先行校验**：这两文件**无**「字符串字面量内含 `//`」的行（唯一的 `"` 先于 `//` 的行是 `gl_resources.h:6` 的 `#include`，其 `//` 在字符串**之后**）。
+>    - **③ 行尾未变**：`gl_bind_state.h` 的 blob 与工作区**均为 LF**（CR=0）；`gl_resources.h` **两侧均为 CRLF**（CR 479/479 → 492/492）⇒ 未发生整文件换行重写。（`git` 对前者会打印一条 `LF will be replaced by CRLF` 的 autocrlf 提示，属本仓既有形态，**非**本笔造成的改动。）
+> 3. **验证（本机 **AMD Radeon(TM) 610M** / GL 4.6，MSVC x64 **Release**，从仓库根运行；判据只看 stdout）**
+>
+>    | 目标 | 结果 | 关键数值 / 非真空跑证据 |
+>    |---|---|---|
+>    | `test_gl_bind_state`（**重编 + 重跑**） | **`[  PASSED  ] 4`**（exit 0，无 `FAILED` 行） | 8 条探针全 `mirror_consistent=1` / `gl_bind_cached_hit=0`；`/base` 探针读到 GL 真值 `gl=1`（非零）⇒ **非真空跑**；stdout 含 `渲染器: AMD Radeon(TM) 610M` 与 `OpenGL上下文初始化成功`，且**无**「未初始化，跳过（真空跑）」行。构建日志含 `test_gl_bind_state.cpp`（TU 重编）与 `…\build\tests\Release\rhi\test_gl_bind_state.exe`（链接） |
+>    | `test_gpu_c2f`（GL 基线，**重编 + 重跑**） | **`[  PASSED  ] 22`**（exit 0） | 逐字 `  loss 轨迹 max_diff = 1.49012e-08（容差 0.0001）` ⇒ **基线未移动**（与 P2b / P3 / P5 记录逐位相同） |
+>
+>    - **是否移动既有数值基线：未移动**；本轮**零行为变化**的依据是 §2 的三条自检（新增文本**全部**落在 `//` 注释内，去注释后逐字节相同）。
+> 4. **行号漂移对照（本笔唯一"副作用"；引用本节旧值前必读）**：`248d5875` 只在两个文件**内部插入注释行** ⇒ `gl_bind_state.h` **131 → 147 行（+16）**、`gl_resources.h` **479 → 492 行（+13）**。**分界点**：`gl_bind_state.h` 的 `:35`（③ 块首行）与 `gl_resources.h` 的 `:254`（两插入点之前的最后一行）—— 分界点**之前**的行号两时点同值；**之后**的一切行号分别 +16 / +13。同步方式：本节 §2 与 §7-2 的括注**已就地补 `248d5875` 值**；§1 的 `:257`/`:277`/`:326`/`:337` 等「本轮后」括注**未逐条改写**（以免把历史记录改写成非历史），由**上方前言的时间点声明 + 本对照表**兜底。
+> 5. **未做 / 未改动（据实登记，不得读成已处置）**：① 逻辑与行为**零变更**；② **§7 全部残留未处置**（`test_gl_command_batch` 1 条红、3 处 GL 上下文创建点补 `reset_gl_bind_state()`、镜像仍无 context epoch、`gl_texture::bind` 自身仍不登记镜像等）—— 本轮**不扩范围**；③ §5 记录的 `gl_bind_state.h` 还原 SHA256 `0D06EC1F…` **只对 `c2fc3ec2` 时点成立**（本笔改了注释 ⇒ 现时点哈希必然不同，**不得**再充当现态比对基准）；④ **新发现（本轮未改、仅登记）**：`gl_bind_state.h:103`（→ `:119`，`gl_bind_state_set` 注释内「（**如** gl_texture 构造函数 / upload_data）」）与 `:119`（→ `:135`，`gl_current_texture_unit` 注释内「构造函数 / upload_data **等**」）的措辞仍是**示例式**，与本轮 ③ 新立的**封闭清单**口径存在张力（后者尤易被读成"尚有其它已覆盖路径"）⇒ 派单范围只含 `:35-36`，**本轮未动**，留待下轮裁定。
+> 6. **工区纪律**：用户进行中的 **17 项**工作区文件（`CHANGELOG.md` / `CONTEXT.md` / `README.md` / `examples/灵枢/src/views.cpp` / `include/communication/*` / `res/README.txt`(D) / `src/AI/CMakeLists.txt` / `src/communication/*` / `tests/ai/CMakeLists.txt` + `docs/compose/plans/2026-09-18-DX12-known-issues.md` / `docs/开发手册/ai/tool/` / `include/AI/tool/` / `src/AI/tool/` / `tests/ai/tool/`）**全程零触碰**；提交只用**明确文件路径**（未用 `-A` / `.` / `-u`），**未 push**，全程**未**使用 `git checkout` / `restore` / `clean` / `stash`。
 
 ### P6 —— 链接缺口：`test_inference` / `test_yolov8_train`（纯构建面，造成覆盖空洞）
 
