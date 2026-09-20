@@ -379,6 +379,10 @@ namespace ui {
         m_projection[5] = m_rhi_only_mode ? (2.0f / height) : (-2.0f / height);
         m_projection[13] = m_rhi_only_mode ? -1.0f : 1.0f;
 
+        print(MES::_log, "<RHI_Renderer> resize: " + std::to_string(width) + "x" +
+              std::to_string(height) + " rhi_only=" + std::to_string(static_cast<int>(m_rhi_only_mode)) +
+              " proj5=" + std::to_string(m_projection[5]));
+
         if (!m_rhi_only_mode) {
             glViewport(0, 0, width, height);
         }
