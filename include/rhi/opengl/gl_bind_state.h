@@ -32,6 +32,13 @@ namespace opengl {
     //      绑定）⇒ 着色器读该绑定点得 0 / 写入被丢弃，且全程报 success（静默错值）。
     //      注意不能以"命中时校验句柄仍有效（glIsBuffer 等）"替代本条：句柄被复用后
     //      新对象确实存在，校验照样通过，误跳依旧发生。
+    //   ③ 不经 gl_bind_cached 的**隐式绑定路径**（gl_texture 构造函数 / upload_data 等
+    //      直接 glBindTexture 的路径）需自行修正镜像：这些路径改的是"当前活跃纹理单元"，
+    //      故在"绑"端 gl_bind_state_erase_key(kind_texture, (target<<32)|当前单元)、
+    //      在"解绑"端 gl_bind_state_set(同键, 0)，令该条目始终反映实际状态；
+    //      裸 unbind 方法（gl_texture::unbind / gl_sampler::unbind）同理自行登记
+    //      "未绑定"（handle 0）。缺了它，镜像会停留在旧句柄 ⇒ 后继 gl_bind_cached 对该
+    //      绑定点误判命中而跳过 bind（同族静默错值）。
     enum gl_bind_kind : uint8_t {
         gl_bind_kind_uniform_buffer = 0,  // GL_UNIFORM_BUFFER 绑定点
         gl_bind_kind_storage_buffer = 1,  // GL_SHADER_STORAGE_BUFFER 绑定点
@@ -72,16 +79,52 @@ namespace opengl {
         }
     }
 
+    // 组合镜像键：kind 占最高字节、index 占其余（纹理的 index 由调用方把 GL 纹理目标
+    // 编码进高 32 位）。拼键只此一处：登记（gl_bind_cached）/ 修正（gl_bind_state_set）/
+    // 按键擦除（gl_bind_state_erase_key）共用同一式子，避免三处各自拼键造成 key 空间
+    // 漂移（漂移即"该绑而未绑"的误跳，属静默错值）。
+    inline uint64_t gl_bind_key(uint8_t kind, uint64_t index) {
+        return (uint64_t(kind) << 56) | index;
+    }
+
     // 查询并登记绑定：镜像命中（该绑定点已绑同一句柄）返回 true，调用方跳过真正的
     // bind 调用；未命中则先登记镜像再返回 false，调用方执行 bind 后状态与镜像一致
     inline bool gl_bind_cached(uint8_t kind, uint64_t index, GLuint handle) {
-        const uint64_t key = (uint64_t(kind) << 56) | index;
+        const uint64_t key = gl_bind_key(kind, index);
         auto it = g_gl_bind_state.bound.find(key);
         if (it != g_gl_bind_state.bound.end() && it->second == handle) {
             return true;
         }
         g_gl_bind_state.bound[key] = handle;
         return false;
+    }
+
+    // 直接写入镜像条目（不做命中判定）。供**不经 gl_bind_cached 的隐式绑定路径**修正
+    // 镜像用：这类路径（如 gl_texture 构造函数 / upload_data）直接 glBindTexture 改变了
+    // 某个纹理单元的实际状态，必须把该绑定点登记为**实际句柄**（解绑后为 0），否则镜像
+    // 会停留在旧句柄上 ⇒ 后继 gl_bind_cached 对该绑定点误判命中而跳过 bind ⇒ 着色器
+    // 读到空绑定点且全程报 success（静默错值）。
+    inline void gl_bind_state_set(uint8_t kind, uint64_t index, GLuint handle) {
+        g_gl_bind_state.bound[gl_bind_key(kind, index)] = handle;
+    }
+
+    // 按键擦除单个镜像条目：语义为"本绑定点当前状态**未知**（非镜像所记）"，后继
+    // gl_bind_cached 必然未命中而多执行一次真 bind —— 只多绑、不误跳（安全方向）。
+    // 用于隐式绑定路径的"绑"端：此刻该绑定点已被本对象占用，旧镜像值必然过期。
+    inline void gl_bind_state_erase_key(uint8_t kind, uint64_t index) {
+        g_gl_bind_state.bound.erase(gl_bind_key(kind, index));
+    }
+
+    // 读取当前活跃纹理单元编号（相对 GL_TEXTURE0 的偏移）。隐式绑定路径（gl_texture
+    // 构造函数 / upload_data 等不接受 unit 参数、直接调 glBindTexture 的路径）改的正是
+    // 「当前活跃单元」，故需先读出它才能精准修正对应的镜像条目 —— 只修正单条目，
+    // 而非 reset_gl_bind_state()：后者会让 T15 镜像缓存全量失效，而这些路径恰在
+    // UI 建纹理 / 上传贴图的热路径上（正确但无必要的性能退化）。
+    inline uint32_t gl_current_texture_unit() {
+        GLint active = static_cast<GLint>(GL_TEXTURE0);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+        const GLint unit = active - static_cast<GLint>(GL_TEXTURE0);
+        return unit > 0 ? static_cast<uint32_t>(unit) : 0u;
     }
 
 } // namespace opengl

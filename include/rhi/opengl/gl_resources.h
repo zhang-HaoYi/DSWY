@@ -240,9 +240,21 @@ namespace opengl {
             }
 
             m_gl_target = gl_utils::to_gl_target(type);
-            
+
+            // 隐式绑定路径（不经 gl_bind_cached）：本路径在**当前活跃纹理单元**上裸绑
+            // 本对象、随后裸解绑为 0，实际 GL 状态已变而不经镜像登记 ⇒ 若镜像中该单元
+            // 仍记着旧句柄，后继 gl_bind_cached 会对该绑定点误判命中而跳过 bind（着色器
+            // 读到空绑定点且全程 success —— 静默错值）。故进路径前先读出活跃单元，
+            // 并在"绑"端擦除该键（旧值必然过期）、在"解绑"端登记 0（与解绑后的实际状态
+            // 一致）。两端都做是为了覆盖两端之间的抛异常点（`to_gl_internal_format`
+            // 会抛）；只修正单条目而非 reset_gl_bind_state()：后者令 T15 镜像缓存
+            // 全量失效，而本路径在 UI 建纹理热路径上（见 gl_bind_state.h 规则③）。
+            const uint32_t bind_unit = gl_current_texture_unit();
+            const uint64_t bind_index = (uint64_t(m_gl_target) << 32) | bind_unit;
+
             // 绑定并分配纹理存储
             glBindTexture(m_gl_target, m_texture_id);
+            gl_bind_state_erase_key(gl_bind_kind_texture, bind_index);
 
             // 设置纹理参数
             glTexParameteri(m_gl_target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -262,6 +274,7 @@ namespace opengl {
             }
 
             glBindTexture(m_gl_target, 0);
+            gl_bind_state_set(gl_bind_kind_texture, bind_index, 0);
 
             print(MES::_log, "<OpenGL_Texture> 创建纹理: ID=" + std::to_string(m_texture_id) +
                             ", 大小=" + std::to_string(extents.width) + "x" + 
@@ -301,7 +314,16 @@ namespace opengl {
 
         // 上传纹理数据
         void upload_data(const void* data, uint32_t mip_level = 0) override {
+            // 同构造函数：本路径不经 gl_bind_cached，故须在两端修正镜像中
+            // (texture, target, **当前活跃单元**) 这一条目（绑端擦除 / 解绑端登记 0），
+            // 否则活跃单元上的旧镜像条目会让后继 gl_bind_cached 误判命中而跳过 bind。
+            // 本路径是活路径：调用点见 src/ui_rhi/glyph_atlas.cpp 与
+            // src/ui_rhi/rhi_ui_renderer.cpp 的纹理创建后上传。
+            const uint32_t bind_unit = gl_current_texture_unit();
+            const uint64_t bind_index = (uint64_t(m_gl_target) << 32) | bind_unit;
+
             glBindTexture(m_gl_target, m_texture_id);
+            gl_bind_state_erase_key(gl_bind_kind_texture, bind_index);
             
             if (m_type == texture_type::texture_2d) {
                 glTexSubImage2D(m_gl_target, mip_level, 0, 0, m_extents.width, m_extents.height,
@@ -312,6 +334,7 @@ namespace opengl {
             }
 
             glBindTexture(m_gl_target, 0);
+            gl_bind_state_set(gl_bind_kind_texture, bind_index, 0);
         }
 
         // GPU→CPU 纹理像素读回
@@ -351,9 +374,15 @@ namespace opengl {
         }
 
         // 解绑
+        // ⚠️ 预防性登记（非缺陷修复）：本方法当前全仓**零生产调用者** —— 此处的镜像
+        // 登记是为满足 gl_bind_state.h 的不变式"所有经由本后端发出的绑定都登记到镜像"
+        // （规则③），而不是修复一个已发生的事故；不得据此宣称曾发生错值。
+        // bind() 的活调用点（gl_command.h:359、gl_descriptor_set.h:197）均为
+        // "先 gl_bind_cached 登记、后 bind"的既有顺序，结构上已然安全，故未改动 bind()。
         void unbind(uint32_t unit) const {
             glActiveTexture(GL_TEXTURE0 + unit);
             glBindTexture(m_gl_target, 0);
+            gl_bind_state_set(gl_bind_kind_texture, (uint64_t(m_gl_target) << 32) | unit, 0);
         }
 
         // 获取OpenGL纹理ID
@@ -424,8 +453,11 @@ namespace opengl {
         }
 
         // 解绑
+        // ⚠️ 预防性登记（非缺陷修复）：本方法当前全仓**零生产调用者**，理由同
+        // gl_texture::unbind —— 只为满足"所有经由本后端发出的绑定都登记到镜像"。
         void unbind(uint32_t unit) const {
             glBindSampler(unit, 0);
+            gl_bind_state_set(gl_bind_kind_sampler, unit, 0);
         }
 
         // 获取OpenGL采样器ID

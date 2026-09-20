@@ -36,6 +36,12 @@ endif()
 # RHI OpenGL 后端
 if(OpenGL_FOUND AND glfw3_FOUND)
     mylib_add_simple_test(test_rhi_opengl rhi_opengl)
+
+    # GL 绑定状态镜像 ↔ GL 实际状态 一致性探针（P5）
+    # 需要真实 GL 上下文（gl_context 的 GLFW 隐藏窗口分支）：USE_GLFW 是
+    # mylib_rhi_opengl 的 PRIVATE 定义，不传递给消费者 ⇒ 本目标须自行定义。
+    mylib_add_simple_test(test_gl_bind_state rhi_opengl debug_test)
+    target_compile_definitions(test_gl_bind_state PRIVATE USE_GLFW)
 else()
     mylib_add_simple_test(test_rhi_opengl message)
 endif()
