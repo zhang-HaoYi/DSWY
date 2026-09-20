@@ -375,7 +375,9 @@ namespace ui {
         m_current_height = height;
 
         m_projection[0] = 2.0f / width;
-        m_projection[5] = -2.0f / height;
+        // DX12 Y 轴向下（正值），OpenGL Y 轴向上（负值）
+        m_projection[5] = m_rhi_only_mode ? (2.0f / height) : (-2.0f / height);
+        m_projection[13] = m_rhi_only_mode ? -1.0f : 1.0f;
 
         if (!m_rhi_only_mode) {
             glViewport(0, 0, width, height);
