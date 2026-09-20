@@ -120,14 +120,13 @@ namespace ui {
         m_current_width = width;
         m_current_height = height;
         // 正交投影（屏幕像素 → NDC）
-        // OpenGL：Y 轴向上，需要翻转（-2/height, +1 平移）
+        // RHI-only 模式一定是 DX12（OpenGL 走 GL 路径，不进此函数）
         // DX12：Y 轴向下，不需要翻转（+2/height, -1 平移）
-        const bool is_dx = (m_rhi_device->get_backend_type() == rhi::backend_type::directx12);
         m_projection[0] = 2.0f / width;
-        m_projection[5] = is_dx ? (2.0f / height) : (-2.0f / height);
+        m_projection[5] = 2.0f / height;
         m_projection[10] = -1.0f;
         m_projection[12] = -1.0f;
-        m_projection[13] = is_dx ? -1.0f : 1.0f;
+        m_projection[13] = -1.0f;
 
         // 仅初始化 RHI 资源（按后端选 GLSL/HLSL 源码编译）；失败即返回 false，
         // 由适配器干净回退，绝不 fallthrough 到 GL 初始化。
@@ -136,7 +135,11 @@ namespace ui {
             m_rhi_device = nullptr;
             return false;
         }
-        print(MES::_inf, "<RHI_Renderer> RHI-only 模式初始化成功");
+        print(MES::_inf, "<RHI_Renderer> RHI-only 模式初始化成功, is_dx=" + 
+              std::to_string(static_cast<int>(is_dx)) +
+              " proj[0,5,12,13]=" + std::to_string(m_projection[0]) + "," +
+              std::to_string(m_projection[5]) + "," + std::to_string(m_projection[12]) + "," +
+              std::to_string(m_projection[13]));
         return true;
     }
 
