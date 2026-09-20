@@ -4949,3 +4949,123 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7
 
 ---
 
+### 池化收口轮实况（2026-09-19/20，BASE `72f1faea`，台账笔 = 本笔）
+
+> **本节追加于文末（EOF）以免中段插入造成全篇行号漂移** —— 本计划内存在大量自指 / 跨引用行号，中段插入会**一次性作废**全篇引用（本轮已为此付出三个修复轮的代价）。
+> **行号口径**：本节所有行号均为本笔**实测**，格式 `<rev> 时点 :N`；**未标时点者一律视为无效引用**。**本文件自身**的行号一律记作「本文件 `bce20a84` 时点」（该时点本文件共 **4951** 行，本笔实测）；本节只追加于其后 ⇒ 这些引用在本笔之后仍成立。
+
+#### ① 档位与授权
+触发 = 用户裁定两项 Important：**(a)** 把**新**反向通道切到与旧通道**同一**助手（除根「同一判据两份实现」）；**(b)** **允许改基类**（定为「基类补全 + 功能补强」—— 越出 P4 返工轮原文「不改基类」的范围，该原文在 `src/AI/neural_network/operators/pooling_operator.cpp` `bce20a84` 时点 `:905`，其〔任务 B 补正〕在同文件同时点 `:906-908`）。
+⇒ 本轮授权**同时**触及 `pooling_operator.cpp`、`include/AI/neural_network/gpu/gpu_operator.h`、`tests/ai/neural_network/test_gpu_pooling_backward.cpp` 三处（越过 P4 返工轮「不动基类」的边界是**用户授权**，不是实现者越权）。
+
+#### ② 三任务处置（逐笔）
+- **A（`8911cfa7`，`refactor(...)`，1 文件 77+/32−）** —— 两条反向通道**共用同一助手**：
+  - `check_maxpool_backward_residency` 定义 `pooling_operator.cpp` `bce20a84` 时点 `:443`（`8911cfa7` 时点同为 `:443`）；
+  - `check_avgpool_backward_residency` 定义同时点 `:509`（`8911cfa7` 时点同为 `:509`）；
+  - 四条调用点（均 `bce20a84` 时点）：MaxPool 旧通道 `:936`、MaxPool 新通道 `:993`；AvgPool 旧通道 `:1442`、AvgPool 新通道 `:1492`；
+  - ⚠️ **行号未漂移的依据**（实测）：`pooling_operator.cpp` 自 `8911cfa7` 起，其后四笔对该文件均为**行数中性**改动（`6a6d7f24` 1+/1−、`4b9a81bf` 8+/8−、本笔 1+/1−）⇒ 两时点编号同值；`git grep -n` 在两时点实测同号。
+  - 新通道**保留的本入口专有前提**（不是双份判据）：MaxPool 侧 `:980-990`（`ctx.available()` / DX12 后端门禁 / `grad_output` 缓冲有效），AvgPool 侧 `:1480-1483`（「缺前向 GPU 输入缓存」）。
+- **B + C（`85e04511`，2 文件 248+/0−）**
+  - **B（基类补全）** = `GpuOperator::run_gpu_forward` 函数体**入口**无条件失效 `gpu_output_cache_`：`gpu_operator.h` `bce20a84` 时点 `:64`；**非注释实质改动仅 1 行**（本笔实测 `git show 85e04511` 该 hunk）；同笔加入契约注释块 `:47-62`（含**例外清单**：不经本函数的路径不受保证）与成员注释 3 行 `:166-168`。返回语义（错误码 / 消息 / 成功失败判定 / `gpu_input_cache_` 写入时机）**一行未动**。
+  - **C** = 跨通道一致性用例 `backward_channel_guard_consistency_same_state`：`tests/ai/neural_network/test_gpu_pooling_backward.cpp` `bce20a84` 时点 `:1327`，**共 8 个状态** —— ①MaxPool 冷实例 `:1335`、②MaxPool 缺 y `:1349`、③MaxPool dy 不匹配 `:1371`、④MaxPool y 基数不同源 `:1388`、⑤AvgPool 冷实例 `:1411`、⑥AvgPool dy 不匹配 `:1425`、⑦**任务 B 的唯一可证伪观测点** `:1441-1462`（载重断言 `:1461`：非 GPU 出口失败后 `gpu_output_cache().element_count() == 0`）、⑧AvgPool「x/dy 推 BC 不符」`:1464-1489`；8 态的通道一致性判定统一走助手 `assert_channels_agree`（同时点 `:1313`）。
+- **台账〔补正〕（`915e9644`，1 文件 22+/0−，纯文档）** —— 两处**就地 HTML 注释块**（本文件 `bce20a84` 时点 `:3555-3562` 与 `:3813-3826`），把 P4 返工轮原文中因任务 A / B 而**过时**的两段（「MaxPool 新核内联守卫」+「不改基类」；「本轮未动」格）标注为过时，**原文保留以存史**。
+- **用例补 AvgPool 子状态（`f9a1a3bf`，1 文件 27+/0−）** —— 即上述状态 ⑧。静态用例数（本笔实测 `git grep -c "DEBUG_TEST"`）：`8911cfa7` 时点 = **23** → `bce20a84` 时点 = **24**（= 轮前 23/23 + 新增 1）。
+
+#### ③ 双门结论
+- **规格门 = pass**（路径）：
+  - phase1 **fail**（2 条非功能项，均为台账/纪律面）；
+  - phase2 **降级白名单一条**：理由 = 三目录白名单写于 `43453411`（2026-09-13），而「每轮独立台账笔」纪律迟至 `a4594599`（2026-09-17）才落入**同一文档** ⇒ **规格自相矛盾**（非实现越权）；
+  - 修复轮 `68372acd`（`gpu_operator.h` 5+/5−：契约注释的 `:85` 改符号式 + `7b0ef389` 时点 `:102`；例外清单按可达性分层）+ `fcaf6ffb`（本文件 1+/1−：同一 `:85`，现位于本文件 `bce20a84` 时点 `:3819`）；
+  - phase1 复跑 pass 但**自曝第三处** ⇒ 补遗 `6a6d7f24`（`pooling_operator.cpp` 1+/1−：任务 A 注释内的行号**区间**引用改符号式）；
+  - 收尾复核 **pass**。
+- **质量门 = `With fixes`**：**0 Critical / 1 Important / 6 Minor**。
+  - **I-1（Important）** = 本轮的 17 行插入使全仓对 `gpu_operator.h` 的**未标时点**行号引用**整体成假**。映射实测：`72f1faea` 时点 `:78/:81/:85/:99` → `bce20a84` 时点 `:95/:98/:102/:116`（**+17**）。
+    ⚠️ **该 +17 不可当普适换算**（本笔实测边界）：`85e04511` 有**两个** hunk —— 17 行插图（签名**之前**）+ 1 行入口失效（签名**之后**）+ 第 2 hunk 3 行。故：签名那行 `72f1faea` 时点 `:47` → `bce20a84` 时点 `:63`（**+16**）；`:48`…`:145` 区间 **+17**；`:146` 之后 **+20**。⇒ **区间**引用必须逐端测：例 `gpu_operator.h:47-87`（`run_gpu_forward` 全函数）现为 **`:63-104`**（起点 +16、终点 +17）。
+  - **M-1** = `pooling_operator.cpp` `bce20a84` 时点 `:914` **自我矛盾**（原文把「覆盖将来在 `run_gpu_forward` **之前**早退的新出口」派给三处赋值，而三处**全部位于**该调用 `:865` **之后** ⇒ 那个承诺永不可达，且与同句尾「不得据此为新出口再添副本」张力冲突）。
+  - **M-2** = 同时点 `:1491` 的「助手 ②」在 AvgPool 语境为假（AvgPool 助手的编号是 ①几何 / ②占空比 / ③`bc_x≠bc_dy`；`:989` 处 MaxPool 写「助手 ②」是**对的**，未动）。
+  - **M-3 … M-6** 见 ⑧ 待办队列。
+- **质量门修复轮 = `4b9a81bf`（算子侧 8+/8−）+ `bce20a84`（测试侧 5+/5−），合计 13 处**纯注释时点化 / 改准（**行数中性**）。实测锚点：
+  - `pooling_operator.cpp` 时点化 6 处 —— `bce20a84` 时点 `:49`、`:50`（`gpu_operator.h:78`/`:81`）、`:1011`、`:1012`、`:1013`（`:78`/`:81`/`:85`）、`:1055`（`:85` 旁注）；
+  - `test_gpu_backward_tensor.cpp` 时点化 1 处 —— 同时点 `:375`（`gpu_operator.h:99` → `:116`）；
+  - `test_gpu_pooling_backward.cpp` 时点化 4 处 —— 同时点 `:375`、`:430`、`:462`、`:463`；
+  - 表述改准 2 处 —— `pooling_operator.cpp` 同时点 `:914`（= M-1）与 `:1491`（= M-2）。
+- **复审 = `With fixes`**，**新增 1 条 Minor**：`pooling_operator.cpp` `bce20a84` 时点 `:914` 的**括号句**（复审取证：那三处赋值实测在 `:881`/`:888`/`:915`，全在 `run_gpu_forward` 调用 `:865` **之后**）⇒ **本笔的修正即它的修复**（见提交 1）。**最终复审结论待下一笔确认**（本笔**不写「已通过」**）。
+
+#### ④ 实测基线（本笔实跑，命令与产物见文末「本笔取证」）
+| 目标 | 本笔实测 | 备注 |
+|---|---|---|
+| `test_gpu_pooling_backward` | **24/24**（`[ OK ]` 含 `backward_channel_guard_consistency_same_state`） | 轮前 23/23（静态计数见 ②） |
+| `test_gpu_c2f` | **22/22**，且 stdout 逐字含 `  loss 轨迹 max_diff = 1.49012e-08（容差 0.0001）` | 逐位 = 既有基线 |
+| `test_gpu_backward_tensor` | **18/18** | |
+| `test_gpu_sppf` | **4/4** | |
+| `test_gpu_pooling` | **4/4** | |
+| `test_gpu_batch_norm` | **5/5** | |
+| `test_gpu_data_flow` | **5/5** | 产物在 `build/tests/Release/ai/` |
+| `test_gpu_pooling_general` | **20/20** | |
+| `test_dag_trainer` | **6/6** | |
+| `test_gpu_training_e2e` | `initial_loss 0.247555` → `final_loss **0.00451149**`，1/1 PASSED | 逐位 = 既有基线 |
+| `test_gpu_batch_recording` | **7/7** | |
+| `test_gpu_cpu_benchmark`（GL 侧） | 2/2 PASSED；`CPU 末轮loss=**14.4215**`、`OpenGL(GPU) 末轮loss=**13.8471**`、`GPU 真实 dispatch 次数: **21180**`、`[infer-融合开/关] GPU/CPU 输出 max_diff = **0.000000**` | ⚠️ 该目标**必须以仓库根为 CWD** 运行（数据集路径 `examples/ai_cli/tools/res/datasets/123.ndjson` 是相对路径）；在 `build/tests/Release/neural_network` 下运行会以「数据集不存在」红（本笔实测过，与本轮改动无关） |
+| 构建 | 三目标 `cmake --build build --config Release --target ... -- /v:n` ⇒ **0 个警告 / 0 个错误**；`pooling_operator.cpp` 确实重编（构建日志含其 `CL.exe … /TP …\pooling_operator.cpp` 行） | 追加 8 个目标亦为 0 警告 0 错误 |
+
+**是否移动既有数值基线：未移动**（c2f `1.49012e-08` / e2e `0.00451149` / benchmark 四个数值逐位相同）。本轮的实质改动是**注释 + 一处基类不变量**，且该不变量对**成功路径**零副作用（成功分支随后覆写）。
+
+#### ⑤ 三条诚实自陈（必须入账，否则下一轮无从继承）
+1. **AvgPool 的「除根」只是部分除根**：入口**专有**前提「缺 x」（`pooling_operator.cpp` `bce20a84` 时点 `:1480-1483`）不在助手内，且「BC 不符」子状态的**消息由短变详细**（内联版「梯度元素数与前向几何不一致」→ 助手 ③「…（驻留 x 推出 B*C=…，dy 推出 B*C=…）」）⇒ 这是切助手在**错误码 / 检查顺序不变**前提下的**唯一行为差异**。两处观测点分别是用例状态 ⑤（`test_gpu_pooling_backward.cpp` `bce20a84` 时点 `:1419-1421`，`expect_same_message=false`）与状态 ⑧（同时点 `:1484-1488`）。
+2. **任务 B 在当前套件里无可观测行为变化**，其价值是**结构性**的（不变量回到**所有者**处，而不是靠池化算子逐出口打补丁）。唯一观测点是用例状态 ⑦（同时点 `:1457-1461`），它观测的是**新引入的**不变量本身（`gpu_operator.h` `bce20a84` 时点 `:64` 那一行去掉 ⇒ 该块必红）；**不得**把任务 B 表述为「修掉了一个可观测失败」。
+3. **残留缺口（本轮未处理）**：**绕过 `run_gpu_forward`** 的纯 CPU 前向路径**不受**新不变量保护 ——
+   - `MaxPoolOperator::forward()`（`pooling_operator.cpp` `bce20a84` 时点 `:597`）**已实测**可留下**上一轮**的 y：活证据 = 用例状态 ④（`test_gpu_pooling_backward.cpp` 同时点 `:1396-1400`：纯 CPU 前向后 `gpu_output_cache().element_count()` 仍为 16）；
+   - `C2fOperator::forward_device` 的 `!want_gpu` 早退（`c2f_operator.cpp` 同时点 `:558`）与 `ConvBnSiLUOperator` 训练态子链委托（`conv_bn_silu_operator.cpp` 同时点 `:213`）**从不调用** `run_gpu_forward`。
+   契约侧的对应披露 = `gpu_operator.h` `bce20a84` 时点 `:59-62`（例外清单）。
+
+#### ⑥ 行号时点化教训（本节最有价值的方法论，写给后继）
+1. 向**被广泛引用的头文件**插入注释块会**一次性作废**全树未标时点的行号引用：本轮 `85e04511` 对 `gpu_operator.h` 插入 17 + 1 + 3 行 ⇒ 全仓 **11 处**引用同时失真（清单见 ③ 修复轮）。
+2. 正确写法 = 「**符号式 + 带时点行号**」。本文件内**已有合规模板**两处：本文件 `bce20a84` 时点 `:3819`（写作 `include/AI/neural_network/gpu/gpu_operator.h` **`7b0ef389` 时点 `:102`**）与同时点 `:4422`（写作 `include/AI/neural_network/gpu/gpu_operator.h:**78`（`d5fecf8b` 时点）**）。
+3. 「+17」**不是普适换算**（见 ③-I-1 的实测边界：签名处 +16、`:146` 之后 +20）⇒ **区间**引用必须逐端测。
+4. 建议**机检**：`\.h:[0-9]` 且同句 / 同块内无「时点」字样 ⇒ 告警（本轮 11 处若有机检会当场暴露）。
+5. 本节的**存在理由**也来自同一教训：中段插入会作废全篇 ⇒ 新实况节**只能追加在 EOF**。
+
+#### ⑦ 残留登记（本轮**不动**）
+- **D5：DX12 池化反向编译已通但数值仍错** —— **根因未定**，只可表述为「**定位于 CAS 原子路径**」；**不得**写成「专属 `InterlockedCompareExchange` 用法」，**不得**写成「raw / 字节地址视图 × 结构化 UAV 不匹配**就是**根因」，也**不得**写成「修复方向在 RHI 侧、不在 shader 文本内」（该命题已被证伪）。数值现状与本轮未动的理由见 `CONTEXT.md` `bce20a84` 工作区时点 `:12`（**本轮禁改**，用户进行中改动）。
+- **I-2 后端门禁仍在**：`pooling_operator.cpp` `bce20a84` 时点 `:560`（`pooling_gpu_backward_trusted_on_active_backend` 定义），调用点同时点 `:931` / `:967` / `:1437` / `:1471`。
+- **`SPPFOperator::sync_cpu_backward_cache_from_gpu` 的 `download()` 缺形状 × 元素数校验**：`sppf_operator.cpp` `bce20a84` 时点 `:464-471` —— `out = Tensor(copy.shape())` 后直接 `std::copy(copy.host_data()…)`，**无** `host_data().size() == prod(shape)` 校验（与 Concat 侧 P2b 的 R-1 同源）。
+- **rank-3 `[C,H,W]` 池化零覆盖**：`test_gpu_pooling_backward.cpp` / `test_gpu_pooling.cpp` / `test_gpu_pooling_general.cpp` 三文件 `bce20a84` 时点**无**任何 3 维形状字面量（本笔实测 `git grep '{1,[0-9]+,[0-9]+}'` 零命中）⇒ 池化的 rank-3 分支无用例。
+- **`gl_shader.h:369` / `dx12_shader.h:651` 抛异常而非返回 false**：`include/rhi/opengl/gl_shader.h` `bce20a84` 时点 `:369`（`throw rhi_error(stage_name + "着色器编译失败: " …)`）与 `include/rhi/directx12/dx12_shader.h` 同时点 `:651`（`throw rhi_error("着色器编译失败: " …)`）—— 与「全程 `mylib::result`、不抛异常」的基类约定不一致。
+
+#### ⑧ 待办队列（本节的唯一权威队列；**不改中段的旧待办小节**）
+- **【用户已裁定 · 登记】DX12 路径池化 / SPPF 反向无可用回退**
+  - 现状 = 后端门禁拒绝后，MaxPool 侧因 **D3 契约**（GPU 前向**不产 argmax**）**没有**可用回退 ⇒ 判据只能是「**响亮失败**」。
+  - **方案 B** = 在 `sync_cpu_backward_cache_from_gpu` 里从 `cached_input_` **重算 argmax** ⇒ 该链**变得可用**。
+  - 锚点：本文件 `bce20a84` 时点 `:4216`（「没有可用回退 ⇒ 判据改为响亮失败」）与 `:4928-4933`（其中 `:4933` = 方案 B 原文；`:4932` = 已裁定的方案 A）。
+  - 定性：**未修、未立项**（用户已裁定走方案 A；方案 B 仅登记）。
+- **【应单独立项】绕过 `run_gpu_forward` 的残余缺口**（= ⑤-3）
+  - 锚点：`gpu_operator.h` `bce20a84` 时点 `:59-62`；`c2f_operator.cpp` 同时点 `:558`；`conv_bn_silu_operator.cpp` 同时点 `:213` / `:226`；`pooling_operator.cpp` 同时点 `:597`；活证据 `test_gpu_pooling_backward.cpp` 同时点 `:1392-1400`。
+  - 建议修法 = 基类新增**单一入口** `invalidate_gpu_output_cache()`，供 `run_gpu_forward` 入口与三条绕过路径**共用**（与任务 A「同一判据一处实现」同构）。
+- **【登记】质量门 6 条 Minor 的剩余四条**（M-1 / M-2 已在修复轮落地，见 ③）
+  - **M-3**：状态 ④ 缺 `find("不同源")` —— 状态 ④ 在 `test_gpu_pooling_backward.cpp` `bce20a84` 时点 `:1407` 只断「两通道消息**相等**」，**未**钉住消息内容；全文件唯一的 `.find(` 在同时点 `:1488`（状态 ⑧）。
+  - **M-4**：助手返回的是**已校验**的几何 ⇒ 调用方再取一次属冗余读。**处置判断：接受现状**（可读性 > 一次冗余读）。
+  - **M-5**：长守卫段缺 TL;DR（属**全库**注释风格，非本轮引入）。**处置判断：宜由一次文档刷新笔统一处理**。
+  - **M-6**：单条用例 8 状态难定位；**拆分会影响计数口径**（`test_gpu_pooling_backward` 由 24 变多、且本节 ④ 的计数需同步改）。
+  - **合并处置判断**：**M-3 + M-6 宜合并为一个「测试结构重构」项**（拆状态 + 给每个状态加消息内容断言），单独做收益低；**M-4 接受现状**；**M-5 归入文档刷新笔**。
+- **【应单独立项】归档文档统一时点化**（复审自查补出 + 本笔实测补出两处，全部属「未标时点」引用）
+  - 本文件 `bce20a84` 时点（**行号为本笔实测**）：
+    - `:303` 与 `:1898`：`gpu_operator.h:47-87` ⇒ 现为 `:63-104`（起点 **+16**、终点 **+17**）；
+    - `:679`：`第 103-110 行` ⇒ `:120-127`；`gpu_operator.h:112-125` ⇒ `:129-142`（+17）；
+    - `:698`：`gpu_operator.h:144-148` ⇒ `:161-165`（+17）；
+    - `:1572`：`gpu_operator.h:145-147` / `117-119` ⇒ `:162-164` / `:134-136`（+17）；
+    - `:3517`：`gpu_operator.h:99` ⇒ `:116`（+17）—— **本笔实测补出，复审清单未列**；
+    - `:3538`：`gpu_operator.h:78` / `:81` ⇒ `:95` / `:98`（+17）—— **本笔实测补出，复审清单未列**；
+    - `:4102`：`gpu_operator.h:122-125` ⇒ `:139-142`（+17）。
+  - `docs/compose/plans/2025-01-15-gpu-acceleration-completeness.md` `bce20a84` 时点 `:30` 与 `:44`：`gpu_operator.h:47-87` ⇒ 现为 `:63-104`。
+  - ⚠️ **必须写明**：以上各处在**历史叙述**里（描述某个历史时点的实现），正确做法是「**加时点**」而**不是**直接改数字 —— 直接改数字会把「当时是什么」改写成「现在是什么」，抹掉历史。且上列**行号属「本笔写入时点」**，引用它们时同样要带时点。
+- **【归入 ② 档发布面】`CHANGELOG.md` 与 `CONTEXT.md` 的同类未标时点引用**（**本轮禁改**）
+  - 实测（`bce20a84` 工作区时点）：`CHANGELOG.md:112` 含 `gpu_operator.h:78` 与 `:81`；`CONTEXT.md:12` 含 `gpu_operator.h:78/:81/:85`（同处另有 `concat_shader.h:74/:156`、`dx12_descriptor_set.h:379-381`、`conv2d_forward_dx.h:124/238`、`gl.h:248` 等同类未标时点引用）。
+  - （`CHANGELOG.md:192` 与 `CONTEXT.md:18` 也出现 `gpu_operator.h` / `gl_shader.h` 等字样，但**无数字行号** ⇒ **不属**本类；`CONTEXT.md:18` 的 `gl_shader.h:369` / `dx12_shader.h:651` 是**当前**行号、非漂移引用。）
+  - 处置：**本轮禁改**（两文件是**用户进行中改动** —— `git status --porcelain` 显示二者为 ` M`），等用户提交 AI/tool 后**随发布面一并处理**。
+
+#### 本笔取证（可复现命令）
+- 构建：`cmake --build build --config Release --target test_gpu_pooling_backward test_gpu_backward_tensor test_gpu_c2f -- /v:n`（0 警告 / 0 错误；日志含 `pooling_operator.cpp` 的 `CL.exe` 行）。
+- 三个必跑目标在 `build/tests/Release/neural_network/` 下直接运行；`test_gpu_cpu_benchmark` 在**仓库根**运行（数据集为相对路径）。
+- 行号：`[System.IO.File]::ReadAllLines(<path>).Count` + `Select-String -Pattern ... | % { $_.LineNumber }`；历史时点用 `git grep -n <sym> <rev> -- <path>`。
+- 时点对照：`git show <rev>:include/AI/neural_network/gpu/gpu_operator.h` 与工作区逐行比对（+16 / +17 / +20 三区段边界由此测出）。
+
