@@ -1789,33 +1789,30 @@ namespace ui {
             }
 
             // 绑定顶点/索引缓冲区并绘制
-            static bool s_dx_draw_logged = false;
-            if (!s_dx_draw_logged) {
-                s_dx_draw_logged = true;
-                print(MES::_inf, "<RHI_Renderer> [cpp] 执行 bind+draw, idx=" +
-                      std::to_string(m_indices.size()) + " vbuf=" +
-                      std::to_string(static_cast<int>(vbuf != nullptr)));
-                
-                // 调试：输出前几个顶点数据
-                if (!m_vertices.empty()) {
-                    for (size_t i = 0; i < std::min(m_vertices.size(), size_t(3)); ++i) {
-                        auto& v = m_vertices[i];
-                        print(MES::_inf, "<RHI_Renderer> 顶点" + std::to_string(i) + 
-                              ": pos=(" + std::to_string(v.x) + "," + std::to_string(v.y) + 
-                              ") uv=(" + std::to_string(v.u) + "," + std::to_string(v.v) + 
-                              ") color=(" + std::to_string(v.r) + "," + std::to_string(v.g) + 
-                              "," + std::to_string(v.b) + "," + std::to_string(v.a) + ")");
-                    }
+            print(MES::_log, "<RHI_Renderer> DX12 bind+draw: verts=" +
+                  std::to_string(m_vertices.size()) + " idx=" +
+                  std::to_string(m_indices.size()) + " vbuf=" +
+                  std::to_string(static_cast<int>(vbuf != nullptr)));
+            
+            // 调试：输出前几个顶点数据（每次调用）
+            if (!m_vertices.empty()) {
+                for (size_t i = 0; i < std::min(m_vertices.size(), size_t(3)); ++i) {
+                    auto& v = m_vertices[i];
+                    print(MES::_log, "<RHI_Renderer> 顶点" + std::to_string(i) + 
+                          ": pos=(" + std::to_string(v.x) + "," + std::to_string(v.y) + 
+                          ") uv=(" + std::to_string(v.u) + "," + std::to_string(v.v) + 
+                          ") color=(" + std::to_string(v.r) + "," + std::to_string(v.g) + 
+                          "," + std::to_string(v.b) + "," + std::to_string(v.a) + ")");
                 }
-                
-                // 调试：输出前几个索引
-                if (!m_indices.empty()) {
-                    std::string indices_str;
-                    for (size_t i = 0; i < std::min(m_indices.size(), size_t(6)); ++i) {
-                        indices_str += std::to_string(m_indices[i]) + " ";
-                    }
-                    print(MES::_inf, "<RHI_Renderer> 索引: " + indices_str);
+            }
+            
+            // 调试：输出前几个索引（每次调用）
+            if (!m_indices.empty()) {
+                std::string indices_str;
+                for (size_t i = 0; i < std::min(m_indices.size(), size_t(6)); ++i) {
+                    indices_str += std::to_string(m_indices[i]) + " ";
                 }
+                print(MES::_log, "<RHI_Renderer> 索引: " + indices_str);
             }
             cmdbuf->bind_vertex_buffer(0, *vbuf, 0, sizeof(rhi_ui_vertex));
             cmdbuf->bind_index_buffer(*ibuf, 0, rhi::index_type::uint32);
