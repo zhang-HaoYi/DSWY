@@ -553,6 +553,16 @@ namespace ui {
                 // 否则整体上飘约一个 ascent（文本飘到控件外）。
                 int x = p.x;
                 int y = p.y + font->get_ascent();
+                
+                // DX12 模式下输出文本基线信息（仅首次）
+                if (m_rhi_only_mode) {
+                    static bool logged = false;
+                    if (!logged) {
+                        print(MES::_inf, "<RHI_Renderer> DX12 文本基线: y=" + 
+                              std::to_string(y) + " ascent=" + std::to_string(font->get_ascent()));
+                        logged = true;
+                    }
+                }
 
                 size_t index = 0;
                 while (index < text.length()) {
