@@ -1739,7 +1739,17 @@ namespace ui {
             rhi::texture* cur_tex = nullptr;
             if (m_dx_current_tex != nullptr) {
                 auto it = m_dx_tex_registry.find(m_dx_current_tex);
-                if (it != m_dx_tex_registry.end()) cur_tex = it->second;
+                if (it != m_dx_tex_registry.end()) {
+                    // 验证句柄是否仍然有效
+                    rhi::texture* tex = it->second;
+                    if (tex && tex->get_native_handle() == m_dx_current_tex) {
+                        cur_tex = tex;
+                    } else {
+                        // 句柄已失效，从注册表中移除
+                        m_dx_tex_registry.erase(it);
+                        print(MES::_war, "<RHI_Renderer> 纹理句柄已失效，从注册表中移除");
+                    }
+                }
             }
             if (!cur_tex) cur_tex = m_dx_white_tex.get();
 
