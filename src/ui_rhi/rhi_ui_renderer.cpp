@@ -1366,9 +1366,14 @@ namespace ui {
     }
 
     void rhi_ui_renderer::apply_scissor(const rect& r) {
-        // RHI-only（DX12）：裁剪延后到下一迭代（DX 需在命令列表内 RSSetScissorRects，
-        // 且本批可能已提交）；此处仅维护栈供上层读取，不触碰 GL。
-        if (m_rhi_only_mode) return;
+        if (m_rhi_only_mode) {
+            // DX12 模式：通过 RHI 命令缓冲区设置裁剪矩形
+            if (m_rhi_res.command_buffer) {
+                m_rhi_res.command_buffer->set_scissor(r.x, r.y, r.width, r.height);
+            }
+            return;
+        }
+        // OpenGL 模式
         glEnable(GL_SCISSOR_TEST);
         glScissor(static_cast<GLint>(r.x), 
                  static_cast<GLint>(m_current_height - r.y - r.height),
