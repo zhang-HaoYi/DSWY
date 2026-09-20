@@ -1667,6 +1667,9 @@ namespace ui {
             if (vdata) {
                 std::memcpy(vdata, m_vertices.data(), vertex_bytes);
                 vbuf->unmap();
+                print(MES::_log, "<RHI_Renderer> 顶点缓冲区映射成功, 大小=" + std::to_string(vertex_bytes));
+            } else {
+                print(MES::_war, "<RHI_Renderer> 顶点缓冲区映射失败!");
             }
 
             void* idata = ibuf->map();
