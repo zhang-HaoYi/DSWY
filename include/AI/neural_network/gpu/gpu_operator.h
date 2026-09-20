@@ -50,16 +50,16 @@ public:
     // ⇒ 消费方可将**失败分支**留下的 `gpu_output_cache_` 视为**未定义**
     //   （本实现的入口失效使它实际恒为空张量，但契约只承诺「不得读」）。
     // 为什么必须在入口失效：本函数有 **5 个失败出口**（`!gpu_enabled()` / allocate 失败 /
-    // upload 失败 / 无输入数据 / `forward_gpu_impl` 失败），而 y 只在成功分支 `:85` 写 ⇒
+    // upload 失败 / 无输入数据 / `forward_gpu_impl` 失败），而 y 只在成功分支末尾的 `gpu_output_cache_ = out.value()`（`7b0ef389` 时点 `:102`）写 ⇒
     // 出口逐一打补丁既易漏又不可证（且只覆盖本基类的调用者，不覆盖绕过本函数的前向）；
     // 入口一处失效用一个动作覆盖全部 5 个出口。
     // 成功路径随后**覆写** y ⇒ 对本轮成功的调用**零副作用**；旧 y 缓冲的释放时点由
     // 「下一次成功赋值」提前到「本次入口」，批处理链对该 buffer 的保活由
     // `compute_shader.h` 的 `bound_storage_buffer_owners_` 强引用负责，与本缓存无关。
-    // ⚠️ **不经本函数的路径不受此约束**：`MaxPoolOperator::forward()`（纯 CPU 前向）、
-    // `C2fOperator::forward_device` 的 `!want_gpu` 早退、`ConvBnSiLUOperator` 训练态子链委托
-    // 都不调用 `run_gpu_forward` ⇒ 它们仍可能在本缓存里留下**上一轮**的 y
-    //（这些实例当前无人读 y，但**不要**据此假定「非空 ⇒ 本轮产出」在**所有**入口都成立）。
+    // ⚠️ **不经本函数的前向不受此不变量保证**（勿据「y 非空」假定「本轮产出」处处成立）：
+    // ① `MaxPoolOperator::forward()`（纯 CPU 前向，SPPF 的 CPU 链直接调它）**已实测**可留下**上一轮**的 y；
+    // ② `C2fOperator::forward_device` 的 `!want_gpu` 早退、③ `ConvBnSiLUOperator` 训练态子链委托
+    // 则**从不调用** `run_gpu_forward` ⇒ 其本缓存不由本函数写入（② 实例 y 恒空；**不受保证**，非「必留陈旧 y」）。
     mylib::result<GpuTensor> run_gpu_forward(const ComputeInput& in) {
         gpu_output_cache_ = GpuTensor();   // 入口失效：失败分支的 y ⇒ 未定义（见上方契约）
         if (!gpu_enabled()) {
