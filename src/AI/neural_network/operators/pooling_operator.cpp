@@ -46,8 +46,8 @@ bool extract_spatial_shape(const Tensor& t, size_t& h_out, size_t& w_out) {
 // `MaxPoolOperator::forward_device` 的既有供源只有两条：本轮 CPU 输入（`in.has_cpu()` →
 // `extract_spatial_shape(in.cpu, ...)`）与 **自身上一轮** 的 `gpu_input_cache_`
 //（`gpu_input_cache_.shape()`）。后者是**上一轮**的产物：`gpu_input_cache_` 由
-// `GpuOperator::run_gpu_forward`（`gpu_operator.h:78`）在调用 `forward_gpu_impl`
-//（`:81`）**之前**才写入，冷实例首次调用时它还是空的 ⇒ 在「GPU→GPU 链、无 CPU 镜像」
+// `GpuOperator::run_gpu_forward`（`gpu_operator.h:78`，`72f1faea` 时点；现为 `:95`）在调用 `forward_gpu_impl`
+//（`:81`，`72f1faea` 时点；现为 `:98`）**之前**才写入，冷实例首次调用时它还是空的 ⇒ 在「GPU→GPU 链、无 CPU 镜像」
 //（`ComputeInput::from_gpu`，SPPF/ 复合算子的分支链）上，H/W 恒为 0。
 // 而 `forward_gpu_impl(const GpuTensor& input)` 收到的 `input` **就是本轮输入张量**，
 // 且本仓 GPU 链上的产生方都会写 shape（`conv2d_operator.cpp` 的 `out.set_shape(...)`、
@@ -911,7 +911,7 @@ mylib::result<gpu::ComputeOutput> MaxPoolOperator::forward_device(
     //      不依赖基类契约（基类由 8 个算子共用、语义可能再变）；
     //      ③ 本段文字是可复现缺陷（`maxpool_same_cardinality_stale_output_cache_backward_fails_loudly`）
     //      的取证记录，删除会让用例的「为什么需要它」失去就近解释。
-    //      两者的分工：基类负责「所有经 `run_gpu_forward` 的失败出口」，本处负责「本函数自己的非 GPU 出口」。〕
+    //      定位改述（质量门 M-1 修正）：这三处出口**全部位于** `run_gpu_forward` **之后** ⇒ 在基类入口失效之下**均已无用**；保留仅作**纵深防御**（覆盖将来在 `run_gpu_forward` **之前**早退的新出口），**不得据此为新出口再添副本**。〕
     gpu_output_cache_ = gpu::GpuTensor();
     return mylib::result<gpu::ComputeOutput>::success(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
@@ -1008,9 +1008,9 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
     //    「驻留输出缓存同源守卫」（`gpu_output_cache_.element_count() != bc*oh*ow`）两条内联 if。
     //    两条均已并入 `check_maxpool_backward_residency` 的 ③ / ④，**断言与错误码一字未改**。〕
     // ── 驻留输出缓存「同源」守卫（P3-R / B，**防护性 guard-only**）──
-    // 机理（**推理链，未在生产链上复现**）：`GpuOperator::run_gpu_forward`（`gpu_operator.h:78`）
-    // **先**写 `gpu_input_cache_ = gpu_in`、**后**在 `:81` 调 `forward_gpu_impl`；而
-    // `gpu_output_cache_` **只在成功分支**（`:85`）写，失败既不清也不置空
+    // 机理（**推理链，未在生产链上复现**）：`GpuOperator::run_gpu_forward`（`gpu_operator.h:78`，`72f1faea` 时点；现为 `:95`）
+    // **先**写 `gpu_input_cache_ = gpu_in`、**后**在 `:81`（`72f1faea` 时点；现为 `:98`）调 `forward_gpu_impl`；而
+    // `gpu_output_cache_` **只在成功分支**（`:85`，`72f1faea` 时点；现为 `:102`）写，失败既不清也不置空
     // ⇒「本实例曾成功过一次、本次 GPU 前向失败」时缓存对 =（**本轮新鲜 x**，**上轮陈旧 y**）。
     // 反向核按 `x[in_idx] == y[out_idx]` 用 y 定位窗口最大值 ⇒ 陈旧 y 与新鲜 x 几乎不相等
     // ⇒ **一次原子加都不执行 ⇒ 返回 success 而 dX 全零**；若陈旧 y 元素数小于 `bc*oh*ow`，
@@ -1052,7 +1052,7 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
     //   `backward_gpu_impl` 现在调**同一个助手**）；判据、错误码（`unavailable`）与消息原文均未改。
     //   同时**任务 B** 把 `gpu_output_cache_` 的失效点搬回了**所有者**
     //   （`GpuOperator::run_gpu_forward` 入口无条件失效，见 `gpu_operator.h` 的契约注释）⇒
-    //   本段原文第 3-4 行「`gpu_output_cache_` **只在成功分支**（`:85`）写，**失败既不清也不置空**」
+    //   本段原文第 3-4 行「`gpu_output_cache_` **只在成功分支**（`:85`）写，**失败既不清也不置空**」（该 `:85` 为原文所引，`72f1faea` 时点；现为 `:102`）
     //   **自本轮起为假**（失败分支的 y 现在恒为空张量，「本轮新鲜 x + 上轮陈旧 y」这一缓存对
     //   在基类层面已被排除）。原文保留以存史；判据 ④ 本身**继续保留**作为纵深防御，因为
     //   **绕过 `run_gpu_forward`** 的前向路径（如 `MaxPoolOperator::forward()` 这条纯 CPU 口 ——
@@ -1488,7 +1488,7 @@ mylib::result<gpu::GpuTensor> AvgPoolOperator::backward_gpu_tensor(
     // 上面那条「缺前向 GPU 输入缓存」**保留**：它是**本入口专有前提**（dX 的分配依据是
     // `gpu_input_cache_.element_count()`），助手刻意不含它（旧通道不绑 x）⇒ 不是双份判据。
     // ⚠️ 相对顺序与内联版一致：① 缺缓存 → ② 几何 → ③ dy 与几何自洽。
-    // ⚠️ 调用点必须在 `bc` 的除法之前（助手 ② 是整数除零的入口守卫）。
+    // ⚠️ 调用点必须在 `bc` 的除法之前（助手的**几何**守卫（= 上方〔任务 A〕补正段所列 ①）是整数除零的入口守卫）。
     if (auto g = check_avgpool_backward_residency(
             gpu_input_cache_, gpu_in_h_, gpu_in_w_, out_h_, out_w_, n);
         !g.ok()) {
