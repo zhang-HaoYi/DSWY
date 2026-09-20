@@ -80,6 +80,50 @@
 
 - **LLM 后端惰性构建**（`examples/灵枢/src/llm_chat_service.{h,cpp}` + `src/app.cpp`）：`init()` 不再创建 client；新增 `ensure_client()`——仅当 `send_message` 触发且（client 未构建 或 当前模型与上次构建模型不一致）时才 `create_llm_client` 重建（`built_model_` 记录构建时模型）；`reconfigure` 仅更新配置并置空 `built_model_`，不立即重建；`app.cpp` 移除初始化失败回退 stub 的逻辑，对话服务始终使用真实 `llm_chat_service`（其余视图服务仍为 stub）
 
+### 🐛 修复 GL 绑定镜像隐式路径脱节（P5 实现 `c2fc3ec2`）
+
+> 六笔：实现 + 探针用例 `c2fc3ec2`；规格门修复轮（纯注释）`248d5875`；质量门修复轮（纯注释 + 测试自描述）`1a69b126`；台账 `f10ad3e8`、`3838dd99`、`5159b80d`。
+> 计划台账见 `docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md` 的「P5 实施实况」与两轮修复轮实况。**版本节由用户发布时决定**（本节归入 `[Unreleased]`）。
+
+- **问题（潜伏）**：`include/rhi/opengl/gl_bind_state.h` 自述的不变式「所有经由本后端发出的绑定都登记到镜像」被**两条不经 `gl_bind_cached` 的隐式绑定路径**违反 ——
+  `gl_texture` 构造函数与 `gl_texture::upload_data` 在**当前活跃纹理单元**上裸绑、又裸解绑为 0，却都不登记镜像 ⇒ 镜像停留在旧句柄
+  ⇒ 后继对同一 `(kind, target, 该单元)` 的 `gl_bind_cached` **误判命中而跳过 `glBindTexture`** ⇒ 该绑定点实际为空、全程仍报 success（静默错值）。
+  ⚠️ **口径**：本项只证明机制**可达**（4 条探针是**构造场景**），**未找到**该脱节在生产链上实际造成错值的证据 ⇒ 一律按「**潜伏**」陈述，
+  **不得**读作「定位到真实生产事故」。
+- **修法**（只改 GL 后端内部头；公共接口头 `descriptor_set.h` / `resources.h` / `rhi.h` 零改动）：
+  - `gl_bind_state.h`：新增 `gl_bind_key`（拼键唯一入口，`gl_bind_cached` 一并改用该式子）、`gl_bind_state_set`（直接写条目）、
+    `gl_bind_state_erase_key`（按键擦除单条目）、`gl_current_texture_unit`（读 `GL_ACTIVE_TEXTURE`）；并补规则③说明。
+  - `gl_resources.h`：构造函数与 `upload_data` 在**「绑」端** `gl_bind_state_erase_key`、**「解绑」端** `gl_bind_state_set(…, 0)`。
+    **两端都做**的理由：两端之间存在抛异常点（`to_gl_internal_format` / `to_gl_format` / `to_gl_type`）—— 只做解绑端则异常路径下镜像保留旧句柄。
+    **绑端取「擦除」而非写本对象句柄**：镜像无「上下文」维度（进程级单例），写入会把一个**上下文本地**的 GLuint 名字发布进共享 key 空间；
+    擦除语义 = 「该绑定点状态未知」⇒ 后继 `gl_bind_cached` 必然未命中。
+    **不用 `reset_gl_bind_state()`**：该路径处在 UI 建纹理/上传贴图**热路径**（`glyph_atlas::flush_to_gpu`、`rhi_ui_renderer::create_texture`）上，
+    全量失效属无必要的性能退化 ⇒ 只修正 `(texture, target, 当前单元)` 单条目（代价 = 每条路径一次 `glGetIntegerv`）。
+  - `gl_texture::unbind` / `gl_sampler::unbind` 登记未绑定（handle 0）：**预防性**（两者**全仓零生产调用者**，非缺陷修复）⇒ 不得据此宣称曾发生错值。
+  - **方向安全论证**：镜像值取 `0`（或「无条目」）只会让 `gl_bind_cached` **未命中**而多执行一次真 bind；本轮新增的任何写入**都不产生新的「跳过 bind」路径**。
+- **定位与范围口径（重测后修正原登记）**：计划台账登记时点（`f69eb13b`）所记的「**8 处**绕过路径」，经本轮重测实为 **1 处活跃**（`gl_texture` 构造函数；
+  `upload_data` 为同类活路径），其余为**零生产调用者**（`readback_pixels` / `generate_mipmaps` / `gl_command.h` 的 `copy_buffer_to_texture` /
+  `gl_multi_gpu.h` 的两个 `bind_*`，均**未动**）或**结构安全**（4 个 `bind`/`unbind` 活调用点实测均在 `gl_bind_cached` **之后** ⇒ `bind()` 未改）；
+  另 `gl_resources.h` 里 `gl_buffer` 的 **7 组 `glBindBuffer`** 经 Khronos refpage 核实属**非索引**绑定点
+  （`GL_UNIFORM_BUFFER` / `GL_SHADER_STORAGE_BUFFER` 等「do not directly affect」其 state）⇒ **与镜像无关，未动**。⇒ **不得**写成「修了 8 处」。
+- **新增探针测试**：`tests/rhi/test_gl_bind_state.cpp`（真实 GL 上下文 + 真实 `gl_device` 夹具；4 条用例，真值一律取 `glGetIntegerv`），
+  目标 `test_gl_bind_state`（注册于 `tests/rhi/CMakeLists.txt`；须自行定义 `USE_GLFW` —— 该定义在 `mylib_rhi_opengl` 是 `PRIVATE`、不传递给消费者，
+  否则 `gl_context::initialize()` 编的是「GLFW 未启用」分支，4 条用例恒**真空跑 PASS**）。
+  **三态**：未修（先只加用例、实现未改）`PASSED 0 / FAILED 4` → 修后 `PASSED 4` → 反例（`#if 0` 停用两个写入助手）**恰好 4 条探针变红**、其余不动；逐字节还原后复跑回绿。
+- **验证（编排者实测；真机 AMD Radeon(TM) 610M / GL 4.6；MSVC x64 Release；判据只看 stdout 计数）**：`test_gl_bind_state` **4/4**、
+  `test_all_gpu --opengl` **16/16**、`test_gpu_c2f` **22/22**（`loss 轨迹 max_diff = 1.49012e-08`，**逐位未移动**）、
+  `test_gpu_pooling_backward` **24/24**、`test_gpu_backward_tensor` **18/18**、`test_gpu_pooling` **4/4**；
+  `tests/rhi/` 其余目标：GL 侧全部用例 PASSED（exit 0）、`test_dx12_buffer_pool` 4/4、`test_command_queue_triple` 3/3。
+  同批 `test_gl_command_batch` 为 **6 PASSED / 1 FAILED**（红 = 池复用**地址身份**断言 `batch_release_reacquire`），经
+  「反例态与修复态同为 6/7」+「该用例不构造任何纹理 ⇒ 本轮新增逻辑对其不可达」判定为**既有、与本轮无关**。
+  `tests/rhi/test_rhi_dx12` 为 **4 PASSED / 2 FAILED**（`vector_add` / `grayscale_conversion`，DX12 侧**既有**问题；本轮对 DX12 零触碰）。
+- **未跑（据实登记，不得写成已跑）**：`test_gpu_cpu_benchmark`（及 DX12 孪生 —— C2f/训练基线目标，与本轮纹理路径无交集）、
+  `tests/ui/test_window_ui`（首轮批量运行超时未返回）、`tests/ui/test_window_ui_declarative` 与 `tests/ui/test_html_semantic`（均为**既有** Release 链接失败）、
+  `tests/ui/test_theme_animation`（台账既有「窗口动画 crash」）。
+- **未修（登记）**：`gl_texture::bind(unit)` 自身仍不登记镜像（现状依赖其两个调用点「先 `gl_bind_cached` 后 `bind`」的顺序 —— 将来新增调用点必须复用该顺序，否则同族脱节复发）；
+  镜像仍**无 context epoch**（`g_gl_bind_state` 是进程级单例，多上下文并发互相污染）；「**登记而未曾绑**」的反向缺口（`gl_descriptor_set.h`，只登记不修）；
+  3 处 GL 上下文创建点补 `reset_gl_bind_state()` 属层次耦合（窗口层将反向依赖 `gl_bind_state.h`）⇒ 待另裁。
+
 ---
 
 ## [1.14.34] - 2026-09-18
@@ -109,7 +153,8 @@
 **B. P3 修复轮（`6510b342`，质量门复审后）**
 
 - **B（Important-1，guard-only）MaxPool 反向补「驻留输出缓存同源」守卫**：
-  `gpu_operator.h:78` **先**写 `gpu_input_cache_`、`:81` 才调 `forward_gpu_impl`，而 `gpu_output_cache_`
+  `gpu_operator.h` 的 `run_gpu_forward()` 里 `:78` **先**写 `gpu_input_cache_`、`:81` 才调 `forward_gpu_impl`
+  （**时点 `6510b342`**；**时点 `86655b41`** 实测该两行现为 `:95`/`:98` —— 本行两处行号一律按「符号式 `run_gpu_forward()` + 带时点」读），而 `gpu_output_cache_`
   **只在成功分支**写、失败既不清也不置空 ⇒「曾成功过一次 + 本次 GPU 前向失败」时缓存对不同源 ⇒
   反向核用**陈旧 y** 定位 argmax ⇒ 一次原子加都不执行 ⇒ 返回 success 而 dX 全零（陈旧 y 更小时还会越界读），
   而 `dag_trainer` 会把 success 的结果当权威值写回并 `continue`。修法：新增
