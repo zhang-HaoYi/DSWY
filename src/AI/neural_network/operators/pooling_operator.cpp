@@ -911,7 +911,7 @@ mylib::result<gpu::ComputeOutput> MaxPoolOperator::forward_device(
     //      不依赖基类契约（基类由 8 个算子共用、语义可能再变）；
     //      ③ 本段文字是可复现缺陷（`maxpool_same_cardinality_stale_output_cache_backward_fails_loudly`）
     //      的取证记录，删除会让用例的「为什么需要它」失去就近解释。
-    //      定位改述（质量门 M-1 修正）：这三处出口**全部位于** `run_gpu_forward` **之后** ⇒ 在基类入口失效之下**均已无用**；保留仅作**纵深防御**（覆盖将来在 `run_gpu_forward` **之前**早退的新出口），**不得据此为新出口再添副本**。〕
+    //      定位改述（质量门 M-1 修正）：这三处出口**全部位于** `run_gpu_forward` **之后** ⇒ 在基类入口失效之下**均已无用**；保留仅作**纵深防御**（仅覆盖「基类入口失效被移除/弱化」这一退化情形；**不含**将来在 `run_gpu_forward` **之前**早退的新出口 —— 那种出口须在**其自身**处清 y），**不得据此为新出口再添副本**。〕
     gpu_output_cache_ = gpu::GpuTensor();
     return mylib::result<gpu::ComputeOutput>::success(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
