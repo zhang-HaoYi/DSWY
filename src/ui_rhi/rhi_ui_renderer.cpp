@@ -1795,6 +1795,9 @@ namespace ui {
                                                    dx_tex->get_state(), sr_state);
                     dx_tex->set_state(sr_state);
                 }
+                print(MES::_log, "<RHI_Renderer> 绑定纹理: " +
+                      std::to_string(reinterpret_cast<uintptr_t>(dx_tex->get_resource())) +
+                      " 是白纹理=" + std::to_string(static_cast<int>(cur_tex == m_dx_white_tex.get())));
                 cmdbuf->bind_graphics_texture(0, dx_tex);
             } else {
                 print(MES::_war, "<RHI_Renderer> DX 批次纹理不可用，回退白纹理");
