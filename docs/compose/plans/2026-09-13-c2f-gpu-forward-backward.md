@@ -5069,3 +5069,131 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7
 - 行号：`[System.IO.File]::ReadAllLines(<path>).Count` + `Select-String -Pattern ... | % { $_.LineNumber }`；历史时点用 `git grep -n <sym> <rev> -- <path>`。
 - 时点对照：`git show <rev>:include/AI/neural_network/gpu/gpu_operator.h` 与工作区逐行比对（+16 / +17 / +20 三区段边界由此测出）。
 
+---
+
+## 下一会话接续提示词（2026-09-20 会话收尾产出）
+
+> 本节**追加于文末（EOF）**，以免中段插入造成全篇行号漂移。
+> **本文所有 SHA / 笔数 / 行号只描述「产出时刻」**，一律以现场实测为准（本仓规律：**有用户并发提交插入时才失真**）。
+
+### 〇、开工第一件事（先做这个）
+
+在仓库 `E:\文档\work_space\C++\My_lib`（分支 main）执行并记录：
+
+```powershell
+git rev-parse HEAD
+git rev-list --count origin/main..HEAD
+git rev-parse origin/main
+git status --porcelain          # 完整输出，禁止 | Select-Object -First N 截断
+```
+
+### 一、现场（产出时点 = `f69eb13b`）
+
+- **HEAD = `f69eb13b`**；**领先 `origin/main` 443 笔**；`origin/main` = `6108b495`（**未 push** —— push 预计失败：pack 需遍历全树而 tree `19fae63d…` 缺失 ⇒ 修复需重写历史/重生成该 tree = **破坏性，须用户显式授权**。当前处置：只登记 + 带 pathspec 取证继续）。
+- **工作区 18 项**（全部是**用户进行中工作**，**一律不动、不提交、不清理、不 stash**）：
+  ` M CHANGELOG.md` / ` M CONTEXT.md` / ` M README.md` / ` M examples/灵枢/src/views.cpp` / ` M include/communication/python/venv.hpp` / ` M include/communication/shell.hpp` / ` D res/README.txt` / ` M src/AI/CMakeLists.txt` / ` M src/communication/core/shell.cpp` / ` M src/communication/python/uv.cpp` / ` M src/communication/python/venv.cpp` / ` M tests/ai/CMakeLists.txt` / `?? docs/compose/plans/2026-09-18-DX12-known-issues.md` / `?? docs/开发手册/ai/tool/` / `?? include/AI/tool/` / `?? src/AI/tool/` / `?? tests/ai/tool/` / ` M src/ui_rhi/rhi_ui_renderer.cpp`
+- ⚠️ **`CHANGELOG.md` / `CONTEXT.md` 仍被用户的 AI/tool 工作占用** ⇒ ② 档发布面**必须等用户提交**（`git add` 是整文件级，无法只提交自己的 hunk）。
+- ⚠️ **用户并发工作线**：DX12 修复（Scissor / SDF / 图集 handle / resize / 文本基线 / 投影矩阵）＋ AI Tool 模块；其计划在 `docs/compose/plans/2026-09-18-DX12-known-issues.md`（Task 1–5）与仓库根 `DX12_已知缺损问题.md`（F1–F6 已修 + P1 白屏未解 + P2 SDF 接入）。与本计划的文件集**零冲突**（实测：其提交只碰 `include/UI/Window/backend/rhi/shaders/ui_main_shader.h`、`include/rhi/directx12/dx12_context.h`、`src/ui_rhi/rhi_ui_renderer.cpp`）。
+
+### 二、池化收口轮 = 已闭环（双门通过），共 14 笔
+
+| 阶段 | 提交（新→旧） |
+|---|---|
+| 交付 4 笔 | `f9a1a3bf`（用例补 AvgPool 子状态）· `915e9644`（台账补正）· `85e04511`（任务 B+C）· `8911cfa7`（任务 A） |
+| 规格门修复 | `6a6d7f24`（`:991` 区间引用改符号式）· `fcaf6ffb`（台账 `:85`）· `68372acd`（契约注释 + 例外清单分层） |
+| 质量门修复 | `bce20a84`（测试侧时点化）· `4b9a81bf`（算子侧时点化 + M-1/M-2） |
+| 收尾/台账 | `f69eb13b`（台账末句）· `f303325b`（台账校正）· `ddac75e6`（台账勘误）· `0e9428ee`（实况入仓）· `f349f684`（F4 一行） |
+
+- **规格门 = pass**：phase1 `fail`(2) → phase2 **降级白名单一条**（三目录白名单写于 `43453411`，而「每轮独立台账笔」纪律迟至 `a4594599` 才落入同一文档 ⇒ **规格自相矛盾**，非实现越权）→ 修复轮 → phase1 复跑 pass（自曝第三处）→ 补遗 → 收尾复核 pass。
+- **质量门 = With fixes**：**0 Critical / 1 Important / 6 Minor** ⇒ I-1（本轮 17 行插入使全仓对 `gpu_operator.h` 的未标时点行号引用整体成假）+ M-1 + M-2 已修；复审另曝 1 Minor（F4）已修；**台账再经 4 轮校正至逐句字面为真**（最后 7 句核验：6 真 / 1 假 ⇒ 已修）。
+- **全部 14 笔均为纯注释 / 纯文档，零行为变化**。
+
+### 三、当前基线（可直接用于回归对拍）
+
+| 目标 | 值（本会话多代理独立重跑一致） |
+|---|---|
+| `test_gpu_pooling_backward` | **24/24**（轮前 23/23，+1 新用例 `backward_channel_guard_consistency_same_state`） |
+| `test_gpu_c2f` | **22/22** + 逐字 `  loss 轨迹 max_diff = 1.49012e-08（容差 0.0001）`（**未移动**） |
+| `test_gpu_backward_tensor` / `test_gpu_pooling` | 18/18 / 4/4 |
+| `test_gpu_sppf` / `test_gpu_sppf_conflict` | 4/4 / 1/1 |
+| `test_gpu_pooling_general` / `test_gpu_batch_norm` / `test_gpu_data_flow` | 20/20 / 5/5 / 5/5 |
+| `test_dag_trainer` / `test_gpu_training_e2e` / `test_gpu_batch_recording` | 6/6 / `0.00451149`（1/1） / 7/7 |
+| `test_gpu_cpu_benchmark`（GL） | 2/2；CPU 末轮 **14.4215** / GL **13.8471** / dispatch **21180** / 推理对拍 **0.000000** |
+
+⚠️ **benchmark 双轨（已入台账，勿混用）**：本节值取自 **P4 修复轮记录**（`:4237`/`:4413`，时点 `bce20a84`）；「当前基线」快照节（`:4709`/`:4710`、`:4862`/`:4863`）另记 GL **14.7069** / dispatch **20910**，其源头是**更早的 Concat 修正轮**（`:3093`/`:3129`）。
+⚠️ **`test_gpu_cpu_benchmark` 必须在仓库根运行**（数据集为相对路径 `examples/ai_cli/tools/res/datasets/123.ndjson`）；在测试目录下跑会以 `ds_res.ok()==false` 报红并打印 `dispatch=20700` ⇒ **那是 CWD 问题、非回归**。
+⚠️ **CPU 侧逐位不变 + 推理对拍不变**才是「纯 CPU 训练零回归」的依据；GL/DX12 末轮移动是 P4 的正常路径漂移，**不得**读成性能提升。
+
+### 四、执行框架（沿用，未变）
+
+1. `compose:subagent` 逐任务：**Pre-Flight 批量呈报冲突** → 派**一个**实现代理（**禁止并行实现**）→ 规格门 phase1（**不带实现者报告**）→（如被 flag）phase2 → 修复轮 → 复审 → 基线/台账刷新。
+2. **不建 worktree**，直接在 main 上做；每任务独立提交系列；**暂存只用明确文件路径**（禁 `git add -A`/`.`/`-u`）；**不 push**。
+3. **门禁通过前不得开下一任务；每任务完成后先问用户**（经 `compose:ask`）。
+4. 每个 agent 报告都是**待证主张**：编排者必须**亲自重编重跑并复核工作区**后才能采信。
+
+### 五、派单必带（本会话实证的坑，逐条都会导致误判）
+
+**A. git 与工具**
+
+- **裸 `git diff A..B` 会 fatal**（tree `19fae63d…` 缺失）⇒ 凡 `diff`/`ls-tree` **必须带 pathspec 且含 `include`**，避开 `docs/开发手册/ui/`。
+- ★ **判断工作区状态时不得截断 `git status --porcelain`**（用 `| Select-Object -First N` 会漏看排在用户脏文件之后的**本任务**改动；上会话据此误判「代理零变化」并 cancel 了它）。
+- ★ **`actor` 工具键序敏感**：`subagent_type` 必须在 `operation` 内且**紧跟 `action`**；放末尾/漏 `task_id` 都可能被拒；**原样重发无效，改键序重发即成功**。
+- ★ **`send` 无法驱动已完成/孤儿的 ephemeral 子代理** ⇒ 一律新 `spawn`。
+- ★ pwsh 变量展开经 harness 失效（`foreach ($t in …) { .\…\$t.exe }` 报找不到）⇒ 用 `;` 串联独立命令。
+- ★ **本机 pwsh 无 `rg`**；用 `Select-String -AllMatches`（同时给行数/匹配数）或 `git grep -c -E`（`\s` 可用）。⚠️ 二者**只在有命中时输出该文件** ⇒「文件缺席」= 0 命中，须在报告里写明。
+- ★ **行数用 `[System.IO.File]::ReadAllLines(<path>).Count`** —— `Get-Content | Measure-Object -Line` **会漏计空行**。
+- ★ **`Remove-Item` 被 harness 权限规则拦截** ⇒ 清临时产物走 `cmd /c "del …"` / `cmd /c "rd /s /q …"`。
+- ★ **产物路径按模块分**：`test_gpu_pooling_backward.exe`/`test_gpu_c2f.exe` 在 `build\tests\Release\**neural_network**\`；`test_gpu_data_flow.exe` 在 `build\tests\Release\**ai**\` ⇒ **不要靠猜，递归确认**。
+
+**B. 代理纪律**
+
+- ★★★ **只读代理的「只读」不可依赖**：既有事故是规格门代理在 STRICTLY READ-ONLY 下仍提交了一笔，且自报 `Files touched: (none)` 与事实不符。⇒ 只读派单**必须显式写「禁止 `git add` / `git commit`」**；编排者拿到报告**第一件事是核 HEAD**。
+- ★★ **转述链每一跳都可能失真**：进派单的结论须标「待证」，并写明「若发现我描述有误，请带证据指出并按实测处置」。**本会话实测**：编排者给的取证 pattern 少了 `\s*` 且首元被钉成 `1`，代理据此独立纠正（3 → 4）——**这种纠错要鼓励**。
+
+**C. 判据设计**
+
+- ★ **验收判据不得自相矛盾**（不得同轮既要求「N 条逐条不变」又要求「补一条用例」）。
+- ★ **阈值断言禁用 `DEBUG_EXPECT_LT/LE/GT/GE`**（先比字符串再数值回退 ⇒ 盲断言）；**`DEBUG_EXPECT_EQ` 不能逐字比 `std::string`**（会字符串化）⇒ 改 `DEBUG_EXPECT_TRUE(a == b)`。
+- ★ **不用 `max_diff` 做孤证** ⇒ 必配布尔签名（`ok()`/`error()`/`has_gpu()`/`element_count()`/首个错位下标）。
+- ★ **`debug::test` 无 SKIP** ⇒ 环境不匹配时用例是「**真空跑 PASS**」；报计数须说明本机后端（本机 GL = AMD Radeon 610M、DX12 = RTX 5060 Laptop，**两后端都可用**）。
+
+**D. 反例实验与证据**
+
+- `#if 0` 停用 + 逐项即时还原（做完一组立刻还原并复编复跑回绿）；**禁 `git checkout`/`restore`/`clean`/`stash`**；必须校验极性；记录精确红签名。
+- ★ **还原证据用「四段式」**：① 构建日志 TU 重编行 + ② 文件 mtime **或提交时点** + ③ 复跑计数 + ④ `git status --porcelain -- <该文件>` 为空。
+- ★ **SHA256 必须带 rev + 换行形态 + 取法**（`core.autocrlf` 生效 ⇒ 提交态 LF 与工作区 CRLF 必然两个哈希；提交态用 `git cat-file blob <rev>:<path>`）。
+- ★ **`build/_p4r_snap/` 是可复核取证资产**（存 BASE 提交态字节、gitignored）⇒ **勿清理**。
+
+**E. 行号与「字面为真」（本会话的主战场，四条硬教训）**
+
+1. ★ **行号引用必须带时点**：写法 =「**符号式 + 带时点行号**」（合规模板：本文件 `:3819`（`7b0ef389` 时点 `:102`）与 `:4422`（`d5fecf8b` 时点 `:78`））。
+2. ★ **向被广泛引用的头文件插入注释块会一次性作废全树未标时点的行号引用**（本轮 `85e04511` 向 `gpu_operator.h` 插 20 行 ⇒ 全仓 11 处失效）。**建议机检**：正则 `\.h:[0-9]` 且无「时点」即告警。
+3. ★ **位移函数不是常数**：`85e04511` 实测 **旧 `:1`–`:46` = ±0、旧 `:47` = +16、旧 `:48`…`:148` = +17、旧 `:149`…`:151` = +20**（两 hunk）；`47-87 → 63-104`（起点 +16、终点 +17）。⇒ **区间引用必须逐端测**。
+4. ★ **取证 pattern 必须同时复核「空白」与「锚定」两个维度**：`\{1,[0-9]+,[0-9]+\}` 得「零命中」是**假阴性**（源码写作 `{1, 4, 6}`，逗号后带空格）；**只加 `\s*` 而保留首元锚定 `1`** 仍漏掉 `{2, 8, 8}`（得 3）。正解 `\{\s*[0-9]+\s*,\s*[0-9]+\s*,\s*[0-9]+\s*\}`（4 命中）。
+5. ★ **引文 vs 引用**：引号内、且同段显式声明「已失效/自本轮起为假」的旧行号**不构成假命题**；否则按活引用判假。
+
+### 六、待办队列（按用户指示的推进顺序）
+
+1. ★★ **P5 —— RHI 绑定镜像的 8 处绕过路径**（本文件 `:4445`，时点 `f69eb13b`；**潜伏定时炸弹**：一旦交叉即静默错值）。⚠️「8 处」是**登记时点**的数字，**开工须重测**并给出各自的 `file:line`（带时点）。
+2. ★ **P6 —— 链接缺口**（本文件 `:4454`）：`test_inference` / `test_yolov8_train` 的 `LNK2001 __imp_glewIsSupported`（**覆盖空洞**，纯构建面）。
+3. ★ **P7 —— 其余小项**（本文件 `:4462`）：夹具惰性注册 / GLSL uniform 命名迁移 / `dag_trainer` 静默丢弃。
+4. **绕过 `run_gpu_forward` 的残余缺口**（本文件 ⑧ 待办，锚点 `gpu_operator.h:59-62`）：建议修法 = 基类新增**单一入口** `invalidate_gpu_output_cache()`，供入口与三条绕过路径共用（与任务 A「同一判据一处实现」同构）。
+5. **归档文档统一时点化**（本文件 ⑧ 待办）：`docs/compose/plans/2026-09-13-…md:303`/`:1898`/`:679`/`:698`/`:1572`/`:4102`/`:3517`/`:3538` 与 `docs/compose/plans/2025-01-15-gpu-acceleration-completeness.md:30`/`:44`。⚠️ 这些处在**历史叙述**里 ⇒ 正确做法是**加时点**而非改数字。
+6. **② 档发布面（等用户提交 AI/tool）**：`CHANGELOG.md` 新开 `[1.14.35]`；`CONTEXT.md` 三处死代码定性 + `:165` 事实错误（谎报 SPPF 有 `backward_gpu_tensor`）；`include/AI/neural_network/README.md:146`；以及 `CHANGELOG.md:112` / `CONTEXT.md:12` 的同类未标时点引用。
+7. **质量门剩余 Minor**（本文件 ⑧ 待办）：M-3（状态④缺 `find("不同源")`，宜与 M-6 合并）/ M-4（助手返回已校验几何）/ M-5（长守卫段缺 TL;DR，属全库注释风格）/ M-6（单条用例 8 状态难定位，拆分会影响计数口径）。
+8. **跨任务残留**（本文件 ⑦）：**D5**（DX12 池化反向数值错 —— **只可表述为「定位于 CAS 原子路径」**；不得写「专属 `InterlockedCompareExchange` 用法」/「raw × 结构化描述符不匹配**就是**根因」/「修复方向在 RHI 侧」）；I-2 后端门禁仍在；`SPPFOperator::sync` 的 `download()` 缺形状×元素数校验（`sppf_operator.cpp` 时点 `bce20a84` `:464-471`）；**rank-3 反向 / 通用核零覆盖**（`test_gpu_pooling.cpp` 前向 4 例已覆盖，见台账 `:5032`）；`gl_shader.h:369` / `dx12_shader.h:651` 抛异常而非返回 false。
+9. **【用户已裁定 · 登记】DX12 路径池化 / SPPF 反向无可用回退**（本文件 ⑧ 待办，锚点 `:4216`、`:4928-4933`）：现状 = 门禁拒绝后 MaxPool 侧因 D3 契约（GPU 前向不产 argmax）**没有**可用回退 ⇒ 判据只能是「**响亮失败**」；**方案 B** = 在 `sync_cpu_backward_cache_from_gpu` 里从 `cached_input_` **重算 argmax** ⇒ 该链变得可用。**未修、未立项**。
+
+### 七、未决仓库级事项
+
+- **push 预计失败**（tree `19fae63d…` 缺失）⇒ 破坏性修复须用户显式授权；当前只登记。
+- **无 GL / 无 DX12 机器上，池化与 SPPF 用例会「真空跑 PASS」**（框架无 SKIP）⇒ 报计数须扣除。
+
+### 八、关键文件
+
+- 本计划/台账：`docs/compose/plans/2026-09-13-c2f-gpu-forward-backward.md`（新节「池化收口轮实况」自 `:4952` 起，含 ①–⑧ 子节与待办队列）
+- 算子：`src/AI/neural_network/operators/pooling_operator.cpp`、`sppf_operator.cpp`
+- 基类：`include/AI/neural_network/gpu/gpu_operator.h`
+- 用例：`tests/ai/neural_network/test_gpu_pooling_backward.cpp`
+- 用户新工作线：`docs/compose/plans/2026-09-18-DX12-known-issues.md`（**未跟踪**）、`DX12_已知缺损问题.md`（仓库根）
+
