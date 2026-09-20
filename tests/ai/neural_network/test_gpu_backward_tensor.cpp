@@ -372,7 +372,7 @@ static void check_avgpool_backward_gpu_tensor(compute::compute_context& ctx, con
     //    （MaxPool 在同一条链上是响亮失败，见 test_gpu_pooling_backward 的对应用例）。──
     // ⚠️ P3-R（A3）：这里**不断言** `sync_cpu_backward_cache_from_gpu()` 的返回值 ——
     // 该函数三条路径全部直接 `return true` 且忽略 `download_from_gpu` 的返回值
-    //（MaxPool/AvgPool 两处 override + `gpu_operator.h:99` 缺省实现）⇒ 断言恒真、无证据价值。
+    //（MaxPool/AvgPool 两处 override + `gpu_operator.h:99`（`72f1faea` 时点；现为 `:116`）缺省实现）⇒ 断言恒真、无证据价值。
     // 本调用只作为场景的一步保留；该步的**可观测效果**由紧随其后的 `backward()` 承担：
     // 若取回没生效，`backward()` 会在 `cached_input_.size() == 0` 门禁上返回 not_initialized
     //（下一行的 `DEBUG_EXPECT_TRUE(cpu_fb.ok())` 即为此断言）。

@@ -372,7 +372,7 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, maxpool_gpu_forward_cpu_backward_fail
     // 取回 CPU 输入缓存（这是 DAG 训练器「GPU 反向失败 → 回退 CPU 反向」的必经一步）。
     // ⚠️ P3-R（A3）：这里**不断言** `sync_cpu_backward_cache_from_gpu()` 的返回值 ——
     // 该函数三条路径全部直接 `return true`、且忽略 `download_from_gpu` 的返回值
-    //（`pooling_operator.cpp` MaxPool/AvgPool 两处 + `gpu_operator.h:99` 缺省实现）
+    //（`pooling_operator.cpp` MaxPool/AvgPool 两处 + `gpu_operator.h:99`（`72f1faea` 时点；现为 `:116`）缺省实现）
     // ⇒ `DEBUG_EXPECT_TRUE(...)` 是**恒真空断言**（无证据价值）。本调用只作为场景的一步保留，
     // 载重证据在紧随其后的 `backward()`（必须响亮失败）。
     op.sync_cpu_backward_cache_from_gpu();
@@ -427,7 +427,7 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_gpu_forward_cpu_backward_matc
 
     // ⚠️ P3-R（A3）：这里**同样不断言** `sync_cpu_backward_cache_from_gpu()` 的返回值 ——
     // 与 `:368-373` 及 `test_gpu_backward_tensor.cpp:373-379` 属同一类：该函数三条路径
-    //（MaxPool/AvgPool 两个 override + `gpu_operator.h:99` 缺省实现）**全部直接 `return true`**
+    //（MaxPool/AvgPool 两个 override + `gpu_operator.h:99`（`72f1faea` 时点；现为 `:116`）缺省实现）**全部直接 `return true`**
     // 且忽略 `download_from_gpu` 的返回值 ⇒ `DEBUG_EXPECT_TRUE(...)` 是**恒真空断言**（零证据价值）。
     // 本调用只作为场景的一步保留，载重证据在紧随其后的 `backward()`（须 `ok()` 且与 CPU 参考一致）。
     // 【P3 勘误轮 2026-09-18 · Important-3】该类断言实际共**三处**，`6510b342` 的 A3 只落地了 2/3
@@ -459,8 +459,8 @@ DEBUG_TEST_F(gpu_pooling_backward_fixture, avgpool_gpu_forward_cpu_backward_matc
 // P3-R / B：MaxPool 驻留缓存「不同源」时必须**响亮失败**
 //
 // 机理（**推理链，未在生产链上复现**；本用例手工构造该状态）：
-// `GpuOperator::run_gpu_forward`（`gpu_operator.h:78`）**先**写 `gpu_input_cache_ = gpu_in`、
-// **后**在 `:81` 调 `forward_gpu_impl`；而 `gpu_output_cache_` 只在**成功**分支 `:85` 写，
+// `GpuOperator::run_gpu_forward`（`gpu_operator.h:78`，`72f1faea` 时点；现为 `:95`）**先**写 `gpu_input_cache_ = gpu_in`、
+// **后**在 `:81`（`72f1faea` 时点；现为 `:98`）调 `forward_gpu_impl`；而 `gpu_output_cache_` 只在**成功**分支 `:85`（`72f1faea` 时点；现为 `:102`）写，
 // 失败既不清也不置空 ⇒「本实例曾成功过一次、本次 GPU 前向失败」时缓存对
 // =（**本轮新鲜 x**，**上轮陈旧 y**）。此时 MaxPool 反向核按 `x[in_idx] == y[out_idx]`
 // 定位（`y` 取自陈旧缓存）⇒ 一次原子加都不执行 ⇒ 返回 success 而 dX **全零**；
