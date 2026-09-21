@@ -36,6 +36,10 @@ struct OperatorConfig {
     std::string type;                           // 算子类型
     std::map<std::string, std::any> params;     // 结构/超参（如 in/out、kernel_size）
     std::string name;                           // 算子名称（可选）
+
+    // 可选：bias 初始值覆盖（默认 0.0f；YOLOv8 分类头应设为 -log((1-prior)/prior)，约 -4.595）
+    float bias_init_value = 0.0f;
+    bool has_bias_init = false;                 // 显式标记是否由调用方设置
 };
 
 // 算子基类（有状态可训练）
