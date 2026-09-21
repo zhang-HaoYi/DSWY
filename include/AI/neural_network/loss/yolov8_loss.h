@@ -59,6 +59,8 @@ private:
     float cls_weight_ = 0.5f;
     float dfl_weight_ = 1.5f;
 
+    bool cls_loss_on_negatives_ = false;  // false: 仅正样本算分类损失（YOLOv8 标准）；true: 全 anchor（旧行为）
+
     // detect head 元数据（配置驱动，从网络配置提取）
     int num_classes_ = 80;
     int reg_max_ = 16;

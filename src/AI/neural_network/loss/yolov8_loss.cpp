@@ -50,6 +50,17 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
     read_float("cls_weight", cls_weight_);
     read_float("dfl_weight", dfl_weight_);
 
+    auto read_bool = [&](const std::string& key, bool& out) {
+        auto it = params.find(key);
+        if (it != params.end()) {
+            try {
+                if (auto p = std::any_cast<bool>(&it->second)) out = *p;
+                else if (auto p = std::any_cast<int>(&it->second)) out = (*p != 0);
+            } catch (...) {}
+        }
+    };
+    read_bool("cls_loss_on_negatives", cls_loss_on_negatives_);
+
     auto it = params.find("num_classes");
     if (it != params.end()) {
         try { num_classes_ = std::any_cast<int>(it->second); } catch (...) {}
@@ -511,16 +522,21 @@ float Yolov8Loss::compute_loss_impl(
                                           target_pos, dg2);
             }
         } else {
-            for (int c = 0; c < num_classes_; ++c) {
-                float p = sigmoid(cls_scores[ai][c]);
-                p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
-                cls_loss += -std::log(1-p);
+            // 负样本：仅当 cls_loss_on_negatives=true 时计算 BCE(target=0)
+            // YOLOv8 标准行为：分类损失仅在正样本上计算，负样本不参与
+            if (cls_loss_on_negatives_) {
+                for (int c = 0; c < num_classes_; ++c) {
+                    float p = sigmoid(cls_scores[ai][c]);
+                    p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
+                    cls_loss += -std::log(1-p);
+                }
             }
         }
     }
 
     float bl = (num_pos>0)?box_loss/num_pos:0.0f;
-    float cl = cls_loss/static_cast<float>(na);
+    // cls_loss 归一化：YOLOv8 标准仅正样本参与，分母为 num_pos；旧模式分母为全 anchor 数
+    float cl = cls_loss / static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
     float dl = (num_pos>0)?dfl_loss/num_pos:0.0f;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
     last_value_ = box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;
@@ -726,7 +742,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p)) * soft;
                 // dLoss/d(raw_cls) = (p - t) * soft （硬标签 × TAA权重）
-                float d_cls = (p - t) * soft / static_cast<float>(na);
+                float cls_norm = static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
+                float d_cls = (p - t) * soft / cls_norm;
                 size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
                 if (idx < pred_size)
                     grad_out[idx] += cls_weight_ * d_cls;
@@ -751,21 +768,23 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 }
             }
         } else {
-            // 负样本：BCE(target=0)
-            for (int c = 0; c < num_classes_; ++c) {
-                float p = sigmoid(cls_scores[ai][c]);
-                p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
-                cls_loss += -std::log(1-p);
-                float d_cls = p / static_cast<float>(na); // target=0 → grad = p
-                size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
-                if (idx < pred_size)
-                    grad_out[idx] += cls_weight_ * d_cls;
+            // 负样本：仅当 cls_loss_on_negatives=true 时计算 BCE(target=0)
+            if (cls_loss_on_negatives_) {
+                for (int c = 0; c < num_classes_; ++c) {
+                    float p = sigmoid(cls_scores[ai][c]);
+                    p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
+                    cls_loss += -std::log(1-p);
+                    float d_cls = p / static_cast<float>(na);
+                    size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
+                    if (idx < pred_size)
+                        grad_out[idx] += cls_weight_ * d_cls;
+                }
             }
         }
     }
 
     float bl = (num_pos>0)?box_loss/num_pos:0;
-    float cl = cls_loss/static_cast<float>(na);
+    float cl = cls_loss / static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
     float dl = (num_pos>0)?dfl_loss/num_pos:0;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
     return box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;
