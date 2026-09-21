@@ -761,16 +761,31 @@ float Yolov8Loss::compute_loss_impl_with_grad(
             float dfl_gt[4] = { (a.cx - tb.l) / stride_f2, (a.cy - tb.t) / stride_f2,
                                 (tb.r - a.cx) / stride_f2, (tb.b - a.cy) / stride_f2 };
             for (int coord = 0; coord < 4; ++coord) {
+                float raw_target = dfl_gt[coord];
                 float target_pos = std::max(0.0f, std::min(static_cast<float>(reg_max_ - 1),
-                                                           dfl_gt[coord]));
-                float d_reg2[64];
-                float dfl_v = dfl_true_grad(reg_dist.data() + coord * reg_max_, reg_max_,
-                                            target_pos, d_reg2);
-                dfl_loss += dfl_v;
-                for (int j = 0; j < reg_max_; ++j) {
-                    size_t idx = a.reg_off + static_cast<size_t>(coord * reg_max_ + j) * H_W;
-                    if (idx < pred_size)
-                        grad_out[idx] += dfl_weight_ * d_reg2[j] / num_pos;
+                                                           raw_target));
+                bool is_clamped = (raw_target != target_pos);
+                if (!is_clamped) {
+                    // 目标在有效范围内：正常 DFL loss + dfl_backward 梯度
+                    float d_reg2[64];
+                    float dfl_v = dfl_true_grad(reg_dist.data() + coord * reg_max_, reg_max_,
+                                                target_pos, d_reg2);
+                    dfl_loss += dfl_v;
+                    for (int j = 0; j < reg_max_; ++j) {
+                        size_t idx = a.reg_off + static_cast<size_t>(coord * reg_max_ + j) * H_W;
+                        if (idx < pred_size)
+                            grad_out[idx] += dfl_weight_ * d_reg2[j] / num_pos;
+                    }
+                } else {
+                    // 目标被 clamp：跳过 DFL loss，CIoU 梯度走线性路径
+                    // d_dec[coord] 已在上方 CIoU 段计算（绝对 ltrb → decoded 梯度）
+                    // 线性路径：每个 bin 的梯度 = d_dec（常数，不依赖 softmax 分布）
+                    // 绕过 dfl_backward 的 softmax 瓶颈，让 CIoU 梯度直接回传
+                    for (int j = 0; j < reg_max_; ++j) {
+                        size_t idx = a.reg_off + static_cast<size_t>(coord * reg_max_ + j) * H_W;
+                        if (idx < pred_size)
+                            grad_out[idx] += dfl_weight_ * d_dec[coord] / num_pos;
+                    }
                 }
             }
         } else {
