@@ -516,10 +516,16 @@ float Yolov8Loss::compute_loss_impl(
                                  (tb.r - a.cx) / stride_f, (tb.b - a.cy) / stride_f };
             float dg2[64];
             for (int coord = 0; coord < 4; ++coord) {
+                float raw_target = dfl_gt2[coord];
                 float target_pos = std::max(0.0f, std::min(static_cast<float>(reg_max_ - 1),
-                                                           dfl_gt2[coord]));
-                dfl_loss += dfl_true_grad(reg_dist2.data() + coord * reg_max_, reg_max_,
-                                          target_pos, dg2);
+                                                           raw_target));
+                bool is_clamped = (raw_target != target_pos);
+                if (!is_clamped) {
+                    // 目标在有效范围内：正常 DFL loss
+                    dfl_loss += dfl_true_grad(reg_dist2.data() + coord * reg_max_, reg_max_,
+                                              target_pos, dg2);
+                }
+                // is_clamped 时跳过 DFL loss（目标超出 DFL 表示范围）
             }
         } else {
             // 负样本：仅当 cls_loss_on_negatives=true 时计算 BCE(target=0)
