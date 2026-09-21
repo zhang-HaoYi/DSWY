@@ -114,8 +114,24 @@ mylib::result<void> DetectHeadOperator::setup(const OperatorConfig& config) {
         }
 
         // 分类头：Conv2d(in_ch → num_classes, 1x1, stride=1, padding=0)
-        auto cls_head = std::make_shared<Conv2dOperator>(
-            in_ch, static_cast<size_t>(num_classes_), 1, 1, 0);
+        // 使用无参构造 + setup(OperatorConfig) 路径，以注入 bias 初始化值
+        // bias_init = -log((1-prior)/prior) ≈ -4.595（prior = 0.01）
+        auto cls_head = std::make_shared<Conv2dOperator>();
+        OperatorConfig cls_cfg;
+        cls_cfg.params["in_channels"] = static_cast<int>(in_ch);
+        cls_cfg.params["out_channels"] = num_classes_;
+        cls_cfg.params["kernel_size"] = 1;
+        cls_cfg.params["stride"] = 1;
+        cls_cfg.params["padding"] = 0;
+        cls_cfg.has_bias_init = true;
+        cls_cfg.bias_init_value = -std::log((1.0f - 0.01f) / 0.01f);  // ≈ -4.5951
+        auto cls_setup = cls_head->setup(cls_cfg);
+        if (!cls_setup.ok()) {
+            return mylib::result<void>::failure(
+                cls_setup.error(),
+                "DetectHeadOperator::setup: cls_head[" + std::to_string(i) +
+                "] setup 失败: " + cls_setup.error_string());
+        }
         cls_heads_.push_back(cls_head);
         add_sub_operator(cls_head);
 
