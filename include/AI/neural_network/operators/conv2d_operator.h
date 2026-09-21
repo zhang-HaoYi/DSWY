@@ -133,6 +133,10 @@ private:
     int out_w_ = 0;             // 输出宽
     size_t cached_batch_n_ = 1; // 缓存的 batch 大小
 
+    // 可选 bias 初始化值（由 OperatorConfig::has_bias_init 驱动，如 YOLOv8 分类头 -4.595）
+    bool has_bias_init_ = false;
+    float bias_init_value_ = 0.0f;
+
     // GPU 权重驻留缓存（权重/偏置常驻 GPU，仅版本号或尺寸变化时重传）
     gpu::GpuTensor gpu_weight_cache_;
     gpu::GpuTensor gpu_bias_cache_;

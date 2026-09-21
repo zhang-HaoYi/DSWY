@@ -91,6 +91,13 @@ mylib::result<void> Conv2dOperator::setup(const OperatorConfig& config) {
             "Conv2dOperator::setup: stride 不能为 0");
     }
     allocate_params(in, out, kernel, stride, padding);
+
+    // 可选 bias 初始化值（如 YOLOv8 分类头 bias_init = -4.595）
+    if (config.has_bias_init) {
+        has_bias_init_ = true;
+        bias_init_value_ = config.bias_init_value;
+    }
+
     return mylib::result<void>::success();
 }
 
@@ -371,9 +378,10 @@ mylib::result<void> Conv2dOperator::init_params(std::mt19937& rng) {
     for (auto& v : wval) {
         v = dist(rng);
     }
-    // bias 归零
+    // bias 初始化：优先使用配置值（如 YOLOv8 分类头的 -4.595），否则归零
     auto& bval = bias_.value().values();
-    std::fill(bval.begin(), bval.end(), 0.0f);
+    const float bias_val = has_bias_init_ ? bias_init_value_ : 0.0f;
+    std::fill(bval.begin(), bval.end(), bias_val);
     return mylib::result<void>::success();
 }
 
