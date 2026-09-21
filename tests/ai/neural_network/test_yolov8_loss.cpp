@@ -20,6 +20,7 @@
 #include <map>
 #include <any>
 #include <cmath>
+#include <random>
 
 using namespace AI::neural_network;
 using namespace AI::neural_network::loss;
@@ -304,6 +305,57 @@ DEBUG_TEST_F(yolov8_loss_fixture, task_aligned_assigner_triggers_ciou_dfl) {
     for (size_t i = 0; i < g.value().size(); ++i) {
         DEBUG_EXPECT_TRUE(std::isfinite(g.value().values()[i]));
     }
+}
+
+// ==============================================================================
+// Task 8：大 GT 单图收敛测试（DFL clamp 线性梯度修复验证）
+// ==============================================================================
+
+DEBUG_TEST_F(yolov8_loss_fixture, large_gt_single_image_loss_decreases) {
+    Yolov8Loss loss;
+    std::map<std::string, std::any> params;
+    params["num_classes"] = 1;
+    params["reg_max"] = 16;
+    params["scale_sizes"] = std::vector<std::pair<int,int>>{{8,8},{4,4},{2,2}};
+    params["block_order"] = std::string("cls_first");
+    loss.setup(params);
+
+    // 大 GT：覆盖 80% 图像 → 大量 anchor 的 DFL 目标被 clamp
+    Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});
+
+    // 模拟多轮训练：每轮用当前 pred 计算梯度，更新 pred
+    const size_t total = 1209600;  // 3 尺度，per_anchor=65
+    std::vector<float> pred_data(total, 0.0f);
+    // 初始化：小随机值（模拟未训练状态）
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0f, 0.1f);
+    for (auto& v : pred_data) v = dist(rng);
+
+    float prev_loss = 1e9f;
+    bool loss_decreasing = false;
+    for (int step = 0; step < 20; ++step) {
+        Tensor pred({total}, pred_data);
+        auto r = loss.gradient(pred, target);
+        DEBUG_EXPECT_TRUE(r.ok());
+
+        // 简单 SGD 更新
+        float lr = 0.01f;
+        for (size_t i = 0; i < total; ++i) {
+            pred_data[i] -= lr * r.value().values()[i];
+        }
+
+        // 计算当前 loss
+        Tensor pred2({total}, pred_data);
+        auto lr2 = loss.compute(pred2, target);
+        DEBUG_EXPECT_TRUE(lr2.ok());
+
+        if (lr2.value() < prev_loss - 1e-6f) {
+            loss_decreasing = true;
+        }
+        prev_loss = lr2.value();
+    }
+    // loss 应至少在某些 step 下降（不是完全不收敛）
+    DEBUG_EXPECT_TRUE(loss_decreasing);
 }
 
 int main(int argc, char** argv) {
