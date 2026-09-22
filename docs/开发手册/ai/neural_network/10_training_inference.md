@@ -241,7 +241,7 @@ Loss = box_weight × CIoU/num_pos + cls_weight × BCE/na + dfl_weight × DFL/num
 | 子损失 | 默认权重 | 说明 |
 |--------|----------|------|
 | CIoU | 7.5 | 仅正样本，÷ `num_pos`（**不乘 soft**） |
-| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标=1.0×soft 权重；`cls_loss_on_negatives=true` 时 ÷ `tss=max(Σsoft,1)` |
+| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标=1.0×soft 权重；`cls_loss_on_negatives=true` 时 ÷ `na` |
 | DFL | 1.5 | 仅正样本，÷ `num_pos`；目标越界时 **跳过该维 DFL + CIoU 线性旁路**（见下） |
 
 > **回归记录（2026-09-22）**：曾按官方 `v8DetectionLoss` 改为 soft-as-target、box/DFL×soft÷tss、cls÷tss，并改 TAA soft 归一/CIoU align。单图训练 **loss 从 ~3 降到 ~1，但验证框从「有 100% 框」变为全无**。已 **整文件回退到 `1fa16935` 基线**（能出完美框的公式）。`val_conf` 默认 0.7→0.25 保留（更松，不影响出框）。
@@ -249,7 +249,7 @@ Loss = box_weight × CIoU/num_pos + cls_weight × BCE/na + dfl_weight × DFL/num
 **分类损失与负样本（`cls_loss_on_negatives`，默认 `true`）**：
 
 - 分类 BCE 在**全部 anchor** 上计算（负样本 target=0 参与）；box/DFL 才限定在正样本。
-- 归一化（2026-09-22）：`true` 时分母为 **`target_scores_sum = max(Σ soft, 1)`**（官方；旧 `÷na` 稀释负样本梯度约 8400×，留下高置信废框）；`false` 时分母为预统计 `num_pos`。**box/DFL 仍 `÷ num_pos`**，本轮不改。
+- 归一化：`true` 时分母为 **全 anchor 数 `na`**（单图可让正样本收敛到完美框；曾试 `÷tss` 导致验证零框已回退）；`false` 时分母为预统计 `num_pos`。
 - **关掉负样本的后果（已实测）**：冗余 anchor 分类分永不被压低 → 「雷霆大框」。台账见 `docs/compose/plans/2026-09-21-yolov8-cls-loss-bias-init-fix.md`。
 
 **DFL clamp 线性旁路（基线保留）**：目标超出 `[0, reg_max-1]` 时跳过该维 DFL CE，CIoU 梯度经 `d_dec` **线性**回传到 reg 分布（绕过 softmax 饱和）。取消该旁路会导致中大尺寸 GT 的 box 梯度消失。

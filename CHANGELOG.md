@@ -11,10 +11,10 @@
 
 ### 🐛 Fixed
 
-- **cls 分母 `na` → `target_scores_sum`（仅动分类）**：
-  - 回退基线后已有 100% 好框，仍有低分/100% 废框 → `÷na` 把负样本梯度稀释约 8400×，背景压不干净
-  - 改为官方 `max(Σsoft,1)`；前向与解析梯度同源；**box/DFL/TAA/DFL 旁路不动**
-  - 验收：`test_yolov8_loss` 16/16、`test_dag_trainer` 6/6
+- **cls 分母 `na` → `target_scores_sum` 试改（已回退，验证零框）**：
+  - 仅改分类分母为官方 `max(Σsoft,1)` 后单图 **无任何预测框**（tss≈1 时 cls 梯度相对 `÷na` 放大约 8400×，正负样本同时被强压）
+  - **已回退 `÷na`**；box/DFL/TAA/DFL 旁路全程未动
+  - 结论：单图场景下 cls 单独 `÷tss` 与出框不兼容，不能作为消废框手段
 
 - **回退 YOLOv8 loss/TAA「官方对齐」改动（回归：验证框全无）**：
   - 曾改 soft-as-target、box/DFL×soft÷tss、cls÷tss、TAA soft 归一/CIoU align、取消 DFL clamp 线性旁路等

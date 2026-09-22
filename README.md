@@ -11,10 +11,10 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
-### YOLOv8 cls 分母改为 tss（2026-09-22）
+### YOLOv8 cls ÷tss 试改已回退（2026-09-22）
 
-- 回退基线后有 100% 好框，仍有高置信废框 → **仅**把 cls 分母 `na` 改为 `max(Σsoft,1)`，加强负样本压制
-- **box/DFL/TAA/DFL 旁路不动**（避免再次 loss 降、框全无）；`val_conf` 保持 0.25
+- 仅把 cls 分母改为 `max(Σsoft,1)` 后 **验证零框**（tss≈1 时 cls 梯度放大约 8400×）
+- **回退到 ÷na**；box/DFL/TAA/旁路一直未动；`val_conf=0.25`
 
 ### YOLOv8 loss 官方对齐回退（2026-09-22）
 
