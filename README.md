@@ -90,7 +90,9 @@ cmake --build --preset x64-debug
 
 # 方式二：手动配置（有vcpkg时自动使用vcpkg）
 cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=<vcpkg_root>/scripts/buildsystems/vcpkg.cmake
-#如cmake -B build -S . E:/Environment/c++/vcpkg/scripts/buildsystems/vcpkg.cmake
+# 正确写法（必须带 -DCMAKE_TOOLCHAIN_FILE=，不能把路径当位置参数）：
+# cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=E:/Environment/c++/vcpkg/scripts/buildsystems/vcpkg.cmake
+# 或直接用 preset：cmake --preset x64-release
 cmake --build build
 
 # 方式三：无vcpkg，仅使用系统路径
