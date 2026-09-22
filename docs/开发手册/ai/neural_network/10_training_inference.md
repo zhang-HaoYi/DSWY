@@ -243,7 +243,7 @@ tss  = max(Σ target_scores, 1)   // 官方 target_scores_sum
 |--------|----------|------|
 | CIoU | 7.5 | 仅正样本，乘 TAA soft；÷ tss |
 | BCE | 0.5 | **全量 anchor** soft one-hot（正类目标=soft，其余=0）；÷ tss |
-| DFL | 1.5 | 仅正样本，乘 soft；目标 clamp 到 `[0, reg_max-1-0.01]` **仍参与 CE**；÷ tss |
+| DFL | 1.5 | 仅正样本，乘 soft；**4 边 CE 先 mean 再计入**（对齐官方 `DFLoss.mean(-1)`）；目标 clamp 到 `[0, reg_max-1-0.01]` **仍参与 CE**；÷ tss |
 
 **与官方对齐要点**：
 

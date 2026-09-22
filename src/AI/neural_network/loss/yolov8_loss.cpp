@@ -526,12 +526,14 @@ float Yolov8Loss::compute_loss_impl(
             float dfl_gt2[4] = { (a.cx - tb.l) / stride_f, (a.cy - tb.t) / stride_f,
                                  (tb.r - a.cx) / stride_f, (tb.b - a.cy) / stride_f };
             float dg2[64];
+            // 官方 DFLoss：4 边 CE 先 mean 再 ×weight（不是 sum）—— 对齐 /4
+            float dfl_sum4 = 0.0f;
             for (int coord = 0; coord < 4; ++coord) {
-                // 官方：clamp 后仍算 DFL（不跳过）
                 float target_pos = std::min(std::max(dfl_gt2[coord], 0.0f), dfl_t_max);
-                dfl_loss += dfl_true_grad(reg_dist2.data() + coord * reg_max_, reg_max_,
+                dfl_sum4 += dfl_true_grad(reg_dist2.data() + coord * reg_max_, reg_max_,
                                           target_pos, dg2) * soft;
             }
+            dfl_loss += dfl_sum4 * 0.25f;
         } else {
             // 负样本：BCE(target=0)，默认参与（对齐 v8DetectionLoss 全量 anchor）
             if (cls_loss_on_negatives_) {
@@ -767,20 +769,28 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                     grad_out[idx] += cls_weight_ * d_cls;
             }
 
-            // ── DFL：clamp 到官方上界后仍算 CE + 梯度，× soft / tss ──
+            // ── DFL：clamp 后仍算 CE；官方对 4 边 mean（÷4），×soft / tss ──
             const float stride_f2 = static_cast<float>(a.stride);
             float dfl_gt[4] = { (a.cx - tb.l) / stride_f2, (a.cy - tb.t) / stride_f2,
                                 (tb.r - a.cx) / stride_f2, (tb.b - a.cy) / stride_f2 };
+            float dfl_sum4 = 0.0f;
+            float dfl_grad4[64 * 4] = {};  // 暂存 4×reg_max 梯度，mean 后统一写回
             for (int coord = 0; coord < 4; ++coord) {
                 float target_pos = std::min(std::max(dfl_gt[coord], 0.0f), dfl_t_max);
                 float d_reg2[64];
-                float dfl_v = dfl_true_grad(reg_dist.data() + coord * reg_max_, reg_max_,
-                                            target_pos, d_reg2);
-                dfl_loss += dfl_v * soft;
+                dfl_sum4 += dfl_true_grad(reg_dist.data() + coord * reg_max_, reg_max_,
+                                          target_pos, d_reg2) * soft;
+                for (int j = 0; j < reg_max_; ++j)
+                    dfl_grad4[coord * reg_max_ + j] = d_reg2[j] * soft;
+            }
+            // mean over 4：损失与梯度同步 ÷4
+            dfl_loss += dfl_sum4 * 0.25f;
+            for (int coord = 0; coord < 4; ++coord) {
                 for (int j = 0; j < reg_max_; ++j) {
                     size_t idx = a.reg_off + static_cast<size_t>(coord * reg_max_ + j) * H_W;
                     if (idx < pred_size)
-                        grad_out[idx] += dfl_weight_ * soft * d_reg2[j] / target_scores_sum;
+                        grad_out[idx] += dfl_weight_ * dfl_grad4[coord * reg_max_ + j] *
+                                         0.25f / target_scores_sum;
                 }
             }
         } else {

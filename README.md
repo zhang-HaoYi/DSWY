@@ -15,7 +15,7 @@
 
 - **cls soft one-hot + tss 分母**：正类目标=TAA soft（非硬 1×soft）；box/cls/dfl 统一 `÷ max(Σsoft,1)`，box/DFL 乘 soft
 - **TAL**：align 用 CIoU；soft 归一化对齐官方；多 GT 按最高 overlap 消解；`Yolov8Loss` 注入 topk=10（配置驱动，不改 DAGTrainer）
-- **DFL**：clamp 后仍算 CE（取消本地线性旁路）；**CIoU 反向 α detach** 对齐官方 no_grad
+- **DFL**：clamp 后仍算 CE；**4 边 mean**（对齐官方 `DFLoss.mean(-1)`，修正 sum 导致 4× 虚高）；**CIoU 反向 α detach** 对齐官方 no_grad
 - **验收**：`test_assigner` 9/9、`test_yolov8_loss` 16/16、`test_dag_trainer` 6/6
 
 ### YOLOv8 负样本分类损失 + 梯度归一化修复（2026-09-22）

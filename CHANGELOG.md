@@ -15,7 +15,7 @@
   - **cls soft one-hot**：正类目标=`TAA soft`（非硬 1×soft 乘数），其余类与负样本 target=0；`BCEWithLogits(pred, target_scores)` 语义
   - **分母 `target_scores_sum = max(Σ soft, 1)`**：cls（默认开负样本时）/box/DFL 统一 ÷ tss，**不再 ÷ na / num_pos**
   - **box/DFL × soft**：与官方 `weight = target_scores` 一致
-  - **DFL**：目标 clamp 到 `[0, reg_max-1-0.01]` **仍算 CE**；取消「clamp 跳过 + CIoU 线性旁路」本地旁路
+  - **DFL**：目标 clamp 到 `[0, reg_max-1-0.01]` **仍算 CE**；**4 边按官方 `DFLoss.mean(-1)` 先 mean 再计入**（修正曾写成 sum 的 4× 虚高）；取消「clamp 跳过 + CIoU 线性旁路」本地旁路
   - **CIoU 反向 `α` detach**：对齐官方 `no_grad(alpha)`，梯度仅 `α·dv`（无 `v·dα`）
   - **TAL**：align 用 **CIoU**（非 plain IoU）；soft 归一化 `align×pos_overlaps/(pos_align+eps)`；多 GT 争用按**最高 overlap**保留
   - **配置注入**：`Yolov8Loss::setup` 默认 `topk=10, alpha=0.5, beta=6`（`v8DetectionLoss` 检测值），`params` 可覆盖；不改通用 `DAGTrainer`
