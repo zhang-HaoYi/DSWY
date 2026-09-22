@@ -95,7 +95,7 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
     }
     // 收集分配器专用参数（topk/alpha/beta/eps 等）
     std::map<std::string, std::any> assigner_params;
-    const char* assigner_keys[] = {"topk", "alpha", "beta", "eps"};
+    const char* assigner_keys[] = {"topk", "alpha", "beta", "eps", "min_iou"};
     for (const char* kv : assigner_keys) {
         auto it = params.find(kv);
         if (it != params.end()) assigner_params[kv] = it->second;

@@ -12,6 +12,7 @@
 // - alpha:  分类分数指数（默认 0.5）
 // - beta:   IoU 指数（默认 6.0）
 // - eps:    数值稳定常量（默认 1e-9）
+// - min_iou: 正样本最低 IoU（默认 0=不启用；>0 时在 center-in-GT 之上再过滤）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -51,6 +52,7 @@ public:
     int topk() const { return topk_; }
     float alpha() const { return alpha_; }
     float beta() const { return beta_; }
+    float min_iou() const { return min_iou_; }
 
     // 从 [N, 5] Tensor（每行 [class_id, l, t, r, b]）解析出 Target 列表
     static std::vector<Target> parse_tensor_targets(const Tensor& target_tensor);
@@ -60,6 +62,7 @@ private:
     float alpha_ = 0.5f; // 分类分数指数
     float beta_ = 6.0f;  // IoU 指数
     float eps_ = 1e-9f;  // 数值稳定常量
+    float min_iou_ = 0.0f;  // 正样本最低 IoU（0=关闭）
 
     // 计算两个 ltrb 框的 IoU（al,at,ar,ab 与 bl,bt,br,bb 同名坐标）
     static float compute_iou(float al, float at, float ar, float ab,

@@ -41,6 +41,7 @@ void TaskAlignedAssigner::configure(const std::map<std::string, std::any>& param
     read_float("alpha", alpha_);
     read_float("beta", beta_);
     read_float("eps", eps_);
+    read_float("min_iou", min_iou_);
 }
 
 // ─── 内部 sigmoid（数值稳定）───
@@ -92,6 +93,7 @@ mylib::result<AssignerResult> TaskAlignedAssigner::assign(
     // ── 1. 对各 (anchor, GT) 计算 IoU、center-in-GT 掩码与对齐度 ──
     std::vector<std::vector<bool>> in_gt(num_pred, std::vector<bool>(num_gt, false));
     std::vector<std::vector<float>> align(num_pred, std::vector<float>(num_gt, 0.0f));
+    std::vector<std::vector<float>> iou_mat(num_pred, std::vector<float>(num_gt, 0.0f));
     std::vector<float> best_align_per_gt(num_gt, 0.0f);
     std::vector<float> best_iou_per_gt(num_gt, 0.0f);   // 官方 pos_overlaps
 
@@ -134,6 +136,7 @@ mylib::result<AssignerResult> TaskAlignedAssigner::assign(
             float iou = compute_iou(pred_boxes[i][0], pred_boxes[i][1], pred_boxes[i][2], pred_boxes[i][3],
                                     gt.l, gt.t, gt.r, gt.b);
             if (iou <= 0.0f) continue;   // 无交叠不参与
+            iou_mat[i][j] = iou;
 
             // 分类得分（对该 GT 类别 sigmoid 后的概率）
             float score = 0.0f;
@@ -155,7 +158,7 @@ mylib::result<AssignerResult> TaskAlignedAssigner::assign(
         std::vector<std::pair<float, size_t>> cand;
         cand.reserve(num_pred);
         for (size_t i = 0; i < num_pred; ++i) {
-            if (in_gt[i][j] && align[i][j] > 0.0f) {
+            if (in_gt[i][j] && align[i][j] > 0.0f && iou_mat[i][j] >= min_iou_) {
                 cand.emplace_back(align[i][j], i);
             }
         }

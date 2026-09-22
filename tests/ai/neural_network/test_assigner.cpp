@@ -21,6 +21,8 @@
 #include <memory>
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <any>
 
 using namespace AI::neural_network;
 using namespace AI::neural_network::training;
@@ -215,6 +217,34 @@ DEBUG_TEST_F(assigner_fixture, assigner_custom_params) {
     DEBUG_EXPECT_TRUE(std::fabs(assigner.alpha() - 0.6f) < 1e-6f);
     DEBUG_EXPECT_TRUE(std::fabs(assigner.beta() - 2.0f) < 1e-6f);
     DEBUG_EXPECT_STREQ(assigner.type().c_str(), "task_aligned");
+}
+
+// min_iou：中心在 GT 内但 IoU 低于阈值的候选不得成为正样本
+DEBUG_TEST_F(assigner_fixture, assigner_min_iou_filters_low_overlap) {
+    TaskAlignedAssigner assigner;
+    std::map<std::string, std::any> params;
+    params["min_iou"] = 0.5f;
+    assigner.configure(params);
+    DEBUG_EXPECT_TRUE(std::fabs(assigner.min_iou() - 0.5f) < 1e-6f);
+
+    // anchor/预测框中心均在 GT 内，但小框 IoU=0.25 < 0.5
+    std::vector<std::pair<float, float>> centers = {{0.5f, 0.5f}};
+    std::vector<std::array<float, 4>> boxes = {{0.45f, 0.45f, 0.55f, 0.55f}};
+    std::vector<std::vector<float>> scores = {{0.9f, 0.05f, 0.05f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+
+    auto r = assigner.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r.ok());
+    DEBUG_EXPECT_EQ(r.value().num_pos, 0);
+    DEBUG_EXPECT_EQ(r.value().target_classes[0], -1);
+
+    // 阈值 0 时同一几何应成为正样本
+    TaskAlignedAssigner open;
+    params["min_iou"] = 0.0f;
+    open.configure(params);
+    auto r2 = open.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r2.ok());
+    DEBUG_EXPECT_EQ(r2.value().num_pos, 1);
 }
 
 // ==============================================================================
