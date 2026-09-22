@@ -93,6 +93,7 @@ mylib::result<AssignerResult> TaskAlignedAssigner::assign(
     std::vector<std::vector<bool>> in_gt(num_pred, std::vector<bool>(num_gt, false));
     std::vector<std::vector<float>> align(num_pred, std::vector<float>(num_gt, 0.0f));
     std::vector<float> best_align_per_gt(num_gt, 0.0f);
+    std::vector<float> best_iou_per_gt(num_gt, 0.0f);   // 官方 pos_overlaps
 
     for (size_t j = 0; j < num_gt; ++j) {
         const Target& gt = gt_targets[j];
@@ -129,6 +130,7 @@ mylib::result<AssignerResult> TaskAlignedAssigner::assign(
             float a = std::pow(score + eps_, alpha_) * std::pow(iou + eps_, beta_);
             align[i][j] = a;
             if (a > best_align_per_gt[j]) best_align_per_gt[j] = a;
+            if (iou > best_iou_per_gt[j]) best_iou_per_gt[j] = iou;
         }
     }
 
@@ -172,10 +174,13 @@ mylib::result<AssignerResult> TaskAlignedAssigner::assign(
         for (size_t i = 0; i < num_pred; ++i) {
             int gi = result.target_gt_inds[i];
             if (gi < 0) continue;
-            // 该 GT 最大对齐度非零才归一化（最佳 anchor → 1.0）
+            // 官方：soft = align × pos_overlaps / (pos_align + eps)
+            // 最佳 anchor 的 soft ≈ 该 GT 最大 IoU（而非恒为 1.0），次优按对齐度相对衰减
             float best = best_align_per_gt[static_cast<size_t>(gi)];
+            float max_iou = best_iou_per_gt[static_cast<size_t>(gi)];
             if (best > eps_ && result.target_scores[i] > 0.0f) {
-                result.target_scores[i] = std::min(1.0f, result.target_scores[i] / best);
+                result.target_scores[i] = std::min(
+                    1.0f, result.target_scores[i] * max_iou / (best + eps_));
             }
         }
     }
