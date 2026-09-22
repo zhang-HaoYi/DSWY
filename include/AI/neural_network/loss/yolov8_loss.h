@@ -82,6 +82,11 @@ private:
     mutable float last_cls_ = 0.0f;
     mutable float last_dfl_ = 0.0f;
 
+    // 诊断（只读，不参与反传）：区分「高置信负样本」vs「中心偏出却仍是正样本」
+    mutable int last_num_pos_ = 0;
+    mutable int last_num_neg_high_ = 0;   // 负样本中 sigmoid(p)≥0.5 的个数
+    mutable float last_neg_max_p_ = 0.0f; // 负样本最高 sigmoid(p)
+
     // 内部辅助：计算联合损失（供 compute 和 gradient 共用）
     float compute_loss_impl(const float* pred_data, size_t pred_size,
                            const float* target_data, size_t target_size) const;

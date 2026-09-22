@@ -483,6 +483,9 @@ float Yolov8Loss::compute_loss_impl(
     for (size_t ai = 0; ai < na; ++ai) {
         if (res.target_classes[ai] >= 0) ++num_pos;
     }
+    last_num_pos_ = num_pos;
+    last_num_neg_high_ = 0;
+    last_neg_max_p_ = 0.0f;
 
     float box_loss = 0.0f, cls_loss = 0.0f, dfl_loss = 0.0f;
 
@@ -541,6 +544,8 @@ float Yolov8Loss::compute_loss_impl(
                     float p = sigmoid(cls_scores[ai][c]);
                     p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                     cls_loss += -std::log(1-p);
+                    if (p > last_neg_max_p_) last_neg_max_p_ = p;
+                    if (p >= 0.5f) ++last_num_neg_high_;
                 }
             }
         }
@@ -704,6 +709,11 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     const float cls_denom =
         static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
 
+    // 诊断：分配后的正样本数 + 负样本高置信计数（只读）
+    last_num_pos_ = num_pos;
+    last_num_neg_high_ = 0;
+    last_neg_max_p_ = 0.0f;
+
     float box_loss = 0, cls_loss = 0, dfl_loss = 0;
 
     for (size_t ai = 0; ai < na; ++ai) {
@@ -811,6 +821,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                     size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
                     if (idx < pred_size)
                         grad_out[idx] += cls_weight_ * d_cls;
+                    if (p > last_neg_max_p_) last_neg_max_p_ = p;
+                    if (p >= 0.5f) ++last_num_neg_high_;
                 }
             }
         }
@@ -835,6 +847,9 @@ mylib::result<float> Yolov8Loss::compute(const Tensor& pred, const Tensor& targe
     bool multi_box = (target.ndim() == 2 && target.dim(1) == 5);
     if (multi_box && target.dim(0) == 0) {
         last_box_ = last_cls_ = last_dfl_ = last_value_ = 0.0f;
+        last_num_pos_ = 0;
+        last_num_neg_high_ = 0;
+        last_neg_max_p_ = 0.0f;
         return mylib::result<float>::success(0.0f);
     }
 
@@ -859,6 +874,9 @@ mylib::result<float> Yolov8Loss::compute(const Tensor& pred, const Tensor& targe
     for (size_t i = 0; i < n; ++i) { float d=pred.data()[i]-target.data()[i]; mse+=d*d; }
     mse /= std::max(n, size_t(1));
     last_box_ = last_cls_ = last_dfl_ = 0; last_value_ = mse;
+    last_num_pos_ = 0;
+    last_num_neg_high_ = 0;
+    last_neg_max_p_ = 0.0f;
     return mylib::result<float>::success(mse);
 }
 
@@ -901,7 +919,10 @@ std::string Yolov8Loss::format_loss() const {
     return "loss " + std::to_string(last_value_) +
            " (box=" + std::to_string(last_box_) +
            " cls=" + std::to_string(last_cls_) +
-           " dfl=" + std::to_string(last_dfl_) + ")";
+           " dfl=" + std::to_string(last_dfl_) +
+           " pos=" + std::to_string(last_num_pos_) +
+           " negHi=" + std::to_string(last_num_neg_high_) +
+           " negMax=" + std::to_string(last_neg_max_p_) + ")";
 }
 
 mylib::result<std::string> Yolov8Loss::serialize_config() const {
