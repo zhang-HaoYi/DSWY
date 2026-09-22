@@ -11,10 +11,15 @@
 
 ### 🐛 Fixed
 
+- **cls 分母 `na` → `target_scores_sum`（仅动分类）**：
+  - 回退基线后已有 100% 好框，仍有低分/100% 废框 → `÷na` 把负样本梯度稀释约 8400×，背景压不干净
+  - 改为官方 `max(Σsoft,1)`；前向与解析梯度同源；**box/DFL/TAA/DFL 旁路不动**
+  - 验收：`test_yolov8_loss` 16/16、`test_dag_trainer` 6/6
+
 - **回退 YOLOv8 loss/TAA「官方对齐」改动（回归：验证框全无）**：
   - 曾改 soft-as-target、box/DFL×soft÷tss、cls÷tss、TAA soft 归一/CIoU align、取消 DFL clamp 线性旁路等
   - 单图 100 epoch：loss ~3→~1，但验证图从「存在 100% IoU 框」变为 **一张都没有**（epoch 10 起）
-  - **高危三项**：① cls `÷na→÷tss` 使全图负样本以 ~8400× 强度压低 conf；② box/DFL×soft 在 soft≪1 时几乎关掉回归梯度；③ 去掉 DFL clamp 线性旁路后中大 GT 的 CIoU 梯度经饱和 softmax 消失
+  - **高危三项**：① cls `÷na→÷tss` 与 soft/权重/TAA 捆绑改；② box/DFL×soft 在 soft≪1 时几乎关掉回归梯度；③ 去掉 DFL clamp 线性旁路后中大 GT 的 CIoU 梯度经饱和 softmax 消失
   - **处理**：`yolov8_loss.*` / `task_aligned_assigner.*` / `test_assigner.cpp` **整文件回退到 `1fa16935`**（改前能出完美框的基线）
   - **保留**：`val_conf`/`test_conf` 默认 0.7→0.25（基线下 0.7 也能出框，此项非回归原因）
   - 回归：`test_yolov8_loss` 16/16、`test_dag_trainer` 6/6、`test_assigner` 9/9

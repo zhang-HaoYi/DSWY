@@ -11,11 +11,16 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
+### YOLOv8 cls 分母改为 tss（2026-09-22）
+
+- 回退基线后有 100% 好框，仍有高置信废框 → **仅**把 cls 分母 `na` 改为 `max(Σsoft,1)`，加强负样本压制
+- **box/DFL/TAA/DFL 旁路不动**（避免再次 loss 降、框全无）；`val_conf` 保持 0.25
+
 ### YOLOv8 loss 官方对齐回退（2026-09-22）
 
 - **现象**：对齐官方（soft-as-target、÷tss、box/DFL×soft、TAA 改写、去 DFL 线性旁路）后单图 loss 3→1，验证框从「有 100%」变为全无
 - **处理**：`yolov8_loss` / `task_aligned_assigner` **回退到 `1fa16935` 基线**；保留 `val_conf` 默认 0.25
-- 高危项：cls÷tss 压 conf、box/DFL×soft 弱化回归、去掉 DFL clamp 线性旁路
+- 高危项：box/DFL×soft 弱化回归、去掉 DFL clamp 线性旁路、TAA/soft 与 cls 分母捆绑改
 
 ### YOLOv8 负样本分类损失 + 梯度归一化修复（2026-09-22）
 

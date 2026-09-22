@@ -478,11 +478,16 @@ float Yolov8Loss::compute_loss_impl(
     }
 
     // ── 4. 计算损失 ──
-    // 预统计正样本数（梯度/显示同源；避免循环内流式计数随推进漂移）
+    // 预统计：num_pos（box/DFL 分母）+ target_scores_sum（仅 cls 分母，对齐官方）
     int num_pos = 0;
+    float target_scores_sum = 0.0f;
     for (size_t ai = 0; ai < na; ++ai) {
-        if (res.target_classes[ai] >= 0) ++num_pos;
+        if (res.target_classes[ai] >= 0) {
+            ++num_pos;
+            target_scores_sum += res.target_scores[ai];
+        }
     }
+    target_scores_sum = std::max(target_scores_sum, 1.0f);
 
     float box_loss = 0.0f, cls_loss = 0.0f, dfl_loss = 0.0f;
 
@@ -545,9 +550,10 @@ float Yolov8Loss::compute_loss_impl(
     }
 
     float bl = (num_pos>0)?box_loss/num_pos:0.0f;
-    // cls_loss 归一化：负样本参与时除以全 anchor 数 na（实测单图 200 轮可让正样本收敛到完美框、
-    // 冗余 anchor 分数降低到仅余少数高置信残框）；不参与时除以最终正样本数（非循环内流式计数）
-    float cl = cls_loss / static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
+    // cls 分母：负样本参与时用官方 target_scores_sum=max(Σsoft,1)，不再除全 anchor 数 na。
+    // ÷na 会把负样本梯度稀释约 8400×，背景分压不干净 → 高置信废框；box/DFL 仍 ÷ num_pos。
+    float cl = cls_loss / static_cast<float>(
+        cls_loss_on_negatives_ ? target_scores_sum : std::max(num_pos, 1));
     float dl = (num_pos>0)?dfl_loss/num_pos:0.0f;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
     last_value_ = box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;
@@ -693,13 +699,19 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     }
 
     // ── 4. 损失 + 解析梯度 ──
-    // 预统计正样本数（梯度与显示同源；避免流式 num_pos 让靠前的正样本梯度被放大）
+    // 预统计 num_pos + target_scores_sum（cls 分母，与前向同源）
     int num_pos = 0;
+    float target_scores_sum = 0.0f;
     for (size_t ai = 0; ai < na; ++ai) {
-        if (res.target_classes[ai] >= 0) ++num_pos;
+        if (res.target_classes[ai] >= 0) {
+            ++num_pos;
+            target_scores_sum += res.target_scores[ai];
+        }
     }
+    target_scores_sum = std::max(target_scores_sum, 1.0f);
     const float cls_denom =
-        static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
+        static_cast<float>(cls_loss_on_negatives_ ? target_scores_sum
+                                                  : std::max(num_pos, 1));
 
     float box_loss = 0, cls_loss = 0, dfl_loss = 0;
 
