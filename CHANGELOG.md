@@ -9,19 +9,15 @@
 
 ## [Unreleased] - 2026-09-22
 
-### ✨ Added
-
-- **YOLOv8 loss 对齐官方 `v8DetectionLoss`（配置驱动）**（`yolov8_loss.{h,cpp}` + `task_aligned_assigner.{h,cpp}`）：
-  - **cls 标签**：正类目标=**1.0**（硬标签）×TAA soft 权重（非官方 soft-as-target——soft 作目标会把 conf 钉在 CIoU 上，短训 val 阈值下无框）；分母 `target_scores_sum = max(Σ soft, 1)`，不再除 `na`
-  - **val/test conf 默认 0.7 → 0.25**（对齐文档与官方 predict 阈值；0.7 过严易「有分无框」）
-  - **box/DFL × soft**：与官方 `weight = target_scores` 一致
-  - **DFL**：目标 clamp 到 `[0, reg_max-1-0.01]` **仍算 CE**；**4 边按官方 `DFLoss.mean(-1)` 先 mean 再计入**（修正曾写成 sum 的 4× 虚高）；取消「clamp 跳过 + CIoU 线性旁路」本地旁路
-  - **CIoU 反向 `α` detach**：对齐官方 `no_grad(alpha)`，梯度仅 `α·dv`（无 `v·dα`）
-  - **TAL**：align 用 **CIoU**（非 plain IoU）；soft 归一化 `align×pos_overlaps/(pos_align+eps)`；多 GT 争用按**最高 overlap**保留
-  - **配置注入**：`Yolov8Loss::setup` 默认 `topk=10, alpha=0.5, beta=6`（`v8DetectionLoss` 检测值），`params` 可覆盖；不改通用 `DAGTrainer`
-  - **验收**：`test_assigner` 9/9、`test_yolov8_loss` 16/16、`test_dag_trainer` 6/6
-
 ### 🐛 Fixed
+
+- **回退 YOLOv8 loss/TAA「官方对齐」改动（回归：验证框全无）**：
+  - 曾改 soft-as-target、box/DFL×soft÷tss、cls÷tss、TAA soft 归一/CIoU align、取消 DFL clamp 线性旁路等
+  - 单图 100 epoch：loss ~3→~1，但验证图从「存在 100% IoU 框」变为 **一张都没有**（epoch 10 起）
+  - **高危三项**：① cls `÷na→÷tss` 使全图负样本以 ~8400× 强度压低 conf；② box/DFL×soft 在 soft≪1 时几乎关掉回归梯度；③ 去掉 DFL clamp 线性旁路后中大 GT 的 CIoU 梯度经饱和 softmax 消失
+  - **处理**：`yolov8_loss.*` / `task_aligned_assigner.*` / `test_assigner.cpp` **整文件回退到 `1fa16935`**（改前能出完美框的基线）
+  - **保留**：`val_conf`/`test_conf` 默认 0.7→0.25（基线下 0.7 也能出框，此项非回归原因）
+  - 回归：`test_yolov8_loss` 16/16、`test_dag_trainer` 6/6、`test_assigner` 9/9
 
 - **python/venv 全局单例限制**：原 `set_venv()` / `venv_exist()` 同时只能管理一个环境，工具模块需多环境并存 → 新增多环境 API 解决
 - **comm::shell 中文路径崩溃**：PowerShell 引号嵌套 + 窄字符编码导致含中文路径的命令执行失败 → 新增 `shell_w` 宽字符版本

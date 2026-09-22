@@ -11,11 +11,11 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
-### YOLOv8 loss 对齐官方 v8DetectionLoss（2026-09-22）
+### YOLOv8 loss 官方对齐回退（2026-09-22）
 
-- **cls**：正类硬标签 1.0 × soft 权重 + 负样本 target=0；分母 `tss=max(Σsoft,1)`；box/DFL ×soft÷tss
-- **val/test conf 默认 0.25**（原 0.7 过严，易导致验证无框）；TAL align 用 CIoU；`Yolov8Loss` 注入 topk=10（配置驱动）
-- **DFL**：clamp 后仍算 CE；**4 边 mean**（对齐官方）；**CIoU 反向 α detach**
+- **现象**：对齐官方（soft-as-target、÷tss、box/DFL×soft、TAA 改写、去 DFL 线性旁路）后单图 loss 3→1，验证框从「有 100%」变为全无
+- **处理**：`yolov8_loss` / `task_aligned_assigner` **回退到 `1fa16935` 基线**；保留 `val_conf` 默认 0.25
+- 高危项：cls÷tss 压 conf、box/DFL×soft 弱化回归、去掉 DFL clamp 线性旁路
 
 ### YOLOv8 负样本分类损失 + 梯度归一化修复（2026-09-22）
 

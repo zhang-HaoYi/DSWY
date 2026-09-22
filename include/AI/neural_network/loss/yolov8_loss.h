@@ -1,12 +1,6 @@
 // yolov8_loss.h - YOLOv8 联合损失函数
 // 组合 CIoU + BCE + DFL 三个子损失，通过权重系数加权求和
 //
-// 对齐 ultralytics v8.3.0 v8DetectionLoss（配置驱动，不改通用训练器）：
-// - cls：全量 anchor soft one-hot BCE，分母 target_scores_sum = max(Σ soft, 1)
-// - box/DFL：仅正样本，乘 TAA soft 权重，分母同 tss
-// - 负样本 target=0 参与 cls（cls_loss_on_negatives_，默认 true）
-// - topk/alpha/beta 经 params 配置；YOLOv8 检测默认 topk=10（v8DetectionLoss）
-//
 // 功能：
 // - Yolov8Loss：YOLOv8 完整训练损失（box回归 + 类别分类 + 分布聚焦）
 // - 通过 LossRegistry 注册为 "yolov8" 类型
@@ -30,8 +24,7 @@
 
 namespace AI::neural_network::loss {
 
-// YOLOv8 联合损失：box_weight * soft-CIoU + cls_weight * soft-BCE + dfl_weight * soft-DFL
-// 归一化对齐 v8DetectionLoss：box/dfl ÷ target_scores_sum；cls 默认同 tss
+// YOLOv8 联合损失：box_weight * CIoU + cls_weight * BCE + dfl_weight * DFL
 class Yolov8Loss : public LossBase {
 public:
     Yolov8Loss();
@@ -61,7 +54,7 @@ private:
     std::shared_ptr<LossBase> bce_loss_;
     std::shared_ptr<LossBase> dfl_loss_;
 
-    // 权重（对齐官方默认 hyp：box=7.5, cls=0.5, dfl=1.5）
+    // 权重
     float box_weight_ = 7.5f;
     float cls_weight_ = 0.5f;
     float dfl_weight_ = 1.5f;
@@ -70,7 +63,6 @@ private:
     // 对齐 ultralytics v8DetectionLoss：分类损失在全部 anchor 上计算（负样本 target=0），
     // 只有 box/DFL 才限定在正样本（fg_mask）上。关掉会让冗余 anchor 的分类分数永不被压低，
     // 推理时凭随机分数越过 conf 阈值，输出其未训练 DFL 解出的大框。
-    // 开启时 cls 分母为 target_scores_sum；关闭时退回 num_pos（非官方模式）。
     bool cls_loss_on_negatives_ = true;
 
     // detect head 元数据（配置驱动，从网络配置提取）

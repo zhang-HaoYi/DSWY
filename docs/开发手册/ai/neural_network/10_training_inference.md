@@ -232,55 +232,40 @@ std::cout << "test_loss=" << result.test_loss << std::endl;
 
 ### Yolov8Loss（`loss/yolov8_loss.h`）
 
-YOLOv8 联合损失函数，组合 CIoU + BCE + DFL 三个子损失，通过权重系数加权求和（对齐 ultralytics v8.3.0 `v8DetectionLoss`）：
+YOLOv8 联合损失函数，组合 CIoU + BCE + DFL 三个子损失，通过权重系数加权求和：
 
 ```
-Loss = box_weight × (soft·CIoU)/tss + cls_weight × BCE(正类 t=1×soft)/tss + dfl_weight × (soft·DFL)/tss
-tss  = max(Σ target_scores, 1)   // 官方 target_scores_sum
+Loss = box_weight × CIoU/num_pos + cls_weight × BCE/na + dfl_weight × DFL/num_pos
 ```
 
 | 子损失 | 默认权重 | 说明 |
 |--------|----------|------|
-| CIoU | 7.5 | 仅正样本，乘 TAA soft；÷ tss |
-| BCE | 0.5 | 正样本**正类目标=1.0**（TAA soft 作权重）；其余类与负样本 target=0；÷ tss |
-| DFL | 1.5 | 仅正样本，乘 soft；**4 边 CE 先 mean 再计入**（对齐官方 `DFLoss.mean(-1)`）；目标 clamp 到 `[0, reg_max-1-0.01]` **仍参与 CE**；÷ tss |
+| CIoU | 7.5 | 仅正样本，÷ `num_pos`（**不乘 soft**） |
+| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标=1.0×soft 权重；`cls_loss_on_negatives=true` 时 ÷ `na` |
+| DFL | 1.5 | 仅正样本，÷ `num_pos`；目标越界时 **跳过该维 DFL + CIoU 线性旁路**（见下） |
 
-**与官方对齐要点**：
-
-- **cls 标签**：正类目标 **1.0**（硬标签），TAA soft **仅乘在正类 BCE 上**；其余类与负样本为 0。  
-  （曾用官方 soft 作目标：conf 被钉在 soft≈CIoU，短训难超过 `val_conf` → 验证无框；现改回硬标签。box/DFL 仍 ×soft÷tss。）
-- **分母**：`target_scores_sum = max(Σ soft, 1)`，不再除全 anchor 数 `na`。
-- **box/DFL 权重**：乘 soft，分母同 tss（非 `÷ num_pos`）。
-- **DFL 越界**：官方 `clamp` 后仍算 CE；**已取消**「clamp 跳过 DFL + CIoU 线性旁路」的本地旁路（与官方 autograd 一致经 `dfl_backward`）。
-- **CIoU 反向**：`α` 对应官方 `no_grad`——梯度只有 `α·dv`，无 `v·dα`。
+> **回归记录（2026-09-22）**：曾按官方 `v8DetectionLoss` 改为 soft-as-target、box/DFL×soft÷tss、cls÷tss，并改 TAA soft 归一/CIoU align。单图训练 **loss 从 ~3 降到 ~1，但验证框从「有 100% 框」变为全无**。已 **整文件回退到 `1fa16935` 基线**（能出完美框的公式）。`val_conf` 默认 0.7→0.25 保留（更松，不影响出框）。
 
 **分类损失与负样本（`cls_loss_on_negatives`，默认 `true`）**：
 
-- **对齐官方**：分类 BCE 在**全部 anchor** 上计算（负样本 target=0 参与）；box/DFL 才限定在正样本。
-- **归一化**：`true` 时分母 tss；`false`（非官方模式）时分母为循环前预统计的 `num_pos`。
-- **关掉负样本的后果（已实测）**：冗余 anchor 分类分永不被压低 → 推理「雷霆大框」。计划台账见 `docs/compose/plans/2026-09-21-yolov8-cls-loss-bias-init-fix.md`。
-- **配置读取**：`setup()` 经 `params["cls_loss_on_negatives"]`（bool 或 int）覆盖默认。
+- 分类 BCE 在**全部 anchor** 上计算（负样本 target=0 参与）；box/DFL 才限定在正样本。
+- 归一化：`true` 时分母为 **全 anchor 数 `na`**（实测单图可让正样本收敛到完美框）；`false` 时分母为预统计 `num_pos`。
+- **关掉负样本的后果（已实测）**：冗余 anchor 分类分永不被压低 → 「雷霆大框」。台账见 `docs/compose/plans/2026-09-21-yolov8-cls-loss-bias-init-fix.md`。
 
-**分类头 bias 初始化（plan1 P2，保留）**：DetectHead 创建 cls_head 时注入 `bias_init_value = -log((1-0.01)/0.01) ≈ -4.595`（prior_prob=0.01）。
+**DFL clamp 线性旁路（基线保留）**：目标超出 `[0, reg_max-1]` 时跳过该维 DFL CE，CIoU 梯度经 `d_dec` **线性**回传到 reg 分布（绕过 softmax 饱和）。取消该旁路会导致中大尺寸 GT 的 box 梯度消失。
 
-**分配器配置（配置驱动）**：`setup()` 默认 `TaskAlignedAssigner(topk=10, alpha=0.5, beta=6)`（`v8DetectionLoss` 检测默认）；`params` 可覆盖 `assigner_type` / `topk` / `alpha` / `beta` / `eps`。不改通用 `DAGTrainer`，仅经 loss 参数注入。
+**分类头 bias 初始化**：`bias_init ≈ -4.595`（prior=0.01）。
+
+**分配器**：默认 `TaskAlignedAssigner`（类默认 topk=13, α=0.5, β=6）；align 用 **plain IoU**；soft = `align / max_align`（该 GT 最佳 anchor → 1.0）。
 
 **关键接口**：
 
 ```cpp
 class Yolov8Loss : public LossBase {
 public:
-    // 从参数 map 读取 box_weight, cls_weight, dfl_weight, cls_loss_on_negatives,
-    // num_classes, reg_max, scale_sizes, block_order, assigner_type, topk, alpha, beta, eps
     mylib::result<void> setup(const std::map<std::string, std::any>& params);
-
-    // 计算联合损失
     mylib::result<float> compute(const Tensor& pred, const Tensor& target) override;
-
-    // 计算梯度（tss 预统计，与前向/显示同源）
     mylib::result<Tensor> gradient(const Tensor& pred, const Tensor& target) override;
-
-    // 格式化损失详情（含子损失信息）
     std::string format_loss() const override;
 };
 ```
@@ -289,42 +274,22 @@ public:
 
 ### AssignerBase（`training/assigner.h`）
 
-检测训练中 GT→预测框 的正负样本分配抽象接口。为每个预测锚点分配目标类别、GT 框和分数。
-
-**核心数据结构**：
-
-```cpp
-// GT 目标框（ltrb，画布系归一化 0~1，相对 letterbox 后输入画布）
-// 宽 = r-l，高 = b-t，中心 = ((l+r)/2, (t+b)/2)
-struct Target {
-    int class_id = -1;
-    float l = 0, t = 0, r = 0, b = 0;   // 左/上/右/下
-};
-
-// 分配结果
-struct AssignerResult {
-    std::vector<int> target_classes;   // 每个锚点分配到的类别（-1 = 负样本）
-    std::vector<Target> target_boxes;  // 每个锚点分配到的 GT 框
-    std::vector<float> target_scores;  // soft 标签 [0,1]（0.0f = 负样本）
-};
-```
+检测训练中 GT→预测框 的正负样本分配抽象接口。
 
 ### TaskAlignedAssigner（`training/task_aligned_assigner.h`）
 
-对齐 ultralytics `utils/tal.py` 的 Task-Aligned Assigner。
-
-**分配策略**：
-1. 对齐度 `align = sigmoid(score)^α × CIoU^β`（官方 `iou_calculation` 用 CIoU 并 clamp≥0）
-2. 每 GT 独立 topk；多 GT 争用同一 anchor 时按**最高 overlap**保留（`select_highest_overlaps`）
-3. soft = `align × pos_overlaps / (pos_align_metrics + eps)`（官方归一化，非 `/max_align`）
+**分配策略（基线 `1fa16935`）**：
+1. `align = sigmoid(score)^α × IoU^β`（plain IoU，非 CIoU）
+2. 每 GT 按 align 降序 topk；先到先得（非最高 overlap 消解）
+3. soft = `align / max_align`（最佳 → 1.0）
 
 **参数**：
 
-| 参数 | 类默认 | Yolov8Loss 注入 | 说明 |
-|------|--------|-----------------|------|
-| `topk` | 13（官方类默认） | **10**（v8 检测） | 每 GT top-k |
-| `alpha` | 0.5 | 0.5 | 分类分数指数 |
-| `beta` | 6.0 | 6.0 | CIoU 指数 |
+| 参数 | 类默认 | 说明 |
+|------|--------|------|
+| `topk` | 13 | 每 GT top-k |
+| `alpha` | 0.5 | 分类分数指数 |
+| `beta` | 6.0 | IoU 指数 |
 
 ```cpp
 class TaskAlignedAssigner : public AssignerBase {

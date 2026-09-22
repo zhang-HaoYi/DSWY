@@ -1,18 +1,16 @@
 // task_aligned_assigner.h - Task-Aligned 目标分配器
 // 基于 Task-Aligned Assigner（TOOD / RTMDet / Ultralytics YOLOv8）的分配策略
-// 语义对齐 ultralytics v8.3.0 ultralytics/utils/tal.py
+// 语义对齐旧分支 AI::network::compatible::yolov8::task_aligned_assigner（生产验证）
 //
 // 分配策略：
-// - 对齐度 align = sigmoid(score)^α × CIoU^β（官方 iou_calculation 用 CIoU 并 clamp≥0）
+// - 对齐度 align = sigmoid(score)^α × IoU^β（α=0.5, β=6.0，官方默认）
 // - anchor 网格中心落在 GT 内的候选才参与分配（select_candidates_in_gts）
-// - 每个 GT 独立按对齐度降序选取 topk；多 GT 争用按最高 overlap 保留（select_highest_overlaps）
-// - soft 标签 = align × pos_overlaps / (pos_align_metrics + eps)（官方归一化，非 /max_align）
+// - 每个 GT 按对齐度降序选取 topk 个正样本；正样本 soft 标签按该 GT 最大对齐度归一化
 //
 // 参数：
-// - topk:   每个 GT 选取的 top-k 正样本数
-//           （TaskAlignedAssigner 类默认 13=官方类默认；YOLOv8 检测经 Yolov8Loss 配成 10）
-// - alpha:  分类分数指数（默认 0.5，v8DetectionLoss 用值）
-// - beta:   CIoU 指数（默认 6.0）
+// - topk:   每个 GT 选取的 top-k 正样本数（默认 13，官方值）
+// - alpha:  分类分数指数（默认 0.5）
+// - beta:   IoU 指数（默认 6.0）
 // - eps:    数值稳定常量（默认 1e-9）
 //
 // 设计约束：
@@ -66,10 +64,6 @@ private:
     // 计算两个 ltrb 框的 IoU（al,at,ar,ab 与 bl,bt,br,bb 同名坐标）
     static float compute_iou(float al, float at, float ar, float ab,
                              float bl, float bt, float br, float bb);
-
-    // CIoU 相似度（对齐官方 bbox_iou CIoU=True），返回 max(score, 0) 供 align 使用
-    static float compute_ciou(float al, float at, float ar, float ab,
-                              float bl, float bt, float br, float bb);
 
     // 内部 sigmoid（数值稳定）
     static float sigmoid_(float x);
