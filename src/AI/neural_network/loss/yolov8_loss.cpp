@@ -478,15 +478,19 @@ float Yolov8Loss::compute_loss_impl(
     }
 
     // ── 4. 计算损失 ──
-    float box_loss = 0.0f, cls_loss = 0.0f, dfl_loss = 0.0f;
+    // 预统计正样本数（梯度/显示同源；避免循环内流式计数随推进漂移）
     int num_pos = 0;
+    for (size_t ai = 0; ai < na; ++ai) {
+        if (res.target_classes[ai] >= 0) ++num_pos;
+    }
+
+    float box_loss = 0.0f, cls_loss = 0.0f, dfl_loss = 0.0f;
 
     for (size_t ai = 0; ai < na; ++ai) {
         const auto& a = anchors[ai];
         int cls_t = res.target_classes[ai];
         if (cls_t >= 0) {
             // 正样本：CIoU + 软标签 BCE + DFL（统一 ltrb，DFL 为目标格单位）
-            num_pos++;
             const training::Target& tb = res.target_boxes[ai];   // 绝对像素 ltrb
             float soft = res.target_scores[ai];
             // CIoU 由 ltrb 派生中心/宽高（预测框与 GT 框统一绝对像素 ltrb）
@@ -528,8 +532,8 @@ float Yolov8Loss::compute_loss_impl(
                 // is_clamped 时跳过 DFL loss（目标超出 DFL 表示范围）
             }
         } else {
-            // 负样本：仅当 cls_loss_on_negatives=true 时计算 BCE(target=0)
-            // YOLOv8 标准行为：分类损失仅在正样本上计算，负样本不参与
+            // 负样本：BCE(target=0)，默认参与（对齐 ultralytics v8DetectionLoss ——
+            // 分类损失在全部 anchor 上计算，只有 box/DFL 限定在正样本上）
             if (cls_loss_on_negatives_) {
                 for (int c = 0; c < num_classes_; ++c) {
                     float p = sigmoid(cls_scores[ai][c]);
@@ -541,7 +545,8 @@ float Yolov8Loss::compute_loss_impl(
     }
 
     float bl = (num_pos>0)?box_loss/num_pos:0.0f;
-    // cls_loss 归一化：YOLOv8 标准仅正样本参与，分母为 num_pos；旧模式分母为全 anchor 数
+    // cls_loss 归一化：负样本参与时除以全 anchor 数 na（实测单图 200 轮可让正样本收敛到完美框、
+    // 冗余 anchor 分数降低到仅余少数高置信残框）；不参与时除以最终正样本数（非循环内流式计数）
     float cl = cls_loss / static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
     float dl = (num_pos>0)?dfl_loss/num_pos:0.0f;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
@@ -688,8 +693,15 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     }
 
     // ── 4. 损失 + 解析梯度 ──
-    float box_loss = 0, cls_loss = 0, dfl_loss = 0;
+    // 预统计正样本数（梯度与显示同源；避免流式 num_pos 让靠前的正样本梯度被放大）
     int num_pos = 0;
+    for (size_t ai = 0; ai < na; ++ai) {
+        if (res.target_classes[ai] >= 0) ++num_pos;
+    }
+    const float cls_denom =
+        static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
+
+    float box_loss = 0, cls_loss = 0, dfl_loss = 0;
 
     for (size_t ai = 0; ai < na; ++ai) {
         const auto& a = anchors[ai];
@@ -698,7 +710,6 @@ float Yolov8Loss::compute_loss_impl_with_grad(
 
         int cls_t = res.target_classes[ai];
         if (cls_t >= 0) {
-            num_pos++;
             const training::Target& tb = res.target_boxes[ai];   // 绝对像素 ltrb
             float soft = res.target_scores[ai];
 
@@ -748,8 +759,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p)) * soft;
                 // dLoss/d(raw_cls) = (p - t) * soft （硬标签 × TAA权重）
-                float cls_norm = static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
-                float d_cls = (p - t) * soft / cls_norm;
+                float d_cls = (p - t) * soft / cls_denom;
                 size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
                 if (idx < pred_size)
                     grad_out[idx] += cls_weight_ * d_cls;
@@ -789,13 +799,13 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 }
             }
         } else {
-            // 负样本：仅当 cls_loss_on_negatives=true 时计算 BCE(target=0)
+            // 负样本：BCE(target=0)，默认参与（对齐 ultralytics v8DetectionLoss）
             if (cls_loss_on_negatives_) {
                 for (int c = 0; c < num_classes_; ++c) {
                     float p = sigmoid(cls_scores[ai][c]);
                     p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                     cls_loss += -std::log(1-p);
-                    float d_cls = p / static_cast<float>(na);
+                    float d_cls = p / cls_denom;
                     size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
                     if (idx < pred_size)
                         grad_out[idx] += cls_weight_ * d_cls;
@@ -805,7 +815,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     }
 
     float bl = (num_pos>0)?box_loss/num_pos:0;
-    float cl = cls_loss / static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
+    float cl = cls_loss / cls_denom;
     float dl = (num_pos>0)?dfl_loss/num_pos:0;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
     return box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;

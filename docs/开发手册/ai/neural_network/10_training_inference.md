@@ -244,18 +244,28 @@ Loss = box_weight × CIoU + cls_weight × BCE + dfl_weight × DFL
 | BCE | 0.5 | 二元交叉熵分类损失 |
 | DFL | 1.5 | 分布聚焦损失（Distribution Focal Loss） |
 
+**分类损失与负样本（`cls_loss_on_negatives`，默认 `true`）**：
+
+- **对齐官方 `v8DetectionLoss`**：分类 BCE 在**全部 anchor** 上计算（负样本 target=0 参与）；box/DFL 才限定在正样本（`target_classes >= 0`）。
+- **归一化**：`cls_loss_on_negatives=true` 时分母为全 anchor 数 `na`；`false`（仅正样本）时分母为**循环前预统计**的最终 `num_pos`。
+- **`num_pos` 必须预统计**：解析梯度路径若在循环内流式 `num_pos++`，靠前正样本会被系统性放大梯度（显示值却用循环结束后的 `num_pos`）→ 训练偏向拓扑序靠前 anchor、真框学不好。`compute_loss_impl` / `compute_loss_impl_with_grad` 均在循环前用 `target_classes[ai] >= 0` 预统计。
+- **关掉负样本的后果（已实测）**：冗余 anchor 分类分永不被压低 → 推理越过 conf 阈值输出大「废框」；曾因 plan1 错误前提默认 `false` 导致真框消失，已撤销。计划台账见 `docs/compose/plans/2026-09-21-yolov8-cls-loss-bias-init-fix.md`（P1 已撤销，P2 bias_init 保留）。
+- **配置读取**：`setup()` 经 `params["cls_loss_on_negatives"]`（bool 或 int）覆盖默认。
+
+**分类头 bias 初始化（plan1 P2，保留）**：DetectHead 创建 cls_head 时注入 `bias_init_value = -log((1-0.01)/0.01) ≈ -4.595`（prior_prob=0.01），经 `OperatorConfig::has_bias_init` / `bias_init_value` 传入 Conv2d。
+
 **关键接口**：
 
 ```cpp
 class Yolov8Loss : public LossBase {
 public:
-    // 从参数 map 读取 box_weight, cls_weight, dfl_weight, balance
+    // 从参数 map 读取 box_weight, cls_weight, dfl_weight, balance, cls_loss_on_negatives
     mylib::result<void> setup(const std::map<std::string, std::any>& params);
 
     // 计算联合损失
     mylib::result<float> compute(const Tensor& pred, const Tensor& target) override;
 
-    // 计算梯度
+    // 计算梯度（num_pos 预统计，与显示同源）
     mylib::result<Tensor> gradient(const Tensor& pred, const Tensor& target) override;
 
     // 格式化损失详情（含子损失信息）

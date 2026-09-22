@@ -59,7 +59,11 @@ private:
     float cls_weight_ = 0.5f;
     float dfl_weight_ = 1.5f;
 
-    bool cls_loss_on_negatives_ = false;  // false: 仅正样本算分类损失（YOLOv8 标准）；true: 全 anchor（旧行为）
+    // 负样本是否参与分类 BCE（target=0）。
+    // 对齐 ultralytics v8DetectionLoss：分类损失在全部 anchor 上计算（负样本 target=0），
+    // 只有 box/DFL 才限定在正样本（fg_mask）上。关掉会让冗余 anchor 的分类分数永不被压低，
+    // 推理时凭随机分数越过 conf 阈值，输出其未训练 DFL 解出的大框。
+    bool cls_loss_on_negatives_ = true;
 
     // detect head 元数据（配置驱动，从网络配置提取）
     int num_classes_ = 80;

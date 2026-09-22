@@ -866,3 +866,18 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_sppf PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_sppf COMMAND test_gpu_sppf)
+
+# ------------------------------------------------------------------------------
+# YOLOv8 负样本分类梯度诊断探针（cls_loss_on_negatives 开/关两模式对比）
+# 复用 DAGTrainer 的 val 推理可视化落 PNG，由外部脚本做像素级量框
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_clsneg_probe
+    SOURCES test_yolov8_clsneg_probe.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_yolov8_clsneg_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_yolov8_clsneg_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_clsneg_probe COMMAND test_yolov8_clsneg_probe)
