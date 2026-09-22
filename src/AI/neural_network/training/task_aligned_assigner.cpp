@@ -114,6 +114,21 @@ mylib::result<AssignerResult> TaskAlignedAssigner::assign(
             }
             if (cx >= gx1 && cx <= gx2 && cy >= gy1 && cy <= gy2) {
                 in_gt[i][j] = true;
+            } else {
+                in_gt[i][j] = false;
+            }
+            // 预测框中心也必须落在 GT 内：仅 anchor 网格在 GT 内时，
+            // DFL 解出的框可以整体偏出 GT，却仍被标成正样本 → 固定位置高置信废框
+            if (in_gt[i][j]) {
+                const float pl = pred_boxes[i][0], pt = pred_boxes[i][1];
+                const float pr = pred_boxes[i][2], pb = pred_boxes[i][3];
+                const float pcx = (pl + pr) * 0.5f;
+                const float pcy = (pt + pb) * 0.5f;
+                if (pcx < gx1 || pcx > gx2 || pcy < gy1 || pcy > gy2) {
+                    in_gt[i][j] = false;
+                }
+            } else {
+                in_gt[i][j] = false;
             }
 
             float iou = compute_iou(pred_boxes[i][0], pred_boxes[i][1], pred_boxes[i][2], pred_boxes[i][3],
