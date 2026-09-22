@@ -13,10 +13,9 @@
 
 ### YOLOv8 loss 对齐官方 v8DetectionLoss（2026-09-22）
 
-- **cls soft one-hot + tss 分母**：正类目标=TAA soft（非硬 1×soft）；box/cls/dfl 统一 `÷ max(Σsoft,1)`，box/DFL 乘 soft
-- **TAL**：align 用 CIoU；soft 归一化对齐官方；多 GT 按最高 overlap 消解；`Yolov8Loss` 注入 topk=10（配置驱动，不改 DAGTrainer）
-- **DFL**：clamp 后仍算 CE；**4 边 mean**（对齐官方 `DFLoss.mean(-1)`，修正 sum 导致 4× 虚高）；**CIoU 反向 α detach** 对齐官方 no_grad
-- **验收**：`test_assigner` 9/9、`test_yolov8_loss` 16/16、`test_dag_trainer` 6/6
+- **cls**：正类硬标签 1.0 × soft 权重 + 负样本 target=0；分母 `tss=max(Σsoft,1)`；box/DFL ×soft÷tss
+- **val/test conf 默认 0.25**（原 0.7 过严，易导致验证无框）；TAL align 用 CIoU；`Yolov8Loss` 注入 topk=10（配置驱动）
+- **DFL**：clamp 后仍算 CE；**4 边 mean**（对齐官方）；**CIoU 反向 α detach**
 
 ### YOLOv8 负样本分类损失 + 梯度归一化修复（2026-09-22）
 

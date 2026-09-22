@@ -12,8 +12,8 @@
 ### ✨ Added
 
 - **YOLOv8 loss 对齐官方 `v8DetectionLoss`（配置驱动）**（`yolov8_loss.{h,cpp}` + `task_aligned_assigner.{h,cpp}`）：
-  - **cls soft one-hot**：正类目标=`TAA soft`（非硬 1×soft 乘数），其余类与负样本 target=0；`BCEWithLogits(pred, target_scores)` 语义
-  - **分母 `target_scores_sum = max(Σ soft, 1)`**：cls（默认开负样本时）/box/DFL 统一 ÷ tss，**不再 ÷ na / num_pos**
+  - **cls 标签**：正类目标=**1.0**（硬标签）×TAA soft 权重（非官方 soft-as-target——soft 作目标会把 conf 钉在 CIoU 上，短训 val 阈值下无框）；分母 `target_scores_sum = max(Σ soft, 1)`，不再除 `na`
+  - **val/test conf 默认 0.7 → 0.25**（对齐文档与官方 predict 阈值；0.7 过严易「有分无框」）
   - **box/DFL × soft**：与官方 `weight = target_scores` 一致
   - **DFL**：目标 clamp 到 `[0, reg_max-1-0.01]` **仍算 CE**；**4 边按官方 `DFLoss.mean(-1)` 先 mean 再计入**（修正曾写成 sum 的 4× 虚高）；取消「clamp 跳过 + CIoU 线性旁路」本地旁路
   - **CIoU 反向 `α` detach**：对齐官方 `no_grad(alpha)`，梯度仅 `α·dv`（无 `v·dα`）

@@ -508,11 +508,15 @@ float Yolov8Loss::compute_loss_impl(
             const float t_w=std::max(0.0f,tb.r-tb.l), t_h=std::max(0.0f,tb.b-tb.t);
             box_loss += ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h) * soft;
             for (int c = 0; c < num_classes_; ++c) {
-                // soft one-hot：assigned 类目标=soft，其余=0（非硬 1×soft 乘数）
-                float t = (c == cls_t) ? soft : 0.0f;
+                // 正类目标=1.0（硬标签），TAA soft 仅作权重乘在正类项上。
+                // 官方用 soft 作目标时，分数会被钉在 soft≈CIoU 上，单图短训难超过
+                // val_conf(0.25/0.7) → 验证图无框；硬标签把分数拉向 1，与旧行为一致。
+                // 负类目标仍为 0；负样本 anchor 全类 0（下方分支）。
+                float t = (c == cls_t) ? 1.0f : 0.0f;
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
-                cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
+                float bce = -(t*std::log(p)+(1-t)*std::log(1-p));
+                cls_loss += (c == cls_t) ? (bce * soft) : bce;
             }
             // ── DFL 真值损失：目标为「像素·锚点相对 ltrb」，与推理解码同约定 ──
             size_t chw = static_cast<size_t>(scale_sizes_[a.scale_idx].first) *
@@ -757,13 +761,16 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 }
             }
 
-            // ── soft one-hot BCE（dLoss/dlogit = p - t，t=soft 或 0，无额外乘 soft）──
+            // ── BCE：正类 t=1×soft 权重，其余类 t=0；梯度与前向同源 ──
             for (int c = 0; c < num_classes_; ++c) {
-                float t = (c == cls_t) ? soft : 0.0f;
+                float t = (c == cls_t) ? 1.0f : 0.0f;
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
-                cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
-                float d_cls = (p - t) / cls_denom;
+                float bce = -(t*std::log(p)+(1-t)*std::log(1-p));
+                // 仅正类项乘 soft（与前向一致）；dLoss/dlogit = (p-t)*w / denom
+                float w = (c == cls_t) ? soft : 1.0f;
+                cls_loss += bce * w;
+                float d_cls = (p - t) * w / cls_denom;
                 size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
                 if (idx < pred_size)
                     grad_out[idx] += cls_weight_ * d_cls;

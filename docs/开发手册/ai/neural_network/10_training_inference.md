@@ -235,19 +235,20 @@ std::cout << "test_loss=" << result.test_loss << std::endl;
 YOLOv8 联合损失函数，组合 CIoU + BCE + DFL 三个子损失，通过权重系数加权求和（对齐 ultralytics v8.3.0 `v8DetectionLoss`）：
 
 ```
-Loss = box_weight × (soft·CIoU)/tss + cls_weight × BCE(soft one-hot)/tss + dfl_weight × (soft·DFL)/tss
+Loss = box_weight × (soft·CIoU)/tss + cls_weight × BCE(正类 t=1×soft)/tss + dfl_weight × (soft·DFL)/tss
 tss  = max(Σ target_scores, 1)   // 官方 target_scores_sum
 ```
 
 | 子损失 | 默认权重 | 说明 |
 |--------|----------|------|
 | CIoU | 7.5 | 仅正样本，乘 TAA soft；÷ tss |
-| BCE | 0.5 | **全量 anchor** soft one-hot（正类目标=soft，其余=0）；÷ tss |
+| BCE | 0.5 | 正样本**正类目标=1.0**（TAA soft 作权重）；其余类与负样本 target=0；÷ tss |
 | DFL | 1.5 | 仅正样本，乘 soft；**4 边 CE 先 mean 再计入**（对齐官方 `DFLoss.mean(-1)`）；目标 clamp 到 `[0, reg_max-1-0.01]` **仍参与 CE**；÷ tss |
 
 **与官方对齐要点**：
 
-- **cls 标签**：非硬 1×soft 乘数，而是 `target[cls]=soft`、其余类与负样本为 0（`BCEWithLogits(pred, target_scores)` 语义）。
+- **cls 标签**：正类目标 **1.0**（硬标签），TAA soft **仅乘在正类 BCE 上**；其余类与负样本为 0。  
+  （曾用官方 soft 作目标：conf 被钉在 soft≈CIoU，短训难超过 `val_conf` → 验证无框；现改回硬标签。box/DFL 仍 ×soft÷tss。）
 - **分母**：`target_scores_sum = max(Σ soft, 1)`，不再除全 anchor 数 `na`。
 - **box/DFL 权重**：乘 soft，分母同 tss（非 `÷ num_pos`）。
 - **DFL 越界**：官方 `clamp` 后仍算 CE；**已取消**「clamp 跳过 DFL + CIoU 线性旁路」的本地旁路（与官方 autograd 一致经 `dfl_backward`）。
