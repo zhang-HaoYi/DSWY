@@ -17,6 +17,8 @@
 #include "AI/neural_network/operators/silu_operator.h"
 #include "AI/neural_network/operators/pooling_operator.h"
 #include "AI/neural_network/operators/concat_operator.h"
+#include "AI/neural_network/operators/channel_slice_operator.h"
+#include "AI/neural_network/operators/elementwise_add_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
 
@@ -198,6 +200,24 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
     }
     cv2_silu_ = r.value();
     add_sub_operator(r.value());
+
+    // ── GPU 编排子算子：通道切片 + 逐元素加 ──
+    {
+        auto r = create_sub("_channel_slice", OperatorConfig{});
+        if (!r.ok()) return mylib::result<void>::failure(r.error(),
+            "SPPFOperator::setup: _channel_slice 创建失败: " + r.error_string());
+        slice_op_ = std::dynamic_pointer_cast<ChannelSliceOperator>(r.value());
+        if (!slice_op_) return mylib::result<void>::failure(
+            mylib::error_code::internal_error, "SPPFOperator::setup: _channel_slice 类型转换失败");
+    }
+    {
+        auto r = create_sub("_elementwise_add", OperatorConfig{});
+        if (!r.ok()) return mylib::result<void>::failure(r.error(),
+            "SPPFOperator::setup: _elementwise_add 创建失败: " + r.error_string());
+        add_op_ = std::dynamic_pointer_cast<ElementwiseAddOperator>(r.value());
+        if (!add_op_) return mylib::result<void>::failure(
+            mylib::error_code::internal_error, "SPPFOperator::setup: _elementwise_add 类型转换失败");
+    }
 
     return mylib::result<void>::success();
 }
@@ -439,6 +459,128 @@ mylib::result<gpu::ComputeOutput> SPPFOperator::forward_device(
 
     gpu_forward_valid_ = true;
     return out;
+}
+
+// ==============================================================================
+// GPU 张量反向：cv2 逆序 → grad_cat 拆分 → 逆序 MaxPool backward + 梯度累加 → cv1 逆序
+// ==============================================================================
+
+mylib::result<gpu::GpuTensor> SPPFOperator::backward_gpu_tensor(
+    const gpu::GpuTensor& grad_output) {
+    auto& ctx = compute::compute_context::instance();
+    // 前置条件：GPU 上下文 + 编排原语 + 本轮 GPU 前向驻留
+    if (!ctx.available() || !slice_op_ || !add_op_ || !gpu_forward_valid_) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "SPPF GPU 反向不可用（缺 GPU 上下文 / 编排原语 / 本轮前向驻留）");
+    }
+    if (!grad_output.has_gpu_buffer() || grad_output.element_count() == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "SPPF GPU 反向: grad_output 无有效 GPU 缓冲");
+    }
+    if (!grad_output.has_shape() || grad_output.shape().size() != 4) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "SPPF GPU 反向: 梯度缺少 4D shape（无法解析 B/OC/H/W）");
+    }
+    const size_t B = grad_output.shape()[0];
+    const size_t H = grad_output.shape()[2];
+    const size_t W = grad_output.shape()[3];
+    const size_t HW = H * W;
+    const size_t oc = static_cast<size_t>(out_channels_);
+    if (grad_output.shape()[1] != oc) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "SPPF GPU 反向: 梯度通道数与 out_channels 不匹配");
+    }
+    if (B == 0 || HW == 0 || oc == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "SPPF GPU 反向: 输入尺寸为 0");
+    }
+
+    // 1. cv2 逆序 backward → grad_cat [B, 4*oc, H, W]
+    gpu::GpuTensor g = grad_output.share_buffer();
+    {
+        std::shared_ptr<OperatorBase> cv2_chain[] = {cv2_silu_, cv2_bn_, cv2_conv_};
+        for (int k = 2; k >= 0; --k) {
+            auto* gop = dynamic_cast<gpu::GpuOperator*>(cv2_chain[k].get());
+            if (!gop) return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::unavailable, "SPPF GPU 反向: cv2 子算子不支持 GPU");
+            auto r = gop->backward_gpu_tensor(g);
+            if (!r.ok()) return mylib::result<gpu::GpuTensor>::failure(r.error(),
+                "SPPF GPU 反向: cv2 backward 失败: " + r.message());
+            if (!r.value().has_gpu_buffer()) return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::invalid_argument, "SPPF GPU 反向: cv2 返回非 GPU 张量");
+            g = r.value().share_buffer();
+        }
+    }
+    g.set_shape({B, 4 * oc, H, W});
+
+    // 2. 拆分 grad_cat 为 4 份 [B, oc, H, W]
+    std::vector<gpu::GpuTensor> grad_x(4);
+    for (size_t i = 0; i < 4; ++i) {
+        if (!ctx.allocate_gpu_tensor(grad_x[i], B * oc * HW, LayoutKind::image)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        grad_x[i].set_shape({B, oc, H, W});
+        auto w = slice_op_->copy_into_gpu(g, grad_x[i], /*src_off=*/i * oc, /*dst_off=*/0,
+                                          /*count=*/oc, /*batch=*/B, /*hw=*/HW);
+        if (!w.ok()) return mylib::result<gpu::GpuTensor>::failure(w.error(),
+            "SPPF GPU 反向: grad 拆分第 " + std::to_string(i) + " 段失败: " + w.message());
+    }
+
+    // 3. 逆序 MaxPool backward + 梯度累加
+    //    mp3(grad_x3) → add grad_x2; mp2(grad_x2) → add grad_x1; mp1(grad_x1) → add grad_x0
+    struct MpGrad { std::shared_ptr<OperatorBase> mp; size_t idx; };
+    MpGrad mp_chain[] = {{mp3_, 3}, {mp2_, 2}, {mp1_, 1}};
+    for (auto& mg : mp_chain) {
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(mg.mp.get());
+        if (!gop) return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "SPPF GPU 反向: MaxPool 子算子不支持 GPU");
+        auto r = gop->backward_gpu_tensor(grad_x[mg.idx]);
+        if (!r.ok()) return mylib::result<gpu::GpuTensor>::failure(r.error(),
+            "SPPF GPU 反向: MaxPool backward 失败: " + r.message());
+        if (!r.value().has_gpu_buffer()) return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "SPPF GPU 反向: MaxPool 返回非 GPU 张量");
+        // 累加到上游梯度
+        size_t target = mg.idx - 1;
+        std::vector<gpu::ComputeInput> add_in = {
+            gpu::ComputeInput::from_gpu(grad_x[target], LayoutKind::image),
+            gpu::ComputeInput::from_gpu(r.value(), LayoutKind::image)
+        };
+        auto add_r = add_op_->forward_multi_device(add_in);
+        if (!add_r.ok()) return mylib::result<gpu::GpuTensor>::failure(add_r.error(),
+            "SPPF GPU 反向: 梯度累加失败: " + add_r.message());
+        if (!add_r.value().has_gpu()) return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "SPPF GPU 反向: 梯度累加返回 CPU 结果");
+        grad_x[target] = add_r.value().gpu.share_buffer();
+        grad_x[target].set_shape({B, oc, H, W});
+    }
+
+    // 4. cv1 逆序 backward → grad_input [B, in_channels, H, W]
+    gpu::GpuTensor gc = grad_x[0].share_buffer();
+    {
+        std::shared_ptr<OperatorBase> cv1_chain[] = {cv1_silu_, cv1_bn_, cv1_conv_};
+        for (int k = 2; k >= 0; --k) {
+            auto* gop = dynamic_cast<gpu::GpuOperator*>(cv1_chain[k].get());
+            if (!gop) return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::unavailable, "SPPF GPU 反向: cv1 子算子不支持 GPU");
+            auto r = gop->backward_gpu_tensor(gc);
+            if (!r.ok()) return mylib::result<gpu::GpuTensor>::failure(r.error(),
+                "SPPF GPU 反向: cv1 backward 失败: " + r.message());
+            if (!r.value().has_gpu_buffer()) return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::invalid_argument, "SPPF GPU 反向: cv1 返回非 GPU 张量");
+            gc = r.value().share_buffer();
+        }
+    }
+    // 形状守卫
+    if (gc.element_count() != B * static_cast<size_t>(in_channels_) * HW) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "SPPF GPU 反向: grad_input 元素数不匹配");
+    }
+    gc.set_shape({B, static_cast<size_t>(in_channels_), H, W});
+    return mylib::result<gpu::GpuTensor>::success(std::move(gc));
 }
 
 // ==============================================================================

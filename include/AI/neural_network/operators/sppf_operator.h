@@ -22,6 +22,8 @@
 #pragma once
 
 #include "AI/neural_network/operators/composite_operator.h"
+#include "AI/neural_network/operators/channel_slice_operator.h"
+#include "AI/neural_network/operators/elementwise_add_operator.h"
 #include "AI/neural_network/gpu/gpu_operator.h"
 
 namespace AI::neural_network::operators {
@@ -49,6 +51,14 @@ public:
     // 子链任一环节失败 → 返回 failure，由 DAG 回退整体 CPU 前向。
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
+
+    // ── GPU 张量反向（Task 2；对应 CPU 版 backward 的镜像）──
+    // grad_output 已在 GPU 上（[B, out_channels, H, W]）：cv2 逆序 → grad_cat 拆分为 4 路 →
+    // 逆序 MaxPool backward + `_elementwise_add` 累加 → cv1 逆序 → grad_input。
+    // 全程不出 GPU（零下载/零上传；唯一的 CPU 边界是参数梯度，由各子算子核内下载并累积到
+    // Parameter —— Optimizer 持 Parameter* 的契约决定，不可省）。
+    // 任一环节失败 → failure，由调用方回退 CPU backward（回退前经 sync_cpu_backward_cache_from_gpu）。
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(const gpu::GpuTensor& grad_output) override;
 
     // 回退 CPU backward 前按需取回：下载驻留的 x0..x3 重建本层缓存，
     // 并遍历子算子调 sync（各子算子从自身 GPU 输入缓存重建 CPU 反向缓存）
@@ -82,6 +92,12 @@ private:
     gpu::ComputeOutput gpu_x2_;
     gpu::ComputeOutput gpu_x3_;
     bool gpu_forward_valid_ = false;
+
+    // ─── GPU 编排子算子（经 create_sub 由 registry 构造，配置驱动） ───
+    // 刻意**不加入 subs_**：避免污染 parameters() / init_params / sync 的遍历语义
+    // （它们不是计算链的一部分，只是 backward_gpu_tensor 内的组装工具）。
+    std::shared_ptr<ChannelSliceOperator> slice_op_;   // 通道拆分原语
+    std::shared_ptr<ElementwiseAddOperator> add_op_;   // 梯度累加原语
 };
 
 } // namespace AI::neural_network::operators
