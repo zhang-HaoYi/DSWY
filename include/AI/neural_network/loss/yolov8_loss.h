@@ -63,8 +63,8 @@ private:
     // 对齐 ultralytics v8DetectionLoss：分类损失在全部 anchor 上计算（负样本 target=0），
     // 只有 box/DFL 才限定在正样本（fg_mask）上。关掉会让冗余 anchor 的分类分数永不被压低，
     // 推理时凭随机分数越过 conf 阈值，输出其未训练 DFL 解出的大框。
-    // 开启时 cls 分母 = target_scores_sum = max(Σ soft, 1)（官方）；旧 ÷na 稀释负样本梯度，
-    // 会留下高置信废框。box/DFL 仍 ÷ num_pos，不随本开关改变。
+    // 参与时分母为全 anchor 数 na（单图可收敛到完美框）；÷tss 会把 cls 梯度放大约 8400×
+    // 导致验证零框（2026-09-22 实测回退）。box/DFL 仍 ÷ num_pos。
     bool cls_loss_on_negatives_ = true;
 
     // detect head 元数据（配置驱动，从网络配置提取）
