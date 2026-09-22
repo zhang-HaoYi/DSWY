@@ -7,7 +7,24 @@
 
 ---
 
-## [Unreleased] - 2026-09-19
+## [Unreleased] - 2026-09-22
+
+### ✨ Added
+
+- **YOLOv8 loss 对齐官方 `v8DetectionLoss`（配置驱动）**（`yolov8_loss.{h,cpp}` + `task_aligned_assigner.{h,cpp}`）：
+  - **cls soft one-hot**：正类目标=`TAA soft`（非硬 1×soft 乘数），其余类与负样本 target=0；`BCEWithLogits(pred, target_scores)` 语义
+  - **分母 `target_scores_sum = max(Σ soft, 1)`**：cls（默认开负样本时）/box/DFL 统一 ÷ tss，**不再 ÷ na / num_pos**
+  - **box/DFL × soft**：与官方 `weight = target_scores` 一致
+  - **DFL**：目标 clamp 到 `[0, reg_max-1-0.01]` **仍算 CE**；取消「clamp 跳过 + CIoU 线性旁路」本地旁路
+  - **CIoU 反向 `α` detach**：对齐官方 `no_grad(alpha)`，梯度仅 `α·dv`（无 `v·dα`）
+  - **TAL**：align 用 **CIoU**（非 plain IoU）；soft 归一化 `align×pos_overlaps/(pos_align+eps)`；多 GT 争用按**最高 overlap**保留
+  - **配置注入**：`Yolov8Loss::setup` 默认 `topk=10, alpha=0.5, beta=6`（`v8DetectionLoss` 检测值），`params` 可覆盖；不改通用 `DAGTrainer`
+  - **验收**：`test_assigner` 9/9、`test_yolov8_loss` 16/16、`test_dag_trainer` 6/6
+
+### 🐛 Fixed
+
+- **python/venv 全局单例限制**：原 `set_venv()` / `venv_exist()` 同时只能管理一个环境，工具模块需多环境并存 → 新增多环境 API 解决
+- **comm::shell 中文路径崩溃**：PowerShell 引号嵌套 + 窄字符编码导致含中文路径的命令执行失败 → 新增 `shell_w` 宽字符版本
 
 ### ✨ Added
 
@@ -37,7 +54,7 @@
 ### 🐛 Fixed
 
 - **YOLOv8 负样本分类损失 + 梯度归一化**（`yolov8_loss.{h,cpp}`）：
-  - **撤销 plan1 P1 错误默认**：原按「官方仅正样本算分类损失」错误前提把 `cls_loss_on_negatives_` 默认关成 `false` ⇒ 冗余 anchor 分类分永不被压低 → 推理输出置信度 ~75%、GT 7–8 倍的「雷霆大框」，真框消失。官方 `v8DetectionLoss` 实际在全量 `(bs, num_anchor, nc)` 上算 BCE（负样本 target=0）。默认恢复为 `true`；参与时分母维持 `na`
+  - **撤销 plan1 P1 错误默认**：原按「官方仅正样本算分类损失」错误前提把 `cls_loss_on_negatives_` 默认关成 `false` ⇒ 冗余 anchor 分类分永不被压低 → 推理输出置信度 ~75%、GT 7–8 倍的「雷霆大框」，真框消失。官方 `v8DetectionLoss` 实际在全量 `(bs, num_anchor, nc)` 上算 BCE（负样本 target=0）。默认恢复为 `true`；参与时分母维持 `na`（**已被上条对齐官方改为 tss**）
   - **梯度归一化流式 `num_pos` 修复**：`compute_loss_impl_with_grad` 原在循环内边算边 `num_pos++`，靠前正样本梯度被系统性放大 → 训练偏向拓扑序靠前 anchor。改为循环前预统计，`cls_denom` 与显示同源
   - **验收**：单图 123.ndjson CPU 200 epoch 探针 — `default`（参与+÷na+预统计）GT 四边 R=114/114/113/113 全红（与修复前 `neg_on` 一致）；`explicit_off` 对照以绿为主。回归 `test_yolov8_loss` 16/16、`test_dag_trainer` 6/6、`test_gpu_c2f` 22/22（loss `max_diff=1.49012e-08` 未移动）
   - plan1 **P2（分类头 bias_init=-4.595）保留**；P1 已在计划文档标记撤销

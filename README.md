@@ -11,6 +11,13 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
+### YOLOv8 loss 对齐官方 v8DetectionLoss（2026-09-22）
+
+- **cls soft one-hot + tss 分母**：正类目标=TAA soft（非硬 1×soft）；box/cls/dfl 统一 `÷ max(Σsoft,1)`，box/DFL 乘 soft
+- **TAL**：align 用 CIoU；soft 归一化对齐官方；多 GT 按最高 overlap 消解；`Yolov8Loss` 注入 topk=10（配置驱动，不改 DAGTrainer）
+- **DFL**：clamp 后仍算 CE（取消本地线性旁路）；**CIoU 反向 α detach** 对齐官方 no_grad
+- **验收**：`test_assigner` 9/9、`test_yolov8_loss` 16/16、`test_dag_trainer` 6/6
+
 ### YOLOv8 负样本分类损失 + 梯度归一化修复（2026-09-22）
 
 - **撤销 plan1 P1**：`cls_loss_on_negatives_` 默认恢复 `true`（官方 v8DetectionLoss 在全量 anchor 上算 BCE，负样本 target=0）；关闭会导致「雷霆大框」、真框消失
