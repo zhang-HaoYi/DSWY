@@ -9,6 +9,17 @@
 
 ## [Unreleased] - 2026-09-22
 
+### ✨ Added
+
+- **TAA 预测框中心门控 + 可选 `min_iou` + 损失诊断字段**（单图 87% 废框排查）：
+  - **中心门控**（`task_aligned_assigner.cpp`，`948a3e7d`）：在 anchor 网格中心 ∈ GT 之上，再要求 **DFL 解出的预测框中心** 也 ∈ GT 才可成为正样本；曾因工具并发展开插入约 15 份重复段，已清成单份
+  - **`min_iou`**（`c9ac8072`，默认 `0`=关闭）：`center-in-GT && IoU≥min_iou` 才进 topk；经 `assigner_params["min_iou"]` / loss `assigner_keys` 透传
+  - **`format_loss` 诊断**（`48c9fddc`，只读不反传）：新增 `pos` / `negHi`（负样本 `sigmoid(p)≥0.5` 个数）/ `negMax`（负样本最高分）
+  - **排查结论**：训练/推理在 640 方图下 decode 等价（候选 B 排除）；`min_iou` 对「中心已在 GT 外」的框无效；87% 框对应 **`negMax≈0.87` 的高置信负样本**（曾为正样本、中心漂出后历史 soft 分压不掉），**不是 TAA 正样本**
+  - **长跑实证**：单图 500 epoch 计划，**epoch 300 已 `negHi=0`、`negMax=0.255637`** —— 在 **不改** `÷na` / `cls_loss_on_negatives` / soft 公式的前提下，足够轮次可压掉高置信负样本
+  - **冻结项（勿再动）**：cls 单独 `÷tss`、关闭 `cls_loss_on_negatives`、box/DFL×soft、去掉 DFL clamp 线性旁路
+  - 回归：`test_assigner` 10/10、`test_yolov8_loss` 16/16
+
 ### 🐛 Fixed
 
 - **cls 分母 `na` → `target_scores_sum` 试改（已回退，验证零框）**：

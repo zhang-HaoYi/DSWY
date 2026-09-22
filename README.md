@@ -11,6 +11,13 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
+### YOLOv8 单图 87% 废框：中心门控 + min_iou + 长跑压负（2026-09-22）
+
+- **TAA 中心门控**：预测框中心也必须落在 GT 内才可当正样本（`948a3e7d`）；可选 `min_iou`（默认 0 关闭，`c9ac8072`）
+- **诊断**：`format_loss` 增加 `pos` / `negHi` / `negMax`（只读）；87% 框实为 **高置信负样本**（`negMax≈0.87`），非 TAA 正样本
+- **长跑**：500 epoch 计划、**epoch 300 → `negHi=0`、`negMax=0.256`** —— 不改 `÷na` / 负样本 BCE / soft 公式也能压掉
+- **冻结**：cls `÷tss`、关负样本 BCE、box/DFL×soft、去 DFL 线性旁路（均曾导致零框或真框消失）
+
 ### YOLOv8 cls ÷tss 试改已回退（2026-09-22）
 
 - 仅把 cls 分母改为 `max(Σsoft,1)` 后 **验证零框**（tss≈1 时 cls 梯度放大约 8400×）

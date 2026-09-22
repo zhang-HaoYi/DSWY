@@ -92,7 +92,7 @@
 - `Yolov8Loss` CIoU 梯度由「简化」替换为旧分支完整解析梯度推导（旧 `detect_head.cpp` `ciou_loss`，L931-1029）。
 - GT 分配由贪心 IoU 替换为 `TaskAlignedAssigner`（`AssignerRegistry` 按配置创建，默认 `task_aligned`）。
 - 修掉 DFL 占位 `+=0.1`，接入真实 DFL 梯度（复用算子 `DflLoss`）。
-- **部分3 落地细节**：`AssignerBase::assign` 改为 `vector` 输入（`anchor_centers`/`pred_boxes`/`pred_scores`/`gt_targets`），`AssignerResult` 新增 `target_gt_inds`；`TaskAlignedAssigner`（topk=13、α=0.5、β=6.0，`align=sigmoid(score)^α×IoU^β`，center-in-GT 过滤 `select_candidates_in_gts`，soft 标签按该 GT 最大对齐度归一化）；`Yolov8Loss` 新增 `assigner_` 成员，`setup()` 由 `assigner_type`/`topk`/`alpha`/`beta`/`eps` 配置驱动创建；`compute_loss_impl(_with_grad)` 统一像素坐标（由最粗尺度推导输入边长 S 替代硬编码 640、`stride=S/H`、GT 归一化 [0,1] 缩放像素与 anchor 同系）、soft 标签做 cls、正样本触发 CIoU/DFL，修复 with_grad 分支 `block_order` 忽略 `reg_first` 的 bug，无正样本时贪心 IoU 兜底；`DAGTrainer::run` 下发 `cfg.assigner/assigner_params`。
+- **部分3 落地细节**：`AssignerBase::assign` 改为 `vector` 输入（`anchor_centers`/`pred_boxes`/`pred_scores`/`gt_targets`），`AssignerResult` 新增 `target_gt_inds`；`TaskAlignedAssigner`（topk=13、α=0.5、β=6.0，`align=sigmoid(score)^α×IoU^β`，center-in-GT 过滤 `select_candidates_in_gts`，**预测框中心也必须 ∈ GT**（2026-09-22 `948a3e7d`），可选 **`min_iou`**（默认 0 关，`c9ac8072`），soft = `align × max_iou / max_align`）；`Yolov8Loss` 新增 `assigner_` 成员，`setup()` 由 `assigner_type`/`topk`/`alpha`/`beta`/`eps`/`min_iou` 配置驱动创建；`compute_loss_impl(_with_grad)` 统一像素坐标（由最粗尺度推导输入边长 S 替代硬编码 640、`stride=S/H`、GT 归一化 [0,1] 缩放像素与 anchor 同系）、soft 标签做 cls、正样本触发 CIoU/DFL，修复 with_grad 分支 `block_order` 忽略 `reg_first` 的 bug，无正样本时贪心 IoU 兜底；`DAGTrainer::run` 下发 `cfg.assigner/assigner_params`。`format_loss` 另含只读诊断 `pos`/`negHi`/`negMax`（高置信负样本排查；单图长跑 ep300 可压到 `negMax≈0.26`）。
 - **验收**：loss 从初值明显下降；NaN/inf 守卫；单图数值对拍旧分支人工/自动测试。
 
 ### Phase 4 — 数据流统一 4D + 训练循环批化

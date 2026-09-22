@@ -138,9 +138,9 @@ neural_network/
 │   ├── trainer.h           # 训练器（梯度积累 + MSE + 检查点）
 │   ├── dag_trainer.h       # DAG 训练器（build 支持 dataset 参数自动解析 num_classes auto；val/test no_grad 纯推理评估 val_loss/test_loss；vis_dir 默认走 ModelManager 标准路径）
 │   ├── assigner.h          # 目标分配器基类（GT→预测框 正负样本分配）
-│   └── task_aligned_assigner.h # Task-Aligned 分配器（TOOD / RTMDet 风格）
+│   └── task_aligned_assigner.h # Task-Aligned 分配器（center-in-GT + 预测框中心门控 + 可选 min_iou）
 ├── loss/                   # 损失函数
-│   └── yolov8_loss.h       # YOLOv8 联合损失（CIoU + BCE + DFL 加权求和）
+│   └── yolov8_loss.h       # YOLOv8 联合损失（CIoU + BCE + DFL；format_loss 含 pos/negHi/negMax 诊断）
 ├── data/                   # 数据加载
 │   ├── dataset.h           # Dataset / Sample / Batch / DataLoader（含 supports_visualization 与 indices_by_split 虚方法）
 │   ├── ndjson_dataset.h    # NDJSON 文本数据集

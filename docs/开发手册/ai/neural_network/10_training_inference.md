@@ -241,10 +241,10 @@ Loss = box_weight × CIoU/num_pos + cls_weight × BCE/na + dfl_weight × DFL/num
 | 子损失 | 默认权重 | 说明 |
 |--------|----------|------|
 | CIoU | 7.5 | 仅正样本，÷ `num_pos`（**不乘 soft**） |
-| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标=1.0×soft 权重；`cls_loss_on_negatives=true` 时 ÷ `na` |
+| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标=**soft**（非硬 1.0）；`cls_loss_on_negatives=true` 时 ÷ `na` |
 | DFL | 1.5 | 仅正样本，÷ `num_pos`；目标越界时 **跳过该维 DFL + CIoU 线性旁路**（见下） |
 
-> **回归记录（2026-09-22）**：曾按官方 `v8DetectionLoss` 改为 soft-as-target、box/DFL×soft÷tss、cls÷tss，并改 TAA soft 归一/CIoU align。单图训练 **loss 从 ~3 降到 ~1，但验证框从「有 100% 框」变为全无**。已 **整文件回退到 `1fa16935` 基线**（能出完美框的公式）。`val_conf` 默认 0.7→0.25 保留（更松，不影响出框）。
+> **回归记录（2026-09-22）**：曾按官方 `v8DetectionLoss` 改为 soft-as-target、box/DFL×soft÷tss、cls÷tss，并改 TAA soft 归一/CIoU align。单图训练 **loss 从 ~3 降到 ~1，但验证框从「有 100% 框」变为全无**。已 **整文件回退到 `1fa16935` 基线**（能出完美框的公式），其后分步小改（soft 正类目标、TAA soft 官方归一、中心门控等）。`val_conf` 默认 0.7→0.25 保留。
 
 **分类损失与负样本（`cls_loss_on_negatives`，默认 `true`）**：
 
@@ -256,7 +256,17 @@ Loss = box_weight × CIoU/num_pos + cls_weight × BCE/na + dfl_weight × DFL/num
 
 **分类头 bias 初始化**：`bias_init ≈ -4.595`（prior=0.01）。
 
-**分配器**：默认 `TaskAlignedAssigner`（类默认 topk=13, α=0.5, β=6）；align 用 **plain IoU**；soft = `align / max_align`（该 GT 最佳 anchor → 1.0）。
+**分配器**：默认 `TaskAlignedAssigner`（类默认 topk=13, α=0.5, β=6）；align = `sigmoid(score)^α × IoU^β`；**soft = `align × max_iou / max_align`**（最佳 anchor 的 soft ≈ 该 GT 最大 IoU，而非恒 1.0）。
+
+**`format_loss` 诊断字段（只读，不参与反传）**：
+
+| 字段 | 含义 |
+|------|------|
+| `pos` | 本轮分配到的正样本数 |
+| `negHi` | 负样本中 `sigmoid(p)≥0.5` 的个数 |
+| `negMax` | 负样本最高 `sigmoid(p)` |
+
+**单图 87% 废框结论（2026-09-22）**：中心在 GT 外 + `min_iou` 无效 + 日志 `negMax≈0.87` ⇒ 废框是 **高置信负样本**（曾为正、中心漂出后历史 soft 分残留），**不是 TAA 正样本**。640 方图下 train/infer decode 等价。**长跑**：500 epoch、ep300 已 `negHi=0`、`negMax=0.255637` —— **不必改** `÷na` / 负样本 BCE / soft 即可压掉。**冻结**：cls `÷tss`、关负样本 BCE、box/DFL×soft、去 DFL 线性旁路。
 
 **关键接口**：
 
@@ -278,10 +288,12 @@ public:
 
 ### TaskAlignedAssigner（`training/task_aligned_assigner.h`）
 
-**分配策略（基线 `1fa16935`）**：
+**分配策略（基线 + 小步门控）**：
 1. `align = sigmoid(score)^α × IoU^β`（plain IoU，非 CIoU）
-2. 每 GT 按 align 降序 topk；先到先得（非最高 overlap 消解）
-3. soft = `align / max_align`（最佳 → 1.0）
+2. **center-in-GT**：anchor 网格中心 ∈ GT；**且预测框中心 ∈ GT**（`948a3e7d`，防 DFL 框整体偏出仍当正样本）
+3. 可选 **`min_iou`**（默认 0=关，`c9ac8072`）：`IoU ≥ min_iou` 才进候选
+4. 每 GT 按 align 降序 topk；先到先得
+5. soft = `align × max_iou / max_align`（最佳 ≈ 该 GT 最大 IoU）
 
 **参数**：
 
@@ -290,16 +302,20 @@ public:
 | `topk` | 13 | 每 GT top-k |
 | `alpha` | 0.5 | 分类分数指数 |
 | `beta` | 6.0 | IoU 指数 |
+| `min_iou` | 0.0 | 正样本最低 IoU；`>0` 时启用（`assigner_params["min_iou"]`） |
 
 ```cpp
 class TaskAlignedAssigner : public AssignerBase {
 public:
     TaskAlignedAssigner(int topk = 13, float alpha = 0.5f, float beta = 6.0f);
 
-    AssignerResult assign(
-        const std::vector<Tensor>& pred_boxes,
-        const std::vector<Tensor>& pred_scores,
+    mylib::result<AssignerResult> assign(
+        const std::vector<std::pair<float, float>>& anchor_centers,
+        const std::vector<std::array<float, 4>>& pred_boxes,
+        const std::vector<std::vector<float>>& pred_scores,
         const std::vector<Target>& gt_targets) const override;
+
+    void configure(const std::map<std::string, std::any>& params) override;
 
     // 从 [N, 5] Tensor 解析 Target 列表
     static std::vector<Target> parse_tensor_targets(const Tensor& target_tensor);
